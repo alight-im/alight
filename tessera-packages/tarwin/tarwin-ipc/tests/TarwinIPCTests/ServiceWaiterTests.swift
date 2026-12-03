@@ -1101,3 +1101,181 @@ final class ServiceParkingTests: XCTestCase {
     XCTAssertEqual(serverCPU.select(now: 2), 1)
   }
 }
+
+/// A service usually has a pool of receivers parked on a CPU. The registry
+/// keeps a pool as one entry of its bucket, so the services beside it do not
+/// pay for its size.
+final class ServiceWaiterPoolTests: XCTestCase {
+  private final class Services {
+    let heads: UnsafeMutablePointer<ObjectHeader>
+    let count: Int
+    init(ids: borrowing KoidSource, count: Int) {
+      self.count = count
+      heads = .allocate(capacity: count)
+      for index in 0..<count {
+        (heads + index).initialize(
+          to: ObjectHeader(source: ids, ownerJob: 1, kind: TarwinKind.service, maximumRights: 0)!)
+      }
+    }
+    deinit {
+      for index in 0..<count { XCTAssertEqual((heads + index).pointee.release(), .destroy) }
+      heads.deinitialize(count: count)
+      heads.deallocate()
+    }
+    func end(_ index: Int, _ fixture: WaiterFixture) -> ServiceEnd {
+      ServiceEnd(object: .init(heads + index), pair: fixture.pair, end: .b)!
+    }
+  }
+
+  private func slots(_ capacity: Int) -> UnsafeMutableBufferPointer<ServiceWaiterSlot<DirectSwitchHarness>> {
+    let storage = UnsafeMutableBufferPointer<ServiceWaiterSlot<DirectSwitchHarness>>.allocate(
+      capacity: capacity)
+    storage.initialize(repeating: ServiceWaiterSlot())
+    return storage
+  }
+
+  /// Every sequence of parks, single withdrawals and whole-service
+  /// withdrawals leaves the registry answering as a plain map from thread to
+  /// service does, in a table small enough that services share buckets.
+  func testTheRegistryAgreesWithAMapUnderRandomParksAndWithdrawals() {
+    let ids = KoidSource()
+    let fixture = WaiterFixture(ids: ids)
+    let services = Services(ids: ids, count: 7)
+    let ends = (0..<services.count).map { services.end($0, fixture) }
+    let capacity = 12
+    let threads = 20
+    var cpu = DirectSwitchHarness(now: 0, identity: 1)
+    for thread in 1...threads {
+      XCTAssertTrue(cpu.create(id: UInt64(thread), qos: 5))
+      XCTAssertTrue(cpu.wake(UInt64(thread), now: 0))
+    }
+    let storage = slots(capacity)
+    defer {
+      storage.deinitialize()
+      storage.deallocate()
+    }
+    var waiters = ServiceWaiters<DirectSwitchHarness>(slots: storage)!
+    var model: [UInt64: Int] = [:]
+    var seed: UInt64 = 0x9e37_79b9_7f4a_7c15
+    func next(_ bound: Int) -> Int {
+      seed ^= seed << 13
+      seed ^= seed >> 7
+      seed ^= seed << 17
+      return Int(seed % UInt64(bound))
+    }
+    for step in 0..<40_000 {
+      let now = UInt64(step)
+      let service = next(ends.count)
+      switch next(8) {
+      case 0..<5:
+        let thread = cpu.select(now: now)
+        guard thread != 0 else { break }
+        let room = model.count < capacity
+        XCTAssertEqual(
+          waiters.receive(
+            service: ends[service], pair: fixture.pair, into: fixture.serverArea, cpu: &cpu,
+            now: now), room)
+        if room { model[thread] = service }
+      case 5..<7:
+        let thread = UInt64(1 + next(threads))
+        XCTAssertEqual(waiters.withdraw(thread: thread, cpu: &cpu, now: now), model[thread] != nil)
+        model[thread] = nil
+      default:
+        let held = model.filter { $0.value == service }
+        XCTAssertEqual(
+          waiters.withdrawAll(service: ends[service], pair: fixture.pair, cpu: &cpu, now: now),
+          UInt32(held.count))
+        for thread in held.keys { model[thread] = nil }
+      }
+      XCTAssertEqual(waiters.count, model.count)
+      for index in ends.indices {
+        XCTAssertEqual(waiters.waiting(for: ends[index]), model.values.contains(index))
+      }
+    }
+    for thread in model.keys { XCTAssertTrue(waiters.withdraw(thread: thread, cpu: &cpu, now: 0)) }
+    XCTAssertEqual(waiters.count, 0)
+  }
+
+  /// Nanoseconds per 32 lookups of one service, half with its receiver parked
+  /// and half without, while the service sharing its bucket has `pool` receivers parked.
+  private func measure(pool: Int, threads: Int) -> Double {
+    let ids = KoidSource()
+    let fixture = WaiterFixture(ids: ids)
+    let capacity = threads + 8
+    // Service 0 has the pool; find a second service in its bucket.
+    let services = Services(ids: ids, count: 40 * capacity)
+    let heavy = services.end(0, fixture)
+    let home = fixedBucket(heavy.service, slots: capacity)
+    guard let beside = (1..<services.count).first(where: {
+      fixedBucket(services.end($0, fixture).service, slots: capacity) == home
+    }) else {
+      XCTFail("no service shares the bucket")
+      return .infinity
+    }
+    let light = services.end(beside, fixture)
+    var cpu = DirectSwitchHarness(now: 0, identity: 1)
+    // The measured thread is created first; the harness finds it at once.
+    XCTAssertTrue(cpu.create(id: 1, qos: 5))
+    for thread in 0..<threads { XCTAssertTrue(cpu.create(id: UInt64(100 + thread), qos: 5)) }
+    let storage = slots(capacity)
+    defer {
+      storage.deinitialize()
+      storage.deallocate()
+    }
+    var waiters = ServiceWaiters<DirectSwitchHarness>(slots: storage)!
+    for thread in 0..<pool {
+      XCTAssertTrue(cpu.wake(UInt64(100 + thread), now: 0))
+      XCTAssertEqual(cpu.select(now: 0), UInt64(100 + thread))
+      XCTAssertTrue(
+        waiters.receive(
+          service: heavy, pair: fixture.pair, into: fixture.serverArea, cpu: &cpu, now: 0))
+    }
+    XCTAssertTrue(cpu.wake(1, now: 0))
+    // Only the registry's lookups are timed: the harness scheduler's own
+    // cost depends on how many threads it holds.
+    // The figure is the fastest batch: a preemption on the shared host only
+    // adds time.
+    let rounds = 1_000
+    let batch = 100
+    var found = 0
+    var elapsed: UInt64 = 0
+    var best = UInt64.max
+    func nanoseconds() -> UInt64 {
+      var clock = timespec()
+      clock_gettime(CLOCK_MONOTONIC, &clock)
+      return UInt64(clock.tv_sec) &* 1_000_000_000 &+ UInt64(clock.tv_nsec)
+    }
+    for round in 0..<rounds {
+      guard cpu.select(now: 1) == 1,
+        waiters.receive(
+          service: light, pair: fixture.pair, into: fixture.serverArea, cpu: &cpu, now: 1)
+      else { return .infinity }
+      var start = nanoseconds()
+      for _ in 0..<16 where waiters.waiting(for: light) { found += 1 }
+      elapsed += nanoseconds() - start
+      guard waiters.withdraw(thread: 1, cpu: &cpu, now: 1) else { return .infinity }
+      start = nanoseconds()
+      for _ in 0..<16 where waiters.waiting(for: light) { found += 1 }
+      elapsed += nanoseconds() - start
+      if (round + 1) % batch == 0 {
+        best = min(best, elapsed)
+        elapsed = 0
+      }
+    }
+    XCTAssertEqual(found, rounds * 16)
+    XCTAssertEqual(waiters.count, pool)
+    return Double(best) / Double(batch)
+  }
+
+  func testCostDoesNotGrowWithThePoolOfAServiceInTheSameBucket() {
+    // Alternating runs, the fastest of each: a busy host slows whole runs.
+    var small = Double.infinity
+    var large = Double.infinity
+    for _ in 0..<3 {
+      small = min(small, measure(pool: 1, threads: 2_048))
+      large = min(large, measure(pool: 2_048, threads: 2_048))
+    }
+    print("ServiceWaiters beside a pool of 1: \(small) ns, of 2048: \(large) ns")
+    XCTAssertLessThan(large, max(small * 3, 5_000))
+  }
+}

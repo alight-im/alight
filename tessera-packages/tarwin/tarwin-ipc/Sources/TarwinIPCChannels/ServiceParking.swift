@@ -8,10 +8,15 @@ public struct ServiceParkSlot {
   var cpu: UInt32 = 0
   var count: UInt32 = 0
   /// Bucket heads live in every slot, including occupied ones. `exact` chains
-  /// are keyed by (service, cpu); `service` chains by the service alone. Both
-  /// link only occupied slots.
+  /// are keyed by (service, cpu) and link every occupied slot. `service`
+  /// chains are keyed by the service alone and link one slot per service, its
+  /// leader; the service's other slots hang off the leader through `peer`
+  /// links. A service with receivers on thousands of CPUs is therefore one
+  /// entry in its bucket, whatever else hashes there.
   var exactHead = -1, exactPrev = -1, exactNext = -1
   var serviceHead = -1, servicePrev = -1, serviceNext = -1
+  /// `peerPrev` is -1 exactly for a leader.
+  var peerPrev = -1, peerNext = -1
   var nextFree = -1
 
   public init() {}
@@ -94,30 +99,32 @@ public struct ServiceParking: ~Copyable {
     index(service: service, cpu: cpu).map { slots[$0].count } ?? 0
   }
 
-  /// The CPUs (bit n for CPU n, below 64) holding an entry of `service`. Cost
-  /// follows this service's chain, not the table.
-  public func cpus(service: UInt64) -> UInt64 {
-    var mask: UInt64 = 0
+  /// The leader slot of `service`. Cost follows the services sharing its
+  /// bucket, not their CPUs.
+  private func leader(service: UInt64) -> Int? {
     var index = slots[bucket(service)].serviceHead
     while index >= 0 {
-      if slots[index].service == service, slots[index].cpu < 64 {
-        mask |= 1 << UInt64(slots[index].cpu)
-      }
-      index = slots[index].serviceNext
-    }
-    return mask
-  }
-
-  /// A CPU holding a parked receiver of `service`: `preferred` when it has
-  /// one, otherwise any. Cost follows this service's chain, not the table.
-  public func parkedCPU(service: UInt64, preferring preferred: UInt32) -> UInt32? {
-    if index(service: service, cpu: preferred) != nil { return preferred }
-    var index = slots[bucket(service)].serviceHead
-    while index >= 0 {
-      if slots[index].service == service { return slots[index].cpu }
+      if slots[index].service == service { return index }
       index = slots[index].serviceNext
     }
     return nil
+  }
+
+  /// A CPU other than `cpu` holding an entry of `service`, nil when `cpu` is
+  /// the only holder or there is none. Any CPU number; constant work once
+  /// the service is found.
+  public func holder(service: UInt64, except cpu: UInt32) -> UInt32? {
+    guard let leader = leader(service: service) else { return nil }
+    if slots[leader].cpu != cpu { return slots[leader].cpu }
+    let next = slots[leader].peerNext
+    return next >= 0 ? slots[next].cpu : nil
+  }
+
+  /// A CPU holding a parked receiver of `service`: `preferred` when it has
+  /// one, otherwise any.
+  public func parkedCPU(service: UInt64, preferring preferred: UInt32) -> UInt32? {
+    if index(service: service, cpu: preferred) != nil { return preferred }
+    return leader(service: service).map { slots[$0].cpu }
   }
 
   public mutating func park(service: UInt64, cpu: UInt32) -> Bool {
@@ -139,11 +146,19 @@ public struct ServiceParking: ~Copyable {
     slots[free].exactNext = slots[exact].exactHead
     if slots[free].exactNext >= 0 { slots[slots[free].exactNext].exactPrev = free }
     slots[exact].exactHead = free
-    let home = bucket(service)
-    slots[free].servicePrev = -1
-    slots[free].serviceNext = slots[home].serviceHead
-    if slots[free].serviceNext >= 0 { slots[slots[free].serviceNext].servicePrev = free }
-    slots[home].serviceHead = free
+    if let leader = leader(service: service) {
+      let next = slots[leader].peerNext
+      slots[free].peerPrev = leader
+      slots[free].peerNext = next
+      if next >= 0 { slots[next].peerPrev = free }
+      slots[leader].peerNext = free
+    } else {
+      let home = bucket(service)
+      slots[free].servicePrev = -1
+      slots[free].serviceNext = slots[home].serviceHead
+      if slots[free].serviceNext >= 0 { slots[slots[free].serviceNext].servicePrev = free }
+      slots[home].serviceHead = free
+    }
     count += 1
     return true
   }
@@ -161,12 +176,30 @@ public struct ServiceParking: ~Copyable {
     if exactPrev >= 0 { slots[exactPrev].exactNext = exactNext }
     else { slots[exact].exactHead = exactNext }
     if exactNext >= 0 { slots[exactNext].exactPrev = exactPrev }
-    let home = bucket(service)
-    let servicePrev = slots[index].servicePrev
-    let serviceNext = slots[index].serviceNext
-    if servicePrev >= 0 { slots[servicePrev].serviceNext = serviceNext }
-    else { slots[home].serviceHead = serviceNext }
-    if serviceNext >= 0 { slots[serviceNext].servicePrev = servicePrev }
+    let peerPrev = slots[index].peerPrev
+    let peerNext = slots[index].peerNext
+    if peerPrev >= 0 {
+      slots[peerPrev].peerNext = peerNext
+      if peerNext >= 0 { slots[peerNext].peerPrev = peerPrev }
+    } else {
+      // A leader leaves: its first peer takes its place in the bucket chain,
+      // or the service leaves the chain.
+      let servicePrev = slots[index].servicePrev
+      let serviceNext = slots[index].serviceNext
+      let successor = peerNext >= 0 ? peerNext : serviceNext
+      if peerNext >= 0 {
+        slots[peerNext].peerPrev = -1
+        slots[peerNext].servicePrev = servicePrev
+        slots[peerNext].serviceNext = serviceNext
+        if serviceNext >= 0 { slots[serviceNext].servicePrev = peerNext }
+      } else if serviceNext >= 0 {
+        slots[serviceNext].servicePrev = servicePrev
+      }
+      if servicePrev >= 0 { slots[servicePrev].serviceNext = successor }
+      else { slots[bucket(service)].serviceHead = successor }
+    }
+    slots[index].peerPrev = -1
+    slots[index].peerNext = -1
     slots[index].service = 0
     slots[index].cpu = 0
     slots[index].exactPrev = -1
