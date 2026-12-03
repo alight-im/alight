@@ -381,6 +381,59 @@ private func attach(_ words: UnsafeBufferPointer<Atomic<UInt32>>) throws -> Subm
   }
 }
 
+// Decision LT-024: a timed datagram goes through the ring with its flag, and
+// one that names no time, or is corked, never reaches it.
+@Test func aTimedDatagramWrittenToTheRingCarriesItsFlag() throws {
+  var port = RingPort()
+  var ring = try attach(port.words)
+  let time = UnsafeMutablePointer<TransmitTime>.allocate(capacity: 1)
+  let timed = UnsafeMutableBufferPointer<Buffer>.allocate(capacity: 2)
+  let plain = UnsafeMutableBufferPointer<Buffer>.allocate(capacity: 1)
+  let messages = UnsafeMutableBufferPointer<Datagram>.allocate(capacity: 2)
+  defer {
+    time.deallocate()
+    timed.deallocate()
+    plain.deallocate()
+    messages.deallocate()
+  }
+  time.initialize(to: TransmitTime(monotonicNanoseconds: 5_000))
+  timed.initializeElement(at: 0, to: TransmitTime.buffer(time))
+  timed.initializeElement(at: 1, to: Buffer(address: 0x1000, length: 512))
+  plain.initializeElement(at: 0, to: Buffer(address: 0x1000, length: 512))
+  let destination = NetAddress(ipv4: (10, 0, 0, 7), port: 4433)
+  messages.initializeElement(
+    at: 0, to: Datagram(buffers: UnsafeBufferPointer(timed), address: destination))
+  messages.initializeElement(
+    at: 1, to: Datagram(buffers: UnsafeBufferPointer(timed), address: destination))
+
+  try ring.endpointSend(
+    Handle(raw: 31), buffers: UnsafeBufferPointer(timed), flags: [.transmitTime], key: 1)
+  try ring.endpointSendMany(Handle(raw: 31), messages: messages, flags: [.transmitTime], key: 2)
+  #expect(
+    refused {
+      try ring.endpointSend(
+        Handle(raw: 31), buffers: UnsafeBufferPointer(plain), flags: [.transmitTime], key: 3)
+    } == .invalidArgument)
+  #expect(
+    refused {
+      try ring.endpointSend(
+        Handle(raw: 31), buffers: UnsafeBufferPointer(timed), flags: [.transmitTime, .more],
+        key: 4)
+    } == .invalidArgument)
+  messages[1] = Datagram(buffers: UnsafeBufferPointer(plain), address: destination)
+  #expect(
+    refused {
+      try ring.endpointSendMany(Handle(raw: 31), messages: messages, flags: [.transmitTime], key: 5)
+    } == .invalidArgument)
+  do {
+    let batch = port.enter()
+    #expect(batch.count == 2)
+  }
+  let calls = port.seen.calls
+  #expect(calls.map(\.key) == [1, 2])
+  #expect(calls.allSatisfy { SendFlags(rawValue: UInt32($0.operand3)) == [.transmitTime] })
+}
+
 @Test func aFullRingAsksForAnEntryAndTakesMoreAfterIt() throws {
   var port = RingPort()
   var ring = try attach(port.words)

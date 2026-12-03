@@ -33,7 +33,7 @@ the A.3 argument block), enters once, and decodes the result.
 | `SystemChannel.swift` | The `tessera.system` protocol: requests and events |
 | `Namespace.swift`, `Files.swift` | Nodes, watches, files |
 | `Grants.swift` | Grants, picker, authorization, settings |
-| `Network.swift` | Endpoints |
+| `Network.swift` | Endpoints; a datagram's transmit time (section 21.5, LT-024) |
 | `Streams.swift` | Devices and streams |
 | `Power.swift` | Power record, the power page, wake locks |
 | `Random.swift` | Per-thread generators with reseed on a generation change |

@@ -494,3 +494,88 @@ import Testing
     #expect(small.allSatisfy { $0 == 0xEE })
   }
 }
+
+// Tarwin.md section 21.5: a datagram's transmit time travels as the first
+// buffer of its message under one send flag (decision LT-024).
+@Test func aTimedDatagramNamesItsTimeAsTheFirstBuffer() throws {
+  for isa in [CallISA.aarch64, .x64, .rv64] {
+    let seen = Seen()
+    var tessera = LibTessera(gate: SendGate(isa: isa, kernel: Kernel(seen: seen)))
+    let endpoint = Handle(raw: 0xE1)
+    let destination = NetAddress(ipv4: (10, 0, 0, 7), port: 4433)
+    let port = Handle(raw: 0x9)
+    var time = TransmitTime(monotonicNanoseconds: 0x0102_0304_0506_0708)
+    var payload = bytes("quic")
+    try withUnsafePointer(to: &time) { time in
+      try payload.withUnsafeMutableBytes { payload in
+        let timed = [TransmitTime.buffer(time), Buffer(payload)]
+        try timed.withUnsafeBufferPointer { list in
+          try tessera.endpointSendTo(
+            endpoint, buffers: list, address: destination, flags: [.transmitTime], port: port,
+            key: 1)
+          let words = seen.raw[0].words
+          #expect(seen.raw[0].number == TarwinCall.endpointSendTo)
+          #expect(words[2] == 2)
+          #expect(SendFlags(rawValue: UInt32(words[4])) == [.transmitTime])
+          // What the kernel finds behind the first entry is the time, least
+          // significant byte first.
+          let first = UnsafePointer<Buffer>(bitPattern: UInt(words[1]))!.pointee
+          let stored = UnsafeRawBufferPointer(
+            start: UnsafeRawPointer(bitPattern: UInt(first.address)), count: Int(first.length))
+          #expect(Array(stored) == [8, 7, 6, 5, 4, 3, 2, 1])
+          #expect(time.pointee.monotonicNanoseconds == 0x0102_0304_0506_0708)
+
+          // A timed message is one packet: it cannot also be corked.
+          refused {
+            try tessera.endpointSendTo(
+              endpoint, buffers: list, address: destination, flags: [.transmitTime, .more],
+              port: port, key: 2)
+          }
+          refused {
+            try tessera.endpointSend(
+              endpoint, buffers: list, flags: [.transmitTime, .more], port: port, key: 3)
+          }
+          var batch = [
+            Datagram(buffers: list, address: destination),
+            Datagram(buffers: list, address: destination),
+          ]
+          try batch.withUnsafeMutableBufferPointer {
+            try tessera.endpointSendMany(
+              endpoint, messages: $0, flags: [.transmitTime], port: port, key: 9)
+          }
+          #expect(seen.raw.count == 2)
+          #expect(seen.raw[1].number == TarwinCall.endpointSendMany)
+          #expect(SendFlags(rawValue: UInt32(seen.raw[1].words[3])) == [.transmitTime])
+        }
+        // Without a time in front, the flag has nothing to read: refused
+        // before the kernel is entered, for one message and for any of a
+        // batch.
+        let untimed = [Buffer(payload)]
+        try untimed.withUnsafeBufferPointer { plain in
+          refused {
+            try tessera.endpointSendTo(
+              endpoint, buffers: plain, address: destination, flags: [.transmitTime], port: port,
+              key: 4)
+          }
+          let timed = [TransmitTime.buffer(time), Buffer(payload)]
+          timed.withUnsafeBufferPointer { list in
+            var batch = [
+              Datagram(buffers: list, address: destination),
+              Datagram(buffers: plain, address: destination),
+            ]
+            batch.withUnsafeMutableBufferPointer { batch in
+              refused {
+                try tessera.endpointSendMany(
+                  endpoint, messages: batch, flags: [.transmitTime], port: port, key: 10)
+              }
+            }
+          }
+          // The same list without the flag is an ordinary message.
+          try tessera.endpointSendTo(
+            endpoint, buffers: plain, address: destination, port: port, key: 5)
+        }
+      }
+    }
+    #expect(seen.raw.count == 3)
+  }
+}

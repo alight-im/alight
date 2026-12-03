@@ -302,4 +302,38 @@ for entries: UInt32 in [64, 65_536] {
   memory.deallocate()
 }
 
+// A timed datagram (section 21.5, decision LT-024): the send checks the
+// first buffer of each message it is about to hand over, so a batch costs
+// one read per message and an untimed send costs what it did before.
+do {
+  var time = TransmitTime(monotonicNanoseconds: 1)
+  withUnsafePointer(to: &time) { time in
+    let destination = NetAddress(ipv4: (10, 0, 0, 7), port: 4433)
+    let timed = [TransmitTime.buffer(time), Buffer(address: 0x10000, length: 1200)]
+    timed.withUnsafeBufferPointer { list in
+      measure("datagram send, untimed", iterations: iterations) { i in
+        try? tessera.endpointSendTo(
+          Handle(raw: 7), buffers: list, address: destination, port: Handle(raw: 9),
+          key: UInt64(i))
+      }
+      measure("datagram send, timed", iterations: iterations) { i in
+        try? tessera.endpointSendTo(
+          Handle(raw: 7), buffers: list, address: destination, flags: [.transmitTime],
+          port: Handle(raw: 9), key: UInt64(i))
+      }
+      for count in [1, 64, 1024] {
+        var batch = [Datagram](
+          repeating: Datagram(buffers: list, address: destination), count: count)
+        batch.withUnsafeMutableBufferPointer { batch in
+          measure("timed batch of \(count) datagrams", iterations: 200_000) { i in
+            try? tessera.endpointSendMany(
+              Handle(raw: 7), messages: batch, flags: [.transmitTime], port: Handle(raw: 9),
+              key: UInt64(i))
+          }
+        }
+      }
+    }
+  }
+}
+
 print("checksum \(tessera.gate.sum &+ decoded)")

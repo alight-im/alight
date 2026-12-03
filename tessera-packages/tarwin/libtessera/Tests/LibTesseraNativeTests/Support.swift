@@ -436,6 +436,35 @@ struct KernelGate: NativeGate {
 }
 
 
+/// The trap in front of an endpoint entry that admits the transmit-time
+/// flag as NET-047 defines it. `TarwinKernelCalls.EndpointIoCalls` still
+/// refuses every send flag above `More` (spec-audit section 31), so the
+/// composed `Kernel` cannot show what a timed send puts in the registers;
+/// this one takes its argument counts from that kernel and records the words.
+struct SendGate: NativeGate, CallProvider {
+  let isa: CallISA
+  let kernel: Kernel
+
+  func argumentCount(for number: UInt64) -> UInt32? { kernel.argumentCount(for: number) }
+  func copyUserWords(from address: UInt64, into: UnsafeMutableBufferPointer<UInt64>) -> Bool {
+    peek(address, into: UnsafeMutableRawBufferPointer(into))
+  }
+  mutating func invoke(number: UInt64, words: UnsafeBufferPointer<UInt64>) -> CallResult {
+    kernel.seen.raw.append((number, Array(words)))
+    return CallResult(first: 0)
+  }
+  mutating func enter(number: UInt64, registers: CallRegisters) -> CallResult {
+    var scratch = [UInt64](repeating: 0, count: 16)
+    let outcome = scratch.withUnsafeMutableBufferPointer { scratch in
+      dispatchCall(
+        isa: isa, savedPC: 0x1010, libraryCode: 0x1000..<0x2000, userRange: wholeUserRange,
+        number: number, registers: registers, scratch: scratch, provider: &self)
+    }
+    guard case .returned(let result) = outcome else { return CallResult(status: 90 | 1 << 32) }
+    return result
+  }
+}
+
 /// Runs `body` once per instruction set against a fresh kernel.
 func onEveryISA(
   raw: [UInt64: UInt32] = [:], _ body: (inout LibTessera<KernelGate>, Seen) throws -> Void
