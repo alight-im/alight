@@ -2385,11 +2385,20 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     `ProcessImageSetTests`, scale `ProcessImageSetBenchmarkTests`;
     inside the embedded no-allocation gate, which specializes it over
     the installer of `embedded-probes/ProcessImageSetProbe.swift`).
+    Its installer over the image cache and the memory manager is
+    `ProcessImageMemoryInstaller`
+    (`loader-memory/Sources/TarwinLoaderMemory/ProcessImageInstall.swift`,
+    LD-143): `open` holds the framework's cache instance, `install`
+    places, reserves the TLS block and binds through `loadBoundProcess`
+    or `launchExecutable`, and a refusal leaves nothing (tests
+    `ProcessImageInstallTests`, scale `ProcessImageInstallBenchmarks`;
+    inside the loader-memory embedded check).
     **Gap:**
-    nothing implements its `ProcessImageInstaller` outside tests: no
-    kernel composition opens a module by name from the image cache, so
-    the hosted loader still loads the group its caller hands it
-    (`Loader.swift:159`, `loadGroup`) and resolves through a closure.
+    nothing implements its `ProcessImageProvider` outside tests: no
+    kernel composition finds a module by name, admits it and draws its
+    placement, so the hosted loader still loads the group its caller
+    hands it (`Loader.swift:159`, `loadGroup`) and resolves through a
+    closure.
     `planEagerImageLoadOrder` (`ImageDependencyPlan.swift:80`), which
     orders a group known in advance, has no caller.
     The binding itself is `ImageModuleTable` (`ImageModuleTable.swift`,

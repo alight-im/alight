@@ -11,7 +11,8 @@ import KCore
 // What the tables state is what ACPI has a table for and the machine has
 // something to say about: the processors and the interrupt controller
 // (MADT), the per-CPU timer (GTDT), the topology (PPTT), the console
-// (SPCR), the PCI Express configuration spaces (MCFG), the fixed
+// (SPCR), the PCI Express configuration spaces (MCFG), the memory nodes
+// (SRAT and SLIT), the fixed
 // description (FADT: hardware-reduced, PSCI) and a DSDT whose namespace
 // holds a processor device a CPU, with its idle states as `_LPI`, and the
 // board's devices. Operating points and thermal zones are not stated: ACPI
@@ -255,6 +256,9 @@ extension HostedMachine {
   ///   order (`_UID` its position, `compatible` in `_DSD`, registers and
   ///   interrupt in `_CRS`, `_STA`).
   ///
+  /// - SRAT and SLIT, on a machine given memory nodes: the node of each
+  ///   CPU and of each range of the board's memory, and the distances.
+  ///
   /// Nil, when the board cannot be described: whatever `firmwareTree`
   /// refuses; tables that do not lie whole inside one of the board's
   /// reserved ranges; a console that is not a 16550 or a PL011, which are
@@ -280,6 +284,7 @@ extension HostedMachine {
         device.line.map({ $0 >= 0 && $0 < lineCount }) ?? true
       else { return nil }
     }
+    guard let nodes = firmwareNodes(memory: memory) else { return nil }
     var decoded: [HostedFirmwareRange] = []
     for space in configurationSpaces {
       guard let range = space.decoded else { return nil }
@@ -603,6 +608,40 @@ extension HostedMachine {
         mcfg.u32(0)
       }
       children.append(writer.table("MCFG", revision: 1, mcfg.bytes))
+    }
+
+    if let nodes {
+      // SRAT, revision 3: a GICC affinity structure a CPU, by its
+      // processor UID, and a memory affinity structure a range.
+      var srat = HostedACPIBody()
+      srat.u32(1)
+      srat.u64(0)
+      for index in 0..<cpuCount {
+        srat.u8(3)
+        srat.u8(18)
+        srat.u32(UInt32(nodes.nodeOfCPU[index]))
+        srat.u32(UInt32(index))
+        srat.u32(1)  // enabled
+        srat.u32(0)
+      }
+      for (index, range) in memory.enumerated() {
+        srat.u8(1)
+        srat.u8(40)
+        srat.u32(nodes.nodeOfMemory[index])
+        srat.u16(0)
+        srat.u64(range.base)
+        srat.u64(range.byteCount)
+        srat.u32(0)
+        srat.u32(1)  // enabled
+        srat.u64(0)
+      }
+      children.append(writer.table("SRAT", revision: 3, srat.bytes))
+
+      // SLIT: the matrix, a row a node.
+      var slit = HostedACPIBody()
+      slit.u64(UInt64(nodes.topology.nodes.count))
+      slit.bytes.append(contentsOf: nodes.topology.distances)
+      children.append(writer.table("SLIT", revision: 1, slit.bytes))
     }
 
     var xsdt = HostedACPIBody()

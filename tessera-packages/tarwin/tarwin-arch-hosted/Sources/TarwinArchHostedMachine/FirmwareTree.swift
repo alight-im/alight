@@ -276,7 +276,11 @@ extension HostedMachine {
   /// `/thermal-zones` with their sensor, and the board's devices under
   /// `/soc`.
   ///
-  /// Nil, when the board cannot be described: no memory; memory, reserved
+  /// On a machine given memory nodes, each CPU and each `/memory` node
+  /// has its `numa-node-id`, and `/distance-map` has every pair's distance.
+  ///
+  /// Nil, when the board cannot be described: no memory; a memory range
+  /// that does not lie whole in one memory node's; memory, reserved
   /// or register ranges that overlap among themselves; a reserved range
   /// outside memory or registers inside it; a device with a name or a
   /// compatible string the format cannot hold, or a line the machine does
@@ -297,6 +301,7 @@ extension HostedMachine {
         device.line.map({ $0 >= 0 && $0 < lineCount }) ?? true
       else { return nil }
     }
+    guard let nodes = firmwareNodes(memory: memory) else { return nil }
 
     // Handles: the controller, then one a CPU, then the rest as they come.
     let controller = Self.firmwareInterruptControllerHandle
@@ -385,10 +390,29 @@ extension HostedMachine {
     if !board.entropySeed.isEmpty { tree.property("rng-seed", board.entropySeed) }
     tree.end()
 
-    for range in memory {
+    for (index, range) in memory.enumerated() {
       tree.begin("memory@\(hexadecimal(range.base))")
       tree.property("device_type", string: "memory")
       tree.property("reg", cells: HostedTreeWriter.pair(range.base) + HostedTreeWriter.pair(range.byteCount))
+      if let nodes { tree.property("numa-node-id", cell: nodes.nodeOfMemory[index]) }
+      tree.end()
+    }
+
+    if let nodes {
+      // Every pair, both ways: the distances need not be the same.
+      let count = nodes.topology.nodes.count
+      var matrix: [UInt32] = []
+      matrix.reserveCapacity(count * count * 3)
+      for from in 0..<count {
+        for to in 0..<count {
+          matrix.append(UInt32(from))
+          matrix.append(UInt32(to))
+          matrix.append(UInt32(nodes.topology.distances[from * count + to]))
+        }
+      }
+      tree.begin("distance-map")
+      tree.property("compatible", string: "numa-distance-map-v1")
+      tree.property("distance-matrix", cells: matrix)
       tree.end()
     }
 
@@ -416,6 +440,7 @@ extension HostedMachine {
       tree.property("reg", cell: UInt32(index))
       tree.property("enable-method", string: "psci")
       tree.property("phandle", cell: firstCPUHandle + UInt32(index))
+      if let nodes { tree.property("numa-node-id", cell: UInt32(nodes.nodeOfCPU[index])) }
       if !idleOfCPU[index].isEmpty { tree.property("cpu-idle-states", cells: idleOfCPU[index]) }
       if let cluster = cluster(ofCPU: index) {
         tree.property("operating-points-v2", cell: firstTableHandle + UInt32(cluster))

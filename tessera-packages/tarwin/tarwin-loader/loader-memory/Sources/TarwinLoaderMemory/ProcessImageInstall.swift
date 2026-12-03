@@ -1,0 +1,508 @@
+import TarwinLoader
+import TarwinLoaderKernel
+import TarwinMM
+import TarwinSecurity
+import TarwinSecurityKernel
+
+// The kernel's side of loading a process's images in turn (Tarwin.md
+// section 7.2 steps 1 to 5 and its last paragraph, section 11.2 step 1):
+// the `ProcessImageInstaller` of `ProcessImageSet` over the per-train image
+// cache and the memory manager. The set owns the order of a load (a
+// framework before the image that imports it, one refusal leaves nothing);
+// this is what each of its steps does to memory:
+//
+//   open     the framework of a module name is found and admitted by the
+//            kernel's `ProcessImageProvider` (steps 1 and 2), its loader
+//            records are inspected, and the process takes a hold on the
+//            image's instance in the cache, so a second process that loads
+//            the image shares the first one's code and template;
+//   install  the image is placed (section 13.9), its static TLS block is
+//            reserved in the process's layout, and it is bound and sealed
+//            with `loadBoundProcess`; the process's executable goes through
+//            `launchExecutable` instead, which also stores its entitlement
+//            record and checks its entry;
+//   remove   the process's mappings, clone and attachment of the instance
+//            go, with the entitlement record of an executable, the
+//            placement, and the TLS block when the image was the newest;
+//   close    the hold is given back to the cache and the image's pinned
+//            resources to the provider.
+//
+// Every image an operation refuses is left as the step before left it: an
+// open that fails holds nothing and keeps no resources, an install that
+// fails leaves no placement, TLS block, mapping or record. `lastRefusal`
+// says why the last install was refused, which the set reports only as
+// "refused". Calls run under the process's exclusion for its images; no
+// step's cost depends on how many images the process or the cache holds.
+
+/// What the kernel pins for one opened image, from `find` until `giveBack`.
+public struct ProcessImageResources<Machine: ImageDataMachine> {
+  /// The authenticated file.
+  public var file: UnsafeRawBufferPointer
+  /// Its executable segment, with the page index the loader keeps for it.
+  public var code: NativeExecutableSegment
+  /// The module name other images import the framework by; empty for an
+  /// executable.
+  public var name: UnsafeRawBufferPointer
+  /// The export index of the image's instance; nil for an executable.
+  public var exports: ImageExportIndex?
+  /// One element per import record of the image.
+  public var importAddresses: UnsafeMutableBufferPointer<UInt64>
+  /// The final protections of the image in this process, a byte a page of
+  /// its reservation.
+  public var plan: UnsafeMutableBufferPointer<UInt8>
+  /// The binder's plan storage, each buffer one element a page.
+  public var protection: ImageProtectionPlanBuffers
+  /// The reservation's size of zero bytes: the loader's writes are staged
+  /// in it. Its size is the size the image is placed with.
+  public var staging: UnsafeMutableRawBufferPointer
+  /// The process's record of its copy of the image's data.
+  public var data: UnsafeMutablePointer<ImageProcessData>
+  /// Reads the image's storage and revokes translations.
+  public var machine: Machine
+  /// The provider's own name for these resources.
+  public var token: UInt64
+
+  public init(
+    file: UnsafeRawBufferPointer, code: NativeExecutableSegment, name: UnsafeRawBufferPointer,
+    exports: ImageExportIndex?, importAddresses: UnsafeMutableBufferPointer<UInt64>,
+    plan: UnsafeMutableBufferPointer<UInt8>, protection: ImageProtectionPlanBuffers,
+    staging: UnsafeMutableRawBufferPointer, data: UnsafeMutablePointer<ImageProcessData>,
+    machine: Machine, token: UInt64
+  ) {
+    self.file = file
+    self.code = code
+    self.name = name
+    self.exports = exports
+    self.importAddresses = importAddresses
+    self.plan = plan
+    self.protection = protection
+    self.staging = staging
+    self.data = data
+    self.machine = machine
+    self.token = token
+  }
+}
+
+public enum ProcessImageFound<Machine: ImageDataMachine> {
+  /// The framework that provides the module for this process, with what
+  /// admission (section 7.2 steps 1 and 2) made of it. The resources are the
+  /// installer's until it gives them back, also when admission refused.
+  case found(LoaderExecutionAdmission, ProcessImageResources<Machine>)
+  /// No framework of that name is installed for this process to load.
+  case missing
+  /// The kernel has nothing left to pin another image with.
+  case exhausted
+}
+
+/// What the kernel supplies to load images into one process: where
+/// frameworks are, the image cache under its exclusion, the address-space
+/// placement and the binding installer of the machine.
+public protocol ProcessImageProvider {
+  associatedtype Machine: ImageDataMachine
+  associatedtype Binder: ImageProcessBinder
+
+  /// Find the framework that provides `module` for this process, judge it
+  /// (section 7.2 steps 1 and 2) and pin what a load of it needs. The bytes
+  /// of `module` are valid for the call only.
+  mutating func find(module: UnsafeRawBufferPointer) -> ProcessImageFound<Machine>
+
+  /// The image is closed: nothing reads its resources any more.
+  mutating func giveBack(_ resources: ProcessImageResources<Machine>)
+
+  /// `ImageInstanceCache.acquire` for the running train, under the cache's
+  /// exclusion.
+  mutating func acquire(_ code: NativeExecutableSegment) -> ImageInstanceAcquire
+
+  /// `ImageInstanceCache.release`, under the cache's exclusion.
+  mutating func release(_ hold: ImageInstanceHold) -> ImageInstanceRelease
+
+  /// Draw the image's randomized placement (section 13.9) and reserve it in
+  /// the process's address space: `bytes` long, which is the size of the
+  /// image's staging buffer. Nil when the process has no room.
+  mutating func place(_ resources: ProcessImageResources<Machine>, bytes: UInt64)
+    -> ImagePlacementReservation?
+
+  /// A placement no image is mapped in any more leaves the address space.
+  mutating func unplace(_ placement: ImagePlacementReservation)
+
+  /// The binding installer for the image in this process: the machine's
+  /// (`PlainImageBinder` or `ArmImageBinder`), with the image's role, its
+  /// resolved runtime bindings and scratch that is the binder's until the
+  /// install returns. `imports` holds the resolved address of every import,
+  /// `tls` the image's block in the process's static TLS layout. Nil
+  /// refuses the image.
+  mutating func binder(
+    for resources: ProcessImageResources<Machine>, directory: LoaderDirectory,
+    section: UnsafeRawBufferPointer, imports: UnsafeBufferPointer<UInt64>,
+    tls: ImageTLSReservation, context: ImageInitializerContext
+  ) -> Binder?
+}
+
+/// The process an executable is launched as (section 11.2 step 1).
+public struct ProcessImageOwner {
+  /// The process, as its protected entitlement record names it.
+  public var process: UInt64
+  /// The entitlement ceiling of its job (section 9.5).
+  public var jobCeiling: UInt64
+
+  public init(process: UInt64, jobCeiling: UInt64) {
+    self.process = process
+    self.jobCeiling = jobCeiling
+  }
+}
+
+/// Why the last install was refused.
+public enum ProcessImageInstallRefusal {
+  /// The image is not one this installer has open, or it is installed.
+  case notOpen
+  /// The process's address space has no room for the image.
+  case noPlacement
+  /// The image's thread-local block could not be reserved; `tlsExhausted`
+  /// is `TVISA-RT-0003`.
+  case threadLocals(ImageTLSReservationResult)
+  /// The kernel made no binder for the image.
+  case noBinder
+  /// A framework could not be loaded and bound.
+  case load(ImageBoundLoad)
+  /// The executable could not be launched.
+  case launch(ImageProcessLaunch)
+}
+
+/// One opened image of the process.
+struct ProcessOpenImage<Machine: ImageDataMachine> {
+  var resources: ProcessImageResources<Machine>
+  var admission: LoaderExecutionAdmission
+  var image: InspectedImage
+  var directory: LoaderDirectory
+  var section: UnsafeRawBufferPointer
+  var hold: ImageInstanceHold
+  var owner: ProcessImageOwner?
+  var placement: ImagePlacementReservation? = nil
+  var bound: ImageBoundProcess? = nil
+  var launched: ImageProcessLaunched? = nil
+  var tls: ImageTLSReservation? = nil
+  /// The process's TLS layout before this image's block was reserved.
+  var layoutBefore: StaticTLSLayout? = nil
+  /// The images installed before and after this one.
+  var older = -1
+  var newer = -1
+}
+
+/// Pinned storage of one image a process can have open. The installer alone
+/// reads it.
+public struct ProcessImageSlot<Machine: ImageDataMachine> {
+  var open: ProcessOpenImage<Machine>? = nil
+  var nextFree = -1
+  public init() {}
+}
+
+public struct ProcessImageMemoryInstaller<Port: ProtectedMemoryPort, Provider: ProcessImageProvider>:
+  ProcessImageInstaller
+{
+  public typealias Image = Int
+  public typealias Machine = Provider.Machine
+
+  public let protected: KernelProtectedData<Port>
+  public var provider: Provider
+  /// Which thread runs the initializers of the images installed from now
+  /// on: the main thread for the images of process creation, the loading
+  /// thread afterwards.
+  public var context: ImageInitializerContext
+  /// One page of scratch, the installer's during each call.
+  public var frame: UnsafeMutableBufferPointer<UInt8>
+  /// Why the last `install` returned nil.
+  public private(set) var lastRefusal: ProcessImageInstallRefusal? = nil
+  /// Images open: holds on the cache.
+  public private(set) var openCount = 0
+
+  private let slots: UnsafeMutableBufferPointer<ProcessImageSlot<Machine>>
+  private let objects: UnsafePointer<MemoryObjectSpace>
+  private let space: UnsafePointer<UserAddressSpace>
+  private let layout: UnsafeMutablePointer<StaticTLSLayout>
+  private var free = -1
+  /// The image installed last and not removed.
+  private var newest = -1
+
+  /// The installer of one process over storage the caller pins for the
+  /// process's lifetime: `slots` bounds the images the process can have
+  /// open, `layout` is the process's static TLS layout.
+  public init(
+    protected: KernelProtectedData<Port>, provider: Provider,
+    slots: UnsafeMutableBufferPointer<ProcessImageSlot<Machine>>,
+    objects: UnsafePointer<MemoryObjectSpace>, space: UnsafePointer<UserAddressSpace>,
+    layout: UnsafeMutablePointer<StaticTLSLayout>, frame: UnsafeMutableBufferPointer<UInt8>,
+    context: ImageInitializerContext = .processMainThread
+  ) {
+    self.protected = protected
+    self.provider = provider
+    self.slots = slots
+    self.objects = objects
+    self.space = space
+    self.layout = layout
+    self.frame = frame
+    self.context = context
+    for at in slots.indices {
+      slots[at] = ProcessImageSlot()
+      slots[at].nextFree = at + 1 < slots.count ? at + 1 : -1
+    }
+    free = slots.isEmpty ? -1 : 0
+  }
+
+  private func opened(_ image: Int) -> ProcessOpenImage<Machine>? {
+    guard image >= 0, image < slots.count else { return nil }
+    return slots[image].open
+  }
+
+  private func target(_ open: ProcessOpenImage<Machine>, base: UInt64) -> ImageProcessTarget {
+    ImageProcessTarget(space: space, base: base, data: open.resources.data)
+  }
+
+  /// Take the resources of a judged image into a slot, with a hold on its
+  /// instance. Anything but `.opened` leaves the resources with the
+  /// provider and nothing held.
+  private mutating func adopt(
+    _ admission: LoaderExecutionAdmission, _ resources: ProcessImageResources<Machine>,
+    owner: ProcessImageOwner?
+  ) -> ProcessImageOpen<Int> {
+    let image: InspectedImage
+    switch admission {
+    case .refused(let refusal):
+      provider.giveBack(resources)
+      return .refused(refusal)
+    case .admitted(let admitted, _): image = admitted
+    }
+    let slot = free
+    guard slot >= 0 else {
+      provider.giveBack(resources)
+      return .exhausted
+    }
+    // The records are read from the admitted file and nowhere else.
+    guard let range = image.loaderRecords, range.lowerBound >= 0,
+      range.upperBound <= resources.file.count, range.lowerBound <= range.upperBound,
+      (owner == nil) == (resources.exports != nil),
+      (owner == nil) != resources.name.isEmpty
+    else {
+      provider.giveBack(resources)
+      return .refused(.invalid)
+    }
+    let section = UnsafeRawBufferPointer(rebasing: resources.file[range])
+    guard
+      let directory = inspectLoaderRecords(
+        section, addressLimit: UInt64(resources.staging.count))
+    else {
+      provider.giveBack(resources)
+      return .refused(.invalid)
+    }
+    guard case .held(let hold) = provider.acquire(resources.code) else {
+      provider.giveBack(resources)
+      return .exhausted
+    }
+    free = slots[slot].nextFree
+    slots[slot].nextFree = -1
+    slots[slot].open = ProcessOpenImage(
+      resources: resources, admission: admission, image: image, directory: directory,
+      section: section, hold: hold, owner: owner)
+    openCount += 1
+    return .opened(
+      slot, ProcessImageRecords(directory: directory, section: section, name: resources.name))
+  }
+
+  /// Open the process's executable, which the caller found and judged.
+  /// `.opened` carries what `ProcessImageSet.load` takes; the set closes the
+  /// image when it refuses the load and at `unloadAll`. The resources are
+  /// the installer's from this call on, whatever it answers.
+  public mutating func openExecutable(
+    _ admission: LoaderExecutionAdmission, resources: ProcessImageResources<Machine>,
+    owner: ProcessImageOwner
+  ) -> ProcessImageOpen<Int> {
+    adopt(admission, resources, owner: owner)
+  }
+
+  public mutating func open(module: UnsafeRawBufferPointer) -> ProcessImageOpen<Int> {
+    // Nothing is found, judged or pinned for an image there is no slot for.
+    guard free >= 0 else { return .exhausted }
+    switch provider.find(module: module) {
+    case .missing: return .missing
+    case .exhausted: return .exhausted
+    case .found(let admission, let resources):
+      return adopt(admission, resources, owner: nil)
+    }
+  }
+
+  public mutating func importAddresses(of image: Int) -> UnsafeMutableBufferPointer<UInt64>? {
+    opened(image)?.resources.importAddresses
+  }
+
+  public mutating func install(_ image: Int, imports: UnsafeBufferPointer<UInt64>)
+    -> ProcessImageInstalled?
+  {
+    guard var open = opened(image), open.bound == nil else {
+      lastRefusal = .notOpen
+      return nil
+    }
+    let bytes = UInt64(open.resources.staging.count)
+    guard let placement = provider.place(open.resources, bytes: bytes) else {
+      lastRefusal = .noPlacement
+      return nil
+    }
+    // The block is reserved in a copy of the layout: a refused image leaves
+    // the process's layout as it was.
+    let before = layout.pointee
+    var staged = before
+    let reserved: ImageTLSReservationResult
+    switch context {
+    case .processMainThread:
+      if let made = reserveInitialImageTLS(open.image, file: open.resources.file, layout: &staged) {
+        reserved = .reserved(made)
+      } else {
+        reserved = .invalid
+      }
+    case .loadingThread:
+      reserved = lateImageTLSReservation(open.image, file: open.resources.file, layout: &staged)
+    }
+    guard case .reserved(let tls) = reserved else {
+      provider.unplace(placement)
+      lastRefusal = .threadLocals(reserved)
+      return nil
+    }
+    guard
+      var binder = provider.binder(
+        for: open.resources, directory: open.directory, section: open.section, imports: imports,
+        tls: tls, context: context)
+    else {
+      provider.unplace(placement)
+      lastRefusal = .noBinder
+      return nil
+    }
+
+    let target = target(open, base: placement.range.lowerBound)
+    let bound: ImageBoundProcess
+    if let owner = open.owner {
+      let launch = protected.launchExecutable(
+        owner: owner.process, admission: open.admission, jobCeiling: owner.jobCeiling,
+        file: open.resources.file, code: open.resources.code, train: open.hold.train,
+        plan: open.resources.plan, protection: open.resources.protection, objects: objects,
+        storage: open.hold.storage, target: target, placement: placement,
+        staging: open.resources.staging, frame: frame, machine: &open.resources.machine,
+        binder: &binder)
+      guard case .launched(let launched) = launch else {
+        slots[image].open = open
+        provider.unplace(placement)
+        lastRefusal = .launch(launch)
+        return nil
+      }
+      open.launched = launched
+      bound = launched.process
+    } else {
+      let load = protected.loadBoundProcess(
+        open.image, file: open.resources.file, code: open.resources.code,
+        train: open.hold.train, plan: open.resources.plan,
+        protection: open.resources.protection, objects: objects, storage: open.hold.storage,
+        target: target, placement: placement, staging: open.resources.staging, frame: frame,
+        machine: &open.resources.machine, binder: &binder)
+      guard case .loaded(let made) = load else {
+        slots[image].open = open
+        provider.unplace(placement)
+        lastRefusal = .load(load)
+        return nil
+      }
+      bound = made
+    }
+
+    layout.pointee = staged
+    open.placement = placement
+    open.bound = bound
+    open.tls = tls
+    open.layoutBefore = before
+    open.older = newest
+    open.newer = -1
+    if newest >= 0 { slots[newest].open?.newer = image }
+    newest = image
+    slots[image].open = open
+    lastRefusal = nil
+    return ProcessImageInstalled(
+      placement: placement, exports: open.resources.exports, registration: bound.registration)
+  }
+
+  public mutating func remove(_ image: Int) {
+    guard var open = opened(image), let bound = open.bound, let placement = open.placement
+    else { return }
+    let target = target(open, base: placement.range.lowerBound)
+    let plan = UnsafeBufferPointer(open.resources.plan)
+    if let launched = open.launched {
+      _ = protected.endLaunchedProcess(
+        launched, code: open.resources.code, plan: plan, objects: objects,
+        storage: open.hold.storage, target: target, frame: frame,
+        machine: &open.resources.machine)
+    } else {
+      _ = protected.unloadProcess(
+        bound.instance, code: open.resources.code, protections: plan, objects: objects,
+        storage: open.hold.storage, target: target, frame: frame,
+        machine: &open.resources.machine)
+    }
+    provider.unplace(placement)
+    // The newest image's block is the end of the layout: the layout goes
+    // back to what it was. An older image's block stays reserved, as blocks
+    // after it were laid out from it.
+    if newest == image {
+      if let before = open.layoutBefore { layout.pointee = before }
+      newest = open.older
+    }
+    if open.older >= 0 { slots[open.older].open?.newer = open.newer }
+    if open.newer >= 0 {
+      slots[open.newer].open?.older = open.older
+      // The next image's "before" included this block; it keeps it.
+    }
+    open.placement = nil
+    open.bound = nil
+    open.launched = nil
+    open.tls = nil
+    open.layoutBefore = nil
+    open.older = -1
+    open.newer = -1
+    slots[image].open = open
+  }
+
+  public mutating func close(_ image: Int) {
+    guard opened(image) != nil else { return }
+    remove(image)
+    guard let open = slots[image].open else { return }
+    _ = provider.release(open.hold)
+    provider.giveBack(open.resources)
+    slots[image].open = nil
+    slots[image].nextFree = free
+    free = image
+    openCount -= 1
+  }
+
+  /// The launch of the process's executable, once installed: its entry
+  /// address and its entitlement record (section 11.2 step 1).
+  public func launched(_ image: Int) -> ImageProcessLaunched? { opened(image)?.launched }
+
+  /// The process's hold on an installed image's instance.
+  public func instance(of image: Int) -> ImageProcessInstance? { opened(image)?.bound?.instance }
+
+  /// An installed image's part of the main thread's static TLS area, for
+  /// `ProcessMainThreadArea.make`.
+  public func threadLocals(of image: Int) -> ProcessTLSImage? {
+    guard let open = opened(image), open.bound != nil, let tls = open.tls else { return nil }
+    return ProcessTLSImage(
+      reservation: tls, data: UnsafePointer(open.resources.data),
+      protections: UnsafeBufferPointer(open.resources.plan))
+  }
+
+  /// The code mapping of an installed image, for `populateImageCode` and
+  /// for a code-page fault in it. `frame` is one page of scratch that is
+  /// the mapping's alone.
+  public func mapping(of image: Int, frame: UnsafeMutableBufferPointer<UInt8>)
+    -> ImageInstanceMapping<Machine>?
+  {
+    guard let open = opened(image), let bound = open.bound else { return nil }
+    return ImageInstanceMapping(
+      of: bound.instance, code: open.resources.code, objects: objects,
+      storage: open.hold.storage, frame: frame, machine: open.resources.machine)
+  }
+
+  /// The executable segment of an open image, with its page index.
+  public func code(of image: Int) -> NativeExecutableSegment? { opened(image)?.resources.code }
+}
