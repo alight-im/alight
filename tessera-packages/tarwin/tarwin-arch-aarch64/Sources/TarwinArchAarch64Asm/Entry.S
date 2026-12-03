@@ -1,7 +1,8 @@
 /*
  * Tarwin aarch64 privileged entry and machine-context primitives.
  *
- * This file is the only aarch64 assembly implementation in the kernel.  It
+ * This file and Memory.S (the memory routines compiled code calls) are the
+ * only aarch64 assembly implementation in the kernel.  It
  * is empty for non-aarch64 host tools; the freestanding aarch64 kernel build
  * defines __aarch64__ through the target assembler.
  */

@@ -49,16 +49,6 @@ public enum RegistryDelta: Equatable {
   case snapshot(UInt64, [RegistryNode])
   case changes(UInt64, [RegistryEvent])
 }
-public struct GroupLease: Equatable, Sendable {
-  public let node: UInt64, group: UInt64, process: UInt64, epoch: UInt64
-
-  public init(node: UInt64, group: UInt64, process: UInt64, epoch: UInt64) {
-    self.node = node
-    self.group = group
-    self.process = process
-    self.epoch = epoch
-  }
-}
 public protocol GroupTeardown: ~Copyable {
   mutating func maskInterrupts(group: UInt64) -> Bool
   mutating func revokeMaps(group: UInt64) -> Bool

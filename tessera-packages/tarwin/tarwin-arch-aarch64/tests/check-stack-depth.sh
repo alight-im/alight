@@ -68,11 +68,16 @@ refused "$out/exact.o.missing" 'cannot read'
 # its composition's: where its boot code loads SP and what its threads run.
 clang --target=aarch64-none-elf -c "$here/ContextSwitchProbe/Boot.S" -o "$out/Boot.o"
 clang --target=aarch64-none-elf -c "$root/Sources/TarwinArchAarch64Asm/Entry.S" -o "$out/Entry.o"
-ld.lld -e _start -Ttext=0x40080000 "$out/Boot.o" "$out/Entry.o" -o "$out/probe.elf"
+clang --target=aarch64-none-elf -c "$root/Sources/TarwinArchAarch64Asm/Memory.S" -o "$out/Memory.o"
+ld.lld -e _start -Ttext=0x40080000 "$out/Boot.o" "$out/Entry.o" "$out/Memory.o" \
+  -o "$out/probe.elf"
 refused "$out/probe.elf" 'tarwin_vector_common changes the stack pointer'
 cat "$root/Sources/TarwinArchAarch64Asm/stack-depth.annotations" >"$out/probe.annotations"
 cat "$here/ContextSwitchProbe/stack-depth.annotations" >>"$out/probe.annotations"
 "$tool" "$out/probe.elf" --annotations "$out/probe.annotations" | tee "$out/log"
 grep -E '^stack depth [0-9]+ of 32768 bytes' "$out/log" >/dev/null
+# The memory routines are in that image and needed no annotation: they are
+# leaves that leave SP alone.
+llvm-nm "$out/probe.elf" | grep -E ' T memcpy$' >/dev/null
 
 echo "aarch64 stack depth: exact fixture depth, 80% boundary and every refusal passed"
