@@ -1,4 +1,87 @@
 # Tarwin specification audit
+Round 163, first increment, at 18031: fold the Tarwin-affecting landed
+changes of 18015 to 18031. They are 18016 (the device-sleep log clock
+composition is corrected for the serialized noncopyable boundary:
+`DeviceSleepLogClock` is itself `~Copyable`, so the composition link that
+`DeviceSleepLogLink` wraps can expose the Monotonic clock used for kernel-log
+records while remaining a noncopyable device-manager link and keeping that
+clock distinct from Boot-time device deadlines; sections 26 and 28),
+18017 (boot-set detached-signature preparation is streaming: the generic
+byte-source form digests the complete immutable archive through exactly the
+consumer's BLAKE3 composition without copying it as a whole, the in-memory
+form remains only a convenience wrapper and is byte-identical across a digest
+chunk boundary, and `tarwin-image-bootsign` reads the archive through one
+bounded 64 KiB file window, refusing the transcript after a short or failing
+read rather than signing bytes the file did not contain; sections 6, 7 and
+36),
+18018 (event endpoint publication rollback is total, recorded centrally as
+EV-001: if a composition error defeats capacity preflight, failed move
+installation drops the unpublished grant, closes any already installed first
+endpoint name before it can escape the locked publication edge, restores both
+endpoints' pre-publication signal words and returns `.limit`, while event
+resolution drops its temporary pin without a kernel trap; section 9),
+18023 (the hosted Mosaic Metal composition gains `MosaicMetalOutput`, the
+serialized compositor owner of one output's private Metal backbuffer pool:
+registration validates exact mode extent and rejects backing-identity or
+texture-object aliasing, acquisition is direct-indexed with a never-reset
+per-slot nonce that makes copied proofs stale, copy completion polls the
+bound composition's exact GPU completion receipts, a copy failure leaves the
+slot acquired because uncertain backing still requires positive drain
+evidence, latch atomically retires the replaced scanout use and hit map while
+making the new input map live, and after generation retirement an old
+acquired backing can finish its one drain transition but never latch or
+acquire again; hosted tests drive complete frames through real Metal
+composition and compare scanout pixels and hit geometry; section 22),
+18024 (the platform embedded gate now compiles the large-message
+copy-on-write IPC composition beside the memory and syscall provider modules
+it joins, allocation-free for aarch64, x86-64 and RISC-V kernel targets, so
+the split composition cannot regress to host-only type-checking while the
+core IPC objects remain freestanding; sections 8, 16 and 34),
+18025 (the Ethernet link mechanism becomes fixed memory, recorded centrally
+as NET-121: `EthernetLinkCore` formats its keyed pending-next-hop index,
+per-hop packet queues, destination-unreachable ring, input tag-removal
+scratch and output framing scratch in owner-supplied word and byte memory
+fixed before the link exists, every held packet occupies one owner-configured
+fixed packet slot, route state remains the owner-supplied
+`EthernetRouteTable`, neighbor runtimes remain composition-owned behind the
+serialized synchronous `EthernetLinkRuntimes` surface, and the hosted facade
+keeps class, array, allocation and packet-copy forms outside the kernel
+profile; sections 8 and 21),
+18029 (compressed-shard evacuation target selection is indexed: a pool
+supplied with exact free-byte bucket heads chooses the best-fit target
+through a fixed architecture-sized bitset and one bucket head instead of
+scanning shard geometry, suppresses the victim so it cannot become its own
+target as bytes move out, executes a bounded pass over at most 32 distinct
+occupants without allocation, moves immutable compressed bytes without
+changing compressed-page identities or owner slots, reports exact movement
+and exhaustion evidence, and is the production operation the memory kernel
+uses for bounded maintenance quanta; sections 13 and 14),
+18031 (hosted zoned-block validation proves cross-queue write-pointer
+ordering: a later write in the same zone does not reach even an empty
+hardware queue carrying the more urgent write before the earlier write
+completes, and the scheduler model now compares random zoned workloads with
+the issuance rule through partial zones, zone-management operations, flush
+barriers, cancellation and restart replay; section 20).
+
+Sequences 18015, 18020, 18021, 18022, 18027 and 18028 are KiOS
+implementation work with no Tarwin implementation change in their landed
+paths. Sequence 18019 is mirror documentation and release metadata
+automation with no Tarwin implementation change. Sequence 18026 is release
+continuous-integration automation with no Tarwin implementation change.
+Sequence 18030 is the previous Tarwin documentation audit fold itself.
+Sequences after 18031 remain unaudited. Run here: nothing; every fold is
+read-only source evidence. No status word changed. No specification text
+changed; the coverage evidence update and the implementation-decision copies
+are recorded in their own files.
+
+Decision-log integrity in this increment: EV-001 is copied verbatim from
+`tarwin-object/decisions.md`; NET-121 is recast from the tarwin-net mechanism
+documentation because tarwin-net has no package decision table. GP-028
+already covers the portable output-generation ownership decision that
+`MosaicMetalOutput` binds, so no duplicate GPU row is added. The central
+ledger's remaining duplicate identifiers AR-045, RC-014 and SY-001 still
+require implementer renumbering.
+
 Round 162, first increment, at 18014: fold the Tarwin-affecting landed
 changes of 17986 to 18014. They are 17986 (aarch64 PSCI mechanism admission
 now binds its complete firmware evidence to the immutable handoff memory
