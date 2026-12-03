@@ -26,9 +26,10 @@ the flushes in order, and the pending replays in order. Accepting, issuing and
 completing an operation cost a few tree levels plus the operations whose
 blocks it overlaps; a restart and a removal visit each scheduled operation
 once. Per-queue state lives in the slab too, so a slab holds at least one slot
-per hardware queue. `PortBlockQueue.cancel` still walks the slab to find the
-reservation a port operation names, because `IoReservation` exposes no
-attachment to index by.
+per hardware queue. `PortBlockQueue` reserves each completion-port operation with the
+block operation's ID as its attachment, so `cancel` finds the slot through the
+ID index and then compares the whole token; its cost does not follow the slab
+(`testCancelCostDoesNotGrowWithTheStandingOperations`).
 
 `SchedulerModelTests` holds the ordering rule written as a full rescan and
 checks, on random workloads over several queues, depths and class mixes with

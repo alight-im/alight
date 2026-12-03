@@ -6,6 +6,7 @@ let package = Package(
   products: [
     .library(name: "ProbeAnalysis", targets: ["ProbeAnalysis"]),
     .library(name: "ProbeFrontend", targets: ["ProbeFrontend"]),
+    .library(name: "ProbeLink", targets: ["ProbeLink"]),
   ],
   dependencies: [.package(path: ".."), .package(path: "../../tarwin-security")],
   targets: [
@@ -21,6 +22,17 @@ let package = Package(
         "ProbeAnalysis",
         .product(name: "TarwinProbe", package: "tarwin-probe"),
       ]),
+    .target(
+      name: "ProbeLink",
+      dependencies: [.product(name: "TarwinProbe", package: "tarwin-probe")]),
+    .testTarget(
+      name: "ProbeLinkTests",
+      dependencies: [
+        "ProbeLink", "ProbeFrontend", "ProbeAnalysis",
+        .product(name: "TarwinProbe", package: "tarwin-probe"),
+        .product(name: "TarwinProbeEntries", package: "tarwin-probe"),
+      ],
+      path: "tests/ProbeLinkTests"),
     .testTarget(
       name: "ProbeFrontendTests", dependencies: ["ProbeFrontend"],
       path: "tests/ProbeFrontendTests", exclude: ["Fixtures"]),

@@ -1,0 +1,563 @@
+import TarwinProbe
+
+// §27.4 rule 1, between the verifier and the image emitter: the probe linker.
+// The Swift compiler's object for a verified probe module still has
+// relocations, calls to the kernel helpers by name and whatever else the
+// compiler put in the object. This turns it into the "fully linked" text the
+// canonical image carries (PR-016): position independent, no relocation left,
+// nothing writable, nothing the entry does not reach (PR-039, PR-040).
+//
+// Layout of the text:
+//
+//     0    entry veneer: the landing pad, then a jump to `tarwin_probe_entry`
+//     16   seven helper stubs of 16 bytes, in `ProbeHelper` order; each jumps
+//          to the address in its slot of the helper vector below the text
+//     128  the sections the entry reaches, in the order they are reached
+
+public enum ProbeLinkRefusal: Equatable, Sendable {
+  /// Not a little-endian ELF64 relocatable object for the architecture, or
+  /// its tables do not lie inside the file.
+  case malformed
+  /// No global function `tarwin_probe_entry` in an executable section.
+  case entryMissing
+  /// The entry reaches a symbol that is neither in the object nor a helper.
+  case unresolved(String)
+  /// The entry reaches a section that is writable, has no file bytes, is
+  /// thread-local or is not loaded at all.
+  case section(String)
+  /// A relocation kind the linker does not apply: anything that needs the
+  /// load address, a table the image does not have, or bytes removed.
+  case relocation(section: String, kind: UInt32)
+  /// A relocation's place or target is outside its section, misaligned or out
+  /// of the instruction's reach.
+  case reach(section: String, offset: UInt64)
+  /// The linked text is larger than a probe may be.
+  case tooLarge
+}
+
+public enum ProbeLinkResult: Equatable, Sendable {
+  case linked(code: [UInt8], entryOffset: UInt64)
+  case refused(ProbeLinkRefusal)
+}
+
+extension ProbeHelper {
+  /// The symbol a probe module calls (PR-035).
+  public var symbol: String {
+    switch self {
+    case .mapLoad: return "tarwin_probe_map_load"
+    case .mapStore: return "tarwin_probe_map_store"
+    case .hashLookup: return "tarwin_probe_hash_lookup"
+    case .hashInsert: return "tarwin_probe_hash_insert"
+    case .hashErase: return "tarwin_probe_hash_erase"
+    case .ringEmit: return "tarwin_probe_ring_emit"
+    case .packetRead: return "tarwin_probe_packet_read"
+    }
+  }
+}
+
+public enum ProbeLinkLayout {
+  /// Bytes of the entry veneer and of each helper stub.
+  public static let stubBytes: UInt64 = 16
+  /// Where the first reached section starts.
+  public static let headerBytes: UInt64 = stubBytes * (1 + ProbeHelperVector.slots)
+  /// Largest linked text. Every stub and veneer reaches its target within
+  /// this distance on all three architectures.
+  public static let maximumBytes: UInt64 = 1 << 20
+
+  public static func stubOffset(_ helper: ProbeHelper) -> UInt64 {
+    stubBytes * (1 + helper.rawValue)
+  }
+}
+
+private struct Section {
+  var name: String
+  var type: UInt32
+  var flags: UInt64
+  var offset: UInt64
+  var size: UInt64
+  var alignment: UInt64
+  var link: UInt32
+  var info: UInt32
+  var entrySize: UInt64
+}
+
+private struct Symbol {
+  var name: UInt32
+  var info: UInt8
+  var section: UInt16
+  var value: UInt64
+}
+
+private struct Relocation {
+  var offset: UInt64
+  var kind: UInt32
+  var symbol: UInt32
+  var addend: Int64
+}
+
+private struct Refused: Error {
+  let refusal: ProbeLinkRefusal
+}
+
+private struct Linker {
+  let object: [UInt8]
+  let architecture: ProbeArchitecture
+  var sections: [Section] = []
+  var symbols: [Symbol] = []
+  var strings: (offset: UInt64, size: UInt64) = (0, 0)
+  /// Relocations of each section, by section index.
+  var relocations: [Int: [Relocation]] = [:]
+  /// Where each reached section starts in the text.
+  var placed: [Int: UInt64] = [:]
+  var order: [Int] = []
+  var text: [UInt8] = []
+  /// The helper each undefined symbol's name offset stands for.
+  var helperNames: [UInt32: ProbeHelper] = [:]
+
+  init(_ object: [UInt8], _ architecture: ProbeArchitecture) {
+    self.object = object
+    self.architecture = architecture
+  }
+
+  // MARK: Reading the object
+
+  func inside(_ offset: UInt64, _ size: UInt64) -> Bool {
+    offset <= UInt64(object.count) && size <= UInt64(object.count) - offset
+  }
+
+  func read(_ at: UInt64, _ bytes: UInt64) -> UInt64 {
+    var value: UInt64 = 0
+    var index: UInt64 = 0
+    while index < bytes {
+      value |= UInt64(object[Int(at + index)]) << (index * 8)
+      index += 1
+    }
+    return value
+  }
+
+  func string(_ table: (offset: UInt64, size: UInt64), _ at: UInt64) -> String {
+    guard at < table.size else { return "" }
+    var end = at
+    while end < table.size && object[Int(table.offset + end)] != 0 { end += 1 }
+    return String(
+      decoding: object[Int(table.offset + at)..<Int(table.offset + end)], as: UTF8.self)
+  }
+
+  mutating func parse() throws(Refused) {
+    let malformed = Refused(refusal: .malformed)
+    guard object.count >= 64, read(0, 4) == 0x464c_457f, object[4] == 2, object[5] == 1,
+      read(16, 2) == 1, read(18, 2) == probeELFMachine(architecture), read(58, 2) == 64
+    else { throw malformed }
+    let table = read(40, 8)
+    let count = read(60, 2)
+    let names = read(62, 2)
+    guard count != 0, names < count, inside(table, count * 64) else { throw malformed }
+    var index: UInt64 = 0
+    while index < count {
+      let at = table + index * 64
+      let section = Section(
+        name: "", type: UInt32(read(at + 4, 4)), flags: read(at + 8, 8),
+        offset: read(at + 24, 8), size: read(at + 32, 8), alignment: read(at + 48, 8),
+        link: UInt32(read(at, 4)), info: UInt32(read(at + 44, 4)), entrySize: read(at + 56, 8))
+      // A section without file bytes (NOBITS) names no range of the file.
+      if section.type != 8 && !inside(section.offset, section.size) { throw malformed }
+      sections.append(section)
+      index += 1
+    }
+    let nameTable = (offset: sections[Int(names)].offset, size: sections[Int(names)].size)
+    guard sections[Int(names)].type == 3 else { throw malformed }
+    index = 0
+    while index < count {
+      // `link` was read from the name field above; restore the real link.
+      let at = table + index * 64
+      sections[Int(index)].name = string(nameTable, UInt64(sections[Int(index)].link))
+      sections[Int(index)].link = UInt32(read(at + 40, 4))
+      index += 1
+    }
+    for section in sections {
+      if section.type == 2 {
+        guard symbols.isEmpty, section.entrySize == 24, section.size % 24 == 0,
+          Int(section.link) < sections.count, sections[Int(section.link)].type == 3
+        else { throw malformed }
+        strings = (sections[Int(section.link)].offset, sections[Int(section.link)].size)
+        var at = section.offset
+        while at < section.offset + section.size {
+          symbols.append(
+            Symbol(
+              name: UInt32(read(at, 4)), info: object[Int(at + 4)],
+              section: UInt16(read(at + 6, 2)), value: read(at + 8, 8)))
+          at += 24
+        }
+      } else if section.type == 4 {
+        guard section.entrySize == 24, section.size % 24 == 0,
+          Int(section.info) < sections.count, relocations[Int(section.info)] == nil
+        else { throw malformed }
+        var list: [Relocation] = []
+        list.reserveCapacity(Int(section.size / 24))
+        var at = section.offset
+        while at < section.offset + section.size {
+          let info = read(at + 8, 8)
+          // An addend beyond any text offset names nothing in a probe.
+          let addend = Int64(bitPattern: read(at + 16, 8))
+          guard addend >= -(1 << 32), addend <= 1 << 32, read(at, 8) <= 1 << 32 else {
+            throw malformed
+          }
+          list.append(
+            Relocation(
+              offset: read(at, 8), kind: UInt32(info & 0xffff_ffff), symbol: UInt32(info >> 32),
+              addend: Int64(bitPattern: read(at + 16, 8))))
+          at += 24
+        }
+        relocations[Int(section.info)] = list
+      } else if section.type == 9 {
+        // REL relocations carry their addends in the instruction; none of
+        // the three targets uses them.
+        throw malformed
+      }
+    }
+  }
+
+  // MARK: Reachability and layout
+
+  /// The helper a symbol names, when it is undefined in the object.
+  func helper(_ symbol: Symbol) -> ProbeHelper? { helperNames[symbol.name] }
+
+  /// Resolve the undefined symbols that name helpers, once.
+  mutating func findHelpers() {
+    for symbol in symbols where symbol.section == 0 && helperNames[symbol.name] == nil {
+      let name = string(strings, UInt64(symbol.name))
+      for helper in ProbeHelper.allCases where helper.symbol == name {
+        helperNames[symbol.name] = helper
+      }
+    }
+  }
+
+  mutating func place(_ index: Int) throws(Refused) {
+    if placed[index] != nil { return }
+    let section = sections[index]
+    // Loaded, with file bytes, not writable, not thread-local.
+    guard section.type == 1, section.flags & 2 != 0, section.flags & 1 == 0,
+      section.flags & 0x400 == 0
+    else { throw Refused(refusal: .section(section.name)) }
+    let alignment = max(section.alignment, architecture == .x64 ? 1 : 2)
+    guard alignment & (alignment - 1) == 0, alignment <= 0x1000 else {
+      throw Refused(refusal: .section(section.name))
+    }
+    let start = (UInt64(text.count) + alignment - 1) & ~(alignment - 1)
+    guard start + section.size <= ProbeLinkLayout.maximumBytes else {
+      throw Refused(refusal: .tooLarge)
+    }
+    pad(to: start)
+    text.append(contentsOf: object[Int(section.offset)..<Int(section.offset + section.size)])
+    placed[index] = start
+    order.append(index)
+  }
+
+  /// Fill with instructions that trap, so padding is never a way through.
+  mutating func pad(to offset: UInt64) {
+    while UInt64(text.count) < offset { text.append(architecture == .x64 ? 0xcc : 0) }
+  }
+
+  mutating func reach(from entry: Int) throws(Refused) {
+    try place(entry)
+    var next = 0
+    while next < order.count {
+      let index = order[next]
+      next += 1
+      guard let list = relocations[index] else { continue }
+      for relocation in list {
+        guard Int(relocation.symbol) < symbols.count else { throw Refused(refusal: .malformed) }
+        let symbol = symbols[Int(relocation.symbol)]
+        if ignored(relocation.kind) { continue }
+        if symbol.section == 0 {
+          if helper(symbol) == nil {
+            throw Refused(refusal: .unresolved(string(strings, UInt64(symbol.name))))
+          }
+        } else if symbol.section >= 0xff00 || Int(symbol.section) >= sections.count {
+          throw Refused(refusal: .unresolved(string(strings, UInt64(symbol.name))))
+        } else {
+          try place(Int(symbol.section))
+        }
+      }
+    }
+  }
+
+  /// Relocations that only permit an optimisation the linker does not make.
+  func ignored(_ kind: UInt32) -> Bool {
+    switch architecture {
+    case .rv64: return kind == 51 || kind == 0  // R_RISCV_RELAX, R_RISCV_NONE
+    case .aarch64: return kind == 0 || kind == 256  // R_AARCH64_NONE
+    case .x64: return kind == 0  // R_X86_64_NONE
+    }
+  }
+
+  /// Text offset a symbol stands for.
+  func address(_ symbol: Symbol) -> UInt64? {
+    if symbol.section == 0 {
+      guard let helper = helper(symbol) else { return nil }
+      return ProbeLinkLayout.stubOffset(helper)
+    }
+    guard let base = placed[Int(symbol.section)],
+      symbol.value <= sections[Int(symbol.section)].size
+    else { return nil }
+    return base + symbol.value
+  }
+
+  // MARK: Writing instructions
+
+  func word(_ at: UInt64, _ bytes: UInt64) -> UInt64 {
+    var value: UInt64 = 0
+    var index: UInt64 = 0
+    while index < bytes {
+      value |= UInt64(text[Int(at + index)]) << (index * 8)
+      index += 1
+    }
+    return value
+  }
+
+  mutating func put(_ at: UInt64, _ value: UInt64, _ bytes: UInt64) {
+    var index: UInt64 = 0
+    while index < bytes {
+      text[Int(at + index)] = UInt8((value >> (index * 8)) & 255)
+      index += 1
+    }
+  }
+
+  /// `value` as a signed field of `bits` bits, nil when it does not fit.
+  func signed(_ value: Int64, bits: Int64) -> UInt64? {
+    let limit = Int64(1) << (bits - 1)
+    guard value >= -limit, value < limit else { return nil }
+    return UInt64(bitPattern: value) & ((UInt64(1) << UInt64(bits)) - 1)
+  }
+
+  mutating func header(entry: UInt64) throws(Refused) {
+    let far = Refused(refusal: .reach(section: "", offset: 0))
+    text = [UInt8](repeating: architecture == .x64 ? 0xcc : 0, count: Int(ProbeLinkLayout.headerBytes))
+    func slot(_ helper: ProbeHelper, from place: UInt64) -> Int64 {
+      -Int64(ProbeHelperVector.distanceBelowText(helper)) - Int64(place)
+    }
+    switch architecture {
+    case .x64:
+      // endbr64; jmp entry
+      put(0, 0xfa1e_0ff3, 4)
+      guard let distance = signed(Int64(entry) - 9, bits: 32) else { throw far }
+      put(4, 0xe9, 1)
+      put(5, distance, 4)
+      for helper in ProbeHelper.allCases {
+        // jmp *slot(%rip)
+        let at = ProbeLinkLayout.stubOffset(helper)
+        guard let distance = signed(slot(helper, from: at + 6), bits: 32) else { throw far }
+        put(at, 0x25ff, 2)
+        put(at + 2, distance, 4)
+      }
+    case .aarch64:
+      // bti c; b entry
+      put(0, 0xd503_245f, 4)
+      guard entry & 3 == 0, let distance = signed((Int64(entry) - 4) >> 2, bits: 26) else {
+        throw far
+      }
+      put(4, 0x1400_0000 | distance, 4)
+      for helper in ProbeHelper.allCases {
+        // ldr x16, slot; br x16
+        let at = ProbeLinkLayout.stubOffset(helper)
+        guard let distance = signed(slot(helper, from: at) >> 2, bits: 19) else { throw far }
+        put(at, 0x5800_0010 | distance << 5, 4)
+        put(at + 4, 0xd61f_0200, 4)
+      }
+    case .rv64:
+      // lpad 0; jal x0, entry
+      put(0, 0x17, 4)
+      guard entry & 1 == 0, let distance = signed(Int64(entry) - 4, bits: 21) else { throw far }
+      put(4, 0x6f | jType(distance), 4)
+      for helper in ProbeHelper.allCases {
+        // auipc t2, hi; ld t2, lo(t2); jr t2
+        let at = ProbeLinkLayout.stubOffset(helper)
+        let distance = slot(helper, from: at)
+        let high = (distance + 0x800) >> 12
+        let low = distance - high << 12
+        guard let upper = signed(high, bits: 20), let lower = signed(low, bits: 12) else {
+          throw far
+        }
+        put(at, 0x0000_0397 | upper << 12, 4)
+        put(at + 4, 0x0003_b383 | lower << 20, 4)
+        put(at + 8, 0x0003_8067, 4)
+      }
+    }
+  }
+
+  func jType(_ field: UInt64) -> UInt64 {
+    ((field >> 20) & 1) << 31 | ((field >> 1) & 0x3ff) << 21 | ((field >> 11) & 1) << 20
+      | ((field >> 12) & 0xff) << 12
+  }
+
+  // MARK: Relocations
+
+  mutating func relocate() throws(Refused) {
+    for index in order {
+      guard let list = relocations[index], let base = placed[index] else { continue }
+      let section = sections[index]
+      // rv64: the high-part relocation at each offset, for its low parts.
+      var highParts: [UInt64: Relocation] = [:]
+      if architecture == .rv64 {
+        for relocation in list where relocation.kind == 23 { highParts[relocation.offset] = relocation }
+      }
+      for relocation in list where !ignored(relocation.kind) {
+        func refuse() -> Refused {
+          Refused(refusal: .reach(section: section.name, offset: relocation.offset))
+        }
+        let unknown = Refused(
+          refusal: .relocation(section: section.name, kind: relocation.kind))
+        guard relocation.offset <= section.size,
+          let target = address(symbols[Int(relocation.symbol)])
+        else { throw refuse() }
+        let place = base + relocation.offset
+        let value = Int64(target) &+ relocation.addend
+        let room = section.size - relocation.offset
+        func field(_ value: Int64, _ bits: Int64) throws(Refused) -> UInt64 {
+          guard let field = signed(value, bits: bits) else { throw refuse() }
+          return field
+        }
+        switch architecture {
+        case .x64:
+          // R_X86_64_PC32, R_X86_64_PLT32
+          guard relocation.kind == 2 || relocation.kind == 4 else { throw unknown }
+          guard room >= 4 else { throw refuse() }
+          put(place, try field(value - Int64(place), 32), 4)
+
+        case .aarch64:
+          guard room >= 4, place & 3 == 0 else { throw refuse() }
+          let instruction = word(place, 4)
+          switch relocation.kind {
+          case 282, 283:  // JUMP26, CALL26
+            guard value & 3 == 0 else { throw refuse() }
+            put(place, instruction & 0xfc00_0000 | (try field((value - Int64(place)) >> 2, 26)), 4)
+          case 280:  // CONDBR19
+            guard value & 3 == 0 else { throw refuse() }
+            put(
+              place,
+              instruction & 0xff00_001f | (try field((value - Int64(place)) >> 2, 19)) << 5, 4)
+          case 274, 275:  // ADR_PREL_LO21, ADR_PREL_PG_HI21
+            // The text is loaded at a page boundary, so pages of text offsets
+            // are pages of addresses.
+            let distance =
+              relocation.kind == 274
+              ? value - Int64(place) : (value >> 12) - (Int64(place) >> 12)
+            let bits = try field(distance, 21)
+            put(place, instruction & 0x9f00_001f | (bits & 3) << 29 | (bits >> 2) << 5, 4)
+          case 277, 278, 284, 285, 286, 299:  // ADD and LDST{8,16,32,64,128}_ABS_LO12_NC
+            let scale: Int64
+            switch relocation.kind {
+            case 284: scale = 1
+            case 285: scale = 2
+            case 286: scale = 3
+            case 299: scale = 4
+            default: scale = 0
+            }
+            let low = value & 0xfff
+            guard low & ((1 << scale) - 1) == 0 else { throw refuse() }
+            put(place, instruction & 0xffc0_03ff | UInt64(low >> scale) << 10, 4)
+          default: throw unknown
+          }
+
+        case .rv64:
+          switch relocation.kind {
+          case 18, 19:  // CALL, CALL_PLT: auipc and jalr
+            guard room >= 8 else { throw refuse() }
+            let distance = value - Int64(place)
+            let high = (distance + 0x800) >> 12
+            let upper = try field(high, 20)
+            let lower = try field(distance - high << 12, 12)
+            put(place, word(place, 4) & 0xfff | upper << 12, 4)
+            put(place + 4, word(place + 4, 4) & 0xf_ffff | lower << 20, 4)
+          case 16:  // BRANCH
+            guard room >= 4, value & 1 == 0 else { throw refuse() }
+            let bits = try field(value - Int64(place), 13)
+            put(
+              place,
+              word(place, 4) & 0x01ff_f07f | ((bits >> 12) & 1) << 31 | ((bits >> 5) & 0x3f) << 25
+                | ((bits >> 1) & 0xf) << 8 | ((bits >> 11) & 1) << 7, 4)
+          case 17:  // JAL
+            guard room >= 4, value & 1 == 0 else { throw refuse() }
+            put(place, word(place, 4) & 0xfff | jType(try field(value - Int64(place), 21)), 4)
+          case 44:  // RVC_BRANCH
+            guard room >= 2, value & 1 == 0 else { throw refuse() }
+            let bits = try field(value - Int64(place), 9)
+            put(
+              place,
+              word(place, 2) & 0xe383 | ((bits >> 8) & 1) << 12 | ((bits >> 3) & 3) << 10
+                | ((bits >> 6) & 3) << 5 | ((bits >> 1) & 3) << 3 | ((bits >> 5) & 1) << 2, 2)
+          case 45:  // RVC_JUMP
+            guard room >= 2, value & 1 == 0 else { throw refuse() }
+            let bits = try field(value - Int64(place), 12)
+            put(
+              place,
+              word(place, 2) & 0xe003 | ((bits >> 11) & 1) << 12 | ((bits >> 4) & 1) << 11
+                | ((bits >> 8) & 3) << 9 | ((bits >> 10) & 1) << 8 | ((bits >> 6) & 1) << 7
+                | ((bits >> 7) & 1) << 6 | ((bits >> 1) & 7) << 3 | ((bits >> 5) & 1) << 2, 2)
+          case 23:  // PCREL_HI20
+            guard room >= 4 else { throw refuse() }
+            let high = (value - Int64(place) + 0x800) >> 12
+            put(place, word(place, 4) & 0xfff | (try field(high, 20)) << 12, 4)
+          case 24, 25:  // PCREL_LO12_I, PCREL_LO12_S
+            // The symbol is the label of the instruction holding the high
+            // part, in this section; the low part belongs to that distance.
+            let label = symbols[Int(relocation.symbol)]
+            guard room >= 4, Int(label.section) == index, relocation.addend == 0,
+              let high = highParts[label.value],
+              let far = address(symbols[Int(high.symbol)])
+            else { throw refuse() }
+            let distance = Int64(far) &+ high.addend - Int64(base + high.offset)
+            let low = try field(distance - ((distance + 0x800) >> 12) << 12, 12)
+            if relocation.kind == 24 {
+              put(place, word(place, 4) & 0xf_ffff | low << 20, 4)
+            } else {
+              put(place, word(place, 4) & 0x01ff_f07f | (low >> 5) << 25 | (low & 0x1f) << 7, 4)
+            }
+          default: throw unknown
+          }
+        }
+      }
+    }
+  }
+
+  // MARK: The whole link
+
+  mutating func link() throws(Refused) -> UInt64 {
+    try parse()
+    findHelpers()
+    var entry: Symbol?
+    for symbol in symbols
+    where symbol.info >> 4 == 1 && symbol.info & 0xf == 2 && symbol.section != 0
+      && symbol.section < 0xff00 && string(strings, UInt64(symbol.name)) == "tarwin_probe_entry"
+    {
+      entry = symbol
+    }
+    guard let entry, Int(entry.section) < sections.count,
+      sections[Int(entry.section)].flags & 4 != 0,
+      entry.value < sections[Int(entry.section)].size
+    else { throw Refused(refusal: .entryMissing) }
+    text = [UInt8](repeating: 0, count: Int(ProbeLinkLayout.headerBytes))
+    try reach(from: Int(entry.section))
+    let body = text
+    let target = ProbeLinkLayout.headerBytes + entry.value
+    try header(entry: target)
+    text.append(contentsOf: body[Int(ProbeLinkLayout.headerBytes)...])
+    try relocate()
+    // The image emitter and the kernel both want whole instructions.
+    pad(to: (UInt64(text.count) + 15) & ~15)
+    return 0
+  }
+}
+
+/// Link the object the Swift compiler emitted for a probe module
+/// (`probeCompilerArguments` with `.object`) into the text of its image.
+/// The entry is always at offset zero of the result.
+public func linkProbeObject(_ object: [UInt8], architecture: ProbeArchitecture) -> ProbeLinkResult {
+  var linker = Linker(object, architecture)
+  do {
+    let entry = try linker.link()
+    return .linked(code: linker.text, entryOffset: entry)
+  } catch {
+    return .refused(error.refusal)
+  }
+}

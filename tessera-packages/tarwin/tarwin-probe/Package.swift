@@ -6,6 +6,7 @@ let package = Package(
   products: [
     .library(name: "TarwinProbe", targets: ["TarwinProbe"]),
     .library(name: "TarwinProbeSecurity", targets: ["TarwinProbeSecurity"]),
+    .library(name: "TarwinProbeEntries", targets: ["TarwinProbeEntries"]),
   ],
   dependencies: [
     .package(path: "../tarwin-object"),
@@ -26,6 +27,9 @@ let package = Package(
         "TarwinProbe",
         .product(name: "TarwinSecurity", package: "tarwin-security"),
       ]),
+    .target(
+      name: "TarwinProbeEntries", dependencies: ["TarwinProbe"],
+      swiftSettings: [.enableExperimentalFeature("Extern")]),
     .testTarget(
       name: "TarwinProbeTests",
       dependencies: [

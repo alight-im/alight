@@ -139,4 +139,88 @@ if let reader = PowerPage(page: UnsafeRawBufferPointer(powerPage)) {
 }
 powerPage.deallocate()
 
+// The synchronous-call server side: one receive and one reply per call
+// served, whatever the number of clients.
+var requestBuffer = [UInt8](repeating: 0, count: 4096)
+var requestHandles = [Handle](repeating: .invalid, count: 8)
+measure("service receive (4 KiB buffer, 8 handles)", iterations: iterations) { _ in
+  requestBuffer.withUnsafeMutableBytes { request in
+    requestHandles.withUnsafeMutableBufferPointer {
+      _ = try? tessera.serviceReceive(Handle(raw: 5), request: request, handles: $0)
+    }
+  }
+}
+var responseBuffer = [UInt8](repeating: 0, count: 280)
+responseBuffer.withUnsafeMutableBytes {
+  MessageHeader(transactionId: 77, ordinal: 9, flags: .response, version: 1).encode(into: $0)
+}
+measure("service reply (header check + call)", iterations: iterations) { _ in
+  responseBuffer.withUnsafeBytes {
+    try? tessera.serviceReply(Handle(raw: 5), transaction: 77, response: $0)
+  }
+}
+
+/// Backs the Memory calls of a spawn with one real region, so the stack
+/// area LibTessera initialises exists. Every thread reports terminated.
+struct ArenaGate: NativeGate {
+  let isa = CallISA.aarch64
+  let arena: UInt64
+  var controlBlock: UInt64 = 0
+  var calls: UInt64 = 0
+  mutating func enter(number: UInt64, registers: CallRegisters) -> CallResult {
+    calls &+= 1
+    switch number {
+    case TarwinCall.memoryReserve: return CallResult(first: arena)
+    case TarwinCall.memoryMap: return CallResult(first: registers[5])
+    case TarwinCall.threadCreate:
+      controlBlock = registers[4]
+      return CallResult(first: 0x40)
+    case TarwinCall.objectWait: return CallResult(first: UInt64(Signals.terminated.rawValue))
+    default: return CallResult(first: 1)
+    }
+  }
+}
+
+// Thread-local storage layout and a whole spawn (reserve, map, TLS copy,
+// control block, create, start) with the exit and reclaim of the thread
+// before it. The cost follows the number of images and their initialised
+// bytes, never the number of threads alive.
+let arenaBytes = 8 << 20
+let arena = UnsafeMutableRawPointer.allocate(byteCount: arenaBytes, alignment: 16384)
+let tlsTemplate = [UInt8](repeating: 0xA5, count: 256)
+tlsTemplate.withUnsafeBytes { template in
+  for count in [1, 16, 256] {
+    let images = [TLSImage](
+      repeating: TLSImage(
+        template: UInt64(UInt(bitPattern: template.baseAddress)), initializedBytes: 256,
+        size: 512, alignment: 64), count: count)
+    images.withUnsafeBufferPointer { images in
+      var extent: UInt64 = 0
+      measure("TLS layout of \(count) images", iterations: 200_000) { _ in
+        extent &+= TLSLayout(side: .blocksBelow, images: images)?.below ?? 0
+      }
+      precondition(extent != 0)
+      guard
+        let runtime = ThreadRuntime(
+          side: .blocksAbove, pageSize: 16384, defaultStackSize: 1 << 20, stackProtector: 1,
+          images: images)
+      else { return }
+      var spawner = LibTessera(gate: ArenaGate(arena: UInt64(UInt(bitPattern: arena))))
+      var options = ThreadOptions()
+      options.detached = true
+      var spawned = 0
+      measure("thread spawn + exit + reclaim, \(count) images", iterations: 100_000) { _ in
+        guard (try? spawner.threadSpawn(entry: 0x4000, argument: 0, options: options, runtime: runtime)) != nil
+        else { return }
+        spawned += 1
+        let state = UnsafeRawPointer(bitPattern: UInt(spawner.gate.controlBlock))!
+          .load(fromByteOffset: ThreadControlBlock.libraryStateOffset, as: UInt64.self)
+        runtime.retire(UnsafeMutablePointer<ThreadRecord>(bitPattern: UInt(state))!)
+      }
+      precondition(spawned == 100_000)
+    }
+  }
+}
+arena.deallocate()
+
 print("checksum \(tessera.gate.sum &+ decoded)")

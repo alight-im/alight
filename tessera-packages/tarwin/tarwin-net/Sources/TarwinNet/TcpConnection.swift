@@ -723,14 +723,16 @@ public struct TcpConnection: ~Copyable {
   /// contiguous segment must be acknowledged without waiting longer. Small
   /// segments count too — that is stricter than the full-segment minimum and
   /// keeps interactive streams from depending on sender sizing.
-  private mutating func acknowledgeDelayedSegment(at now: UInt64) {
+  private mutating func acknowledgeDelayedSegment(at now: UInt64, segments: Int = 1) {
     ackPending = true
     guard delayedAcknowledgementDelay > 0 else {
       clearDelayedAck()
       return
     }
     delayedAckPending = true
-    delayedAckSegments += 1
+    // A receive-coalesced train is the run of segments the peer sent, so
+    // it alone can reach the every-second-segment rule.
+    delayedAckSegments += max(1, segments)
     if delayedAckSegments >= 2 {
       // The second segment is due now, but it remains a delayed-ACK
       // obligation so a data reply can still piggyback and cancel it.
@@ -2727,7 +2729,7 @@ public struct TcpConnection: ~Copyable {
         // delayed-ACK timer.
         acknowledgeImmediately()
       } else if !p.payload.isEmpty {
-        acknowledgeDelayedSegment(at: now)
+        acknowledgeDelayedSegment(at: now, segments: p.coalescedSegments)
       }
       if rx.acknowledgement.finished {
         if state == .established {

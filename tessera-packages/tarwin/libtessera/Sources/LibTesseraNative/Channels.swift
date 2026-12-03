@@ -87,4 +87,60 @@ extension LibTessera {
       ))
     return id
   }
+
+  // MARK: Synchronous calls (Tarwin.md section 16.4)
+
+  /// Waits on the server end of a channel for the next call (train-private
+  /// `Service.receive`). When a caller is already in `Channel.call` the
+  /// kernel switches straight to this thread on the caller's scheduling
+  /// context. The transaction returned names the call in `serviceReply`.
+  public mutating func serviceReceive(
+    _ channel: Handle, request: UnsafeMutableRawBufferPointer,
+    handles: UnsafeMutableBufferPointer<Handle> = UnsafeMutableBufferPointer(start: nil, count: 0),
+    deadline: UInt64 = Deadline.never
+  ) throws(TesseraError) -> ServiceRequest {
+    // A request always has a header; offering less can never receive one.
+    guard request.count >= MessageHeader.byteCount else { throw TesseraError(.invalidArgument) }
+    let r = try call(
+      TarwinCall.serviceReceive, channel.raw, address(request.baseAddress),
+      UInt64(min(request.count, MessageEncoder.maximumBytes)), address(handles.baseAddress),
+      UInt64(min(handles.count, MessageEncoder.maximumHandles)), deadline)
+    return ServiceRequest(
+      transaction: r.first, bytes: Int(r.second >> 32), handles: Int(r.second & 0xFFFF_FFFF))
+  }
+
+  /// Answers the call `transaction` (train-private `Service.reply`) and
+  /// switches straight back to the caller when it is still waiting. The
+  /// response is a wire message whose header carries the transaction and
+  /// the RESPONSE flag. A reply to a call that was cancelled or timed out
+  /// succeeds and is discarded. The handles are moved.
+  public mutating func serviceReply(
+    _ channel: Handle, transaction: UInt64, response: UnsafeRawBufferPointer,
+    handles: UnsafeBufferPointer<Handle> = UnsafeBufferPointer(start: nil, count: 0)
+  ) throws(TesseraError) {
+    guard transaction != 0, let header = MessageHeader(wire: response),
+      header.transactionId == transaction, header.flags.contains(.response),
+      !header.flags.contains(.event)
+    else { throw TesseraError(.invalidArgument) }
+    guard response.count <= MessageEncoder.maximumBytes,
+      handles.count <= MessageEncoder.maximumHandles
+    else { throw TesseraError(.outOfRange) }
+    _ = try call(
+      TarwinCall.serviceReply, channel.raw, transaction, address(response.baseAddress),
+      UInt64(response.count), address(handles.baseAddress), UInt64(handles.count))
+  }
+}
+
+/// One call as `serviceReceive` delivered it.
+public struct ServiceRequest: Equatable, Sendable {
+  /// Never zero; pass it to `serviceReply`.
+  public var transaction: UInt64
+  public var bytes: Int
+  public var handles: Int
+
+  public init(transaction: UInt64, bytes: Int, handles: Int) {
+    self.transaction = transaction
+    self.bytes = bytes
+    self.handles = handles
+  }
 }

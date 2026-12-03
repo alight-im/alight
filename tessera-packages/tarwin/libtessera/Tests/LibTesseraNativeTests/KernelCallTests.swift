@@ -135,7 +135,7 @@ import Testing
     options.detached = true
     let name = bytes("worker-3")
     let thread = try name.withUnsafeBytes {
-      try tessera.threadSpawn(entry: 0x4000, argument: 0xABCD, options: options, name: $0)
+      try tessera.threadSpawnInKernel(entry: 0x4000, argument: 0xABCD, options: options, name: $0)
     }
     #expect(thread.isValid)
     #expect(seen.spawns.count == 1)

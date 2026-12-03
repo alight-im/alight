@@ -67,7 +67,7 @@ public struct BlockSlot: ~Copyable {
   var scheduled = false
 
   var bytes: UInt64 = 0
-  var reservation: IoReservation?
+  var reservation: BlockReservation?
   var terminal: BlockStatus?
   var cancelling = false
 

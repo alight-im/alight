@@ -100,6 +100,9 @@ ICMPv6-ND (`Neighbors`) sits beside this chain as before.
    splitting honors the composition-selected link MTU, hardware resegmentation
    metadata rides TX records, and reported coalesced receive trains split only
    when UDP segmentation receive offload belongs to the interface generation.
+   A coalesced TCP train (receive coalescing plus checksum, decision NET-035)
+   is not split: it reaches its connection once, as the one segment it
+   stands for.
 6. ~~RSS input steering~~ LANDED: NetInterface carries the programmed key and
    indirection table, registration-based worker composition refuses hardware
    whose steering cannot be reproduced, and multi-lane input drains round-robin

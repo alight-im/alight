@@ -2589,7 +2589,8 @@ public final class NetPump {
     accept: (UInt64, UInt64) -> Void, datagramPermit: (UInt64, UInt32, [UInt8]) -> Bool,
     publish: (NetEgress) -> Bool, looped: Bool = false, checksumValidated: Bool = false,
     icmp6ErrorSource: (([UInt8], [UInt8]) -> [UInt8]?)? = nil,
-    endpointFilter: ((EndpointDelivery, [UInt8]) -> Bool)? = nil
+    endpointFilter: ((EndpointDelivery, [UInt8]) -> Bool)? = nil,
+    coalescedSegmentSize: Int = 0
   ) -> WireInput {
     // Neither IPv4 nor IPv6 is no packet of ours at all: a failed decode,
     // not a packet outside the implemented profile.
@@ -2647,8 +2648,12 @@ public final class NetPump {
       endpointFilter: endpointFilter)
     switch proto {
     case 6:
-      guard let segment = tcpSegment(packet, checksumValidated: checksumValidated)
+      guard var segment = tcpSegment(packet, checksumValidated: checksumValidated)
       else { return .malformed }
+      if coalescedSegmentSize > 0 {
+        segment.coalescedSegments = tcpTrainSegments(
+          payloadBytes: segment.payload.count, segmentSize: coalescedSegmentSize)
+      }
       if let endpointFilter,
         let id = table.find(
           TcpTuple(

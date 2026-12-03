@@ -14,7 +14,7 @@ final class FrameWireTests: XCTestCase {
 
     let done = NetFrameDone(
       direction: .receive, queue: 1, id: 9, epoch: 4, bytes: 900,
-      offloads: 1 | 8, segmentSize: 0)!
+      offloads: 1 | 2 | 8, segmentSize: 300)!
     XCTAssertEqual(NetFrameDone(record: done.record()), done)
   }
 
@@ -36,6 +36,9 @@ final class FrameWireTests: XCTestCase {
       direction: .transmit, queue: 0, id: 1, epoch: 1, iova: 0, bytes: 60, offloads: 2))
     XCTAssertNil(NetFrameDone(
       direction: .receive, queue: 0, id: 1, epoch: 1, bytes: 60, offloads: 4))
+    // Coalescing that names no merged protocol describes no frame.
+    XCTAssertNil(NetFrameDone(
+      direction: .receive, queue: 0, id: 1, epoch: 1, bytes: 60, offloads: 1 | 8))
     // A segment size without segmentation is noise the peer could misread.
     XCTAssertNil(NetFrame(
       direction: .transmit, queue: 0, id: 1, epoch: 1, iova: 0, bytes: 60, segmentSize: 1400))

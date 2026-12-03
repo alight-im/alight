@@ -17,7 +17,8 @@ public struct InterfaceOffloads: OptionSet, Equatable, Sendable {
   /// UDP segmentation offload both directions — segmentation of egress
   /// datagram trains and coalesced ingress delivery.
   public static let udpSegmentation = InterfaceOffloads(rawValue: 4)
-  /// Receive coalescing beyond segmentation (generic receive offload).
+  /// Receive coalescing: the driver merges one stream's in-order TCP
+  /// segments into one receive frame (decision NET-035).
   public static let receiveCoalescing = InterfaceOffloads(rawValue: 8)
   /// VLAN tag insertion and stripping.
   public static let vlan = InterfaceOffloads(rawValue: 16)
