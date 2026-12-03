@@ -29,6 +29,12 @@
   @_extern(c, "tarwin_rv64_sinval_vma")
   @_semantics("tarwin.context.any")
   private func sinvalVma(_ rs1: UInt64, _ rs2: UInt64, _ everyASID: UInt64)
+  @_extern(c, "tarwin_rv64_hfence_gvma")
+  @_semantics("tarwin.context.any")
+  private func hfenceGvma(_ rs1: UInt64, _ rs2: UInt64)
+  @_extern(c, "tarwin_rv64_hfence_vvma")
+  @_semantics("tarwin.context.any")
+  private func hfenceVvma(_ rs1: UInt64, _ rs2: UInt64)
   @_extern(c, "tarwin_rv64_read_satp")
   @_semantics("tarwin.context.any")
   private func readSatp() -> UInt64
@@ -298,6 +304,30 @@
     case .sinvalVma: sinvalVma(invalidation.rs1, invalidation.rs2, 0)
     case .sfenceVma: sfenceVma(invalidation.rs1, invalidation.rs2, 0)
     }
+    return true
+  }
+
+  /// Invalidate G-stage translations of one guest-physical page, every such
+  /// page of one VMID, or every VM when both inputs are zero. The caller owns
+  /// VMID selection and cross-hart coordination; this is the architected
+  /// fence on the executing hart only.
+  @_semantics("tarwin.context.any")
+  @unsafe public func invalidateRv64GuestPhysicalTranslations(gpa: UInt64, vmid: UInt16) -> Bool {
+    guard let operands = rvHfenceGvmaOperands(gpa: gpa, vmid: vmid) else { return false }
+    hfenceGvma(operands.rs1, operands.rs2)
+    return true
+  }
+
+  /// Invalidate VS-stage translations of one guest virtual page, every such
+  /// page of one ASID, or every ASID when both inputs are zero. The fence
+  /// applies to the VMID installed in hgatp on this hart. The caller owns
+  /// guest-table publication ordering and cross-hart coordination.
+  @_semantics("tarwin.context.any")
+  @unsafe public func invalidateRv64GuestVirtualTranslations(
+    va: UInt64, asid: UInt16, sv57: Bool = false
+  ) -> Bool {
+    guard let operands = rvHfenceVvmaOperands(va: va, asid: asid, sv57: sv57) else { return false }
+    hfenceVvma(operands.rs1, operands.rs2)
     return true
   }
 

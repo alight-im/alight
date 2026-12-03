@@ -46,6 +46,7 @@ for symbol in \
   tarwin_rv64_sfence_vma \
   tarwin_rv64_sinval_vma \
   tarwin_rv64_hfence_gvma \
+  tarwin_rv64_hfence_vvma \
   tarwin_rv64_guest_run \
   tarwin_rv64_write_satp \
   tarwin_rv64_read_satp \
@@ -150,6 +151,44 @@ PY
 # accept either it or the architectural encoding word for sinval.vma a0,a1.
 (grep -q sinval.vma "$out/disassembly" || grep -Eq '^[[:space:]]*[0-9a-f]+:[[:space:]]+16b50073' "$out/disassembly")
 grep -q hfence.gvma "$out/disassembly"
+grep -q hfence.vvma "$out/disassembly"
+# Hypervisor fence wildcards are register-number forms, never zero values in
+# general registers: each primitive must carry all four x0/non-x0 encodings.
+python3 - "$root/Sources/TarwinArchRv64Asm/Entry.S" <<'PY'
+import sys
+text = open(sys.argv[1]).read()
+
+def body(symbol):
+    start = text.index(symbol + ':') + len(symbol) + 1
+    end = text.index('.globl ', start)
+    result = []
+    for raw in text[start:end].splitlines():
+        line = raw.split('/*')[0].strip()
+        if not line or line.endswith(':'):
+            continue
+        result.append(' '.join(line.split()))
+    return result
+
+for symbol, instruction in [
+    ('tarwin_rv64_hfence_gvma', 'hfence.gvma'),
+    ('tarwin_rv64_hfence_vvma', 'hfence.vvma'),
+]:
+    expected = [
+        'beqz a0, 1f',
+        'beqz a1, 2f',
+        f'{instruction} a0, a1',
+        'ret',
+        f'{instruction} a0, zero',
+        'ret',
+        'beqz a1, 3f',
+        f'{instruction} zero, a1',
+        'ret',
+        f'{instruction} zero, zero',
+        'ret',
+    ]
+    if body(symbol) != expected:
+        raise SystemExit(f'{symbol} does not select all four architectural x0 operand forms')
+PY
 grep -q amoadd.d "$out/disassembly"
 grep -q sret "$out/disassembly"
 grep -q sspush "$out/disassembly"
