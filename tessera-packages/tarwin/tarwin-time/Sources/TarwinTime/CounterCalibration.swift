@@ -2,6 +2,7 @@
 /// An RTC being used as a reference must not be stepped during calibration.
 public struct CounterCrossStamp {
   public let before, referenceNS, after: UInt64
+  @_semantics("tarwin.context.any")
   public init?(before: UInt64, referenceNS: UInt64, after: UInt64) {
     guard before <= after else { return nil }
     self.before = before
@@ -17,6 +18,7 @@ public struct CounterCrossStamp {
 /// resolution. Do not retry indefinitely or publish a failed calibration.
 public struct BootCounterRate {
   public let frequency: UInt64
+  @_semantics("tarwin.context.any")
   public init?(
     advertisedHz: UInt64, first: CounterCrossStamp, last: CounterCrossStamp,
     minimumNS: UInt64, maximumErrorNS: UInt64
@@ -25,6 +27,7 @@ public struct BootCounterRate {
       last.referenceNS > first.referenceNS else { return nil }
     let interval = last.referenceNS - first.referenceNS
     guard interval >= minimumNS else { return nil }
+    @_semantics("tarwin.context.any")
     func matches(_ ticks: UInt64) -> Bool {
       let d = counterDuration(ticks, frequency: advertisedHz)
       guard d.valid else { return false }
@@ -42,6 +45,7 @@ public struct BootCounterRate {
 /// synthesize a clock offset, or establish synchronization for future time.
 public struct CounterRendezvous {
   public let before, peer, after: UInt64
+  @_semantics("tarwin.context.any")
   public init?(before: UInt64, peer: UInt64, after: UInt64, maximumSpan: UInt64) {
     guard before <= peer, peer <= after, after - before <= maximumSpan else { return nil }
     self.before = before
@@ -49,6 +53,7 @@ public struct CounterRendezvous {
     self.after = after
   }
 
+  @_semantics("tarwin.context.any")
   public func follows(_ first: Self, minimumTicks: UInt64) -> Bool {
     minimumTicks > 0 && before > first.after && before - first.after >= minimumTicks && peer > first.peer
   }

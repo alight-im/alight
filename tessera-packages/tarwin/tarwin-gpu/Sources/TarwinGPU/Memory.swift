@@ -69,6 +69,37 @@ public struct GpuSystemMemoryBinding: Equatable {
 public enum GpuMemoryBackingProof: Equatable {
   case system(GpuSystemMemoryBinding)
   case deviceLocal(base: UInt64, bytes: UInt64)
+  /// Shared virtual addressing: the device reaches the bytes through the
+  /// process's own page tables, at the CPU address of the process's mapping
+  /// of the Memory object.
+  case processMapping(memory: UInt64, address: UInt64, bytes: UInt64)
+}
+
+/// Trusted facts of one CPU mapping in a process's address space, from the
+/// virtual memory system: which Memory object is mapped, where, from which
+/// object offset and with which CPU permissions. Never built from a client
+/// command.
+public struct GpuProcessMappingFacts: Equatable {
+  public let process: ProcessKey
+  public let memory: UInt64
+  public let address: UInt64, offset: UInt64, bytes: UInt64
+  public let read: Bool, write: Bool
+
+  public init?(
+    process: ProcessKey, memory: UInt64, address: UInt64, offset: UInt64, bytes: UInt64,
+    read: Bool, write: Bool
+  ) {
+    guard memory != 0, bytes != 0, bytes - 1 <= UInt64.max - address,
+      bytes - 1 <= UInt64.max - offset, read || write
+    else { return nil }
+    self.process = process
+    self.memory = memory
+    self.address = address
+    self.offset = offset
+    self.bytes = bytes
+    self.read = read
+    self.write = write
+  }
 }
 
 /// Unique kernel payload for the allocation. CPU and GPU views share this

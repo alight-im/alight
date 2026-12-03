@@ -30,6 +30,8 @@ public final class NetTxBridge {
   private var slotOfPin: [UInt64: Int] = [:]
   /// flow identity per pin, for the transmit handoff.
   private var flowOfPin: [UInt64: UInt64] = [:]
+  /// Offload request of pool packets that have one, for the link drain.
+  private var requestOfPin: [UInt64: (offloads: UInt32, segmentSize: UInt32)] = [:]
   private struct ReferencedPin {
     let external: UInt64, flow: UInt64, scatterVectors: UInt32
     let released: (UInt64, TxDisposition) -> Void
@@ -117,6 +119,7 @@ public final class NetTxBridge {
         let pinToken = nextPin
         self.slotOfPin[pinToken] = slot
         self.flowOfPin[pinToken] = egress.flow
+        if offloads != 0 { self.requestOfPin[pinToken] = (offloads, segmentSize) }
         return pinToken
       })
     if key == 0 {
@@ -212,6 +215,7 @@ public final class NetTxBridge {
           self.free.append(slot)
         }
         self.flowOfPin.removeValue(forKey: pin)
+        self.requestOfPin.removeValue(forKey: pin)
         if let entry = self.pins.removeValue(forKey: pin) {
           self.externalPins.remove(entry.external)
           entry.released(entry.external, disposition)
@@ -220,6 +224,70 @@ public final class NetTxBridge {
     }
     return sent
   }
+  /// As `drain` for an Ethernet interface: every due packet goes through
+  /// the interface's link, which frames it for `emit` or holds it while
+  /// the next hop's address resolves. A packet the link holds or cannot
+  /// route has left the queue, so one silent neighbor never stalls the
+  /// flows behind it; only a full ring (the link reporting backpressure)
+  /// leaves the packet queued. `unreachable` hears of packets the link
+  /// refused for want of a route or an answering neighbor, by flow.
+  @discardableResult
+  public func drain(
+    at now: UInt64, congested: Bool, link: EthernetLink,
+    read: ((UInt64) -> UnsafeRawBufferPointer?)? = nil,
+    unreachable: (UInt64, LinkUnreachable) -> Void = { _, _ in },
+    emit: (LinkFrame) -> Bool
+  ) -> Int {
+    var sent = 0
+    while true {
+      var key: UInt64 = 0
+      var epoch: UInt64 = 0
+      let dispatched = box.queue.dispatch(now: now, congested: congested) { e, k, pin, n in
+        let bytes: UnsafeRawBufferPointer
+        let flow: UInt64
+        if let slot = slotOfPin[pin], let f = flowOfPin[pin] {
+          bytes = UnsafeRawBufferPointer(
+            rebasing: pool[slot * slotBytes..<slot * slotBytes + Int(n)])
+          flow = f
+        } else if let entry = pins[pin], entry.scatterVectors == 0,
+          let referenced = read?(entry.external), referenced.count == Int(n)
+        {
+          bytes = referenced
+          flow = entry.flow
+        } else { return false }
+        let request = requestOfPin[pin]
+        switch link.output(
+          Array(bytes), offloads: request?.offloads ?? 0,
+          segmentSize: request?.segmentSize ?? 0, at: now, emit: emit)
+        {
+        case .backpressure:
+          return false
+        case .unreachable(let reason):
+          unreachable(flow, reason)
+        case .sent, .queued, .malformed:
+          break
+        }
+        key = k
+        epoch = e
+        return true
+      }
+      guard dispatched else { break }
+      sent += 1
+      _ = box.queue.complete(epoch: epoch, key: key) { _, pin, disposition in
+        if let slot = self.slotOfPin.removeValue(forKey: pin) {
+          self.free.append(slot)
+        }
+        self.flowOfPin.removeValue(forKey: pin)
+        self.requestOfPin.removeValue(forKey: pin)
+        if let entry = self.pins.removeValue(forKey: pin) {
+          self.externalPins.remove(entry.external)
+          entry.released(entry.external, disposition)
+        }
+      }
+    }
+    return sent
+  }
+
   /// Drain scatter/gather referenced packets as DMA vectors. The vector
   /// list is the contract the ring carries; payload memory is never exposed
   /// to or copied by the bridge. `readVectors` resolves the caller pin to a
@@ -264,6 +332,7 @@ public final class NetTxBridge {
           self.free.append(slot)
         }
         self.flowOfPin.removeValue(forKey: pin)
+        self.requestOfPin.removeValue(forKey: pin)
         if let entry = self.pins.removeValue(forKey: pin) {
           self.externalPins.remove(entry.external)
           entry.released(entry.external, disposition)

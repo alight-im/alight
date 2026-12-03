@@ -2247,6 +2247,147 @@ tarwin_aarch64_write_ttbr1:
     isb
     ret
 
+/* Turn stage-one translation on (Tarwin section 6.6 enters the kernel with
+ * the MMU off, at physical addresses) and continue in the upper half.
+ *
+ *   x0  transition root: lower-half tables that map this routine's own
+ *       pages at their physical addresses (ArmTransitionTranslation)
+ *   x1  kernel root for TTBR1_EL2
+ *   x2  TCR_EL2, x3 MAIR_EL2 (ArmEL2TranslationConfiguration)
+ *   x4  SCTLR_EL2 value to write; it must set M
+ *   x5  upper-half address to continue at (a function: it starts with BTI c)
+ *   x6  upper-half stack pointer for the continuation
+ *   x7  argument handed to the continuation in x0
+ *
+ * HCR_EL2.E2H is already set, so TTBR1_EL2 exists and TCR_EL2 has its
+ * two-range layout; TCR2 and the permission-indirection registers, when
+ * used, are already programmed.  Every check is made before the first
+ * register is written: a refusal returns 0 with the MMU still off and
+ * nothing changed.  On success the routine does not return: the caller's
+ * physical-address stack and return address are abandoned.
+ *
+ * The instruction after the SCTLR write is fetched through the transition
+ * root, which is why that root maps this routine from its first to its
+ * last instruction.
+ * The extent is under a page, but the load address can put a page boundary
+ * inside it; the accessors below give the caller the extent as loaded, and
+ * it maps each page the extent touches.
+ */
+.balign 256
+.globl tarwin_aarch64_enable_translation
+tarwin_aarch64_enable_translation:
+    bti c
+    mrs x9, sctlr_el2
+    tbnz x9, #0, 90f              /* already translating */
+    tbz x4, #0, 90f               /* would not turn translation on */
+    mrs x9, hcr_el2
+    tbz x9, #34, 90f              /* E2H: TTBR1_EL2 must exist */
+    mrs x9, daif
+    cmp x9, #0x3c0
+    b.ne 90f
+    orr x9, x0, x1
+    tst x9, #0x3fff
+    b.ne 90f
+    lsr x9, x9, #48
+    cbnz x9, 90f
+    cbz x0, 90f
+    cbz x1, 90f
+    cmp x0, x1
+    b.eq 90f
+    mov x9, #0xffff800000000000
+    cmp x5, x9
+    b.lo 90f
+    cmp x6, x9
+    b.lo 90f
+    tst x6, #0xf
+    b.ne 90f
+
+    msr tcr_el2, x2
+    msr mair_el2, x3
+    msr ttbr0_el2, x0
+    msr s3_4_c2_c0_1, x1          /* TTBR1_EL2 */
+    isb
+    /* Nothing cached from an earlier owner of this CPU may be used. */
+    tlbi vmalle1
+    dsb nsh
+    isb
+    msr sctlr_el2, x4
+    isb
+    mov sp, x6
+    mov x0, x7
+    mov x29, xzr
+    mov x30, xzr
+    mov x16, x5
+    br x16
+90: mov w0, #0
+    ret
+.Ltarwin_aarch64_enable_translation_end:
+
+/* The address the enable routine is executing at and the first address
+ * after it.  Called with the MMU off these are physical addresses, which
+ * is what the transition root needs.
+ */
+.balign 16
+.globl tarwin_aarch64_enable_translation_start_address
+tarwin_aarch64_enable_translation_start_address:
+    bti c
+    adr x0, tarwin_aarch64_enable_translation
+    ret
+
+.balign 16
+.globl tarwin_aarch64_enable_translation_end_address
+tarwin_aarch64_enable_translation_end_address:
+    bti c
+    adr x0, .Ltarwin_aarch64_enable_translation_end
+    ret
+
+/* Replace the transition root once the kernel runs in the upper half and
+ * drop every translation it supplied.  x0 is the new TTBR0_EL2 value (a
+ * 16 KiB-aligned root, not the kernel root), x1 the kernel root expected in
+ * TTBR1_EL2.  The routine refuses, returning 0 and writing nothing, unless
+ * translation is on and its own code, return address and stack are all in
+ * the upper half: otherwise removing the identity map would remove the
+ * ground it stands on.
+ */
+.balign 16
+.globl tarwin_aarch64_retire_transition_root
+tarwin_aarch64_retire_transition_root:
+    bti c
+    mrs x9, sctlr_el2
+    tbz x9, #0, 90f
+    orr x9, x0, x1
+    tst x9, #0x3fff
+    b.ne 90f
+    lsr x9, x9, #48
+    cbnz x9, 90f
+    cbz x0, 90f
+    cmp x0, x1
+    b.eq 90f
+    mrs x9, s3_4_c2_c0_1          /* TTBR1_EL2 */
+    cmp x9, x1
+    b.ne 90f
+    mov x9, #0xffff800000000000
+    adr x10, .
+    cmp x10, x9
+    b.lo 90f
+    cmp x30, x9
+    b.lo 90f
+    mov x10, sp
+    cmp x10, x9
+    b.lo 90f
+    mrs x10, vbar_el2
+    cmp x10, x9
+    b.lo 90f
+    msr ttbr0_el2, x0
+    isb
+    tlbi vmalle1is
+    dsb ish
+    isb
+    mov w0, #1
+    ret
+90: mov w0, #0
+    ret
+
 .balign 16
 .globl tarwin_aarch64_read_tcr
 tarwin_aarch64_read_tcr:

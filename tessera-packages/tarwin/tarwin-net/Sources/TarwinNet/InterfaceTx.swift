@@ -17,11 +17,15 @@ public struct TxPacket {
   /// names the pinned scatter-vector list instead; bytes remains the whole
   /// frame and the pin covers scatterVectors × 16 list bytes.
   public let scatterVectors: UInt32
+  /// The 802.1Q tag the device inserts when `offloads` carries the VLAN
+  /// bit (§21.4); zero otherwise.
+  public let vlanTag: UInt16
   public init(
     process: UInt64, flow: UInt64, memory: UInt64, offset: UInt64, bytes: UInt32,
     notBefore: UInt64, background: Bool, offloads: UInt32 = 0, segmentSize: UInt32 = 0,
-    costBytes: UInt32 = 0, scatterVectors: UInt32 = 0
+    costBytes: UInt32 = 0, scatterVectors: UInt32 = 0, vlanTag: UInt16 = 0
   ) {
+    self.vlanTag = vlanTag
     self.process = process
     self.flow = flow
     self.memory = memory
@@ -81,6 +85,7 @@ public struct InterfaceTxQueue: ~Copyable {
       || (p.scatterVectors <= 65_536 && p.offset % 8 == 0 && pinnedBytes - 1 <= .max - p.offset)
     guard phase != .removed, p.process != 0, p.flow != 0, p.memory != 0, p.bytes != 0,
       netFrameOffloadsValid(p.offloads, p.segmentSize), scatterValid,
+      netFrameVlanValid(p.offloads, p.vlanTag),
       p.offset <= .max - UInt64(p.bytes - 1), issued < .max, allowed(p.process, p.flow),
       let i = packets.indices.first(where: { packets[$0].key == 0 }),
       let f = flows.indices.first(where: {
@@ -214,7 +219,8 @@ public struct InterfaceTxQueue: ~Copyable {
           iova: vectors == 0 ? address : 0, bytes: n,
           offloads: slot.map { slotBuffer[$0].request?.offloads ?? 0 } ?? 0,
           segmentSize: slot.map { slotBuffer[$0].request?.segmentSize ?? 0 } ?? 0,
-          scatterList: vectors == 0 ? 0 : address, scatterVectors: vectors)
+          scatterList: vectors == 0 ? 0 : address, scatterVectors: vectors,
+          vlanTag: slot.map { slotBuffer[$0].request?.vlanTag ?? 0 } ?? 0)
       else { return false }
       let result = ring.push(f.record())
       step = result

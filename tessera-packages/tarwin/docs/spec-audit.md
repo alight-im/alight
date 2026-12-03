@@ -76,8 +76,12 @@ The goals are measured by section 34.2; see §34.
 - To verify: one admission check per architecture for §5.1 ("A system whose
   CPUs do not all meet the mandatory column is not supported"). The loader
   has a baseline feature set
-  (`tarwin-loader/Sources/TarwinLoader/BaselineFeatureSet.swift`); a kernel
-  start-up check was not located.
+  (`tarwin-loader/Sources/TarwinLoader/BaselineFeatureSet.swift`). On
+  aarch64 the kernel-side check is `ArmProcessorSetFeatures`
+  (`tarwin-arch-aarch64/Sources/TarwinArchAarch64/ProcessorFeatures.swift`):
+  it accumulates each CPU's decoded ID registers and `supportsTarwin` is true
+  only when every CPU meets the mandatory column. Its call from a linked
+  kernel's start-up path is not verified.
 - Gap: no run on a reference device (§5.2, §5.3).
 
 ### §6 Boot — Partial
@@ -151,8 +155,8 @@ The goals are measured by section 34.2; see §34.
   statement or an enclosing block up to the function. kcore is compiled with
   strict memory safety, so every unsafe construct in it is written `unsafe`,
   and `kcore/tests/check-kernel-profile.sh` holds all of them to the rule.
-  `tarwin-arch-aarch64` is held to the same rule by its own
-  `tests/check-kernel-profile.sh`. To do: the other kernel packages are not
+  `tarwin-arch-aarch64` and `tarwin-time` are each held to the same rule by
+  their own `tests/check-kernel-profile.sh`. To do: the other kernel packages are not
   yet compiled with strict memory safety, so their unsafe constructs are not
   yet written `unsafe`.
 - §8.1 rule 2: save and restore brackets exist per architecture
@@ -179,6 +183,8 @@ The goals are measured by section 34.2; see §34.
   `tarwin-arch-aarch64/tests/check-kernel-profile.sh` holds the aarch64
   package, compiled for Embedded aarch64 together with kcore, to it (assembly
   routines state their context on their Swift declaration, decision AR-044).
+  `tarwin-time/tests/check-kernel-profile.sh` holds the time package to rules
+  1 to 5 as compiled for each of the three ISAs (decision TS-103).
   To do: the other kernel packages declare no contexts yet and are not yet
   run through the check.
 - §8.1 rule 5 and §8.3 ("The build computes the maximum stack depth of every
@@ -224,8 +230,15 @@ The goals are measured by section 34.2; see §34.
 - §10.4: time page `tarwin-time/Sources/TarwinTime/TimePage.swift:21`.
 - §10.5: ring bounds `tarwin-ipc/Sources/TarwinIPC/Ring.swift:21`; polling
   `tarwin-ipc/Sources/TarwinIPCObservers/PortCalls.swift:94`.
-- Gap: the traps are not installed in a running kernel; no call has been
-  made from a user process on a target.
+- On a target: `tarwin-syscall/tests/UserTrapProbe/run.sh` enters an
+  unprivileged process under QEMU on aarch64, x64 and rv64; its system
+  calls reach the trap decoders, `dispatchCall`, `HandleCalls` and
+  `UserCopy`. It checks the result registers and preservation of every
+  other register (§10.2), InvalidArgument for a faulting buffer (§10.3)
+  and termination for a call outside LibTessera's code (§10.1).
+- Gap: that probe's entry code is its own; the traps are not installed by
+  `tarwin-arch-*` in a linked kernel, and only the handle calls have been
+  made from a user process.
 
 ### §11 Processes, jobs and threads — Mechanism
 
@@ -311,6 +324,9 @@ The goals are measured by section 34.2; see §34.
   copy-on-write transfer from 16 KiB `ChannelTransfers.swift:51`.
 - §16.2: `tarwin-object/Sources/TarwinObject/EventEndpoints.swift`.
 - §16.3: `tarwin-ipc/Sources/TarwinIPCObservers/PortCalls.swift:9`.
+  A thread blocked on a port raises the threads working on that port's
+  asynchronous calls to its class (§12.2 rule 3) through
+  `tarwin-ipc/Sources/TarwinIPCChannels/PortCompletionWaits.swift` (IP-051).
 - §16.4: 128 bytes and 4 handles in registers `DirectServiceCall.swift:19`.
   A request queued from a CPU other than the parked server's wakes it through
   `tarwin-ipc/Sources/TarwinIPCChannels/ServiceParking.swift` (IP-049).
@@ -413,7 +429,8 @@ The goals are measured by section 34.2; see §34.
   the kernel side owns: output protection (`OutputProtection.swift`),
   program admission (`Program.swift`), recovery and epochs
   (`Recovery.swift`), counter access, capture and debugging rules
-  (`Observability.swift`, GP-042).
+  (`Observability.swift`, GP-042), shared virtual addressing admission
+  and retirement order (`SharedVirtual.swift`, GP-043).
 - Gap: the donation and deadline paths run against a host scheduler
   observer, not blocked kernel threads on a target.
 - Evidence on a target: a mock VM only (coverage.md).
@@ -457,10 +474,15 @@ The goals are measured by section 34.2; see §34.
   composes the §6.6 entry state (descriptor table, exact identity map,
   register set 3); `DirectBootInstall.swift` installs it and
   `NativeHypervisor.swift` programs it before the entry address.
+- §24.1 "over the hypervisor API": `tvmm/Sources/TVMM/HypervisorCalls.swift`
+  binds every §23.3 call to the system-call gate;
+  `tarwin-hv/tests/TarwinHVPortTests` drives it, the native vCPU and the x64
+  entry state through `VirtualMachineCalls` and `IntegerRegisterCalls`.
 - Gaps: the `tvmm` executable still runs on Apple's Virtualization framework
-  (`tvmm/Sources/tvmm-cli/VZRunner.swift:4`); the native backend's
-  `TvmmHypervisorPort` has no LibTessera binding and no guest has run through
-  it on Tarwin (§24.1); x64 application processors are not yet started
+  (`tvmm/Sources/tvmm-cli/VZRunner.swift:4`); no guest has run through the native
+  backend on a booted Tarwin (§24.1): the system-call binding exists and is
+  checked against the kernel's call providers, but the executable does not
+  yet compose it with a LibTessera gate; x64 application processors are not yet started
   through the in-kernel local APIC's INIT/SIPI path; §24.2's UEFI firmware with Secure Boot for other guests
   has no source match in `tvmm`; Venus (§24.3) is absent;
   §24.5 Android has hosted tests only.

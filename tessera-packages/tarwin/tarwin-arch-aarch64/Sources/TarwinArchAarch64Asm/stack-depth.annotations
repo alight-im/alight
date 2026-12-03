@@ -8,6 +8,11 @@ frame tarwin_aarch64_kernel_entry 0
 frame tarwin_aarch64_secondary_entry 0
 frame tarwin_aarch64_context_switch_common 0
 frame tarwin_aarch64_eret_frame 0
+frame tarwin_aarch64_enable_translation 0
+# Its one indirect jump is to the upper-half continuation, after SP was
+# loaded with that continuation's own stack: the continuation is the root of
+# a new stack, not a callee charged to this one.
+jumps tarwin_aarch64_enable_translation
 # The shared exception entry allocates one trap frame, TARWIN_FRAME_ALLOC.
 # A first-level entry does so on the per-CPU exception stack and a nested
 # one below the interrupted frame; 848 bytes is the cost in both cases.

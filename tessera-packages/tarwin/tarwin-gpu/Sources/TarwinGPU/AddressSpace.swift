@@ -244,7 +244,8 @@ public struct GpuAddressSpace: ~Copyable {
     allocationOffset: UInt64, bytes: UInt64,
     gpuAddress: UInt64, access: GpuTranslationAccess
   ) -> GpuTranslation? {
-    guard allocationRangeValid(allocation, offset: allocationOffset, bytes: bytes),
+    guard kind == .driverManaged,
+      allocationRangeValid(allocation, offset: allocationOffset, bytes: bytes),
       let system = allocation.validateSystemBinding(
         memory: memory, memoryBytes: memoryBytes, buffer: buffer, domain: domain,
         facts: facts),
@@ -274,7 +275,7 @@ public struct GpuAddressSpace: ~Copyable {
     allocationOffset: UInt64, bytes: UInt64,
     gpuAddress: UInt64, access: GpuTranslationAccess
   ) -> GpuTranslation? {
-    guard allocation.backing == .deviceLocal,
+    guard kind == .driverManaged, allocation.backing == .deviceLocal,
       allocationRangeValid(allocation, offset: allocationOffset, bytes: bytes),
       allocation.bytes == memoryBytes, allocation.deviceMemoryBase == memoryBase,
       allocation.deviceMemoryDevice == device,
@@ -287,6 +288,60 @@ public struct GpuAddressSpace: ~Copyable {
       allocationOffset: allocationOffset,
       backing: .deviceLocal(base: memoryBase, bytes: memoryBytes), access: access)
     guard insert(translation) else { return nil }
+    return translation
+  }
+
+  /// Admit an object range into a shared-virtual space (Ember.md section
+  /// 8.1). The device translates through the process's page tables, so the
+  /// GPU address is not chosen: it is the CPU address of the process's own
+  /// mapping of the allocation's Memory object, plus `allocationOffset`.
+  /// Shared virtual addressing does not replace object admission: a command
+  /// address that no admitted range covers stays invalid although the
+  /// device could translate it. The mapping must belong to this space's
+  /// process, cover the whole charged allocation, and permit what the
+  /// device is asked to do: device reads and fetches need a CPU-readable
+  /// mapping, device writes a CPU-writable one.
+  public mutating func mapShared(
+    allocation: borrowing GpuAllocation,
+    memory: UnsafePointer<ObjectHeader>, memoryBytes: UInt64,
+    mapping: GpuProcessMappingFacts,
+    allocationOffset: UInt64, bytes: UInt64, access: GpuTranslationAccess
+  ) -> GpuTranslation? {
+    guard case .sharedVirtual = kind, allocation.backing == .system, bytes != 0,
+      allocationRangeValid(allocation, offset: allocationOffset, bytes: bytes),
+      mapping.process == process, mapping.bytes == allocation.bytes,
+      mapping.offset < memoryBytes, mapping.bytes <= memoryBytes - mapping.offset,
+      memory.pointee.kind == TarwinKind.memory, mapping.memory == memory.pointee.koid,
+      backingAligned(backingBase: mapping.address, allocationOffset: allocationOffset),
+      backingAligned(backingBase: mapping.offset, allocationOffset: allocationOffset),
+      !(access.read || access.execute) || mapping.read, !access.write || mapping.write
+    else { return nil }
+    let translation = GpuTranslation(
+      gpuAddress: mapping.address + allocationOffset, bytes: bytes, allocation: allocation.id,
+      allocationOffset: allocationOffset,
+      backing: .processMapping(
+        memory: mapping.memory, address: mapping.address, bytes: mapping.bytes),
+      access: access)
+    guard insert(translation) else { return nil }
+    return translation
+  }
+
+  /// Resolve the admitted translation covering one command range for one
+  /// kind of device access. A retired space resolves nothing, so a command
+  /// validated after shared virtual addressing was revoked fails instead of
+  /// running through translations that are being withdrawn.
+  public func resolve(gpuAddress: UInt64, bytes: UInt64, access: GpuTranslationAccess)
+    -> GpuTranslation?
+  {
+    guard !disconnected, bytes != 0 else { return nil }
+    var index = findIndex(gpuAddress) ?? -1
+    if index < 0 { index = predecessorIndex(gpuAddress) }
+    guard index >= 0, let translation = records[index].payload,
+      gpuAddress >= translation.gpuAddress,
+      bytes <= translation.bytes, gpuAddress - translation.gpuAddress <= translation.bytes - bytes,
+      !access.read || translation.access.read, !access.write || translation.access.write,
+      !access.execute || translation.access.execute
+    else { return nil }
     return translation
   }
 

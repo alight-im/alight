@@ -2,18 +2,20 @@
 public enum ArmDescriptorKind: UInt8, Equatable, Sendable {
   case invalid
   case table
-  /// A block at level 1 or 2, or a page at level 3.
+  /// A block at level 2 or a page at level 3.
   case leaf
 }
 
 /// Classify `descriptor` at `level` (0...3). nil is a reserved encoding: a
-/// block at level 0, the block encoding at level 3, or a level out of range.
+/// block at level 0 or 1 (the 16 KiB granule has a level-one block only in
+/// the FEAT_LPA2 format, which this package does not program), the block
+/// encoding at level 3, or a level out of range.
 @_semantics("tarwin.context.any")
 public func armStageOneDescriptorKind(_ descriptor: UInt64, level: UInt8) -> ArmDescriptorKind? {
   guard level <= 3 else { return nil }
   switch descriptor & 3 {
   case 3: return level == 3 ? .leaf : .table
-  case 1: return level == 1 || level == 2 ? .leaf : nil
+  case 1: return level == 2 ? .leaf : nil
   default: return .invalid
   }
 }

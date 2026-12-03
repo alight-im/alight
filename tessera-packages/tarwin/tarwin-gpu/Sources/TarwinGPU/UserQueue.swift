@@ -106,12 +106,14 @@ public enum GpuUserQueue {
   private enum BackingIdentity: Equatable {
     case systemAllocation(UInt64)
     case deviceLocalObject(base: UInt64, bytes: UInt64)
+    case processMemory(UInt64)
   }
 
   private static func identity(_ memory: GpuMemoryBackingProof) -> BackingIdentity {
     switch memory {
     case .system(let binding): return .systemAllocation(binding.allocation)
     case .deviceLocal(let base, let bytes): return .deviceLocalObject(base: base, bytes: bytes)
+    case .processMapping(let memory, _, _): return .processMemory(memory)
     }
   }
 

@@ -269,9 +269,25 @@ that wants per-application policy must implement it.
     carry exact offload metadata through the ring. TSO publication keeps
     MSS-granular loss state, is limited to plain-TCP first transmissions
     (including MP_CAPABLE fallback), and is software-expanded atomically when
-    VPN capture needs real inner packets. VLAN capabilities remain
-    unconsumed mechanism, and every offload path still needs real-NIC
-    validation.
+    VPN capture needs real inner packets. VLAN is consumed by
+    `EthernetLink`: a link bound to a VLAN tags its frames in the bytes, or
+    with the VLAN capability names the tag in the ring entry (`vlanTag`,
+    offload bit 16) for the device to insert, and on receive accepts the
+    tag in the frame or the one the driver reports having removed. Every
+    offload path still needs real-NIC validation.
+18a. Ethernet framing sits between the rings and the worker in
+    `EthernetLink` (NET-030): destination filtering, tag handling, ARP and
+    neighbor discovery through the address runtimes, next-hop choice
+    (on-link prefixes, gateway, advertised routers), a bounded hold of
+    packets while a next hop resolves, and padding removal.
+    `NetTxBridge.drain(at:congested:link:…)` and
+    `NetRxDriver.complete(queue:record:worker:link:…)` are the transmit and
+    receive compositions. Not done: the worker does not yet turn
+    `takeUnreachable()` into errors on the affected connections, scatter
+    (referenced) packets get their link header through
+    `header(forPacket:)` only at the driver composition, and one interface
+    carrying several VLANs needs the caller to pick the link with
+    `vlanIdentifier(ofFrame:)`.
 
 ## §21.5 Queueing
 
