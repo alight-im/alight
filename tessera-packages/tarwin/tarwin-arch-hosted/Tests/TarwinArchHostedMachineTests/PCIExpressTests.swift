@@ -852,4 +852,142 @@ final class PCIExpressTests: XCTestCase {
       XCTAssertEqual(bridge.unclaimedAccessCount, unclaimed + 1)
     }
   }
+
+  func testASlotControlCommandCompletesAfterItsCommandTime() throws {
+    let kernel = try PCIKernel()
+    let machine = kernel.machine
+    let bridge = kernel.bridge
+    let port = try XCTUnwrap(bridge.addRootPort(device: 6))
+    let quiet = try XCTUnwrap(
+      bridge.addRootPort(device: 7, slotFeatures: HostedPCISlotFeatures(noCommandCompleted: true)))
+    let slot = bridge.messageSlot(requester: port.address!.requester)
+    let vector = try XCTUnwrap(machine.allocateMessageVectors(slot: slot, count: 1, target: 0))[0]
+    let seen = Recorder<Int>()
+    machine.setInterruptHandler { interrupt in
+      if case .line(let line) = interrupt.source {
+        seen.append(line)
+        _ = machine.completeLine(line, sequence: interrupt.sequence)
+      }
+    }
+    machine.run(cpu: 0) {
+      machine.restoreInterrupts(0)
+      _ = kernel.enumerate()
+      let p = port.address!
+      kernel.write(p, 0x54, UInt32(HostedPCIHostBridge.messageAddress))
+      kernel.write(p, 0x5C, UInt32(vector), width: 2)
+      kernel.write(p, 0x52, 0x01, width: 2)
+      kernel.write(p, 0x04, 0x06, width: 2)
+      XCTAssertEqual(kernel.read(p, 0x94) & 0x4_0000, 0, "the slot reports command completion")
+      XCTAssertNotEqual(kernel.read(quiet.address!, 0x94) & 0x4_0000, 0, "the other does not")
+
+      // Arming command-completion and hot-plug interrupts is itself a
+      // command. The completion takes the slot's command time and nothing
+      // reports it early.
+      let control = kernel.read(p, 0x98, width: 2)
+      kernel.write(p, 0x98, control | 0x30, width: 2)
+      XCTAssertEqual(kernel.read(p, 0x9A, width: 2) & 0x10, 0)
+      machine.pollInterrupts()
+      XCTAssertEqual(seen.count, 0)
+      machine.advanceCounter(by: bridge.timing.slotCommandTicks - 1)
+      XCTAssertEqual(kernel.read(p, 0x9A, width: 2) & 0x10, 0, "the command is still executing")
+      machine.advanceCounter(by: 1)
+      XCTAssertEqual(kernel.read(p, 0x9A, width: 2) & 0x10, 0x10, "completed in its own time")
+      machine.pollInterrupts()
+      XCTAssertEqual(seen.values, [vector], "the completion interrupted once")
+      kernel.write(p, 0x9A, 0x10, width: 2)
+      XCTAssertEqual(kernel.read(p, 0x9A, width: 2) & 0x10, 0, "write one to clear")
+
+      // Lighting the attention indicator is a command of the same shape:
+      // the field changes at once, the completion after its command time.
+      let lit = (kernel.read(p, 0x98, width: 2) & ~0xC0) | 0x40
+      kernel.write(p, 0x98, lit, width: 2)
+      XCTAssertEqual(kernel.read(p, 0x98, width: 2) & 0xC0, 0x40, "the field is already written")
+      XCTAssertEqual(kernel.read(p, 0x9A, width: 2) & 0x10, 0)
+      machine.advanceCounter(by: bridge.timing.slotCommandTicks)
+      XCTAssertEqual(kernel.read(p, 0x9A, width: 2) & 0x10, 0x10)
+      machine.pollInterrupts()
+      XCTAssertEqual(seen.values, [vector, vector])
+      kernel.write(p, 0x9A, 0x10, width: 2)
+
+      // A write that changes nothing is no command at all.
+      kernel.write(p, 0x98, lit, width: 2)
+      machine.advanceCounter(by: bridge.timing.slotCommandTicks)
+      XCTAssertEqual(kernel.read(p, 0x9A, width: 2) & 0x10, 0, "nothing was commanded")
+      machine.pollInterrupts()
+      XCTAssertEqual(seen.count, 2)
+
+      // A slot without command-completion support never latches the event.
+      let q = quiet.address!
+      let quietControl = kernel.read(q, 0x98, width: 2)
+      kernel.write(q, 0x98, (quietControl & ~0xC0) | 0x40, width: 2)
+      machine.advanceCounter(by: 4 * bridge.timing.slotCommandTicks)
+      XCTAssertEqual(kernel.read(q, 0x98, width: 2) & 0xC0, 0x40, "the command still executed")
+      XCTAssertEqual(kernel.read(q, 0x9A, width: 2) & 0x10, 0, "but it is never reported")
+    }
+  }
+
+  func testTheAttentionButtonIsAPressTheSlotReports() throws {
+    let kernel = try PCIKernel()
+    let machine = kernel.machine
+    let bridge = kernel.bridge
+    let port = try XCTUnwrap(bridge.addRootPort(device: 8))
+    let buttonless = try XCTUnwrap(
+      bridge.addRootPort(device: 9, slotFeatures: HostedPCISlotFeatures(attentionButton: false)))
+    let fixed = try XCTUnwrap(bridge.addRootPort(device: 10, hotPlug: false))
+    let slot = bridge.messageSlot(requester: port.address!.requester)
+    let vector = try XCTUnwrap(machine.allocateMessageVectors(slot: slot, count: 1, target: 0))[0]
+    let seen = Recorder<Int>()
+    machine.setInterruptHandler { interrupt in
+      if case .line(let line) = interrupt.source {
+        seen.append(line)
+        _ = machine.completeLine(line, sequence: interrupt.sequence)
+      }
+    }
+    machine.run(cpu: 0) {
+      machine.restoreInterrupts(0)
+      _ = kernel.enumerate()
+      let p = port.address!
+      kernel.write(p, 0x54, UInt32(HostedPCIHostBridge.messageAddress))
+      kernel.write(p, 0x5C, UInt32(vector), width: 2)
+      kernel.write(p, 0x52, 0x01, width: 2)
+      kernel.write(p, 0x04, 0x06, width: 2)
+      XCTAssertNotEqual(kernel.read(p, 0x94) & 0x01, 0, "the slot capabilities name the button")
+      XCTAssertEqual(kernel.read(buttonless.address!, 0x94) & 0x01, 0)
+
+      // The press is on the empty slot, as an insertion request is. It
+      // latches whether or not anyone is listening yet.
+      XCTAssertTrue(bridge.pressAttentionButton(on: port))
+      XCTAssertEqual(kernel.read(p, 0x9A, width: 2) & 0x01, 0x01)
+      machine.pollInterrupts()
+      XCTAssertEqual(seen.count, 0, "the event is latched but not asked for")
+
+      // Asking for it while it is latched interrupts.
+      let control = kernel.read(p, 0x98, width: 2)
+      kernel.write(p, 0x98, control | 0x21, width: 2)
+      machine.pollInterrupts()
+      XCTAssertEqual(seen.values, [vector])
+      kernel.write(p, 0x9A, 0x01, width: 2)
+      XCTAssertEqual(kernel.read(p, 0x9A, width: 2) & 0x01, 0, "write one to clear")
+
+      // A second press is a new event; holding the latch down is not.
+      XCTAssertTrue(bridge.pressAttentionButton(on: port))
+      XCTAssertTrue(bridge.pressAttentionButton(on: port))
+      machine.pollInterrupts()
+      XCTAssertEqual(seen.values, [vector, vector], "one interrupt for the one new edge")
+      kernel.write(p, 0x9A, 0x01, width: 2)
+
+      // There is no button on a slot made without one, and no hot-plug on
+      // a fixed port.
+      XCTAssertFalse(bridge.pressAttentionButton(on: buttonless))
+      XCTAssertEqual(kernel.read(buttonless.address!, 0x9A, width: 2) & 0x01, 0)
+      XCTAssertFalse(bridge.pressAttentionButton(on: fixed))
+
+      // The command-completion event the enable write armed is part of the
+      // same machinery: it interrupts only because bit 4 was never enabled.
+      machine.advanceCounter(by: bridge.timing.slotCommandTicks)
+      XCTAssertEqual(kernel.read(p, 0x9A, width: 2) & 0x10, 0x10)
+      machine.pollInterrupts()
+      XCTAssertEqual(seen.count, 2, "completion reporting was never armed")
+    }
+  }
 }
