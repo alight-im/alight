@@ -9,7 +9,9 @@
 # `tests/Aarch64PerformanceProbe` boots the memory-mapped performance port).
 set -eu
 
-root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+. "$here/../swiftq.sh"
+root=$(CDPATH= cd -- "$here/../.." && pwd)
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT HUP INT TERM
 compiler=${SWIFTC:-swiftc}
@@ -18,7 +20,7 @@ compile_module() {
     module=$1
     path=$2
     shift 2
-    nice -n 10 "$compiler" \
+    tarwin_power_swiftq "$compiler" \
         -target "$target" -wmo -O -no-allocations -parse-as-library \
         -enable-experimental-feature Embedded \
         -enable-experimental-feature Extern \
@@ -46,7 +48,7 @@ for target in aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-ea
             compile_module TarwinArchX64 tarwin-arch-x64/Sources/TarwinArchX64 ;;
         riscv64-*)
             port="RvIdlePort RvPerformancePort"
-            clang --target=riscv64-unknown-elf -march=rv64gc -ffreestanding -c \
+            tarwin_power_swiftq clang --target=riscv64-unknown-elf -march=rv64gc -ffreestanding -c \
                 "$root/tarwin-power/power-ports/Sources/TarwinPowerPortsRv64Asm/Performance.S" \
                 -o "$dir/Performance.o"
             for routine in tarwin_power_rv64_cppc_probe tarwin_power_rv64_cppc_write; do
