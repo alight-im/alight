@@ -14,6 +14,8 @@ public struct LinuxGuestConfiguration {
   public var cpus = 1
   /// Disk image paths, in attach order.
   public var disks: [String] = []
+  /// The guest's network attachment (nil: no network device).
+  public var network: HostMachineNetwork?
   /// Where the guest's console writes, and where it reads (nil: no input).
   public var consoleOutput: Int32 = 1
   public var consoleInput: Int32?
@@ -37,6 +39,8 @@ public enum LinuxGuestError: Error, Equatable, Sendable {
   /// Memory size, CPU count or disk count outside what the machine has.
   case configuration(String)
   case disk(String)
+  /// The network attachment could not be made.
+  case network
   /// The kernel, initrd and command line do not fit the guest's memory.
   case layout
   case host
@@ -65,6 +69,7 @@ public enum LinuxGuest {
     var machine = HostMachineConfiguration(memoryBytes: configuration.memoryBytes)
     machine.cpus = configuration.cpus
     machine.disks = configuration.disks
+    machine.network = configuration.network
     machine.consoleOutput = configuration.consoleOutput
     machine.consoleInput = configuration.consoleInput
     machine.control = configuration.control

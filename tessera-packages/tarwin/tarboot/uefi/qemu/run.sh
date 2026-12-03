@@ -1,6 +1,7 @@
 #!/bin/sh
 # Start tarboot's PE32+ UEFI application on QEMU under EDK II (`virt` for
-# aarch64, `q35` when TARBOOT_ARCH=x64), from the removable-media path of an
+# aarch64, `q35` when TARBOOT_ARCH=x64, the RISC-V `virt` in HS-mode when
+# TARBOOT_ARCH=rv64), from the removable-media path of an
 # NVMe disk, with a TPM 2.0 holding Tarwin's two NV indices (decision
 # BO-054).
 #
@@ -25,7 +26,10 @@
 # firmware load tarboot. Without it, firmware starts tarboot, which refuses
 # EDK II on QEMU for its UEFI 2.70 and old ACPI (TARWIN-B0004). On x64 the
 # stand-in is not offered: tarboot refuses QEMU's CPU first, for the first
-# section 5.1 feature it lacks (decision BO-069).
+# section 5.1 feature it lacks (decision BO-069); on rv64 for the same
+# reason (decision BO-071). The rv64 machine has no IOMMU: the EDK II build
+# QEMU ships does not program one, and behind an unprogrammed IOMMU its NVMe
+# driver cannot read the disk tarboot is on.
 # TARBOOT_PREBUILT=1 uses the tarboot.efi already in <work directory>/build.
 #
 # The machine runs, across any restarts tarboot asks for, until the kernel
@@ -34,8 +38,8 @@
 #
 # EDK2_CODE and EDK2_VARS name the firmware code image and a variable store
 # template (pflash images as distributions ship them for the machine; the
-# aarch64 ones are padded to 64 MiB). Needs qemu-system-aarch64 or
-# qemu-system-x86_64 (QEMU names another binary), swtpm, mtools and python3
+# aarch64 ones are padded to 64 MiB). Needs qemu-system-aarch64,
+# qemu-system-x86_64 or qemu-system-riscv64 (QEMU names another binary), swtpm, mtools and python3
 # on PATH, and the toolchain build.sh uses. GUEST_CPU, GUEST_CPUS and
 # GUEST_MEMORY change the machine's CPU model, CPU count and memory.
 set -eu
@@ -60,6 +64,9 @@ case $arch in
     qemu=${QEMU:-qemu-system-x86_64} removable=BOOTX64.EFI
     machine="-machine q35,smm=on -global driver=cfi.pflash01,property=secure,value=on
       -device intel-iommu,intremap=on -device tpm-tis,tpmdev=tpm0" ;;
+  rv64)
+    qemu=${QEMU:-qemu-system-riscv64} removable=BOOTRISCV64.EFI
+    machine="-machine virt,aia=aplic-imsic,acpi=on -device tpm-tis-device,tpmdev=tpm0" ;;
   *) echo "run.sh: no UEFI application for $arch" >&2; exit 2 ;;
 esac
 chain="python3 $here/../../soc/qemu/soc_chain.py"

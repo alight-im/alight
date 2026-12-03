@@ -126,6 +126,100 @@ private func iort(_ nodes: [[UInt8]]) -> Table {
   #expect(!iortCoversAllDevices(iort: broken))
 }
 
+/// A RIMT IOMMU node: a platform device, or a PCIe function at `function`.
+private func rimtIOMMU(id: UInt16, function: (segment: UInt16, bdf: UInt16)? = nil) -> [UInt8] {
+  var node: [UInt8] = [0, 1] + le(40, 2) + le(0, 2) + le(UInt64(id), 2)
+  node += Array("RSCV0004".utf8) + le(function == nil ? 0x0301_0000 : 0, 8)
+  node += le(function == nil ? 0 : 1, 4) + le(0, 4)
+  node += le(UInt64(function?.segment ?? 0), 2) + le(UInt64(function?.bdf ?? 0), 2)
+  return node + le(0, 2) + le(40, 2)
+}
+
+private typealias RimtMap = (base: UInt32, count: UInt32, to: UInt32)
+
+private func rimtMaps(_ maps: [RimtMap]) -> [UInt8] {
+  maps.flatMap { le(UInt64($0.base), 4) + le(UInt64($0.count), 4) + le(UInt64($0.base), 4)
+    + le(UInt64($0.to), 4) + le(0, 4) }
+}
+
+private func rimtRoot(id: UInt16, segment: UInt16, maps: [RimtMap]) -> [UInt8] {
+  [1, 1] + le(UInt64(20 + 20 * maps.count), 2) + le(0, 2) + le(UInt64(id), 2) + le(0, 4)
+    + le(0, 2) + le(UInt64(segment), 2) + le(20, 2) + le(UInt64(maps.count), 2) + rimtMaps(maps)
+}
+
+private func rimtPlatform(id: UInt16, maps: [RimtMap]) -> [UInt8] {
+  let name = Array("\\_SB.DEV0".utf8) + [0, 0, 0]
+  return [2, 1] + le(UInt64(12 + name.count + 20 * maps.count), 2) + le(0, 2) + le(UInt64(id), 2)
+    + le(UInt64(12 + name.count), 2) + le(UInt64(maps.count), 2) + name + rimtMaps(maps)
+}
+
+private func rimt(_ nodes: [[UInt8]]) -> Table {
+  table("RIMT", le(UInt64(nodes.count), 4) + le(48, 4) + le(0, 4) + nodes.flatMap { $0 })
+}
+
+@Test func rimtCoverageNeedsEveryDeviceBehindAnIOMMU() {
+  let unit = rimtIOMMU(id: 0)
+  func root(_ maps: [RimtMap], segment: UInt16 = 0) -> [UInt8] {
+    rimtRoot(id: 1, segment: segment, maps: maps)
+  }
+  let whole = root([(0, 0x1_0000, 48)])
+  #expect(rimtCoversAllDevices(rimt: rimt([unit, whole]), mcfg: mcfg([0])))
+  #expect(rimtCoversAllDevices(
+    rimt: rimt([unit, root([(0, 0x100, 48), (0x100, 0xff00, 48)]),
+      rimtPlatform(id: 2, maps: [(0, 1, 48)])]),
+    mcfg: mcfg([0])))
+  // An IOMMU that is a PCIe function is the one requester ID its own
+  // mappings may leave out, and only in its own segment.
+  let onBus = rimtIOMMU(id: 0, function: (0, 0x0008))
+  let around = root([(0, 8, 48), (9, 0xfff7, 48)])
+  #expect(rimtCoversAllDevices(rimt: rimt([onBus, around]), mcfg: mcfg([0])))
+  #expect(!rimtCoversAllDevices(rimt: rimt([unit, around]), mcfg: mcfg([0])))
+  #expect(!rimtCoversAllDevices(
+    rimt: rimt([rimtIOMMU(id: 0, function: (1, 0x0008)), around]), mcfg: mcfg([0])))
+  // A count is a count: one ID short at the top, a hole, a mapping to a node
+  // that is not an IOMMU, a device with no mapping, no device at all and a
+  // segment without a root complex node all leave a device untranslated.
+  #expect(!rimtCoversAllDevices(rimt: rimt([unit, root([(0, 0xffff, 48)])]), mcfg: mcfg([0])))
+  #expect(!rimtCoversAllDevices(
+    rimt: rimt([unit, root([(0, 0x100, 48), (0x200, 0xfe00, 48)])]), mcfg: mcfg([0])))
+  #expect(!rimtCoversAllDevices(rimt: rimt([unit, root([(0, 0x1_0000, 88)])]), mcfg: mcfg([0])))
+  #expect(!rimtCoversAllDevices(rimt: rimt([unit, root([(0, 0x1_0000, 50)])]), mcfg: mcfg([0])))
+  #expect(!rimtCoversAllDevices(
+    rimt: rimt([unit, whole, rimtPlatform(id: 2, maps: [])]), mcfg: mcfg([0])))
+  #expect(!rimtCoversAllDevices(rimt: rimt([unit]), mcfg: mcfg([0])))
+  #expect(!rimtCoversAllDevices(rimt: rimt([unit, whole]), mcfg: mcfg([0, 1])))
+  #expect(!rimtCoversAllDevices(rimt: rimt([unit, whole]), mcfg: mcfg([])))
+  var broken = rimt([unit, whole])
+  broken.bytes[60] ^= 1
+  #expect(!rimtCoversAllDevices(rimt: broken, mcfg: mcfg([0])))
+  // A node count that runs past the table is not a table.
+  var long = rimt([unit, whole])
+  long.bytes[36] = 3
+  long.bytes[9] = 0
+  long.bytes[9] = 0 &- long.bytes.reduce(0, &+)
+  #expect(!rimtCoversAllDevices(rimt: long, mcfg: mcfg([0])))
+}
+
+@Test func rimtCoverageBenchmark() {
+  // 64 segments, each with its own IOMMU and a root complex of 16 mappings.
+  let segments = (0..<64).map { UInt16($0) }
+  let units = segments.map { rimtIOMMU(id: $0) }
+  let roots = segments.map { segment in
+    rimtRoot(id: 64 + segment, segment: segment, maps: (0..<16).map {
+      (UInt32($0) * 0x1000, 0x1000, 48 + 40 * UInt32(segment))
+    })
+  }
+  let large = rimt(units + roots)
+  let map = mcfg(segments)
+  let clock = ContinuousClock()
+  var covered = false
+  let elapsed = clock.measure {
+    for _ in 0..<100 { covered = rimtCoversAllDevices(rimt: large, mcfg: map) }
+  }
+  #expect(covered)
+  print("RIMT coverage, 64 segments x 16 mappings, 100 passes: \(elapsed)")
+}
+
 /// RSDP and XSDT in front of `tables`, all in one buffer firmware would
 /// report as ACPI reclaim memory; `body` gets the verdict's inputs.
 private func withFirmwareTables(
@@ -178,6 +272,10 @@ private func withFirmwareTables(
   }
   #expect(covered([other, arm]))
   #expect(covered([intel, other, mcfg([0])]))
+  let riscv = rimt([rimtIOMMU(id: 0), rimtRoot(id: 1, segment: 0, maps: [(0, 0x1_0000, 48)])])
+  #expect(covered([riscv, mcfg([0])]))
+  #expect(!covered([riscv]))
+  #expect(!covered([riscv, mcfg([0]), arm]))
   // No remapping table, VT-d without MCFG, a unit that misses a segment, two
   // kinds of remapping table at once, and a duplicate table are not coverage.
   #expect(!covered([other]))

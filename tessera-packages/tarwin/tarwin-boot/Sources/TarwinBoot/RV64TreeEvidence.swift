@@ -8,7 +8,7 @@ public let rv64DiscoverySnapshotWords = 7
 // The snapshot's extension numbering (AR-011), by the name each extension
 // has in a device tree's `riscv,isa-extensions` list. Sv39 and Svbare have
 // positions too; a tree states them through `mmu-type` (decision BO-068).
-private func rv64ExtensionPosition(_ named: (StaticString) -> Bool) -> UInt64? {
+func rv64ExtensionPosition(_ named: (StaticString) -> Bool) -> UInt64? {
   if named("i") { return 0 }
   if named("m") { return 1 }
   if named("a") { return 2 }
@@ -89,28 +89,44 @@ private func rv64ExtensionPosition(_ named: (StaticString) -> Bool) -> UInt64? {
 // Names that stand for several positions: `b` is Zba, Zbb and Zbs; `sha` is
 // H with every augmented-hypervisor fact.
 private func markBitManipulation(_ presence: inout (UInt64, UInt64, UInt64)) {
-  mark(&presence, 10)
-  mark(&presence, 11)
-  mark(&presence, 13)
+  markRV64Extension(&presence, 10)
+  markRV64Extension(&presence, 11)
+  markRV64Extension(&presence, 13)
 }
 private func markAugmentedHypervisor(_ presence: inout (UInt64, UInt64, UInt64)) {
-  mark(&presence, 6)
-  mark(&presence, 57)
+  markRV64Extension(&presence, 6)
+  markRV64Extension(&presence, 57)
   var bit: UInt64 = 69
   while bit <= 74 {
-    mark(&presence, bit)
+    markRV64Extension(&presence, bit)
     bit += 1
   }
 }
-private func mark(_ presence: inout (UInt64, UInt64, UInt64), _ bit: UInt64) {
+func markRV64Extension(_ presence: inout (UInt64, UInt64, UInt64), _ bit: UInt64) {
   switch bit / 64 {
   case 0: presence.0 |= 1 << (bit % 64)
   case 1: presence.1 |= 1 << (bit % 64)
   default: presence.2 |= 1 << (bit % 64)
   }
 }
-private let rv64Svbare: UInt64 = 62
-private let rv64Sv39: UInt64 = 63
+/// Mark the extension `named` answers to, composites included. False when
+/// the snapshot has no position for it.
+func markNamedRV64Extension(
+  _ presence: inout (UInt64, UInt64, UInt64), _ named: (StaticString) -> Bool
+) -> Bool {
+  if named("b") {
+    markBitManipulation(&presence)
+  } else if named("sha") {
+    markAugmentedHypervisor(&presence)
+  } else if let bit = rv64ExtensionPosition(named) {
+    markRV64Extension(&presence, bit)
+  } else {
+    return false
+  }
+  return true
+}
+let rv64Svbare: UInt64 = 62
+let rv64Sv39: UInt64 = 63
 
 /// Reduce what a device tree says about one hart to the rv64 discovery
 /// snapshot `admitRV64ProcessorEvidence` decodes (decision BO-068).
@@ -196,13 +212,7 @@ public func treeRV64ProcessorEvidence<S: ByteSource>(
             func named(_ name: StaticString) -> Bool {
               matches(s, at: start, length: length, name)
             }
-            if named("b") {
-              markBitManipulation(&nodePresence)
-            } else if named("sha") {
-              markAugmentedHypervisor(&nodePresence)
-            } else if let bit = rv64ExtensionPosition(named) {
-              mark(&nodePresence, bit)
-            }
+            _ = markNamedRV64Extension(&nodePresence, named)
             at = stop + 1
           }
         }
@@ -226,8 +236,8 @@ public func treeRV64ProcessorEvidence<S: ByteSource>(
   }
   guard matched, found, extensions, let modes else { return false }
   if modes & 1 != 0 {
-    mark(&presence, rv64Sv39)
-    mark(&presence, rv64Svbare)
+    markRV64Extension(&presence, rv64Sv39)
+    markRV64Extension(&presence, rv64Svbare)
   }
   words[0] = 1
   words[1] = presence.0

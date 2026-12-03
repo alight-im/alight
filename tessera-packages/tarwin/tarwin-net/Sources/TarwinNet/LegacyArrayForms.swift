@@ -2106,3 +2106,145 @@ public struct GroupMembership {
     emitting { table, scratch, emit in table.timer(at: now, scratch: scratch, emit: emit) }
   }
 }
+
+// MARK: - Neighbor runtime (array form of NdRuntime.swift)
+
+/// `NeighborRuntime` owning its cache, its address table and its frame
+/// buffer, over array addresses and frames.
+public final class NdRuntime {
+  public let interface: NeighborInterface
+  private let cacheWords: UnsafeMutableBufferPointer<UInt64>
+  private let discoveryWords: UnsafeMutableBufferPointer<UInt64>?
+  private let scratch: UnsafeMutableRawBufferPointer
+  private var core: NeighborRuntime
+  private var generation: AddressGeneration
+
+  /// `cacheKey` keys the neighbor cache's index; the composition draws it
+  /// from its entropy source, so on-link senders cannot choose addresses
+  /// that share one probe run.
+  public init?(
+    interface: NeighborInterface, cacheLimit: Int = 256, retryNs: UInt64 = 1_000_000_000,
+    reachableNs: UInt64 = 30_000_000_000, identifier: [UInt8]? = nil,
+    generation: AddressGeneration? = nil, cacheKey: (UInt64, UInt64) = (0, 0)
+  ) {
+    guard let needed = NeighborCache.storageWords(limit: cacheLimit) else { return nil }
+    let cacheWords = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: needed)
+    guard
+      let cache = NeighborCache(
+        formatting: cacheWords, link: interface.link, limit: cacheLimit, retryNs: retryNs,
+        reachableNs: reachableNs, key: cacheKey)
+    else {
+      cacheWords.deallocate()
+      return nil
+    }
+    var chosen = generation
+    if chosen == nil, let identifier, identifier.count == 8, identifier.contains(where: { $0 != 0 }) {
+      chosen = AddressGeneration(stable: { _, _ in identifier })
+    }
+    var discovery: RouterDiscoveryTable?
+    var discoveryWords: UnsafeMutableBufferPointer<UInt64>?
+    if interface.address.count == 16, let chosen,
+      let needed = RouterDiscoveryTable.storageWords(capacity: 16)
+    {
+      let words = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: needed)
+      discovery = RouterDiscoveryTable(
+        formatting: words, link: interface.link, capacity: 16,
+        temporary: chosen.temporary.map {
+          TemporaryAddressPolicy(
+            preferredSeconds: $0.preferredSeconds, validSeconds: $0.validSeconds,
+            desyncSeconds: $0.desyncSeconds)
+        })
+      if discovery == nil { words.deallocate() } else { discoveryWords = words }
+    }
+    guard let core = NeighborRuntime(cache: cache, discovery: discovery) else {
+      cacheWords.deallocate()
+      discoveryWords?.deallocate()
+      return nil
+    }
+    self.interface = interface
+    self.cacheWords = cacheWords
+    self.discoveryWords = discoveryWords
+    self.core = core
+    self.generation = chosen ?? AddressGeneration(stable: { _, _ in [] })
+    scratch = .allocate(byteCount: NeighborRuntime.frameBytes, alignment: 8)
+  }
+
+  deinit {
+    cacheWords.deallocate()
+    discoveryWords?.deallocate()
+    scratch.deallocate()
+  }
+
+  private static func array(_ frame: PacketBytes) -> [UInt8] {
+    (0..<frame.count).map { frame[$0] }
+  }
+
+  /// Egress-side resolution. A `.send` frame has been handed to `emit`.
+  public func resolve(_ ip: [UInt8], at now: UInt64, emit: ([UInt8]) -> Bool) -> NeighborStep {
+    guard let address = NetAddress(ip) else { return .unavailable }
+    var sent: [UInt8] = []
+    let step = core.resolve(address, at: now, scratch: scratch) {
+      sent = Self.array($0)
+      return emit(sent)
+    }
+    switch step {
+    case .send: return .send(sent)
+    case .resolved(let mac): return .resolved(mac.bytes)
+    case .waiting: return .waiting
+    case .unavailable: return .unavailable
+    }
+  }
+
+  /// Ingress demux for one Ethernet frame; true means it was consumed.
+  public func inputFrame(
+    _ frame: [UInt8], at now: UInt64,
+    allowRouter: ([UInt8], [UInt8]) -> Bool = { _, _ in true },
+    emit: ([UInt8]) -> Bool
+  ) -> Bool {
+    frame.withPacketBytes {
+      core.inputFrame(
+        $0, at: now, identifiers: &generation, scratch: scratch,
+        allowRouter: { allowRouter($0.bytes, $1.bytes) }, emit: { emit(Self.array($0)) })
+    }
+  }
+
+  @discardableResult
+  public func startRouterSolicitations(at now: UInt64, delayNs: UInt64 = 0) -> UInt64? {
+    core.startRouterSolicitations(at: now, delayNs: delayNs)
+  }
+
+  /// Timer service; the next nanosecond deadline, nil when nothing is
+  /// outstanding.
+  public func service(at now: UInt64, emit: ([UInt8]) -> Bool) -> UInt64? {
+    core.service(at: now, identifiers: &generation, scratch: scratch) { emit(Self.array($0)) }
+  }
+
+  public func confirmReachability(_ ip: [UInt8], at now: UInt64) -> Bool {
+    guard let address = NetAddress(ip) else { return false }
+    return core.confirmReachability(address, at: now)
+  }
+
+  public func neighborDeadline() -> UInt64? { core.neighborDeadline() }
+
+  public func routerSolicitation() -> [UInt8]? {
+    var out = PacketWriter(scratch)
+    return core.writeRouterSolicitation(into: &out) ? Self.array(out.written) : nil
+  }
+
+  public func defaultRouters(at now: UInt64) -> [[UInt8]] {
+    var routers: [[UInt8]] = []
+    core.forEachRouter(at: now, identifiers: &generation) { routers.append($0.bytes) }
+    return routers
+  }
+  public func addresses(at now: UInt64) -> [([UInt8], AddressUse)] {
+    configured(at: now).map { ($0.address, $0.use) }
+  }
+  /// The configured addresses with whether each is temporary.
+  public func configured(at now: UInt64) -> [ConfiguredAddress] {
+    var found: [ConfiguredAddress] = []
+    core.forEachAddress(at: now, identifiers: &generation) {
+      found.append(ConfiguredAddress(address: $0.address.bytes, use: $0.use, temporary: $0.temporary))
+    }
+    return found
+  }
+}

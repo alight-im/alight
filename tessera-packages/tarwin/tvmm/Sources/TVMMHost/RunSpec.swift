@@ -19,7 +19,9 @@ public struct RunSpec: Equatable, Sendable {
   /// Host attachment for the guest's virtio-net device. `nat` gives the
   /// guest outbound connectivity through the host's address; `none` leaves
   /// it isolated; `tap` is accepted for the native backend's contract but
-  /// no hosted backend can honour it yet.
+  /// no hosted backend can honour it yet. On the KVM backend `nat` is
+  /// tvmm's own NAT: the guest takes its address, router and name server
+  /// by DHCP.
   public enum Network: String, Sendable { case nat, none, tap }
 
   public var instance: String

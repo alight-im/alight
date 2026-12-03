@@ -381,10 +381,13 @@ the denied applications and the revoked endpoints, in the owner's words,
 NET-050), `RouterDiscovery` (`RouterDiscoveryTable`: routers, prefixes
 and configured addresses in the owner's words, with identifiers through
 `AddressIdentifiers` and the kernel's `OpaqueAddressIdentifiers`, NET-051)
-and `GroupMembership` (`GroupMembershipTable`: the IGMPv3/MLDv2 host state
+, `GroupMembership` (`GroupMembershipTable`: the IGMPv3/MLDv2 host state
 of one interface and family, with a keyed group index, one timer a group,
 a shared pool of queried sources and packets written into the caller's
-buffer, NET-052).
+buffer, NET-052) and `NdRuntime` (`NeighborRuntime`: one interface's
+neighbor cache and address table driven together, with the router
+solicitation exchange held inline and every frame written into the
+owner's buffer, NET-053).
 
 Not converted: every other file of `Sources/TarwinNet`. The heaviest are
 the pump and the worker (classes holding dictionaries and arrays of
