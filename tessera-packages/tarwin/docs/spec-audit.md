@@ -559,7 +559,12 @@ The goals are measured by section 34.2; see §34.
 
 - Enforced in source: handles (`tarwin-object/Sources/TarwinObject/Handle.swift:2`),
   channel queue, ring entries, CPUs in the scheduler and the allocator
-  (see §14), probe budget.
+  (see §14), probe budget. Threads per process: default and policy ceiling
+  `tarwin-object/Sources/TarwinObject/JobTree.swift` (`ThreadLayout`), applied
+  to a job that states no width at
+  `tarwin-syscall/providers/Sources/TarwinObjectCalls/JobControlCalls.swift`
+  (`JobPolicyWire.limits`, EX-130), enforced at thread admission
+  `tarwin-object/Sources/TarwinObject/ProcessExecution.swift` (`join`).
 - **Gaps:** "NUMA nodes | 64": no NUMA code anywhere (only the conformance
   catalogue key).
 
