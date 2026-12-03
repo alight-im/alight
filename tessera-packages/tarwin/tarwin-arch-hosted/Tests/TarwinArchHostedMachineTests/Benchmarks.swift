@@ -1928,4 +1928,62 @@ final class HostedMachineBenchmarks: XCTestCase {
     assertFlat("error store record named", small: small[2], large: large[2])
     assertFlat("error store record cleared and written", small: small[3], large: large[3])
   }
+
+  /// Sections 5.2 and 19.1: writing the firmware tree costs the same for
+  /// each CPU, idle state, operating point and device it describes however
+  /// many of them the machine has.
+  func testFirmwareTreeCostPerItemDoesNotGrowWithTheMachine() throws {
+    func measure(cpus: Int, devices: Int) throws -> (perCPU: Double, perDevice: Double) {
+      let machine = try XCTUnwrap(
+        HostedMachine(cpuCount: cpus, lineCount: 64, counter: .manual(start: 0)))
+      let clusters = cpus / 4
+      for cluster in 0..<clusters {
+        var states = [HostedIdleState.architectural]
+        for depth in 1...7 {
+          let latency = UInt64(depth * 10_000 + cluster)
+          states.append(
+            try XCTUnwrap(
+              HostedIdleState(
+                entryLatency: latency, wakeLatency: latency * 2, minResidency: latency * 10,
+                localTimerStops: depth > 3, losesContext: depth > 5)))
+        }
+        XCTAssertTrue(machine.installIdleStates(states, cpus: cluster * 4..<cluster * 4 + 4))
+      }
+      XCTAssertTrue(
+        machine.installClusters(
+          try (0..<clusters).map { cluster in
+            HostedClusterDescription(
+              cpus: cluster * 4..<cluster * 4 + 4,
+              points: try (1...16).map { step in
+                try XCTUnwrap(
+                  HostedOperatingPoint(
+                    hz: UInt64(step) * 200_000_000, capacity: UInt32(step * 64),
+                    powerMicrowatts: UInt32(step * step * 10_000)))
+              }, transitionLatency: 50_000)
+          }))
+      let memory = try XCTUnwrap(HostedFirmwareRange(base: 0x1_0000_0000, byteCount: 1 << 32))
+      func board(_ count: Int) throws -> HostedFirmwareDescription {
+        HostedFirmwareDescription(
+          memory: [memory],
+          devices: try (0..<count).map { index in
+            HostedFirmwareDevice(
+              name: "device", compatible: ["tessera,hosted-device"],
+              registers: try XCTUnwrap(
+                HostedFirmwareRange(base: 0x1000_0000 + UInt64(index) << 12, byteCount: 0x1000)),
+              line: index % 64)
+          })
+      }
+      let bare = try board(0)
+      let full = try board(devices)
+      var failures = 0
+      let withoutDevices = nanosPerOperation(3) { if machine.firmwareTree(bare) == nil { failures += 1 } }
+      let withDevices = nanosPerOperation(3) { if machine.firmwareTree(full) == nil { failures += 1 } }
+      XCTAssertEqual(failures, 0)
+      return (withoutDevices / Double(cpus), max(0, withDevices - withoutDevices) / Double(devices))
+    }
+    let small = try measure(cpus: 8, devices: 64)
+    let large = try measure(cpus: HostedMachine.maximumCPUCount, devices: 8_192)
+    assertFlat("firmware tree, per CPU", small: small.perCPU, large: large.perCPU)
+    assertFlat("firmware tree, per device", small: small.perDevice, large: large.perDevice)
+  }
 }

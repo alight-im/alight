@@ -519,6 +519,15 @@ the code it would run on hardware in its host tests:
   (`kick(cpu:)`, `waitForKick`, `yieldToHypervisor(toward:)`). Time is
   stolen only from a CPU that had work; a pause steals nothing and the
   paravirtual clock and the watchdog stand still over it.
+- Firmware tables (sections 5.2, 6.6 and 19.1, `FirmwareTree.swift`):
+  `firmwareTree` writes the machine as a flattened device tree: its CPUs,
+  the idle tables, clusters, operating points and thermal zones installed
+  on it, the counter firmware advertises, and the board a
+  `HostedFirmwareDescription` states (memory, reserved ranges, devices
+  with their registers and lines, the console, an entropy seed). A test
+  hands the bytes to the kernel's device-tree readers and then runs on
+  the machine they describe. A board that cannot be stated exactly has no
+  tree; writing changes nothing on the machine.
 - `HostedProcessorFeatures` and `hostedFillEntropy` (section 5): what the
   host can guarantee; host code itself runs without tag checks and without
   a shadow stack, so both are reported as not offered.
