@@ -100,7 +100,21 @@ public struct PortSlot {
   // report. It stays there through the slot's reuse until it is taken.
   fileprivate var unreported = false
   fileprivate var unreportedNext = -1
+  // The pending operation here has work parked with it (`deferWork`) that
+  // nobody has taken yet; `deferredNext` is the next such slot.
+  fileprivate var deferred = false
+  fileprivate var deferredNext = -1
   public init() {}
+}
+
+/// Work parked with a pending operation (`CompletionPort.deferWork`), as
+/// `takeDeferred` hands it out. `cancelled` says the operation was cancelled
+/// while it waited: whoever took the work does not carry it out and finishes
+/// the cancellation instead.
+public struct PortDeferredWork {
+  public let operation: PortOperation
+  public let operands: (UInt64, UInt64, UInt64)
+  public let cancelled: Bool
 }
 
 /// One slab per port, held exclusively and serialized by the kernel port lock.
@@ -114,6 +128,8 @@ public struct CompletionPort: ~Copyable {
   private var publishedThrough: UInt32 = 0, consumedThrough: UInt32 = 0
   private var serial: UInt64 = 0
   private var unreportedHead = -1
+  private var deferredHead = -1, deferredTail = -1
+  private var draining = false
   public private(set) var available = 0
   public private(set) var closed = false
   /// A published packet stays readable until the mapped consumer advances.
@@ -421,6 +437,70 @@ public struct CompletionPort: ~Copyable {
     return count
   }
 
+  /// Park the work of a pending operation with its reservation, for whoever
+  /// holds the port's lock now to carry out after letting go of it: work
+  /// that may sleep, which nothing does under a port's lock. The three
+  /// operands are the backend's own. Parked work is handed out again by
+  /// `takeDeferred` in the order it was parked, so it needs no storage but
+  /// the slot the reservation already holds and is bounded by the port's
+  /// capacity. The operation is finished only after its work was taken.
+  public mutating func deferWork(_ op: PortOperation, operands: (UInt64, UInt64, UInt64)) -> Bool {
+    let i = op.index
+    guard !closed, slots.indices.contains(i), slots[i].serial == op.serial,
+      slots[i].state == .pending, slots[i].credit < 0, !slots[i].deferred
+    else { return false }
+    slots[i].deferred = true
+    slots[i].deferredNext = -1
+    slots[i].packet.result0 = operands.0
+    slots[i].packet.result1 = operands.1
+    slots[i].packet.aux = operands.2
+    if deferredTail == -1 { deferredHead = i } else { slots[deferredTail].deferredNext = i }
+    deferredTail = i
+    return true
+  }
+
+  /// Whether work is parked that nobody is carrying out: the caller should
+  /// drain it once it has let go of the port's lock.
+  public var owesDeferredWork: Bool { !closed && deferredHead >= 0 && !draining }
+
+  /// The next parked work, oldest first. One thread at a time drains a port,
+  /// so work parked in order is carried out in order: a caller that is not
+  /// the drainer (`holding` false) gets nil while another thread drains, and
+  /// becomes the drainer when it is given work. The drainer keeps calling
+  /// with `holding` true, carrying out each piece before asking for the
+  /// next, until it is given nil, which ends its turn as drainer.
+  public mutating func takeDeferred(holding: Bool) -> PortDeferredWork? {
+    guard !closed, holding == draining else { return nil }
+    let i = deferredHead
+    guard i >= 0 else {
+      draining = false
+      return nil
+    }
+    draining = true
+    deferredHead = slots[i].deferredNext
+    if deferredHead == -1 { deferredTail = -1 }
+    slots[i].deferred = false
+    slots[i].deferredNext = -1
+    let operands = (slots[i].packet.result0, slots[i].packet.result1, slots[i].packet.aux)
+    slots[i].packet.result0 = 0
+    slots[i].packet.result1 = 0
+    slots[i].packet.aux = 0
+    return PortDeferredWork(
+      operation: PortOperation(
+        index: i, serial: slots[i].serial, attachment: slots[i].attachment,
+        source: slots[i].object, kind: slots[i].packet.kind),
+      operands: operands, cancelled: slots[i].state == .cancelling)
+  }
+
+  /// Whether the operation is pending and nobody has cancelled it. Checked
+  /// under the port's lock by a backend about to do something it cannot
+  /// undo, so that a cancelled operation is never also carried out.
+  public func isLive(_ op: PortOperation) -> Bool {
+    let i = op.index
+    return !closed && slots.indices.contains(i) && slots[i].serial == op.serial
+      && slots[i].state == .pending
+  }
+
   /// A provider calls this once after its last buffer access. The returned
   /// count is the number of newly deliverable packets (wake one waiter each).
   /// Commit a result (e.g. install a returned handle) only if still live.
@@ -428,7 +508,7 @@ public struct CompletionPort: ~Copyable {
   {
     var i = op.index
     guard !closed, slots.indices.contains(i), slots[i].serial == op.serial,
-      slots[i].state == .pending || slots[i].state == .cancelling
+      slots[i].state == .pending || slots[i].state == .cancelling, !slots[i].deferred
     else { return 0 }
     let key = slots[i].packet.key
     let kind = slots[i].packet.kind
@@ -582,6 +662,9 @@ public struct CompletionPort: ~Copyable {
       slots[i] = PortSlot()
     }
     unreportedHead = -1
+    deferredHead = -1
+    deferredTail = -1
+    draining = false
     available = 0
     head = -1
     tail = -1

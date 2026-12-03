@@ -304,6 +304,52 @@ wait, close), set, fire and wait on a standing timer, and set, cancel and
 wait on it, with 16 and with 16,384 other timers armed in the same shard, and
 fails when the second costs more.
 
+### Channel messages through a port's ring
+
+`KernelRingPortContext` is the `Port.enter` context of a kernel with
+channels: `KernelPortContext` plus the channel context, user memory,
+retirement and page transfers the kernel gives `Channel.write` and
+`Channel.read`.
+
+```swift
+PortEnterCalls(context: KernelRingPortContext(
+  ports: ports, space: channels, memory: memory,
+  lifecycle: channels.retirement(), transfers: transfers))
+```
+
+A `Channel.write` or `Channel.read` record pins user memory, which may
+sleep, and locks a channel pair, which is locked after a handle table and
+before a port. A ring turn holds the table and the port, so it does not
+carry the record out. `KernelRingChannelWork` checks the handle, its type
+and its right, reserves the completion and parks the operands with the
+reservation (`CompletionPort.deferWork`); a record whose handle fails the
+check completes in the turn. When the turn's locks are dropped the entering
+thread drains what the port has parked, one thread at a time and oldest
+first, so the messages of a channel are written in submission order
+whichever thread entered. Each operation is carried out and finished under
+the table, the pair and the port; one that `Port.cancel` or the close of
+its handle name reached first is not carried out and completes as
+Cancelled. Completions carry what the calls return: byte and handle counts
+in the two result words, and for BufferTooSmall the bytes the message needs
+in the detail word and its handles in the second result word.
+
+A port holds at most its capacity of parked operations; further records
+stay in the submission ring until completions are read. A caller that may
+not sleep takes its turn again after draining, so its own operations are
+reported by the `Port.enter` that consumed them. Every other record goes to
+the machine's ring backend as with `KernelPortContext`.
+
+```sh
+cd kernel
+nice -n 10 swift test -j 2 --filter 'TarwinIPCKernelTests\.RingChannelTests'
+```
+
+`RingChannelBenchmarkTests` measures one message written and read through
+the ring with 16 and with 16,384 other channels and ports open, and
+`PortDeferredWorkTests` (engine) measures parking and taking work with 16
+and with 16,384 other operations pending; each fails when the second costs
+more.
+
 ## Checking a change
 
 Run the tests of what you changed, with capped parallelism:

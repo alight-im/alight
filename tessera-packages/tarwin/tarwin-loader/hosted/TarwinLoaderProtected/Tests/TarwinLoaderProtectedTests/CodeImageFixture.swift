@@ -9,7 +9,11 @@ import XCTest
 /// the file holds for that page and the witnesses that prove it. `variant`
 /// changes a byte of the code, so two variants are two images. With `data`
 /// the image also has a read-only data page (image offset 0x8000) and a
-/// writable one (0xc000), each holding bytes of the file.
+/// writable one (0xc000), each holding bytes of the file. With `records` (and
+/// `data`) it is an image the binding installers accept: a section table,
+/// empty trap-site and unwind tables in the read-only data, and a `.tirload`
+/// section with a relative relocation of the writable page's first slot, an
+/// authenticated one of its second and a feature byte.
 struct CodeImageFixture: @unchecked Sendable {
   let segment: NativeExecutableSegment
   let inspected: InspectedImage
@@ -24,8 +28,19 @@ struct CodeImageFixture: @unchecked Sendable {
   static let writableDataRVA = 0xc000
   static let dataFileBytes = 0x200
 
-  init(variant: UInt8 = 0, data: Bool = false) throws {
-    var file = [UInt8](repeating: 0, count: data ? 0x15000 : 0x9000)
+  /// What the `records` image holds: the slots the loader relocates, the
+  /// addresses in the image they hold in the file, and the feature byte.
+  static let relativeSlotRVA = writableDataRVA
+  static let authenticatedSlotRVA = writableDataRVA + 8
+  static let featureByteRVA = writableDataRVA + 0x60
+  static let relativeTargetRVA: UInt64 = 0x4010
+  static let authenticatedTargetRVA: UInt64 = 0x4020
+
+  /// The image's `.tirload` bytes, with `records`.
+  var loaderRecords: [UInt8] { inspected.loaderRecords.map { Array(file[$0]) } ?? [] }
+
+  init(variant: UInt8 = 0, data: Bool = false, records: Bool = false) throws {
+    var file = [UInt8](repeating: 0, count: records ? 0x16000 : data ? 0x15000 : 0x9000)
     func put(_ value: UInt64, _ at: Int, _ bytes: Int) {
       for i in 0..<bytes { file[at + i] = UInt8(truncatingIfNeeded: value >> (8 * i)) }
     }
@@ -87,6 +102,76 @@ struct CodeImageFixture: @unchecked Sendable {
     note(7, [0, 0])
     let noteBytes = notePosition - noteStart
     program(noteProgram, 4, 4, UInt64(noteStart), 0, UInt64(noteBytes))
+    if records {
+      // The slots, as a linker leaves them: addresses in the image.
+      put(Self.relativeTargetRVA, 0x10000, 8)
+      put(Self.authenticatedTargetRVA, 0x10008, 8)
+      // An empty trap-site table, an unwind index without entries and a
+      // terminated frame section, in the read-only data.
+      let tables = 0xc000 + 0x100
+      put(0, tables, 4)
+      file[tables + 8..<tables + 15] = [1, 0x1a, 1, 0xff, 4, 0, 0]
+      put(0, tables + 16, 4)
+      func word(_ value: UInt64, _ bytes: Int) -> [UInt8] {
+        (0..<bytes).map { UInt8(truncatingIfNeeded: value >> ($0 * 8)) }
+      }
+      let feature = Array("feature".utf8)
+      let loaderTables: [[UInt8]] = [
+        word(UInt64(Self.relativeSlotRVA), 8),
+        word(UInt64(Self.authenticatedSlotRVA), 8) + word(0x1234_5678, 4),
+        [], [], [], [], word(0, 4),
+        word(UInt64(Self.featureByteRVA), 8) + word(UInt64(feature.count), 2) + feature,
+      ]
+      let counts: [UInt64] = [1, 1, 0, 0, 0, 0, 1, 1]
+      var position = 16 + 16 * loaderTables.count
+      let total = position + loaderTables.reduce(0) { $0 + $1.count }
+      var section: [UInt8] = [84, 76, 68, 49, 1, 0, UInt8(loaderTables.count), 0]
+      section += word(UInt64(total), 4) + [0, 0, 0, 0]
+      for (index, table) in loaderTables.enumerated() {
+        section += word(UInt64(position), 4) + word(UInt64(table.count), 4)
+          + word(counts[index], 4) + [0, 0, 0, 0]
+        position += table.count
+      }
+      for table in loaderTables { section += table }
+      let sectionAt = 0x15000
+      file[sectionAt..<sectionAt + section.count] = section[...]
+
+      let sectionTableAt = 0x15400
+      let namesAt = 0x15600
+      put(UInt64(sectionTableAt), 40, 8)
+      put(64, 58, 2)
+      put(6, 60, 2)
+      put(5, 62, 2)
+      var names: [UInt8] = [0]
+      func name(_ text: String) -> UInt64 {
+        let at = names.count
+        names += Array(text.utf8) + [0]
+        return UInt64(at)
+      }
+      func header(_ index: Int, _ text: String, _ type: UInt64, _ flags: UInt64,
+        _ address: UInt64, _ offset: UInt64, _ size: UInt64)
+      {
+        let at = sectionTableAt + index * 64
+        put(name(text), at, 4)
+        put(type, at + 4, 4)
+        put(flags, at + 8, 8)
+        put(address, at + 16, 8)
+        put(offset, at + 24, 8)
+        put(size, at + 32, 8)
+      }
+      let address = UInt64(Self.readOnlyDataRVA + 0x100)
+      header(1, ".tirtrap", 1, 2, address, UInt64(tables), 4)
+      header(2, ".eh_frame_hdr", 1, 2, address + 8, UInt64(tables + 8), 7)
+      header(3, ".eh_frame", 1, 2, address + 16, UInt64(tables + 16), 4)
+      header(4, ".tirload", 1, 0, 0, UInt64(sectionAt), UInt64(section.count))
+      let stringsName = name(".shstrtab")
+      let at = sectionTableAt + 5 * 64
+      put(stringsName, at, 4)
+      put(3, at + 4, 4)
+      put(UInt64(namesAt), at + 24, 8)
+      put(UInt64(names.count), at + 32, 8)
+      file[namesAt..<namesAt + names.count] = names[...]
+    }
     // Canonical non-segment bytes on the first code page prove that prepare
     // verifies the signed file page before erasing bytes outside p_filesz.
     for i in 0x100..<0x180 { file[0x4000 + i] = UInt8(truncatingIfNeeded: i) }

@@ -181,6 +181,15 @@ public struct PortObject: ~Copyable {
     queue.takeNewOwner()
   }
 
+  /// `CompletionPort.owesDeferredWork` of the port's queue: the holder of
+  /// the port's lock drains the parked work once it has let go of the lock.
+  public var owesDeferredWork: Bool { queue.owesDeferredWork }
+
+  /// `CompletionPort.takeDeferred` of the port's queue.
+  public mutating func takeDeferred(holding: Bool) -> PortDeferredWork? {
+    queue.takeDeferred(holding: holding)
+  }
+
   private func recordReadiness(_ notify: (PortQueueEvent) -> Void) {
     let old = header.pointee.signals
     let new = queue.readable ? old | 1 : old & ~1
