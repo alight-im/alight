@@ -53,6 +53,9 @@ public final class AMLNamespace {
   /// Devices whose `_INI` has run and has not been followed by an absence.
   var initialized: Set<String> = []
   var systemBusInitialized = false
+  /// What a buffer-protocol field answered to the store in progress; it is
+  /// the value of that `Store`.
+  var transactionAnswer: AMLValue?
 
   public init(host: any AMLHost = AMLIsolatedHost()) {
     self.host = host
@@ -495,7 +498,12 @@ public final class AMLNamespace {
       case .value(let old):
         objects[found.path] = .value(convert ? try coerce(value, like: old, frame) : value)
       case .field(let field):
-        try writeField(field, try bytes(value, frame), frame)
+        if let space = exchangeSpace(field) {
+          guard case .buffer(let sent) = value else { throw .type }
+          transactionAnswer = try exchange(field, space, sent: sent, frame)
+        } else {
+          try writeField(field, try bytes(value, frame), frame)
+        }
       case .bufferField(let source, let owner, let bit, let bits):
         guard owner == 0 || owner == frame.id else { throw .unsupported(opcode: 0x5b13) }
         guard case .buffer(var buffer) = try read(source, frame),
@@ -617,7 +625,84 @@ public final class AMLNamespace {
     }
   }
 
+  // MARK: Connections
+
+  private func regionOf(_ field: AMLField) -> (path: String, space: UInt8, base: UInt64)? {
+    guard case .region(let path) = field.backing,
+      case .region(let space, let base, _)? = lookup(path)?.object
+    else { return nil }
+    return (path, space, base)
+  }
+
+  /// The region of a field that exchanges whole buffers instead of storing
+  /// bits, or nil for any other field.
+  private func exchangeSpace(_ field: AMLField) -> (path: String, space: UInt8, base: UInt64)? {
+    guard let region = regionOf(field) else { return nil }
+    switch region.space {
+    case AMLSpace.smBus, AMLSpace.ipmi, AMLSpace.genericSerialBus, AMLSpace.platformRuntime,
+      AMLSpace.fixedHardware:
+      return region
+    default: return nil
+    }
+  }
+
+  private func descriptor(_ field: AMLField, _ frame: AMLFrame) throws(AMLError) -> [UInt8] {
+    switch field.connection {
+    case nil: return []
+    case .descriptor(let bytes)?: return bytes
+    case .named(let path)?:
+      guard case .buffer(let bytes) = try readObject(path, frame) else { throw .type }
+      return bytes
+    }
+  }
+
+  /// One transaction of a buffer-protocol field. `sent` is what firmware
+  /// stored (nil on a read); the answer is the two-way buffer afterwards.
+  private func exchange(
+    _ field: AMLField, _ region: (path: String, space: UInt8, base: UInt64), sent: [UInt8]?,
+    _ frame: AMLFrame
+  ) throws(AMLError) -> AMLValue {
+    try tick()
+    guard
+      let size = AMLSpace.transactionBytes(
+        space: region.space, attribute: field.attribute, accessLength: field.accessLength)
+    else { throw .regionRefused(region.path) }
+    var buffer = [UInt8](repeating: 0, count: size)
+    if let sent {
+      for index in 0..<min(size, sent.count) { buffer[index] = sent[index] }
+    }
+    let transaction = AMLTransaction(
+      space: region.space, region: region.path, connection: try descriptor(field, frame),
+      command: region.base &+ field.bit / 8, attribute: field.attribute,
+      accessLength: field.accessLength, isWrite: sent != nil)
+    guard host.transact(transaction, buffer: &buffer), buffer.count <= AMLLimits.objectBytes
+    else { throw .regionRefused(region.path) }
+    return .buffer(buffer)
+  }
+
+  /// The region of a field that is pins of a GPIO connection.
+  private func pinRegion(_ field: AMLField) -> String? {
+    guard let region = regionOf(field), region.space == AMLSpace.generalPurposeIO else {
+      return nil
+    }
+    return region.path
+  }
+
   private func readField(_ field: AMLField, _ frame: AMLFrame) throws(AMLError) -> AMLValue {
+    if let region = exchangeSpace(field) {
+      return try exchange(field, region, sent: nil, frame)
+    }
+    if let region = pinRegion(field) {
+      try tick()
+      guard field.connection != nil, field.bits <= 64, field.pin <= UInt64(UInt16.max),
+        let levels = host.readPins(
+          region: region, connection: try descriptor(field, frame), first: Int(field.pin),
+          count: field.bits)
+      else { throw .regionRefused(region) }
+      let kept = field.bits == 64 ? levels : levels & (UInt64(1) << UInt64(field.bits) - 1)
+      return field.bits <= frame.integerBytes * 8
+        ? .integer(kept) : .buffer(amlBytes(kept, count: 8))
+    }
     var out = [UInt8](repeating: 0, count: (field.bits + 7) / 8)
     let unitBits = field.access * 8
     var done = 0
@@ -635,6 +720,17 @@ public final class AMLNamespace {
 
   private func writeField(_ field: AMLField, _ value: [UInt8], _ frame: AMLFrame) throws(AMLError)
   {
+    if let region = pinRegion(field) {
+      try tick()
+      let levels = amlInteger(
+        amlExtract(value + [UInt8](repeating: 0, count: 8), bit: 0, count: min(field.bits, 64)))
+      guard field.connection != nil, field.bits <= 64, field.pin <= UInt64(UInt16.max),
+        host.writePins(
+          region: region, connection: try descriptor(field, frame), first: Int(field.pin),
+          count: field.bits, value: levels)
+      else { throw .regionRefused(region) }
+      return
+    }
     var source = value
     let needed = (field.bits + 7) / 8
     if source.count < needed { source += [UInt8](repeating: 0, count: needed - source.count) }
@@ -669,6 +765,10 @@ public final class AMLNamespace {
   ) throws(AMLError) {
     var access = Self.accessBytes(flags)
     var bit: UInt64 = 0
+    var attribute: UInt8 = 0
+    var accessLength: UInt8 = 0
+    var connection: AMLField.Connection?
+    var connectedAt: UInt64 = 0
     var list = AMLCode(table: code.table, at: code.at, end: end)
     while list.at < list.end {
       try tick()
@@ -680,15 +780,44 @@ public final class AMLNamespace {
       case 0x01:
         list.at += 1
         access = Self.accessBytes(try byte(&list))
-        _ = try byte(&list)
+        attribute = try byte(&list)
+        accessLength = 0
       case 0x03:
         list.at += 1
         access = Self.accessBytes(try byte(&list))
-        _ = try fixed(&list, 2)
+        attribute = try byte(&list)
+        accessLength = try byte(&list)
       case 0x02:
-        // A connection (GPIO or serial bus); fields behind one are not
-        // reachable through this host interface.
-        throw .unsupported(opcode: 0x5b81)
+        // A connection: the GPIO pins or the serial-bus device the fields
+        // after it are reached through, as a resource descriptor given
+        // here or in a named buffer.
+        list.at += 1
+        if peek(list) == 0x11 {
+          list.at += 1
+          let end = try package(&list)
+          var size = 0
+          if list.at < end {
+            switch try byte(&list) {
+            case 0x01: size = 1
+            case 0x0a: size = Int(try fixed(&list, 1))
+            case 0x0b: size = Int(try fixed(&list, 2))
+            case 0x0c: size = Int(try fixed(&list, 4))
+            default: break
+            }
+          }
+          guard list.at <= end, size <= AMLLimits.connectionBytes else {
+            throw .malformed(at: list.at)
+          }
+          var bytes = Array(tables[list.table][list.at..<min(end, list.at + size)])
+          bytes += [UInt8](repeating: 0, count: size - bytes.count)
+          connection = .descriptor(bytes)
+          list.at = end
+        } else {
+          let named = try name(&list)
+          guard let path = resolve(named, frame.scope) else { throw .undefined(text(named)) }
+          connection = .named(path)
+        }
+        connectedAt = bit
       default:
         let segment = try segment(&list)
         let start = list.at
@@ -698,7 +827,9 @@ public final class AMLNamespace {
           amlJoin(frame.scope, segment),
           .field(
             AMLField(
-              backing: backing, bit: bit, bits: bits, access: access, update: flags >> 5 & 3)),
+              backing: backing, connection: connection, attribute: attribute,
+              accessLength: accessLength, pin: bit - connectedAt, bit: bit, bits: bits,
+              access: access, update: flags >> 5 & 3)),
           frame)
         bit += UInt64(bits)
       }
@@ -1001,7 +1132,12 @@ public final class AMLNamespace {
 
     case 0x70:
       let value = try term(&code, frame)
+      transactionAnswer = nil
       try write(value, try place(&code, frame), frame, convert: true)
+      if let answer = transactionAnswer {
+        transactionAnswer = nil
+        return answer
+      }
       return value
     case 0x9d:
       let value = try term(&code, frame)

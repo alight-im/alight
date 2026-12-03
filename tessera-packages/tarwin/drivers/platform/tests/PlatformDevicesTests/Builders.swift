@@ -86,6 +86,33 @@ enum AML {
   static func field(_ region: String, flags: UInt8, _ list: [(String?, Int)]) -> Code {
     [0x5b, 0x81] + package(path(region) + [flags] + units(list))
   }
+  /// One element of a field list that reaches its hardware through a
+  /// connection.
+  enum Element {
+    case unit(String, Int)
+    case gap(Int)
+    /// `AccessAs(type, attribute)`; with a length, `AccessAs(type,
+    /// AttribBytes(length))` and its kin.
+    case access(type: UInt8, attribute: UInt8, length: UInt8? = nil)
+    /// `Connection` over a resource descriptor given in place.
+    case connection([UInt8])
+    /// `Connection` over a named buffer.
+    case named(String)
+  }
+  static func field(_ region: String, flags: UInt8, elements: [Element]) -> Code {
+    var list = Code()
+    for element in elements {
+      switch element {
+      case .unit(let name, let count): list += segment(name) + bits(count)
+      case .gap(let count): list += [0x00] + bits(count)
+      case .access(let type, let attribute, let length):
+        list += length.map { [0x03, type, attribute, $0] } ?? [0x01, type, attribute]
+      case .connection(let descriptor): list += [0x02] + buffer(descriptor)
+      case .named(let name): list += [0x02] + path(name)
+      }
+    }
+    return [0x5b, 0x81] + package(path(region) + [flags] + list)
+  }
   static func indexField(_ index: String, _ data: String, flags: UInt8, _ list: [(String?, Int)])
     -> Code
   {

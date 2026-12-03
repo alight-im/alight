@@ -37,9 +37,23 @@ buffer, a field, an operation region or a table the host holds
 (`AMLHost.table`), and tell firmware whether it loaded; a data table region
 reads such a table and refuses writes; bank fields select their bank before
 every access; `Match` compares integers, strings and buffers as ACPICA does.
-Not carried out by the interpreter: `Unload` and fields behind a GPIO or
-serial-bus connection. A table using one of these stops loading at that
-point and the failure is reported. `Sleep`, `Stall` and mutexes do not wait.
+Not carried out by the interpreter: `Unload`. A table using it stops loading
+at that point and the failure is reported. `Sleep`, `Stall` and mutexes do
+not wait.
+
+Fields behind a `Connection` reach their hardware through the host (decision
+PD-092). A field of a `GeneralPurposeIo` region is pins: its bits are the
+pins of the connection's `GpioIo` descriptor counted from the `Connection`,
+read with `AMLHost.readPins` and driven with `writePins`. A field of a
+buffer-protocol region (`GenericSerialBus`, and `SMBus`, `IPMI`,
+`PlatformRtMechanism`, `FFixedHW`) is not storage: reading it, or storing a
+buffer to it, is one `AMLHost.transact` with the field's offset as the
+command, the access attribute of `AccessAs`, and the status, length and data
+buffer; a store's value is the buffer the host answered. `acpiConnection`
+decodes the descriptor a host is handed into the GPIO controller and pins,
+or the I2C controller, address and speed. A host that implements none of
+these refuses, the evaluation that touched the field fails, and the rest of
+the table still loads.
 Device-tree nodes the kernel drives itself (CPUs, interrupt controllers,
 timers) are listed like any other; the registry decides what a driver may
 bind.

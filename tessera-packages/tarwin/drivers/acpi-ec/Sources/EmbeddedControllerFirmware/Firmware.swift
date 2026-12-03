@@ -67,6 +67,18 @@ public final class ECRegionHost: AMLHost {
   public func table(signature: [UInt8], oemID: [UInt8], oemTableID: [UInt8]) -> [UInt8]? {
     inner.table(signature: signature, oemID: oemID, oemTableID: oemTableID)
   }
+  public func readPins(region: String, connection: [UInt8], first: Int, count: Int) -> UInt64? {
+    inner.readPins(region: region, connection: connection, first: first, count: count)
+  }
+  public func writePins(
+    region: String, connection: [UInt8], first: Int, count: Int, value: UInt64
+  ) -> Bool {
+    inner.writePins(
+      region: region, connection: connection, first: first, count: count, value: value)
+  }
+  public func transact(_ transaction: AMLTransaction, buffer: inout [UInt8]) -> Bool {
+    inner.transact(transaction, buffer: &buffer)
+  }
 }
 
 /// The Embedded Controller Boot Resources Table (`ECDT`): where the
