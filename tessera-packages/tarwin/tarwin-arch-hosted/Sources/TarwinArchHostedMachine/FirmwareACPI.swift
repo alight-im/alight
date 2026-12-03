@@ -12,7 +12,7 @@ import KCore
 // something to say about: the processors and the interrupt controller
 // (MADT), the per-CPU timer (GTDT), the topology (PPTT), the console
 // (SPCR), the PCI Express configuration spaces (MCFG), the memory nodes
-// (SRAT and SLIT), the fixed
+// (SRAT and SLIT), the event timer (HPET), the fixed
 // description (FADT: hardware-reduced, PSCI) and a DSDT whose namespace
 // holds a processor device a CPU, with its idle states as `_LPI`, and the
 // board's devices. Operating points and thermal zones are not stated: ACPI
@@ -259,16 +259,20 @@ extension HostedMachine {
   /// - SRAT and SLIT, on a machine given memory nodes: the node of each
   ///   CPU and of each range of the board's memory, and the distances.
   ///
+  /// - HPET, for a board given an event timer: where its registers are.
+  ///
   /// Nil, when the board cannot be described: whatever `firmwareTree`
   /// refuses; tables that do not lie whole inside one of the board's
   /// reserved ranges; a console that is not a 16550 or a PL011, which are
-  /// what the SPCR here can name; configuration spaces that overlap one
-  /// another, memory or a device's registers, or that give a bus of a
-  /// segment twice; more than 255 compatible strings or idle states; or a
+  /// what the SPCR here can name; configuration spaces or an event timer
+  /// that overlap one another, memory or a device's registers; configuration
+  /// spaces that give a bus of a segment twice; an event timer of another
+  /// machine; more than 255 compatible strings or idle states; or a
   /// namespace too large for AML.
   public func acpiTables(
     _ board: HostedFirmwareDescription, at address: UInt64,
-    configurationSpaces: [HostedACPIConfigurationSpace] = []
+    configurationSpaces: [HostedACPIConfigurationSpace] = [],
+    eventTimer: HostedACPIEventTimer? = nil
   ) -> HostedACPITables? {
     guard !board.memory.isEmpty, let memory = disjoint(board.memory),
       let reserved = disjoint(board.reserved), reserved.allSatisfy({ contains(memory, $0) }),
@@ -288,6 +292,10 @@ extension HostedMachine {
     var decoded: [HostedFirmwareRange] = []
     for space in configurationSpaces {
       guard let range = space.decoded else { return nil }
+      decoded.append(range)
+    }
+    if let eventTimer {
+      guard eventTimer.timer.machine === self, let range = eventTimer.decoded else { return nil }
       decoded.append(range)
     }
     guard disjoint(memory + registers + decoded) != nil else { return nil }
@@ -608,6 +616,23 @@ extension HostedMachine {
         mcfg.u32(0)
       }
       children.append(writer.table("MCFG", revision: 1, mcfg.bytes))
+    }
+
+    if let eventTimer {
+      // HPET: the block's identity (the low half of its capabilities), its
+      // registers in memory, and a 4 KiB page that holds nothing else. No
+      // comparator is periodic, so no minimum tick is stated.
+      var hpet = HostedACPIBody()
+      hpet.u32(UInt32(truncatingIfNeeded: eventTimer.timer.hardware.capabilities))
+      hpet.u8(0)  // system memory
+      hpet.u8(64)
+      hpet.u8(0)
+      hpet.u8(0)
+      hpet.u64(eventTimer.base)
+      hpet.u8(0)
+      hpet.u16(0)
+      hpet.u8(1)
+      children.append(writer.table("HPET", revision: 1, hpet.bytes))
     }
 
     if let nodes {

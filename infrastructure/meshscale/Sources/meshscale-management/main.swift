@@ -34,10 +34,16 @@ import NIOPosix
 ///   MESH_ALIGHT_ACCOUNT_URL  the Alight Account service minting ACS
 ///                        sessions; published in v1/health so the console
 ///                        signs in with it (needs TCS_ADDRESS and TCS_TOKEN)
-///   MESH_ACS_AUTHORITY   the ACS key authority URL; with
-///                        MESH_ACS_ADMIN_TOKEN every enrolling device is
-///                        minted there and transport keys rotate hourly
+///   MESH_ACS_AUTHORITY   the ACS key authority URL this control plane
+///                        mints devices through; with MESH_ACS_ADMIN_TOKEN
+///                        every enrolling device is minted there and
+///                        transport keys rotate hourly. Inside a fleet this
+///                        is the local acsd — devices never see it.
 ///   MESH_ACS_ADMIN_TOKEN admin credential for device creation
+///   MESH_ACS_PUBLIC_URL  the authority URL enrolling devices are told:
+///                        they are outside the fleet, so it must be the
+///                        public name. Defaults to MESH_ACS_AUTHORITY,
+///                        right only when devices share the machine.
 ///   MESH_LOG_URL         a log service to send entries to as well as
 ///                        standard error; MESH_LOG_TOKEN its bearer token
 let env = ProcessInfo.processInfo.environment
@@ -123,7 +129,7 @@ let service = ManagementService(
     federationSecret: env["MESH_FED_SECRET"],
     tlsCertificate: env["MESH_TLS_CERT"], tlsPrivateKey: env["MESH_TLS_KEY"],
     alightAccountURL: tcsBridge == nil ? nil : env["MESH_ALIGHT_ACCOUNT_URL"],
-    acsBridge: acsBridge, acsAuthorityURL: env["MESH_ACS_AUTHORITY"]))
+    acsBridge: acsBridge, acsAuthorityURL: env["MESH_ACS_PUBLIC_URL"] ?? env["MESH_ACS_AUTHORITY"]))
 
 if let logShipper {
   try await logShipper.sending { try await service.run() }
