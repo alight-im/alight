@@ -1,0 +1,403 @@
+// The kernel keyring (Tarwin §25.7): where the kernel holds the keys it
+// holds itself, and the cryptographic operations that run on them. A key
+// enters by installation from the trusted boot path, by generation from the
+// kernel's random source, by derivation from another key, or by unwrapping;
+// what leaves is a result (a tag, a signature, a public key, a wrapped key),
+// never the key. The opaque value a `KernelKey` carries as its backend
+// reference is a reference minted here.
+//
+// Every operation finds its key by index and costs the same however many
+// keys the keyring holds.
+
+/// What a key may be used for. A key has exactly one use for its whole life,
+/// so a key that derives others can never also be asked to sign or to be
+/// lent to a cipher.
+public enum KeyringKeyClass: UInt8, Sendable {
+  /// Derives other keys. 32 bytes.
+  case derivation = 1
+  /// Wraps and unwraps other keys. 32 bytes.
+  case wrapping = 2
+  /// Computes message authentication tags. 32 bytes.
+  case authentication = 3
+  /// An Ed25519 signing seed. 32 bytes.
+  case signing = 4
+  /// The two independent 32-byte halves of a storage (XTS) key. 64 bytes.
+  case storagePair = 5
+
+  var byteCount: Int { self == .storagePair ? 64 : 32 }
+}
+
+/// Storage of one key. The kernel pins an array of these in memory that is
+/// never paged, dumped or mapped into a process, and hands it to
+/// `KernelKeyring`; nothing else reads it.
+public struct KeyringSlot {
+  var material = InlineArray<64, UInt8>(repeating: 0)
+  var wrapped = InlineArray<72, UInt8>(repeating: 0)
+  var generation: UInt32 = 1
+  var nextFree: UInt32 = 0
+  var state: UInt8 = 0
+  var keyClass: UInt8 = 0
+  var lockable = false
+
+  public init() {}
+}
+
+private let slotFree: UInt8 = 0
+private let slotReady: UInt8 = 1
+private let slotLocked: UInt8 = 2
+/// A slot whose generation counter is exhausted. It is never handed out
+/// again, so a stale reference can never name a later key.
+private let slotSpent: UInt8 = 3
+
+private let keyringDerivationSalt: StaticString = "Tarwin keyring derive 1"
+private let keyringWrapSalt: StaticString = "Tarwin keyring wrap 1"
+
+@inline(__always)
+private func staticBytes(_ string: StaticString) -> UnsafeRawBufferPointer {
+  UnsafeRawBufferPointer(start: string.utf8Start, count: string.utf8CodeUnitCount)
+}
+
+public struct KernelKeyring: ~Copyable {
+  private let slots: UnsafeMutableBufferPointer<KeyringSlot>
+  /// One-based index of the first free slot, zero when none is free.
+  private var firstFree: UInt32 = 0
+  public private(set) var liveCount = 0
+
+  /// Take `storage` as the keyring's slots. Its memory need not be
+  /// initialized; it must stay pinned and untouched by anything else for the
+  /// keyring's life. Nil for empty storage or more slots than a reference
+  /// can index.
+  public init?(storage: UnsafeMutableBufferPointer<KeyringSlot>) {
+    guard !storage.isEmpty, storage.count < Int(UInt32.max) else { return nil }
+    slots = storage
+    var index = storage.count
+    while index > 0 {
+      index -= 1
+      var slot = KeyringSlot()
+      slot.nextFree = firstFree
+      (storage.baseAddress! + index).initialize(to: slot)
+      firstFree = UInt32(index + 1)
+    }
+  }
+
+  public var capacity: Int { slots.count }
+
+  // MARK: Slots
+
+  private func index(of reference: UInt64) -> Int? {
+    let low = reference & 0xffff_ffff
+    guard low != 0, low <= UInt64(slots.count) else { return nil }
+    let index = Int(low - 1)
+    let state = slots[index].state
+    guard state == slotReady || state == slotLocked,
+      UInt64(slots[index].generation) == reference >> 32
+    else { return nil }
+    return index
+  }
+
+  private func readyIndex(of reference: UInt64, _ keyClass: KeyringKeyClass) -> Int? {
+    guard let index = index(of: reference), slots[index].state == slotReady,
+      slots[index].keyClass == keyClass.rawValue
+    else { return nil }
+    return index
+  }
+
+  private func reference(_ index: Int) -> UInt64 {
+    UInt64(slots[index].generation) << 32 | UInt64(index + 1)
+  }
+
+  private func material(_ index: Int, _ count: Int) -> UnsafeMutableRawBufferPointer {
+    let slot = slots.baseAddress! + index
+    return withUnsafeMutablePointer(to: &slot.pointee.material) {
+      UnsafeMutableRawBufferPointer(start: UnsafeMutableRawPointer($0), count: count)
+    }
+  }
+
+  private func wrappedBytes(_ index: Int, _ count: Int) -> UnsafeMutableRawBufferPointer {
+    let slot = slots.baseAddress! + index
+    return withUnsafeMutablePointer(to: &slot.pointee.wrapped) {
+      UnsafeMutableRawBufferPointer(start: UnsafeMutableRawPointer($0), count: count)
+    }
+  }
+
+  private mutating func take(_ keyClass: KeyringKeyClass) -> Int? {
+    guard firstFree != 0 else { return nil }
+    let index = Int(firstFree - 1)
+    firstFree = slots[index].nextFree
+    slots[index].nextFree = 0
+    slots[index].state = slotReady
+    slots[index].keyClass = keyClass.rawValue
+    slots[index].lockable = false
+    liveCount += 1
+    return index
+  }
+
+  private mutating func giveBack(_ index: Int) {
+    eraseSecretBytes(material(index, 64))
+    eraseSecretBytes(wrappedBytes(index, 72))
+    slots[index].keyClass = 0
+    slots[index].lockable = false
+    liveCount -= 1
+    if slots[index].generation == UInt32.max {
+      slots[index].state = slotSpent
+      return
+    }
+    slots[index].generation += 1
+    slots[index].state = slotFree
+    slots[index].nextFree = firstFree
+    firstFree = UInt32(index + 1)
+  }
+
+  /// A storage pair whose halves are equal is not a storage key: XTS needs
+  /// two independent keys.
+  private func materialAcceptable(_ index: Int, _ keyClass: KeyringKeyClass) -> Bool {
+    guard keyClass == .storagePair else { return true }
+    var difference: UInt8 = 0
+    for byte in 0..<32 {
+      difference |= slots[index].material[byte] ^ slots[index].material[32 + byte]
+    }
+    return difference != 0
+  }
+
+  // MARK: Entry
+
+  /// Move key bytes into the keyring. `material` is exactly the class's
+  /// length and is erased whether or not the key is accepted: after this
+  /// call the only copy is the keyring's. Nil when the keyring is full or
+  /// the bytes do not suit the class.
+  public mutating func install(
+    material source: UnsafeMutableRawBufferPointer, as keyClass: KeyringKeyClass
+  ) -> UInt64? {
+    defer { eraseSecretBytes(source) }
+    guard source.count == keyClass.byteCount, let index = take(keyClass) else { return nil }
+    for byte in 0..<source.count { slots[index].material[byte] = source[byte] }
+    guard materialAcceptable(index, keyClass) else {
+      giveBack(index)
+      return nil
+    }
+    return reference(index)
+  }
+
+  /// Make a new key from the kernel's random source. `fill` writes random
+  /// bytes straight into the key's storage and reports whether it filled
+  /// all of it; the bytes exist nowhere else.
+  public mutating func generate(
+    as keyClass: KeyringKeyClass, fill: (UnsafeMutableRawBufferPointer) -> Bool
+  ) -> UInt64? {
+    guard let index = take(keyClass) else { return nil }
+    guard fill(material(index, keyClass.byteCount)), materialAcceptable(index, keyClass) else {
+      giveBack(index)
+      return nil
+    }
+    return reference(index)
+  }
+
+  /// Derive a new key of class `keyClass` from a derivation key and a
+  /// context. The same parent, class and context always give the same key;
+  /// changing any of them gives an unrelated one. Nil when the parent is not
+  /// a usable derivation key or the keyring is full.
+  public mutating func derive(
+    from parent: UInt64, context: UnsafeRawBufferPointer, as keyClass: KeyringKeyClass
+  ) -> UInt64? {
+    guard let parentIndex = readyIndex(of: parent, .derivation), let index = take(keyClass)
+    else { return nil }
+    var label = keyClass.rawValue
+    let derived = withUnsafeBytes(of: &label) { label in
+      hkdfSHA256(
+        salt: staticBytes(keyringDerivationSalt),
+        inputKey: UnsafeRawBufferPointer(material(parentIndex, 32)),
+        label: label, context: context, into: material(index, keyClass.byteCount))
+    }
+    guard derived, materialAcceptable(index, keyClass) else {
+      giveBack(index)
+      return nil
+    }
+    return reference(index)
+  }
+
+  // MARK: Wrapping
+
+  /// The key that actually wraps a key of class `keyClass` under the
+  /// wrapping key at `index`. Binding the class into it means a wrapped key
+  /// only ever unwraps as the class it was wrapped as.
+  private func withClassWrappingKey<Result>(
+    _ index: Int, _ keyClass: KeyringKeyClass, _ body: (UnsafeRawBufferPointer) -> Result
+  ) -> Result {
+    var effective = InlineArray<32, UInt8>(repeating: 0)
+    var label = keyClass.rawValue
+    withUnsafeMutableBytes(of: &effective) { effective in
+      withUnsafeBytes(of: &label) { label in
+        _ = hkdfSHA256(
+          salt: staticBytes(keyringWrapSalt),
+          inputKey: UnsafeRawBufferPointer(material(index, 32)),
+          label: label, context: UnsafeRawBufferPointer(start: nil, count: 0), into: effective)
+      }
+    }
+    let result = withUnsafeBytes(of: &effective) { body($0) }
+    withUnsafeMutableBytes(of: &effective) { eraseSecretBytes($0) }
+    return result
+  }
+
+  /// Byte count of the wrapped form of a key of class `keyClass`.
+  public static func wrappedByteCount(_ keyClass: KeyringKeyClass) -> Int {
+    keyClass.byteCount + 8
+  }
+
+  /// Write the wrapped form of `key` under `wrappingKey`. The output can be
+  /// stored anywhere; it yields the key again only through `unwrap` or
+  /// `installLocked` with the same wrapping key. False when either key is
+  /// unusable or `output` is not exactly the wrapped length.
+  public func wrap(
+    _ key: UInt64, under wrappingKey: UInt64, into output: UnsafeMutableRawBufferPointer
+  ) -> Bool {
+    guard let index = index(of: key), slots[index].state == slotReady,
+      let keyClass = KeyringKeyClass(rawValue: slots[index].keyClass),
+      let wrappingIndex = readyIndex(of: wrappingKey, .wrapping),
+      output.count == Self.wrappedByteCount(keyClass)
+    else { return false }
+    return withClassWrappingKey(wrappingIndex, keyClass) { effective in
+      aesKeyWrap(
+        wrappingKey: effective,
+        key: UnsafeRawBufferPointer(material(index, keyClass.byteCount)), into: output)
+    }
+  }
+
+  /// Unwrap `wrapped` into a new key of class `keyClass`. Nil when the bytes
+  /// were not wrapped as that class under that wrapping key, or were changed.
+  public mutating func unwrap(
+    _ wrapped: UnsafeRawBufferPointer, under wrappingKey: UInt64, as keyClass: KeyringKeyClass
+  ) -> UInt64? {
+    guard wrapped.count == Self.wrappedByteCount(keyClass),
+      let wrappingIndex = readyIndex(of: wrappingKey, .wrapping), let index = take(keyClass)
+    else { return nil }
+    let unwrapped = withClassWrappingKey(wrappingIndex, keyClass) { effective in
+      aesKeyUnwrap(
+        wrappingKey: effective, wrapped: wrapped, into: material(index, keyClass.byteCount))
+    }
+    guard unwrapped, materialAcceptable(index, keyClass) else {
+      giveBack(index)
+      return nil
+    }
+    return reference(index)
+  }
+
+  // MARK: Locked keys
+
+  /// Hold a wrapped key without its wrapping key: the form a per-user key
+  /// has before the user's credential is presented. The key is locked and
+  /// no operation works on it until `unlock`. Nil when the keyring is full
+  /// or `wrapped` is not the wrapped length of the class.
+  public mutating func installLocked(
+    wrapped: UnsafeRawBufferPointer, as keyClass: KeyringKeyClass
+  ) -> UInt64? {
+    guard wrapped.count == Self.wrappedByteCount(keyClass), let index = take(keyClass)
+    else { return nil }
+    for byte in 0..<wrapped.count { slots[index].wrapped[byte] = wrapped[byte] }
+    slots[index].state = slotLocked
+    slots[index].lockable = true
+    return reference(index)
+  }
+
+  /// Unlock a locked key with the wrapping key derived from the user's
+  /// credential. False, with the key still locked, when that is not the key
+  /// it was wrapped under.
+  public mutating func unlock(_ key: UInt64, under wrappingKey: UInt64) -> Bool {
+    guard let index = index(of: key), slots[index].state == slotLocked,
+      let keyClass = KeyringKeyClass(rawValue: slots[index].keyClass),
+      let wrappingIndex = readyIndex(of: wrappingKey, .wrapping)
+    else { return false }
+    let count = keyClass.byteCount
+    let unwrapped = withClassWrappingKey(wrappingIndex, keyClass) { effective in
+      aesKeyUnwrap(
+        wrappingKey: effective,
+        wrapped: UnsafeRawBufferPointer(wrappedBytes(index, count + 8)),
+        into: material(index, count))
+    }
+    guard unwrapped, materialAcceptable(index, keyClass) else {
+      eraseSecretBytes(material(index, 64))
+      return false
+    }
+    slots[index].state = slotReady
+    return true
+  }
+
+  /// Lock a key that came from `installLocked` again: its clear bytes are
+  /// erased and only the wrapped form stays. True when the key is locked on
+  /// return. False for a key that has no wrapped form to return to.
+  public mutating func lock(_ key: UInt64) -> Bool {
+    guard let index = index(of: key), slots[index].lockable else { return false }
+    eraseSecretBytes(material(index, 64))
+    slots[index].state = slotLocked
+    return true
+  }
+
+  // MARK: Operations
+
+  /// The class of a live key, nil for a reference that names none.
+  public func keyClass(of key: UInt64) -> KeyringKeyClass? {
+    guard let index = index(of: key) else { return nil }
+    return KeyringKeyClass(rawValue: slots[index].keyClass)
+  }
+
+  /// Whether `key` names a key that operations currently work on.
+  public func usable(_ key: UInt64) -> Bool {
+    guard let index = index(of: key) else { return false }
+    return slots[index].state == slotReady
+  }
+
+  /// Write the 32-byte HMAC-SHA-256 tag of `message` under an
+  /// authentication key.
+  public func authenticate(
+    _ message: UnsafeRawBufferPointer, with key: UInt64,
+    into tag: UnsafeMutableRawBufferPointer
+  ) -> Bool {
+    guard tag.count == 32, let index = readyIndex(of: key, .authentication) else { return false }
+    return hmacSHA256(
+      key: UnsafeRawBufferPointer(material(index, 32)), message: message, into: tag)
+  }
+
+  /// Write the 64-byte Ed25519 signature of `message` under a signing key.
+  public func sign(
+    _ message: UnsafeRawBufferPointer, with key: UInt64,
+    into signature: UnsafeMutableRawBufferPointer
+  ) -> Bool {
+    guard signature.count == 64, let index = readyIndex(of: key, .signing) else { return false }
+    return withEd25519SigningKey(seed: UnsafeRawBufferPointer(material(index, 32))) {
+      $0.sign(message, into: signature)
+    } ?? false
+  }
+
+  /// Write the 32-byte public key of a signing key.
+  public func copyPublicKey(
+    of key: UInt64, into output: UnsafeMutableRawBufferPointer
+  ) -> Bool {
+    guard output.count == 32, let index = readyIndex(of: key, .signing) else { return false }
+    return withEd25519SigningKey(seed: UnsafeRawBufferPointer(material(index, 32))) {
+      $0.copyPublicKey(into: output)
+    } ?? false
+  }
+
+  /// Lend the two halves of a storage key to the kernel's storage transform
+  /// so it can expand its cipher schedules. `body` is kernel code that keys
+  /// a cipher and keeps nothing else: the pointers are only valid during the
+  /// call, and no system call or driver interface reaches this function.
+  /// The first half keys the tweak cipher, the second the data cipher.
+  public func withStoragePair<Result>(
+    _ key: UInt64,
+    _ body: (_ tweakKey: UnsafeRawBufferPointer, _ dataKey: UnsafeRawBufferPointer) -> Result
+  ) -> Result? {
+    guard let index = readyIndex(of: key, .storagePair) else { return nil }
+    let pair = UnsafeRawBufferPointer(material(index, 64))
+    return body(
+      UnsafeRawBufferPointer(rebasing: pair[0..<32]),
+      UnsafeRawBufferPointer(rebasing: pair[32..<64]))
+  }
+
+  /// Destroy a key: its bytes are erased and its reference never names a
+  /// key again. False when `key` names no live key.
+  public mutating func destroy(_ key: UInt64) -> Bool {
+    guard let index = index(of: key) else { return false }
+    giveBack(index)
+    return true
+  }
+}

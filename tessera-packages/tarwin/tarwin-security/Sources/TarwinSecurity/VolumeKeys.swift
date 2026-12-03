@@ -178,3 +178,22 @@ public func deriveFilesystemVolumeKey(
   else { return nil }
   return FilesystemVolumeKey(object: object, identity: identity)
 }
+
+/// Derive the volume key inside the kernel keyring: the software backend of
+/// `deriveFilesystemVolumeKey` for a parent key the kernel holds itself. The
+/// two AES-256 halves are derived from the parent and the canonical volume
+/// context into a storage-pair key that only `KernelKeyring.withStoragePair`
+/// lends, to the storage transform.
+public func deriveFilesystemVolumeKey(
+  parent: borrowing KernelKey,
+  identity: FilesystemVolumeIdentity,
+  objectID: UInt64,
+  contextStorage: UnsafeMutableRawBufferPointer,
+  keyring: inout KernelKeyring
+) -> FilesystemVolumeKey? {
+  deriveFilesystemVolumeKey(
+    parent: parent, identity: identity, objectID: objectID, contextStorage: contextStorage
+  ) { reference, context in
+    keyring.derive(from: reference, context: context, as: .storagePair)
+  }
+}

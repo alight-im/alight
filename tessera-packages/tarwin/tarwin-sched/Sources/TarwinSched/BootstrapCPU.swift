@@ -1928,6 +1928,19 @@ public struct BootstrapCPU: ~Copyable {
   /// Whether this queue is a hardware thread of an isolated core.
   public var enforcesCoreIsolation: Bool { isolatedCore != nil }
 
+  /// Whether this queue could join an isolated core now.
+  public var canAttachIsolatedCore: Bool { isolatedCore == nil && active == nil }
+
+  /// Leave the isolated core again. Only for a queue that has stayed idle
+  /// since it attached: it has published nothing a sibling could have read.
+  mutating func detachIsolatedCore() {
+    guard let core = isolatedCore, active == nil else { return }
+    core.pointee.lanes[coreLane] = SchedulerIsolatedCore.Lane()
+    core.pointee.attachedMask &= ~(1 << UInt8(coreLane))
+    core.pointee.unsettledMask &= ~(1 << UInt8(coreLane))
+    isolatedCore = nil
+  }
+
   /// Join an isolated core as hardware thread `lane`. The queue must be
   /// idle; the core outlives the queue and is serialized with it.
   @unsafe public mutating func attachIsolatedCore(

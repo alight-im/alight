@@ -89,6 +89,16 @@ public struct KernelKey: ~Copyable {
     return true
   }
 
+  /// Lock a per-user key and have the backend drop its clear key material
+  /// (`KernelKeyring.lock`). The object is locked on return whatever the
+  /// backend reports; false means the backend did not confirm that the clear
+  /// bytes are gone.
+  public mutating func lockUser(relock: (UInt64) -> Bool) -> Bool {
+    guard kind == .user, state != .retired else { return false }
+    state = .locked
+    return relock(reference)
+  }
+
   /// The operation closure is trusted kernel or secure-element code. It must
   /// not copy the reference into user-visible storage; only its result returns.
   public func operate<Result>(_ operation: (UInt64) -> Result?) -> Result? {

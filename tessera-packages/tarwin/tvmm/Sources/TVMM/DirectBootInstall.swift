@@ -38,6 +38,9 @@ public struct TvmmDeviceTreeBootImage {
   public let bootSet: GuestAperture
   public let bootSetBytes: [UInt8]
   public let handoff: GuestAperture
+  /// x64 only: the machine-owned extent that receives the descriptor table
+  /// and identity-map page tables of the section 6.6 entry state.
+  public let entryTables: GuestAperture?
   public let additionalReservations: [PhysicalRegion]
   public let template: BootInfo
   public let hart: UInt64
@@ -53,6 +56,7 @@ public struct TvmmDeviceTreeBootImage {
     bootSet: GuestAperture,
     bootSetBytes: [UInt8],
     handoff: GuestAperture,
+    entryTables: GuestAperture? = nil,
     additionalReservations: [PhysicalRegion] = [],
     template: BootInfo,
     hart: UInt64 = 0
@@ -67,6 +71,7 @@ public struct TvmmDeviceTreeBootImage {
     self.bootSet = bootSet
     self.bootSetBytes = bootSetBytes
     self.handoff = handoff
+    self.entryTables = entryTables
     self.additionalReservations = additionalReservations
     self.template = template
     self.hart = hart
@@ -91,6 +96,12 @@ public enum TvmmDirectBootInstallError: Error, Equatable, Sendable {
   /// This DT installer cannot silently drop an RSDP already present in the
   /// authenticated template.
   case unsupportedFirmwareTables
+  /// An x64 boot has no extent for its entry tables, or another
+  /// architecture, which enters with translation off, was given one.
+  case entryTablesMismatch
+  /// The entry-table extent cannot hold the identity map of the loaded
+  /// extents, or an extent lies where four-level tables cannot map it.
+  case entryTablesUnusable
   /// The boot-information/memory-map composition rejected the machine.
   case invalidBootComposition
   /// A guest-memory write did not commit. The machine did not boot.
@@ -101,6 +112,9 @@ public struct TvmmDirectBootInstall {
   public let handoff: TarwinBootHandoff
   public let kernelEntry: UInt64
   public let entryState: TarwinBootEntryState
+  /// The x64 system state (register set 3) the boot vCPU enters with; nil on
+  /// the architectures whose entry is fully described by the program state.
+  public let system: TvmmX64SystemState?
 }
 
 public enum TvmmDirectBootInstallResult {
@@ -131,7 +145,9 @@ private func directBootTreeValid(_ bytes: [UInt8]) -> Bool {
 /// interrupt masking and holding secondary CPUs. `state` carries exactly the
 /// handoff argument registers section 6.6 names.
 public protocol TvmmInitialBootCpuBackend {
-  func prepareInitialBoot(entry: UInt64, state: TarwinBootEntryState) -> Bool
+  func prepareInitialBoot(
+    entry: UInt64, state: TarwinBootEntryState, system: TvmmX64SystemState?
+  ) -> Bool
 }
 
 public enum TvmmDirectBootInstaller {
@@ -149,7 +165,11 @@ public enum TvmmDirectBootInstaller {
       break
     }
 
-    let extents = [image.kernel, image.deviceTree, image.bootSet, image.handoff]
+    guard (image.architecture == .x64) == (image.entryTables != nil)
+    else { return .refused(.entryTablesMismatch) }
+
+    var extents = [image.kernel, image.deviceTree, image.bootSet, image.handoff]
+    if let tables = image.entryTables { extents.append(tables) }
     for extent in extents {
       guard directBootExtentValid(extent) else { return .refused(.invalidLoadedExtent) }
       guard containsSpan(image.ram, extent.base, extent.length)
@@ -180,6 +200,17 @@ public enum TvmmDirectBootInstaller {
         base: image.deviceTree.base, length: image.deviceTree.length, kind: 1,
         attributes: 0))
 
+    var environment: TvmmX64BootEnvironment?
+    if let tables = image.entryTables {
+      guard let composed = TvmmX64BootEnvironment.compose(
+        tables: tables,
+        identity: [image.kernel, image.deviceTree, image.bootSet, image.handoff])
+      else { return .refused(.entryTablesUnusable) }
+      environment = composed
+      reservations.append(
+        PhysicalRegion(base: tables.base, length: tables.length, kind: 1, attributes: 0))
+    }
+
     var template = image.template
     template.kernelPhysical = image.kernel.base
     template.deviceTree = image.deviceTree.base
@@ -193,7 +224,7 @@ public enum TvmmDirectBootInstaller {
     else { return .refused(.invalidBootComposition) }
 
     // No overlap can reach this point: the composed handoff is proof that the
-    // four installed extents and additional reservations are pairwise disjoint.
+    // installed extents and additional reservations are pairwise disjoint.
     // Zeroing complete page-aligned extents is therefore never a destructive
     // write to neighboring usable RAM.
     for extent in extents {
@@ -206,10 +237,15 @@ public enum TvmmDirectBootInstaller {
       writer.writeBytes(guestAddress: handoff.address, bytes: handoff.blockBytes()),
       writer.writeBytes(guestAddress: handoff.info.mapAddress, bytes: handoff.mapBytes())
     else { return .refused(.memoryWriteFailed) }
+    if let tables = image.entryTables, let environment {
+      guard writer.writeBytes(guestAddress: tables.base, bytes: environment.tableBytes)
+      else { return .refused(.memoryWriteFailed) }
+    }
 
     let entryState = handoff.entryState(architecture: image.architecture, hart: image.hart)
     return .installed(
       TvmmDirectBootInstall(
-        handoff: handoff, kernelEntry: image.kernelEntry, entryState: entryState))
+        handoff: handoff, kernelEntry: image.kernelEntry, entryState: entryState,
+        system: environment?.system))
   }
 }

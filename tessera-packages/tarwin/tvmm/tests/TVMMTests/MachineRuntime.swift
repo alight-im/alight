@@ -65,7 +65,9 @@ private final class RuntimeCpu: TvmmCpuBackend, TvmmInitialBootCpuBackend {
     stops += 1
     return true
   }
-  func prepareInitialBoot(entry: UInt64, state: TarwinBootEntryState) -> Bool {
+  func prepareInitialBoot(
+    entry: UInt64, state: TarwinBootEntryState, system: TvmmX64SystemState?
+  ) -> Bool {
     guard !failInitialBoot else { return false }
     initialBoots.append((entry, state))
     return true
@@ -546,7 +548,8 @@ private func wire(
   #expect(cpu.run() == nil && hv.calls.isEmpty)
 
   hv.integers[5] = 0xffff
-  #expect(cpu.prepareInitialBoot(entry: 0x4008_0000, state: .aarch64(x0: 0x4800_0000)))
+  #expect(
+    cpu.prepareInitialBoot(entry: 0x4008_0000, state: .aarch64(x0: 0x4800_0000), system: nil))
   #expect(hv.program[0] == 0x4008_0000 && hv.integers[0] == 0x4800_0000)
   // Stale register contents do not leak into a fresh boot.
   #expect(hv.integers[5] == 0)
@@ -556,7 +559,7 @@ private func wire(
   // handoff is refused.
   #expect(!cpu.start(entry: 0x4100_0000, context: 1))
   let other = TvmmNativeCpu(architecture: .aarch64, handle: 10, index: 1, port: hv)
-  #expect(!other.prepareInitialBoot(entry: 0x1000, state: .x64(rdi: 1)))
+  #expect(!other.prepareInitialBoot(entry: 0x1000, state: .x64(rdi: 1), system: nil))
 
   hv.script = [
     wire(1, address: 0x900_0000, width: 4, register: 3),  // MMIO load

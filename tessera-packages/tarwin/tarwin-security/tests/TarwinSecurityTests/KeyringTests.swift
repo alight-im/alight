@@ -1,0 +1,499 @@
+import XCTest
+
+@testable import TarwinSecurity
+
+private func hexBytes(_ text: String) -> [UInt8] {
+  var result: [UInt8] = []
+  var index = text.startIndex
+  while let next = text.index(index, offsetBy: 2, limitedBy: text.endIndex),
+    let byte = UInt8(text[index..<next], radix: 16)
+  {
+    result.append(byte)
+    index = next
+  }
+  return result
+}
+
+/// A keyring over heap storage the test owns for the keyring's whole life.
+private final class KeyringFixture {
+  let storage: UnsafeMutableBufferPointer<KeyringSlot>
+  var keyring: KernelKeyring
+
+  init(capacity: Int = 8) {
+    storage = .allocate(capacity: capacity)
+    keyring = KernelKeyring(storage: storage)!
+  }
+
+  deinit { storage.deallocate() }
+
+  func install(_ bytes: [UInt8], _ keyClass: KeyringKeyClass) -> UInt64? {
+    var copy = bytes
+    return copy.withUnsafeMutableBytes { keyring.install(material: $0, as: keyClass) }
+  }
+
+  func derive(_ parent: UInt64, _ context: [UInt8], _ keyClass: KeyringKeyClass) -> UInt64? {
+    context.withUnsafeBytes { keyring.derive(from: parent, context: $0, as: keyClass) }
+  }
+
+  func tag(_ key: UInt64, _ message: [UInt8]) -> [UInt8]? {
+    var tag = [UInt8](repeating: 0, count: 32)
+    let done = message.withUnsafeBytes { message in
+      tag.withUnsafeMutableBytes { keyring.authenticate(message, with: key, into: $0) }
+    }
+    return done ? tag : nil
+  }
+
+  func wrap(_ key: UInt64, under wrappingKey: UInt64) -> [UInt8]? {
+    guard let keyClass = keyring.keyClass(of: key) else { return nil }
+    var output = [UInt8](repeating: 0, count: KernelKeyring.wrappedByteCount(keyClass))
+    let done = output.withUnsafeMutableBytes { keyring.wrap(key, under: wrappingKey, into: $0) }
+    return done ? output : nil
+  }
+
+  func unwrap(_ wrapped: [UInt8], under wrappingKey: UInt64, _ keyClass: KeyringKeyClass)
+    -> UInt64?
+  {
+    wrapped.withUnsafeBytes { keyring.unwrap($0, under: wrappingKey, as: keyClass) }
+  }
+
+  func pair(_ key: UInt64) -> [UInt8]? {
+    keyring.withStoragePair(key) { tweak, data in [UInt8](tweak) + [UInt8](data) }
+  }
+}
+
+private let rootBytes = [UInt8](0..<32)
+
+final class KeyringPrimitiveParityTests: XCTestCase {
+  /// FIPS 197 appendix C.3.
+  func testBlockCipherMatchesTheStandardExampleBothWays() {
+    let key = [UInt8](0..<32)
+    var block = hexBytes("00112233445566778899aabbccddeeff")
+    XCTAssertTrue(
+      key.withUnsafeBytes { key in
+        block.withUnsafeMutableBytes { aes256Block(key: key, block: $0, decrypt: false) }
+      })
+    XCTAssertEqual(block, hexBytes("8ea2b7ca516745bfeafc49904b496089"))
+    XCTAssertTrue(
+      key.withUnsafeBytes { key in
+        block.withUnsafeMutableBytes { aes256Block(key: key, block: $0, decrypt: true) }
+      })
+    XCTAssertEqual(block, hexBytes("00112233445566778899aabbccddeeff"))
+  }
+
+  /// RFC 3394 section 4.6, and a 64-byte key wrapped by pyca/cryptography.
+  func testKeyWrapMatchesReferenceOutputs() {
+    let wrappingKey = [UInt8](0..<32)
+    let cases: [([UInt8], String)] = [
+      (
+        hexBytes("00112233445566778899aabbccddeeff000102030405060708090a0b0c0d0e0f"),
+        "28c9f404c4b810f4cbccb35cfb87f8263f5786e2d80ed326cbc7f0e71a99f43bfb988b9b7a02dd21"
+      ),
+      (
+        [UInt8](64..<128),
+        "c3ba810ad2510dd4ad516c425d99a64579062d9f3a949cd0cdff310aa5055054bbb553560ffd133c"
+          + "c20ea4e34aea4cdca5a2fcf9273725fd1581ade5f3240f19165f983117445d2a"
+      ),
+    ]
+    for (key, expected) in cases {
+      var wrapped = [UInt8](repeating: 0, count: key.count + 8)
+      XCTAssertTrue(
+        wrappingKey.withUnsafeBytes { wrappingKey in
+          key.withUnsafeBytes { key in
+            wrapped.withUnsafeMutableBytes {
+              aesKeyWrap(wrappingKey: wrappingKey, key: key, into: $0)
+            }
+          }
+        })
+      XCTAssertEqual(wrapped, hexBytes(expected))
+      var unwrapped = [UInt8](repeating: 0xff, count: key.count)
+      XCTAssertTrue(
+        wrappingKey.withUnsafeBytes { wrappingKey in
+          wrapped.withUnsafeBytes { wrapped in
+            unwrapped.withUnsafeMutableBytes {
+              aesKeyUnwrap(wrappingKey: wrappingKey, wrapped: wrapped, into: $0)
+            }
+          }
+        })
+      XCTAssertEqual(unwrapped, key)
+    }
+  }
+
+  func testUnwrapRefusesChangedBytesAndLeavesNothingBehind() {
+    let wrappingKey = [UInt8](0..<32)
+    let key = [UInt8](100..<132)
+    var wrapped = [UInt8](repeating: 0, count: 40)
+    _ = wrappingKey.withUnsafeBytes { wrappingKey in
+      key.withUnsafeBytes { key in
+        wrapped.withUnsafeMutableBytes { aesKeyWrap(wrappingKey: wrappingKey, key: key, into: $0) }
+      }
+    }
+    for position in [0, 7, 8, 39] {
+      var changed = wrapped
+      changed[position] ^= 1
+      var output = [UInt8](repeating: 0xff, count: 32)
+      XCTAssertFalse(
+        wrappingKey.withUnsafeBytes { wrappingKey in
+          changed.withUnsafeBytes { changed in
+            output.withUnsafeMutableBytes {
+              aesKeyUnwrap(wrappingKey: wrappingKey, wrapped: changed, into: $0)
+            }
+          }
+        })
+      XCTAssertEqual(output, [UInt8](repeating: 0, count: 32))
+    }
+  }
+
+  /// RFC 4231 test case 2, and a key longer than one hash block (case 6).
+  func testMessageAuthenticationMatchesTheStandardExamples() {
+    func tag(_ key: [UInt8], _ message: [UInt8]) -> [UInt8] {
+      var tag = [UInt8](repeating: 0, count: 32)
+      _ = key.withUnsafeBytes { key in
+        message.withUnsafeBytes { message in
+          tag.withUnsafeMutableBytes { hmacSHA256(key: key, message: message, into: $0) }
+        }
+      }
+      return tag
+    }
+    XCTAssertEqual(
+      tag(Array("Jefe".utf8), Array("what do ya want for nothing?".utf8)),
+      hexBytes("5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"))
+    XCTAssertEqual(
+      tag(
+        [UInt8](repeating: 0xaa, count: 131),
+        Array("Test Using Larger Than Block-Size Key - Hash Key First".utf8)),
+      hexBytes("60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"))
+  }
+
+  /// RFC 5869 test case 1.
+  func testDerivationMatchesTheStandardExample() {
+    let salt = [UInt8](0..<13)
+    let inputKey = [UInt8](repeating: 0x0b, count: 22)
+    let information = [UInt8](0xf0..<0xfa)
+    var output = [UInt8](repeating: 0, count: 42)
+    let done = salt.withUnsafeBytes { salt in
+      inputKey.withUnsafeBytes { inputKey in
+        information.withUnsafeBytes { information in
+          output.withUnsafeMutableBytes {
+            hkdfSHA256(
+              salt: salt, inputKey: inputKey,
+              label: UnsafeRawBufferPointer(rebasing: information[0..<3]),
+              context: UnsafeRawBufferPointer(rebasing: information[3...]), into: $0)
+          }
+        }
+      }
+    }
+    XCTAssertTrue(done)
+    XCTAssertEqual(
+      output,
+      hexBytes(
+        "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865"))
+  }
+}
+
+final class KeyringTests: XCTestCase {
+  func testInstallErasesTheCallersCopy() {
+    let fixture = KeyringFixture()
+    var bytes = rootBytes
+    let key = bytes.withUnsafeMutableBytes {
+      fixture.keyring.install(material: $0, as: .derivation)
+    }
+    XCTAssertNotNil(key)
+    XCTAssertEqual(bytes, [UInt8](repeating: 0, count: 32))
+    // A refused installation erases the caller's copy too.
+    var wrongLength = [UInt8](repeating: 7, count: 31)
+    XCTAssertNil(
+      wrongLength.withUnsafeMutableBytes {
+        fixture.keyring.install(material: $0, as: .derivation)
+      })
+    XCTAssertEqual(wrongLength, [UInt8](repeating: 0, count: 31))
+  }
+
+  func testDerivationIsDeterministicAndSeparatedByContextClassAndParent() {
+    let fixture = KeyringFixture(capacity: 16)
+    let root = fixture.install(rootBytes, .derivation)!
+    let otherRoot = fixture.install([UInt8](1..<33), .derivation)!
+    let message = Array("message".utf8)
+    let first = fixture.derive(root, [1, 2, 3], .authentication)!
+    let again = fixture.derive(root, [1, 2, 3], .authentication)!
+    let otherContext = fixture.derive(root, [1, 2, 4], .authentication)!
+    let otherParent = fixture.derive(otherRoot, [1, 2, 3], .authentication)!
+    XCTAssertNotEqual(first, again, "each derivation is its own key object")
+    XCTAssertEqual(fixture.tag(first, message), fixture.tag(again, message))
+    XCTAssertNotEqual(fixture.tag(first, message), fixture.tag(otherContext, message))
+    XCTAssertNotEqual(fixture.tag(first, message), fixture.tag(otherParent, message))
+
+    // The same parent and context give unrelated keys for different classes:
+    // a child derivation key's own child differs from the direct child.
+    let childDeriver = fixture.derive(root, [1, 2, 3], .derivation)!
+    let grandchild = fixture.derive(childDeriver, [1, 2, 3], .authentication)!
+    XCTAssertNotEqual(fixture.tag(first, message), fixture.tag(grandchild, message))
+  }
+
+  func testAKeyServesOnlyItsOwnUse() {
+    let fixture = KeyringFixture(capacity: 16)
+    let root = fixture.install(rootBytes, .derivation)!
+    let mac = fixture.derive(root, [1], .authentication)!
+    let signer = fixture.derive(root, [1], .signing)!
+    let wrapper = fixture.derive(root, [1], .wrapping)!
+    let storage = fixture.derive(root, [1], .storagePair)!
+    var signature = [UInt8](repeating: 0, count: 64)
+    let message = [UInt8]([9])
+
+    XCTAssertNil(fixture.tag(root, message))
+    XCTAssertNil(fixture.tag(signer, message))
+    XCTAssertNil(fixture.derive(mac, [1], .authentication))
+    XCTAssertNil(fixture.derive(wrapper, [1], .authentication))
+    XCTAssertNil(fixture.pair(root))
+    XCTAssertNil(fixture.pair(mac))
+    XCTAssertNotNil(fixture.pair(storage))
+    XCTAssertNil(fixture.wrap(mac, under: root), "only a wrapping key wraps")
+    XCTAssertNil(fixture.wrap(mac, under: mac))
+    XCTAssertNotNil(fixture.wrap(mac, under: wrapper))
+    XCTAssertFalse(
+      message.withUnsafeBytes { message in
+        signature.withUnsafeMutableBytes {
+          fixture.keyring.sign(message, with: mac, into: $0)
+        }
+      })
+  }
+
+  func testSignaturesVerifyUnderTheKeysPublicHalf() {
+    let fixture = KeyringFixture()
+    let root = fixture.install(rootBytes, .derivation)!
+    let signer = fixture.derive(root, Array("identity".utf8), .signing)!
+    let message = Array("statement".utf8)
+    var signature = [UInt8](repeating: 0, count: 64)
+    var publicKey = [UInt8](repeating: 0, count: 32)
+    XCTAssertTrue(
+      message.withUnsafeBytes { message in
+        signature.withUnsafeMutableBytes {
+          fixture.keyring.sign(message, with: signer, into: $0)
+        }
+      })
+    XCTAssertTrue(
+      publicKey.withUnsafeMutableBytes { fixture.keyring.copyPublicKey(of: signer, into: $0) })
+    func verifies(_ message: [UInt8]) -> Bool {
+      publicKey.withUnsafeBytes { publicKey in
+        message.withUnsafeBytes { message in
+          signature.withUnsafeBytes { signature in
+            ed25519Verify(publicKey: publicKey, signature: signature, message: message)
+          }
+        }
+      }
+    }
+    XCTAssertTrue(verifies(message))
+    XCTAssertFalse(verifies(Array("statemenT".utf8)))
+  }
+
+  func testWrappedKeyReturnsOnlyUnderItsWrappingKeyAndClass() {
+    let fixture = KeyringFixture(capacity: 16)
+    let root = fixture.install(rootBytes, .derivation)!
+    let wrapper = fixture.derive(root, [1], .wrapping)!
+    let otherWrapper = fixture.derive(root, [2], .wrapping)!
+    let mac = fixture.derive(root, [3], .authentication)!
+    let message = Array("m".utf8)
+    let wrapped = fixture.wrap(mac, under: wrapper)!
+
+    let restored = fixture.unwrap(wrapped, under: wrapper, .authentication)
+    XCTAssertNotNil(restored)
+    XCTAssertEqual(fixture.tag(restored!, message), fixture.tag(mac, message))
+
+    let live = fixture.keyring.liveCount
+    XCTAssertNil(fixture.unwrap(wrapped, under: otherWrapper, .authentication))
+    // Same length, another use: the wrapped bytes do not come back as a
+    // signing seed or a derivation key.
+    XCTAssertNil(fixture.unwrap(wrapped, under: wrapper, .signing))
+    XCTAssertNil(fixture.unwrap(wrapped, under: wrapper, .derivation))
+    var changed = wrapped
+    changed[20] ^= 0x80
+    XCTAssertNil(fixture.unwrap(changed, under: wrapper, .authentication))
+    XCTAssertEqual(fixture.keyring.liveCount, live, "a refused unwrap holds no slot")
+  }
+
+  func testStoragePairWrapsAndItsHalvesAreIndependent() {
+    let fixture = KeyringFixture()
+    let root = fixture.install(rootBytes, .derivation)!
+    let wrapper = fixture.derive(root, [1], .wrapping)!
+    let storage = fixture.derive(root, [2], .storagePair)!
+    let pair = fixture.pair(storage)!
+    XCTAssertEqual(pair.count, 64)
+    XCTAssertNotEqual(Array(pair[0..<32]), Array(pair[32..<64]))
+    let wrapped = fixture.wrap(storage, under: wrapper)!
+    XCTAssertEqual(wrapped.count, 72)
+    let restored = fixture.unwrap(wrapped, under: wrapper, .storagePair)!
+    XCTAssertEqual(fixture.pair(restored), pair)
+
+    // Equal halves are not a storage key.
+    XCTAssertNil(fixture.install([UInt8](repeating: 5, count: 64), .storagePair))
+  }
+
+  func testLockedKeyWorksOnlyBetweenUnlockAndLock() {
+    let fixture = KeyringFixture(capacity: 16)
+    let root = fixture.install(rootBytes, .derivation)!
+    let credential = fixture.derive(root, Array("right".utf8), .wrapping)!
+    let wrongCredential = fixture.derive(root, Array("wrong".utf8), .wrapping)!
+    let original = fixture.derive(root, [7], .authentication)!
+    let message = Array("m".utf8)
+    let expected = fixture.tag(original, message)!
+    let wrapped = fixture.wrap(original, under: credential)!
+
+    let userKey = wrapped.withUnsafeBytes {
+      fixture.keyring.installLocked(wrapped: $0, as: .authentication)
+    }!
+    XCTAssertFalse(fixture.keyring.usable(userKey))
+    XCTAssertNil(fixture.tag(userKey, message))
+    XCTAssertNil(fixture.wrap(userKey, under: credential), "a locked key has nothing to wrap")
+
+    XCTAssertFalse(fixture.keyring.unlock(userKey, under: wrongCredential))
+    XCTAssertNil(fixture.tag(userKey, message))
+    XCTAssertTrue(fixture.keyring.unlock(userKey, under: credential))
+    XCTAssertEqual(fixture.tag(userKey, message), expected)
+
+    XCTAssertTrue(fixture.keyring.lock(userKey))
+    XCTAssertNil(fixture.tag(userKey, message))
+    XCTAssertTrue(fixture.keyring.unlock(userKey, under: credential))
+    XCTAssertEqual(fixture.tag(userKey, message), expected)
+
+    XCTAssertFalse(fixture.keyring.lock(original), "a key with no wrapped form cannot lock")
+    XCTAssertEqual(fixture.tag(original, message), expected)
+  }
+
+  func testDestroyedReferenceNeverNamesALaterKey() {
+    let fixture = KeyringFixture(capacity: 1)
+    let first = fixture.install(rootBytes, .authentication)!
+    let message = Array("m".utf8)
+    XCTAssertNil(fixture.install(rootBytes, .authentication), "the keyring is full")
+    XCTAssertTrue(fixture.keyring.destroy(first))
+    XCTAssertFalse(fixture.keyring.destroy(first))
+    XCTAssertNil(fixture.tag(first, message))
+
+    let second = fixture.install(rootBytes, .authentication)!
+    XCTAssertNotEqual(first, second)
+    XCTAssertNil(fixture.tag(first, message), "the old reference stays dead in the reused slot")
+    XCTAssertNotNil(fixture.tag(second, message))
+    XCTAssertNil(fixture.tag(0, message))
+    XCTAssertNil(fixture.tag(second &+ 1, message))
+  }
+
+  func testGenerateTakesBytesOnlyFromACompleteFill() {
+    let fixture = KeyringFixture(capacity: 2)
+    XCTAssertNil(fixture.keyring.generate(as: .authentication) { _ in false })
+    XCTAssertEqual(fixture.keyring.liveCount, 0)
+    var requested = 0
+    let key = fixture.keyring.generate(as: .storagePair) { bytes in
+      requested = bytes.count
+      for index in 0..<bytes.count { bytes[index] = UInt8(truncatingIfNeeded: index) }
+      return true
+    }
+    XCTAssertNotNil(key)
+    XCTAssertEqual(requested, 64)
+    XCTAssertEqual(fixture.pair(key!), [UInt8](0..<64))
+  }
+
+  func testKernelKeyObjectsOperateThroughTheKeyring() {
+    let fixture = KeyringFixture(capacity: 16)
+    let rootReference = fixture.install(rootBytes, .derivation)!
+    let root = KernelKey(id: 1, kind: .hardwareRoot, reference: rootReference)!
+    let identity = FilesystemVolumeIdentity(
+      partitionLow: 1, partitionHigh: 2, firstSector: 0, sectorCount: 1024, keyEpoch: 3)!
+    let nextEpoch = FilesystemVolumeIdentity(
+      partitionLow: 1, partitionHigh: 2, firstSector: 0, sectorCount: 1024, keyEpoch: 4)!
+    var context = [UInt8](repeating: 0, count: filesystemVolumeKeyContextByteCount())
+
+    func volumePair(_ identity: FilesystemVolumeIdentity, _ id: UInt64) -> [UInt8]? {
+      var result: [UInt8]? = nil
+      context.withUnsafeMutableBytes { storage in
+        guard
+          let volume = deriveFilesystemVolumeKey(
+            parent: root, identity: identity, objectID: id, contextStorage: storage,
+            keyring: &fixture.keyring)
+        else { return }
+        result = volume.operate(forMount: identity) { fixture.pair($0) }
+      }
+      return result
+    }
+    let first = volumePair(identity, 10)
+    XCTAssertNotNil(first)
+    XCTAssertEqual(first, volumePair(identity, 11), "a volume's key is the same on every mount")
+    XCTAssertNotEqual(first, volumePair(nextEpoch, 12))
+
+    // A per-user key object: locked until the credential's wrapping key
+    // unwraps it, and locked again with its clear bytes gone.
+    let credential = fixture.derive(rootReference, Array("pin".utf8), .wrapping)!
+    let created = fixture.derive(rootReference, [1], .authentication)!
+    let wrapped = fixture.wrap(created, under: credential)!
+    let userReference = wrapped.withUnsafeBytes {
+      fixture.keyring.installLocked(wrapped: $0, as: .authentication)
+    }!
+    var user = KernelKey(id: 2, kind: .user, reference: userReference)!
+    let message = Array("m".utf8)
+    XCTAssertNil(user.operate { fixture.tag($0, message) })
+    XCTAssertTrue(user.unlockUser { fixture.keyring.unlock($0, under: credential) })
+    XCTAssertEqual(user.operate { fixture.tag($0, message) }, fixture.tag(created, message))
+    XCTAssertTrue(user.lockUser { fixture.keyring.lock($0) })
+    XCTAssertNil(user.operate { fixture.tag($0, message) })
+    XCTAssertFalse(fixture.keyring.usable(userReference))
+  }
+}
+
+final class KeyringScaleBenchmarkTests: XCTestCase {
+  private func bestOf(_ repetitions: Int, _ body: () -> Void) -> UInt64 {
+    var best = UInt64.max
+    for _ in 0..<repetitions {
+      let start = DispatchTime.now().uptimeNanoseconds
+      body()
+      best = min(best, DispatchTime.now().uptimeNanoseconds - start)
+    }
+    return best
+  }
+
+  /// Key operations cost the same in a keyring holding a hundred thousand
+  /// keys as in one holding a handful: each finds its key by index.
+  func testOperationsDoNotSlowAsTheKeyringFills() {
+    let message = [UInt8](repeating: 3, count: 256)
+    func measure(liveKeys: Int) -> UInt64 {
+      let fixture = KeyringFixture(capacity: liveKeys + 8)
+      let root = fixture.install(rootBytes, .derivation)!
+      var last: UInt64 = 0
+      for index in 0..<liveKeys {
+        var context = UInt64(index)
+        last = withUnsafeBytes(of: &context) {
+          fixture.keyring.derive(from: root, context: $0, as: .authentication)
+        }!
+      }
+      return bestOf(5) {
+        for round in 0..<500 {
+          var context = UInt64(round)
+          let derived = withUnsafeBytes(of: &context) {
+            fixture.keyring.derive(from: root, context: $0, as: .authentication)
+          }!
+          XCTAssertNotNil(fixture.tag(last, message))
+          XCTAssertTrue(fixture.keyring.destroy(derived))
+        }
+      }
+    }
+    let small = measure(liveKeys: 16)
+    let large = measure(liveKeys: 100_000)
+    print("keyring derive+tag+destroy x500: \(small) ns at 16 keys, \(large) ns at 100000 keys")
+    XCTAssertLessThan(large, small * 3 + 5_000_000)
+  }
+
+  /// Unlocking a user's key is the constant-time key unwrap; it is rare, but
+  /// it sits on the path of every sign-in.
+  func testUnlockCost() {
+    let fixture = KeyringFixture(capacity: 8)
+    let root = fixture.install(rootBytes, .derivation)!
+    let credential = fixture.derive(root, [1], .wrapping)!
+    let created = fixture.derive(root, [2], .storagePair)!
+    let wrapped = fixture.wrap(created, under: credential)!
+    let user = wrapped.withUnsafeBytes {
+      fixture.keyring.installLocked(wrapped: $0, as: .storagePair)
+    }!
+    let best = bestOf(5) {
+      XCTAssertTrue(fixture.keyring.unlock(user, under: credential))
+      XCTAssertTrue(fixture.keyring.lock(user))
+    }
+    print("keyring unlock of a 64-byte key: \(best) ns")
+    XCTAssertLessThan(best, 250_000_000)
+  }
+}

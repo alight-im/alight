@@ -1,7 +1,8 @@
 #!/bin/sh
 # Compile the kernel key-object and encrypted-volume key boundary as Embedded
 # Swift for every kernel target. This covers opaque nonexportable key state,
-# boot measurement binding, volume derivation contexts and XTS tweaks; it is
+# boot measurement binding, the kernel keyring and its cryptography, volume
+# derivation contexts and XTS tweaks; it is
 # the targeted proof that this kernel-resident boundary has no implicit
 # allocation or host-runtime dependency, not a linked-kernel proof.
 set -eu
@@ -17,6 +18,13 @@ for target in aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-ea
         "$root/Sources/TarwinSecurity/Measurements.swift" \
         "$root/Sources/TarwinSecurity/Keys.swift" \
         "$root/Sources/TarwinSecurity/VolumeKeys.swift" \
+        "$root/Sources/TarwinSecurity/Keyring.swift" \
+        "$root/Sources/TarwinSecurity/KeyDerivation.swift" \
+        "$root/Sources/TarwinSecurity/AES256.swift" \
+        "$root/Sources/TarwinSecurity/SHA256.swift" \
+        "$root/Sources/TarwinSecurity/SHA512.swift" \
+        "$root/Sources/TarwinSecurity/Ed25519.swift" \
+        "$root/Sources/TarwinSecurity/Ed25519Signing.swift" \
         -o "$out/keys-$target.o"
     echo "Compiled security keys: $target"
 done
