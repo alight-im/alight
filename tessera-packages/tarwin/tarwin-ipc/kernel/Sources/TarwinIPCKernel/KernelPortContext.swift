@@ -74,7 +74,7 @@ public protocol PortCallMachine: CallMachine {
 /// (which wakes `Object.wait` sleepers by mask) never takes them and a
 /// completion wakes exactly one, in arrival order.
 @_semantics("tarwin.context.any")
-private func waitKey(_ koid: UInt64) -> WaitAddress { WaitAddress(frame: koid, offset: 0) }
+func waitKey(_ koid: UInt64) -> WaitAddress { WaitAddress(frame: koid, offset: 0) }
 
 /// What a port tells the kernel while one call holds its lock.
 @safe
@@ -389,7 +389,7 @@ public struct KernelPortWaitTicket {
   let port: UInt64
 }
 
-/// How a thread sleeps in `Port.wait` (Tarwin §16.2). The sleeper is pinned
+/// How a thread sleeps in `Port.wait` (Tarwin §16.3). The sleeper is pinned
 /// to the handle name it waits through, as an `Object.wait` is, so closing
 /// that name completes the wait with `Cancelled` (Tarwin §9.1) and the port
 /// outlives the sleep. Each completion wakes one sleeper, the longest

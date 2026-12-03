@@ -108,6 +108,38 @@ ports open, and fails when the second costs more.
 rings (submit, `Port.enter`, read the completion) and for creating and
 closing a ring-backed port.
 
+## The kernel's signal observers
+
+`KernelObserverSpace` and `KernelObserverContext`, in the same package, own
+the asynchronous observers of section 9.6. An object that has observers has
+one list of up to eight, taken from a fixed pool and found from the object's
+koid; `WaitAsyncCalls` composes over the context for `Object.waitAsync`.
+While a list has an observer it holds a reference to its object.
+
+The kernel's machine tells the space what it is told: `signalsChanged` goes
+to `signalsChanged(koid:)`, a port's `rearm` event to `consumed`,
+`cancelOperation` to `cancelled` and `disarmOperation` to `portClosed`.
+Each only sets a flag, whatever lock it is called under. `settle` then
+delivers, in arming order, to the ports the observers name; a completion
+raises `READABLE` on the port and wakes one `Port.wait` sleeper, as a post
+does. The context settles before `Object.waitAsync` returns; a kernel calls
+`settle` on its way out of every other call and from its timer tick while
+`pendingCount` is nonzero.
+
+Signal waits submitted through a port's ring, cancellation of an observer
+when the name it was armed through is closed, and timer objects are not in
+the native kernel yet.
+
+```sh
+cd kernel
+nice -n 10 swift test -j 2 --filter 'TarwinIPCKernelTests\.ObserverSpaceTests'
+```
+
+`ObserverSpaceBenchmarkTests` measures arming, firing and taking a one-shot
+observer, a signal change on an unobserved object and one report of a
+repeating observer with 16 and with 16,384 other objects observed, and
+fails when the second costs more.
+
 ## The kernel's synchronous calls
 
 `KernelServiceSpace`, in the same package, owns the state of section 16.4

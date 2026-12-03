@@ -9,7 +9,7 @@ import XCTest
 /// One operation through a port's rings is a record written by the process,
 /// one `Port.enter` and a record read back. Creating a ring-backed port pins
 /// one range and takes one pool slot. Neither may cost more when tens of
-/// thousands of other ports are open (Tarwin §10.5, §16.2).
+/// thousands of other ports are open (Tarwin §10.5, §16.3).
 final class PortRingBenchmarkTests: XCTestCase {
   private static func nanoseconds() -> UInt64 {
     var ts = timespec()
