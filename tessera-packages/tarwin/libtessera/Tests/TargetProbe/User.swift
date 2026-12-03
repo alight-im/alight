@@ -382,6 +382,140 @@ func channelChecks(_ kernel: inout Kernel, passed: UInt64, kernelAddress: UInt64
 
 let passVerdict: UInt64 = 0x5441_5257_494e_4f4b
 
+/// Section 31 "Ports and completions", plain ports: posted packets come
+/// back from `portWait` in order as user completions stamped by the kernel,
+/// a full queue and an empty one are told apart from failures, and each
+/// call asks for its right. Returns the number of the first check that
+/// failed, or zero. Nothing here may sleep: every wait polls or names an
+/// instant that has passed.
+func portChecks(_ kernel: inout Kernel, passed: UInt64, kernelAddress: UInt64) -> UInt64 {
+  guard let port = try? kernel.portCreate(), let info = try? kernel.handleInfo(port),
+    info.type == .port
+  else { return 60 }
+  var out = (Completion(), Completion(), Completion())
+  var failed: UInt64 = 0
+  withUnsafeMutableBytes(of: &out) { bytes in
+    let all = bytes.bindMemory(to: Completion.self)
+    let one = UnsafeMutableBufferPointer(rebasing: all[..<1])
+    // An empty port: a poll finds nothing, an instant that has passed is a
+    // timeout, and the port is not readable.
+    guard let none = try? kernel.portWait(port, out: all, deadline: Deadline.poll), none == 0,
+      refusal({ () throws(TesseraError) in
+        _ = try kernel.portWait(port, out: all, deadline: passed) }) == .timeout,
+      refusal({ () throws(TesseraError) in
+        _ = try kernel.objectWait(port, signals: .readable, deadline: passed) }) == .timeout
+    else {
+      failed = 61
+      return
+    }
+    // The queue takes what it has room for and says so when it is full.
+    let first = Completion(key: 0x1111, result0: 1, result1: 2, aux: 3)
+    let second = Completion(key: 0x2222, result0: 4, result1: 5, aux: 6)
+    guard refusal({ () throws(TesseraError) in try kernel.portPost(port, packet: first) }) == .ok,
+      refusal({ () throws(TesseraError) in try kernel.portPost(port, packet: second) }) == .ok,
+      refusal({ () throws(TesseraError) in
+        try kernel.portPost(port, packet: Completion(key: 0x3333)) }) == .shouldWait,
+      let seen = try? kernel.objectWait(port, signals: .readable, deadline: passed),
+      seen.contains(.readable)
+    else {
+      failed = 62
+      return
+    }
+    // One at a time, oldest first, each as the kernel stamped it.
+    guard let count = try? kernel.portWait(port, out: one, deadline: passed), count == 1,
+      all[0].key == 0x1111, all[0].error == nil, all[0].kind == .user, all[0].result0 == 1,
+      all[0].result1 == 2, all[0].aux == 3, all[0].timestamp >= passed
+    else {
+      failed = 63
+      return
+    }
+    // Room again: the rest arrive together, in the order they were posted.
+    guard refusal({ () throws(TesseraError) in
+        try kernel.portPost(port, packet: Completion(key: 0x3333, result0: 7)) }) == .ok,
+      let rest = try? kernel.portWait(port, out: all, deadline: Deadline.poll), rest == 2,
+      all[0].key == 0x2222, all[0].result0 == 4, all[0].aux == 6, all[1].key == 0x3333,
+      all[1].result0 == 7, all[1].kind == .user,
+      let empty = try? kernel.portWait(port, out: all, deadline: Deadline.poll), empty == 0
+    else {
+      failed = 64
+      return
+    }
+    // Completions go only where the process can write, and a completion
+    // that cannot be delivered stays queued.
+    guard refusal({ () throws(TesseraError) in try kernel.portPost(port, packet: first) }) == .ok,
+      let kernelMemory = UnsafeMutablePointer<Completion>(bitPattern: UInt(kernelAddress)),
+      refusal({ () throws(TesseraError) in
+        _ = try kernel.portWait(
+          port, out: UnsafeMutableBufferPointer(start: kernelMemory, count: 1),
+          deadline: Deadline.poll)
+      }) == .invalidArgument,
+      let kept = try? kernel.portWait(port, out: one, deadline: Deadline.poll), kept == 1,
+      all[0].key == 0x1111
+    else {
+      failed = 65
+      return
+    }
+  }
+  guard failed == 0 else { return failed }
+
+  // Nothing is pending under a key nobody registered.
+  guard let cancelled = try? kernel.portCancel(port, key: 0x1111), cancelled == 0 else {
+    return 66
+  }
+  // Posting needs Write and waiting needs Wait: a name with only one of
+  // them does only that.
+  guard let waitOnly = try? kernel.handleDuplicate(port, rights: .wait),
+    refusal({ () throws(TesseraError) in
+      try kernel.portPost(waitOnly, packet: Completion(key: 1)) }) == .accessDenied,
+    let writeOnly = try? kernel.handleDuplicate(port, rights: .write),
+    refusal({ () throws(TesseraError) in
+      try kernel.portPost(writeOnly, packet: Completion(key: 0x4444)) }) == .ok
+  else { return 67 }
+  var taken = Completion()
+  withUnsafeMutableBytes(of: &taken) { bytes in
+    let one = bytes.bindMemory(to: Completion.self)
+    guard refusal({ () throws(TesseraError) in
+        _ = try kernel.portWait(writeOnly, out: one, deadline: Deadline.poll) }) == .accessDenied,
+      let count = try? kernel.portWait(waitOnly, out: one, deadline: Deadline.poll), count == 1,
+      one[0].key == 0x4444
+    else {
+      failed = 68
+      return
+    }
+  }
+  guard failed == 0 else { return failed }
+
+  // What LibTessera can tell is wrong never reaches the kernel, and a
+  // plain port has no rings to enter.
+  let before = kernel.gate.entries
+  guard refusal({ () throws(TesseraError) in
+      _ = try kernel.portWait(
+        port, out: UnsafeMutableBufferPointer(start: nil, count: 0), deadline: Deadline.poll)
+    }) == .invalidArgument,
+    refusal({ () throws(TesseraError) in
+      _ = try kernel.portCreate(
+        ring: PortRingDescriptor(memory: port, offset: 0, length: 4096, entryCount: 3))
+    }) == .outOfRange, kernel.gate.entries == before,
+    refusal({ () throws(TesseraError) in try kernel.portEnter(port, deadline: passed) }) != .ok
+  else { return 69 }
+
+  // A port is not a channel, and a closed port's names are dead.
+  var word: UInt64 = 0
+  let wrongType = withUnsafeBytes(of: &word) { bytes in
+    refusal({ () throws(TesseraError) in
+      try kernel.channelWrite(port, bytes: bytes, handles: UnsafeBufferPointer(start: nil, count: 0))
+    })
+  }
+  guard wrongType == .wrongType,
+    refusal({ () throws(TesseraError) in try kernel.handleClose(waitOnly) }) == .ok,
+    refusal({ () throws(TesseraError) in try kernel.handleClose(writeOnly) }) == .ok,
+    refusal({ () throws(TesseraError) in try kernel.handleClose(port) }) == .ok,
+    refusal({ () throws(TesseraError) in
+      try kernel.portPost(port, packet: Completion(key: 1)) }) == .invalidHandle
+  else { return 70 }
+  return 0
+}
+
 @_cdecl("user_main")
 public func userMain(_ first: UInt64, _ kernelAddress: UInt64, _ unmappedAddress: UInt64) -> Never {
   var kernel = LibTessera(gate: CountedGate())
@@ -482,7 +616,11 @@ public func userMain(_ first: UInt64, _ kernelAddress: UInt64, _ unmappedAddress
   let failedChannel = channelChecks(&kernel, passed: t0, kernelAddress: kernelAddress)
   guard failedChannel == 0 else { stop(failedChannel) }
 
-  // 10. Close-many takes its names from this process's memory; afterwards
+  // 10. Ports: user packets through a port's queue, in order.
+  let failedPort = portChecks(&kernel, passed: t0, kernelAddress: kernelAddress)
+  guard failedPort == 0 else { stop(failedPort) }
+
+  // 11. Close-many takes its names from this process's memory; afterwards
   // every name is dead.
   var names = (replaced, original)
   var closed = false
@@ -498,7 +636,7 @@ public func userMain(_ first: UInt64, _ kernelAddress: UInt64, _ unmappedAddress
     guard error.code == .invalidHandle else { stop(13) }
   }
 
-  // 11. The same instruction outside LibTessera's code ends the process.
+  // 12. The same instruction outside LibTessera's code ends the process.
   // The verdict carries how often LibTessera entered the kernel.
   report(passVerdict &+ kernel.gate.entries)
   outsideCallStub(TarwinCall.handleClose, 0)

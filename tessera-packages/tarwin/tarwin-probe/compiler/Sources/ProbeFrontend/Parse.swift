@@ -415,6 +415,65 @@ private func withoutAttachments(_ tokens: [IRToken]) -> [IRToken] {
   return Array(tokens[..<end])
 }
 
+/// The attribute group a `define` line names: the number after the last
+/// ` #` outside its parameter list.
+private func attributeReference(_ line: ArraySlice<UInt8>) -> Int? {
+  var found: Int?
+  var index = line.startIndex
+  var quoted = false
+  while index < line.endIndex {
+    let byte = line[index]
+    if byte == 34 { quoted.toggle() }
+    if !quoted, byte == 35, index > line.startIndex, line[index - 1] == 32 {
+      var at = index + 1
+      var number = 0
+      var digits = 0
+      while at < line.endIndex, line[at] >= 48, line[at] <= 57, digits < 9 {
+        number = number * 10 + Int(line[at] - 48)
+        at += 1
+        digits += 1
+      }
+      if digits > 0 { found = number }
+      index = at
+    } else {
+      index += 1
+    }
+  }
+  return found
+}
+
+/// `attributes #n = { ... }`: the group's number and what verification reads.
+private func attributeGroup(_ line: ArraySlice<UInt8>) -> (Int, IRAttributeGroup)? {
+  let text = String(decoding: line, as: UTF8.self)
+  guard text.hasPrefix("attributes #"), let open = text.firstIndex(of: "{"),
+    let close = text.lastIndex(of: "}"), open < close,
+    let number = Int(
+      text[text.index(text.startIndex, offsetBy: 12)..<open].prefix { $0 >= "0" && $0 <= "9" })
+  else { return nil }
+  var group = IRAttributeGroup()
+  let body = text[text.index(after: open)..<close]
+  // Words outside quotes; `"key"="value"` pairs.
+  var outside = ""
+  var strings: [Substring] = []
+  var rest = body
+  while let quote = rest.firstIndex(of: "\"") {
+    outside += rest[..<quote]
+    let after = rest[rest.index(after: quote)...]
+    guard let end = after.firstIndex(of: "\"") else { return nil }
+    strings.append(after[..<end])
+    outside += rest[quote...quote]
+    rest = after[after.index(after: end)...]
+  }
+  outside += rest
+  group.noRedZone = outside.split(separator: " ").contains("noredzone")
+  var index = 0
+  while index + 1 < strings.count {
+    if strings[index] == "target-features" { group.features = strings[index + 1].split(separator: ",") }
+    index += 1
+  }
+  return (number, group)
+}
+
 func parseProbeModule(_ text: [UInt8]) -> Result<IRModule, ProbeModuleSyntaxError> {
   var module = IRModule()
   var lines: [ArraySlice<UInt8>] = []
@@ -434,7 +493,17 @@ func parseProbeModule(_ text: [UInt8]) -> Result<IRModule, ProbeModuleSyntaxErro
   while number < lines.count {
     let line = lines[number]
     number += 1
-    guard let first = line.first, first == 37 || first == 64 || first == 116 else { continue }
+    guard let first = line.first, first == 37 || first == 64 || first == 116 || first == 97
+    else { continue }
+    if first == 97 {
+      if let (group, attributes) = attributeGroup(line) {
+        guard module.attributeGroups[group] == nil else {
+          return .failure(.malformed(line: number))
+        }
+        module.attributeGroups[group] = attributes
+      }
+      continue
+    }
     let tokens = irTokens(line)
     guard tokens.count >= 3 else { continue }
     if tokens[0].kind == .local, tokens[1].text == "=", tokens[2].text == "type" {
@@ -477,7 +546,9 @@ func parseProbeModule(_ text: [UInt8]) -> Result<IRModule, ProbeModuleSyntaxErro
         at + 1 < tokens.count, tokens[at + 1].text == "("
       else { return .failure(.malformed(line: number)) }
       var reader = IRFunctionReader(
-        function: IRFunction(name: tokens[at].text, line: number), module: module)
+        function: IRFunction(
+          name: tokens[at].text, line: number, attributes: attributeReference(line)),
+        module: module)
       // The return type is the last type before the name.
       var back = at - 1
       while back > 0 {

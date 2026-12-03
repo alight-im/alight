@@ -279,7 +279,14 @@ public func compression_encode_buffer(
         return KCompressionLZ4.encodeFrame(inputBuffer, into: outputBuffer)
     }
     let input = Array(inputBuffer)
-    guard let encoded = try? KCompressionCodec.encode(input, algorithm: algorithm) else { return 0 }
+    let encoded: [UInt8]
+    do {
+        encoded = try KCompressionCodec.encode(input, algorithm: algorithm)
+    } catch {
+        // The buffer API's only failure report is a result of 0, whatever `error` is: an algorithm
+        // without an encoder or an input the encoder refuses.
+        return 0
+    }
     guard encoded.count <= dst_size else { return 0 }
     encoded.withUnsafeBufferPointer { buffer in
         if let base = buffer.baseAddress, !buffer.isEmpty { dst_buffer.update(from: base, count: buffer.count) }
@@ -1034,18 +1041,6 @@ public enum KCompressionCodec {
             }
         default:
             throw CompressionCodecError.unsupportedAlgorithm
-        }
-    }
-
-    static func decodeStream(_ source: [UInt8], algorithm: compression_algorithm) throws -> [UInt8] {
-        switch algorithm {
-        case COMPRESSION_ZLIB: try inflateRaw(source)
-        case COMPRESSION_LZVN: try KCompressionLZVN.decode(source[...])
-        case COMPRESSION_LZFSE: try decodeLZFSE(source[...])
-        case COMPRESSION_LZ4: try KCompressionLZ4.decodeFrame(source[...])
-        case COMPRESSION_LZ4_RAW: try KCompressionLZ4.decodeBlock(source[...])
-        case COMPRESSION_LZMA: try source.withUnsafeBufferPointer { try XZCodec.decode($0) }
-        default: throw CompressionCodecError.unsupportedAlgorithm
         }
     }
 

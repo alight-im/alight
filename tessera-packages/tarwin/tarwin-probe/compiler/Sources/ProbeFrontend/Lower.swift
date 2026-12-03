@@ -32,6 +32,9 @@ public enum ProbeRefusal: Sendable, Equatable {
   case stackBudget
   /// An instruction or type outside the verified subset.
   case unsupported
+  /// A function compiled outside the probe code model (PR-044): it may use
+  /// floating-point or vector registers, or on x64 the red zone.
+  case codeModel
 }
 
 public struct ProbeFinding: Sendable, Equatable {
@@ -71,9 +74,44 @@ private func term(for refusal: ProbeRefusal) -> ProbeTerm {
   case .indirectCall: return .indirectCall
   case .recursion: return .recursiveCall
   case .unprovenLoop: return .unprovenLoop
-  case .memoryAccess, .unresolvedCall, .helperArgument, .verdict, .stackBudget, .unsupported:
+  case .memoryAccess, .unresolvedCall, .helperArgument, .verdict, .stackBudget, .unsupported,
+    .codeModel:
     return .unsupported
   }
+}
+
+/// Whether a function with these attributes is inside the probe code model
+/// for `architecture` (PR-044): its target features rule out every register
+/// a hit does not own, and on x64 it keeps no red zone. A function without
+/// attributes has the target's defaults, which include those registers.
+func insideCodeModel(_ group: IRAttributeGroup?, _ architecture: ProbeArchitecture) -> Bool {
+  guard let group, let features = group.features else { return false }
+  var enabled: Set<Substring> = []
+  var disabled: Set<Substring> = []
+  for feature in features {
+    if feature.hasPrefix("+") { enabled.insert(feature.dropFirst()) }
+    if feature.hasPrefix("-") { disabled.insert(feature.dropFirst()) }
+  }
+  let forbidden: [Substring]
+  switch architecture {
+  case .aarch64: forbidden = ["fp-armv8", "neon"]
+  case .x64:
+    guard group.noRedZone else { return false }
+    forbidden = ["sse", "sse2", "mmx", "avx"]
+  case .rv64: forbidden = ["f", "d", "v"]
+  }
+  for feature in forbidden where !disabled.contains(feature) || enabled.contains(feature) {
+    return false
+  }
+  // Nothing that implies them either.
+  let vector: [Substring]
+  switch architecture {
+  case .aarch64: vector = ["sve", "sve2", "sme", "fullfp16"]
+  case .x64: vector = ["sse3", "ssse3", "sse4.1", "sse4.2", "avx2", "avx512f", "fma", "f16c"]
+  case .rv64: vector = ["q", "zfh", "zfhmin", "zve32x", "zve64x", "zfinx", "zdinx"]
+  }
+  for feature in vector where enabled.contains(feature) { return false }
+  return true
 }
 
 func tripleMatches(_ triple: String, _ architecture: ProbeArchitecture) -> Bool {
@@ -145,6 +183,7 @@ private enum Weight {
 struct ProbeLowerer {
   let module: IRModule
   let maps: [ProbeMapShape]
+  let architecture: ProbeArchitecture
   var terms: [ProbeTerm] = []
   var findings: [ProbeFinding] = []
   private var units: [Int] = []
@@ -155,9 +194,10 @@ struct ProbeLowerer {
   /// word that is no verdict.
   private var verdicts: [Int: UInt8] = [:]
 
-  init(_ module: IRModule, _ maps: [ProbeMapShape]) {
+  init(_ module: IRModule, _ maps: [ProbeMapShape], _ architecture: ProbeArchitecture) {
     self.module = module
     self.maps = maps
+    self.architecture = architecture
   }
 
   // MARK: Terms
@@ -230,6 +270,15 @@ struct ProbeLowerer {
     let returned = verdicts[entry] ?? 0x80
     let function = module.functions[entry]
     if returned & 0x80 != 0 { root = sequence(root, refuse(.verdict, function, function.line)) }
+    // Every function the entry reaches is in the image, so each has to be
+    // compiled under the probe code model.
+    for reached in state.keys.sorted() {
+      let function = module.functions[reached]
+      let group = function.attributes.flatMap { module.attributeGroups[$0] }
+      if !insideCodeModel(group, architecture) {
+        root = sequence(root, refuse(.codeModel, function, function.line))
+      }
+    }
     let effects: [ProbeEffect] = [.pass, .drop, .redirect, .mark]
     for (index, effect) in effects.enumerated() where returned & (1 << UInt8(index + 1)) != 0 {
       root = sequence(root, add(.helper(effect)))
@@ -692,7 +741,7 @@ public func lowerProbeModule(
     module.resolved(function.parameterTypes[0]) == .pointer,
     module.resolved(function.returnType) == .integer(64)
   else { return .failure(.entry) }
-  var lowerer = ProbeLowerer(module, maps)
+  var lowerer = ProbeLowerer(module, maps, architecture)
   let bytes = lowerer.lower(entry: entry)
   return .success(
     ProbeLowering(terms: lowerer.terms, findings: lowerer.findings, stackBytes: bytes))

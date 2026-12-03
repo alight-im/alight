@@ -372,8 +372,10 @@ frame, NET-043), `Mptcp` (the MPTCP option codecs, key derivations, HMACs
 and data checksum over views and inline values, NET-046), `InterfaceTx`
 (already allocation-free since NET-045; the check now compiles the modules
 a converted file imports), `RxRing` (`InterfaceRxQueue`: released list and
-frame-id and pin indexes in the slot slab, NET-048) and `MpHandshake` (the
-MP_CAPABLE and MP_JOIN machines over a writer and a view, NET-048).
+frame-id and pin indexes in the slot slab, NET-048), `MpHandshake` (the
+MP_CAPABLE and MP_JOIN machines over a writer and a view, NET-048) and
+`NetInterface` (`InterfaceRegistration`, an inline value with an inline
+`InterfaceName`, and `InterfaceAddressList` in the owner's words, NET-049).
 
 Not converted: every other file of `Sources/TarwinNet`. The heaviest are
 the pump and the worker (classes holding dictionaries and arrays of

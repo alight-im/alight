@@ -43,6 +43,7 @@ final class LoadedProbe {
   let base: UnsafeMutableRawPointer
   let bytes: Int
   let entry: @convention(c) (UnsafePointer<UInt64>) -> UInt64
+  let entryAddress: UInt64
 
   init?(code: [UInt8], entryOffset: UInt64) {
     #if arch(x86_64)
@@ -63,6 +64,7 @@ final class LoadedProbe {
       guard mprotect(mapped, page, PROT_READ) == 0,
         mprotect(mapped + page, bytes - page, PROT_READ | PROT_EXEC) == 0
       else { return nil }
+      entryAddress = UInt64(UInt(bitPattern: mapped + page + Int(entryOffset)))
       entry = unsafeBitCast(
         mapped + page + Int(entryOffset), to: (@convention(c) (UnsafePointer<UInt64>) -> UInt64).self)
     #else
@@ -157,7 +159,9 @@ final class HostMaps {
     return packet.withUnsafeBytes { packet in
       lanes.withUnsafeBufferPointer { lanes in
         var frame = self.frame(hook: hook, packet: packet)
-        return frames.pointee.run(&frame) { probe.entry(lanes.baseAddress!) }
+        // Through the entry trampoline, as the kernel enters an image.
+        return frames.pointee.run(
+          &frame, entry: probe.entryAddress, context: UnsafeRawPointer(lanes.baseAddress!))
       }
     }
   }

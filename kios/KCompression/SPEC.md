@@ -780,6 +780,90 @@ its undefined-opcode and bad-distance results fail the stream, and a split liter
 carried over to the next decode. `bvx-` blocks copy what input and output allow. Every call
 matches the platform for any chunking (`StreamDecodingChunkingParityTests`).
 
+## 4. Swift overlay filters
+
+The Swift overlay wraps the stream API in two classes. `OutputFilter` is pushed data and hands its
+output to a closure; `InputFilter` pulls its input from a closure and is asked for output.
+
+### 4.1 Types
+
+- `Algorithm` is a `CaseIterable`, `RawRepresentable` enum over `compression_algorithm` with the
+  cases `lzfse`, `zlib`, `lz4`, `lzma`, `lzbitmap` and `brotli`.
+- `FilterOperation` is a `RawRepresentable` enum over `compression_stream_operation` with the cases
+  `compress` and `decompress`.
+- `FilterError` is an `Error` enum with the cases `invalidState` and `invalidData`.
+- `OutputFilter` is a class:
+  `init(_ operation: FilterOperation, using algorithm: Algorithm, bufferCapacity: Int = 65536, writingTo: @escaping (Data?) throws -> Void) throws`,
+  `write<D: DataProtocol>(_ data: D?) throws`, `finalize() throws`.
+- `InputFilter<D: DataProtocol>` is a class:
+  `init(_ operation: FilterOperation, using algorithm: Algorithm, bufferCapacity: Int = 65536, readingFrom: @escaping (Int) throws -> D?) throws`,
+  `readData(ofLength count: Int) throws -> Data?`.
+
+### 4.2 Shared rules
+
+- A filter owns one `compression_stream`, started by its initializer and destroyed with the filter.
+- An initializer throws `FilterError.invalidState` when the stream API refuses to start a stream for
+  the operation and algorithm. `Algorithm.lzbitmap` always does, for both operations, because
+  LZBITMAP has no stream coder.
+- An error status from the stream is thrown as `FilterError.invalidData`.
+- An error thrown by the filter's closure passes through to the caller of `write`, `finalize` or
+  `readData` unchanged.
+- The buffer capacity is not validated. Zero is accepted by both initializers.
+
+### 4.3 OutputFilter
+
+- The filter allocates one output buffer of `bufferCapacity` bytes. Every stream call is given the
+  whole buffer. Whatever the call wrote, if anything, is passed to the closure as one `Data` before
+  the call's status is examined. Output therefore arrives in pieces of at most `bufferCapacity`
+  bytes, while the input is still being written, and a decoder that fails still delivers what it
+  decoded ahead of the failure before `invalidData` is thrown.
+- `write` with non-empty data offers each contiguous region of the data to the stream, without the
+  finalize flag, and keeps calling the stream until it has consumed the region.
+- `write` with `nil` or with empty data is `finalize`.
+- `finalize` calls the stream with no input and the finalize flag until the stream reports its end,
+  then calls the closure once with `nil` and marks the filter finalized.
+- `finalize` on a finalized filter does nothing: no closure call, no error. So does `write(nil)`.
+- `write` with non-empty data on a finalized filter throws `invalidData`.
+- A filter that is destroyed without having been finalized is finalized at that moment: the closure
+  receives the remaining output and the closing `nil`. An error at that point, from the stream or
+  from the closure, is discarded.
+- When the closure throws, the piece it was given is lost and the stream keeps its position. A later
+  `finalize` (or the one run at destruction) carries on from there.
+- With a buffer capacity of zero no stream call can produce output; `finalize` throws
+  `invalidData` and the closure is never called.
+- Compressing no input produces the algorithm's encoding of empty input followed by `nil`.
+  Decompressing no input throws `invalidData` from `finalize`.
+- A truncated compressed stream throws `invalidData` from `finalize`, after the output decoded so
+  far has been delivered. A stream that is not valid throws `invalidData` from the `write` that
+  carries the invalid bytes and from every later `write` and `finalize`.
+- Data written to a decoder after its stream has ended, without the filter having been finalized:
+  the LZFSE and ZLIB decoders consume and ignore it, `write` returns normally, and a following
+  `finalize` delivers `nil`. The LZ4, LZMA and Brotli decoders consume nothing and report the end
+  again, so `write` never returns. `CompressionCompatibility.outputFilterWriteNeverReturnsPastStreamEnd27`
+  (on by default) keeps that; turned off, `write` returns as soon as the stream has ended and the
+  rest of the data is ignored.
+
+### 4.4 InputFilter
+
+- `readData(ofLength:)` requires a count above zero; zero or a negative count stops the program.
+- The stream writes directly into the returned `Data`. A read keeps calling the stream until `count`
+  bytes are produced or the stream reports its end, so every result holds exactly `count` bytes
+  except the last one, which holds what was left (possibly zero bytes).
+- Once the stream has reported its end, `readData` returns `nil` and the closure is not called
+  again. Input that follows the end of a compressed stream is never looked at.
+- The closure is called with `bufferCapacity` as its argument, and only when the stream has consumed
+  everything the previous call returned. It may return any number of bytes.
+- When the closure returns `nil` or empty data the input has ended: the closure is not called again
+  and every later stream call carries the finalize flag.
+- With a buffer capacity of zero the closure is still called (with `0`) and its data is used.
+- Compressing no input (the first closure call returns `nil` or empty data) yields the algorithm's
+  encoding of empty input.
+- When the closure throws, the read throws that error and the bytes already produced by that read
+  are lost with it; a later read calls the closure again and carries on.
+- Once the stream has reported an error, that read and every later read throw `invalidData`, and
+  the closure is not called again. This covers a stream that is not valid, a truncated stream
+  (reported once the input has ended) and decompressing no input.
+
 ## Private codec families
 
 ### zero_coder

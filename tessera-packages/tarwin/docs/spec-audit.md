@@ -486,11 +486,18 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     tree node (`tarwin-boot/Sources/TarwinBoot/RV64TreeEvidence.swift`),
     SBI and the hart's own `vlenb` (BO-068). Run on QEMU 10.1 `virt`,
     where the harness names `ss1p13` for the harts.
-  - **Gap, §5.1 (x64):** `admitX64ProcessorEvidence`
-    (`tarboot/Sources/Tarboot/X64ProcessorAdmission.swift:65`) decodes its
-    column, but nothing outside tests calls it: there is no x64 `tarboot`
-    application (`tarboot/uefi/README.md`). With the kernel gap above, no
-    code path refuses an x64 machine on the mandatory column.
+  - §5.1 x64: the x64 application (`tarboot/uefi/x64`, BO-069) admits
+    every processor through `admitX64ProcessorEvidence`
+    (`tarboot/uefi/x64/Machine.swift`, `surveyProcessors`), on CPUID and
+    VMX capability words each processor reads itself; firmware's
+    multiprocessor services run the read on the application processors
+    (`tarboot/Sources/Tarboot/FirmwareProcessorService.swift`). Run on
+    QEMU `q35` under EDK II with Secure Boot enforcing: the application
+    refuses the machine with TARWIN-B0004, "a CPU lacks CET shadow
+    stacks". Gap: no emulated x64 CPU meets the column, so an admitted
+    x64 machine has not been observed; SVM machines are decoded
+    (`X64ProcessorAdmission.swift`) but the read of AVIC evidence has
+    never run on AMD hardware.
   - **Gap, §5.1 rv64 ("AIA (Ssaia, IMSIC, APLIC)"):** the rv64 admission
     takes the `Ssaia` extension bit only (`RV64ProcessorAdmission.swift`,
     `aia`); the snapshot it decodes has no word for an IMSIC or APLIC, so
@@ -564,8 +571,18 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   `slots.sh` of `tarboot/soc/qemu` with `TARBOOT_ARCH=rv64` on QEMU 10.1
   `virt` after OpenSBI; the composed Tarwin kernel has not been booted
   through it.
-  Gaps: no PE32+ application for x64 or
-  rv64; UFS boot storage is not read on UEFI.
+  The x64 application (`tarboot/uefi/x64`, BO-069) builds with
+  `uefi/build.sh x64` and starts under EDK II on QEMU `q35` with Secure
+  Boot enforcing (`uefi/qemu/run.sh`, `TARBOOT_ARCH=x64`), where it stops
+  at the section 5.1 refusal. Its section 6.6 half (processors reset by
+  INIT, tarboot's four-level identity map entered from four-level and
+  from five-level paging, kernel entry with `rdi` = block) is run by
+  `tarboot/tests/X64TransferProbe/run.sh` with 3 and 4 processors, and
+  checked against QEMU's own register view. Not run: a signed boot set
+  through the x64 application to a kernel, which needs a CPU QEMU does
+  not emulate.
+  Gaps: no PE32+ application for rv64; UFS boot storage is not read on
+  UEFI.
 - §6.3: configuration parser `tarboot/Sources/Tarboot/BootConfiguration.swift`;
   member inventory (`tessera.init`, `devicekit.manager`, system image root
   hash) `tarboot/Sources/Tarboot/BootSetInventory.swift:165`.
@@ -615,10 +632,11 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     linked kernel does none of the four (Overall 1); the chain ends at the
     kernel's established stage.
   - §6.2 rule 1 ("built for each architecture as a PE32+ UEFI application
-    and as a raw payload for SoC boot chains"): `tarboot/uefi` and
-    `tarboot/soc` each hold `aarch64` only. Gap: no x64 or rv64
-    application, no rv64 payload; the x64 and rv64 kernels are entered
-    through `tarwin-image-stage`, not through `tarboot`.
+    and as a raw payload for SoC boot chains"): `tarboot/uefi` holds
+    `aarch64` and `x64` (BO-069), `tarboot/soc` holds `aarch64` and
+    `rv64` (BO-068). Gap: no rv64 application; the composed x64 and rv64
+    kernels are entered through `tarwin-image-stage`, not through
+    `tarboot`.
   - §6.3, members: `tessera.init`, `devicekit.manager`, `LibTessera`,
     `system.trfs.root`, the drivers in load order and up to sixteen
     members under `dtoverlays/` are authenticated by
@@ -4926,9 +4944,24 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   kernel half requires the channel and event pools empty afterwards. The
   probe has no memory manager: messages cross through a kernel copy moved
   with the unprivileged accessors, not pinned pages.
+- At 3018 the target probe also runs `Port.create`, `Port.post`,
+  `Port.wait` and `Port.cancel` on a plain port from the unprivileged
+  process on the three targets against the kernel's port space
+  (`TarwinIPCKernel`, `PortCalls`, `PortWaitCalls`, `PortEnterCalls`): the
+  queue fills and says so, completions come back in order as user
+  completions with the kernel's timestamp, an empty port is told apart by
+  poll and by a passed deadline, a completion whose destination the process
+  cannot write stays queued, and Write and Wait are each required. The
+  kernel half requires the port pool empty afterwards. Ring-backed ports
+  are not run there: the probe has no Memory objects. From the same
+  sequence the probe's kernel half reaches process memory through the
+  architecture packages' copy routines (`TarwinUserCopy`), following
+  `tarwin-syscall/tests/UserTrapProbe`, whose boot code no longer carries
+  accessors of its own.
 - Gaps: on a target only the calls of the target probe have been made
   through this surface (handles, events, object waits and properties,
-  wait-on-address, channels, log, time, system information), and none of
+  wait-on-address, channels, plain ports, log, time, system information),
+  and none of
   its waits
   blocks; every other row has been exercised on the host only. Rows whose
   kernel

@@ -60,16 +60,30 @@ unreliable() {
     done <"$output/tarwin-kernel-$arch.excluded"
 }
 
+# A composition that left no image and said nothing about why was stopped
+# from outside (a signal, a file system that went away under it): no verdict.
+stopped() {
+    [[ $built == 0 ]] && ! grep -aq 'build-kernel:\|error' "$output/compose-$arch.log"
+}
+
 built=0
 compose && built=1
 crashed=$(unreliable)
-if [[ -n $crashed ]]; then
-    echo "compose-kernel.sh: the compiler failed on" $crashed "without refusing the source; composing again" >&2
+if [[ -n $crashed ]] || stopped; then
+    if [[ -n $crashed ]]; then
+        echo "compose-kernel.sh: the compiler failed on" $crashed "without refusing the source; composing again" >&2
+    else
+        echo "compose-kernel.sh: the composition ended without an image or a diagnostic; composing again" >&2
+    fi
     built=0
     compose && built=1
     crashed=$(unreliable)
     if [[ -n $crashed ]]; then
         echo "compose-kernel.sh: the compiler fails on" $crashed "(see $output/obj-$arch); no verdict on the composition" >&2
+        exit 2
+    fi
+    if stopped; then
+        echo "compose-kernel.sh: the composition ends without an image or a diagnostic (see $output/compose-$arch.log); no verdict on it" >&2
         exit 2
     fi
 fi

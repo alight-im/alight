@@ -9,6 +9,9 @@ public enum KernelStage: Equatable, Sendable {
   case virtual
   /// Transition window dropped, direct map live, traps installed.
   case established
+  /// Physical memory handed to the page allocator, kernel regions recorded,
+  /// the boot processor on its placed stack and control block.
+  case memory
   /// A stage number this harness does not know.
   case other(UInt8)
 
@@ -26,6 +29,7 @@ public enum KernelStage: Equatable, Sendable {
     case 1: self = .physical
     case 2: self = .virtual
     case 3: self = .established
+    case 4: self = .memory
     case let number: self = .other(number)
     }
   }
@@ -66,8 +70,12 @@ public enum KernelStage: Equatable, Sendable {
       return ChainResult(
         reached: .kernelEntry, boundary: .kernelBootstrap, reasons: reasons + [.kernelStageUnknown])
     case .established:
-      // After its bootstrap the composed kernel idles: no scheduler,
-      // allocator, secondary processor or early process is started.
+      return ChainResult(
+        reached: .kernelBootstrap, boundary: .kernelCore,
+        reasons: reasons + [.kernelStoppedAtEstablishedStage])
+    case .memory:
+      // After its memory stage the composed kernel idles: no heap,
+      // scheduler, secondary processor or early process is started.
       return ChainResult(
         reached: .kernelBootstrap, boundary: .kernelCore,
         reasons: reasons + [.chainEnds])

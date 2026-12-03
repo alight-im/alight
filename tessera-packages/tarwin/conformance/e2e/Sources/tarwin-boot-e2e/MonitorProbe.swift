@@ -169,7 +169,8 @@ func kernelStage(_ arguments: [String]) -> Never {
   case .physical: print("stage physical")
   case .virtual: print("stage virtual")
   case .established: print("stage established")
-  case .other(let number): print("stage \(number)")
+  case .memory: print("stage memory")
+  case .other(let number): print("stage " + String(KernelStage.mark | UInt64(number), radix: 16))
   }
   exit(0)
 }

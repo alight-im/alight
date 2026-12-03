@@ -100,7 +100,7 @@ final class ContextModelCodecParityTests: XCTestCase {
             let platform = Platform(family: family.name)
             for level: Int32 in [0, 2] {
                 let path = platform.codecFile(level: level, training: training(), id: 0x1234_abcd)
-                defer { try? FileManager.default.removeItem(atPath: path) }
+                defer { removeTestItem(atPath: path) }
                 guard let codec = family.map(path) else {
                     XCTFail("\(family.name) level \(level): map failed")
                     continue
@@ -129,7 +129,7 @@ final class ContextModelCodecParityTests: XCTestCase {
     func testMalformedCodecFilesAreRejected() {
         for family in families {
             let path = NSTemporaryDirectory() + "\(family.name)-bad-\(UUID().uuidString).codec"
-            defer { try? FileManager.default.removeItem(atPath: path) }
+            defer { removeTestItem(atPath: path) }
             FileManager.default.createFile(atPath: path, contents: Data([1, 2, 3, 4, 0, 0x10, 0, 0]))
             XCTAssertNil(family.map(path), family.name)
             XCTAssertNil(family.map("/nonexistent/\(family.name).codec"), family.name)
@@ -141,7 +141,7 @@ final class ContextModelCodecParityTests: XCTestCase {
             let platform = Platform(family: family.name)
             for level: Int32 in [0, 3] {
                 let path = platform.codecFile(level: level, training: training(), id: 7)
-                defer { try? FileManager.default.removeItem(atPath: path) }
+                defer { removeTestItem(atPath: path) }
                 guard let codec = family.map(path) else {
                     XCTFail("\(family.name) level \(level): map failed")
                     continue
@@ -176,9 +176,9 @@ final class ContextModelCodecParityTests: XCTestCase {
             for level: Int32 in [0, 2] {
                 for (name, data) in trainingSets {
                     let expectedPath = platform.codecFile(level: level, training: data, id: 0xfeed_0001, chunks: 2)
-                    defer { try? FileManager.default.removeItem(atPath: expectedPath) }
+                    defer { removeTestItem(atPath: expectedPath) }
                     let path = NSTemporaryDirectory() + "k-\(family.name)-\(UUID().uuidString).codec"
-                    defer { try? FileManager.default.removeItem(atPath: path) }
+                    defer { removeTestItem(atPath: path) }
                     let model = family.create(level)!
                     for chunk in trainingChunks(data, 2) {
                         chunk.withUnsafeBytes { family.update(model, $0.baseAddress!, $0.count) }
