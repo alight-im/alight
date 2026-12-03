@@ -1,7 +1,9 @@
 import GuestSuite
 import TarwinABI
 import TarwinCallKernel
+import TarwinChannelCalls
 import TarwinIPC
+import TarwinIPCChannels
 import TarwinIPCKernel
 import TarwinIPCObservers
 import TarwinKernelCalls
@@ -80,6 +82,9 @@ private final class CallWorld {
   var ports: UnsafeMutablePointer<KernelPortSpace>
   var observers: UnsafeMutablePointer<KernelObserverSpace>
   var timers: UnsafeMutablePointer<KernelTimerSpace>
+  /// The kernel's channels: the pairs `Channel.create` makes and the queues
+  /// `Channel.write`, `read` and `peek` work on.
+  var channels: UnsafeMutablePointer<KernelChannelSpace>
   /// Whether the process holds `tessera.power.wake`.
   var wakeEntitled = false
   /// How often the timer space asked a processor to program its timer.
@@ -102,6 +107,10 @@ private final class CallWorld {
   static let portCapacity = 4
   static let observed = 4
   static let timerObjects = 4
+  static let channelObjects = 4
+  /// Messages and bytes one direction of a channel holds.
+  static let channelMessages = 4
+  static let channelQueueBytes = 512
 
   func slab<T: ~Copyable>(_ type: T.Type, _ count: Int) -> UnsafeMutableBufferPointer<T> {
     let bytes = MemoryLayout<T>.stride * count
@@ -125,6 +134,8 @@ private final class CallWorld {
     ports = .allocate(capacity: 1)
     observers = .allocate(capacity: 1)
     timers = .allocate(capacity: 1)
+    channels = .allocate(capacity: 1)
+    storage.append(UnsafeMutableRawPointer(channels))
     storage.append(UnsafeMutableRawPointer(ports))
     storage.append(UnsafeMutableRawPointer(observers))
     storage.append(UnsafeMutableRawPointer(timers))
@@ -224,6 +235,22 @@ private final class CallWorld {
         timerSlots: slab(TimerSlot.self, timerCount))
     else { return nil }
     timers.initialize(to: timerSpace)
+    let pairs = CallWorld.channelObjects
+    let messages = CallWorld.channelMessages
+    let queueBytes = CallWorld.channelQueueBytes
+    let lengths = slab(ChannelSize.self, pairs * 2 * messages)
+    lengths.initialize(repeating: ChannelSize())
+    let queues = slab(UInt8.self, pairs * 2 * queueBytes)
+    guard
+      let channelSpace = KernelChannelSpace(
+        objects: UnsafePointer(space), koids: source,
+        channelSlots: slab(ChannelSlot.self, pairs), channelHeaders: slab(ObjectHeader.self, pairs * 2),
+        channelPairs: slab(ChannelPair.self, pairs), channelIndex: slab(Int.self, pairs * 2),
+        messages: messages, queueBytes: queueBytes, queueLengths: lengths,
+        queueStorage: UnsafeMutableRawBufferPointer(queues),
+        queueGrants: slab(ObjectGrant.self, pairs * 2 * messages * 64))
+    else { return nil }
+    channels.initialize(to: channelSpace)
     process = launch(in: tasks.pointee.rootJob, entitlements: 0)
     if process == nil { return nil }
   }
@@ -375,11 +402,13 @@ private struct CallGuestMachine: ThreadControlMachine, TaskUsageMachine, TimerCa
   func cpuTime(ofJob job: UnsafePointer<ObjectHeader>) -> UInt64 { world.charged(job.pointee.koid) }
   /// An object's last reference went: its owning space takes it back.
   func destroy(_ header: UnsafePointer<ObjectHeader>) {
+    if world.channels.pointee.destroy(header) { return }
     if world.ports.pointee.destroy(header) { return }
     _ = world.timers.pointee.destroy(header)
   }
   func lastHandleClosed(koid: UInt64, kind: UInt32) {
     if kind == TarwinKind.port { world.ports.pointee.lastHandleClosed(koid: koid) }
+    if kind == TarwinKind.channel { world.channels.pointee.lastHandleClosed(koid: koid) }
   }
   func invalidated(process: UInt64, name: UInt64) {
     world.ports.pointee.invalidated(process: process, name: name)
@@ -542,7 +571,79 @@ private struct GuestPortMemory: PortWaitUserOutput {
   }
 }
 
+/// A channel message's user memory (§16.1). A write's handle names and bytes
+/// are copied out of the user block before any lock is taken, so the kernel
+/// works on a capture the caller can no longer change; a read's buffers are
+/// the user block itself, which this untranslated image never faults on.
+private struct GuestChannelMemory: ChannelUserInput, ChannelUserOutput {
+  let userRange: Range<UInt64>
+  private func inside(_ span: Range<UInt64>) -> Bool {
+    span.isEmpty
+      || userBufferInRange(
+        span.lowerBound, UInt64(span.count), userRange.lowerBound, userRange.upperBound)
+  }
+  mutating func withCaptured(
+    names: Range<UInt64>, bytes: Range<UInt64>?,
+    _ body: (UnsafeBufferPointer<UInt64>, UnsafeRawBufferPointer?) -> CallResult
+  ) -> CallResult? {
+    guard inside(names), names.count % 8 == 0 else { return nil }
+    var handles = [UInt64](repeating: 0, count: names.count / 8)
+    for index in handles.indices {
+      handles[index] = UnsafeRawPointer(bitPattern: UInt(names.lowerBound) + UInt(index * 8))!
+        .loadUnaligned(as: UInt64.self)
+    }
+    var data: [UInt8]? = nil
+    if let bytes, inside(bytes) {
+      var copy = [UInt8](repeating: 0, count: bytes.count)
+      if !bytes.isEmpty {
+        copy.withUnsafeMutableBytes {
+          $0.copyMemory(
+            from: UnsafeRawBufferPointer(
+              start: UnsafeRawPointer(bitPattern: UInt(bytes.lowerBound)), count: bytes.count))
+        }
+      }
+      data = copy
+    }
+    return handles.withUnsafeBufferPointer { handles in
+      guard let data else { return body(handles, nil) }
+      return data.withUnsafeBytes { body(handles, $0) }
+    }
+  }
+  mutating func withWritable(
+    bytes: Range<UInt64>, names: Range<UInt64>,
+    _ body: (UnsafeMutableRawBufferPointer, UnsafeMutableBufferPointer<UInt64>) -> CallResult
+  ) -> CallResult? {
+    guard inside(bytes), inside(names), names.count % 8 == 0, !bytes.overlaps(names) else {
+      return nil
+    }
+    let data = UnsafeMutableRawBufferPointer(
+      start: bytes.isEmpty ? nil : UnsafeMutableRawPointer(bitPattern: UInt(bytes.lowerBound)),
+      count: bytes.count)
+    let handles = UnsafeMutableBufferPointer<UInt64>(
+      start: names.isEmpty
+        ? nil
+        : UnsafeMutableRawPointer(bitPattern: UInt(names.lowerBound))?.assumingMemoryBound(
+          to: UInt64.self),
+      count: names.count / 8)
+    return body(data, handles)
+  }
+}
+
 private typealias CallContext = KernelCallContext<CallGuestMachine>
+/// The channel calls' context. The image has no memory manager under its
+/// user block, so no payload goes the copy-on-write way of §16.1: every
+/// message is copied into its queue.
+private typealias ChannelContext = KernelChannelContext<CallGuestMachine, ChannelWriteNoPageTransfers>
+private typealias ChannelProviders = Pair<
+  ChannelCreateCalls<ChannelContext>,
+  Pair<
+    ChannelWriteCalls<
+      ChannelContext, GuestChannelMemory, KernelRetirement<CallGuestMachine>,
+      ChannelWriteNoPageTransfers
+    >,
+    ChannelReceiveCalls<ChannelContext, GuestChannelMemory>
+  >
+>
 private typealias PortContext = KernelPortContext<CallGuestMachine>
 private typealias TimerContext = KernelTimerContext<CallGuestMachine>
 private typealias ObserverContext = KernelObserverContext<CallGuestMachine>
@@ -559,7 +660,7 @@ private typealias Pair<A: CallProvider, B: CallProvider> = CallProviderRouter<A,
 
 /// The providers over the object space, and the ones over the task space.
 private typealias ObjectProviders = Pair<
-  HandleCalls<CallContext>,
+  HandleCalls<ChannelContext>,
   Pair<
     EventCalls<CallContext>,
     Pair<
@@ -591,7 +692,10 @@ private typealias ThreadProviders = Pair<
 /// The composition: each provider owns its call numbers, and the adapter
 /// around them copies an argument block that did not fit in registers.
 private typealias Composition = UserCopyProvider<
-  Pair<ObjectProviders, Pair<ProcessProviders, Pair<ThreadProviders, IPCProviders>>>, GuestUserCopy
+  Pair<
+    ObjectProviders,
+    Pair<ProcessProviders, Pair<ThreadProviders, Pair<IPCProviders, ChannelProviders>>>
+  >, GuestUserCopy
 >
 
 private let libraryCode: Range<UInt64> = 0x1000..<0x2000
@@ -618,6 +722,11 @@ private struct Calls {
       calls: callContext(slot), timers: UnsafePointer(world.timers),
       ports: UnsafePointer(world.ports))
   }
+  func channelContext(_ slot: Int) -> ChannelContext {
+    KernelChannelContext(
+      calls: callContext(slot), channels: UnsafePointer(world.channels),
+      transfers: ChannelWriteNoPageTransfers())
+  }
   func observerContext(_ slot: Int) -> ObserverContext {
     ObserverContext(
       calls: callContext(slot), observers: UnsafePointer(world.observers),
@@ -629,8 +738,15 @@ private struct Calls {
     let ports = PortContext(calls: callContext(slot), ports: UnsafePointer(world.ports))
     let observers = observerContext(slot)
     let timers = timerContext(slot)
+    // A channel end released on a path that is not a channel or handle call
+    // (a process ending) is closed here, so its peer sees PEER_CLOSED.
+    var channels = channelContext(slot)
     var turns = 0
-    while turns < 64, ports.settle() + observers.settle() + timers.settle() != 0 { turns &+= 1 }
+    while turns < 64,
+      ports.settle() + observers.settle() + timers.settle() + channels.settle() != 0
+    {
+      turns &+= 1
+    }
   }
   /// The processor's timer interrupt: what is due in its shard fires.
   func timerInterrupt() {
@@ -644,8 +760,19 @@ private struct Calls {
       space: UnsafePointer(world.space), process: process, machine: machine)
     let tasks = KernelTaskContext(
       tasks: world.tasks, process: process, thread: running(slot), machine: machine)
+    // The handle calls run over the channel context: a close that releases a
+    // channel end is carried out before the call returns.
+    var channelCalls = channelContext(slot)
+    let channelMemory = GuestChannelMemory(userRange: machine.userRange)
+    let channels: ChannelProviders = Pair(
+      first: ChannelCreateCalls(context: channelCalls),
+      second: Pair(
+        first: ChannelWriteCalls(
+          space: channelCalls, memory: channelMemory, lifecycle: channelCalls.retirement(),
+          transfers: ChannelWriteNoPageTransfers()),
+        second: ChannelReceiveCalls(space: channelCalls, memory: channelMemory)))
     let objects: ObjectProviders = Pair(
-      first: HandleCalls(context: context),
+      first: HandleCalls(context: channelCalls),
       second: Pair(
         first: EventCalls(context: context),
         second: Pair(
@@ -680,7 +807,10 @@ private struct Calls {
           second: WaitAsyncCalls(context: observerContext(slot)))))
     return UserCopyProvider(
       domain: Pair(
-        first: objects, second: Pair(first: processes, second: Pair(first: threads, second: ipc))),
+        first: objects,
+        second: Pair(
+          first: processes,
+          second: Pair(first: threads, second: Pair(first: ipc, second: channels)))),
       primitive: machine.copy, userRange: machine.userRange)
   }
 
@@ -824,15 +954,24 @@ private struct Calls {
     return names
   }
   /// Let the read epoch turn, so what the closed handles released is free.
+  /// The object space and the port, timer and channel spaces take their
+  /// grace periods from one epoch, one at a time, and releasing one object
+  /// can release others (a channel end that goes takes the handles still
+  /// queued for it along): each is driven in turn until none of them has
+  /// anything left waiting on the epoch.
   func settle() {
     var turns = 0
-    while world.space.pointee.reclaimer.outstandingCount != 0, turns < 64 {
+    repeat {
       world.space.pointee.reclaim(limit: CallWorld.events)
+      settleIPC()
+      _ = world.ports.pointee.reclaim()
+      _ = world.timers.pointee.reclaim()
+      _ = world.channels.pointee.reclaim()
       turns &+= 1
-    }
-    settleIPC()
-    _ = world.ports.pointee.reclaim()
-    _ = world.timers.pointee.reclaim()
+    } while turns < 64
+      && (world.space.pointee.reclaimer.outstandingCount != 0
+        || world.ports.pointee.retiredCount != 0 || world.timers.pointee.retiredCount != 0
+        || world.channels.pointee.retiredCount != 0)
   }
   func close(_ names: [UInt64]) -> Bool {
     var closed = true
@@ -1920,7 +2059,7 @@ private func ipcCallExecuted(_ k: Calls, _ number: UInt64) -> Bool? {
     return completions(k, name) == 0
       && k.close([clock, name])
   default:
-    return nil
+    return channelCallExecuted(k, number)
   }
 }
 
@@ -2044,6 +2183,297 @@ private func ipcCallRejected(_ k: Calls, _ number: UInt64) -> Bool? {
       && k.ok(blind) && k.refused(k.call(TarwinCall.timerCancel, blind.first), 4)
       && k.close([blind.first, event, clock])
   default:
+    return channelCallRejected(k, number)
+  }
+}
+
+// MARK: Channels
+
+// Where a scenario keeps a message in the user block: what it writes, the
+// handle names it sends, what it reads and the names it is given.
+private let messageOut: UInt64 = 4608
+private let namesOut: UInt64 = 4864
+private let messageIn: UInt64 = 5120
+private let namesIn: UInt64 = 5632
+private let readable = TarwinSignal.readable
+private let writable = TarwinSignal.writable
+private let peerClosed = TarwinSignal.peerClosed
+
+extension Calls {
+  func byte(_ offset: UInt64) -> UInt8 {
+    UnsafeRawPointer(bitPattern: UInt(user + offset))!.load(as: UInt8.self)
+  }
+  func setByte(_ offset: UInt64, _ value: UInt8) {
+    UnsafeMutableRawPointer(bitPattern: UInt(user + offset))!.storeBytes(of: value, as: UInt8.self)
+  }
+
+  /// Channel.create: the names of the two ends.
+  func channel() -> (a: UInt64, b: UInt64)? {
+    let made = call(TarwinCall.channelCreate)
+    guard ok(made), made.first != 0, made.second != 0, made.first != made.second else {
+      return nil
+    }
+    return (made.first, made.second)
+  }
+
+  /// Channel.write of `count` bytes that start at `seed` and count upward,
+  /// with `handles`.
+  func write(
+    _ end: UInt64, seed: UInt8, count: UInt64, handles: [UInt64] = [], thread: Int = 0
+  ) -> CallResult {
+    for index in 0..<count {
+      setByte(messageOut + index, seed &+ UInt8(truncatingIfNeeded: index))
+    }
+    for (index, name) in handles.enumerated() { setWord(namesOut + UInt64(index) * 8, name) }
+    return call(
+      TarwinCall.channelWrite, end, user + messageOut, count, user + namesOut,
+      UInt64(handles.count), thread: thread)
+  }
+
+  /// Channel.read into a buffer that was filled with a marker first.
+  func read(_ end: UInt64, capacity: UInt64 = 256, names: UInt64 = 4) -> CallResult {
+    for index in 0..<512 as Range<UInt64> { setByte(messageIn + index, 0xee) }
+    for index in 0..<8 as Range<UInt64> { setWord(namesIn + index * 8, 0) }
+    return call(TarwinCall.channelRead, end, user + messageIn, capacity, user + namesIn, names)
+  }
+
+  /// The last read delivered exactly the `count` bytes written from `seed`
+  /// and `handles` names, and wrote nothing after them.
+  func delivered(_ result: CallResult, seed: UInt8, count: UInt64, handles: UInt64 = 0) -> Bool {
+    guard ok(result), result.first == count, result.second == handles else { return false }
+    for index in 0..<count
+    where byte(messageIn + index) != seed &+ UInt8(truncatingIfNeeded: index) {
+      return false
+    }
+    for index in count..<512 where byte(messageIn + index) != 0xee { return false }
+    for index in handles..<8 where word(namesIn + index * 8) != 0 { return false }
+    return true
+  }
+
+  /// Nothing was written by the last read.
+  var untouched: Bool {
+    for index in 0..<512 as Range<UInt64> where byte(messageIn + index) != 0xee { return false }
+    for index in 0..<8 as Range<UInt64> where word(namesIn + index * 8) != 0 { return false }
+    return true
+  }
+
+  /// The size of the message at the head of `end`'s queue, as Channel.peek
+  /// reports it; nil when peek was refused.
+  func head(_ end: UInt64) -> (bytes: UInt64, handles: UInt64)? {
+    let peeked = call(TarwinCall.channelPeek, end)
+    return ok(peeked) ? (peeked.first, peeked.second) : nil
+  }
+
+  /// `end` has no message and its peer is open.
+  func empty(_ end: UInt64) -> Bool { refused(call(TarwinCall.channelPeek, end), 24) }
+}
+
+private func channelCallExecuted(_ k: Calls, _ number: UInt64) -> Bool? {
+  switch number {
+  case TarwinCall.channelCreate:
+    // Two ends of one new channel, each with the rights the kernel gives a
+    // new end; what one end writes the other reads, in both directions.
+    let before = k.world.channels.pointee.channelCount
+    guard let ends = k.channel(), let a = k.info(ends.a), let b = k.info(ends.b) else {
+      return false
+    }
+    let made = a.kind == UInt64(TarwinKind.channel) && b.kind == UInt64(TarwinKind.channel)
+      && a.koid != 0 && b.koid != 0 && a.koid != b.koid
+      && a.rights == KernelChannelSpace.initialRights && b.rights == a.rights
+      && k.world.channels.pointee.channelCount == before + 1 && k.empty(ends.a) && k.empty(ends.b)
+    let carried = k.ok(k.write(ends.a, seed: 1, count: 5))
+      && k.delivered(k.read(ends.b), seed: 1, count: 5)
+      && k.ok(k.write(ends.b, seed: 9, count: 3))
+      && k.delivered(k.read(ends.a), seed: 9, count: 3)
+    guard k.close([ends.a, ends.b]) else { return false }
+    k.settle()
+    return made && carried && k.world.channels.pointee.channelCount == before
+  case TarwinCall.channelWrite:
+    guard let ends = k.channel(), let event = k.event(user0), let sent = k.info(event) else {
+      return false
+    }
+    // A thread asleep on the other end is woken by the write, which carries
+    // a handle away with it: the sender's name is gone, the receiver gets a
+    // name of its own for the same object.
+    var written = false
+    let parks = k.world.parks
+    let before = k.handles
+    k.world.whileParked = {
+      written = k.ok(k.write(ends.a, seed: 40, count: 24, handles: [event], thread: 1))
+    }
+    let woken = k.call(TarwinCall.objectWait, ends.b, UInt64(readable), .max)
+    k.world.whileParked = nil
+    guard k.ok(woken), written, UInt32(truncatingIfNeeded: woken.first) & readable != 0,
+      k.world.parks == parks + 1, !k.world.stuck, k.info(event) == nil, k.handles == before - 1,
+      let head = k.head(ends.b), head.bytes == 24, head.handles == 1
+    else { return false }
+    let first = k.read(ends.b)
+    let moved = k.word(namesIn)
+    guard k.delivered(first, seed: 40, count: 24, handles: 1), moved != 0,
+      let arrived = k.info(moved), arrived.koid == sent.koid, arrived.rights == sent.rights,
+      k.signals(moved, user0) == user0, k.handles == before, k.close([moved])
+    else { return false }
+    // A queue takes as many messages as it holds and no more; the refused
+    // write is admitted once a message was read, and the messages come out
+    // in the order and with the boundaries they went in with.
+    var queued: UInt64 = 0
+    while queued < 64, k.ok(k.write(ends.a, seed: UInt8(queued), count: queued + 1)) {
+      queued += 1
+    }
+    guard queued == UInt64(k.world.channels.pointee.messages),
+      k.refused(k.write(ends.a, seed: 0, count: 1), 24),
+      k.signals(ends.a, writable) == 0,
+      k.delivered(k.read(ends.b), seed: 0, count: 1),
+      k.signals(ends.a, writable) == writable,
+      k.ok(k.write(ends.a, seed: UInt8(queued), count: queued + 1))
+    else { return false }
+    for index in 1...queued where !k.delivered(k.read(ends.b), seed: UInt8(index), count: index + 1)
+    {
+      return false
+    }
+    return k.empty(ends.b) && k.signals(ends.b, readable) == 0 && k.close([ends.a, ends.b])
+  case TarwinCall.channelRead:
+    guard let ends = k.channel(), let event = k.event() else { return false }
+    let before = k.handles
+    guard k.ok(k.write(ends.a, seed: 7, count: 100, handles: [event])),
+      k.ok(k.write(ends.a, seed: 70, count: 9))
+    else { return false }
+    // A buffer too small for the bytes, or with too little room for the
+    // names, takes nothing: the call says how much the message needs and
+    // the message, with its handle, is still at the head.
+    let short = k.read(ends.b, capacity: 99)
+    guard k.refused(short, 7), short.detail == 100, k.untouched,
+      k.refused(k.read(ends.b, capacity: 256, names: 0), 7), k.untouched,
+      k.handles == before - 1, let head = k.head(ends.b), head.bytes == 100, head.handles == 1
+    else { return false }
+    let whole = k.read(ends.b, capacity: 100, names: 1)
+    let moved = k.word(namesIn)
+    guard k.delivered(whole, seed: 7, count: 100, handles: 1), moved != 0,
+      k.info(moved)?.kind == UInt64(TarwinKind.event), k.handles == before,
+      k.delivered(k.read(ends.b), seed: 70, count: 9)
+    else { return false }
+    // An empty queue makes the reader wait rather than giving it anything.
+    guard k.refused(k.read(ends.b), 24), k.untouched, k.signals(ends.b, readable) == 0 else {
+      return false
+    }
+    // What was written before the writer's end closed is still read; after
+    // it the reader is told the peer is gone.
+    guard k.ok(k.write(ends.a, seed: 3, count: 12)), k.close([ends.a]),
+      k.signals(ends.b, peerClosed) == peerClosed,
+      k.delivered(k.read(ends.b), seed: 3, count: 12)
+    else { return false }
+    return k.refused(k.read(ends.b), 27) && k.untouched && k.close([ends.b, moved])
+  case TarwinCall.channelPeek:
+    // The size of the next message, as often as asked, and the message
+    // stays.
+    guard let ends = k.channel(), let event = k.event(), k.empty(ends.b),
+      k.ok(k.write(ends.a, seed: 5, count: 7, handles: [event])),
+      k.ok(k.write(ends.a, seed: 50, count: 33)),
+      let first = k.head(ends.b), let again = k.head(ends.b)
+    else { return false }
+    let whole = k.read(ends.b)
+    let moved = k.word(namesIn)
+    return first.bytes == 7 && first.handles == 1 && again.bytes == 7 && again.handles == 1
+      && k.delivered(whole, seed: 5, count: 7, handles: 1)
+      && k.head(ends.b)?.bytes == 33 && k.head(ends.b)?.handles == 0
+      && k.delivered(k.read(ends.b), seed: 50, count: 33) && k.empty(ends.b)
+      && k.close([moved, ends.a, ends.b])
+  default:
+    return nil
+  }
+}
+
+private func channelCallRejected(_ k: Calls, _ number: UInt64) -> Bool? {
+  let noName: UInt64 = 0x7fff_fff0
+  let outside = k.userEnd
+  switch number {
+  case TarwinCall.channelCreate:
+    // A call without arguments must refuse the handles it has no room for,
+    // both of them: with room for one end only, no end is installed and no
+    // channel is left behind.
+    let names = k.exhaustHandles()
+    guard names.count > 1 else { return false }
+    let channels = k.world.channels.pointee.channelCount
+    let full = k.handles
+    let none = k.refused(k.call(TarwinCall.channelCreate), 33) && k.handles == full
+    guard k.close([names[names.count - 1]]) else { return false }
+    let one = k.refused(k.call(TarwinCall.channelCreate), 33) && k.handles == full - 1
+    guard k.close(Array(names.dropLast())) else { return false }
+    k.settle()
+    return none && one && k.world.channels.pointee.channelCount == channels
+  case TarwinCall.channelWrite:
+    guard let ends = k.channel(), let event = k.event(), let kept = k.narrowed(event) else {
+      return false
+    }
+    let readOnly = k.call(
+      TarwinCall.handleDuplicate, ends.a, TarwinRights.read | TarwinRights.wait)
+    let before = k.handles
+    let bytes = k.user + messageOut
+    let names = k.user + namesOut
+    let write = TarwinCall.channelWrite
+    k.setWord(namesOut, event)
+    k.setWord(namesOut + 8, event)
+    let unnamed = k.refused(k.call(write, noName, bytes, 8, names, 0), 2)
+      && k.refused(k.call(write, event, bytes, 8, names, 0), 3)
+      && k.ok(readOnly) && k.refused(k.call(write, readOnly.first, bytes, 8, names, 0), 4)
+    let sized = k.refused(k.call(write, ends.a, bytes, 65537, names, 0), 6)
+      && k.refused(k.call(write, ends.a, bytes, 8, names, 65), 6)
+    let placed = k.refused(k.call(write, ends.a, outside, 8, names, 0), 1)
+      && k.refused(k.call(write, ends.a, outside - 4, 8, names, 0), 1)
+      && k.refused(k.call(write, ends.a, 0, 8, names, 0), 1)
+      && k.refused(k.call(write, ends.a, bytes, 8, names + 4, 1), 1)
+      && k.refused(k.call(write, ends.a, bytes, 8, outside, 1), 1)
+      && k.refused(k.call(write, ends.a, bytes, 8, 0, 1), 1)
+    // A handle list that names nothing, names a handle that may not be
+    // transferred or names one handle twice moves no handle.
+    let twice = k.call(write, ends.a, bytes, 8, names, 2)
+    k.setWord(namesOut, noName)
+    let missing = k.refused(k.call(write, ends.a, bytes, 8, names, 1), 2)
+    k.setWord(namesOut, kept)
+    let fixed = k.refused(k.call(write, ends.a, bytes, 8, names, 1), 4)
+    return unnamed && sized && placed && twice.status != 0 && twice.status != .max && missing
+      && fixed && k.empty(ends.b) && k.signals(ends.b, readable) == 0 && k.handles == before
+      && k.info(event) != nil && k.info(kept) != nil
+      && k.close([readOnly.first, kept, event, ends.a, ends.b])
+  case TarwinCall.channelRead:
+    guard let ends = k.channel(), let event = k.event(),
+      k.ok(k.write(ends.a, seed: 11, count: 16))
+    else { return false }
+    let writeOnly = k.call(
+      TarwinCall.handleDuplicate, ends.b, TarwinRights.write | TarwinRights.wait)
+    let bytes = k.user + messageIn
+    let names = k.user + namesIn
+    let read = TarwinCall.channelRead
+    // Fill the buffers with the marker `untouched` looks for; the event is
+    // no channel, so this reads nothing.
+    _ = k.read(event, capacity: 0, names: 0)
+    let unnamed = k.refused(k.call(read, noName, bytes, 256, names, 4), 2)
+      && k.refused(k.call(read, event, bytes, 256, names, 4), 3)
+      && k.ok(writeOnly) && k.refused(k.call(read, writeOnly.first, bytes, 256, names, 4), 4)
+    let placed = k.refused(k.call(read, ends.b, outside, 256, names, 4), 1)
+      && k.refused(k.call(read, ends.b, outside - 8, 256, names, 4), 1)
+      && k.refused(k.call(read, ends.b, 0, 256, names, 4), 1)
+      && k.refused(k.call(read, ends.b, bytes, 256, names + 4, 4), 1)
+      && k.refused(k.call(read, ends.b, bytes, 256, outside, 4), 1)
+      && k.refused(k.call(read, ends.b, bytes, 256, 0, 4), 1)
+      // The names would be written over the bytes.
+      && k.refused(k.call(read, ends.b, bytes, 256, bytes + 64, 4), 1)
+    // Every refusal left the buffers and the message as they were.
+    return unnamed && placed && k.untouched && k.head(ends.b)?.bytes == 16
+      && k.delivered(k.read(ends.b), seed: 11, count: 16)
+      && k.close([writeOnly.first, event, ends.a, ends.b])
+  case TarwinCall.channelPeek:
+    guard let ends = k.channel(), let event = k.event(),
+      k.ok(k.write(ends.a, seed: 21, count: 6))
+    else { return false }
+    let writeOnly = k.call(
+      TarwinCall.handleDuplicate, ends.b, TarwinRights.write | TarwinRights.wait)
+    let peek = TarwinCall.channelPeek
+    return k.refused(k.call(peek, noName), 2) && k.refused(k.call(peek, event), 3)
+      && k.ok(writeOnly) && k.refused(k.call(peek, writeOnly.first), 4)
+      && k.delivered(k.read(ends.b), seed: 21, count: 6)
+      && k.close([writeOnly.first, event, ends.a, ends.b])
+  default:
     return nil
   }
 }
@@ -2141,8 +2571,9 @@ private func systemCalls(_ context: inout CaseContext, valid: Bool) {
     "the handle table and the event pool are empty after the calls")
   context.expect(
     world.ports.pointee.portCount == 0 && world.timers.pointee.timerCount == 0
-      && world.observers.pointee.observedCount == 0,
-    "no port, timer or signal observer outlives the calls")
+      && world.observers.pointee.observedCount == 0 && world.channels.pointee.channelCount == 0
+      && world.channels.pointee.pendingCount == 0,
+    "no port, timer, signal observer or channel outlives the calls")
   world.release()
   if !healthy { context.markFailed() }
 }

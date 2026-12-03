@@ -470,12 +470,33 @@ no image or address space to be built (`Thread.create` to `Thread.yield`,
 `kill`, `freeze` and `thaw`), and the port, signal-observer and timer calls
 of `tarwin-ipc/kernel` over its port, observer and timer spaces
 (`Port.create`, `post`, `wait` and `cancel`, `Object.waitAsync`,
-`Timer.create`, `set`, `setPeriodic` and `cancel`). The case's machine is the
-kernel side those spaces need: it routes destruction, the last handle
-closing, closed names and signal changes to them, settles them after every
-call, and its timer interrupt fires the shard at the case's clock. The image
-has no Memory objects, so a ring request finds no object to pin and
-`Port.enter` stays uncomposed. The calls are named by the kernel's generated table
+`Timer.create`, `set`, `setPeriodic` and `cancel`), and the channel calls
+(`Channel.create`, `write`, `read` and `peek`) over its channel space
+(`KernelChannelContext`), with the handle calls over the same context so a
+close that releases a channel end is carried out before the call returns.
+The case's machine is the kernel side those spaces need: it routes
+destruction, the last handle closing, closed names and signal changes to
+them, settles them after every call, and its timer interrupt fires the shard
+at the case's clock. The spaces take their grace periods from the object
+space's one read epoch, so the case drives all of them in turn until none has
+anything left waiting on it. The image has no Memory objects, so a ring
+request finds no object to pin and `Port.enter` stays uncomposed, and a
+channel message is always copied into its queue, never moved by pages. The
+synchronous calls (`Channel.call`, `Service.receive`, `Service.reply`) need
+the service context's direct switch between threads and stay uncomposed.
+
+The channel scenarios check what §16.1 says through the calls alone: a write
+wakes a thread asleep on the other end and moves its handles (the sender's
+name is gone, the receiver's names the same object with the same rights),
+messages keep their order and boundaries, a full queue refuses a write until
+a message was read, a buffer too small for a message takes nothing and is
+told the size, an empty queue makes the reader wait, and what was written
+before the writer closed is read before the reader is told the peer is gone.
+Refused calls (unknown name, wrong type, missing Read or Write right, a
+message or handle list above the limit, an address that is null, unaligned,
+outside the user range or overlapping, a handle that may not be transferred
+or is named twice) leave the queue, the buffers and every handle as they
+were. The calls are named by the kernel's generated table
 (`CallNumbers.swift`, turned into the image's table by `build.sh`), so the
 image has no list of its own.
 
@@ -509,7 +530,8 @@ a sleep with a deadline ends when the case's clock reaches it through the
 wait table's expiry. After the rows the case checks the rules every call
 shares: a number outside the table is NotSupported, a call from outside the
 system library terminates the caller before anything runs, and the handle
-table and event pool are empty again.
+table, the event pool and the port, timer, observer and channel spaces are
+empty again.
 
 A scenario of a thread, process or job call runs in a kernel of its own
 (`scene` in `Syscalls.swift`), because what it ends (a thread, a process, a
