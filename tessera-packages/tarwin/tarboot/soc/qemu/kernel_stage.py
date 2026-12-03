@@ -58,12 +58,12 @@ def main(record, span, page, path):
 
 
 def find(monitor, record, span, page):
-    # One section per processor: "CPU#<n>", then aarch64's "PC=<hex>" or
-    # rv64's " pc       <hex>". The boot processor is whichever one the
-    # firmware chose; the others sit outside the kernel.
+    # One section per processor: "CPU#<n>", then aarch64's "PC=<hex>",
+    # x64's "RIP=<hex>" or rv64's " pc       <hex>". The boot processor is
+    # whichever one the firmware chose; the others sit outside the kernel.
     registers = monitor.command("info registers -a")
     counters = re.findall(
-        r"CPU#(\d+)(?:(?!CPU#).)*?(?:\bPC=|^\s*pc\s+)([0-9a-fA-F]+)", registers,
+        r"CPU#(\d+)(?:(?!CPU#).)*?(?:\b(?:PC|RIP)=|^\s*pc\s+)([0-9a-fA-F]+)", registers,
         re.MULTILINE | re.DOTALL)
     if not counters:
         sys.exit("kernel_stage.py: the monitor reports no program counter")
