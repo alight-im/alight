@@ -4188,16 +4188,19 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   aperture. The specification names no call for it: open question 17.
   §19.3 had forbidden the sharing that this rule requires; corrected
   (TW-036).
-- Gap, §22.1 rule 2 and §22.3 with TW-037 ("DeviceKit passes it without
-  `Manage` or `Inspect` ..., and the kernel requires neither"):
-  `GpuFootprint.charge` (`tarwin-gpu/Sources/TarwinGPU/Memory.swift:195`)
+- §22.1 rule 2 and §22.3 with TW-037 ("DeviceKit passes it without
+  `Manage` or `Inspect` ..., and the kernel requires neither"): closed by
+  GP-050. `GpuFootprint.charge` (`tarwin-gpu/Sources/TarwinGPU/Memory.swift`)
   and `DoorbellMappings.grant`
-  (`tarwin-device/Sources/TarwinDevice/DoorbellMappings.swift:91`) both
-  resolve the client's `Process` handle with `need: TarwinRights.manage`.
-  LibTessera's `Manage` on a process allows killing and suspending it, so
-  a GPU driver able to make either call could end its clients, which
-  DeviceKit.md section 18 excludes ("no access to other processes",
-  "never escalate"). The text was silent on the right until TW-037.
+  (`tarwin-device/Sources/TarwinDevice/DoorbellMappings.swift`) had both
+  resolved the client's `Process` handle with `need: TarwinRights.manage`;
+  they now ask no right and check that the handle is live and names the
+  process. Verified by
+  `tarwin-gpu/tests/TarwinGPUTests/Memory.swift`
+  (`testOnlyLiveHandleForLedgerOwnerCanChargeAndNeedsNoRight`),
+  `tarwin-device/tests/TarwinDeviceTests/DoorbellMappings.swift` and
+  `DoorbellCall.swift`, with handles that carry no rights; the guest case
+  `gpu.doorbell-revocation` grants with such a handle too.
 - §22.2 ("a 64-bit value in memory visible to CPUs and devices"):
   `FenceObject` and `KernelFences.create` take the word's address from
   their caller and store the initial value before a handle exists; making
@@ -4207,7 +4210,15 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   fewer rights reaches the same timeline
   (`tests/TarwinGPUTests/FenceObject.swift:30`), and the fence handles of
   `tests/TarwinGPUTests/FenceCalls.swift` carry `Transfer`. The trace
-  event of §28.2 for a fence signal is not emitted (see §28).
+  event of §28.2 for a fence signal leaves the pool through
+  `FenceMachine.signaled(fence:value:)` and, in the native kernel,
+  `FenceCallMachine.fenceSignaled(fence:value:)` (GP-051): once per
+  `Fence.signal` that advanced the timeline, with the fence's KOID and the
+  value. Verified by `tests/TarwinGPUTests/FenceCalls.swift`,
+  `gpu-kernel/Tests/TarwinGPUKernelTests/FenceSpaceTests.swift` and the
+  guest case `gpu.fences`. Gap: no kernel image implements
+  `FenceCallMachine`, so nothing yet passes the event to
+  `KernelObserver.fenceSignal` (see §28).
 - §22.4 ("presentation deadlines ... are passed to the driver as
   work-interval deadlines"): `PresentationQueue` (`Presentation.swift`)
   owns a `TarwinSched.WorkInterval` and sets each frame's deadline on it;
@@ -7157,9 +7168,9 @@ is the later reading.
    over part of an aperture, maps one into a client, or charges an
    allocation. The kernel side exists as operations with no number
    (`KernelFences.create`, `DeviceMemoryTable.register` and `mapCpu`,
-   `GpuFootprint.charge`). Also open after TW-037: which right, if any,
-   the kernel asks of the client's `Process` handle in place of `Manage`;
-   the specification now excludes `Manage` and `Inspect` and names none.
+   `GpuFootprint.charge`). After TW-037 the specification excludes
+   `Manage` and `Inspect` on the client's `Process` handle and names no
+   other right; the kernel asks none (GP-050).
    Not changed here for the reason of question 14: call numbers are
    generated from one table shared with LibTessera and the conformance
    definitions.

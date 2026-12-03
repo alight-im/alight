@@ -170,9 +170,10 @@ private struct DmaObjects {
 
 private func memoryCharging(_ context: inout CaseContext) {
   withAccounting(&context) { context, client, driver, tree, child, sibling, siblingHeader in
-    guard let name = installed(driver.install(client.header, rights: 0x200)),
-      let wrong = installed(driver.install(siblingHeader, rights: 0x200)),
-      let inspect = installed(driver.install(client.header, rights: 0x100)),
+    // The client's handle carries neither Manage nor Inspect (TW-037); the
+    // sibling's carries both and still names the wrong process.
+    guard let name = installed(driver.install(client.header, rights: 0)),
+      let wrong = installed(driver.install(siblingHeader, rights: 0x300)),
       var system = GpuAllocation(id: 7, bytes: 4096, backing: .system),
       var local = GpuAllocation(id: 8, bytes: 8192, backing: .deviceLocal),
       var extra = GpuAllocation(id: 9, bytes: 1, backing: .deviceLocal)
@@ -183,22 +184,18 @@ private func memoryCharging(_ context: inout CaseContext) {
     context.expect(tree.resizeFootprint(client.member, to: 2048), "the client holds private memory")
     context.expect(tree.resizeFootprint(sibling, to: 8192), "a sibling holds private memory")
 
-    // Only the driver's live Manage handle to the process that owns the
-    // ledger charges it.
+    // Only a live handle to the process that owns the ledger charges it,
+    // whatever rights a handle to another process carries.
     context.expect(
       !gpu.charge(
         &system, client: client, name: wrong, driver: driver.reader, nonGpu: 2048, tree: tree,
         retire: retire), "a handle to another process does not charge the client")
-    context.expect(
-      !gpu.charge(
-        &system, client: client, name: inspect, driver: driver.reader, nonGpu: 2048, tree: tree,
-        retire: retire), "a handle without Manage does not charge the client")
     context.expect(tree.usage(child)?.footprint == 2048, "a refused charge changes no footprint")
 
     context.expect(
       gpu.charge(
         &system, client: client, name: name, driver: driver.reader, nonGpu: 2048, tree: tree,
-        retire: retire), "system GPU memory is charged to the client")
+        retire: retire), "a handle with no rights charges system GPU memory to the client")
     context.expect(
       !gpu.charge(
         &system, client: client, name: name, driver: driver.reader, nonGpu: 2048, tree: tree,
@@ -253,7 +250,6 @@ private func memoryCharging(_ context: inout CaseContext) {
       tree.usage(tree.root)?.footprint == 3072 && gpu.used == 0,
       "every GPU charge is gone from every ancestor")
     context.expect(driver.close(wrong, retire: retire), "the driver closes the sibling's handle")
-    context.expect(driver.close(inspect, retire: retire), "the driver closes the inspect handle")
     context.expect(!retired, "no process object was retired under a live process")
   }
 }
@@ -913,6 +909,10 @@ private let fenceCallBlocked = UnsafeMutableBufferPointer<KernelAtomicUInt32>.al
   capacity: 64)
 private let fenceCallBoost = KernelAtomicUInt32(0)
 private let fenceCallDestroyed = KernelAtomicUInt32(0)
+// The fence-signal trace events (section 28.2) the pool reported: how many,
+// and the value of the last one.
+private let fenceCallSignals = KernelAtomicUInt32(0)
+private let fenceCallSignalValue = KernelAtomicUInt32(0)
 
 private struct GuestFenceMachine: FenceMachine {
   let fences: KernelFences
@@ -923,6 +923,10 @@ private struct GuestFenceMachine: FenceMachine {
   func blocked(thread slot: Int) { fenceCallBlocked[slot].storeRelease(1) }
   func ready(thread slot: Int) { fenceCallBlocked[slot].storeRelease(0) }
   func donate(fence koid: UInt64, priority: UInt32) { fenceCallBoost.storeRelease(priority) }
+  func signaled(fence koid: UInt64, value: UInt64) {
+    fenceCallSignalValue.storeRelease(UInt32(truncatingIfNeeded: value))
+    _ = fenceCallSignals.wrappingAddRelease(1)
+  }
   func park(thread slot: Int) {
     while fenceCallBlocked[slot].loadAcquire() != 0 { guestRelax() }
   }
@@ -966,6 +970,8 @@ private func fenceCallsAcrossProcessors(_ context: inout CaseContext) {
   }
   fenceCallBoost.storeRelease(0)
   fenceCallDestroyed.storeRelease(0)
+  fenceCallSignals.storeRelease(0)
+  fenceCallSignalValue.storeRelease(0)
   defer {
     driverCells.deinitialize()
     driverCells.deallocate()
@@ -1028,6 +1034,8 @@ private func fenceCallsAcrossProcessors(_ context: inout CaseContext) {
       && word.pointee.load(ordering: .acquiring) == 0,
     "a client holding only Wait cannot signal the driver's fence")
   context.expect(
+    fenceCallSignals.loadAcquire() == 0, "a refused Fence.signal is no fence-signal trace event")
+  context.expect(
     call(TarwinCall.fenceWait, waitName, 0, clientView, actor: 0) == 0,
     "a wait for a value already reached returns without sleeping")
 
@@ -1035,6 +1043,10 @@ private func fenceCallsAcrossProcessors(_ context: inout CaseContext) {
   var round = 0
   var base: UInt64 = 0
   var signalled = true
+  // Successful Fence.signal calls, all made by this processor, and whether
+  // each was reported once with its value.
+  var sent: UInt32 = 0
+  var traced = true
   var ordered = true
   var donated = true
   var cancelled = true
@@ -1086,6 +1098,14 @@ private func fenceCallsAcrossProcessors(_ context: inout CaseContext) {
         let early = call(TarwinCall.fenceSignal, signalName, value &- 1, driverView, actor: 0)
         let stillAsleep = fences.sleeping(thread: w)
         let reply = call(TarwinCall.fenceSignal, signalName, value, driverView, actor: 0)
+        if early == 0 { sent &+= 1 }
+        if reply == 0 {
+          sent &+= 1
+          if fenceCallSignalValue.loadAcquire() != UInt32(truncatingIfNeeded: value) {
+            traced = false
+          }
+        }
+        if fenceCallSignals.loadAcquire() != sent { traced = false }
         var later = w &+ 1
         while later <= waiters {
           if later != cancelSlot, !fences.sleeping(thread: later) { ordered = false }
@@ -1124,6 +1144,9 @@ private func fenceCallsAcrossProcessors(_ context: inout CaseContext) {
     "a thread blocked in Fence.wait returns success at its value, not before, with the word there")
   context.expect(ordered, "a Fence.signal wakes no thread waiting for a later value")
   context.expect(
+    traced && sent != 0,
+    "each Fence.signal that advances the timeline is one fence-signal trace event with its value")
+  context.expect(
     donated, "the blocked callers' highest QoS reaches the driver's completion side")
   context.expect(cancelled, "a cancelled Fence.wait returns Cancelled to its blocked thread")
   context.expect(removed, "revoking the driver's slot returns DeviceLost to the blocked thread")
@@ -1135,6 +1158,9 @@ private func fenceCallsAcrossProcessors(_ context: inout CaseContext) {
     code(call(TarwinCall.fenceWait, waitName, .max, clientView, actor: 0)) == 70
       && code(call(TarwinCall.fenceSignal, signalName, .max, driverView, actor: 0)) == 70,
     "after revocation the fence refuses both calls")
+  context.expect(
+    fenceCallSignals.loadAcquire() == sent,
+    "a Fence.signal on a revoked fence is no fence-signal trace event")
   context.expect(
     fences.create(owner: 0, job: 2, rights: 195, word: word, initialValue: 0, machine: me) == nil,
     "a revoked slot makes no more fences")
@@ -1374,6 +1400,10 @@ private let interruptEdges = KernelAtomicUInt32(0)
 private let logicalClock = KernelAtomicUInt32(0)
 private let deviceStop = KernelAtomicUInt32(0)
 private let deviceFault = KernelAtomicUInt32(0)
+// The queue transport's device takes nothing until the client has met a full
+// command ring, so that case sees backpressure on every run, not only when
+// the client's processor happens to be the faster one.
+private let deviceStart = KernelAtomicUInt32(0)
 private let deviceStall = KernelAtomicUInt32(0)
 private let deviceRejected = KernelAtomicUInt32(0)
 private let composePlace = KernelAtomicUInt32(0)
@@ -1396,6 +1426,7 @@ private func resetSharedEdges() {
   interruptEdges.storeRelease(0)
   deviceStop.storeRelease(0)
   deviceFault.storeRelease(0)
+  deviceStart.storeRelease(0)
   deviceStall.storeRelease(0)
   deviceRejected.storeRelease(0)
   composePlace.storeRelease(0)
@@ -1578,6 +1609,10 @@ private func queueTransport(_ context: inout CaseContext) {
       // The device: one command per doorbell edge at most, each answered by
       // one completion and one interrupt.
       var edges: UInt32 = 0
+      if !spin({ deviceStart.loadAcquire() != 0 || deviceStop.loadAcquire() != 0 }) {
+        deviceSound = false
+        return
+      }
       while true {
         if !spin({
           doorbellEdges.loadAcquire() != edges || deviceStop.loadAcquire() != 0
@@ -1617,15 +1652,20 @@ private func queueTransport(_ context: inout CaseContext) {
         }
       }
     }
-    // The client: submit until the ring is full, take completions as their
-    // interrupts arrive, never more than the ring's capacity in flight.
+    // The client: submit until the ring refuses one more, take completions
+    // as their interrupts arrive, and once held back wait for an interrupt
+    // rather than retry: a completion is what frees a command slot.
     var edges: UInt32 = 0
     while received < total {
+      var held = false
       if sent < total {
         fill(scratch[0], sent, salt: 0x5a)
         switch guest.submitCommand(UnsafeRawBufferPointer(scratch[0]), doorbell: &bell) {
         case .written: sent &+= 1
-        case .full: full &+= 1
+        case .full:
+          full &+= 1
+          held = true
+          deviceStart.storeRelease(1)
         case .malformed, .violation:
           guestSound = false
           received = total
@@ -1641,7 +1681,7 @@ private func queueTransport(_ context: inout CaseContext) {
         } else {
           received &+= 1
         }
-      } else if sent == total || sent &- received >= 64 {
+      } else if sent == total || held {
         if !spin({ interruptEdges.loadAcquire() != edges }) {
           guestSound = false
           received = total

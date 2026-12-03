@@ -28,6 +28,13 @@ public protocol FenceCallMachine: CallMachine {
   /// the fence's driver registered for completion handling. Runs under the
   /// fence's lock; it must not sleep or reenter the fence space.
   @_semantics("tarwin.context.any") func donate(fence koid: UInt64, priority: UInt32)
+  /// A `Fence.signal` of the calling thread advanced the fence with this
+  /// koid to `value` (Tarwin §28.2, "fence signals"): the kernel passes it
+  /// to its observer, `KernelObserver.fenceSignal(cpu:fence:status:)` of
+  /// `tarwin-trace/observe`, for the calling CPU's trace ring. Runs with
+  /// interrupts off on the signalling CPU and no fence lock held, once per
+  /// signal that succeeded; it must not sleep or reenter the fence space.
+  @_semantics("tarwin.context.any") func fenceSignaled(fence koid: UInt64, value: UInt64)
   /// Pin the 64-bit word at `offset` of a Memory object for a fence's
   /// timeline value: commit its page, keep it resident and unmovable, and
   /// map it in the kernel. The caller resolved `memory` from a handle with

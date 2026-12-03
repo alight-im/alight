@@ -165,6 +165,10 @@ final class FenceSpaceTests: XCTestCase {
     // The timeline never goes back.
     XCTAssertNotEqual(driver.signal(fence, 4), 0)
     XCTAssertEqual(host.word(object, 3), 9)
+    // §28.2: the kernel is told of the one signal that advanced the
+    // timeline, for its trace ring, and of nothing else.
+    XCTAssertEqual(host.signaledKoids(), 1)
+    XCTAssertEqual(host.signaledValues(), [9])
   }
 
   func testAWaiterSleepsUntilItsValueIsSignaledFromAnotherThread() {
@@ -245,6 +249,7 @@ final class FenceSpaceTests: XCTestCase {
     // The handle still names the fence, which answers DeviceLost from now.
     XCTAssertEqual(driver.wait(fence, 0), status(70))
     XCTAssertEqual(driver.signal(fence, 1), status(70))
+    XCTAssertEqual(host.signaledValues(), [], "a signal on a revoked fence was traced")
     XCTAssertEqual(host.board.teardown.first, "mask-7")
   }
 

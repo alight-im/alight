@@ -18,6 +18,8 @@ final class FenceWorld: @unchecked Sendable {
   var donations: [UInt32] = []
   var blocks = 0
   var parks = 0
+  /// Every fence-signal trace event the pool reported: (koid, value).
+  var signals: [(koid: UInt64, value: UInt64)] = []
   var destroyed = 0
   var foreign: [UnsafePointer<ObjectHeader>] = []
   var keepDestroyed = false
@@ -67,6 +69,9 @@ final class FenceWorld: @unchecked Sendable {
     func ready(thread slot: Int) { world.wake[slot].signal() }
     func donate(fence koid: UInt64, priority: UInt32) {
       world.lock.withLock { world.donations.append(priority) }
+    }
+    func signaled(fence koid: UInt64, value: UInt64) {
+      world.lock.withLock { world.signals.append((koid, value)) }
     }
     func park(thread slot: Int) {
       world.lock.withLock { world.parks += 1 }
@@ -186,6 +191,13 @@ final class FenceCallTests: XCTestCase {
     XCTAssertEqual(late().status, 0)
     XCTAssertEqual(world.lock.withLock { world.donations.last }, 0)
 
+    // Section 28.2: the two signals that advanced the timeline are the
+    // trace's fence signals, each with the fence and its value; the waits,
+    // the refused signal and the one behind the timeline are not.
+    let events = world.lock.withLock { world.signals }
+    XCTAssertEqual(events.map(\.value), [5, 9])
+    XCTAssertEqual(events.map(\.koid), [header.pointee.koid, header.pointee.koid])
+
     XCTAssertTrue(client.table.close(waitOnly, retire: { m.retire($0) }))
     XCTAssertEqual(world.destroyed, 0)
     XCTAssertTrue(driver.table.close(signal, retire: { m.retire($0) }))
@@ -221,6 +233,7 @@ final class FenceCallTests: XCTestCase {
     XCTAssertEqual(process.call(world, signalCall, outside, 1).code, 2)
     XCTAssertEqual(process.call(world, waitCall, outside, 1).subsystem, 5)
     XCTAssertEqual(world.blocks, 0)
+    XCTAssertTrue(world.signals.isEmpty)
 
     var calls = FenceCalls(
       KernelFenceContext(fences: world.fences, table: process.table.reader, machine: m))
