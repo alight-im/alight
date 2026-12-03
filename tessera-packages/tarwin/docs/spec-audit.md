@@ -184,6 +184,13 @@ tests and tools), the decision records were counted against §1.4 rule 1
 (176 decisions are only in package files, four identifiers are used
 twice), and the specification gained TW-040 (`Watch` in sections 20.4
 and 20.5).
+At 3778 section 12, last re-read at 2524, was re-read clause by clause,
+caller by caller (no kernel composition runs the scheduler; the linked
+aarch64 image, built here, is not compiled for general registers only,
+which is recorded in sections 8 and 12; open question 26 was added: no
+call makes a work interval or sets a thread's relative priority or
+slice), and the PR-046 entry the change of 3765 wrote in section 27 was
+read against its sources and stands as written.
 Line numbers
 are those of the sequence at which an entry was written. Method: every section of the specification
 was read, then each clause was searched for, ignoring letter case, in the
@@ -970,6 +977,33 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   and no store below the stack pointer, decision AX-046) and
   `tarwin-arch-rv64/tests/check-kernel-profile.sh` for rv64 objects
   (`rv64imac`, integer calling convention, decision AR-050).
+- **Gap, §8.1 rule 2** ("Everything else is compiled for general-purpose
+  registers only, so no other kernel code can touch floating-point or
+  vector state"), found at 3778: the gates above compile each package
+  their own way, and the linked kernel is not compiled that way.
+  `tessera/build/tarwin-kernel/build-kernel.sh` passes aarch64 modules
+  `-Xcc -mbranch-protection=bti` and `-Xcc -mstrict-align` and x64 modules
+  `-Xcc -fcf-protection=branch` (lines 43, 178 and 53), with no
+  `-mgeneral-regs-only` and no `-mno-sse`, where the stage-0 objects have
+  both (`tessera/build/tarwin-stage0/kernel-object.sh:9`, `:10`). Built
+  here at 3778 (`build-kernel.sh aarch64`, `TARWIN_KERNEL_PARTIAL=1`,
+  `TarwinNet` excluded as in Overall 1): every one of the 45 module
+  objects names a floating-point or vector register in some instruction,
+  and in the linked image (`tarwin-kernel-aarch64.elf`, 19,060
+  instructions) 26 compiled Swift functions do so in 184 instructions,
+  outside the entry assembly's own save and restore routines. They are
+  ordinary kernel code with no bracket: `exceptionDispatch` clears a
+  record with `movi v0.2d` and `stp q0, q0`, `kernelMemoryFill` and
+  `kernelMemoryCopy`, `panicSequence`, `takePages` (a population count
+  through `cnt v0.8b`), the boot table installer and the ChaCha stream.
+  None is marked `@_semantics("tarwin.floatingpoint")`; the compiler
+  chose the registers, which is what the rule's second sentence forbids.
+  The image boots because nothing yet runs a user thread whose state
+  these would overwrite, and the aarch64 exception entry
+  (`tarwin_vector_common`) stores q0 to q31 on every exception, which is
+  not the lazy save of §12.10 either. The x64 image was not disassembled
+  here; its flags are as stated. rv64 Swift modules are compiled
+  `rv64imac`, which has no floating-point registers.
 - §8.1 rule 3 (`TARWIN-K0001`): contexts are declared with
   `@_semantics("tarwin.context.any")` and `@_semantics("tarwin.context.sleepable")`
   (decision KC-020) and checked on the compiler's SIL by `tarwin-kernel-check`
@@ -1990,6 +2024,93 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   and running again when the zone cools. **Gaps:** the hosted kernel runs
   no thermal pass, so nothing sends the reschedule interrupt outside the
   tests, and the three target ports have no frequency hardware.
+- Re-read clause by clause, caller by caller, at 3778. No gap closed.
+  The status stays Mechanism: every clause has code and tests in
+  `tarwin-sched`, and no kernel composition runs it. Each symbol below
+  was searched for in the sources of every package and of `tessera/build`,
+  outside tests, the fuzz targets, the probes and the conformance guest.
+  Citations of the first bullets have moved: the starvation bounds are
+  `Dispatch.swift:12`, the range check of priority and slice
+  `Dispatch.swift:96`, thread creation `BootstrapCPU.swift:609` and
+  `SchedulerHeart.swift:441`, `canAdmit` `Reservation.swift:25`,
+  `WorkInterval` `WorkInterval.swift:5`, `cpuEligible` `Placement.swift:35`,
+  and the hosted kernel's constants `Scheduling.swift:71` and `:77`.
+  - **The compositions.** The linked kernel compiles `TarwinSched` and
+    `TarwinBootstrap` (`tessera/build/tarwin-kernel/build-kernel.sh:104`,
+    `:113`) and no source of `TarwinKernel` imports either; its README
+    says "the kernel heap, the scheduler, secondary processors and
+    `tessera.init` launch are not wired" (`README.md:81`, `:82`). Stage 0 runs
+    one `BootstrapCPU` through `BootCPU`
+    (`tessera/build/tarwin/Sources/TarwinBootstrap/BootCPU.swift`,
+    called at `tessera/build/tarwin-stage0/Kernel/Entry.swift:64`). The
+    hosted kernel holds a `SchedulerHeart<HostedSchedulerMachine>`
+    (`tessera/build/tarwin-hosted/Sources/TarwindKernel/Kernel.swift:56`,
+    `:115`), discards what `dispatch` chooses (`:226`) because the host
+    dispatches its threads (HS-010), and does not build: its machine
+    (`Scheduling.swift:154`) has `save`, `restore` and `enterIdle` and
+    lacks `saveUserFPForKernel`, `restoreUserFPForKernel`,
+    `endCPUAccounting` and `beginCPUAccounting`, which `SchedulerMachine`
+    requires without defaults (`SchedulerHeart.swift:24`, `:30`, `:49`,
+    `:54`; section 10 records the build failure).
+  - **§12.1 and §12.3, the calls.** `Thread.setQos` and
+    `Thread.setRealtime` check the job's ceiling and the entitlement
+    (`tarwin-syscall/providers/Sources/TarwinCallKernel/ThreadSpace.swift:293`)
+    and then reach the scheduler through `CallMachine.apply(_:toThread:of:)`
+    (`CallMachine.swift:128`). `CallMachine` has no conformer outside
+    tests and two probes, and both probes answer `.unsupported`
+    (`libtessera/Tests/TargetProbe/Kernel.swift:227`,
+    `tarwin-syscall/tests/UserTrapProbe/Kernel.swift:174`). So on no
+    target does a call change a thread's class or admit a reservation.
+  - **No caller** outside `tarwin-sched` for: `SchedulerSMPCoordinator`,
+    `SchedulerPlacementBoard`, `SchedulerCoreTopology`, `selectWakeCPU`,
+    `cpuEligible`, `balanceCluster`, `pullIntoIdleCPU` (§12.6, §12.8);
+    `canAdmit`, `createDeadline`, `JobReservationLedger`,
+    `DeadlineClusterLedger` (§12.3; `reclassifyDeadline` has the hosted
+    kernel's one caller, with constants); `selectFrequency`,
+    `selectIdleState`, `idleGovernorPlan`, `ClusterFrequencyControl`,
+    `runClusterFrequencyPass`, `applyThermalThrottle`,
+    `buildCPUCapacityModels`, `buildCPUFrequencyModel`,
+    `buildCPUStaticEnergyModel` (§12.6 rule 1, §12.7; `tarwin-power`
+    makes the firmware values these take,
+    `TarwinPowerACPI/AcpiPerformanceStates.swift:113`,
+    `TarwinPowerFirmware/DeviceTreeOperatingPoints.swift:80`, and nothing
+    passes them on); `PreemptionAccountedMask`, `PreemptionBudgetMonitor`
+    (§12.9); `SchedulerTargetMeter` (§12.11); `enterKernelFloatingPoint`,
+    `leaveKernelFloatingPoint`, `LazyExtendedVectorState` (§12.10);
+    `propagateWorkIntervalBoost`, `applyWorkIntervalBoosts`,
+    `workIntervalFrequencyDemand` (§12.4).
+  - **§12.4.** The one `WorkInterval` outside the scheduler is the
+    presentation queue's (`tarwin-gpu/Sources/TarwinGPU/Presentation.swift:33`,
+    `:51`), and `PresentationQueue` has no caller outside `tarwin-gpu`.
+    No call creates a `WorkInterval` or declares an interval (open
+    question 26).
+  - **§12.2 rule 2.** Creation takes a priority and a slice and refuses
+    values out of range; every caller outside tests leaves the defaults
+    (0 and 3 ms), and no call sets either (open question 26).
+  - **§12.2 rule 3 and §12.5.** `SchedulerHeart.propagateQoS`
+    (`SchedulerHeart.swift:733`) is named by `TarwinWaitDonation` in a
+    comment only; `WaitDonation`, `ActiveServiceCalls` and
+    `BlockingChannelCall` have no caller outside their own packages
+    (sections 15 and 16 record the same from their side).
+  - **§12.10 rule 1** ("Kernel code outside `@KernelFloatingPoint` is
+    compiled without floating-point registers."): not so for the linked
+    kernel. Its build passes no general-registers-only option, and the
+    aarch64 image built here has 26 compiled Swift functions that use
+    vector registers with no bracket (section 8, the gap of 3778, has
+    the evidence). **Gap.**
+  - **§12.10 rule 3** ("a thread's switch mask contains only units it
+    has actually used. Migration preserves that mask."): the mask is
+    kept in three places that nothing joins. `LazyExtendedVectorState`
+    (`tarwin-sched/Sources/TarwinSched/LazyExtendedVector.swift:15`),
+    `ThreadRuntimeState.firstUse` with its own `ExtendedVectorUnit`
+    (`tarwin-task/Sources/TarwinTaskCore/ThreadRuntimeState.swift:1`,
+    `:60`), and the ports' trap answers and control values
+    (`tarwin-arch-aarch64/Sources/TarwinArchAarch64/LazyVectorControl.swift:141`,
+    `ExceptionDispatch.swift:35`;
+    `tarwin-arch-x64/Sources/TarwinArchX64/LazyVectorControl.swift:68`,
+    `ExceptionDispatch.swift:35`). None of the three has a caller
+    outside tests and probes, so no first use is trapped on a target
+    and no switch reads a mask. **Gap** (composition).
 
 ### §13 Virtual memory — Mechanism
 
@@ -2039,7 +2160,16 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   an abort's ESR, FAR and return address into address, access, origin and
   cause with `PageFault`'s raw values, and refuses the aborts that are not
   page faults; `tests/TarwinArchAarch64Tests/MemoryFaultTests.swift`.
-  Gap: no trap handler calls it, or the x64 and rv64 equivalents, and then
+  x64 and rv64 have the same since this request (AX-054, AR-063):
+  `x64MemoryFault`
+  (`tarwin-arch-x64/Sources/TarwinArchX64/MemoryFault.swift`) from the
+  #PF error code and CR2, and `rvMemoryFault`
+  (`tarwin-arch-rv64/Sources/TarwinArchRv64/MemoryFault.swift`) from
+  scause, stval and the leaf the caller's walk found, which is where rv64
+  learns whether the translation was missing or refused the access and
+  whether a store access fault is a Zicfiss rule violation; hosted tests
+  `MemoryFaultTests.swift` in each package. Neither has run on a machine.
+  Gap: no trap handler calls any of the three, and then
   `handlePageFault` or the stack diagnosis in a running kernel: the linked
   kernel has no user address space and its exception dispatch halts.
 - Re-read at 2443, clause by clause. Present in `tarwin-mm/Sources/TarwinMM`:
@@ -3193,10 +3323,19 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   the group retires the mappings before unpinning and before reset
   (`kernel/Tests/TarwinDeviceKernelTests/DmaTests.swift`). The model
   behind those tests is the test board's, not an IOMMU.
-  Still open: `InterruptsCallContext`, `FirmwareCallContext` and
+  Narrowed by DV-099: the slot carries its `Interrupt` objects;
+  `KernelDeviceContext` conforms to `InterruptsCallContext` and
+  `InterruptCallContext`, so `DeviceSlot.interrupts`,
+  `DeviceSlot.allocateVectors` and `Interrupt.complete` run from a handle
+  name to the composition's `DeviceInterruptHardware`, and
+  `KernelDeviceSpace.deliver` is the lock-free entry the interrupt handler
+  calls (`kernel/Tests/TarwinDeviceKernelTests/InterruptTests.swift`). No
+  kernel implements `Object.waitAsync` yet, so the port packet of §18.2
+  rule 1 is not exercised; the tests read the object's signals.
+  Still open: `FirmwareCallContext` and
   `DoorbellCallContext` have no kernel conformer; the hardware behind
   `DeviceCallMachine` (`configSpace`, `controlHardware`, `mapRegisters`,
-  `teardown`, `isolate`) is supplied only by the package's tests; no linked kernel
+  `teardown`, `isolate`, `dma`, `interrupts`) is supplied only by the package's tests; no linked kernel
   constructs the space; and no system call creates a slot (open
   question 14).
 - §19.3: cache policies `kcore/Sources/KCore/CachePolicy.swift:7`.
@@ -7157,6 +7296,25 @@ is the later reading.
    the keys and the statement as libraries with no caller (section 25,
    the re-read of 3633). Not changed in the specification: an object
    code, its rights and a set of calls are an interface to design with
+   LibTessera.md, not a correction of wording.
+26. Calls for work intervals, relative priority and the requested
+   slice. §12.4 has "A `WorkInterval` groups the threads that produce
+   something periodic, typically a frame. The owner declares each
+   interval's start and deadline and marks its completion." and §9.3
+   gives the object code 30; §12.2 rule 2 has "A thread's relative
+   priority, −16 to +15, sets its weight; its requested slice (1 to 20
+   ms, default 3 ms) sets its virtual deadline." Of LibTessera.md's
+   thread calls, `Thread.setQos` and `Thread.setRealtime` are the two
+   that set scheduling; it has no call
+   that creates a work interval, adds a thread to one, begins or
+   completes an interval, and none that sets a thread's relative
+   priority or slice, and the list of Tarwin-only operations
+   (`tarwin-syscall/extensions.txt`) has none either. As written, a
+   work interval is an object no handle can name (as the key of
+   question 25), and every thread runs at priority 0 with a 3 ms slice.
+   The scheduler implements all three (section 12, the re-read of
+   3778). Not changed in the specification: the calls, their rights
+   and who may raise a priority are an interface to design with
    LibTessera.md, not a correction of wording.
 
 

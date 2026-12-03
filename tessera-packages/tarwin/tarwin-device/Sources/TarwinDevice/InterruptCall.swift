@@ -62,6 +62,21 @@ public struct InterruptRearm: ~Copyable {
     line.complete(object: object, process: process, slot: slot, ports: &ports, unmask: unmask)
   }
 }
+extension InterruptRearm {
+  /// The same decision for a composition whose interrupt objects deliver
+  /// through their signal word (DV-099) and so bind no port here: `owner`
+  /// is the driver process of the object's lease, `lost` whether that lease
+  /// is over or its device gone, and `delivered` whether an interrupt was
+  /// delivered and not yet completed. `rearm` clears the delivery and
+  /// unmasks the source; it runs only when the answer is zero.
+  public func apply(owner: UInt64, lost: Bool, delivered: Bool, rearm: () -> Void) -> UInt32 {
+    guard owner == process else { return 4 }
+    guard !lost else { return 70 }
+    guard delivered else { return 23 }
+    rearm()
+    return 0
+  }
+}
 public protocol InterruptCallContext {
   func pinCaller(_ visit: (UInt64, HandleReadView) -> PinResult) -> PinResult
   mutating func retire(_ header: UnsafePointer<ObjectHeader>)

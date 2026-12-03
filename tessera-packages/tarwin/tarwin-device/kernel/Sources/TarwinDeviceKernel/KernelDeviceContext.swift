@@ -1,7 +1,9 @@
 import TarwinABI
 import TarwinCallKernel
 import TarwinDevice
+import TarwinKernelCalls
 import TarwinObject
+import TarwinSync
 import TarwinSyscall
 
 /// What the device calls need from the kernel besides the call machine: the
@@ -19,6 +21,9 @@ public protocol DeviceCallMachine: CallMachine {
   /// §19.4). A machine that names none has no DMA: its slots carry no
   /// domain.
   associatedtype Dma: DeviceDmaHardware = NoDeviceDma
+  /// The interrupt controller and interrupt remapping (Tarwin §18.2). A
+  /// machine that names none delivers no interrupt to a driver.
+  associatedtype Interrupts: DeviceInterruptHardware = NoDeviceInterrupts
 
   /// The filtered configuration space of `node` (Tarwin §19.2), or nil when
   /// the device has none.
@@ -53,6 +58,8 @@ public protocol DeviceCallMachine: CallMachine {
   func teardown() -> Teardown
   /// The DMA hardware, a handle used for one call like the others.
   func dma() -> Dma
+  /// The interrupt hardware, a handle used for one call like the others.
+  func interrupts() -> Interrupts
   /// Append a configuration access to the device recordings of its lease
   /// (Tarwin §33). Called outside the device lock.
   func recordConfig(lease: GroupLease, payload: DeviceRecordingPayload)
@@ -75,6 +82,11 @@ extension DeviceCallMachine where Dma == NoDeviceDma {
   public func dma() -> NoDeviceDma { NoDeviceDma() }
 }
 
+extension DeviceCallMachine where Interrupts == NoDeviceInterrupts {
+  @_semantics("tarwin.context.any")
+  public func interrupts() -> NoDeviceInterrupts { NoDeviceInterrupts() }
+}
+
 @_semantics("tarwin.context.any")
 func failure(_ code: UInt32) -> CallResult { CallResult(status: syscallStatus(code, 5)) }
 
@@ -89,9 +101,11 @@ func failure(_ code: UInt32) -> CallResult { CallResult(status: syscallStatus(co
 ///     MmioCalls(devices)
 ///     SlotDomainCall(devices)
 ///     DmaCreateCall(devices)
+///     InterruptsCalls(devices)
+///     InterruptCompleteCall(devices)
 ///
 /// The kernel's `CallMachine` routes a `DeviceSlot`, `MmioRange`,
-/// `IommuDomain` and `DmaBuffer` to the space: `destroy`
+/// `Interrupt`, `IommuDomain` and `DmaBuffer` to the space: `destroy`
 /// to `KernelDeviceSpace.destroy` and `lastHandleClosed` to
 /// `KernelDeviceSpace.lastHandleClosed`. The revocation those queue is
 /// carried out by the next device call and by `settle` from the timer tick.
@@ -123,8 +137,10 @@ public struct KernelDeviceContext<M: DeviceCallMachine> {
     guard unsafe devices.pointee.pendingCount != 0 else { return 0 }
     var teardown = calls.machine.teardown()
     var dma = calls.machine.dma()
+    let calls = self.calls
     return unsafe devices.pointee.settle(
-      limit: settleLimit, cpu: calls.machine.cpuSlot, teardown: &teardown, dma: &dma)
+      limit: settleLimit, cpu: calls.machine.cpuSlot, teardown: &teardown, dma: &dma,
+      signal: { unsafe publishDeviceSignals(calls, $0) })
   }
 
   /// Create the `DeviceSlot` of the registry node `node` for a driver
@@ -234,6 +250,22 @@ public struct KernelDeviceContext<M: DeviceCallMachine> {
     calls.withRead { _, lifecycle in unsafe lifecycle.retire(header) }
     settle()
   }
+}
+
+/// An interrupt object's signal word changed: wake its `Object.wait`
+/// sleepers, then hand it to its `Object.waitAsync` observers, the port a
+/// driver bound the interrupt to (Tarwin §18.2 rule 1). The kernel's
+/// interrupt handler passes this as the `notify` of
+/// `KernelDeviceSpace.deliver`.
+// Invariant: The caller holds a reference to `object`, or the space does.
+@_semantics("tarwin.context.any")
+public func publishDeviceSignals<M: CallMachine>(
+  _ calls: KernelCallContext<M>, _ object: UnsafePointer<ObjectHeader>
+) {
+  let machine = calls.machine
+  _ = unsafe wakeObjectWaiters(
+    calls.objectWaits, object: object, change: { machine.schedule($0, deadline: .max) })
+  unsafe machine.signalsChanged(object)
 }
 
 extension KernelDeviceContext: SlotConfigContext {

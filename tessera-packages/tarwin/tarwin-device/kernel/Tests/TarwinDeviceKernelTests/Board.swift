@@ -26,6 +26,16 @@ final class Board: @unchecked Sendable {
   /// A step named here ("dma-7") does not finish.
   var stuck: Set<String> = []
 
+  /// The unmasked interrupt sources by route, and the vectors allocated
+  /// and remapped for each group.
+  var unmasked: [Int: DeviceInterruptLine] = [:]
+  /// Every route a group's sources were given, so masking a group costs
+  /// its own sources only.
+  var routes: [UInt64: Set<Int>] = [:]
+  struct Vectors: Equatable { var epoch: UInt64, first: UInt32, count: UInt32, route: Int }
+  var vectors: [UInt64: [Vectors]] = [:]
+  var refuseVectors = false
+
   /// One register mapping in a process: what `mapRegisters` made.
   struct Mapping: Equatable {
     var group: UInt64, epoch: UInt64, process: UInt64
@@ -271,7 +281,15 @@ struct BoardDma: DeviceDmaHardware {
 
 struct BoardTeardown: GroupTeardown {
   let board: Board
-  mutating func maskInterrupts(group: UInt64) -> Bool { board.step("mask-\(group)") }
+  mutating func maskInterrupts(group: UInt64) -> Bool {
+    guard board.step("mask-\(group)") else { return false }
+    board.note {
+      for route in $0.routes[group] ?? [] { $0.unmasked[route] = nil }
+      $0.routes[group] = nil
+      $0.vectors[group] = nil
+    }
+    return true
+  }
   mutating func revokeMaps(group: UInt64) -> Bool {
     guard board.step("maps-\(group)") else { return false }
     board.note { $0.mappings.removeAll { $0.group == group } }
@@ -281,13 +299,40 @@ struct BoardTeardown: GroupTeardown {
   mutating func reset(group: UInt64) -> Bool { board.step("reset-\(group)") }
 }
 
+/// The interrupt controller and remapping of the board.
+struct BoardInterrupts: DeviceInterruptHardware {
+  let board: Board
+  mutating func unmask(_ line: DeviceInterruptLine) {
+    board.note {
+      $0.unmasked[line.route] = line
+      $0.routes[line.lease.group, default: []].insert(line.route)
+    }
+  }
+  mutating func allocateVectors(lease: GroupLease, first: UInt32, count: UInt32, route: Int)
+    -> Bool
+  {
+    board.note {
+      guard !$0.refuseVectors else { return false }
+      $0.vectors[lease.group, default: []].append(
+        Board.Vectors(epoch: lease.epoch, first: first, count: count, route: route))
+      return true
+    }
+  }
+  mutating func releaseVectors(lease: GroupLease, first: UInt32, count: UInt32) {
+    board.note {
+      $0.vectors[lease.group]?.removeAll { $0.first == first && $0.count == count }
+    }
+  }
+}
+
 /// One PCI function with its own IOMMU group (`group` nil: none), reporting
 /// D0 and D3hot.
 func function(
-  _ id: UInt16, group: UInt64?, powerStates: UInt8 = 0b1001, mmio: [MmioAperture] = []
+  _ id: UInt16, group: UInt64?, powerStates: UInt8 = 0b1001, mmio: [MmioAperture] = [],
+  wired: UInt16 = 1
 ) -> HardwareDevice {
   HardwareDevice(
     location: .pci(segment: 0, requester: id), parent: nil,
     stable: StableDeviceID(high: 1, low: UInt64(id)), identity: UInt64(id), deviceClass: 0,
-    group: group, mmio: mmio, wiredInterrupts: 1, powerStates: powerStates, wakeCapable: false)
+    group: group, mmio: mmio, wiredInterrupts: wired, powerStates: powerStates, wakeCapable: false)
 }

@@ -238,9 +238,23 @@ The cost of a mapping does not depend on how many devices are assigned. It
 does scan the mappings of its own domain, which `mappingsPerSlot` bounds, and
 pinning and mapping run under the one device lock.
 
-The interrupt, doorbell and firmware providers have no kernel context yet, no
-linked kernel composes the space or supplies a `DeviceDmaHardware`, and no
-system call number reaches `createSlot`.
+A slot also carries its `Interrupt` objects (DV-099) when the space is built
+with interrupt storage: the device's wired interrupts, then the vectors its
+driver allocates. `DeviceSlot.interrupts` and `DeviceSlot.allocateVectors`
+give the driver handles with Manage, Signal and Wait, at most
+`interruptNamesPerCall` per call. A source stays masked until its handle
+exists. The interrupt handler calls `KernelDeviceSpace.deliver(route:…)` with
+the route the composition's `DeviceInterruptHardware`
+(`DeviceCallMachine.interrupts()`) was given; it takes no lock, masks the
+source and raises `signaled` on the object, which the driver waits on or
+binds to its port with `Object.waitAsync`. `Interrupt.complete` clears the
+signal and unmasks. Revoking the group raises `error` on every interrupt of
+the lease, and `GroupTeardown.maskInterrupts` must mask the group's sources,
+free its vectors and return only when no handler is running.
+
+The doorbell and firmware providers have no kernel context yet, no linked
+kernel composes the space or supplies its hardware, no kernel implements
+`Object.waitAsync`, and no system call number reaches `createSlot`.
 
 ```sh
 cd kernel
@@ -271,7 +285,7 @@ The kernel's `IoPorts` implementation must retain the actual port object, serial
 
 `InterruptCompleteCall` consumes the generated single-register Interrupt.complete selector. The calling process must hold Signal on the retained Interrupt and still own its IOMMU group at the original epoch. A delivered interrupt can rearm only its bound port, key and vector. If the notification port has no credit, the call returns ShouldWait without unmasking. Duplicate completion and rearm during drain are refused. The native registry owns the underlying port binding through revoke and supplies locking, trap entry and controller operations.
 
-`DeviceSlot.interrupts` publishes retained wired-interrupt objects through the same explicit total/short-output user array encoding as MMIO ranges. The object inventory is registry-owned and its count is re-checked against trusted live enumeration for every call. `DeviceSlot.allocateVectors` is atomic for publication: composition allocates 1...2,048 MSI/MSI-X vectors for the exact live group/epoch, routes them toward the driver process's CPUs and completes interrupt-remapping installation before returning. The kernel validates the exact lease, object kinds, count and vector/object uniqueness, preflights handle-table capacity, and releases the whole allocation if validation, handle installation or the user copy fails. Interrupt handles carry only Manage and Signal. `MessageSignaledInterruptInventory` now proves the PCI capability geometry before allocation (DV-043): an acyclic dword-aligned capability chain, at most one MSI and one MSI-X capability, MSI's exact power-of-two 1...32 allocation rule, and MSI-X table/PBA placement inside trusted non-overlapping BAR extents. `MsiVectorProgramming` treats MSI as the architecture's single function-wide exact allocation (DV-045): delivery is disabled, the base address/data and power-of-two count are written and verified, optional per-vector mask bits are set, and only then is MSI enabled; `MsiVectorActivation` clears one verified mask bit, while `MsiVectorRetirement` disables and masks the whole allocation. `MsiXVectorAllocator` atomically chooses and retires exact sparse vector-index batches without partial reuse. `MsiXVectorProgramming` serializes the safe table protocol of DV-044: function mask, ascending masked entry writes with exact readback, then enable/unmask; `MsiXVectorRetirement` masks the exact batch before vector or remapping release. Interrupt-remapping message formation, physical controller routing, synchronous platform config/BAR primitives and hardware latency remain integration evidence.
+`DeviceSlot.interrupts` publishes retained wired-interrupt objects through the same explicit total/short-output user array encoding as MMIO ranges. The object inventory is registry-owned and its count is re-checked against trusted live enumeration for every call. `DeviceSlot.allocateVectors` is atomic for publication: composition allocates 1...2,048 MSI/MSI-X vectors for the exact live group/epoch, routes them toward the driver process's CPUs and completes interrupt-remapping installation before returning. The kernel validates the exact lease, object kinds, count and vector/object uniqueness, preflights handle-table capacity, and releases the whole allocation if validation, handle installation or the user copy fails. Interrupt handles carry Manage, Signal and Wait (DV-099). `MessageSignaledInterruptInventory` now proves the PCI capability geometry before allocation (DV-043): an acyclic dword-aligned capability chain, at most one MSI and one MSI-X capability, MSI's exact power-of-two 1...32 allocation rule, and MSI-X table/PBA placement inside trusted non-overlapping BAR extents. `MsiVectorProgramming` treats MSI as the architecture's single function-wide exact allocation (DV-045): delivery is disabled, the base address/data and power-of-two count are written and verified, optional per-vector mask bits are set, and only then is MSI enabled; `MsiVectorActivation` clears one verified mask bit, while `MsiVectorRetirement` disables and masks the whole allocation. `MsiXVectorAllocator` atomically chooses and retires exact sparse vector-index batches without partial reuse. `MsiXVectorProgramming` serializes the safe table protocol of DV-044: function mask, ascending masked entry writes with exact readback, then enable/unmask; `MsiXVectorRetirement` masks the exact batch before vector or remapping release. Interrupt-remapping message formation, physical controller routing, synchronous platform config/BAR primitives and hardware latency remain integration evidence.
 
 `DeviceSlot.firmwareCall` mediates firmware services (ACPI methods, SCMI messages) only as trusted enumeration's per-device table entries: the driver names a service by index, arguments are scalar words with exact declared arity in each direction, and memory-carrying firmware contracts are not mediatable because the scalar wire cannot translate addresses into the device's IOMMU domain (DV-016). The kernel validates the live owner epoch, copies inputs with fault-recoverable unprivileged accesses, invokes the platform primitive once and never retries; an uncertain answer is a definite distinct error. Outputs are written only on definite completion, and a wrong-count platform answer is a fault that writes nothing. Power and reset methods the kernel serializes must not appear in a mediated table, the ACPI namespace interpreter and SCMI channel binding are composition inputs, and actual firmware round-trip timing remains integration evidence.
 
