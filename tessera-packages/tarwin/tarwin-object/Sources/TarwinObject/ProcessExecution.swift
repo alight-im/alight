@@ -73,6 +73,9 @@ public struct ThreadExecution: ~Copyable {
   /// lifetime proof that a created thread has a complete entry, stack, TCB
   /// and shadow-stack reservation.
   public private(set) var launch: ThreadLaunch?
+  /// `Thread.kill` was accepted: the thread runs no user code again and
+  /// stops at its next safe point (Tarwin §11.3).
+  public private(set) var stopRequested = false
   fileprivate var selfName: UInt64 = 0
   fileprivate var attached = false
   // Intrusive koid treap links used while the thread is admitted to its
@@ -127,6 +130,10 @@ public struct ThreadExecution: ~Copyable {
   }
   @_semantics("tarwin.context.any")
   fileprivate mutating func set(_ state: ThreadPhase) { phase = state }
+  @_semantics("tarwin.context.any")
+  fileprivate mutating func requestStop() { stopRequested = true }
+  @_semantics("tarwin.context.any")
+  fileprivate mutating func request(qos: UInt8) { requestedQos = qos }
   @_semantics("tarwin.context.any")
   fileprivate mutating func cancelJoin() { attached = false }
   @_semantics("tarwin.context.any")
@@ -590,6 +597,36 @@ public struct ProcessExecution: ~Copyable {
     t.pointee.set(blocked ? .blocked : .runnable)
     return true
   }
+  /// `Thread.kill`: mark a started thread so that `gate` stops it. False
+  /// when the process is exiting, has no such thread, the thread never
+  /// started, or it was already told to stop.
+  @_semantics("tarwin.context.any")
+  public mutating func requestStop(_ id: UInt64) -> Bool {
+    guard exit == nil, let t = thread(id), t.pointee.phase != .created, !t.pointee.stopRequested
+    else { return false }
+    t.pointee.requestStop()
+    return true
+  }
+  /// Whether a scheduling policy may still be applied to the thread: the
+  /// process is not exiting, the thread is admitted and was not told to stop.
+  @_semantics("tarwin.context.any")
+  public func acceptsPolicy(_ id: UInt64) -> Bool {
+    guard exit == nil, let t = thread(id) else { return false }
+    return !t.pointee.stopRequested
+  }
+  /// The QoS last requested for an admitted thread.
+  @_semantics("tarwin.context.any")
+  public func threadQos(_ id: UInt64) -> UInt8? {
+    thread(id)?.pointee.requestedQos
+  }
+  /// Record the QoS the scheduler now runs a live thread at, so that
+  /// `Object.info` reports it. False when the process has no such thread.
+  @_semantics("tarwin.context.any")
+  public mutating func setRequestedQos(_ qos: UInt8, id: UInt64) -> Bool {
+    guard exit == nil, qos <= 5, let t = thread(id), !t.pointee.stopRequested else { return false }
+    t.pointee.request(qos: qos)
+    return true
+  }
   @_semantics("tarwin.context.any")
   public mutating func setSuspended(_ flag: Bool) -> Bool {
     guard exit == nil else { return false }
@@ -643,7 +680,9 @@ public struct ProcessExecution: ~Copyable {
     switch tree.returnGate(member) {
     case .terminate: return .stop
     case .frozen: return .hold
-    case .run: return !suspended && t.pointee.phase == .runnable ? .dispatch : .hold
+    case .run:
+      if t.pointee.stopRequested { return .stop }
+      return !suspended && t.pointee.phase == .runnable ? .dispatch : .hold
     }
   }
   @_semantics("tarwin.context.any")
