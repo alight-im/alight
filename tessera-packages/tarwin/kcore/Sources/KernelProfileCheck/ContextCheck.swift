@@ -1,0 +1,487 @@
+// Tarwin section 8.1 rules 2, 3 and 5 over a program's SIL.
+//
+// A function states its context with a `@_semantics` attribute, the one
+// attribute Swift lets a program define without a compiler plugin and that
+// the compiler carries into SIL (decision KC-020):
+//
+//     @_semantics("tarwin.context.any")           @AnyContext
+//     @_semantics("tarwin.context.any.asserted")  @AnyContext, body not checked
+//     @_semantics("tarwin.context.sleepable")     @Sleepable (also the default)
+//     @_semantics("tarwin.floatingpoint")         @KernelFloatingPoint
+//     @_semantics("tarwin.recursion.bound.<N>")   recursion at most N deep
+
+public enum KernelSemantics {
+  public static let anyContext = "tarwin.context.any"
+  public static let anyContextAsserted = "tarwin.context.any.asserted"
+  public static let sleepable = "tarwin.context.sleepable"
+  public static let floatingPoint = "tarwin.floatingpoint"
+  public static let recursionBoundPrefix = "tarwin.recursion.bound."
+}
+
+public struct KernelDiagnostic: Equatable, Hashable, Sendable {
+  public var code: String
+  public var position: SourcePosition?
+  public var message: String
+
+  public init(code: String, position: SourcePosition?, message: String) {
+    self.code = code
+    self.position = position
+    self.message = message
+  }
+
+  /// `file:line:column: error: TARWIN-K0001: message`, the compiler's form.
+  public var rendered: String {
+    let place = position.map { "\($0.file):\($0.line):\($0.column): " } ?? ""
+    // Rule 2 of section 8.1 has no code in the section 35 catalogue.
+    return code.isEmpty ? "\(place)error: \(message)" : "\(place)error: \(code): \(message)"
+  }
+}
+
+/// Facts about C and assembly symbols, which carry no Swift attribute. One
+/// fact per line, `#` starts a comment:
+///
+///     anycontext <symbol>     the routine never blocks
+public struct ContextAnnotations: Sendable {
+  public private(set) var anyContext: Set<String> = []
+
+  public init() {}
+
+  public init?(text: String) {
+    for raw in text.split(separator: "\n", omittingEmptySubsequences: true) {
+      let line = raw.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false)[0]
+      let words = line.split(whereSeparator: { $0 == " " || $0 == "\t" || $0 == "\r" })
+      if words.isEmpty { continue }
+      guard words.count == 2, words[0] == "anycontext" else { return nil }
+      anyContext.insert(String(words[1]))
+    }
+  }
+
+  public mutating func formUnion(_ other: ContextAnnotations) {
+    anyContext.formUnion(other.anyContext)
+  }
+}
+
+enum FunctionContext {
+  case anyContext
+  case asserted
+  case sleepable
+  /// Code the compiler made or a closure: it has the context of whoever
+  /// reaches it, so its body is checked as part of each such function.
+  case inherited
+}
+
+public struct KernelContextChecker {
+  let program: SILProgram
+  let annotations: ContextAnnotations
+  /// Names of the analysed modules, as they appear in mangled symbols.
+  let moduleTokens: [String]
+  /// The source text at a position, to tell `init` the programmer wrote
+  /// from the memberwise one; nil when the source is not available.
+  let source: (SourcePosition) -> String?
+
+  private var contexts: [String: FunctionContext] = [:]
+  private var visited: [String: [KernelDiagnostic]] = [:]
+  private var inProgress: Set<String> = []
+
+  public init(
+    program: SILProgram, modules: [String], annotations: ContextAnnotations = .init(),
+    source: @escaping (SourcePosition) -> String? = { _ in nil }
+  ) {
+    self.program = program
+    self.annotations = annotations
+    self.moduleTokens = modules.map { "\($0.utf8.count)\($0)" }
+    self.source = source
+  }
+
+  static func isClosure(_ function: SILFunction) -> Bool {
+    function.name.hasPrefix("closure #") || function.name.hasPrefix("implicit closure #")
+      || function.name.hasPrefix("$defer")
+  }
+
+  private mutating func context(of function: SILFunction) -> FunctionContext {
+    if let known = contexts[function.symbol] { return known }
+    let result: FunctionContext
+    let name = function.name
+    if function.semantics.contains(KernelSemantics.anyContextAsserted) {
+      result = .asserted
+    } else if function.semantics.contains(KernelSemantics.anyContext) {
+      result = .anyContext
+    } else if function.semantics.contains(KernelSemantics.sleepable) {
+      result = .sleepable
+    } else if function.isForeign {
+      result = annotations.anyContext.contains(function.symbol) ? .asserted : .sleepable
+    } else if !function.hasBody && !moduleTokens.contains(where: { function.symbol.contains($0) }) {
+      // The Embedded Swift core library, the only other code linked into
+      // the kernel (section 8.2). Nothing in it blocks.
+      result = .asserted
+    } else if !function.hasBody {
+      // Declared by an analysed module whose SIL was not given: nothing
+      // shows it does not block.
+      result = .sleepable
+    } else if KernelContextChecker.isClosure(function) || function.position == nil
+      || function.attributes.contains("thunk") || function.attributes.contains("global_init")
+      || function.attributes.contains("global_init_once_fn")
+      || name.hasPrefix("default argument ") || name.hasPrefix("protocol witness for ")
+      || name.hasPrefix("variable initialization expression of ")
+      || name.hasPrefix("one-time initialization function for ")
+      || name.hasPrefix("reabstraction thunk") || name.hasPrefix("key path ")
+      || name.hasSuffix(".unsafeMutableAddressor")
+    {
+      result = .inherited
+    } else if function.attributes.contains("transparent"),
+      [".getter", ".setter", ".modify", ".read"].contains(where: { name.hasSuffix($0) })
+    {
+      // Accessors of a stored property.
+      result = .inherited
+    } else if name.contains(".init("), let position = function.position,
+      let text = source(position), !text.hasPrefix("init")
+    {
+      // The memberwise or default initializer: its position is the type's.
+      result = .inherited
+    } else {
+      result = .sleepable
+    }
+    contexts[function.symbol] = result
+    return result
+  }
+
+  /// Everything wrong with running `symbol`'s body where nothing may block.
+  private mutating func violations(in symbol: String) -> [KernelDiagnostic] {
+    if let known = visited[symbol] { return known }
+    guard let function = program.functions[symbol], function.hasBody,
+      !inProgress.contains(symbol)
+    else { return [] }
+    inProgress.insert(symbol)
+    var found: [KernelDiagnostic] = []
+    let subject = "'\(function.name)'"
+
+    for event in function.events {
+      switch event {
+      case .sleepingFlags(let position):
+        found.append(
+          KernelDiagnostic(
+            code: "TARWIN-K0001", position: position ?? function.position,
+            message: "\(subject) runs in @AnyContext but allocates with sleeping flags"))
+      case .reference(let target, _):
+        // A closure written in this body runs where this body runs.
+        if let callee = program.functions[target], KernelContextChecker.isClosure(callee) {
+          found += violations(in: target)
+        }
+      case .apply(let callee, _, let position):
+        let place = position ?? function.position
+        switch callee.origin {
+        case .function(let target):
+          found += call(target, from: subject, at: place)
+        case .witness(let key, let type):
+          let requirement = KernelContextChecker.requirement(key)
+          if program.protocols.contains(requirement.protocol) {
+            // The requirement's own declaration decides; each conformance
+            // is held to it in `contextDiagnostics`.
+            if program.requirements[requirement.key] != true {
+              found.append(
+                KernelDiagnostic(
+                  code: "TARWIN-K0001", position: place,
+                  message:
+                    "\(subject) runs in @AnyContext but calls requirement '\(requirement.key)', which is @Sleepable"
+                ))
+            }
+          } else {
+            found += dynamicCall(
+              witnessTargets(key: key, type: type, in: function), of: "requirement '\(key)'",
+              from: subject, at: place)
+          }
+        case .classMethod(let key):
+          found += dynamicCall(
+            program.classMethods[key] ?? [], of: "class method '\(key)'", from: subject,
+            at: place)
+        case .parameter:
+          break
+        case .unknown:
+          found.append(
+            KernelDiagnostic(
+              code: "TARWIN-K0001", position: place,
+              message:
+                "\(subject) runs in @AnyContext but calls a function value whose context is not declared"
+            ))
+        }
+      case .floatingPoint:
+        break
+      }
+    }
+    inProgress.remove(symbol)
+    visited[symbol] = found
+    return found
+  }
+
+  private mutating func call(
+    _ target: String, from subject: String, at place: SourcePosition?
+  ) -> [KernelDiagnostic] {
+    guard let callee = program.functions[target] else { return [] }
+    switch context(of: callee) {
+    case .anyContext, .asserted:
+      return []
+    case .inherited:
+      return violations(in: target)
+    case .sleepable:
+      let what =
+        callee.isForeign
+        ? "'\(callee.symbol)', which no annotation declares `anycontext`"
+        : "'\(callee.name)', which is @Sleepable"
+      return [
+        KernelDiagnostic(
+          code: "TARWIN-K0001", position: place,
+          message:
+            "\(subject) \(subject.hasPrefix("the conformance") ? "" : "runs in @AnyContext but ")calls \(what)"
+        )
+      ]
+    }
+  }
+
+  /// `Protocol.requirement` of a witness key such as `P.value!getter`.
+  static func requirement(_ key: String) -> (protocol: String, key: String) {
+    let base = key.split(separator: "!", maxSplits: 1, omittingEmptySubsequences: false)[0]
+    guard let dot = base.firstIndex(of: ".") else { return ("", String(base)) }
+    // A nested protocol is declared, and so recorded, by its last name.
+    var name = base[..<dot]
+    var rest = base[base.index(after: dot)...]
+    while let next = rest.firstIndex(of: "."), let first = rest.first, first.isUppercase,
+      rest[rest.index(after: next)...].first?.isLetter == true
+    {
+      name = rest[..<next]
+      rest = rest[rest.index(after: next)...]
+    }
+    return (String(name), "\(name).\(rest)")
+  }
+
+  /// A call that dispatches to one of `targets`: reported once, where the
+  /// call is, naming the first implementation that may block.
+  private mutating func dynamicCall(
+    _ targets: [String], of what: String, from subject: String, at place: SourcePosition?
+  ) -> [KernelDiagnostic] {
+    for target in targets {
+      guard let first = call(target, from: subject, at: place).first else { continue }
+      // The part of the message after "… runs in @AnyContext but ".
+      let words = first.message.split(separator: " ", omittingEmptySubsequences: false)
+      let cut = words.firstIndex(of: "but").map { $0 + 1 } ?? 0
+      let reason = words[cut...].joined(separator: " ")
+      let implementation = program.functions[target]?.name ?? target
+      return [
+        KernelDiagnostic(
+          code: "TARWIN-K0001", position: place,
+          message:
+            "\(subject) runs in @AnyContext but calls \(what), whose implementation '\(implementation)' \(reason)"
+        )
+      ]
+    }
+    return []
+  }
+
+  /// The witnesses a `witness_method` can reach. For a concrete type that
+  /// is its conformance; for a type parameter, every conformance of the
+  /// program, which is closed: Embedded Swift links no code at run time.
+  private func witnessTargets(key: String, type: String, in function: SILFunction) -> [String] {
+    guard let entries = program.witnesses[key] else { return [] }
+    let head = type.split(separator: ".", maxSplits: 1)[0]
+    let isParameter =
+      function.genericParameters.contains(String(head)) || head == "Self" || head.hasPrefix("τ")
+      || head.hasPrefix("@")
+    if !isParameter {
+      return entries.filter { $0.type == type }.map(\.symbol)
+    }
+    return entries.map(\.symbol)
+  }
+
+  /// Rule 3 (`TARWIN-K0001`): every `@AnyContext` function, and every
+  /// non-escaping closure handed to one, calls only `@AnyContext` code and
+  /// never builds sleeping allocation flags.
+  public mutating func contextDiagnostics() -> [KernelDiagnostic] {
+    var result: [KernelDiagnostic] = []
+    for symbol in program.order {
+      guard let function = program.functions[symbol], function.hasBody else { continue }
+      if context(of: function) == .anyContext { result += violations(in: symbol) }
+      for case .apply(let callee, let arguments, _) in function.events {
+        guard case .function(let target) = callee.origin, let target = program.functions[target],
+          !target.isForeign || annotations.anyContext.contains(target.symbol),
+          target.semantics.contains(KernelSemantics.anyContext)
+            || target.semantics.contains(KernelSemantics.anyContextAsserted)
+        else { continue }
+        for argument in arguments where argument.noEscape {
+          guard case .function(let passed) = argument.origin else { continue }
+          result += call(passed, from: "'\(target.name)'", at: program.functions[passed]?.position)
+        }
+      }
+    }
+    // A witness of an `@AnyContext` requirement is reached from code that
+    // may not block.
+    for key in program.witnesses.keys.sorted() {
+      let requirement = KernelContextChecker.requirement(key)
+      guard program.requirements[requirement.key] == true else { continue }
+      for entry in program.witnesses[key] ?? [] {
+        result += call(
+          entry.symbol,
+          from:
+            "the conformance of '\(entry.type)' to @AnyContext requirement '\(requirement.key)'",
+          at: program.functions[entry.symbol]?.position)
+      }
+    }
+    return unique(result)
+  }
+
+  /// Rule 2: floating-point and vector types appear only in functions
+  /// marked `@KernelFloatingPoint` and the closures written in them.
+  public func floatingPointDiagnostics() -> [KernelDiagnostic] {
+    var allowed: Set<String> = []
+    var work: [String] = []
+    for (symbol, function) in program.functions
+    where function.semantics.contains(KernelSemantics.floatingPoint) {
+      allowed.insert(symbol)
+      work.append(symbol)
+    }
+    while let symbol = work.popLast() {
+      for case .reference(let target, _) in program.functions[symbol]?.events ?? [] {
+        guard let callee = program.functions[target], KernelContextChecker.isClosure(callee),
+          allowed.insert(target).inserted
+        else { continue }
+        work.append(target)
+      }
+    }
+    var result: [KernelDiagnostic] = []
+    for symbol in program.order where !allowed.contains(symbol) {
+      guard let function = program.functions[symbol], function.hasBody else { continue }
+      for case .floatingPoint(let position) in function.events {
+        result.append(
+          KernelDiagnostic(
+            code: "", position: position ?? function.position,
+            message:
+              "'\(function.name)' uses a floating-point or vector type outside @KernelFloatingPoint"
+          ))
+      }
+    }
+    return unique(result)
+  }
+
+  /// Rule 5 (`TARWIN-K0002`): a function on a call cycle states its depth.
+  public func recursionDiagnostics() -> [KernelDiagnostic] {
+    // Tarjan's strongly connected components, iteratively: kernel call
+    // chains are far deeper than a host stack should be trusted with.
+    var indexOf: [String: Int] = [:]
+    var low: [String: Int] = [:]
+    var onStack: Set<String> = []
+    var stack: [String] = []
+    var next = 0
+    var result: [KernelDiagnostic] = []
+
+    // A closure is part of the function it is written in: what it calls,
+    // that function calls.
+    func edges(_ symbol: String) -> [String] {
+      var out: [String] = []
+      var bodies = [symbol]
+      var seen: Set<String> = [symbol]
+      while let body = bodies.popLast() {
+        for event in program.functions[body]?.events ?? [] {
+          switch event {
+          case .reference(let target, _):
+            if let callee = program.functions[target], callee.hasBody,
+              KernelContextChecker.isClosure(callee), seen.insert(target).inserted
+            {
+              bodies.append(target)
+            }
+          case .apply(let callee, _, _):
+            if case .function(let target) = callee.origin,
+              let callee = program.functions[target], callee.hasBody,
+              !KernelContextChecker.isClosure(callee)
+            {
+              out.append(target)
+            }
+          default:
+            break
+          }
+        }
+      }
+      return out
+    }
+
+    for root in program.order where indexOf[root] == nil {
+      guard let function = program.functions[root], function.hasBody,
+        !KernelContextChecker.isClosure(function)
+      else { continue }
+      var frames: [(symbol: String, edges: [String], next: Int)] = []
+      func open(_ symbol: String) {
+        indexOf[symbol] = next
+        low[symbol] = next
+        next += 1
+        stack.append(symbol)
+        onStack.insert(symbol)
+        frames.append((symbol, edges(symbol), 0))
+      }
+      open(root)
+      while !frames.isEmpty {
+        let top = frames.count - 1
+        let symbol = frames[top].symbol
+        if frames[top].next < frames[top].edges.count {
+          let target = frames[top].edges[frames[top].next]
+          frames[top].next += 1
+          if indexOf[target] == nil {
+            open(target)
+          } else if onStack.contains(target) {
+            low[symbol] = min(low[symbol]!, indexOf[target]!)
+          }
+          continue
+        }
+        frames.removeLast()
+        if let parent = frames.last?.symbol { low[parent] = min(low[parent]!, low[symbol]!) }
+        guard low[symbol] == indexOf[symbol] else { continue }
+        var component: [String] = []
+        while let member = stack.popLast() {
+          onStack.remove(member)
+          component.append(member)
+          if member == symbol { break }
+        }
+        let recursive = component.count > 1 || edges(symbol).contains(symbol)
+        guard recursive else { continue }
+        for member in component.reversed() {
+          guard let function = program.functions[member] else { continue }
+          // The stack analysis (kcore `StackAnalysis`) bounds direct
+          // recursion only; a cycle through several functions has no
+          // bound it can use, so it is refused whatever it states.
+          if component.count > 1 {
+            result.append(
+              KernelDiagnostic(
+                code: "TARWIN-K0002", position: function.position,
+                message:
+                  "'\(function.name)' is on a call cycle through \(component.count) functions; only direct recursion can state a depth bound"
+              ))
+          } else if !function.semantics.contains(where: {
+            $0.hasPrefix(KernelSemantics.recursionBoundPrefix)
+              && (Int($0.dropFirst(KernelSemantics.recursionBoundPrefix.count)) ?? 0) > 0
+          }) {
+            result.append(
+              KernelDiagnostic(
+                code: "TARWIN-K0002", position: function.position,
+                message: "'\(function.name)' is recursive without a stated depth bound"))
+          }
+        }
+      }
+    }
+    return unique(result)
+  }
+
+  /// The stated recursion bounds, by symbol, for the stack-depth analysis.
+  public func recursionBounds() -> [(symbol: String, activations: Int)] {
+    var result: [(symbol: String, activations: Int)] = []
+    for symbol in program.order {
+      for value in program.functions[symbol]?.semantics ?? []
+      where value.hasPrefix(KernelSemantics.recursionBoundPrefix) {
+        if let bound = Int(value.dropFirst(KernelSemantics.recursionBoundPrefix.count)), bound > 0 {
+          result.append((symbol, bound))
+        }
+      }
+    }
+    return result
+  }
+
+  private func unique(_ diagnostics: [KernelDiagnostic]) -> [KernelDiagnostic] {
+    var seen: Set<KernelDiagnostic> = []
+    return diagnostics.filter { seen.insert($0).inserted }
+  }
+}

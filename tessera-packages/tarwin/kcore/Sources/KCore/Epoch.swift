@@ -26,6 +26,7 @@
 /// reservation for an already established outer reader. It therefore helps
 /// complete the validation (or moves an obsolete transitional epoch forward)
 /// and only increments a depth in the established range.
+@safe
 public struct KernelEpochDomain: ~Copyable, @unchecked Sendable {
   public static let inactiveSlotValue: UInt64 = 0
   public static let maximumEpoch: UInt64 = (UInt64(1) << 55) - 1
@@ -44,9 +45,13 @@ public struct KernelEpochDomain: ~Copyable, @unchecked Sendable {
   /// pinned, naturally aligned atomic words, one per online CPU, and every CPU
   /// must access only its own slot. They must remain inactive whenever that
   /// CPU is outside an epoch read critical section.
+  // Invariant: The caller of this `@unsafe` initializer vouches that `slots`
+  // are initialized atomic words pinned for the domain's lifetime; `cpuCount <=
+  // slots.count` is checked here.
+  @_semantics("tarwin.context.any")
   @unsafe public init?(slots: UnsafeMutableBufferPointer<KernelAtomicUInt64>, cpuCount: Int) {
     guard cpuCount > 0, cpuCount <= slots.count else { return nil }
-    self.slots = slots
+    unsafe self.slots = unsafe slots
     self.cpuCount = cpuCount
   }
 
@@ -54,6 +59,10 @@ public struct KernelEpochDomain: ~Copyable, @unchecked Sendable {
   /// helper; the backing storage must be unaliased, zero ownership must already
   /// be established by the caller, and the returned buffer must later be
   /// deinitialized exactly once before the storage is reused.
+  // Invariant: The caller of this `@unsafe` function vouches that `storage` is
+  // unaliased raw memory; the size and alignment for `cpuCount` slots are
+  // checked before any slot is initialized.
+  @_semantics("tarwin.context.any")
   @unsafe public static func initializeSlots(
     _ storage: UnsafeMutableRawBufferPointer, cpuCount: Int
   ) -> UnsafeMutableBufferPointer<KernelAtomicUInt64>? {
@@ -61,30 +70,40 @@ public struct KernelEpochDomain: ~Copyable, @unchecked Sendable {
       UInt(bitPattern: base) & UInt(MemoryLayout<UInt64>.alignment - 1) == 0,
       storage.count / MemoryLayout<UInt64>.size >= cpuCount
     else { return nil }
-    let slots = storage.bindMemory(to: KernelAtomicUInt64.self)
+    let slots = unsafe storage.bindMemory(to: KernelAtomicUInt64.self)
     guard let slotBase = slots.baseAddress else { return nil }
     for cpu in 0..<cpuCount {
-      slotBase.advanced(by: cpu).initialize(to: KernelAtomicUInt64(inactiveSlotValue))
+      unsafe slotBase.advanced(by: cpu).initialize(to: KernelAtomicUInt64(inactiveSlotValue))
     }
-    return UnsafeMutableBufferPointer(start: slotBase, count: cpuCount)
+    return unsafe UnsafeMutableBufferPointer(start: slotBase, count: cpuCount)
   }
 
   /// Deinitialize slots previously initialized by `initializeSlots`. All CPUs
   /// must have left the domain and no further reclamation scan may be active.
-  @unsafe public static func deinitializeSlots(_ slots: UnsafeMutableBufferPointer<KernelAtomicUInt64>) {
+  // Invariant: The caller of this `@unsafe` function vouches that `slots` came
+  // from `initializeSlots` and that no domain still uses them.
+  @_semantics("tarwin.context.any")
+  @unsafe public static func deinitializeSlots(
+    _ slots: UnsafeMutableBufferPointer<KernelAtomicUInt64>
+  ) {
     guard let base = slots.baseAddress else { return }
-    base.deinitialize(count: slots.count)
+    unsafe base.deinitialize(count: slots.count)
   }
 
+  // Invariant: `cpu` is checked against `cpuCount`, which the initializer
+  // checked against `slots.count`.
+  @_semantics("tarwin.context.any")
   private func slot(_ cpu: Int) -> UnsafeMutablePointer<KernelAtomicUInt64>? {
-    guard cpu >= 0, cpu < cpuCount, let base = slots.baseAddress else { return nil }
-    return base.advanced(by: cpu)
+    guard cpu >= 0, cpu < cpuCount, let base = unsafe slots.baseAddress else { return nil }
+    return unsafe base.advanced(by: cpu)
   }
 
+  @_semantics("tarwin.context.any")
   private static func encode(epoch: UInt64, depth: UInt8) -> UInt64 {
     activeBit | UInt64(depth) << 55 | epoch
   }
 
+  @_semantics("tarwin.context.any")
   private static func decodeActive(_ state: UInt64) -> (epoch: UInt64, depth: UInt8)? {
     guard state & activeBit != 0 else { return nil }
     let depth = UInt8((state & depthMask) >> 55)
@@ -109,16 +128,21 @@ public struct KernelEpochDomain: ~Copyable, @unchecked Sendable {
   /// global epoch after observing the slot, then convert depth 255 to one
   /// established reader. Only after that conversion may an enter increment the
   /// nesting count and return.
+  // Invariant: `slot(_:)` returns a pointer inside `slots` (CPU index range-
+  // checked) or nil. The slots are initialized atomic words pinned for the
+  // domain's lifetime per the initializer's contract and are accessed only
+  // through atomic operations, so concurrent CPUs may touch them.
+  @_semantics("tarwin.context.any")
   public borrowing func enter(cpu: Int) -> UInt64? {
-    guard let slot = slot(cpu) else { return nil }
+    guard let slot = unsafe slot(cpu) else { return nil }
     while true {
-      let state = slot.pointee.loadSeqCst()
+      let state = unsafe slot.pointee.loadSeqCst()
 
       if state == Self.inactiveSlotValue {
         let currentEpoch = globalEpoch.loadSeqCst()
         guard currentEpoch < Self.maximumEpoch else { return nil }
         let desired = Self.encode(epoch: currentEpoch, depth: Self.transitionalDepth)
-        _ = slot.pointee.compareExchangeSeqCst(expected: state, desired: desired)
+        _ = unsafe slot.pointee.compareExchangeSeqCst(expected: state, desired: desired)
         continue
       }
 
@@ -132,7 +156,7 @@ public struct KernelEpochDomain: ~Copyable, @unchecked Sendable {
           // No reader has returned through this reservation, so moving its
           // epoch forward cannot abandon protection for a live access.
           let refreshed = Self.encode(epoch: currentEpoch, depth: Self.transitionalDepth)
-          _ = slot.pointee.compareExchangeSeqCst(expected: state, desired: refreshed)
+          _ = unsafe slot.pointee.compareExchangeSeqCst(expected: state, desired: refreshed)
           continue
         }
 
@@ -141,7 +165,9 @@ public struct KernelEpochDomain: ~Copyable, @unchecked Sendable {
         // observes this publication or its epoch advance would have been
         // visible here. Conversion publishes that proof to every nested enter.
         let established = Self.encode(epoch: active.epoch, depth: 1)
-        if slot.pointee.compareExchangeSeqCst(expected: state, desired: established).exchanged {
+        if unsafe slot.pointee.compareExchangeSeqCst(expected: state, desired: established)
+          .exchanged
+        {
           return active.epoch
         }
         continue
@@ -154,7 +180,7 @@ public struct KernelEpochDomain: ~Copyable, @unchecked Sendable {
       // If the slot changed under an interrupting nested enter/exit, retry the
       // whole compare-exchange rather than assuming a depth that no longer
       // exists.
-      if slot.pointee.compareExchangeSeqCst(
+      if unsafe slot.pointee.compareExchangeSeqCst(
         expected: state, desired: state &+ Self.depthUnit
       ).exchanged {
         return active.epoch
@@ -166,18 +192,24 @@ public struct KernelEpochDomain: ~Copyable, @unchecked Sendable {
   /// live outermost enrollment; mismatch is a caller bug and fails rather than
   /// clearing another reader's protection. Nested exits only decrement the
   /// depth; the outermost exit publishes the inactive slot with seq-cst order.
+  // Invariant: `slot(_:)` returns a pointer inside `slots` (CPU index range-
+  // checked) or nil. The slots are initialized atomic words pinned for the
+  // domain's lifetime per the initializer's contract and are accessed only
+  // through atomic operations, so concurrent CPUs may touch them.
   @discardableResult
+  @_semantics("tarwin.context.any")
   public borrowing func exit(cpu: Int, epoch: UInt64) -> Bool {
-    guard epoch < Self.maximumEpoch, let slot = slot(cpu) else { return false }
+    guard epoch < Self.maximumEpoch, let slot = unsafe slot(cpu) else { return false }
     while true {
-      let state = slot.pointee.loadSeqCst()
+      let state = unsafe slot.pointee.loadSeqCst()
       guard let active = Self.decodeActive(state), active.epoch == epoch,
         active.depth != Self.transitionalDepth
       else { return false }
-      let desired = active.depth == 1
+      let desired =
+        active.depth == 1
         ? Self.inactiveSlotValue
         : state &- Self.depthUnit
-      if slot.pointee.compareExchangeSeqCst(expected: state, desired: desired).exchanged {
+      if unsafe slot.pointee.compareExchangeSeqCst(expected: state, desired: desired).exchanged {
         return true
       }
     }
@@ -186,6 +218,7 @@ public struct KernelEpochDomain: ~Copyable, @unchecked Sendable {
   /// Execute a bounded read critical section. The body runs only after the
   /// seq-cst enrollment has closed the scanner race and before the slot's
   /// nesting depth is released.
+  @_semantics("tarwin.context.any")
   public borrowing func withReader<R: ~Copyable>(cpu: Int, _ body: () -> R) -> R? {
     guard let epoch = enter(cpu: cpu) else { return nil }
     defer {
@@ -201,6 +234,7 @@ public struct KernelEpochDomain: ~Copyable, @unchecked Sendable {
   /// exhausted and the kernel composition must not continue recycling memory
   /// through this domain.
   @discardableResult
+  @_semantics("tarwin.context.any")
   public borrowing func advanceEpoch() -> Bool {
     while true {
       let current = globalEpoch.loadSeqCst()
@@ -213,6 +247,7 @@ public struct KernelEpochDomain: ~Copyable, @unchecked Sendable {
 
   /// The epoch to stamp on an object when it is logically unlinked. The
   /// caller must already have made the object unreachable to new readers.
+  @_semantics("tarwin.context.any")
   public borrowing func retirementEpoch() -> UInt64? {
     let epoch = globalEpoch.loadAcquire()
     return epoch < Self.maximumEpoch ? epoch : nil
@@ -222,12 +257,16 @@ public struct KernelEpochDomain: ~Copyable, @unchecked Sendable {
   /// This scan is O(number of online CPUs), exact and allocation-free. It is
   /// deliberately conservative about readers in the retirement epoch even
   /// when they enrolled after unlinking; that costs latency, never safety.
+  // Invariant: Visits slots `0..<cpuCount`, which the initializer checked
+  // against `slots.count`; they are pinned initialized atomic words read only
+  // through atomic loads.
+  @_semantics("tarwin.context.any")
   public borrowing func canReclaim(retiredAt epoch: UInt64) -> Bool {
     guard epoch < Self.maximumEpoch, globalEpoch.loadSeqCst() > epoch,
-      let base = slots.baseAddress
+      let base = unsafe slots.baseAddress
     else { return false }
     for cpu in 0..<cpuCount {
-      let state = base.advanced(by: cpu).pointee.loadSeqCst()
+      let state = unsafe base.advanced(by: cpu).pointee.loadSeqCst()
       if state == Self.inactiveSlotValue { continue }
       guard let active = Self.decodeActive(state) else { return false }
       if active.epoch <= epoch { return false }
@@ -237,9 +276,14 @@ public struct KernelEpochDomain: ~Copyable, @unchecked Sendable {
 
   /// Diagnostic snapshot used by tests and kernel debug checks. The outer nil
   /// means an invalid CPU or corrupt slot; an inner nil means inactive.
+  // Invariant: `slot(_:)` returns a pointer inside `slots` (CPU index range-
+  // checked) or nil. The slots are initialized atomic words pinned for the
+  // domain's lifetime per the initializer's contract and are accessed only
+  // through atomic operations, so concurrent CPUs may touch them.
+  @_semantics("tarwin.context.any")
   public borrowing func readerEpoch(cpu: Int) -> UInt64?? {
-    guard let slot = slot(cpu) else { return nil }
-    let state = slot.pointee.loadSeqCst()
+    guard let slot = unsafe slot(cpu) else { return nil }
+    let state = unsafe slot.pointee.loadSeqCst()
     if state == Self.inactiveSlotValue { return .some(nil) }
     guard let active = Self.decodeActive(state) else { return nil }
     return .some(active.epoch)
@@ -248,9 +292,14 @@ public struct KernelEpochDomain: ~Copyable, @unchecked Sendable {
   /// Diagnostic nesting depth used by tests and kernel debug checks. Zero is
   /// inactive, 255 is a transient unvalidated enrollment, and nil is an
   /// invalid CPU or corrupt slot.
+  // Invariant: `slot(_:)` returns a pointer inside `slots` (CPU index range-
+  // checked) or nil. The slots are initialized atomic words pinned for the
+  // domain's lifetime per the initializer's contract and are accessed only
+  // through atomic operations, so concurrent CPUs may touch them.
+  @_semantics("tarwin.context.any")
   public borrowing func readerNestingDepth(cpu: Int) -> UInt8? {
-    guard let slot = slot(cpu) else { return nil }
-    let state = slot.pointee.loadSeqCst()
+    guard let slot = unsafe slot(cpu) else { return nil }
+    let state = unsafe slot.pointee.loadSeqCst()
     if state == Self.inactiveSlotValue { return 0 }
     guard let active = Self.decodeActive(state) else { return nil }
     return active.depth

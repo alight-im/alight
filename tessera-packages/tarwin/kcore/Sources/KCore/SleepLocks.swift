@@ -21,11 +21,17 @@ import Builtin
 /// interrupted by a scheduler-defined primitive) without sleeping through the
 /// state transition.
 public protocol KernelSleepLockBackend {
+  @_semantics("tarwin.context.any")
   func currentOwnerToken() -> UInt32?
+  @_semantics("tarwin.context.any")
   func ownerCanSpin(_ ownerToken: UInt32) -> Bool
+  @_semantics("tarwin.context.any")
   func spinPause()
+  @_semantics("tarwin.context.sleepable")
   func wait32(wordAddress: UInt, expected: UInt32, ownerToken: UInt32) -> Bool
+  @_semantics("tarwin.context.sleepable")
   func wait64(wordAddress: UInt, expected: UInt64) -> Bool
+  @_semantics("tarwin.context.any")
   func wake(wordAddress: UInt, count: UInt32) -> UInt32
 }
 
@@ -41,21 +47,27 @@ public protocol KernelSleepLockBackend {
 /// without making the expected word stale. All operations are fixed-storage
 /// and allocate nothing.
 public struct KernelMutex<Backend: KernelSleepLockBackend>: ~Copyable {
+  @_semantics("tarwin.context.any")
   private static var waitersBit: UInt32 { 0x8000_0000 }
+  @_semantics("tarwin.context.any")
   private static var ownerMask: UInt32 { 0x7fff_ffff }
+  @_semantics("tarwin.context.any")
   private static var adaptiveSpinLimit: Int { 64 }
 
   private let backend: Backend
   private let state = KernelAtomicUInt32(0)
 
+  @_semantics("tarwin.context.any")
   public init(backend: Backend) {
     self.backend = backend
   }
 
+  @_semantics("tarwin.context.any")
   public static func validOwnerToken(_ token: UInt32) -> Bool {
     token != 0 && token & Self.waitersBit == 0
   }
 
+  @_semantics("tarwin.context.any")
   private func ownerToken() -> UInt32? {
     guard let token = backend.currentOwnerToken(), Self.validOwnerToken(token)
     else { return nil }
@@ -63,6 +75,7 @@ public struct KernelMutex<Backend: KernelSleepLockBackend>: ~Copyable {
   }
 
   /// Try to acquire without spinning or sleeping.
+  @_semantics("tarwin.context.any")
   public borrowing func tryLock() -> Bool {
     guard let token = ownerToken() else { return false }
     let observed = state.loadAcquire()
@@ -72,6 +85,11 @@ public struct KernelMutex<Backend: KernelSleepLockBackend>: ~Copyable {
 
   /// Acquire the mutex, returning false only when the scheduler boundary cannot
   /// supply a valid current-owner token. Recursive locking is a caller bug.
+  // Invariant: The word address handed to the backend is that of this lock's
+  // own atomic word, which lives as long as the borrow of `self` this call
+  // holds; the backend uses it only as a wait-queue key and for the compare it
+  // documents.
+  @_semantics("tarwin.context.sleepable")
   public borrowing func lock() -> Bool {
     guard let token = ownerToken() else { return false }
 
@@ -108,7 +126,7 @@ public struct KernelMutex<Backend: KernelSleepLockBackend>: ~Copyable {
         expected = observed | Self.waitersBit
       }
 
-      _ = backend.wait32(
+      _ = unsafe backend.wait32(
         wordAddress: state.waitQueueAddress, expected: expected, ownerToken: owner)
     }
   }
@@ -116,6 +134,11 @@ public struct KernelMutex<Backend: KernelSleepLockBackend>: ~Copyable {
   /// Release the mutex. Bit 31 records demand only until unlock; woken waiters
   /// publish it again if they lose the ownership race, so no separate handoff
   /// owner exists and no waiter's identity is forged by the unlocking thread.
+  // Invariant: The word address handed to the backend is that of this lock's
+  // own atomic word, which lives as long as the borrow of `self` this call
+  // holds; the backend uses it only as a wait-queue key and for the compare it
+  // documents.
+  @_semantics("tarwin.context.any")
   public borrowing func unlock() {
     guard let token = ownerToken() else {
       preconditionFailure("KernelMutex unlocked without a valid owner token")
@@ -127,13 +150,14 @@ public struct KernelMutex<Backend: KernelSleepLockBackend>: ~Copyable {
         "KernelMutex unlocked by a non-owner")
       if state.compareExchangeAcqRel(expected: observed, desired: 0).exchanged {
         if observed & Self.waitersBit != 0 {
-          _ = backend.wake(wordAddress: state.waitQueueAddress, count: 1)
+          _ = unsafe backend.wake(wordAddress: state.waitQueueAddress, count: 1)
         }
         return
       }
     }
   }
 
+  @_semantics("tarwin.context.sleepable")
   public borrowing func withLock<R: ~Copyable>(_ body: () -> R) -> R? {
     guard lock() else { return nil }
     defer { unlock() }
@@ -147,8 +171,13 @@ extension KernelAtomicUInt32 {
   /// a thread can queue on it; this address carries no lifetime ownership and
   /// must never be dereferenced directly outside the scheduler's atomic-word
   /// implementation.
+  // Invariant: Takes the address of this atomic's own storage word and converts
+  // it to an integer; nothing is dereferenced. The address is meaningful only
+  // while the atomic is pinned, which the caller of this `@unsafe` property
+  // vouches.
+  @_semantics("tarwin.context.any")
   @unsafe public var waitQueueAddress: UInt {
-    UInt(bitPattern: UnsafeMutablePointer<UInt32>(Builtin.addressOfRawLayout(self)))
+    unsafe UInt(bitPattern: UnsafeMutablePointer<UInt32>(Builtin.addressOfRawLayout(self)))
   }
 }
 
@@ -158,7 +187,12 @@ extension KernelAtomicUInt64 {
   /// thread can queue on it; this address carries no lifetime ownership and
   /// must never be dereferenced directly outside the scheduler's atomic-word
   /// implementation.
+  // Invariant: Takes the address of this atomic's own storage word and converts
+  // it to an integer; nothing is dereferenced. The address is meaningful only
+  // while the atomic is pinned, which the caller of this `@unsafe` property
+  // vouches.
+  @_semantics("tarwin.context.any")
   @unsafe public var waitQueueAddress: UInt {
-    UInt(bitPattern: UnsafeMutablePointer<UInt64>(Builtin.addressOfRawLayout(self)))
+    unsafe UInt(bitPattern: UnsafeMutablePointer<UInt64>(Builtin.addressOfRawLayout(self)))
   }
 }

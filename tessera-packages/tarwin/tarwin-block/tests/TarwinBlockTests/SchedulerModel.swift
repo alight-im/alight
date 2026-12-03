@@ -1,0 +1,243 @@
+import TarwinBlockWire
+import XCTest
+
+@testable import TarwinBlock
+
+/// The §20.2 ordering rule written the obvious way: every decision rereads
+/// every scheduled operation. The scheduler must issue exactly what this
+/// model issues, whatever index it keeps to avoid the rereading.
+private struct SchedulerModel {
+  struct Entry {
+    var command: BlockCommand
+    var id: UInt64
+    var issued = false
+    var replay = false
+  }
+
+  var entries: [Entry] = []
+  let depth: UInt32
+
+  func next(_ queue: UInt32, foregroundBlocks: UInt64, backgroundBlocks: UInt64) -> UInt64 {
+    let foreground = entries.contains { priority($0.command.qos) >= priority(.initiated) }
+    let measured = foregroundBlocks != 0 || backgroundBlocks != 0
+    let threshold = foregroundBlocks / 7 + (foregroundBlocks % 7 == 0 ? 0 : 1)
+    let throttled = foreground && measured && backgroundBlocks >= threshold
+    let belowFloor = foreground && measured && backgroundBlocks < threshold
+    let mine = entries.filter { $0.command.queue == queue }
+    let active = mine.filter(\.issued)
+    if active.count >= Int(depth) { return 0 }
+    let lowInFlight = active.contains {
+      $0.command.qos == .utility || $0.command.qos == .background
+    }
+    let pendingBackground = mine.contains { !$0.issued && $0.command.qos == .background }
+    let deficit = pendingBackground && !lowInFlight && belowFloor
+    var best: UInt64 = 0
+    var rank = -1
+    for entry in mine where !entry.issued {
+      let qos = entry.command.qos
+      if !entry.replay {
+        if (qos == .utility || qos == .background) && lowInFlight { continue }
+        let awaited = entries.contains {
+          $0.id > entry.id && conflicts(entry.command, $0.command)
+        }
+        if qos == .background && throttled && !awaited { continue }
+        if deficit && depth > 1 && qos != .background && active.count + 1 >= Int(depth) {
+          continue
+        }
+      }
+      let blocked = entries.contains { earlier in
+        earlier.id < entry.id
+          && (conflicts(earlier.command, entry.command)
+            || (entry.replay && earlier.replay && !earlier.issued))
+      }
+      if blocked { continue }
+      var score = entry.replay ? 11 : priority(qos) * 2
+      if deficit && depth == 1 && qos == .background && !entry.replay { score = 9 }
+      if score > rank || (score == rank && entry.id < best) {
+        best = entry.id
+        rank = score
+      }
+    }
+    return best
+  }
+}
+
+final class SchedulerModelTests: XCTestCase {
+  private struct Random {
+    var state: UInt64
+    mutating func next(_ bound: Int) -> Int {
+      state = state &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
+      return Int((state >> 33) % UInt64(bound))
+    }
+  }
+
+  private func run(
+    seed: UInt64, depth: UInt32, queues: UInt32, slots: Int, steps: Int, mostlyBackground: Bool
+  ) {
+    let slab = BlockTestSlotSlab(count: slots)
+    let limits = BlockLimits(
+      capacity: 96, blockBytes: 512, maxVectors: 8, flush: true, fua: true, discard: true,
+      zero: true, readOnly: false, atomicUnit: 1)!
+    var queue = BlockQueue(
+      limits: limits, queueCount: queues, pendingLimit: slots, depth: depth, slots: slab.slots)!
+    var model = SchedulerModel(depth: depth)
+    var random = Random(state: seed)
+    // The second mix leaves Background work as the only candidate often
+    // enough to exercise its throttle, floor and waiting rules.
+    let classes: [IoQos] =
+      mostlyBackground
+      ? [.background, .background, .background, .background, .background, .interactive]
+      : [.background, .utility, .standard, .initiated, .interactive, .deadline]
+    let operations: [BlockOp] = [.read, .read, .read, .write, .write, .discard, .fua]
+
+    for step in 0..<steps {
+      let choice = random.next(100)
+      if choice < 40 {
+        let flush = random.next(12) == 0
+        let lba = UInt64(random.next(80))
+        let command = BlockCommand(
+          op: flush ? .flush : operations[random.next(operations.count)],
+          lba: flush ? 0 : lba, blocks: flush ? 0 : UInt64(1 + random.next(8)),
+          qos: classes[random.next(classes.count)], queue: UInt32(random.next(Int(queues))))
+        let id = queue.enqueue(command)
+        XCTAssertEqual(id != 0, model.entries.count < slots, "seed \(seed) step \(step)")
+        if id != 0 { model.entries.append(.init(command: command, id: id)) }
+      } else if choice < 75 {
+        let lane = UInt32(random.next(Int(queues)))
+        let expected = model.next(
+          lane, foregroundBlocks: queue.bandwidthForeground,
+          backgroundBlocks: queue.bandwidthBackground)
+        let issued = queue.dispatch(lane)
+        XCTAssertEqual(issued, expected, "seed \(seed) step \(step) queue \(lane)")
+        guard issued == expected else { return }
+        if let at = model.entries.firstIndex(where: { $0.id == issued }) {
+          model.entries[at].issued = true
+        }
+      } else if choice < 95 {
+        let issued = model.entries.indices.filter { model.entries[$0].issued }
+        guard !issued.isEmpty else { continue }
+        let entry = model.entries.remove(at: issued[random.next(issued.count)])
+        XCTAssertTrue(
+          queue.complete(entry.command.queue, queue.epoch, entry.id), "seed \(seed) step \(step)")
+      } else if choice < 98 {
+        // A cancelled or retired operation leaves from either state.
+        guard !model.entries.isEmpty else { continue }
+        let entry = model.entries.remove(at: random.next(model.entries.count))
+        queue.clearSchedulerIdentity(at: queue.index(of: entry.id)!)
+      } else {
+        XCTAssertTrue(queue.restart())
+        for at in model.entries.indices {
+          model.entries[at].issued = false
+          model.entries[at].replay = true
+        }
+      }
+      XCTAssertEqual(queue.count, model.entries.count, "seed \(seed) step \(step)")
+    }
+    // Whatever is left drains completely, in the model's order.
+    for entry in model.entries where entry.issued {
+      XCTAssertTrue(queue.complete(entry.command.queue, queue.epoch, entry.id))
+    }
+    model.entries.removeAll(where: \.issued)
+    var stalled = 0
+    while !model.entries.isEmpty && stalled < 2 {
+      var moved = false
+      for lane in 0..<queues {
+        let expected = model.next(
+          lane, foregroundBlocks: queue.bandwidthForeground,
+          backgroundBlocks: queue.bandwidthBackground)
+        XCTAssertEqual(queue.dispatch(lane), expected, "seed \(seed) drain")
+        if expected != 0 {
+          XCTAssertTrue(queue.complete(lane, queue.epoch, expected))
+          model.entries.removeAll { $0.id == expected }
+          moved = true
+        }
+      }
+      stalled = moved ? 0 : stalled + 1
+    }
+    XCTAssertTrue(model.entries.isEmpty, "seed \(seed): work stayed blocked")
+    XCTAssertEqual(queue.count, 0)
+  }
+
+  func testSchedulerIssuesWhatTheRuleIssuesOnRandomWorkloads() {
+    var seed: UInt64 = 1
+    for depth: UInt32 in [1, 2, 4] {
+      for queues: UInt32 in [1, 3] {
+        for _ in 0..<12 {
+          seed &+= 0x9e37_79b9_7f4a_7c15
+          run(
+            seed: seed, depth: depth, queues: queues, slots: 40, steps: 3_000,
+            mostlyBackground: seed % 2 == 0)
+        }
+      }
+    }
+  }
+
+  private func wide() -> BlockLimits {
+    BlockLimits(
+      capacity: 4096, blockBytes: 512, maxVectors: 8, flush: true, fua: true, discard: true,
+      zero: true, readOnly: false, atomicUnit: 1)!
+  }
+
+  /// Put Background at or above its share of the completed-block window.
+  private func saturateBackground(_ queue: inout BlockQueue) {
+    for (qos, lba) in [(IoQos.interactive, UInt64(2000)), (.background, 2100)] {
+      let id = queue.enqueue(BlockCommand(op: .read, lba: lba, blocks: 8, qos: qos, queue: 0))
+      XCTAssertEqual(queue.dispatch(0), id)
+      XCTAssertTrue(queue.complete(0, queue.epoch, id))
+    }
+  }
+
+  func testThrottledBackgroundWorkStillLeavesWhenForegroundWorkWaitsOnIt() {
+    let slab = BlockTestSlotSlab(count: 8)
+    var queue = BlockQueue(
+      limits: wide(), queueCount: 1, pendingLimit: 8, depth: 2, slots: slab.slots)!
+    saturateBackground(&queue)
+    let unrelated = queue.enqueue(
+      BlockCommand(op: .write, lba: 64, blocks: 8, qos: .background, queue: 0))
+    let write = queue.enqueue(
+      BlockCommand(op: .write, lba: 0, blocks: 8, qos: .background, queue: 0))
+    let read = queue.enqueue(
+      BlockCommand(op: .read, lba: 4, blocks: 1, qos: .interactive, queue: 0))
+    // The read may not pass the write it overlaps, so the write goes first
+    // although Background is over its share; the unrelated one stays held.
+    XCTAssertEqual(queue.dispatch(0), write)
+    XCTAssertEqual(queue.dispatch(0), 0)
+    XCTAssertTrue(queue.complete(0, queue.epoch, write))
+    XCTAssertEqual(queue.dispatch(0), read)
+    XCTAssertEqual(queue.dispatch(0), 0)
+    XCTAssertTrue(queue.complete(0, queue.epoch, read))
+    XCTAssertEqual(queue.dispatch(0), unrelated)
+  }
+
+  func testReplaysLeaveInOrderWhateverTheirClass() {
+    let slab = BlockTestSlotSlab(count: 8)
+    var queue = BlockQueue(
+      limits: wide(), queueCount: 1, pendingLimit: 8, depth: 1, slots: slab.slots)!
+    saturateBackground(&queue)
+    let background = queue.enqueue(
+      BlockCommand(op: .write, lba: 64, blocks: 8, qos: .background, queue: 0))
+    let foreground = queue.enqueue(
+      BlockCommand(op: .read, lba: 0, blocks: 8, qos: .interactive, queue: 0))
+    XCTAssertTrue(queue.restart())
+    XCTAssertEqual(queue.dispatch(0), background)
+    XCTAssertTrue(queue.complete(0, queue.epoch, background))
+    XCTAssertEqual(queue.dispatch(0), foreground)
+  }
+
+  func testSlabMustHoldOneSlotForEachHardwareQueue() {
+    let slab = BlockTestSlotSlab(count: 2)
+    let limits = BlockLimits(
+      capacity: 96, blockBytes: 512, maxVectors: 8, flush: true, fua: true, discard: true,
+      zero: true, readOnly: false, atomicUnit: 1)!
+    func accepted(_ queues: UInt32) -> Bool {
+      if BlockQueue(
+        limits: limits, queueCount: queues, pendingLimit: 2, depth: 1, slots: slab.slots) != nil
+      {
+        return true
+      }
+      return false
+    }
+    XCTAssertFalse(accepted(3))
+    XCTAssertTrue(accepted(2))
+  }
+}

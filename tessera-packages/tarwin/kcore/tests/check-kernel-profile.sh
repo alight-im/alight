@@ -1,0 +1,117 @@
+#!/bin/sh
+# Tarwin section 8.1: run the kernel profile check (TARWIN-K0001 context
+# discipline, TARWIN-K0003 unsafe invariants, the floating-point rule and
+# the recursion bound) on what the compiler emits. A fixture proves each
+# refusal; the last case holds kcore itself, built as the kernel builds it,
+# to the profile.
+set -eu
+
+here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+root=$(CDPATH= cd -- "$here/.." && pwd)
+out=$(mktemp -d)
+trap 'rm -rf "$out"' EXIT HUP INT TERM
+
+if [ -n "${TARWIN_KERNEL_CHECK_TOOL:-}" ]; then
+  tool=$TARWIN_KERNEL_CHECK_TOOL
+else
+  scratch=${TARWIN_KERNEL_CHECK_SCRATCH:-$out/build}
+  nice -n 10 swift build -j 2 --package-path "$root" --scratch-path "$scratch" \
+    --product tarwin-kernel-check >"$out/build.log" 2>&1 || { cat "$out/build.log"; exit 1; }
+  tool=$(swift build --package-path "$root" --scratch-path "$scratch" --show-bin-path)/tarwin-kernel-check
+fi
+
+source=$here/KernelProfileFixture/Fixture.swift
+fixture() { # name, swiftc defines...
+  name=$1; shift
+  nice -n 10 swiftc -wmo -parse-as-library -strict-memory-safety -module-name Fixture "$@" \
+    -emit-silgen -Xllvm -sil-print-debuginfo "$source" -o "$out/$name.sil" 2>"$out/$name.log" \
+    || { cat "$out/$name.log" >&2; exit 1; }
+}
+check() { # name, tool arguments...
+  name=$1; shift
+  "$tool" --module Fixture --sil "$out/$name.sil" --source "$source" "$@"
+}
+refused() { # name, code, expected text, tool arguments...
+  name=$1; code=$2; expected=$3; shift 3
+  if check "$name" "$@" >"$out/log" 2>&1; then
+    echo "kernel profile check accepted $name" >&2; exit 1
+  fi
+  grep -F "error: $code" "$out/log" >/dev/null || { cat "$out/log" >&2; exit 1; }
+  grep -F "$expected" "$out/log" >/dev/null || { cat "$out/log" >&2; exit 1; }
+  # One broken rule, one diagnostic: nothing else in the fixture is refused.
+  [ "$(grep -c 'error:' "$out/log")" = "${count:-1}" ] || { cat "$out/log" >&2; exit 1; }
+}
+
+# The fixture as written keeps the profile.
+fixture clean
+check clean
+
+fixture direct -DDIRECT_CALL
+refused direct TARWIN-K0001 "'breaksDirect()' runs in @AnyContext but calls 'sleeps()', which is @Sleepable"
+
+fixture closure -DCLOSURE_CALL
+refused closure TARWIN-K0001 "'closure #1 in breaksInClosure(_:)' runs in @AnyContext but calls 'sleeps()'"
+
+fixture passed -DPASSED_CLOSURE
+refused passed TARWIN-K0001 "'closure #1 in breaksPassedClosure(_:)' runs in @AnyContext but calls 'sleeps()'"
+
+fixture flags -DSLEEPING_FLAGS
+refused flags TARWIN-K0001 "'breaksFlags()' runs in @AnyContext but allocates with sleeping flags"
+
+fixture requirement -DREQUIREMENT
+refused requirement TARWIN-K0001 "calls requirement 'Lock.lockSleeping', which is @Sleepable"
+
+# A witness of an @AnyContext requirement is held to it. Declaring the
+# sleeping witness @AnyContext is refused in its own body instead.
+fixture witness -DWITNESS_SLEEPS
+refused witness TARWIN-K0001 "'Spin.lockSleeping()' runs in @AnyContext but calls 'sleeps()'"
+
+fixture value -DFUNCTION_VALUE
+refused value TARWIN-K0001 "calls a function value whose context is not declared"
+
+# A C or assembly routine is @AnyContext only when an annotation says so.
+fixture c -DC_SYMBOL
+refused c TARWIN-K0001 "calls 'fixture_c_routine', which no annotation declares \`anycontext\`"
+printf 'anycontext fixture_c_routine  # a leaf that masks nothing and waits for nothing\n' \
+  >"$out/c.annotations"
+check c --annotations "$out/c.annotations"
+printf 'sleepable fixture_c_routine\n' >"$out/bad.annotations"
+if check c --annotations "$out/bad.annotations" 2>"$out/log"; then
+  echo "kernel profile check accepted a malformed annotation" >&2; exit 1
+fi
+grep -F 'malformed annotation' "$out/log" >/dev/null
+
+fixture float -DFLOATING_POINT
+refused float "'breaksFloatingPoint(_:)'" "uses a floating-point or vector type outside @KernelFloatingPoint"
+
+fixture recursion -DRECURSION
+refused recursion TARWIN-K0002 "'unbounded(_:)' is recursive without a stated depth bound"
+
+fixture mutual -DMUTUAL_RECURSION
+count=2 refused mutual TARWIN-K0002 "is on a call cycle through 2 functions"
+
+refused clean TARWIN-K0003 "Unstated.swift:6:3: error: TARWIN-K0003: \`unsafe\` without a comment stating its invariant" \
+  --source "$here/KernelProfileFixture/Unstated.swift"
+
+# The stated recursion bounds reach the stack-depth check in its own form.
+check clean --emit-activations "$out/activations"
+grep -E '^activations \$s7Fixture7bounded[A-Za-z0-9_]* 8$' "$out/activations" >/dev/null
+
+# kcore itself, as the kernel compiles it. Strict memory safety makes the
+# compiler demand `unsafe` on every unsafe construct, so a warning here is
+# an unmarked one that TARWIN-K0003 could not see.
+nice -n 10 swiftc -wmo -parse-as-library -target aarch64-none-none-elf \
+  -enable-experimental-feature Embedded -enable-experimental-feature Extern \
+  -enable-experimental-feature RawLayout -enable-builtin-module -strict-memory-safety \
+  -module-name KCore -emit-silgen -Xllvm -sil-print-debuginfo \
+  "$root"/Sources/KCore/*.swift -o "$out/kcore.sil" 2>"$out/kcore.log" \
+  || { cat "$out/kcore.log" >&2; exit 1; }
+if grep -F 'StrictMemorySafety' "$out/kcore.log" >/dev/null; then
+  cat "$out/kcore.log" >&2
+  echo "kcore has unsafe constructs not marked \`unsafe\`" >&2
+  exit 1
+fi
+set --
+for file in "$root"/Sources/KCore/*.swift; do set -- "$@" --source "$file"; done
+"$tool" --module KCore --sil "$out/kcore.sil" "$@"
+echo "kernel profile holds"

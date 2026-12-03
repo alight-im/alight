@@ -24,10 +24,12 @@ public struct KernelCompletion<Backend: KernelSleepLockBackend>: ~Copyable {
   private let state = KernelAtomicUInt64(0)
   private let waiterCount = KernelAtomicUInt64(0)
 
+  @_semantics("tarwin.context.any")
   public init(backend: Backend) {
     self.backend = backend
   }
 
+  @_semantics("tarwin.context.any")
   public borrowing func isComplete() -> Bool {
     state.loadAcquire() != 0
   }
@@ -35,12 +37,17 @@ public struct KernelCompletion<Backend: KernelSleepLockBackend>: ~Copyable {
   /// Complete the object and wake every waiter. The Boolean is true exactly
   /// for the first completion; later calls are harmless no-ops so a racing
   /// teardown path cannot complete one logical event twice.
+  // Invariant: The word address handed to the backend is that of this lock's
+  // own atomic word, which lives as long as the borrow of `self` this call
+  // holds; the backend uses it only as a wait-queue key and for the compare it
+  // documents.
+  @_semantics("tarwin.context.any")
   public borrowing func complete() -> Bool {
     guard state.compareExchangeSeqCst(expected: 0, desired: 1).exchanged else {
       return false
     }
     if waiterCount.loadSeqCst() != 0 {
-      _ = backend.wake(wordAddress: state.waitQueueAddress, count: UInt32.max)
+      _ = unsafe backend.wake(wordAddress: state.waitQueueAddress, count: UInt32.max)
     }
     return true
   }
@@ -49,6 +56,11 @@ public struct KernelCompletion<Backend: KernelSleepLockBackend>: ~Copyable {
   /// boundary compares the still-incomplete word at queue time, closing the
   /// race with a completion and wake that occur between the first load and
   /// queueing.
+  // Invariant: The word address handed to the backend is that of this lock's
+  // own atomic word, which lives as long as the borrow of `self` this call
+  // holds; the backend uses it only as a wait-queue key and for the compare it
+  // documents.
+  @_semantics("tarwin.context.sleepable")
   public borrowing func wait() -> KernelWaitOutcome {
     _ = waiterCount.wrappingAddSeqCst(1)
     var outcome = KernelWaitOutcome.interrupted
@@ -57,7 +69,7 @@ public struct KernelCompletion<Backend: KernelSleepLockBackend>: ~Copyable {
         outcome = .signalled
         break
       }
-      let slept = backend.wait64(wordAddress: state.waitQueueAddress, expected: 0)
+      let slept = unsafe backend.wait64(wordAddress: state.waitQueueAddress, expected: 0)
       if state.loadSeqCst() != 0 {
         outcome = .signalled
         break
@@ -97,12 +109,14 @@ public struct KernelWaitQueue<Backend: KernelSleepLockBackend>: ~Copyable {
   private let state = KernelAtomicUInt64(0)
   private let waiterCount = KernelAtomicUInt64(0)
 
+  @_semantics("tarwin.context.any")
   public init(backend: Backend) {
     self.backend = backend
   }
 
   /// The current condition epoch. Sample this while holding the serialization
   /// under which the protected condition was found false.
+  @_semantics("tarwin.context.any")
   public borrowing func generation() -> UInt64 {
     state.loadAcquire()
   }
@@ -111,29 +125,44 @@ public struct KernelWaitQueue<Backend: KernelSleepLockBackend>: ~Copyable {
   /// advances even when no thread is currently asleep; this is what makes a
   /// signal between condition evaluation and queueing visible without a
   /// waiters bit or allocation. Returns the scheduler's wake count.
+  // Invariant: The word address handed to the backend is that of this lock's
+  // own atomic word, which lives as long as the borrow of `self` this call
+  // holds; the backend uses it only as a wait-queue key and for the compare it
+  // documents.
+  @_semantics("tarwin.context.any")
   public borrowing func wakeOne() -> UInt32 {
     _ = state.wrappingAddSeqCst(1)
     guard waiterCount.loadSeqCst() != 0 else { return 0 }
-    return backend.wake(wordAddress: state.waitQueueAddress, count: 1)
+    return unsafe backend.wake(wordAddress: state.waitQueueAddress, count: 1)
   }
 
   /// Advance the condition epoch and wake every currently queued waiter.
+  // Invariant: The word address handed to the backend is that of this lock's
+  // own atomic word, which lives as long as the borrow of `self` this call
+  // holds; the backend uses it only as a wait-queue key and for the compare it
+  // documents.
+  @_semantics("tarwin.context.any")
   public borrowing func wakeAll() -> UInt32 {
     _ = state.wrappingAddSeqCst(1)
     guard waiterCount.loadSeqCst() != 0 else { return 0 }
-    return backend.wake(wordAddress: state.waitQueueAddress, count: UInt32.max)
+    return unsafe backend.wake(wordAddress: state.waitQueueAddress, count: UInt32.max)
   }
 
   /// Sleep while the queue remains in `expectedGeneration`. A different
   /// generation is already a signal and never sleeps. A false return from the
   /// backend with an unchanged generation is scheduler interruption; any
   /// other exit requires re-evaluation and is reported as signalled.
+  // Invariant: The word address handed to the backend is that of this lock's
+  // own atomic word, which lives as long as the borrow of `self` this call
+  // holds; the backend uses it only as a wait-queue key and for the compare it
+  // documents.
+  @_semantics("tarwin.context.sleepable")
   public borrowing func wait(expectedGeneration: UInt64) -> KernelWaitOutcome {
     _ = waiterCount.wrappingAddSeqCst(1)
     let observed = state.loadSeqCst()
     var outcome = KernelWaitOutcome.signalled
     if observed == expectedGeneration {
-      let slept = backend.wait64(wordAddress: state.waitQueueAddress, expected: observed)
+      let slept = unsafe backend.wait64(wordAddress: state.waitQueueAddress, expected: observed)
       if state.loadSeqCst() == expectedGeneration, !slept {
         outcome = .interrupted
       }

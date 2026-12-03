@@ -4,7 +4,11 @@ import PackageDescription
 let package = Package(
   name: "KCore",
   platforms: [.macOS(.v13)],
-  products: [.library(name: "KCore", targets: ["KCore"])],
+  products: [
+    .library(name: "KCore", targets: ["KCore"]),
+    .library(name: "KernelProfileCheck", targets: ["KernelProfileCheck"]),
+    .executable(name: "tarwin-kernel-check", targets: ["tarwin-kernel-check"]),
+  ],
   dependencies: [],
   targets: [
     .target(
@@ -14,6 +18,13 @@ let package = Package(
         .enableExperimentalFeature("RawLayout"),
         .unsafeFlags(["-enable-builtin-module"]),
       ]),
+    // Host build tools: the section 8.1 kernel profile checks. Never linked
+    // into the kernel.
+    .target(name: "KernelProfileCheck", dependencies: []),
+    .executableTarget(name: "tarwin-kernel-check", dependencies: ["KernelProfileCheck"]),
+    .testTarget(
+      name: "KernelProfileCheckTests", dependencies: ["KernelProfileCheck"],
+      path: "tests/KernelProfileCheckTests"),
     .testTarget(name: "KCoreTests", dependencies: ["KCore"], path: "tests/KCoreTests"),
   ]
 )

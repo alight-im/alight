@@ -4,80 +4,133 @@
 public struct IntrusiveDoublyLink {
   fileprivate var next = -2
   fileprivate var previous = -2
+  @_semantics("tarwin.context.any")
   public init() {}
 }
 
 public protocol IntrusiveDoublyNode {
+  @_semantics("tarwin.context.any")
   var doublyLink: IntrusiveDoublyLink { get set }
 }
 
 /// A doubly linked intrusive list over pinned caller-owned storage. All
 /// insertion, removal and pop operations are O(1) and never allocate. The
 /// caller serializes access and must not mutate links outside this value.
+@safe
 public struct IntrusiveDoublyList<Node: IntrusiveDoublyNode>: ~Copyable {
   private let nodes: UnsafeMutableBufferPointer<Node>
   private var head = -1
   private var tail = -1
   public private(set) var count = 0
 
+  @_semantics("tarwin.context.any")
   public var first: Int? { head == -1 ? nil : head }
+  @_semantics("tarwin.context.any")
   public var last: Int? { tail == -1 ? nil : tail }
+  @_semantics("tarwin.context.any")
   public var isEmpty: Bool { count == 0 }
 
   /// Pin and exclusively serialize the node pool for the list's lifetime.
   /// Construction rejects an already linked node instead of stealing it from
   /// another list and corrupting both ownership domains.
+  // Invariant: The caller of this `@unsafe` initializer vouches that the
+  // buffers are initialized, pinned for the collection's lifetime and used by
+  // nothing else; here they are read and written only over their own `indices`.
+  @_semantics("tarwin.context.any")
   @unsafe public init?(nodes: UnsafeMutableBufferPointer<Node>) {
-    for node in nodes where node.doublyLink.next != -2 || node.doublyLink.previous != -2 {
+    for unsafe node in unsafe nodes
+    where node.doublyLink.next != -2 || node.doublyLink.previous != -2 {
       return nil
     }
-    self.nodes = nodes
+    unsafe self.nodes = unsafe nodes
   }
 
+  // Invariant: Only this type's operations call this, with indices of attached
+  // nodes (range-checked when attached) or after testing for the negative
+  // sentinels; the pool is pinned and exclusively owned per the initializer's
+  // contract.
+  @_semantics("tarwin.context.any")
   private func detached(_ index: Int) -> Bool {
-    nodes.indices.contains(index) && nodes[index].doublyLink.next == -2
+    unsafe nodes.indices.contains(index) && nodes[index].doublyLink.next == -2
       && nodes[index].doublyLink.previous == -2
   }
 
+  // Invariant: `nodes` (with its side arrays) is the pool the initializer's
+  // caller pinned for this collection's lifetime and gave it exclusive use of,
+  // links included. An index argument is range-checked before the pool is read;
+  // an index read from a link, head, bucket or position slot was range-checked
+  // when its node was attached, and the negative detached and end sentinels are
+  // tested before any use as an index.
+  @_semantics("tarwin.context.any")
   public func contains(_ index: Int) -> Bool {
-    guard nodes.indices.contains(index), nodes[index].doublyLink.next != -2 else { return false }
+    guard unsafe nodes.indices.contains(index), unsafe nodes[index].doublyLink.next != -2 else {
+      return false
+    }
     var cursor = head
     var steps = 0
     while cursor != -1 && steps <= count {
       if cursor == index { return true }
-      cursor = nodes[cursor].doublyLink.next
+      cursor = unsafe nodes[cursor].doublyLink.next
       steps += 1
     }
     return false
   }
 
+  // Invariant: `nodes` (with its side arrays) is the pool the initializer's
+  // caller pinned for this collection's lifetime and gave it exclusive use of,
+  // links included. An index argument is range-checked before the pool is read;
+  // an index read from a link, head, bucket or position slot was range-checked
+  // when its node was attached, and the negative detached and end sentinels are
+  // tested before any use as an index.
+  @_semantics("tarwin.context.any")
   public func next(after index: Int) -> Int? {
     guard contains(index) else { return nil }
-    let next = nodes[index].doublyLink.next
+    let next = unsafe nodes[index].doublyLink.next
     return next == -1 ? nil : next
   }
 
+  // Invariant: `nodes` (with its side arrays) is the pool the initializer's
+  // caller pinned for this collection's lifetime and gave it exclusive use of,
+  // links included. An index argument is range-checked before the pool is read;
+  // an index read from a link, head, bucket or position slot was range-checked
+  // when its node was attached, and the negative detached and end sentinels are
+  // tested before any use as an index.
+  @_semantics("tarwin.context.any")
   public func previous(before index: Int) -> Int? {
     guard contains(index) else { return nil }
-    let previous = nodes[index].doublyLink.previous
+    let previous = unsafe nodes[index].doublyLink.previous
     return previous == -1 ? nil : previous
   }
 
+  // Invariant: `nodes` (with its side arrays) is the pool the initializer's
+  // caller pinned for this collection's lifetime and gave it exclusive use of,
+  // links included. An index argument is range-checked before the pool is read;
+  // an index read from a link, head, bucket or position slot was range-checked
+  // when its node was attached, and the negative detached and end sentinels are
+  // tested before any use as an index.
+  @_semantics("tarwin.context.any")
   public mutating func prepend(_ index: Int) -> Bool {
     guard detached(index) else { return false }
-    nodes[index].doublyLink.previous = -1
-    nodes[index].doublyLink.next = head
-    if head != -1 { nodes[head].doublyLink.previous = index } else { tail = index }
+    unsafe nodes[index].doublyLink.previous = -1
+    unsafe nodes[index].doublyLink.next = head
+    if head != -1 { unsafe nodes[head].doublyLink.previous = index } else { tail = index }
     head = index
     count += 1
     return true
   }
 
+  // Invariant: `nodes` (with its side arrays) is the pool the initializer's
+  // caller pinned for this collection's lifetime and gave it exclusive use of,
+  // links included. An index argument is range-checked before the pool is read;
+  // an index read from a link, head, bucket or position slot was range-checked
+  // when its node was attached, and the negative detached and end sentinels are
+  // tested before any use as an index.
+  @_semantics("tarwin.context.any")
   public mutating func append(_ index: Int) -> Bool {
     guard detached(index) else { return false }
-    nodes[index].doublyLink.previous = tail
-    nodes[index].doublyLink.next = -1
-    if tail != -1 { nodes[tail].doublyLink.next = index } else { head = index }
+    unsafe nodes[index].doublyLink.previous = tail
+    unsafe nodes[index].doublyLink.next = -1
+    if tail != -1 { unsafe nodes[tail].doublyLink.next = index } else { head = index }
     tail = index
     count += 1
     return true
@@ -85,17 +138,24 @@ public struct IntrusiveDoublyList<Node: IntrusiveDoublyNode>: ~Copyable {
 
   /// Remove an attached node by pool index in O(1). False means the index is
   /// foreign, detached or outside the pinned pool and nothing changed.
+  // Invariant: `nodes` (with its side arrays) is the pool the initializer's
+  // caller pinned for this collection's lifetime and gave it exclusive use of,
+  // links included. An index argument is range-checked before the pool is read;
+  // an index read from a link, head, bucket or position slot was range-checked
+  // when its node was attached, and the negative detached and end sentinels are
+  // tested before any use as an index.
+  @_semantics("tarwin.context.any")
   public mutating func remove(_ index: Int) -> Bool {
     // Pool exclusion is the ownership invariant: any attached link in this
     // pinned pool belongs to this list, so removal itself stays O(1).
-    guard nodes.indices.contains(index), nodes[index].doublyLink.next != -2,
-      nodes[index].doublyLink.previous != -2
+    guard unsafe nodes.indices.contains(index), unsafe nodes[index].doublyLink.next != -2,
+      unsafe nodes[index].doublyLink.previous != -2
     else { return false }
-    let previous = nodes[index].doublyLink.previous
-    let next = nodes[index].doublyLink.next
-    if previous == -1 { head = next } else { nodes[previous].doublyLink.next = next }
-    if next == -1 { tail = previous } else { nodes[next].doublyLink.previous = previous }
-    nodes[index].doublyLink = IntrusiveDoublyLink()
+    let previous = unsafe nodes[index].doublyLink.previous
+    let next = unsafe nodes[index].doublyLink.next
+    if previous == -1 { head = next } else { unsafe nodes[previous].doublyLink.next = next }
+    if next == -1 { tail = previous } else { unsafe nodes[next].doublyLink.previous = previous }
+    unsafe nodes[index].doublyLink = IntrusiveDoublyLink()
     count -= 1
     if count == 0 {
       head = -1
@@ -104,11 +164,13 @@ public struct IntrusiveDoublyList<Node: IntrusiveDoublyNode>: ~Copyable {
     return true
   }
 
+  @_semantics("tarwin.context.any")
   public mutating func popFirst() -> Int? {
     guard let index = first else { return nil }
     return remove(index) ? index : nil
   }
 
+  @_semantics("tarwin.context.any")
   public mutating func popLast() -> Int? {
     guard let index = last else { return nil }
     return remove(index) ? index : nil
@@ -116,19 +178,27 @@ public struct IntrusiveDoublyList<Node: IntrusiveDoublyNode>: ~Copyable {
 
   /// Diagnostic invariant check for tests and debug kernels. The scan is
   /// bounded by the pool size, so a corrupt cycle cannot make validation spin.
+  // Invariant: `nodes` (with its side arrays) is the pool the initializer's
+  // caller pinned for this collection's lifetime and gave it exclusive use of,
+  // links included. An index argument is range-checked before the pool is read;
+  // an index read from a link, head, bucket or position slot was range-checked
+  // when its node was attached, and the negative detached and end sentinels are
+  // tested before any use as an index.
+  @_semantics("tarwin.context.any")
   public func validate() -> Bool {
     if count == 0 { return head == -1 && tail == -1 }
-    guard head != -1, tail != -1, nodes.indices.contains(head), nodes.indices.contains(tail),
-      nodes[head].doublyLink.previous == -1, nodes[tail].doublyLink.next == -1
+    guard head != -1, tail != -1, unsafe nodes.indices.contains(head),
+      unsafe nodes.indices.contains(tail),
+      unsafe nodes[head].doublyLink.previous == -1, unsafe nodes[tail].doublyLink.next == -1
     else { return false }
     var seen = 0
     var previous = -1
     var cursor = head
     while cursor != -1 {
-      guard nodes.indices.contains(cursor), seen < count else { return false }
-      guard nodes[cursor].doublyLink.previous == previous else { return false }
+      guard unsafe nodes.indices.contains(cursor), seen < count else { return false }
+      guard unsafe nodes[cursor].doublyLink.previous == previous else { return false }
       previous = cursor
-      cursor = nodes[cursor].doublyLink.next
+      cursor = unsafe nodes[cursor].doublyLink.next
       seen += 1
     }
     return seen == count && previous == tail

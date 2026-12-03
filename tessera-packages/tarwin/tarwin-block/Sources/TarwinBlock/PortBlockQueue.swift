@@ -19,7 +19,9 @@ public struct PortBlockQueue: ~Copyable {
     limits: BlockLimits, queueCount: UInt32, depth: UInt32,
     slots: UnsafeMutableBufferPointer<BlockPortSlot>
   ) {
-    guard queueCount > 0, depth > 0, !slots.isEmpty else { return nil }
+    guard queueCount > 0, depth > 0, !slots.isEmpty,
+      BlockQueue.indexable(slots: slots.count, queueCount: queueCount)
+    else { return nil }
     for index in 0..<slots.count where slots[index].id != 0 { return nil }
     self.slots = slots
     self.blockBytes = limits.blockBytes
@@ -33,15 +35,7 @@ public struct PortBlockQueue: ~Copyable {
     _ c: BlockCommand, object: UInt64, key: UInt64,
     port: UInt64, ports: inout P
   ) -> UInt64 {
-    var empty = -1
-    if requests.accepts(c) {
-      for index in 0..<slots.count where slots[index].id == 0 {
-        empty = index
-        break
-      }
-    }
-    guard empty >= 0 else { return 0 }
-    let i = empty
+    guard requests.accepts(c), let i = requests.vacant else { return 0 }
     let data = c.op == .read || c.op == .write || c.op == .fua || c.op == .atomic
     let (n, overflow) = (data ? c.blocks : 0).multipliedReportingOverflow(by: UInt64(blockBytes))
     guard !overflow else { return 0 }
@@ -52,8 +46,7 @@ public struct PortBlockQueue: ~Copyable {
       // The request was never exposed to the driver. Remove the scheduler
       // state before resetting the unified slot; dropping a reservation is
       // not a completion path and must not leak a port credit.
-      requests.forget(id)
-      slots[i] = BlockPortSlot()
+      requests.vacate(at: i)
       return 0
     }
     slots[i].reservation = consume reservation
@@ -70,13 +63,8 @@ public struct PortBlockQueue: ~Copyable {
   /// invalidating mappings or releasing buffer pins later has to retry.
   public mutating func receive(queue: UInt32, record: borrowing RingRecord) -> UInt64? {
     guard let r = BlockCompletion(record: record) else { return nil }
-    var at = -1
-    for index in 0..<slots.count where slots[index].id == r.id {
-      at = index
-      break
-    }
     guard r.epoch == epoch, r.queue == queue,
-      at >= 0, slots[at].terminal == nil,
+      let at = requests.index(of: r.id), slots[at].terminal == nil,
       let t = requests.lookup(r.id), t.state == .issued, t.command.queue == queue
     else { return nil }
     let i = at
@@ -111,18 +99,12 @@ public struct PortBlockQueue: ~Copyable {
   public mutating func release<P: IoPorts & ~Copyable>(
     id: UInt64, at now: UInt64, ports: inout P, retireBuffers: (UInt64) -> Bool
   ) -> Bool {
-    var at = -1
-    for index in 0..<slots.count where slots[index].id == id {
-      at = index
-      break
-    }
-    guard id != 0, at >= 0,
+    guard let at = requests.index(of: id),
       let status = slots[at].terminal,
       retireBuffers(id), let reservation = slots[at].reservation.take()
     else { return false }
     let bytes = slots[at].bytes
-    requests.forget(id)
-    slots[at] = BlockPortSlot()
+    requests.vacate(at: at)
     reservation.finish(at: now, ports: &ports) {
       var packet = PortPacket()
       switch status {

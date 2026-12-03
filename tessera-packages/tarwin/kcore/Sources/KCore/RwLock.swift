@@ -16,7 +16,9 @@
 /// registration detects such misuse is expected to panic rather than repair
 /// it.
 public protocol KernelRwLockBackend: KernelSleepLockBackend {
+  @_semantics("tarwin.context.any")
   func rwLockDidAcquire(lockAddress: UInt, ownerToken: UInt32, shared: Bool)
+  @_semantics("tarwin.context.any")
   func rwLockDidRelease(lockAddress: UInt, ownerToken: UInt32, shared: Bool)
 
   /// Atomically queue on the 64-bit generation word at `wordAddress` while it
@@ -24,6 +26,7 @@ public protocol KernelRwLockBackend: KernelSleepLockBackend {
   /// registered for `lockAddress`. Returning false has the same value-changed
   /// or scheduler-interruption meaning as the underlying wait primitive; the
   /// RwLock itself is uninterruptible and retries both outcomes.
+  @_semantics("tarwin.context.sleepable")
   func waitRW(lockAddress: UInt, wordAddress: UInt, expected: UInt64) -> Bool
 }
 
@@ -53,10 +56,15 @@ public protocol KernelRwLockBackend: KernelSleepLockBackend {
 /// artificial maximum reader count or allocate implicitly, both of which the
 /// kernel profile forbids.
 public struct KernelRwLock<Backend: KernelRwLockBackend>: ~Copyable {
+  @_semantics("tarwin.context.any")
   private static var readerCountMask: UInt64 { 0xffff_ffff }
+  @_semantics("tarwin.context.any")
   private static var writerWaitingUnit: UInt64 { UInt64(1) << 32 }
+  @_semantics("tarwin.context.any")
   private static var writerWaitingMask: UInt64 { UInt64(0x7fff_ffff) << 32 }
+  @_semantics("tarwin.context.any")
   private static var writerActiveBit: UInt64 { UInt64(1) << 63 }
+  @_semantics("tarwin.context.any")
   private static var maximumWriterWaiters: UInt64 { 0x7fff_ffff }
 
   private let backend: Backend
@@ -66,22 +74,30 @@ public struct KernelRwLock<Backend: KernelRwLockBackend>: ~Copyable {
   private let writerGeneration = KernelAtomicUInt64(0)
   private let readerWaiters = KernelAtomicUInt64(0)
 
+  @_semantics("tarwin.context.any")
   public init(backend: Backend) {
     self.backend = backend
   }
 
+  @_semantics("tarwin.context.any")
   private static func readers(in state: UInt64) -> UInt64 {
     state & readerCountMask
   }
 
+  @_semantics("tarwin.context.any")
   private static func waitingWriters(in state: UInt64) -> UInt64 {
     (state & writerWaitingMask) >> 32
   }
 
+  // Invariant: takes the address of this lock's own state word, which lives
+  // as long as the borrow of `self`; nothing is dereferenced and the value is
+  // used only as an identity for the backend.
+  @_semantics("tarwin.context.any")
   private borrowing func lockAddress() -> UInt {
-    state.waitQueueAddress
+    unsafe state.waitQueueAddress
   }
 
+  @_semantics("tarwin.context.any")
   private borrowing func ownerToken() -> UInt32? {
     guard let token = backend.currentOwnerToken(),
       KernelMutex<Backend>.validOwnerToken(token)
@@ -92,6 +108,7 @@ public struct KernelRwLock<Backend: KernelRwLockBackend>: ~Copyable {
   /// Try to acquire shared ownership without sleeping. New shared ownership
   /// is refused while any writer is active or has joined the waiting writer
   /// set; that is the lock's writer-preference rule.
+  @_semantics("tarwin.context.any")
   public borrowing func tryLockShared() -> Bool {
     guard let token = ownerToken() else { return false }
     while true {
@@ -111,12 +128,14 @@ public struct KernelRwLock<Backend: KernelRwLockBackend>: ~Copyable {
   /// Acquire shared ownership. False means only that the scheduler boundary
   /// cannot supply a valid current-owner token; capacity exhaustion waits for
   /// an owner to leave rather than manufacturing a spurious error.
+  @_semantics("tarwin.context.sleepable")
   public borrowing func lockShared() -> Bool {
     guard let token = ownerToken() else { return false }
     var epoch = readerGeneration.loadSeqCst()
     while true {
       let observed = state.loadSeqCst()
-      let open = observed & Self.writerActiveBit == 0
+      let open =
+        observed & Self.writerActiveBit == 0
         && Self.waitingWriters(in: observed) == 0
       if open, Self.readers(in: observed) < Self.readerCountMask {
         if state.compareExchangeAcqRel(expected: observed, desired: observed + 1).exchanged {
@@ -136,6 +155,7 @@ public struct KernelRwLock<Backend: KernelRwLockBackend>: ~Copyable {
   /// after the atomic release, so inheritance never ends before the ownership
   /// it depends on has logically ended. Caller-owned shared recursion is not
   /// a supported nested-writer upgrade path.
+  @_semantics("tarwin.context.any")
   public borrowing func unlockShared() {
     guard let token = ownerToken() else {
       preconditionFailure("KernelRwLock shared unlock without a valid owner token")
@@ -164,14 +184,15 @@ public struct KernelRwLock<Backend: KernelRwLockBackend>: ~Copyable {
   /// set or sleeping. A nonzero waiting-writer set makes this fail even when
   /// the lock is momentarily empty, keeping a try lock from bypassing writers that have
   /// already joined the waiting set.
+  @_semantics("tarwin.context.any")
   public borrowing func tryLockExclusive() -> Bool {
     guard let token = ownerToken() else { return false }
     while true {
       let observed = state.loadSeqCst()
       guard observed == 0 else { return false }
       if state.compareExchangeAcqRel(
-        expected: observed, desired: Self.writerActiveBit).exchanged
-      {
+        expected: observed, desired: Self.writerActiveBit
+      ).exchanged {
         writerOwner.storeRelease(token)
         backend.rwLockDidAcquire(
           lockAddress: lockAddress(), ownerToken: token, shared: false)
@@ -184,6 +205,7 @@ public struct KernelRwLock<Backend: KernelRwLockBackend>: ~Copyable {
   /// first joins the state word's exact waiting-writer set; new shared owners
   /// are excluded from that point on. False means an invalid owner token or
   /// exhaustion of the 31-bit waiting-writer encoding.
+  @_semantics("tarwin.context.sleepable")
   public borrowing func lockExclusive() -> Bool {
     guard let token = ownerToken() else { return false }
     var registered = false
@@ -227,12 +249,14 @@ public struct KernelRwLock<Backend: KernelRwLockBackend>: ~Copyable {
   }
 
   /// Acquire exclusive ownership using the conventional unqualified name.
+  @_semantics("tarwin.context.sleepable")
   public borrowing func lock() -> Bool { lockExclusive() }
 
   /// Release exclusive ownership. The owner token is validated before the
   /// exclusive bit can be disturbed. Owner-word cleanup uses a compare-exchange
   /// after the state transition so an immediately following owner cannot have
   /// its token erased by this thread's trailing store.
+  @_semantics("tarwin.context.any")
   public borrowing func unlockExclusive() {
     guard let token = ownerToken() else {
       preconditionFailure("KernelRwLock exclusive unlock without a valid owner token")
@@ -264,12 +288,18 @@ public struct KernelRwLock<Backend: KernelRwLockBackend>: ~Copyable {
   }
 
   /// Release exclusive ownership using the conventional unqualified name.
+  @_semantics("tarwin.context.any")
   public borrowing func unlock() { unlockExclusive() }
 
+  // Invariant: The word address handed to the backend is that of this lock's
+  // own atomic word, which lives as long as the borrow of `self` this call
+  // holds; the backend uses it only as a wait-queue key and for the compare it
+  // documents.
+  @_semantics("tarwin.context.sleepable")
   private borrowing func sleepReader(expectedGeneration: UInt64) {
     _ = readerWaiters.wrappingAddSeqCst(1)
     if readerGeneration.loadSeqCst() == expectedGeneration {
-      _ = backend.waitRW(
+      _ = unsafe backend.waitRW(
         lockAddress: lockAddress(),
         wordAddress: readerGeneration.waitQueueAddress,
         expected: expectedGeneration)
@@ -277,32 +307,49 @@ public struct KernelRwLock<Backend: KernelRwLockBackend>: ~Copyable {
     _ = readerWaiters.wrappingSubAcqRel(1)
   }
 
+  // Invariant: The word address handed to the backend is that of this lock's
+  // own atomic word, which lives as long as the borrow of `self` this call
+  // holds; the backend uses it only as a wait-queue key and for the compare it
+  // documents.
+  @_semantics("tarwin.context.sleepable")
   private borrowing func sleepWriter(expectedGeneration: UInt64) {
     if writerGeneration.loadSeqCst() == expectedGeneration {
-      _ = backend.waitRW(
+      _ = unsafe backend.waitRW(
         lockAddress: lockAddress(),
         wordAddress: writerGeneration.waitQueueAddress,
         expected: expectedGeneration)
     }
   }
 
+  // Invariant: The word address handed to the backend is that of this lock's
+  // own atomic word, which lives as long as the borrow of `self` this call
+  // holds; the backend uses it only as a wait-queue key and for the compare it
+  // documents.
+  @_semantics("tarwin.context.any")
   private borrowing func signalWriter() {
     _ = writerGeneration.wrappingAddSeqCst(1)
-    _ = backend.wake(wordAddress: writerGeneration.waitQueueAddress, count: 1)
+    _ = unsafe backend.wake(wordAddress: writerGeneration.waitQueueAddress, count: 1)
   }
 
+  // Invariant: The word address handed to the backend is that of this lock's
+  // own atomic word, which lives as long as the borrow of `self` this call
+  // holds; the backend uses it only as a wait-queue key and for the compare it
+  // documents.
+  @_semantics("tarwin.context.any")
   private borrowing func signalReaders() {
     _ = readerGeneration.wrappingAddSeqCst(1)
     guard readerWaiters.loadSeqCst() != 0 else { return }
-    _ = backend.wake(wordAddress: readerGeneration.waitQueueAddress, count: UInt32.max)
+    _ = unsafe backend.wake(wordAddress: readerGeneration.waitQueueAddress, count: UInt32.max)
   }
 
+  @_semantics("tarwin.context.sleepable")
   public borrowing func withSharedLock<R: ~Copyable>(_ body: () -> R) -> R? {
     guard lockShared() else { return nil }
     defer { unlockShared() }
     return body()
   }
 
+  @_semantics("tarwin.context.sleepable")
   public borrowing func withExclusiveLock<R: ~Copyable>(_ body: () -> R) -> R? {
     guard lockExclusive() else { return nil }
     defer { unlockExclusive() }
