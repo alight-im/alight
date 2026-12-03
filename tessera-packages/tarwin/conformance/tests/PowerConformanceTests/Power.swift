@@ -1069,3 +1069,125 @@ private func withThermalZones<Result>(
   #expect(word(64, 8) == 2)
   #expect(page[72...].allSatisfy { $0 == 0 })
 }
+
+/// The kernel pieces the power calls reach, as small as these tests need:
+/// one process with the wake-lock entitlement and one port.
+private struct CallHost: PowerCallHost {
+  var now: UInt64 = 0
+  var entitled: UInt64 = 0
+  var completions: [UInt64] = []
+  var installed: [UInt64: UInt64] = [:]
+  var audited: [WakeHolder] = []
+  var ended: [(holder: WakeHolder, state: WakeLockState)] = []
+
+  mutating func bootNow() -> UInt64 { now }
+  mutating func holds(_ entitlement: PowerEntitlement, process: UInt64) -> Bool {
+    process == entitled
+  }
+  mutating func isFrontMost(process: UInt64) -> Bool { false }
+  mutating func hasAudioOutput(process: UInt64) -> Bool { false }
+  mutating func resolvePort(process: UInt64, handle: UInt64) -> PowerPort { .port(handle) }
+  mutating func reserveCompletion(port: UInt64) -> Bool { true }
+  mutating func cancelCompletion(port: UInt64) {}
+  mutating func copyReason(
+    process: UInt64, address: UInt64, into: UnsafeMutableBufferPointer<UInt8>
+  ) -> Bool { into.count == 0 }
+  mutating func installWakeLock(process: UInt64, lock: UInt64) -> UInt64? {
+    let handle = UInt64(installed.count + 1)
+    installed[handle] = lock
+    return handle
+  }
+  mutating func complete(port: UInt64, key: UInt64, result: UInt64) { completions.append(result) }
+  mutating func audit(_ holder: WakeHolder) { audited.append(holder) }
+  mutating func wakeLockEnded(_ holder: WakeHolder, state: WakeLockState) {
+    ended.append((holder, state))
+  }
+  mutating func wake(_ alarm: WakeAlarm) {}
+}
+
+/// §26.2 with LibTessera §18.2: a lock taken through `WakeLock.acquire` is
+/// attributed and audited, keeps the system out of suspend-to-idle, is never
+/// unlimited for Cpu, and stops holding power when the system revokes it;
+/// a process without the entitlement gets no lock.
+@Test func wakeLockCallHoldsTheSystemAwakeUntilItsCapOrRevocation() {
+  let gate = UnsafeMutablePointer<WakeGate>.allocate(capacity: 1)
+  gate.initialize(to: WakeGate())
+  defer {
+    gate.deinitialize(count: 1)
+    gate.deallocate()
+  }
+  let none = WakeLockKindPolicy(scope: .device(1), defaultTimeout: 0, maximumTimeout: 0)!
+  let calls = PowerCallBackend(
+    policy: WakeLockPolicy(
+      cpu: WakeLockKindPolicy(scope: .system, defaultTimeout: 50, maximumTimeout: 100)!,
+      display: none, audio: none, network: none)!)
+
+  withWakeLocks(2) { locks in
+    withSystemSleepHarness(nodes: 0, dependencies: [], gate: UnsafePointer(gate)) {
+      controller, alarms in
+      var host = CallHost(entitled: 42)
+      func admitted(_ now: UInt64, _ locks: inout WakeLocks, _ host: inout CallHost) -> Bool {
+        host.now = now
+        calls.expireWakeLocks(locks: &locks, host: &host)
+        let admission = controller.admit(
+          .suspendToIdle, locks: &locks, alarms: alarms, timerWake: .none,
+          timerSleepAdmission: .admissible, now: now, expired: { _ in })
+        guard case .admitted(let token) = admission else { return false }
+        // Finish the cycle so the next admission is judged on the locks.
+        guard
+          case .finished = controller.suspend(
+            token, arm: { _, _ in true }, sleep: { _ in true }, park: { _, _, _ in },
+            resume: { _ in true }, disarmAndDrain: { _ in true })
+        else {
+          Issue.record("an admitted cycle did not finish")
+          return false
+        }
+        return true
+      }
+
+      #expect(
+        calls.acquireWakeLock(
+          process: 9, kind: 0, reasonAddress: 0, reasonLength: 0, timeout: 0, port: 1, key: 0,
+          locks: &locks, host: &host) == .notEntitled)
+      #expect(host.completions.isEmpty && locks.count == 0)
+
+      // Asking for no timeout still yields a bounded Cpu lock.
+      #expect(
+        calls.acquireWakeLock(
+          process: 42, kind: 0, reasonAddress: 0, reasonLength: 0, timeout: 0, port: 1, key: 0,
+          locks: &locks, host: &host) == .ok)
+      guard let handle = host.completions.first, let first = host.installed[handle],
+        let holder = locks.holder(id: first), let cap = holder.deadline
+      else {
+        Issue.record("the acquisition completed without a bounded lock")
+        return
+      }
+      #expect(holder.process == 42)
+      #expect(host.audited == [holder])
+      #expect(!admitted(cap - 1, &locks, &host))
+      #expect(admitted(cap, &locks, &host))
+      #expect(host.ended.count == 1 && host.ended[0].state == .expired)
+      #expect(locks.state(id: first) == .expired)
+
+      // A request beyond the kind's maximum is shortened, not refused, and
+      // revocation ends the hold before the cap.
+      #expect(
+        calls.acquireWakeLock(
+          process: 42, kind: 0, reasonAddress: 0, reasonLength: 0, timeout: .max, port: 1,
+          key: 0, locks: &locks, host: &host) == .ok)
+      guard host.completions.count == 2, let second = host.installed[host.completions[1]],
+        let longCap = locks.holder(id: second)?.deadline
+      else {
+        Issue.record("the second acquisition did not complete")
+        return
+      }
+      #expect(longCap < .max)
+      #expect(!admitted(cap + 1, &locks, &host))
+      #expect(calls.revokeWakeLock(second, locks: &locks, host: &host))
+      #expect(locks.state(id: second) == .revoked)
+      #expect(admitted(cap + 1, &locks, &host))
+      #expect(!calls.revokeWakeLock(second, locks: &locks, host: &host))
+      #expect(host.ended.count == 2 && host.ended[1].state == .revoked)
+    }
+  }
+}

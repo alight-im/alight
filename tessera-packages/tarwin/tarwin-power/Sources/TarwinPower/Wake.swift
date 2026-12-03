@@ -1,4 +1,4 @@
-public enum WakeScope: Equatable {
+public enum WakeScope: Equatable, Sendable {
   case system
   case device(UInt64)
 }
