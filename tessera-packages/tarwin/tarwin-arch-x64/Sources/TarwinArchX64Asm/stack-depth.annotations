@@ -11,6 +11,15 @@ foreign tarwin_x64_ap32
 frame tarwin_x64_kernel_entry 0
 frame tarwin_x64_ap_acpi_entry 0
 frame tarwin_x64_ap64_common 0
+# Entering the kernel's tables holds its return address and one pushed word
+# on the stack it was called on, then loads RSP with the continuation's
+# stack top before its one indirect jump. The continuation is the root of
+# that new stack, not a callee charged to this one.
+frame tarwin_x64_enter_translation 16
+# Retiring the transition root reads the descriptor-table registers into 16
+# bytes below its return address.
+frame tarwin_x64_retire_transition_root 24
+jumps tarwin_x64_enter_translation
 # Context switch and the frame return are called, so they own their return
 # address, then load RSP from the context or frame they were given. What
 # they pop afterwards is on that other stack.

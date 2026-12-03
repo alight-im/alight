@@ -406,6 +406,150 @@ tarwin_x64_ap_trampoline_address:
     lea tarwin_x64_ap_trampoline_start(%rip), %rax
     ret
 
+/*
+ * uint64_t tarwin_x64_enter_translation(transition_cr3, continuation,
+ *                                       stack_top, argument)
+ *
+ * Move the boot CPU from the boot loader's identity map (section 6.6) to the
+ * kernel's own tables.  `transition_cr3` is a root that maps this routine's
+ * pages at the addresses they run at now and holds the kernel half; the
+ * instructions after the CR3 load are therefore fetched at the same
+ * addresses through the new root.  The routine then moves to `stack_top`,
+ * and jumps to `continuation` with `argument` in rdi, the stack as a call
+ * leaves it (a zero return address: the continuation never returns) and rbp
+ * zero.  EFER.NXE is set first because the kernel's tables use
+ * execute-disable in every writable leaf, and CR4.PGE because its leaves are
+ * global.
+ *
+ * Nothing is changed and 0 is returned when interrupts are enabled, the root
+ * is zero or not page aligned, CR4.PCIDE is set (the low CR3 bits would be a
+ * PCID), the continuation or the stack is not in the upper half, the stack is
+ * not 16-byte aligned, or the CPU has no execute-disable.  It does not return
+ * otherwise.
+ */
+.balign 16
+.globl tarwin_x64_enter_translation
+.type tarwin_x64_enter_translation, @function
+tarwin_x64_enter_translation:
+    endbr64
+    pushfq
+    pop %rax
+    test $0x200, %eax
+    jnz 9f
+    test %rdi, %rdi
+    jz 9f
+    test $0xfff, %edi
+    jnz 9f
+    mov %cr4, %rax
+    test $0x20000, %eax         /* PCIDE */
+    jnz 9f
+    bt $63, %rsi
+    jnc 9f
+    bt $63, %rdx
+    jnc 9f
+    test $15, %edx
+    jnz 9f
+    mov %rdx, %r9               /* stack top; CPUID and WRMSR own rdx */
+    mov %rcx, %r8               /* argument */
+    mov %rbx, %r10              /* CPUID owns rbx; restored on both paths */
+    mov $0x80000000, %eax
+    cpuid
+    cmp $0x80000001, %eax
+    jb 8f
+    mov $0x80000001, %eax
+    cpuid
+    bt $20, %edx                /* execute-disable */
+    jnc 8f
+    mov %r10, %rbx
+    mov $0xc0000080, %ecx       /* IA32_EFER */
+    rdmsr
+    or $0x800, %eax             /* NXE */
+    wrmsr
+    mov %cr4, %rax
+    or $0x80, %rax              /* PGE */
+    mov %rax, %cr4
+    mov %rdi, %cr3
+    mov %r9, %rsp
+    xor %ebp, %ebp
+    mov %r8, %rdi
+    push %rbp                   /* the return address a call would leave */
+    jmp *%rsi
+8:  mov %r10, %rbx
+9:  xor %eax, %eax
+    ret
+tarwin_x64_enter_translation_end:
+
+/* The first and one-past-last address of the routine above as the CPU sees
+ * them now, for the transition root's identity mapping. */
+.balign 16
+.globl tarwin_x64_enter_translation_start_address
+.type tarwin_x64_enter_translation_start_address, @function
+tarwin_x64_enter_translation_start_address:
+    endbr64
+    lea tarwin_x64_enter_translation(%rip), %rax
+    ret
+.balign 16
+.globl tarwin_x64_enter_translation_end_address
+.type tarwin_x64_enter_translation_end_address, @function
+tarwin_x64_enter_translation_end_address:
+    endbr64
+    lea tarwin_x64_enter_translation_end(%rip), %rax
+    ret
+
+/*
+ * uint64_t tarwin_x64_retire_transition_root(kernel_cr3, transition_root)
+ *
+ * Replace the transition root with the kernel root, which has no lower half:
+ * the CR3 load drops every identity translation (they are not global).
+ * Refused with 0, nothing changed, unless the live root is
+ * `transition_root`, `kernel_cr3` is a different nonzero page-aligned root,
+ * CR4.PCIDE is clear, and everything the CPU needs after the switch is in
+ * the upper half: this code, its return address, the stack, and the GDT and
+ * IDT bases (an exception through a lower-half IDT would be a triple fault).
+ * Returns 1 once the kernel root is live.
+ */
+.balign 16
+.globl tarwin_x64_retire_transition_root
+.type tarwin_x64_retire_transition_root, @function
+tarwin_x64_retire_transition_root:
+    endbr64
+    test %rdi, %rdi
+    jz 9f
+    test $0xfff, %edi
+    jnz 9f
+    cmp %rdi, %rsi
+    je 9f
+    mov %cr4, %rax
+    test $0x20000, %eax         /* PCIDE */
+    jnz 9f
+    mov %cr3, %rax
+    and $-4096, %rax
+    cmp %rax, %rsi
+    jne 9f
+    lea 9f(%rip), %rax
+    bt $63, %rax
+    jnc 9f
+    bt $63, %rsp
+    jnc 9f
+    mov (%rsp), %rax
+    bt $63, %rax
+    jnc 9f
+    sub $16, %rsp
+    sgdt (%rsp)
+    mov 2(%rsp), %rax
+    sidt (%rsp)
+    mov 2(%rsp), %rdx
+    add $16, %rsp
+    bt $63, %rax
+    jnc 9f
+    bt $63, %rdx
+    jnc 9f
+    mov %rdi, %cr3
+    mov $1, %eax
+    ret
+9:  xor %eax, %eax
+    ret
+
 .balign 16
 .globl tarwin_x64_kernel_entry
 .type tarwin_x64_kernel_entry, @function

@@ -237,6 +237,8 @@ The goals are measured by section 34.2; see §34.
   Swift to the budget: the live-translation probe, which is the architecture
   package and kcore as Embedded Swift kernel objects linked in the upper half
   with the entry assembly (decision AA-045).
+  `tarwin-arch-x64/tests/check-stack-depth.sh` does the same for x64 with its
+  live-translation probe image (decision AX-047).
   Gap: no whole kernel image is linked yet, so no kernel build runs the check.
 - §8.2: `kcore` has the listed pieces (`kcore/Sources/KCore/`: intrusive
   lists, trees, locks, atomics, per-CPU, checked arithmetic, allocator).
@@ -312,8 +314,15 @@ The goals are measured by section 34.2; see §34.
   aarch64 the exception exit path moves a frame to the interrupted thread's
   kernel stack and runs thread work there (decision AA-046,
   `tarwin-arch-aarch64/tests/PreemptionProbe/run.sh` preempts kernel and
-  user threads and sleeps in a system call on QEMU). Gap: `tarwin-sched` is
-  not composed with it, and x64 and rv64 have no such path. §12.10:
+  user threads and sleeps in a system call on QEMU).
+  `tarwin-sched/tests/Aarch64SchedulingProbe/run.sh` runs kernel threads
+  under `SchedulerHeart` on that path on QEMU, preempted only by the EL2
+  timer programmed from the scheduler's next event and the timer queue's
+  next wake (TS-108): no timer interrupt for a lone or idle CPU, equal and
+  weighted shares, a higher class running at once on wake, the Default
+  starvation bound, deadline releases ahead of UserInteractive, budget
+  exhaustion and the 90% refusal. Gap: x64 and rv64 have no such path, and
+  the probe is one CPU with kernel threads only. §12.10:
   `LazyExtendedVector.swift:3`.
 - §25.8 core scheduling: sibling run queues share
   `tarwin-sched/Sources/TarwinSched/CoreIsolation.swift:22` and apply
@@ -327,7 +336,13 @@ The goals are measured by section 34.2; see §34.
   (TS-107); `tarwin-sched/tests/bootstrap-stack.sh` holds every function
   of the module to a 4 KiB static frame on the three ISAs. It measures
   frames, not the depth of a call chain.
-- Gaps: §12.11 targets are unmeasured (no target run). The boot path does
+- Gaps: §12.11 targets are unmeasured (no target run). The aarch64 probe
+  prints wake-up latency, release jitter and switch cost in
+  instruction-counted emulator time at 16 ns an instruction (about 71 µs
+  from wake-up to running, 87 µs release jitter and 54 µs for a yield and
+  its timer reprogramming, in `-Osize` code); these are not the reference
+  device figures, and they say the wake and switch paths run thousands of
+  instructions, which the targets leave no room for. The boot path does
   not call `SchedulerCoreTopology.build` yet: it has to pass the required
   `coreScheduling` mitigation
   (`tarwin-security/Sources/TarwinSecurity/Hardening.swift:132`) and each
@@ -351,6 +366,12 @@ The goals are measured by section 34.2; see §34.
   A kernel-address fault is attributed to a kernel stack's guard, shadow or
   retired extent by `KernelStackTable.diagnoseFault`
   (`tarwin-mm/Sources/TarwinMM/KernelStacks.swift`, MM-187).
+- §13.2 ("use large pages transparently when a mapping is aligned and fully
+  populated"): the fault entry tells the frame pool which extent a page
+  belongs to and the pool places its frame so the finished extent is
+  aligned and consecutive (`MemoryObject.swift` "Ordinary frame pool",
+  `PageFaultEntry.swift` `largePagePlacement`, MM-188). Covered by
+  `faultsIntoAFragmentedPoolStillCompleteALargePage` on all three ISAs.
 - Gap: no architecture trap handler decodes its syndrome into `PageFault`
   and calls that entry, or the stack diagnosis, in a running kernel.
 
@@ -361,6 +382,10 @@ The goals are measured by section 34.2; see §34.
 - §14.4: per-CPU caches and per-CPU page lists both take the §32 limit of
   4,096 CPUs (`AllocatorStructure.swift:36`, `BuddySet.swift`); page-list
   fallback to another CPU is indexed, not a walk of every CPU (MM-184).
+- §14.4 ("the page allocator is a buddy allocator"): the memory-object
+  frame pool is a buddy allocator too, with orders up to 2^18 frames
+  (MM-188); `frameAllocationAndReleaseCostFollowsBuddyOrdersNotPoolSize`
+  holds each allocation and release to one list operation per order.
 - §14.2 ("Virtual address ranges given to a zone are never reused by another
   zone"): small zones only ever gain slabs (`HeapZone.swift` `provision`;
   no slab is returned or re-typed), and a retired large-object range is
@@ -427,6 +452,14 @@ The goals are measured by section 34.2; see §34.
 - §18.2: `tarwin-device/Sources/TarwinDevice/InterruptCall.swift:44`.
 - §18.3: `tarwin-arch-x64/Sources/TarwinArchX64Asm/Entry.S:1444`,
   `tarwin-arch-aarch64/Sources/TarwinArchAarch64/Invalidation.swift`.
+  Remote function calls queue in kcore
+  `kcore/Sources/KCore/RemoteCall.swift` (KC-024). On aarch64
+  `tarwin-arch-aarch64/tests/IPIProbe/run.sh` sends reschedule, remote-call
+  and stop IPIs between two QEMU CPUs through
+  `ArmGICRedistributorMMIO.installKernelIPIs` and `armSendKernelIPI`
+  (AA-048): stop is delivered while the target masks ordinary interrupts
+  and the stopped CPU is then off. To verify: the scheduler and the
+  shootdown path posting to these queues in a linked kernel.
 - §18.5: page retirement `tarwin-mm/Sources/TarwinMM/PageHealth.swift:4`.
   Arm error classification
   `tarwin-arch-aarch64/Sources/TarwinArchAarch64/RAS.swift:250`. To verify:
@@ -668,6 +701,17 @@ The goals are measured by section 34.2; see §34.
   (`ProbeHookPoint.hit`, `filterPacket`, `filterEndpoint`, `ProbeHookDirectory`),
   typed contexts `HookContext.swift`; §27.4 rule 3 publish and drain through a
   point `HookAttach.swift`.
+- §27.1/§27.2 front end: `tarwin-probe/compiler/Sources/ProbeFrontend`
+  (`lowerProbeModule`, `verifyProbeModule` in `Lower.swift`) reads the module
+  `swiftc -emit-ir` prints for a probe compiled with
+  `tarwin-probe/compiler/kit/ProbeKit.swift` (`Compile.swift` gives the
+  arguments) and lowers what `tarwin_probe_entry` reaches to the term graph
+  `worstCase` checks: loop bounds and value ranges `Ranges.swift`, control
+  flow `Flow.swift`, PR-035 to PR-038. Tests run on compiler output for all
+  three architectures (`compiler/tests/ProbeFrontendTests`).
+  **Gap:** nothing links a verified module's helper calls into the static
+  probe image, the kernel exports no helper entry points, and no
+  architecture port turns a trap inside a probe image into a failed hit.
 - Scheduler events: `tarwin-sched` raises every committed switch, wake-up
   and migration through `SchedulerMachine.schedulerEvent`
   (`tarwin-sched/Sources/TarwinSched/SchedulerEvents.swift:11`, TS-100); the

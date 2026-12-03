@@ -196,6 +196,28 @@ extension UserAddressSpace {
     return best
   }
 
+  /// The extent a faulting page's frame is placed for: the largest
+  /// transparent kind of this architecture, no larger than a reservation
+  /// may be, whose aligned extent around the address lies inside the
+  /// mapping. Nil when the mapping holds no such extent.
+  borrowing func largePagePlacement(info: MappingInfo, address: UInt64) -> LargePagePlacement? {
+    var best: LargePagePlacement? = nil
+    var rank = 0
+    while let kind = transparentLargePageKind(architecture, rank: rank) {
+      rank += 1
+      let size = largePageSize(architecture, kind: kind)
+      let frames = size / pageSize
+      guard size != 0, frames <= UInt64(1) << UInt64(largePageReservationMaximumOrder) else { break }
+      let largeBase = address - address % size
+      guard withinRange(largeBase, length: size, lower: info.base, upper: info.base + info.size)
+      else { break }
+      let first = Int(info.objectOffset / pageSize) - Int((address - largeBase) / pageSize)
+      guard first >= 0 else { break }
+      best = LargePagePlacement(firstPage: first, order: UInt8(frames.trailingZeroBitCount))
+    }
+    return best
+  }
+
   /// §13.5 fault entry. Classifies the fault, resolves it through the
   /// object fault driver and reports what the trap handler does next.
   ///
@@ -262,7 +284,8 @@ extension UserAddressSpace {
       ledger: &ledger, key: key, swapInput: swapInput,
       compressedScratch: compressedScratch, nonceScratch: nonceScratch,
       pinFilePage: pinFilePage, unpinFilePage: unpinFilePage,
-      upgradeFilePage: upgradeFilePage, fileReadAhead: fileReadAhead)
+      upgradeFilePage: upgradeFilePage, fileReadAhead: fileReadAhead,
+      placement: largePagePlacement(info: info, address: address))
     guard resolution.permission != .exception else {
       if needsFrame && space.freeOrdinaryPages() == 0 { return .waitForMemory }
       return failed(.backingFailure)

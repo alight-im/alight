@@ -188,6 +188,32 @@ public typealias FilePageUnpin = (_ token: UInt64, _ dirty: Bool) -> Void
 /// lifetime; write access must never be implemented as release-plus-repin.
 public typealias FilePageUpgrade = (_ token: UInt64) -> FilePageLease
 
+/// Marker for "no order" in the per-frame buddy and reservation fields.
+private let noOrder: UInt8 = 0xff
+
+/// Largest free block the ordinary frame pool keeps whole: 2^18 frames, the
+/// 1 GiB large page of the 4 KiB-page architectures (§13.2).
+public let ordinaryFrameMaximumOrder = 18
+
+/// Largest extent a fault may set frames aside for: 2^9 frames, the 2 MiB
+/// large page of the 4 KiB-page architectures. Breaking a reservation
+/// visits its frames, so this bounds that work.
+public let largePageReservationMaximumOrder = 9
+
+/// Where a faulting page sits in the smallest transparent large-page extent
+/// of its mapping (§13.2): the object page that maps the extent's first
+/// base page, and the extent's size as a power of two of base pages. The
+/// fault entry derives it from the mapping; the frame pool uses it to put
+/// the page's frame where the extent can later become one large page.
+public struct LargePagePlacement: Equatable, Sendable {
+  public let firstPage: Int
+  public let order: UInt8
+  public init(firstPage: Int, order: UInt8) {
+    self.firstPage = firstPage
+    self.order = order
+  }
+}
+
 public struct MemoryPageSlot {
   fileprivate var references = 0
   fileprivate var pins = 0
@@ -196,6 +222,24 @@ public struct MemoryPageSlot {
   /// Next slot in the ordinary free-page list while `references` is zero;
   /// -1 terminates the list. Reserved and physical frames never join it.
   fileprivate var ordinaryFreeNext = -1
+  fileprivate var ordinaryFreePrevious = -1
+  /// Order of the free buddy block this frame heads, or `noOrder` when the
+  /// frame is not the head of a free block (in use, inside a larger free
+  /// block, or set aside in a large-page reservation).
+  fileprivate var freeOrder: UInt8 = noOrder
+  /// Large-page reservation record, live only at the first frame of a
+  /// partially populated reservation: its order, the entry index of the
+  /// extent's first object page, the frames of the block now in use, and
+  /// the links of the key hash chain and of the age list.
+  fileprivate var reservationOrder: UInt8 = noOrder
+  fileprivate var reservationKey = -1
+  fileprivate var reservationPopulated = 0
+  fileprivate var reservationHashNext = -1
+  fileprivate var reservationOlder = -1
+  fileprivate var reservationNewer = -1
+  /// Head of the reservation hash bucket this slot stands for. Index
+  /// storage, valid whatever state the frame itself is in.
+  fileprivate var reservationBucketHead = -1
   /// Length of a free contiguous-reserve run, duplicated at its first and
   /// last frame so release can merge both neighbours in constant time.
   fileprivate var contiguousRunLength = 0
@@ -224,8 +268,27 @@ public struct MemoryPageSlot {
 /// noncopyable space value. Initialization builds the index once; allocation
 /// and release then update it with each page operation.
 public struct MemoryObjectSpaceIndex {
-  public fileprivate(set) var ordinaryFreeHead = -1
+  /// Heads of the ordinary pool's free buddy blocks by order, and the mask
+  /// of orders whose list is nonempty.
+  public fileprivate(set) var ordinaryFreeHeads = InlineArray<19, Int>(repeating: -1)
+  public fileprivate(set) var ordinaryFreeOrders: UInt32 = 0
+  /// Ordinary frames not in use: free buddy blocks plus the frames of
+  /// large-page reservations nobody has touched yet.
   public fileprivate(set) var ordinaryFreeCount = 0
+  /// Partially populated large-page reservations, oldest first, and the
+  /// unused frames they hold. Those frames stay counted as free: a
+  /// reservation is broken the moment the buddy lists cannot serve a frame.
+  public fileprivate(set) var reservationOldest = -1
+  public fileprivate(set) var reservationNewest = -1
+  public fileprivate(set) var reservationCount = 0
+  public fileprivate(set) var reservedFreeFrames = 0
+  /// Reservations broken by the most recent frame allocation, and hash
+  /// chain nodes its reservation lookup visited.
+  public fileprivate(set) var lastReservationsBroken = 0
+  /// Buddy list insertions and removals made by the most recent frame
+  /// allocation or release: the evidence that neither grows with the pool.
+  public fileprivate(set) var lastFrameListSteps = 0
+  public fileprivate(set) var lastReservationLookupVisits = 0
   public fileprivate(set) var objectFreeHead = -1
   public fileprivate(set) var objectFreeCount = 0
   /// Root of the contiguous-reserve free-run AVL; nodes are run-head page
@@ -334,23 +397,7 @@ public struct MemoryObjectSpace: ~Copyable {
     for i in objects.indices { objects[i] = MemoryObjectRecord() }
     for i in entries.indices { entries[i] = MemoryObjectPage() }
     for i in pages.indices { pages[i] = MemoryPageSlot() }
-    var ordinaryFreeHead = -1
-    var ordinaryFreeCount = 0
-    for page in stride(from: pages.count - 1, through: 0, by: -1) {
-      let reserved = contiguousReserve.map {
-        $0[page / 64] & (UInt64(1) << UInt64(page % 64)) != 0
-      } ?? false
-      let physical = physicalMemory.map {
-        $0[page / 64] & (UInt64(1) << UInt64(page % 64)) != 0
-      } ?? false
-      if !reserved && !physical {
-        pages[page].ordinaryFreeNext = ordinaryFreeHead
-        ordinaryFreeHead = page
-        ordinaryFreeCount += 1
-      }
-    }
-    index.pointee.ordinaryFreeHead = ordinaryFreeHead
-    index.pointee.ordinaryFreeCount = ordinaryFreeCount
+    index.pointee = MemoryObjectSpaceIndex()
     var objectFreeHead = -1
     for object in stride(from: objects.count - 1, through: 0, by: -1) {
       objects[object].freeNext = objectFreeHead
@@ -389,6 +436,27 @@ public struct MemoryObjectSpace: ~Copyable {
     self.physicalMemory = physicalMemory
     self.pageCapacity = pageCapacity
     self.pageSize = pageSize
+
+    // Ordinary frames enter the buddy lists as the largest aligned blocks
+    // each run of them holds, highest address first so the lists hand out
+    // the lowest addresses first.
+    var runEnd = -1
+    for page in stride(from: pages.count - 1, through: -1, by: -1) {
+      let ordinary = page >= 0 && pageOrdinary(page)
+      if ordinary && runEnd < 0 { runEnd = page + 1 }
+      if !ordinary && runEnd >= 0 {
+        var end = runEnd
+        let start = page + 1
+        index.pointee.ordinaryFreeCount += end - start
+        while end > start {
+          var order = min(end.trailingZeroBitCount, ordinaryFrameMaximumOrder)
+          while 1 << order > end - start { order -= 1 }
+          end -= 1 << order
+          linkFreeBlock(end, order: order)
+        }
+        runEnd = -1
+      }
+    }
 
     index.pointee.contiguousFreeRoot = -1
     var runStart = -1
@@ -916,17 +984,251 @@ public struct MemoryObjectSpace: ~Copyable {
     index.pointee.residentAgeCount += 1
   }
 
-  /// Allocate one ordinary frame in constant time. The free list is built
-  /// once at initialization and threaded through otherwise unused metadata in
-  /// free page slots; it never scans memory that is already in use.
-  private func allocatePage() -> Int? {
-    let page = index.pointee.ordinaryFreeHead
-    guard page >= 0, pages.indices.contains(page), pages[page].references == 0,
-      pageOrdinary(page), index.pointee.ordinaryFreeCount != 0
+  // MARK: Ordinary frame pool (§14.4 buddy, §13.2 large-page reservations)
+
+  private func linkFreeBlock(_ head: Int, order: Int) {
+    let old = index.pointee.ordinaryFreeHeads[order]
+    index.pointee.lastFrameListSteps += 1
+    pages[head].freeOrder = UInt8(order)
+    pages[head].ordinaryFreePrevious = -1
+    pages[head].ordinaryFreeNext = old
+    if old >= 0 { pages[old].ordinaryFreePrevious = head }
+    index.pointee.ordinaryFreeHeads[order] = head
+    index.pointee.ordinaryFreeOrders |= UInt32(1) << UInt32(order)
+  }
+
+  private func unlinkFreeBlock(_ head: Int) -> Int {
+    let order = Int(pages[head].freeOrder)
+    index.pointee.lastFrameListSteps += 1
+    let previous = pages[head].ordinaryFreePrevious
+    let next = pages[head].ordinaryFreeNext
+    if previous >= 0 {
+      pages[previous].ordinaryFreeNext = next
+    } else {
+      index.pointee.ordinaryFreeHeads[order] = next
+      if next < 0 { index.pointee.ordinaryFreeOrders &= ~(UInt32(1) << UInt32(order)) }
+    }
+    if next >= 0 { pages[next].ordinaryFreePrevious = previous }
+    pages[head].freeOrder = noOrder
+    pages[head].ordinaryFreePrevious = -1
+    pages[head].ordinaryFreeNext = -1
+    return order
+  }
+
+  /// Return an aligned block to the buddy lists, merging it with its buddy
+  /// for as long as that buddy is itself a whole free block. A free block
+  /// holds ordinary frames only, so a merge never crosses into the
+  /// contiguous reserve or device memory.
+  private func freeBlock(_ frame: Int, order: Int) {
+    var head = frame
+    var order = order
+    while order < ordinaryFrameMaximumOrder {
+      let buddy = head ^ (1 << order)
+      guard buddy < pages.count, pages[buddy].freeOrder == UInt8(order) else { break }
+      _ = unlinkFreeBlock(buddy)
+      head = min(head, buddy)
+      order += 1
+    }
+    linkFreeBlock(head, order: order)
+  }
+
+  /// Lowest block of exactly `order` from the smallest free block that
+  /// holds one, so large blocks are split only when nothing smaller serves.
+  private func takeBlock(order: Int) -> Int? {
+    let candidates = index.pointee.ordinaryFreeOrders & ~((UInt32(1) << UInt32(order)) - 1)
+    guard candidates != 0 else { return nil }
+    var from = candidates.trailingZeroBitCount
+    let head = index.pointee.ordinaryFreeHeads[from]
+    guard pages.indices.contains(head), pages[head].freeOrder == UInt8(from) else { return nil }
+    _ = unlinkFreeBlock(head)
+    while from > order {
+      from -= 1
+      linkFreeBlock(head + (1 << from), order: from)
+    }
+    return head
+  }
+
+  /// Take one named frame out of the free block that holds it. At most one
+  /// probe per order finds that block; nothing else is visited.
+  private func takeFrame(_ frame: Int) -> Bool {
+    guard pages.indices.contains(frame), pages[frame].references == 0 else { return false }
+    for order in 0...ordinaryFrameMaximumOrder {
+      var head = frame & ~((1 << order) - 1)
+      guard pages[head].freeOrder == UInt8(order) else { continue }
+      _ = unlinkFreeBlock(head)
+      var size = order
+      while size > 0 {
+        size -= 1
+        let upper = head + (1 << size)
+        if frame >= upper {
+          linkFreeBlock(head, order: size)
+          head = upper
+        } else {
+          linkFreeBlock(upper, order: size)
+        }
+      }
+      return true
+    }
+    return false
+  }
+
+  private func reservationBucket(key: Int, order: Int) -> Int {
+    Int(Self.avalanche(UInt64(key) << 4 | UInt64(order)) % UInt64(pages.count))
+  }
+
+  private func findReservation(key: Int, order: Int) -> Int? {
+    var cursor = pages[reservationBucket(key: key, order: order)].reservationBucketHead
+    var visits = 0
+    defer { index.pointee.lastReservationLookupVisits = visits }
+    while cursor >= 0 {
+      visits += 1
+      if pages[cursor].reservationKey == key, pages[cursor].reservationOrder == UInt8(order) {
+        return cursor
+      }
+      cursor = pages[cursor].reservationHashNext
+    }
+    return nil
+  }
+
+  /// First frame of the reservation `frame` lies in, if any. Reservations
+  /// are aligned and disjoint, so one probe per order decides it.
+  private func reservationContaining(_ frame: Int) -> Int? {
+    guard index.pointee.reservationCount != 0 else { return nil }
+    for order in 1...largePageReservationMaximumOrder {
+      let head = frame & ~((1 << order) - 1)
+      if pages[head].reservationOrder == UInt8(order) { return head }
+    }
+    return nil
+  }
+
+  private func recordReservation(_ head: Int, key: Int, order: Int) {
+    pages[head].reservationOrder = UInt8(order)
+    pages[head].reservationKey = key
+    pages[head].reservationPopulated = 0
+    let bucket = reservationBucket(key: key, order: order)
+    pages[head].reservationHashNext = pages[bucket].reservationBucketHead
+    pages[bucket].reservationBucketHead = head
+    pages[head].reservationNewer = -1
+    pages[head].reservationOlder = index.pointee.reservationNewest
+    if index.pointee.reservationNewest >= 0 {
+      pages[index.pointee.reservationNewest].reservationNewer = head
+    } else {
+      index.pointee.reservationOldest = head
+    }
+    index.pointee.reservationNewest = head
+    index.pointee.reservationCount += 1
+    index.pointee.reservedFreeFrames += 1 << order
+  }
+
+  /// Forget a reservation without touching its frames; returns its order.
+  /// The caller accounts for the frames still unused.
+  private func forgetReservation(_ head: Int) -> Int {
+    let order = Int(pages[head].reservationOrder)
+    let bucket = reservationBucket(key: pages[head].reservationKey, order: order)
+    var cursor = pages[bucket].reservationBucketHead
+    if cursor == head {
+      pages[bucket].reservationBucketHead = pages[head].reservationHashNext
+    } else {
+      while cursor >= 0 {
+        let next = pages[cursor].reservationHashNext
+        if next == head {
+          pages[cursor].reservationHashNext = pages[head].reservationHashNext
+          break
+        }
+        cursor = next
+      }
+    }
+    let older = pages[head].reservationOlder
+    let newer = pages[head].reservationNewer
+    if older >= 0 { pages[older].reservationNewer = newer } else { index.pointee.reservationOldest = newer }
+    if newer >= 0 { pages[newer].reservationOlder = older } else { index.pointee.reservationNewest = older }
+    index.pointee.reservedFreeFrames -= (1 << order) - pages[head].reservationPopulated
+    pages[head].reservationOrder = noOrder
+    pages[head].reservationKey = -1
+    pages[head].reservationPopulated = 0
+    pages[head].reservationHashNext = -1
+    pages[head].reservationOlder = -1
+    pages[head].reservationNewer = -1
+    index.pointee.reservationCount -= 1
+    return order
+  }
+
+  /// Give the oldest reservation's unused frames back to the buddy lists.
+  /// Its frames in use stay where they are; the extent simply no longer
+  /// has the rest set aside. Work is the reservation's size, at most
+  /// 2^`largePageReservationMaximumOrder` frames.
+  private func breakOldestReservation() -> Bool {
+    let head = index.pointee.reservationOldest
+    guard head >= 0 else { return false }
+    let order = forgetReservation(head)
+    for frame in head..<head + (1 << order) where pages[frame].references == 0 {
+      freeBlock(frame, order: 0)
+    }
+    index.pointee.lastReservationsBroken += 1
+    return true
+  }
+
+  /// The frame that keeps `placing`'s extent able to become one large page:
+  /// its slot in the extent's reservation; else, when a neighbouring page
+  /// of the extent is resident, the free frame beside that neighbour's;
+  /// else its slot in a new reservation, when an aligned block is free.
+  /// Nil means place it anywhere.
+  private func placedFrame(_ placing: (key: Int, offset: Int, order: Int)) -> Int? {
+    let size = 1 << placing.order
+    if let head = findReservation(key: placing.key, order: placing.order) {
+      let frame = head + placing.offset
+      guard pages[frame].references == 0 else { return nil }
+      populateReservation(head)
+      return frame
+    }
+    let neighbourOffset = placing.offset > 0 ? placing.offset - 1 : placing.offset + 1
+    let neighbour = entries[placing.key + neighbourOffset]
+    if neighbour.aliasObject < 0, neighbour.page >= 0 {
+      let frame = neighbour.page + placing.offset - neighbourOffset
+      guard frame >= placing.offset, (frame - placing.offset) % size == 0,
+        frame < pages.count, pages[frame].references == 0
+      else { return nil }
+      if takeFrame(frame) { return frame }
+      // Not on the buddy lists: the frame may be set aside in a
+      // reservation made for an extent of another size around this page.
+      guard let head = reservationContaining(frame) else { return nil }
+      populateReservation(head)
+      return frame
+    }
+    guard let head = takeBlock(order: placing.order) else { return nil }
+    recordReservation(head, key: placing.key, order: placing.order)
+    populateReservation(head)
+    return head + placing.offset
+  }
+
+  /// Count one more frame of a reservation as in use; a reservation with
+  /// every frame in use has done its work and is forgotten.
+  private func populateReservation(_ head: Int) {
+    pages[head].reservationPopulated += 1
+    index.pointee.reservedFreeFrames -= 1
+    if pages[head].reservationPopulated == 1 << Int(pages[head].reservationOrder) {
+      _ = forgetReservation(head)
+    }
+  }
+
+  /// Allocate one ordinary frame. Cost is the number of buddy orders, never
+  /// the amount of memory; when only reservations hold free frames the
+  /// oldest is broken first, which costs that one reservation's size.
+  private func allocatePage(placing: (key: Int, offset: Int, order: Int)? = nil) -> Int? {
+    index.pointee.lastReservationsBroken = 0
+    index.pointee.lastReservationLookupVisits = 0
+    index.pointee.lastFrameListSteps = 0
+    guard index.pointee.ordinaryFreeCount != 0 else { return nil }
+    var page = -1
+    if let placing, let placed = placedFrame(placing) { page = placed }
+    if page < 0 {
+      while index.pointee.ordinaryFreeOrders == 0, breakOldestReservation() {}
+      guard let taken = takeBlock(order: 0) else { return nil }
+      page = taken
+    }
+    guard pages.indices.contains(page), pages[page].references == 0, pageOrdinary(page)
     else { return nil }
-    index.pointee.ordinaryFreeHead = pages[page].ordinaryFreeNext
     index.pointee.ordinaryFreeCount -= 1
-    pages[page].ordinaryFreeNext = -1
     pages[page].references = 1
     pages[page].pins = 0
     pages[page].dirty = false
@@ -935,6 +1237,62 @@ public struct MemoryObjectSpace: ~Copyable {
     clearTags(page)
     zeroPage(page)
     return page
+  }
+
+  /// Translate a placement into the pool's terms. A fault states the extent
+  /// its mapping gives the page. Every other path that makes a page
+  /// resident (commit, a kernel write, a pin) has no mapping in hand and
+  /// uses the largest extent aligned in the object's own page numbering
+  /// that lies inside the object, which is the extent an aligned mapping of
+  /// the object from its start will ask for. Nil when no extent of two or
+  /// more pages around the page lies inside the object.
+  private func framePlacement(
+    _ placement: LargePagePlacement?, object: Int, page: Int
+  ) -> (key: Int, offset: Int, order: Int)? {
+    guard let placement else {
+      var order = largePageReservationMaximumOrder
+      while order >= 1 {
+        let first = page & ~((1 << order) - 1)
+        if first + (1 << order) <= objects[object].pages {
+          return (entryIndex(object, page: first), page - first, order)
+        }
+        order -= 1
+      }
+      return nil
+    }
+    guard placement.order >= 1,
+      Int(placement.order) <= largePageReservationMaximumOrder,
+      placement.firstPage >= 0, page >= placement.firstPage,
+      page - placement.firstPage < 1 << Int(placement.order),
+      placement.firstPage + (1 << Int(placement.order)) <= objects[object].pages
+    else { return nil }
+    return (
+      entryIndex(object, page: placement.firstPage), page - placement.firstPage,
+      Int(placement.order)
+    )
+  }
+
+  /// Partially populated large-page reservations and the unused frames
+  /// they hold (those frames are also counted by `freeOrdinaryPages`).
+  public borrowing func largePageReservations() -> (count: Int, unusedFrames: Int) {
+    (index.pointee.reservationCount, index.pointee.reservedFreeFrames)
+  }
+
+  /// Largest order of aligned free block the buddy lists hold now, or nil
+  /// when no frame is on them.
+  /// Evidence from the most recent ordinary frame allocation or release:
+  /// buddy list operations, reservation hash nodes visited, reservations
+  /// broken to find a frame.
+  public borrowing func lastFrameWork() -> (listSteps: Int, lookupVisits: Int, broken: Int) {
+    (
+      index.pointee.lastFrameListSteps, index.pointee.lastReservationLookupVisits,
+      index.pointee.lastReservationsBroken
+    )
+  }
+
+  public borrowing func largestFreeOrdinaryOrder() -> Int? {
+    let orders = index.pointee.ordinaryFreeOrders
+    return orders == 0 ? nil : 31 - orders.leadingZeroBitCount
   }
 
   private func contiguousHeight(_ node: Int) -> Int {
@@ -1259,9 +1617,19 @@ public struct MemoryObjectSpace: ~Copyable {
         zeroPage(page)
       }
       if pageOrdinary(page) {
-        pages[page].ordinaryFreeNext = index.pointee.ordinaryFreeHead
-        index.pointee.ordinaryFreeHead = page
         index.pointee.ordinaryFreeCount += 1
+        index.pointee.lastFrameListSteps = 0
+        if let head = reservationContaining(page) {
+          // The frame goes back to its reservation; a reservation with no
+          // frame left in use returns to the buddy lists whole.
+          pages[head].reservationPopulated -= 1
+          index.pointee.reservedFreeFrames += 1
+          if pages[head].reservationPopulated == 0 {
+            freeBlock(head, order: forgetReservation(head))
+          }
+        } else {
+          freeBlock(page, order: 0)
+        }
       } else if pageReserved(page) && !pagePhysical(page) {
         releaseContiguousPage(page)
       }
@@ -1775,7 +2143,9 @@ public struct MemoryObjectSpace: ~Copyable {
     refreshCompressionCandidatesForFrame(page)
   }
 
-  private func materialize(_ object: Int, page: Int) -> Int? {
+  private func materialize(
+    _ object: Int, page: Int, placement: LargePagePlacement? = nil
+  ) -> Int? {
     guard let location = backingLocation(object, page: page) else { return nil }
     let backingObject = location.object
     let entry = location.index
@@ -1805,7 +2175,10 @@ public struct MemoryObjectSpace: ~Copyable {
         linkVolatileObject(backingObject)
         return entries[entry].page
       }
-      guard let allocated = allocatePage() else { return nil }
+      guard
+        let allocated = allocatePage(
+          placing: framePlacement(placement, object: backingObject, page: location.page))
+      else { return nil }
       setEntryFrame(entry, allocated)
       linkVolatileObject(backingObject)
       return allocated
@@ -1857,7 +2230,10 @@ public struct MemoryObjectSpace: ~Copyable {
       linkVolatileObject(backingObject)
       return old
     }
-    guard let copy = allocatePage() else { return nil }
+    guard
+      let copy = allocatePage(
+        placing: framePlacement(placement, object: backingObject, page: location.page))
+    else { return nil }
     pagePointer(copy).copyMemory(from: pagePointer(old), byteCount: pageSize)
     pages[copy].tags = pages[old].tags
     pages[copy].pins = 0
@@ -1990,7 +2366,9 @@ public struct MemoryObjectSpace: ~Copyable {
         unpinFilePage: unpinFilePage, upgradeFilePage: upgradeFilePage)
       else { return false }
     }
-    guard let unpinFilePage, let copy = allocatePage() else { return false }
+    guard let unpinFilePage,
+      let copy = allocatePage(placing: framePlacement(nil, object: object, page: page))
+    else { return false }
     pagePointer(copy).copyMemory(
       from: UnsafeRawPointer(leasePointer(entries[index].leasePhysical)), byteCount: pageSize)
     unpinFilePage(entries[index].fileLease, entries[index].leaseDirty)
@@ -2261,7 +2639,8 @@ public struct MemoryObjectSpace: ~Copyable {
   /// intact and does not publish a partially restored page.
   public borrowing func decompressPage(
     _ handle: MemoryObjectHandle, page: Int,
-    scratch: UnsafeMutableBufferPointer<UInt8>, pool: inout CompressedSegment
+    scratch: UnsafeMutableBufferPointer<UInt8>, pool: inout CompressedSegment,
+    placement: LargePagePlacement? = nil
   ) -> Bool {
     guard let object = objectIndex(handle), page >= 0, page < objects[object].pages else {
       return false
@@ -2270,7 +2649,8 @@ public struct MemoryObjectSpace: ~Copyable {
     guard let compressed = entries[entry].compressed, entries[entry].page < 0 else { return false }
     let tagged = entries[entry].compressedTagged
     guard scratch.count == Int(frameBytes(UInt64(pageSize), tagged: tagged)),
-      let resident = allocatePage()
+      let resident = allocatePage(
+        placing: framePlacement(placement, object: object, page: page))
     else { return false }
     var frame = ScratchFrameBuffer(bytes: scratch)
     guard pool.restore(compressed, into: &frame, tagged: tagged) else {
@@ -2409,7 +2789,8 @@ public struct MemoryObjectSpace: ~Copyable {
     swapInput: UnsafeRawBufferPointer,
     frameScratch: UnsafeMutableBufferPointer<UInt8>,
     compressedScratch: UnsafeMutableBufferPointer<UInt8>,
-    nonceScratch: UnsafeMutableBufferPointer<UInt8>
+    nonceScratch: UnsafeMutableBufferPointer<UInt8>,
+    placement: LargePagePlacement? = nil
   ) -> Bool {
     guard let object = objectIndex(handle), page >= 0, page < objects[object].pages else {
       return false
@@ -2434,7 +2815,10 @@ public struct MemoryObjectSpace: ~Copyable {
       ledger: ledger, key: key, slot: slot, swapInput: cipherIn,
       output: cipherOut, nonceScratch: nonceScratch) != nil
     else { return false }
-    guard let resident = allocatePage() else { return false }
+    guard
+      let resident = allocatePage(
+        placing: framePlacement(placement, object: object, page: page))
+    else { return false }
     let source = ScratchFrameBuffer(bytes: cipherOut)
     let logical = UInt64(metadata.logicalBytes)
     let frame = UnsafeMutableBufferPointer(
@@ -2701,7 +3085,8 @@ public struct MemoryObjectSpace: ~Copyable {
     pinFilePage: FilePagePin? = nil,
     unpinFilePage: FilePageUnpin? = nil,
     upgradeFilePage: FilePageUpgrade? = nil,
-    fileReadAhead: FileReadAheadContext? = nil
+    fileReadAhead: FileReadAheadContext? = nil,
+    placement: LargePagePlacement? = nil
   ) -> ObjectFaultResolution {
     guard let object = objectIndex(handle), page >= 0, page < objects[object].pages,
       let backing = faultBacking(handle, page: page),
@@ -2710,6 +3095,10 @@ public struct MemoryObjectSpace: ~Copyable {
     let backingObject = location.object
     let backingPage = location.page
     let backingIndex = location.index
+    // A placement is stated in the faulting object's pages. A page that
+    // resolves into another object's entries (a shared slice) keeps the
+    // extent only when the two page numberings agree.
+    let placement = backingObject == object && backingPage == page ? placement : nil
     guard !writable || (!objects[object].sealed && !objects[backingObject].sealed
       && entries[backingIndex].writeSealReferences == 0)
     else { return .exception }
@@ -2747,7 +3136,8 @@ public struct MemoryObjectSpace: ~Copyable {
       // Publication matches the fault: a read fault never publishes a
       // writable translation, or a later write would bypass the write fault
       // and its dirty accounting even though the frame is privately owned.
-      guard materialize(backingObject, page: backingPage) != nil else { return .exception }
+      guard materialize(backingObject, page: backingPage, placement: placement) != nil
+      else { return .exception }
       return faultTranslation(object, writable: writable)
     case .mapResident:
       let entryPosition = backingIndex
@@ -2787,9 +3177,10 @@ public struct MemoryObjectSpace: ~Copyable {
       let logical = Int(frameBytes(UInt64(pageSize), tagged: tagged))
       guard frameScratch.count >= logical else { return .exception }
       let frame = UnsafeMutableBufferPointer(start: frameScratch.baseAddress, count: logical)
-      guard decompressPage(backingHandle, page: backingPage, scratch: frame, pool: &pool) else {
-        return .exception
-      }
+      guard
+        decompressPage(
+          backingHandle, page: backingPage, scratch: frame, pool: &pool, placement: placement)
+      else { return .exception }
       return faultTranslation(object, writable: writable)
     case .swapIn:
       let slot = entries[backingIndex].swapSlot
@@ -2797,7 +3188,7 @@ public struct MemoryObjectSpace: ~Copyable {
       guard swapInPage(
         backingHandle, page: backingPage, ledger: &ledger, key: key, swapInput: backing,
         frameScratch: frameScratch, compressedScratch: compressedScratch,
-        nonceScratch: nonceScratch)
+        nonceScratch: nonceScratch, placement: placement)
       else { return .exception }
       return faultTranslation(object, writable: writable)
     }
@@ -3481,7 +3872,10 @@ public struct MemoryObjectSpace: ~Copyable {
         if objects[location.object].kind == .contiguous {
           guard materialize(location.object, page: location.page) != nil else { return false }
         } else {
-          guard let allocated = allocatePage() else { return false }
+          guard
+            let allocated = allocatePage(
+              placing: framePlacement(nil, object: location.object, page: location.page))
+          else { return false }
           setEntryFrame(location.index, allocated)
           linkVolatileObject(location.object)
         }
@@ -3933,7 +4327,8 @@ public struct MemoryObjectSpace: ~Copyable {
         let index = entryIndex(owner, page: page)
         let old = entries[index].page
         guard old >= 0, pages[old].references > 1 else { continue }
-        guard let copy = allocatePage() else { return false }
+        guard let copy = allocatePage(placing: framePlacement(nil, object: owner, page: page))
+        else { return false }
         pagePointer(copy).copyMemory(from: pagePointer(old), byteCount: pageSize)
         pages[copy].tags = pages[old].tags
         pages[copy].dirty = pages[old].dirty

@@ -798,55 +798,61 @@ private struct ContiguousLargePagePager {
 }
 
 @Test func largePagePromotionRejectsContiguousButMisalignedPhysicalExtent() {
-  var objectSlots = [MemoryObjectRecord](repeating: MemoryObjectRecord(), count: 2)
-  var entrySlots = [MemoryObjectPage](repeating: MemoryObjectPage(), count: 2 * 513)
+  var objectSlots = [MemoryObjectRecord](repeating: MemoryObjectRecord(), count: 1)
+  var entrySlots = [MemoryObjectPage](repeating: MemoryObjectPage(), count: 512)
   var pageSlots = [MemoryPageSlot](repeating: MemoryPageSlot(), count: 513)
   var memoryIndex = MemoryObjectSpaceIndex()
+  // The contiguous reserve is frames 1...512: one run of 512 consecutive
+  // frames that begins one frame past a 512-frame boundary.
+  var reserveWords = [UInt64](repeating: 0, count: 9)
+  for frame in 1...512 { reserveWords[frame / 64] |= UInt64(1) << UInt64(frame % 64) }
   let backing = UnsafeMutableRawPointer.allocate(byteCount: 513 * 4096, alignment: 4096)
   defer { backing.deallocate() }
   objectSlots.withUnsafeMutableBufferPointer { objects in
     entrySlots.withUnsafeMutableBufferPointer { entries in
       pageSlots.withUnsafeMutableBufferPointer { pages in
-        let bytes = UnsafeMutableRawBufferPointer(start: backing, count: 513 * 4096)
-        guard let memory = MemoryObjectSpace(
-          objects: objects, entries: entries, pages: pages, bytes: bytes,
-          index: &memoryIndex,
-          pageCapacity: 513, pageSize: 4096),
-          let blocker = memory.create(kind: .anonymous, pages: 1),
-          let object = memory.create(kind: .anonymous, pages: 512)
-        else {
-          Issue.record("objects")
-          return
-        }
-        var mappingSlots = [MappingRecord](repeating: MappingRecord(), count: 1)
-        var reservationSlots = [ReservationRecord](repeating: ReservationRecord(), count: 1)
-        mappingSlots.withUnsafeMutableBufferPointer { mappings in
-          reservationSlots.withUnsafeMutableBufferPointer { reservations in
-            var addressIndex = UserAddressSpaceIndex()
-            guard let user = UserAddressSpace(
-              mappings: mappings, reservations: reservations, index: &addressIndex,
-              architecture: .x64, userBits: 47)
-            else {
-              Issue.record("space")
-              return
+        reserveWords.withUnsafeBufferPointer { reserve in
+          let bytes = UnsafeMutableRawBufferPointer(start: backing, count: 513 * 4096)
+          guard let memory = MemoryObjectSpace(
+            objects: objects, entries: entries, pages: pages, bytes: bytes,
+            index: &memoryIndex,
+            pageCapacity: 512, pageSize: 4096, contiguousReserve: reserve),
+            let object = memory.create(kind: .contiguous, pages: 512)
+          else {
+            Issue.record("objects")
+            return
+          }
+          var mappingSlots = [MappingRecord](repeating: MappingRecord(), count: 1)
+          var reservationSlots = [ReservationRecord](repeating: ReservationRecord(), count: 1)
+          mappingSlots.withUnsafeMutableBufferPointer { mappings in
+            reservationSlots.withUnsafeMutableBufferPointer { reservations in
+              var addressIndex = UserAddressSpaceIndex()
+              guard let user = UserAddressSpace(
+                mappings: mappings, reservations: reservations, index: &addressIndex,
+                architecture: .x64, userBits: 47)
+              else {
+                Issue.record("space")
+                return
+              }
+              // Every page is resident and the frames are consecutive, but a
+              // 512-frame large extent must begin at a multiple of 512 frames
+              // (2 MiB in physical memory).
+              let committed = memory.commit(object, pageRange: 0..<512)
+              let resident = memory.committedBytes(object, pageRange: 0..<512)
+              let largeBase = UInt64(1) << 32
+              let reserved = user.reserve(base: largeBase, size: 2 * 1024 * 1024)
+              let mapped = user.map(
+                space: memory, object: object, objectOffset: 0, size: 2 * 1024 * 1024,
+                fixedBase: largeBase, dynamicBase: largeBase, protection: .readWrite,
+                writeRight: true, executeRight: false)
+              let promoted = user.largePagePromotion(
+                space: memory, address: largeBase, kind: .x64Page2MiB)
+              #expect(committed)
+              #expect(resident == 512 * 4096)
+              #expect(reserved)
+              #expect(mapped == largeBase)
+              #expect(!promoted)
             }
-            // Frames 1...512 are consecutive, but a 512-frame large extent must
-            // begin at a multiple of 512 frames (2 MiB in physical memory).
-            let blockerCommitted = memory.commit(blocker, pageRange: 0..<1)
-            let committed = memory.commit(object, pageRange: 0..<512)
-            let largeBase = UInt64(1) << 32
-            let reserved = user.reserve(base: largeBase, size: 2 * 1024 * 1024)
-            let mapped = user.map(
-              space: memory, object: object, objectOffset: 0, size: 2 * 1024 * 1024,
-              fixedBase: largeBase, dynamicBase: largeBase, protection: .readWrite,
-              writeRight: true, executeRight: false)
-            let promoted = user.largePagePromotion(
-              space: memory, address: largeBase, kind: .x64Page2MiB)
-            #expect(blockerCommitted)
-            #expect(committed)
-            #expect(reserved)
-            #expect(mapped == largeBase)
-            #expect(!promoted)
           }
         }
       }

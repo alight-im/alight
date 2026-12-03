@@ -136,3 +136,27 @@ public struct ArmKernelIPIRedistributorPlan: Equatable, Sendable {
     }
   }
 }
+
+#if arch(arm64) && os(none) && hasFeature(Embedded) && hasFeature(Extern)
+  /// Send one kernel IPI to the CPU with `affinity` (its MPIDR affinity
+  /// fields). The write is followed by a context synchronization so the
+  /// request is generated before the sender goes on, in particular before a
+  /// sender that waits for the target starts to. False means the target
+  /// cannot be named on this machine (`rangeSelectorsSupported`).
+  @_semantics("tarwin.context.any")
+  public func armSendKernelIPI(
+    _ ipi: ArmKernelIPI, to affinity: ArmGICAffinity, rangeSelectorsSupported: Bool
+  ) -> Bool {
+    guard let value = ipi.sendValue(to: affinity, rangeSelectorsSupported: rangeSelectorsSupported)
+    else { return false }
+    ArmGICCPUInterface.sendGroup1SGI(value)
+    return true
+  }
+
+  /// Stop every other CPU (panic, power-off): one write, no topology walk.
+  @_semantics("tarwin.context.any")
+  public func armBroadcastStopIPI() {
+    guard let value = ArmKernelIPI.stop.broadcastValue else { return }
+    ArmGICCPUInterface.sendGroup1SGI(value)
+  }
+#endif
