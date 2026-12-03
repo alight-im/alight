@@ -1,4 +1,105 @@
 # Tarwin specification audit
+Round 165, first increment, at 18065: fold the Tarwin-affecting landed
+changes of 18049 to 18065. They are 18049 (tarwin-hv proves the hardware
+nested composition end to end over real radix tables: the
+`NestedOuterHardwareCoordinator` composition is driven through every real
+stage-two radix format — sv48x4 and the x64 nested-paging and
+extended-page-table formats — rather than a flat memory model, so the
+reflected inner hypercall completes the hardware outer `enterGuest`, the
+inner control record is written through the table-backed mapping, and the
+following outer hypercall is the one exit the virtual-machine monitor
+consumes, with exact register-page exit-cause, program-counter and
+executed-instruction evidence read back through the machine's physical
+memory; section 23),
+18051 (a concurrent hosted CPU join can no longer report early:
+`HostThreadJoin`'s joined bit previously meant join-started as well as
+join-complete, so a second caller could return before the pthread and the
+hosted CPU body had finished. The in-flight native join is now tracked
+separately: one caller performs the host join while concurrent callers wait
+on the monitor, and every waiter wakes only after `pthread_join` completes,
+with regression coverage driving two concurrent joins through the public
+`HostedCPUThread` join path against a CPU body held running; sections 5 and
+34),
+18052 (processor-publication output is bound to the early-boot composition's
+evidence memory before the controller's all-or-nothing write, recorded
+centrally as BO-136: the startup controller already proves output disjoint
+from its own inventory and startup-state scratch, but it cannot know the
+immutable handoff block, the immutable memory-map bytes, the usable-memory
+inventory artifact or the composition's admitted ACPI/device-tree inventory
+artifact, so `EarlyBootComposition.publishProcessorPopulation` computes
+exactly the entries the controller will write and refuses overlap of each as
+named pre-write evidence. A short, unrepresentable or misaligned publication
+buffer keeps the controller's unchanged local refusal, the proof writes
+nothing and changes no machine or ordering state, and all-or-nothing
+publication is preserved: a caller cannot destroy the handoff, memory
+inventory or processor-inventory authority in the act of publishing the
+machine those artifacts describe; sections 5 and 6),
+18053 (the hosted conformance registry gains the section 32 channel-depth
+and port-packet limit cases through production admission: the 1,024-message
+default channel depth and the 65,536-message creator-selected depth are
+driven through the production channel queue's own storage admission and
+FIFO — exact boundary admission, the next write waiting without entering,
+storage one message deeper refused at construction and complete drain
+cleanup — and the 65,536 pending-user-packet port maximum is driven through
+production credit accounting with exact boundary admission, one more user
+post and kernel reservation refused without consumption, and a one-deeper
+capacity accepting nothing. Simultaneous boundary queues and ports run on
+separate hosted processors in the outcome vocabulary the acceptance limit
+evidence uses; sections 32 and 34),
+18055 (the W1 loader measures init into PCR 10 before entry:
+`verifyFirmwareMeasurements` evidence now carries the verified log's exact
+digest beside the replayed PCR 8, 9 and pre-init PCR 10 values, and
+`set.measureInitForEntry` binds that evidence to the published log prefix,
+replays the prefix again so evidence of one log cannot measure init into
+another, derives the exact PCR 10 transaction from the authenticated
+`initSHA256` rather than a digest supplied beside the log, measures the
+pinned init member through TarwinBoot's TPM event sequence and publishes
+exactly one `tessera.init` event. A mismatch is refused before any TPM
+command or log mutation, and a transaction failure stops the measurement
+log and is never retried for entry; sections 6 and 7),
+18056 (linkage validation binds the one TLD1 GPU scalar to the signed
+non-loaded `.tirgpu` container: the section is found exactly through the
+image's own section headers, proven non-loaded and disjoint from every
+PT_LOAD and PT_NOTE byte extent before the count is trusted, absence means
+zero, an empty container is exactly its 16-byte TGPU header with no binary
+count or trailing bytes, and a present container carries the exact entry
+count and zero encoding revision, with linkage tests covering matching,
+mismatched and absent sections plus exact empty-container and revision
+refusal; sections 7 and 22),
+18057 (the platform gate admits the NativeDriverKit-dependent host suites by
+detected deployment floor rather than a hard-coded exclusion: on macOS the
+drivers/rtc, drivers/usb and kmetal-driver tarwin-address/tarwin-fence
+suites enter automatically once the NativeDriverKit and LibTesseraTarwin
+manifests carry the train's macOS 26 floor, other hosts exercise them now
+because the Apple floor is not part of their build there, and a host still
+behind reports the suites as not run rather than silently skipping them;
+section 34), and
+18066 (SCMI pin-control states are indexed by firmware handle:
+`installPinStates` builds the handle index in the same validation pass that
+refuses empty, pin-less and duplicate-handle states, so resolving a
+consumer's state is an index lookup rather than a scan of every state, and
+the scale bench proves pin selection, configuration, multiplexer,
+description and firmware-handle lookup cost the same on the last of 60,000
+resources as with two; section 20).
+
+Sequence 18050 is the Tarwin documentation audit fold of 18015 to 18031
+itself. Sequence 18058 is release continuous-integration automation with no
+Tarwin implementation change. Sequence 18061 is mirror documentation with
+no Tarwin implementation change. Sequences 18054, 18059, 18060, 18062,
+18063 and 18064 are KiOS implementation work with no Tarwin implementation
+change in their landed paths. Sequence 18065 is swift-packages Kten
+implementation work with no Tarwin implementation change. Sequences after
+18065 remain unaudited. Run here: nothing; every fold is read-only source
+evidence. No status word changed. No specification text changed; the
+coverage supplement already records this evidence and the
+implementation-decision copy is recorded in its own file.
+
+Decision-log integrity in this increment: BO-136 is copied verbatim from
+`tarwin-boot/decisions.md`. No other landed Tarwin path of 18049 to 18065
+changed a package decision ledger, so no other central decision identifier
+is copied here. The central ledger's remaining duplicate identifiers
+AR-045, RC-014 and SY-001 still require implementer renumbering.
+
 Round 164, first increment, at 18048: fold the Tarwin-affecting landed
 changes of 18032 to 18048. They are 18033 (the read-only virtual-disk
 stage-two harness is submitted through the machine-wide compile queue like
