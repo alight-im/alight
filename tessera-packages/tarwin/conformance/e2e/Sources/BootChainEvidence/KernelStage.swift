@@ -12,6 +12,9 @@ public enum KernelStage: Equatable, Sendable {
   /// Physical memory handed to the page allocator, kernel regions recorded,
   /// the boot processor on its placed stack and control block.
   case memory
+  /// The boot processor has its clock, local timer and run queue; the
+  /// bootstrap continues on a kernel thread the run queue chose.
+  case scheduled
   /// A stage number this harness does not know.
   case other(UInt8)
 
@@ -30,6 +33,7 @@ public enum KernelStage: Equatable, Sendable {
     case 2: self = .virtual
     case 3: self = .established
     case 4: self = .memory
+    case 5: self = .scheduled
     case let number: self = .other(number)
     }
   }
@@ -74,8 +78,14 @@ public enum KernelStage: Equatable, Sendable {
         reached: .kernelBootstrap, boundary: .kernelCore,
         reasons: reasons + [.kernelStoppedAtEstablishedStage])
     case .memory:
-      // After its memory stage the composed kernel idles: no heap,
-      // scheduler, secondary processor or early process is started.
+      return ChainResult(
+        reached: .kernelBootstrap, boundary: .kernelCore,
+        reasons: reasons + [.kernelStoppedAtMemoryStage])
+    case .scheduled:
+      // After its scheduler stage the bootstrap thread sleeps: the
+      // composition starts no boot-critical driver, kernel heap, secondary
+      // processor or early process, so section 6.1's kernel step is not
+      // complete and nothing continues the chain.
       return ChainResult(
         reached: .kernelBootstrap, boundary: .kernelCore,
         reasons: reasons + [.chainEnds])
@@ -97,6 +107,9 @@ public enum BuildOutcome: String, CaseIterable, Sendable {
   case bootImageUnbuildable = "boot-image-unbuildable"
   /// The tree has no boot image for this architecture.
   case noBootImage = "no-boot-image"
+  /// The boot image exists; no firmware that enforces Secure Boot was given
+  /// for this architecture's machine, so the chain cannot be started.
+  case noSecureFirmware = "no-secure-firmware"
 
   /// The boundary when nothing could be booted; nil when something was.
   public var refusal: ChainResult? {
@@ -107,6 +120,7 @@ public enum BuildOutcome: String, CaseIterable, Sendable {
     case .bootSetUnbuildable: reason = .bootSetUnbuildable
     case .bootImageUnbuildable: reason = .bootImageUnbuildable
     case .noBootImage: reason = .noKernelEntryPath
+    case .noSecureFirmware: reason = .secureFirmwareUnavailable
     }
     return ChainResult(reached: nil, boundary: .firmwareStart, reasons: [reason])
   }
