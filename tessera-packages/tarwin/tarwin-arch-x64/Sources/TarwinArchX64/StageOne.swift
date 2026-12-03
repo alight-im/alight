@@ -55,22 +55,29 @@ public enum X64LargePageLevel: UInt8, Equatable, Sendable {
 // encoded through the PAT index.
 @_semantics("tarwin.context.any")
 public func x64UserPageCached(
-  _ pa: UInt64, paBits: UInt8, write: Bool, execute: Bool, cachePolicy: MemoryCachePolicy
+  _ pa: UInt64, paBits: UInt8, write: Bool, execute: Bool, cachePolicy: MemoryCachePolicy,
+  protectionKey: UInt8 = 0
 ) -> UInt64 {
   if paBits < 32 || paBits > 52 || (write && execute) || (pa & 4095) != 0
     || pa >= (UInt64(1) << UInt64(paBits))
+    || !X64UserProtectionKeys.validKey(protectionKey)
   {
     return 0
   }
   let rw: UInt64 = write ? 2 : 0
   let nx: UInt64 = execute ? 0 : (UInt64(1) << 63)
-  return pa | 5 | rw | nx | x64CacheLeafBits(cachePolicy)
+  let keyBits = X64UserProtectionKeys.leafKeyBits(protectionKey) ?? 0
+  return pa | 5 | rw | nx | keyBits | x64CacheLeafBits(cachePolicy)
 }
 
 // Default WB PAT form of x64UserPageCached.
 @_semantics("tarwin.context.any")
-public func x64UserPage(_ pa: UInt64, paBits: UInt8, write: Bool, execute: Bool) -> UInt64 {
-  x64UserPageCached(pa, paBits: paBits, write: write, execute: execute, cachePolicy: .writeBack)
+public func x64UserPage(
+  _ pa: UInt64, paBits: UInt8, write: Bool, execute: Bool, protectionKey: UInt8 = 0
+) -> UInt64 {
+  x64UserPageCached(
+    pa, paBits: paBits, write: write, execute: execute, cachePolicy: .writeBack,
+    protectionKey: protectionKey)
 }
 
 /// A user 2 MiB or 1 GiB leaf with the architectural PS bit and large-leaf
@@ -79,27 +86,31 @@ public func x64UserPage(_ pa: UInt64, paBits: UInt8, write: Bool, execute: Bool)
 @_semantics("tarwin.context.any")
 public func x64UserLargePageCached(
   _ pa: UInt64, paBits: UInt8, write: Bool, execute: Bool,
-  cachePolicy: MemoryCachePolicy, level: X64LargePageLevel
+  cachePolicy: MemoryCachePolicy, level: X64LargePageLevel, protectionKey: UInt8 = 0
 ) -> UInt64 {
   let size = level.bytes
   let physicalLimit = paBits < 64 ? UInt64(1) << UInt64(paBits) : 0
   if paBits < 32 || paBits > 52 || (write && execute) || pa & (size - 1) != 0
     || physicalLimit == 0 || pa >= physicalLimit || size > physicalLimit - pa
+    || !X64UserProtectionKeys.validKey(protectionKey)
   {
     return 0
   }
   let rw: UInt64 = write ? 2 : 0
   let nx: UInt64 = execute ? 0 : (UInt64(1) << 63)
-  return pa | 5 | rw | nx | (UInt64(1) << 7) | x64LargeCacheLeafBits(cachePolicy)
+  let keyBits = X64UserProtectionKeys.leafKeyBits(protectionKey) ?? 0
+  return pa | 5 | rw | nx | keyBits | (UInt64(1) << 7) | x64LargeCacheLeafBits(cachePolicy)
 }
 
 /// Default WB PAT form of x64UserLargePageCached.
 @_semantics("tarwin.context.any")
 public func x64UserLargePage(
-  _ pa: UInt64, paBits: UInt8, write: Bool, execute: Bool, level: X64LargePageLevel
+  _ pa: UInt64, paBits: UInt8, write: Bool, execute: Bool, level: X64LargePageLevel,
+  protectionKey: UInt8 = 0
 ) -> UInt64 {
   x64UserLargePageCached(
-    pa, paBits: paBits, write: write, execute: execute, cachePolicy: .writeBack, level: level)
+    pa, paBits: paBits, write: write, execute: execute, cachePolicy: .writeBack, level: level,
+    protectionKey: protectionKey)
 }
 
 /// Whether a published 4 KiB leaf carries exactly the PAT index a policy

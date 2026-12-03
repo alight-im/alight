@@ -11,6 +11,7 @@ public struct X64OptionalProcessorFeatures: OptionSet, Sendable {
   public static let la57 = Self(rawValue: 1 << 0)
   public static let supervisorProtectionKeys = Self(rawValue: 1 << 1)
   public static let indirectBranchPredictionBarrier = Self(rawValue: 1 << 2)
+  public static let userProtectionKeys = Self(rawValue: 1 << 3)
 }
 
 /// Decomposed virtualization evidence for Tarwin §5.1. CPUID proves only the
@@ -80,6 +81,12 @@ public struct X64TargetFeatures: Sendable {
   /// becomes usable only after machine-wide intersection and CR4.PKS
   /// activation; it is never part of the mandatory admission closure.
   public let supervisorProtectionKeys: Bool
+  /// CPUID.7.0:ECX[3], Protection Keys for User. This is instruction
+  /// evidence only; correct user exposure also needs the PKRU XSAVE component.
+  public let userProtectionKeys: Bool
+  /// PKU instruction evidence together with CPUID.D.0:EAX[9], the PKRU
+  /// XSAVE component needed to expose that per-thread user state correctly.
+  public let userProtectionKeyState: Bool
   /// CPUID.7.0:ECX[16], the optional five-level paging mode.
   public let la57: Bool
   /// Optional snapshot facts whose use requires machine-wide intersection.
@@ -126,11 +133,14 @@ public struct X64TargetFeatures: Sendable {
     let amdIBPB = unsafe v.count >= 40 && v[4] >= 0x8000_0008 && v[37] & (UInt64(1) << 12) != 0
     indirectBranchPredictionBarrier = has(15, 1 << 26) || amdIBPB
     supervisorProtectionKeys = has(14, UInt64(1) << 31)
+    userProtectionKeys = has(14, UInt64(1) << 3)
+    userProtectionKeyState = userProtectionKeys && has(24, UInt64(1) << 9)
     la57 = has(14, UInt64(1) << 16)
     var optional = X64OptionalProcessorFeatures()
     if la57 { optional.insert(.la57) }
     if supervisorProtectionKeys { optional.insert(.supervisorProtectionKeys) }
     if indirectBranchPredictionBarrier { optional.insert(.indirectBranchPredictionBarrier) }
+    if userProtectionKeyState { optional.insert(.userProtectionKeys) }
     optionalFeatures = optional
     // CPUID.1:ECX (SSE3,PCLMUL,SSSE3,FMA,CX16,SSE4.1/2,MOVBE,POPCNT,
     // AES,XSAVE,AVX,F16C,RDRAND). 7:EBX (BMI1/2,AVX2,ERMS,RDSEED).

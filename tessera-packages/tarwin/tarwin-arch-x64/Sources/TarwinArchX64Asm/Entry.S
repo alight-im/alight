@@ -17,6 +17,10 @@
 .equ TARWIN_X64_CONTEXT_RSP, 48
 .equ TARWIN_X64_CONTEXT_RIP, 56
 .equ TARWIN_X64_CONTEXT_SHADOW_TOKEN, 64
+/* Zero-extended user PKRU. It is per-thread machine state outside the fixed
+ * ordinary XSAVE image; the switch paths access it only while CR4.PKE is on.
+ */
+.equ TARWIN_X64_CONTEXT_PKRU, 72
 .equ TARWIN_X64_CONTEXT_XSAVE, 128
 .equ TARWIN_X64_CONTEXT_XSAVE_MXCSR, (TARWIN_X64_CONTEXT_XSAVE + 24)
 .equ TARWIN_X64_MXCSR_RESET, 0x1f80
@@ -929,6 +933,10 @@ tarwin_x64_kernel_entry:
     shl $9, %eax                /* CR4 bit 11 */
     or %eax, %esi
     mov %ecx, %eax
+    and $0x8, %eax              /* ECX bit 3: user protection keys */
+    shl $19, %eax               /* CR4 bit 22: PKE */
+    or %eax, %esi
+    mov %ecx, %eax
     and $0x80, %eax             /* ECX bit 7: CET shadow stacks */
     shl $16, %eax               /* CR4 bit 23: CET */
     or %eax, %esi
@@ -1113,6 +1121,19 @@ tarwin_x64_context_switch:
     mov %rsp, TARWIN_X64_CONTEXT_RSP(%rdi)
     mov (%rsp), %rax             /* continuation return address */
     mov %rax, TARWIN_X64_CONTEXT_RIP(%rdi)
+
+    /* PKRU is user machine state but is outside Tarwin's ordinary XSAVE
+     * mask. Save and restore it explicitly whenever PKE is active. The
+     * register is zero in a first context, the architectural all-open state.
+     */
+    mov %cr4, %rax
+    test $0x400000, %eax         /* CR4.PKE */
+    je 5f
+    xor %ecx, %ecx
+    xor %edx, %edx
+    rdpkru
+    mov %rax, TARWIN_X64_CONTEXT_PKRU(%rdi)
+5:
     mov $7, %eax
     xor %edx, %edx
     xsave64 TARWIN_X64_CONTEXT_XSAVE(%rdi)
@@ -1121,6 +1142,14 @@ tarwin_x64_context_switch:
     mov $7, %eax
     xor %edx, %edx
     xrstor64 TARWIN_X64_CONTEXT_XSAVE(%rsi)
+    mov %cr4, %rax
+    test $0x400000, %eax         /* CR4.PKE */
+    je 6f
+    mov TARWIN_X64_CONTEXT_PKRU(%rsi), %rax
+    xor %ecx, %ecx
+    xor %edx, %edx
+    wrpkru
+6:
 
     /* Switch supervisor shadow stacks with the architected restore-token
      * handoff.  RDSSP is a NOP while CET is inactive, so the seeded value one
@@ -1233,6 +1262,14 @@ tarwin_x64_context_switch_xsave:
     mov (%rsp), %rax
     mov %rax, TARWIN_X64_CONTEXT_RIP(%rdi)
 
+    mov %cr4, %rax
+    test $0x400000, %eax         /* CR4.PKE */
+    je 5f
+    xor %ecx, %ecx
+    xor %edx, %edx
+    rdpkru
+    mov %rax, TARWIN_X64_CONTEXT_PKRU(%rdi)
+5:
     mov %r8, %rax
     mov %r8, %rdx
     shr $32, %rdx
@@ -1244,6 +1281,14 @@ tarwin_x64_context_switch_xsave:
     mov %r8, %rdx
     shr $32, %rdx
     xrstor64 (%r10)
+    mov %cr4, %rax
+    test $0x400000, %eax         /* CR4.PKE */
+    je 6f
+    mov TARWIN_X64_CONTEXT_PKRU(%rsi), %rax
+    xor %ecx, %ecx
+    xor %edx, %edx
+    wrpkru
+6:
 
     /* The CET token handoff is the architected sequence used by the ordinary
      * primitive.  It is repeated here rather than tail-entered because the
