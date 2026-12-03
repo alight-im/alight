@@ -11,6 +11,7 @@ import TarwindKernel
 public enum HostedSystemCallGateError: Error, Equatable {
   case closed
   case invalidEndpoint
+  case invalidProcess
   case duplicateProcess
   case duplicateGatePort
   case duplicateTask
@@ -351,6 +352,7 @@ public final class HostedSystemCallGate: @unchecked Sendable {
   /// remains owned by `SpawnedTask`; the port-set membership is withdrawn when
   /// the process or gate is removed.
   public func register(process: TarwindProcessID, gateReceive: mach_port_t, pid: pid_t) throws {
+    guard kernel.containsProcess(process) else { throw HostedSystemCallGateError.invalidProcess }
     let dispatch = KernelGateDispatch(
       gate: kernel.gate, process: process, port: gateReceive, pid: pid)
     try server.register(
