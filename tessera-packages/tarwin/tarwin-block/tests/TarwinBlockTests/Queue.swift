@@ -184,47 +184,151 @@ final class QueueTests: XCTestCase {
     XCTAssertEqual(q.dispatch(0), fg)
   }
 
-  func testCompletionsFeedTheThrottleWindow() {
-    let slab = BlockTestSlotSlab(count: 64)
-    var q = BlockQueue(limits: queueLimits(1024), queueCount: 1, pendingLimit: 64, depth: 32, slots: slab.slots)!
-    // Drive real completions: seven interactive blocks then one background
-    // block put background exactly at the floor of one eighth.
-    for i in 0..<7 {
-      let id = q.enqueue(cmd(.read, UInt64(i * 2), 1, .interactive, 0))
-      XCTAssertEqual(q.dispatch(0), id)
-      XCTAssertTrue(q.complete(0, 1, id))
+  /// Foreground blocks a waiting Background write sits behind, on one queue
+  /// where one-block UserInteractive reads keep arriving, after `prepare`
+  /// has given the queue its history.
+  private func foregroundBlocksBeforeBackground(
+    limit: Int, prepare: (inout BlockQueue) -> Void
+  ) -> Int {
+    let slab = BlockTestSlotSlab(count: 8)
+    var q = BlockQueue(
+      limits: queueLimits(UInt64(1) << 40), queueCount: 1, pendingLimit: 8, depth: 4,
+      slots: slab.slots)!
+    prepare(&q)
+    let waiting = q.enqueue(cmd(.write, 4096, 256, .background, 0))
+    var inFlight: [UInt64] = []
+    var completed = 0
+    while completed < limit {
+      XCTAssertNotEqual(q.enqueue(cmd(.read, UInt64(completed % 1024), 1, .interactive, 0)), 0)
+      while true {
+        let issued = q.dispatch(0)
+        if issued == 0 { break }
+        if issued == waiting { return completed }
+        inFlight.append(issued)
+      }
+      XCTAssertTrue(q.complete(0, 1, inFlight.removeFirst()))
+      completed += 1
     }
-    let bg = q.enqueue(cmd(.write, 100, 1, .background, 0))
-    XCTAssertEqual(q.dispatch(0), bg)
-    XCTAssertTrue(q.complete(0, 1, bg))
-    XCTAssertEqual(q.bandwidthBackground, 1)
-    XCTAssertEqual(q.bandwidthForeground, 7)
-    // One more background request is now throttled once foreground appears.
-    let fg = q.enqueue(cmd(.read, 40, 1, .interactive, 0))
-    let bg2 = q.enqueue(cmd(.write, 200, 1, .background, 0))
-    XCTAssertEqual(q.dispatch(0), fg)
-    XCTAssertEqual(q.dispatch(0), 0)
-    XCTAssertTrue(q.complete(0, 1, fg))
-    XCTAssertEqual(q.dispatch(0), bg2)
+    return limit
   }
 
-  func testThrottleWindowDecaysWithoutLosingTheShare() {
+  func testCompletionsUnderContentionFeedTheShare() {
     let slab = BlockTestSlotSlab(count: 64)
     var q = BlockQueue(limits: queueLimits(1024), queueCount: 1, pendingLimit: 64, depth: 32, slots: slab.slots)!
-    q.bandwidthForeground = (1 << 32) - 8
+    // A Background block completes beside foreground work, then foreground
+    // blocks complete while Background work waits. At seven Background
+    // holds exactly one eighth and is still held; the eighth lets it go.
+    var read = q.enqueue(cmd(.read, 0, 1, .interactive, 0))
+    let first = q.enqueue(cmd(.write, 100, 1, .background, 0))
+    XCTAssertEqual(q.dispatch(0), read)
+    XCTAssertEqual(q.dispatch(0), first)
+    XCTAssertTrue(q.complete(0, 1, first))
+    let waiting = q.enqueue(cmd(.write, 200, 1, .background, 0))
+    for i in 1...8 {
+      XCTAssertEqual(q.dispatch(0), 0, "read \(i)")
+      let following = q.enqueue(cmd(.read, UInt64(i * 2), 1, .interactive, 0))
+      XCTAssertTrue(q.complete(0, 1, read))
+      read = following
+      XCTAssertEqual(q.dispatch(0), read)
+    }
+    XCTAssertEqual(q.dispatch(0), waiting)
+  }
+
+  /// One read and one Background write complete side by side, which puts
+  /// Background over its share.
+  private func contendedRound(_ q: inout BlockQueue) {
+    let read = q.enqueue(cmd(.read, 0, 1, .interactive, 0))
+    let write = q.enqueue(cmd(.write, 8192, 256, .background, 0))
+    XCTAssertEqual(q.dispatch(0), read)
+    XCTAssertEqual(q.dispatch(0), write)
+    XCTAssertTrue(q.complete(0, 1, write))
+    XCTAssertTrue(q.complete(0, 1, read))
+  }
+
+  func testBackgroundAloneIsNotHeldAgainstItWhenForegroundReturns() {
+    // What Background wrote with the device to itself took nothing from
+    // foreground work: the wait of the next Background write behind a
+    // foreground stream is the same after a little and after a lot of it.
+    func after(_ writes: Int) -> Int {
+      foregroundBlocksBeforeBackground(limit: 100_000) { q in
+        for i in 0..<writes {
+          let id = q.enqueue(cmd(.write, UInt64(i) * 256, 256, .background, 0))
+          XCTAssertEqual(q.dispatch(0), id)
+          XCTAssertTrue(q.complete(0, 1, id))
+        }
+        contendedRound(&q)
+      }
+    }
+    let little = after(1)
+    let much = after(4096)
+    XCTAssertEqual(little, much)
+    XCTAssertGreaterThan(little, 0)
+    XCTAssertLessThan(much, 100_000)
+  }
+
+  func testForegroundAloneGivesBackgroundNoCredit() {
+    // Foreground work that ran with no Background work waiting is not a
+    // debt to Background: afterwards Background still holds its share and
+    // not more, however long the foreground history is.
+    func after(_ reads: Int) -> Int {
+      foregroundBlocksBeforeBackground(limit: 100_000) { q in
+        for i in 0..<reads {
+          let id = q.enqueue(cmd(.read, UInt64(i % 512), 1, .interactive, 0))
+          XCTAssertEqual(q.dispatch(0), id)
+          XCTAssertTrue(q.complete(0, 1, id))
+        }
+        contendedRound(&q)
+      }
+    }
+    let little = after(8)
+    let much = after(50_000)
+    XCTAssertEqual(little, much)
+    XCTAssertGreaterThan(little, 0)
+  }
+
+  func testAnOvershootIsForgottenInBoundedForegroundWork() {
+    // One Background operation far larger than the window completes beside
+    // foreground work. How long Background is then held does not follow
+    // the operation's size: the window forgets.
+    func after(_ blocks: UInt64) -> Int {
+      foregroundBlocksBeforeBackground(limit: 1_000_000) { q in
+        let read = q.enqueue(cmd(.read, 0, 1, .interactive, 0))
+        let large = q.enqueue(cmd(.discard, UInt64(1) << 36, blocks, .background, 0))
+        XCTAssertEqual(q.dispatch(0), read)
+        XCTAssertEqual(q.dispatch(0), large)
+        XCTAssertTrue(q.complete(0, 1, large))
+        XCTAssertTrue(q.complete(0, 1, read))
+      }
+    }
+    let window = BlockQueue.shareWindow(blockBytes: 512)
+    let large = after(window * 4)
+    let larger = after(window * 4096)
+    XCTAssertEqual(large, larger)
+    XCTAssertLessThan(larger, 1_000_000)
+  }
+
+  func testTheWindowDecaysWithoutLosingTheShare() {
+    let slab = BlockTestSlotSlab(count: 64)
+    var q = BlockQueue(limits: queueLimits(1024), queueCount: 1, pendingLimit: 64, depth: 32, slots: slab.slots)!
+    // Just under the window with Background far below its share.
+    q.bandwidthForeground = q.shareWindow - 16
     q.bandwidthBackground = 8
+    let pending = q.enqueue(cmd(.write, 300, 1, .utility, 0))
     let fg = q.enqueue(cmd(.read, 0, 8, .interactive, 0))
+    let bg = q.enqueue(cmd(.write, 100, 1, .background, 0))
     XCTAssertEqual(q.dispatch(0), fg)
     XCTAssertTrue(q.complete(0, 1, fg))
-    // Total crossed 2^32: both sides halved, foreground still dominates.
-    XCTAssertEqual(q.bandwidthForeground, 1 << 31)
-    XCTAssertEqual(q.bandwidthBackground, 4)
-    // The halved background share (4 of 2^31+4) is far below the floor, so
-    // background is admitted even with foreground issued on the device —
-    // after the higher-priority foreground request itself.
+    // The counted blocks reached the window: both sides shrank and their
+    // order did not change.
+    XCTAssertLessThan(q.bandwidthForeground + q.bandwidthBackground, q.shareWindow)
+    XCTAssertGreaterThan(q.bandwidthForeground, q.bandwidthBackground * 7)
+    XCTAssertGreaterThan(q.bandwidthBackground, 0)
+    // Still far below the floor, so Background is admitted beside
+    // foreground work, after the foreground request itself.
     let fg2 = q.enqueue(cmd(.read, 20, 1, .interactive, 0))
-    let bg = q.enqueue(cmd(.write, 100, 1, .background, 0))
     XCTAssertEqual(q.dispatch(0), fg2)
+    XCTAssertEqual(q.dispatch(0), pending)
+    XCTAssertTrue(q.complete(0, 1, pending))
     XCTAssertEqual(q.dispatch(0), bg)
   }
 
@@ -248,16 +352,19 @@ final class QueueTests: XCTestCase {
     var q = BlockQueue(
       limits: queueLimits(0xffff_ffff_ffff_ffff), queueCount: 1, pendingLimit: 4,
       depth: 4, slots: slab.slots)!
-    let huge = q.enqueue(cmd(.write, 0, UInt64(1) << 33, .background, 0))
+    let first = q.enqueue(cmd(.read, 0, 1, .interactive, 0))
+    let huge = q.enqueue(cmd(.write, 16, 0xffff_ffff_ffff_0000, .background, 0))
     XCTAssertNotEqual(huge, 0)
+    XCTAssertEqual(q.dispatch(0), first)
     XCTAssertEqual(q.dispatch(0), huge)
     XCTAssertTrue(q.complete(0, 1, huge))
-    XCTAssertLessThan(q.bandwidthBackground, UInt64(1) << 32)
+    XCTAssertTrue(q.complete(0, 1, first))
+    XCTAssertLessThan(q.bandwidthBackground, q.shareWindow)
     let foreground = q.enqueue(cmd(.read, 0, 1, .interactive, 0))
-    _ = q.enqueue(cmd(.write, UInt64(1) << 34, 1, .background, 0))
+    _ = q.enqueue(cmd(.write, 8, 1, .background, 0))
     XCTAssertEqual(q.dispatch(0), foreground)
-    // The completed window is all background, so the next background request
-    // yields rather than multiplying a huge counter by eight.
+    // The window is all Background, so the next Background request yields
+    // rather than multiplying a huge counter by eight.
     XCTAssertEqual(q.dispatch(0), 0)
   }
 

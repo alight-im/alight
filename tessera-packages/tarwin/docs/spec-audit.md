@@ -5052,36 +5052,27 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     forced-unit-access write, a discard or a write-zeroes outside tests
     and the host harness (`BlockQTest/main.swift:338`), so a volume
     never tells its device that sectors are free.
-  - **Defect, §20.2 ("`Background` I/O is throttled to a share of
-    device bandwidth that rises when the device is idle and falls when
-    foreground I/O is pending"):** the share is measured over the
-    device's history, not over recent work. The two counters
-    (`bandwidthForeground`, `bandwidthBackground`,
-    `tarwin-block/Sources/TarwinBlock/Queue.swift:166`, `:167`) are
-    halved only when one reaches 2^32 blocks (`:425`), which is 16 TiB
-    of 4 KiB blocks, and there is no decay by time; the comment at
-    `:257` to `:262` says "the decaying counters keep the measurement
-    recent rather than lifetime-average". Since `backgroundThrottled`
-    (`:263`) holds Background while it has one eighth or more of the
-    counted blocks, Background work that ran alone is afterwards held
-    until foreground work has completed seven times as many blocks.
-    Measured here with a program over the package's public interface
-    (one queue, depth 32; Background writes of 256 blocks complete
-    alone, then a stream of one-block `UserInteractive` reads keeps one
-    pending while one Background write waits; not in the tree): after
-    256 Background blocks the waiting write was issued after 1,793
-    foreground blocks, after 25,600 after 179,201, and after 262,144
-    (1 GiB) after 1,835,009 (7 GiB). In that time the share is zero and
-    the floor the code states as "a guarantee, not only a cap" (`:272`)
-    does not apply, because `backgroundBelowFloor` (`:275`) uses the
-    same lifetime counters. The reverse holds too by the same
-    arithmetic (read, not measured): after a long foreground history
-    Background is below its floor, and so given a lane beside pending
-    foreground work, until it has caught up to one eighth of that
-    history. The existing tests seed the counters directly
-    (`tests/TarwinBlockTests/Queue.swift:119`, `:135`) and none runs
-    Background alone first. "Foreground" here is `UserInitiated` and
-    above (`QueueIndex.swift:160`): pending `Default` work does not
+  - §20.2 ("`Background` I/O is throttled to a share of device
+    bandwidth that rises when the device is idle and falls when
+    foreground I/O is pending"): the share is measured over contended
+    work in a bounded window (ST-064). A completed transfer is counted
+    (`accountCompletion`, `tarwin-block/Sources/TarwinBlock/Queue.swift:441`)
+    only if the other side had scheduled work while it was in flight
+    (the stamp taken at issue, `QueueIndex.swift:258`, `:261`), and both
+    counters are halved when the counted blocks reach `shareWindow`
+    (`Queue.swift:184`, 64 MiB). Held by
+    `testCompletionsUnderContentionFeedTheShare`,
+    `testBackgroundAloneIsNotHeldAgainstItWhenForegroundReturns`,
+    `testForegroundAloneGivesBackgroundNoCredit`,
+    `testAnOvershootIsForgottenInBoundedForegroundWork` and
+    `testTheWindowDecaysWithoutLosingTheShare`
+    (`tests/TarwinBlockTests/Queue.swift:215` to `:310`), and through
+    the completion-port path by
+    `testPortCompletionsFeedAdaptiveBackgroundThrottle`
+    (`tests/TarwinBlockTests/PortBlock.swift`). Before sequence 4868
+    the counters were lifetime counts halved only at 2^32 blocks, which
+    this audit recorded as a defect. "Foreground" is `UserInitiated`
+    and above (`QueueIndex.swift:160`): pending `Default` work does not
     throttle Background, which the specification's sentence leaves
     open.
   - §20.2 target ("a `UserInteractive` 4 KiB read waits at most one

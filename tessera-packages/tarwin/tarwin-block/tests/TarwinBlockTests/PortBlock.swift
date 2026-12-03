@@ -149,22 +149,26 @@ final class PortBlockTests: XCTestCase {
     func command(_ op: BlockOp, _ lba: UInt64, _ qos: IoQos) -> BlockCommand {
       BlockCommand(op: op, lba: lba, blocks: 1, qos: qos, queue: 0)
     }
-    func run(_ op: BlockOp, _ lba: UInt64, _ qos: IoQos) {
-      let id = q.submit(command(op, lba, qos), object: 9, key: lba, port: 7, ports: &ports)
-      XCTAssertNotEqual(id, 0)
+    // A foreground block and a Background block complete side by side,
+    // which puts Background over the one-eighth share of section 20.2.
+    // The completions must arrive through the port path, not only through
+    // BlockQueue.complete.
+    let firstRead = q.submit(command(.read, 0, .interactive), object: 9, key: 0, port: 7,
+      ports: &ports)
+    let firstWrite = q.submit(command(.write, 100, .background), object: 9, key: 100, port: 7,
+      ports: &ports)
+    for _ in 0..<2 {
       XCTAssertEqual(
         q.publish(
           queue: 0, payload: { _, _ in BlockPayload(list: 0x1000, vectors: 1) }, ring: &ring),
         .ring(.transferred(notifyPeer: false)))
+    }
+    for id in [firstWrite, firstRead] {
+      XCTAssertNotEqual(id, 0)
       let reply = BlockCompletion(id: id, epoch: 1, queue: 0, status: .ok).record()
       XCTAssertEqual(q.receive(queue: 0, record: reply), id)
       XCTAssertTrue(q.release(id: id, at: 20, ports: &ports, retireBuffers: { _ in true }))
     }
-    // Seven foreground blocks and one background block put Background exactly
-    // at the one-eighth floor of §20.2. These must arrive through the port
-    // path, not only through BlockQueue.complete.
-    for lba in UInt64(0)..<7 { run(.read, lba, .interactive) }
-    run(.write, 100, .background)
 
     let foreground = q.submit(command(.read, 40, .interactive), object: 9, key: 401, port: 7,
       ports: &ports)

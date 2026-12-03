@@ -108,7 +108,7 @@ public struct PortBlockQueue: ~Copyable {
       let t = requests.lookup(r.id), t.state == .issued, t.command.queue == queue
     else { return nil }
     let i = at
-    requests.accountCompletion(t)
+    requests.accountCompletion(at: at)
     slots[i].terminal = r.status
     events(.completion(t, queue: queue, epoch: r.epoch, status: r.status))
     return r.id

@@ -44,11 +44,25 @@ overlaps, unless both are reads; a flush waits for everything accepted before
 it and holds back everything accepted after it. Among operations that may
 leave, the highest class goes first and the oldest within a class. One
 Utility or Background operation at most is in flight on a hardware queue.
-Background is held to its share while foreground work exists, with two
+Background is held to its share while foreground work exists (below), with two
 exceptions that keep ordering from turning the throttle into a stall:
 Background work that a later operation waits on is not held back, and
 replays after a driver restart leave in acceptance order whatever their
 class, without QoS admission.
+
+## Background share (20.2, ST-064)
+
+Background's share is one eighth of the blocks the device completed while
+foreground work (UserInitiated and above) and Background work competed for
+it. A completed transfer counts only if the other side had work scheduled at
+some time while it was in flight, so work done with the device to itself
+neither uses up the share nor earns credit toward it. The counted blocks live
+in a window of 64 MiB (`shareWindow`): when they reach it both sides are
+halved, so older work fades and one very large operation is forgotten after a
+bounded amount of foreground work. While no foreground work is scheduled
+Background is not throttled at all. While foreground work is scheduled,
+Background at or over its share waits, and Background under its share gets
+one lane on a hardware queue even when foreground work fills the queue depth.
 
 ## Block driver channel (26.11, A.4)
 
