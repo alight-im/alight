@@ -5,9 +5,9 @@
   import TarwinPanic
 
   /// Stage-one descriptors of the EL2&0 host regime under the 16 KiB granule
-  /// and the direct permission layout. The architecture package encodes user
-  /// leaves and the 64 GiB direct-map block; it has no encoder for a kernel
-  /// page, a 32 MiB kernel block or a table descriptor, so those are here.
+  /// and the direct permission layout. Every descriptor is the architecture
+  /// package's (AA-058): this type only maps the image builder's levels,
+  /// counted from the leaf, and its protection classes onto them.
   struct ArchTables: KernelTableEncoding {
     var format: KernelTableFormat {
       // 48-bit halves: 14 offset bits, three levels of eleven bits and one
@@ -19,52 +19,25 @@
       ).unsafelyUnwrapped
     }
 
-    private static let outputMask: UInt64 = (1 << 48) - 1
-
-    func table(_ physical: UInt64) -> UInt64 {
-      guard physical & 16383 == 0, physical & ~Self.outputMask == 0 else { return 0 }
-      return physical | 3
-    }
+    func table(_ physical: UInt64) -> UInt64 { armTableDescriptor(physical) }
 
     func leaf(_ physical: UInt64, level: Int, protection: KernelImageProtection) -> UInt64 {
-      let type: UInt64
-      let alignment: UInt64
+      // Code is a guarded page: with SCTLR_EL2.BT set by the entry shim, an
+      // indirect branch into kernel code must land on a BTI instruction
+      // (Tarwin §13.14); the build compiles every module with them.
+      let access: ArmKernelLeafAccess =
+        protection.executable ? .code : (protection.writable ? .data : .readOnly)
       switch level {
-      case 0:
-        type = 3
-        alignment = 1 << 14
-      case 1:
-        type = 1
-        alignment = armBlock32MiBSize
+      case 0: return armKernelPage(physical, access: access)
+      case 1: return armKernelBlock32MiB(physical, access: access)
       default: return 0
       }
-      guard physical & (alignment - 1) == 0, physical & ~Self.outputMask == 0,
-        !(protection.writable && protection.executable)
-      else { return 0 }
-      var entry = physical | type
-      // AttrIndx 0 is normal write-back memory in `armCacheMair`.
-      entry |= armCacheAttrIndex(.writeBack) << 2
-      // AP[2:1]: privileged only; read-only unless the class is writable.
-      if !protection.writable { entry |= 1 << 7 }
-      entry |= 3 << 8  // inner shareable
-      entry |= 1 << 10  // access flag: no hardware or software access tracking
-      // Not global (nG): the transition window is dropped per address space.
-      entry |= 1 << 54  // UXN: never executable from EL0
-      if protection.executable {
-        // GP: a guarded page. With SCTLR_EL2.BT set by the entry shim, an
-        // indirect branch into kernel code must land on a BTI instruction
-        // (Tarwin §13.14); the build compiles every module with them.
-        entry |= 1 << 50
-      } else {
-        entry |= 1 << 53  // PXN
-      }
-      return entry
     }
 
     func child(_ entry: UInt64, level: Int) -> UInt64? {
-      // Bits [1:0] = 3 above the last level names the next table.
-      guard level > 0, entry & 3 == 3 else { return nil }
-      return entry & Self.outputMask & ~16383
+      // The builder counts levels from the leaf; the walk counts from the root.
+      guard level >= 0, level <= 3 else { return nil }
+      return armTableDescriptorTarget(entry, level: UInt8(3 - level))
     }
   }
 

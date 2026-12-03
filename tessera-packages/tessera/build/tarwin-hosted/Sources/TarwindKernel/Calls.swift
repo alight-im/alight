@@ -558,6 +558,9 @@ struct KernelCalls: CallProvider {
     if let count = TimeCalls(clock: context).argumentCount(for: n) { return count }
     if let count = TimerCalls(context: context).argumentCount(for: n) { return count }
     if let count = WaitAsyncCalls(context: context).argumentCount(for: n) { return count }
+    if let count = RandomCalls(context: context).argumentCount(for: n) { return count }
+    if let count = SystemInfoCalls(context: context).argumentCount(for: n) { return count }
+    if let count = LogCalls(context: context).argumentCount(for: n) { return count }
     if let count = ObjectWaitCalls(context: context).argumentCount(for: n) { return count }
     if let count = SplitWaitCalls(context: context).argumentCount(for: n) { return count }
     if n == TarwinCall.threadSleep { return 1 }
@@ -605,6 +608,12 @@ struct KernelCalls: CallProvider {
     if timers.argumentCount(for: n) != nil { return timers.invoke(number: n, words: words) }
     var waitAsync = WaitAsyncCalls(context: context)
     if waitAsync.argumentCount(for: n) != nil { return waitAsync.invoke(number: n, words: words) }
+    var random = RandomCalls(context: context)
+    if random.argumentCount(for: n) != nil { return random.invoke(number: n, words: words) }
+    var systemInfo = SystemInfoCalls(context: context)
+    if systemInfo.argumentCount(for: n) != nil { return systemInfo.invoke(number: n, words: words) }
+    var log = LogCalls(context: context)
+    if log.argumentCount(for: n) != nil { return log.invoke(number: n, words: words) }
     if n == TarwinCall.threadSleep {
       return context.beginThreadSleep(words)
     }

@@ -618,11 +618,9 @@ public struct ArmKernelTranslation: ~Copyable {
     guard virtual >= 0xffff_8000_0000_0000, physical & 16383 == 0, physical < 1 << 48,
       !(write && execute)
     else { return false }
-    let ap: UInt64 = write ? 0 : 0x80
-    // Under PIE, PIIndex 10 is privileged R, not executable at either EL.
-    let fetch = UInt64(1) << (execute ? 50 : (!write && layout == .guarded ? 51 : 53))
-    let leaf = physical | 0x703 | ap | fetch | (1 << 54)
-    return root.insert(virtual: virtual, physical: physical, leaf: leaf)
+    let leaf = armKernelPage(
+      physical, access: execute ? .code : (write ? .data : .readOnly), layout: layout)
+    return leaf != 0 && root.insert(virtual: virtual, physical: physical, leaf: leaf)
   }
 
   /// Insert the direct map of one physical extent as 32 MiB level-two
@@ -684,16 +682,20 @@ public struct ArmKernelTranslation: ~Copyable {
     return unsafe expected != 0 && root.words[cell] == expected
   }
 
-  /// One independently identified read-only MMIO page, never normal RAM.
-  /// Pin MAIR[1] = Device-nGnRnE; exclude all writable, cacheable and user aliases.
+  /// One independently identified page of device registers, never normal
+  /// RAM: Device-nGnRnE through MAIR index 1, privileged only, never
+  /// executable, with no cacheable or user alias.
+  @_semantics("tarwin.context.any")
+  public mutating func insertDevice(virtual: UInt64, physical: UInt64, write: Bool) -> Bool {
+    guard virtual >= 0xffff_8000_0000_0000 else { return false }
+    let leaf = armKernelDevicePage(physical, write: write, layout: layout)
+    return leaf != 0 && root.insert(virtual: virtual, physical: physical, leaf: leaf)
+  }
+
+  /// `insertDevice` for registers the kernel only reads.
   @_semantics("tarwin.context.any")
   public mutating func insertReadOnlyDevice(virtual: UInt64, physical: UInt64) -> Bool {
-    guard virtual >= 0xffff_8000_0000_0000, physical & 16383 == 0, physical < 1 << 48
-    else { return false }
-    // Direct: AP=RO privileged + PXN + UXN. PIE: PIIndex 10 is RO at
-    // EL2 and inaccessible at EL0. MAIR index 1, outer shareable, AF.
-    let perms: UInt64 = (1 << 54) | (layout == .direct ? 1 << 53 : 1 << 51)
-    return root.insert(virtual: virtual, physical: physical, leaf: physical | 0x687 | perms)
+    insertDevice(virtual: virtual, physical: physical, write: false)
   }
 }
 
@@ -728,8 +730,8 @@ public struct ArmTransitionTranslation: ~Copyable {
   @_semantics("tarwin.context.any")
   public mutating func insertIdentityCode(physical: UInt64) -> Bool {
     guard physical != 0, physical & 16383 == 0, physical < UInt64(1) << 48 else { return false }
-    let leaf = physical | 0x703 | 0x80 | (UInt64(1) << 50) | (UInt64(1) << 54)
-    return root.insert(virtual: physical, physical: physical, leaf: leaf)
+    let leaf = armKernelPage(physical, access: .code)
+    return leaf != 0 && root.insert(virtual: physical, physical: physical, leaf: leaf)
   }
 
   @_semantics("tarwin.context.any")

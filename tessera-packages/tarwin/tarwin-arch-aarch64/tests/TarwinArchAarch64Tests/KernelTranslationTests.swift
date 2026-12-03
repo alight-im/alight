@@ -290,3 +290,107 @@ private func finishedTransitionRoot(_ root: consuming ArmTransitionTranslation) 
   case .none: return nil
   }
 }
+
+// The architecture's stage-one descriptor fields (Arm ARM D8.3), read back
+// from an encoded kernel leaf.
+private struct KernelLeafFields {
+  let entry: UInt64
+  var valid: Bool { entry & 1 != 0 }
+  var isPageOrTable: Bool { entry & 3 == 3 }
+  var memoryIndex: UInt64 { (entry >> 2) & 7 }
+  var userAccessible: Bool { entry & (1 << 6) != 0 }
+  var readOnly: Bool { entry & (1 << 7) != 0 }
+  var accessFlag: Bool { entry & (1 << 10) != 0 }
+  var notGlobal: Bool { entry & (1 << 11) != 0 }
+  var guarded: Bool { entry & (1 << 50) != 0 }
+  var privilegedExecuteNever: Bool { entry & (1 << 53) != 0 }
+  var userExecuteNever: Bool { entry & (1 << 54) != 0 }
+  var frame: UInt64 { entry & ((1 << 48) - 1) & ~0x3fff }
+}
+
+@Test func kernelLeavesArePrivilegedGlobalAndNeverWritableExecutable() {
+  let frame: UInt64 = 0x4000_0000
+  for access in [ArmKernelLeafAccess.code, .readOnly, .data] {
+    for (entry, page) in [
+      (armKernelPage(frame, access: access), true),
+      (armKernelBlock32MiB(frame, access: access), false),
+    ] {
+      let fields = KernelLeafFields(entry: entry)
+      #expect(fields.valid && fields.isPageOrTable == page && fields.frame == frame)
+      #expect(!fields.userAccessible && fields.userExecuteNever && fields.accessFlag)
+      #expect(!fields.notGlobal)
+      #expect(fields.memoryIndex == armCacheAttrIndex(.writeBack))
+      #expect(fields.readOnly == (access != .data))
+      // Executable exactly when it is code, and code is a guarded page.
+      #expect(fields.privilegedExecuteNever == (access != .code))
+      #expect(fields.guarded == (access == .code))
+    }
+  }
+  // The direct map's block is the writable data block.
+  #expect(armKernelBlock32MiB(frame, access: .data) == armKernelDirectMapBlock32MiB(frame))
+  // Frame zero is a frame; misaligned and out-of-range frames are refused.
+  #expect(armKernelPage(0, access: .data) != 0)
+  #expect(armKernelPage(0x4001, access: .data) == 0)
+  #expect(armKernelPage(1 << 48, access: .data) == 0)
+  #expect(armKernelBlock32MiB(0x4000, access: .data) == 0)
+  #expect(armKernelBlock32MiB((1 << 48) - 0x4000, access: .code) == 0)
+}
+
+@Test func kernelDevicePagesAreDeviceMemoryAndNeverExecutable() {
+  let frame: UInt64 = 0x0800_0000
+  for write in [false, true] {
+    for layout in [ArmPermissionLayout.direct, .guarded] {
+      let fields = KernelLeafFields(
+        entry: armKernelDevicePage(frame, write: write, layout: layout))
+      #expect(fields.valid && fields.isPageOrTable && fields.frame == frame)
+      #expect(fields.memoryIndex == armCacheAttrIndex(.device))
+      #expect(!fields.userAccessible && fields.userExecuteNever && !fields.guarded)
+      #expect(fields.readOnly == !write && fields.accessFlag && !fields.notGlobal)
+    }
+    // Direct permissions: PXN denies the kernel's own fetch.
+    #expect(KernelLeafFields(entry: armKernelDevicePage(frame, write: write)).privilegedExecuteNever)
+  }
+  #expect(armKernelDevicePage(0x0800_0001, write: true) == 0)
+  #expect(armKernelDevicePage(1 << 48, write: false) == 0)
+}
+
+@Test func kernelTranslationBuildsItsLeavesFromTheExportedEncoders() {
+  let arena = UnsafeMutableRawBufferPointer.allocate(byteCount: 4 * 16384, alignment: 16)
+  defer { arena.deallocate() }
+  let base: UInt64 = 0xffff_8000_0000_0000
+  guard var tables = ArmKernelTranslation(backing: arena, physical: 0x80_000) else {
+    Issue.record("could not initialize a private root")
+    return
+  }
+  let code = tables.insert(virtual: base, physical: 0x40000, write: false, execute: true)
+  let data = tables.insert(virtual: base + 16384, physical: 0x44000, write: true, execute: false)
+  let registers = tables.insertDevice(virtual: base + 32768, physical: 0x0800_0000, write: true)
+  let readOnly = tables.insertReadOnlyDevice(virtual: base + 49152, physical: 0x0801_0000)
+  #expect(code && data && registers && readOnly)
+  let words = arena.bindMemory(to: UInt64.self)
+  #expect(words[6144] == armKernelPage(0x40000, access: .code))
+  #expect(words[6145] == armKernelPage(0x44000, access: .data))
+  #expect(words[6146] == armKernelDevicePage(0x0800_0000, write: true))
+  #expect(words[6147] == armKernelDevicePage(0x0801_0000, write: false))
+  // Device registers are not mapped below the kernel half or twice.
+  let low = tables.insertDevice(virtual: 1 << 32, physical: 0x0802_0000, write: true)
+  let again = tables.insertDevice(virtual: base + 32768, physical: 0x0802_0000, write: true)
+  #expect(!low && !again)
+}
+
+@Test func tableDescriptorsNameTheirTableAndLeavesNameNone() {
+  let table: UInt64 = 0x4123_4000
+  let entry = armTableDescriptor(table)
+  #expect(entry != 0)
+  for level in 0..<3 as Range<UInt8> {
+    #expect(armTableDescriptorTarget(entry, level: level) == table)
+    // A block at the same level is a leaf, and so is an invalid entry.
+    #expect(armTableDescriptorTarget(armKernelBlock32MiB(0, access: .data), level: level) == nil)
+    #expect(armTableDescriptorTarget(0, level: level) == nil)
+  }
+  // At the last level the same low bits are a page.
+  #expect(armTableDescriptorTarget(armKernelPage(table, access: .data), level: 3) == nil)
+  #expect(armTableDescriptorTarget(armTableDescriptor(0), level: 2) == 0)
+  #expect(armTableDescriptor(table + 8) == 0)
+  #expect(armTableDescriptor(1 << 48) == 0)
+}

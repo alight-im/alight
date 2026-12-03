@@ -180,6 +180,14 @@ public struct WakeLocks: ~Copyable {
     return (Int(value % stride), value / stride + 1)
   }
 
+  /// The table slot a lock identifier names in a table of `limit` slots, for
+  /// an owner that keeps its own per-lock storage beside the table. It says
+  /// nothing about whether the lock is live. Nil for zero or an empty table.
+  public static func slot(of id: UInt64, limit: Int) -> Int? {
+    guard id != 0, limit > 0 else { return nil }
+    return Int((id - 1) % UInt64(limit))
+  }
+
   private func liveSlot(_ id: UInt64) -> Int? {
     guard let decoded = decode(id), slots[decoded.slot].generation == decoded.generation,
       slots[decoded.slot].holder?.id == id

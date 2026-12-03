@@ -303,6 +303,18 @@ that map code; `PageFaultEntryTests`, `PressureThreadTests`,
 passed), the change of 4770 was folded into section 21 (NET-054; read,
 tests not run), and the entry the change of 4808 wrote in section 17
 (TS-130) was checked for the sources it cites, which exist.
+At 4842 section 29, last re-read at 2573, was re-read clause by clause,
+caller by caller (no kernel composition compiles `TarwinUpdate` and no
+program is the update service; a delta is applied only to the snapshot
+it was built on, the inactive slot does not hold the previous train
+after an update by reboot, the mismatch is found after the download
+and the update path has no whole image, which §29.1 did not rule on
+and now does, TW-043, open question 30; no process is bound to a
+snapshot; the soft-reboot collaborators conform only in the benchmark
+and the linked kernels read the handoff without the train history;
+`SystemVolumeTests` and `SupersedeTests` run here, 19 tests passed).
+No change to `tessera-packages/tarwin` by another request landed
+between 4824 and 4842.
 Line numbers
 are those of the sequence at which an entry was written. Method: every section of the specification
 was read, then each clause was searched for, ignoring letter case, in the
@@ -2774,8 +2786,9 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   (`tarwin-image/Sources/TarwinImageLink/KernelImageLinker.swift:115`,
   `:371`; the trap entry and the code boundary are excepted,
   `build-kernel.sh:232`). Enforcement: aarch64 maps every executable leaf
-  of the image as a guarded page
-  (`tessera/build/tarwin-kernel/Sources/TarwinKernel/ArchAarch64.swift:52`);
+  of the image as a guarded page (`armKernelPage` and
+  `armKernelBlock32MiB` with `.code`,
+  `tarwin-arch-aarch64/Sources/TarwinArchAarch64/StageOne.swift`, AA-058);
   x64 sets `IA32_S_CET.ENDBR_EN` where CPUID reports indirect-branch
   tracking (`tarwin-arch-x64/Sources/TarwinArchX64Asm/Entry.S:606`), and
   the build refuses an image with a NOTRACK branch (`build-kernel.sh:217`).
@@ -6347,10 +6360,21 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   `enterIdleState` and `enterSelectedIdleState` in
   `tarwin-arch-hosted/Sources/TarwinArchHostedMachine/IdleStates.swift`
   (AH-028, `IdleStateTests`).
-- Gap: no kernel composition implements `PowerCallHost` and
-  `PowerCallUserMemory` or routes the power call numbers to `PowerCalls`
-  over a `PowerCallBridge`, so the power system calls do not run in a
-  booted kernel yet.
+- Gap: no kernel composition links `TarwinPowerKernel` yet, so the power
+  system calls do not run in a booted kernel. The kernel side exists
+  (PW-080 to PW-085): `KernelPowerContext`
+  (`tarwin-power/power-kernel/Sources/TarwinPowerKernel/KernelPowerContext.swift`)
+  is the `PowerCallContext` over the native call context and
+  `KernelPowerSpace` (`.../KernelPowerSpace.swift`) owns the WakeLock
+  objects, the table and the wake alarms; what remains is a composition
+  whose machine conforms to `PowerCallMachine`, registers `PowerCalls`
+  for 86, 87 and 134, and routes kind `wakeLock` from `destroy`,
+  `lastHandleClosed` and `objectInfo`, cancelled wake operations and its
+  wake-capable timer to the space. Tests:
+  `tarwin-power/power-kernel/Tests/TarwinPowerKernelTests`.
+  Unstated and decided: the WakeLock `Object.info` record (PW-084), the
+  payload of a wake's completion (PW-085) and that a lock stops holding
+  power at the kernel's next settle after its last handle closes (PW-081).
   §9.4 `Power` resource and §10.5 rule 2 (dedicated polling CPU "through
   the `Power` resource's policy"), read at 2483: authority from the
   registered resource `tarwin-power/Sources/TarwinPowerPolicy/Authority.swift`;
@@ -7315,6 +7339,90 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   rule on its confidentiality; the decision supplies HTTP range
   requests and leaves the channel to the update service, which does not
   exist as a program.
+
+- **Re-read at 4842** (clause by clause, caller by caller; sources
+  read; `SystemVolumeTests` and `SupersedeTests` run here with the
+  suite the filter also matched, 19 tests in 3 suites passed). Paths
+  are under `tarwin-update/Sources/TarwinUpdate/` unless they say
+  otherwise.
+  **Callers.** No kernel composition compiles or calls `TarwinUpdate`:
+  no source under `tessera/build/tarwin-kernel`,
+  `tessera/build/tarwin-hosted`, `tessera/build/tarwin-stage0` or
+  `tessera/build/tarwin` names `TarwinUpdate`, `softReboot`,
+  `installTrain` or `runningSystem`. `installTrain`
+  (`TrainInstall.swift:244`), `applyDownloadedTrain`
+  (`UpdateService.swift:300`), `softReboot` (`SoftReboot.swift`) and
+  `activateSystemSnapshot` (`LiveActivation.swift`) are called by the
+  package's tests, `tarwin-update-bench`, the fuzz harness
+  (`conformance/fuzz/Sources/UpdateFuzz/`) and the soft-reboot probe;
+  the recovery program calls `repairSlot`, `restoreSlot` and
+  `reinstallSlot`
+  (`tarwin-panic/recovery/Sources/TarwinPanicRecovery/BothSlots.swift:147`,
+  `:172`, `Slots.swift:157`). No program is "the update service" of
+  §29.1.
+  **§29.1, the delta's base (gap, and the specification corrected,
+  TW-043).** §29.1 has the service apply "the delta to a TRFS snapshot
+  in the inactive slot" and, until this sequence, did not say which
+  snapshot a delta is from. `TrfsSlotVolumes.begin` appends only when
+  the inactive slot's volume publishes exactly the delta's base root
+  and first unused sector (`SystemVolume.swift:123`, UP-018), and
+  `installTrain` otherwise refuses with `baseSnapshotMissing`
+  (`TrainInstall.swift:271`–`272`). The inactive slot does not hold the
+  train before the new one in general: a system that took train 1 by
+  reboot runs it from B while A holds train 0, so a delta of train 2
+  built on train 1 is refused in A; after activations without reboot
+  (§29.2) the inactive slot holds the newest train. Against the
+  paragraph §29.1 gained: (a) nothing asks for a train by the root the
+  inactive slot holds: `HttpTrainSource` takes a `prefix` from its
+  caller (`HttpTrainSource.swift:85`) and UP-040 leaves "the delta from
+  which base" to "the publisher's layout"; `state(of:)`
+  (`SystemVolume.swift:103`), which would give the root, has no caller
+  in the sources; (b) `TrainDownload.advance`
+  (`UpdateService.swift:172`) refuses `trainNotNewer`, `wrongSlot` and
+  `stagingTooSmall` (`:210`–`:222`) after it authenticates the manifest
+  and does not compare the manifest's base root with the slot, so a
+  delta with another base is downloaded whole and refused at install;
+  (c) the update path has no whole image: a delta with a zero base is
+  accepted only onto a formatted volume (UP-003;
+  `SystemVolumeTests.aWholeImageInstallsOntoAFormattedVolume`), and
+  only recovery formats a slot (`RecoveryReinstall.swift:216`).
+  The tests give the inactive slot the base
+  (`SystemVolumeTests.swift:125`, `:185`; `SupersedeTests.swift:141`
+  sends both trains to slot B); none installs two trains with a reboot
+  between them.
+  **§29.2.** `updatePath` (`UpdatePath.swift`) returns live activation
+  only when the manifest's kernel flag is clear, its previous train is
+  the running train, and its kernel digest and system-call table equal
+  the running system's, which is "whether its kernel and LibTessera's
+  system-call table differ from the previous train's". Gaps that
+  stand: `LiveActivationPlatform` has no conformer outside the tests
+  and the benchmark, so no system service is restarted "on the new
+  snapshot"; `LiveSnapshots.bindNewProcess`
+  (`LiveActivation.swift:65`) and `releaseProcess` are called by the
+  benchmark and the tests alone, so no process creation binds a process
+  to a snapshot and "running applications continue on the old snapshot
+  until they next launch" and "retired when no process uses it" have no
+  kernel user.
+  **§29.3.** The order in `softReboot` is that of steps 1 to 3:
+  termination and the deadline, then the boot set loaded, its digest
+  and signature checked and PCR 12 extended, then `quiesceDevices`,
+  `stopProcesses`, `maskInterrupts`, `parkSecondaryCPUs`,
+  `prepareHandoff` and `enterKernel`. Gaps that stand:
+  `SoftRebootLifecycle` and `SoftRebootDevices` conform only in the
+  benchmark (`Sources/tarwin-update-bench/main.swift:868`, `:874`);
+  `HostedSoftRebootPlatform`
+  (`Sources/TarwinUpdateHosted/HostedSoftReboot.swift:77`) is
+  constructed by the benchmark and the tests; no kernel reserves the
+  memory of "loads the new boot set into reserved memory"; the linked
+  kernels read the handoff without the train history
+  (`tarwin-boot/Sources/TarwinBoot/HandoffReader.swift:7`, called from
+  `tessera/build/tarwin-stage0/Kernel/Entry.swift:20` and
+  `tarboot/soc/qemu/kernel/Main.swift:184`), so the rule of §33.4 on
+  the blocks a kernel accepts is not applied where a kernel starts,
+  and none reads the soft-reboot bit of Appendix A.1, which only
+  `acceptHostedSoftReboot` checks (`HostedSoftReboot.swift:284`). Step
+  4's target is measured by the hosted benchmark and on no reference
+  device.
 
 ### §30 Panics, watchdogs and recovery — Partial
 
@@ -8663,6 +8771,7 @@ is the later reading.
 | 3717 | §20.4, §20.5, Appendix B | `Watch` named with `Node` and `File` as a kernel object over TRFS and over file-system servers, with its rule: made from a `Node` handle under that handle's rights, reporting changes to that node or, where the handle allows traversal, its subtree, and nothing outside it (TW-040). §31 sent the Namespace row's `Watch` objects to §20.4, 16-libtessera.md section 13 defines `Node.watch` and `Watch.read` and Appendix A.5 has a `watch` operation, but neither section named the object; `TRFSKernel` implements it this way (ST-059) |
 | 4484 | §19.5, §20.1, Appendix B | A block device has one ring pair per hardware queue, and §19.5 refers to §20.1 for the block layer's rings (TW-041). §20.1 said "block rings, one per hardware queue" while §19.5 has "one ring pair per hardware queue", §21.4 says the same of network rings and Appendix A.4 defines a pair as a request ring and a completion ring; §19.5 cited §20.2, which names no ring. The implementation agrees with the corrected text: a block channel holds a request and a completion endpoint (`trfs/Sources/TRFSBlock/BlockChannel.swift:10`, `:11`) |
 | 4581 | §10.4, §31, Appendix B | §10.4 gained the row "Random": the virtual-machine generation on a read-only kernel page mapped into every process, read before each draw; the Random row of §31 refers to it (TW-042). §31 had the kernel "report" a generation change and no section said how; `tarwin-security` (`TarwinRandomCore/Epoch.swift`) and LibTessera's random backend already compare a shared observation before every draw |
+| 4842 | §29.1, Appendix B | §29.1 gained a paragraph: a delta extends one base snapshot; the update service asks for a train by the root of the snapshot its inactive slot holds, takes the whole system image when no delta from it is published, and refuses a delta with another base before downloading it (TW-043). §29.1 said the delta is applied "to a TRFS snapshot in the inactive slot" and no clause said which snapshot a delta is from; after an update by reboot the inactive slot holds the train before the running one, after §29.2 activations the newest one. `tarwin-update` refuses such a delta only after downloading it and has no whole image on the update path (section 29, the re-read of 4842). |
 
 ## Open questions about the specification
 
@@ -9061,5 +9170,18 @@ is the later reading.
    whose tables a PASID is bound to. Not changed in the specification:
    the agreement is an interface to design with DeviceKit.md and
    Ember.md section 8.1.
+
+30. How a device names the snapshot it holds when it asks for a train.
+   §29.1 as corrected at 4842 (TW-043) has the update service ask "for
+   a train by the root of the snapshot the inactive slot holds" and take
+   "the train's whole system image when no delta from that snapshot is
+   published". The specification names no protocol for the download
+   (section 29 of this ledger, the fold of 4484), so the form of the
+   request is open: the root in the path, as a query, or a list the
+   publisher serves of the bases it has deltas from. Also open: how
+   many earlier trains a publisher keeps deltas from (the 52 trains of
+   §33.4 bound the kernels a soft reboot accepts, and no clause bounds
+   the bases). Not changed in the specification: both belong with the
+   download protocol, which no roadmap document defines.
 
 End of the audit.
