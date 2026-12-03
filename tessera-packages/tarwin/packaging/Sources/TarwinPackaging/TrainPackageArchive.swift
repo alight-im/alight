@@ -156,25 +156,19 @@ private func readChunk(_ handle: FileHandle, count: Int) throws -> Data {
 /// filesystem's enumeration order never enters the result: paths are sorted
 /// by their UTF-8 bytes, which is also the ordering a reader demands.
 private func publicationObjectPaths(_ root: URL) throws -> [String] {
+  let objects: [PortableTreeObject]
+  do { objects = try enumeratePortableTree(root: root) }
+  catch PortableTreeEnumerationError.unreadableRoot {
+    throw TrainPackageArchiveError.unreadable(root.path)
+  } catch PortableTreeEnumerationError.unreadableObject(let path) {
+    throw TrainPackageArchiveError.unreadable(path)
+  } catch PortableTreeEnumerationError.nonRegularObject(let path) {
+    throw TrainPackageArchiveError.nonRegularObject(path)
+  } catch { throw TrainPackageArchiveError.unreadable(root.path) }
+
   var paths: [String] = []
-  let keys: [URLResourceKey] = [.isRegularFileKey, .isSymbolicLinkKey, .isDirectoryKey]
-  // The path enumerator yields object paths relative to the root, so no
-  // spelling of the root itself - resolved or unresolved, symlinked system
-  // directory or not - ever enters the archive's object names.
-  guard let enumerator = FileManager.default.enumerator(atPath: root.path)
-  else { throw TrainPackageArchiveError.unreadable(root.path) }
-  while let relative = enumerator.nextObject() as? String {
-    let url = objectFileURL(root, relative)
-    let values = try url.resourceValues(forKeys: Set(keys))
-    guard values.isSymbolicLink != true else {
-      throw TrainPackageArchiveError.nonRegularObject(relative)
-    }
-    guard values.isRegularFile == true else {
-      if values.isDirectory != true {
-        throw TrainPackageArchiveError.nonRegularObject(relative)
-      }
-      continue
-    }
+  for object in objects where !object.isDirectory {
+    let relative = object.path
     if relative.hasSuffix(".partial") {
       throw TrainPackageArchiveError.partialObject(relative)
     }

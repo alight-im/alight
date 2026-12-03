@@ -63,10 +63,6 @@ private func mirrorLayoutObjectURL(_ root: URL, _ path: String) -> URL {
   return url
 }
 
-private func normalizedLayoutPath(_ path: String) -> String {
-  path.replacingOccurrences(of: "\\", with: "/")
-}
-
 private func regularFile(_ url: URL) -> Bool {
   guard let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
   else { return false }
@@ -88,25 +84,22 @@ struct MirrorTreeInventory {
 /// object paths before comparing, so filesystem enumeration order never
 /// decides which contract violation is reported.
 func mirrorTreeInventory(_ root: URL) throws -> MirrorTreeInventory {
-  guard let enumerator = FileManager.default.enumerator(atPath: root.path) else {
+  let objects: [PortableTreeObject]
+  do { objects = try enumeratePortableTree(root: root) }
+  catch PortableTreeEnumerationError.unreadableRoot {
     throw TrainMirrorLayoutError.unreadable(root.path)
-  }
+  } catch PortableTreeEnumerationError.unreadableObject(let path) {
+    throw TrainMirrorLayoutError.unreadable(path)
+  } catch PortableTreeEnumerationError.nonRegularObject(let path) {
+    throw TrainMirrorLayoutError.nonRegularObject(path)
+  } catch { throw TrainMirrorLayoutError.unreadable(root.path) }
+
   var inventory = MirrorTreeInventory(files: [], directories: [])
-  while let enumerated = enumerator.nextObject() as? String {
-    let relative = normalizedLayoutPath(enumerated)
-    let url = root.appendingPathComponent(enumerated)
-    guard let values = try? url.resourceValues(forKeys: [
-      .isRegularFileKey, .isDirectoryKey, .isSymbolicLinkKey,
-    ]) else { throw TrainMirrorLayoutError.unreadable(relative) }
-    guard values.isSymbolicLink != true else {
-      throw TrainMirrorLayoutError.nonRegularObject(relative)
-    }
-    if values.isRegularFile == true {
-      inventory.files.insert(relative)
-    } else if values.isDirectory == true {
-      inventory.directories.insert(relative)
+  for object in objects {
+    if object.isDirectory {
+      inventory.directories.insert(object.path)
     } else {
-      throw TrainMirrorLayoutError.nonRegularObject(relative)
+      inventory.files.insert(object.path)
     }
   }
   return inventory
