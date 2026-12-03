@@ -40,7 +40,8 @@ public enum TrackType { case begin, end, instant, counter }
 public func perfettoEvent(
   _ uuid: UInt64, _ monotonicNs: UInt64, _ kind: TrackType, _ category: String,
   _ name: String, _ counterBits: UInt64, subject: UInt64? = nil, value: UInt64? = nil,
-  flow: UInt64? = nil, terminateFlow: Bool = false, argsHex: String? = nil
+  flow: UInt64? = nil, terminateFlow: Bool = false, argsHex: String? = nil,
+  annotations: [(String, UInt64)] = []
 ) -> [UInt8] {
   let t: UInt64 =
     switch kind {
@@ -60,13 +61,14 @@ public func perfettoEvent(
   if let flow {
     fixed64Field(&event, terminateFlow ? 48 : 47, flow)
   }
-  for (label, number) in [("subject", subject), ("value", value)] {
-    if let number {
-      var arg: [UInt8] = []
-      dataField(&arg, 10, Array(label.utf8))  // DebugAnnotation.name
-      integerField(&arg, 3, number)  // uint_value
-      dataField(&event, 4, arg)
-    }
+  var numbers = annotations
+  if let subject { numbers.append(("subject", subject)) }
+  if let value { numbers.append(("value", value)) }
+  for (label, number) in numbers {
+    var arg: [UInt8] = []
+    dataField(&arg, 10, Array(label.utf8))  // DebugAnnotation.name
+    integerField(&arg, 3, number)  // uint_value
+    dataField(&event, 4, arg)
   }
   if let argsHex {
     var arg: [UInt8] = []

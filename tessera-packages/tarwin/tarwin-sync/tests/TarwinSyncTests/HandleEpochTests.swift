@@ -7,11 +7,15 @@ import XCTest
 
 private final class Readers: @unchecked Sendable {
   let view: HandleReadView
-  let epoch = EpochDomain()
+  let slots = EpochSlots()
+  let epoch: EpochDomain
   let current = Atomic<UInt64>(0)
   let reads = Atomic<UInt64>(0)
   let stop = Atomic<Bool>(false)
-  init(_ view: HandleReadView) { self.view = view }
+  init(_ view: HandleReadView) {
+    self.view = view
+    epoch = EpochDomain(slots: slots.buffer)!
+  }
 }
 
 final class HandleEpochTests: XCTestCase {
@@ -27,12 +31,12 @@ final class HandleEpochTests: XCTestCase {
     let readers = Readers(table.reader)
     let launched = DispatchSemaphore(value: 0)
     let group = DispatchGroup()
-    for _ in 0..<4 {
+    for slot in 0..<4 {
       DispatchQueue.global().async(group: group) {
         launched.signal()
         while !readers.stop.load(ordering: .acquiring) {
           let name = readers.current.load(ordering: .acquiring)
-          if case .found(let g) = readers.view.pin(name, kind: 0, need: 0, in: readers.epoch) {
+          if case .found(let g) = readers.view.pin(name, kind: 0, need: 0, in: readers.epoch, slot: slot) {
             let even = name & (1 << 20) == 0
             XCTAssertEqual(g.header.pointee.kind, even ? TarwinKind.event : TarwinKind.port)
             XCTAssertEqual(g.rights, even ? 2 : 4)

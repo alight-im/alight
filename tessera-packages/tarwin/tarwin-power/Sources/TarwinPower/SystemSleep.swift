@@ -1,6 +1,6 @@
 import TarwinTime
 
-public enum SleepMode: Equatable { case suspendToIdle, connectedStandby }
+public enum SleepMode: Equatable, Sendable { case suspendToIdle, connectedStandby }
 public enum SleepExit: Equatable {
   case wake(WakeCause)
   case armingFailed, deviceRefused, platformRefused, platformReturned

@@ -9,6 +9,8 @@ final class SMPMachine: SchedulerMachine {
   func enterIdle() {}
   func endCPUAccounting(executing: UInt64, charging: UInt64) {}
   func beginCPUAccounting(executing: UInt64, charging: UInt64) {}
+  var recorded: [SchedulerEvent] = []
+  func schedulerEvent(_ event: SchedulerEvent) { recorded.append(event) }
 }
 
 struct SMPTopology {

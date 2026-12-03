@@ -26,9 +26,9 @@ public struct EpochRetired {
 /// most `limit` link reads in `advance`. A composition that retires from
 /// interrupt context masks interrupts around both calls.
 public struct EpochReclaimer: ~Copyable, @unchecked Sendable {
-  /// Readers enter this domain (`domain.withRead`) around every access to
-  /// storage that may be retired here.
-  public let domain = EpochDomain()
+  /// Readers enter this domain (`domain.withRead(slot:)`, with their CPU's
+  /// slot) around every access to storage that may be retired here.
+  public let domain: EpochDomain
   private let gate = KernelSpinLock()
   private let pendingHead = Atomic<UnsafeMutablePointer<EpochRetired>?>(nil)
   private let pendingTail = Atomic<UnsafeMutablePointer<EpochRetired>?>(nil)
@@ -40,7 +40,11 @@ public struct EpochReclaimer: ~Copyable, @unchecked Sendable {
   private let graceTicket = Atomic<UInt64>(0)
   private let outstanding = Atomic<UInt64>(0)
 
-  public init() {}
+  /// `slots` is the domain's per-CPU reader storage (`EpochDomain.init`).
+  public init?(slots: UnsafeMutableBufferPointer<EpochReaderSlot>) {
+    guard let domain = EpochDomain(slots: slots) else { return nil }
+    self.domain = domain
+  }
 
   /// Nodes retired and not yet handed to a `reclaim` callback. Writers use it
   /// for backpressure: a count that keeps growing means a reader is stuck.

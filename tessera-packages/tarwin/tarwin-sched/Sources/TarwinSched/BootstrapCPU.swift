@@ -201,7 +201,8 @@ public struct BootstrapCPU: ~Copyable {
   private var executedThreadNS: UInt64 = 0
   private let initializedAt: UInt64
   private var last: UInt64
-  private let identity: UInt64
+  /// Stable CPU identity supplied at creation.
+  public let identity: UInt64
   private var receiveEpoch: UInt64 = 0
   public private(set) var deadlineUsedPpb: UInt64 = 0
   private var thermalPolicy: ThermalThrottlePolicy?

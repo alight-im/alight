@@ -24,32 +24,27 @@ public struct TraceDrain: ~Copyable {
   private func packet(
     for record: TraceRecord, counterTrack: (UInt64) -> UInt64?
   ) -> [UInt8]? {
-    let user: Bool
     let name: String
     var kind: TrackType = .instant
     var id = track
     switch record.kind {
-    case .userBegin: (user, name, kind) = (true, "begin", .begin)
-    case .userEnd: (user, name, kind) = (true, "end", .end)
-    case .userInstant: (user, name) = (true, "instant")
+    case .userBegin: (name, kind) = ("begin", .begin)
+    case .userEnd: (name, kind) = ("end", .end)
+    case .userInstant: name = "instant"
     case .userCounter:
       guard source == .userThread, let counter = counterTrack(record.subject), counter != 0,
         counter != track
       else { return nil }
-      (user, name, kind, id) = (true, "counter", .counter, counter)
-    case .contextSwitch: (user, name) = (false, "context switch")
-    case .wake: (user, name) = (false, "wake")
-    case .interrupt: (user, name) = (false, "interrupt")
-    case .syscall: (user, name) = (false, "syscall")
-    case .fault: (user, name) = (false, "page fault")
-    case .block: (user, name) = (false, "block I/O")
-    case .network: (user, name) = (false, "network I/O")
-    case .fence: (user, name) = (false, "fence")
-    case .power: (user, name) = (false, "power")
+      (name, kind, id) = ("counter", .counter, counter)
+    case .contextSwitch, .wake, .interrupt, .syscall, .fault, .block, .network, .fence, .power:
+      guard source == .kernelCPU, let event = KernelEvent(record) else { return nil }
+      let (name, fields) = kernelEventDescription(event)
+      return perfettoEvent(
+        id, record.monotonicNanos, .instant, "kernel", name, 0, annotations: fields)
     }
-    guard user == (source == .userThread) else { return nil }
+    guard source == .userThread else { return nil }
     return perfettoEvent(
-      id, record.monotonicNanos, kind, user ? "user" : "kernel", name,
+      id, record.monotonicNanos, kind, "user", name,
       record.value, subject: record.subject, value: record.value)
   }
 
@@ -157,6 +152,62 @@ public struct TraceDrain: ~Copyable {
     consumed += 1
     releaseTail(consumed)
     return .progress
+  }
+}
+
+/// The exported name and named fields of one §28.2 kernel event. The phase,
+/// direction or operation is part of the name so a trace viewer can filter on
+/// it; the identifiers are annotations.
+func kernelEventDescription(_ event: KernelEvent) -> (String, [(String, UInt64)]) {
+  switch event {
+  case .contextSwitch(let previous, let next):
+    return ("context switch", [("previous thread", previous), ("next thread", next)])
+  case .wakeUp(let thread, let waker):
+    return ("wake", [("thread", thread), ("waker thread", waker)])
+  case .interrupt(let number, let phase):
+    return (phase == .entry ? "interrupt entry" : "interrupt exit", [("interrupt", number)])
+  case .systemCall(let thread, let number, let phase, let status):
+    if phase == .entry {
+      return ("syscall entry", [("thread", thread), ("call", UInt64(number))])
+    }
+    return (
+      "syscall exit", [("thread", thread), ("call", UInt64(number)), ("status", UInt64(status))]
+    )
+  case .pageFault(let thread, let page, let access, let user):
+    let name: String
+    switch access {
+    case .read: name = "page fault read"
+    case .write: name = "page fault write"
+    case .execute: name = "page fault execute"
+    }
+    return (name, [("thread", thread), ("page", page), ("user", user ? 1 : 0)])
+  case .block(let device, let request, let operation, let phase):
+    let verb: String
+    switch operation {
+    case .read: verb = "read"
+    case .write: verb = "write"
+    case .flush: verb = "flush"
+    case .discard: verb = "discard"
+    case .writeZeroes: verb = "write zeroes"
+    }
+    return (
+      "block \(verb) \(phase == .request ? "request" : "completion")",
+      [("device", device), ("request", request)]
+    )
+  case .network(let interface, let direction, let transportProtocol, let byteCount):
+    return (
+      direction == .ingress ? "network ingress" : "network egress",
+      [
+        ("interface", interface), ("protocol", UInt64(transportProtocol)), ("bytes", byteCount),
+      ]
+    )
+  case .fenceSignal(let fence, let status):
+    return ("fence signal", [("fence", fence), ("status", status)])
+  case .powerState(let domain, let previous, let next):
+    return (
+      "power state",
+      [("domain", domain), ("previous state", UInt64(previous)), ("state", UInt64(next))]
+    )
   }
 }
 

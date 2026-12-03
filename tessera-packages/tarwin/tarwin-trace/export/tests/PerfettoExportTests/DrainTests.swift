@@ -16,11 +16,13 @@ import Testing
   var head: UInt64 = 0
   var tail: UInt64 = 0
   for i in 0..<70 {
-    let record = TraceRecord(monotonicNanos: UInt64(i), kind: .interrupt, subject: 37, value: 2)
+    let event = KernelEvent.interrupt(number: 37, phase: .exit)
+    let record = event.record(monotonicNanos: UInt64(i))!
     let pushed = producer.push(record, tail, { slots[$0] = $1 }, { head = $0 })
     #expect(pushed)
+    let (name, fields) = kernelEventDescription(event)
     let expected = perfettoEvent(
-      7, UInt64(i), .instant, "kernel", "interrupt", 2, subject: 37, value: 2)
+      7, UInt64(i), .instant, "kernel", name, 0, annotations: fields)
     let wait = drain.step(
       head: head, copy: { slots[$0] }, counterTrack: { _ in nil }, sink: { _ in false },
       releaseTail: { _ in Issue.record("early tail") })
@@ -131,11 +133,13 @@ import Testing
     Issue.record("drain")
     return
   }
-  let record = TraceRecord(monotonicNanos: 12, kind: .block, subject: 5, value: 99)
+  let event = KernelEvent.block(device: 5, request: 99, operation: .write, phase: .completion)
+  let record = event.record(monotonicNanos: 12)!
   var slot = [UInt8](repeating: 0, count: Int(KernelTraceWireLayout.recordBytes))
   #expect(encodeKernelTraceRecord(record, { slot[Int($0)] = $1 }))
   var tail: UInt64 = 0
-  let expected = perfettoEvent(7, 12, .instant, "kernel", "block I/O", 99, subject: 5, value: 99)
+  let (name, fields) = kernelEventDescription(event)
+  let expected = perfettoEvent(7, 12, .instant, "kernel", name, 0, annotations: fields)
   let progress = drain.stepKernel(
     head: 1, copyByte: { at, index in at == 0 ? slot[Int(index)] : nil },
     sink: { $0 == expected }, releaseTail: { tail = $0 })
@@ -156,4 +160,74 @@ import Testing
     userDrain.stepKernel(
       head: 1, copyByte: { _, index in slot[Int(index)] }, sink: { _ in true },
       releaseTail: { _ in }) == .invalid)
+}
+
+private let exportedKernelEvents: [KernelEvent] = [
+  .contextSwitch(previousThread: 4, nextThread: 5),
+  .wakeUp(thread: 5, wakerThread: 4),
+  .interrupt(number: 33, phase: .entry),
+  .interrupt(number: 33, phase: .exit),
+  .systemCall(thread: 5, number: 12, phase: .entry, status: 0),
+  .systemCall(thread: 5, number: 12, phase: .exit, status: 3),
+  .pageFault(thread: 5, address: 0x7000_1234, access: .read, user: true),
+  .pageFault(thread: 5, address: 0x7000_1234, access: .write, user: true),
+  .pageFault(thread: 5, address: 0x7000_1234, access: .execute, user: true),
+  .block(device: 2, request: 9, operation: .read, phase: .request),
+  .block(device: 2, request: 9, operation: .read, phase: .completion),
+  .block(device: 2, request: 9, operation: .write, phase: .request),
+  .block(device: 2, request: 9, operation: .flush, phase: .request),
+  .block(device: 2, request: 9, operation: .discard, phase: .request),
+  .block(device: 2, request: 9, operation: .writeZeroes, phase: .request),
+  .network(interface: 1, direction: .ingress, transportProtocol: 6, byteCount: 1500),
+  .network(interface: 1, direction: .egress, transportProtocol: 6, byteCount: 1500),
+  .fenceSignal(fence: 8, status: 0),
+  .powerState(domain: 0, previous: 1, next: 2),
+]
+
+@Test func everyKernelEventClassExportsUnderItsOwnNameWithItsIdentifiers() throws {
+  // A viewer filters by name: the phase, direction, access and operation must
+  // each be distinguishable there, and no identifier may be lost on the way.
+  var names = Set<String>()
+  for event in exportedKernelEvents {
+    let (name, fields) = kernelEventDescription(event)
+    #expect(names.insert(name).inserted, "two kernel events export as \(name)")
+    #expect(Set(fields.map(\.0)).count == fields.count)
+
+    guard var drain = TraceDrain(source: .kernelCPU, capacity: 64, track: 7) else {
+      Issue.record("drain")
+      return
+    }
+    var slot = [UInt8](repeating: 0, count: Int(KernelTraceWireLayout.recordBytes))
+    let record = try #require(event.record(monotonicNanos: 5))
+    #expect(encodeKernelTraceRecord(record, { slot[Int($0)] = $1 }))
+    var exported: [UInt8] = []
+    let result = drain.stepKernel(
+      head: 1, copyByte: { _, index in slot[Int(index)] },
+      sink: {
+        exported = $0
+        return true
+      }, releaseTail: { _ in })
+    #expect(result == .progress)
+    #expect(exported == perfettoEvent(7, 5, .instant, "kernel", name, 0, annotations: fields))
+    // Each annotation is in the packet, so it differs from the bare event.
+    #expect(exported.count > perfettoEvent(7, 5, .instant, "kernel", name, 0).count)
+  }
+}
+
+@Test func kernelRecordThatIsNotAnEventIsNeverExported() throws {
+  guard var drain = TraceDrain(source: .kernelCPU, capacity: 64, track: 7) else {
+    Issue.record("drain")
+    return
+  }
+  // A system-call record with no phase: no kernel emit site can write it.
+  let record = TraceRecord(monotonicNanos: 3, kind: .syscall, subject: 5, value: 12 << 8)
+  var slot = [UInt8](repeating: 0, count: Int(KernelTraceWireLayout.recordBytes))
+  #expect(encodeKernelTraceRecord(record, { slot[Int($0)] = $1 }))
+  let result = drain.stepKernel(
+    head: 1, copyByte: { _, index in slot[Int(index)] },
+    sink: { _ in
+      Issue.record("exported a malformed kernel event")
+      return true
+    }, releaseTail: { _ in Issue.record("advanced past a malformed kernel event") })
+  #expect(result == .invalid && drain.consumed == 0)
 }

@@ -44,9 +44,17 @@ public protocol SchedulerMachine {
   /// machine frame is restored, using the same executing/charging distinction
   /// as the matching end hook. Idle enters no accounting run.
   mutating func beginCPUAccounting(executing: UInt64, charging: UInt64)
+  /// Observe one committed scheduler event (sections 27.3 and 28.2). Called
+  /// on the owning CPU under the run-queue serialization, after the queue
+  /// state changed; implementations forward to the CPU's trace ring and to
+  /// attached scheduler probes and must not re-enter the scheduler. The
+  /// default observes nothing.
+  mutating func schedulerEvent(_ event: SchedulerEvent)
 }
 
 extension SchedulerMachine {
+  public mutating func schedulerEvent(_ event: SchedulerEvent) {}
+
   public mutating func enterIdle(state: Int?) {
     enterIdle()
   }
@@ -211,13 +219,19 @@ public struct SchedulerHeart<Machine: SchedulerMachine>: ~Copyable {
     return current == 0 ? .remainedIdle : .unchanged(thread: current)
   }
 
+  /// Stable identity of the CPU this heart schedules.
+  public var cpuIdentity: UInt64 { cpu.identity }
+
   private mutating func performSwitch(
-    from old: UInt64, charging oldCharging: UInt64, to next: UInt64
+    from old: UInt64, charging oldCharging: UInt64, to next: UInt64, at now: UInt64
   ) -> SchedulerSwitch {
     if old == next {
       pendingIdleState = nil
       return steady()
     }
+    machine.schedulerEvent(
+      .contextSwitch(
+        cpu: cpu.identity, from: old, to: next, charging: next == 0 ? 0 : cpu.charging, at: now))
     let idleState = pendingIdleState
     pendingIdleState = nil
     if old != 0 {
@@ -247,7 +261,7 @@ public struct SchedulerHeart<Machine: SchedulerMachine>: ~Copyable {
     let old = cpu.running
     let oldCharging = cpu.charging
     let next = cpu.select(now: now, yield: yield)
-    return performSwitch(from: old, charging: oldCharging, to: next)
+    return performSwitch(from: old, charging: oldCharging, to: next, at: now)
   }
 
   /// Install the thermal class caps and redispatch immediately. A running
@@ -262,7 +276,7 @@ public struct SchedulerHeart<Machine: SchedulerMachine>: ~Copyable {
     let oldCharging = cpu.charging
     guard cpu.setThermalThrottlePolicy(policy, now: now) else { return nil }
     let next = cpu.select(now: now)
-    return performSwitch(from: old, charging: oldCharging, to: next)
+    return performSwitch(from: old, charging: oldCharging, to: next, at: now)
   }
 
   /// Mark a thread stopped at its user-return boundary and redispatch. The
@@ -321,6 +335,7 @@ public struct SchedulerHeart<Machine: SchedulerMachine>: ~Copyable {
   @discardableResult
   public mutating func wake(_ id: UInt64, now: UInt64) -> SchedulerSwitch? {
     guard cpu.wake(id, now: now) else { return nil }
+    machine.schedulerEvent(.wakeUp(cpu: cpu.identity, thread: id, at: now))
     return dispatch(now: now)
   }
 
@@ -333,7 +348,7 @@ public struct SchedulerHeart<Machine: SchedulerMachine>: ~Copyable {
     let oldCharging = cpu.charging
     guard cpu.sleepRunning(now: now) else { return nil }
     let next = cpu.select(now: now)
-    return performSwitch(from: old, charging: oldCharging, to: next)
+    return performSwitch(from: old, charging: oldCharging, to: next, at: now)
   }
 
   /// Block a specific runnable thread. If it was not the incumbent, the queue
@@ -346,7 +361,7 @@ public struct SchedulerHeart<Machine: SchedulerMachine>: ~Copyable {
     guard cpu.sleep(id, now: now) else { return nil }
     guard old == id else { return steady() }
     let next = cpu.select(now: now)
-    return performSwitch(from: old, charging: oldCharging, to: next)
+    return performSwitch(from: old, charging: oldCharging, to: next, at: now)
   }
 
   /// Remove a non-serving thread. Removing the running thread retires its
@@ -361,7 +376,7 @@ public struct SchedulerHeart<Machine: SchedulerMachine>: ~Copyable {
     guard cpu.remove(id, now: now) else { return nil }
     guard wasRunning else { return steady() }
     let next = cpu.select(now: now)
-    return performSwitch(from: old, charging: oldCharging, to: next)
+    return performSwitch(from: old, charging: oldCharging, to: next, at: now)
   }
 
   /// First donor-side ready thread in dispatcher order, or nil when no
@@ -422,7 +437,8 @@ public struct SchedulerHeart<Machine: SchedulerMachine>: ~Copyable {
       source.exportMigration(migration, now: now)
     else { return nil }
     if let transition = importMigration(
-      migration, now: now, jobUsedPpb: jobUsedPpb, jobLimitPpb: jobLimitPpb, entitled: entitled)
+      migration, now: now, jobUsedPpb: jobUsedPpb, jobLimitPpb: jobLimitPpb, entitled: entitled,
+      arrivingFrom: source.cpuIdentity)
     {
       return transition
     }
@@ -459,7 +475,7 @@ public struct SchedulerHeart<Machine: SchedulerMachine>: ~Copyable {
     guard source.exportMigration(migration, now: now) else { return nil }
     guard let transition = importMigration(
       migration, now: now, jobUsedPpb: jobUsedPpb, jobLimitPpb: jobLimitPpb, entitled: entitled,
-      clusterCapacityPpb: destinationCapacity)
+      clusterCapacityPpb: destinationCapacity, arrivingFrom: source.cpuIdentity)
     else {
       _ = source.importMigration(
         migration, now: now, jobUsedPpb: jobUsedPpb, jobLimitPpb: jobLimitPpb, entitled: entitled,
@@ -479,12 +495,18 @@ public struct SchedulerHeart<Machine: SchedulerMachine>: ~Copyable {
   public mutating func importMigration(
     _ migration: BootstrapCPU.Migration, now: UInt64,
     jobUsedPpb: UInt64, jobLimitPpb: UInt64, entitled: Bool,
-    clusterCapacityPpb: UInt64 = 1_000_000_000
+    clusterCapacityPpb: UInt64 = 1_000_000_000,
+    arrivingFrom sourceCPU: UInt64? = nil
   ) -> SchedulerSwitch? {
     guard cpu.importMigration(
       migration, now: now, jobUsedPpb: jobUsedPpb, jobLimitPpb: jobLimitPpb, entitled: entitled,
       clusterCapacityPpb: clusterCapacityPpb)
     else { return nil }
+    // A rollback into the donor passes no origin: nothing migrated.
+    if let sourceCPU {
+      machine.schedulerEvent(
+        .migration(thread: migration.thread, from: sourceCPU, to: cpu.identity, at: now))
+    }
     guard migration.isReady else { return steady() }
     return dispatch(now: now)
   }
@@ -498,7 +520,7 @@ public struct SchedulerHeart<Machine: SchedulerMachine>: ~Copyable {
     let oldCharging = cpu.charging
     guard let receiver = cpu.waitForService(service, now: now) else { return nil }
     let next = cpu.select(now: now)
-    return (receiver, performSwitch(from: old, charging: oldCharging, to: next))
+    return (receiver, performSwitch(from: old, charging: oldCharging, to: next, at: now))
   }
 
   /// Withdraw a pending receive and schedule the newly runnable thread.
@@ -522,7 +544,7 @@ public struct SchedulerHeart<Machine: SchedulerMachine>: ~Copyable {
     guard let loan = cpu.call(service, waiting: receiver, now: now, deliver: deliver) else {
       return nil
     }
-    _ = performSwitch(from: old, charging: oldCharging, to: cpu.running)
+    _ = performSwitch(from: old, charging: oldCharging, to: cpu.running, at: now)
     return loan
   }
 
@@ -535,7 +557,7 @@ public struct SchedulerHeart<Machine: SchedulerMachine>: ~Copyable {
     let old = cpu.running
     let oldCharging = cpu.charging
     guard cpu.reply(loan, now: now, deliver: deliver) else { return false }
-    _ = performSwitch(from: old, charging: oldCharging, to: cpu.running)
+    _ = performSwitch(from: old, charging: oldCharging, to: cpu.running, at: now)
     return true
   }
 
@@ -547,7 +569,7 @@ public struct SchedulerHeart<Machine: SchedulerMachine>: ~Copyable {
     let oldCharging = cpu.charging
     guard cpu.revoke(loan, now: now) else { return false }
     let next = cpu.select(now: now)
-    _ = performSwitch(from: old, charging: oldCharging, to: next)
+    _ = performSwitch(from: old, charging: oldCharging, to: next, at: now)
     return true
   }
 

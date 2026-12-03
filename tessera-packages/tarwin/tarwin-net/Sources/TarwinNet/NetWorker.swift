@@ -100,6 +100,14 @@ public final class NetWorker {
   /// Outstanding operations in submission order. FIFO polling is fair
   /// across connections because every operation polls once per pass.
   private var operations: [Operation] = []
+  /// §21.3 rule 2 state: which applications the network service barred from
+  /// this interface, and which endpoint objects each application owns.
+  var applicationPolicy = ApplicationPolicyState()
+  /// Application of each endpoint-independent closing stream, and the
+  /// closing streams of each application, so a denial also silences drains
+  /// that outlived their endpoint object.
+  private var closingApplication: [UInt64: UInt64] = [:]
+  private var closingOfApplication: [UInt64: Set<UInt64>] = [:]
   /// RSS-staged wire frames ingress hooks hand the loop. One queue count
   /// is the existing single-stream behavior; multi-queue compositions pass
   /// the interface's RssIngress at construction.
@@ -571,10 +579,12 @@ public final class NetWorker {
 
   @discardableResult
   public func createEndpoint(
-    koid: UInt64, family: UInt32 = 0, proto: UInt32 = 0, dualStack: Bool = false
+    koid: UInt64, family: UInt32 = 0, proto: UInt32 = 0, dualStack: Bool = false,
+    application: UInt64 = 0
   ) -> Bool {
     guard endpoints[koid] == nil else { return false }
     endpoints[koid] = .unbound
+    applicationPolicy.attribute(koid, to: application)
     endpointMeta[koid] = EndpointMeta(
       family: family, proto: proto, dualStack: family == 1 && proto <= 1 && dualStack)
     markSignalDirty(koid)
@@ -631,6 +641,7 @@ public final class NetWorker {
   public func activateTunnelEndpoint(
     koid: UInt64, entitlements: UInt64, packetLimit: Int = 256, byteLimit: Int = 1 << 20
   ) -> EndpointError? {
+    guard !applicationPolicy.refuses(koid) else { return .denied }
     guard entitlements & Self.networkVpn != 0 else { return .denied }
     guard case .unbound? = endpoints[koid] else { return .wrongState }
     guard let tunnel = NetworkTunnel(packetLimit: packetLimit, byteLimit: byteLimit) else {
@@ -649,6 +660,7 @@ public final class NetWorker {
   public func configureTunnel(
     koid: UInt64, routes: [NetworkTunnelRoute], entitlements: UInt64
   ) -> EndpointError? {
+    guard !applicationPolicy.refuses(koid) else { return .denied }
     guard entitlements & Self.networkVpn != 0 else { return .denied }
     guard case .tunnel? = endpoints[koid], tunnels[koid] != nil else { return .wrongState }
     return tunnelRoutes.replace(tunnel: koid, routes: routes) ? nil : .invalidTuple
@@ -758,6 +770,7 @@ public final class NetWorker {
     adoptSession(for: koid)
     let binding = endpoints[koid]
     let linger = lingerEndpoints[koid] ?? 0
+    let application = applicationPolicy.applicationOfEndpoint[koid] ?? 0
     switch binding {
     case .stream(let connection, let session)?:
       let deadline = linger == 0 ? 0 : clock &+ UInt64(linger) &* 1_000_000_000
@@ -766,11 +779,11 @@ public final class NetWorker {
           _ = pump.serviceSession(session, at: clock, publish: { self.publishEgress($0) })
         }
         for subflow in pump.sessionConnections(session) {
-          closingStreams[subflow] = deadline
+          trackClosing(subflow, deadline: deadline, application: application)
         }
       } else {
         _ = pump.closeGracefully(connection, at: clock, publish: { self.publishEgress($0) })
-        closingStreams[connection] = deadline
+        trackClosing(connection, deadline: deadline, application: application)
       }
     case .listener(let listener)?:
       pump.removeListener(listener)
@@ -801,6 +814,7 @@ public final class NetWorker {
     dirtySignalEndpoints.remove(koid)
     endpoints[koid] = nil
     endpointMeta[koid] = nil
+    applicationPolicy.forget(koid)
     if let tuple = boundTuples.removeValue(forKey: koid) {
       unclaimPort(koid, local: tuple.local, port: tuple.port)
     }
@@ -825,6 +839,11 @@ public final class NetWorker {
     bindToInterfaces[koid] = nil
     broadcastEndpoints.remove(koid)
     reuseEndpoints.remove(koid)
+    cancelOperations(endpoint: koid)
+  }
+
+  /// Complete every in-flight operation of one endpoint object Cancelled.
+  private func cancelOperations(endpoint koid: UInt64) {
     var remaining: [Operation] = []
     for operation in operations {
       if operation.endpoint == koid {
@@ -834,6 +853,99 @@ public final class NetWorker {
       }
     }
     operations = remaining
+  }
+
+  /// Complete the in-flight operations of a set of endpoint objects
+  /// Cancelled in one pass over the operation list.
+  func cancelOperations(endpoints owned: Set<UInt64>) {
+    var remaining: [Operation] = []
+    for operation in operations {
+      if let endpoint = operation.endpoint, owned.contains(endpoint) {
+        operation.cancel?()
+      } else {
+        remaining.append(operation)
+      }
+    }
+    operations = remaining
+  }
+
+  private func trackClosing(_ connection: UInt64, deadline: UInt64, application: UInt64) {
+    closingStreams[connection] = deadline
+    closingApplication[connection] = application
+    closingOfApplication[application, default: []].insert(connection)
+  }
+
+  private func forgetClosing(_ connection: UInt64) {
+    closingStreams[connection] = nil
+    guard let application = closingApplication.removeValue(forKey: connection) else { return }
+    closingOfApplication[application]?.remove(connection)
+    if closingOfApplication[application]?.isEmpty == true {
+      closingOfApplication[application] = nil
+    }
+  }
+
+  /// Remove a stream's transport state without emitting anything.
+  private func silence(connection: UInt64, session: UInt64?) {
+    if let session {
+      for subflow in pump.sessionConnections(session) { pump.remove(subflow) }
+      pump.removeSession(session)
+    }
+    pump.remove(connection)
+  }
+
+  /// §21.3 rule 2 denial applied to one endpoint object: its transport
+  /// state leaves the pump without a FIN, RST or membership report, since
+  /// the application may no longer put a packet on this interface. The
+  /// object keeps its identity and port claims until it is destroyed.
+  func revokeEndpoint(_ koid: UInt64) {
+    adoptSession(for: koid)
+    switch endpoints[koid] {
+    case .stream(let connection, let session)?:
+      silence(connection: connection, session: session)
+    case .listener(let listener)?:
+      // Streams promoted but not yet accepted belong to the same
+      // application: they go with the listener.
+      var kept: [(connection: UInt64, listener: UInt64)] = []
+      for promotion in promotions {
+        if promotion.listener == listener {
+          silence(connection: promotion.connection, session: nil)
+        } else {
+          kept.append(promotion)
+        }
+      }
+      promotions = kept
+      pump.removeListener(listener)
+      if let alternate = listenerAlternates.removeValue(forKey: listener) {
+        pump.removeListener(alternate)
+        canonicalListeners.removeValue(forKey: alternate)
+        listenerEndpointById.removeValue(forKey: alternate)
+      }
+    case .datagram?:
+      pumpMailbox(koid)?.close()
+      pump.removeMailbox(koid)
+    case .raw?:
+      pump.rawMailbox(koid)?.close()
+      pump.removeRawMailbox(koid)
+    case .tunnel?:
+      tunnels.removeValue(forKey: koid)
+      tunnelRoutes.remove(tunnel: koid)
+    case .unbound?:
+      break
+    case .none:
+      return
+    }
+    rebind(koid, to: .unbound)
+    applicationPolicy.revoked.insert(koid)
+    markSignalDirty(koid)
+  }
+
+  /// Silence the endpoint-independent closing streams of one application.
+  func revokeClosingStreams(application: UInt64) {
+    guard let closing = closingOfApplication[application] else { return }
+    for connection in closing {
+      pump.remove(connection)
+      forgetClosing(connection)
+    }
   }
 
   /// §2.4 Port.cancel(port, key): every in-flight operation submitted
@@ -886,6 +998,11 @@ public final class NetWorker {
   /// them once, while later mutation of either object stays independent.
   public func rebindStream(_ koid: UInt64, connection: UInt64, inheritingFrom listener: UInt64? = nil) {
     if let listener {
+      // An accepted stream belongs to the application that listened.
+      if let application = applicationPolicy.applicationOfEndpoint[listener] {
+        applicationPolicy.forget(koid)
+        applicationPolicy.attribute(koid, to: application)
+      }
       if let receive = streamReceiveBuffers[listener] { streamReceiveBuffers[koid] = receive }
       if let send = streamSendBuffers[listener] {
         streamSendBuffers[koid] = send
@@ -1052,6 +1169,7 @@ public final class NetWorker {
   public func bindEndpoint(
     _ koid: UInt64, local: [UInt8], port: UInt16, entitlements: UInt64
   ) -> EndpointError? {
+    guard !applicationPolicy.refuses(koid) else { return .denied }
     guard case .unbound? = endpoints[koid] else {
       return endpoints[koid] == nil ? .unknownEndpoint : .wrongState
     }
@@ -1183,6 +1301,7 @@ public final class NetWorker {
       lookup: (UInt32) -> (localKey: UInt64, peerKey: UInt64)?, nonce: () -> UInt32, addressId: UInt8
     )? = nil
   ) -> EndpointError? {
+    guard !applicationPolicy.refuses(koid) else { return .denied }
     guard entitlements & Self.networkServer != 0 else { return .denied }
     guard case .unbound? = endpoints[koid] else {
       return endpoints[koid] == nil ? .unknownEndpoint : .wrongState
@@ -1296,6 +1415,7 @@ public final class NetWorker {
     initialSequence: UInt32? = nil, receiveBytes: Int, retries: Int, entitlements: UInt64,
     multipathKey: UInt64? = nil, at now: UInt64
   ) -> Result<UInt64, EndpointError> {
+    guard !applicationPolicy.refuses(koid) else { return .failure(.denied) }
     guard entitlements & Self.networkClient != 0 || entitlements & Self.networkServer != 0
     else { return .failure(.denied) }
     guard case .unbound? = endpoints[koid] else {
@@ -1541,6 +1661,8 @@ public final class NetWorker {
     adoptSession(for: koid)
     let readable: UInt32 = 1 << 0, writable: UInt32 = 1 << 1, peerClosed: UInt32 = 1 << 2
     guard let binding = endpoints[koid] else { return peerClosed }
+    // A policy-revoked endpoint has no transport left: every wait ends.
+    if applicationPolicy.revoked.contains(koid) { return peerClosed }
     switch binding {
     case .unbound:
       return 0
@@ -1948,6 +2070,7 @@ public final class NetWorker {
     _ koid: UInt64, process: UInt64, local: [UInt8], port: UInt16, packets: Int, bytes: Int,
     entitlements: UInt64
   ) -> EndpointError? {
+    guard !applicationPolicy.refuses(koid) else { return .denied }
     guard case .unbound? = endpoints[koid] else {
       return endpoints[koid] == nil ? .unknownEndpoint : .wrongState
     }
@@ -2001,6 +2124,7 @@ public final class NetWorker {
     _ koid: UInt64, destination: [UInt8], destinationPort: UInt16, payload: [UInt8],
     hops: UInt8, at now: UInt64, background: Bool = false, countApplicationBytes: Bool = true
   ) -> EndpointError? {
+    guard !applicationPolicy.refuses(koid) else { return .denied }
     guard case .datagram? = endpoints[koid] else {
       return endpoints[koid] == nil ? .unknownEndpoint : .wrongState
     }
@@ -2055,6 +2179,7 @@ public final class NetWorker {
     releasePin: @escaping (UInt64) -> Void,
     completion: @escaping (TxDisposition) -> Void
   ) -> ReferencedDatagramSubmission {
+    guard !applicationPolicy.refuses(koid) else { return .failed(.denied) }
     guard case .datagram? = endpoints[koid] else {
       return .failed(endpoints[koid] == nil ? .unknownEndpoint : .wrongState)
     }
@@ -2165,6 +2290,7 @@ public final class NetWorker {
     _ koid: UInt64, destination: [UInt8], destinationPort: UInt16, payload: [UInt8],
     hops: UInt8, more: Bool, at now: UInt64, background: Bool = false
   ) -> EndpointError? {
+    guard !applicationPolicy.refuses(koid) else { return .denied }
     guard case .datagram? = endpoints[koid] else {
       return endpoints[koid] == nil ? .unknownEndpoint : .wrongState
     }
@@ -2200,6 +2326,7 @@ public final class NetWorker {
   /// immediate in the provider.
   @discardableResult
   public func connectDatagram(_ koid: UInt64, peer: [UInt8], peerPort: UInt16) -> EndpointError? {
+    guard !applicationPolicy.refuses(koid) else { return .denied }
     guard case .datagram? = endpoints[koid] else {
       return endpoints[koid] == nil ? .unknownEndpoint : .wrongState
     }
@@ -2231,6 +2358,7 @@ public final class NetWorker {
     _ koid: UInt64, process: UInt64, local: [UInt8], port: UInt16, packets: Int, bytes: Int,
     entitlements: UInt64
   ) -> EndpointError? {
+    guard !applicationPolicy.refuses(koid) else { return .denied }
     guard case .unbound? = endpoints[koid] else {
       return endpoints[koid] == nil ? .unknownEndpoint : .wrongState
     }
@@ -2274,6 +2402,7 @@ public final class NetWorker {
     _ koid: UInt64, destination: [UInt8], destinationPort: UInt16, payload: [UInt8],
     hops: UInt8, at now: UInt64, background: Bool = false
   ) -> EndpointError? {
+    guard !applicationPolicy.refuses(koid) else { return .denied }
     guard case .raw? = endpoints[koid] else {
       return endpoints[koid] == nil ? .unknownEndpoint : .wrongState
     }
@@ -2346,7 +2475,8 @@ public final class NetWorker {
   /// MulticastLeave options mutate.
   @discardableResult
   public func joinGroup(_ koid: UInt64, _ group: [UInt8]) -> Bool {
-    pumpMailbox(koid)?.joinGroup(group) ?? false
+    guard !applicationPolicy.refuses(koid) else { return false }
+    return pumpMailbox(koid)?.joinGroup(group) ?? false
   }
 
   @discardableResult
@@ -2478,7 +2608,7 @@ public final class NetWorker {
     let pending = closingStreams
     for (connection, deadline) in pending {
       guard pump.state(of: connection) != nil else {
-        closingStreams[connection] = nil
+        forgetClosing(connection)
         continue
       }
       // Orphans no longer have write/shutdown owners. Immediate output
@@ -2487,7 +2617,7 @@ public final class NetWorker {
       // terminal state or the Linger deadline aborts it.
       _ = pump.serviceConnection(connection, at: now, publish: { self.publishEgress($0) })
       guard let state = pump.state(of: connection) else {
-        closingStreams[connection] = nil
+        forgetClosing(connection)
         continue
       }
       // FIN-WAIT-2 means our FIN — hence every earlier byte — was
@@ -2500,12 +2630,12 @@ public final class NetWorker {
       if state != .finWait2, state != .timeWait, deadline != 0, now >= deadline {
         _ = pump.reset(connection, at: now, publish: { self.publishEgress($0) })
         pump.remove(connection)
-        closingStreams[connection] = nil
+        forgetClosing(connection)
         continue
       }
       if state == .closed || state == .reset || state == .timedOut {
         pump.remove(connection)
-        closingStreams[connection] = nil
+        forgetClosing(connection)
       }
     }
   }

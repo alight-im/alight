@@ -150,3 +150,47 @@ private func benchmarkNanoseconds() -> UInt64 {
   #expect(last <= first * 5)
   #expect(perOperation < 100_000)
 }
+
+/// Scale benchmark for §35 diagnostic reporting. A report is one fixed log
+/// slot; reporting must not get slower as reports accumulate, and a report
+/// the log list disables must cost only the admission test.
+@Test func diagnosticReportCostDoesNotGrowWithReportHistory() {
+  let filter = KernelLogFilter(defaultLevel: .trace)
+  var silenced = KernelLogFilter(defaultLevel: .trace)
+  silenced.set(.device, minimum: nil)
+  guard var producer = KernelLogProducer(capacity: 64) else {
+    Issue.record("kernel log producer")
+    return
+  }
+  var slots = [UInt8](repeating: 0, count: 64 * Int(KernelLogWireLayout.recordBytes))
+  var stored = 0
+  var head: UInt64 = 0
+  func batch(_ count: Int, _ filter: borrowing KernelLogFilter) -> UInt64 {
+    let start = benchmarkNanoseconds()
+    for iteration in 0..<count {
+      let report = TarwinDiagnosticReport.driverRestart(
+        device: UInt64(iteration), cause: .watchdogHung)
+      let consumed = head > 32 ? head - 32 : 0
+      let result = producer.report(
+        report, filter: filter, monotonic: { head }, tail: { consumed },
+        writeByte: { slot, index, byte in
+          slots[Int(slot) * Int(KernelLogWireLayout.recordBytes) + Int(index)] = byte
+        }, publish: { head = $0 })
+      if result == .stored { stored += 1 }
+    }
+    return benchmarkNanoseconds() - start
+  }
+  let count = 5_000
+  let disabled = (0..<3).map { _ in batch(count, silenced) }.min()!
+  #expect(stored == 0 && head == 0)
+  var times: [UInt64] = []
+  for _ in 0..<16 { times.append(batch(count, filter)) }
+  #expect(stored == count * 16 && head == UInt64(stored))
+  let early = times.prefix(3).min()!
+  let late = times.suffix(3).min()!
+  print(
+    "diagnostic report: \(Double(late) / Double(count)) ns stored, "
+      + "\(Double(disabled) / Double(count)) ns disabled")
+  #expect(late <= early * 5)
+  #expect(disabled * 4 <= late)
+}

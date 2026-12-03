@@ -28,6 +28,7 @@ let package = Package(
       dependencies: [
         "TarwinNet", "TarwinNetWire", .product(name: "TarwinDevice", package: "tarwin-device"),
         .product(name: "TarwinIPC", package: "tarwin-ipc"),
+        .product(name: "TarwinObject", package: "tarwin-object"),
       ], path: "tests/TarwinNetTests"),
   ]
 )

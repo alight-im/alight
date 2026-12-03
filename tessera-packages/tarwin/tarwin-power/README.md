@@ -32,6 +32,10 @@ ClusterGovernor programs a board-supplied frequency ceiling before admitting dis
 
 The single-writer PowerPageWriter publishes the existing LibTessera §18.1 64-byte PowerInfo record and the 64-bit refresh sequence at offset 64 of a fresh, pinned 4096-byte page. Give clients read-only mappings only after the first sample. Publication precedes notification; readers retry at most eight times and never accept an interrupted refresh. Native scheduler dispatch, sensor/actuator hardware, read-only mapping grants and physical 10,000-cycle endurance are not demonstrated by the package tests.
 
+### Power suite cycles (§34.1)
+
+Implement `SuspendPlatform` once for the board: the Boot clock, wake-source arming, device suspend and resume, and the secondary-CPU, memory self-refresh and boot-CPU idle steps. `SystemSleep.suspend(_:on:)` and `recover(on:)` run a cycle over that value. `runSuspendCycles` runs a `SuspendCyclePlan` (mode, cycle count, self-wake interval and tolerance, resume bound, recovery attempts, all supplied by the lab) through the normal admission and suspend path and returns a `SuspendCycleTally`: successful and failed cycles, the first failure and its cycle, and the worst resume latency. A cycle succeeds only when it finished by the wake timer, not early and within the bound, with the Boot clock monotonic, devices balanced and its alarm due. `SuspendCycleTally.writeEvidence` writes the counter record that the acceptance collection reads from the `power.10000-cycles` capture into a caller-provided buffer.
+
 ### Process energy (§26.5)
 
 `EnergyLedger` uses fixed process, CPU and driver-counter slots. At dispatch,

@@ -24,8 +24,11 @@ public struct ArenaAssignment {
 /// Availability is indexed intrusively: each leaf is on at most one per-order
 /// list (its immutable CPU/use class), and that list's head either satisfies
 /// the order or is removed before allocation. Lookup of a free therefore does
-/// not scan unrelated leaves. CPU fallback visits at most the architectural
-/// fixed §32 bound of 4,096 CPUs, never memory size.
+/// not scan unrelated leaves. CPU fallback is indexed too: one bit per
+/// (use, order, CPU) records a nonempty list, under a one-word summary of
+/// the nonzero bitmap words, so finding a remote CPU that can serve an order
+/// costs two bit scans at the §32 limit of 4,096 CPUs rather than a walk of
+/// every CPU's list head.
 public struct PerCPUBuddySet: ~Copyable {
   private let arenas: UnsafeMutableBufferPointer<PageArena>
   private let assignments: UnsafeMutableBufferPointer<ArenaAssignment>
@@ -34,20 +37,41 @@ public struct PerCPUBuddySet: ~Copyable {
   /// caller-owned storage so the index supports the §32 CPU limit without
   /// heap allocation.
   private let heads: UnsafeMutableBufferPointer<Int>
+  /// One bit per CPU for each (use, order) class, set exactly while that
+  /// CPU's list head is nonempty. Class `c = use * 7 + order` owns the words
+  /// `c * availabilityWords ..< (c + 1) * availabilityWords`.
+  private let cpuAvailability: UnsafeMutableBufferPointer<UInt64>
+  private let availabilityWords: Int
+  /// Bit `w` of entry `c` is set exactly while word `w` of class `c` is
+  /// nonzero. 4,096 CPUs are 64 words, so one summary word per class.
+  private var availabilitySummary = InlineArray<14, UInt64>(repeating: 0)
   /// Diagnostic counts used by conformance evidence. A successful indexed
   /// allocation inspects one leaf; exact-address free inspection counts only
   /// hash-chain collisions for the queried exact 256 KiB slot bucket.
   public private(set) var lastAllocationArenaProbes = 0
   public private(set) var lastFreeLookupProbes = 0
+  /// CPUs whose lists the last allocation consulted, the caller's included.
+  public private(set) var lastAllocationCPUProbes = 0
+
+  /// Words of `cpuAvailability` storage a set of `cpuCount` CPUs needs.
+  public static func availabilityWordCount(cpuCount: Int) -> Int? {
+    guard (1...4096).contains(cpuCount) else { return nil }
+    return 14 * ((cpuCount + 63) / 64)
+  }
 
   public init?(
     arenas: UnsafeMutableBufferPointer<PageArena>,
     assignments: UnsafeMutableBufferPointer<ArenaAssignment>,
-    listHeads: UnsafeMutableBufferPointer<Int>, cpuCount: Int
+    listHeads: UnsafeMutableBufferPointer<Int>,
+    cpuAvailability: UnsafeMutableBufferPointer<UInt64>, cpuCount: Int
   ) {
-    guard !arenas.isEmpty, arenas.count == assignments.count, (1...4096).contains(cpuCount),
-      listHeads.count == cpuCount * 14
+    guard !arenas.isEmpty, arenas.count == assignments.count,
+      let availabilityCount = Self.availabilityWordCount(cpuCount: cpuCount),
+      listHeads.count == cpuCount * 14, cpuAvailability.count == availabilityCount
     else { return nil }
+    for i in cpuAvailability.indices { cpuAvailability[i] = 0 }
+    self.cpuAvailability = cpuAvailability
+    self.availabilityWords = availabilityCount / 14
     for i in assignments.indices { assignments[i] = ArenaAssignment() }
     for i in arenas.indices {
       arenas[i].freePrevious = InlineArray<7, Int>(repeating: -1)
@@ -86,6 +110,61 @@ public struct PerCPUBuddySet: ~Copyable {
     return ((useIndex * cpuCount + cpu) * 7) + Int(order)
   }
 
+  private static func classIndex(use: ArenaUse, order: UInt8) -> Int {
+    (use == .ordinary ? 0 : 7) + Int(order)
+  }
+
+  /// Every write of a list head goes through here so the CPU bitmap and its
+  /// summary cannot disagree with the heads they index.
+  private mutating func setHead(use: ArenaUse, cpu: Int, order: UInt8, to arena: Int) {
+    heads[headIndex(use: use, cpu: cpu, order: order)] = arena
+    let classAt = Self.classIndex(use: use, order: order)
+    let word = cpu >> 6
+    let at = classAt * availabilityWords + word
+    let bit = UInt64(1) << UInt64(cpu & 63)
+    if arena >= 0 {
+      cpuAvailability[at] |= bit
+      availabilitySummary[classAt] |= UInt64(1) << UInt64(word)
+    } else {
+      cpuAvailability[at] &= ~bit
+      if cpuAvailability[at] == 0 {
+        availabilitySummary[classAt] &= ~(UInt64(1) << UInt64(word))
+      }
+    }
+  }
+
+  /// The first CPU after `cpu`, cyclically, whose list for this class is
+  /// nonempty; nil when no CPU, or only `cpu` itself, has one. Starting
+  /// after the caller spreads fallback instead of draining CPU 0 first.
+  private func nextAvailableCPU(after cpu: Int, use: ArenaUse, order: UInt8) -> Int? {
+    let classAt = Self.classIndex(use: use, order: order)
+    let first = classAt * availabilityWords
+    let word = cpu >> 6
+    let bit = cpu & 63
+    // Later bits of the caller's own word.
+    if bit < 63 {
+      let later = cpuAvailability[first + word] & (~UInt64(0) << UInt64(bit + 1))
+      if later != 0 { return (word << 6) + later.trailingZeroBitCount }
+    }
+    // Later words, then wrap to the earlier ones.
+    let summary = availabilitySummary[classAt]
+    if word < 63 {
+      let laterWords = summary & (~UInt64(0) << UInt64(word + 1))
+      if laterWords != 0 {
+        let w = laterWords.trailingZeroBitCount
+        return (w << 6) + cpuAvailability[first + w].trailingZeroBitCount
+      }
+    }
+    let earlierWords = summary & ((UInt64(1) << UInt64(word)) &- 1)
+    if earlierWords != 0 {
+      let w = earlierWords.trailingZeroBitCount
+      return (w << 6) + cpuAvailability[first + w].trailingZeroBitCount
+    }
+    // Earlier bits of the caller's own word.
+    let earlier = cpuAvailability[first + word] & ((UInt64(1) << UInt64(bit)) &- 1)
+    return earlier != 0 ? (word << 6) + earlier.trailingZeroBitCount : nil
+  }
+
   private func linked(_ arena: Int, order: UInt8) -> Bool {
     (arenas[arena].availabilityMask & (UInt8(1) << order)) != 0
   }
@@ -100,7 +179,7 @@ public struct PerCPUBuddySet: ~Copyable {
       guard arenas.indices.contains(oldHead) else { return }
       arenas[oldHead].freePrevious[Int(order)] = arena
     }
-    heads[headAt] = arena
+    setHead(use: assignments[arena].use, cpu: assignments[arena].cpu, order: order, to: arena)
     arenas[arena].availabilityMask |= UInt8(1) << order
   }
 
@@ -109,12 +188,11 @@ public struct PerCPUBuddySet: ~Copyable {
     let orderIndex = Int(order)
     let previous = arenas[arena].freePrevious[orderIndex]
     let next = arenas[arena].freeNext[orderIndex]
-    let headAt = headIndex(use: assignments[arena].use, cpu: assignments[arena].cpu, order: order)
     if previous >= 0 {
       guard arenas.indices.contains(previous) else { return }
       arenas[previous].freeNext[orderIndex] = next
     } else {
-      heads[headAt] = next
+      setHead(use: assignments[arena].use, cpu: assignments[arena].cpu, order: order, to: next)
     }
     if next >= 0 {
       guard arenas.indices.contains(next) else { return }
@@ -167,10 +245,11 @@ public struct PerCPUBuddySet: ~Copyable {
 
   private mutating func allocateFromClass(cpu: Int, use: ArenaUse, order: UInt8) -> Allocation {
     let headAt = headIndex(use: use, cpu: cpu, order: order)
+    lastAllocationCPUProbes += 1
     while heads[headAt] >= 0 {
       let arena = heads[headAt]
       guard arenas.indices.contains(arena) else {
-        heads[headAt] = -1
+        setHead(use: use, cpu: cpu, order: order, to: -1)
         return Allocation(ok: false, address: 0)
       }
       lastAllocationArenaProbes += 1
@@ -188,28 +267,34 @@ public struct PerCPUBuddySet: ~Copyable {
     return Allocation(ok: false, address: 0)
   }
 
-  public mutating func allocate(cpu: Int, order: UInt8) -> Allocation {
+  /// The caller's CPU first, then the CPUs the availability index names.
+  /// A named CPU either serves the order or loses its bit (its head was
+  /// stale), so the loop ends after at most one visit per indexed CPU and
+  /// normally after one.
+  private mutating func allocate(cpu: Int, use: ArenaUse, order: UInt8) -> Allocation {
     guard cpu >= 0, cpu < cpuCount, order <= 6 else { return Allocation(ok: false, address: 0) }
     lastAllocationArenaProbes = 0
-    let local = allocateFromClass(cpu: cpu, use: .ordinary, order: order)
+    lastAllocationCPUProbes = 0
+    let local = allocateFromClass(cpu: cpu, use: use, order: order)
     if local.ok { return local }
-    for remote in 0..<cpuCount where remote != cpu {
-      let result = allocateFromClass(cpu: remote, use: .ordinary, order: order)
+    while let remote = nextAvailableCPU(after: cpu, use: use, order: order) {
+      let result = allocateFromClass(cpu: remote, use: use, order: order)
       if result.ok { return result }
+      // A head that could not serve its order must have been unlinked; if
+      // the serialized invariant was violated, drop the bit rather than spin.
+      if heads[headIndex(use: use, cpu: remote, order: order)] >= 0 {
+        setHead(use: use, cpu: remote, order: order, to: -1)
+      }
     }
     return Allocation(ok: false, address: 0)
   }
 
+  public mutating func allocate(cpu: Int, order: UInt8) -> Allocation {
+    allocate(cpu: cpu, use: .ordinary, order: order)
+  }
+
   public mutating func allocateContiguous(cpu: Int, order: UInt8) -> Allocation {
-    guard cpu >= 0, cpu < cpuCount, order <= 6 else { return Allocation(ok: false, address: 0) }
-    lastAllocationArenaProbes = 0
-    let local = allocateFromClass(cpu: cpu, use: .contiguousReserve, order: order)
-    if local.ok { return local }
-    for remote in 0..<cpuCount where remote != cpu {
-      let result = allocateFromClass(cpu: remote, use: .contiguousReserve, order: order)
-      if result.ok { return result }
-    }
-    return Allocation(ok: false, address: 0)
+    allocate(cpu: cpu, use: .contiguousReserve, order: order)
   }
 
   public mutating func free(address: UInt64, order: UInt8) -> Bool {

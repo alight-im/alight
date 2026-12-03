@@ -40,7 +40,8 @@ private func drainBenchmarkNanoseconds() -> UInt64 {
   for iteration in 0..<iterations {
     let written = producer.recordBytes(
       currentCpu: 0,
-      TraceRecord(monotonicNanos: UInt64(iteration + 1), kind: .syscall, subject: 1, value: 2),
+      KernelEvent.systemCall(thread: 1, number: 2, phase: .entry, status: 0)
+        .record(monotonicNanos: UInt64(iteration + 1))!,
       consumed: releasedTail,
       writeByte: { slot, index, byte in
         slots[Int(slot) * Int(KernelTraceWireLayout.recordBytes) + Int(index)] = byte

@@ -207,7 +207,8 @@ private func withArenaBuffer(
       assignmentStorage.withUnsafeMutableBufferPointer { assignments in
         headStorage.withUnsafeMutableBufferPointer { heads in
           guard var buddy = PerCPUBuddySet(
-            arenas: arenas, assignments: assignments, listHeads: heads, cpuCount: 1)
+            arenas: arenas, assignments: assignments, listHeads: heads,
+          cpuAvailability: buddyAvailability(1), cpuCount: 1)
           else {
             Issue.record("buddy setup")
             return
