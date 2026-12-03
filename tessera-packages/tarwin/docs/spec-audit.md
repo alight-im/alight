@@ -268,6 +268,24 @@ passed; AH-048, read, tests not run), and the entries the changes of
 GP-052, LT-030) were checked for the sources they cite, which exist;
 the "Still open" sentence of section 19.2 was brought up to date with
 GP-052.
+At 4705 section 19, last re-read at 2449, was re-read clause by clause,
+caller by caller (no source constructs the configuration write filter
+or produces the table of writable registers it admits writes from, and
+enumeration records the place of no ATS, PRI or PASID capability; on
+aarch64 the `device` cache policy is Device-nGnRnE and Device-nGnRE is
+what `uncached` selects; no call makes a peer-to-peer mapping or binds
+a PASID, and their mechanisms have no caller; no kernel source makes
+the shared memory of a device ring; nothing in the kernel finds a
+hot-plug event; the restart coordinator has no caller, and what runs at
+a driver's death is the device space's revocation, which keeps and
+resubmits nothing; the enumeration defect of FZ-019 is still present;
+`DeviceSpaceTests`, `MmioRangeTests`, `DmaTests` and `InterruptTests`
+run here, 37 passed), open question 29 was added, the changes of 4635
+and 4639 were folded into sections 21 and 30 (NET-053; PN-053, the
+recovery program; read, tests not run), the entries the changes of 4600
+and 4613 wrote in sections 24, and 5 with 6 (VM-048, BO-071) were
+checked for the sources they cite, which exist, and the change of 4665
+changes a test of `libtessera` only.
 Line numbers
 are those of the sequence at which an entry was written. Method: every section of the specification
 was read, then each clause was searched for, ignoring letter case, in the
@@ -4394,6 +4412,123 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   binding's GPIO ranges and interrupt-controller part are not
   implemented.
 
+- Re-read at 4705, clause by clause, caller by caller. What the entries
+  above record still holds where this entry does not say otherwise:
+  `enumerateMachine`, `KernelDeviceSpace`, every `DeviceCallMachine`,
+  `DevicePowerHardware`, `DeviceResetHardware`, `MsiConfigPlatform`,
+  `MsiXTablePlatform`, `AmdViRegisters`, `RiscvIommuRegisters` and
+  `DriverRestartPlatform` have no constructor, caller or conformer
+  outside tests (searched in every package and `tessera/build`); a
+  `HardwareRegistry` is made outside tests only by the conformance
+  guest's device cases and the `BlockQTest` harness; the only reader of
+  the registry outside `tarwin-device` is the device power plane of
+  `tarwin-power` (`Sources/TarwinPowerDevices/DevicePowerPlane.swift:72`,
+  section 26). `kernel/Tests/TarwinDeviceKernelTests` (`DeviceSpaceTests`,
+  `MmioRangeTests`, `DmaTests`, `InterruptTests`) run here, 37 passed.
+  What is new in this reading:
+  - **Gap, §19.2 ("PCIe configuration access, filtered: writes that move
+    BARs, change bus numbers, alter ACS or disable the IOMMU's control
+    are refused"):** the filter is `PciConfigWriteFilter`
+    (`tarwin-device/Sources/TarwinDevice/PciConfigWriteFilter.swift:276`).
+    It refuses every write that is not to a register of a table of
+    writable registers given at construction (`policy`, `:316`), and
+    marks the BAR and bus-number bytes and the first eight bytes of each
+    ACS, ATS, PRI and PASID capability as never writable. No source
+    outside the tests constructs one (the only construction is the test
+    extension `tests/TarwinDeviceTests/HostStorage.swift:63`), none
+    makes a `PciWritableConfigRegister`, so no source classifies a
+    register as writable, and `scanSecurityCapabilities` (`:233`) has no
+    caller. Enumeration itself (`probePciFunction`,
+    `Sources/TarwinFirmware/PciEvidence.swift:126`) finds the ACS
+    capability only: `PciFunctionEvidence` (`:63`) carries the place of
+    no ATS, PRI or PASID capability, which the filter needs for "disable
+    the IOMMU's control". As built, a composition that wrapped a
+    function's configuration space in the filter with an empty table
+    would refuse a driver every configuration write, the command
+    register's among them; DV-037 calls it the "trusted-enumeration
+    write filter" and no decision records who classifies registers.
+  - **Gap, §19.3 ("Device-nGnRE on aarch64"):** the aarch64 encoding of
+    the `device` cache policy is MAIR index 1, attribute byte `0x00`,
+    Device-nGnRnE, and index 3, byte `0x04`, Device-nGnRE, is what the
+    `uncached` policy selects
+    (`tarwin-arch-aarch64/Sources/TarwinArchAarch64/StageOne.swift:3` to
+    `:8`, `armCacheAttrIndex` `:20`, `:23`, `:25`; decision MM-050). No
+    source outside the tests implements `DeviceCallMachine.mapRegisters`,
+    so nothing yet turns `DeviceCache.register` into a policy; the one
+    device page mapped into a user table on a target, the conformance
+    guest's doorbell, is mapped with `.device`
+    (`conformance/guest/Sources/GuestCases/GpuDoorbell.swift:296`), that
+    is as Device-nGnRnE. A register mapping made with the policy named
+    for devices therefore has an attribute other than the one the clause
+    names, and an `uncached` Memory object of ordinary RAM (§13.3) is
+    mapped as device memory on aarch64, where x64 and rv64 map it as
+    uncached RAM (`tarwin-arch-x64/.../StageOne.swift:15`,
+    `tarwin-arch-rv64/.../StageOne.swift:9`). The x64 (UC) and rv64
+    (PBMT IO) encodings agree with the clause.
+  - §19.3 ("never executable and never shared with another process"):
+    `SlotMmioMapQuery.map` answers only the process of the slot's lease
+    (`Sources/TarwinDevice/MmioCalls.swift:259`) and refuses
+    write-combining for an aperture not marked as a frame buffer
+    (`:270`); enumeration marks a prefetchable BAR of a display-class
+    function so (`Sources/TarwinFirmware/MachineInventory.swift:603`)
+    and no firmware device. That the mapping is not executable is left
+    to the `mapRegisters` of a composition (first sub-item above).
+  - **Gap, §19.4 rule 4 ("only when both slots' drivers agree through
+    DeviceKit") and rule 5 ("PASIDs bound to process page tables"):**
+    the mechanisms are `IoDomain.createPeer`
+    (`Sources/TarwinDevice/Domain.swift:144`, over a `PeerDmaConsent`),
+    `SvaDomain` (`Sva.swift:78`) and `tarwin-mm`'s
+    `SharedVirtualAddressingTable`
+    (`tarwin-mm/Sources/TarwinMM/SharedVirtualMemory.swift:72`). Outside
+    tests `createPeer` and `SvaDomain` have no caller, and the table is
+    made only by the conformance guest's memory cases
+    (`conformance/guest/Sources/GuestCases/Memory.swift:1013`).
+    `DmaCreateCall` is the only DMA provider, `KernelDeviceContext` has
+    no context for either rule, and the ABI of `tarwin-syscall` names no
+    call for a peer mapping or a PASID. The specification names none
+    either: open question 29.
+  - **Gap, §19.5 ("fixed-size descriptor rings in shared Memory")**: the
+    kernel's initialization of a device ring is `IoRingMapping`
+    (`Sources/TarwinDevice/IoRing.swift:7`), constructed only by the
+    `BlockQTest` harness
+    (`drivers/virtio/Tools/BlockQTest/Sources/BlockQTest/BlockChannel.swift:18`,
+    `Network.swift:209`). No kernel source makes the Memory object of a
+    ring, its `Event`s, or gives either to a driver; the consumers
+    (`tarwin-block/Sources/TarwinBlock/Queue.swift:359`,
+    `tarwin-net/Sources/TarwinNet/InterfaceTx.swift:420`,
+    `NetRxDriver.swift:60`) take a `RingEndpoint` their caller made.
+    How a driver registers a queue is the gap of section 20.1.
+  - **Gap, §19.1 ("its changes (hot-plug, removal, surprise
+    removal)")**: the registry records a change when its owner stages a
+    new inventory (`HardwareRegistry.stage`, `commit`,
+    `KernelDeviceSpace.reconcile`,
+    `kernel/Sources/TarwinDeviceKernel/KernelDeviceSpace.swift:436`),
+    and `reconcile` has no caller outside tests. No source of
+    `tarwin-device` reads a PCIe slot's presence or link state, takes a
+    hot-plug interrupt or receives an ACPI notification (searched for
+    "hotplug", "presence" and "surprise" in its sources: comments and
+    the `Unplug` reason only); the ACPI notifications are followed in
+    user space by `drivers/platform` and applied to no registry (the
+    entry above). So nothing decides that a removal was a surprise.
+  - §19.1, the defect of FZ-019: read again, still present
+    (`Sources/TarwinFirmware/PciEvidence.swift:236` to `:243`: the walk
+    admits an offset of `0xffc` and reads and writes `offset + 4`).
+  - **Gap, §19.6 rules 2 to 4:** two mechanisms exist and are not
+    joined. What runs when a driver dies or its slot is closed is the
+    device space's revocation (`lastHandleClosed`,
+    `KernelDeviceSpace.swift:1306`, then `settle`): rule 1's order
+    through `GroupTeardown`. `DeviceRestartCoordinator`
+    (`Sources/TarwinDevice/DriverRestart.swift:134`), which holds the
+    kept requests, the replacement's epoch, the resume steps and the
+    budgets of rule 6, is used by no source outside its tests, and the
+    device space does not name it. So no source keeps a block or
+    network queue across a driver's death, resubmits on the
+    replacement, or reports the gap to a stream with `OVERRUN`; the
+    per-driver replay (`drivers/virtio/Sources/VirtioBlockService/Restart.swift:11`,
+    `tarwin-block/Sources/TarwinBlock/PortBlockQueue.swift:131`) is
+    called by the `BlockQTest` harness only. "DeviceKit's watchdog
+    declares it hung" has no source: no DeviceKit manager exists.
+
 ### §20 Storage — Partial
 
 - §20.1: operations `tarwin-block/Sources/TarwinBlockWire/Records.swift:7`.
@@ -4978,6 +5113,19 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   `transmit-header-differs-from-layout`) with a replayable seed and
   held as a known issue by
   `conformance/fuzz/tests/VirtioFuzzTests/VirtioFuzzTests.swift:40`.
+
+- Folded at 4705 (NET-053, the change of 4635; read, tests not run),
+  §21.1 (ARP and neighbor discovery) with §8.2: `NeighborRuntime`
+  (`tarwin-net/Sources/TarwinNet/NdRuntime.swift:21`) drives one
+  interface's `NeighborCache` and `RouterDiscoveryTable` as a value over
+  its owner's storage, each frame written into the owner's buffer and
+  handed to `emit` before the call returns; `NdRuntime.swift` joins the
+  files `tarwin-net/check-kernel-profile.sh:14` compiles without
+  allocation, now 42 of the module's 76. The class `NdRuntime`
+  (`LegacyArrayForms.swift:2114`) is the allocating form over it.
+  **Gap that stands:** no source outside the package's tests constructs
+  either, and the module as a whole is still outside the kernel profile
+  (the entry at 4581 above).
 
 ### §22 GPU and accelerator support — Partial
 
@@ -7269,6 +7417,26 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     told from a cold boot by the driver; PN-051 states it as a property
     of that machine's reset domain.
 
+- Folded at 4705 (PN-053, the change of 4639; read, tests not run),
+  §30.3 ("can repair or reinstall both slots, erase the device after
+  confirming the user's credential, and export diagnostics"):
+  `RecoveryProgram`
+  (`tarwin-panic/recovery/Sources/TarwinPanicRecovery/Program.swift:62`)
+  is what a recovery kernel runs. It serves a host over a `RecoveryLink`
+  (`Link.swift:30`, an ordered byte stream) with six requests and no
+  others (`status`, `recover`, `erase`, `continueErase`, `export`,
+  `restart`), in frames with a CRC-32C; the host supplies train bytes,
+  which go through `restoreSlot`'s authentication unchanged, and
+  receives the artifacts, and `restart` is refused while an erase step
+  is pending (`serve`, `:168`). The specification does not say how the
+  recovery boot set is asked; the protocol is PN-053's choice, recorded
+  in `tarwin-panic/decisions.md` and not in `docs/decisions.md` (§1.4
+  rule 1). **Gaps that stand:** `RecoveryMachine` (`Program.swift:14`)
+  and `RecoveryLink` have no conformer outside the tests and the
+  benchmark (`Sources/tarwin-recovery-bench/Link.swift:15`, `:118`), no
+  USB function or serial driver carries the link, no host tool speaks
+  it, and no recovery boot set is built that runs the program.
+
 ### §31 LibTessera on Tarwin — Partial
 
 - Kernel side present for objects, ports, memory, threads, time, events,
@@ -8638,5 +8806,25 @@ is the later reading.
    4400). Not changed in the specification: the area's place and a
    Service's creation are an interface to design with LibTessera.md,
    and the 0.6 µs budget of rule 4 depends on the answer.
+
+29. Calls for peer-to-peer DMA and for binding a PASID. §19.4 rule 4
+   has peer-to-peer DMA map "one device's memory aperture into
+   another's domain, only when both slots' drivers agree through
+   DeviceKit", and rule 5 with §13.12 has the kernel bind "the
+   process's page tables to the device's PASID". The only DMA call of
+   §19.4 is `DmaBuffer.create(domain, memory, range, direction)`, whose
+   source is a Memory object; no call takes a second slot or an
+   `MmioRange` as the source of a mapping, none binds or unbinds a
+   PASID for a process, and DeviceKit.md does not say how two drivers
+   agree (its only statement is the row for ATS, PRI and PASID in its
+   section 10.1: "Enabled when the device's family needs shared virtual
+   addressing (Tarwin.md section 13.12)").
+   The mechanisms exist without a call (`IoDomain.createPeer`,
+   `SvaDomain`, `SharedVirtualAddressingTable`; section 19, the re-read
+   of 4705). Open: the calls' names and arguments, which handle proves
+   the other driver's agreement, and which handle names the process
+   whose tables a PASID is bound to. Not changed in the specification:
+   the agreement is an interface to design with DeviceKit.md and
+   Ember.md section 8.1.
 
 End of the audit.
