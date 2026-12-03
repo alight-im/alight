@@ -231,7 +231,7 @@ struct LinkFixtureImage {
       file += desc + [UInt8](repeating: 0, count: (4 - desc.count % 4) % 4)
     }
     note(1, [UInt8](repeating: 0, count: 32))
-    for type: UInt64 in 2...5 { note(type, [0]) }
+    for type: UInt64 in 2...5 { note(type, type == 4 ? [UInt8](repeating: 0, count: 9) : [0]) }
     note(7, [1, 1])
     program(4, 4, 4, Self.notesAt, file.count - Self.notesAt)
 
@@ -752,6 +752,17 @@ final class LinkageValidationTests: XCTestCase {
       gpuSection: LinkFixtureImage.gpuSection(entryCount: 0, revision: 1))
     if case .some(.some) = validate(image) {
       XCTFail("a nonzero .tirgpu encoding revision validated")
+    }
+  }
+
+  func testGPUVersionMustMatchTheTrainNote() {
+    let image = LinkFixtureImage(
+      records: LinkRecords(),
+      gpuSection: LinkFixtureImage.gpuSection(entryCount: 0)) { file in
+        file[LinkFixtureImage.gpuAt + 4] = 1
+      }
+    if case .some(.some) = validate(image) {
+      XCTFail("a .tirgpu version different from the train note validated")
     }
   }
 

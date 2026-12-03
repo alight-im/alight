@@ -166,7 +166,7 @@ private func linkMetadataSection(
       sectionNameEquals(file, start..<(start + length), name)
     else { continue }
     guard found == nil, placement32(file, at + 4) == 1,
-      placement64(file, at + 8) == 0, placement64(file, at + 16) == 0,
+      placement64(file, at + 8) == 0,
       let data = sectionFileExtent(file, at: at + 24),
       !data.isEmpty, data.lowerBound >= 64,
       !data.overlaps(table), !data.overlaps(names), !data.overlaps(programs)
@@ -211,6 +211,10 @@ func linkGPUEntryCountValid(
   case .found(let gpu):
     let start = gpu.file.lowerBound
     guard gpu.file.count >= 16, placement32(file, start) == 0x5550_4754,
+      let train = image.notes.train, train.count == 9,
+      file[start + 4] == file[train.lowerBound + 3],
+      file[start + 5] == file[train.lowerBound + 4],
+      file[start + 6] == file[train.lowerBound + 5],
       file[start + 7] == 0, placement32(file, start + 8) == count
     else { return false }
     if count == 0 {
