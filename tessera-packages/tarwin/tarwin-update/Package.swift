@@ -11,6 +11,7 @@ let package = Package(
     .library(name: "TarwinUpdateDevices", targets: ["TarwinUpdateDevices"]),
     .library(name: "TarwinUpdateDrivers", targets: ["TarwinUpdateDrivers"]),
     .library(name: "TarwinUpdateProcesses", targets: ["TarwinUpdateProcesses"]),
+    .library(name: "TarwinUpdateLive", targets: ["TarwinUpdateLive"]),
   ],
   dependencies: [
     .package(path: "../kcore"), .package(path: "../tarwin-boot"), .package(path: "../trfs"),
@@ -75,6 +76,13 @@ let package = Package(
     .target(
       name: "TarwinUpdateProcesses",
       dependencies: ["TarwinUpdate", .product(name: "TarwinTaskCore", package: "tarwin-task")]),
+    // §29.2: the mounted system snapshots of a running system over TRFS.
+    .target(
+      name: "TarwinUpdateLive",
+      dependencies: [
+        "TarwinUpdate", .product(name: "TarwinBoot", package: "tarwin-boot"),
+        .product(name: "TRFS", package: "trfs"),
+      ]),
     // Hosted: soft reboot on the hosted machine, and its arrival.
     .target(
       name: "TarwinUpdateHosted",
@@ -95,7 +103,8 @@ let package = Package(
       name: "tarwin-update-bench",
       dependencies: [
         "TarwinUpdate", "TarwinUpdateAuthority", "TarwinTrainSigning", "TarwinUpdateHosted",
-        "TarwinUpdateDevices", "TarwinUpdateDrivers", "TarwinUpdateProcesses",
+        "TarwinUpdateDevices", "TarwinUpdateDrivers", "TarwinUpdateProcesses", "TarwinUpdateLive",
+        .product(name: "TRFS", package: "trfs"),
         .product(name: "TarwinTaskCore", package: "tarwin-task"),
         .product(name: "TarwinDevice", package: "tarwin-device"),
         .product(name: "TarwinDeviceKit", package: "tarwin-device"),
@@ -125,7 +134,8 @@ let package = Package(
       dependencies: [
         "TarwinUpdate", "TarwinUpdateAuthority", "TarwinTrainSigning", "TarwinCallTableSource",
         "TarwinUpdateHosted", "TarwinUpdateDevices", "TarwinUpdateDrivers",
-        "TarwinUpdateProcesses", .product(name: "TarwinTaskCore", package: "tarwin-task"),
+        "TarwinUpdateProcesses", "TarwinUpdateLive",
+        .product(name: "TarwinTaskCore", package: "tarwin-task"),
         .product(name: "TarwinDevice", package: "tarwin-device"),
         .product(name: "TarwinDeviceKit", package: "tarwin-device"),
         .product(name: "TarwinPower", package: "tarwin-power"),

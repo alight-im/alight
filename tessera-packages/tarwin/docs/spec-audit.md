@@ -665,6 +665,18 @@ DV-109) wrote in section 19 was not read against its sources. None of
 the tests of these three changes was run here. `decisions.md` has
 1,947 distinct identifiers: the 1,944 of 7266 and AH-059, DV-108 and
 DV-109.
+At 7358 no change to `tessera-packages/tarwin`,
+`tessera/build/tarwin-kernel` or `tessera/roadmap` had landed since
+7347 (the eleven changes of 7348 to 7358 are in other packages). The
+entry the change of 7301 (DV-108, DV-109) wrote in section 19 was read
+against its sources and stands; its tests were run here
+(`DeviceKitMatchingTests` and `FirmwareBoardTreeTests` of
+`tarwin-device`, 14 tests passed, the three board trees dumped from the
+QEMU installed here, none skipped). DeviceKit.md Appendix A.2 gained
+the rule DV-109 had to choose (DK-D14, see Corrections). Section 24,
+last re-read at 3028, was re-read clause by clause, caller by caller:
+three statements of its entry were out of date and are corrected
+there; no status changes. Not run: every test of `tvmm`.
 Line numbers
 are those of the sequence at which an entry was written. Method: every section of the specification
 was read, then each clause was searched for, ignoring letter case, in the
@@ -3780,6 +3792,21 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
 
 ### §12 Scheduling — Mechanism
 
+- TS-136, TS-137, §12.7, §12.8, §17.2 (composition): `tarwin-sched/sched-kernel`
+  (`TarwinSchedKernel`) is the SMP composition as a product a kernel can
+  link: `KernelScheduler` (`Sources/TarwinSchedKernel/KernelScheduler.swift`,
+  `Threads.swift`) over `KernelSchedulerPlatform` (`Platform.swift`). It
+  runs hosted with host threads as processors
+  (`sched-kernel/tests/TarwinSchedKernelTests`), and
+  `sched-kernel/check-embedded.sh` instantiates every operation for the
+  three targets under the kernel profile. What stands: no linked kernel
+  composes it (`tessera/build/tarwin-kernel` still runs one processor on
+  its own queue), and the SMP scheduling probes under `tarwin-sched/tests`
+  still carry their own copy of the composition in
+  `SMPSchedulingProbe/Scenario.swift` instead of running this module, so
+  the module itself has not run on a target. `sleep(until:)` is the first
+  caller of `timerTolerance(forSchedulingClass:)` (open question 19; the
+  system-call waits that take no slack do not call it yet).
 - §12.2: fairness and starvation bound
   `tarwin-sched/Sources/TarwinSched/BootstrapCPU.swift:124`.
 - §12.3: 90% admission `Reservation.swift:8`. §12.4: `WorkInterval.swift:4`.
@@ -7495,6 +7522,21 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     conformer outside tests, legacy VT-d has no `DmaTranslation`
     adapter, page requests are not serviced, AMD-Vi interrupt
     remapping, x64 I/O ports, peer DMA and PASID calls.
+  - Read against its sources at 7358; it stands. `memoryMapped`
+    (`FirmwareMmio.swift:362`) asks one or two address and size cells
+    of the parent and `ranges` of every bus from there to the root, and
+    `physicalEntries` (`:425`) returns no range for any other `reg`,
+    rejecting only one that is not whole entries (`:434`);
+    `MachineInventory.swift:187` marks `isProcessor` nodes
+    kernel-owned. `MatchForm.matches` (`Matching.swift:22`) tries the
+    whole value, then each element of an array, one level deep;
+    `present` returns before either. Run here: `DeviceKitMatchingTests`
+    (6 tests) and `FirmwareBoardTreeTests` (8 tests, the aarch64 `virt`
+    trees with GICv2 and GICv3 and the riscv64 `virt` tree dumped from
+    the installed QEMU), all passed. Not run: `drivers/platform`'s two
+    parity tests. DeviceKit.md Appendix A.2 now states the list rule
+    itself (DK-D14, see Corrections), so DV-109 records an
+    implementation of the text, no longer a choice where it is silent.
 
 - Folded at 7266 (PD-084, the change of 7118; read, tests not run),
   DeviceKit.md 14.3 (`RealTimeClock`: "Wall-clock persistence for the
@@ -9496,6 +9538,74 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   and the emitters still have no caller outside their tests and this
   harness; no monitor starts or accepts a migration. The two `tvmm-nat`
   findings of the entry above are still listed (`README.md:79`, `:80`).
+
+- Re-read at 7358, clause by clause, caller by caller (last at 3028;
+  the newest decision of `tvmm` is still VM-053). The names of the
+  entry above were searched again in the sources, not the tests, of
+  `tessera-packages/tarwin` and `tessera/build`. Three statements
+  above are out of date; the rest stands.
+  - **§24.4 "Snapshots" and "restore"**: the sentence of the 3028
+    re-read, "`TvmmSnapshotStore` and `LinuxSnapshotDirectory` are
+    constructed by nothing outside their files and tests", no longer
+    holds, as the VM-046 lines above it say. `tvmm run --snapshots
+    <dir>` builds a `LinuxSnapshotDirectory` and a `HostMachineControl`
+    (`TVMMLinux/Run.swift:39` to `:48`, `SnapshotService` `:84`), each
+    `SIGUSR2` sent to the process takes a snapshot of the running
+    machine, incremental where the host file system clones a file and
+    full where it does not (`:118` to `:139`), and `--restore <id>`
+    starts from one (`HostMachineRestore`;
+    `TVMMLinux/HostMachine.swift:410` constructs the store to restore,
+    `:565` to capture, `:520` a `Checkpoint`). What stands: `run` is
+    the only command (`TVMMHost/RunSpec.swift:13` to `:17`), the
+    request is a signal and not a control channel, the volume is a
+    host directory and not TRFS, and only the KVM-hosted x64 machine
+    with console, block, balloon, entropy and network devices can be
+    snapshotted.
+  - **§24.3 Display**: `MetalPresentation.swift` is no longer named by
+    a check tool; `Package.swift` has no `metal-present-check` target
+    and only `tests/TVMMTests/MetalPresentationTests.swift` constructs
+    a `MetalPresentation`. The row still has no caller.
+  - **§24.2 Firmware**: the refusal of a run without `--kernel` is now
+    at `Run.swift:12` to `:15` and reads "the KVM backend boots a
+    kernel image directly: --kernel is required"; the comment beside
+    it still says firmware boot "needs the UEFI firmware build". No
+    UEFI firmware, Secure Boot or virtual TPM reaches a guest:
+    `VirtualTPM` is named only by `VirtualTPM.swift` and
+    `VirtualTPMFIFO.swift`, and `VirtualTPMFIFO` by its own file.
+  - §24.2 "Tessera guests boot directly with the Tarwin boot
+    protocol": the executable reaches it, `tvmm run --kernel <tarwin
+    kernel> --boot-set <set>` (`RunSpec.swift:84` to `:86`,
+    `Run.swift:50` to `:62`, `TarwinGuest.run`). The boot set is
+    copied into guest memory whole (`TVMMTarwin/TarwinKernel.swift:112`
+    to `:150`); no source of `TVMMLinux/TarwinGuest.swift` or
+    `TarwinKernel.swift` verifies a signature or measures anything, so
+    open question 23 stands.
+  - §24.2 Bus ("One PCIe host bridge with MSI and MSI-X; all devices
+    are virtio 1.3 over PCI"), read for the first time by clause: a
+    function carries a 64-bit single-message MSI capability and MSI-X
+    (`TVMM/PCIFunction.swift:132`, `MSIX.swift`), the machine has "no
+    legacy platform devices, no interrupt lines"
+    (`HostMachine.swift:14` to `:18`), and a driver that does not
+    accept `VERSION_1` is refused (`PCICommon.swift:44`, `:45`), so no
+    legacy virtio device exists. Present for the KVM-hosted machine.
+  - The machine of `HostMachine.run` (`HostMachine.swift:219`) is as
+    listed, with the balloon in slot 29 (`:210` to `:212`), at most 27
+    disks (`:231`), and x64 only (`:255`, `:266`). The constructors
+    outside a model's own file are still `HostMachine.swift` and
+    `Hosts.swift` for `VirtioConsole`, `VirtioBlock`, `VirtioBalloon`,
+    `VirtioRNG` and `VirtioNet` (with `NatLink.swift`); `VirtioVsock`,
+    `VirtioInput`, `VirtioSound`, `VirtioFS`, `VirtioIOMMU`,
+    `VirtioGPU`, `VirtioPmem` and `VirtioRTC` have none. So four of the
+    eleven rows of §24.3's table name a device in a machine that runs
+    (virtio-blk, virtio-net, virtio-balloon, and virtio-console and
+    virtio-rng of the row they share with virtio-vsock), all on
+    another kernel's hypervisor. `ArmMachineFirmware`, `MachineHotplugQueue`,
+    `AgentChannel`, `AndroidBridge`, `GuestWindows` and
+    `VmxMonitorGate` are still constructed by no source outside their
+    files and the tests; no source of `tvmm` names a job, `tvgpu` or
+    Venus. `ANDROID.md:9` still lists what §24.5 lacks.
+  - Not run here: every test of `tvmm` (they need Linux guest images
+    or a composed kernel). The section stays Partial.
 
 ### §25 Security — Partial
 
@@ -12339,6 +12449,23 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   (`tarwin-probe/Sources/TarwinProbe/Native.swift:63`), and no
   `CallProvider` that decodes the calls' words, as section 28.3
   records. Not run here.)
+- After 7400 (section 21.2, "Operations are submitted through port
+  rings"; LT-036): `SubmissionRing` gains `endpointConnect`,
+  `endpointSendTo` and `endpointReceiveFrom`
+  (`libtessera/Sources/LibTesseraNative/Submissions.swift`), so each of
+  the eight operations `EndpointRingCalls` carries (NET-060) has a typed
+  ring method. `NetworkKernelTests.swift` writes them to a ring and has
+  the kernel's reader (`PortSubmissions`), interpreter
+  (`CorePortRingWork`) and carrier (`EndpointRingCalls`) run them on the
+  loopback worker: a stream accepted, connected, sent and received; a
+  datagram with its destination and source; a batch each way; a refusal
+  arriving as the operation's completion with the code the system call
+  returns; no gate entry and no post to a port handle for any of them.
+  This supersedes, for endpoints, the sentence of the 2713 entry below
+  that ring operations have no backend to run against. **Gap that
+  remains:** the test is the composition (it holds the port's queue and
+  calls the drain); no kernel links `EndpointRingCalls` into a port's
+  ring turn. Host evidence only.
 - At 2713 (landed at 2722): `Tests/LibTesseraNativeTests/PortKernelTests.swift` runs
   LibTessera's port methods (`Port.create` plain and with a ring
   descriptor, `Port.post`, `Port.wait`, `Port.cancel`, `Port.enter`, the
@@ -12373,7 +12500,8 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   `bufferEntryBytes` and `decodeBufferVector` in
   `tarwin-net/Sources/TarwinNet/EndpointCalls.swift`, and
   `NetworkKernelTests` runs its transfers with no issue recorded. The
-  known-issue wrapper in that test file is the library's to remove.)
+  known-issue wrapper in that test file is the library's to remove.
+  Removed after 7400: the transfers there are plain expectations.)
 - The entry the change of 3077 wrote above (plain ports in the target
   probe, user memory through `TarwinUserCopy`) was read against
   `libtessera/Tests/TargetProbe/Kernel.swift` at 3525 (`PortCalls`,
@@ -13561,6 +13689,7 @@ is the later reading.
 | 5516 | §6.6 | The paragraph on the boot information block agrees with Appendix A.1: "the UEFI system table (through which the kernel reaches the runtime services)" for "the UEFI runtime services table" (offset 48 is the system table's address), all five security bits of offset 176 where it listed three, and the physical base, the command options and the panic record address of offsets 192, 200 and 208, which it did not name |
 | 5653 | §7.1 rule 4, Appendix B | The rule names `.tirload` with the sections of TVISA.md §18.2 (TW-047). §18.2 does not list it and §7.3 puts the loader records in it, so an image could follow one or the other; `tarwin-loader` and `tarboot` accept it by name (LD-046) |
 | 6045 | §22.3, Appendix B | A doorbell mapping is also never executable, and the kernel refuses the grant where it cannot make the client's mapping refuse loads and fetches, by the client's own translation or by a device model beneath the kernel that receives every access to the page (TW-048). §22.3 required a write-only mapping and was silent about a processor with no store-only user page; Ember.md §29.4 already had such platforms refuse the grant, and `tarwin-gpu` decides it so (`DoorbellEnforcement`, GP-044) |
+| 7358 | DeviceKit.md Appendix A.2, Appendix B | A form other than `present` matches an array-valued property when the whole value or any one of the array's own elements satisfies it; specificity counts the dictionary's keys (DK-D14). A.2 defined the forms over one value while section 5.2 allows arrays and `dt.compatible` and `acpi.cid` are lists; `tarwin-device` had chosen this reading (DV-109, `MatchForm.matches`) after comparing the whole property made a dictionary naming one `compatible` string match no node that carries two |
 
 ## Open questions about the specification
 
