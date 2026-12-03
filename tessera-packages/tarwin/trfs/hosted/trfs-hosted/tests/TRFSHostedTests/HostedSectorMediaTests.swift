@@ -70,6 +70,29 @@ private final class HotplugRingMemory {
   }
 }
 
+/// Issue one statistics request through an in-process composition and wait
+/// for its reply. Returning the reply rather than asserting inside the helper
+/// lets each test decide which incarnation and epoch it expects.
+private func statisticsReply(
+  service: HostedRemovableInProcess, ordinal: UInt64, id: UInt64
+) -> FsReply? {
+  let request = FsRecord(
+    op: .statFileSystem, id: id, node: 1, other: 0, offset: 0,
+    input: 0, output: 2, inputBytes: 0, outputBytes: 64)
+  guard case .transferred? = service.pushClient(ordinal: ordinal, record: request.record())
+  else { return nil }
+  for _ in 0..<1000 {
+    var wire = RingRecord()
+    if case .transferred? = service.popClient(ordinal: ordinal, into: &wire),
+      let answer = FsReply(record: wire)
+    {
+      return answer
+    }
+    usleep(1000)
+  }
+  return nil
+}
+
 final class HostedSectorMediaTests: XCTestCase {
   var dir = ""
   override func setUp() { dir = tempDir() }
@@ -758,4 +781,49 @@ final class HostedSectorMediaTests: XCTestCase {
     XCTAssertTrue(workers.isEmpty)
     XCTAssertEqual(stoppedEnds, [.compositionStop, .compositionStop])
   }
+
+  func testInProcessCompositionServesFreshWorkersAcrossMediumChange() throws {
+    let device = try twoPartitionDevice(dir + "/in-process.img")
+    let shares = WorkerShares()
+    let service = try XCTUnwrap(HostedRemovableInProcess(
+      loadShare: shares.load, storeShare: shares.store))
+
+    let attached = try XCTUnwrap(service.attach(device: device))
+    XCTAssertEqual(attached.launch?.started, 2)
+    let firstLaunch = try XCTUnwrap(service.activeLaunches.first)
+    let secondLaunch = try XCTUnwrap(service.activeLaunches.last)
+    XCTAssertEqual(service.serverState(ordinal: firstLaunch.ordinal), .running)
+
+    let firstReply = try XCTUnwrap(statisticsReply(
+      service: service, ordinal: firstLaunch.ordinal, id: 1))
+    XCTAssertEqual(firstReply.epoch, firstLaunch.epoch)
+    XCTAssertEqual(firstReply.status, .ok)
+    XCTAssertEqual(firstReply.produced, 64)
+    XCTAssertNotNil(FsVolumeStatistics(bytes: shares.output()))
+
+    let changed = try XCTUnwrap(service.change(device: device))
+    XCTAssertEqual(changed.stopped.map(\.ordinal), [secondLaunch.ordinal, firstLaunch.ordinal])
+    XCTAssertEqual(changed.launch?.started, 2)
+    XCTAssertNil(service.launch(ordinal: firstLaunch.ordinal))
+    XCTAssertNil(service.pushClient(ordinal: firstLaunch.ordinal, record: RingRecord()))
+    XCTAssertEqual(service.serverState(ordinal: firstLaunch.ordinal), .inactive)
+
+    let relaunched = try XCTUnwrap(service.activeLaunches.first)
+    XCTAssertNotEqual(relaunched.ordinal, firstLaunch.ordinal)
+    XCTAssertNotEqual(relaunched.epoch, firstLaunch.epoch)
+
+    // Request identifiers restart at one because both the ring and server
+    // are fresh for this incarnation. Reusing either across the medium
+    // change would reject this otherwise valid request as a duplicate.
+    let secondReply = try XCTUnwrap(statisticsReply(
+      service: service, ordinal: relaunched.ordinal, id: 1))
+    XCTAssertEqual(secondReply.epoch, relaunched.epoch)
+    XCTAssertEqual(secondReply.status, .ok)
+
+    let stopped = try XCTUnwrap(service.detach())
+    XCTAssertEqual(stopped.count, 2)
+    XCTAssertTrue(service.activeLaunches.isEmpty)
+    XCTAssertNil(service.pushClient(ordinal: relaunched.ordinal, record: RingRecord()))
+  }
+
 }
