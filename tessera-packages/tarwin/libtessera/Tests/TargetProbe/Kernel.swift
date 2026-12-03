@@ -70,6 +70,7 @@ struct KernelState {
   let space: UnsafeMutablePointer<KernelObjectSpace>
   let channels: UnsafeMutablePointer<KernelChannelSpace>
   let ports: UnsafeMutablePointer<KernelPortSpace>
+  let tasks: UnsafeMutablePointer<KernelTaskSpace>
   /// Kernel copies of what a channel call takes from or gives to the
   /// process's memory.
   let bounceBytes: UnsafeMutableRawBufferPointer
@@ -86,7 +87,11 @@ struct KernelState {
 enum Layout {
   static let bytes = 32768
   static let stateBytes = 1024
-  static let cellCount = 8
+  static let cellCount = 12
+  /// The root job and the jobs the process makes beneath it. A job's node
+  /// and slot come back only after the read epoch has turned, so there is
+  /// room for every job the process ever makes.
+  static let jobCount = 4
   static let scratchWords = 16
   /// As many as the process holds at once, so a later event takes a slot
   /// only after the read epoch gave it back.
@@ -451,9 +456,14 @@ struct ServiceContext: LogCallContext, TimeCallClock, SystemInfoContext {
 /// adapter around them copies an argument block that did not fit in
 /// registers through the unprivileged accessors.
 typealias Router = CallProviderRouter
+typealias TaskContext = KernelTaskContext<ProbeMachine>
 typealias Composition = UserCopyProvider<
   Router<
     HandleCalls<ChannelContext>,
+    Router<
+      JobControlCalls<TaskContext>,
+    Router<
+      ProcessCurrentCalls<TaskContext>,
     Router<
       ChannelCreateCalls<ChannelContext>,
       Router<
@@ -491,6 +501,8 @@ typealias Composition = UserCopyProvider<
         >
       >
     >
+    >
+    >
   >, Unprivileged
 >
 
@@ -505,10 +517,18 @@ func composition() -> Composition {
     calls: context, channels: UnsafePointer(state.pointee.channels),
     transfers: ChannelWriteNoPageTransfers())
   let ports = PortContext(calls: context, ports: UnsafePointer(state.pointee.ports))
+  // The process has one thread, whose koid no job or process call here asks
+  // for.
+  let tasks = TaskContext(
+    tasks: state.pointee.tasks, process: state.pointee.process, thread: 0, machine: ProbeMachine())
   return UserCopyProvider(
     domain: Router(
       first: HandleCalls(context: channels),
       second: Router(
+        first: JobControlCalls(context: tasks),
+        second: Router(
+        first: ProcessCurrentCalls(context: tasks),
+        second: Router(
         first: ChannelCreateCalls(context: channels),
         second: Router(
           first: ChannelWriteCalls(
@@ -534,7 +554,7 @@ func composition() -> Composition {
                 first: LogCalls(context: ServiceContext()),
                 second: Router(
                   first: TimeCalls(clock: ServiceContext()),
-                  second: SystemInfoCalls(context: ServiceContext())))))))))))))),
+                  second: SystemInfoCalls(context: ServiceContext())))))))))))))))),
     primitive: unprivileged(), userRange: rangeBegin()..<rangeEnd())
 }
 
@@ -621,8 +641,8 @@ public func kernelStart() -> UInt64 {
   ports.initializeElement(at: 0, to: portSpace)
 
   // The job tree with its root, and the one process in it.
-  let nodes = carve(&cursor, JobNode.self, 1)
-  nodes.initializeElement(at: 0, to: JobNode())
+  let nodes = carve(&cursor, JobNode.self, Layout.jobCount)
+  nodes.initialize(repeating: JobNode())
   let members = carve(&cursor, JobMember.self, 1)
   members.initializeElement(at: 0, to: JobMember())
   let limits = JobLimits(
@@ -633,8 +653,9 @@ public func kernelStart() -> UInt64 {
   guard
     let taskSpace = KernelTaskSpace(
       space: UnsafePointer(space.baseAddress!), rootLimits: limits, jobNodes: nodes,
-      jobMembers: members, jobSlots: carve(&cursor, JobSlot.self, 1),
-      jobHeaders: carve(&cursor, ObjectHeader.self, 1), jobOfNode: carve(&cursor, Int.self, 1),
+      jobMembers: members, jobSlots: carve(&cursor, JobSlot.self, Layout.jobCount),
+      jobHeaders: carve(&cursor, ObjectHeader.self, Layout.jobCount),
+      jobOfNode: carve(&cursor, Int.self, Layout.jobCount),
       processSlots: carve(&cursor, ProcessSlot.self, 1),
       processHeaders: carve(&cursor, ObjectHeader.self, 1),
       processStates: carve(&cursor, ProcessCallState.self, 1),
@@ -661,7 +682,7 @@ public func kernelStart() -> UInt64 {
   Layout.state.initialize(
     to: KernelState(
       object: object.baseAddress!, space: space.baseAddress!, channels: channels.baseAddress!,
-      ports: ports.baseAddress!,
+      ports: ports.baseAddress!, tasks: tasks.baseAddress!,
       bounceBytes: UnsafeMutableRawBufferPointer(carve(&cursor, UInt8.self, Layout.channelBytes)),
       bounceNames: carve(&cursor, UInt64.self, Layout.messageHandles), process: process,
       scratch: carve(&cursor, UInt64.self, Layout.scratchWords),
@@ -675,6 +696,17 @@ public func kernelStart() -> UInt64 {
   guard case .installed(let name) = installed else {
     fail("LIBTESSERA-PROBE-FAILED first handle\n")
   }
+  // The process also starts with a handle to its job. The boot code hands
+  // over one name in a register; this one waits in the image header's
+  // verdict word, which the process reads before it reports anything.
+  let job = process.pointee.withTable(
+    space: UnsafePointer(space.baseAddress!), machine: ProbeMachine()
+  ) { table, _ in
+    table.install(tasks[0].rootJob, rights: TarwinRights.defaultCreated)
+  }
+  guard case .installed(let jobName) = job,
+    unprivileged().storeUserWord(jobName, to: imageBase() + 24)
+  else { fail("LIBTESSERA-PROBE-FAILED job handle\n") }
   return name
 }
 
@@ -707,27 +739,33 @@ func processTerminatedForOrigin() -> Never {
     }
     finish(text, 1)
   }
-  // Every handle the process held is closed. The node, another part of the
-  // kernel's object, lost its last handle once and was reported to its
-  // owner; the kernel still holds it, so it was not destroyed.
+  // Every handle the process held is closed but its own name from
+  // `Process.current`, which is borrowed and not the process's to close. The
+  // node, another part of the kernel's object, lost its last handle once and
+  // was reported to its owner; the kernel still holds it, so it was not
+  // destroyed.
   let handlesLeft = state.pointee.process.pointee.withTable(
     space: UnsafePointer(state.pointee.space), machine: ProbeMachine()
   ) { table, _ in table.count }
   guard state.pointee.lastClosed == 1, state.pointee.destroyed == 0,
-    state.pointee.object.pointee.handleReferenceCount == 0, handlesLeft == 0
+    state.pointee.object.pointee.handleReferenceCount == 0, handlesLeft == 1
   else { fail("LIBTESSERA-PROBE-FAILED handles after the calls\n") }
   // The events' last references went with their handles, so every slot of
   // the pool comes back once the read epoch has turned; their signal words
-  // changed on the way.
+  // changed on the way. The job the process made went the same way when its
+  // last handle was closed, and the root job, which the kernel holds, stays.
   let space = state.pointee.space
   var turns = 0
   while space.pointee.reclaimer.outstandingCount != 0, turns < 8 {
-    space.pointee.reclaim(limit: Layout.eventCount)
+    space.pointee.reclaim(limit: Layout.eventCount + Layout.jobCount)
     turns += 1
   }
   guard space.pointee.eventCount == 0, state.pointee.publications > 0 else {
     fail("LIBTESSERA-PROBE-FAILED event state after the calls\n")
   }
+  guard state.pointee.tasks.pointee.jobCount == 1, state.pointee.tasks.pointee.processCount == 1,
+    state.pointee.tasks.pointee.rootJob.pointee.handleReferenceCount == 0
+  else { fail("LIBTESSERA-PROBE-FAILED job state after the calls\n") }
   // Both ends of every channel were closed, so each was destroyed with the
   // messages it still held and its slot comes back the same way.
   let channels = state.pointee.channels

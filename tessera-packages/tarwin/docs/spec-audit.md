@@ -7165,8 +7165,8 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   (`TVMMLinux/Run.swift`) reaches it. Linux guests under load are
   restored from full and incremental snapshots
   (`tests/TVMMTests/LinuxSnapshot.swift`). **Gaps that stand:** only the
-  console, block and network models give a record, so a machine with any
-  other device cannot be snapshotted; aarch64 and rv64 vCPUs give none (no
+  console, block, network and entropy models give a record, so a machine
+  with any other device cannot be snapshotted; aarch64 and rv64 vCPUs give none (no
   register set carries their system state, see the section 23 gaps);
   the volume is a host
   directory, not TRFS; nothing uses the records for live migration yet,
@@ -7208,12 +7208,13 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   any other host it prints "this build has no hypervisor backend").
   - What that machine holds (`HostMachine.swift:7` to `:17`, `:158` to
     `:180`): RAM as one aperture from zero, a virtio console in slot 1,
-    virtio disks from slot 2 (at most 29), the PCIe bridge with its ECAM
+    virtio disks from slot 2 (at most 28), the entropy device in slot 30
+    (VM-050), the network device in slot 31, the PCIe bridge with its ECAM
     segment and memory window, the in-kernel local APIC and ACPI power
     control. "Nothing else exists" (`:16`).
   - **Gaps, §24.3.** The device models of every other row are
     constructed by no source outside their own files and the tests:
-    `VirtioRNG`, `VirtioVsock`,
+    `VirtioVsock`,
     `VirtioInput`, `VirtioSound`, `VirtioFS` with its DAX windows,
     `VirtioIOMMU`, `VirtioBalloon`, `VirtioGPU` (`GpuPCI.swift`, with
     `DisplayController`; no `tessera.tvgpu` device and no Venus context
@@ -7222,6 +7223,13 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     `MetalPresentation.swift` is named only by a check tool
     (`metal-present-check`). So of the eleven rows of the table two have
     a device in a machine that runs, and on another kernel's hypervisor.
+  - **§24.3 virtio-rng, closed for the KVM-hosted machine** (VM-050):
+    every machine has a `VirtioRNG` fed by the host's `getrandom`
+    (`EntropySource`, `TVMMLinux/Hosts.swift`), and the device gives a
+    stopped-state record. A Linux guest takes it as its hardware random
+    source and reads it (`linuxGuestDrawsEntropyFromTheMachine`). **Gaps
+    that stand:** the source is the hosting kernel's, not Tarwin's
+    `Entropy` path; the Tessera guest has no driver for it.
   - **Gap, §24.3 virtio-blk** ("Multi-queue, discard, write-zeroes;
     images on TRFS with copy-on-write snapshots"): the one composed disk
     has one queue (`HostMachine.swift:175`, `queues: 1`), offers neither
@@ -9683,6 +9691,40 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     target probe, `TraceCallContext` by tests, `DebugCallContext` and
     `CrashReporterContext` by nothing outside tests; crash reporting
     is as section 11.4 records it (the re-read of 4230).
+
+- The row "Processes and jobs" on a target, and section 11.5, at 5565.
+  The target probe (`libtessera/Tests/TargetProbe`) now makes the job
+  calls and `Process.current` from the unprivileged process on the
+  three instruction sets: `JobControlCalls` and `ProcessCurrentCalls`
+  over `KernelTaskContext` and the kernel's task space, with the
+  process started holding a handle to the root job. It checks a job
+  made under the caller's, a looser policy refused at creation and by
+  `Job.setPolicy`, `Manage` required, a process refused as a job,
+  freeze, thaw, kill, a killed job admitting nothing, and at the end
+  the job reclaimed with only the root left. A test composition, like
+  the rest of the probe; processes and threads are not created in it.
+  - **Gap, section 11.5 (a job with no process left that can have none
+    again signals TERMINATED):** `Job.kill` of a job that is already
+    empty publishes nothing. `JobControlCalls` kills with
+    `tree.kill(key)`
+    (`tarwin-syscall/providers/Sources/TarwinObjectCalls/JobControlCalls.swift:161`),
+    the form without an observer, and `JobTree.publishTerminationIfDead`
+    (`tarwin-object/Sources/TarwinObject/JobTree.swift:505`) marks the
+    job's exactly-once publication as made there. The kill that
+    `KernelTaskContext.withJob` makes afterwards with `jobTerminated`
+    as its observer
+    (`tarwin-syscall/providers/Sources/TarwinCallKernel/TaskContext.swift:220`)
+    then finds it already published, so the object's signal word never
+    gains TERMINATED and a waiter on the job sleeps for ever. A job
+    emptied after the kill is not affected: its last `detach` carries
+    the observer. Seen on all three targets in the probe (a wait on the
+    killed job timed out) and on the host:
+    `libtessera/Tests/LibTesseraNativeTests/TaskKernelTests.swift`
+    (`killingAnEmptyJobTerminatesIt`) marks the signal a known issue,
+    and the probe does not ask for it. The fix is the provider's or the
+    tree's (kill through the context's observer, or do not mark the
+    publication made when there is no observer); neither is
+    LibTessera's.
 
 ### §32 Limits — Partial
 
