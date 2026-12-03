@@ -15,13 +15,47 @@ public struct DmaDomainGeometry {
   }
 }
 
+/// What `prepare` did for one `DmaBuffer.create`, before the call took a
+/// lock: the pages of the span pinned under `pin`, the object `bytes` long;
+/// or, with `pin` zero, nothing pinned and `refusal` the call's error.
+public struct DmaPrepared {
+  public let pin: UInt64
+  public let bytes: UInt64
+  public let refusal: UInt32
+
+  @_semantics("tarwin.context.any")
+  public init(pin: UInt64, bytes: UInt64) {
+    self.pin = pin
+    self.bytes = bytes
+    refusal = 0
+  }
+  /// Nothing was pinned; the call fails with `refusal` once the checks
+  /// that come before the Memory object's size have passed.
+  @_semantics("tarwin.context.any")
+  public init(refusal: UInt32) {
+    pin = 0
+    bytes = 0
+    self.refusal = refusal == 0 ? 90 : refusal
+  }
+}
+
 /// What DMA needs from the platform (Tarwin §19.4): Memory pinning and the
 /// translation unit of a group's domain. A domain is named by the group and
-/// epoch `DeviceCallMachine.isolate` attached. Every function runs under the
-/// device lock with preemption disabled, so none may sleep, allocate or
-/// reenter the device space; a step that cannot finish at once answers
-/// false and is tried again, with everything it concerns kept quarantined.
+/// epoch `DeviceCallMachine.isolate` attached. Every function but `prepare`
+/// runs under the device lock with preemption disabled, so none may sleep,
+/// allocate or reenter the device space; a step that cannot finish at once
+/// answers false and is tried again, with everything it concerns kept
+/// quarantined.
 public protocol DeviceDmaHardware {
+  /// Pin the pages of `span` in `memory` ahead of the call's locks, in the
+  /// calling thread, which holds a reference to the object and nothing
+  /// else: the one place a pin may wait for the memory manager (a page to
+  /// bring back from the compressed pool or from swap, a shared frame to
+  /// copy). A machine whose pins need no waiting answers nil, the default,
+  /// and pins in `pin`. A machine that answers here is not asked
+  /// `memoryBytes` or `pin` for that call: the call uses the answer, and
+  /// gives a pin it did not map back with `release`, which must then succeed.
+  mutating func prepare(_ memory: UnsafePointer<ObjectHeader>, span: DmaSpan) -> DmaPrepared?
   /// The address space of the domain made for (group, epoch), or nil when
   /// the group's slot offers no DMA.
   func geometry(group: UInt64, epoch: UInt64) -> DmaDomainGeometry?
@@ -57,6 +91,14 @@ public protocol DeviceDmaHardware {
   /// (Tarwin §33); cheap no-ops when no session matches the lease.
   mutating func recordDmaMap(lease: GroupLease, memory: UInt64, span: DmaSpan, iova: UInt64)
   mutating func recordDmaUnmap(lease: GroupLease, iova: UInt64, bytes: UInt64)
+}
+
+extension DeviceDmaHardware {
+  // Invariant: Nothing is read through the header.
+  @_semantics("tarwin.context.any")
+  public mutating func prepare(_ memory: UnsafePointer<ObjectHeader>, span: DmaSpan)
+    -> DmaPrepared?
+  { nil }
 }
 
 /// The DMA of a machine that has none: no slot gets a domain, so no mapping

@@ -93,6 +93,13 @@ final class Board: @unchecked Sendable {
   var aperture = DeviceRange(base: 0x10_0000, length: 1 << 30)
   var dmaRecords: [String] = []
   var refusePin = false
+  /// The machine pins ahead of the call's locks (`DeviceDmaHardware.prepare`),
+  /// as one whose memory manager may wait does.
+  var preparesPins = false
+  /// Pins made ahead of the locks, and questions about Memory asked under
+  /// them although the call was prepared.
+  var preparedPins = 0
+  var lockedMemoryQuestions = 0
   /// A translation unit behind the groups (`IommuBoard.swift`): when set,
   /// isolation, DMA and the reset step go through the kernel's own unit
   /// driver instead of the tables above.
@@ -115,6 +122,18 @@ final class Board: @unchecked Sendable {
       $0.random = $0.random &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
       return $0.random ^ ($0.random >> 29)
     }
+  }
+  func prepare(memory: UInt64, span: DmaSpan) -> DmaPrepared? {
+    let size: UInt64? = note { $0.preparesPins ? $0.memoryBytes[memory] ?? 0 : nil }
+    guard let size else { return nil }
+    guard size != 0 else { return DmaPrepared(refusal: 23) }
+    guard span.offset < size, span.bytes <= size - span.offset else {
+      return DmaPrepared(refusal: 6)
+    }
+    let token = pin(memory: memory, span: span)
+    guard token != 0 else { return DmaPrepared(refusal: 30) }
+    note { $0.preparedPins += 1 }
+    return DmaPrepared(pin: token, bytes: size)
   }
   func pin(memory: UInt64, span: DmaSpan) -> UInt64 {
     note {
@@ -316,13 +335,20 @@ struct BoardDma: DeviceDmaHardware {
         ? nil : DmaDomainGeometry(aperture: $0.aperture, pageBytes: 4096)
     }
   }
+  mutating func prepare(_ memory: UnsafePointer<ObjectHeader>, span: DmaSpan) -> DmaPrepared? {
+    board.prepare(memory: memory.pointee.koid, span: span)
+  }
   mutating func memoryBytes(of memory: UnsafePointer<ObjectHeader>) -> UInt64? {
     let koid = memory.pointee.koid
-    return board.note { $0.memoryBytes[koid] }
+    return board.note {
+      if $0.preparesPins { $0.lockedMemoryQuestions += 1 }
+      return $0.memoryBytes[koid]
+    }
   }
   mutating func randomWord() -> UInt64? { board.nextRandom() }
   mutating func pin(_ memory: UnsafePointer<ObjectHeader>, span: DmaSpan) -> UInt64 {
-    board.pin(memory: memory.pointee.koid, span: span)
+    board.note { if $0.preparesPins { $0.lockedMemoryQuestions += 1 } }
+    return board.pin(memory: memory.pointee.koid, span: span)
   }
   mutating func map(
     lease: GroupLease, address: UInt64, pin: UInt64, span: DmaSpan, memoryReadable: Bool

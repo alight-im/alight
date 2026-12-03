@@ -260,6 +260,16 @@ a whole multiple of the records, and the index to a power of two of at
 least twice the records. A mapping, a retirement and a lease cost the same
 however many groups are attached.
 
+A machine whose memory manager may wait before a page is pinned pins ahead
+of the locks (DV-110): `DeviceDmaHardware.prepare` and `DmaMemoryPins.prepare`
+are called in the calling thread before `DmaBuffer.create` takes a lock, and
+answer the pin and the object's size or a refusal code. Under the locks the
+call is checked as on any machine and the pin is used only if the handle
+still names the same object; a pin the call did not map is released before
+it returns. [`device-memory/`](device-memory/README.md)
+(`TarwinDeviceMemory`, DV-111) is that memory manager's side: `DmaPagePins`
+and `MemoryDmaPins` over `tarwin-mm`'s `MemoryComposition`.
+
 The cost of a mapping does not depend on how many devices are assigned. It
 does scan the mappings of its own domain, which `mappingsPerSlot` bounds, and
 pinning and mapping run under the one device lock.
