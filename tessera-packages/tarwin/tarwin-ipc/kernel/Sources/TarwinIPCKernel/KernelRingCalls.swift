@@ -289,6 +289,7 @@ extension KernelRingPortContext {
   private mutating func startCall(
     channel name: UInt64, parameters: ChannelCallParameters, deadline: UInt64, target: CallTarget
   ) -> UInt32 {
+    guard parameters.operandsAreIndexable else { return 1 }
     guard let routing = self.routing else { return 10 }
     let callSpace = unsafe routing.calls
     let channels = unsafe callSpace.pointee.channels
