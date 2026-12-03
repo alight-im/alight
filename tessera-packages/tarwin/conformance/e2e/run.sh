@@ -293,7 +293,7 @@ observe_tarboot() {  # <runner> <console> <monitor> <scratch> <ram base> <ram by
             sleep 2
             stage=$("$evaluator" kernel-stage "$monitor" "$scratch" "$base" "$bytes" \
                 | sed -n 's/^stage //p') || break
-            [[ $stage == memory ]] && break
+            [[ $stage == scheduled ]] && break
         done
         [[ -n $stage ]] || stage=none
     fi
@@ -392,7 +392,10 @@ secure_boot_store() {  # <directory> <variable store template>
 # platform stand-in, which reports the firmware versions section 5.2 asks for
 # and has firmware load the application. On x64 (QEMU's Secure Boot build)
 # firmware starts the application itself: tarboot offers no stand-in there,
-# since no CPU QEMU emulates passes its section 5.1 admission.
+# since no CPU QEMU emulates passes its section 5.1 admission. On rv64 there
+# is no stand-in either, and QEMU ships no EDK II with Secure Boot for its
+# RISC-V `virt`: SECURE_FIRMWARE_RV64 names one (its variable store template
+# in SECURE_FIRMWARE_RV64_VARS), and without it the chain is not started.
 tarboot_uefi() {  # <architecture> <configuration>
     local arch=$1 configuration=$2 directory=$work/$1-$2 set=$work/$1-kernel-set qemu firmware package
     # Firmware's own start and its reads of the boot set take most of a boot
@@ -404,7 +407,14 @@ tarboot_uefi() {  # <architecture> <configuration>
     case "$arch" in
         aarch64) code=edk2-aarch64-code.fd vars=edk2-arm-vars.fd base=0x40000000 bytes=0x400000000;;
         x64) code=edk2-x86_64-secure-code.fd vars=edk2-i386-vars.fd base=0 bytes=0x500000000;;
+        # `virt` with 16 GiB of memory at 2 GiB, entered in HS-mode by OpenSBI.
+        rv64) code=edk2-riscv-code.fd vars=edk2-riscv-vars.fd base=0x80000000 bytes=0x400000000;;
     esac
+    if [[ $arch == rv64 && $configuration == secure-uefi && ! -f ${SECURE_FIRMWARE_RV64:-} ]]; then
+        echo "$arch $configuration: no EDK II with Secure Boot for the RISC-V machine (SECURE_FIRMWARE_RV64)"
+        tarboot_result "$arch" "$configuration" no-secure-firmware - none
+        return
+    fi
     qemu=$(command -v "qemu-system-$system") \
         || { echo "run.sh: no qemu-system-$system on PATH" >&2; exit 2; }
     firmware=$(firmware_directory "$qemu" "$code") \
@@ -417,6 +427,10 @@ tarboot_uefi() {  # <architecture> <configuration>
             code=${SECURE_FIRMWARE_AARCH64:-}
             [[ -f $code ]] || { echo "run.sh: secure-uefi needs SECURE_FIRMWARE_AARCH64, an EDK II code image for aarch64 virt built with Secure Boot" >&2; exit 2; }
             secure+=(TARBOOT_PLATFORM_STANDIN=1)
+        elif [[ $arch == rv64 ]]; then
+            code=$SECURE_FIRMWARE_RV64
+            [[ -f ${SECURE_FIRMWARE_RV64_VARS:-} ]] || { echo "run.sh: secure-uefi on rv64 needs SECURE_FIRMWARE_RV64_VARS, the variable store template of SECURE_FIRMWARE_RV64" >&2; exit 2; }
+            vars=$SECURE_FIRMWARE_RV64_VARS
         fi
         secure_boot_store "$directory" "$vars"
         vars=$directory/secure-vars.fd
@@ -495,11 +509,11 @@ for arch in "${architectures[@]}"; do
             boot rv64 stock edk2-riscv-code.fd edk2-riscv-vars.fd -machine virt -device ramfb
             compose rv64
             staged_kernel rv64
-            # tarboot has a raw payload and no UEFI application for rv64.
-            if kernel_boot_set rv64 soc-chain; then soc_chain rv64; fi
-            for configuration in tarboot-uefi secure-uefi; do
-                tarboot_result rv64 "$configuration" no-boot-image - none
-            done;;
+            if kernel_boot_set rv64 soc-chain tarboot-uefi secure-uefi; then
+                soc_chain rv64
+                tarboot_uefi rv64 tarboot-uefi
+                tarboot_uefi rv64 secure-uefi
+            fi;;
     esac
 done
 tree_held

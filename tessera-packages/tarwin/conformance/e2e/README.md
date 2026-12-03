@@ -56,10 +56,11 @@ For each architecture `run.sh`:
    three architectures) with the composition's own check, `boot-check.sh`:
    the image is staged as tarboot hands it over and entered under QEMU; the
    check reads the stage word the kernel publishes in its boot record
-   (physical, virtual, established, memory) and the exceptions it took.
+   (physical, virtual, established, memory, scheduled) and the exceptions it
+   took.
 7. **Boots the composed kernel through tarboot**, through each image tarboot
-   has: the raw payload on aarch64 and rv64, the UEFI application on aarch64
-   and x64. `assemble-kernel-boot-set.sh` signs the composed kernel
+   has: the raw payload on aarch64 and rv64, the UEFI application on all
+   three. `assemble-kernel-boot-set.sh` signs the composed kernel
    and the other members of a complete boot set (init, DeviceKit manager,
    LibTessera, the NVMe driver, `boot.json`, the system image root) under a
    fresh disposable identity and packs them with `tarboot-set`. Three chains
@@ -67,7 +68,7 @@ For each architecture `run.sh`:
    - `soc-chain` (aarch64, rv64): tarboot's raw payload (`tarboot/soc`), the
      SoC chain of section 6.2 after a ROM and a first stage that its runner
      plays (on rv64, after OpenSBI).
-   - `tarboot-uefi` (aarch64, x64): tarboot's UEFI application
+   - `tarboot-uefi` (all three): tarboot's UEFI application
      (`tarboot/uefi`) under QEMU's EDK II, with an NVMe system disk and a
      TPM.
    - `secure-uefi`: the same application, unchanged, under an EDK II that
@@ -79,7 +80,11 @@ For each architecture `run.sh`:
      (`tarboot/uefi/qemu/platform`), which reports the UEFI and ACPI versions
      section 5.2 asks for and has firmware itself verify, load and start the
      application. x64 has no stand-in (no QEMU processor passes section 5.1
-     behind it), so there firmware starts the application itself.
+     behind it), so there firmware starts the application itself. rv64 has
+     no stand-in either, and QEMU ships no EDK II with Secure Boot for its
+     RISC-V machine: `SECURE_FIRMWARE_RV64` and `SECURE_FIRMWARE_RV64_VARS`
+     name one, and without them the boot is not started
+     (`secure-firmware-unavailable`).
    tarboot announces each step on the console and refuses with a section 35
    code (`TARWIN-Bnnnn`). After it installs the kernel it prints nothing more,
    so `observed-qemu.sh` stands in for the runner's QEMU and gives the
@@ -111,7 +116,7 @@ misses.
 | `kernel-placement` | 6.2 step 5 |
 | `firmware-exit` | 6.2 step 7 |
 | `kernel-entry` | 6.6 |
-| `kernel-bootstrap` | 7.6, 13.14: running at the randomized virtual base on the kernel's own tables, trap vectors installed (stage words `established` and `memory`) |
+| `kernel-bootstrap` | 7.6, 13.14: running at the randomized virtual base on the kernel's own tables, trap vectors installed (stage words `established`, `memory` and `scheduled`) |
 | `kernel-core` | 6.1: boot-critical drivers, memory, scheduler |
 | `early-processes` | 6.1: init, DeviceKit manager, boot-device drivers |
 | `system-image` | 6.1: the TRFS system image is mounted |
@@ -144,10 +149,9 @@ firmware's, not a missing subsystem. The guest here ends at
 same place by its own verdict. EDK II starts the application from the NVMe
 disk, it prints `tarboot`, then `TARWIN-B0004` and `Secure Boot state is
 unreadable`, and returns to the firmware: reached `boot-services`, stopped
-before `firmware-admission` (`mandatory-hardware-missing`). x64 has an
-application too, and its boundary is the composition's (below): there is no
-composed kernel to put in its boot set. rv64 has no application
-(`no-kernel-entry-path`).
+before `firmware-admission` (`mandatory-hardware-missing`). x64
+and rv64 have an application too, and their boundary is the composition's
+(below): there is no composed kernel to put in its boot set.
 
 **tarboot's UEFI application under Secure Boot (`secure-uefi`):** on aarch64
 this is the UEFI chain of section 6.2 end to end. Firmware, enforcing Secure
@@ -160,18 +164,23 @@ after it exits boot services, so it announces no installation: once the boot
 processor is seen above the machine's memory (the kernel's virtual base) the
 harness reads the stage the kernel published, and a published stage after
 an admission and no refusal is the evidence for the steps between. The
-kernel publishes `memory`: reached `kernel-bootstrap`, stopped before
-`kernel-core` (`chain-ends`, `kernel-composition-partial`), the same
-boundary as the raw payload. What stands in is the firmware's reported
-versions (the stand-in) and the early members of the set. x64 stops at the
-composition (below); rv64 has no application (`no-kernel-entry-path`).
+kernel publishes `memory` and never `scheduled`: reached `kernel-bootstrap`,
+stopped before `kernel-core` (`kernel-stopped-at-memory-stage`,
+`kernel-composition-partial`), one stage short of the raw payload. The
+kernel's scheduler stage starts the boot processor's timer through the
+interrupt controller a device tree names
+(`tessera/build/tarwin-kernel/Sources/TarwinKernel/ArchAarch64.swift`,
+`interruptControllerRegisters`); a UEFI handoff carries ACPI tables and no
+device tree, so `startScheduler` returns and the kernel halts. What stands
+in is the firmware's reported versions (the stand-in) and the early members
+of the set. x64 and rv64 stop at the composition (below).
 
 **tarboot's raw payload (`soc-chain`):** on aarch64 this is the furthest
 boot through the whole chain. The payload is entered at EL2 after the played
 ROM and first stage, admits the platform, selects slot A, loads and
 authenticates the complete boot set, measures it, places the composed kernel
 and enters it (`tarboot: kernel measured and installed`); the kernel then
-publishes the `memory` stage, read out of the running machine: reached
+publishes the `scheduled` stage, read out of the running machine: reached
 `kernel-bootstrap`, stopped before `kernel-core` (`chain-ends`, and
 `kernel-composition-partial`). The early members of the set (init, the
 DeviceKit manager, LibTessera, the NVMe driver) are a stand-in image
@@ -184,41 +193,46 @@ composition's (below).
 links only without the packages that do not compile in the kernel profile
 (`kernel-composition-partial`; `run.sh` prints which). The boundary each
 architecture reaches is in `boundaries.tsv`: a kernel that publishes the
-`memory` stage (physical memory in the page allocator, the boot processor on
-its placed stack and control block) reached `kernel-bootstrap` and stops
-before `kernel-core` (`chain-ends`: after its memory stage the boot processor
-idles; the composition starts no heap, scheduler, secondary processor or
-first process yet). One that stops earlier names the stage it stopped at
-(`kernel-stopped-at-physical-stage`, `kernel-stopped-at-virtual-stage`,
-`kernel-stopped-at-established-stage`).
+`scheduled` stage (physical memory in the page allocator, the boot processor
+on its placed stack and control block with its clock, local timer and run
+queue, the bootstrap on a kernel thread the run queue chose) reached
+`kernel-bootstrap` and stops before `kernel-core` (`chain-ends`: after its
+scheduler stage the bootstrap thread sleeps; the composition starts no
+boot-critical driver, kernel heap, secondary processor or first process
+yet, so section 6.1's kernel step is not complete). One that stops earlier
+names the stage it stopped at (`kernel-stopped-at-physical-stage`,
+`kernel-stopped-at-virtual-stage`, `kernel-stopped-at-established-stage`,
+`kernel-stopped-at-memory-stage`).
 
 On x64 and rv64 the composition itself now fails
 (`kernel-composition-unbuildable`, reached nothing): every module but the
 left-out ones compiles and the image links, and then the composition's
-stack-depth check refuses it with `TARWIN-K0002`. The panic path composed
-into the kernel (`TarwinKernel.establishPanicPath`, the `TarwinTrace` panic
-and crash-report writers, `TarwinPanic.CauseEncoding`, `__stack_chk_fail`)
-makes indirect calls and jumps that
-`tessera/build/tarwin-kernel/stack-depth-x64.annotations` and
-`stack-depth-rv64.annotations` do not state; `stack-depth-aarch64.annotations`
-states them, and aarch64 composes. Every boot of the composed kernel on
-those two architectures (`staged-kernel`, `soc-chain` on rv64,
-`tarboot-uefi` and `secure-uefi` on x64) therefore stops there. `run.sh`
-prints the check's diagnostics.
+stack-depth check refuses it with `TARWIN-K0002`. On x64 the check finds
+`TarwinPanicEntry.panicSequence` in a call cycle through other functions. On
+rv64 `TarwinTrace.tarwinDiagnostic(area:number:)`,
+`TarwinTrace.TarwinDiagnostic.codeByte` and the closure
+`TarwinPanic.CauseEncoding.encode` is given make indirect jumps that
+`tessera/build/tarwin-kernel/stack-depth-rv64.annotations` does not state.
+aarch64 composes. Every boot of the composed kernel on those two
+architectures (`staged-kernel`, `tarboot-uefi` and `secure-uefi` on both,
+`soc-chain` on rv64) therefore stops there. `run.sh` prints the check's
+diagnostics.
 
-The images that check refuses do run. With the check answered by `true`
-(`TARWIN_STACK_DEPTH=true`, never recorded), rv64 goes through the whole
-SoC chain as aarch64 does (OpenSBI, `tarboot: raw payload`, `platform
+The images that check refuses were last run before the kernel had a
+scheduler stage. With the check answered by `true`
+(`TARWIN_STACK_DEPTH=true`, never recorded), rv64 then went through the
+whole SoC chain as aarch64 does (OpenSBI, `tarboot: raw payload`, `platform
 admitted`, `kernel measured and installed`, then the kernel's `memory`
 stage: `kernel-bootstrap`, before `kernel-core`), rv64 `staged-kernel`
-reaches the same stage, and x64 `staged-kernel` stops at the `virtual` stage
-as recorded before the panic path was composed. x64 through tarboot's UEFI
-application has not been observed that far yet: no run of it has finished.
+reached the same stage, and x64 `staged-kernel` stopped at the `virtual`
+stage. Neither architecture has been observed through tarboot's UEFI
+application with a composed kernel: no such run has finished.
 
 **Signed W0 kernel entry (`signed-w0`):** `kernel-image-unbuildable` on all
 three architectures. `tessera/build/tarwin-stage0/kernel-object.sh` compiles
-a fixed list of `TarwinMM` sources, and `Zstd.swift` now needs
-`ZstdEntropy.swift`, which the list does not name; its host tools also stop
+a fixed list of `TarwinMM` sources, and the allocator sources in it
+(`AllocatorEntries.swift`, `AllocatorStructure.swift`, `BuddySet.swift`) now
+need `RecordTable`, whose source the list does not name; its host tools also stop
 on `posix_spawn_file_actions_addchdir_np` in `klf-swift`'s `KLFRuntime` on
 Linux; rv64 has no kernel object at all. With no W0 boot set the `stock` boots report `boot-set-unavailable`.
 When the object builds again, aarch64 goes on to tarboot's kernel-entering
@@ -255,6 +269,9 @@ directory has stopped answering.
   Secure Boot, named by `SECURE_FIRMWARE_AARCH64` (QEMU's bundled build has
   none; distributions ship one as AAVMF), and `virt-fw-vars` (the
   `virt-firmware` Python package) and `sbsign` on PATH.
+  On rv64 the same boot runs only when `SECURE_FIRMWARE_RV64` and
+  `SECURE_FIRMWARE_RV64_VARS` name such a build and its variable store
+  template for the RISC-V `virt` (QEMU bundles none).
 - For rv64, built EDK II BaseTools in `EDK_BASETOOLS` (`GenFw` turns the
   linked ELF into PE32+; LLVM has no RISC-V PE/COFF target).
 

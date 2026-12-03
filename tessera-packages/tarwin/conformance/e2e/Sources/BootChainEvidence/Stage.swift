@@ -79,6 +79,9 @@ public enum BoundaryReason: String, CaseIterable, Sendable, Comparable {
   /// The signed boot set assembles, but the tree has no boot image that
   /// enters a kernel on this architecture.
   case noKernelEntryPath = "no-kernel-entry-path"
+  /// No firmware enforcing Secure Boot exists for this architecture's QEMU
+  /// machine, so the Secure Boot chain was not started.
+  case secureFirmwareUnavailable = "secure-firmware-unavailable"
   /// The tree's kernel-entering boot image does not build.
   case bootImageUnbuildable = "boot-image-unbuildable"
   /// The kernel-entering boot image was built and booted, and its owner's
@@ -91,10 +94,10 @@ public enum BoundaryReason: String, CaseIterable, Sendable, Comparable {
   case kernelCompositionPartial = "kernel-composition-partial"
   /// The complete boot set could not be linked, signed or packed.
   case bootSetUnbuildable = "boot-set-unbuildable"
-  /// tarboot stopped the boot without a section 35 code.
   /// The boot image printed nothing and its processor is executing outside
   /// the machine's memory (a trap taken before it had vectors or a console).
   case bootImageLeftMemory = "boot-image-left-memory"
+  /// tarboot stopped the boot without a section 35 code.
   case tarbootRefused = "tarboot-refused"
   /// Section 35 `TARWIN-B0001`: the boot set's signature is invalid.
   case bootSetSignatureInvalid = "boot-set-signature-invalid"
@@ -116,6 +119,9 @@ public enum BoundaryReason: String, CaseIterable, Sendable, Comparable {
   /// The kernel finished its bootstrap and did not finish its memory stage
   /// (page allocator, kernel regions, placed stacks and control block).
   case kernelStoppedAtEstablishedStage = "kernel-stopped-at-established-stage"
+  /// The kernel finished its memory stage and did not finish its scheduler
+  /// stage (the boot processor's clock, local timer and run queue).
+  case kernelStoppedAtMemoryStage = "kernel-stopped-at-memory-stage"
   /// The kernel took an exception while bootstrapping.
   case kernelException = "kernel-exception"
   /// The kernel published a stage this harness does not know.

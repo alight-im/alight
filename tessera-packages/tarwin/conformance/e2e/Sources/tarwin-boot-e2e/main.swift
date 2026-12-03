@@ -20,7 +20,7 @@ import Foundation
 // through one of tarboot's own images from its console and the stage the
 // kernel published (`kernel-stage` reads that out of the running machine);
 // `staged-kernel` a composed kernel entered directly. A kernel stage is
-// `none`, `physical`, `virtual`, `established`, `memory` or the published word in
+// `none`, `physical`, `virtual`, `established`, `memory`, `scheduled` or the published word in
 // hexadecimal. All exit 0 when they agree (or the boot was recorded
 // with `--record`), 1 when they differ and 2 when it could not run.
 
@@ -128,6 +128,7 @@ func stageArgument(_ text: String) -> KernelStage?? {
   case "virtual": return .virtual
   case "established": return .established
   case "memory": return .memory
+  case "scheduled": return .scheduled
   default:
     guard let word = UInt64(text, radix: 16), let stage = KernelStage(word: word) else { return nil }
     return stage
