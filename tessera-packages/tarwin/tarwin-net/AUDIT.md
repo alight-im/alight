@@ -63,8 +63,13 @@ conditions are implemented and regression-tested.
    existing mapping. Router solicitation scheduling is runtime-owned:
    activation starts a bounded three-transmission exchange, wire
    backpressure cannot spin it, and a valid advertisement ends it.
-   Remaining boundaries are no RFC 7217 identifiers, no temporary
-   addresses, and deliberately restrictive unsolicited-cache update policy.
+   Addresses are made from stable opaque identifiers (RFC 7217) with a
+   temporary address beside each (RFC 8981), replaced before it stops
+   being preferred; a refused address is retried a fixed number of times
+   (decision NET-032). Remaining boundaries are that the composition
+   supplies the secret, the hash and the random source and applies the
+   temporary flag in source selection, and deliberately restrictive
+   unsolicited-cache update policy.
 6. Multicast listening is an IGMPv3 (RFC 3376) and MLDv2 (RFC 3810) host
    with the older-version compatibility modes (decision NET-031): every
    message carries Router Alert, queries are checked (checksum, hop limit,

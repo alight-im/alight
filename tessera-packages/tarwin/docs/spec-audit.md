@@ -371,6 +371,13 @@ The goals are measured by section 34.2; see §34.
 - §17.1: clocks `tarwin-time/Sources/TarwinTime/OneShotTimers.swift:2`; slew
   limit `SystemClocks.swift:94`; `LeapSmear.swift`.
 - §17.2: slack and wake timers `OneShotTimers.swift:53`, `:235`.
+  Rule 3's per-CPU deadline timers run on a machine for all three
+  architectures: `tarwin-time/tests/ArmDeadlineProbe/run.sh` (generic timer),
+  `tests/RvDeadlineProbe/run.sh` (Sstc) and `tests/X64DeadlineProbe/run.sh`
+  (local APIC in TSC-deadline mode under KVM, TS-106). Gap: the x64 run on
+  this build host uses the corroborated-rate image, because the host hides
+  the invariant-TSC bit; the strict image is shown to refuse there and has
+  not run to completion on a host that reports an invariant TSC.
 
 ### §18 Interrupts, exceptions and traps — Partial
 

@@ -25,15 +25,20 @@ public final class NdRuntime {
 
   public init?(
     interface: NeighborInterface, cacheLimit: Int = 256, retryNs: UInt64 = 1_000_000_000,
-    reachableNs: UInt64 = 30_000_000_000, identifier: [UInt8]? = nil
+    reachableNs: UInt64 = 30_000_000_000, identifier: [UInt8]? = nil,
+    generation: AddressGeneration? = nil
   ) {
     guard let table = NeighborTable(
       interface: interface, limit: cacheLimit, retryNs: retryNs, reachableNs: reachableNs)
     else { return nil }
     self.interface = interface
     self.table = table
-    if interface.address.count == 16, let identifier {
-      discovery = RouterDiscovery(link: interface, identifier: identifier)
+    if interface.address.count == 16 {
+      if let generation {
+        discovery = RouterDiscovery(link: interface, generation: generation)
+      } else if let identifier {
+        discovery = RouterDiscovery(link: interface, identifier: identifier)
+      }
     }
   }
 
@@ -157,6 +162,11 @@ public final class NdRuntime {
     if discovery?.addresses(at: now / 1_000_000_000).contains(where: { $0.1 == .tentative }) == true {
       next = min(next ?? .max, dadNext)
     }
+    // A temporary address is replaced before it stops being preferred.
+    if let review = discovery?.nextReview {
+      let (ns, overflow) = review.multipliedReportingOverflow(by: 1_000_000_000)
+      if !overflow, ns != .max { next = min(next ?? .max, max(ns, Self.saturatedAdd(now, 1))) }
+    }
     if let solicitationNext = serviceRouterSolicitations(at: now, emit: emit) {
       next = min(next ?? .max, solicitationNext)
     }
@@ -184,5 +194,9 @@ public final class NdRuntime {
   }
   public func addresses(at now: UInt64) -> [([UInt8], AddressUse)] {
     discovery?.addresses(at: now / 1_000_000_000) ?? []
+  }
+  /// The configured addresses with whether each is temporary.
+  public func configured(at now: UInt64) -> [ConfiguredAddress] {
+    discovery?.configured(at: now / 1_000_000_000) ?? []
   }
 }
