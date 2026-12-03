@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 import TarwinABI
 import TarwinCallKernel
 import TarwinChannelCalls
@@ -29,6 +30,14 @@ final class Host: @unchecked Sendable {
   let tasks: UnsafeMutablePointer<KernelTaskSpace>
   let ports: UnsafeMutablePointer<KernelPortSpace>
   let observers: UnsafeMutablePointer<KernelObserverSpace>
+  let timers: UnsafeMutablePointer<KernelTimerSpace>
+  /// The Monotonic clock a timer test drives by hand; zero leaves the
+  /// host's clock in charge.
+  let manualClock = Atomic<UInt64>(0)
+  /// Whether the calling process holds `tessera.power.wake`.
+  let wakeEntitled = Atomic<Bool>(false)
+  /// What the timer space asked the CPUs to program: (shard, deadline).
+  private(set) var timerPrograms: [(shard: Int, deadline: UInt64)] = []
   let threadCount: Int
   /// The CPUs of a test with synchronous calls: its threads give their CPU
   /// up when they sleep.
@@ -69,7 +78,8 @@ final class Host: @unchecked Sendable {
   init(
     channels pool: Int, messages: Int = 4, queueBytes: Int = 256, events: Int = 8,
     threads: Int = 8, cpus: Int = 8, userWords: Int = 512, jobs: Int = 4, processes: Int = 8,
-    ports portPool: Int = 4, portCapacity: Int = 8, observed: Int = 4
+    ports portPool: Int = 4, portCapacity: Int = 8, observed: Int = 4,
+    timers timerPool: Int = 4, timerShards: Int = 2, timersPerShard: Int? = nil
   ) {
     threadCount = threads
     ends = Array(repeating: nil, count: threads)
@@ -85,6 +95,7 @@ final class Host: @unchecked Sendable {
     tasks = .allocate(capacity: 1)
     ports = .allocate(capacity: 1)
     observers = .allocate(capacity: 1)
+    timers = .allocate(capacity: 1)
     func queue() -> UnsafePointer<AddressQueue> {
       let buckets = slab(AddressBucket.self, 64)
       for index in buckets.indices { buckets.initializeElement(at: index, to: AddressBucket()) }
@@ -147,6 +158,18 @@ final class Host: @unchecked Sendable {
         lists: slab(SignalObservers.self, observed),
         slots: slab(ObserverSlot.self, observed * KernelObserverSpace.observersPerObject),
         index: slab(ObserverBucket.self, observerBuckets))!)
+    var timerBuckets = 1
+    while timerBuckets < timerPool * 2 { timerBuckets *= 2 }
+    timers.initialize(
+      to: KernelTimerSpace(
+        objects: UnsafePointer(space), koids: UnsafePointer(koids),
+        timerRecords: slab(TimerRecord.self, timerPool),
+        timerHeaders: slab(ObjectHeader.self, timerPool),
+        timerIndex: slab(Int.self, timerBuckets),
+        timerShards: slab(TimerShard.self, timerShards),
+        timerTables: slab(TimerTable.self, timerShards),
+        perShard: timersPerShard ?? timerPool,
+        timerSlots: slab(TimerSlot.self, timerShards * (timersPerShard ?? timerPool)))!)
   }
 
   deinit {
@@ -344,7 +367,7 @@ final class Host: @unchecked Sendable {
     }
   }
 
-  struct Machine: PortCallMachine {
+  struct Machine: TimerCallMachine {
     typealias RingBackend = TarwinIPCKernelTests.RingBackend
     let host: Host
     let threadSlot: Int
@@ -360,7 +383,14 @@ final class Host: @unchecked Sendable {
       return body(word)
     }
     func critical<R>(_ body: () -> R) -> R { body() }
-    func monotonic() -> UInt64 { DispatchTime.now().uptimeNanoseconds }
+    func monotonic() -> UInt64 {
+      let manual = host.manualClock.load(ordering: .relaxed)
+      return manual != 0 ? manual : DispatchTime.now().uptimeNanoseconds
+    }
+    var wakeEntitled: Bool { host.wakeEntitled.load(ordering: .relaxed) }
+    func timerDeadlineChanged(shard: Int, deadline: UInt64) {
+      host.record { $0.timerPrograms.append((shard, deadline)) }
+    }
     func liveOwner32(encodedWord: UInt32) -> UInt64 { 0 }
     func schedule(_ event: AddressChange, deadline: UInt64) {
       host.schedule(event, deadline: deadline)
@@ -384,6 +414,7 @@ final class Host: @unchecked Sendable {
     func destroy(_ header: UnsafePointer<ObjectHeader>) {
       if host.channels.pointee.destroy(header) { return }
       if host.ports.pointee.destroy(header) { return }
+      if host.timers.pointee.destroy(header) { return }
       let koid = header.pointee.koid
       host.record { $0.destroyed.append(koid) }
     }
@@ -405,6 +436,7 @@ final class Host: @unchecked Sendable {
     }
     func cancelOperation(port: UInt64, source: UInt64, operation: PortOperation) {
       host.observers.pointee.cancelled(operation)
+      host.timers.pointee.cancelled(operation)
       host.record { $0.cancelledOperations += 1 }
     }
     func disarmOperation(port: UInt64, source: UInt64, operation: PortOperation) {

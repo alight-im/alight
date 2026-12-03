@@ -54,6 +54,7 @@ extension CallContext: TimerCaller {
   }
 
   func withTimers<R>(
+    source: UInt64,
     _ body: (UInt64, borrowing HandleTable, inout TimerTable, inout Ports, UInt64) -> R
   ) -> R {
     process.withHandlesWriter { table in
