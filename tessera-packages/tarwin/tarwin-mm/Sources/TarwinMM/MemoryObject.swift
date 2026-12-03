@@ -153,6 +153,9 @@ public struct MemoryObjectPage {
   /// so unlinking is constant-time even while the frame is being dismantled.
   fileprivate var compressionCandidateLinked = false
   fileprivate var compressionCandidateAge: UInt8 = 0
+  /// The node is in the first-in-line list of frozen processes' pages
+  /// rather than in an access-age list (§11.1, MM-189).
+  fileprivate var compressionCandidateFirst = false
   fileprivate var compressionCandidatePrevious = -1
   fileprivate var compressionCandidateNext = -1
   /// Transient mark for one serialized footprint pass. It is not backing
@@ -219,6 +222,10 @@ public struct MemoryPageSlot {
   fileprivate var pins = 0
   fileprivate var dirty = false
   fileprivate var accessAge: UInt8 = 0
+  /// Set while the frame belongs to a frozen process and nothing has used it
+  /// since the freeze: reclamation takes such frames before any other
+  /// (§11.1, MM-189). Any access clears it.
+  fileprivate var reclaimFirst = false
   /// Next slot in the ordinary free-page list while `references` is zero;
   /// -1 terminates the list. Reserved and physical frames never join it.
   fileprivate var ordinaryFreeNext = -1
@@ -330,8 +337,14 @@ public struct MemoryObjectSpaceIndex {
   /// candidate selection is bounded by the age domain rather than memory or
   /// object cardinality.
   public fileprivate(set) var compressionAgeHeads = InlineArray<256, Int>(repeating: -1)
-  /// Cardinality of entries currently linked in `compressionAgeHeads`.
+  /// Cardinality of entries currently linked in `compressionAgeHeads` or
+  /// in the first-in-line list.
   public fileprivate(set) var compressionCandidateCount = 0
+  /// Head and cardinality of the first-in-line candidate list: exclusively
+  /// owned resident pages of frozen processes, compressed before any page
+  /// of the access-age lists whatever its age (§11.1, MM-189).
+  public fileprivate(set) var firstInLineCandidateHead = -1
+  public fileprivate(set) var firstInLineCandidateCount = 0
   /// Indexed entries inspected by the most recent resident compression
   /// candidate search. This is conformance evidence, not backing state.
   public fileprivate(set) var lastCompressionCandidateVisits = 0
@@ -417,6 +430,8 @@ public struct MemoryObjectSpace: ~Copyable {
     index.pointee.lastResidentAgeVisits = 0
     for age in 0..<256 { index.pointee.compressionAgeHeads[age] = -1 }
     index.pointee.compressionCandidateCount = 0
+    index.pointee.firstInLineCandidateHead = -1
+    index.pointee.firstInLineCandidateCount = 0
     index.pointee.lastCompressionCandidateVisits = 0
     for page in pages.indices {
       let physical = physicalMemory.map {
@@ -758,11 +773,19 @@ public struct MemoryObjectSpace: ~Copyable {
     let next = entries[index].compressionCandidateNext
     if previous >= 0 {
       entries[previous].compressionCandidateNext = next
+    } else if entries[index].compressionCandidateFirst {
+      self.index.pointee.firstInLineCandidateHead = next
     } else {
       self.index.pointee.compressionAgeHeads[age] = next
     }
     if next >= 0 { entries[next].compressionCandidatePrevious = previous }
+    if entries[index].compressionCandidateFirst,
+      self.index.pointee.firstInLineCandidateCount > 0
+    {
+      self.index.pointee.firstInLineCandidateCount -= 1
+    }
     entries[index].compressionCandidateLinked = false
+    entries[index].compressionCandidateFirst = false
     entries[index].compressionCandidateAge = 0
     entries[index].compressionCandidatePrevious = -1
     entries[index].compressionCandidateNext = -1
@@ -780,12 +803,21 @@ public struct MemoryObjectSpace: ~Copyable {
     let frame = entries[index].page
     let age = pages[frame].accessAge
     let bucket = Int(age)
-    let old = self.index.pointee.compressionAgeHeads[bucket]
+    let first = pages[frame].reclaimFirst
+    let old = first
+      ? self.index.pointee.firstInLineCandidateHead
+      : self.index.pointee.compressionAgeHeads[bucket]
     entries[index].compressionCandidateAge = age
+    entries[index].compressionCandidateFirst = first
     entries[index].compressionCandidatePrevious = -1
     entries[index].compressionCandidateNext = old
     if old >= 0 { entries[old].compressionCandidatePrevious = index }
-    self.index.pointee.compressionAgeHeads[bucket] = index
+    if first {
+      self.index.pointee.firstInLineCandidateHead = index
+      self.index.pointee.firstInLineCandidateCount += 1
+    } else {
+      self.index.pointee.compressionAgeHeads[bucket] = index
+    }
     entries[index].compressionCandidateLinked = true
     self.index.pointee.compressionCandidateCount += 1
   }
@@ -1233,6 +1265,7 @@ public struct MemoryObjectSpace: ~Copyable {
     pages[page].pins = 0
     pages[page].dirty = false
     pages[page].accessAge = 255
+    pages[page].reclaimFirst = false
     linkResidentAge(page)
     clearTags(page)
     zeroPage(page)
@@ -1520,6 +1553,7 @@ public struct MemoryObjectSpace: ~Copyable {
   private func claimContiguousPage(_ page: Int) {
     pages[page].references = 1
     pages[page].accessAge = 255
+    pages[page].reclaimFirst = false
     linkResidentAge(page)
     pages[page].pins = 0
     pages[page].dirty = false
@@ -1704,6 +1738,7 @@ public struct MemoryObjectSpace: ~Copyable {
         let backing = physicalFirstPage + page
         pages[backing].references = 1
         pages[backing].accessAge = 255
+        pages[backing].reclaimFirst = false
         linkResidentAge(backing)
         pages[backing].pins = 0
         pages[backing].dirty = false
@@ -2139,6 +2174,8 @@ public struct MemoryObjectSpace: ~Copyable {
   private func touch(_ page: Int) {
     guard page >= 0 else { return }
     pages[page].accessAge = 255
+    // A frame somebody uses is no longer first in line, whoever froze.
+    pages[page].reclaimFirst = false
     linkResidentAge(page)
     refreshCompressionCandidatesForFrame(page)
   }
@@ -3031,6 +3068,23 @@ public struct MemoryObjectSpace: ~Copyable {
     handle: MemoryObjectHandle, page: Int
   )? {
     var visits = 0
+    var first = index.pointee.firstInLineCandidateHead
+    while first >= 0 {
+      visits += 1
+      let next = entries[first].compressionCandidateNext
+      if entries[first].compressionCandidateLinked && entries[first].compressionCandidateFirst
+        && compressionCandidateEligible(first)
+      {
+        let object = first / pageCapacity
+        index.pointee.lastCompressionCandidateVisits = visits
+        return (
+          MemoryObjectHandle(slot: object, generation: objects[object].generation),
+          first % pageCapacity
+        )
+      }
+      if entries[first].compressionCandidateLinked { unlinkCompressionCandidate(first) }
+      first = next
+    }
     var age = 0
     while age <= Int(coldThreshold) {
       var entry = index.pointee.compressionAgeHeads[age]
@@ -3038,6 +3092,7 @@ public struct MemoryObjectSpace: ~Copyable {
         visits += 1
         let next = entries[entry].compressionCandidateNext
         let exact = entries[entry].compressionCandidateLinked
+          && !entries[entry].compressionCandidateFirst
           && Int(entries[entry].compressionCandidateAge) == age
           && compressionCandidateEligible(entry)
         if exact {
@@ -3194,6 +3249,64 @@ public struct MemoryObjectSpace: ~Copyable {
     }
   }
 
+  /// Compress the page of one validated candidate entry into the reclaim
+  /// pool, using as much of `frameScratch` as its logical frame needs.
+  private func compressCandidateEntry<H: MatchTable>(
+    _ candidate: Int, frameScratch: UnsafeMutableBufferPointer<UInt8>,
+    pool: inout CompressedSegment, table: inout H
+  ) -> Bool {
+    let object = candidate / pageCapacity
+    let page = candidate % pageCapacity
+    let tagged = !tagsZero(entries[candidate].page)
+    let logical = Int(frameBytes(UInt64(pageSize), tagged: tagged))
+    guard frameScratch.count >= logical else { return false }
+    let frame = UnsafeMutableBufferPointer(start: frameScratch.baseAddress, count: logical)
+    let handle = MemoryObjectHandle(slot: object, generation: objects[object].generation)
+    return compressPage(
+      handle, page: page, tagged: tagged, scratch: frame, pool: &pool, table: &table)
+  }
+
+  /// Put the resident pages of one object range first in line for
+  /// reclamation, or take them out of that line (§11.1: frozen processes
+  /// "are first in line for memory reclamation"). The address space of a
+  /// process being frozen or thawed calls this for each of its mappings.
+  /// The mark is on the frame and any access clears it, so a page a running
+  /// process shares and uses leaves the line by itself. Frames that are not
+  /// compression candidates (shared copy-on-write, pinned, file-backed) keep
+  /// the mark without joining the line and join when they become
+  /// candidates. Returns the number of resident frames whose mark changed;
+  /// the work is the pages of the range, nothing else.
+  @discardableResult
+  public borrowing func setReclaimFirst(
+    _ handle: MemoryObjectHandle, pageRange: Range<Int>, _ first: Bool
+  ) -> Int {
+    guard let object = objectIndex(handle), pageRange.lowerBound >= 0,
+      pageRange.upperBound <= objects[object].pages
+    else { return 0 }
+    var changed = 0
+    for page in pageRange {
+      guard let location = backingLocation(object, page: page) else { continue }
+      let frame = entries[location.index].page
+      guard frame >= 0, pages.indices.contains(frame), pageOrdinary(frame),
+        pages[frame].reclaimFirst != first
+      else { continue }
+      pages[frame].reclaimFirst = first
+      refreshCompressionCandidatesForFrame(frame)
+      changed += 1
+    }
+    return changed
+  }
+
+  /// Whether the resident frame behind one object page is marked first in
+  /// line for reclamation.
+  public borrowing func isReclaimFirst(_ handle: MemoryObjectHandle, page: Int) -> Bool {
+    guard let object = objectIndex(handle), page >= 0, page < objects[object].pages,
+      let location = backingLocation(object, page: page)
+    else { return false }
+    let frame = entries[location.index].page
+    return frame >= 0 && pages.indices.contains(frame) && pages[frame].reclaimFirst
+  }
+
   /// §13.10.3 one reclamation step in mechanism order: purge volatile pages
   /// first, then compress the coldest resident candidate, then swap the
   /// coldest compressed candidate where the device class allows. A mechanism
@@ -3234,6 +3347,24 @@ public struct MemoryObjectSpace: ~Copyable {
     // pages. A failed compression attempt must not hide another candidate, so
     // the next node is captured before `compressPage` unlinks a success.
     var compressionVisits = 0
+    // Pages of frozen processes are first in line (§11.1): they go before
+    // every access-age list and are not held to the cold threshold.
+    var first = index.pointee.firstInLineCandidateHead
+    while first >= 0 {
+      compressionVisits += 1
+      let next = entries[first].compressionCandidateNext
+      let exact = entries[first].compressionCandidateLinked
+        && entries[first].compressionCandidateFirst && compressionCandidateEligible(first)
+      if !exact {
+        if entries[first].compressionCandidateLinked { unlinkCompressionCandidate(first) }
+      } else if compressCandidateEntry(
+        first, frameScratch: frameScratch, pool: &pool, table: &table)
+      {
+        index.pointee.lastCompressionCandidateVisits = compressionVisits
+        return .compress
+      }
+      first = next
+    }
     var age = 0
     while age <= Int(coldThreshold) {
       var candidate = index.pointee.compressionAgeHeads[age]
@@ -3241,6 +3372,7 @@ public struct MemoryObjectSpace: ~Copyable {
         compressionVisits += 1
         let next = entries[candidate].compressionCandidateNext
         let exact = entries[candidate].compressionCandidateLinked
+          && !entries[candidate].compressionCandidateFirst
           && Int(entries[candidate].compressionCandidateAge) == age
           && compressionCandidateEligible(candidate)
         if !exact {
@@ -3250,18 +3382,11 @@ public struct MemoryObjectSpace: ~Copyable {
           candidate = next
           continue
         }
-        let object = candidate / pageCapacity
-        let page = candidate % pageCapacity
-        let resident = entries[candidate].page
-        let tagged = !tagsZero(resident)
-        let logical = Int(frameBytes(UInt64(pageSize), tagged: tagged))
-        if frameScratch.count >= logical {
-          let frame = UnsafeMutableBufferPointer(start: frameScratch.baseAddress, count: logical)
-          let handle = MemoryObjectHandle(slot: object, generation: objects[object].generation)
-          if compressPage(handle, page: page, tagged: tagged, scratch: frame, pool: &pool, table: &table) {
-            index.pointee.lastCompressionCandidateVisits = compressionVisits
-            return .compress
-          }
+        if compressCandidateEntry(
+          candidate, frameScratch: frameScratch, pool: &pool, table: &table)
+        {
+          index.pointee.lastCompressionCandidateVisits = compressionVisits
+          return .compress
         }
         candidate = next
       }
@@ -4333,6 +4458,7 @@ public struct MemoryObjectSpace: ~Copyable {
         pages[copy].tags = pages[old].tags
         pages[copy].dirty = pages[old].dirty
         pages[copy].accessAge = pages[old].accessAge
+        pages[copy].reclaimFirst = pages[old].reclaimFirst
         setEntryFrame(index, copy)
         releasePage(old)
       }

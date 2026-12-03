@@ -16,6 +16,7 @@ final class Machine: PS2PortBackend, PS2Delay, @unchecked Sendable {
   private let process = Process(), input = Pipe(), output = Pipe()
   private var monitorIn: FileHandle?, monitorOut: FileHandle?
   private let folder: URL
+  private let stopped = Mutex(false)
   /// Port accesses and waits the driver has made.
   private(set) var exchanges = 0
 
@@ -58,10 +59,19 @@ final class Machine: PS2PortBackend, PS2Delay, @unchecked Sendable {
     try monitor(#"{"execute":"qmp_capabilities"}"#)
   }
   deinit { stop() }
+  /// Ends the emulator and reaps it directly. `Process.waitUntilExit` learns
+  /// of the exit through the run loop of the thread that launched the
+  /// process, which an asynchronous test may never be on again.
   func stop() {
-    if process.isRunning {
-      process.terminate()
-      process.waitUntilExit()
+    guard stopped.withLock({ done in
+      defer { done = true }
+      return !done
+    }) else { return }
+    let child = process.processIdentifier
+    if child > 0 {
+      kill(child, SIGKILL)
+      var status: Int32 = 0
+      while waitpid(child, &status, 0) < 0 && errno == EINTR {}
     }
     try? FileManager.default.removeItem(at: folder)
   }

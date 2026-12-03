@@ -176,6 +176,81 @@ final class RunQueueScaleTests: XCTestCase {
     XCTAssertEqual(cpu.select(now: 0), running)
   }
 
+  /// A bounded visit reaches the threads of each class the dispatcher would
+  /// take first, then goes on to the next class, and costs the same however
+  /// many threads the queue holds.
+  func testBoundedMigrationVisitReachesTheFirstThreadsOfEachClass() {
+    let storage = ExtendedQueueStorage(threads)
+    var cpu = storage.queue()
+    for id in 1...UInt64(threads) {
+      let qos = id % 2 == 0 ? SchedClass.utility : SchedClass.normal
+      XCTAssertTrue(cpu.create(id: id, qos: qos))
+      XCTAssertTrue(cpu.wake(id, now: 0))
+    }
+    let running = cpu.select(now: 0)
+    var all: [(id: UInt64, qos: UInt8)] = []
+    XCTAssertTrue(
+      cpu.forEachReadyMigrationCandidate(now: 0) { id, migration in
+        all.append((id, migration.effectiveSchedulingClass))
+        return true
+      })
+    let limit = 3
+    var expected: [UInt64] = []
+    for qos in [SchedClass.normal, SchedClass.utility] {
+      expected += all.filter { $0.qos == qos }.prefix(limit).map(\.id)
+    }
+    var bounded: [UInt64] = []
+    XCTAssertTrue(
+      cpu.forEachReadyMigrationCandidate(now: 0, perClassLimit: limit) { id, _ in
+        bounded.append(id)
+        return true
+      })
+    XCTAssertEqual(bounded, expected)
+    XCTAssertEqual(Int(cpu.runnableLoad), threads)
+    XCTAssertEqual(cpu.select(now: 0), running)
+    var again: [UInt64] = []
+    _ = cpu.forEachReadyMigrationCandidate(now: 0) { id, _ in
+      again.append(id)
+      return true
+    }
+    XCTAssertEqual(again, all.map(\.id))
+  }
+
+  private func boundedVisitCost(threads count: Int) -> Double {
+    let storage = ExtendedQueueStorage(count)
+    var cpu = storage.queue()
+    for id in 1...UInt64(count) {
+      XCTAssertTrue(cpu.create(id: id, qos: SchedClass.normal))
+      XCTAssertTrue(cpu.wake(id, now: 0))
+    }
+    _ = cpu.select(now: 0)
+    var best = Double.infinity
+    for _ in 0..<40 {
+      let clock = ContinuousClock()
+      let start = clock.now
+      for _ in 0..<64 {
+        _ = cpu.forEachReadyMigrationCandidate(now: 0, perClassLimit: 8) { _, _ in true }
+      }
+      let elapsed = clock.now - start
+      best = min(
+        best,
+        (Double(elapsed.components.seconds) * 1e9 + Double(elapsed.components.attoseconds) / 1e9)
+          / 64)
+    }
+    return best
+  }
+
+  func testBoundedMigrationVisitCostIsIndependentOfQueueLength() {
+    // Each thread reached costs index queries logarithmic in the queue, so
+    // the small queue is large enough that the logarithm is not what differs.
+    let small = boundedVisitCost(threads: 1_024)
+    let large = boundedVisitCost(threads: 65_536)
+    print("bounded migration visit: \(small) ns over 1024 threads, \(large) ns over 65536")
+    // Sixty-four times the threads; a visit that walked the queue would cost
+    // sixty-four times as much.
+    XCTAssertLessThan(large, small * 8 + 1_000)
+  }
+
   func testDeadlineResidentsAreBoundedPerCPUWithoutLimitingOtherClasses() {
     let storage = ExtendedQueueStorage(threads)
     var cpu = storage.queue()

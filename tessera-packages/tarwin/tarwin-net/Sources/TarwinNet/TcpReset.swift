@@ -53,36 +53,16 @@ public func writeTcpReset(
 ) -> Bool {
   guard hops != 0, cause.flags & 0x04 == 0 else { return false }  // 0x04 = RST
   guard cause.source.family == cause.destination.family else { return false }
-  let v4 = cause.source.family == .v4
   let total = tcpResetLength(cause.source.family)
   guard writer.remaining >= total else { return false }
   let tcp = 20
+  let ip = total - tcp
   let base = writer.count
   // Room for the whole packet was proved above, so no append below fails.
-  if v4 {
-    _ = writer.append(0x45)
-    _ = writer.append(0)
-    _ = writer.append(word: UInt16(total))
-    _ = writer.append(word: 0)
-    _ = writer.append(word: 0x4000)
-    _ = writer.append(hops)
-    _ = writer.append(6)
-    _ = writer.append(word: 0)
-  } else {
-    _ = writer.append(long: 0x6000_0000)
-    _ = writer.append(word: UInt16(tcp))
-    _ = writer.append(6)
-    _ = writer.append(hops)
-  }
   // Source and destination swapped.
-  let addresses = writer.count
-  _ = writer.append(cause.destination)
-  _ = writer.append(cause.source)
-  let ip = writer.count - base
-  if v4 {
-    let sum = sumBytes(writer.written, base, 20, 0)
-    writer.set(word: base + 10, UInt16(truncatingIfNeeded: 0xffff ^ sum))
-  }
+  _ = writeIpHeader(
+    source: cause.destination, destination: cause.source, transportProtocol: 6, hops: hops,
+    payloadBytes: tcp, to: &writer)
   _ = writer.append(word: cause.destinationPort)
   _ = writer.append(word: cause.sourcePort)
   var seq: UInt32 = 0
@@ -104,12 +84,12 @@ public func writeTcpReset(
   // Window zero: a reset carries no receive resources. Checksum and urgent
   // pointer follow.
   _ = writer.append(zeros: 6)
-  let pseudo = sumBytes(writer.written, addresses, ip - (addresses - base), 0) + UInt32(tcp) + 6
-  let folded = (pseudo & 0xffff) + (pseudo >> 16)
+  let pseudo = pseudoHeaderSum(
+    source: cause.destination, destination: cause.source, transportProtocol: 6, length: tcp)
   if checksumOffload {
-    writer.set(word: base + ip + 16, UInt16(truncatingIfNeeded: folded & 0xffff))
+    writer.set(word: base + ip + 16, UInt16(truncatingIfNeeded: pseudo))
   } else {
-    let sum = sumBytes(writer.written, base + ip, tcp, folded)
+    let sum = sumBytes(writer.written, base + ip, tcp, pseudo)
     writer.set(word: base + ip + 16, UInt16(truncatingIfNeeded: 0xffff ^ sum))
   }
   return true

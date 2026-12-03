@@ -28,7 +28,9 @@ public protocol ChannelPageTransfers: ~Copyable {
   mutating func captureCopyOnWrite(address: UInt64, byteCount: Int) -> ChannelCaptureResult
 
   /// Copy exactly `byteCount` bytes from the front of the captured message
-  /// into the already pinned output. Output may be larger than the message.
+  /// into the already pinned output. Output may be larger than the message,
+  /// and `byteCount` may be shorter than it: a prefix read leaves the capture
+  /// exactly as it was.
   /// A false return means the snapshot or output pin invariant was broken;
   /// the channel leaves the message queued.
   mutating func readCopyOnWrite(

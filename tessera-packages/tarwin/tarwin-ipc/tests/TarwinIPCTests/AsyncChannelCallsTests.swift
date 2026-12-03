@@ -112,6 +112,23 @@ private func invoke<P: CallProvider>(_ provider: inout P, _ number: UInt64, _ wo
 
 private func code(_ result: CallResult) -> UInt32 { UInt32(truncatingIfNeeded: result.status) }
 
+/// A blocking-form context that refuses every channel and remembers which
+/// ones it was asked about: enough to see which form a call reached.
+private final class RefusingBlockingCaller: BlockingChannelCallCaller {
+  var asked: [UInt64] = []
+  var userRange: Range<UInt64> { 0..<UInt64.max }
+  func authorizeChannel(_ name: UInt64) -> UInt32 {
+    asked.append(name)
+    return 2
+  }
+  func startCall(channel: UInt64, parameters: ChannelCallParameters, deadline: UInt64)
+    -> BlockingCallStart
+  { .failed(code: 2) }
+  func parkCaller(_ wait: BlockingCallWait) -> BlockingCallWake { .cancelled }
+  func collectCall(_ wait: BlockingCallWait) -> BlockingCallCollect { .pending }
+  func endCall(_ wait: BlockingCallWait) {}
+}
+
 final class AsyncChannelCallsTests: XCTestCase {
   private func open() -> (CallCaller, channel: UInt64, port: UInt64) {
     let caller = CallCaller()
@@ -128,6 +145,29 @@ final class AsyncChannelCallsTests: XCTestCase {
   ) -> [UInt64] {
     let base = caller.fixture.userBase
     return [channel, request ?? base, 24, 0, 0, base + 1024, 128, 0, 0, deadline, port, key]
+  }
+
+  /// One call number carries both forms: a completion port selects the
+  /// asynchronous one, no port the blocking one.
+  func testThePortWordSelectsTheFormOfTheCall() {
+    let (caller, channel, port) = open()
+    caller.fixture.request(transaction: 77)
+    let blocking = RefusingBlockingCaller()
+    var provider = ChannelCalls(asynchronous: caller, blocking: blocking)
+
+    let withoutPort = invoke(
+      &provider, TarwinCall.channelCall, words(caller, channel: channel, port: 0, key: 0))
+    XCTAssertEqual(code(withoutPort), 2)
+    XCTAssertEqual(blocking.asked, [channel])
+    XCTAssertNil(caller.fixture.pair.peek(at: .b))
+    XCTAssertEqual(caller.fixture.calls.count, 0)
+
+    let withPort = invoke(
+      &provider, TarwinCall.channelCall, words(caller, channel: channel, port: port))
+    XCTAssertEqual(withPort.status, 0)
+    XCTAssertEqual(blocking.asked, [channel])
+    XCTAssertEqual(caller.fixture.pair.peek(at: .b)?.bytes, 24)
+    XCTAssertEqual(caller.fixture.calls.count, 1)
   }
 
   func testCallSendsTheRequestAndOwesOneCompletion() {

@@ -16,7 +16,7 @@ chains kept in the slots themselves, and never scans its slots.
 | --- | --- |
 | `TarwinIPC` | Port ring layout and parsing, the completion port, submissions, the service-call state machine, service transactions, the `Channel.call` table, the directory of ring ports a dedicated CPU polls. Depends on no scheduler. |
 | `TarwinIPCChannels` | The channel queue and channel pair, copy-on-write transfers, and the synchronous call path: receivers parked in `Service.receive`, the direct switch, active calls with their deadlines, queued calls and port waits that lend their class. |
-| `TarwinIPCObservers` | The system-call layer over both: `Port.*` calls and ring execution, the dedicated polling CPU's pass, signal observers, timer objects, `Service.*` calls, asynchronous `Object.wait`, the `Channel.call` system call. |
+| `TarwinIPCObservers` | The system-call layer over both: `Port.*` calls and ring execution, the dedicated polling CPU's pass, signal observers, timer objects, `Service.*` calls, asynchronous `Object.wait`, the `Channel.call` system call in its asynchronous and blocking forms. |
 
 A port's submission ring carries the core object operations (signal waits,
 timers, channel write, read and call) and every other asynchronous system
@@ -24,6 +24,18 @@ call by its call number. The second kind goes to
 `PortRingAsyncCallBackend` in `Sources/TarwinIPCObservers/RingExecution.swift`,
 which the package that owns the call implements; the record layout is
 `PortCallSubmission` in `Sources/TarwinIPC/PortSubmissions.swift`.
+
+`Channel.call` is one system call with two forms (`ChannelCalls` in
+`Sources/TarwinIPCObservers/BlockingChannelCalls.swift`). With a completion
+port it is asynchronous (`AsyncChannelCalls`). With a zero port word it
+blocks: `BlockingChannelCall` in `Sources/TarwinIPCChannels` switches
+directly onto a server parked on the caller's CPU, or queues the request and
+records the caller as blocked, and then finds the reply in the caller's
+response output or at the head of its end of the channel. A kernel implements
+`BlockingChannelCallCaller` by running `BlockingChannelCall.start` and
+`.collect` under its service lock; `tests/TarwinIPCTests/BlockingChannelCallTests.swift`
+has a complete one. `Service.reply` for a transaction the direct table does
+not hold goes through `BlockingChannelCall.replyQueued`.
 
 The scheduler is reached only through the three protocols in
 `Sources/TarwinIPCChannels/DirectSwitch.swift`. `SchedulerBridge.swift`

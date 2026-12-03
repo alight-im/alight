@@ -337,7 +337,9 @@ in owner-supplied storage), `Sha256` (streaming digest and HMAC), `Ipv4`,
 `BbrControl`, `CubicControl`, `PragueControl`, `TcpSegment` (segment and
 option parse into `TcpWireSegment`), `TcpReset`, `TcpReceiveCoalescing`
 (train restated in place), `TcpFastOpen` (option and cookies; the caller
-passes the keys).
+passes the keys), `IpHeader` (the one IP header writer and the checksum
+folding its transports share), `UdpOutput`, `RawOutput`, `Icmp`,
+`IcmpGeneration`, `TcpSegmentation` (one software segment per call).
 
 Not converted: every other file of `Sources/TarwinNet`. The heaviest are
 the pump and the worker (classes holding dictionaries and arrays of
