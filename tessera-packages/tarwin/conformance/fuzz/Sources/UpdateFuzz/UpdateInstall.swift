@@ -47,7 +47,7 @@ extension UpdateFuzz {
     func requiredDriver(at index: Int) -> RequiredDriver { drivers[index] }
   }
 
-  final class Snapshots: SystemSnapshotStore {
+  final class Snapshots: SystemVolumeFormatter {
     let delta: [UInt8]
     let start: SystemSnapshotStart
     /// One-based index of the sector write that fails; zero for none.
@@ -83,6 +83,21 @@ extension UpdateFuzz {
       sealed = false
       sealedGood = false
       return start
+    }
+
+    /// Every delta here extends a snapshot: a volume is emptied only for a
+    /// whole system image (29.1), never for one of these.
+    func format(slot: BootSlot) -> Bool {
+      calls += 1
+      failures.insert("volume-formatted-for-delta")
+      return false
+    }
+
+    /// The slot holds the snapshot the fixture's delta extends, and the
+    /// delta's target once the installation is published.
+    func publishedRoot(of slot: BootSlot) -> Digest256? {
+      let extent = UpdateFuzz.extent(delta)
+      return UpdateFuzz.digest(published ? extent.targetRoot : extent.baseRoot)
     }
 
     func write(sector: UInt64, _ bytes: UnsafeRawBufferPointer) -> Bool {
