@@ -410,7 +410,7 @@ public func inspectAuthenticatedSigningCandidateForExecution(
   trustStore: (UnsafeRawBufferPointer) -> LoaderSignerClass?
 ) -> InspectedImage? {
   guard
-    case .admitted(let image) = nativeImageExecutionAdmission(
+    case .admitted(let image, _) = nativeImageExecutionAdmission(
       bytes, machine: machine, addressLimit: addressLimit, finalized: finalized,
       requiresEntry: requiresEntry, architectureBaselineSupported: architectureBaselineSupported,
       trustedFeatures: trustedFeatures, processVScale: processVScale,

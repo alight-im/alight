@@ -338,6 +338,32 @@ final class ScaleBenchmarkTests: XCTestCase {
     XCTAssertLessThan(best, 1_000_000_000, "entitlement query at 100k names")
   }
 
+  func testKernelEntitlementTranslationAtScale() {
+    // A note with 20,000 names the kernel does not enforce around the ones
+    // it does: translation is one pass, a fixed number of comparisons a name.
+    let count = 20_000
+    var json = "[\"tessera.driver\""
+    for i in 0..<count { json += ",\"tessera.example.e\(String(format: "%08x", i))\"" }
+    json += ",\"tessera.network.client\",\"tessera.thread.realtime\"]"
+    let bytes = Array(json.utf8)
+    let best: UInt64 = bytes.withUnsafeBytes { raw in
+      bestOf(3) {
+        guard
+          case .granted(let granted) = kernelEntitlementTranslation(
+            canonicalJSON: raw, profile: .app)
+        else {
+          XCTFail("valid note refused")
+          return
+        }
+        XCTAssertTrue(granted.contains(.driver))
+        XCTAssertTrue(granted.contains(.networkClient))
+        XCTAssertTrue(granted.contains(.realtimeScheduling))
+        XCTAssertFalse(granted.contains(.hypervisor))
+      }
+    }
+    XCTAssertLessThan(best, 1_000_000_000, "entitlement translation of a 20k-name note")
+  }
+
   func testFilesystemVolumeKeyDerivationBoundaryAtScale() {
     // Volume-key derivation is fixed-cost kernel boundary work: one canonical
     // context write, one trusted backend invocation and one object mint. It

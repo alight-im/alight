@@ -191,9 +191,10 @@ func inspectSigningCandidateForCPUWithRoot(
     targetSVecIsAdmitted(
       UnsafeRawBufferPointer(rebasing: bytes[target]), machine: machine,
       processVScale: processVScale),
-    entitlementGrantsWithinPolicy(
-      UnsafeRawBufferPointer(rebasing: bytes[entitlements]),
-      authorizedEntitlements: authorizedEntitlements)
+    entitlements.lowerBound >= 0, entitlements.upperBound <= bytes.count,
+    admittedKernelEntitlements(
+      UnsafeRawBufferPointer(rebasing: bytes[entitlements]), profile: bytes[profile.lowerBound],
+      authorizedEntitlements: authorizedEntitlements) != nil
   else { return nil }
   return (image, signingRoot)
 }

@@ -174,6 +174,8 @@ extension HostedMachine {
   @discardableResult
   public func powerOff() -> Bool {
     guard isReset else { return false }
+    // Before the release, so a CPU about to halt for the reset sees it.
+    resetState.storeSeqCst(Self.poweredOff)
     releaseEveryStoppedCPU()
     return true
   }

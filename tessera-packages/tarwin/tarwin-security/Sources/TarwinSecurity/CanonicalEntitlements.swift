@@ -312,50 +312,127 @@ public struct CanonicalEntitlementIndex {
   }
 }
 
-private func canonicalIndexContains(
-  _ signed: CanonicalEntitlementIndex, wireName: StaticString
-) -> Bool {
-  // StaticString bytes have process lifetime, so this buffer borrow is both
-  // exact and allocation-free. The signed index remains the only input whose
-  // lifetime the caller must pin.
-  let name = UnsafeBufferPointer(
-    start: wireName.utf8Start, count: wireName.utf8CodeUnitCount)
-  return signed.contains(utf8Name: name)
+/// Note 7's profile byte (IMAGE-WIRE): which trust and entitlement rules an
+/// image is held to.
+public enum SignedImageProfile: UInt8, Equatable, Sendable {
+  case app = 0
+  case system = 1
+  case driver = 2
+  case kernel = 3
 }
 
-/// Translate the signed canonical entitlement array into the kernel's fixed
-/// entitlement mask. Unknown and Ember names remain string-granted authority;
-/// they are not silently dropped, but they do not set unrelated mask bits.
-/// The eight section 25.4 names are unrolled rather than stored in a Swift
-/// array: this mask translation is kernel admission code and must not make a
-/// heap allocation to describe its own constant table.
-public func kernelEntitlementMask(_ signed: CanonicalEntitlementIndex) -> UInt64 {
+/// The kernel's reading of one signed entitlement note.
+public enum KernelEntitlementTranslation: Equatable, Sendable {
+  /// The note's kernel-enforced grants, one bit per `KernelEntitlement`.
+  case granted(KernelEntitlements)
+  /// The bytes are not a canonical entitlement array.
+  case malformed
+  /// The note names an entitlement its image's profile may never carry
+  /// (section 25.4: `tessera.network.raw` is granted only to system images).
+  case notPermittedForProfile
+}
+
+/// The one table of section 25.4 names the kernel itself enforces, with the
+/// bit each sets, in canonical (byte) order. Names outside it (Ember's, a
+/// service's) set no bit: they stay string-granted authority answered by
+/// exact-name queries. It is a switch rather than an array because this is
+/// admission code and may not allocate to describe its own constants.
+private func governedEntitlement(_ position: Int) -> (StaticString, KernelEntitlement)? {
+  switch position {
+  case 0: return ("tessera.driver", .driver)
+  case 1: return ("tessera.hypervisor", .hypervisor)
+  case 2: return ("tessera.memory.extended-limit", .extendedMemoryLimit)
+  case 3: return ("tessera.network.client", .networkClient)
+  case 4: return ("tessera.network.local", .networkLocal)
+  case 5: return ("tessera.network.raw", .networkRaw)
+  case 6: return ("tessera.network.server", .networkServer)
+  case 7: return ("tessera.network.vpn", .networkVPN)
+  // TW-025: section 25.4's name and LibTessera's name are one entitlement.
+  case 8: return ("tessera.scheduling.realtime", .realtimeScheduling)
+  case 9: return ("tessera.thread.realtime", .realtimeScheduling)
+  case 10: return ("tessera.tir.dynamic", .dynamicTIR)
+  default: return nil
+  }
+}
+
+/// Matches the names of one canonical array, presented in their canonical
+/// order, against the governed table. Both sequences ascend, so the whole
+/// array costs one comparison a name plus the table's length.
+private struct GovernedEntitlementMatcher {
+  private var position = 0
+
+  mutating func match(
+    _ bytes: UnsafeRawBufferPointer, _ name: Range<Int>
+  ) -> KernelEntitlement? {
+    while let (wireName, entitlement) = governedEntitlement(position) {
+      // StaticString bytes have process lifetime, so this borrow is exact
+      // and allocation-free.
+      let order = compareDecodedEntitlement(
+        bytes, name,
+        plain: UnsafeBufferPointer(
+          start: wireName.utf8Start, count: wireName.utf8CodeUnitCount))
+      if order < 0 { return nil }
+      position += 1
+      if order == 0 { return entitlement }
+    }
+    return nil
+  }
+}
+
+private func kernelEntitlementPermitted(
+  _ entitlement: KernelEntitlement, profile: SignedImageProfile
+) -> Bool {
+  switch entitlement {
+  case .networkRaw: return profile == .system
+  default: return true
+  }
+}
+
+/// Translate a signed canonical entitlement array (note 3) into the kernel's
+/// fixed entitlement mask, in one pass and without allocating. The array is
+/// validated to its end; a note naming an entitlement its profile may not
+/// carry is refused whole rather than read with that name dropped, so an
+/// image never runs with less authority than its signature states.
+public func kernelEntitlementTranslation(
+  canonicalJSON bytes: UnsafeRawBufferPointer, profile: SignedImageProfile
+) -> KernelEntitlementTranslation {
+  guard var cursor = CanonicalEntitlementCursor(bytes) else { return .malformed }
   var mask: UInt64 = 0
-  if canonicalIndexContains(signed, wireName: "tessera.tir.dynamic") {
-    mask |= UInt64(1) << KernelEntitlement.dynamicTIR.rawValue
+  var permitted = true
+  var governed = GovernedEntitlementMatcher()
+  while true {
+    switch cursor.next() {
+    case .value(let name):
+      guard let entitlement = governed.match(bytes, name) else { continue }
+      if !kernelEntitlementPermitted(entitlement, profile: profile) { permitted = false }
+      mask |= UInt64(1) << entitlement.rawValue
+    case .end:
+      return permitted ? .granted(KernelEntitlements(mask: mask)) : .notPermittedForProfile
+    case .invalid:
+      return .malformed
+    }
   }
-  if canonicalIndexContains(signed, wireName: "tessera.network.client") {
-    mask |= UInt64(1) << KernelEntitlement.networkClient.rawValue
+}
+
+/// The same translation over an already validated index. Nil when the note
+/// names an entitlement the profile may not carry.
+public func kernelEntitlementMask(
+  _ signed: CanonicalEntitlementIndex, profile: SignedImageProfile
+) -> UInt64? {
+  signed.kernelMask(profile: profile)
+}
+
+extension CanonicalEntitlementIndex {
+  fileprivate func kernelMask(profile: SignedImageProfile) -> UInt64? {
+    var mask: UInt64 = 0
+    var governed = GovernedEntitlementMatcher()
+    for name in names {
+      guard let entitlement = governed.match(bytes, name) else { continue }
+      guard kernelEntitlementPermitted(entitlement, profile: profile) else { return nil }
+      mask |= UInt64(1) << entitlement.rawValue
+    }
+    return mask
   }
-  if canonicalIndexContains(signed, wireName: "tessera.network.server") {
-    mask |= UInt64(1) << KernelEntitlement.networkServer.rawValue
-  }
-  if canonicalIndexContains(signed, wireName: "tessera.network.local") {
-    mask |= UInt64(1) << KernelEntitlement.networkLocal.rawValue
-  }
-  if canonicalIndexContains(signed, wireName: "tessera.network.vpn") {
-    mask |= UInt64(1) << KernelEntitlement.networkVPN.rawValue
-  }
-  if canonicalIndexContains(signed, wireName: "tessera.hypervisor") {
-    mask |= UInt64(1) << KernelEntitlement.hypervisor.rawValue
-  }
-  if canonicalIndexContains(signed, wireName: "tessera.scheduling.realtime") {
-    mask |= UInt64(1) << KernelEntitlement.realtimeScheduling.rawValue
-  }
-  if canonicalIndexContains(signed, wireName: "tessera.memory.extended-limit") {
-    mask |= UInt64(1) << KernelEntitlement.extendedMemoryLimit.rawValue
-  }
-  return mask
 }
 
 private let emberEntitlementPrefix: StaticString = "tessera.ember."

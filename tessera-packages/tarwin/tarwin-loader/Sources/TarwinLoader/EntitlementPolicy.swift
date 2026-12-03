@@ -16,3 +16,25 @@ public func entitlementGrantsWithinPolicy(
   canonicalEntitlementArraysSubset(
     grants: grants, authorizedEntitlements: authorizedEntitlements)
 }
+
+/// The kernel entitlements an image is admitted with (Tarwin.md sections 7.2
+/// and 25.4): its signed note 3, held to the signer's authorized policy and to
+/// what its note 7 profile may carry, as the mask process creation intersects
+/// with the job ceiling. Nil refuses the image: the note is malformed, claims
+/// a grant outside the policy, or names an entitlement its profile may never
+/// hold (`tessera.network.raw` outside a system image). `profile` is note 7's
+/// first byte.
+///
+/// The mask is derived here, from the bytes the signature covers, so that no
+/// caller supplies a process's entitlement word from any other source.
+public func admittedKernelEntitlements(
+  _ grants: UnsafeRawBufferPointer, profile: UInt8,
+  authorizedEntitlements: UnsafeRawBufferPointer
+) -> KernelEntitlements? {
+  guard let profile = SignedImageProfile(rawValue: profile),
+    entitlementGrantsWithinPolicy(grants, authorizedEntitlements: authorizedEntitlements),
+    case .granted(let entitlements) = kernelEntitlementTranslation(
+      canonicalJSON: grants, profile: profile)
+  else { return nil }
+  return entitlements
+}

@@ -92,6 +92,16 @@ the code it would run on hardware in its host tests:
   one zeroes, and the reset indication the next boot (a new machine on the
   same domain) reads once. A watchdog expiry is such a reset.
   `HostedPanicHardware` is the hardware half of `PanicPlatform`.
+- System suspend (sections 26.1 and 26.2): `parkSecondaryCPUs` parks
+  every other running CPU in its deepest idle state, where it executes
+  nothing and takes no interrupt until `resumeSecondaryCPUs`;
+  `enterMemorySelfRefresh` is refused unless every other CPU is parked and
+  keeps any CPU from coming online while it lasts. `waitForWake` is the
+  suspending CPU's idle: only a wake source ends it, which is a line or
+  message vector marked with `setWakeCapable`, the machine's wake alarm
+  (`armWakeAlarm`), an inter-processor or non-maskable interrupt, a
+  `kickWake` left by another CPU, or a reset. `HostedSuspendHardware` is
+  the hardware half of `SuspendPlatform` in tarwin-power.
 - `HostedAddressSpace` and `HostedUserCopy`: user pages over host memory,
   checked access that fails instead of faulting, per-CPU translation
   caches tagged by space, invalidation by inter-processor interrupt.
