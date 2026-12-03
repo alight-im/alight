@@ -334,4 +334,251 @@ final class HostedDeepTimerMachineTests: XCTestCase {
     _ = machine.sendReschedule(to: 1)
     remote.join()
   }
+
+  // MARK: Two CPUs, one machine sleep and resume
+
+  /// System sleep is machine-complete only after every CPU has disarmed its
+  /// architectural comparator, and resume is complete only after every CPU
+  /// has reprogrammed its own comparator in the new epoch. The timer used
+  /// here needs the same compare word after the sleep as before it, while
+  /// the machine really withdrew that program for the suspended idle; a
+  /// lane that confused its bookkeeping with hardware state would leave the
+  /// timer silent at the deadline. Monotonic stands still across the sleep
+  /// while Boot and the hosted counter advance together.
+  func testMachineSuspendResumeDisarmsAndRepairsEveryComparator() throws {
+    let machine = try XCTUnwrap(HostedMachine(cpuCount: 2, counter: .manual(start: 0)))
+    let log = InterruptLog()
+    machine.setInterruptHandler { interrupt in log.add(cpu: interrupt.cpu, source: interrupt.source) }
+    let page = UnsafeMutableRawBufferPointer.allocate(byteCount: 16_384, alignment: 16_384)
+    defer { page.deallocate() }
+    let clock = try XCTUnwrap(makeClock(page: page))
+    let rendezvous = try XCTUnwrap(makeRendezvous(cpuCount: 2))
+    let rig = try XCTUnwrap(MachineClockRig(clock: clock, rendezvous: rendezvous))
+    let storage0 = try XCTUnwrap(LaneStorage(laneIdentitiesBase: 11, utcIdentity: 101))
+    let storage1 = try XCTUnwrap(LaneStorage(laneIdentitiesBase: 1_011, utcIdentity: 202))
+
+    let initial = try XCTUnwrap(
+      clock.pointee.withKernelClocks(counter: 0) { clocks, _ in clocks })
+    let deadline = 10 * second
+    _ = try XCTUnwrap(
+      storage0.lane.pointee.arm(
+        on: .boot, deadline: deadline, clock: initial, counter: 0,
+        tolerance: .strict, cookie: 110, wakeSource: true))
+    _ = try XCTUnwrap(
+      storage1.lane.pointee.arm(
+        on: .boot, deadline: deadline, clock: initial, counter: 0,
+        tolerance: .strict, cookie: 210, wakeSource: true))
+
+    // Both lanes owe the same Boot wake instant. The independent alarm is
+    // programmed from the package sleep plan, not rederived by the test.
+    var owed = SystemSleepTimers()
+    storage0.lane.pointee.includeSleepTimers(in: &owed, clock: initial, counter: 0)
+    storage1.lane.pointee.includeSleepTimers(in: &owed, clock: initial, counter: 0)
+    guard case .alarm(let wakeAlarm, let wakeBoot) = deepSleepClockPlan(
+      clock: initial, counter: 0, owed: owed)
+    else {
+      XCTFail("two admissible Boot wake timers must produce one alarm")
+      return
+    }
+    XCTAssertEqual(wakeBoot, deadline)
+    XCTAssertEqual(wakeAlarm, deadline, "Boot and counter ticks begin one to one")
+
+    enum ServePhase: UInt64 {
+      case none = 0
+      case suspend = 1
+      case resume = 2
+    }
+    let phase = Atomic<UInt64>(ServePhase.none.rawValue)
+    let done = Atomic<Bool>(false)
+    let ready = Atomic<Bool>(false)
+    let suspendServiced = Atomic<UInt64>(0)
+    let resumeServiced = Atomic<UInt64>(0)
+    let remoteDisarmed = Atomic<Bool>(false)
+    let remoteStorage = storage1
+
+    // CPU 1 owns only its own lane. While the machine is awake it services
+    // clock rendezvous tickets; while it is suspend-parked the machine
+    // itself stops the thread inside the park interrupt exactly as hardware
+    // stops executing the CPU.
+    let remote = try XCTUnwrap(machine.start(cpu: 1) {
+      machine.restoreInterrupts(0)
+      var hardware = HostedDeadlineTimerHardware(machine: machine)
+      if let snapshot = rig.clock.pointee.withKernelClocks(
+        counter: hardware.readCounter(), { clocks, _ in clocks }) {
+        _ = remoteStorage.lane.pointee.replanComparator(clock: snapshot, hardware: &hardware)
+      }
+      ready.store(true, ordering: .releasing)
+      while !done.load(ordering: .acquiring) {
+        machine.waitForInterrupt()
+        guard rig.rendezvous.pointee.requestedRefresh(on: 1) != nil else { continue }
+        switch phase.load(ordering: .acquiring) {
+        case ServePhase.suspend.rawValue:
+          let outcome = deepServeClockSuspend(
+            on: 1, lane: &remoteStorage.lane.pointee, hardware: &hardware,
+            rendezvous: rig.rendezvous.pointee)
+          if case .acknowledged(let ticket, let disarmed) = outcome {
+            remoteDisarmed.store(disarmed, ordering: .releasing)
+            suspendServiced.store(ticket, ordering: .releasing)
+          }
+        case ServePhase.resume.rawValue:
+          let outcome = deepServeClockResumeRefresh(
+            on: 1, clock: rig.clock.pointee, lane: &remoteStorage.lane.pointee,
+            hardware: &hardware, rendezvous: rig.rendezvous.pointee)
+          if case .acknowledged(let ticket, _) = outcome {
+            resumeServiced.store(ticket, ordering: .releasing)
+          }
+        default:
+          continue
+        }
+      }
+    })
+    defer {
+      done.store(true, ordering: .releasing)
+      _ = machine.sendReschedule(to: 1)
+      remote.join()
+    }
+
+    let readyDeadline = Date(timeIntervalSinceNow: 10)
+    while !ready.load(ordering: .acquiring), Date() < readyDeadline { usleep(200) }
+    XCTAssertTrue(ready.load(ordering: .acquiring), "CPU 1 programmed its initial timer")
+
+    // CPU 0 remains resident for the whole machine transition. Leaving and
+    // re-entering would itself discard the hosted comparator, which is not
+    // the evidence this test is taking.
+    try machine.run(cpu: 0) {
+      machine.restoreInterrupts(0)
+      var hardware = HostedDeadlineTimerHardware(machine: machine)
+      XCTAssertEqual(
+        storage0.lane.pointee.replanComparator(clock: initial, hardware: &hardware),
+        .armed(counter: deadline, changed: true, uncertain: false))
+      let before = try XCTUnwrap(rig.clock.pointee.read(counter: { hardware.readCounter() }))
+      let targets = [0, 1]
+
+      func finishRendezvous(_ ticket: UInt64, alreadyComplete: Bool) -> DeepClockRefreshCompletion {
+        if alreadyComplete { return .complete(ticket) }
+        var completion = rig.rendezvous.pointee.completion()
+        let waitDeadline = Date(timeIntervalSinceNow: 10)
+        while Date() < waitDeadline {
+          if case .complete = completion { break }
+          usleep(500)
+          completion = rig.rendezvous.pointee.completion()
+        }
+        return completion
+      }
+
+      // The suspend publication is irreversible: both CPUs must acknowledge
+      // comparator disarm before the machine may park the secondary.
+      phase.store(ServePhase.suspend.rawValue, ordering: .releasing)
+      let suspendResult = targets.withUnsafeBufferPointer { targetBuffer in
+        unsafe deepSuspendClockAndDisarmMachine(
+          clock: &rig.clock.pointee, lane: &storage0.lane.pointee,
+          hardware: &hardware, authorizedBy: powerResource,
+          rendezvous: rig.rendezvous.pointee,
+          initiatingCpu: 0, targets: targetBuffer,
+          kick: { cpu, _ in machine.sendReschedule(to: cpu) })
+      }
+      let suspendTicket: UInt64
+      let suspendAlreadyComplete: Bool
+      switch suspendResult {
+      case .complete(let ticket, let localDisarmed):
+        XCTAssertTrue(localDisarmed)
+        suspendTicket = ticket
+        suspendAlreadyComplete = true
+      case .pending(let ticket, let localDisarmed):
+        XCTAssertTrue(localDisarmed)
+        suspendTicket = ticket
+        suspendAlreadyComplete = false
+      default:
+        XCTFail("the suspend rendezvous did not start: \(suspendResult)")
+        return
+      }
+      XCTAssertEqual(
+        finishRendezvous(suspendTicket, alreadyComplete: suspendAlreadyComplete),
+        .complete(suspendTicket))
+      XCTAssertEqual(suspendServiced.load(ordering: .acquiring), suspendTicket)
+      XCTAssertTrue(remoteDisarmed.load(ordering: .acquiring))
+      XCTAssertNil(rig.clock.pointee.read(counter: { hardware.readCounter() }),
+        "process clock reads are absent while the machine sleeps")
+
+      // Park the secondary, put memory in self-refresh and enter the boot
+      // CPU's deepest idle. The timer's alarm is armed for 10 s, but an
+      // external wake at 5 s ends this sleep early; the not-yet-due timer
+      // must still be reprogrammed after resume.
+      XCTAssertTrue(machine.parkSecondaryCPUs(withinHostNanos: second))
+      XCTAssertTrue(machine.enterMemorySelfRefresh())
+      let stoppedAt = machine.counter()
+      XCTAssertTrue(machine.armWakeAlarm(wakeAlarm, target: 0))
+      let prior = machine.maskInterrupts()
+      let waker = Thread {
+        usleep(20_000)
+        machine.advanceCounter(by: 5 * second)
+        _ = machine.kickWake(0)
+      }
+      waker.start()
+      machine.waitForWake()
+      machine.restoreInterrupts(prior)
+      machine.cancelWakeAlarm()
+      let slept = machine.counter() - stoppedAt
+      XCTAssertEqual(slept, 5 * second)
+      XCTAssertTrue(machine.exitMemorySelfRefresh())
+      XCTAssertTrue(machine.resumeSecondaryCPUs())
+
+      // Resume completion is exact remote repair evidence. CPU 1's lane
+      // publishes the same Boot deadline in the new epoch and programs its
+      // own comparator before its acknowledgment can complete the ticket.
+      phase.store(ServePhase.resume.rawValue, ordering: .releasing)
+      let resumeResult = targets.withUnsafeBufferPointer { targetBuffer in
+        unsafe deepResumeClockAndRefreshMachine(
+          sleptNS: slept, clock: &rig.clock.pointee, lane: &storage0.lane.pointee,
+          hardware: &hardware, authorizedBy: powerResource,
+          rendezvous: rig.rendezvous.pointee,
+          initiatingCpu: 0, targets: targetBuffer,
+          kick: { cpu, _ in machine.sendReschedule(to: cpu) })
+      }
+      let resumeTicket: UInt64
+      let resumeAlreadyComplete: Bool
+      switch resumeResult {
+      case .complete(let ticket, let local):
+        XCTAssertTrue(local.publicationsCurrent)
+        XCTAssertEqual(
+          local.comparator, .armed(counter: deadline, changed: true, uncertain: false))
+        resumeTicket = ticket
+        resumeAlreadyComplete = true
+      case .pending(let ticket, let local):
+        XCTAssertTrue(local.publicationsCurrent)
+        XCTAssertEqual(
+          local.comparator, .armed(counter: deadline, changed: true, uncertain: false))
+        resumeTicket = ticket
+        resumeAlreadyComplete = false
+      default:
+        XCTFail("the resume rendezvous did not start: \(resumeResult)")
+        return
+      }
+      XCTAssertEqual(
+        finishRendezvous(resumeTicket, alreadyComplete: resumeAlreadyComplete),
+        .complete(resumeTicket))
+      XCTAssertEqual(resumeServiced.load(ordering: .acquiring), resumeTicket)
+
+      let after = try XCTUnwrap(rig.clock.pointee.read(counter: { hardware.readCounter() }))
+      XCTAssertEqual(after.monotonic, before.monotonic)
+      XCTAssertEqual(after.boot, before.boot + slept)
+
+      // Neither comparator may fire before the closing window. At exactly
+      // that window both machines deliver independently: the program was
+      // present on each CPU even though its value is unchanged from before
+      // the sleep.
+      machine.advanceCounter(by: deadline - machine.counter() - 1)
+      machine.pollInterrupts()
+      usleep(20_000)
+      XCTAssertEqual(log.timerCount(for: 0), 0)
+      XCTAssertEqual(log.timerCount(for: 1), 0)
+
+      machine.advanceCounter(by: 1)
+      machine.pollInterrupts()
+      let fireDeadline = Date(timeIntervalSinceNow: 10)
+      while log.timerCount(for: 1) == 0, Date() < fireDeadline { usleep(200) }
+      XCTAssertEqual(log.timerCount(for: 0), 1)
+      XCTAssertEqual(log.timerCount(for: 1), 1)
+    }
+  }
 }
