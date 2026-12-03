@@ -14,11 +14,25 @@ public struct BootSetClaims: Equatable, Sendable {
   /// The slot the boot set's signed configuration names: `tarboot` boots
   /// it from that slot only.
   public let slot: BootSlot
+  /// The digest the boot set's archive records for its kernel image, when
+  /// the verifier reads the archive's members (`PlatformTrainAuthority` does). A train whose
+  /// manifest names another kernel is refused.
+  public let kernel: Digest256?
 
-  public init(securityVersion: UInt64, systemRoot: Digest256, slot: BootSlot) {
+  public init(
+    securityVersion: UInt64, systemRoot: Digest256, slot: BootSlot, kernel: Digest256? = nil
+  ) {
     self.securityVersion = securityVersion
     self.systemRoot = systemRoot
     self.slot = slot
+    self.kernel = kernel
+  }
+
+  /// Whether these claims are the boot set `manifest` describes, for `slot`.
+  public func describe(_ manifest: TrainManifest, slot: BootSlot) -> Bool {
+    if let kernel, kernel != manifest.kernelDigest { return false }
+    return securityVersion == manifest.securityVersion && systemRoot == manifest.targetRoot
+      && self.slot == slot && manifest.slot == slot
   }
 }
 
@@ -176,8 +190,7 @@ public func verifyTrain<A: TrainAuthority, D: RequiredDriverInventory>(
   case 2: return (nil, nil, .bootSetRollback)
   default: return (nil, nil, .bootSetSignature)
   }
-  guard let claims, claims.securityVersion == manifest.securityVersion,
-    claims.systemRoot == manifest.targetRoot, claims.slot == manifest.slot
+  guard let claims, claims.describe(manifest, slot: manifest.slot)
   else { return (nil, nil, .bootSetMismatch) }
   guard UInt64(deltaBytes.count) == manifest.deltaSize,
     SHA256.hash(deltaBytes) == manifest.deltaDigest

@@ -350,11 +350,14 @@ table's slots, generations and keyed 4-tuple index; `ConnectionTable` keeps
 only the connections beside it), `TcpReceive` (`TcpReassembly`: stream
 reassembly in the owner's ring and run words, NET-039), `IpReassembly`
 (fragment reassembly in the owner's words: keyed datagram index, one
-record per datagram with unit bitmaps, NET-040).
+record per datagram with unit bitmaps, NET-040), `Neighbors`
+(`LinkAddress`, `NeighborLink` writing ARP and neighbor-discovery frames,
+and `NeighborCache`: keyed index, deadline heap and stale list in the
+owner's words, NET-041).
 
 Not converted: every other file of `Sources/TarwinNet`. The heaviest are
 the pump and the worker (classes holding dictionaries and arrays of
 connections, mailboxes and queued packets), the connection (send and
-receive queues), the MPTCP session, the Ethernet link and neighbor state,
-reassembly and the endpoint mailboxes. They reach converted code through
+receive queues), the MPTCP session, the Ethernet link, router discovery and group
+membership, and the endpoint mailboxes. They reach converted code through
 `LegacyArrayForms.swift`.

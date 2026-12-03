@@ -1038,3 +1038,154 @@ public struct UdpInput {
     }
   }
 }
+
+extension LinkAddress {
+  /// The address a 6-byte array spells; nil for any other length.
+  public init?(_ bytes: [UInt8]) {
+    guard bytes.count == 6, let address = bytes.withPacketBytes({ LinkAddress($0) }) else {
+      return nil
+    }
+    self = address
+  }
+
+  public var bytes: [UInt8] { (0..<6).map { self[$0] } }
+}
+
+func unicastMac(_ m: [UInt8]) -> Bool { LinkAddress(m)?.isUnicast ?? false }
+
+func validNextHop(_ ip: [UInt8]) -> Bool { NetAddress(ip).map { validNextHop($0) } ?? false }
+
+func solicited(_ target: [UInt8]) -> [UInt8] {
+  guard let address = NetAddress(target), address.isV6 else {
+    preconditionFailure("solicited-node address of a non-IPv6 address")
+  }
+  return solicited(address).bytes
+}
+
+func multicastMac(_ ip: [UInt8]) -> [UInt8] {
+  guard let address = NetAddress(ip), address.isV6 else {
+    preconditionFailure("Ethernet group address of a non-IPv6 address")
+  }
+  return multicastMac(address).bytes
+}
+
+func ndSum(_ b: [UInt8], _ n: Int) -> UInt32 { b.withPacketBytes { ndSum($0, n) } }
+
+struct NdArrayOptions { let link: [UInt8]? }
+
+func ndOptions(_ b: [UInt8], type: UInt8) -> NdArrayOptions? {
+  b.withPacketBytes { ndOptions($0, type: type) }.map { NdArrayOptions(link: $0.link?.bytes) }
+}
+
+/// One frame written by `body` into a buffer of the longest neighbor frame.
+private func neighborFrame(_ body: (inout PacketWriter) -> Bool) -> [UInt8]? {
+  var bytes = [UInt8](repeating: 0, count: NeighborLink.frameBytes)
+  let count: Int? = bytes.withUnsafeMutableBytes {
+    var writer = PacketWriter($0)
+    return body(&writer) ? writer.count : nil
+  }
+  guard let count else { return nil }
+  bytes.removeLast(bytes.count - count)
+  return bytes
+}
+
+/// `NeighborLink` over array addresses and frames.
+public struct NeighborInterface: Equatable {
+  public let mac: [UInt8], address: [UInt8]
+  let link: NeighborLink
+  public init?(mac: [UInt8], address: [UInt8]) {
+    guard let linkAddress = LinkAddress(mac), let netAddress = NetAddress(address),
+      let link = NeighborLink(mac: linkAddress, address: netAddress)
+    else { return nil }
+    self.mac = mac
+    self.address = address
+    self.link = link
+  }
+  public func probe(_ target: [UInt8]) -> [UInt8]? {
+    guard let target = NetAddress(target) else { return nil }
+    return neighborFrame { link.writeProbe(target, into: &$0) }
+  }
+  public func refreshProbe(_ target: [UInt8], mac peerMac: [UInt8]) -> [UInt8]? {
+    guard let target = NetAddress(target), let peer = LinkAddress(peerMac) else { return nil }
+    return neighborFrame { link.writeRefreshProbe(target, mac: peer, into: &$0) }
+  }
+  public func reply(_ b: [UInt8]) -> [UInt8]? {
+    neighborFrame { out in b.withPacketBytes { link.writeReply(to: $0, into: &out) } }
+  }
+}
+
+public enum NeighborStep: Equatable {
+  case send([UInt8])
+  case resolved([UInt8])
+  case waiting, unavailable
+}
+
+/// `NeighborCache` owning its storage, over array addresses and frames.
+/// Copies name the same cache.
+public struct NeighborTable {
+  private final class Storage {
+    let words: UnsafeMutableBufferPointer<UInt64>
+    init(words count: Int) { words = .allocate(capacity: count) }
+    deinit { words.deallocate() }
+  }
+  public let interface: NeighborInterface
+  private let storage: Storage
+  private let core: NeighborCache
+
+  /// `key` keys the neighbor index; the composition draws it from its
+  /// entropy source.
+  public init?(
+    interface: NeighborInterface, limit: Int, retryNs: UInt64, reachableNs: UInt64,
+    attempts: Int = 3, delayNs: UInt64 = 5_000_000_000, key: (UInt64, UInt64) = (0, 0)
+  ) {
+    guard let count = NeighborCache.storageWords(limit: limit) else { return nil }
+    let storage = Storage(words: count)
+    guard
+      let core = NeighborCache(
+        formatting: storage.words, link: interface.link, limit: limit, retryNs: retryNs,
+        reachableNs: reachableNs, attempts: attempts, delayNs: delayNs, key: key)
+    else { return nil }
+    self.interface = interface
+    self.storage = storage
+    self.core = core
+  }
+
+  public mutating func state(of ip: [UInt8], now: UInt64) -> NeighborReachability? {
+    guard let ip = NetAddress(ip) else { return nil }
+    return core.state(of: ip, now: now)
+  }
+
+  public mutating func resolve(_ ip: [UInt8], now: UInt64) -> NeighborStep {
+    guard let ip = NetAddress(ip) else { return .unavailable }
+    var step = NeighborResolution.unavailable
+    let frame = neighborFrame {
+      step = core.resolve(ip, now: now, into: &$0)
+      return step == .send
+    }
+    switch step {
+    case .send: return frame.map { .send($0) } ?? .unavailable
+    case .resolved(let mac): return .resolved(mac.bytes)
+    case .waiting: return .waiting
+    case .unavailable: return .unavailable
+    }
+  }
+
+  /// One send step for every probe due at `now`, in deadline order.
+  public mutating func service(now: UInt64) -> [NeighborStep] {
+    guard core.startService(now: now) else { return [] }
+    var out: [NeighborStep] = []
+    while let frame = neighborFrame({ core.serviceNext(into: &$0) }) { out.append(.send(frame)) }
+    return out
+  }
+
+  public func nextDeadline() -> UInt64? { core.nextDeadline() }
+
+  public mutating func confirm(_ frame: [UInt8], now: UInt64) -> Bool {
+    frame.withPacketBytes { core.confirm($0, now: now) }
+  }
+
+  public mutating func confirmReachability(_ ip: [UInt8], now: UInt64) -> Bool {
+    guard let ip = NetAddress(ip) else { return false }
+    return core.confirmReachability(ip, now: now)
+  }
+}
