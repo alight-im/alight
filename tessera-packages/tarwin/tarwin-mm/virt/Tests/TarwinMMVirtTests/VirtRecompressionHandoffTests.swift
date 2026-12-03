@@ -116,6 +116,13 @@ final class VirtRecompressionHandoffTests: XCTestCase {
               let sourceIdentity = virtBackingIdentity(of: backingBefore, object: object, page: 0)
 
               withVirtRecompressionDirector { director in
+                // A fault admitted against the old compressed epoch but not
+                // yet published is exactly the race the transfer completion
+                // must invalidate: it may never publish storage whose owning
+                // object entry has moved to the replacement generation.
+                guard let inflightAdmission = director.handoffs.openForPublication(
+                  sourceIdentity, kind: .compressed, lease: nil)
+                else { return XCTFail("in-flight admission") }
                 for index in 0..<33 {
                   XCTAssertTrue(
                     admitRecompressionTranslation(
@@ -188,6 +195,7 @@ final class VirtRecompressionHandoffTests: XCTestCase {
                   pool.accessAge(replacement) ?? 255, machineColdnessThresholds().coldest)
                 XCTAssertEqual(director.shares.activeCount(), 0)
                 XCTAssertNil(director.handoffs.snapshot(of: sourceIdentity))
+                XCTAssertFalse(director.handoffs.publish(inflightAdmission, write: false))
               }
             }
           }

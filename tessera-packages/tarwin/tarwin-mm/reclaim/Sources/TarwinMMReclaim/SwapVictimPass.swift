@@ -29,14 +29,26 @@ public struct SwapVictimBatchEvidence: Equatable, Sendable {
   /// Age of the victim segment's coldest live block after the batch, 255
   /// when empty — `compressedSegmentColdestAge`'s exact contract.
   public var coldestAge: UInt8
+  /// Candidate selections whose bounded coordination work did not permit
+  /// conversion. In swap these selections are already inside
+  /// `report.attempted`, whose contract counts owner candidates selected;
+  /// this separate count is coordination evidence, never extra quantum.
+  public var blocked: UInt32
+  /// Coordination completion or cancellation refusals after conversion work.
+  /// These are invariant failures of the caller's backing-ownership join, not
+  /// compressed-owner conversion failures.
+  public var transferFinishRefusals: UInt32
 
   public init(
-    report: ObjectSwapBatchReport, liveBytes: UInt32, pageCount: UInt32, coldestAge: UInt8
+    report: ObjectSwapBatchReport, liveBytes: UInt32, pageCount: UInt32, coldestAge: UInt8,
+    blocked: UInt32 = 0, transferFinishRefusals: UInt32 = 0
   ) {
     self.report = report
     self.liveBytes = liveBytes
     self.pageCount = pageCount
     self.coldestAge = coldestAge
+    self.blocked = blocked
+    self.transferFinishRefusals = transferFinishRefusals
   }
 }
 
@@ -67,6 +79,14 @@ public struct SwapVictimPassReport: Equatable, Sendable {
   /// refused. Failure is pass-global — slot, backing or owner-invariant state
   /// no colder victim can cure — so a failed batch never rotates.
   public var failed: UInt32 = 0
+  /// Victim selections whose bounded revocation or backing-coordination work
+  /// did not permit conversion. These are already included in `attempted`
+  /// because swap counts selected owner candidates; they end the pass so one
+  /// serialized quantum cannot become several revocation quanta by rotating
+  /// to another victim.
+  public var blocked: UInt32 = 0
+  /// Coordination completion or cancellation refusals across victim batches.
+  public var transferFinishRefusals: UInt32 = 0
   /// No victim in the pool reached the swap threshold: the rung's honest
   /// pool-wide exhaustion evidence for the ladder.
   public var exhaustedVictims: Bool = false
@@ -82,7 +102,7 @@ public struct SwapVictimPassReport: Equatable, Sendable {
 }
 
 /// Execute one bounded victim-ordered swap write-out pass. At most `blocks`
-/// conversions are attempted across all victims, clamped to
+/// owner candidates are selected across all victims, clamped to
 /// `swapBatchExecutionLimit`: the pass quantum does not grow with the pool's
 /// segment count, and larger deficits are met by repeated pressure passes
 /// against fresh availability rather than by one unbounded sweep.
@@ -101,8 +121,11 @@ public struct SwapVictimPassReport: Equatable, Sendable {
 ///    cannot decrease inside one serialized pass and batches already loop to
 ///    budget or exhaustion internally, reselection is zero-progress evidence
 ///    and ends the pass exactly rather than spinning;
-/// 5. a conversion failure ends the pass: slot space, backing geometry and
-///    owner invariants are pass-global, and a colder victim cannot cure them.
+/// 5. a conversion failure, coordination-blocked victim or transfer-edge
+///    refusal ends the pass: slot space, backing geometry and owner
+///    invariants are pass-global, while immediate victim rotation would either
+///    reselect the same blockage or spend another revocation quantum in the
+///    same serialized pass.
 ///
 /// The pass never scans memory: victim selection is over the directory's
 /// fixed segment records, and the per-victim work is the batch's own bounded
@@ -141,6 +164,8 @@ public func executeSwapVictimPass(
     }
     report.attempted += evidence.report.attempted
     report.swapped += evidence.report.swapped
+    report.blocked += evidence.blocked
+    report.transferFinishRefusals += evidence.transferFinishRefusals
     // Exact absolute republication before reselection: victim ordering reads
     // these records, and conversion changes both what the segment holds and
     // how cold what remains is.
@@ -151,20 +176,24 @@ public func executeSwapVictimPass(
       report.failed += evidence.report.failed
       break
     }
+    if evidence.blocked != 0 || evidence.transferFinishRefusals != 0 { break }
     if evidence.report.exhaustedCandidates { report.victimsDrained += 1 }
   }
   return report
 }
 
 /// True when another victim pass may immediately have useful work: this pass
-/// spent its whole budget on conversions, never met failure, and never proved
-/// the pool's cold victims exhausted. A pass that ended at a repeated victim
-/// needs the object-memory state that blocks conversion to change first;
-/// immediate repetition would retrace the same zero-progress selection.
+/// spent its whole budget on conversions, never met failure or coordination
+/// blockage, and never proved the pool's cold victims exhausted. A pass that
+/// ended at a repeated victim needs the object-memory state that blocks
+/// conversion to change first; immediate repetition would retrace the same
+/// zero-progress selection.
 public func swapVictimPassWorkRemains(
   _ report: SwapVictimPassReport, budget: UInt32
 ) -> Bool {
-  if budget == 0 || report.failed != 0 || report.victimRepeated || report.victimMissing {
+  if budget == 0 || report.failed != 0 || report.blocked != 0
+    || report.transferFinishRefusals != 0 || report.victimRepeated || report.victimMissing
+  {
     return false
   }
   let effective = budget < swapBatchExecutionLimit() ? budget : swapBatchExecutionLimit()

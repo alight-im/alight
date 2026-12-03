@@ -336,10 +336,102 @@ final class VirtSwapHandoffTests: XCTestCase {
           XCTAssertEqual(report.assigned, 1)
           XCTAssertEqual(report.swapped, 1)
           XCTAssertEqual(report.failed, 0)
+          XCTAssertEqual(report.blocked, 0)
+          XCTAssertEqual(report.transferFinishRefusals, 0)
           XCTAssertTrue(report.complete)
           XCTAssertEqual(space.pageSwapped(object, page: 0), true)
           XCTAssertEqual(directory.record(poolIndex)?.pageCount, 0)
           XCTAssertEqual(directory.record(poolIndex)?.liveBytes, 0)
+        }
+      }
+    }
+  }
+
+  /// Victim-rung evidence preserves a large-fanout blocked quantum exactly:
+  /// the first rung revokes one bounded batch and produces nothing without
+  /// masquerading as repeated-victim zero progress, while the next serialized
+  /// rung resumes the still-open transfer and completes the conversion.
+  func testVirtSwapVictimRungPropagatesBlockedFanoutEvidence() {
+    withColdCompressedFixture { space, pool, ledger, object, key, scratch, nonceScratch in
+      guard let backingBefore = space.backingIdentity(of: object, page: 0)
+      else { return XCTFail("backing before") }
+      let identity = virtBackingIdentity(of: backingBefore, object: object, page: 0)
+      var directorySlots = [SegmentRecord](repeating: SegmentRecord(), count: 1)
+      directorySlots.withUnsafeMutableBufferPointer { directoryBuffer in
+        var directory = CompressedPoolDirectory(records: directoryBuffer)
+        guard let poolIndex = directory.register(capacity: 4096)
+        else { return XCTFail("register") }
+        let used = pool.usedBytes
+        directory.noteStored(
+          poolIndex, liveBytes: used < 0 ? 0 : UInt32(min(UInt64(used), UInt64(UInt32.max))),
+          pageCount: compressedSegmentPageCount(pool))
+        directory.noteColdestAge(poolIndex, age: compressedSegmentColdestAge(pool))
+
+        withVirtSwapDirector { director in
+          for index in 0..<33 {
+            XCTAssertTrue(
+              admitSwapTranslation(
+                director, identity: identity,
+                consumer: .cpu(addressSpace: UInt64(700 + index)),
+                virtualAddress: UInt64(0x50_000 + index * 0x1000)))
+          }
+          guard let geometry = SwapFileGeometry(stride: 4096, slots: 2, ceiling: 2)
+          else { return XCTFail("geometry") }
+          var image = [UInt8](repeating: 0, count: 8192)
+          var cursor = VirtTranslationRevocationCursor()
+          var invalidated = 0
+          let invalidate: (VirtShareEntry) -> Bool = { _ in invalidated += 1; return true }
+          let first = image.withUnsafeMutableBufferPointer { imageBuffer in
+            executeVirtSwapVictimRung(
+              space: space, directory: &directory,
+              thresholds: machineColdnessThresholds(), pages: 2,
+              ledger: &ledger, key: key, compressedScratch: scratch,
+              swapOutput: { slot in
+                swapSlotWriteWindow(backing: imageBuffer, geometry: geometry, slot: UInt64(slot))
+              },
+              nonceScratch: nonceScratch,
+              withPoolSegment: { index, body in
+                guard index == poolIndex else { return false }
+                body(&pool)
+                return true
+              },
+              director: director, revocationCursor: &cursor, invalidate: invalidate)
+          }
+          XCTAssertEqual(first.passes, 1)
+          XCTAssertEqual(first.attempted, 1)
+          XCTAssertEqual(first.swapped, 0)
+          XCTAssertEqual(first.blocked, 1)
+          XCTAssertEqual(first.transferFinishRefusals, 0)
+          XCTAssertFalse(first.victimRepeated)
+          XCTAssertEqual(invalidated, 32)
+          XCTAssertEqual(space.pageSwapped(object, page: 0), false)
+          XCTAssertEqual(
+            director.handoffs.snapshot(of: identity)?.state, .transferRequested)
+
+          let second = image.withUnsafeMutableBufferPointer { imageBuffer in
+            executeVirtSwapVictimRung(
+              space: space, directory: &directory,
+              thresholds: machineColdnessThresholds(), pages: 1,
+              ledger: &ledger, key: key, compressedScratch: scratch,
+              swapOutput: { slot in
+                swapSlotWriteWindow(backing: imageBuffer, geometry: geometry, slot: UInt64(slot))
+              },
+              nonceScratch: nonceScratch,
+              withPoolSegment: { index, body in
+                guard index == poolIndex else { return false }
+                body(&pool)
+                return true
+              },
+              director: director, revocationCursor: &cursor, invalidate: invalidate)
+          }
+          XCTAssertEqual(second.passes, 1)
+          XCTAssertEqual(second.swapped, 1)
+          XCTAssertEqual(second.blocked, 0)
+          XCTAssertEqual(second.transferFinishRefusals, 0)
+          XCTAssertTrue(second.complete)
+          XCTAssertEqual(invalidated, 33)
+          XCTAssertEqual(space.pageSwapped(object, page: 0), true)
+          XCTAssertNil(director.handoffs.snapshot(of: identity))
         }
       }
     }
