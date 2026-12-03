@@ -90,7 +90,6 @@ final class HvWorld {
   var cpus: [HvCpu] = []
   /// The calling thread.
   var thread: UInt64 = 1
-  var hostCpuCount: UInt64 = 8
   var mappings: [HvMapping] = []
   var dirty = Set<UInt64>()
   var dirtyCalls = 0
@@ -342,7 +341,7 @@ struct HvContext: VirtualMachineCallContext, RegisterCallContext {
   ) -> VirtualObjectCreateOutcome {
     guard let configuration = world.configuration else { return .invalid }
     switch admitVcpu(
-      index, world.cpus.indices.contains(Int(index)), UInt64(world.cpus.count), world.hostCpuCount)
+      index, world.cpus.indices.contains(Int(index)), UInt64(world.cpus.count))
     {
     case .ok: break
     case .busy: return .busy

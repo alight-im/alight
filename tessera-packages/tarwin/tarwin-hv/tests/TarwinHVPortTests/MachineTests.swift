@@ -47,7 +47,6 @@ private final class ThreadedMachine: @unchecked Sendable {
   init?(count: Int, context: UInt64) {
     self.count = count
     results = [TvmmCpuEnd?](repeating: nil, count: count)
-    kernel.world.hostCpuCount = UInt64(count)
     kernel.world.threadIdentity = {
       UInt64(UInt(bitPattern: ObjectIdentifier(Thread.current).hashValue))
     }

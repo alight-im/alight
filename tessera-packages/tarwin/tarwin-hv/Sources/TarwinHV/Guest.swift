@@ -240,10 +240,12 @@ public struct VirtualCpuState {
   }
 }
 
-public func admitVcpu(_ index: UInt64, _ present: Bool, _ count: UInt64, _ hostCount: UInt64)
-  -> HvError
-{
-  if index >= 512 || count >= 512 || count >= hostCount { return .limit }
+/// Whether a machine holding `count` virtual CPUs may gain the one at
+/// `index`. The bound is section 32's 512 for each machine; the host's
+/// processor count is not one (HV-029): virtual CPUs are threads the
+/// scheduler shares the processors among.
+public func admitVcpu(_ index: UInt64, _ present: Bool, _ count: UInt64) -> HvError {
+  if index >= 512 || count >= 512 { return .limit }
   if present { return .busy }
   return .ok
 }

@@ -91,6 +91,7 @@ final class PlainImageBindingInstallationTests: XCTestCase {
     overlapRollbackWithMemory: Bool = false,
     overlapExceptionScratchWithMemory: Bool = false,
     install: Bool = false,
+    inPlace: Bool = false,
     gpuEntryCount: UInt32 = 0,
     fileOverride: [UInt8]? = nil,
     shortProtectionOutput: Bool = false,
@@ -173,7 +174,18 @@ final class PlainImageBindingInstallationTests: XCTestCase {
                                 : exceptionScratch
                               guard let placement = placementOverride ?? testImagePlacement(
                                   machine: machine, span: memoryBytes.count, alignment: 4096),
-                                  let registration = installPlainImageWithBindings(
+                                  let registration = inPlace
+                                    ? bindPlainImageInPlace(
+                                    image, directory: directory, file: fileBytes, section: sectionBytes,
+                                    memory: memoryBytes, placement: placement, machine: machine,
+                                    imageRole: role,
+                                    importAddresses: importBuffer, runtimeBindings: runtimeBuffer,
+                                    trustedFeatures: trustedBytes, tls: reservation,
+                                    initializerContext: .loadingThread,
+                                    dispatchScratch: dispatchBytes, featureScratch: featureBytes,
+                                    exceptionScratch: effectiveExceptionScratch,
+                                    rollback: rollbackBytes, protection: protection, provider: &provider)
+                                    : installPlainImageWithBindings(
                                     image, directory: directory, file: fileBytes, section: sectionBytes,
                                     memory: memoryBytes, placement: placement, machine: machine,
                                     imageRole: role,
@@ -297,6 +309,42 @@ final class PlainImageBindingInstallationTests: XCTestCase {
     XCTAssertEqual(compositionWord(memory, 40), 0x1_0000_0040)
     XCTAssertEqual(compositionWord(memory, 48), UInt64(bitPattern: -8))
     XCTAssertEqual(memory[96], 0xa5)
+  }
+
+  /// The process's staging buffer holds only what the file has in its
+  /// writable ranges: binding it in place leaves those bytes as the full
+  /// installation does, and nothing else of the buffer is written.
+  func testBindingInPlaceWritesWhatTheFullInstallationWritesAndNothingElse() {
+    let file = installableFile()
+    var full = [UInt8](repeating: 0xcc, count: 8192)
+    var provider = CompositionProvider()
+    XCTAssertTrue(run(memory: &full, provider: &provider, install: true, fileOverride: file))
+
+    // The writable file-backed range of the image: its first load segment.
+    let writable = 0..<Int(compositionWord(file, 64 + 32))
+    let fileOffset = Int(compositionWord(file, 64 + 8))
+    XCTAssertFalse(writable.isEmpty)
+    var staged = [UInt8](repeating: 0, count: 8192)
+    staged[writable] = file[fileOffset..<fileOffset + writable.count]
+    let before = staged
+    provider = CompositionProvider()
+    XCTAssertTrue(run(
+      memory: &staged, provider: &provider, install: true, inPlace: true, fileOverride: file))
+    XCTAssertEqual(Array(staged[writable]), Array(full[writable]))
+    XCTAssertNotEqual(Array(staged[writable]), Array(before[writable]))
+    XCTAssertEqual(Array(staged[writable.upperBound...]), Array(before[writable.upperBound...]))
+  }
+
+  /// A refused in-place binding leaves the staging buffer as it was.
+  func testARefusedInPlaceBindingLeavesTheStagingBufferAlone() {
+    let file = installableFile()
+    var staged = [UInt8](repeating: 0, count: 8192)
+    staged[0..<256] = file[4096..<4096 + 256]
+    let before = staged
+    var provider = CompositionProvider(fail: true)
+    XCTAssertFalse(run(
+      memory: &staged, provider: &provider, install: true, inPlace: true, fileOverride: file))
+    XCTAssertEqual(staged, before)
   }
 
   func testMismatchedPlacementMachineFailsBeforeStaging() throws {

@@ -425,7 +425,6 @@ private func tables() -> (GuestAperture, [GuestAperture]) {
   // and its time does not follow the table size.
   func measure(cpus: Int, handles: Int) -> (calls: Int, nanoseconds: UInt64) {
     let (kernel, hypervisor, vm) = machine(.aarch64, handles: handles)
-    kernel.world.hostCpuCount = 1024
     var last: UInt64 = 0
     for index in 0..<cpus {
       guard case .success(let handle) = hypervisor.createCpu(machine: vm, index: UInt64(index))

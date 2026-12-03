@@ -291,6 +291,72 @@ public func installPlainImageWithBindings<P: CPUFeatureByteProvider>(
   protection: ImageProtectionPlanBuffers,
   provider: inout P
 ) -> ImageLoadRegistration? {
+  plainImageLoad(
+    image, directory: directory, file: file, section: section, memory: memory,
+    placement: placement, machine: machine, imageRole: imageRole,
+    importAddresses: importAddresses, runtimeBindings: runtimeBindings,
+    trustedFeatures: trustedFeatures, tls: tls, initializerContext: initializerContext,
+    dispatchScratch: dispatchScratch, featureScratch: featureScratch,
+    exceptionScratch: exceptionScratch, rollback: rollback, protection: protection,
+    provider: &provider, stageSegments: true)
+}
+
+/// Apply every plain x64/RV64 binding table to an image whose writable data
+/// is already in place.
+///
+/// This is `installPlainImageWithBindings` for a process whose copy of the
+/// image is not a private buffer the loader fills: the image's data lives in
+/// memory objects (section 7.2, last paragraph), and `memory` is a
+/// reservation-sized staging buffer that holds only the writable file-backed
+/// PT_LOAD bytes, as the file has them, at their image offsets. Every check,
+/// the protection plan and the returned registration are the same; the one
+/// difference is that no PT_LOAD byte is copied into `memory`, so bytes
+/// outside the writable file-backed ranges are neither read nor written. The
+/// writable bytes end as the full installation leaves them. On nil, binding
+/// writes are rolled back and `memory` holds what it held on entry.
+public func bindPlainImageInPlace<P: CPUFeatureByteProvider>(
+  _ image: InspectedImage, directory: LoaderDirectory,
+  file: UnsafeRawBufferPointer, section: UnsafeRawBufferPointer,
+  memory: UnsafeMutableRawBufferPointer, placement: ImagePlacementReservation, machine: UInt16,
+  imageRole: ImageLoadRole,
+  importAddresses: UnsafeBufferPointer<UInt64>,
+  runtimeBindings: UnsafeBufferPointer<ResolvedRuntimeBinding>,
+  trustedFeatures: UnsafeRawBufferPointer, tls: ImageTLSReservation,
+  initializerContext: ImageInitializerContext,
+  dispatchScratch: UnsafeMutableRawBufferPointer,
+  featureScratch: UnsafeMutableRawBufferPointer,
+  exceptionScratch: UnsafeMutableRawBufferPointer,
+  rollback: UnsafeMutableRawBufferPointer,
+  protection: ImageProtectionPlanBuffers,
+  provider: inout P
+) -> ImageLoadRegistration? {
+  plainImageLoad(
+    image, directory: directory, file: file, section: section, memory: memory,
+    placement: placement, machine: machine, imageRole: imageRole,
+    importAddresses: importAddresses, runtimeBindings: runtimeBindings,
+    trustedFeatures: trustedFeatures, tls: tls, initializerContext: initializerContext,
+    dispatchScratch: dispatchScratch, featureScratch: featureScratch,
+    exceptionScratch: exceptionScratch, rollback: rollback, protection: protection,
+    provider: &provider, stageSegments: false)
+}
+
+private func plainImageLoad<P: CPUFeatureByteProvider>(
+  _ image: InspectedImage, directory: LoaderDirectory,
+  file: UnsafeRawBufferPointer, section: UnsafeRawBufferPointer,
+  memory: UnsafeMutableRawBufferPointer, placement: ImagePlacementReservation, machine: UInt16,
+  imageRole: ImageLoadRole,
+  importAddresses: UnsafeBufferPointer<UInt64>,
+  runtimeBindings: UnsafeBufferPointer<ResolvedRuntimeBinding>,
+  trustedFeatures: UnsafeRawBufferPointer, tls: ImageTLSReservation,
+  initializerContext: ImageInitializerContext,
+  dispatchScratch: UnsafeMutableRawBufferPointer,
+  featureScratch: UnsafeMutableRawBufferPointer,
+  exceptionScratch: UnsafeMutableRawBufferPointer,
+  rollback: UnsafeMutableRawBufferPointer,
+  protection: ImageProtectionPlanBuffers,
+  provider: inout P,
+  stageSegments: Bool
+) -> ImageLoadRegistration? {
   let imageBase = placement.range.lowerBound
   let systemCallRange: Range<UInt64>?
   switch imageRole {
@@ -328,7 +394,7 @@ public func installPlainImageWithBindings<P: CPUFeatureByteProvider>(
     let initializers = inspectImageInitializers(
       image, file: file, machine: machine, context: initializerContext),
     let gpuEntryCount = loaderGPUEntryCount(directory, section: section),
-    installImageSegments(image, file: file, memory: memory),
+    !stageSegments || installImageSegments(image, file: file, memory: memory),
     applyPlainImageBindings(
       image, directory: directory, file: file, section: section, memory: memory,
       imageBase: imageBase, machine: machine, importAddresses: importAddresses,

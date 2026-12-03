@@ -118,7 +118,6 @@ final class HostedWorld {
   /// The kernel's own serialization, held across every call and given up
   /// while a thread sleeps or is in the guest.
   let lock = NSLock()
-  var hostCpuCount: UInt64 = 8
   var mappings: [GuestMapping] = []
   var dirty = Set<UInt64>()
   var dirtyCalls = 0
@@ -293,7 +292,7 @@ struct HostedContext: VirtualMachineCallContext, RegisterCallContext {
   ) -> VirtualObjectCreateOutcome {
     guard let configuration = world.configuration else { return .invalid }
     switch admitVcpu(
-      index, world.cpus.indices.contains(Int(index)), UInt64(world.cpus.count), world.hostCpuCount)
+      index, world.cpus.indices.contains(Int(index)), UInt64(world.cpus.count))
     {
     case .ok: break
     case .busy: return .busy
