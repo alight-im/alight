@@ -787,6 +787,88 @@ final class ReclaimScaleBenchmarkTests: XCTestCase {
     XCTAssertLessThan(large, small * 6)
   }
 
+  /// Measure victim selection through the occupied-shard heap as compressed
+  /// population grows. Setup creates one fragmented victim outside the timed
+  /// region; selection itself must cost the heap root, never live-block
+  /// history. The fixed shard count is intentionally unchanged.
+  private func measureEvacuationVictimSelection(population: Int) -> Double {
+    let shards = 8
+    var best = UInt64.max
+    for _ in 0..<3 {
+      var storage = [UInt8](repeating: 0, count: shards * 4096)
+      var slots = [CompressedSlot](repeating: CompressedSlot(), count: shards * 64)
+      var shardRecords = [CompressedSegmentShard](
+        repeating: CompressedSegmentShard(), count: shards)
+      var positions = [Int](repeating: 0, count: shards)
+      var victimPositions = [Int](repeating: 0, count: shards)
+      var elapsed: UInt64?
+      var checksum = 0
+      storage.withUnsafeMutableBufferPointer { storageBuffer in
+        slots.withUnsafeMutableBufferPointer { slotBuffer in
+          shardRecords.withUnsafeMutableBufferPointer { shardBuffer in
+            positions.withUnsafeMutableBufferPointer { positionBuffer in
+              victimPositions.withUnsafeMutableBufferPointer { victimPositionBuffer in
+                guard
+                  var segment = CompressedSegment(
+                    identity: 9900 + UInt64(population), storage: storageBuffer,
+                    slots: slotBuffer, shards: shardBuffer,
+                    shardPositions: positionBuffer, victimPositions: victimPositionBuffer)
+                else {
+                  XCTFail("victim-selection pool refused fixed storage")
+                  return
+                }
+                var table = ReclaimTestTable()
+                let frame = compressibleFrame(UInt8(0x70 + UInt8(population & 0xf)))
+                var references: [CompressedPage] = []
+                for _ in 0..<population {
+                  guard let stored = segment.store(frame, tagged: false, table: &table)
+                  else {
+                    XCTFail("victim-selection pool capacity is too small")
+                    return
+                  }
+                  references.append(stored)
+                }
+                let victimShard = references.filter { segment.storageShard(of: $0) == 0 }
+                for reference in victimShard.dropFirst() {
+                  if !segment.discard(reference) {
+                    XCTFail("victim-selection setup could not fragment shard zero")
+                    return
+                  }
+                }
+                guard selectCompressedPoolEvacuationVictim(segment: segment).victim != nil
+                else {
+                  XCTFail("victim-selection setup produced no eligible victim")
+                  return
+                }
+                let iterations = 8192
+                let start = Self.nanoseconds()
+                for _ in 0..<iterations {
+                  let selection = selectCompressedPoolEvacuationVictim(segment: segment)
+                  checksum &+= selection.victim ?? 1
+                  checksum &+= Int(selection.shardsExamined)
+                }
+                elapsed = (Self.nanoseconds() - start) / UInt64(iterations)
+              }
+            }
+          }
+        }
+      }
+      guard let elapsed, checksum != Int.min else { return .infinity }
+      best = min(best, elapsed)
+    }
+    return Double(best)
+  }
+
+  func testEvacuationVictimSelectionCostDoesNotGrowWithCompressedPopulation() {
+    _ = measureEvacuationVictimSelection(population: 64)
+    let small = measureEvacuationVictimSelection(population: 64)
+    let large = measureEvacuationVictimSelection(population: 512)
+    print(
+      "evacuation victim selection: \(small) ns beside 64 compressed blocks, "
+        + "\(large) ns beside 512")
+    XCTAssertLessThan(large, small * 6)
+  }
+
   /// Measure pool-wide compressed aging with the same live population held in
   /// a small and a much larger shard geometry. Aging must visit live blocks
   /// through their age lists; free shard bytes and free slot capacity are not
