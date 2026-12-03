@@ -1,6 +1,7 @@
 #!/bin/sh
 # Build the live panic probe image into the directory given: this package,
-# kcore and the panic-record half of tarwin-trace compiled as kernel code is
+# kcore, the panic-record half of tarwin-trace and the stack protector's
+# runtime of tarwin-security compiled as kernel code is
 # (Embedded Swift, no allocation), linked with the entry assembly at the
 # start of the sbsa-ref machine's RAM.
 set -eu
@@ -9,6 +10,7 @@ here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 root=$(CDPATH= cd -- "$here/../.." && pwd)
 kcore=$(CDPATH= cd -- "$root/../kcore" && pwd)
 trace=$(CDPATH= cd -- "$root/../tarwin-trace/Sources/TarwinTrace" && pwd)
+security=$(CDPATH= cd -- "$root/../tarwin-security" && pwd)
 out=$1
 
 clang --target=aarch64-none-elf -c "$here/Boot.S" -o "$out/Boot.o"
@@ -33,6 +35,22 @@ object TarwinTrace -emit-module -emit-module-path "$out/TarwinTrace.swiftmodule"
   "$trace/Panic.swift" "$trace/PanicCapture.swift" "$trace/Recovery.swift" \
   "$trace/Diagnostics.swift" "$trace/KernelLog.swift" "$trace/Rings.swift" \
   "$trace/CrashReport.swift"
+object TarwinPanicEntry -I "$out" -emit-module \
+  -emit-module-path "$out/TarwinPanicEntry.swiftmodule" "$root"/Sources/TarwinPanicEntry/*.swift
+# The kernel's stack guard and `__stack_chk_fail` (tarwin-security), which
+# calls the panic entry.
+object TarwinSecurity -emit-module -emit-module-path "$out/TarwinSecurity.swiftmodule" \
+  "$security"/Sources/TarwinSecurity/*.swift "$security/stack-protector/StackProtectorRuntime.swift"
+# One frame compiled the way kernel frames are, with the stack protector on.
+# The rest of the probe is not: its boot routine is live while the guard is
+# installed, and its interrupt and panic paths must not depend on it.
+nice -n 10 swiftc -wmo -parse-as-library -target aarch64-none-none-elf \
+  -enable-experimental-feature Embedded -Osize -no-allocations -Xcc -mgeneral-regs-only \
+  -Xfrontend -function-sections -module-name ProtectedFrame \
+  -emit-module -emit-module-path "$out/ProtectedFrame.swiftmodule" \
+  "$here/ProtectedFrame.swift" -c -o "$out/ProtectedFrame.o"
+llvm-nm --undefined-only "$out/ProtectedFrame.o" | grep -q ' __stack_chk_fail$' || {
+  echo "the protected frame was compiled without a stack guard check" >&2; exit 1; }
 object LivePanicProbe -I "$out" "$here/Probe.swift"
 
 cat >"$out/layout.ld" <<'LAYOUT'
@@ -53,5 +71,6 @@ SECTIONS {
 LAYOUT
 
 ld.lld --gc-sections -T "$out/layout.ld" "$out/Boot.o" "$out/LivePanicProbe.o" \
-  "$out/TarwinPanic.o" "$out/TarwinTrace.o" "$out/KCore.o" \
+  "$out/TarwinPanicEntry.o" "$out/TarwinPanic.o" "$out/TarwinSecurity.o" \
+  "$out/ProtectedFrame.o" "$out/TarwinTrace.o" "$out/KCore.o" \
   -o "$out/live-panic-probe.elf"

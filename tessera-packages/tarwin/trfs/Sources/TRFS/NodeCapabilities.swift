@@ -327,17 +327,18 @@ public struct TrfsNamespace {
   /// directory's rights. OpenExisting applies only to an existing file and
   /// requires that the returned rights include Read.
   public func create<M: TrfsMedia>(
-    in volumeIO: inout TrfsVolume<M>, directory: TrfsNodeCapability, name: [UInt8],
+    in volumeIO: inout TrfsVolume<M>, directory: TrfsNodeCapability,
+    nameBytes name: UnsafeRawBufferPointer,
     kind: TrfsNodeKind, rights requested: UInt64, exclusive: Bool = false,
     openExisting: Bool = false
   ) -> Result<TrfsNodeCapability, TrfsNamespaceError> {
     if let error = valid(node: directory) { return .failure(error) }
-    guard kind == .file || kind == .directory, component(name),
+    guard kind == .file || kind == .directory, componentBytes(name),
       let rights = effectiveRights(requested, base: directory.rights)
     else { return .failure(.invalidArgument) }
     guard directory.rights & TrfsRights.create != 0 else { return .failure(.accessDenied) }
     guard let snapshot = volumeIO.snapshot else { return .failure(.damaged) }
-    switch volumeIO.lookup(directory.object, name: name, in: snapshot) {
+    switch volumeIO.lookup(directory.object, nameBytes: name, in: snapshot) {
     case .damaged: return .failure(.damaged)
     case .absent: break
     case .file(let object):
@@ -346,34 +347,60 @@ public struct TrfsNamespace {
       return .success(capability(object: object, rights: rights))
     case .directory, .symlink: return .failure(.alreadyExists)
     }
-    guard let object = volumeIO.create(directory.object, name: name, kind: kind) else {
+    guard let object = volumeIO.create(directory.object, nameBytes: name, kind: kind) else {
       return .failure(mutationError(volumeIO))
     }
     return .success(capability(object: object, rights: rights))
+  }
+
+  public func create<M: TrfsMedia>(
+    in volumeIO: inout TrfsVolume<M>, directory: TrfsNodeCapability, name: [UInt8],
+    kind: TrfsNodeKind, rights requested: UInt64, exclusive: Bool = false,
+    openExisting: Bool = false
+  ) -> Result<TrfsNodeCapability, TrfsNamespaceError> {
+    name.withUnsafeBytes {
+      create(
+        in: &volumeIO, directory: directory, nameBytes: $0, kind: kind, rights: requested,
+        exclusive: exclusive, openExisting: openExisting)
+    }
   }
 
   /// Create one relative symbolic link and return its Node capped by the
   /// creating directory's rights. Creation acts on the link itself; the target
   /// is not resolved, need not exist, and receives no authority from this operation.
   public func createSymlink<M: TrfsMedia>(
-    in volumeIO: inout TrfsVolume<M>, directory: TrfsNodeCapability, name: [UInt8],
-    target: [UInt8], rights requested: UInt64
+    in volumeIO: inout TrfsVolume<M>, directory: TrfsNodeCapability,
+    nameBytes name: UnsafeRawBufferPointer, targetBytes target: UnsafeRawBufferPointer,
+    rights requested: UInt64
   ) -> Result<TrfsNodeCapability, TrfsNamespaceError> {
     if let error = valid(node: directory) { return .failure(error) }
-    guard component(name),
-      target.withUnsafeBytes({ TrfsVolume<M>.validLinkTargetBytes($0) }),
+    guard componentBytes(name),
+      TrfsVolume<M>.validLinkTargetBytes(target),
       let rights = effectiveRights(requested, base: directory.rights)
     else { return .failure(.invalidArgument) }
     guard directory.rights & TrfsRights.create != 0 else { return .failure(.accessDenied) }
     guard let snapshot = volumeIO.snapshot else { return .failure(.damaged) }
-    switch volumeIO.lookup(directory.object, name: name, in: snapshot) {
+    switch volumeIO.lookup(directory.object, nameBytes: name, in: snapshot) {
     case .damaged: return .failure(.damaged)
     case .absent: break
     case .file, .directory, .symlink: return .failure(.alreadyExists)
     }
-    guard let object = volumeIO.createSymlink(directory.object, name: name, target: target)
+    guard let object = volumeIO.createSymlink(
+        directory.object, nameBytes: name, targetBytes: target)
     else { return .failure(mutationError(volumeIO)) }
     return .success(capability(object: object, rights: rights))
+  }
+
+  public func createSymlink<M: TrfsMedia>(
+    in volumeIO: inout TrfsVolume<M>, directory: TrfsNodeCapability, name: [UInt8],
+    target: [UInt8], rights requested: UInt64
+  ) -> Result<TrfsNodeCapability, TrfsNamespaceError> {
+    name.withUnsafeBytes { n in
+      target.withUnsafeBytes {
+        createSymlink(
+          in: &volumeIO, directory: directory, nameBytes: n, targetBytes: $0, rights: requested)
+      }
+    }
   }
 
   /// Read a symlink's own target, never the target object it names. The link
@@ -450,23 +477,23 @@ public struct TrfsNamespace {
   }
 
   public func delete<M: TrfsMedia>(
-    in volumeIO: inout TrfsVolume<M>, directory: TrfsNodeCapability, name: [UInt8],
-    recursive: Bool = false
+    in volumeIO: inout TrfsVolume<M>, directory: TrfsNodeCapability,
+    nameBytes name: UnsafeRawBufferPointer, recursive: Bool = false
   ) -> TrfsNamespaceError? {
     if let error = valid(node: directory) { return error }
-    guard component(name) else { return .invalidPath }
+    guard componentBytes(name) else { return .invalidPath }
     guard directory.rights & TrfsRights.delete != 0 else { return .accessDenied }
     guard let snapshot = volumeIO.snapshot else { return .damaged }
-    switch volumeIO.lookup(directory.object, name: name, in: snapshot) {
+    switch volumeIO.lookup(directory.object, nameBytes: name, in: snapshot) {
     case .damaged: return .damaged
     case .absent: return .notFound
     case .file(let object), .symlink(let object):
       guard !isProtected(object) else { return .protectedNode }
-      return volumeIO.unlinkFile(directory.object, name: name) ? nil : mutationError(volumeIO)
+      return volumeIO.unlinkFile(directory.object, nameBytes: name) ? nil : mutationError(volumeIO)
     case .directory(let object):
       guard !isProtected(object) else { return .protectedNode }
       if recursive, directory.rights & TrfsRights.traverse == 0 { return .accessDenied }
-      return volumeIO.unlinkDirectory(directory.object, name: name, recursive: recursive)
+      return volumeIO.unlinkDirectory(directory.object, nameBytes: name, recursive: recursive)
         ? nil : mutationError(volumeIO)
     }
   }
@@ -475,22 +502,24 @@ public struct TrfsNamespace {
   /// require Delete on the destination capability as well as Create, because
   /// they displace existing destination authority.
   public func rename<M: TrfsMedia>(
-    in volumeIO: inout TrfsVolume<M>, fromDirectory: TrfsNodeCapability, fromName: [UInt8],
-    toDirectory: TrfsNodeCapability, toName: [UInt8], mode: TrfsRenameMode
+    in volumeIO: inout TrfsVolume<M>, fromDirectory: TrfsNodeCapability,
+    fromNameBytes fromName: UnsafeRawBufferPointer, toDirectory: TrfsNodeCapability,
+    toNameBytes toName: UnsafeRawBufferPointer, mode: TrfsRenameMode
   ) -> TrfsNamespaceError? {
     if let error = valid(node: fromDirectory) { return error }
     if let error = valid(node: toDirectory) { return error }
-    guard component(fromName), component(toName) else { return .invalidPath }
+    guard componentBytes(fromName), componentBytes(toName) else { return .invalidPath }
     guard fromDirectory.rights & TrfsRights.delete != 0,
       toDirectory.rights & TrfsRights.create != 0
     else { return .accessDenied }
-    let sameName = fromDirectory.object == toDirectory.object && fromName == toName
+    let sameName = fromDirectory.object == toDirectory.object 
+      && TrfsVolume<M>.sameBytes(fromName, toName)
     guard let snapshot = volumeIO.snapshot else { return .damaged }
     guard volumeIO.kind(of: fromDirectory.object, in: snapshot) == .directory,
       volumeIO.kind(of: toDirectory.object, in: snapshot) == .directory
     else { return .notDirectory }
 
-    let source = volumeIO.lookup(fromDirectory.object, name: fromName, in: snapshot)
+    let source = volumeIO.lookup(fromDirectory.object, nameBytes: fromName, in: snapshot)
     let sourceObject: UInt64
     let sourceKind: TrfsNodeKind
     switch source {
@@ -509,7 +538,7 @@ public struct TrfsNamespace {
     guard !isProtected(sourceObject) else { return .protectedNode }
     if sameName { return mode == .noReplace ? .alreadyExists : nil }
 
-    let destination = volumeIO.lookup(toDirectory.object, name: toName, in: snapshot)
+    let destination = volumeIO.lookup(toDirectory.object, nameBytes: toName, in: snapshot)
     switch destination {
     case .damaged: return .damaged
     case .absent:
@@ -528,12 +557,34 @@ public struct TrfsNamespace {
     if sourceKind == .directory {
       guard mode != .exchange, case .absent = destination else { return .unsupported }
       return volumeIO.moveDirectory(
-        fromDirectory.object, name: fromName, to: toDirectory.object, as: toName)
+        fromDirectory.object, nameBytes: fromName, to: toDirectory.object, asBytes: toName)
         ? nil : mutationError(volumeIO)
     }
     return volumeIO.moveFile(
-      fromDirectory.object, name: fromName, to: toDirectory.object, as: toName, mode: mode)
+      fromDirectory.object, nameBytes: fromName, to: toDirectory.object, asBytes: toName,
+      mode: mode)
       ? nil : mutationError(volumeIO)
+  }
+
+  public func delete<M: TrfsMedia>(
+    in volumeIO: inout TrfsVolume<M>, directory: TrfsNodeCapability, name: [UInt8],
+    recursive: Bool = false
+  ) -> TrfsNamespaceError? {
+    name.withUnsafeBytes {
+      delete(in: &volumeIO, directory: directory, nameBytes: $0, recursive: recursive)
+    }
+  }
+  public func rename<M: TrfsMedia>(
+    in volumeIO: inout TrfsVolume<M>, fromDirectory: TrfsNodeCapability, fromName: [UInt8],
+    toDirectory: TrfsNodeCapability, toName: [UInt8], mode: TrfsRenameMode
+  ) -> TrfsNamespaceError? {
+    fromName.withUnsafeBytes { from in
+      toName.withUnsafeBytes {
+        rename(
+          in: &volumeIO, fromDirectory: fromDirectory, fromNameBytes: from,
+          toDirectory: toDirectory, toNameBytes: $0, mode: mode)
+      }
+    }
   }
 
   /// Open a file Node into a nameless data capability. Truncation is committed

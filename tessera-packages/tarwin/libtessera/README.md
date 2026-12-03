@@ -5,8 +5,10 @@ every call of LibTessera's 135-call index as a typed Swift method, the
 records those calls exchange, and the parts of LibTessera that run without
 entering the kernel.
 
-Module `LibTesseraNative`. Embedded-Swift friendly: no allocation, no
-existentials, typed throws (`TesseraError`).
+Module `LibTesseraNative`. It is Embedded Swift with allocation forbidden:
+no heap, no existentials, typed throws (`TesseraError`). Records the kernel
+fills or reads live in the caller's stack frame. `Tests/check-embedded.sh`
+holds the library to that profile on the three kernel targets.
 
 ## Shape
 
@@ -45,6 +47,32 @@ are decoded by kernel code; the remaining tests cover the no-trap paths.
 
     nice -n 10 swift test -j 2 --filter LibTesseraNativeTests
 
+## On a target
+
+    Tests/check-embedded.sh [aarch64|x64|rv64 ...]
+
+compiles every method of the surface to machine code for the gate a native
+image has (`NativeHardwareGate`), as Embedded Swift with `-no-allocations`.
+
+    Tests/TargetProbe/run.sh [aarch64|x64|rv64 ...]
+
+boots a kernel half and a separately linked process under QEMU. The process
+runs in the unprivileged mode and holds a `LibTessera<NativeHardwareGate>`;
+its system-call instruction is LibTessera's generated gate, the only code
+inside the image's registered library range (section 10.1). It reads handle
+information, duplicates, replaces and closes handles, reads `System.info`
+and the clock, and writes log records (seven words, so through the argument
+block), checking each typed result and error. The kernel half answers with
+the kernel's trap decoder, `dispatchCall` and the handle, log, time and
+system-information providers, then compares its own record of the calls
+with the process's verdict. The run passes on `LIBTESSERA-PROBE-PASSED`.
+The machine bring-up (boot code, page tables, trap entry) is the one of
+`tarwin-syscall/tests/UserTrapProbe`.
+
+Both need `swiftc`, `clang`, `ld.lld` and `llvm-objcopy` on `PATH` (or
+`SWIFTC`, `CLANG`, `LLD`, `OBJCOPY`); the probe also needs the three
+`qemu-system-*` emulators.
+
 ## Benchmark
 
     nice -n 10 swift run -c release -j 2 libtessera-bench
@@ -53,5 +81,5 @@ prints the user-side cost per operation (marshalling, wire format, path
 check, entitlement lookup, uncontended lock, shared-page reads, serving a
 call, TLS layout and a whole thread spawn with its reclaim).
 
-Choices made where the specification is silent are LT-001 to LT-016 in
+Choices made where the specification is silent are LT-001 to LT-018 in
 `../docs/decisions.md`.

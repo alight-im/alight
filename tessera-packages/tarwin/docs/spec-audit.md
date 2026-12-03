@@ -5,7 +5,7 @@ The living gap ledger between the normative specification,
 `tessera-packages/tarwin/`. One entry per specification section. Paths are
 relative to `tessera-packages/tarwin/` unless they start with `tessera/`.
 
-**Audited at main sequence 2481** (first full pass at 2180; sections 1, 4,
+**Audited at main sequence 2494** (first full pass at 2180; sections 1, 4,
 7, 8, 10, 23 to 25 and 29 to 36 re-read against main at 2422 to 2429;
 sections 9, 11 and 12, the system-call provider boundaries of section 10
 and section 18.5 re-read at 2430; the provider and preemption findings
@@ -20,7 +20,7 @@ were re-read clause by clause at 2456, and the change of 2456 was folded
 into sections 19 and 26; section 25 was re-read by entitlement at 2461;
 sections 2 and 3 and Appendix A were re-read at 2462, sections 32, 33 and 35 row by
 row at 2464, section 31 at 2465, the change of 2466 was folded into
-section 30, the package layering of section 36.1 was rechecked at 2471, the change of 2467 was folded into section 19, that of 2475 into sections 30 and 34, that of 2474 into section 18, section 9 was re-read clause by clause at 2481, and the change of
+section 30, the package layering of section 36.1 was rechecked at 2471, the change of 2467 was folded into section 19, that of 2475 into sections 30 and 34, that of 2474 into section 18, section 9 was re-read clause by clause at 2481, the aarch64 kernel image was rebuilt at 2483, the change of 2487 was folded into section 30 and that of 2486 into section 10, and the change of
 2460 was folded into section 18). Line numbers
 are those of the sequence at which an entry was written. Method: every section of the specification
 was read, then each clause was searched for, ignoring letter case, in the
@@ -57,9 +57,22 @@ terms listed in the entry.
    only on a processor its speculation admission accepts. The image is
    unsigned and is staged by `tarwin-image-stage`, not booted through
    `tarboot`. [coverage.md](coverage.md) still says "Release: blocked".
-   To verify at 2443: the kernel README still lists `TarwinDevice` as failing
-   the kernel profile, while DV-091 (sequence 2431) records that the module
-   compiles with allocation disabled; the image build was not rerun here.
+   The image build was rerun here for aarch64 with
+   `TARWIN_KERNEL_PARTIAL=1` (`build-kernel.sh aarch64`, under `nice`; the
+   workspace was synced from 2459 to 2483 while the 44 modules compiled, so
+   the sources are of those sequences, the failing modules of 2483). 41
+   modules compile in the kernel profile and link into an image;
+   `TarwinDevice` is among them (DV-091), so the README's statement about
+   it is out of date. Three are excluded: `TarwinNet` (allocating types in
+   41 of its files; NET-036 at 2482 is the first tranche of its
+   conversion), and `TarwinHV` with `TarwinHVCalls`, which the README does
+   not list: `tarwin-hv/Sources/TarwinHV/X64ApicBus.swift:52` and `:136`
+   index Swift arrays ("cannot use allocating type
+   `_ContiguousArrayStorage<X64LocalApicRegisters>` in -no-allocations
+   mode"), and `TarwinHVCalls` then finds no module `TarwinHV`. **Gap
+   (§7.5, §23):** without `TARWIN_KERNEL_PARTIAL=1` the aarch64 kernel
+   build fails, and a linked kernel has no hypervisor and no network
+   stack. x64 and rv64 were not rebuilt here.
 2. So no section is implemented in the sense of section 1.4 rule 3, and no
    milestone exit of section 36.2 has been met, including W0.
 3. The largest gaps by subject, each detailed below: every subsystem after
@@ -461,6 +474,17 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   dedicated CPU's pass and Power-policy admission
   `tarwin-ipc/Sources/TarwinIPCObservers/RingPolling.swift:71`, which ports
   a CPU polls `tarwin-ipc/Sources/TarwinIPC/RingPollDirectory.swift:108`.
+  At 2486 (IP-055) a submission record can carry any asynchronous system
+  call, not only the core object set: opcode namespace one holds the
+  train's call number (`tarwin-ipc/Sources/TarwinIPC/PortSubmissions.swift:74`,
+  `:267`) and the ring's work hands it to
+  `PortRingAsyncCallBackend.submitCall`
+  (`tarwin-ipc/Sources/TarwinIPCObservers/RingExecution.swift:76`).
+  **Gap (§10.5 rule 2, "LibTessera writes operations (I/O, timers, waits,
+  channel operations) to the submission ring"):** nothing conforms to
+  `PortRingAsyncCallBackend` or `PortRingBackend` outside
+  `tarwin-ipc/tests/TarwinIPCTests/RingExecutionTests.swift`, so no I/O
+  call of another package is submitted through a ring yet.
 - On a target: `tarwin-syscall/tests/UserTrapProbe/run.sh` enters an
   unprivileged process under QEMU on aarch64, x64 and rv64; its system
   calls reach the trap decoders, `dispatchCall`, `UserCopy` and five
@@ -629,8 +653,12 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   `SMPIdlePullTests.testPullCostIsIndependentOfCPUCount`). The
   coordinator's reclassify, remove, deadline and work-interval operations
   take the thread's CPU from its owner and search no queue (TS-111,
-  `SMPResidentTests.testThreadMutationCostIsIndependentOfCPUCount`). Gap:
-  periodic balancing reads every CPU of the cluster it balances. §12.9: `PreemptionBudget.swift:17`; on
+  `SMPResidentTests.testThreadMutationCostIsIndependentOfCPUCount`).
+  Periodic balancing takes its donor and its destination from the board
+  too (TS-112, `SMPCoordinator.swift` `balanceCluster`,
+  `SMPPeriodicBalanceTests.testBalanceCostIsIndependentOfClusterSize`).
+  Gap: an idle pull or a balance that finds no thread it can move visits
+  every ready thread of each donor it tries. §12.9: `PreemptionBudget.swift:17`; on
   aarch64 the exception exit path moves a frame to the interrupted thread's
   kernel stack and runs thread work there (decision AA-046,
   `tarwin-arch-aarch64/tests/PreemptionProbe/run.sh` preempts kernel and
@@ -1057,8 +1085,13 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   per operation in `trfs/tests/TRFSTests/IndexScaleBenchmarks.swift`.
 - §20.5: wire operations, including extended attributes,
   `trfs/Sources/TarwinFsWire/Record.swift:6`, `:22`.
-- Gap: TRFS's write path (`trfs/Sources/TRFS/MountedWrite.swift`) is small
-  next to TRFS.md; the guests mount a read-only plaintext fixture only
+- TRFS write path: a file write is one transaction
+  (`trfs/Sources/TRFS/SnapshotVolume.swift` `writeRange`, ST-053); namespace
+  mutations take borrowed names (ST-054). A writable encrypted volume runs
+  without a heap on aarch64 and rv64 under QEMU, on a memory disk, in
+  `trfs/tests/CpuAesGuest/Volume.swift`.
+- Gap: no guest mounts a writable or encrypted TRFS volume through a block
+  driver; the storage guest check mounts a read-only plaintext fixture
   (coverage.md).
 - Re-read at 2443. §20.1: the operation set is complete in
   `tarwin-block/Sources/TarwinBlockWire/Records.swift:6` (read, write, flush,
@@ -1134,18 +1167,27 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   position, presentation deadlines, and Ember presenting through the
   paravirtual GPU with the device model and compositor path on a second
   processor. Emulator evidence only. The waiters there are processors
-  parked on the fence, not threads of a kernel scheduler, and
-  `gpu.doorbell-revocation` has no on-target case: the image runs without
-  an address space, so the mapping and its revocation are evidenced only by
-  the mock VM (coverage.md).
+  parked on the fence, not threads of a kernel scheduler.
+  `gpu.doorbell-revocation` runs on the aarch64 machine
+  (`conformance/guest/Sources/GuestCases/GpuDoorbell.swift`, GP-046): the
+  image hosts a kernel at EL1 and a client at EL0 under a stage 2 that
+  leaves the doorbell page unbacked, and hands each access to
+  `TvGpuDoorbellPage`. The client's leaf is the one
+  `armUserPageCached` makes, the grant goes through `DoorbellEnforcement`,
+  `grantDoorbell` and `DoorbellMappings`, and the kernel's own exception
+  registers show stores completing, loads and fetches faulting, and a
+  translation fault with nothing reaching the device after
+  `DoorbellMappings.revoke`. Gap: no x64 or rv64 case; the image boots
+  there with nothing beneath it to trap the page.
 - §22.3 attributes: `tarwin-gpu/Sources/TarwinGPU/Doorbell.swift`
   (`DoorbellEnforcement`, GP-044). No supported instruction set can make a
   native process's page store-only, so ordinary device memory is refused as
   a doorbell and only a page trapped by a device model that faults loads
   and fetches is granted; the paravirtual GPU's doorbell page is specified
   that way (`drivers/tvgpu/Sources/TvGpuGuest/Doorbell.swift`, GP-045).
-  Gap: no architecture port or VM hook consults the decision yet, and tvmm
-  does not yet expose the paravirtual doorbell page to a guest.
+  Gap: outside the conformance guest's aarch64 case no architecture port or
+  VM hook consults the decision yet, and tvmm does not yet expose the
+  paravirtual doorbell page to a guest.
 
 ### §23 The hypervisor — Partial
 
@@ -1357,8 +1399,28 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   Zicfiss or Zicfilp). It also installs the stack guard through
   `installKernelStackGuard` and overruns a protected frame, which reaches
   the runtime's `__stack_chk_fail` on all three; the failure entry there is
-  the probe's, not the panic package's. No speculative-execution suite
-  exists.
+  the probe's, not the panic package's.
+- §25.8 "no kernel data accessed speculatively from user-controlled indices
+  without masking": the mask
+  `tarwin-security/Sources/TarwinSecurity/SpeculativeIndex.swift` (SE-052),
+  held to straight-line code on the three targets by
+  `tarwin-security/check-speculation-index-embedded.sh`. It is applied to the
+  keyring's slots (`tarwin-security/Sources/TarwinSecurity/Keyring.swift`
+  `index(of:)`) and the resource-rights directory
+  (`tarwin-security/Sources/TarwinSecurity/ProtectedRecords.swift`
+  `firstWord(ofSlot:)`). No other kernel package calls it: handle tables,
+  syscall dispatch, descriptor and port tables and every other read indexed
+  by a value from user space are still unmasked, and nothing lists those
+  reads or checks that each is masked.
+- §34.1 "Speculative-execution suites per CPU model":
+  `tarwin-security/tests/SpeculationExecutionProbe/run.sh` (SE-053) runs on
+  an x64 host's own CPU under KVM: the model has a mitigation-table row,
+  admission refuses it without index masking, a bounds-check-bypass attack
+  recovers a secret through an unmasked table read and nothing through the
+  masked one. One model per run (observed here: Intel family 6 model 94);
+  no run on any other supported model, none on aarch64 or rv64, and no
+  attack on the branch-target, return, store-bypass or sibling-thread
+  classes. When the control attack is not observable the case is `not-run`.
 - Gaps: no kernel path yet keeps its state in the protected records of
   §25.2: process start does not allocate a code-signing or entitlement
   record, and `tarwin-object`'s `ResourceDirectory` and entitlement masks
@@ -1567,7 +1629,7 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
 
 ### §29 Updates and soft reboot — Mechanism
 
-- Package `tarwin-update` (decisions UP-001 to UP-017), host tests
+- Package `tarwin-update` (decisions UP-001 to UP-022), host tests
   `tarwin-update/tests/TarwinUpdateTests`, benchmark
   `tarwin-update/Sources/tarwin-update-bench`.
 - §29.1: `tarwin-update/Sources/TarwinUpdate/TrainInstall.swift`
@@ -1591,11 +1653,17 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   onto a real `TrfsVolume`. The others are implemented only in the package's
   tests: no update service (§29.1 "The update service downloads …"), no
   block device handed to `TrfsSlotVolumes` in a running kernel, no service
-  restart on the new snapshot (§29.2), and
-  for §29.3 no reserved memory for the new boot set, no DeviceKit quiesce,
-  no CPU parking and no "reserved trampoline into the new kernel" in any
-  `tarwin-arch-*` package. No soft reboot has run on a target, so step 4's
-  target is unmeasured.
+  restart on the new snapshot (§29.2), and for §29.3 no DeviceKit quiesce.
+  The memory reserved for soft reboot, the next kernel's memory map
+  (`SoftRebootMemory.swift`, UP-020), the reserved trampoline for the three
+  ISAs (`tarwin-update/trampoline/`, `SoftRebootJump.swift`, UP-021) exist in
+  the package, and `tarwin-update/tests/SoftRebootProbe/run.sh` performs a
+  soft reboot on QEMU for aarch64, x64 and rv64 with a second processor
+  parked through PSCI, INIT and SBI HSM (UP-022). That probe uses a model
+  TPM and slot variable, a probe boot-set container instead of the §6.3
+  archive, and stops the clock when the new kernel has accepted the handoff,
+  so step 4's target up to "system services running again" is unmeasured.
+  Nothing in the kernel image reserves the range or calls `softReboot`.
 - At 2450: the PCR 11 and PCR 12 measurements of an update go through
   TarwinBoot's TPM port (`tarwin-update/Sources/TarwinUpdate/Measurement.swift`,
   `UpdateMeasurements`, UP-019), and live activation mounts the system
@@ -1655,12 +1723,25 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
 - At 2475: **Gap** (§30.2 rule 1, the chipset watchdog). A firmware
   WDAT whose timer period times its maximum count, in nanoseconds, does
   not fit 64 bits is accepted by `ChipsetWatchdog.make`
-  (`tarwin-panic/Sources/TarwinPanic/ChipsetWatchdog.swift:87`; the check
-  at `:110` is only that both are nonzero), and
-  `maximumTimeoutNanoseconds` (`:228`) then multiplies them with trapping
-  arithmetic; `WatchdogServicer` reads it (`Watchdog.swift:82`). Found by
+  (`tarwin-panic/Sources/TarwinPanic/ChipsetWatchdog.swift:105`; the check
+  at `:132` is only that both are nonzero), and
+  `maximumTimeoutNanoseconds` (`:258`) then multiplies them with trapping
+  arithmetic; `WatchdogServicer` reads it (`Watchdog.swift:90`). Lines
+  and finding rechecked at 2493. Found by
   the `panic` target of `conformance/fuzz` (its README, "Open findings")
   and confirmed here by reading the three lines.
+- At 2487: `TarwinPanicEntry`
+  (`tarwin-panic/Sources/TarwinPanicEntry/PanicEntry.swift`) is the one
+  panic instance meant for a kernel image: it defines
+  `tarwin_stack_check_failed` (`:328`) and `tarwin_panic_stop` (`:344`)
+  over `PanicCoordinator` and reaches the machine through
+  `tarwin_panic_platform_*` symbols "which the kernel composition
+  defines". **Gap:** the composition does not: no source outside
+  `tarwin-panic` defines a `tarwin_panic_platform_*` symbol,
+  `build-kernel.sh` compiles neither `TarwinPanic` nor `TarwinPanicEntry`,
+  and the linked kernel's stack-check failure is still its own
+  (`tessera/build/tarwin-kernel/Sources/TarwinKernel/Bootstrap.swift:254`).
+  The first gap of this section stands.
 - At 2466: the hosted machine resets (`reset(_:)`,
   `tarwin-arch-hosted/Sources/TarwinArchHostedMachine/Reset.swift:148`,
   AH-019); a `HostedResetDomain` (`:37`) keeps a reserved memory region
@@ -1684,9 +1765,19 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   `libtessera/Tests/LibTesseraNativeTests` runs it against the kernel's
   `dispatchCall` and call providers on the host for all three instruction
   sets.
-- Gaps: no LibTessera call has reached the kernel on a target through this
-  surface (the only user-process calls on a target are those of
-  `tarwin-syscall/tests/UserTrapProbe`, see §10). Rows whose kernel
+- On a target: `libtessera/Tests/TargetProbe/run.sh` runs an unprivileged
+  process under QEMU on aarch64, x64 and rv64 whose calls go through
+  `LibTessera<NativeHardwareGate>` and LibTessera's generated gate into the
+  trap decoders, `dispatchCall` and the handle, log, time and
+  system-information providers (LT-018). That covers the register path, the
+  argument-block path, records written to and read from process memory,
+  typed errors and the §10.1 origin check.
+  `libtessera/Tests/check-embedded.sh` compiles the whole surface for the
+  native gate as Embedded Swift with allocation forbidden on the three
+  kernel targets (LT-017).
+- Gaps: on a target only the calls of the target probe have been made
+  through this surface; every other row has been exercised on the host
+  only. Rows whose kernel
   mechanism is a system service ("The System channel", "Grants and
   presence", "Namespace" service side) have the client methods only; the
   Launcher, Namespace and Presence services do not exist.

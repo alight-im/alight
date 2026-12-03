@@ -647,11 +647,10 @@ final class SchedulerPerformanceTests: XCTestCase {
   }
 
   /// Periodic balancing is cluster-scoped by section 12.8. With one small
-  /// frequency cluster in a large machine, candidate selection and migration
-  /// preflight must follow the exact cluster chain rather than initialize or
-  /// inspect scratch entries for unrelated CPUs. A machine-frame failure is
-  /// intentional: every measured iteration performs the full discovery path
-  /// while leaving queue state unchanged.
+  /// frequency cluster in a large machine, donor and destination selection
+  /// read only that cluster's part of the placement board. A machine-frame
+  /// failure is intentional: every measured iteration performs the full
+  /// discovery path while leaving queue state unchanged.
   func testPeriodicClusterBalanceBenchmarkWithSmallClusterInLargeMachine() {
     let cpuCount = 1_024
     let fixture = SMPFixture((0..<cpuCount).map {
@@ -663,36 +662,28 @@ final class SchedulerPerformanceTests: XCTestCase {
     XCTAssertEqual(fixture.heart(0).pointee.wake(2, now: 0), .unchanged(thread: 1))
 
     let environments = fixture.environments()
-    var queues = [CpuRunQueue](
-      repeating: CpuRunQueue(cluster: 0, load: 0, online: false), count: cpuCount)
-    var offers = [CpuOffer](repeating: emptyOffer(), count: cpuCount)
     var ledgerSlots = [DeadlineClusterSlot](repeating: DeadlineClusterSlot(), count: 1)
     ledgerSlots.withUnsafeMutableBufferPointer { ledgerStorage in
       var ledger = DeadlineClusterLedger(storage: ledgerStorage)
       XCTAssertTrue(ledger.addCluster(0, capacityPpb: 2_000_000_000))
       fixture.withCoordinator { coordinator in
         environments.withUnsafeBufferPointer { environmentBuffer in
-          queues.withUnsafeMutableBufferPointer { queueBuffer in
-            offers.withUnsafeMutableBufferPointer { offerBuffer in
-              var outcome = SchedulerBalanceOutcome.rejected(.noBalancingCandidate)
-              measure {
-                for _ in 0..<64 {
-                  outcome = coordinator.balanceCluster(
-                    0, now: 100, environments: environmentBuffer,
-                    queueScratch: queueBuffer, offerScratch: offerBuffer, ledger: &ledger,
-                    placement: { _, _ in
-                      SchedulerThreadPlacement(
-                        job: 7, requiredFeatures: 0, demand: 100,
-                        jobUsedPpb: 0, jobLimitPpb: .max, entitled: true)
-                    },
-                    migrateMachineFrame: { _, _, _ in false })
-                }
-              }
-              XCTAssertEqual(
-                outcome, .rejected(.machineFrameMigrationFailed(from: 0, to: 1)))
-              XCTAssertEqual(fixture.heart(0).pointee.residence(of: 2), .ready)
+          var outcome = SchedulerBalanceOutcome.rejected(.noBalancingCandidate)
+          measure {
+            for _ in 0..<64 {
+              outcome = coordinator.balanceCluster(
+                0, now: 100, environments: environmentBuffer, ledger: &ledger,
+                placement: { _, _ in
+                  SchedulerThreadPlacement(
+                    job: 7, requiredFeatures: 0, demand: 100,
+                    jobUsedPpb: 0, jobLimitPpb: .max, entitled: true)
+                },
+                migrateMachineFrame: { _, _, _ in false })
             }
           }
+          XCTAssertEqual(
+            outcome, .rejected(.machineFrameMigrationFailed(from: 0, to: 1)))
+          XCTAssertEqual(fixture.heart(0).pointee.residence(of: 2), .ready)
         }
       }
     }

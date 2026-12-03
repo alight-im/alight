@@ -22,7 +22,7 @@ public struct MessageHeader: Equatable, Sendable {
   public var version: UInt32
   public static let byteCount = 24
 
-  public init(transactionId: UInt64 = 0, ordinal: UInt64, flags: MessageFlags = [], version: UInt32)
+  public init(transactionId: UInt64 = 0, ordinal: UInt64, flags: MessageFlags = MessageFlags(rawValue: 0), version: UInt32)
   {
     self.transactionId = transactionId
     self.ordinal = ordinal
@@ -47,11 +47,15 @@ public struct MessageHeader: Equatable, Sendable {
 
   /// A method's ordinal: FNV-1a 64 of "ServiceName/MethodName".
   public static func ordinal(service: StaticString, method: StaticString) -> UInt64 {
+    let prime: UInt64 = 0x0000_0100_0000_01b3
     var hash: UInt64 = 0xcbf2_9ce4_8422_2325
-    func mix(_ byte: UInt8) { hash = (hash ^ UInt64(byte)) &* 0x0000_0100_0000_01b3 }
-    service.withUTF8Buffer { for byte in $0 { mix(byte) } }
-    mix(UInt8(ascii: "/"))
-    method.withUTF8Buffer { for byte in $0 { mix(byte) } }
+    for byte in UnsafeBufferPointer(start: service.utf8Start, count: service.utf8CodeUnitCount) {
+      hash = (hash ^ UInt64(byte)) &* prime
+    }
+    hash = (hash ^ UInt64(UInt8(ascii: "/"))) &* prime
+    for byte in UnsafeBufferPointer(start: method.utf8Start, count: method.utf8CodeUnitCount) {
+      hash = (hash ^ UInt64(byte)) &* prime
+    }
     return hash
   }
 

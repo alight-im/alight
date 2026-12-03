@@ -318,7 +318,9 @@ public struct ResourceRightsDirectoryLayout: Equatable, Sendable {
 
   public func firstWord(ofSlot slot: Int) -> Int? {
     guard slot >= 0, slot < slotCount else { return nil }
-    return 1 + slot * Self.recordWordCount
+    // The slot comes from a handle; a mispredicted range check yields the
+    // first record's word, never one past the directory (section 25.8).
+    return 1 + speculationSafeIndex(slot, bound: slotCount) * Self.recordWordCount
   }
 }
 

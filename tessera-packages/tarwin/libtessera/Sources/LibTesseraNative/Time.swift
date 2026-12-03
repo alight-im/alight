@@ -112,7 +112,7 @@ extension LibTessera {
   /// Arms a one-shot timer, replacing any earlier arming. The completion
   /// has kind `Timer`, result0 = 1 and result1 = the instant it fired.
   public mutating func timerSet(
-    _ timer: Handle, deadline: UInt64, slack: UInt64 = 0, options: TimerOptions = [],
+    _ timer: Handle, deadline: UInt64, slack: UInt64 = 0, options: TimerOptions = TimerOptions(rawValue: 0),
     port: Handle, key: UInt64
   ) throws(TesseraError) {
     _ = try call(
@@ -123,7 +123,7 @@ extension LibTessera {
   /// the last one in result0 and has `MORE` set.
   public mutating func timerSetPeriodic(
     _ timer: Handle, first: UInt64, period: UInt64, slack: UInt64 = 0,
-    options: TimerOptions = [], port: Handle, key: UInt64
+    options: TimerOptions = TimerOptions(rawValue: 0), port: Handle, key: UInt64
   ) throws(TesseraError) {
     guard period != 0 else { throw TesseraError(.invalidArgument) }
     _ = try callWide(

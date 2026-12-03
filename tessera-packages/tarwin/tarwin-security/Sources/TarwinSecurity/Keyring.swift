@@ -89,7 +89,9 @@ public struct KernelKeyring: ~Copyable {
   private func index(of reference: UInt64) -> Int? {
     let low = reference & 0xffff_ffff
     guard low != 0, low <= UInt64(slots.count) else { return nil }
-    let index = Int(low - 1)
+    // The reference is the caller's; a mispredicted range check reads slot
+    // zero, never memory past the keyring (section 25.8).
+    let index = speculationSafeIndex(Int(low - 1), bound: slots.count)
     let state = slots[index].state
     guard state == slotReady || state == slotLocked,
       UInt64(slots[index].generation) == reference >> 32

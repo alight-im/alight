@@ -214,7 +214,7 @@ extension LibTessera {
 
   public mutating func nodeCreate(
     directory: Handle, name: UnsafeRawBufferPointer, kind: CreateKind,
-    options: CreateOptions = [], rights: Rights, port: Handle, key: UInt64
+    options: CreateOptions = CreateOptions(rawValue: 0), rights: Rights, port: Handle, key: UInt64
   ) throws(TesseraError) {
     try Path.validate(name, singleComponent: true)
     _ = try callWide(
@@ -226,7 +226,7 @@ extension LibTessera {
   }
 
   public mutating func nodeDelete(
-    directory: Handle, name: UnsafeRawBufferPointer, options: DeleteOptions = [], port: Handle,
+    directory: Handle, name: UnsafeRawBufferPointer, options: DeleteOptions = DeleteOptions(rawValue: 0), port: Handle,
     key: UInt64
   ) throws(TesseraError) {
     try Path.validate(name, singleComponent: true)
@@ -238,11 +238,11 @@ extension LibTessera {
   /// Atomic within a volume. `replace` and `exchange` exclude each other.
   public mutating func nodeRename(
     fromDirectory: Handle, fromName: UnsafeRawBufferPointer, toDirectory: Handle,
-    toName: UnsafeRawBufferPointer, options: RenameOptions = [], port: Handle, key: UInt64
+    toName: UnsafeRawBufferPointer, options: RenameOptions = RenameOptions(rawValue: 0), port: Handle, key: UInt64
   ) throws(TesseraError) {
     try Path.validate(fromName, singleComponent: true)
     try Path.validate(toName, singleComponent: true)
-    guard options != [.replace, .exchange] else { throw TesseraError(.invalidArgument) }
+    guard options != RenameOptions.replace.union(.exchange) else { throw TesseraError(.invalidArgument) }
     _ = try callWide(
       TarwinCall.nodeRename, count: 9,
       (

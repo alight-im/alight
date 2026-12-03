@@ -5,7 +5,9 @@ let package = Package(
   name: "TarwinUpdate",
   platforms: [.macOS(.v26)],
   products: [.library(name: "TarwinUpdate", targets: ["TarwinUpdate"])],
-  dependencies: [.package(path: "../tarwin-boot"), .package(path: "../trfs")],
+  dependencies: [
+    .package(path: "../kcore"), .package(path: "../tarwin-boot"), .package(path: "../trfs"),
+  ],
   targets: [
     .target(
       name: "TarwinUpdate",
@@ -17,7 +19,7 @@ let package = Package(
       name: "TarwinUpdateTests",
       dependencies: [
         "TarwinUpdate", .product(name: "TarwinBoot", package: "tarwin-boot"),
-        .product(name: "TRFS", package: "trfs"),
+        .product(name: "TRFS", package: "trfs"), .product(name: "KCore", package: "kcore"),
       ],
       path: "tests/TarwinUpdateTests"),
   ]

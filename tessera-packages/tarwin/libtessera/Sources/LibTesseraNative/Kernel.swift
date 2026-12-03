@@ -65,15 +65,41 @@ public struct LibTessera<G: NativeGate> {
 }
 
 /// Scratch for a fixed-layout record the kernel fills or reads: 8-aligned,
-/// zeroed, and gone when the body returns.
+/// zeroed, and gone when the body returns. It is the caller's own stack
+/// frame, sized at compile time: a record never costs an allocation, and
+/// the library builds where allocation is forbidden.
 @inline(__always)
 func withRecord<R, E: Error>(
   _ byteCount: Int, _ body: (UnsafeMutableRawBufferPointer) throws(E) -> R
 ) throws(E) -> R {
+  var words = InlineArray<32, UInt64>(repeating: 0)
+  return try withScratch(&words, byteCount, body)
+}
+
+/// The same for the one record with a variable tail, `Process.launch`'s
+/// options followed by its initial handles. A launch with few handles, the
+/// usual one, uses the small frame and does not pay for clearing the large.
+@inline(__always)
+func withLaunchRecord<R, E: Error>(
+  _ byteCount: Int, _ body: (UnsafeMutableRawBufferPointer) throws(E) -> R
+) throws(E) -> R {
+  if byteCount <= 256 { return try withRecord(byteCount, body) }
+  // 64 bytes of options and 256 initial handles of 16 bytes each, the most a
+  // launch may pass; a larger request stops in `withScratch`.
+  var words = InlineArray<520, UInt64>(repeating: 0)
+  return try withScratch(&words, byteCount, body)
+}
+
+@inline(__always)
+func withScratch<let N: Int, R, E: Error>(
+  _ words: inout InlineArray<N, UInt64>, _ byteCount: Int,
+  _ body: (UnsafeMutableRawBufferPointer) throws(E) -> R
+) throws(E) -> R {
+  precondition(byteCount <= N * 8)
   var result: Result<R, E>!
-  withUnsafeTemporaryAllocation(byteCount: byteCount, alignment: 8) { bytes in
-    bytes.initializeMemory(as: UInt8.self, repeating: 0)
-    do throws(E) { result = .success(try body(bytes)) } catch { result = .failure(error) }
+  withUnsafeMutableBytes(of: &words) { bytes in
+    let record = UnsafeMutableRawBufferPointer(rebasing: bytes[..<byteCount])
+    do throws(E) { result = .success(try body(record)) } catch { result = .failure(error) }
   }
   return try result.get()
 }

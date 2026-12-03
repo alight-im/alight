@@ -1,0 +1,17 @@
+ENTRY(user_start)
+SECTIONS {
+  /* Nothing may precede the header at the image base. */
+  /DISCARD/ : { *(.swift_modhash) *(.comment) *(.note*) }
+  . = 0x600000;
+  .text : {
+    *(.text.start)
+    /* LibTessera's registered code range (Tarwin section 10.1): the gate
+     * object holds the image's only in-library system-call instruction. */
+    library_code_begin = .;
+    *gate.o(.text*)
+    library_code_end = .;
+    *(.text*)
+  }
+  .rodata : { *(.rodata*) }
+  .data : { *(.data*) *(.bss*) *(COMMON) }
+}

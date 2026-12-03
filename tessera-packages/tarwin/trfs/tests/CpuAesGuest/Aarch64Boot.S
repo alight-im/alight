@@ -78,6 +78,6 @@ __stack_chk_guard: .quad 0x5d1c9a3be2f40786
 
         .bss
         .balign 16
-guest_scratch: .space 5 * 4096
+guest_scratch: .space (5 + 10 + 256) * 4096
 guest_stack: .space 65536
 guest_stack_top:

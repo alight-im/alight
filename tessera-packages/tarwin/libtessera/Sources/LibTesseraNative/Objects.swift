@@ -120,7 +120,7 @@ extension LibTessera {
 
   // MARK: Event
 
-  public mutating func eventCreate(initial: Signals = []) throws(TesseraError) -> Handle {
+  public mutating func eventCreate(initial: Signals = Signals(rawValue: 0)) throws(TesseraError) -> Handle {
     guard initial.isSubset(of: Signals.allUser.union(.signaled)) else {
       throw TesseraError(.invalidArgument)
     }

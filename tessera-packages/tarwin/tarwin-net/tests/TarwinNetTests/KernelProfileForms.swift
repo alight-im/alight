@@ -268,6 +268,187 @@ final class KernelProfileFormTests: XCTestCase {
         sourcePort: 14230, destinationPort: 4739), 0xc626_b0ea)
   }
 
+  // MARK: TCP wire forms
+
+  /// An IPv6 TCP segment with the given option bytes (padded to a word) and
+  /// payload, checksummed.
+  private func v6Segment(flags: UInt8, options: [UInt8] = [], payload: [UInt8] = []) -> [UInt8] {
+    let padded = options + [UInt8](repeating: 1, count: (4 - options.count % 4) % 4)
+    let tcp = 20 + padded.count + payload.count
+    var b = [UInt8](repeating: 0, count: 40)
+    b[0] = 0x60
+    b[4] = UInt8(tcp >> 8)
+    b[5] = UInt8(tcp & 0xff)
+    b[6] = 6
+    b[7] = 64
+    b[23] = 1
+    b[39] = 2
+    var header = [UInt8](repeating: 0, count: 20)
+    header[0] = 0x30
+    header[1] = 0x39  // source port 12345
+    header[3] = 80
+    header[7] = 100  // sequence
+    header[11] = 7  // acknowledgment
+    header[12] = UInt8((20 + padded.count) / 4) << 4
+    header[13] = flags
+    header[15] = 9  // window
+    b += header + padded + payload
+    var sum = sumBytes(b, 8, 32, 0) + UInt32(tcp) + 6
+    sum = (sum & 0xffff) + (sum >> 16)
+    let check = 0xffff ^ sumBytes(b, 40, tcp, sum)
+    b[56] = UInt8(check >> 8)
+    b[57] = UInt8(check & 0xff)
+    return b
+  }
+
+  func testParsedSegmentNamesRangesOfItsPacket() {
+    // SACK (two blocks), a multipath option and the payload.
+    let sack: [UInt8] = [5, 18, 0, 0, 0, 10, 0, 0, 0, 20, 0, 0, 0, 30, 0, 0, 0, 40]
+    let multipath: [UInt8] = [30, 4, 0x25, 0xaa]
+    let packet = v6Segment(flags: 0x10, options: sack + multipath, payload: [9, 8, 7])
+    packet.withPacketBytes { view in
+      guard let segment = parseTcpSegment(view) else { return XCTFail("segment refused") }
+      XCTAssertEqual(segment.source, NetAddress(Array(packet[8..<24])))
+      XCTAssertEqual(segment.destination, NetAddress(Array(packet[24..<40])))
+      XCTAssertEqual(segment.sourcePort, 12345)
+      XCTAssertEqual(segment.sequence, 100)
+      XCTAssertEqual(segment.options.sackCount, 2)
+      XCTAssertEqual(segment.options.sack(1), SackBlock(left: 30, right: 40))
+      XCTAssertEqual(segment.options.multipathCount, 1)
+      let option = segment.options.multipathOption(0)
+      XCTAssertEqual(option.subtype, 2)
+      let body = view.slice(option.body.offset, option.body.count)!
+      XCTAssertEqual(body.count, 2)
+      XCTAssertEqual(body[0], 0x25)
+      XCTAssertEqual(body[1], 0xaa)
+      let payload = view.slice(segment.payload.offset, segment.payload.count)!
+      XCTAssertEqual(payload.count, 3)
+      XCTAssertEqual(payload[0], 9)
+      XCTAssertEqual(payload[2], 7)
+    }
+    // The array form is the same parse.
+    let array = tcpSegment(packet)
+    XCTAssertEqual(array?.options.sacks.count, 2)
+    XCTAssertEqual(array.map { Array($0.payload) }, [9, 8, 7])
+    XCTAssertEqual(array?.options.multipath.first.map { Array($0.body) }, [0x25, 0xaa])
+    // A corrupted byte fails the checksum in both.
+    var corrupt = packet
+    corrupt[corrupt.count - 1] ^= 1
+    XCTAssertNil(tcpSegment(corrupt))
+    XCTAssertNotNil(tcpSegment(corrupt, checksumValidated: true))
+  }
+
+  func testResetIsWrittenInPlaceAndAnswersItsCause() {
+    let packet = v6Segment(flags: 0x02, payload: [1, 2])  // SYN with data
+    let cause = packet.withPacketBytes { parseTcpSegment($0).map { TcpResetCause($0) } }!
+    var room = [UInt8](repeating: 0xee, count: tcpResetLength(.v6) + 4)
+    // One byte short: nothing is written.
+    room.withUnsafeMutableBytes { raw in
+      var short = PacketWriter(UnsafeMutableRawBufferPointer(rebasing: raw[0..<tcpResetLength(.v6) - 1]))
+      XCTAssertFalse(writeTcpReset(cause, hops: 64, to: &short))
+      XCTAssertEqual(short.count, 0)
+    }
+    XCTAssertEqual(room, [UInt8](repeating: 0xee, count: room.count))
+    // Written after bytes already in the writer, it is a valid segment that
+    // acknowledges the SYN and its data.
+    let written: Int = room.withUnsafeMutableBytes { raw in
+      var writer = PacketWriter(raw)
+      XCTAssertTrue(writer.append(zeros: 4))
+      XCTAssertTrue(writeTcpReset(cause, hops: 64, to: &writer))
+      return writer.count
+    }
+    XCTAssertEqual(written, room.count)
+    let reset = tcpSegment(Array(room[4...]))
+    XCTAssertEqual(reset?.flags, 0x14)
+    XCTAssertEqual(reset?.ack, 100 &+ 3)
+    XCTAssertEqual(reset?.source, Array(packet[24..<40]))
+    XCTAssertEqual(reset?.destinationPort, 12345)
+    // A reset is never answered, and neither is anything at hop limit zero.
+    let rst = v6Segment(flags: 0x04).withPacketBytes { parseTcpSegment($0).map { TcpResetCause($0) } }!
+    room.withUnsafeMutableBytes { raw in
+      var writer = PacketWriter(raw)
+      XCTAssertFalse(writeTcpReset(rst, hops: 64, to: &writer))
+      XCTAssertFalse(writeTcpReset(cause, hops: 0, to: &writer))
+      XCTAssertEqual(writer.count, 0)
+    }
+  }
+
+  func testRefusedTrainLeavesFrameUntouched() {
+    // A frame whose stated length describes only the first segment.
+    var train = v6Segment(flags: 0x10, payload: [1, 2, 3, 4])
+    train += [5, 6, 7, 8]
+    var frame = train
+    XCTAssertTrue(frame.withUnsafeMutableBytes { restateTcpTrain($0, segmentSize: 4) })
+    XCTAssertEqual(Int(word(frame, 4)), frame.count - 40)
+    XCTAssertEqual(tcpSegment(frame, checksumValidated: true).map { Array($0.payload) }, [1, 2, 3, 4, 5, 6, 7, 8])
+    // The same frame carrying FIN is not a train: every byte stays.
+    var fin = v6Segment(flags: 0x11, payload: [1, 2, 3, 4]) + [5, 6, 7, 8]
+    let before = fin
+    XCTAssertFalse(fin.withUnsafeMutableBytes { restateTcpTrain($0, segmentSize: 4) })
+    XCTAssertEqual(fin, before)
+  }
+
+  func testFastOpenCookieBindsClientKeyAndExpiry() {
+    let client = NetAddress([192, 0, 2, 7])!
+    let other = NetAddress([192, 0, 2, 8])!
+    let key: [UInt8] = Array(1...32)
+    let rotated: [UInt8] = Array(33...64)
+    key.withPacketBytes { current in
+      rotated.withPacketBytes { next in
+        guard let cookie = TcpFastOpenCookie.issue(client: client, at: 1_000, lifetime: 500, key: current)
+        else { return XCTFail("no cookie") }
+        XCTAssertTrue(cookie.valid(client: client, at: 1_499, current: current, previous: nil))
+        XCTAssertFalse(cookie.valid(client: client, at: 1_500, current: current, previous: nil))
+        XCTAssertFalse(cookie.valid(client: other, at: 1_000, current: current, previous: nil))
+        // After one rotation the old key still vouches; after two it does not.
+        XCTAssertTrue(cookie.valid(client: client, at: 1_000, current: next, previous: current))
+        XCTAssertFalse(cookie.valid(client: client, at: 1_000, current: next, previous: nil))
+        // The wire form round-trips, and a forged expiry is refused.
+        var wire = [UInt8](repeating: 0, count: TcpFastOpenCookie.byteCount)
+        wire.withUnsafeMutableBytes {
+          var writer = PacketWriter($0)
+          XCTAssertTrue(cookie.write(to: &writer))
+        }
+        let again = wire.withPacketBytes { TcpFastOpenCookie($0) }
+        XCTAssertEqual(again?.valid(client: client, at: 1_000, current: current, previous: nil), true)
+        wire[7] ^= 0x40
+        let forged = wire.withPacketBytes { TcpFastOpenCookie($0) }
+        XCTAssertEqual(forged?.valid(client: client, at: 1_000, current: current, previous: nil), false)
+        XCTAssertNil(TcpFastOpenCookie.issue(client: client, at: .max, lifetime: 1, key: current))
+        XCTAssertNil(wire.withPacketBytes { TcpFastOpenCookie($0.slice(0, 15)!) })
+      }
+    }
+    [UInt8]().withPacketBytes {
+      XCTAssertNil(TcpFastOpenCookie.issue(client: client, at: 0, lifetime: 1, key: $0))
+    }
+  }
+
+  /// Parsing a segment costs what its header costs when the checksum is
+  /// offloaded: it must not grow with the payload it merely names.
+  func testParseCostIsIndependentOfPayloadWhenChecksumIsOffloaded() {
+    func perParse(payload: Int) -> Double {
+      let packet = v6Segment(flags: 0x10, payload: [UInt8](repeating: 3, count: payload))
+      let rounds = 200_000
+      var best = UInt64.max
+      var sink = 0
+      packet.withPacketBytes { view in
+        for _ in 0..<3 {
+          let start = Self.nanoseconds()
+          for _ in 0..<rounds {
+            sink &+= parseTcpSegment(view, checksumValidated: true)?.payload.count ?? 0
+          }
+          best = min(best, Self.nanoseconds() - start)
+        }
+      }
+      XCTAssertEqual(sink, payload * rounds * 3)
+      return Double(best) / Double(rounds)
+    }
+    let small = perParse(payload: 64)
+    let large = perParse(payload: 60_000)
+    print("parseTcpSegment ns: 64-byte payload \(small), 60000-byte payload \(large)")
+    XCTAssertLessThan(large, small * 4 + 500)
+  }
+
   // MARK: deadline registry
 
   func testRegistryRefusesShortStorageAndForeignWords() {

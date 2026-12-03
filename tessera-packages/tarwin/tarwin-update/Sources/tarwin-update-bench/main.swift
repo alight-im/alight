@@ -249,3 +249,61 @@ for count in [52, 3_400] {
     }
   }
 }
+
+// Soft-reboot memory map: per-entry cost of describing the machine for the
+// new kernel, at 64 and 16,384 entries of the running kernel's map.
+for count in [64, 16_384] {
+  var old = [UInt8](repeating: 0, count: count * 32)
+  old.withUnsafeMutableBytes { raw in
+    for i in 0..<count {
+      // Alternating usable and firmware entries; the reserved range is the
+      // large usable entry in the middle.
+      let middle = i == count / 2
+      let base = UInt64(i) << 24 + (i > count / 2 ? 1 << 30 : 0)
+      raw.storeBytes(of: base.littleEndian, toByteOffset: i * 32, as: UInt64.self)
+      raw.storeBytes(
+        of: (middle ? UInt64(1 << 30) + (1 << 24) : UInt64(1 << 24)).littleEndian,
+        toByteOffset: i * 32 + 8, as: UInt64.self)
+      raw.storeBytes(
+        of: UInt32(middle || i % 2 == 0 ? 0 : 3).littleEndian, toByteOffset: i * 32 + 16,
+        as: UInt32.self)
+    }
+  }
+  let reserved = PhysicalExtent(base: UInt64(count / 2) << 24, length: 1 << 30)
+  let layout = SoftRebootLayout(
+    reserved: reserved, bootSetSize: 64 << 20, mapEntries: UInt64(count) + 8, pageSize: 16384)!
+  let kernel = layout.placingKernel(size: 32 << 20, alignment: 2 << 20, slide: 5)!
+  let output = UnsafeMutableRawBufferPointer.allocate(byteCount: (count + 8) * 32, alignment: 8)
+  var edits = [MemoryMapEdit](
+    repeating: MemoryMapEdit(extent: reserved, kind: 0, from: 0), count: 3)
+  let filled = edits.withUnsafeMutableBufferPointer {
+    softRebootMapEdits(layout: layout, kernel: kernel, pageSize: 16384, into: $0)!
+  }
+  measure("soft reboot memory map \(count) entries", units: count, unit: "entry") {
+    old.withUnsafeBytes { raw in
+      edits.withUnsafeBufferPointer {
+        rewriteMemoryMap(
+          old: raw, count: UInt64(count),
+          edits: UnsafeBufferPointer(rebasing: $0[0..<filled]), into: output) ?? 0
+      }
+    }
+  }
+  output.deallocate()
+}
+
+// x64 identity tables for the new kernel: per-gigabyte cost at 4 GiB and 512 GiB.
+for gigabytes in [4, 512] {
+  for large in [true, false] {
+    let limit = UInt64(gigabytes) << 30
+    let pages = Int(x64IdentityRootPages(limit: limit, gigabytePages: large)!)
+    let tables = UnsafeMutableRawBufferPointer.allocate(byteCount: pages * 4096, alignment: 4096)
+    measure(
+      "x64 identity root \(gigabytes) GiB \(large ? "1 GiB" : "2 MiB") leaves",
+      units: gigabytes, unit: "GiB"
+    ) {
+      writeX64IdentityRoot(tables: tables, physical: 0x10_0000, limit: limit, gigabytePages: large)
+        ?? 0
+    }
+    tables.deallocate()
+  }
+}

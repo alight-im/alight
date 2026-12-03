@@ -12,6 +12,7 @@ public func guestCases() -> [GuestCase] {
   cases.append(contentsOf: memoryCases())
   cases.append(contentsOf: probeCases())
   cases.append(contentsOf: gpuCases())
+  cases.append(contentsOf: gpuDoorbellCases())
   cases.append(contentsOf: powerCases())
   return cases
 }
