@@ -1,11 +1,12 @@
 // Process half of the LibTessera target probe: unprivileged code whose only
-// way into the kernel is `LibTessera<NativeHardwareGate>`, the library value
-// a native Tarwin program holds. Every step calls a typed LibTessera method
+// way into the kernel is LibTessera over `NativeHardwareGate`, the gate a
+// native Tarwin program holds. Every step calls a typed LibTessera method
 // and checks what the method returned or threw. The verdict goes into the
 // image header and the process ends by issuing the system-call instruction
 // from outside LibTessera's code, which the kernel must not answer.
 import LibTesseraNative
 import LibTesseraTarwin
+import Synchronization
 import TarwinABI
 
 @_extern(c, "outside_call") func outsideCallStub(_ number: UInt64, _ argument: UInt64)
@@ -19,8 +20,199 @@ func stop(_ check: UInt64) -> Never {
   while true {}
 }
 
+/// The hardware gate, counting how often LibTessera went through it. The
+/// kernel half counts the traps it took; the two must agree, so a call
+/// LibTessera answers itself is shown never to have reached the kernel.
+struct CountedGate: NativeGate {
+  var hardware = NativeHardwareGate()
+  var entries: UInt64 = 0
+  var isa: CallISA { hardware.isa }
+  mutating func enter(number: UInt64, registers: CallRegisters) -> CallResult {
+    entries += 1
+    return hardware.enter(number: number, registers: registers)
+  }
+}
+typealias Kernel = LibTessera<CountedGate>
+
+/// The code `body` fails with, or `.ok` when it returns.
+func refusal(_ body: () throws(TesseraError) -> Void) -> ErrorCode {
+  do throws(TesseraError) {
+    try body()
+    return .ok
+  } catch {
+    return error.code
+  }
+}
+
+/// Section 31 "Events" and "Objects and handles": events, pairs, signals,
+/// waits that complete at once, names and info records. Returns the number
+/// of the first check that failed, or zero. `passed` is a Monotonic instant
+/// that is already behind the kernel's clock.
+func eventChecks(_ kernel: inout Kernel, passed: UInt64) -> UInt64 {
+  let user = Signals(rawValue: 1 << 24)
+  let none = Signals(rawValue: 0)
+  // An event starts with the signals it was created with, and a wait for a
+  // signal that is already there returns the signal word without sleeping.
+  guard let event = try? kernel.eventCreate(initial: user),
+    let info = try? kernel.handleInfo(event), info.type == .event,
+    let seen = try? kernel.objectWait(event, signals: user, deadline: passed), seen.contains(user),
+    !seen.contains(.signaled)
+  else { return 20 }
+  // Signal sets and clears in one step; a wait for what is no longer there
+  // ends at its deadline.
+  guard refusal({ () throws(TesseraError) in
+    try kernel.objectSignal(event, set: .signaled, clear: user) }) == .ok,
+    let after = try? kernel.objectWait(event, signals: .signaled, deadline: passed),
+    after.contains(.signaled), !after.contains(user),
+    refusal({ () throws(TesseraError) in
+      _ = try kernel.objectWait(event, signals: user, deadline: passed) }) == .timeout
+  else { return 21 }
+  // A kernel-owned signal and an empty mask are refused by LibTessera
+  // itself: neither enters the kernel.
+  var entries = kernel.gate.entries
+  guard refusal({ () throws(TesseraError) in
+    try kernel.objectSignal(event, set: .readable, clear: none) }) == .invalidArgument,
+    refusal({ () throws(TesseraError) in
+      _ = try kernel.objectWait(event, signals: none, deadline: passed) }) == .invalidArgument,
+    kernel.gate.entries == entries
+  else { return 22 }
+  // A handle without the Signal right may wait but not signal.
+  guard let waitOnly = try? kernel.handleDuplicate(event, rights: .wait),
+    (try? kernel.objectWait(waitOnly, signals: .signaled, deadline: passed)) != nil,
+    refusal({ () throws(TesseraError) in
+      try kernel.objectSignal(waitOnly, set: user, clear: none) }) == .accessDenied,
+    refusal({ () throws(TesseraError) in try kernel.handleClose(waitOnly) }) == .ok
+  else { return 23 }
+
+  // The name set through one call comes back in the object's record, with
+  // the identifier Handle.info reports.
+  let name = Script.bytes(Script.objectName)
+  guard refusal({ () throws(TesseraError) in try kernel.objectSetName(event, name: name) }) == .ok
+  else { return 24 }
+  var record = InlineArray<12, UInt64>(repeating: 0)
+  var described = false
+  var needed: UInt64 = 0
+  var foreignTopic = ErrorCode.ok
+  withUnsafeMutableBytes(of: &record) { bytes in
+    guard let written = try? kernel.objectInfo(
+      event, topic: info.type.rawValue, version: 1, out: bytes),
+      written <= UInt64(bytes.count), Wire.u64(UnsafeRawBufferPointer(bytes), 0) == info.objectId,
+      Wire.u64(UnsafeRawBufferPointer(bytes), 8) == UInt64(name.count)
+    else { return }
+    described = true
+    for index in name.indices where bytes[16 + index] != name[index] { described = false }
+    // Too small a buffer is told the size it needs; another type's topic
+    // is not this object's.
+    let small = UnsafeMutableRawBufferPointer(rebasing: bytes[..<8])
+    do throws(TesseraError) {
+      _ = try kernel.objectInfo(event, topic: info.type.rawValue, version: 1, out: small)
+    } catch {
+      if error.code == .bufferTooSmall { needed = error.detail }
+    }
+    if needed != written { described = false }
+    foreignTopic = refusal { () throws(TesseraError) in
+      _ = try kernel.objectInfo(event, topic: info.type.rawValue + 1, version: 1, out: bytes)
+    }
+  }
+  guard described, foreignTopic == .unsupported else { return 25 }
+  // A name over the limit is refused before entry.
+  entries = kernel.gate.entries
+  guard refusal({ () throws(TesseraError) in
+    try kernel.objectSetName(event, name: Script.bytes(Script.longMessage)) }) == .nameTooLong,
+    kernel.gate.entries == entries
+  else { return 26 }
+
+  // A pair: a signal raised through one end shows on the other end only.
+  guard let (near, far) = try? kernel.eventPairCreate(), near != far,
+    let nearInfo = try? kernel.handleInfo(near), let farInfo = try? kernel.handleInfo(far),
+    nearInfo.type == .eventPair, farInfo.type == .eventPair,
+    nearInfo.objectId != farInfo.objectId
+  else { return 27 }
+  guard refusal({ () throws(TesseraError) in
+    try kernel.objectSignal(near, set: user, clear: none) }) == .ok,
+    let across = try? kernel.objectWait(far, signals: user, deadline: passed),
+    across.contains(user),
+    refusal({ () throws(TesseraError) in
+      _ = try kernel.objectWait(near, signals: user, deadline: passed) }) == .timeout
+  else { return 28 }
+  // Closing one end's last handle tells the other end, which can then no
+  // longer signal across.
+  guard refusal({ () throws(TesseraError) in try kernel.handleClose(near) }) == .ok,
+    let closed = try? kernel.objectWait(far, signals: .peerClosed, deadline: passed),
+    closed.contains(.peerClosed),
+    refusal({ () throws(TesseraError) in
+      try kernel.objectSignal(far, set: user, clear: none) }) == .peerClosed
+  else { return 29 }
+  guard refusal({ () throws(TesseraError) in try kernel.handleClose(far) }) == .ok,
+    refusal({ () throws(TesseraError) in try kernel.handleClose(event) }) == .ok,
+    refusal({ () throws(TesseraError) in
+      _ = try kernel.objectWait(event, signals: user, deadline: passed) }) == .invalidHandle
+  else { return 30 }
+  return 0
+}
+
+/// Section 31 "Threads and synchronization": wait-on-address and the owner
+/// lock on a word of this process, with nobody else to wait for.
+func syncChecks(
+  _ kernel: inout Kernel, word: UnsafePointer<Atomic<UInt32>>, passed: UInt64,
+  kernelAddress: UInt64
+) -> UInt64 {
+  let initial = word.pointee.load(ordering: .sequentiallyConsistent)
+  // A word that no longer holds the expected value is answered without
+  // entering the kernel.
+  var entries = kernel.gate.entries
+  guard refusal({ () throws(TesseraError) in
+    try kernel.syncWait32(word, expected: initial &+ 1, deadline: passed) }) == .badState,
+    kernel.gate.entries == entries
+  else { return 40 }
+  // A word that still holds it is the kernel's to wait on; the deadline is
+  // behind the clock, so the wait ends there.
+  guard refusal({ () throws(TesseraError) in
+    try kernel.syncWait32(word, expected: initial, deadline: passed) }) == .timeout,
+    kernel.gate.entries == entries + 1
+  else { return 41 }
+  // Nobody sleeps on the word, and memory the process cannot read holds no
+  // word of its own.
+  guard let woken = try? kernel.syncWake(address: UInt64(UInt(bitPattern: word)), count: .max), woken == 0,
+    refusal({ () throws(TesseraError) in
+      _ = try kernel.syncRequeue(
+        address: kernelAddress, wakeCount: 1, target: UInt64(UInt(bitPattern: word)), requeueCount: 1)
+    }) == .invalidArgument
+  else { return 42 }
+
+  // The owner lock: taking and releasing a free word never enters.
+  word.pointee.store(0, ordering: .sequentiallyConsistent)
+  entries = kernel.gate.entries
+  let me: UInt32 = 5
+  let other: UInt32 = 9
+  guard refusal({ () throws(TesseraError) in
+    try OwnerLock.lock(word, thread: me, deadline: passed, kernel: &kernel) }) == .ok,
+    word.pointee.load(ordering: .sequentiallyConsistent) == me,
+    !OwnerLock.tryLock(word, thread: other),
+    refusal({ () throws(TesseraError) in
+      try OwnerLock.lock(word, thread: me, deadline: passed, kernel: &kernel) }) == .badState,
+    refusal({ () throws(TesseraError) in
+      try OwnerLock.unlock(word, thread: me, kernel: &kernel) }) == .ok,
+    word.pointee.load(ordering: .sequentiallyConsistent) == 0, kernel.gate.entries == entries
+  else { return 43 }
+  // A held word is marked contended and waited on in the kernel, which
+  // ends the wait at the deadline; the owner's release then finds the
+  // mark and enters once to wake.
+  guard OwnerLock.tryLock(word, thread: other),
+    refusal({ () throws(TesseraError) in
+      try OwnerLock.lock(word, thread: me, deadline: passed, kernel: &kernel) }) == .timeout,
+    word.pointee.load(ordering: .sequentiallyConsistent) == other | OwnerLock.waiters,
+    kernel.gate.entries == entries + 1
+  else { return 44 }
+  guard refusal({ () throws(TesseraError) in
+    try OwnerLock.unlock(word, thread: other, kernel: &kernel) }) == .ok,
+    word.pointee.load(ordering: .sequentiallyConsistent) == 0, kernel.gate.entries == entries + 2
+  else { return 45 }
+  return 0
+}
+
 /// Whether the kernel refuses to log sixteen bytes at `address`.
-func logIsRefused(_ kernel: inout LibTessera<NativeHardwareGate>, _ address: UInt64) -> Bool {
+func logIsRefused(_ kernel: inout Kernel, _ address: UInt64) -> Bool {
   let foreign = UnsafeRawBufferPointer(
     start: UnsafeRawPointer(bitPattern: UInt(address)), count: 16)
   do throws(TesseraError) {
@@ -37,12 +229,12 @@ let passVerdict: UInt64 = 0x5441_5257_494e_4f4b
 
 @_cdecl("user_main")
 public func userMain(_ first: UInt64, _ kernelAddress: UInt64, _ unmappedAddress: UInt64) -> Never {
-  var kernel = LibTessera(gate: NativeHardwareGate())
+  var kernel = LibTessera(gate: CountedGate())
   let original = Handle(raw: first)
 
   // 1. Handle.info fills a record on this process's stack; the object is the
   // one the kernel installed.
-  guard let info = try? kernel.handleInfo(original), info.type == .job, info.objectId != 0 else {
+  guard let info = try? kernel.handleInfo(original), info.type == .node, info.objectId != 0 else {
     stop(1)
   }
 
@@ -117,7 +309,21 @@ public func userMain(_ first: UInt64, _ kernelAddress: UInt64, _ unmappedAddress
     guard logIsRefused(&kernel, address) else { stop(11) }
   }
 
-  // 7. Close-many takes its names from this process's memory; afterwards
+  // 7. Events, signals, object waits, names and records.
+  let failedEvent = eventChecks(&kernel, passed: t0)
+  guard failedEvent == 0 else { stop(failedEvent) }
+
+  // 8. Wait-on-address and the owner lock, on a word of this stack.
+  var cell: UInt32 = 7
+  var failedSync: UInt64 = 0
+  withUnsafeMutableBytes(of: &cell) { bytes in
+    failedSync = syncChecks(
+      &kernel, word: UnsafePointer(bytes.baseAddress!.assumingMemoryBound(to: Atomic<UInt32>.self)),
+      passed: t0, kernelAddress: kernelAddress)
+  }
+  guard failedSync == 0 else { stop(failedSync) }
+
+  // 9. Close-many takes its names from this process's memory; afterwards
   // every name is dead.
   var names = (replaced, original)
   var closed = false
@@ -133,8 +339,9 @@ public func userMain(_ first: UInt64, _ kernelAddress: UInt64, _ unmappedAddress
     guard error.code == .invalidHandle else { stop(13) }
   }
 
-  // 8. The same instruction outside LibTessera's code ends the process.
-  report(passVerdict)
+  // 10. The same instruction outside LibTessera's code ends the process.
+  // The verdict carries how often LibTessera entered the kernel.
+  report(passVerdict &+ kernel.gate.entries)
   outsideCallStub(TarwinCall.handleClose, 0)
   while true {}
 }
