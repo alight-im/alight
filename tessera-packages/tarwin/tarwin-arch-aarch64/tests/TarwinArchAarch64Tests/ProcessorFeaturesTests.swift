@@ -47,6 +47,7 @@ import Testing
   v[6] |= 2 << 20  // stage-one 16 KiB granule with LPA2
   v[6] |= 3 << 32  // stage-two 16 KiB granule with LPA2
   v[7] |= 3 << 20  // PAN3/EPAN
+  v[7] |= 2  // FEAT_HAFDBS access flag and dirty state
   v[8] |= 2 << 24  // FEAT_NV2
   v[13] |= 1  // SVE2
   v[15] |= 1  // FEAT_TCR2
@@ -71,6 +72,8 @@ import Testing
   #expect(decoded.optionalFeatures.contains(.stage1PermissionIndirection))
   #expect(decoded.optionalFeatures.contains(.stage1PermissionOverlay))
   #expect(decoded.optionalFeatures.contains(.tlbiRange))
+  #expect(decoded.optionalFeatures.contains(.hardwareAccessFlag))
+  #expect(decoded.optionalFeatures.contains(.hardwareDirtyState))
   #expect(decoded.rasVersion == 2)
   #expect(decoded.randomNumberGenerator)
 
@@ -111,6 +114,20 @@ import Testing
   tlbiOSOnly[3] |= 1 << 56
   let noRange = try #require(tlbiOSOnly.withUnsafeBufferPointer { ArmProcessorFeatures($0) })
   #expect(!noRange.optionalFeatures.contains(.tlbiRange))
+
+  var accessOnly = v
+  accessOnly[7] &= ~UInt64(15)
+  accessOnly[7] |= 1
+  let accessDecoded = try #require(accessOnly.withUnsafeBufferPointer { ArmProcessorFeatures($0) })
+  #expect(accessDecoded.optionalFeatures.contains(.hardwareAccessFlag))
+  #expect(!accessDecoded.optionalFeatures.contains(.hardwareDirtyState))
+
+  var laterEncoding = v
+  laterEncoding[7] &= ~UInt64(15)
+  laterEncoding[7] |= 3
+  let laterDecoded = try #require(laterEncoding.withUnsafeBufferPointer { ArmProcessorFeatures($0) })
+  #expect(laterDecoded.optionalFeatures.contains(.hardwareAccessFlag))
+  #expect(laterDecoded.optionalFeatures.contains(.hardwareDirtyState))
 
   var reservedOverlay = v
   reservedOverlay[15] &= ~(15 << 16)

@@ -97,3 +97,48 @@ import Testing
     ) == nil
   )
 }
+
+@Test func hardwareAccessUpdateFollowsMachineWideEvidence() throws {
+  let updated = try #require(
+    ArmEL2TranslationConfiguration(
+      physicalAddressBits: 48,
+      asidBits: 8,
+      layout: .direct,
+      machineWideFeatures: [.hardwareAccessFlag]
+    )
+  )
+  #expect(updated.translationControl == 0x57510b510 | ArmHardwareTranslationControl.accessFlagBit)
+  #expect(updated.translationControl & ArmHardwareTranslationControl.dirtyStateBit == 0)
+  #expect(updated.hardwareAccessUpdate)
+
+  let guardedAccess = try #require(
+    ArmEL2TranslationConfiguration(
+      physicalAddressBits: 48,
+      asidBits: 8,
+      layout: .guarded,
+      machineWideFeatures: [
+        .translationControl2, .stage1PermissionIndirection, .hardwareAccessFlag,
+      ]
+    )
+  )
+  #expect(guardedAccess.translationControl & ArmHardwareTranslationControl.accessFlagBit != 0)
+  #expect(guardedAccess.translationControl & ArmHardwareTranslationControl.dirtyStateBit == 0)
+  #expect(guardedAccess.hardwareAccessUpdate)
+
+  let software = try #require(
+    ArmEL2TranslationConfiguration(
+      physicalAddressBits: 48,
+      asidBits: 8,
+      layout: .direct,
+      machineWideFeatures: []
+    )
+  )
+  #expect(!software.hardwareAccessUpdate)
+  #expect(software.translationControl & ArmHardwareTranslationControl.accessFlagBit == 0)
+
+  let rewritten = armHardwareAccessFlagUpdateWrite(
+    current: 0x57510b510 | ArmHardwareTranslationControl.accessFlagBit
+      | ArmHardwareTranslationControl.dirtyStateBit,
+    enabled: false)
+  #expect(rewritten == 0x57510b510)
+}
