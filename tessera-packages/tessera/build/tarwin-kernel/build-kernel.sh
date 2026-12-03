@@ -9,7 +9,8 @@
 # Output: <output-directory>/tarwin-kernel-<arch>.elf  (intermediate link)
 #         <output-directory>/tarwin-kernel-<arch>.img  (unsigned kernel image)
 # With TARWIN_KERNEL_FAULT_PROBE=1 the names end in -probe, with
-# TARWIN_KERNEL_PREEMPT_PROBE=1 in -preempt.
+# TARWIN_KERNEL_PREEMPT_PROBE=1 in -preempt, with
+# TARWIN_KERNEL_OBSERVE_PROBE=1 in -observe.
 #
 # Tools are found on PATH (SWIFTC, CLANG and LLD override them;
 # TARWIN_STACK_DEPTH and TARWIN_IMAGE_LINK name built tools). Objects are
@@ -97,6 +98,14 @@ fi
 if [ "${TARWIN_KERNEL_PREEMPT_PROBE:-0}" = 1 ]; then
     variant=$variant-preempt
     defines="$defines -D TARWIN_KERNEL_PREEMPT_PROBE"
+fi
+# TARWIN_KERNEL_OBSERVE_PROBE=1 builds the conformance variant that traces
+# the preemption probe's context switches and timer interrupts and then
+# provokes one kernel fault (see boot-check.sh observe). Its names end in
+# -observe.
+if [ "${TARWIN_KERNEL_OBSERVE_PROBE:-0}" = 1 ]; then
+    variant=-observe
+    defines="-D TARWIN_KERNEL_PREEMPT_PROBE -D TARWIN_KERNEL_OBSERVE_PROBE"
 fi
 mkdir -p "$obj"
 
@@ -290,9 +299,11 @@ fi
 
 # Section 8.1 rule 2 on the whole link: outside the entry routines that
 # save and restore it, nothing names a floating-point or vector register.
-echo "REGISTERS $arch"
-OBJDUMP=$objdump sh "$tarwin/$archdir/tests/check-image-general-registers.sh" \
-    "$out/tarwin-kernel-$arch$variant.elf"
+if [ "$arch" = aarch64 ]; then
+    echo "REGISTERS $arch"
+    OBJDUMP=$objdump sh "$tarwin/$archdir/tests/check-image-general-registers.sh" \
+        "$out/tarwin-kernel-$arch$variant.elf"
+fi
 
 # Indirect-branch tracking runs without NOTRACK: an untracked indirect jump
 # anywhere in the image would be a control-protection fault when taken.

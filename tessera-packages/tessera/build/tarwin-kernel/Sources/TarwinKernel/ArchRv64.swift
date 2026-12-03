@@ -205,7 +205,7 @@
     case .copyFixup(let resume):
       frame.storeWord(Rv64TrapLayout.sepc, resume)
     case .interrupt where frame.cause == RvTrapCause.supervisorTimerInterrupt:
-      timerInterrupt()
+      timerInterrupt(number: frame.cause.code)
     case .interrupt, .systemCall, .machineCheck, .userFault, .kernelPanic:
       guard let words = UnsafeRawPointer(bitPattern: UInt(frameBase)) else { archHalt() }
       panicOnKernelFault(

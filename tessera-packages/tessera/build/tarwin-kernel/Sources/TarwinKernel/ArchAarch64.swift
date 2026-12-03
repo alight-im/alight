@@ -395,7 +395,7 @@
           frame: frame, pc: link.pointee, address: UInt64(interrupt), syndrome: syndrome)
         return
       }
-      timerInterrupt()
+      timerInterrupt(number: UInt64(interrupt))
       ArmGICGroup1InterruptIO.finish(interrupt)
     case .systemCall, .machineCheck, .enableExtendedVector, .userFault, .kernelPanic:
       panicOnKernelFault(

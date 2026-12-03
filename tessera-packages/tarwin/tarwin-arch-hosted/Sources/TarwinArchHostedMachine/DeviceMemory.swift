@@ -154,7 +154,8 @@ extension HostedMachine {
 
   /// Maps `byteCount` bytes of a device's registers into kernel address
   /// space with the given attributes. Device memory is data only: nothing
-  /// executes from it and no user address space reaches it. Nil when the
+  /// executes from it. A user address space reaches a device through
+  /// `HostedAddressSpace.mapDevice`, never through this mapping. Nil when the
   /// size is zero or larger than a mapping may be, or when every mapping
   /// is in use.
   public func mapDeviceMemory(
@@ -222,6 +223,12 @@ extension HostedMachine {
   /// with the device untouched, when the access is not valid.
   public func mmioLoad(_ address: UInt64, width: Int) -> UInt64? {
     guard let (window, offset) = deviceWindow(address, width: width) else { return nil }
+    return deviceLoad(window, offset: offset, width: width)
+  }
+
+  /// One load through a mapping: what the mapping held back reaches the
+  /// device first.
+  func deviceLoad(_ window: HostedDeviceWindow, offset: UInt64, width: Int) -> UInt64 {
     if window.attribute == .writeCombining { window.flush() }
     let value = window.registers.load(offset: offset, width: width)
     return width == 8 ? value : value & ((1 << UInt64(8 * width)) - 1)
@@ -231,6 +238,13 @@ extension HostedMachine {
   /// False, with the device untouched, when the access is not valid.
   public func mmioStore(_ value: UInt64, to address: UInt64, width: Int) -> Bool {
     guard let (window, offset) = deviceWindow(address, width: width) else { return false }
+    return deviceStore(value, window, offset: offset, width: width)
+  }
+
+  /// One store through a mapping. False once the mapping has been closed.
+  func deviceStore(
+    _ value: UInt64, _ window: HostedDeviceWindow, offset: UInt64, width: Int
+  ) -> Bool {
     let truncated = width == 8 ? value : value & ((1 << UInt64(8 * width)) - 1)
     if window.attribute == .writeCombining {
       guard window.combine(offset: offset, width: width, value: truncated) else { return false }
@@ -248,7 +262,8 @@ extension HostedMachine {
   }
 
   /// The ordering barrier: every write-combined store the calling thread
-  /// made has reached its device when this returns.
+  /// made, through a kernel mapping or a user one, has reached its device
+  /// when this returns.
   public func mmioOrder() {
     let record = hostedThreadRecord()
     guard !record.combining.isEmpty else { return }
