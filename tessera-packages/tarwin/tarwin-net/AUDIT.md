@@ -85,7 +85,10 @@ conditions are implemented and regression-tested.
    segmentation-capable interfaces carry one merged TX frame with exact
    segment metadata, and reported coalesced receive trains are re-headed and
    demuxed only when the interface generation negotiated UDP segmentation
-   receive offload. Remaining work is validation against real multi-offload
+   receive offload. A coalesced TCP train (`TcpReceiveCoalescing.swift`,
+   decision NET-035) needs negotiated receive coalescing and the driver's
+   checksum report, and is processed once as the single segment it stands
+   for. Remaining work is validation against real multi-offload
    NICs, not first composition.
 8. MPTCP v1: composed through the session layer. MP_CAPABLE negotiates on
    active and passive opens with silent fallback; the DSS data plane runs

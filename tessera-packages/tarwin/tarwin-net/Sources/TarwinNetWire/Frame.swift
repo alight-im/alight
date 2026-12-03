@@ -25,7 +25,13 @@ private func header(_ r: borrowing RingRecord, used: Int) -> NetDirection? {
 /// segmentSize is payload bytes in
 /// every emitted segment except the last, and the device replicates the
 /// TCP/IP headers while rewriting sequence numbers, lengths and checksums.
-/// No other bits exist.
+/// A coalesced receive frame is the mirror: receive coalescing together
+/// with the TCP or the UDP segmentation bit, the first merged packet's
+/// headers (its length fields describe that one packet) over the merged
+/// payload, and segmentSize the payload bytes of every merged packet except
+/// the last. A coalesced TCP frame also carries the checksum bit: the
+/// per-segment checksums are gone, so the driver's validation is the only
+/// one there is. No other bits exist.
 ///
 /// VLAN (bit 16) moves one 802.1Q tag out of the frame bytes and into the
 /// entry's `vlanTag` (the 16-bit tag control information: priority, drop
@@ -139,7 +145,10 @@ public struct NetFrameDone: Equatable {
     offloads: UInt32 = 0, segmentSize: UInt32 = 0, vlanTag: UInt16 = 0
   ) {
     guard id != 0, epoch != 0, (14...65553).contains(bytes),
-      netFrameOffloadsValid(offloads, segmentSize), netFrameVlanValid(offloads, vlanTag)
+      netFrameOffloadsValid(offloads, segmentSize), netFrameVlanValid(offloads, vlanTag),
+      // A coalescing report names no protocol of its own: a merged frame
+      // is a TCP or a UDP train, and says which.
+      offloads & 0x8 == 0 || offloads & 0x6 != 0
     else { return nil }
     self.vlanTag = vlanTag
     self.direction = direction

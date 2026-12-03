@@ -23,8 +23,9 @@ the A.3 argument block), enters once, and decodes the result.
 | `Ports.swift`, `PortRings.swift` | Ports and completions; waiting through the mapped rings |
 | `Memory.swift` | Memory objects and mappings |
 | `Threads.swift` | Threads, wait-on-address, the owner lock (priority inheritance) |
+| `ThreadCreation.swift` | Thread creation composed here (section 11.3): guarded stack, static TLS layout, control block, reclaiming exited threads |
 | `Time.swift` | Clocks, the time page, timers |
-| `WireFormat.swift`, `Channels.swift` | Channel wire format v1, channel calls |
+| `WireFormat.swift`, `Channels.swift` | Channel wire format v1, channel calls, serving synchronous calls (section 16.4) |
 | `Processes.swift`, `Startup.swift` | Processes, jobs, the startup message, entitlements |
 | `SystemChannel.swift` | The `tessera.system` protocol: requests and events |
 | `Namespace.swift`, `Files.swift` | Nodes, watches, files |
@@ -39,7 +40,7 @@ the A.3 argument block), enters once, and decodes the result.
 
 `Tests/LibTesseraNativeTests` runs the surface against the kernel's own
 entry dispatcher (`TarwinSyscall.dispatchCall`) and call providers
-(`TarwinKernelCalls`) on all three instruction sets, so each call's words
+(`TarwinKernelCalls`, `TarwinObjectCalls`, `TarwinIPCObservers`) on all three instruction sets, so each call's words
 are decoded by kernel code; the remaining tests cover the no-trap paths.
 
     nice -n 10 swift test -j 2 --filter LibTesseraNativeTests
@@ -49,7 +50,8 @@ are decoded by kernel code; the remaining tests cover the no-trap paths.
     nice -n 10 swift run -c release -j 2 libtessera-bench
 
 prints the user-side cost per operation (marshalling, wire format, path
-check, entitlement lookup, uncontended lock, shared-page reads).
+check, entitlement lookup, uncontended lock, shared-page reads, serving a
+call, TLS layout and a whole thread spawn with its reclaim).
 
-Choices made where the specification is silent are LT-001 to LT-012 in
+Choices made where the specification is silent are LT-001 to LT-016 in
 `../docs/decisions.md`.

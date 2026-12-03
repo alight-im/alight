@@ -7,6 +7,41 @@ import TarwinIoCompletion
 /// binding are one lifecycle; existing driver composition uses this name.
 public typealias BlockPortSlot = BlockSlot
 
+/// A block operation's place on its client's completion port. The port
+/// operation is reserved with the block operation's ID as its attachment, so
+/// the port's cancellation callback names the slot directly.
+struct BlockReservation: ~Copyable {
+  private let port: UInt64, token: PortOperation
+  init?<P: IoPorts & ~Copyable>(
+    port: UInt64, object: UInt64, key: UInt64, operation: UInt64, ports: inout P
+  ) {
+    guard port != 0, ports.retainPort(port) else { return nil }
+    var token: PortOperation?
+    ports.withLockedPort(port) {
+      token = $0.reserve(object: object, key: key, kind: 3, attachment: operation)
+    }
+    guard let token else {
+      ports.releasePort(port)
+      return nil
+    }
+    self.port = port
+    self.token = token
+  }
+  func matches(port: UInt64, operation: PortOperation) -> Bool {
+    self.port == port && token == operation
+  }
+  /// Consume exactly once, only after the backend's last buffer access.
+  /// The result closure is not run for a cancelled operation or closed port.
+  consuming func finish<P: IoPorts & ~Copyable>(
+    at now: UInt64, ports: inout P, result: () -> PortPacket
+  ) {
+    var wake = 0
+    ports.withLockedPort(port) { wake = $0.finish(token, at: now, result: result) }
+    if wake != 0 { ports.wakePort(port, count: wake) }
+    ports.releasePort(port)
+  }
+}
+
 /// One serialized scheduler per device, shared by clients of distinct ports.
 /// The caller owns the initialized binding slab until removal and the last
 /// release. No pointer to a caller's buffer or port crosses the driver ABI.
@@ -41,7 +76,9 @@ public struct PortBlockQueue: ~Copyable {
     guard !overflow else { return 0 }
     let id = requests.enqueueAccepted(c, at: i)
     guard id != 0 else { return 0 }
-    guard let reservation = IoReservation(port: port, object: object, key: key, kind: 3, ports: &ports)
+    guard
+      let reservation = BlockReservation(
+        port: port, object: object, key: key, operation: id, ports: &ports)
     else {
       // The request was never exposed to the driver. Remove the scheduler
       // state before resetting the unified slot; dropping a reservation is
@@ -80,15 +117,12 @@ public struct PortBlockQueue: ~Copyable {
   /// A cancellation worker (not the port lock callback) identifies the
   /// private reservation. Issued I/O must still complete or be drained.
   public mutating func cancel(port: UInt64, operation: PortOperation) -> UInt64? {
-    var matching = -1
-    for index in 0..<slots.count {
-      if slots[index].reservation?.matches(port: port, operation: operation) == true {
-        matching = index
-        break
-      }
-    }
-    guard matching >= 0 else { return nil }
-    let i = matching
+    // The token carries the block operation it was reserved for, so the slot
+    // is found through the ID index; the whole token is then compared, which
+    // rejects a token left over from an operation whose ID no longer resolves.
+    guard let i = requests.index(of: operation.attachment),
+      slots[i].reservation?.matches(port: port, operation: operation) == true
+    else { return nil }
     let id = slots[i].id
     slots[i].cancelling = true
     if requests.lookup(id)?.state == .pending {

@@ -1,7 +1,10 @@
 import LibTesseraNative
 import LibTesseraTarwin
 import TarwinABI
+import TarwinIPCObservers
 import TarwinKernelCalls
+import TarwinObject
+import TarwinObjectCalls
 import TarwinSyscall
 import Testing
 
@@ -50,6 +53,14 @@ final class Seen {
   /// Calls with no provider in the syscall package: the raw words.
   var raw: [(number: UInt64, words: [UInt64])] = []
   var rawResult = CallResult()
+  /// The call a server thread finds waiting, and what servers answered.
+  var pendingCall: (transaction: UInt64, bytes: [UInt8], handles: [UInt64])?
+  var receives: [(channel: UInt64, capacity: UInt64, handleCapacity: UInt32, deadline: UInt64)] = []
+  var replies: [(channel: UInt64, transaction: UInt64, bytes: [UInt8], handles: [UInt64])] = []
+  /// Threads the kernel created suspended, and the handles then started.
+  var created: [ThreadLaunch] = []
+  var started: [UInt64] = []
+  var createOutcome: ThreadCreateOutcome?
   /// When set, answers a raw call instead of `rawResult`.
   var rawAnswer: ((UInt64, [UInt64]) -> CallResult)?
 }
@@ -245,6 +256,51 @@ struct Model: LogCallContext, TraceCallContext, PowerCallContext, TimeCallClock,
   }
 }
 
+extension Model: ServiceReceiveContext, ServiceReplyContext, ThreadCreationContext {
+  func preflightReceive(channel: UInt64) -> ServiceCallError? { channel == 0 ? .invalidHandle : nil }
+  func receive(
+    channel: UInt64, request: UInt64, requestCapacity: UInt64, requestHandles: UInt64,
+    requestHandleCapacity: UInt32, deadline: UInt64
+  ) -> ServiceReceiveOutcome {
+    seen.receives.append((channel, requestCapacity, requestHandleCapacity, deadline))
+    guard let call = seen.pendingCall else { return .failed(.timeout) }
+    guard UInt64(call.bytes.count) <= requestCapacity else {
+      return .failed(.bufferTooSmall(requiredBytes: UInt64(call.bytes.count)))
+    }
+    guard call.handles.count <= Int(requestHandleCapacity) else { return .failed(.tooManyHandles) }
+    seen.pendingCall = nil
+    _ = call.bytes.withUnsafeBytes { poke(request, from: $0) }
+    _ = call.handles.withUnsafeBytes { poke(requestHandles, from: $0) }
+    return .received(
+      transaction: call.transaction, bytes: UInt64(call.bytes.count),
+      handles: UInt64(call.handles.count))
+  }
+
+  func preflightReply(channel: UInt64) -> ServiceCallError? { channel == 0 ? .invalidHandle : nil }
+  func reply(
+    channel: UInt64, transaction: UInt64, response: UInt64, responseCount: UInt64,
+    responseHandles: UInt64, responseHandleCount: UInt32
+  ) -> ServiceReplyOutcome {
+    let handles = load(responseHandles, Int(responseHandleCount) * 8).withUnsafeBytes {
+      Array($0.bindMemory(to: UInt64.self))
+    }
+    seen.replies.append((channel, transaction, load(response, Int(responseCount)), handles))
+    return .replied
+  }
+
+  func createThread(_ launch: ThreadLaunch) -> ThreadCreateOutcome {
+    if let outcome = seen.createOutcome { return outcome }
+    seen.created.append(launch)
+    return .created(0x7000 + UInt64(seen.created.count))
+  }
+  func startThread(named: UInt64) -> ThreadStartOutcome {
+    guard named > 0x7000, named <= 0x7000 + UInt64(seen.created.count) else { return .invalidHandle }
+    guard !seen.started.contains(named) else { return .badState }
+    seen.started.append(named)
+    return .started
+  }
+}
+
 /// Every provider of the syscall package behind one dispatch, as the kernel
 /// composes them; numbers none of them serves are recorded as raw words.
 struct Kernel: CallProvider {
@@ -262,6 +318,9 @@ struct Kernel: CallProvider {
   var endpoint: EndpointIoCalls<Model>
   var stream: StreamCalls<Model>
   var system: SystemInfoCalls<Model>
+  var receive: ServiceReceiveCalls<Model>
+  var reply: ServiceReplyCalls<Model>
+  var creation: ThreadCreationCalls<Model>
   /// Word counts of calls served elsewhere in the kernel.
   var rawCounts: [UInt64: UInt32] = [:]
 
@@ -281,6 +340,9 @@ struct Kernel: CallProvider {
     endpoint = EndpointIoCalls(context: model)
     stream = StreamCalls(context: model)
     system = SystemInfoCalls(context: model)
+    receive = ServiceReceiveCalls(context: model)
+    reply = ServiceReplyCalls(context: model)
+    creation = ThreadCreationCalls(context: model)
   }
 
   func argumentCount(for number: UInt64) -> UInt32? {
@@ -297,6 +359,9 @@ struct Kernel: CallProvider {
     if let n = endpoint.argumentCount(for: number) { return n }
     if let n = stream.argumentCount(for: number) { return n }
     if let n = system.argumentCount(for: number) { return n }
+    if let n = receive.argumentCount(for: number) { return n }
+    if let n = reply.argumentCount(for: number) { return n }
+    if let n = creation.argumentCount(for: number) { return n }
     return rawCounts[number]
   }
 
@@ -337,6 +402,13 @@ struct Kernel: CallProvider {
     }
     if system.argumentCount(for: number) != nil {
       return system.invoke(number: number, words: words)
+    }
+    if receive.argumentCount(for: number) != nil {
+      return receive.invoke(number: number, words: words)
+    }
+    if reply.argumentCount(for: number) != nil { return reply.invoke(number: number, words: words) }
+    if creation.argumentCount(for: number) != nil {
+      return creation.invoke(number: number, words: words)
     }
     seen.raw.append((number, Array(words)))
     if let answer = seen.rawAnswer { return answer(number, Array(words)) }

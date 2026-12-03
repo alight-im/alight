@@ -5,8 +5,11 @@ The living gap ledger between the normative specification,
 `tessera-packages/tarwin/`. One entry per specification section. Paths are
 relative to `tessera-packages/tarwin/` unless they start with `tessera/`.
 
-**Audited at main sequence 2429** (first full pass at 2180; sections 1, 4,
-7, 8, 10, 23 to 25 and 29 to 36 re-read against main at 2422 to 2429). Line numbers
+**Audited at main sequence 2430** (first full pass at 2180; sections 1, 4,
+7, 8, 10, 23 to 25 and 29 to 36 re-read against main at 2422 to 2429;
+sections 9, 11 and 12, the system-call provider boundaries of section 10
+and section 18.5 re-read at 2430; the provider and preemption findings
+were rechecked at 2438). Line numbers
 are those of the sequence at which an entry was written. Method: every section of the specification
 was read, then each clause was searched for, ignoring letter case, in the
 sources (not the tests) of every package, and cross-checked against each package's own statement
@@ -345,26 +348,126 @@ The goals are measured by section 34.2; see §34.
   halts: no system call is dispatched from it, there is no user process to
   make one, and only the handle calls have been made from a user process
   (in the probe).
+- Gap, read at 2430: a call provider under
+  `tarwin-syscall/providers/Sources/` decodes and validates the wire shape
+  and hands the operation to a context protocol. No source under
+  `tessera-packages/tarwin/` outside tests conforms to any of them except
+  `PowerCallContext` (`tarwin-power/Sources/TarwinPowerCalls/PowerCallBridge.swift`)
+  and `HandleRetirement` (`tarwin-syscall/channel-calls`). Eighteen have
+  conformers only in the hosted kernel
+  (`tessera/build/tarwin-hosted/Sources/TarwindKernel/`, TarwinHosted.md):
+  `ChannelCreateContext`, `CurrentThreadContext`, `EventNamespace`,
+  `ExitingProcessContext`, `HandleCallContext`, `JobControlContext`,
+  `ObjectPropertyContext`, `ObjectWaitContext`, `PinnedWaitWord`,
+  `ProcessControlContext`, `ProcessLaunchContext`, `ThreadControlContext`,
+  `ThreadExitContext`, `ThreadManagementContext`, `ThreadObjectContext`,
+  `ThreadSpawnContext`, `TimeCallClock`, `WaitQueueContext`. Nineteen
+  have none outside tests, in the hosted kernel or anywhere:
+  `ChannelCallContext`, `CrashReporterContext`, `CurrentProcessContext`,
+  `DebugCallContext`, `EndpointIoContext`, `FileIoContext`,
+  `LogCallContext`, `MemoryObjectContext`, `NamespaceContext`,
+  `ObjectWaitAsyncContext`, `ObjectWaitParkContext`, `PresenceContext`,
+  `RandomCallContext`, `StreamContext`, `SystemInfoContext`,
+  `ThreadCreationContext`, `TimeDetailsSource`, `TraceCallContext`,
+  `WaitCallContext`. (Found by searching every Swift source of
+  `tessera-packages/tarwin` and `tessera-packages/tessera/build` for each
+  protocol name; the subsystem packages have call layers of their own, such
+  as `tarwin-mm/Sources/TarwinMM/MemoryCalls.swift` and
+  `tarwin-ipc/Sources/TarwinIPCObservers/PortCalls.swift`, which were not
+  matched to these protocols.) So for the native kernel the calls of these
+  providers end at a protocol with nothing behind it; section 1.4 rule 3
+  does not count that as an implementation of the call.
 
 ### §11 Processes, jobs and threads — Mechanism
 
-- §11.1: policies `tarwin-object/Sources/TarwinObject/JobTree.swift:10`;
-  freeze `tarwin-task/Sources/TarwinTaskCore/JobFreeze.swift`.
-- §11.2: `tarwin-task/Sources/TarwinTaskTransport/TaskSpawner.swift:191`;
+- Correction at 2430 to the first pass: `tarwin-task` is not kernel code.
+  `TarwinTaskTransport`, `TarwinTaskProtocol` and `TarwinTaskHost` are the
+  hosted kernel's Mach task host (`tarwin-task/README.md`, TarwinHosted.md);
+  `TarwinTaskCore` holds contract types (`JobPolicy`, `LaunchContract`,
+  `ThreadSpawnLayout`, `JobFreeze`, `ProcessTermination`) that only the
+  hosted kernel and the conformance tests import. No kernel package depends
+  on any of it. The earlier citations of `TaskSpawner.swift`,
+  `ThreadSpawnLayout.swift` and `JobFreeze.swift` for §11.1 to §11.3 are
+  withdrawn; the kernel-side sources are below.
+- §11.1: the kernel's job tree is
+  `tarwin-object/Sources/TarwinObject/JobTree.swift`: policy `JobLimits`
+  (`:3`: processes, threads and handles per process, footprint, CPU share,
+  QoS ceiling, jetsam band, I/O rank, entitlement ceiling, kill on close),
+  freeze `setFrozen` (`:732`) and the return-to-user gate `returnGate`
+  (`:774`), reached from `Job.freeze` and `Job.thaw` in
+  `tarwin-syscall/providers/Sources/TarwinObjectCalls/JobControlCalls.swift:161`.
+  Gaps: `JobLimits.cpuShare` has no window ("Maximum share of CPU time over
+  a window"; the window is only in `TarwinTaskCore`'s `JobPolicy`), and
+  "frozen processes … are first in line for memory reclamation" has no
+  source match in `tarwin-mm` (searched: `frozen`, `freeze`; the three
+  matches there concern allocator batches and a compressed segment).
+- §11.2: **Gap.** The kernel side of process creation is the wire decoder
+  `tarwin-syscall/providers/Sources/TarwinKernelCalls/ProcessLaunchCalls.swift`
+  and its `ProcessLaunchContext`, which only the hosted kernel implements
+  (see §10). Nothing under `tessera-packages/tarwin/` composes rule 1's
+  steps (address space, handle table, suspended main thread, identity and
+  entitlements, loading through §7.2, keys, tagging mode, `vscale`,
+  shadow-stack configuration, system-call range, bootstrap channel) for a
+  native process; the pieces exist apart: per-architecture first user state
+  (`tarwin-arch-*/Sources/*/InitialState.swift`), the loader's system-call
+  range (`tarwin-loader/Sources/TarwinLoader/SystemCallRange.swift:22`),
   pointer-authentication keys
-  `tarwin-security/random/Sources/TarwinProcessKeys/ArmProcessKeys.swift:7`.
-- §11.3: guard size `tarwin-task/Sources/TarwinTaskCore/ThreadSpawnLayout.swift:27`.
+  (`tarwin-security/random/Sources/TarwinProcessKeys/ArmProcessKeys.swift:7`).
+- §11.3: guard of at least 64 KiB
+  `tarwin-object/Sources/TarwinObject/ProcessExecution.swift:33`
+  (`ThreadLaunch.minimumGuardBytes`), checked by
+  `tarwin-syscall/providers/Sources/TarwinObjectCalls/ThreadCreationCalls.swift:79`
+  (whose `ThreadCreationContext` has no conformer outside tests). Rule 2's
+  shadow stack of one eighth, at least 16 KiB:
+  `tarwin-arch-x64/Sources/TarwinArchX64/Security.swift:115`,
+  `tarwin-arch-rv64/Sources/TarwinArchRv64/Security.swift:57`,
+  `tarwin-arch-aarch64/Sources/TarwinArchAarch64/InitialControlStack.swift`.
+  To verify: a thread-creation path that allocates it; none calls these
+  outside the architecture packages.
+- §11.5: `TarwinObject.ExitReason` (`ProcessExecution.swift:3`) and the
+  job gate above. To verify: closing handles, releasing memory and
+  notifying observers with `TERMINATED` as one path; `ExitingProcessContext`
+  is implemented only by the hosted kernel.
 - §11.4: handler chain `tarwin-object/Sources/TarwinObject/ExceptionDelivery.swift:80`;
   backtrace `ExceptionBacktrace.swift:22`. Rule 2's runtime codes
   (`TIR-RT-0012`, `-0013`, `-0014`, `-0021`, `-0032`, and the trap-site code)
-  come from the fault cause: `ExceptionDelivery.swift:24`,
-  `tarwin-task/Sources/TarwinTaskCore/ExceptionRouting.swift:25`.
+  come from the fault cause: `ExceptionDelivery.swift:24` (the mapping in
+  `tarwin-task/Sources/TarwinTaskCore/ExceptionRouting.swift:25` is the
+  hosted kernel's, see the correction above).
 
 ### §12 Scheduling — Mechanism
 
 - §12.2: fairness and starvation bound
   `tarwin-sched/Sources/TarwinSched/BootstrapCPU.swift:124`.
 - §12.3: 90% admission `Reservation.swift:8`. §12.4: `WorkInterval.swift:4`.
+  §12.2 rule 2: priority −16 to +15 and slice 1 to 20 ms, default 3 ms,
+  `Dispatch.swift:95`, `BootstrapCPU.swift:600`. §12.3 rule 2: an exhausted
+  budget runs as `UserInteractive` `Dispatch.swift:33`. §12.6 rule 2:
+  `Placement.swift:43`.
+- **Gap, §12.3 rule 3** ("a job's policy can cap the total budget its
+  processes may reserve"): admission takes the cap and the job's use as
+  arguments (`Reservation.swift:177`, `jobUsedPpb`, `jobLimitPpb`), but the
+  kernel's job policy `JobLimits` (`tarwin-object/Sources/TarwinObject/JobTree.swift:3`)
+  has no such field and the job tree keeps no reserved total; the field
+  exists only in `TarwinTaskCore`'s `JobPolicy.realtimeLimitPpb`, which no
+  kernel package imports. No source under `tessera-packages/tarwin/`
+  outside tests and the conformance guest passes a job's values or a
+  process's entitlement to the admission. (The hosted kernel passes the
+  constants `jobUsedPpb: 0, jobLimitPpb: 1_000_000_000, entitled: true`,
+  `tessera/build/tarwin-hosted/Sources/TarwindKernel/Scheduling.swift:71`,
+  so there neither the cap nor the entitlement is enforced.) The entitlement's
+  name is an open question (5).
+- **Gap, §12.9** ("Preemption is disabled only while a spinlock is held and
+  in per-CPU critical sections, which MUST NOT exceed 20 µs on reference
+  devices; the continuous-integration tracing checks this"): the bound and
+  a monitor exist (`PreemptionBudget.swift:17`, `:46`), but nothing calls
+  them: no lock in `kcore` or `tarwin-sync`, no per-CPU section and no
+  architecture package names `PreemptionCriticalSection` or
+  `PreemptionBudgetMonitor`; the only users are
+  `tarwin-sched/tests/TarwinSchedTests/DomainTests.swift:296` and
+  `conformance/tests/SchedulerConformanceTests/PreemptionBudget.swift`,
+  which feed it invented times. No trace event carries a critical
+  section's length, so no continuous-integration run can check the bound.
 - §12.5: donation in `tarwin-sched` and `tarwin-ipc`. §12.6:
   `FirmwareModel.swift:2`. §12.7: `SchedulerHeart.swift:200`. §12.8:
   `PowerAndBalance.swift:511`. §12.9: `PreemptionBudget.swift:17`; on
@@ -529,10 +632,19 @@ The goals are measured by section 34.2; see §34.
   and the stopped CPU is then off. To verify: the scheduler and the
   shootdown path posting to these queues in a linked kernel.
 - §18.5: page retirement `tarwin-mm/Sources/TarwinMM/PageHealth.swift:4`.
-  Arm error classification
-  `tarwin-arch-aarch64/Sources/TarwinArchAarch64/RAS.swift:250`. To verify:
-  the termination reason `MemoryError` of §18.5 reaching a process; it is not
-  named in `tarwin-mm`, `tarwin-object` or `tarwin-task`.
+  Error classification per architecture
+  `tarwin-arch-aarch64/Sources/TarwinArchAarch64/RAS.swift:250`,
+  `tarwin-arch-x64/Sources/TarwinArchX64/CorrectedMemory.swift:71`,
+  `tarwin-arch-rv64/Sources/TarwinArchRv64/MemoryError.swift:7`; each and
+  `PageHealth.swift:75` end in a `terminateUserMappings` disposition.
+  **Gap** ("terminates the processes mapping it (with reason
+  `MemoryError`)"): no termination reason of that name exists. The kernel's
+  `ExitReason` (`tarwin-object/Sources/TarwinObject/ProcessExecution.swift:3`)
+  and LibTessera's `ProcessInfo.TerminationReason`
+  (`libtessera/Sources/LibTesseraNative/Processes.swift:73`) both have
+  exactly exited, killed, crashed, jobKilled and outOfMemory, and nothing
+  consumes `terminateUserMappings` to end a process. The interface has no
+  value for it either: open question 6.
 - Gap: interrupt delivery to a driver process has not run on a target
   (coverage.md: "IRQ delivery … remain open").
 
@@ -832,9 +944,24 @@ The goals are measured by section 34.2; see §34.
   `worstCase` checks: loop bounds and value ranges `Ranges.swift`, control
   flow `Flow.swift`, PR-035 to PR-038. Tests run on compiler output for all
   three architectures (`compiler/tests/ProbeFrontendTests`).
-  **Gap:** nothing links a verified module's helper calls into the static
-  probe image, the kernel exports no helper entry points, and no
-  architecture port turns a trap inside a probe image into a failed hit.
+- §27.4 rule 1 linking and §27.2 rule 4 helpers: `linkProbeObject`
+  (`tarwin-probe/compiler/Sources/ProbeLink/Link.swift`, PR-040) links the
+  compiler's object for all three architectures into the relocation-free
+  text of the canonical image: entry veneer with the landing pad, helper
+  stubs through the helper vector (`ProbeHelperVector`, PR-039), only what
+  the entry reaches. The kernel side is
+  `tarwin-probe/Sources/TarwinProbe/Helpers.swift` (`ProbeHelperFrame`, the
+  seven helpers over the pinned maps, `ProbeMapLock`, `probeKeyedHash`,
+  `ProbeHelperFrames.run`, PR-041) and the entry symbols
+  `Sources/TarwinProbeEntries/Entries.swift`. `compiler/tests/ProbeLinkTests`
+  compiles the fixture probes, links them and, on an x64 host, maps the text
+  below a filled vector and runs it against real maps.
+  **Gap:** no architecture port maps the vector, defines
+  `tarwin_probe_current_frame` or consults `ProbeImageExtents` (PR-042) in
+  its trap handler yet, so a trap inside a probe image is not turned into a
+  failed hit on a booted kernel. The installed compiler emits no
+  return-address signing or shadow-stack instructions for the freestanding
+  targets, so inside a probe only the entry's landing pad is hardened.
 - Scheduler events: `tarwin-sched` raises every committed switch, wake-up
   and migration through `SchedulerMachine.schedulerEvent`
   (`tarwin-sched/Sources/TarwinSched/SchedulerEvents.swift:11`, TS-100); the
@@ -1113,3 +1240,22 @@ The goals are measured by section 34.2; see §34.
 4. §30.1 names "`TARWIN-P` codes, section 35" for a kernel trap, and §25.2's
    stack protector failure is such a trap, but neither section says which
    code a stack-protector failure raises.
+5. §9.5, §12.3 rule 3 and §25.4 name the entitlements
+   `tessera.scheduling.realtime` and `tessera.tir.dynamic`. The LibTessera
+   interface in `tessera/roadmap/16-libtessera.md` names
+   `tessera.thread.realtime` for `Thread.setRealtime` (its section on
+   threads, and the list in its section 11.6) and `tessera.jit`. The
+   kernel's mask is built from Tarwin's names only
+   (`tarwin-security/Sources/TarwinSecurity/CanonicalEntitlements.swift:352`),
+   while the `Thread.setRealtime` provider documents LibTessera's name
+   (`tarwin-syscall/providers/Sources/TarwinObjectCalls/ThreadManagementCalls.swift:15`,
+   decision EX-028). An image signed with the name LibTessera documents
+   would be refused the `Deadline` class. One of the two documents has to
+   change, or §25.4 has to say the names are aliases.
+6. §18.5 terminates a process "with reason `MemoryError`", but LibTessera's
+   `ProcessInfo.terminationReason` (`tessera/roadmap/16-libtessera.md`,
+   `struct ProcessInfo`) defines only Exited=0, Killed=1, Crashed=2,
+   JobKilled=3 and OutOfMemory=4, and Tarwin.md defines no other place a
+   termination reason is reported. Either the interface gains a value or
+   §18.5 has to name the report that carries it (a crash report of §28.4,
+   for instance).

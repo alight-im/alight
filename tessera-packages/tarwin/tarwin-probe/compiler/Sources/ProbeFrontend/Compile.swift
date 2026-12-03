@@ -9,6 +9,9 @@ public enum ProbeCompilerOutput: Sendable {
   case module
   /// The back end's assembly for the same module.
   case assembly
+  /// The back end's relocatable object for the same module, one section per
+  /// function, which `linkProbeObject` links.
+  case object
 }
 
 /// The embedded target triple the Swift compiler knows each architecture by.
@@ -29,6 +32,8 @@ public func probeCompilerArguments(
     "-enable-experimental-feature", "Embedded", "-enable-experimental-feature", "Extern",
     "-swift-version", "6", "-wmo", "-O", "-no-allocations", "-parse-as-library",
     "-module-name", "probe", "-target", probeCompilerTarget(architecture),
-    output == .module ? "-emit-ir" : "-emit-assembly", kit, source, "-o", destination,
+  ] + (output == .object ? ["-Xfrontend", "-function-sections"] : []) + [
+    output == .module ? "-emit-ir" : output == .assembly ? "-emit-assembly" : "-c", kit, source,
+    "-o", destination,
   ]
 }
