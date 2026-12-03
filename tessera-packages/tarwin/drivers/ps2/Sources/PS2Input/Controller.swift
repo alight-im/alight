@@ -766,6 +766,23 @@ public final class I8042Controller {
         yMaximum: model.version == 6 ? 1535 : 767)
     }
 
+    // Version 5 has one fixed E7 signature and a firmware response whose
+    // first byte is 0x73. Its sensor geometry is not fixed: the Dolphin
+    // register query answers how many electrodes each profile has.
+    if e7 == [0x73, 0x03, 0x50], ec[0] == 0x73, ec[1] == 0x01 || ec[1] == 0x02 {
+      let area = try alpsV5DeviceArea(port)
+      return PS2ALPSTouchpadInfo(
+        protocolVersion: 5,
+        deviceID: UInt32(e7[0]) << 16 | UInt32(e7[1]) << 8 | UInt32(e7[2]),
+        firmwareVersion: UInt32(ec[0]) << 16 | UInt32(ec[1]) << 8 | UInt32(ec[2]),
+        byte0: 0xc8,
+        mask0: 0xd8,
+        xMaximum: area.xMaximum,
+        yMaximum: area.yMaximum,
+        xBitmapBits: area.xBits,
+        yBitmapBits: area.yBits)
+    }
+
     // Version 4 has one fixed E7 signature; EC's third byte is 0x8a. Its
     // packet shape and sensor geometry are Pinnacle's, but its register
     // command mode uses disable as the address command.
@@ -1009,6 +1026,36 @@ public final class I8042Controller {
     }
   }
 
+  /// Reads a version 5 device's sensor geometry. In command mode, wrap
+  /// reset, two polls, two rate-10 commands and GET_INFO are the Dolphin
+  /// register query; its third answer byte carries the X and Y electrode
+  /// counts as offsets from 8 and 1. Every electrode spans 64 sensor units.
+  private func alpsV5DeviceArea(
+    _ port: PS2Port
+  ) throws(DriverError) -> (xBits: Int, yBits: Int, xMaximum: Int, yMaximum: Int) {
+    try alpsV3EnterCommandMode(port)
+    let answer: [UInt8]
+    do throws(DriverError) {
+      try send(port, [0xec, 0xf0, 0xf0, 0xf3, 0x0a, 0xf3, 0x0a])
+      answer = try send(port, [0xe9], expecting: 3)
+      guard answer.count == 3 else { throw .deviceNotResponding }
+    } catch {
+      _ = try? alpsV3ExitCommandMode(port)
+      throw error
+    }
+    try alpsV3ExitCommandMode(port)
+    let xBits = 8 + Int(answer[2] & 0x0f)
+    let yBits = 1 + Int(answer[2] >> 4 & 0x0f)
+    return (xBits, yBits, (xBits - 1) * 64, (yBits - 1) * 64)
+  }
+
+  /// Selects version 5 absolute mode. The stream command and rate sequence
+  /// are the whole Dolphin bring-up; the generic device enable afterwards
+  /// starts reporting.
+  private func alpsV5Start(_ port: PS2Port) throws(DriverError) {
+    try send(port, [0xea, 0xf3, 0x64, 0xf3, 0x28])
+  }
+
   /// Selects version 4 absolute mode and programs its interrupt and
   /// gesture registers. After command mode the rate sequence changes the
   /// packet stream from nine bytes to the denser eight-byte form; the one
@@ -1119,7 +1166,8 @@ public final class I8042Controller {
   /// Puts a touchpad in absolute mode. Versions 1 and 2 use the
   /// four-disable knock followed by enable; poll mode keeps motion out of
   /// the rest of bring-up, and stream mode is restored afterwards. Versions
-  /// 3 and 6 use their register command modes instead.
+  /// 3, 4 and 6 use their register command modes, and version 5 uses its
+  /// stream and rate sequence.
   private func alpsStart(_ port: PS2Port, _ info: PS2ALPSTouchpadInfo) throws(DriverError) {
     if info.protocolVersion == 3 {
       try alpsV3Start(port, info)
@@ -1127,6 +1175,10 @@ public final class I8042Controller {
     }
     if info.protocolVersion == 4 {
       try alpsV4Start(port)
+      return
+    }
+    if info.protocolVersion == 5 {
+      try alpsV5Start(port)
       return
     }
     if info.protocolVersion == 6 {
