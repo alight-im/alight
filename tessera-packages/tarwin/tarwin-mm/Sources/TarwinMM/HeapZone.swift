@@ -51,49 +51,72 @@ public enum HeapTagPolicy {
   case synchronousMTE
 }
 
-/// Platform entropy for memory-tag draws. A C-convention function plus an
-/// explicit context is the kernel composition boundary: it can name boot or
-/// per-CPU entropy state without embedding a capturing, escaping Swift
-/// closure in fixed allocator metadata.
+/// The platform's memory tagging, as the tagged heap uses it (section 14.3):
+/// a random tag for an allocation, and the store of a tag on the memory
+/// itself, which is what makes the processor refuse a pointer carrying
+/// another tag at the access. Two C-convention functions plus an explicit
+/// context are the kernel composition boundary: they can name boot or
+/// per-CPU state without embedding a capturing, escaping Swift closure in
+/// fixed allocator metadata.
+///
+/// `store` receives an address without a tag, as `HeapTags.untag` returns
+/// it, and a length; both are multiples of `HeapTags.granuleBytes` and the
+/// length is not zero. When it returns, every granule of the range carries
+/// the tag. The heap reaches its own memory (zero fill, copies on
+/// reallocation) through untagged addresses, so the platform leaves an
+/// access through one unchecked (on aarch64 the match-all tag of TCMA1), and
+/// the heap never gives an allocation the tag an untagged address carries.
 @safe
-public struct MemoryTagEntropy {
+public struct MemoryTagPlatform {
   public typealias Draw = @convention(c) (UnsafeRawPointer?) -> UInt8
+  public typealias Store = @convention(c) (UnsafeRawPointer?, UInt, UInt, UInt8) -> Void
 
   #if !hasFeature(Embedded)
-    /// Hosted tests may use an ordinary Swift closure. The box is retained by
+    /// Hosted tests may use ordinary Swift closures. The box is retained by
     /// this value so the C-convention kernel boundary never depends on a
     /// dangling capture. This adapter is compiled out of the kernel profile.
     private final class ClosureBox {
-      let closure: () -> UInt8
-      init(_ closure: @escaping () -> UInt8) { self.closure = closure }
+      let draw: () -> UInt8
+      let store: (UInt, UInt, UInt8) -> Void
+      init(draw: @escaping () -> UInt8, store: @escaping (UInt, UInt, UInt8) -> Void) {
+        self.draw = draw
+        self.store = store
+      }
     }
   #endif
 
   private let context: UnsafeRawPointer?
   private let draw: Draw
+  private let store: Store
   #if !hasFeature(Embedded)
     private let closureBox: ClosureBox?
   #endif
 
-  // Invariant: the storage passed in is the caller's: initialized for its
-  // whole count, kept allocated and reached through nothing else while this
-  // structure is used (the initializer's contract). It is kept as given, and
-  // anything written to it here is at positions inside its own count.
-  public init(context: UnsafeRawPointer? = nil, draw: Draw) {
+  // Invariant: the callbacks and the context word are supplied together by
+  // the composition, which keeps the context valid for as long as either
+  // callback can run; they are only stored here.
+  public init(context: UnsafeRawPointer? = nil, draw: Draw, store: Store) {
     unsafe self.context = context
     unsafe self.draw = draw
+    unsafe self.store = store
     #if !hasFeature(Embedded)
       closureBox = nil
     #endif
   }
 
   #if !hasFeature(Embedded)
-    public init(closure: @escaping () -> UInt8) {
-      let box = ClosureBox(closure)
+    public init(
+      draw: @escaping () -> UInt8, store: @escaping (UInt, UInt, UInt8) -> Void
+    ) {
+      let box = ClosureBox(draw: draw, store: store)
       context = UnsafeRawPointer(Unmanaged.passUnretained(box).toOpaque())
-      draw = { context in
+      self.draw = { context in
         guard let context else { return 0 }
-        return Unmanaged<ClosureBox>.fromOpaque(context).takeUnretainedValue().closure()
+        return Unmanaged<ClosureBox>.fromOpaque(context).takeUnretainedValue().draw()
+      }
+      self.store = { context, address, length, tag in
+        guard let context else { return }
+        Unmanaged<ClosureBox>.fromOpaque(context).takeUnretainedValue().store(address, length, tag)
       }
       closureBox = box
     }
@@ -104,6 +127,18 @@ public struct MemoryTagEntropy {
   // callback can run; the word is only handed back to it.
   public func drawTag() -> UInt8 {
     unsafe draw(context)
+  }
+
+  /// Put `tag` on the memory of one slot or payload. `address` may carry a
+  /// tag; `length` is rounded up to whole granules, which the heap's sizes
+  /// already are.
+  // Invariant: as for `drawTag`; the address is passed as a number and is
+  // not accessed here.
+  public func storeTag(_ tag: UInt8, address: UInt, length: UInt) {
+    let granule = HeapTags.granuleBytes
+    let start = HeapTags.untag(address)
+    precondition(length != 0 && start & (granule - 1) == 0 && length <= UInt.max - (granule - 1))
+    unsafe store(context, start, (length + granule - 1) & ~(granule - 1), tag & 15)
   }
 }
 
@@ -139,7 +174,7 @@ public struct HeapArena: ~Copyable {
   /// enter the allocation fast path; it is not part of the kernel interface.
   var lastReadyChainProbes = 0
   private let policy: HeapTagPolicy
-  private let randomTag: MemoryTagEntropy?
+  private let tags: MemoryTagPlatform?
 
   /// Both mappings are exclusively owned for the arena lifetime, never shared
   /// with users or other arenas. Storage stays bound to this allocator and its
@@ -153,12 +188,12 @@ public struct HeapArena: ~Copyable {
   @unsafe public init?(
     storage: UnsafeMutableRawBufferPointer,
     metadata: UnsafeMutableBufferPointer<HeapSlab>, policy: HeapTagPolicy,
-    randomTag: MemoryTagEntropy? = nil
+    tags: MemoryTagPlatform? = nil
   ) {
     guard let base = storage.baseAddress,
       let m = metadata.baseAddress, metadata.count > 0, metadata.count <= 4096, storage.count >= 16
     else { return nil }
-    if policy == .synchronousMTE && randomTag == nil { return nil }
+    if policy == .synchronousMTE && tags == nil { return nil }
     let p = UInt(bitPattern: base)
     let q = UInt(bitPattern: m)
     let n = UInt(storage.count)
@@ -172,20 +207,20 @@ public struct HeapArena: ~Copyable {
     slabs = unsafe RecordTable(metadata)
     tail = p
     self.policy = policy
-    self.randomTag = randomTag
+    self.tags = tags
   }
 
   #if !hasFeature(Embedded)
     /// Hosted-test convenience; kernel composition uses the explicit
-    /// `MemoryTagEntropy` function-pointer binding above.
+    /// `MemoryTagPlatform` function-pointer binding above.
     @unsafe public init?(
       storage: UnsafeMutableRawBufferPointer,
       metadata: UnsafeMutableBufferPointer<HeapSlab>, policy: HeapTagPolicy,
-      randomTag randomTagClosure: @escaping () -> UInt8
+      randomTag: @escaping () -> UInt8, storeTag: @escaping (UInt, UInt, UInt8) -> Void
     ) {
       self.init(
         storage: storage, metadata: metadata, policy: policy,
-        randomTag: MemoryTagEntropy(closure: randomTagClosure))
+        tags: MemoryTagPlatform(draw: randomTag, store: storeTag))
     }
   #endif
 
@@ -487,15 +522,8 @@ public struct HeapArena: ~Copyable {
       else { return nil }
       let result: UnsafeMutableRawPointer
       if policy == .synchronousMTE {
-        guard let randomTag else { return nil }
-        if slabs[i].tagged & bit == 0 {
-          let drawn = randomTag.drawTag() & 15
-          writeTag(i, slot: slot, tag: drawn)
-          slabs[i].tagged |= bit
-        }
-        let taggedValue = HeapTags.tag(
-          UInt(bitPattern: untagged), tag: readTag(i, slot: slot), mode: .synchronousMTE)
-        guard let tagged = unsafe UnsafeMutableRawPointer(bitPattern: taggedValue) else { return nil }
+        guard let taggedValue = presentedSlot(i, slot: slot),
+          let tagged = unsafe UnsafeMutableRawPointer(bitPattern: taggedValue) else { return nil }
         unsafe result = tagged
       } else {
         unsafe result = untagged
@@ -547,12 +575,17 @@ public struct HeapArena: ~Copyable {
     guard slabs[i].live & bit != 0 else { return false }
     guard let untagged = unsafe UnsafeMutableRawPointer(bitPattern: p) else { return false }
     if policy == .synchronousMTE {
-      guard let randomTag,
+      guard let tags,
         HeapTags.check(presented, expected: readTag(i, slot: slot), mode: .synchronousMTE)
       else { return false }
       slabs[i].live &= ~bit
       unsafe clear(untagged, count: Int(stride))
-      writeTag(i, slot: slot, tag: HeapTags.retagged(readTag(i, slot: slot), random: randomTag.drawTag()))
+      // The new tag goes on the memory before the slot can be issued again,
+      // so from here every use of the freed pointer is a tag fault.
+      let replacement = HeapTags.allocationTag(
+        at: p, random: tags.drawTag(), replacing: readTag(i, slot: slot))
+      writeTag(i, slot: slot, tag: replacement)
+      tags.storeTag(replacement, address: p, length: stride)
       markReady(i, bits: bit)
       return true
     }
@@ -631,14 +664,18 @@ public struct HeapArena: ~Copyable {
     return (i, slot, bit)
   }
 
-  private func presentedSlot(_ slab: Int, slot: Int) -> UInt? {
+  private mutating func presentedSlot(_ slab: Int, slot: Int) -> UInt? {
     let stride = slabs[slab].sizeClass
     let untagged = slabs[slab].start + UInt(slot) * stride
     if policy == .synchronousMTE {
-      guard let randomTag else { return nil }
+      guard let tags else { return nil }
       let bit = UInt64(1) << slot
       if slabs[slab].tagged & bit == 0 {
-        writeTag(slab, slot: slot, tag: randomTag.drawTag() & 15)
+        // A slot's first tag is stored on its memory before any pointer to
+        // it exists; later tags are stored when the slot is freed.
+        let first = HeapTags.allocationTag(at: untagged, random: tags.drawTag(), replacing: nil)
+        writeTag(slab, slot: slot, tag: first)
+        tags.storeTag(first, address: untagged, length: stride)
         slabs[slab].tagged |= bit
       }
       return HeapTags.tag(untagged, tag: readTag(slab, slot: slot), mode: .synchronousMTE)

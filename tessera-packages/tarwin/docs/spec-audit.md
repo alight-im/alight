@@ -2294,6 +2294,18 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     untagged memory with kernel tag checking off; with it on, every such
     access would fault. The quarantine half of the sentence ("elsewhere
     freed memory is held in a quarantine") is the entry above and stands.
+    Since MM-200 the heap stores the tag on the memory: `MemoryTagPlatform`
+    (`tarwin-mm/Sources/TarwinMM/HeapZone.swift`, the former
+    `MemoryTagEntropy`) has `store` beside `draw`, a tagged heap is refused
+    without it, a slot's or large payload's first tag is stored before a
+    pointer to it exists and its next one inside `free`, and no allocation
+    gets the match-all tag of its untagged address
+    (`HeapTags.allocationTag`, `AllocatorStructure.swift`). Tests
+    `tarwin-mm/tests/TarwinMMTests/HeapMemoryTagTests.swift` decide each
+    access against the stored tags. **Gap that remains:** no kernel
+    composition constructs a `MemoryTagPlatform` over the four aarch64
+    operations named above or turns kernel tag checking on, and no test
+    runs the heap on a machine that enforces tags.
   - §14.2, §14.4, §14.5: no change. The page allocator is still the only
     part a linked kernel starts (IM-017), for one processor and with no
     contiguous reserve.

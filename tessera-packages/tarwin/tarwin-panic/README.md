@@ -20,7 +20,7 @@ context and every `unsafe` states its invariant. Choices the spec leaves open ar
 | Panic record (§28.4, §30.1) | `record/Sources/TarwinPanicRecord/PanicRecord.swift` (package `record/`) | Joins the capture area to `tarwin-trace`'s record writer, kernel log and trace rings: `reportPanicCause` is a composition's `publish`, `writePanicRecord` its `writeRecord` |
 | Kernel faults (§18.3, §30.1) | `faults/Sources/TarwinPanicFaults/` (package `faults/`) | A kernel fault as each architecture port's trap frame holds it: `cause` is the panic's cause (unexpected fault, tag-check corruption, trap site), `captureKernelFault` the faulting CPU's registers and backtrace |
 | Recovery rules (§30.3) | `Recovery.swift` | What a kernel booted from the recovery boot set may do and in what order: repair, reinstall, erase after credential confirmation, diagnostics export |
-| Recovery operations (§30.3) | `recovery/Sources/TarwinPanicRecovery/` (package `recovery/`) | Those rules joined to what they govern: `repairSlot` verifies a slot's boot set and reads its whole system image before making it bootable, `reinstallSlot` runs `tarwin-update`'s reinstallation under the session, `eraseDevice` performs the erase, `exportDiagnostics` streams the permitted artifacts |
+| Recovery operations (§30.3) | `recovery/Sources/TarwinPanicRecovery/` (package `recovery/`) | Those rules joined to what they govern: `repairSlot` verifies a slot's boot set and reads its whole system image before making it bootable, `reinstallSlot` runs `tarwin-update`'s reinstallation under the session, `restoreSlot` fetches a slot's train and writes back what the slot has lost, `eraseDevice` performs the erase, `exportDiagnostics` streams the permitted artifacts |
 
 ## Boundaries
 
@@ -182,6 +182,17 @@ under the session: refused in the middle of an erase, preceded by a rebuild
 of unreadable slot state, and reported to the session, which is what makes
 an erased device repairable again.
 
+**Restore** (`restoreSlot`) is `TarwinUpdate.restoreSlot` (its UP-036) under
+the session, for a slot repair refuses: the slot's train is fetched through
+a `TrainTransport` into staging memory, authenticated there, and only a
+whole train for this slot reaches the device. With `repair` set, a boot set
+or system volume the slot still holds intact is left as it is and only the
+slot state is armed; without it everything is written. A source that stops
+leaves the device untouched and the same call continues the fetch; a train
+for the other slot is refused before anything is read or written. Like a
+reinstallation it is refused in the middle of an erase, rebuilds unreadable
+slot state first and is reported to the session (PN-049).
+
 **Erase** (`eraseDevice`, `continueErase`) asks the secure element for its
 verdict on the credential, then destroys the keys, removes the enrollment
 and discards the user data, in that order, through `EraseDevice`. A step
@@ -197,13 +208,20 @@ growing size on media that counts its reads. On 2026-12-03: 512 file pages
 (136 entries) took 2,853 sector reads, 4,096 pages (1,088 entries) 32,140
 and 16,384 pages (4,352 entries) 128,542: 5.6, 7.8 and 7.8 reads per page.
 It fails if the cost per page of the largest image exceeds three times the
-smallest's.
+smallest's. It then restores a slot from its train, once holding the train
+already and once with a damaged file, at two image sizes, counting the
+slot's sector reads and writes. On 2026-12-03, for images of 3,164 and
+28,947 sectors: a kept slot took 3,167 and 28,950 reads and no writes
+(1.0 read per sector), a damaged one 1,593 and 14,484 reads and 3,167 and
+28,950 writes (0.5 reads and 1.0 write per sector). It fails if either cost
+per sector grows by more than half from the smaller image to the larger.
 
 ## Not established here
 
 `TarwinPanicRecovery` has run only on the host: against real TRFS volumes
-on media in memory and `tarwin-update`'s real reinstallation, but with a
-model key chain, model boot-set and slot-state stores, a model secure
+on media in memory and `tarwin-update`'s real reinstallation and
+restoration, but with a model train source, a model key chain, model
+boot-set and slot-state stores, a model secure
 element and model diagnostic sources and sinks. No recovery boot set is
 built that calls it, and nothing implements `EraseDevice`,
 `DiagnosticSource` or `DiagnosticSink` for a device. It has no Embedded
