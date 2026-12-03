@@ -253,6 +253,13 @@ public enum EarlyBootCompositionFailure: Error, Equatable {
   /// the immutable handoff evidence itself or nothing backed at all —
   /// or straddle a hole no single region backs.
   case x64TrampolineOutsideUsableMemory(address: UInt64)
+  /// A transport-specific x64 startup drive was requested for a controller
+  /// admitted for the other x64 transport. The controller's transport is
+  /// immutable admission evidence, so issuing the requested doorbell would
+  /// start the same processor through a mechanism the composition never
+  /// proved for this controller.
+  case x64StartupTransportMismatch(
+    required: CPUStartupTransport, presented: CPUStartupTransport)
   /// The composition's one secondary-startup drive attempt is already
   /// consumed. Consumption happens before the first machine-visible
   /// doorbell and is never reset, whether the drive completed or failed:
@@ -1289,6 +1296,45 @@ public struct EarlyBootComposition {
     return nil
   }
 
+  /// The composition refusal that must be answered before any secondary
+  /// startup issue closure can run. This is one proof shared by the raw
+  /// architecture-transaction drive and the transport-specific x64 drives:
+  /// ordering and one-shot consumption outrank controller substitution,
+  /// inventory mismatch and missing mechanism artifacts, and every refusal
+  /// is pre-machine.
+  private func secondaryStartupDriveRefusal(
+    _ controller: CPUStartupController
+  ) -> EarlyBootCompositionFailure? {
+    guard bootInfo != nil else { return .ordering(.handoffNotAdmitted) }
+    guard usableMemoryBytes != nil else { return .ordering(.memoryInventoryNotEstablished) }
+    guard !startupDriveConsumed else { return .secondaryStartupAlreadyDriven }
+    return validateStartupControllerAgainstInventory(controller)
+  }
+
+  /// Consume the one drive attempt and run the architecture drive after
+  /// `secondaryStartupDriveRefusal` has proven the composition and controller.
+  /// The consumption point is deliberately after every pre-machine refusal
+  /// and before the first doorbell the issue closure can publish.
+  private mutating func driveValidatedSecondaryStartup<IssueFailure: Error & Equatable>(
+    controller: inout CPUStartupController,
+    issue: (CPUStartupRequest) -> Result<Void, IssueFailure>,
+    securityEvidence: (CPUStartupRequest) -> CPUStartupSecurityFeatureSet?,
+    kernelEntryEvidence: (CPUStartupRequest) -> Bool,
+    now: () -> UInt64
+  ) -> Result<SecondaryCPUStartupDriveReport, SecondaryStartupCompositionFailure<IssueFailure>> {
+    startupDriveConsumed = true
+    switch driveSecondaryCPUStartup(
+      controller: &controller, issue: issue, securityEvidence: securityEvidence,
+      kernelEntryEvidence: kernelEntryEvidence, now: now)
+    {
+    case .failure(let failure):
+      return .failure(.drive(failure))
+    case .success(let report):
+      secondaryStartupReport = report
+      return .success(report)
+    }
+  }
+
   /// Drive every secondary processor of the machine from issuance through
   /// security evidence and kernel entry, one at a time in immutable
   /// firmware inventory order. This is the composition's machine-reaching
@@ -1316,29 +1362,113 @@ public struct EarlyBootComposition {
     kernelEntryEvidence: (CPUStartupRequest) -> Bool,
     now: () -> UInt64
   ) -> Result<SecondaryCPUStartupDriveReport, SecondaryStartupCompositionFailure<IssueFailure>> {
-    guard bootInfo != nil else {
-      return .failure(.composition(.ordering(.handoffNotAdmitted)))
-    }
-    guard usableMemoryBytes != nil else {
-      return .failure(.composition(.ordering(.memoryInventoryNotEstablished)))
-    }
-    guard !startupDriveConsumed else {
-      return .failure(.composition(.secondaryStartupAlreadyDriven))
-    }
-    if let refusal = validateStartupControllerAgainstInventory(controller) {
+    if let refusal = secondaryStartupDriveRefusal(controller) {
       return .failure(.composition(refusal))
     }
-    startupDriveConsumed = true
-    switch driveSecondaryCPUStartup(
+    return driveValidatedSecondaryStartup(
       controller: &controller, issue: issue, securityEvidence: securityEvidence,
       kernelEntryEvidence: kernelEntryEvidence, now: now)
-    {
-    case .failure(let failure):
-      return .failure(.drive(failure))
-    case .success(let report):
-      secondaryStartupReport = report
-      return .success(report)
+  }
+
+  /// Drive x64 secondaries through the INIT-SIPI-SIPI transaction using the
+  /// one trampoline page admitted into the composition. Unlike the raw drive,
+  /// this surface has no trampoline parameter: a caller cannot validate one
+  /// owned low-memory page and then release processors onto a substitute.
+  /// `send` is the architecture's atomic x2APIC interrupt-command write,
+  /// `wait` its monotonic nanosecond delay and `now` its monotonic clock;
+  /// the evidence closures are the same non-destructive per-processor
+  /// publication readers the raw drive consumes.
+  @_semantics("tarwin.context.any")
+  public mutating func driveX64InitSipiSipiStartup(
+    controller: inout CPUStartupController,
+    send: (UInt64) -> Void,
+    wait: (UInt64) -> Void,
+    securityEvidence: (CPUStartupRequest) -> CPUStartupSecurityFeatureSet?,
+    kernelEntryEvidence: (CPUStartupRequest) -> Bool,
+    now: () -> UInt64
+  ) -> Result<
+    SecondaryCPUStartupDriveReport,
+    SecondaryStartupCompositionFailure<X64InitSipiSipiStartFailure>
+  > {
+    if let refusal = secondaryStartupDriveRefusal(controller) {
+      return .failure(.composition(refusal))
     }
+    guard controller.transport == .x64InitSipiSipi else {
+      return .failure(
+        .composition(
+          .x64StartupTransportMismatch(
+            required: .x64InitSipiSipi, presented: controller.transport)))
+    }
+    guard let trampoline = x64TrampolinePage else {
+      return .failure(.composition(.x64TrampolineNotAdmitted))
+    }
+    return driveValidatedSecondaryStartup(
+      controller: &controller,
+      issue: { request -> Result<Void, X64InitSipiSipiStartFailure> in
+        switch X64InitSipiSipiTransaction.start(
+          request: request, trampolinePhysical: trampoline, send: send, wait: wait)
+        {
+        case .success: return .success(())
+        case .failure(let failure): return .failure(failure)
+        }
+      },
+      securityEvidence: securityEvidence,
+      kernelEntryEvidence: kernelEntryEvidence,
+      now: now)
+  }
+
+  /// Drive x64 secondaries through the ACPI multiprocessor-wakeup mailbox
+  /// using the one mailbox binding and trampoline page admitted into the
+  /// composition. The mailbox mapping and ACPI entry remain caller evidence
+  /// because the composition owns neither the mapping nor the copied code
+  /// layout, but the doorbell physical page, mailbox binding and trampoline
+  /// page are not parameters: a caller cannot validate one artifact and
+  /// then ring or enter through a substitute. `now` is the monotonic
+  /// nanosecond clock used both for firmware acknowledgment and the drive's
+  /// processor-online evidence budget.
+  @_semantics("tarwin.context.any")
+  @unsafe public mutating func driveX64WakeupMailboxStartup(
+    controller: inout CPUStartupController,
+    into mailbox: UnsafeMutableRawBufferPointer,
+    mappedMailboxPhysical: UInt64,
+    entryPhysical: UInt64,
+    securityEvidence: (CPUStartupRequest) -> CPUStartupSecurityFeatureSet?,
+    kernelEntryEvidence: (CPUStartupRequest) -> Bool,
+    now: () -> UInt64
+  ) -> Result<
+    SecondaryCPUStartupDriveReport,
+    SecondaryStartupCompositionFailure<X64WakeupMailboxStartFailure>
+  > {
+    if let refusal = secondaryStartupDriveRefusal(controller) {
+      return .failure(.composition(refusal))
+    }
+    guard controller.transport == .x64AcpiWakeupMailbox else {
+      return .failure(
+        .composition(
+          .x64StartupTransportMismatch(
+            required: .x64AcpiWakeupMailbox, presented: controller.transport)))
+    }
+    guard let binding = x64WakeupMailbox else {
+      return .failure(.composition(.wakeupMailboxNotAdmitted))
+    }
+    guard let trampoline = x64TrampolinePage else {
+      return .failure(.composition(.x64TrampolineNotAdmitted))
+    }
+    return driveValidatedSecondaryStartup(
+      controller: &controller,
+      issue: { request -> Result<Void, X64WakeupMailboxStartFailure> in
+        switch X64WakeupMailboxTransaction.start(
+          into: mailbox, binding: binding, mappedMailboxPhysical: mappedMailboxPhysical,
+          request: request, trampolinePhysical: trampoline, entryPhysical: entryPhysical,
+          now: now)
+        {
+        case .success: return .success(())
+        case .failure(let failure): return .failure(failure)
+        }
+      },
+      securityEvidence: securityEvidence,
+      kernelEntryEvidence: kernelEntryEvidence,
+      now: now)
   }
 
   /// Activate machine security over exactly the published population. The
