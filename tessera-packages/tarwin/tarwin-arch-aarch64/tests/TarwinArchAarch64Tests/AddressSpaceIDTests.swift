@@ -18,3 +18,9 @@ import Testing
   #expect(armUserRootTTBR0Value(physicalRoot: 0, asid: 1, asidBits: 8) == nil)
   #expect(armUserRootTTBR0Value(physicalRoot: UInt64(1) << 48, asid: 1, asidBits: 8) == nil)
 }
+
+@Test func asidCapacityFollowsTheMachineWidth() {
+  #expect(armASIDCapacity(bits: 8) == 256)
+  #expect(armASIDCapacity(bits: 16) == 65536)
+  #expect(armASIDCapacity(bits: 12) == nil)
+}

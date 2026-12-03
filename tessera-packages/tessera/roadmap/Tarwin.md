@@ -604,7 +604,7 @@ Operations: create, read and write without mapping, map, clone, resize, commit a
 
 ### 13.4 Mapping
 
-1. `Memory.map` maps a range of a memory object into an address space with protections read, read-write or read-execute. Read-write-execute does not exist; read-execute requires a code object and the `Execute` right.
+1. `Memory.map` maps a range of a memory object into an address space with protections read, read-write or read-execute. Read-write-execute does not exist; read-execute requires a code object and the `Execute` right. A `Memory.map` or `Memory.protect` that asks for Write and Execute together fails with `NotEntitled` for every process: LibTessera names the entitlement `tessera.jit` for that combination, and Tarwin grants it to no image (it is not in section 25.4). Dynamic code runs only from code objects sealed by the compile service (section 7.4).
 2. Mappings have guard regions where LibTessera asks for them (stacks, allocator spans).
 3. Mapping at a fixed address is allowed only inside a range the process reserved.
 
@@ -792,7 +792,7 @@ Exception entry saves the interrupted context, applies the CPU's speculative-exe
 
 ### 18.5 Machine checks and memory errors
 
-Correctable memory errors are counted per page; a page whose count crosses a threshold is retired. An uncorrectable error in a user page terminates the processes mapping it (with reason `MemoryError`) and retires the page; in kernel memory it panics.
+Correctable memory errors are counted per page; a page whose count crosses a threshold is retired. An uncorrectable error in a user page terminates the processes mapping it and retires the page; in kernel memory it panics. Each process terminated this way reports `ProcessInfo.terminationReason` `Crashed`, and the crash handler records a crash report for it (section 28.4) whose cause is `MemoryError` and which names the retired page.
 
 ---
 
@@ -1082,7 +1082,7 @@ Protected data lives in pages the kernel maps read-only. One small component, th
 | `tessera.tir.dynamic` | Executing dynamic CPU TIR through the compile service (TIR.md section 28.7) |
 | `tessera.network.client`, `.server`, `.local`, `.vpn` | Endpoint creation (section 21.3) |
 | `tessera.hypervisor` | Virtual machines (section 23.1) |
-| `tessera.scheduling.realtime` | The `Deadline` class (section 12.3) |
+| `tessera.scheduling.realtime` | The `Deadline` class (section 12.3). LibTessera's `Thread.setRealtime` names this entitlement `tessera.thread.realtime`; the two names are one entitlement, and a signed entitlement note carrying either grants it |
 | `tessera.memory.extended-limit` | A higher footprint limit for the application (section 13.10) |
 | `tessera.ember.*` | Ember's entitlements (Ember.md section 32), enforced by GPU drivers through the kernel's entitlement query |
 
@@ -1241,7 +1241,7 @@ A full reboot through firmware happens when the train updates firmware or `tarbo
 
 ### 30.1 Panics
 
-The kernel panics when an invariant is violated: an unexpected kernel fault, a failed internal assertion, a lock-order cycle on debug images, a kernel trap (`TARWIN-P` codes, section 35), memory corruption detected by tagging or the allocator, or the loss of a system-critical process. A panic stops other CPUs, writes the panic record (section 28.4), and reboots. Repeated panics on an unconfirmed slot exhaust its tries and fall back to the other slot.
+The kernel panics when an invariant is violated: an unexpected kernel fault, a failed internal assertion, a lock-order cycle on debug images, a kernel trap (`TARWIN-P` codes, section 35), memory corruption detected by tagging, the allocator or the kernel's stack protector (`TARWIN-P0003`), or the loss of a system-critical process. A panic stops other CPUs, writes the panic record (section 28.4), and reboots. Repeated panics on an unconfirmed slot exhaust its tries and fall back to the other slot.
 
 ### 30.2 Watchdogs
 
@@ -1384,7 +1384,7 @@ Codes have the form `TARWIN-<AREA><NNNN>`.
 | `TARWIN-H0001` | Hypervisor feature unavailable on this hardware |
 | `TARWIN-P0001` | Unexpected kernel fault |
 | `TARWIN-P0002` | Kernel assertion failed |
-| `TARWIN-P0003` | Kernel memory corruption detected |
+| `TARWIN-P0003` | Kernel memory corruption detected (tag check, allocator check or stack-protector failure) |
 | `TARWIN-P0004` | Lock-order cycle (debug images) |
 | `TARWIN-P0005` | System-critical process lost |
 | `TARWIN-P0006` | Lockup detected |
@@ -1519,4 +1519,8 @@ User-space file-system servers (section 20.5) receive requests and return comple
 | TW-021 | ELF64 as the image container under the Tessera profile, with kernel-processed loader records | Standard tooling for debugging and symbols; no dynamic-linker semantics |
 | TW-022 | Performance gates against mainline Linux block a train | The 5% goal is enforced, not aspirational |
 | TW-024 | Packages beyond the table of section 36.1 take the lowest layer their dependencies allow; the kernel-image composition is above every layer; test-only dependencies are exempt | Sections 29 and 30 and the kernel link had no package in the table; the layering rule must still bind the packages that implement them |
+| TW-025 | `tessera.thread.realtime` (LibTessera's name) and `tessera.scheduling.realtime` are one entitlement; either name in a signed note grants the `Deadline` class | The two documents named the same authority differently; accepting both refuses no correctly signed image and grants nothing new |
+| TW-026 | Write and Execute together fail with `NotEntitled` for every process; `tessera.jit` is granted to no image | Section 7.4 and section 13.4 already exclude writable executable memory; LibTessera's interface names an entitlement for it, so the call's error is the one LibTessera documents for a missing entitlement |
+| TW-027 | A process terminated for an uncorrectable memory error reports `Crashed`, with `MemoryError` as the cause in its crash report | LibTessera's `ProcessInfo.terminationReason` has no `MemoryError` value; the crash report is where a cause beyond that enumeration is carried |
+| TW-028 | A stack-protector failure in the kernel panics with `TARWIN-P0003` | Section 25.2 requires the stack protector and section 30.1 a code for every kernel trap; a corrupted frame is memory corruption |
 

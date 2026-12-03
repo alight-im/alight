@@ -95,7 +95,6 @@ public enum SchedulerWakeRejection: Equatable, Sendable {
   case invalidRequest
   case invalidConfiguration
   case unknownThread
-  case ambiguousThread
   case notRunnable(cpu: Int)
   case noEligibleCPU
   case snapshotFailed(cpu: Int)
@@ -148,16 +147,24 @@ public enum SchedulerDeadlineMutationOutcome: Equatable, Sendable {
 
 /// SMP wake-time load balancing composition. The coordinator owns neither
 /// the per-CPU hearts nor their machine frames. Its exact contract is the
-/// section 12.8 wake routing order: find the sleeping or suspended thread's
-/// present queue, marshal every heart's live idle/load state into placement
-/// offers, choose a CPU under section 12.6, migrate exact run-queue state
-/// when the choice differs, move the deadline ledger reservation with it,
-/// and only then wake the thread on the selected CPU.
+/// section 12.8 wake routing order: read the sleeping or suspended thread's
+/// state on the queue it is resident on, choose a CPU under section 12.6
+/// from the placement board every queue publishes its load on, migrate exact
+/// run-queue state when the choice differs, move the deadline ledger
+/// reservation with it, and only then wake the thread on the selected CPU.
 ///
-/// The caller holds the scheduler composition lock and every per-CPU queue
-/// lock in a fixed order across the whole operation and uses one monotonic
-/// timestamp. `scratch` must have room for one `CpuOffer` per CPU; its first
-/// `count` elements are overwritten. `jobUsedPpb` excludes the reservation
+/// A wake costs the same on eight CPUs as on four thousand (TS-109). The
+/// caller names the CPU the thread is resident on, which the thread's owner
+/// records at every migration, so no queue is searched for it. CPUs with the
+/// same placement properties form one placement class; the board finds the
+/// lowest unloaded online CPU of a class in a bounded number of word reads,
+/// and when a class has none a bounded sample of its CPUs is compared by
+/// published load. Only the resident queue and the candidates actually
+/// examined are touched.
+///
+/// The caller holds the scheduler composition lock across the whole
+/// operation, which serializes the queues it touches, and uses one monotonic
+/// timestamp. `jobUsedPpb` excludes the reservation
 /// being migrated, matching the run-queue migration preflight contract.
 /// `migrateMachineFrame` is called before queue state is disturbed when a
 /// sleeping thread changes CPU; false must mean the frame ownership was left
@@ -177,14 +184,40 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine>: ~Copyable, @un
   private var clusterHeads = InlineArray<4096, UInt16>(repeating: .max)
   private var nextInCluster = InlineArray<4096, UInt16>(repeating: .max)
   public let hasEfficiencyCores: Bool
+  /// The published load of every CPU, indexed by board slot.
+  public let board: SchedulerPlacementBoard
+  // Board slots are CPUs ordered by placement class, then by CPU index, so
+  // one class is one contiguous slot range and the lowest slot of a class is
+  // its lowest CPU. Class `c` holds slots `classStart[c]..<classStart[c + 1]`.
+  private var slotCPU = InlineArray<4096, UInt16>(repeating: 0)
+  private var cpuSlot = InlineArray<4096, UInt16>(repeating: 0)
+  private var classStart = InlineArray<4097, UInt16>(repeating: 0)
+  private var classCount = 0
+
+  /// Unloaded candidates of one class a wake examines before it falls back
+  /// to comparing loaded CPUs.
+  @_semantics("tarwin.context.any")
+  static var unloadedProbeLimit: Int { 16 }
+
+  /// Loaded CPUs of one class a wake compares when the class has no usable
+  /// unloaded CPU. A class no larger than this is compared in full.
+  @_semantics("tarwin.context.any")
+  static var loadedSampleLimit: Int { 8 }
 
   // Invariant: The caller passes a buffer valid for its count and keeps it,
   // and every heart it names, alive and serialized for the coordinator's
   // lifetime. Elements are read through the buffer's own indices, and `j` is
   // bounded by its count.
+  //
+  // Every heart is attached to `board` and keeps publishing on it after the
+  // coordinator ends, so the caller keeps the board's cells pinned until each
+  // heart is detached or gone.
   @_semantics("tarwin.context.any")
-  public init?(cpus: UnsafeBufferPointer<SchedulerCPUReference<Machine>>) {
-    guard !cpus.isEmpty, cpus.count <= Self.maximumCPUs else { return nil }
+  public init?(
+    cpus: UnsafeBufferPointer<SchedulerCPUReference<Machine>>, board: SchedulerPlacementBoard
+  ) {
+    guard !cpus.isEmpty, cpus.count <= Self.maximumCPUs, board.cpuCount == cpus.count
+    else { return nil }
     var efficiency = false
     var distinctClusters = 0
     for i in cpus.indices {
@@ -200,6 +233,71 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine>: ~Copyable, @un
     for i in cpus.indices where unsafe cpus[i].cluster >= UInt32(distinctClusters) { return nil }
     unsafe self.cpus = unsafe cpus
     hasEfficiencyCores = efficiency
+    self.board = board
+
+    // Placement classes. `cpuSlot` first holds each CPU's class, numbered in
+    // order of first appearance; `slotCPU` holds one representative CPU per
+    // class and `classStart` each class's size, until the slots are laid out.
+    var classes = 0
+    for i in cpus.indices {
+      var found = classes
+      for c in 0..<classes
+      where unsafe Self.samePlacementClass(cpus[Int(slotCPU[c])], cpus[i]) {
+        found = c
+        break
+      }
+      if found == classes {
+        slotCPU[classes] = UInt16(i)
+        classes += 1
+      }
+      cpuSlot[i] = UInt16(found)
+      classStart[found + 1] += 1
+    }
+    for c in 0..<classes { classStart[c + 1] += classStart[c] }
+    classCount = classes
+    // Hand out slots in CPU order. `classStart[c]` is the next free slot of
+    // class `c` while this runs, which leaves it at the start of class
+    // `c + 1`; the shift after restores it.
+    for i in cpus.indices {
+      let c = Int(cpuSlot[i])
+      cpuSlot[i] = classStart[c]
+      classStart[c] += 1
+    }
+    for c in stride(from: classes, to: 0, by: -1) { classStart[c] = classStart[c - 1] }
+    classStart[0] = 0
+    for i in cpus.indices { slotCPU[Int(cpuSlot[i])] = UInt16(i) }
+    for i in cpus.indices {
+      unsafe cpus[i].heart.pointee.attachPlacementBoard(board, slot: Int(cpuSlot[i]))
+    }
+  }
+
+  /// Whether two CPUs are interchangeable for section 12.6 placement: every
+  /// property placement ranks or filters on is equal.
+  @_semantics("tarwin.context.any")
+  private static func samePlacementClass(
+    _ a: SchedulerCPUReference<Machine>, _ b: SchedulerCPUReference<Machine>
+  ) -> Bool {
+    a.features == b.features && a.capacity == b.capacity && a.energy == b.energy
+      && a.efficiency == b.efficiency && a.isolatedSiblings == b.isolatedSiblings
+  }
+
+  /// Record a CPU going offline or coming back, so wake placement stops or
+  /// resumes offering it. The hotplug path calls this at each transition;
+  /// the `online` flag of the environments passed to each operation stays
+  /// the authority for whether a CPU may be chosen.
+  // Invariant: `cpu` is checked against `cpus.indices`.
+  @_semantics("tarwin.context.any")
+  public borrowing func setOnline(cpu: Int, _ online: Bool) {
+    guard unsafe cpus.indices.contains(cpu) else { return }
+    board.setOnline(slot: Int(cpuSlot[cpu]), online)
+  }
+
+  /// The runnable load `cpu` last published.
+  // Invariant: `cpu` is checked against `cpus.indices`.
+  @_semantics("tarwin.context.any")
+  public borrowing func publishedLoad(cpu: Int) -> UInt32 {
+    guard unsafe cpus.indices.contains(cpu) else { return 0 }
+    return board.load(slot: Int(cpuSlot[cpu]))
   }
 
   @_semantics("tarwin.context.any")
@@ -666,11 +764,10 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine>: ~Copyable, @un
   // below, which checks their counts.
   @_semantics("tarwin.context.any")
   public borrowing func wake(
-    thread: UInt64, now: UInt64, job: UInt64, requiredFeatures: UInt64,
+    thread: UInt64, resident: Int, now: UInt64, job: UInt64, requiredFeatures: UInt64,
     baseDemand: UInt32, workInterval: borrowing WorkInterval,
     jobUsedPpb: UInt64, jobLimitPpb: UInt64, entitled: Bool,
     environments: UnsafeBufferPointer<SchedulerCPUEnvironment>,
-    scratch: UnsafeMutableBufferPointer<CpuOffer>,
     ledger: inout DeadlineClusterLedger,
     migrateMachineFrame: (UInt64, Int, Int) -> Bool
   ) -> SchedulerWakeOutcome {
@@ -678,49 +775,252 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine>: ~Copyable, @un
       thread: thread, baseDemand: baseDemand, interval: workInterval, now: now)
     else { return rejection(.invalidRequest) }
     return unsafe wake(
-      thread: thread, now: now, job: job, requiredFeatures: requiredFeatures,
+      thread: thread, resident: resident, now: now, job: job,
+      requiredFeatures: requiredFeatures,
       demand: demand, jobUsedPpb: jobUsedPpb, jobLimitPpb: jobLimitPpb,
-      entitled: entitled, environments: environments, scratch: scratch,
+      entitled: entitled, environments: environments,
       ledger: &ledger, migrateMachineFrame: migrateMachineFrame)
   }
 
+  /// What one wake asks of a candidate CPU; fixed for the whole selection.
+  private struct WakeQuery {
+    let thread: UInt64
+    let source: Int
+    let now: UInt64
+    let job: UInt64
+    let requiredFeatures: UInt64
+    let demand: UInt32
+    let qos: UInt8
+    let jobUsedPpb: UInt64
+    let jobLimitPpb: UInt64
+    let entitled: Bool
+    let migration: BootstrapCPU.Migration
+    let relaxSiblingRule: Bool
+  }
+
+  /// The part of section 12.6's ranking that is the same for every CPU of a
+  /// placement class: whether the class meets demand, its capacity when it
+  /// does not, whether a Utility thread prefers it, and its energy. Load and
+  /// CPU index break ties inside a tier of equal keys.
+  private struct WakeTier {
+    let meets: Bool
+    let capacity: UInt32
+    let preferred: Bool
+    let energy: UInt32
+
+    /// The order `selectWakeCPU` gives two CPUs that differ in a static
+    /// property.
+    @_semantics("tarwin.context.any")
+    func before(_ other: WakeTier) -> Bool {
+      if meets != other.meets { return meets }
+      if capacity != other.capacity { return capacity > other.capacity }
+      if preferred != other.preferred { return preferred }
+      return energy < other.energy
+    }
+
+    @_semantics("tarwin.context.any")
+    func same(_ other: WakeTier) -> Bool { !before(other) && !other.before(self) }
+  }
+
+  /// The tier of placement class `c` for one wake, or nil when no CPU of the
+  /// class can ever take the thread: missing features, or a Background thread
+  /// on a performance core of a machine that has efficiency cores.
+  // Invariant: `c` is below `classCount`, so `classStart[c]` is a board slot
+  // and `slotCPU` maps it to an index of `cpus`.
+  @_semantics("tarwin.context.any")
+  private func wakeTier(ofClass c: Int, _ query: WakeQuery) -> WakeTier? {
+    let cpu = unsafe cpus[Int(slotCPU[Int(classStart[c])])]
+    guard cpu.features & query.requiredFeatures == query.requiredFeatures else { return nil }
+    if hasEfficiencyCores, !cpu.efficiency, query.qos == SchedClass.background { return nil }
+    let meets = cpu.capacity >= query.demand
+    return WakeTier(
+      meets: meets, capacity: meets ? 0 : cpu.capacity,
+      preferred: query.qos == SchedClass.utility && cpu.efficiency, energy: cpu.energy)
+  }
+
+  /// Whether `cpu` may take the woken thread now, by exactly the rules
+  /// `selectWakeCPU` applies to an offer: section 12.6's hard filters on the
+  /// CPU's published state and environment, and for a CPU other than the
+  /// resident one the queue's own migration admission and the deadline
+  /// ledger's room for the reservation.
+  // Invariant: `cpu` is an index of `cpus`, which the initializer validated
+  // and whose hearts the caller keeps alive and serialized under the
+  // composition lock; `environments.count == cpus.count` was checked by
+  // `wake` before any candidate is examined.
+  @_semantics("tarwin.context.any")
+  private func wakeCandidateAllowed(
+    _ cpu: Int, _ query: WakeQuery,
+    environments: UnsafeBufferPointer<SchedulerCPUEnvironment>,
+    ledger: borrowing DeadlineClusterLedger
+  ) -> Bool {
+    let environment = unsafe environments[cpu]
+    let slot = Int(cpuSlot[cpu])
+    guard environment.online else {
+      // The environment is the authority; stop offering this CPU until the
+      // hotplug path reports it back.
+      board.setOnline(slot: slot, false)
+      return false
+    }
+    let reference = unsafe cpus[cpu]
+    var siblingJob = environment.runningSiblingJob
+    if query.relaxSiblingRule, reference.isolatedSiblings,
+      unsafe reference.heart.pointee.enforcesCoreIsolation
+    {
+      siblingJob = 0
+    }
+    let offer = CpuOffer(
+      online: true, features: reference.features, capacity: reference.capacity,
+      energy: reference.energy, load: board.load(slot: slot),
+      efficiency: reference.efficiency, idle: !board.isRunning(slot: slot),
+      thermalHeadroom: environment.thermalHeadroom, runningSiblingJob: siblingJob,
+      isolatedSiblings: reference.isolatedSiblings)
+    guard
+      cpuEligible(
+        offer, query.requiredFeatures, query.job, query.qos, 0, hasEfficiencyCores)
+    else { return false }
+    guard cpu != query.source else { return true }
+    guard unsafe reference.heart.pointee.canImportMigration(
+      query.migration, now: query.now, jobUsedPpb: query.jobUsedPpb,
+      jobLimitPpb: query.jobLimitPpb, entitled: query.entitled,
+      clusterCapacityPpb: ledger.capacityPpb(of: reference.cluster) ?? 0)
+    else { return false }
+    let reservation = query.migration.realtimeReservationPpb
+    return unsafe reservation == 0
+      || ledger.canMove(reservation, from: cpus[query.source].cluster, to: reference.cluster)
+  }
+
+  /// Choose the wake CPU in `selectWakeCPU`'s order without visiting every
+  /// CPU. Classes are taken tier by tier, best first. Within a tier the
+  /// lowest unloaded CPU that may take the thread wins; when the tier has
+  /// none, the least-loaded of the resident CPU and a bounded sample of each
+  /// class wins, the lower CPU on a tie. A tier with no usable CPU yields to
+  /// the next.
+  ///
+  /// The result is exactly `selectWakeCPU`'s whenever each class of the
+  /// winning tier either has an unloaded CPU that passes within
+  /// `unloadedProbeLimit` candidates or is no larger than
+  /// `loadedSampleLimit`. Beyond that it is a legal CPU of the best tier
+  /// that is at least as lightly loaded as the sample; idle pull and
+  /// periodic balance (section 12.8) even out what the sample missed.
+  // Invariant: Every class index is below `classCount` and every slot inside
+  // the class's range, so `slotCPU` yields indices of `cpus`; `query.source`
+  // is the resident CPU `wake` validated.
+  @_semantics("tarwin.context.any")
+  private func selectWakeDestination(
+    _ query: WakeQuery,
+    environments: UnsafeBufferPointer<SchedulerCPUEnvironment>,
+    ledger: borrowing DeadlineClusterLedger
+  ) -> Int? {
+    guard query.job != 0, (SchedClass.background...SchedClass.deadline).contains(query.qos)
+    else { return nil }
+    let sourceSlot = Int(cpuSlot[query.source])
+    var floor: WakeTier?
+    while true {
+      var best: WakeTier?
+      for c in 0..<classCount {
+        guard let tier = wakeTier(ofClass: c, query) else { continue }
+        if let floor, !floor.before(tier) { continue }
+        if let old = best, !tier.before(old) { continue }
+        best = tier
+      }
+      guard let tier = best else { return nil }
+
+      var chosen: Int?
+      var chosenLoad = UInt32.max
+      var sourceInTier = false
+      for c in 0..<classCount {
+        guard let candidate = wakeTier(ofClass: c, query), candidate.same(tier) else { continue }
+        let start = Int(classStart[c])
+        let end = Int(classStart[c + 1])
+        if sourceSlot >= start, sourceSlot < end { sourceInTier = true }
+        var from = start
+        var probes = 0
+        while probes < Self.unloadedProbeLimit,
+          let slot = board.firstUnloadedOnline(from: from, below: end)
+        {
+          let cpu = Int(slotCPU[slot])
+          if unsafe wakeCandidateAllowed(cpu, query, environments: environments, ledger: ledger) {
+            if chosenLoad != 0 || cpu < chosen ?? .max {
+              chosen = cpu
+              chosenLoad = 0
+            }
+            break
+          }
+          probes += 1
+          from = slot + 1
+        }
+      }
+      if let chosen { return chosen }
+
+      for c in 0..<classCount {
+        guard let candidate = wakeTier(ofClass: c, query), candidate.same(tier) else { continue }
+        let start = Int(classStart[c])
+        let size = Int(classStart[c + 1]) - start
+        let samples = min(size, Self.loadedSampleLimit)
+        // A class larger than the sample is entered at a point that moves
+        // with the thread and the instant, so successive wakes spread over
+        // the class instead of comparing the same few CPUs.
+        let offset = size <= Self.loadedSampleLimit
+          ? 0
+          : Int(
+            (query.thread &* 0x9E37_79B9_7F4A_7C15 &+ query.now &* 0xC2B2_AE3D_27D4_EB4F) >> 33
+          ) % size
+        for k in 0..<samples {
+          let slot = start + (offset + k) % size
+          let cpu = Int(slotCPU[slot])
+          let load = board.load(slot: slot)
+          guard load < chosenLoad || (load == chosenLoad && cpu < chosen ?? .max),
+            unsafe wakeCandidateAllowed(cpu, query, environments: environments, ledger: ledger)
+          else { continue }
+          chosen = cpu
+          chosenLoad = load
+        }
+      }
+      if sourceInTier {
+        let load = board.load(slot: sourceSlot)
+        if load < chosenLoad || (load == chosenLoad && query.source < chosen ?? .max),
+          unsafe wakeCandidateAllowed(
+            query.source, query, environments: environments, ledger: ledger)
+        {
+          chosen = query.source
+          chosenLoad = load
+        }
+      }
+      if let chosen { return chosen }
+      floor = tier
+    }
+  }
+
   /// Wake one sleeping or suspended thread on the CPU selected by section
-  /// 12.6. Ready, running, receiving and serving threads are not wakeable;
-  /// their queue state remains untouched. CPUs that cannot import the exact
-  /// migration or cannot hold its deadline reservation are excluded before
-  /// ranking, so admission failure does not leave the thread without the
-  /// next-best legal CPU.
+  /// 12.6. `resident` is the CPU whose queue holds the thread, as its owner
+  /// recorded at creation and at each migration; a thread that is not there
+  /// is unknown. Ready, running, receiving and serving threads are not
+  /// wakeable; their queue state remains untouched. CPUs that cannot import
+  /// the exact migration or cannot hold its deadline reservation are excluded
+  /// before ranking, so admission failure does not leave the thread without
+  /// the next-best legal CPU.
   // Invariant: `cpus` is the buffer the initializer validated; its caller
   // keeps it and every heart it names alive and serialized under the
   // scheduler composition lock for the coordinator's lifetime.
-  // `environments.count == cpus.count` and `scratch.count >= cpus.count` are
-  // checked first; every index comes from `cpus.indices`, is the resident CPU
-  // found by that walk, or is an index `selectWakeCPU` returned for the first
-  // `cpus.count` offers.
+  // `environments.count == cpus.count` and `resident` being one of
+  // `cpus.indices` are checked first; the destination is an index
+  // `selectWakeDestination` returned.
   @_semantics("tarwin.context.any")
   public borrowing func wake(
-    thread: UInt64, now: UInt64, job: UInt64, requiredFeatures: UInt64,
+    thread: UInt64, resident: Int, now: UInt64, job: UInt64, requiredFeatures: UInt64,
     demand: UInt32, jobUsedPpb: UInt64, jobLimitPpb: UInt64, entitled: Bool,
     environments: UnsafeBufferPointer<SchedulerCPUEnvironment>,
-    scratch: UnsafeMutableBufferPointer<CpuOffer>,
     ledger: inout DeadlineClusterLedger,
     migrateMachineFrame: (UInt64, Int, Int) -> Bool
   ) -> SchedulerWakeOutcome {
     guard thread != 0, job != 0 else { return rejection(.invalidRequest) }
-    guard unsafe environments.count == cpus.count, unsafe scratch.count >= cpus.count else {
+    guard unsafe environments.count == cpus.count else {
       return rejection(.invalidConfiguration)
     }
-
-    var sourceCPU: Int?
-    var sourceResidence = SchedulerThreadResidence.absent
-    for i in unsafe cpus.indices {
-      let residence = unsafe cpus[i].heart.pointee.residence(of: thread)
-      guard residence != .absent else { continue }
-      guard sourceCPU == nil else { return rejection(.ambiguousThread) }
-      sourceCPU = i
-      sourceResidence = residence
-    }
-    guard let source = sourceCPU else { return rejection(.unknownThread) }
+    guard unsafe cpus.indices.contains(resident) else { return rejection(.unknownThread) }
+    let source = resident
+    let sourceResidence = unsafe cpus[source].heart.pointee.residence(of: thread)
+    guard sourceResidence != .absent else { return rejection(.unknownThread) }
     guard sourceResidence == .sleeping || sourceResidence == .suspended else {
       return rejection(.notRunnable(cpu: source))
     }
@@ -732,61 +1032,30 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine>: ~Copyable, @un
     guard let migration = unsafe cpus[source].heart.pointee.migrationSnapshot(thread, now: now) else {
       return rejection(.snapshotFailed(cpu: source))
     }
+    if unsafe environments[source].online { board.setOnline(slot: Int(cpuSlot[source]), true) }
 
     let reservation = migration.realtimeReservationPpb
-    for i in unsafe cpus.indices {
-      let environment = unsafe environments[i]
-      var available = environment.online
-      if available, i != source {
-        available = unsafe cpus[i].heart.pointee.canImportMigration(
-          migration, now: now, jobUsedPpb: jobUsedPpb, jobLimitPpb: jobLimitPpb,
-          entitled: entitled, clusterCapacityPpb: ledger.capacityPpb(of: cpus[i].cluster) ?? 0)
-        if available, reservation != 0 {
-          available = unsafe ledger.canMove(
-            reservation, from: cpus[source].cluster, to: cpus[i].cluster)
-        }
-      }
-      unsafe scratch[i] = unsafe CpuOffer(
-        online: available,
-        features: cpus[i].features,
-        capacity: cpus[i].capacity,
-        energy: cpus[i].energy,
-        load: cpus[i].heart.pointee.runnableLoad,
-        efficiency: cpus[i].efficiency,
-        idle: cpus[i].heart.pointee.running == 0,
-        thermalHeadroom: environment.thermalHeadroom,
-        runningSiblingJob: environment.runningSiblingJob,
-        isolatedSiblings: cpus[i].isolatedSiblings)
-    }
-
-    let offers = unsafe UnsafeBufferPointer(rebasing: scratch[..<cpus.count])
-    var chosen = unsafe selectWakeCPU(
-      offers, required: requiredFeatures, job: job,
-      qos: migration.effectiveSchedulingClass, demand: demand,
-      haveEfficiency: hasEfficiencyCores)
+    var chosen = unsafe selectWakeDestination(
+      WakeQuery(
+        thread: thread, source: source, now: now, job: job,
+        requiredFeatures: requiredFeatures, demand: demand,
+        qos: migration.effectiveSchedulingClass, jobUsedPpb: jobUsedPpb,
+        jobLimitPpb: jobLimitPpb, entitled: entitled, migration: migration,
+        relaxSiblingRule: false),
+      environments: environments, ledger: ledger)
     if chosen == nil {
       // Every core that could take the thread executes another job. Where
       // the run queue itself enforces the sibling rule the thread may still
       // be queued there: it is held off the CPU and claims the core's turn
       // under section 12.2's precedence, instead of never becoming runnable.
-      var relaxed = false
-      for i in unsafe cpus.indices
-      where unsafe scratch[i].isolatedSiblings && cpus[i].heart.pointee.enforcesCoreIsolation {
-        let offer = unsafe scratch[i]
-        unsafe scratch[i] = CpuOffer(
-          online: offer.online, features: offer.features, capacity: offer.capacity,
-          energy: offer.energy, load: offer.load, efficiency: offer.efficiency,
-          idle: offer.idle, thermalHeadroom: offer.thermalHeadroom,
-          runningSiblingJob: 0, isolatedSiblings: true)
-        relaxed = true
-      }
-      if relaxed {
-        chosen = unsafe selectWakeCPU(
-          UnsafeBufferPointer(rebasing: scratch[..<cpus.count]),
-          required: requiredFeatures, job: job,
-          qos: migration.effectiveSchedulingClass, demand: demand,
-          haveEfficiency: hasEfficiencyCores)
-      }
+      chosen = unsafe selectWakeDestination(
+        WakeQuery(
+          thread: thread, source: source, now: now, job: job,
+          requiredFeatures: requiredFeatures, demand: demand,
+          qos: migration.effectiveSchedulingClass, jobUsedPpb: jobUsedPpb,
+          jobLimitPpb: jobLimitPpb, entitled: entitled, migration: migration,
+          relaxSiblingRule: true),
+        environments: environments, ledger: ledger)
     }
     guard let destination = chosen else { return rejection(.noEligibleCPU) }
 

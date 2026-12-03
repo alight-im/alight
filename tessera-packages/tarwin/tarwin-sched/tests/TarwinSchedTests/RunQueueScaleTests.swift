@@ -440,6 +440,8 @@ final class RunQueueScaleBenchmarks: XCTestCase {
     var reference = SchedulerCPUReference(
       heart: heart, cluster: 0, features: .max, capacity: 1_000, energy: 1,
       efficiency: false, isolatedSiblings: false)
+    let placement = PlacementBoardStorage(cpus: 1)
+    defer { heart.pointee.detachPlacementBoard() }
     var members = [UInt64](repeating: 0, count: memberCount)
     members.withUnsafeMutableBufferPointer { memberStorage in
       guard var interval = WorkInterval(owner: 999, referenceCapacity: 100, members: memberStorage)
@@ -454,7 +456,7 @@ final class RunQueueScaleBenchmarks: XCTestCase {
       withUnsafePointer(to: &reference) { pointer in
         guard
           let coordinator = SchedulerSMPCoordinator(
-            cpus: UnsafeBufferPointer(start: pointer, count: 1))
+            cpus: UnsafeBufferPointer(start: pointer, count: 1), board: placement.board)
         else { return XCTFail() }
         var observed = UInt32(0)
         XCTAssertNotEqual(

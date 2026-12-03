@@ -3,9 +3,9 @@
 /// disjoint from the volume scratch page, the source bytes and the destination;
 /// kernel composition owns that exclusion and the mapping locks around writes.
 ///
-/// A range write is not one namespace transaction. Every page is still
-/// atomically visible through its own anchor flip; a backend failure stops the
-/// range rather than publishing a torn page or inventing a byte count.
+/// A range write is one transaction: every page, mapping and the length
+/// become visible through one anchor flip, and a backend failure publishes
+/// none of the range. A scatter/gather write is one range.
 /// LibTessera File.allocate option bits. They are modes despite their flag
 /// encoding: TRFS rejects a request that combines punch-hole and zero-range.
 public enum TrfsAllocateOptions {
@@ -25,9 +25,8 @@ public enum TrfsFileData {
   }
 
   /// Write bytes at an exact position, growing sparsely when the position is
-  /// beyond EOF. Partial leading/trailing pages are read-modify-write merges;
-  /// full interior pages go directly to the copy-on-write page publisher.
-  /// Returns the byte count only when the whole requested range completed.
+  /// beyond EOF. Partial leading/trailing pages are read-modify-write merges.
+  /// Returns the byte count only when the whole requested range was published.
   public static func write<M: TrfsMedia>(
     volume: inout TrfsVolume<M>, file: UInt64, offset: UInt64,
     bytes: UnsafeRawBufferPointer, mergePage: UnsafeMutableRawBufferPointer
@@ -45,36 +44,15 @@ public enum TrfsFileData {
     // no independent file-position state exists or is needed.
     let start = offset == .max ? size : offset
     guard UInt64(bytes.count) <= UInt64.max - start else { return nil }
-    var done = 0
-    while done < bytes.count {
-      let position = start + UInt64(done)
-      let index = position / 4096
-      let interior = Int(position % 4096)
-      let count = min(4096 - interior, bytes.count - done)
-      let input = UnsafeRawBufferPointer(rebasing: bytes[done..<(done + count)])
-      if interior == 0 && count == 4096 {
-        guard volume.writePage(file, index: index, bytes: input) else { return nil }
-      } else {
-        guard let current = volume.snapshot,
-          volume.readPage(file, index: index, in: current, into: mergePage) != nil
-        else { return nil }
-        UnsafeMutableRawBufferPointer(rebasing: mergePage[interior..<(interior + count)])
-          .copyMemory(from: input)
-        let pageStart = index * 4096
-        let validInFile = pageStart >= size ? 0 : Int(min(UInt64(4096), size - pageStart))
-        // Publish exactly the live file prefix plus the bytes this write
-        // covers, never the rest of a partial EOF page. Publishing all 4096
-        // bytes for an interior write would make writeFrame raise EOF to the
-        // page boundary even though the caller never wrote those bytes.
-        let publishCount = max(interior + count, validInFile)
-        guard volume.writePage(
-          file, index: index,
-          bytes: UnsafeRawBufferPointer(rebasing: mergePage[..<publishCount]))
-        else { return nil }
-      }
-      done += count
-    }
-    return done
+    guard
+      volume.writeRange(
+        file, start: start, count: bytes.count, mergePage: mergePage,
+        fill: { offset, page in
+          page.copyMemory(
+            from: UnsafeRawBufferPointer(rebasing: bytes[offset..<(offset + page.count)]))
+        })
+    else { return nil }
+    return bytes.count
   }
 
   /// Scatter/gather write. The caller supplies the buffer-list storage and
@@ -85,21 +63,39 @@ public enum TrfsFileData {
     volume: inout TrfsVolume<M>, file: UInt64, offset: UInt64,
     buffers: UnsafeBufferPointer<UnsafeRawBufferPointer>, mergePage: UnsafeMutableRawBufferPointer
   ) -> Int? {
+    guard mergePage.count == 4096, mergePage.baseAddress != nil, let root = volume.snapshot,
+      let size = volume.length(file, in: root)
+    else { return nil }
     var total = 0
     for bytes in buffers {
-      let position: UInt64
-      if offset == .max {
-        position = .max
-      } else {
-        guard UInt64(total) <= UInt64.max - offset else { return nil }
-        position = offset + UInt64(total)
-      }
-      guard let n = write(
-        volume: &volume, file: file, offset: position, bytes: bytes, mergePage: mergePage),
-        n == bytes.count, n <= Int.max - total
-      else { return nil }
-      total += n
+      guard disjoint(bytes, .init(mergePage)), bytes.count <= Int.max - total else { return nil }
+      total += bytes.count
     }
+    if total == 0 { return 0 }
+    volume.beginMutation()
+    let start = offset == .max ? size : offset
+    guard UInt64(total) <= UInt64.max - start else { return nil }
+    // `fill` is asked for rising offsets, so one cursor walks the list once.
+    var buffer = 0
+    var consumed = 0
+    guard
+      volume.writeRange(
+        file, start: start, count: total, mergePage: mergePage,
+        fill: { _, page in
+          var filled = 0
+          while filled < page.count {
+            while consumed == buffers[buffer].count {
+              buffer += 1
+              consumed = 0
+            }
+            let n = min(page.count - filled, buffers[buffer].count - consumed)
+            UnsafeMutableRawBufferPointer(rebasing: page[filled..<(filled + n)]).copyMemory(
+              from: UnsafeRawBufferPointer(rebasing: buffers[buffer][consumed..<(consumed + n)]))
+            filled += n
+            consumed += n
+          }
+        })
+    else { return nil }
     return total
   }
 

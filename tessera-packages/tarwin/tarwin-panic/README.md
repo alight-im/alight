@@ -23,13 +23,42 @@ interrupts, the §28.4 record writer, reset), `WatchdogRegisterIO` (mapped
 register access) and the heartbeats: the scheduler calls
 `LockupDetector.noteScheduled`, the timer interrupt `timerInterrupt`.
 
+## On a running machine
+
+`tests/LivePanicProbe/run.sh` boots this package, `kcore` and the section
+28.4 record writer of `tarwin-trace` as Embedded Swift on QEMU's four-CPU
+`sbsa-ref` machine (GICv3, generic timer, Arm generic watchdog), with the
+section 30.2 intervals and the train's watchdog policy, across four boots:
+
+1. 60 s of scheduling: the watchdog is serviced and nothing fires. Then one
+   CPU stops taking interrupts; its neighbour's timer interrupt finds the
+   hard lockup at 20 s and panics. The others stop on an interrupt, the
+   stalled CPU only on the pseudo-NMI. The record is written and the
+   machine is reset.
+2. The record is validated in the RAM that survived the reset: the cause,
+   how each CPU was stopped, its registers and its backtrace. It is
+   collected. Then one CPU stops scheduling but takes interrupts: its own
+   timer interrupt finds the soft lockup at 10 s.
+3. That record is checked. Then every CPU stops with interrupts masked, and
+   the watchdog resets the machine.
+4. No record exists, and the reset came one timeout after the last service.
+
+It needs `qemu-system-aarch64`, `clang` and `ld.lld` on `PATH`, and takes
+about a second after the build: the machine's clock is driven by its
+instruction counter.
+
 ## Not established here
 
-Tests run on the host against models of the hardware. No booted kernel
-calls these paths yet, and no physical watchdog, NMI or warm reset has been
-exercised.
+The probe is aarch64 on an emulator. In it each CPU's loop stands in for
+the scheduler, the log tail is only the encoded cause and there is no trace
+tail. Nothing has run on physical hardware; the x64 and RISC-V watchdog
+drivers, the mirror of the record to firmware storage, the kernel dump,
+critical-service supervision and recovery have run only on the host
+against models. The probe does not check the generic watchdog's
+previous-boot indication (PN-027).
 
 ## Tests
 
 `swift test --filter TarwinPanicTests` (or one suite, for example
-`--filter HardwareWatchdogTests`).
+`--filter HardwareWatchdogTests`) on the host;
+`tests/LivePanicProbe/run.sh` on the emulated machine.

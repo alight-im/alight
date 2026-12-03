@@ -5,11 +5,14 @@ The living gap ledger between the normative specification,
 `tessera-packages/tarwin/`. One entry per specification section. Paths are
 relative to `tessera-packages/tarwin/` unless they start with `tessera/`.
 
-**Audited at main sequence 2430** (first full pass at 2180; sections 1, 4,
+**Audited at main sequence 2448** (first full pass at 2180; sections 1, 4,
 7, 8, 10, 23 to 25 and 29 to 36 re-read against main at 2422 to 2429;
 sections 9, 11 and 12, the system-call provider boundaries of section 10
 and section 18.5 re-read at 2430; the provider and preemption findings
-were rechecked at 2438). Line numbers
+were rechecked at 2438; sections 13 to 17, 20 and 21 were re-read clause
+by clause at 2443, and the changes landed at 2431 to 2443 were folded into
+sections 19 to 21, 29 and 31; those of 2444 to 2448 into sections 20 and
+30). Line numbers
 are those of the sequence at which an entry was written. Method: every section of the specification
 was read, then each clause was searched for, ignoring letter case, in the
 sources (not the tests) of every package, and cross-checked against each package's own statement
@@ -45,6 +48,9 @@ terms listed in the entry.
    only on a processor its speculation admission accepts. The image is
    unsigned and is staged by `tarwin-image-stage`, not booted through
    `tarboot`. [coverage.md](coverage.md) still says "Release: blocked".
+   To verify at 2443: the kernel README still lists `TarwinDevice` as failing
+   the kernel profile, while DV-091 (sequence 2431) records that the module
+   compiles with allocation disabled; the image build was not rerun here.
 2. So no section is implemented in the sense of section 1.4 rule 3, and no
    milestone exit of section 36.2 has been met, including W0.
 3. The largest gaps by subject, each detailed below: every subsystem after
@@ -95,6 +101,14 @@ The goals are measured by section 34.2; see §34.
   not yet schedule, allocate or serve a system call; the user-space
   services of §4.1 (`tessera.init`, Launcher, Namespace, Presence, the compile
   service) do not exist as Tarwin processes.
+- §4.2 ("Every device driver" in user space): fifteen driver packages under
+  `drivers/` (NVMe, UFS, USB host and storage, virtio, input, RTC, platform,
+  the paravirtual and Adreno GPUs, and the hosted Mac drivers of
+  TarwinHosted.md). They depend on the wire and DeviceKit modules
+  (`TarwinDeviceKit`, `TarwinIPC`, `TarwinBlockWire`, `TarwinNetWire`). To
+  verify: `drivers/adreno-gpu/Sources/AdrenoGPU/{Discovery,Platform,Provider}.swift`
+  import the kernel module `TarwinDevice` itself, which a driver process
+  cannot link on a target.
 
 ### §5 Hardware requirements — Partial
 
@@ -473,7 +487,12 @@ The goals are measured by section 34.2; see §34.
   section's length, so no continuous-integration run can check the bound.
 - §12.5: donation in `tarwin-sched` and `tarwin-ipc`. §12.6:
   `FirmwareModel.swift:2`. §12.7: `SchedulerHeart.swift:200`. §12.8:
-  `PowerAndBalance.swift:511`. §12.9: `PreemptionBudget.swift:17`; on
+  `PowerAndBalance.swift:511`; wake-up placement reads the placement board
+  (`PlacementBoard.swift:33`, `SMPCoordinator.swift:909`, TS-109) and costs
+  the same on 16 and 4,096 CPUs
+  (`SMPWakePlacementTests.testWakeCostIsIndependentOfCPUCount`). Gap: idle
+  pull and the coordinator's reclassify, remove and deadline operations
+  still visit every CPU. §12.9: `PreemptionBudget.swift:17`; on
   aarch64 the exception exit path moves a frame to the interrupted thread's
   kernel stack and runs thread work there (decision AA-046,
   `tarwin-arch-aarch64/tests/PreemptionProbe/run.sh` preempts kernel and
@@ -539,6 +558,35 @@ The goals are measured by section 34.2; see §34.
   `faultsIntoAFragmentedPoolStillCompleteALargePage` on all three ISAs.
 - Gap: no architecture trap handler decodes its syndrome into `PageFault`
   and calls that entry, or the stack diagnosis, in a running kernel.
+- Re-read at 2443, clause by clause. Present in `tarwin-mm/Sources/TarwinMM`:
+  §13.1 widths including LPA2, LA57 and Sv57 `AddressSpace.swift:16`, `:37`;
+  §13.2 every size in the table as `LargePageKind` `AddressSpace.swift:1518`,
+  promotion and split `LargePages.swift` (`promote`, `splitIntersecting`);
+  §13.3 the six kinds `MemoryObject.swift:5` and every listed operation
+  (`read`, `write`, `pin`, `resize`, `commit` in `MemoryObject.swift`;
+  `setCachePolicy`, seal and purgeable state in `MemoryCalls.swift`);
+  §13.4 rule 3 reservations `AddressSpace.swift:800`; §13.5 read-ahead
+  `FaultPolicy.swift:66` (`readAheadPages`); §13.6 the two codecs chosen by
+  path `FaultPolicy.swift:104`, `CompressedSegment.swift:5`, tags as part of
+  the compressed frame `FaultPolicy.swift:107`; §13.7 device classes
+  `Swap.swift:1` and the per-boot key `Swap.swift:74`; §13.10 bands, levels,
+  victim order, `FootprintLimit` and the panic for a system-critical victim
+  `Pressure.swift:15`, `:77`, `:91`, `:106`, `:248`; §13.11 modes
+  `MemoryTags.swift:11` (`userTagCheckMode`),
+  `tarwin-arch-aarch64/Sources/TarwinArchAarch64/MemoryTagging.swift:9`.
+- §13.4 rule 1 as corrected at 2443 (TW-026): a Write and Execute request
+  returns `NotEntitled` for every caller, `MemoryCalls.swift:1390`.
+- **Gap, §13.10 rule 2** ("The kernel signals pressure levels `Warning` and
+  `Critical` to processes through LibTessera, starting with the lowest
+  bands"): the order is computed (`Pressure.swift:86` `pressureSignalRank`,
+  `:204` `PressureSignalReport`) and LibTessera decodes a `memoryPressure`
+  event on the System channel
+  (`libtessera/Sources/LibTesseraNative/SystemChannel.swift:17`, `:113`), but
+  no kernel package's source sends that event.
+- **Gap, §13.7** ("written to an encrypted swap file on TRFS"): `Swap.swift`
+  encrypts and tracks slots and leaves placement to "the TRFS pager"
+  (`Swap.swift:164`); `trfs/Sources/TRFS` has file and snapshot pagers
+  (`FilePager.swift`, `SnapshotPager.swift`) and nothing that backs swap.
 
 ### §14 Kernel memory allocation — Partial
 
@@ -560,6 +608,20 @@ The goals are measured by section 34.2; see §34.
   `perCPUBuddyReserveAndLargeGuardedAllocations`.
 - §14.1, §14.5: the object table's pointer index and the job ledger cost
   the load factor however many objects and jobs have been freed (MM-185).
+- Re-read at 2443. §14.1: all ten entry points exist by name
+  (`AllocatorEntries.swift:331` to `:590`: `allocate`, `allocateCounted`,
+  `allocateUnique`, `reallocate`, `free`, `retain`, `release`, `weakNew`,
+  `weakLoad`, `weakRelease`). §14.4 contiguous reserve `BuddySet.swift:5`,
+  `:297`. §14.5 charging: every live allocation carries a job charge
+  (`AllocatorEntries.swift:85`).
+- **Gap, §14.5** ("jetsam (section 13.10) runs in its own kernel thread"):
+  jetsam is the pure functions of `Pressure.swift` (`jetsamAction`,
+  `enforceFootprintLimit`) and a caller-owned event ledger; no package
+  creates a thread that runs them, and nothing calls them outside tests and
+  the conformance guest.
+- **Gap, §14.1** ("The Swift kernel profile's allocation operations lower to
+  these entry points"): the linked image is compiled with `-no-allocations`
+  (Overall 1), so no Swift allocation in it reaches these entries yet.
 
 ### §15 Synchronization — Mechanism
 
@@ -570,6 +632,12 @@ The goals are measured by section 34.2; see §34.
   (SY-017), deferred reclamation `EpochReclaim.swift`, and the epoch entry of
   §9.3.4's handle lookup `TarwinSyncObjects/HandleEpoch.swift:8`.
 - §15.2: `tarwin-sync/Sources/TarwinSync/WaitAddress.swift:17`.
+- Re-read at 2443, no new gap in the mechanism: adaptive spinning and owner
+  registration for inheritance `kcore/Sources/KCore/SleepLocks.swift:44`,
+  `:55`; writer preference `RwLock.swift:33`; `WaitQueues.swift`; §15.2 the
+  owner word (low 31 bits owner, bit 31 waiters) and validation after the
+  shared physical page is pinned `tarwin-sync/Sources/TarwinSync/WaitAddress.swift:11`,
+  `:19`.
 
 ### §16 Inter-process communication — Mechanism
 
@@ -607,6 +675,13 @@ The goals are measured by section 34.2; see §34.
   this build host uses the corroborated-rate image, because the host hides
   the invariant-TSC bit; the strict image is shown to refuse there and has
   not run to completion on a host that reports an invariant TSC.
+- Re-read at 2443, no new gap in the mechanism: the five clocks
+  `OneShotTimers.swift:2`; calibration against a second reference
+  `CounterCalibration.swift:14`; the time page `TimePage.swift`,
+  `PublishedClocks.swift`, read without a call by
+  `libtessera/Sources/LibTesseraNative/Time.swift`; coalescing within slack
+  `Counters.swift:70`, `OneShotTimers.swift:623`; no tick for a lone thread
+  `tarwin-sched/Sources/TarwinSched/BootstrapCPU.swift:2330`.
 
 ### §18 Interrupts, exceptions and traps — Partial
 
@@ -626,6 +701,16 @@ The goals are measured by section 34.2; see §34.
 - §18.2: `tarwin-device/Sources/TarwinDevice/InterruptCall.swift:44`.
 - §18.3: `tarwin-arch-x64/Sources/TarwinArchX64Asm/Entry.S:1444`,
   `tarwin-arch-aarch64/Sources/TarwinArchAarch64/Invalidation.swift`.
+  Address-space identifiers come from kcore
+  `kcore/Sources/KCore/ContextIDGenerations.swift` (KC-025): generations, a
+  lock-free switch while an address space keeps its identifier, and one
+  local flush per CPU when a generation ends. aarch64 binds it in
+  `tarwin-arch-aarch64/Sources/TarwinArchAarch64/AddressSpaceID.swift`
+  (`armAssignASID`, the scheduler form of `switchArmUserRoot`; AA-050), and
+  `tarwin-arch-aarch64/tests/LiveTranslationProbe/run.sh` switches two roots
+  under distinct ASIDs and across a generation change on QEMU. Gap: x64
+  PCIDs and rv64 ASIDs do not use the allocator yet, and no scheduler calls
+  the aarch64 switch.
   Remote function calls queue in kcore
   `kcore/Sources/KCore/RemoteCall.swift` (KC-024). On aarch64
   `tarwin-arch-aarch64/tests/IPIProbe/run.sh` sends reschedule, remote-call
@@ -640,14 +725,14 @@ The goals are measured by section 34.2; see §34.
   `tarwin-arch-x64/Sources/TarwinArchX64/CorrectedMemory.swift:71`,
   `tarwin-arch-rv64/Sources/TarwinArchRv64/MemoryError.swift:7`; each and
   `PageHealth.swift:75` end in a `terminateUserMappings` disposition.
-  **Gap** ("terminates the processes mapping it (with reason
-  `MemoryError`)"): no termination reason of that name exists. The kernel's
-  `ExitReason` (`tarwin-object/Sources/TarwinObject/ProcessExecution.swift:3`)
-  and LibTessera's `ProcessInfo.TerminationReason`
-  (`libtessera/Sources/LibTesseraNative/Processes.swift:73`) both have
-  exactly exited, killed, crashed, jobKilled and outOfMemory, and nothing
-  consumes `terminateUserMappings` to end a process. The interface has no
-  value for it either: open question 6.
+  The specification was corrected at 2443 (TW-027): such a process reports
+  `Crashed` and its crash report carries the cause `MemoryError` and the
+  retired page, since neither the kernel's `ExitReason`
+  (`tarwin-object/Sources/TarwinObject/ProcessExecution.swift:3`) nor
+  LibTessera's `ProcessInfo.TerminationReason`
+  (`libtessera/Sources/LibTesseraNative/Processes.swift:73`) has another
+  value. **Gap:** nothing consumes `terminateUserMappings` to end a process
+  or to write that crash report.
 - Gap: interrupt delivery to a driver process has not run on a target
   (coverage.md: "IRQ delivery … remain open").
 
@@ -679,6 +764,14 @@ The goals are measured by section 34.2; see §34.
   `tarwin-device/Sources/TarwinDeviceKit/RestartBudget.swift:20`; replay
   `tarwin-block/Sources/TarwinBlock/PortBlockQueue.swift:131`. Gap: the
   restart times of §19.6 (500 ms and 1 s) are unmeasured.
+- User-space USB (DeviceKit.md section 10.2), at 2443: `drivers/usb`
+  holds the xHCI driver and USB core (`Sources/UsbHost`), with alternate
+  settings (`Interfaces.swift`) and isochronous transfers
+  (`Isochronous.swift`), and the `UsbDevice` family for class drivers in
+  other processes over an A.4 ring pair (`Sources/UsbDeviceRing`). Its
+  README lists what it does not do: bulk streams, link power management and
+  selective suspend. Evidence is QEMU's xHCI model under qtest
+  (`tests/UsbHostTests/ControllerTests.swift`), not hardware.
 
 ### §20 Storage — Partial
 
@@ -705,6 +798,20 @@ The goals are measured by section 34.2; see §34.
 - Gap: TRFS's write path (`trfs/Sources/TRFS/MountedWrite.swift`) is small
   next to TRFS.md; the guests mount a read-only plaintext fixture only
   (coverage.md).
+- Re-read at 2443. §20.1: the operation set is complete in
+  `tarwin-block/Sources/TarwinBlockWire/Records.swift:6` (read, write, flush,
+  fua, discard, zero, zone, atomic). §20.2: the background share
+  `Queue.swift:253` (`backgroundThrottled`); cancel reaches its operation
+  through the ID index rather than the slab (sequence 2439). §20.3 rule 1:
+  wrapped-key programming is a closure the caller supplies
+  (`EncryptedVolume.swift:105` `programWrappedKey`); no storage driver under
+  `drivers/` implements a wrapped-key keyslot. §20.5: exFAT, FAT, archive
+  and read-only servers `trfs/Sources/{TarwinExFAT,TarwinFAT,TarwinArchive,TarwinReadOnlyFS}`.
+  **Gap, §20.5:** no network file-system server.
+- At 2448 (ST-053): a positional or scatter/gather file write of any size
+  is one transaction published by one anchor (`TrfsVolume.writeRange`,
+  `trfs/Sources/TRFS/FileData.swift`, `trfs/tests/TRFSTests/RangeWrite.swift`),
+  replacing the page-at-a-time commit of ST-001.
 
 ### §21 Networking — Partial
 
@@ -723,6 +830,18 @@ The goals are measured by section 34.2; see §34.
 - Gaps: the hosted composition does not yet supply
   `EndpointCallContext.callerApplication()`, so its endpoints are all
   application 0; §21.6 targets are unmeasured.
+- Re-read at 2443. §21.1: BBRv3 `BbrControl.swift`, CUBIC
+  `CubicControl.swift`, accurate ECN `AccEcn.swift`, Multipath TCP with
+  coupled control `LiaControl.swift`, `MpScheduler.swift`, ARP and neighbor
+  discovery behind `EthernetLink.swift` (NET-030). §21.3 rule 3: tunnel
+  endpoints `NetWorker.swift:29`. §21.4: receive-side scaling
+  `NetInterface.swift:159`, VLAN `EthernetLink.swift:4`, and receive
+  coalescing, where a driver's merged TCP run reaches its stream once as one
+  segment (`TcpReceiveCoalescing.swift`, NET-035, sequence 2438). §21.5:
+  per-flow finish times and departure times `InterfaceTx.swift:48`, `:101`.
+- `NetInterface.swift:163` (`rssIndirection: [Int]?`) is one of the
+  allocating containers that keep `TarwinNet` out of the kernel profile
+  (§1.4 rule 1, Overall 1).
 
 ### §22 GPU and accelerator support — Partial
 
@@ -856,6 +975,12 @@ The goals are measured by section 34.2; see §34.
 - §25.3: page-in verification
   `tarwin-loader/Sources/TarwinLoader/NativeCodeFaultState.swift:23`;
   revocation `tarwin-security/Sources/TarwinSecurity/Revocation.swift:1`.
+- **Gap, §25.4** as corrected at 2443 (TW-025: `tessera.thread.realtime`
+  and `tessera.scheduling.realtime` are one entitlement): the kernel mask is
+  built from `tessera.scheduling.realtime` only
+  (`tarwin-security/Sources/TarwinSecurity/CanonicalEntitlements.swift:352`),
+  so an image signed with the name LibTessera documents is still refused
+  the `Deadline` class.
 - §25.6: `tarwin-security/Sources/TarwinSecurityService/TpmAttestationQuote.swift:203`.
   §25.7: key objects `tarwin-security/Sources/TarwinSecurity/Keys.swift:14`;
   in-kernel keyring and its operations
@@ -1047,10 +1172,14 @@ The goals are measured by section 34.2; see §34.
   PCR 12: `tarwin-boot/Sources/TarwinBoot/RootMeasurement.swift:11`.
 - **Gaps:** every collaborator is a protocol declared in the package
   (`TrainAuthority`, `SystemSnapshotStore`, `BootSetStore`,
-  `LiveActivationPlatform`, `SoftRebootPlatform`) and nothing outside the
-  package's tests implements one: no update service (§29.1 "The update
-  service downloads …"), no TRFS snapshot store behind
-  `SystemSnapshotStore`, no service restart on the new snapshot (§29.2), and
+  `LiveActivationPlatform`, `SoftRebootPlatform`). Since 2441 one has an
+  implementation: `TrfsSlotVolumes` (`SystemVolume.swift:85`, UP-018) is the
+  `SystemSnapshotStore` over TRFS media, applying a delta as sectors appended
+  past the published tail and publishing by the anchor; its tests install
+  onto a real `TrfsVolume`. The others are implemented only in the package's
+  tests: no update service (§29.1 "The update service downloads …"), no
+  block device handed to `TrfsSlotVolumes` in a running kernel, no service
+  restart on the new snapshot (§29.2), and
   for §29.3 no reserved memory for the new boot set, no DeviceKit quiesce,
   no CPU parking and no "reserved trampoline into the new kernel" in any
   `tarwin-arch-*` package. No soft reboot has run on a target, so step 4's
@@ -1087,6 +1216,15 @@ The goals are measured by section 34.2; see §34.
   against host models. Rule 3: no `tessera.init`. §30.3: there is no
   recovery boot set (see §6); `Recovery.swift` is its policy, not an image
   that can "repair or reinstall both slots".
+- At 2445: `tarwin-panic/tests/LivePanicProbe/run.sh` boots the package,
+  kcore and the §28.4 record writer as Embedded Swift on QEMU's four-CPU
+  `sbsa-ref` machine and runs §30.1 and §30.2 across four boots: watchdog
+  servicing, a hard lockup found by a neighbour's timer interrupt, the
+  stalled CPU stopped by pseudo-NMI, the record validated in RAM after the
+  warm reset, a soft lockup, and a watchdog reset. This narrows the gap
+  above to composition: the detectors and `PanicPlatform` are driven by the
+  probe's own timer and interrupt code on aarch64 only, not by the linked
+  kernel, and there is no x64 or rv64 run. Not rerun here.
 
 ### §31 LibTessera on Tarwin — Partial
 
@@ -1110,6 +1248,13 @@ The goals are measured by section 34.2; see §34.
   Launcher, Namespace and Presence services do not exist. To verify, row by
   row: that each method's call has a kernel provider rather than only a
   decoder (`Stream` objects and `GpuDevice` in particular).
+- At 2436: `Thread.spawn` is composed in the library from `Memory.reserve`,
+  `Memory.create`, two fixed maps and the train-private `Thread.create` and
+  `Thread.start` (`libtessera/Sources/LibTesseraNative/ThreadCreation.swift`,
+  LT-013 to LT-015), and the server side of synchronous calls
+  (`serviceReceive`, `serviceReply`, `Channels.swift`, LT-016) checks a
+  reply locally before entering the kernel. Host evidence only
+  (`Tests/LibTesseraNativeTests/ThreadAndServiceTests.swift`).
 
 ### §32 Limits — Partial
 
@@ -1233,6 +1378,10 @@ The goals are measured by section 34.2; see §34.
 | 2173 | §6.2 step 2, §7.2 step 1, §25.3 table | Trust stores are section 25.3; standard installations are section 25.5 |
 | 2173 | §10.4 | Rings are section 19.5 and doorbells section 22.3, not 19.6 |
 | 2422 | §36.1, Appendix B | Packages beyond the table take the lowest layer their dependencies allow and are recorded in `docs/decisions.md` (TW-024); the table had no rule for `tarwin-panic`, `tarwin-update`, `tarwin-image`, `tarwin-task`, `tarwin-arch-hosted` |
+| 2443 | §25.4, Appendix B | `tessera.scheduling.realtime` and LibTessera's `tessera.thread.realtime` are one entitlement; either name grants the `Deadline` class (TW-025) |
+| 2443 | §13.4 rule 1, Appendix B | Write and Execute together fail with `NotEntitled` for every process; LibTessera's `tessera.jit` is granted to no image (TW-026) |
+| 2443 | §18.5, Appendix B | A process ended by an uncorrectable memory error reports `Crashed`; `MemoryError` is the cause in its crash report, not a termination reason LibTessera does not define (TW-027) |
+| 2443 | §30.1, §35, Appendix B | A kernel stack-protector failure panics with `TARWIN-P0003` (TW-028); neither section named its code |
 | 2173 | §8.1, §8.2, §8.4, §14.1, §14.2 | Replaced terms of the superseded TIR kernel profile (`no_fp_regs`, `nounwind`, `percpu` attribute, `std`, `heap.alloc.*`, `typeid`) with their Embedded Swift meaning (TW-023) |
 
 ## Open questions about the specification
@@ -1247,25 +1396,15 @@ The goals are measured by section 34.2; see §34.
    again", but Appendix A.1 has no field that carries the start instant
    across the jump; `tarwin-update` passes it to the trampoline entry
    (UP-014). The block may need a field for it.
-4. §30.1 names "`TARWIN-P` codes, section 35" for a kernel trap, and §25.2's
-   stack protector failure is such a trap, but neither section says which
-   code a stack-protector failure raises.
-5. §9.5, §12.3 rule 3 and §25.4 name the entitlements
-   `tessera.scheduling.realtime` and `tessera.tir.dynamic`. The LibTessera
-   interface in `tessera/roadmap/16-libtessera.md` names
-   `tessera.thread.realtime` for `Thread.setRealtime` (its section on
-   threads, and the list in its section 11.6) and `tessera.jit`. The
-   kernel's mask is built from Tarwin's names only
-   (`tarwin-security/Sources/TarwinSecurity/CanonicalEntitlements.swift:352`),
-   while the `Thread.setRealtime` provider documents LibTessera's name
-   (`tarwin-syscall/providers/Sources/TarwinObjectCalls/ThreadManagementCalls.swift:15`,
-   decision EX-028). An image signed with the name LibTessera documents
-   would be refused the `Deadline` class. One of the two documents has to
-   change, or §25.4 has to say the names are aliases.
-6. §18.5 terminates a process "with reason `MemoryError`", but LibTessera's
-   `ProcessInfo.terminationReason` (`tessera/roadmap/16-libtessera.md`,
-   `struct ProcessInfo`) defines only Exited=0, Killed=1, Crashed=2,
-   JobKilled=3 and OutOfMemory=4, and Tarwin.md defines no other place a
-   termination reason is reported. Either the interface gains a value or
-   §18.5 has to name the report that carries it (a crash report of §28.4,
-   for instance).
+4. Resolved at 2443 by TW-028: a kernel stack-protector failure is
+   `TARWIN-P0003`, which is what
+   `tarwin-security/stack-protector/StackProtectorRuntime.swift:12` and
+   `tarwin-panic/Sources/TarwinPanic/PanicCause.swift:10` already do.
+5. Resolved at 2443. §9.5, §12.3 rule 3 and §25.4 named
+   `tessera.scheduling.realtime` and `tessera.tir.dynamic` where
+   `tessera/roadmap/16-libtessera.md` names `tessera.thread.realtime` and
+   `tessera.jit`. TW-025 makes the two real-time names one entitlement
+   (implementation gap in §25); TW-026 states that `tessera.jit` is granted
+   to no image, which is what `tarwin-mm` already does (§13).
+6. Resolved at 2443 by TW-027 (see §18.5): the termination reason is
+   `Crashed` and the crash report carries `MemoryError`.

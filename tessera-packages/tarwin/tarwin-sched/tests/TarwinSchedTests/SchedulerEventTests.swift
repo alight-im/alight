@@ -142,20 +142,17 @@ final class SchedulerEventTests: XCTestCase {
 
     var slots = [DeadlineClusterSlot](repeating: DeadlineClusterSlot(), count: 2)
     let environments = fixture.environments()
-    var scratch = [CpuOffer](repeating: emptyOffer(), count: fixture.count)
     let outcome = slots.withUnsafeMutableBufferPointer { storage in
       var ledger = DeadlineClusterLedger(storage: storage)
       XCTAssertTrue(ledger.addCluster(0, capacityPpb: 1_000_000_000))
       XCTAssertTrue(ledger.addCluster(1, capacityPpb: 1_000_000_000))
       return fixture.withCoordinator { coordinator in
         environments.withUnsafeBufferPointer { environmentBuffer in
-          scratch.withUnsafeMutableBufferPointer { scratchBuffer in
-            coordinator.wake(
-              thread: 1, now: 100, job: 7, requiredFeatures: 0,
-              demand: 100, jobUsedPpb: 0, jobLimitPpb: .max, entitled: true,
-              environments: environmentBuffer, scratch: scratchBuffer, ledger: &ledger,
-              migrateMachineFrame: { _, _, _ in true })
-          }
+          coordinator.wake(
+            thread: 1, resident: fixture.resident(of: 1), now: 100, job: 7, requiredFeatures: 0,
+            demand: 100, jobUsedPpb: 0, jobLimitPpb: .max, entitled: true,
+            environments: environmentBuffer, ledger: &ledger,
+            migrateMachineFrame: { _, _, _ in true })
         }
       }
     }
