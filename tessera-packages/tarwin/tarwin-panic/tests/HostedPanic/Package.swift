@@ -10,6 +10,7 @@ let package = Package(
   platforms: [.macOS("26.0")],
   dependencies: [
     .package(path: "../.."),
+    .package(path: "../../record"),
     .package(path: "../../../kcore"),
     .package(path: "../../../tarwin-arch-hosted"),
     .package(path: "../../../tarwin-trace"),
@@ -20,6 +21,7 @@ let package = Package(
       name: "HostedPanicTests",
       dependencies: [
         .product(name: "TarwinPanic", package: "tarwin-panic"),
+        .product(name: "TarwinPanicRecord", package: "record"),
         .product(name: "KCore", package: "kcore"),
         .product(name: "TarwinArchHostedMachine", package: "tarwin-arch-hosted"),
         .product(name: "TarwinTrace", package: "tarwin-trace"),

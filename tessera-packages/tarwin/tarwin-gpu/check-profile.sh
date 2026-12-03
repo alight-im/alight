@@ -34,6 +34,7 @@ for target in aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-ea
     "$here/Sources/TarwinGPU/Presentation.swift" \
     "$here/Sources/TarwinGPU/Memory.swift" \
     "$here/Sources/TarwinGPU/AddressSpace.swift" \
+    "$here/Sources/TarwinGPU/AddressReservation.swift" \
     "$here/Sources/TarwinGPU/DeviceMemory.swift" \
     "$here/Sources/TarwinGPU/Doorbell.swift" \
     "$here/Sources/TarwinGPU/Context.swift" \

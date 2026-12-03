@@ -152,7 +152,8 @@ withdraws the nodes; a removed controller is not touched.
 
 ## Tests
 
-`swift test --filter UsbHostTests`. `ControllerTests` drive QEMU's own xHCI
+`swift test --filter UsbHostTests`. `SimulationTests` and
+`SimulationFuzzTests` run on the Swift model described below. `ControllerTests` drive QEMU's own xHCI
 controller and USB device models (hub, keyboard, mouse, tablet, mass
 storage) under the qtest accelerator, plugging devices and injecting input
 through QMP; they need `qemu-system-x86_64` on `PATH` or named by
@@ -180,12 +181,51 @@ asked, and leaves nothing on its port; the benchmark is
 `testSwitchingCostStaysFlat`. QEMU's controller holds no port timeouts and
 reports no exit latency, so that test puts a register wrapper in front of
 it that does both, and another test checks that on QEMU as it is nothing
-is claimed. QEMU has no USB 2 device with a BOS descriptor, no port with
-hardware LPM and no USB 3 hub, so the L1 register sequence and the hub
-port timeouts are written to the specifications but not exercised.
+is claimed.
 
-QEMU's hub is a USB 1.1 hub, so USB 3 hubs and transaction translators are
-written to the specifications but not exercised by these tests. QEMU has
-no device with an isochronous IN endpoint, so isochronous input (and
-missed-service reporting, which these tests never provoke) is written
-to the xHCI specification but not exercised either.
+## UsbSimulation
+
+A register-level model of an xHCI controller and of USB devices, in Swift
+(DeviceKit.md section 20.3). `SimulatedXHCI` is the driver's register
+block, DMA memory and clock at once: capability, operational, runtime and
+doorbell registers, root ports with their reset, link and LPM state,
+command and transfer rings walked out of the driver's own memory, an event
+ring, bandwidth, save and restore, and power loss. Devices answer at the
+level of USB transactions: `SimulatedHub` (USB 2 with a transaction
+translator, or SuperSpeed with depth, route and port U1/U2 timeouts),
+`SimulatedKeyboard` (boot HID, remote wake) and `SimulatedLoopback` (bulk
+echo with streams, isochronous in and out behind an alternate setting,
+USB 2 LPM). Subclass `SimulatedUsbDevice` for another device.
+
+The model also judges the driver. `findings` lists what real hardware
+would have punished silently: memory touched that the driver does not
+hold, a device addressed without a reset, a slot context naming the wrong
+speed, route or translator, an endpoint context that disagrees with the
+descriptor, link sleep enabled before `SET_SEL`. `live` is the DMA memory
+still allocated and `accesses` the register and memory accesses so far,
+for leak checks and benchmarks. `tamperRegister`, `tamperEvent` and each
+device's `tamper` let a test make the hardware lie.
+
+`SimulationTests` cover what QEMU has no model for: low and full speed
+devices behind a high speed hub's transaction translator, SuperSpeed hubs
+(depth, route strings, port timeouts, suspend and resume through the hub),
+isochronous input with short packets and missed service intervals, USB 2
+hardware LPM (L1) and where it must stay off, U1/U2 on a root port, warm
+reset of a link that did not train, a bandwidth refusal, remote wake
+through a hub, sleep with and without controller state, wide contexts, and
+a controller that stops on its own. The benchmark is
+`testTransferCostBelowHubsStaysFlat`. These tests need no QEMU and run
+everywhere.
+
+`SimulationFuzzTests` fuzz both sides (DeviceKit.md section 20.4) with
+DeviceKit's campaign runner. Device responses: fuzz input drives plugging,
+transfers, sleep and time while registers, events and device answers are
+tampered with; the driver must not trap, spin, touch memory it does not
+hold, or complete a transfer twice or for another device, and a driver
+whose controller told the truth owes every transfer a completion and every
+unplugged device a retraction. Family messages: three class drivers write
+arbitrary records into their rings (and into the rings' own words) with
+sessions on two devices; no completion may reach another session, nothing
+may be written outside a transfer region, devices without a session and
+what only the device's own session may do stay untouched, and every
+request a sound ring took is answered.

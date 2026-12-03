@@ -2,6 +2,7 @@ import Foundation
 import KCore
 import TarwinArchHostedMachine
 import TarwinPanic
+import TarwinPanicRecord
 import TarwinTrace
 import XCTest
 
@@ -30,6 +31,7 @@ enum Work: Equatable {
 final class HostedKernel: @unchecked Sendable {
   static let registerBytes: UInt32 = 24
   static let frameLimit: UInt32 = 16
+  static let ringRecords: UInt64 = 64
   static let tick: UInt64 = 1_000_000_000
 
   let machine: HostedMachine
@@ -55,7 +57,12 @@ final class HostedKernel: @unchecked Sendable {
   private var dispatches: UInt64 = 0
   /// The record's log tail: the cause as one kernel log record. This
   /// machine keeps no log ring, so the record is the whole tail.
-  private var logTail = [UInt8](repeating: 0, count: Int(KernelLogWireLayout.recordBytes))
+  /// The kernel log and the per-CPU trace rings, in page-aligned storage.
+  private let log: UnsafeMutablePointer<KernelLog>
+  private let trace: UnsafeMutablePointer<KernelTraceRings>
+  private let ringStorage: [UnsafeMutableRawBufferPointer]
+  /// The time the panic sequence published its cause at.
+  private var panicTime: UInt64 = 0
   private var services: [UInt64] = []
   private var results: [(cpu: UInt32, outcome: PanicOutcome)] = []
   private var backtraces: [UInt32: [UInt64]] = [:]
@@ -88,6 +95,28 @@ final class HostedKernel: @unchecked Sendable {
       to: PanicCaptureArea(
         storage: areaStorage, cpuCount: cpus, registerCapacity: Self.registerBytes,
         frameCapacity: Self.frameLimit)!)
+    guard let logBytes = KernelLog.storageBytes(capacity: Self.ringRecords),
+      let traceBytes = KernelTraceRings.storageBytes(
+        cpus: UInt64(cpus), capacity: Self.ringRecords)
+    else { return nil }
+    let logStorage = UnsafeMutableRawBufferPointer.allocate(
+      byteCount: Int(logBytes), alignment: 16384)
+    let traceStorage = UnsafeMutableRawBufferPointer.allocate(
+      byteCount: Int(traceBytes), alignment: 16384)
+    logStorage.initializeMemory(as: UInt8.self, repeating: 0)
+    traceStorage.initializeMemory(as: UInt8.self, repeating: 0)
+    ringStorage = [logStorage, traceStorage]
+    log = .allocate(capacity: 1)
+    trace = .allocate(capacity: 1)
+    log.initialize(
+      to: KernelLog(
+        storage: logStorage, capacity: Self.ringRecords,
+        filter: KernelLogFilter(defaultLevel: .info))!)
+    trace.initialize(
+      to: KernelTraceRings(
+        storage: traceStorage, cpus: UInt64(cpus), capacity: Self.ringRecords)!)
+    _ = trace.pointee.gate.set(.contextSwitch, enabled: true)
+    _ = log.pointee.log(.boot, .notice, cpu: 0, at: { start }, "hosted kernel")
     slots = .allocate(capacity: Int(cpus))
     bitmap = .allocate(capacity: LockupDetector.bitmapWords(cpuCount: cpus))
     detector = .allocate(capacity: 1)
@@ -133,6 +162,11 @@ final class HostedKernel: @unchecked Sendable {
     state.deinitialize(count: 1)
     state.deallocate()
     areaStorage.deallocate()
+    log.deinitialize(count: 1)
+    log.deallocate()
+    trace.deinitialize(count: 1)
+    trace.deallocate()
+    ringStorage.forEach { $0.deallocate() }
   }
 
   /// Changes what a CPU's loop does. A CPU told to stall has masked its
@@ -163,6 +197,11 @@ final class HostedKernel: @unchecked Sendable {
       case .schedule:
         let now = machine.counter()
         detector.pointee.noteScheduled(cpu: cpu, now: now)
+        // The pass is a dispatch. Nothing drains this machine's rings: a
+        // full one refuses, and the record holds what it kept.
+        _ = trace.pointee.emit(
+          .contextSwitch, cpu: UInt64(cpu), at: { now },
+          event: { .contextSwitch(previousThread: 0, nextThread: UInt64(cpu) + 1) })
         let decisions = lock.withLock { () -> UInt64 in
           dispatches += 1
           return dispatches
@@ -314,66 +353,27 @@ final class HostedKernel: @unchecked Sendable {
       kernel.lock.withLock { kernel.backtraces[cpu] = frames }
     }
 
+    /// The log and the record are the record module's (`TarwinPanicRecord`).
     mutating func publish(_ cause: PanicCause, time: UInt64) {
-      var encoded = [UInt8](repeating: 0, count: PanicCauseEncoding.byteCount)
-      PanicCauseEncoding.encode(cause, time: time) { encoded[$0] = $1 }
-      guard var writer = KernelLogProducer(capacity: 64) else { return }
-      kernel.lock.withLock {
-        _ = writer.recordBytes(
-          .panic, .fault, filter: KernelLogFilter(defaultLevel: .trace),
-          monotonic: { time }, length: UInt64(encoded.count), readByte: { encoded[Int($0)] },
-          tail: { 0 }, writeByte: { _, index, value in kernel.logTail[Int(index)] = value },
-          publish: { _ in })
-      }
+      kernel.lock.withLock { kernel.panicTime = time }
+      reportPanicCause(
+        cause, time: time, cpu: UInt32(kernel.machine.currentCPU ?? 0), to: kernel.log.pointee)
     }
 
     mutating func writeRecord(_ cause: PanicCause, from area: borrowing PanicCaptureArea)
       -> PanicRecordOutcome
     {
-      guard let diagnostic = recordDiagnostic(cause.code) else { return .unavailable }
       let region = kernel.domain.reservedRegion
-      let result = capturePanic(
-        diagnostic, Snapshots(kernel: kernel), capacity: UInt64(region.count),
+      return writePanicRecord(
+        cause, time: kernel.lock.withLock { kernel.panicTime }, area: area,
+        log: kernel.log.pointee, trace: kernel.trace.pointee, capacity: UInt64(region.count),
         put: { region[Int($0)] = $1 }, persist: {},
         // §28.4 rule 2: the committed record, read back from the region.
         mirrorCommitted: { length in
           kernel.errorStore?.mirrorPanic(length: length) { region[Int($0)] } ?? false
         })
-      switch result {
-      case .unavailable: return .unavailable
-      case .ramOnly: return .ramOnly
-      case .ramAndFirmware: return .ramAndFirmware
-      }
     }
   }
-
-  /// The stopped machine as the record writer reads it.
-  struct Snapshots: PanicSnapshots {
-    let kernel: HostedKernel
-    var cpuCount: UInt32 { kernel.cpuCount }
-    func registerByteCount(cpu: UInt32) -> UInt32 {
-      kernel.area.pointee.recordRegisterByteCount(cpu: cpu)
-    }
-    func registerByte(cpu: UInt32, offset: UInt32) -> UInt8 {
-      kernel.area.pointee.recordRegisterByte(cpu: cpu, offset: offset)
-    }
-    func frameCount(cpu: UInt32) -> UInt16 { UInt16(kernel.area.pointee.frameCount(cpu: cpu)) }
-    func frame(cpu: UInt32, index: UInt16) -> UInt64 {
-      kernel.area.pointee.frame(cpu: cpu, index: UInt32(index))
-    }
-    var logBytes: UInt64 { KernelLogWireLayout.recordBytes }
-    var traceBytes: UInt64 { 0 }
-    func logByte(_ offset: UInt64) -> UInt8 { kernel.lock.withLock { kernel.logTail[Int(offset)] } }
-    func traceByte(_ offset: UInt64) -> UInt8 { 0 }
-  }
-}
-
-/// The record writer's name for a panic code, through the code's section 35
-/// spelling: the two packages share no numbering.
-func recordDiagnostic(_ code: PanicCode) -> TarwinDiagnostic? {
-  var spelling = [UInt8](repeating: 0, count: 12)
-  code.spell { spelling[$0] = $1 }
-  return parseTarwinDiagnosticCode(length: 12, byte: { spelling[Int($0)] })
 }
 
 /// The panic record a previous boot left in the reserved region, as the
@@ -411,6 +411,26 @@ struct LeftRecord {
       last.category == .panic
     else { return nil }
     return PanicCauseEncoding.decode(byteCount: Int(last.length)) { last.bytes[$0] }?.cause
+  }
+
+  /// The log tail's entries, oldest first.
+  var logEntries: [KernelLogEntry] {
+    guard let log = section(3, 0) else { return [] }
+    let count = panicLogTailEntries(length: UInt64(log.count))
+    return (0..<count).reversed().compactMap {
+      panicLogTailEntry(length: UInt64(log.count), fromNewest: $0, byte: { log[Int($0)] })
+    }
+  }
+
+  /// The CPUs the trace tail holds records of.
+  var tracedCPUs: Set<UInt32> {
+    guard let trace = section(4, 0) else { return [] }
+    let count = panicTraceTailItems(length: UInt64(trace.count))
+    return Set(
+      (0..<count).compactMap {
+        panicTraceTailItem(length: UInt64(trace.count), fromNewest: $0, byte: { trace[Int($0)] })?
+          .cpu
+      })
   }
 
   /// How a CPU was stopped, and the register words it saved.

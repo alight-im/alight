@@ -17,6 +17,7 @@ context and every `unsafe` states its invariant. Choices the spec leaves open ar
 | Watchdog drivers (§30.2 item 1) | `GenericWatchdog.swift`, `ChipsetWatchdog.swift`, `SoCWatchdog.swift` | The Arm generic watchdog, the chipset watchdog (ACPI WDAT) and the SoC's (DesignWare APB), all over `WatchdogRegisterIO` |
 | Critical services (§30.2 item 3) | `CriticalServices.swift` | The table `tessera.init` registers; a service that is not restarted in time panics |
 | Panic entries (§30.1, §25.2) | `Sources/TarwinPanicEntry/PanicEntry.swift` | The linked kernel's entries: `tarwinPanic(_:context:)`, `tarwin_stack_check_failed` (what the stack protector's `__stack_chk_fail` calls), `tarwin_panic_stop` for the stop interrupt and NMI, `tarwin_panic_in_progress`, and the capture entries, over one installation built in boot-provided memory |
+| Panic record (§28.4, §30.1) | `record/Sources/TarwinPanicRecord/PanicRecord.swift` (package `record/`) | Joins the capture area to `tarwin-trace`'s record writer, kernel log and trace rings: `reportPanicCause` is a composition's `publish`, `writePanicRecord` its `writeRecord` |
 | Recovery (§30.3) | `Recovery.swift` | Repair, reinstall, erase after credential confirmation and diagnostics export, for a kernel booted from the recovery boot set |
 
 ## Boundaries
@@ -117,9 +118,10 @@ the specified ones. Across resets of one reset domain it shows:
 ## Not established here
 
 The probe is aarch64 on an emulator. In it each CPU's loop stands in for
-the scheduler, the log tail is only the encoded cause, there is no trace
-tail and the stack guard is drawn from the counter because the machine has
-no entropy source. Nothing has run on physical hardware; the x64 and RISC-V watchdog
+the scheduler and the stack guard is drawn from the counter because the
+machine has no entropy source. The record module's functions declare no
+context and are not run through the kernel-profile checker, because the
+trace package's functions they call declare none (PN-039). Nothing has run on physical hardware; the x64 and RISC-V watchdog
 drivers, the mirror of the record to firmware storage, the kernel dump,
 critical-service supervision and recovery have run only on the host
 against models; the firmware error store in the hosted runs is a model of
@@ -140,3 +142,5 @@ previous-boot indication (PN-027).
 kernel targets; `tests/LivePanicProbe/run.sh` on the emulated machine;
 `swift test --filter HostedPanicTests` in `tests/HostedPanic` on the
 hosted machine.
+`swift test --filter TarwinPanicRecordTests` and `check-embedded.sh` in
+`record/` for the record module.

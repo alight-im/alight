@@ -656,4 +656,68 @@ final class HostedMachineBenchmarks: XCTestCase {
     assertFlat("guest instruction", small: small.1, large: large.1)
     assertFlat("store+dirty collect+invalidate", small: small.2, large: large.2)
   }
+
+  func testSharedAddressingDoesNotGrowWithBindingsDevicesOrMappings() throws {
+    func measure(devices: Int, pasids: Int, pages: Int) throws -> (Double, Double, Double, Double) {
+      let machine = try XCTUnwrap(HostedMachine(cpuCount: 1, lineCount: 0))
+      let translation = try XCTUnwrap(HostedTranslationUnit(machine: machine))
+      let unit = try XCTUnwrap(HostedIOMMU(pageRequestCapacity: 1 << 16))
+      let pageBytes = unit.pageBytes
+      let memory = UnsafeMutableRawPointer.allocate(byteCount: pageBytes, alignment: pageBytes)
+      defer { memory.deallocate() }
+      let domain = try XCTUnwrap(unit.createDomain())
+      for device in 0..<devices {
+        XCTAssertTrue(unit.attach(device: UInt64(device), to: domain))
+        XCTAssertTrue(unit.enableSharedAddressing(device: UInt64(device), outstandingPageRequests: 1))
+      }
+      let device = UInt64(devices - 1)
+      // Every PASID of the measured device has its own tables; the
+      // measured one maps every page onto one host page.
+      let table = translation.makeTable()
+      for pasid in 0..<pasids - 1 {
+        XCTAssertTrue(unit.bind(device: device, pasid: UInt32(pasid), table: translation.makeTable()))
+      }
+      let pasid = UInt32(pasids - 1)
+      XCTAssertTrue(unit.bind(device: device, pasid: pasid, table: table))
+      for page in 0..<pages {
+        XCTAssertTrue(
+          table.map(UInt64(page * pageBytes), host: memory, pageCount: 1, access: [.read, .write]))
+      }
+      let top = UInt64((pages - 1) * pageBytes)
+      var word: UInt64 = 7
+      let hit = nanosPerOperation(200_000) {
+        _ = withUnsafeBytes(of: &word) {
+          unit.deviceWrite(device: device, pasid: pasid, address: top, from: $0)
+        }
+      }
+      let walk = nanosPerOperation(100_000) {
+        _ = unit.invalidateShared(device: device, pasid: pasid, address: top, pageCount: 1)
+        _ = withUnsafeBytes(of: &word) {
+          unit.deviceWrite(device: device, pasid: pasid, address: top, from: $0)
+        }
+      }
+      // A page request made, taken, answered and received.
+      let absent = UInt64(pages * pageBytes)
+      let request = nanosPerOperation(50_000) {
+        _ = withUnsafeBytes(of: &word) {
+          unit.deviceWrite(device: device, pasid: pasid, address: absent, from: $0)
+        }
+        if let request = unit.takePageRequest() { _ = unit.respond(to: request, .invalid) }
+        _ = unit.takePageResponse(device: device)
+      }
+      let spare = UInt32(pasids)
+      let bind = nanosPerOperation(50_000) {
+        _ = unit.bind(device: device, pasid: spare, table: table)
+        _ = unit.unbind(device: device, pasid: spare)
+      }
+      XCTAssertEqual(unit.lostPageRequestCount, 0)
+      return (hit, walk, request, bind)
+    }
+    let small = try measure(devices: 1, pasids: 1, pages: 1)
+    let large = try measure(devices: 4_096, pasids: 50_000, pages: 200_000)
+    assertFlat("shared write, cached", small: small.0, large: large.0)
+    assertFlat("shared write, walked", small: small.1, large: large.1)
+    assertFlat("page request+response", small: small.2, large: large.2)
+    assertFlat("bind+unbind PASID", small: small.3, large: large.3)
+  }
 }

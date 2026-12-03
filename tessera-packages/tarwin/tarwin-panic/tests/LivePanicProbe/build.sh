@@ -40,6 +40,11 @@ object TarwinTrace -emit-module -emit-module-path "$out/TarwinTrace.swiftmodule"
   "$trace/KernelEvents.swift" "$trace/PanicTails.swift" "$trace/CrashReport.swift"
 object TarwinPanicEntry -I "$out" -emit-module \
   -emit-module-path "$out/TarwinPanicEntry.swiftmodule" "$root"/Sources/TarwinPanicEntry/*.swift
+# What joins the two: the record of the capture area, the kernel log and
+# the trace rings (the `record` package of this one).
+object TarwinPanicRecord -I "$out" -emit-module \
+  -emit-module-path "$out/TarwinPanicRecord.swiftmodule" \
+  "$root"/record/Sources/TarwinPanicRecord/*.swift
 # The kernel's stack guard and `__stack_chk_fail` (tarwin-security), which
 # calls the panic entry.
 object TarwinSecurity -emit-module -emit-module-path "$out/TarwinSecurity.swiftmodule" \
@@ -74,6 +79,6 @@ SECTIONS {
 LAYOUT
 
 ld.lld --gc-sections -T "$out/layout.ld" "$out/Boot.o" "$out/LivePanicProbe.o" \
-  "$out/TarwinPanicEntry.o" "$out/TarwinPanic.o" "$out/TarwinSecurity.o" \
+  "$out/TarwinPanicEntry.o" "$out/TarwinPanicRecord.o" "$out/TarwinPanic.o" "$out/TarwinSecurity.o" \
   "$out/ProtectedFrame.o" "$out/TarwinTrace.o" "$out/KCore.o" \
   -o "$out/live-panic-probe.elf"

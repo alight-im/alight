@@ -43,6 +43,7 @@ import KCore
 import ProtectedFrame
 import TarwinPanic
 import TarwinPanicEntry
+import TarwinPanicRecord
 import TarwinSecurity
 import TarwinTrace
 
@@ -146,12 +147,6 @@ struct Machine: ~Copyable {
 var machine: UnsafeMutablePointer<Machine> {
   UnsafeMutablePointer<Machine>(bitPattern: UInt(arena)).unsafelyUnwrapped
 }
-/// The panic's cause as one kernel log record, the last of a record's log
-/// tail. It is composed beside the log ring, so the record holds the cause
-/// whether or not the ring could take another entry.
-var causeRecord: UnsafeMutablePointer<UInt8> {
-  UnsafeMutablePointer<UInt8>(bitPattern: UInt(arena + 0x6000)).unsafelyUnwrapped
-}
 let logStorage = arena + 0x10_0000
 let traceStorage = arena + 0x20_0000
 let ringRecords: UInt64 = 64
@@ -250,68 +245,6 @@ func stackBounds(_ cpu: UInt32) -> StackBounds? {
   return StackBounds(low: low, high: low + 65536)
 }
 
-/// The section 35 diagnostic a panic code names, through its spelling.
-func diagnostic(_ code: PanicCode) -> TarwinDiagnostic? {
-  var low: UInt64 = 0
-  var high: UInt64 = 0
-  code.spell { index, value in
-    if index < 8 { low |= UInt64(value) << UInt64(index * 8) } else {
-      high |= UInt64(value) << UInt64((index - 8) * 8)
-    }
-  }
-  return parseTarwinDiagnosticCode(
-    length: 12,
-    byte: { UInt8(truncatingIfNeeded: $0 < 8 ? low >> ($0 * 8) : high >> (($0 - 8) * 8)) })
-}
-
-/// The stopped machine as the record writer reads it: the entries' capture
-/// area, the kernel log's tail followed by the cause's record, and the
-/// trace rings' tail.
-///
-/// A CPU stopped inside a log write or a trace emission (the panicking CPU's
-/// interrupt can arrive there) has begun to overwrite the oldest record of a
-/// full ring without publishing the new one. That record is neither the old
-/// one nor the new one, so a tail as long as its ring is taken without its
-/// oldest log record, or its oldest trace row.
-struct Snapshots: PanicSnapshots {
-  let ringLogBytes: UInt64
-  let logSkipped: UInt64
-  let trace: KernelTraceTail
-  let traceSkipped: UInt64
-  init() {
-    let logBytes = machine.pointee.log.tailBytes
-    logSkipped =
-      logBytes == machine.pointee.log.capacity * KernelLogWireLayout.recordBytes
-      ? KernelLogWireLayout.recordBytes : 0
-    ringLogBytes = logBytes - logSkipped
-    trace = machine.pointee.trace.tail()
-    let row = machine.pointee.trace.cpuCount * PanicTraceTailLayout.itemBytes
-    traceSkipped = trace.byteCount == machine.pointee.trace.capacity * row ? row : 0
-  }
-
-  var cpuCount: UInt32 { withPanicState { _, area in area.cpuCount } ?? 0 }
-  func registerByteCount(cpu: UInt32) -> UInt32 {
-    withPanicState { _, area in area.recordRegisterByteCount(cpu: cpu) } ?? 0
-  }
-  func registerByte(cpu: UInt32, offset: UInt32) -> UInt8 {
-    withPanicState { _, area in area.recordRegisterByte(cpu: cpu, offset: offset) } ?? 0
-  }
-  func frameCount(cpu: UInt32) -> UInt16 {
-    withPanicState { _, area in UInt16(area.frameCount(cpu: cpu)) } ?? 0
-  }
-  func frame(cpu: UInt32, index: UInt16) -> UInt64 {
-    withPanicState { _, area in area.frame(cpu: cpu, index: UInt32(index)) } ?? 0
-  }
-  var logBytes: UInt64 { ringLogBytes + KernelLogWireLayout.recordBytes }
-  var traceBytes: UInt64 { trace.byteCount - traceSkipped }
-  func logByte(_ offset: UInt64) -> UInt8 {
-    if offset < ringLogBytes { return machine.pointee.log.tailByte(logSkipped + offset) }
-    let within = offset - ringLogBytes
-    return within < KernelLogWireLayout.recordBytes ? causeRecord[Int(within)] : 0
-  }
-  func traceByte(_ offset: UInt64) -> UInt8 { trace.byte(traceSkipped + offset) }
-}
-
 // What the panic entries link against (`TarwinPanicEntry`).
 
 @_cdecl("tarwin_panic_platform_cpu")
@@ -358,35 +291,13 @@ func capture(_ cpu: UInt32, _ frame: UnsafePointer<UInt64>) {
 @_cdecl("tarwin_panic_platform_extend_watchdog")
 func platformExtendWatchdog() { write32(watchdogRefresh, 0) }
 
+// The two steps that touch the log and the record are the record module's
+// (`TarwinPanicRecord`): the report to the kernel log, and the record of
+// the capture area, the log's tail, the cause and the trace rings' tail.
 @_cdecl("tarwin_panic_platform_publish")
 func platformPublish(_ cause: UnsafePointer<UInt8>, _ count: Int) {
   guard let decoded = PanicCauseEncoding.decode(byteCount: count, { cause[$0] }) else { return }
-  // What a reader of the log sees: the code, the program counter and the
-  // address. A log ring that is full, or that this CPU was writing when it
-  // failed, loses it.
-  if let code = diagnostic(decoded.cause.code),
-    let report = TarwinDiagnosticReport(
-      code, subject: decoded.cause.pc, detail: decoded.cause.address)
-  {
-    _ = machine.pointee.log.report(
-      report, cpu: UInt64(platformCPU()), at: { decoded.time })
-  }
-}
-
-/// Composes the log record that ends the panic record's log tail: the whole
-/// encoded cause, as a `.panic` record at the panic's time. It is written
-/// beside the ring, not into it, so a full ring or one this CPU was writing
-/// cannot lose it; and once the other CPUs have stopped, since nothing but
-/// the record needs it.
-func composeCauseRecord(_ cause: UnsafePointer<UInt8>, _ count: Int, time: UInt64) -> Bool {
-  guard var writer = KernelLogProducer(capacity: ringRecords) else { return false }
-  let result = writer.recordBytes(
-    .panic, .fault, filter: KernelLogFilter(defaultLevel: .trace),
-    monotonic: { time }, length: UInt64(count), readByte: { cause[Int($0)] },
-    tail: { 0 }, writeByte: { _, index, value in causeRecord[Int(index)] = value },
-    publish: { _ in })
-  if case .stored = result { return true }
-  return false
+  reportPanicCause(decoded.cause, time: decoded.time, cpu: platformCPU(), to: machine.pointee.log)
 }
 
 @_cdecl("tarwin_panic_platform_request_stop")
@@ -396,17 +307,17 @@ func platformForceStop(_ cpu: UInt32) { sendSGI(nmiInterrupt << 24 | 1 << UInt64
 
 @_cdecl("tarwin_panic_platform_write_record")
 func platformWriteRecord(_ cause: UnsafePointer<UInt8>, _ count: Int) -> UInt8 {
-  guard let decoded = PanicCauseEncoding.decode(byteCount: count, { cause[$0] }),
-    let diagnostic = diagnostic(decoded.cause.code),
-    composeCauseRecord(cause, count, time: decoded.time)
-  else { return 0 }
-  let result = capturePanic(
-    diagnostic, Snapshots(), capacity: recordCapacity,
-    put: { byte(recordRegion + $0).pointee = $1 }, persist: {}, mirrorCommitted: { _ in false })
-  switch result {
-  case .unavailable: return 0
+  guard let decoded = PanicCauseEncoding.decode(byteCount: count, { cause[$0] }) else { return 0 }
+  let outcome = withPanicState { _, area in
+    writePanicRecord(
+      decoded.cause, time: decoded.time, area: area, log: machine.pointee.log,
+      trace: machine.pointee.trace, capacity: recordCapacity,
+      put: { byte(recordRegion + $0).pointee = $1 }, persist: {}, mirrorCommitted: { _ in false })
+  }
+  switch outcome {
   case .ramOnly: return 1
   case .ramAndFirmware: return 2
+  case .unavailable, nil: return 0
   }
 }
 

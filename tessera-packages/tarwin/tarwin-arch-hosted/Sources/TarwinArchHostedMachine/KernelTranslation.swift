@@ -85,7 +85,7 @@ public final class HostedTranslationTable: @unchecked Sendable {
 
   public var mappedPageCount: Int { lock.withLock { pages.count } }
 
-  fileprivate func walk(_ page: UInt64) -> HostedTranslation? { lock.withLock { pages[page] } }
+  func walk(_ page: UInt64) -> HostedTranslation? { lock.withLock { pages[page] } }
 }
 
 /// The translation hardware of a machine's CPUs.
