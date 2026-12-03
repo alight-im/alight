@@ -82,4 +82,24 @@ protected code-signing records (`HostedProtectedData` of
 `nameImage(_:train:)`, call `markExecutable` once its relocated data is
 read-only, `pageIn` for every code page a fault brings in, and `unload`
 when the last mapping is gone. `pageIn` must run on a thread that executes
-for a CPU of the hosted machine. `HostedImageLoader` does not use it yet.
+for a CPU of the hosted machine.
+
+`HostedImageLoader(space:cache:codeSigning:)` does this for the images it
+loads (decision LD-124). Give it the kernel's `HostedProtectedData` and the
+running train in a `HostedCodeSigning`, and call its loads on a thread that
+executes for a CPU of the machine:
+
+- An image is one instance in the records per cache, shared by every task
+  that loads it; `HostedLoadedImage.codeSigning` names it.
+- The executable bytes a task maps are only the ones `pageIn` prepared, from
+  the snapshot that was authorized. A page that no longer hashes into the
+  signed tree marks the instance invalid and the load throws
+  `codeSignatureInvalid` with nothing mapped; an image whose build
+  identifier is not the digest of its bytes is `notSigned`; a full table or
+  a refused store is `codeSigningUnavailable`.
+- The instance stays in the records until every loader that mapped it has
+  been closed (`close()`, or the loader's deinitialization). An instance
+  marked invalid is not handed to another task; loading the image again
+  names a new one.
+
+`HostedImageLoader(space:cache:)` loads without the records.

@@ -1,8 +1,5 @@
-#if os(macOS)
-#if os(macOS)
+#if canImport(Darwin)
 import Darwin
-#else
-import Glibc
 #endif
 import Foundation
 import TarwinLoaderHosted
@@ -15,7 +12,9 @@ private func elf(
   train: UInt8, trapSites: [UInt32]? = nil, importsDependency: Bool = false, hasEntry: Bool = true
 ) -> Data {
   let page = Int(hostedPageSize)
-  var file = Data(count: 3 * page + 16)
+  // The notes follow the last loaded file page (Tessera profile).
+  let notes = 4 * page
+  var file = Data(count: notes + 256)
   func put<T: FixedWidthInteger>(_ x: T, _ at: Int) {
     var word = x.littleEndian
     withUnsafeBytes(of: &word) { file.replaceSubrange(at..<(at + $0.count), with: $0) }
@@ -42,7 +41,7 @@ private func elf(
     put(UInt64(size), p + 40)
     put(UInt64(page), p + 48)
   }
-  var note = 512
+  var note = notes
   for kind in 1...7 {
     let size = kind == 1 ? 32 : 1
     put(UInt32(8), note)
@@ -52,10 +51,10 @@ private func elf(
     if kind == 4 { file[note + 20] = train }
     note += 20 + ((size + 3) & ~3)
   }
-  header(0, 4, 0, 512, 0, note - 512, 0)
-  header(1, 1, 5, page, page, 8, 8)
-  header(2, 1, 6, 2 * page, 2 * page, page + 16, 2 * page)
-  header(3, 0x6474_e552, 4, 2 * page, 2 * page, 1, 1)
+  header(0, 1, 5, page, page, 8, 8)
+  header(1, 1, 6, 2 * page, 2 * page, page + 16, 2 * page)
+  header(2, 0x6474_e552, 4, 2 * page, 2 * page, 1, 1)
+  header(3, 4, 0, notes, 0, note - notes, 0)
   put(UInt32(0x5280_0540), page)
   put(UInt32(0xd65f_03c0), page + 4)
   file[2 * page] = 12
@@ -85,7 +84,7 @@ private func elf(
       put(site, traps + 4 + index * 8)
       if site == UInt32(page + 4) { put(UInt16(7), traps + 8 + index * 8) }
     }
-    header(1, 1, 5, page, page, 16, 16)
+    header(0, 1, 5, page, page, 16, 16)
     put(UInt32(0xd400_0001), page)
     put(UInt32(0xd420_00e0), page + 4)
     put(UInt32(0xd400_0001), page + 8)
@@ -192,11 +191,17 @@ private let window: Range<UInt64> = (1 << 36)..<(1 << 37)
   #expect(one.mapped[1].entry.protection == .read)
   #expect(one.mapped[2].copy)
   let executable = try one.mapped[0].entry.mapLocally(protection: [.read, .execute])
+  #if arch(arm64)
   let function = unsafeBitCast(UInt(executable.address), to: (@convention(c) () -> UInt32).self)
   #expect(withExtendedLifetime(executable) { function() } == 42)
+  #endif
+  #if canImport(Darwin)
   #expect(mach_vm_protect(
     mach_task_self_, executable.address, executable.size, 0, VM_PROT_READ | VM_PROT_WRITE)
     == KERN_PROTECTION_FAILURE)
+  #else
+  withExtendedLifetime(executable) {}
+  #endif
 }
 
 @Test func failedImageMapRollsBackTheInstalledPrefix() throws {
@@ -279,4 +284,3 @@ private let window: Range<UInt64> = (1 << 36)..<(1 << 37)
   #expect(firstCode.protection == [.read, .execute])
   #expect(firstCode.entry === secondCode.entry)
 }
-#endif

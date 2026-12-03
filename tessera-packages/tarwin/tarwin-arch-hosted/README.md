@@ -209,6 +209,23 @@ the code it would run on hardware in its host tests:
   user's tag instructions, `randomTag` the generator. `kernelAccess`
   checks the kernel's own tagged pointers once `setKernelTagChecking` is
   on; `takeTagFault` says what failed.
+- Virtualization (section 23): a `HostedVirtualizationUnit` runs guests.
+  A `HostedGuestSpace` is a virtual machine's stage-two tables (`map`,
+  `unmap`, `protect`) with the hardware's dirty marks (`collectDirty`).
+  Guest code is `HostedGuestInstruction`s in guest memory
+  (`assemble`), and `enter(_:space:identifier:)` runs a `HostedGuestCPU`
+  through stage two until a `HostedGuestExit`: a stage-two fault with
+  the access decoded (which the kernel repairs and retries, or completes
+  as MMIO with `setRegister` and `skipInstruction`), a hypercall, a
+  system-register access, a wait with nothing pending, a pending
+  physical interrupt (which is also how another CPU kicks it out), and
+  the rest of section 23.3's list. The kernel's interrupt controller
+  hands interrupts over in list registers (`setListRegister`), and the
+  guest's counter reads below the machine's by `setCounterOffset`
+  (section 23.4). Each CPU caches stage-two translations by identifier:
+  an unmapped page stays reachable, and a store after a dirty-log clear
+  unseen, until `invalidateLocal` or `invalidateBroadcast`;
+  `staleTranslationCount` says whether any is left.
 - `HostedProcessorFeatures` and `hostedFillEntropy` (section 5): what the
   host can guarantee; host code itself runs without tag checks and without
   a shadow stack, so both are reported as not offered.

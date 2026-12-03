@@ -8,8 +8,8 @@ import PackageDescription
 // scheduler, system-call, block, file-system and power packages already raise;
 // `TarwinObserveNet` puts armed packet and endpoint filter probes behind the
 // network worker's filter sites. `TarwinObserveSites` also turns the
-// diagnostics the device, system-call and panic packages raise into section 35
-// reports on the kernel log.
+// diagnostics the device, system-call, panic, security, memory and hypervisor
+// packages raise into section 35 reports on the kernel log.
 let package = Package(
   name: "TarwinObserve",
   platforms: [.macOS("26.0")],
@@ -28,6 +28,9 @@ let package = Package(
     .package(path: "../../tarwin-power"),
     .package(path: "../../tarwin-device"),
     .package(path: "../../tarwin-panic"),
+    .package(path: "../../tarwin-security"),
+    .package(path: "../../tarwin-mm"),
+    .package(path: "../../tarwin-hv"),
     .package(path: "../../trfs"),
   ],
   targets: [
@@ -51,6 +54,10 @@ let package = Package(
         .product(name: "TarwinPower", package: "tarwin-power"),
         .product(name: "TarwinDevice", package: "tarwin-device"),
         .product(name: "TarwinPanic", package: "tarwin-panic"),
+        .product(name: "TarwinSecurity", package: "tarwin-security"),
+        .product(name: "TarwinMM", package: "tarwin-mm"),
+        .product(name: "TarwinHV", package: "tarwin-hv"),
+        .product(name: "TarwinHVCalls", package: "tarwin-hv"),
         .product(name: "TRFS", package: "trfs"),
         .product(name: "TarwinFsWire", package: "trfs"),
       ]),
@@ -92,6 +99,10 @@ let package = Package(
         .product(name: "TarwinPower", package: "tarwin-power"),
         .product(name: "TarwinDevice", package: "tarwin-device"),
         .product(name: "TarwinPanic", package: "tarwin-panic"),
+        .product(name: "TarwinSecurity", package: "tarwin-security"),
+        .product(name: "TarwinMM", package: "tarwin-mm"),
+        .product(name: "TarwinHV", package: "tarwin-hv"),
+        .product(name: "TarwinHVCalls", package: "tarwin-hv"),
         .product(name: "TRFS", package: "trfs"),
         .product(name: "TarwinFsWire", package: "trfs"),
       ],

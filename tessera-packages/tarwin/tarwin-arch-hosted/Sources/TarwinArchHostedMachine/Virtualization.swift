@@ -1,0 +1,902 @@
+import KCore
+
+// Virtualization hardware (section 23): the stage-two translation of a
+// guest's physical addresses, a guest CPU the hardware runs until
+// something needs the hypervisor, and the list registers through which
+// the kernel's interrupt controller hands the guest its interrupts
+// (section 23.4). The guest is real guest code: instructions in guest
+// memory, fetched and executed through stage two, so what the kernel
+// maps, protects, unmaps and invalidates decides what the guest can do,
+// as it does on hardware.
+
+/// What a stage-two mapping allows the guest.
+public struct HostedGuestAccess: OptionSet, Sendable {
+  public let rawValue: UInt8
+  public init(rawValue: UInt8) { self.rawValue = rawValue }
+  public static let read = HostedGuestAccess(rawValue: 1)
+  public static let write = HostedGuestAccess(rawValue: 2)
+  public static let execute = HostedGuestAccess(rawValue: 4)
+  var isValid: Bool { !isEmpty && rawValue <= 7 }
+}
+
+struct HostedStageTwoEntry {
+  var host: UInt
+  var access: HostedGuestAccess
+  /// Set by the hardware on the first store through the entry.
+  var dirty = false
+}
+
+/// The stage-two tables of one virtual machine, edited by the kernel. No
+/// edit touches any CPU's translation cache.
+public final class HostedGuestSpace: @unchecked Sendable {
+  public let pageBytes: Int
+  /// Guest physical addresses are below this.
+  public let addressLimit: UInt64
+  fileprivate let pageShift: UInt64
+  private let lock = HostMonitor()
+  private var pages: [UInt64: HostedStageTwoEntry] = [:]
+  private var dirtyCount = 0
+
+  fileprivate init(pageBytes: Int, addressLimit: UInt64) {
+    self.pageBytes = pageBytes
+    self.addressLimit = addressLimit
+    pageShift = UInt64(pageBytes.trailingZeroBitCount)
+  }
+
+  private func range(_ address: UInt64, _ pageCount: Int) -> (first: UInt64, count: UInt64)? {
+    guard
+      pageCount > 0, address & UInt64(pageBytes - 1) == 0, address < addressLimit,
+      UInt64(pageCount) <= (addressLimit - address) >> pageShift
+    else { return nil }
+    return (address >> pageShift, UInt64(pageCount))
+  }
+
+  /// Maps whole host pages at a guest physical address. Refused, with
+  /// nothing mapped, over a page that is already mapped.
+  @discardableResult
+  public func map(
+    _ address: UInt64, host: UnsafeMutableRawPointer, pageCount: Int, access: HostedGuestAccess
+  ) -> Bool {
+    let hostBase = UInt(bitPattern: host)
+    guard
+      let range = range(address, pageCount), access.isValid,
+      hostBase & UInt(pageBytes - 1) == 0,
+      UInt(pageCount) <= (UInt.max - hostBase) / UInt(pageBytes)
+    else { return false }
+    return lock.withLock {
+      for offset in 0..<range.count where pages[range.first + offset] != nil { return false }
+      for offset in 0..<range.count {
+        pages[range.first + offset] = HostedStageTwoEntry(
+          host: hostBase + UInt(offset) * UInt(pageBytes), access: access)
+      }
+      return true
+    }
+  }
+
+  /// Unmaps a range, skipping pages that are not mapped; returns how many
+  /// were, nil for a bad range. A page's dirty state goes with it.
+  @discardableResult
+  public func unmap(_ address: UInt64, pageCount: Int) -> Int? {
+    guard let range = range(address, pageCount) else { return nil }
+    return lock.withLock {
+      var removed = 0
+      for offset in 0..<range.count {
+        guard let entry = pages.removeValue(forKey: range.first + offset) else { continue }
+        removed += 1
+        if entry.dirty { dirtyCount -= 1 }
+      }
+      return removed
+    }
+  }
+
+  /// Changes the access of every mapped page in a range; false, changing
+  /// nothing, when a page of it is not mapped.
+  @discardableResult
+  public func protect(_ address: UInt64, pageCount: Int, access: HostedGuestAccess) -> Bool {
+    guard let range = range(address, pageCount), access.isValid else { return false }
+    return lock.withLock {
+      for offset in 0..<range.count where pages[range.first + offset] == nil { return false }
+      for offset in 0..<range.count { pages[range.first + offset]?.access = access }
+      return true
+    }
+  }
+
+  public var mappedPageCount: Int { lock.withLock { pages.count } }
+
+  /// How many mapped pages the hardware has marked dirty.
+  public var dirtyPageCount: Int { lock.withLock { dirtyCount } }
+
+  /// Reads the hardware's dirty marks of a range into a bitmap, bit `n` of
+  /// the range in bit `n % 64` of word `n / 64`, and with `clear` takes
+  /// them back. A CPU that cached a page's translation after storing
+  /// through it does not mark the page again until that translation is
+  /// invalidated: clearing without invalidating loses later stores, as on
+  /// hardware. Returns the number of dirty pages, nil for a bad range or
+  /// a bitmap too small for it.
+  public func collectDirty(
+    _ address: UInt64, pageCount: Int, clear: Bool, into bitmap: UnsafeMutableBufferPointer<UInt64>
+  ) -> Int? {
+    guard let range = range(address, pageCount), bitmap.count >= (pageCount + 63) / 64 else {
+      return nil
+    }
+    for word in 0..<(pageCount + 63) / 64 { bitmap[word] = 0 }
+    return lock.withLock {
+      var found = 0
+      // Nothing dirty anywhere: nothing to read in the range either.
+      guard dirtyCount > 0 else { return 0 }
+      for offset in 0..<range.count {
+        guard pages[range.first + offset]?.dirty == true else { continue }
+        bitmap[Int(offset / 64)] |= UInt64(1) << (offset % 64)
+        found += 1
+        if clear {
+          pages[range.first + offset]?.dirty = false
+          dirtyCount -= 1
+        }
+      }
+      return found
+    }
+  }
+
+  fileprivate func walk(_ page: UInt64) -> HostedStageTwoEntry? { lock.withLock { pages[page] } }
+
+  /// The hardware's dirty update during a store's walk: the entry as it
+  /// is now, marked dirty when it still allows the store.
+  fileprivate func walkForStore(_ page: UInt64) -> HostedStageTwoEntry? {
+    lock.withLock {
+      guard var entry = pages[page] else { return nil }
+      if entry.access.contains(.write), !entry.dirty {
+        entry.dirty = true
+        pages[page] = entry
+        dirtyCount += 1
+      }
+      return entry
+    }
+  }
+}
+
+/// One instruction of the hosted guest instruction set. Registers are
+/// `0 ..< HostedGuestCPU.registerCount`.
+public enum HostedGuestInstruction: Equatable, Sendable {
+  case move(register: Int, value: UInt64)
+  case add(register: Int, value: UInt64)
+  /// Loads `width` bytes (1, 2, 4 or 8) at `registers[base] + offset`.
+  case load(register: Int, base: Int, offset: UInt64, width: Int)
+  case store(register: Int, base: Int, offset: UInt64, width: Int)
+  case branch(to: UInt64)
+  case branchIfNotZero(register: Int, to: UInt64)
+  case hypercall(UInt16)
+  case readSystemRegister(id: UInt32, register: Int)
+  case writeSystemRegister(id: UInt32, register: Int)
+  case waitForInterrupt
+  /// The guest's virtual counter: the machine's less the offset the
+  /// kernel gave the guest CPU.
+  case readCounter(register: Int)
+  case maskInterrupts
+  case unmaskInterrupts
+  /// Where the guest takes its interrupts.
+  case setInterruptVector(UInt64)
+  /// Acknowledges the first pending list register and reads its interrupt
+  /// into the register; `HostedGuestCPU.spuriousInterrupt` when none is.
+  case acknowledgeInterrupt(register: Int)
+  /// Ends the acknowledged interrupt whose number is in the register.
+  case endInterrupt(register: Int)
+  case returnFromInterrupt
+  case breakpoint
+  case shutdown
+  case reset
+
+  /// Bytes an encoded instruction takes in guest memory.
+  public static let byteCount = 16
+
+  var encoded: (UInt64, UInt64) {
+    func word(_ opcode: UInt64, _ a: Int = 0, _ b: Int = 0, _ c: UInt64 = 0) -> UInt64 {
+      opcode | UInt64(UInt8(truncatingIfNeeded: a)) << 8 | UInt64(UInt8(truncatingIfNeeded: b)) << 16
+        | c << 24
+    }
+    switch self {
+    case .move(let register, let value): return (word(1, register), value)
+    case .add(let register, let value): return (word(2, register), value)
+    case .load(let register, let base, let offset, let width):
+      return (word(3, register, base, UInt64(UInt8(truncatingIfNeeded: width))), offset)
+    case .store(let register, let base, let offset, let width):
+      return (word(4, register, base, UInt64(UInt8(truncatingIfNeeded: width))), offset)
+    case .branch(let to): return (word(5), to)
+    case .branchIfNotZero(let register, let to): return (word(6, register), to)
+    case .hypercall(let immediate): return (word(7), UInt64(immediate))
+    case .readSystemRegister(let id, let register): return (word(8, register), UInt64(id))
+    case .writeSystemRegister(let id, let register): return (word(9, register), UInt64(id))
+    case .waitForInterrupt: return (word(10), 0)
+    case .readCounter(let register): return (word(11, register), 0)
+    case .maskInterrupts: return (word(12), 0)
+    case .unmaskInterrupts: return (word(13), 0)
+    case .setInterruptVector(let address): return (word(14), address)
+    case .acknowledgeInterrupt(let register): return (word(15, register), 0)
+    case .endInterrupt(let register): return (word(16, register), 0)
+    case .returnFromInterrupt: return (word(17), 0)
+    case .breakpoint: return (word(18), 0)
+    case .shutdown: return (word(19), 0)
+    case .reset: return (word(20), 0)
+    }
+  }
+
+  /// Nil for an encoding that is no instruction.
+  init?(_ first: UInt64, _ second: UInt64) {
+    let a = Int((first >> 8) & 0xFF)
+    let b = Int((first >> 16) & 0xFF)
+    let c = Int((first >> 24) & 0xFF)
+    guard first >> 32 == 0, a < HostedGuestCPU.registerCount, b < HostedGuestCPU.registerCount
+    else { return nil }
+    let opcode = first & 0xFF
+    if opcode != 3, opcode != 4, c != 0 { return nil }
+    switch opcode {
+    case 1: self = .move(register: a, value: second)
+    case 2: self = .add(register: a, value: second)
+    case 3, 4:
+      guard c == 1 || c == 2 || c == 4 || c == 8 else { return nil }
+      self =
+        opcode == 3
+        ? .load(register: a, base: b, offset: second, width: c)
+        : .store(register: a, base: b, offset: second, width: c)
+    case 5: self = .branch(to: second)
+    case 6: self = .branchIfNotZero(register: a, to: second)
+    case 7:
+      guard second <= UInt64(UInt16.max) else { return nil }
+      self = .hypercall(UInt16(second))
+    case 8, 9:
+      guard second <= UInt64(UInt32.max) else { return nil }
+      self =
+        opcode == 8
+        ? .readSystemRegister(id: UInt32(second), register: a)
+        : .writeSystemRegister(id: UInt32(second), register: a)
+    case 10: self = .waitForInterrupt
+    case 11: self = .readCounter(register: a)
+    case 12: self = .maskInterrupts
+    case 13: self = .unmaskInterrupts
+    case 14: self = .setInterruptVector(second)
+    case 15: self = .acknowledgeInterrupt(register: a)
+    case 16: self = .endInterrupt(register: a)
+    case 17: self = .returnFromInterrupt
+    case 18: self = .breakpoint
+    case 19: self = .shutdown
+    case 20: self = .reset
+    default: return nil
+    }
+  }
+
+  /// Writes a program into host memory that a guest space will map, as a
+  /// loader does with a guest image. The memory must hold
+  /// `instructions.count * byteCount` bytes.
+  public static func assemble(
+    _ instructions: [HostedGuestInstruction], into memory: UnsafeMutableRawPointer
+  ) {
+    for (index, instruction) in instructions.enumerated() {
+      let (first, second) = instruction.encoded
+      memory.storeBytes(of: first.littleEndian, toByteOffset: index * byteCount, as: UInt64.self)
+      memory.storeBytes(
+        of: second.littleEndian, toByteOffset: index * byteCount + 8, as: UInt64.self)
+    }
+  }
+}
+
+/// A stage-two fault: the guest touched a guest physical address its
+/// space does not map, or not for that access. The kernel either repairs
+/// the mapping and enters again, or reports the access to the VMM as MMIO
+/// and completes the instruction itself.
+public struct HostedStageTwoFault: Equatable, Sendable {
+  public let address: UInt64
+  /// `.read`, `.write` or `.execute` (an instruction fetch).
+  public let access: HostedGuestAccess
+  /// True when the page is mapped without the access; false when nothing
+  /// is mapped there or the address is beyond the guest's.
+  public let isPermission: Bool
+  /// For a load or store: its width in bytes, the register it transfers
+  /// and, for a store, the value. Zero for a fetch.
+  public let width: Int
+  public let register: Int
+  public let value: UInt64
+}
+
+public enum HostedGuestException: Equatable, Sendable {
+  /// The bytes at the program counter are no instruction.
+  case undefinedInstruction
+  case misalignedProgramCounter
+}
+
+/// Why the hardware left the guest (section 23.3). The program counter is
+/// left at the instruction for everything but a hypercall, which is left
+/// behind: the kernel completes or skips a trapped instruction with
+/// `skipInstruction`, or enters again to retry it.
+public enum HostedGuestExit: Equatable, Sendable {
+  case stageTwoFault(HostedStageTwoFault)
+  case hypercall(UInt16)
+  case systemRegister(id: UInt32, isWrite: Bool, register: Int)
+  /// The guest waits and no list register holds a pending interrupt.
+  /// Entered again, the instruction completes once one does.
+  case waitForInterrupt
+  /// A physical interrupt is pending for the CPU, whatever its interrupt
+  /// mask: the kernel takes it at its next delivery point. A kick is
+  /// this: the inter-processor interrupt another CPU sent.
+  case hostInterrupt
+  /// The guest ended its last list-register interrupt and the guest CPU
+  /// asks for that to be reported, so the kernel can load more.
+  case maintenance
+  case exception(HostedGuestException)
+  case breakpoint
+  case shutdown
+  case reset
+  /// The instruction budget given to `enter` ran out.
+  case budget
+}
+
+/// One list register: a virtual interrupt the kernel's controller has
+/// handed to the guest.
+public enum HostedListRegister: Equatable, Sendable {
+  case empty
+  case pending(UInt32)
+  /// Acknowledged by the guest and not yet ended.
+  case active(UInt32)
+}
+
+/// One guest CPU's state. While it is in the guest it belongs to the
+/// hardware: every accessor then answers nil or false, and the kernel
+/// kicks the CPU out of the guest first.
+public final class HostedGuestCPU: @unchecked Sendable {
+  public static let registerCount = 31
+  public static let listRegisterCount = 4
+  /// What `acknowledgeInterrupt` reads when nothing is pending.
+  public static let spuriousInterrupt: UInt64 = 1023
+
+  private let lock = HostMonitor()
+  private var running = false
+  fileprivate var registers = [UInt64](repeating: 0, count: HostedGuestCPU.registerCount)
+  fileprivate var pc: UInt64 = 0
+  fileprivate var masked = true
+  fileprivate var vector: UInt64 = 0
+  fileprivate var link: UInt64 = 0
+  fileprivate var linkMasked = true
+  fileprivate var lists = [HostedListRegister](
+    repeating: .empty, count: HostedGuestCPU.listRegisterCount)
+  fileprivate var offset: UInt64 = 0
+  fileprivate var maintenance = false
+  fileprivate var executed: UInt64 = 0
+
+  public init() {}
+
+  fileprivate func begin() -> Bool {
+    lock.withLock {
+      guard !running else { return false }
+      running = true
+      return true
+    }
+  }
+
+  fileprivate func end() { lock.withLock { running = false } }
+
+  private func idle<R>(_ body: () -> R?) -> R? { lock.withLock { running ? nil : body() } }
+
+  /// True while a CPU is in the guest with this state.
+  public var isInGuest: Bool { lock.withLock { running } }
+
+  public func register(_ index: Int) -> UInt64? {
+    idle { index >= 0 && index < Self.registerCount ? registers[index] : nil }
+  }
+
+  @discardableResult
+  public func setRegister(_ index: Int, _ value: UInt64) -> Bool {
+    idle { () -> Bool? in
+      guard index >= 0, index < Self.registerCount else { return false }
+      registers[index] = value
+      return true
+    } ?? false
+  }
+
+  public var programCounter: UInt64? { idle { pc } }
+
+  @discardableResult
+  public func setProgramCounter(_ value: UInt64) -> Bool {
+    idle { () -> Bool? in
+      pc = value
+      return true
+    } ?? false
+  }
+
+  /// Moves past the instruction a trap left the program counter at.
+  @discardableResult
+  public func skipInstruction() -> Bool {
+    idle { () -> Bool? in
+      pc &+= UInt64(HostedGuestInstruction.byteCount)
+      return true
+    } ?? false
+  }
+
+  /// Whether the guest has its interrupts masked. A guest CPU starts masked.
+  public var interruptsMasked: Bool? { idle { masked } }
+
+  /// What the guest's counter reads below the machine's (section 23.4).
+  @discardableResult
+  public func setCounterOffset(_ value: UInt64) -> Bool {
+    idle { () -> Bool? in
+      offset = value
+      return true
+    } ?? false
+  }
+
+  /// Whether ending the last list-register interrupt leaves the guest.
+  @discardableResult
+  public func setMaintenanceExit(_ enabled: Bool) -> Bool {
+    idle { () -> Bool? in
+      maintenance = enabled
+      return true
+    } ?? false
+  }
+
+  public func listRegister(_ index: Int) -> HostedListRegister? {
+    idle { index >= 0 && index < Self.listRegisterCount ? lists[index] : nil }
+  }
+
+  /// Loads a list register. False for a bad index or while in the guest.
+  @discardableResult
+  public func setListRegister(_ index: Int, _ value: HostedListRegister) -> Bool {
+    idle { () -> Bool? in
+      guard index >= 0, index < Self.listRegisterCount else { return false }
+      lists[index] = value
+      return true
+    } ?? false
+  }
+
+  /// Instructions the guest has completed.
+  public var instructionCount: UInt64? { idle { executed } }
+
+  fileprivate var hasPending: Bool {
+    for list in lists { if case .pending = list { return true } }
+    return false
+  }
+
+  fileprivate var listsEmpty: Bool { !lists.contains { $0 != .empty } }
+}
+
+extension HostedMachine {
+  /// Whether a physical interrupt is pending for the CPU, masked or not.
+  func physicalInterruptPending(on cpu: HostedCPU) -> Bool {
+    if cpu.attention.loadSeqCst() != 0 { return true }
+    if cpu.deadline != .max, counter() >= cpu.deadline { return true }
+    let alarm = cpu.wakeAlarm.loadAcquire()
+    return alarm != .max && counter() >= alarm
+  }
+}
+
+/// The virtualization hardware of a machine's CPUs.
+///
+/// A CPU in a guest translates through the space and identifier it was
+/// entered with. What it has cached is found by identifier and page
+/// alone, and stays until an invalidation names it, so a missing
+/// invalidation after an unmap, a protect or a dirty-log clear, or an
+/// identifier reused without one, shows as it would on hardware.
+public final class HostedVirtualizationUnit: @unchecked Sendable {
+  public let machine: HostedMachine
+  public let pageBytes: Int
+  /// Guest physical addresses have this many bits.
+  public let guestAddressBits: Int
+  /// Identifiers are `0 ..< identifierCount`.
+  public let identifierCount: Int
+  /// Whether the unit has broadcast stage-two invalidation.
+  public let hasBroadcast: Bool
+  private let pageShift: UInt64
+
+  private struct Entry {
+    var valid = false
+    var identifier: UInt16 = 0
+    var page: UInt64 = 0
+    var translation = HostedStageTwoEntry(host: 0, access: [])
+    var space: HostedGuestSpace?
+  }
+
+  private final class Processor {
+    let lock = HostMonitor()
+    var entries: [Entry]
+    var hits: UInt64 = 0
+    var misses: UInt64 = 0
+    init(entryCount: Int) { entries = [Entry](repeating: Entry(), count: entryCount) }
+
+    func slot(_ identifier: UInt16, _ page: UInt64) -> Int {
+      // Guest images and devices sit at aligned addresses: the low page
+      // bits alone would put them all in one slot.
+      let mixed = (page ^ (UInt64(identifier) << 40)) &* 0x9E37_79B9_7F4A_7C15
+      return Int(truncatingIfNeeded: (mixed >> 40) & UInt64(entries.count - 1))
+    }
+
+    func flushAll() {
+      for index in entries.indices { entries[index] = Entry() }
+    }
+
+    func flush(identifier: UInt16) {
+      for index in entries.indices where entries[index].valid && entries[index].identifier == identifier {
+        entries[index] = Entry()
+      }
+    }
+
+    /// Costs the smaller of the range and the cache.
+    func flush(identifier: UInt16, firstPage: UInt64, pageCount: UInt64) {
+      if pageCount >= UInt64(entries.count) {
+        for index in entries.indices
+        where entries[index].valid && entries[index].identifier == identifier
+          && entries[index].page &- firstPage < pageCount
+        {
+          entries[index] = Entry()
+        }
+      } else {
+        for offset in 0..<pageCount {
+          let index = slot(identifier, firstPage + offset)
+          if entries[index].valid, entries[index].identifier == identifier,
+            entries[index].page == firstPage + offset
+          {
+            entries[index] = Entry()
+          }
+        }
+      }
+    }
+  }
+  private let processors: [Processor]
+
+  /// `cacheEntries` is the size of each CPU's stage-two translation
+  /// cache, a power of two. Nil for a geometry the unit cannot have.
+  public init?(
+    machine: HostedMachine, guestAddressBits: Int = 40, identifierBits: Int = 16,
+    cacheEntries: Int = 256, broadcast: Bool = true
+  ) {
+    let page = hostPageBytes()
+    guard
+      identifierBits >= 1, identifierBits <= 16, cacheEntries > 0, cacheEntries <= 1 << 16,
+      cacheEntries & (cacheEntries - 1) == 0,
+      guestAddressBits > page.trailingZeroBitCount, guestAddressBits <= 52
+    else { return nil }
+    self.machine = machine
+    pageBytes = page
+    pageShift = UInt64(page.trailingZeroBitCount)
+    self.guestAddressBits = guestAddressBits
+    identifierCount = 1 << identifierBits
+    hasBroadcast = broadcast
+    processors = (0..<machine.cpuCount).map { _ in Processor(entryCount: cacheEntries) }
+  }
+
+  /// A new, empty set of stage-two tables.
+  public func makeSpace() -> HostedGuestSpace {
+    HostedGuestSpace(pageBytes: pageBytes, addressLimit: UInt64(1) << UInt64(guestAddressBits))
+  }
+
+  private func current() -> Processor? {
+    guard let cpu = machine.currentCPU else { return nil }
+    return processors[cpu]
+  }
+
+  // MARK: Invalidation
+
+  private func pages(_ address: UInt64, _ pageCount: Int) -> (first: UInt64, count: UInt64)? {
+    let limit = UInt64(1) << UInt64(guestAddressBits)
+    guard
+      pageCount > 0, address & UInt64(pageBytes - 1) == 0, address < limit,
+      UInt64(pageCount) <= (limit - address) >> pageShift
+    else { return nil }
+    return (address >> pageShift, UInt64(pageCount))
+  }
+
+  /// Drops the calling CPU's cached translations of a guest range under
+  /// an identifier.
+  @discardableResult
+  public func invalidateLocal(identifier: UInt16, address: UInt64, pageCount: Int) -> Bool {
+    guard let processor = current(), let range = pages(address, pageCount) else { return false }
+    processor.lock.withLock {
+      processor.flush(identifier: identifier, firstPage: range.first, pageCount: range.count)
+    }
+    return true
+  }
+
+  /// Drops everything the calling CPU has cached under an identifier.
+  @discardableResult
+  public func invalidateLocal(identifier: UInt16) -> Bool {
+    guard let processor = current() else { return false }
+    processor.lock.withLock { processor.flush(identifier: identifier) }
+    return true
+  }
+
+  /// Drops every CPU's cached translations of a guest range under an
+  /// identifier. Instructions in flight on other CPUs have ended when
+  /// this returns. False, having done nothing, on a unit without
+  /// broadcast invalidation: the kernel then reaches the other CPUs
+  /// itself.
+  @discardableResult
+  public func invalidateBroadcast(identifier: UInt16, address: UInt64, pageCount: Int) -> Bool {
+    guard hasBroadcast, let range = pages(address, pageCount) else { return false }
+    for processor in processors {
+      processor.lock.withLock {
+        processor.flush(identifier: identifier, firstPage: range.first, pageCount: range.count)
+      }
+    }
+    return true
+  }
+
+  /// Drops everything any CPU has cached under an identifier; false on a
+  /// unit without broadcast invalidation.
+  @discardableResult
+  public func invalidateBroadcast(identifier: UInt16) -> Bool {
+    guard hasBroadcast else { return false }
+    for processor in processors {
+      processor.lock.withLock { processor.flush(identifier: identifier) }
+    }
+    return true
+  }
+
+  // MARK: Translation
+
+  private enum Translated {
+    case host(UInt)
+    case fault(isPermission: Bool)
+  }
+
+  /// Under the processor's lock. A cached translation without the access
+  /// asked for, or not yet marked dirty for a store, is walked again.
+  private func translate(
+    _ processor: Processor, _ space: HostedGuestSpace, _ identifier: UInt16, page: UInt64,
+    need: HostedGuestAccess
+  ) -> Translated {
+    let slot = processor.slot(identifier, page)
+    let entry = processor.entries[slot]
+    if entry.valid, entry.identifier == identifier, entry.page == page,
+      entry.translation.access.contains(need), need != .write || entry.translation.dirty
+    {
+      processor.hits &+= 1
+      return .host(entry.translation.host)
+    }
+    processor.misses &+= 1
+    guard page < space.addressLimit >> pageShift,
+      let walked = need == .write ? space.walkForStore(page) : space.walk(page)
+    else { return .fault(isPermission: false) }
+    guard walked.access.contains(need) else { return .fault(isPermission: true) }
+    processor.entries[slot] = Entry(
+      valid: true, identifier: identifier, page: page, translation: walked, space: space)
+    return .host(walked.host)
+  }
+
+  private struct AccessFault: Error {
+    let address: UInt64
+    let isPermission: Bool
+  }
+
+  /// Translates every page of an access before any byte moves, so a
+  /// faulting store writes nothing. At most two pages: accesses are at
+  /// most 16 bytes.
+  private func resolve(
+    _ processor: Processor, _ space: HostedGuestSpace, _ identifier: UInt16, _ address: UInt64,
+    _ count: Int, _ need: HostedGuestAccess
+  ) -> Result<(UInt, UInt?), AccessFault> {
+    let limit = space.addressLimit
+    guard address < limit else { return .failure(AccessFault(address: address, isPermission: false)) }
+    let firstPage = address >> pageShift
+    let first: UInt
+    switch translate(processor, space, identifier, page: firstPage, need: need) {
+    case .host(let host): first = host
+    case .fault(let isPermission):
+      return .failure(AccessFault(address: address, isPermission: isPermission))
+    }
+    let last = address &+ UInt64(count - 1)
+    guard last >> pageShift != firstPage else { return .success((first, nil)) }
+    let boundary = (firstPage + 1) << pageShift
+    guard last >= address, boundary < limit else {
+      return .failure(AccessFault(address: boundary, isPermission: false))
+    }
+    switch translate(processor, space, identifier, page: firstPage + 1, need: need) {
+    case .host(let host): return .success((first, host))
+    case .fault(let isPermission):
+      return .failure(AccessFault(address: boundary, isPermission: isPermission))
+    }
+  }
+
+  /// Moves `count` bytes between a guest address and `buffer`.
+  private func transfer(
+    _ pages: (UInt, UInt?), _ address: UInt64, _ count: Int, _ buffer: UnsafeMutableRawPointer,
+    toGuest: Bool
+  ) {
+    let within = Int(address & UInt64(pageBytes - 1))
+    let head = min(count, pageBytes - within)
+    let first = UnsafeMutableRawPointer(bitPattern: pages.0 + UInt(within))!
+    if toGuest {
+      first.copyMemory(from: buffer, byteCount: head)
+    } else {
+      buffer.copyMemory(from: first, byteCount: head)
+    }
+    guard head < count, let next = pages.1 else { return }
+    let second = UnsafeMutableRawPointer(bitPattern: next)!
+    if toGuest {
+      second.copyMemory(from: buffer + head, byteCount: count - head)
+    } else {
+      (buffer + head).copyMemory(from: second, byteCount: count - head)
+    }
+  }
+
+  // MARK: The guest
+
+  /// Enters the guest on the calling CPU and runs it until something
+  /// needs the hypervisor (section 23.3's `run`).
+  ///
+  /// The world switch is the kernel's with interrupts masked: nil, having
+  /// run nothing, when the caller executes for no CPU of the machine, has
+  /// ordinary interrupts unmasked, the identifier is not one the unit
+  /// has, or the guest CPU is in the guest on another CPU. A physical
+  /// interrupt pending for the CPU ends the guest before its next
+  /// instruction, so one pending at entry runs nothing.
+  /// `instructionBudget` bounds the instructions run, as a preemption
+  /// timer does.
+  public func enter(
+    _ guest: HostedGuestCPU, space: HostedGuestSpace, identifier: UInt16,
+    instructionBudget: UInt64 = .max
+  ) -> HostedGuestExit? {
+    guard let cpu = machine.current(), cpu.mask != 0, Int(identifier) < identifierCount,
+      guest.begin()
+    else { return nil }
+    defer { guest.end() }
+    let processor = processors[cpu.index]
+    var remaining = instructionBudget
+    while true {
+      if machine.physicalInterruptPending(on: cpu) { return .hostInterrupt }
+      if remaining == 0 { return .budget }
+      if !guest.masked, guest.hasPending {
+        guest.link = guest.pc
+        guest.linkMasked = false
+        guest.masked = true
+        guest.pc = guest.vector
+      }
+      processor.lock.lock()
+      let exit = step(guest, processor, space, identifier)
+      processor.lock.unlock()
+      if let exit { return exit }
+      guest.executed &+= 1
+      remaining &-= 1
+    }
+  }
+
+  /// One instruction; nil when it completed. Under the processor's lock.
+  private func step(
+    _ guest: HostedGuestCPU, _ processor: Processor, _ space: HostedGuestSpace,
+    _ identifier: UInt16
+  ) -> HostedGuestExit? {
+    let pc = guest.pc
+    let size = HostedGuestInstruction.byteCount
+    guard pc & UInt64(size - 1) == 0 else { return .exception(.misalignedProgramCounter) }
+    var words: (UInt64, UInt64) = (0, 0)
+    switch resolve(processor, space, identifier, pc, size, .execute) {
+    case .failure(let fault):
+      return .stageTwoFault(
+        HostedStageTwoFault(
+          address: fault.address, access: .execute, isPermission: fault.isPermission, width: 0,
+          register: 0, value: 0))
+    case .success(let pages):
+      withUnsafeMutableBytes(of: &words) {
+        transfer(pages, pc, size, $0.baseAddress!, toGuest: false)
+      }
+    }
+    guard
+      let instruction = HostedGuestInstruction(
+        UInt64(littleEndian: words.0), UInt64(littleEndian: words.1))
+    else { return .exception(.undefinedInstruction) }
+    var next = pc &+ UInt64(size)
+    switch instruction {
+    case .move(let register, let value): guest.registers[register] = value
+    case .add(let register, let value): guest.registers[register] &+= value
+    case .load(let register, let base, let offset, let width):
+      let address = guest.registers[base] &+ offset
+      switch resolve(processor, space, identifier, address, width, .read) {
+      case .failure(let fault):
+        return .stageTwoFault(
+          HostedStageTwoFault(
+            address: fault.address, access: .read, isPermission: fault.isPermission, width: width,
+            register: register, value: 0))
+      case .success(let pages):
+        var value = UInt64(0)
+        withUnsafeMutableBytes(of: &value) {
+          transfer(pages, address, width, $0.baseAddress!, toGuest: false)
+        }
+        guest.registers[register] = UInt64(littleEndian: value)
+      }
+    case .store(let register, let base, let offset, let width):
+      let address = guest.registers[base] &+ offset
+      let stored = width == 8 ? guest.registers[register] : guest.registers[register] & (UInt64(1) << UInt64(width * 8) - 1)
+      switch resolve(processor, space, identifier, address, width, .write) {
+      case .failure(let fault):
+        return .stageTwoFault(
+          HostedStageTwoFault(
+            address: fault.address, access: .write, isPermission: fault.isPermission, width: width,
+            register: register, value: stored))
+      case .success(let pages):
+        var value = stored.littleEndian
+        withUnsafeMutableBytes(of: &value) {
+          transfer(pages, address, width, $0.baseAddress!, toGuest: true)
+        }
+      }
+    case .branch(let to): next = to
+    case .branchIfNotZero(let register, let to): if guest.registers[register] != 0 { next = to }
+    case .hypercall(let immediate):
+      guest.pc = next
+      guest.executed &+= 1
+      return .hypercall(immediate)
+    case .readSystemRegister(let id, let register):
+      return .systemRegister(id: id, isWrite: false, register: register)
+    case .writeSystemRegister(let id, let register):
+      return .systemRegister(id: id, isWrite: true, register: register)
+    case .waitForInterrupt: if !guest.hasPending { return .waitForInterrupt }
+    case .readCounter(let register): guest.registers[register] = machine.counter() &- guest.offset
+    case .maskInterrupts: guest.masked = true
+    case .unmaskInterrupts: guest.masked = false
+    case .setInterruptVector(let address): guest.vector = address
+    case .acknowledgeInterrupt(let register):
+      var read = HostedGuestCPU.spuriousInterrupt
+      for index in guest.lists.indices {
+        if case .pending(let interrupt) = guest.lists[index] {
+          guest.lists[index] = .active(interrupt)
+          read = UInt64(interrupt)
+          break
+        }
+      }
+      guest.registers[register] = read
+    case .endInterrupt(let register):
+      for index in guest.lists.indices {
+        if case .active(let interrupt) = guest.lists[index],
+          UInt64(interrupt) == guest.registers[register]
+        {
+          guest.lists[index] = .empty
+          if guest.maintenance, guest.listsEmpty {
+            guest.pc = next
+            guest.executed &+= 1
+            return .maintenance
+          }
+          break
+        }
+      }
+    case .returnFromInterrupt:
+      next = guest.link
+      guest.masked = guest.linkMasked
+    case .breakpoint: return .breakpoint
+    case .shutdown: return .shutdown
+    case .reset: return .reset
+    }
+    guest.pc = next
+    return nil
+  }
+
+  // MARK: Inspection
+
+  /// Stage-two translation-cache hits and misses of the calling CPU.
+  public var translationCacheCounts: (hits: UInt64, misses: UInt64) {
+    guard let processor = current() else { return (0, 0) }
+    return processor.lock.withLock { (processor.hits, processor.misses) }
+  }
+
+  /// How many stage-two translations a CPU has cached that the space
+  /// they were read from no longer holds as cached: unmapped, moved,
+  /// with other access, or with its dirty mark taken back. While any CPU
+  /// has one, the guest can still reach the page, or store to it unseen
+  /// by the dirty log. This reads the whole cache: it is for a test to
+  /// assert on, not something a kernel calls.
+  public func staleTranslationCount(cpu: Int) -> Int? {
+    guard cpu >= 0, cpu < processors.count else { return nil }
+    let processor = processors[cpu]
+    return processor.lock.withLock {
+      var count = 0
+      for entry in processor.entries where entry.valid {
+        let now = entry.space?.walk(entry.page)
+        if now?.host != entry.translation.host || now?.access != entry.translation.access
+          || (entry.translation.dirty && now?.dirty != true)
+        {
+          count += 1
+        }
+      }
+      return count
+    }
+  }
+
+  /// The sum of `staleTranslationCount(cpu:)` over every CPU.
+  public var staleTranslationCount: Int {
+    var count = 0
+    for cpu in processors.indices { count += staleTranslationCount(cpu: cpu) ?? 0 }
+    return count
+  }
+}

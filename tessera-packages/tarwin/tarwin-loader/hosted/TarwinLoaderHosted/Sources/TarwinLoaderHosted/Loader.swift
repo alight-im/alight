@@ -3,7 +3,10 @@ import CryptoKit
 #endif
 import Foundation
 import TarwinLoader
+import TarwinLoaderProtected
 import TarwinMMHosted
+import TarwinSecurity
+import TarwinSecurityHosted
 import TarwinTaskProtocol
 
 public final class HostedImageCache {
@@ -22,8 +25,30 @@ public final class HostedImageCache {
 
   private let lock = NSLock()
   private var entries: [Key: CachedEntry] = [:]
+  private var instances = HostedCodeInstances()
 
   public init() {}
+
+  /// Image instances named in protected code-signing records, and those
+  /// whose record is still to be cleared.
+  public var codeInstanceCount: Int { lock.withLock { instances.count } }
+  public var retiredCodeInstanceCount: Int { lock.withLock { instances.retiredCount } }
+
+  fileprivate func acquire(
+    _ image: HostedVerifiedImage, _ signing: HostedCodeSigning
+  ) throws -> HostedCodeInstance {
+    let key = HostedCodeInstanceKey(
+      image: image.identity, train: signing.train, records: ObjectIdentifier(signing.records))
+    if let instance = lock.withLock({ instances.cached(key) }) { return instance }
+    let fresh = try HostedCodeInstances.pageIn(image, signing, key) { abandoned in
+      lock.withLock { instances.retire(abandoned) }
+    }
+    return lock.withLock { instances.adopt(fresh) }
+  }
+
+  fileprivate func release(_ held: [HostedCodeInstance]) {
+    lock.withLock { for instance in held { instances.release(instance) } }
+  }
 
   fileprivate func entry(
     image: HostedVerifiedImage, segment: HostedSegment, share: Bool
@@ -59,6 +84,11 @@ public struct HostedLoadedImage {
   public let range: Range<UInt64>
   public let entry: UInt64?
   public let siteMap: [UInt64: UInt64]
+  /// The image instance this load maps, in the kernel's protected
+  /// code-signing records; nil from a loader made without them. A process
+  /// mapping an instance whose record becomes `invalid` is terminated with
+  /// `CodeSignatureInvalid`.
+  public let codeSigning: CodeSigningReference?
 }
 
 public final class HostedImageLoader {
@@ -80,13 +110,41 @@ public final class HostedImageLoader {
 
   private let space: HostedAddressSpace
   private let cache: HostedImageCache
+  private let signing: HostedCodeSigning?
   private let lock = NSLock()
   private var reservations: [Range<UInt64>] = []
+  private var held: [HostedCodeInstance] = []
 
   public init(space: HostedAddressSpace, cache: HostedImageCache) {
     self.space = space
     self.cache = cache
+    self.signing = nil
   }
+
+  /// A loader whose executable bytes come only out of frames the kernel's
+  /// protected code-signing records let in (sections 7.2 and 25.3). Loads
+  /// and `close` must run on a thread that executes for a CPU of the
+  /// records' machine.
+  public init(space: HostedAddressSpace, cache: HostedImageCache, codeSigning: HostedCodeSigning) {
+    self.space = space
+    self.cache = cache
+    self.signing = codeSigning
+  }
+
+  /// The task's last mapping is gone: gives up the image instances this
+  /// loader held. An instance no other loader holds is unloaded from the
+  /// protected records. Called from a thread that executes for no CPU, the
+  /// record is cleared by the cache's next load or close on a CPU.
+  public func close() {
+    let released = lock.withLock {
+      let released = held
+      held = []
+      return released
+    }
+    cache.release(released)
+  }
+
+  deinit { cache.release(held) }
 
   public func load(
     _ image: HostedVerifiedImage, resolve: BindingResolver, rewrite: TrapRewriter
@@ -116,11 +174,16 @@ public final class HostedImageLoader {
       var sidecars: [Range<UInt64>] = []
       var commands: [HostedMapCommand] = []
       var loaded: [HostedLoadedImage] = []
+      var acquired: [HostedCodeInstance] = []
+      var mapped = false
+      defer {
+        if mapped { held += acquired } else { cache.release(acquired) }
+      }
       for index in images.indices {
         let (image, mappings) = try stage(
           images[index], range: ranges[index],
           occupied: occupied + ranges.enumerated().compactMap { $0.offset == index ? nil : $0.element },
-          sidecars: &sidecars,
+          sidecars: &sidecars, acquired: &acquired,
           resolve: { kind, table, count, _ in try resolve(index, bases, kind, table, count) },
           rewrite: { code, rva, base, veneersAt in try rewrite(index, code, rva, base, veneersAt) })
         loaded.append(image)
@@ -130,8 +193,10 @@ public final class HostedImageLoader {
         try space.mapBatch(commands.map { (command: $0, charged: !$0.protection.contains(.execute)) })
       } catch HostedMemoryError.rollbackFailed {
         reservations += ranges + sidecars
+        mapped = true
         throw HostedImageError.rollbackFailed
       }
+      mapped = true
       reservations += ranges + sidecars
       return loaded
     }
@@ -139,18 +204,38 @@ public final class HostedImageLoader {
 
   private func stage(
     _ image: HostedVerifiedImage, range: Range<UInt64>, occupied: [Range<UInt64>],
-    sidecars: inout [Range<UInt64>], resolve: BindingResolver, rewrite: TrapRewriter
+    sidecars: inout [Range<UInt64>], acquired: inout [HostedCodeInstance],
+    resolve: BindingResolver, rewrite: TrapRewriter
   ) throws -> (HostedLoadedImage, [HostedMapCommand]) {
     let base = range.lowerBound
     let segments = try relocatedSegments(image, base: base, resolve: resolve)
+    // Data first: the image's relocated data is staged read-only before its
+    // instance is marked executable and its code paged in (section 7.2
+    // step 3). The mappings keep the image's segment order.
+    var data: [Int: HostedMemoryEntry] = [:]
+    for (index, segment) in segments.enumerated() where !segment.protection.contains(.execute) {
+      data[index] = try cache.entry(
+        image: image, segment: segment, share: !segment.protection.contains(.write))
+    }
+    var instance: HostedCodeInstance?
+    if let signing {
+      let acquiredInstance = try cache.acquire(image, signing)
+      acquired.append(acquiredInstance)
+      instance = acquiredInstance
+    }
     let imageMappings = segments.map { (base + $0.rva)..<(base + $0.rva + $0.size) }
     var veneerCommands: [HostedMapCommand] = []
     var siteMap: [UInt64: UInt64] = [:]
     let trapSites = Set(image.trapRVAs.map { base + $0 })
     var commands: [HostedMapCommand] = []
-    for segment in segments {
+    for (index, segment) in segments.enumerated() {
       var segment = segment
       if segment.protection.contains(.execute) {
+        if let instance {
+          guard let verified = instance.code[segment.rva], verified.count == segment.bytes.count
+          else { throw HostedImageError.codeSignatureInvalid }
+          segment.bytes = verified
+        }
         let start = base + segment.rva
         let end = start + segment.size
         let gap = veneerGap(
@@ -183,13 +268,14 @@ public final class HostedImageLoader {
         }
       }
       let copy = segment.protection.contains(.write)
-      let entry = try cache.entry(image: image, segment: segment, share: !copy)
+      let entry = try data[index] ?? cache.entry(image: image, segment: segment, share: !copy)
       commands.append(try HostedMapCommand(
         address: base + segment.rva, size: segment.size, entry: entry,
         protection: segment.protection, copy: copy))
     }
     return (HostedLoadedImage(
-      range: range, entry: image.entry == 0 ? nil : base + image.entry, siteMap: siteMap),
+      range: range, entry: image.entry == 0 ? nil : base + image.entry, siteMap: siteMap,
+      codeSigning: instance?.reference),
       commands + veneerCommands)
   }
 }
