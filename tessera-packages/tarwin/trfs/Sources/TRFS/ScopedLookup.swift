@@ -60,95 +60,189 @@ public struct TrfsWalkStorage {
   }
 }
 
-/// Resolve a public relative path without heap storage. `lookup` receives a
-/// borrowed name in the current-path buffer. For a symlink it copies the exact
-/// target bytes into the supplied target buffer and returns their length in
-/// the Entry; returning a length that does not describe a valid target fails
-/// the walk rather than being trusted.
-/// Kernel spelling of the confined walk. The caller owns the input bytes and
-/// keeps them live for the call; no array or other heap representation is
-/// needed by the resolver itself.
-public func scopedLookupBytes(
-  _ root: UInt64, relative: UnsafeRawBufferPointer, followLinks: Bool, storage: TrfsWalkStorage,
-  lookup: (UInt64, UnsafeRawBufferPointer, UnsafeMutableBufferPointer<UInt8>) -> Entry
-) -> Walk {
-  if relative.count == 0 { return .found(root) }
-  if relative.count > 4096 || relative[0] == 47 { return .invalid }
-  // The public LibTessera path grammar is stricter than link contents.
-  var component: Int = 0
-  for i in 0..<(relative.count + 1) {
-    if i == relative.count || relative[i] == 47 {
-      let n = i - component
-      if n <= 0 || n > 255 { return .invalid }
-      if relative[component] == 46 && (n == 1 || (n == 2 && relative[component + 1] == 46)) {
-        return .invalid
-      }
-      component = Int(i) + 1
-    } else if relative[i] < 32 {
-      return .invalid
+/// What a confined walk needs next: the entry of one name in one directory,
+/// or nothing more.
+public enum ScopedStep: Equatable {
+  /// Look `ScopedWalk.name` up in this directory and `answer` with it.
+  case lookup(parent: UInt64)
+  case done(Walk)
+}
+
+/// The confined path walk of section 20.4, one lookup at a time, so that a
+/// volume whose lookups are answered later (a file-system server, section
+/// 20.5) resolves names by the same rule as a volume answered at once. The
+/// walk never leaves `root`: a `..` above it and an absolute link target are
+/// escapes, and links are followed at most 40 times.
+///
+/// `next` names the lookup the walk waits for and repeats it until `answer`
+/// is called. For a symlink that is followed, the answerer first copies the
+/// exact target bytes into `target` and passes their count in the Entry; a
+/// count that does not describe a valid target fails the walk rather than
+/// being trusted. The storage is the walk's until it is done.
+public struct ScopedWalk {
+  private let storage: TrfsWalkStorage
+  private let followLinks: Bool
+  private var pathCount = 0
+  private var depth = 1
+  private var links = 0
+  private var at = 0
+  private var nameStart = 0
+  private var nameCount = 0
+  private var last = false
+  private var waiting = false
+  private var result: Walk?
+
+  /// The caller owns `relative` and keeps it live for this call only.
+  public init(
+    root: UInt64, relative: UnsafeRawBufferPointer, followLinks: Bool, storage: TrfsWalkStorage
+  ) {
+    self.storage = storage
+    self.followLinks = followLinks
+    if relative.count == 0 {
+      result = .found(root)
+      return
     }
+    if relative.count > 4096 || relative[0] == 47 {
+      result = .invalid
+      return
+    }
+    // The public LibTessera path grammar is stricter than link contents.
+    var component: Int = 0
+    for i in 0..<(relative.count + 1) {
+      if i == relative.count || relative[i] == 47 {
+        let n = i - component
+        if n <= 0 || n > 255 {
+          result = .invalid
+          return
+        }
+        if relative[component] == 46 && (n == 1 || (n == 2 && relative[component + 1] == 46)) {
+          result = .invalid
+          return
+        }
+        component = Int(i) + 1
+      } else if relative[i] < 32 {
+        result = .invalid
+        return
+      }
+    }
+    let path = storage.path
+    for index in 0..<relative.count { path[index] = relative[index] }
+    pathCount = relative.count
+    storage.setParent(0, root)
   }
 
-  let path = storage.path
-  let target = storage.target
-  for index in 0..<relative.count { path[index] = relative[index] }
-  var pathCount = relative.count
-  storage.setParent(0, root)
-  var depth = 1
-  var links = 0
-  var at = 0
-  while at < pathCount {
-    let start = at
-    while at < pathCount && path[at] != 47 { at += 1 }
-    let last = at == pathCount
-    let n = at - start
-    at += 1
-    if n < 1 || n > 255 { return .invalid }
-    if n == 1 && path[start] == 46 { continue }
-    if n == 2 && path[start] == 46 && path[start + 1] == 46 {
-      if depth == 1 { return .escape }
-      depth -= 1
-      continue
+  /// The name of the pending lookup. Valid until `answer`.
+  public var name: UnsafeRawBufferPointer {
+    guard waiting, let base = storage.path.baseAddress else {
+      return UnsafeRawBufferPointer(start: nil, count: 0)
     }
-    for i in start..<(start + n) where path[i] < 32 { return .invalid }
-    guard let pathBase = path.baseAddress else { return .invalid }
-    let name = UnsafeRawBufferPointer(start: pathBase.advanced(by: start), count: n)
-    switch lookup(storage.parent(depth - 1), name, target) {
-    case .damaged: return .damaged
-    case .missing: return .notFound
-    case .file(let id):
-      if !last { return .notDirectory }
-      return .found(id)
+    return UnsafeRawBufferPointer(start: base.advanced(by: nameStart), count: nameCount)
+  }
+
+  /// Where the answerer puts a followed link's target.
+  public var target: UnsafeMutableBufferPointer<UInt8> { storage.target }
+
+  /// Whether the pending lookup names the path's last component.
+  public var terminal: Bool { last }
+
+  public mutating func next() -> ScopedStep {
+    if let result { return .done(result) }
+    if waiting { return .lookup(parent: storage.parent(depth - 1)) }
+    let path = storage.path
+    while at < pathCount {
+      let start = at
+      while at < pathCount && path[at] != 47 { at += 1 }
+      last = at == pathCount
+      let n = at - start
+      at += 1
+      if n < 1 || n > 255 { return finish(.invalid) }
+      if n == 1 && path[start] == 46 { continue }
+      if n == 2 && path[start] == 46 && path[start + 1] == 46 {
+        if depth == 1 { return finish(.escape) }
+        depth -= 1
+        continue
+      }
+      for i in start..<(start + n) where path[i] < 32 { return finish(.invalid) }
+      nameStart = start
+      nameCount = n
+      waiting = true
+      return .lookup(parent: storage.parent(depth - 1))
+    }
+    return finish(.found(storage.parent(depth - 1)))
+  }
+
+  private mutating func finish(_ walk: Walk) -> ScopedStep {
+    result = walk
+    return .done(walk)
+  }
+
+  /// The entry of the pending lookup. Without a pending lookup it changes
+  /// nothing.
+  public mutating func answer(_ entry: Entry) {
+    guard waiting, result == nil else { return }
+    waiting = false
+    let path = storage.path
+    let target = storage.target
+    switch entry {
+    case .damaged: result = .damaged
+    case .missing: result = .notFound
+    case .file(let id): result = last ? .found(id) : .notDirectory
     case .directory(let id):
-      if last { return .found(id) }
-      if depth >= TrfsWalkStorage.parentSlots { return .invalid }
-      storage.setParent(depth, id)
-      depth += 1
+      if last {
+        result = .found(id)
+      } else if depth >= TrfsWalkStorage.parentSlots {
+        result = .invalid
+      } else {
+        storage.setParent(depth, id)
+        depth += 1
+      }
     case .symlink(let id, let targetCount):
       // A no-follow lookup names a terminal link itself. Links in interior
       // components still cannot be traversed without following them.
-      if !followLinks { return last ? .found(id) : .notDirectory }
-      if links >= 40 { return .loop }
+      if !followLinks {
+        result = last ? .found(id) : .notDirectory
+        return
+      }
+      if links >= 40 {
+        result = .loop
+        return
+      }
       links += 1
-      if targetCount == 0 || targetCount > 4096 { return .invalid }
-      if target[0] == 47 { return .escape }
-      if target[targetCount - 1] == 47 { return .invalid }
+      if targetCount <= 0 || targetCount > 4096 {
+        result = .invalid
+        return
+      }
+      if target[0] == 47 {
+        result = .escape
+        return
+      }
+      if target[targetCount - 1] == 47 {
+        result = .invalid
+        return
+      }
       var targetComponent = 0
       var targetIndex = 0
       while targetIndex <= targetCount {
         if targetIndex == targetCount || target[targetIndex] == 47 {
           let count = targetIndex - targetComponent
-          if count == 0 || count > 255 { return .invalid }
+          if count == 0 || count > 255 {
+            result = .invalid
+            return
+          }
           targetComponent = targetIndex + 1
         } else if target[targetIndex] < 32 {
-          return .invalid
+          result = .invalid
+          return
         }
         targetIndex += 1
       }
 
       let remainder = last ? 0 : pathCount - at
       let expanded = last ? targetCount : targetCount + 1 + remainder
-      if expanded > 4096 { return .invalid }
+      if expanded > 4096 {
+        result = .invalid
+        return
+      }
       if !last {
         // Move the not-yet-consumed suffix first; the target and current-path
         // buffers are distinct, but the suffix's old and new positions inside
@@ -172,7 +266,26 @@ public func scopedLookupBytes(
       at = 0
     }
   }
-  return .found(storage.parent(depth - 1))
+}
+
+/// Resolve a public relative path without heap storage, on a volume whose
+/// lookups are answered at once: `ScopedWalk` run to its end. `lookup`
+/// receives a borrowed name in the current-path buffer. For a symlink it
+/// copies the exact target bytes into the supplied target buffer and returns
+/// their length in the Entry. The caller owns the input bytes and keeps them
+/// live for the call.
+public func scopedLookupBytes(
+  _ root: UInt64, relative: UnsafeRawBufferPointer, followLinks: Bool, storage: TrfsWalkStorage,
+  lookup: (UInt64, UnsafeRawBufferPointer, UnsafeMutableBufferPointer<UInt8>) -> Entry
+) -> Walk {
+  var walk = ScopedWalk(
+    root: root, relative: relative, followLinks: followLinks, storage: storage)
+  while true {
+    switch walk.next() {
+    case .done(let result): return result
+    case .lookup(let parent): walk.answer(lookup(parent, walk.name, walk.target))
+    }
+  }
 }
 
 #if !hasFeature(Embedded)

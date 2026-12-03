@@ -50,12 +50,9 @@ public struct HIDInputDevice<Transport: HIDTransport>: ~Copyable {
   /// The feature controls that select it, found once from the descriptor.
   private let modeControls: [HIDModeControl]
 
-  /// Brings the device up. Fails closed: a device whose descriptor cannot be
-  /// read whole or does not parse is not published at all.
-  public init(
-    transport: consuming Transport, writer: consuming InputReportWriter
-  ) throws(DriverError) {
-    var transport = transport
+  /// Reads the report descriptor the way every HID binding has to: at the
+  /// size the bus declared, refused when it is another size.
+  public static func readDescriptor(_ transport: inout Transport) throws(DriverError) -> [UInt8] {
     let declared = transport.reportDescriptorLength
     guard declared > 0, declared <= HIDLimits.descriptorBytes else {
       throw .unsupported("report descriptor size is outside what the driver accepts")
@@ -64,6 +61,27 @@ public struct HIDInputDevice<Transport: HIDTransport>: ~Copyable {
     guard bytes.count == declared else {
       throw .hardware(0, "device returned a report descriptor of a different size than declared")
     }
+    return bytes
+  }
+
+  /// Brings the device up. Fails closed: a device whose descriptor cannot be
+  /// read whole or does not parse is not published at all.
+  public init(
+    transport: consuming Transport, writer: consuming InputReportWriter
+  ) throws(DriverError) {
+    var transport = transport
+    let bytes = try Self.readDescriptor(&transport)
+    try self.init(transport: transport, descriptorBytes: bytes, writer: writer)
+  }
+
+  /// Brings the device up with a report descriptor the binding has already
+  /// read with `readDescriptor` (to find out what kind of HID device it
+  /// has: a sensor hub is not an input device).
+  public init(
+    transport: consuming Transport, descriptorBytes bytes: [UInt8],
+    writer: consuming InputReportWriter
+  ) throws(DriverError) {
+    var transport = transport
     let descriptor: HIDReportDescriptor
     do {
       descriptor = try HIDReportDescriptor(bytes: bytes)

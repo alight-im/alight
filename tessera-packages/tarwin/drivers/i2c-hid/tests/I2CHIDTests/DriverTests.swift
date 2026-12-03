@@ -1,4 +1,5 @@
 import HIDInput
+import HIDSensors
 import I2CBus
 import I2CHID
 import I2CHIDSimulation
@@ -58,6 +59,15 @@ final class DriverTests: XCTestCase {
       return listener.memory.writer()
     }
     func signalInput() { signals += 1 }
+    var sensorRings: [RingMemory] = []
+    var sensorSignals = 0
+    func sensorStream() throws(DriverError) -> SensorSampleWriter {
+      if refuseStreams { throw .outOfMemory }
+      let memory = RingMemory()
+      sensorRings.append(memory)
+      return memory.sensorWriter()
+    }
+    func signalSensors() { sensorSignals += 1 }
     func events() -> [InputEvent] { listeners.last?.events() ?? [] }
   }
 
@@ -85,8 +95,10 @@ final class DriverTests: XCTestCase {
     let info: NodeInfo
     let bus: (any I2CDeviceEndpoint)?
     var hasSlot = true
+    var refuseRegistration = false
     var properties = [String: PropertyValue]()
     var registered: (family: String, node: NodeHandle, endpoint: any InputDeviceEndpoint)?
+    var hub: (family: String, node: NodeHandle, endpoint: any SensorHubEndpoint)?
     var connections: [(family: String, node: NodeHandle)] = []
 
     init(properties: [String: PropertyValue], bus: (any I2CDeviceEndpoint)?) {
@@ -109,9 +121,16 @@ final class DriverTests: XCTestCase {
     func register(
       family: String, node: NodeHandle, implementation: any Sendable
     ) -> Result<FamilyEndpoint, DriverError> {
-      guard node.rawValue == info.id, let endpoint = implementation as? any InputDeviceEndpoint
-      else { return .failure(.invalidRequest("not the device's node")) }
-      registered = (family, node, endpoint)
+      guard node.rawValue == info.id, !refuseRegistration else {
+        return .failure(.invalidRequest("not the device's node"))
+      }
+      if let endpoint = implementation as? any InputDeviceEndpoint {
+        registered = (family, node, endpoint)
+      } else if let endpoint = implementation as? any SensorHubEndpoint {
+        hub = (family, node, endpoint)
+      } else {
+        return .failure(.invalidRequest("not an endpoint of a family the driver offers"))
+      }
       return .success(FamilyEndpoint(rawValue: node.rawValue)!)
     }
     func connect(family: String, node: NodeHandle) async -> Result<any Sendable, DriverError> {

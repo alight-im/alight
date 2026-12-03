@@ -17,8 +17,8 @@ private func archiveMonotonicNanoseconds() -> UInt64 {
   return UInt64(time.tv_sec) &* 1_000_000_000 &+ UInt64(time.tv_nsec)
 }
 
-private let endOfArchive = [UInt8](repeating: 0, count: 1024)
-private func archiveRecord(
+let endOfArchive = [UInt8](repeating: 0, count: 1024)
+func archiveRecord(
   _ name: String, type: UInt8 = 48, data: [UInt8] = [],
   adjust: (inout [UInt8]) -> Void = { _ in }
 ) -> [UInt8] {
@@ -35,7 +35,7 @@ private func archiveRecord(
   return b + data + [UInt8](repeating: 0, count: (512 - data.count % 512) % 512)
 }
 
-private func symlinkRecord(_ name: String, target: [UInt8]) -> [UInt8] {
+func symlinkRecord(_ name: String, target: [UInt8]) -> [UInt8] {
   precondition((1...100).contains(target.count))
   return archiveRecord(name, type: 50) { header in
     header.replaceSubrange(157..<(157 + target.count), with: target)
