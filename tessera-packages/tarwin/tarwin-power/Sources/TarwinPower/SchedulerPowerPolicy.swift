@@ -42,3 +42,31 @@ public func thermalThrottlePolicy(
   }
 }
 #endif
+
+#if canImport(TarwinSched)
+extension CPUIdleStateSet {
+  /// Write one CPU's idle states in the form the scheduler's idle governor
+  /// (§12.7) selects from, at the same indices, and return how many were
+  /// written (zero when `into` is too small). Firmware orders states by
+  /// increasing saving and gives no comparable power, so the governor's
+  /// model-relative power is the state's distance from the deepest one. A
+  /// state the machine cannot bring the CPU back from keeps its index and
+  /// gets latencies that cannot be represented, which the governor rejects.
+  public func schedulerStates(
+    cpu: Int, capabilities: IdleCapabilities, into: UnsafeMutableBufferPointer<IdleState>
+  ) -> Int {
+    let count = count(cpu: cpu)
+    guard count != 0, into.count >= count else { return 0 }
+    for index in 0..<count {
+      guard let state = state(cpu: cpu, index: index) else { return 0 }
+      let usable = capabilities.allows(state)
+      into[index] = IdleState(
+        power: UInt32(clamping: count - index),
+        entryLatency: usable ? state.entryLatency : .max,
+        exitLatency: usable ? state.wakeLatency - state.entryLatency : .max,
+        targetResidency: usable ? state.minResidency : .max)
+    }
+    return count
+  }
+}
+#endif

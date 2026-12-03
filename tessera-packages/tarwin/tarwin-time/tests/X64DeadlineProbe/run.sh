@@ -43,6 +43,7 @@ LAYOUT
 build() {
   local name=$1; shift
   "$bin/swiftc" "${flags[@]}" "$@" -emit-ir "$here/Probe.swift" "$here/../DeadlineDispatch.swift" \
+    "$here/../X64CounterRate.swift" \
     "$pkg/../tarboot/tests/FirmwareProbe/Memory.swift" -o "$d/$name.ll"
   "$bin/clang" -target "$triple" -Wno-override-module -ffunction-sections -fdata-sections -Oz -c "$d/$name.ll" -o "$d/$name.o"
   "$bin/ld.lld" --gc-sections -T "$d/layout" "$d/Boot.o" "$d/X64Timer.o" "$d/$name.o" -o "$d/$name.elf"

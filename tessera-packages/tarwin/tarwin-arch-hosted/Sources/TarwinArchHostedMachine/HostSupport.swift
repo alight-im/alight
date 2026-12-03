@@ -95,6 +95,74 @@ func hostAllocatePages(bytes: Int) -> UnsafeMutableRawPointer? {
 
 func hostReleasePages(_ memory: UnsafeMutableRawPointer, bytes: Int) { munmap(memory, bytes) }
 
+/// Address space of `bytes` with no access and no memory behind it.
+func hostReservePages(bytes: Int) -> UnsafeMutableRawPointer? {
+  #if canImport(Darwin)
+    let flags = MAP_PRIVATE | MAP_ANON
+  #else
+    let flags = MAP_PRIVATE | MAP_ANONYMOUS
+  #endif
+  guard let mapped = mmap(nil, bytes, PROT_NONE, flags, -1, 0), mapped != MAP_FAILED
+  else { return nil }
+  return mapped
+}
+
+/// Replaces whatever is mapped at `address` with inaccessible address
+/// space, keeping the range reserved. False when the host refused.
+func hostSealPages(_ address: UnsafeMutableRawPointer, bytes: Int) -> Bool {
+  #if canImport(Darwin)
+    let flags = MAP_PRIVATE | MAP_ANON | MAP_FIXED
+  #else
+    let flags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED
+  #endif
+  guard let mapped = mmap(address, bytes, PROT_NONE, flags, -1, 0) else { return false }
+  return mapped != MAP_FAILED
+}
+
+/// A descriptor for `bytes` of zeroed memory that can be mapped more than
+/// once, with no name left behind in any file system.
+func hostSharedMemory(bytes: Int) -> Int32? {
+  #if os(Linux)
+    // A shared-memory object unlinked at once. The name only has to be
+    // free for the instant between creation and unlinking.
+    var descriptor: Int32 = -1
+    for _ in 0..<16 where descriptor < 0 {
+      var nonce: UInt64 = 0
+      guard withUnsafeMutableBytes(of: &nonce, { hostedFillEntropy($0) }) else { return nil }
+      let name = "/tarwin-hosted-\(getpid())-\(nonce)"
+      descriptor = shm_open(name, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)
+      if descriptor >= 0 { shm_unlink(name) } else if errno != EEXIST { return nil }
+    }
+    guard descriptor >= 0 else { return nil }
+  #else
+    // An unlinked temporary file: the host's page cache is the memory.
+    let directory = getenv("TMPDIR").map { String(cString: $0) } ?? "/tmp"
+    var template = Array((directory + "/tarwin-hosted-XXXXXX").utf8CString)
+    let descriptor = mkstemp(&template)
+    guard descriptor >= 0 else { return nil }
+    unlink(template)
+  #endif
+  guard ftruncate(descriptor, off_t(bytes)) == 0 else {
+    close(descriptor)
+    return nil
+  }
+  return descriptor
+}
+
+/// Maps `bytes` of `descriptor` from `offset`, shared, read-only or
+/// read-write. At `address` it replaces what is mapped there.
+func hostMapShared(
+  _ descriptor: Int32, at address: UnsafeMutableRawPointer?, offset: Int, bytes: Int,
+  writable: Bool
+) -> UnsafeMutableRawPointer? {
+  let protection = writable ? PROT_READ | PROT_WRITE : PROT_READ
+  let flags = address == nil ? MAP_SHARED : MAP_SHARED | MAP_FIXED
+  guard let mapped = mmap(address, bytes, protection, flags, descriptor, off_t(offset)),
+    mapped != MAP_FAILED
+  else { return nil }
+  return mapped
+}
+
 /// Per-host-thread record: the virtual CPU the thread currently executes
 /// for, its sleeping-lock owner token and the interrupt-mask state used
 /// while the thread executes for no virtual CPU.
