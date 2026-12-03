@@ -142,19 +142,19 @@ public struct TarwinKernelAllocator: ~Copyable, KernelAllocator {
     cpuCount: Int, linesPerCPU: Int, capacityPerLine: Int,
     largePageSize: Int, smallPolicy: HeapTagPolicy = .noHardwareTags,
     largePolicy: HeapTagPolicy = .noHardwareTags,
-    randomTag: MemoryTagEntropy? = nil,
+    tags: MemoryTagPlatform? = nil,
     environment: KernelAllocatorEnvironment
   ) {
     guard unsafe !backing.objectSlots.isEmpty, unsafe !backing.chargeSlots.isEmpty,
       let heap = unsafe HeapArena(
         storage: backing.smallStorage, metadata: backing.smallMetadata,
-        policy: smallPolicy, randomTag: randomTag),
+        policy: smallPolicy, tags: tags),
       let cache = unsafe PerCPUCaches(
         lines: backing.cacheLines, objects: backing.cacheObjects,
         cpuCount: cpuCount, linesPerCPU: linesPerCPU, capacityPerLine: capacityPerLine),
       let large = unsafe LargeObjectAllocator(
         memory: backing.largeMemory, slots: backing.largeSlots,
-        pageSize: largePageSize, policy: largePolicy, randomTag: randomTag)
+        pageSize: largePageSize, policy: largePolicy, tags: tags)
     else { return nil }
     self.heap = heap
     self.cache = cache

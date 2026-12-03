@@ -399,7 +399,7 @@ public struct LargeObjectAllocator: ~Copyable {
   private var tail = 0
   public let pageSize: Int
   private let policy: HeapTagPolicy
-  private let randomTag: MemoryTagEntropy?
+  private let tags: MemoryTagPlatform?
   private var epoch: UInt64 = 0
   private var inFlight = false
   private var emptyHead = -1
@@ -416,11 +416,11 @@ public struct LargeObjectAllocator: ~Copyable {
   // anything written to it here is at positions inside its own count.
   public init?(memory: UnsafeMutableRawBufferPointer,
     slots: UnsafeMutableBufferPointer<LargeAllocationSlot>, pageSize: Int,
-    policy: HeapTagPolicy = .noHardwareTags, randomTag: MemoryTagEntropy? = nil) {
+    policy: HeapTagPolicy = .noHardwareTags, tags: MemoryTagPlatform? = nil) {
     guard !slots.isEmpty, pageSize == 4096 || pageSize == 16384,
       let base = memory.baseAddress, UInt(bitPattern: base) % UInt(pageSize) == 0
     else { return nil }
-    if policy == .synchronousMTE && randomTag == nil { return nil }
+    if policy == .synchronousMTE && tags == nil { return nil }
     for i in slots.indices {
       unsafe slots[i] = LargeAllocationSlot()
       unsafe slots[i].emptyNext = i + 1 == slots.count ? -1 : i + 1
@@ -429,20 +429,20 @@ public struct LargeObjectAllocator: ~Copyable {
     self.slots = unsafe RecordTable(slots)
     self.pageSize = pageSize
     self.policy = policy
-    self.randomTag = randomTag
+    self.tags = tags
     self.emptyHead = 0
   }
 
   #if !hasFeature(Embedded)
     /// Hosted-test convenience; kernel composition uses explicit
-    /// `MemoryTagEntropy` function-pointer binding.
+    /// `MemoryTagPlatform` function-pointer binding.
     public init?(memory: UnsafeMutableRawBufferPointer,
       slots: UnsafeMutableBufferPointer<LargeAllocationSlot>, pageSize: Int,
       policy: HeapTagPolicy = .noHardwareTags,
-      randomTag randomTagClosure: @escaping () -> UInt8) {
+      randomTag: @escaping () -> UInt8, storeTag: @escaping (UInt, UInt, UInt8) -> Void) {
       self.init(
         memory: memory, slots: slots, pageSize: pageSize, policy: policy,
-        randomTag: MemoryTagEntropy(closure: randomTagClosure))
+        tags: MemoryTagPlatform(draw: randomTag, store: storeTag))
     }
   #endif
 
@@ -677,9 +677,15 @@ public struct LargeObjectAllocator: ~Copyable {
     let trailingBytes = slots[selected].totalBytes - padding - pageSize - Int(layout.alignedBytes)
     unsafe trailingStart.initializeMemory(as: UInt8.self, repeating: 0, count: trailingBytes)
     if policy == .synchronousMTE {
-      guard let randomTag else { return nil }
+      guard let tags else { return nil }
+      // An extent's first tag is stored on its payload before any pointer
+      // to it exists. An extent is reused only for the same size and
+      // alignment, so its payload is the one its tag was stored on at free.
       if !slots[selected].tagged {
-        slots[selected].tag = randomTag.drawTag() & 15
+        slots[selected].tag = HeapTags.allocationTag(
+          at: UInt(bitPattern: payload), random: tags.drawTag(), replacing: nil)
+        tags.storeTag(
+          slots[selected].tag, address: UInt(bitPattern: payload), length: UInt(layout.alignedBytes))
         slots[selected].tagged = true
       }
       let taggedValue = HeapTags.tag(
@@ -719,10 +725,14 @@ public struct LargeObjectAllocator: ~Copyable {
       let payload = unsafe UnsafeMutableRawPointer(bitPattern: value)
     else { return false }
     if policy == .synchronousMTE {
-      guard let randomTag,
+      guard let tags,
         HeapTags.check(presented, expected: slots[slot].tag, mode: .synchronousMTE)
       else { return false }
-      slots[slot].tag = HeapTags.retagged(slots[slot].tag, random: randomTag.drawTag())
+      // The new tag goes on the payload now, so every later use of the
+      // freed pointer is a tag fault.
+      slots[slot].tag = HeapTags.allocationTag(
+        at: value, random: tags.drawTag(), replacing: slots[slot].tag)
+      tags.storeTag(slots[slot].tag, address: value, length: UInt(slots[slot].alignedBytes))
     }
     unlinkActive(slot)
     slots[slot].active = false

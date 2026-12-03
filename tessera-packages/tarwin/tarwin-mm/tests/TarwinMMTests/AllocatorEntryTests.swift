@@ -793,7 +793,7 @@ private func withArenaAndTable(
       randomTag: {
         defer { index += 1 }
         return draws[min(index, draws.count - 1)]
-      })
+      }, storeTag: { _, _, _ in })
     else {
       Issue.record("tagged large allocator setup")
       return

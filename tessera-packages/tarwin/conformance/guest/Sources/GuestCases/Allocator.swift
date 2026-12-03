@@ -4,9 +4,10 @@ import TarwinMM
 // On-target cases of the §34.1 Allocator suite (§14.2, §14.3, §14.5): the
 // kernel's small-object arena runs on the machine over storage the case
 // dirties first, so type isolation, zero fill, quarantine, tag policy and
-// failure are observed on real memory of each instruction set. The arena's
-// tags are the pointer's logical tag here; no QEMU machine of the suite
-// enforces memory tags, so a tagged pointer is never dereferenced.
+// failure are observed on real memory of each instruction set. No QEMU
+// machine of the suite enforces memory tags, so a tagged pointer is never
+// dereferenced: the case is the tag platform, and observes the tag the arena
+// stores on an object's memory beside the tag in the pointer it returns.
 
 /// Storage and slab records for one arena, dirtied so zero fill is visible.
 private struct ArenaMemory {
@@ -164,14 +165,34 @@ private func typeIsolation(_ checks: inout Observations) {
 
 // MARK: allocator.zero-tag-quarantine
 
-/// Deterministic tag entropy: a counter the case owns, so a retag that
-/// merely echoed the entropy source would be seen.
-private let drawTag: MemoryTagEntropy.Draw = { context in
+/// The tag platform of the case: deterministic entropy from a counter the
+/// case owns, so a retag that merely echoed the entropy source would be
+/// seen, and a record of the last tag stored on memory.
+private struct TagPlatformState {
+  var counter: UInt8
+  var stores = 0
+  var address: UInt = 0
+  var length: UInt = 0
+  var tag: UInt8 = 0
+}
+
+private let drawTag: MemoryTagPlatform.Draw = { context in
   guard let context else { return 0 }
-  let counter = UnsafeMutablePointer<UInt8>(mutating: context.assumingMemoryBound(to: UInt8.self))
-  let value = counter.pointee
-  counter.pointee = value &+ 1
+  let state = UnsafeMutablePointer<TagPlatformState>(
+    mutating: context.assumingMemoryBound(to: TagPlatformState.self))
+  let value = state.pointee.counter
+  state.pointee.counter = value &+ 1
   return value
+}
+
+private let storeTag: MemoryTagPlatform.Store = { context, address, length, tag in
+  guard let context else { return }
+  let state = UnsafeMutablePointer<TagPlatformState>(
+    mutating: context.assumingMemoryBound(to: TagPlatformState.self))
+  state.pointee.stores &+= 1
+  state.pointee.address = address
+  state.pointee.length = length
+  state.pointee.tag = tag
 }
 
 private func zeroTagQuarantine(_ checks: inout Observations) {
@@ -232,14 +253,14 @@ private func zeroTagQuarantine(_ checks: inout Observations) {
     let missing = HeapArena(storage: memory.storage, metadata: memory.slabs, policy: .synchronousMTE)
     var refused = true
     if case .some = missing { refused = false }
-    checks.expect(refused, "a tagged arena without tag entropy is refused")
-    let counter = UnsafeMutablePointer<UInt8>.allocate(capacity: 1)
-    counter.initialize(to: 3)
-    defer { counter.deallocate() }
+    checks.expect(refused, "a tagged arena without a tag platform is refused")
+    let state = UnsafeMutablePointer<TagPlatformState>.allocate(capacity: 1)
+    state.initialize(to: TagPlatformState(counter: 3))
+    defer { state.deallocate() }
     guard
       var arena = HeapArena(
         storage: memory.storage, metadata: memory.slabs, policy: .synchronousMTE,
-        randomTag: MemoryTagEntropy(context: UnsafeRawPointer(counter), draw: drawTag)),
+        tags: MemoryTagPlatform(context: UnsafeRawPointer(state), draw: drawTag, store: storeTag)),
       arena.provision(typeID: 9, sizeClass: 64, slots: 1)
     else {
       checks.fail("a tagged arena is created")
@@ -251,11 +272,18 @@ private func zeroTagQuarantine(_ checks: inout Observations) {
       checks.fail("a tagged object is allocated")
       return
     }
-    let drawsAfterAllocation = counter.pointee
+    let drawsAfterAllocation = state.pointee.counter
     checks.expect(drawsAfterAllocation != 3, "the allocation drew its tag from the entropy source")
     checks.expect(memory.contains(tagged, bytes: 64), "the tagged object lies inside the arena")
     checks.expect(allZero(plain, 64), "a tagged allocation is zero-filled")
     let tag = HeapTags.tagOf(UInt(bitPattern: tagged))
+    checks.expect(
+      state.pointee.stores == 1 && state.pointee.address == UInt(bitPattern: plain)
+        && state.pointee.length == 64 && state.pointee.tag == tag,
+      "the object's memory carries the tag of the pointer returned")
+    checks.expect(
+      UInt(bitPattern: tagged) != UInt(bitPattern: plain),
+      "the pointer returned is not the unchecked untagged address")
     checks.expect(arena.canFree(tagged), "the pointer carrying the object's tag is its owner")
     let forged = HeapTags.tag(UInt(bitPattern: plain), tag: (tag &+ 1) & 15, mode: .synchronousMTE)
     if let forgedPointer = UnsafeMutableRawPointer(bitPattern: forged) {
@@ -266,7 +294,11 @@ private func zeroTagQuarantine(_ checks: inout Observations) {
     fill(plain, 64, 0xa5)
     checks.expect(arena.free(tagged), "the tagged object is freed")
     checks.expect(allZero(plain, 64), "freed tagged memory is cleared at once")
-    checks.expect(counter.pointee != drawsAfterAllocation, "the free drew a new tag")
+    checks.expect(state.pointee.counter != drawsAfterAllocation, "the free drew a new tag")
+    checks.expect(
+      state.pointee.stores == 2 && state.pointee.address == UInt(bitPattern: plain)
+        && state.pointee.length == 64 && state.pointee.tag != tag,
+      "the freed memory carries another tag at once, so a use of the stale pointer faults")
     checks.expect(!arena.free(tagged), "the stale pointer no longer names the object")
     checks.expect(arena.beginQuarantine() == nil, "a tagged arena holds nothing in quarantine")
     guard let again = arena.allocate(size: 64, alignment: 16, typeID: 9) else {
@@ -277,6 +309,9 @@ private func zeroTagQuarantine(_ checks: inout Observations) {
       untagged(again) == plain, "the same memory is reused without a quarantine interval")
     checks.expect(
       HeapTags.tagOf(UInt(bitPattern: again)) != tag, "under a tag the stale pointer does not carry")
+    checks.expect(
+      HeapTags.tagOf(UInt(bitPattern: again)) == state.pointee.tag && state.pointee.stores == 2,
+      "which is the tag its memory was given when it was freed")
     checks.expect(!arena.canFree(tagged), "so the stale pointer cannot reach the new object")
     // Retagging never returns the retired tag, whatever the entropy says.
     var neverSame = true

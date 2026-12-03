@@ -202,6 +202,24 @@ public enum HeapTags {
     return drawn == old & 15 ? drawn ^ 1 : drawn
   }
 
+  /// Bytes one memory tag covers.
+  public static var granuleBytes: UInt { 16 }
+
+  /// The tag for memory at `address`, from a platform draw. It is never the
+  /// tag the untagged address itself carries (15 in the kernel half, 0 in
+  /// the user half), because the heap's own untagged accesses are unchecked
+  /// and a pointer with that tag would be unchecked too; and never
+  /// `replacing`, the tag being retired. The draw is kept when it is neither;
+  /// otherwise the first of its two neighbours that is neither is taken.
+  public static func allocationTag(at address: UInt, random: UInt8, replacing old: UInt8?) -> UInt8 {
+    let reserved = tagOf(canonicalUntagged(address))
+    let drawn = random & 15
+    var candidate = drawn
+    if candidate == reserved || candidate == old { candidate = drawn ^ 1 }
+    if candidate == reserved || candidate == old { candidate = drawn ^ 2 }
+    return candidate
+  }
+
   public static func check(_ pointer: UInt, expected: UInt8, mode: HeapTagMode) -> Bool {
     mode == .noHardwareTags || tagOf(pointer) == expected & 15
   }
