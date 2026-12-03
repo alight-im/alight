@@ -27,6 +27,8 @@
 
 - Followers no longer reread their whole retained replication log for every heartbeat or ordinary append, and the entries of one append are written as one durable batch instead of one synchronized commit per entry. Restarting or replaying an overlapping append keeps the newest logged membership rather than restoring an older one. Only a conflicting append, which can remove the entry that carried the current membership, scans that history again.
 
+- Elections and vote decisions no longer reread the whole retained replication log to find the node's newest position: the node already tracks that position on every append, truncation and snapshot installation, so a vote round over a long log costs one point read for the newest entry's term rather than a scan of every entry.
+
 ## Added
 
 - `Replica.keepLingering(_:)`: keeps up to a given number of queries subscribed after `unsubscribe`, newest kept. Subscribing again with the same name and arguments takes the lingering query back with its current result and readiness, so a page opened again shows at once with no round trip. Lingering queries report no events; the oldest past the limit are unsubscribed for real. The default, 0, keeps the spec's behaviour. `names` limits it to some queries, so one-off subscriptions (a search per keystroke) end at once instead of pushing the others out.
