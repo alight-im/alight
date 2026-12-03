@@ -191,6 +191,12 @@ public struct KernelAtomicUInt64: ~Copyable, @unchecked Sendable {
     UInt64(Builtin.atomicrmw_xchg_release_Int64(rawAddress(), desired._value))
   }
 
+  /// Exchange in the architecture's total seq-cst order.
+  @_semantics("tarwin.context.any")
+  public borrowing func exchangeSeqCst(_ desired: UInt64) -> UInt64 {
+    UInt64(Builtin.atomicrmw_xchg_seqcst_Int64(rawAddress(), desired._value))
+  }
+
   @_semantics("tarwin.context.any")
   public borrowing func compareExchangeAcquire(
     expected: UInt64, desired: UInt64

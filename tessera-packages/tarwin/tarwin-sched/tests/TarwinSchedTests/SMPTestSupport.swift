@@ -13,6 +13,19 @@ final class SMPMachine: SchedulerMachine {
   func schedulerEvent(_ event: SchedulerEvent) { recorded.append(event) }
 }
 
+/// Pinned cells for one placement board, freed with the owner.
+final class PlacementBoardStorage {
+  let board: SchedulerPlacementBoard
+  private let cells: UnsafeMutableBufferPointer<SchedulerPlacementCell>
+
+  init(cpus: Int) {
+    cells = .allocate(capacity: SchedulerPlacementBoard.cellCount(cpus: cpus)!)
+    board = SchedulerPlacementBoard(storage: cells, cpus: cpus)!
+  }
+
+  deinit { cells.deallocate() }
+}
+
 struct SMPTopology {
   var cluster: UInt32
   var features: UInt64 = .max
@@ -26,9 +39,11 @@ final class SMPFixture {
   let count: Int
   let hearts: UnsafeMutablePointer<SchedulerHeart<SMPMachine>>
   let references: UnsafeMutableBufferPointer<SchedulerCPUReference<SMPMachine>>
+  let placement: PlacementBoardStorage
 
   init(_ topology: [SMPTopology]) {
     count = topology.count
+    placement = PlacementBoardStorage(cpus: topology.count)
     hearts = UnsafeMutablePointer<SchedulerHeart<SMPMachine>>.allocate(capacity: topology.count)
     let referenceMemory = UnsafeMutablePointer<SchedulerCPUReference<SMPMachine>>.allocate(
       capacity: topology.count)
@@ -62,10 +77,16 @@ final class SMPFixture {
     _ body: (borrowing SchedulerSMPCoordinator<SMPMachine>) throws -> Result
   ) rethrows -> Result {
     let immutable = UnsafeBufferPointer(rebasing: references[..<count])
-    guard let coordinator = SchedulerSMPCoordinator(cpus: immutable) else {
+    guard let coordinator = SchedulerSMPCoordinator(cpus: immutable, board: placement.board) else {
       preconditionFailure("fixture references failed SMP coordinator validation")
     }
     return try body(coordinator)
+  }
+
+  /// The CPU whose queue holds `thread`, as the thread's owner would have
+  /// recorded it; CPU 0 for a thread that is nowhere.
+  func resident(of thread: UInt64) -> Int {
+    (0..<count).first { heart($0).pointee.residence(of: thread) != .absent } ?? 0
   }
 
   func environments() -> [SchedulerCPUEnvironment] {
@@ -75,10 +96,10 @@ final class SMPFixture {
   }
 }
 
+
 func emptyOffer() -> CpuOffer {
   CpuOffer(
     online: false, features: 0, capacity: 0, energy: 0, load: 0,
     efficiency: false, idle: false, thermalHeadroom: false,
     runningSiblingJob: 0, isolatedSiblings: false)
 }
-

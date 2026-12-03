@@ -11,6 +11,7 @@
 //
 // A nonzero return is a failure number, printed by Boot.S as two letters
 // ('a' is 0): the high and low four bits of the number.
+import KCore
 import TarwinArchAarch64
 
 @_extern(c, "probe_text_start_address") func textStart() -> UInt64
@@ -26,6 +27,8 @@ import TarwinArchAarch64
 @_extern(c, "probe_try_write") func tryWrite(_ address: UInt64, _ value: UInt64) -> UInt64
 @_extern(c, "probe_try_call") func tryCall(_ address: UInt64) -> UInt64
 @_extern(c, "probe_last_syndrome") func lastSyndrome() -> UInt64
+@_extern(c, "probe_set_pan") func setPAN(_ value: UInt64)
+@_extern(c, "probe_set_cpu_block") func setCPUBlock(_ address: UInt64)
 
 /// Upper-half address of physical address `pa` of the image.
 let imageOffset: UInt64 = 0xffff_8000_0000_0000
@@ -47,6 +50,16 @@ let userTablePages = 8
 let frameA: UInt64 = 0x4600_0000
 let frameB: UInt64 = 0x4600_4000
 let userVA: UInt64 = 0x1_0000_0000
+/// A second lower-half root, mapping `userVA` to `frameB`.
+let secondUserTables: UInt64 = 0x4402_0000
+/// Where the finished kernel root is kept across the MMU enable, and the
+/// ASID allocator's storage: its CPU state, bitmaps, itself and one
+/// identifier word per address space. All are in the direct map.
+let keptKernelRoot: UInt64 = 0x4700_0000
+let asidProcessors: UInt64 = 0x4700_4000
+let asidBitmap: UInt64 = 0x4700_8000
+let asidAllocator: UInt64 = 0x4701_0000
+let asidContexts: UInt64 = 0x4710_0000
 
 /// Frames given a second, small-page mapping to prove which frame a
 /// direct-map address reaches: one in each 32 MiB block.
@@ -143,9 +156,20 @@ public func probeBoot() -> UInt64 {
     index += 1
   }
   guard armMapEnableTrampoline(into: &transition) else { return 8 }
-  guard let finishedKernel = kernel.finish(), let finishedTransition = transition.finish(),
+  guard let builtKernel = kernel.finish(), let finishedTransition = transition.finish(),
     let configuration = configuration()
   else { return 9 }
+  // The finished root is needed again in the upper half, for the user root
+  // switches: it is kept in a frame of the direct map.
+  // Invariant: `keptKernelRoot` is RAM of run.sh's machine that nothing else
+  // uses, 16 KiB aligned, addressed physically while the MMU is off; it is
+  // initialized here and never deinitialized or moved.
+  guard
+    let keptRoot = unsafe UnsafeMutablePointer<ArmFinishedKernelRoot>(
+      bitPattern: UInt(keptKernelRoot))
+  else { return 9 }
+  unsafe keptRoot.initialize(to: builtKernel)
+  let finishedKernel = unsafe keptRoot
 
   // M, C and I on; WXN makes any writable mapping non-executable whatever its
   // descriptor says.
@@ -153,15 +177,16 @@ public func probeBoot() -> UInt64 {
   // A refusal must leave the MMU off: a continuation in the lower half.
   guard
     !armEnableTranslation(
-      transition: finishedTransition, kernel: finishedKernel, configuration: configuration,
-      systemControl: control, continuation: highEntry(), stackTop: bootStackTop() + imageOffset,
-      argument: 0),
+      transition: finishedTransition, kernel: unsafe finishedKernel.pointee,
+      configuration: configuration, systemControl: control, continuation: highEntry(),
+      stackTop: bootStackTop() + imageOffset, argument: 0),
     armReadEL2SystemControl() & 1 == 0
   else { return 10 }
   _ = armEnableTranslation(
-    transition: finishedTransition, kernel: finishedKernel, configuration: configuration,
-    systemControl: control, continuation: highEntry() + imageOffset,
-    stackTop: bootStackTop() + imageOffset, argument: finishedKernel.physical)
+    transition: finishedTransition, kernel: unsafe finishedKernel.pointee,
+    configuration: configuration, systemControl: control,
+    continuation: highEntry() + imageOffset, stackTop: bootStackTop() + imageOffset,
+    argument: unsafe finishedKernel.pointee.physical)
   return 11
 }
 
@@ -323,5 +348,158 @@ public func probeHigh(_ kernelRoot: UInt64) -> UInt64 {
   guard liveEdit(entry: entry, virtual: userVA, new: writable, expecting: .store) == 1,
     read(userVA) == markA
   else { return 34 }
+  return asidSwitches(finishedUser, kernelRoot: kernelRoot, markA: markA, markB: ~markB)
+}
+
+/// Read `userVA` from EL2, which PSTATE.PAN forbids while it is set.
+func readUser() -> UInt64? {
+  setPAN(0)
+  let value = read(userVA)
+  setPAN(1)
+  return value
+}
+
+/// Section 18.3: two address spaces mapping the same address to different
+/// frames are switched under ASIDs of the generation allocator, through the
+/// scheduler's form of the root switch; then more address spaces than the
+/// machine has ASIDs run, which starts a new generation.
+func asidSwitches(
+  _ first: borrowing ArmFinishedUserRoot, kernelRoot: UInt64, markA: UInt64, markB: UInt64
+) -> UInt64 {
+  guard let configuration = configuration(), let capacity = armASIDCapacity(bits: asidBits())
+  else { return 40 }
+  let contextCount = capacity + 16
+  // Invariant: The direct map maps these frames of RAM, which nothing else
+  // uses, read-write at these addresses: 8 table pages, one CPU state, the
+  // bitmap words `bitmapWords` asks for (at most 2048, 16 KiB), the
+  // allocator and `contextCount` identifier words (under 1 MiB). Each is
+  // initialized below before use, and `keptKernelRoot` was initialized by
+  // probeBoot at the same physical address.
+  guard
+    let secondBase = unsafe UnsafeMutableRawPointer(
+      bitPattern: UInt(directMapOffset + secondUserTables)),
+    let host = unsafe UnsafeMutablePointer<ArmFinishedKernelRoot>(
+      bitPattern: UInt(directMapOffset + keptKernelRoot)),
+    let processors = unsafe UnsafeMutablePointer<ContextIDProcessorState>(
+      bitPattern: UInt(directMapOffset + asidProcessors)),
+    let bitmap = unsafe UnsafeMutablePointer<UInt64>(
+      bitPattern: UInt(directMapOffset + asidBitmap)),
+    let allocator = unsafe UnsafeMutablePointer<ContextIDGenerations>(
+      bitPattern: UInt(directMapOffset + asidAllocator)),
+    let contexts = unsafe UnsafeMutablePointer<KernelContextID>(
+      bitPattern: UInt(directMapOffset + asidContexts))
+  else { return 41 }
+  guard unsafe host.pointee.physical == kernelRoot,
+    var user = unsafe ArmUserTranslation(
+      backing: UnsafeMutableRawBufferPointer(start: secondBase, count: userTablePages * 16384),
+      physical: secondUserTables),
+    user.insert(virtual: userVA, physical: frameB, write: true, execute: false),
+    let second = user.finish()
+  else { return 42 }
+
+  unsafe processors.initialize(to: ContextIDProcessorState())
+  var index = 0
+  while index < contextCount {
+    unsafe (contexts + index).initialize(to: KernelContextID())
+    index += 1
+  }
+  // ASID 0 stays with the untagged root installed before this point.
+  guard
+    let made = unsafe ContextIDGenerations(
+      bits: UnsafeMutableBufferPointer(
+        start: bitmap, count: ContextIDGenerations.bitmapWords(capacity: capacity)),
+      processors: processors, processorCount: 1, capacity: capacity, firstIdentifier: 1)
+  else { return 43 }
+  unsafe allocator.initialize(to: made)
+
+  // The switch refuses a CPU without PAN or without its per-CPU block in the
+  // upper half, and an allocator sized for another ASID width.
+  // Invariant (for every root switch below): the probe is the only CPU, runs
+  // with interrupts masked, both roots are finished and nothing edits them,
+  // and each identifier word is used for one root only.
+  setPAN(0)
+  setCPUBlock(dataStart())
+  guard
+    unsafe !switchArmUserRoot(
+      first, host: host.pointee, context: contexts.pointee, identifiers: allocator.pointee,
+      cpu: 0, asidBits: asidBits(), configuration: configuration)
+  else { return 44 }
+  setPAN(1)
+  setCPUBlock(0)
+  guard
+    unsafe !switchArmUserRoot(
+      first, host: host.pointee, context: contexts.pointee, identifiers: allocator.pointee,
+      cpu: 0, asidBits: asidBits(), configuration: configuration)
+  else { return 45 }
+  setCPUBlock(dataStart())
+  guard
+    unsafe !switchArmUserRoot(
+      first, host: host.pointee, context: contexts.pointee, identifiers: allocator.pointee,
+      cpu: 0, asidBits: asidBits() == 16 ? 8 : 16, configuration: configuration)
+  else { return 46 }
+
+  // Each address space gets its own ASID in TTBR0_EL2[63:48] and reads its
+  // own frame; going back to the first one reuses its ASID.
+  guard
+    unsafe switchArmUserRoot(
+      first, host: host.pointee, context: contexts.pointee, identifiers: allocator.pointee,
+      cpu: 0, asidBits: asidBits(), configuration: configuration),
+    let firstID = unsafe contexts.pointee.assigned(), firstID.generation == 1,
+    firstID.identifier != 0,
+    armReadUserTranslationRootRegister() == first.physical | UInt64(firstID.identifier) << 48,
+    readUser() == markA, read(userVA) == nil, lastFault().permission
+  else { return 47 }
+  guard
+    unsafe switchArmUserRoot(
+      second, host: host.pointee, context: (contexts + 1).pointee,
+      identifiers: allocator.pointee, cpu: 0, asidBits: asidBits(),
+      configuration: configuration),
+    let secondID = unsafe (contexts + 1).pointee.assigned(), secondID.generation == 1,
+    secondID.identifier != 0, secondID.identifier != firstID.identifier,
+    armReadUserTranslationRootRegister() == second.physical | UInt64(secondID.identifier) << 48,
+    readUser() == markB
+  else { return 48 }
+  guard
+    unsafe switchArmUserRoot(
+      first, host: host.pointee, context: contexts.pointee, identifiers: allocator.pointee,
+      cpu: 0, asidBits: asidBits(), configuration: configuration),
+    armReadUserTranslationRootRegister() == first.physical | UInt64(firstID.identifier) << 48,
+    readUser() == markA, unsafe allocator.pointee.currentGeneration() == 1
+  else { return 49 }
+
+  // More address spaces than ASIDs: every other identifier word is run once
+  // on this CPU, which exhausts the generation exactly once.
+  index = 2
+  while index < contextCount {
+    _ = unsafe armAssignASID((contexts + index).pointee, from: allocator.pointee, cpu: 0)
+    index += 1
+  }
+  guard unsafe allocator.pointee.currentGeneration() == 2,
+    let last = unsafe (contexts + (contextCount - 1)).pointee.assigned(), last.generation == 2
+  else { return 50 }
+
+  // Both address spaces hold ASIDs of the old generation; each is given a
+  // new one, distinct from the other's and from the one still running, and
+  // reads its own frame.
+  guard
+    unsafe switchArmUserRoot(
+      second, host: host.pointee, context: (contexts + 1).pointee,
+      identifiers: allocator.pointee, cpu: 0, asidBits: asidBits(),
+      configuration: configuration),
+    let secondNew = unsafe (contexts + 1).pointee.assigned(), secondNew.generation == 2,
+    armReadUserTranslationRootRegister() == second.physical | UInt64(secondNew.identifier) << 48,
+    readUser() == markB
+  else { return 51 }
+  guard
+    unsafe switchArmUserRoot(
+      first, host: host.pointee, context: contexts.pointee, identifiers: allocator.pointee,
+      cpu: 0, asidBits: asidBits(), configuration: configuration),
+    let firstNew = unsafe contexts.pointee.assigned(), firstNew.generation == 2,
+    firstNew.identifier != secondNew.identifier, firstNew.identifier != 0,
+    secondNew.identifier != 0,
+    armReadUserTranslationRootRegister() == first.physical | UInt64(firstNew.identifier) << 48,
+    readUser() == markA
+  else { return 52 }
+  setPAN(0)
   return 0
 }

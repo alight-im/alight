@@ -164,6 +164,9 @@ void tarwin_aarch64_gcsb_dsync(void);
  * validated operand; the result is nonzero when the operation was known. */
 uint64_t tarwin_aarch64_tlbi(uint64_t operation, uint64_t operand);
 
+/* Drop every stage-one translation cached by this CPU alone. */
+void tarwin_aarch64_tlbi_local_all(void);
+
 /* Stage-two TLB invalidation for the VM context currently installed in
  * VTTBR_EL2. x0 is the ArmStage2TlbiOp encoding and x1 its validated operand;
  * the result is nonzero when the operation was known. */

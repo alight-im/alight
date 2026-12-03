@@ -28,4 +28,4 @@ if [ "$status" -ne 0 ]; then
 fi
 grep -Fx 'AARCH64-LIVE-TRANSLATION' "$out/qemu.log" >/dev/null
 
-echo "aarch64 live translation: kernel root, direct map, MMU enable and live edits passed"
+echo "aarch64 live translation: kernel root, direct map, MMU enable, live edits and ASID-tagged root switches passed"

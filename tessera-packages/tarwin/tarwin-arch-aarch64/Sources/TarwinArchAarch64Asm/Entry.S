@@ -2533,6 +2533,21 @@ tarwin_aarch64_tlbi:
     mov w0, #1
     ret
 
+/* Drop every stage-one translation this CPU has cached for the EL2&0 regime
+ * (VHE: `tlbi vmalle1` at EL2 with HCR_EL2.{E2H,TGE} set names that regime),
+ * without broadcasting.  Paid once per CPU when a new ASID generation starts
+ * (decision AA-050), before the CPU installs an ASID of that generation.
+ */
+.balign 16
+.globl tarwin_aarch64_tlbi_local_all
+tarwin_aarch64_tlbi_local_all:
+    bti c
+    dsb nshst
+    tlbi vmalle1
+    dsb nsh
+    isb
+    ret
+
 /* Stage-two TLB invalidation for the VM context currently installed in
  * VTTBR_EL2.  x0 is ArmStage2TlbiOp's raw value and x1 the operand produced
  * by armStage2TlbiOperand.  The barrier contract is the same as the stage-one

@@ -237,6 +237,10 @@ public struct BootstrapCPU: ~Copyable {
   private var coreLane = 0
   // The running thread holds a turn granted by a yielding sibling.
   private var coreProtected = false
+  // Section 12.8: where this queue publishes its load for wake placement.
+  private var placementBoard: SchedulerPlacementBoard? = nil
+  private var placementSlot = 0
+  private var placementPublished: UInt64 = 0
   private var executedThreadNS: UInt64 = 0
   private let initializedAt: UInt64
   private var last: UInt64
@@ -1217,6 +1221,7 @@ public struct BootstrapCPU: ~Copyable {
     }
     insertTree(i, qos: qos)
     classCounts[qos] += 1
+    publishPlacement()
     if starvationBound(UInt8(qos)) != 0 { insertAgeHeap(i, qos: qos) }
   }
 
@@ -1230,6 +1235,7 @@ public struct BootstrapCPU: ~Copyable {
     } else {
       removeTree(i, qos: qos)
       classCounts[qos] -= 1
+      publishPlacement()
       if slots[i].heapPosition != .max { removeAgeHeap(i, qos: qos) }
     }
     slots[i].heapClass = .max
@@ -1827,6 +1833,7 @@ public struct BootstrapCPU: ~Copyable {
     }
     deadlineUsedPpb -= min(deadlineUsedPpb, slots[i].reservation)
     removeRunHeap(i)
+    publishPlacement()
     clearDeadlineSlot(i)
     unlinkID(i)
     vacate(i)
@@ -2037,6 +2044,7 @@ public struct BootstrapCPU: ~Copyable {
         selection.index, continuing: selection.index != nil && selection.index == incumbent,
         now: now)
     active = admitted
+    publishPlacement()
     guard let i = admitted else {
       starvationQuantum = false
       return 0
@@ -2124,6 +2132,35 @@ public struct BootstrapCPU: ~Copyable {
     unsafe core.pointee.lanes[lane] = after
     if changed { unsafe core.pointee.unsettledMask |= core.pointee.attachedMask & ~bit }
     return run
+  }
+
+  /// Publish this queue's load on `board` slot `slot` from now on. Wake
+  /// placement then reads the board instead of this queue (section 12.8).
+  /// The board's cells outlive the queue or the queue is detached first.
+  @_semantics("tarwin.context.any")
+  public mutating func attachPlacementBoard(_ board: SchedulerPlacementBoard, slot: Int) {
+    placementBoard = board
+    placementSlot = slot
+    // The slot may hold what an earlier queue published. Claim the opposite
+    // loaded state as the previous one, so this write also sets the slot's
+    // place among the unloaded ones.
+    placementPublished = runnableLoad == 0 ? 1 : 0
+    publishPlacement()
+  }
+
+  /// Stop publishing. The slot keeps the last published state.
+  @_semantics("tarwin.context.any")
+  public mutating func detachPlacementBoard() { placementBoard = nil }
+
+  /// Publish the runnable load and whether a thread executes, when either
+  /// differs from what the board holds. Called wherever one of them changes,
+  /// so the board is exact whenever this queue's lock is free.
+  @_semantics("tarwin.context.any")
+  private mutating func publishPlacement() {
+    guard let board = placementBoard else { return }
+    placementPublished = board.publish(
+      slot: placementSlot, load: runnableLoad, running: active != nil,
+      previous: placementPublished)
   }
 
   /// Whether this queue is a hardware thread of an isolated core.
