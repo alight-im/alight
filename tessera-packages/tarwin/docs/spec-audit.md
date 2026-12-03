@@ -508,7 +508,18 @@ The goals are measured by section 34.2; see §34.
   and retirement order (`SharedVirtual.swift`, GP-043).
 - Gap: the donation and deadline paths run against a host scheduler
   observer, not blocked kernel threads on a target.
-- Evidence on a target: a mock VM only (coverage.md).
+- Evidence on a target: `conformance/check-gpu-guest.sh` boots the
+  conformance guest on the aarch64, x64 and rv64 QEMU machines and runs
+  memory charging, the device-local aperture, fences (waiters on other
+  processors, donation, cancellation, removal), GPU address spaces, the
+  user-mode queue pair across two processors with a corrupted producer
+  position, presentation deadlines, and Ember presenting through the
+  paravirtual GPU with the device model and compositor path on a second
+  processor. Emulator evidence only. The waiters there are processors
+  parked on the fence, not threads of a kernel scheduler, and
+  `gpu.doorbell-revocation` has no on-target case: the image runs without
+  an address space, so the write-only uncached mapping and its revocation
+  are evidenced only by the mock VM (coverage.md).
 
 ### §23 The hypervisor — Partial
 
