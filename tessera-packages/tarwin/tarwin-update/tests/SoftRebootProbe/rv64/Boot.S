@@ -95,9 +95,7 @@ function probe_mask
 #ifdef PROBE_OLD
 address_of probe_table, probe_table_page
 address_of probe_secondary_entry, probe_secondary
-address_of probe_bootset_start, probe_bootset
-address_of probe_bootset_end, probe_bootset_limit
-address_of probe_bootset_digest, probe_bootset_sha256
+address_of probe_train, probe_train_table
 
 /* void probe_mmu_on(table): Sv39. */
 function probe_mmu_on
@@ -124,12 +122,7 @@ probe_secondary:
 
 .section .rodata,"a",@progbits
 .balign 4096
-probe_bootset:
-    .incbin "bootset.bin"
-probe_bootset_limit:
-.balign 8
-probe_bootset_sha256:
-#include "bootset-digest.inc"
+#include "train.inc"
 #endif
 
 .section .data,"aw",@progbits
@@ -138,5 +131,5 @@ probe_evidence_words: .zero 64
 .balign 4096
 probe_table_page: .zero 4096
 .balign 16
-probe_stack_bottom: .zero 65536
+probe_stack_bottom: .zero 262144
 probe_stack_top:

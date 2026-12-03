@@ -73,7 +73,13 @@ section 12 were checked against their sources and given the sequences
 they landed at; the changes of 2721 and 2732 were folded into sections
 21 and 26 at 2732; the change of 2733, which wrote its own entries in
 sections 13 and 20 and added "Reserved extents" to TRFS.md, was read at
-2735 against sections 13.7 and 20 (see Corrections). Line numbers
+2735 against sections 13.7 and 20 (see Corrections); at 2750 section
+18 was re-read clause by clause, caller by caller (interrupt remapping,
+the exception dispatch of the linked kernel and the crash report of a
+memory error are its new entries), the changes of 2737 and 2742 were
+folded into sections 34 and 28, and the entries the changes of 2722 and
+2744 brought to sections 31 and 11 were checked against their sources.
+Line numbers
 are those of the sequence at which an entry was written. Method: every section of the specification
 was read, then each clause was searched for, ignoring letter case, in the
 sources (not the tests) of every package, and cross-checked against each package's own statement
@@ -1158,6 +1164,11 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   `Process.launch` (the application's request,
   `tarwin-syscall/providers/Sources/TarwinKernelCalls/ProcessLaunchCalls.swift`)
   is the Launcher service's to answer.
+  (This entry landed with the change, at 2744, and was read against its
+  sources at 2750: the two calls are a private bank the specification
+  does not name, recorded as EX-146 in `tarwin-syscall/decisions.md`;
+  the one conformer of `ProcessLaunchMachine` is the host test machine,
+  `tarwin-syscall/providers/Tests/TarwinCallKernelTests/Host.swift:502`.)
   **Gap.** Rule 1's memory and architecture steps (address space, loading
   through §7.2, keys, tagging mode, `vscale`, shadow-stack configuration,
   system-call range) are `ProcessLaunchMachine.prepareProcess`, which no
@@ -2137,6 +2148,119 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   that can go stale, hosted or real, and the gap above (no scheduler
   calls a switch, nothing advances or acknowledges an epoch) stands.
 
+- Re-read clause by clause, caller by caller, at 2750 (every search below
+  is over the sources, not the tests, of `tessera-packages/tarwin` and
+  `tessera-packages/tessera/build`). What the earlier entries did not say:
+  - §18.1, x64 row ("Interrupt remapping is mandatory: devices cannot
+    target arbitrary vectors") and §18.2 rule 3 ("remapped by the IOMMU").
+    **Gap: no IOMMU backend remaps interrupts.** The encodings exist in the
+    architecture package: the remappable IOAPIC entry, the VT-d
+    interrupt-remapping table entry and its writer
+    (`tarwin-arch-x64/Sources/TarwinArchX64/InterruptControllers.swift:191`,
+    `:216`, `:276`, `x64WriteInterruptRemappingEntry`). The writer has no
+    caller outside its own file (its header: "interrupt-remapping
+    invalidation and CPU placement remain composition work"), and none of
+    `tarwin-device/Sources/TarwinDevice/Vtd.swift`, `VtdScalable.swift`,
+    `AmdVi.swift`, `AmdViShared.swift` or `RiscvIommu.swift` installs an
+    interrupt-remapping table, a device-table interrupt table or MSI page
+    tables (searched for `IRTA`, `interruptRemap`, `IntTab`, `msi`; the
+    start of each VT-d unit takes over no interrupt remapping firmware
+    left, `Vtd.swift:183` and `VtdScalable.swift:147`, and installs none;
+    §19.4 already records it for AMD-Vi). The
+    admission rule that every device be interrupt-remapped is
+    `tarwin-security/Sources/TarwinSecurity/IommuSecurity.swift:46`, a
+    predicate over a flag its caller supplies. On aarch64 the equivalent
+    is the ITS device and collection tables (AA-049, above).
+  - §18.1, rv64 row: the IMSIC interrupt-file and APLIC register model is
+    `tarwin-arch-rv64/Sources/TarwinArchRv64/AIA.swift` (`RvIMSIC`, `:5`;
+    `RvAPLICRegister`, `:113`; MSI delivery mode `RvAPLICDomainConfig`,
+    `:161`), and a wired source delivered as an MSI is
+    `WiredMSI.swift:4` (`RvWiredMSI`). **Gap:** `RvWiredMSI` is named by
+    no other source, so no wired interrupt is routed through an APLIC by
+    anything but its tests; the interrupt files are driven on a target
+    only by the IPI probe (AR-054, below).
+  - §18.1, aarch64 row ("pseudo-NMI for the watchdog and profiling"):
+    `ArmGICCPUInterface.initializeForTarwin(policy:)`
+    (`tarwin-arch-aarch64/Sources/TarwinArchAarch64/ArchitecturalPrimitives.swift:581`)
+    is called by the on-target probes only (`tests/IPIProbe`, `LPIProbe`,
+    `PreemptionProbe`, the two `tarwin-sched` aarch64 scheduling probes);
+    `tessera/build/tarwin-kernel` enables no interrupt source
+    (`Sources/TarwinKernel/ArchAarch64.swift:217`), so neither the
+    watchdog (§30.2) nor a profiling interrupt (§28.3) is delivered as a
+    pseudo-NMI in the linked kernel. GICv4.1 is on the hypervisor's side
+    (`tarwin-hv/Sources/TarwinHV/GICv4.swift`, see §23).
+  - §18.3 ("`invlpgb` and `tlbsync` on x64 CPUs that support them,
+    `sinval.vma` with Svinval on rv64"): x64 operands and execution
+    `tarwin-arch-x64/Sources/TarwinArchX64/Invalidation.swift:68`,
+    `ArchitecturalPrimitives.swift:291`, `:295` over
+    `TarwinArchX64Asm/Entry.S:1988`, `:1997` (the `Entry.S:1444` cited
+    above was the line at 2180); rv64
+    `tarwin-arch-rv64/Sources/TarwinArchRv64/ArchitecturalPrimitives.swift:287`
+    (`invalidateRv64LeafTranslation`: `sinval.vma` for a leaf,
+    `sfence.vma` for a whole address space, which Svinval does not cover,
+    `:203`). **Gap, unchanged:** the three live-edit sequences
+    (`ArmLiveEditSequence`, `X64LiveEditSequence`, `RvLiveEditSequence`,
+    each port's `LiveTableEdit.swift`) are named by no source outside their
+    architecture package, so `tarwin-mm` revokes through none of them,
+    and "IPIs otherwise" has run only in the probes above.
+  - §18.4 had no entry for the three targets. "Exception entry saves the
+    interrupted context, applies the CPU's speculative-execution
+    mitigations for the transition (section 25.8), and dispatches": the
+    entry assembly saves the frame and runs the mitigation before the
+    first indirect branch or return of the entry
+    (`tarwin-arch-aarch64/Sources/TarwinArchAarch64Asm/Entry.S:1387`, the
+    per-CPU branch-history form; `tarwin-arch-x64/Sources/TarwinArchX64Asm/Entry.S:1377`,
+    user to kernel only; `tarwin-arch-rv64/Sources/TarwinArchRv64Asm/Entry.S:94`,
+    `:593`, AR-056), then calls a dispatch symbol. The classification is
+    one pure function a port: `armExceptionDisposition`
+    (`tarwin-arch-aarch64/Sources/TarwinArchAarch64/ExceptionDispatch.swift:86`),
+    `x64ExceptionDisposition` (`tarwin-arch-x64/…/ExceptionDispatch.swift:103`),
+    `rvExceptionDisposition` (`tarwin-arch-rv64/…/ExceptionDispatch.swift:68`),
+    each returning system call, interrupt, machine check, `copyFixup`
+    (the expected fault of a copy routine, §10.3), a user fault of a
+    stated kind, or `kernelPanic`. The linked kernel defines the dispatch
+    symbols
+    (`tessera/build/tarwin-kernel/Sources/TarwinKernel/ArchAarch64.swift:221`,
+    `ArchX64.swift:227`, `ArchRv64.swift:141`) and resumes a `copyFixup`.
+    **Gaps:** (a) "User faults follow section 11.4": the user-fault kinds
+    (`ArmUserExceptionKind`, `X64UserExceptionKind`, `RvUserExceptionKind`)
+    are named by no source outside the three `ExceptionDispatch.swift`
+    files, so nothing turns one into the exception delivery of §11.4;
+    the kernel halts on it, which no user thread can yet reach. (b)
+    "Kernel faults are … panics (section 30)": on `kernelPanic`, and on
+    every other disposition but `copyFixup`, the three dispatch functions
+    call `archHalt()`; `tarwin-panic` is not entered, so a kernel fault in
+    the linked image stops the processor without a panic record, a stop
+    of the other CPUs or a reboot (§30.1; the panic path's own evidence is
+    the live probe of §30). (c) the interrupt and machine-check
+    dispositions halt as well: no handler of §18.2 or §18.5 is behind
+    them.
+  - §18.5 ("Correctable memory errors are counted per page; a page whose
+    count crosses a threshold is retired"): the counters and threshold are
+    `MonitoredPageArena` (`tarwin-mm/Sources/TarwinMM/PageHealth.swift:12`).
+    **Gap:** its one user is the read-queue pin pool
+    (`tarwin-mm/Sources/TarwinMM/ReadQueuePins.swift:20`, `:71`, `:87`),
+    which answers every uncorrectable error as kernel memory
+    (`{ _ in .kernelOrUnknown }`, `:88`); the page allocator the memory
+    stage starts is not a monitored arena, nothing calls `corrected(at:)`
+    or `uncorrectable(at:)` on the pool outside tests, and the three
+    architecture classifiers above produce actions no source reads. So no
+    page of a running kernel is counted or retired.
+  - §18.5 ("the crash handler records a crash report for it (section
+    28.4) whose cause is `MemoryError` and which names the retired
+    page", TW-027). **Gap: the crash report cannot say either.** The
+    report's fixed header
+    (`tarwin-trace/Sources/TarwinTrace/CrashReport.swift:120`) carries a
+    32-bit LibTessera fault reason, the fault address, process and
+    thread; no source outside the architecture packages defines a
+    `MemoryError` cause (searched for `memoryError`: only the kernel
+    panic cause `uncorrectableMemoryError`,
+    `tarwin-panic/Sources/TarwinPanic/PanicCause.swift:14`), and the
+    format has no field for a physical page. The kernel-memory half
+    ("in kernel memory it panics") has its panic cause and diagnostic
+    (`tarwin-trace/Sources/TarwinTrace/Diagnostics.swift:50`), reached
+    by no machine-check handler (gap (c) of §18.4).
+
 ### §19 Device access and the kernel side of DeviceKit — Partial
 
 - §19.1: hardware registry and unplug
@@ -2289,7 +2413,20 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   nothing has run against hardware or an emulator's model of the
   controller, nothing builds the `I2CScopedDevice` a device driver's
   `connect` should get, and `I2CHIDEnvironment` and
-  `DesignWareI2CEnvironment` have no conformer outside the tests. What that environment needs from
+  `DesignWareI2CEnvironment` have no conformer outside the tests.
+  The `GPIO` family (DeviceKit.md 10.3), through which such a device's
+  interrupt line arrives, is `drivers/gpio/Sources/GPIOBus/GPIO.swift`
+  (decision PD-043), provided by
+  `drivers/gpio/Sources/PL061GPIO/Driver.swift` (`PL061Driver`, decision
+  PD-044): a line's interrupt is an `InterruptSourceBackend` with the
+  kernel's bind, mask and complete contract
+  (`tests/PL061GPIOTests`, on the `PL061Simulation` model and on QEMU's
+  PL061, with the model held to the emulator). Gap: no other GPIO
+  controller has a driver (the DesignWare and Intel pad controllers that
+  laptops' I2C devices use among them), `I2CHIDDriver` does not yet take
+  its interrupt from the family, nothing builds the `GPIOScopedLine` a
+  device driver's `connect` should get, and `PL061Environment` has no
+  conformer outside the tests. What that environment needs from
   firmware the platform package describes (decision PD-039): the device's
   controller, address and speed, its GPIO interrupt, and the HID
   descriptor's register (`tests/PlatformDevicesTests/I2CDescriptionTests.swift`).
@@ -3450,10 +3587,18 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   entry and exit to a `CallObserver`; `KernelCallObserver`
   (`TarwinObserveSites/Sites.swift`, OB-042) forwards them to the calling
   CPU's trace ring and the system-call hook points.
-  **Gap:** no booted kernel image constructs it yet; the scheduler,
-  system-call, block and file sites and the network filters are adapted,
-  the page-fault, interrupt, network-trace, fence and audit paths do not
-  call their report functions.
+  Page faults (from `PageFault`), interrupts (a bracket around the handler),
+  fence signals (from a signal's `FenceReply`) and the three audit events
+  (from `HandleMutation`/`MoveInstallResult`, `KernelEntitlements` and a
+  created process's KOID) have adapters in
+  `TarwinObserveSites/KernelPathSites.swift` (OB-060); the network trace is
+  a tap behind the worker's packet filters, `NetWorker.attachNetworkTrace`
+  (`TarwinObserveNet/NetworkFilters.swift`, OB-061). Tests:
+  `tarwin-trace/observe/tests/TarwinObserveSitesTests/KernelPathSites.swift`,
+  `tests/TarwinObserveNetTests/NetworkTrace.swift`.
+  **Gap:** no booted kernel image constructs it yet, so no trap handler,
+  fence call, handle-table caller, entitlement check or process creation
+  calls these adapters.
 - Network filters: `tarwin-net/Sources/TarwinNet/PacketFilter.swift`
   (packet filter, NET-026) and `EndpointFilter.swift` (endpoint filter,
   NET-034) take a handler per hook token; `NetWorker.attachPacketProbe` and
@@ -3465,8 +3610,11 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   Tests: `tarwin-trace/observe/tests/TarwinObserveNetTests/NetworkFilters.swift`.
   **Gap:** no booted kernel image registers the points and calls the attach
   functions when a probe is armed.
-- **Gap:** `tarwin-object` and `tarwin-security` raise no audit event, so
-  §27.3's security audit hook does not fire in a kernel path.
+- **Gap:** the callers of `tarwin-object`'s handle table and of
+  `tarwin-security`'s entitlement masks do not hold an observer, so §27.3's
+  security audit hook does not fire in a kernel path; the adapters they
+  call are `auditHandleCreation`, `auditEntitlementCheck` and
+  `auditProcessCreation` (OB-060).
 - Re-read clause by clause at 2645. The entries above stand (the
   searches were repeated: `tarwin_probe_current_frame` is declared only
   at `tarwin-probe/Sources/TarwinProbeEntries/Entries.swift:10`, and
@@ -3542,8 +3690,9 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   `writePanicRecord`; PN-038, PN-039), on real rings in the live probe and
   the hosted kernel. **Gap:** the linked kernel does not call it yet.
 - **Gap:** no booted kernel image constructs the observer and maps the ring
-  regions into a trace service; the interrupt, page-fault,
-  network and fence paths do not call their emit functions yet.
+  regions into a trace service; the interrupt, page-fault, network and
+  fence adapters (OB-060, OB-061) are therefore called by no kernel path
+  yet.
 - **Gaps, read at 2449:**
   - §28.1: the seventeen categories are `KernelCategory`
     (`Rings.swift:1`) and the one-compare filter is `KernelLogFilter`
@@ -3610,6 +3759,21 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
       but cycles on IBS, a non-branch event on PEBS before the baseline)
       and a second sampling session on the same CPU are sampled by the
       counter's interrupt.
+    - At 2750 (AH-041, landed at 2742): the hosted machine has a
+      performance monitoring unit as registers
+      (`tarwin-arch-hosted/Sources/TarwinArchHostedMachine/PerformanceUnit.swift`,
+      `installPerformanceUnit`, `HostedPerformanceUnit`): up to eight
+      counters of stated widths and events, overflow status and interrupt,
+      and an optional statistical profiling extension with a bounded
+      record buffer, with the members of `CounterHardware` by name; tests
+      `Tests/TarwinArchHostedMachineTests/PerformanceUnitTests.swift`.
+      **Gap:** AH-041 says "the conformance in tarwin-trace is a wrapper";
+      that wrapper does not exist. `HostedPerformanceUnit` is named by no
+      source outside `tarwin-arch-hosted`, and
+      `tarwin-trace/counters/Package.swift` does not depend on the hosted
+      package, so `CpuCounters`' multiplexing, wrap handling and precise
+      sampling have not run over it and the hosted kernel has no
+      performance session; the open items above are unchanged.
   - §28.4 rule 2 ("and to the firmware's persistent error store where one
     exists"): the store is ACPI's Error Record Serialization
     Table: a bounded instruction interpreter, the panic record framed as a
@@ -4056,7 +4220,7 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   `threadStopped`), accepts every stack as mapped, and creates processes
   through `createProcess` directly, since `Process.launch` has no kernel
   conformer (`ProcessLaunchContext`). Host evidence only.
-- At 2713: `Tests/LibTesseraNativeTests/PortKernelTests.swift` runs
+- At 2713 (landed at 2722): `Tests/LibTesseraNativeTests/PortKernelTests.swift` runs
   LibTessera's port methods (`Port.create` plain and with a ring
   descriptor, `Port.post`, `Port.wait`, `Port.cancel`, `Port.enter`, the
   ring-reading `portWait`, `portFlush` and `SubmissionRing`) over the
@@ -4158,7 +4322,9 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
 - §34.1: no suite has run on a reference device. On aarch64, x64 and rv64
   QEMU machines the conformance guest (`conformance/guest`) runs, against
   the kernel packages: 18 of the 21 §32 limit cases
-  (`conformance/check-limits-guest.sh`), eight Objects and IPC cases
+  (`conformance/check-limits-guest.sh`; 19 since 2737, which added
+  `limits.threads-default`: the two without a guest case are
+  `limits.numa-nodes` and `limits.mappings`), eight Objects and IPC cases
   (`check-objects-ipc-guest.sh`), eight Scheduling cases
   (`check-scheduling-guest.sh`), three Allocator cases
   (`check-allocator-guest.sh`), the seven Memory cases
@@ -4232,6 +4398,22 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   `kernel-bootstrap`, the rv64 one has no entry path. So no recorded
   boot passes from Tarboot into a kernel that runs a process, which is
   what every suite of §34.2 needs. Not rerun here.
+
+- At 2750 (the change of 2737, authored on 2630). The ring fuzzer holds
+  port rings to 64-byte records (`conformance/Sources/RingFuzz/Engine.swift`).
+  The acceptance catalogue has one case a row of Appendix B, and
+  `decisionCasesTrackTheNormativeAppendixBLog`
+  (`conformance/tests/AcceptanceTests/SpecLedger.swift:452`) requires the
+  set of `| TW-` rows of section 38 to equal the catalogue's.
+  **Gap: it does not at 2750.** The catalogue is
+  `(1...35)` (`conformance/Sources/Acceptance/Catalog.swift:77`);
+  section 38 has 37 rows, TW-036 and TW-037 having landed at 2716, after
+  the change was authored. Counted from the specification by script, not
+  by running the test: the expectation `Set(logged) == Set(decisionCases)`
+  (`SpecLedger.swift:466`) is false for those two rows, so
+  `AcceptanceTests` fails on main until the range is 37. A decision this
+  audit adds to Appendix B needs its case in the same change by the
+  catalogue's owner; the audit does not edit `conformance/`.
 
 ### §35 Diagnostics — Partial
 

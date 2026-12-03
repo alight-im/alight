@@ -173,9 +173,7 @@ function probe_gigabyte_pages
 #ifdef PROBE_OLD
 address_of probe_ap_stub, probe_ap_code
 address_of probe_ap_stub_end, probe_ap_code_end
-address_of probe_bootset_start, probe_bootset
-address_of probe_bootset_end, probe_bootset_limit
-address_of probe_bootset_digest, probe_bootset_sha256
+address_of probe_train, probe_train_table
 
 /* What an application processor runs after its start-up message: real mode
  * at 0x8000, counting at 0x9000 for as long as it runs. */
@@ -189,12 +187,7 @@ probe_ap_code_end:
 
 .section .rodata,"a",@progbits
 .balign 4096
-probe_bootset:
-    .incbin "bootset.bin"
-probe_bootset_limit:
-.balign 8
-probe_bootset_sha256:
-#include "bootset-digest.inc"
+#include "train.inc"
 #endif
 
 .section .data,"aw",@progbits
@@ -229,5 +222,5 @@ probe_l2:
 .endr
 #endif
 .balign 16
-probe_stack_bottom: .zero 65536
+probe_stack_bottom: .zero 262144
 probe_stack_top:

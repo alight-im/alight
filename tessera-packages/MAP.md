@@ -75,6 +75,7 @@ services, drivers, tools and apps.
 | `tarwin/drivers/ps2/` | The PC keyboard controller (8042) driver: PS/2 keyboards and mice translated to HID for the input driver, with hot-plug, lights and wake from sleep |
 | `tarwin/drivers/i2c-hid/` | The generic HID over I2C class driver (touchpads, touch screens, keyboards behind `PNP0C50` / `hid-over-i2c`) on the input driver, the `I2C` family (`I2CBus`) for device and controller drivers, and `I2CHIDSimulation`, a transaction-level Swift model of such a device for simulation tests and fuzzing |
 | `tarwin/drivers/i2c-designware/` | The Synopsys DesignWare I2C controller driver (ACPI, device-tree and Intel chipset PCI functions), which provides the `I2C` family, and `DesignWareI2CSimulation`, a register-level Swift model of the controller and devices on its wire for simulation tests |
+| `tarwin/drivers/gpio/` | The `GPIO` family (`GPIOBus`: lines and their interrupts, for controller and device drivers), the ARM PL061 GPIO controller driver, which provides it, and `PL061Simulation`, a register-level Swift model of the controller and its pins, held to QEMU's by the tests |
 
 ## Command-line tools
 

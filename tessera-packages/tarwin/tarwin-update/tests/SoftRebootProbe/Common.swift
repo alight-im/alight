@@ -9,6 +9,7 @@
 import KCore
 import TarwinBoot
 import TarwinUpdate
+import TarwinUpdateAuthority
 
 @_extern(c, "probe_putc") func probe_putc(_ byte: UInt8)
 @_extern(c, "probe_exit") func probe_exit_now(_ status: UInt64)
@@ -177,27 +178,18 @@ struct MachineSlotVariable: ProtectedSlotByteStore {
   }
 }
 
-/// The probe's boot set: a header and the kernel image. A release boot set
-/// is the signed archive of section 6.3, which `tarboot` and the security
-/// package parse; the soft-reboot sequence only needs what `TrainAuthority`
-/// reports about it.
+/// The kernel image of the boot set: the `kernel` member of the signed
+/// archive of section 6.3. The probe's kernels are flat images entered at
+/// their first byte.
 struct ProbeBootSet {
-  let entryOffset: UInt64
-  let securityVersion: UInt64
+  var entryOffset: UInt64 { 0 }
   let kernelOffset: UInt64
   let kernelSize: UInt64
-  let systemRoot: Digest256
 
   init?(_ bytes: UnsafeRawBufferPointer) {
-    guard bytes.count >= 64, bytes.loadUnaligned(as: UInt32.self) == 0x5342_5054 else { return nil }
-    entryOffset = UInt64(bytes.loadUnaligned(fromByteOffset: 4, as: UInt32.self))
-    securityVersion = bytes.loadUnaligned(fromByteOffset: 8, as: UInt64.self)
-    kernelOffset = bytes.loadUnaligned(fromByteOffset: 16, as: UInt64.self)
-    kernelSize = bytes.loadUnaligned(fromByteOffset: 24, as: UInt64.self)
-    systemRoot = Digest256(bytes, at: 32)
-    guard kernelOffset >= 64, kernelSize != 0, kernelOffset <= UInt64(bytes.count),
-      kernelSize <= UInt64(bytes.count) - kernelOffset, entryOffset < kernelSize
-    else { return nil }
+    guard let image = kernelImage(ofBootSet: bytes) else { return nil }
+    kernelOffset = UInt64(image.offset)
+    kernelSize = UInt64(image.size)
   }
 }
 

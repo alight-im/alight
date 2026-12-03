@@ -26,12 +26,13 @@ is a generic protocol.
 | `Sources/TarwinUpdate/Digest.swift` | SHA-256 and the 256-bit digest value. |
 | `Sources/TarwinUpdateAuthority` | The platform's `TrainAuthority`: a train's manifest and boot set verified by `tarboot`'s own operations against the installation's enrolled roots (UP-029). Embedded-Swift compatible. |
 | `Sources/TarwinUpdate/RecoveryReinstall.swift` | §6.5 rule 4, §30.3: recovery reinstalls a slot from a train's whole system image (UP-032). |
-| `Sources/TarwinUpdateAuthority/RunningKernel.swift` | §29.2: the kernel digest of a boot set and the running system a kernel reports (UP-031). |
+| `Sources/TarwinUpdateAuthority/RunningKernel.swift` | §29.2: the kernel digest of a boot set and the running system a kernel reports (UP-031). §29.3: where a boot set holds the kernel image soft reboot places. |
 | `Sources/TarwinTrainSigning` | Hosted: signs a manifest and a boot set with a platform key. |
 | `Sources/tarwin-changes-check` | §33.6: the build step that checks `TARWIN-CHANGES.md` for the train being built. |
 | `Sources/TarwinCallTableSource`, `Sources/tarwin-call-table-digest` | Hosted: reads `tarwin-syscall`'s generated call index and writes `RunningCallTable.swift` (UP-030); `--check` fails when it is out of date. |
 | `Sources/tarwin-update-bench` | Benchmarks; costs are printed per unit at two sizes. |
-| `tests/SoftRebootProbe` | A soft reboot on QEMU's reference machine for each ISA: an old kernel loads, verifies, measures and enters the kernel of a boot set, which checks how it was entered. |
+| `Sources/tarwin-probe-train` | Hosted: packs and signs the train the soft-reboot probe reboots into (UP-033). |
+| `tests/SoftRebootProbe` | A soft reboot on QEMU's reference machine for each ISA: an old kernel loads a signed boot set, verifies it with the platform authority, measures it and enters its kernel, which checks how it was entered. |
 
 Integration points with other kernel packages are the protocols in
 `TrainInstall.swift`, `LiveActivation.swift`, `SoftReboot.swift` and
@@ -58,6 +59,8 @@ after `KCore` and `TarwinBoot`; `TarwinUpdateAuthority` does too, after
 
 `tests/SoftRebootProbe/run.sh [aarch64] [x64] [rv64]` builds both kernels as
 kernel code and runs the soft reboot under QEMU (needs `clang`, `ld.lld`,
-`llvm-objcopy` and the QEMU system emulators on `PATH`). Its TPM and slot
-variable are models in machine memory, its boot set is a probe container and
-its interval ends when the new kernel has accepted the handoff (UP-022).
+`llvm-objcopy` and the QEMU system emulators on `PATH`). Its boot set and
+manifest are signed by `tarwin-probe-train` and verified on the machine by
+`PlatformTrainAuthority` (UP-033). Its TPM and slot variable are models in
+machine memory and its interval ends when the new kernel has accepted the
+handoff (UP-022).

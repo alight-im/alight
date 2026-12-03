@@ -9,29 +9,39 @@
 
 import KCore
 import TarwinBoot
+import Tarboot
+import TarwinSecurity
 import TarwinUpdate
+import TarwinUpdateAuthority
 
-@_extern(c, "probe_bootset_start") func probe_bootset_start() -> UInt64
-@_extern(c, "probe_bootset_end") func probe_bootset_end() -> UInt64
-@_extern(c, "probe_bootset_digest") func probe_bootset_digest() -> UInt64
+@_extern(c, "probe_train") func probe_train() -> UInt64
 @_extern(c, "tarwin_soft_reboot_install") func tarwin_soft_reboot_install(_ page: UInt64)
 
-struct ProbeAuthority: TrainAuthority {
-  func manifestAuthentic(
-    _ manifest: UnsafeRawBufferPointer, signature: UnsafeRawBufferPointer
-  ) -> Bool { false }
-  /// The probe's detached signature is the archive's SHA-256: it stands
-  /// for the boot key's signature and fails for any other archive.
-  func authenticateBootSet(_ bootSet: BootSetObjects) -> BootSetClaims? {
-    guard bootSet.signature.count == 32,
-      Digest256(bootSet.signature, at: 0) == SHA256.hash(bootSet.archive),
-      let set = ProbeBootSet(bootSet.archive)
-    else { return nil }
-    return BootSetClaims(
-      securityVersion: set.securityVersion, systemRoot: set.systemRoot, slot: .b)
-  }
-  func securityFloor() -> UInt64 { 3 }
+/// What the machine holds of the train to reboot into, as
+/// `tarwin-probe-train` signed it: slot B's boot set on boot storage, the
+/// train's manifest, and the installation's trust state.
+enum TrainObject: Int {
+  case archive, archiveSignature, manifest, manifestSignature, root, stranger, revoked, instant
 }
+func train(_ object: TrainObject) -> UnsafeRawBufferPointer {
+  let table = memory(probe_train(), 16 * 8)
+  let start = table.load(fromByteOffset: object.rawValue * 16, as: UInt64.self)
+  let end = table.load(fromByteOffset: object.rawValue * 16 + 8, as: UInt64.self)
+  return UnsafeRawBufferPointer(memory(start, Int(end - start)))
+}
+
+/// The roots this installation enrolled: one, as Tessera release.
+struct ProbeRoots: EnrolledSigningRoots {
+  let enrolled: UnsafeRawBufferPointer
+  func signerClass(ofRoot root: UnsafeRawBufferPointer) -> BootSignerClass? {
+    guard root.count == enrolled.count else { return nil }
+    for i in 0..<root.count where root[i] != enrolled[i] { return nil }
+    return .tesseraRelease
+  }
+}
+
+/// Memory the old kernel verifies signatures in.
+var authorityWork: UnsafeMutableRawBufferPointer { memory(ramBase + 0x0280_0000, 0x10_0000) }
 
 struct OldKernel: SoftRebootPlatform {
   let layout: SoftRebootLayout
@@ -56,14 +66,14 @@ struct OldKernel: SoftRebootPlatform {
 
   mutating func loadBootSet(slot: BootSlot) -> BootSetObjects? {
     guard slot == .b else { return nil }
-    let stored = memory(probe_bootset_start(), Int(probe_bootset_end() - probe_bootset_start()))
+    let stored = train(.archive)
     let loaded = memory(layout.bootSet.base, stored.count)
     for i in 0..<stored.count { loaded[i] = stored[i] }
     if corruptCopy { loaded[stored.count / 2] ^= 0x10 }
     steps |= 2
     return BootSetObjects(
       archive: UnsafeRawBufferPointer(loaded),
-      signature: UnsafeRawBufferPointer(memory(probe_bootset_digest(), 32)))
+      signature: train(.archiveSignature))
   }
 
   mutating func unloadBootSet() {
@@ -228,28 +238,37 @@ public func probeMain() -> Never {
 
   expect(startSecondary() && secondaryRunning(), 2)
 
-  // The train to reboot into.
-  let stored = UnsafeRawBufferPointer(
-    memory(probe_bootset_start(), Int(probe_bootset_end() - probe_bootset_start())))
-  guard let set = ProbeBootSet(stored) else { fail(3) }
-  let detached = UnsafeRawBufferPointer(memory(probe_bootset_digest(), 32))
-  let bootSetDigest = Digest256(detached, at: 0)
-  let kernelDigest = SHA256.hash(
-    UnsafeRawBufferPointer(
-      rebasing: stored[Int(set.kernelOffset)..<Int(set.kernelOffset + set.kernelSize)]))
+  // The train to reboot into: its manifest is authentic to the root this
+  // installation enrolled, at the trusted instant, and to no other.
+  let stored = train(.archive)
+  let instant = Int64(littleEndian: train(.instant).loadUnaligned(as: Int64.self))
+  let driver: StaticString = "drivers/virtio-blk"
+  // The boot-storage driver policy outlives every authority made from it.
+  let policy = UnsafeMutableRawPointer(bitPattern: UInt(ramBase + 0x027f_0000))!
+    .bindMemory(to: UnsafeRawBufferPointer.self, capacity: 1)
+  policy.initialize(
+    to: UnsafeRawBufferPointer(start: driver.utf8Start, count: driver.utf8CodeUnitCount))
+  guard let revocations = RevocationWireList(train(.revoked)) else { fail(3) }
+  func makeAuthority(root: TrainObject, floor: UInt64) -> PlatformTrainAuthority<ProbeRoots> {
+    guard
+      let made = PlatformTrainAuthority(
+        roots: ProbeRoots(enrolled: train(root)), trust: .certified, revocations: revocations,
+        now: instant, securityFloor: floor,
+        bootDrivers: UnsafeBufferPointer(start: policy, count: 1), work: authorityWork)
+    else { fail(4) }
+    return made
+  }
+  let authority = makeAuthority(root: .root, floor: 3)
+  expect(authority.manifestAuthentic(train(.manifest), signature: train(.manifestSignature)), 12)
+  expect(
+    !makeAuthority(root: .stranger, floor: 3).manifestAuthentic(
+      train(.manifest), signature: train(.manifestSignature)), 13)
+  guard let manifest = TrainManifest(decoding: train(.manifest)) else { fail(14) }
+  expect(manifest.train == newTrain && manifest.slot == .b, 15)
   let runningKernel = SHA256.hash(UnsafeRawBufferPointer(memory(probe_image_start(), 4096)))
-  guard let window = TrainWindow(first: oldTrain).advanced(to: newTrain),
-    let manifest = TrainManifest(
-      window: window, slot: .b, kernelChanged: true, firmwareChanged: false, tarbootChanged: false,
-      securityVersion: set.securityVersion, bootSetSize: UInt64(stored.count),
-      bootSetDigest: bootSetDigest, bootSetSignatureSize: 32,
-      bootSetSignatureDigest: SHA256.hash(detached), kernelDigest: kernelDigest, systemCallTable: runningKernel,
-      baseRoot: runningKernel, targetRoot: set.systemRoot,
-      deltaSize: UInt64(systemDeltaHeaderBytes), deltaDigest: kernelDigest)
-  else { fail(4) }
   let running = RunningSystem(
-    train: oldTrain, slot: .a, kernelDigest: runningKernel, systemCallTable: runningKernel,
-    softRebootAvailable: true)
+    train: oldTrain, slot: .a, kernelDigest: runningKernel,
+    systemCallTable: runningSystemCallTable, softRebootAvailable: true)
   let path = updatePath(manifest: manifest, running: running)
   expect(path == .softReboot, 5)
 
@@ -263,8 +282,6 @@ public func probeMain() -> Never {
     measurements: UpdateMeasurements(
       port: MachineTpm(), log: memory(logAddress, logCapacity), used: carried.logSize,
       initialSystemPCR: .init(repeating: 0), initialSoftRebootPCR: .init(repeating: 0)))
-  let authority = ProbeAuthority()
-
   // A boot set damaged on its way into reserved memory is refused before
   // anything is measured, consumed or stopped.
   kernel.corruptCopy = true
@@ -278,7 +295,27 @@ public func probeMain() -> Never {
   expect(secondaryRunning(), 11)
   put("SOFT-REBOOT-PROBE damaged boot set refused\n")
 
+  // So is one whose signer this installation never enrolled, and one below
+  // the anti-rollback floor.
   kernel.corruptCopy = false
+  kernel.appsPending = 1
+  let unenrolled = softReboot(
+    manifest: manifest, path: path, target: .b, running: running, carried: carried,
+    terminationBudget: 100_000_000, authority: makeAuthority(root: .stranger, floor: 3),
+    slots: &slots, platform: &kernel)
+  expect(unenrolled == .aborted(.bootSetSignature), 16)
+  kernel.appsPending = 1
+  let rolledBack = softReboot(
+    manifest: manifest, path: path, target: .b, running: running, carried: carried,
+    terminationBudget: 100_000_000, authority: makeAuthority(root: .root, floor: 8),
+    slots: &slots, platform: &kernel)
+  expect(rolledBack == .aborted(.bootSetRollback), 17)
+  expect(kernel.measurements.logUsed == carried.logSize && !kernel.measurements.stopped, 18)
+  for i in 0..<32 { expect(page[pcrBankOffset + 12 * 32 + i] == 0, 19) }
+  expect(slots.read() == armed, 28)
+  expect(secondaryRunning(), 29)
+  put("SOFT-REBOOT-PROBE unenrolled signer and rolled-back boot set refused\n")
+
   kernel.appsPending = 1
   let outcome = softReboot(
     manifest: manifest, path: path, target: .b, running: running, carried: carried,
