@@ -614,6 +614,49 @@ Discovery documents are small bounded records - a catalog caps at 1024
 fixed-size entries - so each fetch is one bounded pass with a hard size
 ceiling a hostile mirror cannot stream past.
 
+## Complete served-mirror validation
+
+`mirrorcheck` and `mirrordiscoverycheck` validate one release at a time, but
+a mirror is one channel whose catalog is canonical across every train and
+architecture it offers. `mirrorsitecheck` is the complete post-upload gate:
+it takes every release prefix/package pair the operator published, validates
+the served catalog, every metadata document and every object payload as one
+site.
+
+```
+tarwin-package-pack mirrorsitecheck \
+  --host <host> [--port <port>] [--root <path>] \
+  --release-prefix <path> --package <archive> \
+  [--release-prefix <path> --package <archive>]... \
+  (--release-root <root certificate DER> | --platform-root <der>)... \
+  --boot-driver <archive member path>... \
+  [--trust certified|standard] [--revocations <revocation member>] \
+  [--now <unix seconds>] [--security-floor <version>]
+```
+
+Every package authenticates end to end under installation trust before one
+served byte is accepted. Canonical TRM1 metadata is derived from each
+authenticated extraction, the canonical TRC1 catalog is derived from those
+exact metadata bytes, and the served `catalog.trc` must reproduce that
+catalog byte for byte. A foreign entry for a release the operator did not
+publish, a missing entry, a substitution, a canonical-order violation or a
+stale train fact is therefore a site validation failure rather than an
+uninspected unrelated release. Each served `<prefix>train.trm` must then
+reproduce its canonical bytes exactly. Only after the complete discovery
+surface passes are the large object payloads fetched from
+`<root>/<prefix>objects/` through the device's own HTTP/1.1 range transport
+and compared byte for byte with the authenticated extractions.
+
+`root` is the document tree's URL path, starting and ending with `/` and
+defaulting to `/`; release prefixes remain the catalog layout prefixes inside
+that tree. Input source order is irrelevant: release reports are in prefix
+byte order and the catalog is the canonical TRC1 order. The command fails
+closed on duplicate or overlapping source prefixes, a tampered metadata
+document, a missing object, one changed object byte, transport coding and
+framing violations. Validation keeps each extraction private and removes it
+on every path; the discovery proof completes before any image object is
+fetched, so a broken catalog never costs an image transfer.
+
 ## Library
 
 `TarwinPackaging` exposes `validateTrainPublication` for release CI and the
@@ -626,6 +669,8 @@ pre-upload mirror document tree,
 served-mirror distribution gate,
 `validateTrainMirrorDiscovery` for the served discovery-document chain of
 `catalog.trc` and per-release metadata,
+`validateTrainMirrorSite` for the complete served mirror channel across every
+release prefix, metadata document and object payload,
 `stageTrainMirrorRelease` and `validateTrainMirrorRelease` for the complete
 mirror document tree carrying `catalog.trc`, per-release metadata and object
 payloads,

@@ -208,7 +208,7 @@ private func mirrorDocumentParse(
 /// the connection's end. A transfer coding, a non-200 status, bytes past
 /// the declared length or a stream that grows past the discovery bound all
 /// fail closed.
-private func mirrorDocumentFetch(
+func mirrorDocumentFetch(
   host: String, port: UInt16, path: String
 ) throws -> [UInt8] {
   guard validMirrorRequestTarget(path), validMirrorRequestTarget(host) else {
