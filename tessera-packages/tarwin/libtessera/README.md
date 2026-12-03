@@ -35,6 +35,7 @@ the A.3 argument block), enters once, and decodes the result.
 | `Grants.swift` | Grants, picker, authorization, settings |
 | `Network.swift` | Endpoints; a datagram's transmit time (section 21.5, LT-024) |
 | `Streams.swift` | Devices and streams |
+| `Hypervisor.swift` | The hypervisor domain (sections 23.3 and 33 rule 5): virtual machines, guest memory, dirty log, interrupts, virtual CPUs, register sets, typed exits (LT-025 to LT-028) |
 | `Power.swift` | Power record, the power page, wake locks |
 | `Random.swift` | Per-thread generators with reseed on a generation change |
 | `Diagnostics.swift` | Log, trace, crash reporter, debug, `System.info` |
@@ -64,6 +65,11 @@ an entry (an address and a length, what `TarwinKernelCalls.EndpointIoCalls`
 admits at entry), while `TarwinNet.EndpointSyncCalls` reads 24 bytes an
 entry. The transfers pass unchanged once `TarwinNet` reads 16. (LT-023;
 `../docs/spec-audit.md` section 31).
+`HypervisorKernelTests` drives the eleven hypervisor calls through the
+kernel's providers for them (`TarwinHVCalls`) over its handle table, exit
+wire, register banks, exit completion and idle-aware run (`TarwinHV`); the
+guest and stage-two hardware are a script of exits and a set of dirty pages
+(`HypervisorKernel.swift`).
 `PortKernelTests` creates plain and ring-backed ports in the kernel's port
 pool (`TarwinIPCKernel`), posts to them, waits and sleeps on them, and
 submits operations through the rings in a Memory object: completions of
@@ -147,7 +153,8 @@ Both need `swiftc`, `clang`, `ld.lld` and `llvm-objcopy` on `PATH` (or
 
 prints the user-side cost per operation (marshalling, wire format, path
 check, entitlement lookup, uncontended lock, shared-page reads, serving a
-call, TLS layout and a whole thread spawn with its reclaim).
+call, TLS layout, a whole thread spawn with its reclaim, a virtual CPU's
+exit decode and a dirty log per page from 16 MiB to 64 GiB of guest memory).
 
-Choices made where the specification is silent are LT-001 to LT-023 in
+Choices made where the specification is silent are LT-001 to LT-028 in
 `../docs/decisions.md`.
