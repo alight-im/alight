@@ -294,7 +294,9 @@ private func ringPort(_ kernel: ObjectKernel, _ tessera: inout LibTessera<PortGa
 }
 
 /// A thread in `Port.wait` sleeps in the kernel until a completion is
-/// posted; each completion wakes one sleeper.
+/// posted; each completion wakes one sleeper. Each sleeper asks for one
+/// completion: a woken thread that had room for both could take the second
+/// before the thread woken for it runs, which would then sleep again.
 @Test func aSleepingWaitReturnsWhatIsPosted() throws {
   let kernel = ObjectKernel()
   var tessera = kernel.ports(thread: 0)
@@ -302,7 +304,7 @@ private func ringPort(_ kernel: ObjectKernel, _ tessera: inout LibTessera<PortGa
   let sleepers = (1...2).map { slot in
     Running { () -> [UInt64] in
       var mine = kernel.ports(thread: slot)
-      return (try? take(&mine, port, deadline: Deadline.never).map(\.key)) ?? []
+      return (try? take(&mine, port, max: 1, deadline: Deadline.never).map(\.key)) ?? []
     }
   }
   eventually { kernel.isBlocked(1) && kernel.isBlocked(2) }
