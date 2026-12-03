@@ -216,6 +216,23 @@ the code it would run on hardware in its host tests:
   single accesses of 1, 2, 4 or 8 bytes that reach the model once, in
   order, or are refused; `mmioOrder` is the barrier that drains
   write-combined stores; `unmapDeviceMemory` ends the mapping for good.
+- Device memory in a user address space (sections 19.3 and 22.3,
+  `UserDeviceMemory.swift`): `HostedAddressSpace.mapDevice` maps pages of
+  a device model's registers into a process, from a device offset, with
+  `.read`, `.write` or both and device or write-combining attributes: what
+  `MmioRange.map` gives a driver and, with `.write` alone, a doorbell
+  grant. `userDeviceLoad` and `userDeviceStore` are a user instruction's
+  single access on the calling CPU, which reaches the model once at its
+  width or is a fault (`takeExecutionFault`). A device page is data for
+  user instructions only: nothing is fetched from it, the kernel's user
+  copies refuse it like an unmapped address, `protect` does not change
+  it, and it never shares an address with a memory page. `unmap` takes
+  device pages with the rest; no access made after it returns reaches the
+  device, on any CPU. `offersWriteOnlyUserMappings` is whether the
+  translation hardware can refuse loads from a page mapped for stores
+  only, the fact the kernel reads before it grants a doorbell; on a
+  machine told it cannot (`setWriteOnlyUserMappings`), such a load
+  reaches the device and is counted (`writeOnlyDeviceLoadCount`).
 - Performance counters (section 28.3): each CPU has a fixed set;
   `programPerformanceCounter` starts one counting an event in user
   execution, kernel execution or both, `execute` is the CPU executing a

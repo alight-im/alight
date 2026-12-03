@@ -6,6 +6,7 @@ import TarwinPanic
 import TarwinPanicEntry
 import TarwinSched
 import TarwinTime
+import TarwinTrace
 
 // The scheduler stage of the bootstrap (Tarwin §6.7, §12.9, §17).
 //
@@ -70,6 +71,13 @@ private func bootRecord() -> UnsafeMutablePointer<BootRecord>? {
 private func kernelScheduler() -> UnsafeMutablePointer<KernelScheduler>? {
   guard let record = bootRecord() else { return nil }
   return UnsafeMutablePointer<KernelScheduler>(bitPattern: UInt(record.pointee.scheduler))
+}
+
+/// Monotonic now, for the log and trace sites (§28.1, §28.2); zero before
+/// the scheduler stage has its clock.
+func schedulerMonotonicNow() -> UInt64 {
+  guard let scheduler = kernelScheduler() else { return 0 }
+  return scheduler.pointee.clock.read(counter: archCounter())?.monotonic ?? 0
 }
 
 /// A scheduling decision that cannot be carried out is a kernel fault.
@@ -185,6 +193,7 @@ func reschedule(_ event: BootCPU.Event) -> Bool {
     archPublishThreadStackTop(scheduler.pointee.stackTops[Int(decision.next)])
   else { schedulerFault(3) }
   scheduler.pointee.switches &+= 1
+  traceContextSwitch(previous: decision.previous, next: decision.next)
   archSwitch(save: from, restore: to)
   return true
 }
@@ -192,10 +201,13 @@ func reschedule(_ event: BootCPU.Event) -> Bool {
 /// The local timer fired (on the exception stack, interrupts masked). The
 /// comparator is silenced and the decision is left to thread work, which
 /// runs on the interrupted thread's stack where a switch is allowed.
-func timerInterrupt() {
+/// `number` is the interrupt as the architecture numbers it.
+func timerInterrupt(number: UInt64) {
+  traceInterrupt(number: number, .entry)
   guard let scheduler = kernelScheduler(), archSetTimer(nil) else { schedulerFault(4) }
   scheduler.pointee.timerInterrupts &+= 1
   archRequestThreadWork()
+  traceInterrupt(number: number, .exit)
 }
 
 /// Thread work the trap exit runs on the interrupted thread's own stack
@@ -259,6 +271,10 @@ func startScheduler(_ record: UnsafeMutablePointer<BootRecord>) {
   let queue = withUnsafeMutablePointer(to: &bootQueue) { $0 }
   scheduler.initialize(to: KernelScheduler(queue: queue, clock: clock))
   record.pointee.scheduler = UInt64(UInt(bitPattern: scheduler))
+  // The log and trace rings (Observation.swift): their timestamps are this
+  // clock's, so they start here.
+  guard startObservation(record, memory: memory, layout: layout) else { return }
+  kernelLog(.boot, .info, "log and trace rings established")
 
   // The idle thread is this one. Its context is filled in by the first
   // switch away from it; the storage is made a context of this machine so
@@ -278,6 +294,7 @@ func startScheduler(_ record: UnsafeMutablePointer<BootRecord>) {
       counter: started, frequency: frequency, initialContext: UInt64(startupThreadID)),
     reschedule(.poll)
   else { return }
+  kernelLog(.sched, .info, "boot processor idle thread")
   // The idle thread (§12.7): every wake-up is an interrupt, and an
   // interrupt that makes a thread ready switches to it at the trap exit,
   // before this loop runs again.
@@ -291,6 +308,7 @@ private func kernelStartupThread() -> Never {
   archUnmaskInterrupts()
   guard let record = bootRecord() else { schedulerFault(7) }
   publishBootStage(record, .scheduled)
+  kernelLog(.sched, .info, "startup thread scheduled")
   #if TARWIN_KERNEL_PREEMPT_PROBE
     // Conformance build only (boot-check.sh preempt): two threads that
     // never yield. Each can observe the other's progress only if the timer
@@ -303,6 +321,19 @@ private func kernelStartupThread() -> Never {
     archRestoreInterrupts(token)
     preemptionProbe(slot: 0)
     publishBootStage(record, .preempted)
+    kernelLog(.sched, .info, "preemption probe finished")
+    #if TARWIN_KERNEL_OBSERVE_PROBE
+      // Conformance build only (boot-check.sh observe): with the log and
+      // both trace classes written by the probe above, fault as the
+      // fault-probe build does, unless the previous kernel left a panic
+      // record. The boot after the reset reads that record's tails.
+      if !previousPanicRecorded(),
+        let guardPage = UnsafeMutablePointer<UInt8>(
+          bitPattern: UInt(record.pointee.panic.stacks.4 - 1))
+      {
+        guardPage.pointee = 1
+      }
+    #endif
   #endif
   sleepForever()
 }

@@ -451,6 +451,60 @@ final class HostedMachineBenchmarks: XCTestCase {
     assertFlat("device map+unmap", small: small.1, large: large.1)
   }
 
+  func testUserDeviceAccessDoesNotGrowWithMappingsSpacesOrMachineSize() throws {
+    final class Register: HostedDeviceRegisters, @unchecked Sendable {
+      let value = KernelAtomicUInt64(0)
+      func load(offset: UInt64, width: Int) -> UInt64 { value.loadAcquire() }
+      func store(offset: UInt64, width: Int, value: UInt64) { self.value.storeRelease(value) }
+    }
+    func measure(cpus: Int, spaces: Int, mappings: Int) throws -> (Double, Double, Double) {
+      let machine = try XCTUnwrap(HostedMachine(cpuCount: cpus))
+      let device = Register()
+      let page = UInt(hostPageBytes())
+      let memory = GuestPages(1)
+      // Every space maps `mappings` device ranges with memory between them.
+      var made: [HostedAddressSpace] = []
+      for _ in 0..<spaces {
+        let space = HostedAddressSpace(machine: machine)
+        for index in 0..<mappings {
+          let at = UInt(index) * 4 * page
+          XCTAssertTrue(
+            space.mapDevice(
+              at, registers: device, pageCount: 2, access: [.read, .write],
+              attribute: index % 2 == 0 ? .device : .writeCombining))
+          XCTAssertTrue(space.map(at + 2 * page, host: memory.page(0), pageCount: 1, access: .read))
+        }
+        made.append(space)
+      }
+      let space = try XCTUnwrap(made.last)
+      let plain = UInt64(UInt(mappings - 2) * 4 * page)
+      let combining = UInt64(UInt(mappings - 1) * 4 * page)
+      let spare = UInt(mappings) * 4 * page
+      return try XCTUnwrap(machine.run(cpu: cpus - 1) {
+        machine.activate(space)
+        let access = nanosPerOperation(200_000) {
+          _ = machine.userDeviceStore(7, to: plain + 8, width: 4)
+          _ = machine.userDeviceLoad(from: plain + 8, width: 4)
+        }
+        let combined = nanosPerOperation(200_000) {
+          _ = machine.userDeviceStore(7, to: combining + 8, width: 4)
+        }
+        machine.mmioOrder()
+        let churn = nanosPerOperation(20_000) {
+          if space.mapDevice(spare, registers: device, pageCount: 1, access: .write) {
+            _ = space.unmap(spare, pageCount: 1)
+          }
+        }
+        return (access, combined, churn)
+      })
+    }
+    let small = try measure(cpus: 1, spaces: 1, mappings: 2)
+    let large = try measure(cpus: HostedMachine.maximumCPUCount, spaces: 16, mappings: 4_096)
+    assertFlat("user device store+load", small: small.0, large: large.0)
+    assertFlat("user write-combined store", small: small.1, large: large.1)
+    assertFlat("user device map+unmap", small: small.2, large: large.2)
+  }
+
   func testAssignedDeviceDMADoesNotGrowWithGuestMemoryDevicesOrGuestMappings() throws {
     func measure(pages: Int, devices: Int, mappings: Int) throws -> (Double, Double, Double) {
       let machine = try XCTUnwrap(HostedMachine(cpuCount: 1, lineCount: 0))

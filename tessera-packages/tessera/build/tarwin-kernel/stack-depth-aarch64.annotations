@@ -36,8 +36,11 @@ calls $e11TarwinTrace11PanicWriterV7sectionySbs5UInt8V_s6UInt64VAfHXEyAH_AFtXEtF
 
 # Spelling a section 35 code selects by subsystem through a table whose
 # address the compiler forms before the loop over the code's bytes, out of
-# the window the image reader proves; both jumps stay inside their function.
+# the window the image reader proves; the jumps stay inside their function. The second
+# symbol is the log writer with that spelling inlined, for the panic's own
+# log entry (Observation.swift).
 jumps $e11TarwinTrace0A10DiagnosticO8codeByteys5UInt8Vs6UInt64VF
+jumps $e11TarwinTrace9KernelLogV5write__3cpu2at6length4byteAA0cD11WriteResultOAA0C8CategoryO_AA0cD5LevelOs6UInt64VAPyXEAPs5UInt8VAPXEtF04$e12a50Kernel9kernelLogyy0A5Trace0A16DiagnosticReportVFs6N7VyXEfU_04$e11a6Trace9cd23V6report_3cpu2atAA0cD11jk4OAA0uvw4V_s6n10VALyXEtFs5O8VALXEfU_AA0avW0VTf1nnncncn_nTf4nnnnxn_n
 jumps $e12TarwinKernel18establishPanicPath_6layout7storage6placed12entryStorage0I5Bytes10processorsSbSpyAA10BootRecordVG_0A5Image0B13StartupLayoutVAA0mJ0VAA0m9ProcessorJ0Vs6UInt64VS2itF
 
 # __stack_chk_fail (TarwinKernelAsm/Platform.S) loads SP with the top of the

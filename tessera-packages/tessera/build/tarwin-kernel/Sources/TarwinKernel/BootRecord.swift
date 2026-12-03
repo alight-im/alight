@@ -26,6 +26,9 @@ struct BootRecord {
   /// Address of the boot processor's scheduling state (`KernelScheduler`),
   /// zero until the scheduler stage establishes it.
   var scheduler: UInt64 = 0
+  /// Address of the kernel's log and trace rings (`KernelObservation`), zero
+  /// until the scheduler stage establishes them.
+  var observation: UInt64 = 0
 }
 
 enum BootStage: UInt8 {

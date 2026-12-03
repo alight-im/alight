@@ -336,7 +336,7 @@
     case .copyFixup(let resume):
       frame.storeBytes(of: resume, toByteOffset: X64TrapLayout.rip, as: UInt64.self)
     case .interrupt where vector == UInt64(timerVector):
-      timerInterrupt()
+      timerInterrupt(number: vector)
       x64EndOfInterrupt()
     case .interrupt where vector == UInt64(spuriousVector):
       // A spurious interrupt sets no in-service bit and takes no end of

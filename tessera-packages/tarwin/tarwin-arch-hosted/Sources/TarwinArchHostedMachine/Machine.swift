@@ -314,6 +314,7 @@ public final class HostedMachine: @unchecked Sendable {
   let protected = HostedProtectedState()
   let protectionKeys = HostedKeyState()
   let deviceMemory = HostedDeviceMemoryState()
+  let userDevices = HostedUserDeviceState()
   let frequency = HostedFrequencyState()
   let thermal = HostedThermalState()
   let tagging = HostedTagState()
