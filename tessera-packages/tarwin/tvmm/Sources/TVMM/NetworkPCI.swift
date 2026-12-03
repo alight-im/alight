@@ -39,12 +39,22 @@ public struct VirtioNetProfile {
   public let checksum: Bool
   public let tso4: Bool
   public let tso6: Bool
+  /// Toward the guest (VM-057): frames whose transport checksum the guest
+  /// trusts or finishes, TCP/IPv4 packets larger than a segment, and a
+  /// packet spread over several receive buffers.
+  public let receiveChecksum: Bool
+  public let receiveTso4: Bool
+  public let mergeable: Bool
   public let linkUp: Bool
 
   public init(
     mac: [UInt8], mtu: UInt64, pairs: Int, checksum: Bool, tso4: Bool, tso6: Bool,
+    receiveChecksum: Bool = false, receiveTso4: Bool = false, mergeable: Bool = false,
     linkUp: Bool = true
   ) {
+    self.receiveChecksum = receiveChecksum
+    self.receiveTso4 = receiveTso4
+    self.mergeable = mergeable
     self.mac = mac
     self.mtu = mtu
     self.pairs = pairs
@@ -58,7 +68,10 @@ public struct VirtioNetProfile {
 /// One VM's pinned RAM and grant-scoped host link. `receiveFrame` is
 /// nonblocking and returns at most one complete frame no larger than the
 /// supplied capacity, which is the largest frame of the device's MTU; the
-/// device owns the frame from then on. `schedule` runs on the serialized VM
+/// device owns the frame from then on. The device asks through
+/// `receivePacket` (NetworkReceive.swift), which a link that leaves
+/// checksums or segmentation to the guest answers itself and every other
+/// link answers with `receiveFrame`. `schedule` runs on the serialized VM
 /// device loop: not waiting, the queue is to be resumed on a later turn;
 /// waiting on a transmit queue arms level-triggered link readiness for
 /// `resume`, and waiting on a receive queue means the link had no frame, so
@@ -74,6 +87,7 @@ public protocol NetHost: AnyObject, PinnedQueueMemory {
   func writeBytes(_ address: UInt64, _ contents: ArraySlice<UInt8>)
   func transmit(_ packet: NetTxPacket) -> NetIoAnswer
   func receiveFrame(maximumBytes: Int) -> NetFrameAnswer
+  func receivePacket(_ offer: NetRxOffer) -> NetPacketAnswer
   func schedule(queue: Int, waiting: Bool)
   func inject(message: UInt64, data: UInt32) -> Bool
   func setINTx(asserted: Bool)
@@ -200,7 +214,9 @@ struct NetSteering {
 /// offload. The control queue, which follows the last pair, carries the
 /// receive modes and address tables, the station address and the number of
 /// pairs in use; frames from the link are steered to the pair their flow was
-/// last sent on. Mergeable RX buffers, offloads toward the guest, UDP
+/// last sent on. Toward the guest (VM-057) a profile may leave the
+/// transport checksum to the guest, give TCP/IPv4 packets larger than a
+/// segment whole and spread a packet over several receive buffers. UDP
 /// fragmentation offload, ECN marking, RSS/hash reporting and VLAN
 /// filtering are outside tvmm's profile.
 public struct VirtioNet {
@@ -215,13 +231,17 @@ public struct VirtioNet {
   static let receiveModeFeature = 18
   static let multiqueueFeature = 22
   static let stationAddressFeature = 23
+  static let receiveChecksumFeature = 1
+  static let receiveTso4Feature = 7
+  static let mergeableFeature = 15
 
   public init?(
     queueSize: UInt16, vectors: UInt16, profile: VirtioNetProfile, host: any NetHost
   ) {
     guard profile.mac.count == 6, (1...Self.pairLimit).contains(profile.pairs),
       profile.mtu >= 68, profile.mtu <= 65_535,
-      (!profile.tso4 || profile.checksum), (!profile.tso6 || profile.checksum)
+      (!profile.tso4 || profile.checksum), (!profile.tso6 || profile.checksum),
+      (!profile.receiveTso4 || profile.receiveChecksum)
     else { return nil }
     let queueCount = profile.pairs * 2 + 1
     let backend = NetBackend(host, profile: profile)
@@ -232,6 +252,9 @@ public struct VirtioNet {
     if profile.tso4 { features |= 1 << 11 }
     if profile.tso6 { features |= 1 << 12 }
     if profile.pairs > 1 { features |= 1 << Self.multiqueueFeature }
+    if profile.receiveChecksum { features |= 1 << Self.receiveChecksumFeature }
+    if profile.receiveTso4 { features |= 1 << Self.receiveTso4Feature }
+    if profile.mergeable { features |= 1 << Self.mergeableFeature }
     guard
       let function = VirtioPCIFunction(
         device: 1, classCode: 0x020000, features: features,
@@ -248,8 +271,8 @@ public struct VirtioNet {
   public var activePairs: Int { backend.activePairs }
   /// The station address, which the driver may have replaced.
   public var mac: [UInt8] { backend.mac }
-  /// Frames handed to the guest on each pair's receive queue since the
-  /// device was made.
+  /// Packets handed to the guest on each pair's receive queue since the
+  /// device was made; a packet larger than a segment given whole is one.
   public var receivedFrames: [UInt64] { backend.delivered }
 
   /// The link has a frame and had none: hand it, and what follows it, to
@@ -286,18 +309,18 @@ public struct VirtioNet {
   }
 
   private static func scatter(
-    _ segments: [Segment], _ bytes: [UInt8], _ host: any NetHost
+    _ segments: [Segment], _ bytes: ArraySlice<UInt8>, _ host: any NetHost
   ) -> Bool {
     var capacity = 0
     for span in segments where span.writable { capacity += Int(span.length) }
     guard bytes.count <= capacity else { return false }
-    var done = 0
-    for span in segments where span.writable && done < bytes.count {
-      let take = min(Int(span.length), bytes.count - done)
+    var done = bytes.startIndex
+    for span in segments where span.writable && done < bytes.endIndex {
+      let take = min(Int(span.length), bytes.endIndex - done)
       host.writeBytes(span.address, bytes[done..<(done + take)])
       done += take
     }
-    return done == bytes.count
+    return done == bytes.endIndex
   }
 
   private static func checked(_ segments: [Segment], writable: Bool) -> UInt64? {
@@ -407,31 +430,30 @@ public struct VirtioNet {
     }
   }
 
-  /// Whether a receive chain can take `frame` behind its header. Nil for
-  /// a chain no frame may be written to.
-  fileprivate static func room(_ segments: [Segment], for frame: [UInt8]) -> Bool? {
-    guard let capacity = checked(segments, writable: true), capacity >= 12 + 14 else {
-      return nil
-    }
-    return UInt64(frame.count) <= capacity - 12
+  /// What a receive chain can hold, nil for one nothing may be written
+  /// to: with mergeable buffers a chain holds at least the header, without
+  /// them at least the header and the smallest frame.
+  fileprivate static func capacity(_ segments: [Segment], merged: Bool) -> Int? {
+    guard let capacity = checked(segments, writable: true), capacity >= (merged ? 12 : 12 + 14)
+    else { return nil }
+    return Int(capacity)
   }
 
-  /// Write one frame behind the device's header into a receive chain.
+  /// Write a chain's part of a packet into it.
   fileprivate static func place(
-    _ frame: [UInt8], segments: [Segment], host: any NetHost
-  ) -> QueueTransfer {
+    _ bytes: ArraySlice<UInt8>, segments: [Segment], host: any NetHost
+  ) -> Bool {
     host.withPinnedPayload(segments) {
-      var bytes: [UInt8] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0]
-      bytes.append(contentsOf: frame)
-      guard scatter(segments, bytes, host) else { return .invalid }
-      return .complete(UInt64(bytes.count))
-    }
+      scatter(segments, bytes, host) ? .complete(UInt64(bytes.count)) : .invalid
+    } == .complete(UInt64(bytes.count))
   }
 
   fileprivate static func frameLimit(_ profile: VirtioNetProfile) -> Int { Int(profile.mtu) + 18 }
   fileprivate static func deliverable(_ frame: [UInt8], _ profile: VirtioNetProfile) -> Bool {
     validFrameSize(frame.count, profile)
   }
+  /// The most chains one packet is spread over.
+  fileprivate static let mergeLimit = 256
 
   /// One command of the control queue: class, command and its data, all
   /// driver-readable, then the byte the device answers in. A command the
@@ -486,7 +508,10 @@ private final class NetBackend: VirtioPCIBackend {
   /// A frame taken from the link whose receive queue had no buffer for it
   /// yet. Frames behind it wait in the link, so order holds across queues
   /// and nothing is lost to a slow queue.
-  var held: (pair: Int, frame: [UInt8])?
+  var held: (pair: Int, packet: NetRxPacket)?
+  /// The rest of a large packet the device made plain frames of, last
+  /// first. They go before anything else the link has.
+  var spill: [NetRxPacket] = []
   var delivered: [UInt64]
   var feeding = false
 
@@ -541,6 +566,7 @@ private final class NetBackend: VirtioPCIBackend {
     filter = NetReceiveFilter()
     steering.clear()
     held = nil
+    spill = []
   }
 
   func reset() -> Bool {
@@ -670,35 +696,141 @@ private final class NetBackend: VirtioPCIBackend {
     return nil
   }
 
-  /// The next frame the guest is to have from the link, already filtered.
-  private func pull() -> [UInt8]? {
+  private var guestChecksum: Bool { accepted(VirtioNet.receiveChecksumFeature) }
+  /// A driver may take large packets only with the checksum left to it.
+  private var guestLarge: Bool { guestChecksum && accepted(VirtioNet.receiveTso4Feature) }
+
+  /// Make plain frames of a large packet: the first is returned, the rest
+  /// go before whatever the link has next. Nil for a packet no frame of
+  /// this device's MTU can be made of.
+  private func split(_ packet: NetRxPacket) -> NetRxPacket? {
+    guard let frames = NetSegmenter.frames(of: packet),
+      frames.allSatisfy({ VirtioNet.deliverable($0, profile) })
+    else { return nil }
+    spill = frames.dropFirst().reversed().map { NetRxPacket(frame: $0) }
+    return NetRxPacket(frame: frames[0])
+  }
+
+  /// The next packet the guest is to have from the link, already filtered
+  /// and in a form its driver took.
+  private func pull() -> NetRxPacket? {
+    if let next = spill.popLast() { return next }
+    let offer = NetRxOffer(
+      frameBytes: VirtioNet.frameLimit(profile), checksum: guestChecksum,
+      largeBytes: guestLarge ? NetSegmenter.largeLimit : 0)
     while true {
-      switch host.receiveFrame(maximumBytes: VirtioNet.frameLimit(profile)) {
+      switch host.receivePacket(offer) {
       case .wait: return nil
-      case .frame(let frame):
-        guard VirtioNet.deliverable(frame, profile) else { continue }
-        if accepted(VirtioNet.receiveModeFeature), !filter.accepts(frame, station: mac) {
+      case .packet(var packet):
+        if packet.large {
+          guard NetSegmenter.valid(packet) else { continue }
+        } else {
+          guard VirtioNet.deliverable(packet.frame, profile) else { continue }
+        }
+        if accepted(VirtioNet.receiveModeFeature), !filter.accepts(packet.frame, station: mac) {
           continue
         }
-        return frame
+        // What the link left to a guest that did not take it is done here.
+        if packet.large, !guestLarge {
+          guard let first = split(packet) else { continue }
+          packet = first
+        } else if packet.partial, !guestChecksum {
+          guard let frame = NetSegmenter.completed(packet) else { continue }
+          packet = NetRxPacket(frame: frame)
+        } else if packet.partial {
+          guard NetSegmenter.checksumInside(packet) else { continue }
+        }
+        return packet
       }
     }
   }
 
-  /// Move frames from the link into the receive queues until the link has
-  /// none, the queue the next frame belongs to has no buffer, or this
+  private enum Delivery {
+    /// The guest has the packet.
+    case placed
+    /// The queue has no buffers for it yet.
+    case full
+    /// No buffer of this queue will ever hold it.
+    case lost
+    /// A large packet the buffers there are cannot hold: as plain frames.
+    case divide
+    case broken
+  }
+
+  /// Give one packet to a receive queue: into the next chain, or with
+  /// mergeable buffers across as many as it needs, all taken together.
+  private func deliver(_ packet: NetRxPacket, queue: Int, layout: SplitQueueLayout) -> Delivery {
+    guard var pump = pumps[queue] else { return .broken }
+    defer { pumps[queue] = pump }
+    let merged = accepted(VirtioNet.mergeableFeature)
+    let need = 12 + packet.frame.count
+    var chains: [(head: UInt64, segments: [Segment], capacity: Int)] = []
+    var capacity = 0
+    while capacity < need {
+      if chains.count == (merged ? VirtioNet.mergeLimit : 1) {
+        // A buffer smaller than a frame of the device's MTU loses the
+        // frame, as a short buffer does on any link.
+        return packet.large ? .divide : .lost
+      }
+      switch pump.peek(layout, in: ram, memory: host, ahead: chains.count) {
+      case .broken:
+        return .broken
+      case .none:
+        // Rather than wait for buffers a guest may only give after it
+        // received something, a large packet goes as frames.
+        return chains.isEmpty || !packet.large ? .full : .divide
+      case .chain(let head, let segments):
+        guard let room = VirtioNet.capacity(segments, merged: merged) else {
+          pump.broken = true
+          return .broken
+        }
+        chains.append((head, segments, room))
+        capacity += room
+      }
+    }
+    var bytes = NetSegmenter.header(packet, buffers: chains.count)
+    bytes.append(contentsOf: packet.frame)
+    var done = 0
+    var used: [(head: UInt64, used: UInt64)] = []
+    used.reserveCapacity(chains.count)
+    for chain in chains {
+      let take = min(chain.capacity, bytes.count - done)
+      guard VirtioNet.place(bytes[done..<(done + take)], segments: chain.segments, host: host)
+      else {
+        pump.broken = true
+        return .broken
+      }
+      used.append((chain.head, UInt64(take)))
+      done += take
+    }
+    pump.complete(layout, memory: host, chains: used)
+    return .placed
+  }
+
+  /// Move packets from the link into the receive queues until the link has
+  /// none, the queue the next packet belongs to has no buffer, or this
   /// turn's share is used. A guest kick on a receive queue, the link
   /// becoming ready and a later turn all come here, so no queue has to be
-  /// kicked for another's frames to move.
+  /// kicked for another's packets to move. The driver of each queue that
+  /// was given something is told once, at the end.
   func feed() {
     guard master, let function, !feeding else { return }
     feeding = true
-    defer { feeding = false }
+    var before: [Int: UInt64] = [:]
+    defer {
+      for (queue, previous) in before {
+        guard let pump = pumps[queue] else { continue }
+        if pump.wantsInterrupt(function.common.queues[queue], memory: host, since: previous) {
+          _ = function.queueInterrupt(queue)
+        }
+      }
+      feeding = false
+    }
     var budget = Self.framesPerTurn
     while true {
       if let waiting = held {
         // Its queue may have gone since it was taken.
-        guard let pair = target(waiting.frame) else {
+        guard let pair = target(waiting.packet.frame) else {
           held = nil
           continue
         }
@@ -708,58 +840,33 @@ private final class NetBackend: VirtioPCIBackend {
           host.schedule(queue: 0, waiting: false)
           return
         }
-        guard let frame = pull() else {
+        guard let packet = pull() else {
           host.schedule(queue: 0, waiting: true)
           return
         }
-        // With no queue to take it the frame is lost.
-        guard let pair = target(frame) else { continue }
-        held = (pair, frame)
+        // With no queue to take it the packet is lost.
+        guard let pair = target(packet.frame) else { continue }
+        held = (pair, packet)
       }
-      let pair = held!.pair
+      let (pair, packet) = held!
       let queue = pair * 2
-      var pump = pumps[queue]!
-      var dry = false
-      let result = pump.notify(
-        function.common.queues[queue], in: ram, eventIndex: false, memory: host,
-        attempt: { segments in
-          while true {
-            if held == nil {
-              guard budget > 0 else { return .waitForHost }
-              guard let frame = pull() else {
-                dry = true
-                return .waitForHost
-              }
-              guard let next = target(frame) else { continue }
-              held = (next, frame)
-            }
-            guard let frame = held?.frame, held?.pair == pair else { return .waitForHost }
-            guard let room = VirtioNet.room(segments, for: frame) else { return .invalid }
-            // A buffer smaller than a frame of the device's MTU loses
-            // the frame, as a short buffer does on any link.
-            guard room else {
-              held = nil
-              continue
-            }
-            let answer = VirtioNet.place(frame, segments: segments, host: host)
-            if case .complete = answer {
-              held = nil
-              budget -= 1
-              delivered[pair] &+= 1
-            }
-            return answer
-          }
-        },
-        interrupt: { _ = function.queueInterrupt(queue) })
-      if result == .broken { pump.broken = true }
-      pumps[queue] = pump
-      if dry {
-        host.schedule(queue: 0, waiting: true)
+      if before[queue] == nil { before[queue] = pumps[queue]!.nextUsed }
+      switch deliver(packet, queue: queue, layout: function.common.queues[queue]) {
+      case .placed:
+        held = nil
+        budget -= 1
+        delivered[pair] &+= 1
+      case .lost:
+        held = nil
+      case .divide:
+        held = split(packet).map { (pair, $0) }
+      case .full:
+        // The guest's next kick on this queue comes back here.
         return
+      case .broken:
+        // The packet goes to another queue, or nowhere.
+        pumps[queue]?.broken = true
       }
-      // Out of buffers with a frame of its own held: the guest's next
-      // kick on this queue comes back here.
-      if result == .drained || result == .progress, held?.pair == pair { return }
     }
   }
 
@@ -784,8 +891,8 @@ private final class NetBackend: VirtioPCIBackend {
 
   // The link's own state (a NAT's connections, a bridge's peers) is the
   // host's and is not carried: after a restore the guest's connections
-  // find no peer and are reset, as when a router restarts. Nor is a held
-  // frame or the steering table: the frame is lost as on any link, and a
+  // find no peer and are reset, as when a router restarts. Nor are held
+  // frames or the steering table: the frames are lost as on any link, and a
   // flow is steered again by the next frame the guest sends on it.
   func stoppedState() -> [UInt8]? {
     var out = StateWriter()

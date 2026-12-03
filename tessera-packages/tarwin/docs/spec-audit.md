@@ -828,6 +828,33 @@ reading the sources.
 `decisions.md` has 1,989 distinct identifiers: four added (AH-063,
 AR-066, AX-058, LD-143), none of the 1,985 of 8240 lost (compared by
 script); AH-061 is still missing (section 38).
+At 8572 the changes under `tessera-packages/tarwin/` that landed
+between 8396 and 8572 were taken up. Folded, because they wrote no
+entry here: 8430 (AA-063, the aarch64 kernel floating-point lane) into
+sections 8 and 12; 8462 (EX-164 to EX-166, the `Clock` calls and the
+kernel's time context) into sections 10 and 17, with open question 20;
+8424 (OB-073, unattended log and trace rings) into section 28; 8514
+(PN-056 to PN-058, the recovery program's serial link and its live
+probe) into section 30; 8421 (LT-038, the Namespace row's tests
+against the kernel's file space) into section 31; 8513 (PD-089 to
+PD-091, the USB video class driver and the `Camera` family) into
+section 19. The entries the changes of 8397 (MM-218, section 14) and
+8512 (BO-080, sections 1, 5 and 6) wrote were found in place and read
+against their sources; they stand.
+Run here: `tests/KernelFloatingPointProbe/run.sh` of
+`tarwin-arch-aarch64` (passed), the tests OB-073 added to
+`tarwin-trace` (11 passed), `TimeKernelTests` with its benchmarks (14
+passed), `UsbVideoTests` (40 passed), `SerialLinkTests` (7 passed)
+and `LiveRecoveryProbe/run.sh aarch64` (the status, the export, the
+repair and the restore of slot B passed their checks on the host; the
+run was stopped after that, before the erase and the reinstall of
+both slots). Not run: the
+tests of 8397, 8421 and 8512, the rv64 half of the recovery probe.
+`decisions.md` has 1,996 distinct identifiers: seven added (AA-063,
+BO-080, LT-038, MM-218, PD-089, PD-090, PD-091), none of the 1,989 of
+8396 lost (compared by script); AH-061 is still missing (section 38).
+Main stood at 9000 when this was written; the changes of 8573 to
+9000 are not read yet, and every statement of this round is of 8572.
 Line numbers
 are those of the sequence at which an entry was written. Method: every section of the specification
 was read, then each clause was searched for, ignoring letter case, in the
@@ -3243,6 +3270,42 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   as before. The probe is not in the conformance registry, and the
   registry's emulator was not checked for FEAT_GCS here.
 
+- Folded at 8572 (AA-063, the change of 8430; read, the probe run
+  here and passed), §8.1 rule 2 ("functions marked
+  `@KernelFloatingPoint`, which bracket their use with the scheduler's
+  lazy state save (section 12.10)") with §12.10 rule 2 ("safe under
+  nesting and interrupted kernel execution; kernel floating-point
+  state must never leak into a user frame").
+  - aarch64 now has the architecture half of the bracket:
+    `ArmKernelFloatingPointLane`
+    (`tarwin-arch-aarch64/Sources/TarwinArchAarch64/KernelFloatingPoint.swift:37`),
+    a per-thread run of 528-byte, 16-aligned frames, one for each
+    depth. `enter(depth:)` (`:100`) saves the registers it finds into
+    the frame of that depth and gives the kernel code zeroed control
+    and status words (`tarwin_aarch64_fp_kernel_defaults`,
+    `Entry.S:596`); `leave(depth:)` (`:117`) puts the frame back.
+    Both run with the architected exceptions masked, so an interrupt
+    that itself enters the bracket nests at the next depth instead of
+    tearing a save. The routine is one of the twelve of
+    `floating-point.symbols`, the list the general-registers gate
+    allows.
+  - Run here: `tests/KernelFloatingPointProbe/run.sh` (QEMU, EL1),
+    which is entry "probe.aarch64.kernel-floating-point" of the
+    host-suite registry
+    (`conformance/Sources/HostSuites/Registry.swift:995`, related case
+    `sched.kernel-floating-point`). It passed.
+  - **Gaps that stand.** No source outside the package's tests and
+    probe names the lane: no aarch64 `SchedulerMachine` forwards
+    `saveUserFPForKernel` and `restoreUserFPForKernel` to it, so
+    `SchedulerHeart.enterKernelFloatingPoint` (section 12) still
+    reaches it in no composition. The depth the lane is made for is
+    the caller's; the scheduler's bound is
+    `maximumKernelFloatingPointDepth`, 8
+    (`tarwin-sched/Sources/TarwinSched/SchedulerHeart.swift:267`), and
+    nothing ties the two. x64 and rv64 have no lane. And as before, no
+    function of any composition is marked for floating point, so the
+    bracket has no subject in an image. It changes no status.
+
 ### §9 Objects, handles and rights — Mechanism
 
 - §9.2: kind codes `tarwin-object/Sources/TarwinObject/ObjectKind.swift:24`.
@@ -3874,6 +3937,21 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   `testBulkUserCopyDoesNotGrowWithMappedPages`). It changes no finding:
   the gap above (no kernel composition uses the join of the copy
   routines to the call layer) is about the hardware ports and stands.
+
+- Folded at 8572 (EX-164, the change of 8462; read, tests run here),
+  §10.2 rule 4 ("Call numbers are assigned per train by sorting
+  LibTessera's call index (LibTessera.md section 23)") with §9.4
+  (`Clock`: "Set UTC time"). `tarwin-syscall/extensions.txt` has a
+  fourth train-private bank, `@0x10400`, with `Clock.step`,
+  `Clock.slew` and `Clock.leap` (`TarwinCall.clockStep` is 66562).
+  They are not in LibTessera's call index and are not meant to be:
+  the file's first line says its operations are "not additions to the
+  LibTessera public ABI", and only the time service calls them. Rule 4
+  speaks of the index alone; the banks above it are the
+  implementation's (EX rows of `tarwin-syscall/decisions.md`), as
+  open questions 9, 14 and 20 record. The provider is `ClockCalls`
+  (`providers/Sources/TarwinKernelCalls/ClockCalls.swift:40`); what
+  it does is in section 17.
 
 ### §11 Processes, jobs and threads — Mechanism
 
@@ -5263,9 +5341,19 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     either page size, and `kernelHeapGuardPagesAndFreedLargePayloadsFault`
     drives a `KernelHeap` with the host's page protection and takes the
     fault one byte before and after a payload and on a freed one.
-    **Gap that remains:** no architecture port or linked kernel supplies
-    the three functions (the linked kernel starts no heap, IM-017), so
-    the fault has been taken on a host only.
+    Since MM-219 `TarwinMMPorts` supplies the three functions on each
+    architecture (`tarwin-mm/ports/Sources/TarwinMMPorts/KernelLargeRange*.swift`):
+    the leaf's valid or present bit is flipped in place, aarch64
+    invalidates by broadcast inside `withdraw`, x64 and rv64 invalidate
+    locally and `settle` carries the pending extent to the other
+    processors. Probes `tarwin-mm/ports/tests/LargeRangeProbe/run.sh`
+    (aarch64), `LargeRangeProbeX64/run.sh` and `LargeRangeProbeRv64/run.sh`
+    run the allocator with the kernel's tables in force under QEMU and
+    take the translation or page fault on guard pages and freed
+    payloads, including pages the processor had just translated.
+    **Gap that remains:** the linked kernel starts no heap (IM-017), so
+    no composition passes these platforms, and no carrier that reaches
+    other processors exists; the probes run on one processor.
     `retain`, `release` and `weakLoad` (`KernelHeap.swift:296`, `:303`,
     `:318`) take the same one lock as allocation (`locked`, `:219`),
     so every reference-count change of a heap object on any CPU is
@@ -6626,6 +6714,49 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   stated no time-stamp counter frequency (no CPUID leaf 15H, no
   hypervisor timing leaf, no `tsc_freq_khz`), so the measurement was
   checked against the second timer and not against a host statement.
+
+- Folded at 8572 (EX-164 to EX-166, the change of 8462; read,
+  `TimeKernelTests` and its benchmarks run here, 14 passed), §17.1
+  ("`UTC` | Wall-clock time, set only by the time service through the
+  `Clock` resource; leap seconds are smeared over 24 hours"; "The
+  time service slews UTC at most 500 ppm and steps it only at boot or
+  by explicit administrative action") with §9.4. **Two sentences
+  above are superseded:** "`TimeDetailsSource` … by no source" and
+  "no system call carries the time service's `Clock` operations".
+  - `KernelClockSpace`
+    (`tarwin-syscall/providers/Sources/TarwinTimeKernel/KernelClockSpace.swift:57`)
+    owns the one `PublishedClocks` and its time page under a lock of
+    class 27. `KernelTimeContext` (`KernelTimeContext.swift:10`)
+    conforms to `TimeCallClock`, `TimeDetailsSource` and
+    `ClockControlContext`: `Time.read` of Monotonic, Boottime and
+    Realtime reads the page as a process does, Realtime is refused
+    while UTC is unset, and the two CPU clocks come from the task
+    accounting (`TimeCallMachine`, `:18`).
+  - "set only by the time service through the `Clock` resource":
+    `ClockCalls` (`TarwinKernelCalls/ClockCalls.swift:40`) proves the
+    handle before anything else, with
+    `KernelTaskContext.proveResource(_:kind:need:)`
+    (`TarwinCallKernel/ResourceProof.swift:22`; EX-166): a handle that
+    is not a Resource is `WrongType`, a Resource that is not the
+    registered `Clock` is `AccessDenied`. Then `Clock.step`,
+    `Clock.slew` and `Clock.leap` reach `PublishedClocks.update` with
+    `.stepUTC`, `.slewUTC` and `.leap`.
+  - Read against the second sentence: the 500 ppm bound is the
+    publisher's, as recorded above; "steps it only at boot or by
+    explicit administrative action" is a rule for the service, and
+    the kernel takes a step whenever the holder of `Clock` asks for
+    one (EX-164 says so). No contradiction: the sentence's subject is
+    the time service.
+  - **Gaps that stand.** `KernelClockSpace` and `KernelTimeContext`
+    are constructed by no source outside `TimeKernelTests.swift`;
+    `check-kernel-profile.sh:120` compiles `TarwinTimeKernel` for the
+    kernel profile, and `build-kernel.sh` does not link it. No time
+    service exists and nothing registers a `Clock` resource in a
+    booted kernel, so UTC is set on no machine. The boundary table
+    below is the reading of 3717 and still lists `TimeCallClock` and
+    `TimeDetailsSource` outside its first column; they now have a
+    conformer in a package source. EX-164 to EX-166 are rows of
+    `tarwin-syscall/decisions.md` only. It changes no status.
 
 ### §18 Interrupts, exceptions and traps — Partial
 
@@ -8265,6 +8396,44 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     against a physical controller or an emulator's. The package's
     tests are in no entry of the host-suite registry (section 34).
     It changes no status.
+
+- Folded at 8572 (PD-089 to PD-091, the change of 8513; read,
+  `UsbVideoTests` run here, 40 passed), DeviceKit.md section 12.5
+  with section 6.4 ("USB video class" among the generic class drivers
+  Tessera ships) and section 18.4 (`Camera` among the system-service
+  families, whose client is "The one system service the family
+  names").
+  - DeviceKit.md 12.5 names two families for a camera, `CameraSensor`
+    (rule 1) and `ImageSignalProcessor` (rule 2), and gives a camera
+    that delivers finished frames, which a USB camera is, no
+    interface: section 18.4 names a `Camera` family and section 12.5
+    does not define it. `drivers/usb-video` gives it one
+    (`Sources/CameraDevice/Family.swift`; PD-089): formats, a stream
+    of whole frames in buffers the client gives, and the controls the
+    device answers for (PD-091). `UsbVideoDriver` (`Sources/UsbVideo`)
+    is a client of a `UsbDevice` ring session; it delivers only whole
+    frames, drops and counts a damaged one, and stamps a frame with
+    the monotonic time of the completion that carried its first
+    payload (PD-090). Its benchmark is `ScaleTests` (2 tests).
+  - Not in the specification, chosen by PD-089 to PD-091 and recorded
+    here: the family's interface, the frame rule, the stamp, and how
+    automatic exposure maps to the class's four modes. Open question
+    41 is the family that is listed and not defined; no contradiction
+    with Tarwin.md or DeviceKit.md was found. Rule 3 ("drivers cannot
+    deliver frames to any other client") is the family policy of
+    section 18.4, not something this package decides.
+  - **Gaps that stand.** `UsbVideoEnvironment` has no conformer
+    outside the package's tests ("over the driver runtime, which
+    does not exist yet", the package's README); there is no camera
+    service, so rule 3's grants and privacy indicators, and rule 4's
+    protected path, have no subject. The package's own list ("Not
+    written"): frame-based and stream-based formats (H.264, H.265),
+    still image capture, extension units, and a clock recovered from
+    the payload headers. Nothing has run against a physical camera or
+    an emulator's. The package's tests are in no entry of the
+    host-suite registry (section 34). The rows PD-089 to PD-091 of
+    `docs/decisions.md` have two cells and no reason (section 38). It
+    changes no status.
 
 ### §20 Storage — Partial
 
@@ -10130,11 +10299,18 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   fetches on all at once with each pair's receive queue carrying its
   processor's answers, and changes its receive mode and station address
   (`linuxGuestUsesAQueuePairForEachProcessor`; the device's rules are in
-  `tests/TVMMTests/NetworkControl.swift`). **Gaps that stand:** no
+  `tests/TVMMTests/NetworkControl.swift`). "With offloads", toward the
+  guest (VM-057): the machine offers `GUEST_CSUM`, `GUEST_TSO4` and
+  `MRG_RXBUF`; the NAT hands a guest that took them TCP packets of up to
+  one IPv4 datagram with the checksum left to it, the device spreads a
+  packet over the receive chains it needs and divides one the buffers
+  cannot hold (`TVMM/NetworkReceive.swift`, `NetworkPCI.swift` `deliver`,
+  `PCINotify.swift` `peek`/`complete`; rules in
+  `tests/TVMMTests/NetworkReceive.swift` and the three VM-057 tests of
+  `tests/TVMMTests/Nat.swift`). **Gaps that stand:** no
   receive-side scaling beyond automatic steering (no `RSS`/hash
-  report); no VLAN filter or announce commands; no offload toward the
-  guest (no `GUEST_CSUM`/`GUEST_TSO`, no mergeable buffers),
-  so the guest receives one MTU-sized frame per buffer; no IPv6 on the
+  report); no VLAN filter or announce commands; no large UDP or IPv6
+  packets toward the guest and no `GUEST_ANNOUNCE`; no IPv6 on the
   NAT; "bridged with the Hypervisor resource" has no attachment
   (`--net tap` is refused on the KVM backend) and `NetPolicy`
   (`Network.swift:3`) is still read by nothing; a Tessera guest has no
@@ -10372,6 +10548,20 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     `bootstrapAtVirtualBase` stands as last observed; since 2983 a
     kernel that passes that check and faults later would panic and
     reset instead (§30).
+  - Cause of that halt, read at 8030 (not rerun: `build-kernel.sh x64`
+    produced no image at 8030, see TARWIN-CHANGES "Fix, tarwin-hv kernel
+    profile"): the x64 kernel leaves the `virtual` stage only when
+    `archInstallTraps` succeeds
+    (`tessera/build/tarwin-kernel/Sources/TarwinKernel/ArchX64.swift:138`),
+    and that needs the §5.1 speculation admission
+    (`tarwin-arch-x64/Sources/TarwinArchX64/Speculation.swift:316`),
+    which refuses an Intel processor that does not report `RDCL_NO` in
+    `ARCH_CAPABILITIES`. The KVM guest sees the host's processor, and
+    the host these tests run on (family 6 model 94, no
+    `arch_capabilities`, Meltdown mitigated by page-table isolation) is
+    such a processor. The kernel is doing what §5.1 says; a Tessera
+    guest past `virtual` needs a host processor the kernel admits, not a
+    change in tvmm.
 - Folded at 6511 (FZ-025, the change of 6381; read, not run), §24.2
   Network ("NAT through the host's stack"). The fuzz target `tvmm-nat`
   (section 34) lists two open findings against `TvmmNat`
@@ -10389,6 +10579,20 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     answers a segment the guest addressed to its own address through
     the router with a reset carrying the guest's address as source.
   Neither changes the status of the section.
+  Both are fixed with VM-057 (`natNeverGivesAFrameLongerThanTheReaderAsked`,
+  `natAnswersNothingInTheGuestsOwnName` in `tests/TVMMTests/Nat.swift`);
+  the fuzz target's known-issue list
+  (`conformance/fuzz/tests/TvmmFuzzTests/TvmmNatFuzzTests.swift:7`) and
+  the README's rows still name them and are that target's to clear.
+  Run with VM-057 on this host: `linuxGuestReachesTheHostThroughTheNat`
+  (two processors, eight megabytes each way with the offloads taken) and
+  `linuxGuestKeepsItsNetworkDeviceAcrossASnapshot` pass.
+  `linuxGuestUsesAQueuePairForEachProcessor` did not finish: the guest
+  printed nothing in 100 seconds with every vCPU idle in the host, and
+  did the same with the sources of main at 8030 and with three
+  processors, so the stall is not VM-057's; its cause is not found, and
+  multi-queue with the receive offloads is therefore not shown on a
+  Linux guest.
 
 - Folded at 7266 (FZ-026, the change of 7133; read, not run), §24.4
   ("live migration between hosts"). The fuzz target `tvmm-migration`
@@ -12221,6 +12425,27 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     not a kernel with a system-call boundary. The status stays
     Partial.
 
+- Folded at 8572 (OB-073, the change of 8424; read, its tests run
+  here, 11 passed), §28.4 rule 2 ("the tail of the kernel log and
+  trace"). A ring that refuses a new record when it is full keeps the
+  oldest records, which is not a tail when no service reads it. Now a
+  ring is attended or unattended: `KernelLog.setUnattended(_:cpu:)`
+  (`tarwin-trace/Sources/TarwinTrace/LogMemory.swift:371`) and
+  `KernelTraceRings.setUnattended(_:)` (`RingMemory.swift:287`) have
+  the kernel take the oldest record itself when the ring is full, so
+  the ring holds the newest; rings start attended, where a full ring
+  loses the new record and counts it as before, so nothing changes for a
+  ring with a reader.
+  `panicRecordTails(_:_:)` (`PanicTails.swift:131`) finds the two
+  tail sections of a committed record for whoever collects it, and
+  answers nothing for a record that fails its checksum.
+  - **Gaps that stand.** `setUnattended` and `panicRecordTails` are
+    called by no source outside `tarwin-trace`'s tests. The linked
+    kernel's panic path is as read above: its log tail is the bytes
+    of the panic cause and its trace tail is empty, since it
+    constructs no rings. OB-073 is a row of
+    `tarwin-trace/decisions.md` only. It changes no status.
+
 ### §29 Updates and soft reboot — Mechanism
 
 - Package `tarwin-update` (decisions UP-001 to UP-027), host tests
@@ -13425,6 +13650,44 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   boot set exists and nothing implements the device symbols. PN-055 is
   in `tarwin-panic/decisions.md`, not in `docs/decisions.md`.
 
+- Folded at 8572 (PN-056 to PN-058, the change of 8514; read,
+  `SerialLinkTests` run here, 7 passed; `LiveRecoveryProbe/run.sh
+  aarch64` run here: the status, the export, the repair and the
+  restore of slot B passed their checks on the host, and the run was
+  stopped after that, before the erase and the reinstall of both
+  slots, the restore alone having taken 269 s on this machine),
+  §30.3 ("The recovery boot set
+  (section 6.5) can repair or reinstall both slots, erase the device
+  after confirming the user's credential, and export diagnostics").
+  - `RecoveryLink` has its first conformer that is a device:
+    `SerialRecoveryLink`
+    (`tarwin-panic/recovery/Sources/TarwinPanicRecovery/SerialLink.swift`),
+    polled, over an Arm PL011 (`PL011Port`) or a 16550
+    (`NS16550Port`); PN-056. The specification names no transport for
+    recovery, so this is the package's choice.
+  - `recovery/LiveRecoveryProbe` (PN-057) runs `RecoveryProgram` as
+    no-allocation Embedded Swift, bare on QEMU's `virt` (aarch64 at
+    EL1, rv64 in M-mode), and drives it with the real
+    `tarwin-recover` over the machine's serial port: status, export,
+    a repair, a restore of a slot from its train, an erase with a
+    wrong and then the right credential, a reinstall of both slots, a
+    restart; what the device did is read out of the machine's memory
+    and checked on the host. By its script this is every verb of
+    §30.3 on a target,
+    where the entries above had them against host models only.
+  - PN-058: recovery restores from a train's whole system image only,
+    never a delta (TW-043's editions), since it cannot assume the
+    device holds the snapshot a delta extends. Consistent with §29.1
+    as corrected.
+  - **Gaps that stand.** The probe is a program started bare, not a
+    recovery boot set (§6.5 rule 4): no recovery kernel is built or
+    booted, and the slots, device block and panic
+    record are placed in RAM by the harness, not found on storage.
+    The probe is in no entry of the host-suite registry (the entry
+    "trace.panic-recovery", `Registry.swift:831`, runs the package's
+    host tests). PN-056 to PN-058 are rows of
+    `tarwin-panic/decisions.md` only. It changes no status.
+
 ### §31 LibTessera on Tarwin — Partial
 
 - Kernel side present for objects, ports, memory, threads, time, events,
@@ -13912,6 +14175,27 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   call's form. It is a composition made by a test: the linked kernel
   still does not list `TarwinIPCKernel`, so the gap of the Time row
   stands.
+
+- Folded at 8572 (LT-038, the change of 8421; read, tests not run),
+  the Namespace row ("Kernel `Node`, `File` and `Watch` objects over
+  TRFS and file-system servers (section 20.4)").
+  `libtessera/namespace-tests/` (`LibTesseraNamespaceTests`, 14
+  tests in `NamespaceKernelTests.swift`) runs LibTessera's namespace
+  and file calls through `dispatchCall`, on the three ISAs' argument
+  conventions, into `NamespaceCalls` and `FileIoCalls` over
+  `KernelFileSpace` and a TRFS volume formatted in host memory. It
+  is a package of its own because one SwiftPM graph cannot hold both
+  `trfs/kernel` and `tarwin-ipc/kernel` (the decision's reason).
+  Before it, the row's two halves had been tested apart.
+  - **Gaps that stand**, in the test file's own words: the test
+    supplies "what no kernel composition links to the file space
+    yet", the media, the completion port's queue, the bytes of a
+    Memory object and the Namespace service's answers. Nothing
+    registers the `Namespace` resource and there is no Namespace
+    service, as above; "file-system servers" are reached by none of
+    the 14 tests. The package is in no entry of the host-suite
+    registry. LT-038's row has two cells and no reason (section 38).
+    It changes no status.
 
 ### §32 Limits — Partial
 
@@ -14999,6 +15283,19 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   AH-061 is still missing, so the gap of the count at 8116 stands,
   as do LT-034 and LT-035.
 
+- **Recounted by script at 8572.** `docs/decisions.md` has 1,996
+  distinct identifiers (1,989 at 8396, counted in the header; 1,985
+  at 8240). Added since 8396: AA-063, BO-080, LT-038, MM-218, PD-089,
+  PD-090, PD-091. None was lost. AH-061, LT-034 and LT-035 are still
+  not rows. **Form:** the rows LT-038, PD-089, PD-090 and PD-091 have
+  two cells, the identifier and the decision, where Appendix B's
+  table is "| Id | Decision | Reason |"; LT-038 gives its reason
+  inside the decision cell, the three PD rows give none. Decisions
+  that landed since 8396 in a package's own file and not in
+  `docs/decisions.md`: OB-073 (`tarwin-trace/decisions.md`), EX-164
+  to EX-166 (`tarwin-syscall/decisions.md`), PN-056 to PN-058
+  (`tarwin-panic/decisions.md`).
+
 ## Boundary protocols and what conforms to them
 
 Read at main sequence 2449; the table was made again by script at 3717
@@ -15342,6 +15639,13 @@ is the later reading.
    (`PublishedClocks.update` with `.stepUTC`, `.slewUTC`, `.leap`). The
    same shape as questions 9 and 14, and not changed for their reason:
    the numbering is LibTessera's contract.
+   Since 8462 (EX-164) the kernel side has numbers: `Clock.step`,
+   `Clock.slew` and `Clock.leap` in the train-private bank `0x10400`
+   of `tarwin-syscall/extensions.txt`, outside LibTessera's index,
+   authorized by the `Clock` resource (section 17). That is an
+   answer in code, not in the specification: §10 still names no
+   place for calls that only a system service makes, and
+   16-libtessera.md still has none for the time service.
 
 21. Families beyond those DeviceKit.md names. DeviceKit.md covers "every
    device a Tessera system can have, through families for every device
@@ -15733,5 +16037,18 @@ is the later reading.
    the creating process's record, released when the object dies, or
    in the handle table), which is the object and timer owners' to
    record as a decision.
+
+41. The `Camera` family. DeviceKit.md section 18.4 lists `Camera`
+   among the system-service families and section 6.4 ships a "USB
+   video class" driver, but section 12.5 defines only `CameraSensor`
+   (rule 1) and `ImageSignalProcessor` (rule 2), the two halves of a
+   camera whose frames the system processes. A camera that delivers
+   finished frames (USB video, a virtual machine's camera) fits
+   neither, and no section says what family its driver implements or
+   what the camera service reads from it. `drivers/usb-video` defines
+   a `Camera` family for it (PD-089, section 19). Not changed in
+   DeviceKit.md: the interface is a design choice (formats, frame
+   delivery, controls) that the first driver has made alone, with no
+   camera service yet to be its other side.
 
 End of the audit.

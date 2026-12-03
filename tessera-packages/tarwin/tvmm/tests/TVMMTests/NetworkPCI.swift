@@ -68,6 +68,18 @@ final class NetPort: QueueTestRAM, NetHost {
     if !incoming.isEmpty { return .frame(incoming.removeFirst()) }
     return receiveAnswer
   }
+  /// Packets of a link that leaves work to the guest; they go before
+  /// `incoming`. What the device said it takes each time it asked.
+  var incomingPackets: [NetRxPacket] = []
+  var offers: [NetRxOffer] = []
+  func receivePacket(_ offer: NetRxOffer) -> NetPacketAnswer {
+    offers.append(offer)
+    if !incomingPackets.isEmpty { return .packet(incomingPackets.removeFirst()) }
+    switch receiveFrame(maximumBytes: offer.frameBytes) {
+    case .wait: return .wait
+    case .frame(let frame): return .packet(NetRxPacket(frame: frame))
+    }
+  }
   func schedule(queue: Int, waiting: Bool) { self.waiting.append((queue, waiting)) }
   func inject(message: UInt64, data: UInt32) -> Bool { false }
   func setINTx(asserted: Bool) { line = asserted }
