@@ -55,7 +55,12 @@
  * aligned per-CPU exception-stack top, eight the entry-owned nesting count,
  * sixteen the system-call kernel-stack top, twenty-four entry scratch for the
  * user stack pointer, and thirty-two/forty the user SS/CS facts the composition
- * installs with its GDT and STAR/MSR setup.
+ * installs with its GDT and STAR/MSR setup.  Forty-eight is this CPU's
+ * X64EntrySpeculationControl word (Tarwin section 25.8): bit 0 selects the
+ * short and bit 4 the long branch-history clearing sequence, bit 1 return
+ * stack filling, bit 2 a predictor barrier with the IA32_PRED_CMD value in
+ * bits 31:24, and bit 3 IBRS switched at the boundary with the kernel's
+ * IA32_SPEC_CTRL value in bits 47:32 and the user's in bits 63:48.
  */
 .equ TARWIN_X64_PERCPU_EXCEPTION_TOP, 0
 .equ TARWIN_X64_PERCPU_EXCEPTION_NESTING, 8
@@ -63,6 +68,29 @@
 .equ TARWIN_X64_PERCPU_USER_RSP, 24
 .equ TARWIN_X64_PERCPU_USER_SS, 32
 .equ TARWIN_X64_PERCPU_USER_CS, 40
+.equ TARWIN_X64_PERCPU_SPECULATION, 48
+
+.equ TARWIN_X64_SPECULATION_HISTORY_SHORT, 1
+.equ TARWIN_X64_SPECULATION_RETURN_STACK, 2
+.equ TARWIN_X64_SPECULATION_BARRIER, 4
+.equ TARWIN_X64_SPECULATION_IBRS, 8
+.equ TARWIN_X64_SPECULATION_HISTORY_LONG, 16
+.equ TARWIN_X64_RETURN_STACK_ENTRIES, 32
+
+/* On the way back to user mode, give IA32_SPEC_CTRL the user's value when
+ * this CPU switches IBRS at the boundary.  Kernel GS must still be active.
+ * Clobbers rax, rcx and rdx, which every caller restores afterwards.
+ */
+.macro TARWIN_X64_SPECULATION_EXIT
+    mov %gs:TARWIN_X64_PERCPU_SPECULATION, %rax
+    test $TARWIN_X64_SPECULATION_IBRS, %al
+    je 771f
+    shr $48, %rax
+    xor %edx, %edx
+    mov $0x48, %ecx                 /* IA32_SPEC_CTRL */
+    wrmsr
+771:
+.endm
 
 .equ TARWIN_X64_SYSCALL_VECTOR, 256
 
@@ -458,7 +486,9 @@ tarwin_x64_context_init:
 
 /* Process-boundary form of the machine-context switch.  IA32_PRED_CMD.IBPB
  * is written before the outgoing thread's state leaves the predictor pipeline
- * domain and before the incoming thread can execute; the actual register and
+ * domain and before the incoming thread can execute, and the return stack
+ * buffer is then overwritten, because IBPB is not guaranteed to clear return
+ * predictions on every CPU; the actual register and
  * XSAVE transition then remains exactly the ordinary primitive.  Availability
  * is machine evidence owned by the scheduler composition: this entry must only
  * be selected when CPUID proves IBPB.  WRMSR clobbers only ecx/eax/edx, so the
@@ -477,6 +507,7 @@ tarwin_x64_context_switch_process:
     mov $1, %eax                 /* IBPB */
     xor %edx, %edx
     wrmsr
+    call tarwin_x64_fill_return_stack   /* IBPB need not clear return predictions */
     jmp tarwin_x64_context_switch
 9:  ud2
 
@@ -569,6 +600,7 @@ tarwin_x64_context_switch_process_xsave:
     mov $1, %eax                 /* IBPB */
     xor %edx, %edx
     wrmsr
+    call tarwin_x64_fill_return_stack   /* clobbers rax and ecx only */
     mov %r9, %rdx
     mov %r10, %rcx
     jmp tarwin_x64_context_switch_xsave
@@ -1125,6 +1157,19 @@ tarwin_x64_exception_common:
     xor %edx, %edx
     xsave64 TARWIN_X64_FRAME_XSAVE(%rsp)
 
+    /* Section 25.8, user to kernel.  Everything executed so far is straight
+     * code and direct branches; the mitigations run here, with the whole
+     * interrupted state saved, before the first return or indirect branch
+     * the kernel executes on behalf of this entry.  A nested kernel entry
+     * crosses no boundary and skips them.
+     */
+    cmpq $0, TARWIN_X64_FRAME_FROM_USER(%rsp)
+    je 3f
+    mov %gs:TARWIN_X64_PERCPU_SPECULATION, %rbx
+    test %ebx, %ebx
+    je 3f
+    call tarwin_x64_entry_speculation
+3:
     mov %rsp, %rdi
     mov TARWIN_X64_FRAME_VECTOR(%rsp), %rsi
     call tarwin_x64_exception_dispatch
@@ -1149,6 +1194,10 @@ tarwin_x64_exception_common:
     mov TARWIN_X64_FRAME_SS(%rsp), %rax
     mov %rax, TARWIN_X64_FRAME_IRET + 32(%rsp)
 
+    cmpq $0, TARWIN_X64_FRAME_FROM_USER(%rsp)
+    je 4f
+    TARWIN_X64_SPECULATION_EXIT
+4:
     mov $7, %eax
     xor %edx, %edx
     xrstor64 TARWIN_X64_FRAME_XSAVE(%rsp)
@@ -1174,6 +1223,98 @@ tarwin_x64_exception_common:
     mov TARWIN_X64_FRAME_RAX(%rsp), %rax
     lea TARWIN_X64_FRAME_IRET(%rsp), %rsp
     iretq
+
+/* Apply this CPU's user-to-kernel mitigations.  rbx is the nonzero
+ * X64EntrySpeculationControl word; rax, rcx and rdx are clobbered.  The
+ * return of this function is predicted by the entry its own call pushed, so
+ * calling it adds no return the user could have steered.
+ */
+.balign 16
+.type tarwin_x64_entry_speculation, @function
+tarwin_x64_entry_speculation:
+    test $TARWIN_X64_SPECULATION_IBRS, %bl
+    je 1f
+    mov %rbx, %rax
+    shr $32, %rax
+    movzwl %ax, %eax
+    xor %edx, %edx
+    mov $0x48, %ecx                 /* IA32_SPEC_CTRL: the kernel's value */
+    wrmsr
+1:  test $TARWIN_X64_SPECULATION_BARRIER, %bl
+    je 2f
+    mov %ebx, %eax
+    shr $24, %eax
+    xor %edx, %edx
+    mov $0x49, %ecx                 /* IA32_PRED_CMD */
+    wrmsr
+2:  test $(TARWIN_X64_SPECULATION_HISTORY_SHORT | TARWIN_X64_SPECULATION_HISTORY_LONG), %bl
+    je 3f
+    mov $5, %ecx                    /* short sequence: 5 outer, 5 inner */
+    mov $5, %edx
+    test $TARWIN_X64_SPECULATION_HISTORY_LONG, %bl
+    je 21f
+    mov $12, %ecx                   /* long sequence: 12 outer, 7 inner */
+    mov $7, %edx
+21: call tarwin_x64_clear_branch_history
+3:  test $TARWIN_X64_SPECULATION_RETURN_STACK, %bl
+    je 4f
+    call tarwin_x64_fill_return_stack
+4:  ret
+
+/* The vendor's software sequence that overwrites the branch history buffer:
+ * ecx outer iterations, each one call and edx taken jumps.  The calls nest,
+ * one return address per outer iteration, and unwind through matching
+ * returns, so the stack and the shadow stack end where they began.
+ * Clobbers eax and ecx.
+ */
+.balign 16
+.type tarwin_x64_clear_branch_history, @function
+tarwin_x64_clear_branch_history:
+    call 1f
+    lfence
+    ret
+1:  call 2f
+    ret
+2:  mov %edx, %eax
+3:  jmp 4f
+    nop
+4:  sub $1, %eax
+    jnz 3b
+    sub $1, %ecx
+    jnz 1b
+    ret
+
+/* Overwrite every entry of the return stack buffer with the address of a
+ * speculation trap.  Each call pushes one return address that is never
+ * returned to; the stack pointer, and the shadow-stack pointer when
+ * supervisor shadow stacks are on (RDSSP leaves rax zero otherwise), are
+ * then moved back over them.  Clobbers rax and ecx.
+ */
+.balign 16
+.globl tarwin_x64_fill_return_stack
+.type tarwin_x64_fill_return_stack, @function
+tarwin_x64_fill_return_stack:
+    endbr64
+    mov $(TARWIN_X64_RETURN_STACK_ENTRIES / 2), %ecx
+1:  call 3f
+2:  pause
+    lfence
+    jmp 2b
+3:  call 5f
+4:  pause
+    lfence
+    jmp 4b
+5:  dec %ecx
+    jnz 1b
+    add $(TARWIN_X64_RETURN_STACK_ENTRIES * 8), %rsp
+    xor %eax, %eax
+    rdsspq %rax
+    test %rax, %rax
+    je 6f
+    mov $TARWIN_X64_RETURN_STACK_ENTRIES, %eax
+    incsspq %rax
+6:  lfence
+    ret
 
 .type tarwin_x64_bad_percpu, @function
 tarwin_x64_bad_percpu:
@@ -1223,6 +1364,8 @@ tarwin_x64_iret_frame:
     mov %r10, %rsi
     mov %rsi, %gs:TARWIN_X64_PERCPU_SYSCALL_TOP
     mov %rdi, %rsp
+    /* FROM_USER was checked to be one above: this is always a user return. */
+    TARWIN_X64_SPECULATION_EXIT
     mov TARWIN_X64_FRAME_FROM_USER(%rsp), %rax
     test %rax, %rax
     je 2f

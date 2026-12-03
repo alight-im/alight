@@ -93,8 +93,15 @@ final class DatagramTests: XCTestCase {
     check(42, 0x80, .unsupported)
     check(42, 0xc0, .unsupported)
     check(40, 0, .invalid)
-    check(6, 60, .unsupported)
-    check(48, 43, .unsupported)
+    // A second Destination Options header is legal in any position
+    // (RFC 8200 §4.1), so the datagram behind two of them is delivered.
+    var twice = darwinUDP
+    twice[6] = 60
+    guard case .accepted = decodeUdp(twice) else {
+      return XCTFail("repeated destination options blocked delivery")
+    }
+    // A Routing header that runs past the payload is malformed.
+    check(48, 43, .invalid)
     check(48, 44, .fragment)
     check(48, 50, .unsupported)
     check(64, 0, .invalid)

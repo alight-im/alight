@@ -14,22 +14,35 @@ public struct GroupMembership: Equatable {
     case leave(group: [UInt8], packet: [UInt8])
   }
   private struct Group: Equatable {
-    var address: [UInt8]
+    /// Join order, for a stable membership listing and report order.
+    var order: UInt64
     /// Deadline of a query-response report not yet sent.
     var pending: UInt64?
+    /// Deadline of the one repeat of the unsolicited join report, so one
+    /// loss does not cost membership until the next query.
+    var retry: UInt64?
     /// We transmitted the most recent report heard for this group.
     var lastReporter = false
   }
   private let family: IpFamily
   /// Interface source address: primary IPv4 or link-local IPv6.
-  private let source: [UInt8]
-  private var groups: [Group] = []
-  /// Robustness: reports are repeated once after a short interval so one
-  /// loss does not cost membership until the next query.
-  private struct Retry: Equatable {
-    var group: [UInt8], deadline: UInt64
+  public private(set) var source: [UInt8]
+  /// Joined groups by address: join, leave, suppression and group-specific
+  /// queries each read one entry however many groups the host has joined.
+  private var groups: [[UInt8]: Group] = [:]
+  private var joins: UInt64 = 0
+  private struct Due: Equatable {
+    var deadline: UInt64
+    var group: [UInt8]
   }
-  private var retransmit: [Retry] = []
+  /// Owed deadlines as a binary min-heap. An entry whose group has since
+  /// left, been suppressed or been given an earlier deadline stays until
+  /// its time comes and is then discarded, so the timer reads only what
+  /// has come due.
+  private var due: [Due] = []
+  /// No pending report or repeat is due before this time; nil when none is
+  /// owed. It may be earlier than the true minimum, never later.
+  public var nextDeadline: UInt64? { due.first?.deadline }
 
   public init?(family: IpFamily, source: [UInt8]) {
     let width = family == .v4 ? 4 : 16
@@ -38,7 +51,46 @@ public struct GroupMembership: Equatable {
     self.source = source
   }
   /// Joined group addresses, in join order.
-  public var membership: [[UInt8]] { groups.map { $0.address } }
+  public var membership: [[UInt8]] {
+    groups.sorted { $0.value.order < $1.value.order }.map { $0.key }
+  }
+  public var isEmpty: Bool { groups.isEmpty }
+
+  /// Replace the source address later reports carry. False for a wrong width.
+  @discardableResult
+  public mutating func setSource(_ address: [UInt8]) -> Bool {
+    guard address.count == source.count else { return false }
+    source = address
+    return true
+  }
+
+  private mutating func owe(_ deadline: UInt64, _ group: [UInt8]) {
+    due.append(Due(deadline: deadline, group: group))
+    var child = due.count - 1
+    while child > 0 {
+      let parent = (child - 1) / 2
+      guard due[child].deadline < due[parent].deadline else { break }
+      due.swapAt(child, parent)
+      child = parent
+    }
+  }
+  private mutating func takeDue() -> Due {
+    let top = due[0]
+    let last = due.removeLast()
+    guard !due.isEmpty else { return top }
+    due[0] = last
+    var parent = 0
+    while true {
+      let left = 2 * parent + 1
+      guard left < due.count else { break }
+      let right = left + 1
+      let least = right < due.count && due[right].deadline < due[left].deadline ? right : left
+      guard due[least].deadline < due[parent].deadline else { break }
+      due.swapAt(parent, least)
+      parent = least
+    }
+    return top
+  }
 
   private func multicast(_ group: [UInt8]) -> Bool {
     let width = family == .v4 ? 4 : 16
@@ -112,21 +164,28 @@ public struct GroupMembership: Equatable {
   /// Join a group. The first membership emits an unsolicited report and
   /// arms one retransmission; repeated joins are idempotent.
   public mutating func join(_ group: [UInt8], at now: UInt64) -> [Message] {
-    guard multicast(group), !groups.contains(where: { $0.address == group }) else { return [] }
-    groups.append(Group(address: group, lastReporter: true))
-    retransmit.append(Retry(group: group, deadline: now + 1_000_000_000))
+    guard multicast(group), groups[group] == nil else { return [] }
+    let retry = now.addingReportingOverflow(1_000_000_000)
+    let deadline = retry.overflow ? UInt64.max : retry.partialValue
+    groups[group] = Group(order: joins, retry: deadline, lastReporter: true)
+    joins &+= 1
+    owe(deadline, group)
     return [.report(group: group, packet: reportPacket(group))]
   }
   /// Leave a group. RFC 2236/2710: the leave message is owed only when we
   /// were the last host to report — a silent host never claims the group's
   /// absence while neighbors may still listen.
   public mutating func leave(_ group: [UInt8]) -> [Message] {
-    guard let i = groups.firstIndex(where: { $0.address == group }) else { return [] }
-    let wasReporter = groups[i].lastReporter
-    groups.remove(at: i)
-    retransmit.removeAll { $0.group == group }
-    guard wasReporter else { return [] }
+    guard let left = groups.removeValue(forKey: group) else { return [] }
+    if groups.isEmpty { due.removeAll() }
+    guard left.lastReporter else { return [] }
     return [.leave(group: group, packet: leavePacket(group))]
+  }
+  /// Drop a group without telling the link. The routers' own membership
+  /// timeout ends delivery.
+  public mutating func forget(_ group: [UInt8]) {
+    groups.removeValue(forKey: group)
+    if groups.isEmpty { due.removeAll() }
   }
 
   // MARK: wire input
@@ -170,42 +229,64 @@ public struct GroupMembership: Equatable {
     _ only: [UInt8]?, at now: UInt64, maxResp: UInt64, random: (UInt64) -> UInt64
   ) -> [Message] {
     guard maxResp > 0 else { return [] }
-    for i in groups.indices {
-      guard only == nil || groups[i].address == only else { continue }
-      // A query that arrives while a report is pending merely tightens the
-      // deadline; it never postpones an answer already owed sooner.
-      let deadline = now + random(maxResp)
-      if let pending = groups[i].pending, pending <= deadline { continue }
-      groups[i].pending = deadline
+    // A query that arrives while a report is pending merely tightens the
+    // deadline; it never postpones an answer already owed sooner. The delay
+    // is clamped to the query's own bound, so no random source can push a
+    // deadline past it or overflow the clock.
+    func answer(_ group: [UInt8]) {
+      guard var entry = groups[group] else { return }
+      let delay = min(random(maxResp), maxResp)
+      let sum = now.addingReportingOverflow(delay)
+      let deadline = sum.overflow ? UInt64.max : sum.partialValue
+      if let pending = entry.pending, pending <= deadline { return }
+      entry.pending = deadline
+      groups[group] = entry
+      owe(deadline, group)
+    }
+    if let only {
+      answer(only)
+    } else {
+      // A general query is answered for every group: its cost is the
+      // number of groups it asks about.
+      for group in groups.keys { answer(group) }
     }
     return []
   }
   private mutating func suppress(_ group: [UInt8]) -> [Message] {
-    guard let i = groups.firstIndex(where: { $0.address == group }) else { return [] }
-    groups[i].pending = nil
-    groups[i].lastReporter = false
+    guard var entry = groups[group] else { return [] }
+    entry.pending = nil
+    entry.lastReporter = false
+    groups[group] = entry
     return []
   }
 
   /// Timer pump: due query responses transmit, join retransmissions fire
-  /// once. Every report sent marks us last reporter until suppressed.
+  /// once. Every report sent marks us last reporter until suppressed. The
+  /// cost is the number of deadlines that have come due, whatever the
+  /// number of joined groups.
   public mutating func timer(at now: UInt64) -> [Message] {
-    var out: [Message] = []
-    for i in groups.indices {
-      if let pending = groups[i].pending, now >= pending {
-        groups[i].pending = nil
-        groups[i].lastReporter = true
-        out.append(.report(group: groups[i].address, packet: reportPacket(groups[i].address)))
+    var reports: [(order: UInt64, group: [UInt8])] = []
+    var reported: Set<[UInt8]> = []
+    while let first = due.first, now >= first.deadline {
+      let item = takeDue()
+      guard var entry = groups[item.group] else { continue }
+      var fired = false
+      if entry.pending == item.deadline {
+        entry.pending = nil
+        fired = true
       }
-    }
-    let due = retransmit.filter { now >= $0.deadline }
-    retransmit.removeAll { now >= $0.deadline }
-    for d in due where groups.contains(where: { $0.address == d.group }) {
-      if let i = groups.firstIndex(where: { $0.address == d.group }) {
-        groups[i].lastReporter = true
+      if entry.retry == item.deadline {
+        entry.retry = nil
+        fired = true
       }
-      out.append(.report(group: d.group, packet: reportPacket(d.group)))
+      guard fired else { continue }
+      entry.lastReporter = true
+      groups[item.group] = entry
+      // One report answers both a query and a repeat that fall together.
+      guard reported.insert(item.group).inserted else { continue }
+      reports.append((entry.order, item.group))
     }
-    return out
+    reports.sort { $0.order < $1.order }
+    return reports.map { .report(group: $0.group, packet: reportPacket($0.group)) }
   }
 }

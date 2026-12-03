@@ -145,8 +145,34 @@ public final class NetPump {
   private var reassembler = IpReassembler()!
   /// IGMP/MLD host state per interface, keyed by interface number. Created
   /// lazily on first join; reports and leaves emit paced like all egress.
-  private var memberships: [UInt64: GroupMembership] = [:]
-  private var membershipFamily: [UInt64: IpFamily] = [:]
+  private struct MembershipKey: Hashable {
+    var interface: UInt64
+    var family: IpFamily
+  }
+  private struct GroupHolderKey: Hashable {
+    var interface: UInt64
+    var group: [UInt8]
+  }
+  private var memberships: [MembershipKey: GroupMembership] = [:]
+  /// How many endpoints hold each group on each interface. The interface
+  /// reports a group when its first endpoint joins and leaves it when its
+  /// last endpoint does.
+  private var groupHolders: [GroupHolderKey: Int] = [:]
+  /// Uniform value in [0, bound) for query-response delays (RFC 2236 §3,
+  /// RFC 2710 §4). Composition installs its entropy source; the default
+  /// spreads responses without one.
+  public var membershipRandom: ((UInt64) -> UInt64)?
+  private var membershipSequence: UInt64 = 0x9e37_79b9_7f4a_7c15
+  private func membershipDelay(_ bound: UInt64) -> UInt64 {
+    guard bound > 0 else { return 0 }
+    if let membershipRandom { return membershipRandom(bound) % bound }
+    // SplitMix64 step: spreads responses when no entropy source is set.
+    membershipSequence &+= 0x9e37_79b9_7f4a_7c15
+    var z = membershipSequence
+    z = (z ^ (z >> 30)) &* 0xbf58_476d_1ce4_e5b9
+    z = (z ^ (z >> 27)) &* 0x94d0_49bb_1331_11eb
+    return (z ^ (z >> 31)) % bound
+  }
   /// ICMP error generation rate limiter (RFC 1122/4443 both require one):
   /// token bucket, one error per refill interval, burst of capacity.
   /// Composition tunes both; the interval is in the pump's timebase.
@@ -446,7 +472,12 @@ public final class NetPump {
 
   /// The earliest deadline across all connections — the runtime's next
   /// wakeup, or nil when nothing is pending.
-  public func nextDeadline() -> UInt64? { timers.nextDeadline() }
+  public func nextDeadline() -> UInt64? {
+    let transport = timers.nextDeadline()
+    guard let membership = nextMembershipDeadline() else { return transport }
+    guard let transport else { return membership }
+    return min(transport, membership)
+  }
 
   /// Drain pending state transitions in order. Composition renders these as
   /// endpoint completions: connect completing (.synSent → .established or
@@ -1788,35 +1819,84 @@ public final class NetPump {
   /// interface's IGMP/MLD host state, whose report emits paced. The source
   /// is the interface's primary address for the group family. False when
   /// the endpoint rejects (non-multicast, capacity, wrong family) — the
-  /// wire side only moves when the endpoint did.
+  /// wire side only moves when the endpoint did. The interface reports a
+  /// group once, when its first endpoint joins.
   @discardableResult
   public func joinGroup(
     _ koid: UInt64, _ group: [UInt8], source: [UInt8], interface: UInt64, at now: UInt64,
     random: (UInt64) -> UInt64, publish: (NetEgress) -> Bool
   ) -> Bool {
-    guard let mailbox = mailboxes[koid], mailbox.joinGroup(group) else { return false }
+    guard let mailbox = mailboxes[koid] else { return false }
+    let held = mailbox.binding.groups.contains(group)
+    guard mailbox.joinGroup(group) else { return false }
+    guard !held else { return true }
+    let holder = GroupHolderKey(interface: interface, group: group)
+    let holders = groupHolders[holder] ?? 0
+    groupHolders[holder] = holders + 1
+    guard holders == 0 else { return true }
     let family: IpFamily = group.count == 4 ? .v4 : .v6
-    if memberships[interface] == nil {
-      memberships[interface] = GroupMembership(family: family, source: source)
-      membershipFamily[interface] = family
+    let key = MembershipKey(interface: interface, family: family)
+    if memberships[key] == nil {
+      memberships[key] = GroupMembership(family: family, source: source)
     }
-    guard let messages = memberships[interface]?.join(group, at: now) as [GroupMembership.Message]?
-    else { return true }
+    guard let messages = memberships[key]?.join(group, at: now) else { return true }
     emitGroupMessages(messages, interface: interface, family: family, at: now, publish: publish)
     return true
   }
+  /// Leave a group on a mailbox. The interface leaves it on the wire when
+  /// its last endpoint does. A nil `publish` drops the interface's
+  /// membership without a leave message.
   @discardableResult
   public func leaveGroup(
     _ koid: UInt64, _ group: [UInt8], interface: UInt64, at now: UInt64,
-    publish: (NetEgress) -> Bool
+    publish: ((NetEgress) -> Bool)?
   ) -> Bool {
-    guard let mailbox = mailboxes[koid], mailbox.leaveGroup(group) else { return false }
-    guard let membership = memberships[interface] else { return true }
-    var m = membership
-    let messages = m.leave(group)
-    memberships[interface] = m
-    emitGroupMessages(messages, interface: interface, family: group.count == 4 ? .v4 : .v6, at: now, publish: publish)
+    guard let mailbox = mailboxes[koid] else { return false }
+    let held = mailbox.binding.groups.contains(group)
+    guard mailbox.leaveGroup(group) else { return false }
+    guard held else { return true }
+    releaseGroup(group, interface: interface, at: now, publish: publish)
     return true
+  }
+  /// Give up every group a mailbox holds, as when its endpoint goes away.
+  public func leaveAllGroups(
+    _ koid: UInt64, interface: UInt64, at now: UInt64, publish: ((NetEgress) -> Bool)?
+  ) {
+    guard let mailbox = mailboxes[koid] else { return }
+    for group in mailbox.binding.groups {
+      _ = mailbox.leaveGroup(group)
+      releaseGroup(group, interface: interface, at: now, publish: publish)
+    }
+  }
+  private func releaseGroup(
+    _ group: [UInt8], interface: UInt64, at now: UInt64, publish: ((NetEgress) -> Bool)?
+  ) {
+    let holder = GroupHolderKey(interface: interface, group: group)
+    guard let holders = groupHolders[holder] else { return }
+    if holders > 1 {
+      groupHolders[holder] = holders - 1
+      return
+    }
+    groupHolders[holder] = nil
+    let family: IpFamily = group.count == 4 ? .v4 : .v6
+    let key = MembershipKey(interface: interface, family: family)
+    guard var membership = memberships[key] else { return }
+    if let publish {
+      let messages = membership.leave(group)
+      emitGroupMessages(messages, interface: interface, family: family, at: now, publish: publish)
+    } else {
+      membership.forget(group)
+    }
+    memberships[key] = membership.isEmpty ? nil : membership
+  }
+  /// How many endpoints hold `group` on `interface`.
+  public func groupHolderCount(_ group: [UInt8], interface: UInt64) -> Int {
+    groupHolders[GroupHolderKey(interface: interface, group: group)] ?? 0
+  }
+  /// Source address later reports of one interface and family carry.
+  public func setMembershipSource(_ source: [UInt8], interface: UInt64, family: IpFamily) {
+    let key = MembershipKey(interface: interface, family: family)
+    _ = memberships[key]?.setSource(source)
   }
   /// Feed one IGMP or MLD packet (full IP packet) to the interface's host
   /// state; any reports due in reply emit paced.
@@ -1824,29 +1904,41 @@ public final class NetPump {
     _ packet: [UInt8], interface: UInt64, at now: UInt64,
     random: (UInt64) -> UInt64, publish: (NetEgress) -> Bool
   ) {
-    guard var membership = memberships[interface] else { return }
+    guard let first = packet.first else { return }
+    let family: IpFamily = first >> 4 == 4 ? .v4 : .v6
+    let key = MembershipKey(interface: interface, family: family)
+    guard var membership = memberships[key] else { return }
     let messages = membership.input(packet, at: now, random: random)
-    memberships[interface] = membership
-    emitGroupMessages(messages, interface: interface, family: packet[0] == 0x45 ? .v4 : .v6, at: now, publish: publish)
+    memberships[key] = membership
+    emitGroupMessages(messages, interface: interface, family: family, at: now, publish: publish)
+  }
+  /// The earliest time a membership report is owed, if any.
+  public func nextMembershipDeadline() -> UInt64? {
+    var next: UInt64?
+    for membership in memberships.values {
+      guard let due = membership.nextDeadline else { continue }
+      next = min(next ?? due, due)
+    }
+    return next
   }
   /// Membership timer service: retransmissions and query-deferred reports.
-  /// Returns emitted-packet count; composition calls this from its timer
-  /// scan alongside rearm.
+  /// Returns emitted-packet count. There are at most two host states per
+  /// interface (one per family) and each skips its groups until a report
+  /// is due.
   @discardableResult
   public func serviceMemberships(
     at now: UInt64, publish: (NetEgress) -> Bool
   ) -> Int {
     var emitted = 0
-    for interface in memberships.keys {
-      guard var membership = memberships[interface] else { continue }
+    for key in memberships.keys {
+      guard var membership = memberships[key], let due = membership.nextDeadline, now >= due
+      else { continue }
       let messages = membership.timer(at: now)
-      memberships[interface] = membership
-      let before = emitted
-      emitGroupMessages(messages, interface: interface, family: membershipFamily[interface] ?? .v4, at: now) { e in
+      memberships[key] = membership
+      emitGroupMessages(messages, interface: key.interface, family: key.family, at: now) { e in
         if publish(e) { emitted += 1; return true }
         return false
       }
-      _ = before
     }
     return emitted
   }
@@ -2513,13 +2605,13 @@ public final class NetPump {
       }
       return .datagram(admission)
     case 2:
-      inputGroupProtocol(packet, interface: UInt64(interface), at: now, random: { $0 &* 0x9e3779b97f4a7c15 }, publish: publish)
+      inputGroupProtocol(packet, interface: UInt64(interface), at: now, random: { self.membershipDelay($0) }, publish: publish)
       return .undeliverable
     case 1, 58:
       guard packet.count > ipHeader else { return .malformed }
       let v6 = proto == 58
       if v6, packet.count > ipHeader, [130, 131, 132].contains(packet[ipHeader]) {
-        inputGroupProtocol(packet, interface: UInt64(interface), at: now, random: { $0 &* 0x9e3779b97f4a7c15 }, publish: publish)
+        inputGroupProtocol(packet, interface: UInt64(interface), at: now, random: { self.membershipDelay($0) }, publish: publish)
         return .undeliverable
       }
       var source: [UInt8] = [], destination: [UInt8] = []

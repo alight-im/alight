@@ -30,3 +30,10 @@ frame tarwin_x64_syscall_entry 56
 # A first-level entry moves to the per-CPU exception stack before the
 # allocation and uses less of it.
 frame tarwin_x64_exception_common 1624
+# The branch-history sequence nests one local call per outer iteration and
+# unwinds them all: its own return address, the first call and the twelve of
+# the long sequence, fourteen words.
+frame tarwin_x64_clear_branch_history 112
+# Return stack filling pushes TARWIN_X64_RETURN_STACK_ENTRIES (32) return
+# addresses below its own before it moves the stack pointer back over them.
+frame tarwin_x64_fill_return_stack 264

@@ -235,3 +235,147 @@ private func deviceTree(_ devices: [(name: String, compatible: String, status: S
   #expect(found == 20)
   #expect(elapsed < .seconds(20))
 }
+
+private func cells(_ values: [UInt32]) -> [UInt8] {
+  var bytes: [UInt8] = []
+  for value in values { TreeWriter.put32(value, &bytes) }
+  return bytes
+}
+
+private func chainProperties() -> [(String, [UInt8])] {
+  [
+    ("tarwin,verified-boot", []),
+    ("tarwin,iommu-covers-all", []),
+    ("tarwin,devicetree-specification", cells([0, 4])),
+    ("tarwin,boot-storage", cells([2, 4, 0]) + TreeWriter.words([512_000_000_000])),
+    ("tarwin,utc", TreeWriter.words([1_795_237_613])),
+    ("tarwin,release-root", TreeWriter.words([0x4800_0000, 900])),
+    ("tarwin,revocations", TreeWriter.words([0x4800_1000, 20])),
+  ]
+}
+
+@Test func soCChainEvidenceDecidesPlatformAdmissionWithObservedFacts() {
+  guard let evidence = socChainEvidence(chosenTree(chainProperties())) else {
+    Issue.record("complete chain declarations must be readable")
+    return
+  }
+  #expect(evidence.releaseRoot == SoCMemorySpan(base: 0x4800_0000, length: 900))
+  #expect(evidence.platformRoot == nil)
+  #expect(!evidence.developerMode)
+  #expect(!evidence.storage.nvme)
+
+  var processors = CpuIntersection(count: 0, common: 0, refused: false)
+  #expect(addProcessor(&processors, mandatory: true, optional: 0))
+  func admitted(_ chain: SoCChainEvidence, memory: UInt64, root: Bool, entropy: Bool) -> Bool {
+    admitTarwinPlatform(
+      facts: socPlatformFacts(
+        chain: chain, memoryBytes: memory, rootOfTrust: root, entropySource: entropy),
+      processors: processors) != nil
+  }
+  let eight: UInt64 = 8 << 30
+  #expect(admitted(evidence, memory: eight, root: true, entropy: true))
+  // What the payload observes is never taken from the chain.
+  #expect(!admitted(evidence, memory: eight - 4096, root: true, entropy: true))
+  #expect(!admitted(evidence, memory: eight, root: false, entropy: true))
+  #expect(!admitted(evidence, memory: eight, root: true, entropy: false))
+
+  // Each chain declaration is needed for admission.
+  for missing in ["tarwin,verified-boot", "tarwin,iommu-covers-all"] {
+    let tree = chosenTree(chainProperties().filter { $0.0 != missing })
+    guard let weaker = socChainEvidence(tree) else {
+      Issue.record("an absent flag is a readable 'no'")
+      continue
+    }
+    #expect(!admitted(weaker, memory: eight, root: true, entropy: true))
+  }
+  var small = chainProperties()
+  small[3].1 = cells([1, 1, 3]) + TreeWriter.words([512_000_000_000])
+  if let old = socChainEvidence(chosenTree(small)) {
+    #expect(old.storage.nvme)
+    #expect(!admitted(old, memory: eight, root: true, entropy: true))
+  } else {
+    Issue.record("an old storage revision is readable and then refused")
+  }
+}
+
+@Test func soCChainEvidenceRefusesIncompleteOrAmbiguousDeclarations() {
+  #expect(socChainEvidence(chosenTree(chainProperties())) != nil)
+  for required in [
+    "tarwin,devicetree-specification", "tarwin,boot-storage", "tarwin,utc",
+    "tarwin,release-root", "tarwin,revocations",
+  ] {
+    #expect(socChainEvidence(chosenTree(chainProperties().filter { $0.0 != required })) == nil)
+  }
+  // A repeated property, a flag with a value, an unknown storage kind, a
+  // clock that is not a signed count, an empty extent, overlapping extents
+  // and a second /chosen are each refused.
+  let bad: [[(String, [UInt8])]] = [
+    chainProperties() + [("tarwin,utc", TreeWriter.words([5]))],
+    chainProperties().map { $0.0 == "tarwin,verified-boot" ? ($0.0, [1]) : $0 },
+    chainProperties().map {
+      $0.0 == "tarwin,boot-storage"
+        ? ($0.0, cells([3, 4, 0]) + TreeWriter.words([512_000_000_000])) : $0
+    },
+    chainProperties().map { $0.0 == "tarwin,utc" ? ($0.0, TreeWriter.words([1 << 63])) : $0 },
+    chainProperties().map {
+      $0.0 == "tarwin,revocations" ? ($0.0, TreeWriter.words([0x4800_1000, 0])) : $0
+    },
+    chainProperties() + [("tarwin,platform-root", TreeWriter.words([0x4800_0100, 900]))],
+  ]
+  for properties in bad { #expect(socChainEvidence(chosenTree(properties)) == nil) }
+  #expect(socChainEvidence(chosenTree(chainProperties(), chosenNodes: 2)) == nil)
+  var damaged = chosenTree(chainProperties())
+  damaged.bytes[39] ^= 0x04
+  #expect(socChainEvidence(damaged) == nil)
+}
+
+@Test func soCEnrolledSignerClassIsAnExactRootMatch() {
+  let release: [UInt8] = [1, 2, 3, 4], platform: [UInt8] = [9, 8, 7]
+  func signer(_ root: [UInt8], release: [UInt8]?, platform: [UInt8]?) -> BootSignerClass? {
+    root.withUnsafeBytes { rootBytes in
+      (release ?? []).withUnsafeBytes { releaseBytes in
+        (platform ?? []).withUnsafeBytes { platformBytes in
+          socEnrolledSignerClass(
+            root: rootBytes, release: release == nil ? nil : releaseBytes,
+            platform: platform == nil ? nil : platformBytes)
+        }
+      }
+    }
+  }
+  func isRelease(_ value: BootSignerClass?) -> Bool {
+    if case .tesseraRelease? = value { return true }
+    return false
+  }
+  func isPlatform(_ value: BootSignerClass?) -> Bool {
+    if case .userPlatform? = value { return true }
+    return false
+  }
+  #expect(isRelease(signer(release, release: release, platform: platform)))
+  #expect(isPlatform(signer(platform, release: release, platform: platform)))
+  #expect(signer([1, 2, 3, 5], release: release, platform: platform) == nil)
+  #expect(signer([1, 2, 3], release: release, platform: platform) == nil)
+  #expect(signer(release, release: nil, platform: platform) == nil)
+  #expect(signer([], release: [], platform: nil) == nil)
+}
+
+@Test func soCChainEvidenceScanBenchmark() {
+  var writer = TreeWriter()
+  writer.begin("")
+  for index in 0..<4000 {
+    writer.begin("device@\(index)")
+    writer.cells("reg", [0, UInt32(index), 0, 4096])
+    writer.end()
+  }
+  writer.begin("chosen")
+  for (name, value) in chainProperties() { writer.property(name, value) }
+  writer.end()
+  writer.end()
+  let tree = writer.finish()
+  let clock = ContinuousClock()
+  var found = 0
+  let elapsed = clock.measure {
+    for _ in 0..<20 where socChainEvidence(tree) != nil { found += 1 }
+  }
+  #expect(found == 20)
+  print("chain evidence scan: \(tree.bytes.count) byte tree, \(elapsed / 20) each")
+}

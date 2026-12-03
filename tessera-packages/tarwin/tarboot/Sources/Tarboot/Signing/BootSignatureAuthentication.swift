@@ -124,7 +124,7 @@ private func bootMutableScratchDisjoint(
   return !leftRange.overlaps(rightRange)
 }
 
-private func bootInputScratchDisjoint(
+func bootInputScratchDisjoint(
   _ input: UnsafeRawBufferPointer, _ output: UnsafeMutableRawBufferPointer
 ) -> Bool {
   guard let inputRange = relocationExtent(input.baseAddress, input.count),
