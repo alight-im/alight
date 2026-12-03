@@ -14,6 +14,10 @@ struct FlatState {
   var cpu = 0
   var now: UInt64 = 0
   var pending: [Bool] = []
+  /// Processors whose pending bit was set and not yet drained, in interrupt
+  /// order. Keeping the compact list is what lets a scale test drain exact
+  /// interrupt work without scanning every processor of a maximum-size machine.
+  var pendingOrder: [Int] = []
   var records: UnsafeMutablePointer<KernelSchedulerThread>?
   var threadLimit = 0
   var scheduler: KernelScheduler<FlatPlatform>?
@@ -41,6 +45,7 @@ enum FlatPlatform: KernelSchedulerPlatform {
   static func setDeadline(_ monotonic: UInt64?) -> Bool { true }
   static func switchThread(from: UInt64, to: UInt64, on cpu: Int) {}
   static func sendReschedule(to cpu: Int) -> Bool {
+    if !state.pending[cpu] { state.pendingOrder.append(cpu) }
     state.pending[cpu] = true
     return true
   }
@@ -81,17 +86,17 @@ enum FlatPlatform: KernelSchedulerPlatform {
     guard !state.draining, let scheduler = state.scheduler else { return }
     state.draining = true
     let home = state.cpu
-    var any = true
-    while any {
-      any = false
-      for cpu in state.pending.indices where state.pending[cpu] {
-        state.pending[cpu] = false
-        state.cpu = cpu
-        scheduler.rescheduleInterrupt()
-        scheduler.interruptThreadWork()
-        any = true
-      }
+    var position = 0
+    while position < state.pendingOrder.count {
+      let cpu = state.pendingOrder[position]
+      position += 1
+      guard state.pending[cpu] else { continue }
+      state.pending[cpu] = false
+      state.cpu = cpu
+      scheduler.rescheduleInterrupt()
+      scheduler.interruptThreadWork()
     }
+    state.pendingOrder.removeAll(keepingCapacity: true)
     state.cpu = home
     state.draining = false
   }
