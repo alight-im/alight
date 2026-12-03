@@ -1,3 +1,4 @@
+import Synchronization
 import TarwinTime
 import TarwinTimeDeep
 
@@ -78,4 +79,161 @@ public func programKernelPowerDeadline<Hardware: DeepDeadlineTimerHardware>(
     clock: clock, hardware: &hardware)
   guard result.mutation else { return nil }
   return result.comparator
+}
+
+/// What one routed power-deadline publication did to the architectural
+/// comparator. `.deferred` means the publication happened inside the power
+/// owner's bounded split-interrupt drain, so the lane's finish pass owns the
+/// one comparator write; `.refused` means the registration was wrong or dead
+/// and no power state or hardware was touched.
+public enum KernelPowerDeadlineProgramming: Equatable, Sendable {
+  case programmed(DeepTicklessUpdate)
+  case deferred
+  case refused
+}
+
+/// The power work one routed comparator deadline drained. A service drain's
+/// `more` is `KernelPowerSpace.service`'s bounded-batch continuation answer;
+/// a thermal drain carries the complete poll outcome for the composition's
+/// audit and diagnostics.
+public enum KernelPowerDeadlineDrain: Equatable {
+  case powerService(more: Bool)
+  case thermalPoll(KernelThermalPollOutcome)
+}
+
+/// The power owner's registrations and split-interrupt routing of one deep
+/// per-CPU timer lane. Boot makes one beside the lane, with distinct nonzero
+/// diagnostic tokens for the power-service deadline and the thermal-poll
+/// deadline. A composition's `powerDeadlineChanged` and
+/// `powerThermalPollDeadlineChanged` machine hooks call the matching
+/// `*DeadlineChanged` method under the same lane serialization as the lane's
+/// comparator programming. When the lane's begin pass identifies one of
+/// these registrations as its pre-drain root, the interrupt owner calls
+/// `drainComparatorDeadline` before `finishComparatorInterrupt`.
+///
+/// The router adds no queue and no timer state of its own. It only keeps the
+/// two registrations and the reentrancy evidence that distinguishes an
+/// ordinary deadline change (publication and comparator replanning are one
+/// operation) from a deadline change announced synchronously by the owner
+/// drain itself (publication only, because the split interrupt's finish pass
+/// must make the single post-drain comparator write). The flags are atomic
+/// because the machine hook is reentered through the power or thermal space
+/// while the drain is in progress; the lane serialization already excludes
+/// concurrent independent use of one router.
+@safe
+public struct KernelPowerDeadlineRouter: ~Copyable, @unchecked Sendable {
+  /// The power-service deadline source.
+  public let serviceSource: DeepDeadlineKey
+  /// The thermal firmware-poll deadline source.
+  public let thermalPollSource: DeepDeadlineKey
+  private let servicingPower = Atomic<Bool>(false)
+  private let servicingThermalPoll = Atomic<Bool>(false)
+
+  /// Register both power sources of `lane`. The tokens are stable diagnostic
+  /// identities, nonzero and distinct. If the second registration cannot be
+  /// made the first is withdrawn before initialization fails, so a failed
+  /// boot composition leaves no half-owned power source behind.
+  // Invariant: the caller uses the returned value only under the lane's
+  // deadline serialization and keeps it for no longer than the registrations.
+  @_semantics("tarwin.context.any")
+  public init?(lane: inout DeepTimerLane, serviceToken: UInt64, thermalPollToken: UInt64) {
+    guard serviceToken != 0, thermalPollToken != 0, serviceToken != thermalPollToken,
+      let service = registerKernelPowerDeadlineSource(lane: &lane, token: serviceToken)
+    else { return nil }
+    guard let thermal = registerKernelPowerDeadlineSource(lane: &lane, token: thermalPollToken)
+    else {
+      _ = lane.unregisterDeadlineSource(service)
+      return nil
+    }
+    serviceSource = service
+    thermalPollSource = thermal
+  }
+
+  /// The composition's routing of `PowerCallMachine.powerDeadlineChanged`.
+  /// Outside a split-interrupt service drain the exact announced Boot instant
+  /// is published and the comparator replanned as one operation. Inside that
+  /// drain the same announcement only republishes: reprogramming now could
+  /// repeat or overtake the finish pass's one post-drain program.
+  @_semantics("tarwin.context.any")
+  @discardableResult
+  public borrowing func powerServiceDeadlineChanged<Hardware: DeepDeadlineTimerHardware>(
+    lane: inout DeepTimerLane, deadline: UInt64,
+    clock: SystemClocks, hardware: inout Hardware
+  ) -> KernelPowerDeadlineProgramming {
+    if servicingPower.load(ordering: .acquiring) {
+      return publishKernelPowerDeadline(lane: &lane, source: serviceSource, deadline: deadline)
+        ? .deferred : .refused
+    }
+    guard
+      let update = programKernelPowerDeadline(
+        lane: &lane, source: serviceSource, deadline: deadline,
+        clock: clock, hardware: &hardware)
+    else { return .refused }
+    return .programmed(update)
+  }
+
+  /// The composition's routing of
+  /// `PowerCallMachine.powerThermalPollDeadlineChanged`, with the same
+  /// ordinary/split-interrupt distinction as the power-service deadline.
+  @_semantics("tarwin.context.any")
+  @discardableResult
+  public borrowing func thermalPollDeadlineChanged<Hardware: DeepDeadlineTimerHardware>(
+    lane: inout DeepTimerLane, deadline: UInt64,
+    clock: SystemClocks, hardware: inout Hardware
+  ) -> KernelPowerDeadlineProgramming {
+    if servicingThermalPoll.load(ordering: .acquiring) {
+      return publishKernelPowerDeadline(lane: &lane, source: thermalPollSource, deadline: deadline)
+        ? .deferred : .refused
+    }
+    guard
+      let update = programKernelPowerDeadline(
+        lane: &lane, source: thermalPollSource, deadline: deadline,
+        clock: clock, hardware: &hardware)
+    else { return .refused }
+    return .programmed(update)
+  }
+
+  /// Drain the power owner implicated by a lane begin pass's pre-drain root.
+  /// Nil means the root is absent, not due, or belongs to another subsystem;
+  /// this router deliberately does not scan both power owners because the
+  /// center root is the bounded interrupt's dispatch evidence. A due service
+  /// root expires wake locks and delivers at most `serviceLimit` wakes through
+  /// the real power space. A due thermal root reads at most `thermalLimit`
+  /// firmware sensors, evaluates, enforces and publishes through the real
+  /// thermal space.
+  ///
+  /// `power` and `thermalPoll` are the composition's pinned spaces. Machine
+  /// deadline hooks raised synchronously by either drain must route through
+  /// this same router; the atomic drain evidence then makes those hooks
+  /// publication-only, and the lane finish pass programs the comparator from
+  /// the final center state.
+  // Invariant: the caller holds the lane serialization from the begin pass
+  // until the finish pass, and the pinned spaces outlive the call. Neither
+  // space is reentered by this method beyond its documented machine hooks.
+  @_semantics("tarwin.context.any")
+  @discardableResult
+  public borrowing func drainComparatorDeadline<M: PowerCallMachine>(
+    _ deadline: DeepNextDeadline?,
+    power: UnsafePointer<KernelPowerSpace>,
+    thermalPoll: UnsafePointer<KernelThermalSpace>,
+    machine: M,
+    serviceLimit: Int = 16,
+    thermalLimit: Int = 16
+  ) -> KernelPowerDeadlineDrain? {
+    guard let deadline, deadline.due else { return nil }
+    if deadline.source == serviceSource {
+      servicingPower.store(true, ordering: .releasing)
+      // Invariant: `power` is the caller's pinned space.
+      let more = unsafe power.pointee.service(machine: machine, limit: serviceLimit)
+      servicingPower.store(false, ordering: .releasing)
+      return .powerService(more: more)
+    }
+    guard deadline.source == thermalPollSource else { return nil }
+    servicingThermalPoll.store(true, ordering: .releasing)
+    // Invariant: `thermalPoll` is the caller's pinned space.
+    let outcome = unsafe thermalPoll.pointee.pollFirmwareAndApply(
+      now: machine.bootTime(), limit: thermalLimit, machine: machine)
+    servicingThermalPoll.store(false, ordering: .releasing)
+    return .thermalPoll(outcome)
+  }
 }
