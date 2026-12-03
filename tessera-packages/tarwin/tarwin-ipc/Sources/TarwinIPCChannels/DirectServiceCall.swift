@@ -91,6 +91,8 @@ public struct DirectServiceCall<CPU: DirectSwitchCPU & ~Copyable>: ~Copyable {
   public var transaction: UInt64 { call.transaction }
   public var deadline: UInt64 { call.deadline }
   public var server: UInt64 { call.server }
+  /// The thread that made the call and lent its scheduling context.
+  public var caller: UInt64 { call.context }
 
   /// True only when every non-queue reply validation passes, the message
   /// needs channel-path delivery, and that bounded queue cannot accept it.

@@ -94,6 +94,20 @@ public struct ServiceParking: ~Copyable {
     index(service: service, cpu: cpu).map { slots[$0].count } ?? 0
   }
 
+  /// The CPUs (bit n for CPU n, below 64) holding an entry of `service`. Cost
+  /// follows this service's chain, not the table.
+  public func cpus(service: UInt64) -> UInt64 {
+    var mask: UInt64 = 0
+    var index = slots[bucket(service)].serviceHead
+    while index >= 0 {
+      if slots[index].service == service, slots[index].cpu < 64 {
+        mask |= 1 << UInt64(slots[index].cpu)
+      }
+      index = slots[index].serviceNext
+    }
+    return mask
+  }
+
   /// A CPU holding a parked receiver of `service`: `preferred` when it has
   /// one, otherwise any. Cost follows this service's chain, not the table.
   public func parkedCPU(service: UInt64, preferring preferred: UInt32) -> UInt32? {
@@ -106,7 +120,7 @@ public struct ServiceParking: ~Copyable {
     return nil
   }
 
-  mutating func park(service: UInt64, cpu: UInt32) -> Bool {
+  public mutating func park(service: UInt64, cpu: UInt32) -> Bool {
     guard service != 0 else { return false }
     if let index = index(service: service, cpu: cpu) {
       guard slots[index].count != .max else { return false }
@@ -134,7 +148,7 @@ public struct ServiceParking: ~Copyable {
     return true
   }
 
-  mutating func unpark(service: UInt64, cpu: UInt32, count removed: UInt32 = 1) {
+  public mutating func unpark(service: UInt64, cpu: UInt32, count removed: UInt32 = 1) {
     guard removed != 0 else { return }
     guard let index = index(service: service, cpu: cpu), slots[index].count >= removed else {
       preconditionFailure("service parking directory lost a parked receiver")
@@ -178,7 +192,7 @@ public enum ServiceRoutedSubmission<CPU: DirectSwitchCPU & ~Copyable>: ~Copyable
 /// Multiprocessor forms of the per-CPU registry operations. `cpuIndex` is the
 /// index of the CPU that `cpu` and this registry belong to. Each keeps the
 /// machine-wide directory exact inside the caller's service-lock section.
-extension ServiceWaiters {
+extension ServiceWaiters where CPU: ~Copyable {
   /// Park the running server. A full directory refuses before parking.
   public mutating func receive(
     service: ServiceEnd, pair: borrowing ChannelPair, into area: ServiceArea,
@@ -243,13 +257,14 @@ extension ServiceWaiters {
     message: ServiceMessage, replyTo area: ServiceArea, sender: inout HandleTable,
     receiver: inout HandleTable, invalidate: (UInt64) -> Void,
     retire: (UnsafePointer<ObjectHeader>) -> Void, notify: (UnsafePointer<ObjectHeader>) -> Void,
-    parking: inout ServiceParking, on cpuIndex: UInt32
+    parking: inout ServiceParking, on cpuIndex: UInt32, direct: Bool = true
   ) -> ServiceRoutedSubmission<CPU> {
     let before = count
     let submission = submitCall(
       service: service, pair: &pair, from: end, transaction: transaction, deadline: deadline,
       now: now, cpu: &cpu, message: message, replyTo: area, sender: &sender,
-      receiver: &receiver, invalidate: invalidate, retire: retire, notify: notify)
+      receiver: &receiver, invalidate: invalidate, retire: retire, notify: notify,
+      direct: direct)
     switch consume submission {
     case .direct(let call):
       parking.unpark(service: service.service, cpu: cpuIndex)
@@ -293,7 +308,7 @@ extension ServiceWaiters {
   }
 }
 
-extension ActiveServiceCalls {
+extension ActiveServiceCalls where CPU: ~Copyable {
   /// Multiprocessor form of `submitTracked`. The second result is meaningful
   /// only for `.queued` (and is `.failed` exactly when the first is
   /// `.wakeFailed`).
@@ -304,7 +319,7 @@ extension ActiveServiceCalls {
     sender: inout HandleTable, receiver: inout HandleTable,
     invalidate: (UInt64) -> Void, retire: (UnsafePointer<ObjectHeader>) -> Void,
     notify: (UnsafePointer<ObjectHeader>) -> Void,
-    parking: inout ServiceParking, on cpuIndex: UInt32
+    parking: inout ServiceParking, on cpuIndex: UInt32, direct: Bool = true
   ) -> (TrackedServiceSubmission, ServiceQueuedWake) {
     switch reserve(service: service, transaction: transaction) {
     case .invalid: return (.invalid, .none)
@@ -316,7 +331,7 @@ extension ActiveServiceCalls {
         transaction: transaction, deadline: deadline, now: now, cpu: &cpu,
         message: message, replyTo: area, sender: &sender, receiver: &receiver,
         invalidate: invalidate, retire: retire, notify: notify,
-        parking: &parking, on: cpuIndex)
+        parking: &parking, on: cpuIndex, direct: direct)
       switch consume submission {
       case .direct(let call):
         install(call, reservation: reservation)

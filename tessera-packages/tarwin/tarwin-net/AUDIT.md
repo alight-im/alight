@@ -312,9 +312,15 @@ that wants per-application policy must implement it.
     synchronizes those rates into per-connection pacers, and all connection
     emission routes through paced egress. QUIC's per-packet transmit time
     maps onto `notBefore` and needs nothing further.
-20. QoS is a boolean background flag per packet; "carries the QoS of the
-    thread that created it" is composition-layer attribution, correctly out
-    of scope here.
+20. ~~QoS attribution had no source~~ FIXED (decision NET-044). An
+    endpoint keeps whether the thread that created it was `Background`
+    (`EndpointCallContext.callerIsBackground`, asked in `Endpoint.create`),
+    and everything it sends carries the mark: datagrams, raw packets,
+    stream segments, a listener's handshake replies and the streams it
+    establishes, and joined multipath subflows. The transmit queue finds
+    congestion itself (`InterfaceTxQueue.backlogged`: the ring refused a due
+    packet) instead of being told. Boundary: a composition that does not
+    implement `callerIsBackground` creates no `Background` endpoint.
 
 ## Doc staleness found and fixed in this pass
 

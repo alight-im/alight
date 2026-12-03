@@ -36,6 +36,12 @@ public struct ChannelPair: ~Copyable {
     return nil
   }
 
+  /// The object header of one end, kept mapped by the owner for the pair's
+  /// lifetime.
+  public func header(of end: ChannelEnd) -> UnsafePointer<ObjectHeader> {
+    end == .a ? a : b
+  }
+
   public func endpointKoid(_ end: ChannelEnd) -> UInt64 {
     end == .a ? a.pointee.koid : b.pointee.koid
   }
