@@ -7521,10 +7521,17 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   PD-044): a line's interrupt is an `InterruptSourceBackend` with the
   kernel's bind, mask and complete contract
   (`tests/PL061GPIOTests`, on the `PL061Simulation` model and on QEMU's
-  PL061, with the model held to the emulator). Gap: no other GPIO
-  controller has a driver (the DesignWare and Intel pad controllers that
-  laptops' I2C devices use among them), nothing builds the `GPIOScopedLine` a
-  device driver's `connect` should get, and `PL061Environment` has no
+  PL061, with the model held to the emulator), and by
+  `drivers/gpio/Sources/DesignWareGPIO/Driver.swift`
+  (`DesignWareGPIODriver`, decision PD-094) for the Synopsys DesignWare
+  APB controller in both of its register layouts, with both-edge
+  triggers followed in software where the build does not detect them
+  (`tests/DesignWareGPIOTests`, on the `DesignWareGPIOSimulation` model
+  only: QEMU has no model of the controller). Gap: the Intel and AMD pad
+  controllers that laptops' I2C devices use have no driver, the
+  DesignWare driver has run against nothing but its own model, nothing
+  builds the `GPIOScopedLine` a device driver's `connect` should get,
+  and `PL061Environment` and `DesignWareGPIOEnvironment` have no
   conformer outside the tests. `I2CHIDDriver` takes its interrupt from
   the family when firmware wires it to a line (decision PD-048;
   `drivers/i2c-hid/Sources/I2CHID/Driver.swift`, `claim`), shown with the
