@@ -17,6 +17,7 @@ public struct X64LazyAMXStorageLayout: Equatable, Sendable {
   public let tileDataOffset: UInt64
   public let storageBytes: UInt64
 
+  @_semantics("tarwin.context.any")
   public init?(tileConfigurationSize: UInt64, tileConfigurationOffset: UInt64,
                tileDataSize: UInt64, tileDataOffset: UInt64) {
     guard tileConfigurationSize == Self.tileConfigurationBytes,
@@ -37,6 +38,7 @@ public struct X64LazyAMXStorageLayout: Equatable, Sendable {
     self.tileDataOffset = tileDataOffset
   }
 
+  @_semantics("tarwin.context.any")
   public func validStorage(address: UInt64, count: Int) -> Bool {
     count >= 0 && UInt64(count) >= storageBytes
       && address != 0 && address & UInt64(Self.alignment - 1) == 0
@@ -45,14 +47,17 @@ public struct X64LazyAMXStorageLayout: Equatable, Sendable {
 
 #if arch(x86_64) && os(none) && hasFeature(Embedded) && hasFeature(Extern)
   @_extern(c, "tarwin_x64_xsave_mask")
+  @_semantics("tarwin.context.any")
   private func x64XSaveMask(_ storage: UInt64, _ mask: UInt64)
 
   @_extern(c, "tarwin_x64_xrstor_mask")
+  @_semantics("tarwin.context.any")
   private func x64XRestoreMask(_ storage: UInt64, _ mask: UInt64)
 
   /// Save XTILECFG and XTILEDATA for the outgoing lazy-state owner. The caller
   /// has already established that this thread is the AMX owner and holds the
   /// scheduler's interrupt exclusion; the primitive performs no hidden policy.
+  @_semantics("tarwin.context.any")
   @unsafe public func saveX64LazyAMXState(
     storage: UInt64, count: Int, layout: X64LazyAMXStorageLayout
   ) -> Bool {
@@ -64,6 +69,7 @@ public struct X64LazyAMXStorageLayout: Equatable, Sendable {
   /// Restore one previously saved lazy AMX state before the owning thread can
   /// continue. XFD admission remains per-thread scheduler state and is not
   /// implied by this register-state transfer.
+  @_semantics("tarwin.context.any")
   @unsafe public func restoreX64LazyAMXState(
     storage: UInt64, count: Int, layout: X64LazyAMXStorageLayout
   ) -> Bool {

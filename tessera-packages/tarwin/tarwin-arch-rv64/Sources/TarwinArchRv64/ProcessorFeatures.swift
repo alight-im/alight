@@ -108,6 +108,7 @@ public enum RvExtensionBit {
 /// Tarwin evidence set, not the discovery snapshot's extension numbering.
 public struct RvOptionalProcessorFeatures: OptionSet, Sendable {
   public let rawValue: UInt8
+  @_semantics("tarwin.context.any")
   public init(rawValue: UInt8) { self.rawValue = rawValue }
 
   public static let sv57 = Self(rawValue: 1 << 0)
@@ -153,22 +154,29 @@ public struct RvProcessorFeatures {
   /// evidence, not an optional feature width: rv64.base contains RVV, so the
   /// machine context cannot be built without one nonzero power-of-two value.
   public let vectorLengthBytes: UInt64
+  @_semantics("tarwin.context.any")
   public var vectorLengthValid: Bool {
     vectorLengthBytes != 0 && vectorLengthBytes & (vectorLengthBytes - 1) == 0
   }
 
   /// Mandatory once every mandatory fact is present; the composition's
   /// unsupported-CPU refusal reads exactly this.
+  @_semantics("tarwin.context.any")
   public var mandatoryComplete: Bool {
     profileBaseline && supervisorProfile && hypervisor && sstc && svpbmt && svinval
       && svnapot && sv48 && shadowStack && landingPad && aia && sbi2 && vectorLengthValid
   }
 
+  // Invariant: `v.count >= 7` is checked before the first read. `has` reads
+  // word `1 + bit / 64` only when it is below 4, and the direct reads are of
+  // words 0, 4, 5 and 6.
+  @_semantics("tarwin.context.any")
   public init?(_ v: UnsafeBufferPointer<UInt64>) {
-    guard v.count >= 7, v[0] == 1 else { return nil }
+    guard v.count >= 7, unsafe v[0] == 1 else { return nil }
+    @_semantics("tarwin.context.any")
     func has(_ bit: UInt64) -> Bool {
       let word = 1 + bit / 64
-      return word < 4 && v[Int(word)] & (UInt64(1) << (bit % 64)) != 0
+      return unsafe word < 4 && v[Int(word)] & (UInt64(1) << (bit % 64)) != 0
     }
 
     // RVA23U64's mandatory closure in decomposed form, followed by TVISA's
@@ -222,8 +230,8 @@ public struct RvProcessorFeatures {
     // is Ssaia alone; IMSIC/APLIC topology is platform evidence the device
     // composition binds, never a CPU bit.
     aia = has(RvExtensionBit.ssaia)
-    sv57 = v[5] & 2 != 0
-    sv48 = v[5] & 1 != 0
+    sv57 = unsafe v[5] & 2 != 0
+    sv48 = unsafe v[5] & 1 != 0
     smmtt = has(RvExtensionBit.smmtt)
     hardwareEntropy = has(RvExtensionBit.zkr)
     vectorCrypto = has(RvExtensionBit.zbc) && has(RvExtensionBit.zvbc)
@@ -238,10 +246,10 @@ public struct RvProcessorFeatures {
     if vectorCrypto { optional.insert(.vectorCrypto) }
     if svvptc { optional.insert(.svvptc) }
     optionalFeatures = optional
-    vectorLengthBytes = v[6]
+    vectorLengthBytes = unsafe v[6]
 
     // SBI 2.0: the spec-version return carries major in bits 30...24.
-    let sbiMajor = (v[4] >> 24) & 0x7f
+    let sbiMajor = unsafe (v[4] >> 24) & 0x7f
     sbi2 = sbiMajor >= 2
   }
 }
@@ -262,11 +270,13 @@ public struct RvProcessorSetFeatures: Sendable {
   public private(set) var commonOptionalFeatures = RvOptionalProcessorFeatures()
   public private(set) var uniformVectorLengthBytes: UInt64? = nil
 
+  @_semantics("tarwin.context.any")
   public init() {}
 
   /// Fold one online hart into the machine-wide evidence. Membership in the
   /// online-hart set is enumerator composition state; this value treats every
   /// insertion as one distinct hart and fails closed on count overflow.
+  @_semantics("tarwin.context.any")
   public mutating func insert(_ hart: RvProcessorFeatures) {
     if hartCount == UInt32.max {
       mandatoryOnEveryHart = false
@@ -290,12 +300,14 @@ public struct RvProcessorSetFeatures: Sendable {
   /// No empty or heterogeneous-VLEN set is a supported Tarwin machine. A
   /// nonnil uniform length is already valid: invalid per-hart evidence and
   /// heterogeneous evidence both clear the optional during insertion.
+  @_semantics("tarwin.context.any")
   public var supportsTarwin: Bool {
     hartCount != 0 && mandatoryOnEveryHart && uniformVectorLengthBytes != nil
   }
 
   /// Machine-wide optional-feature evidence. Feature use additionally needs
   /// the controlling composition to enable and validate that feature.
+  @_semantics("tarwin.context.any")
   public func featureIsMachineWide(_ feature: RvOptionalProcessorFeatures) -> Bool {
     supportsTarwin && !feature.isEmpty && commonOptionalFeatures.isSuperset(of: feature)
   }

@@ -13,6 +13,7 @@ public enum X64GDTLayout {
   public static let tssSelector: UInt16 = UInt16(tssIndex << 3)
 }
 
+@_semantics("tarwin.context.any")
 public func x64SegmentDescriptor(base: UInt32, limit: UInt32, access: UInt8, flags: UInt8) -> UInt64 {
   let low = UInt64(limit & 0xffff) | (UInt64(base & 0xffff) << 16)
   let high = (UInt64((base >> 16) & 0xff) << 16)
@@ -23,12 +24,14 @@ public func x64SegmentDescriptor(base: UInt32, limit: UInt32, access: UInt8, fla
   return low | (high << 16)
 }
 
+@_semantics("tarwin.context.any")
 public func x64CodeDescriptor(user: Bool) -> UInt64 {
   // Present, code/data, execute/read; 64-bit L mode with D clear.
   x64SegmentDescriptor(
     base: 0, limit: 0xfffff, access: 0x9a | (user ? 0x60 : 0), flags: 0xa)
 }
 
+@_semantics("tarwin.context.any")
 public func x64DataDescriptor(user: Bool) -> UInt64 {
   // Present, data, read/write. Flat 32-bit granularity is architecturally inert.
   x64SegmentDescriptor(
@@ -36,6 +39,7 @@ public func x64DataDescriptor(user: Bool) -> UInt64 {
 }
 
 /// The low and high qwords of a 64-bit available-TSS system descriptor.
+@_semantics("tarwin.context.any")
 public func x64TSSDescriptor(base: UInt64, limit: UInt32) -> (low: UInt64, high: UInt64)? {
   guard base != 0, limit >= 103, limit <= 0xfffff else { return nil }
   let access: UInt8 = 0x89  // present, DPL 0, system type 9: available 64-bit TSS
@@ -47,6 +51,10 @@ public func x64TSSDescriptor(base: UInt64, limit: UInt32) -> (low: UInt64, high:
 /// Mutable writer for the 104-byte x64-64 task state segment. All multi-byte
 /// fields are little-endian at their architectural offsets, including the
 /// deliberately unaligned RSP/IST slots.
+// Invariant: The first guard proved 104 bytes at a non-nil base. The zero
+// fill covers 0...103; `write64` is called with offsets 4...84 and `write16`
+// with 100 and 102, so every byte stored is below 104.
+@_semantics("tarwin.context.any")
 public func x64WriteTSS(
   into storage: UnsafeMutableRawBufferPointer,
   rsp0: UInt64,
@@ -65,13 +73,15 @@ public func x64WriteTSS(
     x64CanonicalKernelAddress(ist.6, la57: la57),
     ioMapBase >= 104
   else { return false }
-  for i in 0..<104 { base.storeBytes(of: UInt8(0), toByteOffset: i, as: UInt8.self) }
+  for i in 0..<104 { unsafe base.storeBytes(of: UInt8(0), toByteOffset: i, as: UInt8.self) }
+  @_semantics("tarwin.context.any")
   func write64(_ value: UInt64, at offset: Int) {
-    for i in 0..<8 { base.storeBytes(of: UInt8((value >> UInt64(i * 8)) & 0xff), toByteOffset: offset + i, as: UInt8.self) }
+    for i in 0..<8 { unsafe base.storeBytes(of: UInt8((value >> UInt64(i * 8)) & 0xff), toByteOffset: offset + i, as: UInt8.self) }
   }
+  @_semantics("tarwin.context.any")
   func write16(_ value: UInt16, at offset: Int) {
-    base.storeBytes(of: UInt8(value & 0xff), toByteOffset: offset, as: UInt8.self)
-    base.storeBytes(of: UInt8(value >> 8), toByteOffset: offset + 1, as: UInt8.self)
+    unsafe base.storeBytes(of: UInt8(value & 0xff), toByteOffset: offset, as: UInt8.self)
+    unsafe base.storeBytes(of: UInt8(value >> 8), toByteOffset: offset + 1, as: UInt8.self)
   }
   write64(rsp0, at: 4)
   write64(0, at: 12)
@@ -89,12 +99,17 @@ public func x64WriteTSS(
 }
 
 /// Serialize the fixed seven-entry Tarwin GDT into caller-pinned storage.
+// Invariant: The guard proved `X64GDTLayout.byteCount` bytes at a non-nil
+// base, and `write64` is called only with the layout's entry indices, each of
+// which ends inside that count.
+@_semantics("tarwin.context.any")
 public func x64WriteGDT(into storage: UnsafeMutableRawBufferPointer, tssBase: UInt64) -> Bool {
   guard storage.count >= X64GDTLayout.byteCount, let base = storage.baseAddress,
     let tss = x64TSSDescriptor(base: tssBase, limit: 103)
   else { return false }
+  @_semantics("tarwin.context.any")
   func write64(_ value: UInt64, entry: Int) {
-    for i in 0..<8 { base.storeBytes(of: UInt8((value >> UInt64(i * 8)) & 0xff), toByteOffset: entry * 8 + i, as: UInt8.self) }
+    for i in 0..<8 { unsafe base.storeBytes(of: UInt8((value >> UInt64(i * 8)) & 0xff), toByteOffset: entry * 8 + i, as: UInt8.self) }
   }
   write64(0, entry: X64GDTLayout.nullIndex)
   write64(x64CodeDescriptor(user: false), entry: X64GDTLayout.kernelCodeIndex)

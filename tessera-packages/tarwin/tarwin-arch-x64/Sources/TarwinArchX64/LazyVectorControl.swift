@@ -15,22 +15,26 @@ public let x64IA32XFDErrMSR: UInt32 = 0x1c5
 /// this mask because §12.10 makes it eager for every thread.
 public struct X64UserVectorAccessMask: OptionSet, Sendable {
   public let rawValue: UInt8
+  @_semantics("tarwin.context.any")
   public init(rawValue: UInt8) { self.rawValue = rawValue }
 
   public static let amx = Self(rawValue: 1 << 0)
 
+  @_semantics("tarwin.context.any")
   public init?(trap: X64ExtendedVectorTrap) {
     switch trap {
     case .amx: self = .amx
     }
   }
 
+  @_semantics("tarwin.context.any")
   public static var ordinaryUserThread: Self { Self() }
 }
 
 /// Decode the Tarwin per-thread mask represented by IA32_XFD. Other XFD bits
 /// are machine/future-component control and are not interpreted here; they
 /// must be preserved by publication rather than cleared.
+@_semantics("tarwin.context.any")
 public func x64XFDUserAccessMask(_ value: UInt64) -> X64UserVectorAccessMask {
   if value & x64XFDAMXDataComponentMask == 0 { return .amx }
   return X64UserVectorAccessMask()
@@ -39,6 +43,7 @@ public func x64XFDUserAccessMask(_ value: UInt64) -> X64UserVectorAccessMask {
 /// Construct the IA32_XFD value for one incoming user thread. Clearing bit 18
 /// admits AMX; setting it arms the first-use trap. Every unrelated bit is
 /// preserved exactly.
+@_semantics("tarwin.context.any")
 public func x64XFDValue(
   current: UInt64, userAccess: X64UserVectorAccessMask
 ) -> UInt64 {
@@ -51,6 +56,7 @@ public func x64XFDValue(
 /// XFD state for the initial entry of an ordinary user thread: AMX is lazy,
 /// so the trap is armed even though the machine's XCR0 may already contain
 /// both architectural tile components.
+@_semantics("tarwin.context.any")
 public func x64XFDInitialUserValue(current: UInt64) -> UInt64 {
   x64XFDValue(current: current, userAccess: .ordinaryUserThread)
 }
@@ -58,6 +64,7 @@ public func x64XFDInitialUserValue(current: UInt64) -> UInt64 {
 /// Clear the trap whose first use was classified by exception dispatch. A
 /// repeated trap is idempotent at the control encoding; ownership, mask update
 /// and state allocation remain the scheduler's serialized lazy-state operation.
+@_semantics("tarwin.context.any")
 public func x64XFDAfterFirstUseTrap(
   current: UInt64, trap: X64ExtendedVectorTrap
 ) -> UInt64 {
@@ -69,6 +76,7 @@ public func x64XFDAfterFirstUseTrap(
 /// Whether XCR0 contains the complete AMX pair. A partial pair is never a
 /// Tarwin encoding: tile configuration and tile data are architectural state
 /// for one unit and must become visible together.
+@_semantics("tarwin.context.any")
 public func x64XCR0AMXEnabled(_ value: UInt64) -> Bool {
   value & x64XSaveAMXComponentMask == x64XSaveAMXComponentMask
 }
@@ -77,6 +85,7 @@ public func x64XCR0AMXEnabled(_ value: UInt64) -> Bool {
 /// baseline x87/SSE/AVX bits must already be exact, bit 63 must remain clear,
 /// and a pre-existing partial AMX pair is rejected rather than normalized.
 /// Other supported components are preserved for the machine composition.
+@_semantics("tarwin.context.any")
 public func x64XCR0AMXMachineValue(current: UInt64) -> UInt64? {
   guard current & 7 == 7, current & (UInt64(1) << 63) == 0 else { return nil }
   let existing = current & x64XSaveAMXComponentMask
@@ -88,6 +97,7 @@ public func x64XCR0AMXMachineValue(current: UInt64) -> UInt64? {
   /// Read IA32_XFD. The caller must have CPUID XFD evidence; an MSR access on
   /// unsupported hardware is a machine-configuration fault, never a recovery
   /// path for user state.
+  @_semantics("tarwin.context.any")
   public func x64ReadXFD() -> UInt64 {
     x64MSR(x64IA32XFDMSR)
   }
@@ -96,6 +106,7 @@ public func x64XCR0AMXMachineValue(current: UInt64) -> UInt64? {
   /// CPU. The read-modify-write preserves unrelated XFD component bits and the
   /// readback prevents a silent write-only publication mistake. Machine-wide
   /// XFD support and CPU serialization are composition prerequisites.
+  @_semantics("tarwin.context.any")
   public func x64PublishXFDUserAccess(_ userAccess: X64UserVectorAccessMask) -> Bool {
     let next = x64XFDValue(current: x64ReadXFD(), userAccess: userAccess)
     x64WriteMSR(x64IA32XFDMSR, next)

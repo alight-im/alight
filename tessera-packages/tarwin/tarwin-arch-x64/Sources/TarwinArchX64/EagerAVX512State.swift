@@ -15,6 +15,7 @@ public enum X64XSaveComponent {
   public static let hi16ZMM: UInt8 = 7
 }
 
+@_semantics("tarwin.context.any")
 public func x64XSaveComponentMask(_ component: UInt8) -> UInt64 {
   component < 64 ? UInt64(1) << UInt64(component) : 0
 }
@@ -49,15 +50,19 @@ public struct X64AVX512MachineEvidence: Equatable, Sendable {
   /// CPUID.D.0:XCR0-valid bits contain every eager component.
   public let xsaveComponents: Bool
   /// The complete x64.v4 AVX-512 instruction subset.
+  @_semantics("tarwin.context.any")
   public var tesseraV4Instructions: Bool {
     foundation && doubleQuadword && conflictDetection && byteWord && vectorLength
   }
   /// Whether exposing any AVX-512/AVX10 ZMM arithmetic requires this switch
   /// image. Instruction subsets beyond the foundation do not change the state.
+  @_semantics("tarwin.context.any")
   public var requiresEagerState: Bool { foundation }
   /// Whether both instructions and the complete machine-state controls exist.
+  @_semantics("tarwin.context.any")
   public var usableEagerState: Bool { foundation && xsaveComponents }
 
+  @_semantics("tarwin.context.any")
   public init(cpuid7EBX: UInt64, xcr0ValidLow32: UInt64) {
     foundation = cpuid7EBX & (UInt64(1) << 16) != 0
     doubleQuadword = cpuid7EBX & (UInt64(1) << 17) != 0
@@ -71,6 +76,7 @@ public struct X64AVX512MachineEvidence: Equatable, Sendable {
 /// Whether XCR0 already contains every eager AVX-512 component. A partial
 /// component set is not a Tarwin encoding because it would save only part of
 /// one architectural ZMM lane file.
+@_semantics("tarwin.context.any")
 public func x64XCR0AVX512Enabled(_ value: UInt64) -> Bool {
   value & x64XSaveEagerAVX512Mask == x64XSaveEagerAVX512Mask
 }
@@ -81,6 +87,7 @@ public func x64XCR0AVX512Enabled(_ value: UInt64) -> Bool {
 /// bit 63 remains clear, unrelated supported components (including AMX where
 /// separately admitted) are preserved, and a pre-existing partial AVX-512 set
 /// is machine misconfiguration rather than state to normalize.
+@_semantics("tarwin.context.any")
 public func x64XCR0AVX512MachineValue(
   current: UInt64, evidence: X64AVX512MachineEvidence
 ) -> UInt64? {
@@ -109,6 +116,7 @@ public struct X64AVX512StorageLayout: Equatable, Sendable {
   public let hi16ZMMOffset: UInt64
   public let storageBytes: UInt64
 
+  @_semantics("tarwin.context.any")
   public init?(
     opmaskSize: UInt64, opmaskOffset: UInt64,
     zmmHi256Size: UInt64, zmmHi256Offset: UInt64,
@@ -148,6 +156,7 @@ public struct X64AVX512StorageLayout: Equatable, Sendable {
   /// Validate one pinned save image. `count` may be larger than the exact
   /// architectural end only when the caller owns the extra bytes; alignment
   /// remains mandatory because XSAVE/XRSTOR require it.
+  @_semantics("tarwin.context.any")
   public func validStorage(address: UInt64, count: Int) -> Bool {
     count >= 0 && UInt64(count) >= storageBytes
       && address != 0 && address & UInt64(Self.alignment - 1) == 0
@@ -155,6 +164,7 @@ public struct X64AVX512StorageLayout: Equatable, Sendable {
 }
 
 /// Half-open byte-span disjointness with already validated inclusive ordering.
+@_semantics("tarwin.context.any")
 public func x64StorageSpansDisjoint(
   _ firstLower: UInt64, _ firstUpper: UInt64,
   _ secondLower: UInt64, _ secondUpper: UInt64
@@ -165,6 +175,7 @@ public func x64StorageSpansDisjoint(
 /// Validate that outgoing and incoming XSAVE storage cannot overlap. Without
 /// this proof the outgoing save could overwrite bytes the incoming restore is
 /// about to consume when ownership composition accidentally aliases threads.
+@_semantics("tarwin.context.any")
 public func x64XSaveStorageDisjoint(
   firstAddress: UInt64, firstCount: Int,
   secondAddress: UInt64, secondCount: Int
@@ -181,6 +192,7 @@ public func x64XSaveStorageDisjoint(
 
 #if arch(x86_64) && os(none) && hasFeature(Embedded) && hasFeature(Extern)
   @_extern(c, "tarwin_x64_context_switch_xsave")
+  @_semantics("tarwin.context.any")
   private func contextSwitchXSave(
     _ save: UInt64, _ restore: UInt64,
     _ saveStorage: UInt64, _ restoreStorage: UInt64,
@@ -188,12 +200,14 @@ public func x64XSaveStorageDisjoint(
   )
 
   @_extern(c, "tarwin_x64_context_switch_process_xsave")
+  @_semantics("tarwin.context.any")
   private func contextSwitchProcessXSave(
     _ save: UInt64, _ restore: UInt64,
     _ saveStorage: UInt64, _ restoreStorage: UInt64,
     _ mask: UInt64
   )
 
+  @_semantics("tarwin.context.any")
   private func validAVX512SwitchOperands(
     save: UInt64, restore: UInt64,
     saveStorage: UInt64, saveStorageCount: Int,
@@ -221,6 +235,7 @@ public func x64XSaveStorageDisjoint(
   /// state wider than AVX2; choosing the baseline primitive for one thread and
   /// this primitive for another would split the register file. AMX remains
   /// lazy and is deliberately outside the mask.
+  @_semantics("tarwin.context.any")
   @unsafe public func switchX64MachineContextAVX512(
     save: UInt64, restore: UInt64,
     saveStorage: UInt64, saveStorageCount: Int,
@@ -243,6 +258,7 @@ public func x64XSaveStorageDisjoint(
   /// integer/CET/XSAVE transition; unknown identities are boundaries. As with
   /// the baseline form, lack of machine IBPB evidence fails closed rather than
   /// executing an architecturally undefined MSR write.
+  @_semantics("tarwin.context.any")
   @unsafe public func switchX64MachineContextAVX512BetweenJobs(
     save: UInt64, restore: UInt64,
     saveStorage: UInt64, saveStorageCount: Int,

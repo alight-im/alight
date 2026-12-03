@@ -18,6 +18,7 @@ public enum X64GuestSpill: Int, Sendable {
 /// SPEC_CTRL or the VMCS's MSR-load area.
 public struct X64GuestSpeculationControl: Equatable, Sendable {
   public let rawValue: UInt64
+  @_semantics("tarwin.context.any")
   private init(rawValue: UInt64) { self.rawValue = rawValue }
 
   /// The CPU needs nothing at this boundary.
@@ -33,6 +34,7 @@ public struct X64GuestSpeculationControl: Equatable, Sendable {
   ///   - barrier: the predictor barrier to issue after the exit.
   ///   - kernelControl: the kernel's IA32_SPEC_CTRL value, written after the
   ///     exit on CPUs where the guest ran with a different one.
+  @_semantics("tarwin.context.any")
   public init(
     clearBuffersBeforeEntry: Bool = false, branchHistory: X64BranchHistoryClearing = .none,
     fillReturnStack: Bool = false, barrier: X64PredictorBarrier? = nil,
@@ -50,14 +52,19 @@ public struct X64GuestSpeculationControl: Equatable, Sendable {
     self.init(rawValue: word)
   }
 
+  @_semantics("tarwin.context.any")
   public var clearsBuffersBeforeEntry: Bool { rawValue & Self.buffers != 0 }
+  @_semantics("tarwin.context.any")
   public var branchHistory: X64BranchHistoryClearing {
     rawValue & 16 != 0 ? .long : rawValue & 1 != 0 ? .short : .none
   }
+  @_semantics("tarwin.context.any")
   public var fillsReturnStack: Bool { rawValue & 2 != 0 }
+  @_semantics("tarwin.context.any")
   public var barrier: X64PredictorBarrier? {
     rawValue & 4 != 0 ? X64PredictorBarrier(rawValue: UInt8(truncatingIfNeeded: rawValue >> 24)) : nil
   }
+  @_semantics("tarwin.context.any")
   public var kernelControl: UInt16? {
     rawValue & 8 != 0 ? UInt16(truncatingIfNeeded: rawValue >> 32) : nil
   }
@@ -76,11 +83,13 @@ public enum X64VMXRunResult: UInt64, Equatable, Sendable {
 
 #if arch(x86_64) && os(none) && hasFeature(Embedded) && hasFeature(Extern)
   @_extern(c, "tarwin_x64_svm_run")
+  @_semantics("tarwin.context.any")
   private func svmRun(
     _ vmcbPhysical: UInt64, _ spills: UnsafeMutablePointer<UInt64>, _ hostStatePhysical: UInt64,
     _ speculation: UInt64)
 
   @_extern(c, "tarwin_x64_vmx_run")
+  @_semantics("tarwin.context.any")
   private func vmxRun(
     _ spills: UnsafeMutablePointer<UInt64>, _ rax: UnsafeMutablePointer<UInt64>,
     _ launched: UInt64, _ speculation: UInt64
@@ -94,6 +103,11 @@ public enum X64VMXRunResult: UInt64, Equatable, Sendable {
   /// the VMCB afterwards. `spills` holds the guest's registers in
   /// `X64GuestSpill` order and is updated with their values at the exit.
   /// Returns false, running nothing, when an argument cannot be valid.
+  // Invariant: The guard proved the spill bank holds exactly
+  // `X64GuestSpill.count` words, the number the assembly routine reads and
+  // writes; the caller of this `@unsafe` function vouches for the VMCB and
+  // host-state pages and that interrupts are disabled.
+  @_semantics("tarwin.context.any")
   @unsafe public func x64RunSVMGuest(
     vmcbPhysical: UInt64, spills: UnsafeMutableBufferPointer<UInt64>, hostStatePhysical: UInt64,
     speculation: X64GuestSpeculationControl
@@ -102,7 +116,7 @@ public enum X64VMXRunResult: UInt64, Equatable, Sendable {
       hostStatePhysical & 4095 == 0, hostStatePhysical != vmcbPhysical,
       spills.count == X64GuestSpill.count, let base = spills.baseAddress
     else { return false }
-    svmRun(vmcbPhysical, base, hostStatePhysical, speculation.rawValue)
+    unsafe svmRun(vmcbPhysical, base, hostStatePhysical, speculation.rawValue)
     return true
   }
 
@@ -115,12 +129,17 @@ public enum X64VMXRunResult: UInt64, Equatable, Sendable {
   /// `spills` and `rax` hold the guest's registers and are updated at the
   /// exit; they are unchanged when the entry fails. Returns nil, entering
   /// nothing, when the spill bank has the wrong size.
+  // Invariant: The guard proved the spill bank holds exactly
+  // `X64GuestSpill.count` words, the number the assembly routine reads and
+  // writes, and `rax` is one word the caller of this `@unsafe` function owns
+  // for the call.
+  @_semantics("tarwin.context.any")
   @unsafe public func x64RunVMXGuest(
     spills: UnsafeMutableBufferPointer<UInt64>, rax: UnsafeMutablePointer<UInt64>,
     launched: Bool, speculation: X64GuestSpeculationControl
   ) -> X64VMXRunResult? {
     guard spills.count == X64GuestSpill.count, let base = spills.baseAddress
     else { return nil }
-    return X64VMXRunResult(rawValue: vmxRun(base, rax, launched ? 1 : 0, speculation.rawValue))
+    return unsafe X64VMXRunResult(rawValue: vmxRun(base, rax, launched ? 1 : 0, speculation.rawValue))
   }
 #endif

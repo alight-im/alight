@@ -17,6 +17,7 @@ public enum RvGuestRunWord: Int, Sendable {
   /// Whether a state block of this size holding this hstatus can be run:
   /// without SPV the entry's `sret` would continue in the host itself, at
   /// the guest's pc with the guest's registers.
+  @_semantics("tarwin.context.any")
   public static func admits(wordCount: Int, hstatus: UInt64) -> Bool {
     wordCount == count && hstatus & previousVirtualization != 0
   }
@@ -24,6 +25,7 @@ public enum RvGuestRunWord: Int, Sendable {
 
 #if arch(riscv64) && os(none) && hasFeature(Embedded) && hasFeature(Extern)
   @_extern(c, "tarwin_rv64_guest_run")
+  @_semantics("tarwin.context.any")
   private func guestRun(_ state: UnsafeMutablePointer<UInt64>)
 
   /// Run the guest `state` describes until the next trap into HS-mode.
@@ -33,12 +35,18 @@ public enum RvGuestRunWord: Int, Sendable {
   /// shadow-stack state are the caller's to switch around the call. `state`
   /// is laid out as `RvGuestRunWord` describes and is updated at the exit.
   /// Returns false, running nothing, when `RvGuestRunWord.admits` refuses it.
+  // Invariant: The guard proved the block holds exactly
+  // `RvGuestRunWord.count` words before the hstatus word, whose index is
+  // below that count, is read; the assembly routine reads and writes exactly
+  // those words. The caller of this `@unsafe` function owns the block and has
+  // interrupts disabled.
+  @_semantics("tarwin.context.any")
   @unsafe public func rvRunGuest(state: UnsafeMutableBufferPointer<UInt64>) -> Bool {
-    guard let base = state.baseAddress,
-      RvGuestRunWord.admits(
+    guard let base = state.baseAddress, state.count == RvGuestRunWord.count,
+      unsafe RvGuestRunWord.admits(
         wordCount: state.count, hstatus: state[RvGuestRunWord.hstatus.rawValue])
     else { return false }
-    guestRun(base)
+    unsafe guestRun(base)
     return true
   }
 #endif

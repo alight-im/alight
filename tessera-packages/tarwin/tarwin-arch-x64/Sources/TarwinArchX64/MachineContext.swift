@@ -23,10 +23,12 @@ public enum X64MachineContextLayout {
   /// deliberately outside this mask because Tarwin makes it lazy through XFD.
   public static let eagerXSaveMask: UInt64 = 7
 
+  @_semantics("tarwin.context.any")
   public static func validStorage(address: UInt64, count: Int) -> Bool {
     count >= size && address & UInt64(alignment - 1) == 0
   }
 
+  @_semantics("tarwin.context.any")
   public static func validStackTop(_ address: UInt64) -> Bool {
     address != 0 && address & 15 == 0
   }
@@ -48,6 +50,7 @@ public enum X64PerCPULayout {
   public static let minimumSize = 64
   public static let alignment = 64
 
+  @_semantics("tarwin.context.any")
   public static func validBlock(address: UInt64, count: Int) -> Bool {
     address != 0 && address & UInt64(alignment - 1) == 0 && count >= minimumSize
   }
@@ -61,6 +64,11 @@ public enum X64PerCPULayout {
 /// CPU; there is no default, so a block cannot be published without one. The two
 /// stack tops are architecture evidence only here: their backing topology and
 /// page-table ownership remain composition obligations.
+// Invariant: The guard proved the block holds `X64PerCPULayout.minimumSize /
+// 8` words at a non-nil base, and every index written is an `X64PerCPULayout`
+// offset below that size. The caller of this `@unsafe` function owns the
+// block before it is published in GS base.
+@_semantics("tarwin.context.any")
 @unsafe public func initializeX64PerCPUControlBlock(
   _ words: UnsafeMutableBufferPointer<UInt64>,
   exceptionStackTop: UInt64, syscallStackTop: UInt64,
@@ -74,13 +82,13 @@ public enum X64PerCPULayout {
     x64CanonicalKernelAddress(exceptionStackTop, la57: la57),
     x64CanonicalKernelAddress(syscallStackTop, la57: la57)
   else { return false }
-  words[X64PerCPULayout.exceptionStackTop / 8] = exceptionStackTop
-  words[X64PerCPULayout.exceptionNesting / 8] = 0
-  words[X64PerCPULayout.syscallStackTop / 8] = syscallStackTop
-  words[X64PerCPULayout.userStackScratch / 8] = 0
-  words[X64PerCPULayout.userSS / 8] = X64SegmentLayout.userData
-  words[X64PerCPULayout.userCS / 8] = X64SegmentLayout.userCode
-  words[X64PerCPULayout.speculation / 8] = speculation.rawValue
+  unsafe words[X64PerCPULayout.exceptionStackTop / 8] = exceptionStackTop
+  unsafe words[X64PerCPULayout.exceptionNesting / 8] = 0
+  unsafe words[X64PerCPULayout.syscallStackTop / 8] = syscallStackTop
+  unsafe words[X64PerCPULayout.userStackScratch / 8] = 0
+  unsafe words[X64PerCPULayout.userSS / 8] = X64SegmentLayout.userData
+  unsafe words[X64PerCPULayout.userCS / 8] = X64SegmentLayout.userCode
+  unsafe words[X64PerCPULayout.speculation / 8] = speculation.rawValue
   return true
 }
 
@@ -93,6 +101,7 @@ public enum X64SegmentLayout {
   public static let userCode: UInt64 = 0x1b
   public static let userData: UInt64 = 0x23
 
+  @_semantics("tarwin.context.any")
   public static func isUserCodeSegment(_ cs: UInt64) -> Bool {
     cs == userCode || (cs & 0xffff) != kernelCode && cs & 3 == 3
   }
@@ -100,12 +109,14 @@ public enum X64SegmentLayout {
 
 #if arch(x86_64) && os(none) && hasFeature(Embedded) && hasFeature(Extern)
   @_extern(c, "tarwin_x64_context_init")
+  @_semantics("tarwin.context.any")
   private func x64ContextInit(
     _ storage: UInt64, _ stackTop: UInt64, _ entry: UInt64, _ argument: UInt64,
     _ shadowToken: UInt64
   ) -> UInt64
 
   @_extern(c, "tarwin_x64_context_switch")
+  @_semantics("tarwin.context.any")
   private func x64ContextSwitch(_ save: UInt64, _ restore: UInt64)
 
   /// Initialize a first machine context in pinned, private storage.  The
@@ -117,6 +128,7 @@ public enum X64SegmentLayout {
   /// thread-entry return continuation second. Initialization also places the
   /// same continuation at the first word below the ordinary stack top so the
   /// first switch can resume with a CET-enforced RET.
+  @_semantics("tarwin.context.any")
   @unsafe public func initializeX64MachineContext(
     storage: UInt64, stackTop: UInt64, entry: UInt64, argument: UInt64, shadowToken: UInt64
   ) -> Bool {
@@ -129,6 +141,7 @@ public enum X64SegmentLayout {
   /// Switch this CPU between valid pinned machine contexts.  The caller holds
   /// the scheduler's interrupt exclusion and has already accounted for lazy
   /// extended state; the primitive owns the exact eager architectural state.
+  @_semantics("tarwin.context.any")
   @unsafe public func switchX64MachineContext(save: UInt64, restore: UInt64) {
     x64ContextSwitch(save, restore)
   }

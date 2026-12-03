@@ -16,6 +16,7 @@ public enum RvIMSIC {
   public static let thresholdDisable: UInt32 = 1
   public static let thresholdEnable: UInt32 = 0
 
+  @_semantics("tarwin.context.any")
   public static func identityValid(_ identity: UInt32) -> Bool {
     identity > 0 && identity <= maximumIdentity
   }
@@ -25,16 +26,19 @@ public enum RvIMSIC {
   /// and covering two units; selecting an odd-numbered one raises an
   /// illegal-instruction exception. Identity `n` is therefore bit `n % 64` of
   /// the register at `base + 2 * (n / 64)`.
+  @_semantics("tarwin.context.any")
   public static func pendingSelect(for identity: UInt32) -> UInt32? {
     guard identityValid(identity) else { return nil }
     return pendingSelectBase + 2 * (identity / 64)
   }
 
+  @_semantics("tarwin.context.any")
   public static func enableSelect(for identity: UInt32) -> UInt32? {
     guard identityValid(identity) else { return nil }
     return enableSelectBase + 2 * (identity / 64)
   }
 
+  @_semantics("tarwin.context.any")
   public static func bit(for identity: UInt32) -> UInt64? {
     guard identityValid(identity) else { return nil }
     return UInt64(1) << UInt64(identity & 63)
@@ -44,6 +48,7 @@ public enum RvIMSIC {
   /// supervisor in the maximum 2,047-identity file. Implemented-file limits
   /// are firmware facts supplied by the composition; unimplemented bits read
   /// as zero.
+  @_semantics("tarwin.context.any")
   public static func indirectSelectValid(_ select: UInt32) -> Bool {
     select == deliverySelect || select == thresholdSelect
       || ((pendingSelectBase...pendingSelectBase + 63).contains(select) && select & 1 == 0)
@@ -52,12 +57,14 @@ public enum RvIMSIC {
 
   /// Write-data for an MSI produced by a device or by software retriggering a
   /// vector. Identity zero is architecturally absent and never a valid MSI.
+  @_semantics("tarwin.context.any")
   public static func message(identity: UInt32) -> UInt32? {
     identityValid(identity) ? identity : nil
   }
 
   /// Decode the supervisor TOPEI CSR. A zero value means no interrupt; a
   /// nonzero value carries the external interrupt identity in bits 26:16.
+  @_semantics("tarwin.context.any")
   public static func topeiIdentity(_ rawValue: UInt64) -> UInt32? {
     guard rawValue != 0 else { return nil }
     let identity = UInt32((rawValue >> 16) & 0x7ff)
@@ -69,6 +76,7 @@ public enum RvIMSIC {
   /// index at bit 12, hart index above it, and group index at the supplied
   /// absolute group shift. `base` must already have every index field zero;
   /// this function never masks away overlapping platform facts.
+  @_semantics("tarwin.context.any")
   public static func interruptFileAddress(
     base: UInt64,
     guestIndexBits: UInt8,
@@ -122,16 +130,19 @@ public enum RvAPLICRegister {
   public static let interruptControlBase: UInt32 = 0x4000
   public static let interruptControlSize: UInt32 = 32
 
+  @_semantics("tarwin.context.any")
   public static func sourceConfigOffset(source: UInt32, sources: UInt32) -> UInt32? {
     guard source > 0, source <= sources, sources <= 1023 else { return nil }
     return sourceConfigBase + (source - 1) * 4
   }
 
+  @_semantics("tarwin.context.any")
   public static func targetOffset(source: UInt32, sources: UInt32) -> UInt32? {
     guard source > 0, source <= sources, sources <= 1023 else { return nil }
     return targetBase + (source - 1) * 4
   }
 
+  @_semantics("tarwin.context.any")
   public static func indexedOffset(base: UInt32, source: UInt32, sources: UInt32) -> (offset: UInt32, mask: UInt32)? {
     guard source > 0, source <= sources, sources <= 1023 else { return nil }
     return (base + (source / 32) * 4, UInt32(1) << (source & 31))
@@ -153,6 +164,7 @@ public enum RvAPLICDomainConfig {
   public static let msiDelivery: UInt32 = 1 << 2
   public static let bigEndian: UInt32 = 1
 
+  @_semantics("tarwin.context.any")
   public static func value(enable: Bool, msiDelivery: Bool, bigEndian: Bool = false) -> UInt32 {
     (enable ? interruptEnable : 0)
       | (msiDelivery ? self.msiDelivery : 0)
@@ -163,6 +175,7 @@ public enum RvAPLICDomainConfig {
 /// Encode one sourcecfg word. The delegation bit and child index participate
 /// only when the source is delegated to a child domain; Tarwin-owned device
 /// sources are configured in exactly one supervisor domain.
+@_semantics("tarwin.context.any")
 public func rvAPLICSourceConfig(
   mode: RvAPLICSourceMode,
   delegatedChildIndex: UInt16? = nil
@@ -177,6 +190,7 @@ public func rvAPLICSourceConfig(
 /// MSI-mode target: hart index in bits 31:18, guest index in bits 17:12 and
 /// the external interrupt identity in bits 10:0. Guest file zero is the
 /// supervisor file, which is the only file Tarwin uses for host drivers.
+@_semantics("tarwin.context.any")
 public func rvAPLICMSITarget(hartIndex: UInt32, guestIndex: UInt32 = 0, identity: UInt32) -> UInt32? {
   guard hartIndex < 1 << 14, guestIndex < 1 << 6, RvIMSIC.identityValid(identity)
   else { return nil }
@@ -186,6 +200,7 @@ public func rvAPLICMSITarget(hartIndex: UInt32, guestIndex: UInt32 = 0, identity
 /// Direct-mode target: hart index in bits 31:18 and a nonzero 8-bit priority
 /// in bits 7:0. Direct mode is useful only in early diagnostics; device MSI
 /// delivery through IMSIC is Tarwin's production form.
+@_semantics("tarwin.context.any")
 public func rvAPLICDirectTarget(hartIndex: UInt32, priority: UInt8) -> UInt32? {
   guard hartIndex < 1 << 14, priority != 0 else { return nil }
   return (hartIndex << 18) | UInt32(priority)
@@ -199,6 +214,7 @@ public struct RvAPLICMSIAddressConfiguration: Equatable, Sendable {
   public let low: UInt32
   public let high: UInt32
 
+  @_semantics("tarwin.context.any")
   public init?(
     basePPN: UInt64,
     lowHartIndexWidth: UInt8,
@@ -220,12 +236,15 @@ public struct RvAPLICMSIAddressConfiguration: Equatable, Sendable {
 }
 
 #if arch(riscv64) && os(none) && hasFeature(Embedded) && hasFeature(Extern)
+  @_semantics("tarwin.context.any")
   @_extern(c, "tarwin_imsic_read") private func imsicIndirectRead(_ select: UInt64) -> UInt64
+  @_semantics("tarwin.context.any")
   @_extern(c, "tarwin_imsic_write") private func imsicIndirectWrite(_ select: UInt64, _ value: UInt64)
 
   /// Read one IMSIC indirect register on the current hart. The caller owns
   /// local interrupt exclusion because `siselect`/`sireg` are a per-hart
   /// two-register window, not one atomic indirect access.
+  @_semantics("tarwin.context.any")
   public func rvIMSICReadIndirect(select: UInt32) -> UInt64? {
     guard RvIMSIC.indirectSelectValid(select) else { return nil }
     return imsicIndirectRead(UInt64(select))
@@ -233,6 +252,7 @@ public struct RvAPLICMSIAddressConfiguration: Equatable, Sendable {
 
   /// Write one IMSIC indirect register on the current hart, preserving the
   /// caller's original `siselect` value through the assembly primitive.
+  @_semantics("tarwin.context.any")
   public func rvIMSICWriteIndirect(select: UInt32, value: UInt64) -> Bool {
     guard RvIMSIC.indirectSelectValid(select) else { return false }
     imsicIndirectWrite(UInt64(select), value)
@@ -240,6 +260,7 @@ public struct RvAPLICMSIAddressConfiguration: Equatable, Sendable {
   }
 
   /// Enable or disable delivery from the current supervisor interrupt file.
+  @_semantics("tarwin.context.any")
   public func rvIMSICSetDeliveryEnabled(_ enabled: Bool) {
     _ = rvIMSICWriteIndirect(
       select: RvIMSIC.deliverySelect,
@@ -247,6 +268,7 @@ public struct RvAPLICMSIAddressConfiguration: Equatable, Sendable {
   }
 
   /// Enable or disable the current file's interrupt-priority threshold.
+  @_semantics("tarwin.context.any")
   public func rvIMSICSetThresholdEnabled(_ enabled: Bool) {
     _ = rvIMSICWriteIndirect(
       select: RvIMSIC.thresholdSelect,
@@ -256,6 +278,7 @@ public struct RvAPLICMSIAddressConfiguration: Equatable, Sendable {
   /// Set or clear one implemented enable bit. This helper deliberately does
   /// not hide the read-modify-write race discipline: composition must already
   /// exclude interrupt handlers and other indirect-window users on this hart.
+  @_semantics("tarwin.context.any")
   public func rvIMSICSetIdentityEnabled(_ identity: UInt32, enabled: Bool) -> Bool {
     guard let select = RvIMSIC.enableSelect(for: identity),
       let bit = RvIMSIC.bit(for: identity),

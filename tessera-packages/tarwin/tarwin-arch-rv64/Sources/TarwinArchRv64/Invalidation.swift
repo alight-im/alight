@@ -14,6 +14,7 @@ public enum RvVmaInvalidationOperation: UInt8, Equatable, Sendable {
 /// shared by exact invalidation: a non-canonical operand cannot name a
 /// translation Tarwin published and must not silently become a wider or
 /// implementation-defined invalidation.
+@_semantics("tarwin.context.any")
 public func rvCanonicalAddress(_ va: UInt64, sv57: Bool) -> Bool {
   let bits: UInt64 = sv57 ? 56 : 47
   let sign = (va >> bits) & 1
@@ -26,6 +27,7 @@ public func rvCanonicalAddress(_ va: UInt64, sv57: Bool) -> Bool {
 /// address or zero for every address, rs2 the ASID or zero for every ASID.
 /// The fence ordering and cross-hart shootdown coordination are composition
 /// work, never implied by constructing operands.
+@_semantics("tarwin.context.any")
 public func rvSfenceVmaOperands(
   va: UInt64, asid: UInt16, sv57: Bool = false
 ) -> (rs1: UInt64, rs2: UInt64)? {
@@ -38,6 +40,7 @@ public func rvSfenceVmaOperands(
 /// is present this is SINVAL.VMA; without it (a machine Tarwin refuses during
 /// feature validation, but a useful serializer boundary for diagnostics) it
 /// degrades to the broader SFENCE.VMA form rather than skipping invalidation.
+@_semantics("tarwin.context.any")
 public func rvLeafVmaInvalidation(
   va: UInt64, asid: UInt16, svinval: Bool = true, sv57: Bool = false
 ) -> (operation: RvVmaInvalidationOperation, rs1: UInt64, rs2: UInt64)? {
@@ -48,6 +51,7 @@ public func rvLeafVmaInvalidation(
 /// Generation-driven selective invalidation for one published user leaf.
 /// nil while the generation is unchanged or the leaf encoding still matches
 /// the live policy; otherwise the exact single-page leaf operation.
+@_semantics("tarwin.context.any")
 public func rvStaleLeafInvalidation(
   leaf: UInt64, va: UInt64, asid: UInt16, cachePolicy: MemoryCachePolicy,
   publishedGeneration: UInt64, currentGeneration: UInt64, svinval: Bool = true, sv57: Bool = false

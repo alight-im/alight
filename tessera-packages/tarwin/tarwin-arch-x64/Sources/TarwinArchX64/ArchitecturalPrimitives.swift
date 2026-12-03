@@ -1,33 +1,61 @@
 #if arch(x86_64) && os(none) && hasFeature(Embedded) && hasFeature(Extern)
   @_extern(c, "tarwin_x64_cpuid")
+  @_semantics("tarwin.context.any")
   private func cpuid(_ leaf: UInt64, _ subleaf: UInt64, _ out: UInt64)
+  @_semantics("tarwin.context.any")
   @_extern(c, "tarwin_x64_rdseed_checked") private func readRDSEEDChecked(_ out: UInt64) -> UInt64
+  @_semantics("tarwin.context.any")
   @_extern(c, "tarwin_x64_rdrand_checked") private func readRDRANDChecked(_ out: UInt64) -> UInt64
+  @_semantics("tarwin.context.any")
   @_extern(c, "tarwin_x64_read_msr") private func readMSR(_ number: UInt64) -> UInt64
+  @_semantics("tarwin.context.any")
   @_extern(c, "tarwin_x64_write_msr") private func writeMSR(_ number: UInt64, _ value: UInt64)
+  @_semantics("tarwin.context.any")
   @_extern(c, "tarwin_x64_read_gs_base") private func readGSBase() -> UInt64
+  @_semantics("tarwin.context.any")
   @_extern(c, "tarwin_x64_write_gs_base") private func writeGSBase(_ value: UInt64)
+  @_semantics("tarwin.context.any")
   @_extern(c, "tarwin_x64_read_cr0") private func readCR0() -> UInt64
+  @_semantics("tarwin.context.any")
   @_extern(c, "tarwin_x64_read_cr2") private func readCR2() -> UInt64
+  @_semantics("tarwin.context.any")
   @_extern(c, "tarwin_x64_read_cr3") private func readCR3() -> UInt64
+  @_semantics("tarwin.context.any")
   @_extern(c, "tarwin_x64_read_cr4") private func readCR4() -> UInt64
+  @_semantics("tarwin.context.any")
   @_extern(c, "tarwin_x64_write_cr3") private func writeCR3(_ value: UInt64)
+  @_semantics("tarwin.context.any")
   @_extern(c, "tarwin_x64_write_cr4") private func writeCR4(_ value: UInt64)
+  @_semantics("tarwin.context.any")
   @_extern(c, "tarwin_x64_xgetbv0") private func xgetbv0() -> UInt64
+  @_semantics("tarwin.context.any")
   @_extern(c, "tarwin_x64_xsetbv0") private func xsetbv0(_ value: UInt64)
+  @_semantics("tarwin.context.any")
   @_extern(c, "tarwin_x64_invlpg") private func invlpg(_ va: UInt64)
+  @_semantics("tarwin.context.any")
   @_extern(c, "tarwin_x64_invpcid") private func invpcid(_ type: UInt64, _ descriptor: UInt64)
+  @_semantics("tarwin.context.any")
   @_extern(c, "tarwin_x64_invlpgb") private func invlpgb(_ rax: UInt64, _ rcx: UInt64, _ rdx: UInt64)
+  @_semantics("tarwin.context.any")
   @_extern(c, "tarwin_x64_tlbsync") private func tlbsync()
+  @_semantics("tarwin.context.any")
   @_extern(c, "tarwin_x64_rdssp") private func rdssp() -> UInt64
+  @_semantics("tarwin.context.any")
   @_extern(c, "tarwin_x64_wrss") private func wrss(_ address: UInt64, _ value: UInt64)
+  @_semantics("tarwin.context.any")
   @_extern(c, "tarwin_x64_setssbsy") private func setssbsy()
+  @_semantics("tarwin.context.any")
   @_extern(c, "tarwin_x64_clrssbsy") private func clrssbsy(_ address: UInt64)
+  @_semantics("tarwin.context.any")
   @_extern(c, "tarwin_x64_rstorssp") private func rstorssp(_ address: UInt64)
   @_extern(c, "tarwin_x64_activate_shadow_stack")
+  @_semantics("tarwin.context.any")
   private func activateShadowStack(_ token: UInt64, _ supervisorCET: UInt64)
+  @_semantics("tarwin.context.any")
   @_extern(c, "tarwin_x64_saveprevssp") private func saveprevssp()
+  @_semantics("tarwin.context.any")
   @_extern(c, "tarwin_x64_incssp") private func incssp(_ count: UInt64)
+  @_semantics("tarwin.context.any")
   @_extern(c, "tarwin_x64_iret_frame") private func iretFrame(
     _ frame: UInt64, _ kernelStackTop: UInt64, _ fsBase: UInt64, _ userSSP: UInt64
   )
@@ -35,6 +63,11 @@
   /// Read one CPUID leaf/subleaf as four 32-bit registers in eax, ebx, ecx,
   /// edx order.  The caller owns pinned kernel memory; this primitive performs
   /// no allocation and never treats feature bits as enablement policy.
+  // Invariant: Nothing is dereferenced here: the guard proved four aligned
+  // words at a non-nil base, and only that address is handed to the assembly
+  // routine, which writes exactly those four words. The caller of this
+  // `@unsafe` function owns the storage.
+  @_semantics("tarwin.context.any")
   @unsafe public func x64ReadCPUID(
     leaf: UInt32, subleaf: UInt32, into words: UnsafeMutableBufferPointer<UInt32>
   ) -> Bool {
@@ -50,6 +83,10 @@
   /// underflow indication without changing the output word. Machine-wide
   /// x64.v3 admission supplies the feature evidence; retry/backoff policy is
   /// composition work and never hidden in an interrupt-disabled primitive.
+  // Invariant: Only the pointer's address is taken, after its alignment was
+  // checked; the assembly routine stores at most that one word. The caller of
+  // this `@unsafe` function owns the word.
+  @_semantics("tarwin.context.any")
   @unsafe public func x64HardwareRandomSeedWord(
     into word: UnsafeMutablePointer<UInt64>
   ) -> Bool {
@@ -60,6 +97,10 @@
   /// Read one RDRAND word. RDRAND is a conditioned hardware DRBG output, not
   /// seed-grade entropy, so it is suitable for random words but not as the
   /// sole evidence for reseeding another generator.
+  // Invariant: Only the pointer's address is taken, after its alignment was
+  // checked; the assembly routine stores at most that one word. The caller of
+  // this `@unsafe` function owns the word.
+  @_semantics("tarwin.context.any")
   @unsafe public func x64HardwareRandomWord(
     into word: UnsafeMutablePointer<UInt64>
   ) -> Bool {
@@ -67,7 +108,9 @@
     return readRDRANDChecked(UInt64(UInt(bitPattern: word))) != 0
   }
 
+  @_semantics("tarwin.context.any")
   public func x64MSR(_ number: UInt32) -> UInt64 { readMSR(UInt64(number)) }
+  @_semantics("tarwin.context.any")
   public func x64WriteMSR(_ number: UInt32, _ value: UInt64) { writeMSR(UInt64(number), value) }
 
   /// IA32_PKRS access for the gated writer. The caller must first prove PKS
@@ -76,10 +119,12 @@
   /// not probe or fall back. The write publishes only a representable 32-bit
   /// pair image and verifies the exact post-write machine state before the
   /// writer performs its protected access.
+  @_semantics("tarwin.context.any")
   public func x64ReadSupervisorProtectionKeys() -> UInt64 {
     x64MSR(X64SupervisorProtectionKeys.msr)
   }
 
+  @_semantics("tarwin.context.any")
   public func x64WriteSupervisorProtectionKeys(_ value: UInt64) -> Bool {
     guard X64SupervisorProtectionKeys.pkrsTarwinValid(value) else { return false }
     x64WriteMSR(X64SupervisorProtectionKeys.msr, value)
@@ -88,24 +133,34 @@
 
   /// GS base is Tarwin's x64 per-CPU base.  The block must satisfy
   /// X64PerCPULayout before IDT or SYSCALL entry is enabled.
+  @_semantics("tarwin.context.any")
   public func x64PerCPUBase() -> UInt64 { readGSBase() }
+  @_semantics("tarwin.context.any")
   public func x64InstallPerCPUBase(_ base: UInt64, bytes: Int) -> Bool {
     guard X64PerCPULayout.validBlock(address: base, count: bytes) else { return false }
     writeGSBase(base)
     return readGSBase() == base
   }
 
+  @_semantics("tarwin.context.any")
   public func x64ReadControl0() -> UInt64 { readCR0() }
+  @_semantics("tarwin.context.any")
   public func x64ReadControl2() -> UInt64 { readCR2() }
+  @_semantics("tarwin.context.any")
   public func x64ReadControl3() -> UInt64 { readCR3() }
+  @_semantics("tarwin.context.any")
   public func x64ReadControl4() -> UInt64 { readCR4() }
+  @_semantics("tarwin.context.any")
   public func x64WriteControl3(_ value: UInt64) { writeCR3(value) }
+  @_semantics("tarwin.context.any")
   public func x64WriteControl4(_ value: UInt64) { writeCR4(value) }
 
   /// XCR0 machine control. Composition must prove every optional component
   /// through CPUID before setting it; this primitive validates only the
   /// architectural baseline shape that can be checked without feature policy.
+  @_semantics("tarwin.context.any")
   public func x64ReadXCR0() -> UInt64 { xgetbv0() }
+  @_semantics("tarwin.context.any")
   public func x64WriteXCR0(_ value: UInt64) -> Bool {
     guard value & 1 == 1, value & (UInt64(1) << 63) == 0 else { return false }
     xsetbv0(value)
@@ -114,6 +169,7 @@
 
   /// Execute one validated single-page invalidation.  Broadcast/shootdown
   /// coordination is the MM composition's responsibility.
+  @_semantics("tarwin.context.any")
   public func x64InvalidatePage(_ va: UInt64, la57: Bool) -> Bool {
     guard let canonical = x64InvlpgCanonical(va, la57: la57) else { return false }
     invlpg(canonical)
@@ -122,6 +178,11 @@
 
   /// Execute one validated INVPCID type.  `storage` must name a pinned 16-byte
   /// kernel descriptor that remains private for the instruction's duration.
+  // Invariant: The guard proved `storage` holds at least 16 bytes at a non-
+  // nil 8-byte-aligned base, so both descriptor words are stored in bounds
+  // and aligned; the caller of this `@unsafe` function vouches the storage is
+  // pinned kernel memory it alone holds while INVPCID reads it.
+  @_semantics("tarwin.context.any")
   @unsafe public func x64InvalidatePCID(
     _ type: X64InvpcidType, pcid: UInt16, va: UInt64, la57: Bool,
     storage: UnsafeMutableRawBufferPointer
@@ -129,8 +190,8 @@
     guard let (low, high) = x64InvpcidDescriptor(type, pcid: pcid, va: va, la57: la57),
       storage.count >= 16, let base = storage.baseAddress, UInt(bitPattern: base) & 7 == 0
     else { return false }
-    base.storeBytes(of: low, toByteOffset: 0, as: UInt64.self)
-    base.storeBytes(of: high, toByteOffset: 8, as: UInt64.self)
+    unsafe base.storeBytes(of: low, toByteOffset: 0, as: UInt64.self)
+    unsafe base.storeBytes(of: high, toByteOffset: 8, as: UInt64.self)
     invpcid(UInt64(type.rawValue), UInt64(UInt(bitPattern: base)))
     return true
   }
@@ -139,24 +200,31 @@
   /// prove CPUID support, keep the logical CPU from migrating before its
   /// matching TLBSYNC, and never use this optional path as a correctness
   /// substitute for the PCID/INVLPG baseline.
+  @_semantics("tarwin.context.any")
   public func x64BroadcastInvalidate(rax: UInt64, rcx: UInt64, rdx: UInt64) {
     invlpgb(rax, rcx, rdx)
   }
 
+  @_semantics("tarwin.context.any")
   public func x64TLBSynchronize() { tlbsync() }
 
+  @_semantics("tarwin.context.any")
   public func x64ReadShadowStackPointer() -> UInt64 { rdssp() }
+  @_semantics("tarwin.context.any")
   public func x64WriteShadowStackWord(address: UInt64, value: UInt64) -> Bool {
     guard address & 7 == 0 else { return false }
     wrss(address, value)
     return true
   }
+  @_semantics("tarwin.context.any")
   public func x64SetSupervisorShadowBusy() { setssbsy() }
+  @_semantics("tarwin.context.any")
   public func x64ClearSupervisorShadowBusy(token: UInt64) -> Bool {
     guard token & 7 == 0 else { return false }
     clrssbsy(token)
     return true
   }
+  @_semantics("tarwin.context.any")
   public func x64RestoreShadowStack(token: UInt64) -> Bool {
     guard token & 7 == 0 else { return false }
     rstorssp(token)
@@ -169,12 +237,15 @@
   /// by the kernel entry; frames above the caller are not on the new shadow
   /// stack, so the caller must never return. Refuses a token that
   /// `x64SupervisorShadowToken` would not form.
+  @_semantics("tarwin.context.any")
   @unsafe public func x64ActivateSupervisorShadowStack(token: UInt64, la57: Bool) -> Bool {
     guard x64SupervisorShadowToken(address: token, la57: la57) != nil else { return false }
     activateShadowStack(token, X64SupervisorCET.tarwinKernel)
     return true
   }
+  @_semantics("tarwin.context.any")
   public func x64SavePreviousShadowStack() { saveprevssp() }
+  @_semantics("tarwin.context.any")
   public func x64IncrementShadowStack(count: UInt64) -> Bool {
     guard count <= 255 else { return false }
     incssp(count)
@@ -185,6 +256,7 @@
   /// user TCB in FS base and the thread's user shadow-stack pointer first.
   /// The transition is noreturn; a return means the composition linked a
   /// corrupt primitive.
+  @_semantics("tarwin.context.any")
   @unsafe public func enterX64UserFrame(
     frame: UInt64, kernelStackTop: UInt64, fsBase: UInt64, userShadowStackPointer: UInt64,
     la57: Bool

@@ -23,30 +23,49 @@ public enum Rv64TrapLayout {
 
 /// Bounded mutable view of one pinned trap frame. Storage ownership and
 /// lifetime stay with composition; this type neither allocates nor copies.
+@safe
 public struct Rv64TrapFrame: ~Copyable {
   private let base: UnsafeMutableRawPointer
 
+  // Invariant: Forms the pointer from a nonzero, 16-byte-aligned address;
+  // nothing is read. The caller of this `@unsafe` initializer vouches the
+  // address is a pinned `Rv64TrapLayout.size`-byte frame it holds exclusively
+  // for this view's lifetime.
+  @_semantics("tarwin.context.any")
   @unsafe public init?(base: UInt64) {
     guard base != 0, base & UInt64(Rv64TrapLayout.alignment - 1) == 0 else { return nil }
-    self.base = UnsafeMutableRawPointer(bitPattern: UInt(base))!
+    unsafe self.base = unsafe UnsafeMutableRawPointer(bitPattern: UInt(base))!
   }
 
+  // Invariant: The precondition proved an 8-byte-aligned offset whose word
+  // ends inside `Rv64TrapLayout.size`, the extent the initializer's caller
+  // vouched for at a 16-byte-aligned base.
+  @_semantics("tarwin.context.any")
   public func loadWord(_ offset: Int) -> UInt64 {
     precondition(offset >= 0 && offset + 8 <= Rv64TrapLayout.size && offset & 7 == 0)
-    return base.load(fromByteOffset: offset, as: UInt64.self)
+    return unsafe base.load(fromByteOffset: offset, as: UInt64.self)
   }
 
+  // Invariant: The precondition proved an 8-byte-aligned offset whose word
+  // ends inside `Rv64TrapLayout.size`, the extent the initializer's caller
+  // vouched for at a 16-byte-aligned base.
+  @_semantics("tarwin.context.any")
   public mutating func storeWord(_ offset: Int, _ value: UInt64) {
     precondition(offset >= 0 && offset + 8 <= Rv64TrapLayout.size && offset & 7 == 0)
-    base.storeBytes(of: value, toByteOffset: offset, as: UInt64.self)
+    unsafe base.storeBytes(of: value, toByteOffset: offset, as: UInt64.self)
   }
 
+  @_semantics("tarwin.context.any")
   public var isUser: Bool { loadWord(Rv64TrapLayout.sstatus) & Rv64TrapLayout.sstatusSPP == 0 }
+  @_semantics("tarwin.context.any")
   public var cause: RvTrapCause { RvTrapCause(rawValue: loadWord(Rv64TrapLayout.scause)) }
+  @_semantics("tarwin.context.any")
   public var trapValue: UInt64 { loadWord(Rv64TrapLayout.stval) }
+  @_semantics("tarwin.context.any")
   public var softwareCheckType: RvSoftwareCheckType? {
     cause.isSoftwareCheck ? RvSoftwareCheckType(rawValue: trapValue) : nil
   }
+  @_semantics("tarwin.context.any")
   public var isSystemCall: Bool { isUser && cause.isEnvironmentCallFromUser }
 
   /// Section 10.2 rv64 result contract: a0 status, a1 detail, a2/a3 values.
@@ -55,6 +74,7 @@ public struct Rv64TrapFrame: ~Copyable {
   /// instruction by advancing `sepc` four bytes. Without that exact step the
   /// first return would execute the same `ecall` again.
   @discardableResult
+  @_semantics("tarwin.context.any")
   public mutating func setCallResults(status: UInt64, detail: UInt64, value0: UInt64, value1: UInt64) -> Bool {
     guard isSystemCall else { return false }
     let pc = loadWord(Rv64TrapLayout.sepc)

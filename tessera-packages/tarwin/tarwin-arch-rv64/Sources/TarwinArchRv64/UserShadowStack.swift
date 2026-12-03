@@ -3,6 +3,7 @@
 /// Ordinary stores fault; only shadow-stack instructions may write it, while
 /// ordinary loads remain readable for backtracing.  A/D start clear exactly
 /// like ordinary leaves so first-access accounting remains explicit.
+@_semantics("tarwin.context.any")
 public func rvUserShadowStackPage(_ pa: UInt64) -> UInt64 {
   if pa == 0 || pa & 4095 != 0 || pa >= UInt64(1) << 56 { return 0 }
   return ((pa >> 12) << 10) | 0x15
@@ -14,6 +15,7 @@ public func rvUserShadowStackPage(_ pa: UInt64) -> UInt64 {
 /// PMA write-back memory and the page remains non-executable. Like the user
 /// encoder this is a dedicated leaf shape rather than a writability bit a
 /// caller can select through the ordinary kernel insertion interface.
+@_semantics("tarwin.context.any")
 public func rvSupervisorShadowStackPage(_ pa: UInt64) -> UInt64 {
   if pa == 0 || pa & 4095 != 0 || pa >= UInt64(1) << 56 { return 0 }
   return ((pa >> 12) << 10) | 0x5
@@ -25,6 +27,7 @@ public func rvSupervisorShadowStackPage(_ pa: UInt64) -> UInt64 {
 /// an ordinary store, which faults on shadow memory). The resulting pointer
 /// is the SSP installed in the thread's initial machine context: the first
 /// context-switch RET pops and checks `threadEntry`.
+@_semantics("tarwin.context.any")
 public func rvInitialSupervisorShadowStack(
   shadow: Range<UInt64>, threadEntry: UInt64, sv57: Bool
 ) -> (pointer: UInt64, returnAddress: UInt64)? {
@@ -40,6 +43,7 @@ public func rvInitialSupervisorShadowStack(
   return (shadow.upperBound - 8, threadEntry)
 }
 
+@_semantics("tarwin.context.any")
 private func rvUserPageUnmapped(tables: borrowing RvUserTranslation, _ va: UInt64) -> Bool {
   let base2MiB = va & ~(RvLargePageLevel.page2MiB.bytes - 1)
   let base1GiB = va & ~(RvLargePageLevel.page1GiB.bytes - 1)
@@ -55,6 +59,7 @@ private func rvUserPageUnmapped(tables: borrowing RvUserTranslation, _ va: UInt6
 public struct RvInitialControlStack {
   public let root, pointer: UInt64
 
+  @_semantics("tarwin.context.any")
   public init?(
     tables: borrowing RvUserTranslation, shadow: Range<UInt64>, physical: UInt64,
     stackBytes: UInt64
