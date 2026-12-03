@@ -6,13 +6,17 @@ libraries, `clang`, `ld.lld`, `llvm-objcopy` and the three
 `qemu-system-*` emulators on PATH.
 
 Each image is two programs. The kernel half runs privileged with
-translation on and holds a real handle table with one object. The process
+translation on and holds a real handle table with one object, an event
+registry, the wait tables and the kernel side of the namespace boundary. The process
 half is linked alone, mapped for the unprivileged mode and entered there.
 It makes system calls with the architecture's instruction (`svc #0`,
 `syscall`, `ecall`), and each one goes through the package's trap decoder
-(`Arm64Trap`, `X64Trap`, `Rv64Trap`), `dispatchCall` and the `HandleCalls`
-provider; user memory is reached only through `UserCopy` over the
-architecture's unprivileged accessors.
+(`Arm64Trap`, `X64Trap`, `Rv64Trap`), `dispatchCall` and the providers a
+kernel composes: `HandleCalls`, `EventCalls`, `ObjectWaitCalls`, `WaitCalls`
+and `NamespaceCalls`, joined by `CallProviderRouter` inside one
+`UserCopyProvider`. User memory is reached only through `UserCopy` over the
+architecture's unprivileged accessors. The providers are compiled against a
+concrete context with allocation forbidden, as a kernel compiles them.
 
 The process checks, and the kernel confirms from its own state:
 
@@ -24,14 +28,32 @@ The process checks, and the kernel confirms from its own state:
   an unmapped address in the user range faults inside the accessor and is
   recovered; the kernel's own memory is refused by the unprivileged access
   on aarch64 and by the range check on x64 and rv64.
+- Event.create, EventPair.create, Object.signal and Object.wait (§9.6): a
+  wait returns the signal word at once when its mask is already satisfied
+  and Timeout when the deadline has passed; an EventPair end signals its
+  peer; closing an end's last handle asserts PEER_CLOSED on the other end;
+  a missing right, a wrong object kind, a kernel-owned signal and an empty
+  mask are refused with their own codes.
+- Sync.wait32 and Sync.wake (§15.2) are entered from the process: a word
+  that no longer holds the expected value is BadState, a passed deadline is
+  Timeout, a wake with no waiter wakes none, and a word the process cannot
+  read is InvalidArgument.
+- Node.rename has nine arguments, more than any of the three has argument
+  registers. The last register carries the address of the remaining ones
+  (§10.2 rule 2: two words on aarch64, four on x64, three on rv64). The
+  kernel confirms every word arrived in its position, refuses a block in
+  memory the process cannot read, and checks the arguments that came
+  through the block like the others.
 - A number with no call, and a call this composition does not serve, are
   NotSupported.
 - The system-call instruction outside LibTessera's recorded code range
   ends the process (§10.1) and never returns to it.
 
 What it is not: the boot code, page tables, trap vectors and accessors under
-`boot/` are the probe's own, not `tarwin-arch-*`; only the handle calls are
-served; there is one process, one CPU and no interrupts.
+`boot/` are the probe's own, not `tarwin-arch-*`; there is one process with one thread, one CPU, no
+interrupts and no timer, so no call ever sleeps: a wait that would block
+fails the probe. There is no Namespace service behind the boundary; the
+kernel half records what would be sent to it.
 
 On x64 compiled kernel code uses the SSE registers, so the probe's entry
 saves and restores them (`fxsave64`). A kernel entry that does not would

@@ -1,6 +1,6 @@
 #!/bin/sh
 # Run the user-trap probe under QEMU: a process in the unprivileged mode makes
-# system calls into the package's trap layer, dispatcher and handle provider.
+# system calls into the package's trap layer, dispatcher and composed providers.
 #
 #   run.sh [aarch64|x64|rv64 ...]
 #
@@ -29,7 +29,10 @@ tarwin-syscall/Sources/TarwinABI
 tarwin-syscall/Sources/TarwinSyscall
 kcore/Sources/KCore
 tarwin-object/Sources/TarwinObject
+tarwin-sync/Sources/TarwinSync
 tarwin-syscall/providers/Sources/TarwinObjectCalls
+tarwin-syscall/providers/Sources/TarwinSyncCalls
+tarwin-syscall/providers/Sources/TarwinKernelCalls
 "
 
 for arch in "$@"; do

@@ -20,9 +20,10 @@ import Testing
   #expect(X64PerCPULayout.syscallStackTop == 16)
   #expect(X64PerCPULayout.userSS == 32)
   #expect(X64PerCPULayout.userCS == 40)
-  #expect(X64PerCPULayout.validBlock(address: 0x2000, count: 64))
-  #expect(!X64PerCPULayout.validBlock(address: 0x2020, count: 64))
-  #expect(!X64PerCPULayout.validBlock(address: 0x2000, count: 63))
+  let size = X64PerCPULayout.minimumSize
+  #expect(X64PerCPULayout.validBlock(address: 0x2000, count: size))
+  #expect(!X64PerCPULayout.validBlock(address: 0x2020, count: size))
+  #expect(!X64PerCPULayout.validBlock(address: 0x2000, count: size - 1))
 }
 
 @Test func perCPUControlInitializationPublishesExactEntryFacts() {
@@ -45,11 +46,16 @@ import Testing
   #expect(words[X64PerCPULayout.userStackScratch / 8] == 0)
   #expect(words[X64PerCPULayout.userSS / 8] == X64SegmentLayout.userData)
   #expect(words[X64PerCPULayout.userCS / 8] == X64SegmentLayout.userCode)
+  // No thread work is owed and no thread stack is published until the
+  // composition says so.
+  #expect(words[X64PerCPULayout.threadWork / 8] == 0)
+  #expect(words[X64PerCPULayout.threadStackTop / 8] == 0)
   #expect(!initializeX64PerCPUControlBlock(
     words, exceptionStackTop: exceptionTop + 8, syscallStackTop: syscallTop, speculation: .none))
   #expect(!initializeX64PerCPUControlBlock(
     words, exceptionStackTop: exceptionTop, syscallStackTop: 4096, speculation: .none))
-  let short = UnsafeMutableBufferPointer(start: words.baseAddress, count: 4)
+  // A block that ends before the last word the entry assembly reads.
+  let short = UnsafeMutableBufferPointer(start: words.baseAddress, count: bytes / 8 - 1)
   #expect(!initializeX64PerCPUControlBlock(
     short, exceptionStackTop: exceptionTop, syscallStackTop: syscallTop, speculation: .none))
 }

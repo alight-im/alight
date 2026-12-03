@@ -152,6 +152,9 @@ fail_harness:
 tarwin_kernel_bootstrap:
     ud2
 .globl tarwin_kernel_thread_exit
+/* No thread work is ever requested here. */
+.globl tarwin_x64_thread_work
+tarwin_x64_thread_work:
 tarwin_kernel_thread_exit:
     ud2
 .globl tarwin_x64_exception_dispatch

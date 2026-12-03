@@ -459,6 +459,62 @@ final class DeviceRingTests: XCTestCase {
     XCTAssertEqual(host.sessionCount, 0)
   }
 
+  func testAClassDriverSuspendsItsDeviceAndHearsItWake() throws {
+    let (machine, controller, host, devices) = try bringUp(["usb-kbd,bus=xhci.0,port=1"])
+    defer { machine.stop() }
+    let device = devices[0]
+    let link = try Link(machine, controller, host, device: device)
+    let input = try XCTUnwrap(device.configuration.interfaces.first?.endpoints.first).address
+    // A session that holds only an interface cannot put the device to sleep.
+    let part = try Link(machine, controller, host, device: device, scope: .interfaces([0]))
+    sent(part.client.suspend(remoteWakeup: true, tag: 9))
+    _ = host.pump(part.session)
+    let refused = try XCTUnwrap(part.drain().first)
+    XCTAssertEqual(refused.status, .rejected)
+    XCTAssertEqual(controller.isSuspended(slot: device.slot), false)
+
+    sent(link.client.transfer(endpoint: input, offset: 0, length: 8, tag: 1))
+    try link.turn()
+    sent(link.client.suspend(remoteWakeup: true, tag: 2))
+    let slept = try link.wait(2)
+    // The suspend is answered, armed, and the queued transfer comes back.
+    XCTAssertEqual(Set(slept.map(\.tag)), [1, 2])
+    XCTAssertEqual(slept.first { $0.tag == 1 }?.status, .cancelled)
+    XCTAssertEqual(slept.first { $0.tag == 2 }?.status, .completed)
+    XCTAssertEqual(slept.first { $0.tag == 2 }?.transferred, 1)
+    XCTAssertEqual(controller.isSuspended(slot: device.slot), true)
+    sent(link.client.transfer(endpoint: input, offset: 0, length: 8, tag: 3))
+    XCTAssertEqual(try link.wait(1).map(\.status), [.rejected])
+
+    // The device wakes itself; every session on it hears, with no request.
+    try machine.key("a", down: true)
+    machine.wait(microseconds: 20_000)
+    for event in try controller.service().get().events {
+      if case .wokeUp(let slot) = event { host.wokeUp(slot: slot) }
+    }
+    _ = host.pump(link.session)
+    _ = host.pump(part.session)
+    for client in [link, part] {
+      let woke = client.drain()
+      XCTAssertEqual(woke.count, 1)
+      XCTAssertEqual(woke.first.flatMap { UsbRingOperation(rawValue: $0.operation) }, .wokeUp)
+    }
+    sent(link.client.transfer(endpoint: input, offset: 0, length: 8, tag: 4))
+    let report = try XCTUnwrap(try link.wait(1).first)
+    XCTAssertEqual(report.status, .completed)
+    XCTAssertEqual(link.region.read(offset: 0, count: 8)?[2], 0x04)
+
+    // Suspended again and resumed by the driver, it answers requests.
+    sent(link.client.suspend(remoteWakeup: false, tag: 5))
+    sent(link.client.resume(tag: 6))
+    sent(link.client.control(deviceDescriptor, offset: 0, length: 18, tag: 7))
+    let last = try link.wait(3)
+    XCTAssertEqual(last.map(\.tag), [5, 6, 7])
+    XCTAssertEqual(last.map(\.status), [.completed, .completed, .completed])
+    XCTAssertEqual(last.first?.transferred, 0)
+    XCTAssertEqual(last.last?.transferred, 18)
+  }
+
   /// Requests keep flowing until the rings' cursors have gone round many
   /// times. Prints the cost per request and checks it does not grow.
   func testRingRequestCostStaysFlat() throws {

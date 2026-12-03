@@ -107,6 +107,7 @@ cat >"$out/expected-undefined" <<'EOT'
 tarwin_kernel_bootstrap
 tarwin_kernel_thread_exit
 tarwin_x64_exception_dispatch
+tarwin_x64_thread_work
 EOT
 cmp "$out/expected-undefined" "$undefined"
 

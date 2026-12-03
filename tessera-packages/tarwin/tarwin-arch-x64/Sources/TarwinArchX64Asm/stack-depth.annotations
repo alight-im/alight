@@ -26,9 +26,10 @@ jumps tarwin_x64_enter_translation
 frame tarwin_x64_context_switch 8
 frame tarwin_x64_context_switch_xsave 8
 frame tarwin_x64_iret_frame 8
-# SYSCALL loads RSP with the per-CPU syscall stack top and pushes the seven
+# SYSCALL loads RSP with the per-CPU syscall stack top, holds one saved word
+# while it activates the shadow stack and pushes the seven
 # words of a normalized vector frame before joining the common entry.
-frame tarwin_x64_syscall_entry 56
+frame tarwin_x64_syscall_entry 64
 # The common entry is charged for a nested entry, the deeper case: the CPU
 # aligns RSP down to 16 bytes (15) and pushes SS, RSP, RFLAGS, CS and RIP
 # (40); the vector stub pushes an error code and the vector (16, of which

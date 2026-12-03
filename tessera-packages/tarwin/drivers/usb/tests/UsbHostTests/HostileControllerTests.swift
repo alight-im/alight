@@ -90,6 +90,17 @@ final class HostileControllerTests: XCTestCase {
       if let controller = try? XHCIController(registers: script, memory: script, delay: script) {
         came += 1
         for _ in 0..<4 { _ = controller.service() }
+        // Nor on what it reads while being put to sleep and woken.
+        for slot in 1...4 as ClosedRange<UInt8> {
+          _ = controller.suspend(slot: slot, remoteWakeup: true)
+          _ = controller.resume(slot: slot)
+        }
+        for _ in 0..<2 {
+          _ = controller.suspendController(
+            wake: UsbWakePolicy(remoteWakeup: true, connection: true))
+          _ = controller.resumeController()
+          _ = controller.service()
+        }
       }
       XCTAssertLessThan(script.accesses, 2_000_000)
     }

@@ -61,7 +61,7 @@ public struct ObjectWaitCalls<C: ObjectWaitContext> {
       let result = unsafe context.objectWaits.pointee.armObject(slot: context.threadSlot,
         key: WaitAddress(frame: object.pointee.koid, offset: 0), objectMask: mask,
         deadline: deadline,
-        load: { unsafe UInt64(object.pointee.signals) }, now: context.monotonic,
+        load: { unsafe UInt64(object.pointee.signals) }, now: { context.monotonic() },
         change: { context.change($0, deadline: deadline) })
       switch result {
       case .blocked(let ticket): return .blocked(ticket)

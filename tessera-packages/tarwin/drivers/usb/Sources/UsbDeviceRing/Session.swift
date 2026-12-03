@@ -123,6 +123,7 @@ public final class UsbDeviceRingSession {
     let length = Int(record.words[4])
 
     let outcome: Result<Void, DriverError>
+    var moved: UInt32 = 0
     var entry: InFlight?
     let key = UInt64(id) << 48 | sequence
     switch operation {
@@ -196,6 +197,18 @@ public final class UsbDeviceRingSession {
       guard record.words[7] <= 0xff else { return refuse(.malformed) }
       outcome = controller.setInterface(
         slot: device.slot, interface: endpoint, alternate: UInt8(record.words[7]))
+    case .suspend, .resume:
+      // Power is the whole device's; a session that holds some of its
+      // interfaces cannot take it from the others.
+      guard case .device = scope, endpoint == 0 else { return refuse(.notPermitted) }
+      if operation == .suspend {
+        let armed = controller.suspend(slot: device.slot, remoteWakeup: record.words[7] != 0)
+        moved = (try? armed.get()) == true ? 1 : 0
+        outcome = armed.map { _ in }
+      } else {
+        outcome = controller.resume(slot: device.slot)
+      }
+    case .wokeUp: return refuse(.malformed)
     }
 
     switch outcome {
@@ -204,7 +217,10 @@ public final class UsbDeviceRingSession {
         inFlight[key] = entry
         sequence = (sequence + 1) & 0xffff_ffff_ffff
       } else {
-        publish(UsbRingCompletion(status: .completed, operation: code, endpoint: endpoint, tag: tag), &result)
+        publish(
+          UsbRingCompletion(
+            status: .completed, operation: code, endpoint: endpoint, tag: tag, transferred: moved),
+          &result)
       }
     case .failure(let error):
       let status: UsbRingStatus
@@ -284,6 +300,14 @@ public final class UsbDeviceRingSession {
         transferred: UInt32(truncatingIfNeeded: completion.transferred),
         microframe: completion.microframe, detail: detail), &result)
     return true
+  }
+
+  /// Tells the client its suspended device woke itself.
+  func wokeUp(_ result: inout UsbRingPump) {
+    publish(
+      UsbRingCompletion(
+        status: .completed, operation: UsbRingOperation.wokeUp.rawValue, endpoint: 0, tag: 0),
+      &result)
   }
 
   private func publish(_ completion: UsbRingCompletion, _ result: inout UsbRingPump) {
@@ -419,6 +443,16 @@ public final class UsbDeviceRingHost {
       touched[id] = pump
     }
     return others
+  }
+
+  /// Passes on the controller's `wokeUp` event to the device's sessions.
+  public func wokeUp(slot: UInt8) {
+    for id in bySlot[slot] ?? [] {
+      guard let session = sessions[id] else { continue }
+      var pump = touched[id] ?? UsbRingPump()
+      session.wokeUp(&pump)
+      touched[id] = pump
+    }
   }
 
   /// Pumps one session and reports what `deliver` published for it since

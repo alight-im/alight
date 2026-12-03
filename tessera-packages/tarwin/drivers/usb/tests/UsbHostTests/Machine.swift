@@ -23,6 +23,8 @@ final class Machine: UsbDmaMemory, UsbDelay, @unchecked Sendable {
   private(set) var live: [UInt64: Int] = [:]
   /// Microseconds of virtual time the driver has waited.
   private(set) var waited: UInt64 = 0
+  /// Accesses the driver has made to the machine: registers, memory, time.
+  private(set) var exchanges: UInt64 = 0
 
   static func locate() throws -> String {
     let environment = ProcessInfo.processInfo.environment
@@ -84,6 +86,7 @@ final class Machine: UsbDmaMemory, UsbDelay, @unchecked Sendable {
   }
 
   @discardableResult func command(_ line: String) throws -> String {
+    exchanges += 1
     try input.fileHandleForWriting.write(contentsOf: Data((line + "\n").utf8))
     var bytes = [UInt8]()
     while true {
