@@ -6,14 +6,14 @@
 # cross-processor cases (fence waiters, the queue transport, Ember's device
 # model) need at least two processors.
 #
-# `gpu.doorbell-revocation` runs on the aarch64 and rv64 machines. A doorbell
-# page is write-only only over a device model that takes every access
-# (decision GP-044), so its case puts a kernel and a client beneath the image
-# with the page unbacked in the second-stage translation. The image boots at
-# EL2 on the aarch64 board (decision GP-046) and hosts a VS-mode kernel on the
-# rv64 board once the hart has the hypervisor extension, which this plan's
-# machine turns on (decision GP-057); the x64 board gives the image nothing to
-# put beneath itself.
+# `gpu.doorbell-revocation` needs more of the machine. A doorbell page is
+# write-only only over a device model that takes every access (decision
+# GP-044), so its case puts a kernel and a client beneath the image with the
+# page unbacked in the second-stage translation. The image boots at EL2 on
+# the aarch64 board (decision GP-046), hosts a VS-mode kernel on the rv64
+# board once the hart has the hypervisor extension (decision GP-057) and an
+# SVM guest on the x64 board once the processor has SVM with nested paging
+# (decision GP-058); this plan's machines turn both on.
 set -eu
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 nice -n 10 sh "$here/guest/run-plan.sh" "gpu guest" \
@@ -28,5 +28,11 @@ if [ -z "$rvcpu" ]; then
     major=$(qemu-system-riscv64 --version | sed -n 's/.*version \([0-9][0-9]*\)\..*/\1/p' | head -n 1)
     if [ -n "$major" ] && [ "$major" -lt 7 ]; then rvcpu='rv64,x-h=true'; else rvcpu='rv64,h=true'; fi
 fi
-TARWIN_GUEST_ARCHS=rv64 TARWIN_QEMU_HARDWARE="-cpu $rvcpu" exec nice -n 10 sh "$here/guest/run-plan.sh" \
+TARWIN_GUEST_ARCHS=rv64 TARWIN_QEMU_HARDWARE="-cpu $rvcpu" nice -n 10 sh "$here/guest/run-plan.sh" \
     "gpu doorbell guest" gpu.doorbell-revocation
+# The x64 image hosts its world with SVM and nested paging. The emulated
+# processor has both whatever the host's processor is, so the run does not
+# depend on it.
+TARWIN_GUEST_ARCHS=x64 TARWIN_QEMU_X64_ACCEL=tcg \
+    TARWIN_QEMU_HARDWARE="-cpu ${TARWIN_QEMU_X64_CPU:-max,vendor=AuthenticAMD,svm=on,npt=on}" \
+    exec nice -n 10 sh "$here/guest/run-plan.sh" "gpu doorbell guest" gpu.doorbell-revocation

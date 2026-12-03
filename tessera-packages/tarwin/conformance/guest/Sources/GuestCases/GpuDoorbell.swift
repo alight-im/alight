@@ -10,6 +10,8 @@ import TvGpuGuest
   import TarwinArchAarch64
 #elseif arch(riscv64)
   import TarwinArchRv64
+#elseif arch(x86_64)
+  import TarwinArchX64
 #endif
 
 // `gpu.doorbell-revocation` (Tarwin.md sections 22.3 and 34.1): a write-only,
@@ -25,15 +27,17 @@ import TvGpuGuest
 // address space, and a client at user level that touches the page. The
 // kernel's exceptions are read from the kernel's own exception registers.
 //
-// aarch64 and rv64 have a case. On aarch64 the image boots at EL2 and the
-// world is a kernel at EL1 and a client at EL0 under a stage-2 translation;
-// the device model's refusal reaches the kernel as a synchronous external
-// abort. On rv64 the image is in HS-mode, the world is a kernel in VS-mode
-// and a client in VU-mode under a G-stage translation, and the refusal
-// reaches the kernel as an access fault; the hart needs the hypervisor
-// extension, which the machine of the plan turns on (check-gpu-guest.sh).
-// On the x64 machine the image has nothing it can put beneath itself, so
-// the key gets no frame there.
+// On aarch64 the image boots at EL2 and the world is a kernel at EL1 and a
+// client at EL0 under a stage-2 translation; the device model's refusal
+// reaches the kernel as a synchronous external abort. On rv64 the image is
+// in HS-mode, the world is a kernel in VS-mode and a client in VU-mode under
+// a G-stage translation, and the refusal reaches the kernel as an access
+// fault; the hart needs the hypervisor extension. On x64 the image is the
+// host of an SVM guest: the world is a kernel at CPL 0 and a client at CPL 3
+// under nested page tables, and the refusal reaches the kernel as a
+// general-protection exception with error code zero; the processor needs
+// SVM with nested paging. The machines of the plan turn both extensions on
+// (check-gpu-guest.sh).
 //
 // Each architecture supplies the same names below: the world's entry and
 // registers, the client's tables, the hosting machine's exits and the leaves
@@ -470,11 +474,436 @@ import TvGpuGuest
     return control.withUnsafeBufferPointer { worldConfigure($0.baseAddress!) }
   }
   private func worldLeave(_ token: UInt64) { worldRestore(token) }
+#elseif arch(x86_64)
+  @_silgen_name("guest_world_enter")
+  private func worldEnter(
+    _ block: UnsafeMutableRawPointer, _ registers: UnsafeMutablePointer<UInt64>,
+    _ host: UnsafeMutableRawPointer)
+  @_silgen_name("guest_world_present") private func worldPhysicalBits() -> UInt64
+  @_silgen_name("guest_world_configure") private func worldConfigure(_ hostSave: UInt64) -> UInt64
+  @_silgen_name("guest_world_restore") private func worldRestore(_ extendedFeatures: UInt64)
+  @_silgen_name("guest_world_kernel_page") private func worldKernelPage() -> UInt64
+  @_silgen_name("guest_world_client_page") private func worldClientPage() -> UInt64
+
+  private let pageBytes: UInt64 = 4096
+  /// Where the device's doorbell page is in the machine's physical address
+  /// space, and where the kernel maps it in the client.
+  private let doorbellPhysical: UInt64 = 0x3000_0000
+  private let doorbellAddress: UInt64 = 0x1_0000_0000
+  private let aliasAddress: UInt64 = 0x1_0200_0000
+
+  /// The world's control block while a world is installed: the VMCB, then a
+  /// page for the image's own state around a run, then the page the
+  /// processor saves host state in. Zero when there is none.
+  nonisolated(unsafe) private var worldBlock: UInt = 0
+  /// The world kernel's descriptor tables, task state and stack.
+  nonisolated(unsafe) private var worldKernelData: UInt64 = 0
+
+  /// Fields of the control block the case reads and writes (AMD64
+  /// Architecture Programmer's Manual volume 2, appendix B).
+  private enum Block {
+    static let tlbControl = 0x05c
+    static let exitCode = 0x070
+    static let exitInfo1 = 0x078
+    static let exitInfo2 = 0x080
+    static let eventInjection = 0x0a8
+    static let cpl = 0x4cb
+    static let rip = 0x578
+    static let rsp = 0x5d8
+    static let rax = 0x5f8
+    static let cr2 = 0x640
+  }
+  /// The world kernel's selectors: its code and stack, then the client's
+  /// stack and code, then the task state.
+  private enum Selector {
+    static let kernelCode: UInt16 = 0x08
+    static let clientData: UInt16 = 0x18
+    static let clientCode: UInt16 = 0x20
+    static let task: UInt16 = 0x28
+  }
+
+  /// What the kernel saw a client routine end with.
+  private enum Probe: Equatable {
+    /// The routine reached its system call, which names it.
+    case completed(UInt64)
+    /// A page fault the kernel took from the client: the error code and the
+    /// address in CR2. This is the client's own translation refusing.
+    case pageFault(error: UInt64, address: UInt64)
+    /// A general-protection exception with error code zero that the kernel
+    /// took from the client, which is what the hosting machine delivers
+    /// when the device refuses. The exception carries no address: the
+    /// kernel has it from the instruction the client was at (0 a load, 1 a
+    /// store), or from the instruction pointer itself when that is not in
+    /// the client's code (2, a fetch).
+    case protection(kind: UInt8, address: UInt64)
+    /// Anything else: the world did something the case has no account of.
+    case lost
+
+    // Error code bits: 0 present, 1 a store, 2 from user level, 4 a fetch.
+    static func unmapped(_ address: UInt64) -> Probe { .pageFault(error: 6, address: address) }
+    static func notExecutable(_ address: UInt64) -> Probe {
+      .pageFault(error: 0x15, address: address)
+    }
+    static func refusedLoad(_ address: UInt64) -> Probe { .protection(kind: 0, address: address) }
+    static func refusedStore(_ address: UInt64) -> Probe { .protection(kind: 1, address: address) }
+    static func refusedFetch(_ address: UInt64) -> Probe { .protection(kind: 2, address: address) }
+  }
+
+  /// The client's four-level tables: a root and the tables under it, and
+  /// after them the page of the kernel's own data, which the kernel maps
+  /// for itself when the tables are made.
+  private struct ClientTables {
+    private static let pages = 16
+    /// Where the kernel's data page is, from the root.
+    static var dataOffset: UInt64 { UInt64(pages) * pageBytes }
+    let words: UnsafeMutablePointer<UInt64>
+    var used = 1
+
+    init?() {
+      guard let memory = allocateZeroed((Self.pages + 1) * Int(pageBytes)) else { return nil }
+      words = memory.assumingMemoryBound(to: UInt64.self)
+      let data = root + Self.dataOffset
+      let leaf = x64KernelPageCached(
+        data, paBits: UInt8(truncatingIfNeeded: worldPhysicalBits()), write: true, execute: false,
+        cachePolicy: .writeBack)
+      guard leaf != 0, set(data, leaf | 0x60) else { return nil }
+    }
+    var root: UInt64 { UInt64(UInt(bitPattern: words)) }
+    var bytes: UInt64 { UInt64(Self.pages + 1) * pageBytes }
+
+    private mutating func slot(_ address: UInt64) -> UnsafeMutablePointer<UInt64>? {
+      guard address < 1 << 47, address % pageBytes == 0 else { return nil }
+      var table = 0
+      for level in [3, 2, 1] {
+        let entry = words + table * 512 + Int((address >> (12 + 9 * UInt64(level))) & 511)
+        if entry.pointee == 0 {
+          guard used < Self.pages else { return nil }
+          // Present, writable, user and already accessed: the leaf decides.
+          entry.pointee = (root + UInt64(used) * pageBytes) | 0x27
+          used += 1
+        }
+        table = Int((entry.pointee & 0x000f_ffff_ffff_f000) - root) / Int(pageBytes)
+      }
+      return words + table * 512 + Int((address >> 12) & 511)
+    }
+    mutating func set(_ address: UInt64, _ leaf: UInt64) -> Bool {
+      guard leaf != 0, let entry = slot(address) else { return false }
+      entry.pointee = leaf
+      return true
+    }
+    mutating func clear(_ address: UInt64) -> Bool {
+      guard let entry = slot(address), entry.pointee != 0 else { return false }
+      entry.pointee = 0
+      return true
+    }
+    mutating func leaf(_ address: UInt64) -> UInt64 { slot(address)?.pointee ?? 0 }
+  }
+
+  /// The scalar load or store at `pc` in the client's code: its address, its
+  /// width, whether it stores and how long the instruction is. The client's
+  /// code page is mapped where it lies in the machine, so the instruction is
+  /// read in place. `registers` is in the processor's register order.
+  private func clientAccess(pc: UInt64, registers: UnsafePointer<UInt64>)
+    -> (address: UInt64, bytes: Int, store: Bool, length: UInt64)?
+  {
+    let page = worldClientPage()
+    guard pc >= page, pc - page <= pageBytes - 8,
+      let code = UnsafePointer<UInt8>(bitPattern: UInt(pc))
+    else { return nil }
+    var at = 0
+    var prefix: UInt8 = 0
+    if code[0] & 0xf0 == 0x40 {
+      prefix = code[0]
+      at = 1
+    }
+    // MOV between a register and memory, in either direction, of a byte or
+    // of the operand size.
+    let operation = code[at]
+    guard operation >= 0x88, operation <= 0x8b else { return nil }
+    let form = code[at + 1]
+    let mode = form >> 6
+    // A register operand, an index byte and an address relative to the
+    // instruction are forms the client does not use.
+    guard mode != 3, form & 7 != 4, !(mode == 0 && form & 7 == 5) else { return nil }
+    var displacement: UInt64 = 0
+    var length = at + 2
+    if mode == 1 {
+      displacement = UInt64(bitPattern: Int64(Int8(bitPattern: code[length])))
+      length += 1
+    } else if mode == 2 {
+      var word: UInt32 = 0
+      for index in 0..<4 { word |= UInt32(code[length + index]) << UInt32(8 * index) }
+      displacement = UInt64(bitPattern: Int64(Int32(bitPattern: word)))
+      length += 4
+    }
+    let base = Int(form & 7) | (prefix & 1 != 0 ? 8 : 0)
+    return (
+      registers[base] &+ displacement,
+      operation & 1 == 0 ? 1 : (prefix & 8 != 0 ? 8 : 4), operation & 2 == 0, UInt64(length)
+    )
+  }
+
+  /// The hosting machine: the nested translation, the doorbell device model
+  /// and the exits of the world it runs.
+  private struct Machine: ~Copyable {
+    var stageTwo: GuestRadixTables
+    var doorbell: TvGpuDoorbellPage
+    let kernelVectors: UInt64
+    /// Accesses the machine handed to the device model, by kind.
+    var stores = 0
+    var loads = 0
+    var fetches = 0
+
+    /// Run one client routine from user level until the kernel has an
+    /// outcome for it. `value` is what the routine stores, and what a load
+    /// would have to overwrite.
+    mutating func run(routine: UInt64, address: UInt64, value: inout UInt64) -> Probe {
+      guard let block = UnsafeMutableRawPointer(bitPattern: worldBlock) else { return .lost }
+      let registers = UnsafeMutablePointer<UInt64>.allocate(capacity: 16)
+      registers.initialize(repeating: 0, count: 16)
+      defer { registers.deallocate() }
+      registers[7] = address
+      registers[6] = value
+      // The client: user-level segments, no stack (it uses none) and
+      // interrupts off, at its routine.
+      segment(block, 0x410, Selector.clientCode | 3, 0xafb)
+      for offset in [0x400, 0x420, 0x430] { segment(block, offset, Selector.clientData | 3, 0xcf3) }
+      block.storeBytes(of: 3, toByteOffset: Block.cpl, as: UInt8.self)
+      block.storeBytes(of: 2, toByteOffset: 0x570, as: UInt64.self)
+      block.storeBytes(of: worldClientPage() + routine * 16, toByteOffset: Block.rip, as: UInt64.self)
+      block.storeBytes(of: 0, toByteOffset: Block.rsp, as: UInt64.self)
+      block.storeBytes(of: 0, toByteOffset: Block.rax, as: UInt64.self)
+      block.storeBytes(of: 0, toByteOffset: Block.cr2, as: UInt64.self)
+      // A world that keeps trapping without an outcome is cut off.
+      for _ in 0..<64 {
+        worldEnter(block, registers, block + Int(pageBytes))
+        block.storeBytes(of: 0, toByteOffset: Block.eventInjection, as: UInt64.self)
+        block.storeBytes(of: 0, toByteOffset: Block.tlbControl, as: UInt8.self)
+        let code = block.load(fromByteOffset: Block.exitCode, as: UInt64.self)
+        let user = block.load(fromByteOffset: Block.cpl, as: UInt8.self) == 3
+        // An interrupt of the image's own: it was taken on the way out.
+        if code == 0x60 { continue }
+        if code == 0x81 {
+          // The kernel reporting that it took a trap.
+          guard !user else { return .lost }
+          value = registers[6]
+          return kernelOutcome(block, registers)
+        }
+        // A nested page fault: the address the world's own translation
+        // produced has no backing beneath it. Only the client reaches the
+        // doorbell page.
+        let information = block.load(fromByteOffset: Block.exitInfo1, as: UInt64.self)
+        let physical = block.load(fromByteOffset: Block.exitInfo2, as: UInt64.self)
+        let pc = block.load(fromByteOffset: Block.rip, as: UInt64.self)
+        guard code == 0x400, user, physical & ~(pageBytes - 1) == doorbellPhysical
+        else { return .lost }
+        if information & 0x10 != 0 {
+          fetches += 1
+          guard doorbell.access(.fetch, offset: pc % pageBytes, bytes: 1) != .edge
+          else { return .lost }
+        } else {
+          // The processor reports the direction; the width, and that this
+          // instruction is the one that faulted, come from the instruction.
+          guard let access = clientAccess(pc: pc, registers: registers),
+            access.store == (information & 2 != 0),
+            tables(block, translate: access.address) == doorbellPhysical
+          else { return .lost }
+          if access.store { stores += 1 } else { loads += 1 }
+          let outcome = doorbell.access(
+            access.store ? .store : .load, offset: access.address % pageBytes, bytes: access.bytes)
+          if outcome == .edge {
+            block.storeBytes(of: pc + access.length, toByteOffset: Block.rip, as: UInt64.self)
+            continue
+          }
+        }
+        // The device refused: a general-protection exception with error
+        // code zero on the access, taken by the kernel when the world
+        // resumes.
+        block.storeBytes(
+          of: 13 | (3 << 8) | (1 << 11) | (1 << 31), toByteOffset: Block.eventInjection,
+          as: UInt64.self)
+      }
+      return .lost
+    }
+
+    private func segment(
+      _ block: UnsafeMutableRawPointer, _ offset: Int, _ selector: UInt16, _ attributes: UInt16
+    ) {
+      block.storeBytes(of: selector, toByteOffset: offset, as: UInt16.self)
+      block.storeBytes(of: attributes, toByteOffset: offset + 2, as: UInt16.self)
+      block.storeBytes(of: UInt32.max, toByteOffset: offset + 4, as: UInt32.self)
+      block.storeBytes(of: 0, toByteOffset: offset + 8, as: UInt64.self)
+    }
+
+    /// The page the world's own tables give a client address, read from the
+    /// tables where they lie in the machine.
+    private func tables(_ block: UnsafeMutableRawPointer, translate address: UInt64) -> UInt64? {
+      var table = block.load(fromByteOffset: 0x550, as: UInt64.self)
+      for level in [3, 2, 1, 0] {
+        guard let words = UnsafePointer<UInt64>(bitPattern: UInt(table)) else { return nil }
+        let entry = words[Int((address >> (12 + 9 * UInt64(level))) & 511)]
+        guard entry & 1 != 0, level == 0 || entry & 0x80 == 0 else { return nil }
+        table = entry & 0x000f_ffff_ffff_f000
+      }
+      return table
+    }
+
+    /// What the kernel took, from what it reported and from its own state:
+    /// the frame the processor pushed on the kernel's stack, and CR2.
+    private func kernelOutcome(
+      _ block: UnsafeMutableRawPointer, _ registers: UnsafePointer<UInt64>
+    ) -> Probe {
+      let page = worldClientPage()
+      let report = block.load(fromByteOffset: Block.rax, as: UInt64.self) & 0xffff_ffff
+      if report == 0x100 {
+        // The system call left the client's next instruction in RCX.
+        guard registers[1] >= page, registers[1] - page < pageBytes else { return .lost }
+        return .completed(registers[7])
+      }
+      // Both exceptions push an error code under the interrupted state.
+      let stack = block.load(fromByteOffset: Block.rsp, as: UInt64.self)
+      guard report == 13 || report == 14, stack % 8 == 0, stack >= worldKernelData,
+        stack - worldKernelData <= pageBytes - 48,
+        let frame = UnsafePointer<UInt64>(bitPattern: UInt(stack))
+      else { return .lost }
+      // Only a trap from the client is an outcome.
+      guard frame[2] & 3 == 3 else { return .lost }
+      if report == 14 {
+        return .pageFault(
+          error: frame[0], address: block.load(fromByteOffset: Block.cr2, as: UInt64.self))
+      }
+      guard frame[0] == 0 else { return .lost }
+      guard frame[1] >= page, frame[1] - page < pageBytes else {
+        return .protection(kind: 2, address: frame[1])
+      }
+      guard let access = clientAccess(pc: frame[1], registers: registers) else { return .lost }
+      return .protection(kind: access.store ? 1 : 0, address: access.address)
+    }
+  }
+
+  private typealias WorldStageTwo = GuestRadixTables
+  private func worldPresent() -> Bool { worldPhysicalBits() != 0 }
+  private func worldStageTwo(_ arena: UnsafeMutableBufferPointer<UInt64>) -> GuestRadixTables? {
+    unsafe GuestRadixTables(
+      format: .npt, arena: arena, physicalBase: UInt64(UInt(bitPattern: arena.baseAddress)))
+  }
+  private func physicalBits() -> UInt8 { UInt8(truncatingIfNeeded: worldPhysicalBits()) }
+  // The world's kernel publishes its leaves with the accessed bit set, and
+  // the dirty bit where they can be written: it accounts no first access in
+  // this case.
+  private func kernelCodeLeaf(_ page: UInt64) -> UInt64 {
+    let leaf = x64KernelPageCached(
+      page, paBits: physicalBits(), write: false, execute: true, cachePolicy: .writeBack)
+    return leaf == 0 ? 0 : leaf | 0x20
+  }
+  private func clientCodeLeaf(_ page: UInt64) -> UInt64 {
+    let leaf = x64UserPage(page, paBits: physicalBits(), write: false, execute: true)
+    return leaf == 0 ? 0 : leaf | 0x20
+  }
+  /// The leaf the port makes for a user mapping of device memory.
+  private func deviceLeaf(_ physical: UInt64, execute: Bool) -> UInt64 {
+    let leaf = x64UserPageCached(
+      physical, paBits: physicalBits(), write: !execute, execute: execute, cachePolicy: .device)
+    return leaf == 0 ? 0 : leaf | (execute ? 0x20 : 0x60)
+  }
+  private func deviceLeafFacts(_ leaf: UInt64) -> DoorbellTranslationFacts {
+    // A leaf that admits stores admits loads: there is no writable page
+    // that cannot be read.
+    DoorbellTranslationFacts(
+      writeWithoutRead: false,
+      uncached: x64UserLeafMatchesCachePolicy(leaf, cachePolicy: .device),
+      neverExecutable: leaf >> 63 == 1)
+  }
+  /// The world's translations change between runs only; the next run starts
+  /// with none of them cached.
+  private func worldInvalidate() {
+    UnsafeMutableRawPointer(bitPattern: worldBlock)?.storeBytes(
+      of: 1, toByteOffset: Block.tlbControl, as: UInt8.self)
+  }
+  /// Build the world: the kernel's descriptor tables, task state and stack
+  /// in its data page (the page after the client's tables, which the tables
+  /// map for the kernel), and the control block that runs it under the
+  /// nested translation. The kernel takes the client's system calls and
+  /// every exception itself; the answer is what `worldLeave` needs.
+  private func worldInstall(stageTwoRoot: UInt64, tablesRoot: UInt64, kernelPage: UInt64) -> UInt64 {
+    guard let block = allocateZeroed(3 * Int(pageBytes)) else { return 0 }
+    let data = tablesRoot + ClientTables.dataOffset
+    guard let memory = UnsafeMutableRawPointer(bitPattern: UInt(data)) else { return 0 }
+    let descriptors = memory.assumingMemoryBound(to: UInt64.self)
+    let task = data + 0x100
+    let gates = data + 0x200
+    // Flat 64-bit code and data for the kernel, data and code for the
+    // client, then the task state the processor takes the kernel's stack
+    // from when the client traps.
+    descriptors[1] = 0x00af_9b00_0000_ffff
+    descriptors[2] = 0x00cf_9300_0000_ffff
+    descriptors[3] = 0x00cf_f300_0000_ffff
+    descriptors[4] = 0x00af_fb00_0000_ffff
+    descriptors[5] =
+      0x67 | ((task & 0xff_ffff) << 16) | (0x89 << 40) | (((task >> 24) & 0xff) << 56)
+    descriptors[6] = task >> 32
+    memory.storeBytes(of: data + pageBytes, toByteOffset: 0x104, as: UInt64.self)
+    memory.storeBytes(of: 0x68, toByteOffset: 0x166, as: UInt16.self)
+    for vector in 0..<32 {
+      let entry = kernelPage + UInt64(vector) * 16
+      let gate = 0x200 + vector * 16
+      memory.storeBytes(
+        of: (entry & 0xffff) | (UInt64(Selector.kernelCode) << 16) | (0x8e << 40)
+          | (((entry >> 16) & 0xffff) << 48),
+        toByteOffset: gate, as: UInt64.self)
+      memory.storeBytes(of: entry >> 32, toByteOffset: gate + 8, as: UInt64.self)
+    }
+
+    // Leave only on what the hosting machine handles: every intercept is
+    // on, so anything the world does that the case has no account of ends
+    // the run instead of going on unseen. No exception is intercepted.
+    block.storeBytes(of: UInt32.max, toByteOffset: 0x00c, as: UInt32.self)
+    block.storeBytes(of: UInt32.max, toByteOffset: 0x010, as: UInt32.self)
+    block.storeBytes(of: 1, toByteOffset: 0x058, as: UInt32.self)
+    block.storeBytes(of: 1, toByteOffset: 0x090, as: UInt64.self)
+    block.storeBytes(of: stageTwoRoot, toByteOffset: 0x0b0, as: UInt64.self)
+    func table(_ offset: Int, _ base: UInt64, _ limit: UInt32) {
+      block.storeBytes(of: limit, toByteOffset: offset + 4, as: UInt32.self)
+      block.storeBytes(of: base, toByteOffset: offset + 8, as: UInt64.self)
+    }
+    table(0x460, data, 0x37)
+    table(0x480, gates, 0x1ff)
+    block.storeBytes(of: Selector.task, toByteOffset: 0x490, as: UInt16.self)
+    block.storeBytes(of: 0x8b, toByteOffset: 0x492, as: UInt16.self)
+    table(0x490, task, 0x67)
+    // Long mode with the no-execute bit and system calls; SVME stays set in
+    // the world's own register as the processor requires.
+    block.storeBytes(of: 0x1d01, toByteOffset: 0x4d0, as: UInt64.self)
+    block.storeBytes(of: 0x20, toByteOffset: 0x548, as: UInt64.self)
+    block.storeBytes(of: tablesRoot, toByteOffset: 0x550, as: UInt64.self)
+    block.storeBytes(of: 0x8001_0031, toByteOffset: 0x558, as: UInt64.self)
+    block.storeBytes(of: 0x400, toByteOffset: 0x560, as: UInt64.self)
+    block.storeBytes(of: 0xffff_0ff0, toByteOffset: 0x568, as: UInt64.self)
+    // System calls enter the kernel at its vector page's second half, with
+    // the kernel's code and stack selectors and interrupts off.
+    block.storeBytes(
+      of: UInt64(Selector.kernelCode) << 32, toByteOffset: 0x600, as: UInt64.self)
+    block.storeBytes(of: kernelPage + 0x200, toByteOffset: 0x608, as: UInt64.self)
+    block.storeBytes(of: 0x200, toByteOffset: 0x618, as: UInt64.self)
+    // The memory types the port's leaves index.
+    block.storeBytes(of: x64CachePat, toByteOffset: 0x668, as: UInt64.self)
+
+    worldKernelData = data
+    worldBlock = UInt(bitPattern: block)
+    return worldConfigure(UInt64(UInt(bitPattern: block)) + 2 * pageBytes)
+  }
+  private func worldLeave(_ token: UInt64) {
+    guard worldBlock != 0 else { return }
+    worldRestore(token)
+    UnsafeMutableRawPointer(bitPattern: worldBlock)?.deallocate()
+    worldBlock = 0
+    worldKernelData = 0
+  }
 #endif
 
-#if arch(arm64) || arch(riscv64)
-  /// Zeroed memory at the alignment the largest table root of either
-  /// architecture needs.
+#if arch(arm64) || arch(riscv64) || arch(x86_64)
+  /// Zeroed memory at the alignment the largest table root of any of the
+  /// architectures needs.
   private func allocateZeroed(_ bytes: Int) -> UnsafeMutableRawPointer? {
     let memory = UnsafeMutableRawBufferPointer.allocate(byteCount: bytes, alignment: 16384)
     memory.initializeMemory(as: UInt8.self, repeating: 0)
