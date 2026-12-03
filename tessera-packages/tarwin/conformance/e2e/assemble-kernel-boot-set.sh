@@ -2,7 +2,7 @@
 # Assemble a complete, signed section 6.3 boot set around a composed kernel
 # image, with the tree's own producers:
 #
-#   assemble-kernel-boot-set.sh <aarch64> <kernel image> <output directory> <tool build directory>
+#   assemble-kernel-boot-set.sh <aarch64|x64|rv64> <kernel image> <output directory> <tool build directory>
 #
 # 1. the kernel image is signed for the kernel role (`tarwin-image-sign`
 #    prepares the message, OpenSSL signs it) under a fresh disposable
@@ -15,9 +15,9 @@
 # identity is deleted.
 #
 # The tree builds no `tessera.init`, `devicekit.manager`, `LibTessera` or boot
-# storage driver as boot-set images yet. Their members are tarboot's stand-in
-# image (`tarboot/soc/qemu/kernel/early.S`), which tarboot authenticates and
-# measures like any other and nothing runs: a boot of this set cannot get
+# storage driver as boot-set images yet. Their members are a stand-in image
+# (`guest/EarlyImage.S`, linked as tarboot links its own stand-in), which
+# tarboot authenticates and measures like any other and nothing runs: a boot of this set cannot get
 # past the kernel's own bring-up, which is recorded as its boundary.
 #
 # Needs the toolchain of `toolchain.sh` and an OpenSSL with ML-DSA (3.5 or
@@ -26,13 +26,15 @@ set -euo pipefail
 
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 tarwin=$(CDPATH= cd -- "$here/../.." && pwd)
-usage="usage: assemble-kernel-boot-set.sh <aarch64> <kernel image> <output directory> <tool build directory>"
+usage="usage: assemble-kernel-boot-set.sh <aarch64|x64|rv64> <kernel image> <output directory> <tool build directory>"
 arch=${1:?$usage}
 kernel=${2:?$usage}
 output=${3:?$usage}
 tools=${4:?$usage}
 case "$arch" in
-    aarch64) triple=aarch64-none-none-elf;;
+    aarch64) assemble=(-target aarch64-none-none-elf);;
+    x64) assemble=(-target x86_64-unknown-none-elf);;
+    rv64) assemble=(-target riscv64-unknown-elf -march=rv64gc -mabi=lp64d -mno-relax);;
     *) echo "assemble-kernel-boot-set.sh: no early images for $arch" >&2; exit 3;;
 esac
 . "$here/toolchain.sh"
@@ -59,9 +61,9 @@ sign=$(product "$tarwin/tarwin-image" tarwin-image tarwin-image-sign)
 pack=$(product "$tarwin/tarboot" tarboot-set tarboot-set)
 fixture=$(product "$tarwin/tarwin-loader" sign-fixture sign-fixture)
 
-early=$tarwin/tarboot/soc/qemu/kernel
-"$bin/clang" -target "$triple" -c "$early/early.S" -o "$output/early.o"
-"$bin/ld.lld" -pie -z norelro -z max-page-size=16384 --no-dynamic-linker -T "$early/early.ld" \
+"$bin/clang" "${assemble[@]}" -c "$here/guest/EarlyImage.S" -o "$output/early.o"
+"$bin/ld.lld" -pie -z norelro -z max-page-size=16384 --no-dynamic-linker \
+    -T "$tarwin/tarboot/soc/qemu/kernel/early.ld" \
     -o "$output/early.pie" "$output/early.o"
 
 # The identity's chain document is the one sign-fixture writes into the

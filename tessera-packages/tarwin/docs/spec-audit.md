@@ -4809,12 +4809,30 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     device owner implements `issuer()` from a running thread and its
     job; the conformers are the test model, the guest check and the
     profile.
-  - **Gap, §20.3 ("Its pager supplies the pages of file memory
-    objects"):** `TrfsFilePager` conforms to the memory manager's
-    `FilePager` (`trfs/Sources/TRFS/FilePager.swift:43`) and is constructed
-    only in tests (`trfs/tests/TRFSTests/FilePager.swift:51`,
-    `tarwin-mm/hosted/Integration/Tests/HostedPagerIntegrationTests/FilePagerTests.swift:81`).
-    No source makes a file memory object over a mounted volume.
+  - §20.3 ("Its pager supplies the pages of file memory objects"),
+    closed in the package (ST-063): `KernelFileContext.acquireFileMemory`
+    and `releaseFileMemory`
+    (`trfs/kernel/Sources/TRFSKernel/KernelFileMemoryCalls.swift`) give
+    the memory manager's file-backing boundary
+    (`tarwin-mm/calls/Sources/TarwinMMCalls/MemoryCalls.swift:31`) a
+    version of a File over its mounted volume from the table
+    `KernelFileMemory`, and `KernelFilePageStore` is the `TrfsPageStore`
+    that reads and writes those versions through the mount, under
+    `TrfsFilePager` (`trfs/Sources/TRFS/FilePager.swift`). File calls
+    flush written mappings first and end a version when they change the
+    file. Tests `trfs/kernel/Tests/TRFSKernelTests/FileMemoryTests.swift`
+    (File calls and faults over one mounted volume),
+    `FileMemoryBenchmarkTests.swift` (16 against 65,536 mapped versions).
+    **Gaps:** no image composes it: no `MemoryCallContext` conformer
+    calls `acquireFileMemory`, and no machine implements
+    `flushFileMemory` (write-protect, then `TrfsFilePager.flush`) or
+    `FileFrames` outside the tests. A write mapping and File calls that
+    change the same file are not page-coherent: the mapping keeps the
+    version it was made of for pages it has cached, and whole pages are
+    last-writer-wins on writeback; every byte written through either
+    reaches the file. `withMount` does not nest, so a File call whose
+    user buffer is an unfaulted file mapping of the same mount fails its
+    copy instead of faulting the page in.
     Folded at 4230 (the change of 4227, ST-062; read, tests not run):
     the pager's page and lease records now index themselves, so a
     fault finds its page through a chain keyed by object and offset, a

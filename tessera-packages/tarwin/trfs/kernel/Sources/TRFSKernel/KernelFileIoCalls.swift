@@ -29,14 +29,17 @@ extension KernelFileContext: FileIoContext {
   }
 
 
-  /// Tell the watches of a file that its contents changed.
-  // Invariant: `files` is the pinned storage the initializer was promised.
+  /// A file call changed a file's contents: tell its watches, and end the
+  /// version new mappings of it would share.
+  // Invariant: `files` and `memory` are the pinned storage the initializer
+  // was promised.
   private func modified(_ view: FileObjectView) {
     let none = unsafe UnsafeBufferPointer<UInt8>(start: nil, count: 0)
     unsafe files.pointee.post(
       volume: view.volume, mount: view.mount, object: view.object, event: TrfsWatchMask.modified,
       node: view.object, cookie: 0, name: none, recursiveOnly: false,
       notify: { unsafe notify($0) })
+    unsafe memory.pointee.changed(volume: view.volume, mount: view.mount, object: view.object)
   }
 
   /// Move bytes between a file and one source or sink through the mount's
@@ -102,6 +105,8 @@ extension KernelFileContext: FileIoContext {
         port: port, object: found.view.koid, name: file, key: key, kind: Self.completionIo)
     else { return portRefusal(port).map(outcome) ?? .quotaExceeded }
     let view = found.view
+    // What mappings changed is in the file before it is read or overwritten.
+    _ = settle(view)
     var context = self
     let range = calls.userRange
     let ran = calls.machine.withMount(volume: view.volume, mount: view.mount) {
@@ -176,6 +181,7 @@ extension KernelFileContext: FileIoContext {
       port: port, object: view.koid, name: file, key: key, kind: Self.completionIo)
     {
       let context = self
+      _ = settle(view)
       let ran = machine.withMount(volume: view.volume, mount: view.mount) { mount -> FileAnswer in
         var done: UInt64 = 0
         let failure = unsafe context.transfer(
@@ -258,10 +264,16 @@ extension KernelFileContext: FileIoContext {
       }
     }
     let machine = calls.machine
+    // What mappings changed is in the file before it is synchronized, cut,
+    // overwritten or copied; a clone copies its source as mappings have it.
+    var settled = settle(view)
+    if let source, !settle(source.view) { settled = false }
     let ran = machine.withMount(volume: view.volume, mount: view.mount) { mount -> FileAnswer in
       let error: TrfsNamespaceError?
       switch number {
       case TarwinCall.fileSync:
+        // A changed page that could not be written is not on the media.
+        guard settled else { return .failed(FileCode.ioFailed) }
         // TRFS publishes data and metadata together: both options are one
         // flush.
         error = mount.namespace.syncFile(in: mount.volume, file: found.file)
@@ -269,7 +281,10 @@ extension KernelFileContext: FileIoContext {
       case TarwinCall.fileResize:
         error = unsafe mount.namespace.resizeFile(
           in: &mount.volume, file: found.file, size: words[1], limit: mount.fileSizeLimit,
-          isUnmapped: { machine.isUnmapped(volume: view.volume, object: view.object, pages: $0) })
+          isUnmapped: {
+            unsafe context.memory.pointee.isUnmapped(
+              volume: view.volume, mount: view.mount, object: view.object, above: $0.lowerBound)
+          })
       case TarwinCall.fileAllocate:
         error = unsafe mount.namespace.allocateFile(
           in: &mount.volume, file: found.file, offset: words[1], length: words[2],

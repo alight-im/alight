@@ -399,10 +399,11 @@ final class FileContextTests: XCTestCase {
     let file = open(&c, node, mode: 3).result0
     XCTAssertEqual(write(&c, file, [UInt8](repeating: 7, count: 5000), at: 0).error, 0)
     XCTAssertEqual(c.submit(TarwinCall.nodeInfo, [node, c.address(8192), 128]).error, 0)
-    host.mapped.insert(load(c, 8208, as: UInt64.self))
+    let mapping = host.context().acquireFileMemory(c.header(of: file))
+    XCTAssertEqual(mapping?.size, 5000)
     XCTAssertEqual(open(&c, node, mode: 2 | 8).error, 22)
     XCTAssertEqual(read(&c, file, 8000, at: 0).0.result0, 5000)
-    host.mapped.removeAll()
+    XCTAssertFalse(host.memory.pointee.release(mapping?.id ?? 0))
     XCTAssertEqual(open(&c, node, mode: 2 | 8).error, 0)
     XCTAssertEqual(read(&c, file, 8000, at: 0).0.result0, 0)
   }

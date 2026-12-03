@@ -19,7 +19,7 @@ private func benchmarkNanoseconds() -> UInt64 {
 /// (every request but the last of the payload carries a full buffer), it
 /// does not depend on how many extents the memory is cut into, and the time
 /// per byte does not grow with the size of the dump.
-@Test(arguments: [BootDevice.nvmeLargeBlocks, .virtioPci])
+@Test(arguments: [BootDevice.nvmeLargeBlocks, .virtioPci, .ufs])
 func dumpCostIsOnePassOverMemoryAtAnySize(device: BootDevice) {
   let megabyte: UInt64 = 1 << 20
   var perByte: [Double] = []
@@ -33,6 +33,8 @@ func dumpCostIsOnePassOverMemoryAtAnySize(device: BootDevice) {
     let partition = DumpPartition(firstBlock: 16, blockCount: (bytes + megabyte) / 4096)
     var setup = DumpSetup(device: device, partition: partition, extents: extents)
     if device == .virtioPci { setup.virtio = { $0.blockSize = 4096 } }
+    // A device that is initialised at once: any wait is then the writer's.
+    setup.ufs = { $0.initPolls = 0 }
 
     let start = benchmarkNanoseconds()
     let run = runDump(setup, on: rig)

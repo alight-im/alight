@@ -340,11 +340,14 @@ extension KernelFileContext: NamespaceContext {
   private mutating func open(
     _ mount: inout KernelMount<M.Media>, _ words: UnsafeBufferPointer<UInt64>, _ base: FileOperand
   ) -> FileAnswer {
-    let machine = calls.machine
+    let memory = unsafe self.memory
     let view = base.view
     switch unsafe mount.namespace.openFile(
       in: &mount.volume, node: base.node, mode: words[1],
-      isUnmapped: { machine.isUnmapped(volume: view.volume, object: view.object, pages: $0) })
+      isUnmapped: {
+        unsafe memory.pointee.isUnmapped(
+          volume: view.volume, mount: view.mount, object: view.object, above: $0.lowerBound)
+      })
     {
     case .failure(let error): return .failed(error)
     case .success(let file):
@@ -354,6 +357,8 @@ extension KernelFileContext: NamespaceContext {
           volume: view.volume, mount: view.mount, object: view.object,
           event: TrfsWatchMask.modified, node: view.object, cookie: 0, name: none,
           recursiveOnly: false, notify: { unsafe notify($0) })
+        unsafe memory.pointee.changed(
+          volume: view.volume, mount: view.mount, object: view.object)
       }
       return answer(
         install(
