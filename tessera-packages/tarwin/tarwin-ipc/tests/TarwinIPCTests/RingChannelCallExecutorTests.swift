@@ -10,7 +10,7 @@ import XCTest
   import Darwin
 #endif
 
-private struct CallTestMemory: RingSubmissionMemory {
+struct CallTestMemory: RingSubmissionMemory {
   let memory: UnsafeMutableRawBufferPointer
 
   private func slice(_ address: UInt64, _ count: Int) -> UnsafeMutableRawBufferPointer? {
@@ -39,7 +39,7 @@ private struct CallTestMemory: RingSubmissionMemory {
   }
 }
 
-private struct CallTestTransfers: ChannelPageTransfers {
+struct CallTestTransfers: ChannelPageTransfers {
   var pageSize: UInt64 = 4096
   mutating func captureCopyOnWrite(address: UInt64, byteCount: Int) -> ChannelCaptureResult {
     .invalidUser
@@ -50,18 +50,18 @@ private struct CallTestTransfers: ChannelPageTransfers {
   mutating func releaseCopyOnWrite(_ token: UInt64) {}
 }
 
-private final class CallTestEvents: RingChannelEvents {
+final class CallTestEvents: RingChannelEvents {
   func invalidateHandle(_ name: UInt64) {}
   func retireObject(_ header: UnsafePointer<ObjectHeader>) {}
   func notifyChannel(_ header: UnsafePointer<ObjectHeader>) {}
 }
 
-private final class CallTestWake: RingChannelCallWake {
+final class CallTestWake: RingChannelCallWake {
   var wakes: [UInt64] = []
   func wakeOne(port: UInt64) { wakes.append(port) }
 }
 
-private final class RingCallFixture: RingChannelCallLookup {
+final class RingCallFixture: RingChannelCallLookup {
   let headers = UnsafeMutablePointer<ObjectHeader>.allocate(capacity: 2)
   let lengths = UnsafeMutableBufferPointer<ChannelSize>.allocate(capacity: 4)
   let payload = UnsafeMutableRawBufferPointer.allocate(byteCount: 4096, alignment: 16)
@@ -200,11 +200,11 @@ private final class RingCallFixture: RingChannelCallLookup {
   deinit { finish() }
 }
 
-private typealias CallExecutor = RingChannelCallExecutor<
+typealias CallExecutor = RingChannelCallExecutor<
   RingCallFixture, CallTestMemory, CallTestTransfers, CallTestEvents, CallTestWake
 >
 
-private func makeCallExecutor(_ fixture: RingCallFixture) -> CallExecutor {
+func makeCallExecutor(_ fixture: RingCallFixture) -> CallExecutor {
   CallExecutor(
     lookup: fixture, memory: CallTestMemory(memory: fixture.userMemory),
     transfers: CallTestTransfers(), events: CallTestEvents(), wake: CallTestWake(),

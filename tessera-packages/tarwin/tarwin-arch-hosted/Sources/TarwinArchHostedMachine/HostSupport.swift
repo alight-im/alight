@@ -90,6 +90,8 @@ final class HostedThreadRecord {
   var unboundMask: UInt64 = 0
   var ownerToken: UInt32 = 0
   var context: HostedMachineContext?
+  /// Exceptions being handled on this thread's stack.
+  var exceptionDepth = 0
   deinit { if ownerToken != 0 { HostedOwnerTokens.shared.release(ownerToken) } }
 }
 

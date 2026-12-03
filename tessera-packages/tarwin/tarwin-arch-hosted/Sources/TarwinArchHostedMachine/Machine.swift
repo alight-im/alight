@@ -10,6 +10,11 @@ public enum HostedInterruptSource: Equatable, Sendable {
   case timer
   /// A device line, acknowledged and masked until `completeLine` (section 18.2).
   case line(Int)
+  /// The hardware recorded an uncorrected memory error (section 18.5).
+  /// Always non-maskable; the records are read with `takeMemoryErrorRecord`.
+  case machineCheck
+  /// The hardware recorded a corrected memory error (section 18.5).
+  case correctedError
 }
 
 /// One interrupt delivered to the machine's handler on the receiving CPU.
@@ -86,6 +91,7 @@ final class HostedCPU: @unchecked Sendable {
   var space: HostedAddressSpace?
   var tlb = HostedTLB()
   let frames = HostedCPUFrameState()
+  var exceptions = HostedCPUExceptionState()
 
   init(index: Int, vectors: Int) {
     self.index = index
@@ -119,8 +125,11 @@ public final class HostedMachine: @unchecked Sendable {
   static let rescheduleVector = 0
   static let remoteCallVector = 1
   static let stopVector = 2
+  /// Uncorrected memory errors, posted non-maskably.
+  static let machineCheckVector = 3
   /// Per-CPU private vectors start here; the deadline comparator is the first.
   static let timerVector = 16
+  static let correctedErrorVector = 17
   /// Device lines follow the private vectors.
   static let firstLineVector = 32
   public static let maximumLineCount = HostedVectorSet.capacity - firstLineVector
@@ -140,6 +149,8 @@ public final class HostedMachine: @unchecked Sendable {
   private let spaceIdentities = KernelAtomicUInt64(0)
   let watchdog = HostedWatchdogState()
   let frameTable = HostedFrameTable()
+  let memoryErrors = HostedMemoryErrorState()
+  let exceptionTable = HostedExceptionTable()
   func nextSpaceIdentity() -> UInt64 { spaceIdentities.wrappingAddAcquire(1).newValue }
 
   /// Nil when the geometry is outside what the machine can represent.
@@ -269,6 +280,7 @@ public final class HostedMachine: @unchecked Sendable {
     cpu.space = nil
     cpu.tlb.flushAll()
     cpu.frames.reset()
+    cpu.exceptions = HostedCPUExceptionState()
     record.cpu = cpu
     record.machine = self
     return true
@@ -476,6 +488,10 @@ public final class HostedMachine: @unchecked Sendable {
     case Self.stopVector:
       handle(HostedInterrupt(source: .stop, cpu: cpu.index, sequence: 0, nonMaskable: nonMaskable))
       park(cpu)
+    case Self.machineCheckVector:
+      handle(HostedInterrupt(source: .machineCheck, cpu: cpu.index, sequence: 0, nonMaskable: nonMaskable))
+    case Self.correctedErrorVector:
+      handle(HostedInterrupt(source: .correctedError, cpu: cpu.index, sequence: 0, nonMaskable: nonMaskable))
     default:
       let line = vector - Self.firstLineVector
       let stripe = stripes[line % Self.stripeCount]
