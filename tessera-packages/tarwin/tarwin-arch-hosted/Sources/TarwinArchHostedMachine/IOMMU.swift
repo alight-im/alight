@@ -32,6 +32,8 @@ public enum HostedDMAFaultReason: Sendable {
   case notMapped
   /// The page is mapped without the access the device attempted.
   case permission
+  /// The access named a PASID the device has no page tables bound to.
+  case noPASID
 }
 
 /// A blocked device access, as the unit's fault record reports it.
@@ -42,6 +44,8 @@ public struct HostedDMAFault: Equatable, Sendable {
   /// True when the device was writing memory.
   public let write: Bool
   public let reason: HostedDMAFaultReason
+  /// The PASID of an access made with one (section 13.12).
+  public var pasid: UInt32? = nil
 }
 
 private struct DMATranslation {
@@ -122,22 +126,25 @@ private struct DMATranslationCache {
 
 /// A device attached to a domain. Everything but `identity` is guarded by
 /// the domain's lock.
-private final class DMADevice {
+final class DMADevice {
   let identity: UInt64
   let domain: DMADomainState
   var attached = true
-  var cache: DMATranslationCache?
+  fileprivate var cache: DMATranslationCache?
+  /// Shared virtual addressing, once enabled for the device.
+  var shared: DMASharedState?
+  var keepsTranslations: Bool { cache != nil }
   init(identity: UInt64, domain: DMADomainState) {
     self.identity = identity
     self.domain = domain
   }
 }
 
-private final class DMADomainState {
+final class DMADomainState {
   let lock = HostMonitor()
   var alive = true
-  var table: [UInt64: DMATranslation] = [:]
-  var cache: DMATranslationCache
+  fileprivate var table: [UInt64: DMATranslation] = [:]
+  fileprivate var cache: DMATranslationCache
   var devices: [DMADevice] = []
   init(cacheEntries: Int) { cache = DMATranslationCache(entryCount: cacheEntries) }
 
@@ -163,8 +170,8 @@ public final class HostedIOMMU: @unchecked Sendable {
   public let pageBytes: Int
   public let addressBits: Int
   public let domainCapacity: Int
-  private let pageShift: UInt64
-  private let cacheEntries: Int
+  let pageShift: UInt64
+  let cacheEntries: Int
 
   private struct DomainSlot {
     var state: DMADomainState?
@@ -186,17 +193,23 @@ public final class HostedIOMMU: @unchecked Sendable {
   private var faultHead = 0
   private var faultCount = 0
   private var faultsLost: UInt64 = 0
-  private let machine: HostedMachine?
+  let machine: HostedMachine?
   private let faultLine: Int
+  let pageRequests: DMAPageRequestQueue
+  let pageRequestLine: Int
 
   /// `pageBytes` defaults to the host's page size.
   /// `translationCacheEntries` is the size of each translation cache, a
   /// power of two. With `machine` and `faultLine`, every recorded fault
-  /// raises that line. Nil when a size is not one the unit can have.
+  /// raises that line, and with `pageRequestLine` so does every page
+  /// request a device queues (section 13.12); `pageRequestCapacity` is
+  /// how many the unit holds. Nil when a size is not one the unit can
+  /// have.
   public init?(
     pageBytes requestedPageBytes: Int? = nil, addressBits: Int = 48, domainCapacity: Int = 256,
     translationCacheEntries: Int = 64, faultCapacity: Int = 64,
-    machine: HostedMachine? = nil, faultLine: Int = -1
+    machine: HostedMachine? = nil, faultLine: Int = -1,
+    pageRequestCapacity: Int = 64, pageRequestLine: Int = -1
   ) {
     let pageBytes = requestedPageBytes ?? hostPageBytes()
     guard
@@ -206,7 +219,9 @@ public final class HostedIOMMU: @unchecked Sendable {
       translationCacheEntries > 0, translationCacheEntries <= 1 << 16,
       translationCacheEntries & (translationCacheEntries - 1) == 0,
       faultCapacity > 0, faultCapacity <= 1 << 16,
-      (machine == nil) == (faultLine < 0)
+      (machine == nil) == (faultLine < 0),
+      pageRequestCapacity > 0, pageRequestCapacity <= 1 << 16,
+      pageRequestLine < 0 || machine != nil
     else { return nil }
     self.pageBytes = pageBytes
     self.addressBits = addressBits
@@ -217,6 +232,8 @@ public final class HostedIOMMU: @unchecked Sendable {
     faults = [HostedDMAFault?](repeating: nil, count: faultCapacity)
     self.machine = machine
     self.faultLine = faultLine
+    pageRequests = DMAPageRequestQueue(capacity: pageRequestCapacity)
+    self.pageRequestLine = pageRequestLine
   }
 
   // MARK: Domains
@@ -312,6 +329,7 @@ public final class HostedIOMMU: @unchecked Sendable {
       state.lock.withLock {
         entry.attached = false
         entry.cache = nil
+        entry.shared = nil
         if let index = state.devices.firstIndex(where: { $0 === entry }) {
           state.devices.swapAt(index, state.devices.count - 1)
           state.devices.removeLast()
@@ -434,7 +452,7 @@ public final class HostedIOMMU: @unchecked Sendable {
 
   // MARK: Device access
 
-  private func attached(_ device: UInt64) -> DMADevice? {
+  func attached(_ device: UInt64) -> DMADevice? {
     let shard = shard(device)
     return shard.lock.withLock { shard.devices[device] }
   }
@@ -459,7 +477,7 @@ public final class HostedIOMMU: @unchecked Sendable {
     return DMAWalk.host(walked.host)
   }
 
-  private func record(_ fault: HostedDMAFault) {
+  func record(_ fault: HostedDMAFault) {
     faultLock.withLock {
       if faultCount == faults.count {
         faultsLost &+= 1

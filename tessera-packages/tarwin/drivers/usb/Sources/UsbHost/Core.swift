@@ -29,6 +29,14 @@ extension XHCIController {
     do throws(DriverError) {
       guard !asleep else { throw .invalidRequest("host controller is suspended") }
       try takeEvents()
+      // A controller that stopped on its own (a host system or controller
+      // error, or a reset behind the driver's back) reports nothing more:
+      // it is found here rather than never.
+      let status = try read32(operational + 0x04)
+      if !dead, status & (1 | 1 << 2 | 1 << 12) != 0 {
+        dead = true
+        throw .hardware(status, "host controller stopped running")
+      }
       try settleBus(&events)
     } catch { return .failure(error) }
     let done = completions
@@ -54,10 +62,22 @@ extension XHCIController {
   }
 
   private func serviceRootPort(_ port: UInt8, _ events: inout [UsbBusEvent]) throws(DriverError) {
+    try handleRootPort(port, &events)
+    // The controller raises a port event only when the port's change bits
+    // go from none to some (xHCI 1.2 section 4.19.2). A change that arrived
+    // while this one was being handled, after the bits were read, raised
+    // none, and would leave the port unheard for good: look again.
+    if try read32(portRegister(port)) & Self.portChanges != 0 { changedPorts.insert(port) }
+  }
+
+  private func handleRootPort(_ port: UInt8, _ events: inout [UsbBusEvent]) throws(DriverError) {
     let register = portRegister(port)
-    let value = try read32(register)
+    var value = try read32(register)
     if value & Self.portChanges != 0 {
       try write32(register, value & Self.portPreserve | value & Self.portChanges)
+      // The port is judged by what it is once its changes are acknowledged:
+      // whatever happens after this read sets a change bit again.
+      value = try read32(register) | value & Self.portChanges
     }
     let connected = value & 1 != 0
     if let existing = rootSlots[port], !connected || value & 1 << 17 != 0 {

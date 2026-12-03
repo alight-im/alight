@@ -2,6 +2,7 @@ import Foundation
 import TarwinArchHostedMachine
 import TarwinBoot
 import TarwinPanic
+import TarwinPanicRecord
 import TarwinTrace
 import XCTest
 
@@ -30,8 +31,16 @@ final class HostedPanicTests: XCTestCase {
     let record = LeftRecord(region: domain.reservedRegion)
     XCTAssertGreaterThan(record.length, 0, file: file, line: line)
     XCTAssertLessThanOrEqual(record.length, PanicLayout.maxBytes, file: file, line: line)
-    XCTAssertEqual(record.diagnostic, recordDiagnostic(cause.code), file: file, line: line)
+    XCTAssertEqual(record.diagnostic, panicRecordDiagnostic(cause.code), file: file, line: line)
     XCTAssertEqual(record.cause, cause, file: file, line: line)
+    // The log tail is the kernel log (its boot line, then what the panic
+    // reported to it) followed by the cause; the trace tail is every CPU's
+    // ring.
+    let entries = record.logEntries
+    XCTAssertEqual(entries.first?.category, .boot, file: file, line: line)
+    XCTAssertEqual(entries.count, 3, file: file, line: line)
+    XCTAssertEqual(
+      record.tracedCPUs, Set(0..<cpus), file: file, line: line)
     for cpu in 0..<cpus {
       let saved = try XCTUnwrap(record.registers(cpu), file: file, line: line)
       let expected: PanicStopSource =
@@ -160,7 +169,7 @@ final class HostedPanicTests: XCTestCase {
     XCTAssertEqual(indication.cpu, Int(owned.cpu))
     let record = LeftRecord(region: domain.reservedRegion)
     XCTAssertEqual(record.cause, owned.outcome.cause)
-    XCTAssertEqual(record.diagnostic, recordDiagnostic(owned.outcome.cause.code))
+    XCTAssertEqual(record.diagnostic, panicRecordDiagnostic(owned.outcome.cause.code))
     XCTAssertEqual(record.registers(owned.cpu)?.status, PanicStopSource.panicking.rawValue)
     // The other failing CPU either lost the race for the panic and parked
     // itself, or was stopped by the owner's interrupt before it failed.

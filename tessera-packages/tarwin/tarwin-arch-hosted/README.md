@@ -196,6 +196,16 @@ the code it would run on hardware in its host tests:
   until `invalidate` and `invalidateDevice` have dropped them, and
   `staleTranslationCount` says whether any is left, which is what the
   kernel must have brought to zero before it reuses a page.
+- Shared virtual addressing (sections 13.12 and 19.4): once
+  `enableSharedAddressing` has given a device PASIDs, `bind` binds a
+  `HostedTranslationTable` to one, and `deviceRead` and `deviceWrite` with
+  a `pasid:` reach what those tables map with the process's permissions.
+  A page the device cannot reach is a `HostedPageRequest`
+  (`takePageRequest`, `respond(to:_:)`, and `takePageResponse` on the
+  device's side) when the device may ask, a recorded fault otherwise.
+  Translations stay cached by PASID after an unmap or `unbind` until
+  `invalidateShared` and then `invalidateDeviceShared` drop them;
+  `staleSharedTranslationCount` says whether any is left.
 - Memory tagging (sections 13.11 and 14.3): a `HostedTaggedMemory` is
   host pages with a four-bit allocation tag for every 16 bytes, which the
   kernel manages by offset (`setTags`, `tag(at:)`, `pointer(at:)`) and

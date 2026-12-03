@@ -1080,9 +1080,16 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   hart-start client and each on its own supervisor timer; the reschedule
   interrupt there is the supervisor software interrupt, not the
   interrupt-file message the kernel sends, which the installed emulator
-  cannot deliver. Gap: the probes run kernel threads only, the
-  multiprocessor one has no x64 run, and its rv64 run does not exercise
-  the kernel's own interprocessor interrupt. §12.10:
+  cannot deliver.
+  `tarwin-sched/tests/X64SMPSchedulingProbe/run.sh` runs it on four x64
+  CPUs under KVM (TS-120), started with INIT and startup interrupts, each
+  on its own TSC-deadline timer and told of changes by the kernel's
+  reschedule interrupt; its clock is the raw time-stamp counter, and a
+  run the host disturbed is repeated or reported as not executed. Gap:
+  the probes run kernel threads only, the multiprocessor rv64 run does
+  not exercise the kernel's own interprocessor interrupt, and the x64
+  one passes only when the host leaves its CPUs on the processors long
+  enough. §12.10:
   `LazyExtendedVector.swift:3`.
 - §25.8 core scheduling: sibling run queues share
   `tarwin-sched/Sources/TarwinSched/CoreIsolation.swift:22` and apply
@@ -1276,8 +1283,13 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   does not implement `drawPlacementEntropy`, and the bare-metal kernel has
   no `MemoryCallContext` conformer; against the hosted kernel LibTessera's
   default `hint` 0 and `Thread.spawn` still fail.
-  Images have their own draw (`ImagePlacementSpace`, Appendix A); the GPU
-  row (24 bits) has no draw in `tarwin-gpu/Sources`.
+  Images have their own draw (`ImagePlacementSpace`, Appendix A). The GPU
+  row (24 bits) is drawn by `GpuAddressReservations.reserve`
+  (`tarwin-gpu/Sources/TarwinGPU/AddressReservation.swift`, GP-048) inside
+  the Appendix A.2 reservation; tests
+  `tarwin-gpu/tests/TarwinGPUTests/AddressReservation.swift`. **Gap:** no
+  kernel composition or driver route calls it yet, so no address space on a
+  target sits at a drawn position.
 - §13.2 ("the direct map uses 32 MiB blocks, and 64 GiB blocks where
   FEAT_LPA2 is in use"): `kernelDirectMapBlockLength(.aarch64)` is 32 MiB
   and 64 GiB only with `aarch64LPA2`, and `validKernelDirectMapBlocks`
@@ -2051,6 +2063,11 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   (`Recovery.swift`), counter access, capture and debugging rules
   (`Observability.swift`, GP-042), shared virtual addressing admission
   and retirement order (`SharedVirtual.swift`, GP-043).
+- §22.1 with §13.9 and Appendix A.2: `AddressReservation.swift` (GP-048)
+  draws where a process GPU address space sits, one of 2^24 positions in
+  `2^46` to `2^47 − 2^36`, and keeps one process's reservations apart;
+  `AddressReservationScaleBenchmark.swift` holds reserve and release flat
+  beside 16,384 reservations. Host tests only.
 - §22.2 system calls: `tarwin-gpu/Sources/TarwinGPU/FenceCalls.swift`
   (GP-047). `FenceCalls` decodes `Fence.wait` and `Fence.signal` in register
   form; `KernelFences` holds the fences in pinned storage and
@@ -2413,9 +2430,13 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   from devicetree `idle-states`, ACPI `_LPI` or `_CST`; `suspendState`;
   `IdleResidencyBook`) and `schedulerStates` in
   `SchedulerPowerPolicy.swift`, which hands the same table to
-  `selectIdleState`. Gap: nothing decodes the firmware nodes into
-  `CPUIdleState` values, and no architecture port enters a state other
-  than the architectural wait (PSCI `CPU_SUSPEND`, SBI `hart_suspend` and
+  `selectIdleState`. Devicetree `idle-states` and `thermal-zones` are
+  decoded by `deviceTreeIdleStates` and `deviceTreeThermalZones`
+  (`tarwin-power/Sources/TarwinPowerFirmware`, PW-060 to PW-062), tested
+  on encoded trees. Gap: nothing decodes ACPI `_LPI`, `_CST` or thermal
+  objects into those values, no kernel composition calls the devicetree
+  decoders with the boot tree, and no architecture port enters a state
+  other than the architectural wait (PSCI `CPU_SUSPEND`, SBI `hart_suspend` and
   MWAIT entry with context save and restore are not written).
   The hosted machine does enter states: `installIdleStates`,
   `enterIdleState` and `enterSelectedIdleState` in
@@ -2587,10 +2608,10 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   panic log tail; OB-044, OB-045).
 - §28.4 rule 2 tails: `tarwin-trace/Sources/TarwinTrace/PanicTails.swift`
   (`KernelTraceRings.tail`, `KernelLog.tailBytes`, and the readers
-  `panicTraceTailItem` and `panicLogTailEntry`; OB-047). **Gap:** the panic
-  entry's snapshot conformer
-  (`tarwin-panic/tests/LivePanicProbe/Probe.swift`, `Snapshots`) supplies its
-  own log bytes and no trace bytes; it does not read these yet.
+  `panicTraceTailItem` and `panicLogTailEntry`; OB-047). The panic side
+  reads them through `tarwin-panic/record` (`StoppedMachineSnapshots`,
+  `writePanicRecord`; PN-038, PN-039), on real rings in the live probe and
+  the hosted kernel. **Gap:** the linked kernel does not call it yet.
 - **Gap:** no booted kernel image constructs the observer and maps the ring
   regions into a trace service; the interrupt, page-fault,
   network and fence paths do not call their emit functions yet.
@@ -2846,6 +2867,18 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   not fit 64 bits of nanoseconds is refused
   (`Sources/TarwinPanic/ChipsetWatchdog.swift`, `unrepresentableRange`).
   Not run for this audit.
+
+- After 2607 (decision PN-039): what a composition's `publish` and
+  `writeRecord` do with the capture area, the kernel log and the trace
+  rings is one module, `tarwin-panic/record` (`TarwinPanicRecord`:
+  `reportPanicCause`, `writePanicRecord`), instead of code inside each
+  composition. The live probe and the hosted test kernel call it; its own
+  tests (`record/Tests/TarwinPanicRecordTests`) cover the record's
+  contents, full rings and small regions, and `record/check-embedded.sh`
+  compiles it in no-allocation Embedded Swift for the three targets.
+  **Gap:** it is not run through `tarwin-kernel-check` (the `tarwin-trace`
+  functions it calls declare no context), and the linked kernel still
+  defines no `tarwin_panic_platform_*`.
 
 ### §31 LibTessera on Tarwin — Partial
 
