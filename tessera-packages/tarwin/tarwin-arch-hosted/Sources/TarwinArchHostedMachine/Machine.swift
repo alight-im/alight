@@ -365,6 +365,11 @@ public final class HostedMachine: @unchecked Sendable {
   let messages: HostedMessageVectorState
   let cpus: [HostedCPU]
   let onlineCPUSet = HostedOnlineCPUSet()
+  /// CPUs currently blocked in `waitForInterrupt`, in the same fixed
+  /// bitmap form. Device deadline reprogramming wakes only these; a
+  /// running CPU already has its delivery points and lower-power waits
+  /// are not ended early merely because a device timer was armed.
+  let interruptWaitCPUSet = HostedOnlineCPUSet()
   let manual: Bool
   let clock: HostedCounterState
   private static let stripeCount = 64
@@ -386,6 +391,7 @@ public final class HostedMachine: @unchecked Sendable {
   let protected = HostedProtectedState()
   let protectionKeys = HostedKeyState()
   let deviceMemory = HostedDeviceMemoryState()
+  let clockedDevices = HostedClockedDeviceSet()
   let userDevices = HostedUserDeviceState()
   let frequency = HostedFrequencyState()
   let thermal = HostedThermalState()
@@ -494,6 +500,9 @@ public final class HostedMachine: @unchecked Sendable {
       guard !overflow else { return false }
       if clock.value.compareExchangeSeqCst(expected: old, desired: new).exchanged { break }
     }
+    // Device time is machine time: commands, links and power controllers
+    // whose deadlines the advance passed complete before any CPU wakes.
+    advanceClockedDevices()
     for cpu in cpus {
       cpu.monitor.lock()
       cpu.monitor.broadcast()
@@ -771,14 +780,18 @@ public final class HostedMachine: @unchecked Sendable {
     cpu.monitor.lock()
     holdForHypervisor(cpu)
     while cpu.attention.loadSeqCst() == 0 {
-      let deadline = min(cpu.deadline, cpu.wakeAlarm.loadAcquire())
+      // A device deadline ends the wait too: delivery advances the device
+      // before deciding whether it produced an interrupt for this CPU.
+      let deadline = min(cpu.deadline, cpu.wakeAlarm.loadAcquire(), clockedDevices.earliestDeadline)
       if deadline != .max, counter() >= deadline { break }
       rest(cpu)
+      interruptWaitCPUSet.insert(cpu.index)
       if deadline != .max {
         if manual { cpu.monitor.wait() } else { cpu.monitor.wait(untilHostNanos: deadline) }
       } else {
         cpu.monitor.wait()
       }
+      interruptWaitCPUSet.remove(cpu.index)
     }
     endRest(cpu)
     cpu.monitor.unlock()
@@ -786,6 +799,10 @@ public final class HostedMachine: @unchecked Sendable {
   }
 
   func deliver(on first: HostedCPU) {
+    // Hardware clocks do not wait for a driver register access. Work that
+    // became due on the machine counter is done before interrupt delivery
+    // is evaluated, so its lines and messages are part of this point.
+    advanceClockedDevices()
     var cpu = first
     while true {
       if cpu.deadline != .max, counter() >= cpu.deadline {
