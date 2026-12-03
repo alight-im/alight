@@ -15,6 +15,7 @@ sh conformance/check-objects-ipc-guest.sh
 sh conformance/check-scheduling-guest.sh
 sh conformance/check-allocator-guest.sh
 sh conformance/check-gpu-guest.sh
+sh conformance/check-power-guest.sh
 ```
 
 `build.sh` writes `<image-directory>/<build>.<arch>.elf`. It needs `swiftc`
@@ -27,11 +28,11 @@ to keep them between builds.
 
 | Path | Holds |
 | --- | --- |
-| `boot/<arch>.S`, `boot/<arch>.ld` | Reset entry, trap entry and secondary-processor entry, and the link map. The only assembly. |
+| `boot/<arch>.S`, `boot/<arch>.ld` | Reset entry, trap entry, secondary-processor entry, the idle and wake-timer instructions, and the link map. The only assembly. |
 | `Sources/GuestRuntime` | The heap and the C routines Embedded Swift expects. `Heap.swift` is also built for the host and tested in `GuestEvidenceTests`. |
-| `Sources/GuestPlatform` | Serial port, firmware configuration, power-off and processor start for the three QEMU machines. |
+| `Sources/GuestPlatform` | Serial port, firmware configuration, power-off and processor start for the three QEMU machines. `Idle.swift` holds the Boot clock, the wake alarm, the low-power wait and processor parking the power case uses. |
 | `Sources/GuestSuite` | The transcript writer, SHA-256 of the inputs, the case runner and trap reporting. |
-| `Sources/GuestCases` | The cases. `LimitEngine.swift` measures a limit; `Limits.swift` names the kernel mechanism behind each §32 limit; `ObjectsAndIPC.swift` holds the Objects and IPC cases `Scheduling.swift` the Scheduling cases and `Allocator.swift` the Allocator cases. `Gpu.swift` holds the §22 GPU cases and Ember on the paravirtual GPU. |
+| `Sources/GuestCases` | The cases. `LimitEngine.swift` measures a limit; `Limits.swift` names the kernel mechanism behind each §32 limit; `ObjectsAndIPC.swift` holds the Objects and IPC cases `Scheduling.swift` the Scheduling cases and `Allocator.swift` the Allocator cases. `Gpu.swift` holds the §22 GPU cases and Ember on the paravirtual GPU. `Power.swift` runs the suspend-resume cycles of the §34.1 Power suite. |
 | `run-plan.sh` | Builds the image, boots it on the three QEMU machines with a plan of the named cases and scores the serial logs; the `check-*-guest.sh` scripts call it. `TARWIN_GUEST_KEEP` names a directory to copy the serial logs to. |
 | `Sources/GuestMain` | Entry from the boot stub. |
 
@@ -113,6 +114,19 @@ fills with a non-zero pattern first:
 Tags here are the arena's logical pointer tags: none of the three QEMU
 machines enforces memory tags, so a tagged pointer is never dereferenced and
 the hardware tag fault itself has no case.
+
+`power.10000-cycles` runs `TarwinPower`'s own cycle runner, admission and
+suspend path over a `SuspendPlatform` made of the machine: the other
+processors park in their wait-for-interrupt state and are resumed by an
+inter-processor interrupt, the boot processor idles there, and a cycle counts
+only when the machine's wake timer interrupt (the EL2 physical timer through
+the GICv3, the SBI timer, the local APIC timer) ended the idle no earlier than
+the alarm. The capture starts with the runner's `tarwin-power-cycles` record
+and continues with what the machine observed: idle entries, returns the wake
+timer did not cause, and the Boot time spent parking, idling and resuming. An
+emulated machine has no memory controller to put into self-refresh, no device
+power states beyond the serial port and no drain to measure, so the case says
+nothing about those; `power.wake` and `power.thermal` have no case yet.
 
 ## Adding a case
 

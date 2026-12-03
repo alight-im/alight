@@ -44,9 +44,9 @@ terms listed in the entry.
 
 - §1.4 rule 1 (Swift only, Embedded Swift, strict concurrency): the kernel
   packages are Swift; the freestanding gate is
-  `conformance/check-embedded.sh`. Gap: coverage.md records that
-  `TarwinDevice`, `TarwinNet` and `TRFS` fail the no-allocation embedded gate
-  on all three targets.
+  `conformance/check-embedded.sh`. Gap: `Tarboot`, `TarwinDevice` and
+  `TarwinNet` fail the no-allocation embedded gate; `TRFS` and `TRFSBlock`
+  pass it.
 - §1.4 rule 3 ("A section is implemented when its conformance tests (section
   34) pass on aarch64, x64 and rv64"): not met by any section.
 - §1.4 rule 5 (choices recorded in Appendix B format): met,
@@ -338,11 +338,13 @@ The goals are measured by section 34.2; see §34.
   frames, not the depth of a call chain.
 - Gaps: §12.11 targets are unmeasured (no target run). The aarch64 probe
   prints wake-up latency, release jitter and switch cost in
-  instruction-counted emulator time at 16 ns an instruction (about 71 µs
-  from wake-up to running, 87 µs release jitter and 54 µs for a yield and
-  its timer reprogramming, in `-Osize` code); these are not the reference
-  device figures, and they say the wake and switch paths run thousands of
-  instructions, which the targets leave no room for. The boot path does
+  instruction-counted emulator time, 16 ns an instruction, so they are
+  instruction counts of `-Osize` code and not reference-device times:
+  about 4,400 instructions from the timer interrupt to the woken thread
+  running, 5,400 to a deadline release, and 3,400 for a yield, of which
+  about 1,400 are the scheduler's choice, 600 its next-event computation
+  (`competitorEventEnd` alone near 300) and the rest clock conversion and
+  timer programming. The boot path does
   not call `SchedulerCoreTopology.build` yet: it has to pass the required
   `coreScheduling` mitigation
   (`tarwin-security/Sources/TarwinSecurity/Hardening.swift:132`) and each
@@ -506,6 +508,9 @@ The goals are measured by section 34.2; see §34.
   write, `trfs/Sources/TRFSBlock/BlockChannel.swift`,
   `trfs/tests/TRFSBlockTests/BlockVolume.swift`. §20.4: `trfs/Sources/TRFS/ScopedLookup.swift:17`,
   `NodeCapabilities.swift:427`.
+- TRFS.md index: `trfs/Sources/TRFS/SnapshotIndex.swift`, held equal to the
+  record chain in `trfs/tests/TRFSTests/SnapshotIndex.swift`; sector reads
+  per operation in `trfs/tests/TRFSTests/IndexScaleBenchmarks.swift`.
 - §20.5: wire operations, including extended attributes,
   `trfs/Sources/TarwinFsWire/Record.swift:6`, `:22`.
 - Gap: TRFS's write path (`trfs/Sources/TRFS/MountedWrite.swift`) is small
@@ -687,9 +692,17 @@ The goals are measured by section 34.2; see §34.
   `PowerCallUserMemory` or routes the power call numbers to `PowerCalls`
   over a `PowerCallBridge`, so the power system calls do not run in a
   booted kernel yet.
-- Gap: no suspend or wake on a target. No architecture or board implements
-  `SuspendPlatform` yet, so the 10,000-cycle gate of §34.1 ran through the
-  real admission and suspend path against a host platform only.
+  On the three QEMU machines the conformance guest implements
+  `SuspendPlatform` (`conformance/guest/Sources/GuestCases/Power.swift`,
+  hardware in `conformance/guest/Sources/GuestPlatform/Idle.swift`) and
+  `conformance/check-power-guest.sh` runs the 10,000 cycles of §34.1 there:
+  secondaries parked in WFI/HLT and resumed by IPI, the boot processor idle
+  until its wake timer interrupt.
+- Gap: no suspend or wake on a reference device. No board implements
+  `SuspendPlatform`, so memory self-refresh, device power states, drain and
+  wake by device interrupt or network pattern have not run on hardware; the
+  emulated machines have a wake timer only. `power.wake` and `power.thermal`
+  have no on-target case.
 
 ### §27 Probes — Partial
 

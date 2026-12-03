@@ -591,6 +591,10 @@ let hostSuiteEntries: [HostSuiteEntry] = [
     ],
     requirements: [.qemu]),
   HostSuiteEntry(
+    script: "integration.qemu-power-guest", suite: "power",
+    path: "conformance/check-power-guest.sh", relatedCases: ["power.10000-cycles"],
+    requirements: [.qemu]),
+  HostSuiteEntry(
     script: "integration.qemu-storage", suite: "storage",
     path: "conformance/check-storage-guest.sh", relatedCases: ["storage.trfs-format-reference"] + qemuStageTwoCases,
     additionalSuites: ["hypervisor"], requirements: [.qemu]),

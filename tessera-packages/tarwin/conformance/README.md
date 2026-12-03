@@ -140,7 +140,10 @@ adapter's parser and the controller's checker for each key. The cases drive
 the kernel packages on the machine directly; no kernel image with a
 system-call boundary boots yet, so none of this is acceptance evidence for
 the calls themselves. `sh conformance/check-gpu-guest.sh` does the same for the
-§22 GPU cases and Ember on the paravirtual GPU.
+§22 GPU cases and Ember on the paravirtual GPU, and `sh
+conformance/check-power-guest.sh` for `power.10000-cycles`: 10,000
+suspend-to-idle cycles through `TarwinPower`'s suspend path on each machine's
+own processors, wake timer and interrupt controller.
 
 ### Conformance-owned QEMU-suite executor
 

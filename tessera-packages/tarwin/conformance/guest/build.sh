@@ -70,6 +70,7 @@ tarwin-mm/Sources/TarwinMM
 tarwin-task/Sources/TarwinTaskCore
 tarwin-hv/Sources/TarwinHV
 tarwin-probe/Sources/TarwinProbe
+tarwin-power/Sources/TarwinPower
 tarwin-gpu/Sources/TarwinGPU
 drivers/tvgpu/Sources/TvGpuGuest
 ../ember/Sources/Ember

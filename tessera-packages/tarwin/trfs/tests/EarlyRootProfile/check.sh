@@ -9,6 +9,7 @@ trap 'rm -rf "$out"' EXIT
 for target in aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi; do
   "$c" -enable-experimental-feature Embedded -O -wmo -target "$target" -parse-as-library \
     -emit-module -module-name EarlyVolume "$t/trfs/Sources/TRFS/SnapshotVolume.swift" \
+    "$t/trfs/Sources/TRFS/SnapshotIndex.swift" \
     "$t/trfs/Sources/TRFS/ScopedLookup.swift" "$t/trfs/Sources/TRFS/SHA256.swift" \
     -emit-module-path "$out/EarlyVolume.swiftmodule"
   "$c" -enable-experimental-feature Embedded -O -wmo -target "$target" -parse-as-library \

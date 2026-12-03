@@ -1,0 +1,257 @@
+import TarwinBoot
+import TarwinImage
+import TarwinLoader
+import TarwinRandomCore
+
+// The kernel's bootstrap (Tarwin §6.6, §7.5, §7.6, §13.14).
+//
+// tarboot enters the kernel at its physical placement — translation off on
+// aarch64 and rv64, an identity map of the loaded images on x64 — after
+// applying the image's relative relocations for the randomized virtual base.
+// Until the kernel has mapped that base, every relocated pointer names
+// unmapped memory, so the physical stage below touches only
+// program-counter-relative code and data and the TBIB block itself.
+//
+//   physical stage   decode and admit the handoff, build the image's tables
+//                    and a transition window, turn translation on, continue
+//                    on the first thread's stack at the virtual base.
+//   virtual stage    read the memory map, draw the startup ranges, build the
+//                    direct map, drop the transition window, install traps.
+
+/// Decode the TBIB block at `physical` and accept only a producer of this
+/// kernel's train.
+private func decodeHandoff(_ physical: UInt64) -> BootInfo? {
+  guard physical != 0, let block = UnsafeRawPointer(bitPattern: UInt(physical)) else { return nil }
+  var decoder = beginBootInfo(physical, capacity: 4096)
+  for offset in 0..<4096 {
+    guard acceptBootByte(&decoder, byte: block.load(fromByteOffset: offset, as: UInt8.self))
+    else { return nil }
+  }
+  guard let info = decoder.decoded else { return nil }
+  var current = TarwinTrainVersion.current
+  let accepted = withUnsafePointer(to: &current) {
+    bootTrainAccepted(
+      producerYear: info.year, producerMonth: info.month, producerWeek: info.week,
+      current: $0.pointee, history: UnsafeBufferPointer(start: $0, count: 1))
+  }
+  return accepted ? info : nil
+}
+
+/// A generator keyed from the boot entropy for one purpose, so no consumer
+/// of the seed learns another's output.
+private func entropyStream(_ info: BootInfo, context: StaticString) -> ChaChaStream? {
+  var seed = (
+    info.entropy0, info.entropy1, info.entropy2, info.entropy3, info.entropy4, info.entropy5,
+    info.entropy6, info.entropy7
+  )
+  guard (seed.0 | seed.1 | seed.2 | seed.3 | seed.4 | seed.5 | seed.6 | seed.7) != 0 else {
+    return nil
+  }
+  let key = withUnsafeMutableBytes(of: &seed) { bytes in
+    let derived = deriveSmallBlakeKey(context: context, material: UnsafeRawBufferPointer(bytes))
+    volatileZeroBytes(bytes)
+    return derived
+  }
+  guard let key else { return nil }
+  return ChaChaStream(keyWords: [key.w0, key.w1, key.w2, key.w3, key.w4, key.w5, key.w6, key.w7])
+}
+
+private func nextWord(_ stream: inout ChaChaStream) -> UInt64 {
+  var word: UInt64 = 0
+  withUnsafeMutableBytes(of: &word) { stream.fill($0) }
+  return UInt64(littleEndian: word)
+}
+
+/// The physical stage. Never returns: it ends by switching to the virtual
+/// stage, and halts the processor on any refusal.
+@inline(never)
+func bootstrapAtPhysicalPlacement(handoff: UInt64) -> Never {
+  guard let info = decodeHandoff(handoff),
+    let image = admitOwnPlacement(
+      virtualBase: info.kernelVirtual, physicalBase: info.kernelPhysical)
+  else { archHalt() }
+  // Wrapping: maps a virtual address inside the image to where it is now.
+  let toPhysical = info.kernelPhysical &- info.kernelVirtual
+  let storage = bootStorage()
+
+  // The stack protector's guard. No protected frame entered before this
+  // point ever returns: this function and its callers do not.
+  guard var guardStream = entropyStream(info, context: "Tarwin 1.0 kernel stack guard"),
+    let guardWord = UnsafeMutablePointer<UInt64>(bitPattern: UInt(storage.stackGuard &+ toPhysical))
+  else { archHalt() }
+  guardWord.pointee = nextWord(&guardStream) & ~0xff
+  guardStream.erase()
+
+  let poolBytes = Int(storage.tablesEnd - storage.tables)
+  guard
+    let pool = UnsafeMutableRawPointer(bitPattern: UInt(storage.tables &+ toPhysical)),
+    var tables = KernelBootTables(
+      encoding: ArchTables(),
+      storage: UnsafeMutableRawBufferPointer(start: pool, count: poolBytes),
+      physical: storage.tables &+ toPhysical),
+    let root = tables.allocateTable(),
+    let lowRoot = archTransitionWindowHasOwnRoot ? tables.allocateTable() : root,
+    tables.mapImage(root: root, image, identity: false),
+    tables.mapImage(root: lowRoot, image, identity: true)
+  else { archHalt() }
+
+  // The memory map is read at the virtual stage through the transition
+  // window: on x64 the entry identity map need not cover it.
+  let page = tables.encoding.format.pageBytes
+  let mapStart = info.mapAddress & ~(page - 1)
+  let mapBytes = info.mapCount * 32
+  let mapEnd = (info.mapAddress + mapBytes + page - 1) & ~(page - 1)
+  guard mapBytes <= bootMemoryMapByteLimit, !imageOverlaps(image, mapStart, mapEnd - mapStart),
+    tables.map(
+      root: lowRoot, virtual: mapStart, physical: mapStart, bytes: mapEnd - mapStart,
+      protection: .readOnly)
+  else { archHalt() }
+
+  guard
+    let record = UnsafeMutablePointer<BootRecord>(bitPattern: UInt(storage.record &+ toPhysical))
+  else { archHalt() }
+  record.initialize(
+    to: BootRecord(
+      info: info, image: image, root: root, lowRoot: lowRoot,
+      usedTablePages: tables.usedPages, layout: nil, stage: .physical))
+  publishBootStage(record, .physical)
+
+  guard archEnableTranslation(root: root, lowRoot: lowRoot),
+    let contexts = archPrepareFirstThread(storage, entry: virtualStageEntryAddress())
+  else { archHalt() }
+  archSwitch(save: contexts.save, restore: contexts.restore)
+  archHalt()
+}
+
+private let bootMemoryMapByteLimit: UInt64 = 1 << 20
+
+private func imageOverlaps(_ image: KernelImageMap, _ start: UInt64, _ bytes: UInt64) -> Bool {
+  let imageStart = image.physicalBase
+  let imageEnd = image.physicalBase + image.extents.imageEnd
+  return start < imageEnd && imageStart < start + bytes
+}
+
+/// The virtual stage: the first thread's entry, running at the virtual base.
+@inline(never)
+func bootstrapAtVirtualBase() -> Never {
+  let storage = bootStorage()
+  guard let record = UnsafeMutablePointer<BootRecord>(bitPattern: UInt(storage.record)),
+    record.pointee.stage == .physical
+  else { archHalt() }
+  publishBootStage(record, .virtual)
+  scrubImageBoundarySlots()
+  let info = record.pointee.info
+  let image = record.pointee.image
+  let toPhysical = info.kernelPhysical &- info.kernelVirtual
+  let poolBytes = Int(storage.tablesEnd - storage.tables)
+  guard let pool = UnsafeMutableRawPointer(bitPattern: UInt(storage.tables)),
+    var tables = KernelBootTables(
+      encoding: ArchTables(),
+      adopting: UnsafeMutableRawBufferPointer(start: pool, count: poolBytes),
+      physical: storage.tables &+ toPhysical, usedPages: record.pointee.usedTablePages),
+    let architecture = KernelImageArchitecture.current,
+    let map = UnsafeRawPointer(bitPattern: UInt(info.mapAddress))
+  else { archHalt() }
+
+  // The memory map, through the transition window: ascending, disjoint
+  // extents. Its end bounds the direct map.
+  let page = tables.encoding.format.pageBytes
+  var physicalEnd: UInt64 = 0
+  for index in 0..<Int(info.mapCount) {
+    let start = map.loadUnaligned(fromByteOffset: index * 32, as: UInt64.self)
+    let length = map.loadUnaligned(fromByteOffset: index * 32 + 8, as: UInt64.self)
+    guard length != 0, start >= physicalEnd, start <= UInt64.max - length,
+      start + length <= UInt64.max - page
+    else { archHalt() }
+    physicalEnd = start + length
+  }
+  let granule = kernelStartupGranule(architecture, .directMap)
+  let directBytes = (physicalEnd + granule - 1) & ~(granule - 1)
+
+  // Separately randomized startup ranges (Tarwin §7.6), each from its own
+  // draws of a generator keyed for this purpose alone.
+  guard var stream = entropyStream(info, context: "Tarwin 1.0 kernel startup ranges") else {
+    archHalt()
+  }
+  let layout = KernelStartupLayout(
+    architecture: architecture, directMapBytes: directBytes,
+    allocatorBytes: startupAllocatorBytes(directBytes), perCPUBytes: startupPerCPUBytes,
+    kernelStacksBytes: startupKernelStacksBytes, nextWord: { nextWord(&stream) })
+  stream.erase()
+  guard let layout else { archHalt() }
+  record.pointee.layout = layout
+
+  // The direct map (Tarwin §13.14): every extent of the memory map, writable
+  // and never executable, with the largest leaves its alignment allows.
+  var mappedEnd: UInt64 = 0
+  for index in 0..<Int(info.mapCount) {
+    let start = map.loadUnaligned(fromByteOffset: index * 32, as: UInt64.self)
+    let length = map.loadUnaligned(fromByteOffset: index * 32 + 8, as: UInt64.self)
+    let from = max(start & ~(page - 1), mappedEnd)
+    let to = (start + length + page - 1) & ~(page - 1)
+    if from >= to { continue }
+    guard let virtual = layout.directMapAddress(physical: from),
+      tables.map(
+        root: record.pointee.root, virtual: virtual, physical: from, bytes: to - from,
+        protection: .data)
+    else { archHalt() }
+    mappedEnd = to
+  }
+
+  // The global offset table goes back to virtual addresses, written through
+  // the direct map because the image maps it read-only.
+  guard
+    restoreGlobalOffsets(
+      delta: toPhysical, alias: { physical in layout.directMapAddress(physical: physical) })
+  else { archHalt() }
+
+  // Drop the transition window: nothing below the kernel half stays mapped.
+  let mapStart = info.mapAddress & ~(page - 1)
+  let mapEnd = (info.mapAddress + info.mapCount * 32 + page - 1) & ~(page - 1)
+  guard
+    tables.clearRoot(
+      record.pointee.lowRoot, covering: image.physicalBase, bytes: image.extents.imageEnd),
+    tables.clearRoot(record.pointee.lowRoot, covering: mapStart, bytes: mapEnd - mapStart),
+    archInvalidateAllTranslations()
+  else { archHalt() }
+
+  // The seed has served the bootstrap; later consumers take it from the
+  // TBIB through the direct map under their own derivations.
+  record.pointee.info.entropy0 = 0
+  record.pointee.info.entropy1 = 0
+  record.pointee.info.entropy2 = 0
+  record.pointee.info.entropy3 = 0
+  record.pointee.info.entropy4 = 0
+  record.pointee.info.entropy5 = 0
+  record.pointee.info.entropy6 = 0
+  record.pointee.info.entropy7 = 0
+  record.pointee.usedTablePages = tables.usedPages
+
+  guard archInstallTraps(storage) else { archHalt() }
+  publishBootStage(record, .established)
+  archIdle()
+}
+
+/// Sizes of the startup ranges that are reservations of address space
+/// rather than mappings: the allocator's regions scale with physical memory,
+/// per-CPU areas and kernel stacks are fixed.
+private func startupAllocatorBytes(_ directBytes: UInt64) -> UInt64 {
+  let window = kernelStartupWindow(.allocator)
+  let wanted = max(directBytes, 1 << 32) << 2
+  return min(wanted, (window.upperBound - window.lowerBound) >> 2)
+}
+private let startupPerCPUBytes: UInt64 = 1 << 36
+private let startupKernelStacksBytes: UInt64 = 1 << 38
+
+@_cdecl("tarwin_kernel_thread_exit")
+public func kernelThreadExit() {
+  // A kernel thread's entry returned. The first thread never does, and
+  // nothing else creates threads through this path before the scheduler
+  // owns thread exit; reaching here is a kernel fault.
+  archHalt()
+}
+
+@_cdecl("__stack_chk_fail")
+public func stackProtectorFailed() {
+  archHalt()
+}

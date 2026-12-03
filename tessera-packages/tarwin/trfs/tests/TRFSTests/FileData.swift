@@ -120,11 +120,11 @@ final class FileDataTests: XCTestCase {
       TrfsFileData.write(volume: &v, file: file, offset: 0, bytes: $0, mergePage: merge) == 5000
     })
     let root = try XCTUnwrap(v.snapshot)
-    // In the v1 append order the second page's blob is sector 7 (after the
-    // creation records and first page commit). Corrupt it after publication
-    // and reject the range rather than converting damage to EOF or zeros.
-    XCTAssertEqual(disk.cells[7][0], 19)
-    disk.cells[7][0] ^= 1
+    // The second page's blob is the one sector that starts with file bytes
+    // and ends in zero fill. Corrupt it after publication and reject the
+    // range rather than converting damage to EOF or zeros.
+    let later = try XCTUnwrap(disk.cells.firstIndex { $0[0] == 19 && $0[903] == 19 && $0[904] == 0 })
+    disk.cells[later][0] ^= 1
     var output = Data(repeating: 0, count: 5000)
     XCTAssertFalse(output.withUnsafeMutableBytes {
       TrfsFileData.read(

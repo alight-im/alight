@@ -8,20 +8,24 @@ import _Volatile
 // Device registers are read and written through volatile accesses: an
 // ordinary load is something the optimizer may repeat, merge or drop, and a
 // register read is an event on the device.
-@inline(__always) private func mmioRead8(_ address: UInt) -> UInt8 {
+@inline(__always) func mmioRead8(_ address: UInt) -> UInt8 {
   VolatileMappedRegister<UInt8>(unsafeBitPattern: address).load()
 }
 
-@inline(__always) private func mmioWrite8(_ address: UInt, _ value: UInt8) {
+@inline(__always) func mmioWrite8(_ address: UInt, _ value: UInt8) {
   VolatileMappedRegister<UInt8>(unsafeBitPattern: address).store(value)
 }
 
-@inline(__always) private func mmioWrite16(_ address: UInt, _ value: UInt16) {
+@inline(__always) func mmioWrite16(_ address: UInt, _ value: UInt16) {
   VolatileMappedRegister<UInt16>(unsafeBitPattern: address).store(value)
 }
 
-@inline(__always) private func mmioRead32(_ address: UInt) -> UInt32 {
+@inline(__always) func mmioRead32(_ address: UInt) -> UInt32 {
   VolatileMappedRegister<UInt32>(unsafeBitPattern: address).load()
+}
+
+@inline(__always) func mmioWrite32(_ address: UInt, _ value: UInt32) {
+  VolatileMappedRegister<UInt32>(unsafeBitPattern: address).store(value)
 }
 
 #if arch(arm64)
@@ -216,6 +220,45 @@ private func deviceTreeMemory(_ tree: UInt) -> (base: UInt64, size: UInt64)? {
   return nil
 }
 
+/// The first cell of the first property called `name` anywhere in a
+/// flattened device tree.
+func deviceTreeCell(_ tree: UInt, named name: StaticString) -> UInt32? {
+  guard bigEndian32(tree) == 0xd00d_feed else { return nil }
+  let structure = tree &+ UInt(bigEndian32(tree &+ 8))
+  let strings = tree &+ UInt(bigEndian32(tree &+ 12))
+  let structureSize = UInt(bigEndian32(tree &+ 36))
+  var cursor = structure
+  while cursor < structure &+ structureSize {
+    let token = bigEndian32(cursor)
+    cursor &+= 4
+    switch token {
+    case 1:
+      while mmioRead8(cursor) != 0 { cursor &+= 1 }
+      cursor = (cursor &+ 4) & ~3
+    case 2, 4: continue
+    case 3:
+      let length = UInt(bigEndian32(cursor))
+      let label = strings &+ UInt(bigEndian32(cursor &+ 4))
+      let value = cursor &+ 8
+      cursor = (value &+ length &+ 3) & ~3
+      var same = length >= 4
+      var index = 0
+      while same, index <= name.utf8CodeUnitCount {
+        let expected = index < name.utf8CodeUnitCount ? name.utf8Start[index] : 0
+        if mmioRead8(label &+ UInt(index)) != expected { same = false }
+        index &+= 1
+      }
+      if same { return bigEndian32(value) }
+    default: return nil
+    }
+  }
+  return nil
+}
+
+/// The device tree the firmware handed the entry stub, kept for the machine
+/// properties a suite reads later.
+nonisolated(unsafe) var guestDeviceTree: UInt = 0
+
 private func firmwareLittleEndian(_ key: UInt16, bytes: Int) -> UInt64 {
   firmwareSelect(key)
   var value: UInt64 = 0
@@ -239,6 +282,7 @@ public func guestMemoryEnd(bootArgument: UInt) -> UInt? {
     #else
       let tree = bootArgument
     #endif
+    guestDeviceTree = tree
     guard let memory = deviceTreeMemory(tree) else { return nil }
     return UInt(memory.base &+ memory.size)
   #endif
