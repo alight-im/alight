@@ -2430,4 +2430,43 @@ final class HostedMachineBenchmarks: XCTestCase {
     XCTAssertLessThan(large[0], small[0] * 8 + 200_000, "CPU start grows with size")
     assertFlat("CPU power state asked", small: small[1], large: large[1])
   }
+
+  /// Section 17.1 (the second reference): a read of the event timer's main
+  /// counter and of its capabilities cost the same however many comparators
+  /// the block has and however long the counter has run.
+  func testEventTimerReadsDoNotGrowWithComparatorsOrTheCount() throws {
+    func measure(comparators: Int, start: UInt64) throws -> [Double] {
+      let machine = try XCTUnwrap(HostedMachine(cpuCount: 1, counter: .manual(start: 0)))
+      let hardware = try XCTUnwrap(
+        HostedEventTimerHardware(comparators: comparators, runningAtBoot: true))
+      let timer = HostedEventTimer(machine: machine, hardware: hardware)
+      let base: UInt64 = 0xFED0_0000
+      let placed = try XCTUnwrap(HostedACPIEventTimer(timer: timer, base: base))
+      var bus = try XCTUnwrap(HostedPlatformTimerBus(machine: machine, eventTimer: placed))
+      XCTAssertTrue(machine.advanceCounter(by: start))
+      let result: [Double] = machine.run(cpu: 0) {
+        var misses = 0
+        var last: UInt32 = 0
+        let counted = nanosPerOperation(200_000) {
+          guard let low = bus.register32(base + 0xF0) else { return misses += 1 }
+          last = low
+        }
+        let stated = nanosPerOperation(200_000) {
+          if bus.register32(base + 4) != hardware.periodFemtoseconds { misses += 1 }
+        }
+        let written = nanosPerOperation(200_000) {
+          if !bus.setRegister32(base + 0x108 + 0x20 * UInt64(comparators - 1), last) { misses += 1 }
+        }
+        XCTAssertEqual(misses, 0)
+        return [counted, stated, written]
+      }!
+      XCTAssertEqual(timer.comparator(comparators - 1), timer.count & 0xFFFF_FFFF)
+      return result
+    }
+    let small = try measure(comparators: 1, start: 1_000)
+    let large = try measure(comparators: 24, start: 1 << 62)
+    assertFlat("event timer main counter read", small: small[0], large: large[0])
+    assertFlat("event timer capabilities read", small: small[1], large: large[1])
+    assertFlat("event timer comparator written", small: small[2], large: large[2])
+  }
 }

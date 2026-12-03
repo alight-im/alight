@@ -1,0 +1,48 @@
+#!/bin/sh
+# Build the recovery kernel for one machine into the directory given:
+# TarwinPanicRecovery and every kernel module it joins (Embedded Swift, no
+# allocation), the recovery composition of `../LiveRecoveryProbe/Probe.swift`,
+# `Kernel.swift` and the machine's entry, linked as the static
+# position-independent image `recovery-kernel.pie` in the shape
+# `tarwin-image-link` converts into a kernel image.
+#
+#   build.sh <aarch64> <directory>
+set -eu
+
+here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+tarwin=$(CDPATH= cd -- "$here/../../.." && pwd)
+compiler=${EMBEDDED_SWIFTC:-$(command -v swiftc)}
+tools=$(dirname -- "$compiler")
+arch=${1:-}
+out=${2:-}
+
+case $arch in
+  aarch64) target=aarch64-none-none-elf; asmtarget=aarch64-none-elf; asmflags=; page=16384 ;;
+  *) echo "usage: build.sh <aarch64> <directory>" >&2; exit 2 ;;
+esac
+[ -d "$out" ] || { echo "usage: build.sh <aarch64> <directory>" >&2; exit 2; }
+
+# The kernel supplies no stack guard.
+EMBEDDED_SWIFTFLAGS="-Xfrontend -disable-stack-protector"
+. "$here/../embedded-modules.sh"
+dir=$out
+compile_recovery_modules
+
+# shellcheck disable=SC2086
+"$tools/clang" --target="$asmtarget" $asmflags -c "$here/$arch/Entry.S" -o "$out/Entry.o"
+# shellcheck disable=SC2086
+nice -n 10 "$compiler" \
+    -target "$target" -wmo -Osize -no-allocations -parse-as-library \
+    -enable-experimental-feature Embedded \
+    -enable-experimental-feature Extern \
+    -Xfrontend -function-sections $EMBEDDED_SWIFTFLAGS \
+    -I "$out" -module-name RecoveryKernel \
+    -c "$here/../LiveRecoveryProbe/Probe.swift" "$here/Kernel.swift" "$here/$arch/Machine.swift" \
+    -o "$out/RecoveryKernel.o"
+
+# Every symbol is resolved: nothing the kernel needs is left to something
+# that is not there.
+# shellcheck disable=SC2086
+"$tools/ld.lld" -pie -z norelro -z max-page-size=$page --no-dynamic-linker --gc-sections \
+    --defsym PAGE=$page -T "$here/kernel.ld" \
+    "$out/Entry.o" "$out/RecoveryKernel.o" $objects -o "$out/recovery-kernel.pie"

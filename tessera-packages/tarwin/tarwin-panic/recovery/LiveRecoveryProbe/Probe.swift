@@ -19,10 +19,15 @@ import TarwinUpdateDigest
 // key chain is the bench's (a signature is the SHA-256 of what it signs, a
 // boot set's archive is its claims), not the device's root of trust; the
 // secure element is a credential compared in memory with an attempt
-// counter; the boot-set and slot-state stores are a block of RAM. This is
-// not a recovery boot set: no boot loader loaded it and it boots no slot.
+// counter; the boot-set and slot-state stores are a block of RAM.
+//
+// Two compositions share this file. `Bare.swift` starts it bare, with the
+// boot information the harness wrote into the device block: no boot loader
+// loaded that one. `../RecoveryBootSet` is the kernel of a signed recovery
+// boot set `tarboot` starts, with the boot information `tarboot` hands it
+// (decision PN-059).
 
-// Where the harness put things, from the start of RAM. The device block
+// Where the harness put things, from `machineRAMBase`. The device block
 // says how large the slots are and where the memory map is.
 enum Layout {
   static var slotA: UInt { 0x0800_0000 }
@@ -227,12 +232,12 @@ struct ModelElement: EraseDevice {
   }
 }
 
-/// Physical memory, which the probe runs in unmapped: RAM only.
+/// Physical memory as the composition reaches it: the machine's RAM only.
 struct RAMMemory: DiagnosticMemory {
   mutating func read(physical address: UInt64, into bytes: UnsafeMutableRawBufferPointer) -> Bool {
-    let base = UInt64(machineRAMBase)
-    guard address >= base, address - base <= 0x3000_0000,
-      UInt64(bytes.count) <= 0x3000_0000 - (address - base)
+    let base = UInt64(machineMemoryBase)
+    let extent = UInt64(machineMemoryBytes)
+    guard address >= base, address - base <= extent, UInt64(bytes.count) <= extent - (address - base)
     else { return false }
     bytes.copyMemory(
       from: UnsafeRawBufferPointer(
@@ -289,8 +294,11 @@ struct ProbeMachine: RecoveryMachine {
   var carried = NoCarriedTrains()
 }
 
-@_cdecl("recovery_probe_main")
-public func recoveryProbeMain() -> UInt32 {
+/// Compose the recovery program over the device the harness laid out and
+/// serve the host until the link is lost. `info` is the boot information the
+/// diagnostics are found through; `bootSlot` is the slot it was booted from.
+/// Returns only on a failure, with its number.
+func serveRecovery(info: BootInfo, bootSlot: TarwinPanic.BootSlot) -> UInt32 {
   let block = deviceBlock
   guard word(block, 0) == Device.magic else { return 10 }
   let blocks = word(block, Device.blocksPerSlot)
@@ -312,10 +320,6 @@ public func recoveryProbeMain() -> UInt32 {
     let snapshots = TrfsSlotVolumes(a: a, b: b, scratch: ram(Layout.work + UInt(2 * page), page))
   else { return 13 }
 
-  var info = emptyBootInfo()
-  info.mapAddress = word(block, Device.mapAddress)
-  info.mapCount = word(block, Device.mapCount)
-  info.panicRecord = word(block, Device.panicRecord)
   let machine = ProbeMachine(
     images: images, snapshots: snapshots,
     diagnostics: BootDiagnosticSource(
@@ -323,7 +327,7 @@ public func recoveryProbeMain() -> UInt32 {
   let frame = ram(Layout.work + UInt(4 * page + Layout.workWords * 8), Layout.frameBytes)
   guard
     var program = RecoveryProgram(
-      bootSlot: .recovery, image: .release, machine: machine,
+      bootSlot: bootSlot, image: .release, machine: machine,
       link: SerialRecoveryLink(port: port, wait: SerialWaitForever()),
       staging: ram(Layout.staging, Layout.stagingBytes), frame: frame)
   else { return 14 }

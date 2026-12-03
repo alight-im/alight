@@ -47,7 +47,7 @@ nice -n 10 "$compiler" \
     -enable-experimental-feature Extern \
     -Xfrontend -function-sections $EMBEDDED_SWIFTFLAGS \
     -I "$out" -module-name LiveRecoveryProbe \
-    -c "$here/Probe.swift" "$here/$arch/Machine.swift" -o "$out/LiveRecoveryProbe.o"
+    -c "$here/Probe.swift" "$here/Bare.swift" "$here/$arch/Machine.swift" -o "$out/LiveRecoveryProbe.o"
 
 cat >"$out/layout.ld" <<LAYOUT
 ENTRY(_start)

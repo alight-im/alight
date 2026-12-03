@@ -22,6 +22,7 @@ context and every `unsafe` states its invariant. Choices the spec leaves open ar
 | Recovery rules (§30.3) | `Recovery.swift` | What a kernel booted from the recovery boot set may do and in what order: repair, reinstall, erase after credential confirmation, diagnostics export |
 | Recovery operations (§30.3) | `recovery/Sources/TarwinPanicRecovery/` (package `recovery/`) | Those rules joined to what they govern: `repairSlot` verifies a slot's boot set and reads its whole system image before making it bootable, `reinstallSlot` runs `tarwin-update`'s reinstallation under the session, `restoreSlot` fetches a slot's train and writes back what the slot has lost, `recoverSlots` recovers both slots in one operation (repair in place, restore from the slot's train when repair refuses), `eraseDevice` performs the erase, `exportDiagnostics` streams the permitted artifacts, and `RecoveryProgram` performs each of these when a host asks over a `RecoveryLink` |
 | Recovery link over a serial port (§30.3) | `recovery/Sources/TarwinPanicRecovery/SerialLink.swift`, `recovery/LiveRecoveryProbe/` | `SerialRecoveryLink`, a polled `RecoveryLink` over a PL011 or a 16550 (PN-056), and the probe that runs `RecoveryProgram` over it on emulated aarch64 and rv64 machines against `tarwin-recover` (PN-057). |
+| Recovery boot set (§6.5 rule 4, §30.3) | `recovery/RecoveryBootSet/` | The recovery program as the kernel image of a signed recovery boot set: the §6.6 entry for aarch64, the boot information decoded and the recovery slot required, and the run that has `tarboot` verify the set and enter it on an emulated machine (PN-059). |
 | Recovery host (§30.3) | `recovery/Sources/TarwinRecoveryHost/`, `recovery/Sources/tarwin-recover/` | The other end of the `RecoveryLink`, for the machine a device in recovery is cabled to: `RecoveryHost` makes each request and serves the device's train reads and artifact frames, `TrainDirectories` and `ExportDirectory` are trains and exports as files, `tarwin-recover` is the command-line tool |
 
 ## Boundaries
@@ -353,6 +354,25 @@ of train) taking 268 s on aarch64 and 630 s on rv64 on a loaded host: the
 emulated processor is busy throughout and the host tool waits on it, so the
 time is the emulator's and says nothing of a device's line.
 
+`recovery/RecoveryBootSet` (PN-059) is that program as the kernel of a
+recovery boot set (§6.5 rule 4), started the way a device starts it.
+`build.sh` links it as a kernel image; `run.sh` has `tarboot`'s tools sign
+it, pack it as the kernel of `BOOT-RECOVERY` and sign the set, then starts
+`tarboot`'s SoC payload on QEMU's `virt` (aarch64) with a TPM and the chain
+stating the recovery key held. `tarboot` verifies and measures the set and
+enters the kernel under §6.6: `aarch64/Entry.S` maps the image at the
+virtual base `tarboot` drew before any compiled code runs, and `Kernel.swift`
+decodes the boot information block and serves only when it says the
+recovery slot was booted. From there the run is the probe's (status,
+export, repair, restore, erase, reinstall, restart, each change checked
+from saved memory), with two differences that come from the boot loader:
+the measurement log exported is the TCG event log `tarboot` wrote, and no
+panic record is exported, because `tarboot` states none in the block.
+Before that boot the run packs the same kernel image as slot A's kernel and
+boots it with no recovery decision: it must answer no request and write
+nothing to the line. On 2026-12-03 the run passed, the restore of slot B
+taking 208 s on a loaded host.
+
 ## Not established here
 
 `TarwinPanicRecovery` has run on the host and, as Embedded Swift, on
@@ -361,9 +381,14 @@ against real TRFS volumes and `tarwin-update`'s real reinstallation and
 restoration, but with a model train source, a model key chain, model
 boot-set and slot-state stores, a model secure
 element and, on the host, model diagnostic sources. In the probe the slots
-are ranges of the machine's RAM, not a storage device, and the program was
-started bare, not by a boot loader from a recovery boot set: no recovery
-boot set is built. `RecoveryLink` is implemented for a serial port only
+are ranges of the machine's RAM, not a storage device. The recovery boot
+set (`recovery/RecoveryBootSet`, PN-059) has been verified and entered by
+`tarboot` on emulated aarch64 only, from memory the harness loaded it into,
+not from a recovery partition; there is no rv64 or x64 entry for it, and its
+device parts are the probe's models. `tarboot` hands over no panic record
+address (boot information offset 208 is zero and no map entry has the
+panic-record type), so on that path the previous kernel's record is found
+only by the bare probe, whose harness states it. `RecoveryLink` is implemented for a serial port only
 (`SerialRecoveryLink`, PN-056), polled, on QEMU's PL011 and 16550, whose
 lines lose and damage nothing and have no speed: damage, overrun and a
 real baud rate have been met only by the host tests' models. There is no
@@ -442,3 +467,7 @@ and links the recovery program as a kernel would for the three targets, and
 `recovery/LiveRecoveryProbe/run.sh [aarch64|rv64]` runs it on the emulated
 machines against `tarwin-recover` (`RECOVERY_PROBE_SCRATCH` names a build
 directory for the host tools other than the package's own).
+`recovery/RecoveryBootSet/run.sh` builds a recovery boot set and boots it
+through `tarboot` (it needs `qemu-system-aarch64` 8.2 or later, `swtpm`,
+`python3` and an OpenSSL that signs ML-DSA-65; `QEMU` and `OPENSSL` name
+other binaries, `RECOVERY_SET_WORK` a directory to build in and keep).
