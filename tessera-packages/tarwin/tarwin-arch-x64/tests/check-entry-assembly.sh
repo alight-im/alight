@@ -98,7 +98,10 @@ for symbol in \
   tarwin_x64_mmio_store16 \
   tarwin_x64_mmio_store32 \
   tarwin_x64_mmio_store64 \
-  tarwin_x64_mmio_order; do
+  tarwin_x64_mmio_order \
+  tarwin_x64_monitor_wait \
+  tarwin_x64_wake_word_load \
+  tarwin_x64_wake_word_signal; do
   grep -q " $symbol\$" "$defined"
 done
 
@@ -286,4 +289,16 @@ if publisher.count('mov %rax,') != 12:
     raise SystemExit('x64 user-copy fault publisher does not write exactly twelve words')
 PY
 
+# The idle wait (Tarwin sections 12.7 and 26.1): the monitor is armed before
+# the wake word is compared, so a store between the two ends the wait; where
+# interrupts are taken, STI is the instruction directly before MWAIT, so none
+# is recognized between the comparison and the wait, and CLI directly after.
+llvm-objdump -d --no-show-raw-insn "$out/Entry.o" |
+  sed -n '/<tarwin_x64_monitor_wait>:/,/<tarwin_x64_wake_word_load>:/p' |
+  awk '{print $2}' >"$out/wait"
+test "$(grep -c '^monitor' "$out/wait")" -eq 1
+test "$(grep -c '^mwait' "$out/wait")" -eq 2
+test "$(grep -n '^monitor' "$out/wait" | cut -d: -f1)" -lt "$(grep -n '^cmp' "$out/wait" | head -n 1 | cut -d: -f1)"
+grep -A2 '^sti' "$out/wait" | tr '\n' ' ' | grep -q '^sti mwait cli '
+test "$(grep -c '^sti' "$out/wait")" -eq 1
 echo "x64 entry assembly: cross-assembled and link boundary checked"
