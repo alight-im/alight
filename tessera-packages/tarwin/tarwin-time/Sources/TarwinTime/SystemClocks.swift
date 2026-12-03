@@ -8,6 +8,7 @@ public struct SystemTime {
   public let utc: UInt64?
   public let threadCpu, processCpu: UInt64?
 
+  @_semantics("tarwin.context.any")
   public init(
     monotonic: UInt64, boot: UInt64, utc: UInt64?,
     threadCpu: UInt64? = nil, processCpu: UInt64? = nil
@@ -23,6 +24,7 @@ public struct SystemTime {
   /// accounting subject. These fields do not make the sample shareable across
   /// threads or processes; the caller must use it only for the timer queue
   /// whose clock identity supplied the measurements.
+  @_semantics("tarwin.context.any")
   public func withCPUTime(thread: UInt64? = nil, process: UInt64? = nil) -> SystemTime {
     SystemTime(
       monotonic: monotonic, boot: boot, utc: utc,
@@ -38,6 +40,7 @@ public struct SystemClocks {
   var smear: LeapSmear?
   var suspended: Bool
 
+  @_semantics("tarwin.context.any")
   public init?(frequency: UInt64, counter: UInt64, utc: UInt64? = nil) {
     guard frequency != 0 else { return nil }
     self.frequency = frequency
@@ -50,10 +53,12 @@ public struct SystemClocks {
     correction = 0
   }
 
+  @_semantics("tarwin.context.any")
   func budget(at boot: UInt64) -> (ordinary: UInt64, leap: UInt64) {
     smear?.budget(from: utcBoot, to: boot) ?? ((boot - utcBoot) / 2000, 0)
   }
 
+  @_semantics("tarwin.context.any")
   func wallTime(_ boot: UInt64) -> UInt64? {
     guard let base = utcBase, boot >= utcBoot else { return nil }
     let elapsed = boot - utcBoot
@@ -67,6 +72,7 @@ public struct SystemClocks {
     return adjusted <= .max - base ? base + adjusted : nil
   }
 
+  @_semantics("tarwin.context.any")
   public func read(counter: UInt64) -> SystemTime? {
     guard !suspended, counter >= origin else { return nil }
     guard counter - origin <= .max - activeTicks else { return nil }
@@ -81,6 +87,7 @@ public struct SystemClocks {
   /// Called only at boot or after the Clock resource's administrative
   /// authorization check. A step cancels the current slew and leap window;
   /// the service must reconsider that window against the new UTC.
+  @_semantics("tarwin.context.any")
   public mutating func stepUTC(to utc: UInt64, counter: UInt64) -> Bool {
     guard let time = read(counter: counter), time.boot >= utcBoot else { return false }
     utcBase = utc
@@ -92,6 +99,7 @@ public struct SystemClocks {
 
   /// Replace the outstanding correction without a discontinuity. Reads
   /// interpolate at at most 500 ppm and stop slewing at the requested amount.
+  @_semantics("tarwin.context.any")
   public mutating func slewUTC(by ns: Int64, counter: UInt64) -> Bool {
     guard let time = read(counter: counter), let utc = time.utc else { return false }
     utcBase = utc
@@ -101,6 +109,7 @@ public struct SystemClocks {
   }
 
   /// Publish this transition before counters stop or lose synchronization.
+  @_semantics("tarwin.context.any")
   public mutating func suspend(counter: UInt64) -> Bool {
     guard let time = read(counter: counter), time.boot >= utcBoot else { return false }
     activeTicks += counter - origin
@@ -110,6 +119,7 @@ public struct SystemClocks {
 
   /// The power backend supplies elapsed sleep from an independent clock and
   /// the new synchronized counter sample; the old counter need not survive.
+  @_semantics("tarwin.context.any")
   public mutating func resume(counter: UInt64, sleepNS: UInt64) -> Bool {
     let awake = counterDuration(activeTicks, frequency: frequency)
     guard suspended, awake.valid, sleepNS <= .max - slept, slept + sleepNS <= .max - awake.ns

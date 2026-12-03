@@ -9,13 +9,22 @@ let package = Package(
     .library(name: "AndroidAgent", targets: ["AndroidAgent"]),
     .executable(name: "tvmm", targets: ["tvmm"]),
   ],
-  dependencies: [.package(path: "../kcore"), .package(path: "../tarwin-boot")],
+  dependencies: [
+    .package(path: "../kcore"), .package(path: "../tarwin-boot"),
+    .package(path: "../tarwin-syscall"),
+  ],
   targets: [
     .target(name: "AndroidWire"),
     .target(name: "AndroidAgent", dependencies: ["AndroidWire"]),
     .target(
       name: "TVMM",
-      dependencies: ["AndroidWire", .product(name: "TarwinBoot", package: "tarwin-boot")]),
+      dependencies: [
+        "AndroidWire", .product(name: "TarwinBoot", package: "tarwin-boot"),
+        // The train's call numbers and register-word types for the §23.3
+        // calls; no kernel code is linked.
+        .product(name: "TarwinABI", package: "tarwin-syscall"),
+        .product(name: "TarwinSyscall", package: "tarwin-syscall"),
+      ]),
     // Hosted-side support: the `tvmm run` argument contract and the
     // cloud-init seed builder. Kept out of TVMM so the device models stay
     // Foundation-free for the kernel profile.

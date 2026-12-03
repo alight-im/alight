@@ -7,6 +7,7 @@ public struct ThreadCPUTime: ~Copyable {
   fileprivate var completed: UInt64 = 0
   fileprivate var lane: Int?
 
+  @_semantics("tarwin.context.any")
   public init?(id: UInt64, process: UInt64) {
     guard id != 0, process != 0 else { return nil }
     self.id = id
@@ -22,6 +23,7 @@ public struct CPUTimeLane {
   fileprivate var completed: UInt64 = 0, sample: UInt64 = 0
   fileprivate var thread: UInt64 = 0, epoch: UInt64 = 0
   fileprivate var activePrevious = -1, activeNext = -1
+  @_semantics("tarwin.context.any")
   public init() {}
 }
 
@@ -39,6 +41,7 @@ public struct ProcessCPUAccountingSample: Equatable, Sendable {
   public let nanoseconds: UInt64
   public let activeConsumers: UInt64
 
+  @_semantics("tarwin.context.any")
   public init(nanoseconds: UInt64, activeConsumers: UInt64) {
     self.nanoseconds = nanoseconds
     self.activeConsumers = activeConsumers
@@ -51,6 +54,7 @@ public struct ProcessCPUAccountingSample: Equatable, Sendable {
 /// nondecreasing across those transitions.
 /// KOIDs are kernel-owned and not reused. The lane buffer is exclusively
 /// borrowed for the full lifetime of this object.
+@safe
 public struct ProcessCPUTime: ~Copyable {
   private let lanes: UnsafeMutableBufferPointer<CPUTimeLane>
   private let id, frequency: UInt64
@@ -58,85 +62,112 @@ public struct ProcessCPUTime: ~Copyable {
   private var activeHead = -1
   private var activeCount: UInt64 = 0
 
+  // Invariant: Stores the caller's lane buffer and initializes each of its
+  // elements through the buffer's own indices. The caller vouches that the
+  // buffer is exclusively borrowed for this object's lifetime.
+  @_semantics("tarwin.context.any")
   public init?(id: UInt64, frequency: UInt64, lanes: UnsafeMutableBufferPointer<CPUTimeLane>) {
     guard id != 0, frequency != 0, !lanes.isEmpty else { return nil }
     self.id = id
     self.frequency = frequency
-    self.lanes = lanes
-    for i in lanes.indices { lanes[i] = CPUTimeLane() }
+    unsafe self.lanes = unsafe lanes
+    for i in lanes.indices { unsafe lanes[i] = CPUTimeLane() }
   }
 
   /// Commit at an actual execution boundary, not when a thread becomes ready.
+  // Invariant: `lanes` is the lane buffer the initializer took, exclusively
+  // borrowed for this object's lifetime. `cpu` is checked against
+  // `lanes.indices` before any lane is read, and `activeHead` is either -1 or
+  // a lane index this type linked.
+  @_semantics("tarwin.context.any")
   public mutating func begin(_ thread: inout ThreadCPUTime, on cpu: Int, counter: UInt64) -> CPUTimeRun? {
-    guard thread.process == id, thread.lane == nil, lanes.indices.contains(cpu),
-      lanes[cpu].thread == 0, lanes[cpu].epoch != .max, counter >= lanes[cpu].sample,
+    guard thread.process == id, thread.lane == nil, unsafe lanes.indices.contains(cpu),
+      unsafe lanes[cpu].thread == 0, unsafe lanes[cpu].epoch != .max, unsafe counter >= lanes[cpu].sample,
       activeCount < .max
     else { return nil }
-    lanes[cpu].epoch += 1
-    lanes[cpu].sample = counter
-    lanes[cpu].thread = thread.id
-    lanes[cpu].activePrevious = -1
-    lanes[cpu].activeNext = activeHead
-    if activeHead != -1 { lanes[activeHead].activePrevious = cpu }
+    unsafe lanes[cpu].epoch += 1
+    unsafe lanes[cpu].sample = counter
+    unsafe lanes[cpu].thread = thread.id
+    unsafe lanes[cpu].activePrevious = -1
+    unsafe lanes[cpu].activeNext = activeHead
+    if activeHead != -1 { unsafe lanes[activeHead].activePrevious = cpu }
     activeHead = cpu
     activeCount += 1
     thread.lane = cpu
-    return CPUTimeRun(process: id, thread: thread.id, epoch: lanes[cpu].epoch, cpu: cpu)
+    return unsafe CPUTimeRun(process: id, thread: thread.id, epoch: lanes[cpu].epoch, cpu: cpu)
   }
 
+  // Invariant: `lanes` is the lane buffer the initializer took, exclusively
+  // borrowed for this object's lifetime. Only `end` calls this, after
+  // checking `cpu` against `lanes.indices`; the previous and next links are
+  // -1 or lane indices that `begin` linked.
+  @_semantics("tarwin.context.any")
   private mutating func deactivateLane(_ cpu: Int) {
-    let previous = lanes[cpu].activePrevious
-    let next = lanes[cpu].activeNext
+    let previous = unsafe lanes[cpu].activePrevious
+    let next = unsafe lanes[cpu].activeNext
     if previous == -1 {
       activeHead = next
     } else {
-      lanes[previous].activeNext = next
+      unsafe lanes[previous].activeNext = next
     }
-    if next != -1 { lanes[next].activePrevious = previous }
-    lanes[cpu].activePrevious = -1
-    lanes[cpu].activeNext = -1
+    if next != -1 { unsafe lanes[next].activePrevious = previous }
+    unsafe lanes[cpu].activePrevious = -1
+    unsafe lanes[cpu].activeNext = -1
     activeCount -= 1
   }
 
+  // Invariant: `lanes` is the lane buffer the initializer took, exclusively
+  // borrowed for this object's lifetime. `cpu` is checked against
+  // `lanes.indices` before any lane is read.
+  @_semantics("tarwin.context.any")
   public mutating func end(_ run: CPUTimeRun, thread: inout ThreadCPUTime, counter: UInt64) -> Bool {
     let cpu = run.cpu
     guard run.process == id, thread.process == id, thread.id == run.thread,
-      thread.lane == cpu, lanes.indices.contains(cpu), lanes[cpu].thread == thread.id,
-      run.epoch == lanes[cpu].epoch, counter >= lanes[cpu].sample, activeCount != 0
+      thread.lane == cpu, unsafe lanes.indices.contains(cpu), unsafe lanes[cpu].thread == thread.id,
+      unsafe run.epoch == lanes[cpu].epoch, unsafe counter >= lanes[cpu].sample, activeCount != 0
     else { return false }
-    let delta = counter - lanes[cpu].sample
-    guard delta <= .max - thread.completed, delta <= .max - lanes[cpu].completed,
+    let delta = unsafe counter - lanes[cpu].sample
+    guard delta <= .max - thread.completed, unsafe delta <= .max - lanes[cpu].completed,
       delta <= .max - completedTicks
     else { return false }
-    lanes[cpu].completed += delta
+    unsafe lanes[cpu].completed += delta
     completedTicks += delta
-    lanes[cpu].sample = counter
-    lanes[cpu].thread = 0
+    unsafe lanes[cpu].sample = counter
+    unsafe lanes[cpu].thread = 0
     deactivateLane(cpu)
     thread.completed += delta
     thread.lane = nil
     return true
   }
 
+  // Invariant: `lanes` is the lane buffer the initializer took, exclusively
+  // borrowed for this object's lifetime. Only `threadNanoseconds` calls this,
+  // after checking `cpu` against `lanes.indices`.
+  @_semantics("tarwin.context.any")
   private func delta(on cpu: Int, sample: (Int) -> UInt64?) -> UInt64? {
-    if lanes[cpu].thread == 0 { return 0 }
-    guard let now = sample(cpu), now >= lanes[cpu].sample else { return nil }
-    return now - lanes[cpu].sample
+    if unsafe lanes[cpu].thread == 0 { return 0 }
+    guard let now = sample(cpu), unsafe now >= lanes[cpu].sample else { return nil }
+    return unsafe now - lanes[cpu].sample
   }
 
   /// Samples are from the indicated CPU under the same snapshot; never
   /// subtract one CPU's counter from another. Convert only after summing ticks.
+  // Invariant: `lanes` is the lane buffer the initializer took, exclusively
+  // borrowed for this object's lifetime. `cpu` is checked against
+  // `lanes.indices` before the lane is read.
+  @_semantics("tarwin.context.any")
   public func threadNanoseconds(_ thread: borrowing ThreadCPUTime, sample: (Int) -> UInt64?) -> UInt64? {
     guard thread.process == id else { return nil }
     var total = thread.completed
     if let cpu = thread.lane {
-      guard lanes.indices.contains(cpu), lanes[cpu].thread == thread.id,
+      guard unsafe lanes.indices.contains(cpu), unsafe lanes[cpu].thread == thread.id,
         let live = delta(on: cpu, sample: sample), live <= .max - total else { return nil }
       total += live
     }
     return ns(total)
   }
 
+  @_semantics("tarwin.context.any")
   public func processNanoseconds(sample: (Int) -> UInt64?) -> UInt64? {
     processAccounting(sample: sample)?.nanoseconds
   }
@@ -149,19 +180,24 @@ public struct ProcessCPUTime: ~Copyable {
   /// CPUs in the machine. Every per-lane live sample must be nondecreasing;
   /// any backwards sample, broken link or unrepresentable sum invalidates the
   /// whole result rather than producing a partially ordered clock.
+  // Invariant: `lanes` is the lane buffer the initializer took, exclusively
+  // borrowed for this object's lifetime. Each visited index is checked
+  // against `lanes.indices` before its lane is read, and the walk is bounded
+  // by `activeCount`.
+  @_semantics("tarwin.context.any")
   public func processAccounting(sample: (Int) -> UInt64?) -> ProcessCPUAccountingSample? {
     var total = completedTicks
     var active: UInt64 = 0
     var cpu = activeHead
     while cpu != -1, active < activeCount {
-      guard lanes.indices.contains(cpu), lanes[cpu].thread != 0,
-        let now = sample(cpu), now >= lanes[cpu].sample
+      guard unsafe lanes.indices.contains(cpu), unsafe lanes[cpu].thread != 0,
+        let now = sample(cpu), unsafe now >= lanes[cpu].sample
       else { return nil }
-      let live = now - lanes[cpu].sample
+      let live = unsafe now - lanes[cpu].sample
       guard live <= .max - total else { return nil }
       total += live
       active += 1
-      cpu = lanes[cpu].activeNext
+      cpu = unsafe lanes[cpu].activeNext
     }
     guard active == activeCount, cpu == -1 else { return nil }
     guard let nanoseconds = ns(total) else { return nil }
@@ -169,6 +205,7 @@ public struct ProcessCPUTime: ~Copyable {
       nanoseconds: nanoseconds, activeConsumers: active)
   }
 
+  @_semantics("tarwin.context.any")
   private func ns(_ ticks: UInt64) -> UInt64? {
     let value = counterDuration(ticks, frequency: frequency)
     return value.valid ? value.ns : nil

@@ -124,4 +124,51 @@ public final class NetRxDriver {
       bytes, queue: queue, offloads: frame.offloads, segmentSize: frame.segmentSize)
       ? .delivered(bytes: frame.bytes) : .dropped
   }
+
+  /// As `complete(queue:record:worker:sync:ring:)` for an Ethernet
+  /// interface: the completed frame goes through the interface's link,
+  /// which answers address resolution itself and gives the worker the IP
+  /// packet with the tag and padding removed. `emit` transmits the link's
+  /// own frames.
+  @discardableResult
+  public func complete(
+    queue: Int, record: borrowing RingRecord, worker: NetWorker, link: EthernetLink,
+    at now: UInt64, emit: (LinkFrame) -> Bool,
+    sync: (UInt64) -> Bool, ring: inout RingEndpoint
+  ) -> Completion {
+    guard queue >= 0, queue < queueCount else { return .rejected }
+    let id: UInt64
+    if let pending = receivedIds[queue], NetFrameDone(record: record)?.id == pending {
+      id = pending
+    } else {
+      guard let found = bridge.receive(record), found.queue == queue else { return .rejected }
+      id = found.id
+    }
+    var frame: (bytes: Int, offloads: UInt32, segmentSize: UInt32, pin: UInt64, tag: UInt16)?
+    let delivered = bridge.deliver(
+      queue: queue, id: id, sync: sync,
+      consumeTagged: { pin, _, bytes, offloads, segmentSize, tag in
+        frame = (Int(bytes), offloads, segmentSize, pin, tag)
+      })
+    guard delivered, let frame else {
+      if NetFrameDone(record: record)?.id == id { receivedIds[queue] = id }
+      return .syncFailed
+    }
+    receivedIds[queue] = nil
+    defer { _ = fill(queue: queue, ring: &ring) }
+    let start = Int(frame.pin - 1) * frameBytes
+    let bytes = Array(pool[start..<start + frame.bytes])
+    switch link.input(bytes, offloads: frame.offloads, vlanTag: frame.tag, at: now, emit: emit) {
+    case .packet(let packet):
+      // The tag is the link's business; the worker sees the other reports.
+      return worker.deliver(
+        packet, queue: queue, offloads: frame.offloads & ~netFrameOffloadVlan,
+        segmentSize: frame.segmentSize)
+        ? .delivered(bytes: frame.bytes) : .dropped
+    case .consumed:
+      return .delivered(bytes: frame.bytes)
+    case .dropped:
+      return .dropped
+    }
+  }
 }

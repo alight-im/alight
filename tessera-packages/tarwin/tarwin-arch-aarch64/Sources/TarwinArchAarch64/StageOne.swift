@@ -70,25 +70,31 @@ public func armStageOneLeafIsTaggedMemory(_ leaf: UInt64) -> Bool {
 /// Tarwin §13.2's 32 MiB level-two block granularity for the 16 KiB granule.
 /// A level-two block covers 2^11 final-level pages of 2^14 bytes.
 public let armBlock32MiBSize: UInt64 = 32 * 1024 * 1024
-public let armBlock64GiBSize: UInt64 = 64 * 1024 * 1024 * 1024
+/// Span of one level-two table: 2,048 blocks of 32 MiB. The direct map
+/// spends one 16 KiB table page per 64 GiB of physical memory.
+public let armLevel2TableSpan: UInt64 = 64 * 1024 * 1024 * 1024
 public let armContiguous2MiBSize: UInt64 = 2 * 1024 * 1024
 public let armContiguous2MiBPageCount = 128
 
-/// Privileged read-write, non-executable level-one block for Tarwin §13.14's
-/// direct map. For the mandatory 16 KiB granule a level-one block covers
-/// 64 GiB. Bit zero alone is the block descriptor type; AttrIndx zero selects
-/// normal write-back memory in `armCacheMair`, while inner shareability and
-/// AF use the same leaf encodings as small kernel pages. PXN and UXN are both
-/// set under direct permissions, and select the privileged-RW PIIndex under
-/// the guarded permission-indirection layout. No writable-executable,
+/// Privileged read-write, non-executable level-two block for Tarwin §13.14's
+/// direct map: 32 MiB with the mandatory 16 KiB granule. The architecture
+/// has a level-one (64 GiB) block for this granule only in the FEAT_LPA2
+/// descriptor format (TCR_ELx.DS set); in the 48-bit format this package
+/// programs, a block encoding at level one is reserved and faults, so the
+/// direct map is built from level-two blocks (decision AA-043). Bit zero
+/// alone is the block descriptor type; AttrIndx zero selects normal
+/// write-back memory in `armCacheMair`, while inner shareability and AF use
+/// the same leaf encodings as small kernel pages. PXN and UXN are both set
+/// under direct permissions, and select the privileged-RW PIIndex under the
+/// guarded permission-indirection layout. No writable-executable,
 /// user-accessible or device-memory form exists. Physical frame zero is a
 /// legitimate frame here: unlike a null optional address, a valid descriptor
 /// remains nonzero because its type and attribute bits are set.
 @_semantics("tarwin.context.any")
-public func armKernelDirectMapBlock64GiB(_ pa: UInt64) -> UInt64 {
-  if pa & (armBlock64GiBSize - 1) != 0 || pa >= UInt64(1) << 48
-    || pa > (UInt64(1) << 48) - armBlock64GiBSize
-  { return 0 }
+public func armKernelDirectMapBlock32MiB(_ pa: UInt64) -> UInt64 {
+  if pa & (armBlock32MiBSize - 1) != 0 || pa > (UInt64(1) << 48) - armBlock32MiBSize {
+    return 0
+  }
   return pa | 1 | 0x700 | (UInt64(1) << 53) | (UInt64(1) << 54)
 }
 
@@ -98,8 +104,8 @@ public func armKernelDirectMapBlock64GiB(_ pa: UInt64) -> UInt64 {
 /// composition may publish it only after machine-wide MTE proof and tagged
 /// MAIR/TCR programming.
 @_semantics("tarwin.context.any")
-public func armKernelTaggedDirectMapBlock64GiB(_ pa: UInt64) -> UInt64 {
-  let block = armKernelDirectMapBlock64GiB(pa)
+public func armKernelTaggedDirectMapBlock32MiB(_ pa: UInt64) -> UInt64 {
+  let block = armKernelDirectMapBlock32MiB(pa)
   guard block != 0 else { return 0 }
   return (block & ~(UInt64(7) << 2)) | (armTaggedMemoryAttrIndex << 2)
 }

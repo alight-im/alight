@@ -44,6 +44,7 @@ for target in aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-ea
     "$here/Sources/TarwinGPU/Program.swift" \
     "$here/Sources/TarwinGPU/Recovery.swift" \
     "$here/Sources/TarwinGPU/Observability.swift" \
+    "$here/Sources/TarwinGPU/SharedVirtual.swift" \
     -o "$out/$target-critical.o"
 done
 printf '%s\n' 'embedded objects: aarch64 x86_64 rv64'

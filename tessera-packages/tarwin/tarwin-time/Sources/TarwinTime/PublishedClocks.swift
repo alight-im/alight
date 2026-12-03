@@ -14,12 +14,17 @@ public struct PublishedClocks: ~Copyable {
   private let powerResource: UInt64
   public private(set) var snapshot: SystemClocks?
 
+  // Invariant: Passes the page to `TimePageWriter`, which validates its size
+  // and alignment. The caller of this `@unsafe` initializer vouches that the
+  // page is fresh, pinned and exclusively the writer's until the last reader
+  // unmaps it.
+  @_semantics("tarwin.context.any")
   @unsafe public init?(
     freshPage: UnsafeMutableRawBufferPointer, clock: SystemClocks, clockResource: UInt64,
     powerResource: UInt64
   ) {
     guard clockResource != 0, powerResource != 0, clockResource != powerResource,
-      let writer = TimePageWriter(freshPage: freshPage),
+      let writer = unsafe TimePageWriter(freshPage: freshPage),
       writer.publish(clock)
     else { return nil }
     self.writer = consume writer
@@ -30,6 +35,7 @@ public struct PublishedClocks: ~Copyable {
 
   /// Bad inputs leave both views unchanged. Sequence exhaustion instead
   /// closes both until the page can be replaced after all readers retire.
+  @_semantics("tarwin.context.any")
   public mutating func update(
     _ change: ClockUpdate, counter: UInt64, authorizedBy resource: UInt64? = nil
   ) -> Bool {
@@ -40,6 +46,7 @@ public struct PublishedClocks: ~Copyable {
   /// the caller's dependent replanning. Keeping the callback inside this type
   /// makes the ordering normative: timers and power policy can never observe
   /// the kernel's new clock state before user readers can observe it.
+  @_semantics("tarwin.context.any")
   public mutating func update(
     _ change: ClockUpdate, counter: UInt64, authorizedBy resource: UInt64? = nil,
     afterPublish: (SystemClocks, UInt64) -> Void

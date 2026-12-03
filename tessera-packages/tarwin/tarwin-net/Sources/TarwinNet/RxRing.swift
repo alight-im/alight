@@ -3,7 +3,7 @@ import TarwinNetWire
 
 public struct RxSlot {
   fileprivate var id: UInt64 = 0, pin: UInt64 = 0, iova: UInt64 = 0, bytes: UInt32 = 0,
-    received: UInt32 = 0, offloads: UInt32 = 0, segmentSize: UInt32 = 0
+    received: UInt32 = 0, offloads: UInt32 = 0, segmentSize: UInt32 = 0, vlanTag: UInt16 = 0
   public init() {}
 }
 /// One queue per hardware RX ring. A caller transfers a distinct writable
@@ -44,6 +44,7 @@ public struct InterfaceRxQueue: ~Copyable {
     slots[i].received = d.bytes
     slots[i].offloads = d.offloads
     slots[i].segmentSize = d.segmentSize
+    slots[i].vlanTag = d.vlanTag
     return d.id
   }
   /// sync removes device write access and performs cache maintenance. On
@@ -57,12 +58,22 @@ public struct InterfaceRxQueue: ~Copyable {
     id: UInt64, sync: (UInt64) -> Bool,
     consume: (UInt64, UInt64, UInt32, UInt32, UInt32) -> Void
   ) -> Bool {
+    deliver(id: id, sync: sync) { pin, iova, received, offloads, segmentSize, _ in
+      consume(pin, iova, received, offloads, segmentSize)
+    }
+  }
+  /// As `deliver(id:sync:consume:)`, with the 802.1Q tag the driver
+  /// reported removing as the last argument (zero without the VLAN bit).
+  public mutating func deliver(
+    id: UInt64, sync: (UInt64) -> Bool,
+    consumeTagged consume: (UInt64, UInt64, UInt32, UInt32, UInt32, UInt16) -> Void
+  ) -> Bool {
     guard phase == .running, id != 0, let i = slots.indices.first(where: { slots[$0].id == id }),
       slots[i].received > 0, sync(slots[i].pin)
     else { return false }
     let slot = slots[i]
     slots[i] = RxSlot()
-    consume(slot.pin, slot.iova, slot.received, slot.offloads, slot.segmentSize)
+    consume(slot.pin, slot.iova, slot.received, slot.offloads, slot.segmentSize, slot.vlanTag)
     return true
   }
   public mutating func stop() { if phase == .running { phase = .stopped } }

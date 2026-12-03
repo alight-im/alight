@@ -5,6 +5,7 @@ import XCTest
 func accounting(
   entitlements: UInt64 = 0,
   executableEntitlements: UInt64 = 0,
+  footprint: UInt64 = 16384,
   _ body: (
     inout ProcessExecution, inout HandleTable, inout JobTree, JobKey, ProcessKey,
     UnsafePointer<ObjectHeader>
@@ -13,7 +14,7 @@ func accounting(
   let ids = KoidSource()
   let policy = JobLimits(
     processes: 4, threadsPerProcess: 2, handlesPerProcess: 8,
-    footprint: 16384, cpuShare: 50, maxQos: 3, jetsamBand: 3, ioRank: 2,
+    footprint: footprint, cpuShare: 50, maxQos: 3, jetsamBand: 3, ioRank: 2,
     entitlements: entitlements, denials: 0, killOnClose: false)
   let root = ObjectHeader(source: ids, ownerJob: 0, kind: TarwinKind.job, maximumRights: 0)!
   let jobs = UnsafeMutableBufferPointer<JobNode>.allocate(capacity: 2)

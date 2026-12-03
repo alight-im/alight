@@ -10,15 +10,18 @@ struct LeapSmear {
   // Partition a single 500-ppm budget into nanosecond credits. Five out
   // of every 216 credits go to the smear during its 24-hour window. The
   // common phase prevents a slew and a smear spending the same credit.
+  @_semantics("tarwin.context.any")
   private func credits(_ boot: UInt64) -> UInt64 {
     boot / 2000 + (boot % 2000 >= start % 2000 ? 1 : 0)
   }
 
+  @_semantics("tarwin.context.any")
   private func smeared(_ boot: UInt64) -> UInt64 {
     guard boot > start else { return 0 }
     return (min(boot - start, Self.duration) / 2000) * 5 / 216
   }
 
+  @_semantics("tarwin.context.any")
   func budget(from anchor: UInt64, to boot: UInt64) -> (ordinary: UInt64, leap: UInt64) {
     let leap = smeared(boot) - smeared(anchor)
     var ordinary = credits(boot) - credits(anchor) - leap
@@ -36,6 +39,7 @@ extension SystemClocks {
   /// Privileged time-service operation. An accepted future window is not
   /// replaced while pending or in progress. Preserve the outstanding slew
   /// and current UTC when changing the interpolation parameters.
+  @_semantics("tarwin.context.any")
   public mutating func scheduleLeap(_ leap: LeapSecond, startingAtBoot start: UInt64,
     counter: UInt64) -> Bool
   {

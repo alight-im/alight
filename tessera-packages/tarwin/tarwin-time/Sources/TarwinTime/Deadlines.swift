@@ -1,5 +1,6 @@
 /// Earliest integral tick whose nanosecond timestamp reaches the target.
 /// Split both factors so no full-width division runtime is needed.
+@_semantics("tarwin.context.any")
 public func deadlineTicks(_ ns: UInt64, frequency: UInt64) -> UInt64? {
   let scale: UInt64 = 1_000_000_000
   guard frequency != 0 else { return nil }
@@ -18,6 +19,7 @@ public func deadlineTicks(_ ns: UInt64, frequency: UInt64) -> UInt64? {
 extension SystemClocks {
   /// Absolute counter comparator for a monotonic deadline in this running
   /// epoch. Recompute after resume. A past deadline is due immediately.
+  @_semantics("tarwin.context.any")
   public func compareValue(forMonotonic deadline: UInt64, counter: UInt64) -> UInt64? {
     guard let now = read(counter: counter) else { return nil }
     if now.monotonic >= deadline { return counter }

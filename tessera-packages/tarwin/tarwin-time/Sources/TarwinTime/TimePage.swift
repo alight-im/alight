@@ -9,6 +9,7 @@ private let version: UInt64 = 0x3150_4d54_0000_0000
 private let wordCount = Word.smearStart.rawValue + 1
 
 @available(macOS 15, *)
+@_semantics("tarwin.context.any")
 private func suitablePage(_ bytes: UnsafeRawBufferPointer) -> Bool {
   guard let p = bytes.baseAddress, bytes.count == 4096 || bytes.count == 16384 else { return false }
   return UInt(bitPattern: p) % UInt(bytes.count) == 0 && MemoryLayout<Atomic<UInt64>>.stride == 8
@@ -18,23 +19,34 @@ private func suitablePage(_ bytes: UnsafeRawBufferPointer) -> Bool {
 /// memory, mapped RW/NX only to the kernel and RO/NX to every process.
 /// Serialize publication; retire the writer only after the last unmap.
 @available(macOS 15, *)
+@safe
 public struct TimePageWriter: ~Copyable {
   private let words: UnsafeMutablePointer<Atomic<UInt64>>
 
+  // Invariant: `suitablePage` checked a non-nil, page-aligned base and a
+  // whole 4 KiB or 16 KiB page, far above `wordCount` atomic words. The
+  // caller vouches that the page is fresh and exclusively the writer's, so
+  // zeroing it and binding it to atomic words is sound.
+  @_semantics("tarwin.context.any")
   public init?(freshPage: UnsafeMutableRawBufferPointer) {
-    guard suitablePage(.init(freshPage)), let p = freshPage.baseAddress else { return nil }
-    freshPage.initializeMemory(as: UInt8.self, repeating: 0)
-    words = p.bindMemory(to: Atomic<UInt64>.self, capacity: wordCount)
-    for i in 0..<wordCount { (words + i).initialize(to: Atomic(0)) }
+    guard unsafe suitablePage(.init(freshPage)), let p = freshPage.baseAddress else { return nil }
+    unsafe freshPage.initializeMemory(as: UInt8.self, repeating: 0)
+    unsafe words = unsafe p.bindMemory(to: Atomic<UInt64>.self, capacity: wordCount)
+    for i in 0..<wordCount { unsafe (words + i).initialize(to: Atomic(0)) }
   }
 
+  // Invariant: `words` points at the `wordCount` atomic words the initializer
+  // bound and initialized in a pinned page; every `Word` raw value is below
+  // `wordCount`, and the nested `set` indexes only by `Word`.
+  @_semantics("tarwin.context.any")
   public func publish(_ clock: SystemClocks) -> Bool {
-    let seq = words.pointee.load(ordering: .sequentiallyConsistent)
+    let seq = unsafe words.pointee.load(ordering: .sequentiallyConsistent)
     guard seq & 1 == 0 else { return false }
-    words.pointee.store(seq + 1, ordering: .sequentiallyConsistent)
+    unsafe words.pointee.store(seq + 1, ordering: .sequentiallyConsistent)
     guard seq < .max - 1 else { return false } // leave exhausted sequence odd
+    @_semantics("tarwin.context.any")
     func set(_ w: Word, _ x: UInt64) {
-      words[w.rawValue].store(x, ordering: .sequentiallyConsistent)
+      unsafe words[w.rawValue].store(x, ordering: .sequentiallyConsistent)
     }
     let leap: UInt64 = clock.smear.map { $0.leap == .insertion ? 4 : 8 } ?? 0
     set(.header, version | (clock.suspended ? 2 : 0) | (clock.utcBase == nil ? 0 : 1) | leap)
@@ -46,11 +58,14 @@ public struct TimePageWriter: ~Copyable {
     set(.utcBase, clock.utcBase ?? 0)
     set(.correction, UInt64(bitPattern: clock.correction))
     set(.smearStart, clock.smear?.start ?? 0)
-    words.pointee.store(seq + 2, ordering: .sequentiallyConsistent)
+    unsafe words.pointee.store(seq + 2, ordering: .sequentiallyConsistent)
     return true
   }
 
-  deinit { words.deinitialize(count: wordCount) }
+  // Invariant: `words` points at the `wordCount` atomic words the initializer
+  // initialized; the owner retires the writer only after the last unmap.
+  @_semantics("tarwin.context.any")
+  deinit { unsafe words.deinitialize(count: wordCount) }
 }
 
 /// Read-only view. The ordered architectural counter read must be in the
@@ -58,32 +73,45 @@ public struct TimePageWriter: ~Copyable {
 /// On persistent interference or during suspend, return nil rather than
 /// guessing or spinning indefinitely in user space.
 @available(macOS 15, *)
+@safe
 public struct TimePageReader {
   /// First page of the A.2 shared region at the top of a user address
   /// space. The baseline layout uses 47 bits; x64 LA57 and rv64 Sv57 use
   /// 56 when those wider modes are active. Other widths are not a Tarwin user
   /// address-space layout and fail closed.
+  @_semantics("tarwin.context.any")
   public static func address(userRangeBits: UInt64) -> UInt64? {
     guard userRangeBits == 47 || userRangeBits == 56 else { return nil }
     return (UInt64(1) << userRangeBits) - (UInt64(1) << 36)
   }
 
   /// First page of the A.2 shared region in a 47-bit user address space.
+  @_semantics("tarwin.context.any")
   public static var address47: UInt64 { 0x0000_7ff0_0000_0000 }
 
   /// First page of the A.2 shared region in a 56-bit user address space.
+  @_semantics("tarwin.context.any")
   public static var address56: UInt64 { 0x00ff_fff0_0000_0000 }
 
   private let words: UnsafePointer<Atomic<UInt64>>
 
+  // Invariant: `suitablePage` checked a non-nil, page-aligned base and a
+  // whole page, far above `wordCount` words. The caller vouches that the page
+  // is a mapped time page, whose words the writer initialized as atomics.
+  @_semantics("tarwin.context.any")
   public init?(page: UnsafeRawBufferPointer) {
-    guard suitablePage(page), let p = page.baseAddress else { return nil }
-    words = p.assumingMemoryBound(to: Atomic<UInt64>.self)
+    guard unsafe suitablePage(page), let p = page.baseAddress else { return nil }
+    unsafe words = unsafe p.assumingMemoryBound(to: Atomic<UInt64>.self)
   }
 
+  @_semantics("tarwin.context.any")
   public func read(counter: () -> UInt64) -> SystemTime? {
+    // Invariant: `words` points at the mapped time page validated by the
+    // initializer; every `Word` raw value is below `wordCount`. Enclosing
+    // `read` and its nested `get` index only by `Word`.
+    @_semantics("tarwin.context.any")
     func get(_ w: Word) -> UInt64 {
-      words[w.rawValue].load(ordering: .sequentiallyConsistent)
+      unsafe words[w.rawValue].load(ordering: .sequentiallyConsistent)
     }
     for _ in 0..<8 {
       let before = get(.sequence)

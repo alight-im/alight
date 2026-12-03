@@ -74,6 +74,21 @@ import KCore
   @_semantics("tarwin.context.any")
   @_extern(c, "tarwin_aarch64_write_ttbr1") private func writeTTBR1(_ value: UInt64)
   @_semantics("tarwin.context.any")
+  @_extern(c, "tarwin_aarch64_enable_translation") private func enableTranslation(
+    _ transitionRoot: UInt64, _ kernelRoot: UInt64, _ tcr: UInt64, _ mair: UInt64,
+    _ sctlr: UInt64, _ continuation: UInt64, _ stackTop: UInt64, _ argument: UInt64
+  ) -> UInt32
+  @_semantics("tarwin.context.any")
+  @_extern(c, "tarwin_aarch64_enable_translation_start_address")
+  private func enableTranslationStart() -> UInt64
+  @_semantics("tarwin.context.any")
+  @_extern(c, "tarwin_aarch64_enable_translation_end_address")
+  private func enableTranslationEnd() -> UInt64
+  @_semantics("tarwin.context.any")
+  @_extern(c, "tarwin_aarch64_retire_transition_root") private func retireTransitionRoot(
+    _ lowerRoot: UInt64, _ kernelRoot: UInt64
+  ) -> UInt32
+  @_semantics("tarwin.context.any")
   @_extern(c, "tarwin_aarch64_read_tcr2") private func readTCR2() -> UInt64
   @_semantics("tarwin.context.any")
   @_extern(c, "tarwin_aarch64_write_tcr2") private func writeTCR2(_ value: UInt64)
@@ -256,6 +271,56 @@ import KCore
   public func armReadKernelTranslationRootRegister() -> UInt64 { readTTBR1() }
   @_semantics("tarwin.context.any")
   public func armWriteKernelTranslationRootRegister(_ value: UInt64) { writeTTBR1(value) }
+
+  /// Map the enable trampoline into `transition` at the physical addresses
+  /// it is loaded at. Call with the MMU off, where the trampoline's own
+  /// addresses are physical.
+  @_semantics("tarwin.context.any")
+  public func armMapEnableTrampoline(into transition: inout ArmTransitionTranslation) -> Bool {
+    var page = enableTranslationStart() & ~UInt64(16383)
+    let end = enableTranslationEnd()
+    while page < end {
+      guard transition.insertIdentityCode(physical: page) else { return false }
+      page += 16384
+    }
+    return true
+  }
+
+  /// Turn stage-one translation on and continue at `continuation` (an
+  /// upper-half function address) on `stackTop` (an upper-half, 16-byte
+  /// aligned stack pointer) with `argument` as its only parameter. Tarwin
+  /// §6.6 hands the kernel the CPU at EL2 with the MMU off; this is the one
+  /// place that changes it (decision AA-044).
+  ///
+  /// Before the call: interrupts are masked, HCR_EL2 holds
+  /// `armEL2VHEHypervisorControl`, TCR2 and the permission-indirection
+  /// registers hold `configuration`'s values when it has them, `transition`
+  /// received `armMapEnableTrampoline`, and `kernel` maps the continuation,
+  /// its stack and everything it touches. `systemControl` is the complete
+  /// SCTLR_EL2 value and must set M.
+  ///
+  /// It returns only on refusal, with the MMU still off and no register
+  /// changed. On success the caller's physical-address stack is abandoned.
+  @_semantics("tarwin.context.any")
+  public func armEnableTranslation(
+    transition: borrowing ArmFinishedTransitionRoot, kernel: borrowing ArmFinishedKernelRoot,
+    configuration: ArmEL2TranslationConfiguration, systemControl: UInt64,
+    continuation: UInt64, stackTop: UInt64, argument: UInt64
+  ) -> Bool {
+    enableTranslation(
+      transition.physical, kernel.physical, configuration.translationControl,
+      configuration.memoryAttributes, systemControl, continuation, stackTop, argument) == 1
+  }
+
+  /// Replace the transition root with `lowerRoot` (the physical address of a
+  /// lower-half root, for instance an empty one) and invalidate every
+  /// translation on every CPU, so nothing of the identity map stays usable.
+  /// It refuses unless the caller already runs, with its stack and vectors,
+  /// in the upper half and `kernelRoot` is the live upper-half root.
+  @_semantics("tarwin.context.any")
+  public func armRetireTransitionRoot(lowerRoot: UInt64, kernelRoot: UInt64) -> Bool {
+    retireTransitionRoot(lowerRoot, kernelRoot) == 1
+  }
 
   /// TCR2 and permission-indirection registers exist only with the matching
   /// machine-wide feature evidence decoded into ArmOptionalProcessorFeatures.

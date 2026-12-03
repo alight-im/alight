@@ -583,7 +583,7 @@ The kernel is fully preemptible. Preemption is disabled only while a spinlock is
 
 | Architecture | Sizes used |
 | --- | --- |
-| aarch64 (16 KiB granule) | 2 MiB through the contiguous hint (128 pages), 32 MiB blocks, 64 GiB blocks for the direct map |
+| aarch64 (16 KiB granule) | 2 MiB through the contiguous hint (128 pages), 32 MiB blocks; the direct map uses 32 MiB blocks, and 64 GiB blocks where FEAT_LPA2 is in use (the architecture has no 64 GiB block for this granule without it) |
 | x64 | 2 MiB, 1 GiB |
 | rv64 | 64 KiB through Svnapot, 2 MiB, 1 GiB |
 
