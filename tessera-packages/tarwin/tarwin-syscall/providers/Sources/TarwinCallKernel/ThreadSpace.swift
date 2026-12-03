@@ -202,11 +202,30 @@ extension KernelTaskContext: ThreadCreationContext {
   // was promised; the thread space is the one bound to `tasks`. The minted
   // header and record are this call's until the handle is installed.
   public mutating func createThread(_ launch: ThreadLaunch) -> ThreadCreateOutcome {
+    guard let threads = unsafe tasks.pointee.threads,
+      let slot = unsafe threads.pointee.mint(for: process)
+    else { return .outOfMemory }
+    return admit(slot, launch: launch, qos: nil, handle: true, start: false)
+  }
+
+  /// Give the minted thread in `slot` its stacks and machine context, admit
+  /// it to the calling process and, as asked, name it by a handle and make
+  /// it runnable: one step under the process's lock, so no other thread sees
+  /// a thread that is admitted and not yet what the call promised. `qos` nil
+  /// is the creator's class lowered to the job's ceiling; a given class has
+  /// been checked against the ceiling by the caller. The creator's reference
+  /// ends here whatever the outcome; a thread that was not created is known
+  /// to nothing afterwards. Without a handle the outcome carries name 0.
+  // Invariant: `tasks` and `process` are the pinned storage the initializer
+  // was promised; the thread space is the one bound to `tasks`. The minted
+  // header and record are this call's until the thread is admitted.
+  mutating func admit(
+    _ slot: Int, launch: ThreadLaunch, qos asked: UInt8?, handle: Bool, start: Bool
+  ) -> ThreadCreateOutcome {
     let machine = self.machine
     let process = unsafe self.process
     let space = unsafe tasks.pointee.space
-    guard let threads = unsafe tasks.pointee.threads, let slot = unsafe threads.pointee.mint(for: process)
-    else { return .outOfMemory }
+    guard let threads = unsafe tasks.pointee.threads else { return .outOfMemory }
     let header = unsafe threads.pointee.header(slot)
     let record = unsafe threads.pointee.record(slot)
     unsafe record.pointee.armLaunch(launch)
@@ -221,8 +240,11 @@ extension KernelTaskContext: ThreadCreationContext {
       TarwinRights.wait | TarwinRights.inspect | TarwinRights.manage | TarwinRights.setProperty
       | TarwinRights.duplicate
     let outcome: ThreadCreateOutcome = withCallerLocked { execution, tree in
-      var qos = execution.threadQos(creator) ?? 2
-      if qos > 4 { qos = 4 }
+      var qos = asked ?? execution.threadQos(creator) ?? 2
+      // An inherited class is never realtime. A class that was asked for was
+      // checked against the ceiling by the caller; a ceiling lowered since
+      // caps it, as it caps the job's running threads.
+      if asked == nil, qos > 4 { qos = 4 }
       if let policy = tree.policy(execution.job), qos > policy.maxQos { qos = policy.maxQos }
       switch unsafe execution.join(record, qos: qos, realtimeEntitled: false, tree: tree) {
       case .added: break
@@ -230,17 +252,34 @@ extension KernelTaskContext: ThreadCreationContext {
       case .noSpace: return .outOfMemory
       case .invalid, .denied: return .badState
       }
-      execution.applyHandlePolicy(tree: tree)
-      switch execution.withHandlesWriter({ unsafe $0.install(header, rights: rights) }) {
-      case .installed(let name): return .created(name)
-      case .limit:
-        // The creator's reference outlives this, so nothing is retired here.
-        _ = unsafe execution.cancelJoin(koid, retire: { _ in })
-        return .quotaExceeded
-      case .invalidHandle, .accessDenied:
-        _ = unsafe execution.cancelJoin(koid, retire: { _ in })
-        return .badState
+      var name: UInt64 = 0
+      if handle {
+        execution.applyHandlePolicy(tree: tree)
+        switch execution.withHandlesWriter({ unsafe $0.install(header, rights: rights) }) {
+        case .installed(let installed): name = installed
+        case .limit:
+          // The creator's reference outlives this, so nothing is retired here.
+          _ = unsafe execution.cancelJoin(koid, retire: { _ in })
+          return .quotaExceeded
+        case .invalidHandle, .accessDenied:
+          _ = unsafe execution.cancelJoin(koid, retire: { _ in })
+          return .badState
+        }
       }
+      if start {
+        // Nothing but this call has seen the thread, so it is still created
+        // and starts unless the process began to exit after the join.
+        guard execution.start(koid, tree: tree) else {
+          if handle {
+            // The handle's reference goes to the creator's, which outlives this.
+            _ = execution.withHandlesWriter { unsafe $0.close(name) { _ in } }
+          }
+          _ = unsafe execution.cancelJoin(koid, retire: { _ in })
+          return .badState
+        }
+        unsafe machine.started(thread: koid, of: process)
+      }
+      return .created(name)
     }
     if case .created = outcome {
     } else {

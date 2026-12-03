@@ -61,6 +61,17 @@ public struct DeviceInventory: Equatable, Sendable {
   }
 }
 
+/// Device-local memory mapped into a client: the address in the client and
+/// the name the driver unmaps it by.
+public struct DeviceMemoryMapping: Equatable, Sendable {
+  public var address: UInt64
+  public var mapping: UInt64
+  public init(address: UInt64, mapping: UInt64) {
+    self.address = address
+    self.mapping = mapping
+  }
+}
+
 /// A DMA buffer and the I/O virtual address the device reaches it at.
 public struct DmaBuffer: Equatable, Sendable {
   public var buffer: Handle
@@ -251,5 +262,66 @@ extension LibTessera {
   /// is refused.
   public mutating func fenceSignal(_ fence: Handle, value: UInt64) throws(TesseraError) {
     _ = try call(TarwinCall.fenceSignal, fence.raw, value)
+  }
+
+  /// `Fence.create` (section 22.2): a fence for the device behind `slot`,
+  /// whose timeline value is the word at `offset` of `memory` (a multiple of
+  /// eight; the driver holds `memory` readable and writable). The word holds
+  /// `initial` before the handle exists and stays pinned for the life of the
+  /// fence.
+  public mutating func fenceCreate(
+    slot: Handle, memory: Handle, offset: UInt64, initial: UInt64
+  ) throws(TesseraError) -> Handle {
+    Handle(raw: try call(TarwinCall.fenceCreate, slot.raw, memory.raw, offset, initial).first)
+  }
+
+  /// `DeviceSlot.setCompletionThread` (section 22.4): the calling thread
+  /// starts or stops handling completions of the device behind `slot`.
+  /// While it is registered, a wait on a fence of that device lends it the
+  /// waiter's QoS.
+  public mutating func deviceSlotSetCompletionThread(
+    _ slot: Handle, registered: Bool
+  ) throws(TesseraError) {
+    _ = try call(TarwinCall.deviceSlotSetCompletionThread, slot.raw, registered ? 1 : 0)
+  }
+
+  /// `MmioRange.describeMemory` (section 22.1): whole pages at `offset` of a
+  /// memory aperture become one device-local memory allocated for the
+  /// `client` process and charged to its footprint. Answers the memory's
+  /// name, which only the calls on this range take.
+  public mutating func mmioRangeDescribeMemory(
+    _ range: Handle, client: Handle, offset: UInt64, length: UInt64
+  ) throws(TesseraError) -> UInt64 {
+    guard length != 0, offset <= UInt64.max - length else {
+      throw TesseraError(.invalidArgument)
+    }
+    return try call(TarwinCall.mmioRangeDescribeMemory, range.raw, client.raw, offset, length)
+      .first
+  }
+
+  /// `MmioRange.releaseMemory`: ends the charge of a described memory that
+  /// is mapped nowhere.
+  public mutating func mmioRangeReleaseMemory(
+    _ range: Handle, memory: UInt64
+  ) throws(TesseraError) {
+    _ = try call(TarwinCall.mmioRangeReleaseMemory, range.raw, memory)
+  }
+
+  /// `MmioRange.mapMemory`: maps a described memory into the `client`
+  /// process, never executable, at an address the kernel chooses.
+  public mutating func mmioRangeMapMemory(
+    _ range: Handle, memory: UInt64, client: Handle, writable: Bool
+  ) throws(TesseraError) -> DeviceMemoryMapping {
+    let result = try call(
+      TarwinCall.mmioRangeMapMemory, range.raw, memory, client.raw, writable ? 1 : 0)
+    return DeviceMemoryMapping(address: result.first, mapping: result.second)
+  }
+
+  /// `MmioRange.unmapMemory`: removes one mapping from its client. `Busy`
+  /// while the unmapping has not reached every CPU; ask again.
+  public mutating func mmioRangeUnmapMemory(
+    _ range: Handle, mapping: UInt64
+  ) throws(TesseraError) {
+    _ = try call(TarwinCall.mmioRangeUnmapMemory, range.raw, mapping)
   }
 }

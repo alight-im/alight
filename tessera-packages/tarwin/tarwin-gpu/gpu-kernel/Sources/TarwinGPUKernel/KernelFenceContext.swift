@@ -275,3 +275,8 @@ extension KernelGpuFenceContext: FenceCallContext {
     return inner.fenceCall(wait: wait, name: name, value: value)
   }
 }
+
+/// `Fence.create` and `DeviceSlot.setCompletionThread` of the calling thread
+/// (decision GP-060). A kernel registers `FenceDriverCalls(fences)` beside
+/// `FenceCalls(fences)`.
+extension KernelGpuFenceContext: FenceDriverCallContext {}
