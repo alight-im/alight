@@ -136,7 +136,7 @@ final class CodecDecodingTests: XCTestCase {
                             transform.write(dictionary.baseAddress! + offset, count: length, to: destination.baseAddress!)
                         }
                     }
-                    let expected = BrotliCodec.applyTransform(index, word: word)
+                    let expected = BrotliReferenceDecoder.applyTransform(index, word: word)
                     guard Array(scratch[..<written]) == expected else {
                         XCTFail("transformation \(index) differs for word \(wordIndex) of length \(length)")
                         return
@@ -153,8 +153,8 @@ final class CodecDecodingTests: XCTestCase {
                     let codec = outcome { try KCompressionCodec.decode(stream[...], decodedCount: capacity, algorithm: KCompression.COMPRESSION_BROTLI) }
                     let reference = outcome {
                         do {
-                            return Array(try stream.withUnsafeBufferPointer { try BrotliCodec.decode($0) }.prefix(capacity))
-                        } catch BrotliCodec.BrotliCodecError.truncated {
+                            return Array(try stream.withUnsafeBufferPointer { try BrotliReferenceDecoder.decode($0) }.prefix(capacity))
+                        } catch BrotliReferenceDecoder.Failure.truncated {
                             throw CompressionCodecError.truncated
                         } catch {
                             throw CompressionCodecError.invalid

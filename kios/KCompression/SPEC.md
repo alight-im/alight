@@ -67,7 +67,7 @@ their family and excluded from the comparison.
 | 0xE00, 0xE01, 0xE05, 0xE09 | `msh_decode_buffer` | `LZMeshCodec` |
 
 Every other value, including 0xC01-0xC0F, 0xC11-0xC1F, 0xC21-0xC2F, 0x400-0x406 and 0x408-0x40F,
-returns 0. The decoders' rules, each taken from the platform's machine code:
+returns 0. The decoders' rules:
 
 - **LZ4 frame (0x100).** Blocks are walked straight into the destination. `bv4-` is copied; when the
   destination has room for no more than the block, it is filled and its size returned. `bv41` runs

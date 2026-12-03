@@ -299,8 +299,9 @@ func linuxGuestDiscardsAndZeroesItsDiskOverAQueueForEachProcessor() throws {
   #expect(after == content)
   if holes {
     // The discarded sixteen megabytes and the four zeroed with leave to
-    // give them up.
-    #expect(allocatedBytes(image) <= full - 20 * megabyte)
+    // give them up, with a megabyte of slack for the file system's own
+    // blocks: an image with holes in it has more extents to keep track of.
+    #expect(allocatedBytes(image) <= full - 19 * megabyte)
   }
 }
 #endif
