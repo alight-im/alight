@@ -39,6 +39,15 @@ public enum UsbRingOperation: UInt8, Sendable {
   case cancel = 4
   case clearHalt = 5
   case setInterface = 6
+  /// Suspends the device, cancelling what is queued on it. Word 7 non-zero
+  /// asks that the device be armed to wake itself; the completion's
+  /// byte count is 1 when it was. Only the device's own session may.
+  case suspend = 7
+  /// Resumes the device. Only the device's own session may.
+  case resume = 8
+  /// Never a request: the completion the host publishes, with tag zero,
+  /// when the suspended device woke itself.
+  case wokeUp = 9
 }
 
 public enum UsbRingStatus: UInt8, Sendable {

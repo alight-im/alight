@@ -65,6 +65,12 @@ final class Slot {
   var alternates: [UInt8: UInt8] = [:]
   var hub: HubState?
   var published = false
+  /// The device's link is in U3 (USB 2: the port is suspended).
+  var suspended = false
+  /// The device was told it may wake itself and the bus.
+  var remoteWake = false
+  /// The first interface of each function, for USB 3 function suspend.
+  var functions: [UInt8] = []
 
   init(
     id: UInt8, rootPort: UInt8, route: UInt32, path: [UInt8], speed: UsbSpeed,
@@ -103,6 +109,9 @@ public final class XHCIController {
   var eventIndex = 0
   var eventCycle: UInt32 = 1
   let dcbaa: UInt64
+  /// The scratchpad buffer array, or 0 when the controller asks for none.
+  let scratchpad: UInt64
+  let eventTable: UInt64
 
   var slots: [UInt8: Slot] = [:]
   var rootSlots: [UInt8: UInt8] = [:]
@@ -120,6 +129,12 @@ public final class XHCIController {
   var wrapCounted = false
   var bufferCache: [Int: [UInt64]] = [:]
   var dead = false
+  /// Set between `suspendController` and `resumeController`: the controller
+  /// is halted and nothing may be asked of it.
+  var asleep = false
+  /// What `suspendController` saved, and the devices it suspended itself.
+  var saved: SavedRegisters?
+  var systemSuspended: [UInt8] = []
 
   // MARK: Register access
 
@@ -255,17 +270,9 @@ public final class XHCIController {
     }
     portRevision = revisions
 
-    // Halt, reset, and wait for the controller to be ready.
-    try store(length, try load(length) & ~1)
-    try settle(length + 0x04, 1, 1)
-    try store(length, 1 << 1)
-    try settle(length, 1 << 1, 0)
-    try settle(length + 0x04, 1 << 11, 0)
-    guard try load(length + 0x08) & 1 != 0 else {
-      throw .unsupported("controller does not support 4 KiB pages")
-    }
-
-    try store(length + 0x38, UInt32(slotCount))
+    // Memory the controller keeps for as long as the driver runs. It is
+    // allocated once; `start` clears and reuses it when the controller has
+    // to be reset again (a resume that lost its state).
     let dcbaa = try memory.allocate(bytes: 4096).get()
     self.dcbaa = dcbaa
     let scratch = Int(structural2 >> 27 & 0x1f | (structural2 >> 21 & 0x1f) << 5)
@@ -279,47 +286,80 @@ public final class XHCIController {
         }
       }
       try memory.write(array, entries).get()
-      try memory.write(
-        dcbaa, (0..<8).map { UInt8(truncatingIfNeeded: array >> UInt64($0 * 8)) }
-      ).get()
+      scratchpad = array
+    } else {
+      scratchpad = 0
     }
-    try store(length + 0x30, UInt32(truncatingIfNeeded: dcbaa))
-    try store(length + 0x34, UInt32(truncatingIfNeeded: dcbaa >> 32))
+    command = ProducerRing(base: try memory.allocate(bytes: ProducerRing.bytes).get())
+    eventBase = try memory.allocate(bytes: Self.eventSlots * 16).get()
+    eventTable = try memory.allocate(bytes: 4096).get()
+    try start()
+  }
 
-    let commandBase = try memory.allocate(bytes: ProducerRing.bytes).get()
-    command = ProducerRing(base: commandBase)
-    try store(length + 0x18, UInt32(truncatingIfNeeded: commandBase) | 1)
-    try store(length + 0x1c, UInt32(truncatingIfNeeded: commandBase >> 32))
+  /// Halts and resets the controller, programs it from nothing and runs it.
+  /// Every device slot the controller had is gone afterwards.
+  func start() throws(DriverError) {
+    let status = operational + 0x04
+    try write32(operational, try read32(operational) & ~1)
+    try awaitRegister(status, mask: 1, equals: 1)
+    try write32(operational, 1 << 1)
+    try awaitRegister(operational, mask: 1 << 1, equals: 0)
+    try awaitRegister(status, mask: 1 << 11, equals: 0)
+    guard try read32(operational + 0x08) & 1 != 0 else {
+      throw .unsupported("controller does not support 4 KiB pages")
+    }
+    try write32(operational + 0x38, UInt32(slotCount))
+    var contexts = [UInt8](repeating: 0, count: 4096)
+    for index in 0..<8 { contexts[index] = UInt8(truncatingIfNeeded: scratchpad >> UInt64(index * 8)) }
+    try memory.write(dcbaa, contexts).get()
+    try write64(operational + 0x30, dcbaa)
+    try startCommandRing()
 
     // One event ring segment on interrupter 0.
-    let events = try memory.allocate(bytes: Self.eventSlots * 16).get()
-    eventBase = events
-    let table = try memory.allocate(bytes: 4096).get()
+    try memory.write(eventBase, [UInt8](repeating: 0, count: Self.eventSlots * 16)).get()
+    eventIndex = 0
+    eventCycle = 1
     try memory.write(
-      table,
+      eventTable,
       words([
-        UInt32(truncatingIfNeeded: events), UInt32(truncatingIfNeeded: events >> 32),
+        UInt32(truncatingIfNeeded: eventBase), UInt32(truncatingIfNeeded: eventBase >> 32),
         UInt32(Self.eventSlots), 0,
       ])
     ).get()
-    let interrupter = runtimeOffset + 0x20
-    try store(interrupter + 0x08, 1)
-    try store(interrupter + 0x18, UInt32(truncatingIfNeeded: events))
-    try store(interrupter + 0x1c, UInt32(truncatingIfNeeded: events >> 32))
-    try store(interrupter + 0x10, UInt32(truncatingIfNeeded: table))
-    try store(interrupter + 0x14, UInt32(truncatingIfNeeded: table >> 32))
-    try store(interrupter, 0b11)
+    try programInterrupter()
+    // The frame counter starts again from zero; time does not go back.
+    if lastFrame != 0 || frameEpoch != 0 { frameEpoch += 1 << 14 }
+    lastFrame = 0
+    wrapCounted = false
     // Run, with interrupts and with an event each time the frame counter wraps.
-    try store(length, 1 | 1 << 2 | 1 << 10)
-    try settle(length + 0x04, 1, 0)
+    try write32(operational, 1 | 1 << 2 | 1 << 10)
+    try awaitRegister(status, mask: 1, equals: 0)
 
-    // Power every port, then look at all of them on the first service.
+    // Power every port, then look at all of them on the next service.
     for port in 1...UInt8(portCount) {
-      let register = length + 0x400 + 0x10 * UInt64(port - 1)
-      let value = try load(register)
-      if value & 1 << 9 == 0 { try store(register, value & Self.portPreserve | 1 << 9) }
+      let register = portRegister(port)
+      let value = try read32(register)
+      if value & 1 << 9 == 0 { try write32(register, value & Self.portPreserve | 1 << 9) }
       changedPorts.insert(port)
     }
+  }
+
+  /// Points the controller at an empty command ring.
+  func startCommandRing() throws(DriverError) {
+    try memory.write(command.base, [UInt8](repeating: 0, count: ProducerRing.bytes)).get()
+    command = ProducerRing(base: command.base)
+    commandResults = [:]
+    try write64(operational + 0x18, command.base | 1)
+  }
+
+  /// Interrupter 0: the event ring segment table, the dequeue pointer at
+  /// the driver's own position, and interrupts enabled.
+  func programInterrupter() throws(DriverError) {
+    let interrupter = runtime + 0x20
+    try write32(interrupter + 0x08, 1)
+    try write64(interrupter + 0x18, eventBase + UInt64(eventIndex * 16))
+    try write64(interrupter + 0x10, eventTable)
+    try write32(interrupter, 0b11)
   }
 
   /// Bits of PORTSC that must be written back unchanged; the rest are
@@ -537,6 +577,7 @@ public final class XHCIController {
 
   @discardableResult
   func run(_ trb: TRB) throws(DriverError) -> UInt8 {
+    guard !asleep else { throw .invalidRequest("host controller is suspended") }
     guard command.hasRoom(1) else { throw .outOfMemory }
     let address = try command.push(trb, chain: false, memory: memory)
     try write32(doorbells, 0)
@@ -596,9 +637,14 @@ public final class XHCIController {
   }
 
   /// Stops an endpoint and cancels every transfer queued on it.
-  func stop(_ slot: Slot, dci: UInt8) throws(DriverError) {
+  /// `suspending` tells the controller the device is about to be suspended
+  /// (xHCI 1.2 section 4.15.1.1).
+  func stop(_ slot: Slot, dci: UInt8, suspending: Bool = false) throws(DriverError) {
     guard let ring = slot.rings[dci] else { return }
-    try run(TRB(type: TRBType.stopEndpoint, flags: UInt32(slot.id) << 24 | UInt32(dci) << 16))
+    try run(
+      TRB(
+        type: TRBType.stopEndpoint,
+        flags: UInt32(slot.id) << 24 | UInt32(dci) << 16 | (suspending ? 1 << 23 : 0)))
     try discard(slot, dci: dci, status: .cancelled)
     try run(
       TRB(
@@ -612,6 +658,7 @@ public final class XHCIController {
   ) throws(DriverError) -> UInt64 {
     let dci = Self.dci(endpoint)
     guard slot.rings[dci] != nil else { throw .invalidRequest("no such endpoint") }
+    guard !asleep, !slot.suspended else { throw .invalidRequest("device is suspended") }
     if slot.halted.contains(dci) {
       // Control endpoints recover from a protocol stall on their own; other
       // endpoints stay halted until the class driver clears the halt.

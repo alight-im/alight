@@ -283,6 +283,9 @@ write_serial:
 
 /* The remaining composition-owned symbol referenced by Entry.S. */
 .globl tarwin_kernel_thread_exit
+/* No thread work is ever requested here. */
+.globl tarwin_x64_thread_work
+tarwin_x64_thread_work:
 tarwin_kernel_thread_exit:
     jmp fail
 

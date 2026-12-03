@@ -23,6 +23,7 @@ trap 'rm -rf "$out"' EXIT
 "$root/tarwin-arch-x64/tests/MemoryRoutinesProbe/run.sh"
 "$root/tarwin-arch-x64/tests/GuestEntryProbe/run.sh"
 "$root/tarwin-arch-x64/tests/LiveTranslationProbe/run.sh"
+"$root/tarwin-arch-x64/tests/PreemptionProbe/run.sh"
 for pkg in kcore tarboot tarwin-boot tarwin-arch-aarch64 tarwin-arch-x64 tarwin-arch-rv64 tarwin-mm tarwin-time tarwin-sched; do
     swift test --package-path "$root/$pkg" --scratch-path "$out/host-$pkg"
 done

@@ -180,6 +180,12 @@ public struct UsbHIDDriver: ~Copyable {
     reportBytes = bytes
   }
 
+  /// Asks for reports again after the device was suspended and resumed:
+  /// suspending cancelled the transfer that was waiting.
+  public mutating func resumed() -> Result<Void, DriverError> {
+    controller.submit(slot: slot, endpoint: endpoint, .input(length: reportBytes), tag: tag)
+  }
+
   /// Handles one completion carrying this driver's tag: delivers the report
   /// and asks for the next. Returns whether the input service should be
   /// signalled; `deviceRemoved` when the device is gone.

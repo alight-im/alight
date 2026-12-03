@@ -27,25 +27,30 @@ extension XHCIController {
   {
     var events: [UsbBusEvent] = []
     do throws(DriverError) {
+      guard !asleep else { throw .invalidRequest("host controller is suspended") }
       try takeEvents()
-      // Port work issues commands, which take more events; loop until quiet.
-      var rounds = 0
-      while !changedPorts.isEmpty || !hubsToScan.isEmpty, rounds < 64 {
-        rounds += 1
-        for port in changedPorts.sorted() {
-          changedPorts.remove(port)
-          try serviceRootPort(port, &events)
-        }
-        for hub in hubsToScan.sorted() {
-          hubsToScan.remove(hub)
-          guard slots[hub] != nil else { continue }
-          try scanHub(hub, &events)
-        }
-      }
+      try settleBus(&events)
     } catch { return .failure(error) }
     let done = completions
     completions = []
     return .success((events, done))
+  }
+
+  /// Port work issues commands, which take more events; loops until quiet.
+  func settleBus(_ events: inout [UsbBusEvent]) throws(DriverError) {
+    var rounds = 0
+    while !changedPorts.isEmpty || !hubsToScan.isEmpty, rounds < 64 {
+      rounds += 1
+      for port in changedPorts.sorted() {
+        changedPorts.remove(port)
+        try serviceRootPort(port, &events)
+      }
+      for hub in hubsToScan.sorted() {
+        hubsToScan.remove(hub)
+        guard slots[hub] != nil else { continue }
+        try scanHub(hub, &events)
+      }
+    }
   }
 
   private func serviceRootPort(_ port: UInt8, _ events: inout [UsbBusEvent]) throws(DriverError) {
@@ -60,6 +65,16 @@ extension XHCIController {
       rootSlots[port] = nil
     }
     if !connected { refusedRootPorts.remove(port) }
+    if connected, let id = rootSlots[port], let slot = slots[id], slot.suspended {
+      // A suspended device signalling resume (USB 2), or one whose link
+      // came back on its own (USB 3), woke itself.
+      let link = value >> 5 & 0xf
+      if link == 15 || link == 0 && value & 1 << 22 != 0 {
+        try wakeRootLink(slot)
+        try finishResume(slot)
+        events.append(.wokeUp(slot: id))
+      }
+    }
     guard connected, rootSlots[port] == nil, !refusedRootPorts.contains(port) else { return }
     do throws(DriverError) {
       let speed = try resetRootPort(port)
@@ -231,6 +246,8 @@ extension XHCIController {
       }
 
       slot.configuration = configuration
+      slot.functions = Self.functionInterfaces(
+        raw[configuration.configurationValue]!, configuration)
       // Tell the controller about the endpoints, then the device.
       var contexts: [UInt8: [UInt32]] = [:]
       var add: UInt32 = 1
@@ -366,7 +383,7 @@ extension XHCIController {
 
   // MARK: Removal
 
-  private func detach(_ id: UInt8, _ events: inout [UsbBusEvent]) throws(DriverError) {
+  func detach(_ id: UInt8, _ events: inout [UsbBusEvent]) throws(DriverError) {
     guard let slot = slots[id] else { return }
     // Children go first, so nothing is published under a missing parent.
     for child in (slot.hub?.children ?? [:]).values.sorted() { try detach(child, &events) }
@@ -374,7 +391,7 @@ extension XHCIController {
     if slot.published { events.append(.detached(slot: id)) }
   }
 
-  private func remove(_ slot: Slot) throws(DriverError) {
+  func remove(_ slot: Slot) throws(DriverError) {
     slots[slot.id] = nil
     hubsToScan.remove(slot.id)
     for dci in slot.pending.keys.sorted() { try discard(slot, dci: dci, status: .deviceRemoved) }
@@ -429,7 +446,7 @@ extension XHCIController {
     delay.wait(microseconds: UInt64(descriptor[5]) * 2000)
   }
 
-  private func hubPortStatus(_ slot: Slot, _ port: UInt8) throws(DriverError)
+  func hubPortStatus(_ slot: Slot, _ port: UInt8) throws(DriverError)
     -> (status: UInt16, change: UInt16)
   {
     let bytes = try request(
@@ -437,7 +454,7 @@ extension XHCIController {
     guard bytes.count == 4 else { throw .hardware(0, "hub port status is malformed") }
     return (UInt16(bytes[0]) | UInt16(bytes[1]) << 8, UInt16(bytes[2]) | UInt16(bytes[3]) << 8)
   }
-  private func clearHubFeature(_ slot: Slot, _ port: UInt8, _ feature: UInt16) throws(DriverError) {
+  func clearHubFeature(_ slot: Slot, _ port: UInt8, _ feature: UInt16) throws(DriverError) {
     try command(slot, UsbSetup(requestType: 0x23, request: 1, value: feature, index: UInt16(port)))
   }
 
@@ -466,6 +483,20 @@ extension XHCIController {
           hub.children[port] = nil
         }
         if !connected { hub.refused.remove(port) }
+        if connected, let id = hub.children[port], let child = slots[id], child.suspended {
+          // The hub reports a resume it did not get from the host: the
+          // device below signalled remote wakeup.
+          let woke =
+            hub.superSpeed
+            ? change & 1 << 6 != 0 && [0, 15].contains(status >> 5 & 0xf) : change & 1 << 2 != 0
+          if woke {
+            if hub.superSpeed ? status >> 5 & 0xf != 0 : status & 1 << 2 != 0 {
+              try wakeHubLink(slot, child)
+            }
+            try finishResume(child)
+            events.append(.wokeUp(slot: id))
+          }
+        }
         guard connected, hub.children[port] == nil, !hub.refused.contains(port) else { continue }
         slot.hub = hub
         do throws(DriverError) {

@@ -47,7 +47,12 @@ public enum X64PerCPULayout {
   public static let userCS = 40
   /// This CPU's `X64EntrySpeculationControl` word (Tarwin section 25.8).
   public static let speculation = 48
-  public static let minimumSize = 64
+  /// Nonzero when the exception exit path owes this CPU's thread a call of
+  /// `tarwin_x64_thread_work` (Tarwin sections 8.3 and 12.9).
+  public static let threadWork = 56
+  /// Top of the kernel stack of the thread this CPU runs.
+  public static let threadStackTop = 64
+  public static let minimumSize = 72
   public static let alignment = 64
 
   @_semantics("tarwin.context.any")
@@ -89,6 +94,8 @@ public enum X64PerCPULayout {
   unsafe words[X64PerCPULayout.userSS / 8] = X64SegmentLayout.userData
   unsafe words[X64PerCPULayout.userCS / 8] = X64SegmentLayout.userCode
   unsafe words[X64PerCPULayout.speculation / 8] = speculation.rawValue
+  unsafe words[X64PerCPULayout.threadWork / 8] = 0
+  unsafe words[X64PerCPULayout.threadStackTop / 8] = 0
   return true
 }
 
