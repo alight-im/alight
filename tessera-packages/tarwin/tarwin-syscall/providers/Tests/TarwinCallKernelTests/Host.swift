@@ -51,6 +51,15 @@ final class Host: @unchecked Sendable {
   private(set) var started: [UInt64] = []
   private(set) var policies: [(thread: UInt64, policy: ThreadPolicy)] = []
   private var reservations: Set<UInt64> = []
+  /// What the machine answers the next `prepareProcess` with instead of an
+  /// image, and the storage an image is given.
+  var imageRefusal: ProcessPreparation?
+  var imageHandles = 8
+  var imageEntitlements: UInt64 = 0
+  private(set) var images: [(executable: UInt64, identity: ProcessIdentity, stack: UInt64, map: UInt64)] = []
+  private(set) var discardedImages: [UInt64] = []
+  private var nextMap: UInt64 = 0x100
+  private var nextSalt: UInt8 = 1
   let threadSpace: UnsafeMutablePointer<KernelThreadSpace>
   private var storage: [UnsafeMutableRawPointer] = []
 
@@ -257,6 +266,47 @@ final class Host: @unchecked Sendable {
     return .ready
   }
 
+  func imageEvents() -> (
+    made: [(executable: UInt64, identity: ProcessIdentity, stack: UInt64, map: UInt64)],
+    discarded: [UInt64]
+  ) {
+    condition.lock()
+    defer { condition.unlock() }
+    return (images, discardedImages)
+  }
+
+  /// The loader: every node is an executable whose main thread's stack lies
+  /// in the writable mapping.
+  fileprivate func image(_ executable: UInt64, _ identity: ProcessIdentity, _ stack: UInt64)
+    -> ProcessPreparation
+  {
+    condition.lock()
+    defer { condition.unlock() }
+    if let imageRefusal { return imageRefusal }
+    let size = stack == 0 ? 1 << 20 : stack
+    guard
+      let launch = ThreadLaunch(
+        entry: 0x40_0000, argument: 0, stackBase: 0x7400_0000, stackSize: size,
+        threadControlBlock: 0x6000_0100)
+    else { return .invalidArgument }
+    let slots = UnsafeMutableBufferPointer<ThreadSlot>.allocate(capacity: 2)
+    slots.initialize(repeating: ThreadSlot())
+    let cells = UnsafeMutableBufferPointer<HandleCell>.allocate(capacity: imageHandles)
+    nextMap += 1
+    nextSalt &+= 1
+    images.append((executable, identity, stack, nextMap))
+    return .ready(
+      ProcessImage(
+        map: nextMap, launch: launch, executableEntitlements: imageEntitlements, salt: nextSalt,
+        storage: ProcessStorage(threads: slots, cells: cells)))
+  }
+
+  fileprivate func discard(_ image: ProcessImage) {
+    image.storage.threads.deallocate()
+    image.storage.cells.deallocate()
+    record { $0.discardedImages.append(image.map) }
+  }
+
   fileprivate func apply(_ policy: ThreadPolicy, _ thread: UInt64) -> ThreadApplyResult {
     condition.lock()
     defer { condition.unlock() }
@@ -447,6 +497,13 @@ final class Host: @unchecked Sendable {
       of process: UnsafeMutablePointer<ProcessCallState>
     ) -> ThreadApplyResult { host.apply(policy, thread) }
   }
+}
+
+extension Host.Machine: ProcessLaunchMachine {
+  func prepareProcess(
+    executable: UnsafePointer<ObjectHeader>, identity: ProcessIdentity, stackSize: UInt64
+  ) -> ProcessPreparation { host.image(executable.pointee.koid, identity, stackSize) }
+  func discardProcess(_ image: ProcessImage) { host.discard(image) }
 }
 
 extension CallProvider {

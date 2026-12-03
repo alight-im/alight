@@ -71,7 +71,9 @@ clause, caller by caller, open question 18 was added and question 9
 extended, and the entries the changes of 2718 and 2719 brought to
 section 12 were checked against their sources and given the sequences
 they landed at; the changes of 2721 and 2732 were folded into sections
-21 and 26 at 2732. Line numbers
+21 and 26 at 2732; the change of 2733, which wrote its own entries in
+sections 13 and 20 and added "Reserved extents" to TRFS.md, was read at
+2735 against sections 13.7 and 20 (see Corrections). Line numbers
 are those of the sequence at which an entry was written. Method: every section of the specification
 was read, then each clause was searched for, ignoring letter case, in the
 sources (not the tests) of every package, and cross-checked against each package's own statement
@@ -1143,18 +1145,30 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   kill on close, so `Job.create` and `Job.setPolicy` copy them from the
   parent (`JobControlCalls.swift:33`, `:88`) and every job has the root
   job's values. See open question 10.
-- §11.2: **Gap.** The kernel side of process creation is the wire decoder
-  `tarwin-syscall/providers/Sources/TarwinKernelCalls/ProcessLaunchCalls.swift`
-  and its `ProcessLaunchContext`, which only the hosted kernel implements
-  (see §10). Nothing under `tessera-packages/tarwin/` composes rule 1's
-  steps (address space, handle table, suspended main thread, identity and
-  entitlements, loading through §7.2, keys, tagging mode, `vscale`,
-  shadow-stack configuration, system-call range, bootstrap channel) for a
-  native process; the pieces exist apart: per-architecture first user state
-  (`tarwin-arch-*/Sources/*/InitialState.swift`), the loader's system-call
-  range (`tarwin-loader/Sources/TarwinLoader/SystemCallRange.swift:22`),
+- §11.2: the Launcher's operation is the private call `Process.create`
+  with `Process.start` (EX-146):
+  `tarwin-syscall/providers/Sources/TarwinObjectCalls/ProcessCreationCalls.swift`
+  decodes it and
+  `tarwin-syscall/providers/Sources/TarwinCallKernel/ProcessCreation.swift`
+  runs it on `KernelTaskContext` (EX-147): the `Launch` resource is proved
+  by identity, the process is made in the named job with its handle table,
+  the main thread is admitted and held, the identity and entitlements are
+  recorded, and the bootstrap channel becomes the child's one handle. Host
+  tests and benchmark: `ProcessCreationTests`, `ProcessCreationBenchmarks`.
+  `Process.launch` (the application's request,
+  `tarwin-syscall/providers/Sources/TarwinKernelCalls/ProcessLaunchCalls.swift`)
+  is the Launcher service's to answer.
+  **Gap.** Rule 1's memory and architecture steps (address space, loading
+  through §7.2, keys, tagging mode, `vscale`, shadow-stack configuration,
+  system-call range) are `ProcessLaunchMachine.prepareProcess`, which no
+  linked kernel implements yet; the pieces exist apart: per-architecture
+  first user state (`tarwin-arch-*/Sources/*/InitialState.swift`), the
+  loader's system-call range
+  (`tarwin-loader/Sources/TarwinLoader/SystemCallRange.swift:22`),
   pointer-authentication keys
   (`tarwin-security/random/Sources/TarwinProcessKeys/ArmProcessKeys.swift:7`).
+  No boot path binds a `ResourceDirectory` to the task space
+  (`KernelTaskSpace.bind(resources:)`), and no Launcher service calls it.
 - §11.3: guard of at least 64 KiB
   `tarwin-object/Sources/TarwinObject/ProcessExecution.swift:33`
   (`ThreadLaunch.minimumGuardBytes`), checked by
@@ -4462,6 +4476,7 @@ conformance guest only; `SchedulerCPUAccountingBinding` and
 | 2173 | §8.1, §8.2, §8.4, §14.1, §14.2 | Replaced terms of the superseded TIR kernel profile (`no_fp_regs`, `nounwind`, `percpu` attribute, `std`, `heap.alloc.*`, `typeid`) with their Embedded Swift meaning (TW-023) |
 | 2707 | §19.3, Appendix B | MMIO mappings are shared with another process as doorbell grants and as CPU-visible device-local memory (TW-036); §19.3 named doorbells as the only exception while §22.1 rule 1 has the driver map its memory aperture into clients |
 | 2707 | §22.1 rule 2, Appendix B; DeviceKit.md §18.2 | The client's `Process` handle a GPU or accelerator driver receives carries neither `Manage` nor `Inspect`, and the kernel requires neither (TW-037); DeviceKit.md §18.2 listed the handles a driver receives without the `Process` handle that §22.1 and §22.3 take |
+| 2733 | TRFS.md, "Reserved extents" (record and index tag 5) | Added with the swap file by its implementer (ST-055), not by this audit. Read at 2735 against §13.7 and §20: a regular file may reserve one run of sectors that is in no snapshot's contents and is rewritten in place, which TRFS.md's rule of never overwriting objects "in a committed snapshot" still allows, and whoever writes an extent must encrypt and authenticate it under a key that does not outlive the boot, which is §13.7's per-boot key. No contradiction found; nothing changed |
 
 ## Open questions about the specification
 

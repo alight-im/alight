@@ -45,10 +45,9 @@ public struct LargePageTranslationSlot {
 /// memory-policy evidence that the large translation may never again satisfy
 /// a fault; it is not itself the hardware invalidation.
 ///
-/// Every recursive AVL helper has the static bound §8.3 requires: a 64-bit
-/// `Int`-indexed AVL cannot exceed height 90 (and the §32 mapping maximum
-/// bounds active translations here to height 28), so 96 frames bound every
-/// mutation or lookup-assistance call chain for the kernel stack checker.
+/// No AVL helper recurses (§8.1 rule 5): each keeps its way down the tree in a
+/// `TreePath` in its own frame, so the stack an operation takes is fixed
+/// whatever the tree holds (§8.3).
 public struct LargePageTranslationTracker: ~Copyable {
   private let slots: UnsafeMutableBufferPointer<LargePageTranslationSlot>
   private var freeHead = -1
@@ -124,44 +123,77 @@ public struct LargePageTranslationTracker: ~Copyable {
   }
 
   private func insertNode(_ root: Int, slot: Int, probes: inout Int) -> Int {
-    guard root >= 0 else { return slot }
-    probes += 1
-    if slots[slot].base < slots[root].base {
-      slots[root].treeLeft = insertNode(slots[root].treeLeft, slot: slot, probes: &probes)
-    } else {
-      slots[root].treeRight = insertNode(slots[root].treeRight, slot: slot, probes: &probes)
+    var path = TreePath()
+    var node = root
+    while node >= 0 {
+      probes += 1
+      path.push(node)
+      node = slots[slot].base < slots[node].base ? slots[node].treeLeft : slots[node].treeRight
     }
-    return rebalanced(root)
+    var subtree = slot
+    while let parent = path.pop() {
+      if slots[slot].base < slots[parent].base {
+        slots[parent].treeLeft = subtree
+      } else {
+        slots[parent].treeRight = subtree
+      }
+      subtree = rebalanced(parent)
+    }
+    return subtree
   }
 
-  private func removeMinimum(_ root: Int, probes: inout Int) -> (minimum: Int, root: Int) {
+  private func removeMinimum(
+    _ root: Int, path: inout TreePath, probes: inout Int
+  ) -> (minimum: Int, root: Int) {
+    let floor = path.count
+    var minimum = root
     probes += 1
-    let left = slots[root].treeLeft
-    guard left >= 0 else { return (root, slots[root].treeRight) }
-    let removed = removeMinimum(left, probes: &probes)
-    slots[root].treeLeft = removed.root
-    return (removed.minimum, rebalanced(root))
+    while slots[minimum].treeLeft >= 0 {
+      path.push(minimum)
+      minimum = slots[minimum].treeLeft
+      probes += 1
+    }
+    var subtree = slots[minimum].treeRight
+    while path.count > floor, let parent = path.pop() {
+      slots[parent].treeLeft = subtree
+      subtree = rebalanced(parent)
+    }
+    return (minimum, subtree)
   }
 
   private func removeNode(_ root: Int, base: UInt64, probes: inout Int) -> Int {
-    guard root >= 0 else { return -1 }
-    probes += 1
-    if base < slots[root].base {
-      slots[root].treeLeft = removeNode(slots[root].treeLeft, base: base, probes: &probes)
-      return rebalanced(root)
+    var path = TreePath()
+    var node = root
+    while node >= 0 {
+      probes += 1
+      let ordering = base == slots[node].base ? 0 : (base < slots[node].base ? -1 : 1)
+      if ordering == 0 { break }
+      path.push(node)
+      node = ordering < 0 ? slots[node].treeLeft : slots[node].treeRight
     }
-    if base > slots[root].base {
-      slots[root].treeRight = removeNode(slots[root].treeRight, base: base, probes: &probes)
-      return rebalanced(root)
+    guard node >= 0 else { return root }
+    let left = slots[node].treeLeft
+    let right = slots[node].treeRight
+    var subtree: Int
+    if left < 0 {
+      subtree = right
+    } else if right < 0 {
+      subtree = left
+    } else {
+      let successor = removeMinimum(right, path: &path, probes: &probes)
+      slots[successor.minimum].treeLeft = left
+      slots[successor.minimum].treeRight = successor.root
+      subtree = rebalanced(successor.minimum)
     }
-    let left = slots[root].treeLeft
-    let right = slots[root].treeRight
-    if left < 0 { return right }
-    if right < 0 { return left }
-    let successor = removeMinimum(right, probes: &probes)
-    slots[successor.minimum].treeLeft = left
-    slots[successor.minimum].treeRight = successor.root
-    return rebalanced(successor.minimum)
+    while let parent = path.pop() {
+      if (base == slots[parent].base ? 0 : (base < slots[parent].base ? -1 : 1)) < 0 {
+        slots[parent].treeLeft = subtree
+      } else {
+        slots[parent].treeRight = subtree
+      }
+      subtree = rebalanced(parent)
+    }
+    return subtree
   }
 
   /// Greatest tree node whose base is at or below `base`. Because active

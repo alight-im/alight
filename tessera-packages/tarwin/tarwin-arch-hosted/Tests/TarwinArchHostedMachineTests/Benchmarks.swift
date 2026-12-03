@@ -576,6 +576,61 @@ final class HostedMachineBenchmarks: XCTestCase {
     assertFlat("program+sample+release", small: small.1, large: large.1)
   }
 
+  /// A unit driven as registers: neither the machine's size nor how many
+  /// records the profiling extension holds may show in an execution, a
+  /// claim or a sample.
+  func testCounterRegistersAndPreciseSamplesDoNotGrowWithMachineOrBufferSize() throws {
+    func measure(cpus: Int, records: Int) throws -> (Double, Double, Double) {
+      let machine = try XCTUnwrap(HostedMachine(cpuCount: cpus))
+      let profiling = try XCTUnwrap(HostedProfilingDescription(source: 1, bufferRecords: records))
+      let description = try XCTUnwrap(HostedPerformanceUnitDescription(
+        counters: HostedPerformanceUnitDescription.standard.counters, profiling: profiling))
+      XCTAssertTrue(machine.installPerformanceUnit(description, cpus: 0..<cpus))
+      machine.setInterruptHandler { _ in
+        var unit = HostedPerformanceUnit(machine: machine)
+        var recorded = unit.sampled()
+        while recorded != 0 {
+          let slot = UInt8(recorded.trailingZeroBitCount)
+          recorded &= recorded - 1
+          while unit.takeSample(slot) != nil {}
+        }
+        _ = unit.overflowed()
+      }
+      return machine.run(cpu: cpus - 1) {
+        var unit = HostedPerformanceUnit(machine: machine)
+        let work = HostedExecution(instructions: 100, cycles: 300, branches: 10, pc: 0x1000)
+        for _ in 2..<HostedMachine.performanceCountersPerCPU {
+          if let slot = unit.claim(.cycles, user: true, kernel: true, busy: 0) {
+            unit.start(slot, value: 0, interrupt: true)
+          }
+        }
+        let counting = nanosPerOperation(200_000) { machine.execute(work, origin: .user) }
+        let claiming = nanosPerOperation(100_000) {
+          if let slot = unit.claim(.branches, user: true, kernel: true, busy: 0) {
+            unit.start(slot, value: 0, interrupt: true)
+            unit.stop(slot)
+            unit.release(slot)
+          }
+        }
+        // One sample an execution, taken in the profiling interrupt.
+        var sampling = Double.infinity
+        if let slot = unit.claim(.instructions, user: true, kernel: true, busy: 0),
+          unit.detachSampling(slot, period: 100, remaining: 100)
+        {
+          unit.start(slot, value: 0, interrupt: true)
+          sampling = nanosPerOperation(100_000) { machine.execute(work, origin: .user) }
+          XCTAssertEqual(unit.droppedSampleCount, 0)
+        }
+        return (counting, claiming, sampling)
+      }!
+    }
+    let small = try measure(cpus: 1, records: 1)
+    let large = try measure(cpus: HostedMachine.maximumCPUCount, records: HostedMachine.maximumProfilingRecords)
+    assertFlat("register-counted execution", small: small.0, large: large.0)
+    assertFlat("claim+start+stop+release", small: small.1, large: large.1)
+    assertFlat("execute+precise sample+take", small: small.2, large: large.2)
+  }
+
   /// An idle entry reads its own CPU's table by index: neither the number
   /// of states nor the size of the machine may show in it.
   func testIdleStateEntryDoesNotGrowWithStatesOrMachineSize() throws {

@@ -99,10 +99,9 @@ public struct MappingRecord {
 /// a self-balancing AVL tree keyed by base address, while inactive records
 /// form an intrusive free list. Lookup, insertion and removal are therefore
 /// logarithmic or constant in unrelated mapping count; no mapping operation
-/// rebuilds the index. Every recursive AVL helper has the static bound §8.3
-/// requires: a 64-bit `Int`-indexed AVL cannot exceed height 90 (and the §32
-/// mapping maximum gives height 28), so 96 frames bound every mutation or
-/// traversal call chain for the kernel stack checker.
+/// rebuilds the index. No AVL helper recurses (§8.1 rule 5): each keeps its way down the tree in a
+/// `TreePath` in its own frame, so the stack an operation takes is fixed
+/// whatever the tree holds (§8.3).
 public struct UserAddressSpaceIndex {
   fileprivate var treeRoot = -1
   fileprivate var mappingFreeHead = -1
@@ -295,52 +294,82 @@ public struct UserAddressSpace: ~Copyable {
     return root
   }
 
-  /// Insert one active record keyed by its unique base. AVL height over the
-  /// §32 maximum of 1,048,576 mappings is below 30, so this recursion is
-  /// inside the type-wide static 96-frame bound required by §8.3.
+  /// Insert one active record keyed by its unique base. The path down is
+  /// relinked and rebalanced from the new leaf up; the side a subtree hangs
+  /// on is read from the keys again, which rotations below do not change.
   private func insertNode(_ root: Int, slot: Int) -> Int {
-    guard root >= 0 else { return slot }
-    if mappings[slot].base < mappings[root].base {
-      mappings[root].indexLeft = insertNode(mappings[root].indexLeft, slot: slot)
-    } else {
-      mappings[root].indexRight = insertNode(mappings[root].indexRight, slot: slot)
+    var path = TreePath()
+    var node = root
+    while node >= 0 {
+      path.push(node)
+      node = mappings[slot].base < mappings[node].base ? mappings[node].indexLeft : mappings[node].indexRight
     }
-    return rebalanced(root)
+    var subtree = slot
+    while let parent = path.pop() {
+      if mappings[slot].base < mappings[parent].base {
+        mappings[parent].indexLeft = subtree
+      } else {
+        mappings[parent].indexRight = subtree
+      }
+      subtree = rebalanced(parent)
+    }
+    return subtree
   }
 
   /// Remove and return the minimum node in a subtree, preserving the actual
   /// records rather than copying mapping payloads between slots.
-  private func removeMinimum(_ root: Int) -> (minimum: Int, root: Int) {
-    let left = mappings[root].indexLeft
-    guard left >= 0 else {
-      return (root, mappings[root].indexRight)
+  private func removeMinimum(
+    _ root: Int, path: inout TreePath
+  ) -> (minimum: Int, root: Int) {
+    let floor = path.count
+    var minimum = root
+    while mappings[minimum].indexLeft >= 0 {
+      path.push(minimum)
+      minimum = mappings[minimum].indexLeft
     }
-    let removed = removeMinimum(left)
-    mappings[root].indexLeft = removed.root
-    return (removed.minimum, rebalanced(root))
+    var subtree = mappings[minimum].indexRight
+    while path.count > floor, let parent = path.pop() {
+      mappings[parent].indexLeft = subtree
+      subtree = rebalanced(parent)
+    }
+    return (minimum, subtree)
   }
 
   /// Delete one node by base. Two-child deletion splices the inorder
   /// successor into the deleted node's position structurally; slot identity
   /// and payload ownership therefore remain stable for every live mapping.
   private func removeNode(_ root: Int, base: UInt64) -> Int {
-    guard root >= 0 else { return -1 }
-    if base < mappings[root].base {
-      mappings[root].indexLeft = removeNode(mappings[root].indexLeft, base: base)
-      return rebalanced(root)
+    var path = TreePath()
+    var node = root
+    while node >= 0 {
+      let ordering = base == mappings[node].base ? 0 : (base < mappings[node].base ? -1 : 1)
+      if ordering == 0 { break }
+      path.push(node)
+      node = ordering < 0 ? mappings[node].indexLeft : mappings[node].indexRight
     }
-    if base > mappings[root].base {
-      mappings[root].indexRight = removeNode(mappings[root].indexRight, base: base)
-      return rebalanced(root)
+    guard node >= 0 else { return root }
+    let left = mappings[node].indexLeft
+    let right = mappings[node].indexRight
+    var subtree: Int
+    if left < 0 {
+      subtree = right
+    } else if right < 0 {
+      subtree = left
+    } else {
+      let successor = removeMinimum(right, path: &path)
+      mappings[successor.minimum].indexLeft = left
+      mappings[successor.minimum].indexRight = successor.root
+      subtree = rebalanced(successor.minimum)
     }
-    let left = mappings[root].indexLeft
-    let right = mappings[root].indexRight
-    if left < 0 { return right }
-    if right < 0 { return left }
-    let successor = removeMinimum(right)
-    mappings[successor.minimum].indexLeft = left
-    mappings[successor.minimum].indexRight = successor.root
-    return rebalanced(successor.minimum)
+    while let parent = path.pop() {
+      if (base == mappings[parent].base ? 0 : (base < mappings[parent].base ? -1 : 1)) < 0 {
+        mappings[parent].indexLeft = subtree
+      } else {
+        mappings[parent].indexRight = subtree
+      }
+      subtree = rebalanced(parent)
+    }
+    return subtree
   }
 
   /// SplitMix-style finalizer. Kernel-controlled object slots and generations
@@ -410,15 +439,23 @@ public struct UserAddressSpace: ~Copyable {
   /// payload is still intact; the second releases tree nodes. Traversal is
   /// proportional to active mappings, never provisioned empty capacity.
   private func forEachActiveTreeNode(_ slot: Int, visit: (Int) -> Void) {
-    guard slot >= 0 else { return }
-    // Capture both links before the callback: the release pass deliberately
-    // resets the node's intrusive links when returning its slot to the free
-    // list, and must not lose the right subtree as a consequence.
-    let left = mappings[slot].indexLeft
-    let right = mappings[slot].indexRight
-    forEachActiveTreeNode(left, visit: visit)
-    visit(slot)
-    forEachActiveTreeNode(right, visit: visit)
+    var path = TreePath()
+    var node = slot
+    while true {
+      while node >= 0 {
+        path.push(node)
+        node = mappings[node].indexLeft
+      }
+      guard let current = path.pop() else { return }
+      // Capture the right link before the callback: the release pass
+      // deliberately resets the node's intrusive links when returning its
+      // slot to the free list, and must not lose the right subtree as a
+      // consequence. The left subtree was visited before this node, and the
+      // nodes still on the path have not been handed to the callback.
+      let right = mappings[current].indexRight
+      visit(current)
+      node = right
+    }
   }
 
   private func unlinkAllObjectChains() {
@@ -512,41 +549,73 @@ public struct UserAddressSpace: ~Copyable {
   }
 
   private func insertReservationNode(_ root: Int, slot: Int) -> Int {
-    guard root >= 0 else { return slot }
-    if reservations[slot].base < reservations[root].base {
-      reservations[root].indexLeft = insertReservationNode(reservations[root].indexLeft, slot: slot)
-    } else {
-      reservations[root].indexRight = insertReservationNode(reservations[root].indexRight, slot: slot)
+    var path = TreePath()
+    var node = root
+    while node >= 0 {
+      path.push(node)
+      node = reservations[slot].base < reservations[node].base ? reservations[node].indexLeft : reservations[node].indexRight
     }
-    return rebalancedReservation(root)
+    var subtree = slot
+    while let parent = path.pop() {
+      if reservations[slot].base < reservations[parent].base {
+        reservations[parent].indexLeft = subtree
+      } else {
+        reservations[parent].indexRight = subtree
+      }
+      subtree = rebalancedReservation(parent)
+    }
+    return subtree
   }
 
-  private func removeReservationMinimum(_ root: Int) -> (minimum: Int, root: Int) {
-    let left = reservations[root].indexLeft
-    guard left >= 0 else { return (root, reservations[root].indexRight) }
-    let removed = removeReservationMinimum(left)
-    reservations[root].indexLeft = removed.root
-    return (removed.minimum, rebalancedReservation(root))
+  private func removeReservationMinimum(
+    _ root: Int, path: inout TreePath
+  ) -> (minimum: Int, root: Int) {
+    let floor = path.count
+    var minimum = root
+    while reservations[minimum].indexLeft >= 0 {
+      path.push(minimum)
+      minimum = reservations[minimum].indexLeft
+    }
+    var subtree = reservations[minimum].indexRight
+    while path.count > floor, let parent = path.pop() {
+      reservations[parent].indexLeft = subtree
+      subtree = rebalancedReservation(parent)
+    }
+    return (minimum, subtree)
   }
 
   private func removeReservationNode(_ root: Int, base: UInt64) -> Int {
-    guard root >= 0 else { return -1 }
-    if base < reservations[root].base {
-      reservations[root].indexLeft = removeReservationNode(reservations[root].indexLeft, base: base)
-      return rebalancedReservation(root)
+    var path = TreePath()
+    var node = root
+    while node >= 0 {
+      let ordering = base == reservations[node].base ? 0 : (base < reservations[node].base ? -1 : 1)
+      if ordering == 0 { break }
+      path.push(node)
+      node = ordering < 0 ? reservations[node].indexLeft : reservations[node].indexRight
     }
-    if base > reservations[root].base {
-      reservations[root].indexRight = removeReservationNode(reservations[root].indexRight, base: base)
-      return rebalancedReservation(root)
+    guard node >= 0 else { return root }
+    let left = reservations[node].indexLeft
+    let right = reservations[node].indexRight
+    var subtree: Int
+    if left < 0 {
+      subtree = right
+    } else if right < 0 {
+      subtree = left
+    } else {
+      let successor = removeReservationMinimum(right, path: &path)
+      reservations[successor.minimum].indexLeft = left
+      reservations[successor.minimum].indexRight = successor.root
+      subtree = rebalancedReservation(successor.minimum)
     }
-    let left = reservations[root].indexLeft
-    let right = reservations[root].indexRight
-    if left < 0 { return right }
-    if right < 0 { return left }
-    let successor = removeReservationMinimum(right)
-    reservations[successor.minimum].indexLeft = left
-    reservations[successor.minimum].indexRight = successor.root
-    return rebalancedReservation(successor.minimum)
+    while let parent = path.pop() {
+      if (base == reservations[parent].base ? 0 : (base < reservations[parent].base ? -1 : 1)) < 0 {
+        reservations[parent].indexLeft = subtree
+      } else {
+        reservations[parent].indexRight = subtree
+      }
+      subtree = rebalancedReservation(parent)
+    }
+    return subtree
   }
 
   private func insertReservationIndex(_ slot: Int) {
@@ -702,17 +771,20 @@ public struct UserAddressSpace: ~Copyable {
   /// depth plus overlapping mappings, never unrelated mappings elsewhere in
   /// the address space.
   private func walkOverlappingMappings(
-    _ node: Int, base: UInt64, end: UInt64, visit: (Int) -> Void
+    _ root: Int, base: UInt64, end: UInt64, visit: (Int) -> Void
   ) {
-    guard node >= 0 else { return }
-    let mappingBase = mappings[node].base
-    let mappingEnd = mappings[node].base + mappings[node].size
-    if base < mappingBase {
-      walkOverlappingMappings(mappings[node].indexLeft, base: base, end: end, visit: visit)
-    }
-    if base < mappingEnd && end > mappingBase { visit(node) }
-    if end > mappingEnd {
-      walkOverlappingMappings(mappings[node].indexRight, base: base, end: end, visit: visit)
+    var path = TreePath()
+    var node = root
+    while true {
+      while node >= 0 {
+        path.push(node)
+        node = base < mappings[node].base ? mappings[node].indexLeft : -1
+      }
+      guard let current = path.pop() else { return }
+      let mappingBase = mappings[current].base
+      let mappingEnd = mappings[current].base + mappings[current].size
+      if base < mappingEnd && end > mappingBase { visit(current) }
+      node = end > mappingEnd ? mappings[current].indexRight : -1
     }
   }
 
@@ -725,14 +797,21 @@ public struct UserAddressSpace: ~Copyable {
   }
 
   /// Inorder traversal of only the active mapping AVL. The tree height is
-  /// logarithmic in live mappings, so this bounded recursion never scans the
+  /// logarithmic in live mappings, so this walk never scans the
   /// fixed table's inactive slots. Callers that need every mapping (process
   /// footprint accounting and teardown) remain proportional to live mappings.
-  private func walkActiveMappings(_ node: Int, visit: (Int) -> Void) {
-    guard node >= 0 else { return }
-    walkActiveMappings(mappings[node].indexLeft, visit: visit)
-    visit(node)
-    walkActiveMappings(mappings[node].indexRight, visit: visit)
+  private func walkActiveMappings(_ root: Int, visit: (Int) -> Void) {
+    var path = TreePath()
+    var node = root
+    while true {
+      while node >= 0 {
+        path.push(node)
+        node = mappings[node].indexLeft
+      }
+      guard let current = path.pop() else { return }
+      visit(current)
+      node = mappings[current].indexRight
+    }
   }
 
   private func forEachActiveMapping(_ visit: (Int) -> Void) {
@@ -759,18 +838,22 @@ public struct UserAddressSpace: ~Copyable {
   /// Exact collision test over guarded mapping extents. Guard intervals are
   /// part of the same non-overlapping ordered extents as their mappings, so
   /// the AVL tree prunes this search in the same way as an access lookup.
-  private func occupiedNode(_ node: Int, base: UInt64, end: UInt64) -> Bool {
-    guard node >= 0 else { return false }
-    let first = mappings[node].base - mappings[node].guardBefore
-    let last = mappings[node].base + mappings[node].size + mappings[node].guardAfter
-    if base < first,
-      occupiedNode(mappings[node].indexLeft, base: base, end: end)
-    { return true }
-    if base < last && end > first { return true }
-    if end > last {
-      return occupiedNode(mappings[node].indexRight, base: base, end: end)
+  private func occupiedNode(_ root: Int, base: UInt64, end: UInt64) -> Bool {
+    var path = TreePath()
+    var node = root
+    while true {
+      while node >= 0 {
+        path.push(node)
+        let first = mappings[node].base - mappings[node].guardBefore
+        node = base < first ? mappings[node].indexLeft : -1
+      }
+      guard let current = path.pop() else { return false }
+      let first = mappings[current].base - mappings[current].guardBefore
+      let last =
+        mappings[current].base + mappings[current].size + mappings[current].guardAfter
+      if base < last && end > first { return true }
+      node = end > last ? mappings[current].indexRight : -1
     }
-    return false
   }
 
   private func occupied(_ base: UInt64, length: UInt64) -> Bool {
@@ -783,19 +866,23 @@ public struct UserAddressSpace: ~Copyable {
   /// non-overlapping and therefore ordered with their mapping bases. Placement
   /// uses this to skip directly over blockers rather than scanning unrelated
   /// mappings elsewhere in the fixed table.
-  private func overlappingOccupiedEndNode(_ node: Int, base: UInt64, end: UInt64) -> UInt64? {
-    guard node >= 0 else { return nil }
-    let first = mappings[node].base - mappings[node].guardBefore
-    let last = mappings[node].base + mappings[node].size + mappings[node].guardAfter
+  private func overlappingOccupiedEndNode(_ root: Int, base: UInt64, end: UInt64) -> UInt64? {
+    var path = TreePath()
+    var node = root
     var result: UInt64? = nil
-    if base < first,
-      let left = overlappingOccupiedEndNode(mappings[node].indexLeft, base: base, end: end)
-    { result = left }
-    if base < last && end > first { result = max(result ?? 0, last) }
-    if end > last,
-      let right = overlappingOccupiedEndNode(mappings[node].indexRight, base: base, end: end)
-    { result = max(result ?? 0, right) }
-    return result
+    while true {
+      while node >= 0 {
+        path.push(node)
+        let first = mappings[node].base - mappings[node].guardBefore
+        node = base < first ? mappings[node].indexLeft : -1
+      }
+      guard let current = path.pop() else { return result }
+      let first = mappings[current].base - mappings[current].guardBefore
+      let last =
+        mappings[current].base + mappings[current].size + mappings[current].guardAfter
+      if base < last && end > first { result = max(result ?? 0, last) }
+      node = end > last ? mappings[current].indexRight : -1
+    }
   }
 
   private func overlappingOccupiedEnd(_ base: UInt64, length: UInt64) -> UInt64? {

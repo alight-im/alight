@@ -147,10 +147,9 @@ public struct KernelStackSlot {
 /// Occupied slots form a base-address AVL tree and an exact-owner hash table;
 /// empty slots form an intrusive free list. Lookup, installation, retirement
 /// completion and overlap rejection therefore cost tree depth or a fixed hash
-/// chain rather than a scan of unrelated kernel stacks. Every recursive AVL
-/// helper has the static bound §8.3 requires: a 64-bit `Int`-indexed AVL
-/// cannot exceed height 90, so 96 frames bound every mutation or traversal
-/// call chain for the kernel stack checker.
+/// chain rather than a scan of unrelated kernel stacks. No AVL helper recurses (§8.1 rule 5): each keeps its way down the tree in a
+/// `TreePath` in its own frame, so the stack an operation takes is fixed
+/// whatever the tree holds (§8.3).
 public struct KernelStackTable: ~Copyable {
   private let slots: UnsafeMutableBufferPointer<KernelStackSlot>
   public let architecture: MemoryArchitecture
@@ -319,48 +318,77 @@ public struct KernelStackTable: ~Copyable {
     return root
   }
 
-  /// Insert one occupied slot keyed by its unique non-overlapping base. AVL
-  /// recursion is inside the type-wide static 96-frame bound required by §8.3.
+  /// Insert one occupied slot keyed by its unique non-overlapping base.
   private func insertNode(_ root: Int, slot: Int) -> Int {
-    guard root >= 0 else { return slot }
-    let base = slots[slot].extent!.base
-    if base < slots[root].extent!.base {
-      slots[root].treeLeft = insertNode(slots[root].treeLeft, slot: slot)
-    } else {
-      slots[root].treeRight = insertNode(slots[root].treeRight, slot: slot)
+    var path = TreePath()
+    var node = root
+    while node >= 0 {
+      path.push(node)
+      node = slots[slot].extent!.base < slots[node].extent!.base ? slots[node].treeLeft : slots[node].treeRight
     }
-    return rebalanced(root)
+    var subtree = slot
+    while let parent = path.pop() {
+      if slots[slot].extent!.base < slots[parent].extent!.base {
+        slots[parent].treeLeft = subtree
+      } else {
+        slots[parent].treeRight = subtree
+      }
+      subtree = rebalanced(parent)
+    }
+    return subtree
   }
 
-  private func removeMinimum(_ root: Int) -> (minimum: Int, root: Int) {
-    let left = slots[root].treeLeft
-    guard left >= 0 else { return (root, slots[root].treeRight) }
-    let removed = removeMinimum(left)
-    slots[root].treeLeft = removed.root
-    return (removed.minimum, rebalanced(root))
+  private func removeMinimum(
+    _ root: Int, path: inout TreePath
+  ) -> (minimum: Int, root: Int) {
+    let floor = path.count
+    var minimum = root
+    while slots[minimum].treeLeft >= 0 {
+      path.push(minimum)
+      minimum = slots[minimum].treeLeft
+    }
+    var subtree = slots[minimum].treeRight
+    while path.count > floor, let parent = path.pop() {
+      slots[parent].treeLeft = subtree
+      subtree = rebalanced(parent)
+    }
+    return (minimum, subtree)
   }
 
   /// Remove a node by base without moving owner or extent payloads between
   /// fixed slots. Two-child deletion splices the inorder successor's links.
   private func removeNode(_ root: Int, base: UInt64) -> Int {
-    guard root >= 0 else { return -1 }
-    let rootBase = slots[root].extent!.base
-    if base < rootBase {
-      slots[root].treeLeft = removeNode(slots[root].treeLeft, base: base)
-      return rebalanced(root)
+    var path = TreePath()
+    var node = root
+    while node >= 0 {
+      let ordering = base == slots[node].extent!.base ? 0 : (base < slots[node].extent!.base ? -1 : 1)
+      if ordering == 0 { break }
+      path.push(node)
+      node = ordering < 0 ? slots[node].treeLeft : slots[node].treeRight
     }
-    if base > rootBase {
-      slots[root].treeRight = removeNode(slots[root].treeRight, base: base)
-      return rebalanced(root)
+    guard node >= 0 else { return root }
+    let left = slots[node].treeLeft
+    let right = slots[node].treeRight
+    var subtree: Int
+    if left < 0 {
+      subtree = right
+    } else if right < 0 {
+      subtree = left
+    } else {
+      let successor = removeMinimum(right, path: &path)
+      slots[successor.minimum].treeLeft = left
+      slots[successor.minimum].treeRight = successor.root
+      subtree = rebalanced(successor.minimum)
     }
-    let left = slots[root].treeLeft
-    let right = slots[root].treeRight
-    if left < 0 { return right }
-    if right < 0 { return left }
-    let successor = removeMinimum(right)
-    slots[successor.minimum].treeLeft = left
-    slots[successor.minimum].treeRight = successor.root
-    return rebalanced(successor.minimum)
+    while let parent = path.pop() {
+      if (base == slots[parent].extent!.base ? 0 : (base < slots[parent].extent!.base ? -1 : 1)) < 0 {
+        slots[parent].treeLeft = subtree
+      } else {
+        slots[parent].treeRight = subtree
+      }
+      subtree = rebalanced(parent)
+    }
+    return subtree
   }
 
   private mutating func insertTree(_ slot: Int) {

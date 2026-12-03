@@ -24,6 +24,12 @@ public struct ProcessCallState: ~Copyable {
   public let koid: UInt64
   /// The koid of the job new objects of this process are charged to.
   public let job: UInt64
+  /// What the Launcher recorded when it created the process (Tarwin §11.2
+  /// step 1), and the main thread it was given; both are zero for a process
+  /// the kernel made itself. Written once, before any handle names the
+  /// process.
+  public internal(set) var identity = ProcessIdentity()
+  public internal(set) var mainThread: UInt64 = 0
 
   // Invariant: `tasks` is the pinned task space that makes this process and
   // outlives it; the header is the pinned one the execution was made for.

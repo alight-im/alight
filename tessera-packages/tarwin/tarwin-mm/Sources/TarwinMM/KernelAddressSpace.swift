@@ -30,9 +30,9 @@ public struct KernelRegion {
 /// Caller-owned index state for the fixed kernel-region table. Keeping the
 /// state outside the payload records lets every operation be exact even
 /// though `install` itself is borrowing for the architecture boot code.
-/// Every recursive AVL helper has the static bound §8.3 requires: a 64-bit
-/// `Int`-indexed AVL cannot exceed height 90, so 96 frames bound every
-/// mutation or boot-sealing traversal call chain for the kernel stack checker.
+/// No AVL helper recurses (§8.1 rule 5): each keeps its way down the tree in a
+/// `TreePath` in its own frame, so the stack an operation takes is fixed
+/// whatever the tree holds (§8.3).
 public struct KernelAddressLayoutIndex {
   public fileprivate(set) var freeHead = -1
   public fileprivate(set) var treeRoot = -1
@@ -131,14 +131,23 @@ public struct KernelAddressLayout: ~Copyable {
   }
 
   private func insertNode(_ root: Int, slot: Int, probes: inout Int) -> Int {
-    guard root >= 0 else { return slot }
-    probes += 1
-    if regions[slot].base < regions[root].base {
-      regions[root].treeLeft = insertNode(regions[root].treeLeft, slot: slot, probes: &probes)
-    } else {
-      regions[root].treeRight = insertNode(regions[root].treeRight, slot: slot, probes: &probes)
+    var path = TreePath()
+    var node = root
+    while node >= 0 {
+      probes += 1
+      path.push(node)
+      node = regions[slot].base < regions[node].base ? regions[node].treeLeft : regions[node].treeRight
     }
-    return rebalanced(root)
+    var subtree = slot
+    while let parent = path.pop() {
+      if regions[slot].base < regions[parent].base {
+        regions[parent].treeLeft = subtree
+      } else {
+        regions[parent].treeRight = subtree
+      }
+      subtree = rebalanced(parent)
+    }
+    return subtree
   }
 
   /// Greatest active region base at or below `base`. Since active regions are
@@ -247,14 +256,19 @@ public struct KernelAddressLayout: ~Copyable {
   }
 
   private func sealPageTables(in subtree: Int) {
-    guard subtree >= 0 else { return }
-    let left = regions[subtree].treeLeft
-    let right = regions[subtree].treeRight
-    sealPageTables(in: left)
-    if regions[subtree].active && regions[subtree].kind == .pageTables {
-      regions[subtree].writable = false
+    var path = TreePath()
+    var node = subtree
+    while true {
+      while node >= 0 {
+        path.push(node)
+        node = regions[node].treeLeft
+      }
+      guard let current = path.pop() else { return }
+      if regions[current].active && regions[current].kind == .pageTables {
+        regions[current].writable = false
+      }
+      node = regions[current].treeRight
     }
-    sealPageTables(in: right)
   }
 
   /// After boot the code page tables become read-only. The one-time sealing
