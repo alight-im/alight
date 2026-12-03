@@ -39,7 +39,10 @@ public struct HostMachineConfiguration {
   /// for no such device.
   public var persistentMemory: HostMachinePersistentMemory?
   /// The host folders the guest was granted (§24.3 virtio-fs), each a
-  /// device the guest mounts by the folder's tag.
+  /// device the guest mounts by the folder's tag. A folder's device has
+  /// a stopped-state record while the guest holds no session on it, so a
+  /// machine with folders is snapshotted while every one is idle, and a
+  /// capture is refused with the machine unchanged while one is live.
   public var folders: [HostMachineFolder] = []
   /// The guest's input devices and the socket of their router (§24.3
   /// virtio-input; nil: no input device).
@@ -64,8 +67,8 @@ public struct HostMachineConfiguration {
 /// A host file backing the guest's virtio-pmem memory (§24.3). The file
 /// is the memory: a new or empty file is made `bytes` long, an existing
 /// file must already have exactly that length, and the guest writes it
-/// in place. Snapshots do not carry the memory yet and are refused while
-/// the machine has the device.
+/// in place. Snapshots carry the memory's bytes with the machine (VM-069)
+/// and a restore puts them back, discarding what it holds now.
 public struct HostMachinePersistentMemory: Sendable {
   public var path: String
   public var bytes: UInt64
@@ -697,9 +700,13 @@ enum HostMachine {
     for (index, disk) in disks.enumerated() {
       if let device = disk.device { functions.append((2 + index, device.function)) }
     }
-    // A folder's device has no stopped state (VM-058): what the guest
-    // holds of the folder is files of the host's, which a snapshot does
-    // not hold, so a machine with a folder is not snapshotted.
+    // A folder's device is in the machine's shape like any other
+    // function: its record is the device's own queue state, exact while
+    // the guest holds no session on it. What the guest holds of the
+    // folder itself is files of the host's, which a snapshot does not
+    // hold, so a capture taken while a session is live is refused by the
+    // device answering no state — a definite refusal that changes
+    // nothing, never a snapshot the restore could not carry on from.
     for (index, folder) in folders.enumerated() {
       if let device = folder.device {
         functions.append((2 + disks.count + index, device.function))

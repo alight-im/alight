@@ -155,8 +155,12 @@ public let usage = """
   mounts by <tag> (mount -t virtiofs <tag> <where>): the guest reads and
   changes what is beneath the folder and nothing else of the host, and
   sees every file as root's. --share-ro gives a folder the guest can
-  only read. A tag is 1 to 36 bytes and names one folder. A machine
-  with a folder takes no snapshots. Each folder's device has a DAX
+  only read. A tag is 1 to 36 bytes and names one folder. A snapshot
+  carries a folder device's state while the guest has no session on it
+  (it never mounted, or every session is ended): taking one is refused
+  with the machine unchanged while a session is live, because the
+  folder's files are the host's and no snapshot holds them. Each
+  folder's device has a DAX
   window (KVM backend): a guest that mounts with -o dax reads and writes
   the files in the host's memory instead of copies of its own.
   --share-window-mib is how much of the guest's address space each
@@ -306,9 +310,6 @@ public func parseCommandLine(_ arguments: [String]) throws -> CommandLine {
         "--input-devices: each of \(RunSpec.inputKinds.joined(separator: ", ")) at most once")
     }
     spec.inputDevices = names
-  }
-  guard spec.shares.isEmpty || spec.snapshots == nil else {
-    throw UsageError("a machine with --share takes no snapshots: drop --snapshots")
   }
   if let restore = value(args, "--restore") {
     guard let identifier = UInt64(restore), identifier != 0 else {
