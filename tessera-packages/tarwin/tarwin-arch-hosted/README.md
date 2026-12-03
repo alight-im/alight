@@ -354,6 +354,18 @@ the code it would run on hardware in its host tests:
   seconds: it belongs to the `HostedResetDomain`, so it counts through
   suspend, a soft reboot and warm and cold resets, and
   `HostedResetDomain.passTime(seconds:)` is time spent switched off.
+- Root of trust (section 5.2, `RootOfTrust.swift`): every
+  `HostedResetDomain` has a TPM 2.0, `rootOfTrust`, a `HostedDeviceRegisters`
+  device behind the locality-zero FIFO register window that
+  `mapDeviceMemory` maps like any other device. It runs real commands:
+  PCR extend and read (one SHA-256 bank), hash and event sequences,
+  non-volatile ordinary and counter indexes (define, read public, read,
+  write, increment, write-lock), the platform and owner authorizations and
+  random bytes, with password sessions. A warm or cold reset restarts it
+  (PCRs cleared, locks and the platform authorization of the boot gone);
+  a soft reboot does not; its non-volatile indexes outlive every machine
+  on the domain. Its answers are checked against `swtpm` when the host has
+  it.
 - `HostedProcessorFeatures` and `hostedFillEntropy` (section 5): what the
   host can guarantee; host code itself runs without tag checks and without
   a shadow stack, so both are reported as not offered.

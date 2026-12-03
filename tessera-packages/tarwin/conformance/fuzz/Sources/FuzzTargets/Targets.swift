@@ -3,6 +3,7 @@ import FirmwareFuzz
 import FuzzCore
 import HypervisorFuzz
 import ImageFuzz
+import InputFuzz
 import NetFuzz
 import RingPeerFuzz
 import HardeningFuzz
@@ -19,5 +20,6 @@ public func fuzzDrivers() -> [FuzzDriver] {
     FuzzDriver(SyscallEntryFuzz.self), FuzzDriver(NetFuzz.self), FuzzDriver(FileSystemFuzz.self), FuzzDriver(HypervisorFuzz.self), FuzzDriver(VMXGuestFuzz.self), FuzzDriver(RingPeerFuzz.self),
     FuzzDriver(HardeningFuzz.self), FuzzDriver(PanicFuzz.self), FuzzDriver(ProbeFuzz.self), FuzzDriver(ProbeVerifierFuzz.self), FuzzDriver(BootFuzz.self),
     FuzzDriver(UpdateFuzz.self), FuzzDriver(AcpiFuzz.self), FuzzDriver(PciConfigFuzz.self),
+    FuzzDriver(HidFuzz.self), FuzzDriver(InputRingFuzz.self),
   ]
 }

@@ -268,7 +268,7 @@ extension HostedMachine {
       let leaks = leaksHere || cpus[core.cpus[other]].siblingLeak.loadSeqCst() == 2
       if !hostedCoreSharingAllowed(leaks: leaks, job, core.jobs[other]) { allowed = false }
     }
-    if !allowed { state.exposures.wrappingAddSeqCst(1) }
+    if !allowed { _ = state.exposures.wrappingAddSeqCst(1) }
     return allowed
   }
 

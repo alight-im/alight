@@ -50,6 +50,9 @@ public final class HostedResetDomain: @unchecked Sendable {
   private var resets: UInt64 = 0
   private var last: HostedResetRecord?
   private var indication: HostedResetRecord?
+  /// The platform's root of trust (`RootOfTrust.swift`, section 5.2): a
+  /// reset restarts it and its non-volatile state outlives every machine.
+  public let rootOfTrust = HostedTPM()
   var entries: UInt64 = 0
   var entry: HostedKernelEntry?
   var carriedWatchdog: HostedCarriedWatchdog?
@@ -152,6 +155,7 @@ public final class HostedResetDomain: @unchecked Sendable {
     // watchdog comes back unarmed.
     entry = nil
     carriedWatchdog = nil
+    rootOfTrust.platformReset()
     if kind == .cold, let region { region.initializeMemory(as: UInt8.self, repeating: 0, count: reservedBytes) }
     // The real-time clock is battery-backed: it counts on through either.
     settleRealTime(at: counter)
