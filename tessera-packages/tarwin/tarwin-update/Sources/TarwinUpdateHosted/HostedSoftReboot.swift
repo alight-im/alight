@@ -11,12 +11,14 @@ import TarwinUpdate
 import TarwinUpdateAuthority
 
 /// The lifecycle service as soft reboot uses it: step 1's `Terminating`
-/// event and step 3's stop of every process.
+/// event, step 3's stop of every process and its undo.
 public protocol SoftRebootLifecycle {
   mutating func deliverTermination(deadline: UInt64)
   func applicationsPending() -> Bool
   mutating func waitForApplications(until deadline: UInt64)
   mutating func stopProcesses()
+  /// Let the stopped processes run again; false while some stay stopped.
+  mutating func resumeProcesses() -> Bool
 }
 
 /// The hosted machine's physical memory: the region of its reset domain,
@@ -89,6 +91,8 @@ public struct HostedSoftRebootPlatform<
   public private(set) var placedKernel: PhysicalExtent?
   private let signature = HeldSignature()
   private var random = SystemRandomNumberGenerator()
+  /// The interrupt state `maskInterrupts` found, until it is put back.
+  private var interruptState: UInt64?
 
   /// Why the machine did not make the jump the sequence asked for; nil when
   /// it did or none was asked.
@@ -170,8 +174,21 @@ public struct HostedSoftRebootPlatform<
 
   public mutating func quiesceDevices() -> Bool { devices.quiesceDevices() }
   public mutating func stopProcesses() { lifecycle.stopProcesses() }
-  public mutating func maskInterrupts() { hardware.maskInterrupts() }
+  public mutating func maskInterrupts() {
+    let found = hardware.machine.maskInterrupts()
+    if interruptState == nil { interruptState = found }
+  }
   public mutating func parkSecondaryCPUs() -> Bool { hardware.parkSecondaryCPUs() }
+
+  /// The machine resumes the CPUs this CPU parked; a parking that failed
+  /// has already let its CPUs go, and there is then nothing to resume.
+  public mutating func releaseSecondaryCPUs() { hardware.machine.resumeSecondaryCPUs() }
+  public mutating func unmaskInterrupts() {
+    guard let found = interruptState.take() else { return }
+    hardware.machine.restoreInterrupts(found)
+  }
+  public mutating func resumeProcesses() -> Bool { lifecycle.resumeProcesses() }
+  public mutating func resumeDevices() -> Bool { devices.resumeDevices() }
 
   public mutating func prepareHandoff(bootSet: UnsafeRawBufferPointer) -> SoftRebootHandoff? {
     guard let image = kernelImage(ofBootSet: bootSet), image.size != 0,

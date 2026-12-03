@@ -13,6 +13,8 @@ struct ModelRebootPlatform: SoftRebootPlatform {
   var failQuiesce = false
   var failPark = false
   var failPlacement = false
+  var processesStayStopped = false
+  var devicesStayStopped = false
   var reuseEntropy: InlineArray<8, UInt64>? = nil
   var blockAddress: UInt64 = 0x40_0000
   var blockCapacity = 4096
@@ -97,6 +99,17 @@ struct ModelRebootPlatform: SoftRebootPlatform {
     events.append("enter")
     enteredAt = blockAddress
     self.quiesceStarted = quiesceStarted
+  }
+
+  mutating func releaseSecondaryCPUs() { events.append("release") }
+  mutating func unmaskInterrupts() { events.append("unmask") }
+  mutating func resumeProcesses() -> Bool {
+    events.append("resume processes")
+    return !processesStayStopped
+  }
+  mutating func resumeDevices() -> Bool {
+    events.append("resume devices")
+    return !devicesStayStopped
   }
 }
 
@@ -336,6 +349,58 @@ struct RebootWorld {
       #expect(world.reboot() == .fullRebootRequired(expected), "case \(index)")
       #expect(world.platform.enteredAt == nil, "case \(index)")
     }
+  }
+
+  /// UP-048: what step 3 stopped runs again, in the reverse order, before
+  /// the caller is told to reboot through firmware.
+  @Test func aFailureAfterTheStopUndoesStepThreeInReverse() {
+    let cases: [(SoftRebootFailure, (inout RebootWorld) -> Void)] = [
+      (.parking, { $0.platform.failPark = true }),
+      (.placement, { $0.platform.failPlacement = true }),
+      (.bootBlock, { $0.platform.blockCapacity = 4095 }),
+    ]
+    for (index, (expected, change)) in cases.enumerated() {
+      var world = RebootWorld()
+      change(&world)
+      #expect(world.reboot() == .fullRebootRequired(expected), "case \(index)")
+      let events = world.platform.events
+      let stop = try! #require(events.firstIndex(of: "stop"))
+      let undo = events[stop...].filter {
+        ["release", "unmask", "resume processes", "resume devices"].contains($0)
+      }
+      #expect(undo == ["release", "unmask", "resume processes", "resume devices"], "case \(index)")
+    }
+  }
+
+  @Test func aQuiesceThatFailsAsksOnlyTheDevicesBack() {
+    var world = RebootWorld()
+    world.platform.failQuiesce = true
+    #expect(world.reboot() == .fullRebootRequired(.quiesce))
+    let events = world.platform.events
+    #expect(events.contains("resume devices"))
+    for never in ["stop", "mask", "park", "release", "unmask", "resume processes"] {
+      #expect(!events.contains(never), "\(never)")
+    }
+  }
+
+  @Test func aStopThatCannotBeUndoneAsksForAResetOfTheMachineAsItStands() {
+    let cases: [(SoftRebootFailure, (inout RebootWorld) -> Void)] = [
+      (.quiesce, { $0.platform.failQuiesce = true; $0.platform.devicesStayStopped = true }),
+      (.parking, { $0.platform.failPark = true; $0.platform.processesStayStopped = true }),
+      (.placement, { $0.platform.failPlacement = true; $0.platform.devicesStayStopped = true }),
+    ]
+    for (index, (expected, change)) in cases.enumerated() {
+      var world = RebootWorld()
+      change(&world)
+      #expect(world.reboot() == .resetRequired(expected), "case \(index)")
+      #expect(world.platform.enteredAt == nil, "case \(index)")
+    }
+    // Devices are asked back even when a process stays stopped.
+    var world = RebootWorld()
+    world.platform.failPark = true
+    world.platform.processesStayStopped = true
+    _ = world.reboot()
+    #expect(world.platform.events.last { $0.hasPrefix("resume") } == "resume devices")
   }
 
   @Test func theServicesTargetIsMeasuredFromTheStartOfStepThree() {

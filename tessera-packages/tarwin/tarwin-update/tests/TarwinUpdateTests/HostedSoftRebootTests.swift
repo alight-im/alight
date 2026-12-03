@@ -23,6 +23,10 @@ struct HostedApplications: SoftRebootLifecycle {
     pending -= 1
   }
   mutating func stopProcesses() { stopped = true }
+  mutating func resumeProcesses() -> Bool {
+    stopped = false
+    return true
+  }
 }
 
 struct HostedDevices: SoftRebootDevices {
@@ -31,6 +35,10 @@ struct HostedDevices: SoftRebootDevices {
   mutating func quiesceDevices() -> Bool {
     quiesced = !refuses
     return quiesced
+  }
+  mutating func resumeDevices() -> Bool {
+    quiesced = false
+    return true
   }
 }
 
@@ -67,6 +75,9 @@ final class HostedSystem {
   var devices: HostedDevices?
   var placedKernel: PhysicalExtent?
   var refusal: HostedKernelEntryRefusal?
+  /// Whether the rebooting CPU had interrupts masked when the sequence
+  /// returned.
+  var maskedAfterReboot: Bool?
   private let done = Counter()
   let work = Counter()
   private var threads: [HostedCPUThread] = []
@@ -180,6 +191,7 @@ final class HostedSystem {
       finished(platform.devices)
       placedKernel = platform.placedKernel
       refusal = platform.refusal
+      maskedAfterReboot = machine.interruptsMasked
       return outcome
     }
     guard let ran = outcome, let result = ran else { throw HostedSystemError.notRun }
@@ -301,6 +313,13 @@ final class HostedSystem {
     #expect(try system.reboot(parkBound: 20_000_000) == .fullRebootRequired(.parking))
     #expect(!system.machine.hasEnteredNextKernel)
     #expect(system.domain.kernelEntryCount == 0)
+    // What step 3 had stopped runs again for the shutdown in order (UP-048).
+    #expect(system.lifecycle?.stopped == false)
+    #expect(system.devices?.quiesced == false)
+    #expect(system.machine.parkedCPUCount == 0)
+    #expect(system.maskedAfterReboot == false)
+    let before = system.work.total
+    while system.work.total == before { usleep(100) }
     guard case .refused(.noEntry) = system.arrive() else {
       Issue.record("an entry was recorded without a jump")
       return

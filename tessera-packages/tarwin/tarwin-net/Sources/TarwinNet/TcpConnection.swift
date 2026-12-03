@@ -331,7 +331,7 @@ public struct TcpConnection: ~Copyable {
   /// session mode installs mappings from the scheduler. Retransmissions
   /// look up by sequence — a mapping, once bound, never changes (RFC 8684
   /// §3.3.1 first-copy binding).
-  private var mpMappings: [(ssn: UInt32, dsn: UInt64, length: UInt32, fin: Bool)] = []
+  private var mpMappings = MpMappingQueue()
   /// Session mode: mappings arrive from the scheduler instead of being
   /// derived linearly. Set once by composition before data flows.
   private var mpExternalMappings = false
@@ -710,7 +710,7 @@ public struct TcpConnection: ~Copyable {
     else { return nil }
     var covered = data
     var coveredLength = data.count
-    if let mapping = mpMappings.first(where: { $0.ssn == seq }) {
+    if let mapping = mpMappings.mapping(startingAt: seq) {
       guard mapping.dsn == mpSendIdsn &+ 1, !mapping.fin else { return nil }
       coveredLength = Int(mapping.length)
       if coveredLength != data.count {
@@ -890,7 +890,7 @@ public struct TcpConnection: ~Copyable {
     }
     // The table is authoritative: first-subflow entries are linear because
     // start() made them so, not because the wire format cares.
-    let entry = mpMappings.first { $0.ssn == seq }
+    let entry = mpMappings.mapping(startingAt: seq)
     // Session mode never guesses: no table entry means no mapping — but
     // the data acknowledgment rides regardless. The table entry is
     // authoritative for length and fin when present: a DATA_FIN riding
@@ -899,10 +899,7 @@ public struct TcpConnection: ~Copyable {
     // carries the connection-level fin.
     let insidePublishedMapping =
       entry == nil
-      && mpMappings.contains {
-        let offset = delta(seq, $0.ssn)
-        return offset > 0 && offset < Int($0.length)
-      }
+      && mpMappings.continuesMapping(at: seq)
     let mapping = (payloadBytes > 0 || fin) && !(mpExternalMappings && entry == nil)
       && !insidePublishedMapping
     let dsn = entry?.dsn ?? (mapping ? mpDsn(forSubflowSeq: seq) : nil)
@@ -1433,8 +1430,9 @@ public struct TcpConnection: ~Copyable {
   }
   mutating func bindFastOpenMapping(dsn: UInt64) -> Bool {
     guard mpExternalMappings, mpMappings.isEmpty, let flight = fastOpenMappingCandidate else { return false }
-    mpMappings.append((ssn: flight.sequence, dsn: dsn, length: UInt32(flight.payload.count), fin: false))
-    return true
+    return mpMappings.append(
+      MpSubflowMapping(
+        ssn: flight.sequence, dsn: dsn, length: UInt32(flight.payload.count), fin: false))
   }
   mutating func takeFastOpenPrefix() -> [UInt8] {
     var prefix: [UInt8] = []
@@ -1449,26 +1447,24 @@ public struct TcpConnection: ~Copyable {
   /// per subflow. False on any inconsistency.
   @discardableResult
   mutating func assignMapping(dsn: UInt64, payloadBytes: Int, fin: Bool) -> Bool {
-    guard mpExternalMappings, payloadBytes >= 0 else { return false }
-    mpMappings.append(
-      (ssn: next, dsn: dsn, length: UInt32(payloadBytes + (fin ? 1 : 0)), fin: fin))
-    return true
+    guard mpExternalMappings, payloadBytes >= 0, payloadBytes < Int(MpMappingRing.lengthLimit)
+    else { return false }
+    return mpMappings.append(
+      MpSubflowMapping(
+        ssn: next, dsn: dsn, length: UInt32(payloadBytes + (fin ? 1 : 0)), fin: fin))
   }
   private func unsentMappingIndex(_ mapping: MpMapping) -> Int? {
-    mpMappings.firstIndex {
-      $0.ssn == next && $0.dsn == mapping.dsn && $0.length == UInt32(mapping.dataLength)
-        && $0.fin == mapping.dataFin
-    }
+    mpMappings.index(
+      of: MpSubflowMapping(
+        ssn: next, dsn: mapping.dsn, length: UInt32(mapping.dataLength), fin: mapping.dataFin))
   }
   func hasUnsentMapping(_ mapping: MpMapping) -> Bool {
     unsentMappingIndex(mapping) != nil
   }
   mutating func shortenUnsentMapping(_ mapping: MpMapping, to length: Int) {
-    guard let index = unsentMappingIndex(mapping) else {
+    guard let index = unsentMappingIndex(mapping), mpMappings.shorten(index, to: length) else {
       preconditionFailure("unpublished mapping changed during serialized service")
     }
-    mpMappings[index].length = UInt32(length)
-    mpMappings[index].fin = false
   }
 
   private var mpAckFacts: [(hasDataAck: Bool, forData: Bool)] = []
@@ -1705,20 +1701,11 @@ public struct TcpConnection: ~Copyable {
   /// rides a TCP FIN, which does consume one subflow sequence position;
   /// a DATA_FIN attached to payload consumes no additional TCP position.
   mutating func drainMultipathSubflowAcked() -> [UInt64] {
-    var out: [UInt64] = []
-    var keep: [(ssn: UInt32, dsn: UInt64, length: UInt32, fin: Bool)] = []
-    for entry in mpMappings {
-      let span = entry.fin && entry.length > 1 ? entry.length - 1 : entry.length
-      let covered = delta(una, entry.ssn &+ UInt32(span)) >= 0
-      // Fully acknowledged entries never retransmit — the subflow owes
-      // nothing more for those positions, so the table entry is dead
-      // weight. Dropping it here is what bounds the table across a long
-      // session.
-      if covered { out.append(entry.dsn) }
-      else { keep.append(entry) }
-    }
-    mpMappings = keep
-    return out
+    // Fully acknowledged entries never retransmit — the subflow owes
+    // nothing more for those positions, so the table entry is dead
+    // weight. Dropping it here is what bounds the table across a long
+    // session.
+    mpMappings.removeAcknowledged(through: una)
   }
   /// Override the data acknowledgment emitted in DSS: the session plane's
   /// reassembly position. Session mode only.
@@ -1818,11 +1805,15 @@ public struct TcpConnection: ~Copyable {
     flight.appLimited = output.isEmpty
     flights.append(flight, data: bytes)
     if mpSendIdsn != 0, (!bytes.isEmpty || reference != nil || flags & 1 != 0), flags & 2 == 0,
-      !mpMappings.contains(where: { $0.ssn == next })
+      mpMappings.mapping(startingAt: next) == nil
     {
-      mpMappings.append(
-        (ssn: next, dsn: mpDsn(forSubflowSeq: next) ?? 0,
-         length: UInt32(bytes.count + (reference?.count ?? 0) + (flags & 1 != 0 ? 1 : 0)), fin: flags & 1 != 0))
+      let bound = mpMappings.append(
+        MpSubflowMapping(
+          ssn: next, dsn: mpDsn(forSubflowSeq: next) ?? 0,
+          length: UInt32(bytes.count + (reference?.count ?? 0) + (flags & 1 != 0 ? 1 : 0)),
+          fin: flags & 1 != 0))
+      // The flight starts at `next`, where the last mapping ended.
+      precondition(bound, "a flight's mapping follows the mappings before it")
     }
     next = next &+ UInt32(bytes.count + (reference?.count ?? 0) + (flags & 3 != 0 ? 1 : 0))
     ackPending = firstCapable

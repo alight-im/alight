@@ -1857,13 +1857,26 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     own OpenSBI the probe reports both unavailable on every hart and
     `boot.sh` ends in TARWIN-B0004 ("firmware gives supervisor mode no
     landing pads or shadow stacks").
-    **Gap:** the "in force" case has not run on a machine: no firmware
-    here enters the supervisor with menvcfg.LPE or menvcfg.SSE set.
-    `tarboot`'s own rv64 code is built without landing pads, so a chain
-    that enters it with pads enforced stops in `tarboot`'s trap vector
-    before admission. The UEFI application's refusal for this fact
+    The "in force" case: `tarboot`'s rv64 images carry landing pads
+    (decision BO-079; `soc/build.sh`, `uefi/build.sh`, checked by
+    `soc/rv64/landing-pads.sh`), and the kernel is entered through a
+    register that is no link register, so an enforcing hart demands a
+    landing pad of the kernel's first instruction. Run on QEMU 10.1
+    `virt`, `-cpu max`, OpenSBI 1.7: `soc/qemu/boot.sh` boots a fourth
+    time behind `soc/qemu/integrity-stage.S`, a chain stage that has
+    firmware switch both features on for supervisor mode before it jumps
+    to `tarboot`; the test kernel reaches `BOOT-TEST PASS` and reports
+    both enforced as it was entered (its own probe takes the
+    software-check exception a missed landing pad raises), and neither on
+    the boots without the stage. With `TARBOOT_INTEGRITY=in-force`
+    `soc/qemu/tarwin.sh` enters the composed rv64 kernel linked from main
+    on 2026-12-03 the same way, and it reaches `stage 5` twice at
+    different bases; `tests/RV64TransferProbe` passes built with landing
+    pads.
+    **Gap:** the UEFI application's refusal for this fact
     (`uefi/rv64/Machine.swift`, `hartShortfall`) is reached only through
-    the transfer probe, since QEMU's EDK II is refused earlier.
+    the transfer probe, since QEMU's EDK II is refused earlier, and no
+    UEFI firmware here runs an application with landing pads enforced.
   - §6.7: no secondary processor is started
     (`kernelSecondaryBootstrap` halts, `ArchAarch64.swift:355`); the
     gap above stands.

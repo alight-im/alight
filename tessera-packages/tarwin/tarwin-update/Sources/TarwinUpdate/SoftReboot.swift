@@ -81,6 +81,20 @@ public protocol SoftRebootPlatform: ~Copyable {
   /// information block at `blockAddress`. On hardware this does not return.
   /// `quiesceStarted` is when step 3 began, for the services-running target.
   mutating func enterKernel(blockAddress: UInt64, quiesceStarted: UInt64)
+
+  // Step 3 undone, for a soft reboot that fails after it stopped something
+  // and before the jump (UP-048). The sequence calls these in this order.
+  /// Let the secondary CPUs `parkSecondaryCPUs` parked run again, also the
+  /// ones a parking that failed as a whole left parked.
+  mutating func releaseSecondaryCPUs()
+  /// Put interrupts back as `maskInterrupts` found them.
+  mutating func unmaskInterrupts()
+  /// Let the processes `stopProcesses` stopped run again; false when some
+  /// stay stopped.
+  mutating func resumeProcesses() -> Bool
+  /// Have DeviceKit run every device `quiesceDevices` stopped, also the
+  /// ones a quiesce that failed left stopped; false when some stay stopped.
+  mutating func resumeDevices() -> Bool
 }
 
 /// DeviceKit as soft reboot uses it (step 3). `TarwinUpdateDevices` has the
@@ -89,6 +103,9 @@ public protocol SoftRebootPlatform: ~Copyable {
 public protocol SoftRebootDevices: ~Copyable {
   /// Quiesce every device; false when one would not stop.
   mutating func quiesceDevices() -> Bool
+  /// Run every device the last quiesce left stopped, whether it stopped
+  /// them all or failed part way; false while one stays stopped.
+  mutating func resumeDevices() -> Bool
 }
 
 /// The kernel's processes as soft reboot stops them (step 3).
@@ -98,6 +115,9 @@ public protocol SoftRebootProcesses: ~Copyable {
   /// Stop every process: no thread runs user code after the CPUs are
   /// parked, and none starts.
   mutating func stopProcesses()
+  /// Let the processes this stopped run again; false while some stay
+  /// stopped.
+  mutating func resumeProcesses() -> Bool
 }
 
 public enum SoftRebootAbort: Equatable, Sendable {
@@ -131,9 +151,15 @@ public enum SoftRebootOutcome: Equatable, Sendable {
   /// Applications that received the termination event may have exited.
   case aborted(SoftRebootAbort)
   /// The running kernel can no longer continue as it was: the measurement
-  /// log names the new boot set or the machine is partly stopped. The caller
-  /// reboots through firmware, which also boots the armed slot.
+  /// log names a boot set that was not entered. Whatever step 3 had stopped
+  /// runs again (devices, processes, interrupts, the other CPUs), so the
+  /// caller reboots through firmware by the shutdown in order (§26.3),
+  /// which also boots the armed slot.
   case fullRebootRequired(SoftRebootFailure)
+  /// As `fullRebootRequired`, but step 3 could not be undone: a process or
+  /// a device stays stopped. A shutdown in order cannot complete; the
+  /// caller resets the machine as it stands.
+  case resetRequired(SoftRebootFailure)
 }
 
 /// The services-running target of §29.3 step 4, in nanoseconds.
@@ -249,33 +275,54 @@ public func softReboot<
     return .aborted(.bootSetMismatch)
   }
   guard platform.extendPCR12(bootSet: bootSet, digest: digest) else {
+    platform.unloadBootSet()
     return .fullRebootRequired(.measurement)
   }
 
   // The slot's try is consumed as `tarboot` would (§6.5), while storage
   // still answers.
   guard selectProtectedBootSlot(&slots, recoveryRequested: false) == .slot(target) else {
+    platform.unloadBootSet()
     return .fullRebootRequired(.slotSelection)
   }
 
   // Step 3.
   let quiesceStarted = platform.now()
-  guard platform.quiesceDevices() else { return .fullRebootRequired(.quiesce) }
+  guard platform.quiesceDevices() else {
+    // Nothing else was stopped; the devices that did stop are asked back.
+    platform.unloadBootSet()
+    return platform.resumeDevices() ? .fullRebootRequired(.quiesce) : .resetRequired(.quiesce)
+  }
   platform.stopProcesses()
   platform.maskInterrupts()
-  guard platform.parkSecondaryCPUs() else { return .fullRebootRequired(.parking) }
+  guard platform.parkSecondaryCPUs() else { return undoStop(&platform, after: .parking) }
   guard let handoff = platform.prepareHandoff(bootSet: bootSet) else {
-    return .fullRebootRequired(.placement)
+    return undoStop(&platform, after: .placement)
   }
   guard handoff.block.count >= 4096,
     bootBlockFits(handoff.blockAddress, capacity: UInt64(handoff.block.count)),
     let info = softRebootBootInfo(
       carried: carried, producer: running.kernelTrain, slot: target,
       bootSetSize: UInt64(bootSet.count), handoff: handoff)
-  else { return .fullRebootRequired(.bootBlock) }
+  else { return undoStop(&platform, after: .bootBlock) }
   for offset in 0..<4096 {
     handoff.block[offset] = bootInfoByte(info, offset: UInt64(offset))
   }
   platform.enterKernel(blockAddress: handoff.blockAddress, quiesceStarted: quiesceStarted)
   return .entered
+}
+
+/// Step 3 in reverse, after a failure between the stop and the jump: the
+/// other CPUs, interrupts, processes and then devices, which the DeviceKit
+/// manager, a process, can only run once it runs itself. Devices are asked
+/// even when a process stays stopped, so that as much as can runs.
+private func undoStop<P: SoftRebootPlatform & ~Copyable>(
+  _ platform: inout P, after failure: SoftRebootFailure
+) -> SoftRebootOutcome {
+  platform.releaseSecondaryCPUs()
+  platform.unmaskInterrupts()
+  let processes = platform.resumeProcesses()
+  let devices = platform.resumeDevices()
+  platform.unloadBootSet()
+  return processes && devices ? .fullRebootRequired(failure) : .resetRequired(failure)
 }

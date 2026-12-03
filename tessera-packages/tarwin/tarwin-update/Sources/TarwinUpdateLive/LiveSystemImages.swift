@@ -76,7 +76,7 @@ public struct LiveSystemImages<
   public var measurements: Measure
   public var services: Services
 
-  /// Nil when `storage` is not `storageBytes` of page-aligned memory.
+  /// Nil when `storage` is not `storageBytes` of memory aligned to 8 bytes.
   public init?(
     a: M, b: M, storage: UnsafeMutableRawBufferPointer, measurements: consuming Measure,
     services: consuming Services

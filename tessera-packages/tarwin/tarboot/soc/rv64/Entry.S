@@ -11,13 +11,20 @@
 // The image is position independent: this code runs before relocation and
 // uses only PC-relative addressing; it applies the image's own
 // R_RISCV_RELATIVE records and then calls Swift.
+//
+// A chain may enter with landing pads enforced in supervisor mode
+// (menvcfg.LPE; section 5.1, decision BO-079). The image then runs as any
+// other code does there: its first instruction and every function whose
+// address it stores or passes begin with a landing pad of label 0, and
+// build.sh compiles the Swift code the same way. Where pads are not
+// enforced a landing pad does nothing.
 
         .option norvc
         .section .text.head, "ax"
         .globl  _start
 _start:
+        auipc   zero, 0                 // lpad 0: a chain may jump here expecting one
         j       tarboot_reset
-        .long   0
         .quad   0x200000                // load offset from the start of RAM
         .quad   tarboot_image_bytes     // image size including .bss and stack
         .quad   0                       // little-endian
@@ -216,19 +223,21 @@ tarboot_secondary_entry:
 // noreturn tarboot_enter_kernel(uint64_t entry, uint64_t tbib, uint64_t hart)
 // Section 6.6: a0 = hart ID, a1 = boot information block, satp = 0,
 // interrupts disabled. The instruction cache is synchronized with the image
-// just written before it is entered.
+// just written before it is entered. The jump is through t1, which is no
+// link register: where landing pads are enforced the hart itself refuses an
+// entry that is not one (decision BO-079).
         .globl  tarboot_enter_kernel
 tarboot_enter_kernel:
         csrw    sie, zero
         csrci   sstatus, 2
         fence.i
-        mv      t0, a0
+        mv      t1, a0
         mv      a0, a2
         li      a2, 0
         li      a3, 0
         li      fp, 0
         li      ra, 0
-        jr      t0
+        jr      t1
 
 // Device register access: one load or store of exactly the stated width.
         .globl  tarboot_read32

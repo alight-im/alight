@@ -15,6 +15,10 @@
 # 5. runs a set flagged `debug` on a chain in developer mode and requires the
 #    security state to say so and the kernel to find developer mode measured.
 #
+# 6. on rv64, boots once more behind a chain stage that switches landing pads
+#    and shadow stacks on for supervisor mode before tarboot runs, and
+#    requires the kernel to be entered with both in force (decision BO-079).
+#
 # Exit status 0 only then. Needs what run.sh needs, plus an OpenSSL with
 # ML-DSA (3.5 or later) as `openssl` on PATH or named by OPENSSL.
 set -eu
@@ -56,3 +60,22 @@ grep -q '^BOOT-TEST PASS' "$work/console.debug" || {
 [ "$(state "$work/console.debug")" = 7 ] || {
   echo "boot.sh: the debug set in developer mode reported another security state" >&2; exit 1; }
 echo "boot.sh: debug image and developer mode reported and measured"
+
+# Section 5.1 on rv64: the boots above entered tarboot with landing pads and
+# shadow stacks off and grantable. Behind a chain that has them in force,
+# tarboot and the kernel it enters run under them (decision BO-079).
+if [ "$arch" = rv64 ]; then
+  integrity() { sed -n 's/^ *supervisor-integrity=0*\([0-9a-fA-F]\)[[:space:]]*$/\1/p' "$1" | tr -d '\r'; }
+  [ "$(integrity "$work/console.1")" = 0 ] || {
+    echo "boot.sh: a chain that switched nothing on entered the kernel with integrity in force" >&2
+    exit 1; }
+  TARBOOT_PREBUILT=1 TARBOOT_INTEGRITY=in-force "$here/run.sh" "$set/BOOT.TIR" "$set/BOOT.SIG" \
+    "$utc" "$work" "$seconds" > "$work/console.integrity"
+  cat "$work/console.integrity"
+  grep -q '^BOOT-TEST PASS' "$work/console.integrity" || {
+    echo "boot.sh: with landing pads in force the boot did not reach the kernel's PASS" >&2; exit 1; }
+  [ "$(integrity "$work/console.integrity")" = 3 ] || {
+    echo "boot.sh: the kernel was not entered with landing pads and shadow stacks in force" >&2
+    exit 1; }
+  echo "boot.sh: booted with landing pads and shadow stacks in force"
+fi

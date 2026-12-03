@@ -92,17 +92,42 @@ struct OldKernel: SoftRebootPlatform {
     return true
   }
   mutating func stopProcesses() { steps |= 16 }
+  /// The interrupt state the mask found, until it is put back.
+  var interruptState: UInt64? = nil
   mutating func maskInterrupts() {
-    TarwinUpdateProbeMask()
+    let found = maskInterruptsSavingState()
+    if interruptState == nil { interruptState = found }
     steps |= 32
   }
   mutating func parkSecondaryCPUs() -> Bool {
     steps |= 64
     return parkSecondary()
   }
+  var refusePlacement = false
+
+  // Step 3 undone: the second processor is started again through the
+  // firmware interface and interrupts are put back as they were found. The
+  // probe has no processes and its console holds no state.
+  mutating func releaseSecondaryCPUs() {
+    if secondaryHeld() { _ = startSecondary() }
+    steps |= 128
+  }
+  mutating func unmaskInterrupts() {
+    if let found = interruptState { restoreInterrupts(found) }
+    interruptState = nil
+    steps |= 256
+  }
+  mutating func resumeProcesses() -> Bool {
+    steps |= 512
+    return true
+  }
+  mutating func resumeDevices() -> Bool {
+    steps |= 1024
+    return true
+  }
 
   mutating func prepareHandoff(bootSet: UnsafeRawBufferPointer) -> SoftRebootHandoff? {
-    guard let set = ProbeBootSet(bootSet) else { return nil }
+    guard !refusePlacement, let set = ProbeBootSet(bootSet) else { return nil }
     // A new seed: the old one stirred with the clock.
     var entropy = InlineArray<8, UInt64>(repeating: 0)
     var seed = InlineArray<3, UInt64>(repeating: 0)
@@ -161,8 +186,6 @@ struct OldKernel: SoftRebootPlatform {
     enter(jump.entry, jump.blockAddress, jump.third, jump.fourth)
   }
 }
-
-func TarwinUpdateProbeMask() { maskInterrupts() }
 
 /// The memory map the old kernel was booted with.
 func writeOldMap() -> UInt64 {
@@ -316,6 +339,15 @@ public func probeMain() -> Never {
   expect(secondaryRunning(), 29)
   put("SOFT-REBOOT-PROBE unenrolled signer and rolled-back boot set refused\n")
 
+  // Step 3 undone on this machine (UP-048): a processor parked for a jump
+  // that is not made runs again, and interrupts are as they were found.
+  kernel.maskInterrupts()
+  expect(kernel.parkSecondaryCPUs() && secondaryHeld(), 31)
+  kernel.releaseSecondaryCPUs()
+  kernel.unmaskInterrupts()
+  expect(secondaryRunning() && kernel.interruptState == nil, 32)
+  put("SOFT-REBOOT-PROBE parked processor released\n")
+
   kernel.appsPending = 1
   let outcome = softReboot(
     manifest: manifest, path: path, target: .b, running: running, carried: carried,
@@ -333,5 +365,6 @@ public func probeMain() -> Never {
     case .placement: fail(26)
     case .bootBlock: fail(27)
     }
+  case .resetRequired: fail(30)
   }
 }

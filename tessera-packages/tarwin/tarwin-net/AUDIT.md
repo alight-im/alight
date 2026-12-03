@@ -415,7 +415,9 @@ along a list in order of sending, NET-063) and `TcpPath` (the two ends
 of a connection as inline addresses, and the writer of its segments and
 their options at the cursor of a packet writer, with the checksum
 complete, seeded for offload or partial before referenced payload,
-NET-064).
+NET-064) and `MpMappings` (`MpMappingRing`: the mappings a subflow has
+bound and not seen acknowledged, in order of subflow sequence number,
+found by bisection and dropped from the head, NET-065).
 
 Not converted: every other file of `Sources/TarwinNet`. The heaviest are
 the pump and the worker (classes holding dictionaries and arrays of

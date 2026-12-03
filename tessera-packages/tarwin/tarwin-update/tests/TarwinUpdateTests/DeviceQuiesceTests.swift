@@ -104,7 +104,7 @@ private final class Step {
   var kit: SoftRebootDeviceKit<Manager>
   init(_ kit: consuming SoftRebootDeviceKit<Manager>) { self.kit = kit }
   func quiesce() -> Bool { kit.quiesceDevices() }
-  func restore() -> Bool { kit.restoreDevices() }
+  func restore() -> Bool { kit.resumeDevices() }
   var end: SoftRebootQuiesceEnd? { kit.end }
   var devicesDown: Int { kit.devicesDown }
   var devicesAsked: Int { kit.devicesAsked }
@@ -188,10 +188,37 @@ private final class Manager: DeviceManagerLink {
     }
     #expect(before(3, 2) && before(2, 1) && before(4, 1))
     #expect(manager.unansweredRequests.isEmpty)
-    // Stopped devices are not asked anything more before the jump.
+    // Stopped devices are not asked to stop again.
     #expect(!devices.quiesce())
-    #expect(!devices.restore())
     #expect(manager.posted.count == 4 && devices.end == .quiesced)
+  }
+
+  /// UP-048: a soft reboot that fails after the quiesce runs the devices
+  /// again for the shutdown in order.
+  @Test func devicesStoppedForAJumpThatWasNotMadeRunAgainProvidersFirst() throws {
+    let kernel = Kernel(tree())
+    let manager = Manager()
+    let devices = try #require(kernel.step(manager))
+    #expect(devices.quiesce())
+    // A device that does not come back holds its dependents back with it.
+    manager.resumeBehaviour[kernel.id(2)] = .refuses
+    #expect(!devices.restore())
+    #expect(devices.end == .quiesced && devices.devicesDown >= 2)
+    #expect(!manager.devices(.resume).contains(kernel.id(3)))
+    manager.resumeBehaviour = [:]
+    #expect(devices.restore())
+    #expect(devices.end == .resumed && devices.devicesDown == 0)
+    let resumed = manager.devices(.resume)
+    #expect(Set(resumed) == Set((1...4).map { kernel.id($0) }))
+    func before(_ a: UInt16, _ b: UInt16) -> Bool {
+      resumed.firstIndex(of: kernel.id(a))! < resumed.lastIndex(of: kernel.id(b))!
+    }
+    #expect(before(1, 2) && before(2, 3) && before(1, 4))
+    #expect(manager.posted.allSatisfy { $0.reason == .restart })
+    // Nothing more is asked of running devices, and they can stop again.
+    let asked = manager.posted.count
+    #expect(devices.restore() && manager.posted.count == asked)
+    #expect(devices.quiesce() && devices.end == .quiesced)
   }
 
   @Test func aDeviceThatRefusesLeavesEveryDeviceRunningAgain() throws {

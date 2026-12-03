@@ -155,9 +155,18 @@ function probe_write32
     mov %esi, (%rdi)
     ret
 
+/* Masks interrupts and returns the flags it found. */
 function probe_mask
+    pushfq
+    pop %rax
     cli
     ret
+
+function probe_unmask
+    test $0x200, %edi
+    jz 1f
+    sti
+1:  ret
 
 /* CPUID.80000001H:EDX bit 26: 1 GiB pages. */
 function probe_gigabyte_pages

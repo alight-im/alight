@@ -85,6 +85,9 @@ public enum SoftRebootQuiesceEnd: Equatable, Sendable {
   case refused(device: UInt64)
   /// A device arrived or left while the others were being stopped.
   case registryChanged
+  /// Every device was stopped and, the soft reboot having failed after
+  /// that, every one was asked to run again and answered that it does.
+  case resumed
 }
 
 /// What is kept of a quiesce that ended with devices still stopped.
@@ -92,6 +95,9 @@ struct QuiesceTransition: ~Copyable {
   var plane: DevicePowerPlane
   var shutdown: SystemShutdown
   var driver: DeviceSleepDriver
+  /// After a quiesce that stopped every device: how many of the order's
+  /// devices, from its start, have not been run again.
+  var stopped = 0
 }
 
 /// DeviceKit as soft reboot uses it, for a kernel: `quiesceDevices` stops
@@ -100,7 +106,9 @@ struct QuiesceTransition: ~Copyable {
 ///
 /// A quiesce that does not end `quiesced` asks every device it had stopped
 /// to run again, in the reverse order, before it returns; `devicesDown`
-/// says how many did not, and `restoreDevices` asks those again.
+/// says how many did not, and `resumeDevices` asks those again. After a
+/// quiesce that stopped every device, `resumeDevices` runs them all again,
+/// for a soft reboot that failed later (UP-048).
 public struct SoftRebootDeviceKit<Link: DeviceManagerLink & ~Copyable>: ~Copyable,
   SoftRebootDevices
 {
@@ -192,6 +200,10 @@ public struct SoftRebootDeviceKit<Link: DeviceManagerLink & ~Copyable>: ~Copyabl
     switch result {
     case .finished(.accepted):
       end = .quiesced
+      // Kept so that the devices can be run again if the jump is not made.
+      let stopped = plane.nodes
+      held = QuiesceTransition(
+        plane: plane, shutdown: shutdown, driver: driver, stopped: stopped)
       return true
     case .finished(.platformRefused):
       end = .registryChanged
@@ -204,22 +216,43 @@ public struct SoftRebootDeviceKit<Link: DeviceManagerLink & ~Copyable>: ~Copyabl
     return false
   }
 
-  /// Ask the devices a failed quiesce left stopped to run again, from the
-  /// first that did not. True when none is left stopped by it: `devicesDown`
+  /// Ask the devices the last quiesce left stopped to run again: after one
+  /// that stopped them all, every device, the devices others depend on
+  /// before their dependents; after one that failed, from the first that
+  /// did not come back. True when none is left stopped by it: `devicesDown`
   /// then counts only devices that answered nothing at all, which the
-  /// manager's supervisor restarts (DeviceKit.md section 8).
-  public mutating func restoreDevices() -> Bool {
+  /// manager's supervisor restarts (DeviceKit.md section 8). False leaves
+  /// the rest to be asked by the next call.
+  public mutating func resumeDevices() -> Bool {
     guard var transition = held.take() else { return end != .quiesced }
-    let result = withUnsafeMutablePointer(to: &link) { link in
-      withUnsafeMutablePointer(to: &transition.driver) { driver in
-        transition.shutdown.recover(resume: { node in
-          driver.pointee.resume(node: node, reason: .restart, link: &link.pointee)
-        })
+    var finished = false
+    if end == .quiesced {
+      let order = storage.order
+      finished = true
+      while transition.stopped > 0 {
+        guard
+          transition.driver.resume(
+            node: order[transition.stopped - 1], reason: .restart, link: &link)
+        else {
+          finished = false
+          break
+        }
+        transition.stopped -= 1
       }
+      if finished { end = .resumed }
+    } else {
+      let result = withUnsafeMutablePointer(to: &link) { link in
+        withUnsafeMutablePointer(to: &transition.driver) { driver in
+          transition.shutdown.recover(resume: { node in
+            driver.pointee.resume(node: node, reason: .restart, link: &link.pointee)
+          })
+        }
+      }
+      if case .finished = result { finished = true }
     }
     times = transition.driver.times
     devicesDown = transition.driver.requests.down
-    if case .finished = result { return true }
+    if finished { return true }
     held = consume transition
     return false
   }

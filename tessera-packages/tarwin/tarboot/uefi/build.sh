@@ -25,12 +25,14 @@ case $arch in
   # No toolchain emits PE32+ for RISC-V: the application is linked as a
   # position-independent ELF and copied out flat behind the PE32+ header
   # rv64/Entry.S writes (decision BO-071).
+  # Like the raw payload it carries landing pads, for firmware that runs
+  # with them enforced, and no jump tables (decision BO-079).
   rv64) triple=riscv64-none-none-eabi; pe=; defines=; align=-mstrict-align
-    machine="-Xcc -march=rv64gc -Xcc -mabi=lp64d -Xcc -mcmodel=medany -Xcc -mno-relax" ;;
+    machine="-Xcc -march=rv64gc_zicfilp1p0 -Xcc -menable-experimental-extensions -Xcc -fcf-protection=branch -Xcc -mabi=lp64d -Xcc -mcmodel=medany -Xcc -mno-relax -Xllvm -max-jump-table-size=0" ;;
   *) echo "build.sh: no UEFI application for $arch" >&2; exit 2 ;;
 esac
 swiftc=${EMBEDDED_SWIFTC:-$(command -v swiftc)}
-if [ -n "$pe" ]; then tools="clang lld-link"; else tools="clang ld.lld llvm-objcopy"; fi
+if [ -n "$pe" ]; then tools="clang lld-link"; else tools="clang ld.lld llvm-objcopy llvm-objdump"; fi
 for tool in $tools; do
   command -v "$tool" >/dev/null || { echo "build.sh: $tool not on PATH" >&2; exit 2; }
 done
@@ -86,6 +88,7 @@ if [ -z "$pe" ]; then
     -T "$here/$arch/application.ld" -o "$out/tarboot.elf" \
     "$out/entry.o" "$out/application.o" "$out/runtime.o"
   llvm-objcopy -O binary "$out/tarboot.elf" "$out/tarboot.efi"
+  "$here/../soc/rv64/landing-pads.sh" "$out/tarboot.elf" "$out/tarboot.efi"
   exit 0
 fi
 # Embedded Swift modules carry their bodies: the application's one LLVM

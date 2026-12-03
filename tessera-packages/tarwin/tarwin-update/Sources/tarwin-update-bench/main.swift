@@ -926,9 +926,14 @@ struct BenchLifecycle: SoftRebootLifecycle {
   func applicationsPending() -> Bool { false }
   mutating func waitForApplications(until deadline: UInt64) {}
   mutating func stopProcesses() {}
+  mutating func resumeProcesses() -> Bool { true }
 }
 struct BenchDevices: SoftRebootDevices {
   mutating func quiesceDevices() -> Bool { true }
+  mutating func resumeDevices() -> Bool { true }
+}
+struct BenchScheduler: SoftRebootThreadRelease {
+  mutating func releaseStop(thread: UInt64) -> Bool { true }
 }
 struct BenchBootSets: BootSetStore {
   let archive: [UInt8]
@@ -1067,6 +1072,18 @@ for count in [256, 4096] {
     precondition(devices.quiesceDevices() && devices.devicesDown == count)
     return UInt64(devices.devicesDown)
   }
+  // UP-048: the devices stop and, the jump not being made, run again.
+  var stopped = SoftRebootDeviceKit(
+    registry: registry, extra: UnsafeBufferPointer(start: nil, count: 0),
+    storage: SoftRebootQuiesceStorage(devices: count, dependencies: 0, memory: memory)!,
+    budget: DeviceSleepBudget(suspend: 1 << 40, resume: 1 << 40)!, link: BenchManager())!
+  measure(
+    "soft reboot device quiesce undone, \(count) devices", units: count, unit: "device"
+  ) {
+    precondition(stopped.quiesceDevices() && stopped.devicesDown == count)
+    precondition(stopped.resumeDevices() && stopped.devicesDown == 0)
+    return UInt64(count)
+  }
   memory.deallocate()
   registry.deinitialize(count: 1)
   registry.deallocate()
@@ -1126,7 +1143,8 @@ for count in [1_000, 200_000] {
   measure("processes stopped for soft reboot, \(count) jobs", units: stops, unit: "stop") {
     var stopped: UInt64 = 0
     for _ in 0..<stops {
-      var stop = SoftRebootJobStop(jobs: jobs, threads: threads, root: 1)!
+      var stop = SoftRebootJobStop(
+      jobs: jobs, threads: threads, root: 1, scheduler: BenchScheduler())!
       stop.stopProcesses()
       stopped += stop.stopped ? 1 : 0
       jobs.pointee.thaw(1)
@@ -1135,14 +1153,15 @@ for count in [1_000, 200_000] {
     return stopped
   }
   measure("processes resumed after a failed soft reboot, \(count) jobs", units: count, unit: "job") {
-    var stop = SoftRebootJobStop(jobs: jobs, threads: threads, root: 1)!
+    var stop = SoftRebootJobStop(
+      jobs: jobs, threads: threads, root: 1, scheduler: BenchScheduler())!
     stop.stopProcesses()
     for index in 0..<count {
       let thread = UInt64(index + 2) << 8
       precondition(threads.pointee.enterKernel(thread, in: jobs.pointee))
       precondition(threads.pointee.returnToUser(thread, in: jobs.pointee) == .stoppedByFreeze)
     }
-    guard case .running(let released) = stop.resumeProcesses(releaseStop: { _ in true }) else {
+    guard case .running(let released) = stop.resume() else {
       preconditionFailure()
     }
     precondition(released == count)
