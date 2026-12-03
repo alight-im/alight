@@ -81,11 +81,20 @@ private struct WorkloadThread: RoundTripKernel {
     return result.status == 0 ? (result.first, Int(result.second >> 32)) : nil
   }
 
-  mutating func reply(transaction: UInt64, response: UnsafeRawBufferPointer) -> Bool {
-    replies.call(
+  mutating func replyAndReceive(
+    transaction: UInt64, message: UnsafeMutableRawBufferPointer, responseBytes: Int
+  ) -> RoundTripNext {
+    let result = replies.call(
       TarwinCall.serviceReply,
-      [channel, transaction, address(response.baseAddress), UInt64(response.count), 0, 0]
-    ).status == 0
+      [
+        channel, transaction, address(message.baseAddress),
+        ServiceReplyWait.byteWord(count: UInt64(responseBytes), capacity: UInt64(message.count)),
+        0, ServiceReplyWait.handleWord(count: 0, capacity: 0),
+      ])
+    guard result.status == 0 else { return .failed }
+    guard result.first != 0 else { return .replied }
+    if rig.cpus[0].charging != rig.cpus[0].running { donated += 1 }
+    return .request(transaction: result.first, bytes: Int(result.second >> 32))
   }
 
   mutating func now() -> UInt64 {

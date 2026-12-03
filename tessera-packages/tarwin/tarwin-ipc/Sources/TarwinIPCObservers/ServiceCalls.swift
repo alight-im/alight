@@ -29,7 +29,8 @@ public enum ServiceCallError: Equatable {
   case internalError
 }
 
-func serviceCallFailure(_ error: ServiceCallError) -> CallResult {
+/// The LibTessera error number of `error` and the detail word it carries.
+func serviceErrorCode(_ error: ServiceCallError) -> (code: UInt32, detail: UInt64) {
   let code: UInt32
   var detail: UInt64 = 0
   switch error {
@@ -57,6 +58,11 @@ func serviceCallFailure(_ error: ServiceCallError) -> CallResult {
   case .tooManyHandles: code = 33
   case .internalError: code = 90
   }
+  return (code, detail)
+}
+
+func serviceCallFailure(_ error: ServiceCallError) -> CallResult {
+  let (code, detail) = serviceErrorCode(error)
   return CallResult(status: syscallStatus(code, 1), detail: detail)
 }
 
@@ -78,6 +84,17 @@ public enum ServiceReceiveOutcome {
 /// successful no-op for the server.
 public enum ServiceReplyOutcome {
   case replied
+  case failed(ServiceCallError)
+}
+
+/// How a Service.reply that also waits for the next request ended (IP-082).
+public enum ServiceReplyReceiveOutcome {
+  /// The reply was accepted and the next request is in the caller's buffers.
+  case received(transaction: UInt64, bytes: UInt64, handles: UInt64)
+  /// The reply was accepted as `Service.reply` accepts it; the wait for the
+  /// next request ended with this error and took no request.
+  case replied(ServiceCallError)
+  /// Nothing was replied and nothing was waited for.
   case failed(ServiceCallError)
 }
 
@@ -112,6 +129,61 @@ public protocol ServiceReplyContext {
     channel: UInt64, transaction: UInt64, response: UInt64, responseCount: UInt64,
     responseHandles: UInt64, responseHandleCount: UInt32
   ) -> ServiceReplyOutcome
+
+  /// Service.reply in its waiting form (IP-082): answer `transaction`, then
+  /// wait without a deadline for the next request on the same end, as
+  /// `Service.receive` does, in the one system call. The rights and buffers
+  /// of both halves are checked before anything is replied. A context that
+  /// also receives has this from `reply` and `receive`; one that owns the
+  /// scheduler state implements it so that the thread is waiting again by
+  /// the time the caller it answered runs.
+  mutating func replyAndReceive(
+    channel: UInt64, transaction: UInt64, response: UInt64, responseCount: UInt64,
+    responseHandles: UInt64, responseHandleCount: UInt32,
+    request: UInt64, requestCapacity: UInt64,
+    requestHandles: UInt64, requestHandleCapacity: UInt32
+  ) -> ServiceReplyReceiveOutcome
+}
+
+extension ServiceReplyContext {
+  /// A context that cannot receive has no waiting form.
+  public mutating func replyAndReceive(
+    channel: UInt64, transaction: UInt64, response: UInt64, responseCount: UInt64,
+    responseHandles: UInt64, responseHandleCount: UInt32,
+    request: UInt64, requestCapacity: UInt64,
+    requestHandles: UInt64, requestHandleCapacity: UInt32
+  ) -> ServiceReplyReceiveOutcome { .failed(.unsupported) }
+}
+
+extension ServiceReplyContext where Self: ServiceReceiveContext {
+  /// The two calls one after the other. The end is authorized for the
+  /// receive before the reply is made, so a name that cannot receive
+  /// replies nothing.
+  public mutating func replyAndReceive(
+    channel: UInt64, transaction: UInt64, response: UInt64, responseCount: UInt64,
+    responseHandles: UInt64, responseHandleCount: UInt32,
+    request: UInt64, requestCapacity: UInt64,
+    requestHandles: UInt64, requestHandleCapacity: UInt32
+  ) -> ServiceReplyReceiveOutcome {
+    if let failure = preflightReceive(channel: channel) { return .failed(failure) }
+    switch reply(
+      channel: channel, transaction: transaction, response: response,
+      responseCount: responseCount, responseHandles: responseHandles,
+      responseHandleCount: responseHandleCount)
+    {
+    case .failed(let error): return .failed(error)
+    case .replied: break
+    }
+    switch receive(
+      channel: channel, request: request, requestCapacity: requestCapacity,
+      requestHandles: requestHandles, requestHandleCapacity: requestHandleCapacity,
+      deadline: .max)
+    {
+    case .received(let transaction, let bytes, let handles):
+      return .received(transaction: transaction, bytes: bytes, handles: handles)
+    case .failed(let error): return .replied(error)
+    }
+  }
 }
 
 private func serviceInvalid() -> CallResult { serviceCallFailure(.invalidArgument) }
@@ -160,10 +232,37 @@ public struct ServiceReceiveCalls<C: ServiceReceiveContext>: CallProvider {
   }
 }
 
+/// The waiting form of Service.reply (IP-082): the bit of the last argument
+/// word that asks for it and the fields it packs into the two count words.
+public enum ServiceReplyWait {
+  /// Set in the response-handle count word: wait for the next request.
+  public static var flag: UInt64 { 1 << 63 }
+  /// The response byte count word: the reply's bytes and the buffer's room.
+  public static func byteWord(count: UInt64, capacity: UInt64) -> UInt64 {
+    capacity << 32 | count
+  }
+  /// The response-handle count word: the reply's handles and the buffer's
+  /// room, with `flag`.
+  public static func handleWord(count: UInt64, capacity: UInt64) -> UInt64 {
+    flag | capacity << 32 | count
+  }
+}
+
 /// Service.reply provider: private call 65546. Its wire shape is (channel,
 /// transaction, response pointer, response byte count, response-handle
 /// pointer, response-handle count). The response is a service wire message,
 /// so it always carries the 24-byte header even when its body is empty.
+///
+/// With `ServiceReplyWait.flag` set in the last word the call also waits
+/// for the next request (IP-082). The two buffers are then the server's
+/// message buffers: the reply is read from them and the next request is
+/// written to them. The low halves of the count words are the reply's
+/// counts and the high halves the buffers' capacities for the request. A
+/// request comes back as `Service.receive` returns it: first = transaction,
+/// second = (bytes << 32) | handles. When the reply was accepted and the
+/// wait took no request the call succeeds with first = 0 and second = the
+/// error number the wait ended with, the bytes a request needs above it
+/// for BufferTooSmall. A failed call replied nothing.
 public struct ServiceReplyCalls<C: ServiceReplyContext>: CallProvider {
   public var context: C
   public init(context: C) { self.context = context }
@@ -180,21 +279,48 @@ public struct ServiceReplyCalls<C: ServiceReplyContext>: CallProvider {
     if let failure = context.preflightReply(channel: words[0]) {
       return serviceCallFailure(failure)
     }
-    let responseCount = words[3]
-    let handleCount = words[5]
+    let wait = words[5] & ServiceReplyWait.flag != 0
+    let byteCapacity = wait ? words[3] >> 32 : 0
+    let handleCapacity = wait ? (words[5] & ~ServiceReplyWait.flag) >> 32 : 0
+    let responseCount = wait ? words[3] & 0xFFFF_FFFF : words[3]
+    let handleCount = wait ? words[5] & 0xFFFF_FFFF : words[5]
     guard words[1] != 0, (24...65_536).contains(responseCount), handleCount <= 64,
-      handleCount == 0 || words[4] & 7 == 0,
+      byteCapacity <= 65_536, handleCapacity <= 64,
+      (handleCount == 0 && handleCapacity == 0) || words[4] & 7 == 0,
       userBufferInRange(
-        words[2], responseCount, context.userRange.lowerBound, context.userRange.upperBound),
+        words[2], max(responseCount, byteCapacity), context.userRange.lowerBound,
+        context.userRange.upperBound),
       userBufferInRange(
-        words[4], handleCount &* 8, context.userRange.lowerBound, context.userRange.upperBound)
+        words[4], max(handleCount, handleCapacity) &* 8, context.userRange.lowerBound,
+        context.userRange.upperBound)
     else { return serviceInvalid() }
-    switch context.reply(
-      channel: words[0], transaction: words[1], response: words[2], responseCount: responseCount,
-      responseHandles: words[4], responseHandleCount: UInt32(handleCount))
+    guard wait else {
+      switch context.reply(
+        channel: words[0], transaction: words[1], response: words[2],
+        responseCount: responseCount, responseHandles: words[4],
+        responseHandleCount: UInt32(handleCount))
+      {
+      case .replied: return CallResult()
+      case .failed(let error): return serviceCallFailure(error)
+      }
+    }
+    switch context.replyAndReceive(
+      channel: words[0], transaction: words[1], response: words[2],
+      responseCount: responseCount, responseHandles: words[4],
+      responseHandleCount: UInt32(handleCount), request: words[2],
+      requestCapacity: byteCapacity, requestHandles: words[4],
+      requestHandleCapacity: UInt32(handleCapacity))
     {
-    case .replied: return CallResult()
-    case .failed(let error): return serviceCallFailure(error)
+    case .received(let transaction, let bytes, let handles):
+      guard transaction != 0, bytes <= byteCapacity, handles <= handleCapacity else {
+        return serviceCallFailure(.internalError)
+      }
+      return CallResult(first: transaction, second: servicePackedSize(bytes, handles))
+    case .replied(let error):
+      let (code, detail) = serviceErrorCode(error)
+      return CallResult(first: 0, second: detail << 32 | UInt64(code))
+    case .failed(let error):
+      return serviceCallFailure(error)
     }
   }
 }

@@ -44,6 +44,23 @@ private final class ServiceProviderFixture: ServiceReceiveContext, ServiceReplyC
     return replyOutcome
   }
 
+  var replyReceiveOutcome: ServiceReplyReceiveOutcome = .failed(.notFound)
+  var replyReceiveArguments: [UInt64] = []
+
+  func replyAndReceive(
+    channel: UInt64, transaction: UInt64, response: UInt64, responseCount: UInt64,
+    responseHandles: UInt64, responseHandleCount: UInt32,
+    request: UInt64, requestCapacity: UInt64,
+    requestHandles: UInt64, requestHandleCapacity: UInt32
+  ) -> ServiceReplyReceiveOutcome {
+    replyReceiveArguments = [
+      channel, transaction, response, responseCount, responseHandles,
+      UInt64(responseHandleCount), request, requestCapacity, requestHandles,
+      UInt64(requestHandleCapacity),
+    ]
+    return replyReceiveOutcome
+  }
+
   func invokeReceive(_ calls: inout ServiceReceiveCalls<ServiceProviderFixture>, _ words: [UInt64])
     -> CallResult
   {
@@ -160,5 +177,89 @@ final class ServiceCallProviderTests: XCTestCase {
     XCTAssertEqual(fixture.invokeReply(&calls, validReply).code, 26)
     fixture.replyOutcome = .failed(.tooManyHandles)
     XCTAssertEqual(fixture.invokeReply(&calls, validReply).code, 33)
+  }
+  /// The waiting form: the count words carry the reply's counts and the
+  /// buffers' capacities, and the same buffers serve both halves.
+  func testReplyThatWaitsHandsBothHalvesToTheContextAndReturnsTheRequest() {
+    let fixture = ServiceProviderFixture()
+    var calls = ServiceReplyCalls(context: fixture)
+    let words: [UInt64] = [
+      44, 9, 0x1000, ServiceReplyWait.byteWord(count: 24, capacity: 128), 0x1800,
+      ServiceReplyWait.handleWord(count: 2, capacity: 4),
+    ]
+    fixture.replyReceiveOutcome = .received(transaction: 10, bytes: 88, handles: 3)
+    let result = fixture.invokeReply(&calls, words)
+    XCTAssertEqual(result.status, 0)
+    XCTAssertEqual(result.first, 10)
+    XCTAssertEqual(result.second, 88 << 32 | 3)
+    XCTAssertEqual(fixture.replyReceiveArguments, [44, 9, 0x1000, 24, 0x1800, 2, 0x1000, 128, 0x1800, 4])
+    XCTAssertTrue(fixture.replyArguments.isEmpty)
+
+    // A request larger than the room the caller gave is never reported.
+    fixture.replyReceiveOutcome = .received(transaction: 10, bytes: 129, handles: 0)
+    XCTAssertEqual(fixture.invokeReply(&calls, words).code, 90)
+  }
+
+  /// A reply that was accepted is a success even when the wait took no
+  /// request: the server learns how the wait ended and must not reply again.
+  func testReplyThatWaitsTellsAnAcceptedReplyFromARefusedOne() {
+    let fixture = ServiceProviderFixture()
+    var calls = ServiceReplyCalls(context: fixture)
+    let words: [UInt64] = [
+      44, 9, 0x1000, ServiceReplyWait.byteWord(count: 24, capacity: 128), 0x1800,
+      ServiceReplyWait.handleWord(count: 0, capacity: 4),
+    ]
+    fixture.replyReceiveOutcome = .replied(.peerClosed)
+    var result = fixture.invokeReply(&calls, words)
+    XCTAssertEqual(result.status, 0)
+    XCTAssertEqual(result.first, 0)
+    XCTAssertEqual(result.second & 0xFFFF_FFFF, 27)
+
+    fixture.replyReceiveOutcome = .replied(.bufferTooSmall(requiredBytes: 4096))
+    result = fixture.invokeReply(&calls, words)
+    XCTAssertEqual(result.status, 0)
+    XCTAssertEqual(result.first, 0)
+    XCTAssertEqual(result.second & 0xFFFF_FFFF, 7)
+    XCTAssertEqual(result.second >> 32, 4096)
+
+    fixture.replyReceiveOutcome = .failed(.notFound)
+    result = fixture.invokeReply(&calls, words)
+    XCTAssertNotEqual(result.status, 0)
+    XCTAssertEqual(result.code, 20)
+  }
+
+  func testReplyThatWaitsChecksBothHalvesBeforeReachingTheContext() {
+    let fixture = ServiceProviderFixture()
+    var calls = ServiceReplyCalls(context: fixture)
+    fixture.replyReceiveOutcome = .received(transaction: 10, bytes: 24, handles: 0)
+    let shapes: [(bytes: UInt64, handles: UInt64, at: UInt64, handlesAt: UInt64)] = [
+      // The reply itself is malformed.
+      (ServiceReplyWait.byteWord(count: 23, capacity: 128), ServiceReplyWait.handleWord(count: 0, capacity: 0), 0x1000, 0x1800),
+      (ServiceReplyWait.byteWord(count: 24, capacity: 128), ServiceReplyWait.handleWord(count: 65, capacity: 0), 0x1000, 0x1800),
+      // The request has more room than a message can use.
+      (ServiceReplyWait.byteWord(count: 24, capacity: 65_537), ServiceReplyWait.handleWord(count: 0, capacity: 0), 0x1000, 0x1800),
+      (ServiceReplyWait.byteWord(count: 24, capacity: 128), ServiceReplyWait.handleWord(count: 0, capacity: 65), 0x1000, 0x1800),
+      // The request's room, not the reply, leaves the user range.
+      (ServiceReplyWait.byteWord(count: 24, capacity: 128), ServiceReplyWait.handleWord(count: 0, capacity: 0), 0x1FC0, 0x1800),
+      (ServiceReplyWait.byteWord(count: 24, capacity: 128), ServiceReplyWait.handleWord(count: 0, capacity: 4), 0x1000, 0x1FF0),
+      // Handle room at an address that cannot hold names.
+      (ServiceReplyWait.byteWord(count: 24, capacity: 128), ServiceReplyWait.handleWord(count: 0, capacity: 4), 0x1000, 0x1801),
+    ]
+    for shape in shapes {
+      XCTAssertEqual(
+        fixture.invokeReply(&calls, [44, 9, shape.at, shape.bytes, shape.handlesAt, shape.handles]).code, 1)
+    }
+    XCTAssertTrue(fixture.replyReceiveArguments.isEmpty)
+    XCTAssertTrue(fixture.replyArguments.isEmpty)
+    // A reply with no room for a request still waits: the wait reports what
+    // the request needs.
+    fixture.replyReceiveOutcome = .replied(.bufferTooSmall(requiredBytes: 24))
+    XCTAssertEqual(
+      fixture.invokeReply(
+        &calls,
+        [44, 9, 0x1000, ServiceReplyWait.byteWord(count: 24, capacity: 0), 0,
+         ServiceReplyWait.handleWord(count: 0, capacity: 0)]
+      ).status, 0)
+    XCTAssertEqual(fixture.replyReceiveArguments, [44, 9, 0x1000, 24, 0, 0, 0x1000, 0, 0, 0])
   }
 }

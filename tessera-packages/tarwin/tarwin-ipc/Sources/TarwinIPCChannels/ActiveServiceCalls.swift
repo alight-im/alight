@@ -432,6 +432,27 @@ public struct ActiveServiceCalls<CPU: DirectSwitchCPU & ~Copyable>: ~Copyable {
     retire: (UnsafePointer<ObjectHeader>) -> Void = { _ in },
     notify: (UnsafePointer<ObjectHeader>) -> Void = { _ in }
   ) -> ActiveServiceReply {
+    var parked: CPU.Receiver? = nil
+    return reply(
+      service: service, transaction: transaction, channel: &channel, now: now, cpu: &cpu,
+      message: message, sender: &sender, peer: peer, wait: false, parked: &parked,
+      invalidate: invalidate, retire: retire, notify: notify)
+  }
+
+  /// `reply`; with `wait` the server asks to be left waiting for its next
+  /// request on `service` (IP-082). After `.replied`, `parked` is the
+  /// receiver the scheduler parked it as, which the caller publishes
+  /// (`ServiceWaiters.adopt`) before it releases the service lock; nil when
+  /// the server was left schedulable.
+  public mutating func reply(
+    service: ServiceEnd, transaction: UInt64, channel: inout ChannelPair,
+    now: UInt64, cpu: inout CPU, message: ServiceMessage,
+    sender: inout HandleTable, peer: UnsafeMutablePointer<HandleTable>?,
+    wait: Bool, parked: inout CPU.Receiver?, invalidate: (UInt64) -> Void,
+    retire: (UnsafePointer<ObjectHeader>) -> Void = { _ in },
+    notify: (UnsafePointer<ObjectHeader>) -> Void = { _ in }
+  ) -> ActiveServiceReply {
+    parked = nil
     guard service.bound(to: channel), transaction != 0,
       let index = indexOf(service: service.service, transaction: transaction),
       slots[index].call != nil
@@ -449,8 +470,8 @@ public struct ActiveServiceCalls<CPU: DirectSwitchCPU & ~Copyable>: ~Copyable {
     if blocked { return .wouldBlock }
     let delivered = slots[index].call!.reply(
       transaction: transaction, channel: &channel, now: now, cpu: &cpu,
-      message: message, sender: &sender, peer: peer, invalidate: invalidate,
-      retire: retire, notify: notify)
+      message: message, sender: &sender, peer: peer, wait: wait, parked: &parked,
+      invalidate: invalidate, retire: retire, notify: notify)
     guard let state = slots[index].call?.state else { return .inconsistent }
     if delivered {
       clear(index)

@@ -149,6 +149,26 @@ struct DirectSwitchHarness: DirectSwitchCPU {
     return true
   }
 
+  /// Whether the scheduler parks a replying server (`replyAndWait`); false
+  /// models one that only replies.
+  var parksOnReply = true
+
+  mutating func replyAndWait(_ loan: Donation, now: UInt64, deliver: () -> Bool)
+    -> DirectSwitchReplyWait<Receiver>
+  {
+    guard parksOnReply, epoch != .max else {
+      return reply(loan, now: now, deliver: deliver) ? .replied : .failed
+    }
+    guard active == loan.source, outstanding(loan), deliver() else { return .failed }
+    let slot = loan.receiver.slot
+    slots[loan.source].executor = nil
+    slots[slot].state = .receiving
+    epoch += 1
+    slots[slot].receiveEpoch = epoch
+    return .parked(
+      Receiver(service: loan.receiver.service, thread: slots[slot].id, slot: slot, epoch: epoch))
+  }
+
   mutating func revoke(_ loan: Donation, now: UInt64) -> Bool {
     guard outstanding(loan) else { return false }
     restore(loan)

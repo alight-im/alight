@@ -43,12 +43,15 @@ private struct LoopKernel: RoundTripKernel {
     return (calls, message.count)
   }
 
-  mutating func reply(transaction: UInt64, response: UnsafeRawBufferPointer) -> Bool {
+  mutating func replyAndReceive(
+    transaction: UInt64, message: UnsafeMutableRawBufferPointer, responseBytes: Int
+  ) -> RoundTripNext {
     guard transaction == calls,
-      response.loadUnaligned(as: UInt64.self) == calls.littleEndian
-    else { return false }
-    answered = Array(response)
-    return true
+      message.loadUnaligned(as: UInt64.self) == calls.littleEndian
+    else { return .failed }
+    answered = Array(message[..<responseBytes])
+    // The one caller is waiting for this answer: no request follows it.
+    return .replied
   }
 
   mutating func now() -> UInt64 { clock }

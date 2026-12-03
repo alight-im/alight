@@ -526,8 +526,8 @@ extension KernelServiceContext: BlockingChannelCallCaller {
       if inline.handles != 0 {
         // The reply's handles waited in transit: they enter the caller's
         // table now, or are closed with the reply the call could not take.
-        let grants = areas.grants(slot)
-        let areaNames = areas.names(slot)
+        let grants = unsafe areas.grants(slot)
+        let areaNames = unsafe areas.names(slot)
         var calls = self.calls
         let installed = calls.withWriter { table, lifecycle in
           if unsafe ServiceTransit.install(
@@ -631,6 +631,29 @@ extension KernelServiceContext: ServiceReceiveContext {
     channel: UInt64, request: UInt64, requestCapacity: UInt64, requestHandles: UInt64,
     requestHandleCapacity: UInt32, deadline: UInt64
   ) -> ServiceReceiveOutcome {
+    switch serve(
+      channel: channel, replying: nil, request: request, requestCapacity: requestCapacity,
+      requestHandles: requestHandles, requestHandleCapacity: requestHandleCapacity,
+      deadline: deadline)
+    {
+    case .received(let transaction, let bytes, let handles):
+      return .received(transaction: transaction, bytes: bytes, handles: handles)
+    case .replied(let error), .failed(let error): return .failed(error)
+    }
+  }
+
+  /// `receive`, after answering `replying` when given (IP-082). A reply to a
+  /// call served on this CPU's donated context leaves the thread parked as
+  /// a receiver in the same step when the service space can (`reply` with
+  /// `wait`): the caller then runs with the server already waiting. After
+  /// any other reply the thread receives as `receive` does.
+  // Invariant: As for `receive`.
+  private mutating func serve(
+    channel: UInt64, replying: ServiceReplyOperands?, request: UInt64, requestCapacity: UInt64,
+    requestHandles: UInt64, requestHandleCapacity: UInt32, deadline: UInt64
+  ) -> ServiceReplyReceiveOutcome {
+    var input = memory
+    var replyFailure: ServiceCallError? = nil
     let services = unsafe self.services
     let channels = unsafe services.pointee.channels
     let objects = unsafe calls.space
@@ -650,8 +673,75 @@ extension KernelServiceContext: ServiceReceiveContext {
       bytes: request..<request + requestCapacity,
       names: requestHandles..<requestHandles + UInt64(requestHandleCapacity) * 8
     ) { bytes, names in
+      // How the wait the reply left the thread in ended, when it left one.
+      var parkedResume: ServiceResume? = nil
+      if let replying {
+        replyFailure = .invalidArgument
+        _ = unsafe input.withCaptured(
+          names: replying.handles..<replying.handles + UInt64(replying.handleCount) * 8,
+          bytes: replying.bytes..<replying.bytes + replying.byteCount
+        ) { replyNames, replyBytes in
+          guard let replyBytes = unsafe replyBytes else { return done() }
+          let message = unsafe ServiceMessage(bytes: replyBytes, names: replyNames)
+          var parked = false
+          let (_, resume) = machine.onCPU(deadline: .max) { cpu, index in
+            calls.withWriter { table, lifecycle in
+              // Both halves' rights, before anything is replied.
+              let (found, code) = unsafe Self.end(
+                channel, need: TarwinRights.write | TarwinRights.read, table, &lifecycle)
+              guard let header = unsafe found else {
+                replyFailure = Self.error(code)
+                return
+              }
+              // A thread that still owes itself a retained request takes
+              // that one next: it does not wait.
+              var wait: KernelServiceWait? = nil
+              if unsafe !state.pointee.retained {
+                unsafe state.pointee.size = ChannelSize()
+                unsafe wait = KernelServiceWait(
+                  bytes: bytes, names: names, size: &state.pointee.size, areaBytes: areaBytes,
+                  areaNames: areaNames, areaTransit: areaTransit)
+              }
+              let replied = unsafe channels.pointee.withPair(header, writer: buffers) { pair in
+                defer {
+                  unsafe Self.route(
+                    routing, &pair, objects, machine, routed,
+                    retire: { unsafe lifecycle.retire($0) })
+                }
+                return unsafe services.pointee.reply(
+                  endpoint: header, pair: &pair, transaction: replying.transaction,
+                  message: message, sender: &table, receiver: nil, wait: wait, cpu: &cpu,
+                  on: index, now: machine.monotonic(),
+                  invalidate: { lifecycle.invalidate($0) },
+                  retire: { unsafe lifecycle.retire($0) },
+                  notify: { unsafe publishChannelSignals(objects, machine, $0) })
+              }
+              switch replied {
+              case .switchedAndParked:
+                replyFailure = nil
+                parked = true
+              case .switched, .queued: replyFailure = nil
+              case .notFound: replyFailure = .notFound
+              case .rejected: replyFailure = .invalidArgument
+              case .wouldBlock: replyFailure = .shouldWait
+              case .failed(let status): replyFailure = serviceError(status)
+              case .inconsistent: replyFailure = .internalError
+              case nil: replyFailure = .invalidHandle
+              }
+            }
+          }
+          if parked { parkedResume = resume }
+          return done()
+        }
+        guard replyFailure == nil else { return done() }
+      }
       while outcome == nil {
-        let (_, resume) = machine.onCPU(deadline: deadline) { cpu, index in
+        var resume = ServiceResume.resumed
+        if let ended = parkedResume {
+          resume = ended
+          parkedResume = nil
+        } else {
+          resume = machine.onCPU(deadline: deadline) { cpu, index in
           calls.withWriter { table, lifecycle in
             let (found, code) = unsafe Self.end(channel, need: TarwinRights.read, table, &lifecycle)
             guard let header = unsafe found else {
@@ -698,6 +788,7 @@ extension KernelServiceContext: ServiceReceiveContext {
             case nil: outcome = .failed(.invalidHandle)
             }
           }
+          }.1
         }
         guard outcome == nil else { break }
         // The thread was parked and runs again.
@@ -724,8 +815,16 @@ extension KernelServiceContext: ServiceReceiveContext {
     if unsafe !state.pointee.retained { unsafe state.pointee.size = ChannelSize() }
     self.calls = calls
     settle()
-    guard written != nil, let outcome else { return .failed(.invalidArgument) }
-    return outcome
+    if let replyFailure { return .failed(replyFailure) }
+    switch outcome {
+    case .received(let transaction, let bytes, let handles):
+      return .received(transaction: transaction, bytes: bytes, handles: handles)
+    case .failed(let error): return replying == nil ? .failed(error) : .replied(error)
+    case nil:
+      // The request buffers were refused before anything ran.
+      _ = written
+      return .failed(.invalidArgument)
+    }
   }
 
   /// Give the running thread the request in its message area: install the
@@ -809,6 +908,15 @@ extension KernelServiceContext: ServiceReceiveContext {
 
 // MARK: Service.reply
 
+/// The reply half of a Service.reply that waits.
+private struct ServiceReplyOperands {
+  var transaction: UInt64
+  var bytes: UInt64
+  var byteCount: UInt64
+  var handles: UInt64
+  var handleCount: UInt32
+}
+
 extension KernelServiceContext: ServiceReplyContext {
   public mutating func preflightReply(channel: UInt64) -> ServiceCallError? {
     let code = check(channel, need: TarwinRights.write)
@@ -857,7 +965,7 @@ extension KernelServiceContext: ServiceReplyContext {
               notify: { unsafe publishChannelSignals(objects, machine, $0) })
           }
           switch replied {
-          case .switched, .queued: outcome = .replied
+          case .switched, .switchedAndParked, .queued: outcome = .replied
           case .notFound: outcome = .failed(.notFound)
           case .rejected: outcome = .failed(.invalidArgument)
           case .wouldBlock: outcome = .failed(.shouldWait)
@@ -873,6 +981,25 @@ extension KernelServiceContext: ServiceReplyContext {
     self.calls = calls
     settle()
     return outcome
+  }
+
+  /// Answer `transaction` and wait for the next request in one system call
+  /// (IP-082). The request buffers are made writable before the reply, so
+  /// buffers that are not fail the call with nothing replied.
+  // Invariant: As for `receive`.
+  public mutating func replyAndReceive(
+    channel: UInt64, transaction: UInt64, response: UInt64, responseCount: UInt64,
+    responseHandles: UInt64, responseHandleCount: UInt32,
+    request: UInt64, requestCapacity: UInt64,
+    requestHandles: UInt64, requestHandleCapacity: UInt32
+  ) -> ServiceReplyReceiveOutcome {
+    serve(
+      channel: channel,
+      replying: ServiceReplyOperands(
+        transaction: transaction, bytes: response, byteCount: responseCount,
+        handles: responseHandles, handleCount: responseHandleCount),
+      request: request, requestCapacity: requestCapacity, requestHandles: requestHandles,
+      requestHandleCapacity: requestHandleCapacity, deadline: .max)
   }
 }
 

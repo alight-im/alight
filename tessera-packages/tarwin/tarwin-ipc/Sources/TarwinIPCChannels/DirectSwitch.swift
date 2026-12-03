@@ -26,6 +26,18 @@ public protocol DirectSwitchDonation {
   var caller: UInt64 { get }
 }
 
+/// How `DirectSwitchCPU.replyAndWait` ended.
+public enum DirectSwitchReplyWait<Receiver: DirectSwitchReceiver> {
+  /// `deliver` failed or the loan is not outstanding: nothing changed.
+  case failed
+  /// The reply is published and the caller runs, as after `reply`: the
+  /// server thread is ordinarily schedulable and waits for nothing.
+  case replied
+  /// The reply is published, the caller runs and the server thread is
+  /// parked as a receiver of the loan's service, as after `waitForService`.
+  case parked(Receiver)
+}
+
 public protocol DirectSwitchCPU: ~Copyable {
   associatedtype Receiver: DirectSwitchReceiver
   associatedtype Donation: DirectSwitchDonation where Donation.Receiver == Receiver
@@ -64,8 +76,27 @@ public protocol DirectSwitchCPU: ~Copyable {
   /// scheduler or message state may change.
   mutating func reply(_ loan: Donation, now: UInt64, deliver: () -> Bool) -> Bool
 
+  /// `reply`, leaving the server thread parked as a receiver of the service
+  /// it was serving (`loan.receiver.service`) instead of schedulable: the
+  /// server replied and asked to wait for its next request in one system
+  /// call (IP-082), so the next call on this CPU finds it waiting without
+  /// the server having run in between. The caller keeps the service lock
+  /// held until the returned token is published. A scheduler without the
+  /// operation replies and returns `.replied`; the server then waits when
+  /// it next runs.
+  mutating func replyAndWait(_ loan: Donation, now: UInt64, deliver: () -> Bool)
+    -> DirectSwitchReplyWait<Receiver>
+
   /// Revoke an outstanding donation without delivering a reply. This is the
   /// cancellation, deadline and peer-death path; a late reply must find no
   /// outstanding loan and cannot publish data to the caller.
   mutating func revoke(_ loan: Donation, now: UInt64) -> Bool
+}
+
+extension DirectSwitchCPU where Self: ~Copyable {
+  public mutating func replyAndWait(_ loan: Donation, now: UInt64, deliver: () -> Bool)
+    -> DirectSwitchReplyWait<Receiver>
+  {
+    reply(loan, now: now, deliver: deliver) ? .replied : .failed
+  }
 }
