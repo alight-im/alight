@@ -37,6 +37,7 @@ the A.3 argument block), enters once, and decodes the result.
 | `Network.swift` | Endpoints; a datagram's transmit time (section 21.5, LT-024) |
 | `Streams.swift` | Devices and streams |
 | `Hypervisor.swift` | The hypervisor domain (sections 23.3 and 33 rule 5): virtual machines, guest memory, dirty log, interrupts, virtual CPUs, register sets, typed exits (LT-025 to LT-028) |
+| `DeviceKit.swift` | The kernel side of DeviceKit (sections 19 and 22, LT-030): the fifteen train-private device calls for slots, register ranges, DMA buffers, interrupt completion and fences |
 | `Power.swift` | Power record, the power page, wake locks |
 | `Random.swift` | Per-thread generators with reseed on a generation change |
 | `Diagnostics.swift` | Log, trace, crash reporter, debug, `System.info` |
@@ -71,6 +72,14 @@ kernel's providers for them (`TarwinHVCalls`) over its handle table, exit
 wire, register banks, exit completion and idle-aware run (`TarwinHV`); the
 guest and stage-two hardware are a script of exits and a set of dirty pages
 (`HypervisorKernel.swift`).
+`DeviceKernelTests` drives the fifteen device calls through the kernel's
+providers for them (`TarwinDevice`, `TarwinGPU.FenceCalls`). Register ranges
+are listed and mapped over the kernel's job tree, handle table and hardware
+registry; configuration access, power, reset and interrupt completion run
+over its handle table, write filter and power and reset controllers. For
+interrupt inventory, vector allocation, the IOMMU domain, doorbell grants,
+DMA buffers and firmware calls the provider decodes the words and the test
+answers its locked query, whose type is opaque outside `TarwinDevice`.
 `PortKernelTests` creates plain and ring-backed ports in the kernel's port
 pool (`TarwinIPCKernel`), posts to them, waits and sleeps on them, and
 submits operations through the rings in a Memory object: completions of
@@ -160,7 +169,9 @@ Both need `swiftc`, `clang`, `ld.lld` and `llvm-objcopy` on `PATH` (or
 prints the user-side cost per operation (marshalling, wire format, path
 check, entitlement lookup, uncontended lock, shared-page reads, serving a
 call, TLS layout, a whole thread spawn with its reclaim, a virtual CPU's
-exit decode and a dirty log per page from 16 MiB to 64 GiB of guest memory).
+exit decode, a dirty log per page from 16 MiB to 64 GiB of guest memory,
+and the device calls, with an interrupt inventory and a vector allocation
+from one handle to 2048).
 
-Choices made where the specification is silent are LT-001 to LT-029 in
+Choices made where the specification is silent are LT-001 to LT-030 in
 `../docs/decisions.md`.

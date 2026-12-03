@@ -779,6 +779,12 @@ let hostSuiteEntries: [HostSuiteEntry] = [
     "trfs.kernel", suite: "storage", package: "trfs/kernel",
     filter: "TRFSKernelTests", relatedCases: storageCases),
   HostSuiteEntry(
+    "fuzz.virtio", suite: "devices", package: "conformance/fuzz", filter: "VirtioFuzzTests",
+    relatedCases: deviceCases),
+  HostSuiteEntry(
+    "drivers.pinctrl", suite: "devices", package: "drivers/pinctrl",
+    filter: "PinctrlSingleTests", relatedCases: deviceCases),
+  HostSuiteEntry(
     "fuzz.input", suite: "devices", package: "conformance/fuzz", filter: "InputFuzzTests",
     relatedCases: deviceCases),
   HostSuiteEntry(

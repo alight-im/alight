@@ -411,4 +411,62 @@ do {
   decoded &+= seen &+ hypervisor.gate.entries
 }
 
+// The device bank (sections 19 and 22). The gate answers as the kernel
+// would, without writing handles: what is measured is the library's cost
+// per entry, and that an inventory or a vector allocation costs the same
+// whether it asks for one handle or an MSI-X table's worth, since the
+// kernel writes the caller's handle words in place.
+struct DeviceBenchGate: NativeGate {
+  let isa = CallISA.aarch64
+  var entries: UInt64 = 0
+  mutating func enter(number: UInt64, registers: CallRegisters) -> CallResult {
+    entries &+= 1
+    return CallResult(first: registers[1] &+ entries, second: registers[3])
+  }
+}
+
+do {
+  var device = LibTessera(gate: DeviceBenchGate())
+  var seen: UInt64 = 0
+  measure("interrupt completion", iterations: iterations) { _ in
+    try? device.interruptComplete(Handle(raw: 6))
+  }
+  measure("fence signal", iterations: iterations) { i in
+    try? device.fenceSignal(Handle(raw: 8), value: UInt64(i))
+  }
+  measure("config read (32 bits)", iterations: iterations) { i in
+    if let value = try? device.deviceSlotConfigRead(
+      Handle(raw: 5), offset: UInt64(i & 0x3ff) << 2, width: .doubleWord)
+    {
+      seen &+= UInt64(value)
+    }
+  }
+  measure("DMA buffer creation", iterations: iterations) { i in
+    if let buffer = try? device.dmaBufferCreate(
+      domain: Handle(raw: 7), memory: Handle(raw: 9), offset: UInt64(i) << 12, length: 1 << 16,
+      access: .both)
+    {
+      seen &+= buffer.deviceAddress
+    }
+  }
+  for count in [1, 64, DeviceWire.interrupts] {
+    var handles = [Handle](repeating: .invalid, count: count)
+    handles.withUnsafeMutableBufferPointer { handles in
+      measure("allocation of \(count) vectors", iterations: iterations) { _ in
+        if let written = try? device.deviceSlotAllocateVectors(
+          Handle(raw: 5), count: count, into: handles)
+        {
+          seen &+= UInt64(written)
+        }
+      }
+      measure("inventory of \(count) interrupts", iterations: iterations) { _ in
+        if let found = try? device.deviceSlotInterrupts(Handle(raw: 5), into: handles) {
+          seen &+= UInt64(found.total)
+        }
+      }
+    }
+  }
+  decoded &+= seen &+ device.gate.entries
+}
+
 print("checksum \(tessera.gate.sum &+ decoded)")
