@@ -13027,6 +13027,20 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   or maps a ring's storage and cursors into a process, and nothing
   delivers a session's sample records to its owner; the counter unit and
   the signature check are the test's. Host evidence only.
+- After 7424: `Sources/LibTesseraNative/TraceRing.swift` adds the writing
+  end of a thread's trace ring (section 28.2, "user trace events written
+  by LibTessera's `Trace` calls into per-thread rings without system
+  calls"; LT-037): `ThreadTraceRing` has the six `Trace` operations, takes
+  the time from the time page and never enters the kernel, and
+  `TraceEnableMap` is the shared bitmap of LibTessera section 20.1, one
+  bit per category by a fixed hash of its name. `TraceRingTests.swift`
+  holds it to `tarwin-trace`'s `parseUserTraceRecord`,
+  `encodeUserTraceRecord`, `userTraceShape` and the geometry of
+  `UserTraceProducer`. **Gap that remains:** nothing maps a ring, its
+  counts or the bitmap into a process, no trace service reads one or sets
+  a bit, and how a thread is told where they are is still open question
+  36; the test owns the bitmap and the count read. Host evidence, and
+  `check-embedded.sh` for the three targets.
   (Read against its sources at 7266 and stands: `Performance.swift:66`
   to `:101`, `PerformanceSample` `:119`; `Probes.swift:38`
   `probeAttach`, `:68` `ProbeRingReader`; `InstrumentCalls` at
@@ -14888,6 +14902,13 @@ is the later reading.
    of LibTessera and of the trace service. Until one is made, the
    sentence of §28.2 has no conforming implementation and the calls
    have no text in Tarwin.md.
+   Since LT-037 LibTessera has the user side: a writer for the
+   per-thread ring of `tarwin-trace` and a category bitmap with a fixed
+   rule from name to bit (`libtessera/Sources/LibTesseraNative/TraceRing.swift`).
+   That settles the ring as per thread, the record and the bitmap rule.
+   Still open: who maps the ring, its counts and the bitmap and how the
+   thread learns their addresses, and the six calls remain for a thread
+   without a ring.
 
 37. What `tessera.network.local` allows. §21.3 rule 1 says
    "`tessera.network.local` for link-local and multicast discovery".
