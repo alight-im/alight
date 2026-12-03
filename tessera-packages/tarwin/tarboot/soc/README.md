@@ -15,6 +15,13 @@ logic is the `Tarboot` library; this folder holds what makes it a program.
   `Main.swift` (processor admission, the hold on the other processors, the
   restart and the kernel entry of that architecture). The aarch64 image is
   entered at EL2; the rv64 image in HS-mode by SBI firmware.
+- `RootOfTrust.swift`: the root of trust the device tree names, a TPM 2.0
+  behind a TIS window or a SoC secure element implementing DICE behind its
+  mailbox (`tarwin,secure-element`; decision BO-080), and what the sequence
+  asks of either: entropy, the protected slot state, the anti-rollback
+  floor, the measurement. The element path is tested on the hosted
+  machine's secure element (`../tests/SecureElement`); QEMU has no such
+  part, so `qemu/` boots the TPM path.
 - `Console.swift`, `Runtime.swift`: PL011 or 16550 console and the TPM's
   memory-mapped FIFO window; the few C symbols Embedded Swift expects.
 - `build.sh <aarch64|rv64> <output directory>`: builds `tarboot.img`, for

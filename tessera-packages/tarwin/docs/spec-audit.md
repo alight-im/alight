@@ -1198,7 +1198,9 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   a secure element states it as a protocol or an opaque reference
   (`tarwin-panic/Sources/TarwinPanic/Recovery.swift:47`,
   `tarwin-security/Sources/TarwinSecurity/VolumeKeys.swift:155`); there is
-  no mailbox driver behind either.
+  no mailbox driver behind either. (BO-080 adds the driver,
+  `tarwin-boot/Sources/TarwinBoot/SecureElement.swift`, and `tarboot`'s
+  raw payload uses it; these two are not bound to it.)
 - **Gap, §4.2 ("UEFI runtime services"):** no kernel package calls a
   runtime service (variables, time, reset, capsule); the UEFI code is
   `tarboot`'s use of boot services before the handoff.
@@ -1293,7 +1295,13 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     (`tarwin-panic/Sources/TarwinPanic/Recovery.swift:47`,
     `tarwin-panic/recovery/Sources/TarwinPanicRecovery/Erase.swift:8`,
     `tarwin-security/Sources/TarwinSecurity/VolumeKeys.swift:155`),
-    with no mailbox driver behind any of them. "UEFI runtime
+    with no mailbox driver behind any of them. Since BO-080 there is a
+    driver, `SecureElementMailbox`
+    (`tarwin-boot/Sources/TarwinBoot/SecureElement.swift`), used by
+    `tarboot`'s raw payload (`tarboot/soc/RootOfTrust.swift`) and run
+    against the hosted machine's secure element in
+    `tarboot/tests/SecureElement`; the three places above are not yet
+    bound to it, and that part of the gap stands. "UEFI runtime
     services": the only sources that read the runtime-services table
     are `tarboot`'s (`tarboot/Sources/Tarboot/FirmwareExit.swift:195`,
     `FirmwareSecurity.swift`, `uefi/Support.swift`), before the
@@ -1450,7 +1458,8 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     `tarboot` observes, and the root of trust is a TPM 2.0 only
     (`soc/aarch64/Main.swift:225`, "no TPM 2.0 root of trust"): "a SoC
     secure element implementing DICE" is not accepted as one there,
-    although `tarwin-boot/Sources/TarwinBoot/Dice.swift` exists.
+    although `tarwin-boot/Sources/TarwinBoot/Dice.swift` exists. (The
+    root-of-trust half is closed by BO-080; see the re-read below.)
 - §5.2 ("A device not behind an IOMMU is never given to a driver"), read
   at 2604: a registry record's IOMMU group is optional
   (`tarwin-device/Sources/TarwinDevice/HardwareRegistry.swift:59`), and
@@ -1504,6 +1513,17 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     is at `:209` ("no TPM 2.0 root of trust"), followed by "the
     platform does not meet section 5.2" (`:225`). No DICE secure
     element is accepted there; the gap stands.
+  - Root of trust, closed in code by BO-080: the payload opens a TPM
+    or, without one, a SoC secure element implementing DICE
+    (`tarboot/soc/RootOfTrust.swift`, `PayloadRoot.open`), found by a
+    `tarwin,secure-element` node; the floor is its counter 0, the slot
+    state its counter 1, the measurement one `derive`
+    (`tarboot/Sources/Tarboot/SoCSecureElement.swift`). Tests:
+    `tarboot/tests/SecureElement` against the hosted machine's secure
+    element, `SoCSecureElementTests`. **Gap:** not booted on a
+    machine: QEMU has no such part, so the element path of the payload
+    is compiled for aarch64 and rv64 only. The declared IOMMU,
+    verified-boot and storage rows are unchanged.
   - §5.1, kernel side: unchanged. `supportsTarwin` of a processor set
     is read by one source outside the architecture packages and tests,
     `tessera/build/tarwin-kernel/Sources/TarwinKernel/ArchAarch64.swift:65`.
@@ -1851,7 +1871,13 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     `:59` (`slotMismatch`), charged to the slot by `chargeRefusedBootSet`
     at `UEFIKernelBoot.swift:310`, `:390` and `soc/aarch64/Main.swift:131`.
   - §6.4 rule 1, DICE: `deriveDiceCompoundID` is called by
-    `tarboot/Sources/Tarboot/ProtectedBootAdmission.swift:223`.
+    `tarboot/Sources/Tarboot/ProtectedBootAdmission.swift:223`. On the
+    raw payload with a secure element the derivation is the part's own,
+    with the same input (`measureSoCBootSet(secureElement:)`,
+    `tarboot/Sources/Tarboot/SoCSecureElement.swift`, BO-080); the
+    hosted element's attestation check and measurement chain confirm
+    the input in `tarboot/tests/SecureElement`. §6.5 rule 3 ("or the
+    secure element"): `advanceConfirmedBootFloor(for:store:secureElement:)`.
   - §6.4 rule 2 ("The kernel extends PCR 10 with each early process's
     image hash before running it"): the one caller of `measureEarlyProcess`
     outside tests is `tessera/build/tarwin/Sources/TarwinW1Bootstrap/InitMeasurement.swift:37`
@@ -15539,7 +15565,10 @@ is the later reading.
    (rule 2, the success flag) and the update service (§29.1, arming a
    slot) would have to hold; the index of BO-012 is written by anyone
    who can reach the TPM and knows its authorization value, which on
-   the raw payload is empty (`tarboot/soc/Boot.swift:230`). Not
+   the raw payload is empty (`tarboot/soc/RootOfTrust.swift:103`). On a
+   raw payload whose root of trust is a secure element the state is a
+   monotonic counter of the element (BO-080), which anyone who can
+   reach the mailbox can raise and nobody can lower. Not
    changed in the specification: whether rule 1 means a UEFI variable
    wherever there is UEFI, or any storage firmware and the kernel can
    write and nothing else can, and who besides `tarboot`, the kernel
