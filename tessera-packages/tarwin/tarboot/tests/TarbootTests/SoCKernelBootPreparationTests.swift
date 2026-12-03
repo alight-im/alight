@@ -14,13 +14,15 @@ private func soCSingleX64ProcessorHold() -> SecondaryProcessorHold {
   return .x64(admitted)
 }
 
-private func soCRealDigestArchive(extraMembers: [InventoryMember]) -> ArchiveBytes {
+private func soCRealDigestArchive(extraMembers: [InventoryMember], overlayPaths: [String] = [])
+  -> ArchiveBytes
+{
   var archive = inventoryArchive(extraMembers: extraMembers)
   var scratch = BootBlake3Scratch()
   for path in [
     "kernel", "boot.json", "tessera.init", "devicekit.manager", "LibTessera",
     "system.trfs.root", "drivers/nvme", "drivers/ufs",
-  ] {
+  ] + overlayPaths {
     let name = ArchiveBytes(data: Array(path.utf8), size: UInt64(path.utf8.count))
     let member = findBootMember(archive, name: name)
     guard member.validArchive, member.found,
@@ -38,14 +40,18 @@ private struct SoCPreparationFixture {
   var nvme: [UInt8]
   var ufs: [UInt8]
 
-  init(nativeMembers: [InventoryMember]? = nil) {
+  init(nativeMembers: [InventoryMember]? = nil, overlays: [[UInt8]] = []) {
     kernel = kernelImageFixture()
     let drivers = validInventoryDrivers()
     nvme = drivers.nvme
     ufs = drivers.ufs
     archive = soCRealDigestArchive(
       extraMembers: (nativeMembers ?? bootSetNativeImageMembers())
-        + [InventoryMember(path: "kernel", payload: kernel)])
+        + [InventoryMember(path: "kernel", payload: kernel)]
+        + overlays.enumerated().map {
+          InventoryMember(path: "dtoverlays/\($0.offset)", payload: $0.element)
+        },
+      overlayPaths: overlays.indices.map { "dtoverlays/\($0)" })
   }
 }
 
@@ -75,6 +81,11 @@ private func withSoCKernelBootResult(
       let archive = UnsafeRawBufferPointer(
         rebasing: physical[0x1000..<(0x1000 + originalArchive.count)])
       let bootSet = SoCMemorySpan(base: 0x1000, length: 0x20000)
+      // The handed-over tree: an opened tree in its pinned page.
+      soCPlatformTree.withUnsafeBytes { source in
+        _ = openDeviceTree(
+          source, into: UnsafeMutableRawBufferPointer(rebasing: physical[0x21000..<0x22000]))
+      }
       let deviceTreePin = SoCMemorySpan(base: 0x21000, length: 0x1000)
       let bootInformation = SoCMemorySpan(base: 0x22000, length: 0x4000)
       var pinnedValues = [bootSet, deviceTreePin]
@@ -86,7 +97,7 @@ private func withSoCKernelBootResult(
               memoryBanks: banks,
               reservations: empty,
               pinned: pinned,
-              deviceTree: SoCMemorySpan(base: 0x21000, length: 64),
+              deviceTree: SoCMemorySpan(base: 0x21000, length: 0x1000),
               bootSet: bootSet,
               bootInformation: bootInformation,
               pageSize: 0x1000,
@@ -112,6 +123,9 @@ private func withSoCKernelBootResult(
                               return UnsafeMutableRawBufferPointer(
                                 rebasing: physical[lower..<(lower + Int(bytes))])
                             }
+                          let overlayScratch = UnsafeMutableRawBufferPointer.allocate(
+                            byteCount: 16384, alignment: 8)
+                          defer { overlayScratch.deallocate() }
                           let result = prepareMeasuredKernelBootOnSoC(
                             platform: admittedTestPlatform(),
                             processorHold: soCSingleX64ProcessorHold(),
@@ -160,7 +174,8 @@ private func withSoCKernelBootResult(
                               events.append("floor")
                               if case .normal(.a, _) = admission { return true }
                               return false
-                            })
+                            },
+                            overlayScratch: overlayScratch)
                           body(result)
                         }
                       }
@@ -174,6 +189,46 @@ private func withSoCKernelBootResult(
       }
     }
   }
+}
+
+/// A flattened device tree of nested single-child nodes: each level is a
+/// name with its properties, the last level the innermost node.
+private func flattenedTree(_ levels: [(name: String, properties: [(String, [UInt8])])]) -> [UInt8] {
+  func word(_ value: Int) -> [UInt8] {
+    [UInt8(value >> 24 & 0xff), UInt8(value >> 16 & 0xff), UInt8(value >> 8 & 0xff), UInt8(value & 0xff)]
+  }
+  var structure: [UInt8] = []
+  var strings: [UInt8] = []
+  func pad() { while structure.count & 3 != 0 { structure.append(0) } }
+  for level in levels {
+    structure += word(1) + Array(level.name.utf8) + [0]
+    pad()
+    for (name, value) in level.properties {
+      structure += word(3) + word(value.count) + word(strings.count) + value
+      pad()
+      strings += Array(name.utf8) + [0]
+    }
+  }
+  for _ in levels { structure += word(2) }
+  structure += word(9)
+  let structureOffset = 56
+  let stringsOffset = structureOffset + structure.count
+  return word(0xd00d_feed) + word(stringsOffset + strings.count) + word(structureOffset)
+    + word(stringsOffset) + word(40) + word(17) + word(16) + word(0) + word(strings.count)
+    + word(structure.count) + [UInt8](repeating: 0, count: 16) + structure + strings
+}
+
+/// The platform's tree the SoC chain supplied: one disabled serial port.
+private let soCPlatformTree = flattenedTree([
+  ("", []), ("soc", []), ("serial@9000000", [("status", Array("disabled".utf8) + [0])]),
+])
+
+/// An overlay whose one fragment sets `status` of the node at `path`.
+private func statusOverlay(path: String, status: String) -> [UInt8] {
+  flattenedTree([
+    ("", []), ("fragment@0", [("target-path", Array(path.utf8) + [0])]),
+    ("__overlay__", [("status", Array(status.utf8) + [0])]),
+  ])
 }
 
 @Test func soCKernelBootPublishesMapAndBootInfoBeforeInstallingKernel() {
@@ -333,4 +388,45 @@ private struct SoCTransferPhysicalMemory: ByteSource {
     cacheCleanToPointOfCoherency: { _ in reached = true; return true }
   ) { _, _ in reached = true; return true } == .refused)
   #expect(!reached)
+}
+
+@Test func soCKernelBootHandsOverTheTreeWithTheBootSetOverlaysMerged() {
+  let fixture = SoCPreparationFixture(overlays: [
+    statusOverlay(path: "/soc/serial@9000000", status: "reserved"),
+    statusOverlay(path: "/soc/serial@9000000", status: "okay"),
+  ])
+  var events: [String] = []
+  var memory: [UInt8] = []
+  var prepared: PreparedSoCKernelBoot?
+  withSoCKernelBootResult(fixture, events: &events, memory: &memory) { result in
+    guard case .prepared(let value) = result else {
+      Issue.record("expected prepared raw-SoC kernel boot, got \(String(describing: result))")
+      return
+    }
+    prepared = value
+  }
+  // The kernel is handed the tree in the layout's extent, and what it reads
+  // there is the platform's tree as the overlays, applied in member order,
+  // leave it.
+  #expect(prepared?.bootInfo.deviceTree == 0x21000)
+  memory.withUnsafeBytes { physical in
+    let tree = UnsafeRawBufferPointer(rebasing: physical[0x21000..<0x22000])
+    let status = deviceTreeProperty(tree, path: "/soc/serial@9000000", name: "status")
+    #expect(status.map { Array($0) } == Array("okay".utf8) + [0])
+  }
+  #expect(Array(memory[0x26000..<0x26004]) == [1, 2, 3, 4])
+}
+
+@Test func soCKernelBootRefusesABootSetWhoseOverlayDoesNotApplyBeforeInstallingAnything() {
+  let fixture = SoCPreparationFixture(overlays: [
+    statusOverlay(path: "/soc/absent@0", status: "okay")
+  ])
+  var events: [String] = []
+  var memory: [UInt8] = []
+  var refused = false
+  withSoCKernelBootResult(fixture, events: &events, memory: &memory) { result in
+    if case .deviceTreeOverlayRefused = result { refused = true }
+  }
+  #expect(refused)
+  #expect(memory[0x26000...].allSatisfy { $0 == 0xa5 })
 }

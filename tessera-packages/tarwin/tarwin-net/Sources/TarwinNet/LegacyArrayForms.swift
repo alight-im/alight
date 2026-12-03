@@ -1690,3 +1690,278 @@ public struct NetInterface: Equatable, Sendable {
     withAddresses { $0.sourceAddress(family: family, at: now) }?.bytes
   }
 }
+
+// MARK: - Application policy (growing form of ApplicationPolicyTable.swift)
+
+/// The policy state of a worker while it still allocates: an
+/// `ApplicationPolicyTable` in words this owns, moved into storage twice
+/// the size when an endpoint or an application does not fit.
+struct ApplicationPolicyState {
+  private var words: [UInt64]
+
+  init() {
+    words = Self.formatted(endpoints: 16, applications: 16)
+  }
+
+  private static func formatted(endpoints: Int, applications: Int) -> [UInt64] {
+    guard let needed = ApplicationPolicyTable.storageWords(
+      endpoints: endpoints, applications: applications)
+    else { preconditionFailure("application policy capacity out of range") }
+    var fresh = [UInt64](repeating: 0, count: needed)
+    fresh.withUnsafeMutableBufferPointer {
+      _ = ApplicationPolicyTable(formatting: $0, endpoints: endpoints, applications: applications)!
+    }
+    return fresh
+  }
+
+  private mutating func withTable<R>(_ body: (ApplicationPolicyTable) -> R) -> R {
+    words.withUnsafeMutableBufferPointer { body(ApplicationPolicyTable(attaching: $0)!) }
+  }
+
+  /// Double whichever side is full.
+  private mutating func grow() {
+    let (endpoints, applications) = withTable { table in
+      (
+        table.endpointCount == table.endpointCapacity
+          ? table.endpointCapacity * 2 : table.endpointCapacity,
+        table.applicationCount == table.applicationCapacity
+          ? table.applicationCapacity * 2 : table.applicationCapacity
+      )
+    }
+    var larger = Self.formatted(endpoints: endpoints, applications: applications)
+    let moved = withTable { table in
+      larger.withUnsafeMutableBufferPointer { table.move(into: ApplicationPolicyTable(attaching: $0)!) }
+    }
+    precondition(moved, "application policy did not fit its larger storage")
+    words = larger
+  }
+
+  mutating func attribute(_ koid: UInt64, to application: UInt64) {
+    while !withTable({ $0.attribute(koid, to: application) }) { grow() }
+  }
+
+  mutating func forget(_ koid: UInt64) { withTable { $0.forget(koid) } }
+  mutating func refuses(_ koid: UInt64) -> Bool { withTable { $0.refuses(koid) } }
+  mutating func application(of koid: UInt64) -> UInt64? { withTable { $0.application(of: koid) } }
+  mutating func isDenied(_ application: UInt64) -> Bool { withTable { $0.isDenied(application) } }
+  mutating func allow(_ application: UInt64) { withTable { $0.allow(application) } }
+  mutating func revoke(_ koid: UInt64) { withTable { _ = $0.revoke(koid) } }
+  mutating func isRevoked(_ koid: UInt64) -> Bool { withTable { $0.isRevoked(koid) } }
+
+  /// True when the application was allowed until now.
+  mutating func deny(_ application: UInt64) -> Bool {
+    while true {
+      switch withTable({ $0.deny(application) }) {
+      case .denied: return true
+      case .unchanged: return false
+      case .full: grow()
+      }
+    }
+  }
+
+  /// The endpoint objects of `application`.
+  mutating func endpoints(of application: UInt64) -> Set<UInt64> {
+    withTable { table in
+      var owned: Set<UInt64> = []
+      var next = table.firstEndpoint(of: application)
+      while let koid = next {
+        owned.insert(koid)
+        next = table.endpoint(after: koid)
+      }
+      return owned
+    }
+  }
+}
+
+// MARK: - Router discovery (array forms of RouterDiscovery.swift)
+
+/// How an interface chooses the interface identifiers of the addresses it
+/// configures from advertised prefixes, as closures over arrays.
+public struct AddressGeneration {
+  /// `TemporaryAddressPolicy` with the random source beside it.
+  public struct Temporary {
+    /// Fresh random bits on every call.
+    public var random: () -> UInt64
+    public var preferredSeconds: UInt32
+    public var validSeconds: UInt32
+    public var desyncSeconds: UInt32
+    public init(
+      random: @escaping () -> UInt64, preferredSeconds: UInt32 = 86_400,
+      validSeconds: UInt32 = 172_800, desyncSeconds: UInt32 = 600
+    ) {
+      self.random = random
+      self.preferredSeconds = preferredSeconds
+      self.validSeconds = validSeconds
+      self.desyncSeconds = desyncSeconds
+    }
+  }
+  /// The identifier of the stable address for a prefix (8 bytes each).
+  public var stable: (_ prefix: [UInt8], _ attempt: UInt8) -> [UInt8]
+  public var temporary: Temporary?
+  public init(
+    stable: @escaping (_ prefix: [UInt8], _ attempt: UInt8) -> [UInt8], temporary: Temporary? = nil
+  ) {
+    self.stable = stable
+    self.temporary = temporary
+  }
+  /// `OpaqueAddressIdentifiers.stable` with array names, a secret of any
+  /// length and the caller's hash.
+  public static func opaque(
+    interface: [UInt8], network: [UInt8] = [], secret: [UInt8],
+    sha256: @escaping ([UInt8]) -> [UInt8], temporary: Temporary? = nil
+  ) -> AddressGeneration {
+    AddressGeneration(
+      stable: { prefix, attempt in
+        var input = prefix
+        input.append(UInt8(truncatingIfNeeded: interface.count))
+        input += interface
+        input.append(UInt8(truncatingIfNeeded: network.count))
+        input += network
+        input.append(attempt)
+        input += secret
+        return Array(sha256(input).prefix(8))
+      }, temporary: temporary)
+  }
+  static func usable(_ identifier: [UInt8]) -> Bool {
+    identifier.count == 8 && usableIdentifier(quadValue(identifier))
+  }
+}
+
+private func quadValue(_ bytes: [UInt8]) -> UInt64 { bytes.reduce(0) { $0 << 8 | UInt64($1) } }
+private func quadBytes(_ value: UInt64) -> [UInt8] {
+  (0..<8).map { UInt8(truncatingIfNeeded: value >> (56 - 8 * UInt64($0))) }
+}
+
+extension AddressGeneration: AddressIdentifiers {
+  /// An answer that is not eight bytes names no host: zero, which is
+  /// never configured.
+  public func stable(prefix: UInt64, attempt: UInt8) -> UInt64 {
+    let identifier = stable(quadBytes(prefix), attempt)
+    return identifier.count == 8 ? quadValue(identifier) : 0
+  }
+  public func random() -> UInt64 { temporary?.random() ?? 0 }
+}
+
+/// One configured address and what it may be used for.
+public struct ConfiguredAddress: Equatable {
+  public let address: [UInt8]
+  public let use: AddressUse
+  public let temporary: Bool
+}
+
+/// `RouterDiscoveryTable` owning its storage, over array addresses and
+/// frames. A copy is a separate link state.
+public struct RouterDiscovery {
+  private var words: [UInt64]
+  private let link: NeighborInterface, capacity: Int, retries: Int, interval: UInt32
+  private var generation: AddressGeneration
+  private var policy: TemporaryAddressPolicy? {
+    generation.temporary.map {
+      TemporaryAddressPolicy(
+        preferredSeconds: $0.preferredSeconds, validSeconds: $0.validSeconds,
+        desyncSeconds: $0.desyncSeconds)
+    }
+  }
+  public init?(
+    link: NeighborInterface, identifier: [UInt8], capacity: Int = 16, dadTransmits: Int = 1,
+    retransmitSeconds: UInt32 = 1
+  ) {
+    guard identifier.count == 8, identifier.contains(where: { $0 != 0 }) else { return nil }
+    self.init(
+      link: link, generation: AddressGeneration(stable: { _, _ in identifier }),
+      capacity: capacity, dadTransmits: dadTransmits, retransmitSeconds: retransmitSeconds)
+  }
+  public init?(
+    link: NeighborInterface, generation: AddressGeneration, capacity: Int = 16,
+    dadTransmits: Int = 1, retransmitSeconds: UInt32 = 1
+  ) {
+    guard let needed = RouterDiscoveryTable.storageWords(capacity: capacity) else { return nil }
+    var words = [UInt64](repeating: 0, count: needed)
+    let formatted = words.withUnsafeMutableBufferPointer {
+      RouterDiscoveryTable(
+        formatting: $0, link: link.link, capacity: capacity, dadTransmits: dadTransmits,
+        retransmitSeconds: retransmitSeconds) != nil
+    }
+    guard formatted else { return nil }
+    self.words = words
+    self.link = link
+    self.generation = generation
+    self.capacity = capacity
+    retries = dadTransmits
+    interval = retransmitSeconds
+  }
+  private mutating func withTable<R>(
+    _ body: (RouterDiscoveryTable, inout AddressGeneration) -> R
+  ) -> R {
+    let policy = policy
+    var identifiers = generation
+    return words.withUnsafeMutableBufferPointer {
+      body(
+        RouterDiscoveryTable(
+          attaching: $0, link: link.link, capacity: capacity, dadTransmits: retries,
+          retransmitSeconds: interval, temporary: policy)!, &identifiers)
+    }
+  }
+  public var nextReview: UInt64? {
+    var copy = self
+    return copy.withTable { table, _ in table.nextReview }
+  }
+  public func routerSolicitation() -> [UInt8] {
+    var copy = self
+    var bytes = [UInt8](repeating: 0, count: 70)
+    let written = copy.withTable { table, _ in
+      bytes.withUnsafeMutableBytes {
+        var writer = PacketWriter($0)
+        return table.writeRouterSolicitation(into: &writer)
+      }
+    }
+    precondition(written, "a router solicitation fits its frame")
+    return bytes
+  }
+  public mutating func receiveAdvertisement(
+    _ bytes: [UInt8], at now: UInt64,
+    allowRouter: ([UInt8], [UInt8]) -> Bool
+  ) -> Bool {
+    withTable { table, identifiers in
+      bytes.withPacketBytes {
+        table.receiveAdvertisement($0, at: now, identifiers: &identifiers) {
+          allowRouter($0.bytes, $1.bytes)
+        }
+      }
+    }
+  }
+  public mutating func defaultRouters(at now: UInt64) -> [[UInt8]] {
+    withTable { table, identifiers in
+      guard table.advance(to: now, identifiers: &identifiers) else { return [] }
+      return (0..<table.routerCount).compactMap { table.router(at: $0)?.bytes }
+    }
+  }
+  public mutating func addresses(at now: UInt64) -> [([UInt8], AddressUse)] {
+    configured(at: now).map { ($0.address, $0.use) }
+  }
+  /// Every configured address, in the order they were made.
+  public mutating func configured(at now: UInt64) -> [ConfiguredAddress] {
+    withTable { table, identifiers in
+      guard table.advance(to: now, identifiers: &identifiers) else { return [] }
+      return (0..<table.addressCount).compactMap { table.address(at: $0, now: now) }.map {
+        ConfiguredAddress(address: $0.address.bytes, use: $0.use, temporary: $0.temporary)
+      }
+    }
+  }
+  public mutating func probeTentative(at now: UInt64, send: ([UInt8]) -> Bool) -> Bool {
+    var frame = [UInt8](repeating: 0, count: RouterDiscoveryTable.frameBytes)
+    return withTable { table, identifiers in
+      frame.withUnsafeMutableBytes {
+        var writer = PacketWriter($0)
+        return table.probeTentative(at: now, identifiers: &identifiers, into: &writer) { written in
+          send((0..<written.count).map { written[$0] })
+        }
+      }
+    }
+  }
+  public mutating func observeConflict(_ b: [UInt8], at now: UInt64) -> Bool {
+    withTable { table, identifiers in
+      b.withPacketBytes { table.observeConflict($0, at: now, identifiers: &identifiers) }
+    }
+  }
+}

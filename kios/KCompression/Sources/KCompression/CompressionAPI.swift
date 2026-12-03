@@ -903,19 +903,17 @@ private func processBrotliEncodeStream(
 private func processBrotliDecodeStream(
     _ stream: UnsafeMutablePointer<compression_stream>, state: CompressionStreamState
 ) -> compression_status {
-    let decoder: BrotliStreamDecoder
-    if let existing = state.brotliDecoder {
-        decoder = existing
-    } else {
-        decoder = BrotliStreamDecoder()
-        state.brotliDecoder = decoder
+    if state.brotliDecoder == nil {
+        state.brotliDecoder = BrotliStreamDecoder()
     }
     var availableIn = stream.pointee.src_size
     var nextIn = stream.pointee.src_ptr
     var availableOut = stream.pointee.dst_size
     var nextOut = stream.pointee.dst_ptr
-    let result = decoder.decompressStream(
-        availableIn: &availableIn, nextIn: &nextIn, availableOut: &availableOut, nextOut: &nextOut)
+    guard
+        let result = state.brotliDecoder?.decompressStream(
+            availableIn: &availableIn, nextIn: &nextIn, availableOut: &availableOut, nextOut: &nextOut)
+    else { return COMPRESSION_STATUS_ERROR }
     stream.pointee.src_size = availableIn
     stream.pointee.src_ptr = nextIn
     stream.pointee.dst_size = availableOut

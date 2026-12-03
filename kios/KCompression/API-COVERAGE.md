@@ -37,7 +37,7 @@ is one of:
 | `0xD00`-`0xDFF` LZRAVEN | exact | exact | |
 | `0xE00`, `0xE01`, `0xE05`, `0xE09` LZMESH | exact | exact | |
 | every other value | refused-by-Apple | refused-by-Apple | |
-| `compression_encode_scratch_buffer_size`, `compression_decode_scratch_buffer_size` | exact | exact | every value 0-0x10000 |
+| `compression_encode_scratch_buffer_size`, `compression_decode_scratch_buffer_size` | exact | exact | every value 0-0x10000 against the 27 release; a 26 host reports other sizes for `0x200`-`0x209`, `0x500`-`0x509`, `0x8A1` and `0xD00`-`0xDFF` (listed in `SPEC.md`), which the test leaves out there |
 | `compression_stream_init`, `_init_with_state_buffer`, `_reinit`, `_get_state_size`, `_get_encode_state_size`, `_get_decode_state_size` | exact | exact | every value 0-0x10000, both directions |
 | `compression_stream_process`, `0x100` LZ4 | exact | exact | call for call, any chunking |
 | `compression_stream_process`, `0x205` ZLIB | exact | exact, excluded-undetermined | as raw DEFLATE |

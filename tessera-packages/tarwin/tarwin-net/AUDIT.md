@@ -67,9 +67,9 @@ conditions are implemented and regression-tested.
    temporary address beside each (RFC 8981), replaced before it stops
    being preferred; a refused address is retried a fixed number of times
    (decision NET-032). Remaining boundaries are that the composition
-   supplies the secret, the hash and the random source and applies the
-   temporary flag in source selection, and deliberately restrictive
-   unsolicited-cache update policy.
+   supplies the secret and the random seed (`OpaqueAddressIdentifiers`,
+   decision NET-051) and applies the temporary flag in source selection,
+   and deliberately restrictive unsolicited-cache update policy.
 6. Multicast listening is an IGMPv3 (RFC 3376) and MLDv2 (RFC 3810) host
    with the older-version compatibility modes (decision NET-031): every
    message carries Router Alert, queries are checked (checksum, hop limit,
@@ -373,13 +373,18 @@ and data checksum over views and inline values, NET-046), `InterfaceTx`
 (already allocation-free since NET-045; the check now compiles the modules
 a converted file imports), `RxRing` (`InterfaceRxQueue`: released list and
 frame-id and pin indexes in the slot slab, NET-048), `MpHandshake` (the
-MP_CAPABLE and MP_JOIN machines over a writer and a view, NET-048) and
+MP_CAPABLE and MP_JOIN machines over a writer and a view, NET-048),
 `NetInterface` (`InterfaceRegistration`, an inline value with an inline
-`InterfaceName`, and `InterfaceAddressList` in the owner's words, NET-049).
+`InterfaceName`, and `InterfaceAddressList` in the owner's words, NET-049),
+`ApplicationPolicyTable` (which application an endpoint belongs to,
+the denied applications and the revoked endpoints, in the owner's words,
+NET-050) and `RouterDiscovery` (`RouterDiscoveryTable`: routers, prefixes
+and configured addresses in the owner's words, with identifiers through
+`AddressIdentifiers` and the kernel's `OpaqueAddressIdentifiers`, NET-051).
 
 Not converted: every other file of `Sources/TarwinNet`. The heaviest are
 the pump and the worker (classes holding dictionaries and arrays of
 connections, mailboxes and queued packets), the connection (send and
-receive queues), the MPTCP session, the Ethernet link, router discovery and group
+receive queues), the MPTCP session, the Ethernet link, group
 membership, and the endpoint mailboxes. They reach converted code through
 `LegacyArrayForms.swift`.

@@ -5,7 +5,10 @@
 /// the caller, and decoded bytes leave the ring buffer only at the points brotli flushes it.
 ///
 /// Only the decoder's "safe" paths are ported; brotli's fast paths reach the same states.
-final class BrotliStreamDecoder {
+///
+/// The state is a value mutated in place by its owner, `BrotliStreamDecoder`, which reaches it
+/// once per call; it is never copied, and the owner frees its buffers with `deallocate()`.
+struct BrotliDecoderState {
     enum Result {
         case success
         case needsMoreInput
@@ -68,14 +71,14 @@ final class BrotliStreamDecoder {
         ReaderState(value: value, bitPosition: bitPosition, next: readerNext, available: readerAvailable)
     }
 
-    private func restoreReader(_ state: ReaderState) {
+    private mutating func restoreReader(_ state: ReaderState) {
         value = state.value
         bitPosition = state.bitPosition
         readerNext = state.next
         readerAvailable = state.available
     }
 
-    private func pullByte() -> Bool {
+    private mutating func pullByte() -> Bool {
         guard readerAvailable != 0 else { return false }
         value = (value >> 8) | UInt64(readerNext.pointee) << 56
         bitPosition -= 8
@@ -88,22 +91,46 @@ final class BrotliStreamDecoder {
 
     private static func mask(_ n: Int) -> UInt32 { n >= 32 ? .max : (1 << UInt32(n)) - 1 }
 
-    private func safeGetBits(_ n: Int) -> UInt32? {
+    /// The input a call must still hold for whole words to be read ahead (`BROTLI_FAST_INPUT_SLACK`).
+    /// With less, and always while reading parked input, bytes are pulled one at a time.
+    private static let fastInputSlack = 28
+
+    /// Pulls every byte the accumulator has room for in one step, when the input is long enough.
+    /// The bytes read ahead are the ones single pulls would bring in next, and whole unused bytes
+    /// go back to the input when a call ends, so what a call consumes does not change.
+    @inline(__always)
+    private mutating func refill() {
+        guard readerAvailable >= Self.fastInputSlack else { return }
+        let bytes = bitPosition >> 3
+        let word = UInt64(littleEndian: UnsafeRawPointer(readerNext).loadUnaligned(as: UInt64.self))
+        value = bytes >= 8 ? word : (value >> UInt64(8 * bytes)) | (word << UInt64(64 - 8 * bytes))
+        bitPosition -= 8 * bytes
+        readerNext += bytes
+        readerAvailable -= bytes
+    }
+
+    @inline(__always)
+    private mutating func safeGetBits(_ n: Int) -> UInt32? {
+        if availableBits < n { refill() }
         while availableBits < n {
             if !pullByte() { return nil }
         }
         return UInt32(truncatingIfNeeded: bitsUnmasked) & Self.mask(n)
     }
 
-    private func dropBits(_ n: Int) { bitPosition += n }
+    @inline(__always)
+    private mutating func dropBits(_ n: Int) { bitPosition += n }
 
-    private func takeBits(_ n: Int) -> UInt32 {
+    @inline(__always)
+    private mutating func takeBits(_ n: Int) -> UInt32 {
         let bits = UInt32(truncatingIfNeeded: bitsUnmasked) & Self.mask(n)
         dropBits(n)
         return bits
     }
 
-    private func safeReadBits(_ n: Int) -> UInt32? {
+    @inline(__always)
+    private mutating func safeReadBits(_ n: Int) -> UInt32? {
+        if availableBits < n { refill() }
         while availableBits < n {
             if !pullByte() { return nil }
         }
@@ -111,17 +138,17 @@ final class BrotliStreamDecoder {
     }
 
     /// `SafeReadBits`/`SafeReadBits32` of decode.c: zero bits always succeed.
-    private func safeReadBitsAllowingZero(_ n: Int) -> UInt32? {
+    private mutating func safeReadBitsAllowingZero(_ n: Int) -> UInt32? {
         n == 0 ? 0 : safeReadBits(n)
     }
 
-    private func warmup() -> Bool {
+    private mutating func warmup() -> Bool {
         if availableBits == 0 { return pullByte() }
         return true
     }
 
     /// Returns whole unread bytes of the accumulator to the input (`BrotliBitReaderUnload`).
-    private func unload() {
+    private mutating func unload() {
         let unusedBytes = availableBits >> 3
         let unusedBits = unusedBytes << 3
         readerAvailable += unusedBytes
@@ -130,7 +157,7 @@ final class BrotliStreamDecoder {
         bitPosition += unusedBits
     }
 
-    private func jumpToByteBoundary() -> Bool {
+    private mutating func jumpToByteBoundary() -> Bool {
         let padCount = availableBits & 7
         var pad: UInt32 = 0
         if padCount != 0 { pad = takeBits(padCount) }
@@ -143,7 +170,7 @@ final class BrotliStreamDecoder {
         return readerAvailable + (availableBits >> 3)
     }
 
-    private func copyBytes(to destination: UnsafeMutablePointer<UInt8>, count initial: Int) {
+    private mutating func copyBytes(to destination: UnsafeMutablePointer<UInt8>, count initial: Int) {
         var dest = destination
         var num = initial
         while availableBits >= 8 && num > 0 {
@@ -366,7 +393,8 @@ final class BrotliStreamDecoder {
     }
 
     /// Decodes a symbol with whatever bits are buffered (`SafeReadSymbol`/`SafeDecodeSymbol`).
-    private func safeReadSymbol(_ table: UnsafePointer<HuffmanCode>) -> Int? {
+    @inline(__always)
+    private mutating func safeReadSymbol(_ table: UnsafePointer<HuffmanCode>) -> Int? {
         if let bits = safeGetBits(15) {
             var entry = table + Int(bits) & Self.huffmanTableMask
             if Int(entry.pointee.bits) > Self.huffmanTableBits {
@@ -424,14 +452,17 @@ final class BrotliStreamDecoder {
     private var uncompressedWriting = false
     private var readBlockLengthSuffix = false
     private var blockLengthIndex = 0
-    private var distanceRing = [16, 15, 11, 4]
+    /// The last four distances, stored inline.
+    private var distanceRing = SIMD4<Int>(16, 15, 11, 4)
     private var distanceRingIndex = 0
     private var distanceCode = 0
     private var distanceContext = 0
     private var copyLength = 0
 
     private var numBlockTypes = [1, 1, 1]
-    private var blockLength = [1 << 24, 1 << 24, 1 << 24]
+    /// The symbols left in the current literal, command and distance block, stored inline; the
+    /// fourth lane is unused.
+    private var blockLength = SIMD4<Int>(1 << 24, 1 << 24, 1 << 24, 0)
     private var blockTypeRing = [1, 0, 1, 0, 1, 0]
     private var blockTypeTrees: [UnsafeMutablePointer<HuffmanCode>] = []
     private var blockLengthTrees: [UnsafeMutablePointer<HuffmanCode>] = []
@@ -491,9 +522,7 @@ final class BrotliStreamDecoder {
     private var contextMapTable: UnsafeMutablePointer<HuffmanCode>
     private var allocations: [UnsafeMutableRawPointer] = []
 
-    /// `largeWindow` is `BROTLI_DECODER_PARAM_LARGE_WINDOW`: libcompression sets it for streams but
-    /// not for `BrotliDecoderDecompress`, which leaves the decoder at its defaults.
-    init(largeWindow: Bool = true) {
+    init(largeWindow: Bool) {
         self.largeWindow = largeWindow
         parked = .allocate(capacity: 8)
         parked.initialize(repeating: 0, count: 8)
@@ -506,30 +535,17 @@ final class BrotliStreamDecoder {
         contextMapTable.initialize(repeating: HuffmanCode(bits: 0, value: 0), count: 646)
     }
 
-    deinit {
+    /// Frees every buffer the state owns. Called once, by the owner, when it goes away.
+    func deallocate() {
         parked.deallocate()
         symbolListsArray.deallocate()
         codeLengthTable.deallocate()
         contextMapTable.deallocate()
         ringBuffer?.deallocate()
         for allocation in allocations { allocation.deallocate() }
-        freeTreeGroups()
-    }
-
-    /// `BrotliDecoderDecompress`: one `BrotliDecoderDecompressStream` call over the whole input with
-    /// default parameters. Returns the decoded size on success and 0 otherwise, including when the
-    /// output does not fit in `capacity` (the partial output is then left in `destination`).
-    static func decompress(
-        _ source: UnsafePointer<UInt8>, count: Int, into destination: UnsafeMutablePointer<UInt8>, capacity: Int
-    ) -> Int {
-        let decoder = BrotliStreamDecoder(largeWindow: false)
-        var availableIn = count
-        var nextIn = source
-        var availableOut = capacity
-        var nextOut = destination
-        let result = decoder.decompressStream(
-            availableIn: &availableIn, nextIn: &nextIn, availableOut: &availableOut, nextOut: &nextOut)
-        return result == .success ? capacity - availableOut : 0
+        literalGroup.codes?.deallocate()
+        commandGroup.codes?.deallocate()
+        distanceGroup.codes?.deallocate()
     }
 
     private func allocateCodes(_ count: Int) -> UnsafeMutablePointer<HuffmanCode> {
@@ -538,7 +554,7 @@ final class BrotliStreamDecoder {
         return p
     }
 
-    private func freeTreeGroups() {
+    private mutating func freeTreeGroups() {
         literalGroup.codes?.deallocate()
         commandGroup.codes?.deallocate()
         distanceGroup.codes?.deallocate()
@@ -551,7 +567,7 @@ final class BrotliStreamDecoder {
 
     // MARK: Header decoding
 
-    private func decodeWindowBits() -> Code {
+    private mutating func decodeWindowBits() -> Code {
         let large = largeWindow
         largeWindow = false
         var n = takeBits(1)
@@ -581,7 +597,7 @@ final class BrotliStreamDecoder {
         return .success
     }
 
-    private func decodeVarLenUint8(_ value: inout Int) -> Code {
+    private mutating func decodeVarLenUint8(_ value: inout Int) -> Code {
         if uint8Substate == .none {
             guard let bits = safeReadBits(1) else { return .needsMoreInput }
             if bits == 0 {
@@ -606,7 +622,7 @@ final class BrotliStreamDecoder {
         return .success
     }
 
-    private func decodeMetaBlockLength() -> Code {
+    private mutating func decodeMetaBlockLength() -> Code {
         while true {
             switch headerSubstate {
             case .none:
@@ -687,7 +703,7 @@ final class BrotliStreamDecoder {
         }
     }
 
-    private func readSimpleHuffmanSymbols(alphabetSizeMax: Int, alphabetSizeLimit: Int) -> Code {
+    private mutating func readSimpleHuffmanSymbols(alphabetSizeMax: Int, alphabetSizeLimit: Int) -> Code {
         var maxBits = 0
         var x = alphabetSizeMax - 1
         while x != 0 {
@@ -712,7 +728,7 @@ final class BrotliStreamDecoder {
         return .success
     }
 
-    private func processSingleCodeLength(_ codeLength: Int) {
+    private mutating func processSingleCodeLength(_ codeLength: Int) {
         repeatCount = 0
         if codeLength != 0 {
             symbolLists[nextSymbol[codeLength]] = UInt16(symbol)
@@ -724,7 +740,7 @@ final class BrotliStreamDecoder {
         symbol += 1
     }
 
-    private func processRepeatedCodeLength(_ codeLength: Int, repeatDelta initialDelta: Int, alphabetSize: Int) {
+    private mutating func processRepeatedCodeLength(_ codeLength: Int, repeatDelta initialDelta: Int, alphabetSize: Int) {
         var extraBits = 3
         var newLength = 0
         if codeLength == 16 {
@@ -764,7 +780,7 @@ final class BrotliStreamDecoder {
         }
     }
 
-    private func safeReadSymbolCodeLengths(alphabetSize: Int) -> Code {
+    private mutating func safeReadSymbolCodeLengths(alphabetSize: Int) -> Code {
         var getByte = false
         while symbol < alphabetSize && space > 0 {
             if getByte && !pullByte() { return .needsMoreInput }
@@ -794,7 +810,7 @@ final class BrotliStreamDecoder {
         return .success
     }
 
-    private func readCodeLengthCodeLengths() -> Code {
+    private mutating func readCodeLengthCodeLengths() -> Code {
         var numCodes = repeatCount
         var space = self.space
         var i = subLoopCounter
@@ -830,7 +846,7 @@ final class BrotliStreamDecoder {
     }
 
     /// Reads one prefix code into `table`, returning its size (`ReadHuffmanCode`).
-    private func readHuffmanCode(
+    private mutating func readHuffmanCode(
         alphabetSizeMax: Int, alphabetSizeLimit: Int, table: UnsafeMutablePointer<HuffmanCode>, tableSize: inout Int
     ) -> Code {
         while true {
@@ -892,9 +908,10 @@ final class BrotliStreamDecoder {
                 let result = safeReadSymbolCodeLengths(alphabetSize: alphabetSizeLimit)
                 if result != .success { return result }
                 if space != 0 { return .failure }
+                let lists = UnsafePointer(symbolLists)
                 tableSize = codeLengthHistogram.withUnsafeMutableBufferPointer {
                     Self.buildHuffmanTable(
-                        table, rootBits: Self.huffmanTableBits, symbolLists: UnsafePointer(symbolLists),
+                        table, rootBits: Self.huffmanTableBits, symbolLists: lists,
                         count: $0.baseAddress!)
                 }
                 huffmanSubstate = .none
@@ -903,7 +920,7 @@ final class BrotliStreamDecoder {
         }
     }
 
-    private func safeReadBlockLength(_ result: inout Int, tree: UnsafePointer<HuffmanCode>) -> Bool {
+    private mutating func safeReadBlockLength(_ result: inout Int, tree: UnsafePointer<HuffmanCode>) -> Bool {
         let index: Int
         if !readBlockLengthSuffix {
             guard let symbol = safeReadSymbol(tree) else { return false }
@@ -940,7 +957,7 @@ final class BrotliStreamDecoder {
         }
     }
 
-    private func decodeContextMap(size: Int, numTrees: inout Int, map: inout [UInt8]) -> Code {
+    private mutating func decodeContextMap(size: Int, numTrees: inout Int, map: inout [UInt8]) -> Code {
         switch contextMapSubstate {
         case .none:
             let result = decodeVarLenUint8(&numTrees)
@@ -1022,12 +1039,15 @@ final class BrotliStreamDecoder {
         }
     }
 
-    private func decodeBlockTypeAndLength(_ treeType: Int) -> Bool {
+    private mutating func decodeBlockTypeAndLength(_ treeType: Int) -> Bool {
         let maxBlockType = numBlockTypes[treeType]
         if maxBlockType <= 1 { return false }
         let memento = saveReader()
         guard var blockType = safeReadSymbol(blockTypeTrees[treeType]) else { return false }
-        if !safeReadBlockLength(&blockLength[treeType], tree: blockLengthTrees[treeType]) {
+        var length = blockLength[treeType]
+        let lengthRead = safeReadBlockLength(&length, tree: blockLengthTrees[treeType])
+        blockLength[treeType] = length
+        if !lengthRead {
             readBlockLengthSuffix = false
             restoreReader(memento)
             return false
@@ -1046,7 +1066,7 @@ final class BrotliStreamDecoder {
         return true
     }
 
-    private func detectTrivialLiteralBlockTypes() {
+    private mutating func detectTrivialLiteralBlockTypes() {
         for i in 0..<8 { trivialLiteralContexts[i] = 0 }
         for i in 0..<numBlockTypes[0] {
             let offset = i << 6
@@ -1057,7 +1077,7 @@ final class BrotliStreamDecoder {
         }
     }
 
-    private func prepareLiteralDecoding() {
+    private mutating func prepareLiteralDecoding() {
         let blockType = blockTypeRing[1]
         contextMapSliceOffset = blockType << 6
         let trivial = trivialLiteralContexts[blockType >> 5]
@@ -1066,19 +1086,19 @@ final class BrotliStreamDecoder {
         contextLookupOffset = Int(contextModes[blockType] & 3) << 9
     }
 
-    private func decodeLiteralBlockSwitch() -> Bool {
+    private mutating func decodeLiteralBlockSwitch() -> Bool {
         guard decodeBlockTypeAndLength(0) else { return false }
         prepareLiteralDecoding()
         return true
     }
 
-    private func decodeCommandBlockSwitch() -> Bool {
+    private mutating func decodeCommandBlockSwitch() -> Bool {
         guard decodeBlockTypeAndLength(1) else { return false }
         commandTree = blockTypeRing[3]
         return true
     }
 
-    private func decodeDistanceBlockSwitch() -> Bool {
+    private mutating func decodeDistanceBlockSwitch() -> Bool {
         guard decodeBlockTypeAndLength(2) else { return false }
         distanceContextMapSliceOffset = blockTypeRing[5] << 2
         distanceTreeIndex = Int(distanceContextMap[distanceContextMapSliceOffset + distanceContext])
@@ -1087,12 +1107,12 @@ final class BrotliStreamDecoder {
 
     // MARK: Ring buffer and output
 
-    private func unwrittenBytes(wrap: Bool) -> Int {
+    private mutating func unwrittenBytes(wrap: Bool) -> Int {
         let position = wrap && pos > ringBufferSize ? ringBufferSize : pos
         return rbRoundtrips * ringBufferSize + position - partialPosOut
     }
 
-    private func writeRingBuffer(
+    private mutating func writeRingBuffer(
         _ availableOut: inout Int, _ nextOut: inout UnsafeMutablePointer<UInt8>, force: Bool
     ) -> Code {
         let toWrite = unwrittenBytes(wrap: true)
@@ -1116,14 +1136,14 @@ final class BrotliStreamDecoder {
         return .success
     }
 
-    private func wrapRingBuffer() {
+    private mutating func wrapRingBuffer() {
         if shouldWrapRingBuffer, let ringBuffer {
             ringBuffer.update(from: ringBuffer + ringBufferSize, count: pos)
             shouldWrapRingBuffer = false
         }
     }
 
-    private func ensureRingBuffer() {
+    private mutating func ensureRingBuffer() {
         if ringBufferSize == newRingBufferSize { return }
         let old = ringBuffer
         let fresh = UnsafeMutablePointer<UInt8>.allocate(capacity: newRingBufferSize + Self.ringBufferWriteAheadSlack)
@@ -1137,7 +1157,7 @@ final class BrotliStreamDecoder {
         ringBufferMask = newRingBufferSize - 1
     }
 
-    private func copyUncompressedBlock(_ availableOut: inout Int, _ nextOut: inout UnsafeMutablePointer<UInt8>) -> Code {
+    private mutating func copyUncompressedBlock(_ availableOut: inout Int, _ nextOut: inout UnsafeMutablePointer<UInt8>) -> Code {
         ensureRingBuffer()
         while true {
             if !uncompressedWriting {
@@ -1159,7 +1179,7 @@ final class BrotliStreamDecoder {
         }
     }
 
-    private func calculateRingBufferSize() {
+    private mutating func calculateRingBufferSize() {
         let windowSize = 1 << windowBits
         var newSize = windowSize
         var minSize = ringBufferSize != 0 ? ringBufferSize : 1024
@@ -1172,7 +1192,7 @@ final class BrotliStreamDecoder {
         newRingBufferSize = newSize
     }
 
-    private func readContextModes() -> Code {
+    private mutating func readContextModes() -> Code {
         var i = loopCounter
         while i < numBlockTypes[0] {
             guard let bits = safeReadBits(2) else {
@@ -1185,7 +1205,7 @@ final class BrotliStreamDecoder {
         return .success
     }
 
-    private func takeDistanceFromRing() {
+    private mutating func takeDistanceFromRing() {
         let offset = distanceCode - 3
         if distanceCode <= 3 {
             distanceContext = 1 >> distanceCode
@@ -1205,7 +1225,7 @@ final class BrotliStreamDecoder {
         }
     }
 
-    private func calculateDistanceLut() {
+    private mutating func calculateDistanceLut() {
         let npostfix = distancePostfixBits
         let ndirect = numDirectDistanceCodes
         let limit = distanceGroup.alphabetSizeLimit
@@ -1232,7 +1252,7 @@ final class BrotliStreamDecoder {
         }
     }
 
-    private func safeReadDistance() -> Bool {
+    private mutating func safeReadDistance() -> Bool {
         let memento = saveReader()
         guard let code = safeReadSymbol(distanceGroup.trees[distanceTreeIndex]) else { return false }
         blockLength[2] -= 1
@@ -1251,7 +1271,7 @@ final class BrotliStreamDecoder {
         return true
     }
 
-    private func safeReadCommand(_ insertLength: inout Int) -> Bool {
+    private mutating func safeReadCommand(_ insertLength: inout Int) -> Bool {
         let memento = saveReader()
         guard let commandCode = safeReadSymbol(commandGroup.trees[commandTree]) else { return false }
         let v = BrotliDecoderTables.commands[commandCode]
@@ -1275,7 +1295,7 @@ final class BrotliStreamDecoder {
 
     private enum CommandStep { case begin, inner, postDecodeLiterals, postWrapCopy }
 
-    private func processCommands() -> Code {
+    private mutating func processCommands() -> Code {
         var position = pos
         var i = loopCounter
         var result = Code.success
@@ -1451,9 +1471,27 @@ final class BrotliStreamDecoder {
                 step = .begin
             case .postWrapCopy:
                 var wrapGuard = ringBufferSize - position
+                let distance = distanceCode
+                let mask = ringBufferMask
+                if distance <= position && position + i < ringBufferSize {
+                    // Source and destination overlap without either reaching the end of the ring:
+                    // the output repeats its last `distance` bytes, so each pass copies the
+                    // bytes already written and doubles what the next pass can take.
+                    let source = ring + (position - distance)
+                    var written = 0
+                    var period = distance
+                    while written < i {
+                        let count = min(period, i - written)
+                        (ring + position + written).update(from: source, count: count)
+                        written += count
+                        period += count
+                    }
+                    position += i
+                    i = 0
+                }
                 i -= 1
                 while i >= 0 {
-                    ring[position] = ring[(position - distanceCode) & ringBufferMask]
+                    ring[position] = ring[(position - distance) & mask]
                     position += 1
                     wrapGuard -= 1
                     if wrapGuard == 0 {
@@ -1476,16 +1514,16 @@ final class BrotliStreamDecoder {
 
     // MARK: Stream driver (`BrotliDecoderDecompressStream`)
 
-    private func cleanupAfterMetablock() {
+    private mutating func cleanupAfterMetablock() {
         contextModes = []
         contextMap = []
         distanceContextMap = []
         freeTreeGroups()
     }
 
-    private func metablockBegin() {
+    private mutating func metablockBegin() {
         metaBlockRemainingLength = 0
-        blockLength = [1 << 24, 1 << 24, 1 << 24]
+        blockLength = SIMD4<Int>(1 << 24, 1 << 24, 1 << 24, 0)
         numBlockTypes = [1, 1, 1]
         blockTypeRing = [1, 0, 1, 0, 1, 0]
         contextMapSliceOffset = 0
@@ -1495,16 +1533,18 @@ final class BrotliStreamDecoder {
         contextLookupOffset = 0
     }
 
-    private func initTreeGroup(_ group: inout TreeGroup, alphabetSizeMax: Int, alphabetSizeLimit: Int, count: Int) {
+    /// A tree group with room for `count` trees. Any group it replaces must already have been freed.
+    private func makeTreeGroup(alphabetSizeMax: Int, alphabetSizeLimit: Int, count: Int) -> TreeGroup {
+        var group = TreeGroup()
         let maxTableSize = alphabetSizeLimit + 376
         group.codes = allocateCodes(max(1, count * maxTableSize))
-        group.trees = []
         group.alphabetSizeMax = alphabetSizeMax
         group.alphabetSizeLimit = alphabetSizeLimit
         group.count = count
+        return group
     }
 
-    private func decodeTreeGroup(_ group: inout TreeGroup) -> Code {
+    private mutating func decodeTreeGroup(_ group: inout TreeGroup) -> Code {
         if !treeGroupLooping {
             nextTree = group.codes
             treeIndex = 0
@@ -1545,7 +1585,7 @@ final class BrotliStreamDecoder {
     }
 
     /// One `BrotliDecoderDecompressStream` call.
-    func decompressStream(
+    mutating func decompressStream(
         availableIn: inout Int, nextIn: inout UnsafePointer<UInt8>, availableOut: inout Int,
         nextOut: inout UnsafeMutablePointer<UInt8>
     ) -> Result {
@@ -1670,7 +1710,9 @@ final class BrotliStreamDecoder {
                     state = .metablockHeader2
                     break
                 }
-                result = decodeVarLenUint8(&numBlockTypes[loopCounter])
+                var count = numBlockTypes[loopCounter]
+                result = decodeVarLenUint8(&count)
+                numBlockTypes[loopCounter] = count
                 if result != .success { break }
                 numBlockTypes[loopCounter] += 1
                 if numBlockTypes[loopCounter] < 2 {
@@ -1693,7 +1735,10 @@ final class BrotliStreamDecoder {
                 if result != .success { break }
                 state = .huffmanCode3
             case .huffmanCode3:
-                guard safeReadBlockLength(&blockLength[loopCounter], tree: blockLengthTrees[loopCounter]) else {
+                var length = blockLength[loopCounter]
+                let lengthRead = safeReadBlockLength(&length, tree: blockLengthTrees[loopCounter])
+                blockLength[loopCounter] = length
+                guard lengthRead else {
                     result = .needsMoreInput
                     break
                 }
@@ -1727,7 +1772,13 @@ final class BrotliStreamDecoder {
                 if result != .success { break }
                 state = .contextMap1
             case .contextMap1:
-                result = decodeContextMap(size: numBlockTypes[0] << 6, numTrees: &numLiteralTrees, map: &contextMap)
+                // The map is moved out for the call and back in: the call may suspend half-way.
+                var treeCount = numLiteralTrees
+                var map = contextMap
+                contextMap = []
+                result = decodeContextMap(size: numBlockTypes[0] << 6, numTrees: &treeCount, map: &map)
+                numLiteralTrees = treeCount
+                contextMap = map
                 if result != .success { break }
                 detectTrivialLiteralBlockTypes()
                 state = .contextMap2
@@ -1741,21 +1792,37 @@ final class BrotliStreamDecoder {
                     alphabetSizeLimit = Self.distanceCodeLimit(
                         maxDistance: Self.maxAllowedDistance, npostfix: npostfix, ndirect: ndirect)
                 }
-                result = decodeContextMap(
-                    size: numBlockTypes[2] << 2, numTrees: &numDistanceTrees, map: &distanceContextMap)
+                var treeCount = numDistanceTrees
+                var map = distanceContextMap
+                distanceContextMap = []
+                result = decodeContextMap(size: numBlockTypes[2] << 2, numTrees: &treeCount, map: &map)
+                numDistanceTrees = treeCount
+                distanceContextMap = map
                 if result != .success { break }
-                initTreeGroup(&literalGroup, alphabetSizeMax: 256, alphabetSizeLimit: 256, count: numLiteralTrees)
-                initTreeGroup(&commandGroup, alphabetSizeMax: 704, alphabetSizeLimit: 704, count: numBlockTypes[1])
-                initTreeGroup(
-                    &distanceGroup, alphabetSizeMax: alphabetSizeMax, alphabetSizeLimit: alphabetSizeLimit,
-                    count: numDistanceTrees)
+                literalGroup = makeTreeGroup(alphabetSizeMax: 256, alphabetSizeLimit: 256, count: numLiteralTrees)
+                commandGroup = makeTreeGroup(alphabetSizeMax: 704, alphabetSizeLimit: 704, count: numBlockTypes[1])
+                distanceGroup = makeTreeGroup(
+                    alphabetSizeMax: alphabetSizeMax, alphabetSizeLimit: alphabetSizeLimit, count: numDistanceTrees)
                 loopCounter = 0
                 state = .treeGroup
             case .treeGroup:
+                // The group is moved out for the call and back in: the call may suspend half-way.
                 switch loopCounter {
-                case 0: result = decodeTreeGroup(&literalGroup)
-                case 1: result = decodeTreeGroup(&commandGroup)
-                default: result = decodeTreeGroup(&distanceGroup)
+                case 0:
+                    var group = literalGroup
+                    literalGroup = TreeGroup()
+                    result = decodeTreeGroup(&group)
+                    literalGroup = group
+                case 1:
+                    var group = commandGroup
+                    commandGroup = TreeGroup()
+                    result = decodeTreeGroup(&group)
+                    commandGroup = group
+                default:
+                    var group = distanceGroup
+                    distanceGroup = TreeGroup()
+                    result = decodeTreeGroup(&group)
+                    distanceGroup = group
                 }
                 if result != .success { break }
                 loopCounter += 1
@@ -1816,7 +1883,7 @@ final class BrotliStreamDecoder {
         return finish(result)
     }
 
-    private func finish(_ code: Code) -> Result {
+    private mutating func finish(_ code: Code) -> Result {
         switch code {
         case .success: return .success
         case .needsMoreInput: return .needsMoreInput
@@ -1825,5 +1892,48 @@ final class BrotliStreamDecoder {
             failed = true
             return .error
         }
+    }
+}
+
+/// Owns one brotli decoder state for a stream's lifetime.
+final class BrotliStreamDecoder {
+    typealias Result = BrotliDecoderState.Result
+
+    private var state: BrotliDecoderState
+
+    /// `largeWindow` is `BROTLI_DECODER_PARAM_LARGE_WINDOW`: libcompression sets it for streams but
+    /// not for `BrotliDecoderDecompress`, which leaves the decoder at its defaults.
+    init(largeWindow: Bool = true) {
+        state = BrotliDecoderState(largeWindow: largeWindow)
+    }
+
+    deinit {
+        state.deallocate()
+    }
+
+    /// One `BrotliDecoderDecompressStream` call.
+    func decompressStream(
+        availableIn: inout Int, nextIn: inout UnsafePointer<UInt8>, availableOut: inout Int,
+        nextOut: inout UnsafeMutablePointer<UInt8>
+    ) -> Result {
+        // One access to the state for the whole call; every field the decoder touches is then
+        // reached without a per-access exclusivity check.
+        state.decompressStream(availableIn: &availableIn, nextIn: &nextIn, availableOut: &availableOut, nextOut: &nextOut)
+    }
+
+    /// `BrotliDecoderDecompress`: one `BrotliDecoderDecompressStream` call over the whole input with
+    /// default parameters. Returns the decoded size on success and 0 otherwise, including when the
+    /// output does not fit in `capacity` (the partial output is then left in `destination`).
+    static func decompress(
+        _ source: UnsafePointer<UInt8>, count: Int, into destination: UnsafeMutablePointer<UInt8>, capacity: Int
+    ) -> Int {
+        let decoder = BrotliStreamDecoder(largeWindow: false)
+        var availableIn = count
+        var nextIn = source
+        var availableOut = capacity
+        var nextOut = destination
+        let result = decoder.decompressStream(
+            availableIn: &availableIn, nextIn: &nextIn, availableOut: &availableOut, nextOut: &nextOut)
+        return result == .success ? capacity - availableOut : 0
     }
 }
