@@ -126,6 +126,9 @@ struct KernelState {
   let space: UnsafeMutablePointer<KernelObjectSpace>
   let channels: UnsafeMutablePointer<KernelChannelSpace>
   let ports: UnsafeMutablePointer<KernelPortSpace>
+  /// The asynchronous signal observers of section 9.6, over the same object
+  /// and port spaces.
+  let observers: UnsafeMutablePointer<KernelObserverSpace>
   let tasks: UnsafeMutablePointer<KernelTaskSpace>
   /// Kernel copies of what a channel call takes from or gives to the
   /// process's memory.
@@ -186,6 +189,10 @@ enum Layout {
   /// enough for the process to fill.
   static let portCount = 1
   static let portCompletions = 2
+  /// One object needs observers at a time here; every object has the fixed
+  /// eight observer slots of section 9.6's kernel pool shape.
+  static let observerCount = 1
+  static let observerBuckets = 2
   /// The memory-object probe pool: sixteen backing pages of the machine's
   /// region, six object records of at most sixteen pages, eight bindings
   /// and headers so a parent and its slices live at once, and the slab room
@@ -375,6 +382,7 @@ struct ProbeMachine: CallMachine {
   }
   func invalidated(process: UInt64, name: UInt64) {}
   func signalsChanged(_ object: UnsafePointer<ObjectHeader>) {
+    Layout.state.pointee.observers.pointee.signalsChanged(koid: object.pointee.koid)
     Layout.state.pointee.publications += 1
   }
   // The probe's one process has one thread that never leaves the CPU, and
@@ -405,18 +413,24 @@ enum Refusal {
   static let outOfMemory: UInt32 = 30
 }
 
-/// The operations a port's rings would carry. This probe has no observers
-/// or timers and its channels do not cross rings, so no ring operation
-/// ever completes: each is refused the way a kernel that does not carry
-/// it refuses. Completions the process posts are the port queue's own
-/// work and reach the completion ring without the backend.
-struct NoRingOperations: PortRingBackend, PortNotifications {
+/// The operations a port's rings carry here. Signal waits are the kernel's
+/// observer backend over the probe's observer pool. This probe has no
+/// timers and its channels do not cross rings, so those operations are
+/// refused the way a kernel that does not carry them refuses. Completions
+/// the process posts are the port queue's own work and reach the
+/// completion ring without the backend.
+struct ProbeRingOperations: PortRingBackend, PortNotifications {
+  let observers: UnsafePointer<KernelObserverSpace>
   var notifications: KernelPortNotifications<ProbeMachine>
 
   mutating func waitSignal(
     process: UInt64, object: UInt64, mask: UInt32, mode: SignalWaitMode, key: UInt64,
     table: inout HandleTable, at now: UInt64, port: UInt64, queue: inout CompletionPort
-  ) -> SignalRingArmResult { SignalRingArmResult(status: .invalidHandle, wake: 0) }
+  ) -> SignalRingArmResult {
+    KernelRingSignals(observers: observers).waitSignal(
+      process: process, object: object, mask: mask, mode: mode, key: key,
+      table: table, at: now, port: port, queue: &queue)
+  }
   mutating func setTimer(
     process: UInt64, object: UInt64, first: UInt64, period: UInt64, slack: UInt64, wake: Bool,
     key: UInt64, table: inout HandleTable, at now: UInt64, port: UInt64,
@@ -507,14 +521,23 @@ extension ProbeMachine: PortCallMachine {
     Layout.state.pointee.ringPinPages = 0
     Layout.state.pointee.ringPinKoid = 0
   }
-  func ringBackend(_ notifications: KernelPortNotifications<ProbeMachine>) -> NoRingOperations {
-    NoRingOperations(notifications: notifications)
+  func ringBackend(_ notifications: KernelPortNotifications<ProbeMachine>) -> ProbeRingOperations {
+    ProbeRingOperations(
+      observers: UnsafePointer(Layout.state.pointee.observers), notifications: notifications)
   }
-  // No ring operation completes, and no operation stays pending behind a
-  // port, so no provider event reaches the machine.
-  func portEvent(_ event: PortQueueEvent) {}
-  func cancelOperation(port: UInt64, source: UInt64, operation: PortOperation) {}
-  func disarmOperation(port: UInt64, source: UInt64, operation: PortOperation) {}
+  // Ring events of a signal operation go to the observer owner exactly as
+  // the kernel's composition specifies; every other owner is absent here.
+  func portEvent(_ event: PortQueueEvent) {
+    if case .rearm(_, let operation) = event {
+      Layout.state.pointee.observers.pointee.consumed(operation)
+    }
+  }
+  func cancelOperation(port: UInt64, source: UInt64, operation: PortOperation) {
+    Layout.state.pointee.observers.pointee.cancelled(operation)
+  }
+  func disarmOperation(port: UInt64, source: UInt64, operation: PortOperation) {
+    Layout.state.pointee.observers.pointee.portClosed(operation)
+  }
 }
 
 typealias ObjectContext = KernelCallContext<ProbeMachine>
@@ -903,13 +926,53 @@ struct ProbeMemoryContext: MemoryCallContext {
   }
 }
 
+/// Deliver observer reports a call left pending, on the way out of it as
+/// the kernel composition requires. The probe has no interrupt or idle CPU
+/// to settle them later, so every provider invocation passes through the
+/// wrapper below.
+func settleObserverReports() {
+  let state = Layout.state
+  let context = KernelCallContext(
+    space: UnsafePointer(state.pointee.space), process: state.pointee.process,
+    machine: ProbeMachine())
+  let observers = KernelObserverContext(
+    calls: context, observers: UnsafePointer(state.pointee.observers),
+    ports: UnsafePointer(state.pointee.ports), settleLimit: 8)
+  _ = observers.settle()
+}
+
+/// The probe machine's call-return observer settlement. Signal changes,
+/// ring rearms, cancellations and port closes only record fixed bits; this
+/// wrapper carries them out after the provider and before the kernel
+/// answers, with no handle-table, observer-list or port lock held.
+struct ObserverSettlingProvider<P: CallProvider>: CallProvider {
+  var base: P
+
+  func argumentCount(for number: UInt64) -> UInt32? { base.argumentCount(for: number) }
+  mutating func copyUserWords(
+    from address: UInt64, into destination: UnsafeMutableBufferPointer<UInt64>
+  ) -> Bool {
+    base.copyUserWords(from: address, into: destination)
+  }
+  mutating func copyUserWords(
+    number: UInt64, from address: UInt64, into destination: UnsafeMutableBufferPointer<UInt64>
+  ) -> Bool {
+    base.copyUserWords(number: number, from: address, into: destination)
+  }
+  mutating func invoke(number: UInt64, words: UnsafeBufferPointer<UInt64>) -> CallResult {
+    let result = base.invoke(number: number, words: words)
+    settleObserverReports()
+    return result
+  }
+}
+
 /// The composition: each provider owns its own call numbers, and the one
 /// adapter around them copies an argument block that did not fit in
 /// registers through the unprivileged accessors.
 typealias Router = CallProviderRouter
 typealias TaskContext = KernelTaskContext<ProbeMachine>
 typealias SystemAndRandom = Router<SystemInfoCalls<ServiceContext>, RandomCalls<ProbeRandomContext>>
-typealias Composition = UserCopyProvider<
+typealias ProbeDomain = UserCopyProvider<
   Router<
     HandleCalls<ChannelContext>,
     Router<
@@ -957,6 +1020,7 @@ typealias Composition = UserCopyProvider<
     >
   >, Unprivileged
 >
+typealias Composition = ObserverSettlingProvider<ProbeDomain>
 
 func composition() -> Composition {
   let state = Layout.state
@@ -978,7 +1042,7 @@ func composition() -> Composition {
     second: RandomCalls(context: ProbeRandomContext(state: state)))
   let systemRandomAndMemory = Router(
     first: systemAndRandom, second: MemorySyncCalls(ProbeMemoryContext(state: state, calls: context)))
-  return UserCopyProvider(
+  return ObserverSettlingProvider(base: UserCopyProvider(
     domain: Router(
       first: HandleCalls(context: channels),
       second: Router(
@@ -1012,7 +1076,7 @@ func composition() -> Composition {
                 second: Router(
                   first: TimeCalls(clock: ServiceContext()),
                   second: systemRandomAndMemory))))))))))))))),
-    primitive: unprivileged(), userRange: rangeBegin()..<rangeEnd())
+    primitive: unprivileged(), userRange: rangeBegin()..<rangeEnd()))
 }
 
 func fail(_ line: StaticString) -> Never { finish(line.utf8Start, 1) }
@@ -1096,6 +1160,21 @@ public func kernelStart() -> UInt64 {
       portPackets: carve(&cursor, PortSlot.self, Layout.portCount * Layout.portCompletions))
   else { fail("LIBTESSERA-PROBE-FAILED port space\n") }
   ports.initializeElement(at: 0, to: portSpace)
+
+  // The observer pool, built over the same object space and delivering to
+  // that port pool. One observed object is enough for the probe's one wait
+  // at a time; the fixed eight slots of each list are the kernel's shape.
+  let observers = carve(&cursor, KernelObserverSpace.self, 1)
+  guard
+    let observerSpace = KernelObserverSpace(
+      records: carve(&cursor, ObserverRecord.self, Layout.observerCount),
+      lists: carve(&cursor, SignalObservers.self, Layout.observerCount),
+      slots: carve(
+        &cursor, ObserverSlot.self,
+        Layout.observerCount * KernelObserverSpace.observersPerObject),
+      index: carve(&cursor, ObserverBucket.self, Layout.observerBuckets))
+  else { fail("LIBTESSERA-PROBE-FAILED observer space\n") }
+  observers.initializeElement(at: 0, to: observerSpace)
 
   // The job tree with its root, and the one process in it.
   let nodes = carve(&cursor, JobNode.self, Layout.jobCount)
@@ -1197,7 +1276,7 @@ public func kernelStart() -> UInt64 {
   Layout.state.initialize(
     to: KernelState(
       clocks: startClocks(process: process), object: object.baseAddress!, space: space.baseAddress!, channels: channels.baseAddress!,
-      ports: ports.baseAddress!, tasks: tasks.baseAddress!,
+      ports: ports.baseAddress!, observers: observers.baseAddress!, tasks: tasks.baseAddress!,
       bounceBytes: UnsafeMutableRawBufferPointer(carve(&cursor, UInt8.self, Layout.channelBytes)),
       bounceNames: carve(&cursor, UInt64.self, Layout.messageHandles), process: process,
       scratch: carve(&cursor, UInt64.self, Layout.scratchWords),
