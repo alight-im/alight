@@ -98,6 +98,44 @@ final class HardwareOuterTests: XCTestCase {
     XCTAssertEqual(cpu.completedNestedEntries, 1)
   }
 
+  func testHardwareOuterControlReadFaultIsOrdinaryMemoryFault() {
+    var (memory, stage2) = makeIdentityMachine()
+    stage2.unmap(intermediate: 0x1000, length: 0x1000)
+    var cpu = ScriptedOuterCPU(nestedEntries: 1, finalExit: .shutdown)
+    var hardware = TestHardware()
+    let coordinator = NestedOuterHardwareCoordinator(
+      architecture: .x64VMX, registerPageBase: 0x1000)
+
+    let result = coordinator.run(
+      cpu: &cpu, stage2: stage2, memory: memory, hardware: &hardware)
+
+    guard case .exit(.memoryFault(let fault)) = result else {
+      XCTFail("expected memory fault, got \(result)")
+      return
+    }
+    XCTAssertEqual(fault.address, 0x1000)
+    XCTAssertEqual(fault.operation, .read)
+    XCTAssertEqual(fault.width, 0)
+    XCTAssertEqual(fault.register, 0)
+    XCTAssertFalse(fault.isPermission)
+    XCTAssertEqual(cpu.completedNestedEntries, 0)
+  }
+
+  func testHardwareOuterCancellationWinsWhenPublishingAnOuterExit() {
+    var (memory, stage2) = makeIdentityMachine()
+    var cpu = ScriptedOuterCPU(nestedEntries: 0, finalExit: .shutdown)
+    var hardware = TestHardware()
+    hardware.cancel = true
+    let coordinator = NestedOuterHardwareCoordinator(
+      architecture: .x64VMX, registerPageBase: 0x1000)
+
+    let result = coordinator.run(
+      cpu: &cpu, stage2: stage2, memory: memory, hardware: &hardware)
+
+    XCTAssertEqual(result, .exit(.canceled))
+    XCTAssertFalse(hardware.cancel)
+  }
+
   func testHardwareOuterPassesMalformedControlAndWritebackFailuresThrough() {
     var (memory, stage2) = makeIdentityMachine()
     writeControl(memory)

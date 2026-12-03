@@ -95,7 +95,9 @@ public struct NestedOuterHardwareCoordinator: Sendable {
       let outer = cpu.enter(instructionBudget: remaining)
       remaining = outer.outerInstructionsExecuted >= remaining
         ? 0 : remaining - outer.outerInstructionsExecuted
-      guard outer.exit == .nestedEntry else { return .exit(outer.exit) }
+      guard outer.exit == .nestedEntry else {
+        return .exit(publishedNestedExit(outer.exit, hardware: &hardware))
+      }
 
       // The nested-entry instruction is machine work even though the hardware
       // left it incomplete. Reserve its quantum before giving the rest to the
@@ -119,7 +121,19 @@ public struct NestedOuterHardwareCoordinator: Sendable {
       case .unsupported:
         return .unsupported
       case .controlFailure(let failure):
-        return .controlFailure(failure)
+        switch failure {
+        case .memory(let fault):
+          // As in the interpreted composition, the control-page read is part
+          // of the outer guest's memory footprint. A translation or backing
+          // failure is that read's ordinary fault, not malformed control.
+          return .exit(
+            publishedNestedExit(
+              .memoryFault(
+                nestedOuterControlReadFault(fault, registerPageBase: registerPageBase)),
+              hardware: &hardware))
+        case .control:
+          return .controlFailure(failure)
+        }
       case .writebackFailure(let fault, let innerExit):
         return .writebackFailure(fault, exit: innerExit)
       case .exit(let innerExit, let reflection, _, let innerInstructions):
