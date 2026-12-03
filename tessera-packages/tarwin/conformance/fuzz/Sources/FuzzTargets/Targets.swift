@@ -12,6 +12,7 @@ import BootFuzz
 import ProbeFuzz
 import SyscallEntryFuzz
 import UpdateFuzz
+import UsbFuzz
 import VirtioFuzz
 
 /// Every malformed-input target of the kernel, in a stable order.
@@ -22,5 +23,6 @@ public func fuzzDrivers() -> [FuzzDriver] {
     FuzzDriver(HardeningFuzz.self), FuzzDriver(PanicFuzz.self), FuzzDriver(ProbeFuzz.self), FuzzDriver(ProbeVerifierFuzz.self), FuzzDriver(BootFuzz.self),
     FuzzDriver(UpdateFuzz.self), FuzzDriver(AcpiFuzz.self), FuzzDriver(PciConfigFuzz.self),
     FuzzDriver(HidFuzz.self), FuzzDriver(InputRingFuzz.self), FuzzDriver(VirtioGuestFuzz.self),
+    FuzzDriver(UsbDescriptorFuzz.self), FuzzDriver(UsbStorageFuzz.self), FuzzDriver(UsbNetBlocksFuzz.self),
   ]
 }
