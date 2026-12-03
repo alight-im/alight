@@ -1125,6 +1125,28 @@ final class RecoveryMediaTests: XCTestCase {
         targetRoot: fixture.targetRoot, kernel: input.kernel))
   }
 
+  private func stageMacOSDiskImageFixture(
+    fixture: RecoveryPackageFixture,
+    input: (directory: URL, archive: String, signature: String, kernel: Digest256),
+    release: URL, output: URL
+  ) throws -> MacOSReleaseDiskImageReport {
+    try stageMacOSTrainReleaseDiskImage(
+      release: release.path, output: output.path, authority: fixture.authority,
+      authenticateRecovery: recoveryAuthentication(
+        targetRoot: fixture.targetRoot, kernel: input.kernel))
+  }
+
+  private func validateMacOSDiskImageFixture(
+    fixture: RecoveryPackageFixture,
+    input: (directory: URL, archive: String, signature: String, kernel: Digest256),
+    image: URL
+  ) throws -> MacOSReleaseDiskImageReport {
+    try validateMacOSTrainReleaseDiskImage(
+      path: image.path, authority: fixture.authority,
+      authenticateRecovery: recoveryAuthentication(
+        targetRoot: fixture.targetRoot, kernel: input.kernel))
+  }
+
   func testTrainReleaseLayoutStagesAndValidatesEndToEnd() throws {
     let fixture = try preparePackage()
     defer { remove(fixture) }
@@ -1480,6 +1502,146 @@ final class RecoveryMediaTests: XCTestCase {
         return XCTFail("expected malformedArchive, got \(error)")
       }
     }
+  }
+
+  func testMacOSDiskImageStagesAndValidatesEndToEnd() throws {
+    let fixture = try preparePackage()
+    defer { remove(fixture) }
+    let input = try writeRecoveryInputs(targetRoot: fixture.targetRoot)
+    defer { try? FileManager.default.removeItem(at: input.directory) }
+    let release = temporaryMediaRoot()
+    let image = release.deletingLastPathComponent().appendingPathComponent("release.dmg")
+    defer { try? FileManager.default.removeItem(at: release.deletingLastPathComponent()) }
+    _ = try stageReleaseFixture(fixture: fixture, input: input, output: release)
+
+    let staged = try stageMacOSDiskImageFixture(
+      fixture: fixture, input: input, release: release, output: image)
+    let size = try XCTUnwrap(
+      FileManager.default.attributesOfItem(atPath: image.path)[.size] as? NSNumber)
+    XCTAssertEqual(staged.imageBytes, size.uint64Value)
+    try FileManager.default.setAttributes([.posixPermissions: 0o444], ofItemAtPath: image.path)
+
+    let validated = try validateMacOSDiskImageFixture(fixture: fixture, input: input, image: image)
+    XCTAssertEqual(validated.release.inventory, staged.release.inventory)
+    XCTAssertEqual(validated.imageBytes, staged.imageBytes)
+    XCTAssertEqual(validated.release.train.systemRoot, fixture.targetRoot)
+  }
+
+  func testMacOSDiskImageBytesAreReproducible() throws {
+    let fixture = try preparePackage()
+    defer { remove(fixture) }
+    let input = try writeRecoveryInputs(targetRoot: fixture.targetRoot)
+    defer { try? FileManager.default.removeItem(at: input.directory) }
+    let release = temporaryMediaRoot()
+    let parent = release.deletingLastPathComponent()
+    let first = parent.appendingPathComponent("first.dmg")
+    let second = parent.appendingPathComponent("second.dmg")
+    defer { try? FileManager.default.removeItem(at: parent) }
+    _ = try stageReleaseFixture(fixture: fixture, input: input, output: release)
+
+    _ = try stageMacOSDiskImageFixture(fixture: fixture, input: input, release: release, output: first)
+    _ = try stageMacOSDiskImageFixture(fixture: fixture, input: input, release: release, output: second)
+    XCTAssertEqual(
+      FileManager.default.contents(atPath: first.path),
+      FileManager.default.contents(atPath: second.path))
+  }
+
+  func testMacOSDiskImageOutputConflictDoesNotReplaceExistingBytes() throws {
+    let fixture = try preparePackage()
+    defer { remove(fixture) }
+    let input = try writeRecoveryInputs(targetRoot: fixture.targetRoot)
+    defer { try? FileManager.default.removeItem(at: input.directory) }
+    let release = temporaryMediaRoot()
+    let image = release.deletingLastPathComponent().appendingPathComponent("release.dmg")
+    defer { try? FileManager.default.removeItem(at: release.deletingLastPathComponent()) }
+    _ = try stageReleaseFixture(fixture: fixture, input: input, output: release)
+    try Data([55, 66]).write(to: image)
+
+    XCTAssertThrowsError(
+      try stageMacOSDiskImageFixture(fixture: fixture, input: input, release: release, output: image)
+    ) { error in
+      XCTAssertEqual(error as? MacOSReleaseDiskImageError, .outputConflict(image.path))
+    }
+    XCTAssertEqual(FileManager.default.contents(atPath: image.path), Data([55, 66]))
+  }
+
+  func testATamperedMacOSDiskImageByteFailsTransportIntegrity() throws {
+    let fixture = try preparePackage()
+    defer { remove(fixture) }
+    let input = try writeRecoveryInputs(targetRoot: fixture.targetRoot)
+    defer { try? FileManager.default.removeItem(at: input.directory) }
+    let release = temporaryMediaRoot()
+    let image = release.deletingLastPathComponent().appendingPathComponent("release.dmg")
+    defer { try? FileManager.default.removeItem(at: release.deletingLastPathComponent()) }
+    _ = try stageReleaseFixture(fixture: fixture, input: input, output: release)
+    _ = try stageMacOSDiskImageFixture(fixture: fixture, input: input, release: release, output: image)
+
+    let handle = try XCTUnwrap(FileHandle(forUpdatingAtPath: image.path))
+    defer { try? handle.close() }
+    try handle.seek(toOffset: 0)
+    let byte = try XCTUnwrap(try handle.read(upToCount: 1))
+    try handle.seek(toOffset: 0)
+    try handle.write(contentsOf: Data([byte[0] ^ 0xff]))
+    try handle.synchronize()
+
+    XCTAssertThrowsError(
+      try validateMacOSDiskImageFixture(fixture: fixture, input: input, image: image)
+    ) { error in
+      guard case MacOSReleaseDiskImageError.malformedImage = error else {
+        return XCTFail("expected malformedImage, got \(error)")
+      }
+    }
+  }
+
+  func testANoncanonicalMacOSDiskImageTrailingByteIsRejected() throws {
+    let fixture = try preparePackage()
+    defer { remove(fixture) }
+    let input = try writeRecoveryInputs(targetRoot: fixture.targetRoot)
+    defer { try? FileManager.default.removeItem(at: input.directory) }
+    let release = temporaryMediaRoot()
+    let image = release.deletingLastPathComponent().appendingPathComponent("release.dmg")
+    defer { try? FileManager.default.removeItem(at: release.deletingLastPathComponent()) }
+    _ = try stageReleaseFixture(fixture: fixture, input: input, output: release)
+    _ = try stageMacOSDiskImageFixture(fixture: fixture, input: input, release: release, output: image)
+    let handle = try XCTUnwrap(FileHandle(forUpdatingAtPath: image.path))
+    defer { try? handle.close() }
+    _ = try handle.seekToEnd()
+    try handle.write(contentsOf: Data([0]))
+    try handle.synchronize()
+
+    XCTAssertThrowsError(
+      try validateMacOSDiskImageFixture(fixture: fixture, input: input, image: image)
+    ) { error in
+      guard case MacOSReleaseDiskImageError.malformedImage = error else {
+        return XCTFail("expected malformedImage, got \(error)")
+      }
+    }
+  }
+
+  func testMacOSDiskImageStagingAndValidationBenchmark() throws {
+    let fixture = try preparePackage(imageSectors: 128)
+    defer { remove(fixture) }
+    let input = try writeRecoveryInputs(targetRoot: fixture.targetRoot)
+    defer { try? FileManager.default.removeItem(at: input.directory) }
+    let release = temporaryMediaRoot()
+    let image = release.deletingLastPathComponent().appendingPathComponent("release.dmg")
+    defer { try? FileManager.default.removeItem(at: release.deletingLastPathComponent()) }
+    let stagedRelease = try stageReleaseFixture(fixture: fixture, input: input, output: release)
+    let bytes = stagedRelease.inventory.objectsInCanonicalOrder.reduce(UInt64(0)) { $0 + $1.size }
+    let megabytes = Double(bytes) / (1024 * 1024)
+
+    var start = Date()
+    _ = try stageMacOSDiskImageFixture(fixture: fixture, input: input, release: release, output: image)
+    let stagedElapsed = Date().timeIntervalSince(start)
+    print(
+      "macOS disk image staging benchmark: wrote \(megabytes) MB in \(stagedElapsed)s "
+        + "(\(megabytes / stagedElapsed) MB/s)")
+    start = Date()
+    _ = try validateMacOSDiskImageFixture(fixture: fixture, input: input, image: image)
+    let validationElapsed = Date().timeIntervalSince(start)
+    print(
+      "macOS disk image validation benchmark: checked \(megabytes) MB in \(validationElapsed)s "
+        + "(\(megabytes / validationElapsed) MB/s)")
   }
 
   func testMacOSArchiveStagingAndValidationBenchmark() throws {
