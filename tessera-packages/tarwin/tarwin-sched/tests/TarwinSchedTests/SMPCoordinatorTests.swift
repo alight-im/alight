@@ -502,16 +502,11 @@ final class SMPCoordinatorTests: XCTestCase {
     },
     migrateMachineFrame: (UInt64, Int, Int) -> Bool = { _, _, _ in true }
   ) -> SchedulerBalanceOutcome {
-    var queues = [CpuRunQueue](
-      repeating: CpuRunQueue(cluster: 0, load: 0, online: false), count: fixture.count)
-    return fixture.withCoordinator { coordinator in
+    fixture.withCoordinator { coordinator in
       environments.withUnsafeBufferPointer { environmentBuffer in
-        queues.withUnsafeMutableBufferPointer { queueBuffer in
-          coordinator.pullIntoIdleCPU(
-            idleCPU, now: 100, environments: environmentBuffer,
-            queueScratch: queueBuffer, ledger: &ledger,
-            placement: placement, migrateMachineFrame: migrateMachineFrame)
-        }
+        coordinator.pullIntoIdleCPU(
+          idleCPU, now: 100, environments: environmentBuffer, ledger: &ledger,
+          placement: placement, migrateMachineFrame: migrateMachineFrame)
       }
     }
   }

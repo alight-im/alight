@@ -298,6 +298,7 @@ public enum ParavirtualABI {
   // x64 hypercall numbers and MSRs (rax; arguments rbx, rcx).
   public static let x64Kick: UInt64 = 5
   public static let x64Yield: UInt64 = 11
+  public static let x64WallClockMSR: UInt32 = 0x4b56_4d00
   public static let x64SystemTimeMSR: UInt32 = 0x4b56_4d01
   public static let x64StealTimeMSR: UInt32 = 0x4b56_4d03
   /// "No such call", so a guest probing an absent call gets the answer it
