@@ -274,32 +274,42 @@ public struct KernelScheduler<Platform: KernelSchedulerPlatform>: @unchecked Sen
     let ownerIndex = unsafe reserve(Int.self, graph.buckets)
     let propagation = unsafe reserve(WaitPropagation.self, 1)
     guard used <= UInt(bitPattern: base) + UInt(memory.count) else { return nil }
-    // A cluster's capacity is its processors' (section 12.3). Each cluster
-    // is added where its first processor stands, with the members after it
-    // linked in order.
+    // A cluster's capacity is its processors' (section 12.3). The
+    // coordinator has already required compact cluster identifiers, so a
+    // cluster's record is at its identifier: no composition pass scans the
+    // machine for membership. `carrier` is the list's last processor only
+    // while the list is being built; it is -1 again before the scheduler
+    // exists. `passes` is the member count only until the first processor
+    // initializes the record.
+    for index in 0..<count {
+      unsafe (clusters + index).initialize(
+        to: KernelSchedulerCluster(id: .max, firstCPU: -1, now: now))
+    }
+    for cpu in 0..<count {
+      let cluster = unsafe Int(cpus[cpu].cluster)
+      unsafe (clusters + cluster).pointee.passes &+= 1
+    }
     var clusterCount = 0
     for cpu in 0..<count {
       unsafe (samples + cpu).initialize(to: nil)
-      let cluster = unsafe cpus[cpu].cluster
-      var first = true
-      var members: UInt64 = 0
-      var last = -1
-      for other in 0..<count where unsafe cpus[other].cluster == cluster {
-        if other < cpu { first = false }
-        if first {
-          unsafe (processors + other).pointee.cluster = clusterCount
-          if last >= 0 { unsafe (processors + last).pointee.nextInCluster = other }
-          last = other
-        }
-        members += 1
-      }
-      if first {
-        guard unsafe ledger.pointee.addCluster(cluster, capacityPpb: members * processorPpb)
+      let id = unsafe cpus[cpu].cluster
+      let cluster = Int(id)
+      let record = unsafe clusters + cluster
+      if unsafe record.pointee.firstCPU < 0 {
+        let members = unsafe record.pointee.passes
+        guard unsafe ledger.pointee.addCluster(id, capacityPpb: members * processorPpb)
         else { return nil }
-        unsafe (clusters + clusterCount).initialize(
-          to: KernelSchedulerCluster(id: cluster, firstCPU: cpu, now: now))
+        unsafe record.pointee = KernelSchedulerCluster(id: id, firstCPU: cpu, now: now)
         clusterCount += 1
+      } else {
+        let last = unsafe record.pointee.carrier
+        unsafe (processors + last).pointee.nextInCluster = cpu
       }
+      unsafe record.pointee.carrier = cpu
+      unsafe (processors + cpu).pointee.cluster = cluster
+    }
+    for cluster in 0..<clusterCount {
+      unsafe (clusters + cluster).pointee.carrier = -1
     }
     unsafe propagation.initialize(
       to: WaitPropagation(
