@@ -9,7 +9,7 @@ import TarwinUpdate
 /// A TRFS volume image in a file, read only. Sectors are read through a
 /// window of the file, so publishing reads an image front to back in large
 /// pieces and holds none of it.
-public final class VolumeImageFile: SectorMedia {
+public final class VolumeImageFile: TarwinUpdate.SectorMedia {
   public let blocks: UInt64
   private let file: FileHandle
   private var window: Data = Data()

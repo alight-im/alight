@@ -194,7 +194,12 @@ final class Staging {
     #expect(TrainDownload(staging: UnsafeMutableRawBufferPointer(rebasing: small.memory[0..<64])) == nil)
   }
 
-  @Test func damagedBytesAreRefusedAndOnlyThatArtifactIsFetchedAgain() {
+  @Test func damagedBytesAreRefusedAndTheTrainRevalidatedBeforeTheArtifactIsFetchedAgain() {
+    // One damaged artifact costs its own transfer again, never the
+    // artifacts verified before it; the manifest and its signature are
+    // asked for once more first, because the damage is also what a
+    // republication of the source looks like (UP-070). The revalidation is
+    // bounded: the record and a signature, never the payload again.
     let fixture = makeFixture()
     for artifact in [TrainArtifact.bootSet, .bootSetSignature, .delta] {
       let staging = Staging(stagingSize(fixture))
@@ -208,18 +213,68 @@ final class Staging {
           chunk: 4096) == .refused(.corrupt(artifact)))
       #expect(!download.isComplete && Array(download.staged(artifact)).isEmpty)
       let manifestReads = transport.delivered(.manifest)
+      let signatureReads = transport.delivered(.signature)
       let bootSetReads = transport.delivered(.bootSet)
       #expect(
         download.advance(
           transport: &transport, authority: ModelAuthority(), running: fixture.running, holding: fixture.baseRoot,
           chunk: 4096) == .complete)
-      #expect(transport.delivered(.manifest) == manifestReads)
+      #expect(transport.delivered(.manifest) == manifestReads + trainManifestBytes)
+      #expect(
+        transport.delivered(.signature) == signatureReads + fixture.signature.count)
       #expect(transport.delivered(artifact) == 2 * size)
       if artifact != .bootSet { #expect(transport.delivered(.bootSet) == bootSetReads) }
       #expect(Array(download.staged(.bootSet)) == fixture.bootSet)
       #expect(Array(download.staged(.bootSetSignature)) == fixture.bootSetSignature)
       #expect(Array(download.staged(.delta)) == fixture.delta)
     }
+  }
+
+  @Test func aTrainReplacedUnderADownloadIsTakenUpWhenTheDamagedArtifactIsAskedAgain() {
+    // The source publishes the train again with another boot set while the
+    // first download is under way: the bytes now served for the delta never
+    // hash to the manifest the download holds. Fetching the delta again
+    // against that manifest could only fail, for every refetch, at the
+    // delta's whole size. The revalidation finds the new manifest instead
+    // and the download completes with the train the source serves now
+    // (UP-070).
+    let fixture = makeFixture()
+    let staging = Staging(stagingSize(fixture))
+    var download = TrainDownload(staging: staging.memory)!
+    var transport = ModelTransport(fixture)
+    transport.damage = (.delta, fixture.delta.count / 2, 1)
+    #expect(
+      download.advance(
+        transport: &transport, authority: ModelAuthority(), running: fixture.running, holding: fixture.baseRoot,
+        chunk: 4096) == .refused(.corrupt(.delta)))
+
+    // The republication: the train's objects are built again — another
+    // boot set, another image — and replace the first ones under the same
+    // names, so no bytes now served hash to the manifest the download
+    // holds.
+    var republished = fixture
+    republished.bootSet[republished.bootSet.count / 3] ^= 0x40
+    republished.resignBootSet()
+    var changedDelta = republished.delta
+    changedDelta[changedDelta.count - 1] ^= 0x08
+    republished.redelta(changedDelta)
+    #expect(republished.manifest != fixture.manifest)
+    transport.artifacts = ModelTransport.objects(republished)
+    let beforeRepublish = transport.requests.count
+
+    #expect(
+      download.advance(
+        transport: &transport, authority: ModelAuthority(), running: fixture.running, holding: fixture.baseRoot,
+        chunk: 4096) == .complete)
+    #expect(Array(download.staged(.manifest)) == republished.manifest)
+    #expect(Array(download.staged(.bootSet)) == republished.bootSet)
+    #expect(Array(download.staged(.bootSetSignature)) == republished.bootSetSignature)
+    #expect(Array(download.staged(.delta)) == republished.delta)
+    // The manifest and signature are what the step asked first; the delta
+    // crossed exactly once after the republication, never once per refetch.
+    let after = transport.requests[beforeRepublish...]
+    #expect(after.first?.artifact == .manifest)
+    #expect(after.filter { $0.artifact == .delta }.reduce(0) { $0 + $1.count } == republished.delta.count)
   }
 
   @Test func aSourceThatEndsEarlyOrOverstatesWhatItDeliveredIsRefused() {
