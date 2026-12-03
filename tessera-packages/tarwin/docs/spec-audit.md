@@ -2170,6 +2170,19 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     it has no caller; the hosted loader loads the group its caller
     hands it (`Loader.swift:159`, `loadGroup`) and resolves through a
     closure, so nothing outside tests loads a framework "in turn".
+    The binding itself is `ImageModuleTable` (`ImageModuleTable.swift`,
+    LD-141): a process's modules by name, `ImageImportScan` naming each
+    framework still to load and reporting a cycle, and `resolve`
+    turning every import record into its address through the module's
+    `ImageExportIndex` (`ImageExportIndex.swift`) after the RIDL link
+    check, kind and type-tag checks, each refusal `TIR-RT-0200`
+    (tests `ImageImportBindingTests`, scale
+    `ImageImportBindingBenchmarkTests`; inside the embedded
+    no-allocation gate). Its output is the `importAddresses` of
+    `PlainImageBinder` and `ArmImageBinder`. **Gap:** no kernel
+    composition owns a module table or builds an index when it caches
+    an image instance, so outside tests the addresses still come from
+    the hosted resolver closure.
     "fills runtime and dispatch slots and the feature table, signs code
     pointers in storage form with the process's keys (aarch64)": the
     appliers are reached through `bindPlainImageInPlace` and
@@ -3235,7 +3248,7 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   ISAs (`tarwin-syscall/tests/check-kernel-profile.sh`), its sleeping,
   waking, cancelling and timing-out paths run on host threads
   (`providers/Tests/TarwinCallKernelTests`), and the user-trap probe runs
-  its non-sleeping paths on the three targets. Since EX-135 it also conforms to `ObjectPropertyContext` and `ThreadObjectContext`, with the info record of each type asked of `CallMachine.objectInfo`. Still a **Gap:** nothing in
+  its non-sleeping paths on the three targets. Since EX-135 it also conforms to `ObjectPropertyContext` and `ThreadObjectContext`, with the info record of each type asked of `CallMachine.objectInfo`; the `Job`, `Process` and `Thread` records are produced by `KernelTaskSpace.objectInfo` (EX-163). Still a **Gap:** nothing in
   `tessera/build/tarwin-kernel` conforms to `CallMachine` or composes the
   context, so the linked kernel dispatches none of these calls; and the
   other protocols listed above are as they were.
@@ -13037,6 +13050,17 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   acceptance inventory had fallen five stream calls behind the
   generated table, so the scoring test could not read a capture until
   it was brought level.
+  **Update (AC-042, EX-163):** `Object.info` and `Object.setName` are
+  composed, so 37 calls pass under each key and 144 remain
+  `not-composed`. `Object.info` answers the `Job`, `Process` and
+  `Thread` records from the task space
+  (`tarwin-syscall/providers/Sources/TarwinCallKernel/TaskInfo.swift`);
+  the scheduler's and memory package's figures in them come from the
+  image's recording model, not from a scheduler or a memory manager.
+  **Gap:** no composition outside tests and this image conforms to
+  `TaskUsageMachine`, and nothing calls `KernelTaskSpace.setFootprint`,
+  so in the linked kernel a job's `residentBytes` and its memory limit
+  have no input yet.
 
 - §34 fuzzing at 5363 (FZ-023, the change of 5302; read, not run): the
   fuzzer gained the harness `nvme-controller`

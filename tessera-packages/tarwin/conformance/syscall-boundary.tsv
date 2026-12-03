@@ -10,6 +10,8 @@ syscall.valid-index	48	handleReplace
 syscall.valid-index	49	jobCreate
 syscall.valid-index	50	jobKill
 syscall.valid-index	51	jobSetPolicy
+syscall.valid-index	77	objectInfo
+syscall.valid-index	78	objectSetName
 syscall.valid-index	79	objectSignal
 syscall.valid-index	88	processCurrent
 syscall.valid-index	89	processExit
@@ -45,6 +47,8 @@ syscall.invalid-index	48	handleReplace
 syscall.invalid-index	49	jobCreate
 syscall.invalid-index	50	jobKill
 syscall.invalid-index	51	jobSetPolicy
+syscall.invalid-index	77	objectInfo
+syscall.invalid-index	78	objectSetName
 syscall.invalid-index	79	objectSignal
 syscall.invalid-index	88	processCurrent
 syscall.invalid-index	89	processExit

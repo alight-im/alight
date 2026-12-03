@@ -447,7 +447,8 @@ way a kernel does: the providers of `tarwin-syscall` behind one
 `CallProviderRouter` chain and `UserCopyProvider`, over the kernel call
 context (`TarwinCallKernel`) with its object space, job tree, thread space,
 a launcher process and both wait tables. Composed are the handle, event,
-object-wait and sync calls and the thread, process and job calls that need
+object-wait, object-property (`Object.info` of a job, a process and a
+thread, `Object.setName`) and sync calls and the thread, process and job calls that need
 no image or address space to be built (`Thread.create` to `Thread.yield`,
 `Process.exit`, `kill`, `suspend` and `resume`, `Job.create`, `setPolicy`,
 `kill`, `freeze` and `thaw`). The calls are named by the kernel's generated table

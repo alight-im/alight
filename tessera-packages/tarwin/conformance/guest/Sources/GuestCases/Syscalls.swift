@@ -58,6 +58,16 @@ private final class CallWorld {
   var prepared = 0
   var discarded = 0
   var ended = 0
+  /// The scheduler's accounting, which only the scheduler moves: the
+  /// processor time charged to a thread, a process or a job, by koid, and
+  /// when each process's first thread was made runnable.
+  var charges: [(koid: UInt64, time: UInt64)] = []
+  var starts: [(process: UInt64, at: UInt64)] = []
+  func charged(_ koid: UInt64) -> UInt64 {
+    var total: UInt64 = 0
+    for charge in charges where charge.koid == koid { total &+= charge.time }
+    return total
+  }
   var applied: ThreadPolicy?
   /// The processor time, in thousandths, real-time reservations may take.
   var realtimeCapacity: UInt64 = 500
@@ -236,9 +246,11 @@ private struct GuestWaitWord: PinnedWaitWord {
   }
 }
 
-private struct CallGuestMachine: ThreadControlMachine {
+private struct CallGuestMachine: ThreadControlMachine, TaskUsageMachine {
   let world: CallWorld
   let threadSlot: Int
+  /// The process of the thread that made the call, where there is one.
+  var caller: UnsafeMutablePointer<ProcessCallState>? = nil
   var copy: GuestUserCopy { GuestUserCopy(base: world.userBase, bytes: world.userBytes) }
   var userRange: Range<UInt64> { world.userBase..<world.userBase + world.userBytes }
   var cpuSlot: Int { 0 }
@@ -289,7 +301,25 @@ private struct CallGuestMachine: ThreadControlMachine {
   func objectInfo(
     _ object: UnsafePointer<ObjectHeader>, version: UInt32, address: UInt64,
     bytesAvailable: UInt64
-  ) -> ObjectInfoOutcome { .unsupported }
+  ) -> ObjectInfoOutcome {
+    // Jobs, processes and threads are the task space's; the image has no
+    // other object with an info record.
+    guard let caller else { return .unsupported }
+    return world.tasks.pointee.objectInfo(
+      object, version: version, address: address, bytesAvailable: bytesAvailable,
+      caller: caller, machine: self) ?? .unsupported
+  }
+  /// The image's one user mapping is the user block, all of it resident.
+  func usage(ofProcess process: UnsafeMutablePointer<ProcessCallState>) -> ProcessUsage {
+    let koid = process.pointee.koid
+    return ProcessUsage(
+      startTime: world.starts.first(where: { $0.process == koid })?.at ?? 0,
+      cpuTime: world.charged(koid), residentBytes: world.userBytes, mappedBytes: world.userBytes)
+  }
+  func cpuTime(
+    ofThread thread: UnsafePointer<ObjectHeader>, of process: UnsafeMutablePointer<ProcessCallState>
+  ) -> UInt64 { world.charged(thread.pointee.koid) }
+  func cpuTime(ofJob job: UnsafePointer<ObjectHeader>) -> UInt64 { world.charged(job.pointee.koid) }
   func destroy(_ header: UnsafePointer<ObjectHeader>) {}
   func lastHandleClosed(koid: UInt64, kind: UInt32) {}
   func invalidated(process: UInt64, name: UInt64) {}
@@ -342,6 +372,10 @@ private struct CallGuestMachine: ThreadControlMachine {
   }
   func started(thread: UInt64, of process: UnsafeMutablePointer<ProcessCallState>) {
     world.started.append(thread)
+    let koid = process.pointee.koid
+    if !world.starts.contains(where: { $0.process == koid }) {
+      world.starts.append((koid, world.clock))
+    }
   }
   /// The scheduler's side of a thread policy: a real-time reservation is
   /// admitted while its share of the processor fits what is left for them.
@@ -367,7 +401,12 @@ private typealias ObjectProviders = Pair<
   HandleCalls<CallContext>,
   Pair<
     EventCalls<CallContext>,
-    Pair<ObjectWaitCalls<CallContext>, Pair<WaitCalls<CallContext>, ThreadCalls<CallContext>>>
+    Pair<
+      ObjectWaitCalls<CallContext>,
+      Pair<
+        ObjectPropertyCalls<CallContext>, Pair<WaitCalls<CallContext>, ThreadCalls<CallContext>>
+      >
+    >
   >
 >
 private typealias ProcessProviders = Pair<
@@ -409,7 +448,7 @@ private struct Calls {
   }
 
   func composition(_ slot: Int) -> Composition {
-    let machine = CallGuestMachine(world: world, threadSlot: slot)
+    let machine = CallGuestMachine(world: world, threadSlot: slot, caller: process)
     let context = KernelCallContext(
       space: UnsafePointer(world.space), process: process, machine: machine)
     let tasks = KernelTaskContext(
@@ -420,7 +459,9 @@ private struct Calls {
         first: EventCalls(context: context),
         second: Pair(
           first: ObjectWaitCalls(context: context),
-          second: Pair(first: WaitCalls(context: context), second: ThreadCalls(context: context)))))
+          second: Pair(
+            first: ObjectPropertyCalls(context: context),
+            second: Pair(first: WaitCalls(context: context), second: ThreadCalls(context: context))))))
     let processes: ProcessProviders = Pair(
       first: ProcessCurrentCalls(context: tasks),
       second: Pair(
@@ -495,6 +536,32 @@ private struct Calls {
   }
   func setWord32(_ offset: UInt64, _ value: UInt32) {
     UnsafeMutableRawPointer(bitPattern: UInt(user + offset))!.storeBytes(of: value, as: UInt32.self)
+  }
+  func word32(_ offset: UInt64) -> UInt32 {
+    UnsafeRawPointer(bitPattern: UInt(user + offset))!.loadUnaligned(as: UInt32.self)
+  }
+
+  /// `bytes` placed in user memory; where, and how many.
+  func text(_ bytes: [UInt8]) -> (address: UInt64, count: UInt64) {
+    let at: UInt64 = 3328
+    for (index, byte) in bytes.enumerated() {
+      UnsafeMutableRawPointer(bitPattern: UInt(user + at) + UInt(index))!.storeBytes(
+        of: byte, as: UInt8.self)
+    }
+    return (user + at, UInt64(bytes.count))
+  }
+  func text(_ string: StaticString) -> (address: UInt64, count: UInt64) {
+    text(Array(UnsafeBufferPointer(start: string.utf8Start, count: string.utf8CodeUnitCount)))
+  }
+
+  /// The diagnostic name of the object `name` names, as the kernel's
+  /// diagnostics read it, is `expected`.
+  func named(_ name: UInt64, _ expected: StaticString) -> Bool {
+    guard let object = object(name) else { return false }
+    var bytes = [UInt8](repeating: 0, count: 64)
+    let count = bytes.withUnsafeMutableBytes { object.pointee.copyDiagnosticName(into: $0) }
+    let wanted = UnsafeBufferPointer(start: expected.utf8Start, count: expected.utf8CodeUnitCount)
+    return Array(bytes[..<Int(count)]) == Array(wanted)
   }
 
   /// What `Handle.info` says about `name`.
@@ -585,6 +652,21 @@ private func validExecuted(_ k: Calls, _ number: UInt64) -> Bool? {
     let signalled = k.call(TarwinCall.objectSignal, name, UInt64(user0), UInt64(user1))
     return k.ok(signalled) && k.signals(name, user0 | user1) == user0
       && k.world.signalChanges > changes && k.close([name])
+  case TarwinCall.objectSetName:
+    // The name is the object's, whichever handle reads it, and a later name
+    // replaces it.
+    guard let name = k.event(), let second = k.narrowed(name) else { return false }
+    let first = k.text("first")
+    let named = k.ok(k.call(TarwinCall.objectSetName, name, first.address, first.count))
+      && k.named(second, "first")
+    let next = k.text("renamed")
+    let renamed = k.ok(k.call(TarwinCall.objectSetName, name, next.address, next.count))
+      && k.named(second, "renamed")
+    let cleared = k.ok(k.call(TarwinCall.objectSetName, name, next.address, 0))
+      && k.named(second, "")
+    return k.close([name, second]) && named && renamed && cleared
+  case TarwinCall.objectInfo:
+    return taskInfoExecuted()
   case TarwinCall.objectWait:
     // Signals already up answer at once; otherwise the thread sleeps until
     // another thread raises one of them, or until its deadline.
@@ -697,6 +779,87 @@ private func validExecuted(_ k: Calls, _ number: UInt64) -> Bool? {
   }
 }
 
+/// Object.info of a job, a process and a thread: each record names its
+/// object and what it belongs to, and follows what the other calls did.
+private func taskInfoExecuted() -> Bool {
+  let at: UInt64 = 3072
+  let job = scene { k in
+    guard let made = k.job(processes: 2), let root = k.info(made.root), let named = k.info(made.name)
+    else { return false }
+    let topic = UInt64(TarwinKind.job)
+    let empty = k.call(TarwinCall.objectInfo, made.name, topic, 1, k.user + at, 256)
+    guard k.ok(empty), k.word(at) == named.koid, k.word(at + 8) == root.koid,
+      k.word32(at + 16) == 0, k.word32(at + 20) == 0
+    else { return false }
+    let active = k.word32(at + 24)
+    guard k.member(in: made.object) != nil else { return false }
+    k.world.charges.append((named.koid, 900))
+    let filled = k.call(TarwinCall.objectInfo, made.name, topic, 1, k.user + at, empty.first)
+    guard k.ok(filled), filled.first == empty.first, k.word32(at + 16) == 1, k.word(at + 40) == 900
+    else { return false }
+    // The root job has no parent and holds the new job.
+    guard k.ok(k.call(TarwinCall.objectInfo, made.root, topic, 1, k.user + at, 256)),
+      k.word(at) == root.koid, k.word(at + 8) == 0, k.word32(at + 20) == 1,
+      k.ok(k.call(TarwinCall.jobKill, made.name)),
+      k.ok(k.call(TarwinCall.objectInfo, made.name, topic, 1, k.user + at, 256))
+    else { return false }
+    return k.word32(at + 24) != active
+  }
+  let process = scene { k in
+    guard let subject = k.member(), let root = k.info(k.install(k.world.tasks.pointee.rootJob) ?? 0)
+    else { return false }
+    let own = subject.call(TarwinCall.processCurrent)
+    let topic = UInt64(TarwinKind.process)
+    let before = subject.call(TarwinCall.objectInfo, own.first, topic, 1, k.user + at, 256)
+    guard subject.ok(own), subject.ok(before), k.word(at) == subject.koid,
+      k.word(at + 8) == root.koid, k.word32(at + 60) == UInt32(subject.handles), k.word(at + 40) == 0
+    else { return false }
+    let state = k.word32(at + 24)
+    let threads = k.word32(at + 56)
+    k.world.clock = 64
+    guard let thread = subject.thread(on: 1) else { return false }
+    k.world.charges.append((subject.koid, 300))
+    guard subject.ok(subject.call(TarwinCall.objectInfo, own.first, topic, 1, k.user + at, 256)),
+      k.word32(at + 56) == threads + 1, k.word32(at + 60) == UInt32(subject.handles),
+      k.word(at + 40) == 64, k.word(at + 48) == 300, k.word(at + 72) == k.world.userBytes
+    else { return false }
+    let running = k.word32(at + 24)
+    // The process ends; the process that watches it reads how.
+    guard let watched = k.install(subject.process.pointee.header),
+      case .stopCaller = subject.dispatch(TarwinCall.processExit, CallRegisters(9), thread: 1),
+      subject.leave(thread.koid, code: 9), subject.terminated,
+      k.ok(k.call(TarwinCall.objectInfo, watched, topic, 1, k.user + at, before.first))
+    else { return false }
+    return running != state && k.word(at) == subject.koid && k.word32(at + 24) != running
+      && k.word32(at + 24) != state && Int64(bitPattern: k.word(at + 32)) == 9
+      && k.word32(at + 56) == threads && k.word32(at + 60) == 0
+  }
+  let thread = scene { k in
+    guard let made = k.created(), let second = k.thread(on: 1) else { return false }
+    let topic = UInt64(TarwinKind.thread)
+    let held = k.call(TarwinCall.objectInfo, made.name, topic, 1, k.user + at, 256)
+    guard k.ok(held), k.word(at) == made.koid, k.word(at + 8) == k.koid, k.word(at + 32) == 0 else {
+      return false
+    }
+    let created = k.word32(at + 16)
+    k.world.charges.append((made.koid, 70))
+    guard k.ok(k.call(TarwinCall.threadStart, made.name)),
+      k.ok(k.call(TarwinCall.threadSetQos, made.name, 2)),
+      k.ok(k.call(TarwinCall.objectInfo, made.name, topic, 1, k.user + at, held.first)),
+      k.word32(at + 16) != created, k.word32(at + 20) == 2, k.word(at + 32) == 70
+    else { return false }
+    let running = k.word32(at + 16)
+    // The other thread's record is its own.
+    guard k.ok(k.call(TarwinCall.objectInfo, second.name, topic, 1, k.user + at, 256)),
+      k.word(at) == second.koid, k.word(at + 32) == 0,
+      k.ok(k.call(TarwinCall.threadKill, made.name)), k.leave(made.koid),
+      k.ok(k.call(TarwinCall.objectInfo, made.name, topic, 1, k.user + at, 256))
+    else { return false }
+    return k.word(at) == made.koid && k.word32(at + 16) != running && k.word32(at + 16) != created
+  }
+  return job && process && thread
+}
+
 // MARK: Each call with invalid arguments
 
 private func invalidRejected(_ k: Calls, _ number: UInt64) -> Bool? {
@@ -807,6 +970,46 @@ private func invalidRejected(_ k: Calls, _ number: UInt64) -> Bool? {
       && k.refused(k.call(number, address, 1, outside, 1), 1)
       && k.refused(k.call(number, address, wide, target, 1), 1)
       && k.refused(k.call(number, address, 1, target, wide), 1)
+  case TarwinCall.objectSetName:
+    guard let name = k.event(), let plain = k.narrowed(name) else { return false }
+    let text = k.text("named")
+    let held = k.ok(k.call(TarwinCall.objectSetName, name, text.address, text.count))
+      && k.named(name, "named")
+      && k.refused(k.call(TarwinCall.objectSetName, noName, text.address, text.count), 2)
+      && k.refused(k.call(TarwinCall.objectSetName, plain, text.address, text.count), 4)
+      && k.refused(k.call(TarwinCall.objectSetName, name, outside, text.count), 1)
+      && k.refused(k.call(TarwinCall.objectSetName, name, 0, text.count), 1)
+      && k.refused(k.call(TarwinCall.objectSetName, name, text.address, k.world.userBytes), 1)
+      && k.refused(k.call(TarwinCall.objectSetName, name, k.text([0xc3, 0x28]).address, 2), 1)
+      && k.named(name, "named")
+    return k.close([name, plain]) && held
+  case TarwinCall.objectInfo:
+    return scene { k in
+      guard let job = k.job(processes: 1), let event = k.event() else { return false }
+      let blind = k.call(TarwinCall.handleDuplicate, job.name, TarwinRights.wait)
+      let topic = UInt64(TarwinKind.job)
+      let at: UInt64 = 3072
+      let out = k.user + at
+      let written = k.call(number, job.name, topic, 1, out, 256)
+      guard k.ok(written), written.first != 0, k.ok(blind) else { return false }
+      for offset in stride(from: at, to: at + 256, by: 8) { k.setWord(offset, 0) }
+      let short = k.call(number, job.name, topic, 1, out, written.first - 1)
+      let held = k.refused(short, 7) && short.detail == written.first
+        && k.refused(k.call(number, noName, topic, 1, out, 256), 2)
+        && k.refused(k.call(number, blind.first, topic, 1, out, 256), 4)
+        && k.refused(k.call(number, job.name, UInt64(TarwinKind.process), 1, out, 256), 10)
+        && k.refused(k.call(number, job.name, topic, 2, out, 256), 10)
+        && k.refused(k.call(number, job.name, topic, 0, out, 256), 10)
+        && k.refused(k.call(number, job.name, wide | topic, 1, out, 256), 1)
+        && k.refused(k.call(number, job.name, topic, wide | 1, out, 256), 1)
+        && k.refused(k.call(number, job.name, topic, 1, outside, 256), 1)
+        && k.refused(k.call(number, job.name, topic, 1, outside - 8, 256), 1)
+        && k.refused(k.call(number, job.name, topic, 1, 0, 256), 1)
+        // An object whose type has no record in this image.
+        && k.refused(k.call(number, event, UInt64(TarwinKind.event), 1, out, 256), 10)
+      for offset in stride(from: at, to: at + 256, by: 8) where k.word(offset) != 0 { return false }
+      return held
+    }
   default:
     return taskCallRejected(k, number)
   }
