@@ -7,6 +7,7 @@ let package = Package(
     .library(name: "TarwinIPC", targets: ["TarwinIPC"]),
     .library(name: "TarwinIPCChannels", targets: ["TarwinIPCChannels"]),
     .library(name: "TarwinIPCObservers", targets: ["TarwinIPCObservers"]),
+    .library(name: "TarwinIPCRoundTrip", targets: ["TarwinIPCRoundTrip"]),
   ],
   dependencies: [
     .package(path: "../tarwin-object"), .package(path: "../tarwin-syscall"),
@@ -14,6 +15,8 @@ let package = Package(
   ],
   targets: [
     .target(name: "TarwinIPC"),
+    // The section 34.2 round-trip workload: user code, on no kernel table.
+    .target(name: "TarwinIPCRoundTrip"),
     .target(
       name: "TarwinIPCObservers",
       dependencies: [
@@ -31,7 +34,7 @@ let package = Package(
     .testTarget(
       name: "TarwinIPCTests",
       dependencies: [
-        "TarwinIPC", "TarwinIPCChannels", "TarwinIPCObservers",
+        "TarwinIPC", "TarwinIPCChannels", "TarwinIPCObservers", "TarwinIPCRoundTrip",
         .product(name: "TarwinABI", package: "tarwin-syscall"),
         .product(name: "TarwinSyscall", package: "tarwin-syscall"),
         .product(name: "TarwinObject", package: "tarwin-object"),

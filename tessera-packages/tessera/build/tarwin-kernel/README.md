@@ -11,14 +11,15 @@ image per architecture (Tarwin §7.5), and the kernel's bootstrap from the
 | `kernel.ld` | The kernel link: the Tessera section inventory in page-separated protection classes, the image boundary symbols, and the storage the bootstrap uses before any allocator exists (table pool, boot record, boot processor block, first contexts and stacks). |
 | `Sources/TarwinKernel/Bootstrap.swift` | The bootstrap stages. Physical: decode the TBIB, check the train, admit the placement, seed the stack guard, build the image's tables and the transition window, enable translation, switch to the first thread. Virtual: draw the four startup ranges, map the direct map, drop the transition window, install traps, then run the memory stage and continue on the placed stack. |
 | `Sources/TarwinKernel/MemoryStage.swift` | The memory stage: the TBIB memory map validated and carved into the page allocator (`PerCPUBuddySet`), the kernel half's regions recorded (`KernelAddressLayout`), and the first thread's stack, the boot processor's exception stack (`KernelStackTable`, guard pages unmapped) and its control block placed in the randomized kernel-stacks and per-CPU ranges on frames from the allocator. |
-| `Sources/TarwinKernel/Scheduler.swift` | The scheduler stage (§12, §17): the boot processor's clock (`SystemClocks`), local timer and run queue (`TarwinBootstrap`'s `BootCPU`); kernel threads on guarded stacks with shadow-stack storage and machine contexts on frames from the allocator; the first thread becomes the idle thread; a timer interrupt requests thread work, which the trap exit runs on the interrupted thread's stack to reschedule. |
+| `Sources/TarwinKernel/Scheduler.swift` | The scheduler stage (§12, §17): the boot processor's clock (`SystemClocks`), local timer and run queue (`TarwinBootstrap`'s `BootCPU`); kernel threads on guarded stacks with shadow-stack storage and machine contexts on frames from the allocator; the first thread becomes the idle thread; a timer interrupt requests thread work, which the trap exit runs on the interrupted thread's stack to reschedule; a thread sleeps for a time of the boot clock or until another wakes it. |
+| `Sources/TarwinKernel/HeapStage.swift` | The heap stage (§14): `tarwin-mm`'s allocator (`TarwinKernelAllocator`) given its backing at the start of the randomized allocator range — record pages, a small-object arena and a large-object region sized from the machine's memory, each between unmapped guard pages, on frames from the page allocator. Entries are serialized (`withKernelAllocator`); a kernel thread owns the quarantine's grace interval, asleep without a deadline until something is freed; a sleepable allocation waits for the quarantine to release memory (`kernelAllocate`); objects are destroyed through the `KernelTypeDescriptor` they were allocated with. Before the kernel goes on, the heap answers a startup check of what §14 states. |
 | `Sources/TarwinKernel/DeviceMemory.swift` | The device tree read in place through the direct map, and device-register mappings (device attributes, never executable) taken downward from the end of the randomized allocator range. |
 | `Sources/TarwinKernel/Arch{Aarch64,X64,Rv64}.swift` | Table encodings, translation enabling, contexts, trap installation, exception and interrupt dispatch, and the local timer (GICv3 and the EL2 physical timer; x2APIC and the TSC deadline; the Sstc comparator), each through its architecture package. |
 | `Sources/TarwinKernel/ImageBoundaries.swift`, `BootRecord.swift` | Linker boundaries and offset-table rebasing; the record handed between stages. The memory primitives the compiler calls (`memcpy`, `memmove`, `memset`, `memcmp`, `bcmp`) are not here: the image links each architecture package's `Memory.S` (Tarwin §8.2). |
 | `Sources/TarwinKernel/Observation.swift` | The kernel log ring and per-CPU trace rings (§28.1, §28.2) in frames of the direct map, kept unattended (they hold their newest records, OB-073) while no service reads them; log lines of the stages, context-switch and interrupt trace events timed by the scheduler's Monotonic clock; their tails for the panic record (§28.4). |
 | `Sources/TarwinKernel/Panic.swift` | The panic path (§30.1, §28.4): the `tarwin_panic_platform_*` symbols `tarwin-panic`'s entries call. Registers and a frame-pointer backtrace of the panicking processor from its trap frame or from the processor as it runs; the record written by `tarwin-trace`'s capture into the memory map's panic-record extent through the direct map; the previous kernel's cause published at boot; reset through firmware (PSCI `SYSTEM_RESET` on aarch64, the reset control register on x64, SBI system reset on rv64). |
 | `Sources/TarwinKernelAsm/Platform.S` | The leaf routines that path needs and neither Swift nor the architecture packages provide: a snapshot of the caller's registers, interrupt masking, the wait and relax instructions, the firmware call, the x64 time-stamp counter and port write. |
-| `boot-check.sh` | Stages an image with `tarwin-image-stage` and boots it under QEMU; passes when the kernel publishes the scheduled stage without taking an exception. On aarch64 and rv64 the kernel is handed the emulated machine's own device tree. |
+| `boot-check.sh` | Stages an image with `tarwin-image-stage` and boots it under QEMU; passes when the kernel publishes the heap stage without taking an exception. On aarch64 and rv64 the kernel is handed the emulated machine's own device tree. |
 
 ```
 ./build-kernel.sh <aarch64|x64|rv64> <output-directory> [train Y.M.W]
@@ -54,6 +55,13 @@ Every module is compiled with the architecture's landing pads (Tarwin
 §13.14): `endbr64` on x64 (`-fcf-protection=branch`, with switch jump tables
 off because the entry turns indirect-branch tracking on without NOTRACK),
 `bti` on aarch64 (`-mbranch-protection=bti`) and Zicfilp `lpad` on rv64.
+No architecture compiles a switch to a jump table: on rv64 that takes
+`-riscv-min-jump-table-entries`, because a function optimized for size
+ignores `-max-jump-table-size=0`. The link places the entry a failed stack
+guard takes, and the function it calls, straight after the entry assembly:
+the stack-depth check reads a function ending in its call of
+`__stack_chk_fail` as running on into the next one, which must not be the
+panic path (IM-036).
 `tarwin-image-link --landing-pads required` proves that every code pointer
 the image stores names a landing pad, except the two it never branches to
 (the trap entry the processor reaches by exception and the code boundary); the build refuses an x64 image holding a NOTRACK
@@ -64,7 +72,7 @@ shim's SCTLR_EL2.BT; on rv64 the handoff enables supervisor landing pads
 
 ## State
 
-Under QEMU 10.1 `-cpu max`, aarch64 and rv64 reach the scheduled stage:
+Under QEMU 10.1 `-cpu max`, aarch64 and rv64 reach the heap stage:
 running at the drawn virtual base on the kernel's own tables with the
 image's four protections, direct map mapped non-executable at its drawn
 base, transition window dropped, trap vectors installed, physical memory
@@ -72,8 +80,10 @@ handed to the page allocator, the boot processor on a guarded stack in the
 randomized kernel-stacks range with its control block in the randomized
 per-CPU range, its clock taken from the machine's counter, its local timer
 ready (on aarch64 through the interrupt controller the device tree names),
-and the bootstrap continuing on a kernel thread the run queue chose while
-the thread that ran the earlier stages is the processor's idle thread.
+the bootstrap continuing on a kernel thread the run queue chose while
+the thread that ran the earlier stages is the processor's idle thread, and
+the kernel heap established in the randomized allocator range, its
+quarantine owned by a kernel thread, having answered the startup check.
 `boot-check.sh <arch> <dir> - preempt` shows the timer taking the processor
 from a thread that never yields, in both directions.
 
@@ -98,10 +108,17 @@ What is not composed yet:
   fails the build unless `TARWIN_KERNEL_PARTIAL=1`, which links without it
   and lists it in `tarwin-kernel-<arch>.excluded`. `TarwinNet` is the one
   left.
-- After the scheduler stage the bootstrap thread sleeps: the kernel heap,
-  secondary processors and `tessera.init` launch are not wired, the memory
-  structures are sized for the one processor that runs, and the run queue
-  is the single-processor bootstrap queue, not the SMP scheduler.
+- After the heap stage the bootstrap thread sleeps: secondary processors
+  and `tessera.init` launch are not wired, the memory structures are sized
+  for the one processor that runs, and the run queue is the
+  single-processor bootstrap queue, not the SMP scheduler.
+- The heap is the quarantine policy on every processor: memory tagging
+  (MTE, §14.3) is not composed. The large region is mapped whole, since
+  `tarwin-mm` keeps each large allocation's guard pages as zeroed canaries
+  inside it rather than unmapped pages (MM-044). A sleepable allocation
+  waits only for the quarantine: page reclamation and jetsam (§13.10) are
+  not composed. Every allocation is charged to the kernel's own job: no
+  other job exists yet.
 - Each kernel stack has its shadow-stack storage mapped as plain data:
   supervisor shadow stacks (GCS, CET, Zicfiss) are not enabled over it.
 - The kernel log and trace rings (§28.1, §28.2) have no logger or trace
@@ -114,4 +131,4 @@ What is not composed yet:
   package's `tarwin_x64_activate_shadow_stack` is not called on the
   kernel's tables yet.
 
-Decisions: IM-011 to IM-032 in `../../../tarwin/docs/decisions.md`.
+Decisions: IM-011 to IM-036 in `../../../tarwin/docs/decisions.md`.

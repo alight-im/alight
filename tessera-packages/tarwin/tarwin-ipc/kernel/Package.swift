@@ -39,6 +39,7 @@ let package = Package(
       name: "TarwinIPCKernelTests",
       dependencies: [
         "TarwinIPCKernel",
+        .product(name: "TarwinIPCRoundTrip", package: "TarwinIPC"),
         .product(name: "TarwinSyncCalls", package: "TarwinProviders"),
         .product(name: "TarwinSched", package: "tarwin-sched"),
       ]),

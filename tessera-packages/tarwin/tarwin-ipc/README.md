@@ -17,6 +17,7 @@ chains kept in the slots themselves, and never scans its slots.
 | `TarwinIPC` | Port ring layout and parsing, the completion port, submissions, the service-call state machine, service transactions, the `Channel.call` table, the directory of ring ports a dedicated CPU polls. Depends on no scheduler. |
 | `TarwinIPCChannels` | The channel queue and channel pair, copy-on-write transfers, and the synchronous call path: receivers parked in `Service.receive`, the direct switch, active calls with their deadlines, queued calls and port waits that lend their class. |
 | `TarwinIPCObservers` | The system-call layer over both: `Port.*` calls and ring execution, the dedicated polling CPU's pass, signal observers, timer objects, `Service.*` calls, asynchronous `Object.wait`, the `Channel.call` system call in its asynchronous and blocking forms. |
+| `TarwinIPCRoundTrip` | The section 34.2 IPC round-trip workload: the client and server loops a user process runs over `Channel.call`, `Service.receive` and `Service.reply`, and the trial's value. On no kernel table; depends on nothing. |
 
 A port's submission ring carries the core object operations (signal waits,
 timers, channel write, read and call) and every other asynchronous system
@@ -496,3 +497,38 @@ nice -n 10 swift test -c release -j 2 \
   -Xswiftc -enable-testing -Xswiftc -cross-module-optimization \
   --filter 'TarwinIPCTests\.DirectSwitchBenchmarkTests'
 ```
+
+## The section 34.2 round trip
+
+Section 34.2 gates the IPC round trip against Linux's pipe, Unix-socket and
+futex ping-pong (budgets `ipc.pipe`, `ipc.unix-socket` and `ipc.futex` in
+`conformance/Sources/Acceptance/Catalog.swift`). Both sides of that
+comparison are here, measuring the same thing: a client sends 64 bytes, a
+server changes every byte of the body and answers with 64, the client checks
+the answer; both are pinned to one CPU; a warm-up is not timed; the value is
+the timed span divided by the rounds, in microseconds to the picosecond,
+rounded down. A trial with any failed round has no value.
+
+- Tarwin: `Sources/TarwinIPCRoundTrip/RoundTrip.swift`. `RoundTripServer.serve`
+  and `RoundTripClient.run` are the two processes; `RoundTripKernel` is the
+  three system calls and the clock, which the process running the workload
+  supplies from LibTessera. Tarwin's value is the same for the three budgets:
+  the `Channel.call` round trip of section 16.4 is its answer to all three.
+- Linux: `linux/ping-pong.c`, run by `linux/run.sh <output directory>`, which
+  writes `<output directory>/ipc.<workload>/linux-<trial>.log` for 10 trials
+  of each workload (`TRIALS` changes the count; options after the directory
+  go to `ping-pong`).
+
+Figures from a development host are not gate results: section 34.2 measures
+on the reference devices.
+
+`kernel/Tests/TarwinIPCKernelTests/RoundTripWorkloadTests.swift` runs the
+workload through the kernel's service context. It shows what the workload's
+server costs today: `Service.reply` and `Service.receive` are two system
+calls, so after a reply switches back to the caller the server still has to
+run once more to wait again. A server that outranks its client does so before
+the next call and every call switches directly (four switches a round trip);
+a server that does not is found not waiting, and the call takes the queued
+path. Removing that needs one system call that replies and waits, which
+touches the call numbers (`tarwin-syscall`), the scheduler boundary
+(`tarwin-sched`) and LibTessera.

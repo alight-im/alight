@@ -29,7 +29,13 @@ func gpuWithMemory(_ id: UInt16, group: UInt64, pages: UInt64 = 64) -> HardwareD
 
 extension Board {
   var memoryMappings: [BoardMemoryMap] { note { Array($0.memoryMaps.values) } }
-  func charged(_ koid: UInt64) -> UInt64 { note { $0.gpuFootprint[koid, default: 0] } }
+}
+
+extension Host {
+  /// The GPU memory in a process's footprint, from the kernel's ledger.
+  func charged(_ process: UnsafePointer<ObjectHeader>) -> UInt64 {
+    footprints.pointee.gpuBytes(of: process)
+  }
 }
 
 /// One driver thread's view of the kernel: the device memory operations
@@ -90,7 +96,7 @@ final class DeviceMemorySpaceTests: XCTestCase {
     var (host, driver, _, ranges) = rig()
     let client = driver.base.client()
     let name = driver.described(ranges[1], client.name, 4 * registerPage, 8 * registerPage)
-    XCTAssertEqual(host.board.charged(client.koid), 8 * registerPage)
+    XCTAssertEqual(host.charged(client.header), 8 * registerPage)
     XCTAssertEqual(host.deviceMemory.pointee.memoryCount, 1)
     XCTAssertEqual(host.board.memoryMappings, [])
 
@@ -109,7 +115,7 @@ final class DeviceMemorySpaceTests: XCTestCase {
     XCTAssertEqual(maps.first?.address, mapped.first)
     XCTAssertEqual(host.deviceMemory.pointee.mappingCount, 1)
     // Mapping charges nothing more.
-    XCTAssertEqual(host.board.charged(client.koid), 8 * registerPage)
+    XCTAssertEqual(host.charged(client.header), 8 * registerPage)
   }
 
   func testAReadOnlyMappingIsAskedOfTheAddressSpace() {
@@ -127,12 +133,12 @@ final class DeviceMemorySpaceTests: XCTestCase {
     let mapped = driver.map(ranges[1], name, client.name)
     // Mapped memory is not released under its client.
     XCTAssertEqual(driver.release(ranges[1], name), status(22))
-    XCTAssertEqual(host.board.charged(client.koid), 2 * registerPage)
+    XCTAssertEqual(host.charged(client.header), 2 * registerPage)
     XCTAssertEqual(driver.unmap(ranges[1], mapped.second), 0)
     XCTAssertEqual(host.board.memoryMappings, [])
     XCTAssertEqual(driver.unmap(ranges[1], mapped.second), status(1))
     XCTAssertEqual(driver.release(ranges[1], name), 0)
-    XCTAssertEqual(host.board.charged(client.koid), 0)
+    XCTAssertEqual(host.charged(client.header), 0)
     XCTAssertEqual(host.deviceMemory.pointee.memoryCount, 0)
     // The name is dead, also once its record serves other memory.
     XCTAssertEqual(driver.release(ranges[1], name), status(1))
@@ -153,15 +159,15 @@ final class DeviceMemorySpaceTests: XCTestCase {
         driver.describe(ranges[1], second.name, offset * page, bytes * page).status, status(22),
         "\(offset)+\(bytes)")
     }
-    XCTAssertEqual(host.board.charged(second.koid), 0)
+    XCTAssertEqual(host.charged(second.header), 0)
     // Its neighbours on both sides are free.
     _ = driver.described(ranges[1], second.name, 0, 8 * page)
     _ = driver.described(ranges[1], second.name, 16 * page, 48 * page)
-    XCTAssertEqual(host.board.charged(second.koid), 56 * page)
+    XCTAssertEqual(host.charged(second.header), 56 * page)
     XCTAssertEqual(driver.release(ranges[1], name), 0)
     _ = driver.described(ranges[1], second.name, 8 * page, 8 * page)
-    XCTAssertEqual(host.board.charged(second.koid), 64 * page)
-    XCTAssertEqual(host.board.charged(first.koid), 0)
+    XCTAssertEqual(host.charged(second.header), 64 * page)
+    XCTAssertEqual(host.charged(first.header), 0)
   }
 
   func testManyMemoriesDescribedInAnyOrderNeverOverlap() {
@@ -191,7 +197,7 @@ final class DeviceMemorySpaceTests: XCTestCase {
         driver.describe(range, client.name, page * registerPage, registerPage).status,
         page % 2 == 0 ? 0 : status(22), "page \(page)")
     }
-    XCTAssertEqual(host.board.charged(client.koid), pages * registerPage)
+    XCTAssertEqual(host.charged(client.header), pages * registerPage)
   }
 
   func testOnlyWholePagesOfAMemoryApertureAreDescribed() {
@@ -208,7 +214,7 @@ final class DeviceMemorySpaceTests: XCTestCase {
     XCTAssertEqual(
       driver.describe(ranges[1], client.name, page, UInt64.max - page + 1).status, status(1))
     XCTAssertEqual(host.deviceMemory.pointee.memoryCount, 0)
-    XCTAssertEqual(host.board.charged(client.koid), 0)
+    XCTAssertEqual(host.charged(client.header), 0)
     XCTAssertEqual(driver.describe(ranges[1], client.name, 63 * page, page).status, 0)
   }
 
@@ -224,7 +230,7 @@ final class DeviceMemorySpaceTests: XCTestCase {
     _ = driver.base.devices.calls.withObject(named: ranges[1], need: 0) { header = $0 }
     let weak = driver.base.install(header!, rights: TarwinRights.map)
     XCTAssertEqual(driver.describe(weak, client.name, 0, page).status, status(4))
-    XCTAssertEqual(host.board.charged(client.koid), 0)
+    XCTAssertEqual(host.charged(client.header), 0)
     // The process handle only names the client: it carries neither Manage
     // nor Inspect, and neither is asked of it.
     let name = driver.described(ranges[1], client.name, 0, page)
@@ -237,12 +243,14 @@ final class DeviceMemorySpaceTests: XCTestCase {
   func testAFootprintLimitRefusesTheMemoryAndLeavesNothing() {
     var (host, driver, _, ranges) = rig()
     let client = driver.base.client()
-    host.board.note { $0.footprintLimit = 4 * registerPage }
+    // The memory package's term leaves the client's job room for four pages.
+    XCTAssertTrue(
+      host.footprints.pointee.setMemoryBytes(of: client.header, to: .max - 4 * registerPage))
     _ = driver.described(ranges[1], client.name, 0, 3 * registerPage)
     XCTAssertEqual(
       driver.describe(ranges[1], client.name, 8 * registerPage, 2 * registerPage).status,
       status(30))
-    XCTAssertEqual(host.board.charged(client.koid), 3 * registerPage)
+    XCTAssertEqual(host.charged(client.header), 3 * registerPage)
     XCTAssertEqual(host.deviceMemory.pointee.memoryCount, 1)
     // The refused span was not kept: it is described once it fits.
     _ = driver.described(ranges[1], client.name, 8 * registerPage, registerPage)
@@ -277,7 +285,7 @@ final class DeviceMemorySpaceTests: XCTestCase {
     XCTAssertEqual(driver.map(ranges[1], second, client.name).status, status(30))
     XCTAssertEqual(
       driver.describe(ranges[1], client.name, 2 * registerPage, registerPage).status, status(30))
-    XCTAssertEqual(host.board.charged(client.koid), 2 * registerPage)
+    XCTAssertEqual(host.charged(client.header), 2 * registerPage)
     XCTAssertEqual(driver.release(ranges[1], second), 0)
     _ = driver.described(ranges[1], client.name, 2 * registerPage, registerPage)
   }
@@ -290,8 +298,8 @@ final class DeviceMemorySpaceTests: XCTestCase {
     XCTAssertEqual(driver.map(ranges[1], name, owner.name).status, 0)
     XCTAssertEqual(driver.map(ranges[1], name, viewer.name, writable: false).status, 0)
     XCTAssertEqual(Set(host.board.memoryMappings.map(\.mapping.process)), [owner.koid, viewer.koid])
-    XCTAssertEqual(host.board.charged(owner.koid), 4 * registerPage)
-    XCTAssertEqual(host.board.charged(viewer.koid), 0)
+    XCTAssertEqual(host.charged(owner.header), 4 * registerPage)
+    XCTAssertEqual(host.charged(viewer.header), 0)
   }
 
   func testTheMemoryIsRevokedWithTheDriversSlot() {
@@ -310,7 +318,7 @@ final class DeviceMemorySpaceTests: XCTestCase {
     // revoked slot's was unmapped before the group's mappings were reported
     // revoked.
     XCTAssertEqual(host.board.memoryMappings.map(\.mapping.group), [8])
-    XCTAssertEqual(host.board.charged(client.koid), 8 * registerPage)
+    XCTAssertEqual(host.charged(client.header), 8 * registerPage)
     XCTAssertEqual(host.deviceMemory.pointee.memoryCount, 1)
     XCTAssertEqual(host.deviceMemory.pointee.mappingCount, 1)
     XCTAssertTrue(host.board.note { $0.teardown.contains("maps-7") })
@@ -328,7 +336,7 @@ final class DeviceMemorySpaceTests: XCTestCase {
     XCTAssertEqual(driver.map(ranges[1], name, client.name).status, 0)
     XCTAssertTrue(host.plug([gpuWithMemory(2, group: 8)], reason: .surprise))
     XCTAssertEqual(host.board.memoryMappings, [])
-    XCTAssertEqual(host.board.charged(client.koid), 0)
+    XCTAssertEqual(host.charged(client.header), 0)
     XCTAssertEqual(driver.map(ranges[1], name, client.name).status, status(70))
   }
 
@@ -343,13 +351,13 @@ final class DeviceMemorySpaceTests: XCTestCase {
     // The unmapping has not reached every CPU: the teardown stops before
     // the group's mappings count as revoked, and the device is not reset.
     XCTAssertEqual(host.board.memoryMappings.count, 1)
-    XCTAssertEqual(host.board.charged(client.koid), registerPage)
+    XCTAssertEqual(host.charged(client.header), registerPage)
     XCTAssertFalse(host.board.note { $0.teardown.contains("maps-7") })
     XCTAssertFalse(host.board.note { $0.teardown.contains("reset-7") })
     host.board.note { $0.memoryUnmapsPending = false }
     host.settleAll()
     XCTAssertEqual(host.board.memoryMappings, [])
-    XCTAssertEqual(host.board.charged(client.koid), 0)
+    XCTAssertEqual(host.charged(client.header), 0)
     XCTAssertEqual(host.deviceMemory.pointee.memoryCount, 0)
     XCTAssertTrue(host.board.note { $0.teardown.contains("reset-7") })
   }
@@ -366,7 +374,7 @@ final class DeviceMemorySpaceTests: XCTestCase {
     XCTAssertEqual(driver.map(fresh[1], name, client.name).status, status(1))
     let again = driver.described(fresh[1], client.name, 0, registerPage)
     XCTAssertEqual(driver.map(fresh[1], again, client.name).status, 0)
-    XCTAssertEqual(host.board.charged(client.koid), registerPage)
+    XCTAssertEqual(host.charged(client.header), registerPage)
   }
 
   func testARangeServesOnlyTheProcessThatHoldsItsSlot() {
@@ -382,7 +390,7 @@ final class DeviceMemorySpaceTests: XCTestCase {
     XCTAssertEqual(thief.map(stolen, name, target).status, status(4))
     XCTAssertEqual(thief.release(stolen, name), status(4))
     XCTAssertEqual(host.board.memoryMappings, [])
-    XCTAssertEqual(host.board.charged(client.koid), registerPage)
+    XCTAssertEqual(host.charged(client.header), registerPage)
   }
 
   func testAMemoryNameServesOnlyItsOwnRange() {
@@ -413,8 +421,8 @@ final class DeviceMemorySpaceTests: XCTestCase {
       host.deviceMemory.pointee.withdraw(client: owner.header, machine: host.bootMachine))
     // The viewer keeps what it has; the owner has nothing and pays nothing.
     XCTAssertEqual(host.board.memoryMappings.map(\.mapping.process), [viewer.koid, viewer.koid])
-    XCTAssertEqual(host.board.charged(owner.koid), 0)
-    XCTAssertEqual(host.board.charged(viewer.koid), registerPage)
+    XCTAssertEqual(host.charged(owner.header), 0)
+    XCTAssertEqual(host.charged(viewer.header), registerPage)
     // The memory is still the driver's to release, and until then its bytes
     // are not described again and it takes no new mapping.
     XCTAssertEqual(driver.map(ranges[1], name, viewer.name).status, status(1))
@@ -426,7 +434,7 @@ final class DeviceMemorySpaceTests: XCTestCase {
     XCTAssertEqual(driver.release(ranges[1], name), 0)
     XCTAssertEqual(driver.release(ranges[1], other), 0)
     XCTAssertEqual(host.deviceMemory.pointee.memoryCount, 0)
-    XCTAssertEqual(host.board.charged(viewer.koid), 0)
+    XCTAssertEqual(host.charged(viewer.header), 0)
   }
 
   func testWithdrawingAClientKeepsWhatCannotBeUnmappedYet() {

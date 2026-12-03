@@ -38,6 +38,8 @@ final class Host: @unchecked Sendable {
   let fences: UnsafeMutablePointer<KernelFenceSpace>
   let doorbells: UnsafeMutablePointer<KernelDoorbellSpace>
   let deviceMemory: UnsafeMutablePointer<KernelDeviceMemorySpace>
+  /// The footprint of every process: the kernel's ledger over the job tree.
+  let footprints: UnsafeMutablePointer<KernelGpuFootprints>
   /// Memory objects: each a header and a run of words the Memory owner pins.
   private(set) var memories: [UInt64: (words: UnsafeMutablePointer<Atomic<UInt64>>, count: Int)] = [:]
   private(set) var pins: [UInt64: Int] = [:]
@@ -69,16 +71,20 @@ final class Host: @unchecked Sendable {
     return buffer
   }
 
-  static let wide = JobLimits(
-    processes: 1 << 20, threadsPerProcess: 4096, handlesPerProcess: 1 << 20, footprint: .max,
-    cpuShare: 100, maxQos: 5, jetsamBand: 6, ioRank: 0, entitlements: .max, denials: 0,
-    killOnClose: false)
+  static func limits(footprint: UInt64) -> JobLimits {
+    JobLimits(
+      processes: 1 << 20, threadsPerProcess: 4096, handlesPerProcess: 1 << 20,
+      footprint: footprint, cpuShare: 100, maxQos: 5, jetsamBand: 6, ioRank: 0,
+      entitlements: .max, denials: 0, killOnClose: false)
+  }
 
   init(
     slots slotPool: Int, devices deviceLimit: Int = 64, events: Int = 8, threads: Int = 8,
     cpus: Int = 8, userWords: Int = 64, jobs: Int = 4, processes: Int = 8, fences fencePool: Int = 8,
-    waiters: Int = 4, doorbells doorbellPool: Int = 8, deviceMemory memoryPool: Int = 16
+    waiters: Int = 4, doorbells doorbellPool: Int = 8, deviceMemory memoryPool: Int = 16,
+    rootFootprint: UInt64 = .max
   ) {
+    footprints = .allocate(capacity: 1)
     doorbells = .allocate(capacity: 1)
     deviceMemory = .allocate(capacity: 1)
     qos = Array(repeating: 0, count: threads)
@@ -124,13 +130,19 @@ final class Host: @unchecked Sendable {
     members.initialize(repeating: JobMember())
     tasks.initialize(
       to: KernelTaskSpace(
-        space: UnsafePointer(space), rootLimits: Host.wide, jobNodes: nodes, jobMembers: members,
+        space: UnsafePointer(space), rootLimits: Host.limits(footprint: rootFootprint),
+        jobNodes: nodes, jobMembers: members,
         jobSlots: slab(JobSlot.self, jobs * 2), jobHeaders: slab(ObjectHeader.self, jobs * 2),
         jobOfNode: slab(Int.self, jobs), processSlots: slab(ProcessSlot.self, processes * 2),
         processHeaders: slab(ObjectHeader.self, processes * 2),
         processStates: slab(ProcessCallState.self, processes * 2),
         processOfMember: slab(Int.self, processes))!)
     space.pointee.bind(tasks: tasks)
+    var footprintRecords = 2
+    while footprintRecords < processes * 4 { footprintRecords *= 2 }
+    footprints.initialize(
+      to: KernelGpuFootprints(
+        tasks: tasks, records: slab(GpuFootprintRecord.self, footprintRecords))!)
     let bytes = UnsafeMutableRawBufferPointer.allocate(
       byteCount: HardwareRegistry.storageBytes(limit: deviceLimit)!, alignment: 16)
     storage.append(bytes.baseAddress!)
@@ -527,26 +539,21 @@ final class Host: @unchecked Sendable {
         return true
       }
     }
-    // The device memory half: the board is the footprints and the address
-    // spaces.
+    // The device memory half: the footprints are the kernel's ledger over
+    // the job tree, the board is the address spaces.
     func chargeDeviceMemory(client: UnsafePointer<ObjectHeader>, bytes: UInt64) -> DeviceMemoryCharge {
-      let koid = client.pointee.koid
-      return host.board.note {
-        if let refusal = $0.memoryChargeRefusal { return refusal }
-        let charged = $0.gpuFootprint[koid, default: 0]
-        guard bytes <= $0.footprintLimit - charged else { return .overLimit }
-        $0.gpuFootprint[koid] = charged + bytes
-        return .charged
-      }
+      if let refusal = host.board.note({ $0.memoryChargeRefusal }) { return refusal }
+      return host.footprints.pointee.charge(client: client, bytes: bytes)
     }
     func releaseDeviceMemory(client: UnsafePointer<ObjectHeader>, bytes: UInt64) {
-      let koid = client.pointee.koid
-      host.board.note {
-        guard let charged = $0.gpuFootprint[koid], charged >= bytes else {
-          return XCTFail("device memory that was never charged was released")
-        }
-        $0.gpuFootprint[koid] = charged == bytes ? nil : charged - bytes
+      let held = host.footprints.pointee.gpuBytes(of: client)
+      // A terminated process has no record left to take from.
+      if host.tasks.pointee.process(of: client).flatMap({ host.tasks.pointee.standing(of: $0) })
+        != nil
+      {
+        XCTAssertGreaterThanOrEqual(held, bytes, "device memory that was never charged was released")
       }
+      host.footprints.pointee.release(client: client, bytes: bytes)
     }
     func mapDeviceMemory(_ mapping: KernelDeviceMemoryMapping, client: UnsafePointer<ObjectHeader>)
       -> DeviceMemoryMapOutcome
@@ -584,7 +591,9 @@ final class Host: @unchecked Sendable {
     func kick(process: UnsafeMutablePointer<ProcessCallState>) {}
     func stop(thread: UInt64, of process: UnsafeMutablePointer<ProcessCallState>) {}
     func exitCurrentThread(code: Int64) { XCTFail("a device call exited its thread") }
-    func terminated(process: UnsafeMutablePointer<ProcessCallState>) {}
+    func terminated(process: UnsafeMutablePointer<ProcessCallState>) {
+      host.footprints.pointee.terminated(process.pointee.header)
+    }
     func prepareThread(
       _ thread: UnsafePointer<ObjectHeader>, launch: ThreadLaunch,
       of process: UnsafeMutablePointer<ProcessCallState>

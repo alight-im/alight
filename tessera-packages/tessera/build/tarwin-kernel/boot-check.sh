@@ -6,13 +6,17 @@
 # The image is staged by tarwin-image-stage exactly as tarboot hands a kernel
 # over (Tarwin §6.6, §7.6): relocated for a drawn virtual base, placed at a
 # drawn physical position, entered at its physical entry with a TBIB. The
-# check passes when the kernel published the `scheduled` stage in its boot
+# check passes when the kernel published the `heap` stage in its boot
 # record: it admitted the handoff, built its tables, crossed to its virtual
 # base, drew the startup ranges, mapped the direct map, dropped the
 # transition window, installed its trap vectors, handed physical memory to
 # the page allocator, moved the first thread onto its placed stack, gave the
-# boot processor its clock, timer and run queue and switched to the startup
-# thread — and took no exception on the way.
+# boot processor its clock, timer and run queue, switched to the startup
+# thread, established the kernel heap in the randomized allocator range and
+# had it answer the startup check of Tarwin section 14 (zero-filled, distinct
+# allocations; large ones from the large region; a counted object destroyed
+# exactly once; freed memory held in quarantine; exact job charges) — and
+# took no exception on the way.
 #
 # On aarch64 and rv64 the kernel is handed the emulated machine's own device
 # tree (QEMU's `dumpdtb`), the way tarboot hands over the firmware's.
@@ -21,7 +25,7 @@
 # TARWIN_KERNEL_FAULT_PROBE=1), staged with a panic-record extent. Its first
 # boot faults in kernel mode after the bootstrap; the kernel panics, writes
 # the panic record and resets through firmware (Tarwin §30.1, §28.4). The
-# check passes when the boot after the reset reached the `scheduled` stage and
+# check passes when the boot after the reset reached the `heap` stage and
 # published the cause it found in the record: the record was written,
 # committed, preserved across the warm reset and read back.
 #
@@ -138,7 +142,7 @@ if [ "$mode" = observe ]; then
     echo "previous panic tails ${held:-unreadable}"
     named=$(printf '%s' "$held" | cut -c1-4); interrupts=$(printf '%s' "$held" | cut -c5-8)
     switches=$(printf '%s' "$held" | cut -c9-12); entries=$(printf '%s' "$held" | cut -c13-16)
-    [ "$value" = 54415257494e0006 ] && [ "$code" = 502d4e4957524154 ] && [ "$faults" != 0 ] &&
+    [ "$value" = 54415257494e0007 ] && [ "$code" = 502d4e4957524154 ] && [ "$faults" != 0 ] &&
         [ "$named" = 0001 ] && [ $((0x${interrupts:-0})) -ge 2 ] &&
         [ $((0x${switches:-0})) -ge 2 ] && [ $((0x${entries:-0})) -ge 2 ] || {
         echo "boot-check: $arch did not find its log and trace in the panic record" >&2; exit 1; }
@@ -147,13 +151,13 @@ if [ "$mode" = observe ]; then
 fi
 if [ "$mode" = panic ]; then
     # "TARWIN-P", the first eight bytes of a section 35 panic code.
-    [ "$value" = 54415257494e0005 ] && [ "$code" = 502d4e4957524154 ] && [ "$faults" != 0 ] || {
+    [ "$value" = 54415257494e0006 ] && [ "$code" = 502d4e4957524154 ] && [ "$faults" != 0 ] || {
         echo "boot-check: $arch did not panic, reset and find its panic record" >&2; exit 1; }
     echo "boot-check: $arch panicked, reset and found its panic record"
     exit 0
 fi
-reached=54415257494e0005; name=scheduled
-[ "$mode" = preempt ] && { reached=54415257494e0006; name=preempted; }
+reached=54415257494e0006; name=heap
+[ "$mode" = preempt ] && { reached=54415257494e0007; name=preempted; }
 [ "$value" = "$reached" ] && [ "$code" = 0000000000000000 ] && [ "$faults" = 0 ] || {
     echo "boot-check: $arch did not reach the $name stage" >&2; exit 1; }
 echo "boot-check: $arch reached the $name stage"

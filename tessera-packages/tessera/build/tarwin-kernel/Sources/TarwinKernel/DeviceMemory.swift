@@ -82,7 +82,8 @@ func mapDeviceRegisters(
     return nil
   }
   let span = ((physical + bytes + page - 1) & ~(page - 1)) - start
-  let floor = layout.base(.allocator)
+  // The kernel heap grows up from the start of the range (HeapStage.swift).
+  let floor = max(layout.base(.allocator), memory.pointee.heapEnd)
   let end =
     memory.pointee.nextDeviceEnd != 0
     ? memory.pointee.nextDeviceEnd : floor + layout.bytes(.allocator)

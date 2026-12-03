@@ -260,6 +260,29 @@ private func executionAdmission(
                 signerContext: context, finalizationEvidence: nil,
                 scratch: scratch, authenticationWorkspace: authWorkspace,
                 trustStore: trustStore)
+              // Judged once for every process and then for this one, the
+              // image gets the answer the single admission gives.
+              var split = nativeImageSharedAdmission(
+                image, machine: ElfMachine.aarch64, addressLimit: UInt64.max,
+                finalized: false, requiresEntry: true,
+                architectureBaselineSupported: true,
+                trustedFeatures: cpu, authorizedEntitlements: grants,
+                currentTrain: current, revocations: revocations,
+                at: 1_795_243_200,
+                signerContext: context, finalizationEvidence: nil,
+                scratch: scratch, authenticationWorkspace: authWorkspace,
+                trustStore: trustStore)
+              if case .admitted(let shared, _) = split,
+                let refusal = nativeImageProcessScaleRefusal(
+                  shared, file: image, machine: ElfMachine.aarch64, processVScale: processVScale)
+              {
+                split = .refused(refusal)
+              }
+              switch (diagnosed, split) {
+              case (.admitted(_, let a), .admitted(_, let b)) where a.mask == b.mask: break
+              case (.refused(let a), .refused(let b)) where a == b: break
+              default: XCTFail("shared and process admission disagree with the single admission")
+              }
               switch diagnosed {
               case .admitted:
                 return plain != nil ? .admitted : .fixtureUnusable

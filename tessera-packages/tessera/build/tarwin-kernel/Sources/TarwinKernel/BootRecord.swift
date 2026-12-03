@@ -44,9 +44,12 @@ enum BootStage: UInt8 {
   /// The boot processor has its clock, timer and run queue; the startup
   /// thread runs under the scheduler and the first thread is the idle one.
   case scheduled = 5
+  /// The kernel heap serves the section 14 entry points and its quarantine
+  /// has an owner thread; the heap answered the startup check.
+  case heap = 6
   /// Preemption-probe build only: two threads that never yield have each
   /// been preempted by the timer repeatedly.
-  case preempted = 6
+  case preempted = 7
 }
 
 /// Offset in the record page of the word that publishes the stage reached

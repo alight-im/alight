@@ -54,6 +54,13 @@ struct KernelMemory: ~Copyable {
   var firstStackTop: UInt64 = 0
   var firstShadowBase: UInt64 = 0
   var firstShadowEnd: UInt64 = 0
+  /// Address of the kernel heap (`KernelHeap`, HeapStage.swift), zero until
+  /// the heap stage, and where its part of the allocator range ends.
+  var heap: UInt64 = 0
+  var heapEnd: UInt64 = 0
+  /// The processor checks memory tags on kernel accesses (§14.3). Set by an
+  /// architecture's startup that enables tagging; none does yet.
+  var heapTagging = false
 }
 
 /// Processors the memory structures are sized for. Processor enumeration is
@@ -75,7 +82,7 @@ private let stackSlotsPerProcessor = 6
 private let kernelRegionSlots = 16
 
 /// Bump carving of the metadata extent, through the direct map.
-private struct MetadataCarver {
+struct MetadataCarver {
   var next: UInt64
   let end: UInt64
 
