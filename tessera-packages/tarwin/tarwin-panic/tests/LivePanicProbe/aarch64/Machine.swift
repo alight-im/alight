@@ -61,6 +61,11 @@ let frameLayout: FrameRecordLayout = .atFramePointer
 /// How long after its last service the watchdog resets the machine.
 var watchdogResetNanoseconds: UInt64 { WatchdogPolicy.standard.timeoutNanoseconds }
 
+/// Whether the watchdog still says so after it has reset the machine. This
+/// machine's reset clears the control frame, expiry signals included, as a
+/// watchdog in the reset domain it resets does.
+let watchdogKeepsResetIndication = false
+
 func prepareMachine() {}
 
 // MARK: Interrupt controller

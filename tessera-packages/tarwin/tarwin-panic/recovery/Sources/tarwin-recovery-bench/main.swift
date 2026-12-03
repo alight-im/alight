@@ -3,6 +3,7 @@ import TRFS
 import TarwinBoot
 import TarwinPanic
 import TarwinPanicRecovery
+import TarwinTrace
 import TarwinUpdate
 
 // Scrubs system images of growing size (`scrubSystemSnapshot`, Tarwin §30.3
@@ -481,6 +482,112 @@ func runRecoverBoth() {
   }
 }
 
+// MARK: The previous kernel's panic record (BootDiagnosticSource)
+
+/// A stopped machine whose kernel log tail is `logBytes` long.
+struct BenchStopped: PanicSnapshots {
+  var cpuCount: UInt32 = 8
+  var logBytes: UInt64
+  var traceBytes: UInt64 = 4096
+  func registerByteCount(cpu: UInt32) -> UInt32 { 264 }
+  func registerByte(cpu: UInt32, offset: UInt32) -> UInt8 { UInt8(truncatingIfNeeded: cpu &+ offset) }
+  func frameCount(cpu: UInt32) -> UInt16 { 32 }
+  func frame(cpu: UInt32, index: UInt16) -> UInt64 { 0xffff_8000_0000_0000 + UInt64(index) * 8 }
+  func logByte(_ offset: UInt64) -> UInt8 { UInt8(truncatingIfNeeded: offset &* 7) }
+  func traceByte(_ offset: UInt64) -> UInt8 { UInt8(truncatingIfNeeded: offset &* 13) }
+}
+
+/// Physical memory holding a memory map and a panic-record extent, counting
+/// what is read of it.
+final class BenchMemory {
+  let mapBase: UInt64 = 0x1_0000
+  let regionBase: UInt64 = 0x4000_0000
+  var map: [UInt8] = []
+  var region: [UInt8]
+  var reads = 0
+  var bytesRead = 0
+  init(region: [UInt8]) { self.region = region }
+}
+
+struct BenchDirectMap: DiagnosticMemory {
+  let memory: BenchMemory
+  mutating func read(physical address: UInt64, into bytes: UnsafeMutableRawBufferPointer) -> Bool {
+    memory.reads += 1
+    memory.bytesRead += bytes.count
+    let (from, base) =
+      address >= memory.regionBase ? (memory.region, memory.regionBase) : (memory.map, memory.mapBase)
+    guard address >= base, Int(address - base) + bytes.count <= from.count else { return false }
+    let start = Int(address - base)
+    bytes.copyBytes(from: from[start..<(start + bytes.count)])
+    return true
+  }
+}
+
+/// Validate and read out committed records of growing length, behind memory
+/// maps of growing length: the cost for each record byte must not grow with
+/// either.
+func runDiagnosticSource() {
+  print("")
+  print("record bytes   map entries   memory reads   bytes read   bytes read/record byte   ms")
+  var perByte: [Double] = []
+  for (logBytes, mapEntries) in [(UInt64(16) << 10, 64), (UInt64(900) << 10, 4096)] {
+    let capacity = Int(PanicLayout.maxBytes)
+    var region = [UInt8](repeating: 0, count: capacity)
+    let captured = capturePanic(
+      .lockupDetected, BenchStopped(logBytes: logBytes), capacity: UInt64(capacity),
+      put: { region[Int($0)] = $1 }, persist: {}, mirrorCommitted: { _ in false })
+    guard captured == .ramOnly else { fail("a record of \(logBytes) log bytes was not captured") }
+    let memory = BenchMemory(region: region)
+    func entry(_ base: UInt64, _ length: UInt64, _ type: UInt32) -> [UInt8] {
+      [base, length, UInt64(type), 0].flatMap { word in
+        (0..<8).map { UInt8(truncatingIfNeeded: word >> ($0 * 8)) }
+      }
+    }
+    // The panic-record extent is the map's last entry.
+    for index in 0..<(mapEntries - 1) {
+      memory.map += entry(0x10_0000 + UInt64(index) * 0x1000, 0x1000, 0)
+    }
+    memory.map += entry(memory.regionBase, UInt64(capacity), 9)
+    var info = emptyBootInfo()
+    info.mapAddress = memory.mapBase
+    info.mapCount = UInt64(mapEntries)
+    info.panicRecord = memory.regionBase
+    let clock = ContinuousClock()
+    var length: UInt64 = 0
+    var mapBytes = 0
+    let took = clock.measure {
+      var source = BootDiagnosticSource(
+        info: info, memory: BenchDirectMap(memory: memory), recoveryLog: NoDiagnosticBytes(),
+        kernelDump: NoDiagnosticBytes())
+      mapBytes = memory.bytesRead
+      guard let size = source.size(of: .panicRecord) else { fail("the record was not found") }
+      length = size
+      let chunk = UnsafeMutableRawBufferPointer.allocate(byteCount: 4096, alignment: 8)
+      defer { chunk.deallocate() }
+      var offset: UInt64 = 0
+      while offset < size {
+        let count = Int(min(4096, size - offset))
+        guard
+          source.read(
+            .panicRecord, at: offset, into: UnsafeMutableRawBufferPointer(rebasing: chunk[0..<count]))
+        else { fail("the record could not be read at \(offset)") }
+        guard chunk[0] == region[Int(offset)] else { fail("the record read differs at \(offset)") }
+        offset += UInt64(count)
+      }
+    }
+    guard mapBytes == mapEntries * 32 else { fail("the map was read more than once: \(mapBytes)") }
+    let ratio = Double(memory.bytesRead - mapBytes) / Double(length)
+    perByte.append(ratio)
+    print(
+      "\(length)\t       \(mapEntries)\t     \(memory.reads)\t    \(memory.bytesRead)\t      \((ratio * 100).rounded() / 100)\t\t\t\((milliseconds(took) * 10).rounded() / 10)"
+    )
+  }
+  guard perByte[1] <= perByte[0] * 1.5 else {
+    fail("the cost per record byte grew with the record: \(perByte)")
+  }
+}
+
 run()
 runRestore()
 runRecoverBoth()
+runDiagnosticSource()

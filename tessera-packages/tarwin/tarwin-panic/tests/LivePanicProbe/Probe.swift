@@ -576,6 +576,17 @@ func primary() {
     say("watchdog: machine reset ")
     say((bootTime - lastService) / 1_000_000)
     say(" ms after the last service, no panic record\n")
+    // The reset is the only thing that boot left, so the watchdog is what
+    // has to say it happened: once, and not again once it has been asked.
+    guard var hardware = makeWatchdog() else { fail(503) }
+    let indication: Bool? = hardware.takeWatchdogResetIndication()
+    require(indication == watchdogKeepsResetIndication, 504)
+    let again: Bool? = hardware.takeWatchdogResetIndication()
+    require(again == false, 505)
+    say(
+      watchdogKeepsResetIndication
+        ? "watchdog: reports that the last boot ended in its reset, once\n"
+        : "watchdog: its reset left it no indication on this machine\n")
     setLedger(stage: 0, time: 0)
     say("TARWIN-PANIC-LIVE\n")
     exit(0)
@@ -635,7 +646,11 @@ func primary() {
       == .stored, 119)
 
   enableInterruptController()
-  guard let hardware = makeWatchdog() else { fail(103) }
+  guard var hardware = makeWatchdog() else { fail(103) }
+  // No boot before this one ended in a watchdog reset: the first follows
+  // power-on and the others a panic's reset.
+  let indication: Bool? = hardware.takeWatchdogResetIndication()
+  require(indication == false, 120)
   guard var servicer = WatchdogServicer(hardware: hardware) else { fail(104) }
 
   releaseSecondaries()

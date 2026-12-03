@@ -1,0 +1,183 @@
+import TarwinBoot
+import TarwinPanic
+import TarwinTrace
+
+// Tarwin §30.3, "export diagnostics", for the recovery kernel itself: where
+// each artifact of the export is on a device that `tarboot` started.
+//
+// The boot information block (Appendix A.1) names two of them. The previous
+// kernel's panic record is at the address of offset 208, inside the memory
+// map's panic-record extent; the TCG event log is the extent of offset 160.
+// The recovery kernel's own log and, on debug images, the kernel dump are
+// byte ranges the kernel composition holds (`DiagnosticBytes`).
+
+/// Physical memory as the recovery kernel reads it: its direct map.
+public protocol DiagnosticMemory {
+  /// Copy `bytes.count` bytes of physical memory from `address`. False when
+  /// any of them is not memory this kernel may read.
+  mutating func read(physical address: UInt64, into bytes: UnsafeMutableRawBufferPointer) -> Bool
+}
+
+/// One artifact as a range of bytes that does not change while it is
+/// exported.
+public protocol DiagnosticBytes {
+  /// How many bytes there are, or nil when the device holds none.
+  mutating func byteCount() -> UInt64?
+  mutating func read(at offset: UInt64, into bytes: UnsafeMutableRawBufferPointer) -> Bool
+}
+
+/// An artifact the device does not have.
+public struct NoDiagnosticBytes: DiagnosticBytes {
+  public init() {}
+  public mutating func byteCount() -> UInt64? { nil }
+  public mutating func read(at offset: UInt64, into bytes: UnsafeMutableRawBufferPointer) -> Bool {
+    false
+  }
+}
+
+/// The diagnostic artifacts of a device started by `tarboot`.
+///
+/// The panic record is exported only when it is a committed record that
+/// validates (`panicSize`, §28.4), and then as exactly the record's bytes:
+/// a region that holds none, a torn one or one whose checksum fails is
+/// reported absent, and nothing outside the memory map's panic-record
+/// extent is read on the block's word. The record is validated once, when
+/// its size is first asked, which reads each of its bytes a bounded number
+/// of times; the map is searched once, when the source is made.
+public struct BootDiagnosticSource<Memory: DiagnosticMemory, Log: DiagnosticBytes, Dump: DiagnosticBytes>:
+  DiagnosticSource
+{
+  /// The memory map's type of the panic-record extent (Appendix A.1: the
+  /// tenth of the types it lists).
+  static var panicRecordMapType: UInt32 { 9 }
+
+  private var memory: Memory
+  private var recoveryLog: Log
+  private var kernelDump: Dump
+  /// Where a record may be and how many bytes may be read there.
+  private let recordAddress: UInt64
+  private let recordCapacity: UInt64
+  /// The committed record's length once validated; zero when there is none.
+  private var recordBytes: UInt64?
+  private let logAddress: UInt64
+  private let logBytes: UInt64
+
+  /// `info` is the boot information block this kernel was started with.
+  public init(
+    info: BootInfo, memory: consuming Memory, recoveryLog: consuming Log, kernelDump: consuming Dump
+  ) {
+    var memory = memory
+    var address: UInt64 = 0
+    var capacity: UInt64 = 0
+    if info.panicRecord != 0, info.mapAddress != 0 {
+      var index: UInt64 = 0
+      while index < info.mapCount {
+        let (offset, overflow) = index.multipliedReportingOverflow(by: 32)
+        let (entry, wrapped) = info.mapAddress.addingReportingOverflow(offset)
+        guard !overflow, !wrapped,
+          let words = Self.mapEntry(&memory, at: entry)
+        else { break }
+        let (end, past) = words.base.addingReportingOverflow(words.length)
+        if words.type == Self.panicRecordMapType, !past, info.panicRecord >= words.base,
+          info.panicRecord < end
+        {
+          address = info.panicRecord
+          capacity = min(end - info.panicRecord, PanicLayout.maxBytes)
+          break
+        }
+        index += 1
+      }
+    }
+    recordAddress = address
+    recordCapacity = capacity
+    recordBytes = capacity == 0 ? 0 : nil
+    let (_, logWraps) = info.logAddress.addingReportingOverflow(info.logSize)
+    let logHeld = info.logAddress != 0 && info.logSize != 0 && !logWraps
+    logAddress = logHeld ? info.logAddress : 0
+    logBytes = logHeld ? info.logSize : 0
+    self.memory = memory
+    self.recoveryLog = recoveryLog
+    self.kernelDump = kernelDump
+  }
+
+  /// One 32-byte memory map entry: base, length and type, little-endian.
+  private static func mapEntry(
+    _ memory: inout Memory, at address: UInt64
+  ) -> (base: UInt64, length: UInt64, type: UInt32)? {
+    var words: (UInt64, UInt64, UInt64, UInt64) = (0, 0, 0, 0)
+    return withUnsafeMutableBytes(of: &words) { raw in
+      guard memory.read(physical: address, into: raw) else { return nil }
+      return (
+        UInt64(littleEndian: raw.loadUnaligned(fromByteOffset: 0, as: UInt64.self)),
+        UInt64(littleEndian: raw.loadUnaligned(fromByteOffset: 8, as: UInt64.self)),
+        UInt32(littleEndian: raw.loadUnaligned(fromByteOffset: 16, as: UInt32.self))
+      )
+    }
+  }
+
+  /// The committed record's length, validating it the first time.
+  private mutating func validatedRecordBytes() -> UInt64 {
+    if let known = recordBytes { return known }
+    var readable = true
+    let base = recordAddress
+    // A window of the region, so that validation costs one read of memory
+    // for every 64 bytes rather than one for each.
+    var window: (UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64) =
+      (0, 0, 0, 0, 0, 0, 0, 0)
+    var windowStart = UInt64.max
+    let capacity = recordCapacity
+    let size = withUnsafeMutableBytes(of: &window) { raw in
+      panicSize(capacity) { offset in
+        guard readable, offset < capacity else { return 0 }
+        let start = offset & ~63
+        if start != windowStart {
+          let count = Int(min(64, capacity - start))
+          guard
+            memory.read(
+              physical: base + start,
+              into: UnsafeMutableRawBufferPointer(rebasing: raw[0..<count]))
+          else {
+            readable = false
+            return 0
+          }
+          windowStart = start
+        }
+        return raw[Int(offset - start)]
+      }
+    }
+    let bytes = readable ? size : 0
+    recordBytes = bytes
+    return bytes
+  }
+
+  public mutating func size(of artifact: DiagnosticArtifact) -> UInt64? {
+    switch artifact {
+    case .panicRecord:
+      let bytes = validatedRecordBytes()
+      return bytes == 0 ? nil : bytes
+    case .measurementLog: return logBytes == 0 ? nil : logBytes
+    case .recoveryLog: return recoveryLog.byteCount()
+    case .kernelDump: return kernelDump.byteCount()
+    // The export writes this one itself.
+    case .slotState: return nil
+    }
+  }
+
+  public mutating func read(
+    _ artifact: DiagnosticArtifact, at offset: UInt64, into bytes: UnsafeMutableRawBufferPointer
+  ) -> Bool {
+    let count = UInt64(bytes.count)
+    switch artifact {
+    case .panicRecord:
+      let held = validatedRecordBytes()
+      guard offset <= held, count <= held - offset else { return false }
+      return memory.read(physical: recordAddress + offset, into: bytes)
+    case .measurementLog:
+      guard offset <= logBytes, count <= logBytes - offset else { return false }
+      return memory.read(physical: logAddress + offset, into: bytes)
+    case .recoveryLog: return recoveryLog.read(at: offset, into: bytes)
+    case .kernelDump: return kernelDump.read(at: offset, into: bytes)
+    case .slotState: return false
+    }
+  }
+}

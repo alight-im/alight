@@ -224,6 +224,19 @@ groups of calls have two providers, and the two for `Random.fill` take
 different argument words; the range, termination, copy, time-page and
 ring gaps of 2550 are unchanged), and the change of 4236 was folded into
 section 5 (AH-046, sealed storage in the hosted TPM).
+At 4400 section 16, last re-read at 2557, was re-read clause by clause,
+caller by caller (the linked kernel compiles the three portable modules
+of `tarwin-ipc` and imports none; `tarwin-ipc/kernel`, which holds the
+native channel, port, service and timer spaces, and the kernel call
+context are not among its modules; no source outside the tests
+constructs any of those spaces or conforms to `PortCallMachine`,
+`ServiceCallMachine` or `TimerCallMachine`; the per-thread message area
+is kernel memory, so a direct call is copied twice; no source calls
+LibTessera's RIDL request transport), open question 28 was added, and
+the changes of 4286, 4299, 4349, 4354 and 4399 were folded into sections
+19, 17, 34 with 21, 23 with 18, and 28 (PD-062 and PD-063, IP-073,
+FZ-021, AH-047, OB-063 to OB-066; `TimerSpaceTests` run here, 13
+passed; the others read, tests not run).
 Line numbers
 are those of the sequence at which an entry was written. Method: every section of the specification
 was read, then each clause was searched for, ignoring letter case, in the
@@ -3186,6 +3199,110 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   neighbours search. The composition gap above stands: the service
   space is constructed only in the package's tests.
 
+- Re-read clause by clause, caller by caller, at 4400 (last at 2557).
+  The citations above moved: the queue's default and largest depth are
+  `ChannelQueue.swift:45` and `:46`, `ShouldWait` `:137` and `:206`,
+  `WRITABLE` in the end's signal word `ChannelPair.swift:395`,
+  `sendCopyOnWrite` `:267`, the 16 KiB threshold
+  `ChannelTransfers.swift:53`. The mechanisms are as recorded. What the
+  re-read adds is who runs them.
+  - **Gap (composition), all of §16:** the linked kernel
+    (`tessera/build/tarwin-kernel`) compiles `TarwinIPC`,
+    `TarwinIPCChannels`, `TarwinChannelCalls` and `TarwinIPCObservers`
+    (`build-kernel.sh:121` to `:124`) and no file under its `Sources`
+    imports one of them. `tarwin-ipc/kernel` (`TarwinIPCKernel`: the
+    channel, port, service and timer spaces and their contexts) and
+    `tarwin-syscall/providers/Sources/TarwinCallKernel` (the kernel
+    call context they are built on) are not in the build's module list
+    at all. No source outside the tests constructs a
+    `KernelChannelSpace`, `KernelPortSpace`, `KernelServiceSpace` or
+    `KernelTimerSpace`, and no source outside the tests conforms to
+    `PortCallMachine` (`kernel/Sources/TarwinIPCKernel/KernelPortContext.swift:31`),
+    `ServiceCallMachine` (`KernelServiceContext.swift:36`) or
+    `TimerCallMachine` (`KernelTimerContext.swift:10`). With §10's
+    finding of 4254 (the exception dispatch panics on a system call) no
+    booted kernel has a channel, an event, a port or a service. The one
+    kernel that runs any of §16 is the hosted one, and the conformance
+    guest runs the portable state machines on QEMU machines without a
+    system call.
+  - §16.1 ("moves the handles, with their rights, out of the sender's
+    table"): `moveForChannel`, called from the queue's send and from the
+    direct path (`DirectServiceCall.swift:40`). Present.
+  - §16.1 ("default 1,024 messages"): unchanged. The hosted kernel still
+    gives a direction 8 messages and 64 KiB of bytes
+    (`tessera/build/tarwin-hosted/Sources/TarwindKernel/Calls.swift:150`
+    to `:154`), so one message of the largest size the same sentence
+    allows fills a direction; `KernelChannelSpace` takes the depth from
+    its creator (`KernelChannelSpace.swift:124`, `:135`), and
+    `defaultMessages` is read only by
+    `conformance/guest/Sources/GuestCases/Limits.swift:269`.
+  - §16.1 (copy-on-write from 16 KiB): unchanged since 2656. Every
+    transfer owner a source hands a channel refuses
+    (`NoChannelPageTransfers`, `ChannelQueue.swift:7`, used at `:262`
+    and `:374`; `NoServicePageTransfers`, `ServiceQueued.swift:7`, used
+    at `:83` and `BlockingChannelCall.swift:234`;
+    `ChannelWriteNoPageTransfers`,
+    `tarwin-syscall/channel-calls/Sources/TarwinChannelCalls/Write.swift:23`),
+    and nothing outside `tarwin-mm/calls` names
+    `MemoryChannelTransfers`. A request or a reply of a synchronous call
+    that takes the channel path is therefore always copied, whatever its
+    size and alignment.
+  - §16.2: `Event.create` and `EventPair.create` are `EventCalls`
+    (`tarwin-syscall/providers/Sources/TarwinObjectCalls/EventCalls.swift:22`)
+    over `EventNamespace`, which the kernel call context
+    (`tarwin-syscall/providers/Sources/TarwinCallKernel/CallContext.swift:257`)
+    and the hosted kernel (`Calls.swift:25`) implement; `PEER_CLOSED` on
+    the survivor is `EventEndpoints.swift:176`, from `closeEnd` (`:162`).
+    Present as mechanism; the composition gap above applies.
+  - §16.4 rule 1 ("A `Service` object is bound to the server end of a
+    channel"): no call creates or binds a Service and no handle names
+    one. `Service.receive` and `Service.reply` take the channel handle
+    (`libtessera/Sources/LibTesseraNative/Channels.swift:161`, `:181`);
+    the kernel makes an object of type 28 itself, with no rights, at the
+    first receive or the first blocking call on an end
+    (`tarwin-ipc/Sources/TarwinIPCChannels/ServiceBindings.swift:135`,
+    IP-062). §9.2's row "28 | `Service` | The server side of synchronous
+    calls on a channel" is then an object no process can hold, wait on
+    or close. The specification says a Service "is bound" without a
+    call that binds it, so this is recorded as a choice (IP-062) and
+    not as a gap; open question 28.
+  - §16.4 rule 3 ("travel in registers and a per-thread message area,
+    with no copy through kernel buffers"): the portable direct path
+    writes from the sender's buffer into a `ServiceArea` its caller
+    names (`DirectServiceCall.swift:28`). In the native kernel that
+    area is kernel memory: `KernelServiceAreas`
+    (`tarwin-ipc/kernel/Sources/TarwinIPCKernel/KernelServiceContext.swift:90`),
+    128 bytes and four names a thread slot, written while the
+    destination thread is switched out and copied to its user buffer
+    when it runs again (IP-068, "a switch never writes through the
+    memory of a process that is not the one running", `:85` to `:89`).
+    A direct message is therefore copied twice, once into kernel memory
+    and once out, where the clause has none through kernel buffers; the
+    calls take the addresses of user buffers
+    (`libtessera/Sources/LibTesseraNative/Channels.swift:120` to `:126`)
+    and carry no message bytes in registers. **Gap** against the clause as
+    written; whether the area is user memory the kernel maps for the
+    purpose, and how a thread names it, the specification does not say
+    (open question 28).
+  - §16.4 rule 4: no measurement on a reference device, as before; the
+    host figures are `DirectSwitchBenchmarkTests` and
+    `ServiceContextBenchmarkTests`.
+  - **Gap, §16.4 rule 5 ("LibTessera's RIDL channel transport chooses
+    it automatically for request–reply calls"):** the transport is
+    `channelRequest`
+    (`libtessera/Sources/LibTesseraNative/Channels.swift:133`: one
+    blocking `Channel.call`, the reply checked against the request's
+    ordinal and transaction). It has no caller outside
+    `libtessera/Tests/LibTesseraNativeTests/BlockingCallTests.swift`,
+    and no package under `tessera-packages/` generates a RIDL client, so
+    nothing chooses it.
+  - §16.5: the call table (`tarwin-ipc/Sources/TarwinIPC/ChannelCallTable.swift`:
+    `expire` `:22`, `reply` `:35`, `takePeerClosed` `:310`) and, in the
+    native kernel, `KernelServiceSpace.endpointClosed` passed as the
+    `closed:` callback of every closing call (IP-066). The deadline of
+    a blocked caller is `ServiceCallMachine.onCPU(deadline:)`, which no
+    machine implements (above).
+
 ### §17 Time and timers — Partial
 
 - §17.1: clocks `tarwin-time/Sources/TarwinTime/OneShotTimers.swift:2`; slew
@@ -3348,6 +3465,44 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     on `SystemClocks.suspend` and `resume`, UTC, calibration and the
     time page are unchanged: this change gives the timer table its own
     count of the time slept and does not tell the clocks.
+
+- §17.2 at 4299 (IP-073, folded at 4400; `TimerSpaceTests` run here,
+  13 tests passed). The native kernel has its timer objects:
+  `KernelTimerSpace`
+  (`tarwin-ipc/kernel/Sources/TarwinIPCKernel/KernelTimerSpace.swift:74`)
+  pools them in storage its creator supplies and keeps their deadlines
+  in shards, one `TimerTable` behind one spin lock each, which a kernel
+  sizes at one per CPU ("Deadline timers are programmed on the per-CPU
+  architectural timer", rule 3); a timer joins the shard of the CPU that created it
+  (`create(ownerJob:cpu:)`, `:341`). `KernelTimerContext`
+  (`KernelTimerContext.swift:37`, `TimerCaller` at `:108`) puts
+  `TimerCalls` over the native call context. Each shard publishes its
+  earliest deadline (`nextDeadline(shard:)`, `KernelTimerSpace.swift:223`) and the machine is
+  told when a call made it sooner (`TimerCallMachine.timerDeadlineChanged`,
+  `KernelTimerContext.swift:21`); `fire(shard:now:ports:)`
+  (`KernelTimerSpace.swift:262`) is what a CPU's timer interrupt calls. The space forwards
+  `systemSlept(for:)`, `nextWakeBoot` and `monotonicWakeSources`
+  (`KernelTimerSpace.swift:276`, `:289`, `:302`) to every shard, and `wakeEntitled` asks the
+  machine for `tessera.power.wake` at each call
+  (`KernelTimerContext.swift:14`, `:111`). The cost of a timer does not
+  grow with the number armed
+  (`kernel/Tests/TarwinIPCKernelTests/TimerSpaceBenchmarkTests.swift:104`).
+  The hosted kernel's conformer was changed with it (`withTimers` now
+  takes the source name,
+  `tessera/build/tarwin-hosted/Sources/TarwindKernel/TimerIntegration.swift:56`).
+  **Gaps that remain:**
+  - No source outside the tests constructs a `KernelTimerSpace` or
+    conforms to `TimerCallMachine`, and `tarwin-ipc/kernel` is not among
+    the linked kernel's modules (§16, the re-read of 4400). So nothing
+    programs an architectural timer from `timerDeadlineChanged`, calls
+    `fire` from a timer interrupt, calls `systemSlept` or reads
+    `nextWakeBoot`: the first gap of the 3636 entry stands, now with the
+    native space as the thing that is not driven.
+  - IP-073 states one itself: timers armed through a port's submission
+    ring arrive under the port lock, before the shard lock, and are not
+    covered natively.
+  - The class slack of rule 1 (open question 19) is unchanged: the
+    context passes the caller's slack word.
 
 ### §18 Interrupts, exceptions and traps — Partial
 
@@ -4063,6 +4218,26 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   DeviceKit launch; the scope of PD-061 is a choice where DeviceKit.md
   is silent, recorded as a decision and not in the specification.
 
+- Folded at 4400 (PD-062, PD-063, the change of 4286; read, tests not
+  run), DeviceKit.md 6.4 and 11.2 with §21.4: `drivers/usb-net` now has
+  the node driver the 4111 entry found missing
+  (`Sources/UsbNetwork/NodeDriver.swift`: `UsbNetworkNodeDriver` binds
+  the communication interface's node, takes its ring pair, frame memory
+  and epoch from a `UsbNetworkEnvironment`, `:45`, and refuses to start
+  when the node's `UsbDevice` scope does not cover the function) and a
+  `NetworkInterface` family
+  (`Sources/NetworkInterface/Family.swift:80`, `NetworkInterfaceEndpoint`:
+  description, link, counters, receive filter and `framesWaiting`;
+  frames travel the ring pair, never the endpoint). **Gaps that
+  remain:** no source outside the package's tests conforms to
+  `UsbNetworkEnvironment`, names `UsbNetworkNodeDriver` or imports
+  `NetworkInterface` (searched in every package and `tessera/build`),
+  and the package still has no executable, so the driver runs under no
+  DeviceKit launch and `tarwin-net` reads no interface through the
+  family. DeviceKit.md 11.2 lists what the family carries without a
+  method surface; the surface is PD-062's choice, held "until a shared
+  package holds it".
+
 ### §20 Storage — Partial
 
 - §20.1: operations `tarwin-block/Sources/TarwinBlockWire/Records.swift:7`.
@@ -4482,6 +4657,23 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   `tarwin-net/AUDIT.md`, with no row in `docs/decisions.md` (§1.4
   rule 1).
 
+- §21.4 at 4400, found by the fuzzer (FZ-021, the change of 4349; read
+  here in the source). `submitFrame` writes a transmit frame's checksum
+  start at bytes 8 and 9 of the twelve-byte virtio-net header and the
+  checksum offset at bytes 10 and 11
+  (`drivers/virtio/Sources/VirtioGuest/Net.swift:137` to `:140`). Virtio
+  1.2 section 5.1.6 has `csum_start` at byte 6, `csum_offset` at byte 8
+  and `num_buffers` at bytes 10 and 11. A device told `NEEDS_CSUM`
+  reads a start of zero and takes the real start as the offset, so a
+  frame sent with checksum offload ("the offloads the hardware has
+  (checksum", §21.4; the virtio-net of §24.3 is "Multi-queue with
+  offloads") leaves with its checksum in
+  the wrong bytes or is dropped. Recorded by
+  `conformance/fuzz/README.md` ("Open findings",
+  `transmit-header-differs-from-layout`) with a replayable seed and
+  held as a known issue by
+  `conformance/fuzz/tests/VirtioFuzzTests/VirtioFuzzTests.swift:40`.
+
 ### §22 GPU and accelerator support — Partial
 
 - §22.1: `tarwin-gpu/Sources/TarwinGPU/Memory.swift:40`. §22.2:
@@ -4852,6 +5044,23 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     `NativeHypervisor`, not through the domain, and the points of open
     question 22 (guest exceptions, dirty ring, further register sets)
     have no call for the domain to offer.
+
+- §23.4 with §5.1 and §18.2 at 4354 (AH-047, folded at 4400; read,
+  tests not run). The hosted virtualization hardware can inject
+  directly: a `HostedVirtualizationUnit` made with `hasDirectInjection`
+  gives a guest CPU a `HostedGuestInterruptFile`
+  (`tarwin-arch-hosted/Sources/TarwinArchHostedMachine/DirectInjection.swift:19`,
+  `makeInterruptFile` `:224`) of up to 1,023 interrupts, which the guest
+  takes after its list registers without an exit; a post to a file that
+  is not resident raises its doorbell line; and a message vector can be
+  remapped to a file (`routeMessageVector(slot:_:toGuest:interrupt:)`,
+  `:258`), so an assigned device's interrupt reaches the guest without
+  interrupting a CPU. **Gap that remains:** no source outside
+  `tarwin-arch-hosted` and its tests names the file, the doorbell or the
+  remapping (searched in every package and `tessera/build`). The posted
+  interrupt, AVIC, GICv4.1 and AIA code of `tarwin-hv` and the "route
+  posted interrupts" step of `Assignment.swift` are still not run
+  against it, and the gaps of §23.4 and §23.5 above stand as written.
 
 ### §24 The reference virtual machine monitor — Partial
 
@@ -6106,6 +6315,37 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   passed; and no source outside the package imports
   `TarwinCountersHosted`, so the gap it states stands as well.
 
+- §28.4 rule 3 at 4399 (OB-063 to OB-066, folded at 4400; read, tests
+  not run). "Debug images include a polled storage writer for the boot
+  device that writes full kernel memory dumps to a dump partition":
+  `tarwin-trace/debug-image` now has the writers. `writeKernelDump`
+  (`Sources/TarwinDebugImage/KernelDump.swift:237`) plans every extent
+  before the first write, clears the header block, writes the extent
+  table and the payload and commits the header last (block format,
+  version 2; `readKernelDumpHeader` `:357` and `verifyKernelDump` `:415`
+  read it back). It writes through `PolledBlockDevice`
+  (`PolledStorage.swift:105`), which `PolledNvme` (`PolledNvme.swift:49`:
+  controller reset, one admin and one I/O queue pair, no interrupt) and
+  `PolledVirtioBlock` (`PolledVirtioBlock.swift:91`: version 1 devices
+  over MMIO or PCI, one split queue) implement over a work area
+  reserved at boot (`PolledWorkArea`, `:30`) and registers reached
+  through `PolledDeviceAccess` (`:17`); memory is copied through the
+  work area and the device is never given the address of dumped
+  memory. **Gaps that remain:**
+  - No source outside the tests conforms to `PolledDeviceAccess`,
+    constructs a `PolledWorkArea`, a `DumpPartition` or either device,
+    or calls `writeKernelDump` (searched in every package and
+    `tessera/build`). The linked kernel's hook answers false
+    (`tessera/build/tarwin-kernel/Sources/TarwinKernel/Panic.swift:314`
+    to `:316`, "this image has none"), so `PanicCoordinator`
+    (`tarwin-panic/Sources/TarwinPanic/PanicCoordinator.swift:353`)
+    records no dump on any image, debug or release; nothing reserves
+    the work area at boot or finds the dump partition.
+  - "the boot device": the two writers cover NVMe and virtio-blk.
+    `drivers/` also has UFS and USB storage drivers, and there is no
+    polled writer for either, so an image that boots from one of them
+    has no dump writer.
+
 ### §29 Updates and soft reboot — Mechanism
 
 - Package `tarwin-update` (decisions UP-001 to UP-027), host tests
@@ -7148,6 +7388,21 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   ring's records. No campaign length or finding is recorded for them
   here.
 
+- §34 fuzzing at 4400 (FZ-021, the change of 4349; read, not run): the
+  fuzzer gained the harness `virtio-guest`
+  (`conformance/fuzz/Sources/VirtioFuzz/`: `RingModel.swift`,
+  `Transports.swift`, `Devices.swift`), which plays a dishonest virtio
+  device against the guest drivers of `drivers/virtio` (`VirtioGuest`)
+  and judges every result with its own account of virtio 1.2: which
+  descriptors the device holds, a register model per transport, and its
+  own readers of the PCI capability list and of the block, net and
+  input configuration. It has one open finding, the transmit header
+  recorded under section 21 above; the four `vmx-guest` findings, the
+  `pci-config` one and the `hid` one (`field-usages-differ`) are still
+  listed as open (`conformance/fuzz/README.md:66` to `:72`). Like the
+  targets of 3633 it is not "of the system-call interface and of
+  rings"; it is evidence for §25.2's untrusted device on a host.
+
 ### §35 Diagnostics — Partial
 
 - Every code is catalogued with its response
@@ -7799,6 +8054,23 @@ is the later reading.
    specification: the calls, the rights they ask, the message and the
    reply are an interface to design with LibTessera.md, not a
    correction of wording.
-
+28. Where the per-thread message area of a synchronous call is, and
+   how a Service comes to exist. §16.4 rule 3 has "Messages of up to
+   128 bytes and 4 handles travel in registers and a per-thread message
+   area, with no copy through kernel buffers", and rule 1 "A `Service`
+   object is bound to the server end of a channel." Neither Tarwin.md
+   nor LibTessera.md says whether the area is memory of the thread's
+   process that the kernel maps or pins (and then how a thread names
+   it, and how many message bytes the registers carry) or kernel
+   memory; and no call creates a Service, binds one to a channel end or
+   returns a handle to one, though §9.2 lists `Service` as an object
+   type (28). `tarwin-ipc` chose kernel memory for the area (IP-068), which
+   copies a direct message twice where the clause has no copy through
+   kernel buffers, and binds a Service implicitly at the first
+   `Service.receive` or blocking `Channel.call` on an end (IP-062), so
+   the object is one no process holds (section 16, the re-read of
+   4400). Not changed in the specification: the area's place and a
+   Service's creation are an interface to design with LibTessera.md,
+   and the 0.6 µs budget of rule 4 depends on the answer.
 
 End of the audit.
