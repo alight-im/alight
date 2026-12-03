@@ -130,6 +130,21 @@ public struct HIDReportBuilder: Sendable {
     usesReportIDs = descriptor.usesReportIDs
   }
 
+  /// Starts from a report as the device holds it, so that setting some
+  /// controls leaves the others as they were. Nil unless `bytes` is a report
+  /// the descriptor declares, at its declared size or longer.
+  public init?(
+    modifying bytes: [UInt8], kind: HIDReportKind, descriptor: borrowing HIDReportDescriptor
+  ) {
+    guard let report = try? HIDReport(bytes, kind: kind, descriptor: descriptor) else {
+      return nil
+    }
+    self.kind = kind
+    reportID = report.reportID
+    body = Array(report.body)
+    usesReportIDs = descriptor.usesReportIDs
+  }
+
   private mutating func store(_ value: UInt32, at offset: Int, count: Int) {
     for bit in 0..<count {
       let position = offset + bit

@@ -333,4 +333,36 @@ final class HostedMachineBenchmarks: XCTestCase {
       "mask+open alias+store+close+restore", small: try measure(cpus: 1, pages: 1),
       large: try measure(cpus: HostedMachine.maximumCPUCount, pages: 16_384))
   }
+
+  func testDeviceMemoryAccessDoesNotGrowWithMappingsOrMachineSize() throws {
+    final class Register: HostedDeviceRegisters, @unchecked Sendable {
+      let value = KernelAtomicUInt64(0)
+      func load(offset: UInt64, width: Int) -> UInt64 { value.loadAcquire() }
+      func store(offset: UInt64, width: Int, value: UInt64) { self.value.storeRelease(value) }
+    }
+    func measure(cpus: Int, mappings: Int) throws -> (Double, Double) {
+      let machine = try XCTUnwrap(HostedMachine(cpuCount: cpus))
+      let device = Register()
+      var last: HostedDeviceMapping?
+      for _ in 0..<mappings { last = machine.mapDeviceMemory(device, byteCount: 4096) }
+      let mapping = try XCTUnwrap(last)
+      return machine.run(cpu: cpus - 1) {
+        let access = nanosPerOperation(200_000) {
+          _ = machine.mmioStore(7, to: mapping.base + 8, width: 4)
+          _ = machine.mmioLoad(mapping.base + 8, width: 4)
+        }
+        let churn = nanosPerOperation(20_000) {
+          if let extra = machine.mapDeviceMemory(device, byteCount: 4096) {
+            _ = machine.unmapDeviceMemory(extra)
+          }
+        }
+        return (access, churn)
+      }!
+    }
+    let small = try measure(cpus: 1, mappings: 1)
+    let large = try measure(
+      cpus: HostedMachine.maximumCPUCount, mappings: HostedMachine.maximumDeviceMappings - 1)
+    assertFlat("device store+load", small: small.0, large: large.0)
+    assertFlat("device map+unmap", small: small.1, large: large.1)
+  }
 }

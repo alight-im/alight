@@ -45,6 +45,10 @@ public struct HIDInputDevice<Transport: HIDTransport>: ~Copyable {
   /// The descriptor exactly as the device sent it, for the input service.
   public let descriptorBytes: [UInt8]
   private var writer: InputReportWriter
+  /// Whether a touchpad or touch screen reports as what it is.
+  public private(set) var nativeMode: HIDNativeMode = .notNeeded
+  /// The feature controls that select it, found once from the descriptor.
+  private let modeControls: [HIDModeControl]
 
   /// Brings the device up. Fails closed: a device whose descriptor cannot be
   /// read whole or does not parse is not published at all.
@@ -77,15 +81,75 @@ public struct HIDInputDevice<Transport: HIDTransport>: ~Copyable {
     case .failure(.deviceRemoved): throw .deviceRemoved
     default: break  // SET_IDLE is optional for every device but boot keyboards.
     }
+    let controls = descriptor.nativeModeControls
+    nativeMode = try Self.selectNativeMode(&transport, descriptor, controls).get()
+    modeControls = controls
     self.transport = transport
     self.descriptor = descriptor
     self.descriptorBytes = bytes
     self.writer = writer
   }
 
+  /// Asks a precision touchpad or multi-touch screen to report contacts
+  /// instead of imitating a mouse. Done at bring-up; a bus binding calls it
+  /// again when the device may have lost the setting (a reset, or power
+  /// removed during sleep). Each feature report is read, changed only in the
+  /// controls the driver owns, and written back. Fails only when the device
+  /// is gone: one that refuses keeps working as the mouse it also declares.
+  public mutating func selectNativeMode() -> Result<Void, DriverError> {
+    switch Self.selectNativeMode(&transport, descriptor, modeControls) {
+    case .success(let mode):
+      nativeMode = mode
+      return .success(())
+    case .failure(let error): return .failure(error)
+    }
+  }
+
+  private static func selectNativeMode(
+    _ transport: inout Transport, _ descriptor: borrowing HIDReportDescriptor,
+    _ controls: [HIDModeControl]
+  ) -> Result<HIDNativeMode, DriverError> {
+    let hasMode = controls.contains { $0.usage == HIDDigitizerUsage.inputMode }
+    var selected = hasMode
+    var index = 0
+    while index < controls.count {
+      let reportID = controls[index].reportID
+      var end = index
+      while end < controls.count, controls[end].reportID == reportID { end += 1 }
+      defer { index = end }
+      let ownsMode = controls[index..<end].contains { $0.usage == HIDDigitizerUsage.inputMode }
+      var builder: HIDReportBuilder?
+      switch read(.feature, reportID: reportID, &transport, descriptor) {
+      case .success(let current):
+        builder = HIDReportBuilder(modifying: current, kind: .feature, descriptor: descriptor)
+      case .failure(.deviceRemoved): return .failure(.deviceRemoved)
+      case .failure:
+        // Write-only on some devices: start from a report of zeroes.
+        builder = HIDReportBuilder(.feature, reportID: reportID, descriptor: descriptor)
+      }
+      guard var report = builder else {
+        if ownsMode { selected = false }
+        continue
+      }
+      for control in controls[index..<end] {
+        if (try? report.set(control.usage, to: control.value, descriptor: descriptor)) == nil,
+          control.usage == HIDDigitizerUsage.inputMode
+        {
+          selected = false
+        }
+      }
+      switch transport.setReport(.feature, reportID: reportID, report.bytes) {
+      case .success: break
+      case .failure(.deviceRemoved): return .failure(.deviceRemoved)
+      case .failure: if ownsMode { selected = false }
+      }
+    }
+    return .success(!hasMode ? .notNeeded : selected ? .selected : .refused)
+  }
+
   /// The properties the device's node carries (DeviceKit.md Appendix A.3).
   public var nodeProperties: [(key: String, value: PropertyValue)] {
-    let application = descriptor.applications.first ?? HIDUsage(rawValue: 0)
+    let application = descriptor.primaryApplication
     return [
       ("hid.usagePage", .u64(UInt64(application.page))),
       ("hid.usage", .u64(UInt64(application.id))),
@@ -127,6 +191,13 @@ public struct HIDInputDevice<Transport: HIDTransport>: ~Copyable {
   /// Reads a feature or input report on request, checked like a received one.
   public mutating func read(_ kind: HIDReportKind, reportID: UInt8) -> Result<[UInt8], DriverError>
   {
+    Self.read(kind, reportID: reportID, &transport, descriptor)
+  }
+
+  private static func read(
+    _ kind: HIDReportKind, reportID: UInt8, _ transport: inout Transport,
+    _ descriptor: borrowing HIDReportDescriptor
+  ) -> Result<[UInt8], DriverError> {
     guard let shape = descriptor.shape(kind, reportID: reportID) else {
       return .failure(.invalidRequest("report is not one the device declares"))
     }

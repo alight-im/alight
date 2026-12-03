@@ -176,6 +176,8 @@ final class HostedThreadRecord {
   var exceptionDepth = 0
   /// The kernel shadow stack this thread's context records calls on.
   var shadow: HostedShadowStack?
+  /// Write-combining device mappings holding stores this thread made.
+  var combining: [HostedDeviceWindow] = []
   deinit {
     shadow?.release()
     if ownerToken != 0 { HostedOwnerTokens.shared.release(ownerToken) }

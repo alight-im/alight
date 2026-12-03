@@ -17,6 +17,15 @@ bus-independent half of every input driver:
   and validates the descriptor, publishes the `hid.*` node properties, checks
   each input report against the descriptor before delivery, and validates
   output and feature reports before they reach the device.
+- `HIDDeviceKind` says what each application collection is. A precision
+  touchpad or multi-touch screen powers up imitating a mouse;
+  `HIDInputDevice` selects its native mode at bring-up (Input Mode, and for
+  a touchpad surface and button reporting), changing only those controls of
+  the feature reports that hold them, and `selectNativeMode()` does it again
+  for a device that lost its settings. `nativeMode` says whether the device
+  agreed; one that did not keeps working as the mouse it also declares. The
+  node is named by what the device is (`primaryApplication`), not by that
+  mouse.
 
 - `InputFamily` is the family a driver registers on an input device's node;
   its endpoint (`InputDeviceEndpoint`) gives the report descriptor and takes
@@ -26,5 +35,10 @@ A bus binding implements `HIDTransport`; the USB binding ships with the USB
 host driver. Drivers of
 non-HID hardware translate to HID and use the same types.
 
-Tests: `swift test --filter HIDInputTests`. `ThroughputTests` prints the
-per-report and per-descriptor cost.
+Tests: `swift test --filter HIDInputTests`. `KindTests` are the conformance
+tests per kind of DeviceKit.md 13.2 item 4: a precision touchpad, a
+multi-touch screen with palm and contact data, a pen with pressure, tilt,
+rotation, hover and haptics, and a game controller with rumble and trigger
+effects, each run through the driver and the ring.
+`ThroughputTests` prints the per-report and per-descriptor cost and
+`testModeSelectionCostStaysFlat` that of mode selection.

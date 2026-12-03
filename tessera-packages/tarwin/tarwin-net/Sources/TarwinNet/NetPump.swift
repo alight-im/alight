@@ -345,8 +345,11 @@ public final class NetPump {
     sessionsByKeyPair[SessionKeyPair(localKey: localKey, peerKey: peerKey)] ?? []
   }
 
-  public init(capacity: Int) {
-    table = ConnectionTable(capacity: capacity)
+  /// `demuxKey` keys the connection table's tuple hash. Composition draws
+  /// it from its entropy source, so a peer cannot choose tuples that share
+  /// one probe run.
+  public init(capacity: Int, demuxKey: (UInt64, UInt64) = (0, 0)) {
+    table = ConnectionTable(capacity: capacity, key: demuxKey)
   }
 
   /// Insert a connection and arm its first timer. `background` is the QoS
