@@ -1,4 +1,204 @@
 # Tarwin specification audit
+
+Documentation fold at 18364: fold the Tarwin-affecting landed changes of
+18293 to 18364. They are 18298 (the x64 APX context probe's XSAVE image is
+64 KiB rather than the 8 KiB sufficient for AVX-512, because APX can be
+placed after a large AMX tile component and its architectural component
+offset is therefore not bounded by the smaller image; this is probe
+correctness for the later wired execution evidence, not a new machine rule;
+sections 5 and 34), 18300 (UP-072, copied centrally: the train change log is
+validated as text before its structure is read. A control byte other than
+the tab and the carriage return of a line ending, or the delete byte,
+refuses the whole log as `nonTextBytes` at that byte's line; tab, CRLF line
+endings and bytes at or above 0x80 remain text. The zero bytes the permanent
+record itself once carried inside a paragraph can no longer conform merely
+because the headings around them parse, and UP-038's rule that no train is
+signed without a conforming log now covers that damage class; sections 29
+and 33), 18305 (volatile memory purge carries exact atomic-unit production:
+the rung step distinguishes pages genuinely reclaimed from certified
+overshoot belonging to the indivisible object that crossed the remaining
+assignment. The batch never starts another object after crossing its ask,
+certified overshoot counts toward the pass goal instead of causing extra
+compression or swap, overshoot outside the certified unit remains clamped
+as mechanism-defect evidence, and mechanisms whose units are pages keep the
+older ask-capped arithmetic; sections 8 and 11), 18306 (hosted conformance
+proves the creator-selected 1,048,576-handle per-process maximum through
+production job-width resolution, process backing admission and handle-table
+installation: distinct usable names fit exactly, the 1,048,577th install,
+one-deeper backing and one-wider job policy are refused whole, process exit
+drains every admitted handle with exact last-handle accounting and two
+simultaneous process owners exercise the boundary without overcommit;
+sections 32 and 34), 18307 (aarch64 translation composition decodes
+FEAT_HAFDBS monotonically and, when machine-wide evidence admits it, sets
+only TCR_EL2.HA for hardware access-flag update. TCR_EL2.HD is owned and
+kept clear because ordinary and permission-indirect descriptors carry
+clean/dirty state differently and no dirty-state contract is admitted;
+software table scans remain the exact fallback where hardware evidence is
+absent; sections 5 and 8), 18311 and 18340 (the LibTessera target probe's
+ring-channel dispatch is rearranged so embedded compilation no longer keeps
+an unbalanced mutating-access chain or a coroutine access alive across
+composition. The providers remain value types over pinned kernel state and
+no call ownership changes; the change restores allocation-free target-probe
+compile evidence rather than adding a user-visible rule; sections 31 and
+34), 18312 (core topology boot composition uses the not-yet-returned output
+lanes as a bounded open-addressed duplicate index before zeroing and filling
+them, so duplicate-heart validation stays proportional to processor count
+rather than pairwise at the section 32 ceiling and remains reusable for a
+later pass; sections 12 and 32), 18313 (`tarwin-image-stage` no longer needs
+the boot-set archive resident: verification scans through a bounded file
+window, the admitted archive is copied into the sparse memory image in
+bounded chunks, BLAKE3 re-proves that the copied stream is the artifact
+verification admitted and incremental SHA-256 measures the same archive and
+canonical-configuration bytes for PCR 8 then PCR 9 evidence. Mutation after
+admission is refused rather than written as boot evidence, and neither the
+input archive nor the output image requires archive-sized resident staging;
+sections 6, 25 and 34), 18315 (hosted PCI Express slot control treats a
+write as a hot-plug command even when it leaves the register value unchanged,
+because the write itself is what the slot executes; other unchanged stores
+remain inert; sections 19 and 34), 18316 (TA-021, already copied centrally:
+deferred lifecycle standing and footprint work proves token generation and
+process address inside one object-space read epoch, so a fixed task-space
+slot recycled after queue pop cannot redirect the lookup or charge to its
+next occupant. The epoch covers only the constant task-space access and does
+not sleep; sections 9, 11 and 26), 18317 (user page-table removal prunes by
+live subtree using depth-first fixed arrays: a subtree wholly inside the
+removed range is cut at its top and released without a second root descent,
+boundary tables are examined after their children and survive only while a
+leaf outside the range remains, so sparse removal cost follows existing
+tables rather than the length of an empty hole; section 8), 18318 (ALPS
+interleaved and DualPoint packets are decoded exactly: pass-through stick
+movement is never a touch; on DualPoint versions 1, 2 and 6 the stick packet
+button bits merge with the pad's because the hardware means them as combined
+state, while version 6's nonexistent middle-button bit is noise. An
+ambiguous six-byte interleaving is held until the byte after it proves
+whether bytes three to five were an inserted PS/2 packet; the interleaved
+reading is chosen where the forms cannot be distinguished because losing one
+jumped packet is recoverable while losing stream framing is not; section 20),
+18319 (BO-139, copied centrally: the x64 secondary-entry trampoline
+is admitted composition evidence before publication or startup. Its shape
+is nonzero, 4 KiB-aligned and below 1 MiB, and ownership is proved by whole
+containment in exactly one admitted usable-memory region. Because immutable
+handoff objects and firmware tables are outside usable memory at admission,
+that proof closes the real-mode copy's ability to destroy them; admission is
+one-shot, inert and consumes no startup attempt; sections 5 and 6), 18321
+(the end-to-end harness tests now assert the exact `--report` paths for
+`composition-validation.tsv` and `w0-validation.tsv`, closing a test hole in
+the machine-readable boundary evidence added earlier without changing boot
+behaviour; section 34), 18322 (the root platform gate wires previously
+unwired evidence: aarch64 user counter admission, rv64 cache-block
+maintenance and timer/counter state, x64 APX context and user control-flow
+state, the aarch64 UEFI transfer probe beside x64 and rv64, extra block QoS
+packages and the hosted synchronization suite. It also records why the rv64
+package-local conformance aggregate is not invoked again: it is only the
+parallel aggregate of gates the root harness already runs individually. This
+is harness availability and missing-evidence discipline, not proof that a
+host without the machinery passed those probes; sections 5, 6 and 34),
+18327 (the hosted deep-timer test wraps a clock pointer whose publication
+protocol is already machine-thread safe so Swift concurrency checking sees
+the real lifecycle rather than a raw capture; no production timer semantics
+change; sections 17 and 34), 18330 (EX-219, copied centrally: blocking
+`Channel.call` is an operand-selected restart primitive. A zero port word
+selects it because a handle name is never zero; reply or peer close is the
+operation result, deadline expiry completes Timeout, cancellation completes
+Cancelled where no reply raced it, a reasonless wake re-collects, job freeze
+stays parked, termination has no user result and an already claimed
+completion wins exactly once; section 16), 18332 (the UEFI composed-kernel
+boot generalizes beyond aarch64: the monitor stage reader accepts x64 RIP
+as well as aarch64 PC and rv64 pc forms, `TARBOOT_ARCH` selects aarch64,
+x64 or rv64, x64 requires host-processor admission through KVM where the
+host offers it and rv64 requires Secure-Boot-enforcing firmware. The pass
+condition remains two boots measuring and installing the kernel before
+ExitBootServices and reaching the established or a later stage at different
+virtual bases; sections 6 and 34), 18334 (macOS release disk images: the
+detailed §36 fold below records the canonical read-only uncompressed UDIF
+transport, deterministic MBR-partitioned FAT payload, exact root namespace,
+private extraction and installation validation. It is transport evidence
+only, never a seventh inventoried release artifact or installation trust;
+section 36), 18335 (loader pinned-memory ownership is exact across the
+objects a load mutates: cache index and backing state, instance and process
+state, shared attachment tables, immutable file bytes, final protection
+plans, staging reservations and page frames must be pairwise disjoint for
+load, unload and rollback. Overlap is refused before mutation so binder
+input cannot rewrite rollback state or page-in bookkeeping cannot overwrite
+another process's ownership token; section 7), 18336 (machine inventory
+carries validated MSI and MSI-X geometry by function location from the same
+enumeration transaction: exact capability, vector count, width, masking and
+BAR placement for valid functions, exact empty evidence when neither
+capability exists and exact rejection for malformed, duplicated or
+unreadable evidence. Interrupt allocation consumes these facts rather than
+rescanning a capability list a device or reset may mutate; section 19),
+18341 (tvmm virtio-fs stopped state is snapshottable only while the device
+is exactly transport queues: before FUSE INIT or after completed DESTROY or
+reset. An initialized session, retained pre-effect frame or live DAX
+translation refuses capture because host-owned nodes, handles and pins
+cannot be reconstructed; a correct record restores queue state into a fresh
+device of the same shape, while wrong shape or trailing bytes do not install
+partially; section 24), 18343 (PW-155, copied centrally: kernel energy
+attribution construction requires the pinned koid table to have exactly the
+`EnergyLedger` account capacity. A valid account slot can never index
+outside attribution storage and an oversized table cannot hide pairing of
+unrelated fixed capacities; sections 26 and 32), 18346 (rv64 G-stage
+invalidation gains exact operands and QEMU/OpenSBI execution evidence:
+HFENCE.GVMA uses the shifted guest-physical address form required by the x4
+modes, HFENCE.VVMA uses the unshifted guest virtual address, zero values are
+translated to the architectural x0 register forms for every address or
+context, VMIDs outside the fourteen-bit Sv39x4/Sv48x4/Sv57x4 field are
+reserved input and noncanonical guest addresses are refused. The probe runs
+a real Sv48x4 VMID 3 shape with nonidentity backing, replaces the backing
+frame and proves both the named-VMID and all-VMID invalidations by the next
+guest read; sections 5, 23 and 34), 18347 (block kernel-port QoS cancellation
+selects exactly the mediated operation whose reservation carries the owner:
+the cancelled operation never reaches the driver wire, its credit finishes
+as cancellation after backend retirement and a surviving owner's operation
+keeps its stamped class and completion path. The adapter also refuses a
+bucket table narrower than slot count so a full directory cannot collapse
+into lookups proportional to outstanding operations; sections 11, 20 and
+34), 18350 (OB-126, copied centrally: rv64 counter evidence is a bare-metal
+probe through the machine's firmware. One QEMU virt hart enters supervisor
+mode, `RvPmuSupervisor` uses the firmware performance-monitoring extension
+and the probe checks system and thread cycle/instruction counting, no user
+counting on a hart that never leaves supervisor mode, thread-session
+stopping, one sample per counter period and a stopped counter staying
+still; a trap reports its cause so missing machinery is not a wrong count;
+sections 28 and 34), 18352 (the UFS qtest provisioning mode requires bounded
+UNMAP and WRITE SAME support, sends NDOB zeroing and a two-block UNMAP whose
+parameter list remains in the driver's private command page through the
+production A.4 completion path, compares exact embedded CDB and private-list
+bytes and matches QEMU's SCSI decode traces. QEMU 11.1 decodes WRITE SAME
+but its NDOB transfer length is zero, so its scsi-hd model completes the
+command without writing media. The trace therefore proves only that no
+data-out escaped and adjacent backing bytes survived; backend zeroing is
+not claimed there; sections 20 and 34), 18355 (BO-140, copied
+centrally: x64 startup drives consume the admitted artifacts rather than
+trusting an issue closure. The INIT-SIPI-SIPI surface has no trampoline
+parameter and always uses the admitted ownership-proven page; the wakeup
+mailbox surface likewise uses the admitted mailbox binding and page, leaving
+only caller-owned mapping and ACPI entry facts outside the composition. A
+controller admitted for the other transport is pre-machine mismatch
+evidence, and consumption still happens exactly once before the first
+machine-visible doorbell; sections 5 and 6), 18356 (rtc, usb and the KMetal
+address/fence hosted driver-conformance suites are explicit missing evidence
+on macOS while their NativeDriverKit dependency graph cannot compile at the
+train's macOS 26 floor, rather than being invoked and recorded as Tarwin
+failures; section 34), 18357 (hosted PCI Express slot power actuates when a
+slot-control command completes: slots begin powered as firmware left them,
+the requested state lives in the control register, completion reporting
+remains capability-specific and the physical output follows the requested
+power state only after the command time; sections 19 and 34), and 18363
+(hosted image admission validates `.tirinit` initializer records in exact
+canonical `(priority, function index)` order as valid tagged local function
+entries of the immutable image. Completed loads expose initializer virtual
+addresses only after relocation, RELRO sealing and trap-site rewriting;
+group invocation order is the concatenation of resolver dependency-first
+input order, and running each initializer on the process-main or loading
+thread with the checked indirect call remains the caller's execution edge,
+not authorization created by the record copy; section 7).
+
+None of these changes moves the release state. The range strengthens exact
+host, hosted, emulator and firmware evidence and harness coverage, but it is
+not native hardware acceptance, not completion of the section 34 suites or
+performance gates and not a W0-W12 milestone exit.
+
 Round 168, second increment, at 18292: fold the Tarwin-affecting landed
 changes of 18265 to 18292. They are 18265 (a hosted removable server whose
 protocol ends is terminal rather than a silent ring, recorded centrally as

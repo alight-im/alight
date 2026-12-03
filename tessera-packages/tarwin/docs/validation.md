@@ -128,6 +128,27 @@ behind it. Machine-local `not run` diagnostics are still missing evidence,
 not failures; the boot matrix's exit status 2 keeps that distinction rather
 than being folded into a boot contradiction.
 
+The gate wires several architecture boundaries individually rather than
+through a package-local aggregate. Its user-mode probe inventory includes the
+aarch64 virtual-counter grant, rv64 Zicbom cache-block maintenance and
+Sstc/scounteren timer-counter paths, x64 APX extended context state and x64
+supervisor/user control-flow state. Each probe has its own explicit absence
+or `NOT RUN` marker for a processor or emulator without the required feature;
+that marker is missing evidence, not a pass. The UEFI transfer probe inventory
+covers aarch64, x64 and rv64. x64 uses a host processor through KVM where the
+host offers it, and rv64 needs Secure-Boot-enforcing firmware rather than the
+stock firmware QEMU ships.
+
+`tarwin-arch-rv64/tests/check-conformance.sh` is intentionally not invoked by
+the root gate: it is the package-local parallel aggregate of the rv64 compile,
+assembly-link, kernel-profile, stack-depth and bare-metal probes already wired
+individually, so invoking it would repeat the same machines without adding a
+verdict. Run it directly only when iterating inside that package. On macOS the
+rtc, usb and KMetal address/fence hosted driver-conformance suites are also
+reported as missing evidence while NativeDriverKit or LibTesseraTarwin still
+declares a pre-macOS-26 floor in that dependency graph. Do not treat that
+known harness blockage as a Tarwin conformance failure or silence it as a pass.
+
 Important harness variables are:
 
 | Variable | Meaning |
