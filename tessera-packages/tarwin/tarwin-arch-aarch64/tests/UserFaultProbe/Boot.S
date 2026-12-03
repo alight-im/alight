@@ -4,6 +4,10 @@
  * enables real stage-one translation, enters EL0 through
  * tarwin_aarch64_eret_frame and proves on the real vector entry machinery:
  *
+ *   - user branch-target identification is enforced on a guarded executable
+ *     user block: an indirect branch to an instruction with no compatible BTI
+ *     landing pad arrives as its own exact lower-AArch64 synchronous fault,
+ *     while valid jump-only and call-only landing pads execute;
  *   - an undefined instruction, an unmapped read, an unmapped write and an
  *     instruction fetch from an unmapped address all arrive through the
  *     lower-AArch64 synchronous vector;
@@ -21,6 +25,8 @@
 
 #include "../../Sources/TarwinArchAarch64Asm/include/TarwinArchAarch64Layout.h"
 
+.arch armv8.5-a
+
 /* QEMU's 128 MiB virt RAM is blocks 32...35 of the 32 MiB block-index space
  * used by a 16 KiB-granule level-two table.  Blocks 32 and 33 hold this kernel
  * image and its tables, block 34 is user data and block 35 user text. */
@@ -34,6 +40,7 @@
 
 /* Exception classes used by this probe. */
 .equ EC_UNKNOWN, 0x00
+.equ EC_BRANCH_TARGET, 0x0d
 .equ EC_IABORT_LOWER, 0x20
 .equ EC_DABORT_LOWER, 0x24
 
@@ -106,6 +113,9 @@ _start:
 2:  cmp x1, #USER_TEXT_BLOCK
     b.ne 3f
     orr x2, x2, #0xc0               /* user read-only */
+    mov x10, #1
+    lsl x10, x10, #50               /* GP: BTI applies to this user text */
+    orr x2, x2, x10
 3:  str x2, [x24, x1, lsl #3]
     add x1, x1, #1
     cmp x1, #36
@@ -151,13 +161,19 @@ _start:
     cmp x0, #1
     b.ne fail_boot
 
-    /* M, C and I.  The identity map lets the kernel continue at its linked
-     * addresses, now through the same hardware walker user memory uses.
+    /* M, C and I, with BT and BT0 live as they are after composition enables
+     * user branch-target identification. Unguarded kernel text is unaffected;
+     * the user text block carries GP and becomes enforcing.
      */
     mrs x9, sctlr_el1
     orr x9, x9, #1
     orr x9, x9, #(1 << 2)
     orr x9, x9, #(1 << 12)
+    mov x10, #1
+    lsl x10, x10, #35               /* BT0: enforce EL0 landing pads */
+    orr x9, x9, x10
+    lsl x10, x10, #1                /* BT: the kernel-side control state */
+    orr x9, x9, x10
     msr sctlr_el1, x9
     isb
 
@@ -222,19 +238,39 @@ user_code_start:
     mov x29, #0x11d
     mov x30, #0x11e
 
+    /* First prove user BTI on this guarded text block. The initial indirect
+     * branch names an instruction without a landing pad and must fault at the
+     * target. Dispatch resumes after that branch; the valid jump-only and
+     * call-only targets then execute, including the ordinary return whose
+     * continuation carries a compatible landing pad. */
+    adr x4, user_wrong_branch_target
+    br x4
+user_after_wrong_branch:
+    bti j                           /* consumes the captured indirect-branch state */
+    mov x4, #0x104
+    adr x0, user_jump_target
+    br x0
+user_after_jump:
+    adr x0, user_call_target
+    blr x0
+user_after_call:
+    bti j
+    mov x0, #0x100
+    mov x30, #0x11e
+
 fault_udf_insn:
-    udf #0                          /* fault 1 */
+    udf #0                          /* fault 2 */
 
     mov x0, #FAULT_READ_ADDR
 fault_read_insn:
-    ldr x2, [x0]                    /* fault 2; x2 must stay unchanged */
+    ldr x2, [x0]                    /* fault 3; x2 must stay unchanged */
 
     mov x1, #FAULT_WRITE_ADDR
 fault_write_insn:
-    str x3, [x1]                    /* fault 3 */
+    str x3, [x1]                    /* fault 4 */
 
     mov x4, #FAULT_FETCH_ADDR
-    br x4                           /* fault 4 is the instruction fetch there */
+    br x4                           /* fault 5 is the instruction fetch there */
 
 user_bad:
     /* A control-flow mismatch reaches dispatch with corrupt completion
@@ -242,6 +278,16 @@ user_bad:
     mov x30, xzr
     udf #1
 0:  b 0b
+
+user_jump_target:
+    bti j
+    b user_after_jump
+user_call_target:
+    bti c
+    ret
+user_wrong_branch_target:
+    mov x0, xzr                     /* no BTI: the faulting indirect target */
+    b user_bad
 .balign 8
 user_code_end:
 
@@ -358,14 +404,33 @@ tarwin_aarch64_exception_dispatch:
     ldr x12, [x0, #TARWIN_FRAME_ESR]
 
     cmp x10, #1
-    b.eq case_udf
+    b.eq case_branch_target
     cmp x10, #2
-    b.eq case_read
+    b.eq case_udf
     cmp x10, #3
-    b.eq case_write
+    b.eq case_read
     cmp x10, #4
+    b.eq case_write
+    cmp x10, #5
     b.eq case_fetch
     b fail_dispatch
+
+case_branch_target:
+    ubfx x13, x12, #26, #6
+    cmp x13, #EC_BRANCH_TARGET
+    b.ne fail_dispatch
+    CHECK_ELR_USER user_wrong_branch_target
+    ldr x15, [x0, #TARWIN_FRAME_SPSR]
+    ubfx x15, x15, #10, #2
+    cmp x15, #3                     /* guarded-source BR outside x16/x17 */
+    b.ne fail_dispatch
+    ldr x15, [x0, #(4 * 8)]
+    cmp x15, x16                    /* x4 still names the forbidden target */
+    b.ne fail_dispatch
+    mov x15, #USER_TEXT_BASE
+    add x15, x15, #(user_after_wrong_branch - user_code_start)
+    str x15, [x0, #TARWIN_FRAME_ELR]
+    ret
 
 case_udf:
     ubfx x13, x12, #26, #6
@@ -439,6 +504,23 @@ fail_boot:
     b finish
 fail_dispatch:
     adr x1, dispatch_message
+    adr x9, fault_step
+    ldr x10, [x9]
+    cmp x10, #1
+    b.ne 1f
+    adr x1, dispatch_message_bti
+1:  cmp x10, #2
+    b.ne 2f
+    adr x1, dispatch_message_udf
+2:  cmp x10, #3
+    b.ne 3f
+    adr x1, dispatch_message_read
+3:  cmp x10, #4
+    b.ne 4f
+    adr x1, dispatch_message_write
+4:  cmp x10, #5
+    b.ne finish
+    adr x1, dispatch_message_fetch
 finish:
     mov x0, #4
     hlt #0xf000
@@ -468,6 +550,11 @@ tarwin_kernel_thread_exit:
 pass_message: .asciz "AARCH64-USER-FAULT-ROUNDTRIP\n"
 boot_message: .asciz "AARCH64-USER-FAULT-BOOT-FAILED\n"
 dispatch_message: .asciz "AARCH64-USER-FAULT-DISPATCH-FAILED\n"
+dispatch_message_bti: .asciz "AARCH64-USER-FAULT-DISPATCH-FAILED-BTI\n"
+dispatch_message_udf: .asciz "AARCH64-USER-FAULT-DISPATCH-FAILED-UDF\n"
+dispatch_message_read: .asciz "AARCH64-USER-FAULT-DISPATCH-FAILED-READ\n"
+dispatch_message_write: .asciz "AARCH64-USER-FAULT-DISPATCH-FAILED-WRITE\n"
+dispatch_message_fetch: .asciz "AARCH64-USER-FAULT-DISPATCH-FAILED-FETCH\n"
 .balign 8
 exit_block: .quad 0x20026, 0
 

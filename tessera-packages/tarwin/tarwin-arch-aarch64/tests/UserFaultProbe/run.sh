@@ -1,8 +1,9 @@
 #!/bin/sh
 # Execute the aarch64 user fault boundary on QEMU's virt machine with real
-# stage-one translation: exact lower-EL frames for an undefined instruction,
-# unmapped data reads and writes and an unmapped instruction fetch, plus
-# complete user-register restoration across each resumed fault.
+# stage-one translation: exact lower-EL frames for user branch-target
+# identification, an undefined instruction, unmapped data reads and writes and
+# an unmapped instruction fetch, plus complete user-register restoration across
+# each resumed fault.
 set -eu
 
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
@@ -52,4 +53,4 @@ if grep -Fq 'AARCH64-USER-FAULT-DISPATCH-FAILED' "$out/qemu.log"; then
   exit 1
 fi
 
-echo "aarch64 user faults: exact frames, fault evidence and resumed user state passed"
+echo "aarch64 user faults: user BTI, exact frames, fault evidence and resumed user state passed"

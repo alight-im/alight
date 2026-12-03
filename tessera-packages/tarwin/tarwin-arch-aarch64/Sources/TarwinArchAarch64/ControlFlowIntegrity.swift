@@ -73,6 +73,27 @@ public enum ArmControlFlowSCTLR {
   }
 }
 
+/// SCTLR_EL2 BT0 (35), the host-regime control that enforces branch-target
+/// identification for EL0 execution through guarded executable user leaves.
+/// The entry shim deliberately leaves it clear until process composition has
+/// admitted the baseline and chosen how user text is guarded. Tarwin's user
+/// images carry BTI landing pads; BT0 is per-CPU control state for that
+/// composition policy, not per-thread frame state.
+public enum ArmUserBranchTargetControl {
+  public static let bt0Bit = UInt64(1) << 35
+
+  /// Preserve every unrelated system-control field exactly while adding BT0.
+  @_semantics("tarwin.context.any")
+  public static func controlWrite(current: UInt64) -> UInt64 {
+    current | bt0Bit
+  }
+
+  @_semantics("tarwin.context.any")
+  public static func enabled(in control: UInt64) -> Bool {
+    control & bt0Bit != 0
+  }
+}
+
 /// Bind one runnable user frame to its process PAC bank by reference. The
 /// bank is the security composition's pinned kernel-only ten-word object in
 /// kernel storage order (APIA, APIB, APDA, APDB, APGA, low word first). The
@@ -167,6 +188,22 @@ public enum ArmEnhancedPrivilegedAccessControl {
     else { return false }
     unsafe control.pointee.userGCS = publication
     return true
+  }
+
+  /// Enable branch-target identification for user execution on this CPU.
+  ///
+  /// This is a bring-up transition after the entry shim's mandatory BTI/PAC
+  /// admission has already read back in live SCTLR_EL2 state. Exact readback
+  /// is required: BT0, rather than a successful write request, is the only
+  /// evidence that user guarded pages now enforce their landing pads. False
+  /// means the kernel control-flow bits are not live, so no supported entry
+  /// admission happened on this CPU.
+  @_semantics("tarwin.context.any")
+  public func armEnableUserBranchTargetIdentification() -> Bool {
+    let current = armReadEL2SystemControl()
+    guard ArmControlFlowSCTLR.kernelControlFlowEnabled(in: current) else { return false }
+    armWriteEL2SystemControl(ArmUserBranchTargetControl.controlWrite(current: current))
+    return ArmUserBranchTargetControl.enabled(in: armReadEL2SystemControl())
   }
 
   /// Publish EPAN after the machine-wide FEAT_PAN3 intersection has been
