@@ -45,7 +45,7 @@ public struct SoftRebootHandoff {
 
 /// The kernel, DeviceKit and the lifecycle service as soft reboot uses them.
 /// Times are the monotonic clock's nanoseconds.
-public protocol SoftRebootPlatform {
+public protocol SoftRebootPlatform: ~Copyable {
   func now() -> UInt64
 
   // Step 1.
@@ -81,6 +81,14 @@ public protocol SoftRebootPlatform {
   /// information block at `blockAddress`. On hardware this does not return.
   /// `quiesceStarted` is when step 3 began, for the services-running target.
   mutating func enterKernel(blockAddress: UInt64, quiesceStarted: UInt64)
+}
+
+/// DeviceKit as soft reboot uses it (step 3). `TarwinUpdateDevices` has the
+/// implementation over the kernel's device registry and the DeviceKit
+/// manager (UP-041).
+public protocol SoftRebootDevices: ~Copyable {
+  /// Quiesce every device; false when one would not stop.
+  mutating func quiesceDevices() -> Bool
 }
 
 public enum SoftRebootAbort: Equatable, Sendable {
@@ -181,7 +189,9 @@ public func softRebootBootInfo(
 /// information block this kernel was started with: firmware tables and the
 /// framebuffer pass through unchanged. `terminationBudget` is how long
 /// applications get to save state.
-public func softReboot<A: TrainAuthority, S: ProtectedSlotStore, P: SoftRebootPlatform>(
+public func softReboot<
+  A: TrainAuthority, S: ProtectedSlotStore, P: SoftRebootPlatform & ~Copyable
+>(
   manifest: TrainManifest, path: UpdatePath, target: BootSlot, running: RunningSystem,
   carried: BootInfo, terminationBudget: UInt64, authority: borrowing A, slots: inout S,
   platform: inout P

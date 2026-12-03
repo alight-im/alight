@@ -2,10 +2,14 @@ import enum Tarboot.BootSignerClass
 import TarbootSet
 import TarwinArchHostedMachine
 import TarwinBoot
+import TarwinDevice
+import TarwinPower
+import TarwinPowerDevices
 import struct TarwinSecurity.RevocationWireList
 import TarwinTrainSigning
 import TarwinUpdate
 import TarwinUpdateAuthority
+import TarwinUpdateDevices
 import TarwinUpdateHosted
 
 // Benchmarks for the update path. Each measurement prints the cost per unit
@@ -959,4 +963,59 @@ for megabytes in [2, 24] {
     guard case .accepted(let arrival) = result else { preconditionFailure("\(result)") }
     return arrival.kernel.length
   }
+}
+
+// §29.3 step 3's device quiesce (UP-041): the power plane built from the
+// registry, the stop order, and one request and reply for each device, with
+// a manager that answers at once. The cost per device must not rise with
+// how many devices the registry holds.
+struct BenchTeardown: GroupTeardown {
+  mutating func maskInterrupts(group: UInt64) -> Bool { true }
+  mutating func revokeMaps(group: UInt64) -> Bool { true }
+  mutating func retireDma(group: UInt64) -> Bool { true }
+  mutating func reset(group: UInt64) -> Bool { true }
+}
+struct BenchManager: DeviceManagerLink {
+  var clock: UInt64 = 1
+  var pending: DeviceSleepReply?
+  mutating func bootNow() -> UInt64 { clock }
+  mutating func post(_ request: DeviceSleepRequest) -> Bool {
+    pending = DeviceSleepReply(id: request.id, status: .done)
+    return true
+  }
+  mutating func nextReply(until deadline: UInt64) -> DeviceSleepReply? {
+    clock += 1
+    return pending.take()
+  }
+  mutating func unanswered(_ request: DeviceSleepRequest) {}
+}
+
+for count in [256, 4096] {
+  // Buses of sixteen: device n hangs below device n / 16.
+  let hardware = (1...count).map { n -> HardwareDevice in
+    HardwareDevice(
+      location: .pci(segment: 0, requester: UInt16(n)),
+      parent: n >= 16 ? .pci(segment: 0, requester: UInt16(n / 16)) : nil,
+      stable: StableDeviceID(high: 7, low: UInt64(n)), identity: UInt64(n), deviceClass: 0,
+      group: UInt64(n),
+      mmio: [MmioAperture(range: DeviceRange(base: UInt64(n) << 12, length: 4096), frameBuffer: false)],
+      wiredInterrupts: 1, powerStates: DevicePowerState.d0.bit, wakeCapable: false)
+  }
+  let registry = UnsafeMutablePointer<HardwareRegistry>.allocate(capacity: 1)
+  registry.initialize(to: HardwareRegistry(limit: count)!)
+  var teardown = BenchTeardown()
+  precondition(registry.pointee.stage(hardware, reason: .orderly) && registry.pointee.commit(&teardown))
+  let memory = UnsafeMutableRawBufferPointer.allocate(
+    byteCount: SoftRebootQuiesceStorage.bytes(devices: count, dependencies: 0)!, alignment: 8)
+  measure("soft reboot device quiesce, \(count) devices", units: count, unit: "device") {
+    var devices = SoftRebootDeviceKit(
+      registry: registry, extra: UnsafeBufferPointer(start: nil, count: 0),
+      storage: SoftRebootQuiesceStorage(devices: count, dependencies: 0, memory: memory)!,
+      budget: DeviceSleepBudget(suspend: 1 << 40, resume: 1 << 40)!, link: BenchManager())!
+    precondition(devices.quiesceDevices() && devices.devicesDown == count)
+    return UInt64(devices.devicesDown)
+  }
+  memory.deallocate()
+  registry.deinitialize(count: 1)
+  registry.deallocate()
 }

@@ -36,7 +36,7 @@ struct HostedDevices: SoftRebootDevices {
 
 enum HostedSystemError: Error { case notRun }
 
-private final class Counter: @unchecked Sendable {
+final class Counter: @unchecked Sendable {
   private let value = KernelAtomicUInt64(0)
   func set() { value.storeSeqCst(1) }
   var isSet: Bool { value.loadSeqCst() != 0 }
@@ -48,7 +48,7 @@ private final class Counter: @unchecked Sendable {
 /// installed and armed in slot B: 31 MiB of memory above 1 MiB, with the
 /// map `tarboot` handed over, the event log and the range kept for soft
 /// reboot.
-private final class HostedSystem {
+final class HostedSystem {
   static let memoryBase: UInt64 = 0x10_0000
   static let reserved = PhysicalExtent(base: 0x100_0000, length: 0x100_0000)
   static let ownImage = PhysicalExtent(base: 0x10_0000, length: 0x8_0000)
@@ -149,10 +149,18 @@ private final class HostedSystem {
   func reboot(
     devices: HostedDevices = HostedDevices(), parkBound: UInt64 = 5_000_000_000
   ) throws -> SoftRebootOutcome {
+    try reboot(parkBound: parkBound, devices: { devices }) { self.devices = $0 }
+  }
+
+  /// The same with the device step `make` builds on the rebooting CPU;
+  /// `finished` sees it as the sequence left it.
+  func reboot<D: SoftRebootDevices & ~Copyable>(
+    parkBound: UInt64 = 5_000_000_000, devices make: () -> D?, finished: (borrowing D) -> Void
+  ) throws -> SoftRebootOutcome {
     let fixture = device.fixture
     let outcome = machine.run(cpu: 0) { () -> SoftRebootOutcome? in
       machine.restoreInterrupts(0)
-      guard
+      guard let devices = make(),
         var platform = HostedSoftRebootPlatform(
           machine: machine, memory: memory, reserved: Self.reserved, carried: carried,
           ownImage: Self.ownImage, pageSize: 4096, bootSetSize: fixture.decoded.bootSetSize,
@@ -169,7 +177,7 @@ private final class HostedSystem {
       }
       tpm = platform.measurements.port
       lifecycle = platform.lifecycle
-      self.devices = platform.devices
+      finished(platform.devices)
       placedKernel = platform.placedKernel
       refusal = platform.refusal
       return outcome
@@ -312,7 +320,7 @@ private final class HostedSystem {
     }
     try #require(released.count == 53)
     for (kernel, reaches) in [(51, true), (52, false)] {
-      var system = try HostedSystem()
+      let system = try HostedSystem()
       #expect(try system.reboot() == .entered)
       let log = changeLog(recording: Array(released[...kernel]))
       let window = try #require(
