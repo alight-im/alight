@@ -615,10 +615,15 @@ binding. Direct fills carry only tokens inside the mechanism, with the
 owner's memory write supplied at input; buffer resizing is bounded by the
 memory geometry and configured pre-bind values size the hosted allocation.
 The class object, array tuple facade, direct-write closures and hosted
-copies move to `UdpMailboxHosted.swift` outside the profile.
+copies move to `UdpMailboxHosted.swift` outside the profile. NET-121
+converts the Ethernet link mechanism: `EthernetLinkCore` places the keyed
+pending-next-hop index, per-hop packet queues, unreachable reports, input
+tag scratch and output framing scratch in owner memory fixed before the
+link exists. Neighbor runtimes and route storage remain owner composition
+state behind explicit access. The class facade, runtime array, allocations
+and packet copies move to `EthernetLinkHosted.swift` outside the profile.
 
 Not converted: every other file of `Sources/TarwinNet`. The heaviest are
 the pump and the worker (classes holding dictionaries and arrays of
-connections, mailboxes and queued packets), the MPTCP pipe and the
-Ethernet link. They reach converted code
-through `LegacyArrayForms.swift`.
+connections, mailboxes and queued packets) and the MPTCP pipe. They reach
+converted code through `LegacyArrayForms.swift`.
