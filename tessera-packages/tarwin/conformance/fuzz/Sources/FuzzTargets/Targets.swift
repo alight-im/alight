@@ -4,6 +4,8 @@ import HypervisorFuzz
 import ImageFuzz
 import NetFuzz
 import RingPeerFuzz
+import HardeningFuzz
+import PanicFuzz
 import SyscallEntryFuzz
 
 /// Every malformed-input target of the kernel, in a stable order.
@@ -11,5 +13,6 @@ public func fuzzDrivers() -> [FuzzDriver] {
   [
     FuzzDriver(ImageFuzz.self),
     FuzzDriver(SyscallEntryFuzz.self), FuzzDriver(NetFuzz.self), FuzzDriver(FileSystemFuzz.self), FuzzDriver(HypervisorFuzz.self), FuzzDriver(RingPeerFuzz.self),
+    FuzzDriver(HardeningFuzz.self), FuzzDriver(PanicFuzz.self),
   ]
 }

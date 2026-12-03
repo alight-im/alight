@@ -58,6 +58,11 @@ the code it would run on hardware in its host tests:
   thread at a time (`enter`/`leave`, `run(cpu:)`, `start(cpu:)`), with a
   per-CPU base (section 8.4), an interrupt mask, an invariant counter
   (host clock or manual) and a one-shot deadline comparator per CPU.
+- Message-signalled vectors (section 18.2 item 3): `allocateMessageVectors`
+  gives a device slot vectors routed to a CPU, `routeMessageVector` moves one
+  when the driver's thread moves, and `signalMessage` delivers only from the
+  slot that holds the vector, counting anything else as blocked, as
+  interrupt remapping does. They are delivered and completed like lines.
 - Interrupts (section 18): device lines with edge or level trigger, an
   ordinary and a non-maskable class, acknowledge-and-mask on delivery and
   `completeLine` to unmask; reschedule, remote-call and stop

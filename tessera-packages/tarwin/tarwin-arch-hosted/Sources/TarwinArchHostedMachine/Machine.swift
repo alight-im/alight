@@ -58,6 +58,12 @@ struct HostedLineState {
   /// A level line's current input.
   var asserted = false
   var sequence: UInt64 = 0
+  /// Pending on its target CPU and not yet acknowledged there. A pending
+  /// bit left behind by a line that was since released is not a delivery.
+  var posted = false
+  /// For a message vector, the device slot it is allocated to; zero when
+  /// it is free. Always zero for a wired line.
+  var owner: UInt64 = 0
 }
 
 final class HostedRemoteCall: @unchecked Sendable {
@@ -136,16 +142,21 @@ public final class HostedMachine: @unchecked Sendable {
 
   public let cpuCount: Int
   public let lineCount: Int
+  /// Message-signalled vectors (section 18.2 item 3), numbered as lines
+  /// from `lineCount` up.
+  public let messageVectorCount: Int
+  var totalLineCount: Int { lineCount + messageVectorCount }
+  let messages: HostedMessageVectorState
   let cpus: [HostedCPU]
   let manual: Bool
   private let manualCounter: KernelAtomicUInt64
   private static let stripeCount = 64
-  private let stripes: [HostMonitor]
-  private let lines: UnsafeMutablePointer<HostedLineState>
+  let stripes: [HostMonitor]
+  let lines: UnsafeMutablePointer<HostedLineState>
   private let handlerLock = HostMonitor()
   private var handler: (@Sendable (HostedInterrupt) -> Void)?
   private let stopOwner = KernelAtomicUInt64(0)
-  private let spurious = KernelAtomicUInt64(0)
+  let spurious = KernelAtomicUInt64(0)
   private let spaceIdentities = KernelAtomicUInt64(0)
   let watchdog = HostedWatchdogState()
   let frameTable = HostedFrameTable()
@@ -162,11 +173,12 @@ public final class HostedMachine: @unchecked Sendable {
   /// when `resetDomain` still belongs to a machine that has not reset. A
   /// machine given no domain has one of its own with no reserved memory.
   public init?(
-    cpuCount: Int, lineCount: Int = 0, counter: HostedCounterKind = .host,
-    resetDomain: HostedResetDomain? = nil
+    cpuCount: Int, lineCount: Int = 0, messageVectorCount: Int = 0,
+    counter: HostedCounterKind = .host, resetDomain: HostedResetDomain? = nil
   ) {
     guard cpuCount > 0, cpuCount <= Self.maximumCPUCount,
-      lineCount >= 0, lineCount <= Self.maximumLineCount
+      lineCount >= 0, lineCount <= Self.maximumLineCount,
+      messageVectorCount >= 0, messageVectorCount <= Self.maximumLineCount - lineCount
     else { return nil }
     guard let domain = resetDomain ?? HostedResetDomain(reservedBytes: 0), domain.attach() else {
       return nil
@@ -174,6 +186,8 @@ public final class HostedMachine: @unchecked Sendable {
     self.resetDomain = domain
     self.cpuCount = cpuCount
     self.lineCount = lineCount
+    self.messageVectorCount = messageVectorCount
+    messages = HostedMessageVectorState(first: lineCount, count: messageVectorCount)
     switch counter {
     case .host:
       manual = false
@@ -183,15 +197,16 @@ public final class HostedMachine: @unchecked Sendable {
       manualCounter = KernelAtomicUInt64(start)
     }
     stripes = (0..<Self.stripeCount).map { _ in HostMonitor() }
-    lines = .allocate(capacity: max(lineCount, 1))
-    lines.initialize(repeating: HostedLineState(), count: max(lineCount, 1))
-    let vectors = Self.firstLineVector + lineCount
+    let total = lineCount + messageVectorCount
+    lines = .allocate(capacity: max(total, 1))
+    lines.initialize(repeating: HostedLineState(), count: max(total, 1))
+    let vectors = Self.firstLineVector + total
     cpus = (0..<cpuCount).map { HostedCPU(index: $0, vectors: vectors) }
   }
 
   deinit {
     if resetState.loadSeqCst() == 0 { resetDomain.detach() }
-    lines.deinitialize(count: max(lineCount, 1))
+    lines.deinitialize(count: max(totalLineCount, 1))
     lines.deallocate()
   }
 
@@ -513,9 +528,18 @@ public final class HostedMachine: @unchecked Sendable {
       let line = vector - Self.firstLineVector
       let stripe = stripes[line % Self.stripeCount]
       stripe.lock()
-      guard lines[line].enabled, lines[line].target == cpu.index, !lines[line].inService else {
+      let wasPosted = lines[line].posted
+      lines[line].posted = false
+      guard wasPosted, lines[line].enabled, !lines[line].inService else {
         stripe.unlock()
         _ = spurious.wrappingAddRelease(1)
+        return
+      }
+      guard lines[line].target == cpu.index else {
+        // Rerouted while pending here: the delivery follows the line.
+        lines[line].posted = true
+        cpus[lines[line].target].post(vector, nonMaskable: lines[line].lineClass == .nonMaskable)
+        stripe.unlock()
         return
       }
       // Section 18.2: acknowledged and masked until the driver completes it.
@@ -781,8 +805,8 @@ public final class HostedMachine: @unchecked Sendable {
 
   // MARK: Device lines (sections 18.1 and 18.2)
 
-  private func withLine<R>(_ line: Int, _ body: (inout HostedLineState) -> R) -> R? {
-    guard line >= 0, line < lineCount else { return nil }
+  func withLine<R>(_ line: Int, _ body: (inout HostedLineState) -> R) -> R? {
+    guard line >= 0, line < totalLineCount else { return nil }
     let stripe = stripes[line % Self.stripeCount]
     stripe.lock()
     defer { stripe.unlock() }
@@ -791,10 +815,11 @@ public final class HostedMachine: @unchecked Sendable {
 
   /// Pends a line on its target when it is enabled and not in service.
   /// Called with the line's stripe held.
-  private func pendIfDeliverable(_ line: Int, _ state: inout HostedLineState) {
+  func pendIfDeliverable(_ line: Int, _ state: inout HostedLineState) {
     guard state.enabled, !state.inService else { return }
     guard state.latched || (state.trigger == .level && state.asserted) else { return }
     state.latched = false
+    state.posted = true
     cpus[state.target].post(Self.firstLineVector + line, nonMaskable: state.lineClass == .nonMaskable)
   }
 
@@ -805,7 +830,7 @@ public final class HostedMachine: @unchecked Sendable {
     _ line: Int, target: Int, trigger: HostedLineTrigger = .edge,
     lineClass: HostedLineClass = .ordinary
   ) -> Bool {
-    guard target >= 0, target < cpuCount else { return false }
+    guard target >= 0, target < cpuCount, line < lineCount else { return false }
     return withLine(line) { state -> Bool in
       state.enabled = true
       state.target = target
@@ -820,7 +845,8 @@ public final class HostedMachine: @unchecked Sendable {
   /// as spurious; an in-service delivery still needs its completion.
   @discardableResult
   public func disableLine(_ line: Int) -> Bool {
-    withLine(line) { state -> Bool in
+    guard line < lineCount else { return false }
+    return withLine(line) { state -> Bool in
       state.enabled = false
       return true
     } ?? false
@@ -830,7 +856,8 @@ public final class HostedMachine: @unchecked Sendable {
   /// the edge is latched (once) and delivered when it can be.
   @discardableResult
   public func raiseLine(_ line: Int) -> Bool {
-    withLine(line) { state -> Bool in
+    guard line < lineCount else { return false }
+    return withLine(line) { state -> Bool in
       state.latched = true
       pendIfDeliverable(line, &state)
       return true
@@ -841,7 +868,8 @@ public final class HostedMachine: @unchecked Sendable {
   /// each completion until it is deasserted.
   @discardableResult
   public func setLineLevel(_ line: Int, asserted: Bool) -> Bool {
-    withLine(line) { state -> Bool in
+    guard line < lineCount else { return false }
+    return withLine(line) { state -> Bool in
       state.asserted = asserted
       pendIfDeliverable(line, &state)
       return true
