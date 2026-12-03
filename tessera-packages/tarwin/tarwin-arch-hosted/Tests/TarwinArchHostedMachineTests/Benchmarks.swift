@@ -1639,4 +1639,52 @@ final class HostedMachineBenchmarks: XCTestCase {
     assertFlat("unseal an index", small: small.0, large: large.0)
     assertFlat("start and end a session", small: small.1, large: large.1)
   }
+
+  /// Section 23.7: what a guest kernel reads on its hot paths (a lock's
+  /// spin, the clock, the scheduler's accounting) and the delivery point
+  /// itself, on bare metal and under a hypervisor, on the smallest and the
+  /// largest machine.
+  func testParavirtualReadsDoNotGrowWithMachineSize() throws {
+    func measure(cpus: Int, guest: Bool) throws -> (Double, Double, Double, Double) {
+      let machine = try XCTUnwrap(HostedMachine(cpuCount: cpus, lineCount: guest ? HostedMachine.maximumLineCount : 0))
+      if guest { XCTAssertTrue(machine.installHypervisor(HostedHypervisor(signature: "Tarwin"))) }
+      return machine.run(cpu: cpus - 1) {
+        machine.enableStealTime()
+        machine.restoreInterrupts(0)
+        var sum: UInt64 = 0
+        let poll = nanosPerOperation(200_000) { machine.pollInterrupts() }
+        let stolen = nanosPerOperation(200_000) { sum &+= machine.stolenTicks() ?? 0 }
+        let preempted = nanosPerOperation(200_000) { sum &+= machine.isPreempted(cpu: 0) == true ? 1 : 0 }
+        let clock = nanosPerOperation(200_000) {
+          sum &+= machine.readParavirtualClock()?.nanoseconds(atCounter: machine.counter()) ?? 0
+        }
+        XCTAssertTrue(guest ? sum > 0 : sum == 0)
+        return (poll, stolen, preempted, clock)
+      }!
+    }
+    let bare = try measure(cpus: 1, guest: false)
+    let small = try measure(cpus: 1, guest: true)
+    let large = try measure(cpus: HostedMachine.maximumCPUCount, guest: true)
+    assertFlat("poll, bare metal against under a hypervisor", small: bare.0, large: large.0)
+    assertFlat("read stolen time", small: small.1, large: large.1)
+    assertFlat("read another CPU's preempted flag", small: small.2, large: large.2)
+    assertFlat("read the paravirtual clock", small: small.3, large: large.3)
+  }
+
+  /// A preemption and its end cost the same on any machine.
+  func testPreemptAndScheduleDoNotGrowWithCPUCount() throws {
+    func measure(cpus: Int) throws -> Double {
+      let machine = try XCTUnwrap(HostedMachine(cpuCount: cpus))
+      XCTAssertTrue(machine.installHypervisor(HostedHypervisor(signature: "Tarwin")))
+      return machine.run(cpu: cpus - 1) {
+        machine.restoreInterrupts(0)
+        return nanosPerOperation(50_000) {
+          machine.hypervisorPreempt(cpu: cpus - 1)
+          machine.hypervisorSchedule(cpu: cpus - 1)
+          machine.pollInterrupts()
+        }
+      }!
+    }
+    assertFlat("preempt+schedule+poll", small: try measure(cpus: 1), large: try measure(cpus: HostedMachine.maximumCPUCount))
+  }
 }
