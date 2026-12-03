@@ -53,7 +53,9 @@ public protocol CallMachine {
   /// it to the caller's buffer through the unprivileged accessors (Tarwin
   /// §9.5). The call layer has resolved the handle with `Inspect`, holds a
   /// reference for the whole call, and has checked that the topic is the
-  /// object's type; the object's owning package knows the record.
+  /// object's type; the object's owning package knows the record. Jobs,
+  /// processes and threads are the task space's:
+  /// `KernelTaskSpace.objectInfo` answers them and leaves the rest.
   func objectInfo(
     _ object: UnsafePointer<ObjectHeader>, version: UInt32, address: UInt64,
     bytesAvailable: UInt64
