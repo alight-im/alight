@@ -12,8 +12,8 @@ import TarwinBoot
 // runs it.
 //
 // The machine: RAM from zero, a virtio console in slot 1, virtio disks
-// from slot 2, a virtio network device on tvmm's NAT in slot 31 when the
-// guest has a network, the ECAM segment and the PCI memory window below 4 GiB, the
+// from slot 2, a virtio entropy device in slot 30, a virtio network device
+// on tvmm's NAT in slot 31 when the guest has a network, the ECAM segment and the PCI memory window below 4 GiB, the
 // in-kernel local APIC, and ACPI power control. Nothing else exists: no
 // legacy platform devices, no interrupt lines.
 
@@ -153,8 +153,13 @@ enum HostMachine {
   static var ecam: GuestAperture { .init(base: 0xe000_0000, length: 1 << 20) }
   static var pciMemory: GuestAperture { .init(base: 0xe010_0000, length: 0x0ff0_0000) }
   static let queueSize: UInt16 = 256
-  /// Disks take slots 2…30; the network device has the last.
+  /// Disks take slots 2…29; the entropy device and the network device
+  /// have the last two.
+  static let entropySlot = 30
   static let networkSlot = 31
+  /// The most one request for entropy is given; a guest that wants more
+  /// asks again.
+  static let entropyQuota: UInt64 = 4096
 
   /// Build the machine, have `install` put the boot image in its memory,
   /// and run it on the calling thread until the machine ends.
@@ -170,8 +175,8 @@ enum HostMachine {
     guard configuration.cpus >= 1, configuration.cpus <= 254 else {
       return .failure(.configuration("1 to 254 vCPUs"))
     }
-    guard configuration.disks.count <= 29 else {
-      return .failure(.configuration("at most 29 disks"))
+    guard configuration.disks.count <= entropySlot - 2 else {
+      return .failure(.configuration("at most \(entropySlot - 2) disks"))
     }
     // The guest's CPUs are threads of this process: their number is not
     // bound by the host's, so the host is described as the guest sees it.
@@ -244,6 +249,16 @@ enum HostMachine {
       disks.append(disk)
     }
 
+    // Every machine has the host's entropy (§24.3 virtio-rng, VM-050).
+    let entropy = EntropySource(memory: ram, lane: lane, deliver: deliver(slot: entropySlot))
+    guard
+      let entropyDevice = VirtioRNG(
+        queueSize: queueSize, vectors: 2, quota: entropyQuota, host: entropy),
+      bridge.install(entropyDevice.function, slot: entropySlot)
+    else { return .failure(.host) }
+    entropy.device = entropyDevice
+    defer { entropy.stop() }
+
     // A queue pair for each processor the guest has, which is as many as
     // it can use at once (VM-049); the guest says how many it takes.
     let pairs = min(count, VirtioNet.pairLimit)
@@ -272,6 +287,7 @@ enum HostMachine {
     for (index, disk) in disks.enumerated() {
       if let device = disk.device { functions.append((2 + index, device.function)) }
     }
+    functions.append((entropySlot, entropyDevice.function))
     if let device = link?.device { functions.append((networkSlot, device.function)) }
     // A disk the guest can write is captured with it; one it can only read
     // is the same under every snapshot.

@@ -96,7 +96,10 @@ node and a bootstrap channel with `processCreate`, starts it once with
 `processStart`, and is refused without the `Launch` resource, a job held
 with `Manage`, an executable node or a transferable channel, through the
 kernel's `ProcessCreationCalls`; the test stands in for the scheduler and
-for the memory manager's and loader's half of process creation.
+for the memory manager's and loader's half of process creation. That a killed
+job which was already empty signals TERMINATED is marked as a known issue:
+`JobControlCalls` kills through `JobTree.kill(_:)`, which spends the job's
+one publication with no observer (`../docs/spec-audit.md` section 31).
 
 `SubmissionRingTests` writes operations with `SubmissionRing` and has the
 kernel's reader (`TarwinIPC.PortSubmissions`) and interpreter
@@ -137,7 +140,12 @@ port, posts packets until the queue is full, takes them back in order as
 user completions stamped by the kernel, finds an empty port by poll and by
 a deadline that has passed, sees a completion kept when its destination
 cannot be written, and posts and waits through duplicates that hold only
-the right for one of the two. No wait of the probe
+the right for one of the two. It reads the handle to its own job that it
+was started with, makes a job beneath it, sees a looser policy refused at
+creation and afterwards, a tighter one taken once, a job call refused
+without `Manage` or on a process, `Process.current` name the process the
+same way each time, and a job freeze, thaw and be killed, after which it
+admits nothing. No wait of the probe
 sleeps: each is satisfied or past its deadline, and the kernel half fails
 the run if one would park.
 
@@ -145,13 +153,15 @@ The kernel half answers with the kernel's trap decoder, `dispatchCall` and
 the providers over the kernel's own object space (`TarwinCallKernel`: handle
 table, event pool, object and address wait tables), the channel providers
 over the kernel's channel space and the port providers over its port space
-(both `TarwinIPCKernel`) plus the log, time and system-information
+(both `TarwinIPCKernel`), the job and current-process providers over its
+task space (`KernelTaskSpace`) plus the log, time and system-information
 providers. The probe has no memory manager, so a message
 crosses between the process and the kernel through a kernel copy moved with
 the unprivileged accessors. At the end it compares its own record with
 the process's verdict: the log digest, the clock reads, the handle table
-empty, every event, channel and port reclaimed, and the number of kernel entries equal to the
-number the process's gate counted. The run passes on
+holding only the process's borrowed name for itself, every event, channel,
+port and job the process made reclaimed, and the number of kernel entries
+equal to the number the process's gate counted. The run passes on
 `LIBTESSERA-PROBE-PASSED`.
 The machine bring-up (boot code, page tables, trap entry) is the one of
 `tarwin-syscall/tests/UserTrapProbe`, and the kernel half reaches the

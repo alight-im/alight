@@ -112,4 +112,21 @@ private final class RngBackend: VirtioPCIBackend {
   func setINTx(asserted: Bool) { host.setINTx(asserted: asserted) }
   func readConfig(offset: Int, width: Int) -> UInt64? { nil }
   func writeConfig(offset: Int, width: Int, value: UInt64) -> Bool { false }
+
+  // The device holds nothing of its own between requests: its state is
+  // where its queue stands.
+  func stoppedState() -> [UInt8]? { encodeQueues([pump], master: master) }
+  func restoreStoppedState(_ bytes: [UInt8], queues: [SplitQueueLayout]) -> Bool {
+    guard pump == nil, let state = decodeQueues(bytes, count: 1, layouts: queues) else {
+      return false
+    }
+    if let position = state.queues[0] {
+      guard pin(queue: 0, layout: queues[0]) else { return false }
+      pump?.nextAvail = position.nextAvail
+      pump?.nextUsed = position.nextUsed
+      pump?.broken = position.broken
+    }
+    // A buffer the guest posted before the state was taken is filled now.
+    return setBusMaster(state.master)
+  }
 }

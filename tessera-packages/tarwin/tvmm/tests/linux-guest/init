@@ -42,6 +42,23 @@ if [ -n "$net" ]; then
   $b nc -w 5 "$router" 1 < /dev/null 2>/dev/null || echo "tvmm-guest-refused"
   $b poweroff -f
 fi
+if /bin/busybox grep -q tvmm.entropy /proc/cmdline; then
+  # The entropy test (tests/TVMMTests/LinuxNetwork.swift): the kernel takes
+  # its hardware random source from the machine's virtio-rng device, and
+  # reads of it return bytes, different each time. A kernel that has the
+  # driver as a module finds it in /modules (see make-initrd.sh).
+  b=/bin/busybox
+  $b mount -t sysfs sys /sys
+  [ -f /modules/virtio-rng.ko ] && $b insmod /modules/virtio-rng.ko
+  echo "tvmm-guest-source:$($b cat /sys/class/misc/hw_random/rng_current 2>/dev/null):"
+  [ -c /dev/hwrng ] || $b mknod /dev/hwrng c 10 183
+  first=$($b dd if=/dev/hwrng bs=32 count=1 2>/dev/null | $b hexdump -v -e '1/1 "%02x"')
+  second=$($b dd if=/dev/hwrng bs=32 count=1 2>/dev/null | $b hexdump -v -e '1/1 "%02x"')
+  echo "tvmm-guest-entropy:$first:$second:"
+  # More than one request's worth at once.
+  echo "tvmm-guest-entropy-bytes:$($b dd if=/dev/hwrng bs=4096 count=64 2>/dev/null | $b wc -c):"
+  $b poweroff -f
+fi
 queues=$(/bin/busybox sed -n 's/.*tvmm.netqueues=\([0-9]*\).*/\1/p' /proc/cmdline)
 if [ -n "$queues" ]; then
   # The multi-queue test (tests/TVMMTests/LinuxNetwork.swift): the guest
