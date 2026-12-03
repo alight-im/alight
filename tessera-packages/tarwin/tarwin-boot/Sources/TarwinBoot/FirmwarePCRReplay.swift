@@ -207,3 +207,44 @@ public func replayColdFirmwarePCRs(
   guard pos == bytes.count, nextPCR == 10, !dedicatedBanks || exitConfirmed else { return nil }
   return (pcr8, pcr9)
 }
+
+/// Whether a handed-off event log records the measurement of the boot set the
+/// kernel was handed (section 6.4): exactly one "Tarwin boot set" event, on
+/// PCR 8, carrying the SHA-256 of `bootSet`, followed by exactly one "Tarwin
+/// boot configuration" event on PCR 9. A log that does not walk to its end,
+/// or records either measurement twice, out of order or on another register,
+/// is refused.
+///
+/// This ties the log to the bytes in memory; it does not read the TPM, so it
+/// does not prove the registers hold what the log replays to.
+@available(macOS 26, *)
+public func eventLogRecordsBootSet(
+  _ log: UnsafeRawBufferPointer, bootSet: UnsafeRawBufferPointer
+) -> Bool {
+  guard let format = EventLogFormat(log), let digest = bootMeasurementSHA256(bootSet)
+  else { return false }
+  var pos = format.firstEvent
+  var next: UInt32 = 8
+  while pos < log.count {
+    guard let event = format.event(log, at: pos) else { return false }
+    func matches(_ label: StaticString) -> Bool {
+      guard label.utf8CodeUnitCount == event.payload.count else { return false }
+      for i in 0..<event.payload.count
+      where log[event.payload.lowerBound + i] != label.utf8Start[i] {
+        return false
+      }
+      return true
+    }
+    let isArchive = matches("Tarwin boot set")
+    if isArchive || matches("Tarwin boot configuration") {
+      guard event.type == 13, event.pcr == next, event.pcr == (isArchive ? 8 : 9)
+      else { return false }
+      if isArchive {
+        for i in 0..<32 where log[event.sha256 + i] != digest[i] { return false }
+      }
+      next += 1
+    }
+    pos = event.payload.upperBound
+  }
+  return pos == log.count && next == 10
+}

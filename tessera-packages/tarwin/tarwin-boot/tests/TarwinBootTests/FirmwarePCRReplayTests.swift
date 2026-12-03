@@ -182,3 +182,64 @@ private func logEvent(_ pcr: UInt32, _ label: String, _ digest: UInt8, type: UIn
     }
   }
 }
+
+private func logEvent(_ pcr: UInt32, _ label: String, digest: [UInt8], type: UInt32 = 13) -> [UInt8]
+{
+  le(pcr) + le(type) + le(1) + [11, 0] + digest + le(UInt32(label.utf8.count)) + label.utf8
+}
+
+@available(macOS 26, *)
+@Test func aLogRecordsTheBootSetOnlyWithItsDigestOnceAndInOrder() {
+  let bootSet = (0..<5000).map { UInt8($0 % 239) }
+  let digest = bootSet.withUnsafeBytes { bytes(firmwareSHA256($0)) }
+  let archive = logEvent(8, "Tarwin boot set", digest: digest)
+  let configuration = logEvent(9, "Tarwin boot configuration", 2)
+  let firmware = logEvent(4, "firmware", 7)
+
+  func recorded(_ records: [UInt8], set: [UInt8]? = nil) -> Bool {
+    firmwareLog(records).withUnsafeBytes { log in
+      (set ?? bootSet).withUnsafeBytes { eventLogRecordsBootSet(log, bootSet: $0) }
+    }
+  }
+  #expect(recorded(firmware + archive + configuration))
+  #expect(recorded(archive + firmware + configuration + firmware))
+
+  // Another boot set in memory than the one measured.
+  var other = bootSet
+  other[4999] ^= 1
+  #expect(!recorded(archive + configuration, set: other))
+  // Missing, repeated, reordered, on another register, or not extended.
+  #expect(!recorded(firmware))
+  #expect(!recorded(archive))
+  #expect(!recorded(configuration))
+  #expect(!recorded(configuration + archive))
+  #expect(!recorded(archive + archive + configuration))
+  #expect(!recorded(archive + configuration + configuration))
+  #expect(!recorded(logEvent(9, "Tarwin boot set", digest: digest) + configuration))
+  #expect(!recorded(logEvent(8, "Tarwin boot set", digest: digest, type: 3) + configuration))
+  // A log that does not walk to its end.
+  #expect(!recorded(archive + configuration + [0, 0, 0]))
+  #expect(!recorded(Array((archive + configuration).dropLast())))
+}
+
+@available(macOS 26, *)
+@Test func bootSetRecordBenchmark() {
+  // The check costs one SHA-256 pass over the boot set plus one walk of the
+  // log; both are linear and run once per boot.
+  let bootSet = (0..<(8 << 20)).map { UInt8(truncatingIfNeeded: $0 &* 31) }
+  let digest = bootSet.withUnsafeBytes { bytes(firmwareSHA256($0)) }
+  var records: [UInt8] = []
+  for index in 0..<400 { records += logEvent(UInt32(index % 8), "firmware event", 9) }
+  let log = firmwareLog(
+    records + logEvent(8, "Tarwin boot set", digest: digest)
+      + logEvent(9, "Tarwin boot configuration", 2))
+  let clock = ContinuousClock()
+  var held = true
+  let elapsed = clock.measure {
+    log.withUnsafeBytes { log in
+      bootSet.withUnsafeBytes { held = held && eventLogRecordsBootSet(log, bootSet: $0) }
+    }
+  }
+  #expect(held)
+  print("boot set record check, 8 MiB set and 402 events: \(elapsed)")
+}
