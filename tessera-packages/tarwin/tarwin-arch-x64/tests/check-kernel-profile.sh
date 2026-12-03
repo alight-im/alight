@@ -114,4 +114,94 @@ object_has_landing_pads() { # module
 }
 object KCore -emit-module -emit-module-path "$out/object/KCore.swiftmodule" "$kcore"/Sources/KCore/*.swift
 object TarwinArchX64 -I "$out/object" "$root"/Sources/TarwinArchX64/*.swift
+# The whole-link form of rule 2 (`check-image-general-registers.sh`, run on
+# a linked kernel) must refuse what it exists to refuse: a function outside
+# the listed floating-point routines that touches such state, and a listed
+# routine that touches none.
+image_check() { # name, assembly on standard input
+  name=$1
+  cat >"$out/$name.S"
+  clang --target=x86_64-unknown-elf -c "$out/$name.S" -o "$out/$name.o"
+  sh "$here/check-image-general-registers.sh" "$out/$name.o" "$out/image.symbols" >"$out/$name.out" 2>&1
+}
+printf 'bracket_save\n' >"$out/image.symbols"
+image_check image-clean <<'ASM' || { cat "$out/image-clean.out" >&2; echo "the image check refused a conforming image" >&2; exit 1; }
+.text
+.globl bracket_save
+.type bracket_save, @function
+bracket_save: xsave64 (%rdi)
+ ret
+.globl ordinary
+.type ordinary, @function
+ordinary: addq %rsi, %rdi
+ movl 8(%rdi), %eax
+ movq %fs:0, %rcx
+ movq %rax, %gs:16
+ ret
+ASM
+for body in 'movq %rdi, %xmm0' 'vmovdqa %ymm1, (%rdi)' 'vpxord %zmm2, %zmm2, %zmm2' 'kmovq %k1, %rax' 'movq %mm3, %rax' 'fld %st(1)' 'fninit' 'fxsave64 (%rdi)' 'xrstor64 (%rsi)' 'ldmxcsr (%rdi)'; do
+  if image_check image-stranger <<ASM
+.text
+.globl bracket_save
+.type bracket_save, @function
+bracket_save: xsave64 (%rdi)
+ ret
+.globl ordinary
+.type ordinary, @function
+ordinary: $body
+ ret
+ASM
+  then echo "the image check accepted \`$body\` outside the floating-point routines" >&2; exit 1; fi
+  grep -q '^ordinary: ' "$out/image-stranger.out" \
+    || { cat "$out/image-stranger.out" >&2; echo "the image check did not name the function using \`$body\`" >&2; exit 1; }
+done
+if image_check image-stale <<'ASM'
+.text
+.globl bracket_save
+.type bracket_save, @function
+bracket_save: movq %rsi, %rax
+ ret
+ASM
+then echo "the image check kept an exemption for a routine that touches no such state" >&2; exit 1; fi
+# The trampoline is skipped by the 64-bit reading and read in its own mode:
+# conforming 16-bit code is accepted, and an x87 instruction in it is
+# refused by that second reading.
+legacy_check() { # name, assembly on standard input
+  name=$1
+  cat >"$out/$name.S"
+  clang --target=x86_64-unknown-elf -c "$out/$name.S" -o "$out/$name.o"
+  sh "$here/check-image-general-registers.sh" "$out/$name.o" "$out/image.symbols" "$out/image.modes" >"$out/$name.out" 2>&1
+}
+printf 'real_entry 16\n' >"$out/image.modes"
+legacy_check legacy-clean <<'ASM' || { cat "$out/legacy-clean.out" >&2; echo "the image check refused conforming 16-bit code" >&2; exit 1; }
+.text
+.globl bracket_save
+.type bracket_save, @function
+bracket_save: xsave64 (%rdi)
+ ret
+.code16
+.globl real_entry
+.type real_entry, @function
+real_entry: cli
+ movw %cs, %ax
+ movw %ax, %ds
+ lgdtl 0x68
+ hlt
+ASM
+if legacy_check legacy-stranger <<'ASM'
+.text
+.globl bracket_save
+.type bracket_save, @function
+bracket_save: xsave64 (%rdi)
+ ret
+.code16
+.globl real_entry
+.type real_entry, @function
+real_entry: cli
+ fninit
+ hlt
+ASM
+then echo "the image check accepted an x87 instruction in 16-bit code" >&2; exit 1; fi
+grep -q '^real_entry: ' "$out/legacy-stranger.out" \
+  || { cat "$out/legacy-stranger.out" >&2; echo "the image check did not name the 16-bit function" >&2; exit 1; }
 echo "x64 kernel profile holds"

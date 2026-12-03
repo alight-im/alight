@@ -108,111 +108,27 @@ struct LZMeshDecoder {
         // ((8 | b) << n) + 8 * (n extra bits from lane j mod 8) - 7
         try side.checkBounds()
         area.withUnsafeMutableBytes { staged in
-            for index in 0..<distanceCount {
-                let code = staged[layout.distanceCodes + index]
-                let extraBits = Int(code >> 3)
-                let extra = UInt32(truncatingIfNeeded: side.read(lane: index & 7, count: extraBits))
-                let leading = (UInt32(8) << UInt32(extraBits)) | UInt32(code & 7)
-                staged.storeBytes(of: (leading &+ (extra << 3) &- 7).littleEndian, toByteOffset: 4 * index, as: UInt32.self)
-            }
+            guard let bytes = staged.baseAddress else { return }
+            side.expandDistanceCodes(bytes + layout.distanceCodes, count: distanceCount, into: bytes)
         }
 
-        // Every read is bounded only by the end of the token section, so a
-        // damaged count reads on into the following sections. The sections
-        // end at least 0xa10 bytes before the end of the area, which covers
-        // the widest read past a position below the token end.
         let tokenEnd = layout.tokens + tokenCount
         let segmentEnd = written + size
-        let end = min(segmentEnd, capacity)
-        let outputEnd = capacity
-        let output = destination
-        var position = written
-        var recent = recentDistances
-        var literal = layout.literals
-        var extensionPosition = layout.extensions
-        var distancePosition = 0
-        var tokenPosition = layout.tokens
-
-        // token: bits 7-6 literal count (3 extends); bit 5 set takes the next
-        // distance with length bits 4-0 (31 extends), clear reuses recent
-        // distance bits 4-3 with length bits 2-0 (7 extends); lengths add 2.
-        // A literal run cut short by the segment end advances the literals
-        // only by the bytes it wrote.
+        var tokens = TokenCursor(
+            position: written, literal: layout.literals, extensionPosition: layout.extensions,
+            distancePosition: 0, tokenPosition: layout.tokens, recent: recentDistances)
         let wellFormed = area.withUnsafeBytes { staged -> Bool in
             guard let bytes = staged.baseAddress else { return false }
-
-            func extended(_ field: UInt32, saturatedAt saturated: UInt32) -> UInt32 {
-                guard field == saturated else { return field }
-                var value = UInt32(bytes.load(fromByteOffset: extensionPosition, as: UInt8.self))
-                extensionPosition += 1
-                if value == 0xff {
-                    value = UInt32(littleEndian: bytes.loadUnaligned(fromByteOffset: extensionPosition, as: UInt32.self))
-                    extensionPosition += 4
-                }
-                return saturated &+ value
-            }
-
-            // the stream's first byte is an implicit literal
-            if position == 0 {
-                output[0] = bytes.load(fromByteOffset: literal, as: UInt8.self)
-                position = 1
-                literal += 1
-            }
-
-            while true {
-                guard tokenPosition < tokenEnd, distancePosition < tokenEnd else { return false }
-                let token = UInt32(bytes.load(fromByteOffset: tokenPosition, as: UInt8.self))
-                tokenPosition += 1
-                let isNewDistance = token & 0x20 != 0
-                var distance: UInt32 = 0
-                if isNewDistance {
-                    distance = UInt32(littleEndian: bytes.loadUnaligned(fromByteOffset: distancePosition, as: UInt32.self))
-                    distancePosition += 4
-                }
-                guard extensionPosition < tokenEnd else { return false }
-                let literalRun = Int(extended(token >> 6, saturatedAt: 3))
-                let saturated: UInt32 = isNewDistance ? 31 : 7
-                let matchLength = Int(extended(token & saturated, saturatedAt: saturated) &+ 2)
-                // The distance moves to the front of the recent four.
-                if isNewDistance {
-                    recent = (distance, recent.0, recent.1, recent.2)
-                } else {
-                    switch token >> 3 & 3 {
-                    case 0: distance = recent.0
-                    case 1:
-                        distance = recent.1
-                        recent = (distance, recent.0, recent.2, recent.3)
-                    case 2:
-                        distance = recent.2
-                        recent = (distance, recent.0, recent.1, recent.3)
-                    default:
-                        distance = recent.3
-                        recent = (distance, recent.0, recent.1, recent.2)
-                    }
-                }
-                guard literal + literalRun < tokenEnd else { return false }
-                let literalCopy = min(literalRun, end - position)
-                if literalCopy <= 16, outputEnd - position >= 16 {
-                    // A short run with 16 writable bytes is one 16-byte copy; the bytes past
-                    // the run are overwritten by what follows or lie beyond the reported size.
-                    Self.copy16(from: bytes + literal, to: output + position)
-                } else {
-                    (output + position).update(
-                        from: (bytes + literal).assumingMemoryBound(to: UInt8.self), count: literalCopy)
-                }
-                literal += literalCopy
-                position += literalCopy
-                if position == end { return true }
-                guard distance >= 1, Int(distance) <= position else { return false }
-                let matchCopy = min(matchLength, end - position)
-                Self.copyMatch(
-                    to: output + position, distance: Int(distance), count: matchCopy, room: outputEnd - position)
-                position += matchCopy
-                if position == end { return true }
-            }
+            return Self.runTokens(
+                bytes, tokenEnd: tokenEnd, into: destination, end: min(segmentEnd, capacity),
+                outputEnd: capacity, cursor: &tokens)
         }
-        written = position
-        recentDistances = recent
+        let literal = tokens.literal
+        let extensionPosition = tokens.extensionPosition
+        let distancePosition = tokens.distancePosition
+        let tokenPosition = tokens.tokenPosition
+        written = tokens.position
+        recentDistances = tokens.recent
         guard wellFormed else { throw .malformed }
 
         let extensionEnd = layout.extensions + extensionCount
@@ -228,6 +144,121 @@ struct LZMeshDecoder {
             distancePosition == distanceEnd
         else { throw .malformed }
         return segmentEnd == capacity ? .finished : .next(header + 10)
+    }
+
+    /// Where the token loop stands in the staged sections and the output, and the recent
+    /// distances it has built up.
+    private struct TokenCursor {
+        var position: Int
+        var literal: Int
+        var extensionPosition: Int
+        var distancePosition: Int
+        var tokenPosition: Int
+        var recent: (UInt32, UInt32, UInt32, UInt32)
+    }
+
+    /// A token field, or its extended value when it holds `saturated`: the next extension
+    /// byte is added, and an extension byte of 0xff is followed by a 32-bit value added to it.
+    @inline(__always)
+    private static func extended(
+        _ field: UInt32, saturatedAt saturated: UInt32, _ bytes: UnsafeRawPointer, _ extensionPosition: inout Int
+    ) -> UInt32 {
+        guard field == saturated else { return field }
+        var value = UInt32(bytes.load(fromByteOffset: extensionPosition, as: UInt8.self))
+        extensionPosition += 1
+        if value == 0xff {
+            value = UInt32(littleEndian: bytes.loadUnaligned(fromByteOffset: extensionPosition, as: UInt32.self))
+            extensionPosition += 4
+        }
+        return saturated &+ value
+    }
+
+    /// Runs the tokens staged at `bytes` until the output reaches `end`; returns false when
+    /// the sections are damaged. `cursor` holds the state on entry and where the loop stopped.
+    ///
+    /// A token's bits 7-6 are the literal count (3 extends). Bit 5 set takes the next
+    /// distance, with the length in bits 4-0 (31 extends); clear reuses the recent distance
+    /// that bits 4-3 select, with the length in bits 2-0 (7 extends). Lengths add 2. A
+    /// literal run cut short by the segment end advances the literals only by the bytes it
+    /// wrote.
+    ///
+    /// Every read is bounded only by the end of the token section, so a damaged count reads
+    /// on into the following sections. The sections end at least 0xa10 bytes before the end
+    /// of the area, which covers the widest read past a position below the token end.
+    private static func runTokens(
+        _ bytes: UnsafeRawPointer, tokenEnd: Int, into output: UnsafeMutablePointer<UInt8>, end: Int,
+        outputEnd: Int, cursor: inout TokenCursor
+    ) -> Bool {
+        var position = cursor.position
+        var literal = cursor.literal
+        var extensionPosition = cursor.extensionPosition
+        var distancePosition = cursor.distancePosition
+        var tokenPosition = cursor.tokenPosition
+        var recent = cursor.recent
+        defer {
+            cursor = TokenCursor(
+                position: position, literal: literal, extensionPosition: extensionPosition,
+                distancePosition: distancePosition, tokenPosition: tokenPosition, recent: recent)
+        }
+
+        // the stream's first byte is an implicit literal
+        if position == 0 {
+            output[0] = bytes.load(fromByteOffset: literal, as: UInt8.self)
+            position = 1
+            literal += 1
+        }
+
+        while true {
+            guard tokenPosition < tokenEnd, distancePosition < tokenEnd else { return false }
+            let token = UInt32(bytes.load(fromByteOffset: tokenPosition, as: UInt8.self))
+            tokenPosition += 1
+            let isNewDistance = token & 0x20 != 0
+            var distance: UInt32 = 0
+            if isNewDistance {
+                distance = UInt32(littleEndian: bytes.loadUnaligned(fromByteOffset: distancePosition, as: UInt32.self))
+                distancePosition += 4
+            }
+            guard extensionPosition < tokenEnd else { return false }
+            let literalRun = Int(extended(token >> 6, saturatedAt: 3, bytes, &extensionPosition))
+            let saturated: UInt32 = isNewDistance ? 31 : 7
+            let matchLength = Int(extended(token & saturated, saturatedAt: saturated, bytes, &extensionPosition) &+ 2)
+            // The distance moves to the front of the recent four.
+            if isNewDistance {
+                recent = (distance, recent.0, recent.1, recent.2)
+            } else {
+                switch token >> 3 & 3 {
+                case 0: distance = recent.0
+                case 1:
+                    distance = recent.1
+                    recent = (distance, recent.0, recent.2, recent.3)
+                case 2:
+                    distance = recent.2
+                    recent = (distance, recent.0, recent.1, recent.3)
+                default:
+                    distance = recent.3
+                    recent = (distance, recent.0, recent.1, recent.2)
+                }
+            }
+            guard literal + literalRun < tokenEnd else { return false }
+            let literalCopy = min(literalRun, end - position)
+            if literalCopy <= 16, outputEnd - position >= 16 {
+                // A short run with 16 writable bytes is one 16-byte copy; the bytes past
+                // the run are overwritten by what follows or lie beyond the reported size.
+                Self.copy16(from: bytes + literal, to: output + position)
+            } else {
+                (output + position).update(
+                    from: (bytes + literal).assumingMemoryBound(to: UInt8.self), count: literalCopy)
+            }
+            literal += literalCopy
+            position += literalCopy
+            if position == end { return true }
+            guard distance >= 1, Int(distance) <= position else { return false }
+            let matchCopy = min(matchLength, end - position)
+            Self.copyMatch(
+                to: output + position, distance: Int(distance), count: matchCopy, room: outputEnd - position)
+            position += matchCopy
+            if position == end { return true }
+        }
     }
 
     /// Writes `count` bytes at `target` from `distance` bytes back, as a byte-by-byte forward

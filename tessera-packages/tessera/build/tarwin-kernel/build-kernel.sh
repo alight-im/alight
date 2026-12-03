@@ -290,11 +290,9 @@ fi
 
 # Section 8.1 rule 2 on the whole link: outside the entry routines that
 # save and restore it, nothing names a floating-point or vector register.
-if [ "$arch" = aarch64 ]; then
-    echo "REGISTERS $arch"
-    OBJDUMP=$objdump sh "$tarwin/$archdir/tests/check-image-general-registers.sh" \
-        "$out/tarwin-kernel-$arch$variant.elf"
-fi
+echo "REGISTERS $arch"
+OBJDUMP=$objdump sh "$tarwin/$archdir/tests/check-image-general-registers.sh" \
+    "$out/tarwin-kernel-$arch$variant.elf"
 
 # Indirect-branch tracking runs without NOTRACK: an untracked indirect jump
 # anywhere in the image would be a control-protection fault when taken.

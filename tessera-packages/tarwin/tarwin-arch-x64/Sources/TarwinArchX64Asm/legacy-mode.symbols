@@ -1,0 +1,5 @@
+# Entry-assembly symbols whose bytes are not 64-bit code, with the mode they
+# run in (16 or 32): the application-processor trampoline before it reaches
+# long mode. tests/check-image-general-registers.sh reads each in its mode.
+tarwin_x64_ap_real_entry 16
+tarwin_x64_ap32 32
