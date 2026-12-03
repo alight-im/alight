@@ -35,7 +35,11 @@ _start:
     csrw pmpaddr0, t0
     li t0, 0x1f
     csrw pmpcfg0, t0
-    csrw menvcfg, zero
+    /* menvcfg.STCE (bit 63 on rv64) admits stimecmp to supervisor mode where
+     * the hart implements mandatory Sstc; WARL leaves it clear otherwise. */
+    li t0, 1
+    slli t0, t0, 63
+    csrw menvcfg, t0
     li t0, 7                      /* the probe reads instret */
     csrw mcounteren, t0
     /* F and V usable, previous mode S, interrupts off. */
