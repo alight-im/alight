@@ -30,6 +30,14 @@ final class ObjectKernel: @unchecked Sendable {
   let tasks: UnsafeMutablePointer<KernelTaskSpace>
   /// The kernel's port pool (`TarwinIPCKernel`), over the same object space.
   let ports: UnsafeMutablePointer<KernelPortSpace>
+  /// The kernel's timer pool (`TarwinIPCKernel`), over the same object space.
+  let timers: UnsafeMutablePointer<KernelTimerSpace>
+  /// The Monotonic clock while it is nonzero; the host's own otherwise.
+  let manualClock = Atomic<UInt64>(0)
+  /// Whether the process holds `tessera.power.wake`.
+  let wakeEntitled = Atomic<Bool>(false)
+  /// How often a shard was reported to need its CPU's timer sooner.
+  let timerPrograms = Atomic<Int>(0)
   // Made last in `init`, by the kernel's own machine.
   private(set) var process: UnsafeMutablePointer<ProcessCallState>! = nil
   private let condition = NSCondition()
@@ -53,7 +61,7 @@ final class ObjectKernel: @unchecked Sendable {
 
   init(
     events: Int = 8, threads: Int = 8, handles: Int = 32, ports portPool: Int = 4,
-    portCapacity: Int = 16
+    portCapacity: Int = 16, timers timerPool: Int = 4, timerShards: Int = 2
   ) {
     ends = Array(repeating: nil, count: threads)
     blocked = Array(repeating: false, count: threads)
@@ -64,6 +72,7 @@ final class ObjectKernel: @unchecked Sendable {
     space = .allocate(capacity: 1)
     tasks = .allocate(capacity: 1)
     ports = .allocate(capacity: 1)
+    timers = .allocate(capacity: 1)
     func queue() -> UnsafePointer<AddressQueue> {
       let buckets = slab(AddressBucket.self, 64)
       for index in buckets.indices { buckets.initializeElement(at: index, to: AddressBucket()) }
@@ -109,6 +118,17 @@ final class ObjectKernel: @unchecked Sendable {
         portRecords: slab(PortRecord.self, portPool), portHeaders: slab(ObjectHeader.self, portPool),
         portObjects: slab(PortObject.self, portPool), portIndex: slab(Int.self, portBuckets),
         capacity: portCapacity, portPackets: slab(PortSlot.self, portPool * portCapacity))!)
+    var timerBuckets = 1
+    while timerBuckets < timerPool * 2 { timerBuckets *= 2 }
+    timers.initialize(
+      to: KernelTimerSpace(
+        objects: UnsafePointer(space), koids: UnsafePointer(koids),
+        timerRecords: slab(TimerRecord.self, timerPool),
+        timerHeaders: slab(ObjectHeader.self, timerPool),
+        timerIndex: slab(Int.self, timerBuckets),
+        timerShards: slab(TimerShard.self, timerShards),
+        timerTables: slab(TimerTable.self, timerShards), perShard: timerPool,
+        timerSlots: slab(TimerSlot.self, timerShards * timerPool))!)
     let slots = slab(ThreadSlot.self, threads)
     slots.initialize(repeating: ThreadSlot())
     process = tasks.pointee.createProcess(
@@ -121,6 +141,7 @@ final class ObjectKernel: @unchecked Sendable {
     space.deallocate()
     tasks.deallocate()
     ports.deallocate()
+    timers.deallocate()
     koids.deallocate()
   }
 
@@ -316,7 +337,10 @@ final class ObjectKernel: @unchecked Sendable {
       return body(word)
     }
     func critical<R>(_ body: () -> R) -> R { body() }
-    func monotonic() -> UInt64 { DispatchTime.now().uptimeNanoseconds }
+    func monotonic() -> UInt64 {
+      let manual = kernel.manualClock.load(ordering: .relaxed)
+      return manual != 0 ? manual : DispatchTime.now().uptimeNanoseconds
+    }
     func liveOwner32(encodedWord: UInt32) -> UInt64 { kernel.owner(of: encodedWord) }
     func schedule(_ event: AddressChange, deadline: UInt64) {
       kernel.schedule(event, deadline: deadline)
@@ -348,9 +372,11 @@ final class ObjectKernel: @unchecked Sendable {
       }
       return .written(UInt64(record.count))
     }
-    // A port's end goes to the port pool, as in the kernel's own machine.
+    // A port's end goes to the port pool and a timer's to the timer pool,
+    // as in the kernel's own machine.
     func destroy(_ header: UnsafePointer<ObjectHeader>) {
-      _ = kernel.ports.pointee.destroy(header)
+      if kernel.ports.pointee.destroy(header) { return }
+      _ = kernel.timers.pointee.destroy(header)
     }
     func lastHandleClosed(koid: UInt64, kind: UInt32) {
       if kind == TarwinKind.port { kernel.ports.pointee.lastHandleClosed(koid: koid) }
