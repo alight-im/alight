@@ -20,7 +20,7 @@ context and every `unsafe` states its invariant. Choices the spec leaves open ar
 | Panic record (§28.4, §30.1) | `record/Sources/TarwinPanicRecord/PanicRecord.swift` (package `record/`) | Joins the capture area to `tarwin-trace`'s record writer, kernel log and trace rings: `reportPanicCause` is a composition's `publish`, `writePanicRecord` its `writeRecord` |
 | Kernel faults (§18.3, §30.1) | `faults/Sources/TarwinPanicFaults/` (package `faults/`) | A kernel fault as each architecture port's trap frame holds it: `cause` is the panic's cause (unexpected fault, tag-check corruption, trap site), `captureKernelFault` the faulting CPU's registers and backtrace |
 | Recovery rules (§30.3) | `Recovery.swift` | What a kernel booted from the recovery boot set may do and in what order: repair, reinstall, erase after credential confirmation, diagnostics export |
-| Recovery operations (§30.3) | `recovery/Sources/TarwinPanicRecovery/` (package `recovery/`) | Those rules joined to what they govern: `repairSlot` verifies a slot's boot set and reads its whole system image before making it bootable, `reinstallSlot` runs `tarwin-update`'s reinstallation under the session, `restoreSlot` fetches a slot's train and writes back what the slot has lost, `recoverSlots` recovers both slots in one operation (repair in place, restore from the slot's train when repair refuses), `eraseDevice` performs the erase, `exportDiagnostics` streams the permitted artifacts |
+| Recovery operations (§30.3) | `recovery/Sources/TarwinPanicRecovery/` (package `recovery/`) | Those rules joined to what they govern: `repairSlot` verifies a slot's boot set and reads its whole system image before making it bootable, `reinstallSlot` runs `tarwin-update`'s reinstallation under the session, `restoreSlot` fetches a slot's train and writes back what the slot has lost, `recoverSlots` recovers both slots in one operation (repair in place, restore from the slot's train when repair refuses), `eraseDevice` performs the erase, `exportDiagnostics` streams the permitted artifacts, and `RecoveryProgram` performs each of these when a host asks over a `RecoveryLink` |
 
 ## Boundaries
 
@@ -227,6 +227,30 @@ a committed record validates there, as exactly that record's bytes; the
 TCG event log the block names; the recovery log and the dump as byte
 ranges the composition holds (PN-052).
 
+**The program** (`RecoveryProgram`, PN-053) is what the recovery boot set's
+kernel runs. It holds the one `RecoverySession`, the device's parts (a
+`RecoveryMachine`: key chain, driver inventory, slot volumes, boot-set
+store, protected slot state, secure element, diagnostic source, the trains
+the device carries) and a `RecoveryLink`, an ordered byte stream to a host.
+`serve()` takes one frame from the host and performs it: `status`,
+`recover` (`recoverSlots`), `erase` with the credential the user entered,
+`continueErase`, `export` and `restart`. There is no other request: no
+shell, nothing that reads or writes memory or storage by address. A slot
+whose train the device does not carry is fetched from the host a frame at a
+time, and authenticated by `restoreSlot` exactly as a carried one; an
+export is streamed to the host through `exportDiagnostics`, and an artifact
+counts as exported only when the host says it kept it. A host that stops
+serving a train is told the slot, artifact and offset reached, and the next
+`recover` continues from there. A frame is a 16-byte header ("TRCV", kind,
+revision, payload length, CRC-32C) and a payload; `Link.swift` and
+`Program.swift` give the layout of every frame and answer. A frame that is
+damaged, too long, of an unknown kind or out of place is answered
+`rejected` and changes nothing; bytes that are not a frame are passed over
+until one begins. The credential's bytes are zeroed in the frame memory
+before the answer is sent, also when the frame carrying them is refused.
+The program allocates nothing: it works in the frame and staging memory it
+is given.
+
 `swift run -c release tarwin-recovery-bench` in `recovery/` scrubs images of
 growing size on media that counts its reads. On 2026-12-03: 512 file pages
 (136 entries) took 2,853 sector reads, 4,096 pages (1,088 entries) 32,140
@@ -253,6 +277,16 @@ On 2026-12-03: a record of 24,823 bytes cost 52,983 bytes of memory read in
 read per record byte (once to validate, once to export), the map read once.
 It fails if the map is read more than once or the cost per record byte
 grows by more than half.
+Last it runs the program against a host that counts the bytes on the link,
+with payloads of 64 KiB. On 2026-12-03: restoring slot B of devices of 6,328 and
+57,894 sectors moved 12,964,553 and 118,571,721 train bytes for 12,974,349
+and 118,658,893 bytes on the link (1.001 link bytes per train byte); a
+`status` request cost 88 link bytes and no read of either slot's volume on
+both; exporting records of 1, 16 and 128 MiB cost 1.0005, 1.0003 and 1.0002
+link bytes per record byte, each record byte read from the device once, at
+about 140 MiB/s. It fails if the link's cost per byte moved grows with the
+device or the export, if `status` costs more on the larger device or reads
+a slot's volume, or if a record byte is read twice.
 
 ## Not established here
 
@@ -260,9 +294,11 @@ grows by more than half.
 on media in memory and `tarwin-update`'s real reinstallation and
 restoration, but with a model train source, a model key chain, model
 boot-set and slot-state stores, a model secure
-element and model diagnostic sources and sinks. No recovery boot set is
-built that calls it, and nothing implements `EraseDevice` or
-`DiagnosticSink` for a device; `BootDiagnosticSource` has read model
+element and model diagnostic sources and a model host. No recovery boot set is
+built that runs `RecoveryProgram`, and nothing implements `RecoveryLink`
+(a USB function or serial driver), `RecoveryMachine` or `EraseDevice` for a
+device; the host's side of the link exists only as the tests' and the
+benchmark's models; `BootDiagnosticSource` has read model
 memory only, through a `DiagnosticMemory` no kernel implements yet. It has no Embedded
 Swift or kernel-profile gate: the modules it joins (`TarwinUpdate`, `TRFS`
 and what they import) are not compiled that way by any check of this

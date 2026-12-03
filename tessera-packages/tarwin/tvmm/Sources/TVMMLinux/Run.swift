@@ -14,8 +14,19 @@ public func runLinuxGuest(_ spec: RunSpec) throws -> Int32 {
     note("the KVM backend boots a kernel image directly: --kernel is required")
     return 2
   }
-  if spec.network != .none {
-    note("the KVM backend has no network device yet: the guest runs without one")
+  var network: HostMachineNetwork?
+  switch spec.network {
+  case .none: break
+  case .nat:
+    var attachment = HostMachineNetwork(mac: HostMachineNetwork.mac(instance: spec.instance))
+    attachment.nat.resolver = hostResolver()
+    if attachment.nat.resolver == nil {
+      note("the host has no IPv4 name server: the guest's name lookups go unanswered")
+    }
+    network = attachment
+  case .tap:
+    note("the KVM backend has no bridged attachment: --net is nat or none")
+    return 2
   }
   var snapshots: SnapshotService?
   if let directory = spec.snapshots {
@@ -35,12 +46,14 @@ public func runLinuxGuest(_ spec: RunSpec) throws -> Int32 {
       bootSet: [UInt8](try Data(contentsOf: bootSet)), memoryBytes: spec.memoryMiB << 20)
     configuration.cpus = spec.vcpus
     configuration.disks = spec.volumes.map(\.path)
+    configuration.network = network
     configuration.consoleInput = 0
     configuration.control = snapshots?.control
     configuration.restore = restore
     result = TarwinGuest.run(configuration)
   } else {
-    result = try runLinux(spec, kernel: kernel, control: snapshots?.control, restore: restore)
+    result = try runLinux(
+      spec, kernel: kernel, network: network, control: snapshots?.control, restore: restore)
   }
   switch result {
   case .success(.shutdown), .success(.reset), .success(.stopped):
@@ -121,7 +134,8 @@ private final class SnapshotService: @unchecked Sendable {
 }
 
 private func runLinux(
-  _ spec: RunSpec, kernel: URL, control: HostMachineControl?, restore: HostMachineRestore?
+  _ spec: RunSpec, kernel: URL, network: HostMachineNetwork?, control: HostMachineControl?,
+  restore: HostMachineRestore?
 ) throws -> Result<TvmmMachineEnd, LinuxGuestError> {
   var configuration = LinuxGuestConfiguration(
     kernel: [UInt8](try Data(contentsOf: kernel)), memoryBytes: spec.memoryMiB << 20)
@@ -131,6 +145,7 @@ private func runLinux(
   configuration.commandLine = spec.commandLine ?? "console=hvc0"
   configuration.cpus = spec.vcpus
   configuration.disks = spec.volumes.map(\.path)
+  configuration.network = network
   configuration.consoleInput = 0
   configuration.control = control
   configuration.restore = restore

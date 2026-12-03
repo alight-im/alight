@@ -8,6 +8,40 @@
 if [ -b /dev/vda ]; then
   /bin/busybox dd if=/dev/vda of=/dev/vda bs=4096 count=1 seek=1 conv=fsync 2>/dev/null
 fi
+net=$(/bin/busybox sed -n 's/.*tvmm.net=\([0-9,]*\).*/\1/p' /proc/cmdline)
+if [ -n "$net" ]; then
+  # The network test (tests/TVMMTests/LinuxNetwork.swift): the guest takes
+  # its address by DHCP, reaches its router, fetches a file from the host
+  # over TCP and sends it back, and fetches a word over UDP. The ports are
+  # the host's listeners, reached at the router's address.
+  b=/bin/busybox
+  fetch=${net%%,*}
+  rest=${net#*,}
+  store=${rest%%,*}
+  datagram=${rest#*,}
+  $b mount -t tmpfs tmp /tmp
+  $b ip link set lo up
+  $b ip link set eth0 up
+  $b udhcpc -i eth0 -n -q -f -t 5 -T 1 -s /lease >/dev/null 2>&1
+  read lease < /tmp/lease
+  echo "tvmm-guest-lease:$lease:"
+  router=$(echo "$lease" | $b cut -d: -f2)
+  $b ping -c 2 -W 2 "$router" >/dev/null 2>&1 && echo "tvmm-guest-echo"
+  $b timeout 60 $b wget -q -O /tmp/fetched "http://$router:$fetch/" && echo "tvmm-guest-fetched:$($b wc -c < /tmp/fetched):"
+  if $b grep -q tvmm.netagain /proc/cmdline; then
+    # The machine is snapshotted while this waits, and the machine restored
+    # from it is on a new NAT: the device carries on, with new connections.
+    echo "tvmm-guest-ready"
+    read -t 60 line
+    $b timeout 60 $b wget -q -O /tmp/again "http://$router:$fetch/" && echo "tvmm-guest-again:$line:$($b wc -c < /tmp/again):"
+    $b poweroff -f
+  fi
+  $b nc -w 30 "$router" "$store" < /tmp/fetched && echo "tvmm-guest-stored"
+  $b tftp -g -r word -l /tmp/word "$router" "$datagram" 2>/dev/null && echo "tvmm-guest-datagram:$($b cat /tmp/word):"
+  # Nothing listens there: the guest hears the host's refusal.
+  $b nc -w 5 "$router" 1 < /dev/null 2>/dev/null || echo "tvmm-guest-refused"
+  $b poweroff -f
+fi
 if /bin/busybox grep -q tvmm.snapshot /proc/cmdline; then
   # The snapshot test (tests/TVMMTests/LinuxSnapshot.swift): every
   # processor computes and the disk is written while the machine's state

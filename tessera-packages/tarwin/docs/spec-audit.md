@@ -637,6 +637,15 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     tree node (`tarwin-boot/Sources/TarwinBoot/RV64TreeEvidence.swift`),
     SBI and the hart's own `vlenb` (BO-068). Run on QEMU 10.1 `virt`,
     where the harness names `ss1p13` for the harts.
+    The rv64 application (`tarboot/uefi/rv64`, BO-071) admits every hart
+    through the same function on evidence from the hart's RHCT entry
+    (`tarwin-boot/Sources/TarwinBoot/RV64TableEvidence.swift`,
+    `firmwareRV64ProcessorEvidence` in
+    `tarboot/Sources/Tarboot/FirmwareTables.swift`); on QEMU 10.1 under
+    EDK II `tarboot/tests/RV64TransferProbe` shows every hart's evidence
+    and the shortfall "a hart is below RVA23S64". IOMMU coverage on rv64
+    is read from RIMT (`rimtCoversAllDevices`,
+    `tarboot/Sources/Tarboot/FirmwareIOMMU.swift`, BO-071).
   - §5.1 x64: the x64 application (`tarboot/uefi/x64`, BO-069) admits
     every processor through `admitX64ProcessorEvidence`
     (`tarboot/uefi/x64/Machine.swift`, `surveyProcessors`), on CPUID and
@@ -750,8 +759,18 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   checked against QEMU's own register view. Not run: a signed boot set
   through the x64 application to a kernel, which needs a CPU QEMU does
   not emulate.
-  Gaps: no PE32+ application for rv64; UFS boot storage is not read on
-  UEFI.
+  The rv64 application (`tarboot/uefi/rv64`, BO-071) builds with
+  `uefi/build.sh rv64` and starts under EDK II on QEMU 10.1 `virt`
+  (`uefi/qemu/run.sh`, `TARBOOT_ARCH=rv64`), where it stops at the first
+  section 5.2 refusal: that firmware has no Secure Boot and no TPM driver.
+  Its section 5.1 and 6.6 half (every hart's evidence from MADT, RHCT, SBI
+  and the hart's own `vlenb`; ExitBootServices; `satp` = 0; the other harts
+  stopped per SBI HSM; kernel entry in HS-mode with `a0` = hart, `a1` =
+  block) is run by `tarboot/tests/RV64TransferProbe/run.sh` with 4 harts.
+  Not run: a signed boot set through the rv64 application to a kernel,
+  which needs RISC-V UEFI firmware with Secure Boot and a TPM, and a CPU
+  model at RVA23S64.
+  Gap: UFS boot storage is not read on UEFI.
 - §6.3: configuration parser `tarboot/Sources/Tarboot/BootConfiguration.swift`;
   member inventory (`tessera.init`, `devicekit.manager`, system image root
   hash) `tarboot/Sources/Tarboot/BootSetInventory.swift:165`.
@@ -803,7 +822,9 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   - §6.2 rule 1 ("built for each architecture as a PE32+ UEFI application
     and as a raw payload for SoC boot chains"): `tarboot/uefi` holds
     `aarch64` and `x64` (BO-069), `tarboot/soc` holds `aarch64` and
-    `rv64` (BO-068). Gap: no rv64 application; the composed x64 and rv64
+    `rv64` (BO-068); `tarboot/uefi/rv64` is the rv64 application
+    (BO-071), a PE32+ image whose header is written by hand because no
+    toolchain emits PE32+ for RISC-V. Gap: the composed x64 and rv64
     kernels are entered through `tarwin-image-stage`, not through
     `tarboot`.
   - §6.3, members: `tessera.init`, `devicekit.manager`, `LibTessera`,
@@ -5362,6 +5383,25 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   `tarwin-image-stage`. The cause is not found; the `memory` stage is
   unobserved on tvmm. tvmm verifies neither the image signature nor the
   boot set on this path.
+- §24.3 virtio-net, "NAT by default", narrowed (VM-048): the machine has
+  a virtio-net device in slot 31 (`HostMachine.swift`, `networkSlot`)
+  whose link is tvmm's own NAT (`TVMM/Nat.swift`, `NatStream.swift`;
+  host sockets and their poller in `TVMMLinux/NatLink.swift`), and
+  `tvmm run` gives every guest one unless `--net none`
+  (`TVMMLinux/Run.swift`). A Linux guest takes its lease, pings its
+  router, moves eight megabytes each way over TCP, exchanges datagrams
+  and is refused where nothing listens
+  (`linuxGuestReachesTheHostThroughTheNat`), and keeps the device across
+  a snapshot (`linuxGuestKeepsItsNetworkDeviceAcrossASnapshot`); the
+  engine's rules are in `tests/TVMMTests/Nat.swift`. **Gaps that
+  stand:** "multi-queue" is not reachable by a Linux guest (the model
+  has no control queue, so the machine gives one pair); no offload
+  toward the guest (no `GUEST_CSUM`/`GUEST_TSO`, no mergeable buffers),
+  so the guest receives one MTU-sized frame per buffer; no IPv6 on the
+  NAT; "bridged with the Hypervisor resource" has no attachment
+  (`--net tap` is refused on the KVM backend) and `NetPolicy`
+  (`Network.swift:3`) is still read by nothing; a Tessera guest has no
+  driver to use the device with.
 - Read at 2456, §24.2 and §24.3 by element: ballooning and free-page
   reporting `tvmm/Sources/TVMM/Balloon.swift:23`, `:71`; topology
   `CpuTopology.swift`; PCIe bridge and MSI-X `PCIBridge.swift`, `MSIX.swift`;
@@ -5400,8 +5440,8 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   (`TVMMLinux/Run.swift`) reaches it. Linux guests under load are
   restored from full and incremental snapshots
   (`tests/TVMMTests/LinuxSnapshot.swift`). **Gaps that stand:** only the
-  console and block models give a record, so a machine with any other
-  device cannot be snapshotted; aarch64 and rv64 vCPUs give none (no
+  console, block and network models give a record, so a machine with any
+  other device cannot be snapshotted; aarch64 and rv64 vCPUs give none (no
   register set carries their system state, see the section 23 gaps);
   the volume is a host
   directory, not TRFS; nothing uses the records for live migration yet,
@@ -5448,10 +5488,7 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     control. "Nothing else exists" (`:16`).
   - **Gaps, §24.3.** The device models of every other row are
     constructed by no source outside their own files and the tests:
-    `VirtioNet` (`NetworkPCI.swift`; `Run.swift:17` prints "the KVM
-    backend has no network device yet" and runs the guest without one, so
-    neither NAT nor a bridged attachment exists and `NetPolicy`,
-    `Network.swift:3`, is read by nothing), `VirtioRNG`, `VirtioVsock`,
+    `VirtioRNG`, `VirtioVsock`,
     `VirtioInput`, `VirtioSound`, `VirtioFS` with its DAX windows,
     `VirtioIOMMU`, `VirtioBalloon`, `VirtioGPU` (`GpuPCI.swift`, with
     `DisplayController`; no `tessera.tvgpu` device and no Venus context
