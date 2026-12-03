@@ -75,17 +75,21 @@ public struct KiosTree: Sendable {
   /// dependency per package, which for a tree this size never finished.
   ///
   /// `configuration` and `extraSwiftFlags` (raw `swift build` arguments,
-  /// such as `-Xswiftc -O`) apply to the whole graph.
+  /// such as `-Xswiftc -O`) apply to the whole graph. Packages named in
+  /// `excluding` stay out of it: one graph resolves every dependency once,
+  /// so two packages that pin a shared dependency to incompatible versions
+  /// (KFoundation's swift-foundation and KwiftData's kwift-db both reach
+  /// swift-collections) cannot build together.
   ///
   /// Returns the package names that built.
   @discardableResult
   public func build(
     into sdk: URL, using driver: SwiftPMDriver, configuration: BuildConfiguration = .debug,
-    extraSwiftFlags: [String] = []
+    extraSwiftFlags: [String] = [], excluding: Set<String> = []
   ) async throws -> [String] {
     let modules = sdk.appending(path: "usr/lib/kios", directoryHint: .isDirectory)
     try FileManager.default.createDirectory(at: modules, withIntermediateDirectories: true)
-    let umbrella = try await umbrellaPackage(using: driver)
+    let umbrella = try await umbrellaPackage(using: driver, excluding: excluding)
     var request = BuildRequest(package: umbrella.directory, configuration: configuration)
     request.kiosAliasing = false
     request.extraSwiftFlags = extraSwiftFlags
@@ -132,14 +136,16 @@ public struct KiosTree: Sendable {
   /// Writes `<tree>/.kcode/sdk-umbrella/Package.swift`: one executable-free
   /// package whose single target depends on every library product of every
   /// framework package. Answers its directory and the packages it covers.
-  func umbrellaPackage(using driver: SwiftPMDriver) async throws -> (directory: URL, packages: [String]) {
+  func umbrellaPackage(using driver: SwiftPMDriver, excluding: Set<String> = []) async throws
+    -> (directory: URL, packages: [String])
+  {
     let directory = url.appending(path: ".kcode/sdk-umbrella", directoryHint: .isDirectory)
     let sources = directory.appending(path: "Sources/KiOSSDK", directoryHint: .isDirectory)
     try FileManager.default.createDirectory(at: sources, withIntermediateDirectories: true)
     var packageLines: [String] = []
     var productLines: [String] = []
     var names: [String] = []
-    for package in packages {
+    for package in packages where !excluding.contains(package.lastPathComponent) {
       let libraries = try await libraryProducts(of: package, using: driver)
       guard !libraries.isEmpty else { continue }
       let identity = package.lastPathComponent

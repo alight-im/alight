@@ -10,6 +10,8 @@ public enum Service: String, Codable, CaseIterable, Hashable, Sendable {
   case openRouter
   /// NVIDIA's hosted NIM API Catalog.
   case nvidiaNIM
+  /// A Devin subscription, through the Windsurf/Codeium language server.
+  case devin
   /// Amazon Bedrock.
   case amazonBedrock
   /// Azure-hosted model endpoints.

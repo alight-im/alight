@@ -215,6 +215,22 @@ public enum ManagementAPI {
 
 /// The shape tcsd's `GET /v1/iam/whoami` returns — decoded tolerantly so
 /// the bridge keeps working as tcsd grows fields.
+/// What `GET /v1/health` answers.
+extension ManagementAPI {
+  public struct Health: Sendable, Codable, Equatable {
+    public var ok: Bool
+    /// The Alight Account service that mints ACS sessions this control
+    /// plane accepts on its admin routes; absent when it takes only the
+    /// admin token.
+    public var alightAccount: String?
+
+    public init(ok: Bool, alightAccount: String? = nil) {
+      self.ok = ok
+      self.alightAccount = alightAccount
+    }
+  }
+}
+
 public struct TCSWhoAmI: Sendable, Codable {
   /// The caller principal's ARN, e.g. `arn:tcs:iam::acme:user/priam`.
   public var arn: String?
