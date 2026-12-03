@@ -233,6 +233,10 @@ is run once more; a composition that ended without an image or a diagnostic
 is run once more; a producer that built and cannot be found, or a tarboot
 runner that ended without starting its machine, ends the run. In each case
 `run.sh` exits 2 and records nothing if the step fails the same way again.
+A source tree that went away during the run (a Cairn workspace whose daemon
+restarted, which fails whatever was reading it) ends the run the same way:
+`run.sh` holds its directory from the start, and gives no verdict once that
+directory has stopped answering.
 
 ## Requirements
 
@@ -255,7 +259,8 @@ runner that ended without starting its machine, ends the run. In each case
   linked ELF into PE32+; LLVM has no RISC-V PE/COFF target).
 
 `TARWIN_E2E_TOOLS` names a directory that keeps the host tool builds between
-runs. All Swift builds run at lowered priority with two jobs.
+runs. `run.sh` works from its own directory, so paths given in the
+environment are absolute. All Swift builds run at lowered priority with two jobs.
 
 ## Host package
 
