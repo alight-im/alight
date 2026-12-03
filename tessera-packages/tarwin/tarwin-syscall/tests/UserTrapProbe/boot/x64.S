@@ -336,7 +336,7 @@ table_l2:
 
 .section .bss,"aw",@nobits
 .balign 4096
-kernel_memory: .space 16384
+kernel_memory: .space 32768
 idt: .space 32 * 16
 tss: .space 104
 .balign 8

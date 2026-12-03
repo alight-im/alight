@@ -71,11 +71,10 @@ public struct PortSubmissionFrame {
   }
 }
 
-/// Bits 24...31 namespace the operation so every backend sharing one ring
-/// has a collision-free opcode space. Namespace zero is the core object set
-/// interpreted here; device, filesystem, network and other backends use
-/// nonzero namespaces assigned beside their ring protocols. Bits 0...23 are
-/// the operation within that namespace.
+/// Bits 24...31 namespace the operation and bits 0...23 are the operation
+/// within that namespace. Namespace zero is the core object set below;
+/// namespace one is every other asynchronous system call, by its call
+/// number (`PortCallSubmission`). The other namespaces are unassigned.
 public enum PortSubmissionOpcode: UInt32 {
   case signalWait = 1
   case timerSet = 2
@@ -201,9 +200,9 @@ public enum PortSubmissionPayload {
   case channelCall(parameterBlock: UInt64)
 }
 
-/// One validated IPC operation in a port submission ring. I/O backends use
-/// PortSubmissionFrame for their own opcode spaces; this type is the IPC,
-/// timer and signal operation set that TarwinIPC itself interprets.
+/// One validated IPC operation in a port submission ring: the IPC, timer and
+/// signal operation set that TarwinIPC itself interprets. Other asynchronous
+/// calls are `PortCallSubmission`.
 public struct PortSubmission {
   public let key: UInt64
   public let object: UInt64
@@ -262,6 +261,53 @@ public struct PortSubmission {
   public init?(record: borrowing RingRecord) {
     guard let frame = PortSubmissionFrame(record: record) else { return nil }
     self.init(frame: frame)
+  }
+}
+
+/// An asynchronous system call submitted through a port ring: namespace one
+/// of the submission opcode, with the train's call number in the operation
+/// bits. It carries the call's operands in order without the trailing
+/// `(port, key)` pair, which the ring and the key lane already are: the
+/// first operand in the object lane and the next four in the argument lanes.
+/// A call with more operands than five puts its first four in the object and
+/// first three argument lanes, and in the last lane the address of an
+/// Appendix A.3 argument block holding the rest. The deadline lane is the
+/// operation's timeout where its call has one and zero otherwise.
+///
+/// This type only frames the record. Which calls a ring carries, what their
+/// operands mean and every right, range and pin check belong to the backend
+/// that owns the call.
+public struct PortCallSubmission: Equatable {
+  public static let namespace: UInt32 = 1
+
+  public let key: UInt64
+  public let call: UInt64
+  public let deadline: UInt64
+  public let operand0: UInt64
+  public let operand1: UInt64
+  public let operand2: UInt64
+  public let operand3: UInt64
+  public let operand4: UInt64
+
+  /// The opcode word for `call`, or nil when the number does not fit the
+  /// operation bits.
+  public static func opcode(call: UInt64) -> UInt32? {
+    guard call != 0, call <= 0x00ff_ffff else { return nil }
+    return namespace << 24 | UInt32(call)
+  }
+
+  public init?(frame: PortSubmissionFrame) {
+    guard PortSubmissionOpcode.namespace(frame.opcode) == Self.namespace,
+      PortSubmissionOpcode.operation(frame.opcode) != 0
+    else { return nil }
+    key = frame.key
+    call = UInt64(PortSubmissionOpcode.operation(frame.opcode))
+    deadline = frame.deadline
+    operand0 = frame.object
+    operand1 = frame.argument0
+    operand2 = frame.argument1
+    operand3 = frame.argument2
+    operand4 = frame.argument3
   }
 }
 

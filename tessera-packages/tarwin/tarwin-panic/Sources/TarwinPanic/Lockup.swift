@@ -24,15 +24,18 @@ public struct LockupThresholds: Sendable, Equatable {
   public let hardNanoseconds: UInt64
 
   /// The intervals of section 30.2: 10 s and 20 s.
+  @_semantics("tarwin.context.any")
   public static var specified: LockupThresholds {
     LockupThresholds(unchecked: 10_000_000_000, hard: 20_000_000_000)
   }
 
+  @_semantics("tarwin.context.any")
   public init?(softNanoseconds: UInt64, hardNanoseconds: UInt64) {
     guard softNanoseconds > 0, hardNanoseconds > 0 else { return nil }
     self.softNanoseconds = softNanoseconds
     self.hardNanoseconds = hardNanoseconds
   }
+  @_semantics("tarwin.context.any")
   private init(unchecked soft: UInt64, hard: UInt64) {
     softNanoseconds = soft
     hardNanoseconds = hard
@@ -53,6 +56,7 @@ public struct LockupSlot: ~Copyable, Sendable {
   private let pad1 = KernelAtomicUInt64(0)
   private let pad2 = KernelAtomicUInt64(0)
   private let pad3 = KernelAtomicUInt64(0)
+  @_semantics("tarwin.context.any")
   public init() {}
 }
 
@@ -65,6 +69,7 @@ public struct LockupReport: Sendable, Equatable {
   public let stalledNanoseconds: UInt64
 
   /// The panic this lockup raises.
+  @_semantics("tarwin.context.any")
   public var cause: PanicCause {
     .lockup(kind, cpu: cpu, detectedBy: observer, stalledNanoseconds: stalledNanoseconds)
   }
@@ -82,7 +87,7 @@ public enum LockupVerdict: Sendable, Equatable {
   case report(LockupReport)
 }
 
-public struct LockupDetector: ~Copyable, @unchecked Sendable {
+@safe public struct LockupDetector: ~Copyable, @unchecked Sendable {
   private let slots: UnsafeMutablePointer<LockupSlot>
   private let monitored: UnsafeMutablePointer<KernelAtomicUInt64>
   public let cpuCount: UInt32
@@ -93,16 +98,23 @@ public struct LockupDetector: ~Copyable, @unchecked Sendable {
   private let floor = KernelAtomicUInt64(0)
   private let paused = KernelAtomicUInt32(0)
 
+  @_semantics("tarwin.context.any")
   private static var offline: UInt32 { 0 }
+  @_semantics("tarwin.context.any")
   private static var running: UInt32 { 1 }
+  @_semantics("tarwin.context.any")
   private static var idle: UInt32 { 2 }
 
   /// 64-bit words of monitored-CPU bitmap an instance for `cpuCount` needs.
+  @_semantics("tarwin.context.any")
   public static func bitmapWords(cpuCount: UInt32) -> Int { Int((cpuCount + 63) / 64) }
 
   /// `slots` must hold `cpuCount` slots and `bitmap`
   /// `bitmapWords(cpuCount:)` words; both are initialized here, must be used
   /// by nothing else, and must stay pinned for the life of the kernel.
+  // Invariant: the caller hands over exclusive, sufficiently large storage,
+  // checked above; no CPU can use a detector that has not been returned.
+  @_semantics("tarwin.context.any")
   @unsafe public init?(
     slots: UnsafeMutableBufferPointer<LockupSlot>,
     bitmap: UnsafeMutableBufferPointer<KernelAtomicUInt64>, cpuCount: UInt32,
@@ -112,8 +124,6 @@ public struct LockupDetector: ~Copyable, @unchecked Sendable {
       bitmap.count >= LockupDetector.bitmapWords(cpuCount: cpuCount),
       let slotBase = slots.baseAddress, let bitmapBase = bitmap.baseAddress
     else { return nil }
-    // unsafe: the caller hands over exclusive, sufficiently large storage,
-    // checked above; no CPU can use a detector that has not been returned.
     var index = 0
     while index < Int(cpuCount) {
       unsafe (slotBase + index).initialize(to: LockupSlot())
@@ -124,18 +134,22 @@ public struct LockupDetector: ~Copyable, @unchecked Sendable {
       unsafe (bitmapBase + index).initialize(to: KernelAtomicUInt64(0))
       index += 1
     }
-    self.slots = slotBase
-    self.monitored = bitmapBase
+    unsafe self.slots = slotBase
+    unsafe self.monitored = bitmapBase
     self.cpuCount = cpuCount
     self.thresholds = thresholds
     self.image = image
   }
 
-  // unsafe invariant for the accessors: callers check `cpu < cpuCount`, so
-  // the slot and its bitmap word lie inside the storage adopted by `init`.
+  // Invariant: the caller checked `cpu < cpuCount`, so the slot and its bitmap
+  // word lie inside the storage adopted by `init`.
+  @_semantics("tarwin.context.any")
   private func slot(_ cpu: UInt32) -> UnsafeMutablePointer<LockupSlot> {
     unsafe slots + Int(cpu)
   }
+  // Invariant: the caller checked `cpu < cpuCount`, so the slot and its bitmap
+  // word lie inside the storage adopted by `init`.
+  @_semantics("tarwin.context.any")
   private func setMonitored(_ cpu: UInt32, _ on: Bool) {
     let bit = UInt64(1) << UInt64(cpu % 64)
     if on {
@@ -148,12 +162,18 @@ public struct LockupDetector: ~Copyable, @unchecked Sendable {
   // MARK: Heartbeats
 
   /// The scheduler completed a scheduling decision on `cpu` at `now`.
+  // Invariant: the caller checked `cpu < cpuCount`, so the slot and its bitmap
+  // word lie inside the storage adopted by `init`.
+  @_semantics("tarwin.context.any")
   public borrowing func noteScheduled(cpu: UInt32, now: UInt64) {
     guard cpu < cpuCount else { return }
     unsafe slot(cpu).pointee.scheduled.storeRelaxed(now)
   }
 
   /// `cpu` entered its timer interrupt at `now`.
+  // Invariant: the caller checked `cpu < cpuCount`, so the slot and its bitmap
+  // word lie inside the storage adopted by `init`.
+  @_semantics("tarwin.context.any")
   public borrowing func noteInterrupt(cpu: UInt32, now: UInt64) {
     guard cpu < cpuCount else { return }
     unsafe slot(cpu).pointee.interrupt.storeRelaxed(now)
@@ -161,6 +181,9 @@ public struct LockupDetector: ~Copyable, @unchecked Sendable {
 
   // MARK: Monitoring state
 
+  // Invariant: the caller checked `cpu < cpuCount`, so the slot and its bitmap
+  // word lie inside the storage adopted by `init`.
+  @_semantics("tarwin.context.any")
   private borrowing func start(_ cpu: UInt32, _ now: UInt64) {
     unsafe slot(cpu).pointee.scheduled.storeRelaxed(now)
     unsafe slot(cpu).pointee.interrupt.storeRelaxed(now)
@@ -168,18 +191,23 @@ public struct LockupDetector: ~Copyable, @unchecked Sendable {
     setMonitored(cpu, true)
   }
 
+  // Invariant: the caller checked `cpu < cpuCount`, so the slot and its bitmap
+  // word lie inside the storage adopted by `init`.
+  @_semantics("tarwin.context.any")
   private borrowing func stop(_ cpu: UInt32, _ mode: UInt32) {
     setMonitored(cpu, false)
     unsafe slot(cpu).pointee.mode.storeRelease(mode)
   }
 
   /// `cpu` came online and starts being monitored.
+  @_semantics("tarwin.context.any")
   public borrowing func cpuOnline(_ cpu: UInt32, now: UInt64) {
     guard cpu < cpuCount else { return }
     start(cpu, now)
   }
 
   /// `cpu` is going offline or being parked.
+  @_semantics("tarwin.context.any")
   public borrowing func cpuOffline(_ cpu: UInt32) {
     guard cpu < cpuCount else { return }
     stop(cpu, LockupDetector.offline)
@@ -187,6 +215,9 @@ public struct LockupDetector: ~Copyable, @unchecked Sendable {
 
   /// `cpu` is entering idle with its tick stopped: it neither schedules nor
   /// takes timer interrupts until work arrives, and that is not a lockup.
+  // Invariant: the caller checked `cpu < cpuCount`, so the slot and its bitmap
+  // word lie inside the storage adopted by `init`.
+  @_semantics("tarwin.context.any")
   public borrowing func enterIdle(cpu: UInt32) {
     guard cpu < cpuCount,
       unsafe slot(cpu).pointee.mode.loadAcquire() == LockupDetector.running
@@ -195,6 +226,9 @@ public struct LockupDetector: ~Copyable, @unchecked Sendable {
   }
 
   /// `cpu` left idle.
+  // Invariant: the caller checked `cpu < cpuCount`, so the slot and its bitmap
+  // word lie inside the storage adopted by `init`.
+  @_semantics("tarwin.context.any")
   public borrowing func exitIdle(cpu: UInt32, now: UInt64) {
     guard cpu < cpuCount,
       unsafe slot(cpu).pointee.mode.loadAcquire() == LockupDetector.idle
@@ -204,9 +238,11 @@ public struct LockupDetector: ~Copyable, @unchecked Sendable {
 
   /// Stop detecting: the system is suspending, or the kernel debugger has
   /// stopped every CPU.
+  @_semantics("tarwin.context.any")
   public borrowing func pause() { paused.storeRelease(1) }
 
   /// Detect again. Time that passed while paused counts against no CPU.
+  @_semantics("tarwin.context.any")
   public borrowing func resume(now: UInt64) {
     floor.storeRelease(now)
     paused.storeRelease(0)
@@ -214,6 +250,9 @@ public struct LockupDetector: ~Copyable, @unchecked Sendable {
 
   // MARK: Checks
 
+  // Invariant: the caller checked `cpu < cpuCount`, so the slot and its bitmap
+  // word lie inside the storage adopted by `init`.
+  @_semantics("tarwin.context.any")
   private borrowing func judge(
     _ kind: LockupKind, cpu: UInt32, observer: UInt32, now: UInt64
   ) -> LockupVerdict {
@@ -237,6 +276,7 @@ public struct LockupDetector: ~Copyable, @unchecked Sendable {
   }
 
   /// Soft-lockup check, from `cpu`'s own timer interrupt.
+  @_semantics("tarwin.context.any")
   public borrowing func checkSoft(cpu: UInt32, now: UInt64) -> LockupVerdict {
     guard cpu < cpuCount else { return .healthy }
     return judge(.soft, cpu: cpu, observer: cpu, now: now)
@@ -244,6 +284,7 @@ public struct LockupDetector: ~Copyable, @unchecked Sendable {
 
   /// Hard-lockup check of `cpu` from NMI or pseudo-NMI context on `cpu`
   /// itself (the performance-counter or pseudo-NMI watchdog source).
+  @_semantics("tarwin.context.any")
   public borrowing func checkHard(cpu: UInt32, now: UInt64) -> LockupVerdict {
     guard cpu < cpuCount else { return .healthy }
     return judge(.hard, cpu: cpu, observer: cpu, now: now)
@@ -252,6 +293,7 @@ public struct LockupDetector: ~Copyable, @unchecked Sendable {
   /// The CPU whose interrupt heartbeat `observer` is responsible for: the
   /// next monitored CPU after it, wrapping, or nil when it is the only one.
   /// Every monitored CPU therefore has exactly one monitored observer.
+  @_semantics("tarwin.context.any")
   public borrowing func neighbour(of observer: UInt32) -> UInt32? {
     guard observer < cpuCount else { return nil }
     let words = UInt32(LockupDetector.bitmapWords(cpuCount: cpuCount))
@@ -262,7 +304,7 @@ public struct LockupDetector: ~Copyable, @unchecked Sendable {
     var mask = ~UInt64(0) << UInt64(first % 64)
     var visited: UInt32 = 0
     while visited <= words {
-      // unsafe: word < words, inside the bitmap adopted by `init`.
+      // Invariant: word < words, inside the bitmap adopted by `init`.
       let bits = unsafe (monitored + Int(word)).pointee.loadAcquire() & mask
       if bits != 0 {
         let cpu = word * 64 + UInt32(bits.trailingZeroBitCount)
@@ -278,6 +320,7 @@ public struct LockupDetector: ~Copyable, @unchecked Sendable {
   /// Hard-lockup check of `observer`'s neighbour, from `observer`'s timer
   /// interrupt. A stalled neighbour cannot run its own check; the panic's
   /// NMI stop is what captures its registers.
+  @_semantics("tarwin.context.any")
   public borrowing func checkNeighbour(observer: UInt32, now: UInt64) -> LockupVerdict {
     guard let cpu = neighbour(of: observer) else { return .healthy }
     return judge(.hard, cpu: cpu, observer: observer, now: now)
@@ -286,6 +329,7 @@ public struct LockupDetector: ~Copyable, @unchecked Sendable {
   /// The whole of `cpu`'s timer-interrupt duty: stamp its interrupt
   /// heartbeat, check that it has scheduled, then check its neighbour's
   /// interrupts. The first unhealthy verdict is returned.
+  @_semantics("tarwin.context.any")
   public borrowing func timerInterrupt(cpu: UInt32, now: UInt64) -> LockupVerdict {
     noteInterrupt(cpu: cpu, now: now)
     let own = checkSoft(cpu: cpu, now: now)

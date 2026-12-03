@@ -1,6 +1,8 @@
+import Dispatch
 import TarwinIPC
 import TarwinIPCObservers
 import TarwinObject
+import TarwinSyscall
 import XCTest
 
 private struct RingBackendProbe: PortRingBackend, PortNotifications, ~Copyable {
@@ -58,6 +60,32 @@ private struct RingBackendProbe: PortRingBackend, PortNotifications, ~Copyable {
   ) -> RingOperationOutcome {
     call = (object, parameterBlock, deadline, key)
     return callOutcome
+  }
+
+  /// Stands in for a file or network backend: it carries exactly one call,
+  /// reserves its completion in the ring's own port while that port is held,
+  /// and finishes it later.
+  var carriedCall: UInt64 = TarwinCall.fileRead
+  var refusal: UInt32 = 0
+  var submitted: PortCallSubmission?
+  var submitter: (process: UInt64, port: UInt64)?
+  var reserved: [PortOperation] = []
+
+  mutating func submitCall(
+    process: UInt64, call: PortCallSubmission, table: inout HandleTable,
+    at now: UInt64, port: UInt64, queue: inout CompletionPort
+  ) -> RingCallOutcome {
+    submitted = call
+    submitter = (process, port)
+    guard call.call == carriedCall else { return .unsupported(call.call) }
+    guard refusal == 0 else { return RingCallOutcome(kind: 3, outcome: .failure(refusal)) }
+    guard
+      let operation = queue.reserve(
+        object: call.operand0, key: call.key, kind: 3,
+        owner: OperationHandle(process: process, name: call.operand0))
+    else { return RingCallOutcome(kind: 3, outcome: .capacity) }
+    reserved.append(operation)
+    return RingCallOutcome(kind: 3, outcome: .submitted)
   }
 
   mutating func portEvent(_ event: PortQueueEvent) { events.append(event) }
@@ -223,6 +251,201 @@ final class RingExecutionTests: XCTestCase {
   }
 }
 
+private func callRecord(
+  _ call: UInt64, key: UInt64 = 77, deadline: UInt64 = 0,
+  _ o0: UInt64 = 9, _ o1: UInt64 = 0, _ o2: UInt64 = 0, _ o3: UInt64 = 0, _ o4: UInt64 = 0
+) -> RingRecord {
+  submissionRecord(
+    PortCallSubmission.opcode(call: call)!, object: o0, deadline: deadline, key: key,
+    o1, o2, o3, o4)
+}
+
+extension RingExecutionTests {
+  func testAsynchronousCallReachesItsBackendAndCompletesOnceInTheRingPort() {
+    let record = callRecord(TarwinCall.fileRead, key: 301, deadline: 5000, 61, 4096, 8192, 512, 3)
+    ringCapture(record) { work, queue, table in
+      XCTAssertTrue(
+        work.capture(process: 7, port: 99, record: record, table: &table, at: 100, queue: &queue))
+      guard let call = work.backend.submitted else { return XCTFail("call never reached a backend") }
+      XCTAssertEqual(call.call, TarwinCall.fileRead)
+      XCTAssertEqual(
+        [call.key, call.deadline, call.operand0, call.operand1, call.operand2, call.operand3, call.operand4],
+        [301, 5000, 61, 4096, 8192, 512, 3])
+      XCTAssertEqual(work.backend.submitter?.process, 7)
+      XCTAssertEqual(work.backend.submitter?.port, 99)
+      // The backend owns the completion now: nothing is visible and nobody
+      // is woken until it finishes.
+      XCTAssertNil(queue.take())
+      XCTAssertEqual(work.backend.wakes, [])
+
+      let operation = work.backend.reserved[0]
+      let woken = queue.finish(operation, at: 140) {
+        var packet = PortPacket()
+        packet.result0 = 512
+        return packet
+      }
+      XCTAssertEqual(woken, 1)
+      guard let packet = queue.take() else { return XCTFail("call completion missing") }
+      XCTAssertEqual([packet.key, UInt64(packet.kind), UInt64(packet.error), packet.result0], [301, 3, 0, 512])
+      XCTAssertNil(queue.take())
+      XCTAssertEqual(queue.finish(operation, at: 150) { PortPacket() }, 0)
+      XCTAssertNil(queue.take())
+    }
+  }
+
+  func testAsynchronousCallIsCancelledByItsKeyLikeAnyOtherOperation() {
+    let record = callRecord(TarwinCall.fileRead, key: 302, 61)
+    ringCapture(record) { work, queue, table in
+      XCTAssertTrue(
+        work.capture(process: 7, port: 99, record: record, table: &table, at: 100, queue: &queue))
+      var scheduled: [PortOperation] = []
+      XCTAssertEqual(queue.cancel(key: 302) { scheduled.append($0) }, 1)
+      XCTAssertEqual(scheduled, work.backend.reserved)
+    }
+  }
+
+  func testAsynchronousCallRefusedByItsBackendCompletesWithThatCallsKind() {
+    let record = callRecord(TarwinCall.fileRead, key: 303, 61)
+    ringCapture(record) { work, queue, table in
+      work.backend.refusal = 4
+      XCTAssertTrue(
+        work.capture(process: 7, port: 99, record: record, table: &table, at: 100, queue: &queue))
+      guard let packet = queue.take() else { return XCTFail("refusal completion missing") }
+      XCTAssertEqual([packet.key, UInt64(packet.kind), UInt64(packet.error), packet.timestamp], [303, 3, 4, 100])
+      XCTAssertEqual(work.backend.wakes, [99])
+      XCTAssertNil(queue.take())
+    }
+  }
+
+  func testAsynchronousCallWaitsInTheRingWhileThePortHasNoRoom() {
+    let record = callRecord(TarwinCall.fileRead, key: 304, 61)
+    ringCapture(record) { work, queue, table in
+      var accepted = 0
+      while work.capture(process: 7, port: 99, record: record, table: &table, at: 100, queue: &queue) {
+        accepted += 1
+        if accepted > 64 { return XCTFail("the port never filled") }
+      }
+      XCTAssertGreaterThan(accepted, 0)
+      XCTAssertEqual(work.backend.reserved.count, accepted)
+      // Nothing was completed or dropped for the record that did not fit, and
+      // the same record is taken once a completion leaves.
+      XCTAssertNil(queue.take())
+      XCTAssertEqual(queue.finish(work.backend.reserved[0], at: 110) { PortPacket() }, 1)
+      XCTAssertNotNil(queue.take())
+      XCTAssertTrue(
+        work.capture(process: 7, port: 99, record: record, table: &table, at: 120, queue: &queue))
+      XCTAssertEqual(work.backend.reserved.count, accepted + 1)
+    }
+  }
+
+  func testCallsNoBackendCarriesCompleteUnsupported() {
+    // A call its backend does not carry on rings.
+    let foreign = callRecord(TarwinCall.fileSync, key: 305, 61)
+    ringCapture(foreign) { work, queue, table in
+      XCTAssertTrue(
+        work.capture(process: 7, port: 99, record: foreign, table: &table, at: 100, queue: &queue))
+      XCTAssertEqual(work.backend.submitted?.call, TarwinCall.fileSync)
+      guard let packet = queue.take() else { return XCTFail("completion missing") }
+      XCTAssertEqual([packet.key, UInt64(packet.error), packet.detail], [305, 10, TarwinCall.fileSync])
+      XCTAssertTrue(work.backend.reserved.isEmpty)
+    }
+    // Calls that have a core opcode have only that encoding, and numbers the
+    // train does not assign reach no backend at all.
+    var unassigned: UInt64 = 0x00ff_ffff
+    while TarwinCall.isAssigned(unassigned) { unassigned -= 1 }
+    for number in [
+      TarwinCall.objectWaitAsync, TarwinCall.timerSet, TarwinCall.timerSetPeriodic,
+      TarwinCall.channelCall, TarwinCall.channelWrite, TarwinCall.channelRead, unassigned,
+    ] {
+      let record = callRecord(number, key: 306, 61)
+      ringCapture(record) { work, queue, table in
+        work.backend.carriedCall = number
+        XCTAssertTrue(
+          work.capture(process: 7, port: 99, record: record, table: &table, at: 100, queue: &queue))
+        XCTAssertNil(work.backend.submitted, "call \(number) reached a backend")
+        guard let packet = queue.take() else { return XCTFail("completion missing") }
+        XCTAssertEqual([packet.key, UInt64(packet.error)], [306, 10])
+        XCTAssertEqual(packet.detail, UInt64(PortCallSubmission.opcode(call: number)!))
+      }
+    }
+    // Namespace one with no call number is not a call.
+    let empty = submissionRecord(PortCallSubmission.namespace << 24, object: 61, key: 307)
+    ringCapture(empty) { work, queue, table in
+      XCTAssertTrue(
+        work.capture(process: 7, port: 99, record: empty, table: &table, at: 100, queue: &queue))
+      XCTAssertNil(work.backend.submitted)
+      XCTAssertEqual(queue.take()?.error, 10)
+    }
+  }
+
+  func testCallOpcodeRoundTripsAndRefusesNumbersThatDoNotFit() {
+    XCTAssertNil(PortCallSubmission.opcode(call: 0))
+    XCTAssertNil(PortCallSubmission.opcode(call: 1 << 24))
+    let frame = PortSubmissionFrame(
+      key: 1, opcode: PortCallSubmission.opcode(call: TarwinCall.endpointSend)!, object: 2,
+      deadline: 3, argument0: 4, argument1: 5, argument2: 6, argument3: 7)
+    XCTAssertEqual(PortCallSubmission(frame: frame)?.call, TarwinCall.endpointSend)
+    // A core operation is not a call, and a call is not a core operation.
+    XCTAssertNil(PortCallSubmission(frame: PortSubmissionFrame(key: 1, opcode: 4, object: 2, deadline: 0)))
+    XCTAssertNil(PortSubmission(frame: frame))
+  }
+
+  /// One operation is a call record captured into a backend that reserves
+  /// its completion, then finished and taken, with other calls outstanding
+  /// in the same port. Neither the dispatch nor the reservation may cost
+  /// more as submissions accrue or as more calls are in flight.
+  func testAsynchronousCallCaptureCostDoesNotGrowAtScale() {
+    let slab = UnsafeMutableBufferPointer<PortSlot>.allocate(capacity: 4096)
+    slab.initialize(repeating: PortSlot())
+    let cells = UnsafeMutableBufferPointer<HandleCell>.allocate(capacity: 1)
+    var table = HandleTable(storage: cells, salt: 1)!
+    defer {
+      table.drain { _ in }
+      cells.deinitialize()
+      cells.deallocate()
+      slab.deinitialize()
+      slab.deallocate()
+    }
+    var queue = CompletionPort(storage: slab)!
+    var work = CorePortRingWork(backend: RingBackendProbe())
+    func nanoseconds() -> UInt64 { DispatchTime.now().uptimeNanoseconds }
+    func run(outstanding: Int) -> UInt64 {
+      for i in 0..<outstanding {
+        let record = callRecord(TarwinCall.fileRead, key: UInt64(1_000_000 + i), UInt64(i + 1))
+        XCTAssertTrue(
+          work.capture(process: 7, port: 99, record: record, table: &table, at: 1, queue: &queue))
+      }
+      work.backend.reserved.removeAll(keepingCapacity: true)
+      let batch = 2000
+      var batches: [UInt64] = []
+      for round in 0..<10 {
+        let start = nanoseconds()
+        for i in 0..<batch {
+          // An object of its own: completions keep their order per object,
+          // so a call behind an outstanding one on the same object waits.
+          let record = callRecord(TarwinCall.fileRead, key: UInt64(round * batch + i), 9_000_000)
+          guard
+            work.capture(process: 7, port: 99, record: record, table: &table, at: 2, queue: &queue),
+            let operation = work.backend.reserved.popLast(),
+            queue.finish(operation, at: 3, result: { PortPacket() }) == 1, queue.take() != nil
+          else {
+            XCTFail("call \(i) of round \(round) did not complete")
+            return 0
+          }
+        }
+        batches.append(nanoseconds() - start)
+      }
+      guard let (first, last) = steadyEnds(batches) else { return 0 }
+      XCTAssertLessThanOrEqual(last, first * 3, "cost grew over \(batches)")
+      return last / UInt64(batch)
+    }
+    let few = run(outstanding: 0)
+    let many = run(outstanding: 3000)
+    print("ring call capture+finish: \(few) ns alone, \(many) ns with 3000 calls in flight")
+    XCTAssertLessThanOrEqual(many, max(few, 1) * 3 + 200)
+  }
+}
+
 private final class RingAdapterPorts: SignalPorts {
   let id: UInt64
   var queue: CompletionPort?
@@ -264,11 +487,12 @@ extension RingExecutionTests {
       let registry = SignalRegistry(entries: observerSlots, index: entries, observers: observerStorage)!
       let timers = TimerTable(storage: timerSlots)
       let channels = RingBackendProbe()
+      let calls = RingBackendProbe()
       let ports = RingAdapterPorts(id: 99)
       let notifications = RingBackendProbe()
       let backend = SignalTimerRingBackend(
         registry: consume registry, timers: consume timers, channels: consume channels,
-        ports: ports, notifications: consume notifications, wakeEntitled: false)
+        calls: consume calls, ports: ports, notifications: consume notifications, wakeEntitled: false)
       var work = CorePortRingWork(backend: consume backend)
       let record = submissionRecord(1, object: source, key: 120, 1, 0)
       XCTAssertTrue(work.capture(

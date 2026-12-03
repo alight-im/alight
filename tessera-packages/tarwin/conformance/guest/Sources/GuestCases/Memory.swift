@@ -1089,12 +1089,47 @@ private func sharedVirtualAddressing(_ checks: inout Observations) {
 
 func memoryCases() -> [GuestCase] {
   [
-    GuestCase("memory.cow") { context in measured(&context, copyOnWrite) },
-    GuestCase("memory.file") { context in measured(&context, fileMappings) },
-    GuestCase("memory.compression-swap") { context in measured(&context, compressionAndSwap) },
-    GuestCase("memory.purge-jetsam") { context in measured(&context, purgeAndJetsam) },
-    GuestCase("memory.large-pages") { context in measured(&context, largePages) },
-    GuestCase("memory.tags") { context in measured(&context, tags) },
-    GuestCase("memory.sva") { context in measured(&context, sharedVirtualAddressing) },
+    GuestCase("memory.cow") { context in
+      measured(&context) { checks in
+        copyOnWrite(&checks)
+        faultEntryCopyOnWrite(&checks)
+      }
+    },
+    GuestCase("memory.file") { context in
+      measured(&context) { checks in
+        fileMappings(&checks)
+        faultEntryFileMappings(&checks)
+      }
+    },
+    GuestCase("memory.compression-swap") { context in
+      measured(&context) { checks in
+        compressionAndSwap(&checks)
+        faultEntryCompressionAndSwap(&checks)
+      }
+    },
+    GuestCase("memory.purge-jetsam") { context in
+      measured(&context) { checks in
+        purgeAndJetsam(&checks)
+        faultEntryPurgeAndJetsam(&checks)
+      }
+    },
+    GuestCase("memory.large-pages") { context in
+      measured(&context) { checks in
+        largePages(&checks)
+        faultEntryLargePages(&checks)
+      }
+    },
+    GuestCase("memory.tags") { context in
+      measured(&context) { checks in
+        tags(&checks)
+        faultEntryTags(&checks)
+      }
+    },
+    GuestCase("memory.sva") { context in
+      measured(&context) { checks in
+        sharedVirtualAddressing(&checks)
+        faultEntrySharedVirtualAddressing(&checks)
+      }
+    },
   ]
 }

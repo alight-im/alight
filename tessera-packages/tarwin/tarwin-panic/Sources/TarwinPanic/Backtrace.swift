@@ -16,11 +16,13 @@ public enum FrameRecordLayout: Sendable, Equatable {
 public struct StackBounds: Sendable, Equatable {
   public let low: UInt64
   public let high: UInt64
+  @_semantics("tarwin.context.any")
   public init?(low: UInt64, high: UInt64) {
     guard low < high, low & 7 == 0, high & 7 == 0 else { return nil }
     self.low = low
     self.high = high
   }
+  @_semantics("tarwin.context.any")
   func holdsRecord(at address: UInt64) -> Bool {
     address >= low && address <= high - 16 && address & 7 == 0
   }
@@ -42,6 +44,7 @@ public struct BacktraceResult: Sendable, Equatable {
 /// strictly above its callee's, which bounds the walk by the stack size.
 /// `read` is called only for addresses inside one of the two stacks.
 /// `strip` removes pointer-authentication bits from a return address.
+@_semantics("tarwin.context.any")
 public func walkFrames(
   pc: UInt64, framePointer: UInt64, stack: StackBounds, interrupted: StackBounds? = nil,
   layout: FrameRecordLayout, limit: Int, strip: (UInt64) -> UInt64 = { $0 },
@@ -50,6 +53,7 @@ public func walkFrames(
   guard limit > 0 else { return BacktraceResult(frames: 0, truncated: true) }
   guard emit(pc) else { return BacktraceResult(frames: 0, truncated: true) }
   var frames = 1
+  @_semantics("tarwin.context.any")
   func recordAddress(_ fp: UInt64) -> UInt64? {
     switch layout {
     case .atFramePointer: return fp

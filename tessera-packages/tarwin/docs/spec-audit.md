@@ -5,7 +5,7 @@ The living gap ledger between the normative specification,
 `tessera-packages/tarwin/`. One entry per specification section. Paths are
 relative to `tessera-packages/tarwin/` unless they start with `tessera/`.
 
-**Audited at main sequence 2480** (first full pass at 2180; sections 1, 4,
+**Audited at main sequence 2481** (first full pass at 2180; sections 1, 4,
 7, 8, 10, 23 to 25 and 29 to 36 re-read against main at 2422 to 2429;
 sections 9, 11 and 12, the system-call provider boundaries of section 10
 and section 18.5 re-read at 2430; the provider and preemption findings
@@ -20,7 +20,7 @@ were re-read clause by clause at 2456, and the change of 2456 was folded
 into sections 19 and 26; section 25 was re-read by entitlement at 2461;
 sections 2 and 3 and Appendix A were re-read at 2462, sections 32, 33 and 35 row by
 row at 2464, section 31 at 2465, the change of 2466 was folded into
-section 30, the package layering of section 36.1 was rechecked at 2471, the change of 2467 was folded into section 19, that of 2475 into sections 30 and 34, that of 2474 into section 18, and the change of
+section 30, the package layering of section 36.1 was rechecked at 2471, the change of 2467 was folded into section 19, that of 2475 into sections 30 and 34, that of 2474 into section 18, section 9 was re-read clause by clause at 2481, and the change of
 2460 was folded into section 18). Line numbers
 are those of the sequence at which an entry was written. Method: every section of the specification
 was read, then each clause was searched for, ignoring letter case, in the
@@ -403,6 +403,49 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
 - §9.6: observers in arming order `SignalObservers.swift:77`.
 - §31 row "Grants and presence": `ObjectHeader.swift:52` strips `Transfer`
   and `Duplicate` from `Presence`.
+- Re-read clause by clause at 2481 (files are in
+  `tarwin-object/Sources/TarwinObject/`).
+  §9.1: the header is `ObjectHeader` (`ObjectHeader.swift:29` to `:39`:
+  koid, owning job, kind, maximum rights, references, handle references,
+  signal bits); koids come from `KoidSource` (`:4`), a counter that is
+  never reused. In-flight operations and their `Cancelled` completion:
+  `OperationCancellation.swift:9`. Outside tests and tools, headers are
+  constructed by the hosted kernel
+  (`tessera/build/tarwin-hosted/Sources/TarwindKernel/Kernel.swift:117`,
+  `MemoryObjects.swift:106`) and for services
+  (`tarwin-ipc/Sources/TarwinIPCChannels/ServiceBindings.swift:128`); the
+  linked kernel image creates no object.
+  §9.2: all codes 19 to 32 are constants in `ObjectKind.swift`. **Gap:**
+  no source outside that file (tests aside) names `TarwinKind.stream`
+  (14), `.wakeLock` (15), `.ring` (29), `.workInterval` (30) or
+  `.performanceSession` (31), and none passes those codes as a literal
+  `kind:`; so no source creates a header of those five types or checks a
+  handle for them (the ring, work-interval and counter mechanisms exist
+  without being objects a handle can name).
+  §9.3 rule 1: `Handle.swift:39` is the stated expression; 0 is refused at
+  `:60`. Rule 3: `Handle.swift:2`, `:3`, and the job ceiling
+  `JobTree.swift:42`, `:80`. Rule 4: lookups under a read epoch and a
+  writer lock for changes, `HandleTable.swift:161` to `:164`. **Gap, rule
+  1 "`salt` (8 bits) is chosen randomly when the process is created":**
+  `HandleTable.init(storage:salt:)` (`HandleTable.swift:186`) takes the
+  salt from its caller, and the one kernel that creates processes passes
+  the process counter
+  (`tessera/build/tarwin-hosted/Sources/TarwindKernel/Kernel.swift:244`,
+  `LaunchExecution.swift:38`, `:231`: `UInt8(truncatingIfNeeded:
+  nextProcess)`), which is predictable.
+  §9.4: the ten kinds `Resource.swift:3`; `ResourceDirectory` (`:37`)
+  registers resource objects until sealed and answers `authorizes`
+  (`:95`). **Gap:** three kinds are checked through it, `network`
+  (`tarwin-net/Sources/TarwinNet/ApplicationPolicy.swift:10`), `probe`
+  (`tarwin-probe/Sources/TarwinProbe/ObjectAuthority.swift:44`) and
+  `debug` (`tarwin-trace/Sources/TarwinTrace/ObjectAuthority.swift:22`);
+  no source constructs a `ResourceDirectory` outside tests, so no
+  resource is "created by the kernel at boot and given to `tessera.init`",
+  and no call checks `Launch`, `DeviceRoot`, `Namespace`, `Power`,
+  `Clock`, `Security` or `Hypervisor` through it.
+  §9.5: see §25 (the entitlement functions are not called outside tests).
+  §9.6: `SignalObserverSet` (`SignalObservers.swift:85`), one-shot and
+  repeating modes (`:4`).
 
 ### §10 System calls — Mechanism
 
@@ -424,7 +467,10 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   providers composed with `CallProviderRouter` inside `UserCopyProvider`
   (`HandleCalls`, `EventCalls`, `ObjectWaitCalls`, `WaitCalls`,
   `NamespaceCalls`), compiled against a concrete context with allocation
-  forbidden. It checks the result registers and preservation of every
+  forbidden. Since EX-134 the context of the first four is the package's
+  own `KernelCallContext` over a `KernelObjectSpace`
+  (`tarwin-syscall/providers/Sources/TarwinCallKernel/`); only the machine
+  under it (`ProbeMachine`) and the namespace boundary are the probe's. It checks the result registers and preservation of every
   other register (§10.2), the argument block of a nine-argument call
   (§10.2 rule 2), InvalidArgument for a faulting buffer or block (§10.3),
   termination for a call outside LibTessera's code (§10.1), signals and
@@ -469,6 +515,19 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   matched to these protocols.) So for the native kernel the calls of these
   providers end at a protocol with nothing behind it; section 1.4 rule 3
   does not count that as an implementation of the call.
+- Narrowed by EX-134: `KernelCallContext`
+  (`tarwin-syscall/providers/Sources/TarwinCallKernel/CallContext.swift`)
+  is a package source that conforms to `HandleCallContext`,
+  `EventNamespace`, `WaitCallContext`, `WaitQueueContext`,
+  `ObjectWaitContext` and `ObjectWaitParkContext`, and `KernelRetirement`
+  to `HandleRetirement`. It is held to the kernel profile on the three
+  ISAs (`tarwin-syscall/tests/check-kernel-profile.sh`), its sleeping,
+  waking, cancelling and timing-out paths run on host threads
+  (`providers/Tests/TarwinCallKernelTests`), and the user-trap probe runs
+  its non-sleeping paths on the three targets. Still a **Gap:** nothing in
+  `tessera/build/tarwin-kernel` conforms to `CallMachine` or composes the
+  context, so the linked kernel dispatches none of these calls; and the
+  other protocols listed above are as they were.
 
 ### §11 Processes, jobs and threads — Mechanism
 
@@ -641,6 +700,16 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   aligned and consecutive (`MemoryObject.swift` "Ordinary frame pool",
   `PageFaultEntry.swift` `largePagePlacement`, MM-188). Covered by
   `faultsIntoAFragmentedPoolStillCompleteALargePage` on all three ISAs.
+- The seven Memory suite keys (`memory.cow`, `.file`, `.compression-swap`,
+  `.purge-jetsam`, `.large-pages`, `.tags`, `.sva`) run on the aarch64, x64
+  and rv64 QEMU machines (`conformance/check-memory-guest.sh`).
+  `conformance/guest/Sources/GuestCases/Memory.swift` drives the
+  memory-object space operation by operation; `MemoryFaultEntry.swift`
+  drives the same keys through an address space, `handlePageFault`, the
+  reclamation step and the device page-request path at each instruction
+  set's page size. They call the package on the machine without address
+  translation, so they are not evidence for the installed translation, the
+  hardware tag fault or an IOMMU.
 - Gap: no architecture trap handler decodes its syndrome into `PageFault`
   and calls that entry, or the stack diagnosis, in a running kernel.
 - Re-read at 2443, clause by clause. Present in `tarwin-mm/Sources/TarwinMM`:
@@ -829,7 +898,11 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   and stop IPIs between two QEMU CPUs through
   `ArmGICRedistributorMMIO.installKernelIPIs` and `armSendKernelIPI`
   (AA-048): stop is delivered while the target masks ordinary interrupts
-  and the stopped CPU is then off. To verify: the scheduler and the
+  and the stopped CPU is then off. On x64
+  `tarwin-arch-x64/tests/IPIProbe/run.sh` does the same between two QEMU
+  CPUs through `x64SendKernelIPI` and `x64BroadcastStop` (AX-050): stop is
+  an NMI and arrives while the target has interrupts off. Gap: rv64 has no
+  two-hart probe. To verify: the scheduler and the
   shootdown path posting to these queues in a linked kernel.
 - §18.5: page retirement `tarwin-mm/Sources/TarwinMM/PageHealth.swift:4`.
   Error classification per architecture
@@ -870,10 +943,18 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   `tarwin-device/Sources/TarwinFirmware/AcpiDevices.swift` (`devices`),
   `AcpiNamespace.swift` (`load`) (DV-085, DV-086); PCI wired-interrupt
   routing from `_PRT` `AcpiRouting.swift` (DV-090); device tree
-  `FirmwareMmio.swift`. **Gap:** no composition yet feeds the ACPI inventory
-  and routing into the registry on a booted machine; interrupt link devices
-  are read, not programmed; `TarwinFirmware` uses allocating containers and
-  is not held to the allocation-disabled compile (DV-092).
+  `FirmwareMmio.swift`. The inventory itself is composed by
+  `enumerateMachine` `tarwin-device/Sources/TarwinFirmware/MachineInventory.swift`
+  from the firmware devices, the ECAM walk of every host bridge, per-function
+  BAR, power and ACS evidence `PciEvidence.swift` (`probePciFunction`,
+  `pciIsolationGroups`) and `_PRT` routing, into the snapshot
+  `HardwareRegistry.stage` takes (DV-093); tests
+  `tests/TarwinDeviceTests/MachineInventory.swift`. **Gap:** no booted kernel
+  image calls it yet (it needs the kernel's ECAM mapping and the security
+  owner's device salt); ACS and BAR behaviour is checked against a simulated
+  configuration space, not hardware; interrupt link devices are read, not
+  programmed; `TarwinFirmware` uses allocating containers and is not held to
+  the allocation-disabled compile (DV-092).
 - §19.1 registry record, read at 2449: `HardwareDevice`
   (`HardwareRegistry.swift:57`) carries identity, class, parent, IOMMU
   group, register apertures, wired interrupt count, power states and wake

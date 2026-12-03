@@ -31,6 +31,7 @@ public struct BootSetEvidence: Sendable, Equatable {
   /// The slot's system image snapshot has the root hash the boot set expects.
   public let systemImageMatches: Bool
 
+  @_semantics("tarwin.context.any")
   public init(
     signatureValid: Bool, securityVersion: UInt64, rollbackFloor: UInt64?, targetMatches: Bool,
     systemImageMatches: Bool
@@ -115,6 +116,7 @@ public enum DiagnosticArtifact: UInt8, Sendable, Equatable {
 
 public struct RecoverySession: ~Copyable {
   /// Tries a repaired or reinstalled slot starts with (§6.5).
+  @_semantics("tarwin.context.any")
   public static var initialTries: UInt8 { 3 }
 
   public let image: KernelImageKind
@@ -123,11 +125,13 @@ public struct RecoverySession: ~Copyable {
   private var mustReinstall = false
 
   /// Nil unless the kernel was booted from the recovery boot set.
+  @_semantics("tarwin.context.any")
   public init?(bootSlot: BootSlot, image: KernelImageKind) {
     guard bootSlot == .recovery else { return nil }
     self.image = image
   }
 
+  @_semantics("tarwin.context.any")
   private func admit(_ slot: BootSlot, _ evidence: BootSetEvidence) -> RecoveryRefusal? {
     guard slot == .a || slot == .b else { return .notASystemSlot }
     guard eraseStep == nil else { return .busy }
@@ -144,9 +148,10 @@ public struct RecoverySession: ~Copyable {
   /// Repair `slot`: its existing boot set and system image, re-verified,
   /// become bootable again with fresh tries. Nothing is rewritten, so the
   /// slot's contents must already be exactly what its boot set expects.
-  public func repair(slot: BootSlot, found evidence: BootSetEvidence)
-    -> Result<SlotReset, RecoveryRefusal>
-  {
+  @_semantics("tarwin.context.any")
+  public func repair(
+    slot: BootSlot, found evidence: BootSetEvidence
+  ) -> Result<SlotReset, RecoveryRefusal> {
     if let refusal = admit(slot, evidence) { return .failure(refusal) }
     guard !mustReinstall else { return .failure(.busy) }
     guard evidence.systemImageMatches else { return .failure(.slotDamaged) }
@@ -157,9 +162,10 @@ public struct RecoverySession: ~Copyable {
   /// Reinstall `slot` from a boot set and system image supplied to
   /// recovery. Call after the image has been written and verified in the
   /// slot; `evidence` describes what is now there.
-  public mutating func reinstall(slot: BootSlot, installed evidence: BootSetEvidence)
-    -> Result<SlotReset, RecoveryRefusal>
-  {
+  @_semantics("tarwin.context.any")
+  public mutating func reinstall(
+    slot: BootSlot, installed evidence: BootSetEvidence
+  ) -> Result<SlotReset, RecoveryRefusal> {
     if let refusal = admit(slot, evidence) { return .failure(refusal) }
     guard evidence.systemImageMatches else { return .failure(.slotDamaged) }
     mustReinstall = false
@@ -170,6 +176,7 @@ public struct RecoverySession: ~Copyable {
   /// Record the secure element's verdict on the credential the user
   /// entered. Returns whether erase is now permitted. A device with no
   /// credential enrolled has none to confirm, and may be erased.
+  @_semantics("tarwin.context.any")
   public mutating func credentialChecked(_ verdict: CredentialVerdict) -> Bool {
     switch verdict {
     case .confirmed, .notEnrolled: credentialConfirmed = true
@@ -180,6 +187,7 @@ public struct RecoverySession: ~Copyable {
 
   /// Begin erasing the device. Consumes the confirmation: a second erase
   /// needs the credential again. Returns the first step to perform.
+  @_semantics("tarwin.context.any")
   public mutating func beginErase() -> Result<EraseStep, RecoveryRefusal> {
     guard eraseStep == nil else { return .failure(.busy) }
     guard credentialConfirmed else { return .failure(.credentialNotConfirmed) }
@@ -189,11 +197,13 @@ public struct RecoverySession: ~Copyable {
   }
 
   /// The erase step now due, or nil when no erase is in progress.
+  @_semantics("tarwin.context.any")
   public var pendingEraseStep: EraseStep? { eraseStep }
 
   /// `step` finished. Steps complete only in order; returns the next step,
   /// or nil when `step` is not the one due. A step that failed is simply
   /// due again: every step is idempotent.
+  @_semantics("tarwin.context.any")
   public mutating func eraseStepCompleted(_ step: EraseStep) -> EraseStep? {
     guard let due = eraseStep, due == step, step != .finished,
       let next = EraseStep(rawValue: step.rawValue + 1)
@@ -210,6 +220,7 @@ public struct RecoverySession: ~Copyable {
 
   /// Whether recovery may export `artifact`. Kernel memory dumps exist only
   /// on debug images, and nothing is exported in the middle of an erase.
+  @_semantics("tarwin.context.any")
   public func mayExport(_ artifact: DiagnosticArtifact) -> Bool {
     guard eraseStep == nil else { return false }
     return artifact != .kernelDump || image == .debug

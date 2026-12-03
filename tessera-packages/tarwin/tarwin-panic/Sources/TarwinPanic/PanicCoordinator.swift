@@ -19,6 +19,7 @@ public enum PanicStage: UInt32, Sendable, Equatable, Comparable {
   case dumping = 3
   case resetting = 4
   case halted = 5
+  @_semantics("tarwin.context.any")
   public static func < (a: PanicStage, b: PanicStage) -> Bool { a.rawValue < b.rawValue }
 }
 
@@ -42,6 +43,7 @@ public struct PanicStopBudget: Sendable, Equatable {
   public let forcedNanoseconds: UInt64
   public let pollLimit: UInt64
 
+  @_semantics("tarwin.context.any")
   public init?(interruptNanoseconds: UInt64, forcedNanoseconds: UInt64, pollLimit: UInt64) {
     guard interruptNanoseconds > 0, forcedNanoseconds > 0, pollLimit > 0 else { return nil }
     self.interruptNanoseconds = interruptNanoseconds
@@ -50,10 +52,12 @@ public struct PanicStopBudget: Sendable, Equatable {
   }
 
   /// The train's budget: one second per phase.
+  @_semantics("tarwin.context.any")
   public static var standard: PanicStopBudget {
     PanicStopBudget(
       unchecked: 1_000_000_000, forced: 1_000_000_000, pollLimit: 1 << 32)
   }
+  @_semantics("tarwin.context.any")
   private init(unchecked interrupt: UInt64, forced: UInt64, pollLimit: UInt64) {
     interruptNanoseconds = interrupt
     forcedNanoseconds = forced
@@ -66,33 +70,45 @@ public struct PanicStopBudget: Sendable, Equatable {
 /// must neither block nor allocate.
 public protocol PanicPlatform: ~Copyable {
   /// Mask every maskable interrupt on the calling CPU.
+  @_semantics("tarwin.context.any")
   mutating func maskInterrupts()
   /// Monotonic time read directly from the counter, without the time page.
+  @_semantics("tarwin.context.any")
   mutating func monotonicNow() -> UInt64
   /// One CPU relax (`yield`, `pause`) between polls.
+  @_semantics("tarwin.context.any")
   mutating func relax()
   /// Whether the CPU was online when the panic began.
+  @_semantics("tarwin.context.any")
   func isOnline(_ cpu: UInt32) -> Bool
   /// Write the calling CPU's registers and backtrace into its claimed slot.
+  @_semantics("tarwin.context.any")
   mutating func capture(cpu: UInt32, into area: borrowing PanicCaptureArea)
   /// Give the hardware watchdog one last service, so that a panic path that
   /// hangs is still reset. The watchdog is never serviced again.
+  @_semantics("tarwin.context.any")
   mutating func extendWatchdog()
   /// Log the cause under category `panic`, so it is in the log tail the
   /// record keeps.
+  @_semantics("tarwin.context.any")
   mutating func publish(_ cause: PanicCause, time: UInt64)
   /// Send the maskable stop interrupt to every online CPU but `cpu`.
+  @_semantics("tarwin.context.any")
   mutating func requestStop(excluding cpu: UInt32)
   /// Send an NMI or pseudo-NMI stop to one CPU.
+  @_semantics("tarwin.context.any")
   mutating func forceStop(_ cpu: UInt32)
   /// Write the panic record of section 28.4 from the stopped machine.
+  @_semantics("tarwin.context.any")
   mutating func writeRecord(_ cause: PanicCause, from area: borrowing PanicCaptureArea)
     -> PanicRecordOutcome
   /// Debug images: write the full kernel memory dump through the polled
   /// storage writer (§28.4). Never called on a release image.
+  @_semantics("tarwin.context.any")
   mutating func writeKernelDump() -> Bool
   /// Reset the machine through firmware, preserving the panic record region.
   /// Returns only if the reset could not be performed.
+  @_semantics("tarwin.context.any")
   mutating func reset()
 }
 
@@ -137,17 +153,21 @@ public struct PanicState: ~Copyable, Sendable {
   private let cause5 = KernelAtomicUInt64(0)
   private let cause6 = KernelAtomicUInt64(0)
 
+  @_semantics("tarwin.context.any")
   public init() {}
 
   /// True once any CPU has panicked. Other subsystems use this to stop
   /// servicing the hardware watchdog and to refuse new work.
+  @_semantics("tarwin.context.any")
   public var isPanicking: Bool { borrowing get { owner.loadAcquire() != 0 } }
 
+  @_semantics("tarwin.context.any")
   public var currentStage: PanicStage {
     borrowing get { PanicStage(rawValue: stage.loadAcquire()) ?? .halted }
   }
 
   /// The CPU that owns the panic, if there is one.
+  @_semantics("tarwin.context.any")
   public var owningCPU: UInt32? {
     borrowing get {
       let value = owner.loadAcquire()
@@ -158,6 +178,7 @@ public struct PanicState: ~Copyable, Sendable {
   /// Move to `target`. False when the panic is already past it, which only
   /// a pass that was itself interrupted by a nested panic can observe: the
   /// nested pass has finished the sequence, and this one has nothing to do.
+  @_semantics("tarwin.context.any")
   private borrowing func enter(_ target: PanicStage) -> Bool {
     var current = stage.loadAcquire()
     while current <= target.rawValue {
@@ -168,6 +189,7 @@ public struct PanicState: ~Copyable, Sendable {
     return false
   }
 
+  @_semantics("tarwin.context.any")
   private borrowing func remember(_ cause: PanicCause, time: UInt64) {
     cause0.storeRelease(PanicCauseEncoding.word(cause, time, 0))
     cause1.storeRelease(PanicCauseEncoding.word(cause, time, 1))
@@ -178,6 +200,7 @@ public struct PanicState: ~Copyable, Sendable {
     cause6.storeRelease(cause.detail)
   }
 
+  @_semantics("tarwin.context.any")
   private borrowing func remembered() -> PanicCause? {
     let head = cause0.loadAcquire()
     guard let reason = PanicReason(rawValue: UInt8(truncatingIfNeeded: head >> 40)),
@@ -188,6 +211,7 @@ public struct PanicState: ~Copyable, Sendable {
       detail: cause6.loadAcquire())
   }
 
+  @_semantics("tarwin.context.any")
   private borrowing func waitForStops<P: PanicPlatform & ~Copyable>(
     _ expected: UInt32, nanoseconds: UInt64, pollLimit: UInt64, _ platform: inout P
   ) {
@@ -206,6 +230,7 @@ public struct PanicState: ~Copyable, Sendable {
   /// the CPU and returns true when a panic is in progress, after which the
   /// caller must halt the CPU for good; returns false for a stop request
   /// with no panic behind it, which is ignored.
+  @_semantics("tarwin.context.any")
   public borrowing func handleStop<P: PanicPlatform & ~Copyable>(
     cpu: UInt32, source: PanicStopSource, area: borrowing PanicCaptureArea, platform: inout P
   ) -> Bool {
@@ -223,6 +248,7 @@ public struct PanicState: ~Copyable, Sendable {
 
   /// Panic. Call from the point of failure on the failing CPU. See
   /// `PanicOutcome` for what a return means; the caller halts the CPU.
+  @_semantics("tarwin.context.any")
   public borrowing func run<P: PanicPlatform & ~Copyable>(
     _ cause: PanicCause, cpu: UInt32, image: KernelImageKind,
     area: borrowing PanicCaptureArea, budget: PanicStopBudget = .standard, platform: inout P

@@ -1,0 +1,58 @@
+import TarwinObject
+import TarwinSync
+import TarwinSyncCalls
+import TarwinSyscall
+
+/// What the call context needs from the rest of the kernel: the
+/// architecture's unprivileged accessors, the address space's view of a wait
+/// word, the scheduler's side of sleeping, and the owners of the objects the
+/// call layer does not implement itself. A value is made for one system call
+/// of one thread and is cheap to copy; it holds no state of its own.
+///
+/// These are the interfaces Tarwin sections 10.3, 12 and 15.2 put between the
+/// system-call layer and the address-space, scheduler and object packages, so
+/// composing a kernel is supplying this one type.
+public protocol CallMachine {
+  associatedtype Copy: UserCopyPrimitive
+  associatedtype Word: PinnedWaitWord
+
+  /// The unprivileged load and store instructions (Tarwin §10.3).
+  var copy: Copy { get }
+  /// The addresses user mappings of the calling process may occupy.
+  var userRange: Range<UInt64> { get }
+  /// The CPU the call runs on, for the read epoch's per-CPU counters.
+  var cpuSlot: Int { get }
+  /// The calling thread's slot in the wait tables.
+  var threadSlot: Int { get }
+
+  /// Pin the page under a wait word of the calling process and name it by
+  /// physical page and offset (Tarwin §15.2), or nil when it is not readable.
+  func withWaitWord<R>(_ address: UInt64, width: UInt32, _ body: (Word) -> R) -> R?
+  /// Run `body` with preemption and same-CPU interrupt re-entry disabled.
+  func critical<R>(_ body: () -> R) -> R
+  @_semantics("tarwin.context.any") func monotonic() -> UInt64
+  /// The live thread a priority-inheritance word names, or zero.
+  @_semantics("tarwin.context.any") func liveOwner32(encodedWord: UInt32) -> UInt64
+  /// A thread's wait state changed: mark it blocked (arming its deadline),
+  /// moved or ready, and apply priority donation. Runs under a wait table's
+  /// bucket lock; it must not sleep, fault or re-enter the table.
+  @_semantics("tarwin.context.any") func schedule(_ event: AddressChange, deadline: UInt64)
+  /// Switch away from the calling thread until its ticket completes.
+  func park(_ ticket: SleepTicket) -> WaitEnd
+
+  /// The last reference to an object the call layer does not implement has
+  /// gone: its owning package cancels its operations and retires its storage
+  /// through the read epoch.
+  @_semantics("tarwin.context.any") func destroy(_ header: UnsafePointer<ObjectHeader>)
+  /// The last closeable handle to such an object has gone. Only the koid is
+  /// given: the storage may already be retired.
+  func lastHandleClosed(koid: UInt64, kind: UInt32)
+  /// A handle name of `process` stopped naming its object: cancel the
+  /// asynchronous operations started through it (Tarwin §9.1).
+  @_semantics("tarwin.context.any") func invalidated(process: UInt64, name: UInt64)
+  /// An object's signal word changed and its synchronous waiters have been
+  /// woken: deliver its asynchronous observers in arming order (Tarwin
+  /// §9.6). May run under an event's lock; it must not drop the last
+  /// reference to an event.
+  @_semantics("tarwin.context.any") func signalsChanged(_ object: UnsafePointer<ObjectHeader>)
+}

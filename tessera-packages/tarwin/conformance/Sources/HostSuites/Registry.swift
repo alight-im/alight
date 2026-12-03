@@ -583,6 +583,14 @@ let hostSuiteEntries: [HostSuiteEntry] = [
     ],
     requirements: [.qemu]),
   HostSuiteEntry(
+    script: "integration.qemu-memory-guest", suite: "memory",
+    path: "conformance/check-memory-guest.sh",
+    relatedCases: [
+      "memory.cow", "memory.file", "memory.compression-swap", "memory.purge-jetsam",
+      "memory.large-pages", "memory.tags", "memory.sva",
+    ],
+    requirements: [.qemu]),
+  HostSuiteEntry(
     script: "integration.qemu-gpu-guest", suite: "gpu",
     path: "conformance/check-gpu-guest.sh",
     relatedCases: [

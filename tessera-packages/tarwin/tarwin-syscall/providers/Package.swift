@@ -10,6 +10,7 @@ let package = Package(
     .library(name: "TarwinObjectCalls", targets: ["TarwinObjectCalls"]),
     .library(name: "TarwinSyncCalls", targets: ["TarwinSyncCalls"]),
     .library(name: "TarwinKernelCalls", targets: ["TarwinKernelCalls"]),
+    .library(name: "TarwinCallKernel", targets: ["TarwinCallKernel"]),
   ],
   dependencies: [
     .package(name: "TarwinSyscall", path: ".."),
@@ -26,6 +27,16 @@ let package = Package(
       .product(name: "TarwinSyscall", package: "TarwinSyscall"),
       .product(name: "KCore", package: "kcore"),
     ], swiftSettings: [.strictMemorySafety()]),
+    .target(name: "TarwinCallKernel", dependencies: [
+      "TarwinKernelCalls", "TarwinSyncCalls", "TarwinObjectCalls",
+      .product(name: "TarwinObject", package: "tarwin-object"),
+      .product(name: "TarwinSync", package: "tarwin-sync"),
+      .product(name: "TarwinABI", package: "TarwinSyscall"),
+      .product(name: "TarwinSyscall", package: "TarwinSyscall"),
+    ], swiftSettings: [.strictMemorySafety()]),
+    .testTarget(name: "TarwinCallKernelTests", dependencies: [
+      "TarwinCallKernel", "TarwinKernelCalls", "TarwinSyncCalls", "TarwinObjectCalls",
+    ]),
     .testTarget(name: "TarwinProviderTests", dependencies: ["TarwinKernelCalls", "TarwinSyncCalls"]),
     .target(
       name: "TarwinObjectCalls",

@@ -66,3 +66,61 @@ public func profileAcpi(
   }
   return total
 }
+
+/// Configuration space through the platform's ECAM accessors.
+public struct ProfilePciAccess: PciEnumerationAccess {
+  public let read: @convention(c) (UInt16, UInt16, UInt32) -> UInt32
+  public let write: @convention(c) (UInt16, UInt16, UInt32, UInt32) -> Void
+  public mutating func read32(segment: UInt16, requester: UInt16, offset: UInt32) -> UInt32 {
+    read(segment, requester, offset)
+  }
+  public mutating func write32(segment: UInt16, requester: UInt16, offset: UInt32, value: UInt32)
+  {
+    write(segment, requester, offset, value)
+  }
+}
+
+/// Composes the machine's inventory from the namespace and every host
+/// bridge in it, then stages it into the registry (section 19.1).
+public func profileMachine(
+  _ host: ProfileAcpiHost, _ table: ProfileAcpiTable, _ access: ProfilePciAccess,
+  _ registry: inout HardwareRegistry,
+  _ identity: @convention(c) (UnsafePointer<UInt8>, Int, UnsafeMutablePointer<UInt64>) -> Bool
+) -> UInt64 {
+  var acpi = AcpiInterpreter(host: host)
+  guard acpi.load(table) == nil else { return 0 }
+  _ = acpi.initialize()
+  let devices = acpi.devices()
+  var hosts: [MachinePciHost] = []
+  var routing: [UInt64: MachinePciRouting] = [:]
+  for device in devices where device.pciRoot != nil {
+    guard let bridge = MachinePciHost(acpi: device, lastBus: 0xff) else { continue }
+    hosts.append(bridge)
+    if case .success(let table?) = acpi.interruptRouting(of: device.node) {
+      routing[device.node.firmwareLocation] = MachinePciRouting(acpi: table)
+    }
+  }
+  var access = access
+  do {
+    let inventory = try enumerateMachine(
+      firmware: devices.map { MachineFirmwareDevice(acpi: $0) }, hosts: hosts, routing: routing,
+      access: &access
+    ) { path in
+      var words: (UInt64, UInt64) = (0, 0)
+      let derived = path.withUnsafeBufferPointer { bytes in
+        withUnsafeMutablePointer(to: &words) { out in
+          out.withMemoryRebound(to: UInt64.self, capacity: 2) {
+            identity(bytes.baseAddress!, bytes.count, $0)
+          }
+        }
+      }
+      return derived ? StableDeviceID(high: words.0, low: words.1) : nil
+    }
+    let staged = inventory.devices.withUnsafeBufferPointer { snapshot in
+      registry.stage(snapshot, replaced: UnsafeBufferPointer(start: nil, count: 0), reason: .orderly)
+    }
+    return staged ? UInt64(inventory.devices.count) : 0
+  } catch {
+    return 0
+  }
+}

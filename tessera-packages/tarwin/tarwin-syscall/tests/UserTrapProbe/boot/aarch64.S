@@ -253,7 +253,7 @@ kernel_fault_line: .asciz "USER-TRAP-PROBE-FAILED kernel fault\n"
 .balign 4096
 table_l1: .space 4096
 table_l2: .space 4096
-kernel_memory: .space 16384
+kernel_memory: .space 32768
 .space 65536
 kernel_stack_top:
 

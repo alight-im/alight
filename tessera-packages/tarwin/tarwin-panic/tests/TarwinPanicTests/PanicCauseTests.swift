@@ -18,6 +18,7 @@ final class PanicCauseTests: XCTestCase {
       .lockup(.soft, cpu: 8, detectedBy: 8, stalledNanoseconds: 11_000_000_000),
       .lockup(.hard, cpu: 4095, detectedBy: 0, stalledNanoseconds: 21_000_000_000),
       .uncorrectableMemoryError(cpu: 10, physicalAddress: 0x1_0000_0000, record: 0xabc),
+      .stackGuard(cpu: 11),
     ]
   }
 
@@ -80,6 +81,7 @@ final class PanicCauseTests: XCTestCase {
     XCTAssertEqual(samples[10].code, .lockupDetected)
     XCTAssertEqual(samples[11].code, .lockupDetected)
     XCTAssertEqual(samples[12].code, .uncorrectableMemoryError)
+    XCTAssertEqual(samples[13].code, .memoryCorruption)
   }
 
   func testLockOrderCycleIsItsOwnCodeOnlyOnDebugImages() {

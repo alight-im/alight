@@ -1,5 +1,6 @@
 import TarwinIPC
 import TarwinObject
+import TarwinSyscall
 
 /// Result of a ring operation whose execution is synchronous at capture time,
 /// or of the submission half of an asynchronous operation. `submitted` means
@@ -47,11 +48,43 @@ public protocol PortRingChannelBackend: ~Copyable {
   ) -> RingOperationOutcome
 }
 
-/// Backend boundary for every namespace-zero operation carried by a port
+/// What a backend did with an asynchronous call a ring carried, and the
+/// completion kind that call's completions have. The kind is used only when
+/// the outcome is finished at once; a submitted call's backend fills it in
+/// the completion it reserved.
+public struct RingCallOutcome: Equatable {
+  public let kind: UInt32
+  public let outcome: RingOperationOutcome
+  public init(kind: UInt32, outcome: RingOperationOutcome) {
+    self.kind = kind
+    self.outcome = outcome
+  }
+  /// The answer for a call this backend does not carry on rings.
+  public static func unsupported(_ call: UInt64) -> RingCallOutcome {
+    RingCallOutcome(kind: 0, outcome: .failure(10, detail: call))
+  }
+}
+
+/// The asynchronous calls a ring carries besides the core object set: file,
+/// network, stream, GPU, fence and service-backed calls, each owned by the
+/// package that implements it as a system call. The backend decodes the
+/// call's operands exactly as its system call does, except that the
+/// completion goes to `queue`, which is the ring's own port and is held
+/// locked: it reserves the completion there (`CompletionPort.reserve`)
+/// instead of resolving a port handle, and does anything that can block
+/// after returning `submitted`.
+public protocol PortRingAsyncCallBackend: ~Copyable {
+  mutating func submitCall(
+    process: UInt64, call: PortCallSubmission, table: inout HandleTable,
+    at now: UInt64, port: UInt64, queue: inout CompletionPort
+  ) -> RingCallOutcome
+}
+
+/// Backend boundary for every operation carried by a port
 /// submission ring. Signal and timer implementations resolve objects in the
 /// submitting process, enforce handle rights and invoke the observer/timer
 /// machinery. Channel semantics are the PortRingChannelBackend contract.
-public protocol PortRingBackend: PortRingChannelBackend, ~Copyable {
+public protocol PortRingBackend: PortRingChannelBackend, PortRingAsyncCallBackend, ~Copyable {
   mutating func waitSignal(
     process: UInt64, object: UInt64, mask: UInt32, mode: SignalWaitMode,
     key: UInt64, table: inout HandleTable, at now: UInt64,
@@ -92,6 +125,12 @@ private func submissionRecordKey(_ record: borrowing RingRecord) -> UInt64 {
   UInt64(record.words[0]) | UInt64(record.words[1]) << 32
 }
 
+private func hasCoreOpcode(_ call: UInt64) -> Bool {
+  call == TarwinCall.objectWaitAsync || call == TarwinCall.timerSet
+    || call == TarwinCall.timerSetPeriodic || call == TarwinCall.channelCall
+    || call == TarwinCall.channelWrite || call == TarwinCall.channelRead
+}
+
 private func coreCompletionKind(_ opcode: UInt32) -> UInt32 {
   switch PortSubmissionOpcode(rawValue: opcode) {
   case .signalWait: return 1
@@ -102,7 +141,7 @@ private func coreCompletionKind(_ opcode: UInt32) -> UInt32 {
   }
 }
 
-/// Total interpreter for namespace-zero port submission records. It owns the
+/// Total interpreter for port submission records. It owns the
 /// ring-specific validation/error-completion policy and delegates object
 /// resolution, memory access and backend execution to PortRingBackend. A
 /// record is consumed exactly when either ownership moved to a backend or its
@@ -166,6 +205,19 @@ public struct CorePortRingWork<Backend: PortRingBackend & PortNotifications & ~C
         error: 1, at: now)
     }
     let key = frame.key
+    if let call = PortCallSubmission(frame: frame) {
+      // A call with a core opcode has that one encoding, and a number the
+      // train does not assign reaches no backend.
+      guard TarwinCall.isAssigned(call.call), !hasCoreOpcode(call.call) else {
+        return postAndWake(
+          port: port, queue: &queue, key: key, kind: 0, error: 10, at: now,
+          detail: UInt64(frame.opcode))
+      }
+      let result = backend.submitCall(
+        process: process, call: call, table: &table, at: now, port: port, queue: &queue)
+      return finishOutcome(
+        result.outcome, port: port, queue: &queue, key: key, kind: result.kind, at: now)
+    }
     guard PortSubmissionOpcode.namespace(frame.opcode) == 0 else {
       return postAndWake(
         port: port, queue: &queue, key: key, kind: 0, error: 10, at: now,
@@ -244,21 +296,24 @@ public struct CorePortRingWork<Backend: PortRingBackend & PortNotifications & ~C
 /// backend behind the port lock.
 public struct SignalTimerRingBackend<
   Channels: PortRingChannelBackend & ~Copyable,
+  Calls: PortRingAsyncCallBackend & ~Copyable,
   Ports: SignalPorts & ~Copyable,
   Notifications: PortNotifications & ~Copyable
 >: PortRingBackend, PortNotifications, ~Copyable {
   public var registry: SignalRegistry
   public var timers: TimerTable
   public var channels: Channels
+  public var calls: Calls
   public var ports: Ports
   public var notifications: Notifications
   public var wakeEntitled: Bool
 
   public init(
     registry: consuming SignalRegistry, timers: consuming TimerTable,
-    channels: consuming Channels, ports: consuming Ports,
+    channels: consuming Channels, calls: consuming Calls, ports: consuming Ports,
     notifications: consuming Notifications, wakeEntitled: Bool
   ) {
+    self.calls = calls
     self.registry = registry
     self.timers = timers
     self.channels = channels
@@ -312,6 +367,14 @@ public struct SignalTimerRingBackend<
     channels.callChannel(
       process: process, object: object, parameterBlock: parameterBlock,
       deadline: deadline, key: key, table: &table, at: now, port: port, queue: &queue)
+  }
+
+  public mutating func submitCall(
+    process: UInt64, call: PortCallSubmission, table: inout HandleTable,
+    at now: UInt64, port: UInt64, queue: inout CompletionPort
+  ) -> RingCallOutcome {
+    calls.submitCall(
+      process: process, call: call, table: &table, at: now, port: port, queue: &queue)
   }
 
   public mutating func portEvent(_ event: PortQueueEvent) { notifications.portEvent(event) }

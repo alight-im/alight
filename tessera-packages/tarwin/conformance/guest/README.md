@@ -212,6 +212,27 @@ is a closure of the case and the instruction meter is the case's counter.
 `probes.signed-native`, `probes.resource`, `probes.maps-and-rings`,
 `probes.helper-isolation` and the per-hook `probes.hook.*` keys have no case.
 
+Each key then runs a second set of checks (`MemoryFaultEntry.swift`) through
+what a running kernel goes through: mappings in an address space,
+`UserAddressSpace.handlePageFault` deciding what each fault publishes, the
+reclamation step choosing what to reclaim, and the device page-request path,
+at the page size of the machine's instruction set (16 KiB on aarch64, 4 KiB
+on x64 and rv64):
+
+| Key | What the fault entry does |
+| --- | --- |
+| `memory.cow` | A read fault on a shared page publishes it read-only without a copy; a write fault publishes a private copy of that one page; destroying everything returns every frame. |
+| `memory.file` | A file fault without a pager is an exception, never a zero page. A read fault publishes the pager's page under one lease and takes no frame; a write fault upgrades to the write lease; the last page holds the file's tail followed by zeros. |
+| `memory.compression-swap` | A fault on a compressed or swapped page restores it; a swap frame changed in the store fails its fault with a backing-failure exception. Reclamation leaves a recently used page alone, compresses a cold one, stops there on a phone and swaps on a laptop. |
+| `memory.purge-jetsam` | Reclamation purges volatile memory before it compresses. While reclamation still has a mechanism nothing is terminated; then the largest process of the lowest band is, and the termination is recorded. |
+| `memory.large-pages` | In a frame pool another object fragmented and keeps allocating from, faults that fill a 2 MiB extent publish it as one large page on the fault that completes it and not before, over physically contiguous frames; a hole punched and refilled publishes it again. |
+| `memory.tags` | A kernel copy or user-copy check that touches a granule with another tag copies nothing; a tag-check fault is its own exception; a tagged page is not compressed without its tags; frames handed to a new object carry no tags. |
+| `memory.sva` | A device's page request takes the bound process's fault path (zero fill, decompression) with its rights; after unbinding the device reaches nothing. |
+
+None of the three QEMU machines enforces memory tags and the image runs
+without translation, so these checks observe the publication the fault entry
+returns and the bytes and tags of the frames behind it.
+
 ## Adding a case
 
 Add a `GuestCase("<catalog key>") { context in ... }` to the list
