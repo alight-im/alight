@@ -24,8 +24,8 @@ public struct EnergyUsage: Equatable {
 
 /// Tokens are kernel-private. The object table retains the account for each
 /// process and resolves the reporting port to a counter; wire IDs grant no access.
-public struct EnergyAccount: Equatable {
-  fileprivate let book: UInt64, generation: UInt64, slot: Int
+public struct EnergyAccount: Equatable, Sendable {
+  let book: UInt64, generation: UInt64, slot: Int
 }
 public struct EnergyCounter: Equatable {
   fileprivate let book: UInt64, generation: UInt64, slot: Int
@@ -92,6 +92,9 @@ public struct EnergyLedger: ~Copyable {
     counters: UnsafeMutableBufferPointer<EnergyCounterSlot>
   private var activeHead: Int = -1, activeTail: Int = -1
   public private(set) var activeAccountCount: Int = 0
+  /// Where the CPUs add run time when the dispatch path does not go
+  /// through this book's serialization.
+  private let runs: EnergyRunBook?
   public init?(
     id: UInt64, accounts: UnsafeMutableBufferPointer<EnergyAccountSlot>,
     cpus: UnsafeMutableBufferPointer<EnergyCPUSlot>,
@@ -117,6 +120,54 @@ public struct EnergyLedger: ~Copyable {
     self.accounts = accounts
     self.cpus = cpus
     self.counters = counters
+    runs = nil
+  }
+
+  /// A ledger whose CPUs account run time in `runs`, each on its own,
+  /// instead of through `switchCPU` under this book's serialization: the
+  /// form for a kernel with more than one CPU. `runs` is a fresh book made
+  /// with the same `id` and at least as many accounts. Everything else is
+  /// as for the other initializer; `switchCPU` of this ledger refuses, and
+  /// a sample holds what each CPU added up to its last boundary.
+  public init?(
+    id: UInt64, accounts: UnsafeMutableBufferPointer<EnergyAccountSlot>, runs: EnergyRunBook,
+    counters: UnsafeMutableBufferPointer<EnergyCounterSlot>
+  ) {
+    guard id != 0, accounts.count > 0, runs.id == id, runs.accountCount >= accounts.count,
+      runs.isFresh
+    else { return nil }
+    for i in 0..<accounts.count
+    where accounts[i].generation != 0 || accounts[i].usage != nil
+      || accounts[i].activeCPUs != 0 || accounts[i].activeCounters != 0
+      || accounts[i].cpuHead != -1
+      || accounts[i].activePrevious != -1 || accounts[i].activeNext != -1
+    {
+      return nil
+    }
+    for i in 0..<counters.count where counters[i].generation != 0 || counters[i].account != nil {
+      return nil
+    }
+    book = id
+    self.accounts = accounts
+    cpus = UnsafeMutableBufferPointer(start: nil, count: 0)
+    self.counters = counters
+    self.runs = runs
+  }
+
+  /// Move what the CPUs added to the account's cell into its usage.
+  private mutating func absorb(_ slot: Int) {
+    guard let runs else { return }
+    let added = runs.drain(slot)
+    var u = accounts[slot].usage!
+    u.runtimeNs = energySum(u.runtimeNs, added.runtimeNs)
+    u.unmodelledNs = energySum(u.unmodelledNs, added.unmodelledNs)
+    u.cpu.addDevice(added.microjoules)
+    // Both terms are far below 2^63: the usage's part is under one
+    // microjoule and a cell's is under one per CPU.
+    let part = u.cpu.fraction &+ added.femtojoules
+    u.cpu.addDevice(part / 1_000_000_000)
+    u.cpu.fraction = part % 1_000_000_000
+    accounts[slot].usage = u
   }
   private func live(_ a: EnergyAccount) -> Bool {
     a.book == book && accounts.indices.contains(a.slot)
@@ -160,6 +211,7 @@ public struct EnergyLedger: ~Copyable {
     accounts[slot].generation += 1
     accounts[slot].usage = EnergyUsage()
     linkAccount(slot)
+    runs?.open(slot, generation: accounts[slot].generation)
     return EnergyAccount(book: book, generation: accounts[slot].generation, slot: slot)
   }
   private mutating func settle(_ i: Int, to now: UInt64) {
@@ -270,6 +322,7 @@ public struct EnergyLedger: ~Copyable {
   }
   public mutating func sample(_ a: EnergyAccount, at now: UInt64) -> EnergyUsage? {
     guard live(a) else { return nil }
+    absorb(a.slot)
     var cpu = accounts[a.slot].cpuHead
     var seen = 0
     while cpu >= 0 {
@@ -327,6 +380,12 @@ public struct EnergyLedger: ~Copyable {
   public mutating func close(_ a: EnergyAccount) -> EnergyUsage? {
     guard live(a), accounts[a.slot].activeCPUs == 0, accounts[a.slot].activeCounters == 0
     else { return nil }
+    if let runs {
+      // Closed to new runs first; a CPU still running for the process
+      // keeps the account open.
+      guard runs.retire(a.slot) else { return nil }
+      absorb(a.slot)
+    }
     let u = accounts[a.slot].usage
     unlinkAccount(a.slot)
     accounts[a.slot].usage = nil

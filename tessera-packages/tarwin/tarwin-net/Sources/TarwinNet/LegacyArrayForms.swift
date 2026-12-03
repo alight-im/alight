@@ -3168,3 +3168,241 @@ struct DatagramEgress {
 
   mutating func clear() { withRing { $0.removeAll() } }
 }
+
+// MARK: - VPN tunnels (array and growing forms of Tunnel.swift)
+
+/// `TunnelRoute` spelled with a byte array (4 or 16 bytes).
+public struct NetworkTunnelRoute: Equatable, Sendable {
+  public let family: IpFamily
+  public let prefix: [UInt8]
+  public let prefixLength: UInt8
+  let route: TunnelRoute
+
+  public init?(family: IpFamily, prefix: [UInt8], prefixLength: UInt8) {
+    guard let address = NetAddress(prefix), address.family == family,
+      let route = TunnelRoute(prefix: address, prefixLength: prefixLength)
+    else { return nil }
+    self.family = family
+    self.prefix = prefix
+    self.prefixLength = prefixLength
+    self.route = route
+  }
+
+  public static func == (a: NetworkTunnelRoute, b: NetworkTunnelRoute) -> Bool {
+    a.family == b.family && a.prefix == b.prefix && a.prefixLength == b.prefixLength
+  }
+}
+
+/// The tunnel selection of a worker while it still allocates: a
+/// `TunnelRouteTable` in words this owns, moved into storage twice the size
+/// when the routes or the tunnels do not fit. Every decision is the
+/// table's.
+public struct NetworkTunnelTable: Sendable {
+  private var words: [UInt64]
+  private let key: (UInt64, UInt64)
+  public let routeLimitPerTunnel: Int
+  private static let memoSlots = 1024
+
+  public init(routeLimitPerTunnel: Int = 64, key: (UInt64, UInt64) = (0, 0)) {
+    let limit = min(max(1, routeLimitPerTunnel), TunnelRouteTable.routeBound)
+    self.routeLimitPerTunnel = limit
+    self.key = key
+    words = Self.formatted(routes: limit, tunnels: 4, limit: limit, key: key)
+  }
+
+  private static func formatted(routes: Int, tunnels: Int, limit: Int, key: (UInt64, UInt64))
+    -> [UInt64]
+  {
+    guard let needed = TunnelRouteTable.storageWords(
+      routes: routes, tunnels: tunnels, routeLimitPerTunnel: limit, memoSlots: memoSlots)
+    else { preconditionFailure("tunnel route capacity out of range") }
+    var fresh = [UInt64](repeating: 0, count: needed)
+    fresh.withUnsafeMutableBufferPointer {
+      _ = TunnelRouteTable(
+        formatting: $0, routes: routes, tunnels: tunnels, routeLimitPerTunnel: limit,
+        memoSlots: memoSlots, key: key)!
+    }
+    return fresh
+  }
+
+  private mutating func withTable<R>(_ body: (TunnelRouteTable) -> R) -> R {
+    words.withUnsafeMutableBufferPointer { body(TunnelRouteTable(attaching: $0)!) }
+  }
+
+  /// Atomically replace one tunnel's selection. False means nothing
+  /// changed: a duplicate, the owner bound or another tunnel's claim.
+  @discardableResult
+  public mutating func replace(tunnel: UInt64, routes: [NetworkTunnelRoute]) -> Bool {
+    let plain = routes.map(\.route)
+    while true {
+      let outcome = plain.withUnsafeBufferPointer { plain in
+        withTable { $0.replace(tunnel: tunnel, routes: plain) }
+      }
+      switch outcome {
+      case .replaced: return true
+      case .refused: return false
+      case .full:
+        let (routes, tunnels) = withTable { ($0.routeCapacity * 2, $0.tunnelCapacity * 2) }
+        guard routes <= TunnelRouteTable.routeBound, tunnels <= TunnelRouteTable.tunnelBound
+        else { return false }
+        var larger = Self.formatted(
+          routes: routes, tunnels: tunnels, limit: routeLimitPerTunnel, key: key)
+        let moved = withTable { table in
+          larger.withUnsafeMutableBufferPointer { table.move(into: TunnelRouteTable(attaching: $0)!) }
+        }
+        precondition(moved, "tunnel routes did not fit their larger storage")
+        words = larger
+      }
+    }
+  }
+
+  public mutating func remove(tunnel: UInt64) { withTable { $0.remove(tunnel: tunnel) } }
+
+  public mutating func routeCount(for tunnel: UInt64) -> Int {
+    withTable { $0.routeCount(for: tunnel) }
+  }
+
+  public mutating func tunnel(family: IpFamily, destination address: [UInt8]) -> UInt64? {
+    guard let destination = NetAddress(address), destination.family == family else { return nil }
+    return withTable { $0.tunnel(for: destination) }
+  }
+
+  public mutating func tunnel(forPacket packet: [UInt8]) -> UInt64? {
+    withTable { table in packet.withPacketBytes { table.tunnel(forPacket: $0) } }
+  }
+}
+
+/// The handoff queue of one tunnel endpoint while its owner still
+/// allocates: it owns the queue's storage and grows the bytes, up to the
+/// byte limit, when a packet needs them. Every decision is `TunnelRing`'s.
+public struct NetworkTunnel {
+  public static let maximumPackets = TunnelRing.packetBound
+  public static let maximumBytes = TunnelRing.byteBound
+
+  public let packetLimit: Int
+  public let byteLimit: Int
+  private var words: [UInt64]
+  private var storage: [UInt8] = []
+
+  public init?(packetLimit: Int, byteLimit: Int) {
+    guard let needed = TunnelRing.storageWords(packets: packetLimit), byteLimit > 0,
+      byteLimit <= TunnelRing.byteBound
+    else { return nil }
+    self.packetLimit = packetLimit
+    self.byteLimit = byteLimit
+    words = [UInt64](repeating: 0, count: needed)
+    words.withUnsafeMutableBufferPointer {
+      _ = TunnelRing(
+        formatting: $0, bytes: UnsafeMutableRawBufferPointer(start: nil, count: 0),
+        packets: packetLimit, byteLimit: byteLimit)
+    }
+  }
+
+  private mutating func withRing<R>(_ body: (TunnelRing) -> R) -> R {
+    words.withUnsafeMutableBufferPointer { ring in
+      storage.withUnsafeMutableBytes { body(TunnelRing(attaching: ring, bytes: $0)!) }
+    }
+  }
+
+  public var queuedPackets: Int { Int(words[0]) }
+  public var queuedBytes: Int { Int(words[4]) }
+  public var receivedPackets: UInt64 { words[7] }
+  public var receivedBytes: UInt64 { words[8] }
+  public var sentPackets: UInt64 { words[9] }
+  public var sentBytes: UInt64 { words[10] }
+  public var injectedPacketsInFlight: Int { Int(words[11]) }
+  public var injectedBytesInFlight: Int { Int(words[12]) }
+  public var writable: Bool {
+    queuedPackets + injectedPacketsInFlight < packetLimit
+      && queuedBytes + injectedBytesInFlight < byteLimit
+  }
+
+  /// Whether the queue takes every packet of `batch` together.
+  public func canEnqueueAll(_ batch: [NetEgress]) -> Bool {
+    var bytes = 0
+    for packet in batch {
+      guard packet.bytes.count <= byteLimit - bytes else { return false }
+      bytes += packet.bytes.count
+    }
+    return batch.count <= packetLimit - queuedPackets - injectedPacketsInFlight
+      && bytes <= byteLimit - queuedBytes - injectedBytesInFlight
+  }
+
+  /// Make room for `length` more packet bytes when the ring's bytes are
+  /// the only thing in the way.
+  private mutating func reserve(_ length: Int) {
+    let needed = queuedBytes + length
+    guard needed > storage.count else { return }
+    var larger = [UInt8](
+      repeating: 0, count: min(max(needed, 2 * storage.count, 2048), byteLimit))
+    var largerWords = [UInt64](repeating: 0, count: words.count)
+    let packets = packetLimit
+    let limit = byteLimit
+    let moved = largerWords.withUnsafeMutableBufferPointer { ring in
+      larger.withUnsafeMutableBytes { room in
+        guard let ring = TunnelRing(formatting: ring, bytes: room, packets: packets, byteLimit: limit)
+        else { return false }
+        return withRing { $0.move(into: ring) }
+      }
+    }
+    precondition(moved, "a larger tunnel ring holds every packet")
+    words = largerWords
+    storage = larger
+  }
+
+  @discardableResult
+  public mutating func enqueue(
+    _ packet: NetEgress, finishTcpChecksum: Bool = false, finishUdpChecksum: Bool = false
+  ) -> Bool {
+    // A tunnel takes whole packets; a referenced payload is not in `bytes`.
+    guard packet.payloadReference == nil else { return false }
+    let length = packet.bytes.count
+    if queuedPackets + injectedPacketsInFlight < packetLimit,
+      length <= byteLimit - queuedBytes - injectedBytesInFlight
+    {
+      reserve(length)
+    }
+    let facts = TunnelPacketFacts(
+      connection: packet.connection, notBefore: packet.notBefore, flow: packet.flow,
+      background: packet.background, tcpSegmentSize: packet.tcpSegmentSize,
+      packetMark: packet.packetMark)
+    return withRing { ring in
+      packet.bytes.withPacketBytes {
+        ring.enqueue(
+          $0, facts: facts, finishTcpChecksum: finishTcpChecksum,
+          finishUdpChecksum: finishUdpChecksum)
+      }
+    }
+  }
+
+  /// Take the oldest selected packets in kernel publication order.
+  public mutating func drain(maxPackets: Int) -> [NetEgress] {
+    withRing { ring in
+      var out: [NetEgress] = []
+      while out.count < maxPackets, let packet = ring.next {
+        guard let bytes = packetArray(room: packet.length, { packet.write(to: &$0) }) else { break }
+        let facts = packet.facts
+        out.append(
+          NetEgress(
+            connection: facts.connection, bytes: bytes, notBefore: facts.notBefore,
+            flow: facts.flow, background: facts.background, tcpSegmentSize: facts.tcpSegmentSize,
+            packetMark: facts.packetMark))
+        ring.removeFirst()
+      }
+      return out
+    }
+  }
+
+  @discardableResult
+  public mutating func reserveInjection(bytes: Int) -> Bool {
+    withRing { $0.reserveInjection(bytes: bytes) }
+  }
+
+  public mutating func completeInjection(bytes: Int) {
+    withRing { $0.completeInjection(bytes: bytes) }
+  }
+
+  public mutating func cancelInjection(bytes: Int) {
+    withRing { $0.cancelInjection(bytes: bytes) }
+  }
+}
