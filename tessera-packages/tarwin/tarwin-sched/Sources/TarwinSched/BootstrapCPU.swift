@@ -111,6 +111,8 @@ public struct BootstrapCPU: ~Copyable {
     var treeParent: UInt32 = .max
     // Least virtual start in this node's subtree.
     var treeMinStart: UInt64 = .max
+    // Job this thread belongs to, for the sibling rule of section 25.8.
+    var job: UInt64 = 0
   }
   /// Slot storage in two tiers sharing one index space: the first 64 slots
   /// live inline so an early or small queue needs no caller memory, and
@@ -198,6 +200,11 @@ public struct BootstrapCPU: ~Copyable {
   private var clockRemainderWeights = InlineArray<7, UInt64>(repeating: 0)
   private var active: Int? = nil
   private var starvationQuantum = false
+  // Section 25.8: the isolated core this queue is a hardware thread of.
+  private var isolatedCore: UnsafeMutablePointer<SchedulerIsolatedCore>? = nil
+  private var coreLane = 0
+  // The running thread holds a turn granted by a yielding sibling.
+  private var coreProtected = false
   private var executedThreadNS: UInt64 = 0
   private let initializedAt: UInt64
   private var last: UInt64
@@ -1809,30 +1816,178 @@ public struct BootstrapCPU: ~Copyable {
         replenishDeadline(i, at: now)
       }
     }
+    var incumbent: Int? = nil
+    var keepsGrant = false
     if let i = active {
-      if yield || slots[i].served >= slots[i].slice || !dispatchEligible(i) {
+      if yield || slots[i].served >= slots[i].slice || !dispatchEligible(i)
+        || siblingExecutesOtherJob(than: i)
+      {
         deschedule(i, now: now)
       } else {
+        incumbent = i
         if starvationQuantum && queuedCount(Int(SchedClass.deadline)) == 0 {
-          return running
-        }
-        // A deadline may interrupt a starvation grant, but the remaining
-        // quantum stays owed and keeps its original waiting age.
-        if !starvationQuantum {
+          if isolatedCore == nil { return running }
+          keepsGrant = true
+        } else if !starvationQuantum {
+          // A deadline may interrupt a starvation grant, but the remaining
+          // quantum stays owed and keeps its original waiting age.
           slots[i].readyAt = now
           updateReadyAge(i)
         }
       }
       slots[i].state = .ready
     }
-    let selection = selectQueuedCandidate(now: now)
-    active = selection.index
-    guard let i = selection.index else { return 0 }
+    let selection = keepsGrant
+      ? (index: incumbent, starvation: true) : selectQueuedCandidate(now: now)
+    let admitted = isolatedCore == nil
+      ? selection.index
+      : admitToCore(
+        selection.index, continuing: selection.index != nil && selection.index == incumbent,
+        now: now)
+    active = admitted
+    guard let i = admitted else {
+      starvationQuantum = false
+      return 0
+    }
     starvationQuantum = selection.starvation
     let q = Int(effectiveClass(i))
     clocks[q] = max(clocks[q], slots[i].virtualStart)
     slots[i].state = .running
     return running
+  }
+
+  // MARK: Core scheduling (section 25.8)
+
+  /// Slot whose machine thread executes when scheduling slot `i` runs.
+  private mutating func executingSlot(_ i: Int) -> Int {
+    let executor = slots[i].executor
+    return executor == .max ? i : Int(executor)
+  }
+
+  private mutating func siblingExecutesOtherJob(than i: Int) -> Bool {
+    guard let core = isolatedCore else { return false }
+    return core.pointee.conflictingJob(for: coreLane, job: slots[executingSlot(i)].job)
+  }
+
+  /// Apply the sibling rule to this CPU's choice and publish the outcome.
+  /// Returns the slot to run, or nil when the CPU stays idle holding it.
+  private mutating func admitToCore(_ chosen: Int?, continuing: Bool, now: UInt64) -> Int? {
+    guard let core = isolatedCore else { return chosen }
+    let lane = coreLane
+    let bit = UInt8(1) << UInt8(lane)
+    let before = core.pointee.lanes[lane]
+    let granted = before.granted
+    core.pointee.lanes[lane].granted = false
+    core.pointee.unsettledMask &= ~bit
+
+    var run = chosen
+    var job: UInt64 = 0
+    if let i = chosen {
+      job = slots[executingSlot(i)].job
+      if core.pointee.conflictingJob(for: lane, job: job) {
+        run = nil
+      } else if !granted,
+        let hold = core.pointee.takingHold(
+          against: lane, job: job, chosen: effectiveClass(i), continuing: continuing,
+          protected: coreProtected || starvationQuantum, now: now)
+      {
+        run = nil
+        core.pointee.grantTurn(to: hold.job, from: lane)
+      }
+    }
+    if run == nil {
+      coreProtected = false
+    } else if granted {
+      coreProtected = true
+    } else if !continuing {
+      coreProtected = false
+    }
+
+    var after = SchedulerIsolatedCore.Lane()
+    after.attached = true
+    if run != nil {
+      after.running = true
+      after.runningJob = job
+    } else if let i = chosen {
+      after.holding = true
+      after.holdThread = slots[i].id
+      after.holdJob = job
+      after.holdClass = effectiveClass(i)
+      after.holdSince = slots[i].readyAt
+    }
+    let changed = before.running != after.running || before.runningJob != after.runningJob
+      || before.holding != after.holding || before.holdJob != after.holdJob
+      || before.holdClass != after.holdClass || before.holdSince != after.holdSince
+      || before.holdThread != after.holdThread
+    after.granted = false
+    core.pointee.lanes[lane] = after
+    if changed { core.pointee.unsettledMask |= core.pointee.attachedMask & ~bit }
+    return run
+  }
+
+  /// Whether this queue is a hardware thread of an isolated core.
+  public var enforcesCoreIsolation: Bool { isolatedCore != nil }
+
+  /// Join an isolated core as hardware thread `lane`. The queue must be
+  /// idle; the core outlives the queue and is serialized with it.
+  @unsafe public mutating func attachIsolatedCore(
+    _ core: UnsafeMutablePointer<SchedulerIsolatedCore>, lane: Int
+  ) -> Bool {
+    guard isolatedCore == nil, active == nil, lane >= 0,
+      lane < SchedulerIsolatedCore.maximumSiblings, !core.pointee.lanes[lane].attached
+    else { return false }
+    core.pointee.lanes[lane] = SchedulerIsolatedCore.Lane()
+    core.pointee.lanes[lane].attached = true
+    core.pointee.attachedMask |= 1 << UInt8(lane)
+    isolatedCore = core
+    coreLane = lane
+    return true
+  }
+
+  /// Record the job a resident thread belongs to. The job decides which
+  /// threads may share a core, so it is fixed while the thread is runnable.
+  public mutating func assignJob(_ id: UInt64, job: UInt64) -> Bool {
+    guard let i = find(id), slots[i].state == .sleeping || slots[i].state == .suspended,
+      slots[i].executor == .max
+    else { return false }
+    slots[i].job = job
+    return true
+  }
+
+  /// Job recorded for a resident thread.
+  public mutating func job(of id: UInt64) -> UInt64? {
+    guard let i = find(id) else { return nil }
+    return slots[i].job
+  }
+
+  /// Earliest instant a sibling's hold takes the core from running slot `i`.
+  private mutating func coreHoldEnd(running i: Int, now: UInt64) -> UInt64? {
+    guard let core = isolatedCore else { return nil }
+    let job = slots[executingSlot(i)].job
+    let chosen = effectiveClass(i)
+    let sliceEnd = Self.sum(now, slots[i].slice - min(slots[i].slice, slots[i].served))
+    var end: UInt64? = nil
+    for lane in 0..<SchedulerIsolatedCore.maximumSiblings where lane != coreLane {
+      guard let hold = core.pointee.hold(lane: lane), hold.job != job else { continue }
+      var at: UInt64
+      if hold.schedulingClass == SchedClass.deadline {
+        at = chosen == SchedClass.deadline ? sliceEnd : now
+      } else if chosen == SchedClass.deadline {
+        continue
+      } else if coreProtected || starvationQuantum || hold.schedulingClass == chosen {
+        at = sliceEnd
+      } else if hold.schedulingClass > chosen {
+        at = now
+      } else {
+        let bound = starvationBound(hold.schedulingClass)
+        guard bound != 0 else { continue }
+        let boundary = Self.sum(hold.readySince, bound)
+        at = max(now, boundary == .max ? .max : boundary + 1)
+      }
+      if at < now { at = now }
+      end = min(end ?? .max, at)
+    }
+    return end
   }
 
   /// Thermal window renewal is needed only when a runnable resident belongs
@@ -1963,6 +2118,10 @@ public struct BootstrapCPU: ~Copyable {
       end = min(end, service >= limit ? now : Self.sum(now, limit - service))
       needsEvent = true
     }
+    if let coreEnd = coreHoldEnd(running: i, now: now) {
+      end = min(end, coreEnd)
+      needsEvent = true
+    }
     let competition = competitorEventEnd(running: i, now: now)
     end = min(end, competition.end)
     if competition.hasCompetitor {
@@ -1982,6 +2141,8 @@ extension BootstrapCPU {
   /// the source slot, so a stale or mutated snapshot fails closed.
   public struct Migration {
     public let thread: UInt64
+    /// Job the thread belongs to (section 25.8).
+    public let job: UInt64
     fileprivate let state: State
     fileprivate let qos: UInt8
     fileprivate let inheritedQos: UInt8
@@ -2193,6 +2354,7 @@ extension BootstrapCPU {
     let frozen = slots[i].hasFrozenVirtualPosition
     return Migration(
       thread: slots[i].id,
+      job: slots[i].job,
       state: slots[i].state,
       qos: slots[i].qos,
       inheritedQos: slots[i].inheritedQos,
@@ -2245,6 +2407,7 @@ extension BootstrapCPU {
       && slots[i].reservation == migration.reservation
       && slots[i].deadlineArmed == migration.deadlineArmed
       && slots[i].userReturnStopped == migration.userReturnStopped
+      && slots[i].job == migration.job
       && slots[i].extendedVectors.saveMask == migration.extendedVectorMask
       && frozen == migration.hasFrozenVirtualPosition
   }
@@ -2318,6 +2481,7 @@ extension BootstrapCPU {
       frozenVirtualAhead: migration.virtualAhead,
       hasFrozenVirtualPosition: migration.hasFrozenVirtualPosition,
       virtualServiceRemainder: migration.virtualServiceRemainder)
+    slot.job = migration.job
 
     let oldClass = Self.migrationClass(
       qos: slot.qos, inherited: slot.inheritedQos, workInterval: slot.workIntervalQos,

@@ -1,0 +1,309 @@
+// Platform nodes from a flattened device tree (Devicetree Specification 0.4).
+//
+// The blob is firmware input and is not trusted: every offset and length is
+// checked against the blob, depth, node, property and string sizes are
+// bounded, and a tree that breaks the format is refused whole instead of
+// being half-read.
+
+import TarwinDeviceKit
+
+public enum DeviceTreeRefusal: Error, Equatable, Sendable {
+  case notADeviceTree
+  case unsupportedVersion
+  case malformed(at: Int)
+  case tooLarge
+}
+
+private struct RawNode {
+  var name = ""
+  var path = ""
+  var parent: Int?
+  var enabled = true
+  var compatible: [String] = []
+  var model: String?
+  var addressCells = 2
+  var sizeCells = 1
+  var register: [UInt8] = []
+  var ranges: [UInt8]?
+  var interrupts: [UInt8] = []
+  var interruptsExtended: [UInt8] = []
+  var interruptParent: UInt32?
+  var interruptCells: UInt32?
+  var phandle: UInt32?
+  var wake = false
+}
+
+private struct Blob {
+  let bytes: [UInt8]
+  func word(_ at: Int) -> UInt32? {
+    guard at >= 0, at <= bytes.count - 4 else { return nil }
+    return UInt32(bytes[at]) << 24 | UInt32(bytes[at + 1]) << 16 | UInt32(bytes[at + 2]) << 8
+      | UInt32(bytes[at + 3])
+  }
+}
+
+private func cells(_ bytes: [UInt8]) -> [UInt32]? {
+  guard bytes.count % 4 == 0 else { return nil }
+  var out = [UInt32]()
+  out.reserveCapacity(bytes.count / 4)
+  var at = 0
+  while at < bytes.count {
+    out.append(
+      UInt32(bytes[at]) << 24 | UInt32(bytes[at + 1]) << 16 | UInt32(bytes[at + 2]) << 8
+        | UInt32(bytes[at + 3]))
+    at += 4
+  }
+  return out
+}
+
+/// One or two cells as a number; wider addresses (a PCI bus's three) are not
+/// CPU addresses and are not translated.
+private func number(_ cells: ArraySlice<UInt32>) -> UInt64? {
+  switch cells.count {
+  case 0: return 0
+  case 1: return UInt64(cells[cells.startIndex])
+  case 2: return UInt64(cells[cells.startIndex]) << 32 | UInt64(cells[cells.startIndex + 1])
+  default: return nil
+  }
+}
+
+/// The platform nodes of a flattened device tree, parents before children.
+///
+/// A node is listed when it has a `compatible` property and neither it nor an
+/// ancestor is disabled. Register blocks are translated through every
+/// ancestor's `ranges` to CPU physical addresses; a block below a bus that
+/// has no `ranges` (an I2C or SPI address) is not memory and is left out.
+public func deviceTreePlatformNodes(_ blob: [UInt8]) -> Result<[PlatformNode], DeviceTreeRefusal> {
+  let tree = Blob(bytes: blob)
+  guard let magic = tree.word(0), magic == 0xd00d_feed else { return .failure(.notADeviceTree) }
+  guard let total = tree.word(4), let structOffset = tree.word(8), let stringOffset = tree.word(12),
+    let version = tree.word(20), let compatibleVersion = tree.word(24),
+    let stringSize = tree.word(32), let structSize = tree.word(36)
+  else { return .failure(.notADeviceTree) }
+  guard version >= 17, compatibleVersion <= 17 else { return .failure(.unsupportedVersion) }
+  let size = Int(total)
+  guard size <= blob.count, size >= 40,
+    UInt64(structOffset) + UInt64(structSize) <= UInt64(size),
+    UInt64(stringOffset) + UInt64(stringSize) <= UInt64(size), structOffset % 4 == 0
+  else { return .failure(.malformed(at: 4)) }
+  let structEnd = Int(structOffset) + Int(structSize)
+  let stringStart = Int(stringOffset)
+  let stringEnd = stringStart + Int(stringSize)
+
+  func propertyName(_ offset: UInt32) -> ArraySlice<UInt8>? {
+    let start = stringStart + Int(offset)
+    guard start < stringEnd else { return nil }
+    var end = start
+    while end < stringEnd, blob[end] != 0 {
+      end += 1
+      guard end - start <= PlatformLimits.stringBytes else { return nil }
+    }
+    guard end < stringEnd else { return nil }
+    return blob[start..<end]
+  }
+
+  var nodes: [RawNode] = []
+  var stack: [Int] = []
+  var at = Int(structOffset)
+  var finished = false
+  while !finished {
+    guard at + 4 <= structEnd, let token = tree.word(at) else { return .failure(.malformed(at: at)) }
+    at += 4
+    switch token {
+    case 1:
+      var end = at
+      while end < structEnd, blob[end] != 0 { end += 1 }
+      guard end < structEnd, stack.count < PlatformLimits.depth,
+        nodes.count < PlatformLimits.nodes * 4
+      else { return .failure(nodes.count < PlatformLimits.nodes * 4 ? .malformed(at: at) : .tooLarge) }
+      var node = RawNode()
+      if let parent = stack.last {
+        guard let name = firmwareText(blob[at..<end]), !name.contains("/") else {
+          return .failure(.malformed(at: at))
+        }
+        node.name = name
+        node.parent = parent
+        node.path = (nodes[parent].path == "/" ? "" : nodes[parent].path) + "/" + name
+        node.enabled = nodes[parent].enabled
+        guard node.path.utf8.count <= PlatformLimits.pathBytes else { return .failure(.tooLarge) }
+      } else {
+        // The root's name is empty; anything else is not a tree.
+        guard end == at, nodes.isEmpty else { return .failure(.malformed(at: at)) }
+        node.name = "/"
+        node.path = "/"
+      }
+      stack.append(nodes.count)
+      nodes.append(node)
+      at = (end + 4) & ~3
+    case 2:
+      guard stack.popLast() != nil else { return .failure(.malformed(at: at)) }
+    case 3:
+      guard let length = tree.word(at), let nameOffset = tree.word(at + 4),
+        let current = stack.last, let name = propertyName(nameOffset)
+      else { return .failure(.malformed(at: at)) }
+      let start = at + 8
+      guard UInt64(start) + UInt64(length) <= UInt64(structEnd) else {
+        return .failure(.malformed(at: at))
+      }
+      let value = Array(blob[start..<start + Int(length)])
+      at = (start + Int(length) + 3) & ~3
+      func cell() -> UInt32? { value.count == 4 ? cells(value)![0] : nil }
+      switch String(decoding: name, as: UTF8.self) {
+      case "compatible":
+        var list: [String] = []
+        for part in value.split(separator: 0, omittingEmptySubsequences: false).dropLast() {
+          guard let text = firmwareText(part), list.count < PlatformLimits.identities else {
+            list = []
+            break
+          }
+          if !list.contains(text) { list.append(text) }
+        }
+        guard value.last == 0 else { break }
+        nodes[current].compatible = list
+      case "model":
+        if value.last == 0 { nodes[current].model = firmwareText(value.dropLast()) }
+      case "status":
+        // Only "okay" and the historical "ok" mean the device is usable.
+        let text = value.last == 0 ? firmwareText(value.dropLast()) : nil
+        if text != "okay", text != "ok" { nodes[current].enabled = false }
+      case "#address-cells":
+        guard let count = cell(), count <= 4 else { return .failure(.malformed(at: start)) }
+        nodes[current].addressCells = Int(count)
+      case "#size-cells":
+        guard let count = cell(), count <= 4 else { return .failure(.malformed(at: start)) }
+        nodes[current].sizeCells = Int(count)
+      case "reg": nodes[current].register = value
+      case "ranges": nodes[current].ranges = value
+      case "interrupts": nodes[current].interrupts = value
+      case "interrupts-extended": nodes[current].interruptsExtended = value
+      case "interrupt-parent": nodes[current].interruptParent = cell()
+      case "#interrupt-cells": nodes[current].interruptCells = cell()
+      case "phandle", "linux,phandle": nodes[current].phandle = cell()
+      case "wakeup-source": nodes[current].wake = true
+      default: break
+      }
+    case 4: break
+    case 9:
+      guard stack.isEmpty, !nodes.isEmpty else { return .failure(.malformed(at: at)) }
+      finished = true
+    default:
+      return .failure(.malformed(at: at - 4))
+    }
+  }
+
+  var interruptCellsByHandle: [UInt32: UInt32] = [:]
+  for node in nodes {
+    if let handle = node.phandle, let count = node.interruptCells, count >= 1, count <= 16 {
+      interruptCellsByHandle[handle] = count
+    }
+  }
+
+  /// Carries a child-bus address of `bus`'s children up to the root.
+  func translate(_ address: UInt64, length: UInt64, from bus: Int) -> UInt64? {
+    var address = address
+    var bus = bus
+    var steps = 0
+    while let parent = nodes[bus].parent {
+      steps += 1
+      guard steps <= PlatformLimits.depth, let raw = nodes[bus].ranges, let map = cells(raw) else {
+        return nil
+      }
+      if !map.isEmpty {
+        let child = nodes[bus].addressCells, up = nodes[parent].addressCells
+        let sizes = nodes[bus].sizeCells
+        let stride = child + up + sizes
+        guard stride > 0, map.count % stride == 0 else { return nil }
+        var found: UInt64?
+        var entry = 0
+        while entry < map.count {
+          guard let from = number(map[entry..<entry + child]),
+            let to = number(map[entry + child..<entry + child + up]),
+            let span = number(map[entry + child + up..<entry + stride])
+          else { return nil }
+          if address >= from, address - from < span, length <= span - (address - from) {
+            let (sum, overflow) = to.addingReportingOverflow(address - from)
+            guard !overflow else { return nil }
+            found = sum
+            break
+          }
+          entry += stride
+        }
+        guard let found else { return nil }
+        address = found
+      }
+      bus = parent
+    }
+    return address
+  }
+
+  var out: [PlatformNode] = []
+  var published = [Bool](repeating: false, count: nodes.count)
+  for (index, node) in nodes.enumerated() where node.enabled && !node.compatible.isEmpty {
+    guard out.count < PlatformLimits.nodes else { return .failure(.tooLarge) }
+    var resources: [PlatformResource] = []
+    if let parent = node.parent, let register = cells(node.register) {
+      let addressCells = nodes[parent].addressCells, sizeCells = nodes[parent].sizeCells
+      let stride = addressCells + sizeCells
+      if stride > 0, sizeCells > 0, register.count % stride == 0 {
+        var entry = 0
+        while entry < register.count, resources.count < PlatformLimits.resources {
+          if let address = number(register[entry..<entry + addressCells]),
+            let length = number(register[entry + addressCells..<entry + stride]), length > 0,
+            let base = translate(address, length: length, from: parent),
+            !base.addingReportingOverflow(length - 1).overflow
+          {
+            resources.append(.memory(base: base, length: length))
+          }
+          entry += stride
+        }
+      }
+    }
+    if let extended = cells(node.interruptsExtended), !extended.isEmpty {
+      var entry = 0
+      while entry < extended.count, resources.count < PlatformLimits.resources {
+        guard let count = interruptCellsByHandle[extended[entry]],
+          entry + 1 + Int(count) <= extended.count
+        else { break }
+        resources.append(
+          .interruptCells(
+            parent: extended[entry], cells: Array(extended[entry + 1..<entry + 1 + Int(count)])))
+        entry += 1 + Int(count)
+      }
+    } else if let specifiers = cells(node.interrupts), !specifiers.isEmpty {
+      // The interrupt parent is inherited from the nearest ancestor naming one.
+      var handle = node.interruptParent
+      var up = node.parent
+      while handle == nil, let ancestor = up {
+        handle = nodes[ancestor].interruptParent
+        up = nodes[ancestor].parent
+      }
+      if let handle, let count = interruptCellsByHandle[handle], specifiers.count % Int(count) == 0 {
+        var entry = 0
+        while entry < specifiers.count, resources.count < PlatformLimits.resources {
+          resources.append(
+            .interruptCells(parent: handle, cells: Array(specifiers[entry..<entry + Int(count)])))
+          entry += Int(count)
+        }
+      }
+    }
+
+    var properties: [String: PropertyValue] = [
+      "dt.path": .string(node.path),
+      "dt.compatible": node.compatible.count == 1
+        ? .string(node.compatible[0]) : .array(node.compatible.map { .string($0) }),
+      "power.wakeCapable": .bool(node.wake),
+    ]
+    if let model = node.model { properties["dt.model"] = .string(model) }
+    var ancestor = node.parent
+    while let up = ancestor, !published[up] { ancestor = nodes[up].parent }
+    published[index] = true
+    out.append(
+      PlatformNode(
+        source: .deviceTree,
+        description: NodeDescriptionInput(
+          name: node.name, busLocalAddress: Array(node.path.utf8), properties: properties),
+        parentPath: ancestor.map { nodes[$0].path }, path: node.path, resources: resources,
+        identities: node.compatible))
+  }
+  return .success(out)
+}

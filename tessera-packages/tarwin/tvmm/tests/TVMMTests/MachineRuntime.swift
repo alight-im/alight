@@ -417,3 +417,301 @@ private func runtimeNanoseconds() -> UInt64 {
   print("machine runtime mmio batch times (ns per \(batch)): \(times)")
   #expect(late <= max(early * 2, 250_000))
 }
+
+// MARK: - Native hypervisor backend
+
+/// The kernel's side of the §23.3 vCPU contract, as far as a VMM can observe
+/// it: three register sets, a scripted sequence of exits, and the completion
+/// rules (a pending load must be supplied before the next run; rewriting the
+/// program state abandons it).
+private final class ModelHypervisor: TvmmHypervisorPort {
+  var integers = [UInt64](repeating: 0, count: 32)
+  var program: [UInt64] = [0, 0]
+  var pendingLoad = false
+  var suppliedLoad: UInt64?
+  var loadsDelivered: [UInt64] = []
+  var script: [[UInt64]] = []
+  var runs = 0
+  var exitRequested = false
+  var calls: [String] = []
+  var failSet: UInt64?
+
+  func registers(cpu: UInt64, set: UInt64, into words: UnsafeMutableBufferPointer<UInt64>)
+    -> Bool
+  {
+    calls.append("get\(set)")
+    guard set == 0, words.count == integers.count else { return false }
+    for i in words.indices { words[i] = integers[i] }
+    return true
+  }
+
+  func setRegisters(cpu: UInt64, set: UInt64, from words: UnsafeBufferPointer<UInt64>) -> Bool {
+    calls.append("set\(set)")
+    if failSet == set { return false }
+    switch set {
+    case 0:
+      guard words.count == integers.count else { return false }
+      integers = Array(words)
+    case 1:
+      guard words.count == 2 else { return false }
+      program = Array(words)
+      pendingLoad = false
+      suppliedLoad = nil
+    case 2:
+      guard words.count == 1, pendingLoad else { return false }
+      suppliedLoad = words[0]
+    default: return false
+    }
+    return true
+  }
+
+  func run(cpu: UInt64, exit words: UnsafeMutableBufferPointer<UInt64>) -> Bool {
+    calls.append("run")
+    if pendingLoad {
+      guard let value = suppliedLoad else { return false }
+      loadsDelivered.append(value)
+      pendingLoad = false
+      suppliedLoad = nil
+    }
+    guard runs < script.count, words.count == 12 else { return false }
+    var record = script[runs]
+    runs += 1
+    if exitRequested {
+      exitRequested = false
+      record = [10] + [UInt64](repeating: 0, count: 11)
+    }
+    for i in words.indices { words[i] = record[i] }
+    // Reads owe the guest a value: MMIO, system register, scalar port input.
+    pendingLoad =
+      (record[0] == 1 || record[0] == 4) && record[3] == 0
+      || record[0] == 2 && record[7] & (1 << 8) != 0 && record[7] & (1 << 9) == 0
+    return true
+  }
+
+  func requestExit(cpu: UInt64) -> Bool {
+    exitRequested = true
+    return true
+  }
+}
+
+private func wire(
+  _ reason: UInt64, address: UInt64 = 0, width: UInt64 = 0, write: Bool = false,
+  data: UInt64 = 0, register: UInt64 = 0, hypercall: UInt64 = 0
+) -> [UInt64] {
+  [reason, address, width, write ? 1 : 0, data, register, 0, 0, 0, 0, 0, hypercall]
+}
+
+@Test func exitWireDecodesEveryKernelRecordAndRefusesAnythingElse() throws {
+  func decode(_ words: [UInt64]) -> TvmmCpuExit? {
+    words.withUnsafeBufferPointer { TvmmExitWire.decode($0) }
+  }
+  let mmio = try #require(decode(wire(1, address: 0x900_0000, width: 4, write: true, data: 7)))
+  #expect(mmio.reason == .mmio && mmio.address == 0x900_0000 && mmio.write && mmio.data == 7)
+
+  let hvc = try #require(decode(wire(3, hypercall: 1 | 0x1234 << 8)))
+  #expect(hvc.hypercall?.kind == .hvc && hvc.hypercall?.immediate == 0x1234)
+  #expect(try #require(decode(wire(3, hypercall: 4))).hypercall?.kind == .sbiEcall)
+
+  var out = wire(2, address: 0x3f8, width: 1, write: true, data: 0x41)
+  out[6] = 0x3f8
+  out[7] = 1
+  out[8] = 1
+  out[10] = 0x41
+  let port = try #require(decode(out))
+  #expect(port.portIO?.port == 0x3f8 && port.portIO?.input == false && port.portIO?.data == 0x41)
+
+  for reason: UInt64 in 5...10 { #expect(decode(wire(reason)) != nil) }
+
+  // Unknown reason, a short record, metadata on the wrong reason, reserved
+  // bits, and a port record whose words disagree.
+  #expect(decode(wire(0)) == nil && decode(wire(11)) == nil)
+  #expect(decode(Array(wire(1).dropLast())) == nil)
+  #expect(decode(wire(1, hypercall: 1)) == nil)
+  #expect(decode(wire(3, hypercall: 9)) == nil)
+  #expect(decode(wire(3, hypercall: 2 | 5 << 8)) == nil)  // VMCALL has no immediate
+  var flags = wire(1)
+  flags[3] = 2
+  #expect(decode(flags) == nil)
+  var stray = wire(5)
+  stray[8] = 1
+  #expect(decode(stray) == nil)
+  out[6] = 0x2f8
+  #expect(decode(out) == nil)
+}
+
+@Test func nativeCpuBootsAndCompletesExitsThroughTheKernelRegisterSets() throws {
+  let hv = ModelHypervisor()
+  let cpu = TvmmNativeCpu(architecture: .aarch64, handle: 9, index: 0, port: hv)
+  // Not started: nothing may enter the guest.
+  #expect(cpu.run() == nil && hv.calls.isEmpty)
+
+  hv.integers[5] = 0xffff
+  #expect(cpu.prepareInitialBoot(entry: 0x4008_0000, state: .aarch64(x0: 0x4800_0000)))
+  #expect(hv.program[0] == 0x4008_0000 && hv.integers[0] == 0x4800_0000)
+  // Stale register contents do not leak into a fresh boot.
+  #expect(hv.integers[5] == 0)
+  // The entry flags select the guest kernel's mode, never the hypervisor's.
+  #expect(hv.program[1] & 0xf == 5)
+  // A started CPU cannot be started again, and the wrong architecture's
+  // handoff is refused.
+  #expect(!cpu.start(entry: 0x4100_0000, context: 1))
+  let other = TvmmNativeCpu(architecture: .aarch64, handle: 10, index: 1, port: hv)
+  #expect(!other.prepareInitialBoot(entry: 0x1000, state: .x64(rdi: 1)))
+
+  hv.script = [
+    wire(1, address: 0x900_0000, width: 4, register: 3),  // MMIO load
+    wire(3, hypercall: 1),  // HVC #0
+    wire(8),
+  ]
+  let load = try #require(cpu.run())
+  #expect(load.reason == .mmio && !load.write)
+  #expect(cpu.completeMmioRead(register: 3, width: 4, value: 0xabcd))
+  // The VMM never writes the target register itself: the kernel does.
+  #expect(hv.integers[3] == 0)
+
+  let call = try #require(cpu.run())
+  #expect(hv.loadsDelivered == [0xabcd] && call.reason == .hypercall)
+  #expect(cpu.integerRegister(0) == 0x4800_0000)
+  #expect(cpu.completeHypercall(returnValue: 0x55))
+  // Not yet visible to the kernel; flushed before the next entry.
+  #expect(hv.integers[0] == 0x4800_0000)
+  let last = try #require(cpu.run())
+  #expect(hv.integers[0] == 0x55 && last.reason == .shutdown)
+}
+
+@Test func nativeCpuNeverEntersWithAnUncompletedLoadOrAFailedFlush() throws {
+  let hv = ModelHypervisor()
+  let cpu = TvmmNativeCpu(architecture: .rv64, handle: 1, index: 2, port: hv)
+  #expect(cpu.start(entry: 0x8020_0000, context: 0x8700_0000))
+  // rv64 secondary entry: a0 = hart index, a1 = context; VS-mode.
+  #expect(hv.integers[10] == 2 && hv.integers[11] == 0x8700_0000 && hv.program[1] == 1 << 8)
+  #expect(!cpu.writeIntegerRegister(0, value: 1))  // x0 is hardwired zero
+  #expect(cpu.completeHypercall(returnValue: 3) && cpu.integerRegister(10) == 3)
+
+  hv.script = [wire(1, address: 0x1000_0000, width: 1, register: 10), wire(5)]
+  hv.failSet = 0
+  #expect(cpu.run() == nil && hv.runs == 0)  // the register write-back failed
+  hv.failSet = nil
+  #expect(cpu.run()?.reason == .mmio)
+  // The VMM did not complete the load: the kernel refuses the entry.
+  #expect(cpu.run() == nil && hv.runs == 1)
+
+  let stopped = cpu.stop()
+  let stoppedTwice = cpu.stop()
+  #expect(stopped && !stoppedTwice && cpu.run() == nil)
+  // CPU_ON after CPU_OFF abandons the access the CPU was stopped on.
+  #expect(cpu.start(entry: 0x8030_0000, context: 0))
+  #expect(cpu.run()?.reason == .wait && hv.loadsDelivered.isEmpty)
+}
+
+@Test func cpuLoopRunsARealMachineOverTheNativeBackend() throws {
+  let hv = ModelHypervisor()
+  let native = TvmmNativeCpu(architecture: .aarch64, handle: 4, index: 0, port: hv)
+  let fixture = try RuntimeFixture()
+  let bridge = fixture.bridge
+  let topology = try #require(runtimeTopology(bootCount: 1))
+  let runtime = try #require(
+    TvmmMachineRuntime(
+      topology: topology, ram: fixture.ram, ecam: fixture.ecam, pciMemory: fixture.pci,
+      executable: [fixture.ram], bridge: bridge, bootCpus: [native]))
+  #expect(runtime.prepareInitialBoot(entry: fixture.ram.base, state: .aarch64(x0: 0)))
+
+  // The guest reads the virtio function's vendor/device ID from ECAM, idles,
+  // is woken, asks PSCI for its version, and powers the system off.
+  hv.script = [
+    wire(1, address: fixture.ecamBase, width: 4, register: 7),
+    wire(5),
+    wire(3, hypercall: 1),
+    wire(3, hypercall: 1),
+  ]
+  var parks = 0
+  var serviced: [TvmmCpuExitReason] = []
+  let end = tvmmRunCpu(
+    native,
+    service: { exit, index in
+      serviced.append(exit.reason)
+      if exit.reason == .hypercall {
+        // PSCI_VERSION first, SYSTEM_OFF second.
+        _ = native.writeIntegerRegister(
+          0, value: serviced.filter { $0 == .hypercall }.count == 1 ? 0x8400_0000 : 0x8400_0008)
+      }
+      return runtime.service(exit: exit, cpuIndex: index)
+    },
+    wait: {
+      parks += 1
+      return true
+    })
+  #expect(end == .action(.shutdown))
+  #expect(serviced == [.mmio, .wait, .hypercall, .hypercall] && parks == 1)
+  // The ECAM read reached the kernel as the completion value: virtio vendor.
+  #expect(hv.loadsDelivered.count == 1 && hv.loadsDelivered[0] & 0xffff == 0x1af4)
+  // PSCI_VERSION's reply was flushed into x0 before the following entry.
+  #expect(hv.runs == 4)
+}
+
+@Test func cpuLoopStopsOnCancelParkRefusalAndHypervisorFailure() throws {
+  func loop(_ hv: ModelHypervisor, wait: Bool = true) -> TvmmCpuLoopEnd {
+    let cpu = TvmmNativeCpu(architecture: .aarch64, handle: 1, index: 3, port: hv)
+    _ = cpu.start(entry: 0x4000_0000, context: 0)
+    return tvmmRunCpu(
+      cpu,
+      service: { exit, index in
+        switch exit.reason {
+        case .wait: return .park
+        case .canceled: return .canceled(index)
+        default: return .resume
+        }
+      }, wait: { wait })
+  }
+  let canceled = ModelHypervisor()
+  canceled.script = [wire(1, address: 0, width: 4, write: true), wire(5)]
+  canceled.exitRequested = true
+  #expect(loop(canceled) == .action(.canceled(3)) && canceled.runs == 1)
+
+  let stopping = ModelHypervisor()
+  stopping.script = [wire(5), wire(5)]
+  #expect(loop(stopping, wait: false) == .stopped && stopping.runs == 1)
+
+  let broken = ModelHypervisor()
+  broken.script = [wire(42)]
+  #expect(loop(broken) == .hypervisorFailure)
+}
+
+/// The run loop's per-exit cost on the VMM side (decode, service hop,
+/// completion, register flush) does not grow with the exits already taken.
+@Test func nativeExitRoundTripCostDoesNotGrowAtScale() throws {
+  func now() -> UInt64 {
+    var time = timespec()
+    clock_gettime(CLOCK_MONOTONIC, &time)
+    return UInt64(time.tv_sec) &* 1_000_000_000 &+ UInt64(time.tv_nsec)
+  }
+  let hv = ModelHypervisor()
+  let cpu = TvmmNativeCpu(architecture: .aarch64, handle: 1, index: 0, port: hv)
+  #expect(cpu.start(entry: 0x4000_0000, context: 0))
+  let batch = 5_000
+  var times: [UInt64] = []
+  var completed = 0
+  for _ in 0..<10 {
+    hv.script = (0..<batch).map { i in
+      i & 1 == 0 ? wire(1, address: 0x900_0000, width: 4, register: 1) : wire(3, hypercall: 1)
+    }
+    hv.runs = 0
+    hv.calls.removeAll(keepingCapacity: true)
+    hv.loadsDelivered.removeAll(keepingCapacity: true)
+    let start = now()
+    for _ in 0..<batch {
+      guard let exit = cpu.run() else { break }
+      if exit.reason == .mmio {
+        if cpu.completeMmioRead(register: 1, width: 4, value: 5) { completed += 1 }
+      } else if cpu.completeHypercall(returnValue: 0) {
+        completed += 1
+      }
+    }
+    times.append(now() - start)
+  }
+  print("native exit round trip batch times (ns per \(batch)): \(times)")
+  #expect(completed == 10 * batch)
+  let early = times[..<5].sorted()[2]
+  let late = times[5...].sorted()[2]
+  #expect(late <= max(early * 2, 5_000_000))
+}

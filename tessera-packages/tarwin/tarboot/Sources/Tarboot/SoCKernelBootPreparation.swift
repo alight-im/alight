@@ -53,6 +53,21 @@ public struct PreparedSoCKernelBoot {
   public let bootInformation: SoCMemorySpan
   public let memoryMapCount: Int
 
+  /// The same proof-bound handoff the UEFI path publishes after
+  /// ExitBootServices, so the section 6.6 control-transfer compositions
+  /// (`transferAArch64MeasuredKernel`, `transferX64MeasuredKernel`,
+  /// `transferRV64MeasuredKernel`) validate a raw-payload boot's live entry
+  /// state exactly as they validate a firmware boot's. A raw payload owns
+  /// physical memory already, so there is no firmware exit between
+  /// preparation and transfer.
+  public var handoff: PreparedMeasuredKernelHandoff {
+    PreparedMeasuredKernelHandoff(
+      installed: installed, bootInfo: bootInfo,
+      bootInformation: KernelPhysicalAllocation(
+        base: bootInformation.base, length: bootInformation.length),
+      memoryMapCount: memoryMapCount)
+  }
+
   init(
     installed: InstalledMeasuredKernel, bootInfo: BootInfo,
     bootInformation: SoCMemorySpan, memoryMapCount: Int
