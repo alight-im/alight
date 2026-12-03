@@ -5,7 +5,7 @@ import Testing
 /// Failures the package under test is known to have; see "Open findings"
 /// in the README. Everything else must hold.
 private let knownAcpi: Set<String> = []
-private let knownPci: Set<String> = ["access-outside-configuration-space"]
+private let knownPci: Set<String> = []
 
 @Test func seedProgramsAgreeWithTheModelAndHostileTablesStayBounded() {
   let engine = FuzzEngine<AcpiFuzz>(seed: 1)
@@ -37,7 +37,7 @@ private let knownPci: Set<String> = ["access-outside-configuration-space"]
   #expect(engine.failures.subtracting(knownPci).isEmpty, "\(engine.failures.sorted())")
   for edge in [
     "outcome:probe", "outcome:groups", "header:0", "header:1", "header:2", "apertures:0",
-    "apertures:2", "acs:present", "unstable", "port:rootPort", "groups:1", "groups:3",
+    "apertures:2", "acs:present", "extended-list:unsound", "unstable", "port:rootPort", "groups:1", "groups:3",
   ] {
     #expect(engine.knownEdges.contains(edge), "\(edge)")
   }
@@ -55,7 +55,4 @@ private let knownPci: Set<String> = ["access-outside-configuration-space"]
       "counterexample \(fuzzHex(input)) -> \(PciConfigFuzz.evaluate(input).failures.sorted())")
   }
   #expect(engine.corpusEntryCount > seeded)
-  withKnownIssue("open findings in tarwin-device") {
-    #expect(engine.failures.isDisjoint(with: knownPci))
-  }
 }

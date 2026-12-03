@@ -90,6 +90,7 @@
 .equ TARWIN_RV64_PERCPU_THREAD_WORK, 72
 .equ TARWIN_RV64_PERCPU_THREAD_STACK_TOP, 80
 .equ TARWIN_RV64_PERCPU_SPECULATION, 88
+.equ TARWIN_RV64_PERCPU_CONTROL_SIZE, 96
 
 /* Tarwin sections 18.4 and 25.8: overwrite the branch predictor state that
    code on the other side of a protection boundary trained, as the word at

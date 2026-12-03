@@ -273,22 +273,47 @@ public enum PciConfigFuzz: FuzzTarget {
         evidence.powerStates == states && evidence.wakeCapable == wake && evidence.portType == port,
         "capabilities-differ")
 
-      // Access control services: the first such extended capability.
+      // Access control services. The extended list is evidence only when
+      // all of it can be read: every header has an identifier, every link
+      // is an aligned offset in the extended space that was not visited,
+      // the list ends within the 64 capabilities the kernel keeps, and each
+      // isolation capability (ACS, ATS, PRI, PASID) has room for its first
+      // two registers. A list that fails any of this hides what follows
+      // it, so it gives no assurance and nothing in it is written.
       var found: Int?
-      if !express.isEmpty {
+      var several = false
+      var sound = true
+      if !express.isEmpty, words[0x100 / 4] != 0xffff_ffff, words[0x100 / 4] != 0 {
         var seen = Set<Int>()
         var offset = 0x100
-        while offset >= 0x100, seen.insert(offset).inserted {
+        var ended = false
+        for _ in 0..<64 {
+          guard offset >= 0x100, offset <= 0xffc, offset & 3 == 0, seen.insert(offset).inserted
+          else { break }
           let word = words[offset / 4]
-          if word == 0 || word == 0xffff_ffff { break }
-          if word & 0xffff == 0x000d {
-            found = offset
+          let identifier = word & 0xffff
+          guard word != 0, identifier != 0, identifier != 0xffff else { break }
+          if [0x000d, 0x000f, 0x0013, 0x001b].contains(identifier) {
+            guard offset <= 0xff8 else { break }
+            if identifier == 0x000d {
+              several = found != nil
+              if found == nil { found = offset }
+            }
+          }
+          offset = Int(word >> 20 & 0xfff)
+          if offset == 0 {
+            ended = true
             break
           }
-          offset = Int(word >> 20 & 0xffc)
         }
+        sound = ended
       }
-      if let found, found + 4 < 4096 {
+      e.edge("extended-list:\(sound ? "sound" : "unsound")")
+      if sound, several {
+        // A function has one such capability; which of several counts is
+        // not the specification's to say.
+        e.edge("acs:several")
+      } else if sound, let found {
         let capability = UInt16(truncatingIfNeeded: words[found / 4 + 1])
         e.edge("acs:present")
         e.require(
@@ -299,8 +324,9 @@ public enum PciConfigFuzz: FuzzTarget {
         let accepted = UInt16(truncatingIfNeeded: writable[found / 4 + 1] >> 16)
         let wanted = capability & PciAcs.enabled & accepted
         e.require(evidence.acsControl & wanted == wanted, "acs-differs")
-      } else if found == nil {
+      } else {
         e.require(evidence.acsCapability == nil && evidence.acsControl == 0, "acs-differs")
+        e.require(function.acsWrites.isEmpty, "acs-differs")
       }
     }
     return e

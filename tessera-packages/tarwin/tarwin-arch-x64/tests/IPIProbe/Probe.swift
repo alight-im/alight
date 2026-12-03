@@ -15,6 +15,12 @@
 // 5. stop, an NMI, goes through the mask that holds a reschedule back, to
 //    every CPU but the sender, and the stopped CPU takes nothing afterwards.
 //
+// Each CPU's block at GS base is an `X64PerCPUSection` block (Tarwin
+// section 8.4): the entry assembly's control words, then two variables the
+// probe declares through the section. Every interrupt checks, through the
+// running CPU's base, that the block is its own and counts itself there;
+// the boot CPU reads both CPUs' counts at the end.
+//
 // A nonzero result of `probe_main`, or the argument of `probe_fail`, is a
 // failure number, printed by Boot.S as two letters ('a' is 0): the high and
 // low four bits of the number.
@@ -126,6 +132,24 @@ func pendingKernelIPIs() -> UInt64 {
   return pending
 }
 
+/// The probe's per-CPU section: the same value on both CPUs, since the
+/// declarations are made in the same order.
+struct ProbePerCPU {
+  var section: X64PerCPUSection
+  /// The CPU number plus one, written by the CPU when it installs its block.
+  let owner: PerCPUVariableOffset<UInt64>
+  /// Interrupts this CPU's dispatcher took.
+  let interruptsTaken: PerCPUVariableOffset<UInt64>
+}
+func probePerCPU() -> ProbePerCPU {
+  guard var section = X64PerCPUSection(), let owner = section.declare(UInt64.self),
+    let interruptsTaken = section.declare(UInt64.self),
+    // Boot.S reserves 128 bytes for each CPU's block.
+    let stride = section.blockStride, stride <= 128
+  else { fail(0x04) }
+  return ProbePerCPU(section: section, owner: owner, interruptsTaken: interruptsTaken)
+}
+
 /// What every CPU does for itself: its control block, descriptor tables and
 /// local APIC. Returns zero, or the step that failed.
 func bringUpThisCPU(_ cpu: UInt64) -> UInt64 {
@@ -133,15 +157,21 @@ func bringUpThisCPU(_ cpu: UInt64) -> UInt64 {
   let tss = block + tssOffset
   let gdt = block + gdtOffset
   let pointer = block + pointerOffset
-  let words = unsafe UnsafeMutableBufferPointer<UInt64>(
-    start: UnsafeMutablePointer<UInt64>(bitPattern: UInt(block)), count: 16)
   let exceptionTop = exceptionStackTop(cpu)
+  // Invariant: Boot.S reserves and zeroes 128 bytes at the start of each
+  // CPU's block; each CPU initializes and installs only its own, before its
+  // IDT exists, and with interrupts off reads its own instance.
+  let perCPU = probePerCPU()
   guard
-    unsafe initializeX64PerCPUControlBlock(
-      words, exceptionStackTop: exceptionTop, syscallStackTop: threadStackTop(cpu),
-      speculation: .none),
-    x64InstallPerCPUBase(block, bytes: 128)
+    unsafe perCPU.section.initializeBlock(
+      base: block,
+      control: X64PerCPUControl(
+        exceptionStackTop: exceptionTop, syscallStackTop: threadStackTop(cpu),
+        speculation: .none)),
+    x64InstallPerCPUBase(block, section: perCPU.section),
+    let owner = unsafe x64PerCPUVariable(perCPU.owner, in: perCPU.section)
   else { return 1 }
+  unsafe owner.pointee = cpu + 1
   guard
     x64WriteTSS(
       into: bytes(tss, 104), rsp0: threadStackTop(cpu),
@@ -160,7 +190,7 @@ func bringUpThisCPU(_ cpu: UInt64) -> UInt64 {
       gdtPointer: UnsafeRawBufferPointer(bytes(pointer, 10)),
       tssSelector: X64GDTLayout.tssSelector),
     // Reloading GS with a selector cleared its base.
-    x64InstallPerCPUBase(block, bytes: 128)
+    x64InstallPerCPUBase(block, section: perCPU.section)
   else { return 3 }
   // One IDT for both CPUs, written by the boot CPU before the other starts.
   let idt = idtAddress()
@@ -194,6 +224,14 @@ func dispatch(_ frame: UInt64, _ vector: UInt64) {
   let top = exceptionStackTop(cpu)
   let sp = stackPointer()
   guard cpu < 2, sp < top, sp >= top - stackBytes else { fail(0x20) }
+  // Invariant: this runs with interrupts off on the CPU whose block
+  // `bringUpThisCPU` installed, so both pointers are this CPU's instances.
+  let perCPU = probePerCPU()
+  guard let owner = unsafe x64PerCPUVariable(perCPU.owner, in: perCPU.section),
+    let taken = unsafe x64PerCPUVariable(perCPU.interruptsTaken, in: perCPU.section),
+    unsafe owner.pointee == cpu + 1
+  else { fail(0x27) }
+  unsafe taken.pointee &+= 1
   if vector == nmiVector {
     // Stop carries no vector: the sender published the request first.
     guard read(.stopRequested) == 1 else { fail(0x21) }
@@ -362,5 +400,29 @@ func main() -> UInt64 {
   guard read(.stopsOnBoot) == 0, read(.reschedulesOnBoot) == 1,
     read(.reschedulesOnSecondary) == 2, read(.holding) == 1
   else { return 0x7e }
+
+  // 6. Each CPU counted its interrupts in its own block: the boot CPU the
+  // one reschedule, CPU 1 its two reschedules, the two remote-call
+  // interrupts and the stop. CPU 1 is stopped, so its block is read at rest.
+  // Invariant: both blocks were initialized by their CPUs above; CPU 1 no
+  // longer runs and this CPU masks interrupts around the reads.
+  let perCPU = probePerCPU()
+  let layout = perCPU.section.layout
+  let token = x64MaskInterrupts()
+  defer { x64RestoreInterrupts(token) }
+  guard let ownTaken = unsafe x64PerCPUVariable(perCPU.interruptsTaken, in: perCPU.section),
+    let bootTaken = unsafe perCPU.interruptsTaken.slot(
+      inBlockBase: cpuBlockAddress(0), section: layout),
+    let secondaryTaken = unsafe perCPU.interruptsTaken.slot(
+      inBlockBase: cpuBlockAddress(1), section: layout),
+    let bootOwner = unsafe perCPU.owner.slot(inBlockBase: cpuBlockAddress(0), section: layout),
+    let secondaryOwner = unsafe perCPU.owner.slot(inBlockBase: cpuBlockAddress(1), section: layout),
+    unsafe ownTaken == bootTaken, unsafe bootTaken != secondaryTaken
+  else { return 0x05 }
+  guard unsafe bootOwner.pointee == 1, unsafe secondaryOwner.pointee == 2 else { return 0x06 }
+  guard unsafe bootTaken.pointee == read(.reschedulesOnBoot) + read(.stopsOnBoot),
+    unsafe bootTaken.pointee == 1
+  else { return 0x07 }
+  guard unsafe secondaryTaken.pointee == read(.reschedulesOnSecondary) + 2 + 1 else { return 0x08 }
   return 0
 }
