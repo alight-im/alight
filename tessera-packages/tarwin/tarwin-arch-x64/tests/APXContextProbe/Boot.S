@@ -14,7 +14,10 @@
 
 .equ CONTEXT_SIZE, 1152
 .equ STACK_SIZE, 8192
-.equ XSAVE_IMAGE_SIZE, 8192
+/* APX can be placed after the large AMX tile component on machines that
+   expose both, so its CPUID offset is not bounded by the 8 KiB sufficient
+   for AVX-512. */
+.equ XSAVE_IMAGE_SIZE, 65536
 .equ XSAVE_APX_MASK, 0x80007       /* x87|SSE|AVX plus component 19 */
 .equ XSAVE_APX_COMPONENT_MASK, 0x80000
 .equ XSTATE_BV_OFFSET, 512
