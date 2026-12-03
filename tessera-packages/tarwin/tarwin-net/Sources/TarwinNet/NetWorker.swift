@@ -190,7 +190,8 @@ public final class NetWorker {
     rssIngress: RssIngress? = nil, loopback: Bool = false, linkMtu: UInt32 = 1500,
     interfaceOffloads: InterfaceOffloads? = nil
   ) {
-    pump = NetPump(capacity: capacity)
+    func word() -> UInt64 { UInt64(entropy().0) << 32 | UInt64(entropy().0) }
+    pump = NetPump(capacity: capacity, demuxKey: (word(), word()))
     // RFC 1122 requires delayed acknowledgments below a 500 ms ceiling and
     // at least every second full-sized segment. Twenty microseconds batches
     // same-pass peer traffic without sacrificing Tarwin's microsecond-scale

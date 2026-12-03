@@ -140,6 +140,12 @@ the code it would run on hardware in its host tests:
   `resolveMemoryError` says what the section requires (count, retire,
   terminate the mappers, panic) from who holds the page;
   `retirePage` unmaps it everywhere for good.
+- Device memory (section 19.3): `mapDeviceMemory` puts a device model
+  (`HostedDeviceRegisters`) behind a range of kernel address space with
+  device or write-combining attributes; `mmioLoad` and `mmioStore` are
+  single accesses of 1, 2, 4 or 8 bytes that reach the model once, in
+  order, or are refused; `mmioOrder` is the barrier that drains
+  write-combined stores; `unmapDeviceMemory` ends the mapping for good.
 - `HostedProcessorFeatures` and `hostedFillEntropy` (section 5): what the
   host can guarantee; memory tagging is not offered, and host code itself
   runs without a shadow stack.
