@@ -3,6 +3,7 @@ import PackageDescription
 
 let package = Package(
   name: "TarwinDebugImage",
+  platforms: [.macOS("26.0")],
   products: [.library(name: "TarwinDebugImage", targets: ["TarwinDebugImage"])],
   dependencies: [],
   targets: [
