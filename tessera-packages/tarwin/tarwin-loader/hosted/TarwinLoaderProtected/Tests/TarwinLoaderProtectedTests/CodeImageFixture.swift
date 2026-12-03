@@ -16,7 +16,11 @@ import XCTest
 /// authenticated one of its second and a feature byte. With `tls` (and
 /// `records`) the writable page's first `tlsFileBytes` bytes, which hold both
 /// relocated slots, are also the image's thread-local template, of
-/// `tlsMemoryBytes` in a thread.
+/// `tlsMemoryBytes` in a thread. With `exports` (and `records`) the image is
+/// a framework: it has no entry and a dynamic symbol table that exports one
+/// word of its read-only data under each name. With `imports` (and `records`)
+/// it imports each (module, symbol) as data of a package framework, into the
+/// slots from `importSlotRVA` on.
 struct CodeImageFixture: @unchecked Sendable {
   let segment: NativeExecutableSegment
   let inspected: InspectedImage
@@ -39,6 +43,11 @@ struct CodeImageFixture: @unchecked Sendable {
   static let relativeTargetRVA: UInt64 = 0x4010
   static let authenticatedTargetRVA: UInt64 = 0x4020
 
+  /// The first import's slot; each further import takes the next word.
+  static let importSlotRVA = writableDataRVA + 0x80
+  /// The word the first export names; each further export the next word.
+  static let exportRVA = readOnlyDataRVA + 0x40
+
   static let tlsRVA = writableDataRVA
   static let tlsFileBytes = 0x40
   static let tlsMemoryBytes = 0x60
@@ -47,7 +56,11 @@ struct CodeImageFixture: @unchecked Sendable {
   /// The image's `.tirload` bytes, with `records`.
   var loaderRecords: [UInt8] { inspected.loaderRecords.map { Array(file[$0]) } ?? [] }
 
-  init(variant: UInt8 = 0, data: Bool = false, records: Bool = false, tls: Bool = false) throws {
+  init(
+    variant: UInt8 = 0, data: Bool = false, records: Bool = false, tls: Bool = false,
+    exports: [String] = [], imports: [(module: String, symbol: String)] = []
+  ) throws {
+    let framework = !exports.isEmpty
     var file = [UInt8](repeating: 0, count: records ? 0x16000 : data ? 0x15000 : 0x9000)
     func put(_ value: UInt64, _ at: Int, _ bytes: Int) {
       for i in 0..<bytes { file[at + i] = UInt8(truncatingIfNeeded: value >> (8 * i)) }
@@ -57,7 +70,7 @@ struct CodeImageFixture: @unchecked Sendable {
     put(3, 16, 2)
     put(UInt64(ElfMachine.aarch64), 18, 2)
     put(1, 20, 4)
-    put(0x4000, 24, 8)
+    put(framework ? 0 : 0x4000, 24, 8)
     put(64, 32, 8)
     put(64, 52, 2)
     put(56, 54, 2)
@@ -117,7 +130,7 @@ struct CodeImageFixture: @unchecked Sendable {
     note(3, Array("[]".utf8))
     note(4, [26, 11, 1, 26, 11, 1, 26, 11, 1])
     note(5, [0])
-    note(7, [0, 0])
+    note(7, framework ? [1, 1] : [0, 0])
     let noteBytes = notePosition - noteStart
     program(noteProgram, 4, 4, UInt64(noteStart), 0, UInt64(noteBytes))
     if records {
@@ -134,13 +147,20 @@ struct CodeImageFixture: @unchecked Sendable {
         (0..<bytes).map { UInt8(truncatingIfNeeded: value >> ($0 * 8)) }
       }
       let feature = Array("feature".utf8)
+      var importTable: [UInt8] = []
+      for (index, entry) in imports.enumerated() {
+        importTable += word(UInt64(Self.importSlotRVA + index * 8), 8) + [1, 1]
+        importTable += [UInt8](repeating: 0, count: 16) + word(0, 4)
+        importTable += word(UInt64(entry.module.utf8.count), 2) + Array(entry.module.utf8)
+        importTable += word(UInt64(entry.symbol.utf8.count), 2) + Array(entry.symbol.utf8)
+      }
       let loaderTables: [[UInt8]] = [
         word(UInt64(Self.relativeSlotRVA), 8),
         word(UInt64(Self.authenticatedSlotRVA), 8) + word(0x1234_5678, 4),
-        [], [], [], [], word(0, 4),
+        importTable, [], [], [], word(0, 4),
         word(UInt64(Self.featureByteRVA), 8) + word(UInt64(feature.count), 2) + feature,
       ]
-      let counts: [UInt64] = [1, 1, 0, 0, 0, 0, 1, 1]
+      let counts: [UInt64] = [1, 1, UInt64(imports.count), 0, 0, 0, 1, 1]
       var position = 16 + 16 * loaderTables.count
       let total = position + loaderTables.reduce(0) { $0 + $1.count }
       var section: [UInt8] = [84, 76, 68, 49, 1, 0, UInt8(loaderTables.count), 0]
@@ -155,10 +175,10 @@ struct CodeImageFixture: @unchecked Sendable {
       file[sectionAt..<sectionAt + section.count] = section[...]
 
       let sectionTableAt = 0x15400
-      let namesAt = 0x15600
+      let namesAt = 0x15680
       put(UInt64(sectionTableAt), 40, 8)
       put(64, 58, 2)
-      put(6, 60, 2)
+      put(framework ? 9 : 6, 60, 2)
       put(5, 62, 2)
       var names: [UInt8] = [0]
       func name(_ text: String) -> UInt64 {
@@ -188,6 +208,30 @@ struct CodeImageFixture: @unchecked Sendable {
       put(3, at + 4, 4)
       put(UInt64(namesAt), at + 24, 8)
       put(UInt64(names.count), at + 32, 8)
+      if framework {
+        let symbolsAt = 0x15700
+        let stringsAt = 0x15900
+        var symbols = [UInt8](repeating: 0, count: 24)
+        var strings: [UInt8] = [0]
+        for (index, export) in exports.enumerated() {
+          let at = strings.count
+          strings += Array(export.utf8) + [0]
+          symbols += word(UInt64(at), 4) + [0x11, 0] + word(8, 2)
+            + word(UInt64(Self.exportRVA + index * 8), 8) + word(8, 8)
+        }
+        header(6, ".dynsym", 11, 0, 0, UInt64(symbolsAt), UInt64(symbols.count))
+        put(7, sectionTableAt + 6 * 64 + 40, 4)
+        put(1, sectionTableAt + 6 * 64 + 44, 4)
+        put(8, sectionTableAt + 6 * 64 + 48, 8)
+        put(24, sectionTableAt + 6 * 64 + 56, 8)
+        header(7, ".dynstr", 3, 0, 0, UInt64(stringsAt), UInt64(strings.count))
+        header(
+          8, ".rodata", 1, 2, UInt64(Self.exportRVA), UInt64(0xc000 + Self.exportRVA - Self.readOnlyDataRVA),
+          UInt64(8 * exports.count))
+        file[symbolsAt..<symbolsAt + symbols.count] = symbols[...]
+        file[stringsAt..<stringsAt + strings.count] = strings[...]
+        put(UInt64(names.count), at + 32, 8)
+      }
       file[namesAt..<namesAt + names.count] = names[...]
     }
     // Canonical non-segment bytes on the first code page prove that prepare
@@ -198,7 +242,7 @@ struct CodeImageFixture: @unchecked Sendable {
     let root = try file.withUnsafeBytes { bytes in
       let image = try XCTUnwrap(inspectELF(
         bytes, target: ElfMachine.aarch64, addressLimit: 1 << 32,
-        finalized: false, requiresEntry: true))
+        finalized: false, requiresEntry: !framework))
       var stack = [BlakeCv](repeating: zero, count: 54)
       return try stack.withUnsafeMutableBufferPointer {
         try XCTUnwrap(nativeSigningID(bytes, image: image, scratch: $0))
@@ -217,7 +261,7 @@ struct CodeImageFixture: @unchecked Sendable {
       let image = try XCTUnwrap(
         inspectELF(
           fileBytes, target: ElfMachine.aarch64, addressLimit: 1 << 32,
-          finalized: false, requiresEntry: true))
+          finalized: false, requiresEntry: !framework))
       let index = try nodes.withUnsafeMutableBufferPointer {
         try XCTUnwrap(NativePageIndex(file: fileBytes, image: image, storage: $0))
       }

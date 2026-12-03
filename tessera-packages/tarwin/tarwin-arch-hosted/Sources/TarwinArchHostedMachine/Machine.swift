@@ -167,6 +167,7 @@ final class HostedCPU: @unchecked Sendable {
   /// The data the CPU's buffers hold (section 25.8); zero when empty. An
   /// atomic because the other hardware threads of the core can sample it.
   let bufferData = KernelAtomicUInt64(0)
+  let memoryAccess = HostedMemoryAccessCounters()
   /// Whether the CPU's model leaks between the hardware threads of a core:
   /// 0 until the CPU has been online, 1 no, 2 yes.
   let siblingLeak = KernelAtomicUInt32(0)
@@ -308,6 +309,7 @@ public final class HostedMachine: @unchecked Sendable {
   let exceptionTable = HostedExceptionTable()
   let speculationConfig = HostedSpeculationConfig()
   let coreTopology = HostedCoreTopologyState()
+  let memoryNodes = HostedMemoryNodeState()
   let suspend = HostedSuspendState()
   let protected = HostedProtectedState()
   let protectionKeys = HostedKeyState()

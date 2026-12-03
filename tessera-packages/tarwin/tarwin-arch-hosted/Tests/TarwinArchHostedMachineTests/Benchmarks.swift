@@ -2193,4 +2193,50 @@ final class HostedMachineBenchmarks: XCTestCase {
     assertFlat("ACPI tables, per CPU", small: small.perCPU, large: large.perCPU)
     assertFlat("ACPI tables, per device", small: small.perDevice, large: large.perDevice)
   }
+
+  /// Finding an address's node and charging an access to it are a search
+  /// of the sorted ranges: they do not grow with the nodes or with how
+  /// many pieces their memory is in.
+  func testMemoryNodeLookupAndAccessDoNotGrowWithNodesOrRanges() throws {
+    func measure(nodes: Int, rangesPerNode: Int) throws -> (lookup: Double, touch: Double) {
+      let machine = try XCTUnwrap(HostedMachine(cpuCount: nodes, lineCount: 0))
+      // Ranges of a megabyte, the nodes' interleaved, a megabyte apart.
+      let total = nodes * rangesPerNode
+      let topology = try XCTUnwrap(
+        HostedMemoryNodeTopology(
+          nodes: try (0..<nodes).map { node in
+            HostedMemoryNode(
+              cpus: [node],
+              memory: try (0..<rangesPerNode).map { piece in
+                try XCTUnwrap(
+                  HostedFirmwareRange(
+                    base: UInt64(piece * nodes + node) << 21 + 1 << 32, byteCount: 1 << 20))
+              })
+          }))
+      XCTAssertTrue(machine.installMemoryNodes(topology))
+      var misses = 0
+      var next = 0
+      let lookup = nanosPerOperation(200_000) {
+        next = (next &+ 7919) % total
+        if machine.memoryNode(ofAddress: UInt64(next) << 21 + 1 << 32) != next % nodes { misses += 1 }
+      }
+      let touch = machine.run(cpu: nodes - 1) {
+        nanosPerOperation(200_000) {
+          next = (next &+ 7919) % total
+          if machine.touchMemory(at: UInt64(next) << 21 + 1 << 32) == nil { misses += 1 }
+        }
+      }!
+      XCTAssertEqual(misses, 0)
+      // Every access was charged, to one node or another.
+      let counts = try XCTUnwrap(machine.memoryAccessCounts(cpu: nodes - 1))
+      XCTAssertGreaterThan(counts.local, 0)
+      XCTAssertGreaterThanOrEqual(counts.remote, counts.local)
+      return (lookup, touch)
+    }
+    let small = try measure(nodes: 2, rangesPerNode: 1)
+    let large = try measure(
+      nodes: HostedMemoryNodeTopology.maximumNodeCount, rangesPerNode: 4_096)
+    assertFlat("memory node of an address", small: small.lookup, large: large.lookup)
+    assertFlat("memory access charged to its node", small: small.touch, large: large.touch)
+  }
 }
