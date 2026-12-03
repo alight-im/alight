@@ -219,6 +219,39 @@ discovery-document validation are separate halves of the same mirror
 release contract: a train mirror is publication-complete only when both
 checks pass.
 
+`mirrorcheck` and `mirrordiscoverycheck` validate one release at a time,
+but a mirror is one channel whose catalog is canonical across every train
+and architecture it offers. `tarwin-package-pack mirrorsitecheck` is the
+complete post-upload gate: it takes every release prefix/package pair the
+operator published and validates the served catalog, every metadata
+document and every object payload as one site. Every package authenticates
+end to end under installation trust before one served byte is accepted.
+Canonical `TRM1` metadata is derived from each authenticated extraction,
+the canonical `TRC1` catalog is derived from exactly those metadata bytes
+and the served `catalog.trc` must reproduce that catalog byte for byte. A
+foreign entry for a release the operator did not publish, a missing entry,
+a substitution, a canonical-order violation or a stale train fact is a
+site validation failure rather than an uninspected unrelated release. Each
+served `<prefix>train.trm` must then reproduce its canonical bytes exactly.
+Only after the complete discovery surface passes are the large object
+payloads fetched through the device's own HTTP/1.1 range transport and
+compared byte for byte with the authenticated extractions. Input source
+order is irrelevant: release reports are in prefix byte order and the
+catalog is in canonical `TRC1` order. The command fails closed on duplicate
+or overlapping source prefixes, tampered metadata, a missing object, one
+changed object byte and transport coding or framing violations. Validation
+keeps each extraction private and removes it on every path; the discovery
+proof completes before any image object is fetched, so a broken catalog
+never costs an image transfer.
+
+Extraction, authentication and metadata derivation of independent releases
+are independent work on disjoint bytes, so `mirrorrelease`,
+`mirrorreleasecheck` and `mirrorsitecheck` evaluate them in parallel
+bounded to the host's processor count. Results collect in canonical prefix
+order and the first failure reported is exactly the one a sequential pass
+reports. Output bytes, error identity and reports are unchanged; the wall
+time release automation waits on a mirror of many trains is not.
+
 - **`RELEASE.md`** describes actual changes for the release week, not a
   cumulative changelog. Keep claims tied to source changes and validation
   actually performed. Historical notes are available in Cairn history.
