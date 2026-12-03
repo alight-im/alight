@@ -766,6 +766,22 @@ public final class I8042Controller {
         yMaximum: model.version == 6 ? 1535 : 767)
     }
 
+    // Version 4 has one fixed E7 signature; EC's third byte is 0x8a. Its
+    // packet shape and sensor geometry are Pinnacle's, but its register
+    // command mode uses disable as the address command.
+    if e7 == [0x73, 0x02, 0x64], ec[2] == 0x8a {
+      return PS2ALPSTouchpadInfo(
+        protocolVersion: 4,
+        deviceID: UInt32(e7[0]) << 16 | UInt32(e7[1]) << 8 | UInt32(e7[2]),
+        firmwareVersion: UInt32(ec[0]) << 16 | UInt32(ec[1]) << 8 | UInt32(ec[2]),
+        byte0: 0x8f,
+        mask0: 0x8f,
+        xMaximum: 2000,
+        yMaximum: 1400,
+        xBitmapBits: 15,
+        yBitmapBits: 11)
+    }
+
     // Version 3 devices share no fixed E7 signature. The command-mode
     // response names Pinnacle (88-07-90 through 88-07-9d) and Rushmore
     // (88-08-xx); both use the same packet framing with different bitmap
@@ -811,13 +827,16 @@ public final class I8042Controller {
     try send(port, [0xea])
   }
 
-  /// One nibble of a version 3 register address or value. The generation
-  /// carries nibbles in ordinary rate and resolution commands; the value
+  /// One nibble of a version 3 or 4 register address or value. The
+  /// generation carries nibbles in ordinary rate and resolution commands,
+  /// except that version 4's zero nibble is the enable command; the value
   /// ten is a GET_ID-shaped command whose one response byte is command
   /// noise and is read away.
-  private func alpsV3Nibble(_ port: PS2Port, _ nibble: UInt8) throws(DriverError) {
+  private func alpsV3Nibble(
+    _ port: PS2Port, _ nibble: UInt8, version4: Bool = false
+  ) throws(DriverError) {
     switch nibble {
-    case 0: try send(port, [0xf0])
+    case 0: try send(port, [version4 ? 0xf4 : 0xf0])
     case 1: try send(port, [0xf6])
     case 2: try send(port, [0xe7])
     case 3...9:
@@ -830,19 +849,23 @@ public final class I8042Controller {
   }
 
   /// Selects a register in command mode. Version 3's address command is
-  /// wrap reset, followed by the sixteen address bits a nibble at a time,
-  /// most significant first.
-  private func alpsV3SetAddress(_ port: PS2Port, _ address: UInt16) throws(DriverError) {
-    try send(port, [0xec])
+  /// wrap reset and version 4's is disable, followed by the sixteen
+  /// address bits a nibble at a time, most significant first.
+  private func alpsV3SetAddress(
+    _ port: PS2Port, _ address: UInt16, version4: Bool = false
+  ) throws(DriverError) {
+    try send(port, [version4 ? 0xf5 : 0xec])
     for shift in stride(from: 12, through: 0, by: -4) {
-      try alpsV3Nibble(port, UInt8(address >> UInt16(shift) & 0x0f))
+      try alpsV3Nibble(port, UInt8(address >> UInt16(shift) & 0x0f), version4: version4)
     }
   }
 
   /// Reads the selected register. The answer carries its address in the
   /// first two bytes; a different address is not the register asked for.
-  private func alpsV3ReadRegister(_ port: PS2Port, _ address: UInt16) throws(DriverError) -> UInt8 {
-    try alpsV3SetAddress(port, address)
+  private func alpsV3ReadRegister(
+    _ port: PS2Port, _ address: UInt16, version4: Bool = false
+  ) throws(DriverError) -> UInt8 {
+    try alpsV3SetAddress(port, address, version4: version4)
     let answer = try send(port, [0xe9], expecting: 3)
     guard answer.count == 3,
       UInt16(answer[0]) << 8 | UInt16(answer[1]) == address
@@ -852,16 +875,18 @@ public final class I8042Controller {
 
   /// Writes the register whose address the last read or address command
   /// selected, high nibble first as the register protocol expects.
-  private func alpsV3WriteCurrentRegister(_ port: PS2Port, _ value: UInt8) throws(DriverError) {
-    try alpsV3Nibble(port, value >> 4)
-    try alpsV3Nibble(port, value & 0x0f)
+  private func alpsV3WriteCurrentRegister(
+    _ port: PS2Port, _ value: UInt8, version4: Bool = false
+  ) throws(DriverError) {
+    try alpsV3Nibble(port, value >> 4, version4: version4)
+    try alpsV3Nibble(port, value & 0x0f, version4: version4)
   }
 
   private func alpsV3WriteRegister(
-    _ port: PS2Port, _ address: UInt16, _ value: UInt8
+    _ port: PS2Port, _ address: UInt16, _ value: UInt8, version4: Bool = false
   ) throws(DriverError) {
-    try alpsV3SetAddress(port, address)
-    try alpsV3WriteCurrentRegister(port, value)
+    try alpsV3SetAddress(port, address, version4: version4)
+    try alpsV3WriteCurrentRegister(port, value, version4: version4)
   }
 
   /// Whether bit 7 of the generation's trackstick register says a stick is
@@ -984,6 +1009,31 @@ public final class I8042Controller {
     }
   }
 
+  /// Selects version 4 absolute mode and programs its interrupt and
+  /// gesture registers. After command mode the rate sequence changes the
+  /// packet stream from nine bytes to the denser eight-byte form; the one
+  /// byte of the GET_ID answer is register noise and is read away.
+  private func alpsV4Start(_ port: PS2Port) throws(DriverError) {
+    try alpsV3EnterCommandMode(port)
+    do throws(DriverError) {
+      let mode = try alpsV3ReadRegister(port, 0x0004, version4: true)
+      try alpsV3WriteCurrentRegister(port, mode | 0x02, version4: true)
+      for (address, value) in [
+        (0x0007, 0x8c), (0x0149, 0x03), (0x0160, 0x03), (0x017f, 0x15),
+        (0x0151, 0x01), (0x0168, 0x03), (0x014a, 0x03), (0x0161, 0x03),
+      ] {
+        try alpsV3WriteRegister(port, UInt16(address), UInt8(value), version4: true)
+      }
+    } catch {
+      _ = try? alpsV3ExitCommandMode(port)
+      throw error
+    }
+    try alpsV3ExitCommandMode(port)
+    try send(port, [0xf3, 0xc8, 0xf3, 0x64, 0xf3, 0x50])
+    _ = try send(port, [0xf2], expecting: 1)
+    try send(port, [0xf3, 0x64, 0xf4])
+  }
+
   /// Selects whether commands pass through a DualPoint device to its
   /// stick. The device may answer with as many as three bytes; they are
   /// command noise and are discarded, as the hardware expects.
@@ -1073,6 +1123,10 @@ public final class I8042Controller {
   private func alpsStart(_ port: PS2Port, _ info: PS2ALPSTouchpadInfo) throws(DriverError) {
     if info.protocolVersion == 3 {
       try alpsV3Start(port, info)
+      return
+    }
+    if info.protocolVersion == 4 {
+      try alpsV4Start(port)
       return
     }
     if info.protocolVersion == 6 {
