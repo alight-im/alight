@@ -103,6 +103,21 @@ private func bl(from: UInt64, to: UInt64) -> UInt32 {
   }
   #expect(found.count == 1)
   if case .indirectRecursion = found[0] {} else { Issue.record("wrong violation \(found)") }
+  // With every member's bound stated the cycle is charged each frame times
+  // its bound: p (16 bytes) at most twice, q (32 bytes) at most once.
+  let framed = [
+    function("p", at: 0x1000, [0xd100_43ff, bl(from: 0x1004, to: 0x2000), 0x9100_43ff, 0xd65f_03c0]),
+    function("q", at: 0x2000, [0xd100_83ff, bl(from: 0x2004, to: 0x1000), 0x9100_83ff, 0xd65f_03c0]),
+  ]
+  #expect(
+    stackVerdict(
+      functions: framed, annotations: .init(text: "activations p 2\nactivations q 1\n")!,
+      stackBytes: 32768)
+      == .within(.init(maximumDepth: 64, deepest: "p", functionCount: 2, edgeCount: 2)))
+  #expect(
+    stackVerdict(
+      functions: framed, annotations: .init(text: "activations p 2\n")!, stackBytes: 32768)
+      == .violations([.indirectRecursion(function: "q")]))
 
   #expect(
     stackVerdict(
@@ -159,4 +174,88 @@ private func bl(from: UInt64, to: UInt64) -> UInt32 {
         .init(maximumDepth: 1_600_000, deepest: "f0", functionCount: count, edgeCount: count - 1)))
   print("stack depth check: \(count) functions in \(elapsed)")
   #expect(elapsed < .seconds(20))
+}
+
+/// `cmp x8,#2; b.hi; nop; adr x9,table; adr x10,base; mov w1,#1;
+/// ldrb w11,[x9,x8]; add x10,x10,x11,lsl #2; br x10`, then four `ret`s; the
+/// table follows at 0x2000.
+private let tableWords: [UInt32] = [
+  0xf100_091f,  // 0x1000 cmp x8, #2
+  0x5400_0168,  // 0x1004 b.hi 0x1030
+  0xd503_201f,  // 0x1008 nop
+  0x1000_7fc9,  // 0x100c adr x9, 0x2004
+  0x1000_00aa,  // 0x1010 adr x10, 0x1024
+  0x5280_0021,  // 0x1014 mov w1, #1
+  0x3868_692b,  // 0x1018 ldrb w11, [x9, x8]
+  0x8b0b_094a,  // 0x101c add x10, x10, x11, lsl #2
+  0xd61f_0140,  // 0x1020 br x10
+  0xd65f_03c0, 0xd65f_03c0, 0xd65f_03c0, 0xd65f_03c0,
+]
+
+private func tableTargets(
+  _ words: [UInt32] = tableWords, table: [UInt8] = [0, 1, 2], landings: Set<UInt64> = [0x1030]
+) -> [UInt64]? {
+  let placed = words.enumerated().map { (address: 0x1000 + UInt64($0.offset) * 4, word: $0.element) }
+  return jumpTableTargets(words: placed, position: 8, landings: landings) { address, count in
+    address >= 0x2004 && Int(address - 0x2004) + count <= table.count
+      ? Array(table[Int(address - 0x2004)..<Int(address - 0x2004) + count]) : nil
+  }
+}
+
+@Test func stackJumpTableIsProvenFromItsCompareAndItsEntries() {
+  #expect(tableTargets() == [0x1024, 0x1028, 0x102c])
+  // b.hs admits one index fewer than b.hi.
+  var words = tableWords
+  words[1] = 0x5400_0162
+  #expect(tableTargets(words) == [0x1024, 0x1028])
+  // A 32-bit compare bounds the index when the instruction before it wrote
+  // the 32-bit register: `sub w8, w8, #1; cmp w8, #2`.
+  words = [0x5100_0508, 0x7100_091f] + tableWords[1...]
+  let placed = words.enumerated().map { (address: 0xffc + UInt64($0.offset) * 4, word: $0.element) }
+  #expect(
+    jumpTableTargets(words: placed, position: 9, landings: [0x1030]) { address, count in
+      address == 0x2004 && count == 3 ? [0, 1, 2] : nil
+    } == [0x1024, 0x1028, 0x102c])
+}
+
+@Test func stackJumpTableRefusesWhatItCannotProve() {
+  // The table is not in read-only memory, or ends before the last entry.
+  #expect(tableTargets(table: [0, 1]) == nil)
+  // A branch of the image lands between the compare and the jump.
+  #expect(tableTargets(landings: [0x1030, 0x1010]) == nil)
+  #expect(tableTargets(landings: [0x1030, 0x1004]) == nil)
+  var words = tableWords
+  words[1] = 0xd503_201f  // no conditional branch after the compare
+  #expect(tableTargets(words) == nil)
+  words = tableWords
+  words[0] = 0x7100_091f  // cmp w8: the high half of the index is unbounded
+  #expect(tableTargets(words) == nil)
+  words = tableWords
+  words[5] = 0x5280_0028  // mov w8, #1 replaces the compared index
+  #expect(tableTargets(words) == nil)
+  words = tableWords
+  words[5] = 0xf940_0129  // ldr x9, [x9]: not part of the sequence
+  #expect(tableTargets(words) == nil)
+  words = tableWords
+  words[8] = 0xd61f_0160  // br x11: the entry, not the computed target
+  #expect(tableTargets(words) == nil)
+}
+
+@Test func stackVerdictHonoursAliasesAndProvenJumps() {
+  var switcher = function("switcher", at: 0x1000, tableWords)
+  #expect(
+    stackVerdict(functions: [switcher], annotations: .init(), stackBytes: 1000)
+      == .violations([.indirectJump(function: "switcher")]))
+  switcher.localJumps = [0x1020]
+  #expect(
+    stackVerdict(functions: [switcher], annotations: .init(), stackBytes: 1000)
+      == .within(.init(maximumDepth: 0, deepest: "switcher", functionCount: 1, edgeCount: 0)))
+
+  // `image_start` and `entry` name one address; facts stated for either apply.
+  var entry = function("image_start", at: 0x3000, [0x9100_001f, 0xd65f_03c0])  // mov sp, x0
+  entry.aliases = ["entry"]
+  let stated = StackAnnotations(text: "frame entry 48\n")!
+  #expect(
+    stackVerdict(functions: [entry], annotations: stated, stackBytes: 1000)
+      == .within(.init(maximumDepth: 48, deepest: "image_start", functionCount: 1, edgeCount: 0)))
 }

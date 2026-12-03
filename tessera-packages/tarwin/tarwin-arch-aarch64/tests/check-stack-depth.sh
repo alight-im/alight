@@ -52,6 +52,39 @@ printf 'activations deep 3\n' >"$out/recurse.annotations"
 "$tool" "$out/recurse.elf" --annotations "$out/recurse.annotations" \
   | grep -F 'stack depth 3136 of' >/dev/null
 
+# So does a call cycle through other functions: every member states its
+# bound and the cycle is charged each frame times its bound.
+fixture cycle -DDEEP_FRAME=1024 -DCYCLE
+refused "$out/cycle.elf" 'is part of a call cycle through other functions without an `activations` bound'
+printf 'activations deep 2\n' >"$out/cycle.annotations"
+refused "$out/cycle.elf" 'middle is part of a call cycle' --annotations "$out/cycle.annotations"
+printf 'activations deep 2\nactivations middle 2\n' >"$out/cycle.annotations"
+"$tool" "$out/cycle.elf" --annotations "$out/cycle.annotations" \
+  | grep -F 'stack depth 2160 of' >/dev/null
+
+# An annotation may name a function by any symbol at its address.
+fixture alias -DDEEP_FRAME=1024 -DRECURSE -DALIAS
+printf 'activations deep_alias 3\n' >"$out/alias.annotations"
+"$tool" "$out/alias.elf" --annotations "$out/alias.annotations" \
+  | grep -F 'stack depth 3136 of' >/dev/null
+
+# A jump table is proven from the image: the compare bounds the index, the
+# table is read from read-only memory and every entry lands in the function.
+fixture table -DDEEP_FRAME=1024 -DTABLE
+"$tool" "$out/table.elf" | grep -F 'stack depth 1088 of' >/dev/null
+# An entry that leaves the function, an index nothing compared, a compare of
+# half the index register, a table the kernel could write and a branch into
+# the sequence past its compare each leave the jump unproven.
+for broken in -DTABLE_LAST=4 -DTABLE_UNGUARDED -DTABLE_WIDE_COMPARE \
+  -DTABLE_WRITABLE -DTABLE_LANDING; do
+  fixture broken -DDEEP_FRAME=1024 -DTABLE "$broken"
+  refused "$out/broken.elf" 'switcher makes an indirect jump'
+done
+printf 'jumps switcher\n' >"$out/table.annotations"
+fixture stated -DDEEP_FRAME=1024 -DTABLE -DTABLE_UNGUARDED
+"$tool" "$out/stated.elf" --annotations "$out/table.annotations" \
+  | grep -F 'stack depth 1088 of' >/dev/null
+
 # An indirect call needs its complete target set.
 fixture indirect -DDEEP_FRAME=1024 -DINDIRECT
 refused "$out/indirect.elf" 'deep makes an indirect call'

@@ -54,7 +54,7 @@ public struct RealTimeClockLimits: Equatable, Sendable {
 /// was the cause, and reports whether it was. An alarm that is not strictly
 /// in the device's future is refused rather than fired immediately, so a
 /// caller can never mistake a late request for a wake.
-public protocol RealTimeClock {
+public protocol RealTimeClock: Sendable {
   var limits: RealTimeClockLimits { get }
   mutating func now() -> Result<WallClockTime, DriverError>
   mutating func set(_ time: WallClockTime) -> Result<Void, DriverError>

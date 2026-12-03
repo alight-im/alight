@@ -1,5 +1,6 @@
 import Foundation
 import RealTimeClockDriver
+import Synchronization
 import TarwinDeviceKit
 import XCTest
 
@@ -9,6 +10,7 @@ import XCTest
 final class QEMUMachine: @unchecked Sendable {
   struct Failure: Error { let reason: String }
   private let process = Process(), input = Pipe(), output = Pipe()
+  private let stopped = Mutex(false)
 
   /// The emulator named by `variable`, or found by that name on `PATH`.
   static func locate(_ name: String, variable: String) throws -> String {
@@ -40,11 +42,19 @@ final class QEMUMachine: @unchecked Sendable {
     }
   }
   deinit { stop() }
+  /// Ends the emulator and reaps it directly. `Process.waitUntilExit` learns
+  /// of the exit through the run loop of the thread that launched the
+  /// process, which an asynchronous test may never be on again.
   func stop() {
-    if process.isRunning {
-      process.terminate()
-      process.waitUntilExit()
-    }
+    guard stopped.withLock({ done in
+      defer { done = true }
+      return !done
+    }) else { return }
+    let child = process.processIdentifier
+    guard child > 0 else { return }
+    kill(child, SIGKILL)
+    var status: Int32 = 0
+    while waitpid(child, &status, 0) < 0 && errno == EINTR {}
   }
 
   @discardableResult func command(_ line: String) throws -> String {

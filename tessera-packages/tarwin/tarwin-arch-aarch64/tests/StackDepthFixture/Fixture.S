@@ -30,11 +30,17 @@ literal:                          /* data in text must not be decoded */
     .quad 0x94000000d10fffff
 
 .type deep, %function
+#ifdef ALIAS
+deep_alias:                       /* a second name for the same function */
+#endif
 deep:
     sub sp, sp, #(DEEP_FRAME >> 12), lsl #12
     sub sp, sp, #(DEEP_FRAME & 0xfff)
 #ifdef RECURSE
     bl deep
+#endif
+#ifdef CYCLE
+    bl middle                     /* middle tail-calls deep: a call cycle */
 #endif
 #ifdef INDIRECT
     blr x9
@@ -42,3 +48,48 @@ deep:
     add sp, sp, #(DEEP_FRAME & 0xfff)
     add sp, sp, #(DEEP_FRAME >> 12), lsl #12
     ret
+
+#ifdef TABLE
+/* A compiler-shaped jump table: three cases, the index compared first. */
+#ifndef TABLE_LAST
+#define TABLE_LAST 2
+#endif
+.type switcher, %function
+switcher:
+#ifdef TABLE_WIDE_COMPARE
+    cmp w0, #2                    /* bounds only the low word of x0 */
+#else
+    cmp x0, #2
+#endif
+#ifdef TABLE_UNGUARDED
+    nop
+#else
+    b.hi 9f
+#endif
+4:  adr x9, switch_table
+    adr x10, 1f
+    mov w1, #1
+    ldrb w11, [x9, x0]
+    add x10, x10, x11, lsl #2
+    br x10
+1:  ret
+2:  ret
+3:  ret
+9:  ret
+
+.type after_switcher, %function
+after_switcher:                   /* entry 4 of the table would land here */
+#ifdef TABLE_LANDING
+    b 4b                          /* reaches the table with no index compared */
+#endif
+    ret
+
+#ifdef TABLE_WRITABLE
+.section .data, "aw"              /* the kernel could rewrite the table */
+#else
+.section .rodata, "a"
+#endif
+switch_table:
+    .byte 0, 1, TABLE_LAST
+.text
+#endif

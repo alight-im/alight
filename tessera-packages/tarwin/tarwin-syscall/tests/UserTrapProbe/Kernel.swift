@@ -154,6 +154,11 @@ struct ProbeMachine: CallMachine {
   func park(_ ticket: SleepTicket) -> WaitEnd {
     fail("USER-TRAP-PROBE-FAILED a wait would have slept\n")
   }
+  /// No object of this probe has an info record.
+  func objectInfo(
+    _ object: UnsafePointer<ObjectHeader>, version: UInt32, address: UInt64,
+    bytesAvailable: UInt64
+  ) -> ObjectInfoOutcome { .unsupported }
   func destroy(_ header: UnsafePointer<ObjectHeader>) { Layout.state.pointee.destroyed += 1 }
   func lastHandleClosed(koid: UInt64, kind: UInt32) { Layout.state.pointee.lastClosed += 1 }
   func invalidated(process: UInt64, name: UInt64) { Layout.state.pointee.invalidated += 1 }

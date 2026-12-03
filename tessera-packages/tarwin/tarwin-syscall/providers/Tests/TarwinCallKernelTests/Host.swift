@@ -214,6 +214,16 @@ final class Host: @unchecked Sendable {
         ticket,
         queue: objectWait ? host.space.pointee.objectWaits : host.space.pointee.addressWaits)
     }
+    /// The owner of every other object here answers version 1 of its topic
+    /// with the object's koid.
+    func objectInfo(
+      _ object: UnsafePointer<ObjectHeader>, version: UInt32, address: UInt64,
+      bytesAvailable: UInt64
+    ) -> ObjectInfoOutcome {
+      guard version == 1 else { return .unsupported }
+      guard bytesAvailable >= 8 else { return .bufferTooSmall(8) }
+      return copy.storeUserWord(object.pointee.koid, to: address) ? .written(8) : .fault
+    }
     func destroy(_ header: UnsafePointer<ObjectHeader>) {
       let koid = header.pointee.koid
       host.record { $0.destroyed.append(koid) }
