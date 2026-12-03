@@ -140,3 +140,45 @@ private func installed(pending: UInt64 = 0, enable: UInt64 = 0) -> InterruptFile
   #expect(sum != 0)
   print("rv64 kernel IPI: 1000000 file plans and classifications in \(elapsed)")
 }
+
+@Test func theOrdinaryMaskHoldsEverythingButStopAndRestoresWhatItFound() {
+  let both = RvOrdinaryInterruptMask.heldSources
+  // Nested: unmasked file, then the mask again, then a file an outer owner
+  // closed completely (threshold 1 delivers nothing, not even stop).
+  for (outer, sources) in [(UInt64(0), both), (2, 0), (1, Rv64InterruptEnable.timer), (40, both)] {
+    var file = installed()
+    file.write(RvIMSIC.thresholdSelect, outer)
+    let masked = RvOrdinaryInterruptMask.threshold(whileMasked: outer)
+    let token = RvOrdinaryInterruptMask.token(threshold: outer, enabledSources: sources)
+    file.write(RvIMSIC.thresholdSelect, masked)
+    for ipi in all { file.signal(ipi.message) }
+    let taken = file.claim().flatMap { RvKernelIPI(acknowledged: $0) }
+    #expect(taken == (outer == 1 ? nil : .stop))
+    #expect(outer == 1 || file.claim() == nil)
+    // Restoring gives back exactly the outer state.
+    #expect(RvOrdinaryInterruptMask.threshold(restoring: token) == outer)
+    #expect(RvOrdinaryInterruptMask.sources(restoring: token) == sources)
+  }
+  // The external enable is never one of the held sources: stop needs it.
+  #expect(RvOrdinaryInterruptMask.heldSources & Rv64InterruptEnable.external == 0)
+  #expect(
+    RvOrdinaryInterruptMask.sources(
+      restoring: RvOrdinaryInterruptMask.token(threshold: 0, enabledSources: ~0)) == both)
+}
+
+@Test func ordinaryMaskTokensFormAtScale() {
+  let clock = ContinuousClock()
+  var sum: UInt64 = 0
+  let elapsed = clock.measure {
+    for i in 0..<1_000_000 {
+      let outer = UInt64(i & 63)
+      let token = RvOrdinaryInterruptMask.token(
+        threshold: outer, enabledSources: UInt64(i) & RvOrdinaryInterruptMask.heldSources)
+      sum &+= RvOrdinaryInterruptMask.threshold(whileMasked: outer)
+      sum &+= RvOrdinaryInterruptMask.threshold(restoring: token)
+      sum &+= RvOrdinaryInterruptMask.sources(restoring: token)
+    }
+  }
+  #expect(sum != 0)
+  print("rv64 ordinary mask: 1000000 mask and restore computations in \(elapsed)")
+}

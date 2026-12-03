@@ -101,6 +101,8 @@ public enum NetworkEndpointCreation: Equatable, Sendable {
   case server
   case local
   case vpn
+  /// Raw and ICMP endpoints (`tessera.network.raw`, system images only).
+  case raw
 }
 
 public func networkEndpointEntitlement(
@@ -111,6 +113,7 @@ public func networkEndpointEntitlement(
   case .server: return .networkServer
   case .local: return .networkLocal
   case .vpn: return .networkVPN
+  case .raw: return .networkRaw
   }
 }
 

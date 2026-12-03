@@ -60,28 +60,130 @@ final class CanonicalEntitlementsTests: XCTestCase {
     }
   }
 
-  func testFixedKernelEntitlementMaskUsesOnlyExactSection25Names() {
-    withIndex(
-      "[\"tessera.hypervisor\",\"tessera.memory.extended-limit\","
-        + "\"tessera.network.client\",\"tessera.network.local\",\"tessera.network.server\","
-        + "\"tessera.network.vpn\",\"tessera.scheduling.realtime\",\"tessera.tir.dynamic\"]"
-    ) { optional in
-      let grants = optional!
-      let mask = kernelEntitlementMask(grants)
-      for entitlement in [
-        KernelEntitlement.dynamicTIR, .networkClient, .networkServer, .networkLocal,
-        .networkVPN, .hypervisor, .realtimeScheduling, .extendedMemoryLimit,
-      ] {
-        XCTAssertTrue(KernelEntitlements(mask: mask).contains(entitlement), "\(entitlement)")
-      }
-      XCTAssertFalse(KernelEntitlements(mask: mask).contains(.driver))
+  private func translation(
+    _ spelling: String, profile: SignedImageProfile
+  ) -> KernelEntitlementTranslation {
+    Array(spelling.utf8).withUnsafeBytes {
+      kernelEntitlementTranslation(canonicalJSON: $0, profile: profile)
     }
+  }
 
-    withIndex("[\"tessera.network.client\",\"tessera.network.client.extra\"]") { optional in
-      let partial = optional!
-      XCTAssertEqual(
-        kernelEntitlementMask(partial), UInt64(1) << KernelEntitlement.networkClient.rawValue)
+  private func granted(_ spelling: String, profile: SignedImageProfile) -> KernelEntitlements? {
+    guard case .granted(let entitlements) = translation(spelling, profile: profile) else {
+      return nil
     }
+    return entitlements
+  }
+
+  func testFixedKernelEntitlementMaskUsesOnlyExactSection25Names() {
+    let all =
+      "[\"tessera.driver\",\"tessera.hypervisor\",\"tessera.memory.extended-limit\","
+      + "\"tessera.network.client\",\"tessera.network.local\",\"tessera.network.server\","
+      + "\"tessera.network.vpn\",\"tessera.scheduling.realtime\",\"tessera.tir.dynamic\"]"
+    let everyAppEntitlement: [KernelEntitlement] = [
+      .dynamicTIR, .networkClient, .networkServer, .networkLocal, .networkVPN, .hypervisor,
+      .realtimeScheduling, .extendedMemoryLimit, .driver,
+    ]
+    let entitlements = granted(all, profile: .app)
+    for entitlement in everyAppEntitlement {
+      XCTAssertEqual(entitlements?.contains(entitlement), true, "\(entitlement)")
+    }
+    XCTAssertEqual(entitlements?.contains(.networkRaw), false)
+    // The indexed form reads the same note the same way.
+    withIndex(all) { XCTAssertEqual(kernelEntitlementMask($0!, profile: .app), entitlements?.mask) }
+
+    // A longer name that begins with a governed one grants nothing more.
+    let partial = granted(
+      "[\"tessera.network.client\",\"tessera.network.client.extra\"]", profile: .app)
+    XCTAssertEqual(partial?.contains(.networkClient), true)
+    for entitlement in everyAppEntitlement where entitlement != .networkClient {
+      XCTAssertEqual(partial?.contains(entitlement), false, "\(entitlement)")
+    }
+    // Names the kernel does not enforce set no bit and are not an error.
+    XCTAssertEqual(granted("[\"tessera.camera\",\"tessera.ember.gpu\"]", profile: .app)?.mask, 0)
+    XCTAssertEqual(granted("[]", profile: .app)?.mask, 0)
+  }
+
+  func testEveryGovernedNameIsReadFromOneNoteAmongOthers() {
+    // Ungoverned names before, between and after the governed ones.
+    let note =
+      "[\"a\",\"tessera.driver\",\"tessera.ember.gpu\",\"tessera.hypervisor\","
+      + "\"tessera.memory.extended-limit\",\"tessera.network.client\","
+      + "\"tessera.network.local\",\"tessera.network.raw\",\"tessera.network.server\","
+      + "\"tessera.network.vpn\",\"tessera.scheduling.realtime\",\"tessera.thread.realtime\","
+      + "\"tessera.tir.dynamic\",\"z\"]"
+    let entitlements = granted(note, profile: .system)
+    for entitlement in [
+      KernelEntitlement.dynamicTIR, .networkClient, .networkServer, .networkLocal, .networkVPN,
+      .networkRaw, .hypervisor, .realtimeScheduling, .extendedMemoryLimit, .driver,
+    ] {
+      XCTAssertEqual(entitlements?.contains(entitlement), true, "\(entitlement)")
+    }
+    withIndex(note) {
+      XCTAssertEqual(kernelEntitlementMask($0!, profile: .system), entitlements?.mask)
+    }
+    // Each governed name alone, after an ungoverned one, sets exactly one bit.
+    for name in [
+      "tessera.driver", "tessera.hypervisor", "tessera.memory.extended-limit",
+      "tessera.network.client", "tessera.network.local", "tessera.network.raw",
+      "tessera.network.server", "tessera.network.vpn", "tessera.scheduling.realtime",
+      "tessera.thread.realtime", "tessera.tir.dynamic",
+    ] {
+      let mask = granted("[\"a\",\"\(name)\"]", profile: .system)?.mask ?? 0
+      XCTAssertEqual(mask.nonzeroBitCount, 1, name)
+      XCTAssertNotEqual(mask & (entitlements?.mask ?? 0), 0, name)
+    }
+  }
+
+  func testEitherRealtimeNameGrantsTheDeadlineClass() {
+    for spelling in [
+      "[\"tessera.scheduling.realtime\"]", "[\"tessera.thread.realtime\"]",
+      "[\"tessera.scheduling.realtime\",\"tessera.thread.realtime\"]",
+    ] {
+      let mask = granted(spelling, profile: .app)?.mask
+      XCTAssertNotNil(mask, spelling)
+      XCTAssertTrue(
+        deadlineSchedulingPermitted(signedMask: mask ?? 0, jobCeiling: ~0), spelling)
+      withIndex(spelling) { XCTAssertEqual(kernelEntitlementMask($0!, profile: .app), mask) }
+    }
+    let other = granted("[\"tessera.thread.realtimes\"]", profile: .app)?.mask
+    XCTAssertFalse(deadlineSchedulingPermitted(signedMask: other ?? ~0, jobCeiling: ~0))
+  }
+
+  func testRawNetworkEntitlementIsReadOnlyFromSystemImages() {
+    let note = "[\"tessera.network.client\",\"tessera.network.raw\"]"
+    let system = granted(note, profile: .system)
+    XCTAssertEqual(system?.contains(.networkRaw), true)
+    XCTAssertTrue(
+      networkEndpointCreationPermitted(.raw, signedMask: system?.mask ?? 0, jobCeiling: ~0))
+    XCTAssertFalse(networkEndpointCreationPermitted(.raw, signedMask: system?.mask ?? 0, jobCeiling: 0))
+    for profile in [SignedImageProfile.app, .driver, .kernel] {
+      XCTAssertEqual(translation(note, profile: profile), .notPermittedForProfile, "\(profile)")
+      withIndex(note) { XCTAssertNil(kernelEntitlementMask($0!, profile: profile)) }
+    }
+    // Client authority alone never opens a raw endpoint.
+    let client = granted("[\"tessera.network.client\"]", profile: .system)
+    XCTAssertFalse(
+      networkEndpointCreationPermitted(.raw, signedMask: client?.mask ?? ~0, jobCeiling: ~0))
+  }
+
+  func testDriverEntitlementAloneAdmitsDriverMemoryOperations() {
+    let driver = granted("[\"tessera.driver\"]", profile: .driver)
+    XCTAssertTrue(driverMemoryOperationPermitted(signedMask: driver?.mask ?? 0, jobCeiling: ~0))
+    XCTAssertFalse(driverMemoryOperationPermitted(signedMask: driver?.mask ?? 0, jobCeiling: 0))
+    let others = granted(
+      "[\"tessera.hypervisor\",\"tessera.network.client\",\"tessera.tir.dynamic\"]",
+      profile: .driver)
+    XCTAssertFalse(driverMemoryOperationPermitted(signedMask: others?.mask ?? ~0, jobCeiling: ~0))
+  }
+
+  func testTranslationRefusesMalformedNotes() {
+    for spelling in ["", "[", "[\"b\",\"a\"]", "[\"a\",\"a\"]", "[\"tessera.driver\",]"] {
+      XCTAssertEqual(translation(spelling, profile: .system), .malformed, spelling)
+    }
+    // A malformed tail is malformed even after a name the profile may not carry.
+    XCTAssertEqual(
+      translation("[\"tessera.network.raw\",\"a\"]", profile: .app), .malformed)
   }
 
   func testEmberQueryRequiresExactNameInSignedGrantsAndJobCeiling() {

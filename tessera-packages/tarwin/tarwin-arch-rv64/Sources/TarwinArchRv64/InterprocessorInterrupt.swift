@@ -1,3 +1,5 @@
+import KCore
+
 /// Tarwin section 18.3: the kernel uses IPIs for rescheduling, remote
 /// function calls and stopping CPUs. On rv64 an IPI is an MSI written to the
 /// target hart's supervisor IMSIC interrupt file. The kernel reserves the
@@ -111,7 +113,85 @@ public struct RvKernelIPIFilePlan: Equatable, Sendable {
   }
 }
 
+/// The mask a long kernel section holds: every interrupt except stop is held
+/// back and the hart can still be stopped. The interrupt file's threshold
+/// holds back the external interrupts ranked below stop; the timer and
+/// software interrupts do not pass through the file, so their sie bits are
+/// cleared. sstatus.SIE and sie.SEIE stay as they are.
+public enum RvOrdinaryInterruptMask {
+  /// The sie bits the mask clears.
+  public static let heldSources: UInt64 = Rv64InterruptEnable.software | Rv64InterruptEnable.timer
+
+  /// The threshold the file has while masked, given the one it had. A file
+  /// that already delivers nothing, or stop alone, is left as it is, so the
+  /// mask never lets through what an outer mask holds.
+  @_semantics("tarwin.context.any")
+  public static func threshold(whileMasked current: UInt64) -> UInt64 {
+    current != 0 && current < RvKernelIPI.ordinaryMaskThreshold
+      ? current : RvKernelIPI.ordinaryMaskThreshold
+  }
+
+  /// What `restore` needs: the threshold in the low half, the held sources
+  /// that were enabled in the high half.
+  @_semantics("tarwin.context.any")
+  public static func token(threshold: UInt64, enabledSources: UInt64) -> UInt64 {
+    threshold & 0xffff_ffff | (enabledSources & heldSources) << 32
+  }
+
+  @_semantics("tarwin.context.any")
+  public static func threshold(restoring token: UInt64) -> UInt64 { token & 0xffff_ffff }
+
+  @_semantics("tarwin.context.any")
+  public static func sources(restoring token: UInt64) -> UInt64 { token >> 32 & heldSources }
+}
+
 #if arch(riscv64) && os(none) && hasFeature(Embedded) && hasFeature(Extern)
+  @_semantics("tarwin.context.any")
+  @_extern(c, "tarwin_imsic_claim") private func claimAssembly() -> UInt64
+  @_semantics("tarwin.context.any")
+  @_extern(c, "tarwin_rv64_take_sie") private func takeInterruptEnable(_ bits: UInt64) -> UInt64
+
+  /// Claim the highest-priority external interrupt the running hart's
+  /// supervisor interrupt file delivers: its pending bit is cleared and its
+  /// identity returned. Nil when the file has nothing to deliver. The trap
+  /// dispatcher calls it for a supervisor external interrupt until it
+  /// returns nil; `RvKernelIPI(acknowledged:)` tells the kernel's own
+  /// identities from a device's.
+  @_semantics("tarwin.context.any")
+  public func rvClaimExternalInterrupt() -> UInt32? {
+    RvIMSIC.topeiIdentity(claimAssembly())
+  }
+
+  /// `KernelInterruptMask` that holds back everything except stop
+  /// (`RvOrdinaryInterruptMask`). The threshold is read and written with
+  /// sstatus.SIE clear, so no handler runs between the two.
+  public struct Rv64OrdinaryInterruptMask: KernelInterruptMask {
+    @_semantics("tarwin.context.any")
+    public init() {}
+
+    @_semantics("tarwin.context.any")
+    public func maskInterrupts() -> UInt64 {
+      let enable = rv64MaskInterrupts()
+      let sources = takeInterruptEnable(RvOrdinaryInterruptMask.heldSources)
+      // The select is a constant that names a register of every file.
+      let threshold = rvIMSICReadIndirect(select: RvIMSIC.thresholdSelect) ?? 0
+      let masked = RvOrdinaryInterruptMask.threshold(whileMasked: threshold)
+      if masked != threshold {
+        _ = rvIMSICWriteIndirect(select: RvIMSIC.thresholdSelect, value: masked)
+      }
+      rv64RestoreInterrupts(enable)
+      return RvOrdinaryInterruptMask.token(threshold: threshold, enabledSources: sources)
+    }
+
+    @_semantics("tarwin.context.any")
+    public func restoreInterrupts(_ token: UInt64) {
+      _ = rvIMSICWriteIndirect(
+        select: RvIMSIC.thresholdSelect,
+        value: RvOrdinaryInterruptMask.threshold(restoring: token))
+      rv64EnableInterruptSources(RvOrdinaryInterruptMask.sources(restoring: token))
+    }
+  }
+
   /// Make the kernel IPIs deliverable on the running hart. The caller holds
   /// local interrupts masked, as every user of the indirect window does.
   @_semantics("tarwin.context.any")

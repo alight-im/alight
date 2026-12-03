@@ -37,7 +37,8 @@ public enum LoaderAdmissionRefusal: Equatable, Sendable {
   /// The image's fixed `svec` scale is not the process's: `TVISA-RT-0002`.
   case incompatibleProcessVScale
   /// The authentic image claims an entitlement its signer's policy does not
-  /// authorize (section 25.4). No runtime report is assigned.
+  /// authorize, or one its profile may never carry (section 25.4). No runtime
+  /// report is assigned.
   case entitlementsNotAuthorized
 
   /// The runtime report the specification assigns to this refusal, if any.
@@ -54,7 +55,10 @@ public enum LoaderAdmissionRefusal: Equatable, Sendable {
 }
 
 public enum LoaderExecutionAdmission {
-  case admitted(InspectedImage)
+  /// The image, and the kernel entitlements its signed note grants it. The
+  /// process's effective entitlements are this mask intersected with its job
+  /// ceiling (section 9.5); there is no other source for them.
+  case admitted(InspectedImage, KernelEntitlements)
   case refused(LoaderAdmissionRefusal)
 }
 
@@ -161,9 +165,9 @@ public func nativeImageExecutionAdmission(
   }
 
   guard
-    entitlementGrantsWithinPolicy(
-      UnsafeRawBufferPointer(rebasing: bytes[entitlements]),
+    let granted = admittedKernelEntitlements(
+      UnsafeRawBufferPointer(rebasing: bytes[entitlements]), profile: bytes[profile.lowerBound],
       authorizedEntitlements: authorizedEntitlements)
   else { return .refused(.entitlementsNotAuthorized) }
-  return .admitted(image)
+  return .admitted(image, granted)
 }

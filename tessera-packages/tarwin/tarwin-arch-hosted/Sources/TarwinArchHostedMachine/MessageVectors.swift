@@ -65,6 +65,7 @@ extension HostedMachine {
         state.latched = false
         state.asserted = false
         state.inService = false
+        state.wake = false
         // A pending bit an earlier holder left on a CPU is not this
         // holder's delivery.
         state.posted = false
@@ -136,7 +137,7 @@ extension HostedMachine {
       guard state.target != target else { return }
       state.target = target
       if state.posted {
-        cpus[target].post(Self.firstLineVector + line, nonMaskable: false)
+        cpus[target].post(Self.firstLineVector + line, nonMaskable: false, wake: state.wake)
       }
     }
   }

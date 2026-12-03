@@ -1219,6 +1219,12 @@ tarwin_rv64_set_sie:
 tarwin_rv64_clear_sie:
     csrc sie, a0
     ret
+/* Clear the sie bits in a0 and return sie as it was, in one instruction, so
+   an interrupt between a read and a clear cannot change what is restored. */
+.globl tarwin_rv64_take_sie
+tarwin_rv64_take_sie:
+    csrrc a0, sie, a0
+    ret
 /* WFI resumes when an interrupt enabled in sie is pending, whatever
    sstatus.SIE says. */
 .globl tarwin_rv64_wfi
@@ -1391,6 +1397,14 @@ tarwin_imsic_write:
     csrw 0x151, a1
     csrw 0x150, t0
     csrs sstatus, t1
+    ret
+/* Claim the highest-priority pending and enabled external interrupt of this
+   hart's supervisor interrupt file that the threshold lets through: writing
+   stopei clears the pending bit of the identity the same instruction reads.
+   Zero when there is none. */
+.globl tarwin_imsic_claim
+tarwin_imsic_claim:
+    csrrw a0, 0x15c, zero
     ret
 
 /* MMIO scalar accesses carry the minimum architectural cross-domain fences:

@@ -15,6 +15,12 @@ public enum HostedInterruptSource: Equatable, Sendable {
   case machineCheck
   /// The hardware recorded a corrected memory error (section 18.5).
   case correctedError
+  /// The system is suspending (section 26.1): once the handler returns
+  /// this CPU parks in its deepest idle state until the suspending CPU
+  /// resumes it.
+  case park
+  /// The machine's low-power wake alarm fired (section 26.2).
+  case wakeAlarm
 }
 
 /// One interrupt delivered to the machine's handler on the receiving CPU.
@@ -64,6 +70,8 @@ struct HostedLineState {
   /// For a message vector, the device slot it is allocated to; zero when
   /// it is free. Always zero for a wired line.
   var owner: UInt64 = 0
+  /// A wake source (section 26.2): pending, it ends a CPU's suspended idle.
+  var wake = false
 }
 
 final class HostedRemoteCall: @unchecked Sendable {
@@ -87,8 +95,20 @@ final class HostedCPU: @unchecked Sendable {
   var nonMaskable: HostedVectorSet
   var calls: [HostedRemoteCall] = []
   var online = false
+  /// Mirrors `online` for readers that must not take the monitor of every
+  /// CPU of a large machine; written with `monitor` held.
+  let onlineFlag = KernelAtomicUInt32(0)
   var stopped = false
   var stopReleased = false
+  /// Pending ordinary vectors that are wake sources (section 26.2).
+  var wakePending: HostedVectorSet
+  /// A wake kick not yet consumed by a suspended idle.
+  var wakeKicked = false
+  /// Asked to park for a system suspend, and parked for one.
+  var parkWanted = false
+  var parked = false
+  /// The wake alarm's deadline when this CPU is its target.
+  let wakeAlarm = KernelAtomicUInt64(.max)
   // Owner state.
   var mask: UInt64 = 0
   var inNonMaskable = false
@@ -103,14 +123,37 @@ final class HostedCPU: @unchecked Sendable {
     self.index = index
     ordinary = HostedVectorSet(vectors: vectors)
     nonMaskable = HostedVectorSet(vectors: vectors)
+    wakePending = HostedVectorSet(vectors: vectors)
+  }
+
+  /// Marks a vector pending and wakes the CPU if it is waiting. Called
+  /// with `monitor` held. Inter-processor interrupts are always wake
+  /// sources: a running CPU sent them. False when it was already pending.
+  @discardableResult
+  func pend(_ vector: Int, nonMaskable isNonMaskable: Bool, wake: Bool = false) -> Bool {
+    let inserted: Bool
+    if isNonMaskable {
+      inserted = nonMaskable.insert(vector)
+    } else {
+      inserted = ordinary.insert(vector)
+      if wake || vector < HostedMachine.timerVector { wakePending.insert(vector) }
+    }
+    attention.storeSeqCst(1)
+    monitor.broadcast()
+    return inserted
+  }
+
+  /// Withdraws a pending ordinary vector. Called with `monitor` held.
+  @discardableResult
+  func withdraw(_ vector: Int) -> Bool {
+    wakePending.remove(vector)
+    return ordinary.remove(vector)
   }
 
   /// Marks a vector pending and wakes the CPU if it is waiting.
-  func post(_ vector: Int, nonMaskable isNonMaskable: Bool) {
+  func post(_ vector: Int, nonMaskable isNonMaskable: Bool, wake: Bool = false) {
     monitor.lock()
-    if isNonMaskable { nonMaskable.insert(vector) } else { ordinary.insert(vector) }
-    attention.storeSeqCst(1)
-    monitor.broadcast()
+    pend(vector, nonMaskable: isNonMaskable, wake: wake)
     monitor.unlock()
   }
 }
@@ -133,9 +176,13 @@ public final class HostedMachine: @unchecked Sendable {
   static let stopVector = 2
   /// Uncorrected memory errors, posted non-maskably.
   static let machineCheckVector = 3
+  /// The request to park for a system suspend.
+  static let parkVector = 4
   /// Per-CPU private vectors start here; the deadline comparator is the first.
   static let timerVector = 16
   static let correctedErrorVector = 17
+  /// The low-power wake alarm.
+  static let wakeAlarmVector = 18
   /// Device lines follow the private vectors.
   static let firstLineVector = 32
   public static let maximumLineCount = HostedVectorSet.capacity - firstLineVector
@@ -162,11 +209,15 @@ public final class HostedMachine: @unchecked Sendable {
   let frameTable = HostedFrameTable()
   let memoryErrors = HostedMemoryErrorState()
   let exceptionTable = HostedExceptionTable()
+  let suspend = HostedSuspendState()
   /// What outlives this machine's reset: the reserved memory and the reset
   /// indication the next boot reads.
   public let resetDomain: HostedResetDomain
   /// Nonzero once the machine has reset.
+  /// 0 while the machine runs, 1 once it has reset, `poweredOff` once its
+  /// host threads were given back.
   let resetState = KernelAtomicUInt32(0)
+  static let poweredOff: UInt32 = 2
   func nextSpaceIdentity() -> UInt64 { spaceIdentities.wrappingAddAcquire(1).newValue }
 
   /// Nil when the geometry is outside what the machine can represent, or
@@ -256,7 +307,7 @@ public final class HostedMachine: @unchecked Sendable {
     guard let cpu = current() else { return false }
     cpu.deadline = .max
     cpu.monitor.lock()
-    cpu.ordinary.remove(Self.timerVector)
+    cpu.withdraw(Self.timerVector)
     cpu.monitor.unlock()
     return true
   }
@@ -290,7 +341,8 @@ public final class HostedMachine: @unchecked Sendable {
   /// Brings a CPU online on the calling host thread. The CPU starts with
   /// ordinary interrupts masked, as section 6.6 enters the kernel. False
   /// when the index is invalid, the CPU is already online, the thread
-  /// already executes for a CPU, or the machine has reset.
+  /// already executes for a CPU, the machine has reset, or memory is in
+  /// self-refresh for a suspend.
   public func enter(cpu index: Int) -> Bool {
     guard index >= 0, index < cpuCount else { return false }
     let record = hostedThreadRecord()
@@ -303,7 +355,16 @@ public final class HostedMachine: @unchecked Sendable {
       cpu.monitor.unlock()
       return false
     }
+    // Flag first, then the check: entering self-refresh sets its flag
+    // first and then reads this one, so one of the two sees the other.
+    cpu.onlineFlag.storeSeqCst(1)
+    guard suspend.selfRefresh.loadSeqCst() == 0 else {
+      cpu.onlineFlag.storeSeqCst(0)
+      cpu.monitor.unlock()
+      return false
+    }
     cpu.online = true
+    cpu.parkWanted = false
     cpu.monitor.unlock()
     cpu.mask = 1
     cpu.inNonMaskable = false
@@ -324,12 +385,17 @@ public final class HostedMachine: @unchecked Sendable {
   public func leave() {
     let record = hostedThreadRecord()
     guard record.machine === self, let cpu = record.cpu else { return }
+    abandonSuspend(by: cpu)
     unloadFrames(of: cpu)
     cpu.monitor.lock()
     cpu.online = false
+    cpu.onlineFlag.storeSeqCst(0)
     let calls = cpu.calls
     cpu.calls.removeAll(keepingCapacity: true)
-    cpu.ordinary.remove(Self.remoteCallVector)
+    cpu.withdraw(Self.remoteCallVector)
+    // An offline CPU is not part of a suspend.
+    cpu.parkWanted = false
+    cpu.withdraw(Self.parkVector)
     cpu.monitor.broadcast()
     cpu.monitor.unlock()
     run(calls, on: cpu)
@@ -460,9 +526,10 @@ public final class HostedMachine: @unchecked Sendable {
     guard let cpu = current() else { return }
     cpu.monitor.lock()
     while cpu.attention.loadSeqCst() == 0 {
-      if cpu.deadline != .max {
-        if counter() >= cpu.deadline { break }
-        if manual { cpu.monitor.wait() } else { cpu.monitor.wait(untilHostNanos: cpu.deadline) }
+      let deadline = min(cpu.deadline, cpu.wakeAlarm.loadAcquire())
+      if deadline != .max {
+        if counter() >= deadline { break }
+        if manual { cpu.monitor.wait() } else { cpu.monitor.wait(untilHostNanos: deadline) }
       } else {
         cpu.monitor.wait()
       }
@@ -471,11 +538,18 @@ public final class HostedMachine: @unchecked Sendable {
     deliver(on: cpu)
   }
 
-  private func deliver(on cpu: HostedCPU) {
+  func deliver(on cpu: HostedCPU) {
     while true {
       if cpu.deadline != .max, counter() >= cpu.deadline {
         cpu.deadline = .max
         cpu.post(Self.timerVector, nonMaskable: false)
+      }
+      let alarm = cpu.wakeAlarm.loadAcquire()
+      if alarm != .max, counter() >= alarm,
+        cpu.wakeAlarm.compareExchangeSeqCst(expected: alarm, desired: .max).exchanged
+      {
+        // One-shot: a rearm that raced keeps its own deadline.
+        cpu.post(Self.wakeAlarmVector, nonMaskable: false, wake: true)
       }
       guard cpu.attention.loadSeqCst() != 0 else { return }
       cpu.monitor.lock()
@@ -487,6 +561,7 @@ public final class HostedMachine: @unchecked Sendable {
           isNonMaskable = true
         } else if cpu.mask == 0 {
           vector = cpu.ordinary.popLowest()
+          if let vector { cpu.wakePending.remove(vector) }
         }
       }
       var calls: [HostedRemoteCall] = []
@@ -524,6 +599,11 @@ public final class HostedMachine: @unchecked Sendable {
       handle(HostedInterrupt(source: .machineCheck, cpu: cpu.index, sequence: 0, nonMaskable: nonMaskable))
     case Self.correctedErrorVector:
       handle(HostedInterrupt(source: .correctedError, cpu: cpu.index, sequence: 0, nonMaskable: nonMaskable))
+    case Self.wakeAlarmVector:
+      handle(HostedInterrupt(source: .wakeAlarm, cpu: cpu.index, sequence: 0, nonMaskable: nonMaskable))
+    case Self.parkVector:
+      handle(HostedInterrupt(source: .park, cpu: cpu.index, sequence: 0, nonMaskable: nonMaskable))
+      suspendPark(cpu)
     default:
       let line = vector - Self.firstLineVector
       let stripe = stripes[line % Self.stripeCount]
@@ -538,7 +618,8 @@ public final class HostedMachine: @unchecked Sendable {
       guard lines[line].target == cpu.index else {
         // Rerouted while pending here: the delivery follows the line.
         lines[line].posted = true
-        cpus[lines[line].target].post(vector, nonMaskable: lines[line].lineClass == .nonMaskable)
+        cpus[lines[line].target].post(
+          vector, nonMaskable: lines[line].lineClass == .nonMaskable, wake: lines[line].wake)
         stripe.unlock()
         return
       }
@@ -558,7 +639,7 @@ public final class HostedMachine: @unchecked Sendable {
     handler?(interrupt)
   }
 
-  private func run(_ calls: [HostedRemoteCall], on cpu: HostedCPU) {
+  func run(_ calls: [HostedRemoteCall], on cpu: HostedCPU) {
     for call in calls {
       call.body(cpu.index)
       if call.remaining.wrappingSubAcqRel(1).newValue == 0 {
@@ -575,16 +656,19 @@ public final class HostedMachine: @unchecked Sendable {
     cpu.monitor.lock()
     cpu.stopped = true
     // A maskable request and a forced stop for the same halt are one stop.
-    cpu.ordinary.remove(Self.stopVector)
+    cpu.withdraw(Self.stopVector)
     cpu.nonMaskable.remove(Self.stopVector)
     let calls = cpu.calls
     cpu.calls.removeAll(keepingCapacity: true)
-    cpu.ordinary.remove(Self.remoteCallVector)
+    cpu.withdraw(Self.remoteCallVector)
     cpu.monitor.broadcast()
     cpu.monitor.unlock()
     run(calls, on: cpu)
     cpu.monitor.lock()
-    while !cpu.stopReleased { cpu.monitor.wait() }
+    // A CPU that took its stop just as a reset machine was powered off was
+    // not yet stopped when the power-off looked: it must not wait for a
+    // release that already happened.
+    while !cpu.stopReleased, resetState.loadSeqCst() != Self.poweredOff { cpu.monitor.wait() }
     cpu.stopReleased = false
     cpu.stopped = false
     // Invalidations sent while stopped skipped this CPU.
@@ -605,9 +689,9 @@ public final class HostedMachine: @unchecked Sendable {
   }
 
   /// Runs `body` on each listed online CPU, with ordinary interrupts
-  /// masked there, and returns how many CPUs ran or will run it. Offline
-  /// and stopped CPUs are skipped: they execute nothing the call could
-  /// affect. With `wait`, returns after every one of them has finished;
+  /// masked there, and returns how many CPUs ran or will run it. Offline,
+  /// stopped and suspend-parked CPUs are skipped: they execute nothing the
+  /// call could affect. With `wait`, returns after every one of them has finished;
   /// while waiting, the calling CPU keeps running remote calls sent to it,
   /// so two CPUs calling each other cannot deadlock.
   @discardableResult
@@ -629,12 +713,10 @@ public final class HostedMachine: @unchecked Sendable {
       }
       let target = cpus[index]
       target.monitor.lock()
-      if target.online, !target.stopped {
+      if target.online, !target.stopped, !target.parked {
         _ = call.remaining.wrappingAddAcquire(1)
         target.calls.append(call)
-        target.ordinary.insert(Self.remoteCallVector)
-        target.attention.storeSeqCst(1)
-        target.monitor.broadcast()
+        target.pend(Self.remoteCallVector, nonMaskable: false)
         accepted += 1
       }
       target.monitor.unlock()
@@ -716,9 +798,7 @@ public final class HostedMachine: @unchecked Sendable {
     for target in cpus where target.index != cpu {
       target.monitor.lock()
       if target.online, !target.stopped {
-        target.ordinary.insert(Self.stopVector)
-        target.attention.storeSeqCst(1)
-        target.monitor.broadcast()
+        target.pend(Self.stopVector, nonMaskable: false)
       }
       target.monitor.unlock()
     }
@@ -790,7 +870,7 @@ public final class HostedMachine: @unchecked Sendable {
         cpu.monitor.broadcast()
       } else {
         // A stop that was posted but not yet taken is withdrawn.
-        cpu.ordinary.remove(Self.stopVector)
+        cpu.withdraw(Self.stopVector)
         cpu.nonMaskable.remove(Self.stopVector)
       }
       cpu.monitor.unlock()
@@ -820,7 +900,8 @@ public final class HostedMachine: @unchecked Sendable {
     guard state.latched || (state.trigger == .level && state.asserted) else { return }
     state.latched = false
     state.posted = true
-    cpus[state.target].post(Self.firstLineVector + line, nonMaskable: state.lineClass == .nonMaskable)
+    cpus[state.target].post(
+      Self.firstLineVector + line, nonMaskable: state.lineClass == .nonMaskable, wake: state.wake)
   }
 
   /// Routes a line to a CPU with a trigger and class, and enables it. A

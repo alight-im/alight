@@ -170,4 +170,74 @@ final class HostedMachineBenchmarks: XCTestCase {
     assertFlat("user word load, cached", small: small.0, large: large.0)
     assertFlat("user word load, table walk", small: small.1, large: large.1)
   }
+
+  func testWakeSourceBookkeepingDoesNotGrowWithMachineSize() throws {
+    func measure(cpus: Int, lines: Int) throws -> (Double, Double, Double) {
+      let machine = try XCTUnwrap(HostedMachine(cpuCount: cpus, lineCount: lines))
+      let last = lines - 1
+      machine.setInterruptHandler { interrupt in
+        if case .line(let line) = interrupt.source { _ = machine.completeLine(line, sequence: interrupt.sequence) }
+      }
+      machine.enableLine(last, target: cpus - 1)
+      return machine.run(cpu: cpus - 1) {
+        let mark = nanosPerOperation(100_000) {
+          machine.setWakeCapable(last, false)
+          machine.setWakeCapable(last, true)
+        }
+        let alarm = nanosPerOperation(100_000) {
+          machine.armWakeAlarm(.max - 1, target: cpus - 1)
+          machine.cancelWakeAlarm()
+        }
+        // One whole idle: a wake line fires, the idle ends, the line is
+        // delivered and completed.
+        let idle = nanosPerOperation(20_000) {
+          machine.raiseLine(last)
+          machine.waitForWake()
+          machine.restoreInterrupts(0)
+          _ = machine.maskInterrupts()
+        }
+        return (mark, alarm, idle)
+      }!
+    }
+    let small = try measure(cpus: 1, lines: 1)
+    let large = try measure(cpus: HostedMachine.maximumCPUCount, lines: HostedMachine.maximumLineCount)
+    assertFlat("mark+unmark wake line", small: small.0, large: large.0)
+    assertFlat("arm+cancel wake alarm", small: small.1, large: large.1)
+    assertFlat("wake line ends idle", small: small.2, large: large.2)
+  }
+
+  /// Parking is one interrupt and one acknowledgement per running CPU: the
+  /// cost of a park and resume cycle per parked CPU must not climb as more
+  /// are parked, and CPUs that are not online must cost next to nothing.
+  func testSuspendParkAndResumePerCPU() throws {
+    func measure(cpus: Int, online: Int) throws -> Double {
+      let machine = try XCTUnwrap(HostedMachine(cpuCount: cpus))
+      let done = Flag()
+      let threads = try (1...online).map { index in
+        try XCTUnwrap(machine.start(cpu: index) {
+          machine.restoreInterrupts(0)
+          while !done.isSet { machine.waitForInterrupt() }
+        })
+      }
+      let cost = machine.run(cpu: 0) {
+        nanosPerOperation(200) {
+          XCTAssertTrue(machine.parkSecondaryCPUs(withinHostNanos: 10_000_000_000))
+          XCTAssertTrue(machine.enterMemorySelfRefresh())
+          XCTAssertTrue(machine.exitMemorySelfRefresh())
+          XCTAssertTrue(machine.resumeSecondaryCPUs())
+        }
+      }!
+      done.set()
+      for index in 1...online { machine.sendReschedule(to: index) }
+      threads.forEach { $0.join() }
+      return cost / Double(online)
+    }
+    let one = try measure(cpus: 2, online: 1)
+    let several = try measure(cpus: 8, online: 7)
+    let sparse = try measure(cpus: HostedMachine.maximumCPUCount, online: 1)
+    print("benchmark suspend park+resume per CPU: 1 CPU \(Int(one)) ns, 7 CPUs \(Int(several)) ns")
+    print("benchmark suspend park+resume, 1 online of \(HostedMachine.maximumCPUCount): \(Int(sparse)) ns")
+    XCTAssertLessThan(several, one * 8 + 50_000, "parking costs more per CPU as more are parked")
+    XCTAssertLessThan(sparse, one * 8 + 50_000, "offline CPUs cost as much as running ones")
+  }
 }

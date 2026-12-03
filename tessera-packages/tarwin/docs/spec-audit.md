@@ -5,7 +5,7 @@ The living gap ledger between the normative specification,
 `tessera-packages/tarwin/`. One entry per specification section. Paths are
 relative to `tessera-packages/tarwin/` unless they start with `tessera/`.
 
-**Audited at main sequence 2494** (first full pass at 2180; sections 1, 4,
+**Audited at main sequence 2517** (first full pass at 2180; sections 1, 4,
 7, 8, 10, 23 to 25 and 29 to 36 re-read against main at 2422 to 2429;
 sections 9, 11 and 12, the system-call provider boundaries of section 10
 and section 18.5 re-read at 2430; the provider and preemption findings
@@ -21,7 +21,11 @@ into sections 19 and 26; section 25 was re-read by entitlement at 2461;
 sections 2 and 3 and Appendix A were re-read at 2462, sections 32, 33 and 35 row by
 row at 2464, section 31 at 2465, the change of 2466 was folded into
 section 30, the package layering of section 36.1 was rechecked at 2471, the change of 2467 was folded into section 19, that of 2475 into sections 30 and 34, that of 2474 into section 18, section 9 was re-read clause by clause at 2481, the aarch64 kernel image was rebuilt at 2483, the change of 2487 was folded into section 30 and that of 2486 into section 10, and the change of
-2460 was folded into section 18). Line numbers
+2460 was folded into section 18; at 2501 the x64 kernel image was rebuilt
+and the live panic probe rerun, the changes of 2499 and 2500 were folded
+into sections 30 and 21, and sections 14, 15 and 17 were re-read clause by
+clause; the changes of 2506, 2511, 2512 and 2516 were folded into
+sections 34, 31, 21 and 26 at 2517). Line numbers
 are those of the sequence at which an entry was written. Method: every section of the specification
 was read, then each clause was searched for, ignoring letter case, in the
 sources (not the tests) of every package, and cross-checked against each package's own statement
@@ -72,7 +76,15 @@ terms listed in the entry.
    mode"), and `TarwinHVCalls` then finds no module `TarwinHV`. **Gap
    (§7.5, §23):** without `TARWIN_KERNEL_PARTIAL=1` the aarch64 kernel
    build fails, and a linked kernel has no hypervisor and no network
-   stack. x64 and rv64 were not rebuilt here.
+   stack. The x64 image was rebuilt the same way at 2501
+   (`TARWIN_KERNEL_PARTIAL=1 build-kernel.sh x64`): the same three modules
+   fail and are excluded, `TarwinHV` on the same two lines and `TarwinNet`
+   with allocation errors in 39 of its 72 files (NET-036's second tranche
+   landed at 2500). The x64 link holds 42,261 bytes of code and read-only
+   data from 41 modules, because `--gc-sections` keeps only what the
+   bootstrap reaches: the size itself shows that almost nothing of the
+   subsystem packages is called from the image (item 3). rv64 was not
+   rebuilt here.
 2. So no section is implemented in the sense of section 1.4 rule 3, and no
    milestone exit of section 36.2 has been met, including W0.
 3. The largest gaps by subject, each detailed below: every subsystem after
@@ -367,9 +379,19 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   `tarwin-ipc`, `tarwin-loader`, `tarwin-security`, `tarwin-device`,
   `tarwin-block`, `tarwin-net`, `tarwin-gpu`, `tarwin-power`, `trfs`,
   `tarwin-hv`, `tarwin-probe`, `tarwin-trace`, `tarwin-image`,
-  `tarwin-panic`, `tarwin-update`, `tarwin-task`) have no
-  `check-kernel-profile.sh`: they declare no contexts and are not run
-  through the check.
+  `tarwin-update`, `tarwin-task`) declare no contexts
+  (no `tarwin.context` attribute in any of their sources at 2501) and are
+  not run through `tarwin-kernel-check`. `tarwin-net/check-kernel-profile.sh`
+  is a different gate with the same name: it compiles the converted files
+  with `-no-allocations` (NET-036) and checks no context, `unsafe` or
+  floating-point rule.
+  Rechecked at 2501: `tarwin-panic/tests/check-kernel-profile.sh` holds
+  `TarwinPanic` and `TarwinPanicEntry` to rules 1 to 5, compiled with
+  `-strict-memory-safety` for each of the three ISAs (`:41`), so the
+  package is no longer in the list above. Eleven packages have a script
+  of that name (kcore, the three architecture packages, `tarwin-time`,
+  `tarwin-sched`, `tarwin-sync`, `tarwin-object`, `tarwin-syscall`,
+  `tarwin-panic`, and `tarwin-net`'s compile gate).
 - §8.1 rule 5 and §8.3 ("The build computes the maximum stack depth of every
   path from the call graph and fails if any exceeds 80% of its stack
   (`TARWIN-K0002`)"): the analysis is `kcore/Sources/KCore/StackAnalysis.swift:11`.
@@ -818,6 +840,28 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
 - **Gap, §14.1** ("The Swift kernel profile's allocation operations lower to
   these entry points"): the linked image is compiled with `-no-allocations`
   (Overall 1), so no Swift allocation in it reaches these entries yet.
+- Re-read at 2501. §14.1 "`type` … never zero": a zero type identifier is
+  refused (`AllocatorEntries.swift:251`). §14.3: zero fill stated at
+  `AllocatorEntries.swift:330`; on MTE a tag is drawn per allocation and
+  the policy is never replaced by quarantine (`HeapZone.swift:139`,
+  `:443`), retag on free `AllocatorStructure.swift:197`. §14.4: above
+  64 KiB (size or alignment) an allocation takes an individually guarded
+  mapping (`AllocatorEntries.swift:302`). The whole surface conforms to
+  kcore's `KernelAllocator` (`KernelAllocator.swift:108`,
+  `kcore/Sources/KCore/Allocator.swift:37`).
+- **Gap, §14.5** ("`Sleepable` allocations wait for reclamation"): the
+  allocation context is carried through every entry but no source reads it
+  (no comparison or `switch` on `AllocatorContext` in
+  `tarwin-mm/Sources/TarwinMM` beyond the conversion at
+  `AllocatorEntries.swift:12` and `KernelAllocator.swift:252`), so a
+  `Sleepable` allocation fails on the first attempt exactly as an
+  `AnyContext` one does (`KernelAllocator.swift:234`: "A sleepable caller
+  may reclaim or wait outside allocator ownership"). Decision MM-045 puts
+  the wait in the caller; no caller exists: outside tests, no kernel
+  source constructs a sleepable allocation context, and nothing joins a
+  failed attempt to the pressure path of §13.10 or to a wait queue. The
+  test `AllocatorEntryTests.swift:273` performs the reclamation by hand
+  between two attempts.
 
 ### §15 Synchronization — Mechanism
 
@@ -834,6 +878,31 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   owner word (low 31 bits owner, bit 31 waiters) and validation after the
   shared physical page is pinned `tarwin-sync/Sources/TarwinSync/WaitAddress.swift:11`,
   `:19`.
+- Re-read at 2501. **Gap, §15.1** ("Debug images build the kernel with
+  lock-order validation, which records the order in which lock classes are
+  taken and panics on a cycle"): two validators exist,
+  `kcore/Sources/KCore/LockOrder.swift` (`KernelLockOrderContext`, a
+  256-class order matrix) and `tarwin-sync/Sources/TarwinSync/LockOrder.swift:40`
+  (`LockOrderValidator`), and no source outside those two files names
+  either: no lock primitive in kcore or `tarwin-sync` calls a validator on
+  acquisition, `build-kernel.sh` has no debug variant that would (it
+  compiles `TarwinDebugImage`, the §28.3 debugger and dump, which names no
+  lock order), and the
+  `TARWIN-P0004` string (`tarwin-sync/Sources/TarwinSync/KernelLocks.swift:7`)
+  and `PanicCause.lockOrderCycle`
+  (`tarwin-panic/Sources/TarwinPanic/PanicCause.swift:184`) are raised by
+  nothing. The recorded order therefore exists only in each validator's
+  host tests.
+- **Gap, §15.1** (`Mutex`, `RwLock`, `WaitQueue`, `Completion` as
+  sleeping primitives): `KernelMutex`, `KernelCompletion` and
+  `KernelWaitQueue` are generic over `KernelSleepLockBackend`
+  (`kcore/Sources/KCore/SleepLocks.swift:23`, `:49`;
+  `WaitQueues.swift:22`, `:107`). The only conformer outside tests is the
+  hosted machine's
+  (`tarwin-arch-hosted/Sources/TarwinArchHostedMachine/SleepBackend.swift:248`);
+  `tarwin-sched` supplies none, so in a linked kernel these locks cannot
+  block and priority inheritance through them reaches no scheduler (see
+  "Boundary protocols", row `kcore`).
 
 ### §16 Inter-process communication — Mechanism
 
@@ -948,8 +1017,13 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   and the stopped CPU is then off. On x64
   `tarwin-arch-x64/tests/IPIProbe/run.sh` does the same between two QEMU
   CPUs through `x64SendKernelIPI` and `x64BroadcastStop` (AX-050): stop is
-  an NMI and arrives while the target has interrupts off. Gap: rv64 has no
-  two-hart probe. To verify: the scheduler and the
+  an NMI and arrives while the target has interrupts off. On rv64
+  `tarwin-arch-rv64/tests/IPIProbe/run.sh` does the same between two QEMU
+  harts through `rvSendKernelIPI`, `rvClaimExternalInterrupt` and
+  `Rv64OrdinaryInterruptMask` (AR-054), on interrupt files its firmware
+  performs: stop arrives while the target holds every other interrupt
+  back, and the hart, started through `tarwin_rv64_secondary_entry`, is
+  then stopped in firmware. To verify: the scheduler and the
   shootdown path posting to these queues in a linked kernel.
 - §18.5: page retirement `tarwin-mm/Sources/TarwinMM/PageHealth.swift:4`.
   Error classification per architecture
@@ -1163,6 +1237,14 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   application 0; §21.6 targets are unmeasured. `TarwinNet` is not in the
   kernel image: only the files named by `tarwin-net/check-kernel-profile.sh`
   compile with `-no-allocations` (NET-036); the rest still allocate.
+  At 2500 (second tranche) that is 16 of the module's 72 files: the first
+  twelve plus `TcpSegment`, `TcpReset`, `TcpReceiveCoalescing` and
+  `TcpFastOpen`. The script also refuses array, dictionary, set and class
+  types in a converted file. The connection, the worker, the interfaces
+  and the endpoints are among the 56 not converted.
+  At 2512 (third tranche) the set is 22 of 73 files, adding `IpHeader`,
+  `UdpOutput`, `RawOutput`, `Icmp`, `IcmpGeneration` and
+  `TcpSegmentation`.
 - Re-read at 2443. §21.1: BBRv3 `BbrControl.swift`, CUBIC
   `CubicControl.swift`, accurate ECN `AccEcn.swift`, Multipath TCP with
   coupled control `LiaControl.swift`, `MpScheduler.swift`, ARP and neighbor
@@ -1370,40 +1452,37 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
 - §25.3: page-in verification
   `tarwin-loader/Sources/TarwinLoader/NativeCodeFaultState.swift:23`;
   revocation `tarwin-security/Sources/TarwinSecurity/Revocation.swift:1`.
-- **Gap, §25.4** as corrected at 2443 (TW-025: `tessera.thread.realtime`
-  and `tessera.scheduling.realtime` are one entitlement): the kernel mask is
-  built from `tessera.scheduling.realtime` only
-  (`tarwin-security/Sources/TarwinSecurity/CanonicalEntitlements.swift:352`),
-  so an image signed with the name LibTessera documents is still refused
-  the `Deadline` class.
-- §25.4 by entitlement, read at 2461: the signed note becomes a mask in
-  `kernelEntitlementMask`
-  (`tarwin-security/Sources/TarwinSecurity/CanonicalEntitlements.swift:332`);
-  the decisions are `deadlineSchedulingPermitted`,
-  `virtualMachineCreationPermitted` and
-  `extendedMemoryFootprintLimitPermitted`
-  (`EntitlementOperations.swift:11`, `:21`, `:32`) and the Ember query
-  `emberEntitlementGranted` (`CanonicalEntitlements.swift:368`). The
-  intersection with the job ceiling (§9.5) is
+- §25.4 by entitlement, read at 2494: the signed note becomes a mask in
+  `kernelEntitlementTranslation`
+  (`tarwin-security/Sources/TarwinSecurity/CanonicalEntitlements.swift`,
+  SE-054), one table for every kernel-enforced name: either realtime
+  spelling sets the `Deadline` bit (TW-025), `tessera.driver` sets bit 8,
+  and `tessera.network.raw` sets bit 9 in a system-profile image and
+  refuses any other image that names it (TW-029). The loader returns that
+  mask from execution admission
+  (`tarwin-loader/Sources/TarwinLoader/ExecutionAdmission.swift`
+  `LoaderExecutionAdmission.admitted`, LD-121). The decisions are
+  `deadlineSchedulingPermitted`, `virtualMachineCreationPermitted`,
+  `extendedMemoryFootprintLimitPermitted` and
+  `driverMemoryOperationPermitted` (`EntitlementOperations.swift`),
+  `networkEndpointCreationPermitted` (`SandboxAuthority.swift`) and the
+  Ember query `emberEntitlementGranted` (`CanonicalEntitlements.swift`).
+  The intersection with the job ceiling (§9.5) is
   `tarwin-object/Sources/TarwinObject/Entitlements.swift:43`.
-  **Gaps.** (1) None of those five functions is called outside tests: the
+  **Gaps.** (1) No kernel composition passes the admitted mask on: the
   packages that enforce an entitlement read a word from their call
   context (`callerEntitlements()` in
   `tarwin-mm/Sources/TarwinMM/MemoryCalls.swift:32` and
   `tarwin-net/Sources/TarwinNet/EndpointCalls.swift:14`, a flag in
   `tarwin-hv/Sources/TarwinHV/Guest.swift:80` and
-  `tarwin-sched/Sources/TarwinSched/BootstrapCPU.swift:625`), and no
-  kernel composition derives that word from a verified note. The hosted
-  kernel answers from the launch request's string set
+  `tarwin-sched/Sources/TarwinSched/BootstrapCPU.swift:625`), and process
+  creation does not fill that word from `LoaderExecutionAdmission`. The
+  hosted kernel answers from the launch request's string set
   (`tessera/build/tarwin-hosted/Sources/TarwindKernel/EndpointRegistration.swift:16`,
   `MemoryObjects.swift:152`), not from the image. (2) The bit assignment
   is written twice, in `TarwinObject/Entitlements.swift:4` and in
-  `TarwinSecurity/CodeImage.swift:72`. (3) `kernelEntitlementMask` maps
-  no name to bit 8 (`tessera.driver`, MM-068) or bit 9
-  (`tessera.network.raw`, EX-114; in §25.4 since TW-029), so no signed
-  image can pass the checks at `MemoryCalls.swift:1074`, `:1776` and
-  `EndpointCalls.swift:195`, and nothing limits `tessera.network.raw` to
-  system images.
+  `TarwinSecurity/CodeImage.swift:72`; the two agree on bits 0 to 9, and
+  no test holds them together.
 - §25.5: installation kind, developer mode and debug image in the
   attestation statement
   `tarwin-security/Sources/TarwinSecurityService/Attestation.swift:36`,
@@ -1532,6 +1611,16 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   and `resumeController` are its own tests, and nothing applies the
   runtime-idle decision to its `suspend(slot:remoteWakeup:)`.
   DeviceKit.md section 16.3's 300 ms bound is unmeasured.
+- At 2516 the hosted machine suspends
+  (`tarwin-arch-hosted/Sources/TarwinArchHostedMachine/Suspend.swift`,
+  AH-022): secondary CPUs parked by a maskable interrupt within a bound,
+  memory self-refresh, wake-capable lines, a wake alarm, and
+  `HostedSuspendHardware` (`:381`) with the hardware members of
+  `SuspendPlatform`. **Gap:** it does not conform to `SuspendPlatform`
+  and no source outside `tarwin-arch-hosted` names it, so no hosted kernel
+  runs `tarwin-power`'s suspend path over it; the conformers remain the
+  conformance guest's two (`conformance/guest/Sources/GuestCases/Power.swift:18`,
+  `PowerWake.swift:20`).
 - Gap: no suspend or wake on a reference device. No board implements
   `SuspendPlatform`, so memory self-refresh, device power states, drain and
   wake by network pattern have not run on hardware; the emulated machines
@@ -1762,6 +1851,23 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   above to composition: the detectors and `PanicPlatform` are driven by the
   probe's own timer and interrupt code on aarch64 only, not by the linked
   kernel, and there is no x64 or rv64 run. Not rerun here.
+- At 2499 the probe runs five boots and every panic in it goes through
+  the `TarwinPanicEntry` entries, the probe defining the fourteen
+  `tarwin_panic_platform_*` symbols
+  (`tarwin-panic/tests/LivePanicProbe/Probe.swift`). The added boot
+  overruns a buffer in a frame compiled with the stack protector
+  (`ProtectedFrame.swift`): `__stack_chk_fail` reaches
+  `tarwin_stack_check_failed` and the record carries `TARWIN-P0003`
+  (§25.2, §30.1, TW-028) with the panicking CPU's own registers and
+  backtrace. Rerun here at 2501 (`run.sh`, QEMU `sbsa-ref`, four CPUs):
+  passed, printing the hard lockup found at 20,006 ms, the soft lockup at
+  10,002 ms, the stack-guard panic and the watchdog reset 30,134 ms after
+  the last service. The gap of the 2487 entry below is unchanged: at 2501
+  the only definitions of `tarwin_panic_platform_*` are the probe's and
+  the host tests' (`tests/TarwinPanicEntryTests/Support.swift`), and
+  `build-kernel.sh` still lists neither panic module. The probe is aarch64
+  only, and its stack guard is drawn from the counter, not from an entropy
+  source (the package README, "Not established here").
 
 - At 2451: the hosted machine has the two halves a panic needs from a
   platform, `requestStop(excluding:)` and `forceStop(_:)`
@@ -1847,6 +1953,15 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   (`serviceReceive`, `serviceReply`, `Channels.swift`, LT-016) checks a
   reply locally before entering the kernel. Host evidence only
   (`Tests/LibTesseraNativeTests/ThreadAndServiceTests.swift`).
+- At 2511: `Tests/LibTesseraNativeTests/ObjectKernelTests.swift` runs
+  LibTessera's handle, event, `Object.info`, `Object.wait` and
+  wait-on-address methods over the kernel's own handle table, event pool
+  and wait tables (`TarwinCallKernel`, EX-134), with host threads in place
+  of the scheduler, and `PresenceKernelTests.swift` drives the grant calls
+  through `PresenceCalls`. Host evidence: it replaces a test double with
+  kernel package code for those rows and adds nothing on a target; the
+  target evidence for §31 is still the probe of LT-018, which composes the
+  handle, log, time and system-information providers only.
 
 ### §32 Limits — Partial
 
@@ -1943,7 +2058,11 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   (`tarwin-fuzz`) has targets for `syscall-entry` and
   `ring-peer`, and since 2475 `hardening` and `panic`
   (`conformance/fuzz/Sources/HardeningFuzz/HardeningFuzz.swift:22`,
-  `Sources/PanicFuzz/PanicFuzz.swift:18`). **Gap:** it is a host program
+  `Sources/PanicFuzz/PanicFuzz.swift:18`), and since 2506 `probe`
+  (`Sources/ProbeFuzz/`: signed manifests, native probe images, attachment
+  requests, map helpers, rings and hook hits, §27). Nine targets in all
+  (its README's table); its one open finding is still the chipset
+  watchdog's (§30). **Gap:** it is a host program
   over the packages' public products; its coverage signal is the behavior
   classes a target reports, not compiler edges (decision FZ-002); nothing
   here shows it running continuously or on the three kernel targets.

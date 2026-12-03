@@ -31,4 +31,18 @@
       rvHartIsStopped(hart) else { return false }
     return start(hart, physicalEntry, opaque) == 0
   }
+
+  @_semantics("tarwin.context.any")
+  @_extern(c, "tarwin_sbi_hsm_stop") private func stop() -> Int64
+
+  /// Give the running hart back to firmware (HSM `hart_stop`): what a hart
+  /// does when it takes the stop IPI or goes offline. The caller has
+  /// supervisor interrupts off and holds nothing another hart waits for. A
+  /// successful call does not return; the result is the SBI error of one
+  /// that was refused, and the hart is then still the caller's to park.
+  @_semantics("tarwin.context.any")
+  public func stopThisRvHart() -> Int64 {
+    guard present() == 1 else { return -2 }
+    return stop()
+  }
 #endif
