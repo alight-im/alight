@@ -47,8 +47,11 @@ final class TaskKernel: @unchecked Sendable {
   private var missingExecutables: Set<UInt64> = []
   private var declaredEntitlements: UInt64 = .max
   private var departure: DispatchSemaphore?
+  /// The machine's counter and the scheduler's CPU accounts
+  /// (`ClockKernelTests`).
+  let timekeeping = Timekeeping()
 
-  private func slab<T: ~Copyable>(_ type: T.Type, _ count: Int) -> UnsafeMutableBufferPointer<T> {
+  func slab<T: ~Copyable>(_ type: T.Type, _ count: Int) -> UnsafeMutableBufferPointer<T> {
     let buffer = UnsafeMutableBufferPointer<T>.allocate(capacity: count)
     storage.append(UnsafeMutableRawPointer(buffer.baseAddress!))
     return buffer

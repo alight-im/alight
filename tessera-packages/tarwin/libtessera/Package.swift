@@ -96,6 +96,7 @@ let package = Package(
         .product(name: "TarwinObjectCalls", package: "TarwinProviders"),
         .product(name: "TarwinSyncCalls", package: "TarwinProviders"),
         .product(name: "TarwinCallKernel", package: "TarwinProviders"),
+        .product(name: "TarwinTimeKernel", package: "TarwinProviders"),
         .product(name: "TarwinSync", package: "tarwin-sync"),
         .product(name: "TarwinTime", package: "tarwin-time"),
         .product(name: "LibTesseraPortRings", package: "LibTesseraPortRings"),

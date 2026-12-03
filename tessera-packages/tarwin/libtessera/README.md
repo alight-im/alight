@@ -28,6 +28,7 @@ the A.3 argument block), enters once, and decodes the result.
 | `Threads.swift` | Threads, wait-on-address, the owner lock (priority inheritance) |
 | `ThreadCreation.swift` | Thread creation composed here (section 11.3): guarded stack, static TLS layout, control block, reclaiming exited threads |
 | `Time.swift` | Clocks, the time page, timers |
+| `ClockService.swift` | The time service's train-private `Clock.step`, `Clock.slew` and `Clock.leap` (sections 9.4 and 17.1, LT-041): UTC set, corrected and smeared through the `Clock` resource |
 | `Counter.swift`, `Sources/LibTesseraCounter` | The machine's counter under the time page (section 17.1, LT-032): one ordered instruction in assembly, per instruction set |
 | `WireFormat.swift`, `Channels.swift` | Channel wire format v1, channel calls in both forms (completion on a port, or blocking with the direct switch of section 16.4), the request-reply transport, serving synchronous calls |
 | `Processes.swift`, `Startup.swift` | Processes, jobs, the startup message, entitlements |
@@ -158,6 +159,20 @@ arming, a firing timer wakes a thread asleep in `Port.wait`, and a timer
 written to a submission ring fires into the completion ring with no further
 entry. `Timer.setPeriodic`'s seven words reach the kernel through the
 argument block on x64.
+`ClockKernelTests` runs the Time row over the kernel's clocks
+(`TarwinTimeKernel`: `KernelClockSpace`, `KernelTimeContext`) and its
+`TimeCalls`, `TimeDetailsCalls` and `ClockCalls`, with the `Clock` resource
+proved against the sealed resource directory of the task space. An
+application reads the page the kernel's clocks write, through `TimePage`,
+over a counter the test advances for both: Realtime is refused until the
+time service steps it and is then read with no kernel entry, a slew never
+jumps and ends at exactly its correction, a leap second is smeared over a
+day and only one at a time, a suspended page sends each read to the kernel,
+which refuses it, Boottime counts the sleep, CPU clocks come from the
+scheduler's accounts through the kernel, and the page and the kernel agree
+on every reading while the service moves the clock. A handle that is not
+the registered `Clock` resource changes nothing. One test reads the page
+from a second thread while the service republishes it.
 `TaskKernelTests` creates, tightens, freezes, thaws and kills jobs,
 suspends, resumes and kills processes, and creates, starts, reclasses,
 kills and exits threads over the kernel's job tree, process and thread
@@ -268,11 +283,11 @@ exit decode, a dirty log per page from 16 MiB to 64 GiB of guest memory,
 the device calls, with an interrupt inventory and a vector allocation
 from one handle to 2048, a ring submission of a file read, a timer and
 an endpoint `sendTo`, the device end of a stream, with a ring of
-two slots and of thirty-two, a performance session read and start, a
+two slots and of thirty-two, the time service's three clock calls, a performance session read and start, a
 sample record of 2 and of 256 addresses, a probe attachment with no maps
 and with 64, a probe ring record read from a ring of 64 slots and of
 65,536, and a trace event of a disabled category and one written to a ring
 of 64 slots and of 65,536).
 
-Choices made where the specification is silent are LT-001 to LT-039 in
+Choices made where the specification is silent are LT-001 to LT-041 in
 `../docs/decisions.md`.
