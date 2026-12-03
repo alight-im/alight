@@ -1284,6 +1284,32 @@ let hostSuiteEntries: [HostSuiteEntry] = [
     path: "tarwin-time/tests/X64ReferenceTimerProbe/run.sh",
     relatedCases: ["trace.monotonic"],
     requirements: [.qemu]),
+  HostSuiteEntry(
+    "drivers.usb-audio", suite: "devices", package: "drivers/usb-audio",
+    filter: "UsbAudioTests", relatedCases: deviceCases),
+  HostSuiteEntry(
+    "drivers.usb-serial", suite: "devices", package: "drivers/usb-serial",
+    filter: "UsbSerialTests", relatedCases: deviceCases),
+  HostSuiteEntry(
+    "gpu.memory", suite: "gpu", package: "tarwin-gpu/gpu-memory",
+    filter: "TarwinGPUMemoryTests", relatedCases: gpuCases),
+  HostSuiteEntry(
+    "scheduling.ports", suite: "scheduling", package: "tarwin-sched/ports",
+    filter: "TarwinSchedPortsTests", relatedCases: schedulerCases),
+  HostSuiteEntry(
+    "scheduling.kernel", suite: "scheduling", package: "tarwin-sched/sched-kernel",
+    filter: "TarwinSchedKernelTests", relatedCases: schedulerCases),
+  HostSuiteEntry(
+    script: "probe.aarch64.user-translations", suite: "memory",
+    path: "tarwin-mm/ports/tests/UserTranslationsProbe/run.sh",
+    relatedCases: ["memory.cow", "memory.file"],
+    additionalSuites: ["platform"],
+    requirements: [.qemu]),
+  HostSuiteEntry(
+    script: "probe.power.x64-halt-idle", suite: "power",
+    path: "tarwin-power/power-ports/tests/HaltIdleProbe/run.sh",
+    relatedCases: ["power.wake"],
+    requirements: [.qemu]),
 ]
 
 func hostSuiteEntrySuites(_ entry: HostSuiteEntry) -> [String] {

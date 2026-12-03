@@ -332,13 +332,10 @@ extension BrotliCodec {
             while position < body.count {
                 position += ferment(&body, position)
             }
-        default:
-            let name = String(describing: transform.kind)
-            if name.hasPrefix("omitFirst"), let count = Int(name.dropFirst(9)) {
-                body = count < body.count ? Array(body.dropFirst(count)) : []
-            } else if name.hasPrefix("omitLast"), let count = Int(name.dropFirst(8)) {
-                body = count < body.count ? Array(body.dropLast(count)) : []
-            }
+        case .omitFirst(let count):
+            body = count < body.count ? Array(body.dropFirst(count)) : []
+        case .omitLast(let count):
+            body = count < body.count ? Array(body.dropLast(count)) : []
         }
         result.append(contentsOf: body)
         result.append(contentsOf: transform.suffix)

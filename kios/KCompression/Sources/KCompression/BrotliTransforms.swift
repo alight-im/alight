@@ -1,13 +1,80 @@
 /// One of the 121 word transformations of the brotli static dictionary.
 struct BrotliTransform {
     enum Kind {
-        case identity, fermentFirst, fermentAll
-        case omitFirst1, omitFirst2, omitFirst3, omitFirst4, omitFirst5, omitFirst6, omitFirst7, omitFirst8, omitFirst9
-        case omitLast1, omitLast2, omitLast3, omitLast4, omitLast5, omitLast6, omitLast7, omitLast8, omitLast9
+        /// The word unchanged.
+        case identity
+        /// The word with its first character upper-cased.
+        case fermentFirst
+        /// The word with every character upper-cased.
+        case fermentAll
+        /// The word without its first `count` bytes (empty when it has no more than that).
+        case omitFirst(Int)
+        /// The word without its last `count` bytes (empty when it has no more than that).
+        case omitLast(Int)
     }
     let prefix: [UInt8]
     let kind: Kind
     let suffix: [UInt8]
+
+    /// Writes the prefix, the transformed `word` of `count` bytes and the suffix at `destination`,
+    /// returning the number of bytes written: at most `prefix.count + count + suffix.count`,
+    /// which the caller guarantees `destination` has room for.
+    func write(_ word: UnsafePointer<UInt8>, count: Int, to destination: UnsafeMutablePointer<UInt8>) -> Int {
+        var written = 0
+        for byte in prefix {
+            destination[written] = byte
+            written += 1
+        }
+        var source = word
+        var length = count
+        switch kind {
+        case .omitFirst(let omitted):
+            source += min(omitted, length)
+            length -= min(omitted, length)
+        case .omitLast(let omitted):
+            length -= min(omitted, length)
+        case .identity, .fermentFirst, .fermentAll:
+            break
+        }
+        let body = destination + written
+        body.update(from: source, count: length)
+        switch kind {
+        case .fermentFirst:
+            if length > 0 { Self.ferment(body, at: 0, count: length) }
+        case .fermentAll:
+            var position = 0
+            while position < length {
+                position += Self.ferment(body, at: position, count: length)
+            }
+        case .identity, .omitFirst, .omitLast:
+            break
+        }
+        written += length
+        for byte in suffix {
+            destination[written] = byte
+            written += 1
+        }
+        return written
+    }
+
+    /// Upper-cases the UTF-8 character at `position` of the `count` bytes at `word`: an ASCII
+    /// lowercase letter flips bit 5, a two-byte character flips bit 5 of its second byte and a
+    /// three-byte character flips bits 0 and 2 of its third; a byte past the word is left alone.
+    /// Returns the number of bytes the character spans.
+    @discardableResult
+    private static func ferment(_ word: UnsafeMutablePointer<UInt8>, at position: Int, count: Int) -> Int {
+        let lead = word[position]
+        if lead < 192 {
+            if lead >= 97, lead <= 122 { word[position] = lead ^ 32 }
+            return 1
+        }
+        if lead < 224 {
+            if position + 1 < count { word[position + 1] ^= 32 }
+            return 2
+        }
+        if position + 2 < count { word[position + 2] ^= 5 }
+        return 3
+    }
 }
 
 enum BrotliTransforms {
@@ -15,7 +82,7 @@ enum BrotliTransforms {
         BrotliTransform(prefix: [], kind: .identity, suffix: []),
         BrotliTransform(prefix: [], kind: .identity, suffix: [32]),
         BrotliTransform(prefix: [32], kind: .identity, suffix: [32]),
-        BrotliTransform(prefix: [], kind: .omitFirst1, suffix: []),
+        BrotliTransform(prefix: [], kind: .omitFirst(1), suffix: []),
         BrotliTransform(prefix: [], kind: .fermentFirst, suffix: [32]),
         BrotliTransform(prefix: [], kind: .identity, suffix: [32,116,104,101,32]),
         BrotliTransform(prefix: [32], kind: .identity, suffix: []),
@@ -23,8 +90,8 @@ enum BrotliTransforms {
         BrotliTransform(prefix: [], kind: .identity, suffix: [32,111,102,32]),
         BrotliTransform(prefix: [], kind: .fermentFirst, suffix: []),
         BrotliTransform(prefix: [], kind: .identity, suffix: [32,97,110,100,32]),
-        BrotliTransform(prefix: [], kind: .omitFirst2, suffix: []),
-        BrotliTransform(prefix: [], kind: .omitLast1, suffix: []),
+        BrotliTransform(prefix: [], kind: .omitFirst(2), suffix: []),
+        BrotliTransform(prefix: [], kind: .omitLast(1), suffix: []),
         BrotliTransform(prefix: [44,32], kind: .identity, suffix: [32]),
         BrotliTransform(prefix: [], kind: .identity, suffix: [44,32]),
         BrotliTransform(prefix: [32], kind: .fermentFirst, suffix: [32]),
@@ -35,48 +102,48 @@ enum BrotliTransforms {
         BrotliTransform(prefix: [], kind: .identity, suffix: [46]),
         BrotliTransform(prefix: [], kind: .identity, suffix: [34,62]),
         BrotliTransform(prefix: [], kind: .identity, suffix: [10]),
-        BrotliTransform(prefix: [], kind: .omitLast3, suffix: []),
+        BrotliTransform(prefix: [], kind: .omitLast(3), suffix: []),
         BrotliTransform(prefix: [], kind: .identity, suffix: [93]),
         BrotliTransform(prefix: [], kind: .identity, suffix: [32,102,111,114,32]),
-        BrotliTransform(prefix: [], kind: .omitFirst3, suffix: []),
-        BrotliTransform(prefix: [], kind: .omitLast2, suffix: []),
+        BrotliTransform(prefix: [], kind: .omitFirst(3), suffix: []),
+        BrotliTransform(prefix: [], kind: .omitLast(2), suffix: []),
         BrotliTransform(prefix: [], kind: .identity, suffix: [32,97,32]),
         BrotliTransform(prefix: [], kind: .identity, suffix: [32,116,104,97,116,32]),
         BrotliTransform(prefix: [32], kind: .fermentFirst, suffix: []),
         BrotliTransform(prefix: [], kind: .identity, suffix: [46,32]),
         BrotliTransform(prefix: [46], kind: .identity, suffix: []),
         BrotliTransform(prefix: [32], kind: .identity, suffix: [44,32]),
-        BrotliTransform(prefix: [], kind: .omitFirst4, suffix: []),
+        BrotliTransform(prefix: [], kind: .omitFirst(4), suffix: []),
         BrotliTransform(prefix: [], kind: .identity, suffix: [32,119,105,116,104,32]),
         BrotliTransform(prefix: [], kind: .identity, suffix: [39]),
         BrotliTransform(prefix: [], kind: .identity, suffix: [32,102,114,111,109,32]),
         BrotliTransform(prefix: [], kind: .identity, suffix: [32,98,121,32]),
-        BrotliTransform(prefix: [], kind: .omitFirst5, suffix: []),
-        BrotliTransform(prefix: [], kind: .omitFirst6, suffix: []),
+        BrotliTransform(prefix: [], kind: .omitFirst(5), suffix: []),
+        BrotliTransform(prefix: [], kind: .omitFirst(6), suffix: []),
         BrotliTransform(prefix: [32,116,104,101,32], kind: .identity, suffix: []),
-        BrotliTransform(prefix: [], kind: .omitLast4, suffix: []),
+        BrotliTransform(prefix: [], kind: .omitLast(4), suffix: []),
         BrotliTransform(prefix: [], kind: .identity, suffix: [46,32,84,104,101,32]),
         BrotliTransform(prefix: [], kind: .fermentAll, suffix: []),
         BrotliTransform(prefix: [], kind: .identity, suffix: [32,111,110,32]),
         BrotliTransform(prefix: [], kind: .identity, suffix: [32,97,115,32]),
         BrotliTransform(prefix: [], kind: .identity, suffix: [32,105,115,32]),
-        BrotliTransform(prefix: [], kind: .omitLast7, suffix: []),
-        BrotliTransform(prefix: [], kind: .omitLast1, suffix: [105,110,103,32]),
+        BrotliTransform(prefix: [], kind: .omitLast(7), suffix: []),
+        BrotliTransform(prefix: [], kind: .omitLast(1), suffix: [105,110,103,32]),
         BrotliTransform(prefix: [], kind: .identity, suffix: [10,9]),
         BrotliTransform(prefix: [], kind: .identity, suffix: [58]),
         BrotliTransform(prefix: [32], kind: .identity, suffix: [46,32]),
         BrotliTransform(prefix: [], kind: .identity, suffix: [101,100,32]),
-        BrotliTransform(prefix: [], kind: .omitFirst9, suffix: []),
-        BrotliTransform(prefix: [], kind: .omitFirst7, suffix: []),
-        BrotliTransform(prefix: [], kind: .omitLast6, suffix: []),
+        BrotliTransform(prefix: [], kind: .omitFirst(9), suffix: []),
+        BrotliTransform(prefix: [], kind: .omitFirst(7), suffix: []),
+        BrotliTransform(prefix: [], kind: .omitLast(6), suffix: []),
         BrotliTransform(prefix: [], kind: .identity, suffix: [40]),
         BrotliTransform(prefix: [], kind: .fermentFirst, suffix: [44,32]),
-        BrotliTransform(prefix: [], kind: .omitLast8, suffix: []),
+        BrotliTransform(prefix: [], kind: .omitLast(8), suffix: []),
         BrotliTransform(prefix: [], kind: .identity, suffix: [32,97,116,32]),
         BrotliTransform(prefix: [], kind: .identity, suffix: [108,121,32]),
         BrotliTransform(prefix: [32,116,104,101,32], kind: .identity, suffix: [32,111,102,32]),
-        BrotliTransform(prefix: [], kind: .omitLast5, suffix: []),
-        BrotliTransform(prefix: [], kind: .omitLast9, suffix: []),
+        BrotliTransform(prefix: [], kind: .omitLast(5), suffix: []),
+        BrotliTransform(prefix: [], kind: .omitLast(9), suffix: []),
         BrotliTransform(prefix: [32], kind: .fermentFirst, suffix: [44,32]),
         BrotliTransform(prefix: [], kind: .fermentFirst, suffix: [34]),
         BrotliTransform(prefix: [46], kind: .identity, suffix: [40]),

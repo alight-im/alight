@@ -1453,15 +1453,13 @@ struct BrotliDecoderState {
                         loopCounter = i
                         return .failure
                     }
-                    let word = BrotliDictionaryData.bytes[offset..<(offset + i)]
-                    let length: Int
-                    if transformIndex == 0 {
-                        for (k, byte) in word.enumerated() { ring[position + k] = byte }
-                        length = i
-                    } else {
-                        let transformed = BrotliCodec.applyTransform(transformIndex, word: word) ?? []
-                        for (k, byte) in transformed.enumerated() { ring[position + k] = byte }
-                        length = transformed.count
+                    // The transformed word goes straight into the ring buffer, whose slack past
+                    // `ringBufferSize` holds the longest prefix, word and suffix.
+                    let wordLength = i
+                    let target = ring + position
+                    let length = BrotliDictionaryData.bytes.withUnsafeBufferPointer { dictionary in
+                        BrotliTransforms.all[transformIndex].write(
+                            dictionary.baseAddress! + offset, count: wordLength, to: target)
                     }
                     position += length
                     metaBlockRemainingLength -= length
