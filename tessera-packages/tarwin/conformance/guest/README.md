@@ -14,6 +14,7 @@ sh conformance/check-limits-guest.sh
 sh conformance/check-objects-ipc-guest.sh
 sh conformance/check-scheduling-guest.sh
 sh conformance/check-allocator-guest.sh
+sh conformance/check-gpu-guest.sh
 ```
 
 `build.sh` writes `<image-directory>/<build>.<arch>.elf`. It needs `swiftc`
@@ -30,7 +31,7 @@ to keep them between builds.
 | `Sources/GuestRuntime` | The heap and the C routines Embedded Swift expects. `Heap.swift` is also built for the host and tested in `GuestEvidenceTests`. |
 | `Sources/GuestPlatform` | Serial port, firmware configuration, power-off and processor start for the three QEMU machines. |
 | `Sources/GuestSuite` | The transcript writer, SHA-256 of the inputs, the case runner and trap reporting. |
-| `Sources/GuestCases` | The cases. `LimitEngine.swift` measures a limit; `Limits.swift` names the kernel mechanism behind each §32 limit; `ObjectsAndIPC.swift` holds the Objects and IPC cases `Scheduling.swift` the Scheduling cases and `Allocator.swift` the Allocator cases. |
+| `Sources/GuestCases` | The cases. `LimitEngine.swift` measures a limit; `Limits.swift` names the kernel mechanism behind each §32 limit; `ObjectsAndIPC.swift` holds the Objects and IPC cases `Scheduling.swift` the Scheduling cases and `Allocator.swift` the Allocator cases. `Gpu.swift` holds the §22 GPU cases and Ember on the paravirtual GPU. |
 | `run-plan.sh` | Builds the image, boots it on the three QEMU machines with a plan of the named cases and scores the serial logs; the `check-*-guest.sh` scripts call it. `TARWIN_GUEST_KEEP` names a directory to copy the serial logs to. |
 | `Sources/GuestMain` | Entry from the boot stub. |
 
@@ -47,6 +48,17 @@ accepted and first refused counts, checks that the refusal changed nothing,
 releases everything, and then repeats the exercise from every processor of the
 machine at once. The controller's sealed definitions decide whether the
 measured boundary is the specified one.
+
+The GPU cases run `TarwinGPU`, the `tessera.tvgpu` guest transport and Ember
+as they are linked into the image. Where the specified behaviour involves two
+parties, they are two processors: fence waiters park on processors of their
+own while another signals, cancels and disconnects; the queue pair has its
+client on one processor and its device on another, sharing only the rings and
+the doorbell and interrupt edges, and the device must refuse a producer
+position rewritten behind its back; Ember presents frames whose device model
+and compositor path run on a second processor, and every composed pixel is
+compared. `gpu.doorbell-revocation` has no case: the image runs without an
+address space, so a write-only uncached mapping cannot be shown on it.
 
 NUMA nodes, default threads per process and mappings per process have no case
 yet: no kernel package holds a mechanism that enforces them.

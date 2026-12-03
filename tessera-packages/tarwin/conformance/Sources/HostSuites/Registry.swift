@@ -583,6 +583,14 @@ let hostSuiteEntries: [HostSuiteEntry] = [
     ],
     requirements: [.qemu]),
   HostSuiteEntry(
+    script: "integration.qemu-gpu-guest", suite: "gpu",
+    path: "conformance/check-gpu-guest.sh",
+    relatedCases: [
+      "gpu.memory-charging", "gpu.device-local-aperture", "gpu.fences", "gpu.address-spaces",
+      "gpu.user-mode-queues", "gpu.presentation-deadline", "device.ember-paravirtual-gpu",
+    ],
+    requirements: [.qemu]),
+  HostSuiteEntry(
     script: "integration.qemu-storage", suite: "storage",
     path: "conformance/check-storage-guest.sh", relatedCases: ["storage.trfs-format-reference"] + qemuStageTwoCases,
     additionalSuites: ["hypervisor"], requirements: [.qemu]),

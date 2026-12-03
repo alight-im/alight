@@ -139,7 +139,8 @@ conformance/check-allocator-guest.sh` build it, boot it on all three QEMU machin
 adapter's parser and the controller's checker for each key. The cases drive
 the kernel packages on the machine directly; no kernel image with a
 system-call boundary boots yet, so none of this is acceptance evidence for
-the calls themselves.
+the calls themselves. `sh conformance/check-gpu-guest.sh` does the same for the
+§22 GPU cases and Ember on the paravirtual GPU.
 
 ### Conformance-owned QEMU-suite executor
 
