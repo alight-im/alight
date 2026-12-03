@@ -430,7 +430,7 @@ func probePortEvent(
   unsafe machine.signalsChanged(header)
 }
 
-func probeWakePort(_ port: UInt64, count: Int) {
+func probeWakePort(_ port: UInt64, count: UInt32) {
   let machine = ProbeMachine()
   _ = unsafe Layout.state.pointee.space.pointee.objectWaits.pointee.wake(
     WaitAddress(frame: port, offset: 0), count: count,
@@ -1032,10 +1032,6 @@ struct ProbeRingPortContext {
   var lifecycle: KernelRetirement<ProbeMachine>
   var transfers: ChannelWriteNoPageTransfers
 
-  private func failure(_ code: UInt32) -> CallResult {
-    CallResult(status: syscallStatus(code, 1))
-  }
-
   private func packet(_ result: CallResult) -> PortPacket {
     var packet = PortPacket()
     packet.error = result.code
@@ -1114,6 +1110,11 @@ struct ProbeRingPortContext {
           space: operationSpace, memory: operationMemory,
           lifecycle: operationLifecycle, transfers: operationTransfers)
         result = provider.invoke(number: TarwinCall.channelWrite, words: words)
+        if result.status == 0 {
+          // A write's Io completion reports what the operation submitted;
+          // the synchronous call's register result carries no sizes.
+          result = CallResult(first: byteCount, second: handleCount)
+        }
       }
     }
     finish(work.operation, port: koid, packet: packet(result))
@@ -1159,7 +1160,6 @@ extension ProbeRingPortContext: PortEnterCaller {
     ) -> PortEnterOutcome<KernelPortWaitTicket>
   ) -> PortEnterOutcome<KernelPortWaitTicket> {
     let space = unsafe ports.ports
-    let objects = unsafe ports.calls.space
     let machine = ports.calls.machine
     let process = unsafe ports.calls.process.pointee.koid
     var scheduler = ports.waiter()
@@ -1168,9 +1168,9 @@ extension ProbeRingPortContext: PortEnterCaller {
         ports.calls.withWriter { table, lifecycle in
           let header: UnsafePointer<ObjectHeader>
           switch table.reader.pinWithinEpoch(name, kind: TarwinKind.port, need: 0) {
-          case .invalidHandle: return (.completed(failure(2)), nil)
-          case .wrongType: return (.completed(failure(3)), nil)
-          case .accessDenied: return (.completed(failure(4)), nil)
+          case .invalidHandle: return (.completed(CallResult(status: syscallStatus(2, 1))), nil)
+          case .wrongType: return (.completed(CallResult(status: syscallStatus(3, 1))), nil)
+          case .accessDenied: return (.completed(CallResult(status: syscallStatus(4, 1))), nil)
           case .found(let grant):
             unsafe header = grant.header
             unsafe grant.drop { unsafe lifecycle.retire($0) }
@@ -1185,7 +1185,7 @@ extension ProbeRingPortContext: PortEnterCaller {
               let outcome = body(&port, &table, process, &work, &scheduler, machine.monotonic())
               return (outcome, port.owesDeferredWork)
             }
-          guard let turned else { return (.completed(failure(3)), nil) }
+          guard let turned else { return (.completed(CallResult(status: syscallStatus(3, 1))), nil) }
           let koid = unsafe header.pointee.koid
           let owed: UInt64? = turned.1 ? koid : nil
           return (turned.0, owed)
@@ -1207,54 +1207,33 @@ typealias Router = CallProviderRouter
 typealias TaskContext = KernelTaskContext<ProbeMachine>
 typealias SystemAndRandom = Router<SystemInfoCalls<ServiceContext>, RandomCalls<ProbeRandomContext>>
 typealias RingPortContext = ProbeRingPortContext
-typealias ProbeDomain = UserCopyProvider<
-  Router<
-    HandleCalls<ChannelContext>,
-    Router<
-      JobControlCalls<TaskContext>,
-    Router<
-      ProcessCurrentCalls<TaskContext>,
-    Router<
-      ChannelCreateCalls<ChannelContext>,
-      Router<
-        ChannelWriteCalls<
-          ChannelContext, ChannelMemory, KernelRetirement<ProbeMachine>,
-          ChannelWriteNoPageTransfers
-        >,
-        Router<
-          ChannelReceiveCalls<ChannelContext, ChannelMemory>,
-    Router<
-      PortCalls<PortContext>,
-    Router<
-      PortWaitCalls<PortContext, PortMemory, KernelPortWaiter<ProbeMachine>>,
-    Router<
-      PortEnterCalls<RingPortContext>,
-    Router<
-      EventCalls<ObjectContext>,
-      Router<
-        ObjectWaitCalls<ObjectContext>,
-        Router<
-          ObjectPropertyCalls<ObjectContext>,
-          Router<
-            WaitCalls<ObjectContext>,
-            Router<
-              LogCalls<ServiceContext>,
-              Router<TimeCalls<ServiceContext>, Router<SystemAndRandom, MemorySyncCalls<ProbeMemoryContext>>>
-            >
-          >
-        >
-      >
-    >
-    >
-    >
-    >
-        >
-      >
-    >
-    >
-    >
-  >, Unprivileged
+typealias ProbeChannelWrite = ChannelWriteCalls<
+  ChannelContext, ChannelMemory, KernelRetirement<ProbeMachine>, ChannelWriteNoPageTransfers
 >
+typealias ProbeHandleJob = Router<HandleCalls<ChannelContext>, JobControlCalls<TaskContext>>
+typealias ProbeProcessCreate = Router<ProcessCurrentCalls<TaskContext>, ChannelCreateCalls<ChannelContext>>
+typealias ProbeChannelIO = Router<ProbeChannelWrite, ChannelReceiveCalls<ChannelContext, ChannelMemory>>
+typealias ProbePortWaits = Router<
+  PortCalls<PortContext>, PortWaitCalls<PortContext, PortMemory, KernelPortWaiter<ProbeMachine>>
+>
+typealias ProbeRingEvents = Router<PortEnterCalls<RingPortContext>, EventCalls<ObjectContext>>
+typealias ProbeObjectWaits = Router<ObjectWaitCalls<ObjectContext>, ObjectPropertyCalls<ObjectContext>>
+typealias ProbeWaitLog = Router<WaitCalls<ObjectContext>, LogCalls<ServiceContext>>
+typealias ProbeTimeSystem = Router<TimeCalls<ServiceContext>, SystemAndRandom>
+typealias ProbeHandlesTasks = Router<ProbeHandleJob, ProbeProcessCreate>
+typealias ProbeChannelsPorts = Router<ProbeChannelIO, ProbePortWaits>
+typealias ProbeEventsObjects = Router<ProbeRingEvents, ProbeObjectWaits>
+typealias ProbeWaitsSystem = Router<ProbeWaitLog, ProbeTimeSystem>
+typealias ProbeFrontHalf = Router<ProbeHandlesTasks, ProbeChannelsPorts>
+typealias ProbeBackHalf = Router<ProbeEventsObjects, ProbeWaitsSystem>
+typealias ProbeAllButMemory = Router<ProbeFrontHalf, ProbeBackHalf>
+typealias ProbeRouted = Router<ProbeAllButMemory, MemorySyncCalls<ProbeMemoryContext>>
+// The same disjoint leaf providers as a balanced tree. The unbalanced
+// nesting made the embedded specialization keep one mutating access chain
+// through every router; this shape bounds that chain without changing any
+// call's owner.
+typealias ProbeDomain = UserCopyProvider<ProbeRouted, Unprivileged>
+
 typealias Composition = ObserverSettlingProvider<ProbeDomain>
 
 func composition() -> Composition {
@@ -1279,42 +1258,37 @@ func composition() -> Composition {
   let systemAndRandom = SystemAndRandom(
     first: SystemInfoCalls(context: ServiceContext()),
     second: RandomCalls(context: ProbeRandomContext(state: state)))
-  let systemRandomAndMemory = Router(
-    first: systemAndRandom, second: MemorySyncCalls(ProbeMemoryContext(state: state, calls: context)))
+  let handleJob = Router(
+    first: HandleCalls(context: channels), second: JobControlCalls(context: tasks))
+  let processCreate = Router(
+    first: ProcessCurrentCalls(context: tasks), second: ChannelCreateCalls(context: channels))
+  let channelIO = Router(
+    first: ChannelWriteCalls(
+      space: channels, memory: ChannelMemory(), lifecycle: channels.retirement(),
+      transfers: ChannelWriteNoPageTransfers()),
+    second: ChannelReceiveCalls(space: channels, memory: ChannelMemory()))
+  let portWaits = Router(
+    first: PortCalls(context: ports),
+    second: PortWaitCalls(space: ports, memory: PortMemory(), scheduler: ports.waiter()))
+  let ringEvents = Router(
+    first: PortEnterCalls(context: ringPorts), second: EventCalls(context: context))
+  let objectWaits = Router(
+    first: ObjectWaitCalls(context: context), second: ObjectPropertyCalls(context: context))
+  let waitLog = Router(
+    first: WaitCalls(context: context), second: LogCalls(context: ServiceContext()))
+  let timeSystem = Router(
+    first: TimeCalls(clock: ServiceContext()), second: systemAndRandom)
+  let frontHalf = Router(
+    first: Router(first: handleJob, second: processCreate),
+    second: Router(first: channelIO, second: portWaits))
+  let backHalf = Router(
+    first: Router(first: ringEvents, second: objectWaits),
+    second: Router(first: waitLog, second: timeSystem))
+  let routed = Router(
+    first: Router(first: frontHalf, second: backHalf),
+    second: MemorySyncCalls(ProbeMemoryContext(state: state, calls: context)))
   return ObserverSettlingProvider(base: UserCopyProvider(
-    domain: Router(
-      first: HandleCalls(context: channels),
-      second: Router(
-        first: JobControlCalls(context: tasks),
-        second: Router(
-        first: ProcessCurrentCalls(context: tasks),
-        second: Router(
-        first: ChannelCreateCalls(context: channels),
-        second: Router(
-          first: ChannelWriteCalls(
-            space: channels, memory: ChannelMemory(), lifecycle: channels.retirement(),
-            transfers: ChannelWriteNoPageTransfers()),
-          second: Router(
-            first: ChannelReceiveCalls(space: channels, memory: ChannelMemory()),
-            second: Router(
-        first: PortCalls(context: ports),
-        second: Router(
-        first: PortWaitCalls(space: ports, memory: PortMemory(), scheduler: ports.waiter()),
-        second: Router(
-        first: PortEnterCalls(context: ringPorts),
-        second: Router(
-        first: EventCalls(context: context),
-        second: Router(
-          first: ObjectWaitCalls(context: context),
-          second: Router(
-            first: ObjectPropertyCalls(context: context),
-            second: Router(
-              first: WaitCalls(context: context),
-              second: Router(
-                first: LogCalls(context: ServiceContext()),
-                second: Router(
-                  first: TimeCalls(clock: ServiceContext()),
-                  second: systemRandomAndMemory))))))))))))))),
+    domain: routed,
     primitive: unprivileged(), userRange: rangeBegin()..<rangeEnd()))
 }
 
