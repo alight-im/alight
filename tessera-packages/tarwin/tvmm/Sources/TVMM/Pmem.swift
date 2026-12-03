@@ -63,9 +63,14 @@ public struct VirtioPmem {
   }
 
   private static func overlaps(_ a: GuestAperture, _ b: GuestAperture) -> Bool {
-    guard a.length != 0, b.length != 0 else { return false }
-    if a.base <= b.base { return b.base - a.base < a.length }
-    return a.base - b.base < b.length
+    for a in a.extents {
+      for b in b.extents where a.length != 0 && b.length != 0 {
+        if a.base <= b.base ? b.base - a.base < a.length : a.base - b.base < b.length {
+          return true
+        }
+      }
+    }
+    return false
   }
 
   /// Retry the retained queue head after the host flush service completes or

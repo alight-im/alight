@@ -9,15 +9,29 @@ private func machineFirmwareHex(_ value: UInt64) -> String {
 
 func machineApertureValid(_ aperture: GuestAperture, pageAligned: Bool = true) -> Bool {
   aperture.length != 0 && aperture.length <= UInt64.max - aperture.base
-    && (!pageAligned || (aperture.base & 4095 == 0 && aperture.length & 4095 == 0))
+    && (!pageAligned
+      || (aperture.base & 4095 == 0 && aperture.length & 4095 == 0
+        && aperture.gapBase & 4095 == 0 && aperture.gapLength & 4095 == 0))
 }
 
 private func machineApertureEnd(_ aperture: GuestAperture) -> UInt64 {
   aperture.base + aperture.length
 }
 
+/// Whether the two share a byte. A gap is not part of its aperture, so a
+/// window that lies wholly in the gap of RAM does not overlap RAM.
 func machineAperturesOverlap(_ left: GuestAperture, _ right: GuestAperture) -> Bool {
-  left.base < machineApertureEnd(right) && right.base < machineApertureEnd(left)
+  guard left.base < machineApertureEnd(right) && right.base < machineApertureEnd(left) else {
+    return false
+  }
+  if left.gapLength == 0 && right.gapLength == 0 { return true }
+  for first in left.extents {
+    for second in right.extents
+    where first.base < machineApertureEnd(second) && second.base < machineApertureEnd(first) {
+      return true
+    }
+  }
+  return false
 }
 
 /// The architected timer binding for the virtual timers the hypervisor
@@ -136,12 +150,15 @@ public struct ArmMachineFirmware {
           FdtProperty(name: "device_type", value: fdtString("memory")),
           FdtProperty(
             name: "reg",
-            value: fdtCells([
-              UInt32(truncatingIfNeeded: ram.base >> 32),
-              UInt32(truncatingIfNeeded: ram.base),
-              UInt32(truncatingIfNeeded: ram.length >> 32),
-              UInt32(truncatingIfNeeded: ram.length),
-            ])),
+            value: fdtCells(
+              ram.extents.flatMap { extent in
+                [
+                  UInt32(truncatingIfNeeded: extent.base >> 32),
+                  UInt32(truncatingIfNeeded: extent.base),
+                  UInt32(truncatingIfNeeded: extent.length >> 32),
+                  UInt32(truncatingIfNeeded: extent.length),
+                ]
+              })),
         ]),
       FdtNode(
         name: "cpus",

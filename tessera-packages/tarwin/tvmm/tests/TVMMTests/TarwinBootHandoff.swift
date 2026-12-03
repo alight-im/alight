@@ -148,6 +148,38 @@ private struct BootFixture {
   }
 }
 
+/// RAM with a gap (VM-055): the map has usable memory on both sides of the
+/// gap, none in it, and a reservation that lies in the gap as it was given.
+@Test func tarwinBootMemoryMapLeavesTheGapOfRamOut() throws {
+  let fixture = BootFixture()
+  let gap = GuestAperture(base: 0x200000, length: 0x100000)
+  let ram = try #require(GuestAperture(base: 0x100000, length: 0x300000, gap: gap))
+  let window = PhysicalRegion(base: gap.base + bootPage, length: bootPage, kind: 1, attributes: 0)
+  let regions = try #require(
+    TarwinBootComposition.memoryMap(
+      ram: ram, bootSet: fixture.bootSet, handoff: fixture.handoff,
+      reservations: fixture.reservations + [window]))
+  var usable: UInt64 = 0
+  for region in regions where region.kind == 0 {
+    #expect(region.base + region.length <= gap.base || region.base >= gap.base + gap.length)
+    usable += region.length
+  }
+  let claimed =
+    fixture.kernel.length + fixture.deviceTree.length + fixture.bootSet.length
+    + fixture.handoff.length
+  #expect(usable == ram.size - claimed)
+  #expect(regions.contains { $0.base == window.base && $0.length == window.length && $0.kind == 1 })
+  #expect(regions.last?.base == gap.base + gap.length)
+
+  // Nothing of the boot can be placed in the gap or across its edge.
+  for base in [gap.base, gap.base - bootPage] {
+    #expect(
+      TarwinBootComposition.memoryMap(
+        ram: ram, bootSet: GuestAperture(base: base, length: 2 * bootPage),
+        handoff: fixture.handoff, reservations: fixture.reservations) == nil)
+  }
+}
+
 @Test func tarwinBootCompositionRejectsOverlapInsteadOfChoosingPriority() {
   let fixture = BootFixture()
   let overlapping = PhysicalRegion(

@@ -129,6 +129,50 @@ func tarwinGuestPlacementKeepsTheKernelInRamClearOfEveryOtherExtent() throws {
       == nil)
 }
 
+/// A Tessera guest with RAM on both sides of the device window (VM-055):
+/// everything the boot places is below the window, wherever the draws put
+/// the kernel, and the memory map the kernel is handed has the RAM above
+/// the window as usable memory and nothing in the window but what was
+/// reserved there.
+@Test(.enabled(if: tarwinKernelPath != nil))
+func tarwinGuestWithRamAboveTheDeviceWindowBootsBelowItAndIsToldOfAllItsRam() throws {
+  let kernel = try tarwinKernel()
+  let acpi = try tarwinAcpi()
+  let bootSet = [UInt8](repeating: 0x5a, count: 3 * 4096 + 17)
+  let window = GuestAperture(base: 0xe000_0000, length: 0x2000_0000)
+  let above: UInt64 = 1 << 30
+  let ram = try #require(
+    GuestAperture(base: 0, length: window.base + window.length + above, gap: window))
+  let ecam = GuestAperture(base: window.base, length: 1 << 20)
+  for draw in 0..<16 as Range<UInt64> {
+    let composed = try #require(
+      TvmmTarwinX64Boot.compose(
+        kernel: kernel, bootSet: bootSet, acpi: acpi, ram: ram, reserved: [ecam],
+        entropy: tarwinEntropy(virtual: draw, physical: draw &* 0x9e37_79b9_7f4a_7c15)))
+    let image = composed.image
+    for extent in [image.kernel, image.bootSet, image.handoff] {
+      #expect(extent.base + extent.length <= window.base)
+    }
+    guard
+      case .installed(let installed) = TvmmDirectBootInstaller.install(
+        image, writer: SparseBootMemory())
+    else {
+      Issue.record("a composed Tessera guest image was refused")
+      return
+    }
+    var usableAbove: UInt64 = 0
+    for region in installed.handoff.regions {
+      let end = region.base + region.length
+      if region.kind == 0 {
+        #expect(end <= window.base || region.base >= window.base + window.length)
+        if region.base >= window.base + window.length { usableAbove += region.length }
+      }
+      #expect(end <= ram.base + ram.length)
+    }
+    #expect(usableAbove == above)
+  }
+}
+
 /// Composing a guest costs in the kernel image's size, not in the guest's
 /// memory size.
 @Test(.enabled(if: tarwinKernelPath != nil))

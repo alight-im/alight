@@ -35,9 +35,10 @@ public struct DebugTransport: ~Copyable {
   /// breakpoint. The stub publishes the protocol stop reply only after the
   /// session state proves that this event belongs to a machine the debugger
   /// had resumed; after it, stopped-machine packets are honored again.
-  public mutating func machineStopped(send: (UInt8) -> Void) -> Bool {
+  public mutating func machineStopped(thread: UInt64 = 0, send: (UInt8) -> Void) -> Bool {
     guard connected, stop.stopEvent() else { return false }
-    finishSimpleReply(3, send)  // S05 stop reply
+    // S05, or T05 naming the processor that stopped the machine.
+    replyStop(thread: thread, send)
     return true
   }
 
@@ -62,6 +63,10 @@ public struct DebugTransport: ~Copyable {
     clearBreakpoint: (DebugBreakpointType, UInt64, UInt64) -> Bool = { _, _, _ in false },
     targetXmlBytes: UInt64 = 0,
     targetXmlByte: (UInt64) -> UInt8? = { _ in nil },
+    threadCount: UInt64 = 1,
+    currentThread: UInt64 = 1,
+    selectThread: (UInt64) -> Bool = { $0 == 1 },
+    registerSpan: (UInt64) -> (offset: UInt64, bytes: UInt64)? = { _ in nil },
     resumeAll: () -> Void,
     send: (UInt8) -> Void
   ) -> DebugPacketResult? {
@@ -87,6 +92,10 @@ public struct DebugTransport: ~Copyable {
         clearBreakpoint: clearBreakpoint,
         targetXmlBytes: targetXmlBytes,
         targetXmlByte: targetXmlByte,
+        threadCount: threadCount,
+        currentThread: currentThread,
+        selectThread: selectThread,
+        registerSpan: registerSpan,
         send: send)
       if case .detached = result { disconnect(resumeAll: resumeAll) }
       return result

@@ -266,6 +266,9 @@ private func firmwareLittleEndian(_ key: UInt16, bytes: Int) -> UInt64 {
   return value
 }
 
+/// What `guestMemoryEnd` found, for the cases that bound an address by RAM.
+nonisolated(unsafe) var guestMemoryLimit: UInt = 0
+
 /// One past the last byte of RAM usable from `imageEnd`, or nil when the
 /// machine does not describe its memory. `bootArgument` is the device-tree
 /// address the firmware handed the entry stub, where the architecture has one.
@@ -275,7 +278,8 @@ public func guestMemoryEnd(bootArgument: UInt) -> UInt? {
     // PCI hole; the guest uses only what lies under the hole.
     let size = firmwareLittleEndian(0x03, bytes: 8)
     guard size != 0 else { return nil }
-    return UInt(size < 0x8000_0000 ? size : 0x8000_0000)
+    guestMemoryLimit = UInt(size < 0x8000_0000 ? size : 0x8000_0000)
+    return guestMemoryLimit
   #else
     #if arch(arm64)
       let tree: UInt = 0x4000_0000  // QEMU places the tree at the base of RAM for an ELF kernel
@@ -284,7 +288,8 @@ public func guestMemoryEnd(bootArgument: UInt) -> UInt? {
     #endif
     guestDeviceTree = tree
     guard let memory = deviceTreeMemory(tree) else { return nil }
-    return UInt(memory.base &+ memory.size)
+    guestMemoryLimit = UInt(memory.base &+ memory.size)
+    return guestMemoryLimit
   #endif
 }
 

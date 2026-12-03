@@ -111,7 +111,7 @@ public final class HostMachineControl: Sendable {
   @discardableResult public func setBalloon(bytes: UInt64) -> Bool {
     let held = attached.withLock { ($0.lane, $0.balloon, $0.ram) }
     guard let lane = held.0, let balloon = held.1, let ram = held.2, bytes % 4096 == 0,
-      bytes < ram.aperture.length
+      bytes < ram.aperture.size
     else { return false }
     return lane.serialized { balloon.device?.setTargetPages(UInt32(bytes >> 12)) ?? false }
   }
@@ -205,6 +205,19 @@ struct HostMachineEntry {
 }
 
 enum HostMachine {
+  /// The machine's devices have the last 512 MiB below 4 GiB: the PCI
+  /// configuration segment and the device registers, and above them the
+  /// processors' interrupt controllers. RAM that would reach the window
+  /// continues above it, at 4 GiB (VM-055).
+  static var deviceWindow: GuestAperture { .init(base: 0xe000_0000, length: 0x2000_0000) }
+  /// As much RAM as a machine may have: with the window, 1 TiB of guest
+  /// addresses, which every processor with nested paging can translate.
+  static let memoryLimit: UInt64 = (1 << 40) - deviceWindow.length
+  /// Where a machine with `bytes` of RAM has it.
+  static func ramAperture(bytes: UInt64) -> GuestAperture? {
+    guard bytes > deviceWindow.base else { return GuestAperture(base: 0, length: bytes) }
+    return GuestAperture(base: 0, length: bytes + deviceWindow.length, gap: deviceWindow)
+  }
   static var ecam: GuestAperture { .init(base: 0xe000_0000, length: 1 << 20) }
   static var pciMemory: GuestAperture { .init(base: 0xe010_0000, length: 0x0ff0_0000) }
   static let queueSize: UInt16 = 256
@@ -224,11 +237,14 @@ enum HostMachine {
     _ configuration: HostMachineConfiguration, gate: Gate,
     install: (HostMachineParts) -> Result<HostMachineEntry, LinuxGuestError>
   ) -> Result<TvmmMachineEnd, LinuxGuestError> {
-    // One aperture of RAM below the ECAM segment. Every vCPU has an xAPIC
-    // identifier, which bounds their number.
+    // RAM starts at zero and passes over the device window. Every vCPU has
+    // an xAPIC identifier, which bounds their number.
     guard configuration.memoryBytes % 4096 == 0, configuration.memoryBytes >= 64 << 20,
-      configuration.memoryBytes <= ecam.base
-    else { return .failure(.configuration("memory must be 64 MiB to 3584 MiB")) }
+      configuration.memoryBytes <= memoryLimit,
+      let ramAperture = ramAperture(bytes: configuration.memoryBytes)
+    else {
+      return .failure(.configuration("memory must be 64 MiB to \(memoryLimit >> 20) MiB"))
+    }
     guard configuration.cpus >= 1, configuration.cpus <= 254 else {
       return .failure(.configuration("1 to 254 vCPUs"))
     }
@@ -281,16 +297,21 @@ enum HostMachine {
     var handles = [machineHandle]
     defer { for handle in handles.reversed() { gate.close(handle: handle) } }
 
-    let ramAperture = GuestAperture(base: 0, length: configuration.memoryBytes)
-    guard let memoryHandle = gate.createMemory(length: ramAperture.length),
+    // One memory object, each part of RAM mapped from where the part
+    // before it ends.
+    guard let memoryHandle = gate.createMemory(length: ramAperture.size),
       let bytes = gate.bytes(ofMemory: memoryHandle)
     else { return .failure(.host) }
     handles.append(memoryHandle)
-    if case .failure(let error) = hypervisor.map(
-      machine: machineHandle, memory: memoryHandle, offset: 0, length: ramAperture.length,
-      guestAddress: 0, permissions: [.read, .write, .execute])
-    {
-      return .failure(.hypervisor(error))
+    var mapped: UInt64 = 0
+    for part in ramAperture.extents {
+      if case .failure(let error) = hypervisor.map(
+        machine: machineHandle, memory: memoryHandle, offset: mapped, length: part.length,
+        guestAddress: part.base, permissions: [.read, .write, .execute])
+      {
+        return .failure(.hypervisor(error))
+      }
+      mapped += part.length
     }
     let ram = GuestRam(aperture: ramAperture, base: bytes.baseAddress!) { offset, length in
       gate.discard(memory: memoryHandle, offset: offset, length: length)
@@ -410,7 +431,7 @@ enum HostMachine {
     }
     guard
       let shape = TvmmSnapshotShape(
-        memoryBytes: ramAperture.length, pageShift: 12, cpuCount: count,
+        memoryBytes: ramAperture.size, pageShift: 12, cpuCount: count,
         requiredDevices: functions.reduce(0) { $0 | UInt64(1) << UInt64($1.slot) },
         disks: captured, cpuFeatures: features.rawValue)
     else { return .failure(.host) }
@@ -420,7 +441,7 @@ enum HostMachine {
     var restored: [[UInt8]?] = [[UInt8]?](repeating: nil, count: count)
     if let restore = configuration.restore {
       let target = TvmmSnapshotTarget(
-        writeMemory: { page, bytes in ram.fill(page << 12, bytes) },
+        writeMemory: { page, bytes in ram.fill(offset: page << 12, bytes) },
         applyCpu: { index, state in
           guard index < count else { return false }
           restored[index] = state
@@ -569,15 +590,25 @@ enum HostMachine {
           // What was written since the last snapshot: by the guest (the
           // hypervisor's log) and by the device models (the VMM's own).
           // Both are read, and start anew, at every snapshot.
+          // A page's bit is at its place in the memory: each part of RAM
+          // follows the one before it, on a word boundary of the bits.
           var dirty = [UInt64](repeating: 0, count: Int((shape.pageCount + 63) / 64))
-          let logged = hypervisor.dirtyLog(
-            machine: machineHandle, guestAddress: ramAperture.base, length: ramAperture.length,
-            pageSize: 4096
-          ) { address, words in
-            let first = Int((address - ramAperture.base) >> 18)
-            for (index, word) in words.enumerated() where first + index < dirty.count {
-              dirty[first + index] |= word
+          var logged: Result<Void, TvmmHypervisorError> = .success(())
+          var before: UInt64 = 0
+          for part in ramAperture.extents {
+            let start = before
+            if case .success = logged {
+              logged = hypervisor.dirtyLog(
+                machine: machineHandle, guestAddress: part.base, length: part.length,
+                pageSize: 4096
+              ) { address, words in
+                let first = Int((start + address - part.base) >> 18)
+                for (index, word) in words.enumerated() where first + index < dirty.count {
+                  dirty[first + index] |= word
+                }
+              }
             }
+            before += part.length
           }
           let written = ram.takeWritten()
           last = 0
@@ -587,7 +618,9 @@ enum HostMachine {
             for index in dirty.indices { dirty[index] |= written[index] }
           }
           let source = TvmmSnapshotSource(
-            readMemory: { page, pages in ram.read(page << 12, count: pages << 12) },
+            readMemory: { page, pages in
+              ram.image(offset: UInt64(page) << 12, count: Int(pages) << 12)
+            },
             cpuState: { $0 < count ? states[$0] : nil },
             deviceState: { slot in functions.first { $0.slot == slot }?.function.stoppedState() },
             captureDisk: { index, name in

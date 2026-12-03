@@ -138,8 +138,9 @@ func linuxGuestSnapshotRestoresIntoANewMachineThatCarriesOn(cpus: Int) throws {
   }
 }
 /// A snapshot directory on a file system without clones: a clone is a
-/// copy. Only for the test below, where the cost of the copy is no matter.
-private final class CopyingVolume: TvmmSnapshotVolume, @unchecked Sendable {
+/// copy of the file's data, holes left holes. Only for tests, where the
+/// cost of the copy is no matter.
+final class CopyingVolume: TvmmSnapshotVolume, @unchecked Sendable {
   let under: LinuxSnapshotDirectory
   init(_ under: LinuxSnapshotDirectory) { self.under = under }
   func create(_ name: String) -> Bool { under.create(name) }
@@ -147,13 +148,17 @@ private final class CopyingVolume: TvmmSnapshotVolume, @unchecked Sendable {
     if under.clone(source, as: name) { return true }
     guard let size = under.size(source), under.create(name), under.resize(name, bytes: size)
     else { return false }
-    var offset: UInt64 = 0
-    while offset < size {
-      let count = Int(min(1 << 20, size - offset))
-      guard let bytes = under.read(source, offset: offset, count: count),
-        under.write(name, offset: offset, bytes)
-      else { return false }
-      offset += UInt64(count)
+    var position: UInt64 = 0
+    while let run = under.data(in: source, from: position) {
+      var offset = run.start
+      while offset < run.end {
+        let count = Int(min(1 << 20, run.end - offset))
+        guard let bytes = under.read(source, offset: offset, count: count),
+          under.write(name, offset: offset, bytes)
+        else { return false }
+        offset += UInt64(count)
+      }
+      position = run.end
     }
     return true
   }
