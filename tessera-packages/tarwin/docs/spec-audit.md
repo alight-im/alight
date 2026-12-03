@@ -722,6 +722,22 @@ channel accounts, `TarwinDeviceMemory` and `TRFSBlock`.
 `decisions.md` has 1,962 distinct identifiers; the push that landed as
 7582 removed the rows LT-034 and LT-035, which main still lacks (see
 "Editing this file" and section 38).
+
+At 7798 the four changes that landed between 7725 and 7798 were taken
+up (the other 70 are in other packages). Folded, because they wrote no
+entry here: 7770 (UP-047, the next kernel image admitted and installed
+by the running kernel) into section 29; 7775 (PD-085 to PD-088,
+`drivers/usb-bluetooth` and the `Bluetooth` family) into sections 19
+and 34. The entries their own changes wrote were read against the
+sources: 7753 (LD-142, `ProcessImageSet`) in section 7, which stands;
+7774 (DV-112, `VtdInterruptRemapping`) in section 18, which stands
+with its sequence corrected (it said 7680). The specification gained
+TW-049 (sections 7.5, 7.6 and 29.3: at a soft reboot the running
+kernel does for the next kernel image what `tarboot` does at a boot).
+Run here: `SoftRebootKernelTests` (7 tests passed), `ProcessImageSetTests` and `ProcessImageSetBenchmarkTests` (16 passed), `VtdInterruptTests` (14 passed). Not
+run: the tests of `drivers/usb-bluetooth`. `decisions.md` has 1,968
+distinct identifiers, none of the 1,962 of 7724 lost; LT-034 and
+LT-035 are still missing (section 38).
 Line numbers
 are those of the sequence at which an entry was written. Method: every section of the specification
 was read, then each clause was searched for, ignoring letter case, in the
@@ -6458,7 +6474,7 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     `tarwin-security/Sources/TarwinSecurity/IommuSecurity.swift:46`, a
     predicate over a flag its caller supplies. On aarch64 the equivalent
     is the ITS device and collection tables (AA-049, above).
-    **At 7680 (DV-112):** the VT-d backend now has the table:
+    **At 7774 (DV-112):** the VT-d backend now has the table:
     `VtdInterruptRemapping`
     (`tarwin-device/Sources/TarwinDevice/VtdInterrupts.swift`) starts
     remapping for x2APIC destinations over a cleared table, installs
@@ -7843,6 +7859,50 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     `DmaMemoryGate`, so no kernel pins a page for a device; and the
     package's tests are in no entry of the host-suite registry
     (section 34). It changes no status.
+
+- Folded at 7798 (PD-085 to PD-088, the change of 7775; read, tests
+  not run), DeviceKit.md section 15 (`Bluetooth`: "HCI transports over
+  UART, USB, SDIO, PCIe", client "The Bluetooth service, which runs
+  the host stack") with §4.2 (Bluetooth among "Every device driver",
+  in user space). DeviceKit.md names the family and gives it no
+  interface; `drivers/usb-bluetooth` gives it one and its first
+  driver.
+  - The family is `BluetoothFamily`
+    (`drivers/usb-bluetooth/Sources/BluetoothTransport/Family.swift`):
+    an endpoint with a description, counters and a wake, and a stream
+    (`Wire.swift`), an Appendix A.4 ring pair of 64-byte records that
+    carries HCI packets whole (PD-085). The driver is a transport and
+    sends no HCI command of its own.
+  - `UsbBluetoothDriver` (`Sources/UsbBluetooth/Driver.swift`) holds
+    the client end of a `UsbDevice` ring session: one class request
+    on the default endpoint for a command, one bulk transfer for a
+    data packet, events and data cut out of their pipes by their HCI
+    length fields (PD-087); a packet the controller did not take is
+    reported lost on the stream (PD-086). `UsbBluetoothNodeDriver`
+    (`NodeDriver.swift`) binds the device's node for a device of
+    class E0/01/01 and the first interface's node inside a composite
+    device (PD-088), and registers the endpoint. Its benchmark is
+    `ScaleTests` (2 tests); the package has 37 tests in five files,
+    against `UsbBluetoothSimulation` on the simulated xHCI
+    controller.
+  - Not in the specification, chosen by PD-085 to PD-088 and recorded
+    here: the family's interface and stream wire, the loss report,
+    backpressure by keeping receive transfers off the bus, and which
+    node a class driver binds (DeviceKit.md 10.2 publishes a node for
+    the device and one for each interface and leaves it open). No
+    contradiction with Tarwin.md or DeviceKit.md was found.
+  - **Gaps that stand.** No source outside the package names
+    `BluetoothFamily`, `BluetoothTransportEndpoint` or
+    `UsbBluetoothEnvironment`: there is no Bluetooth service, the
+    environment conforms only in `NodeDriverTests.swift`, and no
+    driver process hosts the node driver. Of the four transports
+    DeviceKit.md section 15 lists, USB is the only one written (no
+    UART, SDIO or PCIe transport). The package's own list ("Not
+    written"): voice over the isochronous interface, remote wakeup,
+    and controllers that need a vendor's firmware. Nothing has run
+    against a physical controller or an emulator's. The package's
+    tests are in no entry of the host-suite registry (section 34).
+    It changes no status.
 
 ### §20 Storage — Partial
 
@@ -12166,6 +12226,70 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     kernel or package source"; the table was not made again. The
     section stays Mechanism.
 
+- Folded at 7798 (UP-047, the change of 7770; read, tests run), §29.3
+  step 2 ("loads the new boot set into reserved memory, verifies it")
+  and step 3 ("jumps through a reserved trampoline into the new
+  kernel") with §7.5 and §7.6. Until this change the package verified
+  the boot set (`PlatformTrainAuthority`, UP-029) and left its kernel
+  image to `tarboot`, which a soft reboot does not run.
+  - `admitSoftRebootKernel`
+    (`tarwin-update/Sources/TarwinUpdateAuthority/SoftRebootKernel.swift:89`)
+    admits the `kernel` member of the reserved copy with the checks
+    of `tarboot`'s `installMeasuredKernel`, in its order: a kernel
+    ELF for the running machine with an entry and loader records,
+    built for the boot set's train and not expired, needing no CPU
+    feature or vector scale the machine lacks, and signed by a signer
+    of the class that signed the boot set
+    (`PlatformTrainAuthority.kernelImageAdmitted`,
+    `PlatformTrainAuthority.swift:225`). Each refusal is a case of
+    `SoftRebootKernelRefusal` (`:14`).
+  - `placeSoftRebootKernel` (`:164`) draws the physical base from the
+    aligned positions of the layout's kernel space and the virtual
+    base from `tarboot`'s `KernelPositions` (the 2^18 positions of
+    §7.6), each from its own entropy word, zeroes the range and has
+    `tarboot`'s `installKernelImage` stage the segments and apply the
+    relative relocations (§7.5). It refuses a boot set other than the
+    copy the admission was made in.
+  - `installedKernelCodeMatches` (`:207`) is the entered kernel's
+    check of an installed image: every executable segment at its
+    place equals the boot set's kernel file. `acceptSoftReboot`
+    takes it with `installedMachine`
+    (`SoftRebootArrival.swift:72`, `:109`); without it the check of
+    UP-045 (the member's bytes at the kernel's address) is unchanged.
+  - Nothing allocates, and the benchmark is in the same change
+    (`tarwin-update-bench`, `main.swift:1309` to `:1340`: admitted,
+    installed, code held to the boot set).
+  - Run here: `SoftRebootKernelTests` (7 tests passed, one of them
+    for each of the three architectures): the placed image equals
+    what `tarboot` installs, placement follows the two entropy words,
+    and a kernel of another train, architecture or shape, one needing
+    a feature the machine lacks, and one signed by another class or
+    changed after signing are each refused.
+  - **Specification corrected (TW-049).** §7.5 had the relative
+    relocations "applied by `tarboot`" and §7.6 had `tarboot` choose
+    the virtual base and the physical placement; §29.3 has no
+    `tarboot`, said "verifies it" of the boot set and named no one
+    who admits, relocates or places the kernel image. §7.5, §7.6 and
+    steps 2 and 3 of §29.3 now give all of it to the running kernel,
+    as UP-047 implements it.
+  - **Gaps that stand.** The three functions have no caller outside
+    `SoftRebootKernelTests.swift` and the benchmark. Both
+    `SoftRebootPlatform` conformers still place the member's file
+    bytes unrelocated and draw no virtual base from
+    `KernelPositions`: `HostedSoftRebootPlatform.prepareHandoff`
+    (`Sources/TarwinUpdateHosted/HostedSoftReboot.swift:185`, with a
+    `kernelVirtual` of its own formula at `:196`) and the QEMU
+    probe's old kernel (`tests/SoftRebootProbe/Old.swift:121`); so
+    neither soft reboot that runs anywhere admits its kernel image,
+    and neither passes `installedMachine` on arrival. `softReboot`
+    (`Sources/TarwinUpdate/SoftReboot.swift`) is in a module that
+    cannot name `TarwinUpdateAuthority`, so the composition that
+    conforms to `SoftRebootPlatform` has to call them, and none
+    exists outside those two. UP-047 is a row of
+    `tarwin-update/decisions.md` only, not of `docs/decisions.md`
+    (UP-045 and UP-046 are in both). No module of `tarwin-update` is
+    in the linked kernel's list. The section stays Mechanism.
+
 ### §30 Panics, watchdogs and recovery — Partial
 
 - Package `tarwin-panic` (depends on kcore only; host tests
@@ -13782,6 +13906,12 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
       `tarwin-device/device-memory` (7672). The tests added by 7535,
       7551, 7561, 7622 and 7691 run under entries that name their
       packages' test targets.
+    - At 7798 the registry still has 269 entries (no change of 7725
+      to 7798 touched it). Not registered, added since: the tests of
+      `drivers/usb-bluetooth` (7775); those of
+      `tarwin-device/device-memory` still are not. The tests added by
+      7753, 7770 and 7774 run under `loader.core`, the entry with the
+      filter `TarwinUpdateTests`, and `device.core`.
 
 ### §35 Diagnostics — Partial
 
@@ -14059,6 +14189,13 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   **Gap:** Appendix B's file lacks two rows the sources rely on until
   their owner puts them back.
 
+- **Recounted by script at 7798.** `docs/decisions.md` has 1,968
+  distinct identifiers: none of the 1,962 of 7724 was lost (the push
+  that landed "merged" as 7775 kept every row) and six were added:
+  DV-112, LD-142, PD-085 to PD-088. LT-034 and LT-035 are still
+  missing. UP-047 (7770) is a row of `tarwin-update/decisions.md`
+  only. The specification's own table gained TW-049 and has 49 rows.
+
 ## Boundary protocols and what conforms to them
 
 Read at main sequence 2449; the table was made again by script at 3717
@@ -14174,6 +14311,7 @@ is the later reading.
 | 5653 | §7.1 rule 4, Appendix B | The rule names `.tirload` with the sections of TVISA.md §18.2 (TW-047). §18.2 does not list it and §7.3 puts the loader records in it, so an image could follow one or the other; `tarwin-loader` and `tarboot` accept it by name (LD-046) |
 | 6045 | §22.3, Appendix B | A doorbell mapping is also never executable, and the kernel refuses the grant where it cannot make the client's mapping refuse loads and fetches, by the client's own translation or by a device model beneath the kernel that receives every access to the page (TW-048). §22.3 required a write-only mapping and was silent about a processor with no store-only user page; Ember.md §29.4 already had such platforms refuse the grant, and `tarwin-gpu` decides it so (`DoorbellEnforcement`, GP-044) |
 | 7358 | DeviceKit.md Appendix A.2, Appendix B | A form other than `present` matches an array-valued property when the whole value or any one of the array's own elements satisfies it; specificity counts the dictionary's keys (DK-D14). A.2 defined the forms over one value while section 5.2 allows arrays and `dt.compatible` and `acpi.cid` are lists; `tarwin-device` had chosen this reading (DV-109, `MatchForm.matches`) after comparing the whole property made a dictionary naming one `compatible` string match no node that carries two |
+| 7798 | §7.5, §7.6, §29.3 steps 2 and 3, Appendix B | At a soft reboot the running kernel verifies the boot set and its kernel image as `tarboot` does at a boot, applies the image's relative relocations and chooses its virtual base and physical placement from fresh entropy (TW-049). §7.5 and §7.6 gave relocation and randomization to `tarboot` alone and §29.3, which has no `tarboot`, said "verifies it" of the boot set and named no one who admits, relocates or places the kernel image; `tarwin-update` implements the rule (UP-047, `admitSoftRebootKernel`, `placeSoftRebootKernel`), though no soft reboot that runs calls it yet (section 29) |
 
 ## Open questions about the specification
 

@@ -231,6 +231,73 @@ extension TcpSegment {
   }
 }
 
+extension TcpPath {
+  /// The path between two addresses spelled as 4- or 16-byte arrays.
+  public init?(
+    local: [UInt8], remote: [UInt8], localPort: UInt16, remotePort: UInt16, mtu: Int,
+    hops: UInt8 = 64, dscp: UInt8 = 0
+  ) {
+    guard let local = NetAddress(local), let remote = NetAddress(remote) else { return nil }
+    self.init(
+      local: local, remote: remote, localPort: localPort, remotePort: remotePort, mtu: mtu,
+      hops: hops, dscp: dscp)
+  }
+
+  public var local: [UInt8] { localAddress.bytes }
+  public var remote: [UInt8] { remoteAddress.bytes }
+
+  func matches(_ p: TcpSegment) -> Bool {
+    p.sourcePort == remotePort && p.destinationPort == localPort
+      && NetAddress(p.source) == remoteAddress && NetAddress(p.destination) == localAddress
+  }
+
+  /// `writeSegment` into a new array. The caller has already bounded data
+  /// and options to the path MTU.
+  func encode(
+    _ seq: UInt32, _ ack: UInt32, _ flags: UInt8, _ win: UInt32, _ options: [UInt8], _ data: [UInt8],
+    ae: Bool = false, mark: IpEcn? = nil, segmentedChecksumSeed: Bool = false,
+    referencedBytes: Int = 0
+  ) -> [UInt8] {
+    var b = [UInt8](repeating: 0, count: headerLength(optionBytes: options.count) + data.count)
+    let written = b.withUnsafeMutableBytes { raw in
+      var writer = PacketWriter(raw)
+      return options.withPacketBytes { options in
+        data.withPacketBytes { data in
+          writeSegment(
+            sequence: seq, acknowledgment: ack, flags: flags, window: win, options: options,
+            data: data, ae: ae, mark: mark, segmentedChecksumSeed: segmentedChecksumSeed,
+            referencedBytes: referencedBytes, to: &writer)
+        }
+      }
+    }
+    precondition(written, "segment exceeds what its path can carry")
+    return b
+  }
+}
+
+func tcpTimestamp(_ stamp: UInt32?, echo: UInt32) -> [UInt8] {
+  guard let stamp else { return [] }
+  var option = [UInt8](repeating: 0, count: tcpTimestampOptionLength)
+  option.withUnsafeMutableBytes {
+    var writer = PacketWriter($0)
+    _ = writeTcpTimestamp(stamp, echo: echo, to: &writer)
+  }
+  return option
+}
+
+func tcpSynOptions(_ path: TcpPath, sack: Bool, shift: UInt8?, timestamp: UInt32?, echo: UInt32)
+  -> [UInt8]
+{
+  var options = [UInt8](repeating: 0, count: 21)
+  let count = options.withUnsafeMutableBytes { raw -> Int in
+    var writer = PacketWriter(raw)
+    _ = writeTcpSynOptions(path, sack: sack, shift: shift, timestamp: timestamp, echo: echo, to: &writer)
+    return writer.count
+  }
+  options.removeLast(options.count - count)
+  return options
+}
+
 public func tcpSegment(_ b: [UInt8], checksumValidated: Bool = false) -> TcpSegment? {
   b.withPacketBytes { parseTcpSegment($0, checksumValidated: checksumValidated) }.map {
     TcpSegment($0, of: b)

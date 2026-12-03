@@ -254,6 +254,18 @@ public struct UserTranslations<Format: TranslationFormat>: ~Copyable {
     table.lookup(address, memory: &memory)
   }
 
+  /// The root's entries above the user range (x64 and rv64; zero on
+  /// aarch64).
+  public var kernelRootEntries: Int { table.kernelRootEntries }
+
+  /// Give the root the kernel's half before it is installed
+  /// (`UserPageTable.adoptKernelHalf`).
+  public mutating func adoptKernelHalf<Memory: TranslationTableMemory & ~Copyable>(
+    memory: inout Memory, entry: (Int) -> UInt64
+  ) -> Bool {
+    table.adoptKernelHalf(memory: &memory, entry: entry)
+  }
+
   /// Release every table of an address space that has ended. The caller
   /// has invalidated the whole context and no processor runs in it.
   public consuming func destroy<Memory: TranslationTableMemory & ~Copyable>(

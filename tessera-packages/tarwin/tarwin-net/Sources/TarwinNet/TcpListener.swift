@@ -93,16 +93,12 @@ private struct PendingJoinReset {
 /// listener; with the local address, the identity of an unsent join reset.
 private struct TcpPeerKey: Hashable {
   let high: UInt64, low: UInt64, localHigh: UInt64, localLow: UInt64, port: UInt16
-  init(_ address: [UInt8], _ port: UInt16, local: [UInt8] = []) {
-    func words(_ bytes: [UInt8]) -> (UInt64, UInt64) {
-      var high: UInt64 = 0, low: UInt64 = 0
-      for (i, byte) in bytes.enumerated() {
-        if i < 8 { high = high << 8 | UInt64(byte) } else { low = low << 8 | UInt64(byte) }
-      }
-      return (high, low)
-    }
-    (high, low) = words(address)
-    (localHigh, localLow) = words(local)
+  /// A peer, and for a join reset also the local address it reached.
+  init(_ address: NetAddress, _ port: UInt16, local: NetAddress? = nil) {
+    high = address.high
+    low = address.low
+    localHigh = local?.high ?? 0
+    localLow = local?.low ?? 0
     self.port = port
   }
 }
@@ -265,7 +261,7 @@ public struct TcpListener: ~Copyable {
   }
   /// Admit a half-open handshake; the caller has checked the backlog.
   private mutating func insert(_ entry: consuming HalfOpen) -> Int {
-    let key = TcpPeerKey(entry.path.remote, entry.path.remotePort)
+    let key = TcpPeerKey(entry.path.remoteAddress, entry.path.remotePort)
     let i: Int
     if let free = freeSlots.popLast() {
       i = free
@@ -294,20 +290,20 @@ public struct TcpListener: ~Copyable {
     if e.newerExpiry >= 0 { slots[e.newerExpiry]?.olderExpiry = e.olderExpiry } else {
       newest = e.olderExpiry
     }
-    bySender[TcpPeerKey(e.path.remote, e.path.remotePort)] = nil
+    bySender[TcpPeerKey(e.path.remoteAddress, e.path.remotePort)] = nil
     slots[i] = nil
     freeSlots.append(i)
     live -= 1
   }
   private func joinReset(_ path: TcpPath) -> PendingJoinReset? {
     guard !joinResets.isEmpty,
-      let reset = joinResets[TcpPeerKey(path.remote, path.remotePort, local: path.local)],
+      let reset = joinResets[TcpPeerKey(path.remoteAddress, path.remotePort, local: path.localAddress)],
       reset.path == path
     else { return nil }
     return reset
   }
   private mutating func dropJoinReset(_ path: TcpPath) {
-    joinResets[TcpPeerKey(path.remote, path.remotePort, local: path.local)] = nil
+    joinResets[TcpPeerKey(path.remoteAddress, path.remotePort, local: path.localAddress)] = nil
     if joinResets.isEmpty { joinResetOrder.removeAll(keepingCapacity: true) }
   }
 
@@ -363,7 +359,7 @@ public struct TcpListener: ~Copyable {
     let options: [UInt8] = [30, UInt8(2 + body.count)] + body
     let frame = path.encode(sequence, acknowledgment, flags, 0, options, [])
     if !emit(path, frame), pending < limit {
-      let key = TcpPeerKey(path.remote, path.remotePort, local: path.local)
+      let key = TcpPeerKey(path.remoteAddress, path.remotePort, local: path.localAddress)
       joinResetSerial &+= 1
       joinResets[key] = PendingJoinReset(
         path: path, frame: frame, expires: tcpLater(now, 60_000_000_000), serial: joinResetSerial)
@@ -424,7 +420,7 @@ public struct TcpListener: ~Copyable {
       if p.flags & 4 != 0 || emit(path, reset.frame) { dropJoinReset(path) }
       return .pending
     }
-    if live > 0, let i = bySender[TcpPeerKey(path.remote, path.remotePort)], let e = slots[i] {
+    if live > 0, let i = bySender[TcpPeerKey(path.remoteAddress, path.remotePort)], let e = slots[i] {
       guard path == e.path else { return .ignored }
       if p.flags & 4 != 0 {
         if e.sent, p.sequence == e.peer.sequence &+ 1, p.flags & 16 == 0 || p.ack == e.sequence &+ 1

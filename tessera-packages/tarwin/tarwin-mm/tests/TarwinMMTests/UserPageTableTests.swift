@@ -663,3 +663,55 @@ private struct Generator {
   _ = table.destroy(memory: &memory)
   #expect(memory.tables.isEmpty)
 }
+
+@Test func userPageTableAdoptsTheKernelHalfAndNeverTouchesItAgain() {
+  var memory = TableMemory()
+  guard var table = UserPageTable(format: PlainFormat(), memory: &memory) else {
+    Issue.record("no table")
+    return
+  }
+  // The kernel's template: a table entry in each position of its half.
+  #expect(table.kernelRootEntries == 256)
+  let adopted = table.adoptKernelHalf(memory: &memory) { position in
+    0x7000_0000 + UInt64(position) * 0x1000 | 3
+  }
+  #expect(adopted)
+  #expect(table.lastStores == 256)
+  let root = table.root
+  for position in 0..<256 {
+    #expect(memory.tables[root]![256 + position] == 0x7000_0000 + UInt64(position) * 0x1000 | 3)
+  }
+  #expect(memory.tables[root]![..<256].allSatisfy { $0 == 0 })
+
+  // User edits at the top of the user range, a removal of the whole range
+  // and teardown leave the half as it was and release none of its tables.
+  let top = (UInt64(1) << 47) - 4096
+  #expect(
+    table.publish(
+      virtual: top, leaf: TranslationLeaf(physical: 0x5000_0000, writable: true, executable: false),
+      memory: &memory) == .done)
+  #expect(table.lookup(top, memory: &memory)?.leaf.physical == 0x5000_0000)
+  // A subtree cut off at its top is released with its inner tables still
+  // naming each other, which the audit would report.
+  memory.audit = false
+  #expect(table.remove(base: 0, size: UInt64(1) << 47, memory: &memory) == .done)
+  for position in 0..<256 {
+    #expect(memory.tables[root]![256 + position] == 0x7000_0000 + UInt64(position) * 0x1000 | 3)
+  }
+  #expect(table.tablePages == 1)
+  #expect(memory.violations == [])
+  _ = table.destroy(memory: &memory)
+  #expect(memory.tables.isEmpty)
+}
+
+@Test func userPageTableReportsAWriterThatRefusesTheKernelHalf() {
+  var memory = TableMemory()
+  guard var table = UserPageTable(format: PlainFormat(), memory: &memory) else {
+    Issue.record("no table")
+    return
+  }
+  memory.refuseStores = true
+  #expect(!table.adoptKernelHalf(memory: &memory) { _ in 0x7000_0003 })
+  memory.refuseStores = false
+  _ = table.destroy(memory: &memory)
+}

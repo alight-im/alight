@@ -71,18 +71,20 @@ func ipHeaderLength(_ family: IpFamily) -> Int { family == .v4 ? 20 : 40 }
 
 /// Write the IP header of a packet carrying `payloadBytes` of
 /// `transportProtocol`: IPv4 without options, never fragmentable, with its
-/// header checksum; or the fixed IPv6 header. False, writing nothing, when
+/// header checksum; or the fixed IPv6 header. `ecn` is the packet's IP-ECN
+/// field (Not-ECT unless the transport negotiated otherwise). False, writing nothing, when
 /// the addresses are of different families, the packet length does not fit
 /// its length field, or the header does not fit the writer.
 func writeIpHeader(
   source: NetAddress, destination: NetAddress, transportProtocol: UInt8, hops: UInt8,
-  dscp: UInt8 = 0, payloadBytes: Int, to writer: inout PacketWriter
+  dscp: UInt8 = 0, ecn: IpEcn = .notEct, payloadBytes: Int, to writer: inout PacketWriter
 ) -> Bool {
   guard source.family == destination.family, payloadBytes >= 0 else { return false }
   let header = ipHeaderLength(source.family)
   guard writer.remaining >= header else { return false }
-  // DSCP is the upper six bits of the traffic class; the ECN bits stay zero.
-  let trafficClass = dscp << 2
+  // DSCP is the upper six bits of the traffic class; the low two are the
+  // ECN field, which belongs to the transport's congestion control.
+  let trafficClass = dscp << 2 | ecn.rawValue
   // Room for the header was proved above, so no append below fails.
   if source.family == .v4 {
     guard payloadBytes <= 0xffff - header else { return false }
