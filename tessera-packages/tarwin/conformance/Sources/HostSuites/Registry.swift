@@ -569,6 +569,18 @@ let hostSuiteEntries: [HostSuiteEntry] = [
     "power.policy", suite: "power", package: "tarwin-power",
     filter: "TarwinPowerPolicyTests", relatedCases: powerCases),
   HostSuiteEntry(
+    "power.firmware", suite: "power", package: "tarwin-power",
+    filter: "TarwinPowerFirmwareTests", relatedCases: ["power.10000-cycles", "power.thermal"]),
+  HostSuiteEntry(
+    "power.acpi", suite: "power", package: "tarwin-power",
+    filter: "TarwinPowerACPITests", relatedCases: ["power.10000-cycles", "power.thermal"]),
+  HostSuiteEntry(
+    "power.hosted", suite: "power", package: "tarwin-power",
+    filter: "TarwinPowerHostedTests", relatedCases: ["power.10000-cycles", "power.wake"]),
+  HostSuiteEntry(
+    "power.log", suite: "power", package: "tarwin-power/log",
+    filter: "TarwinPowerLogTests", relatedCases: powerCases),
+  HostSuiteEntry(
     "security.entitlement-parity", suite: "security", package: "tarwin-security",
     filter: "EntitlementParityTests", relatedCases: ["security.capability-only"]),
   HostSuiteEntry(

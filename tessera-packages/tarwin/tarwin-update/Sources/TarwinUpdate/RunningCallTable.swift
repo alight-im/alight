@@ -5,6 +5,6 @@
 /// (`SystemCallTableHasher`), Tarwin §29.2.
 public var runningSystemCallTable: Digest256 {
   Digest256(
-    w0: 0x28d6e9aae8a7dbab, w1: 0x8e1064f9ff42ef5d,
-    w2: 0xd289a61d58fd2f07, w3: 0x9e79bb9a17f1463c)
+    w0: 0x239297bcc43cca40, w1: 0xf19a7765f3bcbb76,
+    w2: 0x2a361d22663e2a80, w3: 0xe54d543d50365bed)
 }
