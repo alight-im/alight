@@ -91,9 +91,11 @@ func describe(_ reason: RecoveryReason) -> String {
       5: "the device has too little staging memory for the train",
       6: "an artifact of the train is truncated", 7: "an artifact of the train is corrupt",
       8: "the train stopped arriving",
+      9: "the train's system image is not the one asked for",
+      10: "the slot's system image is in use",
     ]
     let text = names[Int(reason.code)] ?? "download refusal \(reason.code)"
-    guard reason.code >= 6, let artifact = TrainArtifact(rawValue: reason.artifact) else {
+    guard (6...8).contains(reason.code), let artifact = TrainArtifact(rawValue: reason.artifact) else {
       return text
     }
     return text + " (" + trainFileName(artifact) + ")"

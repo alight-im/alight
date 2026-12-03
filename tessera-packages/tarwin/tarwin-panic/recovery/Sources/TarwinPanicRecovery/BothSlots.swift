@@ -95,11 +95,21 @@ public enum DeviceRecoveryResult: Equatable, Sendable {
 private struct OneSlotTransport<S: SlotTrainSource>: TrainTransport {
   var source: S
   let slot: TarwinBoot.BootSlot
+  /// The edition asked for is the whole system image. A `SlotTrainSource`
+  /// holds a slot's train in that edition only: recovery asks for no other
+  /// (`TrainDownload.advance(transport:authority:restoring:chunk:)`), and a
+  /// delta edition is one this source does not publish.
+  var whole = true
+
+  mutating func ask(for edition: TrainEdition) { whole = edition == .wholeImage }
 
   mutating func read(
     _ artifact: TrainArtifact, at offset: UInt64, into buffer: UnsafeMutableRawBufferPointer
   ) -> Int? {
-    source.read(artifact, for: slot, at: offset, into: buffer)
+    // An edition that is not published has a manifest that ends at offset
+    // zero; the boot set's objects are the same in every edition.
+    if !whole, artifact != .bootSet, artifact != .bootSetSignature { return 0 }
+    return source.read(artifact, for: slot, at: offset, into: buffer)
   }
 }
 

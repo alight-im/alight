@@ -1,0 +1,65 @@
+# usb-video
+
+The generic USB video class driver (DeviceKit.md sections 6.4 and 12.5; USB
+Video Class 1.0, 1.1 and 1.5) and the `Camera` family it offers.
+
+- `CameraDevice` is the family: a camera's description (its modes: pixel
+  format, size and frame intervals; its controls with their ranges; whether
+  it has a button), the requests and events of its stream (`Wire.swift`:
+  configure, start, stop, close, set a control; replies, controls the
+  camera changed itself, the button, unasked stops) and the frame buffer
+  the driver and the camera service share (`Buffer.swift`): a round of
+  slots the driver writes whole frames into, each with its number and the
+  monotonic time it arrived, read by the client without a copy through the
+  driver and without a lock.
+- `UsbVideo` is the driver. `UsbVideoFunction` reads a function out of the
+  configuration descriptor: the VideoControl interface's terminals and
+  units, and each VideoStreaming interface's formats (YUY2, NV12, MJPEG),
+  frames and settings, with the camera terminal and processing unit on the
+  path to the stream. `UsbVideoDriver` runs it over a `UsbDevice` ring
+  session: it reads which controls the camera has and their ranges,
+  negotiates a format with the probe and commit controls, selects the
+  smallest isochronous setting that carries the agreed payload (or reads
+  the bulk endpoint), and assembles frames from payloads by their headers.
+  Only whole frames are delivered: one that lost a payload, that the camera
+  marked as wrong, or that has not the bytes its format says is dropped
+  and counted, and the next one still arrives. Changes the camera reports
+  on its status endpoint (a privacy shutter, a control it adjusts itself,
+  its button) are read back and told to the client.
+- `UsbVideoNodeDriver` is the DeviceKit driver around it (`NodeDriver.swift`),
+  bound to the node of the function's VideoControl interface. It opens the
+  `UsbDevice` session on that node (refusing a node that does not reach the
+  function's streaming interfaces), takes the session's and the streams'
+  memory from its process (`UsbVideoEnvironment`), brings the function up
+  within a budget, then publishes one child node for each stream and
+  registers `Camera` on it. Clients are woken for replies, events and
+  frames, never polled. Suspend takes the transfers off the bus and resume
+  puts them back with the stream as it was; a camera that is unplugged or
+  given up has its node unpublished and its endpoint answers with an
+  error; stop closes the session and gives everything back.
+- `UsbVideoSimulation` is a camera for tests, written from the class
+  specification: uncompressed and MJPEG frames over isochronous settings
+  or a bulk endpoint, in any of the three revisions, with controls, a
+  status endpoint and frames that go wrong on request. It checks the
+  negotiation, the setting chosen and every control request against the
+  class rules.
+
+## Tests
+
+```
+nice -n 10 swift test -j 2 --filter UsbVideoTests
+```
+
+`ScaleTests` is the benchmark: a stream runs for a long stretch of bus time
+and a late frame costs what an early one did, over isochronous and over
+bulk transfers.
+
+## Not written
+
+- A conformer of `UsbVideoEnvironment` over the driver runtime, which does
+  not exist yet.
+- Frame-based and stream-based formats (H.264, H.265 and the others that
+  come as payload formats of their own), still image capture, extension
+  units, pan, tilt and the other controls `CameraControl` does not name,
+  and the latency of a clock recovered from the payload headers' PTS and
+  SCR fields (frames are stamped as they arrive).
