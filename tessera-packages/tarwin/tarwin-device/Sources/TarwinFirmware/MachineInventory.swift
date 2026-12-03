@@ -636,6 +636,14 @@ public struct MachineInventory: Equatable {
   /// decision, so restart composition never rescans a failed function's
   /// capability list to learn how it may be reset.
   public let pciResetRoutes: [DeviceLocation: PciResetRoutes]
+  /// Validated MSI/MSI-X capability geometry of PCI functions, by function
+  /// location. A valid function with neither capability carries an exact empty
+  /// inventory; malformed, duplicated or unreadable interrupt-capability
+  /// evidence instead carries an exact rejection. Interrupt allocation uses
+  /// these enumeration facts rather than rescanning a capability list a device
+  /// or reset may mutate.
+  public let pciMessageSignaledInterrupts: [DeviceLocation: MessageSignaledInterruptInventory]
+  public let pciMessageSignaledInterruptRejections: [DeviceLocation: MessageInterruptInventoryRejection]
   /// Every valid MMIO range enumeration knows the kernel owns: the caller's
   /// reserved ranges, kernel-owned firmware devices and the register windows
   /// of validated translation units carried by the PCI hosts. The memory-map
@@ -739,6 +747,8 @@ public func enumerateMachine<A: PciEnumerationAccess>(
   var pciPowerFacts: [DeviceLocation: PciPowerFacts] = [:]
   var pciHotPlugSlotFacts: [DeviceLocation: PciHotPlugSlotFacts] = [:]
   var pciResetRoutes: [DeviceLocation: PciResetRoutes] = [:]
+  var pciMessageSignaledInterrupts: [DeviceLocation: MessageSignaledInterruptInventory] = [:]
+  var pciMessageSignaledInterruptRejections: [DeviceLocation: MessageInterruptInventoryRejection] = [:]
   func functionKey(_ segment: UInt16, _ bus: UInt32, _ device: UInt32, _ function: UInt32)
     -> UInt64
   {
@@ -859,6 +869,10 @@ public func enumerateMachine<A: PciEnumerationAccess>(
       if let rejection = item.svaDiscoveryRejection { pciSvaRejections[location] = rejection }
       if let facts = item.powerFacts { pciPowerFacts[location] = facts }
       if let facts = item.hotplugSlotFacts { pciHotPlugSlotFacts[location] = facts }
+      if let facts = item.messageSignaledInterrupts { pciMessageSignaledInterrupts[location] = facts }
+      if let rejection = item.messageSignaledInterruptRejection {
+        pciMessageSignaledInterruptRejections[location] = rejection
+      }
       var resetRoutes = item.resetRoutes
       if resetExclusiveBuses[index] {
         resetRoutes = PciResetRoutes(
@@ -1263,5 +1277,7 @@ public func enumerateMachine<A: PciEnumerationAccess>(
     pciPowerFacts: pciPowerFacts,
     pciHotPlugSlotFacts: pciHotPlugSlotFacts,
     pciResetRoutes: pciResetRoutes,
+    pciMessageSignaledInterrupts: pciMessageSignaledInterrupts,
+    pciMessageSignaledInterruptRejections: pciMessageSignaledInterruptRejections,
     kernelRanges: kernelRanges, withheld: withheld)
 }

@@ -107,6 +107,12 @@ public struct PciFunctionEvidence: Equatable {
   /// during the same capability-list scan. Nil for endpoints, ports without
   /// a hot-plug capable implemented slot and conventional functions.
   public let hotplugSlotFacts: PciHotPlugSlotFacts?
+  /// Validated MSI/MSI-X capability geometry decoded during enumeration.
+  /// A valid function with neither capability carries an exact empty
+  /// inventory; nil means decoding failed and
+  /// `messageSignaledInterruptRejection` says why.
+  public let messageSignaledInterrupts: MessageSignaledInterruptInventory?
+  public let messageSignaledInterruptRejection: MessageInterruptInventoryRejection?
 
   public init(
     function: PciFunction, segment: UInt16, subsystem: UInt32 = 0, isBridge: Bool = false,
@@ -118,7 +124,9 @@ public struct PciFunctionEvidence: Equatable {
     securityCapabilities: PciConfigSecurityCapabilityList? = PciConfigSecurityCapabilityList(),
     svaFacts: PciSvaConfigurationFacts? = nil,
     svaDiscoveryRejection: PciSvaDiscoveryRejection? = nil,
-    hotplugSlotFacts: PciHotPlugSlotFacts? = nil
+    hotplugSlotFacts: PciHotPlugSlotFacts? = nil,
+    messageSignaledInterrupts: MessageSignaledInterruptInventory? = nil,
+    messageSignaledInterruptRejection: MessageInterruptInventoryRejection? = nil
   ) {
     self.function = function
     self.segment = segment
@@ -138,6 +146,8 @@ public struct PciFunctionEvidence: Equatable {
     self.svaFacts = svaFacts
     self.svaDiscoveryRejection = svaDiscoveryRejection
     self.hotplugSlotFacts = hotplugSlotFacts
+    self.messageSignaledInterrupts = messageSignaledInterrupts
+    self.messageSignaledInterruptRejection = messageSignaledInterruptRejection
   }
 
   public var requester: UInt16 {
@@ -327,13 +337,53 @@ public func probePciFunction<A: PciEnumerationAccess>(
     }
   }
 
+  // Message-signaled interrupt geometry is enumeration evidence too: later
+  // vector allocation must never rescan a mutable capability list. The
+  // kernel parser wants naturally aligned byte/word/dword reads; the
+  // enumeration accessor supplies aligned dwords, so narrow fields are
+  // extracted from their containing dword under the same transaction.
+  func configRead(_ offset: UInt32, _ width: UInt32) -> UInt32? {
+    let aligned = offset & ~UInt32(3)
+    let word = read(&access, aligned)
+    guard word != 0xffff_ffff else { return nil }
+    let shift = (offset & 3) * 8
+    switch width {
+    case 1: return (word >> shift) & 0xff
+    case 2: return (word >> shift) & 0xffff
+    case 4: return word
+    default: return nil
+    }
+  }
+  var barExtents = PciBarExtents()
+  var validBarExtents = true
+  for bar in bars {
+    guard let extent = PciBarExtent(index: bar.index, bytes: bar.range.length),
+      barExtents.insert(extent)
+    else {
+      validBarExtents = false
+      break
+    }
+  }
+  var messageSignaledInterrupts: MessageSignaledInterruptInventory?
+  var messageSignaledInterruptRejection: MessageInterruptInventoryRejection?
+  if !validBarExtents {
+    messageSignaledInterruptRejection = .invalidBarInventory
+  } else {
+    switch MessageSignaledInterruptInventory.inspect(read: configRead, bars: barExtents) {
+    case .success(let inventory): messageSignaledInterrupts = inventory
+    case .failure(let rejection): messageSignaledInterruptRejection = rejection
+    }
+  }
+
   return PciFunctionEvidence(
     function: function, segment: segment, subsystem: subsystem, isBridge: header == 1,
     secondaryBus: secondary, portType: portType, bars: bars, interruptPin: pin,
     powerStates: powerStates, powerFacts: powerFacts, resetRoutes: resetRoutes, wakeCapable: wake,
     acsCapability: acsCapability, acsControl: acsControl, securityCapabilities: security,
     svaFacts: svaFacts, svaDiscoveryRejection: svaRejection,
-    hotplugSlotFacts: hotplugSlotFacts)
+    hotplugSlotFacts: hotplugSlotFacts,
+    messageSignaledInterrupts: messageSignaledInterrupts,
+    messageSignaledInterruptRejection: messageSignaledInterruptRejection)
 }
 
 /// The IOMMU groups of one host bridge's functions (section 19.2: a slot is
