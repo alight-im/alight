@@ -421,8 +421,12 @@ enter every call of the train through the kernel's dispatcher (`dispatchCall`)
 from the system library's code range. The image composes the call layer the
 way a kernel does: the providers of `tarwin-syscall` behind one
 `CallProviderRouter` chain and `UserCopyProvider`, over the kernel call
-context (`TarwinCallKernel`) with its object space, job tree, one process and
-both wait tables. The calls are named by the kernel's generated table
+context (`TarwinCallKernel`) with its object space, job tree, thread space,
+a launcher process and both wait tables. Composed are the handle, event,
+object-wait and sync calls and the thread, process and job calls that need
+no image or address space to be built (`Thread.create` to `Thread.yield`,
+`Process.exit`, `kill`, `suspend` and `resume`, `Job.create`, `setPolicy`,
+`kill`, `freeze` and `thaw`). The calls are named by the kernel's generated table
 (`CallNumbers.swift`, turned into the image's table by `build.sh`), so the
 image has no list of its own.
 
@@ -431,7 +435,7 @@ For each call the capture has one `tarwin-syscall-coverage` row:
 | Outcome | Meaning |
 |---|---|
 | `valid-executed` | With valid arguments the call succeeded and its effect was observed through other calls (the handle names the object, the signal is seen by a wait, the sleeper is woken, the count is one). |
-| `invalid-rejected` | Each kind of invalid argument was refused with its status and changed nothing: an unknown or stale handle, missing rights, a reserved or oversized mask, an address that is null, unaligned or outside the user range. A call without arguments is given a full handle table. |
+| `invalid-rejected` | Each kind of invalid argument was refused with its status and changed nothing: an unknown or stale handle, missing rights, a reserved or oversized mask, an address that is null, unaligned or outside the user range. A call that takes no argument and makes a handle is given a full handle table; a call with nothing a caller can get wrong (`Thread.yield`, `Thread.sleep`, `Thread.exit`, `Process.exit`, reading the thread pointer) is entered from outside the system library, the one way to make it wrongly, and must be refused before it has any effect. |
 | `valid-failed`, `invalid-accepted` | A composed call misbehaved. |
 | `no-scenario` | The image composes the call and has no test for it. |
 | `not-composed` | No provider of the image serves the call; the dispatcher answered NotSupported. |
@@ -458,10 +462,24 @@ shares: a number outside the table is NotSupported, a call from outside the
 system library terminates the caller before anything runs, and the handle
 table and event pool are empty again.
 
+A scenario of a thread, process or job call runs in a kernel of its own
+(`scene` in `Syscalls.swift`), because what it ends (a thread, a process, a
+job) must not be missing for the next call. The scheduler's and the memory
+manager's side of the call machine is a model the case reads back: which
+thread runs on which processor slot, which processes were told to look at
+their gates, which threads were told to stop, started or exited, the policy
+the scheduler was given (it refuses a realtime reservation above half a
+processor), and a thread stack that must lie in the user block with room for
+its guard below it. A thread that was told to stop leaves when the case has
+it reach its gate, and only then do its process and its job end. Effects are
+checked in the kernel's own state: the gate of each thread, the TERMINATED
+signal of the thread, process and job objects, the counts of the pools, and
+whether the job still admits a process.
+
 The image runs privileged and untranslated, so the user range is a block of
 its memory and the copy primitive a range-checked access; the trap entry and
 the unprivileged accessors are `tarwin-syscall/tests/UserTrapProbe`'s subject
-(decision AC-040).
+(decisions AC-040, AC-041).
 
 ## Adding a case
 

@@ -27,8 +27,10 @@ import TarwinSyscall
 
 // MARK: The rest of the kernel, as this image has it
 
-/// One process with two threads on one processor. A thread that parks gives
-/// the processor to the other one (`whileParked`), which is what makes a wait
+/// A launcher process on one processor with two thread slots, room for a few
+/// more jobs, processes and threads, and the scheduler's and the memory
+/// package's side of the call machine. A thread that parks gives the
+/// processor to the other one (`whileParked`), which is what makes a wait
 /// with no deadline end; a wait with a deadline ends when the clock, which
 /// only moves when asked, reaches it.
 private final class CallWorld {
@@ -43,15 +45,37 @@ private final class CallWorld {
   /// A sleep nothing could end.
   var stuck = false
   var signalChanges = 0
+  /// The scheduler's side: which thread of which process runs on each slot,
+  /// and what the kernel told the scheduler.
+  var runningThread: [UInt64] = [0, 0]
+  var runningProcess: [UInt64] = [0, 0]
+  var pointers: [UInt64] = [0, 0]
+  var yields = 0
+  var kicked: [UInt64] = []
+  var stops: [UInt64] = []
+  var exits: [Int64] = []
+  var started: [UInt64] = []
+  var prepared = 0
+  var discarded = 0
+  var ended = 0
+  var applied: ThreadPolicy?
+  /// The processor time, in thousandths, real-time reservations may take.
+  var realtimeCapacity: UInt64 = 500
+  var threadSpace: UnsafeMutablePointer<KernelThreadSpace>
   var space: UnsafeMutablePointer<KernelObjectSpace>
   var tasks: UnsafeMutablePointer<KernelTaskSpace>
   var process: UnsafeMutablePointer<ProcessCallState>?
+  /// Every process the launch path made.
+  var processes: [UnsafeMutablePointer<ProcessCallState>] = []
   let scratch: UnsafeMutableBufferPointer<UInt64>
   private var storage: [UnsafeMutableRawPointer] = []
 
   static let threads = 2
   static let cells = 12
   static let events = 8
+  static let jobs = 4
+  static let processes = 4
+  static let threadObjects = 4
 
   func slab<T: ~Copyable>(_ type: T.Type, _ count: Int) -> UnsafeMutableBufferPointer<T> {
     let bytes = MemoryLayout<T>.stride * count
@@ -71,6 +95,8 @@ private final class CallWorld {
     scratch.initialize(repeating: 0)
     space = .allocate(capacity: 1)
     tasks = .allocate(capacity: 1)
+    threadSpace = .allocate(capacity: 1)
+    storage.append(UnsafeMutableRawPointer(threadSpace))
     storage.append(user)
     storage.append(UnsafeMutableRawPointer(scratch.baseAddress!))
     storage.append(UnsafeMutableRawPointer(space))
@@ -103,31 +129,55 @@ private final class CallWorld {
     else { return nil }
     space.initialize(to: objects)
 
-    let nodes = slab(JobNode.self, 1)
-    nodes.initializeElement(at: 0, to: JobNode())
-    let members = slab(JobMember.self, 1)
-    members.initializeElement(at: 0, to: JobMember())
+    let jobs = CallWorld.jobs
+    let processes = CallWorld.processes
+    let nodes = slab(JobNode.self, jobs)
+    for index in nodes.indices { nodes.initializeElement(at: index, to: JobNode()) }
+    let members = slab(JobMember.self, processes)
+    for index in members.indices { members.initializeElement(at: index, to: JobMember()) }
     let limits = JobLimits(
-      processes: 1, threadsPerProcess: UInt32(CallWorld.threads),
+      processes: UInt32(processes), threadsPerProcess: UInt32(CallWorld.threads),
       handlesPerProcess: UInt32(CallWorld.cells), footprint: .max, cpuShare: 100, maxQos: 5,
-      jetsamBand: 6, ioRank: 0, entitlements: 0, denials: 0, killOnClose: false)
+      jetsamBand: 6, ioRank: 0, entitlements: .max, denials: 0, killOnClose: false)
+    // The object pools are twice the tree's storage, so creation goes on
+    // while destroyed objects wait out the read epoch.
     guard
       let taskSpace = KernelTaskSpace(
         space: UnsafePointer(space), rootLimits: limits, jobNodes: nodes, jobMembers: members,
-        jobSlots: slab(JobSlot.self, 1), jobHeaders: slab(ObjectHeader.self, 1),
-        jobOfNode: slab(Int.self, 1), processSlots: slab(ProcessSlot.self, 1),
-        processHeaders: slab(ObjectHeader.self, 1),
-        processStates: slab(ProcessCallState.self, 1), processOfMember: slab(Int.self, 1))
+        jobSlots: slab(JobSlot.self, jobs * 2), jobHeaders: slab(ObjectHeader.self, jobs * 2),
+        jobOfNode: slab(Int.self, jobs), processSlots: slab(ProcessSlot.self, processes * 2),
+        processHeaders: slab(ObjectHeader.self, processes * 2),
+        processStates: slab(ProcessCallState.self, processes * 2),
+        processOfMember: slab(Int.self, processes))
     else { return nil }
     tasks.initialize(to: taskSpace)
     space.pointee.bind(tasks: tasks)
+    guard
+      let threadObjects = KernelThreadSpace(
+        space: UnsafePointer(space),
+        threadSlots: slab(ThreadPoolSlot.self, CallWorld.threadObjects),
+        threadHeaders: slab(ObjectHeader.self, CallWorld.threadObjects),
+        threadRecords: slab(ThreadExecution.self, CallWorld.threadObjects))
+    else { return nil }
+    threadSpace.initialize(to: threadObjects)
+    tasks.pointee.bind(threads: threadSpace)
+    process = launch(in: tasks.pointee.rootJob, entitlements: 0)
+    if process == nil { return nil }
+  }
+
+  /// A process in `job`, as a kernel's launch path makes it: the storage of
+  /// its threads and handles, and the entitlements of its signed executable.
+  func launch(in job: UnsafePointer<ObjectHeader>, entitlements: UInt64)
+    -> UnsafeMutablePointer<ProcessCallState>?
+  {
     let threads = slab(ThreadSlot.self, CallWorld.threads)
     for index in threads.indices { threads.initializeElement(at: index, to: ThreadSlot()) }
-    process = tasks.pointee.createProcess(
-      in: tasks.pointee.rootJob, threads: threads,
-      cells: slab(HandleCell.self, CallWorld.cells), salt: 7,
+    let made = tasks.pointee.createProcess(
+      in: job, threads: threads, cells: slab(HandleCell.self, CallWorld.cells), salt: 7,
+      executableEntitlements: entitlements,
       machine: CallGuestMachine(world: self, threadSlot: 0))
-    if process == nil { return nil }
+    if let made { processes.append(made) }
+    return made
   }
 
   func release() {
@@ -186,7 +236,7 @@ private struct GuestWaitWord: PinnedWaitWord {
   }
 }
 
-private struct CallGuestMachine: CallMachine {
+private struct CallGuestMachine: ThreadControlMachine {
   let world: CallWorld
   let threadSlot: Int
   var copy: GuestUserCopy { GuestUserCopy(base: world.userBase, bytes: world.userBytes) }
@@ -210,6 +260,9 @@ private struct CallGuestMachine: CallMachine {
     case .move: break
     }
   }
+  func yield() { world.yields += 1 }
+  var threadPointer: UInt64 { world.pointers[threadSlot] }
+  func setThreadPointer(_ value: UInt64) { world.pointers[threadSlot] = value }
   func park(_ ticket: SleepTicket) -> WaitEnd {
     let slot = ticket.slot
     if world.ends[slot] == nil {
@@ -241,40 +294,104 @@ private struct CallGuestMachine: CallMachine {
   func lastHandleClosed(koid: UInt64, kind: UInt32) {}
   func invalidated(process: UInt64, name: UInt64) {}
   func signalsChanged(_ object: UnsafePointer<ObjectHeader>) { world.signalChanges += 1 }
-  func kick(process: UnsafeMutablePointer<ProcessCallState>) {}
-  func stop(thread: UInt64, of process: UnsafeMutablePointer<ProcessCallState>) {}
-  func exitCurrentThread(code: Int64) {}
-  func terminated(process: UnsafeMutablePointer<ProcessCallState>) {}
-  // No thread space is bound, so no thread object is created or changed.
+  func kick(process: UnsafeMutablePointer<ProcessCallState>) {
+    world.kicked.append(process.pointee.koid)
+  }
+  /// The thread is to stop at its next return to user mode; a sleep it is in
+  /// ends now.
+  func stop(thread: UInt64, of process: UnsafeMutablePointer<ProcessCallState>) {
+    world.stops.append(thread)
+    for slot in world.runningThread.indices where world.runningThread[slot] == thread {
+      world.space.pointee.interrupt(
+        slot: slot, machine: CallGuestMachine(world: world, threadSlot: slot))
+    }
+  }
+  /// The running thread leaves for good: the scheduler takes it off its slot
+  /// and tells the task space it has stopped.
+  func exitCurrentThread(code: Int64) {
+    world.exits.append(code)
+    let thread = world.runningThread[threadSlot]
+    let owner = world.runningProcess[threadSlot]
+    guard thread != 0, let process = world.processes.first(where: { $0.pointee.koid == owner })
+    else { return }
+    world.runningThread[threadSlot] = 0
+    world.runningProcess[threadSlot] = 0
+    world.tasks.pointee.threadStopped(thread, of: process, code: code, machine: self)
+  }
+  func terminated(process: UnsafeMutablePointer<ProcessCallState>) { world.ended += 1 }
+  /// The memory package's side of Thread.create: the stack lies in the
+  /// process's writable mapping, the guard below it is inaccessible and the
+  /// control block is mapped. The image's one writable user mapping is the
+  /// user block.
   func prepareThread(
     _ thread: UnsafePointer<ObjectHeader>, launch: ThreadLaunch,
     of process: UnsafeMutablePointer<ProcessCallState>
-  ) -> ThreadPreparation { .outOfMemory }
-  func discardThread(_ thread: UInt64, of process: UnsafeMutablePointer<ProcessCallState>) {}
-  func started(thread: UInt64, of process: UnsafeMutablePointer<ProcessCallState>) {}
+  ) -> ThreadPreparation {
+    let mapped = userRange
+    guard mapped.contains(launch.stackBase),
+      launch.stackSize <= mapped.upperBound - launch.stackBase,
+      launch.stackBase >= ThreadLaunch.minimumGuardBytes,
+      !mapped.overlaps(launch.stackBase - ThreadLaunch.minimumGuardBytes..<launch.stackBase),
+      mapped.contains(launch.threadControlBlock)
+    else { return .invalidArgument }
+    world.prepared += 1
+    return .ready
+  }
+  func discardThread(_ thread: UInt64, of process: UnsafeMutablePointer<ProcessCallState>) {
+    world.discarded += 1
+  }
+  func started(thread: UInt64, of process: UnsafeMutablePointer<ProcessCallState>) {
+    world.started.append(thread)
+  }
+  /// The scheduler's side of a thread policy: a real-time reservation is
+  /// admitted while its share of the processor fits what is left for them.
   func apply(
     _ policy: ThreadPolicy, toThread thread: UInt64,
     of process: UnsafeMutablePointer<ProcessCallState>
-  ) -> ThreadApplyResult { .unsupported }
+  ) -> ThreadApplyResult {
+    if case .realtime(let period, let computation, _) = policy {
+      let (scaled, overflow) = computation.multipliedReportingOverflow(by: 1000)
+      guard !overflow, scaled / period <= world.realtimeCapacity else { return .denied }
+    }
+    world.applied = policy
+    return .ok
+  }
 }
 
 private typealias CallContext = KernelCallContext<CallGuestMachine>
+private typealias TaskContext = KernelTaskContext<CallGuestMachine>
+private typealias Pair<A: CallProvider, B: CallProvider> = CallProviderRouter<A, B>
+
+/// The providers over the object space, and the ones over the task space.
+private typealias ObjectProviders = Pair<
+  HandleCalls<CallContext>,
+  Pair<
+    EventCalls<CallContext>,
+    Pair<ObjectWaitCalls<CallContext>, Pair<WaitCalls<CallContext>, ThreadCalls<CallContext>>>
+  >
+>
+private typealias ProcessProviders = Pair<
+  ProcessCurrentCalls<TaskContext>,
+  Pair<
+    ProcessExitCalls<TaskContext>,
+    Pair<ProcessControlCalls<TaskContext>, JobControlCalls<TaskContext>>
+  >
+>
+private typealias ThreadProviders = Pair<
+  ThreadCurrentCalls<TaskContext>,
+  Pair<
+    ThreadExitCalls<TaskContext>,
+    Pair<
+      ThreadCreationCalls<TaskContext>,
+      Pair<ThreadManagementCalls<TaskContext>, ThreadControlCalls<TaskContext>>
+    >
+  >
+>
 
 /// The composition: each provider owns its call numbers, and the adapter
 /// around them copies an argument block that did not fit in registers.
 private typealias Composition = UserCopyProvider<
-  CallProviderRouter<
-    HandleCalls<CallContext>,
-    CallProviderRouter<
-      EventCalls<CallContext>,
-      CallProviderRouter<
-        ObjectWaitCalls<CallContext>,
-        CallProviderRouter<
-          WaitCalls<CallContext>, ProcessCurrentCalls<KernelTaskContext<CallGuestMachine>>
-        >
-      >
-    >
-  >, GuestUserCopy
+  Pair<ObjectProviders, Pair<ProcessProviders, ThreadProviders>>, GuestUserCopy
 >
 
 private let libraryCode: Range<UInt64> = 0x1000..<0x2000
@@ -286,22 +403,41 @@ private struct Calls {
   var user: UInt64 { world.userBase }
   var userEnd: UInt64 { world.userBase + world.userBytes }
 
-  func composition(_ thread: Int) -> Composition {
-    let machine = CallGuestMachine(world: world, threadSlot: thread)
+  /// The thread of this process that runs on `slot`, or zero.
+  func running(_ slot: Int) -> UInt64 {
+    world.runningProcess[slot] == process.pointee.koid ? world.runningThread[slot] : 0
+  }
+
+  func composition(_ slot: Int) -> Composition {
+    let machine = CallGuestMachine(world: world, threadSlot: slot)
     let context = KernelCallContext(
       space: UnsafePointer(world.space), process: process, machine: machine)
     let tasks = KernelTaskContext(
-      tasks: world.tasks, process: process, thread: 0, machine: machine)
+      tasks: world.tasks, process: process, thread: running(slot), machine: machine)
+    let objects: ObjectProviders = Pair(
+      first: HandleCalls(context: context),
+      second: Pair(
+        first: EventCalls(context: context),
+        second: Pair(
+          first: ObjectWaitCalls(context: context),
+          second: Pair(first: WaitCalls(context: context), second: ThreadCalls(context: context)))))
+    let processes: ProcessProviders = Pair(
+      first: ProcessCurrentCalls(context: tasks),
+      second: Pair(
+        first: ProcessExitCalls(context: tasks),
+        second: Pair(
+          first: ProcessControlCalls(context: tasks), second: JobControlCalls(context: tasks))))
+    let threads: ThreadProviders = Pair(
+      first: ThreadCurrentCalls(context: tasks),
+      second: Pair(
+        first: ThreadExitCalls(context: tasks),
+        second: Pair(
+          first: ThreadCreationCalls(context: tasks),
+          second: Pair(
+            first: ThreadManagementCalls(context: tasks),
+            second: ThreadControlCalls(context: tasks)))))
     return UserCopyProvider(
-      domain: CallProviderRouter(
-        first: HandleCalls(context: context),
-        second: CallProviderRouter(
-          first: EventCalls(context: context),
-          second: CallProviderRouter(
-            first: ObjectWaitCalls(context: context),
-            second: CallProviderRouter(
-              first: WaitCalls(context: context),
-              second: ProcessCurrentCalls(context: tasks))))),
+      domain: Pair(first: objects, second: Pair(first: processes, second: threads)),
       primitive: machine.copy, userRange: machine.userRange)
   }
 
@@ -329,9 +465,9 @@ private struct Calls {
 
   func call(
     _ number: UInt64, _ a0: UInt64 = 0, _ a1: UInt64 = 0, _ a2: UInt64 = 0, _ a3: UInt64 = 0,
-    thread: Int = 0
+    _ a4: UInt64 = 0, thread: Int = 0
   ) -> CallResult {
-    switch dispatch(number, CallRegisters(a0, a1, a2, a3), thread: thread) {
+    switch dispatch(number, CallRegisters(a0, a1, a2, a3, a4), thread: thread) {
     case .returned(let result): return result
     default: return CallResult(status: .max)
     }
@@ -557,7 +693,7 @@ private func validExecuted(_ k: Calls, _ number: UInt64) -> Bool? {
     return named.kind == UInt64(TarwinKind.process) && named.koid == k.process.pointee.koid
       && k.handles == before + 1 && k.close([made.first])
   default:
-    return nil
+    return taskCallExecuted(k, number)
   }
 }
 
@@ -671,6 +807,547 @@ private func invalidRejected(_ k: Calls, _ number: UInt64) -> Bool? {
       && k.refused(k.call(number, address, 1, outside, 1), 1)
       && k.refused(k.call(number, address, wide, target, 1), 1)
       && k.refused(k.call(number, address, 1, target, wide), 1)
+  default:
+    return taskCallRejected(k, number)
+  }
+}
+
+// MARK: The job, process and thread calls
+
+extension Calls {
+  var machine: CallGuestMachine { CallGuestMachine(world: world, threadSlot: 0) }
+
+  /// Give this process a handle to `object`, as a launch path installs the
+  /// first handles of a process.
+  func install(_ object: UnsafePointer<ObjectHeader>) -> UInt64? {
+    process.pointee.withTable(space: UnsafePointer(world.space), machine: machine) { table, _ in
+      if case .installed(let name) = table.install(object, rights: TarwinRights.defaultCreated) {
+        return name
+      }
+      return nil
+    }
+  }
+
+  /// The object a handle of this process names.
+  func object(_ name: UInt64) -> UnsafePointer<ObjectHeader>? {
+    var context = KernelCallContext(
+      space: UnsafePointer(world.space), process: process, machine: machine)
+    if case .value(let header) = context.withObject(named: name, need: 0, { $0 }) {
+      return header
+    }
+    return nil
+  }
+
+  /// Another process, in `job` or in the root job, and the calls it makes.
+  func member(in job: UnsafePointer<ObjectHeader>? = nil, entitlements: UInt64 = 0) -> Calls? {
+    guard let made = world.launch(in: job ?? world.tasks.pointee.rootJob, entitlements: entitlements)
+    else { return nil }
+    return Calls(world: world, process: made)
+  }
+
+  /// Thread.create. Left alone, the stack is the first part of the user
+  /// block, so the guard below it is outside every user mapping, and the
+  /// control block lies further up the block.
+  func create(
+    entry: UInt64 = 0x40_0000, stack: UInt64? = nil, size: UInt64 = 2048, block: UInt64? = nil
+  ) -> CallResult {
+    call(TarwinCall.threadCreate, entry, 7, stack ?? user, size, block ?? user + 6144)
+  }
+
+  /// A thread that was created and not started.
+  func created() -> (name: UInt64, koid: UInt64)? {
+    let made = create()
+    guard ok(made), made.first != 0, let named = info(made.first) else { return nil }
+    return (made.first, named.koid)
+  }
+
+  /// A started thread of this process, which the scheduler runs on `slot`.
+  func thread(on slot: Int) -> (name: UInt64, koid: UInt64)? {
+    guard let made = created(), ok(call(TarwinCall.threadStart, made.name)) else { return nil }
+    world.runningThread[slot] = made.koid
+    world.runningProcess[slot] = process.pointee.koid
+    return made
+  }
+
+  /// What the scheduler does with `thread` before it runs user code.
+  func gate(_ thread: UInt64) -> ThreadGate {
+    world.tasks.pointee.gate(thread: thread, of: process)
+  }
+
+  /// The return to user mode of a thread that was told to stop: the
+  /// scheduler takes it off its slot and reports it stopped.
+  func leave(_ thread: UInt64, code: Int64 = 0) -> Bool {
+    guard gate(thread) == .stop else { return false }
+    for slot in world.runningThread.indices where world.runningThread[slot] == thread {
+      world.runningThread[slot] = 0
+      world.runningProcess[slot] = 0
+    }
+    return world.tasks.pointee.threadStopped(thread, of: process, code: code, machine: machine)
+  }
+
+  /// This process's object signals TERMINATED.
+  var terminated: Bool { process.pointee.header.pointee.signals & TarwinSignal.terminated != 0 }
+  var koid: UInt64 { process.pointee.koid }
+
+  /// A job policy in user memory that states a process limit and inherits
+  /// the rest; its address.
+  func policy(processes: UInt32, reserved: UInt64 = 0) -> UInt64 {
+    setWord(512, UInt64(processes))
+    setWord(520, 0)
+    setWord(528, 0)
+    setWord(536, 5 << 32)
+    setWord(544, 0)
+    setWord(552, 0)
+    setWord(560, 0)
+    setWord(568, reserved)
+    return user + 512
+  }
+
+  /// A job under the root job; its handle and object, and the root's handle.
+  func job(processes: UInt32) -> (name: UInt64, object: UnsafePointer<ObjectHeader>, root: UInt64)? {
+    guard let root = install(world.tasks.pointee.rootJob) else { return nil }
+    let made = call(TarwinCall.jobCreate, root, policy(processes: processes))
+    guard ok(made), made.first != 0, let header = object(made.first) else { return nil }
+    return (made.first, header, root)
+  }
+
+  /// A handle to the same object that may be waited on and inspected, and
+  /// nothing else.
+  func narrowed(_ name: UInt64) -> UInt64? {
+    let made = call(TarwinCall.handleDuplicate, name, TarwinRights.wait | TarwinRights.inspect)
+    return ok(made) ? made.first : nil
+  }
+
+  /// The call entered from outside the system library ends the caller and
+  /// runs nothing.
+  func refusedOrigin(_ number: UInt64, _ a0: UInt64 = 0) -> Bool {
+    if case .terminateBadOrigin = dispatch(
+      number, CallRegisters(a0), savedPC: libraryCode.upperBound &+ 64)
+    {
+      return true
+    }
+    return false
+  }
+}
+
+/// A kernel of its own for one scenario: what the scenario ends (a thread, a
+/// process, a job) is not there for the next one.
+private func scene(_ body: (Calls) -> Bool) -> Bool {
+  guard let world = CallWorld(), let process = world.process else { return false }
+  let held = body(Calls(world: world, process: process))
+  world.whileParked = nil
+  let quiet = !world.stuck
+  world.release()
+  return held && quiet
+}
+
+private func signalled(_ object: UnsafePointer<ObjectHeader>, _ signal: UInt32) -> Bool {
+  object.pointee.signals & signal != 0
+}
+
+private func taskCallExecuted(_ shared: Calls, _ number: UInt64) -> Bool? {
+  let threadKind = UInt64(TarwinKind.thread)
+  switch number {
+  case TarwinCall.threadCreate:
+    // The thread exists, with its stacks made, and does not run.
+    return scene { k in
+      let before = k.handles
+      let made = k.create()
+      guard k.ok(made), made.first != 0, let named = k.info(made.first) else { return false }
+      return named.kind == threadKind && named.koid != 0 && k.handles == before + 1
+        && k.world.threadSpace.pointee.threadCount == 1 && k.world.prepared == 1
+        && k.world.started.isEmpty && k.gate(named.koid) == .hold
+    }
+  case TarwinCall.threadStart:
+    return scene { k in
+      guard let made = k.created(), k.gate(made.koid) == .hold else { return false }
+      return k.ok(k.call(TarwinCall.threadStart, made.name)) && k.world.started == [made.koid]
+        && k.gate(made.koid) == .dispatch
+    }
+  case TarwinCall.threadId:
+    return scene { k in
+      guard let first = k.created(), let second = k.created() else { return false }
+      let a = k.call(TarwinCall.threadId, first.name)
+      let b = k.call(TarwinCall.threadId, second.name)
+      return k.ok(a) && k.ok(b) && a.first == first.koid && b.first == second.koid
+        && a.first != b.first && a.first != 0
+    }
+  case TarwinCall.threadCurrent:
+    // Each thread is given a handle to itself, the same one each time.
+    return scene { k in
+      guard let first = k.thread(on: 0), let second = k.thread(on: 1) else { return false }
+      let me = k.call(TarwinCall.threadCurrent)
+      let other = k.call(TarwinCall.threadCurrent, thread: 1)
+      guard k.ok(me), k.ok(other), let mine = k.info(me.first), let theirs = k.info(other.first)
+      else { return false }
+      return mine.kind == threadKind && mine.koid == first.koid && theirs.koid == second.koid
+        && k.call(TarwinCall.threadCurrent).first == me.first
+    }
+  case TarwinCall.threadSetQos:
+    return scene { k in
+      guard let thread = k.thread(on: 0) else { return false }
+      return k.ok(k.call(TarwinCall.threadSetQos, thread.name, 1)) && k.world.applied == .qos(1)
+        && k.ok(k.call(TarwinCall.threadSetQos, thread.name, 4)) && k.world.applied == .qos(4)
+    }
+  case TarwinCall.threadSetRealtime:
+    // A process whose executable holds the real-time entitlement reserves
+    // processor time for its thread.
+    return scene { k in
+      guard let entitled = k.member(entitlements: TarwinEntitlement.schedulingRealtime),
+        let thread = entitled.thread(on: 0)
+      else { return false }
+      let reserved = entitled.call(TarwinCall.threadSetRealtime, thread.name, 1000, 100, 500)
+      return k.ok(reserved)
+        && k.world.applied == .realtime(period: 1000, computation: 100, constraint: 500)
+    }
+  case TarwinCall.threadKill:
+    // A thread asleep with a far deadline is killed by the other thread: its
+    // sleep ends at once, it stops at its return to user mode, and its
+    // object signals TERMINATED while the process goes on.
+    return scene { k in
+      guard let sleeper = k.thread(on: 0), k.thread(on: 1) != nil,
+        let object = k.object(sleeper.name)
+      else { return false }
+      let deadline = k.world.clock + 1_000_000
+      var killed = false
+      k.world.whileParked = {
+        killed = k.ok(k.call(TarwinCall.threadKill, sleeper.name, thread: 1))
+      }
+      let slept = k.call(TarwinCall.threadSleep, deadline)
+      return killed && k.refused(slept, 26) && k.world.clock < deadline
+        && k.world.stops == [sleeper.koid] && k.gate(sleeper.koid) == .stop
+        && !signalled(object, TarwinSignal.terminated) && k.leave(sleeper.koid)
+        && signalled(object, TarwinSignal.terminated) && !k.terminated
+    }
+  case TarwinCall.threadYield:
+    return scene { k in
+      guard k.thread(on: 0) != nil else { return false }
+      let before = k.world.yields
+      return k.ok(k.call(TarwinCall.threadYield)) && k.world.yields == before + 1
+    }
+  case TarwinCall.threadSleep:
+    // The thread gives up the processor until its deadline; a deadline that
+    // has passed costs no sleep.
+    return scene { k in
+      guard k.thread(on: 0) != nil else { return false }
+      let parks = k.world.parks
+      let deadline = k.world.clock + 1000
+      guard k.ok(k.call(TarwinCall.threadSleep, deadline)), k.world.clock >= deadline,
+        k.world.parks == parks + 1
+      else { return false }
+      let now = k.world.clock
+      return k.ok(k.call(TarwinCall.threadSleep, 1)) && k.world.clock == now
+    }
+  case TarwinCall.threadTlsBase, TarwinCall.threadSetTlsBase:
+    // The thread pointer is the thread's own: what one thread sets, it reads
+    // back, and the other thread's is untouched.
+    return scene { k in
+      guard k.thread(on: 0) != nil, k.thread(on: 1) != nil else { return false }
+      let block = k.user + 1024
+      let fresh = k.call(TarwinCall.threadTlsBase)
+      guard k.ok(fresh), fresh.first == 0, k.ok(k.call(TarwinCall.threadSetTlsBase, block)) else {
+        return false
+      }
+      let mine = k.call(TarwinCall.threadTlsBase)
+      let theirs = k.call(TarwinCall.threadTlsBase, thread: 1)
+      return k.ok(mine) && mine.first == block && k.ok(theirs) && theirs.first == 0
+        && k.ok(k.call(TarwinCall.threadSetTlsBase, 0))
+        && k.call(TarwinCall.threadTlsBase).first == 0
+    }
+  case TarwinCall.threadExit:
+    // The only thread of a process leaves: it has stopped with its code,
+    // and its process terminates; the process watching is untouched.
+    return scene { k in
+      guard let leaving = k.member(), let thread = leaving.thread(on: 0) else { return false }
+      _ = leaving.call(TarwinCall.threadExit, 9)
+      return k.world.exits == [9] && leaving.running(0) == 0
+        && leaving.gate(thread.koid) == .stop && leaving.terminated && k.world.ended == 1
+        && !k.terminated
+    }
+  case TarwinCall.processExit:
+    // Every thread of the caller is told to stop; the process terminates
+    // when the last one has, and no other process is touched.
+    return scene { k in
+      guard let leaving = k.member(), let first = leaving.thread(on: 0),
+        let second = leaving.thread(on: 1), leaving.event() != nil
+      else { return false }
+      guard case .stopCaller = leaving.dispatch(TarwinCall.processExit, CallRegisters(3)) else {
+        return false
+      }
+      guard k.world.stops.contains(first.koid), k.world.stops.contains(second.koid),
+        leaving.gate(first.koid) == .stop, leaving.gate(second.koid) == .stop,
+        leaving.leave(first.koid, code: 3), !leaving.terminated, k.world.ended == 0,
+        leaving.leave(second.koid, code: 3), leaving.terminated, k.world.ended == 1
+      else { return false }
+      // What it held is closed.
+      k.settle()
+      guard leaving.handles == 0, k.world.space.pointee.eventCount == 0, !k.terminated,
+        let name = k.event()
+      else { return false }
+      return k.close([name])
+    }
+  case TarwinCall.processKill:
+    return scene { k in
+      guard let target = k.member(), let idle = k.member(),
+        let name = k.install(target.process.pointee.header),
+        let idleName = k.install(idle.process.pointee.header), let thread = target.thread(on: 0)
+      else { return false }
+      // A process with a thread terminates once the thread has stopped; one
+      // with none terminates at once; killing a terminated process changes
+      // nothing.
+      return k.ok(k.call(TarwinCall.processKill, name)) && k.world.stops == [thread.koid]
+        && target.gate(thread.koid) == .stop && !target.terminated
+        && target.leave(thread.koid) && target.terminated
+        && k.ok(k.call(TarwinCall.processKill, idleName)) && idle.terminated
+        && k.ok(k.call(TarwinCall.processKill, name)) && k.world.ended == 2 && !k.terminated
+    }
+  case TarwinCall.processSuspend, TarwinCall.processResume:
+    // A suspended process's threads are held at the gate until it is
+    // resumed, and the scheduler is told both times.
+    return scene { k in
+      guard let target = k.member(), let name = k.install(target.process.pointee.header),
+        let thread = target.thread(on: 0), let own = k.thread(on: 1),
+        target.gate(thread.koid) == .dispatch
+      else { return false }
+      guard k.ok(k.call(TarwinCall.processSuspend, name)), target.gate(thread.koid) == .hold,
+        k.world.kicked == [target.koid], k.gate(own.koid) == .dispatch
+      else { return false }
+      return k.ok(k.call(TarwinCall.processResume, name)) && target.gate(thread.koid) == .dispatch
+        && k.world.kicked == [target.koid, target.koid] && k.world.stops.isEmpty
+    }
+  case TarwinCall.jobCreate:
+    // The job is a new object under its parent, and its policy binds: it
+    // admits the one process it allows.
+    return scene { k in
+      let before = k.handles
+      guard let job = k.job(processes: 1), let named = k.info(job.name) else { return false }
+      return named.kind == UInt64(TarwinKind.job) && named.koid != 0
+        && k.handles == before + 2 && k.world.tasks.pointee.jobCount == 2
+        && k.member(in: job.object) != nil && k.member(in: job.object) == nil
+    }
+  case TarwinCall.jobSetPolicy:
+    // Narrowing a job's policy tells the processes beneath it and binds from
+    // then on; stating the policy it has tells nobody.
+    return scene { k in
+      guard let job = k.job(processes: 2), let inside = k.member(in: job.object),
+        k.ok(k.call(TarwinCall.jobSetPolicy, job.name, k.policy(processes: 1))),
+        k.world.kicked == [inside.koid]
+      else { return false }
+      return k.member(in: job.object) == nil
+        && k.ok(k.call(TarwinCall.jobSetPolicy, job.name, k.policy(processes: 1)))
+        && k.world.kicked == [inside.koid]
+    }
+  case TarwinCall.jobKill:
+    // Every thread beneath the job is to stop and no other; the job admits
+    // nothing more, and signals TERMINATED once its processes have ended.
+    return scene { k in
+      guard let job = k.job(processes: 2), let inside = k.member(in: job.object),
+        let outside = k.member(), let thread = inside.thread(on: 0),
+        let other = outside.thread(on: 1)
+      else { return false }
+      return k.ok(k.call(TarwinCall.jobKill, job.name)) && k.world.kicked == [inside.koid]
+        && inside.gate(thread.koid) == .stop && outside.gate(other.koid) == .dispatch
+        && k.member(in: job.object) == nil && !signalled(job.object, TarwinSignal.terminated)
+        && inside.leave(thread.koid) && inside.terminated
+        && signalled(job.object, TarwinSignal.terminated) && !outside.terminated && !k.terminated
+    }
+  case TarwinCall.jobFreeze, TarwinCall.jobThaw:
+    // A frozen job's threads are held at the gate until the thaw, and the
+    // scheduler is told both times; a process outside the job runs on.
+    return scene { k in
+      guard let job = k.job(processes: 2), let inside = k.member(in: job.object),
+        let outside = k.member(), let thread = inside.thread(on: 0),
+        let other = outside.thread(on: 1)
+      else { return false }
+      guard k.ok(k.call(TarwinCall.jobFreeze, job.name)), inside.gate(thread.koid) == .hold,
+        outside.gate(other.koid) == .dispatch, k.world.kicked == [inside.koid]
+      else { return false }
+      return k.ok(k.call(TarwinCall.jobThaw, job.name)) && inside.gate(thread.koid) == .dispatch
+        && k.world.kicked == [inside.koid, inside.koid] && k.world.stops.isEmpty
+    }
+  default:
+    return nil
+  }
+}
+
+private func taskCallRejected(_ shared: Calls, _ number: UInt64) -> Bool? {
+  let noName: UInt64 = 0x7fff_fff0
+  let wide: UInt64 = 1 << 32
+  switch number {
+  case TarwinCall.threadCreate:
+    return scene { k in
+      let before = k.handles
+      // No entry, no stack, no control block; a stack with mapped memory
+      // where its guard must be, one that runs past its mapping and one
+      // that is not mapped; a control block that is not mapped.
+      let refused = k.refused(k.create(entry: 0), 1) && k.refused(k.create(size: 0), 1)
+        && k.refused(k.create(block: 0), 1) && k.refused(k.create(stack: k.user + 4096), 1)
+        && k.refused(k.create(size: k.world.userBytes + 4096), 1)
+        && k.refused(k.create(stack: k.userEnd), 1) && k.refused(k.create(block: k.userEnd), 1)
+      k.settle()
+      guard refused, k.handles == before, k.world.prepared == 0,
+        k.world.threadSpace.pointee.threadCount == 0
+      else { return false }
+      // One thread more than the job allows a process: its stacks are given
+      // back.
+      guard k.created() != nil, k.created() != nil, k.refused(k.create(), 32) else { return false }
+      k.settle()
+      return k.world.discarded == 1 && k.handles == before + 2
+        && k.world.threadSpace.pointee.threadCount == 2
+    }
+  case TarwinCall.threadStart:
+    return scene { k in
+      guard let made = k.created(), let event = k.event(), let narrow = k.narrowed(made.name)
+      else { return false }
+      guard k.refused(k.call(number, noName), 2), k.refused(k.call(number, 0), 2),
+        k.refused(k.call(number, event), 3), k.refused(k.call(number, narrow), 4),
+        k.world.started.isEmpty, k.gate(made.koid) == .hold
+      else { return false }
+      // A thread starts once.
+      return k.ok(k.call(number, made.name)) && k.refused(k.call(number, made.name), 23)
+        && k.world.started == [made.koid]
+    }
+  case TarwinCall.threadId:
+    return scene { k in
+      guard let made = k.created(), let event = k.event() else { return false }
+      return k.refused(k.call(number, noName), 2) && k.refused(k.call(number, 0), 2)
+        && k.refused(k.call(number, event), 3) && k.close([made.name])
+        && k.refused(k.call(number, made.name), 2)
+    }
+  case TarwinCall.threadCurrent:
+    // A caller the kernel knows no thread for, and a thread whose process
+    // has no room for the handle.
+    return scene { k in
+      guard k.refused(k.call(number), 23), k.thread(on: 0) != nil else { return false }
+      let names = k.exhaustHandles()
+      let before = k.handles
+      return !names.isEmpty && k.refused(k.call(number), 33) && k.handles == before
+    }
+  case TarwinCall.threadSetQos:
+    return scene { k in
+      guard let thread = k.thread(on: 0), let event = k.event(), let narrow = k.narrowed(thread.name)
+      else { return false }
+      // The deadline class is for a process entitled to real-time
+      // scheduling.
+      return k.refused(k.call(number, noName, 1), 2) && k.refused(k.call(number, event, 1), 3)
+        && k.refused(k.call(number, narrow, 1), 4) && k.refused(k.call(number, thread.name, 6), 1)
+        && k.refused(k.call(number, thread.name, wide | 1), 1)
+        && k.refused(k.call(number, thread.name, 5), 5) && k.world.applied == nil
+    }
+  case TarwinCall.threadSetRealtime:
+    return scene { k in
+      guard let thread = k.thread(on: 0), let event = k.event(),
+        let entitled = k.member(entitlements: TarwinEntitlement.schedulingRealtime),
+        let theirs = entitled.thread(on: 1), let narrow = entitled.narrowed(theirs.name)
+      else { return false }
+      // No period, more computation than its constraint, a constraint past
+      // the period; a process without the entitlement; a reservation the
+      // processor cannot carry.
+      return k.refused(k.call(number, noName, 1000, 100, 500), 2)
+        && k.refused(k.call(number, event, 1000, 100, 500), 3)
+        && k.refused(k.call(number, thread.name, 0, 0, 0), 1)
+        && k.refused(k.call(number, thread.name, 1000, 600, 500), 1)
+        && k.refused(k.call(number, thread.name, 1000, 100, 2000), 1)
+        && k.refused(k.call(number, thread.name, 1000, 100, 500), 5)
+        && k.refused(entitled.call(number, narrow, 1000, 100, 500, thread: 1), 4)
+        && k.refused(entitled.call(number, theirs.name, 1000, 1000, 1000, thread: 1), 4)
+        && k.world.applied == nil
+    }
+  case TarwinCall.threadKill:
+    return scene { k in
+      guard let thread = k.thread(on: 0), let waiting = k.created(), let event = k.event(),
+        let narrow = k.narrowed(thread.name)
+      else { return false }
+      // A thread that was never started has nothing to stop.
+      return k.refused(k.call(number, noName), 2) && k.refused(k.call(number, event), 3)
+        && k.refused(k.call(number, narrow), 4) && k.refused(k.call(number, waiting.name), 23)
+        && k.world.stops.isEmpty && k.gate(thread.koid) == .dispatch
+        && k.gate(waiting.koid) == .hold
+    }
+  case TarwinCall.threadSetTlsBase:
+    return scene { k in
+      guard k.thread(on: 0) != nil, k.ok(k.call(number, k.user + 1024)) else { return false }
+      return k.refused(k.call(number, k.userEnd), 1) && k.refused(k.call(number, k.user - 8), 1)
+        && k.refused(k.call(number, .max), 1)
+        && k.call(TarwinCall.threadTlsBase).first == k.user + 1024
+    }
+  case TarwinCall.threadYield, TarwinCall.threadTlsBase, TarwinCall.threadSleep:
+    // These take no argument that can be wrong and make no handle; what they
+    // refuse is an entry from outside the system library.
+    return scene { k in
+      guard k.thread(on: 0) != nil, k.ok(k.call(TarwinCall.threadSetTlsBase, k.user + 1024)) else {
+        return false
+      }
+      let parks = k.world.parks
+      let now = k.world.clock
+      return k.refusedOrigin(number, now + 1000) && k.world.yields == 0 && k.world.parks == parks
+        && k.world.clock == now && k.world.pointers[0] == k.user + 1024
+    }
+  case TarwinCall.threadExit, TarwinCall.processExit:
+    // Every exit code is valid; an exit entered from outside the system
+    // library is not the call, and exits nothing by itself.
+    return scene { k in
+      guard let leaving = k.member(), let thread = leaving.thread(on: 0) else { return false }
+      return leaving.refusedOrigin(number, 9) && k.world.exits.isEmpty && k.world.stops.isEmpty
+        && leaving.gate(thread.koid) == .dispatch && !leaving.terminated && k.world.ended == 0
+    }
+  case TarwinCall.processKill, TarwinCall.processSuspend, TarwinCall.processResume:
+    return scene { k in
+      guard let target = k.member(), let ended = k.member(),
+        let name = k.install(target.process.pointee.header),
+        let endedName = k.install(ended.process.pointee.header),
+        let thread = target.thread(on: 0), let event = k.event(), let narrow = k.narrowed(name),
+        let root = k.install(k.world.tasks.pointee.rootJob),
+        k.ok(k.call(TarwinCall.processKill, endedName)), ended.terminated
+      else { return false }
+      let kicks = k.world.kicked.count
+      guard k.refused(k.call(number, noName), 2), k.refused(k.call(number, 0), 2),
+        k.refused(k.call(number, event), 3), k.refused(k.call(number, root), 3),
+        k.refused(k.call(number, narrow), 4)
+      else { return false }
+      // A terminated process is neither suspended nor resumed.
+      if number != TarwinCall.processKill, !k.refused(k.call(number, endedName), 23) {
+        return false
+      }
+      return k.world.stops.isEmpty && k.world.kicked.count == kicks
+        && target.gate(thread.koid) == .dispatch && !target.terminated
+    }
+  case TarwinCall.jobCreate, TarwinCall.jobSetPolicy:
+    return scene { k in
+      guard let job = k.job(processes: 2), let event = k.event(), let narrow = k.narrowed(job.name),
+        let inside = k.member(in: job.object),
+        let process = k.install(inside.process.pointee.header)
+      else { return false }
+      let before = k.handles
+      let good = k.policy(processes: 1)
+      guard k.refused(k.call(number, noName, good), 2), k.refused(k.call(number, event, good), 3),
+        k.refused(k.call(number, process, good), 3), k.refused(k.call(number, narrow, good), 4),
+        k.refused(k.call(number, job.name, 0), 1), k.refused(k.call(number, job.name, good + 4), 1),
+        k.refused(k.call(number, job.name, k.userEnd), 1),
+        k.refused(k.call(number, job.name, k.userEnd - 32), 1)
+      else { return false }
+      // A reserved field that is not zero, and a policy wider than the
+      // job's own.
+      guard k.refused(k.call(number, job.name, k.policy(processes: 1, reserved: 1)), 1),
+        k.refused(k.call(number, job.name, k.policy(processes: 3)), 4)
+      else { return false }
+      k.settle()
+      return k.handles == before && k.world.tasks.pointee.jobCount == 2
+        && k.world.kicked.isEmpty && k.member(in: job.object) != nil
+    }
+  case TarwinCall.jobKill, TarwinCall.jobFreeze, TarwinCall.jobThaw:
+    return scene { k in
+      guard let job = k.job(processes: 2), let event = k.event(), let narrow = k.narrowed(job.name),
+        let inside = k.member(in: job.object),
+        let process = k.install(inside.process.pointee.header),
+        let thread = inside.thread(on: 0)
+      else { return false }
+      return k.refused(k.call(number, noName), 2) && k.refused(k.call(number, 0), 2)
+        && k.refused(k.call(number, event), 3) && k.refused(k.call(number, process), 3)
+        && k.refused(k.call(number, narrow), 4) && k.world.kicked.isEmpty
+        && k.world.stops.isEmpty && inside.gate(thread.koid) == .dispatch
+        && !signalled(job.object, TarwinSignal.terminated)
+    }
   default:
     return nil
   }

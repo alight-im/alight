@@ -496,6 +496,19 @@ section 22 was found in place. The changes of 5790 (AA-059) and 5905
 what 5905 does not carry (section 21.2); the rows of `decisions.md`
 were not compared this round. No other change to
 `tessera-packages/tarwin` landed between 5720 and 5751.
+At 5955 the change of 5905 (IP-076) was folded into sections 10 and
+16 (read; `RingChannelTests` and `RingChannelBenchmarkTests` run, 10
+tests passed): `Channel.write` and `Channel.read` records of a port's
+ring are carried out by the native port context, with the calls'
+errors, in submission order. Standing: nothing composes that context
+outside its tests, `Channel.call` records and the pass of a dedicated
+polling CPU have no native carrier. The entries the changes of 5790
+(AA-059), 5809 (LT-031, LT-032) and 5949 (LD-137) wrote in sections 13,
+31, 7 and 25 were found in place. The rows of `decisions.md` were
+compared by script between 5751 and 5955: none was lost, and AA-059,
+IP-076, LD-137, LT-031 and LT-032 were added. No other change to
+`tessera-packages/tarwin` or `tessera/build/tarwin-kernel` landed
+between 5752 and 5955.
 Line numbers
 are those of the sequence at which an entry was written. Method: every section of the specification
 was read, then each clause was searched for, ignoring letter case, in the
@@ -2702,6 +2715,8 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   `PortRingAsyncCallBackend` or `PortRingBackend` outside
   `tarwin-ipc/tests/TarwinIPCTests/RingExecutionTests.swift`, so no I/O
   call of another package is submitted through a ring yet.
+  Narrower at 5905 (IP-076) for channel operations: see section 16's
+  entry at 5955.
   The writing half exists: `libtessera/Sources/LibTesseraNative/Submissions.swift`
   (`SubmissionRing`, LT-019, LT-020) writes waits, timers, channel
   operations and asynchronous calls, and
@@ -4848,6 +4863,72 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   (`TarwinIPCKernel` is not in the linked kernel's module list).
   Cancellation when the name an observer was armed through closes is
   still listed as not covered (IP-072).
+
+- §10.5 rule 2 with §16.1 at 5955 (IP-076, landed at 5905; read,
+  `TarwinIPCKernelTests.RingChannelTests` and
+  `RingChannelBenchmarkTests` run in `tarwin-ipc/kernel`, 10 tests
+  passed). "LibTessera writes operations (I/O, timers, waits, channel
+  operations) to the submission ring. The kernel consumes them when a
+  thread calls `Port.enter`": `Channel.write` and `Channel.read`
+  records now have a native carrier, `KernelRingPortContext`
+  (`tarwin-ipc/kernel/Sources/TarwinIPCKernel/KernelRingChannels.swift:180`,
+  a `PortEnterCaller` at `:488`). Its turn's work,
+  `KernelRingChannelWork` (`:65`, `capture` `:86`), checks the handle,
+  its type and its right (§9.3.2) under the table's lock, reserves the
+  completion and parks the operands with it
+  (`tarwin-ipc/Sources/TarwinIPC/CompletionPort.swift:447`,
+  `deferWork`); a record refused there completes in the turn. After
+  the turn's locks are dropped the entering thread drains the port
+  (`drain`, `KernelRingChannels.swift:206`; one drainer, oldest first,
+  `CompletionPort.swift:472`), pinning user memory through the
+  `ChannelUserInput` and `ChannelUserOutput` the calls use, and each
+  operation is carried out under the handle table, the pair and the
+  port only if still live (`finish` `:241`, `isLive`
+  `CompletionPort.swift:498`); a cancelled one completes as Cancelled
+  and is not carried out. What §16.1 and 16-libtessera.md section 10
+  give the calls is what the completions carry: the limits of 64 KiB
+  and 64 handles (`write` `:279`, OutOfRange), ShouldWait for a full
+  or an empty queue, PeerClosed, and for BufferTooSmall the bytes
+  needed in the detail word (`read` `:402`). §10.5 rule 3, "in
+  completion order per object", follows from the single drainer
+  (`testABatchKeepsTheOrderOfItsSubmissions`,
+  `testConcurrentEntersCarryOutEachOperationOnce`). Unstated by §10.5
+  and decided by IP-076: that a turn parks rather than carries out,
+  that a batch of channel operations is bounded by the port's
+  capacity with the rest left in the ring, and that a caller that may
+  not sleep takes its turn again after draining. Benchmarks
+  `RingChannelBenchmarkTests` and
+  `tests/TarwinIPCTests/PortDeferredWorkTests.swift` (16 against
+  16,384 other channels, ports and pending operations). **Gaps that
+  stand:**
+  - No source outside `tarwin-ipc/kernel` and its tests names
+    `KernelRingPortContext` or `KernelRingChannelWork`; `PortEnterCalls`
+    is built over it only in the README (`tarwin-ipc/README.md:315`)
+    and in `RingChannelTests.swift:61`. `TarwinIPCKernel` is not in
+    the linked kernel's module list
+    (`tessera/build/tarwin-kernel/build-kernel.sh:135`–`138` lists
+    `TarwinIPC`, `TarwinIPCChannels` and `TarwinIPCObservers` only),
+    and `PortCallMachine` is conformed to by tests and the libtessera
+    target probe alone (`libtessera/Tests/TargetProbe/Kernel.swift:282`).
+  - `Channel.call` records (`PortSubmissions.swift:84`, completion
+    kind 10) are not parked: the work hands them to the machine's
+    backend (`RingExecution.swift:288`, `callChannel`), and nothing in
+    `tarwin-ipc/kernel/Sources` implements `callChannel`. §10.5 rule
+    2's "channel operations" are, natively, the write and the read.
+  - "or continuously when the port belongs to a process with a
+    dedicated polling CPU": the parked operations are drained only
+    from `withPort`, that is from `Port.enter`
+    (`KernelRingChannels.swift:535`). `ringPollPass`
+    (`Sources/TarwinIPCObservers/RingPolling.swift:71`) takes turns
+    through a `RingPollMachine`, which only tests conform to
+    (`tests/TarwinIPCTests/RingPollingTests.swift:38`,
+    `tarwin-power/tests/TarwinPowerPolicyTests/PowerResourcePolicy.swift:27`);
+    a native one would have to call `drain` after each turn, or a
+    polled port's channel operations wait for a thread to enter.
+  - No test of `RingChannelTests` cancels a parked operation through
+    `Port.cancel` or closes its handle name; the cancelled path is
+    tested on the queue alone
+    (`PortDeferredWorkTests.testCancelledWorkIsNotCarriedOut`).
 
 ### §17 Time and timers — Partial
 
@@ -11124,6 +11205,20 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   stays with `tarwin-syscall/tests/UserTrapProbe`), and the image is
   the conformance guest, not the composed kernel of
   `tessera/build/tarwin-kernel`.
+  **Update (AC-041):** the image now also composes the thread, process
+  and job providers that need no image or address space, so 35 calls
+  pass under each key: the 14 above and `Thread.create`, `start`, `id`,
+  `current`, `setQos`, `setRealtime`, `kill`, `exit`, `yield`, `sleep`,
+  `tlsBase` and `setTlsBase`, `Process.exit`, `kill`, `suspend` and
+  `resume`, `Job.create`, `setPolicy`, `kill`, `freeze` and `thaw`
+  (`Syscalls.swift`, `taskCallExecuted` and `taskCallRejected`; each
+  scenario in a kernel of its own, the scheduler's side a recording
+  model). **Gap:** the other 146 calls of the 181-call table remain
+  `not-composed`, among them `Object.info`, `Object.setName`,
+  `Process.create` and `Process.start` of sections 9 and 11; the
+  acceptance inventory had fallen five stream calls behind the
+  generated table, so the scoring test could not read a capture until
+  it was brought level.
 
 - §34 fuzzing at 5363 (FZ-023, the change of 5302; read, not run): the
   fuzzer gained the harness `nvme-controller`
