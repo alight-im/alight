@@ -502,3 +502,13 @@ final class RiscvIommuTests: XCTestCase {
     XCTAssertLessThan(large, small * 4 + 5_000_000)
   }
 }
+
+extension RiscvIommuTests {
+  func testServesTheKernelDmaPathAsATranslation() {
+    let (machine, unit, m, r) = started()
+    var translation = RiscvIommuTranslation(unit: unit, registers: r, memory: m)
+    checkDmaTranslation(&translation, requesters: (0x310, 0x318), exactDirections: false) {
+      machine.reach($0, $1, write: $2)
+    }
+  }
+}
