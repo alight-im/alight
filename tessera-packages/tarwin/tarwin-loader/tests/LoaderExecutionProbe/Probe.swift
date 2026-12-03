@@ -8,6 +8,32 @@
 import TarwinLoader
 import TarwinSecurity
 
+/// The guest's own machine, the names of its baseline feature closure (TVISA
+/// section 30), one of those names for the CPU to lack, the fixed vector
+/// scale of a process of that baseline, and the two machines it is not.
+#if arch(arm64)
+let ownMachine = ElfMachine.aarch64
+let ownFeatures: StaticString =
+  "bti crc dotprod fcma flagm flagm2 fp16 frintts jscvt lse lse2 pauth rcpc rcpc2 rdm sb ssbs"
+let lackedFeature: StaticString = "pauth"
+let ownVScale: UInt8? = 1
+let otherMachines = (ElfMachine.x64, ElfMachine.rv64)
+#elseif arch(x86_64)
+let ownMachine = ElfMachine.x64
+let ownFeatures: StaticString =
+  "aes avx avx2 bmi1 bmi2 cx16 erms f16c fma ibt lahf_sahf lzcnt movbe pclmul popcnt rdrand rdseed shstk sse3 sse4_1 sse4_2 ssse3 vaes vpclmulqdq xsave"
+let lackedFeature: StaticString = "shstk"
+let ownVScale: UInt8? = 2
+let otherMachines = (ElfMachine.aarch64, ElfMachine.rv64)
+#else
+let ownMachine = ElfMachine.rv64
+let ownFeatures: StaticString =
+  "supm v zawrs zba zbb zbs zcb zcmop zfa zfhmin zicbom zicbop zicboz zicfilp zicfiss zicond zihintntl zihintpause zimop zvbb zvfhmin zvkt"
+let lackedFeature: StaticString = "zicfilp"
+let ownVScale: UInt8? = nil
+let otherMachines = (ElfMachine.aarch64, ElfMachine.x64)
+#endif
+
 @_extern(c, "probe_write")
 func write(_ text: UnsafePointer<UInt8>)
 
@@ -180,7 +206,7 @@ struct AdmissionBench {
   /// The trust store is the pinned root: a chain is anchored only when its
   /// root certificate is byte-for-byte the pinned one.
   func admit(
-    _ image: UnsafeRawBufferPointer, machine: UInt16 = ElfMachine.aarch64,
+    _ image: UnsafeRawBufferPointer, machine: UInt16 = ownMachine,
     features: UnsafeRawBufferPointer? = nil, revocations: UnsafeRawBufferPointer? = nil,
     root: UnsafeRawBufferPointer? = nil,
     year: UInt8 = 26, month: UInt8 = 11, week: UInt8 = 1, at: Int64 = 1_795_243_200,
@@ -193,7 +219,7 @@ struct AdmissionBench {
     let admission = nativeImageExecutionAdmission(
       image, machine: machine, addressLimit: UInt64.max, finalized: false, requiresEntry: true,
       architectureBaselineSupported: true, trustedFeatures: features ?? self.features,
-      processVScale: 1, authorizedEntitlements: entitlements, currentTrain: train,
+      processVScale: ownVScale, authorizedEntitlements: entitlements, currentTrain: train,
       revocations: list, at: at,
       signerContext: LoaderSignerContext(
         installationKind: .certified, deviceKeyIsThisDevice: true, developerMode: false),
@@ -303,11 +329,11 @@ public func probeMain(
   // the evidence predates any tampering.
   guard
     let inspected = inspectELF(
-      pristine, target: ElfMachine.aarch64, addressLimit: UInt64.max, finalized: false,
+      pristine, target: ownMachine, addressLimit: UInt64.max, finalized: false,
       requiresEntry: true),
     let sizes = nativeImageAuthenticationBufferSizes(pristine, image: inspected),
     let scratchCount = signingInspectionScratchCount(
-      pristine, machine: ElfMachine.aarch64, addressLimit: UInt64.max, finalized: false,
+      pristine, machine: ownMachine, addressLimit: UInt64.max, finalized: false,
       requiresEntry: true),
     let entitlementRange = inspected.notes.entitlements,
     let identifierRange = inspected.notes.buildID,
@@ -333,10 +359,8 @@ public func probeMain(
     probe.record("loader-setup", "fixture", "usable", false)
     return 1
   }
-  let names: StaticString =
-    "bti crc dotprod fcma flagm flagm2 fp16 frintts jscvt lse lse2 pauth rcpc rcpc2 rdm sb ssbs"
-  let featureBytes = featureSet(names, without: nil, into: features)
-  let reducedBytes = featureSet(names, without: "pauth", into: reducedFeatures)
+  let featureBytes = featureSet(ownFeatures, without: nil, into: features)
+  let reducedBytes = featureSet(ownFeatures, without: lackedFeature, into: reducedFeatures)
   let emptyListBytes = revocationList(revoking: nil, into: noRevocations)
   let revokingBytes = revocationList(
     revoking: UnsafeRawBufferPointer(rebasing: pristine[identifierRange]), into: revoking)
@@ -437,12 +461,14 @@ public func probeMain(
     bench.admit(
       pristine, features: UnsafeRawBufferPointer(rebasing: reducedFeatures[0..<reducedBytes]))
       == .unsupportedCPUFeature)
+  // The image is of this machine; a kernel of either other machine refuses
+  // the same bytes.
   probe.record(
-    "loader-target", "other-architecture-x64", "refused-invalid",
-    bench.admit(pristine, machine: ElfMachine.x64) == .invalid)
+    "loader-target", "other-architecture-first", "refused-invalid",
+    bench.admit(pristine, machine: otherMachines.0) == .invalid)
   probe.record(
-    "loader-target", "other-architecture-rv64", "refused-invalid",
-    bench.admit(pristine, machine: ElfMachine.rv64) == .invalid)
+    "loader-target", "other-architecture-second", "refused-invalid",
+    bench.admit(pristine, machine: otherMachines.1) == .invalid)
   // A signature failure outranks every later cause.
   probe.record(
     "loader-target", "tampered-and-expired", "refused-signature-invalid",

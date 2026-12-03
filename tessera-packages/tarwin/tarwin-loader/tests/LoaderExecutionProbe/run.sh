@@ -14,11 +14,27 @@ out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT HUP INT TERM
 [ "$#" -gt 0 ] || set -- aarch64 x64 rv64
 
-# The fixture is the signed initial-process image of the interoperability
-# boot set, the same bytes the hosted loader tests authenticate.
-nice -n 10 swiftc -O "$here/Extract.swift" -o "$out/extract"
-"$out/extract" "$loader/w0/Tests/TarwinW0Tests/InteropW1/TEST-ONLY.TIR" \
-  "$out/init.elf" "$out/root.der"
+# Each guest judges a signed image of its own machine.  On aarch64 it is the
+# initial-process image of the interoperability boot set, the same bytes the
+# hosted loader tests authenticate, signed outside this repository's code.
+# On x64 and rv64 `probe-fixture` lays one out and signs it; it writes
+# nothing the loader does not admit on the host.
+fixture() {
+  if [ "$1" = aarch64 ]; then
+    [ -x "$out/extract" ] || nice -n 10 swiftc -O "$here/Extract.swift" -o "$out/extract"
+    "$out/extract" "$loader/w0/Tests/TarwinW0Tests/InteropW1/TEST-ONLY.TIR" \
+      "$2/init.elf" "$2/root.der"
+  else
+    if [ ! -x "$out/build/release/probe-fixture" ]; then
+      nice -n 10 swift build --package-path "$loader" --scratch-path "$out/build" \
+        -c release -j 2 --product probe-fixture </dev/null >"$out/build.log" 2>&1 || {
+        cat "$out/build.log" >&2
+        exit 1
+      }
+    fi
+    "$out/build/release/probe-fixture" "$1" "$2/init.elf" "$2/root.der"
+  fi
+}
 
 for isa in "$@"; do
   case "$isa" in
@@ -49,7 +65,8 @@ for isa in "$@"; do
     -Xfrontend -function-sections -I $work"
 
   $assemble -c "$here/Boot-$isa.S" -o "$work/Boot.o"
-  $assemble -I "$out" -c "$here/Fixture.S" -o "$work/Fixture.o"
+  fixture "$isa" "$work"
+  $assemble -I "$work" -c "$here/Fixture.S" -o "$work/Fixture.o"
   $assemble -c "$tarwin/$arch/Memory.S" -o "$work/Memory.o"
   $compile -module-name TarwinSecurity \
     -emit-module -emit-module-path "$work/TarwinSecurity.swiftmodule" \

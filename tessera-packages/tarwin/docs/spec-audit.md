@@ -5069,6 +5069,27 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
       package, so `CpuCounters`' multiplexing, wrap handling and precise
       sampling have not run over it and the hosted kernel has no
       performance session; the open items above are unchanged.
+    - At 3629 (OB-062): the wrapper exists, the nested package
+      `tarwin-trace/counters/hosted` (`TarwinCountersHosted`).
+      `HostedCounterUnit` (`Sources/TarwinCountersHosted/Unit.swift`) is
+      `HostedPerformanceUnit` as `CounterHardware`, and `HostedCounters`
+      (`Counters.swift`) gives `CounterSessions` its memory and each CPU
+      of a hosted machine its `CpuCounters`, with the context switch, the
+      tick, the profiling interrupt and the session calls as entries run
+      on the calling CPU. `CpuCounters`' multiplexing, wrap folding,
+      period sampling and precise sampling now run over registers that
+      wrap, interrupt and record by themselves, and a system session
+      stopped on one CPU is collected from the others by remote call
+      (`tests/TarwinCountersHostedTests/HostedCounters.swift`, with the
+      switch-cost benchmark at 16 and 40,000 sessions). Running them
+      there found that `CpuCounters.scheduleIn` took the first counter a
+      unit offered and gave up when it was too narrow for a unit without
+      an overflow interrupt, although a 64-bit counter stood free; it now
+      asks the unit again with that counter excluded. **Gap that
+      stands:** the hosted kernel (`tessera/build/tarwin-hosted`) does not
+      depend on the package, so its scheduler calls neither `switched`
+      nor `tick`, its interrupt handler does not route `.performance` to
+      `interrupt`, and it still has no performance session.
   - §28.4 rule 2 ("and to the firmware's persistent error store where one
     exists"): the store is ACPI's Error Record Serialization
     Table: a bounded instruction interpreter, the panic record framed as a
@@ -5972,7 +5993,12 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   own statement: the one signed image they judge is an aarch64 image, so
   x64 and rv64 run the admission code over it and no signed image of their
   own target; a page-in is the loader's verification of a frame the case
-  owns, with no process or pager. No on-target case
+  owns, with no process or pager. The loader execution probe
+  (`tarwin-loader/tests/LoaderExecutionProbe`, outside the guest) does
+  judge a signed image of each machine's own target since LD-128: all
+  three ISAs ran to their final line on QEMU with the x64 and rv64 images
+  made by `probe-fixture`; those two are signed by the kernel's own
+  signing code, so only the aarch64 image has an independent signer. No on-target case
   exists for the System calls, Security (probes
   outside the guest, see §25), Devices (read at 2594: there is one,
   `device.dma-isolation`, aarch64 only, see §19; `check-devices-guest.sh`

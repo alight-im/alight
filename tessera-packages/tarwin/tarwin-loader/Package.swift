@@ -8,6 +8,7 @@ let package = Package(
     .library(name: "TarwinLoader", targets: ["TarwinLoader"]),
     .executable(name: "inspect-unsigned", targets: ["InspectUnsigned"]),
     .executable(name: "sign-fixture", targets: ["SignFixture"]),
+    .executable(name: "probe-fixture", targets: ["ProbeFixture"]),
   ],
   dependencies: [
     .package(path: "../tarwin-security")
@@ -17,6 +18,9 @@ let package = Package(
       name: "TarwinLoader",
       dependencies: [.product(name: "TarwinSecurity", package: "tarwin-security")]),
     .executableTarget(name: "SignFixture", dependencies: ["TarwinLoader"]),
+    .executableTarget(
+      name: "ProbeFixture",
+      dependencies: ["TarwinLoader", .product(name: "TarwinSecurity", package: "tarwin-security")]),
     .executableTarget(
       name: "InspectUnsigned", dependencies: ["TarwinLoader"], path: "tests/InspectUnsigned"),
     .testTarget(
