@@ -10,8 +10,7 @@ import TarwinObject
 // the kernel mechanism itself and records what it did; a case holds no
 // expected table of its own beyond the population the plan key names.
 //
-// Synchronous calls, cancellation and peer death need threads and processes
-// around these mechanisms and have no case here.
+// Synchronous calls, cancellation and peer death are in SynchronousIPC.swift.
 
 /// What a case observed, held without the heap so that a case can prove it
 /// returned the heap to where it started; the capture, which grows on the

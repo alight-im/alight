@@ -897,6 +897,9 @@ public func armITSSynchronizeCommand(targetRedistributor: UInt64) -> ArmITSComma
     @_semantics("tarwin.context.any")
     public static func finish(_ interrupt: UInt32) {
       ArmGICCPUInterface.endGroup1(UInt64(interrupt))
+      // An LPI has no active state: the priority drop completes it, and
+      // ICC_DIR_EL1 names only SGIs, PPIs and SPIs.
+      guard armGICInterruptClass(interrupt) != .lpi else { return }
       ArmGICCPUInterface.deactivate(UInt64(interrupt))
     }
   }
@@ -1127,6 +1130,32 @@ public func armITSSynchronizeCommand(targetRedistributor: UInt64) -> ArmITSComma
       return true
     }
 
+    /// Give this redistributor its LPI tables and turn physical LPIs on
+    /// (Tarwin §18.1: LPIs carry MSIs). `propertiesBase` and `pendingBase`
+    /// are `armGICRPropertiesBase` and `armGICRPendingBase` values over
+    /// memory the caller pinned and initialized: every property byte written
+    /// (zero is a disabled LPI) and the pending table zeroed. The tables
+    /// cannot change while LPIs are enabled, so a redistributor that already
+    /// has them on is refused, and the result is true only when the table
+    /// addresses, the identifier width and the enable bit read back.
+    @_semantics("tarwin.context.any")
+    public func enableLPIs(propertiesBase: UInt64, pendingBase: UInt64) -> Bool {
+      let control = read32(.control)
+      guard control & ArmGICRedistributorControl.enableLPIs == 0,
+        ArmGICRedistributorTyper(rawValue: read64(.typer)).supportsPhysicalLPIs
+      else { return false }
+      let propertiesFields: UInt64 = 0x000f_ffff_ffff_f01f
+      let pendingFields: UInt64 = 0x000f_ffff_ffff_0000
+      write64(.propertiesBase, propertiesBase)
+      write64(.pendingBase, pendingBase)
+      guard read64(.propertiesBase) & propertiesFields == propertiesBase & propertiesFields,
+        read64(.pendingBase) & pendingFields == pendingBase & pendingFields
+      else { return false }
+      write32(.control, control | ArmGICRedistributorControl.enableLPIs)
+      mmioSync()
+      return read32(.control) & ArmGICRedistributorControl.enableLPIs != 0
+    }
+
     /// Directly invalidate one physical LPI configuration entry. The caller
     /// must already have proved direct invalidation with
     /// `armGICSupportsDirectLPIInvalidation`, ordered the configuration-table
@@ -1178,6 +1207,83 @@ public func armITSSynchronizeCommand(targetRedistributor: UInt64) -> ArmITSComma
       return true
     }
     @_semantics("tarwin.context.any")
+    public func readTableBase(index: UInt8) -> UInt64? {
+      guard index < 8 else { return nil }
+      return mmioLoad64(base + ArmGICITSOffset.tableBase0.rawValue + UInt64(index) * 8)
+    }
+    @_semantics("tarwin.context.any")
     public func synchronize() { mmioSync() }
+  }
+
+  /// The command queue of one ITS, live. `queueKernelAddress` is where the
+  /// kernel reaches the memory whose physical address GITS_CBASER holds, and
+  /// `queueBytes` its size. The holder of the ITS's command lock is the only
+  /// writer of that memory and of GITS_CWRITER.
+  public struct ArmGICITSCommandQueue: ~Copyable {
+    private let its: UInt64
+    private let queue: UInt64
+    public let queueBytes: UInt32
+
+    @_semantics("tarwin.context.any")
+    public init?(its: borrowing ArmGICITSMMIO, queueKernelAddress: UInt64, queueBytes: UInt32) {
+      guard queueKernelAddress != 0, queueKernelAddress & 4095 == 0,
+        queueBytes >= 4096, queueBytes & 4095 == 0, queueBytes <= 256 * 4096
+      else { return nil }
+      self.its = its.base
+      self.queue = queueKernelAddress
+      self.queueBytes = queueBytes
+    }
+
+    /// Append one command and hand it to the ITS. False, with nothing
+    /// written, when the queue is full, the ITS reports a stall, or a
+    /// register holds no valid offset: the caller waits or treats the ITS as
+    /// failed, and never overwrites a command the ITS has not read.
+    // Invariant: `tail` was validated against `queueBytes` by
+    // `armGICITSCommandQueueFreeBytes`, so the four words lie inside the
+    // queue memory the initializer's caller pinned; the command lock makes
+    // this the only writer, and the ITS reads the entry only after the
+    // GITS_CWRITER write below.
+    @_semantics("tarwin.context.any")
+    public func submit(_ command: ArmITSCommand) -> Bool {
+      let writer = mmioLoad64(its + ArmGICITSOffset.commandWrite.rawValue)
+      guard writer & ~UInt64(0xf_ffe0) == 0,
+        let reader = armGICITSCommandReaderValue(
+          mmioLoad64(its + ArmGICITSOffset.commandRead.rawValue)),
+        !reader.stalled
+      else { return false }
+      let tail = UInt32(writer)
+      guard
+        let free = armGICITSCommandQueueFreeBytes(
+          writer: tail, reader: reader.byteOffset, queueBytes: queueBytes),
+        free >= UInt32(ArmITSCommand.byteCount),
+        let next = armGICITSCommandQueueAdvance(byteOffset: tail, queueBytes: queueBytes),
+        let value = armGICITSCommandWriterValue(byteOffset: next, queueBytes: queueBytes)
+      else { return false }
+      let entry = queue + UInt64(tail)
+      let words = unsafe UnsafeMutablePointer<UInt64>(bitPattern: UInt(entry))!
+      unsafe words[0] = command.word0
+      unsafe words[1] = command.word1
+      unsafe words[2] = command.word2
+      unsafe words[3] = command.word3
+      // The ITS reads memory, not this CPU's cache; the smallest cache line
+      // the architecture allows is sixteen bytes.
+      cacheCleanPoC(entry)
+      cacheCleanPoC(entry + 16)
+      mmioStore64(its + ArmGICITSOffset.commandWrite.rawValue, value)
+      return true
+    }
+
+    /// One read of the queue's state: true when the ITS has taken every
+    /// command submitted, false while it still works, nil when it stalled on
+    /// a command error or reports no valid offset.
+    @_semantics("tarwin.context.any")
+    public func isDrained() -> Bool? {
+      guard
+        let reader = armGICITSCommandReaderValue(
+          mmioLoad64(its + ArmGICITSOffset.commandRead.rawValue)),
+        !reader.stalled
+      else { return nil }
+      return UInt64(reader.byteOffset) == mmioLoad64(its + ArmGICITSOffset.commandWrite.rawValue)
+    }
   }
 #endif

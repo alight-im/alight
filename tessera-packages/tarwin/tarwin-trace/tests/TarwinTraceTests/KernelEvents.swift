@@ -10,7 +10,8 @@ private let everyKernelEvent: [KernelEvent] = [
   .interrupt(number: 33, phase: .entry),
   .interrupt(number: UInt64.max, phase: .exit),
   .systemCall(thread: 5, number: 0, phase: .entry, status: 0),
-  .systemCall(thread: 5, number: UInt16.max, phase: .exit, status: UInt32.max),
+  .systemCall(
+    thread: 5, number: KernelEvent.callNumberLimit - 1, phase: .exit, status: UInt32.max),
   .pageFault(thread: 5, page: 0x7000_1000, access: .read, user: false),
   .pageFault(thread: 5, page: ~KernelEvent.pageMask, access: .write, user: true),
   .pageFault(thread: 5, page: 0, access: .execute, user: true),
@@ -59,6 +60,7 @@ private let everyKernelEvent: [KernelEvent] = [
   let refused: [KernelEvent] = [
     .wakeUp(thread: 0, wakerThread: 1),
     .systemCall(thread: 1, number: 2, phase: .entry, status: 9),
+    .systemCall(thread: 1, number: KernelEvent.callNumberLimit, phase: .entry, status: 0),
     .pageFault(thread: 1, page: 0x7000_1001, access: .read, user: true),
     .block(
       device: 1, request: KernelEvent.packedFieldLimit, operation: .read, phase: .request),
@@ -83,7 +85,6 @@ private let everyKernelEvent: [KernelEvent] = [
   #expect(decodes(.syscall, 1, syscall.value))
   #expect(!decodes(.syscall, 1, syscall.value & ~0xff))  // no phase
   #expect(!decodes(.syscall, 1, syscall.value | 0xff))  // unknown phase
-  #expect(!decodes(.syscall, 1, syscall.value | 1 << 24))  // reserved bits
   let entry = try #require(
     KernelEvent.systemCall(thread: 1, number: 2, phase: .entry, status: 0)
       .record(monotonicNanos: 1))

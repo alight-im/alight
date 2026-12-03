@@ -126,8 +126,9 @@ aarch64-only W0/W1 milestone archive.
 [`guest/`](guest/README.md) builds `<build>.<arch>.elf`, the image the executor
 below boots, for aarch64, x64 and rv64. It implements the guest contract and
 runs on-target cases against the kernel packages; today those are the §32
-limit cases, five cases of the Objects and IPC suite (the object
-population, handle lifetime, channel, port and ring) and eight cases of the
+limit cases, eight cases of the Objects and IPC suite (the object
+population, handle lifetime, channel, port, ring, synchronous call,
+cancellation and peer death) and eight cases of the
 Scheduling suite (fairness, precedence and starvation bounds, deadline
 admission and budgets, inheritance and donation, work intervals,
 heterogeneous placement, kernel floating-point brackets and lazy

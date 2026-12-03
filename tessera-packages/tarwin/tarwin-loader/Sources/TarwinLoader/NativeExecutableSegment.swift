@@ -1,3 +1,5 @@
+import TarwinSecurity
+
 /// Capture this descriptor from the immutable, authorized image at load time.
 /// On fault, the page RVA selects its file offset, never a caller-supplied
 /// offset or proof direction. The segment, cache root, and mapping must remain
@@ -38,6 +40,13 @@ public struct NativeExecutableSegment {
     self.fileStart = start
     self.index = index
   }
+
+  /// The build identifier this segment's pages are verified against, in the
+  /// form the image's protected code-signing record holds.
+  public var codeSigningIdentity: CodeSigningIdentity { index.codeSigningIdentity }
+
+  /// The byte count the build identifier covers.
+  public var canonicalByteCount: UInt64 { index.canonicalSize }
 
   /// File page to read into a private frame for this image-relative fault.
   /// Refuse non-code pages and any page intersecting canonicalized metadata.
