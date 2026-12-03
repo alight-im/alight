@@ -92,6 +92,35 @@ enum AML {
     [0x5b, 0x86] + package(path(index) + path(data) + [flags] + units(list))
   }
 
+  static func bankField(
+    _ region: String, _ selector: String, _ value: UInt64, flags: UInt8, _ list: [(String?, Int)]
+  ) -> Code {
+    [0x5b, 0x87] + package(path(region) + path(selector) + integer(value) + [flags] + units(list))
+  }
+  static func dataTableRegion(_ name: String, _ signature: String, _ oem: String, _ table: String)
+    -> Code
+  { [0x5b, 0x88] + path(name) + string(signature) + string(oem) + string(table) }
+  static func load(_ name: String, _ place: Code = nowhere) -> Code {
+    [0x5b, 0x20] + path(name) + place
+  }
+  static func loadTable(
+    _ signature: String, _ oem: String, _ table: String, root: String = "", parameter: String = "",
+    data: Code = [0x00]
+  ) -> Code {
+    [0x5b, 0x1f] + string(signature) + string(oem) + string(table) + string(root)
+      + string(parameter) + data
+  }
+  static func unload(_ handle: Code) -> Code { [0x5b, 0x2a] + handle }
+  static func notify(_ object: String, _ value: UInt64) -> Code {
+    [0x86] + path(object) + integer(value)
+  }
+  /// `Match`: relations are 0 always, 1 equal, 2 at most, 3 below, 4 at
+  /// least, 5 above.
+  static func match(
+    _ source: Code, _ first: UInt8, _ a: Code, _ second: UInt8 = 0, _ b: Code = [0x00],
+    from start: UInt64 = 0
+  ) -> Code { [0x89] + source + [first] + a + [second] + b + integer(start) }
+
   static func local(_ index: UInt8) -> Code { [0x60 + index] }
   static func argument(_ index: UInt8) -> Code { [0x68 + index] }
   static let nowhere: Code = [0x00]

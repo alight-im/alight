@@ -138,6 +138,17 @@ public func acpiResources(_ template: [UInt8]) -> (resources: [PlatformResource]
 /// the system bus first, then for every device `_STA`, `_INI` when it is
 /// present, and its children when it is present or functioning.
 public func acpiPlatformNodes(_ namespace: AMLNamespace) -> ACPIEnumeration {
+  acpiScan(namespace, scope: "\\", parent: nil, only: nil)
+}
+
+/// The same walk over part of the namespace: the objects of `scope`, or just
+/// `only` among them, and everything below. `parent` is the nearest listed
+/// ancestor of `scope`. A device's `_INI` runs when it is found present
+/// after not having been; a device found absent is forgotten, so it is
+/// initialized again when it comes back.
+func acpiScan(_ namespace: AMLNamespace, scope: String, parent: String?, only: String?)
+  -> ACPIEnumeration
+{
   var nodes: [PlatformNode] = []
   var unevaluated: [(path: String, object: String, error: AMLError)] = []
   var addressed: [(path: String, address: UInt64)] = []
@@ -156,19 +167,27 @@ public func acpiPlatformNodes(_ namespace: AMLNamespace) -> ACPIEnumeration {
     namespace.kind(of: amlJoin(path, object)) != nil
   }
 
-  if exists("\\_SB_", "_INI") { _ = value("\\_SB_", "_INI") }
+  if scope == "\\", !namespace.systemBusInitialized {
+    namespace.systemBusInitialized = true
+    if exists("\\_SB_", "_INI") { _ = value("\\_SB_", "_INI") }
+  }
 
-  // Depth first, in definition order; `parent` is the nearest listed ancestor.
-  var pending: [(path: String, parent: String?)] = [("\\", nil)]
+  // Depth first, in definition order; `parent` is the nearest listed
+  // ancestor, and `fresh` says an ancestor has just appeared.
+  var pending: [(path: String, parent: String?, fresh: Bool)] = [(scope, parent, false)]
   var visited = 0
-  while let (scope, parent) = pending.popLast() {
-    var below: [(path: String, parent: String?)] = []
-    for path in namespace.children(of: scope) {
+  var first = true
+  while let (scope, parent, fresh) = pending.popLast() {
+    var below: [(path: String, parent: String?, fresh: Bool)] = []
+    let chosen = first ? only : nil
+    first = false
+    // A look at one device goes straight to it: its siblings are not walked.
+    for path in chosen.map({ [$0] }) ?? namespace.children(of: scope) {
       visited += 1
       guard visited <= AMLLimits.objects else { break }
       switch namespace.kind(of: path) {
       case .scope?, .processor?, .thermalZone?, .powerResource?:
-        below.append((path, parent))
+        below.append((path, parent, fresh))
         continue
       case .device?: break
       default: continue
@@ -184,10 +203,15 @@ public func acpiPlatformNodes(_ namespace: AMLNamespace) -> ACPIEnumeration {
         status = reported
       }
       let present = status & 1 != 0
+      if !present { namespace.initialized.remove(path) }
       guard present || status & 8 != 0 else { continue }
       var listed = parent
+      var appeared = fresh
       if present {
-        if exists(path, "_INI") { _ = value(path, "_INI") }
+        if namespace.initialized.insert(path).inserted || fresh {
+          appeared = true
+          if exists(path, "_INI") { _ = value(path, "_INI") }
+        }
         if exists(path, "_HID") {
           if let hardware = value(path, "_HID").flatMap(acpiIdentity) {
             if nodes.count < PlatformLimits.nodes,
@@ -203,7 +227,7 @@ public func acpiPlatformNodes(_ namespace: AMLNamespace) -> ACPIEnumeration {
           addressed.append((path, address))
         }
       }
-      below.append((path, listed))
+      below.append((path, listed, appeared))
     }
     pending.append(contentsOf: below.reversed())
   }

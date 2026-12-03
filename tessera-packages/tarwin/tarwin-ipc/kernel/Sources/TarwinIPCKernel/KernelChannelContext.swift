@@ -1,0 +1,206 @@
+import TarwinABI
+import TarwinCallKernel
+import TarwinChannelCalls
+import TarwinIPCChannels
+import TarwinKernelCalls
+import TarwinObject
+import TarwinObjectCalls
+import TarwinSync
+import TarwinSyscall
+
+@_semantics("tarwin.context.any")
+private func failure(_ code: UInt32) -> CallResult { CallResult(status: syscallStatus(code, 1)) }
+
+/// The kernel's context for the channel calls of one thread: the native call
+/// context of its process and the kernel's channel space. It conforms to the
+/// channel providers' contexts, so they compose over it directly (Tarwin
+/// §10.2):
+///
+///     ChannelCreateCalls(context: channels)
+///     ChannelWriteCalls(space: channels, memory: ..., lifecycle: channels.retirement(), ...)
+///     ChannelReceiveCalls(space: channels, memory: ...)
+///     HandleCalls(context: channels)
+///
+/// It is also the handle calls' context, forwarding to the native one: a
+/// close that releases a channel is then settled before the call returns, so
+/// the peer sees `PEER_CLOSED` at once. A composition that releases channels
+/// on another path (a process's exit, another object's destruction) calls
+/// `settle` when that path has dropped its locks.
+///
+/// The kernel's `CallMachine` routes a channel to the space: `destroy` to
+/// `KernelChannelSpace.destroy` and `lastHandleClosed` to
+/// `KernelChannelSpace.lastHandleClosed`.
+@safe
+public struct KernelChannelContext<M: CallMachine, Transfers: ChannelPageTransfers> {
+  public var calls: KernelCallContext<M>
+  public let channels: UnsafePointer<KernelChannelSpace>
+  /// Releases the copy-on-write captures of unread messages when an end
+  /// closes (Tarwin §16.1).
+  public var transfers: Transfers
+  /// The most pending closes one call carries out before it returns; what is
+  /// left is the next call's or the timer tick's.
+  public let settleLimit: Int
+
+  /// `channels` is pinned kernel storage that outlives the call, built over
+  /// the object space `calls` uses.
+  // Invariant: The caller's promise above, taken once.
+  @_semantics("tarwin.context.any")
+  public init(
+    calls: KernelCallContext<M>, channels: UnsafePointer<KernelChannelSpace>,
+    transfers: Transfers, settleLimit: Int = 64
+  ) {
+    self.calls = calls
+    unsafe self.channels = channels
+    self.transfers = transfers
+    self.settleLimit = settleLimit
+  }
+
+  /// Where the references a channel operation releases go, for the providers
+  /// that take a `HandleRetirement` of their own.
+  @_semantics("tarwin.context.any")
+  public mutating func retirement() -> KernelRetirement<M> {
+    calls.withWriter { _, lifecycle in lifecycle }
+  }
+
+  /// Carry out pending channel closes and destructions, at most
+  /// `settleLimit` of them. The caller holds no handle-table or channel lock.
+  @_semantics("tarwin.context.any")
+  @discardableResult
+  public mutating func settle() -> Int {
+    // Invariant: `channels` is the pinned space the initializer was promised.
+    guard unsafe channels.pointee.pendingCount != 0 else { return 0 }
+    var lifecycle = retirement()
+    return settle(&lifecycle)
+  }
+
+  // Invariant: `channels` and the object space are the pinned storage the
+  // initializers were promised. A notified header is a live end of a pair
+  // whose lock is held.
+  @_semantics("tarwin.context.any")
+  private mutating func settle(_ lifecycle: inout KernelRetirement<M>) -> Int {
+    guard unsafe channels.pointee.pendingCount != 0 else { return 0 }
+    let objects = unsafe calls.space
+    let machine = calls.machine
+    return unsafe channels.pointee.settle(
+      limit: settleLimit, cpu: machine.cpuSlot, transfers: &transfers,
+      retire: { unsafe lifecycle.retire($0) },
+      notify: { unsafe publishChannelSignals(objects, machine, $0) })
+  }
+}
+
+/// A channel end's signal word changed: wake the `Object.wait` sleepers the
+/// new word satisfies, in arming order, then hand the end to its observers.
+// Invariant: `objects` is the kernel's pinned object space and `header` a
+// live channel end whose pair lock the caller holds.
+@_semantics("tarwin.context.any")
+func publishChannelSignals<M: CallMachine>(
+  _ objects: UnsafePointer<KernelObjectSpace>, _ machine: M, _ header: UnsafePointer<ObjectHeader>
+) {
+  _ = unsafe wakeObjectWaiters(
+    objects.pointee.objectWaits, object: header,
+    change: { machine.schedule($0, deadline: .max) })
+  unsafe machine.signalsChanged(header)
+}
+
+extension KernelChannelContext: ChannelCreateContext {
+  /// Channel.create: a pooled pair charged to the caller's job. The table
+  /// lock is held across `body`, which installs both ends; the creator's
+  /// references end after it, so the handles then keep the ends alive and an
+  /// end `body` did not install is destroyed.
+  // Invariant: `channels` and the process state are the pinned storage the
+  // initializers were promised; a fresh slot is the caller's alone until
+  // its ends are installed.
+  public mutating func withNewChannel(
+    _ body: (UnsafePointer<ObjectHeader>, UnsafePointer<ObjectHeader>, inout HandleTable) ->
+      CallResult
+  ) -> CallResult {
+    let channels = unsafe self.channels
+    guard let slot = unsafe channels.pointee.create(ownerJob: calls.process.pointee.job) else {
+      return failure(30)
+    }
+    let ends = unsafe channels.pointee.ends(of: slot)
+    var kept: KernelRetirement<M>? = nil
+    let result = calls.withWriter { table, lifecycle in
+      let result = unsafe body(ends.a, ends.b, &table)
+      unsafe channels.pointee.publish(slot, retire: { unsafe lifecycle.retire($0) })
+      kept = lifecycle
+      return result
+    }
+    if var lifecycle = kept { _ = settle(&lifecycle) }
+    return result
+  }
+}
+
+extension KernelChannelContext: ChannelNamespace {
+  /// Resolve `name` to one of the space's channels and run `body` on its
+  /// pair, holding the caller's table lock and then the pair's lock. The
+  /// providers check the end's rights themselves, under both.
+  // Invariant: `channels`, the object space and the process state are the
+  // pinned storage the initializers were promised. The header comes from a
+  // name the locked table holds, so it stays referenced for the whole use.
+  public mutating func withPair(
+    named name: UInt64,
+    _ body: (inout ChannelPair, inout HandleTable, (UnsafePointer<ObjectHeader>) -> Void) ->
+      CallResult
+  ) -> CallResult {
+    let channels = unsafe self.channels
+    let objects = unsafe calls.space
+    let machine = calls.machine
+    var kept: KernelRetirement<M>? = nil
+    let result = calls.withWriter { table, lifecycle -> CallResult in
+      kept = lifecycle
+      let header: UnsafePointer<ObjectHeader>
+      switch table.reader.pinWithinEpoch(name, kind: TarwinKind.channel, need: 0) {
+      case .invalidHandle: return failure(2)
+      case .wrongType: return failure(3)
+      case .accessDenied: return failure(4)
+      case .found(let grant):
+        unsafe header = grant.header
+        // The table's own reference stays under its lock.
+        unsafe grant.drop { unsafe lifecycle.retire($0) }
+      }
+      return unsafe channels.pointee.withPair(header) { pair in
+        unsafe body(&pair, &table, { unsafe publishChannelSignals(objects, machine, $0) })
+      } ?? failure(3)
+    }
+    if var lifecycle = kept { _ = settle(&lifecycle) }
+    return result
+  }
+}
+
+extension KernelChannelContext: HandleCallContext {
+  public var userRange: Range<UInt64> { calls.userRange }
+
+  // Invariant: `destination` is the provider's kernel scratch, handed on.
+  public mutating func readWords(
+    from address: UInt64, into destination: UnsafeMutableBufferPointer<UInt64>
+  ) -> Bool {
+    unsafe calls.readWords(from: address, into: destination)
+  }
+
+  // Invariant: `source` is the provider's kernel scratch, handed on.
+  public mutating func writeBytes(to address: UInt64, from source: UnsafeRawBufferPointer) -> Bool {
+    unsafe calls.writeBytes(to: address, from: source)
+  }
+
+  /// The native context's writer, then the channel work its closes left.
+  public mutating func withWriter<R>(
+    _ body: (inout HandleTable, inout KernelRetirement<M>) -> R
+  ) -> R {
+    var kept: KernelRetirement<M>? = nil
+    let result = calls.withWriter { table, lifecycle in
+      let result = body(&table, &lifecycle)
+      kept = lifecycle
+      return result
+    }
+    if var lifecycle = kept { _ = settle(&lifecycle) }
+    return result
+  }
+
+  public mutating func withRead<R>(_ body: (HandleReadView, inout KernelRetirement<M>) -> R) -> R {
+    let result = calls.withRead(body)
+    // A lookup that raced a close may have dropped an end's last reference.
+    settle()
+    return result
+  }
+}

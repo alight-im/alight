@@ -24,14 +24,41 @@ through the `AMLHost` it is given; `AMLIsolatedHost` refuses every access.
 What could not be evaluated is listed in `PlatformInventory.diagnostics`
 instead of being guessed.
 
-Not carried out by the interpreter: `Load` and `Unload`, bank fields, data
-table regions, fields behind a GPIO or serial-bus connection, and the `Match`
-of non-integer elements. A table using one of these stops loading at that
+`Load` and `LoadTable` add a definition block while firmware runs, from a
+buffer, a field, an operation region or a table the host holds
+(`AMLHost.table`), and tell firmware whether it loaded; a data table region
+reads such a table and refuses writes; bank fields select their bank before
+every access; `Match` compares integers, strings and buffers as ACPICA does.
+Not carried out by the interpreter: `Unload` and fields behind a GPIO or
+serial-bus connection. A table using one of these stops loading at that
 point and the failure is reported. `Sleep`, `Stall` and mutexes do not wait.
-The inventory is built once; ACPI `Notify` (hot add and removal) is not
-followed. Device-tree nodes the kernel drives itself (CPUs, interrupt
-controllers, timers) are listed like any other; the registry decides what a
-driver may bind.
+Device-tree nodes the kernel drives itself (CPUs, interrupt controllers,
+timers) are listed like any other; the registry decides what a driver may
+bind.
+
+## Changes after boot
+
+`ACPIPlatform` keeps the namespace and its inventory together and follows
+what firmware says changed (decision PD-034):
+
+| Call | What it does |
+| --- | --- |
+| `eventHandler(_:)` | The `\_GPE` method that serves a general-purpose event, level before edge |
+| `run(_:arguments:)` | Runs an event or query method, then follows the notifications it raised |
+| `follow()` | Follows notifications raised by anything else evaluated on the namespace |
+| `rescan(_:)` | Looks again at one device and what is below it |
+| `eject(_:)` | Runs the device's `_EJ0`, then looks at it again |
+
+Each returns the `PlatformChange`s that resulted, in the order a registry
+applies them: removals deepest first, then arrivals parent first. A device
+check or bus check re-enumerates only the notified device's subtree and
+costs the same in a machine of any size; a device that reappears has its
+`_INI` run again. Eject requests, wake and device-specific notifications are
+passed on for the device's driver or the power policy. When more
+notifications were raised than are kept, everything is looked at once.
+The kernel's registry still owns the devices: `PlatformNode.description(for:
+stableIdentity:)` gives the description of an arrival to the registry record
+that stands for it, under the rules of `bind`.
 
 ## Registry binding
 
@@ -56,3 +83,9 @@ built with the qtest accelerator, and skip without them.
 `RegistryTests` bind this package's inventory to the kernel's own enumeration
 (`TarwinFirmware`) of the same firmware and require the two to name the same
 devices; `testBindingCostPerDeviceStaysFlat` is the binding's benchmark.
+`FirmwareTableTests` cover table loading, data table regions, bank fields and
+`Match`; `testEvaluationAgreesWithACPICA` compiles ASL with `iasl` and
+requires the same results as ACPICA's `acpiexec`, and skips when the two are
+not on `PATH`. `HotPlugTests` cover arrivals, removals and ejection;
+`testFollowingAnArrivalCostsTheSameHoweverLargeTheMachine` is their
+benchmark.

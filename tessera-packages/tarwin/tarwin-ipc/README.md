@@ -43,6 +43,38 @@ conforms `TarwinSched.BootstrapCPU` to them; the tests also run the same code
 on `DirectSwitchHarness`, which checks only the ordering rules of the
 boundary.
 
+## The kernel's channels
+
+`kernel/` is a package of its own, `TarwinIPCKernel`: the owner of channel
+objects in the native kernel. It is separate because the kernel call context
+it joins (`tarwin-syscall/providers`, `tarwin-syscall/channel-calls`) depends
+on this package.
+
+`KernelChannelSpace` is a fixed pool of channels in storage the composition
+supplies at boot. An end is found from its header address by arithmetic and
+from its koid through a chained index, so no operation's cost grows with the
+number of channels. Closing is deferred: the `CallMachine` hooks only queue
+an end, and `settle` shuts its queues, drops unread handles and tells the
+peer outside the releasing path's locks, so channels sent through channels
+are torn down without recursion. A destroyed channel's slot returns to the
+pool after the object space's read epoch.
+
+`KernelChannelContext` is the context of one thread's channel calls. The
+channel and handle providers compose over it directly; it settles pending
+closes before a call returns, so the peer of a closed end sees `PEER_CLOSED`
+at once. A kernel also calls `settle` and `reclaim` from its timer tick while
+`pendingCount` or `retiredCount` is nonzero.
+
+```sh
+cd kernel
+nice -n 10 swift test -j 2 --filter 'TarwinIPCKernelTests\.ChannelSpaceTests'
+sh check-embedded.sh
+```
+
+`ChannelSpaceBenchmarkTests` measures a channel's whole life (create, write,
+read, both closes) through the calls with 16 and with 16,384 other channels
+open, and fails when the second costs more.
+
 ## Checking a change
 
 Run the tests of what you changed, with capped parallelism:

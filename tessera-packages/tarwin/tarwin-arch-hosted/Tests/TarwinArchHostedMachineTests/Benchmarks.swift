@@ -366,6 +366,52 @@ final class HostedMachineBenchmarks: XCTestCase {
     assertFlat("device map+unmap", small: small.1, large: large.1)
   }
 
+  func testDeviceDMADoesNotGrowWithMappingsDomainsOrDevices() throws {
+    func measure(domains: Int, devices: Int, pages: Int) throws -> (Double, Double, Double) {
+      let unit = try XCTUnwrap(HostedIOMMU(domainCapacity: domains))
+      let pageBytes = unit.pageBytes
+      let memory = UnsafeMutableRawPointer.allocate(byteCount: 2 * pageBytes, alignment: pageBytes)
+      defer { memory.deallocate() }
+      var all: [HostedDMADomain] = []
+      for _ in 0..<domains { all.append(try XCTUnwrap(unit.createDomain())) }
+      let domain = all[domains - 1]
+      // One device per domain; the measured one is in the last.
+      for device in 0..<devices {
+        XCTAssertTrue(unit.attach(device: UInt64(device) << 8, to: all[device % domains]))
+      }
+      let device = UInt64(devices - 1) << 8
+      // Every I/O page onto the same host page: the tables are what grows.
+      for page in 0..<pages {
+        XCTAssertTrue(
+          unit.map(
+            domain, address: UInt64(page * pageBytes), host: memory, pageCount: 1,
+            access: [.deviceRead, .deviceWrite]))
+      }
+      let top = UInt64((pages - 1) * pageBytes)
+      var word: UInt64 = 7
+      // A hit in the cache, then a walk each time (the page before evicts).
+      let hit = nanosPerOperation(200_000) {
+        _ = withUnsafeBytes(of: &word) { unit.deviceWrite(device: device, address: top, from: $0) }
+      }
+      let walk = nanosPerOperation(100_000) {
+        _ = unit.invalidate(domain, address: top, pageCount: 1)
+        _ = withUnsafeBytes(of: &word) { unit.deviceWrite(device: device, address: top, from: $0) }
+      }
+      let extra = UInt64(pages * pageBytes)
+      let churn = nanosPerOperation(50_000) {
+        _ = unit.map(domain, address: extra, host: memory + pageBytes, pageCount: 1, access: .deviceWrite)
+        _ = unit.unmap(domain, address: extra, pageCount: 1)
+        _ = unit.invalidate(domain, address: extra, pageCount: 1)
+      }
+      return (hit, walk, churn)
+    }
+    let small = try measure(domains: 1, devices: 1, pages: 1)
+    let large = try measure(domains: 4_096, devices: 4_096, pages: 200_000)
+    assertFlat("DMA write, cached", small: small.0, large: large.0)
+    assertFlat("DMA write, walked", small: small.1, large: large.1)
+    assertFlat("DMA map+unmap+invalidate", small: small.2, large: large.2)
+  }
+
   func testCountedExecutionDoesNotGrowWithMachineSize() throws {
     func measure(cpus: Int) throws -> (Double, Double) {
       let machine = try XCTUnwrap(HostedMachine(cpuCount: cpus))
