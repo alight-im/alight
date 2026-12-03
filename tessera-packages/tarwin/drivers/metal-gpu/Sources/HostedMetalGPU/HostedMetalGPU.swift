@@ -474,16 +474,19 @@ public final class HostedMetalGPU {
   /// that same acknowledgement is also positive drain evidence for retiring
   /// the old generation's pool registration before import protection drops.
   private func retirePending(_ output: Output, _ composition: Composition) {
-    guard let owner = output.owner else { return }
-    _ = owner.releaseUnlatched(composition.proof, referencesDrained: true)
-    let staleRegistration = output.mode == nil || composition.proof.outputGeneration != output.generation
-    if staleRegistration,
-      owner.registeredBacking(slot: composition.proof.slot) == UInt64(composition.backing.surface.surfaceID),
-      owner.unregister(
-        slot: composition.proof.slot,
-        backing: UInt64(composition.backing.surface.surfaceID), referencesDrained: true)
-    {
-      composition.backing.pooled = false
+    if let owner = output.owner {
+      _ = owner.releaseUnlatched(composition.proof, referencesDrained: true)
+      let staleRegistration = output.mode == nil
+        || composition.proof.outputGeneration != output.generation
+      if staleRegistration,
+        owner.registeredBacking(slot: composition.proof.slot)
+          == UInt64(composition.backing.surface.surfaceID),
+        owner.unregister(
+          slot: composition.proof.slot,
+          backing: UInt64(composition.backing.surface.surfaceID), referencesDrained: true)
+      {
+        composition.backing.pooled = false
+      }
     }
     retireComposition(composition)
   }

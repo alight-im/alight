@@ -166,11 +166,12 @@
     }
 
     /// Bind one trusted non-`MosaicComposition` copy to this acquired slot.
-    /// The caller invokes this only after the external copy's admission is
-    /// atomic and successful; admission failure must instead drain the still
-    /// empty acquisition through `releaseUnlatched`. The owner does not know
-    /// the external copy's producers or pixels, but the backing cannot be
-    /// reused until exact completion and scanout drain evidence arrive here.
+    /// The caller invokes this as part of atomic admission, before the copy
+    /// can become externally observable; if subsequent admission fails it
+    /// must drain the still empty acquisition through `releaseUnlatched`.
+    /// The owner does not know the external copy's producers or pixels, but
+    /// the backing cannot be reused until exact completion and scanout drain
+    /// evidence arrive here.
     @discardableResult
     public func beginExternalCopy(_ proof: MosaicMetalOutputProof) -> Bool {
       guard proofMatches(proof), slots[proof.slot].state == mosaicMetalOutputAcquired,
