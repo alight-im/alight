@@ -52,7 +52,7 @@ final class FenceSpaceBenchmarkTests: XCTestCase {
       call = min(call, Self.nanoseconds() - start)
       start = Self.nanoseconds()
       for _ in 0..<rounds {
-        let made = driver.fences.createFence(
+        let made = driver.createFence(
           slot: slot, memory: memory, offset: UInt64((population + 1) * 8), initial: 0)
         guard made.status == 0, driver.signal(made.first, 1) == 0,
           driver.call(TarwinCall.handleClose, [made.first]).status == 0
@@ -69,7 +69,7 @@ final class FenceSpaceBenchmarkTests: XCTestCase {
           XCTFail("the slot was refused")
           return failed
         }
-        let fence = driver.fences.createFence(
+        let fence = driver.createFence(
           slot: made.first, memory: memory, offset: UInt64((population + 2) * 8), initial: 0)
         guard fence.status == 0, driver.call(TarwinCall.handleClose, [made.first]).status == 0
         else {

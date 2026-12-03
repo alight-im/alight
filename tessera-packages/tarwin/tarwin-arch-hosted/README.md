@@ -498,6 +498,20 @@ the code it would run on hardware in its host tests:
   `wireCapacity` the far end paces the transmitter, so a driver that does
   not wait for the transmitter loses bytes (`droppedTransmitCount`) as it
   does on hardware.
+- Firmware framebuffer (sections 4.2 and 6.6, Appendix A.1,
+  `FirmwareFramebuffer.swift`): the display a platform's firmware leaves
+  in a linear mode, which a debug image's other early console and the
+  boot splash draw into. `HostedResetDomain.installFramebuffer` gives the
+  platform one in a `HostedFramebufferMode` (width, height, a stride that
+  may exceed the width, red or blue in the low byte);
+  `framebufferDescription` is the framebuffer fields of the boot
+  information block, all zero on a headless platform. `mapFramebuffer`
+  maps the aperture write-combining, so stores show at `mmioOrder`. The
+  test is the viewer: `pixel(x:y:)` and `countPixels(in:otherThan:)` read
+  what the display shows, never the padding. What is displayed outlives a
+  soft reboot and is blanked by a reset, when the firmware sets the mode
+  again; once a display driver takes the display (`takeDisplay`) the
+  aperture is neither shown nor described until a reset.
 - Heterogeneous cores (section 5.1, `ProcessorUnits.swift`):
   `installProcessorUnits` says which lazy vector units offline CPUs have
   and how long their vectors are. A CPU reads only its own

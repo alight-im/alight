@@ -191,4 +191,10 @@ let syscallCallDefinitions: [SyscallCallDefinition] = [
   SyscallCallDefinition(symbol: "clockLeap", number: 66560),
   SyscallCallDefinition(symbol: "clockSlew", number: 66561),
   SyscallCallDefinition(symbol: "clockStep", number: 66562),
+  SyscallCallDefinition(symbol: "deviceSlotSetCompletionThread", number: 66816),
+  SyscallCallDefinition(symbol: "fenceCreate", number: 66817),
+  SyscallCallDefinition(symbol: "mmioRangeDescribeMemory", number: 66818),
+  SyscallCallDefinition(symbol: "mmioRangeMapMemory", number: 66819),
+  SyscallCallDefinition(symbol: "mmioRangeReleaseMemory", number: 66820),
+  SyscallCallDefinition(symbol: "mmioRangeUnmapMemory", number: 66821),
 ]

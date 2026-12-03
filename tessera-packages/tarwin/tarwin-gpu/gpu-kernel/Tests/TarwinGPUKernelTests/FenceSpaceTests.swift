@@ -26,6 +26,7 @@ struct FenceKernel {
   var devices: Devices
   var fences: Fences
   var fenceCalls: FenceCalls<Fences>
+  var driverCalls: FenceDriverCalls<Fences>
   var handles: HandleCalls<Context>
   var root: UInt64 = 0
   var me: UInt64 = 0
@@ -37,6 +38,7 @@ struct FenceKernel {
     devices = Devices(calls: context, devices: UnsafePointer(host.devices))
     fences = Fences(calls: context, space: UnsafePointer(host.fences))
     fenceCalls = FenceCalls(fences)
+    driverCalls = FenceDriverCalls(fences)
     handles = HandleCalls(context: context)
   }
 
@@ -55,6 +57,8 @@ struct FenceKernel {
   mutating func call(_ number: UInt64, _ arguments: [UInt64]) -> CallResult {
     switch number {
     case TarwinCall.fenceWait, TarwinCall.fenceSignal: return fenceCalls.call(number, arguments)
+    case TarwinCall.fenceCreate, TarwinCall.deviceSlotSetCompletionThread:
+      return driverCalls.call(number, arguments)
     default: return handles.call(number, arguments)
     }
   }
@@ -72,10 +76,19 @@ struct FenceKernel {
     _ slot: UInt64, _ memory: UInt64, word: Int = 0, initial: UInt64 = 0,
     file: StaticString = #filePath, line: UInt = #line
   ) -> UInt64 {
-    let made = fences.createFence(
-      slot: slot, memory: memory, offset: UInt64(word * 8), initial: initial)
+    let made = createFence(slot: slot, memory: memory, offset: UInt64(word * 8), initial: initial)
     XCTAssertEqual(made.status, 0, file: file, line: line)
     return made.first
+  }
+  /// `Fence.create`, as a driver makes it: by its call number.
+  mutating func createFence(slot: UInt64, memory: UInt64, offset: UInt64, initial: UInt64)
+    -> CallResult
+  {
+    call(TarwinCall.fenceCreate, [slot, memory, offset, initial])
+  }
+  /// `DeviceSlot.setCompletionThread`, by its call number.
+  mutating func setCompletionThread(slot: UInt64, register: Bool) -> CallResult {
+    call(TarwinCall.deviceSlotSetCompletionThread, [slot, register ? 1 : 0])
   }
   mutating func wait(_ fence: UInt64, _ value: UInt64) -> UInt64 {
     call(TarwinCall.fenceWait, [fence, value]).status
@@ -264,7 +277,7 @@ final class FenceSpaceTests: XCTestCase {
     XCTAssertEqual(driver.signal(kept, 1), 0)
     // The lost slot makes no more fences; the other still does.
     XCTAssertEqual(
-      driver.fences.createFence(slot: slot, memory: memory, offset: 16, initial: 0).status,
+      driver.createFence(slot: slot, memory: memory, offset: 16, initial: 0).status,
       status(70))
     XCTAssertNotEqual(driver.fence(other, memory, word: 3), 0)
   }
@@ -345,25 +358,25 @@ final class FenceSpaceTests: XCTestCase {
     let host = Host(slots: 4)
     var (driver, slot, _, _) = driver(host, thread: 3)
     let other = driver.slot(host.node(2))
-    XCTAssertEqual(driver.fences.setCompletionThread(slot: slot, register: true).status, 0)
+    XCTAssertEqual(driver.setCompletionThread(slot: slot, register: true).status, 0)
     XCTAssertEqual(host.completionGroup(thread: 3), 7)
     // One thread handles one device's completions.
-    XCTAssertEqual(driver.fences.setCompletionThread(slot: other, register: true).status, status(22))
+    XCTAssertEqual(driver.setCompletionThread(slot: other, register: true).status, status(22))
     XCTAssertEqual(host.completionGroup(thread: 3), 7)
-    XCTAssertEqual(driver.fences.setCompletionThread(slot: slot, register: false).status, 0)
+    XCTAssertEqual(driver.setCompletionThread(slot: slot, register: false).status, 0)
     XCTAssertNil(host.completionGroup(thread: 3))
-    XCTAssertEqual(driver.fences.setCompletionThread(slot: other, register: true).status, 0)
+    XCTAssertEqual(driver.setCompletionThread(slot: other, register: true).status, 0)
     XCTAssertEqual(host.completionGroup(thread: 3), 8)
 
     // Neither a name that is not a slot nor a slot without Manage registers.
-    XCTAssertEqual(driver.fences.setCompletionThread(slot: driver.me, register: true).status, status(3))
-    XCTAssertEqual(driver.fences.setCompletionThread(slot: 0xdead, register: true).status, status(2))
+    XCTAssertEqual(driver.setCompletionThread(slot: driver.me, register: true).status, status(3))
+    XCTAssertEqual(driver.setCompletionThread(slot: 0xdead, register: true).status, status(2))
     XCTAssertEqual(host.completionGroup(thread: 3), 8)
 
     // A removed device takes no new thread, and its thread still stops.
     XCTAssertTrue(host.plug([function(1, group: 7)], reason: .surprise))
-    XCTAssertEqual(driver.fences.setCompletionThread(slot: other, register: true).status, status(70))
-    XCTAssertEqual(driver.fences.setCompletionThread(slot: other, register: false).status, 0)
+    XCTAssertEqual(driver.setCompletionThread(slot: other, register: true).status, status(70))
+    XCTAssertEqual(driver.setCompletionThread(slot: other, register: false).status, 0)
     XCTAssertNil(host.completionGroup(thread: 3))
   }
 
@@ -410,7 +423,7 @@ final class FenceSpaceTests: XCTestCase {
     let host = Host(slots: 4, fences: 2)
     var (driver, slot, memory, _) = driver(host)
     func make(_ k: inout FenceKernel, _ s: UInt64, _ m: UInt64, _ offset: UInt64 = 0) -> UInt64 {
-      k.fences.createFence(slot: s, memory: m, offset: offset, initial: 0).status
+      k.createFence(slot: s, memory: m, offset: offset, initial: 0).status
     }
     XCTAssertEqual(make(&driver, slot, memory, 4), status(1))
     XCTAssertEqual(make(&driver, slot, memory, 64), status(1), "a word past the object")
@@ -447,7 +460,7 @@ final class FenceSpaceTests: XCTestCase {
     let memory = driver.memory(words: 2).name
     XCTAssertNotEqual(driver.fence(slot, memory), 0)
     XCTAssertEqual(
-      driver.fences.createFence(slot: slot, memory: memory, offset: 8, initial: 0).status,
+      driver.createFence(slot: slot, memory: memory, offset: 8, initial: 0).status,
       status(30))
     host.drainFences()
     XCTAssertEqual(host.fences.pointee.fenceCount, 1)

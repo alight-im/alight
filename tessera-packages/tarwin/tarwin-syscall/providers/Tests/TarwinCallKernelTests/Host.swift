@@ -58,6 +58,13 @@ final class Host: @unchecked Sendable {
   private(set) var started: [UInt64] = []
   private(set) var policies: [(thread: UInt64, policy: ThreadPolicy)] = []
   private var reservations: Set<UInt64> = []
+  /// The reservations of threads whose stacks the kernel built, by thread:
+  /// the whole reservation, guard first. `regionRefusal` is what the address
+  /// space answers the next reservation with instead.
+  private(set) var regions: [UInt64: (guardBytes: UInt64, stack: Range<UInt64>, control: Range<UInt64>)] = [:]
+  private(set) var releasedRegions: [UInt64] = []
+  var regionRefusal: ThreadRegion?
+  private var nextRegion: UInt64 = 0x9000_0000
   /// What the machine answers the next `prepareProcess` with instead of an
   /// image, and the storage an image is given.
   var imageRefusal: ProcessPreparation?
@@ -316,14 +323,56 @@ final class Host: @unchecked Sendable {
     defer { condition.unlock() }
     let stack = launch.stackBase..<launch.stackBase + launch.stackSize
     let guardStart = launch.stackBase - min(launch.stackBase, ThreadLaunch.minimumGuardBytes)
+    // A stack the kernel built is found by its thread; one the caller mapped
+    // is looked for among the caller's mappings.
+    if let region = regions[thread] {
+      guard region.stack == stack, region.guardBytes >= ThreadLaunch.minimumGuardBytes,
+        region.control.contains(launch.threadControlBlock)
+      else { return .invalidArgument }
+    } else {
+      guard mapped(stack, guardStart, launch) else { return .invalidArgument }
+    }
+    guard !stacksExhausted else { return .outOfMemory }
+    prepared.append((thread, launch.shadowBytes))
+    return .ready
+  }
+
+  private func mapped(_ stack: Range<UInt64>, _ guardStart: UInt64, _ launch: ThreadLaunch) -> Bool {
     guard writable.contains(where: { $0.contains(stack.lowerBound) && $0.upperBound >= stack.upperBound }),
       launch.stackBase >= ThreadLaunch.minimumGuardBytes,
       !writable.contains(where: { $0.overlaps(guardStart..<launch.stackBase) }),
       writable.contains(where: { $0.contains(launch.threadControlBlock) })
-    else { return .invalidArgument }
-    guard !stacksExhausted else { return .outOfMemory }
-    prepared.append((thread, launch.shadowBytes))
-    return .ready
+    else { return false }
+    return true
+  }
+
+  fileprivate func reserve(_ thread: UInt64, _ guardBytes: UInt64, _ stack: UInt64, _ control: UInt64)
+    -> ThreadRegion
+  {
+    condition.lock()
+    defer { condition.unlock() }
+    if let regionRefusal { return regionRefusal }
+    let base = nextRegion
+    nextRegion += guardBytes + stack + control
+    let low = base + guardBytes
+    regions[thread] = (guardBytes, low..<low + stack, low + stack..<low + stack + control)
+    return .reserved(base: base)
+  }
+
+  fileprivate func release(region thread: UInt64) {
+    condition.lock()
+    defer { condition.unlock() }
+    guard regions.removeValue(forKey: thread) != nil else { return }
+    releasedRegions.append(thread)
+  }
+
+  func regionEvents() -> (
+    live: [UInt64: (guardBytes: UInt64, stack: Range<UInt64>, control: Range<UInt64>)],
+    released: [UInt64]
+  ) {
+    condition.lock()
+    defer { condition.unlock() }
+    return (regions, releasedRegions)
   }
 
   func imageEvents() -> (
@@ -605,6 +654,18 @@ extension Host.Machine: ExceptionMachine {
   func recordCrash(_ message: borrowing ExceptionMessage) {
     let entry = (message.threadKoid, message.faultingAddress, message.tirRuntimeCode)
     host.record { $0.crashes.append(entry) }
+  }
+}
+
+extension Host.Machine: ThreadSpawnMachine {
+  var pageBytes: UInt64 { 4096 }
+  var defaultStackBytes: UInt64 { 512 * 1024 }
+  func reserveThreadRegion(
+    for thread: UInt64, guardBytes: UInt64, stackBytes: UInt64, controlBytes: UInt64,
+    of process: UnsafeMutablePointer<ProcessCallState>
+  ) -> ThreadRegion { host.reserve(thread, guardBytes, stackBytes, controlBytes) }
+  func releaseThreadRegion(for thread: UInt64, of process: UnsafeMutablePointer<ProcessCallState>) {
+    host.release(region: thread)
   }
 }
 

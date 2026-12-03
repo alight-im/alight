@@ -9,6 +9,10 @@ public enum ThreadSpawnOutcome {
   case quotaExceeded
   case notEntitled
   case unsupported
+  /// The class asked for is above the job's QoS ceiling (Tarwin §11.1).
+  case denied
+  /// The calling process is exiting and takes no new thread (Tarwin §11.5).
+  case badState
 }
 
 /// Kernel boundary for Thread.spawn. The implementation owns machine-context
@@ -89,6 +93,8 @@ public struct ThreadSpawnCalls<C: ThreadSpawnContext>: CallProvider {
       case .quotaExceeded: return Self.error(32)
       case .notEntitled: return Self.error(5)
       case .unsupported: return Self.error(10)
+      case .denied: return Self.error(4)
+      case .badState: return Self.error(23)
       }
     }
   }

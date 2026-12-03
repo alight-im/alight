@@ -1321,6 +1321,53 @@ final class HostedMachineBenchmarks: XCTestCase {
     assertFlat("receive and read with the interrupt enabled", small: small.2, large: large.2)
   }
 
+  func testFramebufferDoesNotGrowWithTheDisplayMappingsOrCPUs() throws {
+    func measure(cpus: Int, width: UInt32, height: UInt32, mappings: Int) throws -> (
+      Double, Double, Double, Double
+    ) {
+      let domain = try XCTUnwrap(HostedResetDomain(reservedBytes: 0))
+      let mode = try XCTUnwrap(HostedFramebufferMode(width: width, height: height))
+      let framebuffer = try XCTUnwrap(domain.installFramebuffer(mode: mode))
+      let machine = try XCTUnwrap(HostedMachine(cpuCount: cpus, resetDomain: domain))
+      var base: UInt64 = 0
+      for _ in 0..<mappings { base = try XCTUnwrap(machine.mapFramebuffer()).base }
+      let last = try XCTUnwrap(framebuffer.offset(x: width - 1, y: height - 1))
+      return try XCTUnwrap(machine.run(cpu: cpus - 1) {
+        var at: UInt64 = 0
+        // Pixels across the whole aperture, so its size is what is measured.
+        let step = last / 4 / 1_021 * 4 + 4
+        let store = nanosPerOperation(200_000) {
+          _ = machine.mmioStore(0x00FF_FFFF, to: base + at, width: 4)
+          at = at + step > last ? 0 : at + step
+        }
+        machine.mmioOrder()
+        let ordered = nanosPerOperation(100_000) {
+          _ = machine.mmioStore(0x0000_FF00, to: base + at, width: 4)
+          machine.mmioOrder()
+          at = at + step > last ? 0 : at + step
+        }
+        let load = nanosPerOperation(200_000) {
+          _ = machine.mmioLoad(base + at, width: 4)
+          at = at + step > last ? 0 : at + step
+        }
+        let area = HostedDisplayArea(x: width - 8, y: height - 8, width: 8, height: 8)
+        let view = nanosPerOperation(100_000) {
+          _ = framebuffer.pixel(x: width - 1, y: height - 1)
+          _ = framebuffer.countPixels(in: area, otherThan: .black)
+        }
+        return (store, ordered, load, view)
+      })
+    }
+    let small = try measure(cpus: 1, width: 16, height: 16, mappings: 1)
+    let large = try measure(
+      cpus: HostedMachine.maximumCPUCount, width: 7_680, height: 4_320,
+      mappings: HostedMachine.maximumDeviceMappings)
+    assertFlat("write-combined store of a pixel", small: small.0, large: large.0)
+    assertFlat("store of a pixel and the ordering barrier", small: small.1, large: large.1)
+    assertFlat("load of a pixel", small: small.2, large: large.2)
+    assertFlat("viewing a pixel and a glyph cell", small: small.3, large: large.3)
+  }
+
   func testSharedAddressingDoesNotGrowWithBindingsDevicesOrMappings() throws {
     func measure(devices: Int, pasids: Int, pages: Int) throws -> (Double, Double, Double, Double) {
       let machine = try XCTUnwrap(HostedMachine(cpuCount: 1, lineCount: 0))

@@ -42,18 +42,19 @@ extension Host {
 /// over the kernel context, beside the device and handle calls.
 struct MemoryKernel {
   var base: DoorbellKernel
-  var memory: DeviceMemory
+  var memory: DeviceMemoryCalls<DeviceMemory>
   var host: Host { base.host }
 
   init(_ host: Host, _ process: UnsafeMutablePointer<ProcessCallState>) {
     base = DoorbellKernel(host, process)
-    memory = DeviceMemory(
-      calls: host.context(process, thread: 0), space: UnsafePointer(host.deviceMemory))
+    memory = DeviceMemoryCalls(
+      DeviceMemory(
+        calls: host.context(process, thread: 0), space: UnsafePointer(host.deviceMemory)))
   }
   mutating func describe(_ range: UInt64, _ client: UInt64, _ offset: UInt64, _ bytes: UInt64)
     -> CallResult
   {
-    memory.describeMemory(range: range, client: client, offset: offset, bytes: bytes)
+    memory.call(TarwinCall.mmioRangeDescribeMemory, [range, client, offset, bytes])
   }
   /// Describe and expect success; the memory's name.
   mutating func described(
@@ -67,13 +68,13 @@ struct MemoryKernel {
   mutating func map(_ range: UInt64, _ name: UInt64, _ client: UInt64, writable: Bool = true)
     -> CallResult
   {
-    memory.mapMemory(range: range, memory: name, client: client, writable: writable)
+    memory.call(TarwinCall.mmioRangeMapMemory, [range, name, client, writable ? 1 : 0])
   }
   mutating func unmap(_ range: UInt64, _ mapping: UInt64) -> UInt64 {
-    memory.unmapMemory(range: range, mapping: mapping).status
+    memory.call(TarwinCall.mmioRangeUnmapMemory, [range, mapping]).status
   }
   mutating func release(_ range: UInt64, _ name: UInt64) -> UInt64 {
-    memory.releaseMemory(range: range, memory: name).status
+    memory.call(TarwinCall.mmioRangeReleaseMemory, [range, name]).status
   }
 }
 

@@ -2,6 +2,7 @@ import TarwinABI
 import TarwinCallKernel
 import TarwinDevice
 import TarwinDeviceKernel
+import TarwinGPU
 import TarwinObject
 import TarwinObjectCalls
 import TarwinSyscall
@@ -12,9 +13,10 @@ private func failure(_ code: UInt32) -> CallResult { CallResult(status: syscallS
 /// The kernel's context for the device-local memory of a GPU or accelerator
 /// driver's thread (Tarwin §22.1): the native call context of its process,
 /// the device space whose slots own the memory apertures, and the kernel's
-/// device memory space. The four operations have no call number (the
-/// extensions bank names none; decision GP-054); a kernel reaches them from
-/// whatever entry it gives its drivers, and calls
+/// device memory space. The four operations are the calls
+/// `MmioRange.describeMemory`, `releaseMemory`, `mapMemory` and
+/// `unmapMemory` (decision GP-060), which a kernel serves by registering
+/// `DeviceMemoryCalls` over this context; it calls
 /// `KernelDeviceMemorySpace.revoke(group:)` from its group teardown's
 /// `revokeMaps` and `KernelDeviceMemorySpace.withdraw(client:)` when a
 /// process's address space goes.
@@ -209,3 +211,7 @@ public struct KernelGpuMemoryContext<M: DeviceMemoryCallMachine> {
     return code == 0 ? CallResult() : failure(code)
   }
 }
+
+/// The four device-local memory calls of the calling thread (decision
+/// GP-060). A kernel registers `DeviceMemoryCalls(memory)`.
+extension KernelGpuMemoryContext: DeviceMemoryCallContext {}

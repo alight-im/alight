@@ -60,6 +60,8 @@ public final class HostedResetDomain: @unchecked Sendable {
   var runtimeServicesSlot: HostedRuntimeServices?
   /// The DICE secure element (`SecureElement.swift`), once installed.
   var secureElementSlot: HostedSecureElement?
+  /// The firmware framebuffer (`FirmwareFramebuffer.swift`), once installed.
+  var framebufferSlot: HostedFramebuffer?
   var machineClock: HostedCounterState?
   var entries: UInt64 = 0
   var entry: HostedKernelEntry?
@@ -166,6 +168,7 @@ public final class HostedResetDomain: @unchecked Sendable {
     rootOfTrust.platformReset()
     errorStoreSlot?.platformReset(at: counter, cold: kind == .cold)
     secureElementSlot?.platformReset(at: counter)
+    framebufferSlot?.platformReset()
     if kind == .cold, let region { region.initializeMemory(as: UInt8.self, repeating: 0, count: reservedBytes) }
     // The real-time clock is battery-backed: it counts on through either.
     settleRealTime(at: counter)
