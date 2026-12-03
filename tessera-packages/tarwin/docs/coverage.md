@@ -64,7 +64,9 @@ changing the release-blocked status.
   machine time before initialization, rejects machine-shape mismatch and
   starts secondary CPUs in the scheduler idle context. Lifecycle jetsam and
   job-kill termination lookup now run inside one object read epoch, so a
-  recycled process slot cannot redirect termination to a later occupant.
+  recycled process slot cannot redirect termination to a later occupant;
+  deferred standing and footprint-violation work uses the same exact-live
+  barrier for its constant task-space access.
 - IPC, LibTessera and hosted user-mode evidence: failed early-service
   bootstrap closes channel-pair and endpoint ownership exactly. The hosted
   Mach surface covers send-possible notifications and receive queue limits;

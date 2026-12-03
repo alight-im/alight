@@ -87,12 +87,16 @@ one-more installation and one-deeper backing are refused whole, process-exit
 drain and last-handle accounting are exact, and simultaneous process owners
 on separate hosted processors exercise the boundary without overcommit;
 sections 32 and 34),
-18262 (the already centrally recorded TA-019 job-kill termination fix lands:
-lifecycle jetsam lookup and the task-space termination attempt run inside
-one object-space read epoch, so a process that exits and finishes cleanup
-concurrently cannot have its fixed slot recycled beneath the attribution
-edge and an out-of-memory claimant cannot kill a later occupant; sections 9
-and 11),
+18262 (terminal-standing job-kill attribution gains the object-space read
+epoch TA-019 gave memory-pressure jetsam, copied centrally as TA-020: the
+exact token generation is proved live inside the epoch, the fixed process
+slot cannot be recycled beneath the task-space termination attempt, and a
+process that exits first loses the first-claimant race rather than letting
+`jobKilled` hit a later occupant. Deferred lifecycle worker access uses the
+same exact-live gate for its constant task-space access, copied centrally
+as TA-021, so a queued standing drain or footprint-violation retry cannot
+read or charge the next process admitted into a recycled slot; sections 9,
+11 and 13),
 and 18264 (LD-138's per-train image instance cache gains direct ownership
 evidence: two loads of one image under one train share one instance, the
 same image under another train is another instance, eviction occurs only at
@@ -113,7 +117,8 @@ now records this evidence and the implementation-decision copy is recorded
 in its own file.
 
 Decision-log integrity in this increment: SE-094 is copied from
-`tarwin-security/decisions.md`. TA-019 was already present in the central
+`tarwin-security/decisions.md`, and TA-020 and TA-021 are copied from
+`tarwin-task/decisions.md`. TA-019 was already present in the central
 ledger from the preceding audit increment, so it is not copied twice.
 IP-102, AX-073, AA-086, DV-159 and RC-026 are recorded centrally from the
 implementation because no separate package decision row exists. No other
