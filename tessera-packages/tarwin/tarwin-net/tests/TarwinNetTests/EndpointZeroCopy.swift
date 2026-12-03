@@ -213,7 +213,7 @@ final class EndpointZeroCopyTests: XCTestCase {
   }
 
   private func bufferVector(address: UInt64, length: Int) -> [UInt8] {
-    le64(address) + le64(UInt64(length)) + [UInt8](repeating: 0, count: 8)
+    le64(address) + le64(UInt64(length))
   }
 
   private func invoke(

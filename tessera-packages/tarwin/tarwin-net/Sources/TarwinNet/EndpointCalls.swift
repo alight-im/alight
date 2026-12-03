@@ -545,8 +545,8 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
   private mutating func send(_ words: UnsafeBufferPointer<UInt64>) -> CallResult {
     let count = words[2], flags = words[3]
     guard count >= 1, count <= 64, flags & ~7 == 0 else { return endpointCallError(1) }
-    guard count <= UInt64(Int.max / 24),
-      let vector = context.copyIn(address: words[1], bytes: Int(count) * 24)
+    guard count <= UInt64(Int.max / bufferEntryBytes),
+      let vector = context.copyIn(address: words[1], bytes: Int(count) * bufferEntryBytes)
     else { return endpointCallError(1) }
     guard let allSpans = decodeBufferVector(vector, count: Int(count)) else { return endpointCallError(1) }
     let total = UInt64(allSpans.reduce(0) { $0 + $1.length })
@@ -725,8 +725,8 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
   private mutating func receive(_ words: UnsafeBufferPointer<UInt64>) -> CallResult {
     let count = words[2], flags = words[3]
     guard count >= 1, count <= 64, flags & ~3 == 0 else { return endpointCallError(1) }
-    guard count <= UInt64(Int.max / 24),
-      let vector = context.copyIn(address: words[1], bytes: Int(count) * 24)
+    guard count <= UInt64(Int.max / bufferEntryBytes),
+      let vector = context.copyIn(address: words[1], bytes: Int(count) * bufferEntryBytes)
     else { return endpointCallError(1) }
     guard let spans = decodeBufferVector(vector, count: Int(count)) else { return endpointCallError(1) }
     let peek = flags & 1 != 0, waitAll = flags & 2 != 0
@@ -827,8 +827,8 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
   private mutating func sendTo(_ words: UnsafeBufferPointer<UInt64>) -> CallResult {
     let count = words[2], flags = words[4]
     guard count >= 1, count <= 64, flags & ~7 == 0 else { return endpointCallError(1) }
-    guard count <= UInt64(Int.max / 24),
-      let vector = context.copyIn(address: words[1], bytes: Int(count) * 24),
+    guard count <= UInt64(Int.max / bufferEntryBytes),
+      let vector = context.copyIn(address: words[1], bytes: Int(count) * bufferEntryBytes),
       let allSpans = decodeBufferVector(vector, count: Int(count)),
       let rawAddress = context.copyIn(address: words[3], bytes: 32),
       let address = decodeNetAddress(rawAddress)
@@ -1080,8 +1080,8 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
   private mutating func receiveFrom(_ words: UnsafeBufferPointer<UInt64>) -> CallResult {
     let count = words[2], flags = words[4]
     guard count >= 1, count <= 64, flags & ~3 == 0 else { return endpointCallError(1) }
-    guard count <= UInt64(Int.max / 24),
-      let vector = context.copyIn(address: words[1], bytes: Int(count) * 24),
+    guard count <= UInt64(Int.max / bufferEntryBytes),
+      let vector = context.copyIn(address: words[1], bytes: Int(count) * bufferEntryBytes),
       let spans = decodeBufferVector(vector, count: Int(count))
     else { return endpointCallError(1) }
     let peek = flags & 1 != 0
@@ -1124,7 +1124,7 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
       let vectorCount = UInt64(records[base + 8]) | UInt64(records[base + 9]) << 8
         | UInt64(records[base + 10]) << 16 | UInt64(records[base + 11]) << 24
       guard vectorCount >= 1, vectorCount <= 64,
-        let vector = context.copyIn(address: buffersPtr, bytes: Int(vectorCount) * 24),
+        let vector = context.copyIn(address: buffersPtr, bytes: Int(vectorCount) * bufferEntryBytes),
         let allSpans = decodeBufferVector(vector, count: Int(vectorCount)),
         let timed = Self.takeTransmitTime(allSpans, flags: flags, context: context)
       else { return endpointCallError(1) }
@@ -1241,7 +1241,7 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
       let vectorCount = UInt64(records[base + 8]) | UInt64(records[base + 9]) << 8
         | UInt64(records[base + 10]) << 16 | UInt64(records[base + 11]) << 24
       guard vectorCount >= 1, vectorCount <= 64,
-        let vector = context.copyIn(address: buffersPtr, bytes: Int(vectorCount) * 24),
+        let vector = context.copyIn(address: buffersPtr, bytes: Int(vectorCount) * bufferEntryBytes),
         let spans = decodeBufferVector(vector, count: Int(vectorCount))
       else { return endpointCallError(1) }
       slots.append(
@@ -1689,24 +1689,27 @@ final class SendSpans {
   }
 }
 
-/// Decode a §2.1 Buffer vector: stride 24, address u64 @0, length in the
-/// low eight bytes of the UNumber @8. Rejects wild lengths rather than
-/// truncating silently — the copy that follows must cover exact spans.
+/// The bytes of one entry of a buffer list in caller memory (decision
+/// LT-023): the address in the first eight, the length in the next eight,
+/// both little-endian. It is the layout LibTessera encodes and the one the
+/// entry check of these calls (`TarwinKernelCalls.EndpointIoCalls`) admits.
+let bufferEntryBytes = 16
+
+/// Decode a buffer list (`[Buffer]`, and the list a `Datagram` points at).
+/// Rejects wild lengths rather than truncating silently: the copy that
+/// follows must cover exact spans.
 func decodeBufferVector(_ bytes: [UInt8], count: Int) -> [(address: UInt64, length: Int)]? {
-  guard bytes.count >= count * 24 else { return nil }
+  guard count >= 0, count <= bytes.count / bufferEntryBytes else { return nil }
   var spans: [(address: UInt64, length: Int)] = []
+  spans.reserveCapacity(count)
   var total: UInt64 = 0
   for i in 0..<count {
-    let base = i * 24
+    let base = i * bufferEntryBytes
     var address: UInt64 = 0
     for j in 0..<8 { address |= UInt64(bytes[base + j]) << UInt64(j * 8) }
     var length: UInt64 = 0
     for j in 0..<8 { length |= UInt64(bytes[base + 8 + j]) << UInt64(j * 8) }
-    // the upper half of UNumber must be zero: lengths beyond 2^64 do not
-    // exist, and a nonzero high word means the caller passed something
-    // other than a Buffer vector.
-    guard bytes[(base + 16)..<(base + 24)].allSatisfy({ $0 == 0 }) else { return nil }
-    guard length <= UInt64(Int.max), length <= 1 << 30 else { return nil }
+    guard length <= 1 << 30 else { return nil }
     total &+= length
     guard total <= 1 << 31 else { return nil }
     if length > 0, address == 0 { return nil }

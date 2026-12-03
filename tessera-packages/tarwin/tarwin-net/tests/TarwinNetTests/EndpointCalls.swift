@@ -271,7 +271,6 @@ final class EndpointCallsTests: XCTestCase {
       var out: [UInt8] = []
       for j in 0..<8 { out.append(UInt8((address >> UInt64(j * 8)) & 0xff)) }
       for j in 0..<8 { out.append(UInt8((UInt64(length) >> UInt64(j * 8)) & 0xff)) }
-      out.append(contentsOf: [UInt8](repeating: 0, count: 8))
       return out
     }
     func drive(_ ticks: ClosedRange<UInt64>) {
@@ -340,7 +339,6 @@ final class EndpointCallsTests: XCTestCase {
       var out: [UInt8] = []
       for j in 0..<8 { out.append(UInt8((address >> UInt64(j * 8)) & 0xff)) }
       for j in 0..<8 { out.append(UInt8((UInt64(length) >> UInt64(j * 8)) & 0xff)) }
-      out.append(contentsOf: [UInt8](repeating: 0, count: 8))
       return out
     }
     func drive(_ ticks: ClosedRange<UInt64>) {
@@ -829,13 +827,12 @@ final class EndpointStreamIoTests: XCTestCase {
     }
   }
 
-  /// Encode a §2.1 Buffer vector: stride 24, address @0, length low-half @8.
+  /// Encode a buffer list: 16 bytes an entry, address @0, length @8.
   private func vector(_ spans: [(UInt64, Int)]) -> [UInt8] {
     var out: [UInt8] = []
     for (address, length) in spans {
       for j in 0..<8 { out.append(UInt8((address >> UInt64(j * 8)) & 0xff)) }
       for j in 0..<8 { out.append(UInt8((UInt64(length) >> UInt64(j * 8)) & 0xff)) }
-      out.append(contentsOf: [UInt8](repeating: 0, count: 8))
     }
     return out
   }
@@ -1150,7 +1147,6 @@ final class EndpointInfoTests: XCTestCase {
     var vector: [UInt8] = []
     for j in 0..<8 { vector.append(UInt8((UInt64(0x7000) >> UInt64(j * 8)) & 0xff)) }
     for j in 0..<8 { vector.append(UInt8((UInt64(message.count) >> UInt64(j * 8)) & 0xff)) }
-    vector.append(contentsOf: [UInt8](repeating: 0, count: 8))
     ctx.userMemory[0x7200] = vector
     _ = invoke(TarwinCall.endpointSend, [client.first, 0x7200, 1, 0, 55, 99])
     for tick: UInt64 in 20...40 {
@@ -1166,7 +1162,6 @@ final class EndpointInfoTests: XCTestCase {
     var rvector: [UInt8] = []
     for j in 0..<8 { rvector.append(UInt8((UInt64(0x5000) >> UInt64(j * 8)) & 0xff)) }
     for j in 0..<8 { rvector.append(UInt8((UInt64(32) >> UInt64(j * 8)) & 0xff)) }
-    rvector.append(contentsOf: [UInt8](repeating: 0, count: 8))
     ctx.userMemory[0x6000] = rvector
     _ = invoke(TarwinCall.endpointReceive, [ctx.lastChildHandle, 0x6000, 1, 0, 55, 100])
     for tick: UInt64 in 41...60 {
@@ -1227,7 +1222,6 @@ final class EndpointShutdownProviderTests: XCTestCase {
     var vector: [UInt8] = []
     for j in 0..<8 { vector.append(UInt8((UInt64(0x5000) >> UInt64(j * 8)) & 0xff)) }
     for j in 0..<8 { vector.append(UInt8((UInt64(16) >> UInt64(j * 8)) & 0xff)) }
-    vector.append(contentsOf: [UInt8](repeating: 0, count: 8))
     ctx.userMemory[0x6000] = vector
     _ = [endpoints.server, 0x6000, 1, 0, 55, 601].withUnsafeBufferPointer {
       provider.invoke(number: TarwinCall.endpointReceive, words: $0)
@@ -1261,7 +1255,6 @@ final class EndpointShutdownProviderTests: XCTestCase {
     var vector: [UInt8] = []
     for j in 0..<8 { vector.append(UInt8((UInt64(0x5000) >> UInt64(j * 8)) & 0xff)) }
     for j in 0..<8 { vector.append(UInt8((UInt64(16) >> UInt64(j * 8)) & 0xff)) }
-    vector.append(contentsOf: [UInt8](repeating: 0, count: 8))
     ctx.userMemory[0x6000] = vector
     _ = [endpoints.client, 0x6000, 1, 0, 55, 602].withUnsafeBufferPointer {
       provider.invoke(number: TarwinCall.endpointReceive, words: $0)
@@ -1304,7 +1297,6 @@ final class EndpointShutdownProviderTests: XCTestCase {
     var vector: [UInt8] = []
     for j in 0..<8 { vector.append(UInt8((UInt64(0x7000) >> UInt64(j * 8)) & 0xff)) }
     for j in 0..<8 { vector.append(UInt8((UInt64(payload.count) >> UInt64(j * 8)) & 0xff)) }
-    vector.append(contentsOf: [UInt8](repeating: 0, count: 8))
     ctx.userMemory[0x7200] = vector
     _ = [endpoints.client, 0x7200, 1, 0, 55, 603].withUnsafeBufferPointer {
       provider.invoke(number: TarwinCall.endpointSend, words: $0)
@@ -1351,7 +1343,6 @@ final class EndpointDatagramProviderTests: XCTestCase {
     for (address, length) in spans {
       for j in 0..<8 { out.append(UInt8((address >> UInt64(j * 8)) & 0xff)) }
       for j in 0..<8 { out.append(UInt8((UInt64(length) >> UInt64(j * 8)) & 0xff)) }
-      out.append(contentsOf: [UInt8](repeating: 0, count: 8))
     }
     return out
   }
@@ -1994,7 +1985,6 @@ final class EndpointManyProviderTests: XCTestCase {
     for (address, length) in spans {
       for j in 0..<8 { out.append(UInt8((address >> UInt64(j * 8)) & 0xff)) }
       for j in 0..<8 { out.append(UInt8((UInt64(length) >> UInt64(j * 8)) & 0xff)) }
-      out.append(contentsOf: [UInt8](repeating: 0, count: 8))
     }
     return out
   }
@@ -2301,7 +2291,6 @@ final class EndpointDispatchTests: XCTestCase {
     for (address, length) in spans {
       for j in 0..<8 { out.append(UInt8((address >> UInt64(j * 8)) & 0xff)) }
       for j in 0..<8 { out.append(UInt8((UInt64(length) >> UInt64(j * 8)) & 0xff)) }
-      out.append(contentsOf: [UInt8](repeating: 0, count: 8))
     }
     return out
   }
@@ -2489,7 +2478,6 @@ final class EndpointTimestampTests: XCTestCase {
     for (address, length) in spans {
       for j in 0..<8 { out.append(UInt8((address >> UInt64(j * 8)) & 0xff)) }
       for j in 0..<8 { out.append(UInt8((UInt64(length) >> UInt64(j * 8)) & 0xff)) }
-      out.append(contentsOf: [UInt8](repeating: 0, count: 8))
     }
     return out
   }
@@ -2588,7 +2576,6 @@ final class EndpointHopLimitTests: XCTestCase {
     for (address, length) in spans {
       for j in 0..<8 { out.append(UInt8((address >> UInt64(j * 8)) & 0xff)) }
       for j in 0..<8 { out.append(UInt8((UInt64(length) >> UInt64(j * 8)) & 0xff)) }
-      out.append(contentsOf: [UInt8](repeating: 0, count: 8))
     }
     return out
   }
@@ -2797,7 +2784,6 @@ final class EndpointTosTests: XCTestCase {
     for (address, length) in spans {
       for j in 0..<8 { out.append(UInt8((address >> UInt64(j * 8)) & 0xff)) }
       for j in 0..<8 { out.append(UInt8((UInt64(length) >> UInt64(j * 8)) & 0xff)) }
-      out.append(contentsOf: [UInt8](repeating: 0, count: 8))
     }
     return out
   }
@@ -2851,7 +2837,6 @@ final class EndpointBroadcastTests: XCTestCase {
     for (address, length) in spans {
       for j in 0..<8 { out.append(UInt8((address >> UInt64(j * 8)) & 0xff)) }
       for j in 0..<8 { out.append(UInt8((UInt64(length) >> UInt64(j * 8)) & 0xff)) }
-      out.append(contentsOf: [UInt8](repeating: 0, count: 8))
     }
     return out
   }
@@ -2927,7 +2912,6 @@ final class EndpointUdpConnectTests: XCTestCase {
     for (address, length) in spans {
       for j in 0..<8 { out.append(UInt8((address >> UInt64(j * 8)) & 0xff)) }
       for j in 0..<8 { out.append(UInt8((UInt64(length) >> UInt64(j * 8)) & 0xff)) }
-      out.append(contentsOf: [UInt8](repeating: 0, count: 8))
     }
     return out
   }
@@ -3030,7 +3014,6 @@ final class EndpointCloseCancellationTests: XCTestCase {
     var vector: [UInt8] = []
     for j in 0..<8 { vector.append(UInt8((UInt64(0x5000) >> UInt64(j * 8)) & 0xff)) }
     for j in 0..<8 { vector.append(UInt8((UInt64(16) >> UInt64(j * 8)) & 0xff)) }
-    vector.append(contentsOf: [UInt8](repeating: 0, count: 8))
     ctx.userMemory[0x6000] = vector
     ctx.userMemory[0x5000] = [UInt8](repeating: 0, count: 32)
     _ = invoke(TarwinCall.endpointReceive, [client.first, 0x6000, 1, 0, 55, 777])
@@ -3242,7 +3225,6 @@ final class EndpointDatagramErrorTests: XCTestCase {
     for (address, length) in spans {
       for j in 0..<8 { out.append(UInt8((address >> UInt64(j * 8)) & 0xff)) }
       for j in 0..<8 { out.append(UInt8((UInt64(length) >> UInt64(j * 8)) & 0xff)) }
-      out.append(contentsOf: [UInt8](repeating: 0, count: 8))
     }
     return out
   }
@@ -3434,7 +3416,6 @@ final class EndpointMulticastLoopTests: XCTestCase {
     for (address, length) in spans {
       for j in 0..<8 { out.append(UInt8((address >> UInt64(j * 8)) & 0xff)) }
       for j in 0..<8 { out.append(UInt8((UInt64(length) >> UInt64(j * 8)) & 0xff)) }
-      out.append(contentsOf: [UInt8](repeating: 0, count: 8))
     }
     return out
   }
@@ -3550,7 +3531,6 @@ final class EndpointMulticastReplicationTests: XCTestCase {
     for (address, length) in spans {
       for j in 0..<8 { out.append(UInt8((address >> UInt64(j * 8)) & 0xff)) }
       for j in 0..<8 { out.append(UInt8((UInt64(length) >> UInt64(j * 8)) & 0xff)) }
-      out.append(contentsOf: [UInt8](repeating: 0, count: 8))
     }
     return out
   }
@@ -3652,7 +3632,6 @@ final class EndpointCancelTests: XCTestCase {
     var vector: [UInt8] = []
     for j in 0..<8 { vector.append(UInt8((UInt64(0x5000) >> UInt64(j * 8)) & 0xff)) }
     for j in 0..<8 { vector.append(UInt8((UInt64(32) >> UInt64(j * 8)) & 0xff)) }
-    vector.append(contentsOf: [UInt8](repeating: 0, count: 8))
     ctx.userMemory[0x6000] = vector
     _ = invoke(TarwinCall.endpointReceive, [pair.1, 0x6000, 1, 0, 55, 555])
     // a non-matching key cancels nothing
@@ -3688,7 +3667,6 @@ final class EndpointCancelTests: XCTestCase {
       var out: [UInt8] = []
       for j in 0..<8 { out.append(UInt8((address >> UInt64(j * 8)) & 0xff)) }
       for j in 0..<8 { out.append(UInt8((UInt64(length) >> UInt64(j * 8)) & 0xff)) }
-      out.append(contentsOf: [UInt8](repeating: 0, count: 8))
       return out
     }
     func drive(_ ticks: ClosedRange<UInt64>) {
@@ -3782,7 +3760,6 @@ final class EndpointSignalTests: XCTestCase {
     var vector: [UInt8] = []
     for j in 0..<8 { vector.append(UInt8((UInt64(0x5000) >> UInt64(j * 8)) & 0xff)) }
     for j in 0..<8 { vector.append(UInt8((UInt64(16) >> UInt64(j * 8)) & 0xff)) }
-    vector.append(contentsOf: [UInt8](repeating: 0, count: 8))
     ctx.userMemory[0x6000] = vector
     _ = invoke(TarwinCall.endpointReceive, [ctx.lastChildHandle, 0x6000, 1, 0, 55, 601])
     _ = [client.first, UInt64(1)].withUnsafeBufferPointer {
@@ -3880,7 +3857,6 @@ final class EndpointMulticastTtlWireTests: XCTestCase {
     for (address, length) in spans {
       for j in 0..<8 { out.append(UInt8((address >> UInt64(j * 8)) & 0xff)) }
       for j in 0..<8 { out.append(UInt8((UInt64(length) >> UInt64(j * 8)) & 0xff)) }
-      out.append(contentsOf: [UInt8](repeating: 0, count: 8))
     }
     return out
   }
@@ -3959,7 +3935,6 @@ final class EndpointV6Tests: XCTestCase {
     for (address, length) in spans {
       for j in 0..<8 { out.append(UInt8((address >> UInt64(j * 8)) & 0xff)) }
       for j in 0..<8 { out.append(UInt8((UInt64(length) >> UInt64(j * 8)) & 0xff)) }
-      out.append(contentsOf: [UInt8](repeating: 0, count: 8))
     }
     return out
   }
@@ -4076,7 +4051,6 @@ final class EndpointQosTests: XCTestCase {
     for word in [address, UInt64(length)] {
       for shift in stride(from: 0, to: 64, by: 8) { out.append(UInt8(word >> UInt64(shift) & 0xff)) }
     }
-    out.append(contentsOf: [UInt8](repeating: 0, count: 8))
     return out
   }
 
