@@ -632,7 +632,7 @@ final class MpPipeTests: XCTestCase {
     pipe.addSubflow(1, mss: 1000)
     let forged = MpAddAddr(
       echoing: false, addressId: 9, address: [10, 0, 0, 1], port: nil,
-      truncatedHmac: [1, 2, 3, 4, 5, 6, 7, 8])
+      truncatedHmac: [1, 2, 3, 4, 5, 6, 7, 8])!
     feedControl(&c, body: forged.encode(), at: 5)
     pipe.input(subflow: 1, connection: &c)
     XCTAssertTrue(pipe.drainControl().isEmpty)
@@ -650,7 +650,7 @@ final class MpPipeTests: XCTestCase {
       ownKey: serverKey, peerKey: clientKey, addressId: 9, address: [10, 0, 0, 1], port: nil,
       sha256: TarwinNet.sha256)
     let valid = MpAddAddr(
-      echoing: false, addressId: 9, address: [10, 0, 0, 1], port: nil, truncatedHmac: hmac)
+      echoing: false, addressId: 9, address: [10, 0, 0, 1], port: nil, truncatedHmac: hmac)!
     var body = valid.encode()
     body[0] |= 0x0e
     feedControl(&c, body: body, at: 5)
@@ -673,7 +673,7 @@ final class MpPipeTests: XCTestCase {
       let echo = MpAddAddr.decode(option.body)
     else { return XCTFail("missing ADD_ADDR echo") }
     XCTAssertEqual(echo, MpAddAddr(
-      echoing: true, addressId: 9, address: [10, 0, 0, 1], port: nil, truncatedHmac: []))
+      echoing: true, addressId: 9, address: [10, 0, 0, 1], port: nil, truncatedHmac: [])!)
     feedControl(&c, body: echo.encode(), at: 8)
     pipe.input(subflow: 1, connection: &c)
     XCTAssertFalse(pipe.hasPendingControl(1))
@@ -691,7 +691,7 @@ final class MpPipeTests: XCTestCase {
       ownKey: serverKey, peerKey: clientKey, addressId: 9, address: address, port: nil,
       sha256: TarwinNet.sha256)
     let body = MpAddAddr(
-      echoing: false, addressId: 9, address: address, port: nil, truncatedHmac: hmac).encode()
+      echoing: false, addressId: 9, address: address, port: nil, truncatedHmac: hmac)!.encode()
     feedControl(&first, body: body, at: 5)
     pipe.input(subflow: 1, connection: &first)
     pipe.removeSubflow(1)
@@ -716,7 +716,7 @@ final class MpPipeTests: XCTestCase {
         ownKey: serverKey, peerKey: clientKey, addressId: 9, address: address, port: nil,
         sha256: TarwinNet.sha256)
       return MpAddAddr(
-        echoing: false, addressId: 9, address: address, port: nil, truncatedHmac: hmac).encode()
+        echoing: false, addressId: 9, address: address, port: nil, truncatedHmac: hmac)!.encode()
     }
     feedControl(&connection, body: advertisement(first), at: 5)
     pipe.input(subflow: 1, connection: &connection)
@@ -725,7 +725,7 @@ final class MpPipeTests: XCTestCase {
     pipe.input(subflow: 1, connection: &connection)
     XCTAssertTrue(pipe.drainControl().isEmpty)
     XCTAssertEqual(pipe.session.advertisedPeerAddresses(for: 9), [.init(address: first, port: 80)])
-    feedControl(&connection, body: MpRemoveAddr(addressIds: [3, 9]).encode(), at: 7)
+    feedControl(&connection, body: MpRemoveAddr(addressIds: [3, 9])!.encode(), at: 7)
     pipe.input(subflow: 1, connection: &connection)
     XCTAssertEqual(pipe.drainControl(), [.addressRemoved(ids: [9])])
     XCTAssertTrue(pipe.session.advertisedPeerAddresses(for: 9).isEmpty)
@@ -744,7 +744,7 @@ final class MpPipeTests: XCTestCase {
       ownKey: serverKey, peerKey: clientKey, addressId: 9, address: address, port: nil,
       sha256: TarwinNet.sha256)
     let body = MpAddAddr(
-      echoing: false, addressId: 9, address: address, port: nil, truncatedHmac: hmac).encode()
+      echoing: false, addressId: 9, address: address, port: nil, truncatedHmac: hmac)!.encode()
     feedControl(&connection, body: body, at: 5, timestamp: 52)
     pipe.input(subflow: 1, connection: &connection)
     var reply: TcpSegment?
@@ -758,7 +758,7 @@ final class MpPipeTests: XCTestCase {
 
     let v6 = MpAddAddr(
       echoing: false, addressId: 10, address: [UInt8](repeating: 1, count: 16),
-      port: 443, truncatedHmac: [UInt8](repeating: 1, count: 8)).encode()
+      port: 443, truncatedHmac: [UInt8](repeating: 1, count: 8))!.encode()
     var advertisement: TcpSegment?
     XCTAssertTrue(connection.sendMultipathControl(body: v6, at: 7) {
       advertisement = tcpSegment($0)
@@ -1343,7 +1343,7 @@ final class MpPipeTests: XCTestCase {
     var pipe = makePipe()
     pipe.addSubflow(1, mss: 1000)
     let prio = MpPrio(backup: true).encode()
-    let remove = MpRemoveAddr(addressIds: [3]).encode()
+    let remove = MpRemoveAddr(addressIds: [3])!.encode()
     var options: [UInt8] = []
     for body in [prio, remove] {
       options += [30, UInt8(2 + body.count)] + body
@@ -1366,7 +1366,7 @@ final class MpPipeTests: XCTestCase {
       localPort: connection.path.localPort, remotePort: connection.path.remotePort,
       localAddressId: 0, remoteAddressId: 7, active: true)
     XCTAssertTrue(pipe.attachSessionSubflow(subflow, id: 1))
-    feedControl(&connection, body: MpRemoveAddr(addressIds: [3, 7, 7]).encode(), at: 5)
+    feedControl(&connection, body: MpRemoveAddr(addressIds: [3, 7, 7])!.encode(), at: 5)
     pipe.input(subflow: 1, connection: &connection)
     XCTAssertEqual(pipe.drainControl(), [.addressRemoved(ids: [7])])
     XCTAssertEqual(pipe.session.subflowCount, 1)
@@ -1382,7 +1382,7 @@ final class MpPipeTests: XCTestCase {
     XCTAssertFalse(pipe.hasPendingControl(1))
     XCTAssertEqual(probe?.sequence, 1000)
     XCTAssertEqual(connection.state, .established)
-    feedControl(&connection, body: MpRemoveAddr(addressIds: [7]).encode(), at: 8)
+    feedControl(&connection, body: MpRemoveAddr(addressIds: [7])!.encode(), at: 8)
     pipe.input(subflow: 1, connection: &connection)
     XCTAssertTrue(pipe.drainControl().isEmpty)
   }
@@ -1396,7 +1396,7 @@ final class MpPipeTests: XCTestCase {
       localPort: connection.path.localPort, remotePort: connection.path.remotePort,
       localAddressId: 0, remoteAddressId: 7, active: true)
     XCTAssertTrue(pipe.attachSessionSubflow(subflow, id: 1))
-    feedControl(&connection, body: MpRemoveAddr(addressIds: [7]).encode(), at: 5)
+    feedControl(&connection, body: MpRemoveAddr(addressIds: [7])!.encode(), at: 5)
     pipe.input(subflow: 1, connection: &connection)
     XCTAssertTrue(pipe.hasPendingControl(1))
     connection.abort()
@@ -1421,7 +1421,7 @@ final class MpPipeTests: XCTestCase {
         localAddressId: 0, remoteAddressId: peerId, active: true)
       XCTAssertTrue(pipe.attachSessionSubflow(subflow, id: id))
     }
-    feedControl(&first, body: MpRemoveAddr(addressIds: [7]).encode(), at: 5)
+    feedControl(&first, body: MpRemoveAddr(addressIds: [7])!.encode(), at: 5)
     pipe.input(subflow: 1, connection: &first)
     XCTAssertTrue(pipe.hasPendingControl(1))
     XCTAssertTrue(pipe.hasPendingControl(2))

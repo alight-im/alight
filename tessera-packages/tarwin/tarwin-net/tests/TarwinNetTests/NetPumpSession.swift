@@ -164,7 +164,7 @@ final class NetPumpSessionTests: XCTestCase {
       ownKey: serverKey, peerKey: clientKey, addressId: 9, address: address, port: 443,
       sha256: TarwinNet.sha256)
     let body = MpAddAddr(
-      echoing: false, addressId: 9, address: address, port: 443, truncatedHmac: hmac).encode()
+      echoing: false, addressId: 9, address: address, port: 443, truncatedHmac: hmac)!.encode()
     var options: [UInt8] = [30, UInt8(body.count + 2)] + body
     while options.count % 4 != 0 { options.append(1) }
     guard let segment = tcpSegment(wire(71, [], flags: 16, options: options, ack: 1001, window: 60000))
@@ -180,7 +180,7 @@ final class NetPumpSessionTests: XCTestCase {
       let echo = MpAddAddr.decode(option.body)
     else { return XCTFail("missing ADD_ADDR echo") }
     XCTAssertEqual(echo, MpAddAddr(
-      echoing: true, addressId: 9, address: address, port: 443, truncatedHmac: []))
+      echoing: true, addressId: 9, address: address, port: 443, truncatedHmac: [])!)
     XCTAssertEqual(pump.drainSessionControl(session), [
       .addressAdded(id: 9, address: address, port: 443, echo: false)
     ])
@@ -205,7 +205,7 @@ final class NetPumpSessionTests: XCTestCase {
       ownKey: serverKey, peerKey: clientKey, addressId: 9, address: address, port: 443,
       sha256: TarwinNet.sha256)
     let body = MpAddAddr(
-      echoing: false, addressId: 9, address: address, port: 443, truncatedHmac: hmac).encode()
+      echoing: false, addressId: 9, address: address, port: 443, truncatedHmac: hmac)!.encode()
     options = [30, UInt8(body.count + 2)] + body
     while options.count % 4 != 0 { options.append(1) }
     guard let add = tcpSegment(wire(71, [], flags: 16, options: options, ack: 1001, window: 60000))
@@ -216,7 +216,7 @@ final class NetPumpSessionTests: XCTestCase {
     guard let pendingJoin = pump.joinSubflow(
       session: session, path: join, initialSequence: 2000, receiveBytes: 65536)
     else { return XCTFail("could not create join") }
-    let remove = MpRemoveAddr(addressIds: [9]).encode()
+    let remove = MpRemoveAddr(addressIds: [9])!.encode()
     options = [30, UInt8(remove.count + 2)] + remove
     while options.count % 4 != 0 { options.append(1) }
     guard let withdrawal = tcpSegment(wire(71, [], flags: 16, options: options, ack: 1001, window: 60000))
@@ -239,7 +239,7 @@ final class NetPumpSessionTests: XCTestCase {
     let pump = NetPump(capacity: 4)
     guard let id = multipathConnection(pump) else { return XCTFail("no connection") }
     let session = sessionOne(pump, connection: id)
-    let remove = MpRemoveAddr(addressIds: [0]).encode()
+    let remove = MpRemoveAddr(addressIds: [0])!.encode()
     var options: [UInt8] = [30, UInt8(remove.count + 2)] + remove
     while options.count % 4 != 0 { options.append(1) }
     guard let segment = tcpSegment(wire(71, [], flags: 16, options: options, ack: 1001, window: 60000))
@@ -260,7 +260,7 @@ final class NetPumpSessionTests: XCTestCase {
     let pump = NetPump(capacity: 4)
     guard let id = multipathConnection(pump) else { return XCTFail("no connection") }
     let session = sessionOne(pump, connection: id)
-    let remove = MpRemoveAddr(addressIds: [0]).encode()
+    let remove = MpRemoveAddr(addressIds: [0])!.encode()
     var options: [UInt8] = [30, UInt8(remove.count + 2)] + remove
     while options.count % 4 != 0 { options.append(1) }
     guard let withdrawal = tcpSegment(wire(71, [], flags: 16, options: options, ack: 1001, window: 60000)),
@@ -289,7 +289,7 @@ final class NetPumpSessionTests: XCTestCase {
     let pump = NetPump(capacity: 4)
     guard let id = multipathConnection(pump) else { return XCTFail("no connection") }
     let session = sessionOne(pump, connection: id)
-    let remove = MpRemoveAddr(addressIds: [0]).encode()
+    let remove = MpRemoveAddr(addressIds: [0])!.encode()
     var options: [UInt8] = [30, UInt8(remove.count + 2)] + remove
     while options.count % 4 != 0 { options.append(1) }
     guard let withdrawal = tcpSegment(wire(71, [], flags: 16, options: options, ack: 1001, window: 60000))
@@ -319,7 +319,7 @@ final class NetPumpSessionTests: XCTestCase {
     let pump = NetPump(capacity: 4)
     guard let id = multipathConnection(pump) else { return XCTFail("no connection") }
     let session = sessionOne(pump, connection: id)
-    let remove = MpRemoveAddr(addressIds: [0]).encode()
+    let remove = MpRemoveAddr(addressIds: [0])!.encode()
     var options: [UInt8] = [30, UInt8(remove.count + 2)] + remove
     while options.count % 4 != 0 { options.append(1) }
     guard let withdrawal = tcpSegment(wire(71, [], flags: 16, options: options, ack: 1001, window: 60000))
@@ -347,7 +347,7 @@ final class NetPumpSessionTests: XCTestCase {
     let pump = NetPump(capacity: 4)
     guard let id = multipathConnection(pump) else { return XCTFail("no connection") }
     let session = sessionOne(pump, connection: id)
-    let remove = MpRemoveAddr(addressIds: [0]).encode()
+    let remove = MpRemoveAddr(addressIds: [0])!.encode()
     var options: [UInt8] = [30, UInt8(remove.count + 2)] + remove
     while options.count % 4 != 0 { options.append(1) }
     guard let withdrawal = tcpSegment(wire(71, [], flags: 16, options: options, ack: 1001, window: 60000)),
@@ -1074,7 +1074,7 @@ final class NetPumpSessionTests: XCTestCase {
         local: address, remote: remote, localPort: 80, remotePort: sourcePort, mtu: 1500)!
       let body = MpJoin(
         backup: false, addressId: 0, receiverToken: token, senderNonce: UInt32(index + 1),
-        truncatedHmac: []).encode(role: .syn)
+        truncatedHmac: [])!.encode(role: .syn)
       var options = [UInt8(30), UInt8(body.count + 2)] + body
       while options.count % 4 != 0 { options.append(1) }
       guard let syn = tcpSegment(clientPath.encode(100, 0, 2, 4096, options, []))

@@ -431,6 +431,12 @@ probe_entropy:
 routine_absent:
     unimp
 
+/* The kernel upcalls of the architecture package's entry assembly, which
+ * the probe never takes. */
+.globl probe_unreached
+probe_unreached:
+    unimp
+
 /* A trap is expected only inside probe_try.  Interrupts are never enabled
  * and the probe stays in S-mode, so recovery unwinds to the saved stack
  * without returning through the trapped context.  t0-t2 are scratch to the
@@ -477,6 +483,7 @@ symbols:
     .quad probe_tables_start, probe_tables_end, probe_alias_table
     .quad probe_user_data, probe_user_code, probe_spare, probe_image_end
     .quad gadget, routine_landing, probe_scratch, probe_shadow_stack
+    .quad probe_protected, probe_keyed, probe_port_state
 
 .section .bss,"aw",@nobits
 .balign 16

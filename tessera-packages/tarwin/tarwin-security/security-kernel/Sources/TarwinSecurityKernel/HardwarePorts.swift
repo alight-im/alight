@@ -1,0 +1,246 @@
+import KCore
+import TarwinSecurity
+
+// The two ways an architecture's hardware opens protected pages for one
+// write (Tarwin.md section 25.2.1), as `ProtectedMemoryPort`s:
+//
+// - `AliasProtectedMemoryPort`: the pages have one read-only mapping, and
+//   each CPU owns one last-level translation entry at an address of its
+//   own. Opening stores a writable entry for the target frame there;
+//   closing stores an empty entry and removes the translation the CPU
+//   cached. Every architecture can do this.
+// - `KeyedProtectedMemoryPort`: the pages are mapped once, under a
+//   protection key or permission overlay that refuses writes. Opening
+//   lifts the refusal in the calling CPU's own register and closing puts it
+//   back; no translation changes.
+//
+// Both keep, per CPU, which page is open, and store only into that page.
+// What the hardware is asked to do is in the two protocols below; the
+// conformances over real instructions are in `tarwin-security/ports`.
+
+/// The CPUs of the machine as a port sees them.
+public protocol ProtectedPortProcessor {
+  associatedtype InterruptState
+  /// CPUs that can run kernel code on this machine. Never changes.
+  var cpuCount: Int { get }
+  /// The CPU the caller runs on, below `cpuCount`; nil when it runs on none.
+  func currentCPU() -> Int?
+  func maskInterrupts() -> InterruptState
+  func restoreInterrupts(_ state: InterruptState)
+  /// One turn of a spin wait.
+  func spinPause()
+}
+
+/// Translation hardware for per-CPU writable aliases.
+public protocol ProtectedAliasHardware: ProtectedPortProcessor {
+  /// The last-level entry that maps the page frame at `physical` for kernel
+  /// writes: not executable and not reachable from user mode.
+  func writableLeaf(physical: UInt64) -> UInt64
+  /// The calling CPU has stored a valid entry for `address`; make its next
+  /// access use it. False when that cannot be guaranteed.
+  func aliasPublished(address: UInt) -> Bool
+  /// The calling CPU has stored an empty entry for `address`; remove every
+  /// translation of it this CPU cached. False when one may remain.
+  func aliasWithdrawn(address: UInt) -> Bool
+}
+
+/// A CPU's alias: kernel memory the caller keeps pinned, one per CPU. None
+/// of it is authority: the entry and the address are fixed when the kernel
+/// starts, and a store through the alias reaches only the frame the entry
+/// names.
+public struct ProtectedAliasSlot {
+  /// The last-level translation entry for `address`, in a table the gate
+  /// alone uses. It holds zero whenever the alias is closed.
+  let entry: UnsafeMutablePointer<UInt64>
+  /// The page-aligned address the entry translates. No other CPU's alias
+  /// and nothing else is mapped there.
+  let address: UInt
+  /// One more than the open page of the run; zero when closed.
+  var open: Int
+
+  public init(entry: UnsafeMutablePointer<UInt64>, address: UInt) {
+    self.entry = entry
+    self.address = address
+    open = 0
+  }
+}
+
+public struct AliasProtectedMemoryPort<Hardware: ProtectedAliasHardware>: ProtectedMemoryPort {
+  public let hardware: Hardware
+  public let pageWordCount: Int
+  public let wordCount: Int
+  /// The run through its read-only mapping.
+  private let words: UnsafePointer<UInt64>
+  /// The physical address of each page of the run.
+  private let frames: UnsafeBufferPointer<UInt64>
+  private let slots: UnsafeMutableBufferPointer<ProtectedAliasSlot>
+
+  /// A port over `frames.count` pages mapped read-only from `words`.
+  /// `slots` holds one closed alias per CPU of `hardware`. Nil when there
+  /// are no pages, a page holds no word, the run or an alias address is not
+  /// page-aligned, a frame address is not page-aligned, an alias entry is
+  /// not empty, or `slots` is not one per CPU.
+  public init?(
+    hardware: Hardware, words: UnsafePointer<UInt64>, pageWordCount: Int,
+    frames: UnsafeBufferPointer<UInt64>, slots: UnsafeMutableBufferPointer<ProtectedAliasSlot>
+  ) {
+    let pageBytes = pageWordCount.multipliedReportingOverflow(by: 8)
+    guard pageWordCount > 0, !pageBytes.overflow, !frames.isEmpty, hardware.cpuCount > 0,
+      slots.count == hardware.cpuCount, UInt(bitPattern: words) % UInt(pageBytes.partialValue) == 0
+    else { return nil }
+    let total = frames.count.multipliedReportingOverflow(by: pageWordCount)
+    guard !total.overflow else { return nil }
+    for frame in frames where frame % UInt64(pageBytes.partialValue) != 0 { return nil }
+    for slot in slots {
+      guard slot.open == 0, slot.address % UInt(pageBytes.partialValue) == 0,
+        slot.entry.pointee == 0
+      else { return nil }
+    }
+    self.hardware = hardware
+    self.words = words
+    self.pageWordCount = pageWordCount
+    self.frames = frames
+    self.slots = slots
+    wordCount = total.partialValue
+  }
+
+  public var cpuCount: Int { hardware.cpuCount }
+  public func currentCPU() -> Int? { hardware.currentCPU() }
+  public func maskInterrupts() -> Hardware.InterruptState { hardware.maskInterrupts() }
+  public func restoreInterrupts(_ state: Hardware.InterruptState) {
+    hardware.restoreInterrupts(state)
+  }
+  public func spinPause() { hardware.spinPause() }
+
+  public func load(_ word: Int) -> UInt64 {
+    guard word >= 0, word < wordCount else { return 0 }
+    return words[word]
+  }
+
+  private func slot() -> UnsafeMutablePointer<ProtectedAliasSlot>? {
+    guard let cpu = hardware.currentCPU(), cpu >= 0, cpu < slots.count,
+      let base = slots.baseAddress
+    else { return nil }
+    return base + cpu
+  }
+
+  public func openAlias(forWord word: Int) -> Bool {
+    guard word >= 0, word < wordCount, let slot = slot(), slot.pointee.open == 0,
+      slot.pointee.entry.pointee == 0
+    else { return false }
+    let page = word / pageWordCount
+    slot.pointee.entry.pointee = hardware.writableLeaf(physical: frames[page])
+    guard hardware.aliasPublished(address: slot.pointee.address) else {
+      slot.pointee.entry.pointee = 0
+      // Whatever this CPU may have cached is removed before anything else
+      // runs here; when even that fails the alias counts as left open.
+      if !hardware.aliasWithdrawn(address: slot.pointee.address) { slot.pointee.open = page + 1 }
+      return false
+    }
+    slot.pointee.open = page + 1
+    return true
+  }
+
+  public func store(_ word: Int, _ value: UInt64) -> Bool {
+    guard word >= 0, word < wordCount, let slot = slot(),
+      slot.pointee.open == word / pageWordCount + 1,
+      let alias = UnsafeMutablePointer<UInt64>(bitPattern: slot.pointee.address)
+    else { return false }
+    alias[word % pageWordCount] = value
+    return true
+  }
+
+  /// False, with the alias still counted open, when the CPU's alias is not
+  /// open or its cached translation could not be removed.
+  public func closeAlias() -> Bool {
+    guard let slot = slot(), slot.pointee.open != 0 else { return false }
+    slot.pointee.entry.pointee = 0
+    guard hardware.aliasWithdrawn(address: slot.pointee.address) else { return false }
+    slot.pointee.open = 0
+    return true
+  }
+}
+
+/// A protection key or permission overlay that refuses kernel writes to the
+/// protected pages until the calling CPU lifts it.
+public protocol ProtectionKeyHardware: ProtectedPortProcessor {
+  /// Let the calling CPU, and no other, write the protected pages. False,
+  /// with writes still refused, when the register did not take the value.
+  func openWrites() -> Bool
+  /// Refuse the calling CPU's writes to the protected pages again. False
+  /// when they may still be allowed.
+  func closeWrites() -> Bool
+}
+
+public struct KeyedProtectedMemoryPort<Hardware: ProtectionKeyHardware>: ProtectedMemoryPort {
+  public let hardware: Hardware
+  public let pageWordCount: Int
+  public let wordCount: Int
+  /// The run through its only mapping, which the key guards.
+  private let words: UnsafeMutablePointer<UInt64>
+  /// Per CPU, one more than the open page of the run; zero when closed.
+  private let open: UnsafeMutableBufferPointer<Int>
+
+  /// A port over `pageCount` pages at `words`. `open` (uninitialized, one
+  /// per CPU of `hardware`) is kernel memory the caller keeps pinned. Nil,
+  /// with the memory untouched, when there are no pages, a page holds no
+  /// word, the run is not page-aligned or `open` is not one per CPU.
+  public init?(
+    hardware: Hardware, words: UnsafeMutablePointer<UInt64>, pageWordCount: Int, pageCount: Int,
+    open: UnsafeMutableBufferPointer<Int>
+  ) {
+    let pageBytes = pageWordCount.multipliedReportingOverflow(by: 8)
+    let total = pageCount.multipliedReportingOverflow(by: pageWordCount)
+    guard pageWordCount > 0, pageCount > 0, !pageBytes.overflow, !total.overflow,
+      hardware.cpuCount > 0, open.count == hardware.cpuCount,
+      UInt(bitPattern: words) % UInt(pageBytes.partialValue) == 0
+    else { return nil }
+    open.initialize(repeating: 0)
+    self.hardware = hardware
+    self.words = words
+    self.pageWordCount = pageWordCount
+    self.open = open
+    wordCount = total.partialValue
+  }
+
+  public var cpuCount: Int { hardware.cpuCount }
+  public func currentCPU() -> Int? { hardware.currentCPU() }
+  public func maskInterrupts() -> Hardware.InterruptState { hardware.maskInterrupts() }
+  public func restoreInterrupts(_ state: Hardware.InterruptState) {
+    hardware.restoreInterrupts(state)
+  }
+  public func spinPause() { hardware.spinPause() }
+
+  public func load(_ word: Int) -> UInt64 {
+    guard word >= 0, word < wordCount else { return 0 }
+    return words[word]
+  }
+
+  private func cpu() -> Int? {
+    guard let cpu = hardware.currentCPU(), cpu >= 0, cpu < open.count else { return nil }
+    return cpu
+  }
+
+  public func openAlias(forWord word: Int) -> Bool {
+    guard word >= 0, word < wordCount, let cpu = cpu(), open[cpu] == 0 else { return false }
+    guard hardware.openWrites() else {
+      if !hardware.closeWrites() { open[cpu] = word / pageWordCount + 1 }
+      return false
+    }
+    open[cpu] = word / pageWordCount + 1
+    return true
+  }
+
+  public func store(_ word: Int, _ value: UInt64) -> Bool {
+    guard word >= 0, word < wordCount, let cpu = cpu(), open[cpu] == word / pageWordCount + 1
+    else { return false }
+    words[word] = value
+    return true
+  }
+
+  public func closeAlias() -> Bool {
+    guard let cpu = cpu(), open[cpu] != 0, hardware.closeWrites() else { return false }
+    open[cpu] = 0
+    return true
+  }
+}

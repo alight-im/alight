@@ -110,7 +110,7 @@ final class TcpMptcpTests: XCTestCase {
     let badJoin = MpJoin(
       backup: false, addressId: 1, receiverToken: nil, senderNonce: 0x1234_5678,
       truncatedHmac: [UInt8](repeating: 0, count: 8)
-    ).encode(role: .synAck)
+    )!.encode(role: .synAck)
     for body in [nil, badJoin] as [[UInt8]?] {
       var options: [UInt8] = [2, 4, 5, 0xb4]
       if let body { options += [30, UInt8(2 + body.count)] + body }
@@ -378,7 +378,7 @@ final class TcpMptcpPassiveTests: XCTestCase {
     let (out, back) = paths()
     let body = MpJoin(
       backup: false, addressId: 1, receiverToken: 0, senderNonce: 123, truncatedHmac: []
-    ).encode(role: .syn)
+    )!.encode(role: .syn)
     let syn = tcpSegment(back.encode(10, 0, 2, 4096, mpOption(body), []))!
     guard case .pending = listener.input(
       syn, path: out, interface: 7, epoch: 9, at: 1, permit: { _ in true },
@@ -420,7 +420,7 @@ final class TcpMptcpPassiveTests: XCTestCase {
     let (out, back) = paths()
     let body = MpJoin(
       backup: false, addressId: 1, receiverToken: 0, senderNonce: 123, truncatedHmac: []
-    ).encode(role: .syn)
+    )!.encode(role: .syn)
     let syn = tcpSegment(back.encode(10, 0, 2, 4096, mpOption(body), []))!
     var frames: [[UInt8]] = []
     guard case .pending = listener.input(
@@ -441,14 +441,14 @@ final class TcpMptcpPassiveTests: XCTestCase {
     let invalid = MpJoin(
       backup: false, addressId: 0, receiverToken: nil, senderNonce: nil,
       truncatedHmac: [UInt8](repeating: 0, count: 20)
-    ).encode(role: .ack)
+    )!.encode(role: .ack)
     for proof in [nil, invalid] as [[UInt8]?] {
       var listener = joinListener()
       let (out, back) = paths()
       let token = mptcpToken(responderKey, sha256: TarwinNet.sha256)
       let join = MpJoin(
         backup: false, addressId: 1, receiverToken: token, senderNonce: 123, truncatedHmac: []
-      ).encode(role: .syn)
+      )!.encode(role: .syn)
       let syn = tcpSegment(back.encode(10, 0, 2, 4096, mpOption(join), []))!
       guard case .pending = listener.input(
         syn, path: out, interface: 7, epoch: 9, at: 1, permit: { _ in true },

@@ -269,7 +269,7 @@ public struct MpJoinHandshake {
   public func synOptionBody() -> [UInt8] {
     MpJoin(
       backup: backup, addressId: addressId, receiverToken: peerToken, senderNonce: nonce,
-      truncatedHmac: []
+      mac: MpTruncatedMac()
     ).encode(role: .syn)
   }
 
@@ -304,12 +304,10 @@ public struct MpJoinHandshake {
   public func ackOptionBody() -> [UInt8]? {
     guard case .joined(let peerNonce) = outcome else { return nil }
     let hmac = mpJoinHmac(
-      ownKey: localKey, peerKey: peerKey, ownNonce: nonce, peerNonce: peerNonce,
-      sha256: sha256)
-    guard hmac.count >= 20 else { return nil }
+      ownKey: localKey, peerKey: peerKey, ownNonce: nonce, peerNonce: peerNonce)
     return MpJoin(
       backup: false, addressId: 0, receiverToken: nil, senderNonce: nil,
-      truncatedHmac: Array(hmac[0..<20])
+      mac: MpTruncatedMac(leading: 20, of: hmac)
     ).encode(role: .ack)
   }
 }
@@ -372,12 +370,10 @@ public struct MpJoinResponder {
   public func synAckOptionBody() -> [UInt8]? {
     guard outcome == .proposed, let peerNonce else { return nil }
     let hmac = mpJoinHmac(
-      ownKey: localKey, peerKey: peerKey, ownNonce: nonce, peerNonce: peerNonce,
-      sha256: sha256)
-    guard hmac.count >= 8 else { return nil }
+      ownKey: localKey, peerKey: peerKey, ownNonce: nonce, peerNonce: peerNonce)
     return MpJoin(
       backup: backup, addressId: addressId, receiverToken: nil, senderNonce: nonce,
-      truncatedHmac: Array(hmac[0..<8])
+      mac: MpTruncatedMac(leading: 8, of: hmac)
     ).encode(role: .synAck)
   }
 

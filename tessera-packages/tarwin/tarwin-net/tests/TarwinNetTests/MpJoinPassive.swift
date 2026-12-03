@@ -40,7 +40,7 @@ final class MpJoinPassiveTests: XCTestCase {
       backup: false, addressId: 7,
       receiverToken: mptcpToken(serverKey, sha256: TarwinNet.sha256),
       senderNonce: clientNonce, truncatedHmac: []
-    ).encode(role: .syn)
+    )!.encode(role: .syn)
     let out = TcpPath(local: local, remote: peer, localPort: 80, remotePort: 5000, mtu: 1500)!
     let back = TcpPath(local: peer, remote: local, localPort: 5000, remotePort: 80, mtu: 1500)!
     let syn = tcpSegment(back.encode(10, 0, 2, 4096, joinOption(synBody), []))!
@@ -71,7 +71,7 @@ final class MpJoinPassiveTests: XCTestCase {
     let ackBody = MpJoin(
       backup: false, addressId: 0, receiverToken: nil, senderNonce: nil,
       truncatedHmac: Array(proof[0..<20])
-    ).encode(role: .ack)
+    )!.encode(role: .ack)
     let ack = tcpSegment(back.encode(11, 78, 16, 4096, joinOption(ackBody), []))!
     let established = l.input(
       ack, path: out, interface: 7, epoch: 9, at: 2, permit: { _ in true },
@@ -89,7 +89,7 @@ final class MpJoinPassiveTests: XCTestCase {
       backup: false, addressId: 7,
       receiverToken: mptcpToken(serverKey, sha256: TarwinNet.sha256),
       senderNonce: clientNonce, truncatedHmac: []
-    ).encode(role: .syn)
+    )!.encode(role: .syn)
     let out = TcpPath(local: local, remote: peer, localPort: 80, remotePort: 5000, mtu: 1500)!
     let back = TcpPath(local: peer, remote: local, localPort: 5000, remotePort: 80, mtu: 1500)!
     let syn = tcpSegment(back.encode(10, 0, 2, 4096, joinOption(synBody), []))!
@@ -100,7 +100,7 @@ final class MpJoinPassiveTests: XCTestCase {
     let ackBody = MpJoin(
       backup: false, addressId: 0, receiverToken: nil, senderNonce: nil,
       truncatedHmac: [UInt8](repeating: 0xee, count: 20)
-    ).encode(role: .ack)
+    )!.encode(role: .ack)
     let ack = tcpSegment(back.encode(11, 78, 16, 4096, joinOption(ackBody), []))!
     let result = l.input(
       ack, path: out, interface: 7, epoch: 9, at: 2, permit: { _ in true },
@@ -120,7 +120,7 @@ final class MpJoinPassiveTests: XCTestCase {
     let synBody = MpJoin(
       backup: false, addressId: 7, receiverToken: 0xdead_beef, senderNonce: 1,
       truncatedHmac: []
-    ).encode(role: .syn)
+    )!.encode(role: .syn)
     let out = TcpPath(local: local, remote: peer, localPort: 80, remotePort: 5000, mtu: 1500)!
     let back = TcpPath(local: peer, remote: local, localPort: 5000, remotePort: 80, mtu: 1500)!
     let syn = tcpSegment(back.encode(10, 0, 2, 4096, joinOption(synBody), []))!
