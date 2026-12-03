@@ -75,3 +75,52 @@ extension NativeExecutableSegment {
     return .invalidatedUnrecorded(.codeSignatureInvalid, outcome)
   }
 }
+
+// The same page-in against the kernel's code-signing table
+// (`ProtectedCodeSigningTable`), which is how a loaded image instance is
+// named from authentication to unload: `name(image:)` once the image is
+// admitted, `markExecutable` after its relocated data is read-only (section
+// 7.2 step 3), `prepareProtected` on every page-in, `unload` when the last
+// mapping of the instance is gone.
+
+extension ProtectedCodeSigningTable {
+  /// Record the admitted image `segment` belongs to as `loading`. `train` is
+  /// the train the image cache holds it under (section 7.2).
+  public mutating func name<Pages: ProtectedRecordPages>(
+    image segment: NativeExecutableSegment, train: UInt32,
+    writer: inout GatedWriter, pages: Pages
+  ) -> CodeSigningNaming {
+    name(
+      source: .verifiedImage, identity: segment.codeSigningIdentity,
+      canonicalByteCount: segment.canonicalByteCount, train: train, writer: &writer,
+      pages: pages)
+  }
+}
+
+extension NativeExecutableSegment {
+  /// Page in one code page of the image instance `reference` names in
+  /// `table`. The frame is verified on every call (section 25.3 rule 2); a
+  /// failure marks the instance `invalid` through `writer`.
+  public func prepareProtected<Pages: ProtectedRecordPages>(
+    pageRVA: UInt64, frame: UnsafeMutableBufferPointer<UInt8>,
+    witnesses: UnsafeBufferPointer<UInt8>,
+    reference: CodeSigningReference, table: borrowing ProtectedCodeSigningTable,
+    writer: inout GatedWriter, pages: Pages
+  ) -> ProtectedCodePageResult {
+    let identity = codeSigningIdentity
+    guard table.permitsExecution(reference, identity: identity, pages: pages) else {
+      return .notExecutable
+    }
+    if prepare(pageRVA: pageRVA, frame: frame, witnesses: witnesses) { return .prepared }
+    let outcome = table.invalidate(reference, writer: &writer, pages: pages)
+    if outcome == .written { return .invalidated(.codeSignatureInvalid) }
+    // Another CPU may have marked the instance between the read above and
+    // the gate: the record then already says what this store wanted to say.
+    if outcome == .invalid, let now = table.record(reference, pages: pages),
+      now.state == .invalid, now.identity == identity
+    {
+      return .invalidated(.codeSignatureInvalid)
+    }
+    return .invalidatedUnrecorded(.codeSignatureInvalid, outcome)
+  }
+}

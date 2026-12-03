@@ -421,4 +421,107 @@ final class ScaleBenchmarkTests: XCTestCase {
     XCTAssertLessThan(best, 1_000_000_000, "fixed-cost TPM quote validation at 10k attestations")
   }
 
+  func testProtectedRecordTablesAtScale() throws {
+    // A million loaded image instances and a million processes: naming,
+    // marking, checking, unloading, installing and reading one record each
+    // touch that record alone, however full the tables are.
+    struct Pages: ProtectedRecordPages {
+      let words: UnsafeMutablePointer<UInt64>
+      func load(_ index: Int) -> UInt64 { words[index] }
+      func maskInterrupts() {}
+      func openAlias(forWord index: Int) -> Bool { true }
+      func store(_ index: Int, _ value: UInt64) -> Bool {
+        words[index] = value
+        return true
+      }
+      func closeAlias() -> Bool { true }
+      func unmaskInterrupts(_ state: Void) {}
+    }
+    let count = 1_000_000
+    let links = UnsafeMutableBufferPointer<UInt32>.allocate(capacity: count)
+    let words = UnsafeMutablePointer<UInt64>.allocate(capacity: count * 8)
+    words.initialize(repeating: 0, count: count * 8)
+    defer {
+      links.deallocate()
+      words.deallocate()
+    }
+    let pages = Pages(words: words)
+    var writer = GatedWriter()
+
+    guard var images = ProtectedCodeSigningTable(links: links) else { return XCTFail("no table") }
+    var references: [CodeSigningReference] = []
+    references.reserveCapacity(count)
+    for n in 0..<count {
+      guard
+        case .named(let reference) = images.name(
+          source: .verifiedImage, identity: CodeSigningIdentity(UInt64(n) + 1, 0, 0, 0),
+          canonicalByteCount: 0x4000, train: 26, writer: &writer, pages: pages)
+      else { return XCTFail("image \(n) not named") }
+      references.append(reference)
+    }
+    XCTAssertEqual(images.liveCount, count)
+    let operations = 100_000
+    var imageCost = UInt64.max
+    for _ in 0..<3 {
+      let start = DispatchTime.now().uptimeNanoseconds
+      for step in 0..<operations {
+        let n = (step &* 7919) % count
+        let old = references[n]
+        XCTAssertEqual(images.unload(old, writer: &writer, pages: pages), .written)
+        guard
+          case .named(let new) = images.name(
+            source: .verifiedImage, identity: CodeSigningIdentity(UInt64(n) + 1, 0, 0, 0),
+            canonicalByteCount: 0x4000, train: 26, writer: &writer, pages: pages)
+        else { return XCTFail("image \(n) not named again") }
+        XCTAssertEqual(images.markExecutable(new, writer: &writer, pages: pages), .written)
+        XCTAssertTrue(
+          images.permitsExecution(
+            new, identity: CodeSigningIdentity(UInt64(n) + 1, 0, 0, 0), pages: pages))
+        references[n] = new
+      }
+      imageCost = min(imageCost, DispatchTime.now().uptimeNanoseconds - start)
+    }
+    XCTAssertLessThan(imageCost, 1_000_000_000, "100k image reloads among 1M loaded images")
+
+    words.initialize(repeating: 0, count: count * 8)
+    guard var processes = ProtectedEntitlementTable(links: links) else { return XCTFail("no table") }
+    var slots = [UInt32](repeating: 0, count: count)
+    for n in 0..<count {
+      guard
+        case .installed(let slot) = processes.install(
+          owner: UInt64(n) + 1, signed: KernelEntitlements(mask: 0x3ff), jobCeiling: 0x0ff,
+          writer: &writer, pages: pages)
+      else { return XCTFail("process \(n) not recorded") }
+      slots[n] = slot
+    }
+    var nextOwner = UInt64(count) + 1
+    var owners = [UInt64](repeating: 0, count: count)
+    for n in 0..<count { owners[n] = UInt64(n) + 1 }
+    var processCost = UInt64.max
+    for _ in 0..<3 {
+      let start = DispatchTime.now().uptimeNanoseconds
+      for step in 0..<operations {
+        let n = (step &* 7919) % count
+        XCTAssertTrue(
+          processes.granted(.networkClient, slot: slots[n], owner: owners[n], pages: pages))
+        XCTAssertEqual(
+          processes.narrow(
+            slot: slots[n], owner: owners[n], jobCeiling: 0x00f, writer: &writer, pages: pages),
+          .written)
+        XCTAssertEqual(
+          processes.remove(slot: slots[n], owner: owners[n], writer: &writer, pages: pages),
+          .written)
+        guard
+          case .installed(let slot) = processes.install(
+            owner: nextOwner, signed: KernelEntitlements(mask: 0x3ff), jobCeiling: 0x0ff,
+            writer: &writer, pages: pages)
+        else { return XCTFail("process not recorded again") }
+        slots[n] = slot
+        owners[n] = nextOwner
+        nextOwner += 1
+      }
+      processCost = min(processCost, DispatchTime.now().uptimeNanoseconds - start)
+    }
+    XCTAssertLessThan(processCost, 1_000_000_000, "100k process turnovers among 1M processes")
+  }
 }
