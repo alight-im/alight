@@ -752,17 +752,20 @@ public struct PciMessageVectorAllocator: Equatable, Sendable {
     }
     guard vectors.count == Int(count) else { return .failure(.outputMismatch) }
     guard let mechanism = activeMechanism else { return .failure(.unknownOrdinal) }
+    for index in 0..<Int(count) {
+      let ordinal = UInt16(firstOrdinal + UInt32(index))
+      guard ordinals.vector(for: ordinal) != nil else { return .failure(.unknownOrdinal) }
+    }
     guard ordinals.isExactBatch(firstOrdinal: firstOrdinal, count: count) else {
       return .failure(.inconsistentVectorOwnership)
     }
-    if mechanism == .msi, count != msiAllocatedCount {
-      return .failure(.inconsistentVectorOwnership)
-    }
-    for index in 0..<Int(count) {
-      let ordinal = UInt16(firstOrdinal + UInt32(index))
-      guard let vector = ordinals.vector(for: ordinal) else { return .failure(.unknownOrdinal) }
-      if mechanism == .msi, vector != UInt16(index) {
-        return .failure(.inconsistentVectorOwnership)
+    if mechanism == .msi {
+      guard count == msiAllocatedCount else { return .failure(.inconsistentVectorOwnership) }
+      for index in 0..<Int(count) {
+        let ordinal = UInt16(firstOrdinal + UInt32(index))
+        guard ordinals.vector(for: ordinal) == UInt16(index) else {
+          return .failure(.inconsistentVectorOwnership)
+        }
       }
     }
     for index in 0..<Int(count) {
