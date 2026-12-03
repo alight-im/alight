@@ -865,6 +865,87 @@ func ringPortChecks(_ kernel: inout Kernel, passed: UInt64) -> UInt64 {
           }
         }
         ringSignals = armed && delivered && immediate
+
+        // A channel write and the read of what it queued are ring work as
+        // well. Neither submission enters the kernel; `Port.flush` parks
+        // the operation in the ring turn and carries it out after dropping
+        // the turn's locks, completing both as Io records. The moved event
+        // leaves the sender's table in the write and arrives under a new
+        // name in the read.
+        var ringChannels = false
+        if ringSignals, let eventInfo = try? kernel.handleInfo(event),
+          let (near, far) = try? kernel.channelCreate()
+        {
+          var sentBytes = InlineArray<16, UInt8>(repeating: 0)
+          var readBytes = InlineArray<16, UInt8>(repeating: 0)
+          var sentHandles = InlineArray<1, Handle>(repeating: .invalid)
+          var readHandles = InlineArray<1, Handle>(repeating: .invalid)
+          for index in 0..<16 { sentBytes[index] = UInt8(truncatingIfNeeded: 0x40 + index) }
+          sentHandles[0] = event
+          var writeCompleted = false
+          var readCompleted = false
+          var endsClosed = false
+          withUnsafeMutableBytes(of: &sentBytes) { sentRaw in
+            withUnsafeMutableBytes(of: &readBytes) { readRaw in
+              withUnsafeMutableBytes(of: &sentHandles) { sentNames in
+                withUnsafeMutableBytes(of: &readHandles) { readNames in
+                  let sending = sentNames.bindMemory(to: Handle.self)
+                  let receiving = readNames.bindMemory(to: Handle.self)
+                  func completionIsIo(
+                    _ record: RingRecord, _ key: UInt64, result0: UInt64, result1: UInt64
+                  ) -> Bool {
+                    pair(record, 0) == key && record.words[2] == 0
+                      && record.words[6] == CompletionKind.io.rawValue
+                      && pair(record, 8) == result0 && pair(record, 10) == result1
+                      && pair(record, 14) >= passed
+                  }
+                  var entriesBefore = kernel.gate.entries
+                  if (try? submissions.channelWrite(
+                    near, bytes: UnsafeRawBufferPointer(sentRaw),
+                    handles: UnsafeBufferPointer(rebasing: sending[..<1]), key: 0x6261)) != nil,
+                    kernel.gate.entries == entriesBefore,
+                    refusal({ () throws(TesseraError) in try kernel.portFlush(port) }) == .ok
+                  {
+                    var completion = RingRecord()
+                    if case .transferred = endpoint.pop(into: &completion) {
+                      writeCompleted = completionIsIo(
+                        completion, 0x6261, result0: 16, result1: 1)
+                        && refusal({ () throws(TesseraError) in
+                          _ = try kernel.handleInfo(event)
+                        }) == .invalidHandle
+                    }
+                  }
+                  entriesBefore = kernel.gate.entries
+                  if writeCompleted,
+                    (try? submissions.channelRead(
+                      far, bytes: readRaw, handles: receiving, key: 0x6262)) != nil,
+                    kernel.gate.entries == entriesBefore,
+                    refusal({ () throws(TesseraError) in try kernel.portFlush(port) }) == .ok
+                  {
+                    var completion = RingRecord()
+                    if case .transferred = endpoint.pop(into: &completion),
+                      completionIsIo(completion, 0x6262, result0: 16, result1: 1),
+                      let arrivedInfo = try? kernel.handleInfo(receiving[0]),
+                      arrivedInfo.objectId == eventInfo.objectId
+                    {
+                      readCompleted = true
+                      for index in 0..<16 where readRaw[index] != UInt8(truncatingIfNeeded: 0x40 + index) {
+                        readCompleted = false
+                      }
+                    }
+                  }
+                  endsClosed = refusal({ () throws(TesseraError) in
+                    try kernel.handleClose(receiving[0])
+                  }) == .ok
+                    && refusal({ () throws(TesseraError) in try kernel.handleClose(near) }) == .ok
+                    && refusal({ () throws(TesseraError) in try kernel.handleClose(far) }) == .ok
+                }
+              }
+            }
+          }
+          ringChannels = writeCompleted && readCompleted && endsClosed
+        }
+        ringSignals = ringSignals && ringChannels
         _ = try? kernel.handleClose(event)
       }
     }
