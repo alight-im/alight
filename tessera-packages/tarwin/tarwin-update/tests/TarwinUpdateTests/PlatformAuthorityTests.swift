@@ -1,6 +1,8 @@
 import TarbootSet
 import Tarboot
 import TarwinBoot
+import enum TarwinImage.KernelImageArchitecture
+import TarwinKernelImageFixture
 import TarwinSecurity
 import TarwinTrainSigning
 import TarwinUpdate
@@ -61,12 +63,13 @@ private func revocationList(serials: [(role: UInt8, serial: [UInt8])] = []) -> [
 /// A boot set as the release builds it for `slot`: every member `tarboot`
 /// requires, the storage driver of this device, and the system root.
 private func bootSetArchive(
-  slot: String, securityVersion: UInt64, systemRoot: Digest256, driver: String = "drivers/nvme"
+  slot: String, securityVersion: UInt64, systemRoot: Digest256, driver: String = "drivers/nvme",
+  kernel: [UInt8] = (0..<4000).map { UInt8(truncatingIfNeeded: $0 &* 7) }
 ) -> [UInt8] {
   let configuration =
     "{\"flags\":[],\"kernelOptions\":[],\"securityVersion\":\(securityVersion),\"slot\":\"\(slot)\"}"
   return try! packBootSetArchive([
-    BootSetMember(path: "kernel", bytes: (0..<4000).map { UInt8(truncatingIfNeeded: $0 &* 7) }),
+    BootSetMember(path: "kernel", bytes: kernel),
     BootSetMember(path: "boot.json", bytes: Array(configuration.utf8)),
     BootSetMember(path: "tessera.init", bytes: [5, 6, 7]),
     BootSetMember(path: "devicekit.manager", bytes: [8, 9]),
@@ -93,6 +96,24 @@ struct Device {
     fixture.bootSet = bootSetArchive(
       slot: slot, securityVersion: fixture.decoded.securityVersion, systemRoot: fixture.targetRoot)
     sign(with: signer)
+  }
+
+  /// The same train with the kernel image a release links and signs for
+  /// `architecture`: built for `kernelTrain` (by default the fixture's
+  /// train) and signed by the user's platform key instead of the release
+  /// key when `userSignedKernel`.
+  init(
+    kernelFor architecture: KernelImageArchitecture, kernelTrain: TarwinBoot.TarwinTrainVersion? = nil,
+    userSignedKernel: Bool = false
+  ) {
+    fixture = makeFixture()
+    fixture.bootSet = bootSetArchive(
+      slot: "B", securityVersion: fixture.decoded.securityVersion, systemRoot: fixture.targetRoot,
+      kernel: signedKernelImage(
+        architecture, train: kernelTrain ?? fixture.decoded.train,
+        signer: userSignedKernel ? user : release))
+    trust = .standard
+    sign(with: release)
   }
 
   /// Sign the boot set and a manifest naming it.

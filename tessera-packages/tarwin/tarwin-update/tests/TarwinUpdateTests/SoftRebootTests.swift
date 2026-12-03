@@ -57,6 +57,16 @@ struct ModelRebootPlatform: SoftRebootPlatform {
       signature: UnsafeRawBufferPointer(rebasing: signatureRoom[0..<storedSignature.count]))
   }
 
+  /// Whether the boot set's kernel image is one for this machine and train.
+  var kernelFits = true
+  mutating func admitKernelImage(
+    bootSet: BootSetObjects, train: TarwinTrainVersion,
+    signed: (_ kernel: UnsafeRawBufferPointer) -> Bool
+  ) -> Bool {
+    events.append("admit")
+    return kernelFits && signed(bootSet.archive)
+  }
+
   mutating func unloadBootSet() { events.append("unload") }
 
   mutating func extendPCR12(bootSet: UnsafeRawBufferPointer, digest: Digest256) -> Bool {
@@ -183,7 +193,7 @@ struct RebootWorld {
     #expect(world.reboot() == .entered)
     #expect(
       world.platform.events == [
-        "terminate", "load 1", "pcr12", "quiesce", "stop", "mask", "park", "place", "enter",
+        "terminate", "load 1", "admit", "pcr12", "quiesce", "stop", "mask", "park", "place", "enter",
       ])
     #expect(world.platform.measured == digest(world.fixture.bootSet))
     #expect(world.platform.enteredAt == world.platform.blockAddress)
@@ -304,6 +314,9 @@ struct RebootWorld {
         }
       ),
       (.bootSetMismatch, { $0.fixture.remanifest { $0.securityVersion = 6 } }),
+      // A kernel image `tarboot` would not install from this boot set.
+      (.kernelImage, { $0.platform.kernelFits = false }),
+      (.kernelImage, { $0.authority.kernelSigned = false }),
       (
         // A properly signed boot set of this train, but the one for the
         // other slot: `tarboot` would refuse it here, so it is not entered.

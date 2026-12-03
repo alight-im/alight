@@ -1,7 +1,8 @@
 #!/bin/sh
 # Build the soft-reboot probe for one ISA into the directory given: the new
-# kernel, the boot set that carries it, and the old kernel that holds the
-# boot set as its slot B. Kernel code is compiled as kernel code is
+# kernel, a position-independent link the kernel's linker turns into a
+# signed kernel image; the boot set that carries it; and the old kernel that
+# holds the boot set as its slot B. Kernel code is compiled as kernel code is
 # (Embedded Swift, no allocation, general-purpose registers only).
 #   build.sh <aarch64|x64|rv64> <output directory>
 set -eu
@@ -16,19 +17,19 @@ case $isa in
   aarch64)
     triple=aarch64-none-none-elf; ctarget=aarch64-none-elf; cflags=
     xcc="-Xcc -mgeneral-regs-only -Xcc -mbranch-protection=standard"
-    old=0x40080000; new=0x46000000 ;;
+    old=0x40080000 ;;
   x64)
     triple=x86_64-unknown-none-elf; ctarget=x86_64-unknown-elf; cflags=-ffreestanding
     xcc="-Xcc -mno-sse -Xcc -mno-sse2 -Xcc -mno-mmx -Xcc -mno-red-zone -Xcc -fcf-protection=full"
-    old=0x100000; new=0x6000000 ;;
+    old=0x100000 ;;
   rv64)
     triple=riscv64-none-none-eabi; ctarget=riscv64-unknown-elf
     cflags="-march=rv64imac_zicsr -mabi=lp64 -mno-relax"
     xcc="-Xcc -march=rv64imac_zicsr -Xcc -mabi=lp64 -Xcc -mcmodel=medany -Xcc -mno-relax"
-    old=0x80200000; new=0x86000000 ;;
+    old=0x80200000 ;;
   *) echo "build.sh: unknown ISA $isa" >&2; exit 2 ;;
 esac
-for tool in clang ld.lld llvm-objcopy swiftc swift; do
+for tool in clang ld.lld swiftc swift; do
   command -v "$tool" >/dev/null || { echo "build.sh: $tool not on PATH" >&2; exit 2; }
 done
 mkdir -p "$out"
@@ -85,14 +86,13 @@ $out/TarwinBoot.o $out/KCore.o"
 clang --target="$ctarget" $cflags -c "$package/trampoline/$isa.S" -o "$out/trampoline.o"
 # shellcheck disable=SC2086
 clang --target="$ctarget" $cflags -c "$here/$isa/Boot.S" -o "$out/BootNew.o"
-ld.lld --gc-sections -T "$here/layout.ld" --defsym=PROBE_BASE="$new" \
-  "$out/BootNew.o" "$out/ProbeNew.o" $kernel \
-  -o "$out/new.elf"
-llvm-objcopy -O binary "$out/new.elf" "$out/new.bin"
+ld.lld --gc-sections -pie -z norelro -z max-page-size=16384 --no-dynamic-linker \
+  -T "$here/kernel.ld" "$out/BootNew.o" "$out/ProbeNew.o" $kernel -o "$out/new.pie"
 
-# The train: the kernel in slot B's signed boot set, the signed manifest and
-# the installation's trust state, each between two addresses of a table.
-nice -n 10 swift run -j 2 --package-path "$package" tarwin-probe-train "$out/new.bin" "$out" \
+# The train: the kernel image in slot B's signed boot set, the signed
+# manifest and the installation's trust state, each between two addresses of
+# a table.
+nice -n 10 swift run -j 2 --package-path "$package" tarwin-probe-train "$out/new.pie" "$out" \
   >"$out/train.log" 2>&1 || { cat "$out/train.log" >&2; exit 1; }
 {
   n=0

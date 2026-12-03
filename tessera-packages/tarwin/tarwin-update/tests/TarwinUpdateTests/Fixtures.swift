@@ -331,8 +331,15 @@ func bootedFromA() -> ModelSlots {
 /// followed by the key byte; a boot set's detached signature is the digest
 /// of its archive followed by another key byte, and the archive carries its
 /// claims in its first 41 bytes.
-struct ModelAuthority: TrainAuthority {
+struct ModelAuthority: SoftRebootAuthority {
   var floor: UInt64 = 5
+  /// Whether a boot set's kernel image carries the signature its boot set
+  /// does.
+  var kernelSigned = true
+
+  func kernelImageSigned(kernel: UnsafeRawBufferPointer, bootSet: BootSetObjects) -> Bool {
+    kernelSigned
+  }
 
   static func sign(_ manifest: [UInt8]) -> [UInt8] { bytes(of: digest(manifest + [0x4b])) }
 

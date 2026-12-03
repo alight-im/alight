@@ -76,7 +76,42 @@ struct OldKernel: SoftRebootPlatform {
       signature: train(.archiveSignature))
   }
 
+  /// The processors as `tarboot` reported them to this kernel. Nothing
+  /// booted the probe's old kernel through `tarboot`, so, like the block it
+  /// carries, the report is the harness's: the architecture's baseline,
+  /// which the machine `run.sh` starts has.
+  var features: UnsafeRawBufferPointer
+  var baseline = true
+  var admitted: AdmittedSoftRebootKernel? = nil
+  var kernelRefusal: SoftRebootKernelRefusal? = nil
+  var placed: PlacedSoftRebootKernel? = nil
+
+  /// Step 2: the kernel image is admitted as `tarboot` admits one.
+  mutating func admitKernelImage(
+    bootSet: BootSetObjects, train: TarwinBoot.TarwinTrainVersion,
+    signed: (_ kernel: UnsafeRawBufferPointer) -> Bool
+  ) -> Bool {
+    steps |= 2048
+    admitted = nil
+    let processor = SoftRebootProcessor(
+      machine: elfMachine,
+      trustedFeatures: baseline ? features : UnsafeRawBufferPointer(rebasing: features[0..<0]),
+      baselineSupported: baseline, processVScale: bootVectorScale(machine: elfMachine))
+    switch admitSoftRebootKernel(
+      bootSet: bootSet.archive, train: train, processor: processor, signed: signed)
+    {
+    case .admitted(let kernel):
+      admitted = kernel
+      kernelRefusal = nil
+      return true
+    case .refused(let why):
+      kernelRefusal = why
+      return false
+    }
+  }
+
   mutating func unloadBootSet() {
+    admitted = nil
     let loaded = memory(layout.bootSet.base, Int(layout.bootSet.length))
     for i in 0..<loaded.count { loaded[i] = 0 }
   }
@@ -127,27 +162,36 @@ struct OldKernel: SoftRebootPlatform {
   }
 
   mutating func prepareHandoff(bootSet: UnsafeRawBufferPointer) -> SoftRebootHandoff? {
-    guard !refusePlacement, let set = ProbeBootSet(bootSet) else { return nil }
-    // A new seed: the old one stirred with the clock.
+    guard !refusePlacement, let admitted else { return nil }
+    // A new seed: the old one stirred with the clock. The third draw places
+    // the kernel and is not handed on.
     var entropy = InlineArray<8, UInt64>(repeating: 0)
     var seed = InlineArray<3, UInt64>(repeating: 0)
     seed[0] = carried.entropy0
     seed[1] = probe_ticks()
-    for half in 0..<2 {
+    var placing = Digest256(w0: 0, w1: 0, w2: 0, w3: 0)
+    for half in 0..<3 {
       seed[2] = UInt64(half)
       let span = seed.span
       let digest = span.withUnsafeBytes { SHA256.hash($0) }
+      if half == 2 {
+        placing = digest
+        break
+      }
       entropy[half * 4] = digest.w0
       entropy[half * 4 + 1] = digest.w1
       entropy[half * 4 + 2] = digest.w2
       entropy[half * 4 + 3] = digest.w3
     }
+    // Step 3: the image is installed as `tarboot` installs one, relocated
+    // for a virtual base drawn from the architecture's kernel positions.
     guard
-      let kernel = layout.placingKernel(
-        size: set.kernelSize, alignment: kernelAlignment, slide: entropy[0])
+      let placed = placeSoftRebootKernel(
+        admitted, bootSet: bootSet, layout: layout, memory: MachineMemory(),
+        physicalWord: placing.w0, virtualWord: placing.w1)
     else { return nil }
-    let image = memory(kernel.base, Int(kernel.length))
-    for i in 0..<image.count { image[i] = bootSet[Int(set.kernelOffset) + i] }
+    self.placed = placed
+    let kernel = placed.physical
     #if arch(x86_64)
       guard
         writeX64IdentityRoot(
@@ -158,7 +202,7 @@ struct OldKernel: SoftRebootPlatform {
     #endif
     guard
       let jump = SoftRebootJump(
-        isa: isa, layout: layout, kernel: kernel, entryOffset: set.entryOffset,
+        isa: isa, layout: layout, kernel: kernel, entryOffset: placed.entryOffset,
         processor: state(.bootProcessor))
     else { return nil }
     self.jump = jump
@@ -170,7 +214,7 @@ struct OldKernel: SoftRebootPlatform {
         base: probe_image_start() & ~(pageSize - 1),
         length: ((probe_image_end() + pageSize - 1) & ~(pageSize - 1))
           - (probe_image_start() & ~(pageSize - 1))),
-      kernelVirtual: 0xffff_ffff_8000_0000 + (entropy[1] & 0x3ff) << 21, pageSize: pageSize,
+      kernelVirtual: placed.virtualBase, pageSize: pageSize,
       options: carried.options, logAddress: logAddress, logSize: measurements.logUsed,
       entropy: entropy)
   }
@@ -300,11 +344,14 @@ public func probeMain() -> Never {
       reserved: reservedRange, bootSetSize: UInt64(stored.count), mapEntries: 16,
       pageSize: pageSize, translationPages: translationPages())
   else { fail(6) }
+  let features = memory(ramBase + 0x027e_0000, baselineCPUFeatureSetByteCount(elfMachine))
+  expect(writeBaselineCPUFeatureSet(elfMachine, into: features) == features.count, 33)
   var kernel = OldKernel(
     layout: layout, carried: carried,
     measurements: UpdateMeasurements(
       port: MachineTpm(), log: memory(logAddress, logCapacity), used: carried.logSize,
-      initialSystemPCR: .init(repeating: 0), initialSoftRebootPCR: .init(repeating: 0)))
+      initialSystemPCR: .init(repeating: 0), initialSoftRebootPCR: .init(repeating: 0)),
+    features: UnsafeRawBufferPointer(features))
   // A boot set damaged on its way into reserved memory is refused before
   // anything is measured, consumed or stopped.
   kernel.corruptCopy = true
@@ -338,6 +385,21 @@ public func probeMain() -> Never {
   expect(slots.read() == armed, 28)
   expect(secondaryRunning(), 29)
   put("SOFT-REBOOT-PROBE unenrolled signer and rolled-back boot set refused\n")
+
+  // So is a boot set whose kernel image needs what these processors do not
+  // have: `tarboot` would not install it, so it is not measured or entered.
+  kernel.appsPending = 1
+  kernel.baseline = false
+  let unfit = softReboot(
+    manifest: manifest, path: path, target: .b, running: running, carried: carried,
+    terminationBudget: 100_000_000, authority: authority, slots: &slots, platform: &kernel)
+  expect(unfit == .aborted(.kernelImage) && kernel.kernelRefusal == .target, 34)
+  kernel.baseline = true
+  expect(kernel.measurements.logUsed == carried.logSize && !kernel.measurements.stopped, 35)
+  for i in 0..<32 { expect(page[pcrBankOffset + 12 * 32 + i] == 0, 36) }
+  expect(slots.read() == armed, 37)
+  expect(secondaryRunning(), 38)
+  put("SOFT-REBOOT-PROBE kernel image these processors cannot run refused\n")
 
   // Step 3 undone on this machine (UP-048): a processor parked for a jump
   // that is not made runs again, and interrupts are as they were found.
