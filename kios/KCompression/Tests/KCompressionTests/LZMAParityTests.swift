@@ -77,11 +77,41 @@ final class LZMAParityTests: XCTestCase {
         for size in [0, 1, 100, 4_096, 65_536, 65_537, 200_000] {
             let input = inputBytes(size)
             let encoded = try KCompressionCodec.encode(input, algorithm: KCompression.COMPRESSION_LZMA)
-            let decoded = try encoded.withUnsafeBufferPointer { buffer in
-                try XZCodec.decode(buffer)
-            }
+            let decoded = try KCompressionCodec.decode(encoded[...], decodedCount: size, algorithm: KCompression.COMPRESSION_LZMA)
             XCTAssertEqual(decoded, input, "roundtrip \(size)")
         }
+    }
+
+    /// A stream whose LZMA2 data spans several chunks: later chunks carry on with the dictionary,
+    /// the coder state and the properties of the ones before them.
+    func testCodecDecodesStreamsOfSeveralChunks() throws {
+        let input = StreamDecodingChunkingParityTests.samples.first { $0.0 == "structured1300000" }!.1
+        let encoded = try KCompressionCodec.encode(input, algorithm: KCompression.COMPRESSION_LZMA)
+        XCTAssertGreaterThan(encoded.count, 1 << 16, "the stream needs more than one compressed chunk")
+        let decoded = try KCompressionCodec.decode(encoded[...], decodedCount: input.count, algorithm: KCompression.COMPRESSION_LZMA)
+        XCTAssertEqual(decoded, input)
+
+        // A smaller decoded size yields the stream's first bytes; a larger one, the whole stream.
+        let prefix = try KCompressionCodec.decode(encoded[...], decodedCount: 70_001, algorithm: KCompression.COMPRESSION_LZMA)
+        XCTAssertEqual(prefix, Array(input.prefix(70_001)))
+        let generous = try KCompressionCodec.decode(encoded[...], decodedCount: input.count + 4_096, algorithm: KCompression.COMPRESSION_LZMA)
+        XCTAssertEqual(generous, input)
+    }
+
+    func testCodecReportsTruncatedAndDamagedStreams() throws {
+        let input = inputBytes(50_000)
+        let encoded = try KCompressionCodec.encode(input, algorithm: KCompression.COMPRESSION_LZMA)
+        XCTAssertThrowsError(
+            try KCompressionCodec.decode(encoded.prefix(encoded.count / 2), decodedCount: input.count, algorithm: KCompression.COMPRESSION_LZMA)
+        ) { XCTAssertEqual($0 as? CompressionCodecError, .truncated) }
+        XCTAssertThrowsError(
+            try KCompressionCodec.decode([UInt8]()[...], decodedCount: input.count, algorithm: KCompression.COMPRESSION_LZMA)
+        ) { XCTAssertEqual($0 as? CompressionCodecError, .truncated) }
+        var damaged = encoded
+        damaged[2] ^= 0xFF
+        XCTAssertThrowsError(
+            try KCompressionCodec.decode(damaged[...], decodedCount: input.count, algorithm: KCompression.COMPRESSION_LZMA)
+        ) { XCTAssertEqual($0 as? CompressionCodecError, .invalid) }
     }
 
 #if canImport(Compression)
@@ -129,7 +159,7 @@ final class LZMAParityTests: XCTestCase {
             if status != KCompression.COMPRESSION_STATUS_OK { break }
         }
         let decodedCount = size - kstream.dst_size
-        KCompression.compression_stream_destroy(&kstream)
+        XCTAssertEqual(KCompression.compression_stream_destroy(&kstream), KCompression.COMPRESSION_STATUS_OK)
         XCTAssertEqual(decodedCount, size)
         XCTAssertEqual(Array(UnsafeBufferPointer(start: decodeOut, count: decodedCount)), input)
     }

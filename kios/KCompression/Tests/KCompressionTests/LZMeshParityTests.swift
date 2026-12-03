@@ -72,7 +72,7 @@ final class LZMeshParityTests: XCTestCase {
 
     func testEmptyInput() {
         var encoded = [UInt8](repeating: 0, count: 16)
-        var empty = [UInt8]()
+        let empty = [UInt8]()
         let encodedCount = empty.withUnsafeBufferPointer { source in
             encoded.withUnsafeMutableBufferPointer { destination in
                 KCompression.compression_encode_buffer(

@@ -699,8 +699,8 @@ final class ZlibStreamDecoder {
             c.state = Self.failed
             return
         }
-        var length = c.matchRemaining
-        var distance = c.matchDistance
+        let length = c.matchRemaining
+        let distance = c.matchDistance
         var checkDistance = c.state == 9
         while true {
             switch step {

@@ -1007,6 +1007,43 @@ public enum KCompressionCodec {
         }
     }
 
+    /// Decodes one LZMA stream (.xz, .lzma or lzip, as the stream API accepts) and returns at most
+    /// its first `decodedCount` bytes.
+    ///
+    /// A stream that ends before `decodedCount` bytes returns what it holds. Input that runs out
+    /// before the stream ends and before `decodedCount` bytes are decoded is `truncated`; damaged
+    /// input is `invalid`.
+    private static func decodeLZMA(_ source: ArraySlice<UInt8>, decodedCount: Int) throws -> [UInt8] {
+        let decoder = LZMAStreamDecoder()
+        var result = LZMAStreamDecoder.Result.ok
+        let output = try [UInt8](unsafeUninitializedCapacity: decodedCount) { destination, written in
+            written = 0
+            // The decoder needs a valid output pointer even when no byte is wanted.
+            var spare: UInt8 = 0
+            try withUnsafeMutablePointer(to: &spare) { spare in
+                try source.withUnsafeBufferPointer { input in
+                    guard var nextIn = input.baseAddress else { return }
+                    var availableIn = input.count
+                    var nextOut = destination.baseAddress ?? spare
+                    var availableOut = decodedCount
+                    while result == .ok, availableOut > 0 {
+                        let before = (availableIn, availableOut)
+                        result = decoder.process(
+                            availableIn: &availableIn, nextIn: &nextIn,
+                            availableOut: &availableOut, nextOut: &nextOut)
+                        if result == .ok, before == (availableIn, availableOut) {
+                            throw CompressionCodecError.truncated
+                        }
+                    }
+                    written = decodedCount - availableOut
+                }
+            }
+        }
+        if result == .error { throw CompressionCodecError.invalid }
+        if source.isEmpty, decodedCount > 0 { throw CompressionCodecError.truncated }
+        return output
+    }
+
     /// Decompresses a stream with the selected buffer algorithm into a known decoded size.
     public static func decode(_ source: ArraySlice<UInt8>, decodedCount: Int, algorithm: compression_algorithm) throws -> [UInt8] {
         guard decodedCount >= 0, decodedCount <= 1 << 30 else { throw CompressionCodecError.invalid }
@@ -1022,8 +1059,7 @@ public enum KCompressionCodec {
         case COMPRESSION_LZ4_RAW:
             return try KCompressionLZ4.decodeBlock(source, outputCapacity: decodedCount)
         case COMPRESSION_LZMA:
-            let full = try source.withUnsafeBufferPointer { try XZCodec.decode($0) }
-            return Array(full.prefix(decodedCount))
+            return try decodeLZMA(source, decodedCount: decodedCount)
         case COMPRESSION_BROTLI:
             do {
                 let full = try Array(source).withUnsafeBufferPointer { try BrotliCodec.decode($0) }

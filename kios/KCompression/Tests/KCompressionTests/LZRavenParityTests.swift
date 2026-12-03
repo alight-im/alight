@@ -14,8 +14,64 @@ final class LZRavenParityTests: XCTestCase {
         return bytes
     }
 
+    /// What must hold on every host, for the inputs of the platform comparisons: encoding then
+    /// decoding gives the input back, and a destination smaller than the decoded size never
+    /// receives more than it holds.
+    func testRoundTripsThroughKCompression() {
+        var inputs: [(String, [UInt8])] = [("empty", [])]
+        for size in [1, 63, 64, 65, 300, 4_096, 600_000] { inputs.append(("pattern\(size)", inputBytes(size))) }
+        var state: UInt64 = 0x9e37_79b9_7f4a_7c15
+        inputs.append(("random1100000", (0..<1_100_000).map { _ in
+            state = state &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
+            return UInt8(truncatingIfNeeded: state >> 40)
+        }))
 #if canImport(Compression)
-    func testAppleDecodesKCompressionEncodedOutput() {
+        inputs += compressibleInputs()
+#endif
+        for (name, input) in inputs {
+            let stream = encodedByKCompression(input, capacity: input.count * 2 + 4_096)
+            XCTAssertGreaterThan(stream.count, 0, "encode \(name)")
+            XCTAssertEqual(decodedByKCompression(stream, capacity: input.count), input, "round trip \(name)")
+            if input.count > 1 {
+                XCTAssertLessThanOrEqual(
+                    decodedByKCompression(stream, capacity: input.count - 1).count, input.count - 1, "short destination \(name)")
+            }
+        }
+    }
+
+    private func encodedByKCompression(_ input: [UInt8], capacity: Int) -> [UInt8] {
+        var output = [UInt8](repeating: 0, count: max(capacity, 1))
+        let count = input.withUnsafeBufferPointer { source in
+            output.withUnsafeMutableBufferPointer { destination in
+                KCompression.compression_encode_buffer(
+                    destination.baseAddress!, capacity, source.baseAddress ?? UnsafePointer(destination.baseAddress!),
+                    input.count, nil, KCompression.COMPRESSION_LZRAVEN)
+            }
+        }
+        return Array(output.prefix(count))
+    }
+
+    private func decodedByKCompression(_ stream: [UInt8], capacity: Int) -> [UInt8] {
+        var output = [UInt8](repeating: 0, count: max(capacity, 1))
+        let count = stream.withUnsafeBufferPointer { source in
+            output.withUnsafeMutableBufferPointer { destination in
+                KCompression.compression_decode_buffer(
+                    destination.baseAddress!, capacity, source.baseAddress!, stream.count,
+                    nil, KCompression.COMPRESSION_LZRAVEN)
+            }
+        }
+        return Array(output.prefix(count))
+    }
+
+    /// The platform comparisons need a host with LZRAVEN: before 27 the platform has no encoder
+    /// for it and returns 0 from both buffer calls, so there is nothing to compare against.
+    private func requirePlatformLZRaven() throws {
+        try XCTSkipUnless(EncodingParityTests.hostEncodesLZRaven, "the host platform has no LZRAVEN codec")
+    }
+
+#if canImport(Compression)
+    func testAppleDecodesKCompressionEncodedOutput() throws {
+        try requirePlatformLZRaven()
         for size in [1, 100, 4096, 40_000, 600_000] {
             let input = inputBytes(size)
             let capacity = size + 128
@@ -43,7 +99,8 @@ final class LZRavenParityTests: XCTestCase {
 #endif
 
 #if canImport(Compression)
-    func testByteExactVerbatimMatch() {
+    func testByteExactVerbatimMatch() throws {
+        try requirePlatformLZRaven()
         var random = [UInt8](repeating: 0, count: 2_000)
         arc4random_buf(&random, random.count)
         let capacity = random.count + 64
@@ -69,7 +126,8 @@ final class LZRavenParityTests: XCTestCase {
 #endif
 
 #if canImport(Compression)
-    func testKCompressionDecodesAppleVerbatimStreams() {
+    func testKCompressionDecodesAppleVerbatimStreams() throws {
+        try requirePlatformLZRaven()
         var random = [UInt8](repeating: 0, count: 4_096)
         arc4random_buf(&random, random.count)
         let capacity = random.count + 64
@@ -96,7 +154,7 @@ final class LZRavenParityTests: XCTestCase {
 
     func testEmptyInput() {
         var encoded = [UInt8](repeating: 0, count: 16)
-        var empty = [UInt8]()
+        let empty = [UInt8]()
         let encodedCount = empty.withUnsafeBufferPointer { source in
             encoded.withUnsafeMutableBufferPointer { destination in
                 KCompression.compression_encode_buffer(
@@ -108,7 +166,8 @@ final class LZRavenParityTests: XCTestCase {
     }
 
 #if canImport(Compression)
-    func testMultiBlockChunking() {
+    func testMultiBlockChunking() throws {
+        try requirePlatformLZRaven()
         // incompressible input over the 0x80000-byte block capacity chains blocks
         let size = 1_100_000
         var random = [UInt8](repeating: 0, count: size)
@@ -208,7 +267,8 @@ final class LZRavenParityTests: XCTestCase {
         return Array(output.prefix(count))
     }
 
-    func testKCompressionDecodesAppleCompressedStreams() {
+    func testKCompressionDecodesAppleCompressedStreams() throws {
+        try requirePlatformLZRaven()
         for (name, input) in compressibleInputs() {
             let stream = appleEncoded(input)
             XCTAssertEqual(stream.count > 12 ? stream[8] & 1 : 1, 0, "apple emits a compressed block for \(name)")
@@ -216,7 +276,8 @@ final class LZRavenParityTests: XCTestCase {
         }
     }
 
-    func testCapacityMatchesApple() {
+    func testCapacityMatchesApple() throws {
+        try requirePlatformLZRaven()
         for (name, input) in compressibleInputs() {
             let stream = appleEncoded(input)
             for capacity in [1, 17, input.count / 3, input.count - 1, input.count + 100] where capacity > 0 {
@@ -228,7 +289,8 @@ final class LZRavenParityTests: XCTestCase {
         }
     }
 
-    func testCorruptedStreamsMatchApple() {
+    func testCorruptedStreamsMatchApple() throws {
+        try requirePlatformLZRaven()
         // flipped bytes must never crash, and must agree with the platform
         let input = Array(String(repeating: "raven pixel row 0x7f 0x80 0x81; ", count: 400).utf8)
         let stream = appleEncoded(input)
@@ -261,7 +323,8 @@ final class LZRavenParityTests: XCTestCase {
         return Array(output.prefix(count))
     }
 
-    func testEncodeIsByteExactWithPlatform() {
+    func testEncodeIsByteExactWithPlatform() throws {
+        try requirePlatformLZRaven()
         var generator = SystemRandomNumberGenerator()
         var inputs = compressibleInputs()
         inputs.append(("random5000", (0..<5_000).map { _ in UInt8.random(in: 0...255, using: &generator) }))
@@ -279,7 +342,8 @@ final class LZRavenParityTests: XCTestCase {
         }
     }
 
-    func testEveryLevelValueEncodesIdentically() {
+    func testEveryLevelValueEncodesIdentically() throws {
+        try requirePlatformLZRaven()
         let input = Array(String(repeating: "every raven level encodes alike; ", count: 300).utf8)
         let reference = encoded(input, capacity: 20_000, raw: 0xD05, apple: true)
         for raw: UInt32 in [0xD00, 0xD01, 0xD09, 0xD0F, 0xD80, 0xDFF] {
@@ -289,7 +353,8 @@ final class LZRavenParityTests: XCTestCase {
     }
 
 
-    func testEveryDamagedByteMatchesApple() {
+    func testEveryDamagedByteMatchesApple() throws {
+        try requirePlatformLZRaven()
         // every byte of each stream, flipped four different ways, must decode
         // exactly as the platform decodes it
         var state: UInt64 = 0x2545_f491_4f6c_dd1d
