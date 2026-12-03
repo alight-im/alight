@@ -8646,7 +8646,8 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
       `lookup`, `read`, `readDirectory`, `getAttributes`,
       `statFileSystem`, `readLink`, `flush` and `sync`, refuse every
       change as read-only and answer `watch` and the extended-attribute
-      reads as unsupported: exFAT and archive volumes are read-only.
+      reads as unsupported: archive volumes are read-only, as is the
+      eager `ExFatVolume`.
       The host-folder server of `trfs/hosted` was not read. There is
       still no network file-system server.
     - FAT removable media can be written since ST-069:
@@ -8658,10 +8659,29 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
       `trfs/tests/FATTests/Writable.swift` (parity with dosfstools and
       mtools, power cut at every device write, through `ServerVolume`)
       and `WritableScale.swift` (16 GiB volume).
-      **Gap:** exFAT is still read-only. The server is not started by
-      anything: no process launcher or media hotplug path mounts a
-      partition with it. A cut inside a rename to a new name leaves
-      both names (the format has no journal).
+      **Gap:** The server is not started by anything: no process
+      launcher or media hotplug path mounts a partition with it. A cut
+      inside a rename to a new name leaves both names (the format has
+      no journal).
+    - exFAT removable media can be written since ST-070:
+      `trfs/Sources/TarwinExFAT/FileSystem.swift` (`ExFatFileSystem`:
+      create, remove, rename, write, append, resize, sync, statistics;
+      bitmap and table through bounded caches, streams as runs)
+      behind `ExFatFileServer`, whose request handling is the
+      `WritableRequestHandler` FAT now shares
+      (`TarwinReadOnlyFS/Writable.swift`). Tests
+      `trfs/tests/FATTests/ExFatWritable.swift` (parity with
+      exfatprogs and the eager reader, random changes against a
+      model, through `ServerVolume`), `ExFatWritableDamage.swift`
+      (power cut at every device write, damaged metadata) and
+      `ExFatWritableScale.swift` (64 GiB volume). Run here on Linux
+      with exfatprogs 1.1.3: all pass.
+      **Gap:** Not started by anything, as the FAT server. No test
+      reads a volume another implementation wrote files to with this
+      file system (nothing on the test machines writes exFAT). TexFAT
+      and two-table volumes are refused. A cut can leave a chain one
+      link longer than its length, or both names of a rename, which
+      exfatprogs 1.1.3 reports and does not repair.
   - The specification was corrected here: §20.1 said "block rings, one
     per hardware queue" where §19.5 and Appendix A.4 have a ring pair
     (TW-041, see Corrections).

@@ -117,7 +117,8 @@ public final class FatFileSystem<M: MutableVolumeMedia> {
   /// sector of a volume found clean (hinted).
   var freeExact = false, freeHinted = false
   var marked = false
-  var wrote = false
+  /// The current request has written to the medium.
+  public var wrote = false
 
   // Nodes, directories and chains.
   var nodes: [UInt64: FatNodeRecord] = [:]
@@ -194,7 +195,7 @@ public final class FatFileSystem<M: MutableVolumeMedia> {
     }
   }
   /// Stops serving: the medium holds part of a change.
-  func fail() { broken = true }
+  public func fail() { broken = true }
   func flushMedia() throws {
     guard media.flush() else {
       broken = true
@@ -575,7 +576,7 @@ public final class FatFileSystem<M: MutableVolumeMedia> {
 
   /// Forgets the directories and chains used longest ago once the caches
   /// hold more than their budget. Called between requests only.
-  func trim() {
+  public func trim() {
     while cachedSlots > Self.cachedEntries, dirs.count > 1,
       let oldest = dirs.min(by: { $0.value.stamp < $1.value.stamp })
     {
