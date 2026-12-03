@@ -655,3 +655,555 @@ final class RootOfTrustTests: XCTestCase {
     XCTAssertEqual(Array(stored[16..<1040]), [UInt8](repeating: 9, count: 1024))
   }
 }
+
+// MARK: Sessions, policies and sealed storage
+
+/// A session as its caller holds it: the handle, the TPM's last nonce and
+/// the session key.
+private struct HeldSession {
+  var handle: UInt32
+  var nonce: [UInt8]
+  var key: [UInt8] = []
+}
+
+/// A caller of one TPM, the model or the reference, that keeps what a
+/// session needs and writes down every answer in a form two TPMs that
+/// behave alike write alike.
+private final class Caller {
+  let submit: ([UInt8]) -> [UInt8]?
+  var transcript: [String] = []
+  private var nonces: UInt8 = 0
+
+  init(_ submit: @escaping ([UInt8]) -> [UInt8]?) { self.submit = submit }
+
+  private func hex(_ bytes: [UInt8]) -> String { bytes.map { String(format: "%02x", $0) }.joined() }
+
+  /// A command without sessions or with passwords; the answer's code and,
+  /// when asked, its bytes are written down.
+  @discardableResult
+  func plain(_ what: String, _ bytes: [UInt8], bytes exact: Bool = true) -> [UInt8] {
+    let reply = submit(bytes) ?? []
+    let answered = code(reply).map { String($0, radix: 16) } ?? "none"
+    transcript.append("\(what): \(answered)" + (exact ? " " + hex(reply) : ""))
+    return reply
+  }
+
+  func start(
+    _ what: String, type: UInt8, bind: UInt32 = null, bindAuthorization: [UInt8] = [],
+    nonceBytes: Int = 16, key: UInt32 = null, salt: [UInt8] = [], cipher: [UInt8] = [0, 0x10],
+    hash: UInt16 = 0x000b
+  ) -> HeldSession? {
+    nonces &+= 1
+    let nonceCaller = [UInt8](repeating: nonces, count: nonceBytes)
+    let reply = submit(
+      command(
+        0x176, handles: [key, bind],
+        sized(nonceCaller) + sized(salt) + [type] + cipher + big(UInt64(hash), 2))) ?? []
+    guard code(reply) == 0, reply.count >= 16 else {
+      transcript.append("\(what): \(code(reply).map { String($0, radix: 16) } ?? "none")")
+      return nil
+    }
+    let handle = UInt32(number(reply, 10, 4))
+    let nonce = Array(reply[16...])
+    transcript.append("\(what): 0 handle \(String(handle, radix: 16)) nonce of \(nonce.count)")
+    var session = HeldSession(handle: handle, nonce: nonce)
+    if bind != null {
+      session.key = HostedSHA256.authenticationCode(
+        key: bindAuthorization,
+        message: big(1, 4) + Array("ATH".utf8) + [0] + nonce + nonceCaller + big(256, 4))
+    }
+    return session
+  }
+
+  /// A policy command on a session.
+  @discardableResult
+  func policy(_ what: String, _ code: UInt32, _ session: HeldSession, _ parameters: [UInt8] = [])
+    -> [UInt8]
+  {
+    plain(what, command(code, handles: [session.handle], parameters))
+  }
+
+  /// A command whose one authorization is `session`. `names` are the
+  /// names of the handles; `secret` is the authorization value that goes
+  /// into the key, `password` what is sent instead of a code. The answer's
+  /// code, its parameters and whether the TPM signed it are written down.
+  @discardableResult
+  func authorized(
+    _ what: String, _ code: UInt32, handles: [UInt32], names: [[UInt8]],
+    _ parameters: [UInt8] = [], by session: inout HeldSession, secret: [UInt8]? = nil,
+    password: [UInt8]? = nil, attributes: UInt8 = 1, answerSecret: [UInt8]? = nil,
+    unsigned: Bool = false
+  ) -> [UInt8]? {
+    nonces &+= 1
+    let nonceCaller = [UInt8](repeating: nonces, count: 16)
+    let key = session.key + (secret ?? [])
+    let hashed = HostedSHA256.digest(big(UInt64(code), 4) + names.flatMap { $0 } + parameters)
+    var proof: [UInt8] = []
+    if let password {
+      proof = password
+    } else if !(key.isEmpty && unsigned) {
+      proof = HostedSHA256.authenticationCode(
+        key: key, message: hashed + nonceCaller + session.nonce + [attributes])
+    }
+    let area = big(UInt64(session.handle), 4) + sized(nonceCaller) + [attributes] + sized(proof)
+    let body = handles.flatMap { big(UInt64($0), 4) } + big(UInt64(area.count), 4) + area + parameters
+    let reply = submit(big(0x8002, 2) + big(UInt64(10 + body.count), 4) + big(UInt64(code), 4) + body)
+      ?? []
+    guard TarwinArchHostedMachineTests.code(reply) == 0, reply.count >= 14 else {
+      let answered = TarwinArchHostedMachineTests.code(reply).map { String($0, radix: 16) } ?? "none"
+      transcript.append("\(what): \(answered)")
+      return nil
+    }
+    let count = Int(number(reply, 10, 4))
+    let answer = Array(reply[14..<14 + count])
+    var at = 14 + count
+    let nonce = Array(reply[at + 2..<at + 2 + Int(number(reply, at, 2))])
+    at += 2 + nonce.count
+    let returned = reply[at]
+    let signature = Array(reply[at + 3..<at + 3 + Int(number(reply, at + 1, 2))])
+    let answerKey = session.key + (answerSecret ?? secret ?? [])
+    let expected: [UInt8] =
+      proof.isEmpty || password != nil && answerKey.isEmpty
+      ? []
+      : HostedSHA256.authenticationCode(
+        key: answerKey,
+        message: HostedSHA256.digest(big(0, 4) + big(UInt64(code), 4) + answer) + nonce
+          + nonceCaller + [returned])
+    transcript.append(
+      "\(what): 0 \(hex(answer)) attributes \(returned) nonce of \(nonce.count) "
+        + (signature == expected ? "signed" : "not signed as expected (\(signature.count) bytes)"))
+    session.nonce = nonce
+    return answer
+  }
+
+  /// The name of an index, as the TPM gives it.
+  func name(_ index: UInt32) -> [UInt8] {
+    let reply = submit(readPublic(index)) ?? []
+    guard code(reply) == 0 else { return [] }
+    let area = Int(number(reply, 10, 2))
+    return Array(reply[14 + area..<14 + area + Int(number(reply, 12 + area, 2))])
+  }
+
+  func digest(_ what: String, _ session: HeldSession) -> [UInt8] {
+    let reply = policy(what, 0x189, session)
+    return code(reply) == 0 ? Array(reply[12...]) : []
+  }
+}
+
+private func handleName(_ handle: UInt32) -> [UInt8] { big(UInt64(handle), 4) }
+
+private func selection(_ pcrs: [Int]) -> [UInt8] {
+  var select = [UInt8](repeating: 0, count: 3)
+  for pcr in pcrs { select[pcr / 8] |= 1 << UInt8(pcr % 8) }
+  return big(1, 4) + big(0x000b, 2) + [3] + select
+}
+
+private func defineWithPolicy(
+  _ index: UInt32, attributes: UInt32, bytes: Int, policy: [UInt8], authorization: [UInt8] = []
+) -> [UInt8] {
+  let area = big(UInt64(index), 4) + big(0x000b, 2) + big(UInt64(attributes), 4) + sized(policy)
+    + big(UInt64(bytes), 2)
+  return command(0x12a, handles: [platform], passwords: [[]], sized(authorization) + sized(area))
+}
+
+final class RootOfTrustSessionTests: XCTestCase {
+  private let sealed: UInt32 = 0x0150_0010
+  private let either: UInt32 = 0x0150_0011
+  private let guarded: UInt32 = 0x0150_0012
+  private let once: UInt32 = 0x0150_0013
+  private let counter: UInt32 = 0x0150_0014
+  private let latch: UInt32 = 0x0150_0015
+  /// Platform-created and exempt from the lockout. Written with the
+  /// index's password and read only under its policy, lockable against
+  /// reading for the boot; read and written only under its policy; a
+  /// counter the platform or the index's password advances.
+  private let sealedIndex: UInt32 = 0xc208_0004
+  private let policyIndex: UInt32 = 0x4208_0008
+  private let platformCounter: UInt32 = 0x4204_0015
+  private let nvRead: UInt32 = 0x14e
+  private let nvWrite: UInt32 = 0x137
+  private let nvIncrement: UInt32 = 0x134
+  private let secret = Array("the volume key's wrapping".utf8)
+
+  private func makeDomain() throws -> HostedResetDomain {
+    try XCTUnwrap(HostedResetDomain(reservedBytes: 0))
+  }
+
+  private func readParameters(_ bytes: Int) -> [UInt8] { big(UInt64(bytes), 2) + big(0, 2) }
+
+  /// Everything the model does with sessions, in an order a TPM that
+  /// behaves like the reference answers one way.
+  private func exercise(_ tpm: Caller) {
+    let measurement = [UInt8](repeating: 0x21, count: 32)
+    let later = [UInt8](repeating: 0x22, count: 32)
+    tpm.plain("measure", extend(10, measurement))
+
+    // What a policy of PCR 10 as it is now comes to.
+    guard let trial = tpm.start("a trial session", type: 3) else { return }
+    tpm.policy("assert the PCR on trial", 0x17f, trial, sized([]) + selection([10]))
+    let now = tpm.digest("the policy", trial)
+    tpm.policy("restart the trial", 0x180, trial)
+    _ = tpm.digest("an empty policy", trial)
+
+    // Sealed storage: written by password, read only in this measured state.
+    tpm.plain(
+      "define the sealed index",
+      defineWithPolicy(sealed, attributes: sealedIndex, bytes: secret.count, policy: now))
+    tpm.plain("seal", write(sealed, secret))
+    tpm.plain("read it by password", read(sealed, bytes: secret.count))
+    let sealedName = tpm.name(sealed)
+    let names = [sealedName, sealedName]
+    guard var session = tpm.start("a policy session", type: 1) else { return }
+    tpm.authorized(
+      "read before the policy is satisfied", nvRead, handles: [sealed, sealed], names: names,
+      readParameters(secret.count), by: &session)
+    tpm.policy(
+      "assert other values", 0x17f, session,
+      sized([UInt8](repeating: 1, count: 32)) + selection([10]))
+    tpm.policy("assert the PCR", 0x17f, session, sized([]) + selection([10]))
+    _ = tpm.digest("the session's policy", session)
+    tpm.authorized(
+      "unseal", nvRead, handles: [sealed, sealed], names: names, readParameters(secret.count),
+      by: &session)
+    tpm.authorized(
+      "unseal again on the spent session", nvRead, handles: [sealed, sealed], names: names,
+      readParameters(secret.count), by: &session)
+    tpm.policy("assert the PCR again", 0x17f, session, sized([]) + selection([10]))
+    tpm.authorized(
+      "write under a policy the index does not write by", nvWrite, handles: [sealed, sealed],
+      names: names, sized([1]) + big(0, 2), by: &session)
+    tpm.authorized(
+      "unseal without a code", nvRead, handles: [sealed, sealed], names: names,
+      readParameters(secret.count), by: &session, unsigned: true)
+
+    // The measured state moves on: the assertion made before is stale,
+    // and one made after does not match what the index was sealed to.
+    tpm.policy("assert the PCR once more", 0x17f, session, sized([]) + selection([10]))
+    tpm.plain("measure more", extend(10, later))
+    tpm.authorized(
+      "unseal after the PCR changed", nvRead, handles: [sealed, sealed], names: names,
+      readParameters(secret.count), by: &session)
+    tpm.policy("assert the changed PCR on the stale session", 0x17f, session, sized([]) + selection([10]))
+    tpm.policy("restart", 0x180, session)
+    tpm.policy("assert the changed PCR", 0x17f, session, sized([]) + selection([10]))
+    tpm.authorized(
+      "unseal in another measured state", nvRead, handles: [sealed, sealed], names: names,
+      readParameters(secret.count), by: &session)
+
+    // Either of two measured states (an update's old and new kernel).
+    tpm.policy("assert the new PCR on trial", 0x17f, trial, sized([]) + selection([10]))
+    let after = tpm.digest("the new policy", trial)
+    tpm.policy("one branch", 0x171, trial, big(1, 4) + sized(now))
+    tpm.policy("either on trial", 0x171, trial, big(2, 4) + sized(now) + sized(after))
+    let both = tpm.digest("the policy of either", trial)
+    tpm.plain(
+      "define an index for either state",
+      defineWithPolicy(either, attributes: policyIndex, bytes: 8, policy: both))
+    let eitherName = tpm.name(either)
+    tpm.policy("restart", 0x180, session)
+    tpm.policy("either before any assertion", 0x171, session, big(2, 4) + sized(now) + sized(after))
+    tpm.policy("assert the PCR", 0x17f, session, sized([]) + selection([10]))
+    tpm.policy("either", 0x171, session, big(2, 4) + sized(now) + sized(after))
+    tpm.authorized(
+      "write under either", nvWrite, handles: [either, either], names: [eitherName, eitherName],
+      sized([1, 2, 3, 4, 5, 6, 7, 8]) + big(0, 2), by: &session)
+    let writtenName = tpm.name(either)
+    tpm.policy("assert the PCR", 0x17f, session, sized([]) + selection([10]))
+    tpm.policy("either", 0x171, session, big(2, 4) + sized(now) + sized(after))
+    tpm.authorized(
+      "read under either", nvRead, handles: [either, either], names: [writtenName, writtenName],
+      readParameters(8), by: &session)
+
+    // A policy of one command and the index's authorization.
+    let word = Array("index word".utf8)
+    tpm.policy("restart the trial", 0x180, trial)
+    tpm.policy("a command on trial", 0x16c, trial, big(UInt64(nvRead), 4))
+    tpm.policy("another command", 0x16c, trial, big(UInt64(nvWrite), 4))
+    tpm.policy("no command", 0x16c, trial, big(0x7fff, 4))
+    tpm.policy("the authorization on trial", 0x16b, trial)
+    let reading = tpm.digest("the policy of reading with the authorization", trial)
+    tpm.plain(
+      "define a guarded index",
+      defineWithPolicy(
+        guarded, attributes: policyIndex | 1 << 2, bytes: 4, policy: reading, authorization: word))
+    tpm.plain("write it by password", write(guarded, [9, 8, 7, 6], password: word))
+    let guardedName = tpm.name(guarded)
+    let guardedNames = [guardedName, guardedName]
+    tpm.policy("restart", 0x180, session)
+    tpm.policy("the command", 0x16c, session, big(UInt64(nvRead), 4))
+    tpm.policy("the authorization", 0x16b, session)
+    tpm.authorized(
+      "read without the authorization", nvRead, handles: [guarded, guarded], names: guardedNames,
+      readParameters(4), by: &session)
+    tpm.authorized(
+      "read with it", nvRead, handles: [guarded, guarded], names: guardedNames,
+      readParameters(4), by: &session, secret: word)
+    tpm.policy("the command", 0x16c, session, big(UInt64(nvRead), 4))
+    tpm.policy("the password", 0x18c, session)
+    tpm.authorized(
+      "read with a wrong password", nvRead, handles: [guarded, guarded], names: guardedNames,
+      readParameters(4), by: &session, password: [1])
+    tpm.authorized(
+      "read with the password", nvRead, handles: [guarded, guarded], names: guardedNames,
+      readParameters(4), by: &session, password: word)
+    tpm.policy("the command", 0x16c, session, big(UInt64(nvRead), 4))
+    tpm.policy("the authorization", 0x16b, session)
+    tpm.authorized(
+      "another command than the policy's", nvWrite, handles: [guarded, guarded],
+      names: guardedNames, sized([1]) + big(0, 2), by: &session, secret: word)
+
+    // A policy of an index never written: written once.
+    tpm.policy("restart the trial", 0x180, trial)
+    tpm.policy("unwritten on trial", 0x18f, trial, [0])
+    tpm.policy("written as well", 0x18f, trial, [1])
+    tpm.policy("neither", 0x18f, trial, [2])
+    let unwritten = tpm.digest("the policy of an unwritten index", trial)
+    tpm.plain(
+      "define a write-once index",
+      defineWithPolicy(once, attributes: policyIndex | 1 << 18, bytes: 2, policy: unwritten))
+    var onceName = tpm.name(once)
+    tpm.policy("restart", 0x180, session)
+    tpm.policy("unwritten", 0x18f, session, [0])
+    tpm.authorized(
+      "write it once", nvWrite, handles: [once, once], names: [onceName, onceName],
+      sized([5, 5]) + big(0, 2), by: &session)
+    onceName = tpm.name(once)
+    tpm.policy("unwritten", 0x18f, session, [0])
+    tpm.authorized(
+      "write it twice", nvWrite, handles: [once, once], names: [onceName, onceName],
+      sized([6, 6]) + big(0, 2), by: &session)
+    tpm.plain("what it holds", read(once, bytes: 2))
+
+    // A policy session on what has no policy; a trial session as one.
+    tpm.plain("define a counter", define(counter, attributes: platformCounter, bytes: 8))
+    let counterName = tpm.name(counter)
+    tpm.authorized(
+      "a policy session for the platform", nvIncrement, handles: [platform, counter],
+      names: [handleName(platform), counterName], by: &session)
+    var onTrial = trial
+    tpm.authorized(
+      "a trial session authorizing", nvRead, handles: [sealed, sealed], names: names,
+      readParameters(secret.count), by: &onTrial)
+    tpm.plain("a policy command on no session", command(0x189, handles: [0x0300_0002]))
+    tpm.plain("a policy command on a hierarchy", command(0x189, handles: [platform]))
+
+    // Authenticated sessions: the platform's authorization never crosses
+    // the bus.
+    let first = Array("platform word".utf8)
+    let second = Array("another platform word".utf8)
+    tpm.plain("set the platform's authorization", changePlatformAuthorization(from: [], to: first))
+    guard var signing = tpm.start("an authenticated session", type: 0) else { return }
+    tpm.plain("a policy command on it", command(0x189, handles: [signing.handle]))
+    tpm.authorized(
+      "advance without the authorization", nvIncrement, handles: [platform, counter],
+      names: [handleName(platform), counterName], by: &signing)
+    tpm.authorized(
+      "advance", nvIncrement, handles: [platform, counter],
+      names: [handleName(platform), counterName], by: &signing, secret: first)
+    let advanced = tpm.name(counter)
+    tpm.authorized(
+      "advance signing other parameters", nvIncrement, handles: [platform, counter],
+      names: [handleName(platform), counterName], by: &signing, secret: first)
+    tpm.authorized(
+      "advance again", nvIncrement, handles: [platform, counter],
+      names: [handleName(platform), advanced], by: &signing, secret: first)
+    tpm.authorized(
+      "change the authorization", 0x129, handles: [platform], names: [handleName(platform)],
+      sized(second), by: &signing, secret: first, answerSecret: second)
+    tpm.authorized(
+      "advance by the old one", nvIncrement, handles: [platform, counter],
+      names: [handleName(platform), advanced], by: &signing, secret: first)
+    tpm.authorized(
+      "advance by the new one", nvIncrement, handles: [platform, counter],
+      names: [handleName(platform), advanced], by: &signing, secret: second)
+    tpm.authorized(
+      "extend in the session", 0x182, handles: [11], names: [handleName(11)],
+      big(1, 4) + big(0x000b, 2) + measurement, by: &signing)
+    tpm.authorized(
+      "attributes this TPM gives no session", nvIncrement, handles: [platform, counter],
+      names: [handleName(platform), advanced], by: &signing, secret: second, attributes: 0x09)
+    tpm.authorized(
+      "advance and end the session", nvIncrement, handles: [platform, counter],
+      names: [handleName(platform), advanced], by: &signing, secret: second, attributes: 0)
+    tpm.authorized(
+      "advance on the ended session", nvIncrement, handles: [platform, counter],
+      names: [handleName(platform), advanced], by: &signing, secret: second)
+    tpm.plain("the count", read(counter, bytes: 8))
+
+    // A session bound to the platform does not ask for its authorization
+    // again, and asks for another entity's.
+    if var bound = tpm.start("a bound session", type: 0, bind: platform, bindAuthorization: second) {
+      tpm.authorized(
+        "advance in the bound session", nvIncrement, handles: [platform, counter],
+        names: [handleName(platform), advanced], by: &bound)
+      tpm.authorized(
+        "advance by the index without its authorization", nvIncrement,
+        handles: [counter, counter], names: [advanced, advanced], by: &bound, secret: [1])
+      tpm.authorized(
+        "advance by the index", nvIncrement, handles: [counter, counter],
+        names: [advanced, advanced], by: &bound, secret: [])
+      tpm.plain("end it", command(0x165, big(UInt64(bound.handle), 4)))
+      tpm.plain("end it twice", command(0x165, big(UInt64(bound.handle), 4)))
+    }
+
+    // Locked against reading for the boot, and deleted.
+    tpm.policy("restart", 0x180, session)
+    tpm.plain(
+      "lock the sealed index against reading",
+      command(0x14f, handles: [platform, sealed], passwords: [second]))
+    tpm.plain(
+      "lock it as its writer", command(0x14f, handles: [sealed, sealed], passwords: [[]]))
+    tpm.plain("lock one that cannot be", command(0x14f, handles: [platform, counter], passwords: [second]))
+    tpm.plain("delete the index for either", command(0x122, handles: [platform, either], passwords: [second]))
+    tpm.plain("its public area", readPublic(either))
+    tpm.plain("delete it twice", command(0x122, handles: [platform, either], passwords: [second]))
+    tpm.plain(
+      "delete with a wrong password", command(0x122, handles: [platform, once], passwords: [[]]))
+    tpm.plain(
+      "delete a platform index as the owner",
+      command(0x122, handles: [0x4000_0001, once], passwords: [[]]))
+
+    // An index of either state, locked against reading once it was read.
+    tpm.plain(
+      "define a latched index",
+      defineWithPolicy(latch, attributes: policyIndex | 1 << 31, bytes: 4, policy: both))
+    for step in ["write", "read", "lock", "read locked", "lock twice", "write locked"] {
+      let name = tpm.name(latch)
+      tpm.policy("assert the PCR", 0x17f, session, sized([]) + selection([10]))
+      tpm.policy("either", 0x171, session, big(2, 4) + sized(now) + sized(after))
+      switch step {
+      case "write", "write locked":
+        tpm.authorized(
+          "\(step) the latched index", nvWrite, handles: [latch, latch], names: [name, name],
+          sized([4, 3, 2, 1]) + big(0, 2), by: &session)
+      case "read", "read locked":
+        tpm.authorized(
+          "\(step) the latched index", nvRead, handles: [latch, latch], names: [name, name],
+          readParameters(4), by: &session)
+      default:
+        tpm.authorized(
+          "\(step) the latched index", 0x14f, handles: [latch, latch], names: [name, name],
+          by: &session)
+      }
+      tpm.policy("restart", 0x180, session)
+    }
+    tpm.plain("its public area", readPublic(latch))
+
+    // Sessions are few, and starting one has rules.
+    _ = tpm.start("a nonce too short", type: 1, nonceBytes: 8)
+    _ = tpm.start("a kind of session there is none of", type: 2)
+    _ = tpm.start("a salt without a key", type: 1, salt: [1, 2, 3])
+    _ = tpm.start("a key that is not loaded", type: 1, key: 0x8000_0001, salt: [1])
+    _ = tpm.start("bound to no index", type: 0, bind: either)
+    var held: [HeldSession] = []
+    for number in 0..<3 {
+      guard let more = tpm.start("session \(number)", type: 1) else { break }
+      held.append(more)
+    }
+    for more in held { tpm.plain("end one", command(0x165, big(UInt64(more.handle), 4))) }
+    tpm.plain("end the policy session", command(0x165, big(UInt64(session.handle), 4)))
+    tpm.plain("end the trial session", command(0x165, big(UInt64(trial.handle), 4)))
+    tpm.policy("a command on the ended session", 0x180, session)
+  }
+
+  /// Sessions, policies and the sealed index answer as `swtpm` answers.
+  func testSessionsAndPoliciesAnswerAsTheReferenceDoes() throws {
+    guard let reference = try SoftwareTPM() else {
+      throw XCTSkip("no swtpm on PATH to compare against")
+    }
+    let window = Window(try makeDomain().rootOfTrust)
+    let ours = Caller { window.submit($0) }
+    let theirs = Caller { reference.submit($0) }
+    exercise(ours)
+    exercise(theirs)
+    XCTAssertEqual(ours.transcript.count, theirs.transcript.count)
+    for (step, lines) in zip(ours.transcript, theirs.transcript).enumerated() {
+      XCTAssertEqual(lines.0, lines.1, "step \(step + 1)")
+    }
+  }
+
+  private func refused(_ tpm: Caller) -> String? {
+    tpm.transcript.last.flatMap { $0.split(separator: " ").last }.map(String.init)
+  }
+
+  /// Section 5.2, sealed storage: what was sealed to a measured boot is
+  /// read only in a boot measured the same, by a session of that boot,
+  /// and a lock against reading holds until the next reset.
+  func testASealedIndexIsReadOnlyInTheBootItWasSealedTo() throws {
+    let domain = try makeDomain()
+    let window = Window(domain.rootOfTrust)
+    let tpm = Caller { window.submit($0) }
+    let measurement = [UInt8](repeating: 0x31, count: 32)
+    let pcr = sized([]) + selection([10])
+    var machine = try XCTUnwrap(HostedMachine(cpuCount: 1, resetDomain: domain))
+    XCTAssertEqual(code(tpm.plain("measure", extend(10, measurement))), 0)
+    let trial = try XCTUnwrap(tpm.start("trial", type: 3))
+    XCTAssertEqual(code(tpm.policy("assert", 0x17f, trial, pcr)), 0)
+    let policy = tpm.digest("policy", trial)
+    XCTAssertEqual(
+      code(tpm.plain("define", defineWithPolicy(sealed, attributes: sealedIndex, bytes: secret.count, policy: policy))), 0)
+    XCTAssertEqual(code(tpm.plain("seal", write(sealed, secret))), 0)
+    let name = tpm.name(sealed)
+    func unseal(_ session: inout HeldSession) -> [UInt8]? {
+      tpm.authorized(
+        "unseal", nvRead, handles: [sealed, sealed], names: [name, name],
+        readParameters(secret.count), by: &session)
+    }
+    var session = try XCTUnwrap(tpm.start("session", type: 1))
+    XCTAssertEqual(code(tpm.policy("assert", 0x17f, session, pcr)), 0)
+    XCTAssertEqual(unseal(&session), sized(secret))
+
+    // Into the next kernel without firmware: the session and what it
+    // asserted are still there, and so is the measured state.
+    XCTAssertEqual(code(tpm.policy("assert", 0x17f, session, pcr)), 0)
+    let refusal = machine.run(cpu: 0) {
+      _ = machine.maskInterrupts()
+      return machine.enterKernel(blockAddress: 1, quiesceStarted: 0)
+    }
+    XCTAssertEqual(refusal, .some(nil))
+    XCTAssertTrue(machine.powerOff())
+    machine = try XCTUnwrap(HostedMachine(cpuCount: 1, resetDomain: domain))
+    XCTAssertEqual(unseal(&session), sized(secret))
+
+    for kind in [HostedResetKind.warm, .cold] {
+      XCTAssertTrue(machine.reset(kind))
+      XCTAssertTrue(machine.powerOff())
+      machine = try XCTUnwrap(HostedMachine(cpuCount: 1, resetDomain: domain))
+      // The sessions of the boot before are gone.
+      XCTAssertNotEqual(code(tpm.policy("assert", 0x17f, session, pcr)), 0)
+      XCTAssertNotEqual(code(tpm.policy("assert", 0x17f, trial, pcr)), 0)
+      session = try XCTUnwrap(tpm.start("session", type: 1))
+      // Nothing measured yet: the policy is another one.
+      XCTAssertEqual(code(tpm.policy("assert", 0x17f, session, pcr)), 0)
+      XCTAssertNil(unseal(&session))
+      // An extend after the assertion is noticed even when it is the
+      // first of the boot.
+      XCTAssertEqual(code(tpm.policy("restart", 0x180, session)), 0)
+      XCTAssertEqual(code(tpm.policy("assert", 0x17f, session, pcr)), 0)
+      XCTAssertEqual(code(tpm.plain("measure", extend(10, measurement))), 0)
+      XCTAssertNil(unseal(&session))
+      XCTAssertEqual(refused(tpm), "128")
+      // Measured as it was when sealed.
+      XCTAssertEqual(code(tpm.policy("restart", 0x180, session)), 0)
+      XCTAssertEqual(code(tpm.policy("assert", 0x17f, session, pcr)), 0)
+      XCTAssertEqual(unseal(&session), sized(secret))
+      // Locked for the rest of the boot.
+      XCTAssertEqual(code(tpm.policy("assert", 0x17f, session, pcr)), 0)
+      XCTAssertNotNil(
+        tpm.authorized("lock", 0x14f, handles: [sealed, sealed], names: [name, name], by: &session))
+      XCTAssertEqual(code(tpm.policy("assert", 0x17f, session, pcr)), 0)
+      XCTAssertNil(unseal(&session))
+      XCTAssertEqual(code(tpm.plain("by password", read(sealed, bytes: secret.count))) == 0, false)
+    }
+    // A boot measured otherwise never reads it.
+    XCTAssertTrue(machine.reset(.cold))
+    XCTAssertTrue(machine.powerOff())
+    machine = try XCTUnwrap(HostedMachine(cpuCount: 1, resetDomain: domain))
+    XCTAssertEqual(code(tpm.plain("measure", extend(10, [UInt8](repeating: 0x32, count: 32)))), 0)
+    session = try XCTUnwrap(tpm.start("session", type: 1))
+    XCTAssertEqual(code(tpm.policy("assert", 0x17f, session, pcr)), 0)
+    XCTAssertNil(unseal(&session))
+    XCTAssertTrue(machine.reset(.cold))
+    XCTAssertTrue(machine.powerOff())
+  }
+}

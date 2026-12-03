@@ -32,6 +32,8 @@ struct HostedTPMFault: Error {
   static let locality = HostedTPMFault(0x907)
   static let size = HostedTPMFault(0x095)
   static let attributes = HostedTPMFault(0x082)
+  static let pcrChanged = HostedTPMFault(0x128)
+  static let sessionMemory = HostedTPMFault(0x903)
 
   /// A format-one code about the `number`th handle, parameter or session.
   static func handle(_ code: UInt32, _ number: Int) -> HostedTPMFault {
@@ -55,8 +57,11 @@ private enum Code {
   static let authFail: UInt32 = 0x0e
   static let size: UInt32 = 0x15
   static let insufficient: UInt32 = 0x1a
+  static let symmetric: UInt32 = 0x16
+  static let policyFail: UInt32 = 0x1d
   static let reservedBits: UInt32 = 0x21
   static let badAuth: UInt32 = 0x22
+  static let policyCommand: UInt32 = 0x24
 }
 
 private struct Reader {
@@ -140,6 +145,52 @@ private struct NVIndex {
   var name: [UInt8] { big(0x000b, 2) + HostedSHA256.digest(publicArea) }
 }
 
+/// One session of a command's authorization area.
+private enum Authorization {
+  case password([UInt8])
+  case session(slot: Int, nonceCaller: [UInt8], attributes: UInt8, code: [UInt8])
+}
+
+/// An authorization session (library specification, part 1, section 19):
+/// unsalted, without parameter encryption.
+private struct Session {
+  enum Kind { case authenticated, policy, trial }
+  let kind: Kind
+  var nonce: [UInt8]
+  /// Empty unless the session was bound to an entity when it started.
+  let key: [UInt8]
+  /// The name and authorization of the entity an authenticated session is
+  /// bound to: its authorization is in `key` and is not asked for again.
+  let bound: (name: [UInt8], authorization: [UInt8])?
+  // What a policy session has been shown.
+  var policy = [UInt8](repeating: 0, count: 32)
+  /// The PCR update count the PCR assertion was true at.
+  var pcrUpdates: UInt32?
+  var commandCode: UInt32?
+  var needsAuthorization = false
+  var needsPassword = false
+  var written: Bool?
+
+  mutating func restartPolicy() {
+    policy = [UInt8](repeating: 0, count: 32)
+    pcrUpdates = nil
+    commandCode = nil
+    needsAuthorization = false
+    needsPassword = false
+    written = nil
+  }
+}
+
+/// What a session authorized, kept for the response's code.
+private struct Grant {
+  let handle: UInt32
+  let includesAuthorization: Bool
+  let authorization: [UInt8]
+  /// The session carried a password where its code goes; the answer then
+  /// carries no code.
+  var byPassword = false
+}
+
 private struct HashSequence {
   let authorization: [UInt8]
   /// An event sequence has no algorithm of its own: it is hashed in every
@@ -161,9 +212,14 @@ private struct HashSequence {
 /// Implemented: Startup (answered as already started), GetRandom,
 /// PCR_Extend, PCR_Read, HashSequenceStart, SequenceUpdate,
 /// SequenceComplete, EventSequenceComplete, FlushContext, NV_DefineSpace,
-/// NV_ReadPublic, NV_Read, NV_Write, NV_Increment, NV_WriteLock and
-/// HierarchyChangeAuth, authorized by password sessions. Any other command
-/// is answered TPM_RC_COMMAND_CODE.
+/// NV_UndefineSpace, NV_ReadPublic, NV_Read, NV_Write, NV_Increment,
+/// NV_WriteLock, NV_ReadLock, HierarchyChangeAuth, StartAuthSession,
+/// PolicyPCR, PolicyOR, PolicyCommandCode, PolicyAuthValue, PolicyPassword,
+/// PolicyNvWritten, PolicyGetDigest and PolicyRestart. A command is
+/// authorized by a password, by an authenticated (HMAC) session, bound or
+/// not, or, for an index that has a policy, by a policy session. Sealed
+/// storage is an index read under a policy of PCR values. Any other
+/// command is answered TPM_RC_COMMAND_CODE.
 public final class HostedTPM: HostedDeviceRegisters, @unchecked Sendable {
   /// The bytes of register space the device decodes.
   public static let registerBytes: UInt64 = 0x1000
@@ -171,6 +227,7 @@ public final class HostedTPM: HostedDeviceRegisters, @unchecked Sendable {
   public static let bufferBytes = 4096
   static let pcrCount = 24
   static let sequenceSlots = 3
+  static let sessionSlots = 3
   static let maximumIndexBytes = 2048
   static let maximumDigestBuffer = 1024
   /// What the non-volatile memory holds, in data bytes and per-index
@@ -196,6 +253,12 @@ public final class HostedTPM: HostedDeviceRegisters, @unchecked Sendable {
   private var platformAuthorization: [UInt8] = []
   private var ownerAuthorization: [UInt8] = []
   private var proofs: [UInt32: [UInt8]] = [:]
+  private var sessions = [Session?](repeating: nil, count: HostedTPM.sessionSlots)
+  // The command being run, for the sessions that sign it.
+  private var runningCode: UInt32 = 0
+  private var runningHandles: [UInt32] = []
+  private var runningParameters: [UInt8] = []
+  private var grants: [Grant?] = []
 
   init() {
     restart()
@@ -220,6 +283,7 @@ public final class HostedTPM: HostedDeviceRegisters, @unchecked Sendable {
     }
     pcrUpdates = 0
     sequences = [HashSequence?](repeating: nil, count: Self.sequenceSlots)
+    sessions = [Session?](repeating: nil, count: Self.sessionSlots)
     platformAuthorization = []
     for (handle, var index) in indexes {
       if index.has(NVIndex.writeUntilRestart) { index.attributes &= ~NVIndex.writeLocked }
@@ -342,7 +406,9 @@ public final class HostedTPM: HostedDeviceRegisters, @unchecked Sendable {
     0x144: (0, 0), 0x17b: (0, 0), 0x182: (1, 1), 0x17e: (0, 0), 0x186: (0, 0),
     0x15c: (1, 1), 0x13e: (1, 1), 0x185: (2, 2), 0x165: (0, 0), 0x12a: (1, 1),
     0x169: (1, 0), 0x14e: (2, 1), 0x137: (2, 1), 0x134: (2, 1), 0x138: (2, 1),
-    0x129: (1, 1),
+    0x129: (1, 1), 0x122: (2, 1), 0x14f: (2, 1), 0x176: (2, 0), 0x17f: (1, 0),
+    0x171: (1, 0), 0x16c: (1, 0), 0x16b: (1, 0), 0x18c: (1, 0), 0x18f: (1, 0),
+    0x189: (1, 0), 0x180: (1, 0),
   ]
 
   private func execute(_ bytes: [UInt8]) -> [UInt8] {
@@ -365,44 +431,199 @@ public final class HostedTPM: HostedDeviceRegisters, @unchecked Sendable {
       guard let handle = reader.u32() else { throw .commandSize }
       handles.append(handle)
     }
-    var passwords: [[UInt8]] = []
+    var authorizations: [Authorization] = []
     if tag == 0x8002 {
       guard let area = reader.u32(), area >= 9, Int(area) <= reader.remaining else {
         throw .authSize
       }
-      var sessions = Reader(bytes: bytes, at: reader.at, end: reader.at + Int(area))
+      var given = Reader(bytes: bytes, at: reader.at, end: reader.at + Int(area))
       reader.at += Int(area)
-      while sessions.remaining > 0 {
-        guard let handle = sessions.u32(), sessions.sized() != nil, sessions.u8() != nil,
-          let password = sessions.sized()
+      while given.remaining > 0 {
+        guard let handle = given.u32(), let nonce = given.sized(), let attributes = given.u8(),
+          let secret = given.sized()
         else { throw .authSize }
-        // Only password sessions exist: no other session was ever started.
-        guard handle == 0x4000_0009 else { throw HostedTPMFault(0x918 + UInt32(passwords.count)) }
-        // A password authorizes a handle; one beyond the handles has none.
-        guard passwords.count < shape.authorized else {
-          throw .session(Code.handle, passwords.count + 1)
+        let number = authorizations.count + 1
+        if handle == 0x4000_0009 {
+          // A password authorizes a handle; one beyond the handles has none.
+          guard number <= shape.authorized else { throw .session(Code.handle, number) }
+          authorizations.append(.password(secret))
+          continue
         }
-        passwords.append(password)
+        let slot = Int(handle & 0x00ff_ffff)
+        guard handle >> 24 == 0x02 || handle >> 24 == 0x03 else {
+          throw .session(Code.value, number)
+        }
+        guard slot < Self.sessionSlots, let session = sessions[slot],
+          (session.kind == .authenticated) == (handle >> 24 == 0x02)
+        else { throw HostedTPMFault(0x918 + UInt32(number - 1)) }
+        guard nonce.count <= 64, secret.count <= 64 else { throw .session(Code.size, number) }
+        guard attributes & 0x18 == 0 else { throw .session(Code.reservedBits, number) }
+        // A session is used once in a command.
+        for case .session(slot, _, _, _) in authorizations { throw .session(Code.handle, number) }
+        // Sessions only authorize here: no audit digest is kept and no
+        // session has a cipher for a parameter, and a trial session
+        // authorizes nothing.
+        guard number <= shape.authorized, attributes & 0xe6 == 0, session.kind != .trial else {
+          throw .session(Code.attributes, number)
+        }
+        authorizations.append(
+          .session(slot: slot, nonceCaller: nonce, attributes: attributes, code: secret))
       }
     }
-    guard passwords.count == shape.authorized else { throw .authMissing }
+    guard authorizations.count == shape.authorized else { throw .authMissing }
     var parameters = Reader(bytes: bytes, at: reader.at, end: bytes.count)
-    let body = try perform(code, handles: handles, passwords: passwords, &parameters)
+    runningCode = code
+    runningHandles = handles
+    runningParameters = Array(bytes[reader.at...])
+    grants = [Grant?](repeating: nil, count: authorizations.count)
+    let body = try perform(code, handles: handles, authorizations, &parameters)
     var reply = big(UInt64(tag), 2) + big(0, 4) + big(0, 4) + body.handles
     if tag == 0x8002 { reply += big(UInt64(body.parameters.count), 4) }
     reply += body.parameters
-    for _ in passwords { reply += [0, 0, 1, 0, 0] }
+    var closing: [(slot: Int, nonce: [UInt8]?)] = []
+    for (number, authorization) in authorizations.enumerated() {
+      guard case .session(let slot, let nonceCaller, let attributes, let code) = authorization,
+        let session = sessions[slot]
+      else {
+        reply += [0, 0, 1, 0, 0]
+        continue
+      }
+      var nonce = [UInt8](repeating: 0, count: session.nonce.count)
+      guard nonce.withUnsafeMutableBytes({ hostedFillEntropy($0) }) else { throw .failure }
+      var key = session.key
+      if let grant = grants[number], grant.includesAuthorization {
+        // A hierarchy whose authorization the command changed signs with
+        // the new one.
+        switch grant.handle {
+        case 0x4000_000c: key += platformAuthorization
+        case 0x4000_0001: key += ownerAuthorization
+        default: key += grant.authorization
+        }
+      }
+      var signature: [UInt8] = []
+      if !(key.isEmpty && code.isEmpty), grants[number]?.byPassword != true {
+        let answered = HostedSHA256.digest(big(0, 4) + big(UInt64(runningCode), 4) + body.parameters)
+        signature = HostedSHA256.authenticationCode(
+          key: key, message: answered + nonce + nonceCaller + [attributes])
+      }
+      reply += sized(nonce) + [attributes] + sized(signature)
+      closing.append((slot, attributes & 1 != 0 ? nonce : nil))
+    }
     guard reply.count <= Self.bufferBytes else { throw .failure }
+    // The command succeeded: a session not continued is over, and a policy
+    // session has been spent and has to be satisfied again.
+    for (slot, nonce) in closing {
+      guard let nonce else {
+        sessions[slot] = nil
+        continue
+      }
+      sessions[slot]?.nonce = nonce
+      if sessions[slot]?.kind == .policy { sessions[slot]?.restartPolicy() }
+    }
     reply.replaceSubrange(2..<6, with: big(UInt64(reply.count), 4))
     return reply
   }
 
-  private func authorize(
-    _ passwords: [[UInt8]], _ session: Int, against value: [UInt8], dictionaryAttackExempt: Bool
-  ) throws(HostedTPMFault) {
-    guard trimmed(passwords[session]) == trimmed(value) else {
-      throw .session(dictionaryAttackExempt ? Code.badAuth : Code.authFail, session + 1)
+  /// The name the command's hash and a bound session know an entity by.
+  private func name(of handle: UInt32) -> [UInt8] {
+    switch handle >> 24 {
+    case 0x01: return indexes[handle]?.name ?? big(UInt64(handle), 4)
+    case 0x80: return []  // A sequence object has no name.
+    default: return big(UInt64(handle), 4)
     }
+  }
+
+  /// Checks an authenticated session's code over the command against
+  /// `key`, which is the session's own and, unless the session is bound to
+  /// the entity, the entity's authorization.
+  private func verify(
+    _ authorizations: [Authorization], _ number: Int, handle: UInt32, value: [UInt8],
+    includesAuthorization: Bool, dictionaryAttackExempt: Bool
+  ) throws(HostedTPMFault) {
+    guard case .session(let slot, let nonceCaller, let attributes, let code) = authorizations[number],
+      let session = sessions[slot]
+    else { throw .failure }
+    let key = session.key + (includesAuthorization ? trimmed(value) : [])
+    if !(key.isEmpty && code.isEmpty) {
+      var hash = HostedSHA256()
+      hash.update(big(UInt64(runningCode), 4))
+      for handle in runningHandles { hash.update(name(of: handle)) }
+      hash.update(runningParameters)
+      let expected = HostedSHA256.authenticationCode(
+        key: key, message: hash.digest() + nonceCaller + session.nonce + [attributes])
+      var difference: UInt8 = code.count == expected.count ? 0 : 1
+      for (a, b) in zip(code, expected) { difference |= a ^ b }
+      guard difference == 0 else {
+        throw .session(dictionaryAttackExempt ? Code.badAuth : Code.authFail, number + 1)
+      }
+    }
+    grants[number] = Grant(
+      handle: handle, includesAuthorization: includesAuthorization, authorization: trimmed(value))
+  }
+
+  /// The authorization of `handle`, whose value is `value`, by the
+  /// `session`th session: a password, or an authenticated session's code.
+  private func authorize(
+    _ authorizations: [Authorization], _ session: Int, handle: UInt32, against value: [UInt8],
+    dictionaryAttackExempt: Bool
+  ) throws(HostedTPMFault) {
+    switch authorizations[session] {
+    case .password(let password):
+      guard trimmed(password) == trimmed(value) else {
+        throw .session(dictionaryAttackExempt ? Code.badAuth : Code.authFail, session + 1)
+      }
+    case .session(let slot, _, _, _):
+      // Only an index has a policy a policy session could satisfy.
+      guard let held = sessions[slot], held.kind == .authenticated else { throw .authUnavailable }
+      var includes = true
+      if let bound = held.bound, bound.name == name(of: handle), bound.authorization == trimmed(value) {
+        includes = false
+      }
+      try verify(
+        authorizations, session, handle: handle, value: value, includesAuthorization: includes,
+        dictionaryAttackExempt: dictionaryAttackExempt)
+    }
+  }
+
+  /// Whether the `session`th session is a policy session.
+  private func policySession(_ authorizations: [Authorization], _ session: Int) -> Int? {
+    guard case .session(let slot, _, _, _) = authorizations[session],
+      sessions[slot]?.kind == .policy
+    else { return nil }
+    return slot
+  }
+
+  /// The policy session a policy command names in its first handle.
+  private func policySlot(_ handle: UInt32) throws(HostedTPMFault) -> Int {
+    guard handle >> 24 == 0x03 else { throw .handle(Code.value, 1) }
+    let slot = Int(handle & 0x00ff_ffff)
+    guard slot < Self.sessionSlots, let session = sessions[slot], session.kind != .authenticated
+    else { throw HostedTPMFault(0x910) }
+    return slot
+  }
+
+  /// A selection of PCRs as a command gives it, and the digest of what
+  /// the selected PCRs hold.
+  private func selectedPCRs(
+    _ parameters: inout Reader, number: Int
+  ) throws(HostedTPMFault) -> (selection: [UInt8], digest: [UInt8]) {
+    guard let count = parameters.u32() else { throw .parameter(Code.insufficient, number) }
+    guard count <= 1 else { throw .parameter(Code.size, number) }
+    var selection = big(UInt64(count), 4)
+    var values: [UInt8] = []
+    if count == 1 {
+      guard let algorithm = parameters.u16(), let select = parameters.u8() else {
+        throw .parameter(Code.insufficient, number)
+      }
+      guard algorithm == 0x000b else { throw .parameter(Code.hash, number) }
+      guard select == 3 else { throw .parameter(Code.value, number) }
+      guard let asked = parameters.take(3) else { throw .parameter(Code.insufficient, number) }
+      for pcr in 0..<Self.pcrCount where asked[pcr / 8] >> UInt8(pcr % 8) & 1 != 0 {
+        values += pcrs[pcr]
+      }
+      selection += big(0x000b, 2) + [3] + asked
+    }
+    return (selection, HostedSHA256.digest(values))
   }
 
   private func finished(_ reader: Reader) throws(HostedTPMFault) {
@@ -412,12 +633,12 @@ public final class HostedTPM: HostedDeviceRegisters, @unchecked Sendable {
   /// A PCR handle for a command that extends: nil for TPM_RH_NULL, which
   /// such a command accepts and does nothing with.
   private func extendable(
-    _ handle: UInt32, number: Int, _ passwords: [[UInt8]], session: Int
+    _ handle: UInt32, number: Int, _ passwords: [Authorization], session: Int
   ) throws(HostedTPMFault) -> Int? {
     guard handle == 0x4000_0007 || handle < UInt32(Self.pcrCount) else {
       throw .handle(Code.value, number)
     }
-    try authorize(passwords, session, against: [], dictionaryAttackExempt: true)
+    try authorize(passwords, session, handle: handle, against: [], dictionaryAttackExempt: true)
     return handle == 0x4000_0007 ? nil : Int(handle)
   }
 
@@ -440,7 +661,7 @@ public final class HostedTPM: HostedDeviceRegisters, @unchecked Sendable {
   /// The index a command names in its second handle, with the first handle
   /// authorized to read or to write it.
   private func authorizedIndex(
-    _ handles: [UInt32], _ passwords: [[UInt8]], write: Bool
+    _ handles: [UInt32], _ passwords: [Authorization], write: Bool
   ) throws(HostedTPMFault) -> NVIndex {
     // Handles are looked up in the order the command gives them.
     switch handles[0] {
@@ -453,22 +674,57 @@ public final class HostedTPM: HostedDeviceRegisters, @unchecked Sendable {
     guard let index = indexes[handles[1]] else { throw .handle(Code.handle, 2) }
     switch handles[0] {
     case 0x4000_000c:
-      try authorize(passwords, 0, against: platformAuthorization, dictionaryAttackExempt: true)
+      try authorize(
+        passwords, 0, handle: handles[0], against: platformAuthorization,
+        dictionaryAttackExempt: true)
       guard index.has(write ? NVIndex.platformWrite : NVIndex.platformRead) else {
         throw .nvAuthorization
       }
     case 0x4000_0001:
-      try authorize(passwords, 0, against: ownerAuthorization, dictionaryAttackExempt: false)
+      try authorize(
+        passwords, 0, handle: handles[0], against: ownerAuthorization,
+        dictionaryAttackExempt: false)
       guard index.has(write ? NVIndex.ownerWrite : NVIndex.ownerRead) else {
         throw .nvAuthorization
       }
     case index.handle:
+      let exempt = index.has(NVIndex.noDictionaryAttack)
+      if let slot = policySession(passwords, 0), let session = sessions[slot] {
+        // The index's policy: what the session was shown must be exactly
+        // what the index was defined to ask for, and still be true.
+        guard index.has(write ? NVIndex.policyWrite : NVIndex.policyRead) else {
+          throw .authUnavailable
+        }
+        if let updates = session.pcrUpdates, updates != pcrUpdates { throw .pcrChanged }
+        guard !index.policy.isEmpty, session.policy == index.policy else {
+          throw .session(Code.policyFail, 1)
+        }
+        if let code = session.commandCode, code != runningCode {
+          throw .session(Code.policyCommand, 1)
+        }
+        if let written = session.written, written != index.has(NVIndex.written) {
+          throw .session(Code.policyFail, 1)
+        }
+        if session.needsPassword {
+          guard case .session(_, _, _, let password) = passwords[0],
+            trimmed(password) == index.authorization
+          else { throw .session(exempt ? Code.badAuth : Code.authFail, 1) }
+          grants[0] = Grant(
+            handle: index.handle, includesAuthorization: false, authorization: [],
+            byPassword: true)
+        } else {
+          try verify(
+            passwords, 0, handle: index.handle, value: index.authorization,
+            includesAuthorization: session.needsAuthorization, dictionaryAttackExempt: exempt)
+        }
+        break
+      }
       guard index.has(write ? NVIndex.authWrite : NVIndex.authRead) else {
         throw .authUnavailable
       }
       try authorize(
-        passwords, 0, against: index.authorization,
-        dictionaryAttackExempt: index.has(NVIndex.noDictionaryAttack))
+        passwords, 0, handle: index.handle, against: index.authorization,
+        dictionaryAttackExempt: exempt)
     default:
       throw .nvAuthorization
     }
@@ -482,7 +738,7 @@ public final class HostedTPM: HostedDeviceRegisters, @unchecked Sendable {
   }
 
   private func perform(
-    _ code: UInt32, handles: [UInt32], passwords: [[UInt8]], _ parameters: inout Reader
+    _ code: UInt32, handles: [UInt32], _ passwords: [Authorization], _ parameters: inout Reader
   ) throws(HostedTPMFault) -> (handles: [UInt8], parameters: [UInt8]) {
     switch code {
     case 0x144:  // Startup: firmware started the TPM before the kernel ran.
@@ -553,7 +809,8 @@ public final class HostedTPM: HostedDeviceRegisters, @unchecked Sendable {
       var pcr: Int?
       if event { pcr = try extendable(handles[0], number: 1, passwords, session: 0) }
       try authorize(
-        passwords, event ? 1 : 0, against: sequence.authorization, dictionaryAttackExempt: true)
+        passwords, event ? 1 : 0, handle: handles[event ? 1 : 0], against: sequence.authorization,
+        dictionaryAttackExempt: true)
       guard let data = parameters.sized() else { throw .parameter(Code.insufficient, 1) }
       guard data.count <= Self.maximumDigestBuffer else { throw .parameter(Code.size, 1) }
       var hierarchy: UInt32 = 0
@@ -606,6 +863,13 @@ public final class HostedTPM: HostedDeviceRegisters, @unchecked Sendable {
       guard let handle = parameters.u32() else { throw .parameter(Code.insufficient, 1) }
       try finished(parameters)
       let slot = Int(handle & 0x00ff_ffff)
+      if handle >> 24 == 0x02 || handle >> 24 == 0x03 {
+        guard slot < Self.sessionSlots, let session = sessions[slot],
+          (session.kind == .authenticated) == (handle >> 24 == 0x02)
+        else { throw .parameter(Code.handle, 1) }
+        sessions[slot] = nil
+        return ([], [])
+      }
       guard handle >> 24 == 0x80, slot < Self.sequenceSlots, sequences[slot] != nil else {
         throw .parameter(Code.handle, 1)
       }
@@ -618,7 +882,8 @@ public final class HostedTPM: HostedDeviceRegisters, @unchecked Sendable {
       }
       let platform = handles[0] == 0x4000_000c
       try authorize(
-        passwords, 0, against: platform ? platformAuthorization : ownerAuthorization,
+        passwords, 0, handle: handles[0],
+        against: platform ? platformAuthorization : ownerAuthorization,
         dictionaryAttackExempt: platform)
       guard let value = parameters.sized() else { throw .parameter(Code.insufficient, 1) }
       guard value.count <= 32 else { throw .parameter(Code.size, 1) }
@@ -632,7 +897,8 @@ public final class HostedTPM: HostedDeviceRegisters, @unchecked Sendable {
       }
       let platform = handles[0] == 0x4000_000c
       try authorize(
-        passwords, 0, against: platform ? platformAuthorization : ownerAuthorization,
+        passwords, 0, handle: handles[0],
+        against: platform ? platformAuthorization : ownerAuthorization,
         dictionaryAttackExempt: platform)
       guard let authorization = parameters.sized() else { throw .parameter(Code.insufficient, 1) }
       guard authorization.count <= 32 else { throw .parameter(Code.size, 1) }
@@ -736,6 +1002,193 @@ public final class HostedTPM: HostedDeviceRegisters, @unchecked Sendable {
       }
       index.attributes |= NVIndex.writeLocked
       indexes[index.handle] = index
+      return ([], [])
+
+    case 0x14f:  // NV_ReadLock
+      var index: NVIndex
+      do {
+        index = try authorizedIndex(handles, passwords, write: false)
+      } catch {
+        // Locking a locked index changes nothing, and an index never
+        // written can be locked.
+        guard error.code == HostedTPMFault.nvLocked.code
+          || error.code == HostedTPMFault.nvUninitialized.code, let named = indexes[handles[1]]
+        else { throw error }
+        index = named
+      }
+      try finished(parameters)
+      guard index.has(NVIndex.readUntilRestart) else { throw .handle(Code.attributes, 2) }
+      index.attributes |= NVIndex.readLocked
+      indexes[index.handle] = index
+      return ([], [])
+
+    case 0x122:  // NV_UndefineSpace
+      guard handles[0] == 0x4000_000c || handles[0] == 0x4000_0001 else {
+        throw .handle(Code.value, 1)
+      }
+      guard handles[1] >> 24 == 0x01 else { throw .handle(Code.value, 2) }
+      guard let index = indexes[handles[1]] else { throw .handle(Code.handle, 2) }
+      let platform = handles[0] == 0x4000_000c
+      try authorize(
+        passwords, 0, handle: handles[0],
+        against: platform ? platformAuthorization : ownerAuthorization,
+        dictionaryAttackExempt: platform)
+      try finished(parameters)
+      // An index deleted only under its policy needs the command this TPM
+      // does not have; the owner cannot delete what the platform made.
+      guard !index.has(NVIndex.policyDelete) else { throw .handle(Code.attributes, 2) }
+      guard platform || !index.has(NVIndex.platformCreate) else { throw .nvAuthorization }
+      indexes[index.handle] = nil
+      nonVolatileUsed -= Self.indexOverheadBytes + index.data.count
+      return ([], [])
+
+    case 0x176:  // StartAuthSession
+      // No key is loaded to decrypt a salt with.
+      switch handles[0] >> 24 {
+      case 0x40: guard handles[0] == 0x4000_0007 else { throw .handle(Code.value, 1) }
+      case 0x80: throw HostedTPMFault(0x910)
+      case 0x81: throw .handle(Code.handle, 1)
+      default: throw .handle(Code.value, 1)
+      }
+      var boundAuthorization: [UInt8]?
+      switch handles[1] {
+      case 0x4000_0007: break
+      case 0x4000_000c: boundAuthorization = platformAuthorization
+      case 0x4000_0001: boundAuthorization = ownerAuthorization
+      case 0x4000_000b, 0x4000_000a: boundAuthorization = []
+      case 0..<UInt32(Self.pcrCount): boundAuthorization = []
+      default:
+        let slot = Int(handles[1] & 0x00ff_ffff)
+        switch handles[1] >> 24 {
+        case 0x01:
+          guard let index = indexes[handles[1]] else { throw .handle(Code.handle, 2) }
+          boundAuthorization = index.authorization
+        case 0x80:
+          guard slot < Self.sequenceSlots, let sequence = sequences[slot] else {
+            throw HostedTPMFault(0x911)
+          }
+          boundAuthorization = trimmed(sequence.authorization)
+        case 0x81: throw .handle(Code.handle, 2)
+        default: throw .handle(Code.value, 2)
+        }
+      }
+      guard let nonceCaller = parameters.sized() else { throw .parameter(Code.insufficient, 1) }
+      guard nonceCaller.count <= 64 else { throw .parameter(Code.size, 1) }
+      guard let salt = parameters.sized() else { throw .parameter(Code.insufficient, 2) }
+      guard let type = parameters.u8() else { throw .parameter(Code.insufficient, 3) }
+      guard type == 0 || type == 1 || type == 3 else { throw .parameter(Code.value, 3) }
+      guard let cipher = parameters.u16() else { throw .parameter(Code.insufficient, 4) }
+      // Sessions here do not encrypt parameters.
+      guard cipher == 0x0010 else { throw .parameter(Code.symmetric, 4) }
+      guard let algorithm = parameters.u16() else { throw .parameter(Code.insufficient, 5) }
+      guard algorithm == 0x000b else { throw .parameter(Code.hash, 5) }
+      try finished(parameters)
+      guard salt.isEmpty else { throw .parameter(Code.value, 2) }
+      guard nonceCaller.count >= 16 else { throw .parameter(Code.size, 1) }
+      guard let slot = sessions.firstIndex(where: { $0 == nil }) else { throw .sessionMemory }
+      var nonce = [UInt8](repeating: 0, count: nonceCaller.count)
+      guard nonce.withUnsafeMutableBytes({ hostedFillEntropy($0) }) else { throw .failure }
+      var key: [UInt8] = []
+      if let boundAuthorization {
+        // The session key is derived from the bound entity's authorization
+        // and both nonces (KDFa, one block of SHA-256).
+        key = HostedSHA256.authenticationCode(
+          key: boundAuthorization,
+          message: big(1, 4) + Array("ATH".utf8) + [0] + nonce + nonceCaller + big(256, 4))
+      }
+      let kind: Session.Kind = type == 0 ? .authenticated : type == 1 ? .policy : .trial
+      sessions[slot] = Session(
+        kind: kind, nonce: nonce, key: key,
+        bound: kind == .authenticated
+          ? boundAuthorization.map { (name(of: handles[1]), $0) } : nil)
+      return (big((type == 0 ? 0x0200_0000 : 0x0300_0000) | UInt64(slot), 4), sized(nonce))
+
+    case 0x17f:  // PolicyPCR
+      let slot = try policySlot(handles[0])
+      var session = sessions[slot]!
+      guard let expected = parameters.sized() else { throw .parameter(Code.insufficient, 1) }
+      guard expected.count <= 64 else { throw .parameter(Code.size, 1) }
+      let selected = try selectedPCRs(&parameters, number: 2)
+      try finished(parameters)
+      var digest = selected.digest
+      if session.kind == .trial {
+        // A trial session takes the caller's word for the values.
+        if !expected.isEmpty { digest = expected }
+      } else {
+        // An earlier assertion about the PCRs must not have gone stale.
+        if let updates = session.pcrUpdates, updates != pcrUpdates { throw .pcrChanged }
+        guard expected.isEmpty || expected == digest else { throw .parameter(Code.value, 1) }
+        session.pcrUpdates = pcrUpdates
+      }
+      session.policy = HostedSHA256.digest(
+        session.policy + big(0x17f, 4) + selected.selection + digest)
+      sessions[slot] = session
+      return ([], [])
+
+    case 0x171:  // PolicyOR
+      let slot = try policySlot(handles[0])
+      var session = sessions[slot]!
+      guard let count = parameters.u32() else { throw .parameter(Code.insufficient, 1) }
+      guard (2...8).contains(count) else { throw .parameter(Code.size, 1) }
+      var branches: [[UInt8]] = []
+      for _ in 0..<count {
+        guard let branch = parameters.sized() else { throw .parameter(Code.insufficient, 1) }
+        guard branch.count <= 64 else { throw .parameter(Code.size, 1) }
+        branches.append(branch)
+      }
+      try finished(parameters)
+      guard session.kind == .trial || branches.contains(session.policy) else {
+        throw .parameter(Code.value, 1)
+      }
+      session.policy = HostedSHA256.digest(
+        [UInt8](repeating: 0, count: 32) + big(0x171, 4) + branches.flatMap { $0 })
+      sessions[slot] = session
+      return ([], [])
+
+    case 0x16c:  // PolicyCommandCode
+      let slot = try policySlot(handles[0])
+      var session = sessions[slot]!
+      guard let named = parameters.u32() else { throw .parameter(Code.insufficient, 1) }
+      try finished(parameters)
+      if let code = session.commandCode, code != named { throw .parameter(Code.value, 1) }
+      guard Self.handleCounts[named] != nil else { throw .parameter(Code.policyCommand, 1) }
+      session.commandCode = named
+      session.policy = HostedSHA256.digest(session.policy + big(0x16c, 4) + big(UInt64(named), 4))
+      sessions[slot] = session
+      return ([], [])
+
+    case 0x16b, 0x18c:  // PolicyAuthValue, PolicyPassword
+      let slot = try policySlot(handles[0])
+      var session = sessions[slot]!
+      try finished(parameters)
+      // Both assert the same thing; they differ in how it is proved.
+      session.needsAuthorization = code == 0x16b
+      session.needsPassword = code == 0x18c
+      session.policy = HostedSHA256.digest(session.policy + big(0x16b, 4))
+      sessions[slot] = session
+      return ([], [])
+
+    case 0x18f:  // PolicyNvWritten
+      let slot = try policySlot(handles[0])
+      var session = sessions[slot]!
+      guard let flag = parameters.u8() else { throw .parameter(Code.insufficient, 1) }
+      guard flag <= 1 else { throw .parameter(Code.value, 1) }
+      try finished(parameters)
+      if let written = session.written, written != (flag == 1) { throw .parameter(Code.value, 1) }
+      session.written = flag == 1
+      session.policy = HostedSHA256.digest(session.policy + big(0x18f, 4) + [flag])
+      sessions[slot] = session
+      return ([], [])
+
+    case 0x189:  // PolicyGetDigest
+      let slot = try policySlot(handles[0])
+      try finished(parameters)
+      return ([], sized(sessions[slot]!.policy))
+
+    case 0x180:  // PolicyRestart
+      let slot = try policySlot(handles[0])
+      try finished(parameters)
+      sessions[slot]!.restartPolicy()
       return ([], [])
 
     default:

@@ -204,6 +204,16 @@ corrected.
 At 4185 the entries the changes of 4132 and 4178 wrote in sections 22
 and 14 (GP-050, GP-051, MM-201) were read against their sources and
 stand as written.
+At 4230 section 11, last re-read at 2532, was re-read clause by clause,
+caller by caller (no source holds an exception channel for a thread, a
+process or a job, and nothing outside the tests calls the delivery of
+section 11.4, makes its message or its backtrace, or looks a trap
+address up in `.tirtrap`; no source ends a process as crashed or for
+memory; no kernel composition constructs the task space; the gaps of
+sections 11.1 to 11.3 are unchanged), open question 27 was added, and
+the entry the change of 4197 wrote in section 31 (LT-029) was read
+against its sources and stands, its sequence corrected, and the change
+of 4227 was folded into section 20 (ST-062, the file cache's indexes).
 Line numbers
 are those of the sequence at which an entry was written. Method: every section of the specification
 was read, then each clause was searched for, ignoring letter case, in the
@@ -1789,6 +1799,99 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   table's capacity, not the number of jobs asked about, so it is fit
   for an audit pass and not for a call path (§11.3's controls walk the
   subtree through the child and member lists instead).
+- Re-read clause by clause, caller by caller, at 4230 (sources only;
+  no test was run). What changed since 2532 and what did not:
+  - §11.1: unchanged. `JobLimits.cpuShare` still has no window;
+    `jetsamBand`, `ioRank` and `cpuShare` are still read by nothing but
+    `JobTree.standing` (`tarwin-object/Sources/TarwinObject/JobTree.swift:815`),
+    whose one caller, `KernelTaskSpace.standing(of:)`
+    (`tarwin-syscall/providers/Sources/TarwinCallKernel/TaskSpace.swift:605`),
+    has no caller; `UserAddressSpace.setFrozen`
+    (`tarwin-mm/Sources/TarwinMM/AddressSpace.swift:1507`) has no caller,
+    so "frozen processes … are first in line for memory reclamation"
+    still holds in `tarwin-mm`'s tests only.
+  - §11.2: LibTessera now has the Launcher's two calls
+    (`libtessera/Sources/LibTesseraNative/Launcher.swift`, LT-029; section
+    31), and the loader's part of `prepareProcess`, the entitlement
+    record of an admitted executable whose instance is executable, is
+    `KernelProtectedData.prepareProcess`
+    (`tarwin-loader/loader-kernel/Sources/TarwinLoaderKernel/ImageInstance.swift:189`;
+    sections 7 and 25). **Gap, unchanged:** `ProcessLaunchMachine` is
+    conformed to by the two test machines only
+    (`tarwin-syscall/providers/Tests/TarwinCallKernelTests/Host.swift`,
+    `libtessera/Tests/LibTesseraNativeTests/TaskKernelTests.swift:773`);
+    `KernelTaskSpace.bind(resources:)` (`TaskSpace.swift:203`) has no
+    caller; and no source outside tests and benchmarks constructs a
+    `KernelTaskSpace`, a `KernelThreadSpace` or a `KernelTaskContext`,
+    so no kernel has a root job. Rule 2 ("The Launcher returns a
+    `Process` handle and a private channel to the parent") is the
+    Launcher service's, which does not exist.
+  - §11.3: unchanged. The shadow-stack sizes of rule 2 are still called
+    by nothing outside the architecture packages, and
+    `CallMachine.prepareThread` has no conformer in a kernel.
+  - §11.4, rule 1 ("delivered as exception messages to the thread's
+    exception channel, then the process's, then each ancestor job's,
+    then the system crash handler, until one resumes or terminates the
+    thread"). **Gap.** The order is `ExceptionRouteCursor`
+    (`tarwin-object/Sources/TarwinObject/ExceptionDelivery.swift:114`),
+    which names destinations (thread, process, each job upward, the
+    crash handler); the handler behind each is a closure of the caller
+    (`deliverException`, `:172`). Nothing more exists: (a) no thread,
+    process or job state has an exception channel (no field or type
+    named for one in any package but the hosted kernel's contract types,
+    `tarwin-task/Sources/TarwinTaskCore/JobContract.swift`), and neither
+    Tarwin.md nor LibTessera.md has a call that sets one: see open
+    question 27; (b) `deliverException`, `ExceptionRouteCursor`,
+    `ExceptionMessage` and `collectFramePointerBacktrace`
+    (`ExceptionBacktrace.swift:81`) are named by no source outside
+    `tarwin-object` and its tests; (c) no source turns an architecture's
+    user-fault kind (`ArmUserExceptionKind`, `X64UserExceptionKind`,
+    `RvUserExceptionKind`) into an `ExceptionCause`
+    (`ExceptionDelivery.swift:4`): the three kinds do not tell a page
+    fault with no mapping from a permission fault, a stack-protector
+    failure or a fault at a guard region, which are the memory manager's
+    and the trap table's to tell, and nothing joins them. The linked
+    kernel halts on a user fault (section 18.4, gap (a)), which no user
+    thread can yet reach.
+  - §11.4, rule 2 ("and the code in the trap-site table for TIR
+    traps"). **Gap.** The loader validates `.tirtrap` and exposes it as
+    a cursor in offset order (`ImageTrapCursor`,
+    `tarwin-loader/Sources/TarwinLoader/ImageExceptionTables.swift:13`);
+    `ImageTrapCursor` and `ImageTrapEntry` are named by no source
+    outside that file, so no kernel source finds the code of a faulting
+    address, and `ExceptionCause.tirTrap(code:)` is constructed by tests
+    only. The other five codes are constants of the cause
+    (`ExceptionDelivery.swift:24`). The message's registers and
+    backtrace are buffers its maker supplies (`:52`); see (b).
+  - §11.4, rule 3 ("When nothing handles an exception, the process
+    terminates and the crash handler records a crash report"). **Gap.**
+    `deliverException` returns `processTerminatedUnhandled` after
+    calling its `recordCrash` closure; no source ends a process on that
+    outcome. `ExitReason.crashed`
+    (`tarwin-object/Sources/TarwinObject/ProcessExecution.swift:3`) is
+    passed by no source: the three `TaskExit` values made outside tests
+    are `exited` (`ProcessExitCalls.swift:25`), `killed`
+    (`ProcessControlCalls.swift:42`, `ProcessCreation.swift:211`) and
+    `jobKilled` (`ProcessExecution.swift:693`, `:721`). `Crash.setReporter`
+    (LibTessera.md section 20.2) is decoded
+    (`tarwin-syscall/providers/Sources/TarwinObjectCalls/ThreadExitCalls.swift:53`)
+    and `CrashReporterContext` (`:47`) is conformed to by a test only.
+    The report itself is section 28.4's entry.
+  - §11.4, rule 4 ("There are no signals"): nothing to find; no signal
+    call number exists (`tarwin-syscall/Sources/TarwinSyscall/CallNumbers.swift`).
+  - §11.5 ("or by jetsam"). **Gap.** `ExitReason.outOfMemory` is passed
+    by no source: the pressure thread hands each victim it chooses to
+    `MemoryPressureMachine.terminate`
+    (`tarwin-mm/Sources/TarwinMM/PressureThread.swift:169`, called at
+    `:285`), which a test and the conformance guest
+    (`conformance/guest/Sources/GuestCases/MemoryFaultEntry.swift:789`)
+    conform to, and no source calls
+    `KernelTaskSpace.terminate` (`TaskSpace.swift:649`) for one. The other three causes and the
+    four consequences ("Its handles are closed, its memory released,
+    its observers notified with `TERMINATED`, and its job's accounting
+    updated") are `KernelTaskSpace.settle` (`TaskSpace.swift:672`) as
+    recorded above; "its memory released" is
+    `CallMachine.terminated(process:)`, which no kernel implements.
 
 ### §12 Scheduling — Mechanism
 
@@ -3865,6 +3968,18 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     only in tests (`trfs/tests/TRFSTests/FilePager.swift:51`,
     `tarwin-mm/hosted/Integration/Tests/HostedPagerIntegrationTests/FilePagerTests.swift:81`).
     No source makes a file memory object over a mounted volume.
+    Folded at 4230 (the change of 4227, ST-062; read, tests not run):
+    the pager's page and lease records now index themselves, so a
+    fault finds its page through a chain keyed by object and offset, a
+    miss with no free slot takes the clean page released longest ago
+    (`FilePager.swift:264`, `claim`), a dirty page is never evicted,
+    `flush(object:)` (`:395`) visits that object's dirty pages only, and
+    `abandon(object:)` (`:412`) drops the dirty pages nobody holds of a
+    file version that can no longer be written back. Tests and the
+    scale check (256 against 262,144 cached pages):
+    `trfs/tests/TRFSTests/FilePagerCache.swift`. The gap is unchanged:
+    the pager is constructed by tests and a benchmark only, and
+    `abandon(object:)` has no caller outside its test.
   - §20.3 ("kernel objects derived through the security service
     (section 25.7)"), closed in the package (ST-057): `TrfsVolumeKey`
     (`trfs/Sources/TRFSKeys/VolumeKey.swift`) builds the media binding
@@ -6471,7 +6586,8 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   `threadStopped`), accepts every stack as mapped, and creates processes
   through `createProcess` directly, since `Process.launch` has no kernel
   conformer (`ProcessLaunchContext`). Host evidence only.
-- At 3814: `Sources/LibTesseraNative/Launcher.swift` adds the Launcher's
+- At 4197 (written as "At 3814"; the change landed as 4197):
+  `Sources/LibTesseraNative/Launcher.swift` adds the Launcher's
   train-private `Process.create` and `Process.start` (section 11.2, EX-146,
   EX-147, LT-029), and `TaskKernelTests.swift` runs them over the kernel's
   `ProcessCreationCalls` and `KernelTaskContext` on the three ISAs: the
@@ -6486,6 +6602,9 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   loaded image), which has no kernel conformer on main. `Process.launch`
   (the application's request, served by the Launcher) still has no kernel
   conformer. Host evidence only.
+  (Read against its sources at 4230 and stands: `Launcher.swift:62`,
+  `:79`; the three tests at `TaskKernelTests.swift:900`, `:961` and
+  `:1040`, the first two on the three ISAs. Not run here.)
 - At 2713 (landed at 2722): `Tests/LibTesseraNativeTests/PortKernelTests.swift` runs
   LibTessera's port methods (`Port.create` plain and with a ring
   descriptor, `Port.post`, `Port.wait`, `Port.cancel`, `Port.enter`, the
@@ -7482,6 +7601,29 @@ is the later reading.
    3778). Not changed in the specification: the calls, their rights
    and who may raise a priority are an interface to design with
    LibTessera.md, not a correction of wording.
+27. How a thread, a process or a job gets an exception channel, and
+   what an exception message and its answer are. §11.4 rule 1 has
+   "delivered as exception messages to the thread's exception channel,
+   then the process's, then each ancestor job's, then the system crash
+   handler, until one resumes or terminates the thread", and §9.4 gives
+   the `Debug` resource "Attach to processes, read their memory, receive
+   their exceptions". Neither Tarwin.md nor LibTessera.md has a call
+   that names a channel as the exception channel of a thread, a process
+   or a job, a layout for the message beyond the four things rule 2
+   lists, or the reply by which a handler resumes or terminates the
+   thread. LibTessera.md section 20.2 has `Crash.setReporter`, which is
+   one channel for a process, for a report made "before termination", so it
+   can neither resume a thread nor stand for a thread or a job; its
+   `Debug.attach` family names processes by identifier and has no
+   Tarwin call numbers but `Debug.break` and `Debug.isAttached`. The
+   list of Tarwin-only operations (`tarwin-syscall/extensions.txt`) has
+   nothing for exceptions. As written, the first three steps of the
+   chain cannot be reached and every fault goes to the crash handler.
+   `tarwin-object` implements the order over handlers its caller
+   supplies (section 11, the re-read of 4230). Not changed in the
+   specification: the calls, the rights they ask, the message and the
+   reply are an interface to design with LibTessera.md, not a
+   correction of wording.
 
 
 End of the audit.
