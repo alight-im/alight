@@ -120,6 +120,12 @@ the code it would run on hardware in its host tests:
   `userShadowRestore`, consumed once) are the only writers besides the
   kernel's `storeUserShadowWord`. `takeShadowStackFault` takes the
   exception a fault raises.
+- Protected data (sections 25.2 and 25.2.1): `HostedProtectedMemory` is
+  pages the kernel only ever sees read-only. The calling CPU's writable
+  alias (`openAlias(containing:)`, `store`, `closeAlias()`) is one page
+  wide, needs ordinary interrupts masked, and is the only way to change
+  them: with the machine's interrupt mask these are the architecture's
+  pieces of `GatedWriter.write` in tarwin-security.
 - `HostedAddressSpace` and `HostedUserCopy`: user pages over host memory,
   checked access that fails instead of faulting, per-CPU translation
   caches tagged by space, invalidation by inter-processor interrupt.

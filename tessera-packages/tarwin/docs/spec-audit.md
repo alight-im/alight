@@ -5,7 +5,7 @@ The living gap ledger between the normative specification,
 `tessera-packages/tarwin/`. One entry per specification section. Paths are
 relative to `tessera-packages/tarwin/` unless they start with `tessera/`.
 
-**Audited at main sequence 2538** (first full pass at 2180; sections 1, 4,
+**Audited at main sequence 2541** (first full pass at 2180; sections 1, 4,
 7, 8, 10, 23 to 25 and 29 to 36 re-read against main at 2422 to 2429;
 sections 9, 11 and 12, the system-call provider boundaries of section 10
 and section 18.5 re-read at 2430; the provider and preemption findings
@@ -32,7 +32,9 @@ by clause, the changes of 2522 and 2523 were folded into sections 34 and
 sections 16 and 31 and the call-context conformers of section 10 were
 recounted at 2531; sections 8 and 11 were re-read clause by clause at
 2532, which added open question 10; the changes of 2533, 2534 and 2538
-were folded into sections 8, 21 and 30 at 2538). Line numbers
+were folded into sections 8, 21 and 30 at 2538; section 13 was re-read
+clause by clause, caller by caller, at 2541, which added open question
+11). Line numbers
 are those of the sequence at which an entry was written. Method: every section of the specification
 was read, then each clause was searched for, ignoring letter case, in the
 sources (not the tests) of every package, and cross-checked against each package's own statement
@@ -828,8 +830,11 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   exhaustion and the 90% refusal.
   `tarwin-sched/tests/Rv64SchedulingProbe/run.sh` runs the same scenario
   (`tarwin-sched/tests/SchedulingProbe/Scenario.swift`, TS-114) on the
-  rv64 path, on the supervisor timer. Gap: the x64 path is not yet under
-  `SchedulerHeart`, and the probes are one CPU with kernel threads only. §12.10:
+  rv64 path, on the supervisor timer, and
+  `tarwin-sched/tests/X64SchedulingProbe/run.sh` on the x64 path, on the
+  local APIC's TSC-deadline timer under KVM with stolen time left out of
+  its clock (TS-115). Gap: the probes are one CPU with kernel threads
+  only. §12.10:
   `LazyExtendedVector.swift:3`.
 - §25.8 core scheduling: sibling run queues share
   `tarwin-sched/Sources/TarwinSched/CoreIsolation.swift:22` and apply
@@ -966,6 +971,80 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   encrypts and tracks slots and leaves placement to "the TRFS pager"
   (`Swap.swift:164`); `trfs/Sources/TRFS` has file and snapshot pagers
   (`FilePager.swift`, `SnapshotPager.swift`) and nothing that backs swap.
+- Re-read at 2541, clause by clause, looking for the caller of each rule
+  outside the tests and the conformance guest. Read from the sources; not
+  run. Present and unchanged: §13.2 the nine sizes and the promotion
+  predicate `AddressSpace.swift:1537`, `:1565`; §13.3 "`MmioRange` and
+  firmware tables only" `MemoryObject.swift:1694`, `:1722`; §13.4 rule 2
+  guards `MemoryCalls.swift:1417`, `:1418`; §13.7 the three device classes
+  that swap `Swap.swift:13`; §13.8 "reports whether they survived"
+  `MemoryCalls.swift:1758`; §13.14 code page tables read-only after boot
+  `KernelAddressSpace.swift:264` (`finishBoot`).
+- **Gap, §13.9 and §13.4 ("Stacks 30", "Heap regions (allocator spans)
+  30"; LibTessera's `Memory.map` and `Memory.reserve` take a `hint`):**
+  nothing draws these slides, and a call without a hint fails.
+  `requiredRandomEntropy`, `validRandomDraw` and `randomSlide`
+  (`AddressSpace.swift:1590`, `:1602`, `:1530`) have no caller in any
+  package source; only tests call them (`tarwin-mm`'s and
+  `conformance/tests/MemoryConformanceTests/Suites.swift`). `Memory.map` and
+  `Memory.reserve` place by `firstFit` from the caller's `hint` as the
+  floor (`MemoryCalls.swift:1335`, `:1690`; MM-002 and MM-057: "the
+  randomization floor caller-supplied"), and `firstFit` refuses a floor
+  outside every user region (`AddressSpace.swift:1481`, `Mapping.swift:5`:
+  the lowest region starts at `2^32`). LibTessera passes `hint` 0 by
+  default and for every thread stack
+  (`libtessera/Sources/LibTesseraNative/Memory.swift:120`, `:154`,
+  `ThreadCreation.swift:225`), so against this kernel code a map without
+  `Fixed` returns `OutOfMemory` (30, `MemoryCalls.swift:1437`), and
+  `Memory.reserve` returns `InvalidArgument` first, because LibTessera
+  sends alignment 0 for "page" (`Memory.swift:152`) and the kernel refuses
+  alignment 0 (`MemoryCalls.swift:1693`). No test meets this: every
+  `tarwin-mm` call test passes a floor inside a region
+  (`tests/TarwinMMTests/MemoryCallTests.swift:686`, `:743`), and
+  LibTessera's test kernel answers `memoryReserve` from the host allocator
+  (`libtessera/Tests/LibTesseraNativeTests/ThreadAndServiceTests.swift:40`).
+  Images are the one row with a draw (`ImagePlacementSpace`, Appendix A);
+  the GPU row (24 bits) has no draw in `tarwin-gpu/Sources`. See open
+  question 11.
+- **Gap, §13.2 ("the direct map uses 32 MiB blocks, and 64 GiB blocks
+  where FEAT_LPA2 is in use"):** three sources disagree.
+  `kernelDirectMapBlockLength(.aarch64)` is 64 GiB without regard to
+  FEAT_LPA2 and `validKernelDirectMapBlocks` accepts only blocks of that
+  length (`KernelAddressSpace.swift:287`, `:329`); it predates AA-043. The
+  architecture package maps 32 MiB level-two blocks and does not program
+  FEAT_LPA2 at all
+  (`tarwin-arch-aarch64/Sources/TarwinArchAarch64/UserTranslation.swift:640`,
+  AA-020, AA-043). The linked kernel maps "the largest leaves its
+  alignment allows", 16 KiB pages and 32 MiB blocks mixed
+  (`tessera/build/tarwin-kernel/Sources/TarwinKernel/Bootstrap.swift:184`,
+  `ArchAarch64.swift:9`), and does not call the validator, which has no
+  caller. So the 64 GiB half of the row, and the kernel range "2^52 with
+  FEAT_LPA2" of §13.1 (`AddressSpace.swift:39`, `kernelAddressWidth`), are
+  numbers in `tarwin-mm` that no translation code can install.
+- §13.1 aarch64: the translation control fixes both halves at 48 bits
+  (T0SZ and T1SZ 16, `EL2Control.swift:83`, AA-020), which is what "4
+  levels with the 16 KiB granule" is; the 2^47 of the table is enforced as
+  the range user mappings may take (`validUserAddressWidth`
+  `AddressSpace.swift:19`, `userRegion`). Consistent.
+- **Gap, §13.11 ("synchronous for system processes, drivers and
+  development builds, asymmetric for applications", "checks tags on kernel
+  accesses to user memory through the copy routines"):** the policy exists
+  twice (`MemoryTags.swift:11`; `MemoryTagging.swift:39` in
+  `tarwin-arch-aarch64`, which falls back to synchronous without FEAT_MTE3)
+  and the register write exists (`armMTEWriteUserTagCheckMode`,
+  `MemoryTagging.swift:353`), but no source outside the tests calls the
+  policy or the write, and `userCopyTagsValid` (`MemoryTags.swift:24`) is
+  called only by the conformance guest: the one copy primitive in a package
+  source is the hosted machine's
+  (`tarwin-arch-hosted/Sources/TarwinArchHostedMachine/UserAccess.swift:243`),
+  which has no tags to check.
+- **Gap, §13.13 and §13.10 rule 4:** `processFootprint`
+  (`AddressSpace.swift:1398`) takes the GPU and kernel-memory components as
+  arguments "supplied by their respective owners" and has no caller outside
+  the tests, so nothing sums a process's footprint; `enforceFootprintLimit`
+  (`Pressure.swift:276`) is called only by the conformance guest. The
+  per-device-class limit "set by system policy" has no source: the limit is
+  a parameter.
 
 ### §14 Kernel memory allocation — Partial
 
@@ -1786,6 +1865,16 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   The provider's `PowerCallContext` over that backend (one pinned
   `PowerCallState`, a `PowerCallBridge` per trapping process):
   `tarwin-power/Sources/TarwinPowerCalls/PowerCallBridge.swift`.
+  CPU idle states ("CPUs in their deepest idle state", and the states
+  §12.7's governor chooses from), read at 2529:
+  `tarwin-power/Sources/TarwinPower/IdleStates.swift` (`CPUIdleStateSet`
+  from devicetree `idle-states`, ACPI `_LPI` or `_CST`; `suspendState`;
+  `IdleResidencyBook`) and `schedulerStates` in
+  `SchedulerPowerPolicy.swift`, which hands the same table to
+  `selectIdleState`. Gap: nothing decodes the firmware nodes into
+  `CPUIdleState` values, and no architecture port enters a state other
+  than the architectural wait (PSCI `CPU_SUSPEND`, SBI `hart_suspend` and
+  MWAIT entry with context save and restore are not written).
 - Gap: no kernel composition implements `PowerCallHost` and
   `PowerCallUserMemory` or routes the power call numbers to `PowerCalls`
   over a `PowerCallBridge`, so the power system calls do not run in a
@@ -2578,5 +2667,16 @@ conformance guest only; `SchedulerCPUAccountingBinding` and
    words of `JobPolicy` or are set by the Launcher at `Process.launch`, and
    whether the CPU policy is a cap or a weight. Not changed in the
    specification: both answers change LibTessera's wire contract.
+11. Who draws the 30 bits of §13.9 for stacks and heap spans. §13.9 gives
+   the entropy and Appendix A.2 the region, but neither says whether the
+   kernel draws when `Memory.map` or `Memory.reserve` is called without
+   `Fixed`, or LibTessera draws and passes the result as `hint`.
+   16-libtessera.md gives `hint` no meaning beyond `Fixed`, and says nothing
+   of `hint` 0 or of alignment 0. `tarwin-mm` assumes the caller draws
+   (MM-002, MM-057) and LibTessera passes 0, so today neither does and the
+   call fails (§13 above). Not changed in the specification: the kernel
+   drawing is the reading that keeps §13.9 a kernel rule and needs no
+   entropy in a process before its first stack exists, but it changes what
+   MM-002 decided, which is `tarwin-mm`'s to settle.
 
 End of the audit.

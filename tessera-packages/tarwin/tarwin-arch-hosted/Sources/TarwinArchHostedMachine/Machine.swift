@@ -119,6 +119,8 @@ final class HostedCPU: @unchecked Sendable {
   let frames = HostedCPUFrameState()
   var exceptions = HostedCPUExceptionState()
   var speculation = HostedCPUSpeculationState()
+  /// The writable alias onto protected data this CPU has open (section 25.2.1).
+  var protectedAlias: HostedOpenAlias?
 
   init(index: Int, vectors: Int) {
     self.index = index
@@ -212,6 +214,7 @@ public final class HostedMachine: @unchecked Sendable {
   let exceptionTable = HostedExceptionTable()
   let speculationConfig = HostedSpeculationConfig()
   let suspend = HostedSuspendState()
+  let protected = HostedProtectedState()
   /// What outlives this machine's reset: the reserved memory and the reset
   /// indication the next boot reads.
   public let resetDomain: HostedResetDomain
@@ -390,6 +393,8 @@ public final class HostedMachine: @unchecked Sendable {
     guard record.machine === self, let cpu = record.cpu else { return }
     abandonSuspend(by: cpu)
     unloadFrames(of: cpu)
+    // An offline CPU keeps no writable alias onto protected data.
+    closeProtectedAlias(on: cpu)
     // The thread stops being a kernel context: its shadow stack is free.
     record.shadow?.release()
     record.shadow = nil

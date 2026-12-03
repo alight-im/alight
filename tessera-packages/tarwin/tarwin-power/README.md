@@ -1,6 +1,6 @@
 # tarwin-power
 
-Power dependency ordering and rollback for suspend, power-off and restart, explicit secondary-CPU/memory-self-refresh/boot-CPU idle sequencing, finite attributed wake locks with indexed expiry, device-scope lookup and constant-time system admission, fixed-size wake filters with explicit suspend arming lifecycle, process-surviving scheduled wakes and periodic connected-standby maintenance wakeups, provenanced thermal-zone registration/freshness evaluation, thermal bands and scheduler throttling policy, validated exact-frequency CPU energy models, and energy accounting. Scale benchmarks cover wake-lock acquisition/release and capacity-independent expiry, device-scope queries, snapshots and final close, wake-source activation, capacity-independent sleep programming and owner teardown, wake-alarm scheduling, periodic rearming and audit, thermal-zone operations, owner teardown and capacity-independent evaluation, energy, exact-frequency CPU-model lookup and boot normalization, thermal-reservation, power-page, battery-usage scan and suspend-transaction hot paths. No physical suspend/resume endurance result.
+Power dependency ordering and rollback for suspend, power-off and restart, explicit secondary-CPU/memory-self-refresh/boot-CPU idle sequencing, finite attributed wake locks with indexed expiry, device-scope lookup and constant-time system admission, fixed-size wake filters with explicit suspend arming lifecycle, process-surviving scheduled wakes and periodic connected-standby maintenance wakeups, provenanced thermal-zone registration/freshness evaluation, thermal bands and scheduler throttling policy, per-CPU idle states from firmware tables for the idle governor and for suspend with per-state residency, validated exact-frequency CPU energy models, and energy accounting. Scale benchmarks cover wake-lock acquisition/release and capacity-independent expiry, device-scope queries, snapshots and final close, wake-source activation, capacity-independent sleep programming and owner teardown, wake-alarm scheduling, periodic rearming and audit, thermal-zone operations, owner teardown and capacity-independent evaluation, energy, exact-frequency CPU-model lookup and boot normalization, thermal-reservation, power-page, battery-usage scan and suspend-transaction hot paths. No physical suspend/resume endurance result.
 
 Run `swift test --filter TarwinPowerTests` on macOS. For object-only checks, run `SWIFTC=swiftc sh check-energy-profile.sh` (the complete package and its scheduler boundary as non-allocating Embedded Swift, plus focused energy/wake profiles on three ISAs) or `../tarwin-device/check-profile.sh "$PWD"` for the shared dependency-light profile. Host tests and cross-compiled objects do not demonstrate a booted Tarwin kernel.
 
@@ -75,6 +75,33 @@ context with synthetic operating points and reports, not physical power
 measurements. Run
 `SWIFTC=swiftc sh check-energy-profile.sh` for the nonallocating three-ISA
 object check.
+
+### CPU idle states (§26.1, §12.7)
+
+`CPUIdleStateSet` holds every CPU's idle states over caller-pinned tables, in
+firmware order. Make each `CPUIdleState` from the firmware form the machine
+has: a devicetree `idle-states` node (with `psciSuspendLosesContext` or
+`sbiSuspendLosesContext` for its parameter), an ACPI `_LPI` entry or an ACPI
+`_CST` entry; a devicetree CPU's table starts with
+`CPUIdleState.architectural`. CPUs of one cluster may share a slice.
+
+`suspendState(cpu:capabilities:)` is the state a CPU is parked in for
+suspend-to-idle and connected standby: its deepest state that the machine can
+bring it back from, given whether a timer outside the CPU can wake it and
+whether the architecture port restores context (`IdleCapabilities`). A
+board's `SuspendPlatform` enters it in `parkSecondaryCPUs` and `parkBootCPU`.
+`schedulerStates(cpu:capabilities:into:)` writes the same states, at the same
+indices, as the `IdleState` values the scheduler's `selectIdleState` chooses
+from while running; `state(cpu:index:)` then gives the entry method of the
+chosen index.
+
+`IdleResidencyBook` counts each CPU's completed stays per state and their
+Boot-clock time: `enter` before the CPU idles, `leave` when it is back,
+`residency` from any CPU for the power service. The tests run the scheduler's
+own governor over the set and measure the idle path on 16 and 4,096 CPUs
+(`swift test --filter IdleStateTests`). No architecture port enters these
+states yet: the conformance guest parks its processors in the architectural
+wait state only.
 
 ## The Power resource's policy
 

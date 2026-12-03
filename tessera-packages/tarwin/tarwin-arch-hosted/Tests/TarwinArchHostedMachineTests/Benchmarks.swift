@@ -310,4 +310,27 @@ final class HostedMachineBenchmarks: XCTestCase {
     assertFlat("kernel shadow call+return", small: try kernel(depth: 1), large: try kernel(depth: 100_000))
     assertFlat("user shadow call+return", small: try user(pages: 1), large: try user(pages: 256))
   }
+
+  func testGatedAliasWriteDoesNotGrowWithProtectedMemoryOrMachineSize() throws {
+    func measure(cpus: Int, pages: Int) throws -> Double {
+      let machine = try XCTUnwrap(HostedMachine(cpuCount: cpus))
+      let memory = try XCTUnwrap(HostedProtectedMemory(machine: machine, pageCount: pages))
+      let offset = (pages - 1) * memory.pageBytes + 64
+      return machine.run(cpu: cpus - 1) {
+        machine.restoreInterrupts(0)
+        var value: UInt64 = 0
+        return nanosPerOperation(20_000) {
+          let token = machine.maskInterrupts()
+          _ = memory.openAlias(containing: offset)
+          value &+= 1
+          _ = memory.storeWord(value, at: offset)
+          _ = memory.closeAlias()
+          machine.restoreInterrupts(token)
+        }
+      }!
+    }
+    assertFlat(
+      "mask+open alias+store+close+restore", small: try measure(cpus: 1, pages: 1),
+      large: try measure(cpus: HostedMachine.maximumCPUCount, pages: 16_384))
+  }
 }
