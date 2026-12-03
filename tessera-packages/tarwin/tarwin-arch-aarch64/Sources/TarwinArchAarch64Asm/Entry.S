@@ -584,6 +584,22 @@ tarwin_aarch64_fp_restore:
     ldp q30, q31, [x0, #480]
     ret
 
+/* The control state kernel floating-point code runs under (Tarwin §12.10
+ * rule 2).  A bracket saved the interrupted FPCR and FPSR with
+ * tarwin_aarch64_fp_save; what it saved belongs to user code or to the
+ * kernel function it interrupted, which may have chosen a rounding mode,
+ * flush-to-zero or trapped exceptions.  Kernel code starts from the reset
+ * meaning of both registers instead: round to nearest, no trapped exception,
+ * no cumulative flag.
+ */
+.balign 16
+.globl tarwin_aarch64_fp_kernel_defaults
+tarwin_aarch64_fp_kernel_defaults:
+    bti c
+    msr fpcr, xzr
+    msr fpsr, xzr
+    ret
+
 /* Lazy SVE register-state copies for Tarwin §12.10.  These primitives are
  * valid only after machine-wide SVE feature proof, while the current lane is
  * non-streaming, and while the scheduler owns interrupt exclusion and the

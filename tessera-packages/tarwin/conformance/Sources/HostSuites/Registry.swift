@@ -992,6 +992,12 @@ let hostSuiteEntries: [HostSuiteEntry] = [
     additionalSuites: ["platform"],
     requirements: [.qemu]),
   HostSuiteEntry(
+    script: "probe.aarch64.kernel-floating-point", suite: "scheduling",
+    path: "tarwin-arch-aarch64/tests/KernelFloatingPointProbe/run.sh",
+    relatedCases: ["sched.kernel-floating-point", "train.kernel-profile"],
+    additionalSuites: ["platform"],
+    requirements: [.qemu]),
+  HostSuiteEntry(
     script: "probe.aarch64.sve-state", suite: "scheduling",
     path: "tarwin-arch-aarch64/tests/SVEStateProbe/run.sh",
     relatedCases: ["sched.lazy-extended-vector"],

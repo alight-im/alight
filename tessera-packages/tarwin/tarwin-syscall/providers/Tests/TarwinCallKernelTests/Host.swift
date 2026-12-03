@@ -39,6 +39,11 @@ final class Host: @unchecked Sendable {
   private(set) var signalChanges = 0
   private(set) var kicked: [UInt64] = []
   private var usages: [UInt64: ProcessUsage] = [:]
+  /// The counter the clocks run on, the running thread's CPU time, and
+  /// every replanning the clocks asked of the timers (UTC at that moment).
+  var counter: UInt64 = 0
+  var currentThreadCpu: UInt64 = 0
+  var replans: [UInt64?] = []
   private var cpuTimes: [UInt64: UInt64] = [:]
   private(set) var stops: [(thread: UInt64, process: UInt64)] = []
   private(set) var exits: [Int64] = []
