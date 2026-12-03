@@ -1,7 +1,9 @@
+import Foundation
 import Tarboot
 import TarbootSet
 import TarwinBoot
 import TarwinImage
+import TarwinImageHost
 import TarwinImageLink
 import TarwinImageStage
 import Testing
@@ -30,6 +32,27 @@ private func stagingBootSet(kernel: [UInt8]) throws -> [UInt8] {
     BootSetMember(path: "LibTessera", bytes: [6, 7, 8]),
     BootSetMember(path: "system.trfs.root", bytes: [1] + [UInt8](repeating: 0, count: 31)),
   ])
+}
+
+private func stagedTestSHA256(_ bytes: [UInt8], chunkBytes: Int) -> InlineArray<32, UInt8>? {
+  var stream = StagedMeasurementSHA256Stream()
+  bytes.withUnsafeBytes { raw in
+    var position = 0
+    while position < raw.count {
+      let amount = min(chunkBytes, raw.count - position)
+      let chunk = UnsafeRawBufferPointer(rebasing: raw[position..<(position + amount)])
+      if !stream.append(chunk) { return }
+      position += amount
+    }
+  }
+  return stream.finish()
+}
+
+private func stagedDigestBytes(_ digest: InlineArray<32, UInt8>) -> [UInt8] {
+  var bytes: [UInt8] = []
+  bytes.reserveCapacity(32)
+  for index in 0..<32 { bytes.append(digest[index]) }
+  return bytes
 }
 
 private enum StagedFixtureError: Error {
@@ -125,7 +148,8 @@ private func stagedHandoffFixture(
     let kernel = try stagingKernelImage()
     let archive = try stagingBootSet(kernel: kernel)
     let staged = try StagedBootSet(archive: archive, kernelImage: kernel)
-    #expect(staged.archive[staged.kernel].elementsEqual(kernel))
+    let kernelRange = Int(staged.kernel.lowerBound)..<Int(staged.kernel.upperBound)
+    #expect(archive[kernelRange].elementsEqual(kernel))
 
     var otherKernel = kernel
     otherKernel[otherKernel.count / 2] ^= 1
@@ -142,7 +166,7 @@ private func stagedHandoffFixture(
     let staged = try StagedBootSet(archive: archive, kernelImage: kernel)
 
     var damaged = archive
-    damaged[staged.kernel.lowerBound] ^= 1
+    damaged[Int(staged.kernel.lowerBound)] ^= 1
     #expect(throws: StagedBootSetRejection.digestInvalid("kernel")) {
       try StagedBootSet(archive: damaged, kernelImage: kernel)
     }
@@ -196,6 +220,105 @@ private func stagedHandoffFixture(
     }
   }
 
+  /// A file-backed archive passes exactly the admission and image proofs of
+  /// its in-memory bytes while the source remains a bounded window rather
+  /// than a retained archive array.
+  @Test func fileBackedBootSetAdmissionMatchesInMemoryProof() throws {
+    let fixture = try verificationBootSet()
+    let file = FileManager.default.temporaryDirectory
+      .appendingPathComponent("tarwin-image-stage-test-" + UUID().uuidString)
+    try Data(fixture.archive).write(to: file)
+    defer { try? FileManager.default.removeItem(at: file) }
+    let source = try #require(ArchiveFileByteSource.open(file.path))
+
+    let admitted = try VerifiedStagedBootSet(
+      archive: source, kernelImage: fixture.kernel, architecture: .aarch64,
+      driverNames: [bootDriverPath])
+    let memory = try VerifiedStagedBootSet(
+      archive: fixture.archive, kernelImage: fixture.kernel, architecture: .aarch64,
+      driverNames: [bootDriverPath])
+
+    #expect(
+      admitted.staged.archiveBytes == UInt64(fixture.archive.count)
+        && admitted.staged.kernel == memory.staged.kernel
+        && admitted.staged.configuration == memory.staged.configuration
+        && admitted.verification == memory.verification && !source.failed)
+  }
+
+  /// The copy boundary writes exactly the admitted stream at the requested
+  /// sparse-image offset and measures PCR evidence from those copied bytes,
+  /// not from a second resident archive snapshot.
+  @Test func streamedArchiveCopyWritesAndMeasuresExactBytes() throws {
+    let fixture = try verificationBootSet()
+    let admitted = try VerifiedStagedBootSet(
+      archive: fixture.archive, kernelImage: fixture.kernel, architecture: .aarch64,
+      driverNames: [bootDriverPath])
+    let directory = FileManager.default.temporaryDirectory
+      .appendingPathComponent("tarwin-image-copy-test-" + UUID().uuidString)
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let archiveFile = directory.appendingPathComponent("boot-set.tira")
+    let outputFile = directory.appendingPathComponent("memory.image")
+    try Data(fixture.archive).write(to: archiveFile)
+    try Data().write(to: outputFile)
+    let output = try FileHandle(forWritingTo: outputFile)
+    let offset: UInt64 = 8192
+
+    let measurements = try copyBootSetArchiveFile(
+      at: archiveFile.path, byteCount: admitted.staged.archiveBytes,
+      configuration: admitted.staged.configuration,
+      expectedBLAKE3: admitted.verification.archiveBLAKE3Digest,
+      to: output, at: offset)
+    try output.close()
+
+    let written = [UInt8](try Data(contentsOf: outputFile))
+    let archiveEnd = Int(offset) + fixture.archive.count
+    let copiedArchive = Array(written[Int(offset)..<archiveEnd])
+    let configurationRange = Int(admitted.staged.configuration.lowerBound)..<Int(
+      admitted.staged.configuration.upperBound)
+    let configurationBytes = Array(fixture.archive[configurationRange])
+    let archiveReference = try #require(
+      fixture.archive.withUnsafeBytes { bootMeasurementSHA256($0) })
+    let configurationReference = try #require(
+      configurationBytes.withUnsafeBytes { bootMeasurementSHA256($0) })
+    #expect(
+      written.count == archiveEnd && copiedArchive == fixture.archive
+        && written[..<Int(offset)].allSatisfy { $0 == 0 }
+        && stagedDigestBytes(measurements.archiveSHA256) == stagedDigestBytes(archiveReference)
+        && stagedDigestBytes(measurements.configurationSHA256)
+          == stagedDigestBytes(configurationReference))
+  }
+
+  /// Verification's BLAKE3 proof is replayed over the copied stream: when a
+  /// file changes after admission, copying refuses the mutation instead of
+  /// installing unverified bytes with freshly measured evidence.
+  @Test func streamedArchiveCopyRefusesMutationAfterVerification() throws {
+    let fixture = try verificationBootSet()
+    let admitted = try VerifiedStagedBootSet(
+      archive: fixture.archive, kernelImage: fixture.kernel, architecture: .aarch64,
+      driverNames: [bootDriverPath])
+    let directory = FileManager.default.temporaryDirectory
+      .appendingPathComponent("tarwin-image-copy-test-" + UUID().uuidString)
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let archiveFile = directory.appendingPathComponent("boot-set.tira")
+    let outputFile = directory.appendingPathComponent("memory.image")
+    var mutated = fixture.archive
+    mutated[mutated.count - 1] ^= 1
+    try Data(mutated).write(to: archiveFile)
+    try Data().write(to: outputFile)
+    let output = try FileHandle(forWritingTo: outputFile)
+    defer { try? output.close() }
+
+    #expect(throws: BootSetArchiveCopyRejection.archiveChanged) {
+      try copyBootSetArchiveFile(
+        at: archiveFile.path, byteCount: admitted.staged.archiveBytes,
+        configuration: admitted.staged.configuration,
+        expectedBLAKE3: admitted.verification.archiveBLAKE3Digest,
+        to: output, at: 0)
+    }
+  }
+
   /// The staged log is not a label-only artifact: the kernel consumer's own
   /// replay proves the exact archive and canonical configuration digests in
   /// PCR order over the bytes the handoff copies.
@@ -204,16 +327,23 @@ private func stagedHandoffFixture(
     let admitted = try VerifiedStagedBootSet(
       archive: fixture.archive, kernelImage: fixture.kernel, architecture: .aarch64,
       driverNames: [bootDriverPath])
-    let log = try #require(stagedBootEventLog(admitted))
-    let archiveDigest = try #require(
+    let archiveDigest = try #require(stagedTestSHA256(fixture.archive, chunkBytes: 17))
+    let configurationRange = Int(admitted.staged.configuration.lowerBound)..<Int(
+      admitted.staged.configuration.upperBound)
+    let configurationBytes = Array(fixture.archive[configurationRange])
+    let configurationDigest = try #require(stagedTestSHA256(configurationBytes, chunkBytes: 7))
+    let archiveReference = try #require(
       fixture.archive.withUnsafeBytes { bootMeasurementSHA256($0) })
-    let configurationBytes = Array(fixture.archive[admitted.staged.configuration])
-    let configurationDigest = try #require(
+    let configurationReference = try #require(
       configurationBytes.withUnsafeBytes { bootMeasurementSHA256($0) })
+    let log = try #require(
+      stagedBootEventLog(
+        archiveDigest: archiveDigest, configurationDigest: configurationDigest))
 
     let replay = log.withUnsafeBytes {
       replayColdFirmwarePCRs(
-        $0, archive: archiveDigest, configuration: configurationDigest, dedicatedBanks: false)
+        $0, archive: archiveReference, configuration: configurationReference,
+        dedicatedBanks: false)
     }
     #expect(replay != nil && log.count == Int(socBootEventLogBytes(developerMode: false)))
   }
@@ -226,7 +356,15 @@ private func stagedHandoffFixture(
     let admitted = try VerifiedStagedBootSet(
       archive: fixture.archive, kernelImage: fixture.kernel, architecture: .aarch64,
       driverNames: [bootDriverPath])
-    let log = try #require(stagedBootEventLog(admitted, developerMode: true))
+    let archiveDigest = try #require(stagedTestSHA256(fixture.archive, chunkBytes: 64))
+    let configurationRange = Int(admitted.staged.configuration.lowerBound)..<Int(
+      admitted.staged.configuration.upperBound)
+    let configurationDigest = try #require(
+      stagedTestSHA256(Array(fixture.archive[configurationRange]), chunkBytes: 3))
+    let log = try #require(
+      stagedBootEventLog(
+        archiveDigest: archiveDigest, configurationDigest: configurationDigest,
+        developerMode: true))
 
     let developerMode = log.withUnsafeBytes { eventLogDeveloperMode($0) }
     #expect(
