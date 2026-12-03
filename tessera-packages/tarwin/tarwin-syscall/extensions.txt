@@ -55,3 +55,9 @@ Stream.next
 Stream.complete
 Stream.lost
 Stream.configure
+# §9.4, §17.1: the time service's clock setting, authorized by its Clock
+# resource
+@0x10400
+Clock.step
+Clock.slew
+Clock.leap

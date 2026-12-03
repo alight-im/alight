@@ -52,6 +52,9 @@ void tarwin_aarch64_eret_frame(uint64_t frame, uint64_t kernelStackTop);
  * @KernelFloatingPoint bracket. Storage is 16-byte aligned and 528 bytes. */
 void tarwin_aarch64_fp_save(uint64_t storage);
 void tarwin_aarch64_fp_restore(uint64_t storage);
+/* FPCR and FPSR at their reset meaning: what kernel floating-point code
+ * runs under once the bracket has saved the interrupted state. */
+void tarwin_aarch64_fp_kernel_defaults(void);
 
 /* Lazy non-streaming SVE z/p/FFR copies. Valid only after machine-wide SVE
  * evidence and while the composition knows the lane is not in streaming mode.

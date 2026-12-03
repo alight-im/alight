@@ -3,7 +3,8 @@
 # TarwinSyscall, the three provider modules and the kernel-side call context
 # TarwinCallKernel, TarwinUserCopy, the join to each architecture's
 # unprivileged copy routines, and TarwinWaitDonation, the join between the
-# wait tables and the scheduler's propagation graph), compiled as the kernel
+# wait tables and the scheduler's propagation graph, and TarwinTimeKernel,
+# the kernel's clocks under the time calls), compiled as the kernel
 # compiles them (Embedded Swift for each of the three ISAs), to the kernel
 # profile: TARWIN-K0001 context discipline, TARWIN-K0003 unsafe invariants,
 # the floating-point rule and the recursion bound (decision EX-131).
@@ -115,5 +116,7 @@ for target in aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-ea
   imported "$target" TarwinTime "$tarwin/tarwin-time/Sources/TarwinTime"
   imported "$target" TarwinSched "$tarwin/tarwin-sched/Sources/TarwinSched" -Osize -no-allocations
   held "$target" TarwinWaitDonation "$root/wait-donation/Sources/TarwinWaitDonation"
+  # The kernel's clocks joined to the call context (sections 10.4, 17.1).
+  held "$target" TarwinTimeKernel "$root/providers/Sources/TarwinTimeKernel"
 done
 echo "tarwin-syscall kernel profile holds"

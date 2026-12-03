@@ -22,6 +22,7 @@ for symbol in \
   tarwin_aarch64_context_switch_process_gcs \
   tarwin_aarch64_fp_save \
   tarwin_aarch64_fp_restore \
+  tarwin_aarch64_fp_kernel_defaults \
   tarwin_aarch64_sve_vector_length \
   tarwin_aarch64_sve_save \
   tarwin_aarch64_sve_restore \
@@ -220,6 +221,10 @@ printf '%s\n' "$fpsave" | grep -Eq 'str[[:space:]]+x10,[[:space:]]*\[x0,[[:space
 printf '%s\n' "$fprestore" | grep -Eq 'ldr[[:space:]]+x9,[[:space:]]*\[x0,[[:space:]]*#0x200\]'
 printf '%s\n' "$fprestore" | grep -Eq 'ldr[[:space:]]+x10,[[:space:]]*\[x0,[[:space:]]*#0x208\]'
 printf '%s\n' "$fprestore" | grep -Eq 'ldp[[:space:]]+q30,[[:space:]]*q31,[[:space:]]*\[x0,[[:space:]]*#0x1e0\]'
+# Kernel floating-point code starts from zero control and status words.
+fpdefaults=$(llvm-objdump -d "$out/Entry.o" | sed -n '/<tarwin_aarch64_fp_kernel_defaults>:/,/[[:space:]]ret$/p')
+printf '%s\n' "$fpdefaults" | grep -Eiq 'msr[[:space:]]+fpcr,[[:space:]]*xzr'
+printf '%s\n' "$fpdefaults" | grep -Eiq 'msr[[:space:]]+fpsr,[[:space:]]*xzr'
 
 # Every vector stub starts with the baseline speculation barrier required at
 # the user-to-kernel boundary before model-specific mitigation policy can run.

@@ -796,6 +796,37 @@ QEMU probes (`SoftRebootProbe`, the three SMP scheduling probes,
 `tarboot`'s boots), `check-kernel-profile.sh` and `check-embedded.sh`.
 `decisions.md` has 1,985 distinct identifiers: six added, none of the
 1,979 of 8116 lost; AH-061 is still missing (section 38).
+At 8320 nothing had landed under `tessera-packages/tarwin/` or in the
+roadmap folder since 8240 except this file's own change (8309; every
+entry from 8241 to 8320 was listed and its paths read). Section 32,
+last re-read row by row at 2464, was re-read row by row, caller by
+caller: every constant the entry cited is still in its source (the
+line numbers were brought up to date), and three rows that the entry
+recorded as present are enforced by nothing a process reaches: no
+source counts the timers of a process, no source counts the virtual
+machines of a process, and the channel queue's default depth is still
+read by no kernel source (already a gap of section 16). The timers and
+virtual machines rows each have a passing guest case, which measures a
+function no kernel path calls. Open question 40 was added.
+
+At 8396 the four changes under `tessera-packages/tarwin/` that landed
+between 8321 and 8396 were taken up (the others are in other
+packages). Folded, because they wrote no entry here: 8324 (AX-058 and
+AR-066, the general-registers gate on the linked x64 and rv64 images)
+into section 8, where it closes the gap of 7069; 8347 with 8370
+(AH-063, the hosted machine's memory nodes) into section 32, where
+the NUMA row is narrowed to a machine that states nodes and stands in
+the kernel, which reads none. The entry the change of 8378 wrote
+(LD-143, `ProcessImageMemoryInstaller`, section 7) was found in place
+and read against its source; it stands. 8336 changed a blank line.
+Run here: the `MemoryNode` tests of `tarwin-arch-hosted` with their
+benchmark (11 passed). Not run: the two `check-kernel-profile.sh`,
+the kernel image builds, `ProcessImageInstallTests`, and the limit
+cases of the conformance guest; the section 32 findings are from
+reading the sources.
+`decisions.md` has 1,989 distinct identifiers: four added (AH-063,
+AR-066, AX-058, LD-143), none of the 1,985 of 8240 lost (compared by
+script); AH-061 is still missing (section 38).
 Line numbers
 are those of the sequence at which an entry was written. Method: every section of the specification
 was read, then each clause was searched for, ignoring letter case, in the
@@ -1030,7 +1061,8 @@ ends with the line "End of the audit."; a copy that does not is cut.
    or on most packages; kernel hook sites for probes and trace events
    (sections 27, 28.2); the update, soft-reboot, panic, watchdog and recovery
    packages (sections 29, 30) have no platform implementation behind their
-   protocols; NUMA (section 32); no suite on a reference device and no gate measured
+   protocols; NUMA and the per-process counts of timers and virtual
+   machines (section 32); no suite on a reference device and no gate measured
    against Linux (section 34).
 
 4. Read at 2449: the linked kernel's module list
@@ -3039,6 +3071,36 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     (`tarwin-hv/Sources/TarwinHV/X64GuestFeatures.swift:26` still
     builds `all` from an array literal), and `TarwinHVCalls` now falls
     with the module it imports, which the 6700 entry did not name.
+- Folded at 8396 (AX-058 and AR-066, the change of 8324; read, the
+  images not built here), §8.1 rule 2 ("Everything else is compiled
+  for general-purpose registers only"). **The gap of 7069 ("The x64
+  link has no such gate … rv64 has none either") is closed.**
+  - `tessera/build/tarwin-kernel/build-kernel.sh:294` now runs the
+    architecture's own `tests/check-image-general-registers.sh` on
+    every link, not on aarch64 alone.
+  - x64 (`tarwin-arch-x64/tests/check-image-general-registers.sh`):
+    an instruction naming an `xmm`, `ymm`, `zmm`, `mm`, `st`, `k` or
+    `tmm` register, an x87 instruction, LDMXCSR or STMXCSR, or one of
+    the XSAVE, FXSAVE or AMX-configuration families fails the build
+    outside the eight entry routines of
+    `tarwin-arch-x64/Sources/TarwinArchX64Asm/floating-point.symbols`,
+    and a listed routine that has none fails too. The two symbols of
+    the application-processor trampoline that are 16-bit and 32-bit
+    code (`legacy-mode.symbols`) are read in their own mode, with no
+    exemption.
+  - rv64 (`tarwin-arch-rv64/tests/check-image-general-registers.sh`):
+    an instruction naming an `f` or `v` register, `fcsr`, `frm`,
+    `fflags`, `vstart`, `vxsat`, `vxrm` or `vcsr`, or a `vset*`
+    instruction fails the build outside the five routines of
+    `tarwin-arch-rv64/Sources/TarwinArchRv64Asm/floating-point.symbols`.
+  - Each package's `tests/check-kernel-profile.sh` proves both
+    refusals on assembled fixtures (x64 `:117` to `:206`, rv64 `:121`
+    on). Not run here, and neither image was rebuilt, so that the
+    gate passes on today's x64 and rv64 links is the change's
+    statement, not this audit's.
+  - **Gap that stands:** no function of any composition is marked for
+    floating point, so the first sentence of rule 2 (a bracket around
+    every use) still has no subject in an image.
 - Folded at 7069 (AA-060 with KC-027, the change of 6720; read, tests
   not run), §8.4 ("Per-CPU variables are declared through `kcore`'s
   per-CPU storage type, which places them in the per-CPU block").
@@ -13828,6 +13890,137 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   machine directly; no kernel image with a process is involved. NUMA
   nodes remain the one row without a case.
 
+- Re-read row by row, caller by caller, at 8320 (read, nothing run).
+  "Caller" is a source outside tests, benchmarks and the conformance
+  guest. The linked kernel (`tessera/build/tarwin-kernel`) composes one
+  processor (`Sources/TarwinKernel/MemoryStage.swift:61`,
+  `composedProcessorCount`) and no process, so it exercises no row;
+  the hosted kernel (`tessera/build/tarwin-hosted`) is the one
+  composition with processes.
+  - "CPUs | 4,096": present. `SchedulerSMPCoordinator.maximumCPUs`
+    (`tarwin-sched/Sources/TarwinSched/SMPCoordinator.swift:181`,
+    enforced at `:283`), `SchedulerPlacementBoard`
+    (`PlacementBoard.swift:42`, `:51`), the topology
+    (`CoreTopology.swift:101`), the kernel scheduler's storage
+    (`tarwin-sched/sched-kernel/Sources/TarwinSchedKernel/KernelScheduler.swift:76`)
+    and the allocator (`tarwin-mm/Sources/TarwinMM/AllocatorStructure.swift:42`,
+    `BuddySet.swift:58`, `KernelHeap.swift:37`).
+  - "Physical memory | 2^52 bytes": present.
+    `physicalMemoryAddressLimit`
+    (`tarwin-mm/Sources/TarwinMM/PhysicalMemoryMap.swift:62`) is checked
+    for every entry of a map (`:66`, `validPhysicalMemoryMap` `:76`) and
+    for the direct map's blocks (`KernelAddressSpace.swift:382`).
+  - "Processes (system) | 1,048,576": present as the ceiling of a job
+    policy, in two places that agree:
+    `tarwin-object/Sources/TarwinObject/JobTree.swift:41` with
+    `tarwin-syscall/providers/Sources/TarwinObjectCalls/JobControlCalls.swift:67`,
+    and `tarwin-task/Sources/TarwinTaskCore/JobContract.swift:39`
+    (counted at `:391`, `addProcess` `:438`). The system's count is the
+    root job's; no source keeps a count apart from the job tree.
+  - "Threads per process": present. `ThreadLayout`
+    (`JobTree.swift:63`, `:64`; the default applied at `:75`), enforced
+    at `tarwin-object/Sources/TarwinObject/ProcessExecution.swift:548`.
+  - "Handles per process": present. `HandleLayout`
+    (`tarwin-object/Sources/TarwinObject/Handle.swift:2`, `:3`; the
+    default applied at `JobTree.swift:80`), the table's storage bound
+    at `HandleTable.swift:187`.
+  - "Channel message | 65,536 bytes and 64 handles": present.
+    `channelMessageFits`
+    (`tarwin-ipc/Sources/TarwinIPC/ServiceCall.swift:105`), called by
+    the queue (`TarwinIPCChannels/ChannelQueue.swift:112`, `:148`,
+    `:220`) and by ring submissions (`PortSubmissions.swift:243`).
+  - "Channel queue | 1,024 messages by default, 65,536 by option":
+    the upper bound is present (`ChannelQueue.maxMessages`,
+    `ChannelQueue.swift:46`, enforced at `:79` and at
+    `tarwin-ipc/kernel/Sources/TarwinIPCKernel/KernelChannelSpace.swift:144`).
+    **Gap, stands** (section 16's entry, "default 1,024 messages"):
+    `ChannelQueue.defaultMessages` (`:45`) is read by the conformance
+    guest (`conformance/guest/Sources/GuestCases/Limits.swift:273`) and
+    by tests only. A `KernelChannelSpace` gives every channel the one
+    depth its composition chose (`messages`, `:131`); no source gives a
+    channel 1,024 messages because its creator stated nothing, and no
+    create call carries the option that selects a deeper queue.
+  - "Port pending user packets | 65,536": present
+    (`tarwin-ipc/Sources/TarwinIPC/CompletionPort.swift:161`,
+    `PortCredits.swift:11`).
+  - "Ring entries | 64 to 65,536, powers of two": present
+    (`tarwin-ipc/Sources/TarwinIPC/Ring.swift:21`; the port call at
+    `TarwinIPCObservers/PortCalls.swift:249`).
+  - "Mappings per process" and "Memory object size | 2^46 bytes":
+    present (`tarwin-mm/Sources/TarwinMM/AddressSpace.swift:157`,
+    `:180`; `MemoryObject.swift:35`, `:405`).
+  - **Gap, new: "Timers per process | 65,536".** No source counts the
+    timers of a process. The bound the entry cited,
+    `tarwin-time/Sources/TarwinTime/OneShotTimers.swift:148`, is the
+    storage bound of one deadline queue, and the queue's one
+    construction in a kernel package is one for each processor, for
+    its sleeping threads
+    (`tarwin-sched/sched-kernel/Sources/TarwinSchedKernel/KernelScheduler.swift:165`,
+    identity `cpu + 1`); the hosted kernel constructs one for the
+    system (`tessera/build/tarwin-hosted/Sources/TarwindKernel/Kernel.swift:105`,
+    64 slots). Neither is a process's. The timer objects of §17.2,
+    which the system calls create, are in a pool the whole system
+    shares: `KernelTimerSpace`
+    (`tarwin-ipc/kernel/Sources/TarwinIPCKernel/KernelTimerSpace.swift:117`)
+    is sized by its composition, `create` (`:368`) takes a job and a
+    processor and no process, and `TimerTable`
+    (`tarwin-ipc/Sources/TarwinIPCObservers/TimerObjects.swift:93`)
+    refuses a timer only when its storage is spent (`:428`, `:477`).
+    So one process can hold every timer of the system, and with a pool
+    larger than 65,536 a process is refused at no count. The guest
+    case `limits.timers`
+    (`conformance/guest/Sources/GuestCases/Limits.swift:515`, "The
+    largest per-process timer queue the kernel constructs") measures
+    `OneShotTimers`' storage bound and passes; it does not show the
+    row. Beside it: `KernelScheduler.storageBytes` admits up to 2^20
+    timer slots a processor (`KernelScheduler.swift:76`) where the
+    queue it then constructs refuses more than 65,536, so `compose`
+    fails for a count `storageBytes` sized. What the row counts is
+    open question 40.
+  - **Gap, new: "Virtual machines per process | 64".** No source
+    counts the machines of a process. `admitGuest`
+    (`tarwin-hv/Sources/TarwinHV/Guest.swift:78`, the limit at `:84`)
+    refuses at a count its caller passes, and its callers are tests
+    and the guest case (`Limits.swift:563`), which passes the count
+    it is measuring. `VirtualMachineCallContext`
+    (`tarwin-hv/Sources/TarwinHVCalls/MachineCalls.swift:29`), behind
+    which a kernel would keep the count, has no conformer outside
+    tests and the fuzzer (section 23's entry). The stand-in tvmm runs
+    on, `KvmGate.createMachine`
+    (`tvmm/Sources/TVMMLinux/KvmGate.swift:252`), counts nothing and
+    answers `limit` only when KVM itself refuses.
+  - "Virtual CPUs per machine | 512": the constant is present and
+    `admitVcpu` (`Guest.swift:247`) has the same callers as
+    `admitGuest`: tests and the guest case (`Limits.swift:572`). The
+    in-kernel interrupt controller is sized for 512
+    (`tarwin-hv/Sources/TarwinHV/GICv3.swift:219`), and the stand-in
+    refuses index 512 itself (`KvmGate.swift:429`). Mechanism without
+    a kernel caller, as section 23 records.
+  - "Probe worst-case instructions" and "Probe map capacity": present
+    (`tarwin-probe/Sources/TarwinProbe/Profile.swift:6`, `:8`; checked
+    at `Artifact.swift:119`, `:191`, `HookPoint.swift:111`, `:174`,
+    `Runtime.swift:62`, `Hash.swift:32`, `Profile.swift:66`, and by
+    the probe compiler, `compiler/Sources/ProbeAnalysis/Analyze.swift:199`).
+  - "NUMA nodes | 64": **Gap, narrowed at 8396 and standing in the
+    kernel** (AH-063, the changes of 8347 and 8370; read).
+    The hosted machine can now state nodes:
+    `HostedMemoryNodeTopology`
+    (`tarwin-arch-hosted/Sources/TarwinArchHostedMachine/MemoryNodes.swift:29`)
+    admits 1 to 64 (`maximumNodeCount`, `:31`), each CPU in exactly
+    one node and no memory in two, with a distance for every ordered
+    pair; `installMemoryNodes` (`:152`) gives them to a machine,
+    `touchMemory(at:)` (`:210`) charges the calling CPU the distance,
+    and the firmware states them, the tree as `numa-node-id` and
+    `numa-distance-map-v1` (`FirmwareTree.swift:397`, `:414`, `:443`)
+    and ACPI as an SRAT and a SLIT (`FirmwareACPI.swift:614` to
+    `:644`). That is the machine a kernel would be tested on. No
+    kernel package reads it: outside `tarwin-arch-hosted` and tests,
+    no source names a NUMA node, an SRAT, a SLIT or `numa-node-id`
+    (searched in every package's sources at 8396), so nothing
+    discovers nodes, places memory or threads by them, or refuses a
+    sixty-fifth. The row still has no guest case
+    (`Limits.swift:17`), and AC-028 stands for it.
+
 ### §33 Versioning — Mechanism
 
 - `tarwin-update/Sources/TarwinUpdate/Versioning.swift` holds the rules as
@@ -15451,5 +15644,22 @@ is the later reading.
    limit (section 11; footprint, §13.13) means, and the choice is the memory manager
    owner's to record as a decision before the linked kernel starts a
    heap (IM-017).
+
+40. What the two per-process rows of §32 count. "Timers per process |
+   65,536" and "Virtual machines per process | 64" bound objects that
+   are named by handles, and a handle can be duplicated or sent to
+   another process (section 9). The specification does not say whether
+   a process's count is of the objects it created and that still
+   exist, or of the objects its handle table names; nor whether
+   "timers" are the Timer objects of §17.2 alone or also the deadlines
+   a process has pending without an object (a timed wait, a timeout
+   operation on a ring, §10.5). The two readings differ for a service
+   that creates timers or machines and hands them to clients. The
+   implementation counts neither (section 32's entry at 8320), so no
+   decision row chooses. Not corrected here: either reading is
+   implementable, and the choice sets where the count is kept (in
+   the creating process's record, released when the object dies, or
+   in the handle table), which is the object and timer owners' to
+   record as a decision.
 
 End of the audit.
