@@ -48,7 +48,14 @@ public struct VirtioBlock {
   public let queueCount: Int
   private let backend: BlockBackend
 
+  /// What the device tells the driver of a request's shape (`seg_max`,
+  /// `size_max`): at most this many data segments, each of at most this
+  /// many bytes. A request is held to exactly that, so one request's data
+  /// is at most `dataLimit` bytes, which is what the device may have to
+  /// hold of a read before it publishes any of it.
   public static let segmentLimit = 128
+  public static let segmentBytes: UInt64 = 32 << 10
+  public static var dataLimit: UInt64 { UInt64(segmentLimit) * segmentBytes }
   public static let queueLimit = 64
 
   public init?(
@@ -146,23 +153,25 @@ public struct VirtioBlock {
     segments: [Segment], host: any BlockHost, backing: BlockFeatures,
     acceptedFeatures: UInt64
   ) -> QueueTransfer {
-    guard !segments.isEmpty, segments.count <= VirtioBlock.segmentLimit else { return .invalid }
+    // The header and the status byte are segments of their own beside the
+    // data's; the limits the driver was told are of the data.
+    guard !segments.isEmpty, segments.count <= VirtioBlock.segmentLimit + 2 else {
+      return .invalid
+    }
     var readableTotal: UInt64 = 0
     var writableTotal: UInt64 = 0
     for span in segments {
-      guard span.length == 0 || span.length - 1 <= UInt64.max - span.address else {
-        return .invalid
-      }
+      guard span.length <= VirtioBlock.segmentBytes,
+        span.length == 0 || span.length - 1 <= UInt64.max - span.address
+      else { return .invalid }
       if span.writable {
-        guard span.length <= DeviceIoLimit.bytes - writableTotal else { return .invalid }
         writableTotal += span.length
       } else {
-        guard span.length <= DeviceIoLimit.bytes - readableTotal else { return .invalid }
         readableTotal += span.length
       }
     }
-    guard writableTotal >= 1, writableTotal <= DeviceIoLimit.bytes,
-      readableTotal <= DeviceIoLimit.bytes
+    guard writableTotal >= 1, writableTotal <= VirtioBlock.dataLimit + 1,
+      readableTotal <= VirtioBlock.dataLimit + 16
     else { return .invalid }
 
     return host.withPinnedPayload(segments) {
@@ -259,7 +268,7 @@ private final class BlockBackend: VirtioPCIBackend {
   private static func encodeConfiguration(backing: BlockFeatures, queueCount: Int) -> [UInt8] {
     var bytes = [UInt8](repeating: 0, count: 60)
     put(&bytes, 0, backing.capacity, 8)
-    put(&bytes, 8, DeviceIoLimit.bytes, 4)
+    put(&bytes, 8, VirtioBlock.segmentBytes, 4)
     put(&bytes, 12, UInt64(VirtioBlock.segmentLimit), 4)
     put(&bytes, 20, 4096, 4)
     // writeback is zero because VIRTIO_BLK_F_CONFIG_WCE is not offered.

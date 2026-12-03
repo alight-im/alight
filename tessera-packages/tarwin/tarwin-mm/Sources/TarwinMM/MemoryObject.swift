@@ -3398,7 +3398,8 @@ public struct MemoryObjectSpace: ~Copyable {
   // answer for their own accesses.
   private func compressCandidateEntry<H: MatchTable>(
     _ candidate: Int, frameScratch: UnsafeMutableBufferPointer<UInt8>,
-    pool: inout CompressedSegment, table: inout H
+    pool: inout CompressedSegment, table: inout H,
+    revokeTranslations: PageTranslationRevoke
   ) -> Bool {
     let object = candidate / pageCapacity
     let page = candidate % pageCapacity
@@ -3407,6 +3408,10 @@ public struct MemoryObjectSpace: ~Copyable {
     guard frameScratch.count >= logical else { return false }
     let frame = unsafe UnsafeMutableBufferPointer(start: frameScratch.baseAddress, count: logical)
     let handle = MemoryObjectHandle(slot: object, generation: objects[object].generation)
+    // The frame is copied and then given away: a translation left in place
+    // would let its owner write between the two, or into the next owner's
+    // memory. Revoked first, the next access faults and decompresses.
+    if !revokeTranslations(handle, page..<page + 1) { return false }
     return unsafe compressPage(
       handle, page: page, tagged: tagged, scratch: frame, pool: &pool, table: &table)
   }
@@ -3452,6 +3457,30 @@ public struct MemoryObjectSpace: ~Copyable {
     return frame >= 0 && pages.indices.contains(frame) && pages[frame].reclaimFirst
   }
 
+  /// A reclamation step where no page of the space is published in any
+  /// translation table (the tests of the mechanisms, and a kernel before its
+  /// first user address space). With translations live, the step is given
+  /// the revoker below.
+  // Invariant: the unsafe values are the caller's pointers and buffers, valid
+  // for this call by its contract; they are handed on unchanged.
+  public borrowing func reclaimStep<H: MatchTable>(
+    compressedPool pool: inout CompressedSegment,
+    ledger: inout SwapLedger, key: borrowing BootSwapKey,
+    device: SwapDeviceClass, coldThreshold: UInt8,
+    frameScratch: UnsafeMutableBufferPointer<UInt8>,
+    compressedScratch: UnsafeMutableBufferPointer<UInt8>,
+    swapOutput: SwapFrameSink,
+    nonceScratch: UnsafeMutableBufferPointer<UInt8>,
+    table: inout H,
+    unpinFilePage: FilePageUnpin? = nil
+  ) -> ReclaimMechanism {
+    unsafe reclaimStep(
+      compressedPool: &pool, ledger: &ledger, key: key, device: device,
+      coldThreshold: coldThreshold, frameScratch: frameScratch,
+      compressedScratch: compressedScratch, swapOutput: swapOutput, nonceScratch: nonceScratch,
+      table: &table, unpinFilePage: unpinFilePage, revokeTranslations: { _, _ in true })
+  }
+
   /// §13.10.3 one reclamation step in mechanism order: purge volatile pages
   /// first, then compress the coldest resident candidate, then swap the
   /// coldest compressed candidate where the device class allows. A mechanism
@@ -3460,6 +3489,10 @@ public struct MemoryObjectSpace: ~Copyable {
   /// mechanism actually reclaims. `exhausted` is the exact precondition for
   /// jetsam escalation. Scratch buffers follow the backing operations;
   /// `frameScratch` must fit a full tagged logical frame.
+  /// `revokeTranslations` is asked before a frame is taken from a page that
+  /// may be mapped: for the one page about to be compressed, and for the
+  /// whole of a volatile object about to be discarded. A page it refuses is
+  /// passed over.
   // Invariant: the unsafe values are the caller's pointers and buffers, valid
   // for this call by its contract, or this structure's own storage and
   // addresses inside it. They are formed, compared or handed on here, with
@@ -3474,7 +3507,8 @@ public struct MemoryObjectSpace: ~Copyable {
     swapOutput: SwapFrameSink,
     nonceScratch: UnsafeMutableBufferPointer<UInt8>,
     table: inout H,
-    unpinFilePage: FilePageUnpin? = nil
+    unpinFilePage: FilePageUnpin? = nil,
+    revokeTranslations: PageTranslationRevoke
   ) -> ReclaimMechanism {
     var volatileObject = index.pointee.volatileObjectHead
     var volatileVisits = 0
@@ -3483,6 +3517,9 @@ public struct MemoryObjectSpace: ~Copyable {
       let object = volatileObject
       volatileObject = objects[object].volatileNext
       let victim = MemoryObjectHandle(slot: object, generation: objects[object].generation)
+      // A volatile object's frames are given away with their bytes: no
+      // translation may still name them.
+      if !revokeTranslations(victim, 0..<objects[object].pages) { continue }
       if discardVolatile(
         victim, compressedPool: &pool, swapLedger: &ledger, unpinFilePage: unpinFilePage) > 0
       {
@@ -3508,7 +3545,8 @@ public struct MemoryObjectSpace: ~Copyable {
       if !exact {
         if entries[first].compressionCandidateLinked { unlinkCompressionCandidate(first) }
       } else if unsafe compressCandidateEntry(
-        first, frameScratch: frameScratch, pool: &pool, table: &table) {
+        first, frameScratch: frameScratch, pool: &pool, table: &table,
+        revokeTranslations: revokeTranslations) {
         index.pointee.lastCompressionCandidateVisits = compressionVisits
         return .compress
       }
@@ -3532,7 +3570,8 @@ public struct MemoryObjectSpace: ~Copyable {
           continue
         }
         if unsafe compressCandidateEntry(
-          candidate, frameScratch: frameScratch, pool: &pool, table: &table) {
+          candidate, frameScratch: frameScratch, pool: &pool, table: &table,
+          revokeTranslations: revokeTranslations) {
           index.pointee.lastCompressionCandidateVisits = compressionVisits
           return .compress
         }
@@ -5042,4 +5081,97 @@ public struct MemoryObjectSpace: ~Copyable {
     if slot < 0 { return (false, false, false, false) }
     return (true, pages[slot].references > 1, pages[slot].pins != 0, pages[slot].dirty)
   }
+
+  // MARK: Translations
+
+  /// The frame a translation of one resolved page names (§13.5): what the
+  /// address space's tables are given once `resolveFault` has said the page
+  /// may be published. Nil when the page has no frame now (a hole, a
+  /// compressed or swapped page): there is nothing to publish and the access
+  /// faults again.
+  public borrowing func translationFrame(
+    _ handle: MemoryObjectHandle, page: Int
+  ) -> TranslationFrame? {
+    guard let object = objectIndex(handle), page >= 0, page < objects[object].pages,
+      let location = backingLocation(object, page: page)
+    else { return nil }
+    let entry = entries[location.index]
+    if entry.fileLease != 0 {
+      return TranslationFrame(location: .lease(physical: entry.leasePhysical), taggable: false)
+    }
+    guard entry.compressed == nil, entry.swapSlot < 0, entry.page >= 0 else { return nil }
+    let kind = objects[location.object].kind
+    return TranslationFrame(
+      location: .frame(entry.page), taggable: kind == .anonymous || kind == .clone)
+  }
+
+  /// Every object through which the frames behind `pageRange` of `handle`
+  /// can be mapped: the object that holds them and each shared slice over
+  /// it that overlaps the range, each with the pages of its own that name
+  /// those frames. A translation owner revokes through all of them before
+  /// the frames change hands (reclamation) or stop being writable (a
+  /// copy-on-write snapshot). The work is the shared slices of that one
+  /// object, never the object table. False: the range is not the object's.
+  @discardableResult
+  public borrowing func forEachFrameSharer(
+    of handle: MemoryObjectHandle, pageRange: Range<Int>,
+    _ visit: (MemoryObjectHandle, Range<Int>) -> Void
+  ) -> Bool {
+    guard let object = objectIndex(handle), pageRange.lowerBound >= 0,
+      pageRange.upperBound <= objects[object].pages
+    else { return false }
+    if pageRange.isEmpty { return true }
+    // A shared slice is a window of consecutive pages of its owner, so the
+    // range maps to one run of the owner's pages.
+    var owner = object
+    var ownerRange = pageRange
+    if objects[object].kind == .shared {
+      guard let first = backingLocation(object, page: pageRange.lowerBound) else { return false }
+      owner = first.object
+      ownerRange = first.page..<first.page + pageRange.count
+    }
+    visit(MemoryObjectHandle(slot: owner, generation: objects[owner].generation), ownerRange)
+    var view = objects[owner].cachePolicySharedHead
+    while view >= 0 {
+      let next = objects[view].cachePolicySharedNext
+      if objects[view].pages > 0 {
+        let window = entryIndex(view, page: 0)
+        let start = entries[window].aliasPage
+        if entries[window].aliasObject == owner, start >= 0 {
+          let lower = max(ownerRange.lowerBound, start)
+          let upper = min(ownerRange.upperBound, start + objects[view].pages)
+          if lower < upper {
+            visit(
+              MemoryObjectHandle(slot: view, generation: objects[view].generation),
+              lower - start..<upper - start)
+          }
+        }
+      }
+      view = next
+    }
+    return true
+  }
 }
+
+/// Where the frame of a published page is. `frame` is a position in the
+/// object space's frame memory: the composition that gave the space that
+/// memory knows the physical address of position 0. `lease` is a file-cache
+/// frame, named by the physical address its pager leased.
+public enum TranslationFrameLocation: Equatable, Sendable {
+  case frame(Int)
+  case lease(physical: UInt64)
+}
+
+public struct TranslationFrame: Equatable, Sendable {
+  public let location: TranslationFrameLocation
+  /// Anonymous or clone memory: the frame carries memory tags where the
+  /// processor has them (§13.11).
+  public let taggable: Bool
+}
+
+/// Called by reclamation before a frame is taken from a page that may be
+/// mapped (§13.6, §13.8): remove every published translation of these pages
+/// of this object, in every address space and through every sharer
+/// (`forEachFrameSharer`), and return once no processor holds one. False:
+/// they could not be removed, and the pages stay as they are.
+public typealias PageTranslationRevoke = (_ object: MemoryObjectHandle, _ pages: Range<Int>) -> Bool

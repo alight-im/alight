@@ -401,9 +401,15 @@ final class DiskImage: DeviceHost, BlockHost {
     }
     descriptor = fd
     self.length = UInt64(length)
+    // An image the guest can write, in a regular file, gives up and zeroes
+    // ranges (VM-051): the file system does both without the bytes passing
+    // through here, or `applyBlockRanges` does what it can without it.
+    var status = stat()
+    let ranged = !readOnly && fstat(fd, &status) == 0 && status.st_mode & S_IFMT == S_IFREG
     features = BlockFeatures(
-      capacity: UInt64(length) / 4096 * 8, readOnly: readOnly, flush: true, discard: false,
-      zero: false, maxRanges: 0, maxSectors: 0, unmapZeroes: false)
+      capacity: UInt64(length) / 4096 * 8, readOnly: readOnly, flush: true, discard: ranged,
+      zero: ranged, maxRanges: ranged ? Self.rangeLimit : 0,
+      maxSectors: ranged ? Self.rangeSectorLimit : 0, unmapZeroes: ranged)
     super.init(memory: memory, lane: lane, deliver: deliver)
   }
   deinit { close(descriptor) }
@@ -449,8 +455,58 @@ final class DiskImage: DeviceHost, BlockHost {
 
   func flushBlocks() -> BlockIoAnswer { fdatasync(descriptor) == 0 ? .completed : .failed }
 
+  /// The most ranges one discard or write-zeroes request may name, and
+  /// the most sectors one range may hold: a request the file system cannot
+  /// serve by itself is at most this much written here.
+  static let rangeLimit: UInt64 = 64
+  static let rangeSectorLimit: UInt64 = 1 << 16
+
+  /// Discard gives the ranges' storage back to the host's file system, and
+  /// is done with when the file system cannot: what a discarded range then
+  /// reads as is the device's to choose. Write-zeroes makes the ranges read
+  /// as zero whatever the file system can do, giving their storage back
+  /// when the guest allows it.
   func applyBlockRanges(operation: BlockOperation, ranges: [BlockRange]) -> BlockIoAnswer {
-    .failed  // neither discard nor write-zeroes is offered
+    guard features.discard, operation == .discard || operation == .writeZeroes else {
+      return .failed
+    }
+    for range in ranges {
+      guard range.offset <= length, range.length <= length - range.offset else { return .failed }
+    }
+    for range in ranges where range.length != 0 {
+      if operation == .discard {
+        while punchHole(descriptor, 0x03, off_t(range.offset), off_t(range.length)) != 0 {
+          if errno == EINTR { continue }
+          guard errno == EOPNOTSUPP else { return .failed }
+          break
+        }
+      } else if range.unmap {
+        guard zero(offset: range.offset, count: range.length) else { return .failed }
+      } else {
+        guard zeroKeepingStorage(offset: range.offset, count: range.length) else { return .failed }
+      }
+    }
+    return .completed
+  }
+
+  /// Make a range read as zero and stay allocated: the file system's zero
+  /// range where it has one, and written zeroes where it has not.
+  private func zeroKeepingStorage(offset: UInt64, count: UInt64) -> Bool {
+    // FALLOC_FL_ZERO_RANGE, keeping the size.
+    if punchHole(descriptor, 0x11, off_t(offset), off_t(count)) == 0 { return true }
+    return writeZeroes(offset: offset, count: count)
+  }
+
+  private func writeZeroes(offset: UInt64, count: UInt64) -> Bool {
+    var position = offset
+    while position < offset + count {
+      let chunk = Int(min(UInt64(Self.chunk), offset + count - position))
+      guard case .completed = writeBlocks(
+        offset: position, bytes: [UInt8](repeating: 0, count: chunk))
+      else { return false }
+      position += UInt64(chunk)
+    }
+    return true
   }
 
   func schedule(queue: Int, waiting: Bool) {
@@ -543,15 +599,7 @@ final class DiskImage: DeviceHost, BlockHost {
   private func zero(offset: UInt64, count: UInt64) -> Bool {
     // Punch a hole, keeping the size.
     if punchHole(descriptor, 0x03, off_t(offset), off_t(count)) == 0 { return true }
-    var position = offset
-    while position < offset + count {
-      let chunk = Int(min(UInt64(Self.chunk), offset + count - position))
-      guard case .completed = writeBlocks(
-        offset: position, bytes: [UInt8](repeating: 0, count: chunk))
-      else { return false }
-      position += UInt64(chunk)
-    }
-    return true
+    return writeZeroes(offset: offset, count: count)
   }
 }
 #endif

@@ -19,6 +19,7 @@ sh conformance/check-memory-guest.sh
 sh conformance/check-probes-guest.sh
 sh conformance/check-loader-guest.sh
 sh conformance/check-trace-guest.sh
+sh conformance/check-dump-guest.sh
 sh conformance/check-gpu-guest.sh
 sh conformance/check-power-guest.sh
 sh conformance/check-devices-guest.sh
@@ -356,6 +357,7 @@ with the views and parsers the trace and logger services use.
 | `trace.user-ring` | A disabled category evaluates nothing; a thread cannot write another thread's ring. Begin, counter, flow, instant and end events are read back with their fields; a shape no trace operation produces takes no slot. A full ring drops and counts; a reused slot carries nothing of its previous record. Threads on different processors each fill their own ring. |
 | `trace.monotonic` | With the machine's clock: on every processor's ring the instants of successive events never go backwards and lie between the readings around them; an event whose reading is older than the ring's newest record is recorded at that record's instant; events emitted one after another on different processors carry instants in that order; a ring producer refuses an older record. |
 | `trace.counter-callchains` | A frame-pointer chain is sampled caller by caller while the shadow stack agrees and ends at a return address that is not code, a mismatch, or a frame that points backwards, off the stack or at no frame. A sample is written only through a counting session, by its owner, for a thread in its scope, from the statistical extension where the processor has one; the record holds both chains exactly, and a deeper chain is cut at the record's bound. |
+| `trace.debug-dump` | (`check-dump-guest.sh`, QEMU 8.2 or later) The debug image's polled writers (§28.4 rule 3) find QEMU's NVMe controller, virtio block device and UFS host controller on the PCI root bus, take each over and write a kernel memory dump of three ranges of seeded memory to a dump partition on its disk. A partition too small for the dump is refused whole, a release image writes nothing, and no controller writes outside the work area it was given. The script then reads the three disk images on the host: each holds a committed dump where the capture says, every dumped byte equals the regenerated memory, and every byte outside the dump is the filler the disk started with. |
 
 There is no trace service, logger service or user thread in the image, and
 no PMU: the reader is the case, the counter unit a session programs and the

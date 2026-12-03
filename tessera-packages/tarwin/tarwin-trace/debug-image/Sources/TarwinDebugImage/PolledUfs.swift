@@ -446,11 +446,17 @@ public struct PolledUfs<Access: PolledDeviceAccess>: PolledBlockDevice, ~Copyabl
       return false
     }
     if expect == UfsTransaction.response {
-      // Target failure, a transfer shorter or longer than asked, or a SCSI
-      // status other than GOOD.
+      // A transfer shorter or longer than asked is a failure whatever the
+      // status. Otherwise the SCSI status says what happened: a device
+      // reports every status but GOOD as a target failure, so the response
+      // code only decides when the status claims success.
       let answer = responseByte(6)
       let scsi = responseByte(7)
-      lastStatus = UInt16(answer != 0 || responseByte(1) & 0x60 != 0 ? 0xff : scsi)
+      if responseByte(1) & 0x60 != 0 || (answer != 0 && scsi == 0) {
+        lastStatus = 0xff
+      } else {
+        lastStatus = UInt16(scsi)
+      }
     } else {
       lastStatus = UInt16(responseByte(6))
     }

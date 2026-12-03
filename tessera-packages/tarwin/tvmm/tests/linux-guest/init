@@ -59,6 +59,35 @@ if /bin/busybox grep -q tvmm.entropy /proc/cmdline; then
   echo "tvmm-guest-entropy-bytes:$($b dd if=/dev/hwrng bs=4096 count=64 2>/dev/null | $b wc -c):"
   $b poweroff -f
 fi
+if /bin/busybox grep -q tvmm.ranges /proc/cmdline; then
+  # The disk test (tests/TVMMTests/LinuxBlock.swift): the disk has a
+  # request queue for each processor, every processor reads it at once,
+  # and the guest gives up one range of it and zeroes two others, one of
+  # them keeping its storage.
+  b=/bin/busybox
+  $b mount -t sysfs sys /sys
+  $b mount -t tmpfs tmp /tmp
+  q=/sys/block/vda/queue
+  echo "tvmm-guest-disk-queues:$($b ls -d /sys/block/vda/mq/* | $b wc -l):"
+  echo "tvmm-guest-disk-limits:$($b cat $q/discard_max_bytes):$($b cat $q/write_zeroes_max_bytes):"
+  cpus=$($b grep -c ^processor /proc/cpuinfo)
+  cpu=0
+  while [ "$cpu" -lt "$cpus" ]; do
+    $b taskset $(printf %x $((1 << cpu))) $b dd if=/dev/vda of="/tmp/read$cpu" bs=1M skip=$((cpu * 2)) count=2 2>/dev/null &
+    cpu=$((cpu + 1))
+  done
+  wait
+  echo "tvmm-guest-disk-read:$($b cat /tmp/read* | $b sha256sum | $b cut -d' ' -f1):"
+  # Request queues whose interrupt has fired.
+  echo "tvmm-guest-disk-inputs:$($b awk '/virtio[0-9]*-req\./ { s = 0; for (i = 2; i <= NF; i++) if ($i ~ /^[0-9]+$/) s += $i; if (s > 0) n++ } END { print n + 0 }' /proc/interrupts):"
+  $b blkdiscard -o $((8 << 20)) -l $((16 << 20)) /dev/vda && echo "tvmm-guest-disk-discarded"
+  /bin/zero-range /dev/vda unmap $((32 << 20)) $((4 << 20)) && echo "tvmm-guest-disk-unmapped"
+  /bin/zero-range /dev/vda keep $((40 << 20)) $((4 << 20)) && echo "tvmm-guest-disk-zeroed"
+  # What the guest reads back of the zeroed ranges, past its own cache.
+  echo 3 > /proc/sys/vm/drop_caches
+  echo "tvmm-guest-disk-zeroes:$($b dd if=/dev/vda bs=1M skip=32 count=4 2>/dev/null | $b tr -d '\000' | $b wc -c):$($b dd if=/dev/vda bs=1M skip=40 count=4 2>/dev/null | $b tr -d '\000' | $b wc -c):"
+  $b poweroff -f
+fi
 queues=$(/bin/busybox sed -n 's/.*tvmm.netqueues=\([0-9]*\).*/\1/p' /proc/cmdline)
 if [ -n "$queues" ]; then
   # The multi-queue test (tests/TVMMTests/LinuxNetwork.swift): the guest

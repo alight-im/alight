@@ -442,6 +442,18 @@ section 11.5 it found), 5616 (AX-055, AR-064) and 5620 (DV-104) wrote
 their own entries in sections 34, 18 and 19, and 5567 (VM-050) its
 own in section 24, read in place and left as they are; 5610 (FZ-024,
 the `tvmm-block` fuzz target) changes no status.
+At 5653 section 7, last re-read clause by clause at 2456, was re-read
+clause by clause, caller by caller (of the five steps of §7.2 a native
+kernel has callers for none: the admission of steps 1 and 2 is called by
+`tarboot`, for the boot set, and by the on-target cases; the dependency
+plan, the TLS layout, the registration of trap and unwind tables, the
+initializer plan and the per-train image cache are called by nothing
+outside `tarwin-loader`; the hosted kernel admits an image by comparing
+its train note with two literal trains; `tarboot`'s copy of the image
+checks has fallen behind the loader's in three places), the
+specification gained TW-047 (§7.1 rule 4 names `.tirload`), and open
+question 35 was added. No change to `tessera-packages/tarwin` or
+`tessera/build/tarwin-kernel` landed between 5637 and 5653.
 Line numbers
 are those of the sequence at which an entry was written. Method: every section of the specification
 was read, then each clause was searched for, ignoring letter case, in the
@@ -1770,6 +1782,168 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   and `tarwin-mm`'s `KernelAddressLayout` is given the four drawn ranges
   and the image (`MemoryStage.swift:228`). Gap: the allocator range is
   still a reservation, since no kernel heap is started in it (§14).
+- Re-read at 5653, clause by clause, caller by caller. A caller is a
+  source outside `tarwin-loader/Sources/TarwinLoader` that is not a
+  test, a fuzz target or a benchmark.
+  - §7.1 rules 1 to 3 stand as cited above. Rule 2 ("`PT_GNU_RELRO`
+    covers relocated read-only data; `PT_TLS` holds the TLS template"):
+    `ImageRelroCursor.swift:19`, `ImageRelroSealPlan.swift:26`,
+    `TLSTemplate.swift:49`. Rule 4 ("The sections are those of TVISA.md
+    section 18.2"): `validSectionInventory`
+    (`tarwin-loader/Sources/TarwinLoader/ELFSections.swift:52`) refuses a
+    section whose name is not one of 25 (`tesseraSectionBit`, `:20`).
+    Twenty are the names of TVISA.md §18.2; the other five are
+    `.tirload`, `.note.tessera`, `.dynsym`, `.dynstr` and `.tirinit`
+    (LD-046, LD-060, LD-098). The rule now names `.tirload` (TW-047);
+    the other four are open question 35. The order §18.2 gives the
+    sections is not checked by this function.
+  - §7.1, the notes. Note 1 ("BLAKE3-256 of the image without its
+    signature"): `nativeSigningID` (`HybridEnvelope.swift:1`) hashes the
+    file with the build identifier zeroed and the two signatures left
+    out; the certificate chain is inside the hash. Note 2 ("over the
+    build identifier, the train, the CPU target and the entitlements"):
+    `nativeSigningMessage` (`HybridEnvelope.swift:56`) writes a domain
+    string and exactly those four, the last three with their lengths.
+    Note 4: nine bytes, three trains (`TrainAdmission.swift:87`). Note
+    6: required when the caller says the image is finalized and refused
+    otherwise (`ELF64.swift:170`). Note 7: two bytes, profile and kind.
+  - §7.2 step 1. `nativeImageExecutionAdmission`
+    (`ExecutionAdmission.swift:82`), the one function that makes the
+    whole decision of steps 1 and 2 with the codes `TIR-RT-0400` to
+    `0402` and `TVISA-RT-0002` and `0004`, has two callers: the
+    conformance guest (`conformance/guest/Sources/GuestCases/Loader.swift`)
+    and the fixture maker of the execution probe
+    (`tarwin-loader/Sources/ProbeFixture/main.swift`). The parts have one
+    more: `tarboot`, for the kernel and the boot set
+    (`trainNoteIsAdmitted`, `targetFeatureSetIsSupported`,
+    `targetSVecIsAdmitted` at
+    `tarboot/Sources/Tarboot/KernelPlacement.swift:126`, and
+    `BootSetNativeImages.swift`; revocation at
+    `tarboot/Sources/Tarboot/Signing/KernelImageAuthentication.swift`).
+    **Gap:** no kernel calls any of them for an image it loads into a
+    process. The hosted kernel has its own admission
+    (`tessera/build/tarwin-hosted/Sources/TarwindSigning/Admission.swift:40`):
+    one pinned debug key and no certificate chain or revocation list,
+    where `TarwinHosted.md` HS-009 has `tarwind` verify "the
+    signature, train, CPU features and entitlements (Tarwin.md section
+    7.2)"; and its train check is a comparison of the note's first six bytes with the literals
+    `26.11.1` and `26.11.2` and a refusal of an expiry before `26.11.1`
+    (`Admission.swift:67`), not `trainNoteAdmission` against a running
+    train, so it reports neither `TIR-RT-0400` nor `TIR-RT-0402` and
+    will refuse every image of a later train.
+  - §7.2 step 2: mechanism as cited; callers are those of step 1. The
+    hosted kernel compares the target note with the W0 baseline
+    (`Admission.swift:70`).
+  - §7.2 step 3, clause by clause.
+    "Maps segments with randomized placement (section 13.9)":
+    `ImagePlacementSpace` (`ImagePlacement.swift:26`; the window
+    `2^32` to `2^43` of Appendix A.2 and the 2^28 positions of §13.9 at
+    `:2`, `:3`) is used by `tarwin-loader/w0/Sources/TarwinW0Verify/UserPlacement.swift:61`
+    only; the hosted loader draws with its own
+    `HostedImagePlacement.choose`
+    (`tarwin-loader/hosted/TarwinLoaderHosted/Sources/TarwinLoaderHosted/Placement.swift:23`).
+    `loadProcess` takes the base from its caller (`ImageProcessTarget.base`),
+    and it has none.
+    "binds imports eagerly against the images already loaded or the
+    frameworks it loads in turn": the order is planned by
+    `planEagerImageLoadOrder` (`ImageDependencyPlan.swift:80`). **Gap:**
+    it has no caller; the hosted loader loads the group its caller
+    hands it (`Loader.swift:159`, `loadGroup`) and resolves through a
+    closure, so nothing outside tests loads a framework "in turn".
+    "fills runtime and dispatch slots and the feature table, signs code
+    pointers in storage form with the process's keys (aarch64)": the
+    appliers are reached through `bindPlainImageInPlace` and
+    `bindArmImageInPlace` only, and those have no caller (the `writes`
+    argument of `loadProcess` is where one would be).
+    `StoragePointerSigner` (`AuthenticatedRelocations.swift:2`) is
+    conformed to by the conformance guest
+    (`GuestCases/Loader.swift:31`, the machine's own `pacia`) and the
+    execution probe; no source signs with the keys of a process object.
+    "lays out static TLS (TVISA.md section 19.2)": `StaticTLSLayout`
+    (`StaticTLSLayout.swift:15`), `reserveInitialImageTLS` and
+    `reserveLateImageTLS` (`ImageTLSReservation.swift:48`, `:97`),
+    `initializeTLSBlock` (`TLSTemplate.swift:86`). **Gap:** none has a
+    caller, and no thread-creation path of any kernel builds a TLS
+    block from an image's template.
+    "and then makes relocated data read-only": `planImageLoadProtections`
+    is called by `TarwinLoaderKernel` and `TarwinLoaderMemory`
+    (`ImageInstanceLoad.swift`, step 5 of its order), which stand as
+    described above.
+  - §7.2 step 4 ("Registers the image's trap-site table and unwind
+    tables with the process"): both installers return an
+    `ImageLoadRegistration` (`ImageLoadRegistration.swift:10`: exception
+    tables, initializer plan, system-call range, GPU entry count) for
+    "the process owner". **Gap:** no source outside the loader reads
+    one; `loadProcess` takes a closure that returns `Bool`, so the
+    registration its writes produce has nowhere to go, and no process
+    object holds trap-site or unwind tables. The hosted loader keeps
+    trap addresses for its own rewriting
+    (`TarwinLoaderHosted/TrapSites.swift`).
+  - §7.2 step 5 ("Runs initializers in priority order on the process's
+    main thread ... or on the loading thread"): `inspectImageInitializers`
+    (`ImageInitializers.swift:102`) and `ImageInitializerPlan` (`:40`).
+    **Gap:** called by the two installers only; nothing takes a record
+    from a plan and runs it, in any kernel. §7.3 lists no table for
+    initializers; the loader reads them from `.tirinit` (open question
+    35).
+  - §7.2, last paragraph ("the kernel caches verified,
+    relocated-read-only-ready images per train"): two things exist and
+    are not joined. `ImageSharingCache` (`ImageSharingCache.swift:50`)
+    is keyed by the running train and the build identifier
+    (`ImageSharingKey`, `ImageSharing.swift:9`) and holds an opaque
+    token and a count; `acquireVerifiedReady` (`:236`) has no caller.
+    `ImageInstanceStorage` (`ImageInstanceLoad.swift`, "what the image
+    cache keeps") is the state `loadProcess` shares between processes,
+    and it is handed in by the caller. **Gap:** nothing looks an
+    instance up by train and identifier and passes its storage to
+    `loadProcess`, so the per-train cache has a key with no instances
+    and the instances have no key.
+  - §7.3: stands as cited. The system-call range cited there
+    (`SystemCallRange.swift`) is §10.1's, not a table of §7.3; it is
+    computed inside the installers and returned in the registration of
+    step 4, so it has no reader either.
+  - §7.4 ("Only the loader, the hypervisor ... and memory objects
+    sealed by the compile service ... produce executable mappings"): the
+    rule a mapping is checked by is `permitsMapping`
+    (`tarwin-mm/Sources/TarwinMM/Mapping.swift:40`): execute only with
+    read, only on a sealed code object, never with write. The gap
+    stands: `CompileServiceRole`, `SealedCodeObject` and
+    `sealedCodePageIn` are named by no source outside
+    `tarwin-security/Sources/TarwinSecurity/CompileService.swift` and
+    `SealedCodePaging.swift`.
+  - §7.5 ("with no relocations other than relative relocations applied
+    by `tarboot`"): `tarboot` refuses a kernel image whose loader
+    records hold anything but the relative table
+    (`tarboot/Sources/Tarboot/BootLoader/TargetValidation.swift:99`,
+    called at `KernelImageInstallation.swift:53`), and the image linker
+    produces none (IM-001). Present, and run at every boot of the
+    composed kernel.
+  - §7.5 and §7.6, `tarboot`'s own copy. `tarboot` does not link
+    `TarwinLoader`: it carries a copy of eighteen of its files in
+    `tarboot/Sources/Tarboot/BootLoader/` (BO-025). Compared by script
+    at 5653, eight are byte for byte the loader's, seven differ and three
+    exist only there.
+    Three differences are checks the loader has gained and the copy has
+    not: a `PT_NOTE` header must carry virtual address 0
+    (`tarwin-loader/Sources/TarwinLoader/ELF64.swift:153`; the copy's
+    `ELF64.swift:147` does not ask); every dispatch set must have a
+    member without features (`LoaderRecords.swift:170` to `:180`; absent
+    from the copy); and `.tirinit` is a known section
+    (`ELFSections.swift:45`; absent from the copy's list). The first
+    two make `tarboot` accept what the kernel's loader would refuse;
+    the third makes `tarboot` refuse a boot-set image that has
+    initializers (`BootSetNativeImages.swift:22` inspects every native
+    member with the copy). None touches a kernel image, which has no
+    dispatch set and no initializer section. Recorded as drift between
+    two implementations of §7.1 that no test compares.
+  - §7.6: stands as cited (`KernelPositions`,
+    `tarboot/Sources/Tarboot/Placement.swift:58`; the physical draw is
+    `physicalBase`, `:100`, uniform over every aligned start of
+    ordinary RAM).
+  - Status stays Mechanism: every rule has code and host tests, and the
+    rules of §7.5 and §7.6 run on the three targets at each boot; the
+    five steps of §7.2 run in a kernel only in the hosted one, with its
+    own admission and its own loader.
 
 ### §8 The Swift kernel profile — Partial
 
@@ -3601,6 +3775,24 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   Gap: no trap handler calls any of the three, and then
   `handlePageFault` or the stack diagnosis in a running kernel: the linked
   kernel has no user address space and its exception dispatch halts.
+- The step after the fault entry exists since this request (MM-208 to
+  MM-211): `UserTranslations`
+  (`tarwin-mm/Sources/TarwinMM/UserTranslations.swift`) owns an address
+  space's `UserPageTable` and its record of large translations. `settle`
+  takes a `PageFaultOutcome`, publishes the resolved page with the frame
+  `MemoryObjectSpace.translationFrame` names, merges the extent a proof
+  covers, and answers what the trap does next; `remove`, `revokeWrite` and
+  `revoke(_:of:pageRange:…)` take translations away by address range or by
+  object pages, the last through every mapping and every shared slice of
+  the frames (`forEachFrameSharer`, `UserAddressSpace.forEachMapping(of:…)`).
+  `reclaimStep` asks a `PageTranslationRevoke` before it compresses a page
+  or discards a volatile object, and passes over what is refused. Hosted
+  tests `tests/TarwinMMTests/UserTranslationsTests.swift`, over a plain
+  format and dictionary-backed tables. Gap: no composition constructs a
+  `UserTranslations` over an architecture's format and table memory, so
+  the system calls' `revokeCallerTranslations` and
+  `revokeWritableTranslations` and the pressure thread's reclaim step still
+  reach no table, and nothing has run on a machine with translation on.
 - Re-read at 2443, clause by clause. Present in `tarwin-mm/Sources/TarwinMM`:
   §13.1 widths including LPA2, LA57 and Sv57 `AddressSpace.swift:16`, `:37`;
   §13.2 every size in the table as `LargePageKind` `AddressSpace.swift:1518`,
@@ -7462,12 +7654,15 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     that stand:** the source is the hosting kernel's, not Tarwin's
     `Entropy` path; the Tessera guest has no driver for it.
   - **Gap, §24.3 virtio-blk** ("Multi-queue, discard, write-zeroes;
-    images on TRFS with copy-on-write snapshots"): the one composed disk
-    has one queue (`HostMachine.swift:175`, `queues: 1`), offers neither
-    discard nor write-zeroes (`Hosts.swift:307`, `:355`: "neither discard
-    nor write-zeroes is offered") and is a host file opened by path
-    (`DiskImage`), not an image on TRFS. The model itself has the
-    features (`Block.swift`, `BlockPCI.swift`).
+    images on TRFS with copy-on-write snapshots"): a composed disk has a
+    request queue for each guest processor and, when its image is a
+    writable regular file, discard and write-zeroes (VM-051;
+    `HostMachine.swift` disk composition, `DiskImage.applyBlockRanges` in
+    `Hosts.swift`; a Linux guest uses all three in
+    `tests/TVMMTests/LinuxBlock.swift`). Standing: the image is a host
+    file opened by path (`DiskImage`), not an image on TRFS, and its
+    snapshots are tvmm's own (VM-047), not TRFS copy-on-write; requests
+    of every queue complete on the machine's one device lane.
   - **Gap, §24.2 CPUs** ("Up to the host's count; topology and features
     the configuration selects from the host's"): `HostMachine.run`
     accepts 1 to 254 vCPUs whatever the host has and describes the host
@@ -10735,6 +10930,7 @@ is the later reading.
 | 5363 | §5.1 | The exception to "features count as present only if every core has them" is section 12.6 (rule 3, cores that differ in optional features), not 12.8 (load balancing) |
 | 5516 | §6.2 rule 2, §6.5 rule 1, Appendix B | What the protected firmware variable holds is "the slot state"; "boot configuration" names only the signed member of a boot set, which PCR 9 measures (TW-046). §6.5 rule 1 called the variable "the boot configuration" too and §6.2 rule 2 had `tarboot` read "the boot configuration" before selecting the slot whose boot set holds one; read as one object, PCR 9 would measure a tries counter |
 | 5516 | §6.6 | The paragraph on the boot information block agrees with Appendix A.1: "the UEFI system table (through which the kernel reaches the runtime services)" for "the UEFI runtime services table" (offset 48 is the system table's address), all five security bits of offset 176 where it listed three, and the physical base, the command options and the panic record address of offsets 192, 200 and 208, which it did not name |
+| 5653 | §7.1 rule 4, Appendix B | The rule names `.tirload` with the sections of TVISA.md §18.2 (TW-047). §18.2 does not list it and §7.3 puts the loader records in it, so an image could follow one or the other; `tarwin-loader` and `tarboot` accept it by name (LD-046) |
 
 ## Open questions about the specification
 
@@ -11216,5 +11412,23 @@ is the later reading.
    write and nothing else can, and who besides `tarboot`, the kernel
    and `tessera.init` must be unable to write it, is a choice of
    threat model, not a correction.
+
+35. Which sections an image may have beyond those of TVISA.md §18.2
+   and `.tirload`. §7.1 rule 4 is a closed list. `tarwin-loader`
+   accepts four more names (LD-046, LD-060, LD-098): `.note.tessera`,
+   the section form of the `PT_NOTE` notes; `.dynsym` and `.dynstr`,
+   a table of exported functions, in an image that rule 3 forbids
+   `PT_DYNAMIC`; and `.tirinit`, which carries the
+   initializers §7.2 step 5 runs. The last is the substantive one:
+   step 5 needs each initializer's entry, type tag and priority, the
+   eight tables of §7.3 hold none of them, and TVISA.md gives
+   initializers as function indexes of the module, not a native
+   encoding. Either §7.3 gains a ninth table or rule 4 gains a
+   section; the loader chose the section and `tarboot`'s copy of the
+   check does not know it. Not corrected here: which of the two is the
+   format is a choice for the owners of TVISA.md and of the image
+   linker, and the dispatch-field table of version 2 of `.tirload`
+   (recorded in this section's entry at 2765) is a second table §7.3
+   does not list.
 
 End of the audit.

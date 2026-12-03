@@ -216,6 +216,64 @@ private func writeBytes(_ host: BlockPort, _ at: Int, _ bytes: [UInt8]) {
   #expect(host.bytes[2048] == 0)
 }
 
+/// The request shape the device tells its driver (`size_max`, `seg_max`)
+/// is the shape it serves: a read of as many data segments as it allows,
+/// each as long as it allows, beside the header and the status byte, is
+/// answered whole; one more data segment, or a segment one byte longer, is
+/// a request the driver was told not to make.
+@Test func virtioBlockServesTheLargestRequestItsConfigurationAllows() throws {
+  let host = BlockPort()
+  host.bytes = Array(repeating: 0, count: 1 << 17)
+  let sectors: UInt64 = 1 << 16
+  let device = try #require(
+    VirtioBlock(
+      queueSize: 8, queues: 1, vectors: 2, backing: blockBacking(capacity: sectors), host: host))
+  let segmentBytes = try #require(device.function.read(256 + 8, 4))
+  let segmentCount = Int(try #require(device.function.read(256 + 12, 4)))
+  try #require(segmentBytes % 512 == 0 && UInt64(segmentCount) * segmentBytes <= sectors * 512)
+  try #require(4096 + Int(segmentBytes) + 1 < host.bytes.count)
+
+  writeBytes(host, 1024, requestHeader(0, 0))
+  let header = Segment(address: 1024, length: 16, writable: false)
+  // The data segments share guest memory: only their number and length
+  // matter here.
+  let data = Segment(address: 4096, length: segmentBytes, writable: true)
+  let status = Segment(address: 2048, length: 1, writable: true)
+  func read(_ segments: [Segment]) -> QueueTransfer {
+    var total: UInt64 = 0
+    for segment in segments where segment.writable { total += segment.length }
+    host.readAnswer = .data(Array(repeating: 0x6b, count: Int(total - 1)))
+    host.bytes[2048] = 0xff
+    return VirtioBlock.transfer(
+      segments: segments, host: host, backing: blockBacking(capacity: sectors),
+      acceptedFeatures: 0)
+  }
+  let largest = [header] + Array(repeating: data, count: segmentCount) + [status]
+  #expect(read(largest) == .complete(UInt64(segmentCount) * segmentBytes + 1))
+  #expect(host.bytes[2048] == 0 && host.bytes[4096] == 0x6b)
+  #expect(host.reads.last?.1 == UInt64(segmentCount) * segmentBytes)
+
+  let reads = host.reads.count
+  #expect(read([header] + Array(repeating: data, count: segmentCount + 1) + [status]) == .invalid)
+  let long = Segment(address: 4096, length: segmentBytes + 512, writable: true)
+  #expect(read([header, long, status]) == .invalid)
+  #expect(host.reads.count == reads)
+
+  // A write of the same shape is taken whole.
+  writeBytes(host, 1024, requestHeader(1, 0))
+  host.writeAnswer = .completed
+  host.bytes[2048] = 0xff
+  // The port copies what was written into its memory.
+  host.bytes += Array(repeating: 0, count: segmentCount * Int(segmentBytes))
+  let source = Segment(address: 4096, length: segmentBytes, writable: false)
+  let writes = host.writeCount
+  #expect(
+    VirtioBlock.transfer(
+      segments: [header] + Array(repeating: source, count: segmentCount) + [status], host: host,
+      backing: blockBacking(capacity: sectors), acceptedFeatures: 0) == .complete(1))
+  #expect(host.bytes[2048] == 0 && host.writeCount == writes + 1)
+}
+
 @Test func virtioBlockPublishesCapacityMultiqueueAndWriteZeroesConfiguration() throws {
   let host = BlockPort()
   let backing = blockBacking(capacity: 1234)
@@ -223,7 +281,7 @@ private func writeBytes(_ host: BlockPort, _ at: Int, _ bytes: [UInt8]) {
     VirtioBlock(queueSize: 8, queues: 3, vectors: 8, backing: backing, host: host))
   #expect(device.queueCount == 3)
   #expect(device.function.read(256, 8) == 1234)
-  #expect(device.function.read(256 + 8, 4) == DeviceIoLimit.bytes)
+  #expect(device.function.read(256 + 8, 4) == VirtioBlock.segmentBytes)
   #expect(device.function.read(256 + 12, 4) == UInt64(VirtioBlock.segmentLimit))
   #expect(device.function.read(256 + 20, 4) == 4096)
   #expect(device.function.read(256 + 34, 2) == 3)

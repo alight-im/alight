@@ -1417,6 +1417,32 @@ public struct UserAddressSpace: ~Copyable {
     return false
   }
 
+  /// Visit the virtual extent of every mapping that covers part of the
+  /// object byte range [offset, offset+length): the addresses at which the
+  /// frames of that range may be published in this address space. Work is
+  /// the object's chain of the reverse index, as for `objectRangeIsMapped`.
+  public borrowing func forEachMapping(
+    of object: MemoryObjectHandle, offset: UInt64, length: UInt64,
+    _ visit: (_ base: UInt64, _ size: UInt64) -> Void
+  ) {
+    guard length != 0, offset <= UInt64.max - length else { return }
+    let end = offset + length
+    var slot = mappings[objectBucket(object)].objectBucketHead
+    while slot >= 0 {
+      let next = mappings[slot].objectNext
+      if mappings[slot].object == object {
+        let mappedStart = mappings[slot].objectOffset
+        let mappedEnd = mappedStart + mappings[slot].size
+        if offset < mappedEnd && end > mappedStart {
+          let lower = max(offset, mappedStart)
+          let upper = min(end, mappedEnd)
+          visit(mappings[slot].base + (lower - mappedStart), upper - lower)
+        }
+      }
+      slot = next
+    }
+  }
+
   /// Diagnostic reverse-index chain length evidence for conformance. The scan
   /// is exact-object lookup work plus hash collisions, never the fixed mapping
   /// table or unrelated active mappings outside the object's bucket.
