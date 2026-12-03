@@ -1,0 +1,159 @@
+import Synchronization
+
+/// The class of a lock for lock-order validation (Tarwin §15.1): every lock
+/// that plays the same part in the kernel has the same class, and the order
+/// in which classes nest must never form a cycle. Class 0 is unclassified
+/// and is not validated.
+///
+/// Class numbers are one space shared by the kernel image. `TarwinSync` owns
+/// 1 to 15; each other package takes a range of its own and says so in
+/// `TARWIN-CHANGES.md`.
+public struct LockClass: Equatable, Sendable {
+  public let raw: UInt16
+  @_semantics("tarwin.context.any")
+  public init(_ raw: UInt16) { self.raw = raw }
+
+  public static var none: LockClass {
+    @_semantics("tarwin.context.any") get { LockClass(0) }
+  }
+  /// A bucket of an `AddressQueue`.
+  public static var waitBucket: LockClass {
+    @_semantics("tarwin.context.any") get { LockClass(1) }
+  }
+  /// The pending list of an `EpochReclaimer`.
+  public static var epochReclaim: LockClass {
+    @_semantics("tarwin.context.any") get { LockClass(2) }
+  }
+  /// The queue state of a `KernelMutex`, `KernelRwLock` or wait queue, and
+  /// the writer side of a `KernelSeqLock`: leaves, held for list surgery.
+  public static var mutexState: LockClass {
+    @_semantics("tarwin.context.any") get { LockClass(3) }
+  }
+  public static var rwLockState: LockClass {
+    @_semantics("tarwin.context.any") get { LockClass(4) }
+  }
+  public static var waitQueueState: LockClass {
+    @_semantics("tarwin.context.any") get { LockClass(5) }
+  }
+  public static var seqLockWriter: LockClass {
+    @_semantics("tarwin.context.any") get { LockClass(6) }
+  }
+}
+
+/// The debug image's lock-order validation (Tarwin §15.1). An image compiled
+/// with `TARWIN_LOCK_ORDER` (SwiftPM's debug configuration sets it) has every
+/// classed lock of this module report its acquisition and release here; the
+/// kernel installs one `LockOrderValidator`, the function that names the
+/// calling context (a thread's slot, or a CPU's interrupt level; negative
+/// while there is none yet) and the function that writes the
+/// `TARWIN-P0004` panic record. A class taken in an order that closes a
+/// cycle stops the kernel before the lock is entered. Without the flag the
+/// locks carry no class and none of this is compiled into them.
+public enum LockOrderDebug {
+  #if TARWIN_LOCK_ORDER
+    private static let validator = Atomic<UInt>(0)
+    private static let context = Atomic<UInt>(0)
+    private static let report = Atomic<UInt>(0)
+  #endif
+
+  /// Whether this image's locks validate their order.
+  public static var compiled: Bool {
+    @_semantics("tarwin.context.any") get {
+      #if TARWIN_LOCK_ORDER
+        return true
+      #else
+        return false
+      #endif
+    }
+  }
+
+  /// Start validating. `validator` is pinned and outlives the image's use
+  /// of its locks; its context count bounds what `context` may answer.
+  /// Locks held at this moment are unknown to the validator, so the kernel
+  /// installs before it takes its first classed lock (or, in a test, while
+  /// none is held). Does nothing in an image compiled without validation.
+  // Invariant: The addresses are stored as numbers and turned back into the
+  // same pointer types in `current`; nothing is read here.
+  @_semantics("tarwin.context.any")
+  public static func install(
+    _ validator: UnsafePointer<LockOrderValidator>,
+    context: @convention(c) () -> Int,
+    report: @convention(c) (_ held: Int, _ acquiring: Int) -> Void
+  ) {
+    #if TARWIN_LOCK_ORDER
+      unsafe Self.context.store(unsafeBitCast(context, to: UInt.self), ordering: .releasing)
+      unsafe Self.report.store(unsafeBitCast(report, to: UInt.self), ordering: .releasing)
+      Self.validator.store(UInt(bitPattern: validator), ordering: .releasing)
+    #endif
+  }
+
+  /// Stop validating. No classed lock may be held or being taken.
+  @_semantics("tarwin.context.any")
+  public static func uninstall() {
+    #if TARWIN_LOCK_ORDER
+      validator.store(0, ordering: .releasing)
+    #endif
+  }
+
+  #if TARWIN_LOCK_ORDER
+    // Invariant: A nonzero validator word is the pinned validator `install`
+    // was promised outlives its use, and the context word was stored before
+    // it from a function of this type.
+    @_semantics("tarwin.context.any")
+    private static func current() -> (UnsafePointer<LockOrderValidator>, Int)? {
+      guard let validator = unsafe UnsafePointer<LockOrderValidator>(
+        bitPattern: validator.load(ordering: .acquiring))
+      else { return nil }
+      let context = unsafe unsafeBitCast(
+        context.load(ordering: .acquiring), to: (@convention(c) () -> Int).self)
+      let index = context()
+      guard index >= 0 else { return nil }
+      return unsafe (validator, index)
+    }
+
+    /// The validator's answer for the calling context taking `lockClass`;
+    /// `.entered` when nothing validates it.
+    // Invariant: `current` returned the installed, pinned validator.
+    @_semantics("tarwin.context.any")
+    static func enter(_ lockClass: UInt16) -> LockOrderEntry {
+      guard lockClass != 0, let (validator, context) = unsafe current() else { return .entered }
+      return unsafe validator.pointee.enter(context: context, class: Int(lockClass))
+    }
+
+    /// Before a classed lock is waited for. Does not return on a violation.
+    // Invariant: The report word was stored by `install` from a function of
+    // this type before the validator word that made `enter` validate.
+    @_semantics("tarwin.context.any")
+    static func acquire(_ lockClass: UInt16) {
+      switch enter(lockClass) {
+      case .entered: return
+      case .cycle(let held, let acquiring):
+        let report = unsafe unsafeBitCast(
+          report.load(ordering: .acquiring), to: (@convention(c) (Int, Int) -> Void).self)
+        report(held, acquiring)
+      case .depthExceeded, .invalid: break
+      }
+      // `TarwinSyncDiagnostic.lockOrderCycle`; see `enterOrPanic`.
+      preconditionFailure()
+    }
+
+    /// After a try-lock succeeded: the class is held, but a lock that is
+    /// never waited for cannot close a cycle, so no order is recorded.
+    // Invariant: `current` returned the installed, pinned validator.
+    @_semantics("tarwin.context.any")
+    static func hold(_ lockClass: UInt16) {
+      guard lockClass != 0, let (validator, context) = unsafe current() else { return }
+      guard unsafe validator.pointee.hold(context: context, class: Int(lockClass)) else {
+        preconditionFailure()
+      }
+    }
+
+    // Invariant: `current` returned the installed, pinned validator.
+    @_semantics("tarwin.context.any")
+    static func release(_ lockClass: UInt16) {
+      guard lockClass != 0, let (validator, context) = unsafe current() else { return }
+      // A lock taken before the validator was installed is not on the stack.
+      _ = unsafe validator.pointee.leave(context: context, class: Int(lockClass))
+    }
+  #endif
+}

@@ -16,7 +16,7 @@ import TarwinSyscall
 public struct ProcessCallState: ~Copyable {
   var execution: ProcessExecution
   let reader: HandleReadView
-  let lock = KernelSpinLock()
+  let lock = KernelSpinLock(class: .callProcess)
   let tasks: UnsafeMutablePointer<KernelTaskSpace>
   // The job-policy generation the table's limit was last narrowed under.
   var policySeen: UInt64 = 0

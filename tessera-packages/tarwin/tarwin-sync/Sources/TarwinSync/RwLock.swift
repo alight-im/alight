@@ -113,7 +113,7 @@ public struct RwOwnerState: Equatable, Sendable {
 /// reader-owner slots is made ready together. Waiter precedence is inherited
 /// by the owners that block it.
 public struct KernelRwLock: ~Copyable {
-  private let gate = KernelSpinLock()
+  private let gate = KernelSpinLock(class: .rwLockState)
   private let state: PinnedCell<RwLockState>
   private let readers: PinnedSlab<RwReader>
   private let waiters: PinnedSlab<RwWaiter>

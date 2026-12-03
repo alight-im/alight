@@ -1453,7 +1453,8 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   row (24 bits) is drawn by `GpuAddressReservations.reserve`
   (`tarwin-gpu/Sources/TarwinGPU/AddressReservation.swift`, GP-048) inside
   the Appendix A.2 reservation; tests
-  `tarwin-gpu/tests/TarwinGPUTests/AddressReservation.swift`. **Gap:** no
+  `tarwin-gpu/tests/TarwinGPUTests/AddressReservation.swift`, and on the
+  three QEMU machines in the guest case `gpu.address-spaces`. **Gap:** no
   kernel composition or driver route calls it yet, so no address space on a
   target sits at a drawn position.
 - §13.2 ("the direct map uses 32 MiB blocks, and 64 GiB blocks where
@@ -1972,6 +1973,22 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   `RiscvIommuRegisters`, `RiscvIommuMemory`): §19.4 rule 1 has not run
   against an IOMMU, emulated or real, outside the cold-machine SMMUv3
   fence of the W1 bootstrap (`VirtBootFence.swift`).
+  Narrowed by DV-096: `tarwin-device/kernel` (`TarwinDeviceKernel`) holds
+  the native kernel's `DeviceSlot` objects
+  (`Sources/TarwinDeviceKernel/KernelDeviceSpace.swift`) and
+  `KernelDeviceContext` (`KernelDeviceContext.swift`) conforms to
+  `SlotConfigContext`, `SlotPowerContext` and `SlotResetContext` over the
+  real `KernelCallContext`, so `configRead`, `configWrite`, `setPowerState`
+  and `reset` run from a handle name to the composition's hardware, and
+  closing the handle or the driver's death revokes the group in the
+  mandatory order (`kernel/Tests/TarwinDeviceKernelTests/DeviceSpaceTests.swift`).
+  Still open: `MmioCallContext`, `InterruptsCallContext`,
+  `SlotDomainCallContext`, `FirmwareCallContext`, `DmaCreateContext` and
+  `DoorbellCallContext` have no kernel conformer; the hardware behind
+  `DeviceCallMachine` (`configSpace`, `controlHardware`, `teardown`,
+  `isolate`) is supplied only by the package's tests; no linked kernel
+  constructs the space; and no system call creates a slot (open
+  question 14).
 - §19.3: cache policies `kcore/Sources/KCore/CachePolicy.swift:7`.
 - §19.4: random IOVA and invalidation before reuse
   `tarwin-device/Sources/TarwinDevice/Dma.swift:9`; peer DMA `PeerDma.swift:15`;
@@ -2307,7 +2324,8 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   draws where a process GPU address space sits, one of 2^24 positions in
   `2^46` to `2^47 − 2^36`, and keeps one process's reservations apart;
   `AddressReservationScaleBenchmark.swift` holds reserve and release flat
-  beside 16,384 reservations. Host tests only.
+  beside 16,384 reservations. Host tests, and `gpu.address-spaces` on the
+  three QEMU machines with fixed words in place of a generator.
 - §22.2 system calls: `tarwin-gpu/Sources/TarwinGPU/FenceCalls.swift`
   (GP-047). `FenceCalls` decodes `Fence.wait` and `Fence.signal` in register
   form; `KernelFences` holds the fences in pinned storage and
@@ -2903,10 +2921,10 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   panic log tail; OB-044, OB-045).
 - §28.4 rule 2 tails: `tarwin-trace/Sources/TarwinTrace/PanicTails.swift`
   (`KernelTraceRings.tail`, `KernelLog.tailBytes`, and the readers
-  `panicTraceTailItem` and `panicLogTailEntry`; OB-047). The panic side
-  reads them through `tarwin-panic/record` (`StoppedMachineSnapshots`,
-  `writePanicRecord`; PN-038, PN-039), on real rings in the live probe and
-  the hosted kernel. **Gap:** the linked kernel does not call it yet.
+  `panicTraceTailItem` and `panicLogTailEntry`; OB-047). **Gap:** the panic
+  entry's snapshot conformer
+  (`tarwin-panic/tests/LivePanicProbe/Probe.swift`, `Snapshots`) supplies its
+  own log bytes and no trace bytes; it does not read these yet.
 - **Gap:** no booted kernel image constructs the observer and maps the ring
   regions into a trace service; the interrupt, page-fault,
   network and fence paths do not call their emit functions yet.
@@ -3223,18 +3241,6 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   that there is no trace tail; that paragraph is out of date with the
   steps above it. The probe remains an aarch64 test composition; the
   gaps of the 2604 re-read stand.
-
-- After 2607 (decision PN-039): what a composition's `publish` and
-  `writeRecord` do with the capture area, the kernel log and the trace
-  rings is one module, `tarwin-panic/record` (`TarwinPanicRecord`:
-  `reportPanicCause`, `writePanicRecord`), instead of code inside each
-  composition. The live probe and the hosted test kernel call it; its own
-  tests (`record/Tests/TarwinPanicRecordTests`) cover the record's
-  contents, full rings and small regions, and `record/check-embedded.sh`
-  compiles it in no-allocation Embedded Swift for the three targets.
-  **Gap:** it is not run through `tarwin-kernel-check` (the `tarwin-trace`
-  functions it calls declare no context), and the linked kernel still
-  defines no `tarwin_panic_platform_*`.
 
 ### §31 LibTessera on Tarwin — Partial
 
@@ -3802,5 +3808,19 @@ conformance guest only; `SchedulerCPUAccountingBinding` and
    `tarwin-arch-*` packages. Not changed in the specification: the rule
    as written is the stricter one, and widening it is a choice about the
    kernel's audit surface.
+
+14. Calls for the `DeviceRoot` resource. §9.4 says the resource lets the
+   DeviceKit manager "enumerate hardware, create `DeviceSlot`s and grant
+   them to drivers", and §19.1 has the manager read the registry and its
+   changes, but the system call table of §10 has no call that takes a
+   `DeviceRoot` handle: the extensions bank holds only `DeviceSlot.*`,
+   `MmioRange.*`, `DmaBuffer.create`, `Interrupt.complete` and
+   `Fence.*`. The kernel side exists as context operations
+   (`KernelDeviceContext.createSlot`, DV-096;
+   `HardwareRegistry.change(deviceRoot:after:)`), with no number to
+   dispatch them from. Open: the calls' names, bank and register shapes.
+   Not changed in the specification here: call numbers are generated
+   from the table and shared with LibTessera and the conformance
+   definitions, so adding them is one change across those packages.
 
 End of the audit.
