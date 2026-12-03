@@ -17,6 +17,7 @@ public enum ArmScalableVectorLength {
   /// 2,048 bits, and composition must constrain or reject the requested value
   /// before publishing this encoding. Returning nil for a non-multiple avoids
   /// relying on implementation-defined effective-length reduction.
+  @_semantics("tarwin.context.any")
   public static func encoding(forBits bits: UInt16) -> UInt64? {
     guard bits >= minimumBits, bits <= architecturalMaximumBits,
       bits % granularityBits == 0
@@ -26,6 +27,7 @@ public enum ArmScalableVectorLength {
 
   /// Decode exactly the architectural field value. Reserved upper bits are
   /// not part of the length and must be supplied separately by the caller.
+  @_semantics("tarwin.context.any")
   public static func bits(forEncoding encoding: UInt64) -> UInt16? {
     guard encoding <= fieldMask else { return nil }
     return (UInt16(encoding) + 1) * granularityBits
@@ -38,6 +40,7 @@ public enum ArmScalableVectorLength {
 /// inventing a reset value. `maximumImplementedBits` is machine-wide evidence
 /// intersected across CPUs. The result is nil when either bound is not an
 /// exact architectural length or the request exceeds the implementation.
+@_semantics("tarwin.context.any")
 public func armZCREL2Value(
   current: UInt64, vectorLengthBits bits: UInt16, maximumImplementedBits: UInt16
 ) -> UInt64? {
@@ -51,6 +54,7 @@ public func armZCREL2Value(
 /// Replace only SMCR_EL2.LEN. FA64, EZT0 and implementation-defined upper
 /// state are preserved exactly; enabling those capabilities is a separate
 /// feature decision and must never be hidden inside vector-length selection.
+@_semantics("tarwin.context.any")
 public func armSMCREL2Value(
   current: UInt64, vectorLengthBits bits: UInt16, maximumImplementedBits: UInt16
 ) -> UInt64? {
@@ -65,6 +69,7 @@ public func armSMCREL2Value(
 /// architectural length. Hardware can report an effective length smaller
 /// than an unsupported written value, so this helper is evidence only when
 /// paired with the write/read witness used by composition.
+@_semantics("tarwin.context.any")
 public func armScalableVectorLengthBits(controlValue: UInt64) -> UInt16 {
   UInt16((controlValue & ArmScalableVectorLength.fieldMask) + 1)
     * ArmScalableVectorLength.granularityBits

@@ -14,6 +14,7 @@ public enum ArmStage2TlbiOp: UInt8, Equatable, Sendable {
 /// operation selector, not the operand value, distinguishes it from
 /// vmalls12e1is. (ArmStageTwo.ipaLimit), so the operand is exact with
 /// the upper bits zero. vmalls12e1is carries no operand.
+@_semantics("tarwin.context.any")
 public func armStage2TlbiOperand(_ op: ArmStage2TlbiOp, ipa: UInt64) -> UInt64? {
   switch op {
   case .vmalls12e1is:
@@ -26,12 +27,14 @@ public func armStage2TlbiOperand(_ op: ArmStage2TlbiOp, ipa: UInt64) -> UInt64? 
 
 #if arch(arm64) && os(none) && hasFeature(Embedded) && hasFeature(Extern)
   @_extern(c, "tarwin_aarch64_tlbi_stage2")
+  @_semantics("tarwin.context.any")
   private func tlbiStage2(_ operation: UInt64, _ operand: UInt64) -> UInt64
 
   /// Execute one validated broadcast invalidation against the stage-two VM
   /// context currently installed in VTTBR_EL2. The caller owns VMID selection
   /// and every cross-core shootdown decision; this primitive supplies only the
   /// architected instruction and completion barriers on the executing CPU.
+  @_semantics("tarwin.context.any")
   public func armInvalidateStage2(_ operation: ArmStage2TlbiOp, ipa: UInt64) -> Bool {
     guard let operand = armStage2TlbiOperand(operation, ipa: ipa) else { return false }
     return tlbiStage2(UInt64(operation.rawValue), operand) == 1

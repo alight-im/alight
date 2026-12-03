@@ -4,6 +4,7 @@
 // GIC topology or applied security controls.
 public struct ArmOptionalProcessorFeatures: OptionSet, Sendable {
   public let rawValue: UInt16
+  @_semantics("tarwin.context.any")
   public init(rawValue: UInt16) { self.rawValue = rawValue }
 
   public static let mte2 = Self(rawValue: 1 << 0)
@@ -24,6 +25,7 @@ public struct ArmOptionalProcessorFeatures: OptionSet, Sendable {
 
   /// FEAT_LPA2 usable by both Tarwin's stage-one tables and the hypervisor's
   /// stage-two tables. Section 5.1 makes the feature useful only as a pair.
+  @_semantics("tarwin.context.any")
   public var lpa2: Bool { contains(.lpa2Stage1) && contains(.lpa2Stage2) }
 }
 
@@ -55,9 +57,15 @@ public struct ArmProcessorFeatures {
   public let asidBits: UInt8
   public let physicalAddressBits: UInt8
 
+  // Invariant: `raw.count >= 12` is checked first; `field` is called with
+  // indices below 12, and `optionalField` checks its index against `raw.count`
+  // before calling `field`.
+  @_semantics("tarwin.context.any")
   public init?(_ raw: UnsafeBufferPointer<UInt64>) {
     guard raw.count >= 12 else { return nil }
-    func field(_ index: Int, _ shift: Int) -> UInt64 { raw[index] >> shift & 15 }
+    @_semantics("tarwin.context.any")
+    func field(_ index: Int, _ shift: Int) -> UInt64 { unsafe raw[index] >> shift & 15 }
+    @_semantics("tarwin.context.any")
     func optionalField(_ index: Int, _ shift: Int) -> UInt64 {
       raw.count > index ? field(index, shift) : 0
     }
@@ -69,14 +77,14 @@ public struct ArmProcessorFeatures {
       (1...6).contains(field(4, 4)) || (1...6).contains(field(4, 8))
       || (1...6).contains(field(5, 12))
 
-    el2 = raw[0] == 8
+    el2 = unsafe raw[0] == 8
     el2Implemented = (1...2).contains(field(1, 8))
     vhe = field(7, 8) == 1
     pan = (1...3).contains(panField)
     pan2 = (2...3).contains(panField)
     translationGranule16 = (1...2).contains(granule16Field)
     gicv3 = field(1, 24) == 1 || field(1, 24) == 3
-    genericTimer = raw[9] > 0 && raw[9] <= UInt32.max
+    genericTimer = unsafe raw[9] > 0 && raw[9] <= UInt32.max
 
     baseline =
       field(1, 16) == 1 && field(1, 20) == 1  // FP16 scalar and vector
@@ -98,6 +106,7 @@ public struct ArmProcessorFeatures {
     // FPAC is encoded independently in each pointer-authentication field.
     // FPACCOMBINE includes the architected fault-on-corruption behavior;
     // PAuth_LR is a separate later feature and is not treated as evidence.
+    @_semantics("tarwin.context.any")
     func fpacFieldHasFaulting(_ index: Int, _ shift: Int) -> Bool {
       let value = field(index, shift)
       return value == 4 || value == 5
@@ -182,11 +191,13 @@ public struct ArmProcessorSetFeatures: Sendable {
   public private(set) var minimumPhysicalAddressBits: UInt8 = 0
   public private(set) var uniformRASVersion: UInt8? = nil
 
+  @_semantics("tarwin.context.any")
   public init() {}
 
   /// Fold one online CPU into the machine-wide evidence. Re-adding the same
   /// CPU is harmless to correctness but remains a composition error; CPU
   /// identity membership is owned by the enumerator, not this value.
+  @_semantics("tarwin.context.any")
   public mutating func insert(_ cpu: ArmProcessorFeatures) {
     if cpuCount == UInt32.max {
       mandatoryOnEveryCPU = false
@@ -212,6 +223,7 @@ public struct ArmProcessorSetFeatures: Sendable {
 
   /// No empty set is a supported machine. An invalid intermediate state can
   /// arise only after CPU-count overflow, which is also fail-closed.
+  @_semantics("tarwin.context.any")
   public var supportsTarwin: Bool {
     cpuCount != 0 && mandatoryOnEveryCPU && armASIDWidthValid(minimumASIDBits)
       && minimumPhysicalAddressBits != 0
@@ -219,6 +231,7 @@ public struct ArmProcessorSetFeatures: Sendable {
 
   /// Machine-wide optional-feature evidence. Feature use additionally needs
   /// the controlling composition to enable and validate that feature.
+  @_semantics("tarwin.context.any")
   public func featureIsMachineWide(_ feature: ArmOptionalProcessorFeatures) -> Bool {
     supportsTarwin && !feature.isEmpty && commonOptionalFeatures.isSuperset(of: feature)
   }

@@ -12,6 +12,7 @@ public let armEL2VHEHypervisorControl: UInt64 =
 /// not carry an ASID in the EL2&0 host regime; process identity belongs only
 /// to TTBR0. CnP remains zero for the same machine-wide-evidence reason as
 /// user roots.
+@_semantics("tarwin.context.any")
 public func armKernelRootTTBR1Value(physicalRoot: UInt64) -> UInt64? {
   guard physicalRoot != 0, physicalRoot & 16383 == 0,
     physicalRoot < UInt64(1) << 48
@@ -39,6 +40,7 @@ public struct ArmEL2TranslationConfiguration: Equatable, Sendable {
   public let userPermissionIndirection: UInt64?
   public let physicalOutputBits: UInt8
 
+  @_semantics("tarwin.context.any")
   public init?(
     physicalAddressBits: UInt8,
     asidBits: UInt8,
@@ -104,5 +106,6 @@ public struct ArmEL2TranslationConfiguration: Equatable, Sendable {
   /// The exact field values that a bootstrap composition may verify after
   /// programming. Reads must compare complete values because reserved or
   /// unknown firmware bits are not ownership state Tarwin can inherit.
+  @_semantics("tarwin.context.any")
   public var expectedTCR2WhenImplemented: UInt64? { translationControl2 }
 }

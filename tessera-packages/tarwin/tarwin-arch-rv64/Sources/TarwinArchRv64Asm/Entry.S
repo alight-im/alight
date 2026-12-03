@@ -101,6 +101,10 @@ tarwin_rv64_kernel_entry:
        machine state. */
     li t0, 0x6600
     csrs sstatus, t0
+    /* Section 6.7: supervisor access to user memory is closed (SUM=0)
+       before any other kernel code; only the user-copy primitives open it. */
+    li t0, 0x40000
+    csrc sstatus, t0
     /* User-mode landing pads and shadow stacks are active for every user
        transition from this hart (senvcfg LPE|SSE; WARL, inert where firmware
        has not delegated the feature). */
@@ -152,6 +156,10 @@ tarwin_rv64_secondary_entry:
     csrw sip, zero
     li t0, 0x6600
     csrs sstatus, t0
+    /* Section 6.7: supervisor access to user memory is closed (SUM=0)
+       before any other kernel code; only the user-copy primitives open it. */
+    li t0, 0x40000
+    csrc sstatus, t0
     /* senvcfg LPE|SSE: user landing pads and shadow stacks are active for
        every future user transition from this hart.  xenvcfg fields are WARL,
        so the write is inert where firmware has not delegated the feature;

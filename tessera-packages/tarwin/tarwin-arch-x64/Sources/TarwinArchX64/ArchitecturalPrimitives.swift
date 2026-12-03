@@ -24,6 +24,8 @@
   @_extern(c, "tarwin_x64_setssbsy") private func setssbsy()
   @_extern(c, "tarwin_x64_clrssbsy") private func clrssbsy(_ address: UInt64)
   @_extern(c, "tarwin_x64_rstorssp") private func rstorssp(_ address: UInt64)
+  @_extern(c, "tarwin_x64_activate_shadow_stack")
+  private func activateShadowStack(_ token: UInt64, _ supervisorCET: UInt64)
   @_extern(c, "tarwin_x64_saveprevssp") private func saveprevssp()
   @_extern(c, "tarwin_x64_incssp") private func incssp(_ count: UInt64)
   @_extern(c, "tarwin_x64_iret_frame") private func iretFrame(
@@ -158,6 +160,18 @@
   public func x64RestoreShadowStack(token: UInt64) -> Bool {
     guard token & 7 == 0 else { return false }
     rstorssp(token)
+    return true
+  }
+  /// Activate the running CPU's supervisor shadow stack (section 6.7) and
+  /// return on it. `token` is the address of the top word of a mapped
+  /// supervisor shadow-stack page nothing else uses. The boot CPU calls this
+  /// once, on the kernel's own tables, with interrupts masked and CR4.CET set
+  /// by the kernel entry; frames above the caller are not on the new shadow
+  /// stack, so the caller must never return. Refuses a token that
+  /// `x64SupervisorShadowToken` would not form.
+  @unsafe public func x64ActivateSupervisorShadowStack(token: UInt64, la57: Bool) -> Bool {
+    guard x64SupervisorShadowToken(address: token, la57: la57) != nil else { return false }
+    activateShadowStack(token, X64SupervisorCET.tarwinKernel)
     return true
   }
   public func x64SavePreviousShadowStack() { saveprevssp() }

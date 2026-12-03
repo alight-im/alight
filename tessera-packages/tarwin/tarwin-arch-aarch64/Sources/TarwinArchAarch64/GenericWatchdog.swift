@@ -3,7 +3,9 @@ public enum ArmWatchdogFrame { case control, refresh }
 /// Exclusive kernel mappings from the board's verified watchdog description.
 /// Operations are ordered, aligned 32-bit device accesses.
 public protocol ArmWatchdogIO {
+  @_semantics("tarwin.context.any")
   mutating func read(_ frame: ArmWatchdogFrame, _ offset: UInt32) -> UInt32
+  @_semantics("tarwin.context.any")
   mutating func write(_ frame: ArmWatchdogFrame, _ offset: UInt32, _ value: UInt32)
 }
 
@@ -14,6 +16,7 @@ public struct ArmGenericWatchdog<Bus: ArmWatchdogIO>: ~Copyable {
   private var bus: Bus
   private var lastDispatch: UInt64
 
+  @_semantics("tarwin.context.any")
   public init?(bus: consuming Bus, offset: UInt64, dispatch: UInt64) {
     var io = consume bus
     guard offset > 0 else { return nil }
@@ -35,6 +38,7 @@ public struct ArmGenericWatchdog<Bus: ArmWatchdogIO>: ~Copyable {
   /// Single monitored scheduler, same non-wrapping counter epoch as at
   /// startup. Pass the sample from a completed scheduling decision, not
   /// the watchdog interrupt's time. Never refresh after a warning.
+  @_semantics("tarwin.context.any")
   public mutating func service(dispatch: UInt64) -> Bool {
     guard dispatch > lastDispatch, bus.read(.control, 0) == 1 else { return false }
     bus.write(.refresh, 0, 0)

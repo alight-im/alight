@@ -143,8 +143,10 @@ The goals are measured by section 34.2; see §34.
   statement or an enclosing block up to the function. kcore is compiled with
   strict memory safety, so every unsafe construct in it is written `unsafe`,
   and `kcore/tests/check-kernel-profile.sh` holds all of them to the rule.
-  To do: the other kernel packages are not yet compiled with strict memory
-  safety, so their unsafe constructs are not yet written `unsafe`.
+  `tarwin-arch-aarch64` is held to the same rule by its own
+  `tests/check-kernel-profile.sh`. To do: the other kernel packages are not
+  yet compiled with strict memory safety, so their unsafe constructs are not
+  yet written `unsafe`.
 - §8.1 rule 2: save and restore brackets exist per architecture
   (`tarwin-arch-{aarch64,x64,rv64}/Sources/*/KernelFloatingPoint.swift`);
   the stage-0 objects are built for general registers only
@@ -160,8 +162,12 @@ The goals are measured by section 34.2; see §34.
   values, C and assembly symbols, and construction of
   `KernelAllocationContext.sleepable` (decisions KC-021, KC-022). Every kcore
   function declares its context and `kcore/tests/check-kernel-profile.sh` proves
-  each refusal on a fixture and holds kcore to the rule. To do: the other
-  kernel packages declare no contexts yet and are not yet run through the check.
+  each refusal on a fixture and holds kcore to the rule;
+  `tarwin-arch-aarch64/tests/check-kernel-profile.sh` holds the aarch64
+  package, compiled for Embedded aarch64 together with kcore, to it (assembly
+  routines state their context on their Swift declaration, decision AR-044).
+  To do: the other kernel packages declare no contexts yet and are not yet
+  run through the check.
 - §8.1 rule 5 and §8.3 ("The build computes the maximum stack depth of every
   path from the call graph and fails if any exceeds 80% of its stack
   (`TARWIN-K0002`)"): the analysis is `kcore/Sources/KCore/StackAnalysis.swift:11`.
@@ -545,7 +551,8 @@ The goals are measured by section 34.2; see §34.
   kernel log ring, including `TARWIN-D0002`'s cause:
   `tarwin-trace/Sources/TarwinTrace/DiagnosticReport.swift`.
 - `TARWIN-K0001` and `TARWIN-K0003` are produced by `tarwin-kernel-check`
-  (`kcore/Sources/tarwin-kernel-check/main.swift`, see §8), so far run on kcore only.
+  (`kcore/Sources/tarwin-kernel-check/main.swift`, see §8), so far run on kcore and
+  `tarwin-arch-aarch64` only.
 - Gap: `TARWIN-D0001` to `-D0003` appear almost only in the catalogue: the device
   paths do not yet call the report.
 

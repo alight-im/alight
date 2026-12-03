@@ -11,9 +11,11 @@
  * Back in ring 3 every register must be intact. The measured entry, the
  * mitigation sequences and the return are the real Entry.S instructions.
  *
- * Harness liberties: the whole identity map is user-accessible so that the
- * ring-3 program can publish the next word without a kernel entry (an entry
- * would itself rewrite the register under test), and SMEP/SMAP are off.
+ * The kernel entry has SMEP and SMAP on, so ring 3 owns exactly two pages
+ * (its program and constants, and its stack). It asks the harness for the
+ * next word with INT 0x82; that entry runs under the previous word and
+ * returns under the new one, which the expected IA32_SPEC_CTRL values account
+ * for.
  */
 
 .equ USER_CS, 0x23
@@ -103,6 +105,13 @@ _start:
     cli
     cld
     lgdt gdtr
+    /* Ring 3 may touch its two pages and nothing else. */
+    movl $user_page, %eax
+    shrl $12, %eax
+    orl $4, host_l1(,%eax,8)
+    movl $user_stack_page, %eax
+    shrl $12, %eax
+    orl $4, host_l1(,%eax,8)
     movl $host_l4, %eax
     movl %eax, %cr3
     movl %cr4, %eax
@@ -196,7 +205,7 @@ tarwin_kernel_bootstrap:
     ltr %ax
 
     /* Every gate is a DPL-3 interrupt gate so ring 3 may raise INT3, INT
-       0x80 (finished) and INT 0x81 (register mismatch). */
+       0x80 (finished), INT 0x81 (register mismatch) and INT 0x82 (next). */
     lea idt(%rip), %rdi
     lea tarwin_x64_vector_stub_base(%rip), %rax
     xor %ecx, %ecx
@@ -217,45 +226,29 @@ tarwin_kernel_bootstrap:
     inc %rcx
     cmp $256, %rcx
     jne 1b
+    /* INT 0x83 alone bypasses Entry.S: the harness observes, without an
+       entry rewriting it, what the last return left in IA32_SPEC_CTRL. */
+    lea idt + 0x83 * 16(%rip), %rdi
+    lea observe_user_control(%rip), %rdx
+    mov %dx, 0(%rdi)
+    shr $16, %rdx
+    mov %dx, 6(%rdi)
+    shr $16, %rdx
+    mov %edx, 8(%rdi)
     lea idtr(%rip), %rdi
     call tarwin_x64_lidt
 
     /* Enter ring 3. SWAPGS leaves the per-CPU base in IA32_KERNEL_GS_BASE,
        where Entry.S's own SWAPGS finds it. */
     pushq $USER_SS
-    lea user_stack_top(%rip), %rax
+    lea user_stack_page + 4096(%rip), %rax
     push %rax
     pushq $2
     pushq $USER_CS
-    lea user_program(%rip), %rax
+    lea user_page(%rip), %rax
     push %rax
     swapgs
     iretq
-
-/* Ring 3. r15 walks the case table; it is reloaded from memory after every
- * entry because the register check owns every register.
- */
-.balign 16
-user_program:
-    movq $0, case_index(%rip)
-1:  mov case_index(%rip), %rax
-    lea cases(%rip), %rcx
-    mov (%rcx,%rax,8), %rdx
-    /* Cases that write the speculation MSRs run only where they exist. */
-    test $12, %dl
-    je 2f
-    cmpq $0, has_spec_ctrl(%rip)
-    je 3f
-2:  mov %rdx, percpu+48(%rip)
-    LOAD_ARCH_STATE
-    int3
-    CHECK_ARCH_STATE 9f
-    incq entered(%rip)
-3:  incq case_index(%rip)
-    cmpq $CASE_COUNT, case_index(%rip)
-    jne 1b
-    int $0x80
-9:  int $0x81
 
 fail:
     lea fail_string(%rip), %rsi
@@ -271,6 +264,8 @@ fail:
 tarwin_x64_exception_dispatch:
     cmp $0x80, %rsi
     je finished
+    cmp $0x82, %rsi
+    je next
     cmp $3, %rsi
     jne fail
     cmpq $1, 184(%rdi)            /* entry from user mode */
@@ -303,9 +298,51 @@ tarwin_x64_exception_dispatch:
 1:  CLOBBERS_ARCH_STATE
     ret
 
+/* Ring 3 raised INT 0x83 after a measured return. Runs on the TSS stack. */
+.balign 16
+observe_user_control:
+    cmpq $0, has_spec_ctrl(%rip)
+    je 1f
+    mov $0x48, %ecx
+    rdmsr
+    shl $32, %rdx
+    or %rdx, %rax
+    mov case_index(%rip), %rcx
+    lea expected_user_control(%rip), %rdx
+    cmp (%rdx,%rcx,8), %rax
+    jne fail
+1:  incq observed(%rip)
+    iretq
+
+/* Publish the next word this CPU can run and tell ring 3 whether there is
+ * one. Words that write the speculation MSRs run only where they exist.
+ */
+next:
+    cmpq $1, 184(%rdi)            /* entry from user mode */
+    jne fail
+    lea cases(%rip), %rcx
+1:  incq case_index(%rip)
+    mov case_index(%rip), %rax
+    cmp $CASE_COUNT, %rax
+    je 3f
+    mov (%rcx,%rax,8), %rdx
+    test $12, %dl
+    je 2f
+    cmpq $0, has_spec_ctrl(%rip)
+    je 1b
+2:  mov %rdx, %gs:48
+    incq published(%rip)
+    movq $1, 0(%rdi)              /* frame RAX: a word is published */
+    ret
+3:  movq $0, %gs:48
+    movq $0, 0(%rdi)
+    ret
+
 finished:
-    mov entered(%rip), %rax
+    mov published(%rip), %rax
     cmp dispatched(%rip), %rax
+    jne fail
+    cmp observed(%rip), %rax
     jne fail
     cmp $CASE_COUNT, %rax
     je 1f
@@ -347,29 +384,13 @@ tarwin_kernel_thread_exit:
 pass_string: .asciz "X64-SPECULATION-ENTRY-EXACT\n"
 fail_string: .asciz "X64-SPECULATION-ENTRY-FAIL\n"
 
-.balign 8
-state_rax: .quad 0x1111111111111111
-state_rbx: .quad 0x1122334455667788
-state_rcx: .quad 0x2222222222222222
-state_rdx: .quad 0x3333333333333333
-state_rsi: .quad 0x4444444444444444
-state_rdi: .quad 0x5555555555555555
-state_rbp: .quad 0x2233445566778899
-state_r8:  .quad 0x1818181818181818
-state_r9:  .quad 0x2929292929292929
-state_r10: .quad 0x3a3a3a3a3a3a3a3a
-state_r11: .quad 0x4b4b4b4b4b4b4b4b
-state_r12: .quad 0x33445566778899aa
-state_r13: .quad 0x445566778899aabb
-state_r14: .quad 0x5566778899aabbcc
-state_r15: .quad 0x66778899aabbccdd
-
-
-/* Entry speculation words (X64EntrySpeculationControl) and the value
- * IA32_SPEC_CTRL must hold when the dispatcher runs under each. Bit 3 words
- * carry the kernel's value in bits 47:32 and the user's in bits 63:48: the
- * entry writes the kernel's, the return writes the user's, and a following
- * word without bit 3 writes neither, so it observes what the return wrote.
+/* Entry speculation words (X64EntrySpeculationControl), the value
+ * IA32_SPEC_CTRL must hold when the dispatcher runs under each, and the value
+ * it must hold back in ring 3. Bit 3 words carry the kernel's value in bits
+ * 47:32 and the user's in bits 63:48: every entry from user writes the
+ * kernel's and every return to user the user's. A word without bit 3 writes
+ * neither, so it shows what the INT 0x82 entry, which ran under the word
+ * before it, left there.
  */
 .balign 8
 cases:
@@ -380,18 +401,21 @@ cases:
     .quad 1 | 2
     .quad 16 | 2
     .quad 8 | (1 << 32)                   /* IBRS: kernel 1, user 0 */
-    .quad 0                               /* sees the user's 0 */
+    .quad 0
     .quad 8 | (1 << 48)                   /* IBRS: kernel 0, user 1 */
-    .quad 2                               /* sees the user's 1 */
+    .quad 2
     .quad 8 | (1 << 32) | 16 | 2          /* every form but the barrier */
     .quad 4 | (1 << 24)                   /* IBPB at entry */
     .quad 4 | (1 << 24) | 8 | (1 << 32) | 16 | 2
-    .quad 1                               /* sees the user's 0 */
+    .quad 1
 .equ CASE_COUNT, (. - cases) / 8
 .equ PLAIN_CASE_COUNT, 9              /* words with neither bit 2 nor bit 3 */
 expected_control:
     .quad 0, 0, 0, 0, 0, 0
-    .quad 1, 0, 0, 1, 1, 0, 1, 0
+    .quad 1, 1, 0, 0, 1, 1, 1, 1
+expected_user_control:
+    .quad 0, 0, 0, 0, 0, 0
+    .quad 0, 1, 1, 0, 0, 1, 0, 1
 
 .balign 8
 gdt:
@@ -413,16 +437,59 @@ host_l3:
     .zero 4096 - 8
 .balign 4096
 host_l2:
-    /* Identity-map the first 16 MiB with 2 MiB user-accessible pages. */
-    .quad 0x0000000000000087
-    .quad 0x0000000000200087
-    .quad 0x0000000000400087
-    .quad 0x0000000000600087
-    .quad 0x0000000000800087
-    .quad 0x0000000000a00087
-    .quad 0x0000000000c00087
-    .quad 0x0000000000e00087
+    /* Identity-map the first 16 MiB for the supervisor: 4 KiB pages below
+       2 MiB, where the image lies, and 2 MiB pages above. */
+    .quad host_l1 + 7
+    .quad 0x0000000000200083
+    .quad 0x0000000000400083
+    .quad 0x0000000000600083
+    .quad 0x0000000000800083
+    .quad 0x0000000000a00083
+    .quad 0x0000000000c00083
+    .quad 0x0000000000e00083
     .zero 4096 - 8 * 8
+.balign 4096
+host_l1:
+    .set page, 0
+    .rept 512
+    .quad page + 3
+    .set page, page + 4096
+    .endr
+
+/* Ring 3: the program and the register values it loads and checks. */
+.balign 4096
+user_page:
+1:  int $0x82                     /* rax: whether a word was published */
+    test %rax, %rax
+    je 2f
+    LOAD_ARCH_STATE
+    int3
+    CHECK_ARCH_STATE 9f
+    int $0x83                     /* what did that return leave behind? */
+    jmp 1b
+2:  int $0x80
+9:  int $0x81
+.balign 8
+state_rax: .quad 0x1111111111111111
+state_rbx: .quad 0x1122334455667788
+state_rcx: .quad 0x2222222222222222
+state_rdx: .quad 0x3333333333333333
+state_rsi: .quad 0x4444444444444444
+state_rdi: .quad 0x5555555555555555
+state_rbp: .quad 0x2233445566778899
+state_r8:  .quad 0x1818181818181818
+state_r9:  .quad 0x2929292929292929
+state_r10: .quad 0x3a3a3a3a3a3a3a3a
+state_r11: .quad 0x4b4b4b4b4b4b4b4b
+state_r12: .quad 0x33445566778899aa
+state_r13: .quad 0x445566778899aabb
+state_r14: .quad 0x5566778899aabbcc
+state_r15: .quad 0x66778899aabbccdd
+
+
+.balign 4096
+user_stack_page:
+    .zero 4096
 
 .balign 4096
 tbib:
@@ -450,8 +517,9 @@ tss:
     .zero 104
 
 has_spec_ctrl: .quad 0
-case_index:    .quad 0
-entered:       .quad 0
+case_index:    .quad -1
+published:     .quad 0
+observed:      .quad 0
 dispatched:    .quad 0
 
 .balign 4096
@@ -470,5 +538,3 @@ exception_stack_top:
 harness_stack_top:
     .zero 16384
 ring0_stack_top:
-    .zero 16384
-user_stack_top:

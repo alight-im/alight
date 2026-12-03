@@ -16,12 +16,14 @@ public struct ArmPerCPUExceptionStack: Sendable {
   public let stack: Range<UInt64>
   public let stackPhysical: Range<UInt64>
 
+  @_semantics("tarwin.context.any")
   public var stackTop: UInt64 { stack.upperBound }
 
   /// `controlVA` is the future TPIDR_EL1 value. It need not fill a page, but
   /// every page it touches must be private writable kernel memory at the
   /// corresponding byte of the contiguous physical control range. The stack
   /// is exactly two contiguous 16 KiB pages with an unmapped guard page below.
+  @_semantics("tarwin.context.any")
   public init?(
     tables: borrowing ArmKernelTranslation,
     controlVA: UInt64, controlPA: UInt64, controlBytes: UInt64,
@@ -89,6 +91,11 @@ public struct ArmPerCPUExceptionStack: Sendable {
   /// checking mode have been programmed. Offset thirty-two is this CPU's
   /// §25.8 entry mitigation: it has no default, because a zero word means
   /// "this CPU model needs none", which only the mitigation table may assert.
+  // Invariant: `words.count` is checked first against the layout's minimum size
+  // in words, and every offset written is a field of that layout, so each index
+  // is inside the buffer; the caller of this `@unsafe` function vouches that
+  // the block is this CPU's and not yet published.
+  @_semantics("tarwin.context.any")
   @unsafe public func initializeControlWords(
     _ words: UnsafeMutableBufferPointer<UInt64>,
     speculation: ArmEntrySpeculationControl
@@ -97,11 +104,11 @@ public struct ArmPerCPUExceptionStack: Sendable {
       let base = words.baseAddress,
       UInt(bitPattern: base) & 7 == 0
     else { return false }
-    words[ArmPerCPUExceptionLayout.exceptionStackTop / 8] = stackTop
-    words[ArmPerCPUExceptionLayout.exceptionNesting / 8] = 0
-    words[ArmPerCPUExceptionLayout.userGCS / 8] = 0
-    words[ArmPerCPUExceptionLayout.memoryTagging / 8] = 0
-    words[ArmPerCPUExceptionLayout.speculation / 8] = speculation.rawValue
+    unsafe words[ArmPerCPUExceptionLayout.exceptionStackTop / 8] = stackTop
+    unsafe words[ArmPerCPUExceptionLayout.exceptionNesting / 8] = 0
+    unsafe words[ArmPerCPUExceptionLayout.userGCS / 8] = 0
+    unsafe words[ArmPerCPUExceptionLayout.memoryTagging / 8] = 0
+    unsafe words[ArmPerCPUExceptionLayout.speculation / 8] = speculation.rawValue
     return true
   }
 
@@ -110,11 +117,15 @@ public struct ArmPerCPUExceptionStack: Sendable {
   /// feature proof: composition may set bit zero only after machine-wide MTE
   /// admission, tagged MAIR/TCR state and synchronous kernel checking are all
   /// programmed, and may set bit one only when asynchronous user modes can run.
+  // Invariant: `words.count >= 4` is checked first and the memory-tagging word
+  // is word 3 of the layout; the caller of this `@unsafe` function vouches that
+  // the block is the current CPU's.
+  @_semantics("tarwin.context.any")
   @unsafe public func writeMemoryTaggingControl(
     _ words: UnsafeMutableBufferPointer<UInt64>, value: UInt64
   ) -> Bool {
     guard words.count >= 4, armMTEExceptionControlValid(value) else { return false }
-    words[ArmPerCPUExceptionLayout.memoryTagging / 8] = value
+    unsafe words[ArmPerCPUExceptionLayout.memoryTagging / 8] = value
     return true
   }
 }
