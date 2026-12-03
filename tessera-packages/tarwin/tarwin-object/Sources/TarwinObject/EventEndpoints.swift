@@ -83,8 +83,9 @@ public struct EventEndpoints: ~Copyable {
       return EventNames(.badState)
     }
     // Reserve the closeable capability counts before publishing any signal or
-    // name. Like the table-capacity preflight above, this makes publication
-    // atomic instead of forcing a partially installed pair to be rolled back.
+    // name. Installation still has a total rollback below: publication never
+    // depends on a kernel trap even if the capacity proof is defeated by a
+    // composition error.
     guard unsafe first.pointee.retainHandle() else {
       _ = unsafe first.pointee.release()
       if let second = unsafe second { _ = unsafe second.pointee.release() }
@@ -96,19 +97,41 @@ public struct EventEndpoints: ~Copyable {
       _ = unsafe second.pointee.release()
       return EventNames(.limit)
     }
+    let firstSignals = unsafe first.pointee.signals
+    let secondSignals = unsafe second?.pointee.signals ?? 0
     _ = unsafe first.pointee.updateSignals(clear: .max, set: initial)
     @_semantics("tarwin.context.any")
-    func install(_ h: UnsafePointer<ObjectHeader>, in table: inout HandleTable) -> UInt64 {
-      switch unsafe table.installMoved(ObjectGrant.movedHandle(header: h, rights: Self.initialRights)) {
-      case .installed(let name): return name
-      case .limit: preconditionFailure("event publication lost reserved table capacity")
+    func restoreSignals() {
+      _ = unsafe first.pointee.updateSignals(clear: .max, set: firstSignals)
+      if let second = unsafe second {
+        _ = unsafe second.pointee.updateSignals(clear: .max, set: secondSignals)
       }
     }
-    let a = unsafe install(first, in: &table)
+    let a: UInt64
+    switch unsafe table.installMoved(ObjectGrant.movedHandle(header: first, rights: Self.initialRights)) {
+    case .installed(let name):
+      a = name
+    case .limit(let returned):
+      unsafe returned.drop { _ in }
+      restoreSignals()
+      return EventNames(.limit)
+    }
     let b: UInt64
     if let second = unsafe second {
       _ = unsafe second.pointee.updateSignals(clear: .max, set: 0)
-      b = unsafe install(second, in: &table)
+      switch unsafe table.installMoved(ObjectGrant.movedHandle(header: second, rights: Self.initialRights)) {
+      case .installed(let name):
+        b = name
+      case .limit(let returned):
+        unsafe returned.drop { _ in }
+        // The first name never escaped this locked publication operation, so
+        // closing it here is removal of reserved state, not a user-visible
+        // close transition. The record still owns its creator references,
+        // making destruction through this rollback impossible.
+        _ = unsafe table.closeDetailed(a, retire: { _ in })
+        restoreSignals()
+        return EventNames(.limit)
+      }
     } else {
       b = 0
     }
@@ -135,7 +158,10 @@ public struct EventEndpoints: ~Copyable {
     case .found(let grant):
       let h = unsafe grant.header
       let rights = grant.rights
-      unsafe grant.drop { _ in preconditionFailure("lost locked event reference") }
+      // The registry's creator reference makes destruction through this pin
+      // impossible. Keep the drop total without turning that invariant into a
+      // kernel trap on a corruption path.
+      unsafe grant.drop { _ in }
       guard unsafe h.pointee.kind == TarwinKind.event || h.pointee.kind == TarwinKind.eventPair else {
         return .wrongType
       }
