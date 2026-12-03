@@ -111,7 +111,9 @@ public struct BbrControl: Equatable {
 
   /// ProbeBW gain cycle: one round of probe-up per seven of cruise after
   /// the drain probe-down.
-  private static let cycle: [UInt64] = [probeUp, probeDown, cruise, cruise, cruise, cruise, cruise, cruise]
+  private static let cycle: InlineArray<8, UInt64> = [
+    probeUp, probeDown, cruise, cruise, cruise, cruise, cruise, cruise,
+  ]
 
   private var pacingGain: UInt64 {
     switch phase {

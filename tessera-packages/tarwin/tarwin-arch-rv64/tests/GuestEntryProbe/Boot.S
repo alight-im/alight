@@ -293,6 +293,9 @@ shutdown:
 .globl tarwin_kernel_bootstrap
 tarwin_kernel_bootstrap:
     j host_trap
+/* No thread work is ever requested here. */
+.globl tarwin_rv64_thread_work
+tarwin_rv64_thread_work:
 .globl tarwin_rv64_exception_dispatch
 tarwin_rv64_exception_dispatch:
     j host_trap

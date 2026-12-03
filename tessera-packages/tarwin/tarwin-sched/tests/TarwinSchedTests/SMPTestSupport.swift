@@ -85,6 +85,11 @@ final class SMPFixture {
 
   /// The CPU whose queue holds `thread`, as the thread's owner would have
   /// recorded it; CPU 0 for a thread that is nowhere.
+  /// The CPU whose queue holds `thread`, as its owner would have recorded.
+  func residentIfAny(of thread: UInt64) -> Int? {
+    (0..<count).first { hearts[$0].residence(of: thread) != .absent }
+  }
+
   func resident(of thread: UInt64) -> Int {
     (0..<count).first { heart($0).pointee.residence(of: thread) != .absent } ?? 0
   }

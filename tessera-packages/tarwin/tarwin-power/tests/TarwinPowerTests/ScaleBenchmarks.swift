@@ -957,4 +957,21 @@ final class PowerScaleBenchmarkTests: XCTestCase {
     XCTAssertLessThanOrEqual(
       many, few * 8, "Power.scheduleWake cost grew from \(few) to \(many) ns with live alarms")
   }
+
+  /// A share is a bounded number of word operations whether or not the
+  /// product needs the wide path: operand size must not change its order.
+  func testScaledShareCostDoesNotGrowWithOperandSize() {
+    func measure(_ whole: UInt64) -> UInt64 {
+      var sink: UInt64 = 0
+      let measured = Self.batches(iterations: 80_000, batch: 10_000) { iteration in
+        sink &+= scaledShare(whole - UInt64(iteration), of: whole, scale: 1_000_000_000)
+      }
+      XCTAssertNotEqual(sink, 0)
+      return measured.min()!
+    }
+    let narrow = measure(1 << 30)
+    let wide = measure(.max)
+    print("scaledShare batches (ns per 10000): narrow=\(narrow), wide=\(wide)")
+    XCTAssertLessThan(Double(wide) / 10_000, 5_000, "a wide share exceeds the constant-time bound")
+  }
 }

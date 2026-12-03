@@ -5,7 +5,7 @@ The living gap ledger between the normative specification,
 `tessera-packages/tarwin/`. One entry per specification section. Paths are
 relative to `tessera-packages/tarwin/` unless they start with `tessera/`.
 
-**Audited at main sequence 2471** (first full pass at 2180; sections 1, 4,
+**Audited at main sequence 2480** (first full pass at 2180; sections 1, 4,
 7, 8, 10, 23 to 25 and 29 to 36 re-read against main at 2422 to 2429;
 sections 9, 11 and 12, the system-call provider boundaries of section 10
 and section 18.5 re-read at 2430; the provider and preemption findings
@@ -20,7 +20,7 @@ were re-read clause by clause at 2456, and the change of 2456 was folded
 into sections 19 and 26; section 25 was re-read by entitlement at 2461;
 sections 2 and 3 and Appendix A were re-read at 2462, sections 32, 33 and 35 row by
 row at 2464, section 31 at 2465, the change of 2466 was folded into
-section 30, the package layering of section 36.1 was rechecked at 2471, and the change of
+section 30, the package layering of section 36.1 was rechecked at 2471, the change of 2467 was folded into section 19, that of 2475 into sections 30 and 34, that of 2474 into section 18, and the change of
 2460 was folded into section 18). Line numbers
 are those of the sequence at which an entry was written. Method: every section of the specification
 was read, then each clause was searched for, ignoring letter case, in the
@@ -567,24 +567,26 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   the same on 16 and 4,096 CPUs
   (`SMPWakePlacementTests.testWakeCostIsIndependentOfCPUCount`), and so
   does idle pull (TS-110,
-  `SMPIdlePullTests.testPullCostIsIndependentOfCPUCount`). Gap: the
+  `SMPIdlePullTests.testPullCostIsIndependentOfCPUCount`). The
   coordinator's reclassify, remove, deadline and work-interval operations
-  still search every CPU for the thread, and periodic balancing reads
-  every CPU of the cluster it balances. §12.9: `PreemptionBudget.swift:17`; on
+  take the thread's CPU from its owner and search no queue (TS-111,
+  `SMPResidentTests.testThreadMutationCostIsIndependentOfCPUCount`). Gap:
+  periodic balancing reads every CPU of the cluster it balances. §12.9: `PreemptionBudget.swift:17`; on
   aarch64 the exception exit path moves a frame to the interrupted thread's
   kernel stack and runs thread work there (decision AA-046,
   `tarwin-arch-aarch64/tests/PreemptionProbe/run.sh` preempts kernel and
   user threads and sleeps in a system call on QEMU). x64 has the same path
   (decision AX-049, `tarwin-arch-x64/tests/PreemptionProbe/run.sh`, on the
-  local APIC timer).
+  local APIC timer). rv64 has it too (decision AR-053,
+  `tarwin-arch-rv64/tests/PreemptionProbe/run.sh`, on the supervisor timer).
   `tarwin-sched/tests/Aarch64SchedulingProbe/run.sh` runs kernel threads
   under `SchedulerHeart` on that path on QEMU, preempted only by the EL2
   timer programmed from the scheduler's next event and the timer queue's
   next wake (TS-108): no timer interrupt for a lone or idle CPU, equal and
   weighted shares, a higher class running at once on wake, the Default
   starvation bound, deadline releases ahead of UserInteractive, budget
-  exhaustion and the 90% refusal. Gap: rv64 has no such path, the x64 path
-  is not yet under `SchedulerHeart`, and the probe is one CPU with kernel
+  exhaustion and the 90% refusal. Gap: the x64 and rv64 paths are not
+  yet under `SchedulerHeart`, and the probe is one CPU with kernel
   threads only. §12.10:
   `LazyExtendedVector.swift:3`.
 - §25.8 core scheduling: sibling run queues share
@@ -801,6 +803,14 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   `MsiConfigPlatform` and `MsiXTablePlatform` have conformers only in host
   tests and the virtio qtest tool. No architecture interrupt handler calls
   `DriverInterrupt.deliver`. Rule 2 (5 µs wake-up latency) is unmeasured.
+  At 2474 the hosted machine models rule 3 (AH-021):
+  `allocateMessageVectors(slot:count:target:)`, `signalMessage` and
+  `routeMessageVector`
+  (`tarwin-arch-hosted/Sources/TarwinArchHostedMachine/MessageVectors.swift:50`,
+  `:121`, `:133`) allocate per device slot, route to a CPU, and refuse
+  a message from a slot that does not hold the vector, the hosted form of
+  remapping. **Gap:** none of them is called outside `tarwin-arch-hosted`,
+  so it is not yet the `allocate` closure above.
 - §18.3: `tarwin-arch-x64/Sources/TarwinArchX64Asm/Entry.S:1444`,
   `tarwin-arch-aarch64/Sources/TarwinArchAarch64/Invalidation.swift`.
   Address-space identifiers come from kcore
@@ -914,6 +924,20 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   `tarwin-device/tests/TarwinDeviceTests/DriverRestart.swift`, so nothing
   joins the coordinator to the block queue's replay or the network
   queues, and the restart times (500 ms and 1 s) are unmeasured.
+- At 2467: `drivers/ps2` drives the 8042 controller and translates PS/2
+  keyboards and mice to HID (decisions PD-024, PD-025). It reaches the
+  controller through `PS2PortBackend`
+  (`drivers/ps2/Sources/PS2Input/Controller.swift:14`), byte loads and
+  stores on x64 I/O ports. **Gap:** nothing conforms to that protocol
+  outside the package's tests, and the specification gives a driver no way
+  to hold an I/O port: §19.2's `DeviceSlot` operations are MMIO ranges,
+  interrupts, the IOMMU domain, configuration space, power, reset and
+  firmware calls. The firmware inventory does read the ranges
+  (`tarwin-device/Sources/TarwinFirmware/AcpiResources.swift:33`), and
+  the x64 task state segment is written with its I/O map base at the
+  segment's end, that is with no permission bitmap
+  (`tarwin-arch-x64/Sources/TarwinArchX64/Segmentation.swift:62`), so
+  user mode can reach no port. See open question 8.
 - User-space USB (DeviceKit.md section 10.2), at 2443: `drivers/usb`
   holds the xHCI driver and USB core (`Sources/UsbHost`), with alternate
   settings (`Interfaces.swift`) and isochronous transfers
@@ -986,7 +1010,9 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   caller memory `tarwin-net/Sources/TarwinNet/StreamZeroCopy.swift` (NET-029).
 - Gaps: the hosted composition does not yet supply
   `EndpointCallContext.callerApplication()`, so its endpoints are all
-  application 0; §21.6 targets are unmeasured.
+  application 0; §21.6 targets are unmeasured. `TarwinNet` is not in the
+  kernel image: only the files named by `tarwin-net/check-kernel-profile.sh`
+  compile with `-no-allocations` (NET-036); the rest still allocate.
 - Re-read at 2443. §21.1: BBRv3 `BbrControl.swift`, CUBIC
   `CubicControl.swift`, accurate ECN `AccEcn.swift`, Multipath TCP with
   coupled control `LiaControl.swift`, `MpScheduler.swift`, ARP and neighbor
@@ -1297,7 +1323,13 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   hardware in `conformance/guest/Sources/GuestPlatform/Idle.swift`) and
   `conformance/check-power-guest.sh` runs the 10,000 cycles of §34.1 there:
   secondaries parked in WFI/HLT and resumed by IPI, the boot processor idle
-  until its wake timer interrupt.
+  until its wake timer interrupt. `power.wake` (`GuestCases/PowerWake.swift`)
+  wakes the same machines by a timer flagged as a wake source and by a
+  wake-capable device's interrupt (PL031 via GICv3, Goldfish RTC via PLIC,
+  HPET via I/O APIC), with the line enabled only while its registration is
+  armed; `power.thermal` (`GuestCases/PowerThermal.swift`) runs the §26.4
+  policy from zone samples to the programmed frequency ceiling and the
+  service a `SchedulerHeart` gives each class.
 - §26.3 ("On system suspend, the kernel asks DeviceKit to suspend devices
   in dependency order and resumes them in reverse order"), read at 2456:
   the order is planned by `planSuspend`
@@ -1313,9 +1345,13 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   DeviceKit.md section 16.3's 300 ms bound is unmeasured.
 - Gap: no suspend or wake on a reference device. No board implements
   `SuspendPlatform`, so memory self-refresh, device power states, drain and
-  wake by device interrupt or network pattern have not run on hardware; the
-  emulated machines have a wake timer only. `power.wake` and `power.thermal`
-  have no on-target case.
+  wake by network pattern have not run on hardware; the emulated machines
+  have a wake timer and one alarm device and no network device, so a pattern
+  is matched and its arming refused there, never used to wake.
+- Gap: no thermal policy on a reference device. The emulated machines have
+  no temperature sensor and no frequency actuator: `power.thermal` supplies
+  the temperatures and records the frequency it was told, so firmware zones,
+  sensors, actuators and skin temperature have not run on hardware.
 
 ### §27 Probes — Partial
 
@@ -1378,16 +1414,22 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   (`TarwinObserveSites/Sites.swift`, OB-042) forwards them to the calling
   CPU's trace ring and the system-call hook points.
   **Gap:** no booted kernel image constructs it yet; the scheduler,
-  system-call, block and file sites are adapted, the page-fault, interrupt,
-  network, fence and audit paths do not call their report functions.
-- Network hook seams: `tarwin-net/Sources/TarwinNet/PacketFilter.swift`
+  system-call, block and file sites and the network filters are adapted,
+  the page-fault, interrupt, network-trace, fence and audit paths do not
+  call their report functions.
+- Network filters: `tarwin-net/Sources/TarwinNet/PacketFilter.swift`
   (packet filter, NET-026) and `EndpointFilter.swift` (endpoint filter,
-  NET-034) take the handlers a `ProbeHookPoint` supplies; the composition
-  that registers the points and passes `filterPacket`/`filterEndpoint` as
-  those handlers is not built yet.
-- **Gap:** `tarwin-net` and `tarwin-object` register no
-  `ProbeHookPoint` and raise no event for one, so §27.3's packet and
-  endpoint filters and security audit do not fire in a kernel path.
+  NET-034) take a handler per hook token; `NetWorker.attachPacketProbe` and
+  `attachEndpointProbe`
+  (`tarwin-trace/observe/Sources/TarwinObserveNet/NetworkFilters.swift`,
+  OB-043) install the armed hook point's `filterPacket`/`filterEndpoint`
+  there, and the probe's packet helper reads the worker's packet through
+  `ProbePacket` (`tarwin-probe/Sources/TarwinProbe/Helpers.swift`, PR-043).
+  Tests: `tarwin-trace/observe/tests/TarwinObserveNetTests/NetworkFilters.swift`.
+  **Gap:** no booted kernel image registers the points and calls the attach
+  functions when a probe is armed.
+- **Gap:** `tarwin-object` and `tarwin-security` raise no audit event, so
+  §27.3's security audit hook does not fire in a kernel path.
 
 ### §28 Observability and debugging — Partial
 
@@ -1529,6 +1571,15 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   AH-014), and a hardware watchdog with the member shapes of
   `PlatformWatchdog` (`Watchdog.swift`, AH-015). It does not conform to
   `PanicPlatform`; nothing joins it to `PanicCoordinator` yet.
+- At 2475: **Gap** (§30.2 rule 1, the chipset watchdog). A firmware
+  WDAT whose timer period times its maximum count, in nanoseconds, does
+  not fit 64 bits is accepted by `ChipsetWatchdog.make`
+  (`tarwin-panic/Sources/TarwinPanic/ChipsetWatchdog.swift:87`; the check
+  at `:110` is only that both are nonzero), and
+  `maximumTimeoutNanoseconds` (`:228`) then multiplies them with trapping
+  arithmetic; `WatchdogServicer` reads it (`Watchdog.swift:82`). Found by
+  the `panic` target of `conformance/fuzz` (its README, "Open findings")
+  and confirmed here by reading the three lines.
 - At 2466: the hosted machine resets (`reset(_:)`,
   `tarwin-arch-hosted/Sources/TarwinArchHostedMachine/Reset.swift:148`,
   AH-019); a `HostedResetDomain` (`:37`) keeps a reserved memory region
@@ -1648,8 +1699,8 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   (`check-scheduling-guest.sh`), three Allocator cases
   (`check-allocator-guest.sh`), the seven Memory cases
   (`check-memory-guest.sh`), the GPU cases and Ember on the paravirtual
-  GPU (`check-gpu-guest.sh`) and `power.10000-cycles`
-  (`check-power-guest.sh`). That is emulator evidence about the packages
+  GPU (`check-gpu-guest.sh`) and `power.10000-cycles`, and since 2479
+  `power.wake` and `power.thermal` (`check-power-guest.sh`). That is emulator evidence about the packages
   linked into a test guest, not the kernel image of
   `tessera/build/tarwin-kernel`, and not a suite pass. No on-target case
   exists for the System calls, Loader and code signing, Security (probes
@@ -1665,6 +1716,15 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   `conformance/guest/Sources/GuestCases/Probes.swift:543`, run by
   `check-probes-guest.sh`): the same kind of emulator evidence, and
   §34.1's "overhead" for Probes has no case.
+  §34.1 "continuous coverage-guided fuzzing of the system-call interface
+  and of rings, on all three architectures": `conformance/fuzz`
+  (`tarwin-fuzz`) has targets for `syscall-entry` and
+  `ring-peer`, and since 2475 `hardening` and `panic`
+  (`conformance/fuzz/Sources/HardeningFuzz/HardeningFuzz.swift:22`,
+  `Sources/PanicFuzz/PanicFuzz.swift:18`). **Gap:** it is a host program
+  over the packages' public products; its coverage signal is the behavior
+  classes a target reports, not compiler edges (decision FZ-002); nothing
+  here shows it running continuously or on the three kernel targets.
   §34.2: no gate has been measured against Linux.
 
 ### §35 Diagnostics — Partial
@@ -1870,3 +1930,15 @@ conformance guest only; `SchedulerCPUAccountingBinding` and
    should be that profile, a slot grant, or a named entitlement added to
    §25.4. Not changed in the specification, since the three give different
    authority to non-driver system images.
+8. x64 I/O ports. §19.2 lists what a `DeviceSlot` gives (MMIO ranges,
+   interrupts, IOMMU domain, configuration access, power, reset, firmware
+   calls) and DeviceKit.md's driver interface has the same resources; none
+   is an I/O port range. Devices that decode only ports on x64 (the 8042
+   of `drivers/ps2`, legacy serial ports, the CMOS clock, PCI I/O BARs)
+   therefore have no specified access path, while §23.3 already names
+   port I/O as a guest exit. Open: whether a slot grants port ranges that
+   the kernel enforces through the task's I/O permission bitmap, or the
+   kernel performs each access by a call, or such devices are served by a
+   kernel-side shim. Not changed in the specification: each choice adds a
+   kernel object or call that LibTessera's object-type list (16-libtessera.md
+   section 3.2) would have to carry.

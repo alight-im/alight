@@ -297,4 +297,5 @@ private func suspendCycles(_ context: inout CaseContext, cycles: UInt64) {
 
 func powerCases() -> [GuestCase] {
   [GuestCase("power.10000-cycles") { context in suspendCycles(&context, cycles: 10_000) }]
+    + powerWakeCases() + powerThermalCases()
 }

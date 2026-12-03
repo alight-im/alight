@@ -431,3 +431,90 @@ final class TestExtents {
   #expect(extents.insert(image: 11, base: 0x5800, bytes: 0x100))
   #expect(extents.image(containing: 0x5800) == 11)
 }
+
+/// A packet whose owner gives only bounded reads, the way the network
+/// worker's filter context does.
+private struct OwnedPacket {
+  let bytes: [UInt8]
+  var reads = 0
+}
+
+@Test func aPacketHeldByItsOwnerIsReadThroughTheOwnersAccessor() {
+  let maps = HelperMaps()
+  var owned = OwnedPacket(bytes: [0x45, 1, 2, 3, 4, 5, 6, 7, 8, 9])
+  withUnsafeMutablePointer(to: &owned) { owner in
+    let packet = ProbePacket(owner: UnsafeRawPointer(owner)) { owner, index, width, value in
+      let owned = UnsafeMutableRawPointer(mutating: owner).assumingMemoryBound(
+        to: OwnedPacket.self)
+      owned.pointee.reads += 1
+      let bytes = owned.pointee.bytes
+      guard index <= UInt64(bytes.count), width <= UInt64(bytes.count) - index else {
+        return false
+      }
+      var word: UInt64 = 0
+      for offset in 0..<width { word = word << 8 | UInt64(bytes[Int(index + offset)]) }
+      value.pointee = word
+      return true
+    }
+    let frame = TestFrame(
+      ProbeHelperFrame(
+        hook: .packet, cpu: 0, maps: UnsafeBufferPointer(maps.bindings), packet: packet)!)
+    // The same answers as for contiguous bytes: big-endian, zero past the
+    // end, and a width no helper has faults without asking the owner.
+    #expect(frame.packetRead(0, 1) == 0x45)
+    #expect(frame.packetRead(1, 4) == 0x0102_0304)
+    #expect(frame.packetRead(3, 8) == 0)
+    #expect(!frame.faulted)
+    #expect(owner.pointee.reads == 3)
+    #expect(frame.packetRead(0, 3) == 0)
+    #expect(frame.faulted)
+    #expect(owner.pointee.reads == 3)
+    // A hook with no packet never reaches the owner.
+    let tracing = TestFrame(
+      ProbeHelperFrame(
+        hook: .tracepoint, cpu: 0, maps: UnsafeBufferPointer(maps.bindings), packet: packet)!)
+    #expect(tracing.packetRead(0, 1) == 0)
+    #expect(tracing.faulted)
+    #expect(owner.pointee.reads == 3)
+  }
+  #expect(ProbePacket.none.read(at: 0, width: 1) == nil)
+}
+
+/// SipHash with one compression round and three finalization rounds, written
+/// from the algorithm's description over a byte message.
+private func referenceSipHash13(_ message: [UInt8], key: (UInt64, UInt64)) -> UInt64 {
+  var v: [UInt64] = [
+    key.0 ^ 0x736f_6d65_7073_6575, key.1 ^ 0x646f_7261_6e64_6f6d,
+    key.0 ^ 0x6c79_6765_6e65_7261, key.1 ^ 0x7465_6462_7974_6573,
+  ]
+  func rotl(_ x: UInt64, _ b: UInt64) -> UInt64 { (x << b) | (x >> (64 - b)) }
+  func round() {
+    v[0] &+= v[1]; v[1] = rotl(v[1], 13); v[1] ^= v[0]; v[0] = rotl(v[0], 32)
+    v[2] &+= v[3]; v[3] = rotl(v[3], 16); v[3] ^= v[2]
+    v[0] &+= v[3]; v[3] = rotl(v[3], 21); v[3] ^= v[0]
+    v[2] &+= v[1]; v[1] = rotl(v[1], 17); v[1] ^= v[2]; v[2] = rotl(v[2], 32)
+  }
+  var padded = message
+  while padded.count % 8 != 7 { padded.append(0) }
+  padded.append(UInt8(truncatingIfNeeded: message.count))
+  for block in stride(from: 0, to: padded.count, by: 8) {
+    var m: UInt64 = 0
+    for byte in 0..<8 { m |= UInt64(padded[block + byte]) << UInt64(8 * byte) }
+    v[3] ^= m
+    round()
+    v[0] ^= m
+  }
+  v[2] ^= 0xff
+  round(); round(); round()
+  return v[0] ^ v[1] ^ v[2] ^ v[3]
+}
+
+@Test func theKeyedHashOfAWordIsSipHashOfItsLittleEndianBytes() {
+  var word: UInt64 = 0x9e37_79b9_7f4a_7c15
+  for step in 0..<512 as Range<UInt64> {
+    word = word &* 6_364_136_223_846_793_005 &+ step
+    let key = (word ^ 0x0706_0504_0302_0100, ~word &+ step)
+    let bytes = (0..<8).map { UInt8(truncatingIfNeeded: word >> UInt64(8 * $0)) }
+    #expect(probeKeyedHash(word, key: key) == referenceSipHash13(bytes, key: key))
+  }
+}

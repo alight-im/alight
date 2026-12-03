@@ -31,8 +31,9 @@ private func bestNanosecondsEach(batch: Int, _ body: () -> Void) -> Double {
 private struct QuietPlatform: KernelObserverPlatform {
   func monotonicNanos() -> UInt64 { 1 }
   func retiredInstructions() -> UInt64 { 0 }
-  func enterProbe(image: UInt64, context: borrowing ProbeContext) -> UInt64 { 0 }
-  func redirectEndpointLive(_ endpoint: UInt64) -> Bool { false }
+  func enterProbe(image: UInt64, context: borrowing ProbeContext, packet: ProbePacket) -> UInt64 {
+    0
+  }
 }
 
 private final class QuietKernel {

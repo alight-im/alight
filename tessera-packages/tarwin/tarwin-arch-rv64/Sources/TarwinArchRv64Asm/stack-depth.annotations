@@ -12,6 +12,9 @@ frame tarwin_rv64_sret_frame 0
 # and then aligns sp down to 16 bytes. A first-level entry does so on the
 # per-CPU exception stack, whose top is checked to be aligned; a nested one
 # below the interrupted sp, where the alignment costs at most 15 more bytes.
+# A frame moved for thread work (decision AR-053) takes the same 560 bytes
+# and alignment on the interrupted thread's kernel stack instead, after the
+# exception stack has been left.
 frame tarwin_rv64_trap_entry 576
 # Guest entry allocates one 160-byte frame, parks sp in sscratch while the
 # guest runs and takes it back in the exit vector, so the exchange is not a

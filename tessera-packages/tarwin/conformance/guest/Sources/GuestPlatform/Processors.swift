@@ -17,6 +17,8 @@ nonisolated(unsafe) private var started = false
 /// How the machine addresses each started processor, by actor index less one:
 /// the aarch64 affinity, the rv64 hart or the x64 local APIC identifier.
 nonisolated(unsafe) var startedProcessors: [UInt64] = []
+/// The identifier the firmware entered the boot processor on.
+nonisolated(unsafe) var bootProcessorIdentifier: UInt = 0
 
 #if arch(arm64)
   @_silgen_name("guest_psci")
@@ -66,6 +68,7 @@ private func makeStack(index: Int) -> UInt? {
 public func guestStartProcessors(bootProcessor: UInt) -> Int {
   if started { return Int(online.loadAcquire()) }
   started = true
+  bootProcessorIdentifier = bootProcessor
   let total = guestProcessorCount()
   guard total > 1 else { return 1 }
   var index = 1

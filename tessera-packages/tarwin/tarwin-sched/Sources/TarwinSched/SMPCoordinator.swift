@@ -131,7 +131,6 @@ public enum SchedulerDeadlineRejection: Equatable, Sendable {
   case invalidRequest
   case invalidCPU
   case unknownThread
-  case ambiguousThread
   case admissionRejected
   case ledgerRejected
   case queueRejected
@@ -336,19 +335,20 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine>: ~Copyable, @un
     .rejected(reason)
   }
 
+  /// The CPU a thread's owner names as holding it, when its queue agrees.
+  /// The owner records the CPU at creation and at each migration, so no
+  /// queue is searched for a thread; one that is not where it is said to be
+  /// is unknown.
   // Invariant: `cpus` is the buffer the initializer validated; its caller
   // keeps it and every heart it names alive and serialized under the
-  // scheduler composition lock for the coordinator's lifetime. The index
-  // comes from `cpus.indices`.
+  // scheduler composition lock for the coordinator's lifetime. `resident`
+  // is checked against `cpus.indices` before its heart is read.
   @_semantics("tarwin.context.any")
-  private func residentCPU(of thread: UInt64) -> Int?? {
-    var found: Int?
-    for i in unsafe cpus.indices {
-      guard unsafe cpus[i].heart.pointee.residence(of: thread) != .absent else { continue }
-      if found != nil { return nil }
-      found = i
-    }
-    return .some(found)
+  private func verifiedResident(_ thread: UInt64, _ resident: Int) -> Int? {
+    guard unsafe cpus.indices.contains(resident),
+      unsafe cpus[resident].heart.pointee.residence(of: thread) != .absent
+    else { return nil }
+    return resident
   }
 
   /// Apply one work interval's current boost decision to every member on its
@@ -358,17 +358,17 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine>: ~Copyable, @un
   /// an inactive or completed interval clears the boost it previously raised.
   // Invariant: `cpus` is the buffer the initializer validated; its caller
   // keeps it and every heart it names alive and serialized under the
-  // scheduler composition lock for the coordinator's lifetime. `cpu` is the
-  // index `residentCPU` returned.
+  // scheduler composition lock for the coordinator's lifetime. `cpu` is an
+  // index `verifiedResident` accepted in the same pass.
   @discardableResult
   @_semantics("tarwin.context.any")
   public borrowing func applyWorkIntervalBoosts(
-    _ interval: borrowing WorkInterval, now: UInt64
+    _ interval: borrowing WorkInterval, now: UInt64, resident: (UInt64) -> Int?
   ) -> Bool {
     var valid = true
     interval.forEachMember { thread in
       guard valid else { return }
-      guard let location = residentCPU(of: thread), location != nil else {
+      guard let named = resident(thread), verifiedResident(thread, named) != nil else {
         valid = false
         return
       }
@@ -376,7 +376,9 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine>: ~Copyable, @un
     guard valid else { return false }
     var applied = true
     interval.forEachMember { thread in
-      guard applied, let location = residentCPU(of: thread), let cpu = location else {
+      guard applied, let named = resident(thread),
+        let cpu = verifiedResident(thread, named)
+      else {
         applied = false
         return
       }
@@ -637,20 +639,19 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine>: ~Copyable, @un
   // Invariant: `cpus` is the buffer the initializer validated; its caller
   // keeps it and every heart it names alive and serialized under the
   // scheduler composition lock for the coordinator's lifetime. `cpu` is the
-  // index `residentCPU` returned.
+  // index `verifiedResident` accepted.
   @_semantics("tarwin.context.any")
   public borrowing func reclassifyDeadline(
-    thread: UInt64, budget: UInt64, period: UInt64, deadline: UInt64, now: UInt64,
+    thread: UInt64, resident: Int, budget: UInt64, period: UInt64, deadline: UInt64, now: UInt64,
     jobUsedPpb: UInt64, jobLimitPpb: UInt64, entitled: Bool,
     ledger: inout DeadlineClusterLedger
   ) -> SchedulerDeadlineMutationOutcome {
     guard thread != 0 else { return deadlineRejection(.invalidRequest) }
     let request = reservationPpb(budget, period, deadline)
     guard request != 0 else { return deadlineRejection(.invalidRequest) }
-    guard let location = residentCPU(of: thread) else {
-      return deadlineRejection(.ambiguousThread)
+    guard let cpu = verifiedResident(thread, resident) else {
+      return deadlineRejection(.unknownThread)
     }
-    guard let cpu = location else { return deadlineRejection(.unknownThread) }
     guard let old = unsafe cpus[cpu].heart.pointee.realtimeReservationPpb(of: thread) else {
       return deadlineRejection(.unknownThread)
     }
@@ -688,19 +689,18 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine>: ~Copyable, @un
   // Invariant: `cpus` is the buffer the initializer validated; its caller
   // keeps it and every heart it names alive and serialized under the
   // scheduler composition lock for the coordinator's lifetime. `cpu` is the
-  // index `residentCPU` returned.
+  // index `verifiedResident` accepted.
   @_semantics("tarwin.context.any")
   public borrowing func reclassify(
-    thread: UInt64, qos: UInt8, now: UInt64,
+    thread: UInt64, resident: Int, qos: UInt8, now: UInt64,
     ledger: inout DeadlineClusterLedger
   ) -> SchedulerDeadlineMutationOutcome {
     guard thread != 0, (SchedClass.background...SchedClass.interactive).contains(qos) else {
       return deadlineRejection(.invalidRequest)
     }
-    guard let location = residentCPU(of: thread) else {
-      return deadlineRejection(.ambiguousThread)
+    guard let cpu = verifiedResident(thread, resident) else {
+      return deadlineRejection(.unknownThread)
     }
-    guard let cpu = location else { return deadlineRejection(.unknownThread) }
     guard let reservation = unsafe cpus[cpu].heart.pointee.realtimeReservationPpb(of: thread) else {
       return deadlineRejection(.unknownThread)
     }
@@ -724,16 +724,15 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine>: ~Copyable, @un
   // Invariant: `cpus` is the buffer the initializer validated; its caller
   // keeps it and every heart it names alive and serialized under the
   // scheduler composition lock for the coordinator's lifetime. `cpu` is the
-  // index `residentCPU` returned.
+  // index `verifiedResident` accepted.
   @_semantics("tarwin.context.any")
   public borrowing func removeThread(
-    _ thread: UInt64, now: UInt64, ledger: inout DeadlineClusterLedger
+    _ thread: UInt64, resident: Int, now: UInt64, ledger: inout DeadlineClusterLedger
   ) -> SchedulerDeadlineMutationOutcome {
     guard thread != 0 else { return deadlineRejection(.invalidRequest) }
-    guard let location = residentCPU(of: thread) else {
-      return deadlineRejection(.ambiguousThread)
+    guard let cpu = verifiedResident(thread, resident) else {
+      return deadlineRejection(.unknownThread)
     }
-    guard let cpu = location else { return deadlineRejection(.unknownThread) }
     guard let reservation = unsafe cpus[cpu].heart.pointee.realtimeReservationPpb(of: thread) else {
       return deadlineRejection(.unknownThread)
     }

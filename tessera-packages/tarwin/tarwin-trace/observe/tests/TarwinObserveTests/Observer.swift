@@ -35,9 +35,10 @@ import Testing
   let endpointPoint = try #require(kernel.point(endpoint))
   let decision = o.observer.filterPacket(
     packetPoint, cpu: 0, interface: 1, direction: .ingress, byteCount: 60, transportProtocol: 6,
-    flow: 1)
+    flow: 1, packet: .none, redirectEndpointLive: { _ in true })
   let delivered = o.observer.filterEndpoint(
-    endpointPoint, cpu: 0, endpoint: 4, byteCount: 60, transportProtocol: 6, flow: 1)
+    endpointPoint, cpu: 0, endpoint: 4, byteCount: 60, transportProtocol: 6, flow: 1,
+    packet: .none)
   #expect(decision == .pass && delivered)
   #expect(
     kernel.platform.clockReadings == 0 && kernel.platform.meterReadings == 0
@@ -220,12 +221,14 @@ import Testing
   let identifier = try #require(kernel.register(.packet))
   let point = try #require(kernel.point(identifier))
   #expect(kernel.arm(identifier, image: 0xA1, bound: 100))
-  kernel.platform.liveEndpoints = [55]
+  let bytes: [UInt8] = [0x45, 0x10, 0x00, 0x54]
   func decide(_ verdict: ProbeVerdict) -> ProbePacketDecision {
     kernel.platform.verdict = ProbeNativeVerdict.encode(verdict) ?? .max
-    return kernel.observer.filterPacket(
-      point, cpu: 2, interface: 4, direction: .egress, byteCount: 1_500, transportProtocol: 6,
-      flow: 0xF10)
+    return bytes.withUnsafeBytes { packet in
+      kernel.observer.filterPacket(
+        point, cpu: 2, interface: 4, direction: .egress, byteCount: 1_500, transportProtocol: 6,
+        flow: 0xF10, packet: ProbePacket(bytes: packet), redirectEndpointLive: { $0 == 55 })
+    }
   }
   #expect(decide(.pass) == .pass)
   #expect(decide(.drop) == .drop)
@@ -244,6 +247,8 @@ import Testing
       $0.hook == .packet
         && $0.lanes == [4, ProbePacketDirection.egress.rawValue, 1_500, 6, 0xF10]
     })
+  // Every hit's probe could read the packet the site handed over.
+  #expect(kernel.platform.packetHeads.allSatisfy { $0 == 0x4510 })
 }
 
 @Test func endpointFilterDeliversOnlyOnPass() throws {
@@ -251,15 +256,20 @@ import Testing
   let identifier = try #require(kernel.register(.endpoint))
   let point = try #require(kernel.point(identifier))
   #expect(kernel.arm(identifier, image: 0xB1))
+  let bytes: [UInt8] = [0x60, 0x00]
   func deliver(_ verdict: ProbeVerdict) -> Bool {
     kernel.platform.verdict = ProbeNativeVerdict.encode(verdict) ?? .max
-    return kernel.observer.filterEndpoint(
-      point, cpu: 0, endpoint: 9, byteCount: 64, transportProtocol: 17, flow: 3)
+    return bytes.withUnsafeBytes { packet in
+      kernel.observer.filterEndpoint(
+        point, cpu: 0, endpoint: 9, byteCount: 64, transportProtocol: 17, flow: 3,
+        packet: ProbePacket(bytes: packet))
+    }
   }
   #expect(deliver(.pass))
   #expect(!deliver(.drop))
   #expect(!deliver(.none))
   #expect(kernel.platform.entered.allSatisfy { $0.hook == .endpoint && $0.lanes == [9, 64, 17, 3] })
+  #expect(kernel.platform.packetHeads.allSatisfy { $0 == 0x6000 })
 }
 
 @Test func tracepointAndFunctionPointsRegisteredAtStartupCarryTheirWords() throws {

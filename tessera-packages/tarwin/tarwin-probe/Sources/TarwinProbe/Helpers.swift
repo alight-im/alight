@@ -9,7 +9,7 @@ import Synchronization
 // and the packet.
 
 /// The helpers, in helper-vector slot order.
-public enum ProbeHelper: UInt64, CaseIterable, Sendable {
+public enum ProbeHelper: UInt64, Sendable {
   case mapLoad = 0
   case mapStore = 1
   case hashLookup = 2
@@ -18,6 +18,12 @@ public enum ProbeHelper: UInt64, CaseIterable, Sendable {
   case ringEmit = 5
   case packetRead = 6
 }
+
+// The list of helpers is an array, which the kernel image cannot hold; the
+// kernel reaches a helper by its slot number, the linker by walking the list.
+#if !hasFeature(Embedded)
+extension ProbeHelper: CaseIterable {}
+#endif
 
 /// The helper vector: one page mapped read-only at the image's address zero,
 /// so its last byte is directly below the text load at 0x1000. Slot `n` is
@@ -120,37 +126,91 @@ public struct ProbeMapBinding {
 /// (or whoever feeds it keys) cannot aim keys at one collision window.
 @inlinable
 public func probeKeyedHash(_ word: UInt64, key: (UInt64, UInt64)) -> UInt64 {
-  var v0 = key.0 ^ 0x736f_6d65_7073_6575
-  var v1 = key.1 ^ 0x646f_7261_6e64_6f6d
-  var v2 = key.0 ^ 0x6c79_6765_6e65_7261
-  var v3 = key.1 ^ 0x7465_6462_7974_6573
+  var state = (
+    key.0 ^ 0x736f_6d65_7073_6575, key.1 ^ 0x646f_7261_6e64_6f6d,
+    key.0 ^ 0x6c79_6765_6e65_7261, key.1 ^ 0x7465_6462_7974_6573
+  )
+  state.3 ^= word
+  probeKeyedHashRound(&state)
+  state.0 ^= word
+  let length: UInt64 = 8 << 56
+  state.3 ^= length
+  probeKeyedHashRound(&state)
+  state.0 ^= length
+  state.2 ^= 0xff
+  probeKeyedHashRound(&state)
+  probeKeyedHashRound(&state)
+  probeKeyedHashRound(&state)
+  return state.0 ^ state.1 ^ state.2 ^ state.3
+}
+
+/// One SipRound over the four state words.
+@inlinable @inline(__always)
+func probeKeyedHashRound(_ v: inout (UInt64, UInt64, UInt64, UInt64)) {
   @inline(__always) func rotate(_ value: UInt64, _ by: UInt64) -> UInt64 {
     (value << by) | (value >> (64 - by))
   }
-  @inline(__always) func round() {
-    v0 = v0 &+ v1
-    v1 = rotate(v1, 13) ^ v0
-    v0 = rotate(v0, 32)
-    v2 = v2 &+ v3
-    v3 = rotate(v3, 16) ^ v2
-    v0 = v0 &+ v3
-    v3 = rotate(v3, 21) ^ v0
-    v2 = v2 &+ v1
-    v1 = rotate(v1, 17) ^ v2
-    v2 = rotate(v2, 32)
+  v.0 = v.0 &+ v.1
+  v.1 = rotate(v.1, 13) ^ v.0
+  v.0 = rotate(v.0, 32)
+  v.2 = v.2 &+ v.3
+  v.3 = rotate(v.3, 16) ^ v.2
+  v.0 = v.0 &+ v.3
+  v.3 = rotate(v.3, 21) ^ v.0
+  v.2 = v.2 &+ v.1
+  v.1 = rotate(v.1, 17) ^ v.2
+  v.2 = rotate(v.2, 32)
+}
+
+/// The packet of one packet- or endpoint-filter hit, borrowed for the hit and
+/// never kept. A site that holds the packet as contiguous bytes hands over
+/// the bytes; a site whose owner gives only bounded reads (the network
+/// worker's filter context) hands over the owner and its read function. A
+/// read is `width` (1, 2, 4 or 8) bytes at `index`, big-endian, and misses
+/// when the range is not inside the packet (section 27.2 rule 3: a probe
+/// reaches memory only through bounds-checked helpers).
+public struct ProbePacket {
+  /// Read `width` bytes at `index` of the packet `owner` holds into the last
+  /// argument; false when the range is not inside the packet.
+  public typealias Reader =
+    @convention(c) (UnsafeRawPointer, UInt64, UInt64, UnsafeMutablePointer<UInt64>) -> Bool
+
+  @usableFromInline let bytes: UnsafeRawBufferPointer
+  @usableFromInline let owner: UnsafeRawPointer?
+  @usableFromInline let reader: Reader?
+
+  /// No packet: every read misses.
+  @inlinable
+  public static var none: ProbePacket {
+    ProbePacket(bytes: UnsafeRawBufferPointer(start: nil, count: 0))
   }
-  v3 ^= word
-  round()
-  v0 ^= word
-  let length: UInt64 = 8 << 56
-  v3 ^= length
-  round()
-  v0 ^= length
-  v2 ^= 0xff
-  round()
-  round()
-  round()
-  return v0 ^ v1 ^ v2 ^ v3
+
+  @inlinable
+  public init(bytes: UnsafeRawBufferPointer) {
+    self.bytes = bytes
+    owner = nil
+    reader = nil
+  }
+
+  /// `owner` must stay valid, and its packet unchanged, until the hit ends.
+  @inlinable
+  public init(owner: UnsafeRawPointer, reader: Reader) {
+    bytes = UnsafeRawBufferPointer(start: nil, count: 0)
+    self.owner = owner
+    self.reader = reader
+  }
+
+  @inlinable @inline(__always)
+  public func read(at index: UInt64, width: UInt64) -> UInt64? {
+    guard width == 1 || width == 2 || width == 4 || width == 8 else { return nil }
+    if let owner, let reader {
+      var value: UInt64 = 0
+      return reader(owner, index, width, &value) ? value : nil
+    }
+    let bytes = bytes
+    return probePacketRead(
+      at: index, width: width, packetBytes: UInt64(bytes.count), read: { bytes[Int($0)] })
+  }
 }
 
 /// What the helpers of one running hit act on. The dispatcher builds it on
@@ -162,7 +222,7 @@ public struct ProbeHelperFrame: ~Copyable {
   public let hook: ProbeHook
   public let cpu: UInt64
   let maps: UnsafeBufferPointer<ProbeMapBinding>
-  let packet: UnsafeRawBufferPointer
+  let packet: ProbePacket
   /// The frame this hit interrupted on the same CPU, restored when it ends.
   @usableFromInline var interrupted: UnsafeMutablePointer<ProbeHelperFrame>?
   public private(set) var faults: UInt64 = 0
@@ -172,6 +232,13 @@ public struct ProbeHelperFrame: ~Copyable {
   public init?(
     hook: ProbeHook, cpu: UInt64, maps: UnsafeBufferPointer<ProbeMapBinding>,
     packet: UnsafeRawBufferPointer = UnsafeRawBufferPointer(start: nil, count: 0)
+  ) {
+    self.init(hook: hook, cpu: cpu, maps: maps, packet: ProbePacket(bytes: packet))
+  }
+
+  public init?(
+    hook: ProbeHook, cpu: UInt64, maps: UnsafeBufferPointer<ProbeMapBinding>,
+    packet: ProbePacket
   ) {
     guard maps.count <= 64 else { return nil }
     self.hook = hook
@@ -294,10 +361,7 @@ public struct ProbeHelperFrame: ~Copyable {
     guard hook == .packet || hook == .endpoint,
       width == 1 || width == 2 || width == 4 || width == 8
     else { return fault() }
-    let bytes = packet
-    return probePacketRead(
-      at: index, width: width, packetBytes: UInt64(bytes.count),
-      read: { bytes[Int($0)] }) ?? 0
+    return packet.read(at: index, width: width) ?? 0
   }
 }
 

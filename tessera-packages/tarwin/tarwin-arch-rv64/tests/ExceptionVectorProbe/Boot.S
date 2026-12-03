@@ -219,6 +219,9 @@ compare_state:
  * tp remains the architectural per-CPU invariant.
  */
 .balign 4
+/* No thread work is ever requested here. */
+.globl tarwin_rv64_thread_work
+tarwin_rv64_thread_work:
 .globl tarwin_rv64_exception_dispatch
 tarwin_rv64_exception_dispatch:
     addi sp, sp, -528

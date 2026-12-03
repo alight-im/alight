@@ -114,6 +114,9 @@ shutdown_failure:
 tarwin_kernel_bootstrap:
 0:  wfi
     j 0b
+/* No thread work is ever requested here. */
+.globl tarwin_rv64_thread_work
+tarwin_rv64_thread_work:
 .globl tarwin_rv64_exception_dispatch
 tarwin_rv64_exception_dispatch:
 0:  wfi

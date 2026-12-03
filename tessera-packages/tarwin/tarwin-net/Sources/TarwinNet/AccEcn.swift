@@ -17,7 +17,7 @@ public enum IpEcn: UInt8, Equatable {
 /// Extract the IP-ECN field: low two bits of the IPv4 TOS byte or the IPv6
 /// traffic class (the low nibble of the first byte plus high nibble of the
 /// second — the field straddles both).
-public func ipEcn(_ packet: [UInt8]) -> IpEcn? {
+public func ipEcn(_ packet: PacketBytes) -> IpEcn? {
   guard !packet.isEmpty else { return nil }
   if packet[0] >> 4 == 4 {
     guard packet.count >= 20 else { return nil }
@@ -206,43 +206,46 @@ public struct AccEcnOption: Equatable {
   }
 }
 
-private func be24(_ value: UInt32) -> [UInt8] {
-  [UInt8((value >> 16) & 0xff), UInt8((value >> 8) & 0xff), UInt8(value & 0xff)]
-}
-
-private func readBe24(_ bytes: ArraySlice<UInt8>, _ at: Int) -> UInt32 {
+private func readBe24(_ bytes: PacketBytes, _ at: Int) -> UInt32 {
   UInt32(bytes[at]) << 16 | UInt32(bytes[at + 1]) << 8 | UInt32(bytes[at + 2])
 }
 
-/// Full length-11 AccECN option. Sending all three fields is always valid;
-/// truncation is an optimization, never a requirement.
-func accEcnOptionBytes(order: UInt8, e0b: UInt32, ceb: UInt32, e1b: UInt32) -> [UInt8] {
-  let first = order == 1 ? be24(e1b) : be24(e0b)
-  let last = order == 1 ? be24(e0b) : be24(e1b)
-  return [order == 1 ? 174 : 172, 11] + first + be24(ceb) + last
+private func appendBe24(_ value: UInt32, to writer: inout PacketWriter) {
+  _ = writer.append(UInt8((value >> 16) & 0xff))
+  _ = writer.append(UInt8((value >> 8) & 0xff))
+  _ = writer.append(UInt8(value & 0xff))
+}
+
+/// Byte length of the full AccECN option.
+let accEcnOptionLength = 11
+
+/// Write the full length-11 AccECN option; false, writing nothing, when it
+/// does not fit. Sending all three fields is always valid; truncation is an
+/// optimization, never a requirement.
+func writeAccEcnOption(
+  order: UInt8, e0b: UInt32, ceb: UInt32, e1b: UInt32, to writer: inout PacketWriter
+) -> Bool {
+  guard writer.remaining >= accEcnOptionLength else { return false }
+  _ = writer.append(order == 1 ? 174 : 172)
+  _ = writer.append(UInt8(accEcnOptionLength))
+  appendBe24(order == 1 ? e1b : e0b, to: &writer)
+  appendBe24(ceb, to: &writer)
+  appendBe24(order == 1 ? e0b : e1b, to: &writer)
+  return true
 }
 
 /// Decode one option body (the bytes after kind/length). RFC forward
 /// compatibility consumes every whole 24-bit field the length carries and
 /// treats a trailing partial field as padding.
-func decodeAccEcnOption(kind: UInt8, body: ArraySlice<UInt8>) -> AccEcnOption? {
+func decodeAccEcnOption(kind: UInt8, body: PacketBytes) -> AccEcnOption? {
   guard kind == 172 || kind == 174 else { return nil }
   let order: UInt8 = kind == 172 ? 0 : 1
-  var fields: [UInt32] = []
-  var at = body.startIndex
-  while at + 2 < body.endIndex {
-    fields.append(readBe24(body, at))
-    at += 3
-  }
-  guard !fields.isEmpty else { return AccEcnOption(order: order, e0b: nil, ceb: nil, e1b: nil) }
+  let fields = body.count / 3
+  func field(_ index: Int) -> UInt32? { index < fields ? readBe24(body, index * 3) : nil }
   if order == 0 {
-    return AccEcnOption(
-      order: order, e0b: fields.count > 0 ? fields[0] : nil,
-      ceb: fields.count > 1 ? fields[1] : nil, e1b: fields.count > 2 ? fields[2] : nil)
+    return AccEcnOption(order: order, e0b: field(0), ceb: field(1), e1b: field(2))
   }
-  return AccEcnOption(
-    order: order, e0b: fields.count > 2 ? fields[2] : nil,
-    ceb: fields.count > 1 ? fields[1] : nil, e1b: fields.count > 0 ? fields[0] : nil)
+  return AccEcnOption(order: order, e0b: field(2), ceb: field(1), e1b: field(0))
 }
 
 /// Data Receiver byte counters. ECT(0)/ECT(1) start at one and CE at zero
@@ -274,11 +277,13 @@ public struct AccEcnByteReceiver: Equatable {
 
   /// A full option when any counter has advanced since the last emitted
   /// feedback, or when force owes the handshake path-traversal probe.
-  func option(force: Bool) -> [UInt8]? {
-    guard force || pendingE0 || pendingCe || pendingE1 else { return nil }
-    return accEcnOptionBytes(
+  /// Nothing is written, and the result is false, when no option is owed
+  /// or it does not fit.
+  func writeOption(force: Bool, to writer: inout PacketWriter) -> Bool {
+    guard force || pendingE0 || pendingCe || pendingE1 else { return false }
+    return writeAccEcnOption(
       order: 0, e0b: UInt32(e0b & 0xff_ffff), ceb: UInt32(ceb & 0xff_ffff),
-      e1b: UInt32(e1b & 0xff_ffff))
+      e1b: UInt32(e1b & 0xff_ffff), to: &writer)
   }
 
   mutating func noteOptionSent() {

@@ -1,9 +1,5 @@
 // Offsets are relative to the IP header, not Ethernet. Fragments belong to
 // reassembly and never reach an endpoint via this path.
-public enum IpFamily: Equatable, Sendable {
-  case v4
-  case v6
-}
 public struct Datagram: Equatable {
   public let family: IpFamily
   public let sourcePort: UInt16
@@ -28,23 +24,6 @@ public enum UdpDecode: Equatable {
   case unsupported
 }
 
-func word(_ bytes: [UInt8], _ at: Int) -> UInt32 {
-  return (UInt32(bytes[at]) << 8) | UInt32(bytes[at + 1])
-}
-
-func sumBytes(_ bytes: [UInt8], _ start: Int, _ length: Int, _ initial: UInt32) -> UInt32 {
-  var sum = initial
-  var index = start
-  let end = start + length
-  while index + 1 < end {
-    sum += word(bytes, index)
-    sum = (sum & 0xffff) + (sum >> 16)
-    index += 2
-  }
-  if index < end { sum += UInt32(bytes[index]) << 8 }
-  return (sum & 0xffff) + (sum >> 16)
-}
-
 /// `checksumValidated` is the driver's receive checksum-offload report
 /// (Tarwin §21.4): hardware already proved the UDP checksum, so the software
 /// verification is the exact work the offload exists to save. Everything
@@ -52,7 +31,7 @@ func sumBytes(_ bytes: [UInt8], _ start: Int, _ length: Int, _ initial: UInt32) 
 /// prohibition, extension-header handling — is verified exactly as before;
 /// the IPv4 header checksum is not part of the offload report and is always
 /// verified.
-public func decodeUdp(_ bytes: [UInt8], checksumValidated: Bool = false) -> UdpDecode {
+public func decodeUdp(_ bytes: PacketBytes, checksumValidated: Bool = false) -> UdpDecode {
   if bytes.count < 1 { return .invalid }
   let version = bytes[0] >> 4
   var family: IpFamily = .v4

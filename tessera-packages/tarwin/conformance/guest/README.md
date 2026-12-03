@@ -38,7 +38,7 @@ packages' cases still run on target while the compile gate fails for it.
 | --- | --- |
 | `boot/<arch>.S`, `boot/<arch>.ld` | Reset entry, trap entry, secondary-processor entry, the idle and wake-timer instructions, and the link map. The only assembly. |
 | `Sources/GuestRuntime` | The heap and the C routines Embedded Swift expects. `Heap.swift` is also built for the host and tested in `GuestEvidenceTests`. |
-| `Sources/GuestPlatform` | Serial port, firmware configuration, power-off and processor start for the three QEMU machines. `Idle.swift` holds the Boot clock, the wake alarm, the low-power wait and processor parking the power case uses. |
+| `Sources/GuestPlatform` | Serial port, firmware configuration, power-off and processor start for the three QEMU machines. `Idle.swift` holds the Boot clock, the wake alarm, the low-power wait, processor parking and the wake-capable alarm device the power cases use. |
 | `Sources/GuestSuite` | The transcript writer, SHA-256 of the inputs, the case runner and trap reporting. |
 | `Sources/GuestCases` | The cases. `LimitEngine.swift` measures a limit; `Limits.swift` names the kernel mechanism behind each §32 limit; `ObjectsAndIPC.swift` holds the Objects and IPC cases `Scheduling.swift` the Scheduling cases, `Allocator.swift` the Allocator cases, `Memory.swift` the Memory cases and `Probes.swift` the Probes cases. `Gpu.swift` holds the §22 GPU cases and Ember on the paravirtual GPU. `Power.swift` runs the suspend-resume cycles of the §34.1 Power suite. |
 | `run-plan.sh` | Builds the image, boots it on the three QEMU machines with a plan of the named cases and scores the serial logs; the `check-*-guest.sh` scripts call it. `TARWIN_GUEST_KEEP` names a directory to copy the serial logs to. |
@@ -141,7 +141,41 @@ and continues with what the machine observed: idle entries, returns the wake
 timer did not cause, and the Boot time spent parking, idling and resuming. An
 emulated machine has no memory controller to put into self-refresh, no device
 power states beyond the serial port and no drain to measure, so the case says
-nothing about those; `power.wake` and `power.thermal` have no case yet.
+nothing about those.
+
+`power.wake` puts the same machine to sleep seven times through
+`SystemSleep`, with its wake sources registered in a `WakeSourceRegistry` and
+armed for each sleep, and checks what ended every idle (§26.2, §17). A timer
+flagged as a wake source wakes the machine while an unflagged one with an
+earlier deadline is deferred to the resume. A wake-capable device's interrupt
+wakes it: the machine's alarm device (the PL031 through a GICv3 shared
+interrupt, the Goldfish RTC through the PLIC, HPET comparator 1 through the
+I/O APIC) raises a level-sensitive line that is enabled at the interrupt
+controller only while its registration is armed, also when the line was
+already raised before the sleep was asked for. A disabled registration and
+one whose process exited leave the line off, and the machine sleeps through
+the device's alarm. A held WakeLock blocks the sleep and is listed with its
+process, kind and reason; an overdue one is expired at admission and its
+holder reported. A network pattern matches the packets it describes and no
+others, and because no device on these machines can hold a pattern while the
+machine sleeps, arming it refuses the sleep with every line armed before it
+disarmed again. No packet wakes anything here.
+
+`power.thermal` runs the thermal policy of §26.4: zones with thresholds from
+a firmware trip table and from a sensor driver take samples stamped with the
+machine's Boot clock, the worst zone decides the state, and each state is
+followed to where it is enforced. The cluster's programmed frequency ceiling
+bounds what the scheduler's frequency selection picks; a `SchedulerHeart`
+under the state's throttle policy shows Fair restricting no class, Serious
+restricting Background and Utility only, Critical also capping UserInitiated,
+and UserInteractive and Deadline keeping the whole processor throughout. A
+skin zone counts on handheld hardware only; zones with no sample, a missing
+skin zone, samples older than their freshness window (the case waits the
+window out on the machine's clock) and a frequency actuator that refuses all
+fail closed. The machines have no temperature sensor and no frequency
+actuator: the temperatures are the case's, the actuator records what it was
+told and the scheduler runs on the case's clock, so the case shows the policy
+and nothing about a device's heat.
 
 The Memory cases run the kernel's memory-object space, compressor, swap
 ledger, pressure policy, address space and shared-virtual-addressing table

@@ -23,6 +23,7 @@ if [ "$status" -ne 0 ]; then
   echo "qemu live-translation probe exited with status $status" >&2
   exit 1
 fi
-grep -Fx 'RV64-LIVE-TRANSLATION' "$out/qemu.log" >/dev/null
+# OpenSBI's console ends every line it is given with a carriage return too.
+tr -d '\r' <"$out/qemu.log" | grep -Fx 'RV64-LIVE-TRANSLATION' >/dev/null
 
 echo "rv64 live translation: kernel root, direct map, translation switch and live edits passed"
