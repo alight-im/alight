@@ -37,13 +37,20 @@ public protocol FileCallMachine: CallMachine {
   /// Run `body` with exclusive use of the mount `mount` of volume `volume`,
   /// or answer nil when that incarnation is not mounted. The exclusion is a
   /// sleeping lock: `body` reads and writes the media and copies to and
-  /// from user memory, which may fault.
+  /// from user memory, which may fault. It does not nest: a fault inside
+  /// `body` on a page of a file of this mount asks for the mount again, and
+  /// that inner use answers nil, so the copy fails instead of waiting for
+  /// its own thread.
   func withMount<R>(
     volume: UInt64, mount: UInt64, _ body: (inout KernelMount<Media>) -> R
   ) -> R?
-  /// Whether no mapping of file `object` covers `pages`, so the pages may be
-  /// dropped by a truncation (Tarwin section 20.3).
-  func isUnmapped(volume: UInt64, object: UInt64, pages: Range<UInt64>) -> Bool
+  /// Write back the pages mappings changed in the file memory `memory`, so
+  /// a file call reads and overwrites the bytes the mappings hold: the
+  /// memory manager makes the writable translations of the memory read-only
+  /// and the pager stores its changed pages (`TrfsFilePager.flush`), under
+  /// the pager's lock. Called with no mount held. False when a page could
+  /// not be written.
+  func flushFileMemory(_ memory: UInt64) -> Bool
   /// Copy between kernel bytes and the memory object `memory` at `offset`:
   /// into the object when `store`. False when the span is outside the object
   /// or a page of it cannot be provided.
@@ -147,17 +154,22 @@ struct FileOperand {
 public struct KernelFileContext<M: FileCallMachine> {
   public var calls: KernelCallContext<M>
   public let files: UnsafePointer<KernelFileSpace>
+  public let memory: UnsafePointer<KernelFileMemory>
 
   static var completionIo: UInt32 { 3 }
   static var completionNamespace: UInt32 { 4 }
 
-  /// `files` is pinned kernel storage that outlives the call, built over
-  /// the object space `calls` uses.
+  /// `files` and `memory` are pinned kernel storage that outlives the call;
+  /// `files` is built over the object space `calls` uses.
   // Invariant: The caller's promise above, taken once.
   @_semantics("tarwin.context.any")
-  public init(calls: KernelCallContext<M>, files: UnsafePointer<KernelFileSpace>) {
+  public init(
+    calls: KernelCallContext<M>, files: UnsafePointer<KernelFileSpace>,
+    memory: UnsafePointer<KernelFileMemory>
+  ) {
     self.calls = calls
     unsafe self.files = files
+    unsafe self.memory = memory
   }
 
   // MARK: Shared parts

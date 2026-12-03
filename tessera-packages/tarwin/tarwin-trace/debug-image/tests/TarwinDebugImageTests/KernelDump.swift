@@ -6,7 +6,7 @@ import Testing
 // real writer against a model of the device and reads the partition back.
 
 enum BootDevice: CaseIterable, Sendable {
-  case nvmeSmallBlocks, nvmeLargeBlocks, virtioMmio, virtioPci, virtioLargeBlocks
+  case nvmeSmallBlocks, nvmeLargeBlocks, virtioMmio, virtioPci, virtioLargeBlocks, ufs
 }
 
 enum DeviceFault: Sendable {
@@ -45,6 +45,10 @@ struct DumpSetup {
     translationRoot: 0x4_0000, monotonic: 123_456_789)
   var nvme: (NvmeModel) -> Void = { _ in }
   var virtio: (VirtioModel) -> Void = { _ in }
+  var ufs: (UfsModel) -> Void = { _ in }
+  var ufsLink = PolledUfsLink()
+  /// Called with the UFS model when the run is over.
+  var ufsAfter: (UfsModel) -> Void = { _ in }
   /// Small bounds: a model that stops answering is given up on at once.
   var limits = PolledLimits(
     commandMicroseconds: 2000, resetMicroseconds: 2000, spins: 4, pollMicroseconds: 50)
@@ -118,6 +122,31 @@ func runDump(_ setup: DumpSetup, on rig: DumpRig) -> DumpRun {
     run.requests = model.requests
     run.largestWrite = model.largestWrite
     run.stalled = model.stalled
+  case .ufs:
+    let model = UfsModel(rig: rig)
+    switch setup.fault {
+    case .none: break
+    case .error(let at): model.failAtCommand = at
+    case .silent(let at): model.silentAtCommand = at
+    case .broken(let at): model.fatalAtCommand = at
+    }
+    setup.ufs(model)
+    if var device = PolledUfs(
+      access: model, registers: model.registers, work: rig.work, unit: model.unit,
+      partition: setup.partition, link: setup.ufsLink, limits: setup.limits)
+    {
+      write(&device, setup, rig, &run)
+      let before = model.ioCommands
+      if run.result == .deviceFailed { _ = device.flush() }
+      run.requestsAfterRetry = model.ioCommands - before
+    }
+    run.writes = model.writes
+    run.flushes = model.flushes
+    run.requests = model.ioCommands
+    run.largestWrite = model.largestWrite
+    run.stalled = model.stalled
+    #expect(!model.interruptsRequested)
+    setup.ufsAfter(model)
   }
   return run
 }
@@ -470,4 +499,100 @@ func dumpIsDurableBeforeItsHeaderSaysSo(device: BootDevice) {
   #expect(PolledWorkArea(base: rig.workBase, bus: rig.workBus + 8, bytes: DumpRig.page) == nil)
   #expect(PolledWorkArea(base: rig.workBase, bus: rig.workBus, bytes: DumpRig.page + 1) == nil)
   #expect(PolledWorkArea(base: rig.workBase, bus: rig.workBus, bytes: 0) == nil)
+}
+
+@Test func ufsControllerOrDeviceTheWriterCannotDriveIsRefusedBeforeAnyWrite() {
+  let changes: [(UfsModel) -> Void] = [
+    { $0.singleDoorbell = false },
+    { $0.wideAddresses = false },  // the work area is above 4 GiB
+    { $0.gone = true },
+    { $0.neverEnables = true },
+    { $0.linkStartUpFailures = 1000 },
+    { $0.devicePresent = false },
+    { $0.powerModeFails = true },  // the link is in no known mode
+    { $0.initPolls = 1_000_000 },  // the device never finishes initialising
+    { $0.unitEnabled = 0 },
+    { $0.writeProtect = 1 },
+    { $0.blockShift = 8 },
+  ]
+  for change in changes {
+    let rig = rig()
+    let before = rig.disk
+    var setup = DumpSetup(device: .ufs, partition: partition, extents: someExtents)
+    setup.ufs = change
+    let run = runDump(setup, on: rig)
+    #expect(run.result == nil)
+    #expect(run.requests == 0)
+    #expect(rig.disk == before)
+  }
+}
+
+@Test func ufsLinkThatStartsOnALaterAttemptStillTakesTheDump() {
+  let rig = rig()
+  var setup = DumpSetup(device: .ufs, partition: partition, extents: someExtents)
+  setup.ufs = { $0.linkStartUpFailures = 2 }
+  setup.ufsAfter = { #expect($0.linkStartUps == 3) }
+  let run = runDump(setup, on: rig)
+  #expect(run.result == .written)
+  #expect(StoredDump(rig: rig, partition: partition, blockBytes: run.blockBytes).verified)
+}
+
+@Test func ufsDumpIsWrittenOverTheFastestLinkBothEndsAndTheCompositionAllow() {
+  // (local, peer, allowed) and the gear every write must have gone at.
+  let cases: [(local: UInt32, peer: UInt32, allowed: UInt32, gear: UInt32)] = [
+    (4, 3, 3, 3), (2, 4, 3, 2), (5, 5, 3, 3), (4, 4, 1, 1), (4, 4, 5, 4),
+    // A link with no high-speed mode, or one the composition keeps slow,
+    // still takes the dump.
+    (4, 0, 3, 0), (0, 4, 3, 0), (4, 4, 0, 0),
+  ]
+  for item in cases {
+    let rig = rig()
+    var setup = DumpSetup(device: .ufs, partition: partition, extents: someExtents)
+    setup.ufsLink = PolledUfsLink(maxGear: item.allowed)
+    setup.ufs = {
+      $0.localMaxGear = item.local
+      $0.peerMaxGear = item.peer
+    }
+    setup.ufsAfter = {
+      #expect($0.gear == item.gear)
+      #expect(($0.lowSpeedWrites == 0) == (item.gear != 0))
+    }
+    let run = runDump(setup, on: rig)
+    #expect(run.result == .written)
+    #expect(StoredDump(rig: rig, partition: partition, blockBytes: run.blockBytes).verified)
+  }
+}
+
+@Test func ufsUnitThatReportsNoResetStillTakesTheDump() {
+  let rig = rig()
+  var setup = DumpSetup(device: .ufs, partition: partition, extents: someExtents)
+  setup.ufs = {
+    $0.raisesUnitAttention = false
+    $0.initPolls = 0
+  }
+  let run = runDump(setup, on: rig)
+  #expect(run.result == .written)
+  #expect(StoredDump(rig: rig, partition: partition, blockBytes: run.blockBytes).verified)
+}
+
+@Test func ufsPartitionBeyondThirtyTwoBitBlockAddressesIsWrittenWhereItLies() {
+  // The unit is larger than the blocks a ten-byte write can name; the
+  // rig's disk holds the unit's blocks from `before` on. The first
+  // partition straddles the last block such a write reaches, the second
+  // lies wholly past it.
+  let limit: UInt64 = 1 << 32
+  for (before, first) in [(limit - 16, limit - 4), (limit, limit + 8)] {
+    let rig = rig()
+    let far = DumpPartition(firstBlock: first, blockCount: partition.blockCount)
+    var setup = DumpSetup(device: .ufs, partition: far, extents: someExtents)
+    setup.ufs = { $0.blocksBefore = before }
+    setup.ufsAfter = {
+      #expect($0.longWrites > 0)
+      #expect(($0.longWrites < $0.writes) == (first < limit))
+    }
+    let run = runDump(setup, on: rig)
+    #expect(run.result == .written)
+    let seen = DumpPartition(firstBlock: first - before, blockCount: far.blockCount)
+    #expect(StoredDump(rig: rig, partition: seen, blockBytes: run.blockBytes).verified)
+  }
 }

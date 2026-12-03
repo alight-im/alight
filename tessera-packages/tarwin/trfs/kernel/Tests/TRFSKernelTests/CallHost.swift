@@ -17,9 +17,11 @@ import XCTest
 final class MemoryDisk: TrfsMedia {
   let blocks: UInt64
   var cells = [UInt64: Data]()
+  var reads = 0, writes = 0
   init(blocks: UInt64) { self.blocks = blocks }
   func read(_ block: UInt64, into dst: UnsafeMutableRawBufferPointer) -> Bool {
     guard block < blocks, dst.count == 4096 else { return false }
+    reads += 1
     if let cell = cells[block] {
       cell.copyBytes(to: dst)
     } else {
@@ -29,6 +31,7 @@ final class MemoryDisk: TrfsMedia {
   }
   func write(_ block: UInt64, from src: UnsafeRawBufferPointer) -> Bool {
     guard block < blocks, src.count == 4096 else { return false }
+    writes += 1
     cells[block] = Data(src)
     return true
   }
@@ -53,7 +56,13 @@ final class CallHost {
   var memories: [UInt64: UnsafeMutableRawBufferPointer] = [:]
   var containers: [String: SharedContainerLookup] = [:]
   var paths: [UInt64: String] = [:]
-  var mapped: Set<UInt64> = []
+  let memory: UnsafeMutablePointer<KernelFileMemory>
+  private(set) var disk: MemoryDisk! = nil
+  var diskReads: Int { disk.reads }
+  var diskWrites: Int { disk.writes }
+  /// What the kernel does when a file call asks for a file memory's changed
+  /// pages to be written back: a test with a pager sets it.
+  var flushMemory: ((UInt64) -> Bool)?
   var signalChanges = 0
   private var storage: [UnsafeMutableRawPointer] = []
 
@@ -71,8 +80,13 @@ final class CallHost {
   init(
     objects count: Int = 64, handles: Int = 64, userBytes: Int = 1 << 16, portSlots: Int = 16,
     bounce: Int = 8192, blocks: UInt64 = 1 << 16, watches: Int = 4, queueBytes: Int = 256,
-    fileSizeLimit: UInt64 = 1 << 30
+    fileSizeLimit: UInt64 = 1 << 30, versions: Int = 8
   ) {
+    memory = .allocate(capacity: 1)
+    let versionRecords = UnsafeMutableBufferPointer<FileMemoryRecord>.allocate(capacity: versions)
+    let versionIndex = UnsafeMutableBufferPointer<Int>.allocate(
+      capacity: max(1, versions).nextPowerOfTwo)
+    memory.initialize(to: KernelFileMemory(records: versionRecords, index: versionIndex)!)
     user = .allocate(byteCount: userBytes, alignment: 8)
     user.initializeMemory(as: UInt8.self, repeating: 0)
     objects = Host(objects: count, watches: watches, queueBytes: queueBytes)
@@ -109,6 +123,7 @@ final class CallHost {
       machine: Idle())!
     storage.append(UnsafeMutableRawPointer(slots.baseAddress!))
     let disk = MemoryDisk(blocks: blocks)
+    self.disk = disk
     let scratch = UnsafeMutableRawBufferPointer.allocate(byteCount: 4096, alignment: 8)
     storage.append(scratch.baseAddress!)
     var volume = TrfsVolume(media: disk, scratch: scratch)!
@@ -133,7 +148,7 @@ final class CallHost {
     KernelFileContext(
       calls: KernelCallContext(
         space: UnsafePointer(objects.space), process: process, machine: Machine(host: self)),
-      files: UnsafePointer(objects.files))
+      files: UnsafePointer(objects.files), memory: UnsafePointer(memory))
   }
 
   /// A Memory object of `bytes` bytes.
@@ -289,9 +304,7 @@ final class CallHost {
       host.mounted = consume taken
       return result
     }
-    func isUnmapped(volume: UInt64, object: UInt64, pages: Range<UInt64>) -> Bool {
-      !host.mapped.contains(object)
-    }
+    func flushFileMemory(_ memory: UInt64) -> Bool { host.flushMemory?(memory) ?? true }
     func copyMemory(
       _ memory: UnsafePointer<ObjectHeader>, offset: UInt64, bytes: UnsafeMutableRawBufferPointer,
       store: Bool
@@ -358,6 +371,17 @@ struct Caller {
     }
   }
 
+  /// The header a File handle names, as the memory calls pin it for a map.
+  mutating func header(of file: UInt64) -> UnsafePointer<ObjectHeader> {
+    namespace.context.calls.withRead { reader, lifecycle in
+      guard case .found(let grant) = reader.pinWithinEpoch(file, kind: TarwinKind.file, need: 0)
+      else { preconditionFailure("not a File handle") }
+      let header = grant.header
+      grant.drop { lifecycle.retire($0) }
+      return header
+    }
+  }
+
   /// The root Node of the mount, as the Namespace service gets it.
   mutating func root(rights: UInt64 = KernelFileSpace.nodeMaximumRights) -> UInt64 {
     namespace.context.mintRoot(
@@ -410,5 +434,13 @@ struct Caller {
 
   mutating func close(_ name: UInt64) -> Bool {
     call(TarwinCall.handleClose, [name]).status == 0
+  }
+}
+
+extension Int {
+  var nextPowerOfTwo: Int {
+    var value = 1
+    while value < self { value <<= 1 }
+    return value
   }
 }
