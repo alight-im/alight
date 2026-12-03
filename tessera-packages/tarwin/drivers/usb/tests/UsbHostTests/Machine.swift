@@ -13,6 +13,8 @@ import XCTest
 /// protocol, which is JSON by QEMU's definition).
 final class Machine: UsbDmaMemory, UsbDelay, @unchecked Sendable {
   struct Failure: Error { let reason: String }
+  /// A clock nobody waits on.
+  final class Still: UsbDelay { func wait(microseconds: UInt64) {} }
   private let process = Process(), input = Pipe(), output = Pipe()
   private var monitorIn: FileHandle?, monitorOut: FileHandle?
   private let folder: URL
@@ -72,10 +74,28 @@ final class Machine: UsbDmaMemory, UsbDelay, @unchecked Sendable {
     try configure(0x04, 0x6)
   }
   deinit { stop() }
+  private let stopped = Mutex(false)
+  /// Ends the emulator and reaps it directly. `Process.waitUntilExit` learns
+  /// of the exit through the run loop of the thread that launched the
+  /// process, which an asynchronous test may never be on again.
   func stop() {
-    if process.isRunning {
-      process.terminate()
-      process.waitUntilExit()
+    guard stopped.withLock({ done in
+      defer { done = true }
+      return !done
+    }) else { return }
+    let child = process.processIdentifier
+    if child > 0 {
+      // Asked first, so the emulator finishes the files it is writing.
+      kill(child, SIGTERM)
+      var status: Int32 = 0
+      var polls = 0
+      while true {
+        let reaped = waitpid(child, &status, WNOHANG)
+        if reaped == child || (reaped < 0 && errno != EINTR) { break }
+        polls += 1
+        if polls == 2000 { kill(child, SIGKILL) }
+        usleep(1000)
+      }
     }
     try? FileManager.default.removeItem(at: folder)
   }

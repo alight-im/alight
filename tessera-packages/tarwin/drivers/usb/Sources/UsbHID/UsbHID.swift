@@ -149,7 +149,8 @@ public struct UsbHIDDriver: ~Copyable {
   public var device: HIDInputDevice<UsbHIDTransport>
   private let controller: XHCIController
   private let slot: UInt8
-  private let endpoint: UInt8
+  /// The interrupt-IN endpoint the reports come from.
+  public let endpoint: UInt8
   private let reportBytes: Int
   /// Tag of this driver's interrupt-IN transfers, chosen by the owner so it
   /// can route completions.

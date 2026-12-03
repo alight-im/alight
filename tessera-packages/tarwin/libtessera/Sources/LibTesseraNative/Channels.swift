@@ -22,8 +22,11 @@ extension LibTessera {
   }
 
   /// Sends one message. The handles are moved: on success they belong to
-  /// the receiver, and on failure the kernel has closed them, so the caller
-  /// must not use them again either way.
+  /// the receiver. A write the kernel refuses for the channel handle itself
+  /// (`invalidHandle`, `wrongType`, `accessDenied`) or for the handle list
+  /// (a name that is invalid, repeated or lacks Transfer) leaves every
+  /// handle with the caller; any other failure (`shouldWait`, `peerClosed`,
+  /// a bad payload) has closed them.
   public mutating func channelWrite(
     _ channel: Handle, bytes: UnsafeRawBufferPointer,
     handles: UnsafeBufferPointer<Handle> = UnsafeBufferPointer(start: nil, count: 0)

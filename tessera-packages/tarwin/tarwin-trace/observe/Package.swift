@@ -7,7 +7,9 @@ import PackageDescription
 // trace and probe packages; `TarwinObserveSites` adapts the event types the
 // scheduler, system-call, block, file-system and power packages already raise;
 // `TarwinObserveNet` puts armed packet and endpoint filter probes behind the
-// network worker's filter sites.
+// network worker's filter sites. `TarwinObserveSites` also turns the
+// diagnostics the device, system-call and panic packages raise into section 35
+// reports on the kernel log.
 let package = Package(
   name: "TarwinObserve",
   platforms: [.macOS("26.0")],
@@ -24,6 +26,8 @@ let package = Package(
     .package(path: "../../tarwin-block"),
     .package(path: "../../tarwin-net"),
     .package(path: "../../tarwin-power"),
+    .package(path: "../../tarwin-device"),
+    .package(path: "../../tarwin-panic"),
     .package(path: "../../trfs"),
   ],
   targets: [
@@ -45,6 +49,8 @@ let package = Package(
         .product(name: "TarwinBlock", package: "tarwin-block"),
         .product(name: "TarwinBlockWire", package: "tarwin-block"),
         .product(name: "TarwinPower", package: "tarwin-power"),
+        .product(name: "TarwinDevice", package: "tarwin-device"),
+        .product(name: "TarwinPanic", package: "tarwin-panic"),
         .product(name: "TRFS", package: "trfs"),
         .product(name: "TarwinFsWire", package: "trfs"),
       ]),
@@ -84,6 +90,8 @@ let package = Package(
         .product(name: "TarwinBlock", package: "tarwin-block"),
         .product(name: "TarwinBlockWire", package: "tarwin-block"),
         .product(name: "TarwinPower", package: "tarwin-power"),
+        .product(name: "TarwinDevice", package: "tarwin-device"),
+        .product(name: "TarwinPanic", package: "tarwin-panic"),
         .product(name: "TRFS", package: "trfs"),
         .product(name: "TarwinFsWire", package: "trfs"),
       ],

@@ -112,3 +112,38 @@ and measure the polling operations on 16 and 4,096 CPUs) and
 `sh check-policy-profile.sh` for the non-allocating Embedded build on the
 three ISAs. No system call reaches these operations yet: Tarwin §10 assigns
 none (spec-audit open question 9), and no kernel composition pins the policy.
+
+## Devices in a transition (§26.3)
+
+The `TarwinPowerDevices` product connects system sleep and shutdown to the
+kernel's device registry and the DeviceKit manager.
+
+`DevicePowerPlane(registry:extra:devices:edges:index:)` builds the power
+plane of the registry's current revision into pinned storage: one node per
+device, each depending on its parent, plus the dependencies DeviceKit's
+platform services supply (`DevicePowerDependency`, by registry identifier).
+Build `SystemSleep` and `SystemShutdown` from its `nodes` and `dependencies`.
+A plane cannot be built while a hot-plug is being reconciled, and
+`isCurrent(registry)` is false once the registry has moved on: build a new
+plane and new controllers then, and admit no transition on a stale one.
+`node(of:)` finds a device's node in one probe run.
+
+`DeviceSleepDriver` asks the manager to suspend or resume one node and waits
+for the answer. A board's `SuspendPlatform` forwards `suspendDevice` and
+`resumeDevice` to `suspend(node:reason:link:)` and `resume(node:reason:link:)`;
+`DeviceManagerLink` is the composition's path to the manager (post a request,
+wait for the next answer until a Boot-clock deadline, report a request nobody
+answered). `DeviceSleepBudget` holds the board's two waits: all devices'
+suspension together, and one wait on a resume. A suspend that is not answered
+in time is withdrawn and fails the transition; a device that does not answer
+the withdrawal either is `lost` and is skipped until `reinstate(node:)`.
+`times` holds how long the device phases took, for the 300 ms bound of
+DeviceKit.md section 16.3.
+
+`WakeSourceRegistry.registerDeviceSource` registers an interrupt or network
+pattern only for a registry device marked wake-capable (§26.2).
+
+Every request touches one slot. `tests/TarwinPowerDevicesTests` measures a
+suspend and resume on planes of 64 and 4,096 devices and plane construction
+on 256 and 4,096. Run `SWIFTC=swiftc sh check-devices-profile.sh` for the
+non-allocating three-ISA object check.

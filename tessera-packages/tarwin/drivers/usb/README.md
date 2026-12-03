@@ -100,6 +100,28 @@ endpoint when the interface has one. `UsbHIDDriver` keeps one interrupt-IN
 transfer outstanding and delivers each report to the Input ring with the
 controller's frame time.
 
+## UsbHostDriver
+
+`XHCIHostDriver` is the DeviceKit driver (`Driver`, DeviceKit.md section
+8.2) for an xHCI controller's node. `start` takes the registers, DMA memory
+and interrupt from `UsbHostEnvironment` (the driver runtime's side), brings
+the controller up and publishes what is on the bus: a node per device and
+per interface, all under the controller's node. It registers `UsbHost` on
+its own node (`UsbHostEndpoint`: the device list, suspend and resume of one
+device), `UsbDevice` on interface and device nodes (`UsbDeviceEndpoint`:
+open a `UsbDeviceRing` session, say that requests wait on its ring, close
+it) and, for HID interfaces, which it binds itself, `Input`.
+`interruptDelivered()` brings the bus up to date, moves completions to
+their sessions and reports to their input rings, wakes the peers that
+sleep, and then completes the interrupt; it pumps only sessions with news.
+An unplugged device loses its nodes and sessions, and its endpoints answer
+`deviceRemoved` from then on. `suspend` puts the controller to sleep with
+the wake sources `armWake` allows, and `resume` restores it, asks HID
+devices for reports again and completes the interrupt that woke the
+system. Stopping halts the controller (`XHCIController.halt()`) and
+withdraws the nodes; a removed controller is not touched.
+`manifestEntry` is the driver's manifest entry.
+
 ## Tests
 
 `swift test --filter UsbHostTests`. `ControllerTests` drive QEMU's own xHCI
@@ -112,7 +134,10 @@ sent with what QEMU's WAV backend recorded; `DeviceRingTests` run the same
 devices through the ring transport, with clients that overreach, stop
 reading or corrupt the ring. The benchmarks are
 `testTransferCostStaysFlatAcrossRingWraps`,
-`testStreamCostStaysFlatAcrossRingWraps` and `testRingRequestCostStaysFlat`.
+`testStreamCostStaysFlatAcrossRingWraps`, `testRingRequestCostStaysFlat`
+and `testInterruptCostStaysFlat`. `DriverTests` run `XHCIHostDriver` through
+a `DriverContext` on the same machine: publication, a class driver's
+session, unplugging, sleep and wake, stop and removal.
 `HostileControllerTests` feed bring-up arbitrary registers and memory.
 
 QEMU's hub is a USB 1.1 hub, so USB 3 hubs and transaction translators are

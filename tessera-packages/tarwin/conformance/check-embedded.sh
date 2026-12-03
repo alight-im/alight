@@ -74,7 +74,7 @@ for target in aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-ea
         tarwin-ipc/Sources/TarwinIPCObservers \
         tarwin-hv/Sources/TarwinHV tarwin-hv/Sources/TarwinHVCalls \
         tarwin-probe/Sources/TarwinProbe tarwin-probe/Sources/TarwinProbeSecurity \
-        tarwin-trace/Sources/TarwinTrace \
+        tarwin-panic/Sources/TarwinPanic tarwin-trace/Sources/TarwinTrace \
         tarwin-trace/debug-image/Sources/TarwinDebugImage \
         tarwin-device/Sources/TarwinIoCompletion tarwin-device/Sources/TarwinDevice \
         tarwin-block/Sources/TarwinBlockWire tarwin-block/Sources/TarwinBlock \

@@ -73,7 +73,11 @@ measured hook overhead remain unverified. The kernel's observation points are no
 `tarwin-trace/observe`: it owns self-describing per-CPU trace ring regions shared with the trace
 service and the probe hook directory, and each kernel event is reported once to reach both the
 trace ring and the attached probe. Scheduler, block, file-system and power events are adapted from
-their packages' own event types.
+their packages' own event types. Kernel log entries now have one writer, `KernelLog`: any CPU
+logs through it into a self-describing ring region shared with the logger service, a disabled
+entry costs one comparison, and an entry that cannot be written is counted, never waited for.
+The device, bad-call-origin and panic diagnostics their packages raise are logged through it as
+section 35 reports.
 
 **Hypervisor interrupts:** Fixed nonallocating vGICv3 distributor/redistributor and ITS translation state now covers exact-affinity and deterministic 1-of-N SPI routing, per-CPU SGI/PPI state, LPI translation/acknowledgement/EOI and atomic ITS table transitions. x64 edge-triggered fixed and lowest-priority messages are decoded with reserved-field validation; APICv/AVIC posted-interrupt descriptors use the architectural vector map and outstanding-notification bit. Physical, broadcast, flat-logical and cluster-logical xAPIC destinations now select endpoints by architectural membership, including logical 0xff as the all-cluster broadcast; lowest-priority selection is verified under the controller lock, and hardware posting failure does not fall back through an uncertain ownership boundary. GICv3/ITS production routing remains composition work.
 
@@ -115,3 +119,5 @@ and production snapshot restore are not established.
 **Interrupt links:** PCI functions behind an ACPI interrupt link that firmware left disabled now get an interrupt: the kernel sets the link (`_SRS`) to the least loaded interrupt it offers and routes what the link then reports (decision DV-094). Links firmware enabled are left alone. Tested against ACPICA on fixture firmware, not on a machine.
 
 **Frozen processes and reclamation:** `tarwin-mm` now puts the pages of a frozen process first in line for reclamation (section 11.1, decision MM-189): `UserAddressSpace.setFrozen` marks them, and compression takes marked pages before any other whatever their age. A page used after the freeze leaves the line. The job layer does not call `setFrozen` yet, so nothing is marked on a running kernel.
+
+**Device suspend requests:** `tarwin-power` has a new product, `TarwinPowerDevices` (§26.3): the power plane built from the kernel device registry, the kernel's per-device suspend and resume requests to the DeviceKit manager with board-supplied waits, withdrawal of unanswered requests and measured device-phase times, and wake-source registration limited to wake-capable devices (decisions PW-049 to PW-053).

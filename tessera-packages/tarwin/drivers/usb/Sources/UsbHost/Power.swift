@@ -314,6 +314,23 @@ extension XHCIController {
     } catch { return .failure(error) }
   }
 
+  /// Stops the controller for good, for a driver that is leaving: it runs
+  /// no schedule, raises no interrupt and masters no memory afterwards.
+  /// Every later operation is refused; the next driver resets it.
+  public func halt() -> Result<Void, DriverError> {
+    guard !dead else { return .success(()) }
+    do throws(DriverError) {
+      let command = try read32(operational)
+      try write32(operational, command & ~(1 | 1 << 2))
+      try awaitRegister(operational + 0x04, mask: 1, equals: 1)
+      dead = true
+      return .success(())
+    } catch {
+      dead = true
+      return .failure(error)
+    }
+  }
+
   /// Wakes the controller. When it kept its state, devices are where they
   /// were: the ones `suspendController` suspended are resumed, a device
   /// that woke the system is reported as `wokeUp`, and what was unplugged
