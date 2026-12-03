@@ -10,6 +10,7 @@ let package = Package(
     .library(name: "NetFuzz", targets: ["NetFuzz"]),
     .library(name: "FileSystemFuzz", targets: ["FileSystemFuzz"]),
     .library(name: "HypervisorFuzz", targets: ["HypervisorFuzz"]),
+    .library(name: "RingPeerFuzz", targets: ["RingPeerFuzz"]),
     .library(name: "FuzzTargets", targets: ["FuzzTargets"]),
     .executable(name: "tarwin-fuzz", targets: ["tarwin-fuzz"]),
   ],
@@ -49,9 +50,11 @@ let package = Package(
         .product(name: "TarwinObject", package: "tarwin-object"),
         .product(name: "TarwinABI", package: "tarwin-syscall"),
         .product(name: "TarwinSyscall", package: "tarwin-syscall")]),
+    .target(name: "RingPeerFuzz",
+      dependencies: ["FuzzCore", .product(name: "TarwinIPC", package: "tarwin-ipc")]),
     .target(name: "FuzzTargets",
       dependencies: ["FuzzCore", "ImageFuzz", "SyscallEntryFuzz", "NetFuzz", "FileSystemFuzz",
-        "HypervisorFuzz"]),
+        "HypervisorFuzz", "RingPeerFuzz"]),
     .executableTarget(name: "tarwin-fuzz", dependencies: ["FuzzCore", "FuzzTargets"]),
     .testTarget(name: "FuzzCoreTests", dependencies: ["FuzzCore"], path: "tests/FuzzCoreTests"),
     .testTarget(
@@ -65,4 +68,6 @@ let package = Package(
       path: "tests/FileSystemFuzzTests"),
     .testTarget(name: "HypervisorFuzzTests", dependencies: ["FuzzCore", "HypervisorFuzz"],
       path: "tests/HypervisorFuzzTests"),
+    .testTarget(name: "RingPeerFuzzTests", dependencies: ["FuzzCore", "RingPeerFuzz"],
+      path: "tests/RingPeerFuzzTests"),
   ])

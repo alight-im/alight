@@ -208,10 +208,14 @@ The goals are measured by section 34.2; see §34.
   `FirmwareModel.swift:2`. §12.7: `SchedulerHeart.swift:200`. §12.8:
   `PowerAndBalance.swift:511`. §12.9: `PreemptionBudget.swift:17`. §12.10:
   `LazyExtendedVector.swift:3`.
-- Gaps: §12.11 targets are unmeasured (no target run). §25.8's "Core
-  scheduling: SMT siblings run threads of the same job or idle" is a
-  hardening flag only (`tarwin-security/Sources/TarwinSecurity/Hardening.swift:108`);
-  the scheduler has no sibling rule.
+- §25.8 core scheduling: sibling run queues share
+  `tarwin-sched/Sources/TarwinSched/CoreIsolation.swift:22` and apply
+  "same job or idle" at selection (`BootstrapCPU.admitToCore`, TS-101);
+  wake placement prefers a same-job core (`Placement.swift:38`).
+- Gaps: §12.11 targets are unmeasured (no target run). No kernel
+  composition yet attaches sibling queues to an isolated core from the
+  hardening flag (`tarwin-security/Sources/TarwinSecurity/Hardening.swift:108`)
+  and the firmware topology.
 
 ### §13 Virtual memory — Mechanism
 
@@ -234,8 +238,15 @@ The goals are measured by section 34.2; see §34.
 - §14.4: per-CPU caches and per-CPU page lists both take the §32 limit of
   4,096 CPUs (`AllocatorStructure.swift:36`, `BuddySet.swift`); page-list
   fallback to another CPU is indexed, not a walk of every CPU (MM-184).
-- To verify: §14.2 ("Virtual address ranges given to a zone are never reused
-  by another zone").
+- §14.2 ("Virtual address ranges given to a zone are never reused by another
+  zone"): small zones only ever gain slabs (`HeapZone.swift` `provision`;
+  no slab is returned or re-typed), and a retired large-object range is
+  reused only for the same complete type id (`BuddySet.swift`
+  `LargeObjectAllocator`). Covered by
+  `smallZonesNeverChangeTypeAndNeverDrainOnExhaustion` and
+  `perCPUBuddyReserveAndLargeGuardedAllocations`.
+- §14.1, §14.5: the object table's pointer index and the job ledger cost
+  the load factor however many objects and jobs have been freed (MM-185).
 
 ### §15 Synchronization — Mechanism
 
@@ -381,9 +392,15 @@ The goals are measured by section 34.2; see §34.
 - §24.3: device models under `tvmm/Sources/TVMM/` (`Vsock`, `FileSystem`,
   `Pmem`, `Iommu`, `Audio`, `Rtc`). §24.4: `Checkpoint.swift:43`,
   `MigrationWire.swift:3`.
-- Gaps: `tvmm` runs on Apple's Virtualization framework
-  (`tvmm/Sources/tvmm-cli/VZRunner.swift:4`), not on §23.3's API in a Tarwin
-  process (§24.1); §24.2's UEFI firmware with Secure Boot for other guests
+- §24.1: `tvmm/Sources/TVMM/NativeHypervisor.swift` is the vCPU backend over
+  §23.3's calls (exit-record decode, register sets 0 to 2, per-vCPU run loop
+  into `TvmmMachineRuntime.service`), tested against a model of the kernel's
+  side of the contract.
+- Gaps: the `tvmm` executable still runs on Apple's Virtualization framework
+  (`tvmm/Sources/tvmm-cli/VZRunner.swift:4`); the native backend's
+  `TvmmHypervisorPort` has no LibTessera binding and no guest has run through
+  it on Tarwin (§24.1); x64 guests need a system-register set the kernel does
+  not yet define; §24.2's UEFI firmware with Secure Boot for other guests
   has no source match in `tvmm`; Venus (§24.3) is absent;
   §24.5 Android has hosted tests only.
 

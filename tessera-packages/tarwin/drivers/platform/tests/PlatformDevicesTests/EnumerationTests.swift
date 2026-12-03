@@ -1,0 +1,420 @@
+import PlatformDevices
+import TarwinDeviceKit
+import XCTest
+
+final class EnumerationTests: XCTestCase {
+  private func tree() -> TreeNode {
+    TreeNode(
+      name: "",
+      properties: [
+        ("compatible", TreeNode.strings(["acme,board"])), ("model", TreeNode.strings(["Acme One"])),
+        ("#address-cells", TreeNode.cells([2])), ("#size-cells", TreeNode.cells([2])),
+        ("interrupt-parent", TreeNode.cells([7])),
+      ],
+      children: [
+        TreeNode(
+          name: "intc@8000000",
+          properties: [
+            ("compatible", TreeNode.strings(["acme,intc"])), ("phandle", TreeNode.cells([7])),
+            ("#interrupt-cells", TreeNode.cells([3])),
+            ("reg", TreeNode.cells([0, 0x800_0000, 0, 0x1_0000])),
+          ]),
+        TreeNode(
+          name: "pic@9000000",
+          properties: [
+            ("compatible", TreeNode.strings(["acme,pic"])), ("phandle", TreeNode.cells([9])),
+            ("#interrupt-cells", TreeNode.cells([1])),
+          ]),
+        TreeNode(
+          name: "soc",
+          properties: [
+            ("compatible", TreeNode.strings(["simple-bus"])),
+            ("#address-cells", TreeNode.cells([1])), ("#size-cells", TreeNode.cells([1])),
+            // Child 0x1000_0000.. sits at CPU 0x4_0000_0000..
+            ("ranges", TreeNode.cells([0x1000_0000, 4, 0, 0x100_0000])),
+          ],
+          children: [
+            TreeNode(
+              name: "rtc@10001000",
+              properties: [
+                ("compatible", TreeNode.strings(["acme,rtc-v2", "arm,pl031", "arm,primecell"])),
+                ("reg", TreeNode.cells([0x1000_1000, 0x1000])),
+                ("interrupts", TreeNode.cells([0, 2, 4])), ("wakeup-source", []),
+              ]),
+            TreeNode(
+              name: "bridge@10100000",
+              properties: [
+                ("#address-cells", TreeNode.cells([1])), ("#size-cells", TreeNode.cells([1])),
+                ("ranges", TreeNode.cells([0, 0x1010_0000, 0x1000])),
+              ],
+              children: [
+                TreeNode(
+                  name: "uart@100",
+                  properties: [
+                    ("compatible", TreeNode.strings(["ns16550a"])),
+                    ("reg", TreeNode.cells([0x100, 0x100])),
+                    ("interrupts-extended", TreeNode.cells([9, 5, 7, 0, 3, 1])),
+                  ])
+              ]),
+            TreeNode(
+              name: "outside@20000000",
+              properties: [
+                ("compatible", TreeNode.strings(["acme,unmapped"])),
+                ("reg", TreeNode.cells([0x2000_0000, 0x1000])),
+              ]),
+            TreeNode(
+              name: "i2c@10002000",
+              properties: [
+                ("compatible", TreeNode.strings(["acme,i2c"])),
+                ("reg", TreeNode.cells([0x1000_2000, 0x100])),
+                ("#address-cells", TreeNode.cells([1])), ("#size-cells", TreeNode.cells([0])),
+              ],
+              children: [
+                TreeNode(
+                  name: "sensor@48",
+                  properties: [
+                    ("compatible", TreeNode.strings(["acme,thermo"])), ("reg", TreeNode.cells([0x48])),
+                  ])
+              ]),
+            TreeNode(
+              name: "dead@10003000",
+              properties: [
+                ("compatible", TreeNode.strings(["acme,dead"])),
+                ("status", TreeNode.strings(["disabled"])),
+              ],
+              children: [
+                TreeNode(name: "child", properties: [("compatible", TreeNode.strings(["acme,orphan"]))])
+              ]),
+          ]),
+      ])
+  }
+
+  func testDeviceTreeNodesCarryTranslatedResourcesAndTheirIdentities() throws {
+    let inventory = try platformInventory(.deviceTree(tree().flattened())).get()
+    XCTAssertEqual(
+      inventory.nodes.map(\.path),
+      [
+        "/", "/intc@8000000", "/pic@9000000", "/soc", "/soc/rtc@10001000",
+        "/soc/bridge@10100000/uart@100", "/soc/outside@20000000", "/soc/i2c@10002000",
+        "/soc/i2c@10002000/sensor@48",
+      ])
+    let clock = try XCTUnwrap(inventory.node(at: "/soc/rtc@10001000"))
+    XCTAssertEqual(
+      clock.resources,
+      [
+        .memory(base: 0x4_0000_1000, length: 0x1000),
+        .interruptCells(parent: 7, cells: [0, 2, 4]),
+      ])
+    XCTAssertEqual(clock.parentPath, "/soc")
+    XCTAssertEqual(clock.description.properties["power.wakeCapable"], .bool(true))
+    XCTAssertEqual(clock.description.properties["dt.path"], .string("/soc/rtc@10001000"))
+    XCTAssertEqual(inventory.node(at: "/")?.description.properties["dt.model"], .string("Acme One"))
+    // Two levels of ranges, and interrupts on two controllers with their own
+    // specifier widths. The node's nearest listed ancestor is the bus above
+    // the undescribed bridge.
+    let serial = try XCTUnwrap(inventory.node(at: "/soc/bridge@10100000/uart@100"))
+    XCTAssertEqual(
+      serial.resources,
+      [
+        .memory(base: 0x4_0010_0100, length: 0x100), .interruptCells(parent: 9, cells: [5]),
+        .interruptCells(parent: 7, cells: [0, 3, 1]),
+      ])
+    XCTAssertEqual(serial.parentPath, "/soc")
+    XCTAssertEqual(inventory.children(of: "/soc").map(\.description.name).first, "rtc@10001000")
+    // An address the bus does not map, and an address on a bus that is not
+    // memory at all, are not register blocks.
+    XCTAssertEqual(inventory.node(at: "/soc/outside@20000000")?.resources, [])
+    XCTAssertEqual(inventory.node(at: "/soc/i2c@10002000/sensor@48")?.resources, [])
+    XCTAssertNil(inventory.node(at: "/soc/dead@10003000/child"))
+
+    // A driver naming a fallback identity matches, less specifically than
+    // one naming the device itself.
+    func rank(_ identity: String) -> Int? {
+      let dictionary = MatchDictionary(
+        forms: [("dt.compatible", .scalar(.string(identity)))], score: 100)!
+      let found = inventory.candidates(for: dictionary)
+      XCTAssertLessThanOrEqual(found.count, 1)
+      XCTAssertEqual(found.first?.node.path, found.isEmpty ? nil : "/soc/rtc@10001000")
+      return found.first?.rank
+    }
+    XCTAssertEqual(rank("acme,rtc-v2"), 0)
+    XCTAssertEqual(rank("arm,pl031"), 1)
+    XCTAssertEqual(rank("arm,primecell"), 2)
+    XCTAssertNil(rank("arm,pl011"))
+    let family = MatchDictionary(forms: [("dt.compatible", .prefix("acme,"))], score: 1)!
+    XCTAssertEqual(inventory.candidates(for: family).count, 7)
+    XCTAssertEqual(inventory.nodes(answeringTo: "ns16550a").map(\.path), [serial.path])
+  }
+
+  func testBrokenDeviceTreesAreRefusedWhole() {
+    let good = tree().flattened()
+    XCTAssertNotNil(try? deviceTreePlatformNodes(good).get())
+    var magic = good
+    magic[0] = 0
+    XCTAssertEqual(platformInventory(.deviceTree(magic)).failure, .deviceTree(.notADeviceTree))
+    XCTAssertEqual(platformInventory(.deviceTree([])).failure, .deviceTree(.notADeviceTree))
+    var version = good
+    version[23] = 3
+    XCTAssertEqual(platformInventory(.deviceTree(version)).failure, .deviceTree(.unsupportedVersion))
+    // Truncation anywhere, and every single corrupted byte, is either
+    // refused or read as some tree; it never traps and never reads outside.
+    for length in stride(from: 0, to: good.count, by: 7) {
+      _ = deviceTreePlatformNodes(Array(good[..<length]))
+    }
+    XCTAssertNil(try? deviceTreePlatformNodes(Array(good.dropLast(4))).get())
+    var generator = Generator(state: 22)
+    for _ in 0..<4000 {
+      var bent = good
+      for _ in 0..<Int.random(in: 1...4, using: &generator) {
+        bent[Int.random(in: 0..<bent.count, using: &generator)] = UInt8.random(in: 0...255, using: &generator)
+      }
+      if case .success(let nodes) = deviceTreePlatformNodes(bent) {
+        XCTAssertLessThanOrEqual(nodes.count, PlatformLimits.nodes)
+      }
+    }
+  }
+
+  private func acpiTable() -> [UInt8] {
+    // A _CRS template: ports 0x70..0x77, IRQ 8, a fixed 32-bit memory block
+    // and an extended level/low/shared interrupt.
+    let template: [UInt8] =
+      [0x47, 0x01, 0x70, 0x00, 0x70, 0x00, 0x01, 0x08, 0x22, 0x00, 0x01]
+      + [0x86, 0x09, 0x00, 0x01, 0x00, 0x00, 0xd0, 0xfe, 0x00, 0x04, 0x00, 0x00]
+      + [0x89, 0x06, 0x00, 0x0d, 0x01, 0x2a, 0x00, 0x00, 0x00] + [0x79, 0x00]
+    return AML.table([
+      AML.name("BOOT", AML.integer(0)),
+      AML.scope(
+        "\\_SB_",
+        [
+          AML.method("_INI", [AML.store(AML.integer(1), AML.call("BOOT"))]),
+          AML.device(
+            "PCI0",
+            [
+              AML.name("_HID", AML.eisa("PNP0A08")), AML.name("_CID", AML.eisa("PNP0A03")),
+              AML.name("_UID", AML.integer(0)),
+              AML.device(
+                "ISA_",
+                [
+                  AML.name("_ADR", AML.integer(0x1f_0000)),
+                  AML.device(
+                    "RTC_",
+                    [
+                      AML.name("_HID", AML.eisa("PNP0B00")),
+                      // Present only once the system bus was initialized.
+                      AML.method(
+                        "_STA",
+                        [AML.if(AML.call("BOOT"), [AML.return(AML.integer(0x0f))]),
+                          AML.return(AML.integer(0))]),
+                      AML.name("TMPL", AML.buffer(template)),
+                      // The memory base is patched in at run time, as real
+                      // firmware does.
+                      AML.method(
+                        "_CRS",
+                        [
+                          AML.createDWordField(AML.call("TMPL"), byte: 15, "BASE"),
+                          AML.store(AML.integer(0xfed0_2000), AML.call("BASE")),
+                          AML.return(AML.call("TMPL")),
+                        ]),
+                      AML.name("_PRW", AML.list([AML.integer(8), AML.integer(4)])),
+                    ]),
+                ]),
+            ]),
+          AML.device(
+            "GONE",
+            [
+              AML.name("_HID", AML.string("ACME0001")), AML.name("_STA", AML.integer(0)),
+              AML.device("KID_", [AML.name("_HID", AML.string("ACME0002"))]),
+            ]),
+          // Not present but functioning: a container whose children count.
+          AML.device(
+            "BOX_",
+            [
+              AML.name("_HID", AML.string("ACME0003")), AML.name("_STA", AML.integer(0x08)),
+              AML.device(
+                "IN__",
+                [
+                  AML.name("_HID", AML.string("ACME0004")),
+                  AML.name("_CID", AML.list([AML.string("ACME00FF"), AML.eisa("PNP0C02")])),
+                  AML.name("_UID", AML.string("left")),
+                ]),
+            ]),
+          AML.device(
+            "BAD_",
+            [AML.name("_HID", AML.string("ACME0005")), AML.method("_STA", [AML.return(AML.call("NOPE"))])]),
+        ]),
+    ])
+  }
+
+  func testACPIDevicesArePublishedAsFirmwareInitializationWouldSeeThem() throws {
+    let inventory = try platformInventory(.acpi(definitionBlocks: [acpiTable()])).get()
+    XCTAssertEqual(
+      inventory.nodes.map(\.path), ["\\_SB_.PCI0", "\\_SB_.PCI0.ISA_.RTC_", "\\_SB_.BOX_.IN__"])
+    let clock = try XCTUnwrap(inventory.node(at: "\\_SB_.PCI0.ISA_.RTC_"))
+    XCTAssertEqual(clock.description.name, "RTC")
+    XCTAssertEqual(clock.description.properties["acpi.hid"], .string("PNP0B00"))
+    XCTAssertEqual(clock.description.properties["power.wakeCapable"], .bool(true))
+    XCTAssertEqual(clock.parentPath, "\\_SB_.PCI0")
+    XCTAssertEqual(
+      clock.resources,
+      [
+        .ports(base: 0x70, length: 8),
+        .interrupt(number: 8, trigger: .edge, activeLow: false, shared: false),
+        .memory(base: 0xfed0_2000, length: 0x400),
+        .interrupt(number: 42, trigger: .level, activeLow: true, shared: true),
+      ])
+    let bridge = try XCTUnwrap(inventory.node(at: "\\_SB_.PCI0"))
+    XCTAssertEqual(bridge.identities, ["PNP0A08", "PNP0A03"])
+    XCTAssertEqual(bridge.description.properties["acpi.uid"], .u64(0))
+    XCTAssertEqual(inventory.addressed.map(\.path), ["\\_SB_.PCI0.ISA_"])
+    XCTAssertEqual(inventory.addressed.first?.address, 0x1f_0000)
+    let inner = try XCTUnwrap(inventory.node(at: "\\_SB_.BOX_.IN__"))
+    XCTAssertNil(inner.parentPath)
+    XCTAssertEqual(inner.description.properties["acpi.uid"], .string("left"))
+    // The device whose status cannot be evaluated is reported, not guessed.
+    XCTAssertEqual(inventory.diagnostics.map(\.subject), ["\\_SB_.BAD_._STA"])
+    XCTAssertEqual(inventory.diagnostics.first?.error, .undefined("NOPE"))
+
+    func ranks(_ key: String, _ identity: String) -> [String: Int] {
+      let dictionary = MatchDictionary(forms: [(key, .scalar(.string(identity)))], score: 10)!
+      var out: [String: Int] = [:]
+      for found in inventory.candidates(for: dictionary) { out[found.node.path] = found.rank }
+      return out
+    }
+    XCTAssertEqual(ranks("acpi.hid", "PNP0A08"), ["\\_SB_.PCI0": 0])
+    XCTAssertEqual(ranks("acpi.cid", "PNP0A03"), ["\\_SB_.PCI0": 1])
+    XCTAssertEqual(ranks("acpi.cid", "PNP0C02"), ["\\_SB_.BOX_.IN__": 2])
+    XCTAssertEqual(ranks("acpi.hid", "PNP0A03"), [:])
+    XCTAssertEqual(ranks("acpi.hid", "ACME0001"), [:])
+  }
+
+  func testResourceTemplatesAreDecodedOrRefused() {
+    // QWord memory, DWord I/O, a bus-number range (skipped) and a vendor
+    // descriptor (skipped) before the end tag.
+    func address(_ tag: UInt8, type: UInt8, width: Int, base: UInt64, length: UInt64) -> [UInt8] {
+      func little(_ value: UInt64) -> [UInt8] { (0..<width).map { UInt8(value >> UInt64($0 * 8) & 0xff) } }
+      let body =
+        [type, 0x0c, 0x00] + little(0) + little(base) + little(base + length - 1) + little(0)
+        + little(length)
+      return [tag, UInt8(body.count), 0] + body
+    }
+    let template =
+      address(0x8a, type: 0, width: 8, base: 0x80_0000_0000, length: 0x1_0000_0000)
+      + address(0x87, type: 1, width: 4, base: 0xc000, length: 0x100)
+      + address(0x88, type: 2, width: 2, base: 0, length: 0x100) + [0x84, 0x02, 0x00, 0xaa, 0xbb]
+      + [0x79, 0x00]
+    XCTAssertEqual(
+      acpiResources(template)?.resources,
+      [.memory(base: 0x80_0000_0000, length: 0x1_0000_0000), .ports(base: 0xc000, length: 0x100)])
+    XCTAssertNil(acpiResources(Array(template.dropLast(2))))
+    XCTAssertNil(acpiResources(Array(template.prefix(20))))
+    var generator = Generator(state: 5)
+    for _ in 0..<20_000 {
+      let bytes = (0..<Int.random(in: 0...64, using: &generator)).map { _ in
+        UInt8.random(in: 0...255, using: &generator)
+      }
+      _ = acpiResources(bytes)
+    }
+  }
+
+  func testHostileDefinitionBlocksNeverTrapOrRunAway() {
+    var generator = Generator(state: 1)
+    let good = acpiTable()
+    var loadedSomething = 0
+    for round in 0..<3000 {
+      var table = good
+      if round % 3 == 0 {
+        // Pure noise behind a valid header.
+        for index in 36..<table.count { table[index] = UInt8.random(in: 0...255, using: &generator) }
+      } else {
+        for _ in 0..<Int.random(in: 1...6, using: &generator) {
+          table[Int.random(in: 36..<table.count, using: &generator)] = UInt8.random(
+            in: 0...255, using: &generator)
+        }
+      }
+      table[9] = 0
+      table[9] = 0 &- table.reduce(0, &+)
+      if let inventory = try? platformInventory(.acpi(definitionBlocks: [table]), host: MemoryHost()).get() {
+        loadedSomething += inventory.nodes.isEmpty ? 0 : 1
+        XCTAssertLessThanOrEqual(inventory.nodes.count, PlatformLimits.nodes)
+      }
+    }
+    // The mutations were mild enough that the walk really ran on many.
+    XCTAssertGreaterThan(loadedSomething, 100)
+  }
+
+  func testEnumerationCostPerDeviceDoesNotGrowWithTheMachine() throws {
+    func machine(_ count: Int) -> (tree: [UInt8], table: [UInt8]) {
+      var soc = TreeNode(
+        name: "soc",
+        properties: [
+          ("compatible", TreeNode.strings(["simple-bus"])), ("#address-cells", TreeNode.cells([2])),
+          ("#size-cells", TreeNode.cells([2])), ("ranges", []),
+        ])
+      var devices: [AML.Code] = []
+      for index in 0..<count {
+        soc.children.append(
+          TreeNode(
+            name: "dev@\(index)",
+            properties: [
+              ("compatible", TreeNode.strings(["acme,dev\(index % 50)", "acme,dev"])),
+              ("reg", TreeNode.cells([0, UInt32(index) << 12, 0, 0x1000])),
+            ]))
+        let name = "D" + String(String(index + 0x1000, radix: 16).uppercased().suffix(3))
+        devices.append(
+          AML.device(
+            name,
+            [
+              AML.name("_HID", AML.string("ACME\(1000 + index % 50)")),
+              AML.name("_UID", AML.integer(UInt64(index))),
+              AML.method("_STA", [AML.return(AML.integer(0x0f))]),
+              AML.name("_CRS", AML.buffer([0x86, 0x09, 0x00, 0x01, 0, 0, 0, 0xfe, 0, 0x10, 0, 0, 0x79, 0])),
+            ]))
+      }
+      let root = TreeNode(
+        name: "",
+        properties: [("#address-cells", TreeNode.cells([2])), ("#size-cells", TreeNode.cells([2]))],
+        children: [soc])
+      return (root.flattened(), AML.table([AML.scope("\\_SB_", devices)]))
+    }
+    func seconds(_ body: () throws -> Void) rethrows -> Double {
+      var best = Double.infinity
+      for _ in 0..<3 {
+        let start = DispatchTime.now().uptimeNanoseconds
+        try body()
+        best = min(best, Double(DispatchTime.now().uptimeNanoseconds - start) / 1e9)
+      }
+      return best
+    }
+    let small = machine(400), large = machine(3200)
+    var counts: [Int] = []
+    let treeSmall = try seconds { counts.append(try platformInventory(.deviceTree(small.tree)).get().nodes.count) }
+    let treeLarge = try seconds { counts.append(try platformInventory(.deviceTree(large.tree)).get().nodes.count) }
+    let tableSmall = try seconds {
+      counts.append(try platformInventory(.acpi(definitionBlocks: [small.table])).get().nodes.count)
+    }
+    let tableLarge = try seconds {
+      counts.append(try platformInventory(.acpi(definitionBlocks: [large.table])).get().nodes.count)
+    }
+    XCTAssertEqual(Set(counts), [401, 3201, 400, 3200])
+    let inventory = try platformInventory(.deviceTree(large.tree)).get()
+    let dictionary = MatchDictionary(forms: [("dt.compatible", .scalar(.string("acme,dev7")))], score: 1)!
+    var found = 0
+    let lookup = seconds { for _ in 0..<1000 { found = inventory.candidates(for: dictionary).count } }
+    XCTAssertEqual(found, 64)
+    print(
+      "device tree: \(treeSmall / 400 * 1e6) then \(treeLarge / 3200 * 1e6) microseconds a node;",
+      "ACPI: \(tableSmall / 400 * 1e6) then \(tableLarge / 3200 * 1e6) microseconds a device;",
+      "identity lookup among 3200: \(lookup / 1000 * 1e6) microseconds")
+    // Eight times the devices may not cost more than eight times, with room
+    // for noise on a shared machine.
+    XCTAssertLessThan(treeLarge / 3200, treeSmall / 400 * 3)
+    XCTAssertLessThan(tableLarge / 3200, tableSmall / 400 * 3)
+  }
+}
+
+extension Result {
+  var failure: Failure? {
+    if case .failure(let error) = self { return error }
+    return nil
+  }
+}

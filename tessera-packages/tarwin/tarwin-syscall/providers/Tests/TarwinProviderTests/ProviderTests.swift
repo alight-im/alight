@@ -2078,7 +2078,7 @@ final class ProviderTests: XCTestCase {
     // and the 4 KiB cap.
     XCTAssertEqual(invoke(TarwinCall.nodeLookup, [11, 0x2000, 5, 0, 22, 33]).status, 0)
     XCTAssertEqual(calls.context.preflights.last?.0, 11)
-    XCTAssertEqual(calls.context.preflights.last?.1, 11)
+    XCTAssertEqual(calls.context.preflights.last?.1, UInt64(TarwinKind.node))
     XCTAssertEqual(calls.context.preflights.last?.2, 0)
     XCTAssertEqual(calls.context.preflights.last?.3, 22)
     XCTAssertEqual(invoke(TarwinCall.nodeLookup, [11, 0x2000, 4097, 0, 22, 33]).code, 1)

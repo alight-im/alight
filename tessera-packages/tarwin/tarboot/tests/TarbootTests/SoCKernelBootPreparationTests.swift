@@ -1,3 +1,4 @@
+import KCore
 import Tarboot
 import TarwinBoot
 
@@ -265,4 +266,70 @@ private func withSoCKernelBootResult(
   #expect(refusedRole == .initProcess)
   #expect(events == ["signature"])
   #expect(memory[0x26000...].allSatisfy { $0 == 0xa5 })
+}
+
+private struct SoCTransferPhysicalMemory: ByteSource {
+  var bytes: [UInt8]
+
+  func byteCount() -> UInt64 { UInt64(bytes.count) }
+  func byteAt(_ offset: UInt64) -> UInt8 { bytes[Int(offset)] }
+  mutating func put64(_ offset: UInt64, _ value: UInt64) {
+    for i in 0..<8 { bytes[Int(offset) + i] = UInt8(truncatingIfNeeded: value >> (i * 8)) }
+  }
+}
+
+@Test func soCKernelBootTransfersOnlyThroughTheLiveEntryStateProof() {
+  let fixture = SoCPreparationFixture()
+  var events: [String] = []
+  var memory: [UInt8] = []
+  var prepared: PreparedSoCKernelBoot?
+  withSoCKernelBootResult(fixture, events: &events, memory: &memory) { result in
+    if case .prepared(let value) = result { prepared = value }
+  }
+  guard let prepared else {
+    Issue.record("expected prepared raw-SoC kernel boot")
+    return
+  }
+  let handoff = prepared.handoff
+  let tbib = prepared.bootInformation.base
+
+  // Identity tables over the first 2 MiB, as a raw x64 payload would own.
+  var physical = SoCTransferPhysicalMemory(bytes: [UInt8](repeating: 0, count: 0x20_0000))
+  physical.put64(0x1000, 0x2000 | 3)
+  physical.put64(0x2000, 0x3000 | 3)
+  physical.put64(0x3000, 0x4000 | 3)
+  for i in 0..<512 { physical.put64(0x4000 + UInt64(i * 8), UInt64(i * 0x1000) | 3) }
+  func evidence(rdi: UInt64) -> X64KernelEntryEvidence {
+    X64KernelEntryEvidence(
+      cr0: 1 | (1 << 31), cr3: 0x1000, cr4: 0,
+      efer: (1 << 8) | (1 << 10), rflags: 2,
+      rdi: rdi, tbibPhysical: tbib, codeSegmentIs64Bit: true)
+  }
+
+  var entered: (entry: UInt64, tbib: UInt64)?
+  let result = transferX64MeasuredKernel(
+    handoff: handoff, processorHold: soCSingleX64ProcessorHold(),
+    evidence: evidence(rdi: tbib), physicalMemory: physical
+  ) { entry, block in
+    entered = (entry, block)
+    return true
+  }
+  #expect(result == .transferEntered)
+  #expect(entered?.entry == prepared.installed.entryPhysical)
+  #expect(entered?.tbib == tbib)
+
+  // A boot-information register that does not name the published block, or a
+  // proof for another architecture, never reaches the transfer boundary.
+  var reached = false
+  #expect(transferX64MeasuredKernel(
+    handoff: handoff, processorHold: soCSingleX64ProcessorHold(),
+    evidence: evidence(rdi: tbib + 4096), physicalMemory: physical
+  ) { _, _ in reached = true; return true } == .refused)
+  #expect(transferAArch64MeasuredKernel(
+    handoff: handoff, processorHold: soCSingleX64ProcessorHold(),
+    evidence: AArch64KernelEntryEvidence(
+      currentEL: 8, sctlrEL2: 0, daif: 0x3c0, x0: tbib, tbibPhysical: tbib),
+    cacheCleanToPointOfCoherency: { _ in reached = true; return true }
+  ) { _, _ in reached = true; return true } == .refused)
+  #expect(!reached)
 }

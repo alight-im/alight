@@ -1,0 +1,283 @@
+// §24.1: tvmm on Tarwin's own hypervisor. This is the native backend the
+// machine runtime's `TvmmCpuBackend` boundary was drawn for: one vCPU handle
+// driven through the §23.3 calls, its fixed exit record decoded into
+// `TvmmCpuExit`, and each completion expressed in the three register sets
+// the kernel defines (integer bank, program state, exit completion).
+//
+// `TvmmHypervisorPort` is the system-call binding. On Tarwin it is LibTessera's
+// five `VirtualCpu` calls; hosted tests pass a model of the kernel's side of
+// the same contract. Nothing here links kernel internals.
+
+public enum TvmmRegisterSet {
+  public static let integer: UInt64 = 0
+  /// Two words: program counter, flags.
+  public static let program: UInt64 = 1
+  /// One word: the value the stopped load, port input or register read returns.
+  public static let completion: UInt64 = 2
+}
+
+/// The §23.3 `VirtualCpu` calls for one process. Every method is one system
+/// call; false or nil is the call's error return, with nothing changed.
+public protocol TvmmHypervisorPort: AnyObject {
+  func registers(cpu: UInt64, set: UInt64, into words: UnsafeMutableBufferPointer<UInt64>) -> Bool
+  func setRegisters(cpu: UInt64, set: UInt64, from words: UnsafeBufferPointer<UInt64>) -> Bool
+  /// Enter the guest on the calling thread; fills the twelve-word exit record.
+  func run(cpu: UInt64, exit words: UnsafeMutableBufferPointer<UInt64>) -> Bool
+  func requestExit(cpu: UInt64) -> Bool
+}
+
+public enum TvmmExitWire {
+  public static let wordCount = 12
+
+  /// Decode the kernel's fixed exit record: 0 reason, 1 address, 2 width,
+  /// 3 flags (bit 0 write), 4 data, 5 target register, 6 port, 7 port width
+  /// and flags, 8 port count, 9 port memory address, 10 scalar OUT data,
+  /// 11 hypercall kind, immediate and AArch32 bit. Any word the reason does
+  /// not define must be zero; a record that is not exactly one the kernel
+  /// can produce is refused rather than partially trusted.
+  public static func decode(_ words: UnsafeBufferPointer<UInt64>) -> TvmmCpuExit? {
+    guard words.count == wordCount, words[3] <= 1 else { return nil }
+    let reason: TvmmCpuExitReason
+    switch words[0] {
+    case 1: reason = .mmio
+    case 2: reason = .portIo
+    case 3: reason = .hypercall
+    case 4: reason = .systemRegister
+    case 5: reason = .wait
+    case 6: reason = .exception
+    case 7: reason = .debug
+    case 8: reason = .shutdown
+    case 9: reason = .reset
+    case 10: reason = .canceled
+    default: return nil
+    }
+
+    var port: TvmmPortIOExit?
+    if reason == .portIo {
+      let flags = words[7]
+      guard words[6] <= 0xffff, flags >> 12 == 0, flags & 0xf8 == 0 else { return nil }
+      guard
+        let decoded = TvmmPortIOExit(
+          port: UInt16(words[6]), width: UInt8(flags & 7), input: flags & (1 << 8) != 0,
+          string: flags & (1 << 9) != 0, repeated: flags & (1 << 10) != 0,
+          immediatePort: flags & (1 << 11) != 0, count: words[8], memoryAddress: words[9],
+          data: words[10])
+      else { return nil }
+      port = decoded
+    } else {
+      guard words[6] == 0, words[7] == 0, words[8] == 0, words[9] == 0, words[10] == 0 else {
+        return nil
+      }
+    }
+
+    var hypercall: TvmmHypercallExit?
+    if reason == .hypercall {
+      let word = words[11]
+      let kind: TvmmHypercallKind
+      switch word & 0xff {
+      case 1: kind = .hvc
+      case 2: kind = .vmcall
+      case 3: kind = .vmmcall
+      case 4: kind = .sbiEcall
+      default: return nil
+      }
+      guard word & 0x7fff_ffff_ff00_0000 == 0,
+        let decoded = TvmmHypercallExit(
+          kind: kind, immediate: (word >> 8) & 0xffff, aarch32: word >> 63 != 0)
+      else { return nil }
+      hypercall = decoded
+    } else {
+      guard words[11] == 0 else { return nil }
+    }
+
+    return TvmmCpuExit(
+      reason: reason, address: words[1], width: words[2], write: words[3] == 1,
+      data: words[4], registerIndex: words[5], portIO: port, hypercall: hypercall)
+  }
+}
+
+/// One vCPU on the native hypervisor. Owned by the thread that created the
+/// vCPU handle; every method runs on tvmm's serialized machine lane while the
+/// vCPU is stopped, except `requestExit`, which any thread may call.
+public final class TvmmNativeCpu: TvmmCpuBackend, TvmmInitialBootCpuBackend {
+  public let architecture: MachineCpuArchitecture
+  public let handle: UInt64
+  public let index: Int
+  private let port: any TvmmHypervisorPort
+  /// The integer bank while the vCPU is stopped; dropped across every entry.
+  private var bank: [UInt64]?
+  private var bankDirty = false
+  /// Powered on: boot CPUs after `prepareInitialBoot`, others after CPU_ON.
+  public private(set) var started = false
+
+  public init(
+    architecture: MachineCpuArchitecture, handle: UInt64, index: Int, port: any TvmmHypervisorPort
+  ) {
+    self.architecture = architecture
+    self.handle = handle
+    self.index = index
+    self.port = port
+  }
+
+  private var integerCount: Int { architecture == .x64 ? 16 : 32 }
+
+  /// The entry flags of a freshly started CPU: the architecture's kernel
+  /// mode with interrupts masked.
+  private var entryFlags: UInt64 {
+    switch architecture {
+    case .aarch64: return 0x3c5  // EL1h, DAIF masked
+    case .x64: return 0x2
+    case .rv64: return 1 << 8  // VS-mode
+    }
+  }
+
+  private func loadBank() -> Bool {
+    if bank != nil { return true }
+    var words = [UInt64](repeating: 0, count: integerCount)
+    let ok = words.withUnsafeMutableBufferPointer {
+      port.registers(cpu: handle, set: TvmmRegisterSet.integer, into: $0)
+    }
+    guard ok else { return false }
+    bank = words
+    bankDirty = false
+    return true
+  }
+
+  /// Write the cached bank back before the kernel may observe it.
+  private func flushBank() -> Bool {
+    guard bankDirty, let words = bank else { return true }
+    let ok = words.withUnsafeBufferPointer {
+      port.setRegisters(cpu: handle, set: TvmmRegisterSet.integer, from: $0)
+    }
+    if ok { bankDirty = false }
+    return ok
+  }
+
+  public func integerRegister(_ index: Int) -> UInt64? {
+    guard index >= 0, index < integerCount, loadBank() else { return nil }
+    return bank?[index]
+  }
+
+  public func writeIntegerRegister(_ index: Int, value: UInt64) -> Bool {
+    guard index >= 0, index < integerCount, loadBank() else { return false }
+    // rv64 x0 is hardwired zero; the kernel refuses anything else.
+    if architecture == .rv64 && index == 0 { return value == 0 }
+    bank?[index] = value
+    bankDirty = true
+    return true
+  }
+
+  private func supply(_ value: UInt64) -> Bool {
+    var word = value
+    return withUnsafeMutablePointer(to: &word) {
+      port.setRegisters(
+        cpu: handle, set: TvmmRegisterSet.completion,
+        from: UnsafeBufferPointer(start: $0, count: 1))
+    }
+  }
+
+  // The kernel decoded the access: it applies width, sign extension and the
+  // target register and steps past the instruction at the next run.
+  public func completeMmioRead(register: Int, width: Int, value: UInt64) -> Bool { supply(value) }
+  public func completeMmioWrite(width: Int, data: UInt64) -> Bool { true }
+  public func completePortInput(port: UInt16, width: Int, value: UInt64) -> Bool { supply(value) }
+  public func completePortOutput(port: UInt16, width: Int, data: UInt64) -> Bool { true }
+
+  public func completeHypercall(returnValue: UInt64) -> Bool {
+    // x0, RAX (index 0 in ModRM order) and a0 (x10).
+    writeIntegerRegister(architecture == .rv64 ? 10 : 0, value: returnValue)
+  }
+
+  private func setProgram(entry: UInt64) -> Bool {
+    var words = [entry, entryFlags]
+    return words.withUnsafeMutableBufferPointer {
+      port.setRegisters(cpu: handle, set: TvmmRegisterSet.program, from: UnsafeBufferPointer($0))
+    }
+  }
+
+  private func enter(entry: UInt64, arguments: [(Int, UInt64)]) -> Bool {
+    guard !started, loadBank() else { return false }
+    let saved = bank
+    for i in 0..<integerCount { bank?[i] = 0 }
+    for (register, value) in arguments { bank?[register] = value }
+    bankDirty = true
+    // Arguments first: a failure after the program state changed would
+    // leave a CPU that looks started at an entry it has no arguments for.
+    guard flushBank() else {
+      bank = saved
+      bankDirty = false
+      return false
+    }
+    guard setProgram(entry: entry) else { return false }
+    started = true
+    return true
+  }
+
+  public func start(entry: UInt64, context: UInt64) -> Bool {
+    switch architecture {
+    case .aarch64: return enter(entry: entry, arguments: [(0, context)])
+    case .x64: return enter(entry: entry, arguments: [(7, context)])  // RDI
+    case .rv64: return enter(entry: entry, arguments: [(10, UInt64(index)), (11, context)])
+    }
+  }
+
+  public func stop() -> Bool {
+    guard started else { return false }
+    started = false
+    return true
+  }
+
+  public func prepareInitialBoot(entry: UInt64, state: TarwinBootEntryState) -> Bool {
+    switch (architecture, state) {
+    case (.aarch64, .aarch64(let x0)): return enter(entry: entry, arguments: [(0, x0)])
+    case (.x64, .x64(let rdi)): return enter(entry: entry, arguments: [(7, rdi)])
+    case (.rv64, .rv64(let a0, let a1)): return enter(entry: entry, arguments: [(10, a0), (11, a1)])
+    default: return false
+    }
+  }
+
+  /// Enter the guest and return its next exit. Nil is a failed call or a
+  /// record the kernel cannot have produced; the machine must stop.
+  public func run() -> TvmmCpuExit? {
+    guard started, flushBank() else { return nil }
+    bank = nil
+    var words = [UInt64](repeating: 0, count: TvmmExitWire.wordCount)
+    let ok = words.withUnsafeMutableBufferPointer { port.run(cpu: handle, exit: $0) }
+    guard ok else { return nil }
+    return words.withUnsafeBufferPointer { TvmmExitWire.decode($0) }
+  }
+
+  /// Make a running or about-to-run vCPU return a canceled exit.
+  public func requestExit() -> Bool { port.requestExit(cpu: handle) }
+}
+
+/// Why one vCPU's loop ended.
+public enum TvmmCpuLoopEnd: Equatable, Sendable {
+  /// The machine-level outcome of the last exit (shutdown, reset, CPU off,
+  /// canceled or fault).
+  case action(TvmmExitAction)
+  /// `run` failed or produced an undecodable record.
+  case hypervisorFailure
+  /// `wait` declined to resume a parked CPU (the machine is stopping).
+  case stopped
+}
+
+/// Run one vCPU until something other than "resume" happens. `service` is
+/// the hop onto the machine lane (`TvmmMachineRuntime.service`); `wait`
+/// blocks a parked CPU until an interrupt is pending for it and returns
+/// false when the machine is stopping. Exits are serviced strictly in the
+/// order the vCPU produced them, and a CPU is never re-entered after a
+/// fault.
+public func tvmmRunCpu(
+  _ cpu: TvmmNativeCpu, service: (TvmmCpuExit, Int) -> TvmmExitAction, wait: () -> Bool
+) -> TvmmCpuLoopEnd {
+  while true {
+    guard let exit = cpu.run() else { return .hypervisorFailure }
+    switch service(exit, cpu.index) {
+    case .resume: continue
+    case .park:
+      guard wait() else { return .stopped }
+    case let action: return .action(action)
+    }
+  }
+}

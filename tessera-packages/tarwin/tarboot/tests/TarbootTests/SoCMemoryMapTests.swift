@@ -472,3 +472,70 @@ private func composeFixture(
   #expect(compose(banks: separatedBanks, kernel: kernel) == nil)
   #expect(output.allSatisfy { $0 == 0xaa })
 }
+
+@Test func soCMemoryInventoryIsNormalizedForPlacementAndMapComposition() {
+  let base: UInt64 = 0x4000_0000
+  let tree = TestBytes(bytes: fixtureTree(
+    memoryBase: UInt32(base), memoryLength: 0x10_0000,
+    reserveBase: UInt32(base + 0x4_0010), reserveLength: 0x20))
+  var banks = [SoCMemorySpan](repeating: SoCMemorySpan(base: 0, length: 0), count: 4)
+  var reservations = [SoCMemorySpan](repeating: SoCMemorySpan(base: 0, length: 0), count: 4)
+  let inventory = banks.withUnsafeMutableBufferPointer { bankBuffer in
+    reservations.withUnsafeMutableBufferPointer { reservationBuffer in
+      discoverSoCMemoryInventory(
+        deviceTree: tree, pageSize: 4096, banks: bankBuffer, reservations: reservationBuffer)
+    }
+  }
+  #expect(inventory?.bankCount == 1)
+  #expect(inventory?.reservationCount == 1)
+  #expect(banks[0] == SoCMemorySpan(base: base, length: 0x10_0000))
+  // The sub-page carve-out is rounded outward to whole pages.
+  #expect(reservations[0] == SoCMemorySpan(base: base + 0x4_0000, length: 0x1000))
+
+  // The discovered inventory composes the same map the one-step writer does.
+  let bootSet = SoCMemorySpan(base: base + 0x1_0000, length: 0x2000)
+  let handoff = SoCMemorySpan(base: base + 0x2_0000, length: 0x2000)
+  var direct = [UInt8](repeating: 0, count: 320)
+  var cuts = [UInt64](repeating: 0, count: 10)
+  let composed = banks.withUnsafeBufferPointer { bankBuffer in
+    reservations.withUnsafeBufferPointer { reservationBuffer in
+      cuts.withUnsafeMutableBufferPointer { cutBuffer in
+        direct.withUnsafeMutableBytes { output in
+          writeSoCMemoryMap(
+            memoryBanks: UnsafeBufferPointer(rebasing: bankBuffer[..<1]),
+            reservations: UnsafeBufferPointer(rebasing: reservationBuffer[..<1]),
+            deviceTree: SoCMemorySpan(base: base + 0x3_0010, length: UInt64(tree.bytes.count)),
+            bootSet: bootSet, bootInformation: handoff, pageSize: 4096, kernel: nil,
+            cuts: cutBuffer, output: output)
+        }
+      }
+    }
+  }
+  var oneStep = [UInt8](repeating: 0, count: 320)
+  var scratchBanks = banks, scratchReservations = reservations
+  let reference = composeFixture(
+    tree: tree, treeBase: base + 0x3_0010, bootSet: bootSet, bootInformation: handoff,
+    cuts: 10, banks: &scratchBanks, reservations: &scratchReservations, output: &oneStep)
+  #expect(composed != nil)
+  #expect(composed == reference)
+  #expect(direct == oneStep)
+
+  // No storage for the inventory, or a damaged tree, is refused.
+  var none: [SoCMemorySpan] = []
+  let refused = none.withUnsafeMutableBufferPointer { empty in
+    reservations.withUnsafeMutableBufferPointer { reservationBuffer in
+      discoverSoCMemoryInventory(
+        deviceTree: tree, pageSize: 4096, banks: empty, reservations: reservationBuffer)
+    }
+  }
+  #expect(refused == nil)
+  var damaged = tree
+  damaged.bytes[39] ^= 4
+  let malformed = banks.withUnsafeMutableBufferPointer { bankBuffer in
+    reservations.withUnsafeMutableBufferPointer { reservationBuffer in
+      discoverSoCMemoryInventory(
+        deviceTree: damaged, pageSize: 4096, banks: bankBuffer, reservations: reservationBuffer)
+    }
+  }
+  #expect(malformed == nil)
+}

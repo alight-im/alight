@@ -635,6 +635,11 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine>: ~Copyable, @un
     guard sourceResidence == .sleeping || sourceResidence == .suspended else {
       return rejection(.notRunnable(cpu: source))
     }
+    // The run queue applies section 25.8's sibling rule at dispatch from the
+    // job recorded here; the record travels with the thread's queue state.
+    guard cpus[source].heart.pointee.assignJob(thread, job: job) else {
+      return rejection(.snapshotFailed(cpu: source))
+    }
     guard let migration = cpus[source].heart.pointee.migrationSnapshot(thread, now: now) else {
       return rejection(.snapshotFailed(cpu: source))
     }
@@ -666,11 +671,35 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine>: ~Copyable, @un
     }
 
     let offers = UnsafeBufferPointer(rebasing: scratch[..<cpus.count])
-    guard let destination = selectWakeCPU(
+    var chosen = selectWakeCPU(
       offers, required: requiredFeatures, job: job,
       qos: migration.effectiveSchedulingClass, demand: demand,
       haveEfficiency: hasEfficiencyCores)
-    else { return rejection(.noEligibleCPU) }
+    if chosen == nil {
+      // Every core that could take the thread executes another job. Where
+      // the run queue itself enforces the sibling rule the thread may still
+      // be queued there: it is held off the CPU and claims the core's turn
+      // under section 12.2's precedence, instead of never becoming runnable.
+      var relaxed = false
+      for i in cpus.indices
+      where scratch[i].isolatedSiblings && cpus[i].heart.pointee.enforcesCoreIsolation {
+        let offer = scratch[i]
+        scratch[i] = CpuOffer(
+          online: offer.online, features: offer.features, capacity: offer.capacity,
+          energy: offer.energy, load: offer.load, efficiency: offer.efficiency,
+          idle: offer.idle, thermalHeadroom: offer.thermalHeadroom,
+          runningSiblingJob: 0, isolatedSiblings: true)
+        relaxed = true
+      }
+      if relaxed {
+        chosen = selectWakeCPU(
+          UnsafeBufferPointer(rebasing: scratch[..<cpus.count]),
+          required: requiredFeatures, job: job,
+          qos: migration.effectiveSchedulingClass, demand: demand,
+          haveEfficiency: hasEfficiencyCores)
+      }
+    }
+    guard let destination = chosen else { return rejection(.noEligibleCPU) }
 
     if destination == source {
       guard let transition = cpus[source].heart.pointee.wake(thread, now: now) else {
