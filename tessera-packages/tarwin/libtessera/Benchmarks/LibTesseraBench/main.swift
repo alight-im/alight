@@ -67,6 +67,21 @@ for count in [0, 16, LaunchOptions.maximumInitialHandles] {
   }
 }
 
+// The Launcher's Process.create marshals a fixed 64-byte record: constant
+// work, whatever the process is made from.
+do {
+  var options = ProcessCreateOptions(executable: Handle(raw: 3), bootstrap: Handle(raw: 5))
+  options.entitlements = 0b101
+  options.flags = .mainProcess
+  measure("process create (64-byte options)", iterations: iterations) { i in
+    options.appId = UInt64(i)
+    _ = try? tessera.processCreate(launch: Handle(raw: 7), job: Handle(raw: 9), options: options)
+  }
+  measure("process start", iterations: iterations) { i in
+    try? tessera.processStart(Handle(raw: UInt64(i) | 1))
+  }
+}
+
 let path = Array("Library/Application Support/Cache/thumbnails/0042.bin".utf8)
 measure("path check + 6-word call (Node.lookup)", iterations: iterations) { _ in
   path.withUnsafeBytes {
