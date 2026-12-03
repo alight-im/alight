@@ -7,6 +7,7 @@ let package = Package(
   products: [
     .library(name: "TarwinPower", targets: ["TarwinPower"]),
     .library(name: "TarwinPowerCalls", targets: ["TarwinPowerCalls"]),
+    .library(name: "TarwinPowerPolicy", targets: ["TarwinPowerPolicy"]),
   ],
   dependencies: [
     .package(path: "../tarwin-sched"),
@@ -14,6 +15,8 @@ let package = Package(
     .package(path: "../tarwin-syscall"),
     .package(name: "TarwinProviders", path: "../tarwin-syscall/providers"),
     .package(path: "../tarwin-trace"),
+    .package(path: "../tarwin-object"),
+    .package(path: "../tarwin-ipc"),
   ],
   targets: [
     .target(
@@ -28,6 +31,27 @@ let package = Package(
         "TarwinPower",
         .product(name: "TarwinKernelCalls", package: "TarwinProviders"),
       ]),
+    .target(
+      name: "TarwinPowerPolicy",
+      dependencies: [
+        "TarwinPower",
+        .product(name: "TarwinTime", package: "tarwin-time"),
+        .product(name: "TarwinObject", package: "tarwin-object"),
+        .product(name: "TarwinIPC", package: "tarwin-ipc"),
+        .product(name: "TarwinIPCObservers", package: "tarwin-ipc"),
+      ]),
+    .testTarget(
+      name: "TarwinPowerPolicyTests",
+      dependencies: [
+        "TarwinPower", "TarwinPowerPolicy",
+        .product(name: "TarwinTime", package: "tarwin-time"),
+        .product(name: "TarwinObject", package: "tarwin-object"),
+        .product(name: "TarwinIPC", package: "tarwin-ipc"),
+        .product(name: "TarwinIPCObservers", package: "tarwin-ipc"),
+        .product(name: "TarwinABI", package: "tarwin-syscall"),
+        .product(name: "TarwinSyscall", package: "tarwin-syscall"),
+      ],
+      path: "tests/TarwinPowerPolicyTests"),
     .testTarget(
       name: "TarwinPowerCallsTests",
       dependencies: [

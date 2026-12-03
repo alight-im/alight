@@ -93,10 +93,11 @@ public func profileMachine(
   let devices = acpi.devices()
   var hosts: [MachinePciHost] = []
   var routing: [UInt64: MachinePciRouting] = [:]
+  var load = AcpiInterruptLoad()
   for device in devices where device.pciRoot != nil {
     guard let bridge = MachinePciHost(acpi: device, lastBus: 0xff) else { continue }
     hosts.append(bridge)
-    if case .success(let table?) = acpi.interruptRouting(of: device.node) {
+    if case .success(let table?) = acpi.interruptRouting(of: device.node, programming: &load) {
       routing[device.node.firmwareLocation] = MachinePciRouting(acpi: table)
     }
   }
