@@ -22,6 +22,8 @@ private final class ALPSChip: PS2PortBackend, PS2Delay, @unchecked Sendable {
   private var resolutionZero = false
   private var reportCommand: UInt8?
   private var reportRepetitions = 0
+  private var otpPollRepetitions = 0
+  private var otpStreamRepetitions = 0
   private var disableRun = 0
   private var commandMode = false
   private var nibbles: [UInt8] = []
@@ -35,14 +37,19 @@ private final class ALPSChip: PS2PortBackend, PS2Delay, @unchecked Sendable {
   let e7: [UInt8]
   let ec: [UInt8]
   let version4: Bool
+  let otp0: [UInt8]
+  let otp1: [UInt8]
 
   init(
     e7: [UInt8] = [0x73, 0x02, 0x0a], ec: [UInt8] = [0x88, 0x07, 0x90],
-    trackstick: Bool = false, version4: Bool = false
+    trackstick: Bool = false, version4: Bool = false,
+    otp0: [UInt8] = [0, 0, 0], otp1: [UInt8] = [0, 0, 0]
   ) {
     self.e7 = e7
     self.ec = ec
     self.version4 = version4
+    self.otp0 = otp0
+    self.otp1 = otp1
     let stick: UInt8 = trackstick ? 0x80 : 0
     registers[0x0008] = stick
     registers[0xc2c8] = stick
@@ -92,6 +99,11 @@ private final class ALPSChip: PS2PortBackend, PS2Delay, @unchecked Sendable {
     resolutionZero = false
     reportCommand = nil
     reportRepetitions = 0
+  }
+
+  private func resetOTPKnocks() {
+    otpPollRepetitions = 0
+    otpStreamRepetitions = 0
   }
 
   private func encodedNibble(_ command: UInt8, argument: UInt8? = nil) -> UInt8? {
@@ -174,6 +186,7 @@ private final class ALPSChip: PS2PortBackend, PS2Delay, @unchecked Sendable {
     switch value {
     case 0xff:
       resetReports()
+      resetOTPKnocks()
       disableRun = 0
       scanning = false
       commandMode = false
@@ -183,8 +196,10 @@ private final class ALPSChip: PS2PortBackend, PS2Delay, @unchecked Sendable {
     case 0xe8, 0xf3:
       expectArgument = value
     case 0xf0:
-      break
+      otpPollRepetitions += 1
+      otpStreamRepetitions = 0
     case 0xe6, 0xe7, 0xec:
+      resetOTPKnocks()
       if reportCommand == value {
         reportRepetitions += 1
       } else {
@@ -193,7 +208,11 @@ private final class ALPSChip: PS2PortBackend, PS2Delay, @unchecked Sendable {
       }
       disableRun = 0
     case 0xe9:
-      if reportRepetitions >= 3, let command = reportCommand {
+      if otpPollRepetitions >= 2 {
+        answer(otp1)
+      } else if otpStreamRepetitions >= 2 {
+        answer(otp0)
+      } else if reportRepetitions >= 3, let command = reportCommand {
         switch command {
         case 0xe6: answer([0x00, 0x00, 100])
         case 0xe7: answer(e7)
@@ -206,17 +225,23 @@ private final class ALPSChip: PS2PortBackend, PS2Delay, @unchecked Sendable {
         answer([0x00, 0x00, 100])
       }
       resetReports()
+      resetOTPKnocks()
     case 0xea:
       commandMode = false
+      otpStreamRepetitions += 1
+      otpPollRepetitions = 0
     case 0xf5:
+      resetOTPKnocks()
       disableRun += 1
       scanning = false
     case 0xf4:
+      resetOTPKnocks()
       if disableRun >= 4 { absoluteModeSelections += 1 }
       disableRun = 0
       scanning = true
     case 0xf6:
       resetReports()
+      resetOTPKnocks()
       disableRun = 0
       scanning = false
     default:
@@ -425,6 +450,65 @@ final class ALPSTests: XCTestCase {
     packet[4] = (packet[4] & ~0x40) | 0x01
     packet[5] = (packet[5] & ~0x03) | UInt8(fingers - 3)
     return packet
+  }
+
+  private func infoV8(
+    plus: Bool = false, buttonPad: Bool = false, hasDualPoint: Bool = false
+  ) -> PS2ALPSTouchpadInfo {
+    PS2ALPSTouchpadInfo(
+      protocolVersion: 8, deviceID: plus ? 0x730328 : 0x730314,
+      firmwareVersion: 0x730200, byte0: 0x18, mask0: 0x18,
+      hasDualPoint: hasDualPoint, xMaximum: 3584, yMaximum: 2560,
+      usesButtonPad: buttonPad)
+  }
+
+  /// One version 8 one-finger packet, encoded back into the bit fields the
+  /// decoder reads. Pressure in this form is always even.
+  private func packetV8One(
+    x: Int, y: Int, pressure: Int, buttons: UInt8 = 0
+  ) -> [UInt8] {
+    let raw = pressure / 2
+    return [
+      0x18 | UInt8(x & 0x07) | buttons << 5,
+      UInt8((x >> 3) & 0x0f) | UInt8((x >> 2) & 0xe0),
+      UInt8(y & 0x0f) | UInt8((x >> 5) & 0xe0),
+      0x08 | UInt8((y << 2) & 0xc0),
+      UInt8((y >> 6) & 0x0f) | UInt8((y >> 5) & 0x60) | UInt8((raw & 0x80)),
+      UInt8(raw & 0x0f) | UInt8((raw << 1) & 0xe0),
+    ]
+  }
+
+  /// One standard (not buttonless, not SS4+) version 8 multi-contact packet.
+  /// The packet kind is in byte 3; coordinates in this form are coarse in
+  /// their low bits because the hardware does not carry those bits.
+  private func packetV8Contacts(
+    _ x0: Int, _ y0: Int, _ x1: Int, _ y1: Int, kind: UInt8,
+    firstMultiPacket: Bool = false, buttons: UInt8 = 0, pressure: Bool = true
+  ) -> [UInt8] {
+    func first(_ x: Int, base: UInt8) -> UInt8 {
+      base | UInt8((x >> 5) & 0x07)
+    }
+    func second(_ x: Int, _ y: Int, contact: Int) -> UInt8 {
+      var value = UInt8((x >> 5) & 0xf8)
+      if y & 0x10 != 0 { value |= 0x02 }
+      if contact == 0, pressure { value |= 0x01 }
+      return value
+    }
+    func third(_ y: Int, continuation: Bool = false) -> UInt8 {
+      UInt8((y >> 5) & 0x0f) | UInt8((y >> 4) & 0xe0) | (continuation ? 0x10 : 0)
+    }
+    return [
+      first(x0, base: 0x18 | buttons << 5),
+      second(x0, y0, contact: 0),
+      third(y0, continuation: firstMultiPacket),
+      first(x1, base: 0x08 | kind),
+      second(x1, y1, contact: 1),
+      third(y1),
+    ]
+  }
+
+  private func packetV8Stick(buttons: UInt8) -> [UInt8] {
+    [0x18 | buttons << 5, 0x20, 0x20, 0x28, 0x30, 0]
   }
 
   private func feed(_ decoder: inout PS2ALPSDecoder, _ bytes: [UInt8]) -> PS2DecoderEvent? {
@@ -739,6 +823,138 @@ final class ALPSTests: XCTestCase {
     let resumed = Array(chip.commands.dropFirst(commandsBeforeSleep))
     let entry: [UInt8] = [0xec, 0xe9, 0xf5, 0xf5, 0xe7, 0xe6, 0xe7, 0xe9]
     XCTAssertNotNil(firstOccurrence(entry, in: resumed), "resume did not rewrite monitor mode")
+  }
+
+  func testTheControllerFindsAVersionEightTouchpadAndProgramsItsMode() throws {
+    // OTP row 1: fifteen X electrodes and eleven Y electrodes after the
+    // fixed offsets are added; the buttonless bit is clear.
+    let chip = ALPSChip(
+      e7: [0x73, 0x03, 0x14], ec: [0x73, 0x02, 0x00],
+      otp1: [0x48, 0x00, 0x00])
+    let controller = try I8042Controller(ports: chip, delay: chip)
+    guard case .alpsTouchpad(let information)? = controller.devices[.second] else {
+      return XCTFail("no ALPS touchpad: \(controller.devices)")
+    }
+    XCTAssertEqual(information.protocolVersion, 8)
+    XCTAssertEqual(information.xMaximum, 3584)
+    XCTAssertEqual(information.yMaximum, 2560)
+    XCTAssertFalse(information.usesButtonPad)
+    XCTAssertFalse(information.hasDualPoint)
+    XCTAssertTrue(chip.scanning)
+    XCTAssertTrue(chip.registerWrites.contains { $0.address == 0x001d && $0.value == 0x20 })
+  }
+
+  func testTheControllerReadsVersionEightPlusGeometryAndDualPointFacts() throws {
+    // SS4+ row 0: twenty-four X electrodes and ten Y electrodes after the
+    // fixed offsets, with the DualPoint bit. Row 1's bit 1 names a clickpad.
+    let chip = ALPSChip(
+      e7: [0x73, 0x03, 0x28], ec: [0x73, 0x02, 0x00],
+      otp0: [0x10, 0x00, 0x58], otp1: [0x02, 0x00, 0x00])
+    let controller = try I8042Controller(ports: chip, delay: chip)
+    guard case .alpsTouchpad(let information)? = controller.devices[.second] else {
+      return XCTFail("no ALPS touchpad: \(controller.devices)")
+    }
+    XCTAssertEqual(information.protocolVersion, 8)
+    XCTAssertEqual(information.xMaximum, 2944)
+    XCTAssertEqual(information.yMaximum, 1152)
+    XCTAssertTrue(information.usesButtonPad)
+    XCTAssertTrue(information.hasDualPoint)
+  }
+
+  func testAVersionEightOneFingerPacketBecomesACheckedContact() throws {
+    let information = infoV8()
+    var decoder = PS2ALPSDecoder(info: information)
+    let layout = try HIDReportDescriptor(bytes: PS2ALPSFormat.descriptor(information))
+    let down = report(feed(&decoder, packetV8One(x: 1200, y: 900, pressure: 48, buttons: 3)))
+    XCTAssertEqual(down.count, PS2ALPSFormat.reportBytes(information))
+    XCTAssertEqual(layout.shape(.input, reportID: 1)?.byteLength, down.count - 1)
+    XCTAssertEqual(down[1], 3)
+    XCTAssertEqual(Int(down[2]) | Int(down[3]) << 8, 1200)
+    XCTAssertEqual(Int(down[4]) | Int(down[5]) << 8, 900)
+    XCTAssertEqual(down[6], 48)
+    XCTAssertEqual(down[25], 1)
+    XCTAssertEqual(down[26], 3)
+  }
+
+  func testAVersionEightTwoFingerPacketTracksBothPositions() throws {
+    var decoder = PS2ALPSDecoder(info: infoV8())
+    let down = report(feed(
+      &decoder, packetV8Contacts(0x120, 0x260, 0x4a0, 0x1a0, kind: 0x10, buttons: 1)))
+    XCTAssertEqual(down[1], 3)
+    XCTAssertEqual(Int(down[2]) | Int(down[3]) << 8, 0x120)
+    XCTAssertEqual(Int(down[4]) | Int(down[5]) << 8, 0x260)
+    XCTAssertEqual(down[6], 0x30)
+    XCTAssertEqual(down[7], 0x07)
+    XCTAssertEqual(Int(down[8]) | Int(down[9]) << 8, 0x4a0)
+    XCTAssertEqual(Int(down[10]) | Int(down[11]) << 8, 0x1a0)
+    XCTAssertEqual(down[12], 0x30)
+    XCTAssertEqual(down[25], 2)
+    XCTAssertEqual(down[26], 1)
+  }
+
+  func testAVersionEightMultiSequenceCarriesFourPositionsAndAFiveFingerCount() throws {
+    var decoder = PS2ALPSDecoder(info: infoV8())
+    XCTAssertNil(feed(
+      &decoder, packetV8Contacts(
+        0x100, 0x200, 0x300, 0x400, kind: 0x10, firstMultiPacket: true)))
+    var multi = packetV8Contacts(0x500, 0x600, 0x700, 0x800, kind: 0x30)
+    multi[2] |= 0x10
+    let down = report(feed(&decoder, multi))
+    XCTAssertEqual(down[1], 3)
+    XCTAssertEqual(Int(down[2]) | Int(down[3]) << 8, 0x100)
+    XCTAssertEqual(Int(down[4]) | Int(down[5]) << 8, 0x200)
+    XCTAssertEqual(down[7], 0x07)
+    XCTAssertEqual(Int(down[8]) | Int(down[9]) << 8, 0x300)
+    XCTAssertEqual(Int(down[10]) | Int(down[11]) << 8, 0x400)
+    XCTAssertEqual(down[13], 0x0b)
+    XCTAssertEqual(Int(down[14]) | Int(down[15]) << 8, 0x500)
+    XCTAssertEqual(Int(down[16]) | Int(down[17]) << 8, 0x600)
+    XCTAssertEqual(down[19], 0x0f)
+    XCTAssertEqual(Int(down[20]) | Int(down[21]) << 8, 0x700)
+    XCTAssertEqual(Int(down[22]) | Int(down[23]) << 8, 0x800)
+    XCTAssertEqual(down[25], 5)
+  }
+
+  func testAVersionEightMultiPacketWithoutItsFirstHalfIsNoise() throws {
+    var decoder = PS2ALPSDecoder(info: infoV8())
+    XCTAssertNil(feed(&decoder, packetV8Contacts(0x500, 0x600, 0, 0, kind: 0x30)))
+    let down = report(feed(&decoder, packetV8One(x: 700, y: 800, pressure: 40)))
+    XCTAssertEqual(Int(down[2]) | Int(down[3]) << 8, 700)
+    XCTAssertEqual(Int(down[4]) | Int(down[5]) << 8, 800)
+  }
+
+  func testAVersionEightIdlePacketLiftsContactsAndButtons() throws {
+    var decoder = PS2ALPSDecoder(info: infoV8())
+    _ = feed(&decoder, packetV8One(x: 700, y: 800, pressure: 40, buttons: 1))
+    let idle = report(feed(&decoder, [0x18, 0x10, 0x00, 0x08, 0x10, 0x00]))
+    XCTAssertEqual(idle[1], 0)
+    XCTAssertEqual(idle[25], 0)
+    XCTAssertEqual(idle[26], 0)
+    XCTAssertEqual(Int(idle[2]) | Int(idle[3]) << 8, 700,
+      "an inactive contact keeps its last position in the fixed HID report")
+  }
+
+  func testAVersionEightTrackstickPacketMovesNoContactButReportsItsButtons() throws {
+    var decoder = PS2ALPSDecoder(info: infoV8(hasDualPoint: true))
+    _ = feed(&decoder, packetV8One(x: 700, y: 800, pressure: 40))
+    let stick = report(feed(&decoder, packetV8Stick(buttons: 1)))
+    XCTAssertEqual(Int(stick[2]) | Int(stick[3]) << 8, 700)
+    XCTAssertEqual(Int(stick[4]) | Int(stick[5]) << 8, 800)
+    XCTAssertEqual(stick[25], 1)
+    XCTAssertEqual(stick[26], 1)
+    XCTAssertNil(feed(&decoder, packetV8Stick(buttons: 1)))
+    let released = report(feed(&decoder, packetV8Stick(buttons: 0)))
+    XCTAssertEqual(released[26], 0)
+  }
+
+  func testAVersionEightPacketWithBrokenFixedBitsIsDropped() throws {
+    var decoder = PS2ALPSDecoder(info: infoV8())
+    var broken = packetV8One(x: 700, y: 800, pressure: 40)
+    broken[3] &= ~0x08
+    XCTAssertNil(feed(&decoder, broken))
+    let down = report(feed(&decoder, packetV8One(x: 701, y: 801, pressure: 40)))
+    XCTAssertEqual(Int(down[2]) | Int(down[3]) << 8, 701)
+    XCTAssertEqual(Int(down[4]) | Int(down[5]) << 8, 801)
   }
 
   func testTheControllerFindsAVersionSevenTouchpadAndProgramsItsRegisters() throws {
