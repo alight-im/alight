@@ -2001,17 +2001,25 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     initializers; the loader reads them from `.tirinit` (open question
     35).
   - §7.2, last paragraph ("the kernel caches verified,
-    relocated-read-only-ready images per train"): two things exist and
-    are not joined. `ImageSharingCache` (`ImageSharingCache.swift:50`)
-    is keyed by the running train and the build identifier
-    (`ImageSharingKey`, `ImageSharing.swift:9`) and holds an opaque
-    token and a count; `acquireVerifiedReady` (`:236`) has no caller.
-    `ImageInstanceStorage` (`ImageInstanceLoad.swift`, "what the image
-    cache keeps") is the state `loadProcess` shares between processes,
-    and it is handed in by the caller. **Gap:** nothing looks an
-    instance up by train and identifier and passes its storage to
-    `loadProcess`, so the per-train cache has a key with no instances
-    and the instances have no key.
+    relocated-read-only-ready images per train"): `ImageInstanceCache`
+    (`loader-memory/Sources/TarwinLoaderMemory/ImageInstanceCache.swift:58`,
+    decision LD-138) keeps one instance (`ImageInstanceStorage`) per
+    running train and build identifier, indexed by `ImageSharingCache`
+    (`ImageSharingCache.swift:50`, key `ImageSharingKey`,
+    `ImageSharing.swift:9`). `acquire` (`:115`) finds or makes the
+    instance and reserves the load's attachment; its hold carries the
+    storage and train word `loadProcess`, `loadBoundProcess` and
+    `launchExecutable` take; `release` (`:151`) gives the hold back and
+    evicts the instance with its last one. Tests
+    `ImageInstanceCacheTests` (two processes share one instance's code
+    pages and record; another image or train is another instance; last
+    unload evicts; refused load leaves nothing; full cache and full
+    table refuse), benchmark `ImageInstanceCacheBenchmarks`. **Gap:**
+    no kernel composition owns a cache and calls it from
+    `ProcessLaunchMachine.prepareProcess`; hosted tests are its only
+    caller. An image is cached while a load holds it and not after
+    (LD-138), so a train's images are verified again once no process
+    has them.
   - §7.3: stands as cited. The system-call range cited there
     (`SystemCallRange.swift`) is §10.1's, not a table of §7.3; it is
     computed inside the installers and returned in the registration of
@@ -6066,8 +6074,9 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   (`tests/I2CHIDTests`, against the `I2CHIDSimulation` model). A device
   whose report descriptor is a sensor hub's gets `Sensors` (13.3) instead,
   through `drivers/hid-sensors` (`I2CHIDSensorDevice`, decision PD-071;
-  `tests/I2CHIDTests/SensorHubTests.swift`); a hub on USB is still brought
-  up as an input device. The `I2C` family is
+  `tests/I2CHIDTests/SensorHubTests.swift`); a hub on USB gets the same
+  from the xHCI driver (`UsbHIDSensorDriver`, decision PD-072;
+  `drivers/usb/tests/UsbHostTests/SensorHubTests.swift`). The `I2C` family is
   provided by `drivers/i2c-designware/Sources/DesignWareI2C/Driver.swift`
   (`DesignWareI2CDriver`, decisions PD-040 to PD-042), the DesignWare
   controller's driver, which registers an `I2CController` on the

@@ -43,16 +43,20 @@ public struct ImageInstanceStorage {
   public let data: UnsafeMutablePointer<ImageDataState>
   public let attachments: UnsafeMutableBufferPointer<ImageAttachment>
   public let record: UnsafeMutablePointer<ImageInstanceRecord>
+  /// The element of `attachments` reserved for the one load this value is
+  /// for, when the table is the image cache's (`ImageInstanceCache`).
+  public let reservedAttachment: Int?
 
   public init(
     code: UnsafeMutablePointer<ImageCodeState>, data: UnsafeMutablePointer<ImageDataState>,
     attachments: UnsafeMutableBufferPointer<ImageAttachment>,
-    record: UnsafeMutablePointer<ImageInstanceRecord>
+    record: UnsafeMutablePointer<ImageInstanceRecord>, reservedAttachment: Int? = nil
   ) {
     self.code = code
     self.data = data
     self.attachments = attachments
     self.record = record
+    self.reservedAttachment = reservedAttachment
   }
 
   /// Whether nothing of the instance exists: no process, template, code
@@ -171,7 +175,7 @@ extension KernelProtectedData {
     guard
       let slot = ImageInstanceAttachments.attach(
         space: target.space, base: target.base, state: storage.code,
-        attachments: storage.attachments)
+        attachments: storage.attachments, reserved: storage.reservedAttachment)
     else {
       dropData(&machine)
       return .attachmentFailed

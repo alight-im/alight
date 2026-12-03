@@ -2,9 +2,11 @@
 // 10.2): one driver for the controller's node. It publishes a node for
 // each device and each interface on the bus, offers `UsbDevice` on them
 // to class drivers in other processes, and binds HID interfaces itself to
-// the `Input` family.
+// the `Input` family, or to the `Sensors` family when the interface is a
+// sensor hub.
 
 import HIDInput
+import HIDSensors
 import Synchronization
 import TarwinDeviceKit
 import UsbDeviceRing
@@ -26,6 +28,12 @@ public protocol UsbHostEnvironment: Sendable {
     -> InputReportWriter
   /// The input service sleeps on that ring: wake it.
   func signalInput(slot: UInt8, interface: UInt8)
+  /// The producer side of a new ring to the sensor service for one HID
+  /// interface of `device` that is a sensor hub.
+  func sensorStream(device: UsbDeviceInfo, interface: UInt8) throws(DriverError)
+    -> SensorSampleWriter
+  /// The sensor service sleeps on that ring: wake it.
+  func signalSensors(slot: UInt8, interface: UInt8)
   /// The class driver of `session` sleeps on its completion ring: wake it.
   func signalClient(session: UInt16)
 }
@@ -46,11 +54,23 @@ final class UsbHostCore: @unchecked Sendable {
       self.interface = interface
     }
   }
+  final class SensorHub {
+    var driver: UsbHIDSensorDriver
+    let slot: UInt8
+    let interface: UInt8
+    init(driver: consuming UsbHIDSensorDriver, slot: UInt8, interface: UInt8) {
+      self.driver = driver
+      self.slot = slot
+      self.interface = interface
+    }
+  }
   struct Attached {
     let info: UsbDeviceInfo
     /// Tells this device from an earlier one that had the same slot.
     let generation: UInt64
     var nodes: [NodeHandle] = []
+    /// Tags of the HID interfaces bound here, input devices and sensor
+    /// hubs alike.
     var hids: [UInt64] = []
   }
   struct Open {
@@ -60,6 +80,7 @@ final class UsbHostCore: @unchecked Sendable {
   /// What to tell the peers once the lock is released.
   struct Signals {
     var input: [(slot: UInt8, interface: UInt8)] = []
+    var sensors: [(slot: UInt8, interface: UInt8)] = []
     var clients: [UInt16] = []
   }
 
@@ -72,6 +93,7 @@ final class UsbHostCore: @unchecked Sendable {
   private var phase = Phase.running
   private var devices: [UInt8: Attached] = [:]
   private var hids: [UInt64: HID] = [:]
+  private var sensorHubs: [UInt64: SensorHub] = [:]
   private var sessions: [UInt16: Open] = [:]
   private var generations: UInt64 = 0
   private var wake = UsbWakePolicy(remoteWakeup: true, connection: true)
@@ -90,6 +112,9 @@ final class UsbHostCore: @unchecked Sendable {
   private func send(_ signals: Signals) {
     for (slot, interface) in signals.input {
       environment.signalInput(slot: slot, interface: interface)
+    }
+    for (slot, interface) in signals.sensors {
+      environment.signalSensors(slot: slot, interface: interface)
     }
     for session in signals.clients { environment.signalClient(session: session) }
   }
@@ -122,16 +147,32 @@ final class UsbHostCore: @unchecked Sendable {
       guard let number = description.busLocalAddress.first else { continue }
       var properties = description.properties
       var hid: HID?
+      var sensorHub: SensorHub?
       if let interface = UsbHIDInterface(
         configuration: info.configuration, bytes: info.configurationBytes, number: number)
       {
         do throws(DriverError) {
           let tag = Self.tag(slot: info.slot, interface: number)
-          let driver = try UsbHIDDriver(
-            controller: controller, device: info, interface: interface,
-            writer: try environment.inputStream(device: info, interface: number), tag: tag)
-          for (key, value) in driver.device.nodeProperties { properties[key] = value }
-          hid = HID(driver: driver, slot: info.slot, interface: number)
+          // What the interface is, is in its report descriptor: a hub of
+          // sensors goes to the sensor service, anything else to the input
+          // service.
+          var transport = UsbHIDTransport(controller: controller, device: info, interface: interface)
+          let bytes = try HIDInputDevice<UsbHIDTransport>.readDescriptor(&transport)
+          if let parsed = try? HIDReportDescriptor(bytes: bytes),
+            HIDSensorLayout.describesSensors(parsed)
+          {
+            let driver = try UsbHIDSensorDriver(
+              controller: controller, device: info, interface: interface, reportDescriptor: bytes,
+              writer: try environment.sensorStream(device: info, interface: number), tag: tag)
+            for (key, value) in driver.hub.nodeProperties { properties[key] = value }
+            sensorHub = SensorHub(driver: driver, slot: info.slot, interface: number)
+          } else {
+            let driver = try UsbHIDDriver(
+              controller: controller, device: info, interface: interface, reportDescriptor: bytes,
+              writer: try environment.inputStream(device: info, interface: number), tag: tag)
+            for (key, value) in driver.device.nodeProperties { properties[key] = value }
+            hid = HID(driver: driver, slot: info.slot, interface: number)
+          }
         } catch {
           // The interface stays visible for another driver to try.
           log.write(
@@ -148,7 +189,9 @@ final class UsbHostCore: @unchecked Sendable {
       case .failure(let error):
         log.write(
           level: .error, category: "bus", message: "interface \(number) not published: \(error)")
-        if let hid { _ = controller.cancel(slot: info.slot, endpoint: hid.driver.endpoint) }
+        if let endpoint = hid?.driver.endpoint ?? sensorHub?.driver.endpoint {
+          _ = controller.cancel(slot: info.slot, endpoint: endpoint)
+        }
         continue
       case .success(let handle): node = handle
       }
@@ -163,6 +206,15 @@ final class UsbHostCore: @unchecked Sendable {
             core: self, slot: info.slot, interface: number, generation: attached.generation,
             reportDescriptor: hid.driver.device.descriptorBytes),
           as: InputFamily.self)
+      } else if let sensorHub {
+        sensorHubs[sensorHub.driver.tag] = sensorHub
+        attached.hids.append(sensorHub.driver.tag)
+        registered = context.register(
+          node: node,
+          implementation: UsbSensorsEndpoint(
+            core: self, slot: info.slot, interface: number, generation: attached.generation,
+            sensors: sensorHub.driver.hub.sensors),
+          as: SensorsFamily.self)
       } else {
         registered = context.register(
           node: node,
@@ -200,7 +252,10 @@ final class UsbHostCore: @unchecked Sendable {
       sessions[session.id] = nil
       host.close(session)
     }
-    for tag in attached.hids { hids[tag] = nil }
+    for tag in attached.hids {
+      hids[tag] = nil
+      sensorHubs[tag] = nil
+    }
     for node in attached.nodes.reversed() { context.unpublish(child: node) }
   }
 
@@ -227,7 +282,8 @@ final class UsbHostCore: @unchecked Sendable {
   /// Asks the HID interfaces of a device that runs again for reports again.
   private func resubmit(_ slot: UInt8) {
     for tag in devices[slot]?.hids ?? [] {
-      if case .failure(let error)? = hids[tag]?.driver.resumed() {
+      if case .failure(let error)? = hids[tag]?.driver.resumed() ?? sensorHubs[tag]?.driver.resumed()
+      {
         log.write(level: .error, category: "bus", message: "slot \(slot) not listening: \(error)")
       }
     }
@@ -244,16 +300,27 @@ final class UsbHostCore: @unchecked Sendable {
     }
     _ = handle(serviced.events, &signals)
     for completion in host.deliver(serviced.completions) {
-      guard let hid = hids[completion.tag] else { continue }
-      switch hid.driver.completed(completion) {
-      case .success(let notify):
-        if completion.status == .completed { reports += 1 }
-        if notify { signals.input.append((hid.slot, hid.interface)) }
+      let outcome: Result<Bool, DriverError>
+      let slot: UInt8
+      let interface: UInt8
+      if let hid = hids[completion.tag] {
+        (slot, interface) = (hid.slot, hid.interface)
+        outcome = hid.driver.completed(completion)
+        if case .success(true) = outcome { signals.input.append((slot, interface)) }
+      } else if let hub = sensorHubs[completion.tag] {
+        (slot, interface) = (hub.slot, hub.interface)
+        outcome = hub.driver.completed(completion)
+        if case .success(true) = outcome { signals.sensors.append((slot, interface)) }
+      } else {
+        continue
+      }
+      switch outcome {
+      case .success: if completion.status == .completed { reports += 1 }
       case .failure(.deviceRemoved): break  // its `detached` event follows
       case .failure(let error):
         log.write(
           level: .error, category: "interrupt",
-          message: "slot \(hid.slot) interface \(hid.interface) stopped reporting: \(error)")
+          message: "slot \(slot) interface \(interface) stopped reporting: \(error)")
       }
     }
     publish(&signals)
@@ -304,9 +371,37 @@ final class UsbHostCore: @unchecked Sendable {
   func suspend() -> Result<Void, DriverError> {
     lock.withLock { _ in
       guard phase == .running else { return .failure(.invalidRequest("driver is not running")) }
+      // Sensors go to their sleeping states while their hubs can still be
+      // told: the ones asked to wake the system keep reporting, the others
+      // are switched off. A hub that does not take it is suspended with
+      // the bus all the same.
+      for hub in sensorHubs.values where !hub.driver.hub.suspended {
+        if case .failure(let error) = hub.driver.hub.suspend() {
+          log.write(
+            level: .error, category: "power",
+            message: "sensors of slot \(hub.slot) not put to sleep: \(error)")
+        }
+      }
       let result = controller.suspendController(wake: wake)
-      if case .success = result { phase = .suspended }
+      switch result {
+      case .success: phase = .suspended
+      case .failure: wakeSensors()
+      }
       return result
+    }
+  }
+
+  /// Puts the requests of every sensor back in force after a sleep. A hub
+  /// that was replaced while the system slept is a new hub and has none.
+  private func wakeSensors() {
+    for hub in sensorHubs.values where hub.driver.hub.suspended {
+      switch hub.driver.hub.resume() {
+      case .success, .failure(.deviceRemoved): break  // its `detached` event follows
+      case .failure(let error):
+        log.write(
+          level: .error, category: "power",
+          message: "sensors of slot \(hub.slot) not restored: \(error)")
+      }
     }
   }
 
@@ -328,6 +423,7 @@ final class UsbHostCore: @unchecked Sendable {
       for slot in devices.keys where !woken.contains(slot) {
         if controller.isSuspended(slot: slot) == false { resubmit(slot) }
       }
+      wakeSensors()
       turn(&signals)
       let was = owed
       owed = false
@@ -349,6 +445,10 @@ final class UsbHostCore: @unchecked Sendable {
       let was = phase
       phase = next
       let live = halt && (was == .running || was == .suspended)
+      // Sensors left reporting would keep sampling for nobody.
+      if live && was == .running {
+        for hub in sensorHubs.values { _ = hub.driver.hub.quiesce() }
+      }
       for slot in Array(devices.keys) {
         // Nothing can be cancelled on a controller that is gone or stopped.
         for session in host.sessions(slot: slot) {
@@ -365,7 +465,10 @@ final class UsbHostCore: @unchecked Sendable {
   /// Drops a device without a word to the bus.
   private func forget(_ slot: UInt8) {
     guard let attached = devices.removeValue(forKey: slot) else { return }
-    for tag in attached.hids { hids[tag] = nil }
+    for tag in attached.hids {
+      hids[tag] = nil
+      sensorHubs[tag] = nil
+    }
     for node in attached.nodes.reversed() { context.unpublish(child: node) }
   }
 
@@ -373,7 +476,8 @@ final class UsbHostCore: @unchecked Sendable {
 
   func summary() -> String {
     lock.withLock { _ in
-      "phase \(phase) devices \(devices.count) hid \(hids.count) sessions \(sessions.count)"
+      "phase \(phase) devices \(devices.count) hid \(hids.count)"
+        + " sensor hubs \(sensorHubs.count) sessions \(sessions.count)"
         + " reports \(reports)"
     }
   }
@@ -399,6 +503,22 @@ final class UsbHostCore: @unchecked Sendable {
       else { return .failure(.deviceRemoved) }
       if let bytes { return hid.driver.device.send(bytes, kind: kind).map { [] } }
       return hid.driver.device.read(kind, reportID: reportID)
+    }
+  }
+
+  func sensor(
+    slot: UInt8, interface: UInt8, generation: UInt64, index: Int, request: SensorRequest?
+  ) -> Result<SensorSetting, DriverError> {
+    lock.withLock { _ in
+      if let error = refusal() { return .failure(error) }
+      guard devices[slot]?.generation == generation,
+        let hub = sensorHubs[Self.tag(slot: slot, interface: interface)]
+      else { return .failure(.deviceRemoved) }
+      guard let request else { return hub.driver.hub.setting(sensor: index) }
+      guard controller.isSuspended(slot: slot) != true else {
+        return .failure(.invalidRequest("the device is suspended"))
+      }
+      return hub.driver.hub.configure(sensor: index, request)
     }
   }
 
@@ -546,6 +666,32 @@ public final class UsbInputEndpoint: InputDeviceEndpoint {
   }
 }
 
+/// The `Sensors` endpoint of one HID interface that is a sensor hub.
+public final class UsbSensorsEndpoint: SensorHubEndpoint {
+  private let core: UsbHostCore
+  private let generation: UInt64
+  public let slot: UInt8
+  public let interface: UInt8
+  public let sensors: [SensorInfo]
+
+  init(core: UsbHostCore, slot: UInt8, interface: UInt8, generation: UInt64, sensors: [SensorInfo]) {
+    self.core = core
+    self.slot = slot
+    self.interface = interface
+    self.generation = generation
+    self.sensors = sensors
+  }
+
+  public func configure(sensor: Int, _ request: SensorRequest) -> Result<SensorSetting, DriverError>
+  {
+    core.sensor(
+      slot: slot, interface: interface, generation: generation, index: sensor, request: request)
+  }
+  public func setting(sensor: Int) -> Result<SensorSetting, DriverError> {
+    core.sensor(slot: slot, interface: interface, generation: generation, index: sensor, request: nil)
+  }
+}
+
 final class UsbHostLink: UsbHostEndpoint {
   private let core: UsbHostCore
   init(core: UsbHostCore) { self.core = core }
@@ -595,6 +741,7 @@ public final class XHCIHostDriver: Driver {
     ],
     familiesOffered: [
       UsbHostFamily.familyName, UsbDeviceFamily.familyName, InputFamily.familyName,
+      SensorsFamily.familyName,
     ], familiesUsed: [],
     power: DriverPowerCapabilities(runtimeIdleMilliseconds: 0, wakeEvents: ["usb"]))
 

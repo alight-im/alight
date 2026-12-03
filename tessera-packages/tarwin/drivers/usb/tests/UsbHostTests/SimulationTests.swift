@@ -494,6 +494,27 @@ final class SimulationTests: XCTestCase {
     XCTAssertEqual(bus.model.findings, [])
   }
 
+  /// The transfer that was waiting when the system slept is cancelled for
+  /// good: the first report after waking goes to the transfer submitted
+  /// then, not to the one the controller stopped in.
+  func testTheFirstReportAfterSleepGoesToTheTransferSubmittedAfterIt() throws {
+    let keyboard = SimulatedKeyboard()
+    var bus = try Bus { $0.attach(keyboard, port: 1) }
+    let keys = try XCTUnwrap(bus.device(at: [1]))
+    try bus.controller.submit(slot: keys.slot, endpoint: 0x81, .input(length: 8), tag: 1).get()
+    try bus.settle()
+    try bus.controller.suspendController(wake: UsbWakePolicy(remoteWakeup: false, connection: false)).get()
+    _ = try bus.controller.resumeController().get()
+    try bus.controller.submit(slot: keys.slot, endpoint: 0x81, .input(length: 8), tag: 2).get()
+    keyboard.press(4)
+    try bus.settle()
+    XCTAssertEqual(bus.completions.filter { $0.tag == 1 }.map(\.status), [.cancelled])
+    let report = try XCTUnwrap(bus.completions.first { $0.tag == 2 })
+    XCTAssertEqual(report.status, .completed)
+    XCTAssertEqual(report.data.dropFirst(2).first, 4)
+    XCTAssertEqual(bus.model.findings, [])
+  }
+
   // MARK: Errors and streams
 
   func testAStalledEndpointRecoversAndADeadDeviceTimesOut() throws {

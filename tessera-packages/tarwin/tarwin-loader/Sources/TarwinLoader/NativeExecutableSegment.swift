@@ -45,6 +45,10 @@ public struct NativeExecutableSegment {
   /// form the image's protected code-signing record holds.
   public var codeSigningIdentity: CodeSigningIdentity { index.codeSigningIdentity }
 
+  /// The build identifier itself: the image's identity in the per-train
+  /// image cache (section 7.2).
+  public var buildIdentifier: BlakeCv { index.root }
+
   /// The byte count the build identifier covers.
   public var canonicalByteCount: UInt64 { index.canonicalSize }
 

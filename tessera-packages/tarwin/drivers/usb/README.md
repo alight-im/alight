@@ -3,7 +3,8 @@
 Regular Swift user-space driver. `UsbHost` is the generic xHCI driver, the
 `UsbHost` family, and DeviceKit's USB core (DeviceKit.md section 10.2);
 `UsbHID` binds USB HID interfaces to the bus-independent HID input driver
-in `../input`.
+in `../input`, and those that are sensor hubs to the HID sensor hub driver
+in `../hid-sensors`.
 
 ## UsbHost
 
@@ -127,6 +128,9 @@ HID class requests, sending output reports through the interrupt-OUT
 endpoint when the interface has one. `UsbHIDDriver` keeps one interrupt-IN
 transfer outstanding and delivers each report to the Input ring with the
 controller's frame time.
+`UsbHIDSensorDriver` does the same for a sensor hub: each report is one
+sample, which `HIDSensorHub` (`../hid-sensors`) checks, scales and puts on
+the sensor service's ring.
 
 ## UsbHostDriver
 
@@ -143,7 +147,20 @@ it) and, for HID interfaces, which it binds itself, `Input`.
 their sessions and reports to their input rings, wakes the peers that
 sleep, and then completes the interrupt; it pumps only sessions with news.
 An unplugged device loses its nodes and sessions, and its endpoints answer
-`deviceRemoved` from then on. `suspend` puts the controller to sleep with
+`deviceRemoved` from then on.
+
+A HID interface whose report descriptor is a sensor hub's (every
+application collection of the Sensors page) gets `Sensors`
+(`UsbSensorsEndpoint`, DeviceKit.md 13.3) instead of `Input`, on a ring
+from `UsbHostEnvironment.sensorStream` (decision PD-072). Its sensors are
+off until the sensor service asks. Before the bus sleeps they go to their
+suspended states: a sensor asked to wake keeps reporting and wakes the
+system by remote wakeup, the rest are switched off; after waking the
+requests are written again. Stopping switches every sensor off first. A
+hub that returns after being unplugged, or after the controller lost its
+state, is a new hub with nothing asked of it.
+
+`suspend` puts the controller to sleep with
 the wake sources `armWake` allows, and `resume` restores it, asks HID
 devices for reports again and completes the interrupt that woke the
 system. Stopping halts the controller (`XHCIController.halt()`) and
@@ -168,6 +185,10 @@ and `testInterruptCostStaysFlat`. `DriverTests` run `XHCIHostDriver` through
 a `DriverContext` on the same machine: publication, a class driver's
 session, unplugging, sleep and wake, stop and removal.
 `HostileControllerTests` feed bring-up arbitrary registers and memory.
+`SensorHubTests` run `XHCIHostDriver` on the Swift model with a simulated
+sensor hub: which service gets it, samples, unplugging, sleep with and
+without a wake sensor, a controller that lost power, stop, and a hub whose
+answers are damaged; the benchmark is `testSampleCostStaysFlat`.
 
 `StreamTests` run QEMU's USB Attached SCSI device: commands side by side
 on their own streams, data out on a stream, what an endpoint refuses, and

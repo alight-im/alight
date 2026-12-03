@@ -241,6 +241,22 @@ final class HIDSensorHubTests: XCTestCase {
     XCTAssertTrue(after.allSatisfy { $0 >= later && $0 <= later + 20 * millisecond })
   }
 
+  /// A sensor's clock that goes back soon after the system started would
+  /// place a sample before the system's clock began.
+  func testASensorClockThatGoesBackEarlyInTheSystemsLifeIsPlacedByArrival() throws {
+    let memory = RingMemory()
+    var hub = try HIDSensorHub(transport: SimulatedHub(), writer: memory.writer())
+    var consumer = memory.consumer()
+    _ = try hub.configure(sensor: 0, SensorRequest(rateHz: 100)).get()
+    XCTAssertNil(
+      hub.received(Fixtures.acceleration(0, 0, 100, milliseconds: 500), timestampNanoseconds: 10)
+        .failure)
+    XCTAssertNil(
+      hub.received(Fixtures.acceleration(0, 0, 100, milliseconds: 3), timestampNanoseconds: 20)
+        .failure)
+    XCTAssertEqual(samples(&consumer).map(\.timestampNanoseconds), [10, 20])
+  }
+
   func testAFullRingDropsTheNewestSampleAndMarksTheLoss() throws {
     let memory = RingMemory()
     var hub = try HIDSensorHub(transport: SimulatedHub(), writer: memory.writer())

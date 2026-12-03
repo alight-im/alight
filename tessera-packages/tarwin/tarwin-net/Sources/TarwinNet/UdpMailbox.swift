@@ -1,5 +1,3 @@
-public enum DatagramAdmission { case ignored, denied, full, queued, reassembling }
-
 enum UdpIcmpErrorClass { case fatal, extended, pathMtu }
 
 /// Linux UDP's family-specific fatal/transient classification. Fatal errors
@@ -33,15 +31,6 @@ struct UdpMessage {
   let bytes: [UInt8], source: [UInt8], sourcePort: UInt16, receivedAt: UInt64
 }
 
-/// One user-owned datagram destination registered before input. The write
-/// closure copies directly from the validated wire slice into the pinned
-/// destination; false is a user-memory fault. Entries are one-shot.
-struct DirectDatagramReceive {
-  let token: UInt64
-  let capacity: Int
-  let write: (ArraySlice<UInt8>) -> Bool
-}
-
 /// A direct fill waiting for its operation's serialized completion pass.
 /// Payload bytes are already in user memory; only metadata remains here.
 struct DirectDatagramCompletion {
@@ -69,7 +58,7 @@ public final class UdpMailbox: EndpointPayload {
   /// ReceiveErrorQueue: transient ICMP errors are extended diagnostics and
   /// are recorded only while this socket option is enabled.
   public var receiveErrorQueue = false
-  public private(set) var closed = false, count = 0, bytesQueued = 0
+  public private(set) var closed = false
   /// EndpointInfo payload counters. bytesSent is application payload the
   /// endpoint accepted for transmission; bytesReceived is payload actually
   /// delivered by a non-peek receive operation. Queue admission alone and
@@ -89,11 +78,16 @@ public final class UdpMailbox: EndpointPayload {
     defer { icmpError = nil }
     return icmpError?.kind
   }
-  private var slots: [UdpMessage?], head = 0
-  /// One-shot registered destinations. The packet-slot count also bounds
-  /// this ring's kernel metadata; payload bytes never occupy mailbox storage.
-  private var directReceives: [DirectDatagramReceive] = []
-  private var directCompletions: [DirectDatagramCompletion] = []
+  private let packets: Int
+  private var queue: MessageQueue
+  public var count: Int { queue.count }
+  public var bytesQueued: Int { queue.bytesQueued }
+  /// One-shot registered destinations (`DirectReceiveList`) and the write
+  /// of each, by token. The packet-slot count also bounds registrations and
+  /// untaken completions together; payload bytes never occupy mailbox
+  /// storage. The words are empty until the first registration.
+  private var directWords: [UInt64] = []
+  private var directWrites: [UInt64: (ArraySlice<UInt8>) -> Bool] = [:]
   public init?(
     koid: UInt64, binding: UdpEndpoint, interface: UInt32, epoch: UInt64, packets: Int, bytes: Int
   ) {
@@ -111,11 +105,16 @@ public final class UdpMailbox: EndpointPayload {
     self.epoch = epoch
     byteLimit = bytes
     egress = DatagramEgress(packets: packets, bytes: bytes)
-    slots = .init(repeating: nil, count: packets)
+    self.packets = packets
+    queue = MessageQueue(packets: packets)
   }
   func acceptsIo(object: UInt64) -> Bool { object == koid && !closed }
 
-  var directReceiveCount: Int { directReceives.count }
+  private func withDirect<R>(_ body: (DirectReceiveList?) -> R) -> R {
+    directWords.withUnsafeMutableBufferPointer { body(DirectReceiveList(attaching: $0)) }
+  }
+
+  var directReceiveCount: Int { withDirect { $0?.registered ?? 0 } }
 
   /// Register one direct destination. false means closed, duplicate token,
   /// or the bounded ring metadata is full. Registration is one-shot: input
@@ -124,11 +123,16 @@ public final class UdpMailbox: EndpointPayload {
   func postDirectReceive(
     token: UInt64, capacity: Int, write: @escaping (ArraySlice<UInt8>) -> Bool
   ) -> Bool {
-    guard !closed, token != 0, capacity >= 0, directReceives.count < slots.count,
-      !directReceives.contains(where: { $0.token == token }),
-      !directCompletions.contains(where: { $0.token == token })
-    else { return false }
-    directReceives.append(DirectDatagramReceive(token: token, capacity: capacity, write: write))
+    guard !closed else { return false }
+    if directWords.isEmpty {
+      directWords = [UInt64](
+        repeating: 0, count: DirectReceiveList.storageWords(capacity: packets)!)
+      directWords.withUnsafeMutableBufferPointer {
+        _ = DirectReceiveList(formatting: $0, capacity: packets)
+      }
+    }
+    guard withDirect({ $0?.post(token: token, capacity: capacity) ?? false }) else { return false }
+    directWrites[token] = write
     return true
   }
 
@@ -136,8 +140,8 @@ public final class UdpMailbox: EndpointPayload {
   /// committed and must report through takeDirectCompletion instead.
   @discardableResult
   func withdrawDirectReceive(token: UInt64) -> Bool {
-    guard let index = directReceives.firstIndex(where: { $0.token == token }) else { return false }
-    directReceives.remove(at: index)
+    guard withDirect({ $0?.withdraw(token: token) ?? false }) else { return false }
+    directWrites[token] = nil
     return true
   }
 
@@ -145,20 +149,12 @@ public final class UdpMailbox: EndpointPayload {
   /// counted here, exactly once, because the bytes became user-visible when
   /// input filled the registered memory rather than when the kernel queued them.
   func takeDirectCompletion(token: UInt64) -> DirectDatagramCompletion? {
-    guard let index = directCompletions.firstIndex(where: { $0.token == token }) else { return nil }
-    let completion = directCompletions.remove(at: index)
+    guard let completion = withDirect({ $0?.takeCompletion(token: token) }) else { return nil }
     if !completion.fault { bytesReceived += UInt64(completion.bytes) }
-    return completion
-  }
-
-  /// First-fit among buffers that carry the datagram whole; if none fits,
-  /// the oldest registration takes the truncation. This avoids head-of-line
-  /// truncation without letting capacity reorder datagrams that fit equally.
-  private func selectDirectReceive(length: Int) -> Int? {
-    if let fitting = directReceives.firstIndex(where: { $0.capacity >= length }) {
-      return fitting
-    }
-    return directReceives.isEmpty ? nil : 0
+    return DirectDatagramCompletion(
+      token: token, bytes: completion.bytes, truncated: completion.truncated,
+      fault: completion.fault, source: completion.origin.source.bytes,
+      sourcePort: completion.origin.sourcePort, receivedAt: completion.origin.receivedAt)
   }
 
   var receiveBufferBytes: Int { byteLimit }
@@ -186,23 +182,23 @@ public final class UdpMailbox: EndpointPayload {
   }
   func message(at offset: Int) -> UdpMessage {
     precondition(offset >= 0 && offset < count)
-    return slots[(head + offset) % slots.count]!
+    let held = queue.message(at: offset)
+    return UdpMessage(
+      bytes: held.bytes, source: held.origin.source.bytes, sourcePort: held.origin.sourcePort,
+      receivedAt: held.origin.receivedAt)
   }
   func dequeue(deliveredBytes: Int? = nil) {
     precondition(count > 0)
     if let deliveredBytes { bytesReceived += UInt64(deliveredBytes) }
-    bytesQueued -= slots[head]!.bytes.count
-    slots[head] = nil
-    head = (head + 1) % slots.count
-    count -= 1
+    queue.removeFirst()
   }
   func noteSent(bytes: Int) { bytesSent += UInt64(bytes) }
   func noteReceived(bytes: Int) { bytesReceived += UInt64(bytes) }
   public func close() {
     closed = true
-    while count != 0 { dequeue() }
-    directReceives.removeAll()
-    directCompletions.removeAll()
+    queue.removeAll()
+    withDirect { $0?.removeAll() }
+    directWrites.removeAll()
     egress.clear()
     corked = nil
   }
@@ -249,30 +245,25 @@ public final class UdpMailbox: EndpointPayload {
     }
     guard permit(binding.process, interface, ip) else { return .denied }
     // ReceiveBuffer remains the endpoint admission budget even when a
-    // registered destination removes the kernel payload copy. Direct fill
-    // changes where bytes land, never which datagrams the endpoint admits.
-    guard d.length <= byteLimit - bytesQueued else { return .full }
-    let source = d.family == .v4 ? 12..<16 : 8..<24
-    if let index = selectDirectReceive(length: d.length) {
-      let registration = directReceives.remove(at: index)
-      let n = min(registration.capacity, d.length)
-      let payload = ip[d.payload..<d.payload + n]
-      let copied = registration.write(payload)
-      directCompletions.append(
-        DirectDatagramCompletion(
-          token: registration.token, bytes: copied ? n : 0, truncated: n < d.length,
-          fault: !copied, source: Array(ip[source]), sourcePort: d.sourcePort, receivedAt: now))
-      // A fault consumes the datagram with the one-shot registration. The
-      // alternative — requeueing bytes after a partial user write — would
-      // duplicate payload in memory the caller may already have observed.
-      return .queued
+    // registered destination removes the kernel payload copy. A fault
+    // consumes the datagram with the one-shot registration: requeueing
+    // bytes after a partial user write would duplicate payload in memory
+    // the caller may already have observed.
+    let family = d.family
+    return ip.withPacketBytes { view in
+      guard let payload = view.slice(d.payload, d.length),
+        let source = NetAddress(view, at: family == .v4 ? 12 : 8, family: family)
+      else { return .ignored }
+      let origin = MessageOrigin(source: source, sourcePort: d.sourcePort, receivedAt: now)
+      return directWords.withUnsafeMutableBufferPointer { words in
+        queue.admit(
+          payload, origin: origin, budget: byteLimit,
+          direct: DirectReceiveList(attaching: words)
+        ) { token, bytes in
+          guard let write = directWrites.removeValue(forKey: token) else { return false }
+          return write(ip[d.payload..<d.payload + bytes.count])
+        }
+      }
     }
-    guard count < slots.count else { return .full }
-    slots[(head + count) % slots.count] = UdpMessage(
-      bytes: Array(ip[d.payload..<d.payload + d.length]),
-      source: Array(ip[source]), sourcePort: d.sourcePort, receivedAt: now)
-    bytesQueued += d.length
-    count += 1
-    return .queued
   }
 }
