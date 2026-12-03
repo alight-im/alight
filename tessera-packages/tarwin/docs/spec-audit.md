@@ -4358,9 +4358,12 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   on encoded trees. Gap: nothing decodes ACPI `_LPI`, `_CST` or thermal
   objects into those values (closed at 2732, last entry of this
   section), no kernel composition calls the devicetree
-  decoders with the boot tree, and the x64 port enters no state
-  other than the architectural wait (MWAIT entry is not written).
-  aarch64 has the entry:
+  decoders with the boot tree. x64 has the MWAIT entry:
+  `tarwin-arch-x64/Sources/TarwinArchX64/MonitorWait.swift`
+  (`x64MonitorWait`; AX-053; `tests/MonitorWaitProbe/run.sh`, which
+  needs QEMU 8.2 or later and cannot run the waits that hold the
+  interrupt pending on this machine); states entered through an I/O
+  port are not written. aarch64 has the entry:
   PSCI `CPU_SUSPEND` with context save and restore,
   `tarwin-arch-aarch64/Sources/TarwinArchAarch64/PSCISuspend.swift`
   (`ArmPSCIClient.enterIdle`; AA-056;
@@ -4368,8 +4371,8 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   `hart_suspend` with context save and restore,
   `tarwin-arch-rv64/Sources/TarwinArchRv64/HartSuspend.swift`
   (`enterRvFirmwareIdle`; AR-061; `tests/FirmwareIdleProbe/run.sh`,
-  which needs QEMU 9.2 or later). Gap: no idle loop calls either; the
-  linked kernels still idle in `wfi`.
+  which needs QEMU 9.2 or later). Gap: no idle loop calls any of the three; the
+  linked kernels still idle in `wfi` and `hlt`.
   The hosted machine does enter states: `installIdleStates`,
   `enterIdleState` and `enterSelectedIdleState` in
   `tarwin-arch-hosted/Sources/TarwinArchHostedMachine/IdleStates.swift`
@@ -4574,7 +4577,8 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   (PW-068), so a fan is not driven from an ACPI zone; §26.4 names no
   cooling device, DeviceKit.md section 14.2 gives fans to `Thermal`
   drivers. The x64 MWAIT and rv64 SBI entries the decoded states name
-  are still not written in the ports (first entry of this section).
+  are written in the ports since 3012 and this request (AR-061, AX-053;
+  first entry of this section); nothing passes a decoded state to them.
 
 - §26.4, §26.5 at 2901 (AH-031, AH-043, folded at 2904, not read
   clause by clause): the hosted machine models cluster operating

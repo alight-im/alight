@@ -2111,6 +2111,74 @@ tarwin_x64_mmio_order:
 tarwin_x64_hlt:
     hlt
     ret
+/* Idle states entered with MONITOR and MWAIT (Tarwin sections 12.7 and
+ * 26.1; decision AX-053).
+ *
+ * u64 tarwin_x64_monitor_wait(hint, flags, word, expected)
+ *
+ * Arms the address monitor on the line of `word`, then waits in the state
+ * `hint` names unless the word no longer holds `expected`: a store made to
+ * the line after it was armed ends the wait, and one made before it is seen
+ * by the comparison, so no wake is lost between the caller's last look at
+ * the word and the wait. Bit 0 of `flags` is MWAIT's ECX bit 0 (an interrupt
+ * ends the wait though RFLAGS.IF is clear; the caller runs with it clear, so
+ * the interrupt is taken where the caller next enables it, never in here).
+ * Bit 1 overwrites the CPU's buffers (VERW) as the last thing before the
+ * wait, for CPUs whose idle logical processor hands its buffer entries to
+ * the sibling. Bit 2 is for a CPU without the ECX extension: STI directly
+ * before MWAIT, so that interrupts are recognized only once the wait has
+ * begun, and CLI after it; the interrupt that ends the wait is taken in
+ * here. The caller enters with RFLAGS.IF clear either way and gets it back
+ * clear. Returns 1 when the word had changed and nothing waited, 2 after a
+ * wait. Every register of the CPU is retained across the wait.
+ */
+.globl tarwin_x64_monitor_wait
+.type tarwin_x64_monitor_wait, @function
+tarwin_x64_monitor_wait:
+    mov %rcx, %r8
+    mov %rdx, %rax
+    xor %ecx, %ecx
+    xor %edx, %edx
+    monitor
+    cmp %r8, (%rax)
+    jne 2f
+    test $2, %esi
+    jz 1f
+    mov %ss, %eax
+    push %rax                      /* a selector for VERW to name */
+    verw (%rsp)
+    pop %rax
+1:  mov %edi, %eax
+    mov %esi, %ecx
+    and $1, %ecx
+    test $4, %esi
+    jnz 3f
+    mwait
+    mov $2, %eax
+    ret
+3:  sti
+    mwait
+    cli
+    mov $2, %eax
+    ret
+2:  mov $1, %eax
+    ret
+/* u64 tarwin_x64_wake_word_load(word); u64 tarwin_x64_wake_word_signal(word)
+ * The word a CPU monitors while it waits: any CPU advances it with one
+ * locked instruction, which is what ends the wait, and gets the new value.
+ */
+.globl tarwin_x64_wake_word_load
+.type tarwin_x64_wake_word_load, @function
+tarwin_x64_wake_word_load:
+    mov (%rdi), %rax
+    ret
+.globl tarwin_x64_wake_word_signal
+.type tarwin_x64_wake_word_signal, @function
+tarwin_x64_wake_word_signal:
+    mov $1, %eax
+    lock xadd %rax, (%rdi)
+    inc %rax
+    ret
 .globl tarwin_x64_pause
 .type tarwin_x64_pause, @function
 tarwin_x64_pause:
