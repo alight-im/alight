@@ -7,19 +7,17 @@ struct ModelLivePlatform: LiveActivationPlatform {
   var mounted: Set<[UInt8]> = []
   var services: [SnapshotBinding] = []
   var failMeasure = false
+  var absent = false
   var failMount = false
   var failRestart = false
 
-  mutating func measureSystemRoot(_ root: Digest256) -> Bool {
+  mutating func mountMeasured(_ root: Digest256) -> SnapshotMount {
+    guard !absent else { return .absent }
     events.append("measure")
-    return !failMeasure
-  }
-
-  mutating func mountSnapshot(_ root: Digest256) -> Bool {
-    guard !failMount else { return false }
+    guard !failMeasure, !failMount else { return .failed }
     events.append("mount")
     mounted.insert(bytes(of: root))
-    return true
+    return .mounted
   }
 
   mutating func unmountSnapshot(_ root: Digest256) { mounted.remove(bytes(of: root)) }
@@ -123,6 +121,16 @@ struct ModelLivePlatform: LiveActivationPlatform {
       #expect(snapshots.currentRoot == old)
       #expect(snapshots.root(of: snapshots.bindNewProcess()) == old)
       #expect(!platform.events.contains("restart"))
+    }
+    do {
+      // A snapshot that is not there is found before anything is measured.
+      var (snapshots, platform) = booted(services: 2)
+      platform.absent = true
+      let result = activateSystemSnapshot(
+        manifest: fixture.decoded, path: .liveActivation, snapshots: &snapshots,
+        platform: &platform)
+      #expect(result == .refused)
+      #expect(platform.events.isEmpty && snapshots.currentRoot == old)
     }
     var (snapshots, platform) = booted(services: 2)
     platform.failRestart = true
