@@ -19,7 +19,20 @@ public protocol TvmmBootMemoryWriter: AnyObject {
   func writeBytes(guestAddress: UInt64, bytes: [UInt8]) -> Bool
 }
 
-/// One DT-based direct-boot image after authentication and extraction.
+/// How the machine is described to the guest kernel: the block names exactly
+/// one firmware-table root (Appendix A.1, offsets 32 and 40).
+public enum TvmmBootFirmwareTables: Equatable, Sendable {
+  /// One complete flattened device tree.
+  case deviceTree
+  /// ACPI tables beginning with the root pointer, whose table addresses name
+  /// the firmware-table extent itself. x64 only: tvmm composes ACPI for no
+  /// other architecture (VM-038).
+  case acpi
+}
+
+/// One direct-boot image after authentication and extraction. `deviceTree`
+/// and `deviceTreeBytes` are the firmware-table extent and its bytes in the
+/// form `firmware` names.
 /// `kernel`, `deviceTree`, `bootSet` and `handoff` are machine-owned,
 /// page-aligned extents inside `ram`. Their unused bytes are zeroed so no
 /// earlier host or guest bytes can be reinterpreted as kernel BSS, archive
@@ -44,6 +57,7 @@ public struct TvmmDeviceTreeBootImage {
   public let additionalReservations: [PhysicalRegion]
   public let template: BootInfo
   public let hart: UInt64
+  public let firmware: TvmmBootFirmwareTables
 
   public init(
     architecture: TarwinBootArchitecture,
@@ -59,7 +73,8 @@ public struct TvmmDeviceTreeBootImage {
     entryTables: GuestAperture? = nil,
     additionalReservations: [PhysicalRegion] = [],
     template: BootInfo,
-    hart: UInt64 = 0
+    hart: UInt64 = 0,
+    firmware: TvmmBootFirmwareTables = .deviceTree
   ) {
     self.architecture = architecture
     self.ram = ram
@@ -75,6 +90,7 @@ public struct TvmmDeviceTreeBootImage {
     self.additionalReservations = additionalReservations
     self.template = template
     self.hart = hart
+    self.firmware = firmware
   }
 }
 
@@ -93,9 +109,13 @@ public enum TvmmDirectBootInstallError: Error, Equatable, Sendable {
   /// physical entry does not name the loaded reservation. The reservation base
   /// itself is the published physical base.
   case invalidKernelEntry
-  /// This DT installer cannot silently drop an RSDP already present in the
-  /// authenticated template.
+  /// The template already names a firmware-table root, which the installer
+  /// would have to drop, or ACPI was asked for on an architecture tvmm
+  /// describes by device tree.
   case unsupportedFirmwareTables
+  /// The ACPI bytes do not begin with a valid revision-2 root pointer whose
+  /// root table lies inside the firmware-table extent.
+  case invalidRootPointer
   /// An x64 boot has no extent for its entry tables, or another
   /// architecture, which enters with translation off, was given one.
   case entryTablesMismatch
@@ -139,6 +159,20 @@ private func directBootTreeValid(_ bytes: [UInt8]) -> Bool {
   return magic == 0xd00d_feed && UInt64(total) == UInt64(bytes.count)
 }
 
+/// A revision-2 ACPI root pointer at the start of `bytes`, both checksums
+/// good, whose XSDT lies in the bytes when they are placed at `base`.
+private func directBootRootPointerValid(_ bytes: [UInt8], base: UInt64) -> Bool {
+  guard bytes.count >= 36, Array(bytes[0..<8]) == Array("RSD PTR ".utf8), bytes[15] >= 2
+  else { return false }
+  let length = (0..<4).reduce(UInt32(0)) { $0 | UInt32(bytes[20 + $1]) << ($1 * 8) }
+  guard length >= 36, UInt64(length) <= UInt64(bytes.count),
+    bytes[0..<20].reduce(UInt8(0), &+) == 0, bytes[0..<Int(length)].reduce(UInt8(0), &+) == 0
+  else { return false }
+  let root = (0..<8).reduce(UInt64(0)) { $0 | UInt64(bytes[24 + $1]) << ($1 * 8) }
+  // The root table's own 36-byte header has to fit after it.
+  return root >= base + UInt64(length) && root - base <= UInt64(bytes.count) - 36
+}
+
 /// Installed initial-entry boundary implemented by the owner of boot vCPU 0.
 /// The backend owns the architectural facts the exit model cannot represent:
 /// exception/mode selection, MMU or identity-map state, cache maintenance,
@@ -151,7 +185,7 @@ public protocol TvmmInitialBootCpuBackend {
 }
 
 public enum TvmmDirectBootInstaller {
-  /// Compose and install one complete DT-based direct boot. All validation
+  /// Compose and install one complete direct boot. All validation
   /// that can fail before mutation is performed before the first memory write.
   /// Once writes begin, failure refuses the boot rather than pretending the
   /// partial image can be entered; cold guest memory is owned by the caller.
@@ -179,8 +213,17 @@ public enum TvmmDirectBootInstaller {
       directBootImageFits(image.deviceTreeBytes, in: image.deviceTree),
       directBootImageFits(image.bootSetBytes, in: image.bootSet)
     else { return .refused(.invalidLoadedExtent) }
-    guard directBootTreeValid(image.deviceTreeBytes)
-    else { return .refused(.invalidDeviceTree) }
+    guard image.template.rsdp == 0 else { return .refused(.unsupportedFirmwareTables) }
+    switch image.firmware {
+    case .deviceTree:
+      guard directBootTreeValid(image.deviceTreeBytes)
+      else { return .refused(.invalidDeviceTree) }
+    case .acpi:
+      guard image.architecture == .x64, image.template.deviceTree == 0
+      else { return .refused(.unsupportedFirmwareTables) }
+      guard directBootRootPointerValid(image.deviceTreeBytes, base: image.deviceTree.base)
+      else { return .refused(.invalidRootPointer) }
+    }
     // The kernel image's PT_LOAD alignment is an architecture fact (§7.1):
     // 16 KiB on aarch64 and 4 KiB on x64/rv64. Placement is machine-owned, so
     // the installer must not publish a base the extracted image cannot use.
@@ -189,7 +232,6 @@ public enum TvmmDirectBootInstaller {
       image.kernelEntry >= image.kernel.base,
       containsSpan(image.kernel, image.kernelEntry, 1)
     else { return .refused(.invalidKernelEntry) }
-    guard image.template.rsdp == 0 else { return .refused(.unsupportedFirmwareTables) }
 
     var reservations = image.additionalReservations
     reservations.append(
@@ -197,14 +239,16 @@ public enum TvmmDirectBootInstaller {
         base: image.kernel.base, length: image.kernel.length, kind: 1, attributes: 0))
     reservations.append(
       PhysicalRegion(
-        base: image.deviceTree.base, length: image.deviceTree.length, kind: 1,
-        attributes: 0))
+        base: image.deviceTree.base, length: image.deviceTree.length,
+        // ACPI tables are reclaimable once the kernel has read them.
+        kind: image.firmware == .acpi ? 4 : 1, attributes: 0))
 
     var environment: TvmmX64BootEnvironment?
     if let tables = image.entryTables {
       guard let composed = TvmmX64BootEnvironment.compose(
         tables: tables,
-        identity: [image.kernel, image.deviceTree, image.bootSet, image.handoff])
+        identity: [image.kernel, image.deviceTree, image.bootSet, image.handoff],
+        vectorState: true)
       else { return .refused(.entryTablesUnusable) }
       environment = composed
       reservations.append(
@@ -213,7 +257,10 @@ public enum TvmmDirectBootInstaller {
 
     var template = image.template
     template.kernelPhysical = image.kernel.base
-    template.deviceTree = image.deviceTree.base
+    switch image.firmware {
+    case .deviceTree: template.deviceTree = image.deviceTree.base
+    case .acpi: template.rsdp = image.deviceTree.base
+    }
     guard let handoff = TarwinBootComposition.handoff(
       ram: image.ram,
       bootSet: image.bootSet,

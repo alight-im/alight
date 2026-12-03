@@ -1,6 +1,8 @@
 #!/bin/sh
-# Boot tarboot's raw aarch64 payload on QEMU `virt` at EL2, with this harness
-# standing in for the SoC boot chain and the factory (see soc_chain.py).
+# Boot tarboot's raw payload on QEMU `virt`, with this harness standing in
+# for the SoC boot chain and the factory (see soc_chain.py): the aarch64
+# payload at EL2, or with TARBOOT_ARCH=rv64 the rv64 payload in HS-mode after
+# QEMU's SBI firmware.
 #
 #   run.sh <BOOT.TIR> <BOOT.SIG> <trusted UTC seconds> <work directory> [<seconds>]
 #
@@ -20,7 +22,8 @@
 # seconds (default 5) after tarboot hands over to the kernel, then
 # `$TARBOOT_INSPECT <QEMU monitor socket>` examines it before it is stopped,
 # and run.sh exits with that command's status.
-# Needs qemu-system-aarch64 (8.2 or later; QEMU names another binary), swtpm
+# Needs qemu-system-aarch64 (8.2 or later) or qemu-system-riscv64 (10.1 or
+# later, for the RVA23 extensions; QEMU names another binary), swtpm
 # and python3 on PATH, and the Embedded Swift toolchain build.sh uses.
 # TARBOOT_PREBUILT=1 uses the payload already built in <work directory>/build
 # instead of building it.
@@ -31,10 +34,21 @@ utc=${3:?}
 work=${4:?}
 seconds=${5:-120}
 here=$(cd "$(dirname "$0")" && pwd)
-qemu=${QEMU:-qemu-system-aarch64}
+arch=${TARBOOT_ARCH:-aarch64}
+case $arch in
+  aarch64)
+    qemu=${QEMU:-qemu-system-aarch64} ram=0x40000000
+    board="-machine virt,virtualization=on,gic-version=3,iommu=smmuv3 -cpu max" ;;
+  rv64)
+    # svade is the profile's A/D-bit behavior; QEMU's `max` otherwise picks
+    # Svadu, which a tree then names instead.
+    qemu=${QEMU:-qemu-system-riscv64} ram=0x80000000
+    board="-machine virt,aia=aplic-imsic,iommu-sys=on -cpu max,svadu=off,svade=on" ;;
+  *) echo "run.sh: no raw payload for $arch" >&2; exit 2 ;;
+esac
 chain="python3 $here/soc_chain.py"
 . "$here/tpm.sh"
-[ "${TARBOOT_PREBUILT:-}" = 1 ] || "$here/../build.sh" aarch64 "$work/build"
+[ "${TARBOOT_PREBUILT:-}" = 1 ] || "$here/../build.sh" "$arch" "$work/build"
 
 # Factory: a TPM with Tarwin's two NV indices, slot A active.
 if [ "${TARBOOT_TPM:-}" != keep ]; then
@@ -55,27 +69,29 @@ trap 'kill "$(cat "$work/tpm.pid" 2>/dev/null)" 2>/dev/null || true' EXIT
 $chain root "$signature" "$work/root.der"
 $chain revocations 26 11 1 "$work/revocations"
 size() { wc -c < "$1" | tr -d ' '; }
-root_base=0x62100000 revocations_base=0x62101000
+# Everything is loaded at fixed offsets from the start of RAM.
+at() { printf '0x%x' $((ram + $1)); }
+root_base=$(at 0x22100000) revocations_base=$(at 0x22101000)
 sets= loads=
 place() { # property, archive, signature, archive address, signature address
   sets="$sets tarwin,$1=u64:$4,$(size "$2"),$5,$(size "$3")"
   loads="$loads -device loader,file=$2,addr=$4,force-raw=on
     -device loader,file=$3,addr=$5,force-raw=on"
 }
-place boot-set-a "$archive" "$signature" 0x60000000 0x62000000
+place boot-set-a "$archive" "$signature" "$(at 0x20000000)" "$(at 0x22000000)"
 [ -z "${TARBOOT_SET_B:-}" ] ||
-  place boot-set-b "$TARBOOT_SET_B" "${TARBOOT_SIG_B:?}" 0x64000000 0x66000000
+  place boot-set-b "$TARBOOT_SET_B" "${TARBOOT_SIG_B:?}" "$(at 0x24000000)" "$(at 0x26000000)"
 [ -z "${TARBOOT_SET_RECOVERY:-}" ] ||
   place boot-set-recovery "$TARBOOT_SET_RECOVERY" "${TARBOOT_SIG_RECOVERY:?}" \
-    0x68000000 0x6a000000
-machine="-machine virt,virtualization=on,gic-version=3,iommu=smmuv3 -cpu max -smp 2 -m 8G -display none
+    "$(at 0x28000000)" "$(at 0x2a000000)"
+machine="$board -smp 2 -m 8G -display none
   -chardev socket,id=tpm,path=$work/tpm.ctrl -tpmdev emulator,id=tpm0,chardev=tpm
   -device tpm-tis-device,tpmdev=tpm0"
 serve_tpm
 # shellcheck disable=SC2086
 "$qemu" $machine -machine dumpdtb="$work/virt.dtb" >/dev/null 2>&1
 # shellcheck disable=SC2086
-$chain tree "$work/virt.dtb" "$work/soc.dtb" \
+$chain tree "$work/virt.dtb" "$work/soc.dtb" "$arch" \
   tarwin,verified-boot=flag tarwin,iommu-covers-all=flag \
   tarwin,devicetree-specification=cells:0,4 \
   tarwin,boot-storage=cells:1,1,4,64,0 \

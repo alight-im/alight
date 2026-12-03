@@ -155,7 +155,7 @@ private let recovery: [UInt64] = [0x4c00_0000, 0x33333, 0x4d00_0000, 0x1400]
 }
 
 private func deviceTree(_ devices: [(name: String, compatible: String, status: String?, reg: [UInt64])],
-  addressCells: UInt32 = 2, sizeCells: UInt32 = 2) -> Tree {
+  addressCells: UInt32 = 2, sizeCells: UInt32 = 2, cells: [(String, UInt32)] = []) -> Tree {
   var writer = TreeWriter()
   writer.begin("")
   writer.cells("#address-cells", [addressCells])
@@ -165,10 +165,28 @@ private func deviceTree(_ devices: [(name: String, compatible: String, status: S
     writer.property("compatible", Array(device.compatible.utf8))
     if let status = device.status { writer.property("status", Array((status + "\0").utf8)) }
     writer.property("reg", TreeWriter.words(device.reg))
+    for (name, value) in cells { writer.cells(name, [value]) }
     writer.end()
   }
   writer.end()
   return writer.finish()
+}
+
+@Test func soCByteSerialWindowIsOnlyAByteWidePort() {
+  let port: [(name: String, compatible: String, status: String?, reg: [UInt64])] = [
+    ("serial@10000000", "ns16550a\0", nil, [0x1000_0000, 0x100])
+  ]
+  let window = SoCMemorySpan(base: 0x1000_0000, length: 0x100)
+  #expect(socByteSerialWindow(deviceTree(port)) == window)
+  #expect(socByteSerialWindow(deviceTree(port, cells: [("reg-shift", 0), ("reg-io-width", 1)])) == window)
+  // Registers spaced or widened are another layout: no console, not a guess.
+  #expect(socByteSerialWindow(deviceTree(port, cells: [("reg-shift", 2)])) == nil)
+  #expect(socByteSerialWindow(deviceTree(port, cells: [("reg-io-width", 4)])) == nil)
+  // The general finder still sees the device either way.
+  #expect(socDeviceWindow(deviceTree(port, cells: [("reg-shift", 2)]), compatible: "ns16550a") == window)
+  #expect(socByteSerialWindow(deviceTree([
+    ("pl011@9000000", "arm,pl011\0", nil, [0x900_0000, 0x1000])
+  ])) == nil)
 }
 
 @Test func soCDeviceWindowIsTheSingleEnabledMatchingDevice() {

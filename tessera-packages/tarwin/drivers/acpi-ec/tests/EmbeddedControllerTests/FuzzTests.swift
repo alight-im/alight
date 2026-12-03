@@ -7,6 +7,39 @@ import XCTest
 /// drives the family's clients, the controller's events and time, and makes
 /// the controller lie.
 final class FuzzTests: XCTestCase {
+  /// The driver's core with the kernel's delivery of its line. The driver's
+  /// own entry points are asynchronous and the campaign is not, so the
+  /// campaign drives what they forward to.
+  private struct Rig {
+    let model: SimulatedEmbeddedController
+    let environment: Environment
+    let core: ECCore
+    let source: InterruptSource
+    var seenEdges = 0
+
+    init?(latency: UInt64) {
+      model = SimulatedEmbeddedController(latencyMicroseconds: latency)
+      environment = Environment(model: model)
+      source = InterruptSource(interrupt: InterruptHandle(rawValue: 7)!, backend: environment.line!)
+      guard let controller = try? EmbeddedControllerPorts(ports: model, delay: model),
+        case .success = source.bind(port: 5, key: 77)
+      else { return nil }
+      core = ECCore(
+        environment: environment, log: Silent(), slot: DeviceSlotHandle(rawValue: 3)!,
+        shared: false, interrupt: source, controller: controller)
+      core.begin()
+    }
+
+    @discardableResult
+    mutating func deliver() -> Bool {
+      guard let line = environment.line, !line.masked, model.edges > seenEdges else { return false }
+      seenEdges = model.edges
+      line.masked = true
+      if source.noteDelivery() == .pending { core.service() }
+      return true
+    }
+  }
+
   /// One execution. A controller that told the truth throughout owes every
   /// byte and every event, once and in order, and the model must have
   /// nothing to object to. A lying one must never hold the driver beyond

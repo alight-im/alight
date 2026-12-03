@@ -12,5 +12,5 @@ SECTIONS
   .dynstr : { *(.dynstr) }
   .hash : { *(.hash) }
   .gnu.hash : { *(.gnu.hash) }
-  /DISCARD/ : { *(.comment) *(.note .note.*) *(.eh_frame .eh_frame_hdr) *(.interp) *(.ARM.attributes) }
+  /DISCARD/ : { *(.comment) *(.note .note.*) *(.eh_frame .eh_frame_hdr) *(.interp) *(.ARM.attributes) *(.riscv.attributes) }
 }

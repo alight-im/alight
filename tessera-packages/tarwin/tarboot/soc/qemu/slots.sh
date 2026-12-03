@@ -1,5 +1,5 @@
 #!/bin/sh
-# Section 6.5 on a machine: tarboot's raw aarch64 payload on QEMU `virt`
+# Section 6.5 on a machine: tarboot's raw payload (TARBOOT_ARCH) on QEMU `virt`
 # choosing between slot A, slot B and the recovery set as boot sets are
 # refused, across the restarts it asks for.
 #

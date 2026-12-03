@@ -430,13 +430,17 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     observes each fact (`uefi/aarch64/Main.swift:188` to `:198`; IOMMU
     coverage from DMAR, IVRS or IORT,
     `tarboot/Sources/Tarboot/FirmwareTables.swift:263`, BO-056).
-  - **Gap, §5.1 (x64 and rv64):** `admitX64ProcessorEvidence`
-    (`tarboot/Sources/Tarboot/X64ProcessorAdmission.swift:65`) and
-    `admitRV64ProcessorEvidence` (`RV64ProcessorAdmission.swift:149`)
-    decode their columns, but nothing outside tests calls them: there is
-    no x64 or rv64 `tarboot` application (`tarboot/uefi/README.md:44`).
-    With the kernel gap above, no code path refuses an x64 or rv64
-    machine on the mandatory column.
+  - §5.1 rv64: the raw payload admits every hart through
+    `admitRV64ProcessorEvidence` (`tarboot/soc/rv64/Main.swift`,
+    `admitMachineProcessors`), on evidence read from the hart's device
+    tree node (`tarwin-boot/Sources/TarwinBoot/RV64TreeEvidence.swift`),
+    SBI and the hart's own `vlenb` (BO-068). Run on QEMU 10.1 `virt`,
+    where the harness names `ss1p13` for the harts.
+  - **Gap, §5.1 (x64):** `admitX64ProcessorEvidence`
+    (`tarboot/Sources/Tarboot/X64ProcessorAdmission.swift:65`) decodes its
+    column, but nothing outside tests calls it: there is no x64 `tarboot`
+    application (`tarboot/uefi/README.md`). With the kernel gap above, no
+    code path refuses an x64 machine on the mandatory column.
   - **Gap, §5.1 rv64 ("AIA (Ssaia, IMSIC, APLIC)"):** the rv64 admission
     takes the `Ssaia` extension bit only (`RV64ProcessorAdmission.swift`,
     `aia`); the snapshot it decodes has no word for an IMSIC or APLIC, so
@@ -506,8 +510,12 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   volume by fallback and by request, and tarboot handing back to firmware
   when nothing is bootable. Not run on that path: the composed Tarwin
   kernel, and firmware that meets section 5.2 by itself.
+  The rv64 raw payload (`tarboot/soc/rv64`, BO-068) passes `boot.sh` and
+  `slots.sh` of `tarboot/soc/qemu` with `TARBOOT_ARCH=rv64` on QEMU 10.1
+  `virt` after OpenSBI; the composed Tarwin kernel has not been booted
+  through it.
   Gaps: no PE32+ application for x64 or
-  rv64; UFS boot storage is not read on UEFI; no raw payload for rv64.
+  rv64; UFS boot storage is not read on UEFI.
 - §6.3: configuration parser `tarboot/Sources/Tarboot/BootConfiguration.swift`;
   member inventory (`tessera.init`, `devicekit.manager`, system image root
   hash) `tarboot/Sources/Tarboot/BootSetInventory.swift:165`.
@@ -2903,11 +2911,27 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   (`tests/TarwinGPUTests/FenceCalls.swift`) run it with sleeping threads
   and the real handle table; `FenceCallsScaleBenchmark.swift` holds the
   call, lifetime and revocation costs flat beside 4,096 fences.
-- Gap: `FenceMachine` (the scheduler, interrupt mask and read epoch the
-  fence calls need) is conformed to by the conformance guest and host
-  tests only; no kernel image composes `FenceCalls` into its dispatcher
-  over `SchedulerHeart` yet, and nothing calls `KernelFences.create` for a
-  driver, because the private call bank has no fence creation call.
+- Narrowed by GP-049: `tarwin-gpu/gpu-kernel` (`TarwinGPUKernel`) joins
+  the fence pool to the native call context and the device slots.
+  `KernelFenceSpace` (`Sources/TarwinGPUKernel/KernelFenceSpace.swift`)
+  conforms `FenceMachine` to the kernel's `CallMachine` (waits sleep in
+  the object space's address wait table, lookups run in its read epoch),
+  ties a slot's fences to its lease and revokes them by group;
+  `KernelGpuFenceContext.createFence`
+  (`Sources/TarwinGPUKernel/KernelFenceContext.swift`) makes a fence for
+  the holder of a `DeviceSlot` over a pinned word of a Memory object.
+  Verified by `gpu-kernel/Tests/TarwinGPUKernelTests/FenceSpaceTests.swift`
+  (sleeping threads over the real task, handle, device and wait tables;
+  `Cancelled` on a stop, `DeviceLost` on slot close and surprise removal,
+  donation, reclamation) and `FenceSpaceBenchmarkTests.swift` (flat beside
+  4,000 fences on 4,000 slots); `gpu-kernel/check-embedded.sh` compiles it
+  without allocation for the three targets.
+- Gap: no kernel image registers `FenceCalls` over `KernelGpuFenceContext`
+  in its dispatcher yet, and none implements `FenceCallMachine`: the QoS
+  and `donate` half over `SchedulerHeart` and `pinFenceWord` over the
+  Memory objects of `tarwin-mm` exist only in the host tests' machine.
+  `createFence` has no call number (the private call bank has no fence
+  creation call), so nothing in user mode reaches it.
   `GpuRecoveryEvidence` (`Recovery.swift`) is implemented only by host
   tests.
 - Evidence on a target: `conformance/check-gpu-guest.sh` boots the
@@ -3112,6 +3136,19 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   to VM-042), with secondary x64 vCPUs started by the guest's INIT and
   startup messages (VM-042). That is the device models and the call
   contract on another kernel's hypervisor, not evidence for Tarwin's own.
+- §24.2 "Tessera guests boot through the Tarwin boot protocol", on the same
+  host backend: `tvmm/Sources/TVMMLinux/TarwinGuest.swift` enters the
+  Tarwin x64 kernel placed by tarboot's loader
+  (`tvmm/Sources/TVMMTarwin/TarwinKernel.swift`) with the handoff block,
+  memory map and ACPI root pointer of `DirectBootInstall.swift` (VM-045).
+  Run with the composed kernel of `tessera/build/tarwin-kernel`
+  (`tvmm/tests/TVMMTests/TarwinGuest.swift`): the kernel admits the handoff
+  and crosses to its virtual base (the `virtual` stage), then halts itself
+  at the first check of `bootstrapAtVirtualBase`, at the same return
+  address as under QEMU with KVM on the same host with
+  `tarwin-image-stage`. The cause is not found; the `memory` stage is
+  unobserved on tvmm. tvmm verifies neither the image signature nor the
+  boot set on this path.
 - Read at 2456, §24.2 and §24.3 by element: ballooning and free-page
   reporting `tvmm/Sources/TVMM/Balloon.swift:23`, `:71`; topology
   `CpuTopology.swift`; PCIe bridge and MSI-X `PCIBridge.swift`, `MSIX.swift`;
@@ -4021,6 +4058,25 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   composition adds"; no package outside `tarwin-arch-hosted` names
   `HostedSoftRebootHardware` or `takeKernelEntry`, so `softReboot` has
   still run only against test platforms and the probe.
+- UP-034 closes that gap inside `tarwin-update`: target
+  `TarwinUpdateHosted`
+  (`tarwin-update/Sources/TarwinUpdateHosted/HostedSoftReboot.swift`) has
+  `HostedSoftRebootPlatform`, a `SoftRebootPlatform` over
+  `HostedSoftRebootHardware`, the reset domain's memory, a `BootSetStore`
+  and `UpdateMeasurements`, and `acceptHostedSoftReboot`, which the entered
+  kernel runs on `takeKernelEntry`. `HostedSoftRebootTests` install a
+  signed train with `PlatformTrainAuthority`, soft reboot a four-CPU
+  machine with running secondaries and have a second machine on the same
+  reset domain accept the entry (block read by `readHandoff`, boot set and
+  kernel image held to the PCR 12 event, held CPUs started, the three
+  seconds evaluated on the carried counter); a device that will not
+  quiesce and a CPU that cannot be parked end without a jump, and a
+  changed image, boot set, PCR or an out-of-window producer are refused
+  on arrival. **Gap:** the lifecycle and device members are the test's
+  models, the TPM and slot store are models, and the "next kernel" is the
+  arrival check on a second hosted machine, not a linked kernel started
+  from the placed image; step 4's "system services running" is an instant
+  the test supplies.
 
 ### §30 Panics, watchdogs and recovery — Partial
 

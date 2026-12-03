@@ -6,5 +6,10 @@
         .section .text.startup, "ax"
         .globl  _start
 _start:
+#if defined(__aarch64__)
 1:      wfe
         b       1b
+#elif defined(__riscv)
+1:      wfi
+        j       1b
+#endif

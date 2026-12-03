@@ -11,6 +11,7 @@ public struct UsageError: Error, Sendable {
 ///
 ///   tvmm run --instance <id> --vcpus <n> --memory-mib <mib> --dir <path>
 ///            [--kernel <path>] [--initrd <path>] [--cmdline <s>]
+///            [--boot-set <path>]
 ///            [--ip <addr>] [--volume <img>]... [--rootfs <img>]
 ///            [--net nat|none|tap]
 public struct RunSpec: Equatable, Sendable {
@@ -30,6 +31,9 @@ public struct RunSpec: Equatable, Sendable {
   public var kernel: URL?
   public var initialRamdisk: URL?
   public var commandLine: String?
+  /// A Tessera guest's boot set archive. With it, `kernel` is a Tarwin
+  /// kernel image entered through the Tarwin boot protocol.
+  public var bootSet: URL?
   /// The IPAM-assigned address. Recorded into meta-data; the NAT backend
   /// cannot pin it (that is `--net tap` territory).
   public var ip: String?
@@ -60,9 +64,14 @@ public let usage = """
 
     tvmm run --instance <id> --vcpus <n> --memory-mib <mib> --dir <path>
              [--kernel <path>] [--initrd <path>] [--cmdline <s>]
+             [--boot-set <path>]
              [--ip <addr>] [--volume <img>]... [--rootfs <img>]
              [--net nat|none|tap]
     tvmm --version
+
+  --kernel is a Linux kernel image. With --boot-set it is a Tarwin kernel
+  image and the guest is a Tessera guest: the kernel is entered through
+  the Tarwin boot protocol with that boot set (KVM backend).
 
   --dir holds the guest's inputs: user-data and authorized_keys seed
   cloud-init (a cidata-labelled FAT image is generated as seed.img),
@@ -101,6 +110,13 @@ public func parseCommandLine(_ arguments: [String]) throws -> CommandLine {
   spec.kernel = value(args, "--kernel").map { URL(fileURLWithPath: $0) }
   spec.initialRamdisk = value(args, "--initrd").map { URL(fileURLWithPath: $0) }
   spec.commandLine = value(args, "--cmdline")
+  spec.bootSet = value(args, "--boot-set").map { URL(fileURLWithPath: $0) }
+  if spec.bootSet != nil {
+    guard spec.kernel != nil else { throw UsageError("--boot-set needs --kernel") }
+    guard spec.initialRamdisk == nil, spec.commandLine == nil else {
+      throw UsageError("--initrd and --cmdline are for a Linux kernel, not with --boot-set")
+    }
+  }
   spec.ip = value(args, "--ip")
   for i in args.indices where args[i] == "--volume" {
     guard i + 1 < args.count else { throw UsageError("--volume needs a path") }

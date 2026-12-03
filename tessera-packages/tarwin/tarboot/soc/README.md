@@ -4,16 +4,23 @@
 the chain loads as a signed payload and enters with a device tree. The boot
 logic is the `Tarboot` library; this folder holds what makes it a program.
 
-- `aarch64/Entry.S`, `aarch64/payload.ld`: image header, reset path, register
-  and device access, kernel entry (decision BO-055).
-- `aarch64/Main.swift`: the boot sequence, start to section 6.6 transfer.
-- `Console.swift`, `Runtime.swift`: PL011 console; the few C symbols Embedded
-  Swift expects.
-- `build.sh <aarch64> <output directory>`: builds `tarboot.img`, for strict
-  alignment: with the MMU off an unaligned access faults (decision BO-063).
-- `qemu/run.sh`: boots the image on QEMU `virt` at EL2 against swtpm, with
-  `qemu/soc_chain.py` playing the SoC chain and the factory (decisions
-  BO-051, BO-053, BO-054).
+- `Boot.swift`: the boot sequence, start to section 6.6 transfer, the same
+  for every architecture.
+- `aarch64/`, `rv64/`: `Entry.S` and `payload.ld` (image header, reset path,
+  register and device access, kernel entry; decisions BO-055, BO-068) and
+  `Main.swift` (processor admission, the hold on the other processors, the
+  restart and the kernel entry of that architecture). The aarch64 image is
+  entered at EL2; the rv64 image in HS-mode by SBI firmware.
+- `Console.swift`, `Runtime.swift`: PL011 or 16550 console; the few C symbols
+  Embedded Swift expects.
+- `build.sh <aarch64|rv64> <output directory>`: builds `tarboot.img`, for
+  strict alignment: with the MMU off an unaligned access faults (decision
+  BO-063).
+- `qemu/run.sh`: boots the image on QEMU `virt` against swtpm (aarch64 at
+  EL2; with `TARBOOT_ARCH=rv64` the rv64 image after QEMU's OpenSBI, QEMU
+  10.1 or later), with `qemu/soc_chain.py` playing the SoC chain and the
+  factory (decisions BO-051, BO-053, BO-054, BO-068). `boot.sh` and
+  `slots.sh` follow `TARBOOT_ARCH`; `tarwin.sh` is aarch64 only.
 - `qemu/boot.sh <work directory>`: packs and signs a complete section 6.3
   boot set and boots it through the image to `qemu/kernel`, a test kernel
   that reports the state it was entered in (decision BO-061). Passes when two

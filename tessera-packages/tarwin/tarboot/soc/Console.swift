@@ -26,17 +26,47 @@ struct PhysicalBytes: ByteSource {
 @_silgen_name("tarboot_read8") func mmioRead8(_ address: UInt64) -> UInt8
 @_silgen_name("tarboot_write8") func mmioWrite8(_ address: UInt64, _ value: UInt8)
 
-/// The diagnostic console: an Arm PL011 the boot chain already configured.
-/// A device without one boots silently; section 35's B-codes still decide
-/// the outcome, they just have nowhere to be printed.
+/// The diagnostic console: the serial port the boot chain already
+/// configured, an Arm PL011 or a byte-wide 16550. A device without one boots
+/// silently; section 35's B-codes still decide the outcome, they just have
+/// nowhere to be printed.
 struct Console {
-  let base: UInt64?
+  enum Port {
+    case none
+    case pl011(UInt64)
+    case ns16550(UInt64)
+  }
+  let port: Port
+
+  /// A PL011 at `base`, or no console.
+  init(base: UInt64?) {
+    port = base.map { .pl011($0) } ?? .none
+  }
+
+  /// The serial port a device tree names at its root.
+  init(_ tree: PhysicalBytes) {
+    if let window = socDeviceWindow(tree, compatible: "arm,pl011") {
+      port = .pl011(window.base)
+    } else if let window = socByteSerialWindow(tree) {
+      port = .ns16550(window.base)
+    } else {
+      port = .none
+    }
+  }
 
   func put(_ byte: UInt8) {
-    guard let base else { return }
     var spins = 0
-    while mmioRead32(base + 0x18) & (1 << 5) != 0, spins < 1_000_000 { spins += 1 }
-    mmioWrite32(base, UInt32(byte))
+    switch port {
+    case .none: return
+    case .pl011(let base):
+      // Flag register: transmit FIFO full.
+      while mmioRead32(base + 0x18) & (1 << 5) != 0, spins < 1_000_000 { spins += 1 }
+      mmioWrite32(base, UInt32(byte))
+    case .ns16550(let base):
+      // Line status register: transmit holding register empty.
+      while mmioRead8(base + 5) & (1 << 5) == 0, spins < 1_000_000 { spins += 1 }
+      mmioWrite8(base, byte)
+    }
   }
 
   func line(_ text: StaticString) {

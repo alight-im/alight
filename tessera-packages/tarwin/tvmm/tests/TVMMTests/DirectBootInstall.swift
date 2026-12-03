@@ -95,7 +95,8 @@ private struct DirectBootFixture {
     tree: [UInt8]? = nil,
     hart: UInt64 = 0,
     template: BootInfo? = nil,
-    entryTables: GuestAperture? = nil
+    entryTables: GuestAperture? = nil,
+    firmware: TvmmBootFirmwareTables = .deviceTree
   ) -> TvmmDeviceTreeBootImage {
     TvmmDeviceTreeBootImage(
       architecture: architecture,
@@ -110,7 +111,8 @@ private struct DirectBootFixture {
       handoff: handoff,
       entryTables: entryTables,
       template: template ?? directBootTemplate(),
-      hart: hart)
+      hart: hart,
+      firmware: firmware)
   }
 }
 
@@ -254,6 +256,8 @@ private func directBootTranslate(_ memory: DirectBootMemory, root: UInt64, _ add
   // extent the memory map withholds from the kernel's allocator.
   #expect(system[0] & 1 != 0 && system[0] >> 31 & 1 != 0)
   #expect(system[2] >> 5 & 1 != 0 && system[3] >> 8 & 1 != 0 && system[3] >> 10 & 1 != 0)
+  // SSE is usable at entry, as after firmware: the kernel's first code uses it.
+  #expect(system[2] >> 9 & 1 != 0 && system[2] >> 10 & 1 != 0 && system[0] >> 2 & 1 == 0)
   let root = system[1]
   #expect(containsSpan(tables, root, 4096))
   #expect(
@@ -316,6 +320,85 @@ private func directBootTranslate(_ memory: DirectBootMemory, root: UInt64, _ add
       fixture.image(
         architecture: .x64, entryTables: GuestAperture(base: 0x300000, length: 0x8000)))
       == .imageOutsideRam)
+}
+
+@Test func directBootX64PublishesAcpiTablesByTheirRootPointerAndRefusesBrokenOnes() throws {
+  let fixture = DirectBootFixture()
+  let extent = GuestAperture(base: 0x130000, length: 0x20000)
+  let tables = GuestAperture(base: 0x1a0000, length: 0x8000)
+  let host = try #require(MachineCpuGeometry(sockets: 1, coresPerSocket: 8, threadsPerCore: 1))
+  let guest = try #require(
+    MachineCpuGeometry(sockets: 1, coresPerSocket: 1, threadsPerCore: 1))
+  let topology = try #require(
+    MachineCpuTopology(
+      architecture: .x64, hostCount: 8, hostGeometry: host, hostCommonFeatures: 0,
+      geometry: guest, bootCount: 1, selectedFeatures: 0))
+  let power = try #require(TvmmX64PowerControl(sleepControlPort: 0x600, resetPort: 0x604))
+  let acpi = try #require(
+    TvmmX64Acpi.compose(
+      base: extent.base, capacity: extent.length, topology: topology,
+      ecam: GuestAperture(base: 0xe000_0000, length: 1 << 20),
+      pciMemory: GuestAperture(base: 0xe010_0000, length: 0x0ff0_0000), power: power)
+  ).bytes
+  var template = directBootTemplate()
+  template.deviceTree = 0
+  func image(
+    _ bytes: [UInt8], architecture: TarwinBootArchitecture = .x64, template: BootInfo
+  ) -> TvmmDeviceTreeBootImage {
+    fixture.image(
+      architecture: architecture, deviceTree: extent, tree: bytes, template: template,
+      entryTables: architecture == .x64 ? tables : nil, firmware: .acpi)
+  }
+
+  let memory = DirectBootMemory()
+  guard
+    case .installed(let install) = TvmmDirectBootInstaller.install(
+      image(acpi, template: template), writer: memory)
+  else {
+    Issue.record("valid ACPI direct-boot image was refused")
+    return
+  }
+  // The block names the root pointer and no device tree; the tables are in
+  // memory where their own addresses say, reclaimable in the memory map
+  // and reachable through the entry identity map.
+  #expect(install.handoff.info.rsdp == extent.base && install.handoff.info.deviceTree == 0)
+  #expect(validBootInfo(install.handoff.info))
+  #expect(memory.slice(extent.base, count: acpi.count) == acpi)
+  #expect(
+    install.handoff.regions.contains {
+      $0.kind == 4 && $0.base == extent.base && $0.length == extent.length
+    })
+  let root = try #require(install.system).words[1]
+  #expect(directBootTranslate(memory, root: root, extent.base + 8) == extent.base + 8)
+
+  // A damaged root pointer, a root table outside the extent, tables that
+  // are not ACPI, an architecture tvmm describes by device tree and a
+  // template that already names a tree are refused before any write.
+  var checksum = acpi
+  checksum[9] ^= 1
+  var extended = acpi
+  extended[33] ^= 1
+  var outside = acpi
+  outside[24..<32] = [0, 0, 0x20, 0, 0, 0, 0, 0]
+  outside[32] = 0
+  outside[32] = 0 &- outside[0..<36].reduce(UInt8(0), &+)
+  var named = template
+  named.deviceTree = 0x170000
+  let refusals: [(TvmmDeviceTreeBootImage, TvmmDirectBootInstallError)] = [
+    (image(checksum, template: template), .invalidRootPointer),
+    (image(extended, template: template), .invalidRootPointer),
+    (image(outside, template: template), .invalidRootPointer),
+    (image(fixture.tree, template: template), .invalidRootPointer),
+    (image(Array(acpi[0..<20]), template: template), .invalidRootPointer),
+    (image(acpi, architecture: .aarch64, template: template), .unsupportedFirmwareTables),
+    (image(acpi, template: named), .unsupportedFirmwareTables),
+  ]
+  for (candidate, expected) in refusals {
+    let untouched = DirectBootMemory()
+    let refusal = installError(TvmmDirectBootInstaller.install(candidate, writer: untouched))
+    #expect(refusal == expected)
+    #expect(untouched.operations == 0)
+  }
 }
 
 private func directBootNanoseconds() -> UInt64 {

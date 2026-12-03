@@ -151,6 +151,22 @@ public func socBootObject(
 public func socDeviceWindow<S: ByteSource>(
   _ tree: S, compatible: StaticString
 ) -> SoCMemorySpan? {
+  deviceWindow(tree, compatible: compatible, byteRegisters: false)
+}
+
+/// Find the register window of the single enabled 16550 serial port
+/// (`ns16550a`) at the root, as `socDeviceWindow` finds any device, when its
+/// registers are one byte wide at consecutive addresses: no `reg-shift`
+/// other than zero and no `reg-io-width` other than one. A port laid out any
+/// other way returns nil, so a console never writes where the tree did not
+/// say a register is (decision BO-068).
+public func socByteSerialWindow<S: ByteSource>(_ tree: S) -> SoCMemorySpan? {
+  deviceWindow(tree, compatible: "ns16550a", byteRegisters: true)
+}
+
+private func deviceWindow<S: ByteSource>(
+  _ tree: S, compatible: StaticString, byteRegisters: Bool
+) -> SoCMemorySpan? {
   var cursor = openTree(tree)
   var addressCells: UInt64 = 0, sizeCells: UInt64 = 0
   var found: SoCMemorySpan?
@@ -201,6 +217,14 @@ public func socDeviceWindow<S: ByteSource>(
         nodeEnabled =
           item.valueLength == 5 && treeName(tree, at: item.valueAt, length: 4, "okay")
           && tree.byteAt(item.valueAt + 4) == 0
+      } else if byteRegisters, name("reg-shift") {
+        if item.valueLength != 4 || treeBig(tree, at: item.valueAt, bytes: 4) != 0 {
+          nodeEnabled = false
+        }
+      } else if byteRegisters, name("reg-io-width") {
+        if item.valueLength != 4 || treeBig(tree, at: item.valueAt, bytes: 4) != 1 {
+          nodeEnabled = false
+        }
       } else if name("reg"), item.valueLength >= 16 {
         nodeWindow = SoCMemorySpan(
           base: treeBig(tree, at: item.valueAt, bytes: 8),

@@ -1,0 +1,98 @@
+#if os(Linux) && arch(x86_64)
+import Glibc
+import TVMM
+import TVMMTarwin
+import TarwinBoot
+
+// A Tessera guest in the host machine (`HostMachine`): the Tarwin kernel
+// entered directly in the §6.6 x64 state, as tarboot would enter it, with
+// the machine described by tvmm's ACPI tables.
+
+public struct TarwinGuestConfiguration: Sendable {
+  /// The kernel image (Tarwin §7.5) and the boot set archive, as files'
+  /// bytes. Neither is authenticated here.
+  public var kernel: [UInt8]
+  public var bootSet: [UInt8]
+  public var memoryBytes: UInt64
+  public var cpus = 1
+  public var disks: [String] = []
+  public var consoleOutput: Int32 = 1
+  public var consoleInput: Int32?
+  public var control: HostMachineControl?
+  /// Called once the image is in guest memory, before the guest runs, with
+  /// the kernel's physical and virtual bases.
+  public var placed: (@Sendable (_ physical: UInt64, _ virtual: UInt64) -> Void)?
+
+  public init(kernel: [UInt8], bootSet: [UInt8], memoryBytes: UInt64) {
+    self.kernel = kernel
+    self.bootSet = bootSet
+    self.memoryBytes = memoryBytes
+  }
+}
+
+/// Guest memory before the machine starts.
+private final class BootWriter: TvmmBootMemoryWriter {
+  let ram: GuestRam
+  init(_ ram: GuestRam) { self.ram = ram }
+  func writeZeroes(guestAddress: UInt64, length: UInt64) -> Bool {
+    guard let target = ram.pointer(guestAddress, length) else { return false }
+    memset(target, 0, Int(length))
+    return true
+  }
+  func writeBytes(guestAddress: UInt64, bytes: [UInt8]) -> Bool {
+    ram.write(guestAddress, bytes[...])
+  }
+}
+
+public enum TarwinGuest {
+  public static func run(_ configuration: TarwinGuestConfiguration)
+    -> Result<TvmmMachineEnd, LinuxGuestError>
+  {
+    guard let gate = KvmCallGate() else { return .failure(.noHypervisor) }
+    return run(configuration, gate: gate)
+  }
+
+  public static func run<Gate: TvmmHostGate>(_ configuration: TarwinGuestConfiguration, gate: Gate)
+    -> Result<TvmmMachineEnd, LinuxGuestError>
+  {
+    // The seed and the placement draws come from the host's generator.
+    var generator = SystemRandomNumberGenerator()
+    let words = (0..<10).map { _ in generator.next() }
+    guard
+      let entropy = TvmmTarwinBootEntropy(
+        seed: Array(words[0..<8]), virtualDraw: words[8], physicalDraw: words[9])
+    else { return .failure(.host) }
+
+    var machine = HostMachineConfiguration(memoryBytes: configuration.memoryBytes)
+    machine.cpus = configuration.cpus
+    machine.disks = configuration.disks
+    machine.consoleOutput = configuration.consoleOutput
+    machine.consoleInput = configuration.consoleInput
+    machine.control = configuration.control
+    return HostMachine.run(machine, gate: gate) { parts in
+      let tables = TvmmTarwinX64Boot.firmwareTables
+      guard
+        let acpi = TvmmX64Acpi.compose(
+          base: tables.base, capacity: tables.length, topology: parts.topology,
+          ecam: HostMachine.ecam, pciMemory: HostMachine.pciMemory, power: parts.power)
+      else { return .failure(.layout) }
+      guard
+        let boot = TvmmTarwinX64Boot.compose(
+          kernel: configuration.kernel, bootSet: configuration.bootSet, acpi: acpi.bytes,
+          ram: parts.ram.aperture, reserved: [HostMachine.ecam], entropy: entropy)
+      else {
+        let readable = TvmmTarwinKernelLoader.extent(file: configuration.kernel, architecture: .x64)
+        return .failure(readable == nil ? .kernelImage : .layout)
+      }
+      switch TvmmDirectBootInstaller.install(boot.image, writer: BootWriter(parts.ram)) {
+      case .refused: return .failure(.layout)
+      case .installed(let installed):
+        configuration.placed?(boot.kernel.physicalBase, boot.kernel.virtualBase)
+        return .success(
+          HostMachineEntry(
+            entry: installed.kernelEntry, state: installed.entryState, system: installed.system))
+      }
+    }
+  }
+}
+#endif
