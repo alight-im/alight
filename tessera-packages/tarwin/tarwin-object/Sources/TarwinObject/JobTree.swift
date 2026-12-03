@@ -829,6 +829,13 @@ public struct JobTree: ~Copyable {
       ioRank: limits.ioRank, cpuShare: limits.cpuShare, maxQos: limits.maxQos,
       footprint: limits.footprint)
   }
+  /// Visit every live job exactly once for ownership audit. Includes the
+  /// root. The visitor must not reenter the tree or release objects.
+  public func forEachJob(_ visit: (JobKey) -> Void) {
+    for i in jobs.indices where jobs[i].id != 0 {
+      visit(JobKey(slot: i, generation: jobs[i].generation, id: jobs[i].id))
+    }
+  }
   /// Identify the threads' processes to kick after a subtree policy or state
   /// change. The walk follows the intrusive child/member lists, so its cost is
   /// the affected subtree rather than every process in the system. The visitor

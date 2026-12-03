@@ -154,6 +154,25 @@ public struct TrainDownload {
   public mutating func advance<T: TrainTransport, A: TrainAuthority>(
     transport: inout T, authority: borrowing A, running: RunningSystem, chunk: Int
   ) -> TrainDownloadStep {
+    advance(
+      transport: &transport, authority: authority, slot: otherSlot(running.slot),
+      after: running.train, chunk: chunk)
+  }
+
+  /// Continue the download of the train recovery reinstalls or repairs
+  /// `slot` with (§30.3). Recovery runs neither slot's train, so the train
+  /// need not be newer than anything; it must be the one published for
+  /// `slot`. Everything else is as for an update.
+  public mutating func advance<T: TrainTransport, A: TrainAuthority>(
+    transport: inout T, authority: borrowing A, restoring slot: BootSlot, chunk: Int
+  ) -> TrainDownloadStep {
+    advance(transport: &transport, authority: authority, slot: slot, after: nil, chunk: chunk)
+  }
+
+  private mutating func advance<T: TrainTransport, A: TrainAuthority>(
+    transport: inout T, authority: borrowing A, slot: BootSlot, after: TarwinTrainVersion?,
+    chunk: Int
+  ) -> TrainDownloadStep {
     guard chunk > 0 else { return .refused(.transportFault(artifact)) }
     if done { return .complete }
     if artifact == .manifest {
@@ -186,11 +205,11 @@ public struct TrainDownload {
         restart()
         return .refused(.manifestMalformed)
       }
-      guard running.train.precedes(decoded.train) else {
+      if let after, !after.precedes(decoded.train) {
         restart()
         return .refused(.trainNotNewer)
       }
-      guard decoded.slot == otherSlot(running.slot) else {
+      guard decoded.slot == slot else {
         restart()
         return .refused(.wrongSlot)
       }
