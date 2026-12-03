@@ -602,6 +602,8 @@ Anonymous memory and the file cache use large pages transparently when a mapping
 
 Operations: create, read and write without mapping, map, clone, resize, commit and decommit ranges, pin (for DMA), set cache policy (write-back, write-combining, uncached, device), mark purgeable, and seal (no further writes by anyone).
 
+Creating a `Contiguous` object and setting a cache policy require the entitlement `tessera.driver` (section 25.4); without it either fails with `NotEntitled`.
+
 ### 13.4 Mapping
 
 1. `Memory.map` maps a range of a memory object into an address space with protections read, read-write or read-execute. Read-write-execute does not exist; read-execute requires a code object and the `Execute` right. A `Memory.map` or `Memory.protect` that asks for Write and Execute together fails with `NotEntitled` for every process: LibTessera names the entitlement `tessera.jit` for that combination, and Tarwin grants it to no image (it is not in section 25.4). Dynamic code runs only from code objects sealed by the compile service (section 7.4).
@@ -1084,6 +1086,7 @@ Protected data lives in pages the kernel maps read-only. One small component, th
 | `tessera.hypervisor` | Virtual machines (section 23.1) |
 | `tessera.scheduling.realtime` | The `Deadline` class (section 12.3). LibTessera's `Thread.setRealtime` names this entitlement `tessera.thread.realtime`; the two names are one entitlement, and a signed entitlement note carrying either grants it |
 | `tessera.memory.extended-limit` | A higher footprint limit for the application (section 13.10) |
+| `tessera.driver` | Creating a `Contiguous` memory object and setting a memory object's cache policy (section 13.3); granted only to images of profile `system` or `driver` (section 7.1) |
 | `tessera.ember.*` | Ember's entitlements (Ember.md section 32), enforced by GPU drivers through the kernel's entitlement query |
 
 Entitlements for user-facing resources (camera, microphone, location, contacts) are enforced by the services that broker them, not by the kernel.
@@ -1526,4 +1529,5 @@ User-space file-system servers (section 20.5) receive requests and return comple
 | TW-029 | `tessera.network.raw` is a kernel-enforced entitlement: raw and ICMP `Endpoint.create` requires it, and only system images carry it | LibTessera's endpoint section names `tessera.network.raw` (raw and ICMP, system only) but section 21.3 and the "complete list" of section 25.4 omitted it, so the kernel enforced an entitlement its own specification did not have |
 | TW-030 | The image region of the user address space is `2^32` to `2^43`; heap spans, stacks and mappings take `2^43` to `2^46` | Section 13.9 requires 28 bits of entropy for images: 2^28 page-aligned positions span 2^42 bytes with 16 KiB pages and 2^40 bytes with 4 KiB pages, and neither fits the `2^32` to `2^40` region Appendix A.2 gave. `2^43` holds them with room for the images; the 30 bits of stacks and heap spans (2^44 bytes at 16 KiB) still fit above it |
 | TW-031 | The kernel has no `GpuDevice` object; section 31's row for GPU devices, buffers and fences names what section 22 provides to DeviceKit | LibTessera's section 17 states that LibTessera has no GPU type and no fence type, section 22.2 says the same of fences, and section 9.1's table of object types has no `GpuDevice`; the row of section 31 was the only place that named one |
+| TW-032 | `tessera.driver` is a kernel-enforced entitlement: creating a `Contiguous` memory object and setting a cache policy require it, and only images of profile `system` or `driver` carry it | LibTessera's memory section requires `tessera.driver` for both operations and lists it as system only, but section 25.4's complete list did not have it; drivers are the processes that need contiguous DMA buffers (section 13.3), so the profile `driver` is included |
 
