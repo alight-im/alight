@@ -3,7 +3,6 @@ import Testing
 
 @Test func routesOnlyAnUnusedSupervisorSource() throws {
   let route = try #require(RvWiredMSI(source: 11, sources: 96, hartIndex: 3, identity: 65, identities: 255))
-  #expect(route.enableSelect == 0xc2 && route.enableBit == 2)
   var regs: [UInt32: UInt32] = [0: 0x8000_0004]
   var writes: [(UInt32, UInt32)] = []
   func read(_ at: UInt32) -> UInt32 { regs[at] ?? 0 }

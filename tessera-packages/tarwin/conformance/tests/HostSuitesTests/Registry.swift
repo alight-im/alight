@@ -75,7 +75,7 @@ private func tarwinRoot() -> URL {
   }
   #expect(Set(scripts.map(\.id)) == [
     "platform.embedded-compile", "platform.entry-assembly", "integration.qemu-stage-two", "integration.qemu-storage",
-    "integration.qemu-metal-guest",
+    "integration.qemu-metal-guest", "integration.qemu-limits-guest",
   ])
   #expect(scripts.contains { $0.id == "platform.embedded-compile" && $0.suite == "platform" && $0.requirements.isEmpty })
   #expect(scripts.contains { $0.id == "platform.entry-assembly" && $0.suite == "platform" && $0.requirements.isEmpty })
@@ -111,8 +111,8 @@ private func tarwinRoot() -> URL {
 @Test func registryCoversEverySubsystemSwiftPMTestTarget() throws {
   let root = tarwinRoot()
   let harnessSelfTests: Set<String> = [
-    "AcceptanceTests", "HostSuitesTests", "ProcessControlTests", "QemuMatrixTests",
-    "QemuSuiteAdapterTests",
+    "AcceptanceTests", "GuestEvidenceTests", "HostSuitesTests", "ProcessControlTests",
+    "QemuMatrixTests", "QemuSuiteAdapterTests",
   ]
   // Coverage is package,target pair exact. Two packages may use the same
   // conventional test-target name; wiring one must never make the other

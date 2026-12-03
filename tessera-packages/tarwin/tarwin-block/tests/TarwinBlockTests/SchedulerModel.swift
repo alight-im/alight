@@ -1,4 +1,6 @@
 import TarwinBlockWire
+import TarwinDevice
+import TarwinIPC
 import XCTest
 
 @testable import TarwinBlock
@@ -222,6 +224,52 @@ final class SchedulerModelTests: XCTestCase {
     XCTAssertEqual(queue.dispatch(0), background)
     XCTAssertTrue(queue.complete(0, queue.epoch, background))
     XCTAssertEqual(queue.dispatch(0), foreground)
+  }
+
+  func testRequestsAndCompletionsAreReportedOnceEachWhenTheyHappen() {
+    let slab = BlockTestSlotSlab(count: 8)
+    var queue = BlockQueue(
+      limits: wide(), queueCount: 1, pendingLimit: 8, depth: 2, slots: slab.slots)!
+    let memory = UnsafeMutableRawBufferPointer.allocate(byteCount: 12288, alignment: 4096)
+    defer { memory.deallocate() }
+    var ring = IoRingMapping(initializing: memory, count: 64, stride: 64)!.endpoint(
+      completion: false, producer: true)!
+    var events: [BlockEvent] = []
+    let payload = BlockPayload(list: 0x1000, vectors: 1)
+    let command = BlockCommand(op: .write, lba: 16, blocks: 8, qos: .utility, queue: 0)
+    let id = queue.enqueue(command)
+
+    // A publication the resolver refuses reaches no driver and reports nothing.
+    XCTAssertEqual(
+      queue.publish(queue: 0, payload: { _, _ in nil }, ring: &ring, events: { events.append($0) }),
+      .invalid)
+    XCTAssertTrue(events.isEmpty)
+    XCTAssertEqual(
+      queue.publish(
+        queue: 0, payload: { _, _ in payload }, ring: &ring, events: { events.append($0) }),
+      .ring(.transferred(notifyPeer: false)))
+    let issued = BlockTicket(command: command, id: id, state: .pending, replay: false)
+    XCTAssertEqual(events, [.request(issued, queue: 0, epoch: 1)])
+
+    // The restarted driver receives the request again, marked as a replay.
+    XCTAssertTrue(queue.restart())
+    XCTAssertEqual(
+      queue.publish(
+        queue: 0, payload: { _, _ in payload }, ring: &ring, events: { events.append($0) }),
+      .ring(.transferred(notifyPeer: false)))
+    let replayed = BlockTicket(command: command, id: id, state: .pending, replay: true)
+    XCTAssertEqual(events.last, .request(replayed, queue: 0, epoch: 2))
+
+    // A reply from the dead driver's epoch completes nothing and reports nothing.
+    let stale = BlockCompletion(id: id, epoch: 1, queue: 0, status: .ok).record()
+    XCTAssertFalse(
+      queue.finish(queue: 0, record: stale, events: { events.append($0) }) { _, _ in XCTFail() })
+    XCTAssertEqual(events.count, 2)
+    let reply = BlockCompletion(id: id, epoch: 2, queue: 0, status: .media).record()
+    XCTAssertTrue(queue.finish(queue: 0, record: reply, events: { events.append($0) }) { _, _ in })
+    let finished = BlockTicket(command: command, id: id, state: .issued, replay: true)
+    XCTAssertEqual(events.last, .completion(finished, queue: 0, epoch: 2, status: .media))
+    XCTAssertEqual(events.count, 3)
   }
 
   func testSlabMustHoldOneSlotForEachHardwareQueue() {

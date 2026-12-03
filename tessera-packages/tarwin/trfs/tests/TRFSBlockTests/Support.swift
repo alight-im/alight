@@ -107,6 +107,8 @@ final class Drive: TrfsBlockLink {
     grants.removeAll { $0.address == data && $0.bytes == bytes || $0.address == list }
   }
   func notify(queue: UInt32) { notifications += 1 }
+  var events: [BlockEvent] = []
+  func observe(_ event: BlockEvent) { events.append(event) }
   func fault(queue: UInt32) {
     faults += 1
     restartPending = true

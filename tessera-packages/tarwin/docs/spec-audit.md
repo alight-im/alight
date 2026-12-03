@@ -154,6 +154,11 @@ The goals are measured by section 34.2; see §34.
   (`kcore/Sources/KernelProfileCheck/ContextCheck.swift`, `floatingPointDiagnostics`)
   refuses a floating-point or vector type in a function not marked
   `@_semantics("tarwin.floatingpoint")` (decision KC-020); kcore passes it.
+  The same gates also check the machine code (decision KC-023): kcore and
+  `tarwin-arch-aarch64`, compiled as kernel objects (`-Xcc -mgeneral-regs-only`),
+  name no floating-point or vector register in any instruction and carry no
+  unwind tables (rule 4); a fixture compiled without the restriction is
+  refused (`kcore/tests/check-kernel-profile.sh`).
 - §8.1 rule 3 (`TARWIN-K0001`): contexts are declared with
   `@_semantics("tarwin.context.any")` and `@_semantics("tarwin.context.sleepable")`
   (decision KC-020) and checked on the compiler's SIL by `tarwin-kernel-check`
@@ -473,9 +478,18 @@ The goals are measured by section 34.2; see §34.
   (`tarwin-sched/Sources/TarwinSched/SchedulerEvents.swift:11`, TS-100); the
   cases map one-to-one onto `ProbeSchedulerEvent`. No kernel composition
   forwards them to a `ProbeHookPoint` or the `tarwin-trace` rings yet.
-- **Gap:** `tarwin-net`, `tarwin-block`, `tarwin-syscall`, `tarwin-object`
-  and `trfs` register no `ProbeHookPoint`, so §27.3's other hook types do not
-  fire in a kernel path.
+- Block and file events: `tarwin-block` raises every request that reached a
+  driver and every accepted completion as a `BlockEvent`
+  (`tarwin-block/Sources/TarwinBlock/Queue.swift`, `PortBlockQueue.swift`),
+  and `trfs` raises file-system server requests and completions as an
+  `FsEvent` (`trfs/Sources/TRFS/FsRingSession.swift`) and carries a kernel
+  volume's block events through `TrfsBlockLink.observe` (ST-046). The fields
+  are those of `ProbeContext.block` and `ProbeContext.file`. No kernel
+  composition forwards them to a `ProbeHookPoint` or the `tarwin-trace`
+  rings yet.
+- **Gap:** `tarwin-net`, `tarwin-syscall` and `tarwin-object` register no
+  `ProbeHookPoint`, so §27.3's other hook types do not fire in a kernel
+  path.
 
 ### §28 Observability and debugging — Partial
 

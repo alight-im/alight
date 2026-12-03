@@ -114,4 +114,45 @@ fi
 set --
 for file in "$root"/Sources/KCore/*.swift; do set -- "$@" --source "$file"; done
 "$tool" --module KCore --sil "$out/kcore.sil" "$@"
+# Rules 2 and 4 on the machine code: compiled the way a kernel object is
+# (general-purpose registers only, no implicit allocation), no instruction
+# names a floating-point or vector register, and there are no unwind tables.
+# Without the register restriction the compiler zeroes buffers through NEON
+# registers, which would corrupt the interrupted thread's vector state.
+object() { # module, extra swiftc arguments..., sources
+  module=$1; shift
+  nice -n 10 swiftc -wmo -parse-as-library -target aarch64-none-none-elf \
+    -enable-experimental-feature Embedded -enable-experimental-feature Extern \
+    -enable-experimental-feature RawLayout -enable-builtin-module \
+    -Osize -no-allocations -Xcc -mgeneral-regs-only -Xfrontend -disable-stack-protector \
+    -module-name "$module" "$@" -c -o "$out/$module.o" 2>"$out/$module.object.log" \
+    || { cat "$out/$module.object.log" >&2; exit 1; }
+  object_is_general_only "$module"
+}
+object_is_general_only() { # module
+  module=$1
+  llvm-objdump -d --no-show-raw-insn "$out/$module.o" \
+    | awk -F'\t' 'NF >= 3 { print $2 "\t" $3 }' | sed 's/<[^>]*>//g' \
+    | grep -E '(^|[[:space:],[{(])[vqdshbz][0-9]+([] ,.})]|$)' >"$out/$module.fp" || true
+  if [ -s "$out/$module.fp" ]; then
+    head -n 20 "$out/$module.fp" >&2
+    echo "$module uses floating-point or vector registers" >&2
+    exit 1
+  fi
+  if llvm-objdump -h "$out/$module.o" | grep -E '\.eh_frame|\.gcc_except_table' >/dev/null; then
+    echo "$module was built with unwind tables" >&2
+    exit 1
+  fi
+}
+# The scan sees what the restriction prevents: the same source compiled
+# without it is refused.
+nice -n 10 swiftc -wmo -parse-as-library -target aarch64-none-none-elf \
+  -enable-experimental-feature Embedded -O -module-name VectorZero \
+  "$here/KernelProfileFixture/VectorZero.swift" -c -o "$out/VectorZero.o"
+if (object_is_general_only VectorZero) 2>/dev/null; then
+  echo "vector registers in an unrestricted object were not found" >&2
+  exit 1
+fi
+object VectorZero "$here/KernelProfileFixture/VectorZero.swift"
+object KCore "$root"/Sources/KCore/*.swift
 echo "kernel profile holds"

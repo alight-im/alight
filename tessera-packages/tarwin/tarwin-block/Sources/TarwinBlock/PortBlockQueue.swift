@@ -54,14 +54,17 @@ public struct PortBlockQueue: ~Copyable {
     return id
   }
   public mutating func publish(
-    queue: UInt32, payload: (UInt64, UInt64) -> BlockPayload?, ring: inout RingEndpoint
+    queue: UInt32, payload: (UInt64, UInt64) -> BlockPayload?, ring: inout RingEndpoint,
+    events: (BlockEvent) -> Void = { _ in }
   ) -> BlockPublish {
     guard !stopped else { return .idle }
-    return requests.publish(queue: queue, payload: payload, ring: &ring)
+    return requests.publish(queue: queue, payload: payload, ring: &ring, events: events)
   }
   /// Snapshot the driver's reply once. Never drop a validated completion if
   /// invalidating mappings or releasing buffer pins later has to retry.
-  public mutating func receive(queue: UInt32, record: borrowing RingRecord) -> UInt64? {
+  public mutating func receive(
+    queue: UInt32, record: borrowing RingRecord, events: (BlockEvent) -> Void = { _ in }
+  ) -> UInt64? {
     guard let r = BlockCompletion(record: record) else { return nil }
     guard r.epoch == epoch, r.queue == queue,
       let at = requests.index(of: r.id), slots[at].terminal == nil,
@@ -70,6 +73,7 @@ public struct PortBlockQueue: ~Copyable {
     let i = at
     requests.accountCompletion(t)
     slots[i].terminal = r.status
+    events(.completion(t, queue: queue, epoch: r.epoch, status: r.status))
     return r.id
   }
 

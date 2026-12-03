@@ -22,6 +22,8 @@ Initial development train; not certified. See [coverage](docs/coverage.md).
 
 **Migration:** tvmm now has the memory and stopped-state halves of the live-migration transport: canonical revision-1 explicit-endian memory frames, bounded contiguous dirty-page batches, complete clean-page image emission, exact bitmap shape/tail validation, strict epoch and sequence replay rejection, retransmission across definite write backpressure, and a terminal memory frame admitted only after complete page coverage. A separate canonical stopped-state stream carries bounded opaque vCPU/device records with exact owner coverage, exactly-once application and complete-coverage termination. Authentication, backend payload serialization/installation, TRFS placement and the Checkpoint source-fencing handoff remain transport composition work.
 
+**Conformance guest:** `conformance/guest` builds the image the QEMU-suite executor boots, for aarch64, x64 and rv64. It implements the `tarwin-qemu-suite` guest contract, starts every processor of the machine, and runs on-target cases for 18 of the 21 §32 limits against the kernel packages, measuring each limit alone and under concurrent use. The adapter accepts a bounded firmware preamble on rv64. `conformance/check-limits-guest.sh` boots all three and scores the captures with the adapter parser and the limit checker.
+
 **Encoding changes:** Initial TBIB rev. 1, private train-specific syscall index and panic-record rev. 1. The [TRFS disk format](trfs/TRFS.md) is owned by TRFS.
 
 **Storage diagnostic:** Three QEMU debug guests read the pinned TRFS fixture through a

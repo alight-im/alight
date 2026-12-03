@@ -62,3 +62,16 @@ Geometry and feature limits gate flush, FUA, discard, zero, atomic-unit and whol
 `PortBlockQueue` binds the driver scheduler to one-shot LibTessera I/O packets. Submission reserves a credit on the caller's retained port before exposing work to the driver. Backpressure returns no request ID. Dispatch and driver reply validation use the same queue and epoch; only a successful buffer retirement releases the credit into the port. Out-of-order driver replies stay ordered per client object on its port. Port closure discards packets, not outstanding DMA.
 
 When draining a failed backend, stop publication first. Do not replay finished or cancelled operations. A failed drain or failed buffer retirement retains the pending references for retry. Remaining operations replay after an epoch change; permanent removal delivers DeviceLost at the public ABI. Integration still needs the kernel's real port-object lookup, locks, pinning and wakeup providers.
+
+## Request and completion events
+
+Section 27.3 lets probes attach to block requests and completions. `publish`
+(on `BlockQueue` and `PortBlockQueue`), `BlockQueue.finish` and
+`PortBlockQueue.receive` take an `events` closure and call it with a
+`BlockEvent`: `request` once the record is in the driver's ring (a replay
+after a driver restart is reported again, marked as a replay), `completion`
+once a reply for an issued request of the current epoch has been accepted.
+A refused publication or a stale or forged reply reports nothing. The device
+owner forwards events to the device's probe hook point and trace ring; this
+package depends on neither, and without an observer the call is an empty
+closure (ST-046).
