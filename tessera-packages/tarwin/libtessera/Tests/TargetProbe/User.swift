@@ -8,10 +8,12 @@ import LibTesseraNative
 import LibTesseraTarwin
 import Synchronization
 import TarwinABI
+import TarwinTime
 
 @_extern(c, "outside_call") func outsideCallStub(_ number: UInt64, _ argument: UInt64)
 @_extern(c, "user_report") func report(_ verdict: UInt64)
 @_extern(c, "probe_inherited_job") func inheritedJob() -> UInt64
+@_extern(c, "probe_image_address") func imageAddress() -> UInt64
 
 /// A failed check leaves its number as the verdict and ends the process the
 /// same way a pass does, so the kernel reports which check it was.
@@ -599,6 +601,53 @@ func jobChecks(_ kernel: inout Kernel, job: Handle, passed: UInt64) -> UInt64 {
   return 0
 }
 
+/// Section 31 "Time": Monotonic and Boottime come from the time page and the
+/// counter this process reads itself, with no kernel entry, and agree with
+/// what the kernel answers for the same clocks; a clock the page does not
+/// hold is the kernel's to answer. Leaves in `passed` a Monotonic instant
+/// the kernel's clock is already beyond.
+func clockChecks(_ kernel: inout Kernel, passed: inout UInt64) -> UInt64 {
+  let entries = kernel.gate.entries
+  guard
+    let time = TimePage(
+      page: UnsafeRawBufferPointer(
+        start: UnsafeRawPointer(bitPattern: UInt(imageAddress() + Published.timePageOffset)),
+        count: Published.timePageBytes))
+  else { return 90 }
+  // Many readings, none earlier than the one before, the last later than
+  // the first, and the kernel never entered.
+  guard let first = try? kernel.timeRead(.monotonic, page: time), first > 0 else { return 91 }
+  var last = first
+  for _ in 0..<2_000 {
+    guard let now = try? kernel.timeRead(.monotonic, page: time), now >= last else { return 92 }
+    last = now
+  }
+  guard last > first, kernel.gate.entries == entries else { return 93 }
+  // The kernel reads the same counter under the same parameters, so its
+  // answer lies between the page readings taken around it.
+  guard let before = try? kernel.timeRead(.monotonic, page: time),
+    let asked = try? kernel.timeRead(.monotonic),
+    let after = try? kernel.timeRead(.monotonic, page: time),
+    before >= last, before <= asked, asked <= after
+  else { return 94 }
+  guard let bootBefore = try? kernel.timeRead(.boottime, page: time),
+    let bootAsked = try? kernel.timeRead(.boottime),
+    let bootAfter = try? kernel.timeRead(.boottime, page: time),
+    bootBefore >= after, bootBefore <= bootAsked, bootAsked <= bootAfter,
+    kernel.gate.entries == entries + 2
+  else { return 95 }
+  // Nobody set the wall clock, so the page cannot answer Realtime and the
+  // kernel is asked; this kernel has no such clock and says so. A CPU clock
+  // is never the page's.
+  guard time.read(.realtime) == nil, time.read(.threadCpu) == nil,
+    (try? kernel.timeRead(.realtime, page: time)) == nil,
+    (try? kernel.timeRead(.threadCpu, page: time)) == nil,
+    kernel.gate.entries == entries + 4
+  else { return 96 }
+  passed = before
+  return 0
+}
+
 @_cdecl("user_main")
 public func userMain(_ first: UInt64, _ kernelAddress: UInt64, _ unmappedAddress: UInt64) -> Never {
   var kernel = LibTessera(gate: CountedGate())
@@ -656,13 +705,11 @@ public func userMain(_ first: UInt64, _ kernelAddress: UInt64, _ unmappedAddress
   }
   guard refused, needed >= UInt64(VersionInfo.byteCount) else { stop(7) }
 
-  // 5. The clock moves forward by the kernel's tick between two reads, and a
-  // clock this kernel does not have is an error rather than a time.
-  guard let t0 = try? kernel.timeRead(.monotonic), let t1 = try? kernel.timeRead(.monotonic),
-    t1 == t0 + Published.tick, let boot = try? kernel.timeRead(.boottime),
-    boot == t1 + Published.tick
-  else { stop(8) }
-  if (try? kernel.timeRead(.realtime)) != nil { stop(9) }
+  // 5. The clocks, from the time page with the machine's counter and from
+  // the kernel.
+  var t0: UInt64 = 0
+  let failedClock = clockChecks(&kernel, passed: &t0)
+  guard failedClock == 0 else { stop(failedClock) }
 
   // 6. Log.write has seven words: more than six, so LibTessera passes them
   // in the argument block the kernel copies from this process.

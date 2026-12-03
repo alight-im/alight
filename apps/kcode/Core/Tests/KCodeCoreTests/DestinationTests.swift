@@ -30,6 +30,36 @@ struct DestinationTests {
     ])
   }
 
+  @Test func macCatalystVariantBuildsForTheMacABI() throws {
+    let destination = try Destination(specifier: "platform=macOS,variant=Mac Catalyst")
+    #expect(destination.platform == .macCatalyst)
+    // A Catalyst build compiles for the Mac ABI of iOS: neither the plain
+    // Mac nor a device build.
+    let flags = destination.swiftPMFlags
+    #expect(flags.contains("arm64-apple-ios\(destination.osVersion)-macabi"))
+    #expect(flags != (try Destination(specifier: "platform=macOS").swiftPMFlags))
+    #expect(flags != (try Destination(specifier: "generic/platform=iOS").swiftPMFlags))
+  }
+
+  @Test func macOSVariantIsThePlainMac() throws {
+    let destination = try Destination(specifier: "platform=macOS,variant=macOS")
+    #expect(destination == (try Destination(specifier: "platform=macOS")))
+  }
+
+  @Test func catalystShorthandMatchesTheVariantSpelling() throws {
+    let shorthand = try Destination(specifier: "platform=Mac Catalyst")
+    #expect(shorthand == (try Destination(specifier: "platform=macOS,variant=Mac Catalyst")))
+  }
+
+  @Test func variantOfAnotherPlatformThrows() {
+    #expect(throws: KCodeError.self) {
+      try Destination(specifier: "platform=iOS,variant=Mac Catalyst")
+    }
+    #expect(throws: KCodeError.self) {
+      try Destination(specifier: "platform=macOS,variant=DriverKit")
+    }
+  }
+
   @Test func missingPlatformThrows() {
     #expect(throws: KCodeError.self) {
       try Destination(specifier: "name=iPhone 17")

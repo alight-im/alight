@@ -22,6 +22,7 @@ import TarwinObjectCalls
 import TarwinSync
 import TarwinSyncCalls
 import TarwinSyscall
+import TarwinTime
 import TarwinUserCopy
 
 @_extern(c, "probe_finish") func finishStub(_ line: UnsafePointer<UInt8>, _ failed: UInt64)
@@ -35,6 +36,48 @@ func finish(_ line: UnsafePointer<UInt8>, _ failed: UInt64) -> Never {
 @_extern(c, "probe_image_base") func imageBase() -> UInt64
 @_extern(c, "probe_range_begin") func rangeBegin() -> UInt64
 @_extern(c, "probe_range_end") func rangeEnd() -> UInt64
+/// `machine.S`: the unprivileged mode may read the counter from here on.
+@_extern(c, "probe_counter_grant") func grantCounter()
+/// `machine.S`: one page of kernel memory, page aligned.
+@_extern(c, "probe_clock_page") func clockPage() -> UnsafeMutableRawPointer
+/// The counter of section 17.1, through the routine LibTessera gives a
+/// process: the kernel and the process read the same one.
+@_extern(c, "libtessera_tarwin_counter") func counter() -> UInt64
+#if arch(arm64)
+  @_extern(c, "probe_counter_frequency") func counterFrequency() -> UInt64
+#elseif arch(riscv64)
+  /// The `time` counter of the QEMU `virt` machine `run.sh` starts counts
+  /// at 10 MHz; its device tree says so, and the boot code keeps no tree.
+  func counterFrequency() -> UInt64 { 10_000_000 }
+#elseif arch(x86_64)
+  @_extern(c, "probe_port_in") func portIn(_ port: UInt64) -> UInt64
+  @_extern(c, "probe_port_out") func portOut(_ port: UInt64, _ value: UInt64)
+  /// The time-stamp counter measured against the interval timer, as boot
+  /// calibration does where firmware does not state the frequency: channel 0
+  /// counts down at 1,193,182 Hz, and the counter is read at both ends of
+  /// 20 ms of it.
+  func counterFrequency() -> UInt64 {
+    let rate: UInt64 = 1_193_182
+    portOut(0x43, 0x34)  // channel 0, both bytes, rate generator
+    portOut(0x40, 0)
+    portOut(0x40, 0)  // reload 65,536
+    func latched() -> UInt16 {
+      portOut(0x43, 0x00)
+      let low = portIn(0x40)
+      return UInt16(truncatingIfNeeded: low | portIn(0x40) << 8)
+    }
+    let start = latched()
+    let from = counter()
+    var elapsed: UInt16 = 0
+    var turns = 0
+    while elapsed < 23_864 {
+      elapsed = start &- latched()
+      turns += 1
+      guard turns < 100_000_000 else { fail("LIBTESSERA-PROBE-FAILED interval timer\n") }
+    }
+    return (counter() - from) * rate / UInt64(elapsed)
+  }
+#endif
 
 /// The architecture's unprivileged accessors (Tarwin §10.3): the copy
 /// routines of this target's `tarwin-arch-*` package, joined to the call
@@ -55,7 +98,10 @@ public func copyFixup(_ programCounter: UInt64) -> UInt64 {
 /// against what the process says it asked for.
 struct KernelState {
   var calls: UInt64 = 0
-  var ticks: UInt64 = 0
+  /// The clocks, calibrated at the counter when the kernel half started,
+  /// and how often the process asked the kernel to read one.
+  var clocks: SystemClocks
+  var clockReads: UInt64 = 0
   var logRecords = 0
   /// FNV-1a over the level, subsystem, category and message of every
   /// record, each text followed by its length.
@@ -161,9 +207,8 @@ struct ProbeMachine: CallMachine {
     return body(word)
   }
   func critical<R>(_ body: () -> R) -> R { body() }
-  /// The clock the process reads through `Time.read`: it moves only when
-  /// read, so a deadline at or before the last reading has passed.
-  func monotonic() -> UInt64 { Layout.state.pointee.ticks }
+  /// Monotonic, from the counter and the parameters the time page holds.
+  func monotonic() -> UInt64 { now().monotonic }
   /// No other thread exists to own a lock word.
   func liveOwner32(encodedWord: UInt32) -> UInt64 { 0 }
   func schedule(_ event: AddressChange, deadline: UInt64) {
@@ -409,6 +454,31 @@ struct ChannelMemory: ChannelUserInput, ChannelUserOutput {
   }
 }
 
+/// The kernel's clocks at this instant.
+func now() -> SystemTime {
+  guard let time = Layout.state.pointee.clocks.read(counter: counter()) else {
+    fail("LIBTESSERA-PROBE-FAILED kernel clock\n")
+  }
+  return time
+}
+
+/// Calibrate the clocks at the counter's present value, let the process
+/// read the counter, and publish the time page (section 10.4) where the
+/// process looks for it. The page is written in kernel memory and reaches
+/// the process through the unprivileged accessors, whole, before the
+/// process runs.
+func startClocks() -> SystemClocks {
+  grantCounter()
+  let page = UnsafeMutableRawBufferPointer(start: clockPage(), count: Published.timePageBytes)
+  guard let clocks = SystemClocks(frequency: counterFrequency(), counter: counter()),
+    let writer = TimePageWriter(freshPage: page), writer.publish(clocks),
+    copyBytesToUser(
+      to: imageBase() + Published.timePageOffset, from: UnsafeRawBufferPointer(page),
+      range: rangeBegin()..<rangeEnd(), primitive: unprivileged())
+  else { fail("LIBTESSERA-PROBE-FAILED time page\n") }
+  return clocks
+}
+
 /// The log, the clock and the system's description of itself.
 struct ServiceContext: LogCallContext, TimeCallClock, SystemInfoContext {
   var userRange: Range<UInt64> { rangeBegin()..<rangeEnd() }
@@ -435,12 +505,13 @@ struct ServiceContext: LogCallContext, TimeCallClock, SystemInfoContext {
     state.pointee.logRecords += 1
   }
 
-  /// Monotonic and boot time advance by one tick per read; no other clock
-  /// exists in this composition.
+  /// Monotonic and boot time, read from the counter; no other clock exists
+  /// in this composition.
   func read(clock: UInt32) -> UInt64? {
     guard clock <= 1 else { return nil }
-    Layout.state.pointee.ticks += Published.tick
-    return Layout.state.pointee.ticks
+    Layout.state.pointee.clockReads += 1
+    let time = now()
+    return clock == 0 ? time.monotonic : time.boot
   }
 
   mutating func copyInfo(topic: UInt32, version _: UInt32, into: UnsafeMutableRawBufferPointer) {
@@ -681,7 +752,7 @@ public func kernelStart() -> UInt64 {
   object.initializeElement(at: 0, to: header)
   Layout.state.initialize(
     to: KernelState(
-      object: object.baseAddress!, space: space.baseAddress!, channels: channels.baseAddress!,
+      clocks: startClocks(), object: object.baseAddress!, space: space.baseAddress!, channels: channels.baseAddress!,
       ports: ports.baseAddress!, tasks: tasks.baseAddress!,
       bounceBytes: UnsafeMutableRawBufferPointer(carve(&cursor, UInt8.self, Layout.channelBytes)),
       bounceNames: carve(&cursor, UInt64.self, Layout.messageHandles), process: process,
@@ -801,7 +872,7 @@ func processTerminatedForOrigin() -> Never {
   // the clock was read exactly as often as the process read it.
   guard state.pointee.logRecords == 2, state.pointee.logDigest == Script.expectedDigest()
   else { fail("LIBTESSERA-PROBE-FAILED log records differ\n") }
-  guard state.pointee.ticks == Script.clockReads * Published.tick else {
+  guard state.pointee.clockReads == Script.clockReads else {
     fail("LIBTESSERA-PROBE-FAILED clock reads differ\n")
   }
   finish(passLine.utf8Start, 0)

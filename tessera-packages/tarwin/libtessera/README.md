@@ -193,8 +193,15 @@ runs in the unprivileged mode and holds a `LibTessera` over a gate that
 counts its entries and forwards to `NativeHardwareGate`; its system-call
 instruction is LibTessera's generated gate, the only code inside the image's
 registered library range (section 10.1). It reads handle information,
-duplicates, replaces and closes handles, reads `System.info` and the clock,
-and writes log records (seven words, so through the argument block). It
+duplicates, replaces and closes handles, reads `System.info`, and writes
+log records (seven words, so through the argument block). It reads
+Monotonic and Boottime two thousand times through the time page (section
+10.4) with the machine's counter, which the kernel half let the
+unprivileged mode read and calibrated the page at (LT-039): the readings
+never go back, they advance, the kernel is not entered for any of them, and
+what the kernel answers for the same clock lies between the page readings
+taken around the call. Realtime, which nobody set, and a CPU clock fall
+through to the kernel. It
 then creates an event and an event pair, signals and waits on them, waits
 through a wait-only duplicate that may not signal, names the event and
 reads the name back with `Object.info`, sees a peer close, and runs
@@ -261,5 +268,5 @@ and with 64, a probe ring record read from a ring of 64 slots and of
 65,536, and a trace event of a disabled category and one written to a ring
 of 64 slots and of 65,536).
 
-Choices made where the specification is silent are LT-001 to LT-037 in
+Choices made where the specification is silent are LT-001 to LT-039 in
 `../docs/decisions.md`.

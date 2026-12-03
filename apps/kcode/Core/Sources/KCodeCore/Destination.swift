@@ -33,7 +33,10 @@ public struct Destination: Sendable, Equatable {
   ///
   /// Accepted forms: `platform=macOS`,
   /// `platform=iOS Simulator,name=iPhone 17,OS=26.2`,
-  /// `generic/platform=iOS`. Unknown keys are kept out of the result but do
+  /// `generic/platform=iOS`, `platform=macOS,variant=Mac Catalyst`. A
+  /// `variant` other than the platform's own name or Mac Catalyst is an
+  /// error: building for the wrong variant silently would produce a
+  /// binary for a different platform than the one asked for. Unknown keys are kept out of the result but do
   /// not fail parsing; a specifier without `platform=` is an error.
   public init(specifier: String) throws {
     var specifier = specifier.trimmingCharacters(in: .whitespaces)
@@ -56,7 +59,17 @@ public struct Destination: Sendable, Equatable {
         "destination `\(specifier)` has no platform; expected `platform=…`"
       )
     }
-    platform = try Platform(argument: platformName)
+    let named = try Platform(argument: platformName)
+    if let variant = keys["variant"], variant.lowercased() != named.rawValue.lowercased() {
+      guard named == .macOS, try Platform(argument: variant) == .macCatalyst else {
+        throw KCodeError.invalidArgument(
+          "destination `\(specifier)` names variant `\(variant)`, which `\(named.rawValue)` does not have"
+        )
+      }
+      platform = .macCatalyst
+    } else {
+      platform = named
+    }
     if let os = keys["os"], os != "latest" {
       osVersion = os
     } else {

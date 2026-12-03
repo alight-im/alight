@@ -1177,6 +1177,8 @@ final class ProviderTests: XCTestCase {
       (.accessDenied, 4),
       (.invalidHandle, 2),
       (.wrongType, 3),
+      (.badState, 23),
+      (.outOfMemory, 30),
     ] {
       calls.context.next = lookup
       XCTAssertEqual(invoke([77]).code, code)

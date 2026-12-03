@@ -6,8 +6,14 @@ enum Published {
   static let osCalVer: UInt32 = 202_611
   static let libTesseraAbi: UInt32 = 1
   static let buildId: UInt64 = 0x7461_7277_696e_3331
-  /// How far the kernel half's clock moves on every read.
-  static let tick: UInt64 = 1_000
+  /// Where the kernel half publishes the time page (Tarwin.md section
+  /// 10.4), as a distance from the start of the process image, and how long
+  /// the page is. The image and its stack leave the pages between untouched.
+  /// A whole kernel maps the page read-only at the address of Appendix A.2;
+  /// this probe has no memory manager, so the page is one of the process's
+  /// own and only its content and the counter under it are the kernel's.
+  static let timePageOffset: UInt64 = 0x10_0000
+  static let timePageBytes = 4096
 }
 
 enum Script {
@@ -23,7 +29,9 @@ enum Script {
   /// The levels of the two records, as the numbers that cross the boundary.
   static let shortLevel: UInt32 = 3
   static let longLevel: UInt32 = 5
-  static let clockReads: UInt64 = 3
+  /// How often the process asks the kernel for a clock it has; every other
+  /// reading comes from the time page.
+  static let clockReads: UInt64 = 2
 
   static func mix(_ part: UnsafeRawBufferPointer, into digest: inout UInt64) {
     for byte in part { digest = (digest ^ UInt64(byte)) &* 0x0000_0100_0000_01b3 }
