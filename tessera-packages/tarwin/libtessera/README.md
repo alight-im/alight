@@ -346,7 +346,9 @@ the right for one of the two. Over a ring-backed port it reads posted
 packets and signal completions out of the completion ring with no kernel
 entry, and a ring channel write and read are parked in the submission turn,
 carried out after its locks drop and completed as Io ring records with the
-event handle moved across the channel. It creates memory over the kernel's memory
+event handle moved across the channel. A ring timer submission arms a
+one-shot timer without a kernel entry and reads back its Timer completion
+through the same ring. It creates memory over the kernel's memory
 manager, reads and writes it across pages, resizes it, takes shared and
 copy-on-write slices, locks and unlocks it, narrows a duplicate's rights,
 reads exact `MemoryInfo` records for the parent and slice through generic
@@ -363,8 +365,9 @@ the run if one would park.
 The kernel half answers with the kernel's trap decoder, `dispatchCall` and
 the providers over the kernel's own object space (`TarwinCallKernel`: handle
 table, event pool, object and address wait tables), the channel providers
-over the kernel's channel space and the port providers over its port space
-(both `TarwinIPCKernel`), the job and current-process providers over its
+over the kernel's channel space and the port, observer and timer providers
+over its port and timer spaces (all `TarwinIPCKernel`), the job and
+current-process providers over its
 task space (`KernelTaskSpace`) plus the log, time and system-information
 providers, and the memory providers over the kernel's object space,
 address space and composition (`TarwinMM`). A message crosses between the
