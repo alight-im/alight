@@ -7,6 +7,10 @@
 #include <errno.h>
 #include <signal.h>
 #include <string.h>
+#include <stdlib.h>
+#include <os/clock.h>
+#include <os/object.h>
+#include <os/workgroup.h>
 
 static _Thread_local th_exception_callback callback;
 static _Thread_local th_exception_will_terminate_callback will_terminate_callback;
@@ -357,6 +361,70 @@ int th_exception_copy_handler(mach_port_t target, exception_mask_t mask, int tas
     th_release_port_reference(ports[i]);
   }
   return KERN_SUCCESS;
+}
+
+/* The interval creation entry is exported by the system workgroup library but
+ * omitted from its public header; the rest of the workgroup interface is in
+ * <os/workgroup.h>. Its arguments are the name, clock and attributes. */
+extern os_workgroup_interval_t os_workgroup_interval_create(const char *,
+    os_clockid_t, os_workgroup_attr_t);
+
+struct th_workgroup_join_token_box {
+  os_workgroup_join_token_s token;
+};
+
+void *th_workgroup_interval_create(const char *name, int *error) {
+  errno = 0;
+  os_workgroup_interval_t group = os_workgroup_interval_create(
+      name, OS_CLOCK_MACH_ABSOLUTE_TIME, NULL);
+  *error = group ? 0 : errno;
+  return (void *)group;
+}
+
+void th_workgroup_interval_destroy(void *group) {
+  if (!group) return;
+  os_workgroup_cancel((os_workgroup_t)group);
+  os_release(group);
+}
+
+int th_workgroup_interval_join(void *group, th_workgroup_join_token_t *out) {
+  struct th_workgroup_join_token_box *box = calloc(1, sizeof(*box));
+  if (!box) return ENOMEM;
+  int result = os_workgroup_join((os_workgroup_t)group, &box->token);
+  if (result != 0) {
+    free(box);
+    *out = NULL;
+    return result;
+  }
+  *out = box;
+  return 0;
+}
+
+void th_workgroup_interval_leave(void *group, th_workgroup_join_token_t token) {
+  if (!token) return;
+  struct th_workgroup_join_token_box *box = token;
+  os_workgroup_leave((os_workgroup_t)group, &box->token);
+  free(box);
+}
+
+int th_workgroup_interval_start(void *group, uint64_t start, uint64_t deadline) {
+  return os_workgroup_interval_start((os_workgroup_interval_t)group, start, deadline, NULL);
+}
+
+int th_workgroup_interval_update(void *group, uint64_t deadline) {
+  return os_workgroup_interval_update((os_workgroup_interval_t)group, deadline, NULL);
+}
+
+int th_workgroup_interval_finish(void *group) {
+  return os_workgroup_interval_finish((os_workgroup_interval_t)group, NULL);
+}
+
+void th_workgroup_interval_cancel(void *group) {
+  os_workgroup_cancel((os_workgroup_t)group);
+}
+
+int th_workgroup_interval_testcancel(void *group) {
+  return os_workgroup_testcancel((os_workgroup_t)group) ? 1 : 0;
 }
 
 int th_initialize_worker(void) {

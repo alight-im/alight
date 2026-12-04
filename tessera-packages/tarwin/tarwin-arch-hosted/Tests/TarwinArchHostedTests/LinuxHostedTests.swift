@@ -165,6 +165,16 @@ final class LinuxHostedTests: XCTestCase {
     XCTAssertEqual(cpu.performanceCount, expected)
   }
 
+  func testWorkIntervalFailsClosed() {
+    XCTAssertThrowsError(try HostWorkInterval(name: "tarwin.test.interval")) { error in
+      guard let hostError = error as? HostError else {
+        XCTFail("unexpected error: \(error)")
+        return
+      }
+      XCTAssertEqual(hostError.code, ENOSYS)
+    }
+  }
+
   func testWorkerPolicy() throws {
     let cpu = HostCPU()
     XCTAssertGreaterThan(cpu.logicalCount, 0)

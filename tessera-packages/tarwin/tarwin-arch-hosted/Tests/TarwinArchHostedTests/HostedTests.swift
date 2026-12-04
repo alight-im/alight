@@ -168,6 +168,63 @@ final class HostedTests: XCTestCase {
     XCTAssertThrowsError(try worker.apply(.realtime(periodNanos: 2, computationNanos: 1, constraintNanos: 3)))
   }
 
+  /// XNU's repeatable interval ordering is observable without asserting a
+  /// private errno value: a member can start, update and finish the same
+  /// instance, a repeated start is rejected, and a later instance can start.
+  /// The same operations outside membership are rejected rather than treated
+  /// as workload progress.
+  func testWorkIntervalLifecycleAndMembership() throws {
+    let interval = try HostWorkInterval(name: "tarwin.test.interval")
+    let clock = HostClock()
+    var ranBody = false
+    try interval.withMembership {
+      ranBody = true
+      let start = clock.absoluteNanos()
+      try interval.start(startNanos: start, deadlineNanos: start + 10_000_000)
+      XCTAssertThrowsError(try interval.start(startNanos: start, deadlineNanos: start + 10_000_000))
+      try interval.update(deadlineNanos: start + 20_000_000)
+      try interval.finish()
+      let nextStart = clock.absoluteNanos()
+      try interval.start(startNanos: nextStart, deadlineNanos: nextStart + 10_000_000)
+      try interval.finish()
+    }
+    XCTAssertTrue(ranBody)
+    XCTAssertThrowsError(try interval.finish())
+    XCTAssertThrowsError(try interval.start(startNanos: 20, deadlineNanos: 10))
+    interval.cancel()
+    XCTAssertTrue(interval.isCancelled)
+    XCTAssertThrowsError(try interval.withMembership {})
+  }
+
+  /// A membership is the calling thread's token, not ownership of the whole
+  /// owner: two participating threads can join independently and either one
+  /// can report progress for the shared interval.
+  func testWorkIntervalMembershipAcrossThreads() throws {
+    let interval = try HostWorkInterval(name: "tarwin.test.interval.threads")
+    let clock = HostClock()
+    let start = clock.absoluteNanos()
+    try interval.withMembership {
+      try interval.start(startNanos: start, deadlineNanos: start + 30_000_000)
+    }
+    let joined = DispatchSemaphore(value: 0)
+    let release = DispatchSemaphore(value: 0)
+    let worker = try HostCPU().startWorker(name: "tarwin.test.interval-member") {
+      do {
+        try interval.withMembership {
+          joined.signal()
+          release.wait()
+          try interval.finish()
+        }
+      } catch {
+        XCTFail("worker interval membership failed: \(error)")
+        joined.signal()
+      }
+    }
+    XCTAssertEqual(joined.wait(timeout: .now() + 2), .success)
+    release.signal()
+    worker.waitUntilFinished()
+  }
+
   func testExceptionDeliveryAndResume() throws {
     let result = try exceptionProbe(arguments: [])
     XCTAssertEqual(result.status, 0, result.output)
