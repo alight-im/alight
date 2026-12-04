@@ -841,7 +841,9 @@ runs against the hosted model (decision AH-074):
   Express hierarchy (section 19.1), and `HostedPCIResetBus`,
   `HostedPCIMsiConfig` and `HostedPCIMsiXTable`, which run its reset, MSI and
   MSI-X programming sequencers against the same hierarchy (sections 18.2 and
-  19.6).
+  19.6). `HostedPlatformDeviceControl` runs its power and platform-reset
+  controllers against a hosted power domain for a platform device with no bus
+  power substate of its own (section 19.6).
 
 Build and test it from `kernel-ports/` with the same capped commands, for
 example `nice -n 10 swift test -j 2 --filter PanicStoresTests`.

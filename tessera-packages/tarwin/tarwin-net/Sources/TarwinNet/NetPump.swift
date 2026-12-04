@@ -542,15 +542,25 @@ public final class NetPump {
     return out
   }
 
-  private func tuple(of id: UInt64) -> TcpTuple? {
-    table.withConnection(id) { TcpTuple(path: $0.path) }
+  private func connectionFlow(of id: UInt64) -> TcpFlow? {
+    table.withConnection(id) { TcpFlow(path: $0.path) }
   }
 
-  private func flow(of tuple: TcpTuple) -> UInt64 {
+  /// The inline flow of array-spelled addresses, or nil when either address
+  /// is not the 4 or 16 bytes of an IP address. Input that came through the
+  /// wire parser always satisfies this; the check is for directly built
+  /// hosted segments and keeps malformed input unclaimed rather than fatal.
+  private func flow(local: [UInt8], remote: [UInt8], localPort: UInt16, remotePort: UInt16)
+    -> TcpFlow?
+  {
+    guard let local = NetAddress(local), let remote = NetAddress(remote) else { return nil }
+    return TcpFlow(local: local, remote: remote, localPort: localPort, remotePort: remotePort)
+  }
+
+  private func pacingFlow(of flow: TcpFlow) -> UInt64 {
     flowKey(
-      family: tuple.local.count == 4 ? .v4 : .v6, source: tuple.local,
-      destination: tuple.remote, sourcePort: tuple.localPort,
-      destinationPort: tuple.remotePort, transportProtocol: 6)
+      source: flow.local, destination: flow.remote, sourcePort: flow.localPort,
+      destinationPort: flow.remotePort, transportProtocol: 6)
   }
 
   /// Flow identity and QoS for one connection's egress. Pacing only works
@@ -558,8 +568,8 @@ public final class NetPump {
   /// connect, write, finish and pump alike — so composition never hands a
   /// connection a bare emit closure.
   private func egressContext(_ id: UInt64) -> (flow: UInt64, background: Bool)? {
-    guard let tuple = table.withConnection(id, { TcpTuple(path: $0.path) }) else { return nil }
-    return (flow(of: tuple), background.contains(id))
+    guard let flow = connectionFlow(of: id) else { return nil }
+    return (pacingFlow(of: flow), background.contains(id))
   }
 
   /// Publish one segment of a connection with what the connection said of
@@ -803,10 +813,10 @@ public final class NetPump {
   public func input(
     _ segment: TcpSegment, at now: UInt64, admit: (TcpSegment) -> Bool = { _ in true }
   ) -> Bool {
-    let tuple = TcpTuple(
+    guard let flow = flow(
       local: segment.destination, remote: segment.source, localPort: segment.destinationPort,
-      remotePort: segment.sourcePort)
-    guard let id = table.find(tuple) else { return false }
+      remotePort: segment.sourcePort), let id = table.find(flow)
+    else { return false }
     signalObjects.insert(.connection(id))
     if let binding = connectionSession[id] { signalObjects.insert(.session(binding.session)) }
     let result = table.withConnection(id) { conn in
@@ -1573,10 +1583,11 @@ public final class NetPump {
     guard error.originalProtocol == 6 else { return .notTcp }
     guard let sourcePort = error.sourcePort, let destinationPort = error.destinationPort
     else { return .noTuple }
-    let tuple = TcpTuple(
+    guard let flow = flow(
       local: error.originalSource, remote: error.originalDestination,
       localPort: sourcePort, remotePort: destinationPort)
-    guard let id = table.find(tuple) else { return .noConnection }
+    else { return .noTuple }
+    guard let id = table.find(flow) else { return .noConnection }
     signalObjects.insert(.connection(id))
     if let binding = connectionSession[id] { signalObjects.insert(.session(binding.session)) }
     let disposition: IcmpErrorDisposition = table.withConnection(id) { conn in
@@ -2712,11 +2723,12 @@ public final class NetPump {
         segment.coalescedSegments = tcpTrainSegments(
           payloadBytes: segment.payload.count, segmentSize: coalescedSegmentSize)
       }
+      guard let segmentFlow = flow(
+        local: segment.destination, remote: segment.source,
+        localPort: segment.destinationPort, remotePort: segment.sourcePort)
+      else { return .malformed }
       if let endpointFilter,
-        let id = table.find(
-          TcpTuple(
-            local: segment.destination, remote: segment.source,
-            localPort: segment.destinationPort, remotePort: segment.sourcePort)),
+        let id = table.find(segmentFlow),
         !endpointFilter(.connection(id, session: connectionSession[id]?.session), packet)
       {
         // Dropped on delivery: the connection never sees the segment, so
@@ -2729,10 +2741,7 @@ public final class NetPump {
         // own, while a delayed obligation either emits now (second segment)
         // or this pump's rearm publishes its exact deadline. pump() is a
         // cheap no-op when nothing is presently owed.
-        let tuple = TcpTuple(
-          local: segment.destination, remote: segment.source,
-          localPort: segment.destinationPort, remotePort: segment.sourcePort)
-        if let id = table.find(tuple) {
+        if let id = table.find(segmentFlow) {
           pump(id, at: now, publish: publish)
         }
         return .connection

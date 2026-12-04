@@ -100,5 +100,77 @@ else
     script=$tree/tarboot/uefi/qemu/slots.sh
 fi
 
+# Read the protected slot state of a machine after its run, through the
+# owner harness's offline TPM commands.
+tpm_state() (
+    here=$tree/tarboot/soc/qemu
+    . "$here/tpm.sh"
+    tpm_offline "$1" state
+)
+
+# Check what the wrong-slot scenario must leave behind: slot A's three tries
+# spent on the set signed for B, the fallback into the valid B set, and the
+# protected state of section 6.5. `pattern` is the refusal line the chain
+# prints for one try (the raw payload names the mismatch; the UEFI
+# application returns one generic refusal to firmware).
+wrong_slot_held() {  # <console> <TPM work directory> <one try's refusal pattern>
+    local console=$1 tpm=$2 pattern=$3 refusals fallbacks state
+    refusals=$(grep -c "$pattern" "$console" || true)
+    ((refusals == 3)) || {
+        echo "slot-scenarios.sh: slot binding: expected 3 wrong-slot refusals, saw $refusals" >&2
+        return 1
+    }
+    fallbacks=$(grep -c 'TARWIN-B0003' "$console" || true)
+    ((fallbacks == 1)) || {
+        echo "slot-scenarios.sh: slot binding: expected one exhausted-slot fallback, saw $fallbacks" >&2
+        return 1
+    }
+    grep -q '^BOOT-TEST PASS' "$console" \
+        || { echo "slot-scenarios.sh: slot binding: the fallback kernel did not pass" >&2; return 1; }
+    grep -q '^  slot=B' "$console" \
+        || { echo "slot-scenarios.sh: slot binding: the kernel was not entered from slot B" >&2; return 1; }
+    state=$(tpm_state "$tpm")
+    [[ $state == 'active=B a=0- b=2- recovery=0 floor=1' ]] || {
+        echo "slot-scenarios.sh: slot binding: protected state is not the spent-A/fallback-B state: $state" >&2
+        return 1
+    }
+}
+
 mkdir -p "$output/run"
 run env "${environment[@]}" "$script" "$output/run" "$seconds"
+
+# Section 6.3 end to end: a boot set is valid only in the slot its signed
+# configuration names. The owner scenarios leave their correctly signed B
+# set behind; putting that very set in slot A is the mismatch (its signature
+# and rollback version are valid), while the same set in slot B is the valid
+# fallback. No new signing identity or image is involved.
+echo "== boot set signed for another slot"
+if [[ $mode == soc ]]; then
+    wrong=$output/wrong-slot-soc
+    rm -rf "$wrong"
+    mkdir -p "$wrong"
+    ln -s "$output/run/build" "$wrong/build"
+    run env "${environment[@]}" TARBOOT_PREBUILT=1 \
+        TARBOOT_SET_B="$output/run/set/B.TIR" TARBOOT_SIG_B="$output/run/set/B.SIG" \
+        "$tree/tarboot/soc/qemu/run.sh" \
+        "$output/run/set/B.TIR" "$output/run/set/B.SIG" "$(date +%s)" "$wrong" "$seconds" \
+        >"$wrong/console"
+    wrong_slot_held "$wrong/console" "$wrong" 'the boot set is signed for another slot'
+else
+    machine=$output/run/uefi
+    console=$output/wrong-slot-uefi-console
+    run env "${environment[@]}" TARBOOT_PLATFORM_STANDIN=1 TARBOOT_PREBUILT=1 \
+        "$tree/tarboot/uefi/qemu/run.sh" "$output/run/root.der" "$machine" \
+        "BOOT-A.TIR=$output/run/set/B.TIR" "BOOT-A.SIG=$output/run/set/B.SIG" \
+        "BOOT-B.TIR=$output/run/set/B.TIR" "BOOT-B.SIG=$output/run/set/B.SIG" \
+        -- "$seconds" >"$console"
+    # A slot mismatch has no section 35 code of its own; on this chain it is
+    # the generic authenticated-set refusal. A signature or rollback code
+    # here would mean the scenario measured another refusal.
+    if grep -q 'TARWIN-B000[12]' "$console"; then
+        echo "slot-scenarios.sh: slot binding: the wrong-slot set was refused as a bad signature or rollback" >&2
+        exit 1
+    fi
+    wrong_slot_held "$console" "$machine" 'tarboot: the boot set was refused'
+fi
+echo "slot-scenarios.sh: section 6.3 slot binding held"

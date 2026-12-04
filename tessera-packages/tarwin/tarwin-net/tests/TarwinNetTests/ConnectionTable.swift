@@ -17,8 +17,13 @@ final class ConnectionTableTests: XCTestCase {
     let tuple = TcpTuple(local: [192, 0, 2, 2], remote: [192, 0, 2, 1], localPort: 80,
       remotePort: 5000)
     XCTAssertEqual(table.find(tuple), id)
-    // The reversed tuple is not this connection.
+    let flow = TcpFlow(
+      local: NetAddress([192, 0, 2, 2])!, remote: NetAddress([192, 0, 2, 1])!,
+      localPort: 80, remotePort: 5000)
+    XCTAssertEqual(table.find(flow), id)
+    // The reversed tuple is not this connection, in either spelling.
     XCTAssertNil(table.find(tuple.reversed))
+    XCTAssertNil(table.find(flow.reversed))
     // Removal moves the connection out and frees the slot. XCT assertions
     // require Copyable, so proof is a consumed local binding.
     let removed = table.remove(id!)

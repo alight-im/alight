@@ -63,9 +63,10 @@ as a `ClockFirmware` through `ClockSlot.firmware` (`PlatformClocks` in
 Nothing here has run against a real machine's firmware, and QEMU models no
 Time and Alarm device: `TimeAlarmTests` run the clock against a Swift model
 written from the ACPI specification, and `ClockFirmwareTests` in
-`drivers/platform` run it on ASL compiled by iasl. Timers whose `_GCP` says
-they cannot wake from S4 or S5 are armed all the same; the driver does not
-report which sleep states the alarm reaches.
+`drivers/platform` run it on ASL compiled by iasl. The driver publishes the
+defined `_GCP` bits as `acpi.timeAlarmCapabilities`, so the power service
+knows whether expiration status survives S4 or S5 and which timer reaches
+those sleeps on which power source before it chooses the alarm for a sleep.
 
 ## RTCSimulation
 
