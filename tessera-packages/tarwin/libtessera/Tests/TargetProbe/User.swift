@@ -1145,9 +1145,9 @@ func memoryChecks(_ kernel: inout Kernel, kernelAddress: UInt64) -> UInt64 {
 /// Section 31 "Memory" with Tarwin section 13's address space: mappings of
 /// memory objects in the process's own address space across the trap
 /// boundary. Fixed placement, the exact query records, protection changes
-/// and their W|X refusal, partial unmaps that split a mapping, kernel-drawn
-/// placement of a mapping and a reservation the process gives no address
-/// for, and commit and decommit counted in the query record. Nothing here
+/// and their W|X refusal, partial unmaps that split a mapping, floor-hint
+/// placement of a mapping and a reservation in the ordinary region, and
+/// commit and decommit counted in the query record. Nothing here
 /// dereferences a mapping: this
 /// machine publishes no translations for them, so what the checks read is
 /// the kernel's exact bookkeeping, each word having crossed the boundary.
@@ -1158,7 +1158,6 @@ func mappingChecks(_ kernel: inout Kernel) -> UInt64 {
   // Fixed addresses inside the ordinary mapping region of Appendix A.2,
   // far enough apart that no check's extent or guard ever meets another's.
   let ordinaryBase: UInt64 = 1 << 43
-  let ordinaryEnd: UInt64 = 1 << 46
   let fixedA = ordinaryBase + 0x100_0000
   let fixedC = ordinaryBase + 0x200_0000
   let fixedE = ordinaryBase + 0x300_0000
@@ -1171,11 +1170,11 @@ func mappingChecks(_ kernel: inout Kernel) -> UInt64 {
   // protection, the object's koid, no offset, and the committed count the
   // object's own MemoryInfo reports for the same pages.
   guard let placedA = try? kernel.memoryMap(
-    memory, offset: 0, length: 8192, protection: [.read, .write], options: .fixed, hint: fixedA),
+    memory, offset: 0, length: 8192, protection: Protection.read.union(.write), options: .fixed, hint: fixedA),
     placedA == fixedA
   else { return 141 }
   guard let first = try? kernel.memoryQuery(address: fixedA),
-    first.base == fixedA, first.length == 8192, first.protection == [.read, .write],
+    first.base == fixedA, first.length == 8192, first.protection == Protection.read.union(.write),
     first.objectId == information.objectId, first.objectOffset == 0,
     first.committed == information.committed, first.options.contains(.fixed)
   else { return 142 }
@@ -1194,19 +1193,19 @@ func mappingChecks(_ kernel: inout Kernel) -> UInt64 {
     let readOnly = try? kernel.memoryQuery(address: fixedA), readOnly.protection == .read
   else { return 144 }
   guard refusal({ () throws(TesseraError) in
-    try kernel.memoryProtect(base: fixedA, length: 8192, protection: [.read, .write]) }) == .ok,
+    try kernel.memoryProtect(base: fixedA, length: 8192, protection: Protection.read.union(.write)) }) == .ok,
     let writable = try? kernel.memoryQuery(address: fixedA),
-    writable.protection == [.read, .write]
+    writable.protection == Protection.read.union(.write)
   else { return 145 }
   guard refusal({ () throws(TesseraError) in
-    try kernel.memoryProtect(base: fixedA, length: 8192, protection: [.write, .execute]) })
+    try kernel.memoryProtect(base: fixedA, length: 8192, protection: Protection.write.union(.execute)) })
       == .notEntitled,
     refusal({ () throws(TesseraError) in
       _ = try kernel.memoryMap(
-        memory, offset: 0, length: 4096, protection: [.write, .execute], hint: fixedC + 0x8000) })
+        memory, offset: 0, length: 4096, protection: Protection.write.union(.execute), hint: fixedC + 0x8000) })
       == .notEntitled,
     let unchanged = try? kernel.memoryQuery(address: fixedA),
-    unchanged.protection == [.read, .write]
+    unchanged.protection == Protection.read.union(.write)
   else { return 146 }
   // A second fixed mapping over the first is already occupied; an extent
   // the object does not cover is out of range before any placement.
@@ -1233,10 +1232,13 @@ func mappingChecks(_ kernel: inout Kernel) -> UInt64 {
       == .notFound
   else { return 149 }
 
-  // A mapping the process places no address on is the kernel's draw inside
-  // the ordinary region, page aligned, and answers its query there.
-  guard let dynamic = try? kernel.memoryMap(memory, offset: 0, length: 8192, protection: .read),
-    dynamic % 4096 == 0, dynamic >= ordinaryBase, dynamic + 8192 <= ordinaryEnd,
+  // A mapping the process gives only a floor for is the first gap at or
+  // above it inside the ordinary region (section 13.9): with nothing
+  // occupied there, exactly the floor, and the query answers there.
+  let floorG = ordinaryBase + 0x400_0000
+  guard let dynamic = try? kernel.memoryMap(
+    memory, offset: 0, length: 8192, protection: .read, hint: floorG),
+    dynamic == floorG,
     let drawn = try? kernel.memoryQuery(address: dynamic), drawn.base == dynamic,
     refusal({ () throws(TesseraError) in try kernel.memoryUnmap(base: dynamic, length: 8192) })
       == .ok
@@ -1245,7 +1247,7 @@ func mappingChecks(_ kernel: inout Kernel) -> UInt64 {
   // A private fixed mapping is the copy-on-write clone the kernel owns;
   // its query record names the object the process mapped, not the clone.
   guard let placedC = try? kernel.memoryMap(
-    memory, offset: 0, length: 8192, protection: [.read, .write], options: [.fixed, .private],
+    memory, offset: 0, length: 8192, protection: Protection.read.union(.write), options: MapOptions.fixed.union(.private),
     hint: fixedC),
     placedC == fixedC,
     let privateView = try? kernel.memoryQuery(address: fixedC),
@@ -1256,11 +1258,12 @@ func mappingChecks(_ kernel: inout Kernel) -> UInt64 {
     refusal({ () throws(TesseraError) in _ = try kernel.memoryQuery(address: fixedC) }) == .notFound
   else { return 151 }
 
-  // A reservation the process places no address on is drawn in the same
-  // region: its query record is base and length with no object and no
-  // protection, and unmapping the range releases it whole.
-  guard let reserved = try? kernel.memoryReserve(length: 16384, alignment: 4096),
-    reserved % 4096 == 0, reserved >= ordinaryBase, reserved + 16384 <= ordinaryEnd,
+  // A reservation placed the same way: its query record is base and length
+  // with no object and no protection, and unmapping the range releases it
+  // whole.
+  let floorR = ordinaryBase + 0x500_0000
+  guard let reserved = try? kernel.memoryReserve(length: 16384, alignment: 4096, hint: floorR),
+    reserved == floorR,
     let hole = try? kernel.memoryQuery(address: reserved + 4096),
     hole.base == reserved, hole.length == 16384, hole.objectId == 0,
     hole.protection.rawValue == 0,
@@ -1276,7 +1279,7 @@ func mappingChecks(_ kernel: inout Kernel) -> UInt64 {
   // there is nothing there.
   guard let commitMemory = try? kernel.memoryCreate(size: 8192),
     let placedE = try? kernel.memoryMap(
-      commitMemory, offset: 0, length: 8192, protection: [.read, .write], options: .fixed,
+      commitMemory, offset: 0, length: 8192, protection: Protection.read.union(.write), options: .fixed,
       hint: fixedE),
     placedE == fixedE,
     let uncommitted = try? kernel.memoryQuery(address: fixedE), uncommitted.committed == 0
