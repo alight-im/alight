@@ -68,6 +68,28 @@ final class HostedTests: XCTestCase {
     XCTAssertTrue(try queue.wait(timeoutNanos: 20_000_000).isEmpty)
   }
 
+  /// A user event is the completion edge beneath hosted kernel work: a
+  /// signal is delivered without a message, signals already pending coalesce,
+  /// delivery resets the edge, and a cancelled edge cannot be signalled again.
+  func testUserEventSignalCoalescesAndResets() throws {
+    let queue = try HostEventQueue()
+    let token = try queue.registerUserEvent()
+    let timer = try queue.registerTimer(deadlineNanos: HostClock().absoluteNanos() + 3_600_000_000_000)
+    defer { try? queue.cancel(timer) }
+    XCTAssertThrowsError(try queue.signalUserEvent(timer))
+    XCTAssertTrue(try queue.wait(timeoutNanos: 0).isEmpty)
+    try queue.signalUserEvent(token)
+    try queue.signalUserEvent(token)
+    let events = try queue.wait(timeoutNanos: 1_000_000_000)
+    XCTAssertEqual(events.filter { $0.token == token }.count, 1)
+    XCTAssertEqual(events.first?.token, token)
+    XCTAssertEqual(events.first?.kind, .user)
+    XCTAssertEqual(events.first?.data, 0)
+    XCTAssertTrue(try queue.wait(timeoutNanos: 20_000_000).isEmpty)
+    try queue.cancel(token)
+    XCTAssertThrowsError(try queue.signalUserEvent(token))
+  }
+
   func testPipeReadWriteAndErrors() throws {
     var fds: [Int32] = [0, 0]
     XCTAssertEqual(pipe(&fds), 0)

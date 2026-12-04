@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "CHostLinux.h"
 #include <sys/epoll.h>
+#include <sys/eventfd.h>
 #include <sys/ioctl.h>
 #include <sys/syscall.h>
 #include <sys/timerfd.h>
@@ -53,6 +54,15 @@ int thl_epoll_wait(int epoll_fd, thl_event *events, int capacity, int timeout_ms
     events[i].user = raw[i].data.u64;
   }
   return count;
+}
+
+int thl_eventfd_create(void) {
+  return eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+}
+
+int thl_eventfd_signal(int fd) {
+  uint64_t one = 1;
+  return write(fd, &one, sizeof(one)) == (ssize_t)sizeof(one) ? 0 : -1;
 }
 
 int thl_timerfd_create(void) {
