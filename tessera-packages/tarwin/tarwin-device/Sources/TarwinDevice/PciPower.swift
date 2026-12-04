@@ -177,6 +177,11 @@ public struct PciFunctionPower<Bus: PciPowerBus & ~Copyable, Domain: PciPowerDom
     facts.capability != 0 && domain.separatesD3cold
   }
 
+  /// A power write is between its first PMCSR write and its completion
+  /// evidence. `DevicePowerController` may hold a logical target before the
+  /// first write; this property is the hardware sequence exclusion evidence.
+  public var inProgress: Bool { step != .idle }
+
   private var controlOffset: UInt32 { UInt32(facts.capability) &+ 4 }
 
   private func busTarget(for target: DevicePowerState) -> UInt8 {

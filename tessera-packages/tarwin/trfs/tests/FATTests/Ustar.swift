@@ -42,6 +42,13 @@ func symlinkRecord(_ name: String, target: [UInt8]) -> [UInt8] {
   }
 }
 
+func hardlinkRecord(_ name: String, target: [UInt8]) -> [UInt8] {
+  precondition((1...100).contains(target.count))
+  return archiveRecord(name, type: 49) { header in
+    header.replaceSubrange(157..<(157 + target.count), with: target)
+  }
+}
+
 private struct ArchiveShares: ReadOnlyShares {
   var request: UInt64 = 1, capacity: UInt32 = 0, output: [UInt8] = []
   func load(request: UInt64, share: UInt64, length: UInt32) -> [UInt8]? { nil }
@@ -96,6 +103,28 @@ private func executableOnPath(_ name: String, fileManager: FileManager) -> Strin
   return nil
 }
 
+private func chainedHardlinkArchive(_ links: Int) -> [UInt8] {
+  var image = archiveRecord("f", data: [42])
+  var target = Array("f".utf8)
+  for index in 0..<links {
+    let name = String(format: "l%04d", index)
+    image += hardlinkRecord(name, target: target)
+    target = Array(name.utf8)
+  }
+  return image + endOfArchive
+}
+
+private func chainedHardlinkMountCost(links: Int) throws -> UInt64 {
+  let image = chainedHardlinkArchive(links)
+  var best = UInt64.max
+  for _ in 0..<3 {
+    let start = archiveMonotonicNanoseconds()
+    _ = try UstarVolume(Media(data: image))
+    best = min(best, archiveMonotonicNanoseconds() - start)
+  }
+  return best
+}
+
 final class UstarTests: XCTestCase {
   func testIndependentUstarWithSplitPrefixThroughFileRead() throws {
     let fm = FileManager.default
@@ -132,6 +161,34 @@ final class UstarTests: XCTestCase {
     readMountedMedia(v, node: id, expected: bytes)
   }
 
+  func testIndependentUstarHardLinkReadsTheSameBytes() throws {
+    let fm = FileManager.default
+    guard let exe = executableOnPath("tar", fileManager: fm) else {
+      throw XCTSkip("tar required for independent archive fixture")
+    }
+    let tmp = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    let source = tmp.appendingPathComponent("src")
+    try fm.createDirectory(at: source, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: tmp) }
+    let bytes = (0..<1733).map { UInt8(truncatingIfNeeded: $0 * 23) }
+    let original = source.appendingPathComponent("orig")
+    let alias = source.appendingPathComponent("alias")
+    try Data(bytes).write(to: original)
+    try fm.linkItem(atPath: original.path, toPath: alias.path)
+    let archive = tmp.appendingPathComponent("archive")
+    let tar = Process()
+    tar.executableURL = URL(fileURLWithPath: exe)
+    tar.arguments = ["--format=ustar", "-cf", archive.path, "-C", source.path, "orig", "alias"]
+    try tar.run()
+    tar.waitUntilExit()
+    XCTAssertEqual(tar.terminationStatus, 0)
+    let volume = try UstarVolume(Media(data: Array(try Data(contentsOf: archive))))
+    for name in ["orig", "alias"] {
+      let id = try volume.lookup(parent: volume.root, name: Array(name.utf8))
+      XCTAssertEqual(try volume.bytes(node: id, offset: 0, count: bytes.count), bytes)
+    }
+  }
+
   func testSymlinkTargetsAreByteExactAndServedThroughReadLink() throws {
     let target: [UInt8] = [46, 46, 47, 0xff, 45, 116]
     let image =
@@ -150,6 +207,35 @@ final class UstarTests: XCTestCase {
     XCTAssertEqual(readLinkThroughServer(volume, node: link, capacity: 100, status: .ok), target)
     XCTAssertEqual(readLinkThroughServer(volume, node: link, capacity: 2, status: .noSpace), [])
     XCTAssertEqual(readLinkThroughServer(volume, node: file, capacity: 100, status: .notFound), [])
+  }
+
+  func testHardLinksShareTheirTargetBytesAcrossArchiveOrder() throws {
+    let bytes = (0..<1409).map { UInt8(truncatingIfNeeded: $0 * 19) }
+    let image =
+      hardlinkRecord("early", target: Array("dir/original".utf8))
+      + archiveRecord("dir/original", data: bytes)
+      + hardlinkRecord("chain", target: Array("early".utf8))
+      + hardlinkRecord("late", target: Array("chain".utf8))
+      + endOfArchive
+    let volume = try UstarVolume(Media(data: image))
+    let directory = try volume.lookup(parent: volume.root, name: Array("dir".utf8))
+    let original = try volume.lookup(parent: directory, name: Array("original".utf8))
+    let early = try volume.lookup(parent: volume.root, name: Array("early".utf8))
+    let late = try volume.lookup(parent: volume.root, name: Array("late".utf8))
+    for id in [original, early, late] {
+      XCTAssertEqual(try volume.node(id).size, bytes.count)
+      XCTAssertEqual(try volume.bytes(node: id, offset: 501, count: 117), Array(bytes[501..<618]))
+      XCTAssertNil(try volume.linkTarget(node: id))
+    }
+  }
+
+  func testHardLinkResolutionCostDoesNotGrowQuadraticallyWithChainLength() throws {
+    let small = try chainedHardlinkMountCost(links: 256)
+    let large = try chainedHardlinkMountCost(links: 2048)
+    print(
+      "ustar hard-link mount: \(Double(small) / 256) ns per alias in a 256-link chain, "
+        + "\(Double(large) / 2048) ns in a 2,048-link chain")
+    XCTAssertLessThanOrEqual(Double(large) / 2048, Double(small) / 256 * 6)
   }
 
   func testReadLinkCostDoesNotGrowWithRequestHistory() throws {
@@ -229,8 +315,20 @@ final class UstarTests: XCTestCase {
     for name in ["/a", "../b", "a/../b", "a//b", "a/./b", "a/", "", "./", "line\nbreak"] {
       XCTAssertThrowsError(try UstarVolume(Media(data: archiveRecord(name) + endOfArchive)), name)
     }
-    for type: UInt8 in [49, 51, 52, 54, 55, 120, 103] {
+    for type: UInt8 in [51, 52, 54, 55, 120, 103] {
       XCTAssertThrowsError(try UstarVolume(Media(data: archiveRecord("x", type: type) + endOfArchive)))
+    }
+    for bytes in [
+      hardlinkRecord("x", target: Array("missing".utf8)),
+      hardlinkRecord("x", target: Array("../x".utf8)),
+      hardlinkRecord("x", target: Array("/x".utf8)),
+      archiveRecord("x", type: 49, data: [1], adjust: { $0[157] = 120 }),
+      archiveRecord("d", type: 53) + hardlinkRecord("x", target: Array("d".utf8)),
+      symlinkRecord("l", target: Array("x".utf8)) + archiveRecord("x", data: [1])
+        + hardlinkRecord("h", target: Array("l".utf8)),
+      hardlinkRecord("a", target: Array("b".utf8)) + hardlinkRecord("b", target: Array("a".utf8)),
+    ] {
+      XCTAssertThrowsError(try UstarVolume(Media(data: bytes + endOfArchive)))
     }
     for bytes in [
       archiveRecord("x", type: 50) + endOfArchive,

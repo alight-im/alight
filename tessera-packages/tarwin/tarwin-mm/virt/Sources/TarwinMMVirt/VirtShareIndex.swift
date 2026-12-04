@@ -446,6 +446,22 @@ public struct VirtShareIndex: ~Copyable {
 
   public borrowing func activeCount() -> Int { state.pointee.activeCount }
 
+
+  /// Number of exact consumer-chain nodes inspected by a diagnostic walk.
+  /// Process and device teardown cost follows this chain, not backing history.
+  public borrowing func consumerChainProbeCount(_ consumer: VirtConsumer) -> Int {
+    guard let bucket = consumerBucket(consumer) else { return 0 }
+    var probes = 0
+    var slot = records[bucket].consumerBucketHead
+    var seen = 0
+    while slot >= 0, seen < records.count {
+      seen += 1
+      probes += 1
+      slot = records[slot].consumerNext
+    }
+    return probes
+  }
+
   /// Number of exact backing-chain nodes inspected by a diagnostic walk.
   public borrowing func backingChainProbeCount(_ identity: VirtBackingIdentity) -> Int {
     guard let bucket = backingBucket(identity) else { return 0 }

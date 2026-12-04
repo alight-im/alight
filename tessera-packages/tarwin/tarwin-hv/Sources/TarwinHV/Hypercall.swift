@@ -28,7 +28,7 @@ public struct HypercallInfo {
 /// would make a malformed trap indistinguishable from a valid immediate.
 public func armHypercallExit(esr: UInt64) -> ExitRecord? {
   guard esr & (1 << 25) != 0, esr & 0xffff_ffff_0000_0000 == 0,
-    esr & 0x00ff_0000 == 0
+    esr & 0x01ff_0000 == 0
   else { return nil }
   let ec = (esr >> 26) & 63
   let aarch32: Bool

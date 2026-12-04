@@ -21,6 +21,36 @@ import Testing
   #expect(decode(3 << 25, true) == nil && decode(3 << 25 | 1) == nil)
 }
 
+@Test func armMalformedSyndromesRefuseBeforeDelegationOrRegisterAuthority() {
+  let sysreg: UInt64 = (0x18 << 26) | (1 << 25) | (3 << 20) | (4 << 1) | (9 << 5)
+  for esr in [sysreg | (1 << 32), sysreg | (1 << 22), sysreg | (1 << 23), sysreg | (1 << 24)] {
+    var policyCalls = 0
+    var registerReads = 0
+    #expect(
+      armSystemExit(
+        esr: esr, interruptPending: false,
+        allow: { _, _ in
+          policyCalls += 1
+          return true
+        },
+        readGPR: { _ in
+          registerReads += 1
+          return 1
+        }) == nil)
+    #expect(policyCalls == 0 && registerReads == 0)
+  }
+
+  let wfi: UInt64 = (1 << 26) | (1 << 25)
+  for esr in [wfi | (1 << 32), wfi | 1, wfi | 4, wfi | (1 << 24)] {
+    #expect(armSystemExit(esr: esr, interruptPending: false, allow: { _, _ in true }, readGPR: { _ in 0 }) == nil)
+  }
+
+  let hvc: UInt64 = (0x16 << 26) | (1 << 25) | 0x42
+  #expect(armHypercallExit(esr: hvc)?.hypercall?.immediate == 0x42)
+  #expect(armHypercallExit(esr: hvc | (1 << 24)) == nil)
+  #expect(armHypercallExit(esr: hvc | (1 << 32)) == nil)
+}
+
 @Test func rvVirtualCSRReadsDoNotDelegateRMWOrWaitWhilePending() {
   func decode(_ inst: UInt64, _ status: UInt64 = 0x180, _ pending: Bool = false) -> ExitRecord? {
     rvSystemExit(

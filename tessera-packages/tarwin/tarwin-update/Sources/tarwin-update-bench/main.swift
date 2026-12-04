@@ -388,6 +388,41 @@ for mounted in [2, 16] {
   withExtendedLifetime(pins) {}
 }
 
+// System-service restart: every service releases its binding and binds the
+// current snapshot again, in reverse/forward service order. Cost per service
+// must be the same for a small service set and a large one.
+struct BenchRestartControl: UpdateSystemServiceControl {
+  let count: Int
+  var systemServiceCount: Int { count }
+  mutating func stopForUpdate(_ service: Int) -> Bool { true }
+  mutating func startFromSystemSnapshot(_ service: Int) -> Bool { true }
+}
+for services in [8, 256] {
+  let bytes = SystemServiceRestartStorage.bytes(services: services)!
+  let memory = UnsafeMutableRawBufferPointer.allocate(byteCount: bytes, alignment: 8)
+  let storage = SystemServiceRestartStorage(services: services, memory: memory)!
+  var manager = SystemServiceRestart(
+    control: BenchRestartControl(count: services), storage: storage)
+  var table = LiveSnapshots(bootRoot: base)
+  for service in 0..<services {
+    precondition(manager.adoptRunningService(service, binding: table.bindNewProcess()))
+  }
+  let iterations = 2_000
+  measure(
+    "system service restart, \(services) services", units: services * iterations,
+    unit: "service restart"
+  ) {
+    var done: UInt64 = 0
+    for _ in 0..<iterations {
+      var retired = RetiredSnapshots()
+      if manager.restartServices(&table, retired: &retired) { done &+= UInt64(services) }
+    }
+    precondition(done == UInt64(services * iterations))
+    return done
+  }
+  memory.deallocate()
+}
+
 // Change log check: per-entry cost at 52 and 3,400 entries (seventy years of trains).
 for count in [52, 3_400] {
   var text = "# Tarwin changes\n\n"

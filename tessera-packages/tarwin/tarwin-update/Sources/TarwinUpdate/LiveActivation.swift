@@ -8,6 +8,10 @@
 public struct SnapshotBinding: Equatable, Sendable {
   let index: UInt8
   let generation: UInt32
+
+  /// A value that never names a live use (`LiveSnapshots` has at most 16
+  /// entries), for fixed storage before a service's first binding is known.
+  public static var unbound: SnapshotBinding { SnapshotBinding(index: UInt8.max, generation: 0) }
 }
 
 public enum SnapshotRelease: Equatable, Sendable {

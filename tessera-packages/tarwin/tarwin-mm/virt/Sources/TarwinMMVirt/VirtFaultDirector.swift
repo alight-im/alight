@@ -23,6 +23,10 @@ public struct VirtFaultTransactionRecord {
   fileprivate var operation = VirtBackingOperation.none
   fileprivate var publication = VirtPublication(permission: .readOnly, cachePolicy: .writeBack)
   fileprivate var mappingEpoch: UInt64 = 0
+  /// Teardown has revoked this consumer's authority to receive a new
+  /// translation. A backing operation already admitted still finishes its
+  /// object/backing handoff exactly, but the result never reaches publication.
+  fileprivate var cancelRequested = false
   fileprivate var mutation: VirtBackingMutation? = nil
   /// Reverse-index capacity owned by this transaction while the translation
   /// owner is publishing. It is not a live relation until backing admission
@@ -254,6 +258,13 @@ public struct VirtFaultDirector: ~Copyable {
       releaseTransaction(slot)
       return .terminal(.tablesRefused)
     }
+    if transactions[slot].cancelRequested {
+      if let mutation = transactions[slot].mutation {
+        _ = handoffs.cancelTransfer(identity, mutation: mutation)
+      }
+      releaseTransaction(slot)
+      return .terminal(.retry)
+    }
     var remaining = 0
     _ = shares.forEachRevocationTarget(identity, scope: scope) { _ in remaining += 1 }
     guard remaining == 0 else {
@@ -380,10 +391,10 @@ public struct VirtFaultDirector: ~Copyable {
       handoff = completed
     }
 
-    if mappingEpoch != transactions[slot].mappingEpoch {
+    if transactions[slot].cancelRequested || mappingEpoch != transactions[slot].mappingEpoch {
       // The backing operation's object mutation, if any, was real and its
-      // handoff remains releaseable, but the faulting virtual translation no
-      // longer belongs to the mapping snapshot that authorized it.
+      // handoff remains releaseable, but consumer teardown or a mapping change
+      // has withdrawn authority for the virtual translation that asked for it.
       releaseTransaction(slot)
       return VirtBackingAdvance(step: .terminal(.retry), handoff: handoff)
     }
@@ -533,6 +544,26 @@ public struct VirtFaultDirector: ~Copyable {
 
     releaseTransaction(slot)
     return .completed
+  }
+
+
+  /// Cancel every in-flight fault of one consumer that has not already entered
+  /// its publication critical section. Cancellation never rolls back a backing
+  /// operation halfway: if that operation later completes, its mutation handoff
+  /// is still completed and returned, but no translation is published. The
+  /// caller uses this during address-space or device-binding teardown before
+  /// dropping the consumer's live translations with `dropConsumer`.
+  public borrowing func cancelFaults(consumer: VirtConsumer) -> Int {
+    var count = 0
+    for slot in transactions.indices {
+      if transactions[slot].active, transactions[slot].request.consumer == consumer,
+        transactions[slot].state != .awaitingPublication
+      {
+        if !transactions[slot].cancelRequested { count += 1 }
+        transactions[slot].cancelRequested = true
+      }
+    }
+    return count
   }
 
   /// Enumerate the exact translations the caller must invalidate for a
