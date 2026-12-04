@@ -125,6 +125,13 @@ public struct NodeSupervisor: Equatable, Sendable {
   private var restartBeganAt: UInt64?
   private var restartCause: DeviceKitRestartCause?
   private var powerCall: DriverPowerCall?
+  /// Whether section 8.7 removal has committed. This is deliberately not a
+  /// second lifecycle state: the registry's Removed transition happens after
+  /// the removal script's driver calls. The commitment is what makes work
+  /// already in flight exact: probe, start, power and restart answers become
+  /// inert, and a crash or hang can be killed without consuming the restart
+  /// budget or launching a replacement for a device that is leaving.
+  public private(set) var removalCommitted = false
 
   public init(node: UInt64, stableID: StableNodeID, candidates: [MatchCandidate]) {
     self.node = node
@@ -182,7 +189,7 @@ public struct NodeSupervisor: Equatable, Sendable {
   /// calls this when the node's candidate list is first computed or changes
   /// while the node is unmatched.
   public mutating func candidateAvailable() -> [SupervisorAction] {
-    guard state == .discovered, currentCandidate != nil else { return [] }
+    guard !removalCommitted, state == .discovered, currentCandidate != nil else { return [] }
     guard move(.matching) else { return [] }
     let c = candidates[current]
     return [.probe(package: c.package, driver: c.driver)]
@@ -190,7 +197,7 @@ public struct NodeSupervisor: Equatable, Sendable {
 
   /// The probe accepted: launch and start the driver.
   public mutating func probeAccepted() -> [SupervisorAction] {
-    guard state == .matching, move(.starting) else { return [] }
+    guard !removalCommitted, state == .matching, move(.starting) else { return [] }
     return [.start(restartOrdinal: restartOrdinal)]
   }
 
@@ -200,7 +207,7 @@ public struct NodeSupervisor: Equatable, Sendable {
   public mutating func probeDeclined(
     _ failure: DeviceKitProbeFailure = .declined(reason: nil)
   ) -> [SupervisorAction] {
-    guard state == .matching || state == .starting else { return [] }
+    guard !removalCommitted, state == .matching || state == .starting else { return [] }
     if let candidate = currentCandidate {
       emit(
         .match, .notice,
@@ -215,7 +222,7 @@ public struct NodeSupervisor: Equatable, Sendable {
   /// `start` failed: try the next candidate, or fail the node when none is
   /// left (section 8.3 row "Starting: start fails").
   public mutating func startFailed() -> [SupervisorAction] {
-    guard state == .starting else { return [] }
+    guard !removalCommitted, state == .starting else { return [] }
     if let candidate = currentCandidate {
       emit(
         .launch, .error,
@@ -227,7 +234,7 @@ public struct NodeSupervisor: Equatable, Sendable {
 
   /// `start` succeeded.
   public mutating func started() -> [SupervisorAction] {
-    guard state == .starting, move(.running) else { return [] }
+    guard !removalCommitted, state == .starting, move(.running) else { return [] }
     return []
   }
 
@@ -237,7 +244,7 @@ public struct NodeSupervisor: Equatable, Sendable {
   /// success. One call is outstanding at a time, so a late answer cannot be
   /// confused with a newer request.
   public mutating func requestSuspend(target: NodePowerState) -> [SupervisorAction] {
-    guard state == .running, powerCall == nil, target != .on else { return [] }
+    guard !removalCommitted, state == .running, powerCall == nil, target != .on else { return [] }
     powerCall = .suspend(target)
     return [.suspendDriver(target)]
   }
@@ -245,7 +252,7 @@ public struct NodeSupervisor: Equatable, Sendable {
   /// The exact outstanding suspend call succeeded. A stale success after a
   /// failure, restart or removal has no call to match and changes nothing.
   public mutating func suspendSucceeded() -> [SupervisorAction] {
-    guard state == .running, case .suspend = powerCall else { return [] }
+    guard !removalCommitted, state == .running, case .suspend = powerCall else { return [] }
     powerCall = nil
     guard move(.suspended) else { return [] }
     return []
@@ -255,20 +262,21 @@ public struct NodeSupervisor: Equatable, Sendable {
   /// edge: the device remains Running and power policy may evaluate it again
   /// later (DV-052).
   public mutating func suspendFailed() {
+    guard !removalCommitted else { return }
     if case .suspend = powerCall { powerCall = nil }
   }
 
   /// Ask the suspended driver to resume. As with suspend, the Running edge
   /// belongs only to a successful driver call.
   public mutating func requestResume() -> [SupervisorAction] {
-    guard state == .suspended, powerCall == nil else { return [] }
+    guard !removalCommitted, state == .suspended, powerCall == nil else { return [] }
     powerCall = .resume
     return [.resumeDriver]
   }
 
   /// The exact outstanding resume call succeeded.
   public mutating func resumeSucceeded() -> [SupervisorAction] {
-    guard state == .suspended, powerCall == .resume else { return [] }
+    guard !removalCommitted, state == .suspended, powerCall == .resume else { return [] }
     powerCall = nil
     guard move(.running) else { return [] }
     return []
@@ -278,6 +286,7 @@ public struct NodeSupervisor: Equatable, Sendable {
   /// the manager may retry resume rather than guessing the device state
   /// (DV-052).
   public mutating func resumeFailed() {
+    guard !removalCommitted else { return }
     if powerCall == .resume { powerCall = nil }
   }
 
@@ -309,6 +318,14 @@ public struct NodeSupervisor: Equatable, Sendable {
   public mutating func driverFailed(
     at now: UInt64, cause: DeviceKitRestartCause
   ) -> [SupervisorAction] {
+    if removalCommitted {
+      // Removal owns the termination now. The shell still receives the
+      // idempotent kill a hang needs, but the dead instance neither moves
+      // the lifecycle nor consumes the restart budget of a device that is
+      // already leaving the machine (DV-165).
+      guard state == .running || state == .suspended else { return [] }
+      return [.killDriver]
+    }
     guard state == .running || state == .suspended || state == .restarting else { return [] }
     if state != .restarting {
       guard move(.restarting) else { return [] }
@@ -334,7 +351,7 @@ public struct NodeSupervisor: Equatable, Sendable {
 
   /// The backoff timer fired: start the replacement instance.
   public mutating func restartDue() -> [SupervisorAction] {
-    guard state == .restarting else { return [] }
+    guard !removalCommitted, state == .restarting else { return [] }
     return [.start(restartOrdinal: restartOrdinal)]
   }
 
@@ -345,7 +362,7 @@ public struct NodeSupervisor: Equatable, Sendable {
   /// (DV-061). The original crash/hang timestamp remains the start of the
   /// service outage used for the eventual DK-0010 duration.
   public mutating func restartStartFailed(at now: UInt64) -> [SupervisorAction] {
-    guard state == .restarting else { return [] }
+    guard !removalCommitted, state == .restarting else { return [] }
     if let candidate = currentCandidate {
       emit(
         .launch, .error,
@@ -369,7 +386,7 @@ public struct NodeSupervisor: Equatable, Sendable {
   /// The replacement instance started successfully (section 8.3 row
   /// "Restarting: new instance started").
   public mutating func restartSucceeded(at now: UInt64) -> [SupervisorAction] {
-    guard state == .restarting, move(.running) else { return [] }
+    guard !removalCommitted, state == .restarting, move(.running) else { return [] }
     let began = restartBeganAt ?? now
     let duration = now >= began ? now - began : UInt64.max
     emit(
@@ -387,13 +404,26 @@ public struct NodeSupervisor: Equatable, Sendable {
   /// requires trying the next driver even though the table does not list
   /// the edge (DV-010).
   public mutating func tryNextCandidateAfterFailure() -> [SupervisorAction] {
-    guard state == .failed, current + 1 < candidates.count else { return [] }
+    guard !removalCommitted, state == .failed, current + 1 < candidates.count else { return [] }
     current += 1
     budget.reset()
     restartOrdinal = 0
     guard move(.matching) else { return [] }
     let c = candidates[current]
     return [.probe(package: c.package, driver: c.driver)]
+  }
+
+  /// Commit removal before the first section 8.7 driver call for this node.
+  /// Removal has no cancel operation, so this is one-way and idempotent. It
+  /// is intentionally separate from `removed`: the visible lifecycle reaches
+  /// Removed only after the script, while failure ownership changes before
+  /// the first asynchronous prepare or stop call can race a crash, hang,
+  /// restart timer or in-flight start answer.
+  public mutating func commitRemoval() {
+    removalCommitted = true
+    powerCall = nil
+    restartBeganAt = nil
+    restartCause = nil
   }
 
   /// Device removal in any state ends supervision (section 8.3 row "Any").
