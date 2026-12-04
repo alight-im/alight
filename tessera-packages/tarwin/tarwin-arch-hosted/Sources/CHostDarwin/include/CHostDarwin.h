@@ -96,6 +96,7 @@ void *th_workgroup_interval_create(const char *, int *);
 void th_workgroup_interval_destroy(void *);
 int th_workgroup_interval_join(void *, th_workgroup_join_token_t *);
 void th_workgroup_interval_leave(void *, th_workgroup_join_token_t);
+int th_workgroup_interval_is_member(void *);
 int th_workgroup_interval_start(void *, uint64_t, uint64_t);
 int th_workgroup_interval_update(void *, uint64_t);
 int th_workgroup_interval_finish(void *);

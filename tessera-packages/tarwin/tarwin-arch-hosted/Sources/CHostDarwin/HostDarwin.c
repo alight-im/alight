@@ -371,7 +371,11 @@ extern os_workgroup_interval_t os_workgroup_interval_create(const char *,
 
 struct th_workgroup_join_token_box {
   os_workgroup_join_token_s token;
+  void *group;
+  struct th_workgroup_join_token_box *next;
 };
+
+static _Thread_local struct th_workgroup_join_token_box *active_workgroup_memberships;
 
 void *th_workgroup_interval_create(const char *name, int *error) {
   errno = 0;
@@ -396,6 +400,9 @@ int th_workgroup_interval_join(void *group, th_workgroup_join_token_t *out) {
     *out = NULL;
     return result;
   }
+  box->group = group;
+  box->next = active_workgroup_memberships;
+  active_workgroup_memberships = box;
   *out = box;
   return 0;
 }
@@ -404,7 +411,23 @@ void th_workgroup_interval_leave(void *group, th_workgroup_join_token_t token) {
   if (!token) return;
   struct th_workgroup_join_token_box *box = token;
   os_workgroup_leave((os_workgroup_t)group, &box->token);
+  struct th_workgroup_join_token_box **link = &active_workgroup_memberships;
+  while (*link) {
+    if (*link == box) {
+      *link = box->next;
+      break;
+    }
+    link = &(*link)->next;
+  }
   free(box);
+}
+
+int th_workgroup_interval_is_member(void *group) {
+  for (struct th_workgroup_join_token_box *box = active_workgroup_memberships;
+      box; box = box->next) {
+    if (box->group == group) return 1;
+  }
+  return 0;
 }
 
 int th_workgroup_interval_start(void *group, uint64_t start, uint64_t deadline) {
