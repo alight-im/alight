@@ -66,9 +66,15 @@ Negative:
 - The 400 partial-block (ciphertext-stealing) vectors are outside the
   4096-byte data unit; `SectorPin` refuses partial-block units.
 
-`tools/xts_ref.py check` re-reads the decrypted image from `TRFS.md` with
-Python's hashlib as a cross-check of layout and hashing. It is a second
-reading of our own spec, not an external reference.
+`tools/xts_ref.py check` re-reads the decrypted image from `TRFS.md` through
+`tools/trfs_ref.py`, a dependency-free second implementation of the format's
+read side. It authenticates both anchors, walks the record chain, validates
+record and data references, parses the copy-on-write index tree with its
+levels, ordering and bounds, replays directory hash-key collision and gap
+marker state, truncate barriers and reserved extents, and requires the index
+to answer exactly what the chain answers. It is a second reading of our own
+spec, not an external reference; a second writer or independently produced
+image corpus remains missing.
 
 ## Running
 

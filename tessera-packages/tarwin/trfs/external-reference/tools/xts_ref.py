@@ -271,67 +271,35 @@ def u64(b, o):
 
 
 def cmd_check(a):
-    img = open(a.image, "rb").read()
-    n = len(img) // SECTOR
-    sec = lambda i: img[i * SECTOR:(i + 1) * SECTOR]
-    anchors = []
-    for slot in (0, 1):
-        s = sec(slot)
-        if s[:8] != bytes.fromhex("5452465300000100"):
-            continue
-        if hashlib.sha256(s[:4064]).digest() != s[4064:]:
-            raise SystemExit(f"anchor {slot}: SHA-256 mismatch")
-        if any(s[72:4064]) or u64(s, 24) != n or u64(s, 8) & 1 != slot:
-            raise SystemExit(f"anchor {slot}: malformed")
-        anchors.append((u64(s, 8), u64(s, 16), s[32:72]))
-    if not anchors:
-        raise SystemExit("no valid anchor")
-    gen, tail, head = max(anchors)
-    if head[8:].hex() != a.root:
-        raise SystemExit("head digest differs from the writer's root")
-
-    def deref(ref, before):
-        idx = u64(ref, 0)
-        if not (2 <= idx < before):
-            raise SystemExit(f"reference {idx} out of order")
-        s = sec(idx)
-        if hashlib.sha256(s).digest() != ref[8:]:
-            raise SystemExit(f"sector {idx}: SHA-256 mismatch")
-        return idx, s
-
-    chain, ref, before = [], head, tail
-    while any(ref):
-        idx, s = deref(ref, before)
-        if s[:8] != bytes.fromhex("5452464e00000100") or any(s[115:128]):
-            raise SystemExit(f"record {idx}: bad magic or reserved bytes")
-        ln = s[114]
-        if any(s[128 + ln:]):
-            raise SystemExit(f"record {idx}: name padding")
-        chain.append(dict(idx=idx, obj=u64(s, 8), key=u64(s, 16), value=u64(s, 24),
-                          blob=s[72:112], tag=s[112], sub=s[113], name=s[128:128 + ln]))
-        ref, before = s[32:72], idx
+    try:
+        import trfs_ref
+        gen, tail, records, image = trfs_ref.check_image(open(a.image, "rb").read(), a.root)
+    except trfs_ref.Damage as damage:
+        raise SystemExit(str(damage))
 
     def newest(pred):
-        return next((r for r in chain if pred(r)), None)
+        return next((r for r in records if pred(r)), None)
 
     def page(obj, i):
-        for r in chain:
-            if r["tag"] == 4 and r["obj"] == obj and i >= r["key"]:
+        for r in records:
+            if r["tag"] == 4 and r["object"] == obj and i >= r["key"]:
                 return None
-            if r["tag"] == 3 and r["obj"] == obj and r["key"] == i:
-                return deref(r["blob"], r["idx"])[1]
+            if r["tag"] == 3 and r["object"] == obj and r["key"] == i:
+                return image.deref(r["blob"], before=r["index"], what="file page")[1]
         return None
 
     report = []
     for e in json.load(open(a.expect)):
         node = 1
         for comp in e["path"].split("/"):
-            d = newest(lambda r: r["tag"] == 1 and r["obj"] == node and r["name"] == comp.encode())
+            d = newest(lambda r: r["tag"] == 1 and r["object"] == node and r["name"] == comp.encode())
             if d is None or d["value"] == 0:
                 raise SystemExit(f"{e['path']}: missing")
             node = d["value"]
-        ino = newest(lambda r: r["tag"] == 2 and r["obj"] == node)
-        kind = {1: "file", 2: "directory", 3: "symlink"}[ino["sub"]]
+        ino = newest(lambda r: r["tag"] == 2 and r["object"] == node)
+        if ino is None:
+            raise SystemExit(f"{e['path']}: no inode")
+        kind = {1: "file", 2: "directory", 3: "symlink"}[ino["subtype"]]
         if kind != e["kind"]:
             raise SystemExit(f"{e['path']}: kind {kind}")
         length = ino["value"]
@@ -339,13 +307,13 @@ def cmd_check(a):
             data = b"".join(page(node, i) or bytes(SECTOR) for i in range((length + SECTOR - 1) // SECTOR))
             data = data[:length]
         elif kind == "symlink":
-            data = deref(ino["blob"], ino["idx"])[1][:length]
+            data = image.deref(ino["blob"], before=ino["index"], what="link target")[1][:length]
         else:
             data = b""
         if "sha256" in e and hashlib.sha256(data).hexdigest() != e["sha256"]:
             raise SystemExit(f"{e['path']}: content differs")
         report.append({"path": e["path"], "kind": kind, "length": length})
-    print(json.dumps({"generation": gen, "tail": tail, "records": len(chain), "checked": report}))
+    print(json.dumps({"generation": gen, "tail": tail, "records": len(records), "checked": report}))
 
 
 p = argparse.ArgumentParser()
