@@ -36,22 +36,26 @@ public enum Platform: String, Sendable, CaseIterable {
   }
 
   /// The Swift target triple for `osVersion` (a dotted version such as
-  /// `"26.0"`), or nil for the host.
+  /// `"26.0"`), or nil for a host macOS build whose architecture is not named.
+  /// `architecture` replaces the Apple Silicon default; naming it for macOS
+  /// makes the triple explicit instead of leaving SwiftPM on the host.
   ///
   /// Simulator triples end in `-simulator`, the spelling LLVM and the SDK
   /// layout both use.
-  public func triple(osVersion: String) -> String? {
-    switch self {
-    case .macOS: nil
-    case .macCatalyst: "arm64-apple-ios\(osVersion)-macabi"
-    case .iOS: "arm64-apple-ios\(osVersion)"
-    case .iOSSimulator: "arm64-apple-ios\(osVersion)-simulator"
-    case .tvOS: "arm64-apple-tvos\(osVersion)"
-    case .tvOSSimulator: "arm64-apple-tvos\(osVersion)-simulator"
-    case .watchOS: "arm64-apple-watchos\(osVersion)"
-    case .watchOSSimulator: "arm64-apple-watchos\(osVersion)-simulator"
-    case .visionOS: "arm64-apple-xros\(osVersion)"
-    case .visionOSSimulator: "arm64-apple-xros\(osVersion)-simulator"
+  public func triple(osVersion: String, architecture explicitArchitecture: String? = nil) -> String? {
+    if self == .macOS, explicitArchitecture == nil { return nil }
+    let architecture = explicitArchitecture ?? "arm64"
+    return switch self {
+    case .macOS: "\(architecture)-apple-macosx\(osVersion)"
+    case .macCatalyst: "\(architecture)-apple-ios\(osVersion)-macabi"
+    case .iOS: "\(architecture)-apple-ios\(osVersion)"
+    case .iOSSimulator: "\(architecture)-apple-ios\(osVersion)-simulator"
+    case .tvOS: "\(architecture)-apple-tvos\(osVersion)"
+    case .tvOSSimulator: "\(architecture)-apple-tvos\(osVersion)-simulator"
+    case .watchOS: "\(architecture)-apple-watchos\(osVersion)"
+    case .watchOSSimulator: "\(architecture)-apple-watchos\(osVersion)-simulator"
+    case .visionOS: "\(architecture)-apple-xros\(osVersion)"
+    case .visionOSSimulator: "\(architecture)-apple-xros\(osVersion)-simulator"
     }
   }
 

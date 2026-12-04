@@ -1266,6 +1266,43 @@ rather than a kernel requirement). Not run: every probe and script under
 QEMU, the kernel image, the hosted kernel and the conformance guest. No
 status word changed and no text of the specification was changed.
 Main stood at 11156 when this was written.
+Audited at main sequence 11264 (round 69). The round folds the
+Tarwin changes of 11157 to 11263. The entries written into this file
+by the changes of 11170, 11171, 11180, 11221, 11241, 11244, 11250
+and 11256 (IP-084, BO-085, TS-143 to TS-147, MM-224, LD-146 and
+LD-147, VM-060 and VM-061, IP-085, and the WorkInterval objects) were
+read against their current sources and stand. The round's new evidence
+is: OB-083 to OB-086 run the debugger stub's breakpoints, steps and
+interrupt byte on the three QEMU machines, and AA-066 adds the
+aarch64 debug registers and frame writes (section 28); UP-053 makes
+one update-service round of download, durable checkpoint, installation
+and live activation (section 29); NET-076 and NET-077 take the TCP
+connection's emission facts and released-source reporting out of
+classes (section 21); the `tvmm-tpm` fuzz target lands, then VM-061
+puts a virtual TPM in every KVM-hosted machine and VM-060 puts DAX
+windows in its folder devices (section 24); ST-071 and ST-072 put the
+Storage suite's power-cut, encryption and QoS cases on target and
+correct the Background floor (sections 20 and 34); GP-063 to GP-066
+remove the GPU reservation tree's recursion, add the kernel's GPU
+address-reservation calls, the KMetal address allocator and KMetal
+buffers (section 22); AX-063 gives x64 a five-level-paging switch,
+which the change of 11263 registers as a conformance probe (section
+5); LT-046 tests LibTessera's Random row on the kernel's own
+generator (section 31); and DV-119 adds the aarch64 target case
+`device.hotplug-removal` (section 34). The round-68 finding stands:
+the whole-link general-register check still runs for aarch64 only
+(`tessera/build/tarwin-kernel/build-kernel.sh:404` to `:410`).
+Run with `nice -n 10 swift test -j 2 --filter TvmmTpmFuzzTests` from
+`conformance/fuzz` at 11264: 3 tests passed, one with a known issue;
+the fuzz engine recorded exactly five failures
+(`startup-without-reset`, `pcr-read-beyond-digest-list`,
+`random-beyond-digest`, `unwritten-index-read` and
+`nv-buffer-limit-exceeded`). The two FIFO findings the README still
+lists were not recorded after VM-061. Not run: every probe and script
+under QEMU, the kernel image, the hosted kernel and the conformance
+guest. No status word changed and no text of the specification was
+changed.
+Main stood at 11264 when this was written.
 Line numbers
 are those of the sequence at which an entry was written. Method: every section of the specification
 was read, then each clause was searched for, ignoring letter case, in the
@@ -2027,6 +2064,27 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
       registers.
       `X64OptionalProcessorFeatures` has three members (LA57, PKS,
       IBPB; `ProcessorFeatures.swift:11` to `:13`).
+      At 11219 (AX-063, the change of 11199; read, the probe not run
+      here) LA57 has the switch the entry above lacked:
+      `x64PublishFiveLevelSwitch` and `x64EnterFiveLevelTranslation`
+      (`tarwin-arch-x64/Sources/TarwinArchX64/PagingModeSwitch.swift:171`,
+      `:219`) move the boot CPU from the loader's four-level mode to a
+      five-level transition root through one identity-mapped page below
+      4 GiB, refusing with nothing changed when the processor, paging
+      state or shadow-stack state does not admit it.
+      `tarwin-arch-x64/tests/FiveLevelPagingProbe/run.sh` runs the
+      switch on QEMU at an image address four-level paging cannot
+      translate, and the refusal where the CPU has no LA57. **Gap:**
+      the operation is still mechanism only. Nothing outside the
+      architecture package's tests names `x64PublishFiveLevelSwitch`
+      or `x64EnterFiveLevelTranslation` (searched `tessera-packages/tarwin`
+      and `tessera/build`), so no linked kernel performs the sequence;
+      at 11199 the probe was in no entry of the host-suite
+      registry; the change of 11263 registered it as
+      `probe.x64.five-level-paging`. AX-063's own
+      limit stands: a machine whose application processors start through
+      the ACPI multiprocessor wakeup mailbox stays in the firmware's
+      paging mode.
     - rv64. Used: Sv57 (`AddressSpaceID.swift`, `InitialState.swift`).
       **Gap:** Smmtt is decoded (`ProcessorFeatures.swift:235`) and
       used by nothing; "confidential-computing extensions" and "later
@@ -11224,6 +11282,31 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
       and two-table volumes are refused. A cut can leave a chain one
       link longer than its length, or both names of a rename, which
       exfatprogs 1.1.3 reports and does not repair.
+  - Folded at 11219 (ST-071 and ST-072, the change of 11189; read,
+    the guest runs not made here), §20.1 to §20.3 with §34.1. The
+    on-target Storage suite now has `storage.power-cut`,
+    `storage.encryption` and `storage.qos`
+    (`conformance/guest/Sources/GuestCases/Storage.swift:1381` to
+    `:1383`, run by `conformance/check-storage-suite-guest.sh`). The
+    guest links the kernel's TRFS, sector-encryption, block-client,
+    block-scheduler and ring code and puts a model block device behind
+    it: stable media, a volatile write cache, flush, forced unit
+    access, discard, DMA only through granted spans, an inline
+    encryption keyslot, and a power cut that loses the cache or keeps
+    an arbitrary part of it plus half of the write in flight. The QoS
+    case measures how many lower-class operations a UserInteractive
+    read waits behind over one and several hardware queues. ST-071 is
+    the correction one of those measurements exposed: the Background
+    floor no longer gives a second lower-class request the device lane
+    ahead of a UserInitiated-or-better request that has already waited
+    behind one. **What the evidence is not:** the device, its power
+    cut, its latency and its keyslot are guest-memory models, not real
+    media or hardware inline encryption; rv64 uses the scalar AES
+    extensions only when the available QEMU models them. The script is
+    in no entry of the host-suite registry, and
+    `storage.trfs-format-reference` still has no reference
+    implementation to compare against (ST-072). No row of §34.1 passes
+    by this; it is target evidence for the storage mechanism.
   - The specification was corrected here: §20.1 said "block rings, one
     per hardware queue" where §19.5 and Appendix A.4 have a ring pair
     (TW-041, see Corrections).
@@ -11953,6 +12036,33 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   changes nothing a peer or a caller sees. No finding; the status
   stays Partial.
 
+- Folded at 11219 (NET-076, the change of 11176; read, not run),
+  §21.1 and §21.2 with §8.1. What a connection says of one segment now
+  travels with the segment as a `TcpEmission`
+  (`tarwin-net/Sources/TarwinNet/TcpPath.swift:160`; used by
+  `TcpConnection.swift` and `MpPipe.swift`, tested by
+  `tarwin-net/tests/TarwinNetTests/TcpEmission.swift`): the bytes
+  written, the size a segmentation train is cut to, the pinned-source
+  reference whose bytes follow as payload, and whether the checksum is
+  the partial sum the publisher completes. Fast Open payload the peer
+  did not acknowledge stays in the SYN flight and is restated as data
+  in place, and `adoptReferences` reads a withdrawn source straight
+  into the ring that referred to it. The array forms are wrappers in
+  `LegacyArrayForms.swift`. This removes the side-channel class and
+  copies from the send path rather than adding a missing rule of §21;
+  NET-076 itself says the connection still reaches storage through
+  growing wrappers and is not yet compiled without allocation. No
+  protocol behavior or status changes.
+
+- Folded at 11264 (NET-077, the change of 11254; read, not run), the
+  same kernel-profile path. A connection now reports a released pinned
+  source through a closure its owner supplies with the first referenced
+  range, once per source, with whether every byte was acknowledged;
+  `TcpReferenceSink` is only the hosted form behind that closure and
+  `TcpConnection.swift` names no sink object. No protocol behavior of
+  §21 changes; the connection's remaining growing storage is as
+  NET-076 records. The status stays Partial.
+
 ### §22 GPU and accelerator support — Partial
 
 - §22.1: `tarwin-gpu/Sources/TarwinGPU/Memory.swift:40`. §22.2:
@@ -12429,6 +12539,45 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     `tvmm.ember-*`
     (`conformance/Sources/HostSuites/Registry.swift:124`, `:159`,
     `:164`).
+- Folded at 11219 (GP-063 to GP-065, the change of 11197; read,
+  the new tests not run here), §13.9, §22.1 and §8.1. The reservation
+  tree no longer recurses: `GpuAddressReservations` keeps the path
+  from the root in a fixed 48-entry `TreePath`
+  (`tarwin-gpu/Sources/TarwinGPU/AddressReservation.swift`), so the
+  file left `tessera/build/tarwin-kernel/kernel-profile.pending` and
+  a profile diagnostic in it now fails the kernel build. The private
+  call surface gained `DeviceSlot.reserveAddresses` and
+  `DeviceSlot.releaseAddresses` (GP-064): the kernel draws the base of
+  a client's GPU address range with at least 2^24 positions, keeps one
+  reservation table per client process in pinned storage, ends a
+  device's reservations with its group and a process's with its exit,
+  and costs the logarithm of the client's own count
+  (`tarwin-gpu/gpu-kernel/Sources/TarwinGPUKernel/KernelAddressReservationSpace.swift`).
+  On the driver side `KMetalAddressAllocator` and
+  `KMetalTarwinAddressSpace` (GP-065,
+  `tarwin-gpu/kmetal-driver/Sources/TarwinKMetal/AddressAllocator.swift`,
+  `kmetal-driver/tarwin-address/Sources/TarwinKMetalAddress/AddressSpace.swift`)
+  allocate lowest-fit ranges from exactly the kernel-reserved space
+  and do not free one while the device or IOMMU may still translate
+  it. **Gaps that stand:** no kernel image implements
+  `AddressReservationCallMachine` or registers the two calls (GP-064's
+  own gap), no driver places allocations through
+  `KMetalTarwinAddressSpace` (GP-065's own gap), and the larger KMetal
+  gap of 9368 is unchanged.
+
+- Folded at 11264 (GP-066, the change of 11234; read, not run),
+  §22.1 with the KMetal driver contract. `KMetalBufferTable`
+  (`tarwin-gpu/kmetal-driver/Sources/TarwinKMetal/Buffer.swift`) ties
+  a buffer to the driver-managed GPU address the space's allocator
+  gave it, validates a command's range by buffer or address against a
+  live buffer of the asking context and epoch, refuses writable and
+  executable together, and returns the addresses only after GPU work,
+  CPU mappings, DMA mappings and translations have drained. On Tarwin
+  it uses `KMetalTarwinAddressSpace.withAllocator`, so the kernel's
+  reservation cannot go back while a closed buffer drains. **Gap:** no
+  command encoder or family backend names buffers yet, so `beginUse`
+  has no caller outside tests; no hardware driver uses the table.
+
   The status stays Partial.
 
 ### §23 The hypervisor — Partial
@@ -13576,6 +13725,36 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     accepted, so `TvmmFuzzTests` fails on main at 9598; section 34
     has the entry of this sequence, with what else that run showed
     of the NAT and the file-system device.
+
+- Folded at 11219 (the change of 11187; read; `TvmmTpmFuzzTests` run
+  in this round after VM-061: 3 passed, one known issue; the engine
+  recorded the five failures below and neither FIFO failure), §24.2
+  and §24.3 with §25.2. The harnesses for the
+  file-system, NAT, socket, IOMMU and VMX guests now follow the
+  corrections of VM-057 to VM-059 and the tarwin-hv fixes, and the
+  fuzzer gains `tvmm-tpm`
+  (`conformance/fuzz/Sources/TvmmFuzz/TpmGuestFuzz.swift`, registered
+  in `Sources/FuzzTargets/Targets.swift:32`). It plays a hostile guest
+  of `VirtualTPM` and of the locality-zero TIS FIFO, with the host's
+  entropy service made sound, absent, short or long; a model written
+  from the TPM 2.0 Library specification judges each command and the
+  whole guest-visible state after it, and a FIFO model judges the
+  register sequence. The target's own table of open findings is part of
+  the audit finding: at 11219 `conformance/fuzz/README.md:80` to `:86`
+  listed seven. The rerun at 11264, after VM-061, records five:
+  Startup accepted after Shutdown without a machine reset
+  (`startup-without-reset`), PCR reads and random responses larger
+  than their TPM types, reads of unwritten indexes, and NV reads
+  beyond the advertised buffer size. Those five are defects of the
+  virtual TPM a guest can reach, not deviations in the model; nothing
+  in §24 makes a nonstandard virtual TPM permissible. They are the
+  device owner's to fix. `fifo-command-bytes-lost` and
+  `fifo-aborted-bytes-kept` were not recorded by the same run, so
+  those two rows of the README are stale where they still call the
+  defects open. At 11187 no machine
+  composition gap closed. The change of 11244 (VM-060 and VM-061) then
+  put a virtual TPM in every KVM-hosted machine and DAX windows in its
+  folder devices; the entries it wrote above were read and stand.
 
 ### §25 Security — Partial
 
@@ -15894,6 +16073,44 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     `tarwin-trace/decisions.md` only; §1.4 rule 1 names
     `docs/decisions.md`. The status stays Partial.
 
+- Folded at 11219 (OB-083 to OB-086, the change of 11157; read,
+  the guest run not made here), §28.5. The mechanisms of the OB-078
+  entry above now have target evidence in the same `trace.stop-all`
+  case: on the aarch64, x64 and rv64 QEMU machines, with LLDB attached
+  over a PCI serial port, a processor that executes a breakpoint stops
+  the machine and owns the stub, one processor can be stepped while
+  the others stay held, and the remote protocol's interrupt byte stops
+  the machine while it runs (`conformance/check-stop-guest.sh`;
+  `conformance/guest/Sources/GuestPlatform/DebugStop.swift`;
+  `tarwin-trace/debug-image/Sources/TarwinDebugImage/StopAll.swift`,
+  `Step.swift`). OB-085 records the target-specific parts: stepping at
+  the kernel's exception level on aarch64, and instruction-cache or
+  fence synchronization on the writing processor and the other harts.
+  **What stands:** this is still the conformance guest's own
+  composition over processors that count, not the linked kernel or its
+  scheduler; the first processor polls the line and is not stepped;
+  the stop interrupt is maskable on aarch64 and rv64; there is no
+  network transport; and release-image exclusion is unproven. OB-083
+  to OB-086 are rows of `tarwin-trace/decisions.md` only, while §1.4
+  rule 1 names `docs/decisions.md`. The status stays Partial.
+
+- Folded at 11264 (AA-066, the change of 11253; read, the probe not
+  run here), §28.5. The aarch64 architecture package now has the
+  register half the stub needs (`tarwin-arch-aarch64/Sources/TarwinArchAarch64/KernelDebug.swift`):
+  EL2-only kernel breakpoints and watchpoints within the machine's
+  debug-register counts, monitor control with kernel debug exceptions
+  enabled and user access to the debug channel refused, per-CPU
+  application and reset, classification of a kernel debug trap beside
+  the release image's panic disposition, and debugger writes to a
+  stopped frame limited to x0–x30, an aligned stack pointer and
+  program counter, NZCV, the step bit and, for a kernel frame, DAIF.
+  `tarwin-arch-aarch64/tests/KernelDebugProbe/run.sh` is its target
+  probe. **Gaps that stand:** nothing composes it with
+  `tarwin-trace/debug-image` in the linked kernel, the probe is not in
+  the host-suite registry entry set read here, and there is still no
+  network transport or release-image exclusion evidence. The status
+  stays Partial.
+
 ### §29 Updates and soft reboot — Mechanism
 
 - Package `tarwin-update` (decisions UP-001 to UP-027), host tests
@@ -16784,6 +17001,29 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     The device side is unchanged: no process runs the update service
     and no kernel hands it a block device or a network endpoint (the
     entries above). The status stays Mechanism.
+
+- Folded at 11219 (UP-053, the change of 11168; read, the 15
+  `UpdateRoundTests` not run here), §29.1, §29.2 and §33.3. What had
+  existed as separate download, checkpoint, installation and refusal
+  operations is now one service round, `continueTrainUpdate`
+  (`tarwin-update/Sources/TarwinUpdate/UpdateRound.swift:117`). It
+  advances a `TrainDownload` an interval at a time, stores the bytes
+  of the interval before the 224-byte checkpoint that speaks of them,
+  resumes through `storedTrainDownload`, installs a complete train and
+  activates it when neither kernel nor system-call table changes. A
+  damaged artifact is fetched again alone; staged bytes the
+  installation finds changed are fetched again; a refusal caused by
+  the device keeps the complete staged train for the next round, while
+  a refused train is dropped. `TrainDownload.advance` now judges the
+  signed manifest against the required-driver inventory before the
+  boot set and system image are fetched, so a train blocked by a
+  built-in device's driver is refused without downloading those
+  artifacts. **Gaps that stand:** the round is still a library
+  operation proven by host tests. No system process runs it, no
+  production transport or `TrainDownloadStore` is composed, the
+  DeviceKit inventory is not connected to a running update service,
+  and the publication/server gaps recorded above are unchanged. The
+  status stays Mechanism.
 
 ### §30 Panics, watchdogs and recovery — Partial
 
@@ -17910,6 +18150,24 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   is a copy inside the process's block, not a read-only mapping at the
   Appendix A.2 address (the probe has no memory manager), and a suspended
   page is not run on a target.
+- Folded at 11219 (LT-046, the change of 11201; read, not run here),
+  the Random row. `libtessera/Tests/LibTesseraNativeTests/RandomKernelTests.swift`
+  (9 tests) runs `ThreadRandom` over `GenerationPage` through
+  `dispatchCall` into `tarwin-security/random`'s `RandomCalls`, whose
+  test context draws each seed from a real `KernelRandom`. On all
+  three call ISAs it checks that a thread's output is the stream of
+  the one seed the kernel gave it, two threads get different seeds, a
+  restored virtual machine gives nothing until the kernel receives
+  fresh entropy, two copies of one snapshot share no output, a seed of
+  another generation is not used, the entropy accounting bounds the
+  seeds given, and a seed the kernel cannot deliver seeds nothing.
+  This narrows the row's integration gap: the library's words and the
+  security package's provider are now shown to agree. **What stands:**
+  the machine parts are still the test (`KernelRandomCallContext`,
+  hardware samples, generation reports and the generation page); no
+  kernel composition implements them, no kernel maps the page at the
+  Appendix A.2 address, and the two incompatible `Random.fill`
+  providers of section 10 are still both present.
 - Folded at 6370 (the change of 6253; read, tests not run), the Time
   row with §17.2.
   `libtessera/Tests/LibTesseraNativeTests/TimerKernelTests.swift`
@@ -19018,6 +19276,41 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     packages' own test targets, which the registry's `platform.x64`,
     `platform.rv64` and `platform.arch-hosted-machine` entries run. No row of §34.1 or §34.2 changes
     status.
+
+  - At 11219 (the changes of 11157, 11187, 11189 and 11199; read;
+    only `TvmmTpmFuzzTests` run here, 3 passed with five TPM
+    failures recorded as a known issue): the target evidence of sections
+    20 and 28 now exists, and the registration gaps are explicit. The
+    host-suite registry has 276 entries, 102 of them scripts after
+    the change of 11263 (counted by script). Neither
+    `conformance/check-storage-suite-guest.sh` nor
+    `conformance/check-stop-guest.sh` is in an entry;
+    `tarwin-arch-x64/tests/FiveLevelPagingProbe/run.sh` is now
+    registered as `probe.x64.five-level-paging`
+    (`conformance/Sources/HostSuites/Registry.swift:973`). The new fuzz target `tvmm-tpm` is
+    registered with the fuzzer itself
+    (`conformance/fuzz/Sources/FuzzTargets/Targets.swift:32`) and has
+    the five open findings section 24 records (with two README rows
+    stale after VM-061). The earlier sentence
+    that no on-target Storage case exists is therefore out of date as
+    to `storage.power-cut`, `storage.encryption` and `storage.qos`,
+    but not as to a suite pass, real media or the reference-format
+    case. No row of §34.1 or §34.2 changes status.
+
+  - At 11264 (DV-119, the change of 11232; read, not run): the
+    Devices suite has an aarch64 target case
+    `device.hotplug-removal` (`conformance/guest/Sources/GuestCases/DeviceHotPlug.swift`,
+    `conformance/check-device-hotplug-guest.sh`): QEMU's PCIe root
+    port behind the SMMUv3, virtio-blk functions added and removed by
+    the monitor as the guest asks through the root port's Interrupt
+    Line register, and surprise removal as a slot-power cut behind the
+    controller. Interrupt-driven slot events and a driver process wait
+    for the kernel image (DV-119). The script is not registered in the
+    host-suite registry. The entries written into this file by the
+    changes of 11221, 11241, 11244, 11250 and 11256 (MM-224, LD-146
+    and LD-147, VM-060 and VM-061, IP-085, and the WorkInterval
+    objects) were read against their sources in this round and stand.
+    No row of §34.1 or §34.2 changes status.
 
 ### §35 Diagnostics — Partial
 

@@ -80,17 +80,13 @@ public struct Destination: Sendable, Equatable {
     arch = keys["arch"]
   }
 
-  /// `-Xswiftc` arguments that steer the compile toward this destination:
-  /// a `-target` triple plus `-arch` when the specifier names one. The
-  /// host platform (`macOS` with no explicit arch) adds nothing.
+  /// SwiftPM arguments that make the whole build plan for this destination.
+  /// SwiftPM's `--triple` decides the products directory, platform conditions
+  /// in manifests and the SDK layout; passing the triple only to `swiftc`
+  /// would leave those decisions on the host. The host platform (`macOS`
+  /// with no explicit arch) adds nothing.
   public var swiftPMFlags: [String] {
-    var flags: [String] = []
-    if let triple = platform.triple(osVersion: osVersion) {
-      flags += ["-Xswiftc", "-target", "-Xswiftc", triple]
-    }
-    if let arch {
-      flags += ["-Xswiftc", "-arch", "-Xswiftc", arch]
-    }
-    return flags
+    guard let triple = platform.triple(osVersion: osVersion, architecture: arch) else { return [] }
+    return ["--triple", triple]
   }
 }

@@ -1,3 +1,4 @@
+import Foundation
 import Testing
 @testable import KCodeCore
 
@@ -16,18 +17,14 @@ struct DestinationTests {
     #expect(destination.platform == .iOSSimulator)
     #expect(destination.osVersion == "26.2")
     #expect(destination.name == "iPhone 17")
-    #expect(destination.swiftPMFlags == [
-      "-Xswiftc", "-target", "-Xswiftc", "arm64-apple-ios26.2-simulator",
-    ])
+    #expect(destination.swiftPMFlags == ["--triple", "arm64-apple-ios26.2-simulator"])
   }
 
   @Test func genericDestination() throws {
     let destination = try Destination(specifier: "generic/platform=iOS")
     #expect(destination.generic)
     #expect(destination.platform == .iOS)
-    #expect(destination.swiftPMFlags == [
-      "-Xswiftc", "-target", "-Xswiftc", "arm64-apple-ios27.0",
-    ])
+    #expect(destination.swiftPMFlags == ["--triple", "arm64-apple-ios27.0"])
   }
 
   @Test func macCatalystVariantBuildsForTheMacABI() throws {
@@ -39,6 +36,22 @@ struct DestinationTests {
     #expect(flags.contains("arm64-apple-ios\(destination.osVersion)-macabi"))
     #expect(flags != (try Destination(specifier: "platform=macOS").swiftPMFlags))
     #expect(flags != (try Destination(specifier: "generic/platform=iOS").swiftPMFlags))
+  }
+
+  @Test func explicitArchitectureIsPartOfTheTriple() throws {
+    let simulator = try Destination(specifier: "platform=iOS Simulator,arch=x86_64")
+    #expect(simulator.swiftPMFlags == ["--triple", "x86_64-apple-ios27.0-simulator"])
+    let mac = try Destination(specifier: "platform=macOS,arch=x86_64")
+    #expect(mac.swiftPMFlags == ["--triple", "x86_64-apple-macosx27.0"])
+  }
+
+  @Test func buildCommandPlansTheWholePackageForTheDestination() throws {
+    var request = BuildRequest(package: URL(fileURLWithPath: "/tmp/p"))
+    request.destination = try Destination(specifier: "platform=macOS,variant=Mac Catalyst")
+    let command = try SwiftPMDriver(console: .quiet).buildCommand(for: request)
+    #expect(command.arguments.contains("--triple"))
+    #expect(command.arguments.contains("arm64-apple-ios27.0-macabi"))
+    #expect(!command.arguments.contains("-target"))
   }
 
   @Test func macOSVariantIsThePlainMac() throws {
