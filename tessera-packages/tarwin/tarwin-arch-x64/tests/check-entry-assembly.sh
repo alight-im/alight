@@ -19,6 +19,12 @@ for symbol in \
   tarwin_x64_ap_trampoline_end \
   tarwin_x64_ap_acpi_entry \
   tarwin_x64_ap_trampoline_address \
+  tarwin_x64_five_level_switch_start \
+  tarwin_x64_five_level_switch_end \
+  tarwin_x64_five_level_switch_address \
+  tarwin_x64_five_level_switch_bytes \
+  tarwin_x64_five_level_switch_targets \
+  tarwin_x64_enter_five_level \
   tarwin_x64_context_init \
   tarwin_x64_context_switch \
   tarwin_x64_context_switch_process \
@@ -267,6 +273,53 @@ if end-start != 4096:
     raise SystemExit('AP trampoline template is not exactly 4096 bytes')
 if acpi-start != 0x300:
     raise SystemExit('AP trampoline ACPI entry is not at offset 0x300')
+PY
+# The five-level paging switch page is copied too: no relocations, fields at
+# the offsets X64FiveLevelSwitch publishes them at, one page at most, a
+# landing pad at each of its three entries, and no store to its own page
+# (the roots map it read-execute).
+if llvm-objdump -r "$out/Entry.o" | grep -q 'RELOCATION RECORDS FOR \[\.text\.tarwin_x64_five_level_switch\]'; then
+  echo 'five-level switch template contains relocations' >&2
+  exit 1
+fi
+llvm-objdump -d --no-show-raw-insn --section=.text.tarwin_x64_five_level_switch \
+  "$out/Entry.o" >"$out/five"
+python3 - "$defined" "$out/five" "$root/Sources/TarwinArchX64/PagingModeSwitch.swift" <<'PY'
+import re, sys
+symbols={}
+for line in open(sys.argv[1]):
+    parts=line.split()
+    if len(parts) >= 3 and parts[2].startswith('tarwin_x64_five_level_switch_'):
+        symbols[parts[2][len('tarwin_x64_five_level_switch_'):]]=int(parts[0],16)
+start=symbols['start']
+if symbols['end']-start > 4096:
+    raise SystemExit('five-level switch template is larger than a page')
+swift=open(sys.argv[3]).read()
+for field, name in (('magic','magic'),('root','root'),('continuation','continuation'),
+        ('stack_top','stackTop'),('argument','argument'),('far32','far32'),('far64','far64'),
+        ('gdtr','descriptorRegister'),('gdt','descriptors'),('long','code')):
+    published=re.search(r'static let %sOffset = (0x[0-9a-f]+)' % name, swift)
+    if published is None or symbols[field]-start != int(published.group(1),16):
+        raise SystemExit('five-level switch field %s is not where the publication writes it' % field)
+lines=[x.strip() for x in open(sys.argv[2])]
+for entry, pad in (('entry','endbr64'),('32','endbr32'),('64','endbr64')):
+    at=lines.index('%016x <tarwin_x64_five_level_switch_%s>:' % (symbols[entry], entry))
+    if pad not in lines[at+1]:
+        raise SystemExit('five-level switch entry %s has no landing pad' % entry)
+code=False
+for line in lines:
+    if line.endswith('<tarwin_x64_five_level_switch_long>:'):
+        code=True
+    match=re.match(r'[0-9a-f]+:\s+(\S+)\s+(.*)', line)
+    if not code or match is None:
+        continue
+    mnemonic, operands = match.group(1), re.sub(r'\s*#.*', '', match.group(2))
+    if mnemonic.startswith('push'):
+        operands=''
+    elif mnemonic in ('lgdtq', 'ljmpl', 'cmpl') or mnemonic.startswith('j'):
+        continue
+    if '(' in operands.split(',')[-1]:
+        raise SystemExit('five-level switch stores to memory: ' + line)
 PY
 # Long-mode exception frames always carry the interrupted SS/RSP.  The entry
 # must load those architectural words, not synthesize a legacy protected-mode

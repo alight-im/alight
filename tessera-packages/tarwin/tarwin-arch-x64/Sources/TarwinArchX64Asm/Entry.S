@@ -555,6 +555,258 @@ tarwin_x64_retire_transition_root:
 9:  xor %eax, %eax
     ret
 
+/*
+ * The five-level paging switch (section 5.1: LA57 is used when present).
+ * The boot loader hands the kernel a CPU in four-level long mode (section
+ * 6.6) and CR4.LA57 cannot change while paging is on, so the boot CPU leaves
+ * long mode for a moment: compatibility mode, paging off, CR4.LA57 on, the
+ * five-level root in CR3, paging on, 64-bit mode again. All of that runs at
+ * physical addresses below 4 GiB, from one page the composition filled from
+ * this template (X64FiveLevelSwitch in PagingModeSwitch.swift) and that is
+ * identity-mapped, read-execute, by the root live at each paging step.
+ *
+ * The template is position independent and never writes its page: the
+ * fields that depend on where the copy lies (the two far pointers and the
+ * descriptor-table base) are published with it. Its descriptors have their
+ * accessed bits set, so loading them stores nothing either. Offsets:
+ *   0x00 64-bit entry          0x08 magic "TX57"
+ *   0x10 five-level root       0x18 continuation
+ *   0x20 stack top             0x28 argument
+ *   0x30 far pointer to the 32-bit part (offset32, selector 0x08)
+ *   0x38 far pointer to the 64-bit part (offset32, selector 0x18)
+ *   0x40 descriptor-table register image (limit16, base64)
+ *   0x50 descriptors: null, 32-bit code, data, 64-bit code
+ *   0x70 code
+ * Every far target begins with a landing pad: an indirect far jump is a
+ * tracked branch where supervisor indirect-branch tracking is already on.
+ */
+.section .text.tarwin_x64_five_level_switch, "ax", @progbits
+.balign 64
+.globl tarwin_x64_five_level_switch_start
+.type tarwin_x64_five_level_switch_start, @object
+tarwin_x64_five_level_switch_start:
+.Ltarwin_x64_five_level_switch_base:
+.type tarwin_x64_five_level_switch_entry, @function
+tarwin_x64_five_level_switch_entry:
+    endbr64
+    jmp tarwin_x64_five_level_switch_long
+    .balign 8
+.type tarwin_x64_five_level_switch_magic, @object
+tarwin_x64_five_level_switch_magic:          /* 0x08 */
+    .long 0x37355854              /* "TX57" little endian */
+    .long 0
+.type tarwin_x64_five_level_switch_root, @object
+tarwin_x64_five_level_switch_root:           /* 0x10 */
+    .quad 0
+.type tarwin_x64_five_level_switch_continuation, @object
+tarwin_x64_five_level_switch_continuation:   /* 0x18 */
+    .quad 0
+.type tarwin_x64_five_level_switch_stack_top, @object
+tarwin_x64_five_level_switch_stack_top:      /* 0x20 */
+    .quad 0
+.type tarwin_x64_five_level_switch_argument, @object
+tarwin_x64_five_level_switch_argument:       /* 0x28 */
+    .quad 0
+.type tarwin_x64_five_level_switch_far32, @object
+tarwin_x64_five_level_switch_far32:          /* 0x30 */
+    .long 0
+    .word 0x08
+    .word 0
+.type tarwin_x64_five_level_switch_far64, @object
+tarwin_x64_five_level_switch_far64:          /* 0x38 */
+    .long 0
+    .word 0x18
+    .word 0
+.type tarwin_x64_five_level_switch_gdtr, @object
+tarwin_x64_five_level_switch_gdtr:           /* 0x40 */
+    .word 31
+    .quad 0
+    .space 6, 0
+.type tarwin_x64_five_level_switch_gdt, @object
+tarwin_x64_five_level_switch_gdt:            /* 0x50 */
+    .quad 0
+    .quad 0x00cf9b000000ffff      /* 0x08: flat 32-bit code, accessed */
+    .quad 0x00cf93000000ffff      /* 0x10: flat data, accessed */
+    .quad 0x00af9b000000ffff      /* 0x18: flat 64-bit code, accessed */
+
+.equ TARWIN_X64_FIVE_LEVEL_OFF_ROOT, tarwin_x64_five_level_switch_root - tarwin_x64_five_level_switch_start
+.equ TARWIN_X64_FIVE_LEVEL_OFF_FAR64, tarwin_x64_five_level_switch_far64 - tarwin_x64_five_level_switch_start
+
+.type tarwin_x64_five_level_switch_long, @function
+tarwin_x64_five_level_switch_long:           /* 0x70 */
+    lea .Ltarwin_x64_five_level_switch_base(%rip), %rbx
+    cmpl $0x37355854, tarwin_x64_five_level_switch_magic(%rip)
+    jne tarwin_x64_five_level_switch_halt
+    lgdt tarwin_x64_five_level_switch_gdtr(%rip)
+    ljmpl *tarwin_x64_five_level_switch_far32(%rip)
+
+.type tarwin_x64_five_level_switch_halt, @function
+tarwin_x64_five_level_switch_halt:
+    cli
+0:  hlt
+    jmp 0b
+
+.code32
+.type tarwin_x64_five_level_switch_32, @function
+tarwin_x64_five_level_switch_32:
+    endbr32
+    mov $0x10, %eax
+    mov %eax, %ds
+    mov %eax, %es
+    mov %eax, %ss
+    mov %cr0, %eax
+    and $0x7fffffff, %eax         /* paging off: the CPU leaves long mode */
+    mov %eax, %cr0
+    mov %cr4, %eax
+    or $0x1000, %eax              /* LA57 */
+    mov %eax, %cr4
+    mov TARWIN_X64_FIVE_LEVEL_OFF_ROOT(%ebx), %eax
+    mov %eax, %cr3                /* the five-level root, below 4 GiB */
+    mov %cr0, %eax
+    or $0x80000000, %eax          /* paging on: long mode, five levels */
+    mov %eax, %cr0
+    ljmp *TARWIN_X64_FIVE_LEVEL_OFF_FAR64(%ebx)
+
+.code64
+.type tarwin_x64_five_level_switch_64, @function
+tarwin_x64_five_level_switch_64:
+    endbr64
+    mov $0x10, %eax
+    mov %eax, %ds
+    mov %eax, %es
+    mov %eax, %ss
+    mov tarwin_x64_five_level_switch_continuation(%rip), %rsi
+    mov tarwin_x64_five_level_switch_stack_top(%rip), %rsp
+    mov tarwin_x64_five_level_switch_argument(%rip), %rdi
+    xor %ebp, %ebp
+    push %rbp                   /* the return address a call would leave */
+    jmp *%rsi
+    ud2
+.globl tarwin_x64_five_level_switch_end
+tarwin_x64_five_level_switch_end:
+
+.equ TARWIN_X64_FIVE_LEVEL_OFF_32, tarwin_x64_five_level_switch_32 - tarwin_x64_five_level_switch_start
+.equ TARWIN_X64_FIVE_LEVEL_OFF_64, tarwin_x64_five_level_switch_64 - tarwin_x64_five_level_switch_start
+
+.section .text.tarwin_x64_entry, "ax", @progbits
+
+/* Where the template is in the image, and the offsets of its two far
+ * targets, for the publication. */
+.balign 16
+.globl tarwin_x64_five_level_switch_address
+.type tarwin_x64_five_level_switch_address, @function
+tarwin_x64_five_level_switch_address:
+    endbr64
+    lea tarwin_x64_five_level_switch_start(%rip), %rax
+    ret
+.balign 16
+.globl tarwin_x64_five_level_switch_bytes
+.type tarwin_x64_five_level_switch_bytes, @function
+tarwin_x64_five_level_switch_bytes:
+    endbr64
+    mov $(tarwin_x64_five_level_switch_end - tarwin_x64_five_level_switch_start), %eax
+    ret
+.balign 16
+.globl tarwin_x64_five_level_switch_targets
+.type tarwin_x64_five_level_switch_targets, @function
+tarwin_x64_five_level_switch_targets:
+    endbr64
+    mov $(TARWIN_X64_FIVE_LEVEL_OFF_64 << 16 | TARWIN_X64_FIVE_LEVEL_OFF_32), %eax
+    ret
+
+/*
+ * uint64_t tarwin_x64_enter_five_level(hop_cr3, switch_page)
+ *
+ * Start the switch above. `hop_cr3` is a four-level root that identity-maps
+ * this routine's pages and `switch_page`, the published copy of the
+ * template; the live root (the boot loader's) need not map that page. The
+ * routine loads the hop root and jumps to the copy; it uses no stack after
+ * the load, since the hop root maps none.
+ *
+ * Nothing is changed and 0 is returned when interrupts are enabled, a root
+ * or the page is zero or not page aligned, the page is not below 4 GiB,
+ * CR4.PCIDE or CR4.LA57 is set, a supervisor shadow stack is active (its
+ * pointer would not survive compatibility mode), or the CPU has no
+ * five-level paging or no execute-disable. It does not return otherwise.
+ * EFER.NXE and CR4.PGE are set first, as tarwin_x64_enter_translation sets
+ * them, because the five-level root uses both.
+ */
+.balign 16
+.globl tarwin_x64_enter_five_level
+.type tarwin_x64_enter_five_level, @function
+tarwin_x64_enter_five_level:
+    endbr64
+    pushfq
+    pop %rax
+    test $0x200, %eax
+    jnz 9f
+    test %rdi, %rdi
+    jz 9f
+    test $0xfff, %edi
+    jnz 9f
+    test %rsi, %rsi
+    jz 9f
+    test $0xfff, %esi
+    jnz 9f
+    mov %rsi, %rax
+    shr $32, %rax
+    jnz 9f
+    mov %cr4, %rax
+    test $0x21000, %eax         /* PCIDE, LA57 */
+    jnz 9f
+    test $0x800000, %eax        /* CET */
+    jz 1f
+    mov $0x6a2, %ecx            /* IA32_S_CET */
+    rdmsr
+    test $1, %eax               /* SH_STK_EN */
+    jnz 9f
+1:  mov %rbx, %r10              /* CPUID owns rbx; restored on a refusal */
+    xor %eax, %eax
+    cpuid
+    cmp $7, %eax
+    jb 8f
+    mov $7, %eax
+    xor %ecx, %ecx
+    cpuid
+    bt $16, %ecx                /* five-level paging */
+    jnc 8f
+    mov $0x80000000, %eax
+    cpuid
+    cmp $0x80000001, %eax
+    jb 8f
+    mov $0x80000001, %eax
+    cpuid
+    bt $20, %edx                /* execute-disable */
+    jnc 8f
+    mov $0xc0000080, %ecx       /* IA32_EFER */
+    rdmsr
+    or $0x800, %eax             /* NXE */
+    wrmsr
+    mov %cr4, %rax
+    or $0x80, %rax              /* PGE */
+    mov %rax, %cr4
+    mov %rdi, %cr3
+    jmp *%rsi
+8:  mov %r10, %rbx
+9:  xor %eax, %eax
+    ret
+tarwin_x64_enter_five_level_end:
+
+.balign 16
+.globl tarwin_x64_enter_five_level_start_address
+.type tarwin_x64_enter_five_level_start_address, @function
+tarwin_x64_enter_five_level_start_address:
+    endbr64
+    lea tarwin_x64_enter_five_level(%rip), %rax
+    ret
+.balign 16
+.globl tarwin_x64_enter_five_level_end_address
+.type tarwin_x64_enter_five_level_end_address, @function
+tarwin_x64_enter_five_level_end_address:
+    endbr64
+    lea tarwin_x64_enter_five_level_end(%rip), %rax
+    ret
+
 .balign 16
 .globl tarwin_x64_kernel_entry
 .type tarwin_x64_kernel_entry, @function

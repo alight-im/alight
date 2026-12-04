@@ -1,0 +1,515 @@
+import Foundation
+import KCore
+import TarwinMM
+import XCTest
+
+@testable import TarwinMemoryKernel
+
+/// The kernel's pressure thread over a host's memory space, with its storage.
+final class Pressure: @unchecked Sendable {
+  let host: Host
+  let pointer: UnsafeMutablePointer<KernelMemoryPressure<HostLock>>
+  private let state: UnsafeMutablePointer<KernelMemoryPressureState>
+  private let records: UnsafeMutableBufferPointer<PressureProcessRecord>
+  private let victims: UnsafeMutableBufferPointer<PressureVictimSlot>
+  private let events: UnsafeMutableBufferPointer<JetsamEvent>
+
+  /// Thresholds are in pages of free memory.
+  init(
+    _ host: Host, processes: Int = 8, events eventCount: Int = 8, warning: UInt64 = 2,
+    critical: UInt64 = 1, relief: UInt64 = 1, device: SwapDeviceClass = .phone
+  ) {
+    self.host = host
+    records = .allocate(capacity: processes)
+    victims = .allocate(capacity: processes)
+    victims.initialize(repeating: PressureVictimSlot())
+    events = .allocate(capacity: eventCount)
+    events.initialize(repeating: JetsamEvent())
+    state = .allocate(capacity: 1)
+    let size = Host.pageSize
+    state.initialize(
+      to: KernelMemoryPressureState(
+        thresholds: MemoryPressureThresholds(
+          warning: warning * size, critical: critical * size, relief: relief * size)!,
+        victimSlots: victims, events: events))
+    pointer = .allocate(capacity: 1)
+    pointer.initialize(
+      to: KernelMemoryPressure(
+        memory: host.memory, state: state, records: records, device: device, coldThreshold: .max,
+        backend: HostLock(sleepers: host.sleepers))!)
+  }
+
+  deinit {
+    pointer.deallocate()
+    state.deallocate()
+    records.deallocate()
+    victims.deallocate()
+    events.deallocate()
+  }
+
+  var value: KernelMemoryPressure<HostLock> {
+    unsafeAddress { UnsafePointer(pointer) }
+  }
+
+  func step() -> KernelMemoryPressureStep {
+    guard let step = pointer.pointee.step(host: host.machine()) else {
+      fatalError("the test thread cannot take the pressure thread's turn")
+    }
+    return step
+  }
+
+  /// Step until the thread would sleep. Returns every step's report.
+  @discardableResult
+  func settle(limit: Int = 256) -> [KernelMemoryPressureStep] {
+    var steps: [KernelMemoryPressureStep] = []
+    while steps.count < limit {
+      let step = step()
+      steps.append(step)
+      if step.rests { break }
+    }
+    return steps
+  }
+
+  var freePages: Int {
+    host.memory.pointee.serialized { host.memory.pointee.memory.objects.freeOrdinaryPages() } ?? -1
+  }
+}
+
+/// The kernel's pressure thread (Tarwin sections 13.10 and 14.5) over the
+/// memory space.
+final class PressureTests: XCTestCase {
+  private let base: UInt64 = 0x800_0040_0000
+
+  /// Give `client` an object of `pages` pages that do not compress, mapped
+  /// and resident. Returns the object and the words written to each page.
+  private func fill(
+    _ host: Host, _ client: inout Client, pages: Int, at address: UInt64, seed: UInt64
+  ) -> (object: UInt64, words: [[UInt64]]) {
+    let object = client.create(pages: UInt64(pages)).first
+    var generator = SplitMix(state: seed)
+    var written: [[UInt64]] = []
+    for page in 0..<pages {
+      let words = (0..<512).map { _ in generator.next() }
+      XCTAssertEqual(client.write(object, offset: UInt64(page) * Host.pageSize, words), 0)
+      written.append(words)
+    }
+    XCTAssertEqual(client.map(object, pages: UInt64(pages), at: address).status, 0)
+    for page in 0..<pages {
+      XCTAssertEqual(host.fault(client.process, address + UInt64(page) * Host.pageSize), .resume)
+    }
+    return (object, written)
+  }
+
+  // MARK: The footprint limit (section 13.10 rule 4)
+
+  func testAProcessOverTheFootprintLimitIsTerminatedAndTheEventRecorded() {
+    let host = Host()
+    let pressure = Pressure(host)
+    pressure.value.setFootprintLimit(1000)
+    let within = pressure.value.admit(koid: 11, band: 2, bytes: 1000)!
+    let over = pressure.value.admit(koid: 12, band: 5, bytes: 10)!
+    let critical = pressure.value.admit(koid: 13, band: 6, bytes: 10)!
+    XCTAssertEqual(pressure.step().overLimit, 0)
+    XCTAssertTrue(host.pressureLog.terminated.isEmpty)
+
+    XCTAssertTrue(pressure.value.setFootprint(over, to: 1001))
+    XCTAssertTrue(pressure.value.setFootprint(critical, to: 5000))
+    XCTAssertEqual(pressure.step().overLimit, 1)
+    XCTAssertEqual(host.pressureLog.terminated.map(\.koid), [12])
+    XCTAssertEqual(host.pressureLog.terminated.first?.reason, .footprintLimit)
+    guard let serial = pressure.value.oldestJetsamSerial(),
+      let event = pressure.value.jetsamEvent(serial)
+    else { return XCTFail("no jetsam event was recorded") }
+    XCTAssertEqual(event.koid, 12)
+    XCTAssertEqual(event.band, 5)
+    XCTAssertEqual(event.bytes, 1001)
+    XCTAssertEqual(event.reason, .footprintLimit)
+    XCTAssertNil(pressure.value.jetsamEvent(serial + 1))
+
+    // A process that was terminated is not terminated again, whatever its
+    // footprint does while it is being taken down.
+    XCTAssertTrue(pressure.value.setFootprint(over, to: 2000))
+    XCTAssertTrue(pressure.value.setFootprint(within, to: 999))
+    XCTAssertEqual(pressure.step().overLimit, 0)
+    XCTAssertEqual(host.pressureLog.terminated.count, 1)
+  }
+
+  func testAProcessThatHadAlreadyEndedIsNotRecordedAsJetsam() {
+    let host = Host()
+    let pressure = Pressure(host)
+    pressure.value.setFootprintLimit(100)
+    host.pressureLog.terminate = { _ in false }
+    _ = pressure.value.admit(koid: 21, band: 1, bytes: 500)!
+    XCTAssertEqual(pressure.step().overLimit, 0)
+    XCTAssertNil(pressure.value.oldestJetsamSerial())
+  }
+
+  func testATerminationWaitsForRoomInTheEventLedger() {
+    let host = Host()
+    let pressure = Pressure(host, events: 1)
+    pressure.value.setFootprintLimit(100)
+    _ = pressure.value.admit(koid: 31, band: 1, bytes: 500)!
+    _ = pressure.value.admit(koid: 32, band: 1, bytes: 600)!
+    pressure.settle()
+    XCTAssertEqual(host.pressureLog.terminated.count, 1)
+    // Nothing more happens however often the thread runs: the event the
+    // rule requires could not be kept.
+    pressure.settle()
+    XCTAssertEqual(host.pressureLog.terminated.count, 1)
+    guard let first = pressure.value.oldestJetsamSerial() else { return XCTFail("no event") }
+
+    XCTAssertEqual(pressure.value.acknowledgeJetsam(through: first), 1)
+    pressure.settle()
+    XCTAssertEqual(Set(host.pressureLog.terminated.map(\.koid)), [31, 32])
+    guard let second = pressure.value.oldestJetsamSerial() else { return XCTFail("no event") }
+    XCTAssertGreaterThan(second, first)
+    XCTAssertEqual(pressure.value.jetsamEvent(second)?.reason, .footprintLimit)
+  }
+
+  func testAProcessThatEndsWhileItsTerminationWaitsIsForgotten() {
+    let host = Host()
+    let pressure = Pressure(host, events: 1)
+    pressure.value.setFootprintLimit(100)
+    _ = pressure.value.admit(koid: 41, band: 1, bytes: 500)!
+    pressure.settle()
+    let waiting = pressure.value.admit(koid: 42, band: 1, bytes: 600)!
+    pressure.settle()
+    XCTAssertEqual(host.pressureLog.terminated.map(\.koid), [41])
+    XCTAssertTrue(pressure.value.retire(waiting))
+    pressure.settle()
+    XCTAssertEqual(pressure.value.acknowledgeJetsam(through: .max), 1)
+    pressure.settle()
+    XCTAssertEqual(host.pressureLog.terminated.map(\.koid), [41])
+  }
+
+  // MARK: Processes
+
+  func testARetiredProcessGivesItsRecordBackAndItsTokenNamesNothing() {
+    let host = Host()
+    let pressure = Pressure(host, processes: 2)
+    let first = pressure.value.admit(koid: 51, band: 0, bytes: 1)!
+    let second = pressure.value.admit(koid: 52, band: 0, bytes: 1)!
+    XCTAssertNil(pressure.value.admit(koid: 53, band: 0, bytes: 1))
+    XCTAssertEqual(pressure.value.processCount, 2)
+    XCTAssertTrue(pressure.value.retire(first))
+    XCTAssertFalse(pressure.value.retire(first))
+    pressure.settle()
+    guard let third = pressure.value.admit(koid: 53, band: 4, bytes: 7) else {
+      return XCTFail("the retired record was not reused")
+    }
+    XCTAssertFalse(pressure.value.setFootprint(first, to: 9))
+    XCTAssertFalse(pressure.value.setBand(first, to: 3))
+    XCTAssertNil(pressure.value.stated(first))
+    XCTAssertEqual(pressure.value.stated(third)?.koid, 53)
+    XCTAssertEqual(pressure.value.stated(third)?.band, 4)
+    XCTAssertEqual(pressure.value.stated(third)?.bytes, 7)
+    XCTAssertEqual(pressure.value.stated(second)?.koid, 52)
+    XCTAssertFalse(pressure.value.setBand(second, to: 7))
+  }
+
+  // MARK: Signalling (section 13.10 rule 2)
+
+  func testALevelIsToldLowestBandFirstAndNeverToSystemCriticalProcesses() {
+    let host = Host()
+    // Free memory is under the warning boundary from the start.
+    let pressure = Pressure(host, warning: 1 << 20, critical: 0, relief: 1)
+    _ = pressure.value.admit(koid: 61, band: 5, bytes: 1)!
+    let moved = pressure.value.admit(koid: 62, band: 0, bytes: 1)!
+    _ = pressure.value.admit(koid: 63, band: 6, bytes: 1)!
+    _ = pressure.value.admit(koid: 64, band: 3, bytes: 1)!
+    XCTAssertEqual(pressure.step().pressure.state, .warning)
+    XCTAssertEqual(host.pressureLog.delivered.map(\.koid), [62, 64, 61])
+    XCTAssertTrue(host.pressureLog.delivered.allSatisfy { $0.state == .warning })
+    // The level did not change: nobody is told twice.
+    XCTAssertTrue(pressure.value.setBand(moved, to: 4))
+    pressure.settle()
+    XCTAssertEqual(host.pressureLog.delivered.count, 3)
+  }
+
+  func testAPassThatCouldNotReachAProcessIsRepeatedInOrder() {
+    let host = Host()
+    let pressure = Pressure(host, warning: 1 << 20, critical: 0, relief: 1)
+    _ = pressure.value.admit(koid: 71, band: 1, bytes: 1)!
+    _ = pressure.value.admit(koid: 72, band: 2, bytes: 1)!
+    _ = pressure.value.admit(koid: 73, band: 3, bytes: 1)!
+    host.pressureLog.refusing = [72]
+    XCTAssertEqual(pressure.step().pressure.signal?.firstFailure, 72)
+    // A later band is not told before the one that could not be.
+    XCTAssertEqual(host.pressureLog.delivered.map(\.koid), [71])
+    host.pressureLog.refusing = []
+    XCTAssertEqual(pressure.step().pressure.signal?.completed, true)
+    XCTAssertEqual(host.pressureLog.delivered.map(\.koid), [71, 71, 72, 73])
+  }
+
+  // MARK: Reclamation and jetsam (section 13.10 rules 3 and 5)
+
+  func testJetsamTakesTheLowestBandOnceNothingIsLeftToReclaim() {
+    let host = Host(objects: 8, pages: 16, pagesPerObject: 8)
+    let pressure = Pressure(host, warning: 6, critical: 5, relief: 1)
+    var background = Client(host)
+    var foreground = Client(host, cpu: 1)
+    let backgroundMap = background.process.pointee.initialMap!
+    let foregroundMap = foreground.process.pointee.initialMap!
+    let tokens = [
+      backgroundMap: pressure.value.admit(koid: 81, band: 2, bytes: 0)!,
+      foregroundMap: pressure.value.admit(koid: 82, band: 5, bytes: 0)!,
+    ]
+    var stated: [UInt64: UInt64] = [:]
+    host.pressureLog.footprintChanged = { map, bytes in
+      guard let token = tokens[map] else { return }
+      stated[map] = bytes
+      pressure.value.setFootprint(token, to: bytes)
+    }
+    var ended = false
+    host.pressureLog.terminate = { koid in
+      guard koid == 81, !ended else { return false }
+      ended = true
+      // What the task layer does to a process jetsam chose.
+      background.exit()
+      pressure.value.retire(tokens[backgroundMap]!)
+      host.tick()
+      return true
+    }
+
+    let kept = fill(host, &foreground, pages: 6, at: base, seed: 1)
+    let doomed = fill(host, &background, pages: 6, at: base, seed: 2)
+    // Only the mapping holds the object: the pages go with the process.
+    background.close(doomed.object)
+    host.memory.pointee.takeFootprintChanges { _, map, bytes in
+      host.pressureLog.footprintChanged?(map, bytes)
+    }
+    XCTAssertLessThanOrEqual(pressure.freePages, 5)
+    let victimBytes = stated[backgroundMap] ?? 0
+    XCTAssertGreaterThan(victimBytes, 0)
+
+    let steps = pressure.settle()
+    XCTAssertEqual(steps.last?.rests, true, "the pressure thread never came to rest")
+    // Reclamation ran before any process was terminated.
+    let firstJetsam = steps.firstIndex {
+      if case .terminated = $0.pressure.work { return true }
+      return false
+    }
+    guard let firstJetsam else { return XCTFail("no process was terminated") }
+    XCTAssertFalse(
+      steps[..<firstJetsam].contains { $0.pressure.work == .nothingToFree },
+      "jetsam ran although an earlier step had found free memory above the boundary")
+
+    XCTAssertEqual(host.pressureLog.terminated.map(\.koid), [81])
+    XCTAssertEqual(host.pressureLog.terminated.first?.reason, .memoryPressure)
+    guard let serial = pressure.value.oldestJetsamSerial(),
+      let event = pressure.value.jetsamEvent(serial)
+    else { return XCTFail("no jetsam event was recorded") }
+    XCTAssertEqual(event.koid, 81)
+    XCTAssertEqual(event.band, 2)
+    XCTAssertEqual(event.reason, .memoryPressure)
+    XCTAssertGreaterThan(event.bytes, 0)
+    XCTAssertGreaterThan(pressure.freePages, 5)
+    // Both levels were told on the way, the lower band first.
+    XCTAssertEqual(host.pressureLog.delivered.first?.koid, 81)
+    XCTAssertTrue(host.pressureLog.delivered.contains { $0.koid == 82 && $0.state == .critical })
+
+    // The process that was kept still has every word it wrote.
+    for (page, words) in kept.words.enumerated() {
+      XCTAssertEqual(
+        foreground.read(kept.object, offset: UInt64(page) * Host.pageSize, count: 512), words)
+    }
+  }
+
+  func testOnlySystemCriticalProcessesLeftIsReportedAsMisconfiguration() {
+    let host = Host(objects: 8, pages: 16, pagesPerObject: 8)
+    let pressure = Pressure(host, warning: 1 << 20, critical: 1 << 19, relief: 1)
+    _ = pressure.value.admit(koid: 91, band: 6, bytes: 4096)!
+    let steps = pressure.settle()
+    XCTAssertEqual(steps.last?.pressure.work, .misconfigured)
+    XCTAssertTrue(host.pressureLog.terminated.isEmpty)
+  }
+
+  // MARK: Waiting allocations (section 14.5)
+
+  /// Run `attempt` as a Sleepable allocation on another thread while this
+  /// one is the pressure thread.
+  private func allocateWaiting(
+    _ pressure: Pressure, stepping: Bool = true, onceAsleep: Bool = false,
+    attempt: @escaping @Sendable () -> Int?
+  ) -> (value: Int?, finished: Bool) {
+    let done = DispatchSemaphore(value: 0)
+    let result = Result()
+    let host = pressure.host
+    Thread.detachNewThread {
+      var wait = KernelReclamationWait(
+        pressure: UnsafePointer(pressure.pointer), host: host.machine(cpu: 2))
+      result.value = allocate(in: .sleepable, machine: &wait) { _ in attempt() }
+      done.signal()
+    }
+    let sleeps = host.sleepers.waits
+    for _ in 0..<2000 {
+      // `onceAsleep`: the pressure thread does nothing before the
+      // allocation has failed once and gone to sleep.
+      if stepping, !onceAsleep || host.sleepers.waits > sleeps { _ = pressure.step() }
+      if done.wait(timeout: .now() + .milliseconds(2)) == .success { return (result.value, true) }
+    }
+    return (nil, false)
+  }
+
+  func testASleepableAllocationWaitsUntilReclamationFreesMemory() {
+    let host = Host(objects: 8, pages: 8, pagesPerObject: 8)
+    let pressure = Pressure(host)
+    var client = Client(host)
+    // Pages of one word each compress: reclamation can free them.
+    let object = client.create(pages: 8).first
+    for page in 0..<8 {
+      XCTAssertEqual(client.write(object, offset: UInt64(page) * Host.pageSize, [UInt64(page) + 1]), 0)
+    }
+    XCTAssertEqual(pressure.freePages, 0)
+    let attempts = Counter()
+    let outcome = allocateWaiting(pressure, onceAsleep: true) {
+      attempts.add()
+      let free = pressure.freePages
+      return free > 0 ? free : nil
+    }
+    XCTAssertTrue(outcome.finished, "the allocation never stopped waiting")
+    XCTAssertNotNil(outcome.value)
+    XCTAssertGreaterThan(attempts.count, 1)
+    for page in 0..<8 {
+      XCTAssertEqual(
+        client.read(object, offset: UInt64(page) * Host.pageSize, count: 1), [UInt64(page) + 1])
+    }
+  }
+
+  func testASleepableAllocationFailsWhenNothingCanBeFreed() {
+    let host = Host()
+    let pressure = Pressure(host)
+    let outcome = allocateWaiting(pressure) { nil }
+    XCTAssertTrue(outcome.finished, "the allocation never stopped waiting")
+    XCTAssertNil(outcome.value)
+  }
+
+  func testAnAllocationInAnyContextNeverWaits() {
+    let host = Host()
+    let pressure = Pressure(host)
+    var wait = KernelReclamationWait(pressure: UnsafePointer(pressure.pointer), host: host.machine())
+    var attempts = 0
+    let value: Int? = allocate(in: .anyContext, machine: &wait) { _ in
+      attempts += 1
+      return nil
+    }
+    XCTAssertNil(value)
+    XCTAssertEqual(attempts, 1)
+    XCTAssertEqual(host.sleepers.waits, 0)
+  }
+
+  func testAThreadBeingTerminatedStopsWaiting() {
+    let host = Host()
+    let pressure = Pressure(host)
+    host.pressureLog.interrupted = true
+    // Nothing runs the pressure thread: only the interruption ends the wait.
+    let outcome = allocateWaiting(pressure, stepping: false) { nil }
+    XCTAssertTrue(outcome.finished, "the allocation never stopped waiting")
+    XCTAssertNil(outcome.value)
+  }
+
+  // MARK: Scale
+
+  /// Nanoseconds for each footprint change stated and applied, among
+  /// `processes` admitted processes.
+  private func measureChange(processes: Int) -> Double {
+    let host = Host()
+    let pressure = Pressure(host, processes: processes)
+    var generator = SplitMix(state: 0x51CA_1E)
+    let tokens = (0..<processes).map {
+      pressure.value.admit(
+        koid: UInt64($0) + 1, band: UInt8($0 % 6), bytes: generator.next() >> 16)!
+    }
+    pressure.settle()
+    let changes = 512
+    var best = UInt64.max
+    for _ in 0..<7 {
+      let start = DispatchTime.now().uptimeNanoseconds
+      for _ in 0..<changes {
+        let token = tokens[Int(generator.next() % UInt64(processes))]
+        pressure.value.setFootprint(token, to: generator.next() >> 16)
+      }
+      let step = pressure.step()
+      best = min(best, DispatchTime.now().uptimeNanoseconds - start)
+      XCTAssertLessThanOrEqual(step.settled, changes)
+    }
+    print("pressure: \(processes) processes, \(Double(best) / Double(changes)) ns a change")
+    return Double(best) / Double(changes)
+  }
+
+  func testAFootprintChangeCostsTheSameHoweverManyProcessesThereAre() {
+    let few = measureChange(processes: 1024)
+    let many = measureChange(processes: 131_072)
+    // A step applies the records that changed and looks at no others; the
+    // victim index is a tree, so 128 times the processes is seven more
+    // levels, never 128 times the work.
+    XCTAssertLessThan(many, few * 6 + 2000)
+  }
+
+  /// Nanoseconds for one step that has nothing to apply, among `processes`.
+  private func measureIdleStep(processes: Int) -> Double {
+    let host = Host()
+    let pressure = Pressure(host, processes: processes)
+    for index in 0..<processes {
+      _ = pressure.value.admit(koid: UInt64(index) + 1, band: UInt8(index % 6), bytes: 1)!
+    }
+    pressure.settle()
+    let rounds = 2000
+    var best = UInt64.max
+    for _ in 0..<5 {
+      let start = DispatchTime.now().uptimeNanoseconds
+      for _ in 0..<rounds { _ = pressure.step() }
+      best = min(best, DispatchTime.now().uptimeNanoseconds - start)
+    }
+    print("pressure: \(processes) processes, \(Double(best) / Double(rounds)) ns an idle step")
+    return Double(best) / Double(rounds)
+  }
+
+  func testAStepWithNothingToDoCostsTheSameHoweverManyProcessesThereAre() {
+    let few = measureIdleStep(processes: 1024)
+    let many = measureIdleStep(processes: 131_072)
+    XCTAssertLessThan(many, few * 4 + 2000)
+  }
+
+  // MARK: The thread's body
+
+  /// Kept for the life of the test process: the thread `run` is given
+  /// never returns, so what it reads is never freed.
+  nonisolated(unsafe) private static var running: [Pressure] = []
+
+  func testTheThreadSleepsUntilAProcessGoesOverTheLimit() {
+    let host = Host()
+    let pressure = Pressure(host)
+    PressureTests.running.append(pressure)
+    pressure.value.setFootprintLimit(100)
+    let token = pressure.value.admit(koid: 101, band: 3, bytes: 50)!
+    Thread.detachNewThread { pressure.pointer.pointee.run(host: host.machine(cpu: 3)) }
+    // The thread comes to rest: it waits rather than spins.
+    var waited = false
+    for _ in 0..<2000 where !waited {
+      waited = host.sleepers.waits > 0
+      if !waited { usleep(1000) }
+    }
+    XCTAssertTrue(waited, "the pressure thread never slept")
+    XCTAssertTrue(host.pressureLog.terminated.isEmpty)
+
+    XCTAssertTrue(pressure.value.setFootprint(token, to: 101))
+    var terminated = false
+    for _ in 0..<2000 where !terminated {
+      terminated = host.pressureLog.terminated.map(\.koid) == [101]
+      if !terminated { usleep(1000) }
+    }
+    XCTAssertTrue(terminated, "the pressure thread was not woken for the footprint limit")
+  }
+}
+
+private final class Result: @unchecked Sendable {
+  var value: Int? = nil
+}
+
+private final class Counter: @unchecked Sendable {
+  private let lock = NSLock()
+  private var total = 0
+  func add() { lock.withLock { total += 1 } }
+  var count: Int { lock.withLock { total } }
+}

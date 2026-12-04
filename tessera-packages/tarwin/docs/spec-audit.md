@@ -6411,8 +6411,8 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   package pins through `KernelMemorySpace.pinObject` yet (they pin
   through `MemoryComposition.pinObject`, which revokes nothing);
   large-page publication
-  through this composition has no test; the pressure thread does not
-  yet call `KernelMemorySpace.reclaimStep`.
+  through this composition has no test. The pressure thread calls
+  `KernelMemorySpace.reclaimStep` since MM-224 (`KernelMemoryPressure`).
 - Corrected at 2524 (TW-032): §13.3 and §25.4 now state that creating a
   `Contiguous` object and setting a cache policy require `tessera.driver`
   and fail with `NotEntitled` without it. That is what
@@ -6623,9 +6623,14 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   `KernelGpuFootprints.setMemoryBytes` or the job tree, and the
   kernel-memory term has no supplier; `tarwin-loader/loader-memory` unmaps
   through `UserAddressSpace.unmapRange` directly, which the sum does not
-  see; `enforceFootprintLimit` (`Pressure.swift:279`) is called only by the
-  conformance guest. The per-device-class limit "set by system policy" has
-  no source: the limit is a parameter.
+  see. §13.10 rule 4 is enforced by `KernelMemoryPressure`
+  (`memory-kernel/Sources/TarwinMemoryKernel/KernelMemoryPressure.swift`,
+  MM-224): a process stated over the limit wakes the pressure thread,
+  which terminates it through `enforceFootprintLimit` and records the
+  `FootprintLimit` event (`PressureTests`). **Gap:** nothing outside the
+  tests admits processes to it or calls `setFootprint`, and the
+  per-device-class limit "set by system policy" has no source:
+  `setFootprintLimit` has no caller.
 - §13.14 ("maps its code read-execute with BTI or IBT landing pads"),
   landed at 2550 (IM-016). Every module of the linked kernel is compiled
   with the architecture's pads
@@ -7012,9 +7017,18 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   thread's body is `MemoryPressureService.run`
   (`tarwin-mm/Sources/TarwinMM/PressureThread.swift`, MM-190), which
   reclaims first and terminates only at or below the critical threshold;
-  tested in `tests/TarwinMMTests/PressureThreadTests.swift`. **Gap:** no
-  kernel composition creates the thread or conforms to
-  `MemoryPressureMachine`, so it runs in host tests only.
+  tested in `tests/TarwinMMTests/PressureThreadTests.swift`. Over the
+  kernel's memory space the thread is `KernelMemoryPressure.run`
+  (`tarwin-mm/memory-kernel/Sources/TarwinMemoryKernel/KernelMemoryPressure.swift`,
+  MM-224): it conforms to `MemoryPressureMachine` over
+  `KernelMemorySpace.reclaimStep` and the composition's free-frame count,
+  keeps the victim index from the bands and footprints the task layer
+  states, and sleeps on a wake count; tested in
+  `tarwin-mm/memory-kernel/Tests/TarwinMemoryKernelTests/PressureTests.swift`.
+  **Gap:** no linked image creates the thread: nothing outside the tests
+  conforms to `MemoryPressureHost` (event delivery, process termination,
+  the panic), and nothing calls `kick` when free memory crosses a
+  threshold or a period elapses.
 - **Gap, §14.1** ("The Swift kernel profile's allocation operations lower to
   these entry points"): the linked image is compiled with `-no-allocations`
   (Overall 1), so no Swift allocation in it reaches these entries yet.
@@ -7036,8 +7050,11 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   (`tarwin-mm/Sources/TarwinMM/KernelHeap.swift`, MM-216) is the entry
   that does so over the heap; covered by
   `kernelHeapSleepableAllocationWaitsForReclamationAndAnyContextDoesNot`.
-  **Gap:** outside tests nothing conforms to `ReclamationWaitMachine`, so
-  no linked kernel sleeps in it.
+  `KernelReclamationWait` (MM-224) is the `ReclamationWaitMachine` over
+  the kernel's pressure thread (`PressureTests`,
+  `testASleepableAllocationWaitsUntilReclamationFreesMemory`). **Gap:**
+  no linked kernel makes one, so none sleeps in it; a page fault that
+  finds no free frame does not wait through it either.
 - §14 as a whole, the heap a kernel starts (MM-215, MM-216):
   `KernelHeapShape` divides one extent into the allocator's tables and
   storage for 4 KiB or 16 KiB pages, `KernelHeap` is the allocator behind
