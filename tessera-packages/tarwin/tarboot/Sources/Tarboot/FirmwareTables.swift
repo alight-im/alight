@@ -7,6 +7,20 @@ public struct FirmwareTableLocations {
   public let rsdp: UInt64
   public let deviceTree: UInt64
   let finalEvents: UInt64
+  /// The SMBIOS 3 (64-bit) and SMBIOS 2 (32-bit) entry points, or 0
+  /// (decision BO-083).
+  let smbios3: UInt64
+  let smbios: UInt64
+
+  init(
+    rsdp: UInt64, deviceTree: UInt64, finalEvents: UInt64, smbios3: UInt64 = 0, smbios: UInt64 = 0
+  ) {
+    self.rsdp = rsdp
+    self.deviceTree = deviceTree
+    self.finalEvents = finalEvents
+    self.smbios3 = smbios3
+    self.smbios = smbios
+  }
 }
 
 public struct InspectedFirmwareTables {
@@ -15,7 +29,7 @@ public struct InspectedFirmwareTables {
   public let treeBytes: UInt64
 }
 
-private struct TableBytes: ByteSource {
+struct TableBytes: ByteSource {
   let data: UnsafeRawPointer
   let length: UInt64
   func byteCount() -> UInt64 { length }
@@ -56,7 +70,7 @@ func validXSDT<S: ByteSource>(_ bytes: S) -> Bool {
 
 // Only firmware data in a single validated, identity-mapped descriptor is
 // readable, never an address from the ESP. Call before reclaiming any pages.
-private func view(_ address: UInt64, acpi: Bool, in map: UnsafeBufferPointer<FirmwareRegion>)
+func view(_ address: UInt64, acpi: Bool, in map: UnsafeBufferPointer<FirmwareRegion>)
   -> TableBytes?
 {
   guard address != 0, let p = UnsafeRawPointer(bitPattern: UInt(address)) else { return nil }
@@ -365,6 +379,8 @@ func fadtPSCI<S: ByteSource>(_ s: S) -> PSCIConduit? {
     var acpi: UInt64 = 0
     var fdt: UInt64 = 0
     var finalEvents: UInt64 = 0
+    var smbios3: UInt64 = 0
+    var smbios: UInt64 = 0
     for i in 0..<Int(count) {
       let entry = tables.advanced(by: i * 24)
       let head = entry.load(as: UInt64.self)
@@ -382,8 +398,19 @@ func fadtPSCI<S: ByteSource>(_ s: S) -> PSCIConduit? {
         guard finalEvents == 0, addr != 0 else { return nil }
         finalEvents = addr
       }
+      // SMBIOS3_TABLE_GUID f2fd1544-9794-4a2c-992e-e5bbcf20e394 and
+      // SMBIOS_TABLE_GUID eb9d2d31-2d88-11d3-9a16-0090273fc14d. They only
+      // inform the memory count, so a repeated one is ignored, not refused.
+      if head == 0x4a2c_9794_f2fd_1544 && tail == 0x94e3_20cf_bbe5_2e99, smbios3 == 0 {
+        smbios3 = addr
+      }
+      if head == 0x11d3_2d88_eb9d_2d31 && tail == 0x4dc1_3f27_9000_169a, smbios == 0 {
+        smbios = addr
+      }
     }
     return acpi == 0 && fdt == 0
-      ? nil : FirmwareTableLocations(rsdp: acpi, deviceTree: fdt, finalEvents: finalEvents)
+      ? nil
+      : FirmwareTableLocations(
+        rsdp: acpi, deviceTree: fdt, finalEvents: finalEvents, smbios3: smbios3, smbios: smbios)
   }
 #endif

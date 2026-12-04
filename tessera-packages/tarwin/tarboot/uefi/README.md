@@ -79,7 +79,14 @@ platform hierarchy before it starts tarboot (decision BO-067).
 The application keeps 1 MiB of memory for the kernel's panic record and
 claims the same pages at every boot, before anything else it allocates; the
 variable `TarwinPanicRecord` (boot-services access only) holds their address
-(decision BO-081).
+(decision BO-081). The aarch64 machine has a display firmware drives
+(`ramfb`), and the test kernel has to be told of its framebuffer and draw to
+it (decision BO-082).
+
+Installed memory is what firmware's SMBIOS memory devices state, and never
+less than the memory map describes (decision BO-083): firmware keeps the
+`ramfb` framebuffer out of the map's memory, and the machine of exactly
+16 GiB still has to be admitted.
 
 Decisions BO-057 (the application, its trust material, CPU probing),
 BO-058 (boot storage facts and the time signatures are checked at) and

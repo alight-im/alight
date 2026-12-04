@@ -95,7 +95,7 @@ func boot(_ image: UnsafeRawPointer?, _ system: UnsafeRawPointer?) -> UInt {
     iommuCoversAll: firmwareIOMMUCoversAllDevices(tables, in: snapshot),
     protectedRoot: opened != nil, monotonicCounter: floor != nil,
     sealedStorage: opened != nil, entropySource: entropy,
-    memoryBytes: installedMemoryBytes(snapshot),
+    memoryBytes: firmwareInstalledMemoryBytes(tables, in: snapshot),
     storageBytes: storage?.bytes ?? 0, nvme: storage?.nvme ?? true,
     storageMajor: storage?.major ?? 0, storageMinor: storage?.minor ?? 0)
 

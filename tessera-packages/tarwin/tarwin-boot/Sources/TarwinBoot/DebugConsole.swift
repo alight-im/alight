@@ -1,4 +1,6 @@
-/// The current linear GOP mode. Stride counts 32-bit pixels, including padding.
+/// A linear framebuffer mode of 32-bit pixels (decision BO-082). Stride counts
+/// pixels, including padding; format 0 has red in a pixel's low byte, format
+/// 1 blue.
 public struct DisplayMode {
   public let width: Int
   public let height: Int
@@ -16,6 +18,19 @@ public struct DisplayMode {
     self.format = format
     self.byteCount = Int(pixels * 4)
   }
+}
+
+/// The framebuffer a boot information block describes (Appendix A.1 offset
+/// 56; decision BO-082), or nil when it describes none: a base of zero, or
+/// fields that are not a linear aperture of 32-bit pixels. The base is a
+/// physical address; nothing here maps it.
+public func describedFramebuffer(_ info: BootInfo) -> (base: UInt64, mode: DisplayMode)? {
+  guard info.framebuffer != 0, info.framebuffer & 3 == 0,
+    let mode = DisplayMode(
+      width: info.width, height: info.height, stride: info.stride, format: info.format,
+      capacity: UInt64.max - info.framebuffer)
+  else { return nil }
+  return (info.framebuffer, mode)
 }
 
 /// A single writer on an authenticated debug image. Its caller owns the mapping

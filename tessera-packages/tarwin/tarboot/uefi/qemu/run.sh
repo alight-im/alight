@@ -55,11 +55,18 @@ arch=${TARBOOT_ARCH:-aarch64}
 # QEMU builds maps all of the root complex's requester IDs to the SMMU.
 # Without it the IDs of absent buses go to the ITS directly, which tarboot
 # counts as devices outside the IOMMU (decisions BO-056, BO-066).
+# The aarch64 machine has a display firmware drives (`ramfb`, a graphics
+# output protocol over memory firmware reserves), so the framebuffer
+# description of section 6.6 is exercised (decision BO-082).
+# Firmware takes that memory from RAM as reserved, so the map describes less
+# than the 16 GiB of section 5.2 that the machine's SMBIOS memory devices
+# state (decision BO-083).
 case $arch in
   aarch64)
     qemu=${QEMU:-qemu-system-aarch64} removable=BOOTAA64.EFI
     machine="-machine virt,virtualization=on,gic-version=3,iommu=smmuv3
-      -device tpm-tis-device,tpmdev=tpm0 -device pcie-root-port,id=spare,bus-reserve=254" ;;
+      -device tpm-tis-device,tpmdev=tpm0 -device pcie-root-port,id=spare,bus-reserve=254
+      -device ramfb" ;;
   x64)
     qemu=${QEMU:-qemu-system-x86_64} removable=BOOTX64.EFI
     machine="-machine q35,smm=on -global driver=cfi.pflash01,property=secure,value=on

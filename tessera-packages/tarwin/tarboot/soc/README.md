@@ -56,7 +56,11 @@ logic is the `Tarboot` library; this folder holds what makes it a program.
   boots has the test kernel commit a record there and reset the machine
   (`TARBOOT_PANIC_RESET=1`), and the boot after has to be handed that record
   intact, then one without the region has to be handed none (decision
-  BO-081).
+  BO-081). The chain also declares a framebuffer in reserved memory;
+  the test kernel requires the mode the block describes and draws to it,
+  and a boot whose chain declares it in usable memory
+  (`TARBOOT_FRAMEBUFFER=unreserved`; `none` leaves it out) has to be told
+  of none (decision BO-082).
 
 - `qemu/slots.sh <work directory>`: section 6.5 on the machine. Boots sets
   for slot A, slot B and recovery through refusals and the restarts they
@@ -77,4 +81,6 @@ What the chain must provide is listed in decisions BO-051 (boot sets and
 devices in the tree), BO-053 (platform declarations) and BO-054 (TPM NV
 indices). What it may provide: the memory it keeps across a warm reset for
 the kernel's panic record, as the `/reserved-memory` child compatible with
-`tarwin,panic-record` (decision BO-081).
+`tarwin,panic-record` (decision BO-081). And the display it left
+configured, as a `simple-framebuffer` node under `/chosen` or the root whose
+memory the tree keeps out of usable memory (decision BO-082).

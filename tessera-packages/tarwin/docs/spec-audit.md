@@ -1622,7 +1622,9 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     phone or tablet and 16 GiB elsewhere, or 256 GB of storage (`:69`);
     below NVMe 1.4 or UFS 4.0 (`:74`, `:76`). `admitTarwinPlatform`
     (`:129`) returns the token boot preparation requires. The UEFI payload
-    observes each fact (`uefi/aarch64/Main.swift:188` to `:198`; IOMMU
+    observes each fact (`uefi/aarch64/Main.swift:188` to `:198`;
+    installed memory from the SMBIOS memory devices and never less
+    than the memory map describes, decision BO-083; IOMMU
     coverage from DMAR, IVRS or IORT,
     `tarboot/Sources/Tarboot/FirmwareTables.swift:263`, BO-056).
   - §5.1 rv64: the raw payload admits every hart through
@@ -2455,8 +2457,27 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     rule 2) is not opened.
   - §6.6 ("the framebuffer description (for the early console on debug
     images and the boot splash)"): `tarboot` fills the description
-    from GOP (`UEFIKernelBoot.swift:276`) and the raw payload leaves it
-    zero. **Gap:** no source of `tarwin/` or `tessera/build/` draws a
+    on both paths (decision BO-082): from the current graphics output
+    mode on UEFI (`tarboot/Sources/Tarboot/FirmwareDisplay.swift`,
+    its two linear formats and a bit-mask format with their masks),
+    and on the raw payload from the `simple-framebuffer` node the
+    chain declares (`socFramebuffer`,
+    `tarboot/Sources/Tarboot/SoCFramebuffer.swift`), described only
+    when the memory map keeps the aperture out of usable memory
+    (`tarboot/soc/Boot.swift`). `tarwin-boot` reads it back with
+    `describedFramebuffer` (`DebugConsole.swift`). On QEMU `virt`
+    `tarboot/soc/qemu/boot.sh` has the test kernel require the
+    declared mode and draw to it, and a declaration in usable memory
+    describe none; the aarch64 UEFI machine has a `ramfb` display
+    (`tarboot/uefi/qemu/run.sh`) and `uefi/qemu/boot.sh` requires the
+    same of firmware's graphics output mode. The x64 and rv64 UEFI
+    machines have no display. Firmware takes the `ramfb` memory from
+    RAM as `EfiReservedMemoryType`, which no count of the map's
+    memory can include, so installed memory for §5.2 is what the
+    SMBIOS memory devices state and never less than the map
+    describes (decision BO-083, `firmwareInstalledMemoryBytes`,
+    `tarboot/Sources/Tarboot/FirmwareMemoryDevices.swift`); the
+    aarch64 run is a machine of exactly 16 GiB. **Gap:** no source of `tarwin/` or `tessera/build/` draws a
     boot splash (no match for "splash" outside this file), and the
     framebuffer console (`tarwin-boot/Sources/TarwinBoot/DebugConsole.swift:31`)
     is constructed only by `tessera/build/tarwin-stage0/Kernel/Entry.swift:71`,
@@ -17172,6 +17193,7 @@ is the later reading.
 | 7358 | DeviceKit.md Appendix A.2, Appendix B | A form other than `present` matches an array-valued property when the whole value or any one of the array's own elements satisfies it; specificity counts the dictionary's keys (DK-D14). A.2 defined the forms over one value while section 5.2 allows arrays and `dt.compatible` and `acpi.cid` are lists; `tarwin-device` had chosen this reading (DV-109, `MatchForm.matches`) after comparing the whole property made a dictionary naming one `compatible` string match no node that carries two |
 | 7798 | §7.5, §7.6, §29.3 steps 2 and 3, Appendix B | At a soft reboot the running kernel verifies the boot set and its kernel image as `tarboot` does at a boot, applies the image's relative relocations and chooses its virtual base and physical placement from fresh entropy (TW-049). §7.5 and §7.6 gave relocation and randomization to `tarboot` alone and §29.3, which has no `tarboot`, said "verifies it" of the boot set and named no one who admits, relocates or places the kernel image; `tarwin-update` implements the rule (UP-047, `admitSoftRebootKernel`, `placeSoftRebootKernel`), though no soft reboot that runs calls it yet (section 29) |
 | 9368 | §1.2, §4.2, §9.5, §10.4, §12.4, §13.9, §13.12, §22.1 to §22.4, §24.3, §25.4, §28.1, §34.1, §36.2, A.2, Appendix B; DeviceKit.md; Ember.md | The GPU API and its driver contract are KMetal's (Metal, the `MTL4Driver` protocols of `kios/KMetal/ARCHITECTURE.md`), not Ember's (TW-050; DeviceKit.md DK-D15), by direction of the project's owner. Tarwin.md: 18 references to Ember or to a section of `Ember.md` replaced by KMetal or by the rule itself; the entitlement prefix `tessera.ember.*` kept as the signed name; TW-036 and TW-048 left as written. DeviceKit.md: 13 references replaced. Ember.md: marked superseded at its head, text kept. The numbered roadmap chapters (`07-graphics.md`, `17-devicekit.md` and nine more) and `TarwinHosted.md` still name Ember and are not this audit's to change; HS-013 of `TarwinHosted.md` already says the same. Open question 45. |
+| 9663 | Appendix A.1 offset 56, Appendix B | The framebuffer description is a linear aperture of 32-bit pixels: stride in pixels, format 0 (red in the low byte) or 1 (blue), a base of 0 for none; `tarboot` describes a display only in that layout (TW-051, decision BO-082; open question 42) |
 
 ## Open questions about the specification
 
@@ -17848,12 +17870,15 @@ is the later reading.
    `tarwin-boot/Sources/TarwinBoot/DebugConsole.swift:2`: "Stride
    counts 32-bit pixels, including padding", `format <= 1`); the type
    AH-067's row names for this, `DebugFramebufferMode`, is in no
-   source. Not corrected here: the
-   values are right to state in A.1, but which formats a boot loader
-   may hand over (a UEFI bit-mask format, a device tree's
-   `simple-framebuffer` formats) is `tarboot`'s and `tarwin-boot`'s
-   to settle first, and the row that settles it should be cited by
-   the text.
+   source. **Settled (TW-051, decision BO-082):** A.1's row at offset
+   56 now states the stride in pixels, the two formats, 32-bit pixels
+   and a base of zero for none, and `tarboot` describes a display
+   only in that layout: a UEFI bit-mask mode with the masks of one of
+   the two linear formats, a device tree's `simple-framebuffer` of an
+   `a8r8g8b8`, `x8r8g8b8`, `a8b8g8r8` or `x8b8g8r8` format; anything
+   else is not described. `DebugFramebufferMode` is still in no
+   source; the type is `DisplayMode`, read from a block by
+   `describedFramebuffer`.
 
 43. Whether applications are told before a full reboot. §29.3 step 1
    ("Applications receive their termination lifecycle event and a

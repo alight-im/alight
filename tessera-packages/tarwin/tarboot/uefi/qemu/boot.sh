@@ -81,3 +81,17 @@ case $(word panic-record "$work/console.developer") in
   *[!0]*) echo "boot.sh: a previous panic record was stated where none was written" >&2; exit 1 ;;
 esac
 echo "boot.sh: the panic record region is the same pages across boots"
+
+# Section 6.6, decision BO-082: where firmware drives a display (aarch64
+# here), the kernel is told of its framebuffer; the test kernel has checked
+# that the mode is one it can draw to and that the map keeps it from usable
+# memory.
+if [ "${TARBOOT_ARCH:-aarch64}" = aarch64 ]; then
+  case $(word framebuffer "$work/console.1") in
+    *[!0]*) ;;
+    *) echo "boot.sh: the kernel was not told of firmware's framebuffer" >&2; exit 1 ;;
+  esac
+  grep -q "ok   the framebuffer's last pixel holds what is drawn to it" "$work/console.1" || {
+    echo "boot.sh: the kernel could not draw to firmware's framebuffer" >&2; exit 1; }
+  echo "boot.sh: firmware's framebuffer described to the kernel"
+fi

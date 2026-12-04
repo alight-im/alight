@@ -106,3 +106,19 @@ grep -q '^BOOT-TEST PASS' "$work/console.norecord" &&
   [ -z "$(word panic-region "$work/console.norecord")" ] || {
   echo "boot.sh: a chain without a panic record region did not boot without one" >&2; exit 1; }
 echo "boot.sh: panic record handed to the boot after a reset"
+
+# Section 6.6 (decision BO-082): the first boot was told of the display the
+# chain left configured, with the geometry the chain declared; the boot of a
+# chain that declares one in memory it leaves usable is told of none.
+[ -n "$(word framebuffer "$work/console.1")" ] &&
+  [ "$(printf '%d' "0x$(word framebuffer-width "$work/console.1")")" = 640 ] &&
+  [ "$(printf '%d' "0x$(word framebuffer-height "$work/console.1")")" = 480 ] &&
+  [ "$(printf '%d' "0x$(word framebuffer-stride "$work/console.1")")" = 640 ] || {
+  echo "boot.sh: the kernel was not told of the chain's framebuffer" >&2; exit 1; }
+TARBOOT_PREBUILT=1 TARBOOT_FRAMEBUFFER=unreserved "$here/run.sh" "$set/BOOT.TIR" "$set/BOOT.SIG" \
+  "$utc" "$work" "$seconds" > "$work/console.noframebuffer"
+cat "$work/console.noframebuffer"
+grep -q '^BOOT-TEST PASS' "$work/console.noframebuffer" &&
+  [ -z "$(word framebuffer "$work/console.noframebuffer")" ] || {
+  echo "boot.sh: a framebuffer in usable memory was described to the kernel" >&2; exit 1; }
+echo "boot.sh: the chain's framebuffer described to the kernel"
