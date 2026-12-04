@@ -1749,6 +1749,26 @@ run_embedded_probe qemu-system-aarch64 "$root/tarwin-trace/counters/tests/Aarch6
 # production supervisor access proves counting, filtering, sampling and the
 # stopped-counter contract on QEMU's virt machine.
 run_embedded_probe qemu-system-riscv64 "$root/tarwin-trace/counters/tests/Rv64CounterProbe/run.sh" riscv64-none-none-eabi
+# The x64 counter probe completes the section 28.3 counter matrix beside
+# aarch64 and rv64: architectural PMU cycle and instruction counts, privilege
+# filtering, overflow sampling and the stopped-counter guarantee boot on
+# QEMU's q35 machine. Its emulator-feature boundary is inside the probe: a
+# QEMU whose CPU model cannot publish architectural performance monitoring
+# prints `x64 counters: NOT RUN` and exits zero. Capture that one probe's
+# output so the boundary is recorded as missing harness evidence rather than
+# reading as a passed counter verdict; the positive form prints no such
+# marker. The probe's own build pipeline already queues its compiler and
+# linker invocations.
+x64_counter_probe=$root/tarwin-trace/counters/tests/X64CounterProbe/run.sh
+x64_counter_log=$out/x64-counter-probe.log
+run_embedded_probe qemu-system-x86_64 "$x64_counter_probe" x86_64-unknown-none-elf \
+    >"$x64_counter_log" 2>&1
+x64_counter_status=$?
+cat "$x64_counter_log"
+if [ "$x64_counter_status" -eq 0 ] &&
+    grep -Fq 'x64 counters: NOT RUN' "$x64_counter_log"; then
+    skip_gate "$x64_counter_probe: not run on this host (QEMU has no CPU model with architectural performance monitoring)"
+fi
 run_probe qemu-system-aarch64 "$root/tarwin-hv/tests/ArmStageTwoProbe/run.sh"
 run_probe qemu-system-riscv64 "$root/tarwin-hv/tests/RVStageTwoProbe/run.sh"
 # The rv64 G-stage invalidation probe boots the production HFENCE.GVMA
