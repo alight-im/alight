@@ -1,3 +1,4 @@
+import TarwinCallKernel
 import TarwinObject
 
 /// Scheduler and I/O projection of a process standing. These are exactly the
@@ -31,6 +32,52 @@ public protocol LifecyclePolicyConsumer {
 }
 
 extension TaskLifecycleRegistry {
+  /// Apply the current task-space standing after a kick, then publish the
+  /// scheduler/I/O projection if that standing changed it.
+  @_semantics("tarwin.context.sleepable")
+  @discardableResult
+  public mutating func synchronizeStanding<Consumer: LifecyclePolicyConsumer>(
+    of process: UnsafeMutablePointer<ProcessCallState>,
+    tasks: UnsafeMutablePointer<KernelTaskSpace>, consumer: inout Consumer
+  ) -> LifecycleStandingApplication? {
+    guard let application = unsafe synchronizeStanding(of: process, tasks: tasks) else { return nil }
+    if application.schedulingOrIOChanged || application.previous == nil {
+      consumer.apply(LifecycleProcessPolicy(standing: application.current), process: application.process)
+    }
+    return application
+  }
+
+  /// Drain queued standing synchronizations and publish their scheduler/I/O
+  /// projections. Publication happens only after the memory-pressure band and
+  /// frozen-memory mark were accepted for the same standing, so consumers
+  /// never run ahead of the memory state their policy implies.
+  @_semantics("tarwin.context.sleepable")
+  @discardableResult
+  public mutating func drainStandingKicks<Consumer: LifecyclePolicyConsumer>(
+    tasks: UnsafeMutablePointer<KernelTaskSpace>, maximum: Int, consumer: inout Consumer
+  ) -> LifecycleStandingDrain {
+    var result = LifecycleStandingDrain()
+    while result.popped < maximum {
+      guard let kick = unsafe takeStandingKick() else { break }
+      result.popped += 1
+      guard let standing = unsafe tasks.pointee.standing(of: kick.process) else {
+        result.missing += 1
+        continue
+      }
+      guard let application = unsafe applyStanding(standing, of: kick.token) else {
+        result.missing += 1
+        continue
+      }
+      result.applied += 1
+      if application.schedulingOrIOChanged || application.previous == nil {
+        consumer.apply(
+          LifecycleProcessPolicy(standing: application.current), process: application.process)
+      }
+    }
+    result.remaining = hasStandingKicks()
+    return result
+  }
+
   /// Apply memory state first, then publish the scheduler/I/O projection. A
   /// retired process publishes nothing: a stale kick must not resurrect
   /// policy for a koid generation that no longer exists.
@@ -61,5 +108,17 @@ extension TaskLifecycleRegistry {
     guard live, terminated(token) else { return false }
     consumer.remove(process: process)
     return true
+  }
+
+  /// The process-pointer form used at `CallMachine.terminated(process:)`.
+  /// Policy removal is generation-checked by the registry teardown itself;
+  /// a repeated callback cannot remove a future process's projection.
+  @_semantics("tarwin.context.any")
+  @discardableResult
+  public mutating func terminated<Consumer: LifecyclePolicyConsumer>(
+    process: UnsafeMutablePointer<ProcessCallState>, consumer: inout Consumer
+  ) -> Bool {
+    guard let token = unsafe token(ofProcess: process) else { return false }
+    return terminated(token, consumer: &consumer)
   }
 }
