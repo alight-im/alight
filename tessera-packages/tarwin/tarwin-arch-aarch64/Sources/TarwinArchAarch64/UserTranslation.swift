@@ -416,6 +416,8 @@ public struct ArmUserTranslation: ~Copyable {
   public var usedPages: Int { root.usedPages }
   @_semantics("tarwin.context.any")
   public var layout: ArmPermissionLayout { root.layout }
+  @_semantics("tarwin.context.any")
+  public var format: ArmDescriptorFormat { root.format }
 
   /// Consume the writer before exposing this root to a hardware walker.
   /// Borrowers must keep its pinned frames immutable until every CPU retires it.
@@ -481,7 +483,7 @@ public struct ArmUserTranslation: ~Copyable {
     let size = armContiguous2MiBSize
     guard virtual >= 1 << 32, virtual < 1 << 47,
       virtual & (size - 1) == 0, physical != 0,
-      physical & (size - 1) == 0, physical < UInt64(1) << 48
+      physical & (size - 1) == 0, physical < root.format.physicalLimit
     else { return false }
     let tables = root.tableReservation
     guard physical + size <= tables.lowerBound || physical >= tables.upperBound

@@ -10,6 +10,9 @@ import TarwinIPCObservers
 import TarwinKernelCalls
 import TarwinObject
 import TarwinObjectCalls
+import TarwinKernelRandom
+import TarwinRandomCalls
+import TarwinRandomCore
 import TarwinSync
 import TarwinSyncCalls
 import TarwinSyscall
@@ -95,6 +98,13 @@ private final class CallWorld {
   var clockSpace: KernelClockSpace?
   var clocks: KernelClockSpace { clockSpace! }
   var clockChanges: [UInt64?] = []
+  /// The kernel's random generator (§10.4, §31) in pinned storage, and the
+  /// machine generation it validates against. The image is a non-restorable
+  /// debug harness: the seed material is fixed diagnostic bytes, never a
+  /// launch input or hardware entropy, the same arrangement the execution
+  /// probe uses (decision EX-192).
+  var random: UnsafeMutablePointer<KernelRandom>?
+  let randomEpoch = RandomEpoch.virtualMachine(low: 1, high: 2)
   /// The registered `Clock`, `Power` and `Launch` resources (§9.4). The
   /// boot path hands a handle to the one service each belongs to.
   var clockResource: UnsafePointer<ObjectHeader>?
@@ -385,6 +395,21 @@ private final class CallWorld {
         powerResource: resourceHeaders[1].koid)
     else { return nil }
     clockSpace = started
+    // The kernel's random generator, seeded as a kernel seeds it at boot:
+    // 64 bytes of boot seed and 32 of hardware entropy. Here both are fixed
+    // diagnostic material — the image never restores and its fills are for
+    // the wire contract, not for keys.
+    var seedMaterial = InlineArray<96, UInt8>(repeating: 0x5a)
+    let generator = withUnsafeMutableBytes(of: &seedMaterial) { input in
+      KernelRandom(
+        policy: .debugQEMU, bootSeed: .init(rebasing: UnsafeRawBufferPointer(input)[..<64]),
+        hardware: .init(rebasing: UnsafeRawBufferPointer(input)[64...]), source: .emulatedTPM,
+        generation: randomEpoch)
+    }
+    guard let generator else { return nil }
+    let randomSlots = slab(KernelRandom.self, 1)
+    randomSlots.initializeElement(at: 0, to: consume generator)
+    random = randomSlots.baseAddress
     // What a kernel publishes once at boot: the image's own machine and the
     // limits this composition was given.
     let infoPage = UnsafeMutableRawBufferPointer.allocate(
@@ -865,6 +890,20 @@ extension CallGuestMachine: CrashReporterMachine {
   }
 }
 
+/// The random generator's side of the machine (§10.4): the image has one
+/// processor and its calls never sleep inside the generator, so the RNG
+/// lock the contract speaks of is the machine's ordinary serialization.
+extension CallGuestMachine: KernelRandomCallContext {
+  func freshSeed(into output: UnsafeMutableRawBufferPointer) -> RandomEpoch? {
+    guard let random = world.random else { return nil }
+    let epoch = world.randomEpoch
+    return random.pointee.fill(output, generation: epoch) ? epoch : nil
+  }
+  func copyOut(to address: UInt64, from bytes: UnsafeRawBufferPointer) -> Bool {
+    copy.storeUserBytes(bytes, to: address)
+  }
+}
+
 extension CallGuestMachine: DebugBreakMachine {
   /// The calling thread's user state as it entered the kernel: the pinned
   /// words of the world stand in for the register snapshot and the frame
@@ -1127,10 +1166,11 @@ private typealias SystemProviders = Pair<
   Pair<CrashReporterCalls<TaskContext>, DebugCalls<TaskContext>>
 >
 
-/// `Log.write` and the six trace calls, over the kernel's diagnostics space.
+/// `Log.write` and the six trace calls, over the kernel's diagnostics space,
+/// and `Random.fill` over the kernel's generator.
 private typealias DiagnosticsProviders = Pair<
   LogCalls<KernelDiagnosticsContext<CallGuestMachine>>,
-  TraceCalls<KernelDiagnosticsContext<CallGuestMachine>>
+  Pair<TraceCalls<KernelDiagnosticsContext<CallGuestMachine>>, RandomCalls<CallGuestMachine>>
 >
 
 private typealias Composition = UserCopyProvider<
@@ -1269,7 +1309,8 @@ private struct Calls {
       thread: running(slot), machine: machine)
     let diagnostics: DiagnosticsProviders = Pair(
       first: LogCalls(context: diagnosticsContext),
-      second: TraceCalls(context: diagnosticsContext))
+      second: Pair(
+        first: TraceCalls(context: diagnosticsContext), second: RandomCalls(context: machine)))
     return UserCopyProvider(
       domain: Pair(
         first: Pair(first: system, second: objects),
@@ -1605,6 +1646,25 @@ private func validExecuted(_ k: Calls, _ number: UInt64) -> Bool? {
       return k.ok(moved) && moved.first == 0 && k.ok(first) && first.first == 0 && k.ok(second)
         && second.first == 1
     }
+  case TarwinCall.randomFill:
+    // A 32-byte seed lands in the caller's buffer and the machine's
+    // generation comes back in the value registers; the next fill is a
+    // different seed (LibTessera §7.5, decision LT-005).
+    let at: UInt64 = 768
+    for offset in stride(from: at, to: at + 32, by: 8) { k.setWord(offset, 0xa7a7_a7a7_a7a7_a7a7) }
+    let generation = k.world.randomEpoch.wireWords
+    let first = k.call(TarwinCall.randomFill, k.user + at)
+    guard k.ok(first), first.first == generation.low, first.second == generation.high else {
+      return false
+    }
+    var seed: [UInt64] = []
+    for offset in stride(from: at, to: at + 32, by: 8) { seed.append(k.word(offset)) }
+    guard seed.contains(where: { $0 != 0xa7a7_a7a7_a7a7_a7a7 }) else { return false }
+    let second = k.call(TarwinCall.randomFill, k.user + at)
+    guard k.ok(second) else { return false }
+    var again: [UInt64] = []
+    for offset in stride(from: at, to: at + 32, by: 8) { again.append(k.word(offset)) }
+    return again != seed
   case TarwinCall.processCurrent:
     let before = k.handles
     let made = k.call(TarwinCall.processCurrent)
@@ -1768,6 +1828,12 @@ private func invalidRejected(_ k: Calls, _ number: UInt64) -> Bool? {
     return k.refused(unknown, 2) && escalated.status != 0 && escalated.status != .max
       && k.handles == before && k.info(narrow.first)?.rights == TarwinRights.wait | TarwinRights.inspect
       && k.close([name, narrow.first])
+  case TarwinCall.randomFill:
+    // A buffer outside the user range, one that begins inside and runs off
+    // its end, and the null address are refused before the generator runs.
+    return k.refused(k.call(TarwinCall.randomFill, outside), 1)
+      && k.refused(k.call(TarwinCall.randomFill, outside - 16), 1)
+      && k.refused(k.call(TarwinCall.randomFill, 0), 1)
   case TarwinCall.handleInfo:
     guard let name = k.event() else { return false }
     k.setWord(4096, 0x5a5a)

@@ -31,6 +31,7 @@ syscall.valid-index	89	processExit
 syscall.valid-index	90	processKill
 syscall.valid-index	92	processResume
 syscall.valid-index	93	processSuspend
+syscall.valid-index	94	randomFill
 syscall.valid-index	105	syncRequeue
 syscall.valid-index	106	syncWait32
 syscall.valid-index	107	syncWait64
@@ -65,8 +66,6 @@ syscall.valid-index	65537	jobThaw
 syscall.valid-index	65538	objectWait
 syscall.valid-index	65547	threadCreate
 syscall.valid-index	65548	threadStart
-syscall.valid-index	66048	processCreate
-syscall.valid-index	66049	processStart
 syscall.valid-index	66560	clockLeap
 syscall.valid-index	66561	clockSlew
 syscall.valid-index	66562	clockStep
@@ -101,6 +100,7 @@ syscall.invalid-index	89	processExit
 syscall.invalid-index	90	processKill
 syscall.invalid-index	92	processResume
 syscall.invalid-index	93	processSuspend
+syscall.invalid-index	94	randomFill
 syscall.invalid-index	105	syncRequeue
 syscall.invalid-index	106	syncWait32
 syscall.invalid-index	107	syncWait64
@@ -135,8 +135,6 @@ syscall.invalid-index	65537	jobThaw
 syscall.invalid-index	65538	objectWait
 syscall.invalid-index	65547	threadCreate
 syscall.invalid-index	65548	threadStart
-syscall.invalid-index	66048	processCreate
-syscall.invalid-index	66049	processStart
 syscall.invalid-index	66560	clockLeap
 syscall.invalid-index	66561	clockSlew
 syscall.invalid-index	66562	clockStep
