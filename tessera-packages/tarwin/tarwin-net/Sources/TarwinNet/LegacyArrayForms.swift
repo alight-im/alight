@@ -3663,16 +3663,12 @@ struct TcpOutputQueue {
 
   /// Replace every queued range of `source` with owned copies of its bytes.
   /// False when a range could not be read; the queue is then unchanged.
-  mutating func adopt(_ source: UInt64, read: (Int, Int) -> [UInt8]?) -> Bool {
+  mutating func adopt(
+    _ source: UInt64, read: (Int, UnsafeMutableRawBufferPointer) -> Bool
+  ) -> Bool {
     // Room for every queued byte, whoever holds it now.
     reserve(count - ownedBytes)
-    return withRing { ring in
-      ring.adopt(source) { offset, room in
-        guard let copy = read(offset, room.count), copy.count == room.count else { return false }
-        room.copyBytes(from: copy)
-        return true
-      }
-    }
+    return withRing { $0.adopt(source, read: read) }
   }
 
   mutating func removeAll() {
@@ -3860,16 +3856,12 @@ struct TcpFlightQueue {
   /// Replace the range of every flight naming `source` with owned copies
   /// of its bytes. False when a range could not be read; the flights are
   /// then unchanged.
-  mutating func adopt(_ source: UInt64, read: (Int, Int) -> [UInt8]?) -> Bool {
+  mutating func adopt(
+    _ source: UInt64, read: (Int, UnsafeMutableRawBufferPointer) -> Bool
+  ) -> Bool {
     // Room for every payload byte, whoever holds it now.
     reserve(payloadBytes - ownedBytes)
-    return withRing { ring in
-      ring.adopt(source) { offset, room in
-        guard let copy = read(offset, room.count), copy.count == room.count else { return false }
-        room.copyBytes(from: copy)
-        return true
-      }
-    }
+    return withRing { $0.adopt(source, read: read) }
   }
 }
 
@@ -4084,10 +4076,10 @@ extension TcpConnection {
   }
   @discardableResult
   public mutating func reset(at now: UInt64, emit: ([UInt8]) -> Bool) -> Bool {
-    reset(at: now, emit: { (wire: PacketBytes) in emit(packetCopy(wire)) })
+    reset(at: now, emit: { (segment: TcpEmission) in emit(packetCopy(segment.wire)) })
   }
   public mutating func connect(at now: UInt64, emit: ([UInt8]) -> Bool) -> Bool {
-    connect(at: now, emit: { (wire: PacketBytes) in emit(packetCopy(wire)) })
+    connect(at: now, emit: { (segment: TcpEmission) in emit(packetCopy(segment.wire)) })
   }
   public mutating func connect(
     at now: UInt64, fastOpen startKind: TcpFastOpenStart, data: ArraySlice<UInt8>,
@@ -4096,14 +4088,14 @@ extension TcpConnection {
     data.withPacketBytes {
       connect(
         at: now, fastOpen: startKind, data: $0,
-        emit: { (wire: PacketBytes) in emit(packetCopy(wire)) })
+        emit: { (segment: TcpEmission) in emit(packetCopy(segment.wire)) })
     }
   }
   public mutating func write(_ bytes: ArraySlice<UInt8>, at now: UInt64, emit: ([UInt8]) -> Bool)
     -> Int
   {
     bytes.withPacketBytes {
-      write($0, at: now, emit: { (wire: PacketBytes) in emit(packetCopy(wire)) })
+      write($0, at: now, emit: { (segment: TcpEmission) in emit(packetCopy(segment.wire)) })
     }
   }
   public mutating func writeBuffered(
@@ -4111,14 +4103,14 @@ extension TcpConnection {
   ) -> Int {
     bytes.withPacketBytes {
       writeBuffered(
-        $0, at: now, drain: drain, emit: { (wire: PacketBytes) in emit(packetCopy(wire)) })
+        $0, at: now, drain: drain, emit: { (segment: TcpEmission) in emit(packetCopy(segment.wire)) })
     }
   }
   public mutating func finish(at now: UInt64, emit: ([UInt8]) -> Bool) -> Bool {
-    finish(at: now, emit: { (wire: PacketBytes) in emit(packetCopy(wire)) })
+    finish(at: now, emit: { (segment: TcpEmission) in emit(packetCopy(segment.wire)) })
   }
   @discardableResult public mutating func pump(at now: UInt64, emit: ([UInt8]) -> Bool) -> Bool {
-    pump(at: now, emit: { (wire: PacketBytes) in emit(packetCopy(wire)) })
+    pump(at: now, emit: { (segment: TcpEmission) in emit(packetCopy(segment.wire)) })
   }
   mutating func enqueueOutput<C: Collection>(_ bytes: C, flags: UInt32, at now: UInt64)
   where C.Element == UInt8 {
@@ -4133,21 +4125,21 @@ extension TcpConnection {
     _ range: TcpReference, sink: TcpReferenceSink, at now: UInt64, emit: ([UInt8]) -> Bool
   ) -> Bool {
     writeReferenced(
-      range, sink: sink, at: now, emit: { (wire: PacketBytes) in emit(packetCopy(wire)) })
+      range, sink: sink, at: now, emit: { (segment: TcpEmission) in emit(packetCopy(segment.wire)) })
   }
   mutating func sendTcpRst(
     transient: Bool, reason: UInt8, at now: UInt64, emit: ([UInt8]) -> Bool
   ) -> Bool {
     sendTcpRst(
       transient: transient, reason: reason, at: now,
-      emit: { (wire: PacketBytes) in emit(packetCopy(wire)) })
+      emit: { (segment: TcpEmission) in emit(packetCopy(segment.wire)) })
   }
   mutating func sendMultipathControl(
     body: [UInt8], at now: UInt64, emit: ([UInt8]) -> Bool
   ) -> Bool {
     body.withPacketBytes {
       sendMultipathControl(
-        body: $0, at: now, emit: { (wire: PacketBytes) in emit(packetCopy(wire)) })
+        body: $0, at: now, emit: { (segment: TcpEmission) in emit(packetCopy(segment.wire)) })
     }
   }
   mutating func sendMultipathFail(
@@ -4155,10 +4147,10 @@ extension TcpConnection {
   ) -> Bool {
     sendMultipathFail(
       dataSequence: dataSequence, at: now,
-      emit: { (wire: PacketBytes) in emit(packetCopy(wire)) })
+      emit: { (segment: TcpEmission) in emit(packetCopy(segment.wire)) })
   }
   mutating func sendRemovalProbe(at now: UInt64, emit: ([UInt8]) -> Bool) -> Bool {
-    sendRemovalProbe(at: now, emit: { (wire: PacketBytes) in emit(packetCopy(wire)) })
+    sendRemovalProbe(at: now, emit: { (segment: TcpEmission) in emit(packetCopy(segment.wire)) })
   }
   @discardableResult
   mutating func resetWithMultipathFail(
@@ -4166,22 +4158,65 @@ extension TcpConnection {
   ) -> Bool {
     resetWithMultipathFail(
       dataSequence: dataSequence, at: now,
-      emit: { (wire: PacketBytes) in emit(packetCopy(wire)) })
+      emit: { (segment: TcpEmission) in emit(packetCopy(segment.wire)) })
   }
   mutating func resetForMultipathError(
     reason: UInt8, at now: UInt64, emit: ([UInt8]) -> Bool
   ) -> Bool {
     resetForMultipathError(
-      reason: reason, at: now, emit: { (wire: PacketBytes) in emit(packetCopy(wire)) })
+      reason: reason, at: now, emit: { (segment: TcpEmission) in emit(packetCopy(segment.wire)) })
   }
   mutating func resetForSubflow(at now: UInt64, emit: ([UInt8]) -> Bool) -> Bool {
-    resetForSubflow(at: now, emit: { (wire: PacketBytes) in emit(packetCopy(wire)) })
+    resetForSubflow(at: now, emit: { (segment: TcpEmission) in emit(packetCopy(segment.wire)) })
   }
   mutating func resetWithMultipathFastClose(
     receiverKey: UInt64, emit: ([UInt8]) -> Bool
   ) -> Bool {
     resetWithMultipathFastClose(
-      receiverKey: receiverKey, emit: { (wire: PacketBytes) in emit(packetCopy(wire)) })
+      receiverKey: receiverKey, emit: { (segment: TcpEmission) in emit(packetCopy(segment.wire)) })
+  }
+  /// `adoptReferences` with a reader that returns each range as an array.
+  mutating func adoptReferences(_ source: UInt64, read: (Int, Int) -> [UInt8]?) -> Bool {
+    adoptReferences(source) { (offset: Int, room: UnsafeMutableRawBufferPointer) in
+      guard let copy = read(offset, room.count), copy.count == room.count else { return false }
+      room.copyBytes(from: copy)
+      return true
+    }
+  }
+  /// The unacknowledged data of a Fast Open SYN, copied.
+  var fastOpenMappingPayload: [UInt8]? {
+    withFastOpenMappingPayload { payload in
+      packetArray(room: payload.count) { $0.append(payload.first) && $0.append(payload.second) }
+        ?? []
+    }
+  }
+  /// The data the SYN was accepted with, copied and taken from the stream.
+  mutating func takeFastOpenPrefix() -> [UInt8] {
+    var prefix: [UInt8] = []
+    takeFastOpenPrefix { prefix.append(contentsOf: packetCopy($0)) }
+    return prefix
+  }
+}
+
+extension MpPipe {
+  /// `fastclose` with the reset copied to an array.
+  @discardableResult
+  public mutating func fastclose(
+    subflow id: UInt64, connection: inout TcpConnection, emit: ([UInt8]) -> Bool
+  ) -> Bool {
+    fastclose(
+      subflow: id, connection: &connection,
+      emit: { (segment: TcpEmission) in emit(packetCopy(segment.wire)) })
+  }
+  /// `service` with each segment copied to an array.
+  @discardableResult
+  public mutating func service(
+    subflow id: UInt64, connection: inout TcpConnection, at now: UInt64,
+    limit: Int, emit: ([UInt8]) -> Bool
+  ) -> Int {
+    service(
+      subflow: id, connection: &connection, at: now, limit: limit,
+      emit: { (segment: TcpEmission) in emit(packetCopy(segment.wire)) })
   }
 }
 

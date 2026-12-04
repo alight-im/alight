@@ -63,6 +63,11 @@ public enum TrainDownloadRefusal: Equatable, Sendable {
   /// image that runs now was activated from it without a reboot (§29.2).
   /// The slot is free again once the system has booted from it.
   case systemImageInUse
+  /// A built-in device's driver uses a Driver API version the train's
+  /// window excludes (§33.3, DeviceKit §19.2); this is the driver. Refused
+  /// on the signed manifest, before the boot set or the system image is
+  /// fetched.
+  case driverBlocks(RequiredDriver)
   /// The train's boot set and delta do not fit the staging memory.
   case stagingTooSmall
   /// The source ended before the size the manifest signs.
@@ -115,6 +120,9 @@ public struct TrainDownload {
   var unconfirmed = false
   /// The root the slot held when this download chose its edition.
   var held = Digest256.zero
+  /// The staging memory written since `stagedBytesStored()`.
+  var unstoredFrom = Int.max
+  var unstoredTo = 0
   /// The edition being downloaded; nil until a step chooses it.
   public private(set) var edition: TrainEdition? = nil
   /// The authenticated manifest, once the signature has been checked.
@@ -147,6 +155,24 @@ public struct TrainDownload {
 
   /// Whether every artifact is staged and verified.
   public var isComplete: Bool { done }
+
+  /// The range of the staging memory that steps wrote and the service has
+  /// not stored yet: what it stores before it stores a checkpoint, so that
+  /// a record never speaks of bytes that are not there. Empty when there is
+  /// nothing to store.
+  public var unstored: Range<Int> {
+    unstoredFrom < unstoredTo ? unstoredFrom..<unstoredTo : 0..<0
+  }
+
+  /// The service stored `unstored`.
+  public mutating func stagedBytesStored() {
+    unstoredFrom = Int.max
+    unstoredTo = 0
+  }
+
+  /// Whether the last step ended because it had taken the bytes it was
+  /// allowed, and not because the transfer stopped.
+  public var budgetSpent: Bool { allowance == 0 }
 
   /// The staged bytes of `artifact`; empty until the download is complete.
   public func staged(_ artifact: TrainArtifact) -> UnsafeRawBufferPointer {
@@ -320,6 +346,8 @@ public struct TrainDownload {
         return exact ? .refused(.truncated(artifact)) : nil
       }
       hash.update(UnsafeRawBufferPointer(rebasing: room[0..<count]))
+      if start < unstoredFrom { unstoredFrom = start }
+      if start + count > unstoredTo { unstoredTo = start + count }
       received += UInt64(count)
       allowance -= UInt64(count)
     }
@@ -335,7 +363,8 @@ public struct TrainDownload {
   /// when one is published, the whole system image otherwise. A manifest
   /// whose delta extends any other snapshot is refused before the boot set
   /// or the delta is fetched. A step with another root than the download
-  /// began with starts the download again.
+  /// began with starts the download again, unless the root is the one the
+  /// train being downloaded builds.
   ///
   /// `budget` is the most bytes the step takes from the transport before it
   /// returns `.interrupted` with the transfer still sound, so that the
@@ -345,11 +374,27 @@ public struct TrainDownload {
     transport: inout T, authority: borrowing A, running: RunningSystem, holding: Digest256?,
     chunk: Int, budget: UInt64 = .max
   ) -> TrainDownloadStep {
+    advance(
+      transport: &transport, authority: authority, drivers: NoRequiredDrivers(),
+      running: running, holding: holding, chunk: chunk, budget: budget)
+  }
+
+  /// The same step for a system with built-in devices: `drivers` is the
+  /// DeviceKit manager's report of the drivers they require. A train whose
+  /// Driver API window excludes one of them (§33.3) is refused as
+  /// `.driverBlocks` when its manifest has been authenticated, so a train
+  /// the installation would refuse for a driver is not downloaded. A
+  /// download continued from a checkpoint is held to the drivers as they
+  /// are now.
+  public mutating func advance<T: TrainTransport, A: TrainAuthority, D: RequiredDriverInventory>(
+    transport: inout T, authority: borrowing A, drivers: borrowing D, running: RunningSystem,
+    holding: Digest256?, chunk: Int, budget: UInt64 = .max
+  ) -> TrainDownloadStep {
     let slot = otherSlot(running.slot)
     return advance(
-      transport: &transport, authority: authority, slot: slot, after: running.train,
-      holding: holding ?? .zero, replaceable: running.imageSlot != slot, chunk: chunk,
-      budget: budget)
+      transport: &transport, authority: authority, drivers: drivers, slot: slot,
+      after: running.train, holding: holding ?? .zero, replaceable: running.imageSlot != slot,
+      chunk: chunk, budget: budget)
   }
 
   /// Continue the download of the train recovery reinstalls or repairs
@@ -362,17 +407,22 @@ public struct TrainDownload {
     budget: UInt64 = .max
   ) -> TrainDownloadStep {
     advance(
-      transport: &transport, authority: authority, slot: slot, after: nil, holding: .zero,
-      replaceable: true, chunk: chunk, budget: budget)
+      transport: &transport, authority: authority, drivers: NoRequiredDrivers(), slot: slot,
+      after: nil, holding: .zero, replaceable: true, chunk: chunk, budget: budget)
   }
 
-  private mutating func advance<T: TrainTransport, A: TrainAuthority>(
-    transport: inout T, authority: borrowing A, slot: BootSlot, after: TarwinTrainVersion?,
-    holding: Digest256, replaceable: Bool, chunk: Int, budget: UInt64
+  private mutating func advance<T: TrainTransport, A: TrainAuthority, D: RequiredDriverInventory>(
+    transport: inout T, authority: borrowing A, drivers: borrowing D, slot: BootSlot,
+    after: TarwinTrainVersion?, holding: Digest256, replaceable: Bool, chunk: Int,
+    budget: UInt64
   ) -> TrainDownloadStep {
     guard chunk > 0, budget > 0 else { return .refused(.transportFault(artifact)) }
     allowance = budget
-    if edition != nil, holding != held { restart() }
+    // The slot holds another snapshot than the download began with. When it
+    // is the one this train builds, an installation of the train published
+    // it and then failed or was cut; the installation takes it up from
+    // there (`SystemSnapshotStart.present`), with the bytes staged here.
+    if edition != nil, holding != held, manifest?.targetRoot != holding { restart() }
     if unconfirmed {
       // What a checkpoint continued was accepted for the system as it was
       // then. When it would not be accepted now, the download starts again
@@ -380,7 +430,9 @@ public struct TrainDownload {
       unconfirmed = false
       if let manifest {
         let stale = after.map { !$0.precedes(manifest.train) } ?? false
-        if stale || manifest.slot != slot || (edition == .wholeImage && !replaceable) {
+        let blocked = driverBlocking(train: manifest.train, inventory: drivers) != nil
+        if stale || blocked || manifest.slot != slot || (edition == .wholeImage && !replaceable)
+        {
           restart()
         }
       }
@@ -445,6 +497,10 @@ public struct TrainDownload {
       guard decoded.slot == slot else {
         restart()
         return .refused(.wrongSlot)
+      }
+      if let driver = driverBlocking(train: decoded.train, inventory: drivers) {
+        restart()
+        return .refused(.driverBlocks(driver))
       }
       // The delta's base is checked here, on the signed manifest, so that a
       // delta the slot cannot take is never fetched.
@@ -513,6 +569,15 @@ public struct TrainDownload {
     }
     done = true
     return .complete
+  }
+}
+
+/// The inventory of a step that is given none: recovery, which restores a
+/// slot whatever its drivers, and a system without built-in devices.
+struct NoRequiredDrivers: RequiredDriverInventory {
+  var requiredDriverCount: Int { 0 }
+  func requiredDriver(at index: Int) -> RequiredDriver {
+    RequiredDriver(identifier: 0, api: .first)
   }
 }
 

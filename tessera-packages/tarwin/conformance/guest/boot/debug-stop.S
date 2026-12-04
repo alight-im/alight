@@ -16,6 +16,19 @@
 // the whole loop, so a debugger that writes that register changes how the
 // processor counts once it resumes. `guest_debug_capture(frame)` stores the
 // caller's own registers in the same layout.
+//
+// The same processors take the debugger's traps there: a break instruction
+// the stub wrote (aarch64 `brk`, rv64 `ebreak`, x64 `int3`) and the trap
+// after one stepped instruction (the aarch64 software step exception, the
+// x64 debug exception; an rv64 step ends at a break instruction). Those
+// entries build the same frame and hand it to `guest_debug_break_trap` with
+// what the architecture reported; a trap that function does not take is
+// reported as every other trap of the image is. The loop's store is
+// `guest_debug_spin_site` and the instruction after it
+// `guest_debug_spin_next`: a breakpoint at the first stops a processor
+// before its count changes, and one step from there changes it by `step`.
+// `guest_debug_code_changed(address)` makes the calling processor execute
+// what memory holds at `address` now.
 #if defined(__aarch64__)
     .section .text.debugstop, "ax"
     .macro  guest_debug_vector index
@@ -33,7 +46,8 @@ guest_debug_vectors:
     guest_debug_vector 1
     guest_debug_vector 2
     guest_debug_vector 3
-    guest_debug_vector 4
+    .balign 0x80
+    b       guest_debug_synchronous // a trap from EL2 on its own stack
     .balign 0x80
     b       guest_debug_interrupt   // IRQ from EL2 on its own stack
     guest_debug_vector 6
@@ -47,8 +61,7 @@ guest_debug_vectors:
     guest_debug_vector 14
     guest_debug_vector 15
 
-    .balign 4
-guest_debug_interrupt:
+    .macro  guest_debug_save
     sub     sp, sp, #288
     stp     x0, x1, [sp, #0]
     stp     x2, x3, [sp, #16]
@@ -72,13 +85,42 @@ guest_debug_interrupt:
     str     x9, [sp, #256]
     mrs     x9, spsr_el2
     str     x9, [sp, #264]
+    .endm
+
+    .balign 4
+guest_debug_synchronous:
+    guest_debug_save
+    mov     x0, sp
+    mrs     x1, tpidr_el2
+    mrs     x2, esr_el2
+    bl      guest_debug_break_trap
+    cbnz    x0, guest_debug_return
+    // Not the debugger's: a fault of the case, reported like the boot vector's.
+    mov     x0, #4
+    mrs     x1, esr_el2
+    ldr     x2, [sp, #256]
+    mrs     x3, far_el2
+    b       guest_trap
+
+    .balign 4
+guest_debug_interrupt:
+    guest_debug_save
     mov     x0, sp
     mrs     x1, tpidr_el2
     bl      guest_debug_stop_interrupt
+guest_debug_return:
     ldr     x9, [sp, #256]
     msr     elr_el2, x9
     ldr     x9, [sp, #264]
     msr     spsr_el2, x9
+    // A frame that returns with the step state bit runs one instruction:
+    // the step is on for this processor exactly then.
+    mrs     x10, mdscr_el1
+    bic     x10, x10, #1            // SS
+    tbz     x9, #21, 1f
+    orr     x10, x10, #1
+    orr     x10, x10, #(1 << 13)    // KDE: debug exceptions from this level
+1:  msr     mdscr_el1, x10
     ldr     x30, [sp, #240]
     ldp     x0, x1, [sp, #0]
     ldp     x2, x3, [sp, #16]
@@ -110,14 +152,25 @@ guest_debug_spin:
     mrs     x11, hcr_el2
     orr     x10, x11, #(1 << 4)     // IMO
     msr     hcr_el2, x10
+    // A step exception from EL2 is taken at EL2 only when debug exceptions
+    // are routed there, and at all only with the OS lock open.
+    mrs     x12, mdcr_el2
+    orr     x10, x12, #(1 << 8)     // TDE
+    msr     mdcr_el2, x10
+    msr     oslar_el1, xzr
     isb
     msr     daifclr, #2
 1:  ldr     x4, [x0]
     add     x4, x4, x2
+    .global guest_debug_spin_site
+guest_debug_spin_site:
     str     x4, [x0]
+    .global guest_debug_spin_next
+guest_debug_spin_next:
     ldr     w5, [x1]
     cbz     w5, 1b
     msr     daifset, #2
+    msr     mdcr_el2, x12
     msr     hcr_el2, x11
     msr     vbar_el2, x9
     isb
@@ -155,6 +208,17 @@ guest_debug_capture:
     str     x9, [x0, #264]
     ret
     .size   guest_debug_capture, . - guest_debug_capture
+
+    .global guest_debug_code_changed
+    .type   guest_debug_code_changed, %function
+guest_debug_code_changed:
+    dc      cvau, x0
+    dsb     ish
+    ic      ivau, x0
+    dsb     ish
+    isb
+    ret
+    .size   guest_debug_code_changed, . - guest_debug_code_changed
 #elif defined(__riscv)
     .section .text.debugstop, "ax"
     .balign 4
@@ -199,11 +263,11 @@ guest_debug_trap:
     li      t1, 1
     slli    t1, t1, 63
     addi    t1, t1, 1               // the supervisor software interrupt
-    bne     t0, t1, 9f
+    bne     t0, t1, 7f
     mv      a0, sp
     csrr    a1, sscratch
     call    guest_debug_stop_interrupt
-    ld      t0, 256(sp)
+6:  ld      t0, 256(sp)
     csrw    sepc, t0
     ld      x3, 24(sp)
     ld      x4, 32(sp)
@@ -237,6 +301,14 @@ guest_debug_trap:
     ld      x1, 8(sp)
     addi    sp, sp, 272
     sret
+    // A break instruction may be the debugger's.
+7:  li      t1, 3
+    bne     t0, t1, 9f
+    mv      a0, sp
+    csrr    a1, sscratch
+    li      a2, 3
+    call    guest_debug_break_trap
+    bnez    a0, 6b
     // Anything else is a fault of the case: report it like the boot vector.
 9:  li      a0, 0
     csrr    a1, scause
@@ -261,7 +333,11 @@ guest_debug_spin:
     csrs    sstatus, t0
 1:  ld      t1, 0(a0)
     add     t1, t1, a2
+    .global guest_debug_spin_site
+guest_debug_spin_site:
     sd      t1, 0(a0)
+    .global guest_debug_spin_next
+guest_debug_spin_next:
     lw      t2, 0(a1)
     beqz    t2, 1b
     li      t0, 2
@@ -310,14 +386,22 @@ guest_debug_capture:
     sd      ra, 256(a0)
     ret
     .size   guest_debug_capture, . - guest_debug_capture
+
+    .balign 4
+    .global guest_debug_code_changed
+    .type   guest_debug_code_changed, %function
+guest_debug_code_changed:
+    fence.i
+    ret
+    .size   guest_debug_code_changed, . - guest_debug_code_changed
 #elif defined(__x86_64__)
     .section .text.debugstop, "ax"
     .code64
     // The processor pushed SS, RSP, RFLAGS, CS and RIP on a stack it aligned
-    // first; 184 more bytes hold the frame and keep the call aligned.
-    .balign 16
-    .global guest_debug_nmi
-guest_debug_nmi:
+    // first; 184 more bytes hold the frame and keep the call aligned. The
+    // non-maskable interrupt also arrives while a processor runs compiled
+    // code in its trap entry, so the vector state is kept around the call.
+    .macro  guest_debug_enter function, cause
     subq    $184, %rsp
     movq    %rax, 0(%rsp)
     movq    %rbx, 8(%rsp)
@@ -355,8 +439,16 @@ guest_debug_nmi:
     movl    %eax, 160(%rsp)
     movq    %rsp, %rdi
     xorl    %esi, %esi
+    movl    $\cause, %edx
+    subq    $512, %rsp
+    fxsave64 (%rsp)
     cld
-    call    guest_debug_stop_interrupt
+    call    \function
+    fxrstor64 (%rsp)
+    addq    $512, %rsp
+    .endm
+
+    .macro  guest_debug_leave
     movq    128(%rsp), %rax
     movq    %rax, 184(%rsp)
     movl    136(%rsp), %eax
@@ -380,6 +472,36 @@ guest_debug_nmi:
     movq    120(%rsp), %r15
     addq    $184, %rsp
     iretq
+    .endm
+
+    .balign 16
+    .global guest_debug_nmi
+guest_debug_nmi:
+    guest_debug_enter guest_debug_stop_interrupt, 2
+    guest_debug_leave
+
+    // Vector 1, after a stepped instruction, and vector 3, a break
+    // instruction: neither pushes an error code.
+    .macro  guest_debug_trap_entry name, vector
+    .balign 16
+    .global \name
+\name:
+    guest_debug_enter guest_debug_break_trap, \vector
+    testq   %rax, %rax
+    jz      9f
+    guest_debug_leave
+9:  movl    $\vector, %edi
+    xorl    %esi, %esi
+    movq    128(%rsp), %rdx
+    movq    %rdx, %rcx
+    movq    %cr2, %r8
+    call    guest_trap_x64
+8:  hlt
+    jmp     8b
+    .endm
+
+    guest_debug_trap_entry guest_debug_step_trap, 1
+    guest_debug_trap_entry guest_debug_break_instruction, 3
 
     .balign 16
     .global guest_debug_spin
@@ -387,7 +509,11 @@ guest_debug_nmi:
 guest_debug_spin:
 1:  movq    (%rdi), %rax
     addq    %rdx, %rax
+    .global guest_debug_spin_site
+guest_debug_spin_site:
     movq    %rax, (%rdi)
+    .global guest_debug_spin_next
+guest_debug_spin_next:
     movl    (%rsi), %ecx
     testl   %ecx, %ecx
     jz      1b
@@ -436,6 +562,14 @@ guest_debug_capture:
     movq    0(%rdi), %rax
     ret
     .size   guest_debug_capture, . - guest_debug_capture
+
+    // A processor that executes a store to code sees it at once.
+    .balign 16
+    .global guest_debug_code_changed
+    .type   guest_debug_code_changed, @function
+guest_debug_code_changed:
+    ret
+    .size   guest_debug_code_changed, . - guest_debug_code_changed
 #endif
 
     // Eight bytes a debugger reads and writes by name.

@@ -12,6 +12,9 @@ let package = Package(
   dependencies: [
     .package(path: "../kcore"), .package(path: "../tarwin-boot"),
     .package(path: "../tarwin-security"),
+    // Tests only: the kernel loader tarboot's image and certificate checks
+    // are held equal to (decision BO-085).
+    .package(path: "../tarwin-loader"),
   ],
   targets: [
     .target(name: "Tarboot", dependencies: [
@@ -28,6 +31,7 @@ let package = Package(
       dependencies: [
         "Tarboot", "TarbootSet", .product(name: "TarwinBoot", package: "tarwin-boot"),
         .product(name: "TarwinSecurity", package: "tarwin-security"),
+        .product(name: "TarwinLoader", package: "tarwin-loader"),
       ],
       path: "tests/TarbootTests",
       resources: [.copy("SignedBootSet")]),

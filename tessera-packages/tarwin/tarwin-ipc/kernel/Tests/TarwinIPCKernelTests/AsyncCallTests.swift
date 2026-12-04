@@ -20,11 +20,11 @@ final class CallHost {
 
   init(
     channels: Int, messages: Int = 4, ports: Int = 4, portCapacity: Int = 8, tables: Int = 4,
-    callsPerEnd: Int = 4, processes: Int = 8
+    callsPerEnd: Int = 4, processes: Int = 8, pollCPUs: Int = 0
   ) {
     host = Host(
       channels: channels, messages: messages, userWords: 1024, processes: processes,
-      ports: ports, portCapacity: portCapacity)
+      ports: ports, portCapacity: portCapacity, pollCPUs: pollCPUs)
     var kept: [UnsafeMutableRawPointer] = []
     func slab<T: ~Copyable>(_ type: T.Type, _ count: Int) -> UnsafeMutableBufferPointer<T> {
       let buffer = UnsafeMutableBufferPointer<T>.allocate(capacity: count)

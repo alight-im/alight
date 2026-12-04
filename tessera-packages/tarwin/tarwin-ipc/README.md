@@ -135,6 +135,57 @@ ports open, and fails when the second costs more.
 rings (submit, `Port.enter`, read the completion) and for creating and
 closing a ring-backed port.
 
+### A CPU dedicated to a service's rings
+
+Section 10.5 rule 2 lets a system service have a CPU that consumes its rings
+continuously, so the service never enters the kernel to submit.
+`KernelPollSpace` (`kernel/Sources/TarwinIPCKernel/KernelRingPolling.swift`)
+is the kernel's record of it: a `RingPollDirectory` in storage the
+composition pins at boot, behind one lock that is never held across a ring
+turn. A kernel that has one gives it to every `KernelPortContext`
+(`polling:`); `createRingPort` then enrolls each ring port under its owner,
+and the port space's settling withdraws a port when it shuts it.
+
+- `grant(process:cpu:policy:machine:)` asks the `Power` resource's policy
+  (`RingPollingPolicy`) and, when it allows, dedicates the CPU and keeps one
+  reference to the process object, so the handle table a turn locks cannot
+  be recycled under the CPU.
+- `revoke(process:machine:)` and `revoke(cpu:machine:)` take the grant back.
+  Rings in the polled state are handed back to notifications by the CPU's
+  next passes before the CPU is free; the reference goes when it is. A
+  kernel calls `revoke(process:)` from `CallMachine.terminated`.
+- `KernelRingPoller` is the dedicated CPU's loop body. `pass(budget:)` takes
+  up to `budget` turns, round robin over the service's rings, each under the
+  service's handle-table lock and then the port's, exactly as `Port.enter`
+  takes one for a thread of the service, then carries out the port closes
+  left pending. `.unassigned` sends the CPU back to the scheduler.
+
+- `KernelRingChannelPoller` is the loop body in a kernel whose rings carry
+  channel operations. Its turns park `Channel.write`, `Channel.read` and
+  joined `Channel.call` records as a `Port.enter` turn does, and after each
+  turn, with no lock held, it carries out what is parked on the port
+  (`KernelRingPortContext.drain`): the operations just consumed and the
+  replies of earlier calls. The composition supplies `RingPollChannels`,
+  which builds the service's ring port context on the polling thread: the
+  channel space, transfers and call routing its own threads have, and user
+  memory that reaches the service's address space from a thread that runs
+  in none.
+
+`KernelRingPoller`'s turns use `CorePortRingWork` over the machine's ring
+backend alone; it is for a kernel that composes `Port.enter` over
+`KernelPortContext`.
+
+```sh
+cd kernel
+nice -n 10 swift test -j 2 --filter 'TarwinIPCKernelTests\.KernelRingPolling'
+```
+
+`KernelRingPollingBenchmarkTests` measures one polled operation (submit, one
+pass, read the completion) and one grant and revoke with 16 and with 4,096
+other ring ports enrolled, and fails when the second costs more.
+`KernelRingChannelPollingBenchmarkTests` does the same for a polled channel
+message (a write and a read submitted, one pass).
+
 ## The kernel's signal observers
 
 `KernelObserverSpace` and `KernelObserverContext`, in the same package, own

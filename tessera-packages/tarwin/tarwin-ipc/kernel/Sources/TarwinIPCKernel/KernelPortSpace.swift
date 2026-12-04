@@ -598,7 +598,8 @@ public struct KernelPortSpace: ~Copyable, @unchecked Sendable {
   /// closed, as `Port.cancel` would report it, and `event` what the port
   /// reports while it is asked, both under the port's lock. None may
   /// reenter the port. `unpin` receives the ring pin of a destroyed port,
-  /// with no lock held.
+  /// with no lock held, and `shut` the koid of a ring-backed port whose
+  /// queue was just shut, with no lock held, before the pin is returned.
   // Invariant: A port taken from the work chain is in a slot that cannot be
   // recycled before this CPU leaves the read epoch entered around it: a slot
   // is retired only by the work of its destruction, and returns to the pool
@@ -612,7 +613,8 @@ public struct KernelPortSpace: ~Copyable, @unchecked Sendable {
     notify: (UnsafePointer<ObjectHeader>) -> Void,
     unpin: (_ ringPin: UInt64) -> Void,
     cancel: (_ port: UInt64, _ source: UInt64, PortOperation) -> Void = { _, _, _ in },
-    event: (UnsafePointer<ObjectHeader>, PortQueueEvent) -> Void = { _, _ in }
+    event: (UnsafePointer<ObjectHeader>, PortQueueEvent) -> Void = { _, _ in },
+    shut: (_ port: UInt64) -> Void = { _ in }
   ) -> Int {
     var done = 0
     while done < limit, pending.load(ordering: .acquiring) != 0 {
@@ -633,9 +635,11 @@ public struct KernelPortSpace: ~Copyable, @unchecked Sendable {
         let dead = bits & workDead != 0
         records[slot].lock.lock()
         if dead { records[slot].gone = true }
+        var shutRing: UInt64 = 0
         if !records[slot].closed {
           records[slot].closed = true
           let koid = records[slot].koid
+          if records[slot].ringPinned { shutRing = koid }
           var changed = false
           ports[slot].withQueue(
             notify: { event in
@@ -649,6 +653,7 @@ public struct KernelPortSpace: ~Copyable, @unchecked Sendable {
         let pin = records[slot].ringPin
         if pinned { records[slot].ringPinned = false }
         records[slot].lock.unlock()
+        if shutRing != 0 { shut(shutRing) }
         if pinned { unpin(pin) }
         guard dead else { return true }
         forgetOwners(slot)

@@ -117,7 +117,10 @@ func inspectLayout(
   var mappedEntry = !requiresEntry && entry == 0
   var nextFilePage: UInt64 = 0
   var noteBudget = size
-  var firstNoteOffset: UInt64? = nil
+  // Only the minimum note offset is needed at the end: every note must begin
+  // after the final rounded PT_LOAD file page, so the lowest one proves the
+  // whole set without building an input-sized array in the boot loader.
+  var firstNoteOffset: UInt64?
   var notes = ImageNotes()
   var order = LoadOrder(afterLastPage: 0, seen: false)
   let start = Int(header.programOffset)
@@ -144,11 +147,15 @@ func inspectLayout(
         mappedEntry = true
       }
     case 4:
-      guard offset & 3 == 0, imageContains(size, offset, length), length <= noteBudget,
+      // IMAGE-WIRE places Tessera notes in non-loaded file bytes. Their
+      // program header therefore carries no image virtual address; a nonzero
+      // one is not an alternate placement or execution permission.
+      guard r.u64(at + 16) == 0, offset & 3 == 0,
+        imageContains(size, offset, length), length <= noteBudget,
         r.readNotes(Int(offset)..<Int(offset + length), &notes)
       else { return nil }
-      if let first = firstNoteOffset {
-        firstNoteOffset = min(first, offset)
+      if let current = firstNoteOffset {
+        firstNoteOffset = min(current, offset)
       } else {
         firstNoteOffset = offset
       }
@@ -157,7 +164,7 @@ func inspectLayout(
     }
   }
   guard order.seen, mappedEntry, let buildIDRecord = notes.buildIDRecord,
-    firstNoteOffset == nil || firstNoteOffset! >= nextFilePage,
+    let firstNoteOffset, firstNoteOffset >= nextFilePage,
     UInt64(buildIDRecord.lowerBound) >= nextFilePage,
     notes.entitlements != nil, notes.train != nil, notes.target != nil, notes.profile != nil,
     finalized || notes.finalizer == nil, !finalized || notes.finalizer != nil

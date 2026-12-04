@@ -81,7 +81,7 @@ final class ChannelRingUser {
     var context = RingPorts(
       ports: Ports(
         calls: host.context(process, thread: thread, objectWait: true),
-        ports: UnsafePointer(host.ports)),
+        ports: UnsafePointer(host.ports), polling: host.polling.map { UnsafePointer($0) }),
       space: channels, memory: Memory(host: host), lifecycle: channels.retirement(),
       transfers: ChannelWriteNoPageTransfers())
     if let routing { context.join(routing) }

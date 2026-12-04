@@ -70,8 +70,8 @@ final class TcpSendViewTests: XCTestCase {
       sent.append(wire)
       return true
     }
-    func viewed(_ wire: PacketBytes) -> Bool {
-      sent.append(Self.copy(wire))
+    func viewed(_ segment: TcpEmission) -> Bool {
+      sent.append(Self.copy(segment.wire))
       return true
     }
     func ack(_ seq: UInt32, at now: UInt64) {
@@ -162,8 +162,8 @@ final class TcpSendViewTests: XCTestCase {
     var c = opened(window: 4000)
     var written: [UInt8] = []
     var last: TcpSegment?
-    func emit(_ wire: PacketBytes) -> Bool {
-      last = tcpSegment(Self.copy(wire))
+    func emit(_ segment: TcpEmission) -> Bool {
+      last = tcpSegment(Self.copy(segment.wire))
       return last != nil
     }
     var now: UInt64 = 2
@@ -194,16 +194,16 @@ final class TcpSendViewTests: XCTestCase {
     let bytes: [UInt8] = [9, 8, 7, 6]
     var offered: [[UInt8]] = []
     let taken = bytes.withPacketBytes {
-      c.write($0, at: 2) { (wire: PacketBytes) in
-        offered.append(Self.copy(wire))
+      c.write($0, at: 2) { (segment: TcpEmission) in
+        offered.append(Self.copy(segment.wire))
         return false
       }
     }
     XCTAssertEqual(taken, 0)
     XCTAssertEqual(c.unacknowledged, 0)
     let again = bytes.withPacketBytes {
-      c.write($0, at: 3) { (wire: PacketBytes) in
-        offered.append(Self.copy(wire))
+      c.write($0, at: 3) { (segment: TcpEmission) in
+        offered.append(Self.copy(segment.wire))
         return true
       }
     }
@@ -231,8 +231,8 @@ final class TcpSendViewTests: XCTestCase {
     let start = Self.nanoseconds()
     chunk.withPacketBytes { view in
       for _ in 0..<rounds {
-        let n = c.write(view, at: now) { (wire: PacketBytes) in
-          sentBytes += wire.count
+        let n = c.write(view, at: now) { (segment: TcpEmission) in
+          sentBytes += segment.wire.count
           return true
         }
         acknowledged &+= UInt32(n)

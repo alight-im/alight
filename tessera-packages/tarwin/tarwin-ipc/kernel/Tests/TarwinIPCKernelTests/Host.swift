@@ -31,6 +31,8 @@ final class Host: @unchecked Sendable {
   let ports: UnsafeMutablePointer<KernelPortSpace>
   let observers: UnsafeMutablePointer<KernelObserverSpace>
   let timers: UnsafeMutablePointer<KernelTimerSpace>
+  /// The kernel's dedicated ring polling, in a host made with polling CPUs.
+  let polling: UnsafeMutablePointer<KernelPollSpace>?
   /// The Monotonic clock a timer test drives by hand; zero leaves the
   /// host's clock in charge.
   let manualClock = Atomic<UInt64>(0)
@@ -82,7 +84,7 @@ final class Host: @unchecked Sendable {
     threads: Int = 8, cpus: Int = 8, userWords: Int = 512, jobs: Int = 4, processes: Int = 8,
     ports portPool: Int = 4, portCapacity: Int = 8, observed: Int = 4,
     timers timerPool: Int = 4, timerShards: Int = 2, timersPerShard: Int? = nil,
-    portOwners: Bool = true
+    portOwners: Bool = true, pollCPUs: Int = 0
   ) {
     threadCount = threads
     ends = Array(repeating: nil, count: threads)
@@ -99,6 +101,7 @@ final class Host: @unchecked Sendable {
     ports = .allocate(capacity: 1)
     observers = .allocate(capacity: 1)
     timers = .allocate(capacity: 1)
+    polling = pollCPUs == 0 ? nil : .allocate(capacity: 1)
     func queue() -> UnsafePointer<AddressQueue> {
       let buckets = slab(AddressBucket.self, 64)
       for index in buckets.indices { buckets.initializeElement(at: index, to: AddressBucket()) }
@@ -176,6 +179,13 @@ final class Host: @unchecked Sendable {
         timerTables: slab(TimerTable.self, timerShards),
         perShard: timersPerShard ?? timerPool,
         timerSlots: slab(TimerSlot.self, timerShards * (timersPerShard ?? timerPool)))!)
+    polling?.initialize(
+      to: KernelPollSpace(
+        objects: UnsafePointer(space), tasks: UnsafePointer(tasks), ports: UnsafePointer(ports),
+        directory: slab(RingPollDirectory.self, 1),
+        processes: slab(RingPollProcessSlot.self, processes * 2),
+        portSlots: slab(RingPollPortSlot.self, portPool),
+        cpus: slab(Int32.self, pollCPUs), holders: slab(RingPollHolder.self, pollCPUs))!)
   }
 
   deinit {

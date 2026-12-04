@@ -450,9 +450,12 @@ payload and hands segments on as views, reading the rings in place
 (NET-069), and it takes each segment as a view of its packet and shows
 readers the receive ring in place (NET-070), and it holds the Fast Open cookie and the
 crossed SYN inline and writes the answer through the converted writer
-(NET-071); its session takes its events one at a time, NET-075; the
-Fast Open payload it hands its session and the flight it retains are
-still arrays), the
+(NET-071); its session takes its events one at a time, NET-075; what it
+says of a segment travels with the segment as a `TcpEmission`, and the
+Fast Open data its peer did not take and the bytes of a withdrawn source
+stay in its rings, so the file names no collection and no class, which
+`check-kernel-profile.sh` holds it to, NET-076; the sink it tells of
+released sources is still a class), the
 listener (it keeps each SYN inline and its half-open handshakes in the
 converted table through a growing wrapper, and a half-open handshake
 holds no payload, NET-072; the join resets it could not send are kept as

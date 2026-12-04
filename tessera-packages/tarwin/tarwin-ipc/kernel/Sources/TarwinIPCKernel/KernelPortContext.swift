@@ -153,17 +153,22 @@ public struct KernelPortContext<M: PortCallMachine> {
   public let ports: UnsafePointer<KernelPortSpace>
   /// The most pending closes one call carries out before it returns.
   public let settleLimit: Int
+  /// The kernel's dedicated ring polling, when it has any: ring ports are
+  /// enrolled there as they are made and withdrawn as they are shut.
+  public let polling: UnsafePointer<KernelPollSpace>?
 
-  /// `ports` is pinned kernel storage that outlives the call, built over
-  /// the object space `calls` uses.
+  /// `ports` and `polling` are pinned kernel storage that outlives the
+  /// call, built over the object space `calls` uses.
   // Invariant: The caller's promise above, taken once.
   @_semantics("tarwin.context.any")
   public init(
-    calls: KernelCallContext<M>, ports: UnsafePointer<KernelPortSpace>, settleLimit: Int = 64
+    calls: KernelCallContext<M>, ports: UnsafePointer<KernelPortSpace>, settleLimit: Int = 64,
+    polling: UnsafePointer<KernelPollSpace>? = nil
   ) {
     self.calls = calls
     unsafe self.ports = ports
     self.settleLimit = settleLimit
+    unsafe self.polling = polling
   }
 
   /// The scheduler `Port.wait` sleeps through.
@@ -179,25 +184,8 @@ public struct KernelPortContext<M: PortCallMachine> {
   @_semantics("tarwin.context.any")
   @discardableResult
   public func settle() -> Int {
-    guard unsafe ports.pointee.pendingCount != 0 else { return 0 }
-    let objects = unsafe calls.space
-    let machine = calls.machine
-    return unsafe ports.pointee.settle(
-      limit: settleLimit, cpu: machine.cpuSlot,
-      disarm: { machine.disarmOperation(port: $0, source: $1, operation: $2) },
-      notify: { header in
-        var work = unsafe KernelPortNotifications(objects: objects, machine: machine, header: header)
-        unsafe work.portEvent(.readiness(header.pointee.koid, header.pointee.signals))
-      },
-      unpin: { machine.unpinPortRing($0) },
-      cancel: {
-        machine.cancelOperation(port: $0, source: $1, operation: $2)
-        unsafe wakeForCancelledCall(objects, machine, port: $0, $2)
-      },
-      event: { header, event in
-        var work = unsafe KernelPortNotifications(objects: objects, machine: machine, header: header)
-        work.portEvent(event)
-      })
+    unsafe settlePorts(
+      ports, objects: calls.space, machine: calls.machine, limit: settleLimit, polling: polling)
   }
 
   /// Take a port from the pool for the caller's job, giving an empty pool
@@ -309,8 +297,20 @@ extension KernelPortContext: PortNamespace {
         machine.unpinPortRing(pin)
         return failure(30)
       }
+      // The directory of polled rings learns of the port under the port's
+      // lock, before the rings exist and before any handle names it, so a
+      // polling turn finds either nothing or the finished port. A port that
+      // is refused or not installed is shut by the settling that follows
+      // and leaves the directory there.
+      let polling = unsafe self.polling
+      let koid = unsafe self.ports.pointee.header(of: slot).pointee.koid
       return commit(slot) { port, table in
-        unsafe port.publishWithFreshRing(
+        if let polling = unsafe polling,
+          unsafe polling.pointee.enroll(port: koid, process: process) != .enrolled
+        {
+          return failure(30)
+        }
+        return unsafe port.publishWithFreshRing(
           process: process, memory: bytes, count: request.count, stride: request.stride,
           in: &table)
       }

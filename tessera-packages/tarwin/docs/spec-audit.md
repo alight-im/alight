@@ -3208,6 +3208,17 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     member with the copy). None touches a kernel image, which has no
     dispatch set and no initializer section. Recorded as drift between
     two implementations of §7.1 that no test compares.
+    Since BO-085 the copy has the three checks (`ELF64.swift:153`,
+    `LoaderRecords.swift:170` to `:180` and `ELFSections.swift:45` of
+    `tarboot/Sources/Tarboot/BootLoader/`; `LoaderRecords.swift` and
+    `ELFSections.swift` are byte for byte the loader's again), and
+    `tarboot/tests/TarbootTests/LoaderParityTests.swift`, with one test
+    each in `BootLoader-ELFTests.swift` and
+    `BootLoader-LoaderRecordTests.swift`, compares the copy with
+    `TarwinLoader` over real and damaged images, records, notes,
+    signature envelopes and certificates. Removing any one of the three
+    checks from the copy fails those tests (tried for each). The copy
+    remains a copy.
   - §7.6: stands as cited (`KernelPositions`,
     `tarboot/Sources/Tarboot/Placement.swift:58`; the physical draw is
     `physicalBase`, `:100`, uniform over every aligned start of
@@ -4467,10 +4478,17 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   (`tarwin-ipc/kernel/Tests/TarwinIPCKernelTests/PortRingTests.swift`,
   `PortRingBenchmarkTests.swift`).
   **Gap (§10.5 rule 1, "in a Memory object shared between the process and
-  the kernel"):** no kernel composition conforms to `PortCallMachine` yet,
-  so `pinPortRing` has no implementation over `tarwin-mm`'s Memory objects
-  outside the test host, and the dedicated polling CPU's pass
-  (`RingPolling.swift`) is not driven from the native port space.
+  the kernel"):** `pinPortRing` has an implementation over `tarwin-mm`'s
+  Memory objects in `PortRingPins` (`tarwin-ipc/ring-memory`, IP-083), but
+  no kernel composition conforms to `PortCallMachine` yet. The dedicated
+  polling CPU's pass is driven from the native port space by
+  `KernelRingPoller` over `KernelPollSpace`
+  (`tarwin-ipc/kernel/Sources/TarwinIPCKernel/KernelRingPolling.swift`,
+  IP-084; tests and scale benchmark
+  `tarwin-ipc/kernel/Tests/TarwinIPCKernelTests/RingPollingTests.swift`).
+  **Gap:** no kernel composition makes a `KernelPollSpace`, runs a
+  `KernelRingPoller` or `KernelRingChannelPoller` on a CPU, or calls
+  `grant` with the Power policy.
   **Gap (§10.5 rule 2, "LibTessera writes operations (I/O, timers, waits,
   channel operations) to the submission ring"):** nothing conforms to
   `PortRingAsyncCallBackend` or `PortRingBackend` outside
@@ -5281,6 +5299,36 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     evened with no caller of `balance(cluster:)`.
     A round moves a thread to a loaded processor only when that
     narrows the difference between the two (TS-142).
+  - §12.5 and §16.4 (scheduling-context donation, direct switch),
+    closed by TS-143 and TS-144: `direct`
+    (`Sources/TarwinSchedKernel/Donation.swift`) runs the thread states
+    of a synchronous call on the caller's processor through
+    `KernelDirectCPU`, whose operations have the shapes of the IPC
+    boundary (`DirectSwitchCPU`), and reports a wait's deadline to
+    `Platform.directWaitExpired`
+    (`KernelDonationTests.testCallRunsTheServerOnTheCallersContextAndTheReplyReturnsIt`,
+    `testAParkedReceiverLeavesAtItsDeadlineOrWhenCancelled`).
+    `replyAndWait` (TS-147) is the boundary's reply that leaves the
+    server parked for its next request
+    (`SchedulerHeartTests.testReplyAndWaitLeavesTheServerParkedForTheNextCall`,
+    `KernelDonationTests.testAServerThatRepliesAndWaitsServesTheNextCallWithoutRunningBetween`).
+    What stands: no kernel in the tree declares the conformance and
+    links `TarwinIPCKernel`'s `ServiceCallMachine` to it (the
+    conformance has to map `BootstrapCPU.ReplyWait` to the boundary's
+    `DirectSwitchReplyWait`). A receiver is served directly only by a
+    caller on the processor it parked on (the receiver token of
+    `BootstrapCPU` is bound to one run queue), which is the boundary's
+    design: `TarwinIPCChannels` keeps its receivers per processor and
+    queues a call from another processor.
+  - §12.2 rule 3 (QoS propagation), closed by TS-145:
+    `withPropagation` runs the one `WaitPropagation` graph under the
+    scheduler lock and applies inherited classes to the run queue that
+    holds each thread
+    (`testAnOwnerRunsAtItsWaitersClassUntilTheWaitEnds`, on one and
+    two processors). A removed thread's own wait ends with it. What
+    stands: waits on a removed thread are left to their owner, and no
+    owner of a wait in the tree
+    (channel, mutex, wait-on-address, port) calls it yet.
   - §12.7 rule 2 (idle governor), closed by TS-139: `idle()` computes
     `idleGovernorPlan` from the deadline `settle` programmed and the
     resident classes and waits through
@@ -5304,8 +5352,10 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     (`lock`, `unlock` in `KernelScheduler.swift`), which narrows the
     composition gap recorded below. An exceeded window is counted
     (`disabledWindowsOverBudget`) and handed to
-    `Platform.preemptionWindowClosed`, whose default does nothing; no
-    test reads the counter. Since TS-141 `interruptThreadWork` wakes
+    `Platform.preemptionWindowClosed`, whose default does nothing
+    (`testAWindowOverTheBoundIsCountedAndReported` stalls a host
+    processor inside a window and sees the window counted and handed
+    over with its length). Since TS-141 `interruptThreadWork` wakes
     at most `policy.timerBatch` due sleepers in one window and leaves
     the rest for the next interrupt
     (`testInterruptWorkDoesNotGrowWithTheSleepersDue`,
@@ -7423,15 +7473,26 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     from `withPort`, that is from `Port.enter`
     (`KernelRingChannels.swift:535`). `ringPollPass`
     (`Sources/TarwinIPCObservers/RingPolling.swift:71`) takes turns
-    through a `RingPollMachine`, which only tests conform to
-    (`tests/TarwinIPCTests/RingPollingTests.swift:38`,
-    `tarwin-power/tests/TarwinPowerPolicyTests/PowerResourcePolicy.swift:27`);
-    a native one would have to call `drain` after each turn, or a
-    polled port's channel operations wait for a thread to enter.
-  - No test of `RingChannelTests` cancels a parked operation through
-    `Port.cancel` or closes its handle name; the cancelled path is
-    tested on the queue alone
-    (`PortDeferredWorkTests.testCancelledWorkIsNotCarriedOut`).
+    through a `RingPollMachine`. The native one, `KernelRingPoller`
+    (`kernel/Sources/TarwinIPCKernel/KernelRingPolling.swift`, IP-084),
+    takes its turns with `CorePortRingWork` and is for a kernel without
+    ring channel operations. `KernelRingChannelPoller` (same file) parks
+    channel writes, reads and joined calls with `KernelRingChannelWork`
+    and drains the port after every turn through the service's
+    `KernelRingPortContext`, which the composition builds on the polling
+    thread (`RingPollChannels`); `KernelRingChannelPollingTests`
+    (`kernel/Tests/TarwinIPCKernelTests/RingPollingTests.swift`) covers
+    writes, reads, handles, a call's reply and a revoked grant.
+    **Gap:** no composition conforms to `RingPollChannels`, so nothing yet
+    supplies user memory that reaches a service's address space from the
+    polling thread.
+  - A parked operation cancelled through `Port.cancel`, by the close of
+    the name it was submitted on, or dropped with its port is covered by
+    `RingChannelCancelTests`
+    (`kernel/Tests/TarwinIPCKernelTests/RingChannelCancelTests.swift`,
+    four tests), which stop a `Port.enter` between its turn and its
+    drain; on the queue alone by
+    `PortDeferredWorkTests.testCancelledWorkIsNotCarriedOut`.
 - Folded at 6370 (IP-077, the change of 6201; read, `CallSpaceTests`
   run: 10 passed), §16.5 with §10.5's `callChannel`. The gap the
   IP-076 entry above records ("`Channel.call` records … are not

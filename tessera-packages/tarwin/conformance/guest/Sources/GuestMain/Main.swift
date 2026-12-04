@@ -37,6 +37,13 @@ public func guestDebugStopInterruptEntry(_ frame: UnsafeMutablePointer<UInt8>, _
   guestDebugStopInterrupt(frame, identity)
 }
 
+@_cdecl("guest_debug_break_trap")
+public func guestDebugBreakTrapEntry(
+  _ frame: UnsafeMutablePointer<UInt8>, _ identity: UInt64, _ cause: UInt64
+) -> UInt64 {
+  guestDebugBreakTrap(frame, identity, cause)
+}
+
 #if arch(x86_64)
   @_cdecl("guest_trap_x64")
   public func guestTrapX64(

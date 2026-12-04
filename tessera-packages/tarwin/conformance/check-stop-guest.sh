@@ -4,13 +4,17 @@
 # image's debugger stub over a serial line: a PCI 16550 port whose far end is
 # a socket LLDB connects to. The stub stops every processor for as long as
 # LLDB is connected. LLDB lists the processors as threads, reads each one's
-# program counter and the image's memory, writes memory and one processor's
-# register, and detaches.
+# program counter and the image's memory and writes memory. It then sets a
+# breakpoint in the loop the processors count in and continues: a processor
+# stops the machine there. It steps that processor by one instruction,
+# continues to the breakpoint again, deletes it, continues and interrupts
+# the running machine. Last it writes one processor's register and detaches.
 #
 # The serial captures are scored as every guest plan is (guest/run-plan.sh):
 # the guest itself observes that no processor ran while LLDB was connected
-# and that all of them ran again afterwards. Then the host holds what LLDB
-# printed to the guest's capture (tarwin-trace/debug-image
+# while LLDB held it stopped, that a step ran one instruction of one
+# processor, and that all of them ran again afterwards. Then the host holds
+# what LLDB printed to the guest's capture (tarwin-trace/debug-image
 # `GuestStopEvidence`).
 #
 # TARWIN_LLDB names the debugger; otherwise it is the one beside the Swift
@@ -27,6 +31,10 @@ if [ -z "$lldb" ]; then
     [ -x "$lldb" ] || lldb=$(command -v lldb) || {
         echo "stop guest: no lldb beside swiftc or on PATH" >&2; exit 1; }
 fi
+# The symbol lister beside the debugger, or the one on PATH.
+nm=$(dirname -- "$lldb")/llvm-nm
+[ -x "$nm" ] || nm=$(command -v llvm-nm) || nm=$(command -v nm) || {
+    echo "stop guest: no llvm-nm or nm to find the image's symbols" >&2; exit 1; }
 smp=${TARWIN_QEMU_SMP:-4}
 
 work=$(mktemp -d)
@@ -57,6 +65,9 @@ for arch in $archs; do
             echo "stop guest: the $arch machine never started" >&2; exit 1; }
         sleep 1
     done
+    site=0x$("$nm" "$work/check.$arch.elf" | sed -n 's/^0*\([0-9a-fA-F]*\) . guest_debug_spin_site$/\1/p')
+    [ "$site" != 0x ] || {
+        echo "stop guest: the $arch image has no guest_debug_spin_site" >&2; exit 1; }
     {
         echo "settings set plugin.process.gdb-remote.packet-timeout 300"
         echo "target create $work/check.$arch.elf"
@@ -73,13 +84,31 @@ for arch in $archs; do
         echo "memory read -s 8 -f x -c 1 '&guest_debug_cell'"
         echo "memory write -s 8 '&guest_debug_cell' $written"
         echo "memory read -s 8 -f x -c 1 '&guest_debug_cell'"
+        # The log is cut at these marks (GuestStopEvidence).
+        echo "script print('mark breakpoint')"
+        echo "breakpoint set -a $site"
+        echo "process continue"
+        echo "register read pc"
+        echo "script print('mark step')"
+        echo "thread step-inst"
+        echo "register read pc"
+        echo "script print('mark again')"
+        echo "process continue"
+        echo "register read pc"
+        echo "script print('mark interrupt')"
+        echo "breakpoint delete -f"
+        # The machine runs with no breakpoint: only the interrupt stops it.
+        echo "script import threading; threading.Timer(3, lambda process=lldb.debugger.GetSelectedTarget().GetProcess(): process.SendAsyncInterrupt()).start()"
+        echo "process continue"
+        echo "script print('stopped' if lldb.debugger.GetSelectedTarget().GetProcess().GetState() == lldb.eStateStopped else 'running')"
+        echo "script print('mark register')"
         echo "thread select 2"
         echo "register write $step 0"
         echo "register read $step"
         echo "process detach"
     } > "$work/$arch.lldb"
     nice -n 10 timeout "${TARWIN_LLDB_TIMEOUT_SECONDS:-600}" "$lldb" --batch --no-lldbinit \
-        --source "$work/$arch.lldb" > "$work/$arch.lldb.log" 2>&1 || {
+        --source "$work/$arch.lldb" < /dev/null > "$work/$arch.lldb.log" 2>&1 || {
         echo "stop guest: LLDB did not finish its session with the $arch machine" >&2
         tail -n 40 "$work/$arch.lldb.log" >&2 || true
         exit 1

@@ -104,15 +104,24 @@ struct WireCursor {
     return reader.wireText(span) ? span : nil
   }
 
-  mutating func features() -> Bool {
-    guard let h = take(2) else { return false }
+  /// Validate one wire feature set and return its member count. The count is
+  /// semantic evidence: a featureless member is the dispatch default, while a
+  /// nonempty set is eligible only on a CPU independently known to have every
+  /// named feature.
+  mutating func featureSetCount() -> Int? {
+    guard let h = take(2) else { return nil }
+    let count = Int(reader.u16(h))
     var last: Range<Int>?
-    for _ in 0..<Int(reader.u16(h)) {
-      guard let name = text() else { return false }
-      if let last, !reader.precedes(last, name) { return false }
+    for _ in 0..<count {
+      guard let name = text() else { return nil }
+      if let last, !reader.precedes(last, name) { return nil }
       last = name
     }
-    return true
+    return count
+  }
+
+  mutating func features() -> Bool {
+    featureSetCount() != nil
   }
 
   private mutating func slot(_ limit: UInt64, width: UInt64 = 8) -> Bool {
@@ -158,11 +167,17 @@ struct WireCursor {
         guard slot(limit), let h = take(6), Self.functionTag(reader.u32(h)) else { return false }
         let n = reader.u16(h + 4)
         guard n > 0 else { return false }
+        var hasFeaturelessDefault = false
         for _ in 0..<n {
           guard let p = take(8), reader.u64(p) < limit,
-            reader.u64(p) & 15 == 0, features()
+            reader.u64(p) & 15 == 0, let featureCount = featureSetCount()
           else { return false }
+          if featureCount == 0 { hasFeaturelessDefault = true }
         }
+        // IMAGE-WIRE makes the featureless default part of every dispatch
+        // record, not merely one valid selection outcome. Without it a CPU
+        // lacking the preferred optional features would have no defined member.
+        guard hasFeaturelessDefault else { return false }
       case .tls:
         guard slot(limit), take(8) != nil else { return false }
       case .gpu:

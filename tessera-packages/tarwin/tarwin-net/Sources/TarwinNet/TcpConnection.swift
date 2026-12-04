@@ -58,30 +58,12 @@ public enum TcpFastOpenStart: Equatable {
 /// one lock; callbacks never reenter. The caller authorizes the interface
 /// and epoch at ingress and on *every* egress, including retransmissions.
 /// Supply an unpredictable kernel-generated ISS and a monotonic clock in ns.
-/// Synchronous publication facts shared with the pump's emit closure.
-/// TcpConnection methods are mutating, so the closure cannot safely read the
-/// connection while publication is in progress; this one-word side channel is
-/// written immediately before the synchronous emit call and read only there.
-final class TcpTransmitMetadata {
-  var segmentBytes = 0
-  /// The published bytes are headers only and this source range is the
-  /// payload that follows them. Set only for the duration of one emit.
-  var reference: TcpReference?
-  /// The header's TCP checksum field holds the folded sum of the pseudo
-  /// header and TCP header, not complemented: the publisher adds the
-  /// payload's sum and complements. False when the interface completes the
-  /// checksum from the usual seed.
-  var referenceChecksumPartial = false
-}
-
 public struct TcpConnection: ~Copyable {
   /// A connection discarded with sources still held reports them, so their
   /// pins never outlive it.
   deinit {
     referenceHolds.each { referenceSink?.released.append(($0, false)) }
   }
-  private let transmitMetadata = TcpTransmitMetadata()
-  var tcpTransmitMetadata: TcpTransmitMetadata { transmitMetadata }
   public private(set) var state: TcpState = .idle
   public private(set) var path: TcpPath
   private let capacity: Int, retryLimit: Int
@@ -633,7 +615,7 @@ public struct TcpConnection: ~Copyable {
   /// is ordinary network loss; the local connection cannot remain half-owned.
   @discardableResult
   @_disfavoredOverload
-  public mutating func reset(at now: UInt64, emit: (PacketBytes) -> Bool) -> Bool {
+  public mutating func reset(at now: UInt64, emit: (TcpEmission) -> Bool) -> Bool {
     switch state {
     case .idle, .closed, .reset, .timedOut:
       return false
@@ -805,7 +787,7 @@ public struct TcpConnection: ~Copyable {
   /// together. False when `write` refuses, the options do not fit or
   /// `emit` refuses the segment.
   private func sendControlSegment(
-    _ seq: UInt32, _ flags: UInt8, _ emit: (PacketBytes) -> Bool,
+    _ seq: UInt32, _ flags: UInt8, _ emit: (TcpEmission) -> Bool,
     options write: (inout PacketWriter) -> Bool
   ) -> Bool {
     let ack = rx.acknowledgement
@@ -822,13 +804,13 @@ public struct TcpConnection: ~Copyable {
           path.writeSegment(
             sequence: seq, acknowledgment: ack.next, flags: flags, window: window,
             options: options, payload: TcpPayload(), to: &$0)
-        } then: { emit($0) }
+        } then: { emit(TcpEmission($0)) }
     }
   }
   /// Hand on a reset at the next sequence number that carries one MPTCP
   /// option.
   private func sendResetSegment(
-    _ emit: (PacketBytes) -> Bool, _ body: (inout PacketWriter) -> Bool
+    _ emit: (TcpEmission) -> Bool, _ body: (inout PacketWriter) -> Bool
   ) -> Bool {
     sendControlSegment(
       next, 0x04, emit,
@@ -1550,25 +1532,33 @@ public struct TcpConnection: ~Copyable {
     return true
   }
   /// The unacknowledged portion of a TFO SYN becomes ordinary mapped data.
-  var fastOpenMappingCandidate: (sequence: UInt32, payload: [UInt8])? {
+  /// Where it starts and how many bytes it is; nil when the peer took the
+  /// whole of the SYN's data or the connection is not multipath.
+  var fastOpenMappingCandidate: (sequence: UInt32, length: Int)? {
     guard multipath != nil, fastOpenDataBytes > fastOpenAcceptedBytes,
       let flight = flights.first, flight.sequence == mpSendBase, flight.ownedBytes > 0
     else { return nil }
-    return (flight.sequence, flights.data(0))
+    return (flight.sequence, flight.ownedBytes)
+  }
+  /// Run `body` over those bytes where the flight holds them; nil when
+  /// there is no candidate.
+  func withFastOpenMappingPayload<R>(_ body: (TcpPayload) -> R) -> R? {
+    guard fastOpenMappingCandidate != nil else { return nil }
+    return flights.withPayload(0, from: 0) { (payload: TcpPayload) in body(payload) }
   }
   mutating func bindFastOpenMapping(dsn: UInt64) -> Bool {
     guard mpExternalMappings, mpMappings.isEmpty, let flight = fastOpenMappingCandidate else { return false }
     return mpMappings.append(
       MpSubflowMapping(
-        ssn: flight.sequence, dsn: dsn, length: UInt32(flight.payload.count), fin: false))
+        ssn: flight.sequence, dsn: dsn, length: UInt32(flight.length), fin: false))
   }
-  mutating func takeFastOpenPrefix() -> [UInt8] {
-    var prefix: [UInt8] = []
+  /// Hand the session the data the SYN was accepted with, which lies
+  /// outside DSS space, in at most two pieces, and take it from the stream.
+  mutating func takeFastOpenPrefix(_ copy: (PacketBytes) -> Void) {
     _ = read(upTo: fastOpenReceiveRemaining) {
-      prefix.append(contentsOf: $0)
+      copy($0)
       return true
     }
-    return prefix
   }
   /// Assign one outbound chunk its connection position. The chunk's
   /// subflow sequence must be exactly `next` — scheduling is append-only
@@ -1639,7 +1629,7 @@ public struct TcpConnection: ~Copyable {
   /// stays open at TCP level — composition closes it; the option is the
   /// multipath-level teardown signal, not a TCP reset.
   @_disfavoredOverload
-  mutating func sendTcpRst(transient: Bool, reason: UInt8, at now: UInt64, emit: (PacketBytes) -> Bool) -> Bool {
+  mutating func sendTcpRst(transient: Bool, reason: UInt8, at now: UInt64, emit: (TcpEmission) -> Bool) -> Bool {
     guard mpSendIdsn != 0, !multipathProtocolResetPending else { return false }
     let option = MpTcpRst(transient: transient, reason: reason)
     return sendControlSegment(
@@ -1654,7 +1644,7 @@ public struct TcpConnection: ~Copyable {
   /// body must be the fully encoded subtype content (first octet carries
   /// the subtype nibble); composition uses the per-option encoders.
   mutating func sendMultipathControl(
-    body held: PacketBytes, at now: UInt64, emit: (PacketBytes) -> Bool
+    body held: PacketBytes, at now: UInt64, emit: (TcpEmission) -> Bool
   ) -> Bool {
     guard mpSendIdsn != 0, !multipathProtocolResetPending, held.count + 2 <= 40,
       stamp(now)
@@ -1684,7 +1674,7 @@ public struct TcpConnection: ~Copyable {
   /// Request checksum fallback on the remaining subflow without closing it.
   @_disfavoredOverload
   mutating func sendMultipathFail(
-    dataSequence: UInt64, at now: UInt64, emit: (PacketBytes) -> Bool
+    dataSequence: UInt64, at now: UInt64, emit: (TcpEmission) -> Bool
   ) -> Bool {
     let option = MpFail(dataSequence: dataSequence)
     var space = TcpOptionSpace()
@@ -1696,7 +1686,7 @@ public struct TcpConnection: ~Copyable {
   }
   /// Probe a withdrawn peer path without closing a potentially live subflow.
   @_disfavoredOverload
-  mutating func sendRemovalProbe(at now: UInt64, emit: (PacketBytes) -> Bool) -> Bool {
+  mutating func sendRemovalProbe(at now: UInt64, emit: (TcpEmission) -> Bool) -> Bool {
     guard canProbeRemovalPath, stamp(now) else { return false }
     return publish(una &- 1, 16, TcpPayload(), emit)
   }
@@ -1716,7 +1706,7 @@ public struct TcpConnection: ~Copyable {
   @discardableResult
   @_disfavoredOverload
   mutating func resetWithMultipathFail(
-    dataSequence: UInt64, at now: UInt64, emit: (PacketBytes) -> Bool
+    dataSequence: UInt64, at now: UInt64, emit: (TcpEmission) -> Bool
   ) -> Bool {
     guard mpSendIdsn != 0 else { return false }
     switch state {
@@ -1736,7 +1726,7 @@ public struct TcpConnection: ~Copyable {
   /// Publish a permanent MPTCP-specific subflow reset before teardown.
   @_disfavoredOverload
   mutating func resetForMultipathError(
-    reason: UInt8, at now: UInt64, emit: (PacketBytes) -> Bool
+    reason: UInt8, at now: UInt64, emit: (TcpEmission) -> Bool
   ) -> Bool {
     guard mpSendIdsn != 0 else { return false }
     switch state {
@@ -1755,7 +1745,7 @@ public struct TcpConnection: ~Copyable {
 
   /// A required subflow reset remains pending on publication failure.
   @_disfavoredOverload
-  mutating func resetForSubflow(at now: UInt64, emit: (PacketBytes) -> Bool) -> Bool {
+  mutating func resetForSubflow(at now: UInt64, emit: (TcpEmission) -> Bool) -> Bool {
     switch state {
     case .idle, .closed, .reset, .timedOut:
       return false
@@ -1773,7 +1763,7 @@ public struct TcpConnection: ~Copyable {
   /// the subflow on publication failure so the required reset can retry.
   @_disfavoredOverload
   mutating func resetWithMultipathFastClose(
-    receiverKey: UInt64, emit: (PacketBytes) -> Bool
+    receiverKey: UInt64, emit: (TcpEmission) -> Bool
   ) -> Bool {
     guard mpSendIdsn != 0 else { return false }
     switch state {
@@ -1840,7 +1830,7 @@ public struct TcpConnection: ~Copyable {
     return false
   }
   private mutating func publish(
-    _ seq: UInt32, _ flags: UInt8, _ bytes: TcpPayload, _ emit: (PacketBytes) -> Bool,
+    _ seq: UInt32, _ flags: UInt8, _ bytes: TcpPayload, _ emit: (TcpEmission) -> Bool,
     omitFastOpen: Bool = false, joinProof: Bool = false, capableProof: Bool = false,
     segmentedChecksumSeed: Bool = false, reference: TcpReference? = nil
   ) -> Bool {
@@ -1848,16 +1838,13 @@ public struct TcpConnection: ~Copyable {
     let initialProbeBefore = accEcnInitialSent
     let dataProbeBefore = accEcnDataProbePending
     let probeRangeBefore = accEcnProbeDataRange
-    transmitMetadata.segmentBytes = segmentedChecksumSeed ? max(0, outputLimit) : 0
-    let metadata = transmitMetadata
+    let segmentBytes = segmentedChecksumSeed ? max(0, outputLimit) : 0
     let partial = reference != nil && !path.checksumOffload && !segmentedChecksumSeed
     func hand(_ wire: PacketBytes) -> Bool {
-      metadata.reference = reference
-      metadata.referenceChecksumPartial = partial
-      let emitted = emit(wire)
-      metadata.reference = nil
-      metadata.referenceChecksumPartial = false
-      return emitted
+      emit(
+        TcpEmission(
+          wire, segmentBytes: segmentBytes, reference: reference,
+          referenceChecksumPartial: partial))
     }
     let emitted: Bool
     if flags == 18, let peer = crossed {
@@ -1927,7 +1914,7 @@ public struct TcpConnection: ~Copyable {
     return true
   }
   private mutating func start(
-    _ flags: UInt8, _ bytes: TcpPayload, _ now: UInt64, _ emit: (PacketBytes) -> Bool,
+    _ flags: UInt8, _ bytes: TcpPayload, _ now: UInt64, _ emit: (TcpEmission) -> Bool,
     reference: TcpReference? = nil
   ) -> Bool {
     let firstCapable = hasFirstCapableData(seq: next, data: bytes)
@@ -1959,7 +1946,7 @@ public struct TcpConnection: ~Copyable {
     return true
   }
   @_disfavoredOverload
-  public mutating func connect(at now: UInt64, emit: (PacketBytes) -> Bool) -> Bool {
+  public mutating func connect(at now: UInt64, emit: (TcpEmission) -> Bool) -> Bool {
     connect(
       at: now, fastOpen: .disabled, data: PacketBytes(UnsafeRawBufferPointer(start: nil, count: 0)),
       emit: emit)
@@ -1970,7 +1957,7 @@ public struct TcpConnection: ~Copyable {
   /// retransmitted as ordinary data in the first post-handshake segment.
   public mutating func connect(
     at now: UInt64, fastOpen startKind: TcpFastOpenStart, data: PacketBytes,
-    emit: (PacketBytes) -> Bool
+    emit: (TcpEmission) -> Bool
   ) -> Bool {
     guard state == .idle, mpJoin == nil || data.isEmpty else { return false }
     let limit = path.ip == 20 ? 536 : 1220
@@ -2006,7 +1993,7 @@ public struct TcpConnection: ~Copyable {
   /// Publication is atomic at the transport boundary — if egress refuses the
   /// superframe no flight or sequence state advances.
   private mutating func startTsoBatch(
-    _ bytes: TcpPayload, reference: TcpReference? = nil, at now: UInt64, emit: (PacketBytes) -> Bool
+    _ bytes: TcpPayload, reference: TcpReference? = nil, at now: UInt64, emit: (TcpEmission) -> Bool
   ) -> Bool {
     let segment = outputLimit
     let total = bytes.count + (reference?.count ?? 0)
@@ -2039,7 +2026,7 @@ public struct TcpConnection: ~Copyable {
   }
 
   /// Return the accepted prefix length. It is retained until cumulatively ACKed.
-  public mutating func write(_ bytes: PacketBytes, at now: UInt64, emit: (PacketBytes) -> Bool)
+  public mutating func write(_ bytes: PacketBytes, at now: UInt64, emit: (TcpEmission) -> Bool)
     -> Int
   {
     guard joinCanSend, !mpJoinRejectPending, !multipathProtocolResetPending, emptyCloseProof == nil,
@@ -2086,7 +2073,7 @@ public struct TcpConnection: ~Copyable {
   /// is deliberately separate from `write`, whose exact one-shot emission
   /// contract MPTCP uses to preserve DSS mapping boundaries.
   public mutating func writeBuffered(
-    _ bytes: PacketBytes, at now: UInt64, drain: Bool = true, emit: (PacketBytes) -> Bool
+    _ bytes: PacketBytes, at now: UInt64, drain: Bool = true, emit: (TcpEmission) -> Bool
   ) -> Int {
     // Session subflows assign DSS mappings to the exact sequence span a
     // one-shot write publishes. They must never mix with arbitrarily
@@ -2106,7 +2093,7 @@ public struct TcpConnection: ~Copyable {
   }
 
   @_disfavoredOverload
-  public mutating func finish(at now: UInt64, emit: (PacketBytes) -> Bool) -> Bool {
+  public mutating func finish(at now: UInt64, emit: (TcpEmission) -> Bool) -> Bool {
     if !output.isEmpty {
       corkUntil = nil
       return false
@@ -2184,7 +2171,7 @@ public struct TcpConnection: ~Copyable {
   }
   private mutating func establish(
     _ p: TcpArrival, una acknowledged: UInt32? = nil,
-    retainedFlight: (flight: Flight, data: [UInt8])? = nil,
+    retainedFlight: Flight? = nil,
     fastOpenDelivered: Int = 0, preserveFlightsForAcknowledgment: Bool = false
   ) {
     if let f = flights.first, f.retries > 0 { rto = max(rto, 3_000_000_000) }
@@ -2193,11 +2180,16 @@ public struct TcpConnection: ~Copyable {
     wl2 = p.ack
     if !preserveFlightsForAcknowledgment {
       una = acknowledged ?? next
-      flights.removeAll()
-    }
-    if let retainedFlight {
-      flights.append(retainedFlight.flight, data: retainedFlight.data)
-      retransmitNeeded = true
+      if let retainedFlight, flights.count == 1 {
+        // The SYN is the only flight of an open in progress. The data the
+        // peer did not take stays where the flight holds it: the taken
+        // prefix is dropped and the flight restated as ordinary data.
+        flights.trimFirst(fastOpenDelivered)
+        flights[0] = retainedFlight
+        retransmitNeeded = true
+      } else {
+        flights.removeAll()
+      }
     }
     deliveredTotal &+= UInt64(fastOpenDelivered)
     crossed = nil
@@ -2263,7 +2255,7 @@ public struct TcpConnection: ~Copyable {
         }
         if let echo = p.options.timestampEcho { latestTimestampEcho = echo }
         acknowledged(f, p.options.timestampEcho, now)
-        var retained: (flight: Flight, data: [UInt8])?
+        var retained: Flight?
         var fastOpenDelivered = 0
         if f.flags & 2 != 0 {
           let dataStart = f.sequence &+ 1
@@ -2278,7 +2270,7 @@ public struct TcpConnection: ~Copyable {
             g.lost = false
             g.sacked = false
             g.fastOpenContinuation = true
-            retained = (g, flights.data(0, from: fastOpenDelivered))
+            retained = g
           }
         }
         fastOpenCookieReceived = p.fastOpenCookie.flatMap { TcpOptionBytes($0) }
@@ -2816,7 +2808,7 @@ public struct TcpConnection: ~Copyable {
       persist = nil
     }
   }
-  private mutating func sendDeferred(_ now: UInt64, _ emit: (PacketBytes) -> Bool) -> Bool {
+  private mutating func sendDeferred(_ now: UInt64, _ emit: (TcpEmission) -> Bool) -> Bool {
     guard let d = deferred else { return false }
     // The held byte is viewed where it stands for the length of the send.
     var byte = d.byte ?? 0
@@ -3053,7 +3045,7 @@ public struct TcpConnection: ~Copyable {
   /// Queue a source range and drain what the windows admit.
   @_disfavoredOverload
   mutating func writeReferenced(
-    _ range: TcpReference, sink: TcpReferenceSink, at now: UInt64, emit: (PacketBytes) -> Bool
+    _ range: TcpReference, sink: TcpReferenceSink, at now: UInt64, emit: (TcpEmission) -> Bool
   ) -> Bool {
     guard enqueueReferencedOutput(range, sink: sink, at: now) else { return false }
     _ = drainOutput(at: now, emit: emit)
@@ -3080,12 +3072,17 @@ public struct TcpConnection: ~Copyable {
   /// acknowledged. False when the memory could not be read: sequence
   /// space the connection committed then has no bytes and the caller must
   /// reset it.
-  mutating func adoptReferences(_ source: UInt64, read: (Int, Int) -> [UInt8]?) -> Bool {
+  /// `read` copies the source's bytes from an offset into the room it is
+  /// given and answers false when it cannot.
+  mutating func adoptReferences(
+    _ source: UInt64, read: (Int, UnsafeMutableRawBufferPointer) -> Bool
+  ) -> Bool {
     guard referenceHolds.holds(source) else { return true }
     var readable = output.adopt(source, read: read)
     if readable, case .referenced(let range)? = deferred, range.source == source {
-      if let copy = read(range.offset, 1), copy.count == 1 {
-        deferred = .byte(copy[0])
+      var byte: UInt8 = 0
+      if withUnsafeMutableBytes(of: &byte, { read(range.offset, $0) }) {
+        deferred = .byte(byte)
       } else {
         readable = false
       }
@@ -3125,7 +3122,7 @@ public struct TcpConnection: ~Copyable {
   /// is set when the segment carries the first-data MP_CAPABLE.
   private mutating func publishFlight(
     _ index: Int, from: Int = 0, owned: Int, sequence: UInt32, flags: UInt8,
-    _ emit: (PacketBytes) -> Bool, omitFastOpen: Bool = false, reference: TcpReference? = nil,
+    _ emit: (TcpEmission) -> Bool, omitFastOpen: Bool = false, reference: TcpReference? = nil,
     firstCapable: UnsafeMutablePointer<Bool>? = nil
   ) -> Bool {
     // The queue's storage is held by this copy while the segment is put
@@ -3144,7 +3141,7 @@ public struct TcpConnection: ~Copyable {
   /// means nothing new published; accepted bytes can remain buffered by Nagle,
   /// congestion, the peer window or egress backpressure.
   @discardableResult
-  private mutating func drainOutput(at now: UInt64, emit: (PacketBytes) -> Bool) -> Bool {
+  private mutating func drainOutput(at now: UInt64, emit: (TcpEmission) -> Bool) -> Bool {
     outputEgressBackpressured = false
     guard deferred == nil, !output.isEmpty, now >= (corkUntil ?? 0) else { return false }
     if peerWindow == 0 {
@@ -3208,7 +3205,7 @@ public struct TcpConnection: ~Copyable {
   /// Called at incoming events, writable-device notifications and timer expiry.
   /// Egress policy, pacing and challenge-ACK rate limiting precede publication.
   @_disfavoredOverload
-  @discardableResult public mutating func pump(at now: UInt64, emit: (PacketBytes) -> Bool) -> Bool {
+  @discardableResult public mutating func pump(at now: UInt64, emit: (TcpEmission) -> Bool) -> Bool {
     guard stamp(now) else { return false }
     if mpJoinRejectPending {
       let option = MpTcpRst(transient: false, reason: 1)
@@ -3500,7 +3497,7 @@ public struct TcpConnection: ~Copyable {
   /// and a half-open peer must reset, without consuming sequence space.
   /// Probes run only while nothing is owed in either direction: a busy or
   /// retransmitting connection is already bounded by its own timers.
-  private mutating func keepaliveProbe(at now: UInt64, emit: (PacketBytes) -> Bool) -> Bool? {
+  private mutating func keepaliveProbe(at now: UInt64, emit: (TcpEmission) -> Bool) -> Bool? {
     guard let ka = keepalive, ka.count > 0, ka.interval > 0,
       state == .established || state == .closeWait,
       flights.isEmpty, deferred == nil, persist == nil, output.isEmpty
@@ -3519,7 +3516,7 @@ public struct TcpConnection: ~Copyable {
     ackPending = false
     return true
   }
-  private mutating func pumpTail(at now: UInt64, emit: (PacketBytes) -> Bool) -> Bool {
+  private mutating func pumpTail(at now: UInt64, emit: (TcpEmission) -> Bool) -> Bool {
     guard ackPending else { return false }
     if delayedAckPending, let due = ackNotBefore, now < due { return false }
     guard publish(next, 16, TcpPayload(), emit) else {
