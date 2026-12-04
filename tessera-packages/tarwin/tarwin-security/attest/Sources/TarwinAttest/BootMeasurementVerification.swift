@@ -12,6 +12,8 @@ public enum MeasuredBootRejection: Error, Equatable, Sendable {
   case unexpectedMeasuredEvent
   case incompleteBootChain
   case livePCRMismatch
+  case invalidPCRReadResponse
+  case tpmPCRReadError
 }
 
 /// The verified result of replaying a complete TCG measurement log.

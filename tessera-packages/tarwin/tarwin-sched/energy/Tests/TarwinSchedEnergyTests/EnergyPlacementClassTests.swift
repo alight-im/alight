@@ -57,6 +57,45 @@ private func buildClasses(
   return (classOf, members, offsets, counts, representatives, classCount)
 }
 
+private func buildClassesComparing(
+  _ keys: [EnergyPlacementClassKey], states: [CPUPerformanceState]
+) -> (classOf: [UInt16], members: [UInt16], offsets: [UInt32], counts: [UInt32],
+      representatives: [UInt16], classCount: Int)? {
+  var classOf = [UInt16](repeating: 0, count: keys.count)
+  var members = [UInt16](repeating: 0, count: keys.count)
+  var offsets = [UInt32](repeating: 0, count: keys.count)
+  var counts = [UInt32](repeating: 0, count: keys.count)
+  var representatives = [UInt16](repeating: 0, count: keys.count)
+  let build = keys.withUnsafeBufferPointer { keyBuffer in
+    states.withUnsafeBufferPointer { stateBuffer in
+      classOf.withUnsafeMutableBufferPointer { classOfBuffer in
+        members.withUnsafeMutableBufferPointer { membersBuffer in
+          offsets.withUnsafeMutableBufferPointer { offsetsBuffer in
+            counts.withUnsafeMutableBufferPointer { countsBuffer in
+              representatives.withUnsafeMutableBufferPointer { representativesBuffer in
+                buildEnergyPlacementClassesComparingStates(
+                  keys: keyBuffer, states: stateBuffer,
+                  classOfCPU: classOfBuffer, members: membersBuffer,
+                  memberOffsets: offsetsBuffer, memberCounts: countsBuffer,
+                  representativeOfClass: representativesBuffer)
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  guard case .built(let classCount) = build else { return nil }
+  return (classOf, members, offsets, counts, representatives, classCount)
+}
+
+private func placementState(_ performance: UInt32, _ hz: UInt64, _ power: UInt32) -> CPUPerformanceState {
+  CPUPerformanceState(
+    performance: performance, frequencyHz: hz,
+    domainCapacityPpb: performance * 1_000_000, machineCapacityPpb: performance * 1_000_000,
+    energyMicrowattsPerReferenceCPU: power, powerMicrowatts: power)
+}
+
 @Test func identicalCPUsShareOneClass() {
   let keys = (0..<4).map { _ in classKey(efficiency: true) }
   guard let built = buildClasses(keys) else { Issue.record("build must succeed"); return }
@@ -67,6 +106,52 @@ private func buildClasses(
   #expect(members == [0, 1, 2, 3])
   #expect(built.counts[0] == 4)
   #expect(built.representatives[0] == 0)
+}
+
+@Test func copiedStateTablesShareOneClassWhenComparedByContent() {
+  // Two flattened copies of the same firmware table must not split otherwise
+  // identical CPUs into two classes. Storage position is not a placement
+  // property; the table's content is.
+  let state = placementState(500, 1_000_000_000, 40)
+  let keys = [
+    classKey(efficiency: true, stateOffset: 0, stateCount: 1),
+    classKey(efficiency: true, stateOffset: 1, stateCount: 1),
+  ]
+  guard let built = buildClassesComparing(keys, states: [state, state]) else {
+    Issue.record("content-aware build must succeed")
+    return
+  }
+  #expect(built.classCount == 1)
+  #expect(built.classOf[0] == built.classOf[1])
+}
+
+@Test func differentStateTableContentDoesNotShareOneClass() {
+  let slow = placementState(400, 800_000_000, 30)
+  let fast = placementState(500, 1_000_000_000, 40)
+  let keys = [
+    classKey(efficiency: true, stateOffset: 0, stateCount: 1),
+    classKey(efficiency: true, stateOffset: 1, stateCount: 1),
+  ]
+  guard let built = buildClassesComparing(keys, states: [slow, fast]) else {
+    Issue.record("content-aware build must succeed")
+    return
+  }
+  #expect(built.classCount == 2)
+  #expect(built.classOf[0] != built.classOf[1])
+}
+
+@Test func emptyStateRangesShareOneClassWhateverTheirStoragePositions() {
+  // Empty means the platform supplied no per-state table. Its offset is not
+  // content and cannot be a placement difference.
+  let keys = [
+    classKey(efficiency: true, stateOffset: 0, stateCount: 0),
+    classKey(efficiency: true, stateOffset: 1, stateCount: 0),
+  ]
+  guard let built = buildClassesComparing(keys, states: [placementState(1, 1, 1)]) else {
+    Issue.record("content-aware build must succeed")
+    return
+  }
+  #expect(built.classCount == 1)
 }
 
 @Test func heterogeneousMachineGroupsByEveryPlacementProperty() {
