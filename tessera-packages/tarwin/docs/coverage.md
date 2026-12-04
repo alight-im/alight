@@ -45,7 +45,7 @@ VMGENID aperture test exercises generation rotation, not restored DMA exclusion.
 No hotplug, passthrough or physical
 DMA/ATC evidence. DeviceRoot manager acquisition, native syscall/VM pins,
 IRQ delivery, suspend/wake, hardware storage recovery, production TCP/IP,
-native Ember/MosaicDisplay integration and same-hardware Linux budgets remain open.
+native KMetal/MosaicDisplay integration and same-hardware Linux budgets remain open.
 The [TRFS fixture](../trfs/TRFS.md) is also exercised by the [three-guest
 storage check](../conformance/check-storage-guest.sh). Each guest authenticates and
 checks the intact 4096-byte file page and rejects a changed payload. Its backing

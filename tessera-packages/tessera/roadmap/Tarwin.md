@@ -402,7 +402,7 @@ Privileged operations require a `Resource` handle of the right kind. Resources a
 
 ### 9.5 Entitlements
 
-The kernel enforces entitlements carried in each image's signed entitlement note (section 7.1) at the system calls that create or use the governed objects: dynamic code (`tessera.tir.dynamic`), network endpoints (`tessera.network.client`, `tessera.network.server`), virtualization (`tessera.hypervisor`), real-time scheduling (`tessera.scheduling.realtime`), and the GPU entitlements (`tessera.kmetal.*`), among the complete list in section 25.4. A process's entitlements are the intersection of its executable's and its job's ceiling.
+The kernel enforces entitlements carried in each image's signed entitlement note (section 7.1) at the system calls that create or use the governed objects: dynamic code (`tessera.tir.dynamic`), network endpoints (`tessera.network.client`, `tessera.network.server`), virtualization (`tessera.hypervisor`), real-time scheduling (`tessera.scheduling.realtime`), and the seven exact GPU operation entitlements of section 25.4. A process's entitlements are the intersection of its executable's and its job's ceiling.
 
 ### 9.6 Signals and waiting
 

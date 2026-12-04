@@ -84,7 +84,7 @@ public enum TrackedServiceSubmission: Equatable {
 /// storage, so reply, cancellation and expiry do not scan unrelated calls and
 /// no outcome allocates.
 public struct ActiveServiceCalls<CPU: DirectSwitchCPU & ~Copyable>: ~Copyable {
-  private let slots: UnsafeMutableBufferPointer<ActiveServiceCallSlot<CPU>>
+  private let slots: IPCPinnedSlab<ActiveServiceCallSlot<CPU>>
   private var freeHead = -1
   private var heapCount = 0
   /// Occupied slots, including a reservation for the direct switch currently
@@ -95,11 +95,15 @@ public struct ActiveServiceCalls<CPU: DirectSwitchCPU & ~Copyable>: ~Copyable {
   /// reported that a call ended (a reply, an expiry, a cancellation).
   public private(set) var lastEndedService: UInt64 = 0
 
+  // Invariant: `slots` is pinned storage that outlives this table and is
+  // never touched outside it; each element is already initialized by the
+  // caller as an `ActiveServiceCallSlot`.
   public init?(slots: UnsafeMutableBufferPointer<ActiveServiceCallSlot<CPU>>) {
-    guard slots.count != 0, slots.baseAddress != nil else { return nil }
-    self.slots = slots
+    let hasBase = unsafe slots.baseAddress != nil
+    guard slots.count != 0, hasBase else { return nil }
+    unsafe self.slots = IPCPinnedSlab(slots)
     for index in slots.indices {
-      slots[index].nextFree = index + 1 == slots.count ? -1 : index + 1
+      unsafe slots[index].nextFree = index + 1 == slots.count ? -1 : index + 1
     }
     freeHead = 0
   }
@@ -376,7 +380,7 @@ public struct ActiveServiceCalls<CPU: DirectSwitchCPU & ~Copyable>: ~Copyable {
     notify: (UnsafePointer<ObjectHeader>) -> Void
   ) -> TrackedServiceSubmission {
     var transfers = NoServicePageTransfers()
-    return submitTracked(
+    return unsafe submitTracked(
       service: service, pair: &pair, from: end, transaction: transaction, deadline: deadline,
       now: now, cpu: &cpu, waiters: &waiters, message: message, replyTo: area,
       sender: &sender, receiver: &receiver, transfers: &transfers,
@@ -399,7 +403,7 @@ public struct ActiveServiceCalls<CPU: DirectSwitchCPU & ~Copyable>: ~Copyable {
     case .noSpace: return .noSpace
     case .reserved(let reservation):
       let submission = withUnsafeMutablePointer(to: &receiver) { peer in
-        waiters.submitCall(
+        unsafe waiters.submitCall(
           service: service, pair: &pair, from: end,
           transaction: transaction, deadline: deadline, now: now, cpu: &cpu,
           message: message, replyTo: area, sender: &sender, peer: peer,
@@ -436,7 +440,7 @@ public struct ActiveServiceCalls<CPU: DirectSwitchCPU & ~Copyable>: ~Copyable {
     notify: (UnsafePointer<ObjectHeader>) -> Void = { _ in }
   ) -> ActiveServiceReply {
     withUnsafeMutablePointer(to: &receiver) {
-      reply(
+      unsafe reply(
         service: service, transaction: transaction, channel: &channel, now: now, cpu: &cpu,
         message: message, sender: &sender, peer: $0, invalidate: invalidate, retire: retire,
         notify: notify)
@@ -453,7 +457,7 @@ public struct ActiveServiceCalls<CPU: DirectSwitchCPU & ~Copyable>: ~Copyable {
     notify: (UnsafePointer<ObjectHeader>) -> Void = { _ in }
   ) -> ActiveServiceReply {
     withUnsafeMutablePointer(to: &receiver) {
-      reply(
+      unsafe reply(
         service: service, transaction: transaction, channel: &channel, now: now, cpu: &cpu,
         message: message, sender: &sender, peer: $0, transfers: &transfers,
         invalidate: invalidate, retire: retire, notify: notify)
@@ -470,7 +474,7 @@ public struct ActiveServiceCalls<CPU: DirectSwitchCPU & ~Copyable>: ~Copyable {
     notify: (UnsafePointer<ObjectHeader>) -> Void = { _ in }
   ) -> ActiveServiceReply {
     var parked: CPU.Receiver? = nil
-    return reply(
+    return unsafe reply(
       service: service, transaction: transaction, channel: &channel, now: now, cpu: &cpu,
       message: message, sender: &sender, peer: peer, wait: false, parked: &parked,
       invalidate: invalidate, retire: retire, notify: notify)
@@ -487,7 +491,7 @@ public struct ActiveServiceCalls<CPU: DirectSwitchCPU & ~Copyable>: ~Copyable {
     notify: (UnsafePointer<ObjectHeader>) -> Void = { _ in }
   ) -> ActiveServiceReply {
     var parked: CPU.Receiver? = nil
-    return reply(
+    return unsafe reply(
       service: service, transaction: transaction, channel: &channel, now: now, cpu: &cpu,
       message: message, sender: &sender, peer: peer, transfers: &transfers,
       wait: false, parked: &parked, invalidate: invalidate, retire: retire, notify: notify)
@@ -508,18 +512,21 @@ public struct ActiveServiceCalls<CPU: DirectSwitchCPU & ~Copyable>: ~Copyable {
       let index = indexOf(service: service.service, transaction: transaction),
       slots[index].call != nil
     else { return .notFound }
-    let blocked =
-      if let peer {
-        slots[index].call!.replyWouldBlock(
-          transaction: transaction, channel: channel, now: now, cpu: &cpu,
-          message: message, sender: sender, receiver: peer.pointee)
-      } else {
-        slots[index].call!.replyWouldBlock(
-          transaction: transaction, channel: channel, now: now, cpu: &cpu,
-          message: message, sender: sender)
-      }
+    // Invariant: `peer` is nil or a live caller handle table whose lock the
+    // composition holds across this reply; `retire` and `notify` receive only
+    // live pinned kernel object headers.
+    let blocked: Bool
+    if let peer = unsafe peer {
+      blocked = unsafe slots[index].call!.replyWouldBlock(
+        transaction: transaction, channel: channel, now: now, cpu: &cpu,
+        message: message, sender: sender, receiver: peer.pointee)
+    } else {
+      blocked = slots[index].call!.replyWouldBlock(
+        transaction: transaction, channel: channel, now: now, cpu: &cpu,
+        message: message, sender: sender)
+    }
     if blocked { return .wouldBlock }
-    let delivered = slots[index].call!.reply(
+    let delivered = unsafe slots[index].call!.reply(
       transaction: transaction, channel: &channel, now: now, cpu: &cpu,
       message: message, sender: &sender, peer: peer, transfers: &transfers,
       wait: wait, parked: &parked, invalidate: invalidate, retire: retire, notify: notify)
@@ -552,18 +559,21 @@ public struct ActiveServiceCalls<CPU: DirectSwitchCPU & ~Copyable>: ~Copyable {
       let index = indexOf(service: service.service, transaction: transaction),
       slots[index].call != nil
     else { return .notFound }
-    let blocked =
-      if let peer {
-        slots[index].call!.replyWouldBlock(
-          transaction: transaction, channel: channel, now: now, cpu: &cpu,
-          message: message, sender: sender, receiver: peer.pointee)
-      } else {
-        slots[index].call!.replyWouldBlock(
-          transaction: transaction, channel: channel, now: now, cpu: &cpu,
-          message: message, sender: sender)
-      }
+    // Invariant: `peer` is nil or a live caller handle table whose lock the
+    // composition holds across this reply; `retire` and `notify` receive only
+    // live pinned kernel object headers.
+    let blocked: Bool
+    if let peer = unsafe peer {
+      blocked = unsafe slots[index].call!.replyWouldBlock(
+        transaction: transaction, channel: channel, now: now, cpu: &cpu,
+        message: message, sender: sender, receiver: peer.pointee)
+    } else {
+      blocked = slots[index].call!.replyWouldBlock(
+        transaction: transaction, channel: channel, now: now, cpu: &cpu,
+        message: message, sender: sender)
+    }
     if blocked { return .wouldBlock }
-    let delivered = slots[index].call!.reply(
+    let delivered = unsafe slots[index].call!.reply(
       transaction: transaction, channel: &channel, now: now, cpu: &cpu,
       message: message, sender: &sender, peer: peer, wait: wait, parked: &parked,
       invalidate: invalidate, retire: retire, notify: notify)

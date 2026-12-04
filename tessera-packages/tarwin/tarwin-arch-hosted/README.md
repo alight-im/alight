@@ -851,7 +851,13 @@ runs against the hosted model (decision AH-074):
   `saveExtendedUnits` clears the user's units from the live registers and
   `restoreExtendedUnits` makes them exact again, and the first-use trap's
   `enableExtendedVector` confirms the enablement the machine modelled when
-  the trap was taken.
+  the trap was taken. `HostedSchedulerFrequencyHardware` is the heart's
+  `SchedulerFrequencyHardware` over the machine's cluster frequency model —
+  an accepted point's effective time is the machine's exact answer and a
+  refusal to a cluster the machine does not have is the hardware's no — and
+  `HostedInterruptMask` is the preemption measurement's
+  `PreemptionMaskSource`, the CPU's complete prior mask state travelling as
+  the token (section 12.9).
 - `TarwinArchHostedDevice`: `HostedPCIConfigurationAccess` as tarwin-device's
   `PciEnumerationAccess`, `HostedPCIEnumeration`, which runs tarwin-device's
   own ECAM walk, function probe and isolation-group input over the hosted PCI
