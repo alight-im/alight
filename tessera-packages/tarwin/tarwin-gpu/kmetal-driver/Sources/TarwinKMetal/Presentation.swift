@@ -1,18 +1,18 @@
 /// What a presentation shows on its drawable.
-public enum EmberPresentSource: Equatable {
+public enum KMetalPresentSource: Equatable {
   /// Fill with one little-endian BGRA8 color.
   case clear(UInt32)
   /// Copy a texture of the same context and size.
-  case texture(EmberTexture)
+  case texture(KMetalTexture)
 }
 
 /// What a family backend is asked to put on the drawable.
-public enum EmberBackendSource: Equatable {
+public enum KMetalBackendSource: Equatable {
   case clear(UInt32)
   case binding(UInt64)
 }
 
-public enum EmberBackendSubmission: Equatable {
+public enum KMetalBackendSubmission: Equatable {
   /// The command was published under this nonzero queue-local serial.
   case accepted(serial: UInt64)
   /// Definitely not submitted; the queue is intact.
@@ -21,7 +21,7 @@ public enum EmberBackendSubmission: Equatable {
   case fault
 }
 
-public enum EmberBackendEvent: Equatable {
+public enum KMetalBackendEvent: Equatable {
   case none
   /// The GPU finished exactly this work.
   case rendered(serial: UInt64)
@@ -36,13 +36,13 @@ public enum EmberBackendEvent: Equatable {
 /// It encodes for one device family's contract and moves bytes; every rule
 /// of the API is enforced above it and every device-visible rule again by
 /// the driver beneath it.
-public protocol EmberPresentationBackend: ~Copyable {
+public protocol KMetalPresentationBackend: ~Copyable {
   var width: UInt32 { get }
   var height: UInt32 { get }
   mutating func submit(
-    process: UInt64, epoch: UInt64, now: UInt64, deadline: UInt64, source: EmberBackendSource
-  ) -> EmberBackendSubmission
-  mutating func poll() -> EmberBackendEvent
+    process: UInt64, epoch: UInt64, now: UInt64, deadline: UInt64, source: KMetalBackendSource
+  ) -> KMetalBackendSubmission
+  mutating func poll() -> KMetalBackendEvent
   /// Stop using the queue. Outstanding resources stay owned until drained.
   mutating func revoke()
   /// The queue's shared event reached `value`: exactly the work that was
@@ -52,12 +52,12 @@ public protocol EmberPresentationBackend: ~Copyable {
   mutating func eventAdvanced(to value: UInt64)
 }
 
-extension EmberPresentationBackend where Self: ~Copyable {
+extension KMetalPresentationBackend where Self: ~Copyable {
   public mutating func eventAdvanced(to value: UInt64) {}
 }
 
 /// One submitted frame.
-public struct EmberFrame: Equatable {
+public struct KMetalFrame: Equatable {
   public let serial: UInt64
   /// The point of the queue's shared event that this frame's GPU completion
   /// reaches.
@@ -66,7 +66,7 @@ public struct EmberFrame: Equatable {
   public let deadline: UInt64
 }
 
-public enum EmberPresentRefusal: Equatable {
+public enum KMetalPresentRefusal: Equatable {
   /// The context's epoch ended.
   case contextLost
   /// The context is not the one this queue or source belongs to.
@@ -83,22 +83,22 @@ public enum EmberPresentRefusal: Equatable {
   case queueLost
 }
 
-public enum EmberPresentResult: Equatable {
-  case submitted(EmberFrame)
-  case refused(EmberPresentRefusal)
+public enum KMetalPresentResult: Equatable {
+  case submitted(KMetalFrame)
+  case refused(KMetalPresentRefusal)
 }
 
-public enum EmberPresentationEvent: Equatable {
+public enum KMetalPresentationEvent: Equatable {
   case none
   /// The GPU finished the frame and the compositor now owns it. `late` is
   /// true when that happened after the frame's deadline: a performance miss,
   /// never a reason to drop or reorder.
-  case gpuCompleted(EmberFrame, late: Bool)
+  case gpuCompleted(KMetalFrame, late: Bool)
   /// The compositor released the frame; the drawable can be presented again.
-  case released(EmberFrame)
+  case released(KMetalFrame)
   /// The frame failed explicitly. Its timeline point is failed and the queue
   /// is lost; its memory stays owned until `retire`.
-  case failed(EmberFrame)
+  case failed(KMetalFrame)
   /// The queue failed with no frame whose GPU completion was outstanding.
   case queueLost
 }
@@ -110,7 +110,7 @@ public enum EmberPresentationEvent: Equatable {
 ///
 /// API-visible state is validated before anything is encoded (section 5);
 /// the backend's driver validates the command again.
-public struct EmberPresentationQueue<Backend: EmberPresentationBackend & ~Copyable>: ~Copyable {
+public struct KMetalPresentationQueue<Backend: KMetalPresentationBackend & ~Copyable>: ~Copyable {
   private enum Flight: Equatable { case idle, onGpu, withCompositor, failed }
 
   public let process: UInt64
@@ -119,20 +119,20 @@ public struct EmberPresentationQueue<Backend: EmberPresentationBackend & ~Copyab
   private let lowLatency: Bool
   private var backend: Backend
   private var flight = Flight.idle
-  private var frame: EmberFrame?
-  private var source: EmberTexture?
+  private var frame: KMetalFrame?
+  private var source: KMetalTexture?
   private var lost = false
   /// The timeline of this queue's GPU completions.
-  public private(set) var event: EmberSharedEvent
+  public private(set) var event: KMetalSharedEvent
 
   /// Create a queue in a live context that holds the render class. A
   /// low-latency queue also needs the low-latency presentation class.
   public init?(
-    context: borrowing EmberContext, backend: consuming Backend, lowLatency: Bool = false,
-    event: EmberSharedEvent = EmberSharedEvent()
+    context: borrowing KMetalContext, backend: consuming Backend, lowLatency: Bool = false,
+    event: KMetalSharedEvent = KMetalSharedEvent()
   ) {
     let operations =
-      EmberOperation.render | (lowLatency ? EmberOperation.lowLatencyPresent : 0)
+      KMetalOperation.render | (lowLatency ? KMetalOperation.lowLatencyPresent : 0)
     guard context.acceptsWork, context.permits(operations), backend.width != 0,
       backend.height != 0
     else { return nil }
@@ -148,33 +148,33 @@ public struct EmberPresentationQueue<Backend: EmberPresentationBackend & ~Copyab
   public var height: UInt32 { backend.height }
   public var isLost: Bool { lost }
   /// The frame in flight, or the failed frame whose resources await `retire`.
-  public var outstanding: EmberFrame? { frame }
+  public var outstanding: KMetalFrame? { frame }
   /// True when the client owns the drawable.
   public var drawableAvailable: Bool { !lost && flight == .idle }
 
   /// Submit one frame with the deadline of the caller's presentation work
   /// interval. `now` is the monotonic clock of the same domain.
   public mutating func present(
-    _ presentSource: EmberPresentSource, deadline: UInt64, now: UInt64,
-    context: borrowing EmberContext, textures: inout EmberTextureTable
-  ) -> EmberPresentResult {
+    _ presentSource: KMetalPresentSource, deadline: UInt64, now: UInt64,
+    context: borrowing KMetalContext, textures: inout KMetalTextureTable
+  ) -> KMetalPresentResult {
     guard context.process == process, context.id == self.context, context.epoch == epoch
     else { return .refused(.wrongContext) }
     guard context.acceptsWork else { return .refused(.contextLost) }
     guard !lost else { return .refused(.queueLost) }
     let operations =
-      EmberOperation.render | (lowLatency ? EmberOperation.lowLatencyPresent : 0)
+      KMetalOperation.render | (lowLatency ? KMetalOperation.lowLatencyPresent : 0)
     guard context.permits(operations) else { return .refused(.missingOperationClass) }
     guard flight == .idle else { return .refused(.drawableBusy) }
     guard now < deadline else { return .refused(.deadlinePassed) }
 
-    let backendSource: EmberBackendSource
-    var texture: EmberTexture?
+    let backendSource: KMetalBackendSource
+    var texture: KMetalTexture?
     switch presentSource {
     case .clear(let color): backendSource = .clear(color)
     case .texture(let reference):
       guard let description = textures.resolve(reference, context: context),
-        description.usage & EmberTextureUsage.presentSource != 0,
+        description.usage & KMetalTextureUsage.presentSource != 0,
         description.width == backend.width, description.height == backend.height
       else { return .refused(.invalidSource) }
       backendSource = .binding(description.binding)
@@ -189,7 +189,7 @@ public struct EmberPresentationQueue<Backend: EmberPresentationBackend & ~Copyab
       process: process, epoch: epoch, now: now, deadline: deadline, source: backendSource)
     {
     case .accepted(let serial):
-      let submitted = EmberFrame(serial: serial, signalValue: point, deadline: deadline)
+      let submitted = KMetalFrame(serial: serial, signalValue: point, deadline: deadline)
       frame = submitted
       source = texture
       flight = .onGpu
@@ -201,7 +201,7 @@ public struct EmberPresentationQueue<Backend: EmberPresentationBackend & ~Copyab
     case .fault:
       // Whether the device saw the command is unknown. The point fails so
       // nothing waits on it, and the source stays referenced until retire.
-      frame = EmberFrame(serial: 0, signalValue: point, deadline: deadline)
+      frame = KMetalFrame(serial: 0, signalValue: point, deadline: deadline)
       source = texture
       fail(point)
       flight = .failed
@@ -223,7 +223,7 @@ public struct EmberPresentationQueue<Backend: EmberPresentationBackend & ~Copyab
     if event.fail(point) { backend.eventAdvanced(to: point) }
   }
 
-  private mutating func lose(_ textures: inout EmberTextureTable) -> EmberPresentationEvent {
+  private mutating func lose(_ textures: inout KMetalTextureTable) -> KMetalPresentationEvent {
     lost = true
     backend.revoke()
     guard let current = frame, flight == .onGpu else {
@@ -238,8 +238,8 @@ public struct EmberPresentationQueue<Backend: EmberPresentationBackend & ~Copyab
   /// Take at most one completion. `now` is the monotonic clock of the
   /// deadline's domain.
   public mutating func poll(
-    now: UInt64, textures: inout EmberTextureTable
-  ) -> EmberPresentationEvent {
+    now: UInt64, textures: inout KMetalTextureTable
+  ) -> KMetalPresentationEvent {
     guard !lost else { return .none }
     switch backend.poll() {
     case .none: return .none
@@ -272,7 +272,7 @@ public struct EmberPresentationQueue<Backend: EmberPresentationBackend & ~Copyab
 
   /// The context's epoch ended. The frame in flight fails on its timeline
   /// and the queue is lost; nothing is reused until `retire`.
-  public mutating func epochEnded(textures: inout EmberTextureTable) -> EmberPresentationEvent {
+  public mutating func epochEnded(textures: inout KMetalTextureTable) -> KMetalPresentationEvent {
     guard !lost else { return .none }
     return lose(&textures)
   }
@@ -281,7 +281,7 @@ public struct EmberPresentationQueue<Backend: EmberPresentationBackend & ~Copyab
   /// and compositor sampling drained. Returns false while anything is still
   /// in use or the queue is healthy.
   public mutating func retire(
-    textures: inout EmberTextureTable, drained: () -> Bool
+    textures: inout KMetalTextureTable, drained: () -> Bool
   ) -> Bool {
     guard lost, drained() else { return false }
     if let texture = source { textures.release(texture) }
@@ -296,14 +296,14 @@ public struct EmberPresentationQueue<Backend: EmberPresentationBackend & ~Copyab
   public mutating func withBackend<R>(_ body: (inout Backend) -> R) -> R { body(&backend) }
 }
 
-extension EmberPresentationQueue where Backend: ~Copyable {
+extension KMetalPresentationQueue where Backend: ~Copyable {
   /// A queue whose shared event is exported: the event starts at the value
   /// the fence holds, so the two are one timeline from the first frame.
-  public init?<Base: EmberPresentationBackend & ~Copyable, Fence: EmberEventFence & ~Copyable>(
-    context: borrowing EmberContext, exporting backend: consuming Backend,
+  public init?<Base: KMetalPresentationBackend & ~Copyable, Fence: KMetalEventFence & ~Copyable>(
+    context: borrowing KMetalContext, exporting backend: consuming Backend,
     lowLatency: Bool = false
-  ) where Backend == EmberExportedPresentation<Base, Fence> {
-    let event = EmberSharedEvent(initialValue: backend.fenceValue)
+  ) where Backend == KMetalExportedPresentation<Base, Fence> {
+    let event = KMetalSharedEvent(initialValue: backend.fenceValue)
     self.init(context: context, backend: backend, lowLatency: lowLatency, event: event)
   }
 }

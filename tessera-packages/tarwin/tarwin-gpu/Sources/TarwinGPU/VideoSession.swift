@@ -1,7 +1,7 @@
 import TarwinObject
 
 /// Explicit video session operation class. Decode and encode are separate
-/// operations because Ember entitles them separately; neither is implied by
+/// operations because KMetal entitles them separately; neither is implied by
 /// render, compute or a family codec capability.
 public enum GpuVideoSessionKind: Equatable {
   case decode

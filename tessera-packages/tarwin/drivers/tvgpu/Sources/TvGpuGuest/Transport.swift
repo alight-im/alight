@@ -3,7 +3,7 @@
 /// single initialization before publishing either ring to its peer.
 public enum TvGpuTransportLayout {
   public static let commandSlotBytes = 64
-  /// The version-1 semantic receipt record is 32 bytes. Ember's user-mode
+  /// The version-1 semantic receipt record is 32 bytes. KMetal's user-mode
   /// queue transport carries it in a fixed 64-byte slot with the trailing
   /// 32 bytes reserved zero; receivers reject nonzero padding before parsing.
   public static let receiptPayloadBytes = 32

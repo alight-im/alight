@@ -1,5 +1,5 @@
-import Ember
-import EmberTvGpu
+import TarwinKMetal
+import TarwinKMetalTvGpu
 import GuestPlatform
 import GuestSuite
 import KCore
@@ -129,7 +129,7 @@ private func withAccounting(
   destroy(&context, sibling)
 }
 
-private func emberEntitlement() -> UInt64 { TarwinEntitlement.ember(0) ?? 0 }
+private func kmetalEntitlement() -> UInt64 { TarwinEntitlement.ember(0) ?? 0 }
 
 /// One Memory, DmaBuffer and IommuDomain object: what a system-memory GPU
 /// allocation is composed from.
@@ -1448,7 +1448,7 @@ private func negotiate(context: UInt64, epoch: UInt64, client: UInt64, device: U
 }
 
 private func queueValidation(_ context: inout CaseContext) {
-  let render = emberEntitlement()
+  let render = kmetalEntitlement()
   withAccounting(&context, entitlements: render) { context, client, driver, tree, _, _, _ in
     let slots = UnsafeMutableBufferPointer<GpuContextSlot>.allocate(capacity: 1)
     slots.initialize(repeating: GpuContextSlot())
@@ -1740,7 +1740,7 @@ private func userModeQueues(_ context: inout CaseContext) {
 // MARK: - gpu.presentation-deadline
 
 private func presentationDeadline(_ context: inout CaseContext) {
-  let render = emberEntitlement()
+  let render = kmetalEntitlement()
   withAccounting(&context, entitlements: render) { context, client, _, tree, child, _, _ in
     let slots = UnsafeMutableBufferPointer<GpuContextSlot>.allocate(capacity: 1)
     slots.initialize(repeating: GpuContextSlot())
@@ -1857,14 +1857,14 @@ private func pixel(_ memory: UnsafeMutableRawBufferPointer, _ index: Int) -> UIn
     | UInt32(memory[index &* 4 &+ 2]) << 16 | UInt32(memory[index &* 4 &+ 3]) << 24
 }
 
-/// Ember on the paravirtual GPU (milestone W4's exit). An Ember client on one
-/// processor presents through the `tessera.tvgpu` queue pair; the device
+/// The KMetal driver contract on the paravirtual GPU (milestone W4's exit,
+/// decision GP-062). A client of the contract on one processor presents through the `tessera.tvgpu` queue pair; the device
 /// model and the compositor path run on another. The only things the two
 /// share are the rings, the doorbell and interrupt edges, and the pixel
 /// memory the grant names. The kernel side of the same frames (the charged
 /// memory, the context, the frame's work interval and its fence) runs beside
 /// the client, as the driver's completion handling would.
-private func emberOnParavirtualGpu(_ context: inout CaseContext) {
+private func kmetalOnParavirtualGpu(_ context: inout CaseContext) {
   guard context.actors >= 2 else {
     return context.fail("the device model needs a processor of its own")
   }
@@ -1884,8 +1884,8 @@ private func emberOnParavirtualGpu(_ context: inout CaseContext) {
   let sourcePixels = block(Int(width * height * 4))
   let output = block(outputSide * outputSide * 4, fill: 0xcc)
   let scratch = [block(64), block(64), block(64), block(64)]
-  let textureSlots = UnsafeMutableBufferPointer<EmberTextureSlot>.allocate(capacity: 4)
-  textureSlots.initialize(repeating: EmberTextureSlot())
+  let textureSlots = UnsafeMutableBufferPointer<KMetalTextureSlot>.allocate(capacity: 4)
+  textureSlots.initialize(repeating: KMetalTextureSlot())
   let contextSlots = UnsafeMutableBufferPointer<GpuContextSlot>.allocate(capacity: 1)
   contextSlots.initialize(repeating: GpuContextSlot())
   let workers = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: 1)
@@ -1906,7 +1906,7 @@ private func emberOnParavirtualGpu(_ context: inout CaseContext) {
     fenceCells.deinitialize()
     fenceCells.deallocate()
   }
-  let render = emberEntitlement()
+  let render = kmetalEntitlement()
   withAccounting(&context, entitlements: render, footprint: 1 << 30) {
     context, client, driver, tree, child, _, _ in
     let process = client.member.id
@@ -1968,7 +1968,7 @@ private func emberOnParavirtualGpu(_ context: inout CaseContext) {
       "the driver's completion thread joins the presentation work interval")
 
     // The paravirtual GPU: negotiation, the two ends of the queue pair, the
-    // surface grant, the device lane, and Ember's backend over the guest end.
+    // surface grant, the device lane, and the contract's backend over the guest end.
     guard
       let negotiation = negotiate(
         context: proof.context, epoch: epoch, client: process, device: proof.device),
@@ -1985,17 +1985,17 @@ private func emberOnParavirtualGpu(_ context: inout CaseContext) {
       var lane = TvGpuSoftwareDeviceLane(
         surface: surface, endpoint: device, identity: identity, commandScratch: scratch[2],
         completionScratch: scratch[3]),
-      let backend = EmberTvGpuPresentation(
+      let backend = KMetalTvGpuPresentation(
         grant: grant, endpoint: guest, commandScratch: scratch[0], receiptScratch: scratch[1],
         doorbell: SharedDoorbell()),
-      let ember = EmberContext(
+      let kmetal = KMetalContext(
         process: process, adapter: 44, id: proof.context, epoch: epoch,
-        operations: EmberOperation.render),
-      var queue = EmberPresentationQueue(context: ember, backend: backend),
-      var textures = EmberTextureTable(slots: textureSlots),
+        operations: KMetalOperation.render),
+      var queue = KMetalPresentationQueue(context: kmetal, backend: backend),
+      var textures = KMetalTextureTable(slots: textureSlots),
       let texture = textures.create(
-        context: ember, binding: binding, width: width, height: height,
-        usage: EmberTextureUsage.presentSource)
+        context: kmetal, binding: binding, width: width, height: height,
+        usage: KMetalTextureUsage.presentSource)
     else { return context.fail("the paravirtual GPU could not be set up") }
 
     resetSharedEdges()
@@ -2082,7 +2082,7 @@ private func emberOnParavirtualGpu(_ context: inout CaseContext) {
         }
       }
 
-      // The Ember client, and beside it the kernel's bookkeeping for each
+      // The contract's client, and beside it the kernel's bookkeeping for each
       // frame.
       var edges: UInt32 = 0
       func awaitInterrupt() -> Bool {
@@ -2117,7 +2117,7 @@ private func emberOnParavirtualGpu(_ context: inout CaseContext) {
         let deadline = now &+ 1_000_000
         // Refused before anything is encoded: no command, no doorbell.
         let bellsBefore = doorbellEdges.loadAcquire()
-        if queue.present(.clear(1), deadline: now, now: now, context: ember, textures: &textures)
+        if queue.present(.clear(1), deadline: now, now: now, context: kmetal, textures: &textures)
           != .refused(.deadlinePassed) || doorbellEdges.loadAcquire() != bellsBefore
         {
           refusedQuietly = false
@@ -2131,7 +2131,7 @@ private func emberOnParavirtualGpu(_ context: inout CaseContext) {
             client: client, tree: tree),
           case .submitted(let frame) = queue.present(
             textured ? .texture(texture) : .clear(color), deadline: deadline, now: now,
-            context: ember, textures: &textures)
+            context: kmetal, textures: &textures)
         else {
           clientSound = false
           break
@@ -2148,7 +2148,7 @@ private func emberOnParavirtualGpu(_ context: inout CaseContext) {
         }
         if scheduler.boost != 5 { fenceExact = false }
         if queue.present(
-          .clear(0), deadline: deadline, now: now, context: ember, textures: &textures)
+          .clear(0), deadline: deadline, now: now, context: kmetal, textures: &textures)
           != .refused(.drawableBusy)
         {
           busyRefused = false
@@ -2224,7 +2224,7 @@ private func emberOnParavirtualGpu(_ context: inout CaseContext) {
         deviceStall.storeRelease(1)
         let now = tick()
         if case .submitted(let frame) = queue.present(
-          .clear(0xffff_ffff), deadline: now &+ 10, now: now, context: ember, textures: &textures),
+          .clear(0xffff_ffff), deadline: now &+ 10, now: now, context: kmetal, textures: &textures),
           awaitInterrupt()
         {
           failedExplicitly =
@@ -2239,7 +2239,7 @@ private func emberOnParavirtualGpu(_ context: inout CaseContext) {
           lostAfterFailure =
             queue.isLost
             && queue.present(
-              .clear(0), deadline: now &+ 1_000_000_000, now: tick(), context: ember,
+              .clear(0), deadline: now &+ 1_000_000_000, now: tick(), context: kmetal,
               textures: &textures) == .refused(.queueLost) && queue.outstanding == frame
           retiredOnlyWhenDrained =
             !queue.retire(textures: &textures, drained: { false })
@@ -2307,6 +2307,6 @@ public func gpuCases() -> [GuestCase] {
     GuestCase("gpu.address-spaces") { context in addressSpaces(&context) },
     GuestCase("gpu.user-mode-queues") { context in userModeQueues(&context) },
     GuestCase("gpu.presentation-deadline") { context in presentationDeadline(&context) },
-    GuestCase("device.ember-paravirtual-gpu") { context in emberOnParavirtualGpu(&context) },
+    GuestCase("device.ember-paravirtual-gpu") { context in kmetalOnParavirtualGpu(&context) },
   ]
 }

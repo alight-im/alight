@@ -47,7 +47,7 @@ public enum TvGpuRevocationCause: Equatable, Sendable {
   }
 }
 
-/// Address classes use Ember's memory-model names. `.none` is exact for a
+/// Address classes use KMetal's memory-model names. `.none` is exact for a
 /// command or transport fault that has no faulting address; it is not an
 /// unknown or omitted address class.
 public enum TvGpuFaultAddressClass: UInt8, Sendable {

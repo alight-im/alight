@@ -1,10 +1,10 @@
 #!/bin/sh
 # Boot the conformance guest on aarch64, x64 and rv64 under QEMU with a plan of
-# its on-target GPU cases (§22, the §34.1 GPU suite) and Ember on the
-# paravirtual GPU (milestone W4), and score every capture with the adapter's
+# its on-target GPU cases (§22, the §34.1 GPU suite) and the KMetal driver
+# contract on the paravirtual GPU (milestone W4), and score every capture with the adapter's
 # transcript parser and the controller's checkers (guest/run-plan.sh). The
-# cross-processor cases (fence waiters, the queue transport, Ember's device
-# model) need at least two processors.
+# cross-processor cases (fence waiters, the queue transport, the paravirtual GPU's
+# device model) need at least two processors.
 #
 # `gpu.doorbell-revocation` needs more of the machine. A doorbell page is
 # write-only only over a device model that takes every access (decision

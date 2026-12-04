@@ -1,0 +1,53 @@
+# kmetal-driver
+
+The Tarwin side of KMetal's driver contract (Tarwin.md section 22, decision
+GP-062), and its backend for the paravirtual GPU. KMetal (`kios/KMetal`) is
+the graphics and accelerator API; a hardware family there reaches the kernel
+through its `Kernel/Tarwin/` adapter, and these modules are what such an
+adapter is written against. Nothing here imports a Kios framework: the
+dependency runs from KMetal to this package, never back.
+
+The rules of the contract are still stated in `tessera/roadmap/Ember.md`,
+under the name this package had before GP-062 (`ember`, types `Ember…`); the
+section numbers below are that document's.
+
+## What is here
+
+- `TarwinKMetal`: contexts and epochs (section 4), textures with drain-gated
+  destruction (sections 3 and 9), shared events as timelines that advance
+  only on exact completion or failure (sections 11 and 12), and serial
+  presentation queues with work-interval deadlines and separate GPU
+  completion and compositor release (sections 13, 14 and 21). API-visible
+  state is validated before anything is encoded (section 5). The target has
+  no dependencies, allocates nothing after setup and compiles for Embedded
+  Swift.
+- `TarwinKMetalTvGpu`: the `tessera.tvgpu` family backend. It encodes
+  MosaicDisplay version 1 commands over the user-mode queue pair of section
+  29.4 through the guest driver's transport in `tarwin/drivers/tvgpu`.
+
+Buffers, command buffers, pipelines, compute, video sessions and capture
+are not implemented here, and no KMetal family in `kios/KMetal` uses these
+modules yet: KMetal has no `tessera.tvgpu` family, so nothing here has run
+beneath KMetal's `MTL4Driver`.
+
+## Evidence
+
+`Tests/TarwinKMetalTests` runs a client of the contract against the
+paravirtual GPU's device model with the shared queue pair as the only
+connection, and checks the pixels the host compositor path produces. It also
+composes Tarwin's fence timeline and device-recovery epochs from
+`tarwin/tarwin-gpu`. This is a hosted test: the guest and device sides run in
+one process, without a booted Tessera guest, a virtual machine, doorbell MMIO
+or interrupts. The conformance guest (`tarwin/conformance/guest`, case
+`device.ember-paravirtual-gpu`) runs the same path on QEMU.
+
+```sh
+nice -n 10 swift test -j 2 --filter TarwinKMetalTests
+sh check-embedded.sh
+```
+
+## Exported shared events
+
+A queue's shared event can be exported as a Tarwin fence (Ember.md sections 11 and 12, decision GP-061). Wrap the family backend in `KMetalExportedPresentation(base:fence:value:)` and make the queue with `KMetalPresentationQueue(context:exporting:)`: the event starts at the value the fence holds, and each time it advances, for the completion or the failure of exactly the work that was given that point, the queue calls the backend's `eventAdvanced(to:)` and the wrapper signals the fence. Submitting, a full ring, an empty poll and the compositor's release do not. A fence that refuses a signal is not signaled again (`fenceLost`).
+
+`tarwin-fence/` is the package `TarwinKMetalFence`: `KMetalTarwinFence` makes the fence with `Fence.create` over a word of memory the driver shares with its device, signals it with `Fence.signal`, and exports it with reduced rights through `Handle.duplicate`. Run `nice -n 10 swift test -j 2 --filter KMetalExportedEventTests` here, `--filter KMetalTarwinFenceTests` in `tarwin-fence/`, and `--filter ExportedEventTests` in `tarwin/tarwin-gpu/gpu-kernel/` for the same queue against the kernel's fence space.

@@ -1,52 +1,52 @@
-import Ember
+import TarwinKMetal
 import XCTest
 
 /// A backend that plays back what a family backend could report, so the
 /// queue's handling of every report is observable without a device.
-struct ScriptedBackend: EmberPresentationBackend {
+struct ScriptedBackend: KMetalPresentationBackend {
   var width: UInt32 = 4
   var height: UInt32 = 4
-  var submissions: [EmberBackendSubmission] = []
-  var events: [EmberBackendEvent] = []
-  var submitted: [EmberBackendSource] = []
+  var submissions: [KMetalBackendSubmission] = []
+  var events: [KMetalBackendEvent] = []
+  var submitted: [KMetalBackendSource] = []
   var revoked = false
   var next: UInt64 = 0
 
   mutating func submit(
-    process: UInt64, epoch: UInt64, now: UInt64, deadline: UInt64, source: EmberBackendSource
-  ) -> EmberBackendSubmission {
+    process: UInt64, epoch: UInt64, now: UInt64, deadline: UInt64, source: KMetalBackendSource
+  ) -> KMetalBackendSubmission {
     submitted.append(source)
     if !submissions.isEmpty { return submissions.removeFirst() }
     next += 1
     return .accepted(serial: next)
   }
-  mutating func poll() -> EmberBackendEvent { events.isEmpty ? .none : events.removeFirst() }
+  mutating func poll() -> KMetalBackendEvent { events.isEmpty ? .none : events.removeFirst() }
   mutating func revoke() { revoked = true }
 }
 
 private func scripted(
-  _ backend: ScriptedBackend = ScriptedBackend(), operations: UInt64 = EmberOperation.render,
+  _ backend: ScriptedBackend = ScriptedBackend(), operations: UInt64 = KMetalOperation.render,
   lowLatency: Bool = false,
   _ body: (
-    inout EmberPresentationQueue<ScriptedBackend>, inout EmberContext, inout EmberTextureTable
+    inout KMetalPresentationQueue<ScriptedBackend>, inout KMetalContext, inout KMetalTextureTable
   ) -> Void
 ) {
-  var slots = [EmberTextureSlot](repeating: EmberTextureSlot(), count: 4)
+  var slots = [KMetalTextureSlot](repeating: KMetalTextureSlot(), count: 4)
   slots.withUnsafeMutableBufferPointer { slots in
-    guard var textures = EmberTextureTable(slots: slots),
-      var context = EmberContext(
+    guard var textures = KMetalTextureTable(slots: slots),
+      var context = KMetalContext(
         process: 5, adapter: 31, id: 44, epoch: 7, operations: operations),
-      var queue = EmberPresentationQueue(
+      var queue = KMetalPresentationQueue(
         context: context, backend: backend, lowLatency: lowLatency)
     else { return XCTFail("queue rejected") }
     body(&queue, &context, &textures)
   }
 }
 
-final class EmberPresentationQueueTests: XCTestCase {
+final class KMetalPresentationQueueTests: XCTestCase {
   func testQueueCreationNeedsALiveContextWithItsOperationClasses() {
-    func creates(_ context: borrowing EmberContext, lowLatency: Bool = false) -> Bool {
-      if let _ = EmberPresentationQueue(
+    func creates(_ context: borrowing KMetalContext, lowLatency: Bool = false) -> Bool {
+      if let _ = KMetalPresentationQueue(
         context: context, backend: ScriptedBackend(), lowLatency: lowLatency)
       {
         return true
@@ -54,7 +54,7 @@ final class EmberPresentationQueueTests: XCTestCase {
       return false
     }
     func valid(epoch: UInt64, operations: UInt64) -> Bool {
-      if let _ = EmberContext(
+      if let _ = KMetalContext(
         process: 5, adapter: 31, id: 44, epoch: epoch, operations: operations)
       {
         return true
@@ -62,15 +62,15 @@ final class EmberPresentationQueueTests: XCTestCase {
       return false
     }
     guard
-      var context = EmberContext(
-        process: 5, adapter: 31, id: 44, epoch: 7, operations: EmberOperation.compute)
+      var context = KMetalContext(
+        process: 5, adapter: 31, id: 44, epoch: 7, operations: KMetalOperation.compute)
     else { return XCTFail() }
     XCTAssertFalse(creates(context), "a compute-only context presented")
     XCTAssertFalse(valid(epoch: 0, operations: 1))
     XCTAssertFalse(valid(epoch: 7, operations: 1 << 20))
     guard
-      var render = EmberContext(
-        process: 5, adapter: 31, id: 45, epoch: 7, operations: EmberOperation.render)
+      var render = KMetalContext(
+        process: 5, adapter: 31, id: 45, epoch: 7, operations: KMetalOperation.render)
     else { return XCTFail() }
     XCTAssertFalse(
       creates(render, lowLatency: true), "a low-latency queue was created without its class")
@@ -89,7 +89,7 @@ final class EmberPresentationQueueTests: XCTestCase {
       guard
         let texture = textures.create(
           context: context, binding: 9, width: 4, height: 4,
-          usage: EmberTextureUsage.presentSource)
+          usage: KMetalTextureUsage.presentSource)
       else { return XCTFail() }
       XCTAssertEqual(
         queue.present(
@@ -109,25 +109,25 @@ final class EmberPresentationQueueTests: XCTestCase {
   func testSourcesMustBelongToTheContextAndFitTheDrawable() {
     scripted { queue, context, textures in
       guard
-        let other = EmberContext(
-          process: 5, adapter: 31, id: 45, epoch: 7, operations: EmberOperation.render),
+        let other = KMetalContext(
+          process: 5, adapter: 31, id: 45, epoch: 7, operations: KMetalOperation.render),
         let foreign = textures.create(
           context: other, binding: 9, width: 4, height: 4,
-          usage: EmberTextureUsage.presentSource),
+          usage: KMetalTextureUsage.presentSource),
         let small = textures.create(
           context: context, binding: 10, width: 2, height: 4,
-          usage: EmberTextureUsage.presentSource),
+          usage: KMetalTextureUsage.presentSource),
         let target = textures.create(
           context: context, binding: 11, width: 4, height: 4,
-          usage: EmberTextureUsage.renderTarget),
+          usage: KMetalTextureUsage.renderTarget),
         let good = textures.create(
           context: context, binding: 12, width: 4, height: 4,
-          usage: EmberTextureUsage.presentSource | EmberTextureUsage.renderTarget)
+          usage: KMetalTextureUsage.presentSource | KMetalTextureUsage.renderTarget)
       else { return XCTFail() }
       XCTAssertNil(
         textures.create(
           context: context, binding: 13, width: 4, height: 4,
-          usage: EmberTextureUsage.presentSource), "the table exceeded its storage")
+          usage: KMetalTextureUsage.presentSource), "the table exceeded its storage")
       XCTAssertNil(textures.resolve(foreign, context: context))
       for bad in [foreign, small, target] {
         XCTAssertEqual(
@@ -144,7 +144,7 @@ final class EmberPresentationQueueTests: XCTestCase {
       guard
         let reused = textures.create(
           context: context, binding: 14, width: 4, height: 4,
-          usage: EmberTextureUsage.presentSource)
+          usage: KMetalTextureUsage.presentSource)
       else { return XCTFail() }
       XCTAssertNotEqual(reused, small)
       XCTAssertNil(textures.resolve(small, context: context), "a stale reference resolved")
@@ -213,7 +213,7 @@ final class EmberPresentationQueueTests: XCTestCase {
       guard
         let texture = textures.create(
           context: context, binding: 9, width: 4, height: 4,
-          usage: EmberTextureUsage.presentSource)
+          usage: KMetalTextureUsage.presentSource)
       else { return XCTFail() }
       XCTAssertEqual(
         queue.present(
