@@ -12,6 +12,11 @@ public final class MacPowerHost: @unchecked Sendable {
   private let sampleSources: () -> [PowerSourceSample]
   private let sampleEnvironment: () -> (UInt32, Bool)
   private let makeSystemPower: @MainActor () -> MacSystemPowerController?
+  /// Process power assertions held for the hosted machine's central policy.
+  /// Use `setActive` on this object rather than taking a second assertion in
+  /// another component; arbitration between independent Tarwin policies belongs
+  /// to the host composition above this serialized power owner.
+  public internal(set) var assertions = MacPowerAssertionController()
   private var tokens: [(NotificationCenter, NSObjectProtocol)] = []
   private var source: CFRunLoopSource?
   private var systemPower: MacSystemPowerController?
@@ -38,6 +43,7 @@ public final class MacPowerHost: @unchecked Sendable {
   deinit { cleanup() }
   private func cleanup() {
     for (center, token) in tokens { center.removeObserver(token) }; tokens.removeAll()
+    assertions.stop()
     if let source { CFRunLoopSourceInvalidate(source); self.source = nil }
     systemPower?.stop()
     systemPower = nil

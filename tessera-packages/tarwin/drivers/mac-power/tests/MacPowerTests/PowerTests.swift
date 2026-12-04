@@ -1,6 +1,7 @@
 import AppKit
 import HostedDeviceWire
 import IOKit.ps
+import IOKit.pwr_mgt
 import MacPowerWire
 @testable import MacPowerHost
 import MacPowerDriver
@@ -232,6 +233,92 @@ final class PowerTests: XCTestCase {
       messageType: MacSystemPowerMessage.canSleep, notificationID: 22)
     XCTAssertEqual(acknowledgements.map { $0.0 }, ["cancel", "allow", "allow"])
     XCTAssertEqual(acknowledgements.map { $0.1 }, [20, 21, 22])
+  }
+
+  func testPowerAssertionsAcquireAndReleaseExactlyOnce() throws {
+    var creates: [(type: String, level: UInt32)] = []
+    var releases: [IOPMAssertionID] = []
+    var nextID = IOPMAssertionID(1)
+    let controller = MacPowerAssertionController(create: { type, level, _, output in
+      creates.append((type as String, UInt32(level)))
+      output.pointee = nextID
+      nextID += 1
+      return kIOReturnSuccess
+    }, release: { id in
+      releases.append(id)
+      return kIOReturnSuccess
+    })
+
+    try controller.setActive(true, kind: .userIdleSystemSleep)
+    try controller.setActive(true, kind: .userIdleSystemSleep)
+    try controller.setActive(true, kind: .userIdleDisplaySleep)
+    XCTAssertTrue(controller.isActive(.userIdleSystemSleep))
+    XCTAssertTrue(controller.isActive(.userIdleDisplaySleep))
+    XCTAssertEqual(creates.count, 2)
+    XCTAssertEqual(creates.map(\.type), ["PreventUserIdleSystemSleep", "PreventUserIdleDisplaySleep"])
+    XCTAssertEqual(creates.map(\.level), [UInt32(kIOPMAssertionLevelOn), UInt32(kIOPMAssertionLevelOn)])
+
+    try controller.setActive(false, kind: .userIdleSystemSleep)
+    try controller.setActive(false, kind: .userIdleSystemSleep)
+    XCTAssertFalse(controller.isActive(.userIdleSystemSleep))
+    XCTAssertEqual(releases, [1])
+    XCTAssertTrue(controller.stop())
+    XCTAssertEqual(releases, [1, 2])
+    XCTAssertEqual(controller.unreleasedCount, 0)
+  }
+
+  func testPowerAssertionFailuresPreserveExactState() throws {
+    var createStatus = IOReturn(17)
+    var releaseStatuses: [IOReturn] = []
+    var releases: [IOPMAssertionID] = []
+    let failedCreate = MacPowerAssertionController(create: { _, _, _, output in
+      output.pointee = 9
+      return createStatus
+    }, release: { id in
+      releases.append(id)
+      return releaseStatuses.isEmpty ? kIOReturnSuccess : releaseStatuses.removeFirst()
+    })
+    XCTAssertThrowsError(try failedCreate.setActive(true, kind: .userIdleSystemSleep)) {
+      XCTAssertEqual($0 as? MacPowerAssertionFailure, .createFailed(17))
+    }
+    XCTAssertFalse(failedCreate.isActive(.userIdleSystemSleep))
+    XCTAssertEqual(failedCreate.unreleasedCount, 0)
+    XCTAssertTrue(releases.isEmpty)
+
+    createStatus = kIOReturnSuccess
+    try failedCreate.setActive(true, kind: .userIdleSystemSleep)
+    releaseStatuses = [23]
+    XCTAssertThrowsError(try failedCreate.setActive(false, kind: .userIdleSystemSleep)) {
+      XCTAssertEqual($0 as? MacPowerAssertionFailure, .releaseFailed(23))
+    }
+    XCTAssertTrue(failedCreate.isActive(.userIdleSystemSleep))
+    XCTAssertEqual(failedCreate.unreleasedCount, 1)
+    XCTAssertEqual(releases, [9])
+
+    try failedCreate.setActive(false, kind: .userIdleSystemSleep)
+    XCTAssertEqual(releases, [9, 9])
+    XCTAssertFalse(failedCreate.isActive(.userIdleSystemSleep))
+    XCTAssertEqual(failedCreate.unreleasedCount, 0)
+  }
+
+  @MainActor func testHostStopReleasesOwnedPowerAssertions() throws {
+    var releases: [IOPMAssertionID] = []
+    let assertions = MacPowerAssertionController(create: { _, _, _, output in
+      output.pointee = 44
+      return kIOReturnSuccess
+    }, release: { id in
+      releases.append(id)
+      return kIOReturnSuccess
+    })
+    try assertions.setActive(true, kind: .userIdleSystemSleep)
+    let (hostChannel, _) = LoopbackChannel.pair()
+    let host = MacPowerHost(
+      channel: hostChannel, sources: { [] }, environment: { (0, false) },
+      systemPower: { nil }, observe: false)
+    host.assertions = assertions
+    host.stop()
+    XCTAssertEqual(releases, [44])
+    XCTAssertEqual(assertions.unreleasedCount, 0)
   }
 
   func testExtendedSystemEventFramesReachDriver() {
