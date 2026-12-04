@@ -61,11 +61,107 @@ public struct FlowPacer: Equatable, Sendable {
   /// Saturating arithmetic: an absurdly small rate delays at most to the
   /// clock ceiling rather than wrapping into the past.
   public mutating func schedule(bytes: UInt32, now: UInt64) -> UInt64 {
-    guard rate > 0, bytes > 0 else { return now }
-    let depart = max(now, next)
-    let gap = UInt64(bytes) &* 1_000_000_000 / rate
-    next = depart > .max - gap ? .max : depart + gap
-    return depart
+    let answer = pacedSchedule(rate: rate, next: next, bytes: bytes, now: now)
+    next = answer.next
+    return answer.departure
+  }
+}
+
+/// The arithmetic of `FlowPacer.schedule` over state stored anywhere. A
+/// disarmed pacer or an empty packet changes nothing, exactly as the inline
+/// pacer does.
+private func pacedSchedule(
+  rate: UInt64, next: UInt64, bytes: UInt32, now: UInt64
+) -> (departure: UInt64, next: UInt64) {
+  guard rate > 0, bytes > 0 else { return (now, next) }
+  let depart = max(now, next)
+  let gap = UInt64(bytes) &* 1_000_000_000 / rate
+  return (depart, depart > .max - gap ? .max : depart + gap)
+}
+
+/// Per-flow pacers in owner-supplied storage (decision NET-084). The keyed
+/// index is a `WordMap`, so setting a rate, scheduling a packet and removing
+/// a flow cost the same however many unrelated flows have state. A full
+/// table refuses new state rather than allocating or evicting silently: the
+/// owning composition either sizes the table for the flows it can carry or
+/// moves it into larger storage. Copies of this value name the same storage.
+///
+/// Each key has two value words: its rate in bytes per second and the next
+/// departure its flow would use if it never idled. Key zero is valid state;
+/// the index's occupancy bit, not the key's value, says whether it is held.
+public struct FlowPacerTable {
+  private let map: WordMap
+
+  /// The largest capacity one table can be formatted with.
+  public static var capacityLimit: Int { WordMap.capacityLimit }
+
+  /// Words of storage a table of `capacity` flows needs; nil when capacity
+  /// is outside `1...capacityLimit`.
+  public static func storageWords(capacity: Int) -> Int? {
+    WordMap.storageWords(capacity: capacity, valueWords: 2)
+  }
+
+  /// Format `storage` as an empty table. Nil when the storage is shorter
+  /// than `storageWords(capacity:)`.
+  public init?(formatting storage: UnsafeMutableBufferPointer<UInt64>, capacity: Int) {
+    guard let map = WordMap(formatting: storage, capacity: capacity, valueWords: 2)
+    else { return nil }
+    self.map = map
+  }
+
+  /// Use `storage` a table was formatted in. Nil when it is not a two-value
+  /// word map that fits the storage.
+  public init?(attaching storage: UnsafeMutableBufferPointer<UInt64>) {
+    guard let map = WordMap(attaching: storage), map.valueWords == 2 else { return nil }
+    self.map = map
+  }
+
+  public var count: Int { map.count }
+  public var capacity: Int { map.capacity }
+  public func contains(_ key: UInt64) -> Bool { map.contains(key) }
+
+  /// Add a disarmed flow. Adding an existing one succeeds without resetting
+  /// its pacing state; false, changing nothing, means the table is full.
+  @discardableResult
+  public func insert(_ key: UInt64) -> Bool {
+    if map.contains(key) { return true }
+    return map.insert(key) != nil
+  }
+
+  /// Remove one flow's state. False when it was absent.
+  @discardableResult
+  public func remove(_ key: UInt64) -> Bool { map.remove(key) }
+
+  /// The rate of a flow present in the table.
+  public func rate(of key: UInt64) -> UInt64? {
+    guard let position = map.position(of: key) else { return nil }
+    return map[position, 0]
+  }
+
+  /// Set the rate of a flow already present. False when it is absent; the
+  /// caller decides whether absence means insertion or no pacing state.
+  @discardableResult
+  public func setRate(_ key: UInt64, bytesPerSecond: UInt64) -> Bool {
+    guard let position = map.position(of: key) else { return false }
+    map[position, 0] = bytesPerSecond
+    return true
+  }
+
+  /// The `notBefore` of one packet on a present flow, advancing exactly the
+  /// state `FlowPacer.schedule` would. Nil means the flow is absent.
+  public func schedule(_ key: UInt64, bytes: UInt32, now: UInt64) -> UInt64? {
+    guard let position = map.position(of: key) else { return nil }
+    let answer = pacedSchedule(
+      rate: map[position, 0], next: map[position, 1], bytes: bytes, now: now)
+    map[position, 1] = answer.next
+    return answer.departure
+  }
+
+  /// Move every flow into `other`, which must be empty and hold at least
+  /// `count`; false, changing nothing, otherwise. This table is empty
+  /// afterwards.
+  public func move(into other: FlowPacerTable) -> Bool {
+    map.move(into: other.map)
   }
 }
 

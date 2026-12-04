@@ -62,6 +62,77 @@ func ipv4MappedAddress(_ ipv4: [UInt8]) -> [UInt8] {
   return NetAddress(ipv4)!.v4Mapped!.bytes
 }
 
+/// The hosted owner of flow-pacer storage (decision NET-084): a
+/// `FlowPacerTable` in words this owns, moved into storage twice the size
+/// when another flow does not fit. A kernel composition sizes the table
+/// once and uses it directly.
+struct FlowPacerMap {
+  private var words: [UInt64]
+
+  init() {
+    words = [UInt64](repeating: 0, count: FlowPacerTable.storageWords(capacity: 16)!)
+    words.withUnsafeMutableBufferPointer { _ = FlowPacerTable(formatting: $0, capacity: 16)! }
+  }
+
+  private mutating func withTable<R>(_ body: (FlowPacerTable) -> R) -> R {
+    words.withUnsafeMutableBufferPointer { body(FlowPacerTable(attaching: $0)!) }
+  }
+
+  private mutating func grow() {
+    let capacity = withTable { $0.capacity * 2 }
+    var larger = [UInt64](repeating: 0, count: FlowPacerTable.storageWords(capacity: capacity)!)
+    let moved = withTable { table in
+      larger.withUnsafeMutableBufferPointer {
+        table.move(into: FlowPacerTable(formatting: $0, capacity: capacity)!)
+      }
+    }
+    precondition(moved, "flow pacers did not fit their larger storage")
+    words = larger
+  }
+
+  /// Insert `key` if absent, growing the hosted storage first when full.
+  mutating func ensure(_ key: UInt64) {
+    if withTable({ $0.insert(key) }) { return }
+    grow()
+    precondition(withTable { $0.insert(key) }, "a doubled pacer table holds every flow plus one")
+  }
+
+  /// Insert `key` if absent, then set its rate. This is the array-form
+  /// equivalent of assigning a whole `FlowPacer` into a dictionary.
+  mutating func setRateEnsured(_ key: UInt64, bytesPerSecond: UInt64) {
+    ensure(key)
+    precondition(
+      withTable({ $0.setRate(key, bytesPerSecond: bytesPerSecond) }),
+      "an ensured pacer accepts its rate")
+  }
+
+  /// Set the rate only of a flow already held, as dictionary subscript
+  /// mutation did for connection pacers.
+  @discardableResult
+  mutating func setRate(_ key: UInt64, bytesPerSecond: UInt64) -> Bool {
+    withTable { $0.setRate(key, bytesPerSecond: bytesPerSecond) }
+  }
+
+  /// Schedule on `key`, creating disarmed state first when absent exactly
+  /// as the dictionary form's `?? FlowPacer()` followed by assignment did.
+  mutating func schedule(_ key: UInt64, bytes: UInt32, now: UInt64) -> UInt64 {
+    ensure(key)
+    guard let departure = withTable({ $0.schedule(key, bytes: bytes, now: now) })
+    else { preconditionFailure("an ensured pacer accepts a packet") }
+    return departure
+  }
+
+  /// Schedule only on a flow already held; nil when absent.
+  mutating func scheduleIfPresent(_ key: UInt64, bytes: UInt32, now: UInt64) -> UInt64? {
+    withTable { $0.schedule(key, bytes: bytes, now: now) }
+  }
+
+  @discardableResult
+  mutating func remove(_ key: UInt64) -> Bool { withTable { $0.remove(key) } }
+
+  mutating func contains(_ key: UInt64) -> Bool { withTable { $0.contains(key) } }
+}
+
 /// Array form of the §15.2 peer record writer.
 func storePeer(
   _ address: [UInt8], port: UInt16, interface: UInt32, to b: UnsafeMutableRawBufferPointer
