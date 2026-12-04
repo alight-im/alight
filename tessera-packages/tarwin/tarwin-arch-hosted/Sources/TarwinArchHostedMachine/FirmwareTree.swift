@@ -50,10 +50,14 @@ public struct HostedFirmwareDevice: Equatable, Sendable {
   /// A device firmware describes but leaves disabled is stated with
   /// `status = "disabled"`.
   public let enabled: Bool
+  /// The domain of the board's power controller the device is in, whose
+  /// reset line is the device's; nil for a device that is always there.
+  public let powerDomain: Int?
 
   public init(
     name: String, compatible: [String], registers: HostedFirmwareRange, line: Int? = nil,
-    trigger: HostedLineTrigger = .level, wakeSource: Bool = false, enabled: Bool = true
+    trigger: HostedLineTrigger = .level, wakeSource: Bool = false, enabled: Bool = true,
+    powerDomain: Int? = nil
   ) {
     self.name = name
     self.compatible = compatible
@@ -62,6 +66,7 @@ public struct HostedFirmwareDevice: Equatable, Sendable {
     self.trigger = trigger
     self.wakeSource = wakeSource
     self.enabled = enabled
+    self.powerDomain = powerDomain
   }
 }
 
@@ -81,12 +86,15 @@ public struct HostedFirmwareDescription: Sendable {
   public var entropySeed: [UInt8]
   /// The CPU the kernel is entered on.
   public var bootCPU: Int
+  /// The board's power and reset controller (`PlatformPower.swift`); nil
+  /// for a board whose devices are always there.
+  public var powerController: HostedFirmwarePowerController?
 
   public init(
     model: String = "Tessera hosted machine", chassis: String? = nil,
     memory: [HostedFirmwareRange], reserved: [HostedFirmwareRange] = [],
     devices: [HostedFirmwareDevice] = [], console: Int? = nil, entropySeed: [UInt8] = [],
-    bootCPU: Int = 0
+    bootCPU: Int = 0, powerController: HostedFirmwarePowerController? = nil
   ) {
     self.model = model
     self.chassis = chassis
@@ -96,6 +104,7 @@ public struct HostedFirmwareDescription: Sendable {
     self.console = console
     self.entropySeed = entropySeed
     self.bootCPU = bootCPU
+    self.powerController = powerController
   }
 }
 
@@ -285,13 +294,20 @@ extension HostedMachine {
   /// or register ranges that overlap among themselves; a reserved range
   /// outside memory or registers inside it; a device with a name or a
   /// compatible string the format cannot hold, or a line the machine does
-  /// not have; a console or a boot CPU that is not there; or a latency
-  /// too long for its property.
+  /// not have; a console or a boot CPU that is not there; a latency
+  /// too long for its property; or a power controller of another machine,
+  /// one whose registers overlap something, or a device in a domain the
+  /// board's controller lacks.
+  ///
+  /// A board with a power controller has it under `/soc`
+  /// (`tessera,hosted-power-controller`, one cell a domain and a reset
+  /// line), and each device in a domain names it in `power-domains` and
+  /// `resets`.
   public func firmwareTree(_ board: HostedFirmwareDescription) -> [UInt8]? {
     guard !board.memory.isEmpty, let memory = disjoint(board.memory),
       let reserved = disjoint(board.reserved), reserved.allSatisfy({ contains(memory, $0) }),
       let registers = disjoint(board.devices.map(\.registers)),
-      disjoint(memory + registers) != nil,
+      let power = firmwarePower(board), disjoint(memory + registers + power) != nil,
       board.bootCPU >= 0, board.bootCPU < cpuCount, isTreeText(board.model),
       board.chassis.map({ isTreeText($0) }) ?? true,
       board.console.map({ $0 >= 0 && $0 < board.devices.count && board.devices[$0].enabled }) ?? true
@@ -368,6 +384,7 @@ extension HostedMachine {
 
     let zoneCount = thermalZoneCount
     let sensorHandle = nextHandle
+    let powerHandle = sensorHandle + 1
     var zones: [HostedThermalZoneDescription] = []
     for zone in 0..<zoneCount {
       guard let description = thermalZone(zone),
@@ -574,7 +591,7 @@ extension HostedMachine {
       tree.end()
     }
 
-    if !board.devices.isEmpty {
+    if !board.devices.isEmpty || board.powerController != nil {
       tree.begin("soc")
       tree.property("compatible", string: "simple-bus")
       tree.property("#address-cells", cell: 2)
@@ -591,7 +608,23 @@ extension HostedMachine {
           tree.property("interrupts", cells: [0, UInt32(line), device.trigger == .edge ? 1 : 4])
         }
         if device.wakeSource { tree.property("wakeup-source") }
+        if let domain = device.powerDomain {
+          tree.property("power-domains", cells: [powerHandle, UInt32(domain)])
+          tree.property("resets", cells: [powerHandle, UInt32(domain)])
+        }
         tree.property("status", string: device.enabled ? "okay" : "disabled")
+        tree.end()
+      }
+      if let power = board.powerController {
+        tree.begin("power-controller@\(hexadecimal(power.base))")
+        tree.property("compatible", string: "tessera,hosted-power-controller")
+        tree.property(
+          "reg",
+          cells: HostedTreeWriter.pair(power.base)
+            + HostedTreeWriter.pair(power.controller.registerBytes))
+        tree.property("#power-domain-cells", cell: 1)
+        tree.property("#reset-cells", cell: 1)
+        tree.property("phandle", cell: powerHandle)
         tree.end()
       }
       tree.end()
