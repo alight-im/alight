@@ -322,6 +322,18 @@ public struct ClusterFrequencyActuator<Port: PerformanceRequestPort, CPUs: Frequ
   /// result is `now` plus the point's transition time, plus
   /// `remoteDelayNanoseconds` when another CPU has to write.
   public mutating func requestFrequency(cluster: UInt32, hz: UInt64, now: UInt64) -> UInt64? {
+    requestFrequency(cluster: cluster, hz: hz, now: now) { _ in }
+  }
+
+  /// `requestFrequency` with `wrote` called once after the calling CPU's
+  /// hardware accepted the request and the actuator state records that
+  /// acceptance. The closure is the exact frequency boundary energy
+  /// accounting needs: it is not called for a refused write, for a CPU that
+  /// is not in the cluster, or for a request that never reaches hardware.
+  /// It must be bounded, non-sleeping and must not reenter the actuator.
+  public mutating func requestFrequency(
+    cluster: UInt32, hz: UInt64, now: UInt64, wrote: (Int) -> Void
+  ) -> UInt64? {
     guard let clusterIndex = Int(exactly: cluster), clusterIndex < clusters.count else {
       return nil
     }
@@ -354,12 +366,16 @@ public struct ClusterFrequencyActuator<Port: PerformanceRequestPort, CPUs: Frequ
     case .anyCPU:
       if local {
         clusterApplied[clusterIndex].store(word, ordering: .sequentiallyConsistent)
+        wrote(cpu)
       } else {
         remote = true
         for member in range where cpus.prompt(cpu: Int(members[member])) { break }
       }
     case .everyCPU:
-      if local { cpuApplied[cpu].store(word, ordering: .sequentiallyConsistent) }
+      if local {
+        cpuApplied[cpu].store(word, ordering: .sequentiallyConsistent)
+        wrote(cpu)
+      }
       for member in range where Int(members[member]) != cpu || !local {
         remote = true
         _ = cpus.prompt(cpu: Int(members[member]))
@@ -377,6 +393,16 @@ public struct ClusterFrequencyActuator<Port: PerformanceRequestPort, CPUs: Frequ
   /// a CPU's `applyPending` and a `requestFrequency` it makes must not
   /// interleave. A CPU whose hardware is current pays two loads.
   public func applyPending(cpu: Int) -> FrequencyApplyOutcome {
+    applyPending(cpu: cpu) { _ in }
+  }
+
+  /// `applyPending` with `wrote` called once for every request the CPU's
+  /// hardware accepts in this pass, after the actuator records it. A pass
+  /// that catches up through more than one published request therefore
+  /// reports every frequency boundary, including when a later catch-up
+  /// write is refused. The closure is bounded and non-sleeping and must
+  /// not reenter the actuator.
+  public func applyPending(cpu: Int, wrote: (Int) -> Void) -> FrequencyApplyOutcome {
     guard cpu >= 0, cpu < cpuClusters.count, cpuClusters[cpu] != Self.noCluster else {
       return .notDriven
     }
@@ -400,7 +426,8 @@ public struct ClusterFrequencyActuator<Port: PerformanceRequestPort, CPUs: Frequ
       if word != applied.pointee.load(ordering: .sequentiallyConsistent),
         let target = point(description, word: word)
       {
-        if port.request(target.control, cpu: cpu) {
+        let accepted = port.request(target.control, cpu: cpu)
+        if accepted {
           outcome = .applied
         } else {
           refusedCounts[clusterIndex].add(1, ordering: .relaxed)
@@ -408,6 +435,7 @@ public struct ClusterFrequencyActuator<Port: PerformanceRequestPort, CPUs: Frequ
           outcome = .refused
         }
         applied.pointee.store(word, ordering: .sequentiallyConsistent)
+        if accepted { wrote(cpu) }
       }
       if shared { releaseWriter(clusterIndex) }
       if outcome == .refused { return outcome }
