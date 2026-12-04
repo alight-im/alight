@@ -128,6 +128,35 @@ public final class MutableVolumeImageFile: MutableVolumeMedia {
   }
 }
 
+/// The hosted mutual exclusion of one publication directory. The lock is an
+/// advisory lock of the directory itself, so it adds no object a server of the
+/// directory could mistake for train content. Opening it creates the directory
+/// when the first publication has not made it yet. A platform or volume that
+/// cannot take the lock, or a directory another publisher holds, admits no
+/// publication operation: without mutual exclusion two publishers can interleave
+/// withdrawals and replacement renames into a train neither one wrote.
+private final class TrainPublicationLock {
+  private let descriptor: Int32
+
+  init?(directory: URL) {
+    do {
+      try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    } catch { return nil }
+    let opened = directory.withUnsafeFileSystemRepresentation { name -> Int32 in
+      guard let name else { return -1 }
+      return open(name, O_RDONLY | O_CLOEXEC)
+    }
+    guard opened >= 0 else { return nil }
+    guard flock(opened, LOCK_EX | LOCK_NB) == 0 else {
+      _ = close(opened)
+      return nil
+    }
+    descriptor = opened
+  }
+
+  deinit { _ = close(descriptor) }
+}
+
 /// A directory as the sink of a publication. An object is written beside its
 /// name and takes the name when it is whole, so a server that serves the
 /// directory never serves part of an object, and publishing a train again
@@ -137,10 +166,14 @@ public final class MutableVolumeImageFile: MutableVolumeMedia {
 /// so a power cut cannot resurrect a signed stale edition beside replacement
 /// boot sets. A partial object left by an interrupted publication is unlinked
 /// before streaming starts, never overwritten in place where a short new object
-/// could inherit trailing bytes of the interrupted one.
+/// could inherit trailing bytes of the interrupted one. One directory has one
+/// publisher at a time: the sink holds an advisory lock of the publication
+/// directory for its life and refuses every operation when another hosted
+/// publisher holds it.
 public struct TrainDirectory: TrainPublishSink {
   let directory: URL
   private let objectSynchronizer: (URL) -> Bool
+  private let publicationLock: TrainPublicationLock?
   private var currentObject: (file: FileHandle, partial: URL, final: URL)? = nil
 
   public init(path: String) {
@@ -152,7 +185,10 @@ public struct TrainDirectory: TrainPublishSink {
   init(path: String, objectSynchronizer: @escaping (URL) -> Bool) {
     directory = URL(fileURLWithPath: path, isDirectory: true)
     self.objectSynchronizer = objectSynchronizer
+    publicationLock = TrainPublicationLock(directory: self.directory)
   }
+
+  private var exclusivelyHeld: Bool { publicationLock != nil }
 
   /// Remove a file or symbolic link without following it. Publication
   /// temporary names are never directories; unlike `removeItem`, `unlink`
@@ -223,6 +259,7 @@ public struct TrainDirectory: TrainPublishSink {
 
   public mutating func withdrawTrain() -> Bool {
     abandon()
+    guard exclusivelyHeld else { return false }
     let manager = FileManager.default
     var withdrew = false
     for name in ["TRAIN-A.MAN", "TRAIN-B.MAN"] {
@@ -278,7 +315,7 @@ public struct TrainDirectory: TrainPublishSink {
 
   public mutating func begin(_ path: String) -> Bool {
     abandon()
-    guard let final = location(path) else { return false }
+    guard exclusivelyHeld, let final = location(path) else { return false }
     let partial = final.appendingPathExtension("partial")
     do {
       try FileManager.default.createDirectory(
@@ -300,7 +337,7 @@ public struct TrainDirectory: TrainPublishSink {
   }
 
   public mutating func append(_ bytes: UnsafeRawBufferPointer) -> Bool {
-    guard let current = currentObject else { return false }
+    guard exclusivelyHeld, let current = currentObject else { return false }
     do {
       try current.file.write(contentsOf: Data(bytes))
       return true
@@ -311,7 +348,7 @@ public struct TrainDirectory: TrainPublishSink {
   }
 
   public mutating func end() -> Bool {
-    guard let current = currentObject else { return false }
+    guard exclusivelyHeld, let current = currentObject else { return false }
     do {
       guard synchronizeHostedFileDescriptor(current.file.fileDescriptor) else {
         abandon()
@@ -335,7 +372,8 @@ public struct TrainDirectory: TrainPublishSink {
   }
 
   public mutating func alias(_ path: String, of existing: String) -> Bool {
-    guard let final = location(path), let source = location(existing) else { return false }
+    guard exclusivelyHeld, let final = location(path), let source = location(existing)
+    else { return false }
     let partial = final.appendingPathExtension("partial")
     unlinkObject(at: partial)
     guard !FileManager.default.fileExists(atPath: partial.path) else { return false }

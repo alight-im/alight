@@ -716,4 +716,37 @@ final class ReleaseWorld {
     var isDirectory = ObjCBool(false)
     #expect(FileManager.default.fileExists(atPath: link.path, isDirectory: &isDirectory))
   }
+
+  @Test func onePublicationDirectoryAdmitsOnePublisherAtATime() throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(
+      "tarwin-train-publish-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+
+    var first = TrainDirectory(path: root.path)
+    var second = TrainDirectory(path: root.path)
+    #expect(!second.withdrawTrain())
+    #expect(!second.begin("BOOT-A.TIR"))
+    #expect(first.begin("BOOT-A.TIR"))
+    let bytes = [UInt8](repeating: 0x42, count: 16)
+    #expect(bytes.withUnsafeBytes { first.append($0) })
+    #expect(first.end())
+    #expect(try Data(contentsOf: root.appendingPathComponent("BOOT-A.TIR")) == Data(bytes))
+  }
+
+  @Test func aPublicationLockEndsWithItsPublisher() throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(
+      "tarwin-train-publish-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+
+    func publishOnce() -> Bool {
+      var directory = TrainDirectory(path: root.path)
+      guard directory.begin("BOOT-A.TIR") else { return false }
+      let bytes = [UInt8](repeating: 0x24, count: 8)
+      return bytes.withUnsafeBytes { directory.append($0) } && directory.end()
+    }
+    #expect(publishOnce())
+    #expect(publishOnce())
+  }
 }
