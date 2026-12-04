@@ -124,6 +124,60 @@ public func acpiMADT<S: ByteSource>(rsdp: UInt64, in bytes: S) -> ACPITable? {
   return acpiChildTable(root: root.table, isXSDT: root.isXSDT, signature: 0x4349_5041, in: bytes)
 }
 
+/// The validated multiprocessor wakeup mailbox of the MADT (ACPI's type
+/// 0x10 subtable). Firmware owns one 4 KiB aligned, 4 KiB memory-resident
+/// mailbox in ACPI NVS memory; the composition proves that memory-map kind
+/// before writing it. `resetVector` is kept as evidence for a later soft
+/// reboot composition: version 1 permits the mailbox to be rearmed through
+/// it when nonzero, but the boot-time start uses the mailbox once per
+/// processor and never needs it.
+public struct ACPIWakeupMailbox: Equatable, Sendable {
+  public let physical: UInt64
+  public let resetVector: UInt64
+
+  @_semantics("tarwin.context.any")
+  public init(physical: UInt64, resetVector: UInt64) {
+    self.physical = physical
+    self.resetVector = resetVector
+  }
+}
+
+/// The multiprocessor wakeup mailbox the validated MADT `table` publishes,
+/// or nil when it publishes none this kernel may use. Only exactly the ACPI
+/// 6.6 shape is evidence: subtable length 24, mailbox version 1, reserved
+/// word zero, and a nonzero 4 KiB-aligned mailbox whose whole page lies in
+/// the byte source. Malformed type-0x10 evidence refuses the mechanism
+/// rather than letting a later bytes-compatible entry be guessed at.
+@_semantics("tarwin.context.any")
+public func acpiWakeupMailbox<S: ByteSource>(
+  madt table: ACPITable, in bytes: S
+) -> ACPIWakeupMailbox? {
+  guard table.length >= 44, table.physical <= bytes.byteCount(),
+    table.length <= bytes.byteCount() - table.physical
+  else { return nil }
+  var at = table.physical + 44  // system-description header, address and flags
+  let end = table.physical + table.length
+  while at + 2 <= end {
+    let type = bytes.byteAt(at)
+    let width = UInt64(bytes.byteAt(at + 1))
+    guard width >= 2, width <= end - at else { return nil }
+    if type == 0x10 {
+      guard width == 24,
+        little(bytes, at: at + 2, bytes: 2) == 1,  // mailbox version
+        little(bytes, at: at + 4, bytes: 4) == 0  // reserved
+      else { return nil }
+      let physical = little(bytes, at: at + 8, bytes: 8)
+      guard physical != 0, physical & 4095 == 0,
+        physical <= bytes.byteCount(), bytes.byteCount() - physical >= 4096
+      else { return nil }
+      return ACPIWakeupMailbox(
+        physical: physical, resetVector: little(bytes, at: at + 16, bytes: 8))
+    }
+    at += width
+  }
+  return nil
+}
+
 /// The address space of the FADT reset register.
 public enum ACPIResetSpace: UInt8, Equatable, Sendable {
   case systemMemory = 0
