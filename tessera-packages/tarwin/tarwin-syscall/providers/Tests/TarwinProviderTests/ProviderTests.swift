@@ -101,27 +101,6 @@ private final class QueueContext: WaitCallContext, ObjectWaitParkContext {
   }
 }
 
-private final class RandomTestContext: RandomCallContext {
-  var memory = [UInt8](repeating: 0, count: 0x2000)
-  var seed: UInt8 = 0
-  var failRandom = false
-  var failWrite = false
-  var userRange: Range<UInt64> { 0x1000..<0x2000 }
-  func randomBytes(into buffer: UnsafeMutableRawBufferPointer) -> Bool {
-    guard !failRandom else { return false }
-    for i in buffer.indices {
-      buffer[i] = seed &+ UInt8(i)
-    }
-    seed &+= UInt8(buffer.count)
-    return true
-  }
-  func writeBytes(to address: UInt64, from bytes: UnsafeRawBufferPointer) -> Bool {
-    guard !failWrite else { return false }
-    for i in bytes.indices { memory[Int(address) + i] = bytes[i] }
-    return true
-  }
-}
-
 private final class ProcessControlTestContext: ProcessControlContext {
   let fixture: ThreadCurrentFixture
   let name: UInt64
@@ -682,37 +661,6 @@ final class ProviderTests: XCTestCase {
       calls.invoke(number: TarwinCall.debugBreak, words: $0)
     }
     XCTAssertEqual(bad.code, 1)
-  }
-
-  func testRandomFillChunksExactlyAndValidatesUserRange() {
-    let c = RandomTestContext()
-    var calls = RandomCalls(context: c)
-    let good = [UInt64(0x1010), 150].withUnsafeBufferPointer {
-      calls.invoke(number: TarwinCall.randomFill, words: $0)
-    }
-    XCTAssertEqual(good.code, 0)
-    XCTAssertEqual(Array(c.memory[0x1010..<0x1010 + 150]), (0..<150).map { UInt8($0) })
-    let zero = [UInt64(0), 0].withUnsafeBufferPointer {
-      calls.invoke(number: TarwinCall.randomFill, words: $0)
-    }
-    XCTAssertEqual(zero.code, 0)
-    for words: [UInt64] in [[], [0x1000], [0xfff, 1], [0x1fff, 2], [0x1000, 1, 0]] {
-      let bad = words.withUnsafeBufferPointer {
-        calls.invoke(number: TarwinCall.randomFill, words: $0)
-      }
-      XCTAssertEqual(bad.code, 1)
-    }
-    c.failWrite = true
-    let writeFault = [UInt64(0x1000), 1].withUnsafeBufferPointer {
-      calls.invoke(number: TarwinCall.randomFill, words: $0)
-    }
-    XCTAssertEqual(writeFault.code, 1)
-    c.failWrite = false
-    c.failRandom = true
-    let unavailable = [UInt64(0x1000), 1].withUnsafeBufferPointer {
-      calls.invoke(number: TarwinCall.randomFill, words: $0)
-    }
-    XCTAssertEqual(unavailable.code, 23)
   }
 
   func testProcessControlRequiresManageAndDrivesTaskLifecycle() {

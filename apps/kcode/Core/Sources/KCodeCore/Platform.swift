@@ -59,6 +59,16 @@ public enum Platform: String, Sendable, CaseIterable {
     }
   }
 
+  /// Whether the platform uses an iOS runtime triple. Mac Catalyst is one:
+  /// its triple is `ios…-macabi`, so it needs the same iOS-family compile
+  /// and link treatment as device and simulator builds.
+  public var isIOSFamily: Bool {
+    switch self {
+    case .macCatalyst, .iOS, .iOSSimulator: true
+    case .macOS, .tvOS, .tvOSSimulator, .watchOS, .watchOSSimulator, .visionOS, .visionOSSimulator: false
+    }
+  }
+
   /// The default OS version used when a destination says `OS=latest` or
   /// gives none. KCode ships against the iOS 27-era SDKs.
   public var defaultOSVersion: String {

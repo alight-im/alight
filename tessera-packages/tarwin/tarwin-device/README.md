@@ -25,7 +25,7 @@ The device-access wrappers of section 9.2 are present as validated portable inte
 - `DmaPool` validates power-of-two alignment/boundary constraints, constructs exact boundary-safe scatter lists, rejects malformed backend mappings, and serializes CPU/device cache ownership before synchronous release.
 - `InterruptSource` binds once and pairs one port notification with one `complete`, keeping a failed completion pending; vector batches are exact, distinct and within the MSI-X 1...2048 limit.
 
-These are portable decision and protocol implementations plus the real volatile MMIO primitive. The kernel object proxy, DMA pin/map/invalidation backend and RIDL transport remain integration evidence at the LibTessera/kernel boundary.
+These are portable decision and protocol implementations plus the real volatile MMIO primitive. `devicekit/tarwin`'s native proxy carries the slot, MMIO, interrupt, configuration, power/reset, firmware-call and DMA selectors over LibTessera's gate; the DMA pin/map/invalidation backend inside a booted kernel and the RIDL transport remain integration evidence at the LibTessera/kernel boundary.
 
 PCIe Advanced Error Reporting decision logic implements the DeviceKit.md §10.1 policy boundary (DV-046): exact correctable/nonfatal/fatal bit sets are delivered first, correctable errors are informational, nonfatal uncorrectable errors request driver recovery, and any fatal bit enters transparent restart. Reserved or undefined AER bits reject the whole sample fail-closed. Configuration sampling, RW1C acknowledgement, hardware delivery and the driver callbacks remain PCI-family composition obligations.
 

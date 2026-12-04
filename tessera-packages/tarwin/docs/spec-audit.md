@@ -5207,20 +5207,15 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   therefore not evidence that a kernel can answer it: there is still no
   non-test call machine/context/router composition. The earlier exception
   fallback remains a panic in the examined kernel entry sources.
-- **New defect recorded: duplicate incompatible `Random.fill` providers.**
-  `TarwinKernelCalls/RandomCalls.swift` claims `randomFill` with **2**
-  register words `(address,count)` and arbitrary-length output
-  (`:15`-`:17`, `:30`-`:55`). `tarwin-security/random/Sources/TarwinRandomCalls/RandomCalls.swift`
-  claims the same number with **1** word, exactly 32 bytes of seed, and
-  returns epoch words (`:14`-`:20`, `:23`-`:43`). Both modules are in the
-  linked kernel module list (`build-kernel.sh:148`, `:158`). A binary router
-  hides duplicates as a composition error (EX-121), so composing both would
-  make the call unservable. Decision LT-005 (`tarwin/docs/decisions.md:1699`)
-  does resolve the ABI: the seed form, one word naming a 32-byte buffer
-  with the reseed epoch in the result. The `TarwinRandomCalls` provider
-  matches that choice; the `TarwinKernelCalls` arbitrary-length provider
-  contradicts it and cannot be composed beside it. This is a Section 10
-  contract conflict, not merely missing composition.
+- **Resolved defect: duplicate incompatible `Random.fill` providers.**
+  Decision LT-005 (`tarwin/docs/decisions.md:1699`) resolves the ABI as the
+  seed form, one word naming a 32-byte buffer with the reseed epoch in the
+  result. `tarwin-security/random/Sources/TarwinRandomCalls/RandomCalls.swift`
+  is that provider. EX-190 removes the contradictory two-word
+  arbitrary-length provider from `TarwinKernelCalls`, so no composition is
+  offered two incompatible decoders for the one train number. The remaining
+  gap is composition, not the contract: no non-test machine yet composes the
+  seed provider in the linked kernel.
 - **§10.1 gap that stands, narrowed.** The dispatcher does implement the
   origin comparison: `callOriginAllowed` checks the trapping instruction's
   address against the supplied library-code range

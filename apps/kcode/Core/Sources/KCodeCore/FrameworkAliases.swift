@@ -96,7 +96,9 @@ public enum FrameworkAliases {
     FrameworkAlias("Network"),
     FrameworkAlias("CryptoKit"),
     FrameworkAlias("SwiftData", as: "KwiftData"),
-    FrameworkAlias("CloudKit", as: "KloudKit"),
+    // KCloudKit carries the CloudKit module surface. KloudKit remains a
+    // separate implementation dependency of KwiftData's mirroring support.
+    FrameworkAlias("CloudKit"),
     // Mac and system compatibility.
     FrameworkAlias("ServiceManagement"),
     FrameworkAlias("os", as: "Kos"),
