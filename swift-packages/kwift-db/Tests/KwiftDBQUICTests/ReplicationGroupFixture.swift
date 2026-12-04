@@ -56,13 +56,9 @@ enum ReplicationGroupFixture {
   static func members(
     count: Int, root: URL, functions: Functions
   ) async throws -> [GroupMember] {
-    let fixtures = try #require(Bundle.module.url(forResource: "Fixtures", withExtension: nil))
-    let certificate = SyncHostCertificate(
-      serverName: "localhost",
-      chainPath: fixtures.appending(path: "loopback-chain.pem").path,
-      privateKeyPath: fixtures.appending(path: "loopback-key.pem").path
-    )
-    let trust = SyncTrust.roots(path: fixtures.appending(path: "loopback-root.pem").path)
+    let material = try LoopbackTLSFixture.credentials()
+    let certificate = material.certificate
+    let trust = material.trust
     let ports = try (0..<count).map { _ in try reserveUDPPort() }
     let list = (0..<count).map { Member(id: "m\($0 + 1)", address: "localhost:\(ports[$0])") }
 
@@ -93,8 +89,7 @@ enum ReplicationGroupFixture {
 
   /// The trust a sync client needs for the fixtures' certificates.
   static func clientTrust() throws -> SyncTrust {
-    let fixtures = try #require(Bundle.module.url(forResource: "Fixtures", withExtension: nil))
-    return .roots(path: fixtures.appending(path: "loopback-root.pem").path)
+    try LoopbackTLSFixture.credentials().trust
   }
 
   /// Polls until exactly one of `candidates` is the leader and every one of them
