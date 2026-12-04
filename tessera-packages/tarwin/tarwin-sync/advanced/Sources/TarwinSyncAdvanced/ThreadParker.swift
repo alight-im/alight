@@ -1,0 +1,179 @@
+import Synchronization
+
+/// Admission of one thread to its parker.
+public enum ParkAdmission: Equatable {
+  /// An unpark token was already present and was consumed; the thread does
+  /// not sleep.
+  case notified
+  /// No token was present under the queue gate. The scheduler owns this exact
+  /// ticket's block transition.
+  case queued(ParkTicket)
+  case full
+  case invalid
+}
+
+/// One parked wait. The wrapped queue ticket is opaque outside the parking
+/// implementation; equality is still exact for scheduler and timer paths.
+public struct ParkTicket: Equatable, Sendable {
+  public let slot: Int
+  fileprivate let edge: EdgeWaitTicket
+
+  @_semantics("tarwin.context.any")
+  fileprivate init(_ edge: EdgeWaitTicket) {
+    self.slot = edge.slot
+    self.edge = edge
+  }
+}
+
+public struct ParkUnparkOutcome: Equatable, Sendable {
+  /// Whether a token was already present. Unpark notifications coalesce, so a
+  /// true answer is not a lost-notification error by itself.
+  public let tokenWasPresent: Bool
+  /// Whether the unpark dequeued a sleeper after publishing its token.
+  public let woken: UInt32
+
+  @_semantics("tarwin.context.any")
+  public init(tokenWasPresent: Bool, woken: UInt32) {
+    self.tokenWasPresent = tokenWasPresent
+    self.woken = woken
+  }
+}
+
+public enum ParkFinish: Equatable {
+  /// Timeout or cancellation removed a still-queued wait. `tokenLeft` says
+  /// whether a concurrent unpark publication was present at this completion's
+  /// token sample; it must never be consumed as part of the timed-out wait. A
+  /// publication after that sample is equally reserved for the next park.
+  case ended(tokenLeft: Bool)
+  /// The wait had already been woken. `tokenConsumed` reports whether this
+  /// completion consumed the token evidence; false means the woken owner's
+  /// terminal path consumed it first. Either way exactly one consumption has
+  /// occurred and no second notification may be inferred.
+  case notified(tokenConsumed: Bool)
+  case stale
+  case invalid
+}
+
+/// Race-exact per-thread parking over one edge wait queue.
+///
+/// The parker implements the kernel side of park/unpark without turning every
+/// park into a wait-on-address system call:
+///
+/// * at most one token exists; multiple unparks before a park coalesce;
+/// * an unpark before park is consumed by that park without sleeping;
+/// * an unpark racing admission cannot be lost;
+/// * a timeout or cancellation that loses to a wake observes notification,
+///   while one that wins leaves any concurrently published token for the next
+///   park.
+///
+/// The race rule comes from one ordering, not from a retry loop. `unpark`
+/// publishes the token with release ordering and then enters the wait queue's
+/// wake critical section. Admission samples and consumes the token inside that
+/// same queue gate. If wake's critical section is first, admission observes
+/// the token; if admission is first, wake's scan observes the queued sleeper.
+/// A token store may occur between admission's first false sample and its
+/// insertion only while the unpark's wake is still locked out, so that wake
+/// necessarily reaches the inserted sleeper.
+///
+/// One parker belongs to one thread at a time. Terminal paths race to consume
+/// wake tokens through one atomic compare-exchange; no unrelated thread may
+/// consume the owner's token. The queue itself is caller-pinned and
+/// fixed-capacity, normally one
+/// sleeper. The scheduler performs the actual block and ready transitions.
+public struct ThreadParker: ~Copyable {
+  private let token = Atomic<Bool>(false)
+  private let queue: KernelEdgeWaitQueue
+
+  @_semantics("tarwin.context.any")
+  public init(queue: consuming KernelEdgeWaitQueue) {
+    self.queue = consume queue
+  }
+
+  @_semantics("tarwin.context.any")
+  private borrowing func consumeToken() -> Bool {
+    token.compareExchange(
+      expected: true, desired: false, ordering: .acquiringAndReleasing
+    ).exchanged
+  }
+
+  @_semantics("tarwin.context.any")
+  private borrowing func publishToken() -> Bool {
+    while true {
+      if token.load(ordering: .acquiring) { return true }
+      if token.compareExchange(
+        expected: false, desired: true, ordering: .acquiringAndReleasing
+      ).exchanged { return false }
+    }
+  }
+
+  /// Park unless a coalesced unpark token is present. `context` is the
+  /// scheduling context the queue hands back to the scheduler on wake.
+  @_semantics("tarwin.context.any")
+  public borrowing func park(thread: UInt64, context: UInt64) -> ParkAdmission {
+    guard thread != 0, context != 0 else { return .invalid }
+    // Fast path only. A miss proves nothing because admission below samples
+    // again while the queue gate serializes it against unpark's wake scan.
+    if consumeToken() { return .notified }
+    switch queue.prepare(
+      thread: thread, context: context, selector: 0,
+      sample: {
+        if consumeToken() { return UInt64(1) }
+        return nil
+      }
+    ) {
+    case .queued(let ticket): return .queued(ParkTicket(ticket))
+    case .satisfied: return .notified
+    case .full: return .full
+    case .invalid: return .invalid
+    }
+  }
+
+  /// Publish one coalesced token and wake one queued owner, if admission had
+  /// already committed one. The ready callback is the scheduler's exact wake
+  /// transition; this function does not itself switch threads.
+  @_semantics("tarwin.context.any")
+  public borrowing func unpark(ready: (EdgeWake) -> Void) -> ParkUnparkOutcome {
+    let present = publishToken()
+    let woken = queue.wake(count: 1, snapshot: 1, ready: ready)
+    return ParkUnparkOutcome(tokenWasPresent: present, woken: woken)
+  }
+
+  /// Consume the token evidence after the scheduler has resumed a woken owner.
+  /// True means this terminal path consumed it. False means another terminal
+  /// path (for example a timeout that had already observed the winning wake)
+  /// consumed it first; the compare-exchange is what makes that race idempotent,
+  /// so false is not a second notification and is not by itself corruption.
+  @_semantics("tarwin.context.any")
+  public borrowing func completeWake() -> Bool {
+    consumeToken()
+  }
+
+  /// Resolve a deadline or cancellation for a live ticket. The edge queue's
+  /// gate linearizes this against wake publication. A lost race consumes the
+  /// notification token now; a won race deliberately leaves any token whose
+  /// unpark publication lost the queue race, because that notification belongs
+  /// to the owner's next park rather than to this completed one.
+  @_semantics("tarwin.context.any")
+  public borrowing func finish(_ ticket: ParkTicket, as end: EdgeWaitEnd) -> ParkFinish {
+    switch queue.finish(ticket.edge, as: end) {
+    case .ended:
+      return .ended(tokenLeft: token.load(ordering: .acquiring))
+    case .alreadyWoken:
+      return .notified(tokenConsumed: consumeToken())
+    case .stale: return .stale
+    case .invalid: return .invalid
+    }
+  }
+
+  /// Diagnostic fast sample. Admission does not rely on this answer outside
+  /// the queue gate; it is for assertions, statistics and tests.
+  @_semantics("tarwin.context.any")
+  public borrowing func hasToken() -> Bool {
+    token.load(ordering: .acquiring)
+  }
+
+  @_semantics("tarwin.context.any")
+  public borrowing func queuedCount() -> Int {
+    queue.queuedCount()
+  }
+}

@@ -160,35 +160,6 @@ private func isSwitch(_ transition: SchedulerSwitch?, to thread: UInt64) -> Bool
   }
 }
 
-/// Figures a case measured, kept off the heap until the heap comparison is
-/// done and then written under the observations.
-private struct Figures {
-  private var names = InlineArray<24, StaticString>(repeating: "")
-  private var values = InlineArray<24, UInt64>(repeating: 0)
-  private var count = 0
-  mutating func note(_ name: StaticString, _ value: UInt64) {
-    guard count < 24 else { return }
-    names[count] = name
-    values[count] = value
-    count &+= 1
-  }
-  func report(_ context: inout CaseContext) {
-    var index = 0
-    while index < count {
-      context.capture.note(names[index], values[index])
-      index &+= 1
-    }
-  }
-}
-
-private func scheduled(
-  _ context: inout CaseContext, _ body: (inout Observations, inout Figures) -> Void
-) {
-  var figures = Figures()
-  measured(&context) { checks in body(&checks, &figures) }
-  figures.report(&context)
-}
-
 // MARK: sched.fairness
 
 private func fairness(_ checks: inout Observations, _ figures: inout Figures) {
@@ -293,6 +264,7 @@ private func fairness(_ checks: inout Observations, _ figures: inout Figures) {
       heart.wake(2, now: start) == .unchanged(thread: 1),
       "a peer with the longer slice does not take the processor from it")
   }
+  checks.completeSegment(0)
 }
 
 // MARK: sched.precedence-starvation
@@ -358,6 +330,7 @@ private func precedence(_ checks: inout Observations, _ figures: inout Figures) 
     heart.block(3, now: end) != nil && heart.running == 4, "background runs after utility")
   checks.expect(heart.block(4, now: end) == .enteredIdle(from: 4), "the processor idles last")
   checks.expect(heart.machine.consistent, "every switch saved and restored one frame")
+  checks.completeSegment(0)
 }
 
 // MARK: sched.deadline-admission-budget
@@ -449,6 +422,7 @@ private func deadlines(_ checks: inout Observations, _ figures: inout Figures) {
       heart.blockRunning(now: start &+ millisecond / 2) != nil && heart.running == 1,
       "the later deadline runs when the earlier one blocks")
   }
+  checks.completeSegment(0)
 }
 
 // MARK: sched.inheritance-donation
@@ -593,6 +567,7 @@ private func donation(_ checks: inout Observations, _ figures: inout Figures) {
       heart.propagateQoS(1, to: nil, now: start) && heart.running == 2,
       "the owner yields it when the wait ends")
   }
+  checks.completeSegment(0)
 }
 
 // MARK: sched.work-interval
@@ -675,6 +650,7 @@ private func workIntervals(_ checks: inout Observations, _ figures: inout Figure
   checks.expect(
     heart.propagateWorkIntervalBoost(2, enabled: false, now: start) && heart.running == 5,
     "the member yields it when the boost ends")
+  checks.completeSegment(0)
 }
 
 // MARK: sched.heterogeneous-placement
@@ -758,6 +734,7 @@ private func placement(_ checks: inout Observations, _ figures: inout Figures) {
   checks.expect(only == 0 || only == 1, "without efficiency cores background work runs anywhere")
   let chosen = heavy[Int(SchedClass.interactive)]
   if chosen >= 0 { figures.note("demanding user-interactive core", UInt64(chosen)) }
+  checks.completeSegment(0)
 }
 
 // MARK: sched.kernel-floating-point
@@ -806,6 +783,7 @@ private func kernelFloatingPoint(_ checks: inout Observations, _ figures: inout 
   checks.expect(
     idle.leaveKernelFloatingPoint(now: start) == .completed(.remainedIdle),
     "and leaves it without a switch")
+  checks.completeSegment(0)
 }
 
 // MARK: sched.lazy-extended-vector
@@ -863,17 +841,50 @@ private func lazyVector(_ checks: inout Observations, _ figures: inout Figures) 
   checks.expect(
     destination.noteExtendedVectorFirstUse(.sme, thread: 1, now: start) == true,
     "an unused unit still traps once")
+  checks.completeSegment(0)
 }
 
 func schedulingCases() -> [GuestCase] {
   [
-    GuestCase("sched.fairness") { context in scheduled(&context, fairness) },
-    GuestCase("sched.precedence-starvation") { context in scheduled(&context, precedence) },
-    GuestCase("sched.deadline-admission-budget") { context in scheduled(&context, deadlines) },
-    GuestCase("sched.inheritance-donation") { context in scheduled(&context, donation) },
-    GuestCase("sched.work-interval") { context in scheduled(&context, workIntervals) },
-    GuestCase("sched.heterogeneous-placement") { context in scheduled(&context, placement) },
-    GuestCase("sched.kernel-floating-point") { context in scheduled(&context, kernelFloatingPoint) },
-    GuestCase("sched.lazy-extended-vector") { context in scheduled(&context, lazyVector) },
+    GuestCase("sched.fairness") { context in
+      measuredBehaviorWithFigures(
+        &context, rowKind: "scheduling-behavior", health: "tarwin-scheduling-health",
+        behavior: "fairness-within-classes", fairness)
+    },
+    GuestCase("sched.precedence-starvation") { context in
+      measuredBehaviorWithFigures(
+        &context, rowKind: "scheduling-behavior", health: "tarwin-scheduling-health",
+        behavior: "precedence-and-starvation-bounds", precedence)
+    },
+    GuestCase("sched.deadline-admission-budget") { context in
+      measuredBehaviorWithFigures(
+        &context, rowKind: "scheduling-behavior", health: "tarwin-scheduling-health",
+        behavior: "deadline-admission-and-budgets", deadlines)
+    },
+    GuestCase("sched.inheritance-donation") { context in
+      measuredBehaviorWithFigures(
+        &context, rowKind: "scheduling-behavior", health: "tarwin-scheduling-health",
+        behavior: "priority-inheritance-and-donation", donation)
+    },
+    GuestCase("sched.work-interval") { context in
+      measuredBehaviorWithFigures(
+        &context, rowKind: "scheduling-behavior", health: "tarwin-scheduling-health",
+        behavior: "work-intervals", workIntervals)
+    },
+    GuestCase("sched.heterogeneous-placement") { context in
+      measuredBehaviorWithFigures(
+        &context, rowKind: "scheduling-behavior", health: "tarwin-scheduling-health",
+        behavior: "heterogeneous-cpu-placement", placement)
+    },
+    GuestCase("sched.kernel-floating-point") { context in
+      measuredBehaviorWithFigures(
+        &context, rowKind: "scheduling-behavior", health: "tarwin-scheduling-health",
+        behavior: "kernel-floating-point-brackets", kernelFloatingPoint)
+    },
+    GuestCase("sched.lazy-extended-vector") { context in
+      measuredBehaviorWithFigures(
+        &context, rowKind: "scheduling-behavior", health: "tarwin-scheduling-health",
+        behavior: "lazy-extended-vector-state", lazyVector)
+    },
   ] + preemptionBoundCases()
 }

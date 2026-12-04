@@ -395,6 +395,7 @@ private func handleLifetime(_ checks: inout Observations) {
   }
   checks.expect(ran, "the kernel constructed a handle table")
   checks.expect(destroyObject(object), "the creator's reference was the last")
+  checks.completeSegment(0)
 }
 
 // MARK: ipc.channel
@@ -628,6 +629,7 @@ private func channel(_ checks: inout Observations) {
   checks.expect(
     lastCarried && lastA && lastB && retired == 0,
     "every object was left with only its creator's reference")
+  checks.completeSegment(0)
 }
 
 // MARK: ipc.port
@@ -725,6 +727,7 @@ private func port(_ checks: inout Observations) {
   }
   storage.deinitialize()
   storage.deallocate()
+  checks.completeSegment(0)
 }
 
 // MARK: ipc.ring
@@ -815,14 +818,31 @@ private func ring(_ checks: inout Observations) {
       && RingMapping(initializing: memory, count: entries &* 2, stride: 64) == nil,
     "a ring whose entries are not a power of two, or do not fit its memory, is refused")
   memory.deallocate()
+  checks.completeSegment(0)
 }
 
 func objectAndIPCCases() -> [GuestCase] {
   [
     GuestCase("objects.types-rights-signals", objectPopulation),
-    GuestCase("objects.handle-lifetime") { measured(&$0, handleLifetime) },
-    GuestCase("ipc.channel") { measured(&$0, channel) },
-    GuestCase("ipc.port") { measured(&$0, port) },
-    GuestCase("ipc.ring") { measured(&$0, ring) },
+    GuestCase("objects.handle-lifetime") { context in
+      measuredBehavior(
+        &context, rowKind: "object-ipc-behavior", health: "tarwin-object-ipc-health",
+        behavior: "handle-lifetime", handleLifetime)
+    },
+    GuestCase("ipc.channel") { context in
+      measuredBehavior(
+        &context, rowKind: "object-ipc-behavior", health: "tarwin-object-ipc-health",
+        behavior: "channel-semantics", channel)
+    },
+    GuestCase("ipc.port") { context in
+      measuredBehavior(
+        &context, rowKind: "object-ipc-behavior", health: "tarwin-object-ipc-health",
+        behavior: "port-semantics", port)
+    },
+    GuestCase("ipc.ring") { context in
+      measuredBehavior(
+        &context, rowKind: "object-ipc-behavior", health: "tarwin-object-ipc-health",
+        behavior: "ring-semantics", ring)
+    },
   ]
 }

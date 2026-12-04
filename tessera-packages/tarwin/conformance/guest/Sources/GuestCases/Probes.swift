@@ -174,6 +174,7 @@ private func verifierAccepts(_ checks: inout Observations) {
       && validMap(ProbeMapShape(kind: .perCpu, capacity: 4, elementSize: 8), 4, 128)
       && validMap(ProbeMapShape(kind: .ring, capacity: 64, elementSize: 64), 1, 4096),
     "array, hash, per-processor and ring maps that fit the quota exactly are valid")
+  checks.completeSegment(0)
 }
 
 // MARK: probes.verifier-negative
@@ -282,6 +283,7 @@ private func verifierRefuses(_ checks: inout Observations) {
       && mapOffset(perCpu, 1, 4, 3, 127) == absent && mapOffset(array, 1, 4, 1, 128) == absent
       && absent >= 128,
     "an index, processor or map outside the declaration has no offset inside the map")
+  checks.completeSegment(0)
 }
 
 // MARK: probes.hooks
@@ -536,12 +538,25 @@ private func hooks(_ checks: inout Observations) {
     trace.pointee.failureCount == failuresBeforeTrace &+ 1,
     "a verdict from an observing probe is rejected and counted")
   checks.expect(trace.pointee.unpublishAndDrain(image: 6), "the tracepoint probe is drained")
+  checks.completeSegment(0)
 }
 
 func probeCases() -> [GuestCase] {
   [
-    GuestCase("probes.verifier-positive") { context in measured(&context, verifierAccepts) },
-    GuestCase("probes.verifier-negative") { context in measured(&context, verifierRefuses) },
-    GuestCase("probes.hooks") { context in measured(&context, hooks) },
+    GuestCase("probes.verifier-positive") { context in
+      measuredBehavior(
+        &context, rowKind: "probe-behavior", health: "tarwin-probe-health",
+        behavior: "verifier-positive-cases", verifierAccepts)
+    },
+    GuestCase("probes.verifier-negative") { context in
+      measuredBehavior(
+        &context, rowKind: "probe-behavior", health: "tarwin-probe-health",
+        behavior: "verifier-negative-cases", verifierRefuses)
+    },
+    GuestCase("probes.hooks") { context in
+      measuredBehavior(
+        &context, rowKind: "probe-behavior", health: "tarwin-probe-health",
+        behavior: "hook-semantics", hooks)
+    },
   ]
 }

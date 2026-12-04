@@ -86,7 +86,10 @@ and `kcode kios build --out <path>` builds every `K*` package and
 collects its `.swiftmodule`s into `<sdk>/usr/lib/kios` (writing an
 `SDKSettings.klist` when the SDK has none), including generated re-export
 modules for Apple's underscore-prefixed SwiftUI integration surface when a
-framework package does not already ship one. C targets' public header
+framework package does not already ship one. `--only <package>` repeated
+narrows the umbrella to the named framework packages; their local KiOS
+dependency closures still compile and join the module inventory, without
+becoming redundant direct edges in the generated package graph. C targets' public header
 trees and module maps go into the module set's `ClangModules` directory,
 including every vendored `ThirdParty` package's interface trees and the
 maps SwiftPM generates for C targets without a checked-in map; generated
@@ -113,6 +116,8 @@ kcode kios list                      # its framework packages
 kcode kios build --out KiOS.sdk      # build it into an SDK
 kcode kios build --out KiOS.sdk --destination 'platform=macOS,variant=Mac Catalyst'
                                      # add the Catalyst module set
+kcode kios build --out KiOS.sdk --only KwiftUI --only KFoundation
+                                     # bring up one framework closure at a time
 ```
 
 ## Toolchains

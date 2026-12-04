@@ -115,7 +115,9 @@ public final class NetTxBridge {
   /// Offload metadata is a property of the interface capability decision,
   /// not of the pump egress: composition decides hardware segmentation at
   /// this seam and passes the request through, defaulting to software-always.
-  public func publish(_ egress: NetEgress, offloads: UInt32 = 0, segmentSize: UInt32 = 0) -> Bool {
+  public func publish(
+    _ egress: NetEgress, offloads: UInt32 = 0, segmentSize: UInt32 = 0, vlanTag: UInt16 = 0
+  ) -> Bool {
     guard egress.bytes.count <= slotBytes, !free.isEmpty, let process = Optional(attribute(egress.connection)),
       process != 0
     else { return false }
@@ -132,7 +134,8 @@ public final class NetTxBridge {
         process: process, flow: egress.flow, memory: memoryId, offset: UInt64(offset),
         bytes: UInt32(egress.bytes.count), notBefore: egress.notBefore,
         background: egress.background, offloads: offloads, segmentSize: segmentSize,
-        costBytes: UInt32(min(wireCost ?? egress.bytes.count, Int(UInt32.max)))),
+        costBytes: UInt32(min(wireCost ?? egress.bytes.count, Int(UInt32.max))),
+        vlanTag: vlanTag),
       allowed: { _, _ in true },
       pin: { _, _, _, _ in
         guard nextPin < .max else { return 0 }
@@ -141,7 +144,7 @@ public final class NetTxBridge {
         guard self.withPins({
           $0.insertPool(
             token: pinToken, slot: slot, flow: egress.flow,
-            offloads: offloads, segmentSize: segmentSize)
+            offloads: offloads, segmentSize: segmentSize, vlanTag: vlanTag)
         }) else { return 0 }
         return pinToken
       })
@@ -180,7 +183,8 @@ public final class NetTxBridge {
           $0.insertReferenced(
             token: token, external: pin, flow: packet.flow,
             scatterVectors: packet.scatterVectors,
-            offloads: packet.offloads, segmentSize: packet.segmentSize)
+            offloads: packet.offloads, segmentSize: packet.segmentSize,
+            vlanTag: packet.vlanTag)
         }) else { return 0 }
         releases[token] = (pin, released)
         return token
@@ -208,7 +212,7 @@ public final class NetTxBridge {
   public func drain(
     at now: UInt64, congested: Bool,
     read: ((UInt64) -> UnsafeRawBufferPointer?)? = nil,
-    transmit: (UnsafeRawBufferPointer, UInt64) -> Bool
+    transmit: (UnsafeRawBufferPointer, UInt64, UInt32, UInt32, UInt16) -> Bool
   ) -> Int
   {
     var sent = 0
@@ -229,7 +233,8 @@ public final class NetTxBridge {
         {
           bytes = referenced
         } else { return false }
-        guard transmit(bytes, entry.flow) else { return false }
+        guard transmit(bytes, entry.flow, entry.offloads, entry.segmentSize, entry.vlanTag)
+        else { return false }
         key = k
         epoch = e
         return true
@@ -304,7 +309,7 @@ public final class NetTxBridge {
   public func drainScatter(
     at now: UInt64, congested: Bool,
     readVectors: (UInt64) -> [NetDmaVector]?,
-    transmit: ([NetDmaVector], UInt64) -> Bool
+    transmit: ([NetDmaVector], UInt64, UInt32, UInt32, UInt16) -> Bool
   ) -> Int {
     var sent = 0
     while true {
@@ -328,7 +333,84 @@ public final class NetTxBridge {
             break
           }
         }
-        guard valid, total == UInt64(n), transmit(vectors, entry.flow) else { return false }
+        guard valid, total == UInt64(n),
+          transmit(vectors, entry.flow, entry.offloads, entry.segmentSize, entry.vlanTag)
+        else { return false }
+        key = k
+        epoch = e
+        return true
+      }
+      guard dispatched else { break }
+      sent += 1
+      _ = box.queue.complete(epoch: epoch, key: key) { _, pin, disposition in
+        self.completePin(pin, disposition: disposition)
+      }
+    }
+    return sent
+  }
+
+  /// As `drainScatter` for an Ethernet interface. `readPacket` resolves the
+  /// same caller pin to the contiguous IP header bytes the zero-copy
+  /// publication already validated (only the fixed IP header is read); the
+  /// link uses it for route and neighbor resolution, while payload memory
+  /// remains referenced by the vector list. Resolution backpressure leaves
+  /// the referenced packet queued rather than copying or dropping it. When
+  /// the next hop is known, `emitScatter` receives the Ethernet header plus
+  /// the original vectors and exact offload metadata for one synchronous
+  /// transmit call. Control frames produced by neighbor resolution go to
+  /// `emitFrame`, exactly as on the contiguous Ethernet drain.
+  @discardableResult
+  public func drainScatter(
+    at now: UInt64, congested: Bool, link: EthernetLink,
+    readVectors: (UInt64) -> [NetDmaVector]?,
+    readPacket: (UInt64) -> [UInt8]?,
+    unreachable: (UInt64, LinkUnreachable) -> Void = { _, _ in },
+    emitFrame: (LinkFrame) -> Bool,
+    emitScatter: (LinkScatterFrame, UInt64) -> Bool
+  ) -> Int {
+    var sent = 0
+    while true {
+      var key: UInt64 = 0
+      var epoch: UInt64 = 0
+      let dispatched = box.queue.dispatch(now: now, congested: congested) { e, k, pin, n in
+        guard let entry = withPins({ $0.entry(pin) }), entry.kind == .referenced,
+          entry.scatterVectors != 0,
+          let vectors = readVectors(entry.external), vectors.count == Int(entry.scatterVectors),
+          let packet = readPacket(entry.external)
+        else { return false }
+        var total: UInt64 = 0
+        var valid = packet.count <= Int(n)
+          && Int(vectors.first?.bytes ?? 0) >= packet.count
+        for vector in vectors {
+          guard vector.bytes != 0, UInt64(vector.bytes) - 1 <= UInt64.max - vector.address else {
+            valid = false
+            break
+          }
+          total += UInt64(vector.bytes)
+          guard total <= UInt64(n) else {
+            valid = false
+            break
+          }
+        }
+        guard valid, total == UInt64(n) else { return false }
+        let resolution = packet.withUnsafeBytes {
+          link.header(forPacket: $0, at: now, emit: emitFrame)
+        }
+        switch resolution {
+        case .waiting:
+          return false
+        case .malformed:
+          break
+        case .unreachable(let reason):
+          unreachable(entry.flow, reason)
+        case .header(let header, vlanTag: let tag, hardwareTag: let hardware):
+          var offloads = entry.offloads
+          if hardware { offloads |= netFrameOffloadVlan }
+          let frame = LinkScatterFrame(
+            header: header, vectors: vectors, offloads: offloads,
+            segmentSize: entry.segmentSize, vlanTag: hardware ? tag : 0)
+          guard emitScatter(frame, entry.flow) else { return false }
+        }
         key = k
         epoch = e
         return true

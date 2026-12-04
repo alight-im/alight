@@ -1,0 +1,293 @@
+import TarwinMMVirt
+import XCTest
+
+final class VirtFaultDirectorTests: XCTestCase {
+  private let backingID = VirtBackingIdentity(object: 71, page: 2, backing: 71002)
+  private let consumer = VirtConsumer.cpu(addressSpace: 9)
+
+  private func withDirector(
+    shareCapacity: Int = 8, handoffCapacity: Int = 8, transactionCapacity: Int = 4,
+    _ body: (borrowing VirtFaultDirector) -> Void
+  ) {
+    var shareRecords = [VirtShareRecord](repeating: VirtShareRecord(), count: shareCapacity)
+    var shareState = VirtShareIndexState()
+    var handoffRecords = [VirtHandoffRecord](repeating: VirtHandoffRecord(), count: handoffCapacity)
+    var handoffState = VirtHandoffIndexState()
+    var transactions = [VirtFaultTransactionRecord](
+      repeating: VirtFaultTransactionRecord(), count: transactionCapacity)
+    var transactionState = VirtFaultTransactionIndexState()
+    shareRecords.withUnsafeMutableBufferPointer { shareBuffer in
+      handoffRecords.withUnsafeMutableBufferPointer { handoffBuffer in
+        transactions.withUnsafeMutableBufferPointer { transactionBuffer in
+          let shares = VirtShareIndex(records: shareBuffer, state: &shareState)
+          let handoffs = VirtHandoffLedger(records: handoffBuffer, state: &handoffState)
+          let director = VirtFaultDirector(
+            transactions: transactionBuffer, transactionState: &transactionState,
+            shares: shares, handoffs: handoffs)
+          body(director)
+        }
+      }
+    }
+  }
+
+  private func request(
+    access: VirtFaultAccess, address: UInt64 = 0x1000,
+    consumer: VirtConsumer? = nil
+  ) -> VirtFaultRequest {
+    VirtFaultRequest(
+      consumer: consumer ?? self.consumer, address: address, access: access, origin: .user,
+      cause: .translation, userBits: 47, pageSize: 4096)
+  }
+
+  private func mapping(
+    kind: VirtBackingKind, exclusive: Bool = false, lease: VirtPagerLease? = nil
+  ) -> VirtMappingLookup {
+    .mapping(
+      VirtMappingSnapshot(
+        base: 0x1000, size: 4096, readable: true, writable: true, executable: false,
+        backing: VirtBackingSnapshot(
+          identity: backingID, kind: kind, exclusive: exclusive, lease: lease)))
+  }
+
+  private func admit(
+    _ director: borrowing VirtFaultDirector, kind: VirtBackingKind,
+    lease: VirtPagerLease? = nil, consumer: VirtConsumer? = nil,
+    virtualAddress: UInt64, write: Bool
+  ) -> VirtShareHandle {
+    let admitted = consumer ?? self.consumer
+    guard let handoff = director.handoffs.openForPublication(
+      backingID, kind: kind, lease: lease),
+      director.handoffs.publish(handoff, write: write),
+      let share = director.shares.insert(
+        backingID, consumer: admitted, virtualAddress: virtualAddress,
+        write: write, execute: false)
+    else {
+      fatalError("failed to admit translation")
+    }
+    return share
+  }
+
+  func testCopyOnWriteFaultRevokesEveryConsumerBeforeCopyAndPublishesPrivateFrame() {
+    withDirector { director in
+      let device = VirtConsumer.deviceTranslatedAccess(device: 3, pasid: 7, addressSpace: 9)
+      let cpuShare = admit(
+        director, kind: .copyOnWrite, virtualAddress: 0x3000, write: true)
+      let deviceShare = admit(
+        director, kind: .copyOnWrite, consumer: device, virtualAddress: 0x5000, write: false)
+
+      let started = director.begin(request(access: .write), lookup: mapping(kind: .copyOnWrite))
+      guard case .transaction(let transaction, .revokeTranslations(let identity, .allConsumers)) = started
+      else { return XCTFail("copy-on-write write must start with total revocation") }
+      XCTAssertEqual(identity, backingID)
+      var targets: [VirtShareEntry] = []
+      XCTAssertEqual(
+        director.forEachRevocationTarget(backingID, scope: .allConsumers) { targets.append($0) }, 2)
+      XCTAssertEqual(Set(targets.map(\.handle.slot)), Set([cpuShare.slot, deviceShare.slot]))
+
+      XCTAssertEqual(director.completeRevokedTranslation(cpuShare), .revokeRequired(1))
+      XCTAssertEqual(director.completeRevokedTranslation(deviceShare), .ready)
+      guard case .restoreBacking(.copyOnWrite, backingID) = director.finishRevocation(
+        transaction, complete: true)
+      else { return XCTFail("drained revocation must admit the private copy") }
+
+      let copiedID = VirtBackingIdentity(object: 71, page: 2, backing: 81002)
+      let advanced = director.finishBacking(
+        transaction, completion: .resolvedWithoutLease(copiedID))
+      XCTAssertEqual(advanced.handoff?.identity, backingID)
+      guard case .publish(copiedID, let publication) = advanced.step else {
+        return XCTFail("successful copy must publish the replacement backing")
+      }
+      XCTAssertEqual(publication.permission, .writable)
+      XCTAssertEqual(director.finishPublication(transaction, published: true), .completed)
+      XCTAssertEqual(director.activeTransactions(), 0)
+
+      let published = director.shares.lookup(
+        copiedID, consumer: consumer, virtualAddress: 0x1000)
+      XCTAssertEqual(published?.writePublished, true)
+      XCTAssertNil(director.handoffs.snapshot(of: backingID))
+      XCTAssertEqual(director.handoffs.snapshot(of: copiedID)?.consumers, 1)
+      XCTAssertEqual(director.handoffs.snapshot(of: copiedID)?.writeConsumers, 1)
+    }
+  }
+
+  func testSharedFileWriteUpgradeRevokesWritableConsumersButKeepsReaders() {
+    let lease = VirtPagerLease(token: 44, physical: 0x6000)
+    let writableBeforeDowngrade = VirtPagerLease(token: 44, physical: 0x6000, write: true)
+    withDirector { director in
+      _ = admit(
+        director, kind: .fileShared, lease: writableBeforeDowngrade,
+        virtualAddress: 0x3000, write: false)
+      let writer = admit(
+        director, kind: .fileShared, lease: writableBeforeDowngrade,
+        virtualAddress: 0x5000, write: true)
+
+      let started = director.begin(
+        request(access: .write), lookup: mapping(kind: .fileShared, lease: lease))
+      guard case .transaction(let transaction, .revokeTranslations(_, .writableConsumers)) = started
+      else { return XCTFail("shared file write must upgrade through writable-only revocation") }
+      var targets: [VirtShareEntry] = []
+      XCTAssertEqual(
+        director.forEachRevocationTarget(backingID, scope: .writableConsumers) { targets.append($0) }, 1)
+      XCTAssertEqual(targets.first?.handle, writer)
+      XCTAssertEqual(director.completeRevokedTranslation(writer), .ready)
+
+      guard case .restoreBacking(.pagerWriteUpgrade, backingID) = director.finishRevocation(
+        transaction, complete: true)
+      else { return XCTFail("writable revocation must admit the lease upgrade") }
+      let writableLease = VirtPagerLease(token: 44, physical: 0x6000, write: true)
+      let advanced = director.finishBacking(
+        transaction, completion: .resolvedWithLease(backingID, writableLease))
+      XCTAssertNil(advanced.handoff?.lease)
+      XCTAssertEqual(director.finishPublication(transaction, published: true), .completed)
+
+      let snapshot = director.handoffs.snapshot(of: backingID)
+      XCTAssertEqual(snapshot?.consumers, 2)
+      XCTAssertEqual(snapshot?.writeConsumers, 1)
+      XCTAssertEqual(snapshot?.lease?.write, true)
+      XCTAssertEqual(snapshot?.lease?.dirty, true)
+      var survivors = 0
+      _ = director.shares.forEachBacking(backingID) { _ in survivors += 1 }
+      XCTAssertEqual(survivors, 2)
+    }
+  }
+
+  func testRevocationFailureReopensBackingAdmissionInsteadOfStrandingIt() {
+    withDirector { director in
+      _ = admit(director, kind: .copyOnWrite, virtualAddress: 0x3000, write: false)
+      guard case .transaction(let transaction, _) = director.begin(
+        request(access: .write), lookup: mapping(kind: .copyOnWrite))
+      else { return XCTFail("expected transaction") }
+      guard case .terminal(.tablesRefused) = director.finishRevocation(
+        transaction, complete: false)
+      else { return XCTFail("failed revocation must be terminal") }
+      let snapshot = director.handoffs.snapshot(of: backingID)
+      XCTAssertEqual(snapshot?.state, .open)
+      XCTAssertNil(snapshot?.mutation)
+    }
+  }
+
+  func testPublicationCapacityIsProvedBeforeATranslationMayBecomeLive() {
+    withDirector(shareCapacity: 1) { director in
+      let other = VirtBackingIdentity(object: 72, page: 0, backing: 72000)
+      guard let otherHandoff = director.handoffs.openForPublication(
+        other, kind: .resident, lease: nil),
+        director.handoffs.publish(otherHandoff, write: false),
+        director.shares.insert(
+          other, consumer: consumer, virtualAddress: 0x8000, write: false, execute: false) != nil
+      else { return XCTFail("failed to fill fixed share storage") }
+
+      guard case .transaction(let transaction, .restoreBacking(.none, backingID)) = director.begin(
+        request(access: .read), lookup: mapping(kind: .resident, exclusive: true))
+      else { return XCTFail("resident read must go directly to backing") }
+      let advanced = director.finishBacking(transaction, completion: .resolvedUnchanged)
+      guard case .terminal(.configurationExhausted) = advanced.step else {
+        return XCTFail("an unrepresentable translation must not reach publication")
+      }
+      XCTAssertNil(
+        director.shares.lookup(backingID, consumer: consumer, virtualAddress: 0x1000))
+    }
+  }
+
+  func testCopyCompletionMayNotClaimTheOldSharedBackingAsThePrivateCopy() {
+    withDirector { director in
+      let other = VirtConsumer.cpu(addressSpace: 10)
+      let share = admit(
+        director, kind: .copyOnWrite, consumer: other, virtualAddress: 0x5000, write: false)
+      guard case .transaction(let transaction, _) = director.begin(
+        request(access: .write), lookup: mapping(kind: .copyOnWrite))
+      else { return XCTFail("expected transaction") }
+      XCTAssertEqual(director.completeRevokedTranslation(share), .ready)
+      _ = director.finishRevocation(transaction, complete: true)
+
+      let advanced = director.finishBacking(
+        transaction, completion: .resolvedWithoutLease(backingID))
+      guard case .terminal(.exception(let exception)) = advanced.step else {
+        return XCTFail("the old shared backing is not evidence of a private copy")
+      }
+      XCTAssertEqual(exception.kind, .backingFailure)
+      XCTAssertNil(advanced.handoff)
+      XCTAssertEqual(director.handoffs.snapshot(of: backingID)?.state, .open)
+      XCTAssertEqual(director.activeTransactions(), 0)
+    }
+  }
+
+  func testFailedPublicationCancelsOnlyTheReservationAndAdmitsNoConsumer() {
+    withDirector { director in
+      guard case .transaction(let transaction, .restoreBacking(.none, backingID)) = director.begin(
+        request(access: .read), lookup: mapping(kind: .resident, exclusive: true))
+      else { return XCTFail("resident read must reach backing") }
+      let advanced = director.finishBacking(transaction, completion: .resolvedUnchanged)
+      guard case .publish(backingID, _) = advanced.step else {
+        return XCTFail("backing success must reach publication")
+      }
+      XCTAssertEqual(director.finishPublication(transaction, published: false), .terminal(.retry))
+      XCTAssertNil(director.shares.lookup(backingID, consumer: consumer, virtualAddress: 0x1000))
+      XCTAssertEqual(director.handoffs.snapshot(of: backingID)?.consumers, 0)
+      XCTAssertEqual(director.activeTransactions(), 0)
+    }
+  }
+
+  func testOutOfFaultCompressionHandoffReleasesLeaseOnlyAfterConsumersAreGone() {
+    let lease = VirtPagerLease(token: 91, physical: 0x9000, write: true)
+    withDirector { director in
+      let share = admit(
+        director, kind: .resident, lease: lease, virtualAddress: 0x3000, write: true)
+      XCTAssertEqual(
+        director.beginBackingTransfer(
+          backingID, kind: .resident, lease: lease, mutation: .compression),
+        .revokeRequired(1))
+      XCTAssertNil(director.completeBackingTransfer(backingID, mutation: .compression))
+      XCTAssertEqual(director.completeRevokedTranslation(share), .ready)
+      let release = director.completeBackingTransfer(backingID, mutation: .compression)
+      XCTAssertEqual(release?.identity, backingID)
+      XCTAssertEqual(release?.lease?.token, 91)
+      XCTAssertNil(director.handoffs.snapshot(of: backingID))
+    }
+  }
+
+  func testCloneAliasesOfOneBackingAreOneRevocationSetAcrossObjectPages() {
+    withDirector { director in
+      let parentPage = VirtBackingIdentity(object: 71, page: 2, backing: 99002)
+      let clonePage = VirtBackingIdentity(object: 88, page: 0, backing: 99002)
+      let device = VirtConsumer.devicePageRequest(device: 4, pasid: 8, addressSpace: 9)
+      guard let handoff = director.handoffs.openForPublication(
+        parentPage, kind: .copyOnWrite, lease: nil),
+        director.handoffs.publish(handoff, write: false),
+        director.shares.insert(
+          parentPage, consumer: device, virtualAddress: 0x3000,
+          write: false, execute: false) != nil,
+        director.handoffs.openForPublication(
+          clonePage, kind: .copyOnWrite, lease: nil) != nil
+      else { return XCTFail("same backing must use one handoff epoch") }
+
+      var targets: [VirtShareEntry] = []
+      _ = director.shares.forEachBacking(clonePage) { targets.append($0) }
+      XCTAssertEqual(targets.count, 1)
+      XCTAssertEqual(director.shares.activeCount(), 1)
+      XCTAssertEqual(director.handoffs.snapshot(of: clonePage)?.consumers, 1)
+    }
+  }
+
+  func testShareLookupCostFollowsItsBucketRatherThanActiveMappingHistory() {
+    withDirector(shareCapacity: 256, handoffCapacity: 256) { director in
+      var inserted: [(VirtBackingIdentity, VirtShareHandle)] = []
+      for index in 0..<96 {
+        let identity = VirtBackingIdentity(object: UInt64(1000 + index), page: index, backing: UInt64(500000 + index))
+        guard let handoff = director.handoffs.openForPublication(
+          identity, kind: .resident, lease: nil),
+          director.handoffs.publish(handoff, write: false),
+          let share = director.shares.insert(
+            identity, consumer: consumer, virtualAddress: UInt64(index + 1) * 4096,
+            write: false, execute: false)
+        else { return XCTFail("failed to build scale fixture") }
+        inserted.append((identity, share))
+      }
+      guard let last = inserted.last else { return XCTFail("missing scale fixture") }
+      let probes = director.shares.lookupProbeCount(
+        last.0, consumer: consumer, virtualAddress: 96 * 4096)
+      XCTAssertGreaterThan(probes, 0)
+      XCTAssertLessThan(probes, inserted.count)
+      XCTAssertNotNil(director.shares.entry(for: last.1))
+    }
+  }
+}

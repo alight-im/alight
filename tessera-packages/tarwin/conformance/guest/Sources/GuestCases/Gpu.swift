@@ -252,6 +252,7 @@ private func memoryCharging(_ context: inout CaseContext) {
     context.expect(driver.close(wrong, retire: retire), "the driver closes the sibling's handle")
     context.expect(!retired, "no process object was retired under a live process")
   }
+  context.completeBehavior()
 }
 
 // MARK: - gpu.device-local-aperture
@@ -470,6 +471,7 @@ private func deviceLocalAperture(_ context: inout CaseContext) {
   context.expect(registered > 100, "the churn registered and removed many objects")
   context.capture.note("aperture objects registered under churn", UInt64(registered))
   live = []
+  context.completeBehavior()
 }
 
 // MARK: - gpu.fences
@@ -1180,6 +1182,7 @@ private func fences(_ context: inout CaseContext) {
   fenceExportAndLifetime(&context)
   fenceAcrossProcessors(&context)
   fenceCallsAcrossProcessors(&context)
+  context.completeBehavior()
 }
 
 // MARK: - gpu.address-spaces
@@ -1390,6 +1393,7 @@ private func addressSpaces(_ context: inout CaseContext) {
     _ = footprint.release(&uncharged, nonGpu: 0, tree: tree, isRetired: { _ in true })
     context.expect(driver.close(name, retire: retire) && !retired, "the driver closes its handle")
   }
+  context.completeBehavior()
 }
 
 // MARK: - gpu.user-mode-queues
@@ -1735,6 +1739,7 @@ private func queueTransport(_ context: inout CaseContext) {
 private func userModeQueues(_ context: inout CaseContext) {
   queueValidation(&context)
   queueTransport(&context)
+  context.completeBehavior()
 }
 
 // MARK: - gpu.presentation-deadline
@@ -1848,6 +1853,7 @@ private func presentationDeadline(_ context: inout CaseContext) {
     context.expect(
       registry.remove(proof.context, referencesDrained: { true }), "the context is removed")
   }
+  context.completeBehavior()
 }
 
 // MARK: - device.kmetal-paravirtual-gpu
@@ -2299,6 +2305,7 @@ private func kmetalOnParavirtualGpu(_ context: inout CaseContext) {
     context.expect(
       driver.close(processName, retire: retire) && !retired, "the driver closes its process handle")
   }
+  context.completeBehavior()
 }
 
 
@@ -2477,17 +2484,50 @@ private func deviceInterface(_ context: inout CaseContext) {
     word(TvGpuDeviceInterface.laneStatusOffset) == 0, "the lane idles after the drain")
   context.expect(
     interface.surfaceImage(lane: 0) == nil, "teardown retires the surface registration")
+  context.completeBehavior()
 }
 
 public func gpuCases() -> [GuestCase] {
   [
-    GuestCase("gpu.memory-charging") { context in memoryCharging(&context) },
-    GuestCase("gpu.device-local-aperture") { context in deviceLocalAperture(&context) },
-    GuestCase("gpu.fences") { context in fences(&context) },
-    GuestCase("gpu.address-spaces") { context in addressSpaces(&context) },
-    GuestCase("gpu.user-mode-queues") { context in userModeQueues(&context) },
-    GuestCase("gpu.presentation-deadline") { context in presentationDeadline(&context) },
-    GuestCase("device.kmetal-paravirtual-gpu") { context in kmetalOnParavirtualGpu(&context) },
-    GuestCase("gpu.device-interface") { context in deviceInterface(&context) },
+    GuestCase("gpu.memory-charging") { context in
+      measuredCaseBehavior(
+        &context, rowKind: "gpu-behavior", health: "tarwin-gpu-health",
+        behavior: "memory-charging-and-aliasing", memoryCharging)
+    },
+    GuestCase("gpu.device-local-aperture") { context in
+      measuredCaseBehavior(
+        &context, rowKind: "gpu-behavior", health: "tarwin-gpu-health",
+        behavior: "device-local-aperture-validation", deviceLocalAperture)
+    },
+    GuestCase("gpu.fences") { context in
+      measuredCaseBehavior(
+        &context, rowKind: "gpu-behavior", health: "tarwin-gpu-health",
+        behavior: "fence-export-wait-signal-cancellation-removal-and-qos-donation", fences)
+    },
+    GuestCase("gpu.address-spaces") { context in
+      measuredCaseBehavior(
+        &context, rowKind: "gpu-behavior", health: "tarwin-gpu-health",
+        behavior: "gpu-address-space-validation", addressSpaces)
+    },
+    GuestCase("gpu.user-mode-queues") { context in
+      measuredCaseBehavior(
+        &context, rowKind: "gpu-behavior", health: "tarwin-gpu-health",
+        behavior: "user-mode-queue-transport-with-fault-injection", userModeQueues)
+    },
+    GuestCase("gpu.presentation-deadline") { context in
+      measuredCaseBehavior(
+        &context, rowKind: "gpu-behavior", health: "tarwin-gpu-health",
+        behavior: "presentation-deadline", presentationDeadline)
+    },
+    GuestCase("device.kmetal-paravirtual-gpu") { context in
+      measuredCaseBehavior(
+        &context, rowKind: "device-behavior", health: "tarwin-device-health",
+        behavior: "kmetal-presentation-on-paravirtual-gpu", kmetalOnParavirtualGpu)
+    },
+    GuestCase("gpu.device-interface") { context in
+      measuredCaseBehavior(
+        &context, rowKind: "gpu-behavior", health: "tarwin-gpu-health",
+        behavior: "device-interface", deviceInterface)
+    },
   ]
 }

@@ -46,7 +46,7 @@ public struct RingEndpoint: ~Copyable {
     at start: UInt32
   ) {
     guard words.count >= 1024, MemoryLayout<Atomic<UInt32>>.stride == 4,
-      let base = unsafe words.baseAddress, UInt(bitPattern: base) & 63 == 0
+      let base = words.baseAddress, UInt(bitPattern: base) & 63 == 0
     else { return nil }
     let magic = unsafe words[0].load(ordering: .acquiring)
     let info = unsafe words[1].load(ordering: .acquiring)

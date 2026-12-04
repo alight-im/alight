@@ -613,8 +613,13 @@ private func wakeSources(_ context: inout CaseContext) {
       && residency?.wakes == wakes && residency?.refusals == 1,
     "the machine ended Running with every sleep, wake and refusal counted")
   context.expect(guestParkedProcessors() == 0, "every parked processor is running again")
+  context.completeBehavior()
 }
 
 func powerWakeCases() -> [GuestCase] {
-  [GuestCase("power.wake") { context in wakeSources(&context) }]
+  [GuestCase("power.wake") { context in
+      measuredCaseBehavior(
+        &context, rowKind: "power-behavior", health: "tarwin-power-health",
+        behavior: "wake-sources", wakeSources)
+    }]
 }

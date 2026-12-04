@@ -661,6 +661,7 @@ private func mapsAndRings(_ checks: inout Observations, actors: Int) {
   fixedCapacities(&checks, &blocks)
   nativeTally(&checks, &blocks)
   concurrentMaps(&checks, &blocks, actors: actors)
+  checks.completeSegment(0)
 }
 
 // MARK: probes.helper-isolation
@@ -885,6 +886,7 @@ private func helperIsolation(_ checks: inout Observations) {
       && verdict(proto: 17) == drop,
     "after the refused hits both probes still run to their verdicts")
   checks.expect(maps.guardsIntact, "no hit wrote outside a map's storage")
+  checks.completeSegment(0)
 }
 
 // MARK: probes.hook.*
@@ -1125,6 +1127,7 @@ private func tracepointHook(_ checks: inout Observations) {
   checks.expect(
     ProbeContext.tracepoint(wordCount: 5, word: { $0 }) == nil,
     "a tracepoint record longer than four words has no context")
+  checks.completeSegment(0)
 }
 
 private func functionHook(_ checks: inout Observations) {
@@ -1152,6 +1155,7 @@ private func functionHook(_ checks: inout Observations) {
     ProbeContext.functionEntry(argumentCount: 7, argument: { $0 }) == nil
       && ProbeContext.functionExit(argumentCount: 7, argument: { $0 }, result: 0) == nil,
     "a function with more than six integer arguments has no context")
+  checks.completeSegment(0)
 }
 
 private func schedulerHook(_ checks: inout Observations) {
@@ -1175,6 +1179,7 @@ private func schedulerHook(_ checks: inout Observations) {
         }
       }, foreign: foreignPacket)
   }
+  checks.completeSegment(0)
 }
 
 private func systemCallHook(_ checks: inout Observations) {
@@ -1198,6 +1203,7 @@ private func systemCallHook(_ checks: inout Observations) {
       // An entry context does not reach an exit probe.
       foreign: ProbeContext.systemCallEntry(number: 3, argument: { $0 }))
   }
+  checks.completeSegment(0)
 }
 
 private func blockAndFileHook(_ checks: inout Observations) {
@@ -1224,6 +1230,7 @@ private func blockAndFileHook(_ checks: inout Observations) {
       foreign: ProbeContext.block(
         .request, device: 1, request: 2, firstBlock: 3, blockCount: 4, quality: 0, status: 0))
   }
+  checks.completeSegment(0)
 }
 
 private func auditHook(_ checks: inout Observations) {
@@ -1247,6 +1254,7 @@ private func auditHook(_ checks: inout Observations) {
         }
       }, foreign: foreignPacket)
   }
+  checks.completeSegment(0)
 }
 
 /// A filter image armed at a point of its family.
@@ -1360,6 +1368,7 @@ private func packetHook(_ checks: inout Observations) {
   checks.expect(
     drained && unfiltered == .pass && !built && point.pointee.failureCount == 3,
     "with the filter detached the packet passes and no context is built")
+  checks.completeSegment(0)
 }
 
 private func endpointHook(_ checks: inout Observations) {
@@ -1447,6 +1456,7 @@ private func endpointHook(_ checks: inout Observations) {
   checks.expect(
     drained && unfiltered && !built,
     "with the filter detached the packet is delivered and no context is built")
+  checks.completeSegment(0)
 }
 
 // MARK: probes.overhead
@@ -1542,59 +1552,100 @@ private func measureTrivialOverhead() -> TrivialOverhead {
   return result
 }
 
-private func overhead(_ context: inout CaseContext) {
-  let heap = HeapMark()
+private func overhead(_ checks: inout Observations, figures: inout Figures) {
   let result = measureTrivialOverhead()
-  let restored = heap.restored
 
-  context.capture.note("rounds", overheadRounds)
-  context.capture.note("repetitions", overheadRepetitions)
-  context.capture.note("verified-worst-case-instructions", result.cost)
+  figures.note("rounds", overheadRounds)
+  figures.note("repetitions", overheadRepetitions)
+  figures.note("verified-worst-case-instructions", result.cost)
   if result.unarmedBest != .max {
-    context.capture.note("unarmed-total-nanoseconds", result.unarmedBest)
-    context.capture.note("unarmed-hit-nanoseconds", result.unarmedBest / overheadRounds)
+    figures.note("unarmed-total-nanoseconds", result.unarmedBest)
+    figures.note("unarmed-hit-nanoseconds", result.unarmedBest / overheadRounds)
   }
   if result.armedBest != .max {
-    context.capture.note("armed-total-nanoseconds", result.armedBest)
-    context.capture.note("armed-hit-nanoseconds", result.armedBest / overheadRounds)
+    figures.note("armed-total-nanoseconds", result.armedBest)
+    figures.note("armed-hit-nanoseconds", result.armedBest / overheadRounds)
   }
   if result.unarmedBest != .max && result.armedBest != .max {
-    context.capture.note(
+    figures.note(
       "hit-overhead-nanoseconds",
       result.armedBest > result.unarmedBest
         ? (result.armedBest &- result.unarmedBest) / overheadRounds : 0)
   }
-  context.expect(result.clock, "the machine has a boot clock")
-  context.expect(result.built, "the compiled trivial probe is loaded at a tracepoint")
-  context.expect(
+  checks.expect(result.clock, "the machine has a boot clock")
+  checks.expect(result.built, "the compiled trivial probe is loaded at a tracepoint")
+  checks.expect(
     result.cost != 0 && result.cost <= ProbeLimit.instructions,
     "the trivial probe carries a verified cost inside the instruction bound")
-  context.expect(result.completed, "every repetition arms, measures and drains the probe")
-  context.expect(!result.armFailed, "the trivial probe is armed by its owning image")
-  context.expect(!result.drainFailed && !result.owned, "every repetition's probe drains exactly once")
-  context.expect(result.unarmedEntries == 0, "an unarmed hit never enters a probe")
-  context.expect(
+  checks.expect(result.completed, "every repetition arms, measures and drains the probe")
+  checks.expect(!result.armFailed, "the trivial probe is armed by its owning image")
+  checks.expect(!result.drainFailed && !result.owned, "every repetition's probe drains exactly once")
+  checks.expect(result.unarmedEntries == 0, "an unarmed hit never enters a probe")
+  checks.expect(
     result.armedEntries == overheadRounds &* overheadRepetitions,
     "every armed hit enters the compiled probe exactly once")
-  context.expect(result.failures == 0, "no trivial hit is rejected")
-  context.expect(restored, "the heap returned to its starting state")
+  checks.expect(result.failures == 0, "no trivial hit is rejected")
+  checks.completeSegment(0)
 }
 
 func nativeProbeCases() -> [GuestCase] {
   [
     GuestCase("probes.maps-and-rings") { context in
       let actors = context.actors
-      measured(&context) { mapsAndRings(&$0, actors: actors) }
+      measuredBehavior(
+        &context, rowKind: "probe-behavior", health: "tarwin-probe-health",
+        behavior: "maps-and-rings"
+      ) { mapsAndRings(&$0, actors: actors) }
     },
-    GuestCase("probes.helper-isolation") { context in measured(&context, helperIsolation) },
-    GuestCase("probes.overhead", overhead),
-    GuestCase("probes.hook.tracepoint") { context in measured(&context, tracepointHook) },
-    GuestCase("probes.hook.function") { context in measured(&context, functionHook) },
-    GuestCase("probes.hook.scheduler") { context in measured(&context, schedulerHook) },
-    GuestCase("probes.hook.syscall") { context in measured(&context, systemCallHook) },
-    GuestCase("probes.hook.block-file") { context in measured(&context, blockAndFileHook) },
-    GuestCase("probes.hook.packet") { context in measured(&context, packetHook) },
-    GuestCase("probes.hook.endpoint") { context in measured(&context, endpointHook) },
-    GuestCase("probes.hook.audit") { context in measured(&context, auditHook) },
+    GuestCase("probes.helper-isolation") { context in
+      measuredBehavior(
+        &context, rowKind: "probe-behavior", health: "tarwin-probe-health",
+        behavior: "helper-isolation", helperIsolation)
+    },
+    GuestCase("probes.overhead") { context in
+      measuredBehaviorWithFigures(
+        &context, rowKind: "probe-behavior", health: "tarwin-probe-health",
+        behavior: "overhead-measurement", overhead)
+    },
+    GuestCase("probes.hook.tracepoint") { context in
+      measuredBehavior(
+        &context, rowKind: "probe-behavior", health: "tarwin-probe-health",
+        behavior: "hook-tracepoint-semantics", tracepointHook)
+    },
+    GuestCase("probes.hook.function") { context in
+      measuredBehavior(
+        &context, rowKind: "probe-behavior", health: "tarwin-probe-health",
+        behavior: "hook-function-semantics", functionHook)
+    },
+    GuestCase("probes.hook.scheduler") { context in
+      measuredBehavior(
+        &context, rowKind: "probe-behavior", health: "tarwin-probe-health",
+        behavior: "hook-scheduler-semantics", schedulerHook)
+    },
+    GuestCase("probes.hook.syscall") { context in
+      measuredBehavior(
+        &context, rowKind: "probe-behavior", health: "tarwin-probe-health",
+        behavior: "hook-syscall-semantics", systemCallHook)
+    },
+    GuestCase("probes.hook.block-file") { context in
+      measuredBehavior(
+        &context, rowKind: "probe-behavior", health: "tarwin-probe-health",
+        behavior: "hook-block-file-semantics", blockAndFileHook)
+    },
+    GuestCase("probes.hook.packet") { context in
+      measuredBehavior(
+        &context, rowKind: "probe-behavior", health: "tarwin-probe-health",
+        behavior: "hook-packet-semantics", packetHook)
+    },
+    GuestCase("probes.hook.endpoint") { context in
+      measuredBehavior(
+        &context, rowKind: "probe-behavior", health: "tarwin-probe-health",
+        behavior: "hook-endpoint-semantics", endpointHook)
+    },
+    GuestCase("probes.hook.audit") { context in
+      measuredBehavior(
+        &context, rowKind: "probe-behavior", health: "tarwin-probe-health",
+        behavior: "hook-audit-semantics", auditHook)
+    },
   ]
 }

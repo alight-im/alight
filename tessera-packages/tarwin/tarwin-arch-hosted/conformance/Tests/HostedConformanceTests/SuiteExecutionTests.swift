@@ -50,6 +50,20 @@ final class SuiteExecutionTests: XCTestCase {
       })
   }
 
+  func testPortCompletionSemanticsHold() {
+    let result = run("objects.port-completion-semantics")
+    XCTAssertEqual(
+      result.outcome.status, .pass, "port semantics wrong: \(result.outcome.summary)")
+    XCTAssertTrue(
+      result.outcome.rows.contains {
+        $0.hasPrefix("port-completion\tcompletion-ring-backpressure-no-loss\tcompleted-passed")
+      })
+    XCTAssertTrue(
+      result.outcome.rows.contains {
+        $0.hasPrefix("port-completion\tclose-disarms-and-invalidates\tcompleted-passed")
+      })
+  }
+
   func testChannelCompletionCancellationAndPeerDeathHold() {
     let result = run("objects.channel-completion-cancel-close")
     XCTAssertEqual(
@@ -62,6 +76,20 @@ final class SuiteExecutionTests: XCTestCase {
     XCTAssertTrue(
       result.outcome.rows.contains {
         $0.hasPrefix("channel-completion\tpeer-close-completion-exactly-once\tcompleted-passed")
+      })
+  }
+
+  func testSynchronousCallSemanticsHold() {
+    let result = run("objects.synchronous-call-semantics")
+    XCTAssertEqual(
+      result.outcome.status, .pass, "synchronous calls wrong: \(result.outcome.summary)")
+    XCTAssertTrue(
+      result.outcome.rows.contains {
+        $0.hasPrefix("synchronous-call\tdirect-switch-charges-caller\tcompleted-passed")
+      })
+    XCTAssertTrue(
+      result.outcome.rows.contains {
+        $0.hasPrefix("synchronous-call\ttransaction-matching-exactly-once\tcompleted-passed")
       })
   }
 

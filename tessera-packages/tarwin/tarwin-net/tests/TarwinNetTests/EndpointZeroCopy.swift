@@ -292,7 +292,7 @@ final class EndpointZeroCopyTests: XCTestCase {
     let sent = ctx.bridge.drainScatter(
       at: 1, congested: false,
       readVectors: { ctx.worker.referencedTransmitVectors(pin: $0) },
-      transmit: { vectors, _ in
+      transmit: { vectors, _, _, _, _ in
         transmitted.append(vectors)
         return true
       })
@@ -393,7 +393,7 @@ final class EndpointZeroCopyTests: XCTestCase {
       ctx.bridge.drainScatter(
         at: 1, congested: false,
         readVectors: { ctx.worker.referencedTransmitVectors(pin: $0) },
-        transmit: { vectors, _ in
+        transmit: { vectors, _, _, _, _ in
           transmitted.append(vectors)
           return true
         }),
@@ -423,7 +423,7 @@ final class EndpointZeroCopyTests: XCTestCase {
       ctx.bridge.drainScatter(
         at: 1, congested: false,
         readVectors: { ctx.worker.referencedTransmitVectors(pin: $0) },
-        transmit: { _, _ in true }),
+        transmit: { _, _, _, _, _ in true }),
       1)
     XCTAssertTrue(ctx.pins[token]?.released ?? false)
     XCTAssertEqual(ctx.completions.count, 1)
@@ -455,7 +455,7 @@ final class EndpointZeroCopyTests: XCTestCase {
       ctx.bridge.drainScatter(
         at: 1, congested: false,
         readVectors: { ctx.worker.referencedTransmitVectors(pin: $0) },
-        transmit: { _, _ in true }),
+        transmit: { _, _, _, _, _ in true }),
       0)
   }
 
@@ -534,7 +534,7 @@ final class EndpointZeroCopyTests: XCTestCase {
     var progress = true
     while progress {
       progress = false
-      if ctx.bridge.drain(at: now, congested: false, transmit: { bytes, _ in
+      if ctx.bridge.drain(at: now, congested: false, transmit: { bytes, _, _, _, _ in
         packets.append(Array(bytes))
         return true
       }) > 0 { progress = true }
@@ -545,7 +545,7 @@ final class EndpointZeroCopyTests: XCTestCase {
           token = $0
           return ctx.worker.referencedTransmitVectors(pin: $0)
         },
-        transmit: { _, _ in
+        transmit: { _, _, _, _, _ in
           guard let pin = ctx.pins[token] else { return false }
           var packet = pin.header
           for span in pin.payloadSpans {

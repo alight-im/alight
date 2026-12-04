@@ -1,0 +1,166 @@
+import XCTest
+
+@testable import TarwinSyncAdvanced
+
+private final class EdgeQueueRig {
+  let sleepers: UnsafeMutableBufferPointer<EdgeWaitSleeper>
+  let head: UnsafeMutablePointer<Int>
+  let tail: UnsafeMutablePointer<Int>
+  let queue: UnsafeMutablePointer<KernelEdgeWaitQueue>
+
+  init(capacity: Int) {
+    sleepers = .allocate(capacity: capacity)
+    for i in sleepers.indices { (sleepers.baseAddress! + i).initialize(to: EdgeWaitSleeper()) }
+    head = .allocate(capacity: 1)
+    tail = .allocate(capacity: 1)
+    head.initialize(to: -1)
+    tail.initialize(to: -1)
+    queue = .allocate(capacity: 1)
+    queue.initialize(to: KernelEdgeWaitQueue(sleepers: sleepers, head: head, tail: tail)!)
+  }
+
+  deinit {
+    queue.deinitialize(count: 1)
+    queue.deallocate()
+    head.deallocate()
+    tail.deallocate()
+    sleepers.deallocate()
+  }
+}
+
+final class EdgeWaitQueueTests: XCTestCase {
+  private func ticket(_ result: EdgeWaitPrepareResult) -> EdgeWaitTicket? {
+    if case .queued(let ticket) = result { return ticket }
+    return nil
+  }
+
+  func testFalseTwiceQueuesAndWakeFreezesSnapshot() throws {
+    let rig = EdgeQueueRig(capacity: 3)
+    var samples = 0
+    let first = try XCTUnwrap(
+      ticket(rig.queue.pointee.prepare(thread: 11, context: 21, sample: {
+        samples += 1
+        return nil
+      })))
+    XCTAssertEqual(samples, 2, "admission samples before insertion and before commit")
+    XCTAssertEqual(rig.queue.pointee.queuedCount(), 1)
+
+    var wakes: [EdgeWake] = []
+    XCTAssertEqual(rig.queue.pointee.wake(count: 1, snapshot: 0xA5) { wakes.append($0) }, 1)
+    XCTAssertEqual(wakes.count, 1)
+    XCTAssertEqual(wakes[0].ticket, first)
+    XCTAssertEqual(wakes[0].thread, 11)
+    XCTAssertEqual(wakes[0].context, 21)
+    XCTAssertEqual(wakes[0].snapshot, 0xA5)
+    XCTAssertEqual(rig.queue.pointee.wakeSnapshot(first), 0xA5)
+    XCTAssertEqual(rig.queue.pointee.finish(first, as: .timeout), .alreadyWoken(0xA5))
+    XCTAssertEqual(rig.queue.pointee.queuedCount(), 0)
+  }
+
+  func testFirstSatisfiedSampleNeverQueues() {
+    let rig = EdgeQueueRig(capacity: 1)
+    var samples = 0
+    let result = rig.queue.pointee.prepare(thread: 1, context: 2, sample: {
+      samples += 1
+      return UInt64(77)
+    })
+    XCTAssertEqual(result, .satisfied(77))
+    XCTAssertEqual(samples, 1)
+    XCTAssertEqual(rig.queue.pointee.queuedCount(), 0)
+  }
+
+  func testSecondSatisfiedSampleRetractsWithoutAWakeEvent() throws {
+    let rig = EdgeQueueRig(capacity: 1)
+    var samples = 0
+    let result = rig.queue.pointee.prepare(thread: 1, context: 2, sample: {
+      samples += 1
+      return samples == 1 ? nil : UInt64(88)
+    })
+    XCTAssertEqual(result, .satisfied(88))
+    XCTAssertEqual(samples, 2)
+    XCTAssertEqual(rig.queue.pointee.queuedCount(), 0)
+
+    // Private retraction leaves the slot immediately reusable, and the next
+    // use has a different ticket.
+    let next = try XCTUnwrap(ticket(rig.queue.pointee.prepare(thread: 1, context: 2) { nil }))
+    XCTAssertEqual(rig.queue.pointee.queuedCount(), 1)
+    XCTAssertEqual(rig.queue.pointee.finish(next, as: .cancelled), .ended)
+  }
+
+  func testCancellationIsExactlyOnceAndStaleTicketsDoNotKillRearm() throws {
+    let rig = EdgeQueueRig(capacity: 1)
+    let first = try XCTUnwrap(ticket(rig.queue.pointee.prepare(thread: 1, context: 2) { nil }))
+    XCTAssertEqual(rig.queue.pointee.finish(first, as: .cancelled), .ended)
+    XCTAssertEqual(rig.queue.pointee.finish(first, as: .cancelled), .stale)
+
+    let second = try XCTUnwrap(ticket(rig.queue.pointee.prepare(thread: 1, context: 2) { nil }))
+    XCTAssertNotEqual(first, second)
+    XCTAssertEqual(rig.queue.pointee.finish(first, as: .timeout), .stale)
+    XCTAssertEqual(rig.queue.pointee.queuedCount(), 1)
+    XCTAssertEqual(rig.queue.pointee.finish(second, as: .timeout), .ended)
+    XCTAssertEqual(rig.queue.pointee.queuedCount(), 0)
+  }
+
+  func testFifoPartialWakeAndCountZero() throws {
+    let rig = EdgeQueueRig(capacity: 3)
+    var tickets: [EdgeWaitTicket] = []
+    for i in 0..<3 {
+      tickets.append(try XCTUnwrap(ticket(rig.queue.pointee.prepare(thread: UInt64(i + 1), context: 9) { nil })))
+    }
+    XCTAssertEqual(rig.queue.pointee.wake(count: 0) { _ in }, 0)
+    XCTAssertEqual(rig.queue.pointee.queuedCount(), 3)
+    var order: [UInt64] = []
+    XCTAssertEqual(rig.queue.pointee.wake(count: 2, snapshot: 4) { order.append($0.thread) }, 2)
+    XCTAssertEqual(order, [1, 2])
+    XCTAssertEqual(rig.queue.pointee.queuedCount(), 1)
+    XCTAssertEqual(rig.queue.pointee.finish(tickets[2], as: .cancelled), .ended)
+    XCTAssertEqual(rig.queue.pointee.finish(tickets[0], as: .cancelled), .alreadyWoken(4))
+  }
+
+  func testMatchingWakeLeavesOtherBitsQueuedInOrder() throws {
+    let rig = EdgeQueueRig(capacity: 4)
+    let a = try XCTUnwrap(ticket(rig.queue.pointee.prepare(thread: 1, context: 1, selector: 0x1) { nil }))
+    let b = try XCTUnwrap(ticket(rig.queue.pointee.prepare(thread: 2, context: 2, selector: 0x2) { nil }))
+    let c = try XCTUnwrap(ticket(rig.queue.pointee.prepare(thread: 3, context: 3, selector: 0x3) { nil }))
+    let d = try XCTUnwrap(ticket(rig.queue.pointee.prepare(thread: 4, context: 4, selector: 0x4) { nil }))
+
+    var woken: [EdgeWake] = []
+    XCTAssertEqual(
+      rig.queue.pointee.wakeMatching(count: .max, bits: 0x1, snapshot: 0xF0) { woken.append($0) }, 2)
+    XCTAssertEqual(woken.map(\.ticket), [a, c])
+    XCTAssertEqual(woken.map(\.snapshot), [0xF0, 0xF0])
+    XCTAssertEqual(rig.queue.pointee.queuedCount(), 2)
+    XCTAssertNil(rig.queue.pointee.wakeSnapshot(b))
+    XCTAssertNil(rig.queue.pointee.wakeSnapshot(d))
+
+    var rest: [EdgeWaitTicket] = []
+    XCTAssertEqual(rig.queue.pointee.wake(count: .max, snapshot: 9) { rest.append($0.ticket) }, 2)
+    XCTAssertEqual(rest, [b, d])
+  }
+
+  func testCapacityAndInvalidArgumentsAreExact() throws {
+    let rig = EdgeQueueRig(capacity: 1)
+    XCTAssertEqual(rig.queue.pointee.prepare(thread: 0, context: 2) { nil }, .invalid)
+    XCTAssertEqual(rig.queue.pointee.prepare(thread: 1, context: 0) { nil }, .invalid)
+    _ = try XCTUnwrap(ticket(rig.queue.pointee.prepare(thread: 1, context: 2) { nil }))
+    XCTAssertEqual(rig.queue.pointee.prepare(thread: 2, context: 2) { nil }, .full)
+  }
+
+  /// Prepare/wake turnover is a bounded linked-list operation at every
+  /// capacity, not a scan of free or completed slots.
+  func testPrepareWakeTurnoverBenchmark() {
+    let rig = EdgeQueueRig(capacity: 256)
+    measure {
+      for round in 0..<64 {
+        var last: EdgeWaitTicket?
+        for i in 0..<256 {
+          if case .queued(let ticket) = rig.queue.pointee.prepare(
+            thread: UInt64(i + 1), context: UInt64(round + 1), sample: { nil })
+          { last = ticket }
+        }
+        XCTAssertNotNil(last)
+        XCTAssertEqual(rig.queue.pointee.wake(count: .max) { _ in }, 256)
+      }
+    }
+  }
+}

@@ -90,6 +90,9 @@ public struct CaseContext {
   public let actors: Int
   public var capture = Capture()
   public private(set) var failed = false
+  /// Set only by the case itself reaching the explicit end of its finite
+  /// observation sequence; a wrapper reads it for the completion row.
+  public private(set) var behaviorCompleted = false
 
   public init(
     collection: [UInt8], architecture: StaticString, build: StaticString, key: [UInt8], actors: Int
@@ -104,6 +107,11 @@ public struct CaseContext {
   /// Fails the case without adding to the capture, for cases whose capture
   /// has a fixed machine-readable prefix.
   public mutating func markFailed() { failed = true }
+
+  /// The case's finite observation sequence reached its end. Merely
+  /// returning from the case body is not evidence of completion: an early
+  /// return on a failed prerequisite never calls this.
+  public mutating func completeBehavior() { behaviorCompleted = true }
 
   /// Records one observation. A false observation fails the case and names
   /// itself in the capture; the case keeps running so one capture shows

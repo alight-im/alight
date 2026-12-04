@@ -12,10 +12,10 @@
 /// Storage layout, in 64-bit words:
 ///   0 capacity, 1 where the token index starts, 2 where the caller-pin
 ///   index starts, 3...7 unused; then a `WordMap` from bridge token to
-///   seven value words (kind, pool slot plus one, flow, caller pin,
-///   offloads, segment size, scatter-vector count), then a `WordMap` from
-///   caller pin to bridge token. Copies of this value name the same
-///   storage.
+///   eight value words (kind, pool slot plus one, flow, caller pin,
+///   offloads, segment size, scatter-vector count, VLAN tag), then a
+///   `WordMap` from caller pin to bridge token. Copies of this value name
+///   the same storage.
 public struct TxPinTable {
   public enum Kind: UInt64 {
     case pool = 1
@@ -30,6 +30,9 @@ public struct TxPinTable {
     /// Caller-owned pin for `.referenced`, zero for `.pool`.
     public let external: UInt64
     public let offloads: UInt32, segmentSize: UInt32, scatterVectors: UInt32
+    /// The 802.1Q tag the device inserts when `offloads` carries the VLAN
+    /// bit; zero otherwise.
+    public let vlanTag: UInt16
   }
 
   private let words: UnsafeMutableBufferPointer<UInt64>
@@ -37,7 +40,7 @@ public struct TxPinTable {
   private let byExternal: WordMap
 
   private static let header = 8
-  private static let valueWords = 7
+  private static let valueWords = 8
 
   /// The largest number of simultaneously outstanding transmit pins one
   /// table tracks, far above the queue geometries this stack composes.
@@ -131,7 +134,8 @@ public struct TxPinTable {
       external: byToken[position, 3],
       offloads: UInt32(byToken[position, 4]),
       segmentSize: UInt32(byToken[position, 5]),
-      scatterVectors: UInt32(byToken[position, 6]))
+      scatterVectors: UInt32(byToken[position, 6]),
+      vlanTag: UInt16(byToken[position, 7]))
   }
 
   /// What bridge `token` names, or nil when no outstanding packet uses it.
@@ -142,7 +146,7 @@ public struct TxPinTable {
 
   private func insert(
     token: UInt64, kind: Kind, poolSlot: Int?, flow: UInt64, external: UInt64,
-    offloads: UInt32, segmentSize: UInt32, scatterVectors: UInt32
+    offloads: UInt32, segmentSize: UInt32, scatterVectors: UInt32, vlanTag: UInt16
   ) -> Bool {
     guard token != 0, flow != 0, byToken.position(of: token) == nil,
       let position = byToken.insert(token)
@@ -154,6 +158,7 @@ public struct TxPinTable {
     byToken[position, 4] = UInt64(offloads)
     byToken[position, 5] = UInt64(segmentSize)
     byToken[position, 6] = UInt64(scatterVectors)
+    byToken[position, 7] = UInt64(vlanTag)
     return true
   }
 
@@ -162,12 +167,13 @@ public struct TxPinTable {
   /// zero, the flow is zero, the token is already present or the table is full.
   @discardableResult
   public func insertPool(
-    token: UInt64, slot: Int, flow: UInt64, offloads: UInt32, segmentSize: UInt32
+    token: UInt64, slot: Int, flow: UInt64, offloads: UInt32, segmentSize: UInt32,
+    vlanTag: UInt16 = 0
   ) -> Bool {
     guard slot >= 0 else { return false }
     return insert(
       token: token, kind: .pool, poolSlot: slot, flow: flow, external: 0,
-      offloads: offloads, segmentSize: segmentSize, scatterVectors: 0)
+      offloads: offloads, segmentSize: segmentSize, scatterVectors: 0, vlanTag: vlanTag)
   }
 
   /// Remember bridge `token` as caller-owned `pin` carrying `flow`, the
@@ -177,12 +183,13 @@ public struct TxPinTable {
   @discardableResult
   public func insertReferenced(
     token: UInt64, external: UInt64, flow: UInt64, scatterVectors: UInt32,
-    offloads: UInt32, segmentSize: UInt32
+    offloads: UInt32, segmentSize: UInt32, vlanTag: UInt16 = 0
   ) -> Bool {
     guard external != 0, !byExternal.contains(external) else { return false }
     guard insert(
       token: token, kind: .referenced, poolSlot: nil, flow: flow, external: external,
-      offloads: offloads, segmentSize: segmentSize, scatterVectors: scatterVectors)
+      offloads: offloads, segmentSize: segmentSize, scatterVectors: scatterVectors,
+      vlanTag: vlanTag)
     else { return false }
     // The reverse index has the same capacity and never holds more entries
     // than the token index just proved it has room for.

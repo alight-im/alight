@@ -2861,19 +2861,22 @@ private func withMemorySpace(
 @Test func reclaimOrderingAndCandidateScans() {
   // §13.10.3 order: purge, compression, swap where allowed, then jetsam.
   #expect(reclaimMechanism(
-    volatileAvailable: true, compressibleAvailable: true, swappableAvailable: true,
+    volatileAvailable: true, cleanFileAvailable: true, compressibleAvailable: true, swappableAvailable: true,
     device: .laptop) == .purgeVolatile)
   #expect(reclaimMechanism(
-    volatileAvailable: false, compressibleAvailable: true, swappableAvailable: true,
-    device: .laptop) == .compress)
+    volatileAvailable: false, cleanFileAvailable: true, compressibleAvailable: true, swappableAvailable: true,
+    device: .laptop) == .evictCleanFile)
   #expect(reclaimMechanism(
-    volatileAvailable: false, compressibleAvailable: false, swappableAvailable: true,
+    volatileAvailable: false, cleanFileAvailable: false, compressibleAvailable: true,
+    swappableAvailable: true, device: .laptop) == .compress)
+  #expect(reclaimMechanism(
+    volatileAvailable: false, cleanFileAvailable: false, compressibleAvailable: false, swappableAvailable: true,
     device: .server) == .swap)
   #expect(reclaimMechanism(
-    volatileAvailable: false, compressibleAvailable: false, swappableAvailable: true,
+    volatileAvailable: false, cleanFileAvailable: false, compressibleAvailable: false, swappableAvailable: true,
     device: .phone) == .exhausted)
   #expect(reclaimMechanism(
-    volatileAvailable: false, compressibleAvailable: false, swappableAvailable: false,
+    volatileAvailable: false, cleanFileAvailable: false, compressibleAvailable: false, swappableAvailable: false,
     device: .laptop) == .exhausted)
 
   withMemorySpace { space in

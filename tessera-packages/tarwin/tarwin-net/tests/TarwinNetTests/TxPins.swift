@@ -25,11 +25,13 @@ final class TxPinTableTests: XCTestCase {
 
   func testPoolAndReferencedPinsKeepTheirOwnNamespacesAndMetadata() {
     withTable(capacity: 8) { table in
-      XCTAssertTrue(table.insertPool(token: 1, slot: 3, flow: 20, offloads: 2, segmentSize: 1460))
+      XCTAssertTrue(
+        table.insertPool(
+          token: 1, slot: 3, flow: 20, offloads: 2, segmentSize: 1460, vlanTag: 0xa064))
       XCTAssertTrue(
         table.insertReferenced(
           token: 2, external: 1, flow: 30, scatterVectors: 0,
-          offloads: 4, segmentSize: 1200))
+          offloads: 4, segmentSize: 1200, vlanTag: 0x2065))
       XCTAssertTrue(table.containsExternal(1))
       XCTAssertFalse(table.containsExternal(2))
 
@@ -39,6 +41,7 @@ final class TxPinTableTests: XCTestCase {
       XCTAssertEqual(pool?.flow, 20)
       XCTAssertEqual(pool?.offloads, 2)
       XCTAssertEqual(pool?.segmentSize, 1460)
+      XCTAssertEqual(pool?.vlanTag, 0xa064)
       XCTAssertEqual(pool?.external, 0)
 
       let referenced = table.entry(2)
@@ -47,6 +50,7 @@ final class TxPinTableTests: XCTestCase {
       XCTAssertEqual(referenced?.external, 1)
       XCTAssertEqual(referenced?.flow, 30)
       XCTAssertEqual(referenced?.scatterVectors, 0)
+      XCTAssertEqual(referenced?.vlanTag, 0x2065)
 
       XCTAssertFalse(table.insertPool(token: 1, slot: 4, flow: 21, offloads: 0, segmentSize: 0))
       XCTAssertFalse(

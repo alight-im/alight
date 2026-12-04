@@ -58,7 +58,7 @@ struct KiosModuleSupportTests {
     let cache = root.appending(path: ".kcode/manifests", directoryHint: .isDirectory)
     try FileManager.default.createDirectory(at: cache, withIntermediateDirectories: true)
 
-    func seedPackage(_ name: String, products: [String]) throws {
+    func seedPackage(_ name: String, products: [String], dependencies: [String]? = nil) throws {
       let package = root.appending(path: name, directoryHint: .isDirectory)
       try FileManager.default.createDirectory(at: package, withIntermediateDirectories: true)
       let manifest = package.appending(path: "Package.swift")
@@ -68,6 +68,10 @@ struct KiosModuleSupportTests {
       let stamp = "\(attributes[.size] as? Int ?? 0) \(modified)"
       try Data(([stamp] + products).joined(separator: "\n").utf8)
         .write(to: cache.appending(path: "\(name).products"))
+      if let dependencies {
+        try Data(([stamp] + dependencies).joined(separator: "\n").utf8)
+          .write(to: cache.appending(path: "\(name).local-dependencies"))
+      }
     }
     try seedPackage("KAuthenticationServices", products: [
       "KAuthenticationServices", "_AuthenticationServices_SwiftUI",
@@ -112,6 +116,42 @@ struct KiosModuleSupportTests {
     #expect(bootstrap?.destination == request.destination)
     #expect(bootstrap?.extraSwiftFlags == request.extraSwiftFlags)
     #expect(KiosTree.openSourceFoundationBootstrapRequest(for: request, packages: ["KPhotosUI"]) == nil)
+  }
+
+  @Test func umbrellaPackageSelectionIncludesTheKiosDependencyClosure() async throws {
+    let root = FileManager.default.temporaryDirectory
+      .appending(path: "kcode-kios-selection-\(UUID().uuidString)", directoryHint: .isDirectory)
+    let cache = root.appending(path: ".kcode/manifests", directoryHint: .isDirectory)
+    try FileManager.default.createDirectory(at: cache, withIntermediateDirectories: true)
+
+    func seedPackage(_ name: String, dependencies: [String]) throws {
+      let package = root.appending(path: name, directoryHint: .isDirectory)
+      try FileManager.default.createDirectory(at: package, withIntermediateDirectories: true)
+      let manifest = package.appending(path: "Package.swift")
+      try Data("// swift-tools-version: 6.4\nimport PackageDescription\n".utf8).write(to: manifest)
+      let attributes = try FileManager.default.attributesOfItem(atPath: manifest.path)
+      let modified = (attributes[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+      let stamp = "\(attributes[.size] as? Int ?? 0) \(modified)"
+      try Data([stamp, name].joined(separator: "\n").utf8)
+        .write(to: cache.appending(path: "\(name).products"))
+      try Data(([stamp] + dependencies).joined(separator: "\n").utf8)
+        .write(to: cache.appending(path: "\(name).local-dependencies"))
+    }
+    try seedPackage("KApp", dependencies: ["KMiddle"])
+    try seedPackage("KMiddle", dependencies: ["KLeaf"])
+    try seedPackage("KLeaf", dependencies: [])
+    try seedPackage("KUnrelated", dependencies: [])
+
+    let tree = try #require(KiosTree(at: root))
+    let umbrella = try await tree.umbrellaPackage(
+      using: SwiftPMDriver(console: .quiet), including: ["KApp"])
+    #expect(Set(umbrella.packages) == ["KApp", "KMiddle", "KLeaf"])
+    #expect(umbrella.directory.lastPathComponent.hasPrefix("sdk-umbrella-"))
+    let manifest = try String(contentsOf: umbrella.directory.appending(path: "Package.swift"), encoding: .utf8)
+    #expect(manifest.contains(".package(path: \"../../KApp\"),"))
+    #expect(!manifest.contains(".package(path: \"../../KMiddle\"),"))
+    #expect(!manifest.contains(".package(path: \"../../KLeaf\"),"))
+    #expect(!manifest.contains(".package(path: \"../../KUnrelated\"),"))
   }
 
   @Test func clangModulePackagesIncludeVendoredFoundation() throws {

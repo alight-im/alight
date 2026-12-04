@@ -296,7 +296,26 @@ final class MachineInventoryTests: XCTestCase {
     XCTAssertNotEqual(evidence.powerStates & DevicePowerState.d1.bit, 0)
     XCTAssertEqual(evidence.powerStates & DevicePowerState.d2.bit, 0)
     XCTAssertNotEqual(evidence.powerStates & DevicePowerState.d3hot.bit, 0)
+    XCTAssertEqual(evidence.powerFacts?.capability, 0x40)
+    XCTAssertEqual(evidence.powerFacts?.version, 3)
+    XCTAssertEqual(evidence.powerFacts?.pmeSupport, 0x10)
     XCTAssertNil(evidence.acsCapability)
+  }
+
+  func testProbeFailsMalformedPowerCapabilityEvidenceClosed() {
+    var sim = SimMachine()
+    sim.add(
+      SimFunction(device: 0x1040, classCode: 0x020000).power(d1: true, pme: 0x10),
+      bus: 0, device: 4)
+    let key = SimMachine.key(0, 0, 4, 0)
+    sim.functions[key]?.words[0x40 / 4] = 0x0000_4001
+    let words = sim.functions[key]!.words
+    let evidence = probePciFunction(
+      PciFunction(bus: 0, device: 4, functionNumber: 0, identity: words[0], classRevision: words[2], parent: -1),
+      segment: 0, access: &sim)
+    XCTAssertNil(evidence.powerFacts)
+    XCTAssertEqual(evidence.powerStates, DevicePowerState.d0.bit)
+    XCTAssertFalse(evidence.wakeCapable)
   }
 
   /// ACS is switched on and the evidence is what the function kept, not what

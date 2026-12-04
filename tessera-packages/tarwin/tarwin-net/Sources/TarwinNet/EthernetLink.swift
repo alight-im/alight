@@ -50,6 +50,30 @@ public enum LinkOutput: Equatable {
   case malformed
 }
 
+/// One scatter/gather IP packet after Ethernet next-hop resolution. The
+/// vectors are the packet's original DMA vectors (IP header first); `header`
+/// is the contiguous Ethernet header the driver transmits ahead of them.
+/// `offloads`, `segmentSize` and `vlanTag` are the exact ring metadata: when
+/// the VLAN bit is set the device inserts `vlanTag`; otherwise any tag is
+/// already inside `header`.
+public struct LinkScatterFrame: Equatable {
+  public let header: [UInt8]
+  public let vectors: [NetDmaVector]
+  public let offloads: UInt32, segmentSize: UInt32
+  public let vlanTag: UInt16
+
+  public init(
+    header: [UInt8], vectors: [NetDmaVector], offloads: UInt32, segmentSize: UInt32,
+    vlanTag: UInt16
+  ) {
+    self.header = header
+    self.vectors = vectors
+    self.offloads = offloads
+    self.segmentSize = segmentSize
+    self.vlanTag = vlanTag
+  }
+}
+
 public enum LinkHeader: Equatable {
   /// The bytes that precede the IP packet on the wire, and the tag for the
   /// device to insert (meaningful when `hardwareTag` is true).
@@ -437,8 +461,11 @@ public final class EthernetLink {
   ) -> LinkHeader {
     switch resolve(packet, at: now, emit: emit) {
     case .malformed:
+      droppedPackets &+= 1
       return .malformed
     case .unreachable(let reason):
+      droppedPackets &+= 1
+      report(Array(packet), reason)
       return .unreachable(reason)
     case .waiting:
       return .waiting

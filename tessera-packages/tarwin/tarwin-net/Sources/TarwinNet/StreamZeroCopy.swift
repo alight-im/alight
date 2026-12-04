@@ -150,7 +150,7 @@ extension NetWorker {
       segmentSize: segmentSize,
       costBytes: UInt32(min(wireCost ?? frameBytes, Int(UInt32.max))),
       scatterVectors: UInt32(scatter.vectors.count))
-    registerReferencedTransmit(pin: scatter.token, vectors: scatter.vectors)
+    registerReferencedTransmit(pin: scatter.token, vectors: scatter.vectors, packet: header)
     let forget = referencedTransmitForgetter()
     let releasePin = source.releasePin
     let published = bridge.publishReferenced(packet, pin: scatter.token) { token, _ in

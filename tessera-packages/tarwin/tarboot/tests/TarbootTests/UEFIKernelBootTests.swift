@@ -25,7 +25,7 @@ import Testing
     }
     let allocation = UInt(pages) * 4096
     #expect(allocation >= 8192)
-    #expect(allocation - 4096 >= UInt(32 * (capacity + 6)))
+    #expect(allocation - 4096 >= UInt(32 * (capacity + 8)))
   }
-  #expect(uefiHandoffPageCount(regionCapacity: (Int.max - 4096) / 32 - 5) == nil)
+  #expect(uefiHandoffPageCount(regionCapacity: (Int.max - 4096) / 32 - 7) == nil)
 }

@@ -523,6 +523,7 @@ private func call(_ checks: inout Observations) {
         notify: noNotify) == .failed(.invalidArgument) && pair.peek(at: .b) == nil,
       "a call whose message is not a request is refused and nothing is queued")
   }
+  checks.completeSegment(0)
 }
 
 // MARK: ipc.cancel
@@ -731,6 +732,7 @@ private func cancel(_ checks: inout Observations) {
     slots.deallocate()
     _ = waiters.withdrawAll(service: service, pair: pair, cpu: &cpu, now: now)
   }
+  checks.completeSegment(0)
 }
 
 // MARK: ipc.peer-death
@@ -942,12 +944,25 @@ private func peerDeath(_ checks: inout Observations) {
   }
   slots.deinitialize()
   slots.deallocate()
+  checks.completeSegment(0)
 }
 
 func synchronousIPCCases() -> [GuestCase] {
   [
-    GuestCase("ipc.call") { measured(&$0, call) },
-    GuestCase("ipc.cancel") { measured(&$0, cancel) },
-    GuestCase("ipc.peer-death") { measured(&$0, peerDeath) },
+    GuestCase("ipc.call") { context in
+      measuredBehavior(
+        &context, rowKind: "object-ipc-behavior", health: "tarwin-object-ipc-health",
+        behavior: "synchronous-call-semantics", call)
+    },
+    GuestCase("ipc.cancel") { context in
+      measuredBehavior(
+        &context, rowKind: "object-ipc-behavior", health: "tarwin-object-ipc-health",
+        behavior: "cancellation", cancel)
+    },
+    GuestCase("ipc.peer-death") { context in
+      measuredBehavior(
+        &context, rowKind: "object-ipc-behavior", health: "tarwin-object-ipc-health",
+        behavior: "peer-death", peerDeath)
+    },
   ]
 }

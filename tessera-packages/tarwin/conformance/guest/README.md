@@ -166,7 +166,16 @@ own run queue for one processor (`BootstrapCPU`), with a handle table for
 each of the two processes and the per-thread message areas as plain memory;
 the switch they observe is the run queue's choice of thread and of the
 scheduling context it charges, not a register switch between address spaces.
-Each case also checks that it left the heap as it found it.
+Each behavior case also checks that it left the heap as it found it.
+
+`objects.handle-lifetime`, the channel, port and ring cases, and the three
+synchronous-call cases write the controller's `tarwin-object-ipc-health`
+capture. The health prefix, binding rows, one `object-ipc-behavior` row and
+the exact terminator are written before the raw observations. The behavior
+row is `completed-passed` only when the case reached the explicit end of its
+finite observation sequence with every observation passing; an early return
+is `incomplete` (or `failed-incomplete` when a failure was already observed),
+never a pass.
 
 The Scheduling cases run the kernel's scheduler on the machine. Each gives a
 processor's run queue a clock the case advances and a machine boundary that
@@ -187,7 +196,10 @@ its next timer event:
 
 Time in these cases is the case's clock, not the machine's, so they prove the
 scheduler's decisions on each instruction set, not latency: the §12.11 targets
-need a running kernel on a reference device and have no case.
+need a running kernel on a reference device and have no case. These eight
+finite cases write the same strict completion-health shape under
+`tarwin-scheduling-health`, each with one sealed `scheduling-behavior` row;
+only an explicitly completed, fully passing sequence is `completed-passed`.
 
 `sched.preemption-critical-section` (`PreemptionBound.swift`,
 `check-preemption-guest.sh`) is the one Scheduling case on the machine's own
@@ -324,6 +336,14 @@ dispatch:
 | `probes.verifier-negative` | One instruction past the bound, an overflowing cost, or a refused part inside any sequence, branch or loop is refused. Attach is refused without the Probe resource, past the bound, with no cost, for another hook, with a map that differs from the declaration, the same object twice, or past the quota, when verification or publication fails, and over a live probe; every refusal leaves nothing pinned. |
 | `probes.hooks` | Observing hooks write maps and rings and return no verdict; a packet filter must answer pass, drop, redirect to a resolved endpoint or mark; an endpoint filter pass or drop. The runtime completes a probe at exactly its verified cost and rejects one instruction more, a backwards meter and a verdict its hook may not give. A hook point is claimed by one image, armed within the bound, entered with the site's context, counts rejected hits, drops the packet on any of them, and is not released while a hit is inside. |
 
+Every Probes case writes the controller's strict `tarwin-probe-health`
+capture through the shared behavior-health wrapper: the machine-readable
+prefix, the binding rows, one `probe-behavior` row naming the case's behavior
+and the exact terminator come first, with the raw observations and, for
+`probes.overhead`, the measured figures after it. The row is
+`completed-passed` only when the case itself reached the explicit end of its
+finite observation sequence with every observation passing.
+
 The compiler's verifier, which reads probe source and proves loop bounds, is
 not part of the image: in those three cases the probe entry is a closure of
 the case and the instruction meter is the case's counter.
@@ -434,6 +454,14 @@ with the views and parsers the trace and logger services use.
 There is no trace service, logger service or user thread in the image, and
 no PMU: the reader is the case, the counter unit a session programs and the
 stack a sample walks are memory the case builds (decision AC-033).
+
+The Devices, GPU and Power policy cases write the same strict
+completion-health shape as the other finite behavior suites: one behavior row
+under `tarwin-device-health`, `tarwin-gpu-health` or `tarwin-power-health`,
+written before the raw observations the case buffered while it ran. The row
+is `completed-passed` only when the body itself reached the explicit end of
+its finite observation sequence with every observation passing.
+`power.10000-cycles` keeps its own strict cycle record.
 
 `device.dma-isolation` (aarch64 only, `check-devices-guest.sh`) runs the
 kernel's DMA path of §19.4 against a machine with a translation unit and
