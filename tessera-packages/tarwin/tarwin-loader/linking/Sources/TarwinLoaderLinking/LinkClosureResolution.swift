@@ -26,6 +26,19 @@ public struct LinkClosureImage {
   }
 }
 
+private func compareClosureModuleNames(
+  _ left: UnsafeRawBufferPointer, _ right: UnsafeRawBufferPointer
+) -> Int {
+  let count = min(left.count, right.count)
+  for index in 0..<count {
+    let a = left[index]
+    let b = right[index]
+    if a != b { return a < b ? -1 : 1 }
+  }
+  if left.count == right.count { return 0 }
+  return left.count < right.count ? -1 : 1
+}
+
 public enum LinkClosureResolution: Equatable {
   /// Every image's address list is written in import record order, and every
   /// closure module is bound in the process's module table at its base, its
@@ -46,6 +59,46 @@ public enum LinkClosureResolution: Equatable {
   case linkFailure(image: UInt32, ImageLinkFailure)
 }
 
+/// Withdraw every binding a successful closure resolution left in a process's
+/// module table, in the reverse of the dependency order that bound them, and
+/// clear the parallel handle storage.
+///
+/// Resolution binds modules before their images are installed so dependents
+/// can resolve eagerly. If staging, installation, protection or registration
+/// of the closure fails before those images become reachable, the whole load
+/// has failed and every newly bound closure module must be withdrawn before
+/// the process can observe or reuse the names. Reused modules have nil handles
+/// and are not touched. `order` is the same planned order passed to
+/// `resolveLinkClosure`; reversing it withdraws dependents before the closure
+/// dependencies they were resolved against. A final sweep keeps the operation
+/// exactly-once even if the caller hands back a malformed order: no handle is
+/// left behind, and a second withdrawal of one handle is never attempted.
+public func withdrawLinkClosureBindings(
+  handles: UnsafeMutableBufferPointer<ImageModuleHandle?>,
+  order: UnsafeBufferPointer<LoaderImageLoadStep>,
+  modules: inout ImageModuleTable
+) {
+  if order.count == handles.count {
+    var at = order.count
+    while at > 0 {
+      at -= 1
+      let image = Int(order[at].image)
+      if image < handles.count, let handle = handles[image] {
+        _ = modules.withdraw(handle)
+        handles[image] = nil
+      }
+    }
+  }
+  var at = handles.count
+  while at > 0 {
+    at -= 1
+    if let handle = handles[at] {
+      _ = modules.withdraw(handle)
+      handles[at] = nil
+    }
+  }
+}
+
 /// Resolve the imports of a whole dependency-ordered closure against the
 /// process's module table, binding each framework in turn.
 ///
@@ -54,7 +107,9 @@ public enum LinkClosureResolution: Equatable {
 /// a closure whose order `planModuleDependencyOrder` proved: dependencies
 /// bind before the dependents that import them, so each image's resolution
 /// is one pass over its import records — the closure never costs the product
-/// of images and imports. `order` indexes `images`; images the plan marked
+/// of images and imports. `images` are the planner's input array, still in
+/// strictly ascending module-name order with at most one empty root first;
+/// `order` indexes that array. Images the plan marked
 /// `alreadyLoaded` must already be bound in the table and are neither
 /// resolved again nor bound again.
 ///
@@ -79,17 +134,21 @@ public func resolveLinkClosure(
   else { return .invalid }
 
   func withdrawBound() {
-    var at = count
-    while at > 0 {
-      at -= 1
-      if let handle = handles[at] {
-        _ = modules.withdraw(handle)
-        handles[at] = nil
-      }
-    }
+    withdrawLinkClosureBindings(handles: handles, order: order, modules: &modules)
   }
 
   for at in 0..<count { handles[at] = nil }
+
+  // `images` are the same strictly name-ordered closure the dependency
+  // planner proved. Check that order here as well: resolution is a kernel
+  // entry point, not a second caller of the planner's private precondition,
+  // and duplicate module identity must be refused before any reservation is
+  // taken. The scan is linear in the closure.
+  for index in 1..<count {
+    let ordering = compareClosureModuleNames(images[index - 1].name, images[index].name)
+    if ordering == 0 { return .duplicateModule(image: UInt32(index)) }
+    guard ordering < 0 else { return .invalid }
+  }
 
   for step in order {
     let index = Int(step.image)

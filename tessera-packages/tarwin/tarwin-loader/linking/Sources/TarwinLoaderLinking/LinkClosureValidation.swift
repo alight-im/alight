@@ -1,5 +1,33 @@
 import TarwinLoader
 
+private func closureValidationExtent(_ base: UnsafeRawPointer?, _ bytes: Int) -> Range<UInt>? {
+  guard bytes >= 0 else { return nil }
+  if bytes == 0 { return 0..<0 }
+  guard let base else { return nil }
+  let start = UInt(bitPattern: base)
+  guard UInt(bytes) <= UInt.max - start else { return nil }
+  return start..<(start + UInt(bytes))
+}
+
+private func closureTypedExtent<T>(_ buffer: UnsafeBufferPointer<T>) -> Range<UInt>? {
+  guard buffer.count <= Int.max / MemoryLayout<T>.stride else { return nil }
+  return closureValidationExtent(
+    UnsafeRawPointer(buffer.baseAddress), buffer.count * MemoryLayout<T>.stride)
+}
+
+private func closureMutableTypedExtent<T>(_ buffer: UnsafeMutableBufferPointer<T>) -> Range<UInt>? {
+  closureTypedExtent(UnsafeBufferPointer(buffer))
+}
+
+private func closureRawExtent(_ buffer: UnsafeRawBufferPointer) -> Range<UInt>? {
+  closureValidationExtent(buffer.baseAddress, buffer.count)
+}
+
+private func closureSeparate(_ left: Range<UInt>?, _ right: Range<UInt>?) -> Bool {
+  guard let left, let right else { return false }
+  return !left.overlaps(right)
+}
+
 /// One admitted image of a closure to validate as a unit: the section 7.2
 /// steps 1 and 2 output, the immutable file it was admitted from, the
 /// machine and the reservation size its placement will occupy, and the
@@ -77,6 +105,49 @@ public func validateLinkClosure(
   let count = inputs.count
   guard count > 0, validated.count == count, moduleImages.count == count
   else { return .invalid }
+
+  // Validation writes one image at a time before dependency planning writes
+  // its graph outputs. Prove the whole storage contract before either phase:
+  // an overlapping scratch or output must never be able to rewrite an input
+  // file, a module name, a previously validated image or a graph result.
+  // `planModuleDependencyOrder` reproves the graph-specific part when it runs;
+  // this closure-level proof adds the inputs and validation-only storage it
+  // cannot see.
+  guard let inputsExtent = closureTypedExtent(inputs),
+    let validatedExtent = closureMutableTypedExtent(validated),
+    let edgesExtent = closureMutableTypedExtent(edgeStorage),
+    let nodesExtent = closureMutableTypedExtent(nodeStorage),
+    let orderExtent = closureMutableTypedExtent(order),
+    let indegreeExtent = closureMutableTypedExtent(indegree),
+    let queueExtent = closureMutableTypedExtent(queue),
+    let startsExtent = closureMutableTypedExtent(edgeStarts),
+    let writeExtent = closureMutableTypedExtent(writeScratch),
+    let moduleImagesExtent = closureMutableTypedExtent(moduleImages)
+  else { return .invalid }
+
+  func apartFromOutputs(_ extent: Range<UInt>?) -> Bool {
+    closureSeparate(extent, validatedExtent) && closureSeparate(extent, edgesExtent)
+      && closureSeparate(extent, nodesExtent) && closureSeparate(extent, orderExtent)
+      && closureSeparate(extent, indegreeExtent) && closureSeparate(extent, queueExtent)
+      && closureSeparate(extent, startsExtent) && closureSeparate(extent, writeExtent)
+      && closureSeparate(extent, moduleImagesExtent)
+  }
+  guard apartFromOutputs(inputsExtent),
+    closureSeparate(validatedExtent, edgesExtent), closureSeparate(validatedExtent, nodesExtent),
+    closureSeparate(validatedExtent, orderExtent), closureSeparate(validatedExtent, indegreeExtent),
+    closureSeparate(validatedExtent, queueExtent), closureSeparate(validatedExtent, startsExtent),
+    closureSeparate(validatedExtent, writeExtent), closureSeparate(validatedExtent, moduleImagesExtent),
+    closureSeparate(edgesExtent, writeExtent), closureSeparate(nodesExtent, writeExtent),
+    closureSeparate(orderExtent, writeExtent), closureSeparate(indegreeExtent, writeExtent),
+    closureSeparate(queueExtent, writeExtent), closureSeparate(startsExtent, writeExtent),
+    closureSeparate(moduleImagesExtent, writeExtent)
+  else { return .invalid }
+
+  for index in 0..<count {
+    guard apartFromOutputs(closureRawExtent(inputs[index].file)),
+      apartFromOutputs(closureRawExtent(inputs[index].name))
+    else { return .invalid }
+  }
 
   for index in 0..<count {
     let input = inputs[index]

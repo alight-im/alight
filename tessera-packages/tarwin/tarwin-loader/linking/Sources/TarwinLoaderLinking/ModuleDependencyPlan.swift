@@ -130,9 +130,11 @@ private func sortEdges(_ edges: UnsafeMutableBufferPointer<LoaderDependencyEdge>
 /// name order (raw UTF-8 bytes), with at most one empty root image first. Every
 /// distinct `(dependent, dependency)` pair discovered in `.tirload` import
 /// records is emitted into `edgeStorage`, heap-sorted into the canonical order
-/// `planEagerImageLoadOrder` requires and made unique before planning. Missing
-/// modules and cycles refuse the whole closure; no partial order is presented
-/// as usable.
+/// `planEagerImageLoadOrder` requires and made unique before planning.
+/// Repetitions of one dependency through several imported symbols are
+/// suppressed while scanning, so edge storage bounds distinct graph edges,
+/// not attacker-chosen import repetitions. Missing modules and cycles refuse
+/// the whole closure; no partial order is presented as usable.
 ///
 /// The cost is one pass over all import records plus `e log e` ordering of `e`
 /// unique edges. No module's import list is scanned once per image. Output
@@ -209,16 +211,33 @@ public func planModuleDependencyOrder(
   }
 
   var edgeCount = 0
+  // A module may import another module through many symbols. Only the first
+  // import is a dependency edge; recording every repetition before the
+  // canonical sort would let duplicate imports exhaust edge storage even when
+  // every distinct edge fits. `indegree` is planner scratch and is fully
+  // initialized by `planEagerImageLoadOrder`, so extraction can use its first
+  // ceil(n/32) entries as the per-dependent dependency bitset. That is n
+  // bits, enough because the images themselves are the dependency namespace.
+  let bitWords = (count + 31) / 32
   for imageIndex in 0..<count {
     let image = images[imageIndex]
     guard var cursor = LoaderImportCursor(image.directory, section: image.section)
     else { return .invalid }
+    for word in 0..<bitWords { indegree[word] = 0 }
     while let record = cursor.next() {
       guard record.module.lowerBound >= 0, record.module.upperBound <= image.section.count
       else { return .invalid }
       let module = UnsafeRawBufferPointer(rebasing: image.section[record.module])
       guard !module.isEmpty, let dependency = moduleIndex(of: module)
       else { return .missingModule(image: UInt32(imageIndex)) }
+      // A self-import is the shortest dependency cycle. It is cyclic input,
+      // not malformed edge ordering: the edge never reaches the core planner.
+      if dependency == UInt32(imageIndex) { return .cyclic }
+      let dependencyIndex = Int(dependency)
+      let word = dependencyIndex / 32
+      let bit = UInt32(1) << UInt32(dependencyIndex % 32)
+      if indegree[word] & bit != 0 { continue }
+      indegree[word] |= bit
       guard edgeCount < edgeStorage.count else { return .edgeStorageFull }
       edgeStorage[edgeCount] = LoaderDependencyEdge(
         dependent: UInt32(imageIndex), dependency: dependency)
