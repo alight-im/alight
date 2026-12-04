@@ -2079,6 +2079,31 @@ row. Section 38 has the accounting. No roadmap text changed and no tests
 were run; this was a read-only audit of decision files. No status word
 changed.
 
+Round 95, at 14096: fold the Tarwin-affecting landed changes of 13993 to
+14096, excluding this audit's own landing at 14009. The implementation
+changes of 13809 to 13992 remain the backlog round 94 explicitly left for
+later rounds. The substantive interval was 13995 (QEMU guest harness
+tool preflight and timeout bookkeeping; section 34), 14006
+(compiler-owned observer-list storage; sections 8 and 16), 14010 (PW-122,
+thermal evaluation applied to cluster governors; section 26), 14040
+(PD-129/PD-130, AML time and BCD conversion domains; section 19), 14050
+(OB-097, the hosted observation composition; sections 27 and 28), 14059
+(DV-135, virtio-net guest UDP segmentation; section 21), 14093
+(restoration of AA-077 and UP-058; section 38) and 14096 (FZ-042, the
+`channel-wire` malformed-input harness; sections 16 and 34). The decision
+repair at 14038 restored AA-079, AX-071, E2E-006, FZ-040, FZ-041,
+OB-093 to OB-095, PW-121 and PD-129; 14067 removed the duplicate PD-129
+row after 14040 appended the same decision. No roadmap text changed.
+Run here: `nice -n 10 swift test -j 2 --filter
+InterpreterTests.testBCDConversionsFollowTheTableWidthAndRejectBadDigits`
+in `drivers/platform` (1 passed) and `nice -n 10 swift test -j 2 --filter
+ChannelWireFuzzTests` in `conformance/fuzz` (3 passed). No other test,
+probe, kernel image, conformance guest, QEMU script or end-to-end matrix
+was run. Central `docs/decisions.md` has 2,483 decision-shaped rows and
+2,479 distinct identifiers at 14096; section 38 has the accounting. No
+status word changed. Changes 14097 and later, as well as the 13809 to
+13992 implementation backlog, remain for the next round.
+
 Line numbers
 are those of the sequence at which an entry was written. Method: every section of the specification
 was read, then each clause was searched for, ignoring letter case, in the
@@ -4500,6 +4525,16 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   failure path; §7's target loader gaps stand.
 
 ### §8 The Swift kernel profile — Partial
+
+- Folded at 14096 (the change of 14006; read, not run):
+  `SignalRegistry`'s observer lists now live in initialized
+  `SignalObserverStorage` optional payloads inside `IPCPinnedSlab`
+  (`tarwin-ipc/Sources/TarwinIPCObservers/SignalRegistry.swift`), rather
+  than in raw memory the registry initializes and deinitializes by hand.
+  The fixed-capacity ownership is unchanged; the conversion is
+  strict-memory-safety representation hygiene for kernel wait state. No
+  composed kernel creates the registry or routes `Object.waitAsync`
+  through it. No status change.
 
 - Folded at 13729 (the change of 13714; read, not run): `TimerTable` now
   holds its fixed-capacity slots in `IPCPinnedSlab` rather than an
@@ -9381,6 +9416,20 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
 
 ### §16 Inter-process communication — Mechanism
 
+- Folded at 14096 (the changes of 14006 and 14096; the observer storage
+  read, `ChannelWireFuzzTests` run here, 3 passed): the observer-list
+  storage conversion described in section 8 does not change the queueing,
+  donation or cancellation semantics of §16.3 to §16.5. The new
+  `channel-wire` malformed-input target (FZ-042) drives one production
+  `ChannelQueue` with hostile writes, reads, validators, handle batches,
+  copy-on-write captures and closures. Its independent oracle requires the
+  §16.1 transport shape: an oversized batch moves nothing, a valid batch
+  is all-or-nothing and moved handles are destroyed when the write fails,
+  a short or rejected read consumes nothing, quotas and counts agree after
+  every step, and every capture is released exactly once. This is strong
+  host-package negative evidence, not a continuous three-architecture run
+  and not a composed-kernel channel. No status change.
+
 - Folded at 13693 (the changes of 13671 and 13677; read, not run):
   `QueuedServiceWaits` and `PortCompletionWaits` join the memory-safe
   storage conversion of the IPC wait paths. The change does not alter the
@@ -11407,6 +11456,17 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   running §18.3/§23.1 path. Status unchanged.
 
 ### §19 Device access and the kernel side of DeviceKit — Partial
+
+- Folded at 14096 (the change of 14040, PD-129 and PD-130;
+  `InterpreterTests.testBCDConversionsFollowTheTableWidthAndRejectBadDigits`
+  run here, 1 passed): the driver-side AML interpreter's `Timer` is the
+  machine host's monotonic 100 ns clock or a refusal, never the
+  interpreter's progress count; `FromBCD` rejects a non-decimal nibble and
+  `ToBCD` rejects decimal output wider than the definition table's integer
+  width, both as `numericOverflow` before the target is written. This is
+  firmware-enumeration correctness evidence for §19.1's rule against
+  invented evidence. No composed kernel or device manager consumes the
+  interpreter's namespace. No status change.
 
 - Folded at 13808 (the change of 13776, PD-125/PD-126; read, not run):
   `drivers/usb4` adds a regular-Swift USB4/Thunderbolt host-interface and
@@ -13577,6 +13637,20 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   rescans, as ST-078 records. Status unchanged.
 
 ### §21 Networking — Partial
+
+- Folded at 14096 (the change of 14059, DV-135; read, not run), §21.4's
+  UDP segmentation offload. The virtio-net guest driver now negotiates
+  GUEST_USO4/GUEST_USO6 only behind GUEST_CSUM, uses the virtio
+  large-receive posting when any guest TSO or USO feature is negotiated,
+  and accepts a UDP_L4 completion only after frame-byte evidence proves
+  the negotiated IP family in the fixed IPv4/IPv6 shape Tarwin can
+  re-head, with NEEDS_CSUM, a nonzero `gso_size`, no TCP-only ECN bit and
+  one buffer. A valid completion becomes Tarwin's UDP-segmentation report;
+  `hdr_len` remains untrusted and UFO and mergeable receive buffers remain
+  unclaimed. **Gaps:** this is driver mechanism and QTest-style evidence,
+  not a composed Tarwin network interface, and the virtio
+  `transmit-header-differs-from-layout` defect remains open. No status
+  change.
 
 - Folded at 13808 (the change of 13793, NET-090; read, not run), §21.1's
   neighbor/routing mechanism. `EthernetRouteTable`
@@ -17151,6 +17225,20 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
 
 ### §26 Power and thermal management — Mechanism
 
+- Folded at 14096 (the change of 14010, PW-122; read, not run), §26.4
+  rule 1's first enforcement step. `KernelThermalSpace.evaluateAndApply`
+  (`tarwin-power/power-kernel/Sources/TarwinPowerKernel/KernelThermalSpace.swift`)
+  stores one evaluation as the state in force and, before releasing the
+  thermal lock, calls the machine requirement `powerApplyThermalState`;
+  the requirement is contracted to refresh every serialized cluster
+  governor with that same evaluation, with actuator refusal already
+  fail-closed to a zero maximum. The package test exercises two clusters,
+  Nominal/Serious/Critical transitions, actuator refusal and capacity
+  scaling. **Gap:** the only conformer of the new machine requirement is
+  the package test host (`PowerThermalCallTests/Host.swift`); no linked
+  kernel composition or production machine implements it. No status
+  change.
+
 - Folded at 13729 (the change of 13699; read, not run): the acceptance
   syscall inventory now tracks `powerSleep` at 67952. This is conformance
   bookkeeping only; it neither implements sleep entry nor composes power
@@ -17975,6 +18063,20 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
 
 ### §27 Probes — Partial
 
+- Folded at 14096 (the change of 14050, OB-097; read, not run):
+  `HostedObservation`
+  (`tarwin-trace/observe/Sources/TarwinObserveHosted/HostedObservation.swift`)
+  is the hosted machine's fixed-boot observation composition: one pinned
+  `ProbeDispatcher` with a running-image slot for exactly each machine
+  CPU, hook storage for the six kernel-wide hook points plus reserved
+  startup points, and a `KernelObserver` over `HostedObserverPlatform`.
+  It deliberately does not arm the per-CPU instruction meter, which
+  remains a separate boot action. Its test composes the pieces on a
+  two-CPU hosted machine, but a search finds no caller outside that test:
+  no booted kernel or hosted kernel composition instantiates it, attaches
+  probes through it, or uses its dispatcher in trap recovery. No status
+  change.
+
 - Folded at 13808 (the change of 13786, OB-093; read, not run), §27.2
   rule 2's run-time instruction meter. `CpuCounters.armInstructionMeter`
   (`tarwin-trace/counters/Sources/TarwinCounters/CpuCounters.swift:304` to
@@ -18462,6 +18564,18 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   measurement. Status unchanged.
 
 ### §28 Observability and debugging — Partial
+
+- Folded at 14096 (the change of 14050, OB-097; read, not run): the same
+  `HostedObservation` composition owns page-aligned per-CPU kernel trace
+  rings and exposes their regions for later trace-service Memory objects.
+  Its behavioral test reads back an exact context-switch record through
+  the service-side ring view, checks independent mappable CPU rings and
+  unattended-ring operation, and shows registration of the six kernel
+  hook points plus one bounded startup point. This is useful hosted
+  composition evidence for §28.2's ring geometry; it is not a booted
+  kernel trace service, no kernel path reports through the composed
+  observer, and no production composition consumes the ring regions. No
+  status change.
 
 - Folded at 13693 (the change of 13672, OB-092; `CounterTrack` tests run
   here, 2 passed): Perfetto export track UUIDs now come from one
@@ -21983,6 +22097,19 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
 
 ### §34 Conformance and performance — Gap
 
+- Folded at 14096 (the changes of 13995 and 14096; `ChannelWireFuzzTests`
+  run here, 3 passed; the rest read, not run): the QEMU guest harness now
+  preflights `nice`, `timeout` and the architecture's emulator before
+  building, exits 2 for missing harness tools, and the host-suite registry
+  marks the QEMU guest scripts as timeout-using. These changes make absent
+  harness evidence distinct from a failed kernel assertion. The fuzz
+  harness gains `channel-wire` (FZ-042), its 41st target at 14096, with
+  seed, hostile-path and mutation tests passing here. **Standing gaps:**
+  the target is host evidence over package products, not continuous
+  coverage-guided fuzzing on the three kernel targets; no reference-device
+  suite, Linux comparison gate or composed-kernel user-space boot exists.
+  No status change.
+
 - Folded at 13808 (the changes of 13737, 13796 and 13808; read, not run):
   the section 6 validation tests now cover combined case-target evidence
   and stale-boundary failure through the production validator
@@ -22121,9 +22248,11 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   sets on the EFI system partition since 2592: train manifests, deltas,
   installs through failing stores, downloads over a failing transport,
   and installation onto real slot volumes and a FAT volume under power
-  loss, §29). Twelve targets in all
-  (its README's table); its one open finding is still the chipset
-  watchdog's (§30). **Gap:** it is a host program
+  loss, §29). The README's table had 41 targets at 14096
+  (`channel-wire` the 41st); its open findings there are the HID usage
+  ordering defect and the malformed-aarch64-system-exit defect, while the
+  virtio transmit-header defect remains in the target's own known-issue
+  list. **Gap:** it is a host program
   over the packages' public products; its coverage signal is the behavior
   classes a target reports, not compiler edges (decision FZ-002); nothing
   here shows it running continuously or on the three kernel targets.
@@ -23064,6 +23193,23 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
 
 
 ### §38 Appendix B: decisions — Mechanism
+
+- Recounted at 14096. Central `docs/decisions.md` has 2,483
+  decision-shaped rows and 2,479 distinct identifiers. The duplicate
+  identifier set is again only the four long-standing cases (`AR-045`,
+  `EX-106`, `SY-001` and `SY-005`); 188 rows are outside the simple
+  three-cell shape by the audit's delimiter count, and 123 distinct
+  package decisions have no central row. Since 13992 the central file
+  added AA-077, AA-079, AX-071, DV-135, E2E-006, FZ-040, FZ-041, FZ-042,
+  OB-093 to OB-095, OB-097, PD-129, PD-130, PW-121, PW-122 and UP-058,
+  and removed none. This is substantial repair of the 13983 loss: the
+  nine rows round 94 named are central again, and AA-077 and UP-058 are
+  no longer package-only or history-only. 14038 also restored PD-129;
+  14040 then appended the same decision and 14067 removed the duplicate,
+  leaving one central row. **Residual defect:** the record still depends
+  on implementers repairing append collisions by hand, and 123 package
+  decisions remain uncopied centrally. This audit does not edit
+  `docs/decisions.md`. No status change.
 
 - Recounted at 13992. Central `docs/decisions.md` has 2,466
   decision-shaped rows and 2,462 distinct identifiers. The duplicate
