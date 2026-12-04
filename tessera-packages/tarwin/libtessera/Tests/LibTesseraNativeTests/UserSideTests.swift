@@ -387,6 +387,59 @@ import Testing
   #expect(reader.read()?.batteryPercent == PowerInfo.noBattery)
 }
 
+@Test func powerReadFromItsPageNeverEntersTheKernel() throws {
+  try onEveryISA { tessera, _ in
+    let page = UnsafeMutableRawBufferPointer.allocate(byteCount: 4096, alignment: 4096)
+    defer { page.deallocate() }
+    page.initializeMemory(as: UInt8.self, repeating: 0)
+    let reader = try #require(PowerPage(page: UnsafeRawBufferPointer(page)))
+
+    // The writer's initial zero sequence is "not published yet", not a
+    // zeroed power record.
+    do {
+      _ = try tessera.powerRead(page: reader)
+      Issue.record("an unpublished power page produced a record")
+    } catch let error as TesseraError {
+      #expect(error.code == .shouldWait)
+    } catch {
+      Issue.record("unexpected error \(error)")
+    }
+    #expect(tessera.gate.entries == 0)
+
+    page.storeBytes(of: UInt32(64).littleEndian, toByteOffset: 0, as: UInt32.self)
+    page.storeBytes(of: UInt64(2).littleEndian, toByteOffset: 64, as: UInt64.self)
+    let info = try tessera.powerRead(page: reader)
+    #expect(info.batteryPercent == 64)
+    #expect(tessera.gate.entries == 0)
+
+    // A publisher inside an update is a retryable wait, not a kernel entry.
+    page.storeBytes(of: UInt64(3).littleEndian, toByteOffset: 64, as: UInt64.self)
+    do {
+      _ = try tessera.powerRead(page: reader)
+      Issue.record("an updating power page produced a record")
+    } catch let error as TesseraError {
+      #expect(error.code == .shouldWait)
+    } catch {
+      Issue.record("unexpected error \(error)")
+    }
+    #expect(tessera.gate.entries == 0)
+
+    // A consistent record outside the defined ranges is not data, and
+    // still does not fall back into the kernel.
+    page.storeBytes(of: UInt32(250).littleEndian, toByteOffset: 0, as: UInt32.self)
+    page.storeBytes(of: UInt64(4).littleEndian, toByteOffset: 64, as: UInt64.self)
+    do {
+      _ = try tessera.powerRead(page: reader)
+      Issue.record("an impossible power page produced a record")
+    } catch let error as TesseraError {
+      #expect(error.code == .badState)
+    } catch {
+      Issue.record("unexpected error \(error)")
+    }
+    #expect(tessera.gate.entries == 0)
+  }
+}
+
 /// Word counts of the calls served by kernel packages outside the syscall
 /// package, as their providers declare them.
 let elsewhere: [UInt64: UInt32] = [

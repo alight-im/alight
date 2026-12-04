@@ -99,6 +99,57 @@ final class ReferenceLayoutTests: XCTestCase {
     return (sectors.reduce(into: Data()) { $0.append(contentsOf: $1) }, headDigest)
   }
 
+  /// A minimal chain volume with sector 4 reserved as the file's extent.
+  /// `pageSector` chooses whether its one file page is independent data
+  /// (sector 3) or reuse inside that extent (sector 4).
+  private func syntheticExtentImage(pageSector: Int) -> (image: Data, root: [UInt8]) {
+    var sectors = [[UInt8]](repeating: [UInt8](repeating: 0, count: 4096), count: 7)
+    for byte in 0..<4096 { sectors[3][byte] = UInt8(truncatingIfNeeded: byte &* 7 &+ 1) }
+    let inode = record(object: 2, key: 0, value: 4096, tag: 2, subtype: 1)
+    sectors[2] = inode
+    let inodeDigest = TestSHA256.hash(inode)
+    let extent = record(
+      object: 2, key: 4, value: 1, tag: 5, subtype: 0,
+      previous: (2, inodeDigest))
+    sectors[5] = extent
+    let extentDigest = TestSHA256.hash(extent)
+    let dataDigest = TestSHA256.hash(sectors[pageSector])
+    let head = record(
+      object: 2, key: 0, value: 0, tag: 3, subtype: 0,
+      previous: (5, extentDigest), blob: (pageSector, dataDigest))
+    sectors[6] = head
+    let headDigest = TestSHA256.hash(head)
+    sectors[1] = anchor(generation: 5, tail: 7, sectors: 7, head: (6, headDigest))
+    return (sectors.reduce(into: Data()) { $0.append(contentsOf: $1) }, headDigest)
+  }
+
+  /// Two one-sector reservations before their metadata records. Sectors 4
+  /// and 5 are deliberately unwritten reservation space; `secondFirst` is
+  /// 5 in the disjoint control and 4 in the overlapping malformed image.
+  private func syntheticTwoExtentImage(secondFirst: UInt64) -> (image: Data, root: [UInt8]) {
+    var sectors = [[UInt8]](repeating: [UInt8](repeating: 0, count: 4096), count: 8)
+    let firstInode = record(object: 2, key: 0, value: 0, tag: 2, subtype: 1)
+    sectors[2] = firstInode
+    let firstInodeDigest = TestSHA256.hash(firstInode)
+    let secondInode = record(
+      object: 3, key: 0, value: 0, tag: 2, subtype: 1,
+      previous: (2, firstInodeDigest))
+    sectors[3] = secondInode
+    let secondInodeDigest = TestSHA256.hash(secondInode)
+    let firstExtent = record(
+      object: 2, key: 4, value: 1, tag: 5, subtype: 0,
+      previous: (3, secondInodeDigest))
+    sectors[6] = firstExtent
+    let firstExtentDigest = TestSHA256.hash(firstExtent)
+    let head = record(
+      object: 3, key: secondFirst, value: 1, tag: 5, subtype: 0,
+      previous: (6, firstExtentDigest))
+    sectors[7] = head
+    let headDigest = TestSHA256.hash(head)
+    sectors[1] = anchor(generation: 7, tail: 8, sectors: 8, head: (7, headDigest))
+    return (sectors.reduce(into: Data()) { $0.append(contentsOf: $1) }, headDigest)
+  }
+
   private func runChecker(
     python: String, script: String, image: URL, expect: URL, root: String
   ) throws -> (Int32, String) {
@@ -225,5 +276,50 @@ final class ReferenceLayoutTests: XCTestCase {
     XCTAssertNotEqual(
       refused.0, 0,
       "a sector already committed as a metadata record must not also authenticate as file data")
+  }
+
+  func testPythonFormatReferenceRejectsAuthenticatedDataInsideAReservedExtent() throws {
+    let python = try XCTUnwrap(python(), "python3 is required for the independent format checker")
+    let temporary = FileManager.default.temporaryDirectory
+      .appendingPathComponent("trfs-layout-extent-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: temporary, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: temporary) }
+    let expectURL = temporary.appendingPathComponent("expect.json")
+    try Data("[]".utf8).write(to: expectURL)
+    let package = URL(fileURLWithPath: #filePath)
+      .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+    let script = package.appendingPathComponent("external-reference/tools/xts_ref.py").path
+
+    let control = syntheticExtentImage(pageSector: 3)
+    let controlURL = temporary.appendingPathComponent("control.img")
+    try control.image.write(to: controlURL)
+    let accepted = try runChecker(
+      python: python, script: script, image: controlURL, expect: expectURL, root: hex(control.root))
+    XCTAssertEqual(accepted.0, 0, accepted.1)
+
+    let overlapping = syntheticExtentImage(pageSector: 4)
+    let overlappingURL = temporary.appendingPathComponent("overlapping.img")
+    try overlapping.image.write(to: overlappingURL)
+    let refused = try runChecker(
+      python: python, script: script, image: overlappingURL, expect: expectURL, root: hex(overlapping.root))
+    XCTAssertNotEqual(
+      refused.0, 0,
+      "an authenticated file page inside the file's rewriteable reserved extent must be damage")
+
+    let disjoint = syntheticTwoExtentImage(secondFirst: 5)
+    let disjointURL = temporary.appendingPathComponent("disjoint.img")
+    try disjoint.image.write(to: disjointURL)
+    let disjointResult = try runChecker(
+      python: python, script: script, image: disjointURL, expect: expectURL, root: hex(disjoint.root))
+    XCTAssertEqual(disjointResult.0, 0, disjointResult.1)
+
+    let overlappingExtents = syntheticTwoExtentImage(secondFirst: 4)
+    let overlapURL = temporary.appendingPathComponent("overlapping-extents.img")
+    try overlappingExtents.image.write(to: overlapURL)
+    let overlapResult = try runChecker(
+      python: python, script: script, image: overlapURL, expect: expectURL, root: hex(overlappingExtents.root))
+    XCTAssertNotEqual(
+      overlapResult.0, 0,
+      "two files must not own rewriteable reservations over the same sector")
   }
 }

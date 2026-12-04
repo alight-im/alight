@@ -29,6 +29,16 @@ import Testing
   #expect(engine.knownEdges.contains("copy:nested:busy"))
   #expect(engine.knownEdges.contains { $0.hasPrefix("boot:cpus:") && $0.hasSuffix(":true") })
   #expect(engine.knownEdges.contains { $0.hasPrefix("boot:missing:") })
+  // Producer authority, speculative policy and guard installation all reach
+  // accepted and refused outcomes rather than only the easiest refusal.
+  #expect(engine.knownEdges.contains("policy:exec:initial:true:change:false"))
+  #expect(engine.knownEdges.contains("policy:exec:initial:false:change:true"))
+  #expect(engine.knownEdges.contains { $0.hasPrefix("policy:spec:complete:true") })
+  #expect(engine.knownEdges.contains { $0.hasPrefix("policy:spec:complete:false") })
+  #expect(engine.knownEdges.contains("policy:spec:index:true"))
+  #expect(engine.knownEdges.contains("policy:spec:index:false"))
+  #expect(engine.knownEdges.contains { $0.hasPrefix("policy:guard:attempts:") && $0.contains("success:true") })
+  #expect(engine.knownEdges.contains { $0.hasPrefix("policy:guard:attempts:") && $0.contains("success:false") })
 }
 
 @Test func noMutatedEntryRangeOrEvidenceGetsPastAGate() {

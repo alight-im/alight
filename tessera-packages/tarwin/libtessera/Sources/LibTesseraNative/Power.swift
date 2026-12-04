@@ -38,6 +38,12 @@ public struct PowerInfo: Equatable, Sendable {
 
 public enum WakeLockKind: UInt32, Sendable { case cpu, display, audio, network }
 
+fileprivate enum PowerPageReadOutcome {
+  case value(PowerInfo)
+  case inconsistent
+  case invalid
+}
+
 /// The power page the Power service publishes: the 64-byte `PowerInfo`
 /// then a sequence word, odd while the writer is inside an update.
 public struct PowerPage {
@@ -53,20 +59,32 @@ public struct PowerPage {
     self.page = base
   }
 
-  /// A consistent snapshot with no system call; nil when the writer kept
-  /// the page busy for every attempt or the record is out of range.
+  /// A consistent snapshot with no system call; nil when the page is not
+  /// published yet, the writer kept it busy for every attempt or the record
+  /// is out of range.
   public func read() -> PowerInfo? {
+    guard case .value(let info) = readOutcome() else { return nil }
+    return info
+  }
+
+  fileprivate func readOutcome() -> PowerPageReadOutcome {
     let sequence = (page + Self.sequenceOffset).assumingMemoryBound(to: Atomic<UInt64>.self)
     for _ in 0..<Self.attempts {
-      let before = sequence.pointee.load(ordering: .acquiring)
-      if before & 1 != 0 { continue }
+      let before = sequence.pointee.load(ordering: .sequentiallyConsistent)
+      // Zero is the writer's initial state, not a publication of a zeroed
+      // power record; odd is a publication in progress.
+      if before == 0 || before & 1 != 0 { continue }
       var copy: (UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64) =
         (0, 0, 0, 0, 0, 0, 0, 0)
       withUnsafeMutableBytes(of: &copy) { $0.copyMemory(from: UnsafeRawBufferPointer(start: page, count: 64)) }
-      guard sequence.pointee.load(ordering: .acquiring) == before else { continue }
-      return withUnsafeBytes(of: &copy) { PowerInfo(wire: $0) }
+      guard sequence.pointee.load(ordering: .sequentiallyConsistent) == before else { continue }
+      guard let info = withUnsafeBytes(of: &copy, { PowerInfo(wire: $0) })
+      else {
+        return .invalid
+      }
+      return .value(info)
     }
-    return nil
+    return .inconsistent
   }
 }
 
@@ -82,11 +100,15 @@ extension LibTessera {
     }
   }
 
-  /// `Power.read` from the shared page; the kernel is asked only when the
-  /// page could not give a consistent record.
+  /// `Power.read` from the shared page, with no kernel entry. A page that
+  /// stays under update longer than the bounded read is `ShouldWait`; a
+  /// consistent but impossible record is the publisher's `BadState`.
   public mutating func powerRead(page: PowerPage) throws(TesseraError) -> PowerInfo {
-    if let info = page.read() { return info }
-    return try powerRead()
+    switch page.readOutcome() {
+    case .value(let info): return info
+    case .inconsistent: throw TesseraError(.shouldWait)
+    case .invalid: throw TesseraError(.badState)
+    }
   }
 
   /// result0 of the completion is the WakeLock handle; closing releases.

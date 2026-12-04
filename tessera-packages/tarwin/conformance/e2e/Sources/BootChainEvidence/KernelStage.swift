@@ -59,6 +59,9 @@ public enum KernelStage: Equatable, Sendable {
   /// Preemption-probe composition only: two kernel threads that never yield
   /// have each been preempted by the timer, repeatedly.
   case preempted
+  /// Shootdown-probe composition only: memory of the heap's large range has
+  /// been read on every processor, each reached by a remote call.
+  case crossProcessor
   /// A stage this harness does not know: the number the kernel published,
   /// and the name the kernel declares for it, if any.
   case other(UInt8, name: String?)
@@ -74,7 +77,7 @@ public enum KernelStage: Equatable, Sendable {
   private static let known: [(name: String, stage: KernelStage)] = [
     ("physical", .physical), ("virtual", .virtual), ("established", .established),
     ("memory", .memory), ("scheduled", .scheduled), ("heap", .heap), ("processors", .processors),
-    ("preempted", .preempted),
+    ("preempted", .preempted), ("crossProcessor", .crossProcessor),
   ]
 
   /// The stage the kernel calls `name`; nil when this harness knows none.
@@ -103,7 +106,7 @@ public enum KernelStage: Equatable, Sendable {
 
   /// Whether a kernel at this stage has done everything its composition is
   /// built to do, so that it will publish nothing further.
-  public var settled: Bool { self == .processors || self == .preempted }
+  public var settled: Bool { self == .processors || self == .preempted || self == .crossProcessor }
 
   /// The published stage word in a span of physical memory that starts on a
   /// page boundary, and its offset. One read per page: the cost is the span's
@@ -158,7 +161,7 @@ public enum KernelStage: Equatable, Sendable {
       return ChainResult(
         reached: .kernelBootstrap, boundary: .kernelCore,
         reasons: reasons + [.kernelStoppedAtHeapStage])
-    case .processors, .preempted:
+    case .processors, .preempted, .crossProcessor:
       // After its processors stage the bootstrap thread sleeps: the
       // composition starts no boot-critical driver or early process, so
       // section 6.1's kernel step is not complete and nothing continues the
@@ -191,6 +194,11 @@ public enum KernelProbe: String, CaseIterable, Sendable {
   /// the allocation's guard page (section 14.4): only a fault at that write
   /// leaves the panic record the boot after the reset finds.
   case `guard`
+  /// Memory of the heap's large range read on every processor, each reached
+  /// by a remote call, then freed and read again (section 18.3): only the
+  /// withdrawal reaching every processor's cached translations makes the
+  /// second read the fault whose record the boot after the reset finds.
+  case shootdown
 }
 
 /// The first eight bytes of a section 35 panic code, `TARWIN-P`, as the
@@ -246,6 +254,8 @@ public func kernelProbeResult(
   let preempts = probe == .preempt || probe == .observe
   if preempts, stage != .preempted {
     missing = .preemptionUnobserved
+  } else if probe == .shootdown, stage != .crossProcessor {
+    missing = .crossProcessorUnobserved
   } else if probe == .preempt {
     missing = nil
   } else if exceptions == 0 {

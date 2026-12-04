@@ -6976,20 +6976,27 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     sink (`:56`), and hands the set to `HostedJetsam.handle`
     (`tarwin-mm/hosted/TarwinMMHosted/Sources/TarwinMMHosted/Pressure.swift:102`),
     which picks the victim with `selectVictim` and never picks band 6.
-    Two gaps remain; the interface mismatch recorded here at 4824 is
-    closed by MM-226. The library's `HostedPressureAddressSpace` now
-    carries `additionalFootprint` and its `footprint` is the space's
-    bytes plus that charged kernel memory
+    The interface mismatch recorded here at 4824 is closed by MM-226.
+    The library's `HostedPressureAddressSpace` carries
+    `additionalFootprint` and its `footprint` is the space's bytes plus
+    that charged kernel memory
     (`tarwin-mm/hosted/TarwinMMHosted/Sources/TarwinMMHosted/Pressure.swift:34`–`:66`),
     so the constructor at `Pressure.swift:47` and the read at `:66`
     agree. `jetsamVictimOrderCountsKernelMemoryChargedToTheProcess`
-    proves the victim order and event use the sum. (1) Nothing calls
-    `noteHostPressure` (`:10`) or `serviceMemoryPressure` outside
-    `Tests/TarwindKernelTests/MemoryPressureTests.swift:57`, so no host
-    pressure event reaches rule 2 ("to processes through LibTessera,
-    starting with the lowest bands") or rule 3. (2) Rule 5's "the
-    system panics with a diagnostic" is `memoryPressureMisconfigured`
-    (`:94`) there, behind the same uncalled service. Rule 4 does run: after a system call
+    proves the victim order and event use the sum. Host pressure now
+    reaches rule 2 ("to processes through LibTessera, starting with the
+    lowest bands") and rule 3: `Tarwind.injectHostMemoryPressure`
+    enters `noteHostPressure` (`API.swift`), the macOS
+    `HostMemoryPressure` observer retained by `KernelState.start`
+    enters the same seam, and the kernel worker calls
+    `serviceMemoryPressure` under the kernel lock on every event-loop
+    pass (`Kernel.swift`). Rule 5's "the system panics with a
+    diagnostic" is `memoryPressureMisconfigured` (`:94`) behind that
+    service. **Gap:** `TarwindKernel` does not compile because other
+    hosted kernel conformances have fallen behind their protocols
+    (recorded in this audit), so the pressure tests, including
+    `testInjectedWarningIsServicedByKernelWorker`, are source that has
+    not yet run. Rule 4 does run: after a system call
     `synchronizeFootprint` (`ProcessLifecycle.swift:237`) resizes the
     job tree's footprint and on refusal calls
     `HostedJetsam.enforceLimit` (`:258`) with the job's limit and band.
@@ -9690,6 +9697,45 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   group, register apertures, wired interrupt count, power states and wake
   capability; `RegistryEvent` distinguishes orderly from surprise removal
   and `change(deviceRoot:after:)` refuses a reader without `DeviceRoot`.
+- Folded at 11892 (DV-122, the change of 11852; read; the three focused
+  tests run here, one passed each), §9.4's DeviceRoot row ("create
+  `DeviceSlot`s and grant them to drivers") with §19.1–2.
+  `deviceRootCreateSlot` is the same generated number, 68096, in the
+  kernel and LibTessera tables
+  (`tarwin-syscall/Sources/TarwinSyscall/CallNumbers.swift:210`,
+  `libtessera/app/Backend/Tarwin/CallNumbers.swift:210`). The provider
+  has the fixed three-word shape and no tail arguments
+  (`tarwin-device/Sources/TarwinDevice/DeviceRootCalls.swift:21` to
+  `:41`). Its kernel context proves the resource handle through the
+  caller's table, accepts it only when the device space recognizes the
+  kernel-registered DeviceRoot authority, proves the driver handle as a
+  Process with Manage, creates the node slot through the existing
+  group-isolation path, notifies the machine and installs the new handle
+  in the manager caller's table
+  (`tarwin-device/kernel/Sources/TarwinDeviceKernel/KernelDeviceContext.swift:190`
+  to `:259`). The native manager proxy carries root, node and driver in
+  that order and treats a successful answer with handle zero as
+  malformed (`devicekit/tarwin/Sources/NativeDriverKit/NativeDeviceAccess.swift:64`
+  to `:80`). `DeviceSpaceTests.testDeviceRootCreateSlotCallUsesTheKernelAuthorityPath`
+  enters through the provider, uses the created slot and refuses another
+  resource (`tarwin-device/kernel/Tests/TarwinDeviceKernelTests/DeviceSpaceTests.swift:228`
+  to `:242`);
+  `NativeDeviceAccessTests.testDeviceRootCreateSlotCarriesRootNodeAndDriver`
+  checks the user-side wire order. **Gaps that stand:** outside that
+  test nothing constructs a `DeviceRootCalls` provider, and neither the
+  linked kernel nor the conformance guest routes the number; the
+  hardware behind the passing test is the test board. The dispatched
+  test proves only the success path and one wrong-resource refusal.
+  Wrong types, dead names, unknown/unassignable nodes, failed isolation
+  and a group already assigned are covered only through the lower
+  direct-context test (`DeviceSpaceTests.swift:244` to `:284`), not
+  through the new provider; no test found covers a driver Process handle
+  without Manage or exhaustion of the slot/handle pools on either path.
+  Enumeration/change-reading and
+  any further grant surface still have no calls, as open question 14
+  below says; transferring the created handle to the driver is the
+  ordinary channel mechanism, so no complete manager-to-driver grant is
+  yet exercised in a kernel.
 - §19.2: write filter `PciConfigWriteFilter.swift:13`; power and reset
   `PowerReset.swift:6`; firmware calls `FirmwareCall.swift:6`. Every row of
   the table has a call provider: `MmioCalls.swift` (`mmioRanges`, `map`),
@@ -20317,9 +20363,12 @@ is the later reading.
    calls its poll yet, and no driver of the `Thermal` family exists.
    PW-112 adds bank `0x10920`: the dedicated-polling grants of §10.5 rule
    2 (`Power.allowPolling`, `Power.withdrawPolling`) over
-   `KernelPowerPolicySpace` (`PowerPollingCallTests`). Still without a
-   number: sleep, restart and shutdown, the frequency ceiling, wake
-   sources and network wake patterns, the energy accounts.
+   `KernelPowerPolicySpace` (`PowerPollingCallTests`). PW-113 adds bank
+   `0x10930`: the per-cluster frequency ceiling
+   (`Power.setFrequencyCeiling`) through the composition's serialized
+   cluster governors (`PowerFrequencyCallTests`). Still without a number:
+   sleep, restart and shutdown, wake sources and network wake patterns,
+   the energy accounts.
 10. Job policy that no call can set. §11.1 lists eight policies of a job.
    The `JobPolicy` of 16-libtessera.md (64 bytes: `maxProcesses`,
    `maxThreads`, `maxHandlesPerProcess`, `memoryLimit`, `cpuShare`,

@@ -9,6 +9,7 @@ implementation; TRFS.md is its input.
 """
 
 import hashlib
+from bisect import bisect_right
 
 SECTOR = 4096
 ANCHOR_MAGIC = bytes.fromhex("5452465300000100")
@@ -239,7 +240,7 @@ def dirent_remove(state, key):
 
 
 def replay(records):
-    """Replay oldest-first and return the live state the index must answer."""
+    """Replay oldest-first and return (live index state, reserved extents)."""
     inodes = {}
     pages = {}
     extents = {}
@@ -291,7 +292,13 @@ def replay(records):
                 raise Damage(f"record {record['index']}: extent of a non-file")
             if obj in extents:
                 raise Damage(f"record {record['index']}: second reserved extent")
-            extents[obj] = (record["key"], record["value"])
+            first, count = record["key"], record["value"]
+            end = first + count
+            for other, (other_first, other_count) in extents.items():
+                if first < other_first + other_count and other_first < end:
+                    raise Damage(
+                        f"record {record['index']}: reserved extent overlaps object {other}'s extent")
+            extents[obj] = (first, count)
 
     expected = {}
 
@@ -335,7 +342,7 @@ def replay(records):
         put(obj, 3, page, 0, 0, 0, ref_bytes(*blob))
     for obj, (first, count) in extents.items():
         put(obj, 5, 0, 0, 0, count, first.to_bytes(8, "little") + bytes(32))
-    return expected
+    return expected, extents
 
 
 def parse_index_node(image, ref, level, tail):
@@ -497,6 +504,23 @@ def read_index(image, root, tail):
     return entries
 
 
+def check_reserved_extents(image, extents):
+    """Refuse authenticated sector uses inside reserved extents.
+
+    Reservation takes unused sectors and version 1 never recycles them, so a
+    metadata, index, link or file-page reference into one is always reuse,
+    however old the reference is.  File-page clones may share a reference;
+    they may not share the file's rewriteable extent.
+    """
+    ranges = sorted((first, first + count, obj) for obj, (first, count) in extents.items())
+    starts = [first for first, _, _ in ranges]
+    for sector, use in image.uses.items():
+        at = bisect_right(starts, sector) - 1
+        if at >= 0 and sector < ranges[at][1]:
+            raise Damage(
+                f"sector {sector} used as {use} lies inside object {ranges[at][2]}'s reserved extent")
+
+
 def check_image(data, root_digest_hex):
     """Authenticate one plaintext image and return (generation, tail, records).
 
@@ -510,13 +534,17 @@ def check_image(data, root_digest_hex):
         raise Damage("head digest differs from the writer's root")
     records = chain(image, head, tail)
     if records:
+        expected, extents = replay(records)
         head_index = records[0]["index_ref"]
         if empty_ref(head_index):
             if any(not empty_ref(r["index_ref"]) for r in records):
                 raise Damage("a chain-volume history contains an index")
+            check_reserved_extents(image, extents)
         else:
             indexed = read_index(image, head_index, tail)
-            expected = replay(records)
+            # Internal index nodes are not known until the tree walk; check
+            # them as well as the references the records themselves carry.
+            check_reserved_extents(image, extents)
             if indexed != expected:
                 only_index = sorted(set(indexed) - set(expected))[:4]
                 only_chain = sorted(set(expected) - set(indexed))[:4]

@@ -1,5 +1,6 @@
 import Foundation
 import TarwinABI
+import TarwinArchHosted
 import TarwinIPCChannels
 import TarwinNetHosted
 import TarwinObject
@@ -53,6 +54,9 @@ final class KernelProcess {
   /// like address-space decision records are its ownership of mappings.
   var tlsBases: [UInt64: UInt64] = [:]
   var networkDecisions: [TarwindNetDecision] = []
+  /// Latest memory-pressure notice the kernel sent this process, for the
+  /// lifecycle service's handoff. nil means none has been sent.
+  var lastPressureNotice: HostPressureLevel?
   var hosted: HostedTaskInstance?
   var hasRealtimeSchedulingGrant = false
   /// tessera.power.wake grant record, same pattern as the realtime scheduling
