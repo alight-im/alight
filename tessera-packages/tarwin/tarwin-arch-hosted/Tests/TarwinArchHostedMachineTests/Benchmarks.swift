@@ -1185,6 +1185,42 @@ final class HostedMachineBenchmarks: XCTestCase {
     assertFlat("store+dirty collect+invalidate", small: small.2, large: large.2)
   }
 
+  /// Section 23.4: a scaled guest-counter read and a scaling write, on one
+  /// CPU and on the largest machine.
+  func testGuestCounterScalingDoesNotGrowWithMachineSize() throws {
+    func measure(cpus: Int) throws -> (Double, Double) {
+      let machine = try XCTUnwrap(HostedMachine(cpuCount: cpus, counter: .manual(start: 1 << 40)))
+      let unit = try XCTUnwrap(HostedVirtualizationUnit(machine: machine))
+      let memory = GuestPages(1)
+      let code: UInt64 = 0x10_0000
+      HostedGuestInstruction.assemble(
+        [.readCounter(register: 1), .branch(to: code)], into: memory.page(0))
+      let space = unit.makeSpace()
+      XCTAssertTrue(space.map(code, host: memory.page(0), pageCount: 1, access: [.read, .execute]))
+      let guest = HostedGuestCPU()
+      return machine.run(cpu: cpus - 1) {
+        guest.setProgramCounter(code)
+        var checksum: UInt64 = 0
+        let read = nanosPerOperation(100) {
+          _ = unit.enter(guest, space: space, identifier: 1, instructionBudget: 200)
+          checksum &+= guest.register(1) ?? 0
+        } / 200
+        XCTAssertNotEqual(checksum, 0)
+        var multiplier = HostedVirtualizationUnit.guestCounterScaleOne
+        let write = nanosPerOperation(20_000) {
+          multiplier = multiplier == HostedVirtualizationUnit.guestCounterScaleOne
+            ? 0x1_8000_0000 : HostedVirtualizationUnit.guestCounterScaleOne
+          unit.setCounterScaling(guest, multiplier: multiplier)
+        }
+        return (read, write)
+      }!
+    }
+    let small = try measure(cpus: 1)
+    let large = try measure(cpus: HostedMachine.maximumCPUCount)
+    assertFlat("scaled guest-counter read", small: small.0, large: large.0)
+    assertFlat("guest counter scaling write", small: small.1, large: large.1)
+  }
+
   /// Section 23.6: a confidential guest's instructions, page repair and
   /// attestation, and a guest hypervisor's register accesses, at one
   /// private page on one CPU and at thousands on the largest machine.

@@ -20457,7 +20457,39 @@ is the later reading.
 
 1. §1.2 names `TIR.md`, `TVISA.md`, `LibTessera.md` and `MosaicDisplay.md`,
    which are not in `tessera/roadmap/`; the LibTessera interface there is a
-   PDF and `16-libtessera.md`.
+   PDF and `16-libtessera.md`. Extended at 12061: `MosaicDisplay.md` is
+   since present (`tarwin-gpu/MosaicDisplay.md`, cited by §22.12), and the
+   other two are not missing-but-idle references — they are load-bearing
+   and their documents exist nowhere in the repository (checked over
+   `tessera/`, `languages/`, `kios/` and `swift-packages/` at 12009). The
+   specification reads normative content from `TVISA.md` for: the CPU
+   targets of §5's hardware table (its section 30.2) and the feature
+   placement of §12.6 (30.4), an image's sections (18.2, in §7.1 rule 4
+   and TW-047), the `svec` mode (15.2) and the finalized image hash
+   (20.3) of §7.1's table, the TLS layout and thread control block of
+   §7.2 and §11.2 (19 and 19.2), the trap-site and unwind reporting of
+   §7.2 step 4 (17.10), the relocation type tags and forward-edge checks
+   of §7.3 and §25 (17.2), the speculation masking of §25.5 (17.9) and
+   the `tessera.tvgpu` delivery binaries of §24.3 (23); and from
+   `TIR.md` for: the boot set's archive container (its section 29.6, in
+   §6.3), the compile service's sealed memory and dynamic code of §13
+   and §25.4 (28.2 and 28.7), and the headings of `TARWIN-CHANGES.md`
+   (24.8, in §33). The `TIR-RT` codes of §7.2 and §11.4 and the
+   `TVISA-RT` codes likewise have no defining table. The implementations
+   build against these phantom sections by name — `tarwin-loader`'s
+   admission and binding carry `TIR-RT-0400`/`0401`/`0402`/`0200` and
+   `TVISA-RT-0002`/`0004`, `libtessera` lays TLS out "TVISA.md section
+   19", `drivers/tvgpu` treats TVISA §23 as the delivery-binary contract
+   — so the choice is not whether the rules exist but where they are
+   stated: either the two documents are written (the image format, TLS,
+   trap sites, hardening sequences and CPU targets are a native-image
+   specification any runtime needs, whatever its language), or Tarwin.md
+   states the parts it relies on as it now states the KMetal contract in
+   §22. Nothing was corrected here: what the image contents and the
+   archive container should be is the project owner's direction, not a
+   contradiction the text settles. `LibTessera.md`'s row of §1.2 is
+   answered by `16-libtessera.md` and the PDF, so it is the smallest part
+   of the question.
 2. §36.1 put §29, §30 and the kernel image's link in no package. Resolved
    at 2422 by TW-024 (see Corrections); the layering gap of `tarwin-mm` is
    in §36.
