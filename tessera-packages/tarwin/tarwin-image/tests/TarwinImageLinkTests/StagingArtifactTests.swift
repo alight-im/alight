@@ -188,17 +188,23 @@ private func stagedHandoffFixture(
 private final class StagingBulkCountingBytes: BulkByteSource {
   let bytes: [UInt8]
   private(set) var extentCopies = 0
+  private(set) var extentCopyBytes = 0
+  private(set) var byteAtCalls = 0
 
   init(bytes: [UInt8]) { self.bytes = bytes }
 
   func byteCount() -> UInt64 { UInt64(bytes.count) }
 
-  func byteAt(_ offset: UInt64) -> UInt8 { bytes[Int(offset)] }
+  func byteAt(_ offset: UInt64) -> UInt8 {
+    byteAtCalls += 1
+    return bytes[Int(offset)]
+  }
 
   func bytesAt(_ offset: UInt64, count: Int) -> [UInt8]? {
     guard offset <= UInt64(bytes.count), count >= 0, UInt64(count) <= UInt64(bytes.count) - offset
     else { return nil }
     extentCopies += 1
+    extentCopyBytes += count
     return Array(bytes[Int(offset)..<(Int(offset) + count)])
   }
 }
@@ -221,11 +227,74 @@ private final class StagingBulkCountingBytes: BulkByteSource {
     }
   }
 
-  /// A bulk-capable archive source answers the kernel-member comparison in
-  /// bounded extent copies rather than one byte-source call per byte, while
-  /// the refusal evidence for a substituted image stays exactly the mismatch.
-  /// The kernel-sized member here crosses three comparison chunks; the timing
-  /// print is scale evidence and correctness is the byte-exact admission.
+  /// A bulk-capable source proves a multi-chunk member digest through bounded
+  /// extent copies, never through one byte-source call per member byte. The
+  /// empty input is included because BLAKE3's final-chunk rule makes it a real
+  /// digest edge rather than a degenerate absence of work; truncation refuses
+  /// instead of producing evidence over substitute bytes.
+  @Test func bulkSourcesProveMemberDigestsInBoundedExtents() throws {
+    var member = [UInt8](repeating: 0, count: 2 * 1_048_576 + 997)
+    for index in member.indices {
+      member[index] = UInt8((index * 31 + 7) & 0xff)
+    }
+    var referenceScratch = BootBlake3Scratch()
+    let reference = try #require(
+      bootBlake3(
+        ArchiveArrayBytes(bytes: member), offset: 0, length: UInt64(member.count),
+        scratch: &referenceScratch))
+    let source = StagingBulkCountingBytes(bytes: member)
+    var proofScratch = BootBlake3Scratch()
+    var referenceCopy = reference
+    let matches = withUnsafeBytes(of: &referenceCopy) { expected in
+      bootSetMemberDigestMatches(
+        source, offset: 0, length: UInt64(member.count), expected: expected,
+        scratch: &proofScratch)
+    }
+    #expect(matches && source.extentCopies > 1 && source.byteAtCalls == 0)
+
+    var damaged = member
+    damaged[damaged.count - 1] ^= 1
+    let damagedSource = StagingBulkCountingBytes(bytes: damaged)
+    var damagedScratch = BootBlake3Scratch()
+    var damagedReference = reference
+    let damagedMatches = withUnsafeBytes(of: &damagedReference) { expected in
+      bootSetMemberDigestMatches(
+        damagedSource, offset: 0, length: UInt64(member.count), expected: expected,
+        scratch: &damagedScratch)
+    }
+    #expect(!damagedMatches)
+
+    let truncatedSource = StagingBulkCountingBytes(bytes: Array(member.dropLast()))
+    var truncatedScratch = BootBlake3Scratch()
+    var truncatedReference = reference
+    let truncatedMatches = withUnsafeBytes(of: &truncatedReference) { expected in
+      bootSetMemberDigestMatches(
+        truncatedSource, offset: 0, length: UInt64(member.count), expected: expected,
+        scratch: &truncatedScratch)
+    }
+    #expect(!truncatedMatches)
+
+    var emptyReferenceScratch = BootBlake3Scratch()
+    let emptyReference = try #require(
+      bootBlake3(
+        ArchiveArrayBytes(bytes: []), offset: 0, length: 0,
+        scratch: &emptyReferenceScratch))
+    let emptySource = StagingBulkCountingBytes(bytes: [1, 2, 3])
+    var emptyScratch = BootBlake3Scratch()
+    var emptyReferenceCopy = emptyReference
+    let emptyMatches = withUnsafeBytes(of: &emptyReferenceCopy) { expected in
+      bootSetMemberDigestMatches(
+        emptySource, offset: 1, length: 0, expected: expected, scratch: &emptyScratch)
+    }
+    #expect(emptyMatches && emptySource.extentCopies == 0 && emptySource.byteAtCalls == 0)
+  }
+
+  /// A bulk-capable archive source answers both the kernel-member digest proof
+  /// and the kernel-member comparison in bounded extent copies rather than one
+  /// byte-source call per byte, while the refusal evidence for a substituted
+  /// image stays exactly the mismatch. The kernel-sized member here crosses
+  /// three chunks in each pass; the timing print is scale evidence and
+  /// correctness is the byte-exact admission.
   @Test func bulkSourcesCompareTheKernelMemberInBoundedExtents() throws {
     var kernel = [UInt8](repeating: 0, count: 2 * 1_048_576 + 997)
     for index in kernel.indices {
@@ -237,8 +306,10 @@ private final class StagingBulkCountingBytes: BulkByteSource {
     let elapsed = ContinuousClock().measure {
       staged = try? StagedBootSet(archive: source, kernelImage: kernel)
     }
-    #expect(staged != nil && source.extentCopies == 3)
-    print("StagedBootSet bulk kernel comparison: \(kernel.count) bytes in \(elapsed)")
+    #expect(
+      staged != nil && source.extentCopyBytes >= 2 * kernel.count
+        && source.byteAtCalls < kernel.count)
+    print("StagedBootSet bulk kernel digest and comparison: \(kernel.count) bytes in \(elapsed)")
 
     var otherKernel = kernel
     otherKernel[otherKernel.count - 17] ^= 1
