@@ -190,18 +190,19 @@ counter evidence. When the probe is wired into the root gate, the gate
 change and this guide must move in the same request.
 
 The x64 ACPI system-reset probe at
-`tarwin-arch-x64/tests/SystemResetProbe/run.sh` is package-level evidence when
-run directly: it discovers checksum-valid RSDP, root-table and FADT firmware
-evidence, proves wrong-space refusal before touching the machine, scans the
-linked probe for retained vector or x87 register use, prints its marker
-immediately before the validated terminal reset write and treats QEMU's
-clean `-no-reboot` exit after that marker as the positive machine evidence.
-Its `NOT RUN` output is missing equipment or firmware evidence. Unlike the
-aarch64 and rv64 system-reset probes, it is not currently wired into
-`platform-tests.sh` or the host-suite registry. A root-gate run therefore
-produces no x64 system-reset verdict and its integration coverage audit
-reports the script as an unwired entry point, while a host-suite run does not
-name it at all; neither condition is x64 system-reset evidence.
+`tarwin-arch-x64/tests/SystemResetProbe/run.sh` is wired into
+`platform-tests.sh` beside the aarch64 PSCI and rv64 SBI reset probes. It
+discovers checksum-valid RSDP, root-table and FADT firmware evidence, proves
+wrong-space refusal before touching the machine, scans the linked probe for
+retained vector or x87 register use, prints its marker immediately before
+the validated terminal reset write and treats QEMU's clean `-no-reboot` exit
+after that marker as the positive machine evidence. Its `NOT RUN` output is
+missing equipment or firmware evidence, never a pass. A root-gate run can
+therefore produce an x64 system-reset verdict. The probe is not currently in
+the host-suite registry, so a `tarwin-host-suites` run does not name it;
+that absence does not subtract from the root-gate evidence and is not itself
+machine evidence. If either wiring fact changes, the harness and this guide
+must move in the same request.
 
 The aarch64 instruction-meter probe at
 `tarwin-arch-aarch64/tests/InstructionMeterProbe/run.sh` is likewise
@@ -218,10 +219,14 @@ the root gate: it is the package-local parallel aggregate of the rv64 compile,
 assembly-link, kernel-profile, stack-depth and bare-metal probes already wired
 individually, so invoking it would repeat the same machines without adding a
 verdict. Run it directly only when iterating inside that package. On macOS the
-rtc, usb and KMetal address/fence hosted driver-conformance suites are also
-reported as missing evidence while NativeDriverKit or LibTesseraTarwin still
-declares a pre-macOS-26 floor in that dependency graph. Do not treat that
-known harness blockage as a Tarwin conformance failure or silence it as a pass.
+root gate probes the `../devicekit` and `../libtessera/app/Backend/Tarwin`
+manifests before admitting the NativeDriverKit, rtc, usb and KMetal
+address/fence hosted driver-conformance suites. While either manifest lacks
+the macOS 26 floor, those rows are explicit missing evidence. Once both
+manifests carry the floor, the suites enter the gate automatically and their
+compile and test verdicts count as ordinary hosted evidence. Do not treat a
+floor-caused missing row as a Tarwin conformance failure or silence it as a
+pass.
 
 Important harness variables are:
 
@@ -553,7 +558,9 @@ Use the smallest evidence that actually exercises the change:
 - **Release artifact behavior:** the targeted packaging suite plus the exact
   artifact check command whose contract changed.
 - **Documentation-only change:** no compile is required, but reread the owned
-  files for consistency and never introduce instructions that bypass `swiftq`.
+  files for consistency, check every harness-wiring statement against the
+  script or registry it describes, and never introduce instructions that
+  bypass `swiftq`.
 
 A complete integration pass is `sh platform-tests.sh`; it is deliberately
 broad and long. A green targeted test is not a claim that the whole gate or a
