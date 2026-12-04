@@ -103,6 +103,7 @@ tarwin-power/Sources/TarwinPower
 tarwin-gpu/Sources/TarwinGPU
 tarwin-device/Sources/TarwinIoCompletion
 tarwin-device/Sources/TarwinDevice
+tarwin-net/tcp/Sources/TarwinTCP
 tarwin-block/Sources/TarwinBlockWire
 tarwin-block/Sources/TarwinBlock
 trfs/Sources/TarwinFsWire

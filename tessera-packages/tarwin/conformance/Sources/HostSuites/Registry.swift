@@ -768,6 +768,10 @@ let hostSuiteEntries: [HostSuiteEntry] = [
     ],
     requirements: [.qemu, .timeout]),
   HostSuiteEntry(
+    script: "integration.qemu-network-guest", suite: "network",
+    path: "conformance/check-network-guest.sh", relatedCases: ["net.packetdrill"],
+    requirements: [.qemu, .timeout]),
+  HostSuiteEntry(
     script: "integration.qemu-power-guest", suite: "power",
     path: "conformance/check-power-guest.sh", relatedCases: powerCases,
     requirements: [.qemu, .timeout]),

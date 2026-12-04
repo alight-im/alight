@@ -9,7 +9,7 @@ import XCTest
 struct ModelThreading: BlockQosThreading {
   var effective: UInt8?
   var ceiling: UInt8
-  func threadReport() -> BlockQosThreadReport? {
+  mutating func threadReport() -> BlockQosThreadReport? {
     guard let effective else { return nil }
     return BlockQosThreadReport(effectiveClass: effective, ioCeiling: ceiling)
   }
@@ -17,18 +17,18 @@ struct ModelThreading: BlockQosThreading {
 
 final class IssuerResolutionTests: XCTestCase {
   func testThreadClassPassesThroughUnderGenerousCeiling() {
-    let threading = ModelThreading(
+    var threading = ModelThreading(
       effective: BlockThreadClass.interactive, ceiling: BlockThreadClass.deadline)
-    XCTAssertEqual(BlockQosIssuer.issuerClass(threading), .interactive)
+    XCTAssertEqual(BlockQosIssuer.issuerClass(&threading), .interactive)
   }
 
   func testJobCeilingCapsTheIssuedClass() {
     // A thread running interactive inside a job capped at utility issues
     // at utility: the ceiling is applied where the class is chosen, and no
     // boost or thread-level class can climb over it.
-    let threading = ModelThreading(
+    var threading = ModelThreading(
       effective: BlockThreadClass.interactive, ceiling: BlockThreadClass.utility)
-    XCTAssertEqual(BlockQosIssuer.issuerClass(threading), .utility)
+    XCTAssertEqual(BlockQosIssuer.issuerClass(&threading), .utility)
   }
 
   func testBoostedEffectiveClassIssuesAtTheBoost() {
@@ -36,32 +36,32 @@ final class IssuerResolutionTests: XCTestCase {
     // composition reports: work the boosted thread does is the waiter's,
     // so the command carries the boosted class. A background thread
     // boosted to interactive by the waiter it serves issues interactive.
-    let threading = ModelThreading(
+    var threading = ModelThreading(
       effective: BlockThreadClass.interactive, ceiling: BlockThreadClass.deadline)
-    XCTAssertEqual(BlockQosIssuer.issuerClass(threading), .interactive)
+    XCTAssertEqual(BlockQosIssuer.issuerClass(&threading), .interactive)
   }
 
   func testBoostNeverExceedsCeilingEither() {
-    let threading = ModelThreading(
+    var threading = ModelThreading(
       effective: BlockThreadClass.interactive, ceiling: BlockThreadClass.background)
-    XCTAssertEqual(BlockQosIssuer.issuerClass(threading), .background)
+    XCTAssertEqual(BlockQosIssuer.issuerClass(&threading), .background)
   }
 
   func testNoThreadReportsNil() {
     // The boot path before the scheduler runs: the channel then falls back
     // to the volume link's own class, which is the documented nil meaning.
-    let threading = ModelThreading(effective: nil, ceiling: BlockThreadClass.deadline)
-    XCTAssertNil(BlockQosIssuer.issuerClass(threading))
+    var threading = ModelThreading(effective: nil, ceiling: BlockThreadClass.deadline)
+    XCTAssertNil(BlockQosIssuer.issuerClass(&threading))
   }
 
   func testOutOfScaleReportsClampRatherThanInvert() {
     // A corrupt or future-scale report must not wrap into a low class
     // (hiding work) or fault the submission path; it reads as the top of
     // the scale the scheduler knows, capped by the ceiling as always.
-    let threading = ModelThreading(effective: 200, ceiling: 255)
-    XCTAssertEqual(BlockQosIssuer.issuerClass(threading), .deadline)
-    let capped = ModelThreading(effective: 200, ceiling: BlockThreadClass.utility)
-    XCTAssertEqual(BlockQosIssuer.issuerClass(capped), .utility)
+    var threading = ModelThreading(effective: 200, ceiling: 255)
+    XCTAssertEqual(BlockQosIssuer.issuerClass(&threading), .deadline)
+    var capped = ModelThreading(effective: 200, ceiling: BlockThreadClass.utility)
+    XCTAssertEqual(BlockQosIssuer.issuerClass(&capped), .utility)
   }
 
   func testEveryThreadClassRespectsEveryCeiling() {
@@ -69,8 +69,8 @@ final class IssuerResolutionTests: XCTestCase {
     // and any ceiling, the issued class is never above either.
     for effective in UInt8(0)...UInt8(5) {
       for ceiling in UInt8(0)...UInt8(5) {
-        let threading = ModelThreading(effective: effective, ceiling: ceiling)
-        let issued = BlockQosIssuer.issuerClass(threading)
+        var threading = ModelThreading(effective: effective, ceiling: ceiling)
+        let issued = BlockQosIssuer.issuerClass(&threading)
         XCTAssertNotNil(issued)
         XCTAssertLessThanOrEqual(
           blockClassRank(issued!), blockClassRank(.of(threadClass: effective)))
@@ -160,8 +160,8 @@ final class EnforcementTests: XCTestCase {
   }
 
   func testThreadlessBoundaryStampsNothing() {
-    let threading = ModelThreading(effective: nil, ceiling: BlockThreadClass.deadline)
-    XCTAssertNil(BlockQosEnforcement.stampedClass(requested: .interactive, threading: threading))
+    var threading = ModelThreading(effective: nil, ceiling: BlockThreadClass.deadline)
+    XCTAssertNil(BlockQosEnforcement.stampedClass(requested: .interactive, threading: &threading))
   }
 
   func testStampingIsMonotoneAcrossTheWholeByteScale() {

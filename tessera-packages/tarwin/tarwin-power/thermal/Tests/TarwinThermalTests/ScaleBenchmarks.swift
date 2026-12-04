@@ -94,4 +94,85 @@ final class ThermalPressureScaleBenchmarkTests: XCTestCase {
       large, small * 3,
       "thermal-pressure publish+drain cost grew from \(small) to \(large) ns per batch when capacity grew")
   }
+
+  func testPropagationCostDoesNotGrowWithClusterCapacity() {
+    let limits = ClusterThermalLimits(
+      nominalHz: 3_000, fairHz: 2_400, seriousHz: 1_600, criticalHz: 800,
+      windowNs: 1_000, utilityBackgroundNs: 250, userInitiatedNs: 500)!
+    func measure(_ capacity: Int) -> UInt64 {
+      withThermalPropagationTable(capacity) { table in
+        XCTAssertTrue(table.register(cluster: 0, limits: limits))
+        var failures = 0
+        let measured = Self.batches(iterations: 4_000, batch: 1_000) { iteration in
+          let band: ThermalBand = iteration & 1 == 0 ? .fair : .serious
+          let evaluation = ThermalZoneEvaluation(
+            band: band, zoneCount: 1, skinZoneCount: 0, staleCount: 0, complete: true)
+          let round = table.propagate(
+            evaluation: evaluation,
+            programFrequency: { _, evaluation in
+              ThermalFrequencyApplication(
+                measuredBand: evaluation.band, inputComplete: evaluation.complete,
+                ceilingHz: evaluation.band == .fair ? 2_400 : 1_600,
+                actuatorAccepted: true, cpuThrottlePercent: 20)
+            },
+            frequencyKept: { _, _ in true },
+            enforce: { cluster, _ in
+              if cluster != 0 { failures &+= 1 }
+            })
+          if round.targets != 1 || round.programmed != 1 || round.frequencyEnforced != 1 {
+            failures &+= 1
+          }
+        }
+        XCTAssertEqual(failures, 0)
+        return measured.min()!
+      }
+    }
+    let small = measure(64)
+    let large = measure(1_024)
+    print(
+      "thermal-propagation quiet batches (ns per 1000): capacity64=\(small), capacity1024=\(large)")
+    XCTAssertLessThanOrEqual(
+      large, small * 3,
+      "thermal-propagation cost grew from \(small) to \(large) ns per batch when capacity grew")
+  }
+
+  func testFrequencyEvidenceRefreshCostDoesNotGrowWithClusterCapacity() {
+    let limits = ClusterThermalLimits(
+      nominalHz: 3_000, fairHz: 2_400, seriousHz: 1_600, criticalHz: 800,
+      windowNs: 1_000, utilityBackgroundNs: 250, userInitiatedNs: 500)!
+    let evaluation = ThermalZoneEvaluation(
+      band: .fair, zoneCount: 1, skinZoneCount: 0, staleCount: 0, complete: true)
+    func measure(_ capacity: Int) -> UInt64 {
+      withThermalPropagationTable(capacity) { table in
+        XCTAssertTrue(table.register(cluster: 0, limits: limits))
+        _ = table.propagate(
+          evaluation: evaluation,
+          programFrequency: { _, evaluation in
+            ThermalFrequencyApplication(
+              measuredBand: evaluation.band, inputComplete: evaluation.complete,
+              ceilingHz: 2_400, actuatorAccepted: true, cpuThrottlePercent: 20)
+          },
+          frequencyKept: { _, _ in false },
+          enforce: { _, _ in })
+        var failures = 0
+        let measured = Self.batches(iterations: 4_000, batch: 1_000) { iteration in
+          let refresh = table.refreshFrequencyEvidence(
+            cluster: 0, ceilingKept: iteration & 1 == 0
+          ) { cluster, _ in
+            if cluster != 0 { failures &+= 1 }
+          }
+          if refresh?.changed != true { failures &+= 1 }
+        }
+        XCTAssertEqual(failures, 0)
+        return measured.min()!
+      }
+    }
+    let small = measure(64)
+    let large = measure(1_024)
+    print(
+      "thermal-evidence-refresh quiet batches (ns per 1000): capacity64=\(small), capacity1024=\(large)")
+    XCTAssertLessThanOrEqual(
+      large, small * 3,
+      "thermal-evidence-refresh cost grew from \(small) to \(large) ns per batch when capacity grew")
+  }
 }

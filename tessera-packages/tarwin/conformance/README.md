@@ -199,7 +199,11 @@ start maintenance intervals inside one standby state before the machine ends
 Running; `power.wake`, wakes by a flagged timer and by a device interrupt
 through the machine's interrupt controller, WakeLocks and network patterns;
 and `power.thermal`, the thermal policy on zones, the frequency ceiling and
-scheduler classes.
+scheduler classes. `sh conformance/check-network-guest.sh` runs
+`net.packetdrill`: packetdrill-shaped active and passive opens, close,
+reassembly/SACK, input validation, retransmission and timestamp scripts over
+the kernel's Embedded Swift `TarwinTCP` transport on each machine, with every
+outbound segment consumed in exact emission order.
 The machines have no network device, temperature sensor or frequency
 actuator.
 

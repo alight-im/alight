@@ -15,9 +15,9 @@ public enum BlockQosCommands {
   /// because a kernel thread of a capped job must not inherit a more urgent
   /// volume class for its own work.
   public static func issued<T: BlockQosThreading & ~Copyable>(
-    _ command: BlockCommand, threading: borrowing T
+    _ command: BlockCommand, threading: inout T
   ) -> BlockCommand {
-    let qos = BlockQosIssuer.issuerClass(threading) ?? command.qos
+    let qos = BlockQosIssuer.issuerClass(&threading) ?? command.qos
     return replacingClass(of: command, with: qos)
   }
 
@@ -28,10 +28,10 @@ public enum BlockQosCommands {
   /// A nil result is the threadless case: such a context is not an
   /// authenticated client boundary and no command may be stamped for it.
   public static func stamped<T: BlockQosThreading & ~Copyable>(
-    _ command: BlockCommand, requested: IoQos?, threading: borrowing T
+    _ command: BlockCommand, requested: IoQos?, threading: inout T
   ) -> BlockCommand? {
     guard let qos = BlockQosEnforcement.stampedClass(
-      requested: requested, threading: threading)
+      requested: requested, threading: &threading)
     else { return nil }
     return replacingClass(of: command, with: qos)
   }
@@ -41,9 +41,9 @@ public enum BlockQosCommands {
   /// no-preference state use the overload above so a placeholder byte cannot
   /// accidentally lower work the client never asked to lower.
   public static func stamped<T: BlockQosThreading & ~Copyable>(
-    _ command: BlockCommand, threading: borrowing T
+    _ command: BlockCommand, threading: inout T
   ) -> BlockCommand? {
-    stamped(command, requested: command.qos, threading: threading)
+    stamped(command, requested: command.qos, threading: &threading)
   }
 
   /// Rebuild a command with another class. Rebuilding through the public

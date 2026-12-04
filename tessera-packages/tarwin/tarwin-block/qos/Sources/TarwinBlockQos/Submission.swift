@@ -17,9 +17,9 @@ public enum BlockQosSubmission {
   /// `BlockQosCommands.issued`. The returned ID is the scheduler's, zero
   /// when the device refuses the operation's shape or capacity.
   public static func issued<T: BlockQosThreading & ~Copyable>(
-    _ queue: inout BlockQueue, _ command: BlockCommand, threading: borrowing T
+    _ queue: inout BlockQueue, _ command: BlockCommand, threading: inout T
   ) -> UInt64 {
-    queue.enqueue(BlockQosCommands.issued(command, threading: threading))
+    queue.enqueue(BlockQosCommands.issued(command, threading: &threading))
   }
 
   /// Enqueue kernel-mediated client work. The explicit `requested` class is
@@ -30,10 +30,10 @@ public enum BlockQosSubmission {
   /// the device's ordinary refusal of a command it was offered.
   public static func stamped<T: BlockQosThreading & ~Copyable>(
     _ queue: inout BlockQueue, _ command: BlockCommand, requested: IoQos?,
-    threading: borrowing T
+    threading: inout T
   ) -> UInt64? {
     guard let stamped = BlockQosCommands.stamped(
-      command, requested: requested, threading: threading)
+      command, requested: requested, threading: &threading)
     else { return nil }
     return queue.enqueue(stamped)
   }
@@ -42,8 +42,8 @@ public enum BlockQosSubmission {
   /// whose class byte is itself the client's request. Boundaries with an
   /// explicit no-preference state use the overload above.
   public static func stamped<T: BlockQosThreading & ~Copyable>(
-    _ queue: inout BlockQueue, _ command: BlockCommand, threading: borrowing T
+    _ queue: inout BlockQueue, _ command: BlockCommand, threading: inout T
   ) -> UInt64? {
-    stamped(&queue, command, requested: command.qos, threading: threading)
+    stamped(&queue, command, requested: command.qos, threading: &threading)
   }
 }
