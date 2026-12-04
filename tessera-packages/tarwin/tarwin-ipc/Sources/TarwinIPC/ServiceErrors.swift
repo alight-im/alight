@@ -17,19 +17,19 @@ public struct ServiceWireError: Equatable {
 
 @inline(__always)
 private func littleEndian16(_ bytes: UnsafeRawBufferPointer, at offset: Int) -> UInt16 {
-  UInt16(bytes[offset]) | UInt16(bytes[offset + 1]) << 8
+  unsafe UInt16(bytes[offset]) | UInt16(bytes[offset + 1]) << 8
 }
 
 @inline(__always)
 private func littleEndian32(_ bytes: UnsafeRawBufferPointer, at offset: Int) -> UInt32 {
-  UInt32(bytes[offset]) | UInt32(bytes[offset + 1]) << 8
+  unsafe UInt32(bytes[offset]) | UInt32(bytes[offset + 1]) << 8
     | UInt32(bytes[offset + 2]) << 16 | UInt32(bytes[offset + 3]) << 24
 }
 
 @inline(__always)
 private func littleEndian64(_ bytes: UnsafeRawBufferPointer, at offset: Int) -> UInt64 {
   var value: UInt64 = 0
-  for index in 0..<8 { value |= UInt64(bytes[offset + index]) << UInt64(index * 8) }
+  for index in 0..<8 { value |= unsafe UInt64(bytes[offset + index]) << UInt64(index * 8) }
   return value
 }
 
@@ -43,16 +43,16 @@ public func serviceResponseError(_ bytes: UnsafeRawBufferPointer) -> ServiceWire
   // The strict shape is 24 bytes of MessageHeader plus exactly one 16-byte
   // Error body. serviceResponseTransaction independently rejects a zero
   // transaction and a missing RESPONSE bit.
-  guard bytes.count == 40, serviceResponseTransaction(bytes) != nil else { return nil }
-  let messageFlags = littleEndian32(bytes, at: 16)
+  guard bytes.count == 40, unsafe serviceResponseTransaction(bytes) != nil else { return nil }
+  let messageFlags = unsafe littleEndian32(bytes, at: 16)
   guard messageFlags & 2 != 0 else { return nil }
-  let code = littleEndian32(bytes, at: 24)
+  let code = unsafe littleEndian32(bytes, at: 24)
   guard code != 0 else { return nil }
   return ServiceWireError(
     code: code,
-    subsystem: littleEndian16(bytes, at: 28),
-    flags: littleEndian16(bytes, at: 30),
-    detail: littleEndian64(bytes, at: 32))
+    subsystem: unsafe littleEndian16(bytes, at: 28),
+    flags: unsafe littleEndian16(bytes, at: 30),
+    detail: unsafe littleEndian64(bytes, at: 32))
 }
 
 /// Fill the error/result fields of a Channel.call completion for a response
@@ -66,7 +66,7 @@ public func serviceCallCompletion(
   response: UnsafeRawBufferPointer, byteCount: Int, handleCount: Int
 ) -> PortPacket {
   var packet = PortPacket()
-  if let error = serviceResponseError(response) {
+  if let error = unsafe serviceResponseError(response) {
     packet.error = error.code
     packet.subsystem = error.subsystem
     packet.errorFlags = error.flags

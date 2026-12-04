@@ -1,6 +1,10 @@
 #!/bin/sh
-# Execute the exact rv64 Zkr seed-CSR primitive on QEMU through OpenSBI.
-# The run proves supervisor delegation, bounded WAIT/BIST polling, four ES16
+# Execute the exact rv64 Zkr seed-CSR primitive on QEMU. The harness is the
+# machine-mode firmware (QEMU virt with no BIOS enters the kernel in machine
+# mode): it grants supervisor seed access in mseccfg and implements the one
+# shutdown ecall, so the run proves the primitive on any QEMU with Zkr rather
+# than depending on whether one OpenSBI build delegates it. The run proves
+# bounded WAIT/BIST polling, four ES16
 # samples, malformed/dead decoding boundaries visible at the raw interface,
 # and the architectural refusal of a read-only access. RV64_QEMU names the
 # emulator; one without Zkr reports NOT RUN rather than passing.
@@ -9,7 +13,7 @@ set -eu
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 root=$(CDPATH= cd -- "$here/../.." && pwd)
 qemu=${RV64_QEMU:-qemu-system-riscv64}
-cpu=rv64,zkr=on
+cpu=rv64,zkr=on,smepmp=on
 
 if ! command -v "$qemu" >/dev/null 2>&1; then
   echo "rv64 hardware entropy: NOT RUN, no $qemu"
@@ -25,7 +29,7 @@ if kill -0 "$probe" 2>/dev/null; then
   wait "$probe" 2>/dev/null || true
 else
   wait "$probe" 2>/dev/null || true
-  echo "rv64 hardware entropy: NOT RUN, $("$qemu" --version | head -n 1) has no Zkr; set RV64_QEMU to one that does"
+  echo "rv64 hardware entropy: NOT RUN, $("$qemu" --version | head -n 1) has no Zkr with ratified Smepmp access control; set RV64_QEMU to one that does"
   exit 0
 fi
 
@@ -40,7 +44,7 @@ clang --target=riscv64-unknown-elf -march=rv64imafdc -mabi=lp64 -mno-relax \
 cat >"$out/layout.ld" <<'LAYOUT'
 ENTRY(_start)
 SECTIONS {
-  . = 0x80200000;
+  . = 0x80000000;
   .text : { *(.text.boot) *(.text*) }
   .rodata : { *(.rodata*) }
   .data : { *(.data*) }
@@ -53,7 +57,7 @@ ld.lld -T "$out/layout.ld" "$out/Boot.o" "$out/Entry.o" \
 set +e
 timeout 20s "$qemu" \
   -machine virt -cpu "$cpu" -accel tcg -smp 1 -m 128M -nodefaults -nographic \
-  -serial stdio -monitor none -kernel "$out/entropy-probe.elf" \
+  -serial stdio -monitor none -bios none -kernel "$out/entropy-probe.elf" \
   >"$out/qemu.log" 2>&1
 status=$?
 set -e

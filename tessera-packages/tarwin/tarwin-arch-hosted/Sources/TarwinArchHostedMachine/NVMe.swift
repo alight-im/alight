@@ -800,6 +800,7 @@ public final class HostedNVMeController: HostedDeviceRegisters, @unchecked Senda
       return answered(base, status: HostedNVMeStatus.invalidField)
     case 0x09: return featuresLocked(base, command: command, set: true)
     case 0x0A: return featuresLocked(base, command: command, set: false)
+    case 0x80: return formatLocked(base, command: command)
     default: return answered(base, status: HostedNVMeStatus.invalidOpcode)
     }
   }
@@ -836,7 +837,9 @@ public final class HostedNVMeController: HostedDeviceRegisters, @unchecked Senda
       // ONCS: dataset management and write zeroes, no compare, no
       // write-uncorrectable, no reservations.
       put16(&page, 520, 1 << 2 | 1 << 3)
-      page[525] = 1 // VWC: a volatile write cache is present
+      page[524] = 2 // FNA: cryptographic erase is supported; formats may name one namespace
+      // VWC remains zero: the sparse medium is non-volatile at completion,
+      // so a flush has nothing cached to commit.
     case 2: // Active namespace list.
       for index in 0..<min(namespaces.count, 1024) {
         put32(&page, index * 4, UInt32(index + 1))
@@ -862,6 +865,35 @@ public final class HostedNVMeController: HostedDeviceRegisters, @unchecked Senda
     }
     let granted = UInt32(queueCapacity - 1)
     return answered(base, status: 0, result: granted | granted << 16)
+  }
+
+  /// Format NVM. The controller has exactly one format, 4 KiB blocks with
+  /// no metadata and no protection information; formatting to it removes
+  /// every logical block's contents. In the sparse medium removal is
+  /// deallocation, which is a cryptographic erase's zero answer as well as
+  /// a user-data erase's: nothing reads the old bytes again. NSID
+  /// `0xFFFF_FFFF` formats every namespace, as NVMe 1.4 names it.
+  private func formatLocked(_ base: NVMeExecution, command: [UInt8]) -> NVMeExecution {
+    let nsid = dword(command, 1)
+    let settings = dword(command, 10)
+    let format = settings & 0xF
+    let metadata = settings & 0x10 != 0
+    // NVMe 1.4 dword 10: PI is bits 5–7, PIL bit 8 and SES bits 9–11.
+    let protection = settings & 0x1E0 != 0
+    let erase = (settings >> 9) & 0x7
+    let reserved = settings & ~UInt32(0xFFF)
+    guard format == 0, !metadata, !protection, erase <= 2, reserved == 0 else {
+      return answered(base, status: HostedNVMeStatus.invalidField)
+    }
+    if nsid == 0xFFFF_FFFF {
+      for space in namespaces { space.clear() }
+      return base
+    }
+    guard nsid >= 1, Int(nsid) <= namespaces.count else {
+      return answered(base, status: HostedNVMeStatus.invalidNamespace)
+    }
+    namespaces[Int(nsid) - 1].clear()
+    return base
   }
 
   // MARK: PRP walking

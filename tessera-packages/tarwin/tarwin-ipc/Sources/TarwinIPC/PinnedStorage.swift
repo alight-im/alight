@@ -42,7 +42,7 @@ public struct IPCPinnedSlab<Element: ~Copyable>: @unchecked Sendable {
   @_semantics("tarwin.context.any")
   public func slice(_ range: Range<Int>) -> IPCPinnedSlab<Element> {
     precondition(range.lowerBound >= 0 && range.upperBound <= count)
-    guard !range.isEmpty else { return IPCPinnedSlab(base: nil, count: 0) }
+    guard !range.isEmpty else { return unsafe IPCPinnedSlab(base: nil, count: 0) }
     return unsafe IPCPinnedSlab(
       base: base.unsafelyUnwrapped + range.lowerBound, count: range.count)
   }

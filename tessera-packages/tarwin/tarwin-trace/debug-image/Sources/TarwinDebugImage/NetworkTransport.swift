@@ -1,0 +1,137 @@
+// §28.5 composition boundary between the polled TCP endpoint and the
+// transport-independent debugger byte pump. The endpoint, byte pump, packet
+// scratch and output scratch remain separate pinned composition values; these
+// free functions wire them without capturing machine state or allocating.
+
+/// Fixed packet scratch for one network-debug connection. The remote protocol
+/// reader is itself bounded to 4,096 bytes, so the composition never sizes or
+/// allocates a receive buffer per packet.
+public struct DebugNetworkPacketScratch: ~Copyable {
+  public static let capacity: UInt64 = 4096
+  private var bytes = InlineArray<4096, UInt8>(repeating: 0)
+
+  public init() {}
+
+  mutating func save(_ index: UInt64, _ value: UInt8) {
+    guard index < Self.capacity else { return }
+    bytes[Int(index)] = value
+  }
+
+  func byte(_ index: UInt64) -> UInt8 {
+    index < Self.capacity ? bytes[Int(index)] : 0
+  }
+}
+
+/// Receive one Ethernet frame into the verified-debug byte pump. TCP connects
+/// exactly through `DebugTransport.connect`, bytes feed the packet parser in
+/// stream order, emitted packet bytes enter the endpoint's fixed output stream,
+/// and a protocol detach starts the TCP close only after that output has been
+/// queued. All machine operations remain caller-supplied composition facts.
+public func receiveDebugNetworkTransportFrame(
+  length: UInt64,
+  byte: (UInt64) -> UInt8,
+  now: UInt64,
+  endpoint: inout DebugNetworkEndpoint,
+  transport: inout DebugTransport,
+  stream: inout DebugNetworkStreamBuffer,
+  scratch: inout DebugNetworkPacketScratch,
+  verifiedDebug: Bool,
+  exclusiveTransport: Bool,
+  stopAll: () -> Bool,
+  resumeAll: () -> Void,
+  registerBytes: UInt64,
+  getRegisterByte: (UInt64) -> UInt8,
+  setRegisterByte: (UInt64, UInt8) -> Bool,
+  readMemory: (UInt64) -> UInt8?,
+  writeMemory: (UInt64, UInt8) -> Bool,
+  continueAll: () -> Bool,
+  stepAll: () -> Bool,
+  setBreakpoint: (DebugBreakpointType, UInt64, UInt64) -> Bool = { _, _, _ in false },
+  clearBreakpoint: (DebugBreakpointType, UInt64, UInt64) -> Bool = { _, _, _ in false },
+  targetXmlBytes: UInt64 = 0,
+  targetXmlByte: (UInt64) -> UInt8? = { _ in nil },
+  threadCount: UInt64 = 1,
+  currentThread: UInt64 = 1,
+  selectThread: (UInt64) -> Bool = { $0 == 1 },
+  registerSpan: (UInt64) -> (offset: UInt64, bytes: UInt64)? = { _ in nil },
+  selectRunThread: (UInt64) -> Bool = { _ in true },
+  emitFrame: (UInt64, (UInt64) -> UInt8) -> Void
+) {
+  endpoint.receiveFrame(
+    length: length, byte: byte, now: now, stream: &stream,
+    connect: {
+      transport.connect(
+        verifiedDebug: verifiedDebug, exclusiveTransport: exclusiveTransport,
+        stopAll: stopAll)
+    },
+    disconnect: {
+      transport.disconnect(resumeAll: resumeAll)
+    },
+    receiveByte: { input, output in
+      _ = transport.receive(
+        input,
+        savePacketByte: { scratch.save($0, $1) },
+        packetByte: { scratch.byte($0) },
+        registerBytes: registerBytes,
+        getRegisterByte: getRegisterByte,
+        setRegisterByte: setRegisterByte,
+        readMemory: readMemory,
+        writeMemory: writeMemory,
+        continueAll: continueAll,
+        stepAll: stepAll,
+        setBreakpoint: setBreakpoint,
+        clearBreakpoint: clearBreakpoint,
+        targetXmlBytes: targetXmlBytes,
+        targetXmlByte: targetXmlByte,
+        threadCount: threadCount,
+        currentThread: currentThread,
+        selectThread: selectThread,
+        registerSpan: registerSpan,
+        selectRunThread: selectRunThread,
+        resumeAll: resumeAll,
+        send: { output.write($0) })
+    },
+    emitFrame: emitFrame)
+
+  // A detach closes the byte pump inside `receive`. The TCP close is separate:
+  // queued output, including detach's OK reply, must drain before the FIN.
+  if !transport.connected, endpoint.connected {
+    endpoint.close(now: now, stream: &stream, emitFrame: emitFrame)
+  }
+}
+
+/// Poll retransmission and asynchronously produced output. A TCP failure that
+/// disconnects the transport also disconnects the byte pump exactly once.
+public func pollDebugNetworkTransport(
+  now: UInt64,
+  endpoint: inout DebugNetworkEndpoint,
+  transport: inout DebugTransport,
+  stream: inout DebugNetworkStreamBuffer,
+  resumeAll: () -> Void,
+  emitFrame: (UInt64, (UInt64) -> UInt8) -> Void
+) {
+  endpoint.poll(
+    now: now, stream: &stream,
+    disconnect: { transport.disconnect(resumeAll: resumeAll) },
+    emitFrame: emitFrame)
+}
+
+/// Publish a synchronous all-CPU stop reply into the network stream and pump
+/// retransmission/output state. False means no running debugger session owned
+/// the event; no bytes are published then.
+public func machineStoppedDebugNetworkTransport(
+  thread: UInt64,
+  now: UInt64,
+  endpoint: inout DebugNetworkEndpoint,
+  transport: inout DebugTransport,
+  stream: inout DebugNetworkStreamBuffer,
+  resumeAll: () -> Void,
+  emitFrame: (UInt64, (UInt64) -> UInt8) -> Void
+) -> Bool {
+  let published = transport.machineStopped(thread: thread) { stream.write($0) }
+  endpoint.poll(
+    now: now, stream: &stream,
+    disconnect: { transport.disconnect(resumeAll: resumeAll) },
+    emitFrame: emitFrame)
+  return published
+}

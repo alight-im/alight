@@ -621,12 +621,17 @@ the code it would run on hardware in its host tests:
   INTMS/INTMC mask them, a vector whose interrupt-enabled completion
   queues still hold unacknowledged entries sets its bit when unmasked,
   the pin is their level, and MSI messages go on rising, unmasking and
-  partial-acknowledgement edges. `CC.EN` falling, an NVM subsystem reset
-  write or a reset of the function clears every queue and keeps the
-  medium; NVMe's one register exception is honored too, so the CC.EN
-  reset preserves AQA, ASQ and ACQ while the other resets clear them.
-  `mediumByte` and `mediumBlocks` are the manufacturer's view a
-  test checks against.
+  partial-acknowledgement edges. Format NVM erases one namespace or all
+  of them in the controller's one 4 KiB no-metadata format, including its
+  user-data and cryptographic erase settings; other formats and
+  protection-information settings are refused without touching the
+  medium. The sparse medium is non-volatile once a write completes, so
+  the controller reports no volatile write cache and flush has nothing
+  cached to commit. `CC.EN` falling, an NVM subsystem reset write or a
+  reset of the function clears every queue and keeps the medium; NVMe's
+  one register exception is honored too, so the CC.EN reset preserves
+  AQA, ASQ and ACQ while the other resets clear them. `mediumByte` and
+  `mediumBlocks` are the manufacturer's view a test checks against.
 - Serial port (sections 4, 6 and 28.5, `SerialPort.swift`): a 16550A
   behind eight byte-wide registers, mapped with `mapDeviceMemory` like any
   device: the UART behind a debug image's early console and behind the

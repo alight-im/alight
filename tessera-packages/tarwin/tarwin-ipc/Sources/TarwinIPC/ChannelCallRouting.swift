@@ -20,7 +20,7 @@ public enum ChannelCallResponseRouting: Equatable {
 public func routeChannelCallResponse(
   bytes: UnsafeRawBufferPointer, calls: inout ChannelCallTable, at now: UInt64
 ) -> ChannelCallResponseRouting {
-  guard bytes.count <= 65_536, let transaction = serviceResponseTransaction(bytes)
+  guard bytes.count <= 65_536, let transaction = unsafe serviceResponseTransaction(bytes)
   else { return .ordinary }
   switch calls.matchResponse(transaction: transaction, now: now) {
   case .none: return .ordinary

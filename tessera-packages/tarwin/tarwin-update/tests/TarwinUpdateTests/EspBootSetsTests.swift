@@ -111,7 +111,7 @@ struct Formatted {
 
   func put(_ name: String, _ content: [UInt8]) {
     let source = folder.appendingPathComponent("in").path
-    precondition(FileManager.default.createFile(atPath: source, contents: Data(content)))
+    try! Data(content).write(to: URL(fileURLWithPath: source))
     precondition(run("mcopy", ["-i", path, "-o", source, "::/\(name)"]) == 0)
   }
 
@@ -126,7 +126,7 @@ struct Formatted {
     let copy = folder.appendingPathComponent("check.img").path
     let out = folder.appendingPathComponent("out").path
     try? FileManager.default.removeItem(atPath: out)
-    precondition(FileManager.default.createFile(atPath: copy, contents: Data(image)))
+    try! Data(image).write(to: URL(fileURLWithPath: copy))
     guard run("mcopy", ["-i", copy, "::/\(name)", out]) == 0 else { return nil }
     return FileManager.default.contents(atPath: out).map { Array($0) }
   }
@@ -135,7 +135,7 @@ struct Formatted {
   func sound(_ image: [UInt8]) -> Bool? {
     guard tool("fsck.fat") != nil else { return nil }
     let copy = folder.appendingPathComponent("check.img").path
-    precondition(FileManager.default.createFile(atPath: copy, contents: Data(image)))
+    try! Data(image).write(to: URL(fileURLWithPath: copy))
     return run("fsck.fat", ["-n", copy]) == 0
   }
 

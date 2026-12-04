@@ -66,12 +66,16 @@ private final class NVMeRig {
   // 3 I/O CQ, 4 identify/data, 5 data, 6 PRP list, 7 dataset ranges.
   func iova(_ page: Int) -> UInt64 { UInt64(16 + page) * 4096 }
 
-  init?(blocks: UInt64 = 256, queueCapacity: Int = 4, executionTicks: UInt64 = 1_000) {
-    guard let machine = HostedMachine(cpuCount: 1, counter: .manual(start: 10_000)),
+  init?(
+    blocks: UInt64 = 256, queueCapacity: Int = 4, executionTicks: UInt64 = 1_000,
+    namespaceCount: Int = 1
+  ) {
+    guard namespaceCount >= 1,
+      let machine = HostedMachine(cpuCount: 1, counter: .manual(start: 10_000)),
       let unit = HostedIOMMU(),
       let controller = HostedNVMeController(
         machine: machine, memoryAccess: unit,
-        namespaces: [HostedNVMeNamespaceDescription(blocks: blocks)!],
+        namespaces: (0..<namespaceCount).map { _ in HostedNVMeNamespaceDescription(blocks: blocks)! },
         queueCapacity: queueCapacity, executionTicks: executionTicks, standaloneDevice: device),
       let domain = unit.createDomain()
     else { return nil }
@@ -212,6 +216,8 @@ final class NVMeTests: XCTestCase {
     XCTAssertEqual(rig.memory.dword(page4 + 516), 1, "one namespace")
     XCTAssertEqual(rig.memory.byte(page4 + 77), 6, "MDTS as the controller reports it")
     XCTAssertEqual(rig.memory.dword(page4 + 520) & 0xC, 0xC, "dataset management and write zeroes")
+    XCTAssertEqual(rig.memory.byte(page4 + 525) & 1, 0,
+      "no volatile cache: a completed write is already on the medium")
   }
 
   func testIdentifyNamespaceReportsTheMedium() throws {
@@ -361,6 +367,46 @@ final class NVMeTests: XCTestCase {
       "the block stays written; zero is what it holds")
   }
 
+  func testFormatErasesOneNamespaceAndAllNamespacesOnlyWhenValid() throws {
+    let rig = try XCTUnwrap(NVMeRig(namespaceCount: 2))
+    rig.enable()
+    XCTAssertTrue(createIOQueues(rig))
+
+    // Put one written block in each of two namespaces.
+    rig.memory.fill(4 * 4096, 4096, 0x91)
+    rig.submit(qid: 1, slot: 0, opcode: 0x01, cid: 1, nsid: 1, prp1: rig.iova(4),
+      dwords: [10: 3, 11: 0, 12: 0])
+    rig.submit(qid: 1, slot: 1, opcode: 0x01, cid: 2, nsid: 2, prp1: rig.iova(4),
+      dwords: [10: 4, 11: 0, 12: 0])
+    rig.ringSubmission(1, tail: 2)
+    rig.settle()
+    XCTAssertEqual(rig.controller.mediumBlocks(nsid: 1), 1)
+    XCTAssertEqual(rig.controller.mediumBlocks(nsid: 2), 1)
+
+    // Format namespace 1 in the controller's one format. Namespace 2 is untouched.
+    rig.submit(qid: 0, slot: 2, opcode: 0x80, cid: 30, nsid: 1, dwords: [10: 0])
+    rig.ringSubmission(0, tail: 3)
+    rig.settle()
+    XCTAssertEqual(rig.completion(qid: 0, slot: 2).status, HostedNVMeStatus.success)
+    XCTAssertEqual(rig.controller.mediumBlocks(nsid: 1), 0)
+    XCTAssertEqual(rig.controller.mediumBlocks(nsid: 2), 1)
+
+    // Another format number is not this controller's: the refusal changes nothing.
+    rig.submit(qid: 0, slot: 3, opcode: 0x80, cid: 31, nsid: 2, dwords: [10: 1])
+    rig.ringSubmission(0, tail: 4)
+    rig.settle()
+    XCTAssertEqual(rig.completion(qid: 0, slot: 3).status, HostedNVMeStatus.invalidField)
+    XCTAssertEqual(rig.controller.mediumBlocks(nsid: 2), 1)
+
+    // A cryptographic erase of every namespace uses the all-namespaces NSID.
+    rig.submit(qid: 0, slot: 4, opcode: 0x80, cid: 32, nsid: 0xFFFF_FFFF, dwords: [10: 0x400])
+    rig.ringSubmission(0, tail: 5)
+    rig.settle()
+    XCTAssertEqual(rig.completion(qid: 0, slot: 4).status, HostedNVMeStatus.success)
+    XCTAssertEqual(rig.controller.mediumBlocks(nsid: 1), 0)
+    XCTAssertEqual(rig.controller.mediumBlocks(nsid: 2), 0)
+  }
+
   func testDatasetManagementDeallocatesAndTheBlocksReadAsZero() throws {
     let rig = try XCTUnwrap(NVMeRig())
     rig.enable()
@@ -488,6 +534,41 @@ final class NVMeTests: XCTestCase {
     rig.settle()
     XCTAssertEqual(rig.completion(qid: 0, slot: 0).cid, 9)
     XCTAssertEqual(rig.completion(qid: 0, slot: 0).status, HostedNVMeStatus.success)
+  }
+
+  func testFormatCostDoesNotGrowWithNamespaceSize() throws {
+    // The erase's cost follows the blocks the medium actually holds, not
+    // the namespace's logical size. Measure only the doorbell that executes
+    // the format; queue creation, writes and completion waits are outside.
+    func formatCost(_ blocks: UInt64) throws -> UInt64 {
+      let rig = try XCTUnwrap(NVMeRig(blocks: blocks))
+      rig.enable()
+      XCTAssertTrue(createIOQueues(rig))
+      var total: UInt64 = 0
+      for iteration in 0..<24 {
+        rig.memory.fill(4 * 4096, 4096, 0x10)
+        rig.submit(qid: 1, slot: iteration, opcode: 0x01, cid: UInt16(iteration), nsid: 1,
+          prp1: rig.iova(4), dwords: [10: UInt32(iteration + 1), 11: 0, 12: 0])
+        rig.ringSubmission(1, tail: iteration + 1)
+        rig.settle()
+        XCTAssertEqual(rig.controller.mediumBlocks(nsid: 1), 1)
+        rig.submit(qid: 0, slot: iteration + 2, opcode: 0x80, cid: UInt16(100 + iteration),
+          nsid: 1, dwords: [10: 0])
+        let clock = ContinuousClock()
+        let start = clock.now
+        rig.ringSubmission(0, tail: iteration + 3)
+        let elapsed = start.duration(to: clock.now)
+        total += UInt64(elapsed.components.seconds) * 1_000_000_000
+          + UInt64(elapsed.components.attoseconds / 1_000_000_000)
+        rig.settle()
+        XCTAssertEqual(rig.controller.mediumBlocks(nsid: 1), 0)
+      }
+      return total
+    }
+    let small = try formatCost(256)
+    let large = try formatCost(1 << 24)
+    XCTAssertLessThan(large, small * 5 + 2_000_000,
+      "format cost follows written blocks, not namespace capacity")
   }
 
   func testCommandCostDoesNotGrowWithTheMedium() throws {

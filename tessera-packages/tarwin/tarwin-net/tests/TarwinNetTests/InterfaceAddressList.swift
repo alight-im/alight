@@ -85,6 +85,18 @@ final class InterfaceAddressListTests: XCTestCase {
     XCTAssertNil(InterfaceAddress(address: v6(1), prefixLength: 129))
     XCTAssertNil(
       InterfaceAddress(address: v4(1), prefixLength: 8, validUntil: 5, preferredUntil: 6))
+    XCTAssertNil(InterfaceAddress(address: v4(1), prefixLength: 24, temporary: true))
+  }
+
+  func testIpv6SourceSelectionPrefersTemporaryAddress() {
+    withList(limit: 2) { list in
+      let stable = InterfaceAddress(address: v6(1), prefixLength: 64)!
+      let temporary = InterfaceAddress(address: v6(2), prefixLength: 64, temporary: true)!
+      XCTAssertTrue(list.assign(stable, at: 0))
+      XCTAssertTrue(list.assign(temporary, at: 0))
+      XCTAssertEqual(list[1], temporary)
+      XCTAssertEqual(list.sourceAddress(family: .v6, at: 0), v6(2))
+    }
   }
 
   func testRandomAssignmentsMatchAModel() {

@@ -68,8 +68,9 @@ conditions are implemented and regression-tested.
    being preferred; a refused address is retried a fixed number of times
    (decision NET-032). Remaining boundaries are that the composition
    supplies the secret and the random seed (`OpaqueAddressIdentifiers`,
-   decision NET-051) and applies the temporary flag in source selection,
-   and deliberately restrictive unsolicited-cache update policy.
+   decision NET-051), and deliberately restrictive unsolicited-cache update
+   policy. Interface inventory now carries the temporary bit and source
+   selection applies it (decision NET-098).
 6. Multicast listening is an IGMPv3 (RFC 3376) and MLDv2 (RFC 3810) host
    with the older-version compatibility modes (decision NET-031): every
    message carries Router Alert, queries are checked (checksum, hop limit,
