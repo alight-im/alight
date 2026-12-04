@@ -5,9 +5,11 @@ import PackageDescription
 // interrupts, stacks and contexts over host threads, on any host. The
 // `TarwinArchHosted` host services are per operating system.
 var targets: [Target] = [
+  // Moving a thread onto another stack, for the per-CPU exception stacks.
+  .target(name: "CHostedStack"),
   .target(
     name: "TarwinArchHostedMachine",
-    dependencies: [.product(name: "KCore", package: "kcore")]),
+    dependencies: ["CHostedStack", .product(name: "KCore", package: "kcore")]),
   .testTarget(
     name: "TarwinArchHostedMachineTests",
     dependencies: ["TarwinArchHostedMachine", .product(name: "KCore", package: "kcore")]),
