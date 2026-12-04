@@ -2301,6 +2301,184 @@ private func kmetalOnParavirtualGpu(_ context: inout CaseContext) {
   }
 }
 
+
+// MARK: - gpu.device-interface
+
+/// The hosting machine's memory evidence for the register file: a fixed
+/// window of the case's own memory standing for guest RAM.
+private struct InterfaceRig: TvGpuInterfaceMachine {
+  let ramBase: UInt64
+  let ramBytes: UInt64
+  var zeroed1: UInt64 = 0
+  var zeroed2: UInt64 = 0
+
+  mutating func validateInterfaceGuestMemory(base: UInt64, bytes: UInt64) -> Bool {
+    bytes > 0 && base >= ramBase && base - ramBase <= ramBytes
+      && bytes <= ramBytes - (base - ramBase)
+  }
+
+  mutating func zeroInterfaceGuestMemory(base: UInt64, bytes: UInt64) -> Bool {
+    guard validateInterfaceGuestMemory(base: base, bytes: bytes) else { return false }
+    if zeroed1 == 0 { zeroed1 = base } else { zeroed2 = base }
+    return true
+  }
+}
+
+/// The `tessera.tvgpu` device interface register file on target
+/// (MosaicDisplay.md, "Device interface 1"; decisions GP-074, GP-075 and
+/// GP-076): control-page decode, atomic negotiation through the wire
+/// registers, surface registration, doorbell routing and lane teardown,
+/// driven as MMIO accesses exactly as a guest driver would issue them.
+private func deviceInterface(_ context: inout CaseContext) {
+  let laneCount = 2
+  let imagesPerLane = 4
+  let laneStorage = UnsafeMutablePointer<TvGpuInterfaceLaneSlot>.allocate(capacity: laneCount)
+  let imageStorage = UnsafeMutablePointer<TvGpuInterfaceImageSlot>.allocate(
+    capacity: laneCount * imagesPerLane)
+  for index in 0..<laneCount { laneStorage[index] = TvGpuInterfaceLaneSlot() }
+  for index in 0..<(laneCount * imagesPerLane) { imageStorage[index] = TvGpuInterfaceImageSlot() }
+  defer {
+    laneStorage.deallocate()
+    imageStorage.deallocate()
+  }
+  // The window standing for guest RAM, backed by the case's own memory.
+  let backing = block((1 << 20) + 4096)
+  defer { backing.baseAddress?.deallocate() }
+  // The interface aligns image memory to pages; the window stands for guest
+  // RAM, so it is page-aligned itself.
+  let ramBase = (UInt64(UInt(bitPattern: backing.baseAddress!)) + 4095) & ~UInt64(4095)
+  var machine = InterfaceRig(ramBase: ramBase, ramBytes: UInt64(1 << 20))
+  guard var interface = TvGpuDeviceInterface(
+    device: 9, deviceEpoch: 3,
+    features: TvGpuParavirtualFeature.validMask,
+    maximumCommandCapacity: 256, maximumReceiptCapacity: 256,
+    lanes: UnsafeMutableBufferPointer(start: laneStorage, count: laneCount),
+    images: UnsafeMutableBufferPointer(start: imageStorage, count: laneCount * imagesPerLane),
+    imagesPerLane: imagesPerLane)
+  else {
+    return context.fail("the register file accepts a valid device generation")
+  }
+
+  func load(_ offset: UInt64, bytes: Int = 4) -> TvGpuInterfaceOutcome {
+    interface.access(.load, offset: offset, bytes: bytes, value: 0, machine: &machine) { _, _ in
+      false
+    }
+  }
+  func store(_ offset: UInt64, _ value: UInt64, bytes: Int = 4) -> TvGpuInterfaceOutcome {
+    interface.access(
+      .store, offset: offset, bytes: bytes, value: value, machine: &machine) { _, _ in false }
+  }
+  func word(_ offset: UInt64, bytes: Int = 4) -> UInt64? {
+    if case .load(let value) = load(offset, bytes: bytes) { return value }
+    return nil
+  }
+
+  // Identity is exact from the first access.
+  context.expect(
+    word(TvGpuDeviceInterface.magicOffset) == UInt64(TvGpuDeviceInterface.magic),
+    "the control page names the tessera.tvgpu interface")
+  context.expect(
+    word(TvGpuDeviceInterface.versionOffset) == 1, "interface version 1")
+  context.expect(
+    word(TvGpuDeviceInterface.laneCountOffset) == 2, "the lane count is exact")
+  // Width, alignment and range discipline.
+  context.expect(load(0, bytes: 2) == .fault, "a narrow load faults")
+  context.expect(load(2, bytes: 4) == .fault, "a misaligned load faults")
+  context.expect(load(8, bytes: 4) == .fault, "a narrow feature load faults")
+  context.expect(store(0, 1) == .fault, "the identity registers are read-only")
+  context.expect(
+    interface.access(.fetch, offset: 0, bytes: 4, value: 0, machine: &machine) { _, _ in false }
+      == .fault, "a fetch of the control page faults")
+
+  // Negotiation through the wire registers is atomic and publishes the lane.
+  let commandRing = ramBase + 0x1000
+  let receiptRing = ramBase + 0x8000
+  store(TvGpuDeviceInterface.reqFeaturesOffset, 0, bytes: 8)
+  store(TvGpuDeviceInterface.reqCommandCapacityOffset, 64)
+  store(TvGpuDeviceInterface.reqReceiptCapacityOffset, 64)
+  store(TvGpuDeviceInterface.reqClientOffset, 7, bytes: 8)
+  store(TvGpuDeviceInterface.reqContextOffset, 11, bytes: 8)
+  store(TvGpuDeviceInterface.commandRingBaseOffset, commandRing, bytes: 8)
+  store(TvGpuDeviceInterface.receiptRingBaseOffset, receiptRing, bytes: 8)
+  store(TvGpuDeviceInterface.negotiateOffset, 1)
+  context.expect(
+    word(TvGpuDeviceInterface.negotiateResultOffset) == 1, "a valid negotiation is accepted")
+  context.expect(
+    word(TvGpuDeviceInterface.laneStatusOffset) == 1, "the lane is live after acceptance")
+  let laneEpoch = word(TvGpuDeviceInterface.laneEpochOffset, bytes: 8)
+  context.expect(laneEpoch != nil && laneEpoch != 0, "the lane epoch is nonzero")
+  context.expect(
+    machine.zeroed1 == commandRing && machine.zeroed2 == receiptRing,
+    "both rings were zeroed before publication")
+  let live = interface.liveLane(0)
+  context.expect(
+    live?.negotiation.client == 7 && live?.negotiation.context == 11
+      && live?.negotiation.slotEpoch == laneEpoch,
+    "the live lane reconstructs the exact negotiation")
+
+  // A refused negotiation publishes nothing: over-capacity rings.
+  store(TvGpuDeviceInterface.laneResetOffset, 1)
+  interface.completeTeardown(0)
+  store(TvGpuDeviceInterface.reqCommandCapacityOffset, 65_536)
+  store(TvGpuDeviceInterface.negotiateOffset, 1)
+  context.expect(
+    word(TvGpuDeviceInterface.negotiateResultOffset) == 2, "over-capacity refuses")
+  context.expect(
+    word(TvGpuDeviceInterface.laneStatusOffset) == 0, "refusal leaves the lane idle")
+  store(TvGpuDeviceInterface.reqCommandCapacityOffset, 64)
+  store(TvGpuDeviceInterface.negotiateOffset, 1)
+  context.expect(
+    word(TvGpuDeviceInterface.negotiateResultOffset) == 1, "a rewritten request negotiates")
+
+  // Request registers are idle-only.
+  context.expect(
+    store(TvGpuDeviceInterface.reqClientOffset, 99, bytes: 8) == .fault,
+    "a request store on a live lane faults")
+
+  // The lane's one surface registers through the wire.
+  let surfaceBacking = ramBase + 0x1_0000
+  store(TvGpuDeviceInterface.regIdOffset, 5, bytes: 8)
+  store(TvGpuDeviceInterface.regBaseOffset, surfaceBacking, bytes: 8)
+  store(TvGpuDeviceInterface.regBytesOffset, 64 * 64 * 4, bytes: 8)
+  store(TvGpuDeviceInterface.regWidthOffset, 64)
+  store(TvGpuDeviceInterface.regHeightOffset, 64)
+  store(TvGpuDeviceInterface.regSubmitOffset, 3)
+  context.expect(
+    word(TvGpuDeviceInterface.regResultOffset) == 1, "the surface registration is accepted")
+  context.expect(
+    interface.surfaceImage(lane: 0)?.id == 5, "the lane binds exactly its surface")
+  store(TvGpuDeviceInterface.regIdOffset, 6, bytes: 8)
+  store(TvGpuDeviceInterface.regSubmitOffset, 3)
+  context.expect(
+    word(TvGpuDeviceInterface.regResultOffset) == 2, "a second surface refuses")
+
+  // Doorbell routing follows lane liveness.
+  let slot0 = TvGpuDeviceInterface.doorbellSlotBase(lane: 0)
+  context.expect(
+    interface.access(.store, offset: slot0, bytes: 4, value: 0, machine: &machine) { _, _ in
+      false
+    } == .doorbell(lane: 0, offset: 0), "a live lane's doorbell store routes")
+  let slot1 = TvGpuDeviceInterface.doorbellSlotBase(lane: 1)
+  context.expect(
+    interface.access(.store, offset: slot1, bytes: 4, value: 0, machine: &machine) { _, _ in
+      false
+    } == .fault, "an idle lane's doorbell slot is not present")
+
+  // Teardown closes the doorbell first and idles only after the drain.
+  store(TvGpuDeviceInterface.laneResetOffset, 1)
+  context.expect(
+    interface.access(.store, offset: slot0, bytes: 4, value: 0, machine: &machine) { _, _ in
+      false
+    } == .fault, "teardown closes the doorbell before the drain")
+  context.expect(
+    word(TvGpuDeviceInterface.laneStatusOffset) != 0, "the lane is not idle mid-drain")
+  interface.completeTeardown(0)
+  context.expect(
+    word(TvGpuDeviceInterface.laneStatusOffset) == 0, "the lane idles after the drain")
+  context.expect(
+    interface.surfaceImage(lane: 0) == nil, "teardown retires the surface registration")
+}
+
 public func gpuCases() -> [GuestCase] {
   [
     GuestCase("gpu.memory-charging") { context in memoryCharging(&context) },
@@ -2310,5 +2488,6 @@ public func gpuCases() -> [GuestCase] {
     GuestCase("gpu.user-mode-queues") { context in userModeQueues(&context) },
     GuestCase("gpu.presentation-deadline") { context in presentationDeadline(&context) },
     GuestCase("device.kmetal-paravirtual-gpu") { context in kmetalOnParavirtualGpu(&context) },
+    GuestCase("gpu.device-interface") { context in deviceInterface(&context) },
   ]
 }

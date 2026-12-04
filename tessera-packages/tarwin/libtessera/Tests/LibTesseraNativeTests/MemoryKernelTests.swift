@@ -26,6 +26,8 @@ final class MemoryKernel: MemoryCallContext {
   private var headers: [UnsafeMutablePointer<ObjectHeader>] = []
   private var names: [UInt64: UInt64] = [:]
   private var storage: [UnsafeMutableRawPointer] = []
+  /// Entries the gate has made, so a locally refused helper proves it did not trap.
+  var entries = 0
 
   var memory: MemoryComposition {
     _read { yield composition.pointee }
@@ -169,6 +171,7 @@ struct MemoryGate: NativeGate {
   let isa: CallISA
 
   mutating func enter(number: UInt64, registers: CallRegisters) -> CallResult {
+    kernel.entries += 1
     var provider = MemorySyncCalls(kernel)
     var scratch = [UInt64](repeating: 0, count: 16)
     let outcome = scratch.withUnsafeMutableBufferPointer { scratch in
@@ -347,6 +350,99 @@ private func failure<T>(
     let inside = try tessera.memoryQuery(address: placed)
     #expect(inside.base == placed && inside.length == pageSize)
     #expect(inside.objectId == kernel.koid(memory))
+  }
+}
+
+@Test func launchInfoCreateWritesTheContractEncodingIntoKernelMemory() throws {
+  for isa in everyISA {
+    let kernel = MemoryKernel()
+    var tessera = kernel.tessera(isa: isa)
+    var memory = Handle.invalid
+    let tool = bytes("tool")
+    let verbose = bytes("--verbose")
+    let input = bytes("input.txt")
+    tool.withUnsafeBytes { toolRaw in
+      verbose.withUnsafeBytes { verboseRaw in
+        input.withUnsafeBytes { inputRaw in
+          let list = [
+            UnsafeRawBufferPointer(toolRaw), UnsafeRawBufferPointer(verboseRaw),
+            UnsafeRawBufferPointer(inputRaw),
+          ]
+          list.withUnsafeBufferPointer { arguments in
+            memory = try! tessera.launchInfoCreate(reason: .helper, arguments: arguments)
+          }
+        }
+      }
+    }
+    #expect(memory.isValid)
+
+    var stored = [UInt8](repeating: 0, count: 128)
+    try stored.withUnsafeMutableBytes { try tessera.memoryRead(memory, offset: 0, out: $0) }
+    let info = try stored.withUnsafeBytes { try LaunchInfo(bytes: $0) }
+    #expect(info.reason == LaunchInfo.Reason.helper.rawValue)
+    var arguments: [String] = []
+    info.forEachArgument { arguments.append(string($0)) }
+    #expect(arguments == ["tool", "--verbose", "input.txt"])
+    #expect(info.url == nil && info.intent == nil && info.workingDirectoryHint == nil)
+    #expect(info.locale.isEmpty)
+  }
+}
+
+@Test func launchInfoCreateRefusesOversizeBeforeEnteringTheKernel() throws {
+  for isa in everyISA {
+    let kernel = MemoryKernel()
+    var tessera = kernel.tessera(isa: isa)
+    let entries = kernel.entries
+    let empty = UnsafeRawBufferPointer(start: nil, count: 0)
+    let tooMany = [UnsafeRawBufferPointer](repeating: empty, count: LaunchInfo.maximumArguments + 1)
+    tooMany.withUnsafeBufferPointer { arguments in
+      #expect(
+        failure { try tessera.launchInfoCreate(reason: .cold, arguments: arguments) }?.code
+          == .invalidArgument)
+    }
+
+    let long = [UInt8](repeating: 1, count: LaunchInfo.maximumArgumentBytes + 1)
+    long.withUnsafeBytes { raw in
+      let list = [raw]
+      list.withUnsafeBufferPointer { arguments in
+        #expect(
+          failure { try tessera.launchInfoCreate(reason: .cold, arguments: arguments) }?.code
+            == .invalidArgument)
+      }
+    }
+
+    // Sixteen maximum-length arguments exceed the bounded record even though
+    // each argument and the argument count are individually valid.
+    let backing = [UInt8](repeating: 1, count: 16 * LaunchInfo.maximumArgumentBytes)
+    backing.withUnsafeBytes { raw in
+      var list: [UnsafeRawBufferPointer] = []
+      for index in 0..<16 {
+        list.append(
+          UnsafeRawBufferPointer(
+            start: raw.baseAddress! + index * LaunchInfo.maximumArgumentBytes,
+            count: LaunchInfo.maximumArgumentBytes))
+      }
+      list.withUnsafeBufferPointer { arguments in
+        #expect(
+          failure { try tessera.launchInfoCreate(reason: .cold, arguments: arguments) }?.code
+            == .invalidArgument)
+      }
+    }
+    #expect(kernel.entries == entries)
+
+    // Fifteen is the largest all-maximum vector that fits the 64 KiB object.
+    backing.withUnsafeBytes { raw in
+      var list: [UnsafeRawBufferPointer] = []
+      for index in 0..<15 {
+        list.append(
+          UnsafeRawBufferPointer(
+            start: raw.baseAddress! + index * LaunchInfo.maximumArgumentBytes,
+            count: LaunchInfo.maximumArgumentBytes))
+      }
+      list.withUnsafeBufferPointer { arguments in
+        #expect((try? tessera.launchInfoCreate(reason: .helper, arguments: arguments)) != nil)
+      }
+    }
   }
 }
 

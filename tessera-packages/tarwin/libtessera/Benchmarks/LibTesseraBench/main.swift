@@ -144,6 +144,19 @@ for count in [0, 16, LaunchOptions.maximumInitialHandles] {
   }
 }
 
+// Creating a launch-info Memory is linear in the argument vector, bounded by
+// the contract's 512 arguments. Empty arguments isolate the record writes.
+for count in [0, 64, LaunchInfo.maximumArguments] {
+  let empty = UnsafeRawBufferPointer(start: nil, count: 0)
+  let list = [UnsafeRawBufferPointer](repeating: empty, count: count)
+  measure("launch info create, \(count) arguments", iterations: count == 0 ? 100_000 : 2_000) {
+    _ in
+    list.withUnsafeBufferPointer {
+      _ = try? tessera.launchInfoCreate(reason: .helper, arguments: $0)
+    }
+  }
+}
+
 // The Launcher's Process.create marshals a fixed 64-byte record: constant
 // work, whatever the process is made from.
 do {

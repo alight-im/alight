@@ -1,3 +1,5 @@
+import LibTesseraTarwin
+
 // The bootstrap a process receives (LibTessera.md sections 11.3 to 11.5):
 // one message on its bootstrap channel, the 48-byte "TSRT" header and one
 // {tag, handleIndex} pair per initial handle.
@@ -78,6 +80,11 @@ public struct StartupMessage {
 /// decoded in place from the `launch` startup Memory object's contents.
 public struct LaunchInfo {
   public enum Reason: UInt32, Sendable { case cold, resume, url, intent, helper, debug }
+  /// The bounded shape `launchInfoCreate` produces. The limits are the
+  /// portable library's, so a launch block is accepted by every backend.
+  public static let maximumArguments = 512
+  public static let maximumArgumentBytes = 4096
+  public static let maximumEncodedBytes: UInt64 = 65_536
   public let reason: UInt32
   public let argumentCount: Int
   public let url: UnsafeRawBufferPointer?
@@ -108,6 +115,60 @@ public struct LaunchInfo {
     for _ in 0..<argumentCount {
       guard let argument = try? d.blob() else { return }
       body(argument)
+    }
+  }
+}
+
+extension LibTessera {
+  /// Makes the Memory object a launch takes as its `LaunchInfo` (LibTessera.md
+  /// section 11.4). The block has no URL, intent or working-directory hint and
+  /// an empty locale, as the cross-backend helper writes it. Encoding is done
+  /// through `Memory.write`: no heap copy and no mapping is left behind.
+  public mutating func launchInfoCreate(
+    reason: LaunchInfo.Reason, arguments: UnsafeBufferPointer<UnsafeRawBufferPointer>
+  ) throws(TesseraError) -> Handle {
+    guard arguments.count <= LaunchInfo.maximumArguments,
+      arguments.isEmpty || arguments.baseAddress != nil
+    else { throw TesseraError(.invalidArgument) }
+    // Reason and padding plus the argument count are 16 bytes; the absent
+    // optionals and empty locale of the helper form are another 32 zero bytes.
+    var size: UInt64 = 48
+    for argument in arguments {
+      guard argument.count <= LaunchInfo.maximumArgumentBytes,
+        argument.isEmpty || argument.baseAddress != nil
+      else { throw TesseraError(.invalidArgument) }
+      let padded = (UInt64(argument.count) + 7) & ~UInt64(7)
+      let (next, overflow) = size.addingReportingOverflow(8 + padded)
+      guard !overflow, next <= LaunchInfo.maximumEncodedBytes else {
+        throw TesseraError(.invalidArgument)
+      }
+      size = next
+    }
+
+    // 64 KiB is whole pages on every Tarwin architecture. The object is
+    // zero-filled, so only nonzero words and payloads are written.
+    let memory = try memoryCreate(size: LaunchInfo.maximumEncodedBytes)
+    do throws(TesseraError) {
+      try withRecord(16) { (record) throws(TesseraError) in
+        Wire.put(reason.rawValue, record, 0)
+        Wire.put(UInt64(arguments.count), record, 8)
+        try memoryWrite(memory, offset: 0, in: UnsafeRawBufferPointer(record))
+      }
+      var offset: UInt64 = 16
+      for argument in arguments {
+        try withRecord(8) { (record) throws(TesseraError) in
+          Wire.put(UInt64(argument.count), record, 0)
+          try memoryWrite(memory, offset: offset, in: UnsafeRawBufferPointer(record))
+        }
+        if !argument.isEmpty {
+          try memoryWrite(memory, offset: offset + 8, in: argument)
+        }
+        offset += 8 + ((UInt64(argument.count) + 7) & ~UInt64(7))
+      }
+      return memory
+    } catch {
+      try? handleClose(memory)
+      throw error
     }
   }
 }
