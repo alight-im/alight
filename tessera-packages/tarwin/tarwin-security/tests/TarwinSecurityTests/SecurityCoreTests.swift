@@ -350,6 +350,35 @@ final class SecurityCoreTests: XCTestCase {
     XCTAssertFalse(quoteCalled)
   }
 
+  func testBootSecurityStateFormsTheAttestationModeInTheTranscript() throws {
+    let state = try XCTUnwrap(BootSecurityState(byte: 8 | 4 | 2))
+    let bootMode = InstallationMode(bootSecurity: state)
+    let explicit = InstallationMode(kind: .standard, developerMode: true, debugImage: true)
+    let unlike = InstallationMode(kind: .standard, developerMode: true, debugImage: false)
+    let measurements = bootMeasurements()
+    let nonce = attestationNonce(5)
+    let certificate: [UInt8] = [1, 2, 3, 4]
+    let transcriptBytes = try XCTUnwrap(
+      attestationTranscriptByteCount(nonceBytes: nonce.count, identityCertificateBytes: certificate.count))
+
+    func transcript(_ mode: InstallationMode) -> [UInt8] {
+      var storage = [UInt8](repeating: 0, count: transcriptBytes)
+      let written = storage.withUnsafeMutableBytes { output in
+        nonce.withUnsafeBytes { nonceBytes in
+          certificate.withUnsafeBytes { certificateBytes in
+            writeAttestationTranscript(
+              measurements: measurements, nonce: nonceBytes,
+              identityCertificate: certificateBytes, mode: mode, into: output)
+          }
+        }
+      }
+      return Array(storage[0..<(written ?? 0)])
+    }
+
+    XCTAssertEqual(transcript(bootMode), transcript(explicit))
+    XCTAssertNotEqual(transcript(bootMode), transcript(unlike))
+  }
+
   func testAttestationNoncePolicyBoundsChallengerControlledTranscripts() {
     let certificate: [UInt8] = [1]
     XCTAssertNil(

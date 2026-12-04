@@ -206,10 +206,12 @@ func tarboot(_ arguments: [String]) -> Never {
     // On the Secure Boot chains that use the platform stand-in, tarboot can
     // otherwise print exactly the same admission refusal whether firmware
     // started the stand-in or bypassed it and started tarboot directly.
-    if positional[1] == "secure-uefi", architecture != .rv64,
-      console.started, !console.platformStandIn
-    {
-      fail("secure-uefi reached tarboot without the platform stand-in")
+    if positional[1] == "secure-uefi" {
+      do {
+        try TarbootConsole.validateSecureUEFIStart(console: console)
+      } catch {
+        fail("secure-uefi reached tarboot without the platform stand-in")
+      }
     }
     for code in console.diagnostics { print("  TARWIN-B" + String(format: "%04d", code)) }
     if let refusal = console.refusal { print("  tarboot: " + refusal) }

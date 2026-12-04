@@ -226,6 +226,18 @@ private let healthy = [
     #expect(chain.kernelInstalled)
   }
 
+  @Test func theSecureChainRejectsADirectTarbootStart() throws {
+    let direct = console(installed)
+    #expect(throws: TarbootConsole.SecureUEFIStartError.platformStandInMissing) {
+      try TarbootConsole.validateSecureUEFIStart(console: direct)
+    }
+    try TarbootConsole.validateSecureUEFIStart(
+      console: console(["platform stand-in: the chain's firmware evidence"] + installed))
+    // Firmware noise without tarboot is evaluated as firmware never starting
+    // it, not mistaken for a direct start.
+    try TarbootConsole.validateSecureUEFIStart(console: console(["BdsDxe: loading Boot0001"]))
+  }
+
   @Test func aSilentConsoleStopsBeforeFirmwareStart() {
     let result = console(["BdsDxe: loading Boot0001"]).chainResult(build: .complete, stage: nil)
     #expect(result.reached == nil)

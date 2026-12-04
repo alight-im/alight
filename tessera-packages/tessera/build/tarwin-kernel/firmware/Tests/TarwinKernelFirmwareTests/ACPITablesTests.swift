@@ -202,17 +202,91 @@ struct Window: ByteSource {
   }
   for byte in 0..<8 { directory.append(UInt8(truncatingIfNeeded: UInt64(at) >> (byte * 8))) }
   writeTable(&memory, at: at, signature: "APIC", body: madtBody(x2apic: [0]))
+  at += 0x100
+  for byte in 0..<8 { directory.append(UInt8(truncatingIfNeeded: UInt64(at) >> (byte * 8))) }
+  var resetBody = [UInt8](repeating: 0, count: 93)
+  resetBody[77] = 4  // RESET_REG_SUP in the flags at table offset 112
+  resetBody[80] = 1  // system I/O, byte wide, byte access
+  resetBody[81] = 8
+  resetBody[83] = 1
+  resetBody[84] = 0xf9
+  resetBody[85] = 0x0c
+  resetBody[92] = 1
+  writeTable(&memory, at: at, signature: "FACP", body: resetBody)
   writeTable(&memory, at: 0x1000, signature: "XSDT", body: directory)
   let started = ContinuousClock.now
   var rounds = 0
   while rounds < 200 {
-    guard acpiMADT(rsdp: 0x10, in: memory) != nil else {
-      Issue.record("the large directory's MADT was not found")
+    guard acpiMADT(rsdp: 0x10, in: memory) != nil,
+      acpiResetRegister(rsdp: 0x10, in: memory) != nil
+    else {
+      Issue.record("the large directory's tables were not found")
       return
     }
     rounds += 1
   }
   let elapsed = ContinuousClock.now - started
-  print("acpiMADT: 512-entry directory, \(rounds) walks in \(elapsed)")
+  print("ACPI table lookup: 513-entry directory, \(rounds) MADT and reset walks in \(elapsed)")
   #expect(rounds == 200)
+}
+
+/// A machine whose root directory names one FADT at 0x300. The reset fields
+/// are the table's wire format; every mutation is evidence the kernel must
+/// refuse rather than guess from.
+func resetMachine(
+  space: UInt8 = 1, bitWidth: UInt8 = 8, bitOffset: UInt8 = 0, access: UInt8 = 1,
+  address: UInt64 = 0xcf9, value: UInt8 = 1, flags: UInt32 = 1 << 10,
+  tableBytes: Int = 276
+) -> PhysicalMemory {
+  var memory = PhysicalMemory(bytes: [UInt8](repeating: 0, count: 8192))
+  writeRSDP(&memory, at: 0x10, root: 0x100, extended: true)
+  var directory: [UInt8] = []
+  for byte in 0..<8 { directory.append(UInt8(truncatingIfNeeded: UInt64(0x300) >> (byte * 8))) }
+  writeTable(&memory, at: 0x100, signature: "XSDT", body: directory)
+  var body = [UInt8](repeating: 0, count: tableBytes - 36)
+  func put(_ bytes: [UInt8], at field: Int) {
+    for (index, byte) in bytes.enumerated() {
+      let at = field - 36 + index
+      if at >= 0 && at < body.count { body[at] = byte }
+    }
+  }
+  put([
+    UInt8(truncatingIfNeeded: flags), UInt8(truncatingIfNeeded: flags >> 8),
+    UInt8(truncatingIfNeeded: flags >> 16), UInt8(truncatingIfNeeded: flags >> 24),
+  ], at: 112)
+  put([space, bitWidth, bitOffset, access], at: 116)
+  put((0..<8).map { UInt8(truncatingIfNeeded: address >> ($0 * 8)) }, at: 120)
+  put([value], at: 128)
+  writeTable(&memory, at: 0x300, signature: "FACP", body: body)
+  return memory
+}
+
+@Test func theFADTResetRegisterIsReadOnlyFromValidatedEvidence() {
+  let io = acpiResetRegister(rsdp: 0x10, in: resetMachine())
+  #expect(io?.space == .systemIO)
+  #expect(io?.address == 0xcf9)
+  #expect(io?.value == 1)
+
+  let memory = acpiResetRegister(
+    rsdp: 0x10, in: resetMachine(space: 0, address: 0xfed0_0000, value: 7))
+  #expect(memory?.space == .systemMemory)
+  #expect(memory?.address == 0xfed0_0000)
+  #expect(memory?.value == 7)
+}
+
+@Test func absentOrNonByteResetEvidenceIsRefused() {
+  #expect(acpiResetRegister(rsdp: 0x10, in: resetMachine(flags: 0)) == nil)
+  #expect(acpiResetRegister(rsdp: 0x10, in: resetMachine(tableBytes: 128)) == nil)
+  #expect(acpiResetRegister(rsdp: 0x10, in: resetMachine(space: 2)) == nil)
+  #expect(acpiResetRegister(rsdp: 0x10, in: resetMachine(bitWidth: 16)) == nil)
+  #expect(acpiResetRegister(rsdp: 0x10, in: resetMachine(bitOffset: 1)) == nil)
+  #expect(acpiResetRegister(rsdp: 0x10, in: resetMachine(access: 2)) == nil)
+  #expect(acpiResetRegister(rsdp: 0x10, in: resetMachine(address: 1 << 16)) == nil)
+  var obsolete = resetMachine()
+  obsolete.put(1, at: 0x308)
+  sealTable(&obsolete, at: 0x300, width: 276)
+  #expect(acpiResetRegister(rsdp: 0x10, in: obsolete) == nil)
+  var corrupted = resetMachine()
+  corrupted.put(corrupted.byteAt(0x300) ^ 1, at: 0x300)
+  #expect(acpiResetRegister(rsdp: 0x10, in: corrupted) == nil)
 }

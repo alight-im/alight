@@ -460,6 +460,8 @@
   func timeStampCounter() -> UInt64
   @_extern(c, "tarwin_kernel_port_write8")
   func portWrite8(_ port: UInt32, _ value: UInt32)
+  @_extern(c, "tarwin_kernel_store8")
+  func store8(_ address: UInt64, _ value: UInt32)
 
   /// The trap frame from rax through cr2.
   let archPanicRegisterWords = X64TrapLayout.cr2 / 8 + 1
@@ -502,7 +504,9 @@
   func archCounter() -> UInt64 { timeStampCounter() }
 
   /// The reset control register (a full reset with the processor), then
-  /// the keyboard controller's reset line for machines without one.
+  /// the keyboard controller's reset line for machines without one. A
+  /// validated ACPI reset register is written before this fallback
+  /// (Panic.swift), through the device mapping the memory stage gave it.
   func archReset() {
     portWrite8(0xcf9, 0x02)
     portWrite8(0xcf9, 0x06)

@@ -18,6 +18,8 @@
  *       rv64: an SBI call, extension in `function`, function in `a`,
  *       arguments `b` and `c`; returns the SBI error.
  *   tarwin_kernel_port_write8(port, value)   x64
+ *   tarwin_kernel_store8(address, value)     x64
+ *       One byte written as one memory access, for a memory-mapped register.
  */
 #if defined(__aarch64__)
     .text
@@ -202,6 +204,14 @@ tarwin_kernel_port_write8:
     outb %al, %dx
     ret
     .size tarwin_kernel_port_write8, . - tarwin_kernel_port_write8
+
+    .globl tarwin_kernel_store8
+    .type tarwin_kernel_store8, @function
+tarwin_kernel_store8:
+    endbr64
+    movb %sil, (%rdi)
+    ret
+    .size tarwin_kernel_store8, . - tarwin_kernel_store8
 
 /* __stack_chk_fail: a kernel frame found its guard changed (Tarwin §25.2).
  * The stack that frame is on is no longer trusted and may be nearly used

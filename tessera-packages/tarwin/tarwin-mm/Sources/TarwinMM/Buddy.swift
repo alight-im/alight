@@ -24,6 +24,10 @@ public struct PageArena {
   /// slot lookup. A 16 KiB-page leaf covers four such slots and is linked
   /// into each; a 4 KiB-page leaf uses only link zero.
   var lookupNext = InlineArray<4, Int>(repeating: -1)
+  /// The contiguous multi-leaf order this whole leaf belongs to, or zero
+  /// when its order-6 blocks are independent. Kept in fixed leaf metadata
+  /// because a caller may not free half of one physically contiguous run.
+  var contiguousOrder: UInt8 = 0
 }
 
 /// Carve one aligned 64-page leaf out of a caller-owned physical extent.

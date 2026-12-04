@@ -123,3 +123,57 @@ public func acpiMADT<S: ByteSource>(rsdp: UInt64, in bytes: S) -> ACPITable? {
   guard let root = acpiRootTable(rsdp: rsdp, in: bytes) else { return nil }
   return acpiChildTable(root: root.table, isXSDT: root.isXSDT, signature: 0x4349_5041, in: bytes)
 }
+
+/// The address space of the FADT reset register.
+public enum ACPIResetSpace: UInt8, Equatable, Sendable {
+  case systemMemory = 0
+  case systemIO = 1
+}
+
+/// The validated FADT reset register: one byte written to one system-memory
+/// or system-I/O address performs the platform reset.
+public struct ACPIResetRegister: Equatable, Sendable {
+  public let space: ACPIResetSpace
+  public let address: UInt64
+  public let value: UInt8
+
+  @_semantics("tarwin.context.any")
+  public init(space: ACPIResetSpace, address: UInt64, value: UInt8) {
+    self.space = space
+    self.address = address
+    self.value = value
+  }
+}
+
+/// The firmware's reset register, from the fixed ACPI description table
+/// (signature `FACP`). Nil unless the table validates, is long enough to
+/// hold the reset fields, states that the register is present, and gives
+/// exactly the byte-wide register ACPI defines in system memory or system
+/// I/O. Other address spaces (notably PCI configuration space) are absent
+/// to this kernel rather than interpreted.
+@_semantics("tarwin.context.any")
+public func acpiResetRegister<S: ByteSource>(rsdp: UInt64, in bytes: S) -> ACPIResetRegister? {
+  guard let root = acpiRootTable(rsdp: rsdp, in: bytes),
+    let table = acpiChildTable(
+      root: root.table, isXSDT: root.isXSDT, signature: 0x5043_4146, in: bytes),  // FACP
+    table.length >= 129, bytes.byteAt(table.physical + 8) >= 2
+  else { return nil }
+  let flags = little(bytes, at: table.physical + 112, bytes: 4)
+  guard flags & (1 << 10) != 0 else { return nil }
+  let space: ACPIResetSpace
+  switch bytes.byteAt(table.physical + 116) {
+  case 0: space = .systemMemory
+  case 1: space = .systemIO
+  default: return nil
+  }
+  guard bytes.byteAt(table.physical + 117) == 8,  // bit width
+    bytes.byteAt(table.physical + 118) == 0,  // bit offset
+    bytes.byteAt(table.physical + 119) == 1  // byte access
+  else { return nil }
+  let address = little(bytes, at: table.physical + 120, bytes: 8)
+  switch space {
+  case .systemIO: if address > 0xffff { return nil }
+  case .systemMemory: break
+  }
+  return ACPIResetRegister(space: space, address: address, value: bytes.byteAt(table.physical + 128))
+}
