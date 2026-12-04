@@ -25,7 +25,7 @@ On the Arm and RISC-V models the harness reads QEMU's generated DTB for the conf
 ### Network configuration
 
 The network checks negotiate MAC, STATUS, MTU, CSUM, GUEST_CSUM, GUEST_TSO4,
-GUEST_TSO6, GUEST_ECN, HOST_TSO4, HOST_TSO6, HOST_ECN and GUEST_HDRLEN, snapshot
+GUEST_TSO6, GUEST_ECN, HOST_TSO4, HOST_TSO6, HOST_ECN, HOST_USO and GUEST_HDRLEN, snapshot
 the configuration across the generation counter, and require a live link with
 the configured 1500-byte MTU. A short config, invalid MAC or continually
 changing generation is not used. Receive NEEDS_CSUM/DATA_VALID reports are
@@ -60,8 +60,11 @@ seed, a nonzero MSS smaller than the TCP payload, and the matching negotiated
 host TSO feature. The virtio header then carries NEEDS_CSUM, the exact
 hdr_len through the TCP header (including Ethernet and extension headers),
 gso_size and TCPV4/TCPV6. The ECN bit follows TCP CWR and is emitted only when
-HOST_ECN was negotiated; UDP segmentation transmit and UFO/USO remain
-unimplemented. Unsupported transmit offload bits are rejected rather
+HOST_ECN was negotiated. A UDP-segmentation request is accepted under the same
+whole-superframe and seed evidence when HOST_USO was negotiated; it emits
+UDP_L4 with the exact header length through the UDP header, and the single
+virtio feature covers both IP families. UFO and UDP receive segmentation
+remain unimplemented. Unsupported transmit offload bits are rejected rather
 than silently dropped. Feature negotiation preserves device-specific bits in
 0...23 and 50...63 while never acknowledging transport/reserved bits 24...49,
 and dependent net features are masked against the concrete offer. This is the

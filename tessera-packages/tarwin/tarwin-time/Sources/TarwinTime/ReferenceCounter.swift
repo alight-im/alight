@@ -1,3 +1,39 @@
+/// Nanoseconds of 2^bits counts at `frequency`, rounded down; nil when the
+/// result does not fit in 64 bits. The dividend itself does not fit for a
+/// 64-bit counter, so that case is derived from the division of UInt64.max:
+/// 2^64 is one more than that dividend.
+@_semantics("tarwin.context.any")
+private func powerOfTwoDurationNS(bits: UInt64, frequency: UInt64) -> UInt64? {
+  guard frequency != 0, bits >= 1, bits <= 64 else { return nil }
+  let seconds: UInt64
+  let remainder: UInt64
+  if bits == 64 {
+    let q = UInt64.max / frequency
+    let r = UInt64.max % frequency + 1
+    if r == frequency {
+      guard q != .max else { return nil }
+      seconds = q + 1
+      remainder = 0
+    } else {
+      seconds = q
+      remainder = r
+    }
+  } else {
+    let counts = UInt64(1) << bits
+    seconds = counts / frequency
+    remainder = counts % frequency
+  }
+  guard seconds <= UInt64.max / 1_000_000_000 else { return nil }
+  let base = seconds * 1_000_000_000
+  let tail: UInt64
+  if remainder <= UInt64.max / 1_000_000_000 {
+    tail = (remainder * 1_000_000_000) / frequency
+  } else {
+    tail = fractionalNs(remainder, frequency: frequency)
+  }
+  return tail <= UInt64.max - base ? base + tail : nil
+}
+
 /// The second reference of section 17.1 as a port reads it: a free-running
 /// count at its own frequency that wraps at its width (a power-management
 /// timer, a platform event timer). This extends the count past its width
@@ -6,7 +42,7 @@
 /// wrap; a read that came later than that is not detectable here, and shows
 /// as a reference that disagrees with the counter.
 public struct ReferenceCounter {
-  let frequency, mask: UInt64
+  let frequency, bits, mask: UInt64
   var last, total: UInt64
 
   /// Nil for no frequency or a width outside 1...64. `first` is the count
@@ -15,6 +51,7 @@ public struct ReferenceCounter {
   public init?(frequency: UInt64, bits: UInt64, first: UInt64) {
     guard frequency != 0, bits >= 1, bits <= 64 else { return nil }
     self.frequency = frequency
+    self.bits = bits
     mask = bits == 64 ? .max : (UInt64(1) << bits) - 1
     last = first & mask
     total = 0
@@ -31,8 +68,7 @@ public struct ReferenceCounter {
   /// does not fit 64 bits, which no read interval can exceed.
   @_semantics("tarwin.context.any")
   public var wrapNS: UInt64? {
-    let period = counterDuration(mask, frequency: frequency)
-    return period.valid ? period.ns : nil
+    return powerOfTwoDurationNS(bits: bits, frequency: frequency)
   }
 
   /// Takes the next read of the timer and answers the nanoseconds since

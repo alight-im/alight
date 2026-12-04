@@ -5,7 +5,7 @@ import XCTest
 final class NetTests: XCTestCase {
   func testVirtioNetBuffersAreBoundedDirectionSpecificAndChecksumReported() {
     var q = SplitQueue()
-    XCTAssertTrue(q.initialize(8))
+    XCTAssertTrue(q.initialize(16))
     var flags: UInt16 = 0
     var writtenHeader: [UInt8] = []
     let p = NetPacket(header: 0x1000, frame: 0x2000, bytes: 1518)
@@ -58,9 +58,19 @@ final class NetTests: XCTestCase {
     XCTAssertEqual(UInt16(writtenHeader[8]) | UInt16(writtenHeader[9]) << 8, 16)
     XCTAssertEqual(UInt16(writtenHeader[10]) | UInt16(writtenHeader[11]) << 8, 0)
     checksumPacket = NetPacket(
+      header: 0x1000, frame: 0x2000, bytes: 2994, checksumStart: 34, checksumOffset: 6,
+      segmentation: NetSegmentation(gsoType: 5, headerBytes: 42, segmentBytes: 1200))
+    XCTAssertTrue(submitFrame(&q, 7, checksumPacket, false, 1514, write, desc, { i, h in }, { idx in }))
+    XCTAssertEqual(writtenHeader[1], 5)
+    XCTAssertEqual(UInt16(writtenHeader[2]) | UInt16(writtenHeader[3]) << 8, 42)
+    checksumPacket = NetPacket(
+      header: 0x1000, frame: 0x2000, bytes: 2994, checksumStart: 34, checksumOffset: 6,
+      segmentation: NetSegmentation(gsoType: 2, headerBytes: 42, segmentBytes: 1200))
+    XCTAssertFalse(submitFrame(&q, 8, checksumPacket, false, 65553, write, desc, { i, h in }, { idx in }))
+    checksumPacket = NetPacket(
       header: 0x1000, frame: 0x2000, bytes: 2994,
       segmentation: NetSegmentation(gsoType: 1, headerBytes: 54, segmentBytes: 1200))
-    XCTAssertFalse(submitFrame(&q, 7, checksumPacket, false, 65553, write, desc, { i, h in }, { idx in }))
+    XCTAssertFalse(submitFrame(&q, 9, checksumPacket, false, 65553, write, desc, { i, h in }, { idx in }))
     checksumPacket = NetPacket(header: 0x1000, frame: 0x2000, bytes: 14, checksumStart: 60, checksumOffset: 16)
     XCTAssertFalse(submitFrame(&q, 5, checksumPacket, false, 1518, write, desc, { i, h in }, { idx in }))
   }

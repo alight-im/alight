@@ -142,6 +142,76 @@ public struct X64FREDEventInfo: RawRepresentable, Equatable, Sendable {
   public var instructionLength: UInt8 { UInt8((rawValue >> 60) & 0xf) }
 }
 
+/// IA32_FRED_CONFIG as Tarwin programs it. The low twelve bits are shared
+/// between control fields and the page-aligned entry point: bits [5:0] and
+/// bit 11 are reserved, bits [8:6] reserve redzone frames of 64 bytes, and
+/// bits [10:9] are the stack level of events that have no vector-specific
+/// level. The architectural user entry is the 4 KiB-aligned address in the
+/// upper bits; the kernel entry is exactly 256 bytes later.
+public struct X64FREDConfiguration: Equatable, Sendable {
+  public let rawValue: UInt64
+
+  @_semantics("tarwin.context.any")
+  public init?(rawValue: UInt64, la57: Bool = false) {
+    guard rawValue & 0x83f == 0 else { return nil }
+    let entry = rawValue & ~UInt64(0xfff)
+    guard entry != 0, x64CanonicalKernelAddress(entry, la57: la57),
+      x64CanonicalKernelAddress(entry + 256, la57: la57)
+    else { return nil }
+    self.rawValue = rawValue
+  }
+
+  @_semantics("tarwin.context.any")
+  public init?(
+    entryPoint: UInt64, redzone64ByteFrames: UInt8, interruptStackLevel: UInt8,
+    la57: Bool = false
+  ) {
+    guard redzone64ByteFrames < 8, interruptStackLevel < 4,
+      entryPoint != 0, entryPoint & 0xfff == 0
+    else { return nil }
+    self.init(
+      rawValue: entryPoint
+        | UInt64(redzone64ByteFrames) << 6
+        | UInt64(interruptStackLevel) << 9,
+      la57: la57)
+  }
+
+  @_semantics("tarwin.context.any")
+  public var userEntryPoint: UInt64 { rawValue & ~UInt64(0xfff) }
+  @_semantics("tarwin.context.any")
+  public var kernelEntryPoint: UInt64 { userEntryPoint + 256 }
+  @_semantics("tarwin.context.any")
+  public var redzoneBytes: UInt64 { ((rawValue >> 6) & 7) * 64 }
+  @_semantics("tarwin.context.any")
+  public var interruptStackLevel: UInt8 { UInt8((rawValue >> 9) & 3) }
+}
+
+/// IA32_FRED_STKLVLS: two stack-level bits for each of exception vectors
+/// 0...31. Every bit is architectural encoding space, so the raw value needs
+/// no reserved-bit validation; vectors outside the first architected thirty-
+/// two are not representable here and take IA32_FRED_CONFIG's interrupt level.
+public struct X64FREDExceptionStackLevels: RawRepresentable, Equatable, Sendable {
+  public let rawValue: UInt64
+
+  @_semantics("tarwin.context.any")
+  public init(rawValue: UInt64 = 0) { self.rawValue = rawValue }
+
+  @_semantics("tarwin.context.any")
+  public func level(vector: UInt8) -> UInt8? {
+    guard vector < 32 else { return nil }
+    return UInt8((rawValue >> (UInt64(vector) * 2)) & 3)
+  }
+
+  /// Return the image with one vector's level replaced. Levels above three
+  /// and vectors above 31 are architecturally unrepresentable.
+  @_semantics("tarwin.context.any")
+  public func setting(vector: UInt8, level: UInt8) -> Self? {
+    guard vector < 32, level < 4 else { return nil }
+    let shift = UInt64(vector) * 2
+    return Self(rawValue: (rawValue & ~(UInt64(3) << shift)) | UInt64(level) << shift)
+  }
+}
+
 /// Offsets of the eight quadwords of one architected FRED frame, in byte
 /// order from its base. The final quadword is reserved and must be zero.
 public enum X64FREDFrameLayout {
