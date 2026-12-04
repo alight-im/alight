@@ -19,7 +19,7 @@ struct StoreScanChunk: Sendable {
 /// references and table list. The point reads and scans below then run outside
 /// both the database and store actors, so concurrent readers use the machine's
 /// cores instead of queueing behind compactions, writes and one another.
-/// Sorted tables are immutable; pins keep retired tables' files open until the
+/// Sorted tables are immutable; pins keep retired tables' paths on disk until the
 /// last snapshot using them is released.
 final class StoreReadSnapshot: @unchecked Sendable {
   private let memory: MemoryTable

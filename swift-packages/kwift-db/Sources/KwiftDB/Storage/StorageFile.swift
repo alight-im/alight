@@ -12,26 +12,31 @@ import Foundation
 
 /// Foundation-backed random-access access to one KwiftDB file.
 ///
-/// Files are kept open only while their owning `Store` is active. The write-ahead
-/// log calls `synchronize()` before acknowledging a batch; immutable table
-/// writers sync once after their final footer has been written.
+/// Writers own their descriptors. Immutable readers keep the path and borrow
+/// a descriptor from the shared pool for each read. The write-ahead log calls
+/// `synchronize()` before acknowledging a batch; table writers sync once after
+/// their final footer has been written.
 internal final class StorageFile: @unchecked Sendable {
   private let url: URL
-  private let handle: FileHandle
+  private let handle: FileHandle?
+  private let tableHandles: TableFileHandles?
   private let writable: Bool
   private var closed = false
   /// `FileHandle` keeps one file offset, so a positional read through it is
   /// really a seek followed by a read. Platforms without a positional read
   /// call use this narrow lock for that pair; POSIX reads use `pread`, which
   /// never moves the shared offset and therefore runs concurrently.
-  /// Writers are serialized by the owning store, and table lifetime rules
-  /// keep a read snapshot's file open for the snapshot's life.
+  /// Writers are serialized by the owning store. The table pool gives all
+  /// reads sharing a physical descriptor the same fallback seek lock.
   private let readLock = NSLock()
 
-  private init(url: URL, handle: FileHandle, writable: Bool) {
+  private init(
+    url: URL, handle: FileHandle?, writable: Bool, tableHandles: TableFileHandles? = nil
+  ) {
     self.url = url
     self.handle = handle
     self.writable = writable
+    self.tableHandles = tableHandles
   }
 
   /// Creates a new empty file and opens it for updates.
@@ -59,8 +64,15 @@ internal final class StorageFile: @unchecked Sendable {
     }
   }
 
-  /// Opens an existing immutable file for random-access reads.
-  static func openForReading(at url: URL) throws -> StorageFile {
+  /// Checks that an immutable table can be read, without retaining its
+  /// descriptor for the lifetime of the table.
+  static func openForReading(at url: URL, pool: TableFileHandles = .shared) throws -> StorageFile {
+    try pool.withReader(at: url) { _ in }
+    return StorageFile(url: url, handle: nil, writable: false, tableHandles: pool)
+  }
+
+  /// Acquires the physical reader owned by one descriptor pool entry.
+  static func openUncachedReader(at url: URL) throws -> StorageFile {
     do {
       return StorageFile(url: url, handle: try FileHandle(forReadingFrom: url), writable: false)
     } catch {
@@ -70,7 +82,7 @@ internal final class StorageFile: @unchecked Sendable {
 
   /// Appends bytes at the current file end and answers the starting offset.
   func append(_ data: Data) throws -> UInt64 {
-    guard writable, !closed else { throw KwiftDBError.io("file is not open for writing") }
+    guard let handle, writable, !closed else { throw KwiftDBError.io("file is not open for writing") }
     do {
       return try Self.draining {
         let offset = try handle.seekToEnd()
@@ -87,19 +99,20 @@ internal final class StorageFile: @unchecked Sendable {
     guard !closed else { throw KwiftDBError.io("file is closed") }
     guard count >= 0 else { throw KwiftDBError.io("negative read length") }
     guard count > 0 else { return Data() }
+    if let tableHandles {
+      return try tableHandles.withReader(at: url) { try $0.read(at: offset, count: count) }
+    }
+    guard let handle else { throw KwiftDBError.io("file has no reader") }
     #if canImport(Darwin) || canImport(Glibc) || canImport(Musl) || canImport(Bionic)
-      return try positionalRead(at: offset, count: count)
+      return try positionalRead(handle, at: offset, count: count)
     #else
-      return try lockedRead(at: offset, count: count)
+      return try lockedRead(handle, at: offset, count: count)
     #endif
   }
 
   #if canImport(Darwin) || canImport(Glibc) || canImport(Musl) || canImport(Bionic)
-    /// Reads without touching the file handle's shared offset. Immutable tables
-    /// are one file per table but every snapshot reader shares that handle;
-    /// serializing their block reads behind the seek lock made concurrent
-    /// hosted replicas cost their readers in lock wait rather than file work.
-    private func positionalRead(at offset: UInt64, count: Int) throws -> Data {
+    /// Reads without touching the borrowed file handle's shared offset.
+    private func positionalRead(_ handle: FileHandle, at offset: UInt64, count: Int) throws -> Data {
       guard let position = off_t(exactly: offset),
             UInt64(count) <= UInt64(off_t.max) - UInt64(position) + 1
       else {
@@ -161,7 +174,7 @@ internal final class StorageFile: @unchecked Sendable {
     /// Reads through `FileHandle` where no positional file-descriptor call is
     /// part of the platform's portable surface. The lock keeps the seek and
     /// read indivisible; this path is correctness-first for Windows and WASI.
-    private func lockedRead(at offset: UInt64, count: Int) throws -> Data {
+    private func lockedRead(_ handle: FileHandle, at offset: UInt64, count: Int) throws -> Data {
       readLock.lock()
       defer { readLock.unlock() }
       do {
@@ -214,14 +227,14 @@ internal final class StorageFile: @unchecked Sendable {
 
   /// Flushes file contents to stable storage.
   func synchronize() throws {
-    guard writable, !closed else { throw KwiftDBError.io("file is not open for synchronization") }
+    guard let handle, writable, !closed else { throw KwiftDBError.io("file is not open for synchronization") }
     do { try handle.synchronize() }
     catch { throw KwiftDBError.io("\(url.path): \(error)") }
   }
 
   /// Removes bytes after `offset`, used to discard a torn unacknowledged log tail.
   func truncate(to offset: UInt64) throws {
-    guard writable, !closed else { throw KwiftDBError.io("file is not open for truncation") }
+    guard let handle, writable, !closed else { throw KwiftDBError.io("file is not open for truncation") }
     do {
       try handle.truncate(atOffset: offset)
       try handle.synchronize()
@@ -234,11 +247,12 @@ internal final class StorageFile: @unchecked Sendable {
   func close() throws {
     guard !closed else { return }
     closed = true
-    do { try handle.close() }
+    if let tableHandles { try tableHandles.invalidate(url) }
+    do { try handle?.close() }
     catch { throw KwiftDBError.io("\(url.path): \(error)") }
   }
 
   deinit {
-    if !closed { try? handle.close() }
+    if !closed { try? handle?.close() }
   }
 }
