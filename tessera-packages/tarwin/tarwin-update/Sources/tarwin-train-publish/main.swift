@@ -146,5 +146,6 @@ case .refused(let refusal):
     stop(1, "the two boot sets differ in security version or kernel image")
   case .manifest: stop(1, "the manifest could not be signed")
   case .write(let path): stop(1, "cannot write \(path)")
+  case .withdraw: stop(1, "cannot withdraw the publication already in the output directory")
   }
 }

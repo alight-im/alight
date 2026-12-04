@@ -60,3 +60,10 @@ public struct HostedSchedulerFrequencyHardware: Sendable {
 }
 
 extension HostedSchedulerFrequencyHardware: SchedulerFrequencyHardware {}
+
+// The machine's interrupt mask as the preemption measurement's mask source
+// (Tarwin.md section 12.9): its token is the CPU's complete prior mask
+// state, exactly the nesting contract `PreemptionMaskSource` asks of an
+// architecture, so the accounted mask measures real preemption-off windows
+// on a hosted CPU rather than a depth counter.
+extension HostedInterruptMask: @retroactive PreemptionMaskSource {}

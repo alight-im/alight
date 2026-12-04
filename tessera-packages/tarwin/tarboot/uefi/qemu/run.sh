@@ -82,7 +82,15 @@ case $arch in
       -device ramfb" ;;
   x64)
     qemu=${QEMU:-qemu-system-x86_64} removable=BOOTX64.EFI
-    machine="-machine q35,smm=on -global driver=cfi.pflash01,property=secure,value=on
+    # On the host processor where the host offers it: only a real processor
+    # can meet section 5.1 on x64, and QEMU 6.2's TCG does not even answer
+    # the admission survey of every processor. TARBOOT_X64_ACCEL overrides.
+    accel=${TARBOOT_X64_ACCEL:-}
+    if [ -z "$accel" ]; then
+      accel=tcg
+      if [ -w /dev/kvm ]; then accel=kvm; fi
+    fi
+    machine="-accel $accel -machine q35,smm=on -global driver=cfi.pflash01,property=secure,value=on
       -device intel-iommu,intremap=on -device tpm-tis,tpmdev=tpm0" ;;
   rv64)
     qemu=${QEMU:-qemu-system-riscv64} removable=BOOTRISCV64.EFI

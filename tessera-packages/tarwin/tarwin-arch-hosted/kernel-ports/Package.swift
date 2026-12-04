@@ -48,6 +48,7 @@ let package = Package(
     .package(path: "../../tarwin-boot"),
     .package(path: "../../tarwin-device"),
     .package(path: "../../tarwin-sched"),
+    .package(path: "../../kcore"),
   ],
   targets: [
     .target(
@@ -119,6 +120,7 @@ let package = Package(
         "TarwinArchHostedSched",
         .product(name: "TarwinArchHostedMachine", package: "tarwin-arch-hosted"),
         .product(name: "TarwinSched", package: "tarwin-sched"),
+        .product(name: "KCore", package: "kcore"),
       ]),
   ],
   swiftLanguageModes: [.v6])

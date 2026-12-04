@@ -45,6 +45,20 @@ final class NetTests: XCTestCase {
     XCTAssertEqual(writtenHeader[0], 1)
     XCTAssertEqual(UInt16(writtenHeader[8]) | UInt16(writtenHeader[9]) << 8, 34)
     XCTAssertEqual(UInt16(writtenHeader[10]) | UInt16(writtenHeader[11]) << 8, 16)
+    checksumPacket = NetPacket(
+      header: 0x1000, frame: 0x2000, bytes: 2994, checksumStart: 34, checksumOffset: 16,
+      segmentation: NetSegmentation(gsoType: 0x81, headerBytes: 54, segmentBytes: 1200))
+    XCTAssertTrue(submitFrame(&q, 6, checksumPacket, false, 1514, write, desc, { i, h in }, { idx in }))
+    XCTAssertEqual(writtenHeader[0], 1)
+    XCTAssertEqual(writtenHeader[1], 0x81)
+    XCTAssertEqual(UInt16(writtenHeader[2]) | UInt16(writtenHeader[3]) << 8, 54)
+    XCTAssertEqual(UInt16(writtenHeader[4]) | UInt16(writtenHeader[5]) << 8, 1200)
+    XCTAssertEqual(UInt16(writtenHeader[8]) | UInt16(writtenHeader[9]) << 8, 34)
+    XCTAssertEqual(UInt16(writtenHeader[10]) | UInt16(writtenHeader[11]) << 8, 16)
+    checksumPacket = NetPacket(
+      header: 0x1000, frame: 0x2000, bytes: 2994,
+      segmentation: NetSegmentation(gsoType: 1, headerBytes: 54, segmentBytes: 1200))
+    XCTAssertFalse(submitFrame(&q, 7, checksumPacket, false, 65553, write, desc, { i, h in }, { idx in }))
     checksumPacket = NetPacket(header: 0x1000, frame: 0x2000, bytes: 14, checksumStart: 60, checksumOffset: 16)
     XCTAssertFalse(submitFrame(&q, 5, checksumPacket, false, 1518, write, desc, { i, h in }, { idx in }))
   }
@@ -125,6 +139,7 @@ final class NetTests: XCTestCase {
     v4Tcp[12] = 8
     v4Tcp[14] = 0x45
     v4Tcp[23] = 6
+    v4Tcp[46] = 0x50  // TCP data offset: five 32-bit words
     var checksum = netTransportChecksumOffsets(v4Tcp)
     XCTAssertEqual(checksum?.start, 34)
     XCTAssertEqual(checksum?.offset, 16)
@@ -143,6 +158,7 @@ final class NetTests: XCTestCase {
     v6Tcp[13] = 0xdd
     v6Tcp[14] = 0x60
     v6Tcp[20] = 6
+    v6Tcp[66] = 0x50
     checksum = netTransportChecksumOffsets(v6Tcp)
     XCTAssertEqual(checksum?.start, 54)
     XCTAssertEqual(checksum?.offset, 16)
@@ -171,6 +187,7 @@ final class NetTests: XCTestCase {
     doubleTagged[21] = 0x00
     doubleTagged[22] = 0x45
     doubleTagged[31] = 6
+    doubleTagged[54] = 0x50
     checksum = netTransportChecksumOffsets(doubleTagged)
     XCTAssertEqual(checksum?.start, 42)
     XCTAssertEqual(checksum?.offset, 16)
@@ -188,6 +205,7 @@ final class NetTests: XCTestCase {
     hopTcp[20] = 0  // hop-by-hop options
     hopTcp[54] = 6  // then TCP
     hopTcp[55] = 0  // eight bytes total
+    hopTcp[74] = 0x50
     var checksum = netTransportChecksumOffsets(hopTcp)
     XCTAssertEqual(checksum?.start, 62)
     XCTAssertEqual(checksum?.offset, 16)
@@ -209,6 +227,7 @@ final class NetTests: XCTestCase {
     ahTcp[20] = 51
     ahTcp[54] = 6
     ahTcp[55] = 4  // AH payload length: (4 + 2) * 4 bytes
+    ahTcp[90] = 0x50
     checksum = netTransportChecksumOffsets(ahTcp)
     XCTAssertEqual(checksum?.start, 78)
     XCTAssertEqual(checksum?.offset, 16)

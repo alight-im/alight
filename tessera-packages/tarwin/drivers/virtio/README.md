@@ -24,7 +24,8 @@ On the Arm and RISC-V models the harness reads QEMU's generated DTB for the conf
 
 ### Network configuration
 
-The network checks negotiate MAC, STATUS, MTU, CSUM and GUEST_CSUM, snapshot
+The network checks negotiate MAC, STATUS, MTU, CSUM, GUEST_CSUM, HOST_TSO4,
+HOST_TSO6, HOST_ECN and GUEST_HDRLEN, snapshot
 the configuration across the generation counter, and require a live link with
 the configured 1500-byte MTU. A short config, invalid MAC or continually
 changing generation is not used. Receive NEEDS_CSUM/DATA_VALID reports are
@@ -44,10 +45,21 @@ transport checksum field is the folded pseudo-header seed virtio finishes.
 The virtio header carries NEEDS_CSUM, csum_start and csum_offset. Header bytes
 are read through
 the frame's logical contiguous or scatter/gather layout in bounded chunks, so
-deriving placement never starts by copying the whole packet. Unsupported
-transmit offload bits are rejected rather than silently dropped. This is the
-single-pair path: no RSS, segmentation offload, VLAN insertion or removal,
-guest boot or hardware throughput claim.
+deriving placement never starts by copying the whole packet.
+
+A Tarwin TCP-segmentation transmit request is accepted only after that same
+header evidence proves one whole TCPv4 or TCPv6 superframe, its pseudo-header
+seed, a nonzero MSS smaller than the TCP payload, and the matching negotiated
+host TSO feature. The virtio header then carries NEEDS_CSUM, the exact
+hdr_len through the TCP header (including Ethernet and extension headers),
+gso_size and TCPV4/TCPV6. The ECN bit follows TCP CWR and is emitted only when
+HOST_ECN was negotiated; UDP segmentation, receive segmentation and UFO/USO
+remain unimplemented. Unsupported transmit offload bits are rejected rather
+than silently dropped. Feature negotiation preserves device-specific bits in
+0...23 and 50...63 while never acknowledging transport/reserved bits 24...49,
+and dependent net features are masked against the concrete offer. This is the
+single-pair path: no RSS, VLAN insertion or removal, guest boot or hardware
+throughput claim.
 
 Tarwin network-ring scatter/gather transmit records are now translated without
 copies (DV-072). The vector list is authoritative: a scatter record has no
@@ -57,7 +69,7 @@ frame exactly, and the virtio descriptor chain preserves vector order behind
 the driver-owned header. Checksum placement is gathered across fragment
 boundaries. Receive postings remain contiguous because mergeable receive
 buffers are not negotiated. Validation is linear in the frame's vector count;
-the suite includes a 512-vector maximum-frame benchmark.
+the suite includes 512-vector maximum-frame scatter and maximum-frame TCP-segmentation benchmarks.
 
 ### Transparent restart ordering
 

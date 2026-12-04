@@ -66,17 +66,21 @@ public enum ServiceMatch: Equatable {
 /// only by transaction, which is what lets calls complete out of order while
 /// unrelated responses remain ordinary channel input.
 public struct ServiceTransactionTable: ~Copyable {
-  private let slots: UnsafeMutableBufferPointer<ServiceTransactionSlot>
+  private let slots: IPCPinnedSlab<ServiceTransactionSlot>
   private var freeHead = -1
   private var activeHead = -1
   private var heapCount = 0
   public private(set) var count = 0
 
+  // Invariant: `slots` is pinned storage that outlives this table and is
+  // never touched outside it; each element is already initialized by the
+  // caller as a `ServiceTransactionSlot`.
   public init?(slots: UnsafeMutableBufferPointer<ServiceTransactionSlot>) {
-    guard slots.count != 0, slots.count <= 1024, slots.baseAddress != nil else { return nil }
-    self.slots = slots
+    let hasBase = unsafe slots.baseAddress != nil
+    guard slots.count != 0, slots.count <= 1024, hasBase else { return nil }
+    unsafe self.slots = IPCPinnedSlab(slots)
     for index in slots.indices {
-      slots[index].nextFree = index + 1 == slots.count ? -1 : index + 1
+      unsafe slots[index].nextFree = index + 1 == slots.count ? -1 : index + 1
     }
     freeHead = 0
   }
@@ -396,16 +400,18 @@ public struct ServiceTransactionTable: ~Copyable {
 /// RESPONSE bit set. The kernel only uses this to route a matching response;
 /// nonmatching responses are still ordinary channel input, as Channel.call
 /// requires. Unsolicited events use transaction zero and are never matched.
+// Invariant: `bytes` is a valid immutable byte range for the call. The count
+// check covers every index read below.
 public func serviceResponseTransaction(_ bytes: UnsafeRawBufferPointer) -> UInt64? {
   guard bytes.count >= 24 else { return nil }
   var transaction: UInt64 = 0
   for index in 0..<8 {
-    transaction |= UInt64(bytes[index]) << UInt64(index * 8)
+    transaction |= UInt64(unsafe bytes[index]) << UInt64(index * 8)
   }
   guard transaction != 0 else { return nil }
   var flags: UInt32 = 0
   for index in 0..<4 {
-    flags |= UInt32(bytes[16 + index]) << UInt32(index * 8)
+    flags |= UInt32(unsafe bytes[16 + index]) << UInt32(index * 8)
   }
   return flags & 1 != 0 && flags & 4 == 0 ? transaction : nil
 }

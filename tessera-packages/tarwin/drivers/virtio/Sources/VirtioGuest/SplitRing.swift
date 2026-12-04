@@ -154,10 +154,16 @@ public struct SplitQueue: Equatable {
   }
 }
 
-public func isolatedSplitFeatures(_ offered: UInt64, _ supportedDeviceBits: UInt32) -> UInt64 {
+public func isolatedSplitFeatures(_ offered: UInt64, _ supportedDeviceBits: UInt64) -> UInt64 {
   let mandatory: UInt64 = 0x3_0000_0000
   if (offered & mandatory) != mandatory { return 0 }
-  return mandatory | (offered & UInt64(supportedDeviceBits) & 0xffffff)
+  // Device-type features live in bits 0...23 and 50...63 of the two
+  // 32-bit words virtio transports expose. Bits 24...49 are transport or
+  // future-extension space and must never be acknowledged through a device
+  // driver's mask, however the high half still carries device features
+  // (virtio-net USO at 56 and GUEST_HDRLEN at 59, for example).
+  let deviceSpecific: UInt64 = 0xff_ffff | (UInt64.max << 50)
+  return mandatory | (offered & supportedDeviceBits & deviceSpecific)
 }
 
 public extension SplitQueue {

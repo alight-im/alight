@@ -1,13 +1,33 @@
-// Modern single-buffer virtio-net. Receive checksum validation and transmit
-// checksum completion are negotiated; merge, segmentation offload,
-// HASH_REPORT and GUEST_HDRLEN remain absent. The virtio 1.x base header is
-// twelve bytes.
+// Modern single-buffer virtio-net. Receive checksum validation, transmit
+// checksum completion and host TCP segmentation are negotiated; merge,
+// receive segmentation offload and HASH_REPORT remain absent. The virtio 1.x
+// base header is twelve bytes.
 public let virtioNetChecksumFeature: UInt64 = 1
 public let virtioNetGuestChecksumFeature: UInt64 = 1 << 1
+public let virtioNetHostTso4Feature: UInt64 = 1 << 11
+public let virtioNetHostTso6Feature: UInt64 = 1 << 12
+public let virtioNetHostEcnFeature: UInt64 = 1 << 13
+public let virtioNetGuestHdrLenFeature: UInt64 = 1 << 59
 
 public struct NetConfiguration: Equatable {
-  public static let deviceBits: UInt32 = (1 << 16) | (1 << 5) | (1 << 3) | (1 << 1) | 1  // STATUS, MAC, MTU, GUEST_CSUM, CSUM
+  public static let deviceBits: UInt64 = virtioNetGuestHdrLenFeature | virtioNetHostEcnFeature
+    | virtioNetHostTso6Feature | virtioNetHostTso4Feature | (1 << 16) | (1 << 5) | (1 << 3)
+    | virtioNetGuestChecksumFeature | virtioNetChecksumFeature  // STATUS, MAC, MTU, checksums, TCP segmentation, exact header lengths
   public let mac: [UInt8], linkUp: Bool?, mtu: UInt16?
+
+  /// The net feature mask against one concrete offer. Virtio forbids taking
+  /// host TCP segmentation without CSUM, or ECN segmentation without a host
+  /// TSO feature, even when a malformed device offers the dependent bit alone.
+  public static func deviceBits(offered: UInt64) -> UInt64 {
+    var bits = deviceBits
+    if offered & virtioNetChecksumFeature == 0 {
+      bits &= ~(virtioNetHostTso4Feature | virtioNetHostTso6Feature | virtioNetHostEcnFeature)
+    }
+    if offered & (virtioNetHostTso4Feature | virtioNetHostTso6Feature) == 0 {
+      bits &= ~virtioNetHostEcnFeature
+    }
+    return bits
+  }
 
   /// Re-snapshot on configuration change. An unnegotiated field is unknown,
   /// not evidence of carrier or authorization to send jumbo frames.
@@ -31,6 +51,44 @@ public struct NetConfiguration: Equatable {
   }
 }
 
+/// TCP segmentation features this driver can use on transmit. They are a
+/// subset of the negotiated virtio feature word; ECN is usable only when the
+/// corresponding host TSO feature and HOST_ECN were negotiated.
+public struct NetSegmentationCapabilities: Equatable, Sendable {
+  public let tcp4: Bool
+  public let tcp6: Bool
+  public let ecn: Bool
+
+  public init(tcp4: Bool = false, tcp6: Bool = false, ecn: Bool = false) {
+    self.tcp4 = tcp4
+    self.tcp6 = tcp6
+    self.ecn = ecn
+  }
+
+  public init(features: UInt64) {
+    let checksum = features & virtioNetChecksumFeature != 0
+    tcp4 = checksum && features & virtioNetHostTso4Feature != 0
+    tcp6 = checksum && features & virtioNetHostTso6Feature != 0
+    ecn = (tcp4 || tcp6) && features & virtioNetHostEcnFeature != 0
+  }
+}
+
+/// Exact TCP segmentation metadata for one transmit packet. `gsoType` is the
+/// virtio VIRTIO_NET_HDR_GSO_* byte including its ECN bit when required,
+/// `headerBytes` the exact frame bytes through the TCP header, and
+/// `segmentBytes` the requested MSS.
+public struct NetSegmentation: Equatable, Sendable {
+  public let gsoType: UInt8
+  public let headerBytes: UInt16
+  public let segmentBytes: UInt16
+
+  public init(gsoType: UInt8, headerBytes: UInt16, segmentBytes: UInt16) {
+    self.gsoType = gsoType
+    self.headerBytes = headerBytes
+    self.segmentBytes = segmentBytes
+  }
+}
+
 public struct NetPacket: Equatable {
   public let header: UInt64
   public let frame: UInt64
@@ -39,6 +97,9 @@ public struct NetPacket: Equatable {
   /// fields are present together on transmit and both absent otherwise.
   public let checksumStart: UInt16?
   public let checksumOffset: UInt16?
+  /// TCP segmentation metadata for the virtio header. Present only with
+  /// checksum placement.
+  public let segmentation: NetSegmentation?
   /// Exact transmit payload spans when the network ring supplied a
   /// scatter/gather vector list. Nil is the contiguous representation in
   /// `frame`; a non-nil value is authoritative and `frame` must be zero.
@@ -48,13 +109,16 @@ public struct NetPacket: Equatable {
 
   public init(
     header: UInt64, frame: UInt64, bytes: UInt32, checksumStart: UInt16? = nil,
-    checksumOffset: UInt16? = nil, payloadSegments: [Segment]? = nil
+    checksumOffset: UInt16? = nil,
+    segmentation: NetSegmentation? = nil,
+    payloadSegments: [Segment]? = nil
   ) {
     self.header = header
     self.frame = frame
     self.bytes = bytes
     self.checksumStart = checksumStart
     self.checksumOffset = checksumOffset
+    self.segmentation = segmentation
     self.payloadSegments = payloadSegments
   }
 }
@@ -277,7 +341,8 @@ public func submitFrame(
   _ descriptor: (Int, UInt64, UInt32, UInt16, UInt16) -> Void,
   _ putAvailable: (Int, UInt16) -> Void, _ releaseAvailable: (UInt16) -> Void
 ) -> Bool {
-  if packet.bytes < 14 || packet.bytes > maximumFrame || (receive && packet.bytes < maximumFrame)
+  let packetMaximum = packet.segmentation == nil || receive ? maximumFrame : 65553
+  if packet.bytes < 14 || packet.bytes > packetMaximum || (receive && packet.bytes < maximumFrame)
     || maximumFrame > 65553 || !validArea(packet.header, 12, 1)
   {
     return false
@@ -312,6 +377,12 @@ public func submitFrame(
     receive || packet.checksumStart == nil
       || UInt32(packet.checksumStart!) + UInt32(packet.checksumOffset!) + 1 < packet.bytes
   else { return false }
+  if let segmentation = packet.segmentation {
+    let base = segmentation.gsoType & 0x7f
+    guard !receive, packet.checksumStart != nil, segmentation.segmentBytes != 0,
+      segmentation.headerBytes < packet.bytes, base == 1 || base == 4
+    else { return false }
+  }
   var parts = [Segment(iova: packet.header, length: 12, deviceWrites: receive)]
   parts.append(contentsOf: payload)
   var bytes = [UInt8](repeating: 0, count: 12)
@@ -321,6 +392,13 @@ public func submitFrame(
     bytes[9] = UInt8(start >> 8)
     bytes[10] = UInt8(truncatingIfNeeded: offset)
     bytes[11] = UInt8(offset >> 8)
+  }
+  if !receive, let segmentation = packet.segmentation {
+    bytes[1] = segmentation.gsoType
+    bytes[2] = UInt8(truncatingIfNeeded: segmentation.headerBytes)
+    bytes[3] = UInt8(segmentation.headerBytes >> 8)
+    bytes[4] = UInt8(truncatingIfNeeded: segmentation.segmentBytes)
+    bytes[5] = UInt8(segmentation.segmentBytes >> 8)
   }
   writeHeader(packet.header, bytes)
   return queue.submit(cookie, parts, descriptor, putAvailable, releaseAvailable)

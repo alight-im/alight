@@ -43,7 +43,12 @@ boot-path test kernel has no x64 entry, and the rv64 UEFI scenarios cannot
 be built because tarboot's platform stand-in exists for aarch64 only. The
 validator exits 1 when a runnable owner suite contradicts the implementation,
 2 when tools, firmware or the tree prevented a verdict, and 0 when every
-runnable validation passed with the boundaries recorded.
+runnable validation passed with the boundaries recorded. A boundary is not a
+permanent skip: before recording one the validator checks the tree's own
+capability evidence (the boot-path test kernel's architecture entry and
+compile selection, or the platform stand-in's target list). Once that
+evidence appears, the row fails as `boundary-no-longer-exact` until the
+scenario is implemented and the matrix is updated in the same change.
 
 ## What runs
 

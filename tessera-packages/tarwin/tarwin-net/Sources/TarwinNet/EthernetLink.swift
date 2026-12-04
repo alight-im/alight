@@ -250,16 +250,9 @@ public final class EthernetLink {
   public static func vlanIdentifier(
     ofFrame frame: [UInt8], offloads: UInt32 = 0, vlanTag: UInt16 = 0
   ) -> UInt16? {
-    guard frame.count >= 14 else { return nil }
-    let type = UInt16(frame[12]) << 8 | UInt16(frame[13])
-    let reported = offloads & netFrameOffloadVlan != 0
-    if type == 0x8100 || type == 0x88a8 {
-      guard type == 0x8100, !reported, frame.count >= 18 else { return nil }
-      let inner = UInt16(frame[16]) << 8 | UInt16(frame[17])
-      guard inner != 0x8100, inner != 0x88a8 else { return nil }
-      return (UInt16(frame[14]) << 8 | UInt16(frame[15])) & 0xfff
-    }
-    return reported ? vlanTag & 0xfff : 0
+    frame.withPacketBytes { bytes in
+      ethernetFrameView(bytes, offloads: offloads, vlanTag: vlanTag)
+    }?.vlan
   }
 
   /// One received Ethernet frame, with the driver's offload report.
@@ -278,8 +271,9 @@ public final class EthernetLink {
     guard frame[0] & 1 == 1 || frame[0..<6].elementsEqual(mac) else { return drop(.notForUs) }
     let reported = offloads & netFrameOffloadVlan != 0
     if reported, !vlanOffload { return drop(.vlan) }
-    guard let identifier = Self.vlanIdentifier(ofFrame: frame, offloads: offloads, vlanTag: vlanTag),
-      identifier == (vlan ?? 0)
+    guard let parsed = frame.withPacketBytes({ bytes in
+      ethernetFrameView(bytes, offloads: offloads, vlanTag: vlanTag)
+    }), parsed.vlan == (vlan ?? 0)
     else { return drop(.vlan) }
     var untagged = frame
     if !reported, frame[12] == 0x81, frame[13] == 0 { untagged.removeSubrange(12..<16) }

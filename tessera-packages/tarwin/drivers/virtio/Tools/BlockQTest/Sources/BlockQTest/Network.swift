@@ -150,6 +150,7 @@ func testNetwork(_ q: QTest, _ machine: Machine, paddedIPv6: Bool = false) throw
     let write = prepareNetFrame(
       record, epoch: outbound.epoch, queue: 1, direction: .transmit, maximum: 1514,
       header: base + 8192, transmitChecksum: left.features & virtioNetChecksumFeature != 0,
+      transmitSegmentation: NetSegmentationCapabilities(features: left.features),
       read: { address, bytes in
         address == txFrame ? (0..<Int(bytes)).map { UInt8(q.read("b", address + UInt64($0))) } : nil
       },

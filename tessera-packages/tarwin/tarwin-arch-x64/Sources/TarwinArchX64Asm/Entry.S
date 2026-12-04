@@ -2228,6 +2228,90 @@ tarwin_x64_write_msr:
     wrmsr
     ret
 
+/* Debug-register primitives for the kernel-debug session. Debug register
+ * numbers are immediate fields in the instruction encodings, so the indexed
+ * accessors are compare chains over the four architectural slots. Callers
+ * validate the index; an out-of-range read is zero and a write is a no-op.
+ */
+.balign 16
+.globl tarwin_x64_read_debug_address
+.type tarwin_x64_read_debug_address, @function
+tarwin_x64_read_debug_address:
+    endbr64
+    cmp $0, %rdi
+    je 1f
+    cmp $1, %rdi
+    je 2f
+    cmp $2, %rdi
+    je 3f
+    cmp $3, %rdi
+    je 4f
+    xor %eax, %eax
+    ret
+1:  mov %dr0, %rax
+    ret
+2:  mov %dr1, %rax
+    ret
+3:  mov %dr2, %rax
+    ret
+4:  mov %dr3, %rax
+    ret
+
+.balign 16
+.globl tarwin_x64_write_debug_address
+.type tarwin_x64_write_debug_address, @function
+tarwin_x64_write_debug_address:
+    endbr64
+    cmp $0, %rdi
+    je 1f
+    cmp $1, %rdi
+    je 2f
+    cmp $2, %rdi
+    je 3f
+    cmp $3, %rdi
+    je 4f
+    ret
+1:  mov %rsi, %dr0
+    ret
+2:  mov %rsi, %dr1
+    ret
+3:  mov %rsi, %dr2
+    ret
+4:  mov %rsi, %dr3
+    ret
+
+.balign 16
+.globl tarwin_x64_read_dr6
+.type tarwin_x64_read_dr6, @function
+tarwin_x64_read_dr6:
+    endbr64
+    mov %dr6, %rax
+    ret
+
+.balign 16
+.globl tarwin_x64_write_dr6
+.type tarwin_x64_write_dr6, @function
+tarwin_x64_write_dr6:
+    endbr64
+    mov %rdi, %dr6
+    ret
+
+.balign 16
+.globl tarwin_x64_read_dr7
+.type tarwin_x64_read_dr7, @function
+tarwin_x64_read_dr7:
+    endbr64
+    mov %dr7, %rax
+    ret
+
+.balign 16
+.globl tarwin_x64_write_dr7
+.type tarwin_x64_write_dr7, @function
+tarwin_x64_write_dr7:
+    endbr64
+    mov %rdi, %dr7
+    ret
+
 .balign 16
 .globl tarwin_x64_read_gs_base
 .type tarwin_x64_read_gs_base, @function
