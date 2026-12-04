@@ -428,18 +428,23 @@ public struct ServerVolume<Link: FsServerLink>: ~Copyable {
     return nil
   }
 
-  /// Move the name `name` of `parent` to `newName` of `destination`. The
-  /// server replaces a file or link that holds the new name.
+  /// Move the name `name` of `parent` to `newName` of `destination` in the
+  /// `mode` of Appendix A.5 (decision ST-083): the server enforces the mode
+  /// atomically and answers unsupported for one its backing file system
+  /// cannot perform.
   public mutating func rename(
     from parent: UInt64, name: UnsafeRawBufferPointer, to destination: UInt64,
-    newName: UnsafeRawBufferPointer
+    newName: UnsafeRawBufferPointer, mode: TrfsRenameMode = .replace
   ) -> ServerVolumeError? {
     guard destination != 0, stage(name), stage(newName, at: name.count + 1) else {
       return .invalid
     }
     input.bytes[name.count] = 0
+    let wireMode: FsRenameMode =
+      mode == .exchange ? .exchange : mode == .noReplace ? .noReplace : .replace
     if case .failure(let error) = call(
-      .rename, node: parent, other: destination, sent: name.count + 1 + newName.count)
+      .rename, node: parent, other: destination, offset: wireMode.rawValue,
+      sent: name.count + 1 + newName.count)
     {
       return error
     }

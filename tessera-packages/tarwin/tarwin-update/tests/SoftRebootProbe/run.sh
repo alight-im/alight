@@ -14,7 +14,7 @@ trap 'rm -rf "$work"' EXIT HUP INT TERM
 
 for isa in "$@"; do
   out="$work/$isa"
-  sh "$here/build.sh" "$isa" "$out"
+  sh "$here/build.sh" "$isa" "$out" "$work/swiftpm"
   common="-accel tcg -smp 2 -m 256 -display none -nodefaults -monitor none -no-reboot"
   pass=0
   case $isa in

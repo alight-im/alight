@@ -123,12 +123,32 @@ final class MemoryServer {
       nodes[child] = nil
       return (.ok, [], nil)
     case .rename:
-      guard let split = input.firstIndex(of: 0), nodes[r.other]?.type == .directory else {
+      guard let split = input.firstIndex(of: 0), nodes[r.other]?.type == .directory,
+        let mode = FsRenameMode(rawValue: r.offset)
+      else {
         return (.invalid, [], nil)
       }
       let old = Array(input[..<split]), new = Array(input[(split + 1)...])
       guard let child = node.children[old] else { return (.notFound, [], nil) }
-      if let displaced = nodes[r.other]!.children[new] { nodes[displaced] = nil }
+      let displaced = nodes[r.other]!.children[new]
+      if mode == .noReplace, displaced != nil { return (.exists, [], nil) }
+      if mode == .exchange {
+        guard let other = displaced else { return (.notFound, [], nil) }
+        guard nodes[child]!.type != .directory, nodes[other]!.type != .directory else {
+          return (.unsupported, [], nil)
+        }
+        nodes[r.node]!.children[old] = other
+        nodes[other]!.name = old
+        nodes[r.other]!.children[new] = child
+        nodes[child]!.name = new
+        return (.ok, [], nil)
+      }
+      if let displaced {
+        guard nodes[displaced]!.type != .directory, nodes[child]!.type != .directory else {
+          return (.unsupported, [], nil)
+        }
+        nodes[displaced] = nil
+      }
       nodes[r.node]!.children[old] = nil
       nodes[r.other]!.children[new] = child
       nodes[child]!.name = new

@@ -62,6 +62,13 @@ app's runnable executable instead of a helper executable that merely shares
 a deep support target. Ambiguous packages ask for `--scheme`, `--product`
 or `--target`.
 
+A Mac Catalyst run also needs the platform's application-bundle shape:
+UIKit serves scenes only to a process started from a `.app`. After the
+selection is resolved, KCode builds the executable with SwiftPM, copies it
+into `<derived-data>/Applications/<name>.app/Contents/MacOS/<name>` with
+the scene application metadata, and starts that bundled executable instead
+of the bare products-directory executable.
+
 ## Project config — kcode.klist
 
 A `kcode.klist` beside `Package.swift` sets project defaults a command

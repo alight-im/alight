@@ -6,6 +6,7 @@ import Testing
   import Darwin
 #endif
 #if os(Linux) && arch(x86_64)
+  import Synchronization
   @testable import TVMMLinux
 #endif
 
@@ -391,10 +392,102 @@ private func alarmFreeClocks() throws -> [VirtioRTCClock] {
     #expect(secondMonotonic >= firstMonotonic)
     #expect(
       port.crossTimestamp(clockID: 0, clock: utc, counter: .x86Tsc) == nil)
-    let answer = port.setAlarm(clockID: 0, clock: utc, time: 1, enabled: true)
-    var definiteFailure = false
-    if case .failure = answer { definiteFailure = true }
-    #expect(definiteFailure)
+
+    // The hosted clock owns real alarm generations. An already passed time
+    // expires atomically, a future time arms, and disable consumes that
+    // generation. A clock profile that does not offer alarms still fails.
+    let alarmedUTC = try #require(VirtioRTCClock(kind: .utc, alarm: true, crossCounters: []))
+    var expired = false
+    if case .expired = port.setAlarm(clockID: 0, clock: alarmedUTC, time: 1, enabled: true) {
+      expired = true
+    }
+    #expect(expired)
+
+    let now = try #require(port.clockReading(clockID: 0, clock: alarmedUTC))
+    var armed = false
+    if case .armed = port.setAlarm(
+      clockID: 0, clock: alarmedUTC, time: now + 500_000_000, enabled: true)
+    { armed = true }
+    #expect(armed)
+    var disabled = false
+    if case .disabled = port.setAlarm(
+      clockID: 0, clock: alarmedUTC, time: now + 500_000_000, enabled: false)
+    { disabled = true }
+    #expect(disabled)
+    var refused = false
+    if case .failure = port.setAlarm(
+      clockID: 0, clock: utc, time: now + 500_000_000, enabled: true)
+    { refused = true }
+    #expect(refused)
+    port.stopAlarms()
+  }
+
+  @Test func linuxPrecisionClockAlarmWorkerFiresOnlyCurrentGenerations() throws {
+    let fired = Mutex<[(UInt16, UInt64)]>([])
+    let worker = try #require(
+      PrecisionClockAlarmWorker { clockID, generation, _ in
+        fired.withLock { $0.append((clockID, generation)) }
+      })
+    defer { worker.stop() }
+
+    var time = timespec()
+    #expect(clock_gettime(CLOCK_MONOTONIC, &time) == 0)
+    let now = UInt64(time.tv_sec) * 1_000_000_000 + UInt64(time.tv_nsec)
+    worker.arm(
+      clockID: 1,
+      alarm: PrecisionClockAlarmWorker.Alarm(
+        kind: .monotonic, time: now + 20_000_000, generation: 42))
+
+    let gaveUp = now + 2_000_000_000
+    while fired.withLock({ $0.isEmpty }) {
+      #expect(clock_gettime(CLOCK_MONOTONIC, &time) == 0)
+      let current = UInt64(time.tv_sec) * 1_000_000_000 + UInt64(time.tv_nsec)
+      #expect(current < gaveUp)
+      if current >= gaveUp { break }
+      usleep(1_000)
+    }
+    var observed = fired.withLock { $0 }
+    #expect(observed.count == 1)
+    #expect(observed.first?.0 == 1)
+    #expect(observed.first?.1 == 42)
+
+    #expect(clock_gettime(CLOCK_MONOTONIC, &time) == 0)
+    let cancelledAt = UInt64(time.tv_sec) * 1_000_000_000 + UInt64(time.tv_nsec)
+    worker.arm(
+      clockID: 2,
+      alarm: PrecisionClockAlarmWorker.Alarm(
+        kind: .monotonic, time: cancelledAt + 20_000_000, generation: 7))
+    worker.cancel(clockID: 2)
+    usleep(50_000)
+    observed = fired.withLock { $0 }
+    #expect(observed.count == 1)
+    #expect(observed.first?.0 == 1)
+    #expect(observed.first?.1 == 42)
+
+    // Replacing one clock's pending alarm discards the older worker entry;
+    // only the replacement's generation expires.
+    #expect(clock_gettime(CLOCK_MONOTONIC, &time) == 0)
+    let replacedAt = UInt64(time.tv_sec) * 1_000_000_000 + UInt64(time.tv_nsec)
+    worker.arm(
+      clockID: 3,
+      alarm: PrecisionClockAlarmWorker.Alarm(
+        kind: .monotonic, time: replacedAt + 20_000_000, generation: 8))
+    worker.arm(
+      clockID: 3,
+      alarm: PrecisionClockAlarmWorker.Alarm(
+        kind: .monotonic, time: replacedAt + 30_000_000, generation: 9))
+    let replacementGaveUp = replacedAt + 2_000_000_000
+    while fired.withLock({ $0.count == 1 }) {
+      #expect(clock_gettime(CLOCK_MONOTONIC, &time) == 0)
+      let current = UInt64(time.tv_sec) * 1_000_000_000 + UInt64(time.tv_nsec)
+      #expect(current < replacementGaveUp)
+      if current >= replacementGaveUp { break }
+      usleep(1_000)
+    }
+    observed = fired.withLock { $0 }
+    #expect(observed.count == 2)
+    #expect(observed.last?.0 == 3)
+    #expect(observed.last?.1 == 9)
   }
 #endif
 
