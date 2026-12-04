@@ -71,6 +71,10 @@ struct KernelProcessorTable {
     var x64ThreadStackTops = InlineArray<64, UInt64>(repeating: 0)
     var x64ExceptionStackTops = InlineArray<64, UInt64>(repeating: 0)
     var x64ShadowTokens = InlineArray<64, UInt64>(repeating: 0)
+    /// Physical address of the machine's validated ACPI multiprocessor
+    /// wakeup mailbox, zero when the MADT publishes none the kernel may
+    /// use or its page is not ACPI NVS memory in the handed-off map.
+    var x64WakeupMailboxPhysical: UInt64 = 0
     /// The boot processor's feature snapshot, taken before processors
     /// start; a started processor whose own differs never comes online.
     var x64BootFeatures = InlineArray<36, UInt64>(repeating: 0)
@@ -185,7 +189,7 @@ func processorIsOnline(_ index: Int) -> Bool {
 
   /// How long a processor firmware accepted has to report itself online,
   /// and then to run the first thread of its run queue.
-  private let processorStartNanoseconds: UInt64 = 10_000_000_000
+  let processorStartNanoseconds: UInt64 = 10_000_000_000
 
   /// Start every enumerated processor but this one and wait for each to
   /// report itself online and then to schedule: the startup thread sleeps

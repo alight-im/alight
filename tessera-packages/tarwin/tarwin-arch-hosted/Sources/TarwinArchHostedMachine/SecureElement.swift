@@ -656,29 +656,48 @@ public struct HostedSecureElementMailbox: Sendable {
   @discardableResult
   public func unmap() -> Bool { machine.unmapDeviceMemory(mapping) }
 
-  private func load(_ offset: UInt64) -> UInt32 {
+  private func loadRaw(_ offset: UInt64) -> UInt32 {
     UInt32(truncatingIfNeeded: machine.mmioLoad(mapping.base + offset, width: 4) ?? .max)
   }
 
-  private func store(_ offset: UInt64, _ value: UInt32) {
+  private func storeRaw(_ offset: UInt64, _ value: UInt32) {
     _ = machine.mmioStore(UInt64(value), to: mapping.base + offset, width: 4)
   }
 
-  public func identity() -> UInt32 { load(HostedSecureElement.identityRegister) }
-  public func status() -> UInt32 { load(HostedSecureElement.statusRegister) }
-  public func setControl(_ value: UInt32) { store(HostedSecureElement.controlRegister, value) }
-  public func length() -> UInt32 { load(HostedSecureElement.lengthRegister) }
-  public func setLength(_ value: UInt32) { store(HostedSecureElement.lengthRegister, value) }
+  /// The four bytes at `offset` of the register block, little-endian.
+  /// This is the exact register-window shape tarwin-boot's
+  /// `SecureElementRegisters` names; out-of-range accesses read as an
+  /// absent device answers, as they do through the mapping itself.
+  public mutating func load(_ offset: UInt32) -> UInt32 {
+    guard UInt64(offset) + 4 <= element.registerBytes else { return .max }
+    return loadRaw(UInt64(offset))
+  }
+
+  /// Writes the four bytes at `offset` of the register block,
+  /// little-endian.
+  public mutating func store(_ offset: UInt32, _ value: UInt32) {
+    guard UInt64(offset) + 4 <= element.registerBytes else { return }
+    storeRaw(UInt64(offset), value)
+  }
+
+  /// Lets a little time pass between two looks at a busy part.
+  public mutating func pause() { stall(microseconds: 1) }
+
+  public func identity() -> UInt32 { loadRaw(HostedSecureElement.identityRegister) }
+  public func status() -> UInt32 { loadRaw(HostedSecureElement.statusRegister) }
+  public func setControl(_ value: UInt32) { storeRaw(HostedSecureElement.controlRegister, value) }
+  public func length() -> UInt32 { loadRaw(HostedSecureElement.lengthRegister) }
+  public func setLength(_ value: UInt32) { storeRaw(HostedSecureElement.lengthRegister, value) }
 
   /// The buffer's four bytes at `offset`, a multiple of four inside it.
   public func word(at offset: Int) -> UInt32 {
     guard offset >= 0, offset % 4 == 0, offset + 4 <= bufferBytes else { return .max }
-    return load(HostedSecureElement.bufferOffset + UInt64(offset))
+    return loadRaw(HostedSecureElement.bufferOffset + UInt64(offset))
   }
 
   public func setWord(at offset: Int, _ value: UInt32) {
     guard offset >= 0, offset % 4 == 0, offset + 4 <= bufferBytes else { return }
-    store(HostedSecureElement.bufferOffset + UInt64(offset), value)
+    storeRaw(HostedSecureElement.bufferOffset + UInt64(offset), value)
   }
 
   /// The calibrated delay: the counter is this much further on when it
