@@ -44,6 +44,9 @@ struct KernelMemory: ~Copyable {
   /// Storage carved for the panic entries (Panic.swift).
   let panicStorage: UInt64
   let panicStorageBytes: Int
+  /// Storage carved for the watchdog entries (Watchdog.swift).
+  let watchdogStorage: UInt64
+  let watchdogStorageBytes: Int
   /// Storage carved for the scheduler stage (Scheduler.swift): the run
   /// queue and the scheduling state, uninitialized until that stage.
   let schedulerState: UInt64
@@ -290,6 +293,8 @@ func establishKernelMemory(
   needed += MetadataCarver.bytes(KernelStackSlot.self, count: processors * stackSlotsPerProcessor)
   guard let panicBytes = panicEntryStorageBytes(processors: processors) else { return nil }
   needed += MetadataCarver.bytes(UInt8.self, count: panicBytes)
+  guard let watchdogBytes = watchdogEntryStorageBytes(processors: processors) else { return nil }
+  needed += MetadataCarver.bytes(UInt8.self, count: watchdogBytes)
   let schedulerBytes = Int(schedulerStorageBytes(processors: processors))
   needed += MetadataCarver.bytes(UInt8.self, count: schedulerBytes) + 64
   guard let traceBytes = traceStorageBytes(processors: processors) else { return nil }
@@ -321,6 +326,7 @@ func establishKernelMemory(
     let regionIndex = carver.take(KernelAddressLayoutIndex.self, count: 1)?.baseAddress,
     let stackSlots = carver.take(KernelStackSlot.self, count: processors * stackSlotsPerProcessor),
     let panicStorage = carver.take(UInt8.self, count: panicBytes)?.baseAddress,
+    let watchdogStorage = carver.take(UInt8.self, count: watchdogBytes)?.baseAddress,
     let schedulerCarve = carver.take(UInt8.self, count: schedulerBytes + 64)?.baseAddress,
     let traceCarve = carver.take(UInt8.self, count: traceBytes + Int(page))?.baseAddress
   else { return nil }
@@ -373,11 +379,14 @@ func establishKernelMemory(
       assignments: UnsafeMutableBufferPointer(rebasing: assignments[0..<inventory.arenaCount]),
       listHeads: heads, cpuAvailability: availability, cpuCount: processors)
   else { return nil }
-  // Every leaf serves ordinary allocation, spread over the processors in
-  // address order so each starts with a contiguous share.
+  // The highest-address leaves form the boot contiguous reserve (MM-237);
+  // all lower leaves serve ordinary allocation. Both classes are spread over
+  // the processors in address order so each starts with a contiguous share.
+  let reserveCount = bootContiguousReserveLeafCount(arenaCount: inventory.arenaCount)
   for arena in 0..<inventory.arenaCount {
     let cpu = Int(UInt64(arena) * UInt64(processors) / UInt64(inventory.arenaCount))
-    guard frames.assign(arena, cpu: cpu, use: .ordinary) else { return nil }
+    let use: ArenaUse = arena + reserveCount >= inventory.arenaCount ? .contiguousReserve : .ordinary
+    guard frames.assign(arena, cpu: cpu, use: use) else { return nil }
   }
 
   // The kernel half (Tarwin §7.6, §13.14): the four startup ranges with the
@@ -409,6 +418,8 @@ func establishKernelMemory(
       frames: frames, regions: regions, stacks: stacks, inventory: inventory,
       processorCount: processors, panicStorage: UInt64(UInt(bitPattern: panicStorage)),
       panicStorageBytes: panicBytes,
+      watchdogStorage: UInt64(UInt(bitPattern: watchdogStorage)),
+      watchdogStorageBytes: watchdogBytes,
       schedulerState: schedulerState,
       traceStorage: traceStorage, traceStorageBytes: traceBytes))
   home.pointee.processors = table

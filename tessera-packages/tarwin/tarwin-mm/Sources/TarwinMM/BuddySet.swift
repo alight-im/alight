@@ -5,6 +5,18 @@ public enum ArenaUse: UInt8, Equatable, Sendable {
   case contiguousReserve = 1
 }
 
+/// The boot contiguous reserve's share of the machine's whole buddy leaves.
+/// Every machine with at least two leaves reserves one so even a small map
+/// can satisfy a contiguous allocation; one leaf in sixteen otherwise keeps
+/// the reserve proportional without consuming memory needed by ordinary
+/// per-CPU allocation. A machine with only one leaf cannot give up its only
+/// ordinary supply, so its reserve is empty and contiguous allocation simply
+/// fails as resource exhaustion.
+public func bootContiguousReserveLeafCount(arenaCount: Int) -> Int {
+  guard arenaCount > 1 else { return 0 }
+  return max(1, arenaCount / 16)
+}
+
 public struct ArenaAssignment {
   fileprivate var cpu = 0
   fileprivate var use = ArenaUse.ordinary

@@ -390,7 +390,8 @@ extension KernelFileContext {
   /// wire's range.
   // Invariant: As `serverRun`.
   func serverControl(
-    _ number: UInt64, _ words: UnsafeBufferPointer<UInt64>, _ found: FileOperand
+    _ number: UInt64, _ words: UnsafeBufferPointer<UInt64>, _ found: FileOperand,
+    source: FileOperand? = nil
   ) -> FileAnswer? {
     let view = found.view
     let context = self
@@ -415,6 +416,17 @@ extension KernelFileContext {
           options: UInt32(truncatingIfNeeded: words[3]), limit: UInt64.max)
         if let error { return .failed(error) }
         if words[3] != 0 { context.modified(view) }
+        return FileAnswer()
+      case TarwinCall.fileClone:
+        // The boundary proved the source handle with Read. The clone is one
+        // volume's operation: a source of another volume copies in the
+        // caller, never across the wire.
+        guard let source, source.view.volume == view.volume, source.view.mount == view.mount
+        else { return .failed(FileCode.unsupported) }
+        let error = mount.volume.cloneFile(
+          destination: found.file, source: source.file, limit: UInt64.max)
+        if let error { return .failed(error) }
+        context.modified(view)
         return FileAnswer()
       default: return .failed(FileCode.unsupported)
       }

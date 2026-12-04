@@ -108,7 +108,7 @@ public struct FsChannel: ~Copyable {
     {
       return false
     }
-    if op == .rename || op == .link {
+    if op == .rename || op == .link || op == .clone {
       if secondary.node == 0 || secondary.volume != volume { return false }
     } else if secondary.node != 0 {
       return false

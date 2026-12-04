@@ -355,7 +355,7 @@ public final class HostFolderVolume: @unchecked Sendable {
       }
       return (.ok, UInt32(bytes.count))
     }
-    let mutating: Set<FsOp> = [.write, .setAttributes, .create, .remove, .rename, .link, .symbolicLink, .setXattr, .removeXattr, .allocate]
+    let mutating: Set<FsOp> = [.write, .setAttributes, .create, .remove, .rename, .link, .symbolicLink, .setXattr, .removeXattr, .allocate, .clone]
     if readOnly && mutating.contains(r.op) { return (.readOnly, 0) }
 
     switch r.op {
@@ -507,6 +507,39 @@ public final class HostFolderVolume: @unchecked Sendable {
       }
       guard ok else { return (Self.status(errno), 0) }
       return reply(le(id(for: path + [n])))
+
+    case .clone:
+      // No shares: `node` is the destination file, `other` the source.
+      // Linux clones by reference with FICLONE where the backing filesystem
+      // can share one copy; where it cannot the answer is unsupported and
+      // the caller copies, exactly the File.clone rule. macOS's clonefile
+      // creates the destination rather than replacing an existing file's
+      // contents atomically, so there is no honest host operation here.
+      guard r.input == 0, r.output == 0, r.offset == 0, let sourcePath = self.path(r.other)
+      else { return (.invalid, 0) }
+      guard let destinationStat = lstat(path) else { return (Self.status(errno), 0) }
+      guard Self.kind(destinationStat).file else { return (.invalid, 0) }
+      guard let sourceStat = lstat(sourcePath) else { return (Self.status(errno), 0) }
+      guard Self.kind(sourceStat).file else { return (.invalid, 0) }
+      #if os(Linux)
+      let destination = openFile(path, O_WRONLY)
+      guard destination >= 0 else { return (Self.status(errno), 0) }
+      defer { close(destination) }
+      let source = openFile(sourcePath, O_RDONLY)
+      guard source >= 0 else { return (Self.status(errno), 0) }
+      defer { close(source) }
+      // FICLONE is _IOW(0x94, 9, int) on every Linux architecture.
+      let rc = ioctl(destination, 0x4004_9409, source)
+      guard rc == 0 else {
+        if errno == ENOSYS || errno == EOPNOTSUPP || errno == EINVAL || errno == EXDEV {
+          return (.unsupported, 0)
+        }
+        return (Self.status(errno), 0)
+      }
+      return (.ok, 0)
+      #else
+      return (.unsupported, 0)
+      #endif
 
     case .link:
       // Input is the exact new name. `node` is the existing regular file

@@ -8,6 +8,7 @@ import TarwinPanicEntry
 import TarwinSched
 import TarwinTime
 import TarwinTrace
+import TarwinWatchdogEntry
 
 // The scheduler stage of the bootstrap (Tarwin §6.7, §12.9, §17).
 //
@@ -109,6 +110,11 @@ struct ProcessorScheduler: ~Copyable {
   /// Nonzero once this processor takes the remote-call interrupt. Written
   /// by this processor, once, with its interrupts masked.
   let answersRemoteCalls = KernelAtomicUInt32(0)
+  /// This processor is idle with its tick stopped and the lockup detector
+  /// has been told (§30.2, PN-015): a processor that neither schedules nor
+  /// takes interrupts by design is not a stalled one. Written only by this
+  /// processor, with its interrupts masked.
+  var idleNotified = false
   /// Shootdown-probe build only: the address the processor's first thread
   /// is to read, and what it read there with bit 8 set.
   let probeAddress = KernelAtomicUInt64(0)
@@ -375,6 +381,10 @@ func reschedule(_ event: BootCPU.Event) -> Bool {
   let previous = scheduler.pointee.current
   guard decision.next < UInt64(kernelThreadLimit) else { schedulerFault(2) }
   let next = Int(decision.next)
+  // A completed decision is the scheduler's heartbeat, switch or no switch.
+  var tickStopped = decision.sliceCounter == nil
+  if case .none = timers {} else { tickStopped = false }
+  noteSchedulingDecision(scheduler, next: next, disarmed: tickStopped)
   guard next != previous else { return true }
   let from = scheduler.pointee.contexts[previous]
   let to = scheduler.pointee.contexts[next]
@@ -385,6 +395,40 @@ func reschedule(_ event: BootCPU.Event) -> Bool {
   traceContextSwitch(previous: decision.previous, next: decision.next)
   archSwitch(save: from, restore: to)
   return true
+}
+
+/// The lockup detector's view of one scheduling pass (§30.2 item 2): the
+/// decision is a heartbeat, and whether the processor is left idle with its
+/// tick stopped starts and ends the exemption of a processor that neither
+/// schedules nor takes interrupts by design. Called from `reschedule` with
+/// interrupts masked, after the decision is known; `disarmed` is whether
+/// the pass left the local timer silent.
+@_semantics("tarwin.context.any")
+func noteSchedulingDecision(
+  _ scheduler: UnsafeMutablePointer<ProcessorScheduler>, next: Int, disarmed: Bool
+) {
+  let cpu = UInt32(currentProcessorIndex())
+  let now = schedulerMonotonicNow()
+  tarwinWatchdogNoteScheduled(cpu, now)
+  if next == 0 && disarmed {
+    if !scheduler.pointee.idleNotified {
+      tarwinWatchdogCPUEnterIdle(cpu)
+      scheduler.pointee.idleNotified = true
+    }
+  } else if scheduler.pointee.idleNotified {
+    tarwinWatchdogCPUExitIdle(cpu, now)
+    scheduler.pointee.idleNotified = false
+  }
+}
+
+/// The timer interrupt's watchdog duty (§30.2 item 2, PN-029): stamp the
+/// interrupt heartbeat, check this processor's scheduling and its
+/// neighbour's interrupts, with the interrupted frame for a lockup panic's
+/// capture. Called from the architecture's timer-interrupt dispatch on the
+/// exception stack, interrupts masked.
+@_semantics("tarwin.context.any")
+func watchdogTimerDuty(frame: UnsafeRawPointer) {
+  tarwinWatchdogTimerInterrupt(UInt32(currentProcessorIndex()), schedulerMonotonicNow(), frame)
 }
 
 /// Sleep the running thread for at least `nanoseconds` of the boot clock.
@@ -566,6 +610,7 @@ func startScheduler(_ record: UnsafeMutablePointer<BootRecord>) {
   // The interrupt interface is ready and nothing of the heap's large range
   // exists yet for this processor to have cached.
   scheduler.pointee.answersRemoteCalls.storeRelease(1)
+  tarwinWatchdogCPUOnline(0, schedulerMonotonicNow())
   guard reschedule(.poll) else { return }
   kernelLog(.sched, .info, "boot processor idle thread")
   // The idle thread (§12.7): every wake-up is an interrupt, and an
@@ -624,9 +669,10 @@ func runProcessorScheduler() {
   guard
     scheduler.pointee.queue.pointee.start(
       counter: archCounter(), frequency: machine.pointee.frequency,
-      initialContext: UInt64(processorThreadID)),
-    reschedule(.poll)
+      initialContext: UInt64(processorThreadID))
   else { return }
+  tarwinWatchdogCPUOnline(UInt32(currentProcessorIndex()), schedulerMonotonicNow())
+  guard reschedule(.poll) else { return }
   archUnmaskInterrupts()
   while true { archWaitForInterrupt() }
 }
@@ -667,6 +713,28 @@ private func processorThread() -> Never {
   guard let scheduler = processorScheduler() else { schedulerFault(26) }
   scheduler.pointee.reported.storeRelease(1)
   wakeKernelThread(processor: 0, startupThreadID)
+  #if TARWIN_KERNEL_LOCKUP_PROBE
+    // Conformance build only (boot-check.sh lockup): once the machine is
+    // up, processor 1 masks its interrupts and never runs one again. It is
+    // not idle, so the lockup detector keeps watching it, and within the
+    // hard-lockup interval a healthy neighbour's timer interrupt finds
+    // that it has taken no interrupts and panics the kernel
+    // (§30.2 item 2). The boot after the reset finds the record and wedges
+    // nothing.
+    if currentProcessorIndex() == 1, !previousPanicRecorded() {
+      while true {
+        let token = archMaskInterrupts()
+        let up = bootRecord().map {
+          $0.pointee.stage.rawValue >= BootStage.processors.rawValue
+        } ?? false
+        archRestoreInterrupts(token)
+        if up { break }
+        _ = archCounter()
+      }
+      _ = archMaskInterrupts()
+      while true { _ = archCounter() }
+    }
+  #endif
   #if TARWIN_KERNEL_PREEMPT_PROBE
     // Conformance build only (boot-check.sh preempt): this processor's own
     // pair of threads that never yield.
@@ -770,6 +838,18 @@ private func kernelStartupThread() -> Never {
         guardPage.pointee = 1
       }
     #endif
+  #endif
+  #if TARWIN_KERNEL_LOCKUP_PROBE
+    // Conformance build only (boot-check.sh lockup): the boot processor's
+    // timer keeps firing once a second. Every other healthy processor is
+    // idle with its tick stopped, so without these wake-ups no timer
+    // interrupt would ever run the hard-lockup check that finds
+    // processor 1.
+    while true {
+      let lockupToken = archMaskInterrupts()
+      sleepRunningThread(nanoseconds: 1_000_000_000)
+      archRestoreInterrupts(lockupToken)
+    }
   #endif
   sleepForever()
 }

@@ -718,6 +718,7 @@
           frame: frame, pc: link.pointee, address: UInt64(interrupt), syndrome: syndrome)
         return
       }
+      watchdogTimerDuty(frame: UnsafeRawPointer(frame))
       timerInterrupt(number: UInt64(interrupt))
       ArmGICGroup1InterruptIO.finish(interrupt)
     case .systemCall, .machineCheck, .enableExtendedVector, .userFault, .kernelPanic:
