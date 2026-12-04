@@ -75,6 +75,17 @@ struct SoftRebootMemoryTests {
       SoftRebootLayout(
         reserved: PhysicalExtent(base: 0x100_0000, length: 0x4000), bootSetSize: 0x2000,
         mapEntries: 1, pageSize: 4096) == nil)
+    // Impossible large-page geometry is refused by checked arithmetic: the
+    // translation-table size alone would pass 2^64 here.
+    let hugePage = UInt64(1) << 44
+    #expect(
+      SoftRebootLayout(
+        reserved: PhysicalExtent(base: hugePage, length: hugePage), bootSetSize: 4096,
+        mapEntries: 1, pageSize: hugePage, translationPages: 1 << 20) == nil)
+    // A wrapped extent is invalid input, not memory that overlaps low pages.
+    #expect(
+      !PhysicalExtent(base: UInt64.max - 7, length: 16).overlaps(
+        PhysicalExtent(base: 0, length: 16)))
   }
 
   @Test func kernelPlacementIsAlignedInsideTheKernelSpaceAndFollowsTheSlide() throws {

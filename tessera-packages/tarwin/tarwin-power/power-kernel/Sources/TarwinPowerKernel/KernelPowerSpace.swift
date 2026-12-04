@@ -120,6 +120,15 @@ public protocol PowerCallMachine: CallMachine {
   /// register or firmware-fast-channel operation and the cluster serialization
   /// is taken inside the thermal lock, never the other way round.
   func powerApplyThermalState(_ evaluation: ThermalZoneEvaluation)
+  /// Read the current temperature of one firmware thermal zone, in
+  /// millidegrees Celsius, or nil when its sensor is unavailable. `zone` is
+  /// the registry identifier answered by `registerFirmwareZone` and `owner`
+  /// the kernel/firmware authority the composition registered with it; the
+  /// implementation owns the map from either to the board's sensor channel.
+  /// Called with the thermal lock held, so this is a bounded non-sleeping
+  /// register or firmware-fast-channel read and never reenters the thermal
+  /// space. A nil answer is fail-closed: the zone's previous sample ages out.
+  func powerReadThermalSensor(zone: UInt64, owner: UInt64) -> Int?
   /// Register a declared wake source if `owner` is a live process entitled
   /// by the device composition to declare `kind` for `device` (Tarwin §26.2,
   /// DeviceKit.md section 16.4): for an interrupt, the driver of a
@@ -225,6 +234,12 @@ extension PowerCallMachine {
   public func powerSleepParkBootCPU(_ mode: SleepMode, token: UInt64, wake: TimerWakePlan) {}
   public func powerSleepFinishMemorySelfRefresh() {}
   public func powerSleepResumeSecondaryCPUs() {}
+}
+
+extension PowerCallMachine {
+  /// No sensor channel: the firmware zone's old sample ages out and the
+  /// thermal evaluation fails closed instead of inventing a temperature.
+  public func powerReadThermalSensor(zone: UInt64, owner: UInt64) -> Int? { nil }
 }
 
 extension PowerCallMachine {

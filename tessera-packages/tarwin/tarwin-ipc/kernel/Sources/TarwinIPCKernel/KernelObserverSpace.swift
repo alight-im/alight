@@ -21,8 +21,8 @@ public struct ObserverBucket: ~Copyable {
 public struct ObserverRecord: ~Copyable {
   // Serializes arming and delivery on the object's list.
   fileprivate let lock = KernelSpinLock()
-  // Under the lock: the list is initialized and holds a reference to the
-  // object at `header`.
+  // Under the lock: the list at the same index is bound and holds a
+  // reference to the object at `header`.
   fileprivate var live = false
   fileprivate var header: UnsafePointer<ObjectHeader>? = nil
   // Written under the lock of the koid's bucket; zero while the record is
@@ -117,7 +117,9 @@ public struct KernelObserverSpace: ~Copyable, @unchecked Sendable {
   /// All storage is the caller's, pinned for the life of the space and
   /// reached only through it. For `n` observed objects: `records` and
   /// `lists` hold `n` each, `slots` holds `n * observersPerObject` and
-  /// `index` has a power-of-two count. All of it may be uninitialized.
+  /// `index` has a power-of-two count. All of it may be uninitialized; the
+  /// initializer fills every list position with an empty initialized list
+  /// before the space can bind one.
   // Invariant: The caller's promise above, taken once. Every slab index
   // written below is inside the count just checked.
   @_semantics("tarwin.context.any")
@@ -143,6 +145,7 @@ public struct KernelObserverSpace: ~Copyable, @unchecked Sendable {
     }
     freeHead.store(0, ordering: .relaxed)
     for bucket in 0..<buckets.count { buckets.initialize(bucket, to: ObserverBucket()) }
+    for list in 0..<lists.count { lists.initialize(list, to: SignalObservers()) }
   }
 
   /// Objects that have an observer list.
@@ -216,6 +219,7 @@ public struct KernelObserverSpace: ~Copyable, @unchecked Sendable {
     unsafe records[slot].header = nil
     if records[slot].live {
       records[slot].live = false
+      lists[slot] = SignalObservers()
       live.wrappingSubtract(1, ordering: .relaxed)
     }
     return unsafe held
@@ -293,8 +297,8 @@ public struct KernelObserverSpace: ~Copyable, @unchecked Sendable {
       }
       unsafe records[slot].header = header
       let per = Self.observersPerObject
-      lists.initialize(
-        slot, to: unsafe SignalObservers(object: header, storage: slots.region(slot * per, per)))
+      lists[slot] = unsafe SignalObservers(
+        object: header, storage: slots.region(slot * per, per))
       records[slot].live = true
       live.wrappingAdd(1, ordering: .relaxed)
     }

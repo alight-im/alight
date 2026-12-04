@@ -16,6 +16,7 @@ private final class X64CPU: X64LazyTileHardware {
   var data = [UInt8](repeating: 0, count: 8192)
   var faults = 0
   var controlWrites = 0
+  var failPublish = false
 
   init(layout: X64LazyAMXStorageLayout) { self.layout = layout }
 
@@ -30,6 +31,7 @@ private final class X64CPU: X64LazyTileHardware {
 
   func publishUserAccess(_ access: X64UserVectorAccessMask) -> Bool {
     controlWrites += 1
+    guard !failPublish else { return false }
     armed = !access.contains(.amx)
     return true
   }
@@ -198,6 +200,21 @@ final class X64LazyTileTests: XCTestCase {
     XCTAssertNil(Port(
       hardware: cpu, storage: areas, layout: layout,
       initial: LazyVectorArea(address: give(areas, 9).address, count: 4096)))
+  }
+
+  func testARefusedFirstUseControlWriteIsReported() {
+    let cpu = X64CPU(layout: layout)
+    let areas = Areas()
+    var heart = heart(cpu, areas)
+    twoThreads(&heart)
+    _ = give(areas, 1)
+    cpu.failPublish = true
+
+    XCTAssertEqual(heart.extendedVectorFirstUse(.amx, thread: 1, now: clock), .refused)
+    XCTAssertEqual(heart.extendedVectorSaveMask(of: 1), 0)
+    XCTAssertTrue(heart.machine.port.stateLost)
+    XCTAssertTrue(cpu.armed)
+    XCTAssertFalse(cpu.userFillTiles(1))
   }
 
   func testTheTrapControlIsWrittenOnlyWhenOwnershipChanges() {

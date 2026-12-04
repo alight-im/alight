@@ -339,6 +339,37 @@ final class ArmLazyVectorTests: XCTestCase {
     XCTAssertEqual(cpu.accessWrites, settled + 1)
   }
 
+  func testAFailedFirstUseCopyIsReportedAndDoesNotEnterTheMask() {
+    let cpu = ArmCPU(sveBytes: 64, streamingBytes: 32)
+    let areas = Areas()
+    let lengths = lengths()
+    var heart = heart(cpu, areas, lengths)
+    twoThreads(&heart)
+    give(areas, sve, 1, lengths)
+    cpu.failRestoreSVE = true
+
+    XCTAssertEqual(heart.extendedVectorFirstUse(.sve, thread: 1, now: clock), .refused)
+    XCTAssertEqual(heart.extendedVectorSaveMask(of: 1), 0)
+    XCTAssertTrue(heart.machine.port.stateLost)
+    XCTAssertEqual(cpu.access, .ordinaryFloatingPoint)
+  }
+
+  func testARefusedSMEControlResetIsReported() {
+    let cpu = ArmCPU(sveBytes: 64, streamingBytes: 32)
+    let areas = Areas()
+    let lengths = lengths()
+    var heart = heart(cpu, areas, lengths)
+    twoThreads(&heart)
+    give(areas, sme, 1, lengths)
+    cpu.svcr = 1
+    cpu.failSetStatusControl = true
+
+    XCTAssertEqual(heart.extendedVectorFirstUse(.sme, thread: 1, now: clock), .refused)
+    XCTAssertEqual(heart.extendedVectorSaveMask(of: 1), 0)
+    XCTAssertTrue(heart.machine.port.stateLost)
+    XCTAssertEqual(cpu.access, .ordinaryFloatingPoint)
+  }
+
   /// A full resident set of threads that all own SVE at the architecture's
   /// longest vector, rotated: a switch copies two images and looks two
   /// areas up, whatever the number of threads.

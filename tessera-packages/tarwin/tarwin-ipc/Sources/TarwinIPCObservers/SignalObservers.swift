@@ -45,8 +45,8 @@ public struct ObserverSlot {
 /// mutation with its observer lock. Store only non-reusable KOIDs/tokens for
 /// ports: a wait cannot keep the last port handle or event-pair end alive.
 public struct SignalObservers: ~Copyable {
-  private let object: UnsafePointer<ObjectHeader>
-  private let slots: UnsafeMutableBufferPointer<ObserverSlot>
+  private var object: UnsafePointer<ObjectHeader>?
+  private var slots: UnsafeMutableBufferPointer<ObserverSlot>
   private var first = -1, last = -1, free: Int
   public private(set) var count = 0
   /// The generation the next armed observer carries in its operation's
@@ -56,6 +56,22 @@ public struct SignalObservers: ~Copyable {
   /// callbacks of their operations seeds it from one counter of its own
   /// before each arming, which makes the order hold across lists as well.
   public var generation: UInt64 = 1
+
+  /// An empty value for initialized fixed storage. Owners of a slab fill
+  /// every position with one before use, then replace it with a bound list;
+  /// no position is ever uninitialized or deinitialized while the slab lives.
+  public init() {
+    object = nil
+    slots = UnsafeMutableBufferPointer(start: nil, count: 0)
+    free = -1
+  }
+
+  /// The object a live list evaluates. Every public operation is called only
+  /// on a bound list, under its observer lock.
+  private var boundObject: UnsafePointer<ObjectHeader> {
+    guard let object else { preconditionFailure("observer list used while unbound") }
+    return object
+  }
 
   /// At most 256 slots: the attachment names a slot in eight bits.
   public init(
@@ -113,7 +129,7 @@ public struct SignalObservers: ~Copyable {
     case .wrongType: return .wrongType
     case .accessDenied: return .denied
     case .found(let ref):
-      let same = ref.header == object
+      let same = ref.header == boundObject
       ref.drop { _ in preconditionFailure("lost locked source") }
       guard same else { return .invalidHandle }
     }
@@ -128,7 +144,7 @@ public struct SignalObservers: ~Copyable {
     }
     guard free >= 0 else { return .limit }
     let i = free
-    let id = object.pointee.koid
+    let id = boundObject.pointee.koid
     guard
       let reservation = ports.withPort(
         port,
@@ -147,7 +163,7 @@ public struct SignalObservers: ~Copyable {
     slots[i].operation = op
     slots[i].mode = mode
     slots[i].mask = mask
-    let signals = object.pointee.signals
+    let signals = boundObject.pointee.signals
     slots[i].previous = signals & mask
     if prev < 0 { first = i } else { slots[prev].next = i }
     last = i
@@ -175,13 +191,13 @@ public struct SignalObservers: ~Copyable {
     case .wrongType: return SignalRingArmResult(status: .wrongType, wake: 0)
     case .accessDenied: return SignalRingArmResult(status: .denied, wake: 0)
     case .found(let ref):
-      let same = ref.header == object
+      let same = ref.header == boundObject
       ref.drop { _ in preconditionFailure("lost locked source") }
       guard same else { return SignalRingArmResult(status: .invalidHandle, wake: 0) }
     }
     guard free >= 0 else { return SignalRingArmResult(status: .limit, wake: 0) }
     let i = free
-    let id = object.pointee.koid
+    let id = boundObject.pointee.koid
     guard
       let op = queue.reserve(
         object: id, key: key, kind: 1, owner: owner, repeating: mode != .once,
@@ -195,7 +211,7 @@ public struct SignalObservers: ~Copyable {
     slots[i].operation = op
     slots[i].mode = mode
     slots[i].mask = mask
-    let signals = object.pointee.signals
+    let signals = boundObject.pointee.signals
     slots[i].previous = signals & mask
     if prev < 0 { first = i } else { slots[prev].next = i }
     last = i
@@ -273,7 +289,7 @@ public struct SignalObservers: ~Copyable {
   }
 
   public mutating func changed<P: SignalPorts & ~Copyable>(at now: UInt64, ports: inout P) {
-    let signals = object.pointee.signals
+    let signals = boundObject.pointee.signals
     var i = first
     while i >= 0 {
       let next = slots[i].next
@@ -299,7 +315,7 @@ public struct SignalObservers: ~Copyable {
     _ op: PortOperation, port: UInt64, at now: UInt64, ports: inout P
   ) {
     guard let i = index(of: op, port: port) else { return }
-    if !evaluate(i, signals: object.pointee.signals, now: now, ports: &ports) {
+    if !evaluate(i, signals: boundObject.pointee.signals, now: now, ports: &ports) {
       remove(i)
     }
   }

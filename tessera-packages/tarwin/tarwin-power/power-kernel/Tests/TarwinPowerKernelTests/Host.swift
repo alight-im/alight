@@ -92,6 +92,9 @@ final class Host: @unchecked Sendable {
   private(set) var powerEvents: [PowerStateEvent] = []
   private(set) var sleepFollowUps: [SleepFollowUp] = []
   private(set) var programmedMaximums: [Int: UInt64] = [:]
+  var firmwareTemperatures: [UInt64: Int] = [:]
+  var firmwareTemperature: Int?
+  private(set) var firmwareSensorReads: [(zone: UInt64, owner: UInt64)] = []
   private(set) var pollingGranted: [(process: UInt64, cpu: UInt32)] = []
   private(set) var pollingRevoked: [(process: UInt64, cpu: UInt32)] = []
   private(set) var audits: [WakeHolder] = []
@@ -142,7 +145,7 @@ final class Host: @unchecked Sendable {
     locks lockLimit: Int = 8, alarms alarmLimit: Int = 8, objects objectPool: Int? = nil,
     threads: Int = 8, cpus: Int = 8, userWords: Int = 64, processes: Int = 8,
     policy: WakeLockPolicy = Host.policy(), zones zoneLimit: Int = 8,
-    clusters clusterCount: Int = 2, form: MachineForm = .desktop,
+    polls pollLimit: Int? = nil, clusters clusterCount: Int = 2, form: MachineForm = .desktop,
     wakeSources sourceLimit: Int = 8, standby: Bool = false
   ) {
     ends = Array(repeating: nil, count: threads)
@@ -252,10 +255,22 @@ final class Host: @unchecked Sendable {
     while ownerCount < zoneLimit { ownerCount *= 2 }
     let owners = slab(Int.self, ownerCount)
     owners.initialize(repeating: -1)
+    let firmwarePollLimit = pollLimit ?? zoneLimit
+    let pollSlots = slab(ThermalPollSlot.self, firmwarePollLimit)
+    pollSlots.initialize(repeating: ThermalPollSlot())
+    var pollBucketCount = 1
+    while pollBucketCount < firmwarePollLimit { pollBucketCount *= 2 }
+    let pollZoneBuckets = slab(Int.self, pollBucketCount)
+    pollZoneBuckets.initialize(repeating: -1)
+    let pollOwnerBuckets = slab(Int.self, pollBucketCount)
+    pollOwnerBuckets.initialize(repeating: -1)
     let zones = UnsafeMutablePointer<KernelThermalState>.allocate(capacity: 1)
     storage.append(UnsafeMutableRawPointer(zones))
     zones.initialize(
-      to: KernelThermalState(zones: ThermalZones(slots: zoneSlots, ownerBuckets: owners)!))
+      to: KernelThermalState(
+        zones: ThermalZones(slots: zoneSlots, ownerBuckets: owners)!,
+        polls: ThermalPoll(
+          slots: pollSlots, zoneBuckets: pollZoneBuckets, ownerBuckets: pollOwnerBuckets)!))
     thermal.initialize(to: KernelThermalSpace(state: zones, form: form))
 
     let allowanceSlots = slab(PollingAllowanceSlot.self, cpus)
@@ -662,6 +677,12 @@ final class Host: @unchecked Sendable {
           return true
         }
       }
+    }
+    func powerReadThermalSensor(zone: UInt64, owner: UInt64) -> Int? {
+      host.record {
+        if $0.recording { $0.firmwareSensorReads.append((zone: zone, owner: owner)) }
+      }
+      return host.read { $0.firmwareTemperatures[zone] ?? $0.firmwareTemperature }
     }
 
     /// The test plane: device 0 depends on 1 depends on 2, so a shutdown
