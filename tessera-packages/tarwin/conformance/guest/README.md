@@ -376,12 +376,14 @@ without translation, so these checks observe the publication the fault entry
 returns and the bytes and tags of the frames behind it.
 
 The Loader and code signing cases run the kernel's loader (`TarwinLoader`)
-over a signed native image the guest carries as data: the signed initial
-process of the loader's interoperability boot set
-(`tarwin-loader/w0/Tests/TarwinW0Tests/InteropW1/TEST-ONLY.TIR`), which
-`build.sh` extracts with the loader's own host program and links in with the
-root certificate of its chain (`boot/loader-fixture.S`). The cases pin that
-certificate as their only trust anchor.
+over a signed native image of the machine the guest runs on. On aarch64 that
+is the signed initial process of the loader's interoperability boot set
+(`tarwin-loader/w0/Tests/TarwinW0Tests/InteropW1/TEST-ONLY.TIR`); on x64 and
+rv64 it is the machine's signed probe fixture, written at guest-build time by
+`tarwin-loader`'s `probe-fixture` host tool only after the kernel loader
+admits it under its pinned root. `build.sh` links the selected image and the
+root certificate of its chain into the guest (`boot/loader-fixture.S`). The
+cases pin that certificate as their only trust anchor.
 
 | Key | What the machine does |
 | --- | --- |
@@ -392,13 +394,12 @@ certificate as their only trust anchor.
 | `loader.train-target` | The image is refused on an earlier train than it was built for, on a CPU missing one or all of its target's features, and as an image of another instruction set; a tampered image is refused for its signature whatever else is wrong. |
 | `loader.trust-state` | The kernel's trust state (`KernelImageTrust`) judges the image: refused with no root enrolled, by the class its root is enrolled as and developer mode, admitted under a release root, and refused once a revocation list naming its build identifier is installed; a list that forgets a revocation is not installed and a certified installation enrolls no user platform key. Loads through the image catalog judge the image once per epoch: enrolling or withdrawing a root, developer mode, a revocation list and another day each make the next load judge again, and a change that changes nothing does not. A judgement takes its workspace in one block and returns it, and without memory says nothing of the image. |
 
-The fixture is an aarch64 image. On x64 and rv64 the same loader code judges
-that aarch64 image, so those machines prove the admission logic on their
-instruction set, not the admission of an image of their own; only
-`loader.relocations` uses each machine's own relocation form. No process is
-created and no page table is written: a page-in is the loader's check of a
-frame the case owns. On aarch64 the instruction key is installed and enabled
-only around each PACIA or AUTIA, so the rest of the image runs unsigned.
+Every machine therefore proves admission of an image of its own instruction
+set, and `loader.relocations` uses the machine's own relocation form. No
+process is created and no page table is written: a page-in is the loader's
+check of a frame the case owns. On aarch64 the instruction key is installed
+and enabled only around each PACIA or AUTIA, so the rest of the image runs
+unsigned.
 
 The Trace cases run `TarwinTrace` (§28) on the machine. Every ring lies
 between two guard pages the kernel is never told about, is written through

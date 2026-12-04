@@ -149,7 +149,7 @@ extended-vector state) and two native Time cases (the published clock page and
 architectural timer delivery), the three Allocator cases, the seven Memory
 cases, the Probes cases (verifier positive and negative, hook semantics,
 map and ring behavior, helper isolation, measured native-probe overhead
-and the eight hook types), the five Loader and code signing cases, six
+and the eight hook types), the six Loader and code signing cases, six
 Trace cases and `boot.ab-fallback` of the Boot and update suite (`sh
 conformance/check-boot-guest.sh`: the §6.5 slot selection, confirmation,
 arming and refusal charge over a protected variable in guest memory that

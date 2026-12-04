@@ -3,8 +3,8 @@
 // code so no host cryptography library is needed.
 //
 // The keys come from fixed public labels, so they protect nothing. The root
-// exists only as the pin a probe guest is linked with; no installation, trust
-// store or other harness may enroll it.
+// exists only as the pin an on-target loader test guest is linked with; no
+// installation or production trust store may enroll it.
 import TarwinSecurity
 
 func sha256(_ bytes: [UInt8]) -> [UInt8] {
