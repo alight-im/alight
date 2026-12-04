@@ -9,6 +9,8 @@ records the exact stage each boot stops at.
     bash ./run.sh --record        # rewrite boundaries.tsv from what the boots did
     bash ./run.sh --keep x64      # keep the work directory (console captures, logs)
     bash ./run.sh --only=shootdown-probe aarch64   # one configuration, with its prerequisites
+    bash ./validate-section6.sh <work>             # the whole section 6 validation matrix
+    bash ./validate-section6.sh <work> --print-plan --only=handoff x64
 
 `--only` may be repeated or take a comma-separated list. A selected boot
 still builds what it depends on (the signed W0 set for the guest boots, the
@@ -27,6 +29,21 @@ meet section 5.1.
 `run.sh` fails when a boot stops anywhere other than its recorded boundary:
 earlier is a regression, later means the record is out of date and is
 rewritten with `--record` in the same request as the change that moved it.
+
+`validate-section6.sh` is the one-command matrix for the whole boot section.
+It snapshots the tree once, then runs the boundary boots above, the handoff
+scenarios, the slot scenarios and the soft-reboot probe for the selected
+architectures. Its `--only` areas are `boot-chain`, `handoff`, `slots` and
+`soft-reboot`; `--print-plan` prints the matrix rows selected without
+starting a machine. Every row ends in `<work>/section6-validation.tsv` as
+`passed`, `failed`, `no-verdict` or `implementation-boundary`. The two
+current matrix boundaries are exact implementation boundaries, not skips:
+the x64 UEFI handoff and slot scenarios cannot be built because tarboot's
+boot-path test kernel has no x64 entry, and the rv64 UEFI scenarios cannot
+be built because tarboot's platform stand-in exists for aarch64 only. The
+validator exits 1 when a runnable owner suite contradicts the implementation,
+2 when tools, firmware or the tree prevented a verdict, and 0 when every
+runnable validation passed with the boundaries recorded.
 
 ## What runs
 
