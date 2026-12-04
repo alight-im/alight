@@ -67,4 +67,4 @@ probe_clock_page:
     .section .bss.clock_page, "aw", %nobits
     .balign 4096
 clock_page:
-    .space 4096
+    .space 8192

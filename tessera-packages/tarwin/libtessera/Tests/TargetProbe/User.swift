@@ -8,6 +8,7 @@ import LibTesseraNative
 import LibTesseraTarwin
 import Synchronization
 import TarwinABI
+import TarwinRandomCore
 import TarwinTime
 
 @_extern(c, "outside_call") func outsideCallStub(_ number: UInt64, _ argument: UInt64)
@@ -636,15 +637,38 @@ func clockChecks(_ kernel: inout Kernel, passed: inout UInt64) -> UInt64 {
     bootBefore >= after, bootBefore <= bootAsked, bootAsked <= bootAfter,
     kernel.gate.entries == entries + 2
   else { return 95 }
-  // Nobody set the wall clock, so the page cannot answer Realtime and the
-  // kernel is asked; this kernel has no such clock and says so. A CPU clock
-  // is never the page's.
+  // Nobody set the wall clock, so the page cannot answer Realtime. That is
+  // the page clock's unavailable state, answered locally rather than by a
+  // trap (LT-049). A CPU clock is never the page's, so it is the one clock
+  // here still asked of the kernel; this kernel has no such clock and says
+  // so.
   guard time.read(.realtime) == nil, time.read(.threadCpu) == nil,
     (try? kernel.timeRead(.realtime, page: time)) == nil,
     (try? kernel.timeRead(.threadCpu, page: time)) == nil,
-    kernel.gate.entries == entries + 4
+    kernel.gate.entries == entries + 3
   else { return 96 }
   passed = before
+  return 0
+}
+
+
+/// Section 31 "Random": the machine's generation comes from the shared
+/// generation page with no system call. The kernel half wrote the page with
+/// the independent constants of `Published`; agreement is the reader's test.
+func generationChecks(_ kernel: inout Kernel) -> UInt64 {
+  let entries = kernel.gate.entries
+  guard
+    let page = GenerationPage(
+      page: UnsafeRawBufferPointer(
+        start: UnsafeRawPointer(bitPattern: UInt(imageAddress() + Published.generationPageOffset)),
+        count: Published.generationPageBytes))
+  else { return 8 }
+  let expected = RandomEpoch.virtualMachine(
+    low: Published.generationLow, high: Published.generationHigh)
+  for _ in 0..<1_000 {
+    guard page.current() == expected else { return 9 }
+  }
+  guard kernel.gate.entries == entries else { return 9 }
   return 0
 }
 
@@ -710,6 +734,10 @@ public func userMain(_ first: UInt64, _ kernelAddress: UInt64, _ unmappedAddress
   var t0: UInt64 = 0
   let failedClock = clockChecks(&kernel, passed: &t0)
   guard failedClock == 0 else { stop(failedClock) }
+
+  // 5b. The machine generation, from its shared page without the kernel.
+  let failedGeneration = generationChecks(&kernel)
+  guard failedGeneration == 0 else { stop(failedGeneration) }
 
   // 6. Log.write has seven words: more than six, so LibTessera passes them
   // in the argument block the kernel copies from this process.
