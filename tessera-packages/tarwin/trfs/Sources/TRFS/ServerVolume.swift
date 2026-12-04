@@ -279,6 +279,11 @@ public struct ServerVolume<Link: FsServerLink>: ~Copyable {
         return .failure(.unmounted)
       }
       if let destination, !link.grant(destination) {
+        // The input grant was already made. Nothing has been published, so
+        // the session cannot retire it later; withdraw it before ending the
+        // volume rather than leaving the server with access to a stage that
+        // no outstanding request owns.
+        if let source { _ = link.revoke(input: source.id, output: 0) }
         disconnect()
         return .failure(.unmounted)
       }

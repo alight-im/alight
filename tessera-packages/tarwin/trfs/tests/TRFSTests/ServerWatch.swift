@@ -168,6 +168,7 @@ private final class WatchServerLink: FsServerLink {
   let output: UnsafeMutableRawBufferPointer
   let watch: UnsafeMutableRawBufferPointer
   var granted: [UInt64: FsShare] = [:]
+  var refusedGrants: Set<UInt64> = []
   var events: [Event] = []
   var overflows = 0
   var live = true
@@ -183,7 +184,7 @@ private final class WatchServerLink: FsServerLink {
   }
 
   func grant(_ share: FsShare) -> Bool {
-    guard live else { return false }
+    guard live, !refusedGrants.contains(share.id) else { return false }
     granted[share.id] = share
     return true
   }
@@ -262,6 +263,22 @@ private func withServerVolume(
 }
 
 final class ServerWatchTests: XCTestCase {
+  func testRefusedOutputGrantWithdrawsTheInputStage() throws {
+    try withServerVolume { volume, server, link in
+      link.refusedGrants.insert(2)
+      let result = [UInt8]("file".utf8).withUnsafeBytes {
+        volume.create(in: volume.root, name: $0, directory: false)
+      }
+      guard case .failure(.unmounted) = result else {
+        XCTFail("a refused output grant must end the volume: \(result)")
+        return
+      }
+      XCTAssertNil(link.granted[1], "the already granted input stage was not withdrawn")
+      XCTAssertFalse(server.seen.contains { $0.op == .create }, "no request reached the server")
+      XCTAssertTrue(volume.lost)
+    }
+  }
+
   func testMintingAWatchArmsTheLazyServerSubscription() throws {
     try withServerVolume { volume, server, _ in
       let backing = UnsafeMutableRawBufferPointer.allocate(byteCount: 256, alignment: 8)
