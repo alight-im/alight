@@ -62,12 +62,12 @@ boot-chain	qemu	rv64	run	boundary-boots
 handoff	soc	aarch64	run	tarboot-boot-path-test-kernel
 handoff	soc	rv64	run	tarboot-boot-path-test-kernel
 handoff	uefi	aarch64	run	tarboot-boot-path-test-kernel
-handoff	uefi	x64	boundary	tarboot-boot-path-test-kernel-has-no-x64-entry
+handoff	uefi	x64	run	tarboot-boot-path-test-kernel
 handoff	uefi	rv64	boundary	tarboot-platform-stand-in-has-no-rv64-target
 slots	soc	aarch64	run	tarboot-boot-path-test-kernel
 slots	soc	rv64	run	tarboot-boot-path-test-kernel
 slots	uefi	aarch64	run	tarboot-boot-path-test-kernel
-slots	uefi	x64	boundary	tarboot-boot-path-test-kernel-has-no-x64-entry
+slots	uefi	x64	run	tarboot-boot-path-test-kernel
 slots	uefi	rv64	boundary	tarboot-platform-stand-in-has-no-rv64-target
 soft-reboot	probe	aarch64	run	probe-composition-not-production-chain
 soft-reboot	probe	x64	run	probe-composition-not-production-chain
@@ -116,22 +116,14 @@ case_target_listed() {  # <file> <target>
 # capability probes only; they build nothing and never substitute harness
 # code for tarboot's test kernel or platform stand-in.
 boundary_current() {  # <detail>
-    local detail=$1 tarboot common entry platform recovery_build recovery_x64 recovery_run recovery_dir candidate
+    local detail=$1 tarboot platform recovery_build recovery_x64 recovery_run recovery_dir candidate
     tarboot=$here/../../tarboot
-    common=$tarboot/soc/qemu/common.sh
-    entry=$tarboot/soc/qemu/kernel/Entry.S
     platform=$tarboot/uefi/qemu/platform/build.sh
     recovery_build=$here/../../tarwin-panic/recovery/RecoveryBootSet/build.sh
     recovery_x64=$here/../../tarwin-panic/recovery/RecoveryBootSet/x64/Entry.S
     recovery_run=$here/../../tarwin-panic/recovery/RecoveryBootSet/run.sh
     recovery_dir=$here/../../tarwin-panic/recovery/RecoveryBootSet
     case "$detail" in
-        tarboot-boot-path-test-kernel-has-no-x64-entry)
-            [[ -f $common && -f $entry ]] || return 2
-            if case_target_listed "$common" x64 || grep -q '__x86_64__' "$entry"; then
-                return 1
-            fi
-            ;;
         tarboot-platform-stand-in-has-no-rv64-target)
             [[ -f $platform ]] || return 2
             if case_target_listed "$platform" rv64; then

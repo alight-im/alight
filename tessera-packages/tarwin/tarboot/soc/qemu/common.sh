@@ -9,7 +9,9 @@
 # the test kernel unless another signed image is named. `image <role>
 # <static link> <output>` links and signs one image.
 #
-# TARBOOT_ARCH names the architecture, aarch64 (the default) or rv64.
+# TARBOOT_ARCH names the architecture, aarch64 (the default), rv64 or x64.
+# x64 is the UEFI chain: there is no raw payload for it, so only the
+# Embedded Swift modules the test kernel imports are compiled here.
 tarwin=$(cd "$here/../../.." && pwd)
 arch=${TARBOOT_ARCH:-aarch64}
 case $arch in
@@ -18,7 +20,9 @@ case $arch in
   rv64) triple=riscv64-none-none-eabi asmtriple=riscv64-unknown-elf
     machine_flags="-Xcc -mstrict-align -Xcc -march=rv64gc_zicfilp1p0 -Xcc -menable-experimental-extensions -Xcc -fcf-protection=branch -Xcc -mabi=lp64d -Xcc -mcmodel=medany -Xcc -mno-relax -Xllvm -max-jump-table-size=0"
     assemble="-march=rv64gc -mabi=lp64d -mno-relax" ;;
-  *) echo "common.sh: no raw payload for $arch" >&2; exit 2 ;;
+  x64) triple=x86_64-unknown-none-elf asmtriple=x86_64-unknown-none-elf
+    machine_flags= assemble= ;;
+  *) echo "common.sh: no test kernel for $arch" >&2; exit 2 ;;
 esac
 openssl=${OPENSSL:-openssl}
 swiftc=${EMBEDDED_SWIFTC:-$(command -v swiftc)}
@@ -42,8 +46,30 @@ pack=$(tool "$tarwin/tarboot" tarboot-set)
 fixture=$(tool "$tarwin/tarwin-loader" sign-fixture)
 
 # The payload, and with it the Embedded Swift modules the kernel imports.
-"$here/../build.sh" "$arch" "$build"
-# Like the payload, the kernel is entered with the MMU off: no unaligned access.
+# x64 is a UEFI architecture, so it has no raw payload; compile the same
+# modules for the test kernel here.
+if [ "$arch" = x64 ]; then
+  mkdir -p "$build"
+  flags="-target $triple -enable-experimental-feature Embedded -enable-experimental-feature RawLayout
+    -enable-builtin-module -wmo -O -Xfrontend -disable-stack-protector -parse-as-library -I $build"
+  module() { # name, extra flags, sources...
+    name=$1 extra=$2
+    shift 2
+    # shellcheck disable=SC2086
+    nice -n 10 "$swiftc" $flags $extra -module-name "$name" -emit-module \
+      -emit-module-path "$build/$name.swiftmodule" "$@"
+  }
+  module KCore -no-allocations "$tarwin"/kcore/Sources/KCore/*.swift
+  module TarwinBoot -no-allocations "$tarwin"/tarwin-boot/Sources/TarwinBoot/*.swift
+  module TarwinSecurity "" "$tarwin"/tarwin-security/Sources/TarwinSecurity/*.swift
+  module Tarboot -no-allocations "$here"/../Sources/Tarboot/*.swift \
+    "$here"/../Sources/Tarboot/BootLoader/*.swift "$here"/../Sources/Tarboot/Signing/*.swift
+else
+  "$here/../build.sh" "$arch" "$build"
+fi
+# Like the payload on aarch64 and rv64, the kernel is entered with translation
+# off there: no unaligned access. x64 keeps its identity map on and has no such
+# rule, so its machine flags are empty.
 # shellcheck disable=SC2086
 nice -n 10 "$swiftc" $machine_flags -target $triple -enable-experimental-feature Embedded \
   -enable-experimental-feature RawLayout -enable-builtin-module -wmo -O \

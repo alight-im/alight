@@ -13,7 +13,7 @@ let roleKey = "platform.form-factor"
 func qemuSuiteCases(
   _ arch: String, backend: String? = nil, nested: Bool? = nil, confidential: Bool? = nil
 ) -> [String] {
-  var required = cases() + platformCases(arch, backend: backend) + nativeStorageCases(nil)
+  var required = cases() + platformCases(arch, backend: backend)
   if let nested {
     required.append(nested ? "hv.nested" : "hv.reject-nested")
   } else {

@@ -20,6 +20,7 @@ import Testing
     #expect(!keys.contains("hv.confidential-attestation"))
     #expect(keys.contains("hv.reject-confidential"))
     #expect(!keys.contains(roleKey))
+    #expect(!keys.contains { $0.hasPrefix("storage.native.") })
     #expect(samples(ref).allSatisfy { $0.system == "tarwin" && $0.trial == 1 })
   }
   let unavailable = try #require(qemuSuiteReference("qemu-suite\trv64\tvirt-rv64\ttrain\tno\tno"))
@@ -42,6 +43,7 @@ import Testing
   #expect(qemuSuiteReference("qemu-suite\tx64\tvirt.definitions.tsv\ttrain\tyes\tno\tvmx") == nil)
 
   let unknown = qemuSuiteCases("rv64")
+  #expect(!unknown.contains { $0.hasPrefix("storage.native.") })
   #expect(unknown.contains("hv.nested") && unknown.contains("hv.reject-nested"))
   #expect(unknown.contains("hv.confidential-attestation") && unknown.contains("hv.reject-confidential"))
   let definitions = requiredDefinitions(vmx, run: UUID())

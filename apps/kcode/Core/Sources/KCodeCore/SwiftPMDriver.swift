@@ -631,7 +631,68 @@ public struct SwiftPMDriver: Sendable {
   /// host bridge's dynamic library. Ambient explicit settings win.
   func kiosRuntimeEnvironment(for request: BuildRequest, products: URL) throws -> [String: String] {
     guard let tree = kiosTree(for: request) else { return [:] }
-    return try KiosRuntimeEnvironment(kiosTree: tree.url, products: products).variables
+    return try KiosRuntimeEnvironment(
+      kiosTree: tree.url, products: products, destination: request.destination).variables
+  }
+
+  /// Whether the running process can use the host bridge implemented by
+  /// `Tools/KiosHostBridge`. That bridge presently wraps Apple's windowing
+  /// and GPU surface; non-Apple runs have no bridge to build yet and keep
+  /// their existing headless behavior rather than failing on Apple-only
+  /// windowing sources.
+  static func hostBridgeIsAvailable(for destination: Destination?) -> Bool {
+    if let triple = destination?.targetTriple {
+      return triple.contains("-apple-")
+    }
+    #if canImport(Darwin)
+    return true
+    #else
+    return false
+    #endif
+  }
+
+  /// The request that builds the host bridge for the same triple as the
+  /// executable it will serve. The bridge deliberately does not use KiOS
+  /// module aliases or the KiOS module-overlay SDK: it is the boundary that
+  /// binds the host platform's own window system and GPU. Nil when the tree
+  /// has no host-bridge package.
+  static func hostBridgeRequest(for request: BuildRequest, in tree: KiosTree) -> BuildRequest? {
+    let package = tree.url.appending(path: "Tools/KiosHostBridge", directoryHint: .isDirectory)
+    guard FileManager.default.fileExists(atPath: package.appending(path: "Package.swift").path)
+    else { return nil }
+    var bridge = BuildRequest(package: package, configuration: request.configuration)
+    bridge.product = "KiosHostBridge"
+    bridge.destination = request.destination
+    bridge.buildSystem = request.buildSystem
+    bridge.toolchain = request.toolchain
+    bridge.derivedData = request.derivedData
+    bridge.automaticallyResolveDependencies = request.automaticallyResolveDependencies
+    bridge.kiosAliasing = false
+    return bridge
+  }
+
+  /// The host bridge library for `request`, building it when neither the
+  /// legacy tree products nor KCode's derived-data products already contain
+  /// it. Nil when this target has no host-bridge implementation or the tree
+  /// does not carry its package.
+  func hostBridge(for request: BuildRequest, in tree: KiosTree) async throws -> URL? {
+    if let existing = try KiosRuntimeEnvironment.hostBridge(in: tree.url, destination: request.destination) {
+      return existing
+    }
+    guard Self.hostBridgeIsAvailable(for: request.destination),
+          let bridgeRequest = Self.hostBridgeRequest(for: request, in: tree)
+    else { return nil }
+    let products = try await binPath(for: bridgeRequest)
+    let library = KiosRuntimeEnvironment.libraryCandidate(in: products)
+    if FileManager.default.fileExists(atPath: library.path) {
+      return library
+    }
+    console("Building KiosHostBridge")
+    try await build(bridgeRequest)
+    guard FileManager.default.fileExists(atPath: library.path) else {
+      throw KCodeError.artifactMissing(library.path)
+    }
+    return library
   }
 
   /// Builds and runs the package's executable, streaming output to
@@ -643,8 +704,16 @@ public struct SwiftPMDriver: Sendable {
       kiosModules: try await resolvableKiosModules(for: request))
     if let tree = kiosTree(for: request) {
       let products = try await binPath(for: request)
-      let runtime = try KiosRuntimeEnvironment(kiosTree: tree.url, products: products)
-      for (name, value) in runtime.variables {
+      let environment = ProcessInfo.processInfo.environment
+      var runtime = try KiosRuntimeEnvironment(
+        kiosTree: tree.url, products: products, destination: request.destination,
+        environment: environment).variables
+      if runtime["KIOS_HOST_BRIDGE"] == nil,
+         environment["KIOS_HOST_BRIDGE"]?.isEmpty != false,
+         let bridge = try await hostBridge(for: request, in: tree) {
+        runtime["KIOS_HOST_BRIDGE"] = bridge.path
+      }
+      for (name, value) in runtime {
         command.environment[name] = value
       }
     }

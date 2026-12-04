@@ -47,8 +47,13 @@ struct Console {
     case none
     case pl011(UInt64)
     case ns16550(UInt64)
+    case ns16550io(UInt64)
   }
   let port: Port
+
+  init(port: Port) {
+    self.port = port
+  }
 
   /// A PL011 at `base`, or no console.
   init(base: UInt64?) {
@@ -78,6 +83,11 @@ struct Console {
       // Line status register: transmit holding register empty.
       while mmioRead8(base + 5) & (1 << 5) == 0, spins < 1_000_000 { spins += 1 }
       mmioWrite8(base, byte)
+    case .ns16550io(let port):
+      #if arch(x86_64)
+        while portIn8(UInt32(port + 5)) & (1 << 5) == 0, spins < 1_000_000 { spins += 1 }
+        portOut8(UInt32(port), UInt32(byte))
+      #endif
     }
   }
 

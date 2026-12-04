@@ -39,8 +39,7 @@ boot-set probe for the selected architectures. Its `--only` areas are
 starting a machine. Every row ends in `<work>/section6-validation.tsv` as
 `passed`, `failed`, `no-verdict` or `implementation-boundary`. The current
 boundary causes are exact implementation boundaries, not skips:
-the x64 UEFI handoff and slot scenarios cannot be built because tarboot's
-boot-path test kernel has no x64 entry, the rv64 UEFI scenarios cannot
+the rv64 UEFI scenarios cannot
 be built because tarboot's platform stand-in has no rv64 target, the
 aarch64 UEFI recovery boot-set probe cannot be built because the recovery
 probe has only the raw-payload chain, and the x64 recovery boot-set probe
@@ -49,10 +48,9 @@ validator exits 1 when a runnable owner suite contradicts the implementation,
 2 when tools, firmware or the tree prevented a verdict, and 0 when every
 runnable validation passed with the boundaries recorded. A boundary is not a
 permanent skip: before recording one the validator checks the tree's own
-capability evidence (the boot-path test kernel's architecture entry and
-compile selection, the platform stand-in's target list, or the recovery
-probe's chains and kernel entries). Once that
-evidence appears, the row fails as `boundary-no-longer-exact` until the
+capability evidence (the platform stand-in's target list or the recovery
+probe's chains and kernel entries). Once that evidence appears, the row
+fails as `boundary-no-longer-exact` until the
 scenario is implemented and the matrix is updated in the same change.
 
 ## What runs
@@ -180,17 +178,16 @@ rules require:
     bash ./slot-scenarios.sh soc aarch64 <work>     # raw payload chain
     bash ./slot-scenarios.sh soc rv64 <work>        # raw payload chain after SBI
     bash ./slot-scenarios.sh uefi aarch64 <work>    # Secure Boot UEFI chain
+    bash ./slot-scenarios.sh uefi x64 <work>        # Secure Boot UEFI chain on the host processor
 
 The scenarios boot tarboot's boot-path test kernel, not the composed kernel:
 they validate slot selection, authentication refusal, rollback protection,
 recovery selection and kernel entry, while `boundaries.tsv` remains the
 record of how far the composed kernel continues the chain. The UEFI chain
-runs through tarboot's platform stand-in. x64 has no section 6.5 UEFI
-scenario yet although the stand-in builds for it: tarboot's boot-path test
-kernel has no x64 entry, so there is no kernel with which the scenario can
-confirm slot selection and entry. rv64 has the test kernel but the stand-in
-has no rv64 target, and QEMU ships no Secure Boot EDK II for its RISC-V
-machine.
+runs through tarboot's platform stand-in on aarch64 and x64; on x64 it needs
+the host processor through KVM, because QEMU's invented processors do not
+meet section 5.1. rv64 has the test kernel but the stand-in has no rv64
+target, and QEMU ships no Secure Boot EDK II for its RISC-V machine.
 
 `handoff-scenarios.sh` runs tarboot's own machine scenarios for the rest of
 the section 6.2/6.6 handoff: two entries of the same kernel at different
@@ -202,13 +199,13 @@ landing pads and shadow stacks already in force:
     bash ./handoff-scenarios.sh soc aarch64 <work>     # raw payload chain
     bash ./handoff-scenarios.sh soc rv64 <work>        # raw payload chain after SBI
     bash ./handoff-scenarios.sh uefi aarch64 <work>    # Secure Boot UEFI chain
+    bash ./handoff-scenarios.sh uefi x64 <work>        # Secure Boot UEFI chain on the host processor
 
 These scenarios also boot tarboot's boot-path test kernel rather than the
 composed kernel: they validate the handoff contract and the boot-set chain
 around it, while `boundaries.tsv` remains the record of how far the composed
-kernel continues. The x64 UEFI boundary is the same as for the slot
-scenarios: no x64 entry exists in tarboot's boot-path test kernel, and the
-harness does not substitute a kernel of its own.
+kernel continues. The x64 chain uses the same test kernel and the same host
+processor rule as the x64 slot scenarios.
 
 `soft-reboot.sh` runs the tree's QEMU soft-reboot probe for section 6.4
 rule 3 (and the section 29.3 sequence it depends on) on one, several or all

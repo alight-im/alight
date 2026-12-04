@@ -172,6 +172,98 @@ boottest_write16:
         sh      a1, 0(a0)
         ret
 
+
+#elif defined(__x86_64__)
+        .section .text.startup, "ax"
+        .globl  _start
+_start:
+        endbr64
+        // Capture the handoff state before anything can change it. The
+        // arguments to Swift are: TBIB, CR0, CR4 with EFER.LME/LMA encoded
+        // in bits 32/33, RFLAGS, physical base and randomized virtual base.
+        mov     %rdi, %r10
+        mov     %cr0, %rsi
+        mov     %cr4, %r11
+        mov     $0xc0000080, %ecx       // IA32_EFER
+        rdmsr                           // eax is EFER's low half
+        mov     %r11, %rdx
+        test    $(1 << 8), %eax         // LME
+        jz      1f
+        bts     $32, %rdx
+1:      test    $(1 << 10), %eax        // LMA
+        jz      2f
+        bts     $33, %rdx
+2:      pushfq
+        pop     %rcx
+        mov     %r10, %rdi
+        lea     boottest_stack_top(%rip), %rsp
+        and     $-16, %rsp
+        xor     %ebp, %ebp
+        lea     _start(%rip), %r8
+        sub     $0x4000, %r8            // kernel.ld asserts _start is at 0x4000
+        mov     boottest_slot(%rip), %r9
+        sub     $0x4000, %r9            // the slot names _start
+        cli
+        call    boottest_main
+        .globl  tarboot_stop
+tarboot_stop:
+        endbr64
+        cli
+3:      hlt
+        jmp     3b
+
+        .text
+// Device register access: one load or store of exactly the stated width.
+        .globl  tarboot_read32
+tarboot_read32:
+        endbr64
+        mov     (%rdi), %eax
+        ret
+        .globl  tarboot_write32
+tarboot_write32:
+        endbr64
+        mov     %esi, (%rdi)
+        ret
+        .globl  tarboot_read8
+tarboot_read8:
+        endbr64
+        movzbl  (%rdi), %eax
+        ret
+        .globl  tarboot_write8
+tarboot_write8:
+        endbr64
+        mov     %sil, (%rdi)
+        ret
+
+        .globl  boottest_write16
+boottest_write16:
+        endbr64
+        mov     %si, (%rdi)
+        ret
+
+// x86 port I/O: one IN or OUT of exactly the stated width.
+        .globl  tarboot_in8
+tarboot_in8:
+        endbr64
+        mov     %edi, %edx
+        in      %dx, %al
+        movzbl  %al, %eax
+        ret
+        .globl  tarboot_out8
+tarboot_out8:
+        endbr64
+        mov     %edi, %edx
+        mov     %esi, %eax
+        out     %al, %dx
+        ret
+        .globl  tarboot_out16
+tarboot_out16:
+        endbr64
+        mov     %edi, %edx
+        mov     %esi, %eax
+        out     %ax, %dx
+        ret
+
 #endif
         .section .data.rel.ro, "aw"
         .balign 8

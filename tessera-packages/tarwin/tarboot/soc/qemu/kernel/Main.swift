@@ -142,6 +142,55 @@ func otherProcessors(_ hart: UInt64) -> (held: UInt64, running: UInt64) {
   return (held, running)
 }
 var otherProcessorsHeld: StaticString { "every other hart stopped through SBI HSM" }
+#elseif arch(x86_64)
+@_silgen_name("tarboot_in8")
+func portIn8(_ port: UInt32) -> UInt32
+@_silgen_name("tarboot_out8")
+func portOut8(_ port: UInt32, _ value: UInt32)
+@_silgen_name("tarboot_out16")
+func portOut16(_ port: UInt32, _ value: UInt32)
+
+func powerOff() -> Never {
+  portOut16(0x604, 0x2000)  // q35 ACPI PM1a control: S5
+  stopProcessor()
+}
+
+func warmReset() -> Never {
+  // QEMU and PC hardware reset through the reset-control port: select the
+  // reset type, then ask for a full warm reset.
+  portOut8(0xcf9, 0x02)
+  portOut8(0xcf9, 0x06)
+  stopProcessor()
+}
+
+/// Section 6.6 on x64, one condition at a time. The words are CR0, CR4
+/// with EFER.LME/LMA encoded in bits 32/33, and RFLAGS as they were at the
+/// first instruction. tarboot's own transfer is four-level (decision
+/// BO-069), so LA57 must be clear; the identity map itself is exercised by
+/// every physical address this kernel reads.
+let entryConditions = 4
+func entryCondition(
+  _ index: Int, _ cr0: UInt64, _ cr4AndEFER: UInt64, _ rflags: UInt64
+) -> (Bool, StaticString) {
+  switch index {
+  case 0:
+    return (cr4AndEFER & (UInt64(1) << 32) != 0 && cr4AndEFER & (UInt64(1) << 33) != 0,
+      "entered in 64-bit long mode")
+  case 1:
+    return (cr0 & (UInt64(1) << 31) != 0 && cr0 & 1 != 0, "paging on in protected mode")
+  case 2: return (cr4AndEFER & (1 << 12) == 0, "four-level paging active")
+  default: return (rflags & (1 << 9) == 0, "interrupts disabled")
+  }
+}
+
+/// The kernel cannot enumerate the application processors without taking
+/// over the interrupt controller tarboot has just used. tarboot's transfer
+/// composition itself refuses to enter unless INIT has left every one not
+/// started; X64TransferProbe also has QEMU prove that state from outside.
+func otherProcessors(_: UInt64) -> (held: UInt64, running: UInt64) { (0, 0) }
+var otherProcessorsHeld: StaticString {
+  "application processors not started, as tarboot verified before transfer"
+}
 #endif
 
 func bytes(_ address: UInt64, _ count: UInt64) -> UnsafeRawBufferPointer {
@@ -158,18 +207,28 @@ func treeConsole(_ address: UInt64) -> Console {
   return Console(PhysicalBytes(base: address, count: treeBytes))
 }
 
-/// The PL011 that ACPI's SPCR names as the console (the UEFI application's
-/// handoff): RSDP, XSDT, then the table with signature "SPCR" whose
-/// interface is a PL011 (3) or the SBSA generic UART (14) in memory space.
-func tableConsoleBase(rsdp: UInt64) -> UInt64? {
+/// The serial port ACPI's SPCR names as the console (the UEFI
+/// application's handoff): RSDP, XSDT, then the table with signature
+/// "SPCR". In memory space a PL011 (3) or the SBSA generic UART (14) is a
+/// PL011 and a 16550 (0) or 16450 (1) is byte-wide; in x86 port space a
+/// 16550 or 16450 is reached with IN and OUT.
+func tableConsole(rsdp: UInt64) -> Console {
   // "SPCR"
   guard let table = firmwareTable(rsdp: rsdp, signature: 0x5243_5053, least: 52) else {
-    return nil
+    return Console(port: .none)
   }
   let interface = table.byteAt(36)
-  guard interface == 3 || interface == 14, table.byteAt(40) == 0 else { return nil }
+  let space = table.byteAt(40)
   let base = little(table, at: 44, bytes: 8)
-  return base == 0 ? nil : base
+  guard base != 0 else { return Console(port: .none) }
+  if space == 0 {
+    if interface == 3 || interface == 14 { return Console(port: .pl011(base)) }
+    if interface == 0 || interface == 1 { return Console(port: .ns16550(base)) }
+  }
+  #if arch(x86_64)
+    if space == 1, interface == 0 || interface == 1 { return Console(port: .ns16550io(base)) }
+  #endif
+  return Console(port: .none)
 }
 
 /// A table of the firmware's XSDT by its signature, with at least `least`
@@ -272,10 +331,20 @@ func panicResetAsked(deviceTree: UInt64, rsdp: UInt64) -> Bool {
     return deviceTreeProperty(
       bytes(deviceTree, treeBytes), path: "/chosen", name: "tarboot-test,panic-reset") != nil
   }
-  guard let base = tableDeviceWindow(rsdp: rsdp, hardwareID: "QEMU0002") else { return false }
-  func next() -> UInt8 { mmioRead8(base) }
-  // The selector takes one 16-bit write and nothing narrower.
-  mmioWrite16(base + 8, UInt16(0x19).bigEndian)
+  #if arch(x86_64)
+    // On x64 QEMU's firmware-configuration device is the architectural pair
+    // of I/O ports; its selector is little-endian there.
+    func select(_ selector: UInt16) { portOut16(0x510, UInt32(selector)) }
+    func next() -> UInt8 { UInt8(truncatingIfNeeded: portIn8(0x511)) }
+  #else
+    guard let base = tableDeviceWindow(rsdp: rsdp, hardwareID: "QEMU0002") else { return false }
+    func next() -> UInt8 { mmioRead8(base) }
+    func select(_ selector: UInt16) {
+      // The memory-mapped selector takes one 16-bit write and nothing narrower.
+      mmioWrite16(base + 8, selector.bigEndian)
+    }
+  #endif
+  select(0x19)
   var files: UInt32 = 0
   for _ in 0..<4 { files = files << 8 | UInt32(next()) }
   guard files <= 4096 else { return false }
@@ -327,7 +396,7 @@ public func bootTestMain(
   guard let claimed = decoder.decoded else { stopProcessor() }
   let console =
     claimed.deviceTree != 0
-    ? treeConsole(claimed.deviceTree) : Console(base: tableConsoleBase(rsdp: claimed.rsdp))
+    ? treeConsole(claimed.deviceTree) : tableConsole(rsdp: claimed.rsdp)
   console.line("boot-test kernel: entered")
 
   var failures = 0
