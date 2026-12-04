@@ -103,20 +103,33 @@ public struct KernelThermalSpace: ~Copyable, @unchecked Sendable {
     withZones { $0.dropOwner(owner) }
   }
 
-  /// The kernel's thermal poll: evaluate every zone at `now` for this
-  /// machine's form, keep the answer as the state in force and return it for
-  /// the cluster governors and the log.
-  // Invariant: As for `withZones`.
-  public func evaluate(now: UInt64) -> ThermalZoneEvaluation {
-    lock.lock()
+  /// Evaluate every zone at `now` for this machine's form and keep the answer
+  /// as the state in force. The caller holds the lock.
+  private func evaluateInForce(now: UInt64) -> ThermalZoneEvaluation {
     let evaluation = unsafe state.pointee.zones.evaluate(now: now, form: form)
     unsafe state.pointee.inForce = evaluation
     unsafe state.pointee.evaluatedAt = now
+    return evaluation
+  }
+
+  /// Evaluate at `now`, keep the answer as the state in force, and hand the
+  /// same value to the machine's cluster governors before returning. The
+  /// application runs under the thermal lock so a sample or removal cannot
+  /// reorder between the evaluation the service observes and the enforcement
+  /// the governors receive; the machine's contract bounds that programming.
+  // Invariant: As for `withZones`; `machine.powerApplyThermalState` does not
+  // reenter this space.
+  public func evaluateAndApply<M: PowerCallMachine>(now: UInt64, machine: M)
+    -> ThermalZoneEvaluation
+  {
+    lock.lock()
+    let evaluation = evaluateInForce(now: now)
+    machine.powerApplyThermalState(evaluation)
     lock.unlock()
     return evaluation
   }
 
-  /// The answer of the last `evaluate`. Constant work.
+  /// The answer of the last evaluation. Constant work.
   // Invariant: As for `withZones`.
   public var inForce: ThermalStateInForce {
     lock.lock()

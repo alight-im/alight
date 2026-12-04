@@ -654,6 +654,15 @@ final class Host: @unchecked Sendable {
       }
       return applied ? .applied : .actuatorRefused
     }
+    func powerApplyThermalState(_ evaluation: ThermalZoneEvaluation) {
+      for index in 0..<host.frequencyClusters.count {
+        _ = host.frequencyClusters[index].refresh(evaluation: evaluation) { hz in
+          guard !host.read({ $0.refuseFrequencyActuator }) else { return false }
+          host.record { $0.programmedMaximums[index] = hz }
+          return true
+        }
+      }
+    }
 
     /// The test plane: device 0 depends on 1 depends on 2, so a shutdown
     /// quiesces 0, 1, 2 and a rollback restores 2, 1, 0. The log records a

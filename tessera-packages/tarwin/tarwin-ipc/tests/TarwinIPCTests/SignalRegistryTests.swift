@@ -37,7 +37,7 @@ private final class RegistryFixture {
   let slots = UnsafeMutableBufferPointer<ObserverSlot>.allocate(
     capacity: capacity * SignalRegistry.observerSlotsPerObject)
   let entries = UnsafeMutableBufferPointer<SignalRegistry.Entry>.allocate(capacity: capacity)
-  let observerStorage = UnsafeMutableBufferPointer<SignalObservers>.allocate(capacity: capacity)
+  let observerStorage = UnsafeMutableBufferPointer<SignalObserverStorage>.allocate(capacity: capacity)
   var table: HandleTable
   var ports: RegistryPort
   let source, source2, destination: UInt64
@@ -56,6 +56,9 @@ private final class RegistryFixture {
     }
     slots.initialize(repeating: ObserverSlot())
     entries.initialize(repeating: SignalRegistry.Entry())
+    for index in observerStorage.indices {
+      (observerStorage.baseAddress! + index).initialize(to: SignalObserverStorage())
+    }
     table = HandleTable(storage: cells, salt: 1)!
     ports = RegistryPort(headers[1].koid)
     guard case .installed(let a) = table.install(.init(headers.baseAddress!), rights: 129),
@@ -75,6 +78,7 @@ private final class RegistryFixture {
     slots.deallocate()
     entries.deinitialize()
     entries.deallocate()
+    observerStorage.deinitialize()
     observerStorage.deallocate()
   }
 
@@ -93,7 +97,7 @@ private final class RegistryScaleFixture {
   let headers: UnsafeMutableBufferPointer<ObjectHeader>
   let slots: UnsafeMutableBufferPointer<ObserverSlot>
   let entries: UnsafeMutableBufferPointer<SignalRegistry.Entry>
-  let observerStorage: UnsafeMutableBufferPointer<SignalObservers>
+  let observerStorage: UnsafeMutableBufferPointer<SignalObserverStorage>
   var registry: SignalRegistry
   var koids: [UInt64] = []
 
@@ -103,13 +107,16 @@ private final class RegistryScaleFixture {
     let slots = UnsafeMutableBufferPointer<ObserverSlot>.allocate(
       capacity: capacity * SignalRegistry.observerSlotsPerObject)
     let entries = UnsafeMutableBufferPointer<SignalRegistry.Entry>.allocate(capacity: capacity)
-    let observerStorage = UnsafeMutableBufferPointer<SignalObservers>.allocate(capacity: capacity)
+    let observerStorage = UnsafeMutableBufferPointer<SignalObserverStorage>.allocate(capacity: capacity)
     self.headers = headers
     self.slots = slots
     self.entries = entries
     self.observerStorage = observerStorage
     slots.initialize(repeating: ObserverSlot())
     entries.initialize(repeating: SignalRegistry.Entry())
+    for index in observerStorage.indices {
+      (observerStorage.baseAddress! + index).initialize(to: SignalObserverStorage())
+    }
     let ids = KoidSource()
     for index in 0..<capacity {
       (headers.baseAddress! + index).initialize(
@@ -127,6 +134,7 @@ private final class RegistryScaleFixture {
     slots.deallocate()
     entries.deinitialize()
     entries.deallocate()
+    observerStorage.deinitialize()
     observerStorage.deallocate()
   }
 

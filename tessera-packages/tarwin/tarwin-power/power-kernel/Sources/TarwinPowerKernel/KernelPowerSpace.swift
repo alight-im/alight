@@ -111,6 +111,15 @@ public protocol PowerCallMachine: CallMachine {
     cluster: UInt32, hertz: UInt64,
     apply: (inout ClusterGovernor, UInt64, (UInt64) -> Bool) -> Bool
   ) -> PowerFrequencyCeilingApplication
+  /// Apply one evaluated thermal state to every frequency cluster (Tarwin
+  /// §26.4 rule 1). The implementation finds each cluster governor, serializes
+  /// with its dispatches exactly as `powerFrequencyCeiling` does, and refreshes
+  /// it with this evaluation; `ClusterGovernor.refresh` makes an actuator
+  /// refusal fail closed by denying new dispatch slices. Called with the
+  /// thermal lock held, so actuator programming is a bounded non-sleeping
+  /// register or firmware-fast-channel operation and the cluster serialization
+  /// is taken inside the thermal lock, never the other way round.
+  func powerApplyThermalState(_ evaluation: ThermalZoneEvaluation)
   /// Register a declared wake source if `owner` is a live process entitled
   /// by the device composition to declare `kind` for `device` (Tarwin §26.2,
   /// DeviceKit.md section 16.4): for an interrupt, the driver of a

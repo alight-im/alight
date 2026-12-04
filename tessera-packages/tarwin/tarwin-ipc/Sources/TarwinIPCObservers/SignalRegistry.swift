@@ -1,6 +1,15 @@
 import TarwinIPC
 import TarwinObject
 
+/// Initialized storage for one observer list. The optional payload lets the
+/// compiler own the list's lifetime: a registry slot is initialized before
+/// the table exists, filled when the first observer is armed and emptied when
+/// the list is released, with no manually initialized or deinitialized memory.
+public struct SignalObserverStorage: ~Copyable {
+  fileprivate var list: SignalObservers?
+  public init() { self.list = nil }
+}
+
 /// Kernel registry binding observable objects to their async-waiter lists.
 /// Objects carry no observer storage of their own: the registry owns one
 /// small FIFO per object, created lazily on the first Object.waitAsync and
@@ -27,33 +36,33 @@ public struct SignalRegistry: ~Copyable {
     public init() {}
   }
 
-  private let entries: UnsafeMutableBufferPointer<Entry>
-  /// Uninitialized storage: position i holds a live SignalObservers exactly
-  /// while entries[i].live. Deinitialized by release, never copied.
-  private let observers: UnsafeMutableBufferPointer<SignalObservers>
+  private let entries: IPCPinnedSlab<Entry>
+  /// Initialized fixed storage: position i has a live SignalObservers payload
+  /// exactly while entries[i].live. The optional payload owns the lifetime.
+  private let observers: IPCPinnedSlab<SignalObserverStorage>
   private let slotStorage: UnsafeMutableBufferPointer<ObserverSlot>
   private var freeHead = -1
   public private(set) var count = 0
 
   /// Fixed slab: capacity objects, each with observerSlotsPerObject wait
-  /// slots. All storage is caller-owned and must outlive the registry. The
-  /// observer storage is raw: the registry initializes each position when
-  /// the object first gains a waiter and deinitializes it on release.
+  /// slots. All storage is caller-owned, initialized and pinned, and must
+  /// outlive the registry; the compiler-owned optional payload of every
+  /// observer storage position starts empty.
   public init?(
     entries: UnsafeMutableBufferPointer<ObserverSlot>,
     index: UnsafeMutableBufferPointer<Entry>,
-    observers storage: UnsafeMutableBufferPointer<SignalObservers>
+    observers storage: UnsafeMutableBufferPointer<SignalObserverStorage>
   ) {
     guard !entries.isEmpty, index.count == storage.count,
       entries.count == index.count * Self.observerSlotsPerObject,
       index.baseAddress != nil, storage.baseAddress != nil, entries.baseAddress != nil
     else { return nil }
-    self.entries = index
-    self.observers = storage
+    self.entries = IPCPinnedSlab(index)
+    self.observers = IPCPinnedSlab(storage)
     slotStorage = entries
     for i in index.indices {
-      index[i] = Entry()
-      index[i].freeNext = i + 1 == index.count ? -1 : i + 1
+      self.entries[i] = Entry()
+      self.entries[i].freeNext = i + 1 == index.count ? -1 : i + 1
     }
     freeHead = index.isEmpty ? -1 : 0
   }
@@ -94,12 +103,23 @@ public struct SignalRegistry: ~Copyable {
     return nil
   }
 
+  /// The storage address of a live list. The registry slab is pinned and a
+  /// live payload never moves until the caller's observer lock releases it,
+  /// so the borrowed pointer is valid exactly for the lock scope the type
+  /// contract already states.
+  // Invariant: `index` is inside the slab and names a live entry; the caller
+  // does not let the pointer outlive the registry lock under which it asked.
+  private func pointer(toLiveListAt index: Int) -> UnsafeMutablePointer<SignalObservers>? {
+    guard entries[index].live, observers[index].list != nil else { return nil }
+    return withUnsafeMutablePointer(to: &observers[index].list!) { $0 }
+  }
+
   /// The live observer list for an object, or nil when none is registered.
   /// nil means no waiters exist, so a signal change needs no work at all.
   /// The pointer borrows the registry and dies with the caller's lock scope.
   public func lookup(_ koid: UInt64) -> UnsafeMutablePointer<SignalObservers>? {
     guard let i = slot(for: koid) else { return nil }
-    return observers.baseAddress! + i
+    return pointer(toLiveListAt: i)
   }
 
   /// Vend the observer list for an object, creating it on first use. nil
@@ -109,7 +129,7 @@ public struct SignalRegistry: ~Copyable {
     for object: UnsafePointer<ObjectHeader>
   ) -> UnsafeMutablePointer<SignalObservers>? {
     if let existing = slot(for: object.pointee.koid) {
-      return observers.baseAddress! + existing
+      return pointer(toLiveListAt: existing)
     }
     let i = freeHead
     guard i >= 0 else { return nil }
@@ -121,9 +141,9 @@ public struct SignalRegistry: ~Copyable {
     let base = i * Self.observerSlotsPerObject
     let storage = UnsafeMutableBufferPointer(
       rebasing: slotStorage[base..<base + Self.observerSlotsPerObject])
-    (observers.baseAddress! + i).initialize(to: SignalObservers(object: object, storage: storage))
+    observers[i].list = SignalObservers(object: object, storage: storage)
     count += 1
-    return observers.baseAddress! + i
+    return pointer(toLiveListAt: i)
   }
 
   /// Resolve a ring-carried Object.waitAsync source, vend its observer list
@@ -164,8 +184,9 @@ public struct SignalRegistry: ~Copyable {
     _ koid: UInt64, at now: UInt64, ports: inout P
   ) {
     guard let i = slot(for: koid) else { return }
-    (observers.baseAddress! + i).pointee.changed(at: now, ports: &ports)
-    if (observers.baseAddress! + i).pointee.count == 0 { release(i) }
+    guard let list = pointer(toLiveListAt: i) else { return }
+    list.pointee.changed(at: now, ports: &ports)
+    if list.pointee.count == 0 { release(i) }
   }
 
   /// Cancel every waiter of a dying object and release its entry. Must run
@@ -176,12 +197,13 @@ public struct SignalRegistry: ~Copyable {
     _ koid: UInt64, at now: UInt64, ports: inout P
   ) {
     guard let i = slot(for: koid) else { return }
-    (observers.baseAddress! + i).pointee.destroy(at: now, ports: &ports)
+    guard let list = pointer(toLiveListAt: i) else { return }
+    list.pointee.destroy(at: now, ports: &ports)
     release(i)
   }
 
   private mutating func release(_ i: Int) {
-    (observers.baseAddress! + i).deinitialize(count: 1)
+    _ = observers[i].list.take()
     unlinkEntry(i, koid: entries[i].koid)
     let bucketHead = entries[i].bucketHead
     entries[i] = Entry()
@@ -196,21 +218,24 @@ public struct SignalRegistry: ~Copyable {
     _ koid: UInt64, op: PortOperation, port: UInt64, at now: UInt64, ports: inout P
   ) {
     guard let i = slot(for: koid) else { return }
-    (observers.baseAddress! + i).pointee.consumed(op, port: port, at: now, ports: &ports)
-    if (observers.baseAddress! + i).pointee.count == 0 { release(i) }
+    guard let list = pointer(toLiveListAt: i) else { return }
+    list.pointee.consumed(op, port: port, at: now, ports: &ports)
+    if list.pointee.count == 0 { release(i) }
   }
 
   public mutating func cancelled<P: SignalPorts & ~Copyable>(
     _ koid: UInt64, op: PortOperation, port: UInt64, at now: UInt64, ports: inout P
   ) {
     guard let i = slot(for: koid) else { return }
-    (observers.baseAddress! + i).pointee.cancelled(op, port: port, at: now, ports: &ports)
-    if (observers.baseAddress! + i).pointee.count == 0 { release(i) }
+    guard let list = pointer(toLiveListAt: i) else { return }
+    list.pointee.cancelled(op, port: port, at: now, ports: &ports)
+    if list.pointee.count == 0 { release(i) }
   }
 
   public mutating func portClosed(_ koid: UInt64, op: PortOperation, port: UInt64) {
     guard let i = slot(for: koid) else { return }
-    (observers.baseAddress! + i).pointee.portClosed(op, port: port)
-    if (observers.baseAddress! + i).pointee.count == 0 { release(i) }
+    guard let list = pointer(toLiveListAt: i) else { return }
+    list.pointee.portClosed(op, port: port)
+    if list.pointee.count == 0 { release(i) }
   }
 }

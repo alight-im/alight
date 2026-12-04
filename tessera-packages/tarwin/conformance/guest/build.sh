@@ -36,7 +36,7 @@ tool() {
         command -v -- "$name" 2>/dev/null && return
     fi
     echo "build.sh: $name is required" >&2
-    return 1
+    exit 2
 }
 swiftc=$(tool "${SWIFTC:-}" swiftc)
 clang=$(tool "${CLANG:-}" clang)

@@ -41,9 +41,10 @@ final class PowerThermalCallTests: XCTestCase {
       result.second
     )
   }
-  /// The kernel's thermal poll at the host's Boot time.
+  /// The kernel's thermal poll at the host's Boot time, with the same answer
+  /// applied to the host's frequency clusters as the composition does.
   private func poll(_ host: Host) -> ThermalZoneEvaluation {
-    host.thermal.pointee.evaluate(now: host.read { $0.boot })
+    host.thermal.pointee.evaluateAndApply(now: host.read { $0.boot }, machine: host.machine)
   }
 
   /// §26.4 rule 1: zones "from sensor drivers" reach the kernel's policy,
@@ -89,6 +90,47 @@ final class PowerThermalCallTests: XCTestCase {
     _ = poll(host)
     XCTAssertEqual(state(&service).band, 3)
     XCTAssertTrue(state(&service).complete, "critical because a zone is hot")
+  }
+
+  /// §26.4 rule 1's first enforcement step: the same evaluation the kernel
+  /// keeps in force programs every cluster governor. If its actuator refuses,
+  /// the governor denies new dispatch slices rather than running uncapped.
+  func testEvaluationProgramsEveryClusterAndActuatorFailureDeniesDispatch() {
+    let host = Host(userWords: 512, clusters: 2)
+    let resources = Resources(host)
+    var service = Service(host, resources)
+    let zone = register(&service).first
+    XCTAssertEqual(sample(&service, zone, 30_000), 0)
+
+    XCTAssertEqual(poll(host).band, .nominal)
+    for index in 0..<2 {
+      XCTAssertEqual(host.read { $0.programmedMaximums[index] }, 2_000_000_000)
+      XCTAssertEqual(host.frequencyClusters[index].maximumHz, 2_000_000_000)
+    }
+
+    XCTAssertEqual(sample(&service, zone, 85_000), 0)
+    XCTAssertEqual(poll(host).band, .serious)
+    for index in 0..<2 {
+      XCTAssertEqual(host.read { $0.programmedMaximums[index] }, 1_000_000_000)
+      XCTAssertEqual(host.frequencyClusters[index].band, .serious)
+      XCTAssertEqual(host.frequencyClusters[index].maximumHz, 1_000_000_000)
+    }
+
+    host.refuseFrequencyActuator = true
+    XCTAssertEqual(sample(&service, zone, 95_000), 0)
+    XCTAssertEqual(poll(host).band, .critical)
+    XCTAssertEqual(state(&service).band, 3, "the state in force is still the measured input")
+    for index in 0..<2 {
+      XCTAssertEqual(host.frequencyClusters[index].band, .critical)
+      XCTAssertEqual(host.frequencyClusters[index].maximumHz, 0)
+    }
+
+    host.refuseFrequencyActuator = false
+    _ = poll(host)
+    for index in 0..<2 {
+      XCTAssertEqual(host.read { $0.programmedMaximums[index] }, 500_000_000)
+      XCTAssertEqual(host.frequencyClusters[index].maximumHz, 500_000_000)
+    }
   }
 
   /// A sample is as old as the Boot clock says: one that outlives its
@@ -336,6 +378,47 @@ final class PowerThermalCallTests: XCTestCase {
       Double(best.0) / Double(rounds), Double(best.1) / Double(rounds),
       Double(best.2) / Double(rounds)
     )
+  }
+
+  /// Nanoseconds for one evaluation and cluster application with two live
+  /// zones in a table of `capacity` slots. Empty fixed capacity and the zones'
+  /// update history must stay out of the timer path.
+  private func measureEvaluation(capacity: Int) -> Double {
+    let host = Host(userWords: 512, zones: capacity, clusters: 2)
+    host.recording = false
+    let resources = Resources(host)
+    var service = Service(host, resources)
+    for _ in 0..<2 {
+      let zone = register(&service, staleAfter: 100_000).first
+      guard zone != 0, sample(&service, zone, 30_000) == 0 else {
+        XCTFail("the live zones could not be registered")
+        return .infinity
+      }
+    }
+    _ = poll(host)
+    let rounds = 2_000
+    var best = UInt64.max
+    for _ in 0..<10 {
+      let start = Self.nanoseconds()
+      for _ in 0..<rounds {
+        host.read { $0.boot += 1 }
+        let evaluation = host.thermal.pointee.evaluateAndApply(
+          now: host.read { $0.boot }, machine: host.machine)
+        guard evaluation.zoneCount == 2 else {
+          XCTFail("the evaluation lost its live zones")
+          return .infinity
+        }
+      }
+      best = min(best, Self.nanoseconds() - start)
+    }
+    return Double(best) / Double(rounds)
+  }
+
+  func testThermalEvaluationAndApplicationDoesNotSlowDownWithTableCapacity() {
+    let small = measureEvaluation(capacity: 16)
+    let large = measureEvaluation(capacity: 4096)
+    print("thermal evaluation+apply ns/op with capacity 16 and 4096: \(small) \(large)")
+    XCTAssertLessThan(large, small * 6 + 2_000)
   }
 
   func testThermalCallsDoNotSlowDownWithTheNumberOfZones() {
