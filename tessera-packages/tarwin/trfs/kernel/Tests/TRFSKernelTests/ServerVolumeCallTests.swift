@@ -228,7 +228,8 @@ final class ServerVolumeCallTests: XCTestCase {
     XCTAssertEqual(allWrites.count, 2)
     XCTAssertEqual(allWrites[1].offset, UInt64.max)
     XCTAssertEqual(allWrites[1].inputBytes, 7000)
-    XCTAssertEqual(server.text("note")?.suffix(7000), String(repeating: "d", count: 7000))
+    XCTAssertEqual(
+      server.text("note").map { String($0.suffix(7000)) }, String(repeating: "d", count: 7000))
   }
 
   func testChangesGoToTheServer() throws {
