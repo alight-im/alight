@@ -25,6 +25,8 @@ import TarwinImage
 
 #if arch(riscv64)
   @_extern(c, "tarwin_rv64_trap_entry") private func trapVector()
+  @_extern(c, "tarwin_rv64_boot_shadow_stack") private func rvEntryShadowStack()
+  @_extern(c, "tarwin_rv64_boot_shadow_stack_top") private func rvEntryShadowStackTop()
 #elseif arch(arm64)
   @_extern(c, "tarwin_aarch64_vectors") private func trapVector()
 #elseif arch(x86_64)
@@ -65,6 +67,10 @@ private struct AddressSlots {
   var virtualStage: Address
   var memoryStage: Address
   var trapVector: Address
+  #if arch(riscv64)
+    var rvEntryShadowStack: Address
+    var rvEntryShadowStackTop: Address
+  #endif
   var offsetsStart: Address
   var offsetsEnd: Address
   var cpu: Address
@@ -75,16 +81,30 @@ private struct AddressSlots {
 /// a virtual address wherever the kernel is executing, which is both how the
 /// kernel learns its own layout before its virtual base is mapped and its
 /// evidence that the relocations were applied for the handed-off base.
-nonisolated(unsafe) private var slots = AddressSlots(
-  anchor: anchor, codeStart: imageCodeStart, codeEnd: imageCodeEnd,
-  readOnlyEnd: imageReadOnlyEnd, relocatedEnd: imageRelocatedEnd, imageEnd: imageEnd,
-  stackGuard: stackGuardWord, tables: bootTables, tablesEnd: bootTablesEnd, record: bootRecord,
-  contexts: bootContexts, contextsEnd: bootContextsEnd, shadowStack: bootShadowStack,
-  shadowStackTop: bootShadowStackTop, threadStack: bootThreadStack,
-  threadStackTop: bootThreadStackTop, exceptionStack: bootExceptionStack,
-  exceptionStackTop: bootExceptionStackTop, virtualStage: virtualStage, memoryStage: memoryStage,
-  trapVector: trapVector,
-  offsetsStart: imageOffsetsStart, offsetsEnd: imageOffsetsEnd, cpu: bootCPU)
+#if arch(riscv64)
+  nonisolated(unsafe) private var slots = AddressSlots(
+    anchor: anchor, codeStart: imageCodeStart, codeEnd: imageCodeEnd,
+    readOnlyEnd: imageReadOnlyEnd, relocatedEnd: imageRelocatedEnd, imageEnd: imageEnd,
+    stackGuard: stackGuardWord, tables: bootTables, tablesEnd: bootTablesEnd, record: bootRecord,
+    contexts: bootContexts, contextsEnd: bootContextsEnd, shadowStack: bootShadowStack,
+    shadowStackTop: bootShadowStackTop, threadStack: bootThreadStack,
+    threadStackTop: bootThreadStackTop, exceptionStack: bootExceptionStack,
+    exceptionStackTop: bootExceptionStackTop, virtualStage: virtualStage, memoryStage: memoryStage,
+    trapVector: trapVector,
+    rvEntryShadowStack: rvEntryShadowStack, rvEntryShadowStackTop: rvEntryShadowStackTop,
+    offsetsStart: imageOffsetsStart, offsetsEnd: imageOffsetsEnd, cpu: bootCPU)
+#else
+  nonisolated(unsafe) private var slots = AddressSlots(
+    anchor: anchor, codeStart: imageCodeStart, codeEnd: imageCodeEnd,
+    readOnlyEnd: imageReadOnlyEnd, relocatedEnd: imageRelocatedEnd, imageEnd: imageEnd,
+    stackGuard: stackGuardWord, tables: bootTables, tablesEnd: bootTablesEnd, record: bootRecord,
+    contexts: bootContexts, contextsEnd: bootContextsEnd, shadowStack: bootShadowStack,
+    shadowStackTop: bootShadowStackTop, threadStack: bootThreadStack,
+    threadStackTop: bootThreadStackTop, exceptionStack: bootExceptionStack,
+    exceptionStackTop: bootExceptionStackTop, virtualStage: virtualStage, memoryStage: memoryStage,
+    trapVector: trapVector,
+    offsetsStart: imageOffsetsStart, offsetsEnd: imageOffsetsEnd, cpu: bootCPU)
+#endif
 
 /// Virtual address at which the first thread starts.
 @inline(never)
@@ -97,6 +117,16 @@ func memoryStageEntryAddress() -> UInt64 { value(slots.memoryStage) }
 /// Virtual address of the architecture package's trap entry.
 @inline(never)
 func trapVectorAddress() -> UInt64 { value(slots.trapVector) }
+
+#if arch(riscv64)
+  /// Virtual range of the rv64 entry assembly's first shadow stack inside
+  /// the image. The physical stage converts it to the placement before it
+  /// chooses the image's first leaf encodings.
+  @inline(never)
+  func rvEntryShadowRange() -> Range<UInt64> {
+    value(slots.rvEntryShadowStack)..<value(slots.rvEntryShadowStackTop)
+  }
+#endif
 
 /// The slots stay opaque to the optimizer: a table it could prove constant
 /// would be folded into program-counter-relative code and lose its

@@ -80,6 +80,12 @@ public struct HardwareDevice: Equatable {
 }
 public struct RegistryNode: Equatable {
   public let id: UInt64, parentID: UInt64, device: HardwareDevice
+
+  public init(id: UInt64, parentID: UInt64, device: HardwareDevice) {
+    self.id = id
+    self.parentID = parentID
+    self.device = device
+  }
 }
 public enum Unplug: Equatable { case orderly, surprise }
 public enum RegistryEvent: Equatable {
