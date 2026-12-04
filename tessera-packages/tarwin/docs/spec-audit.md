@@ -19590,6 +19590,19 @@ is the later reading.
    DeviceKit.md section 14.2), read the band the kernel's policy is in
    so that it can publish it (§26.4 rule 2), or read the energy accounts
    (§26.5). Each has its kernel side in `tarwin-power` and no number.
+   Answered in part by PW-110: bank `0x10900` of the private index holds
+   the power service's calls on its `Power` resource. `Power.wakeLocks`
+   (who holds which wake lock, paged) and `Power.revokeWakeLock` are
+   numbered and implemented in `tarwin-power/power-kernel`
+   (`PowerServiceCallTests`). PW-111 adds bank `0x10910`: a sensor
+   driver's thermal zones and samples (`Power.registerThermalZone`,
+   `Power.recordThermalSample`, `Power.removeThermalZone`) and the state
+   in force (`Power.thermalState`), over `KernelThermalSpace`
+   (`PowerThermalCallTests`). No kernel composition makes that space or
+   calls its poll yet, and no driver of the `Thermal` family exists.
+   Still without a number: sleep, restart and shutdown, the frequency
+   ceiling, polling CPUs, wake sources and network wake patterns, the
+   energy accounts.
 10. Job policy that no call can set. §11.1 lists eight policies of a job.
    The `JobPolicy` of 16-libtessera.md (64 bytes: `maxProcesses`,
    `maxThreads`, `maxHandlesPerProcess`, `memoryLimit`, `cpuShare`,

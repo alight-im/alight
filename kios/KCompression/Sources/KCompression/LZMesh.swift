@@ -15,7 +15,8 @@ enum LZMeshCodec {
         _ dst: UnsafeMutablePointer<UInt8>, _ dstSize: Int,
         _ src: UnsafePointer<UInt8>, _ srcSize: Int
     ) -> Int {
-        var decoder = LZMeshDecoder(source: src, sourceCount: srcSize, destination: dst, capacity: dstSize)
+        guard var decoder = LZMeshDecoder(source: src, sourceCount: srcSize, destination: dst, capacity: dstSize)
+        else { return 0 }
         var inPos = 0
         while true {
             guard inPos < srcSize else { return 0 }

@@ -88,3 +88,15 @@ WorkInterval.join
 WorkInterval.leave
 WorkInterval.begin
 WorkInterval.complete
+# §9.4, §26.2: what the power service asks of the kernel for its wake-lock
+# view and revocation, authorized by its Power resource (decision PW-110)
+@0x10900
+Power.wakeLocks
+Power.revokeWakeLock
+# §26.4: a sensor driver's zones and samples and the thermal state in force,
+# a bank of their own so the wake-lock numbers never move (PW-111)
+@0x10910
+Power.registerThermalZone
+Power.recordThermalSample
+Power.removeThermalZone
+Power.thermalState
