@@ -65,6 +65,7 @@ case ${TARBOOT_ROOT:-release} in
   *) echo "run.sh: TARBOOT_ROOT is release or platform" >&2; exit 2 ;;
 esac
 chain="python3 $here/soc_chain.py"
+. "$here/../../swiftq.sh"
 . "$here/tpm.sh"
 [ "${TARBOOT_PREBUILT:-}" = 1 ] || sh "$here/../build.sh" "$arch" "$work/build"
 
@@ -143,9 +144,9 @@ case ${TARBOOT_INTEGRITY:-} in
   in-force)
     [ "$arch" = rv64 ] || { echo "run.sh: TARBOOT_INTEGRITY is for rv64" >&2; exit 2; }
     tarboot_base=$(at 0x1000000)
-    clang -target riscv64-unknown-elf -march=rv64gc -mabi=lp64d -mno-relax \
+    tarboot_swiftq clang -target riscv64-unknown-elf -march=rv64gc -mabi=lp64d -mno-relax \
       -DTARBOOT_BASE="$tarboot_base" -c "$here/integrity-stage.S" -o "$work/integrity-stage.o"
-    ld.lld --image-base 0 -Ttext 0 --oformat binary -o "$work/integrity-stage.img" "$work/integrity-stage.o"
+    tarboot_swiftq ld.lld --image-base 0 -Ttext 0 --oformat binary -o "$work/integrity-stage.img" "$work/integrity-stage.o"
     entered="-kernel $work/integrity-stage.img
       -device loader,file=$work/build/tarboot.img,addr=$tarboot_base,force-raw=on" ;;
   *) echo "run.sh: TARBOOT_INTEGRITY takes in-force" >&2; exit 2 ;;

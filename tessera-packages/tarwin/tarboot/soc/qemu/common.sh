@@ -13,6 +13,7 @@
 # x64 is the UEFI chain: there is no raw payload for it, so only the
 # Embedded Swift modules the test kernel imports are compiled here.
 tarwin=$(cd "$here/../../.." && pwd)
+. "$here/../../swiftq.sh"
 arch=${TARBOOT_ARCH:-aarch64}
 case $arch in
   aarch64) triple=aarch64-none-none-elf asmtriple=aarch64-none-none-elf
@@ -41,9 +42,9 @@ build=$work/build set=$work/set identity=$work/identity
 umask 077
 
 tool() { # package directory, product -> path of the built executable
-  nice -n 10 swift build -j 2 -c release --package-path "$1" --scratch-path "$work/tools/$2" \
+  tarboot_swiftq nice -n 10 swift build -j 2 -c release --package-path "$1" --scratch-path "$work/tools/$2" \
     --product "$2" >&2
-  echo "$(swift build -c release --package-path "$1" --scratch-path "$work/tools/$2" \
+  echo "$(tarboot_swiftq swift build -c release --package-path "$1" --scratch-path "$work/tools/$2" \
     --show-bin-path)/$2"
 }
 
@@ -65,7 +66,7 @@ if [ "$arch" = x64 ]; then
     name=$1 extra=$2
     shift 2
     # shellcheck disable=SC2086
-    nice -n 10 "$swiftc" $flags $extra -module-name "$name" -emit-module \
+    tarboot_swiftq nice -n 10 "$swiftc" $flags $extra -module-name "$name" -emit-module \
       -emit-module-path "$build/$name.swiftmodule" "$@"
   }
   module KCore -no-allocations "$tarwin"/kcore/Sources/KCore/*.swift
@@ -80,16 +81,16 @@ fi
 # off there: no unaligned access. x64 keeps its identity map on and has no such
 # rule, so its machine flags are empty.
 # shellcheck disable=SC2086
-nice -n 10 "$swiftc" $machine_flags -target $triple -enable-experimental-feature Embedded \
+tarboot_swiftq nice -n 10 "$swiftc" $machine_flags -target $triple -enable-experimental-feature Embedded \
   -enable-experimental-feature RawLayout -enable-builtin-module -wmo -O \
   -Xfrontend -disable-stack-protector -parse-as-library -I "$build" -no-allocations \
   -module-name BootTestKernel -c -o "$set/kernel.o" \
   "$here/../Runtime.swift" "$here/../Console.swift" "$here/kernel/Main.swift"
-clang -target $asmtriple $assemble -c "$here/kernel/Entry.S" -o "$set/kernel-entry.o"
-ld.lld -pie -z norelro -z max-page-size=16384 --no-dynamic-linker -T "$here/kernel/kernel.ld" \
+tarboot_swiftq clang -target $asmtriple $assemble -c "$here/kernel/Entry.S" -o "$set/kernel-entry.o"
+tarboot_swiftq ld.lld -pie -z norelro -z max-page-size=16384 --no-dynamic-linker -T "$here/kernel/kernel.ld" \
   -o "$set/kernel.pie" "$set/kernel-entry.o" "$set/kernel.o"
-clang -target $asmtriple $assemble -c "$here/kernel/early.S" -o "$set/early.o"
-ld.lld -pie -z norelro -z max-page-size=16384 --no-dynamic-linker -T "$here/kernel/early.ld" \
+tarboot_swiftq clang -target $asmtriple $assemble -c "$here/kernel/early.S" -o "$set/early.o"
+tarboot_swiftq ld.lld -pie -z norelro -z max-page-size=16384 --no-dynamic-linker -T "$here/kernel/early.ld" \
   -o "$set/early.pie" "$set/early.o"
 
 # A disposable identity; its chain document is the one sign-fixture writes
