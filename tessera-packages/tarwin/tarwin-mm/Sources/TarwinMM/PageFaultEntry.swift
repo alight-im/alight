@@ -100,6 +100,20 @@ public struct PageFaultPublication: Equatable, Sendable {
   public let executable: Bool
   public let cachePolicy: MemoryCachePolicy
   public let largePage: LargePagePromotionProof?
+
+  public init(
+    pageBase: UInt64, object: MemoryObjectHandle, objectPage: Int,
+    writable: Bool, executable: Bool, cachePolicy: MemoryCachePolicy,
+    largePage: LargePagePromotionProof?
+  ) {
+    self.pageBase = pageBase
+    self.object = object
+    self.objectPage = objectPage
+    self.writable = writable
+    self.executable = executable
+    self.cachePolicy = cachePolicy
+    self.largePage = largePage
+  }
 }
 
 public enum PageFaultOutcome: Equatable, Sendable {
