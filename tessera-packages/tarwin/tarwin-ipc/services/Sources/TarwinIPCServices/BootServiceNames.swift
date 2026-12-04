@@ -33,7 +33,7 @@ public enum BootServiceName {
   @_semantics("tarwin.context.any")
   public static func valid(_ bytes: UnsafeRawBufferPointer) -> Bool {
     guard bytes.count > 0, bytes.count <= maximumLength else { return false }
-    guard unsafe bytes[0] != 0x2E, bytes[bytes.count - 1] != 0x2E else { return false }
+    guard unsafe bytes[0] != 0x2E && bytes[bytes.count - 1] != 0x2E else { return false }
     var previousDot = false
     for index in bytes.indices {
       let byte = unsafe bytes[index]

@@ -111,6 +111,8 @@ final class ProcessCreationTests: XCTestCase {
     XCTAssertEqual(image?.executable, fixture.nodeObject.pointee.koid)
     XCTAssertEqual(image?.stack, 1 << 21)
     XCTAssertEqual(child.pointee.initialMap, image?.map)
+    // Tarwin §10.1: the loader's LibTessera range travels with the process.
+    XCTAssertEqual(child.pointee.systemCallRange, 0x40_0000..<0x41_0000)
 
     // The main thread exists and is held.
     let main = child.pointee.mainThread
@@ -137,6 +139,42 @@ final class ProcessCreationTests: XCTestCase {
     XCTAssertTrue(host.terminated(child.pointee.header))
     XCTAssertTrue(host.counts().lastClosed.contains(fixture.channelObject.pointee.koid))
     XCTAssertEqual(host.mapsReleased(), [image!.map])
+  }
+
+  /// Tarwin §10.1: a process whose image recorded no LibTessera range keeps
+  /// none — the trap entry of its composition treats that as an empty range,
+  /// so no system-call instruction of such a process can pass the origin
+  /// check. An image that records one hands the exact interval to the
+  /// process, whatever it is.
+  func testTheSystemCallRangeIsTheImagesAndNoMore() {
+    let host = Host(events: 4)
+    host.imageSystemCallRange = nil
+    let fixture = LauncherFixture(host: host)
+    var kernel = fixture.calls
+
+    // Each creation moves its bootstrap channel out of the Launcher's
+    // table, so each names a fresh handle of another channel.
+    func channel() -> UInt64 {
+      host.install(
+        host.make(TarwinKind.channel, rights: TarwinRights.genericMask),
+        rights: TarwinRights.read | TarwinRights.write | TarwinRights.transfer,
+        in: fixture.launcher)
+    }
+
+    let made = kernel.call(TarwinCall.processCreate, fixture.arguments(bootstrap: channel()))
+    XCTAssertEqual(made.status, 0)
+    XCTAssertNil(fixture.child(made.first).pointee.systemCallRange)
+
+    host.imageSystemCallRange = 0x1_0000..<0x1_0000
+    let empty = kernel.call(TarwinCall.processCreate, fixture.arguments(bootstrap: channel()))
+    XCTAssertEqual(empty.status, 0)
+    XCTAssertEqual(fixture.child(empty.first).pointee.systemCallRange, 0x1_0000..<0x1_0000)
+
+    host.imageSystemCallRange = 0x6000_0000_0000..<0x6000_0001_0000
+    let high = kernel.call(TarwinCall.processCreate, fixture.arguments(bootstrap: channel()))
+    XCTAssertEqual(high.status, 0)
+    XCTAssertEqual(
+      fixture.child(high.first).pointee.systemCallRange, 0x6000_0000_0000..<0x6000_0001_0000)
   }
 
   /// Tarwin §9.4: only the registered Launch resource authorizes creation;

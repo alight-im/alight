@@ -1,0 +1,449 @@
+import XCTest
+@testable import TarwinLoaderLinking
+import TarwinLoader
+
+// Batch closure symbol resolution (Tarwin.md section 7.2 step 3): a
+// dependency-ordered closure resolves every image's imports in one pass each,
+// binding each framework before its dependents, and one import that cannot be
+// bound refuses the closure with nothing left bound.
+
+private func le(_ value: UInt64, _ n: Int) -> [UInt8] {
+  (0..<n).map { UInt8(truncatingIfNeeded: value >> ($0 * 8)) }
+}
+
+private func textBytes(_ string: String) -> [UInt8] {
+  let bytes = Array(string.utf8)
+  return le(UInt64(bytes.count), 2) + bytes
+}
+
+private func tld1(imports: [(slot: UInt64, module: String, symbol: String)]) -> [UInt8] {
+  var table: [UInt8] = []
+  for entry in imports {
+    // Data object of a package framework: kinds 1 and 1, zero tag.
+    table += le(entry.slot, 8) + [1, 1] + [UInt8](repeating: 0, count: 16) + le(0, 4)
+    table += textBytes(entry.module) + textBytes(entry.symbol)
+  }
+  let tables: [[UInt8]] = [[], [], table, [], [], [], le(0, 4), []]
+  let counts: [UInt32] = [0, 0, UInt32(imports.count), 0, 0, 0, 1, 0]
+  var position = 16 + 16 * tables.count
+  let total = position + tables.reduce(0) { $0 + $1.count }
+  var bytes: [UInt8] = [84, 76, 68, 49, 1, 0, 8, 0]
+  bytes += le(UInt64(total), 4) + [0, 0, 0, 0]
+  for (index, each) in tables.enumerated() {
+    bytes += le(UInt64(position), 4) + le(UInt64(each.count), 4)
+      + le(UInt64(counts[index]), 4) + [0, 0, 0, 0]
+    position += each.count
+  }
+  for each in tables { bytes += each }
+  return bytes
+}
+
+/// An x64 image of the Tessera profile with `.tirload` in the RO segment,
+/// an RW segment for import slots and, for frameworks, a dynamic symbol
+/// table exporting data objects of `.rodata`.
+struct ClosureFixture {
+  static let base: UInt64 = 0x10000
+  static let textAt = 256
+  static let textBytes = 16
+  static let roAt = 4096
+  static let rwAt = 8192
+  static let rwBytes = 256
+  static let notesAt = 12288
+
+  let bytes: [UInt8]
+  /// Virtual addresses of the data exports, by name.
+  var objects: [String: UInt64] = [:]
+
+  static func rwSlot(_ index: UInt64) -> UInt64 {
+    base + UInt64(rwAt) + index * 8
+  }
+
+  init(
+    imports: [(slot: UInt64, module: String, symbol: String)], exports: [String] = []
+  ) {
+    let records = tld1(imports: imports)
+    var file = [UInt8](repeating: 0, count: Self.notesAt)
+    func put(_ value: UInt64, _ at: Int, _ n: Int) {
+      for i in 0..<n { file[at + i] = UInt8(truncatingIfNeeded: value >> (8 * i)) }
+    }
+    put(0x464c_457f, 0, 4)
+    file[4...6] = [2, 1, 1]
+    put(3, 16, 2)
+    put(UInt64(ElfMachine.x64), 18, 2)
+    put(1, 20, 4)
+    put(64, 32, 8)
+    put(64, 52, 2)
+    put(56, 54, 2)
+    put(4, 56, 2)
+    func program(_ index: Int, _ type: UInt64, _ flags: UInt64, _ offset: Int, _ size: Int) {
+      let at = 64 + index * 56
+      put(type, at, 4)
+      put(flags, at + 4, 4)
+      put(UInt64(offset), at + 8, 8)
+      put(type == 1 ? Self.base + UInt64(offset) : 0, at + 16, 8)
+      put(UInt64(size), at + 32, 8)
+      put(type == 1 ? UInt64(size) : 0, at + 40, 8)
+      put(type == 1 ? 4096 : 4, at + 48, 8)
+    }
+    // The RO segment holds `.tirload` and, 8-aligned behind it, one 8-byte
+    // data object per export.
+    let objectsAt = (Self.roAt + records.count + 7) & ~7
+    let objectBytes = 8 * max(exports.count, 1)
+    let roBytes = objectsAt - Self.roAt + objectBytes
+    program(0, 1, 5, 0, Self.textAt + Self.textBytes)
+    program(1, 1, 4, Self.roAt, roBytes)
+    program(2, 1, 6, Self.rwAt, Self.rwBytes)
+    for (index, byte) in records.enumerated() { file[Self.roAt + index] = byte }
+
+    func note(_ type: UInt64, _ desc: [UInt8]) {
+      file += le(8, 4) + le(UInt64(desc.count), 4) + le(type, 4) + Array("Tessera\0".utf8)
+      file += desc + [UInt8](repeating: 0, count: (4 - desc.count % 4) % 4)
+    }
+    note(1, [UInt8](repeating: 0, count: 32))
+    for type: UInt64 in 2...5 { note(type, [0]) }
+    note(7, [1, 1])
+    program(3, 4, 4, Self.notesAt, file.count - Self.notesAt)
+
+    var symbols = [UInt8](repeating: 0, count: 24)
+    var strings: [UInt8] = [0]
+    for (index, export) in exports.enumerated() {
+      let name = strings.count
+      strings += Array(export.utf8) + [0]
+      let value = Self.base + UInt64(objectsAt + 8 * index)
+      objects[export] = value
+      // Section index 5 is `.rodata` below.
+      symbols += le(UInt64(name), 4) + [0x11, 0] + le(5, 2) + le(value, 8) + le(8, 8)
+    }
+    if exports.isEmpty { strings.append(0) }
+
+    func aligned() { file += [UInt8](repeating: 0, count: (8 - file.count % 8) % 8) }
+    aligned()
+    let symbolsAt = file.count
+    file += symbols
+    let stringsAt = file.count
+    file += strings
+    aligned()
+    let names = Array("\0.shstrtab\0.dynsym\0.dynstr\0.text\0.data\0.rodata\0.tirload\0".utf8)
+    // Name offsets: 1 .shstrtab, 11 .dynsym, 19 .dynstr, 27 .text, 33 .data,
+    // 39 .rodata, 47 .tirload.
+    let shstrAt = file.count
+    file += names
+    aligned()
+    let tableAt = file.count
+    let sectionCount = 8
+    file += [UInt8](repeating: 0, count: 64 * sectionCount)
+    put(UInt64(tableAt), 40, 8)
+    put(64, 58, 2)
+    put(UInt64(sectionCount), 60, 2)
+    put(1, 62, 2)
+    func writeSection(
+      _ index: Int, _ name: Int, _ type: UInt64, _ flags: UInt64, _ address: UInt64,
+      _ offset: Int, _ size: Int, link: UInt64 = 0, info: UInt64 = 0, align: UInt64 = 1,
+      entry: UInt64 = 0
+    ) {
+      let at = tableAt + index * 64
+      put(UInt64(name), at, 4)
+      put(type, at + 4, 4)
+      put(flags, at + 8, 8)
+      put(address, at + 16, 8)
+      put(UInt64(offset), at + 24, 8)
+      put(UInt64(size), at + 32, 8)
+      put(link, at + 40, 4)
+      put(info, at + 44, 4)
+      put(align, at + 48, 8)
+      put(entry, at + 56, 8)
+    }
+    writeSection(1, 1, 3, 0, 0, shstrAt, names.count)
+    writeSection(
+      2, 11, 11, 0, 0, symbolsAt, symbols.count, link: 3, info: 1, align: 8, entry: 24)
+    writeSection(3, 19, 3, 0, 0, stringsAt, strings.count)
+    // Sections are in the TVISA 18.2 order the inventory validation requires:
+    // .text before .rodata before .data.
+    writeSection(4, 27, 1, 6, Self.base + UInt64(Self.textAt), Self.textAt, Self.textBytes)
+    writeSection(
+      5, 39, 1, 2, Self.base + UInt64(objectsAt), objectsAt, objectBytes)
+    writeSection(6, 33, 1, 3, Self.base + UInt64(Self.rwAt), Self.rwAt, Self.rwBytes)
+    writeSection(
+      7, 47, 1, 2, Self.base + UInt64(Self.roAt), Self.roAt, records.count)
+    bytes = file
+  }
+
+  func inspect() -> InspectedImage? {
+    bytes.withUnsafeBytes {
+      inspectELF(
+        $0, target: ElfMachine.x64, addressLimit: 1 << 32, finalized: false,
+        requiresEntry: false, requiresLoaderRecords: true)
+    }
+  }
+}
+
+/// A validated closure image with its export index in pinned storage.
+final class PinnedClosureImage {
+  let fixture: ClosureFixture
+  let validated: LinkValidatedImage?
+  let exports: ImageExportIndex?
+  private let exportRecords: UnsafeMutableBufferPointer<ImageExportRecord>
+  private let exportNames: UnsafeMutableRawBufferPointer
+  private let exportMetadata: UnsafeMutableRawBufferPointer
+
+  init(fixture: ClosureFixture, reservationBytes: UInt64) {
+    self.fixture = fixture
+    let inspected = fixture.inspect()
+    var scratch = [LoaderWriteDestination](
+      repeating: LoaderWriteDestination(start: 0, bytes: 0), count: 64)
+    validated = fixture.bytes.withUnsafeBytes { file in
+      guard let inspected else { return nil }
+      return scratch.withUnsafeMutableBufferPointer { buffer in
+        validateLinkImage(
+          inspected, file: file, machine: ElfMachine.x64,
+          reservationBytes: reservationBytes, writeScratch: buffer)
+      }
+    }
+    let need = fixture.bytes.withUnsafeBytes { file in
+      inspected.flatMap { imageExportRequirement($0, file: file) }
+    }
+    exportRecords = .allocate(capacity: need?.exports ?? 0)
+    exportRecords.initialize(repeating: ImageExportRecord())
+    exportNames = .allocate(byteCount: max(need?.nameBytes ?? 0, 1), alignment: 1)
+    exportMetadata = .allocate(byteCount: max(need?.metadataBytes ?? 0, 1), alignment: 1)
+    if let need, need.exports != 0 {
+      let storage = ImageExportStorage(
+        records: UnsafeMutableBufferPointer(start: exportRecords.baseAddress, count: need.exports),
+        names: UnsafeMutableRawBufferPointer(
+          start: exportNames.baseAddress, count: need.nameBytes),
+        metadata: UnsafeMutableRawBufferPointer(
+          start: exportMetadata.baseAddress, count: need.metadataBytes))
+      exports = fixture.bytes.withUnsafeBytes { file in
+        inspected.flatMap { parsed in
+          ImageExportIndex(parsed, file: file, machine: ElfMachine.x64, storage: storage)
+        }
+      }
+    } else {
+      exports = nil
+    }
+  }
+
+  deinit {
+    exportRecords.deallocate()
+    exportNames.deallocate()
+    exportMetadata.deallocate()
+  }
+}
+
+final class LinkClosureResolutionTests: XCTestCase {
+  private let reservationBytes: UInt64 = 0x10000 + 16384
+
+  private final class Modules {
+    let records: UnsafeMutableBufferPointer<ImageModuleRecord>
+    var table: ImageModuleTable
+
+    init(capacity: Int) {
+      records = .allocate(capacity: capacity)
+      records.initialize(repeating: ImageModuleRecord())
+      table = ImageModuleTable(records: records)
+    }
+
+    deinit { records.deallocate() }
+
+    func state(_ name: String) -> ImageModuleState {
+      Array(name.utf8).withUnsafeBytes { table.state(of: $0) }
+    }
+  }
+
+  /// Resolve a closure through a module table, in index order. Returns the
+  /// resolution and the per-image import address lists.
+  private func resolve(
+    images: [(image: PinnedClosureImage, name: String, base: UInt64, reuse: Bool)],
+    modules: Modules
+  ) -> (LinkClosureResolution, [[UInt64]]) {
+    // Pinned name bytes, one copy per image.
+    let pinnedNames = images.map { element -> UnsafeMutableRawBufferPointer in
+      let copy = UnsafeMutableBufferPointer<UInt8>.allocate(
+        capacity: max(element.name.utf8.count, 1))
+      copy.initialize(repeating: 0)
+      for (at, byte) in element.name.utf8.enumerated() { copy[at] = byte }
+      return UnsafeMutableRawBufferPointer(copy)
+    }
+    // The module table records the name bytes by reference: they stay
+    // allocated for the rest of the test process, as a process's pinned
+    // module names would in the kernel.
+    var elements = zip(images, pinnedNames).map { element, name in
+      LinkClosureImage(
+        validated: element.image.validated!,
+        name: UnsafeRawBufferPointer(start: name.baseAddress, count: element.name.utf8.count),
+        exports: element.image.exports, base: element.base)
+    }
+    var steps = images.indices.map { index in
+      LoaderImageLoadStep(image: UInt32(index), reuseExisting: images[index].reuse)
+    }
+    let counts = elements.map { element -> Int in
+      guard var cursor = LoaderImportCursor(
+        element.validated.directory, section: element.validated.section)
+      else { return 0 }
+      var count = 0
+      while cursor.next() != nil { count += 1 }
+      return count
+    }
+    var pinnedLists = counts.map { count -> UnsafeMutableBufferPointer<UInt64> in
+      let storage = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: max(count, 1))
+      storage.initialize(repeating: 0)
+      return UnsafeMutableBufferPointer(start: storage.baseAddress, count: count)
+    }
+    defer { pinnedLists.forEach { $0.deallocate() } }
+    var handleStorage = [ImageModuleHandle?](repeating: nil, count: elements.count)
+    var result: LinkClosureResolution = .invalid
+    elements.withUnsafeBufferPointer { imageBuffer in
+      steps.withUnsafeBufferPointer { stepBuffer in
+        pinnedLists.withUnsafeMutableBufferPointer { listTable in
+          handleStorage.withUnsafeMutableBufferPointer { handles in
+            result = resolveLinkClosure(
+              images: imageBuffer, order: stepBuffer, addressLists: listTable,
+              handles: handles, modules: &modules.table)
+          }
+        }
+      }
+    }
+    let lists = zip(counts, pinnedLists).map { count, storage in
+      Array(UnsafeBufferPointer(start: storage.baseAddress, count: count))
+    }
+    return (result, lists)
+  }
+
+
+  func testClosureResolvesImportsAgainstClosureFramework() {
+    let frameworkFixture = ClosureFixture(imports: [], exports: ["object"])
+    let rootFixture = ClosureFixture(
+      imports: [(ClosureFixture.rwSlot(0), "framework", "object")])
+    let framework = PinnedClosureImage(
+      fixture: frameworkFixture, reservationBytes: reservationBytes)
+    let root = PinnedClosureImage(fixture: rootFixture, reservationBytes: reservationBytes)
+    XCTAssertNotNil(framework.validated, "framework fixture does not validate")
+    XCTAssertNotNil(root.validated, "root fixture does not validate")
+    XCTAssertNotNil(framework.exports, "framework fixture has no export index")
+    guard framework.validated != nil, root.validated != nil, framework.exports != nil
+    else { return }
+    let modules = Modules(capacity: 4)
+    // Dependency order: the framework first, the root second. Names sort
+    // "framework" before the empty-root order used for planning; the steps
+    // index the images array as given.
+    let (result, lists) = resolve(
+      images: [
+        (framework, "framework", 0x4000_0000, false),
+        (root, "", 0x8000_0000, false),
+      ], modules: modules)
+    XCTAssertEqual(result, .resolved)
+    guard let object = frameworkFixture.objects["object"] else {
+      XCTFail("fixture has no object")
+      return
+    }
+    // The root's one import is the object at the framework's load bias.
+    XCTAssertEqual(lists[1], [0x4000_0000 + object])
+    if case .loaded(let base) = modules.state("framework") {
+      XCTAssertEqual(base, 0x4000_0000)
+    } else {
+      XCTFail("the framework is not bound after resolution")
+    }
+  }
+
+  func testMissingSymbolRefusesAndLeavesNothingBound() {
+    let frameworkFixture = ClosureFixture(imports: [], exports: ["object"])
+    let rootFixture = ClosureFixture(
+      imports: [(ClosureFixture.rwSlot(0), "framework", "absent")])
+    let framework = PinnedClosureImage(
+      fixture: frameworkFixture, reservationBytes: reservationBytes)
+    let root = PinnedClosureImage(fixture: rootFixture, reservationBytes: reservationBytes)
+    guard framework.validated != nil, root.validated != nil else {
+      XCTFail("fixtures do not validate")
+      return
+    }
+    let modules = Modules(capacity: 4)
+    let (result, _) = resolve(
+      images: [
+        (framework, "framework", 0x4000_0000, false),
+        (root, "", 0x8000_0000, false),
+      ], modules: modules)
+    guard case .linkFailure(let image, let failure) = result else {
+      XCTFail("a missing symbol resolved")
+      return
+    }
+    XCTAssertEqual(image, 1)
+    XCTAssertEqual(failure.cause, .symbolMissing)
+    if case .absent = modules.state("framework") {} else {
+      XCTFail("the framework stayed bound after the refusal")
+    }
+  }
+
+  func testModuleAbsentFromClosureAndProcessRefuses() {
+    let rootFixture = ClosureFixture(
+      imports: [(ClosureFixture.rwSlot(0), "framework", "object")])
+    let root = PinnedClosureImage(fixture: rootFixture, reservationBytes: reservationBytes)
+    guard root.validated != nil else {
+      XCTFail("fixture does not validate")
+      return
+    }
+    let modules = Modules(capacity: 4)
+    let (result, _) = resolve(
+      images: [(root, "", 0x8000_0000, false)], modules: modules)
+    guard case .linkFailure(_, let failure) = result else {
+      XCTFail("an import of an absent module resolved")
+      return
+    }
+    XCTAssertEqual(failure.cause, .moduleMissing)
+  }
+
+  func testDuplicateModuleNamesAreRefused() {
+    let firstFixture = ClosureFixture(imports: [], exports: ["object"])
+    let secondFixture = ClosureFixture(imports: [], exports: ["object"])
+    let first = PinnedClosureImage(fixture: firstFixture, reservationBytes: reservationBytes)
+    let second = PinnedClosureImage(fixture: secondFixture, reservationBytes: reservationBytes)
+    guard first.validated != nil, second.validated != nil else {
+      XCTFail("fixtures do not validate")
+      return
+    }
+    let modules = Modules(capacity: 4)
+    let (result, _) = resolve(
+      images: [
+        (first, "framework", 0x4000_0000, false),
+        (second, "framework", 0x5000_0000, false),
+      ], modules: modules)
+    guard case .duplicateModule(let image) = result else {
+      XCTFail("two modules of one name resolved")
+      return
+    }
+    XCTAssertEqual(image, 1)
+    if case .absent = modules.state("framework") {} else {
+      XCTFail("a module stayed bound after the refusal")
+    }
+  }
+
+  func testAlreadyLoadedModuleIsNotBoundAgain() {
+    let frameworkFixture = ClosureFixture(imports: [], exports: ["object"])
+    let rootFixture = ClosureFixture(
+      imports: [(ClosureFixture.rwSlot(0), "framework", "object")])
+    let framework = PinnedClosureImage(
+      fixture: frameworkFixture, reservationBytes: reservationBytes)
+    let root = PinnedClosureImage(fixture: rootFixture, reservationBytes: reservationBytes)
+    guard framework.validated != nil, root.validated != nil, framework.exports != nil else {
+      XCTFail("fixtures do not validate")
+      return
+    }
+    let modules = Modules(capacity: 4)
+    // Load the framework first, as a prior load of the process did.
+    let (firstResult, _) = resolve(
+      images: [(framework, "framework", 0x4000_0000, false)], modules: modules)
+    XCTAssertEqual(firstResult, .resolved)
+    // A later closure reuses it: the plan marks it alreadyLoaded and the
+    // root resolves against the bound module without any new binding.
+    let (result, lists) = resolve(
+      images: [
+        (framework, "framework", 0x4000_0000, true),
+        (root, "", 0x8000_0000, false),
+      ], modules: modules)
+    XCTAssertEqual(result, .resolved)
+    guard let object = frameworkFixture.objects["object"] else {
+      XCTFail("fixture has no object")
+      return
+    }
+    XCTAssertEqual(lists[1], [0x4000_0000 + object])
+  }
+}

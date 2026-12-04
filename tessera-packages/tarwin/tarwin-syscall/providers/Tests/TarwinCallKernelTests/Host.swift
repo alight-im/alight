@@ -70,6 +70,9 @@ final class Host: @unchecked Sendable {
   var imageRefusal: ProcessPreparation?
   var imageHandles = 8
   var imageEntitlements: UInt64 = 0
+  /// The LibTessera system-call range the loader recorded for the next
+  /// image, or nil when the machine records none.
+  var imageSystemCallRange: Range<UInt64>? = 0x40_0000..<0x41_0000
   private(set) var images: [(executable: UInt64, identity: ProcessIdentity, stack: UInt64, map: UInt64)] = []
   private(set) var discardedImages: [UInt64] = []
   private var nextMap: UInt64 = 0x100
@@ -431,6 +434,7 @@ final class Host: @unchecked Sendable {
     return .ready(
       ProcessImage(
         map: nextMap, launch: launch, executableEntitlements: imageEntitlements, salt: nextSalt,
+        systemCallRange: imageSystemCallRange,
         storage: ProcessStorage(threads: slots, cells: cells)))
   }
 

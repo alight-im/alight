@@ -247,14 +247,24 @@ public struct DriverRestartOrchestrator: Equatable {
     }
   }
 
-  /// DeviceKit's watchdog declared the exact running instance hung. The process
-  /// is killed first; containment starts when its termination is observed.
+  /// DeviceKit's watchdog declared the exact running or starting instance
+  /// hung. A replacement can hang inside Driver.start after receiving device
+  /// access; treating that window as outside failure containment would leave
+  /// it able to program the group indefinitely. Termination and containment
+  /// are ordered together, while the replacement gate still waits for both.
   public mutating func watchdogHung(
     lease: GroupLease, at now: UInt64
   ) -> [DriverRestartEffect] {
-    guard case .running(let current) = phase, current == lease else { return [] }
-    return beginFailure(
-      lease: lease, cause: .hung, processEnded: false, withdrawLease: false, at: now)
+    switch phase {
+    case .running(let current) where current == lease:
+      return beginFailure(
+        lease: lease, cause: .hung, processEnded: false, withdrawLease: false, at: now)
+    case .starting(_, let replacement?, _) where replacement == lease:
+      return beginFailure(
+        lease: lease, cause: .hung, processEnded: false, withdrawLease: false, at: now)
+    default:
+      return []
+    }
   }
 
   /// The IOMMU reported DMA outside the group's domain. The lease is withdrawn
@@ -263,9 +273,20 @@ public struct DriverRestartOrchestrator: Equatable {
   public mutating func dmaFaultObserved(
     group: UInt64, at now: UInt64
   ) -> [DriverRestartEffect] {
-    guard case .running(let current) = phase, current.group == group else { return [] }
-    return beginFailure(
-      lease: current, cause: .dmaFault, processEnded: false, withdrawLease: true, at: now)
+    switch phase {
+    case .running(let current) where current.group == group:
+      return beginFailure(
+        lease: current, cause: .dmaFault, processEnded: false, withdrawLease: true, at: now)
+    case .starting(_, let replacement?, _) where replacement.group == group:
+      // DMA becomes possible as soon as the replacement lease is granted,
+      // before Driver.start has answered. The lease is already exact evidence
+      // of the process that could have caused the fault.
+      return beginFailure(
+        lease: replacement, cause: .dmaFault, processEnded: false,
+        withdrawLease: true, at: now)
+    default:
+      return []
+    }
   }
 
   /// The process model confirmed termination of the exact lease. Stale

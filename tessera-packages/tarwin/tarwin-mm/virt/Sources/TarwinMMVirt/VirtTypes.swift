@@ -161,6 +161,22 @@ public enum VirtBackingMutation: UInt8, Equatable, Sendable {
   case cachePolicyChange = 9
 }
 
+
+/// Whether a mutation hands the old backing storage to a different owner or
+/// destroys that ownership epoch. Authority-only mutations still require their
+/// scoped translations to be revoked, but the same backing and lease remain
+/// the object's backing afterwards and the ledger epoch must reopen rather
+/// than releasing the lease.
+public func virtBackingMutationHandsOffStorage(_ mutation: VirtBackingMutation) -> Bool {
+  switch mutation {
+  case .copyOnWrite, .privateFileCopy, .compression, .swapOut, .decommit,
+    .objectDestruction, .purge:
+    return true
+  case .fileWriteUpgrade, .cachePolicyChange:
+    return false
+  }
+}
+
 /// The states of the backing-storage handoff ledger. `open` backing may gain
 /// translation consumers. Once a mutation asks for ownership no new consumer
 /// is admitted; when the consumers already published are all revoked the

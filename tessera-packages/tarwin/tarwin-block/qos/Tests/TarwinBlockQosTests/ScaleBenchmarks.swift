@@ -89,4 +89,66 @@ final class QosScaleBenchmarkTests: XCTestCase {
     XCTAssertGreaterThan(stampRanks, 0)
     checkBatches(batchTimes, batch: batch, "block QoS command stamping")
   }
+
+  /// The whole public submission path — resolve, stamp and enqueue — inside
+  /// a device whose live scheduler occupancy does not change. Thirty-two
+  /// reads stay queued throughout: every iteration admits one, issues one
+  /// and completes one. Submission history and operation IDs grow while the
+  /// ready trees hold the same shape, so growth across the run is cost the
+  /// history itself added, not a deeper live queue. Dispatch and completion
+  /// are part of the measured step because they are what keep that shape
+  /// constant; they exercise the same fixed-summary scheduler paths every
+  /// time. Assertions live outside the timed loop.
+  func testQueueSubmissionCostDoesNotGrowWithSubmissionHistory() {
+    let slab = QosTestSlotSlab(count: 64)
+    var q = BlockQueue(
+      limits: BlockLimits(
+        capacity: 4096, blockBytes: 512, maxVectors: 64, flush: true, fua: true,
+        discard: true, zero: true, readOnly: false, atomicUnit: 1)!,
+      queueCount: 1, pendingLimit: 64, depth: 4, slots: slab.slots)!
+    for index in 0..<32 {
+      let id = q.enqueue(
+        BlockCommand(op: .read, lba: UInt64(index * 8), blocks: 1, qos: .standard, queue: 0))
+      XCTAssertNotEqual(id, 0)
+    }
+
+    let iterations = 160_000
+    let batch = 20_000
+    var batchTimes: [UInt64] = []
+    let threading = ModelThreading(
+      effective: BlockThreadClass.standard, ceiling: BlockThreadClass.deadline)
+    var submitFailures = 0
+    var dispatchFailures = 0
+    var completeFailures = 0
+    var completions = 0
+    var start = Self.nanoseconds()
+    for iteration in 0..<iterations {
+      let command = BlockCommand(
+        op: .read, lba: UInt64((iteration % 512) * 8), blocks: 1, qos: .standard, queue: 0)
+      if let id = BlockQosSubmission.stamped(
+        &q, command, requested: .standard, threading: threading), id != 0
+      {
+        let issued = q.dispatch(0)
+        if issued == 0 {
+          dispatchFailures += 1
+        } else if q.complete(0, q.epoch, issued) {
+          completions += 1
+        } else {
+          completeFailures += 1
+        }
+      } else {
+        submitFailures += 1
+      }
+      if (iteration + 1) % batch == 0 {
+        let end = Self.nanoseconds()
+        batchTimes.append(end - start)
+        start = end
+      }
+    }
+    XCTAssertEqual(submitFailures, 0)
+    XCTAssertEqual(dispatchFailures, 0)
+    XCTAssertEqual(completeFailures, 0)
+    XCTAssertEqual(completions, iterations)
+    checkBatches(batchTimes, batch: batch, "block QoS queue submission")
+  }
 }
