@@ -10,9 +10,12 @@ import TarwinMM
 // watermark, and the coldness classes an age falls into, which the rungs of
 // the ladder read as their candidacy thresholds.
 
-/// How cold a page or compressed block is, from its halved age byte. The
-/// classes are ordered by temperature; reclamation rungs draw only from the
-/// cold end, and the background compactor only from the coldest.
+/// How cold a page or compressed block is, from its halved age byte. Ages
+/// run the way tarwin-mm's aging mechanism keeps them: an access sets the
+/// byte to 255 and every aging epoch halves it, so a hot page carries a high
+/// age that decays toward zero with silence, and coldness is a *low* age.
+/// The classes are ordered by temperature; reclamation rungs draw only from
+/// the cold end, and the background compactor only from the coldest.
 public enum ColdnessClass: UInt8, Equatable, Comparable, Sendable {
   /// Touched in the current epoch: never a victim of anything.
   case hot = 0
@@ -29,18 +32,20 @@ public enum ColdnessClass: UInt8, Equatable, Comparable, Sendable {
   }
 }
 
-/// The age thresholds of one machine. Ages are bytes halved at every epoch,
-/// so a threshold of `n` means "no access evidence for about n epochs".
-/// `cold` gates the compression rung; `coldest` gates zstd recompression
-/// and swap. `coldest` must exceed `cold`: compressing a page only to write
-/// it out in the same breath pays the compression for nothing, and
-/// recompressing a page that is merely cold churns the pool.
+/// The age thresholds of one machine. Ages decay by halving from 255 at the
+/// last access, so a threshold of `n` admits what has been silent for about
+/// `log2(255/n)` epochs. `cold` gates the compression rung; `coldest` gates
+/// zstd recompression and swap. `cold` must exceed `coldest`: a page enters
+/// the pool only after some epochs of silence and reaches the write-out
+/// class only after more, so compressing never pays for a page that was
+/// already cold enough to swap, and recompression never churns a block that
+/// is merely cold.
 public struct ColdnessThresholds: Equatable, Sendable {
   public let cold: UInt8
   public let coldest: UInt8
 
   public init?(cold: UInt8, coldest: UInt8) {
-    if cold >= coldest { return nil }
+    if cold <= coldest || cold >= 255 { return nil }
     self.cold = cold
     self.coldest = coldest
   }
@@ -53,33 +58,40 @@ public struct ColdnessThresholds: Equatable, Sendable {
   }
 }
 
-/// The machine defaults (decision RC-004): cold at age 4 — no evidence for
-/// four epochs, which at the fastest cadence below is still tens of seconds
-/// of silence — coldest at 7. Both far below the byte's saturation, so a
-/// page that is never touched reaches them and a page touched occasionally
-/// never does.
+/// The machine defaults (decision RC-004): cold at age 15 or below — about
+/// four epochs of silence since the last access (255 halving through 127,
+/// 63, 31, 15), which at the fastest cadence below is still tens of seconds
+/// — coldest at 3 or below, about six epochs. Both far above zero, so a
+/// page touched even once in the recent epochs of a busy machine does not
+/// reach them, while a never-touched page halve-decays through both.
 public func machineColdnessThresholds() -> ColdnessThresholds {
-  return ColdnessThresholds(uncheckedCold: 4, coldest: 7)
+  return ColdnessThresholds(uncheckedCold: 15, coldest: 3)
 }
 
-/// The class one age byte falls into under the thresholds.
+/// The class one age byte falls into under the thresholds. Coldness is a
+/// low age: at or below `coldest` the block is in the coldest class, at or
+/// below `cold` the cold one.
 public func coldnessOf(age: UInt8, thresholds: ColdnessThresholds) -> ColdnessClass {
-  if age >= thresholds.coldest { return .coldest }
-  if age >= thresholds.cold { return .cold }
-  if age >= 2 { return .warm }
+  if age <= thresholds.coldest { return .coldest }
+  if age <= thresholds.cold { return .cold }
+  if age < 255 { return .warm }
   return .hot
 }
 
 /// True when a resident anonymous page of this age is a compression
 /// candidate. Pages of frozen processes are first in line for reclamation
-/// (section 11.1), so a frozen mark admits the page one class earlier: the
-/// freeze is itself the user's evidence the process is not working, and the
-/// aging evidence is then only a guard against a misjudged freeze.
+/// (section 11.1), so a frozen mark admits the page one epoch-class
+/// earlier — the threshold doubled: the freeze is itself the user's
+/// evidence the process is not working, and the aging evidence is then only
+/// a guard against a misjudged freeze.
 public func compressionCandidate(
   age: UInt8, frozen: Bool, thresholds: ColdnessThresholds
 ) -> Bool {
-  if frozen { return age >= thresholds.cold / 2 }
-  return age >= thresholds.cold
+  if frozen {
+    let relaxed = thresholds.cold >= 128 ? UInt8(255) : thresholds.cold * 2
+    return age <= relaxed && age < 255
+  }
+  return age <= thresholds.cold
 }
 
 /// True when a compressed block of this age is a zstd recompression
@@ -88,13 +100,13 @@ public func compressionCandidate(
 /// RAM's way at compressed size, so the marginal saving never justifies
 /// churning a block the owner may touch next epoch.
 public func recompressionCandidate(age: UInt8, thresholds: ColdnessThresholds) -> Bool {
-  return age >= thresholds.coldest
+  return age <= thresholds.coldest
 }
 
 /// True when a compressed block of this age belongs in the swap-out class —
 /// the coldest segments of the pool, which section 13.7 writes out.
 public func swapCandidate(age: UInt8, thresholds: ColdnessThresholds) -> Bool {
-  return age >= thresholds.coldest
+  return age <= thresholds.coldest
 }
 
 /// The aging cadence in depth. An epoch is the pressure thread's unit of

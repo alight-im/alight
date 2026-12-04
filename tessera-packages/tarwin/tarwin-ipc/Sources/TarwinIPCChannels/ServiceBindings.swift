@@ -54,10 +54,10 @@ public struct ServiceBindingTable: ~Copyable {
     objects: UnsafeMutableBufferPointer<ServiceBindingObjectStorage>
   ) {
     guard slots.count != 0, slots.count == objects.count,
-      slots.baseAddress != nil, objects.baseAddress != nil
+      unsafe slots.baseAddress != nil, unsafe objects.baseAddress != nil
     else { return nil }
-    self.slots = IPCPinnedSlab(slots)
-    self.objects = IPCPinnedSlab(objects)
+    self.slots = unsafe IPCPinnedSlab(slots)
+    self.objects = unsafe IPCPinnedSlab(objects)
     for index in slots.indices {
       self.slots[index].endpoint = 0
       self.slots[index].bucketHead = -1
@@ -114,7 +114,7 @@ public struct ServiceBindingTable: ~Copyable {
     guard slots.indices.contains(index), slots[index].endpoint != 0,
       objects[index].header != nil
     else { return nil }
-    return withUnsafeMutablePointer(to: &objects[index].header!) { $0 }
+    return withUnsafeMutablePointer(to: &objects[index].header!) { unsafe $0 }
   }
 
   /// The slot holding an endpoint's binding, below `capacity`: where an owner
@@ -130,9 +130,9 @@ public struct ServiceBindingTable: ~Copyable {
     endpoint: UInt64, pair: borrowing ChannelPair, end: ChannelEnd
   ) -> ServiceEnd? {
     guard endpoint != 0, pair.endpointKoid(end) == endpoint,
-      let index = index(ofEndpoint: endpoint), let object = objectPointer(at: index)
+      let index = index(ofEndpoint: endpoint), let object = unsafe objectPointer(at: index)
     else { return nil }
-    return ServiceEnd(object: UnsafePointer(object), pair: pair, end: end)
+    return unsafe ServiceEnd(object: UnsafePointer(object), pair: pair, end: end)
   }
 
   /// Mint and bind a Service object for one channel endpoint. The object has
@@ -159,8 +159,8 @@ public struct ServiceBindingTable: ~Copyable {
     slots[free].end = end
     link(free, endpoint: endpoint)
     count += 1
-    guard let object = objectPointer(at: free),
-      let service = ServiceEnd(object: UnsafePointer(object), pair: pair, end: end)
+    guard let object = unsafe objectPointer(at: free),
+      let service = unsafe ServiceEnd(object: UnsafePointer(object), pair: pair, end: end)
     else {
       preconditionFailure("fresh service object did not form a binding witness")
     }
@@ -168,8 +168,8 @@ public struct ServiceBindingTable: ~Copyable {
   }
 
   private func destroy(_ index: Int) {
-    guard let object = objectPointer(at: index) else { return }
-    precondition(
+    guard let object = unsafe objectPointer(at: index) else { return }
+    unsafe precondition(
       object.pointee.release() == .destroy,
       "private service object escaped its binding table")
     _ = objects[index].header.take()
@@ -180,10 +180,10 @@ public struct ServiceBindingTable: ~Copyable {
   /// grant may ever keep it alive.
   @discardableResult
   public mutating func unbind(endpoint: UInt64) -> ServiceUnbindResult {
-    guard let index = index(ofEndpoint: endpoint), let object = objectPointer(at: index) else {
+    guard let index = index(ofEndpoint: endpoint), let object = unsafe objectPointer(at: index) else {
       return .notFound
     }
-    let service = object.pointee.koid
+    let service = unsafe object.pointee.koid
     unlink(index, endpoint: endpoint)
     destroy(index)
     slots[index].endpoint = 0

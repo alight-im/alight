@@ -41,8 +41,8 @@ public enum SplitPortEnterCalls {
     context: inout C, words: UnsafeBufferPointer<UInt64>
   ) -> PortEnterOutcome<C.Scheduler.Ticket> {
     guard words.count == 2 else { return .completed(enterError(1)) }
-    let name = words[0]
-    let deadline = words[1]
+    let name = unsafe words[0]
+    let deadline = unsafe words[1]
     return context.withPort(named: name) { entry, table, process, work, scheduler, now in
       switch entry.prepareEnter(
         name: name, process: process, table: &table, deadline: deadline, now: now, work: &work)
@@ -51,7 +51,7 @@ public enum SplitPortEnterCalls {
       case .ready: return .completed(CallResult())
       case .wouldSleep:
         guard
-          let ticket = scheduler.enrollWaiter(
+          let ticket = unsafe scheduler.enrollWaiter(
             named: name, on: entry.header, deadline: deadline, now: now)
         else { return .completed(enterError(30)) }
         return .blocked(ticket)
@@ -75,7 +75,7 @@ public struct PortEnterCalls<C: PortEnterCaller>: CallProvider {
   public mutating func invoke(number: UInt64, words: UnsafeBufferPointer<UInt64>) -> CallResult {
     guard number == TarwinCall.portEnter else { return enterError(10) }
     while true {
-      switch SplitPortEnterCalls.begin(context: &context, words: words) {
+      switch unsafe SplitPortEnterCalls.begin(context: &context, words: words) {
       case .completed(let result): return result
       case .blocked(let ticket):
         switch context.park(ticket) {

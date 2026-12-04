@@ -57,6 +57,7 @@ private func ringChannelCallImmediate(
 /// lookup exposes the endpoint table so composition can use the same table in
 /// its write path. This type owns the submission-side exactly-once state
 /// machine; a matched response provider finishes the reserved operation.
+@safe
 public struct RingChannelCallExecutor<
   Lookup: RingChannelCallLookup & ~Copyable,
   Memory: RingSubmissionMemory & ~Copyable,
@@ -80,27 +81,27 @@ public struct RingChannelCallExecutor<
     wake: consuming Wake,
     handleScratch: UnsafeMutableBufferPointer<UInt64>
   ) {
-    guard handleScratch.count >= 64, handleScratch.baseAddress != nil else { return nil }
+    guard handleScratch.count >= 64, unsafe handleScratch.baseAddress != nil else { return nil }
     self.lookup = lookup
     self.memory = memory
     self.transfers = transfers
     self.events = events
     self.wake = wake
-    self.scratch = handleScratch
+    unsafe self.scratch = unsafe handleScratch
   }
 
   private static func copyParameters(
     memory: inout Memory, scratch: UnsafeMutableBufferPointer<UInt64>, address: UInt64
   ) -> RingChannelCallParametersStep {
     guard address & 7 == 0, let base = scratch.baseAddress else { return .malformed }
-    let copied: Bool? = memory.withReadableBytes(address: address, count: 64) { source in
+    let copied: Bool? = unsafe memory.withReadableBytes(address: address, count: 64) { source in
       guard source.count == 64 else { return false }
-      UnsafeMutableRawBufferPointer(start: base, count: 64).copyMemory(from: source)
+      unsafe UnsafeMutableRawBufferPointer(start: base, count: 64).copyMemory(from: source)
       return true
     }
     guard copied == true else { return .memoryFailed }
-    let words = UnsafeBufferPointer(start: base, count: 8)
-    guard let parameters = ChannelCallParameters(words: words),
+    let words = unsafe UnsafeBufferPointer(start: base, count: 8)
+    guard let parameters = unsafe ChannelCallParameters(words: words),
       Self.addressable(parameters)
     else { return .malformed }
     return .parameters(parameters)
@@ -119,13 +120,13 @@ public struct RingChannelCallExecutor<
   private static func serviceRequestTransaction(
     memory: inout Memory, address: UInt64
   ) -> (valid: Bool, memoryFailed: Bool, transaction: UInt64) {
-    let header: (valid: Bool, transaction: UInt64)? = memory.withReadableBytes(
+    let header: (valid: Bool, transaction: UInt64)? = unsafe memory.withReadableBytes(
       address: address, count: 24
     ) { bytes in
       guard bytes.count == 24 else { return (false, 0) }
       var transaction: UInt64 = 0
-      for index in 0..<8 { transaction |= UInt64(bytes[index]) << UInt64(index * 8) }
-      return (serviceRequestTransactionValid(bytes, transaction: transaction), transaction)
+      for index in 0..<8 { unsafe transaction |= UInt64(bytes[index]) << UInt64(index * 8) }
+      return unsafe (serviceRequestTransactionValid(bytes, transaction: transaction), transaction)
     }
     guard let header else { return (false, true, 0) }
     return (header.valid, false, header.transaction)
@@ -213,7 +214,7 @@ public struct RingChannelCallExecutor<
         guard Self.addressable(given) else { return ringChannelCallImmediate(1) }
         parameters = given
       case .block(let address):
-        switch Self.copyParameters(memory: &memory, scratch: scratch, address: address) {
+        switch unsafe Self.copyParameters(memory: &memory, scratch: scratch, address: address) {
         case .malformed: return ringChannelCallImmediate(1)
         case .memoryFailed: return ringChannelCallImmediate(1)
         case .parameters(let copied): parameters = copied
@@ -260,7 +261,7 @@ public struct RingChannelCallExecutor<
         byteCount: parameters.requestByteCount,
         handlesAddress: parameters.requestHandlesAddress,
         handleCount: parameters.requestHandleCount)
-      let write = ringChannelWriteWithHandles(
+      let write = unsafe ringChannelWriteWithHandles(
         pair: &pair, end: end, message: message, table: &table,
         memory: &memory, transfers: &transfers, events: &events, scratch: scratch)
       if case .status(.ok) = write { return .submitted(wake: 0) }

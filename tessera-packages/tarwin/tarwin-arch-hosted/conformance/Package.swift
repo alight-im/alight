@@ -1,0 +1,46 @@
+// swift-tools-version: 6.2
+import PackageDescription
+
+// Hosted conformance execution (Tarwin.md section 34, TarwinHosted.md HS-017):
+// the kernel conformance suites run natively against `TarwinArchHostedMachine`,
+// through the port conformances of `kernel-ports`, driving each kernel
+// package's own production code on the machine's virtual CPUs. The evidence is
+// development evidence only: hosted runs never satisfy the aarch64, x64 and
+// rv64 results section 1.4 requires, and the emitted rows name the
+// `tarwin-hosted` system so no acceptance checker can take them for native
+// ones.
+let package = Package(
+  name: "TarwinHostedConformance",
+  platforms: [.macOS(.v26)],
+  products: [
+    .library(name: "HostedConformance", targets: ["HostedConformance"]),
+    .executable(name: "tarwin-hosted-conformance", targets: ["tarwin-hosted-conformance"]),
+  ],
+  dependencies: [
+    .package(path: ".."),
+    .package(path: "../kernel-ports"),
+    .package(path: "../../kcore"),
+    .package(path: "../../tarwin-object"),
+    .package(path: "../../tarwin-sched"),
+  ],
+  targets: [
+    .target(
+      name: "HostedConformance",
+      dependencies: [
+        .product(name: "TarwinArchHostedMachine", package: "tarwin-arch-hosted"),
+        .product(name: "TarwinArchHostedSched", package: "kernel-ports"),
+        .product(name: "TarwinObject", package: "tarwin-object"),
+        .product(name: "TarwinSched", package: "tarwin-sched"),
+        .product(name: "KCore", package: "kcore"),
+      ]),
+    .executableTarget(
+      name: "tarwin-hosted-conformance",
+      dependencies: ["HostedConformance"]),
+    .testTarget(
+      name: "HostedConformanceTests",
+      dependencies: [
+        "HostedConformance",
+        .product(name: "TarwinArchHostedMachine", package: "tarwin-arch-hosted"),
+      ]),
+  ],
+  swiftLanguageModes: [.v6])

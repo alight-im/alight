@@ -59,6 +59,32 @@ private func pixel(_ bytes: UnsafeRawBufferPointer, x: Int, y: Int, stride: Int)
   #expect((redLow >> 8) & 0xff == (blueLow >> 8) & 0xff)
 }
 
+@Test func bootSplashRecognitionFollowsWhatWasDrawn() {
+  let mode = splashMode(format: 0)
+  let storage = UnsafeMutableRawBufferPointer.allocate(byteCount: mode.byteCount, alignment: 16)
+  defer { storage.deallocate() }
+  storage.initializeMemory(as: UInt8.self, repeating: 0)
+  let bytes = UnsafeRawBufferPointer(storage)
+  #expect(!bootSplashIsDrawn(mapped: bytes, mode: mode))
+  #expect(drawBootSplash(mapped: storage, mode: mode))
+  #expect(bootSplashIsDrawn(mapped: bytes, mode: mode))
+
+  func corruptPixel(_ index: Int) {
+    let at = index * 4
+    let value = storage.loadUnaligned(fromByteOffset: at, as: UInt32.self) ^ 1
+    storage.storeBytes(of: value, toByteOffset: at, as: UInt32.self)
+  }
+  corruptPixel(0)
+  #expect(!bootSplashIsDrawn(mapped: bytes, mode: mode))
+  #expect(drawBootSplash(mapped: storage, mode: mode))
+  for y in mode.height / 4..<mode.height * 3 / 4 {
+    for x in mode.width / 4..<mode.width * 3 / 4 {
+      corruptPixel(y * mode.stride + x)
+    }
+  }
+  #expect(!bootSplashIsDrawn(mapped: bytes, mode: mode))
+}
+
 @Test func bootSplashRefusesAnUnusableApertureWithoutWriting() {
   let mode = splashMode(format: 0)
   let storage = UnsafeMutableRawBufferPointer.allocate(byteCount: mode.byteCount, alignment: 16)
@@ -85,5 +111,10 @@ private func pixel(_ bytes: UnsafeRawBufferPointer, x: Int, y: Int, stride: Int)
     drawn = drawBootSplash(mapped: storage, mode: mode)
   }
   #expect(drawn)
-  print("boot splash over \(mode.width)x\(mode.height): \(elapsed)")
+  var recognised = false
+  let checked = clock.measure {
+    recognised = bootSplashIsDrawn(mapped: UnsafeRawBufferPointer(storage), mode: mode)
+  }
+  #expect(recognised)
+  print("boot splash over \(mode.width)x\(mode.height): draw \(elapsed), check \(checked)")
 }

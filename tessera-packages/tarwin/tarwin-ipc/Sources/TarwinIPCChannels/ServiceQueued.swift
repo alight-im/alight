@@ -39,14 +39,14 @@ public enum ServiceQueuedReceiveResult: Equatable {
 public enum ServiceQueuedReceiver {
   private static func wireWord(_ bytes: UnsafeRawBufferPointer, at offset: Int) -> UInt64 {
     var value: UInt64 = 0
-    for index in 0..<8 { value |= UInt64(bytes[offset + index]) << UInt64(index * 8) }
+    for index in 0..<8 { unsafe value |= UInt64(bytes[offset + index]) << UInt64(index * 8) }
     return value
   }
 
   private static func requestAdmission(_ bytes: UnsafeRawBufferPointer) -> Bool {
     guard bytes.count >= 24 else { return false }
-    let transaction = wireWord(bytes, at: 0)
-    let flags = UInt32(bytes[16]) | UInt32(bytes[17]) << 8 | UInt32(bytes[18]) << 16
+    let transaction = unsafe wireWord(bytes, at: 0)
+    let flags = unsafe UInt32(bytes[16]) | UInt32(bytes[17]) << 8 | UInt32(bytes[18]) << 16
       | UInt32(bytes[19]) << 24
     return transaction != 0 && flags & 7 == 0
   }
@@ -63,12 +63,12 @@ public enum ServiceQueuedReceiver {
     notify: (UnsafePointer<ObjectHeader>) -> Void
   ) -> ServiceQueuedReceiveResult {
     precondition(service.bound(to: pair), "service receive used an unbound endpoint witness")
-    let (status, admitted) = pair.receiveIfValid(
+    let (status, admitted) = unsafe pair.receiveIfValid(
       at: service.end, into: bytes, names: names, table: &table, size: &size,
-      transfers: &transfers, validate: requestAdmission, notify: notify)
+      transfers: &transfers, validate: unsafe requestAdmission, notify: unsafe notify)
     guard status == .ok else { return .unavailable(status) }
     guard admitted else { return .ordinaryMessage }
-    return .received(transaction: wireWord(UnsafeRawBufferPointer(bytes), at: 0))
+    return unsafe .received(transaction: wireWord(UnsafeRawBufferPointer(bytes), at: 0))
   }
 
   /// Copy-only convenience for pairs whose composition never enabled the
@@ -81,7 +81,7 @@ public enum ServiceQueuedReceiver {
     notify: (UnsafePointer<ObjectHeader>) -> Void
   ) -> ServiceQueuedReceiveResult {
     var none = NoServicePageTransfers()
-    return receive(
+    return unsafe receive(
       service: service, pair: &pair, into: bytes, names: names, table: &table,
       size: &size, transfers: &none, notify: notify)
   }
