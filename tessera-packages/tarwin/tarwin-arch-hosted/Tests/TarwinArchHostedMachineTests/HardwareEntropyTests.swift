@@ -11,6 +11,21 @@ private func draw(_ machine: HostedMachine) -> UInt64? {
   return machine.hardwareRandomSeedWord(into: &word) ? word : nil
 }
 
+
+/// A word source that follows a script, then counts up.
+private struct EntropyScript: HostedEntropyWords {
+  var steps: [HostedEntropyWord]
+  var draws = 0
+  var counter: UInt64 = 1_000
+
+  mutating func draw() -> HostedEntropyWord {
+    draws += 1
+    if !steps.isEmpty { return steps.removeFirst() }
+    counter += 1
+    return .word(counter)
+  }
+}
+
 final class HardwareEntropyTests: XCTestCase {
 
   func testAnAttemptStoresAWordOrLeavesItAlone() throws {
@@ -145,4 +160,113 @@ final class HardwareEntropyTests: XCTestCase {
     XCTAssertEqual(machine.entropyWordCount, 1_000)
     XCTAssertEqual(machine.entropyUnderflowCount, 3_000)
   }
+
+  func testAFillTakesEveryWordInOrder() {
+    var source = EntropyScript(steps: [.word(7), .word(8), .word(9)])
+    var health = HostedEntropyHealth()
+    var words = InlineArray<3, UInt64>(repeating: 0)
+    XCTAssertEqual(hostedFillEntropyWords(&words, from: &source, health: &health, draws: 3), .filled)
+    XCTAssertEqual(words[0], 7)
+    XCTAssertEqual(words[1], 8)
+    XCTAssertEqual(words[2], 9)
+    XCTAssertEqual(source.draws, 3)
+  }
+
+  func testABusySourceIsRetriedOnlyWithinTheDrawBound() {
+    var source = EntropyScript(steps: [.busy, .word(1), .busy, .busy, .word(2)])
+    var health = HostedEntropyHealth()
+    var words = InlineArray<2, UInt64>(repeating: 0)
+    XCTAssertEqual(hostedFillEntropyWords(&words, from: &source, health: &health, draws: 5), .filled)
+    XCTAssertEqual(words[0], 1)
+    XCTAssertEqual(words[1], 2)
+
+    source = EntropyScript(steps: [.word(5), .busy, .busy, .busy])
+    health = HostedEntropyHealth()
+    words = InlineArray<2, UInt64>(repeating: 0xffff)
+    XCTAssertEqual(hostedFillEntropyWords(&words, from: &source, health: &health, draws: 4), .starved)
+    XCTAssertEqual(words[0], 0)
+    XCTAssertEqual(words[1], 0, "no partial seed leaves a starved fill")
+    XCTAssertEqual(source.draws, 4)
+    XCTAssertFalse(health.failed, "starving is transient")
+    XCTAssertEqual(hostedFillEntropyWords(&words, from: &source, health: &health, draws: 2), .filled)
+    XCTAssertNotEqual(words[0], 0)
+    XCTAssertNotEqual(words[1], 0)
+    XCTAssertNotEqual(words[0], words[1])
+  }
+
+  func testNoDrawsAllowedFillsNothing() {
+    var source = EntropyScript(steps: [])
+    var health = HostedEntropyHealth()
+    var words = InlineArray<1, UInt64>(repeating: 3)
+    XCTAssertEqual(hostedFillEntropyWords(&words, from: &source, health: &health, draws: 0), .starved)
+    XCTAssertEqual(words[0], 0)
+    XCTAssertEqual(source.draws, 0)
+  }
+
+  func testAStuckSourceFailsItsHealthTestForGood() {
+    var source = EntropyScript(steps: [.word(42), .word(42), .word(43), .word(44)])
+    var health = HostedEntropyHealth()
+    var words = InlineArray<4, UInt64>(repeating: 0)
+    XCTAssertEqual(hostedFillEntropyWords(&words, from: &source, health: &health, draws: 16), .failed)
+    XCTAssertTrue(health.failed)
+    for index in 0..<4 { XCTAssertEqual(words[index], 0) }
+    let drawsSoFar = source.draws
+    XCTAssertEqual(hostedFillEntropyWords(&words, from: &source, health: &health, draws: 16), .failed)
+    XCTAssertEqual(source.draws, drawsSoFar, "a failed source is not asked again")
+  }
+
+  func testARepeatAcrossTwoFillsIsCaught() {
+    var source = EntropyScript(steps: [.word(1), .word(9), .word(9)])
+    var health = HostedEntropyHealth()
+    var first = InlineArray<2, UInt64>(repeating: 0)
+    var second = InlineArray<1, UInt64>(repeating: 0)
+    XCTAssertEqual(hostedFillEntropyWords(&first, from: &source, health: &health, draws: 2), .filled)
+    XCTAssertEqual(hostedFillEntropyWords(&second, from: &source, health: &health, draws: 1), .failed)
+    XCTAssertEqual(second[0], 0)
+  }
+
+  func testASourceFailureFailsTheFillAndLatches() {
+    var source = EntropyScript(steps: [.word(1), .failed])
+    var health = HostedEntropyHealth()
+    var words = InlineArray<2, UInt64>(repeating: 0)
+    XCTAssertEqual(hostedFillEntropyWords(&words, from: &source, health: &health, draws: 8), .failed)
+    XCTAssertEqual(words[0], 0)
+    XCTAssertTrue(health.failed)
+  }
+
+  /// The machine's instruction is a word source for the fill: construction
+  /// draws nothing, a dry conditioner is transient, and a failed source is
+  /// not mistaken for one that may recover.
+  func testMachineEntropySourceFillsAndReportsFailure() throws {
+    let machine = try XCTUnwrap(HostedMachine(cpuCount: 1, counter: .manual(start: 0)))
+    XCTAssertTrue(machine.installEntropySource(HostedEntropySource(capacityWords: 2, refillTicksPerWord: 100)))
+    var outside = try XCTUnwrap(HostedMachineEntropy(machine: machine))
+    XCTAssertEqual(outside.draw(), .failed, "a draw with no CPU is a composition failure")
+    XCTAssertEqual(machine.entropyWordCount, 0, "construction draws nothing")
+
+    try machine.run(cpu: 0) {
+      var source = try XCTUnwrap(HostedMachineEntropy(machine: machine))
+      var health = HostedEntropyHealth()
+      var words = InlineArray<2, UInt64>(repeating: 0)
+      XCTAssertEqual(hostedFillEntropyWords(&words, from: &source, health: &health, draws: 2), .filled)
+      XCTAssertNotEqual(words[0], words[1])
+      XCTAssertEqual(machine.entropyWordCount, 2)
+
+      var one = InlineArray<1, UInt64>(repeating: 9)
+      XCTAssertEqual(hostedFillEntropyWords(&one, from: &source, health: &health, draws: 1), .starved)
+      XCTAssertEqual(one[0], 0)
+      machine.advanceCounter(by: 100)
+      XCTAssertEqual(hostedFillEntropyWords(&one, from: &source, health: &health, draws: 1), .filled)
+
+      machine.failEntropySource()
+      XCTAssertEqual(source.draw(), .failed)
+      let attempts = machine.entropyWordCount
+      XCTAssertEqual(hostedFillEntropyWords(&one, from: &source, health: &health, draws: 8), .failed)
+      XCTAssertEqual(machine.entropyWordCount, attempts, "a failed source is not drawn again")
+    }
+
+    XCTAssertTrue(machine.installEntropySource(nil))
+    XCTAssertNil(HostedMachineEntropy(machine: machine))
+  }
+
 }

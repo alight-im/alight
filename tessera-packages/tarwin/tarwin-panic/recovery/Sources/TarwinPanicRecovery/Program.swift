@@ -384,7 +384,8 @@ public struct RecoveryProgram<M: RecoveryMachine, L: RecoveryLink>: ~Copyable {
 /// `recoveryCode(_: TrainInstallRefusal)`.
 /// Class 5, the train's download: 1 manifest malformed, 2 manifest
 /// signature, 3 not newer, 4 wrong slot, 5 staging too small, 6 truncated,
-/// 7 corrupt, 8 transport fault; 6 to 8 name the artifact.
+/// 7 corrupt, 8 transport fault, 9 base not held, 10 system image in use,
+/// 11 a required driver blocks the train; 6 to 8 name the artifact.
 public struct RecoveryReason: Equatable, Sendable {
   public var `class`: UInt8
   public var code: UInt8
@@ -467,5 +468,6 @@ public func recoveryReason(_ refusal: TrainDownloadRefusal) -> RecoveryReason {
     return RecoveryReason(class: 5, code: 8, artifact: artifact.rawValue)
   case .baseNotHeld: return RecoveryReason(class: 5, code: 9)
   case .systemImageInUse: return RecoveryReason(class: 5, code: 10)
+  case .driverBlocks: return RecoveryReason(class: 5, code: 11)
   }
 }

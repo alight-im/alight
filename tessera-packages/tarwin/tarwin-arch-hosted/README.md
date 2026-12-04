@@ -703,7 +703,7 @@ the code it would run on hardware in its host tests:
   not answer and firmware that is late or never done.
   `HostedErrorStoreAccess` has the members of tarwin-trace's
   `ErstPlatform` for one machine.
-- The entropy instruction (section 5.2, `HardwareEntropy.swift`):
+- The entropy instruction and fill (section 5.2, `HardwareEntropy.swift`):
   `hardwareRandomSeedWord(into:)` is one attempt on the calling CPU, in
   the shape of the hardware ports' seed-word primitives: it stores a word
   or fails and leaves the word alone, and never retries.
@@ -711,7 +711,12 @@ the code it would run on hardware in its host tests:
   so many words that makes one every so many counter ticks and runs dry
   under a loop (`entropyUnderflowCount`), or none; `failEntropySource` is
   its health test taking it out for the rest of the boot. A machine never
-  told has a source that does not run dry.
+  told has a source that does not run dry. `HostedMachineEntropy` adapts
+  the instruction to the same bounded word-source shape as the hardware
+  ports, and `hostedFillEntropyWords` fills an inline array under a draw
+  bound: busy attempts are retried within the bound, a starved or failed
+  fill is zeroed whole, and `HostedEntropyHealth` fails a source for good
+  when one word repeats the word before it.
 - Tarwin as a guest (section 23.7, `GuestPlatform.swift`):
   `installHypervisor` makes the machine a guest with a signature and the
   facilities it offers; without it the machine is bare metal and every

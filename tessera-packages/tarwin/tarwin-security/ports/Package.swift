@@ -13,6 +13,7 @@ let package = Package(
   platforms: [.macOS(.v15)],
   products: [.library(name: "TarwinSecurityPorts", targets: ["TarwinSecurityPorts"])],
   dependencies: [
+    .package(path: ".."),
     .package(path: "../security-kernel"),
     .package(path: "../../kcore"),
     .package(path: "../../tarwin-arch-aarch64"),
@@ -20,9 +21,12 @@ let package = Package(
     .package(path: "../../tarwin-arch-rv64"),
   ],
   targets: [
+    .target(name: "TarwinSecurityPortsAsm", dependencies: []),
     .target(
       name: "TarwinSecurityPorts",
       dependencies: [
+        .targetItem(name: "TarwinSecurityPortsAsm", condition: nil),
+        .product(name: "TarwinSecurity", package: "tarwin-security"),
         .product(name: "TarwinSecurityKernel", package: "security-kernel"),
         .product(name: "KCore", package: "kcore"),
         .product(name: "TarwinArchAarch64", package: "tarwin-arch-aarch64"),

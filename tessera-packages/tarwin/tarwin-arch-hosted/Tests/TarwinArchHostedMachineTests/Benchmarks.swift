@@ -3,6 +3,16 @@ import XCTest
 
 @testable import TarwinArchHostedMachine
 
+/// A deterministic entropy source for measuring the bounded fill without
+/// paying for the host entropy system call in every iteration.
+private struct BenchmarkEntropyWords: HostedEntropyWords {
+  var state: UInt64 = 0x9e37_79b9_7f4a_7c15
+  mutating func draw() -> HostedEntropyWord {
+    state = state &* 6364136223846793005 &+ 1442695040888963407
+    return .word(state ^ (state >> 29))
+  }
+}
+
 /// Benchmarks: each operation is timed at a small and a large size. The
 /// printed figures are the record; the assertion only catches an operation
 /// whose cost has started to grow with the size it must not depend on.
@@ -1805,6 +1815,26 @@ final class HostedMachineBenchmarks: XCTestCase {
     let large = try measure(cpus: HostedMachine.maximumCPUCount)
     assertFlat("entropy word stored", small: small.0, large: large.0)
     assertFlat("entropy attempt, dry", small: small.1, large: large.1)
+  }
+
+  /// A fill's cost is its draws, not the source's history: after millions
+  /// of words the same eight-word fill costs what it cost at the start.
+  func testEntropyFillCostDoesNotGrowWithHistory() {
+    var source = BenchmarkEntropyWords()
+    var health = HostedEntropyHealth()
+    var words = InlineArray<8, UInt64>(repeating: 0)
+    var failures = 0
+    func fill() {
+      if hostedFillEntropyWords(&words, from: &source, health: &health, draws: 8) != .filled {
+        failures += 1
+      }
+    }
+    let early = nanosPerOperation(2_000) { fill() }
+    _ = nanosPerOperation(100_000) { fill() }
+    let late = nanosPerOperation(2_000) { fill() }
+    XCTAssertEqual(failures, 0)
+    print("benchmark entropy fill of 8 words: early \(Int(early)) ns/op, after history \(Int(late)) ns/op")
+    XCTAssertLessThan(late, early * 8 + 2_000, "a fill's cost grows with the source's history")
   }
 
   /// Section 5.2: a register access of the root of trust through a device

@@ -20,11 +20,17 @@ public struct ArmDebugFeatures: Equatable, Sendable {
   @_semantics("tarwin.context.any")
   public var debugVersion: UInt8 { UInt8(rawValue & 0xf) }
 
-  /// Implemented breakpoints, two to sixteen.
+  /// Whether the CPU implements the Armv8.0 debug architecture the kernel's
+  /// self-hosted debugger uses. Lower encodings include no debug architecture
+  /// and reserved values; neither makes the count fields usable evidence.
+  @_semantics("tarwin.context.any")
+  public var supportsArmv8Debug: Bool { debugVersion >= 6 }
+
+  /// Implemented breakpoints, two to sixteen when `supportsArmv8Debug` holds.
   @_semantics("tarwin.context.any")
   public var breakpointCount: Int { Int((rawValue >> 12) & 0xf) + 1 }
 
-  /// Implemented watchpoints, two to sixteen.
+  /// Implemented watchpoints, two to sixteen when `supportsArmv8Debug` holds.
   @_semantics("tarwin.context.any")
   public var watchpointCount: Int { Int((rawValue >> 20) & 0xf) + 1 }
 
@@ -33,6 +39,69 @@ public struct ArmDebugFeatures: Equatable, Sendable {
   /// so every implemented breakpoint is usable here.
   @_semantics("tarwin.context.any")
   public var addressBreakpointCount: Int { breakpointCount }
+}
+
+/// Machine-wide debug-resource evidence on a heterogeneous aarch64 system.
+/// Debug registers and their implementation-defined breakpoint and watchpoint
+/// counts are per CPU. A session replicated to every CPU may use only the
+/// register indices every CPU implements, so this accumulator intersects the
+/// per-CPU counts and admits only CPUs with the Armv8.0 debug architecture.
+/// The numeric architecture versions are backward-compatible for the baseline
+/// used here; taking their minimum is therefore conservative, never a claim
+/// that a later extension exists on an earlier CPU.
+public struct ArmDebugProcessorSetFeatures: Sendable {
+  public private(set) var cpuCount: UInt32 = 0
+  public private(set) var armv8DebugOnEveryCPU = true
+  public private(set) var minimumDebugVersion: UInt8 = 0
+  public private(set) var minimumBreakpointCount = 0
+  public private(set) var minimumWatchpointCount = 0
+
+  @_semantics("tarwin.context.any")
+  public init() {}
+
+  /// Fold one online CPU into the machine-wide evidence. CPU identity and
+  /// duplicate admission belong to the CPU enumerator; this value folds the
+  /// architectural evidence it is given exactly once per call.
+  @_semantics("tarwin.context.any")
+  public mutating func insert(_ cpu: ArmDebugFeatures) {
+    if cpuCount == UInt32.max {
+      armv8DebugOnEveryCPU = false
+      return
+    }
+    let first = cpuCount == 0
+    cpuCount += 1
+    armv8DebugOnEveryCPU = armv8DebugOnEveryCPU && cpu.supportsArmv8Debug
+    if first {
+      minimumDebugVersion = cpu.debugVersion
+      minimumBreakpointCount = cpu.breakpointCount
+      minimumWatchpointCount = cpu.watchpointCount
+    } else {
+      minimumDebugVersion = min(minimumDebugVersion, cpu.debugVersion)
+      minimumBreakpointCount = min(minimumBreakpointCount, cpu.breakpointCount)
+      minimumWatchpointCount = min(minimumWatchpointCount, cpu.watchpointCount)
+    }
+  }
+
+  /// Whether a kernel-debug session can be replicated to every admitted CPU.
+  @_semantics("tarwin.context.any")
+  public var supportsKernelDebug: Bool {
+    cpuCount != 0 && armv8DebugOnEveryCPU && minimumDebugVersion >= 6
+      && minimumBreakpointCount >= 2 && minimumWatchpointCount >= 2
+  }
+
+  /// Synthetic feature evidence holding exactly the resources every CPU has.
+  /// Pass this, rather than one CPU's local `ID_AA64DFR0_EL1` decode, to
+  /// `ArmKernelDebugSet` when the session can run on more than one CPU: slots
+  /// outside these counts may not exist on some core. Nil when the machine
+  /// cannot support replicated kernel debugging.
+  @_semantics("tarwin.context.any")
+  public var sessionFeatures: ArmDebugFeatures? {
+    guard supportsKernelDebug else { return nil }
+    return ArmDebugFeatures(
+      rawValue: UInt64(minimumDebugVersion)
+        | UInt64(minimumBreakpointCount - 1) << 12
+        | UInt64(minimumWatchpointCount - 1) << 20)
+  }
 }
 
 /// The `MDSCR_EL1` value for one CPU's debug activity.
@@ -204,11 +273,15 @@ public func armKernelDebugTrap(
 /// The breakpoints, watchpoints and step request of one kernel debug
 /// session, as register values every CPU programs identically.
 ///
-/// The debugger edits one value and each CPU applies it: at bring-up, when
-/// the session changes (through a remote call), and again after a resume
-/// from a power-down state, which loses the debug registers. The step
-/// request is the exception: it belongs to the one CPU that is stepping, so
-/// it is an argument of `apply` and not part of the shared value.
+/// On a machine with more than one CPU `features` must be the intersected
+/// evidence of `ArmDebugProcessorSetFeatures.sessionFeatures`, never one
+/// CPU's local count decode: a register index absent on any core is not a
+/// resource a machine-wide session may occupy. The debugger edits one value
+/// and each CPU applies it: at bring-up, when the session changes (through a
+/// remote call), and again after a resume from a power-down state, which
+/// loses the debug registers. The step request is the exception: it belongs
+/// to the one CPU that is stepping, so it is an argument of `apply` and not
+/// part of the shared value.
 public struct ArmKernelDebugSet: Sendable {
   public let features: ArmDebugFeatures
   private var breakpointValues = InlineArray<16, UInt64>(repeating: 0)
