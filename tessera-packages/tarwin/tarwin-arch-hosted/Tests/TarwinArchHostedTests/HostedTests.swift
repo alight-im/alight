@@ -2,10 +2,30 @@
 import Darwin
 import Dispatch
 import Foundation
-import TarwinArchHosted
+@testable import TarwinArchHosted
 import XCTest
 
 final class HostedTests: XCTestCase {
+  /// A nanosecond deadline becomes the first host tick that does not start
+  /// before it: exact ticks stay exact, and any fraction rounds up, so a
+  /// timer can never fire ahead of its deadline whatever the timebase.
+  func testTimerDeadlineConversionRoundsUpAndNeverEarly() {
+    var info = mach_timebase_info_data_t()
+    mach_timebase_info(&info)
+    let numer = UInt128(info.numer)
+    let denom = UInt128(info.denom)
+    let clock = HostClock()
+    let probes: [UInt64] = [0, 1, 2, 41, 42, 43, 124, 125, 126, 127, 1_000, 30_000_000,
+      1_000_000_000, 1_000_000_001, 4_000_000_000_000, UInt64.max - 1, .max]
+    for ns in probes {
+      let product = UInt128(ns) * denom
+      var expected = product / numer
+      if expected * numer != product { expected += 1 }
+      if expected > UInt128(UInt64.max) { expected = UInt128(UInt64.max) }
+      XCTAssertEqual(clock.ticks(ns), UInt64(truncatingIfNeeded: expected), "ns \(ns)")
+    }
+  }
+
   func testClock() {
     let clock = HostClock()
     XCTAssertGreaterThan(clock.counterFrequency, 0)
