@@ -166,6 +166,15 @@ public protocol PowerCallMachine: CallMachine {
       -> ShutdownResult
   ) -> ShutdownResult
 
+  /// A shutdown reached the platform's point of no return. The composition
+  /// records its `SystemPowerStateMachine` transition to Off and its trace
+  /// event here; `kind` distinguishes power-off from restart for the audit
+  /// even though both are terminal to this kernel instance. Called with the
+  /// power-policy lock held, after the platform primitive has accepted and
+  /// before the service call answers. A refused or still-recovering shutdown
+  /// produces no call: the machine is still Running.
+  func powerShutdownAccepted(_ kind: ShutdownKind, at now: UInt64)
+
   /// Continue the rollback of a refused shutdown. The implementation yields
   /// the same pinned controller and device-resume closure as
   /// `powerShutdown`; `run` is the policy's recovery operation, executed with

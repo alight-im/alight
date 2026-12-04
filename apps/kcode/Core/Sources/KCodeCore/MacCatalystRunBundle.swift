@@ -68,6 +68,10 @@ struct MacCatalystRunBundle: Sendable, Equatable {
   @discardableResult
   func install(executable: URL, in applicationsDirectory: URL) throws -> URL {
     let bundle = bundleURL(in: applicationsDirectory)
+    try Self.requireNoSymbolicLinks(in: bundle)
+    guard try !Self.isSymbolicLink(executable) else {
+      throw KCodeError.invalidArgument("refusing to bundle the symbolic-link executable at \(executable.path)")
+    }
     if FileManager.default.fileExists(atPath: bundle.path) {
       try FileManager.default.removeItem(at: bundle)
     }
@@ -77,6 +81,50 @@ struct MacCatalystRunBundle: Sendable, Equatable {
     try FileManager.default.copyItem(at: executable, to: macOS.appending(path: executableName))
     try Data(infoPlist.utf8).write(to: contents.appending(path: "Info.plist"))
     return bundle
+  }
+
+  /// Whether `url` itself is a symbolic link.
+  static func isSymbolicLink(_ url: URL) throws -> Bool {
+    let values = try url.resourceValues(forKeys: [.isSymbolicLinkKey])
+    return values.isSymbolicLink ?? false
+  }
+
+  /// Fails before any bundle content is removed or written when `url` or an
+  /// existing parent is a symbolic link. Missing trailing components are
+  /// fine: they are the bundle directories this operation is about to create.
+  static func requireNoSymbolicLinks(in url: URL) throws {
+    var components: [URL] = []
+    var component = url.standardizedFileURL
+    // `pathComponents` is the finite depth of this platform's root spelling;
+    // walking exactly that many parents avoids spelling the root ourselves.
+    for _ in 0..<max(1, component.pathComponents.count) {
+      components.append(component)
+      component = component.deletingLastPathComponent()
+    }
+    for existing in components.reversed() {
+      guard let values = try resourceValuesIfPresent(for: existing) else { return }
+      if values.isSymbolicLink == true {
+        throw KCodeError.invalidArgument("refusing to write through the symbolic link at \(existing.path)")
+      }
+    }
+  }
+
+  /// Resource values for an existing path, or nil when the path itself is
+  /// absent. Unlike `fileExists`, this still sees a dangling symbolic link,
+  /// so the replacement check cannot walk past one. Other lookup failures
+  /// are thrown to the caller.
+  static func resourceValuesIfPresent(for url: URL) throws -> URLResourceValues? {
+    switch Result(catching: { try url.resourceValues(forKeys: [.isSymbolicLinkKey]) }) {
+    case .success(let values):
+      return values
+    case .failure(let error):
+      let cocoa = error as NSError
+      if cocoa.domain == NSCocoaErrorDomain &&
+        (cocoa.code == NSFileNoSuchFileError || cocoa.code == NSFileReadNoSuchFileError) {
+        return nil
+      }
+      throw error
+    }
   }
 
   /// The property list UIKit reads when deciding whether the process is a

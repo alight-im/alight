@@ -708,6 +708,13 @@ final class Host: @unchecked Sendable {
         return host.read { $0.unresumableDevice != index }
       })
     }
+    func powerShutdownAccepted(_ kind: ShutdownKind, at now: UInt64) {
+      guard let event = host.powerState.pointee.powerOff(at: now) else {
+        XCTFail("the power state machine refused an accepted shutdown")
+        return
+      }
+      host.record { $0.powerEvents.append(event) }
+    }
     func powerShutdownRecovery(
       run: (inout SystemShutdown, (Int) -> Bool) -> ShutdownResult
     ) -> ShutdownResult {

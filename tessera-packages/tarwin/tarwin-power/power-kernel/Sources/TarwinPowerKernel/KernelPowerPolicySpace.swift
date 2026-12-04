@@ -240,6 +240,9 @@ public struct KernelPowerPolicySpace: ~Copyable, @unchecked Sendable {
       unsafe state.pointee.policy.shutdown(
         authority, kind, using: &controller, sleep: sleep, platform: platform, resume: resume)
     }
+    if case .finished(.accepted(let accepted)) = result {
+      machine.powerShutdownAccepted(accepted, at: machine.bootTime())
+    }
     lock.unlock()
     return result
   }

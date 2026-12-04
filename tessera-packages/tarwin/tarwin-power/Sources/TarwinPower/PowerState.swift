@@ -300,10 +300,14 @@ public struct SystemPowerStateMachine: ~Copyable {
   }
 
   /// Record that power-off or restart reached the platform's point of no
-  /// return. Off is terminal for this kernel instance and is reached only
-  /// from Running: a sleeping system resumes first.
+  /// return. Off is terminal for this kernel instance. It is reached from
+  /// Running, or directly from connected standby's maintenance phase: the
+  /// machine is already awake there even though the standby state spans the
+  /// interval. A system still deep in a sleep state resumes first.
   public mutating func powerOff(at now: UInt64) -> PowerStateEvent? {
-    guard now >= since, state == .running else { return nil }
+    guard now >= since,
+      state == .running || (state == .connectedStandby && phase == .maintenance)
+    else { return nil }
     return move(to: .off, phase: .none, cause: .request, at: now)
   }
 }

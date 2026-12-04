@@ -2,6 +2,31 @@ import Foundation
 import Testing
 @testable import KCodeCore
 
+/// A scratch directory inside this package's build output. The system
+/// temporary directory is behind a symbolic link on some hosts, while the
+/// bundle installer deliberately refuses to write through one.
+private func scratchRoot(_ name: String) -> URL {
+  URL(fileURLWithPath: #filePath)
+    .deletingLastPathComponent()
+    .deletingLastPathComponent()
+    .deletingLastPathComponent()
+    .appending(path: ".build/\(name)-\(UUID().uuidString)", directoryHint: .isDirectory)
+}
+
+/// Whether an existing path reaches its location through a symbolic link.
+/// The test suite cannot create links, but some hosts already expose their
+/// temporary directory through one; that host-provided shape is enough for
+/// the refusal test.
+private func hasSymbolicLinkComponent(in url: URL) throws -> Bool {
+  var component = url.standardizedFileURL
+  for _ in 0..<max(1, component.pathComponents.count) {
+    let values = try component.resourceValues(forKeys: [.isSymbolicLinkKey])
+    if values.isSymbolicLink == true { return true }
+    component = component.deletingLastPathComponent()
+  }
+  return false
+}
+
 @Suite("Mac Catalyst run bundle")
 struct MacCatalystRunBundleTests {
   @Test func runPlanBuildsThenStartsTheBundledExecutable() async throws {
@@ -43,8 +68,7 @@ struct MacCatalystRunBundleTests {
   }
 
   @Test func installCopiesTheExecutableAndWritesSceneApplicationMetadata() throws {
-    let root = FileManager.default.temporaryDirectory
-      .appending(path: "kcode-catalyst-bundle-\(UUID().uuidString)", directoryHint: .isDirectory)
+    let root = scratchRoot("kcode-catalyst-bundle")
     defer {
       do {
         try FileManager.default.removeItem(at: root)
@@ -83,8 +107,7 @@ struct MacCatalystRunBundleTests {
   }
 
   @Test func installReplacesAPreviousBundleInsteadOfReusingIt() throws {
-    let root = FileManager.default.temporaryDirectory
-      .appending(path: "kcode-catalyst-rebundle-\(UUID().uuidString)", directoryHint: .isDirectory)
+    let root = scratchRoot("kcode-catalyst-rebundle")
     defer {
       do {
         try FileManager.default.removeItem(at: root)
@@ -105,6 +128,22 @@ struct MacCatalystRunBundleTests {
 
     #expect(!FileManager.default.fileExists(atPath: bundle.appending(path: "Contents/MacOS/stale-file").path))
     #expect(try Data(contentsOf: bundle.appending(path: "Contents/MacOS/Probe")) == Data("new executable".utf8))
+  }
+
+  @Test func installRefusesABundlePathBehindASymbolicLink() throws {
+    let temporary = FileManager.default.temporaryDirectory
+    guard try hasSymbolicLinkComponent(in: temporary) else { return }
+    let applications = temporary
+      .appending(path: "kcode-catalyst-refusal-\(UUID().uuidString)", directoryHint: .isDirectory)
+    let description = MacCatalystRunBundle(
+      executableName: "Harmony", destination: Destination(platform: .macCatalyst))
+
+    #expect(throws: KCodeError.self) {
+      try description.install(
+        executable: temporary.appending(path: "missing-executable"),
+        in: applications)
+    }
+    #expect(!FileManager.default.fileExists(atPath: applications.path))
   }
 
   @Test func runSelectionIsPathSafe() throws {
