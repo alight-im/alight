@@ -43,6 +43,23 @@ public struct DeepTimerInterruptResult: Equatable, Sendable {
   }
 }
 
+/// The outcome of one mutation plus the comparator replanning that must be
+/// serialized with it on the owning CPU. `comparator` is nil exactly when the
+/// mutation itself was refused before lane state changed; a non-nil mutation
+/// result is always accompanied by the post-mutation one-shot program state.
+/// `Mutation` is `DeepTimerKey?` for arming and `Bool` for mutation,
+/// cancellation and external-source publication.
+public struct DeepTimerReplanResult<Mutation> {
+  public let mutation: Mutation
+  public let comparator: DeepTicklessUpdate?
+
+  @_semantics("tarwin.context.any")
+  public init(mutation: Mutation, comparator: DeepTicklessUpdate?) {
+    self.mutation = mutation
+    self.comparator = comparator
+  }
+}
+
 /// Nonzero owner identities of the three fixed-storage objects in one lane.
 /// They are kernel-private cancellation/registration identities, never
 /// handles. Distinctness makes a key from the wrong queue fail even if a
@@ -382,6 +399,123 @@ public struct DeepTimerLane: ~Copyable {
     guard changed else { return false }
     republish(key.domain, clock: clock, counter: counter, now: now)
     return true
+  }
+
+  /// Arm a one-shot timer and reprogram this CPU's comparator in the one
+  /// serialized operation. Use this form on the CPU that owns the lane; use
+  /// the remote-kick evidence of `deepRemoteComparatorNeed` when the mutation
+  /// was made from another CPU. A `.fireNow` comparator result means the new
+  /// or existing window is already closed and the owner drains bounded
+  /// batches rather than programming a compare in the past.
+  @_semantics("tarwin.context.any")
+  public mutating func armAndReplan<Hardware: DeepDeadlineTimerHardware>(
+    on domain: DeepDeadlineDomain, deadline: UInt64, clock: SystemClocks, counter: UInt64,
+    hardware: inout Hardware, tolerance: TimerTolerance, slack: UInt64? = nil,
+    cookie: UInt64, wakeSource: Bool? = nil
+  ) -> DeepTimerReplanResult<DeepTimerKey?> {
+    guard let key = arm(
+      on: domain, deadline: deadline, clock: clock, counter: counter,
+      tolerance: tolerance, slack: slack, cookie: cookie, wakeSource: wakeSource)
+    else { return DeepTimerReplanResult(mutation: nil, comparator: nil) }
+    let update = replanComparator(clock: clock, hardware: &hardware)
+    return DeepTimerReplanResult<DeepTimerKey?>(mutation: key, comparator: update)
+  }
+
+  /// Arm a periodic timer and reprogram this CPU's comparator in the one
+  /// serialized operation.
+  @_semantics("tarwin.context.any")
+  public mutating func armPeriodicAndReplan<Hardware: DeepDeadlineTimerHardware>(
+    on domain: DeepDeadlineDomain, first: UInt64, period: UInt64,
+    clock: SystemClocks, counter: UInt64, hardware: inout Hardware,
+    tolerance: TimerTolerance, slack: UInt64? = nil, cookie: UInt64,
+    wakeSource: Bool? = nil
+  ) -> DeepTimerReplanResult<DeepTimerKey?> {
+    guard let key = armPeriodic(
+      on: domain, first: first, period: period, clock: clock, counter: counter,
+      tolerance: tolerance, slack: slack, cookie: cookie, wakeSource: wakeSource)
+    else { return DeepTimerReplanResult(mutation: nil, comparator: nil) }
+    let update = replanComparator(clock: clock, hardware: &hardware)
+    return DeepTimerReplanResult<DeepTimerKey?>(mutation: key, comparator: update)
+  }
+
+  /// Rearm a live timer and reprogram the comparator before the serialized
+  /// operation ends. Failure leaves both the old lane publication and the old
+  /// comparator belief untouched.
+  @_semantics("tarwin.context.any")
+  public mutating func rearmAndReplan<Hardware: DeepDeadlineTimerHardware>(
+    _ key: DeepTimerKey, deadline: UInt64, clock: SystemClocks, counter: UInt64,
+    hardware: inout Hardware, tolerance: TimerTolerance, slack: UInt64? = nil,
+    wakeSource: Bool? = nil
+  ) -> DeepTimerReplanResult<Bool> {
+    guard rearm(
+      key, deadline: deadline, clock: clock, counter: counter,
+      tolerance: tolerance, slack: slack, wakeSource: wakeSource)
+    else { return DeepTimerReplanResult(mutation: false, comparator: nil) }
+    let update = replanComparator(clock: clock, hardware: &hardware)
+    return DeepTimerReplanResult<Bool>(mutation: true, comparator: update)
+  }
+
+  /// Replace a live arming with a periodic phase and reprogram the
+  /// comparator in the same serialized operation.
+  @_semantics("tarwin.context.any")
+  public mutating func rearmPeriodicAndReplan<Hardware: DeepDeadlineTimerHardware>(
+    _ key: DeepTimerKey, first: UInt64, period: UInt64,
+    clock: SystemClocks, counter: UInt64, hardware: inout Hardware,
+    tolerance: TimerTolerance, slack: UInt64? = nil, wakeSource: Bool? = nil
+  ) -> DeepTimerReplanResult<Bool> {
+    guard rearmPeriodic(
+      key, first: first, period: period, clock: clock, counter: counter,
+      tolerance: tolerance, slack: slack, wakeSource: wakeSource)
+    else { return DeepTimerReplanResult(mutation: false, comparator: nil) }
+    let update = replanComparator(clock: clock, hardware: &hardware)
+    return DeepTimerReplanResult<Bool>(mutation: true, comparator: update)
+  }
+
+  /// Cancel a live timer and repair the comparator before the serialized
+  /// operation ends. Cancellation of the earliest timer must never leave the
+  /// CPU programmed for a deadline that no longer exists when a later one is
+  /// known; the comparator may still fire early when the center becomes
+  /// empty or hardware refusal is reported explicitly.
+  @_semantics("tarwin.context.any")
+  public mutating func cancelAndReplan<Hardware: DeepDeadlineTimerHardware>(
+    _ key: DeepTimerKey, clock: SystemClocks, counter: UInt64,
+    hardware: inout Hardware
+  ) -> DeepTimerReplanResult<Bool> {
+    guard cancel(key, clock: clock, counter: counter)
+    else { return DeepTimerReplanResult(mutation: false, comparator: nil) }
+    let update = replanComparator(clock: clock, hardware: &hardware)
+    return DeepTimerReplanResult<Bool>(mutation: true, comparator: update)
+  }
+
+  /// Publish another subsystem's already coalesced window and reprogram the
+  /// owning CPU's comparator in the same serialized operation. The source
+  /// owner must use this form whenever it is executing on the lane's CPU;
+  /// a foreign CPU instead uses the remote-kick evidence after publishing.
+  @_semantics("tarwin.context.any")
+  public mutating func publishDeadlineSourceAndReplan<Hardware: DeepDeadlineTimerHardware>(
+    _ key: DeepDeadlineKey, publication: DeepDeadlinePublication,
+    clock: SystemClocks, hardware: inout Hardware
+  ) -> DeepTimerReplanResult<Bool> {
+    guard publishDeadlineSource(key, publication: publication)
+    else { return DeepTimerReplanResult(mutation: false, comparator: nil) }
+    let update = replanComparator(clock: clock, hardware: &hardware)
+    return DeepTimerReplanResult<Bool>(mutation: true, comparator: update)
+  }
+
+  /// Withdraw another subsystem's registration and repair the comparator in
+  /// the same serialized operation. The source owner must already have
+  /// drained or transferred its timers; once the registration is gone this
+  /// lane can no longer wake for them, so the comparator must not retain a
+  /// compare that was justified only by that source when later evidence
+  /// exists.
+  @_semantics("tarwin.context.any")
+  public mutating func unregisterDeadlineSourceAndReplan<Hardware: DeepDeadlineTimerHardware>(
+    _ key: DeepDeadlineKey, clock: SystemClocks, hardware: inout Hardware
+  ) -> DeepTimerReplanResult<Bool> {
+    guard unregisterDeadlineSource(key)
+    else { return DeepTimerReplanResult(mutation: false, comparator: nil) }
+    let update = replanComparator(clock: clock, hardware: &hardware)
+    return DeepTimerReplanResult<Bool>(mutation: true, comparator: update)
   }
 
   /// Fold both lane-owned queues into system-sleep admission. The composer

@@ -37,4 +37,23 @@ struct BuildSystemTests {
     let command = try SwiftPMDriver(console: .quiet).buildCommand(for: request)
     #expect(!command.arguments.contains("--build-system"))
   }
+
+  @Test func disabledIndexStoreReachesBuildTestAndRun() throws {
+    var request = BuildRequest(package: URL(fileURLWithPath: "/tmp/p"))
+    request.indexStoreDisabled = true
+    let driver = SwiftPMDriver(console: .quiet)
+
+    for command in [
+      try driver.buildCommand(for: request),
+      try driver.testCommand(for: request),
+      try driver.runCommand(for: request),
+    ] {
+      #expect(command.arguments.contains("--disable-index-store"))
+    }
+
+    var indexed = BuildRequest(package: URL(fileURLWithPath: "/tmp/p"))
+    indexed.indexStoreDisabled = false
+    let indexedCommand = try driver.buildCommand(for: indexed)
+    #expect(!indexedCommand.arguments.contains("--disable-index-store"))
+  }
 }
