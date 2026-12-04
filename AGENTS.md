@@ -68,6 +68,14 @@ script and every build-system tool is a Swift package. Massive codebases such
 as Tarwin use a proper Swift-package build system, never ad-hoc shell or
 Python build orchestration.
 
+## Portability and KCode
+
+Everything supports Wasm as a hard constraint unless the browser API is truly
+missing. ML-only impossible APIs may be skipped, but GPU and every other
+capable API must be kept. Support Windows, Android, Linux, and every Apple
+OS 26 target as well. KCode is the natural build path because vanilla Swift
+is useless for this portability work.
+
 ## K-framework boundary
 
 Nothing outside `kios/` may reference a Kios K-framework. Packages under
