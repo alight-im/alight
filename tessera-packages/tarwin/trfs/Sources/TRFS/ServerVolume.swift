@@ -521,6 +521,25 @@ public struct ServerVolume<Link: FsServerLink>: ~Copyable {
     return nil
   }
 
+  /// Preallocate, punch a hole in or zero `length` bytes of the file `node`
+  /// at `offset` (Appendix A.5, decision ST-084): the input share is the
+  /// length and the options of LibTessera's `AllocateOptions`. A server
+  /// whose backing file system cannot perform the option answers
+  /// unsupported.
+  public mutating func allocate(
+    _ node: UInt64, at offset: UInt64, length: UInt64, options: UInt32
+  ) -> ServerVolumeError? {
+    guard length != 0, length &+ offset >= offset, input.bytes.count >= 12 else { return .invalid }
+    for index in 0..<8 { input.bytes[index] = UInt8(truncatingIfNeeded: length >> (index * 8)) }
+    for index in 0..<4 {
+      input.bytes[8 + index] = UInt8(truncatingIfNeeded: options >> (index * 8))
+    }
+    if case .failure(let error) = call(.allocate, node: node, offset: offset, sent: 12) {
+      return error
+    }
+    return nil
+  }
+
   /// Have the server put what it holds of `node` on stable storage.
   public mutating func sync(_ node: UInt64) -> ServerVolumeError? {
     if case .failure(let error) = call(.sync, node: node) { return error }

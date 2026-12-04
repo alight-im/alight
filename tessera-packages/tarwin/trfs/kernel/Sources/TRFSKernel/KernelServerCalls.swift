@@ -382,8 +382,12 @@ extension KernelFileContext {
     }
   }
 
-  /// `File.sync` and `File.resize` on a server volume. The wire has no
-  /// preallocation and no clone: those answer unsupported.
+  /// `File.sync`, `File.resize` and `File.allocate` on a server volume.
+  /// The wire has no clone: it answers unsupported, as it may where the
+  /// backing filesystem shares no blocks. Allocate reaches the server,
+  /// whose backing filesystem performs it or answers unsupported; the
+  /// volume's own backing governs its size, so the namespace limit is the
+  /// wire's range.
   // Invariant: As `serverRun`.
   func serverControl(
     _ number: UInt64, _ words: UnsafeBufferPointer<UInt64>, _ found: FileOperand
@@ -404,6 +408,13 @@ extension KernelFileContext {
           })
         if let error { return .failed(error) }
         context.modified(view)
+        return FileAnswer()
+      case TarwinCall.fileAllocate:
+        let error = mount.volume.allocateFile(
+          file: found.file, offset: words[1], length: words[2],
+          options: UInt32(truncatingIfNeeded: words[3]), limit: UInt64.max)
+        if let error { return .failed(error) }
+        if words[3] != 0 { context.modified(view) }
         return FileAnswer()
       default: return .failed(FileCode.unsupported)
       }

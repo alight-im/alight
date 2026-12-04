@@ -163,6 +163,21 @@ final class MemoryServer {
       }
       nodes[r.node]!.bytes = bytes
       return (.ok, [], nil)
+    case .allocate:
+      // The exact observable semantics on bytes in memory: a hole or a
+      // zeroed range is zeros, preallocation changes nothing.
+      guard node.type == .file, input.count == 12 else { return (.invalid, [], nil) }
+      var length: UInt64 = 0
+      for index in 0..<8 { length |= UInt64(input[index]) << (UInt64(index) * 8) }
+      var options: UInt32 = 0
+      for index in 0..<4 { options |= UInt32(input[8 + index]) << (UInt32(index) * 8) }
+      guard length != 0, options & ~3 == 0, options & 3 != 3 else { return (.invalid, [], nil) }
+      if options != 0 {
+        let start = min(Int(r.offset), node.bytes.count)
+        let end = min(node.bytes.count, start + Int(min(length, UInt64(Int.max))))
+        for index in start..<end { node.bytes[index] = 0 }
+      }
+      return (.ok, [], nil)
     case .flush, .sync:
       syncs += 1
       return (.ok, [], nil)
