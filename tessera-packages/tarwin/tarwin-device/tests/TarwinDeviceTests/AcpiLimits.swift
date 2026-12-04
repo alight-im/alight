@@ -134,13 +134,20 @@ final class AcpiLimitTests: XCTestCase {
   }
 
   /// A table with `count` devices under \_SB, each with an _ADR and a
-  /// method returning it.
-  private static func table(devices count: Int) -> [UInt8] {
+  /// method returning it. With `deviceProperties` each device also has one
+  /// Device Properties `_DSD` entry.
+  private static func table(devices count: Int, deviceProperties: Bool = false) -> [UInt8] {
     func package(_ body: [UInt8]) -> [UInt8] {
       // A two-byte PkgLength covers itself and the body.
       let length = body.count + 2
       precondition(length < 4096)
       return [0x40 | UInt8(length & 0x0f), UInt8(length >> 4)] + body
+    }
+    func buffer(_ bytes: [UInt8]) -> [UInt8] {
+      [0x11] + package([0x0a, UInt8(bytes.count)] + bytes)
+    }
+    func string(_ string: String) -> [UInt8] {
+      [0x0d] + Array(string.utf8) + [0]
     }
     func name(_ index: Int) -> [UInt8] {
       let digits = Array("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ".utf8)
@@ -148,10 +155,21 @@ final class AcpiLimitTests: XCTestCase {
         UInt8(ascii: "D"), digits[index / 1296 % 36], digits[index / 36 % 36], digits[index % 36],
       ]
     }
+    let uuid: [UInt8] = [
+      0x14, 0xd8, 0xff, 0xda, 0xba, 0x6e, 0x8c, 0x4d,
+      0x8a, 0x91, 0xbc, 0x9b, 0xbf, 0x4a, 0xa3, 0x01,
+    ]
+    let data = [0x12] + package(
+      [0x04] + string("clock-frequency") + [0x0c, 0x40, 0x42, 0x0f, 0x00]
+        + string("pin-count") + [0x0a, 0x04])
+    let dsd = [0x12] + package([0x02] + buffer(uuid) + data)
     var devices: [UInt8] = []
     for index in 0..<count {
       var body = name(index)
       body += [0x08] + Array("_ADR".utf8) + [0x0c] + (0..<4).map { UInt8(index >> (8 * $0) & 0xff) }
+      if deviceProperties {
+        body += [0x08] + Array("_DSD".utf8) + dsd
+      }
       body += [0x14] + package(Array("GET_".utf8) + [0x00, 0xa4] + Array("_ADR".utf8))
       devices += [0x5b, 0x82] + package(body)
     }
@@ -215,5 +233,28 @@ final class AcpiLimitTests: XCTestCase {
     print("acpi load benchmark: \(small) ns at 1000 devices, \(large) ns at 20000 devices")
     XCTAssertLessThanOrEqual(
       large, small * 20 * 3 + 50_000_000, "load and enumeration grew faster than the table")
+  }
+
+  /// `_DSD` conversion is part of enumeration and remains proportional to
+  /// the number of property entries the firmware describes.
+  func testDevicePropertyEnumerationBenchmarkScaleLinearly() {
+    func measure(devices: Int) -> UInt64 {
+      let table = Self.table(devices: devices, deviceProperties: true)
+      let start = Self.nanoseconds()
+      var acpi = acpiLoaded(table)
+      XCTAssertEqual(acpi.initialize(), 0)
+      let inventory = acpi.devices()
+      XCTAssertEqual(inventory.count, devices)
+      XCTAssertTrue(inventory.allSatisfy { $0.properties.count == 2 })
+      return Self.nanoseconds() - start
+    }
+    let small = measure(devices: 1_000)
+    let large = measure(devices: 10_000)
+    print(
+      "acpi device-property enumeration benchmark: \(small) ns at 1000 devices, \(large) ns at 10000 devices"
+    )
+    XCTAssertLessThanOrEqual(
+      large, small * 10 * 3 + 50_000_000,
+      "device-property enumeration grew faster than the property data")
   }
 }

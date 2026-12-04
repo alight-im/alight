@@ -98,6 +98,20 @@ DefinitionBlock ("", "DSDT", 2, "TESSRA", "MACHINE", 1)
       Name (_HID, "LNRO0005")
       Name (_UID, "virtio-console")
       Name (_CCA, 0)
+      Name (_DSD, Package ()
+      {
+        ToUUID ("daffd814-6eba-4d8c-8a91-bc9bbf4aa301"),
+        Package ()
+        {
+          "clock-frequency", 0x000F4240,
+          "pin-count", 4,
+          "blob", Buffer () {0xAA, 0x55},
+          "nested", Package () {1, "x", Buffer () {0}},
+          "self-reference", VIO0
+        },
+        ToUUID ("dbb8e3e6-5887-4c35-b59b-7ec245d85820"),
+        Package () {"ignored", 1}
+      })
       Name (_CRS, ResourceTemplate ()
       {
         QWordMemory (ResourceConsumer, PosDecode, MinFixed, MaxFixed, NonCacheable, ReadWrite, 0, 0x10000000000, 0x10000000FFF, 0, 0x1000)
@@ -151,6 +165,17 @@ DefinitionBlock ("", "DSDT", 2, "TESSRA", "MACHINE", 1)
     {
       Name (_HID, "TEST0005")
       Method (_CRS) { Local0 = 0 Return (ToBuffer (8 / Local0)) }
+    }
+
+    // A device whose _DSD is malformed.
+    Device (BADP)
+    {
+      Name (_HID, "TEST0006")
+      Name (_DSD, Package ()
+      {
+        ToUUID ("daffd814-6eba-4d8c-8a91-bc9bbf4aa301"),
+        Package () {"key-without-value"}
+      })
     }
   }
 

@@ -25,7 +25,7 @@ final class AcpiDeviceTests: XCTestCase {
       [
         "\\_SB_.PCI0", "\\_SB_.PCI0.NIC0", "\\_SB_.PCI0.BRG0", "\\_SB_.PCI0.BRG0.SSD0",
         "\\_SB_.UAR0", "\\_SB_.HPET", "\\_SB_.VIO0", "\\_SB_.BUS0", "\\_SB_.BUS0.KID1",
-        "\\_SB_.BAD0",
+        "\\_SB_.BAD0", "\\_SB_.BADP",
       ])
     // The status method reads hardware: without the UART it is not listed.
     var without = machine(uartPresent: false)
@@ -94,6 +94,17 @@ final class AcpiDeviceTests: XCTestCase {
     XCTAssertEqual(console.memory.map { [$0.base, $0.length] }, [[0x100_0000_0000, 0x1000]])
     XCTAssertEqual(console.interrupts.map(\.number), [0x30])
     XCTAssertEqual(console.powerStates, 0b0101)
+    XCTAssertEqual(
+      console.properties,
+      [
+        AcpiDeviceProperty(key: acpiText("clock-frequency"), value: .integer(1_000_000)),
+        AcpiDeviceProperty(key: acpiText("pin-count"), value: .integer(4)),
+        AcpiDeviceProperty(key: acpiText("blob"), value: .buffer([0xaa, 0x55])),
+        AcpiDeviceProperty(
+          key: acpiText("nested"),
+          value: .package([.integer(1), .string(acpiText("x")), .buffer([0])])),
+        AcpiDeviceProperty(key: acpiText("self-reference"), value: .reference(console.node)),
+      ])
     // A descriptor the inventory does not interpret is kept, not dropped.
     XCTAssertEqual(console.resources?.last, .other(large: true, type: 0x0c))
 
@@ -109,7 +120,12 @@ final class AcpiDeviceTests: XCTestCase {
     XCTAssertTrue(broken.faulted)
     XCTAssertNil(broken.resources)
     XCTAssertEqual(broken.hardwareID, acpiText("TEST0005"))
-    XCTAssertEqual(devices.filter(\.faulted).count, 1)
+    XCTAssertEqual(devices.filter(\.faulted).count, 2)
+
+    let malformed = try XCTUnwrap(device(devices, "\\_SB_.BADP"))
+    XCTAssertTrue(malformed.faulted)
+    XCTAssertTrue(malformed.properties.isEmpty)
+    XCTAssertEqual(malformed.hardwareID, acpiText("TEST0006"))
   }
 
   func testInitializationRunsEachPresentDeviceOnceInTreeOrder() throws {

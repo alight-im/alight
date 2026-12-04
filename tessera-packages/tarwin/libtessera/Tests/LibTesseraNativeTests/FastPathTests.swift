@@ -263,3 +263,95 @@ final class Epoch: RandomEpochSource {
     }
   }
 }
+
+/// Encodes a section-11.4 body with the message encoder, then removes the
+/// message header. The encoder deliberately writes the raw bytes it is given;
+/// malformed UTF-8 is input the strict `LaunchInfo` view must refuse.
+private func launchInfoBody(
+  arguments: [[UInt8]], url: [UInt8]? = nil, intent: [UInt8]? = nil,
+  locale: [UInt8] = [], workingDirectoryHint: [UInt8]? = nil
+) throws -> [UInt8] {
+  var storage = [UInt8](repeating: 0, count: 8192)
+  let length = try storage.withUnsafeMutableBytes { raw in
+    var e = MessageEncoder(bytes: raw, header: MessageHeader(ordinal: 0, version: 0))
+    e.put(LaunchInfo.Reason.url.rawValue)
+    e.beginVector(count: arguments.count)
+    for argument in arguments {
+      argument.withUnsafeBytes { e.put(bytes: $0) }
+    }
+    if let url {
+      e.putPresence(true)
+      url.withUnsafeBytes { e.put(bytes: $0) }
+    } else {
+      e.putPresence(false)
+    }
+    if let intent {
+      e.putPresence(true)
+      intent.withUnsafeBytes { e.put(bytes: $0) }
+    } else {
+      e.putPresence(false)
+    }
+    locale.withUnsafeBytes { e.put(bytes: $0) }
+    if let workingDirectoryHint {
+      e.putPresence(true)
+      workingDirectoryHint.withUnsafeBytes { e.put(bytes: $0) }
+    } else {
+      e.putPresence(false)
+    }
+    return try e.finish()
+  }
+  return Array(storage[MessageHeader.byteCount..<length])
+}
+
+@Test func launchInfoAcceptsThePortableBoundsAndOpaqueIntentBytes() throws {
+  let arguments = [[UInt8]](repeating: [], count: LaunchInfo.maximumArguments)
+  let body = try launchInfoBody(
+    arguments: arguments,
+    url: bytes("tessera://documents/π?x=1"),
+    intent: [0xFF, 0, 0x80],
+    locale: bytes("fr-CH"),
+    workingDirectoryHint: bytes("projects/π"))
+  try body.withUnsafeBytes { raw in
+    let info = try LaunchInfo(bytes: raw)
+    #expect(info.argumentCount == LaunchInfo.maximumArguments)
+    #expect(info.url.map(string) == "tessera://documents/π?x=1")
+    #expect(info.intent.map { Array($0) } == [0xFF, 0, 0x80])
+    #expect(string(info.locale) == "fr-CH")
+    #expect(info.workingDirectoryHint.map(string) == "projects/π")
+  }
+}
+
+@Test func launchInfoRefusesMalformedStringsAndOutOfContractBounds() throws {
+  var cases: [[UInt8]] = []
+  cases.append(try launchInfoBody(arguments: [[0xFF]]))
+  cases.append(
+    try launchInfoBody(arguments: [
+      [UInt8](repeating: 97, count: LaunchInfo.maximumArgumentBytes + 1)
+    ]))
+  cases.append(
+    try launchInfoBody(arguments: [[UInt8]](repeating: [], count: LaunchInfo.maximumArguments + 1)))
+  cases.append(try launchInfoBody(arguments: [], url: []))
+  cases.append(try launchInfoBody(arguments: [], url: bytes("tessera://has space")))
+  cases.append(try launchInfoBody(arguments: [], url: [0x74, 0xC0, 0x80]))
+  cases.append(
+    try launchInfoBody(
+      arguments: [], url: [UInt8](repeating: 97, count: LaunchInfo.maximumArgumentBytes + 1)))
+  cases.append(try launchInfoBody(arguments: [], locale: [0xFF]))
+  cases.append(try launchInfoBody(arguments: [], workingDirectoryHint: [0xED, 0xA0, 0x80]))
+  for body in cases {
+    try body.withUnsafeBytes { raw in
+      refused { _ = try LaunchInfo(bytes: raw) }
+    }
+  }
+
+  // Even a valid prefix inside a Memory larger than the cross-backend bound
+  // is outside the bounded contract and is rejected as a whole.
+  var oversized = try launchInfoBody(arguments: [])
+  oversized.append(
+    contentsOf: [UInt8](
+      repeating: 0, count: Int(LaunchInfo.maximumEncodedBytes) + 1 - oversized.count))
+  try oversized.withUnsafeBytes { raw in
+    refused { _ = try LaunchInfo(bytes: raw) }
+  }
+}
+
