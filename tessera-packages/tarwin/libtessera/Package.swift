@@ -48,6 +48,9 @@ let package = Package(
     // objects and its providers for the client's and the device end's calls.
     .package(name: "TarwinStreamKernel", path: "../tarwin-syscall/streams"),
     .package(name: "TarwinChannelCalls", path: "../tarwin-syscall/channel-calls"),
+    // Tests only: launch requests are run against the kernel's own provider
+    // for the Launch resource's calls.
+    .package(name: "TarwinLaunchKernel", path: "../tarwin-syscall/launch"),
     .package(name: "TarwinRandom", path: "../tarwin-security/random"),
     .package(name: "LibTesseraTarwin", path: "../../libtessera/app/Backend/Tarwin"),
     .package(
@@ -108,6 +111,7 @@ let package = Package(
         .product(name: "TarwinIoCompletion", package: "TarwinDevice"),
         .product(name: "TarwinStreamKernel", package: "TarwinStreamKernel"),
         .product(name: "TarwinChannelCalls", package: "TarwinChannelCalls"),
+        .product(name: "TarwinLaunchKernel", package: "TarwinLaunchKernel"),
         .product(name: "TarwinObject", package: "tarwin-object"),
         .product(name: "TarwinObjectCalls", package: "TarwinProviders"),
         .product(name: "TarwinSyncCalls", package: "TarwinProviders"),

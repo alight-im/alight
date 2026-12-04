@@ -43,7 +43,7 @@ public struct UpdateMeasurements<P: TpmPort> {
   /// signed. This is the measure step of TRFS's system mount, which
   /// `LiveActivationPlatform.mountMeasured` performs.
   public mutating func measureSystemRoot(expected: Digest256, observed: Digest256) -> Bool {
-    unsafe measureSystemSnapshotRoot(
+    unsafe measureSystemSnapshotRoot(  // Invariant: the caller serialized this measurement state, and the log stays valid, exclusive and disjoint from the TPM buffers for the call.
       expected: expected.inline, observed: observed.inline, initialPCR: initialSystemPCR,
       port: &port, state: &state, log: log, label: "Tarwin system snapshot")
   }
@@ -55,7 +55,7 @@ public struct UpdateMeasurements<P: TpmPort> {
   public mutating func extendPCR12(bootSet: UnsafeRawBufferPointer, digest: Digest256) -> Bool {
     let before = state.used
     guard
-      unsafe measureSoftRebootBootSet(
+      unsafe measureSoftRebootBootSet(  // Invariant: the boot set is the pinned, authenticated copy in reserved memory, disjoint from the exclusive valid log for the call.
         archive: bootSet, initialPCR: initialSoftRebootPCR, port: &port, state: &state,
         log: log, label: "Tarwin soft reboot boot set")
     else { return false }

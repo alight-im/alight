@@ -61,6 +61,11 @@ import Testing
         at: packageRoot.appendingPathComponent(name),
         to: harness.appendingPathComponent(name))
     }
+    // The matrix's owner runner is represented by a script that records its
+    // invocation and passes; no machine starts in these tests.
+    try write(
+      "#!/bin/bash\nmkdir -p \"$1\"\nprintf '%s\\n' \"$2\" >\"$1/architecture\"\n",
+      at: harness.appendingPathComponent("recovery-scenarios.sh"))
     let tarboot = root.appendingPathComponent("tessera-packages/tarwin/tarboot")
     try write(
       x64BootTestKernel ? "  x64) triple=x86_64-none-none ;;\n" : "  rv64) triple=riscv64-none-none-eabi ;;\n",
@@ -75,6 +80,10 @@ import Testing
       "  aarch64) target=aarch64-none-none-elf ;;\n  rv64) target=riscv64-none-none-eabi ;;\n",
       at: root.appendingPathComponent(
         "tessera-packages/tarwin/tarwin-panic/recovery/RecoveryBootSet/build.sh"))
+    try write(
+      "# usage: run.sh [aarch64|rv64]\n",
+      at: root.appendingPathComponent(
+        "tessera-packages/tarwin/tarwin-panic/recovery/RecoveryBootSet/run.sh"))
     let output = root.appendingPathComponent("validation")
     let cleanup: () throws -> Void = {
       try? FileManager.default.removeItem(at: root)
@@ -150,6 +159,47 @@ import Testing
     #expect(rows[0].count == 5)
     #expect(rows[0][3] == "failed")
     #expect(rows[0][4].contains("boundary-no-longer-exact"))
+  }
+
+  @Test func aRecoveryRunIsPassedByItsOwnerAndTheUefiBoundaryIsRecorded() throws {
+    let (script, output, cleanup) = try fixture(x64BootTestKernel: false)
+    defer { try? cleanup() }
+    let result = try run(
+      script: script,
+      arguments: ["--only=recovery", "aarch64"],
+      output: output,
+      environment: ["TARWIN_E2E_LIVE_TREE": "1"])
+    #expect(result.status == 0)
+    let report = try String(
+      contentsOf: output.appendingPathComponent("section6-validation.tsv"), encoding: .utf8)
+    let reportRows = rows(report).filter { $0.first?.hasPrefix("#") != true }
+    #expect(reportRows.count == 2)
+    #expect(reportRows[0][0] == "recovery" && reportRows[0][1] == "soc")
+    #expect(reportRows[0][3] == "passed")
+    #expect(reportRows[1][0] == "recovery" && reportRows[1][1] == "uefi")
+    #expect(reportRows[1][3] == "implementation-boundary")
+    #expect(reportRows[1][4].contains("recovery-boot-set-probe-has-no-uefi-chain"))
+    let invocation = try String(
+      contentsOf: output.appendingPathComponent(
+        "steps/recovery-soc-aarch64/work/architecture"), encoding: .utf8)
+    #expect(invocation.trimmingCharacters(in: .whitespacesAndNewlines) == "aarch64")
+
+    try write(
+      "uefi) chain=uefi ;;\n",
+      at: script.deletingLastPathComponent()
+        .appendingPathComponent("../../tarwin-panic/recovery/RecoveryBootSet/run.sh"))
+    let moved = try run(
+      script: script,
+      arguments: ["--only=recovery", "aarch64"],
+      output: output,
+      environment: ["TARWIN_E2E_LIVE_TREE": "1"])
+    #expect(moved.status == 1)
+    let movedReport = try String(
+      contentsOf: output.appendingPathComponent("section6-validation.tsv"), encoding: .utf8)
+    let movedRows = rows(movedReport).filter { $0.first?.hasPrefix("#") != true }
+    #expect(movedRows.count == 2)
+    #expect(movedRows[1][3] == "failed")
+    #expect(movedRows[1][4].contains("boundary-no-longer-exact"))
   }
 
   @Test func theRecoveryBoundaryIsReportedAndRechecked() throws {

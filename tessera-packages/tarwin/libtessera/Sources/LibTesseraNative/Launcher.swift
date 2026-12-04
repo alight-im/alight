@@ -52,6 +52,64 @@ public struct ProcessCreateOptions: Sendable {
   }
 }
 
+/// One launch request the Launcher took with `Launch.next` (EX-181). The
+/// name and entries borrow the output buffer the kernel wrote; nothing is
+/// copied into a second home.
+public struct LaunchRequest {
+  public static let headerByteCount = 128
+  public static let maximumEntryCount = 259
+  public static let maximumByteCount = headerByteCount + maximumEntryCount * StartupEntry.byteCount
+
+  /// The identifier `launchComplete` answers.
+  public let id: UInt64
+  /// The kernel object identifiers of the launching process and its job.
+  public let parentProcess, parentJob: UInt64
+  public let flags: LaunchFlags
+  public let stackSize: UInt64
+  /// The executable name the parent asked for, at most 64 bytes.
+  public let name: UnsafeRawBufferPointer
+  public let entryCount: Int
+  private let bytes: UnsafeRawBufferPointer
+
+  /// A strict view of exactly the bytes the kernel wrote.
+  public init(wire bytes: UnsafeRawBufferPointer) throws(TesseraError) {
+    guard bytes.count >= Self.headerByteCount else { throw TesseraError(.invalidArgument) }
+    let countWord = Wire.u64(bytes, 24)
+    let count = countWord >> 32
+    guard count <= UInt64(Self.maximumEntryCount),
+      bytes.count == Self.headerByteCount + Int(count) * StartupEntry.byteCount
+    else { throw TesseraError(.invalidArgument) }
+    let nameCount = Wire.u64(bytes, 40)
+    guard nameCount <= 64 else { throw TesseraError(.invalidArgument) }
+    id = Wire.u64(bytes, 0)
+    parentProcess = Wire.u64(bytes, 8)
+    parentJob = Wire.u64(bytes, 16)
+    flags = LaunchFlags(rawValue: UInt32(truncatingIfNeeded: countWord))
+    stackSize = Wire.u64(bytes, 32)
+    name = UnsafeRawBufferPointer(rebasing: bytes[48..<(48 + Int(nameCount))])
+    entryCount = Int(count)
+    self.bytes = bytes
+  }
+
+  /// One handle of the child-to-be. Its handle value is the name the handle
+  /// now has in the Launcher's own table, not in the parent's.
+  public func entry(_ index: Int) -> StartupEntry {
+    precondition(index >= 0 && index < entryCount)
+    let at = Self.headerByteCount + index * StartupEntry.byteCount
+    let first = Wire.u64(bytes, at)
+    return StartupEntry(
+      tag: StartupTag(rawValue: UInt32(truncatingIfNeeded: first)),
+      rights: UInt32(truncatingIfNeeded: first >> 32), handle: Handle(raw: Wire.u64(bytes, at + 8)))
+  }
+
+  /// Calls `body` with each entry in the request's order: the executable,
+  /// then the job and the arguments when the parent named them, then the
+  /// parent's own startup entries.
+  public func forEachEntry(_ body: (StartupEntry) -> Void) {
+    for index in 0..<entryCount { body(entry(index)) }
+  }
+}
+
 extension LibTessera {
   /// Train-private, for the Launcher: makes a process in `job` (held with
   /// `Manage`) around `options.executable`, with a main thread that does
@@ -78,5 +136,47 @@ extension LibTessera {
   /// to the bootstrap channel before it calls this.
   public mutating func processStart(_ process: Handle) throws(TesseraError) {
     _ = try call(TarwinCall.processStart, process.raw)
+  }
+
+  /// Train-private, for the Launcher: take the oldest waiting launch
+  /// request. `out` must hold the largest request; the answer is nil when
+  /// none waits. On success the request's handles have entered the
+  /// Launcher's table and the entries name them there.
+  public mutating func launchNext(
+    _ launch: Handle, into out: UnsafeMutableRawBufferPointer
+  ) throws(TesseraError) -> LaunchRequest? {
+    guard out.count >= LaunchRequest.maximumByteCount else {
+      throw TesseraError(.invalidArgument)
+    }
+    let result = try call(
+      TarwinCall.launchNext, launch.raw, address(out.baseAddress), UInt64(out.count))
+    guard result.first != 0 else { return nil }
+    guard result.first <= UInt64(out.count), result.first <= UInt64(LaunchRequest.maximumByteCount)
+    else { throw TesseraError(.badState) }
+    return try LaunchRequest(
+      wire: UnsafeRawBufferPointer(rebasing: out[..<Int(result.first)]))
+  }
+
+  /// Train-private, for the Launcher: answer request `id`. With `status`
+  /// `.ok`, `process` and `channel` leave the Launcher's table for the
+  /// parent's and the result is whether the parent received the answer.
+  /// With any other status the handles must be invalid and the launch fails
+  /// with that error; `id` zero then fails every request this Launcher took
+  /// and has not answered, and the result is how many.
+  @discardableResult
+  public mutating func launchComplete(
+    _ launch: Handle, id: UInt64, status: ErrorCode = .ok,
+    process: Handle = .invalid, channel: Handle = .invalid
+  ) throws(TesseraError) -> UInt64 {
+    if status == .ok {
+      guard id != 0, process.isValid, channel.isValid else {
+        throw TesseraError(.invalidArgument)
+      }
+    } else {
+      guard !process.isValid, !channel.isValid else { throw TesseraError(.invalidArgument) }
+    }
+    return try call(
+      TarwinCall.launchComplete, launch.raw, id, UInt64(status.rawValue), process.raw, channel.raw
+    ).first
   }
 }
