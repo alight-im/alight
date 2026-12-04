@@ -61,6 +61,13 @@ Check a copy with `harmony-database-repair damage` before relying on it.
   protocol of ours is not. Serialize with Kten
   (`swift-packages/kten`, Codable → typed binary) instead.
 
+## Scripts and build systems
+
+Shell scripts and Python scripts are forbidden in the repository. Every
+script and every build-system tool is a Swift package. Massive codebases such
+as Tarwin use a proper Swift-package build system, never ad-hoc shell or
+Python build orchestration.
+
 ## K-framework boundary
 
 Nothing outside `kios/` may reference a Kios K-framework. Packages under
