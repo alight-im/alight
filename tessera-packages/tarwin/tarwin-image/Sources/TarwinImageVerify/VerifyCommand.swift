@@ -52,6 +52,15 @@ private func signerName(_ signer: LoaderSignerClass) -> String {
   }
 }
 
+private func signerName(_ signer: BootSetNativeImageSignerClass) -> String {
+  switch signer {
+  case .tesseraRelease: return "release"
+  case .device: return "device"
+  case .developer: return "developer"
+  case .userPlatform: return "user-platform"
+  }
+}
+
 private func bootSignerClass(named name: String) -> BootSignerClass? {
   switch name {
   case "release": return .tesseraRelease
@@ -178,6 +187,7 @@ public func runTarwinImageVerify(
     }
 
     var authenticatedSigner: BootSignerClass?
+    var nonKernelImageAuthentication: BootSetNonKernelImageAuthenticationInput?
     if let signaturePath {
       guard let revocationsPath else { throw commandFailure("--signature needs --revocations") }
       guard let authenticationTimeText, let authenticationTime = Int64(authenticationTimeText)
@@ -225,6 +235,8 @@ public func runTarwinImageVerify(
           "kernel image signer \(signerName(kernelSigner)) is not the boot-set signer "
             + signerName(archiveSigner))
       }
+      nonKernelImageAuthentication = BootSetNonKernelImageAuthenticationInput(
+        revocations: revocationBytes, at: authenticationTime, enrolledRoots: enrolledRoots)
       authenticatedSigner = archiveSigner
     } else {
       guard revocationsPath == nil, authenticationTimeText == nil, enrolledRootArguments.isEmpty
@@ -237,7 +249,8 @@ public func runTarwinImageVerify(
     do {
       verification = try verifyBootSetArtifact(
         archive, architecture: architecture, driverNames: driverNames,
-        authenticatedSigner: authenticatedSigner)
+        authenticatedSigner: authenticatedSigner,
+        nonKernelImageAuthentication: nonKernelImageAuthentication)
     } catch let rejection {
       if archive.failed { throw commandFailure("cannot read \(positional[0])") }
       switch rejection {
@@ -247,6 +260,9 @@ public func runTarwinImageVerify(
         throw commandFailure("boot-set member extent is unreadable: \(member)")
       case .image(let member, let imageRejection):
         throw commandFailure("boot-set member \(member) does not verify: \(imageRejection)")
+      case .imageAuthentication(let member, let imageRejection):
+        throw commandFailure(
+          "boot-set member \(member) signature does not authenticate: \(imageRejection)")
       case .debugKernelOptionsWithoutDebugImage:
         throw commandFailure(
           "boot-set configuration requests debug-only kernel options without the debug-image flag")
@@ -263,6 +279,7 @@ public func runTarwinImageVerify(
       lines.append("archive-signer=\(signerName(authenticatedSigner))")
       lines.append("kernel-signature=native-image-authenticated")
       lines.append("kernel-signer=\(signerName(authenticatedSigner))")
+      lines.append("member-signatures=all-native-images-authenticated")
     } else {
       lines.append("archive-signature=external-policy-required")
     }
@@ -283,10 +300,24 @@ public func runTarwinImageVerify(
     }
     imageLines("kernel", verification.kernel)
     imageLines("init", verification.initProcess)
+    if let signer = verification.authenticatedImageSigners["tessera.init"] {
+      lines.append("init-signer=\(signerName(signer))")
+    }
     imageLines("devicekit-manager", verification.deviceKitManager)
+    if let signer = verification.authenticatedImageSigners["devicekit.manager"] {
+      lines.append("devicekit-manager-signer=\(signerName(signer))")
+    }
     imageLines("libtessera", verification.libTessera)
+    if let signer = verification.authenticatedImageSigners["LibTessera"] {
+      lines.append("libtessera-signer=\(signerName(signer))")
+    }
     for (index, driver) in verification.drivers.enumerated() {
       imageLines("driver.\(index)", driver)
+      if index < driverNames.count,
+        let signer = verification.authenticatedImageSigners[driverNames[index]]
+      {
+        lines.append("driver.\(index)-signer=\(signerName(signer))")
+      }
     }
     return lines.joined(separator: "\n") + "\n"
   }
