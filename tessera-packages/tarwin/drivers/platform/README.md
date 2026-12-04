@@ -7,7 +7,7 @@ with `dt.*` or `acpi.*` properties and the resources each device was given.
 
 | Piece | What it does |
 |---|---|
-| `deviceTreePlatformNodes` | Reads a flattened device tree: every enabled node with a `compatible`, its register blocks translated through each ancestor's `ranges` to CPU addresses, its interrupt specifiers split by the controller's `#interrupt-cells` |
+| `deviceTreePlatformNodes` | Reads a flattened device tree: every enabled node with a `compatible`, its register blocks translated through each ancestor's `ranges` to CPU addresses, its interrupt specifiers split by the controller's `#interrupt-cells`, and the power-plane services and lines firmware points at |
 | `AMLNamespace` | Loads DSDT and SSDT definition blocks and evaluates objects: an AML interpreter with operation-region, index and buffer fields |
 | `acpiPlatformNodes` | Walks the namespace as ACPI initialization does (`_INI`, `_STA`) and describes each present device from `_HID`, `_CID`, `_UID`, `_ADR`, `_CRS` and `_PRW` |
 | `acpiResources` | Decodes a resource template into memory blocks, port blocks, interrupts, I2C connections (`I2cSerialBus`) and interrupts that are a GPIO controller's pin (`GpioInt`) |
@@ -25,6 +25,21 @@ HID over I2C device (`PNP0C50`, `hid-over-i2c`),
 `PlatformNode.hidDescriptorRegister` is the register its HID descriptor is
 read from: function 1 of the device's `_DSM`, or `hid-descr-addr`
 (decision PD-039). This is what `drivers/i2c-hid` needs from firmware.
+
+A device-tree node also carries `dependencies`: clocks, resets, power
+domains, interconnect paths, regulator supplies, GPIO lines and pin-control
+states. Each is the controller's firmware path and the unchanged cells (or,
+for a supply, the regulator node's path and phandle) firmware wrote; the
+platform-service implementation on that controller decides what the cells
+select, and `PowerControl` never reinterprets them. For a clock, reset or
+supply, `powerControlName` is the exact opaque spelling the device driver
+passes to `PowerControl`; differently spelled names never mean the same
+resource, and two supply names for one regulator spell one regulator.
+Entries of the firmware name lists (`clock-names` and the
+others) are carried where firmware gave one, as are the pin-control state
+nodes a `pinctrl-N` property lists. A reference to an unknown or ambiguous
+phandle resolves to nothing; references already whole before it are kept
+(decision PD-118).
 
 Firmware is not trusted. A malformed tree is refused whole. AML runs under a
 step budget, a nesting bound and size bounds, and reaches hardware only

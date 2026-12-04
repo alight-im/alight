@@ -33,6 +33,16 @@ private struct RawNode {
   var wake = false
   var clockFrequency: UInt32?
   var hidDescriptor: UInt32?
+  var clockCells: UInt32?
+  var resetCells: UInt32?
+  var powerDomainCells: UInt32?
+  var interconnectCells: UInt32?
+  var gpioCells: UInt32?
+  /// The raw values of the properties that name power-plane services,
+  /// pin-control states and lines. They are decoded only after the whole
+  /// tree has been read, because what one entry means depends on the
+  /// controller its phandle names.
+  var referenceProperties: [String: [UInt8]] = [:]
 
   /// Whether this node is an I2C controller by the binding's naming rule:
   /// the node is called `i2c`, with an optional unit address or `-suffix`.
@@ -63,6 +73,39 @@ private func cells(_ bytes: [UInt8]) -> [UInt32]? {
     at += 4
   }
   return out
+}
+
+/// A device-tree string list: every string nonempty, printable and ended,
+/// the list ended by its last NUL.
+private func deviceTreeStrings(_ value: [UInt8]) -> [String]? {
+  guard value.last == 0 else { return nil }
+  var out: [String] = []
+  for part in value.split(separator: 0, omittingEmptySubsequences: false).dropLast() {
+    guard let text = firmwareText(part), out.count < PlatformLimits.dependencies else { return nil }
+    out.append(text)
+  }
+  return out
+}
+
+/// The position of a `pinctrl-N` property, or nil for every other name.
+private func pinControlPosition(_ name: String) -> UInt32? {
+  guard name.hasPrefix("pinctrl-") else { return nil }
+  let digits = name.dropFirst("pinctrl-".count)
+  guard !digits.isEmpty, digits.allSatisfy({ $0 >= "0" && $0 <= "9" }), digits.count <= 10 else {
+    return nil
+  }
+  return UInt32(String(digits))
+}
+
+private func keepsReferenceProperty(_ name: String) -> Bool {
+  switch name {
+  case "clocks", "clock-names", "resets", "reset-names", "power-domains", "interconnects",
+    "interconnect-names", "gpios", "gpio-names", "pinctrl-names":
+    return true
+  default:
+    return name.hasSuffix("-supply") || name.hasSuffix("-gpios")
+      || pinControlPosition(name) != nil
+  }
 }
 
 /// One or two cells as a number; wider addresses (a PCI bus's three) are not
@@ -157,7 +200,8 @@ public func deviceTreePlatformNodes(_ blob: [UInt8]) -> Result<[PlatformNode], D
       let value = Array(blob[start..<start + Int(length)])
       at = (start + Int(length) + 3) & ~3
       func cell() -> UInt32? { value.count == 4 ? cells(value)![0] : nil }
-      switch String(decoding: name, as: UTF8.self) {
+      let property = String(decoding: name, as: UTF8.self)
+      switch property {
       case "compatible":
         var list: [String] = []
         for part in value.split(separator: 0, omittingEmptySubsequences: false).dropLast() {
@@ -191,7 +235,21 @@ public func deviceTreePlatformNodes(_ blob: [UInt8]) -> Result<[PlatformNode], D
       case "wakeup-source": nodes[current].wake = true
       case "clock-frequency": nodes[current].clockFrequency = cell()
       case "hid-descr-addr": nodes[current].hidDescriptor = cell()
-      default: break
+      case "#clock-cells": nodes[current].clockCells = cell()
+      case "#reset-cells": nodes[current].resetCells = cell()
+      case "#power-domain-cells": nodes[current].powerDomainCells = cell()
+      case "#interconnect-cells": nodes[current].interconnectCells = cell()
+      case "#gpio-cells": nodes[current].gpioCells = cell()
+      default:
+        // At most `dependencies` entries of a phandle plus eight cells. The
+        // property count is bounded too: a tree may not use a thousand
+        // supply names to make the inventory hold copies of them all.
+        if keepsReferenceProperty(property),
+          nodes[current].referenceProperties.count < PlatformLimits.dependencies,
+          value.count <= PlatformLimits.dependencies * 9 * 4
+        {
+          nodes[current].referenceProperties[property] = value
+        }
       }
     case 4: break
     case 9:
@@ -207,6 +265,63 @@ public func deviceTreePlatformNodes(_ blob: [UInt8]) -> Result<[PlatformNode], D
     if let handle = node.phandle, let count = node.interruptCells, count >= 1, count <= 16 {
       interruptCellsByHandle[handle] = count
     }
+  }
+
+  // Phandle references into the tree. A phandle that does not single out
+  // one node resolves nothing; a controller width over eight cells is not
+  // one the power plane accepts. Zero is a valid width (a fixed clock, for
+  // example, has no selector).
+  struct ReferenceTarget {
+    var index: Int
+    var cells: Int
+  }
+  var nodeByHandle: [UInt32: Int] = [:]
+  var repeatedHandles: Set<UInt32> = []
+  for (index, node) in nodes.enumerated() {
+    guard let handle = node.phandle, handle != 0, handle != .max else { continue }
+    if nodeByHandle.updateValue(index, forKey: handle) != nil { repeatedHandles.insert(handle) }
+  }
+  for handle in repeatedHandles { nodeByHandle[handle] = nil }
+  func referenceTargets(_ width: (RawNode) -> UInt32?) -> [UInt32: ReferenceTarget] {
+    var out: [UInt32: ReferenceTarget] = [:]
+    for (handle, index) in nodeByHandle {
+      guard let count = width(nodes[index]), count <= 8 else { continue }
+      out[handle] = ReferenceTarget(index: index, cells: Int(count))
+    }
+    return out
+  }
+  let clockTargets = referenceTargets { $0.clockCells }
+  let resetTargets = referenceTargets { $0.resetCells }
+  let powerDomainTargets = referenceTargets { $0.powerDomainCells }
+  let interconnectTargets = referenceTargets { $0.interconnectCells }
+  let gpioTargets = referenceTargets { $0.gpioCells }
+
+  /// The entries of a phandle-and-cells property. A handle that is unknown
+  /// or whose width does not fit what remains ends the list there; what was
+  /// already whole is still firmware's description.
+  func referenceList(_ raw: [UInt8]?, _ targets: [UInt32: ReferenceTarget])
+    -> [(handle: UInt32, target: ReferenceTarget, cells: [UInt32])]
+  {
+    guard let raw, let words = cells(raw) else { return [] }
+    var out: [(handle: UInt32, target: ReferenceTarget, cells: [UInt32])] = []
+    var at = 0
+    while at < words.count, out.count < PlatformLimits.dependencies {
+      let handle = words[at]
+      at += 1
+      guard let target = targets[handle], at + target.cells <= words.count else { break }
+      out.append((handle, target, Array(words[at..<at + target.cells])))
+      at += target.cells
+    }
+    return out
+  }
+  func referenceNames(_ node: RawNode, _ property: String) -> [String] {
+    guard let raw = node.referenceProperties[property], let names = deviceTreeStrings(raw) else {
+      return []
+    }
+    return names
+  }
+  func name(_ names: [String], _ position: Int) -> String? {
+    position < names.count ? names[position] : nil
   }
 
   /// Carries a child-bus address of `bus`'s children up to the root.
@@ -312,6 +427,93 @@ public func deviceTreePlatformNodes(_ blob: [UInt8]) -> Result<[PlatformNode], D
       }
     }
 
+    // Power-plane references. The controller path plus the unchanged cells
+    // are the name `PowerControl` and the platform-service families share;
+    // the name lists only explain the reference to a driver that already
+    // knows its own binding.
+    var dependencies: [PlatformDependency] = []
+    func addDependency(_ dependency: PlatformDependency) {
+      if dependencies.count < PlatformLimits.dependencies { dependencies.append(dependency) }
+    }
+    let clockNames = referenceNames(node, "clock-names")
+    for (position, reference) in referenceList(node.referenceProperties["clocks"], clockTargets)
+      .enumerated()
+    {
+      addDependency(
+        .clock(
+          controller: nodes[reference.target.index].path, cells: reference.cells,
+          name: name(clockNames, position)))
+    }
+    let resetNames = referenceNames(node, "reset-names")
+    for (position, reference) in referenceList(node.referenceProperties["resets"], resetTargets)
+      .enumerated()
+    {
+      addDependency(
+        .reset(
+          controller: nodes[reference.target.index].path, cells: reference.cells,
+          name: name(resetNames, position)))
+    }
+    for reference in referenceList(node.referenceProperties["power-domains"], powerDomainTargets) {
+      addDependency(.powerDomain(controller: nodes[reference.target.index].path, cells: reference.cells))
+    }
+    let interconnectNames = referenceNames(node, "interconnect-names")
+    for (position, reference) in referenceList(
+      node.referenceProperties["interconnects"], interconnectTargets
+    ).enumerated() {
+      addDependency(
+        .interconnect(
+          controller: nodes[reference.target.index].path, cells: reference.cells,
+          name: name(interconnectNames, position)))
+    }
+
+    let gpioNames = referenceNames(node, "gpio-names")
+    for (position, reference) in referenceList(node.referenceProperties["gpios"], gpioTargets)
+      .enumerated()
+    {
+      addDependency(
+        .gpio(
+          controller: nodes[reference.target.index].path, cells: reference.cells,
+          name: name(gpioNames, position)))
+    }
+    for property in node.referenceProperties.keys.sorted() where property.hasSuffix("-gpios") {
+      let purpose = String(property.dropLast("-gpios".count))
+      guard !purpose.isEmpty else { continue }
+      for reference in referenceList(node.referenceProperties[property], gpioTargets) {
+        addDependency(
+          .gpio(controller: nodes[reference.target.index].path, cells: reference.cells, name: purpose))
+      }
+    }
+
+    for property in node.referenceProperties.keys.sorted() where property.hasSuffix("-supply") {
+      let supply = String(property.dropLast("-supply".count))
+      guard !supply.isEmpty, supply.utf8.count <= PlatformLimits.stringBytes,
+        let raw = node.referenceProperties[property], raw.count == 4,
+        let handle = cells(raw)?.first, let target = nodeByHandle[handle]
+      else { continue }
+      addDependency(.regulator(supply: supply, node: nodes[target].path, handle: handle))
+    }
+
+    let pinNames = referenceNames(node, "pinctrl-names")
+    let pinControls = node.referenceProperties.keys.compactMap { key in
+      pinControlPosition(key).map { (key, $0) }
+    }.sorted { $0.1 == $1.1 ? $0.0 < $1.0 : $0.1 < $1.1 }
+    for (pinControl, position) in pinControls {
+      guard let raw = node.referenceProperties[pinControl],
+        let handles = cells(raw)
+      else { continue }
+      var states: [PlatformPinControlState] = []
+      for handle in handles {
+        guard let target = nodeByHandle[handle], states.count < PlatformLimits.dependencies else {
+          continue
+        }
+        states.append(PlatformPinControlState(handle: handle, path: nodes[target].path))
+      }
+      if !states.isEmpty {
+        addDependency(
+          .pinControl(position: position, name: name(pinNames, Int(position)), states: states))
+      }
+    }
+
     var properties: [String: PropertyValue] = [
       "dt.path": .string(node.path),
       "dt.compatible": node.compatible.count == 1
@@ -328,6 +530,7 @@ public func deviceTreePlatformNodes(_ blob: [UInt8]) -> Result<[PlatformNode], D
         name: node.name, busLocalAddress: Array(node.path.utf8), properties: properties),
       parentPath: ancestor.map { nodes[$0].path }, path: node.path, resources: resources,
       identities: node.compatible)
+    described.dependencies = dependencies
     if node.compatible.contains(PlatformHIDOverI2C.deviceTreeCompatible),
       let register = node.hidDescriptor, register <= 0xffff
     {

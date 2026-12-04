@@ -817,6 +817,12 @@ runs against the hosted model (decision AH-074):
   `KernelProtectedData` over pages mapped once under a protection key
   (section 25.2). A store outside the gated writer is a protection-key
   fault that changes nothing.
+- `TarwinArchHostedSyscall`: `HostedUserCopy` as tarwin-syscall's
+  fault-recoverable `UserCopyPrimitive` (section 10.3), including the bulk
+  copies the system-call provider adapter uses.
+- `TarwinArchHostedBoot`: `HostedTPMWindow` as tarwin-boot's
+  `TPMFIFORegisters`, so `TPMFIFO<HostedTPMWindow>` runs measured-boot and
+  update transports against the hosted TPM (section 5.2).
 
 Build and test it from `kernel-ports/` with the same capped commands, for
 example `nice -n 10 swift test -j 2 --filter PanicStoresTests`.

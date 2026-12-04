@@ -255,6 +255,76 @@ final class HostedCPU: @unchecked Sendable {
   }
 }
 
+/// The machine's online CPUs as eight atomic bitmap words. A scan costs the
+/// machine's fixed bound, never one cache miss per offline CPU; transitions
+/// are compare-and-exchange in the same total order as the online and
+/// suspend flags whose publication protocol they belong to.
+final class HostedOnlineCPUSet: @unchecked Sendable {
+  private let word0 = KernelAtomicUInt64(0)
+  private let word1 = KernelAtomicUInt64(0)
+  private let word2 = KernelAtomicUInt64(0)
+  private let word3 = KernelAtomicUInt64(0)
+  private let word4 = KernelAtomicUInt64(0)
+  private let word5 = KernelAtomicUInt64(0)
+  private let word6 = KernelAtomicUInt64(0)
+  private let word7 = KernelAtomicUInt64(0)
+
+  private func load(_ word: Int) -> UInt64 {
+    switch word {
+    case 0: return word0.loadSeqCst()
+    case 1: return word1.loadSeqCst()
+    case 2: return word2.loadSeqCst()
+    case 3: return word3.loadSeqCst()
+    case 4: return word4.loadSeqCst()
+    case 5: return word5.loadSeqCst()
+    case 6: return word6.loadSeqCst()
+    default: return word7.loadSeqCst()
+    }
+  }
+
+  private func compareExchange(
+    _ word: Int, expected: UInt64, desired: UInt64
+  ) -> (exchanged: Bool, original: UInt64) {
+    switch word {
+    case 0: return word0.compareExchangeSeqCst(expected: expected, desired: desired)
+    case 1: return word1.compareExchangeSeqCst(expected: expected, desired: desired)
+    case 2: return word2.compareExchangeSeqCst(expected: expected, desired: desired)
+    case 3: return word3.compareExchangeSeqCst(expected: expected, desired: desired)
+    case 4: return word4.compareExchangeSeqCst(expected: expected, desired: desired)
+    case 5: return word5.compareExchangeSeqCst(expected: expected, desired: desired)
+    case 6: return word6.compareExchangeSeqCst(expected: expected, desired: desired)
+    default: return word7.compareExchangeSeqCst(expected: expected, desired: desired)
+    }
+  }
+
+  private func update(_ index: Int, inserting: Bool) {
+    let word = index / 64
+    let bit = UInt64(1) << UInt64(index % 64)
+    while true {
+      let old = load(word)
+      let new = inserting ? old | bit : old & ~bit
+      if new == old || compareExchange(word, expected: old, desired: new).exchanged { return }
+    }
+  }
+
+  func insert(_ index: Int) { update(index, inserting: true) }
+  func remove(_ index: Int) { update(index, inserting: false) }
+
+  /// Calls `body` with every index set in one snapshot of each word. CPUs
+  /// entering or leaving concurrently are handled by the publication
+  /// protocol of the caller; the snapshot itself makes no claim about them.
+  func forEach(_ body: (Int) -> Void) {
+    for word in 0..<8 {
+      var bits = load(word)
+      while bits != 0 {
+        let bit = bits.trailingZeroBitCount
+        body(word * 64 + bit)
+        bits &= bits &- 1
+      }
+    }
+  }
+}
+
 /// A hosted machine: a fixed set of virtual CPUs, each executed by one host
 /// thread at a time, with an interrupt controller, inter-processor
 /// interrupts, per-CPU deadline comparators and one invariant counter.
@@ -294,6 +364,7 @@ public final class HostedMachine: @unchecked Sendable {
   var totalLineCount: Int { lineCount + messageVectorCount }
   let messages: HostedMessageVectorState
   let cpus: [HostedCPU]
+  let onlineCPUSet = HostedOnlineCPUSet()
   let manual: Bool
   let clock: HostedCounterState
   private static let stripeCount = 64
@@ -496,11 +567,15 @@ public final class HostedMachine: @unchecked Sendable {
       cpu.monitor.unlock()
       return false
     }
-    // Flag first, then the check: entering self-refresh sets its flag
-    // first and then reads this one, so one of the two sees the other.
+    // The bitmap first, then the checks: entering self-refresh or the next
+    // kernel sets its flag first and then scans the bitmap, so one of the
+    // two sees the other. The per-CPU flag remains what those scans test
+    // after a bitmap bit has selected this CPU.
+    onlineCPUSet.insert(index)
     cpu.onlineFlag.storeSeqCst(1)
     guard suspend.selfRefresh.loadSeqCst() == 0, kernelHandoff.loadSeqCst() == 0 else {
       cpu.onlineFlag.storeSeqCst(0)
+      onlineCPUSet.remove(index)
       cpu.monitor.unlock()
       return false
     }
@@ -553,6 +628,7 @@ public final class HostedMachine: @unchecked Sendable {
     cpu.monitor.lock()
     cpu.online = false
     cpu.onlineFlag.storeSeqCst(0)
+    onlineCPUSet.remove(cpu.index)
     powerStateChanged(of: cpu)
     // An offline CPU is not one the hypervisor schedules.
     endPreemption(of: cpu)

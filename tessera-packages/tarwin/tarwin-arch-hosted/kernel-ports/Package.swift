@@ -16,6 +16,10 @@ import PackageDescription
 // - `TarwinArchHostedSecurity`: a protection key as tarwin-security's
 //   `ProtectionKeyHardware`, and the kernel's protected data over pages
 //   mapped once under that key (section 25.2).
+// - `TarwinArchHostedSyscall`: hosted user memory as tarwin-syscall's
+//   fault-recoverable `UserCopyPrimitive` (section 10.3).
+// - `TarwinArchHostedBoot`: the hosted root of trust's register window as
+//   tarwin-boot's `TPMFIFORegisters` (section 5.2).
 let package = Package(
   name: "TarwinArchHostedKernelPorts",
   platforms: [.macOS(.v26)],
@@ -23,6 +27,8 @@ let package = Package(
     .library(name: "TarwinArchHostedTrace", targets: ["TarwinArchHostedTrace"]),
     .library(name: "TarwinArchHostedTime", targets: ["TarwinArchHostedTime"]),
     .library(name: "TarwinArchHostedSecurity", targets: ["TarwinArchHostedSecurity"]),
+    .library(name: "TarwinArchHostedSyscall", targets: ["TarwinArchHostedSyscall"]),
+    .library(name: "TarwinArchHostedBoot", targets: ["TarwinArchHostedBoot"]),
   ],
   dependencies: [
     .package(path: ".."),
@@ -30,6 +36,8 @@ let package = Package(
     .package(path: "../../tarwin-time"),
     .package(path: "../../tarwin-security"),
     .package(name: "TarwinSecurityKernel", path: "../../tarwin-security/security-kernel"),
+    .package(path: "../../tarwin-syscall"),
+    .package(path: "../../tarwin-boot"),
   ],
   targets: [
     .target(
@@ -55,5 +63,24 @@ let package = Package(
       ]),
     .testTarget(
       name: "TarwinArchHostedSecurityTests", dependencies: ["TarwinArchHostedSecurity"]),
+    .target(
+      name: "TarwinArchHostedSyscall",
+      dependencies: [
+        .product(name: "TarwinArchHostedMachine", package: "tarwin-arch-hosted"),
+        .product(name: "TarwinSyscall", package: "tarwin-syscall"),
+      ]),
+    .testTarget(
+      name: "TarwinArchHostedSyscallTests",
+      dependencies: [
+        "TarwinArchHostedSyscall",
+        .product(name: "TarwinABI", package: "tarwin-syscall"),
+      ]),
+    .target(
+      name: "TarwinArchHostedBoot",
+      dependencies: [
+        .product(name: "TarwinArchHostedMachine", package: "tarwin-arch-hosted"),
+        .product(name: "TarwinBoot", package: "tarwin-boot"),
+      ]),
+    .testTarget(name: "TarwinArchHostedBootTests", dependencies: ["TarwinArchHostedBoot"]),
   ],
   swiftLanguageModes: [.v6])

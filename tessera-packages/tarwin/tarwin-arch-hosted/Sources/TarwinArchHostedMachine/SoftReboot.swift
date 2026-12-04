@@ -133,15 +133,20 @@ extension HostedMachine {
       return .secondaryRunning
     }
     var held: [HostedCPU] = []
-    for cpu in cpus where cpu !== me && cpu.onlineFlag.loadSeqCst() != 0 {
+    var secondaryRunning = false
+    onlineCPUSet.forEach { index in
+      guard !secondaryRunning else { return }
+      let cpu = cpus[index]
+      guard cpu !== me, cpu.onlineFlag.loadSeqCst() != 0 else { return }
       cpu.monitor.lock()
       let running = cpu.online && !cpu.parked && !cpu.stopped
       if cpu.online, !running { held.append(cpu) }
       cpu.monitor.unlock()
-      guard !running else {
-        kernelHandoff.storeSeqCst(0)
-        return .secondaryRunning
-      }
+      if running { secondaryRunning = true }
+    }
+    guard !secondaryRunning else {
+      kernelHandoff.storeSeqCst(0)
+      return .secondaryRunning
     }
     // The watchdog's monitor makes the jump and an expiry one or the other.
     watchdog.monitor.lock()
