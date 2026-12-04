@@ -68,13 +68,25 @@ final class ServiceRig: @unchecked Sendable {
     services = .allocate(capacity: 1)
     let threads = UnsafeMutableBufferPointer<KernelServiceThread>.allocate(
       capacity: host.threadCount)
-    let bytes = UnsafeMutableRawBufferPointer.allocate(
-      byteCount: host.threadCount * 128, alignment: 8)
-    let names = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: host.threadCount * 4)
+    // Exercise the control-page layout the kernel uses for the user-memory
+    // areas: 128 payload bytes at offset 64 of each page and four names at
+    // offset 192, with one page between successive threads.
+    let pages = UnsafeMutableRawBufferPointer.allocate(
+      byteCount: host.threadCount * 4096, alignment: 4096)
+    memset(pages.baseAddress!, 0, pages.count)
+    let areaBytes = UnsafeMutableRawBufferPointer(
+      start: pages.baseAddress!.advanced(by: KernelServiceAreaLayout.messageBytesOffset),
+      count: pages.count - KernelServiceAreaLayout.messageBytesOffset)
+    let nameBase = UnsafeMutablePointer<UInt64>(
+      OpaquePointer(pages.baseAddress!.advanced(by: KernelServiceAreaLayout.messageNamesOffset)))
+    let areaNames = UnsafeMutableBufferPointer<UInt64>(
+      start: nameBase, count: (pages.count - KernelServiceAreaLayout.messageNamesOffset) / 8)
     let grants = UnsafeMutableBufferPointer<ObjectGrant>.allocate(capacity: host.threadCount * 4)
-    storage += [UnsafeMutableRawPointer(threads.baseAddress!), bytes.baseAddress!,
-      UnsafeMutableRawPointer(names.baseAddress!), UnsafeMutableRawPointer(grants.baseAddress!)]
-    areas = KernelServiceAreas(threads: threads, bytes: bytes, names: names, grants: grants)!
+    storage += [UnsafeMutableRawPointer(threads.baseAddress!), pages.baseAddress!,
+      UnsafeMutableRawPointer(grants.baseAddress!)]
+    areas = KernelServiceAreas(
+      threads: threads, bytes: areaBytes, names: areaNames, grants: grants,
+      byteStride: 4096, nameStride: 512)!
     let edges = slab(WaitPropagationSlot.self, 64)
     edges.initialize(repeating: WaitPropagationSlot())
     graph.initialize(

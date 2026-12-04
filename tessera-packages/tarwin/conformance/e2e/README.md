@@ -168,6 +168,24 @@ selection and entry (the stand-in itself can already be compiled for x64 in
 the `secure-uefi` chain). rv64 has the test kernel but no platform stand-in
 or Secure Boot EDK II for QEMU's RISC-V machine.
 
+`handoff-scenarios.sh` runs tarboot's own machine scenarios for the rest of
+the section 6.2/6.6 handoff: two entries of the same kernel at different
+randomized placements, release/debug/developer/standard-installation
+security states and their measurement, the panic-record region and previous
+record across a reset, the framebuffer description, and on rv64 entry with
+landing pads and shadow stacks already in force:
+
+    bash ./handoff-scenarios.sh soc aarch64 <work>     # raw payload chain
+    bash ./handoff-scenarios.sh soc rv64 <work>        # raw payload chain after SBI
+    bash ./handoff-scenarios.sh uefi aarch64 <work>    # Secure Boot UEFI chain
+
+These scenarios also boot tarboot's boot-path test kernel rather than the
+composed kernel: they validate the handoff contract and the boot-set chain
+around it, while `boundaries.tsv` remains the record of how far the composed
+kernel continues. The x64 UEFI boundary is the same as for the slot
+scenarios: no x64 entry exists in tarboot's boot-path test kernel, and the
+harness does not substitute a kernel of its own.
+
 The guest decides nothing: every verdict is tarboot's (`firmwareBootMode`,
 `meetsFirmwareMinimum`, `locateTables`, `memoryMapSnapshot`,
 `firmwareACPIVersion`, `readSelectedUEFIBootSetPair`, `readBootSeed`). The
@@ -369,7 +387,8 @@ tree when the run ends; if the tree is away at that moment the record is
 left in the work directory, its path is printed and `run.sh` exits 2. A tree
 that goes away while it is being copied, or whose copy holds a file the
 workspace has not downloaded (it reads as zero bytes), ends the run with no
-verdict (exit 2). `TARWIN_E2E_LIVE_TREE=1` runs on the tree itself.
+verdict (exit 2). `handoff-scenarios.sh` uses the same snapshot before it
+starts its owner suite. `TARWIN_E2E_LIVE_TREE=1` runs on the tree itself.
 
 ## Requirements
 

@@ -368,7 +368,9 @@ and `NeighborCache`: keyed index, deadline heap and stale list in the
 owner's words, NET-041), `RssIngress` (`RssLanes`: per-lane frame records
 taken round-robin through a bitmap of the lanes holding frames, NET-042),
 `PacketFilter` (the hook context and its scalar facts over a view of the
-frame, NET-043), `Mptcp` (the MPTCP option codecs, key derivations, HMACs
+frame, NET-043), `EndpointFilter` (the endpoint hook verdicts, delivery
+identity and invocation context over the same kind of packet view, NET-083),
+`Mptcp` (the MPTCP option codecs, key derivations, HMACs
 and data checksum over views and inline values, NET-046), `InterfaceTx`
 (already allocation-free since NET-045; the check now compiles the modules
 a converted file imports), `RxRing` (`InterfaceRxQueue`: released list and

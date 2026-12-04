@@ -133,10 +133,13 @@ final class EndpointFilterTests: XCTestCase {
     let worker = makeWorker()
     bindDatagram(worker, koid: 21, port: 5000)
     bindDatagram(worker, koid: 22, port: 5001)
-    var seen: [EndpointFilterContext] = []
+    var seen: [(endpoint: UInt64, transportProtocol: UInt8, byteCount: UInt64, flow: UInt64,
+      destination: UInt64?, pastEnd: UInt64?)] = []
     XCTAssertTrue(
       worker.attachEndpointFilter(hookToken: 1, endpoint: 21) { context in
-        seen.append(context)
+        seen.append((
+          context.endpoint, context.transportProtocol, context.byteCount, context.flow,
+          context.read(at: 22, width: 2), context.read(at: context.byteCount, width: 1)))
         return .drop
       })
     let packet = udp(to: 5000)
@@ -154,8 +157,8 @@ final class EndpointFilterTests: XCTestCase {
     XCTAssertEqual(seen.first?.byteCount, UInt64(packet.count))
     XCTAssertEqual(seen.first?.flow, packetFilterFacts(packet).flow)
     // The handler reads the delivered packet itself: UDP destination port.
-    XCTAssertEqual(seen.first?.read(at: 22, width: 2), 5000)
-    XCTAssertNil(seen.first?.read(at: UInt64(packet.count), width: 1))
+    XCTAssertEqual(seen.first?.destination, 5000)
+    XCTAssertNil(seen.first?.pastEnd)
 
     XCTAssertTrue(worker.detachEndpointFilter(hookToken: 1))
     worker.deliver(packet)

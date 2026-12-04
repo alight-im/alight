@@ -9,6 +9,8 @@ private final class Disk: TrfsMedia {
   var stable, live: [Data]
   var cuts = [[Data]](), trace = false, refuseFlush = false
   var unreadable: UInt64?
+  var discards = [(first: UInt64, count: UInt64)]()
+  var discardResult = true
   init(_ cells: [Data] = Array(repeating: zero, count: 48)) {
     stable = cells
     live = cells
@@ -35,6 +37,10 @@ private final class Disk: TrfsMedia {
     guard !refuseFlush else { return false }
     stable = live
     return true
+  }
+  func discard(_ first: UInt64, count: UInt64) -> Bool {
+    discards.append((first, count))
+    return discardResult
   }
 }
 
@@ -97,6 +103,49 @@ final class SnapshotVolumeTests: XCTestCase {
     scratch.deallocate()
     out.deallocate()
     walkBytes.deallocate()
+  }
+
+  func testFormatterRequiresTwoReadableZeroAnchorsAndFreesOnlyTheVolumeBody() throws {
+    for slot in 0...1 {
+      var cells = Array(repeating: zero, count: 48)
+      cells[slot][173] = 1
+      let disk = Disk(cells)
+      var volume = TrfsVolume(media: disk, scratch: scratch)!
+      XCTAssertFalse(volume.formatBlank())
+      XCTAssertTrue(disk.discards.isEmpty)
+      XCTAssertEqual(disk.live[slot], cells[slot])
+      XCTAssertEqual(disk.live[1 - slot], zero)
+
+      let unreadable = Disk()
+      unreadable.unreadable = UInt64(slot)
+      let unreadableScratch = UnsafeMutableRawBufferPointer.allocate(byteCount: 4096, alignment: 8)
+      defer { unreadableScratch.deallocate() }
+      var refused = TrfsVolume(media: unreadable, scratch: unreadableScratch)!
+      XCTAssertFalse(refused.formatBlank())
+      XCTAssertTrue(unreadable.discards.isEmpty)
+      XCTAssertEqual(unreadable.live[slot], zero)
+    }
+
+    let disk = Disk()
+    var volume = TrfsVolume(media: disk, scratch: scratch)!
+    XCTAssertTrue(volume.formatBlank())
+    XCTAssertEqual(disk.discards.count, 1)
+    XCTAssertEqual(disk.discards.first?.first, 2)
+    XCTAssertEqual(disk.discards.first?.count, disk.blocks - 2)
+    XCTAssertEqual(disk.live[0], zero)
+    XCTAssertNotEqual(disk.live[1], zero)
+
+    // The formatting transaction is valid media state: a new mount selects the
+    // generation-one anchor, while a discard refusal does not prevent it.
+    var check = TrfsVolume(media: disk, scratch: out)!
+    XCTAssertTrue(check.mount())
+    let refusingDiscard = Disk()
+    refusingDiscard.discardResult = false
+    let separateScratch = UnsafeMutableRawBufferPointer.allocate(byteCount: 4096, alignment: 8)
+    defer { separateScratch.deallocate() }
+    var formatted = TrfsVolume(media: refusingDiscard, scratch: separateScratch)!
+    XCTAssertTrue(formatted.formatBlank())
+    XCTAssertEqual(refusingDiscard.discards.count, 1)
   }
 
   func testLinksStayRelativeToTheAuthorizedNodeAndSnapshot() throws {
