@@ -416,10 +416,11 @@ private func startupController(
 }
 
 private func enteredController(
+  _ composition: inout EarlyBootComposition,
   _ inventory: [FirmwareProcessor], states: inout [UInt8],
   publication: inout [PublishedCPU],
   transport: CPUStartupTransport = .x64InitSipiSipi,
-  body: (CPUStartupController, UnsafeMutableBufferPointer<PublishedCPU>) -> Void
+  body: (inout EarlyBootComposition, CPUStartupController, UnsafeMutableBufferPointer<PublishedCPU>) -> Void
 ) {
   inventory.withUnsafeBufferPointer { processors in
     states.withUnsafeMutableBufferPointer { state in
@@ -428,13 +429,13 @@ private func enteredController(
           family: .x64, transport: transport, processors: processors, states: state,
           bootHardwareID: 11)
         else { return }
-        let required = CPUStartupSecurityFeatureSet.required(for: .x64)
-        while let request = controller.nextStartup() {
-          guard controller.securityFeaturesReady(request, features: required),
-            controller.enterKernel(request)
-          else { return }
-        }
-        body(controller, output)
+        // Publication of a multi-processor population requires the
+        // composition's own drive, so the entries are produced by driving
+        // rather than written directly. Where the drive itself refuses —
+        // an unadmitted inventory, mechanism or trampoline — it consumes
+        // nothing and publication surfaces its own exact evidence instead.
+        _ = compositionDrive(&composition, controller: &controller)
+        body(&composition, controller, output)
       }
     }
   }
@@ -488,8 +489,8 @@ private func blankCompositionPublication(_ count: Int) -> [PublishedCPU] {
   var states = [UInt8](repeating: 0, count: compositionInventory().count)
   var publication = blankCompositionPublication(compositionInventory().count)
   var published = false
-  enteredController(compositionInventory(), states: &states, publication: &publication) {
-    controller, output in
+  enteredController(&composition, compositionInventory(), states: &states, publication: &publication) {
+    composition, controller, output in
     if case .success = composition.publishProcessorPopulation(
       controller: controller, into: output)
     { published = true }
@@ -635,16 +636,72 @@ private func blankCompositionPublication(_ count: Int) -> [PublishedCPU] {
   var publication = blankCompositionPublication(compositionInventory().count)
   var failure: EarlyBootCompositionFailure?
   startupController(compositionInventory(), states: &states) { controller in
-    var mutable = controller
-    _ = mutable.nextStartup()
+    // A consumed drive whose issue closure refused leaves the secondary
+    // issued but never entered; publication then reaches the controller's
+    // own all-or-nothing refusal rather than the missing-drive evidence.
+    if case .failure = compositionDrive(&composition, controller: &controller, issueAccepted: false) {
+    } else { Issue.record("the failing issue closure unexpectedly drove startup"); return }
     publication.withUnsafeMutableBufferPointer { output in
       if case .failure(let exact) = composition.publishProcessorPopulation(
-        controller: mutable, into: output)
+        controller: controller, into: output)
       { failure = exact }
     }
   }
   #expect(
     failure == .processorPublication(.secondaryNotEntered(inventoryIndex: 1, hardwareID: 22)))
+}
+
+@Test func publicationWithoutTheCompositionDriveIsNamedExactly() throws {
+  let fixture = compositionFixture(usableRegions: twoUsableRegions())
+  let acpiScratch = CompositionACPIInventoryScratch()
+  var composition = try establishedComposition(fixture, scratch: acpiScratch)
+
+  var states = [UInt8](repeating: 0, count: compositionInventory().count)
+  var publication = blankCompositionPublication(compositionInventory().count)
+  var failure: EarlyBootCompositionFailure?
+  startupController(compositionInventory(), states: &states) { controller in
+    // Even with every secondary state reading kernel-entered — written here
+    // the way a raw drive outside the composition would write them —
+    // publication refuses because the composition never drove startup.
+    let required = CPUStartupSecurityFeatureSet.required(for: .x64)
+    while let request = controller.nextStartup() {
+      guard controller.securityFeaturesReady(request, features: required),
+        controller.enterKernel(request)
+      else { Issue.record("manual entry writes refused"); return }
+    }
+    publication.withUnsafeMutableBufferPointer { output in
+      if case .failure(let exact) = composition.publishProcessorPopulation(
+        controller: controller, into: output)
+      { failure = exact }
+    }
+  }
+  #expect(failure == .secondaryStartupNotDriven && composition.publishedProcessorCount == nil)
+  #expect(publication.allSatisfy { $0.hardwareID == 0 })
+}
+
+@Test func bootProcessorOnlyPublicationNeedsNoDrive() throws {
+  let fixture = compositionFixture(usableRegions: twoUsableRegions())
+  var composition = EarlyBootComposition()
+  try #require(admitComposition(fixture, into: &composition) == nil)
+  try #require(establishCompositionInventory(fixture, into: &composition) == nil)
+  let acpiScratch = CompositionACPIInventoryScratch()
+  let memory = compositionACPIMemory(records: compositionLocalAPIC(uid: 11, id: 11))
+  try #require(
+    admitCompositionACPIInventory(
+      fixture: fixture, into: &composition, scratch: acpiScratch, memory: memory) == nil)
+
+  let inventory = [FirmwareProcessor(hardwareID: 11, acpiUID: 11)]
+  var states = [UInt8](repeating: 0, count: 1)
+  var publication = blankCompositionPublication(1)
+  var published = false
+  startupController(inventory, states: &states) { controller in
+    publication.withUnsafeMutableBufferPointer { output in
+      if case .success = composition.publishProcessorPopulation(
+        controller: controller, into: output)
+      { published = true }
+    }
+  }
+  #expect(published && composition.publishedProcessorCount == 1)
 }
 
 @Test func securityActivationOverAWrongPopulationIsNamedExactly() throws {
@@ -658,8 +715,8 @@ private func blankCompositionPublication(_ count: Int) -> [PublishedCPU] {
   var states = [UInt8](repeating: 0, count: compositionInventory().count)
   var publication = blankCompositionPublication(compositionInventory().count)
   var published = false
-  enteredController(compositionInventory(), states: &states, publication: &publication) {
-    controller, output in
+  enteredController(&composition, compositionInventory(), states: &states, publication: &publication) {
+    composition, controller, output in
     if case .success = composition.publishProcessorPopulation(
       controller: controller, into: output)
     { published = true }
@@ -693,8 +750,8 @@ private func blankCompositionPublication(_ count: Int) -> [PublishedCPU] {
   var states = [UInt8](repeating: 0, count: compositionInventory().count)
   var publication = blankCompositionPublication(compositionInventory().count)
   var published = false
-  enteredController(compositionInventory(), states: &states, publication: &publication) {
-    controller, output in
+  enteredController(&composition, compositionInventory(), states: &states, publication: &publication) {
+    composition, controller, output in
     if case .success = composition.publishProcessorPopulation(
       controller: controller, into: output)
     { published = true }
@@ -723,8 +780,8 @@ private func blankCompositionPublication(_ count: Int) -> [PublishedCPU] {
   var states = [UInt8](repeating: 0, count: compositionInventory().count)
   var publication = blankCompositionPublication(compositionInventory().count)
   var published = false
-  enteredController(compositionInventory(), states: &states, publication: &publication) {
-    controller, output in
+  enteredController(&composition, compositionInventory(), states: &states, publication: &publication) {
+    composition, controller, output in
     if case .success = composition.publishProcessorPopulation(
       controller: controller, into: output)
     { published = true }
@@ -770,8 +827,8 @@ private func blankCompositionPublication(_ count: Int) -> [PublishedCPU] {
   var states = [UInt8](repeating: 0, count: compositionInventory().count)
   var publication = blankCompositionPublication(compositionInventory().count)
   var published = false
-  enteredController(compositionInventory(), states: &states, publication: &publication) {
-    controller, output in
+  enteredController(&composition, compositionInventory(), states: &states, publication: &publication) {
+    composition, controller, output in
     if case .success = composition.publishProcessorPopulation(
       controller: controller, into: output)
     { published = true }
@@ -821,8 +878,8 @@ private func blankCompositionPublication(_ count: Int) -> [PublishedCPU] {
   var states = [UInt8](repeating: 0, count: compositionInventory().count)
   var publication = blankCompositionPublication(compositionInventory().count)
   var published = false
-  enteredController(compositionInventory(), states: &states, publication: &publication) {
-    controller, output in
+  enteredController(&composition, compositionInventory(), states: &states, publication: &publication) {
+    composition, controller, output in
     if case .success = composition.publishProcessorPopulation(
       controller: controller, into: output)
     { published = true }
@@ -1052,8 +1109,8 @@ private func blankCompositionPublication(_ count: Int) -> [PublishedCPU] {
   var states = [UInt8](repeating: 0, count: compositionInventory().count)
   var publication = blankCompositionPublication(compositionInventory().count)
   var failure: EarlyBootCompositionFailure?
-  enteredController(compositionInventory(), states: &states, publication: &publication) {
-    controller, output in
+  enteredController(&composition, compositionInventory(), states: &states, publication: &publication) {
+    composition, controller, output in
     if case .failure(let exact) = composition.publishProcessorPopulation(
       controller: controller, into: output)
     { failure = exact }
@@ -1073,8 +1130,8 @@ private func blankCompositionPublication(_ count: Int) -> [PublishedCPU] {
   var states = [UInt8](repeating: 0, count: compositionInventory().count)
   var publication = blankCompositionPublication(compositionInventory().count)
   var failure: EarlyBootCompositionFailure?
-  enteredController(compositionInventory(), states: &states, publication: &publication) {
-    controller, output in
+  enteredController(&composition, compositionInventory(), states: &states, publication: &publication) {
+    composition, controller, output in
     if case .failure(let exact) = composition.publishProcessorPopulation(
       controller: controller, into: output)
     { failure = exact }
@@ -1095,8 +1152,8 @@ private func blankCompositionPublication(_ count: Int) -> [PublishedCPU] {
   var states = [UInt8](repeating: 0, count: wrongInventory.count)
   var publication = blankCompositionPublication(wrongInventory.count)
   var failure: EarlyBootCompositionFailure?
-  enteredController(wrongInventory, states: &states, publication: &publication) {
-    controller, output in
+  enteredController(&composition, wrongInventory, states: &states, publication: &publication) {
+    composition, controller, output in
     if case .failure(let exact) = composition.publishProcessorPopulation(
       controller: controller, into: output)
     { failure = exact }
@@ -1122,8 +1179,8 @@ private func blankCompositionPublication(_ count: Int) -> [PublishedCPU] {
   var states = [UInt8](repeating: 0, count: wrongInventory.count)
   var publication = blankCompositionPublication(wrongInventory.count)
   var failure: EarlyBootCompositionFailure?
-  enteredController(wrongInventory, states: &states, publication: &publication) {
-    controller, output in
+  enteredController(&composition, wrongInventory, states: &states, publication: &publication) {
+    composition, controller, output in
     if case .failure(let exact) = composition.publishProcessorPopulation(
       controller: controller, into: output)
     { failure = exact }
@@ -1468,13 +1525,20 @@ private func publishARMCompositionPopulation(
           family: .arm64, transport: .psciCPUOn, processors: processors, states: state,
           bootHardwareID: 0)
         else { return .processorPublication(.secondaryNotEntered(inventoryIndex: 0, hardwareID: 0)) }
-        let required = CPUStartupSecurityFeatureSet.required(for: .arm64)
-        while let request = controller.nextStartup() {
-          guard controller.securityFeaturesReady(request, features: required),
-            controller.enterKernel(request)
-          else { return .processorPublication(.secondaryNotEntered(
-            inventoryIndex: request.inventoryIndex, hardwareID: request.hardwareID)) }
-        }
+        // Publication of a multi-processor population requires the
+        // composition's own drive, so the entries are produced by driving
+        // through the PSCI surface rather than written directly. Where the
+        // drive itself refuses it consumes nothing, and publication
+        // surfaces its own exact evidence instead.
+        var clock: UInt64 = 0
+        _ = composition.driveAArch64PSCIStartup(
+          controller: &controller,
+          entryPoint: 0x80000,
+          contextID: 0,
+          invoke: { _, _, _, _ in 0 },
+          securityEvidence: { _ in CPUStartupSecurityFeatureSet.required(for: .arm64) },
+          kernelEntryEvidence: { _ in true },
+          now: { defer { clock &+= 1 }; return clock })
         if case .failure(let failure) = composition.publishProcessorPopulation(
           controller: controller, into: output)
         { return failure }
@@ -1840,9 +1904,9 @@ private func admitCompositionWakeupMailbox(
   var publication = blankCompositionPublication(compositionInventory().count)
   var published = false
   enteredController(
-    compositionInventory(), states: &states, publication: &publication,
+    &composition, compositionInventory(), states: &states, publication: &publication,
     transport: .x64AcpiWakeupMailbox
-  ) { controller, output in
+  ) { composition, controller, output in
     if case .success = composition.publishProcessorPopulation(
       controller: controller, into: output)
     { published = true }
@@ -1864,9 +1928,9 @@ private func admitCompositionWakeupMailbox(
   var publication = blankCompositionPublication(compositionInventory().count)
   var failure: EarlyBootCompositionFailure?
   enteredController(
-    compositionInventory(), states: &states, publication: &publication,
+    &composition, compositionInventory(), states: &states, publication: &publication,
     transport: .x64AcpiWakeupMailbox
-  ) { controller, output in
+  ) { composition, controller, output in
     if case .failure(let exact) = composition.publishProcessorPopulation(
       controller: controller, into: output)
     { failure = exact }
@@ -1969,8 +2033,8 @@ private func admitCompositionWakeupMailbox(
   var states = [UInt8](repeating: 0, count: compositionInventory().count)
   var publication = blankCompositionPublication(compositionInventory().count)
   var published = false
-  enteredController(compositionInventory(), states: &states, publication: &publication) {
-    controller, output in
+  enteredController(&composition, compositionInventory(), states: &states, publication: &publication) {
+    composition, controller, output in
     if case .success = composition.publishProcessorPopulation(
       controller: controller, into: output)
     { published = true }
@@ -2361,15 +2425,17 @@ private func publishRV64CompositionPopulation(
         else {
           return .processorPublication(.secondaryNotEntered(inventoryIndex: 0, hardwareID: 0))
         }
-        let required = CPUStartupSecurityFeatureSet.required(for: .rv64)
-        while let request = controller.nextStartup() {
-          guard controller.securityFeaturesReady(request, features: required),
-            controller.enterKernel(request)
-          else {
-            return .processorPublication(.secondaryNotEntered(
-              inventoryIndex: request.inventoryIndex, hardwareID: request.hardwareID))
-          }
-        }
+        // As on aarch64, the entries are produced by the composition's
+        // own hart-start drive rather than written directly.
+        var clock: UInt64 = 0
+        _ = composition.driveRV64SBIHartStartup(
+          controller: &controller,
+          entryPoint: 0x80000,
+          contextID: 0,
+          invoke: { _, _, _, _, _ in 0 },
+          securityEvidence: { _ in CPUStartupSecurityFeatureSet.required(for: .rv64) },
+          kernelEntryEvidence: { _ in true },
+          now: { defer { clock &+= 1 }; return clock })
         if case .failure(let failure) = composition.publishProcessorPopulation(
           controller: controller, into: output)
         { return failure }
@@ -2751,8 +2817,8 @@ private func admitCompositionACPIInventoryOnly(
   var states = [UInt8](repeating: 0, count: compositionInventory().count)
   var publication = blankCompositionPublication(compositionInventory().count)
   var failure: EarlyBootCompositionFailure?
-  enteredController(compositionInventory(), states: &states, publication: &publication) {
-    controller, output in
+  enteredController(&composition, compositionInventory(), states: &states, publication: &publication) {
+    composition, controller, output in
     if case .failure(let exact) = composition.publishProcessorPopulation(
       controller: controller, into: output)
     { failure = exact }
