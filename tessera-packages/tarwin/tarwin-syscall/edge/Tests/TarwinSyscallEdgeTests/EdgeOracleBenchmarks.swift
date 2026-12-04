@@ -83,3 +83,34 @@ final class EdgeOracleBenchmarks: XCTestCase {
     XCTAssertGreaterThan(live, 0)
   }
 }
+
+extension EdgeOracleBenchmarks {
+  func testLaunchJobEdgeBenchmark() {
+    let iterations = 300_000
+    var accepted = 0
+    var optionsRecord = [UInt8](repeating: 0, count: 64)
+    optionsRecord[1] = 0x10
+    optionsRecord[8] = 1
+    optionsRecord[16] = 1
+    var policyRecord = [UInt8](repeating: 0, count: 64)
+    policyRecord[0] = 1
+    reportOracleBest("launchJobWireValidation", iterations: iterations) {
+      for index in 0..<iterations {
+        optionsRecord.withUnsafeBytes { raw in
+          if let options = LaunchOptionsFacts(wire: raw),
+            assessLaunchOptions(options, userRange: 0x1000..<0x8000) == .valid
+          {
+            accepted += 1
+          }
+        }
+        policyRecord.withUnsafeBytes { raw in
+          if let policy = JobPolicyFacts(wire: raw), assessJobPolicy(policy) == .valid {
+            accepted += 1
+          }
+        }
+        _ = parentMaySupplyStartupTag(UInt32(index % 8192))
+      }
+    }
+    XCTAssertEqual(accepted, iterations * 10)
+  }
+}

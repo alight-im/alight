@@ -296,6 +296,25 @@ public struct PortCallSubmission: Equatable {
     return namespace << 24 | UInt32(call)
   }
 
+  /// The decoded operand tuple of one namespace-one submission. Validation
+  /// of the call number happened when its opcode was accepted; this form is
+  /// for kernel adapters that pass the words across a C-representable
+  /// function boundary.
+  public init(
+    key: UInt64, call: UInt64, deadline: UInt64,
+    operand0: UInt64, operand1: UInt64, operand2: UInt64, operand3: UInt64,
+    operand4: UInt64
+  ) {
+    self.key = key
+    self.call = call
+    self.deadline = deadline
+    self.operand0 = operand0
+    self.operand1 = operand1
+    self.operand2 = operand2
+    self.operand3 = operand3
+    self.operand4 = operand4
+  }
+
   public init?(frame: PortSubmissionFrame) {
     guard PortSubmissionOpcode.namespace(frame.opcode) == Self.namespace,
       PortSubmissionOpcode.operation(frame.opcode) != 0
