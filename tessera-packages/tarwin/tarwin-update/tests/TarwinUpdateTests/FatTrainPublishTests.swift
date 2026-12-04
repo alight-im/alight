@@ -169,16 +169,21 @@ import Testing
     }
     defer { try? FileManager.default.removeItem(at: output) }
 
-    let medium = try #require(MutableVolumeImageFile(path: output.path))
-    var sink = try #require(makeFatTrainPublishSink(media: medium))
-    let publication = publishTrain(
-      world.release, system: world.targetDisk, bases: [world.baseDisk], signer: releaseSigner,
-      into: &sink)
-    guard case .published = publication else {
-      Issue.record("file-backed FAT publication was not published: \(publication)")
+    let publication: TrainPublication? = {
+      guard let medium = MutableVolumeImageFile(path: output.path),
+        var sink = makeFatTrainPublishSink(media: medium)
+      else { return nil }
+      return publishTrain(
+        world.release, system: world.targetDisk, bases: [world.baseDisk], signer: releaseSigner,
+        into: &sink)
+    }()
+    guard let publication, case .published = publication else {
+      Issue.record("file-backed FAT publication was not published: \(String(describing: publication))")
       return
     }
 
+    // The publishing medium's exclusive file lock ends when that medium does,
+    // so the verification mount can open the finished image here.
     let checkMedium = try #require(MutableVolumeImageFile(path: output.path))
     let checkVolume = try FatFileSystem(checkMedium)
     let trainDirectory = try #require(
@@ -186,6 +191,26 @@ import Testing
     let manifestID = try #require(object(in: checkVolume, below: trainDirectory, path: "TRAIN-B.MAN"))
     let entry = try checkVolume.attributes(manifestID)
     #expect(try bytes(in: checkVolume, object: manifestID, size: entry.size) == expected["TRAIN-B.MAN"])
+  }
+
+  @Test func oneFileBackedVolumeAdmitsOnePublisherAtATime() throws {
+    let output = FileManager.default.temporaryDirectory.appendingPathComponent(
+      "tarwin-volume-lock-\(UUID().uuidString)")
+    guard FileManager.default.createFile(
+      atPath: output.path, contents: Data([UInt8](repeating: 0, count: 1024)))
+    else {
+      Issue.record("could not create the volume image")
+      return
+    }
+    defer { try? FileManager.default.removeItem(at: output) }
+
+    var first: MutableVolumeImageFile? = try #require(
+      MutableVolumeImageFile(path: output.path))
+    withExtendedLifetime(first as Any) {
+      #expect(MutableVolumeImageFile(path: output.path) == nil)
+    }
+    first = nil
+    #expect(MutableVolumeImageFile(path: output.path) != nil)
   }
 
   @Test func mutableVolumeImageFileReadsAndWritesExactRanges() throws {
