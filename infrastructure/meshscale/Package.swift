@@ -16,7 +16,7 @@ let languageSettings: [SwiftSetting] = [
 
 let package = Package(
   name: "MeshScale",
-  platforms: [.macOS(.v15), .iOS(.v18), .tvOS(.v18)],
+  platforms: [.macOS(.v26), .iOS(.v18), .tvOS(.v18)],
   products: [
     .library(name: "MeshScaleCore", targets: ["MeshScaleCore"]),
     .library(name: "MeshScaleWireGuard", targets: ["MeshScaleWireGuard"]),

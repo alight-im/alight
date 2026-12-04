@@ -1,3 +1,4 @@
+import Dispatch
 import Foundation
 import KwiftLog
 
@@ -35,7 +36,13 @@ enum SystemResolverCheck {
     var resolved = true
     for name in names {
       let started = ContinuousClock.now
-      let result = await Task.detached { resolve(name) }.value
+      // getaddrinfo waits for network replies. Keep that wait off the
+      // cooperative executor used by Magic DNS to answer the query.
+      let result = await withCheckedContinuation { continuation in
+        DispatchQueue.global(qos: .utility).async {
+          continuation.resume(returning: resolve(name))
+        }
+      }
       let duration = ContinuousClock.now - started
       switch result {
       case .success(let addresses):
