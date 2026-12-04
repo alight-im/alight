@@ -146,6 +146,16 @@ public struct RxCompletionRetries {
     return true
   }
 
+  /// Forget every retry. Driver epoch recovery uses this after reclaiming
+  /// the old queues: their validated-but-unsynchronized completions can
+  /// never be retried, and must neither occupy the table nor masquerade as
+  /// completions of a later epoch.
+  public func removeAll() {
+    // Invariant: the initializer proved the index records fit the storage.
+    for i in Self.header..<(Self.header + indexSlots * Self.recordWords) { words[i] = 0 }
+    words[4] = 0
+  }
+
   /// Forget the retry of completion `id` on `queue`, after it synchronizes
   /// or the completion is otherwise retired. False when it is not held.
   @discardableResult

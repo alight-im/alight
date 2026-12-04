@@ -14,10 +14,41 @@ private func busyUntil(_ instant: UInt64) {
   while guestBootNanoseconds() < instant {}
 }
 
-private func clockPageCase(_ context: inout CaseContext) {
+private func measuredTimeBehavior(
+  _ context: inout CaseContext, behavior: StaticString,
+  _ body: (inout CaseContext) -> Bool
+) {
+  let outer = context.capture
+  context.capture = Capture()
+  let completed = body(&context)
+  let failed = context.failed
+  let raw = context.capture
+  context.capture = outer
+  context.capture.text("tarwin-time-health\tv1\t26.11.1\n")
+  context.capture.row("collection", context.collection)
+  context.capture.row("key", context.key)
+  context.capture.row("arch", context.architecture)
+  context.capture.row("build", context.build)
+  let outcome: StaticString
+  if completed {
+    outcome = failed ? "completed-failed" : "completed-passed"
+  } else {
+    outcome = failed ? "failed-incomplete" : "incomplete"
+  }
+  context.capture.text("time-behavior")
+  context.capture.byte(9)
+  context.capture.text(behavior)
+  context.capture.byte(9)
+  context.capture.text(outcome)
+  context.capture.byte(10)
+  context.capture.text("end\ttarwin-time-health\n")
+  context.capture.text(raw.bytes)
+}
+
+private func clockPageCase(_ context: inout CaseContext) -> Bool {
   guard guestLowPowerPrepare() else {
     context.fail("the machine has no architectural counter and deadline timer")
-    return
+    return false
   }
   let page = UnsafeMutableRawBufferPointer.allocate(byteCount: 4096, alignment: 4096)
   defer { page.deallocate() }
@@ -25,19 +56,19 @@ private func clockPageCase(_ context: inout CaseContext) {
     let reader = TimePageReader(page: UnsafeRawBufferPointer(page))
   else {
     context.fail("the time page refused a fresh aligned page")
-    return
+    return false
   }
 
   guard var clocks = SystemClocks(frequency: timeSecond, counter: 0) else {
     context.fail("the machine counter could not be described")
-    return
+    return false
   }
   guard context.expect(writer.publish(clocks), "the initial clock publication completed") else {
-    return
+    return false
   }
   guard let first = reader.read(counter: { guestBootNanoseconds() }) else {
     context.fail("the time page gave no first reading")
-    return
+    return false
   }
   let readAt = guestBootNanoseconds()
   context.expect(
@@ -57,7 +88,7 @@ private func clockPageCase(_ context: inout CaseContext) {
     let utc = stepped.utc
   else {
     context.fail("the published step gave no UTC reading")
-    return
+    return false
   }
   context.expect(
     utc >= utcZero && utc &- utcZero < 100 &* timeMillisecond,
@@ -78,18 +109,19 @@ private func clockPageCase(_ context: inout CaseContext) {
     let slewedUTC = slewed.utc
   else {
     context.fail("the published slew gave no UTC reading")
-    return
+    return false
   }
   context.expect(
     slewedUTC >= utc && slewedUTC &- utc < 100 &* timeMillisecond,
     "a slew keeps UTC continuous and running")
   context.capture.note("utc-slewed-delta-ns", slewedUTC &- utc)
+  return true
 }
 
-private func timerDeliveryCase(_ context: inout CaseContext) {
+private func timerDeliveryCase(_ context: inout CaseContext) -> Bool {
   guard guestLowPowerPrepare() else {
     context.fail("the machine has no architectural counter and deadline timer")
-    return
+    return false
   }
   let storage = UnsafeMutableBufferPointer<TimerSlot>.allocate(capacity: 4)
   storage.initialize(repeating: TimerSlot())
@@ -101,13 +133,13 @@ private func timerDeliveryCase(_ context: inout CaseContext) {
     storage: storage, identity: 17, domain: .boot, wakesSystem: true)
   else {
     context.fail("the Boot timer queue refused its storage")
-    return
+    return false
   }
   guard let clocks = SystemClocks(
     frequency: timeSecond, counter: 0)
   else {
     context.fail("the machine counter could not be described")
-    return
+    return false
   }
 
   // Two Default-class timers whose windows overlap. The kernel programs one
@@ -119,7 +151,7 @@ private func timerDeliveryCase(_ context: inout CaseContext) {
   let secondDeadline = started &+ 42 &* timeMillisecond
   guard let reading = clocks.read(counter: started) else {
     context.fail("the Boot clock gave no reading for arming")
-    return
+    return false
   }
   guard let first = timers.arm(
     deadline: firstDeadline, at: reading, tolerance: .standard, cookie: 1, wakeSource: true),
@@ -127,12 +159,12 @@ private func timerDeliveryCase(_ context: inout CaseContext) {
       deadline: secondDeadline, at: reading, tolerance: .standard, cookie: 2, wakeSource: true)
   else {
     context.fail("the coalesced timers did not arm")
-    return
+    return false
   }
   let expectedWake = firstDeadline &+ 5 &* timeMillisecond
   let plan = timers.nextWake(clock: clocks, counter: guestBootNanoseconds(), preparingSleep: false)
   context.expect(plan == .atBoot(expectedWake), "the next wake is the first closing slack window")
-  guard case .atBoot(let instant) = plan else { return }
+  guard case .atBoot(let instant) = plan else { return false }
 
   // Until the first deadline the queue must deliver nothing. Then program
   // the architectural comparator once and wait for its interrupt.
@@ -153,7 +185,7 @@ private func timerDeliveryCase(_ context: inout CaseContext) {
   guestWakeAlarmCancel()
   guard let fired = woke else {
     context.fail("the architectural deadline timer did not interrupt")
-    return
+    return false
   }
   context.expect(fired >= firstDeadline, "the comparator did not fire before the first deadline")
   context.expect(
@@ -166,17 +198,22 @@ private func timerDeliveryCase(_ context: inout CaseContext) {
   // a one-shot arming is consumed exactly once.
   guard let delivery = clocks.read(counter: fired) else {
     context.fail("the Boot clock gave no reading at the timer interrupt")
-    return
+    return false
   }
   var cookies: [UInt64] = []
   while let expiry = timers.takeExpiration(at: delivery) { cookies.append(expiry.cookie) }
   context.expect(cookies == [1, 2], "both coalesced timers fired once in deadline order")
   context.expect(!timers.cancel(first) && !timers.cancel(second), "fired one-shot timers are gone")
+  return true
 }
 
 func timeCases() -> [GuestCase] {
   [
-    GuestCase("time.clock-page") { context in clockPageCase(&context) },
-    GuestCase("time.timer-deadlines") { context in timerDeliveryCase(&context) },
+    GuestCase("time.clock-page") { context in
+      measuredTimeBehavior(&context, behavior: "clock-page", clockPageCase)
+    },
+    GuestCase("time.timer-deadlines") { context in
+      measuredTimeBehavior(&context, behavior: "timer-deadlines", timerDeliveryCase)
+    },
   ]
 }

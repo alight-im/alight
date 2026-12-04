@@ -14,15 +14,37 @@ public let virtioNetGuestUso4Feature: UInt64 = 1 << 54
 public let virtioNetGuestUso6Feature: UInt64 = 1 << 55
 public let virtioNetHostUsoFeature: UInt64 = 1 << 56
 public let virtioNetGuestHdrLenFeature: UInt64 = 1 << 59
+/// VIRTIO_NET_F_CTRL_VQ: the device has a control virtqueue. Multi-queue
+/// depends on it; by itself it changes nothing the device does.
+public let virtioNetCtrlVqFeature: UInt64 = 1 << 17
+/// VIRTIO_NET_F_MQ: the device can use more than one transmit/receive queue
+/// pair once the control queue selects them. Multiqueue is disabled by
+/// default, so negotiating it alone keeps the device on its first pair.
+public let virtioNetMqFeature: UInt64 = 1 << 22
 
 public struct NetConfiguration: Equatable {
   public static let deviceBits: UInt64 = virtioNetGuestHdrLenFeature | virtioNetHostUsoFeature
     | virtioNetGuestUso6Feature | virtioNetGuestUso4Feature
     | virtioNetHostEcnFeature | virtioNetHostTso6Feature | virtioNetHostTso4Feature | virtioNetGuestEcnFeature
-    | virtioNetGuestTso6Feature | virtioNetGuestTso4Feature | (1 << 16) | (1 << 5) | (1 << 3)
+    | virtioNetGuestTso6Feature | virtioNetGuestTso4Feature | virtioNetMqFeature
+    | virtioNetCtrlVqFeature | (1 << 16) | (1 << 5) | (1 << 3)
     | virtioNetGuestChecksumFeature | virtioNetChecksumFeature
-  // STATUS, MAC, MTU, checksums, TCP and UDP segmentation in both directions, exact header lengths
+  // STATUS, MAC, MTU, CTRL_VQ, MQ, checksums, TCP and UDP segmentation in
+  // both directions, exact header lengths
   public let mac: [UInt8], linkUp: Bool?, mtu: UInt16?
+  /// The most transmit/receive queue pairs the device can use: the validated
+  /// `max_virtqueue_pairs` when multi-queue was negotiated, exactly one
+  /// otherwise. Tarwin registers one network ring pair per hardware queue in
+  /// use (Tarwin.md §21.4); the composition chooses how many pairs to create
+  /// and steer to, never more than this count.
+  public let queuePairs: UInt32
+
+  public init(mac: [UInt8], linkUp: Bool?, mtu: UInt16?, queuePairs: UInt32 = 1) {
+    self.mac = mac
+    self.linkUp = linkUp
+    self.mtu = mtu
+    self.queuePairs = queuePairs
+  }
 
   /// The net feature mask against one concrete offer. Virtio forbids taking
   /// host TCP/UDP segmentation without CSUM, ECN segmentation without a
@@ -44,6 +66,11 @@ public struct NetConfiguration: Equatable {
     if offered & (virtioNetGuestTso4Feature | virtioNetGuestTso6Feature) == 0 {
       bits &= ~virtioNetGuestEcnFeature
     }
+    // Multi-queue depends on the control virtqueue: a device offering MQ
+    // without CTRL_VQ is offering nothing the driver may take.
+    if offered & virtioNetCtrlVqFeature == 0 {
+      bits &= ~virtioNetMqFeature
+    }
     return bits
   }
 
@@ -54,16 +81,25 @@ public struct NetConfiguration: Equatable {
   ) -> Self? {
     let status = features & (1 << 16) != 0
     let hasMTU = features & 8 != 0
-    guard features & 32 != 0, configBytes >= (hasMTU ? 12 : status ? 8 : 6) else { return nil }
+    let mq = features & virtioNetMqFeature != 0
+    // Multi-queue's max_virtqueue_pairs ends at byte 10, after status and
+    // before mtu; RSS is never negotiated here, so MQ alone carries it.
+    guard features & 32 != 0,
+      configBytes >= (hasMTU ? 12 : mq ? 10 : status ? 8 : 6)
+    else { return nil }
     for _ in 0..<8 {
       let before = generation()
       let mac = (0..<6).map(read)
       let link: Bool? = status ? read(6) & 1 != 0 : nil
+      let pairs: UInt32 = mq ? UInt32(read(8)) | UInt32(read(9)) << 8 : 1
       let mtu: UInt16? = hasMTU ? UInt16(read(10)) | UInt16(read(11)) << 8 : nil
       guard before == generation() else { continue }
-      guard mac[0] & 1 == 0, mac.contains(where: { $0 != 0 }), mtu.map({ $0 >= 68 }) != false
+      // A device offering multi-queue must report between 1 and 0x8000
+      // pairs; anything else is malformed rather than a smaller machine.
+      guard mac[0] & 1 == 0, mac.contains(where: { $0 != 0 }), mtu.map({ $0 >= 68 }) != false,
+        pairs >= 1, pairs <= 0x8000
       else { return nil }
-      return Self(mac: mac, linkUp: link, mtu: mtu)
+      return Self(mac: mac, linkUp: link, mtu: mtu, queuePairs: pairs)
     }
     return nil
   }

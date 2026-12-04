@@ -47,3 +47,5 @@ tarwin/tarwin-power/Sources/TarwinPower/FrequencyActuator.swift
 tessera/build/tarwin-kernel/Sources/TarwinKernel/ArchAarch64.swift
 tessera/build/tarwin-kernel/Sources/TarwinKernel/ArchX64.swift
 tessera/build/tarwin-kernel/Sources/TarwinKernel/DeviceMemory.swift
+tarwin/tarwin-ipc/Sources/TarwinIPCObservers/PortCalls.swift
+tarwin/trfs/Sources/TRFS/ServerNamespace.swift
