@@ -295,7 +295,7 @@ final class SpeculationBoundaryTests: XCTestCase {
       XCTAssertTrue(machine.setCoreOccupant(job: 8))
       XCTAssertNil(machine.siblingDataSampled, "nothing runs beside it")
     }
-    XCTAssertNil(machine.coreOccupant(ofCPU: 4))
+    XCTAssertNil(machine.coreOccupant(ofCPU: 4) as Any?)
     XCTAssertTrue(machine.setCoreOccupant(job: 1), "a host thread is no CPU")
     XCTAssertNil(machine.siblingDataSampled)
   }

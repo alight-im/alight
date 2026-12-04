@@ -486,6 +486,7 @@ private func pattern(_ count: Int, _ seed: UInt8) -> [UInt8] {
     }
     func readByte(_ address: UInt64) -> UInt8 { bytes[Int(address)] }
     func writeByte(_ address: UInt64, _ value: UInt8) { bytes[Int(address)] = value }
+    func guestAccepted(seqpacket: Bool) {}
     func receivePacket(maximumBytes: Int) -> VsockPacketAnswer { .wait }
     func transmitPacket(_ packet: [UInt8]) -> VsockIoAnswer { .completed }
     func receiveEvent() -> VsockEventAnswer { .wait }
@@ -661,6 +662,11 @@ private func pattern(_ count: Int, _ seed: UInt8) -> [UInt8] {
   let guest = Guest()
   let number = guest.streams.make()
   let stream = try #require(guest.streams.streams[number])
+  // A guest that did not accept connections of messages is offered none:
+  // the stream stays the caller's and nothing is queued for the guest.
+  #expect(!guest.net.open(guestPort: 700, stream: number, messages: true))
+  #expect(try guest.next() == nil && !stream.closed)
+  guest.net.guestTakesMessages = true
   #expect(guest.net.open(guestPort: 700, stream: number, messages: true))
   let request = try #require(try guest.next())
   #expect(request.operation == 1 && request.type == 2 && request.destinationPort == 700)

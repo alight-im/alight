@@ -366,10 +366,12 @@ public func x64ParavirtualWrite(msr: UInt32, value: UInt64, physicalBits: UInt8)
   guard physicalBits < 64, address >> UInt64(physicalBits) == 0 else { return nil }
   switch msr {
   case ParavirtualABI.x64SystemTimeMSR:
-    // The 32-byte record must not straddle a page.
-    guard !enabled || address & 0xfff <= 4096 - UInt64(ParavirtualClock.recordSize) else {
-      return nil
-    }
+    // The 32-byte record must not straddle a page, and its fields are
+    // loaded and stored in place: an address off their alignment is
+    // malformed whether or not it is enabled.
+    guard address & 3 == 0,
+      !enabled || address & 0xfff <= 4096 - UInt64(ParavirtualClock.recordSize)
+    else { return nil }
     return .clock(address: enabled ? address : nil)
   case ParavirtualABI.x64StealTimeMSR:
     guard address & 63 == 0 else { return nil }

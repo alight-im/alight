@@ -45,7 +45,7 @@ the A.3 argument block), enters once, and decodes the result.
 | `Random.swift` | Per-thread generators with reseed on a generation change |
 | `GenerationPage.swift` | The generation page those generators are checked against before each draw (section 10.4, TW-042, LT-031) |
 | `Performance.swift` | Performance sessions (section 28.3, LT-034): create for a thread or process of the caller or, with the `Debug` resource, the whole machine; start with a `CounterSelection`, read, stop; `PerformanceSample`, the sample record read in place |
-| `Probes.swift` | `Probe.attach` (section 27.4, LT-035) for the services holding the `Probe` resource, and `ProbeRingReader`, the no-trap reading end of a probe's ring map |
+| `Probes.swift` | `Probe.attach` (section 27.4, LT-035, LT-042) for the services holding the `Probe` resource: the image with its detached signature, and one Memory object per declared map; and `ProbeRingReader`, the no-trap reading end of a probe's ring map, over that Memory object |
 | `TraceRing.swift` | A thread's trace ring (section 28.2, LT-037): `ThreadTraceRing` writes the six `Trace` operations as records into the ring with no kernel entry, `TraceEnableMap` is the shared bitmap that says whether a category is recorded, `TraceCategory` a category with its bit |
 | `Diagnostics.swift` | Log, trace, crash reporter, debug, `System.info` |
 
@@ -92,11 +92,17 @@ resource for the whole machine, the right each call needs, a session refused
 in a process it was sent to, the counter freed by the last close, and a full
 session pool. Each CPU's counter unit advances when a test says so, and the
 test is the context switch and the timer tick.
-`ProbeKernelTests` runs `Probe.attach` over the kernel's handle table,
-resource directory, attachment authority, image parser and manifest matching
-(`TarwinProbe`). The kernel has no provider that decodes that call yet, so
-the decoding in `InstrumentKernel.swift` is the test's, as is a signature
-check that accepts the images a test signed. `PerformanceSample` is compared
+`ProbeKernelTests` runs `Probe.attach` into the kernel's own provider for
+the call (`TarwinProbeKernel`, LT-042): its Probe objects, hook points,
+image parser, manifest matching and map binding, over the kernel's handle
+table and resource directory. A probe attaches with the Memory objects it
+names as maps, the records a hit emits are read back through
+`ProbeRingReader` over the same Memory object, a store to an array map
+shows in its memory, and the probe stays attached until its last handle is
+closed. Every refusal the kernel defines is reached through the library.
+What stands in for a machine is in `ProbeKernel.swift`: the memory behind a
+Memory object, the sealing of image text, and a device-key check that
+accepts the images a test signed. `PerformanceSample` is compared
 with the kernel's sample writer and parser, and `ProbeRingReader` with the
 kernel's ring map and its own consumer.
 `TraceRingTests` writes each trace operation through `ThreadTraceRing` and

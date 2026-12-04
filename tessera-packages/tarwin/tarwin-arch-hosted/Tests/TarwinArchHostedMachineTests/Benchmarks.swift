@@ -853,6 +853,42 @@ final class HostedMachineBenchmarks: XCTestCase {
     assertFlat("execute+precise sample+take", small: small.2, large: large.2)
   }
 
+  /// A firmware idle call finds the state its parameter names in the
+  /// calling CPU's own table, and the tables' statement of a state's entry
+  /// is read from that CPU: the size of the machine and the number of
+  /// power states its firmware knows may not show in either.
+  func testFirmwareIdleCallDoesNotGrowWithMachineSizeOrPowerStates() throws {
+    func measure(cpus: Int, states count: Int) throws -> (Double, Double, Double) {
+      let machine = try XCTUnwrap(HostedMachine(cpuCount: cpus, lineCount: 1))
+      // Every CPU has its own states, so the firmware knows cpus * count.
+      for cpu in 0..<cpus {
+        var states = [HostedIdleState.architectural]
+        for depth in 1..<count {
+          states.append(try XCTUnwrap(HostedIdleState(
+            entryLatency: 0, wakeLatency: UInt64(cpu) * 1_000,
+            minResidency: UInt64(depth) * 1_000, localTimerStops: false, losesContext: false)))
+        }
+        XCTAssertTrue(machine.installIdleStates(states, cpus: cpu..<cpu + 1))
+      }
+      let last = cpus - 1
+      let deepest = try XCTUnwrap(machine.idleEntry(cpu: last, index: count - 1))
+      machine.enableLine(0, target: last)
+      return machine.run(cpu: last) {
+        let stated = nanosPerOperation(100_000) { _ = machine.idleEntry(cpu: last, index: count - 1) }
+        let admitted = nanosPerOperation(100_000) { _ = machine.admitsIdleEntry(deepest) }
+        // With a wake already pending the call is answered at once.
+        machine.raiseLine(0)
+        let call = nanosPerOperation(100_000) { _ = machine.enterIdle(by: deepest) }
+        return (stated, admitted, call)
+      }!
+    }
+    let small = try measure(cpus: 1, states: 2)
+    let large = try measure(cpus: HostedMachine.maximumCPUCount, states: HostedMachine.maximumIdleStateCount)
+    assertFlat("idle entry as the tables state it", small: small.0, large: large.0)
+    assertFlat("idle entry admitted", small: small.1, large: large.1)
+    assertFlat("firmware idle call with a wake pending", small: small.2, large: large.2)
+  }
+
   /// An idle entry reads its own CPU's table by index: neither the number
   /// of states nor the size of the machine may show in it.
   func testIdleStateEntryDoesNotGrowWithStatesOrMachineSize() throws {

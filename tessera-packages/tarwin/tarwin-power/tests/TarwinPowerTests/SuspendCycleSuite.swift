@@ -118,7 +118,18 @@ private struct HostPlatform: SuspendPlatform {
 
   private var faulting: Bool { fault != .none && (faultCycle == nil || faultCycle == cycle) }
 
+  /// Take the processor away for `stall` at the next `stalls` admissions of
+  /// the third cycle: its clock read finds the time gone.
+  var stalls = 0
+  var stall: UInt64 = 0
   mutating func bootNow() -> UInt64 { machine.now }
+  mutating func timersOwed() -> SystemSleepTimers? {
+    if stalls > 0, parks == 2 {
+      stalls -= 1
+      machine.advance(by: stall)
+    }
+    return SystemSleepTimers()
+  }
   mutating func armWakeSources(_ mode: SleepMode, token: UInt64) -> Bool {
     if faulting, fault == .refuseArm {
       cycle += 1
@@ -224,7 +235,7 @@ final class SuspendCycleSuiteTests: XCTestCase {
     dependencies: [PowerEdge] = [
       .init(dependent: 0, provider: 1), .init(dependent: 1, provider: 2),
     ],
-    recordOrder: Bool = false,
+    recordOrder: Bool = false, stalls: Int = 0,
     prepare: (inout WakeLocks, inout WakeAlarms, HostMachine) -> Void = { _, _, _ in }
   ) -> (tally: SuspendCycleTally, platform: HostPlatform, events: [PowerStateEvent],
     residency: PowerResidency?, state: SystemPowerState)
@@ -235,6 +246,8 @@ final class SuspendCycleSuiteTests: XCTestCase {
     platform.fault = fault
     platform.faultCycle = faultCycle
     platform.recordOrder = recordOrder
+    platform.stalls = stalls
+    platform.stall = plan.sleepInterval * 4
     var events: [PowerStateEvent] = []
     var state = SystemPowerStateMachine(
       bootNow: machine.now, standby: StandbyPolicy(maintenanceBudget: 1_000, spuriousLimit: 2))
@@ -331,6 +344,28 @@ final class SuspendCycleSuiteTests: XCTestCase {
     }
     XCTAssertEqual(pending.tally.failed, 5)
     XCTAssertEqual(pending.tally.firstFailure, .notAdmitted)
+  }
+
+  func testACycleWhoseWakeCameDueBeforeItCouldSleepIsPlannedAgain() {
+    // The processor is taken away between planning the third cycle and its
+    // admission, twice: the machine does not sleep past the due wake, and
+    // the cycle runs once the processor is back.
+    let result = run(plan(cycles: 5), stalls: 2)
+    XCTAssertEqual(result.tally.successful, 5)
+    XCTAssertEqual(result.tally.failed, 0)
+    XCTAssertEqual(result.tally.replanned, 2)
+    XCTAssertEqual(result.platform.parks, 5)
+    XCTAssertEqual(result.residency?.sleepEntries, 5)
+    XCTAssertEqual(result.platform.violations, 0)
+
+    // A machine that never gets from the plan to the sleep in time does not
+    // run for ever: the cycle fails once its attempts are spent.
+    let starved = run(plan(cycles: 5), stalls: 1_000)
+    XCTAssertEqual(starved.tally.successful, 2)
+    XCTAssertEqual(starved.tally.failed, 3)
+    XCTAssertEqual(starved.tally.firstFailure, .wakeDueBeforeSleep)
+    XCTAssertEqual(starved.tally.firstFailedCycle, 2)
+    XCTAssertEqual(starved.platform.parks, 2)
   }
 
   func testAnEarlierForeignAlarmWakesTheCycleEarlyAndIsCounted() {

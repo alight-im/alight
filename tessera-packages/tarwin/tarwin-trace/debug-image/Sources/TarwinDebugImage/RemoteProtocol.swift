@@ -5,6 +5,9 @@
 // memory translation supplied by the debug composition.
 public enum DebugPacketResult {
   case ignored, replied, resumed, stepped, detached
+  /// The debugger sent the interrupt byte while the machine was running:
+  /// the composition stops every processor and reports the stop.
+  case interrupted
 }
 
 public enum DebugBreakpointType: UInt8, Sendable {
@@ -217,6 +220,7 @@ public func handleDebugPacket(
   currentThread: UInt64 = 1,
   selectThread: (UInt64) -> Bool = { $0 == 1 },
   registerSpan: (UInt64) -> (offset: UInt64, bytes: UInt64)? = { _ in nil },
+  selectRunThread: (UInt64) -> Bool = { _ in true },
   send: (UInt8) -> Void
 ) -> DebugPacketResult {
   if n == 0 || n > 4096 { return .ignored }
@@ -294,15 +298,22 @@ public func handleDebugPacket(
     return .replied
   }
   if command == 72 && n >= 3 && (get(1) == 103 || get(1) == 99) {  // Hg/Hc
-    // A thread is a processor. Zero (any) and -1 (all) leave the selection
-    // as it is; continue and step act on the whole machine whatever Hc names.
-    if get(2) == 45 || get(1) == 99 {
-      finishSimpleReply(1, send)
+    // A thread is a processor. Zero (any) and -1 (all) leave the register
+    // selection as it is. Hc names the processor the next step runs; zero
+    // or -1 leaves that to the composition (the processor that stopped the
+    // machine). Continue runs the whole machine whatever Hc names.
+    let run = get(1) == 99
+    if get(2) == 45 {
+      finishSimpleReply(!run || selectRunThread(0) ? 1 : 2, send)
       return .replied
     }
     let thread = scanHex(n, get, 2)
     if !thread.valid || thread.next != n || thread.value > threadCount {
       finishSimpleReply(2, send)
+      return .replied
+    }
+    if run {
+      finishSimpleReply(selectRunThread(thread.value) ? 1 : 2, send)
       return .replied
     }
     finishSimpleReply(thread.value == 0 || selectThread(thread.value) ? 1 : 2, send)

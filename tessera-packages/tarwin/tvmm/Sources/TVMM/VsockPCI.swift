@@ -226,6 +226,11 @@ public protocol VsockHost: AnyObject, PinnedQueueMemory {
   func withPinnedPayload(_ spans: [Segment], _ body: () -> QueueTransfer) -> QueueTransfer
   func readByte(_ address: UInt64) -> UInt8
   func writeByte(_ address: UInt64, _ value: UInt8)
+  /// What the guest accepted of the offered features changed (a reset
+  /// accepts nothing): `seqpacket` is whether it takes connections of
+  /// messages. The host offers the guest no packet of a kind it did not
+  /// accept.
+  func guestAccepted(seqpacket: Bool)
   func receivePacket(maximumBytes: Int) -> VsockPacketAnswer
   func transmitPacket(_ packet: [UInt8]) -> VsockIoAnswer
   func receiveEvent() -> VsockEventAnswer
@@ -269,12 +274,15 @@ private final class VsockBackend: VirtioPCIBackend {
   func reset() -> Bool {
     guard host.reset() else { return false }
     pumps.removeAll()
+    if seqpacketAccepted { host.guestAccepted(seqpacket: false) }
     seqpacketAccepted = false
     return true
   }
 
   func transportStateDidChange() {
-    seqpacketAccepted = ((function?.common.transport.accepted ?? 0) & (1 << 1)) != 0
+    let accepted = ((function?.common.transport.accepted ?? 0) & (1 << 1)) != 0
+    if accepted != seqpacketAccepted { host.guestAccepted(seqpacket: accepted) }
+    seqpacketAccepted = accepted
   }
 
   func setBusMaster(_ enabled: Bool) -> Bool {

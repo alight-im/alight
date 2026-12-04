@@ -272,6 +272,9 @@ public struct VMXGuestCpu {
   private var halted = false
   /// Set 4 said the guest was halted: the next `run` reports the wait again.
   private var resumeHalted = false
+  /// INIT has happened since the VMCS was last entered: the next use of
+  /// the interruptibility state finds none.
+  private var blockingReset = false
   private var clockOrigin: UInt64
 
   /// `registers` (16 words) and `system` (the 24 words of set 3, holding
@@ -330,7 +333,8 @@ public struct VMXGuestCpu {
     case 5: return 6
     case 6: return 4
     case 7: return 5
-    case let high: return Int(high) + 1
+    // R8...R15 follow RBP in the spill order: words 7 to 14.
+    case let high: return Int(high) - 1
     }
   }
   private func gpr<P: VMXProcessor>(_ index: UInt64, _ p: inout P) -> UInt64 {
@@ -486,6 +490,9 @@ public struct VMXGuestCpu {
     kicked = false
     halted = false
     resumeHalted = false
+    // INIT ends blocking by STI, by MOV SS and by NMI; the VMCS is not
+    // necessarily current here, so the field is cleared when it next is.
+    blockingReset = true
   }
 
   // MARK: Register set 4 (HV-028)
@@ -517,7 +524,7 @@ public struct VMXGuestCpu {
     words[R.dr7] = p.read(Field.dr7) & 0xffff_ffff
     words[R.tsc] = guestTsc(p.timestamp())
     let waiting = bus.waitingForStartup[configuration.index]
-    let blocked = waiting ? 0 : p.read(Field.interruptibility)
+    let blocked = waiting || blockingReset ? 0 : p.read(Field.interruptibility)
     var activity: UInt64 = waiting ? R.awaitingStartup : 0
     if !waiting, halted || resumeHalted { activity |= R.halted }
     if blocked & 1 != 0 { activity |= R.blockedBySti }
@@ -570,6 +577,7 @@ public struct VMXGuestCpu {
     if activity & R.blockedByMovSs != 0 { blocked |= 2 }
     if activity & R.nmiBlocked != 0 { blocked |= 8 }
     p.write(Field.interruptibility, blocked)
+    blockingReset = false
     let pending = words[R.event]
     event = UInt32(truncatingIfNeeded: pending)
     eventError = event >> 11 & 1 != 0 ? UInt32(truncatingIfNeeded: pending >> 32) : 0
@@ -728,6 +736,13 @@ public struct VMXGuestCpu {
       p.write(Field.primary, UInt64(wanted))
     }
     if event != 0 {
+      if event >> 8 & 7 == 2 {
+        // An NMI is entered with nothing blocking it. One whose delivery a
+        // VM exit cut short left blocking by NMI set, which the processor
+        // set when delivery began and sets again as this one is delivered.
+        let blocked = p.read(Field.interruptibility)
+        if blocked & 0xb != 0 { p.write(Field.interruptibility, blocked & ~0xb) }
+      }
       p.write(Field.entryEvent, UInt64(event))
       if event >> 11 & 1 != 0 { p.write(Field.entryError, UInt64(eventError)) }
       let type = event >> 8 & 7
@@ -808,6 +823,7 @@ public struct VMXGuestCpu {
       // Seconds and nanoseconds at the paravirtual clock's zero; the guest
       // adds the clock.
       guard value >> UInt64(configuration.physicalBits) == 0, value & 0xfff <= 4096 - 12,
+        value & 3 == 0,
         let record = p.guestRecord(physical: value, length: 12)
       else { return false }
       let version = record.load(as: UInt32.self) | 1
@@ -1107,6 +1123,10 @@ public struct VMXGuestCpu {
     if systemDirty {
       loadSystem(&p)
       systemDirty = false
+    }
+    if blockingReset {
+      p.write(Field.interruptibility, 0)
+      blockingReset = false
     }
     p.write(Field.rsp, registers[15])
     p.write(Field.rip, pc)

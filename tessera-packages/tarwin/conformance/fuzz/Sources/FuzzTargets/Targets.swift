@@ -1,6 +1,7 @@
 import FileSystemFuzz
 import FirmwareFuzz
 import FuzzCore
+import GpuFuzz
 import HypervisorFuzz
 import ImageFuzz
 import InputFuzz
@@ -28,5 +29,6 @@ public func fuzzDrivers() -> [FuzzDriver] {
     FuzzDriver(UsbDescriptorFuzz.self), FuzzDriver(UsbStorageFuzz.self), FuzzDriver(UsbNetBlocksFuzz.self),
     FuzzDriver(NvmeControllerFuzz.self), FuzzDriver(TvmmBlockFuzz.self), FuzzDriver(TvmmNatFuzz.self), FuzzDriver(TvmmMigrationFuzz.self),
     FuzzDriver(TvmmFsFuzz.self), FuzzDriver(TvmmVsockFuzz.self), FuzzDriver(TvmmIommuFuzz.self),
+    FuzzDriver(GpuMemoryFuzz.self),
   ]
 }

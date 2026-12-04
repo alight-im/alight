@@ -13,6 +13,8 @@ private final class Replay {
   var script: [(Replay, UnsafeMutablePointer<UInt64>) -> Void] = []
   /// (event injected, primary controls, preemption timer) of every entry.
   var entries: [(event: UInt64, primary: UInt64, timer: UInt64)] = []
+  /// The interruptibility state of every entry.
+  var blocking: [UInt64] = []
   var hostEcx1: UInt32 = 1 << 5 | 1 << 26 | 1 << 0
   var failEntry = false
 
@@ -34,6 +36,7 @@ private struct Processor: VMXProcessor {
     guard !replay.failEntry else { return false }
     let event = replay.fields[0x4016] ?? 0
     replay.entries.append((event, replay.fields[0x4002] ?? 0, replay.fields[0x482e] ?? 0))
+    replay.blocking.append(replay.fields[0x4824] ?? 0)
     replay.fields[0x4016] = event & 0x7fff_ffff
     replay.tsc += 100
     if replay.script.isEmpty {
@@ -596,4 +599,116 @@ private final class Guest {
   let entry = try #require(other.replay.entries.first)
   #expect(entry.event == 1 << 31 | 3 << 8 | 1 << 11 | 14)
   #expect(other.replay.fields[0x4018] == 6)
+}
+
+// MARK: - Findings of the vmx-guest fuzz target
+
+/// A long-mode guest over identity tables in the replay's memory.
+private func longModeGuest() throws -> Guest {
+  let guest = try Guest()
+  func table(_ at: Int, _ entry: UInt64) {
+    for i in 0..<8 { guest.replay.memory[at + i] = UInt8(entry >> UInt64(8 * i) & 0xff) }
+  }
+  table(0x10000, 0x11000 | 3)
+  table(0x11000, 0x12000 | 3)
+  table(0x12000, 0x83)
+  let system = guest.registers() + 16
+  system[0] = 1 << 31 | 1 << 5 | 1
+  system[1] = 0x10000
+  system[2] = 1 << 5
+  system[3] = 1 << 8 | 1 << 10
+  system[8] = 8 | 0xa9b << 16 | 0xffff_ffff << 32
+  system[9] = 0
+  guest.cpus[0].systemDirty = true
+  guest.cpus[0].pc = 0x1000
+  return guest
+}
+
+@Test func vmxDeviceAccessesUseTheHighRegistersOfTheEntryOrder() throws {
+  let guest = try longModeGuest()
+  // MOV [0xd0000010], R15 then MOV R9, [0xd0000010].
+  let code: [UInt8] = [
+    0x4c, 0x89, 0x3c, 0x25, 0x10, 0x00, 0x00, 0xd0,
+    0x4c, 0x8b, 0x0c, 0x25, 0x10, 0x00, 0x00, 0xd0,
+  ]
+  for (i, byte) in code.enumerated() { guest.replay.memory[0x1000 + i] = byte }
+  // The entry stub's order: RAX, RBX, RCX, RDX, RSI, RDI, RBP, R8...R15.
+  guest.replay.script.append { replay, r in
+    for i in 0..<15 { r[i] = 0x1111_0000_0000_0000 | UInt64(i) }
+    replay.fields[0x681c] = 0x7000
+    replay.fields[0x2400] = 0xd000_0010
+    replay.stop(48, qualification: 2 | 1 << 7, length: 8)
+  }
+  let store = try guest.exit()
+  #expect(store.reason == .mmio && store.write && store.data == 0x1111_0000_0000_0000 | 14)
+  guest.replay.script.append { replay, _ in
+    replay.fields[0x2400] = 0xd000_0010
+    replay.stop(48, qualification: 1 | 1 << 7, length: 8)
+  }
+  let load = try guest.exit()
+  #expect(load.reason == .mmio && !load.write)
+  let supplied = guest.cpus[0].completion.supply(0x2222_3333_4444_5555)
+  #expect(supplied)
+  _ = guest.run()
+  let r = guest.registers()
+  // R9 took the value; no other register, the stack pointer included, did.
+  #expect(r[8] == 0x2222_3333_4444_5555)
+  for i in 0..<15 where i != 8 { #expect(r[i] == 0x1111_0000_0000_0000 | UInt64(i)) }
+  #expect(r[15] == 0x7000)
+}
+
+@Test func vmxNmiWhoseDeliveryAnExitCutShortIsEnteredUnblocked() throws {
+  let guest = try Guest()
+  // The processor blocked NMIs when delivery began; the exit reports the
+  // NMI as not delivered.
+  guest.replay.script.append { replay, _ in
+    replay.stop(1)
+    replay.fields[0x4408] = 1 << 31 | 2 << 8 | 2
+    replay.fields[0x4824] = 8
+  }
+  _ = guest.run()
+  _ = guest.run()
+  let entry = try #require(guest.replay.entries.last)
+  let blocking = try #require(guest.replay.blocking.last)
+  #expect(entry.event == 1 << 31 | 2 << 8 | 2)
+  #expect(blocking & 0xb == 0)
+  #expect(!guest.cpus[0].failed)
+}
+
+@Test func vmxInitEndsEveryKindOfInterruptBlocking() throws {
+  let guest = try Guest()
+  // Preempted in the instruction after STI, inside an NMI handler.
+  guest.replay.script.append { replay, _ in
+    replay.fields[0x6820] = 0x202
+    replay.fields[0x4824] = 1 | 8
+    replay.stop(1)
+  }
+  _ = guest.run()
+  guest.cpus[0].initialize()
+  var saved = [UInt64](repeating: 0, count: 24)
+  let captured = saved.withUnsafeMutableBufferPointer {
+    guest.cpus[0].captureExtended(&guest.processor, bus: guest.bus, into: $0)
+  }
+  typealias R = X64ExtendedRegisters
+  #expect(captured)
+  #expect(saved[R.activity] & (R.blockedBySti | R.blockedByMovSs | R.nmiBlocked) == 0)
+  _ = guest.run()
+  #expect(guest.replay.blocking.last == 0)
+  #expect(guest.cpus[0].flags >> 9 & 1 == 0)
+}
+
+@Test func vmxParavirtualRecordOffItsAlignmentIsRefused() throws {
+  let bits: UInt8 = 40
+  let clock = ParavirtualABI.x64SystemTimeMSR
+  #expect(x64ParavirtualWrite(msr: clock, value: 0x3000 | 1, physicalBits: bits) != nil)
+  #expect(x64ParavirtualWrite(msr: clock, value: 0x3002 | 1, physicalBits: bits) == nil)
+  let guest = try Guest()
+  for (msr, value) in [(UInt64(clock), UInt64(0x3002 | 1)), (UInt64(ParavirtualABI.x64WallClockMSR), 0x3002)] {
+    let pc = guest.cpus[0].pc
+    guest.wrmsr(msr, value)
+    _ = guest.run()
+    // The guest takes #GP and the instruction is not skipped.
+    #expect(guest.replay.entries.last?.event == 1 << 31 | 3 << 8 | 13)
+    #expect(guest.cpus[0].pc == pc)
+  }
 }

@@ -69,7 +69,7 @@ extension HostedAddressSpace {
       devicePages[page] = HostedUserDevicePage(range: mapping, access: access, offset: offset)
       offset += UInt64(pageBytes)
     }
-    machine.userDevices.mappedPages.wrappingAddRelease(UInt64(pageCount))
+    _ = machine.userDevices.mappedPages.wrappingAddRelease(UInt64(pageCount))
     return true
   }
 
@@ -98,7 +98,7 @@ extension HostedAddressSpace {
   /// lost its last page takes no store again; one that keeps pages has
   /// delivered what it held, the removed pages' stores among it.
   func closeDevicePages(_ removed: [(window: HostedDeviceWindow, last: Bool)]) {
-    machine.userDevices.mappedPages.wrappingSubAcqRel(UInt64(removed.count))
+    _ = machine.userDevices.mappedPages.wrappingSubAcqRel(UInt64(removed.count))
     var previous: HostedDeviceWindow?
     for page in removed {
       if page.last {
@@ -176,7 +176,7 @@ extension HostedMachine {
       guard !offersWriteOnlyUserMappings else {
         return .failure(.access(address: address, access: .read))
       }
-      userDevices.writeOnlyLoads.wrappingAddRelease(1)
+      _ = userDevices.writeOnlyLoads.wrappingAddRelease(1)
     }
     return .success(deviceLoad(page.range.window, offset: offset, width: width))
   }

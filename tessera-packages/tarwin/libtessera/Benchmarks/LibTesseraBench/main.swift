@@ -664,17 +664,17 @@ do {
       }
     }
   }
+  // The ring as the service has it: the Memory object it passed to the
+  // attach, with the counts and the records where the kernel keeps them.
   for capacity in [64, 65_536] {
-    let slots = UnsafeMutableRawBufferPointer.allocate(byteCount: capacity * 64, alignment: 64)
+    let bytes = ProbeRingLayout.memoryBytes(capacity: UInt64(capacity), recordBytes: 64)!
+    let memory = UnsafeMutableRawBufferPointer.allocate(byteCount: bytes, alignment: 4096)
+    memory.initializeMemory(as: UInt8.self, repeating: 0)
+    let slots = UnsafeMutableRawBufferPointer(rebasing: memory[ProbeRingLayout.slotsOffset...])
     slots.initializeMemory(as: UInt8.self, repeating: 7)
-    let head = UnsafeMutablePointer<Atomic<UInt64>>.allocate(capacity: 1)
-    head.initialize(to: Atomic(0))
-    let tail = UnsafeMutablePointer<Atomic<UInt64>>.allocate(capacity: 1)
-    tail.initialize(to: Atomic(0))
-    if var reader = ProbeRingReader(
-      capacity: UInt64(capacity), recordBytes: 64, slots: UnsafeRawBufferPointer(slots),
-      head: head, tail: tail)
-    {
+    let head = (memory.baseAddress! + ProbeRingLayout.writtenOffset).assumingMemoryBound(
+      to: Atomic<UInt64>.self)
+    if var reader = ProbeRingReader(memory: memory, capacity: UInt64(capacity), recordBytes: 64) {
       var out = [UInt8](repeating: 0, count: 64)
       out.withUnsafeMutableBytes { out in
         measure("probe ring record read (\(capacity) slots)", iterations: iterations) { i in
@@ -684,9 +684,7 @@ do {
         }
       }
     }
-    slots.deallocate()
-    head.deallocate()
-    tail.deallocate()
+    memory.deallocate()
   }
 }
 

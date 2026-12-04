@@ -201,3 +201,119 @@ private func feed(
   transport.disconnect(resumeAll: { machine.resumes += 1 })
   #expect(machine.resumes == 1)
 }
+
+/// `feed` with a machine of several processors, recording which thread the
+/// debugger chose to run.
+private func feedThreads(
+  _ bytes: [UInt8], _ transport: inout DebugTransport, _ machine: inout TransportMachine,
+  scratch: inout [UInt8], output: inout [UInt8], runThreads: inout [UInt64],
+  refuseRunThread: UInt64? = nil
+) -> DebugPacketResult? {
+  var result: DebugPacketResult? = nil
+  for byte in bytes {
+    if let completed = transport.receive(
+      byte,
+      savePacketByte: { index, value in scratch[Int(index)] = value },
+      packetByte: { scratch[Int($0)] },
+      registerBytes: UInt64(machine.registers.count),
+      getRegisterByte: { machine.registers[Int($0)] },
+      setRegisterByte: { _, _ in false },
+      readMemory: { _ in nil },
+      writeMemory: { address, value in
+        guard address < machine.memory.count else { return false }
+        machine.memoryWrites += 1
+        machine.memory[Int(address)] = value
+        return true
+      },
+      continueAll: { true },
+      stepAll: { true },
+      threadCount: 4,
+      selectThread: { $0 >= 1 && $0 <= 4 },
+      selectRunThread: { thread in
+        guard thread != refuseRunThread else { return false }
+        runThreads.append(thread)
+        return true
+      },
+      resumeAll: { machine.resumes += 1 },
+      send: { output.append($0) })
+    {
+      result = completed
+    }
+  }
+  return result
+}
+
+@Test func theInterruptByteStopsOnlyARunningMachineAndHasNoReplyOfItsOwn() {
+  var transport = DebugTransport()
+  var machine = TransportMachine(registers: [1, 2], memory: .init(repeating: 0, count: 16))
+  var scratch = [UInt8](repeating: 0, count: 4096)
+  var output: [UInt8] = []
+  var runThreads: [UInt64] = []
+  // Before a debugger is connected the byte is nobody's.
+  #expect(
+    feedThreads([3], &transport, &machine, scratch: &scratch, output: &output, runThreads: &runThreads)
+      == nil)
+  let connected = transport.connect(verifiedDebug: true, exclusiveTransport: true, stopAll: { true })
+  #expect(connected)
+  // The machine is already stopped: nothing to interrupt, nothing said.
+  #expect(
+    feedThreads([3], &transport, &machine, scratch: &scratch, output: &output, runThreads: &runThreads)
+      == nil)
+  #expect(output.isEmpty)
+
+  // Inside a packet the byte is data: a binary memory write carries it.
+  var result = feedThreads(
+    rspPacketBytes(Array("X2,2:".utf8) + [3, 3]), &transport, &machine, scratch: &scratch,
+    output: &output, runThreads: &runThreads)
+  #expect(result == .replied)
+  #expect(machine.memory[2] == 3 && machine.memory[3] == 3)
+
+  result = feedThreads(
+    rspPacket("c"), &transport, &machine, scratch: &scratch, output: &output, runThreads: &runThreads)
+  #expect(result == .resumed)
+  let beforeInterrupt = output.count
+  result = feedThreads(
+    [3], &transport, &machine, scratch: &scratch, output: &output, runThreads: &runThreads)
+  #expect(result == .interrupted)
+  // The stop reply is the machine's, sent once it has stopped.
+  #expect(output.count == beforeInterrupt)
+  let stopped = transport.machineStopped(thread: 2, send: { output.append($0) })
+  #expect(stopped)
+  #expect(output.count > beforeInterrupt)
+  // Stopped again, the debugger reads registers.
+  let beforeRead = output.count
+  result = feedThreads(
+    rspPacket("g"), &transport, &machine, scratch: &scratch, output: &output, runThreads: &runThreads)
+  #expect(unpackTransportReply(Array(output[beforeRead...])) == "0102")
+}
+
+@Test func theDebuggerChoosesTheThreadItStepsApartFromTheOneItReads() {
+  var transport = DebugTransport()
+  var machine = TransportMachine(registers: [1, 2], memory: [])
+  var scratch = [UInt8](repeating: 0, count: 4096)
+  var output: [UInt8] = []
+  var runThreads: [UInt64] = []
+  let connected = transport.connect(verifiedDebug: true, exclusiveTransport: true, stopAll: { true })
+  #expect(connected)
+  func reply(_ text: String, refusing: UInt64? = nil) -> String? {
+    let before = output.count
+    _ = feedThreads(
+      rspPacket(text), &transport, &machine, scratch: &scratch, output: &output,
+      runThreads: &runThreads, refuseRunThread: refusing)
+    return unpackTransportReply(Array(output[before...]))
+  }
+  // Choosing the thread whose registers are read chooses nothing to run.
+  #expect(reply("Hg3") == "OK")
+  #expect(runThreads.isEmpty)
+  // One thread to run, then any or all of them again.
+  #expect(reply("Hc3") == "OK")
+  #expect(reply("Hc-1") == "OK")
+  #expect(reply("Hc0") == "OK")
+  #expect(runThreads == [3, 0, 0])
+  // A thread the machine does not have, or the composition cannot step,
+  // is an error and chooses nothing.
+  #expect(reply("Hc5")?.first == "E")
+  #expect(reply("Hc2", refusing: 2)?.first == "E")
+  #expect(reply("Hcz")?.first == "E")
+  #expect(runThreads == [3, 0, 0])
+}

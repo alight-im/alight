@@ -825,6 +825,53 @@ private final class IommuQueuePort: QueueTestRAM, IommuHost {
   #expect(VirtioIommuFault(reason: 2, flags: 4, endpoint: 8, address: 0) == nil)
 }
 
+@Test func virtioIommuKeepsAHostFaultUntilTheDriverIsReady() throws {
+  let host = IommuQueuePort()
+  let device = try #require(
+    VirtioIOMMU(
+      queueSize: 4, vectors: 4, host: host,
+      inputStart: 0, inputEnd: 0xffff_ffff,
+      domainStart: 1, domainEnd: 64,
+      pageSize: 4096, maxMappingsPerDomain: 8))
+  let base: UInt64 = 0xc000_0000
+  let bridge = try #require(VirtioPCIBridge(aperture: .init(base: base, length: 1 << 20)))
+  try #require(bridge.install(device.function, slot: 0))
+  func put(_ at: UInt64, _ width: Int, _ value: UInt64) -> Bool {
+    bridge.write(address: base + at, width: width, value: value)
+  }
+  try #require(bridge.configWrite(offset: 16, width: 4, value: base))
+  try #require(bridge.configWrite(offset: 4, width: 2, value: 6))
+  try #require(put(20, 1, 1) && put(20, 1, 3))
+  try #require(put(8, 4, 0) && put(12, 4, 7) && put(8, 4, 1) && put(12, 4, 1))
+  try #require(put(20, 1, 11))
+  // The event queue is enabled and holds one 24-byte buffer, but the
+  // driver has not written DRIVER_OK.
+  try #require(put(22, 2, 1) && put(32, 8, 512) && put(40, 8, 640) && put(48, 8, 768))
+  try #require(put(28, 2, 1))
+  host.put(512, 1044, 8)
+  host.put(520, 24, 4)
+  host.put(524, 2, 2)
+  host.put(644, 0, 2)
+  host.put(642, 1, 2)
+  let fault = try #require(
+    VirtioIommuFault(reason: 2, flags: 0x103, endpoint: 8, address: 0x1000))
+  // The device takes the fault and leaves the driver's buffer alone.
+  #expect(device.reportFault(fault))
+  #expect(host.load16Acquire(770) == 0 && host.bytes[1044] == 0)
+  // Once the driver is ready the fault is delivered, once.
+  try #require(put(20, 1, 15))
+  device.resume()
+  #expect(host.load16Acquire(770) == 1 && host.bytes[1044] == 2)
+  #expect(vword(host.bytes, 772, 4) == 0 && vword(host.bytes, 776, 4) == 24)
+  device.resume()
+  #expect(host.load16Acquire(770) == 1)
+  // A driver that gave up is written to no more.
+  host.put(642, 2, 2)
+  try #require(put(20, 1, 0x8f))
+  #expect(device.reportFault(fault))
+  #expect(host.load16Acquire(770) == 1)
+}
+
 @Test func virtioIommuPublishesExactConfigurationAndFeatureProfile() throws {
   let host = IommuHostFixture()
   let device = try #require(
