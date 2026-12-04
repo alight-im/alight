@@ -112,6 +112,11 @@ import Testing
     }
     #expect(writable { _ in })
     #expect(!writable { e in e.baseTail = 1 })
+    // An existing snapshot cannot end at the formatted volume's tail, and
+    // the formatted-volume form is exact rather than any empty-looking tail.
+    #expect(!writable { e in e.baseTail = 2 })
+    #expect(!writable { e in e.baseRoot = .zero })
+    #expect(writable { e in e.baseRoot = .zero; e.baseTail = 2 })
     #expect(!writable { e in e.targetTail = e.baseTail })
     #expect(!writable { e in e.targetHead = e.baseTail - 1 })
     #expect(!writable { e in e.targetHead = e.targetTail })
