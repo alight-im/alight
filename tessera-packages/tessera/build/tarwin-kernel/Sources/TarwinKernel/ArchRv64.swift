@@ -8,11 +8,37 @@
   import TarwinPanic
   import TarwinPanicEntry
 
-  /// Sv48 entries from the architecture package's encoders.
+  /// Sv48 entries from the architecture package's encoders. The bootstrap
+  /// can name two physical shadow-stack extents inside the image's data:
+  /// the entry assembly's first stack and the composition's lane storage.
+  /// They must be page leaves even when the data around them is large-leaf
+  /// aligned; Zicfiss shadow operations fault through an ordinary writable
+  /// leaf. Later mappings use the empty default and install shadow leaves
+  /// through `KernelShadowTables` instead.
   struct ArchTables: KernelTableEncoding {
+    let shadowRanges: (first: Range<UInt64>, second: Range<UInt64>)?
+
+    init(shadowRanges: (Range<UInt64>, Range<UInt64>)? = nil) {
+      self.shadowRanges = shadowRanges
+    }
+
     var format: KernelTableFormat {
       // Sv48: four levels of nine bits over 4 KiB pages; 2 MiB and 1 GiB leaves.
       KernelTableFormat(pageShift: 12, indexBits: 9, levels: 4, largestLeafLevel: 2).unsafelyUnwrapped
+    }
+
+    private func shadowPage(_ physical: UInt64) -> Bool {
+      guard let ranges = shadowRanges else { return false }
+      return ranges.first.contains(physical) || ranges.second.contains(physical)
+    }
+
+    private func intersectsShadow(_ physical: UInt64, bytes: UInt64) -> Bool {
+      guard let ranges = shadowRanges, bytes != 0, physical <= UInt64.max - bytes else {
+        return false
+      }
+      let end = physical + bytes
+      return (physical < ranges.first.upperBound && ranges.first.lowerBound < end)
+        || (physical < ranges.second.upperBound && ranges.second.lowerBound < end)
     }
 
     func table(_ physical: UInt64) -> UInt64 {
@@ -25,12 +51,17 @@
     func leaf(_ physical: UInt64, level: Int, protection: KernelImageProtection) -> UInt64 {
       switch level {
       case 0:
+        if protection == .data, shadowPage(physical) {
+          return rvSupervisorShadowStackPage(physical)
+        }
         return rvKernelPage(
           physical, write: protection.writable, execute: protection.executable)
       case 1:
+        guard !intersectsShadow(physical, bytes: 1 << 21) else { return 0 }
         return rvKernelLargePage(
           physical, write: protection.writable, execute: protection.executable, level: .page2MiB)
       case 2:
+        guard !intersectsShadow(physical, bytes: 1 << 30) else { return 0 }
         return rvKernelLargePage(
           physical, write: protection.writable, execute: protection.executable, level: .page1GiB)
       default: return 0

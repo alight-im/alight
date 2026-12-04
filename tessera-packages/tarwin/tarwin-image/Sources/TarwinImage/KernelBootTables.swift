@@ -204,7 +204,14 @@ public struct KernelBootTables<Encoding: KernelTableEncoding>: ~Copyable {
       var level = format.largestLeafLevel
       while level > 0 {
         let span = format.span(level)
-        if (va | pa) & (span - 1) == 0 && left >= span { break }
+        // Encodings are pure, so asking before choosing costs no state. An
+        // architecture may refuse a large leaf whose span holds memory that
+        // needs page-granular encoding (a supervisor shadow-stack page, for
+        // example); the mapping then falls back to smaller leaves rather
+        // than failing or writing the wrong permissions.
+        if (va | pa) & (span - 1) == 0 && left >= span,
+          encoding.leaf(pa, level: level, protection: protection) != 0
+        { break }
         level -= 1
       }
       guard
