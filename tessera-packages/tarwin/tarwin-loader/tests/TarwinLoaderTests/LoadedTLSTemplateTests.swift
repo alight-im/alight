@@ -1,6 +1,11 @@
 import XCTest
 @testable import TarwinLoader
 
+private func withTLSOrder<R>(_ count: Int, _ body: (UnsafeMutableBufferPointer<Int>) -> R) -> R {
+  var order = [Int](repeating: 0, count: count)
+  return order.withUnsafeMutableBufferPointer { body($0) }
+}
+
 final class LoadedTLSTemplateTests: XCTestCase {
   func testUsesRelocatedBytesAndRejectsUnmappedTemplate() throws {
     var file = [UInt8](repeating: 0, count: 8192)
@@ -52,10 +57,16 @@ final class LoadedTLSTemplateTests: XCTestCase {
         destination.withUnsafeMutableBytes { block in
           let destinations = [block]
           destinations.withUnsafeBufferPointer { blocks in
-            XCTAssertFalse(initializeLateTLSBlocks(
-              template, image: image, file: wrapping, relocatedImage: loaded, destinations: blocks))
-            XCTAssertFalse(initializeLateTLSBlocks(
-              template, image: image, file: bytes, relocatedImage: wrapping, destinations: blocks))
+            XCTAssertFalse(withTLSOrder(blocks.count) { order in
+              initializeLateTLSBlocks(
+                template, image: image, file: wrapping, relocatedImage: loaded,
+                destinations: blocks, orderScratch: order)
+            })
+            XCTAssertFalse(withTLSOrder(blocks.count) { order in
+              initializeLateTLSBlocks(
+                template, image: image, file: bytes, relocatedImage: wrapping,
+                destinations: blocks, orderScratch: order)
+            })
           }
         }
       }
@@ -94,9 +105,12 @@ final class LoadedTLSTemplateTests: XCTestCase {
         let overlappingTail = UnsafeMutableRawBufferPointer(rebasing: shared[..<4144])
         firstLate.withUnsafeMutableBytes { first in
           let destinations = [first, overlappingTail]
-          XCTAssertFalse(destinations.withUnsafeBufferPointer {
-            initializeLateTLSBlocks(
-              template, image: image, file: bytes, relocatedImage: loaded, destinations: $0)
+          XCTAssertFalse(destinations.withUnsafeBufferPointer { blocks in
+            withTLSOrder(blocks.count) { order in
+              initializeLateTLSBlocks(
+                template, image: image, file: bytes, relocatedImage: loaded,
+                destinations: blocks, orderScratch: order)
+            }
           })
         }
       }
@@ -113,23 +127,72 @@ final class LoadedTLSTemplateTests: XCTestCase {
           second.withUnsafeMutableBytes { b in
             let short = UnsafeMutableRawBufferPointer(rebasing: b[..<15])
             for destinations in [[a, short], [a, a]] {
-              XCTAssertFalse(destinations.withUnsafeBufferPointer {
-                initializeLateTLSBlocks(
-                  template, image: image, file: bytes, relocatedImage: loaded, destinations: $0)
+              XCTAssertFalse(destinations.withUnsafeBufferPointer { blocks in
+                withTLSOrder(blocks.count) { order in
+                  initializeLateTLSBlocks(
+                    template, image: image, file: bytes, relocatedImage: loaded,
+                    destinations: blocks, orderScratch: order)
+                }
               })
             }
             let imageAlias = [a, UnsafeMutableRawBufferPointer(mutating: loaded)]
-            XCTAssertFalse(imageAlias.withUnsafeBufferPointer {
-              initializeLateTLSBlocks(
-                template, image: image, file: bytes, relocatedImage: loaded, destinations: $0)
+            XCTAssertFalse(imageAlias.withUnsafeBufferPointer { blocks in
+              withTLSOrder(blocks.count) { order in
+                initializeLateTLSBlocks(
+                  template, image: image, file: bytes, relocatedImage: loaded,
+                  destinations: blocks, orderScratch: order)
+              }
             })
             XCTAssertTrue(a.allSatisfy { $0 == 0xa5 })
             XCTAssertTrue(b.allSatisfy { $0 == 0xa5 })
             let destinations = [a, b]
-            XCTAssertTrue(destinations.withUnsafeBufferPointer {
-              initializeLateTLSBlocks(
-                template, image: image, file: bytes, relocatedImage: loaded, destinations: $0)
+            XCTAssertTrue(destinations.withUnsafeBufferPointer { blocks in
+              withTLSOrder(blocks.count) { order in
+                initializeLateTLSBlocks(
+                  template, image: image, file: bytes, relocatedImage: loaded,
+                  destinations: blocks, orderScratch: order)
+              }
             })
+            XCTAssertFalse(destinations.withUnsafeBufferPointer { blocks in
+              withTLSOrder(blocks.count + 1) { order in
+                initializeLateTLSBlocks(
+                  template, image: image, file: bytes, relocatedImage: loaded,
+                  destinations: blocks, orderScratch: order)
+              }
+            })
+            let aliased = UnsafeMutableRawBufferPointer.allocate(byteCount: 64, alignment: 8)
+            defer { aliased.deallocate() }
+            let aliasedDestination = UnsafeMutableRawBufferPointer(rebasing: aliased[..<20])
+            let aliasedOrder = UnsafeMutableBufferPointer(
+              start: aliased.baseAddress!.bindMemory(to: Int.self, capacity: 1), count: 1)
+            XCTAssertFalse([aliasedDestination].withUnsafeBufferPointer { blocks in
+              initializeLateTLSBlocks(
+                template, image: image, file: bytes, relocatedImage: loaded,
+                destinations: blocks, orderScratch: aliasedOrder)
+            })
+
+            // Descending descriptors force the validation to sort: every
+            // disjoint block is accepted in any descriptor order.
+            var backing = [UInt8](repeating: 0xa5, count: 64 * 20)
+            backing.withUnsafeMutableBytes { memory in
+              var reversed: [UnsafeMutableRawBufferPointer] = []
+              for index in stride(from: 63, through: 0, by: -1) {
+                reversed.append(
+                  UnsafeMutableRawBufferPointer(rebasing: memory[index * 20..<(index + 1) * 20]))
+              }
+              XCTAssertTrue(reversed.withUnsafeBufferPointer { blocks in
+                withTLSOrder(blocks.count) { order in
+                  initializeLateTLSBlocks(
+                    template, image: image, file: bytes, relocatedImage: loaded,
+                    destinations: blocks, orderScratch: order)
+                }
+              })
+            }
+            let initializedBlock = [UInt8]([1, 2, 3, 4, 5, 6, 7, 8])
+              + [UInt8](repeating: 0, count: 8) + [UInt8](repeating: 0xa5, count: 4)
+            for index in 0..<64 {
+              XCTAssertEqual(Array(backing[index * 20..<(index + 1) * 20]), initializedBlock)
+            }
           }
         }
       }

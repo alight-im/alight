@@ -561,4 +561,77 @@ final class LoaderScaleBenchmarkTests: XCTestCase {
     XCTAssertLessThan(manyImages, max(small, 20) * 8)
     XCTAssertLessThan(manySites, max(small, 20) * 8)
   }
+
+  // Late-loaded TLS has to copy every existing thread's block. The overlap
+  // proof sorts those blocks in O(count log count) and must not fall back to
+  // the quadratic pairwise scan; at these counts a pairwise proof would cost
+  // tens of times more per block. Descriptors are deliberately in reverse
+  // address order, a worst input shape for a naive ordered insert and one the
+  // in-place heap sort handles without allocation.
+  func testLateTLSInitializationValidationDoesNotBecomeQuadraticInThreads() throws {
+    func costPerBlock(_ count: Int) throws -> UInt64 {
+      var file = [UInt8](repeating: 0, count: 8192)
+      func put(_ value: UInt64, at: Int, count width: Int) {
+        for i in 0..<width { file[at + i] = UInt8(truncatingIfNeeded: value >> (8 * i)) }
+      }
+      put(UInt64(ElfMachine.x64), at: 18, count: 2)
+      put(1, at: 64, count: 4)
+      put(6, at: 68, count: 4)
+      put(4096, at: 72, count: 8)
+      put(4096, at: 80, count: 8)
+      put(4096, at: 96, count: 8)
+      put(4096, at: 104, count: 8)
+      put(4096, at: 112, count: 8)
+      put(7, at: 120, count: 4)
+      put(4104, at: 128, count: 8)
+      put(4104, at: 136, count: 8)
+      put(8, at: 152, count: 8)
+      put(16, at: 160, count: 8)
+      put(8, at: 168, count: 8)
+      let image = InspectedImage(
+        entry: 0, notes: ImageNotes(), programHeaders: 64..<176, loaderRecords: nil)
+      var staged = [UInt8](repeating: 0, count: 8192)
+      staged[4104..<4112] = [1, 2, 3, 4, 5, 6, 7, 8]
+      var backing = [UInt8](repeating: 0xa5, count: count * 20)
+      var order = [Int](repeating: 0, count: count)
+      var measured: UInt64 = 0
+      try file.withUnsafeBytes { fileBytes in
+        guard case .template(let template) = try XCTUnwrap(inspectImageTLS(image, file: fileBytes))
+        else { XCTFail("missing TLS template"); return }
+        staged.withUnsafeBytes { loaded in
+          backing.withUnsafeMutableBytes { memory in
+            var reversed: [UnsafeMutableRawBufferPointer] = []
+            reversed.reserveCapacity(count)
+            for index in stride(from: count - 1, through: 0, by: -1) {
+              reversed.append(
+                UnsafeMutableRawBufferPointer(rebasing: memory[index * 20..<(index + 1) * 20]))
+            }
+            reversed.withUnsafeBufferPointer { blocks in
+              order.withUnsafeMutableBufferPointer { scratch in
+                guard initializeLateTLSBlocks(
+                  template, image: image, file: fileBytes, relocatedImage: loaded,
+                  destinations: blocks, orderScratch: scratch)
+                else {
+                  XCTFail("disjoint blocks refused")
+                  measured = UInt64.max
+                  return
+                }
+                measured = bestOf(5) {
+                  _ = initializeLateTLSBlocks(
+                    template, image: image, file: fileBytes, relocatedImage: loaded,
+                    destinations: blocks, orderScratch: scratch)
+                } / UInt64(count)
+              }
+            }
+          }
+        }
+      }
+      return measured
+    }
+
+    let small = try costPerBlock(16)
+    let large = try costPerBlock(1024)
+    print("late TLS initialization: \(small) ns per block at 16, \(large) ns at 1024")
+    XCTAssertLessThan(large, max(small, 100) * 8)
+  }
 }
