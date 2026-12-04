@@ -80,7 +80,17 @@ public struct KernelMutex<Backend: KernelSleepLockBackend>: ~Copyable {
     guard let token = ownerToken() else { return false }
     let observed = state.loadAcquire()
     guard observed & Self.ownerMask == 0 else { return false }
-    return state.compareExchangeAcqRel(expected: observed, desired: token).exchanged
+    return state.compareExchangeAcqRel(
+      expected: observed, desired: token | (observed & Self.waitersBit)).exchanged
+  }
+
+  /// Whether the calling thread owns the mutex. Ownership has one source of
+  /// truth: the mutex word itself. Recursive-entry decisions must not keep a
+  /// second owner record that can disagree with it.
+  @_semantics("tarwin.context.any")
+  public borrowing func isHeldByCurrentThread() -> Bool {
+    guard let token = ownerToken() else { return false }
+    return (state.loadAcquire() & Self.ownerMask) == token
   }
 
   /// Acquire the mutex, returning false only when the scheduler boundary cannot
@@ -97,7 +107,9 @@ public struct KernelMutex<Backend: KernelSleepLockBackend>: ~Copyable {
       let observed = state.loadAcquire()
       let owner = observed & Self.ownerMask
       if owner == 0 {
-        if state.compareExchangeAcqRel(expected: observed, desired: token).exchanged {
+        if state.compareExchangeAcqRel(
+          expected: observed, desired: token | (observed & Self.waitersBit)
+        ).exchanged {
           return true
         }
         continue
@@ -111,7 +123,9 @@ public struct KernelMutex<Backend: KernelSleepLockBackend>: ~Copyable {
       let observed = state.loadSeqCst()
       let owner = observed & Self.ownerMask
       if owner == 0 {
-        if state.compareExchangeAcqRel(expected: observed, desired: token).exchanged {
+        if state.compareExchangeAcqRel(
+          expected: observed, desired: token | (observed & Self.waitersBit)
+        ).exchanged {
           return true
         }
         continue

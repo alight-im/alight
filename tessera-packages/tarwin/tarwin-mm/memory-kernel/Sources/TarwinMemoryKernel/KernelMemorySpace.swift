@@ -121,8 +121,6 @@ public struct KernelMemorySpace<Lock: KernelSleepLockBackend>: ~Copyable, @unche
 
   private let backend: Lock
   private let mutex: KCore.KernelMutex<Lock>
-  private let owner = Atomic<UInt32>(0)
-  private let depth = Atomic<Int>(0)
 
   private let records: MemorySlab<MemoryHeaderRecord>
   private let headers: MemorySlab<ObjectHeader>
@@ -250,19 +248,12 @@ public struct KernelMemorySpace<Lock: KernelSleepLockBackend>: ~Copyable, @unche
     guard let token = backend.currentOwnerToken(), KCore.KernelMutex<Lock>.validOwnerToken(token) else {
       return nil
     }
-    // Only the holder ever reads its own token here: another thread sees
-    // zero or a different token, whatever it races with.
-    if owner.load(ordering: .acquiring) == token {
-      depth.wrappingAdd(1, ordering: .relaxed)
-      defer { depth.wrappingSubtract(1, ordering: .relaxed) }
-      return body()
-    }
+    // The mutex word is the one ownership record. Only the holder can read
+    // its own token there; a parallel serialized-owner cache could disagree
+    // with the lock and turn the intended re-entry into a recursive lock.
+    if mutex.isHeldByCurrentThread() { return body() }
     guard mutex.lock() else { return nil }
-    owner.store(token, ordering: .releasing)
-    defer {
-      owner.store(0, ordering: .releasing)
-      mutex.unlock()
-    }
+    defer { mutex.unlock() }
     let result = body()
     // Whatever the operation did to backing state reaches the footprint
     // of the address spaces it concerns before another thread can read it.
