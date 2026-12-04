@@ -48,6 +48,9 @@ public enum AMLError: Error, Equatable, Sendable {
   /// An operand has a type the operator cannot use.
   case type
   case divideByZero
+  /// An integer does not fit the numeric encoding an operator produces, or
+  /// is not valid in the encoding it consumes.
+  case numericOverflow
   /// The host refused a read or write of an operation region.
   case regionRefused(String)
   /// The host could not perform a wait firmware asked for.

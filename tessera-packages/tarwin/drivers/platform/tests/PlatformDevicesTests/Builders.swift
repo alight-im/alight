@@ -145,6 +145,12 @@ enum AML {
   static func stall(_ microseconds: UInt64) -> Code { [0x5b, 0x21] + integer(microseconds) }
   static func sleep(_ milliseconds: UInt64) -> Code { [0x5b, 0x22] + integer(milliseconds) }
   static let timer: Code = [0x5b, 0x33]
+  static func fromBCD(_ value: Code, _ place: Code = nowhere) -> Code {
+    [0x5b, 0x28] + value + place
+  }
+  static func toBCD(_ value: Code, _ place: Code = nowhere) -> Code {
+    [0x5b, 0x29] + value + place
+  }
   static func notify(_ object: String, _ value: UInt64) -> Code {
     [0x86] + path(object) + integer(value)
   }

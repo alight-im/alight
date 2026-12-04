@@ -96,6 +96,41 @@ struct KiosRuntimeEnvironmentTests {
     #expect(KiosRuntimeEnvironment.versionlessTriple("arm64-apple-ios27.0-macabi") == "arm64-apple-ios-macabi")
   }
 
+  @Test func hostDiscoveryDoesNotTreatCatalystProductsAsHostProducts() throws {
+    let root = FileManager.default.temporaryDirectory
+      .appending(path: "kcode-host-bridge-platforms-\(UUID().uuidString)", directoryHint: .isDirectory)
+    defer {
+      do {
+        try FileManager.default.removeItem(at: root)
+      } catch {
+        Issue.record("could not remove \(root.path): \(error)")
+      }
+    }
+    let scratch = root.appending(path: "Tools/KiosHostBridge/.build", directoryHint: .isDirectory)
+    let host = scratch.appending(
+      path: "native-xcode/\(testTriple(testArchitecture))/debug/\(testLibraryName)")
+    let catalyst = scratch.appending(
+      path: "native-xcode/\(testArchitecture)-apple-ios-macabi/debug/\(testLibraryName)")
+    for bridge in [host, catalyst] {
+      try FileManager.default.createDirectory(
+        at: bridge.deletingLastPathComponent(), withIntermediateDirectories: true)
+      try Data("library".utf8).write(to: bridge)
+    }
+    try FileManager.default.setAttributes(
+      [.modificationDate: Date(timeIntervalSince1970: 100)], ofItemAtPath: host.path)
+    try FileManager.default.setAttributes(
+      [.modificationDate: Date(timeIntervalSince1970: 300)], ofItemAtPath: catalyst.path)
+
+    #expect(try KiosRuntimeEnvironment.hostBridge(in: root)?.path == host.path)
+
+    var crossArchitecture = Destination(platform: .macOS)
+    crossArchitecture.arch = testArchitecture == "arm64" ? "x86_64" : "arm64"
+    #expect(!KiosRuntimeEnvironment.flatHostProductsAreCompatible(for: crossArchitecture))
+    var hostArchitecture = Destination(platform: .macOS)
+    hostArchitecture.arch = testArchitecture
+    #expect(KiosRuntimeEnvironment.flatHostProductsAreCompatible(for: hostArchitecture))
+  }
+
   @Test func hostBridgeRequestsBuildTheBoundaryAgainstTheHostSDK() throws {
     let root = FileManager.default.temporaryDirectory
       .appending(path: "kcode-host-bridge-request-\(UUID().uuidString)", directoryHint: .isDirectory)
