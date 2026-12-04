@@ -118,21 +118,27 @@ public enum ChannelCallMatch: Equatable {
 /// activation is just an ordinary error completion for the activated call.
 public struct ChannelCallTable: ~Copyable {
   private var transactions: ServiceTransactionTable
-  private let slots: UnsafeMutableBufferPointer<ChannelCallSlot>
+  private let slots: IPCPinnedSlab<ChannelCallSlot>
   private var freeHead = -1
   public private(set) var count = 0
 
+  // Invariant: `calls` is pinned storage that outlives this table and is
+  // never touched outside it; each element is already initialized by the
+  // caller as a `ChannelCallSlot`. `transactions` carries the same contract
+  // into `ServiceTransactionTable`.
   public init?(
     transactions: UnsafeMutableBufferPointer<ServiceTransactionSlot>,
     calls: UnsafeMutableBufferPointer<ChannelCallSlot>
   ) {
-    guard let transactions = ServiceTransactionTable(slots: transactions),
-      transactions.capacity == calls.count, calls.baseAddress != nil
+    let hasBase = unsafe calls.baseAddress != nil
+    let transactionTable = unsafe ServiceTransactionTable(slots: transactions)
+    guard let transactions = transactionTable,
+      transactions.capacity == calls.count, hasBase
     else { return nil }
     self.transactions = transactions
-    self.slots = calls
+    unsafe self.slots = IPCPinnedSlab(calls)
     for index in calls.indices {
-      calls[index].nextFree = index + 1 == calls.count ? -1 : index + 1
+      unsafe calls[index].nextFree = index + 1 == calls.count ? -1 : index + 1
     }
     freeHead = 0
   }

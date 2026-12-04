@@ -37,6 +37,13 @@ final class SplitRingTests: XCTestCase {
   func testDeniesIdentityDmaAndUnimplementedRingFeatures() {
     XCTAssertTrue(isolatedSplitFeatures(0x1_0000_0000, 1) == 0)
     XCTAssertTrue(isolatedSplitFeatures(0xffff_ffff_ffff_ffff, 3) == 0x3_0000_0003)
+    let mandatory: UInt64 = 0x3_0000_0000
+    let deviceHigh = UInt64(1) << 59
+    XCTAssertEqual(
+      isolatedSplitFeatures(mandatory | deviceHigh, deviceHigh), mandatory | deviceHigh)
+    // Bits 24...49 are negotiation/transport or future-extension space, never
+    // device-type features, even when a caller's mask mistakenly names one.
+    XCTAssertEqual(isolatedSplitFeatures(mandatory | (UInt64(1) << 49), UInt64(1) << 49), mandatory)
   }
   func testRetireForRestartPreservesPublicationCookiesAndClearsOwnership() {
     var q = SplitQueue()

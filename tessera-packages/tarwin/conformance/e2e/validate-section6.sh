@@ -97,6 +97,35 @@ if ((print_plan == 1)); then
     exit 0
 fi
 
+# Whether the implementation boundary a matrix row records is still the
+# tree's boundary: 0 while it is, 1 when the tree shows the missing piece,
+# 2 when the evidence itself is absent. These probes are source-level
+# capability probes only; they build nothing and never substitute harness
+# code for tarboot's test kernel or platform stand-in.
+boundary_current() {  # <detail>
+    local detail=$1 tarboot common entry platform
+    tarboot=$here/../../tarboot
+    common=$tarboot/soc/qemu/common.sh
+    entry=$tarboot/soc/qemu/kernel/Entry.S
+    platform=$tarboot/uefi/qemu/platform/build.sh
+    case "$detail" in
+        tarboot-boot-path-test-kernel-has-no-x64-entry)
+            [[ -f $common && -f $entry ]] || return 2
+            if grep -Eq '^[[:space:]]*x64\)' "$common" || grep -q '__x86_64__' "$entry"; then
+                return 1
+            fi
+            ;;
+        tarboot-platform-stand-in-exists-for-aarch64-only)
+            [[ -f $platform ]] || return 2
+            if grep -Eq '^[[:space:]]*rv64\)' "$platform"; then
+                return 1
+            fi
+            ;;
+        *) return 2;;
+    esac
+    return 0
+}
+
 rows=$(selected_rows)
 [[ -n $rows ]] || { echo "validate-section6.sh: the selection names no matrix entries" >&2; exit 2; }
 mkdir -p "$output"
@@ -174,7 +203,21 @@ without_verdict=0
 while IFS=$'\t' read -r area chain arch action detail; do
     [[ -n $area ]] || continue
     if [[ $action == boundary ]]; then
-        printf '%s\t%s\t%s\timplementation-boundary\t%s\n' "$area" "$chain" "$arch" "$detail" >>"$report"
+        boundary_state=0
+        boundary_current "$detail" || boundary_state=$?
+        case "$boundary_state" in
+            0)
+                printf '%s\t%s\t%s\timplementation-boundary\t%s\n' "$area" "$chain" "$arch" "$detail" >>"$report"
+                ;;
+            1)
+                printf '%s\t%s\t%s\tfailed\t%s\n' "$area" "$chain" "$arch" "$detail,boundary-no-longer-exact" >>"$report"
+                failures=$((failures + 1))
+                ;;
+            *)
+                printf '%s\t%s\t%s\tno-verdict\t%s\n' "$area" "$chain" "$arch" "$detail,boundary-evidence-unavailable" >>"$report"
+                without_verdict=$((without_verdict + 1))
+                ;;
+        esac
         continue
     fi
     [[ $action == run ]] || { echo "validate-section6.sh: unknown matrix action $action" >&2; exit 2; }

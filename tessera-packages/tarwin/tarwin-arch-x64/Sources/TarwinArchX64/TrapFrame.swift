@@ -50,8 +50,8 @@ public struct X64TrapFrame: ~Copyable {
     unsafe bytes.baseAddress!.load(fromByteOffset: offset, as: UInt64.self)
   }
 
-  // Invariant: Only `setCallResults` calls this, with `X64TrapLayout`
-  // register offsets below `X64TrapLayout.allocationSize`, which the
+  // Invariant: Only the validated frame-mutation methods call this, with
+  // `X64TrapLayout` offsets below `X64TrapLayout.allocationSize`, which the
   // initializer checked against `bytes.count` together with a non-nil,
   // 64-byte-aligned base.
   @_semantics("tarwin.context.any")
@@ -100,7 +100,8 @@ public struct X64TrapFrame: ~Copyable {
 
   /// Update the four syscall result registers exactly as §10.2 requires:
   /// rax status, rdx detail, rsi and rdi values.  No other frame mutation is
-  /// offered by this bounded interface.
+  /// offered by the system-call interface itself; the kernel debugger's
+  /// explicit stopped-frame writes are below.
   @discardableResult
   @_semantics("tarwin.context.any")
   public mutating func setCallResults(status: UInt64, detail: UInt64, value0: UInt64, value1: UInt64) -> Bool {
@@ -109,6 +110,72 @@ public struct X64TrapFrame: ~Copyable {
     storeWord(X64TrapLayout.rdx, detail)
     storeWord(X64TrapLayout.rsi, value0)
     storeWord(X64TrapLayout.rdi, value1)
+    return true
+  }
+
+  /// RFLAGS bits a debugger may change in a stopped frame: the arithmetic
+  /// condition bits, trap flag, interrupt-enable, direction and resume flag.
+  /// IOPL, nested-task, virtual-8086 and the processor's feature/reporting
+  /// bits are part of the frame's protection shape and must remain exactly as
+  /// the exception saved them.
+  @_semantics("tarwin.context.any")
+  private static var debuggerWritableFlags: UInt64 {
+    (1 << 0) | (1 << 2) | (1 << 4) | (1 << 6) | (1 << 7) | (1 << 8)
+      | (1 << 9) | (1 << 10) | (1 << 11) | (1 << 16)
+  }
+
+  /// Write one stopped general register for the kernel debugger. Index seven
+  /// is the interrupted stack pointer and receives the same canonical-half
+  /// validation as `setDebuggerStackPointer`.
+  @discardableResult
+  @_semantics("tarwin.context.any")
+  public mutating func setDebuggerRegister(_ index: Int, _ value: UInt64, la57: Bool) -> Bool {
+    guard index >= 0, index < 16 else { return false }
+    if index == 7 { return setDebuggerStackPointer(value, la57: la57) }
+    storeWord(index * 8, value)
+    return true
+  }
+
+  /// Set the stopped frame's interrupted stack pointer. A user frame may
+  /// resume only in the canonical low user half and a kernel frame only in
+  /// the canonical kernel half; x86 does not impose a universal stack
+  /// alignment at an arbitrary interrupted instruction.
+  @discardableResult
+  @_semantics("tarwin.context.any")
+  public mutating func setDebuggerStackPointer(_ value: UInt64, la57: Bool) -> Bool {
+    let valid = isUserException
+      ? x64CanonicalUserAddress(value, la57: la57)
+      : x64CanonicalKernelAddress(value, la57: la57)
+    guard valid else { return false }
+    storeWord(X64TrapLayout.rsp, value)
+    return true
+  }
+
+  /// Set the stopped frame's interrupted program counter. x64 instructions
+  /// have no uniform alignment, but the resume address must be canonical for
+  /// the privilege level the frame will return to.
+  @discardableResult
+  @_semantics("tarwin.context.any")
+  public mutating func setDebuggerProgramCounter(_ value: UInt64, la57: Bool) -> Bool {
+    let valid = isUserException
+      ? x64CanonicalUserAddress(value, la57: la57)
+      : x64CanonicalKernelAddress(value, la57: la57)
+    guard valid else { return false }
+    storeWord(X64TrapLayout.rip, value)
+    return true
+  }
+
+  /// Write debugger-controlled RFLAGS bits while preserving every protection
+  /// and processor-state bit the exception saved. Bit one must remain the
+  /// architectural one. This is where a debug image arms or clears TF for a
+  /// single-step; x64 has no separate monitor control register for stepping.
+  @discardableResult
+  @_semantics("tarwin.context.any")
+  public mutating func setDebuggerFlags(_ value: UInt64) -> Bool {
+    guard value & 2 == 2 else { return false }
+    let fixedMask = ~Self.debuggerWritableFlags
+    guard value & fixedMask == flags & fixedMask else { return false }
+    storeWord(X64TrapLayout.rflags, value)
     return true
   }
 

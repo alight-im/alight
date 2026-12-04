@@ -347,6 +347,8 @@ Converted: `ApplicationPolicy` (`NetworkAuthority`: proof that the caller
 presented the boot resource directory's Network resource, split from the
 unconverted worker surface, NET-087), `UdpErrors` (the UDP fatal,
 extended-error and path-MTU classification of ICMP errors, NET-088),
+`EthernetInput` (`EthernetFrameView`: inline link addresses, EtherType,
+tag and payload offset of one frame, read in place, NET-089),
 `NetBytes` (packet views, addresses), `TimerQueue` (`TimerHeap`
 in owner-supplied storage), `Sha256` (streaming digest and HMAC), `Ipv4`,
 `Ipv6Chain`, `Datagram` (UDP decode), `Rss`, `Pacing`, `AccEcn`,

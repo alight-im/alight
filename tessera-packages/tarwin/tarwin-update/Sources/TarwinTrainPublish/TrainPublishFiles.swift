@@ -81,6 +81,31 @@ public struct TrainDirectory: TrainPublishSink {
     open = nil
   }
 
+  public mutating func withdrawTrain() -> Bool {
+    abandon()
+    let manager = FileManager.default
+    for name in ["TRAIN-A.MAN", "TRAIN-B.MAN"] {
+      guard let file = location(name) else { return false }
+      if manager.fileExists(atPath: file.path) {
+        do { try manager.removeItem(at: file) } catch { return false }
+      }
+    }
+    var isDirectory = ObjCBool(false)
+    guard manager.fileExists(atPath: directory.path, isDirectory: &isDirectory) else { return true }
+    guard isDirectory.boolValue,
+      let names = try? manager.contentsOfDirectory(atPath: directory.path)
+    else { return false }
+    for name in names where isTrainEditionDirectoryName(name) {
+      guard let edition = location(name) else { return false }
+      var directoryEntry = ObjCBool(false)
+      guard manager.fileExists(atPath: edition.path, isDirectory: &directoryEntry),
+        directoryEntry.boolValue
+      else { continue }
+      do { try manager.removeItem(at: edition) } catch { return false }
+    }
+    return true
+  }
+
   public mutating func begin(_ path: String) -> Bool {
     abandon()
     guard let final = location(path) else { return false }
@@ -131,4 +156,16 @@ public struct TrainDirectory: TrainPublishSink {
       return rename(partial.path, final.path) == 0
     } catch { return false }
   }
+}
+
+/// Whether `name` is exactly one edition directory's name: `FROM-` and the
+/// root as 64 lowercase hexadecimal digits. Other entries of a publication
+/// directory are not the publisher's to remove.
+private func isTrainEditionDirectoryName(_ name: String) -> Bool {
+  let bytes = Array(name.utf8)
+  guard bytes.count == 5 + 64, bytes.starts(with: Array("FROM-".utf8)) else { return false }
+  for byte in bytes[5...] {
+    guard (byte >= 0x30 && byte <= 0x39) || (byte >= 0x61 && byte <= 0x66) else { return false }
+  }
+  return true
 }

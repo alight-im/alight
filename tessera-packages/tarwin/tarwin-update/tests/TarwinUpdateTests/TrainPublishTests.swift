@@ -31,6 +31,9 @@ struct PublishedObjects: TrainPublishSink {
   var order: [String] = []
   /// Refuse the object with this path.
   var refuses: String?
+  /// How many objects had become visible when each withdrawal ran.
+  var withdrawals: [Int] = []
+  var withdrawalRefused = false
   private var open: (path: String, bytes: [UInt8])?
 
   mutating func begin(_ path: String) -> Bool {
@@ -55,6 +58,15 @@ struct PublishedObjects: TrainPublishSink {
     guard path != refuses, let bytes = objects[existing] else { return false }
     objects[path] = bytes
     order.append(path)
+    return true
+  }
+  mutating func withdrawTrain() -> Bool {
+    guard !withdrawalRefused else { return false }
+    withdrawals.append(order.count)
+    objects = objects.filter { path, _ in
+      if path == "TRAIN-A.MAN" || path == "TRAIN-B.MAN" { return false }
+      return !path.hasPrefix("FROM-")
+    }
     return true
   }
 }
@@ -367,6 +379,55 @@ private final class ReleaseWorld {
     }
     #expect(train.deltaBases == [world.baseRoot])
     #expect(world.sink.objects.keys.filter { $0.contains("/") }.count == 6)
+  }
+
+  @Test func aPublicationWithoutADeltaWithdrawsTheStaleEditionBeforeReplacingTheTrain() {
+    // Publishing over an earlier publication must not leave that train's
+    // delta manifest beside this train's boot sets: a device holding the
+    // base would accept the signed manifest and then refuse the new boot
+    // set for ever. The edition is absent instead, and §29.1's whole image
+    // is what the device takes.
+    let world = ReleaseWorld()
+    guard case .published = world.publish() else {
+      Issue.record("first train not published")
+      return
+    }
+    let edition = trainEditionDirectory(from: world.baseRoot) + "/"
+    #expect(world.sink.objects.keys.contains { $0.hasPrefix(edition) })
+    #expect(world.sink.withdrawals == [0])
+
+    // Republish the train with new boot sets but no delta from the base.
+    world.release.bootSetA = world.bootSet(slot: "A", securityVersion: 10)
+    world.release.bootSetB = world.bootSet(slot: "B", securityVersion: 10)
+    let visibleBefore = world.sink.order.count
+    guard case .published = world.publish(bases: [RamDisk]()) else {
+      Issue.record("second train not published")
+      return
+    }
+    #expect(world.sink.withdrawals == [0, visibleBefore])
+    #expect(world.sink.objects.keys.allSatisfy { !$0.hasPrefix(edition) })
+
+    let update = world.update(running: .a, inactive: RamDisk(world.baseDisk.live))
+    #expect(update.step == .complete)
+    #expect(update.result == .installed(slot: .b, path: .softReboot))
+    #expect(update.root == world.targetRoot)
+    #expect(update.imageBytes == world.sink.objects["IMAGE-B.TDL"]!.count)
+    #expect(update.requests.first?.contains("/FROM-") == true)
+    #expect(update.requests.contains { $0 == "/trains/next/TRAIN-B.MAN" })
+  }
+
+  @Test func aPublicationThatCannotWithdrawTheEarlierTrainChangesNothing() {
+    let world = ReleaseWorld()
+    guard case .published = world.publish() else {
+      Issue.record("first train not published")
+      return
+    }
+    let before = world.sink.objects
+    world.sink.withdrawalRefused = true
+    world.release.bootSetA = world.bootSet(slot: "A", securityVersion: 10)
+    world.release.bootSetB = world.bootSet(slot: "B", securityVersion: 10)
+    #expect(world.publish(bases: [RamDisk]()) == .refused(.withdraw))
+    #expect(world.sink.objects == before)
   }
 
   @Test func anEditionsManifestsBecomeVisibleAfterEverythingTheyName() {

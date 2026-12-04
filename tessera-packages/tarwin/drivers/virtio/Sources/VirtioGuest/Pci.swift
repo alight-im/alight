@@ -98,8 +98,8 @@ public func discoverVirtioPci(_ bytes: [UInt8], _ bars: [UInt64], _ deviceType: 
 // Accessors are relative to common_cfg with ordered little-endian accesses
 // of exactly the supplied width, serialized across selector transactions.
 public func negotiatePci(
-  _ bits: UInt32, _ read: (UInt32, UInt32) -> UInt32, _ write: (UInt32, UInt32, UInt32) -> Void,
-  _ resetTimedOut: () -> Bool
+  _ bits: UInt64, _ read: (UInt32, UInt32) -> UInt32, _ write: (UInt32, UInt32, UInt32) -> Void,
+  deviceBitsForOffered: ((UInt64) -> UInt64)? = nil, _ resetTimedOut: () -> Bool
 ) -> MmioFeatures {
   write(20, 1, 0)
   while read(20, 1) != 0 { if resetTimedOut() { return .unavailable } }
@@ -108,7 +108,9 @@ public func negotiatePci(
   write(0, 4, 0)
   let low = read(4, 4)
   write(0, 4, 1)
-  let features = isolatedSplitFeatures((UInt64(read(4, 4)) << 32) | UInt64(low), bits)
+  let offered = (UInt64(read(4, 4)) << 32) | UInt64(low)
+  let features = isolatedSplitFeatures(
+    offered, deviceBitsForOffered.map { $0(offered) } ?? bits)
   if features == 0 {
     write(20, 1, 0x83)
     return .unavailable

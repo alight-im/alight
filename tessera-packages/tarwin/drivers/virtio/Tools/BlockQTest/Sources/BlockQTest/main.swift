@@ -218,7 +218,7 @@ struct DeviceTransport {
 }
 func transport(
   _ q: QTest, _ machine: Machine, type: UInt16, instance: Int = 0,
-  supported: UInt32, queues: [QueueMemory]
+  supported: UInt64, queues: [QueueMemory]
 ) throws -> DeviceTransport {
   if machine == .x64 {
     return try pciTransport(q, type: type, instance: instance, supported: supported, queues: queues)
@@ -234,7 +234,9 @@ func transport(
   let expiry = ContinuousClock.now + .seconds(2)
   guard
     case .negotiated(let features) = negotiateMmio(
-      UInt32(type), supported, read, write, { .now >= expiry })
+      UInt32(type), supported, read, write,
+      deviceBitsForOffered: type == 1 ? { NetConfiguration.deviceBits(offered: $0) } : nil,
+      { .now >= expiry })
   else { throw q.error ?? Failure("MMIO feature negotiation failed") }
   for (index, mem) in queues.enumerated() {
     try q.require(installSplitQueue(UInt32(index), mem, read, write), "Queue installation failed")
