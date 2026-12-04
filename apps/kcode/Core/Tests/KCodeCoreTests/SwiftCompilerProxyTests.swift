@@ -96,6 +96,26 @@ struct SwiftCompilerProxyTests {
     #expect(transformed.contains(hostInclude.path))
   }
 
+  @Test func nonAppleHostCompilesLoseDarwinWhileAppleHostCompilesKeepIt() {
+    let arguments = [
+      "-target", "x86_64-unknown-linux-gnu",
+      "-Xfrontend", "-import-module", "-Xfrontend", "Darwin",
+      "-import-module", "Darwin",
+      "-Xfrontend", "-import-module", "-Xfrontend", "FoundationXML",
+    ]
+
+    let nonAppleHost = SwiftCompilerProxy.strippingTargetOnlyArguments(
+      arguments, moduleDirectories: [targetModuleDirectory()], hostSupportsDarwinModule: false)
+    #expect(!nonAppleHost.contains("Darwin"))
+    #expect(!nonAppleHost.contains("FoundationXML"))
+    #expect(nonAppleHost.contains("x86_64-unknown-linux-gnu"))
+
+    let appleHost = SwiftCompilerProxy.strippingTargetOnlyArguments(
+      arguments, moduleDirectories: [targetModuleDirectory()], hostSupportsDarwinModule: true)
+    #expect(appleHost.contains("Darwin"))
+    #expect(!appleHost.contains("FoundationXML"))
+  }
+
   @Test func atomicsTargetCompilesDoNotImportFoundationPiecesImplicitly() {
     let transformed = SwiftCompilerProxy.transformArguments(
       [

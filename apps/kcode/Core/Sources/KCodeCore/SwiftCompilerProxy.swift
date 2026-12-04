@@ -186,6 +186,19 @@ public enum SwiftCompilerProxy {
     }
   }
 
+  /// Whether host compilers can import the Darwin module. Apple platforms
+  /// carry it in their toolchain; Linux, Windows, Android and web hosts do
+  /// not. A cross build toward an Apple target still imports Darwin into the
+  /// destination compile, but the same forced import must not reach the host
+  /// tools SwiftPM compiles for those non-Apple hosts.
+  static var hostSupportsDarwinModule: Bool {
+    #if canImport(Darwin)
+    true
+    #else
+    false
+    #endif
+  }
+
   /// Rewrites target-platform compile triples and removes target-only KiOS
   /// flags from host compiles. A target compile is one whose final `-target`
   /// is the destination triple; SwiftPM's native engine may first plan it at
@@ -333,6 +346,20 @@ public enum SwiftCompilerProxy {
     module == "FoundationNetworking" || module == "FoundationXML"
   }
 
+  /// Whether an implicit compatibility import belongs only to the target
+  /// compile when a host compile is being stripped. Networking and XML are
+  /// always target-owned here because host tools use their own toolchain's
+  /// Foundation layout. Darwin is target-owned only when the host cannot
+  /// import it; on an Apple host the same module is already part of the
+  /// host's Foundation compile surface.
+  static func targetOnlyImplicitFoundationModule(
+    _ module: String?,
+    hostSupportsDarwinModule: Bool
+  ) -> Bool {
+    if implicitlyImportedFoundationModule(module) { return true }
+    return module == "Darwin" && !hostSupportsDarwinModule
+  }
+
   /// Whether the arguments already alias `CryptoKit` to another module.
   static func aliasesCryptoKit(_ arguments: [String]) -> Bool {
     for index in arguments.indices.dropLast()
@@ -344,11 +371,13 @@ public enum SwiftCompilerProxy {
 
   /// Removes the compile and link surface that belongs only to the target's
   /// KiOS module set. The open-source Foundation's `Darwin` implicit import
-  /// deliberately stays: host Apple compiles use Apple's Foundation, whose
-  /// surface includes the same Darwin symbols.
+  /// stays for host compiles on Apple platforms, whose Foundation surface
+  /// includes the same Darwin symbols, and is removed on non-Apple hosts,
+  /// whose toolchains have no Darwin module.
   static func strippingTargetOnlyArguments(
     _ arguments: [String],
-    moduleDirectories: [URL]
+    moduleDirectories: [URL],
+    hostSupportsDarwinModule: Bool = Self.hostSupportsDarwinModule
   ) -> [String] {
     let modulePaths = moduleDirectories.map { $0.standardizedFileURL.path }
     func insideModuleSet(_ path: String) -> Bool {
@@ -390,9 +419,12 @@ public enum SwiftCompilerProxy {
       } else if argument == "-Xcc", next == "-fmodule-map-file", let next2, insideModuleSet(next2) {
         index += 3
       } else if argument == "-Xfrontend", next == "-import-module", next2 == "-Xfrontend",
-         implicitlyImportedFoundationModule(next3) {
+         targetOnlyImplicitFoundationModule(
+          next3, hostSupportsDarwinModule: hostSupportsDarwinModule) {
         index += 4
-      } else if argument == "-import-module", implicitlyImportedFoundationModule(next) {
+      } else if argument == "-import-module",
+                targetOnlyImplicitFoundationModule(
+                  next, hostSupportsDarwinModule: hostSupportsDarwinModule) {
         index += 2
       } else if argument == "-I", let next, insideModuleSet(next) {
         index += 2

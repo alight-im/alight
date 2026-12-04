@@ -1,13 +1,13 @@
 #!/bin/bash
 # Run the section 6 end-to-end validations as one matrix on one snapshot of
-# the tree: the boot-boundary boots of run.sh, tarboot's section 6.2/6.6
-# handoff scenarios, the section 6.3/6.5 slot scenarios, the soft-reboot
-# probe of section 6.4 rule 3, and the recovery boot-set probe of section
-# 6.5 rule 4.
+# the tree: the bootless direct-kernel artifact check, the boot-boundary
+# boots of run.sh, tarboot's section 6.2/6.6 handoff scenarios, the section
+# 6.3/6.5 slot scenarios, the soft-reboot probe of section 6.4 rule 3, and
+# the recovery boot-set probe of section 6.5 rule 4.
 #
 #   validate-section6.sh <work directory> [--print-plan] [--only=<area>[,<area>...]] [aarch64|x64|rv64]...
 #
-# Areas are `boot-chain`, `handoff`, `slots`, `soft-reboot` and `recovery`.
+# Areas are `composition`, `boot-chain`, `handoff`, `slots`, `soft-reboot` and `recovery`.
 # With no architecture or area, everything the matrix names runs. The report is
 # <work directory>/section6-validation.tsv: one row per matrix entry, with
 # `passed`, `failed`, `no-verdict` or `implementation-boundary` as its
@@ -30,7 +30,7 @@ arguments=("$@")
 print_plan=0
 architectures=()
 only=()
-areas=(boot-chain handoff slots soft-reboot recovery)
+areas=(composition boot-chain handoff slots soft-reboot recovery)
 for argument in "${arguments[@]}"; do
     case "$argument" in
         --print-plan) print_plan=1;;
@@ -56,6 +56,9 @@ done
 # while x64 machines validate the UEFI chain.
 plan() {
     cat <<'MATRIX'
+composition	kernel	aarch64	run	direct-kernel-artifacts
+composition	kernel	x64	run	direct-kernel-artifacts
+composition	kernel	rv64	run	direct-kernel-artifacts
 boot-chain	qemu	aarch64	run	boundary-boots
 boot-chain	qemu	x64	run	boundary-boots
 boot-chain	qemu	rv64	run	boundary-boots
@@ -219,6 +222,13 @@ run_row() {  # <area> <chain> <architecture> <detail>
     log=$step/log
     mkdir -p "$step"
     case "$area/$chain" in
+        composition/kernel)
+            script=check-composition-boundaries.sh
+            echo "== composition kernel $arch"
+            code=0
+            run env "TARWIN_E2E_TOOLS=$tools" \
+                bash "$here/$script" "$step/work" "$arch" >"$log" 2>&1 || code=$?
+            ;;
         boot-chain/qemu)
             script=run.sh
             echo "== boot-chain qemu $arch"

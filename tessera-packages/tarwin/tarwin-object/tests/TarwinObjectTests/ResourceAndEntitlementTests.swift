@@ -34,6 +34,7 @@ final class ResourceAndEntitlementTests: XCTestCase {
     guard var directory = ResourceDirectory(slots: storage) else { return XCTFail() }
     XCTAssertEqual(directory.register(launch.pointee, kind: .launch), .created)
     XCTAssertEqual(directory.register(second.pointee, kind: .launch), .duplicate)
+    XCTAssertEqual(directory.register(launch.pointee, kind: .debug), .duplicate)
     XCTAssertEqual(directory.register(wrong.pointee, kind: .debug), .wrongType)
     XCTAssertTrue(directory.authorizes(launch.pointee, kind: .launch))
     XCTAssertFalse(directory.authorizes(launch.pointee, kind: .debug))
@@ -45,7 +46,7 @@ final class ResourceAndEntitlementTests: XCTestCase {
       clock.deallocate()
     }
     XCTAssertEqual(directory.register(clock.pointee, kind: .clock), .sealed)
-    XCTAssertTrue(directory.remove(launch.pointee))
+    XCTAssertTrue(directory.remove(launch.pointee, kind: .launch))
     XCTAssertFalse(directory.authorizes(launch.pointee, kind: .launch))
   }
 

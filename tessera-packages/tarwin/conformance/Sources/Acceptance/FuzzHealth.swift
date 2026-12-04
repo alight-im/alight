@@ -187,6 +187,11 @@ func suiteVerdict(root: String, ref: Reference, key: String, collection: UUID) -
       root: root, ref: ref, key: key, collection: collection,
       health: storageCoverageHealth(root: root, ref: ref, key: key, collection: collection))
   }
+  if securityBehaviorNames[key] != nil {
+    return coverageVerdict(
+      root: root, ref: ref, key: key, collection: collection,
+      health: securityCoverageHealth(root: root, ref: ref, key: key, collection: collection))
+  }
   if loaderBehaviorNames[key] != nil {
     return coverageVerdict(
       root: root, ref: ref, key: key, collection: collection,
