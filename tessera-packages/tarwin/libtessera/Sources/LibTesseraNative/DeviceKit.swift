@@ -82,6 +82,92 @@ public struct DmaBuffer: Equatable, Sendable {
   }
 }
 
+/// One MMIO aperture in a DeviceRoot node record.
+public struct DeviceRootAperture: Equatable, Sendable {
+  public var base: UInt64
+  public var length: UInt64
+  public var frameBuffer: Bool
+  public init(base: UInt64, length: UInt64, frameBuffer: Bool) {
+    self.base = base
+    self.length = length
+    self.frameBuffer = frameBuffer
+  }
+}
+
+/// A hardware location in a DeviceRoot node record.
+public enum DeviceRootLocation: Equatable, Sendable {
+  case pci(segment: UInt16, requester: UInt16)
+  case firmware(UInt64)
+}
+
+/// One hardware-registry node as decoded from the fixed record of DV-123.
+public struct DeviceRootNode: Equatable, Sendable {
+  public var id: UInt64
+  public var parent: UInt64
+  public var location: DeviceRootLocation
+  public var stableHigh: UInt64
+  public var stableLow: UInt64
+  public var identity: UInt64
+  public var deviceClass: UInt32
+  public var group: UInt64?
+  public var mmio: [DeviceRootAperture]
+  public var wiredInterrupts: Int
+  public var powerStates: UInt32
+  public var wakeCapable: Bool
+}
+
+/// One hardware-registry event as decoded from the fixed record of DV-123.
+public enum DeviceRootEvent: Equatable, Sendable {
+  case orderlyRemoval(node: UInt64)
+  case surpriseRemoval(node: UInt64)
+  case addition(DeviceRootNode)
+}
+
+/// What `DeviceRoot.change` says the caller must read.
+public enum DeviceRootChangeKind: UInt64, Sendable {
+  case unchanged = 0
+  case snapshot = 1
+  case changes = 2
+}
+
+/// The summary `DeviceRoot.change` answers.
+public struct DeviceRootChange: Equatable, Sendable {
+  public var kind: DeviceRootChangeKind
+  public var revision: UInt64
+  public var count: Int
+}
+
+/// Decode one node record at `base` of `words`. The kernel owns the wire;
+/// a malformed kind or count is kernel state corruption, not user input.
+@inline(__always)
+private func deviceRootNode(_ words: [UInt64], at base: Int) throws(TesseraError) -> DeviceRootNode {
+  guard words[base] == 1, words[base + 11] <= 16 else { throw TesseraError(.badState) }
+  let location: DeviceRootLocation
+  switch words[base + 3] {
+  case 1:
+    location = .pci(segment: UInt16(words[base + 4]), requester: UInt16(words[base + 5]))
+  case 2:
+    location = .firmware(words[base + 4])
+  default:
+    throw TesseraError(.badState)
+  }
+  let count = Int(words[base + 11])
+  var mmio: [DeviceRootAperture] = []
+  mmio.reserveCapacity(count)
+  for index in 0..<count {
+    let at = base + 16 + index * 3
+    mmio.append(
+      DeviceRootAperture(
+        base: words[at], length: words[at + 1], frameBuffer: words[at + 2] & 1 != 0))
+  }
+  return DeviceRootNode(
+    id: words[base + 1], parent: words[base + 2], location: location,
+    stableHigh: words[base + 6], stableLow: words[base + 7], identity: words[base + 8],
+    deviceClass: UInt32(words[base + 9]), group: words[base + 10] == 0 ? nil : words[base + 10],
+    mmio: mmio, wiredInterrupts: Int(words[base + 12]), powerStates: UInt32(words[base + 13]),
+    wakeCapable: words[base + 14] & 1 != 0)
+}
+
 /// Bounds of the device bank's wire, as the kernel enforces them.
 public enum DeviceWire {
   /// Register ranges one slot can publish.
@@ -97,6 +183,77 @@ public enum DeviceWire {
 }
 
 extension LibTessera {
+  /// `DeviceRoot.createSlot(root, node, driver)`: the slot handle installed
+  /// in this process's table. The manager grants it through the driver's
+  /// bootstrap channel; there is no second grant call (DV-122, DV-123).
+  public mutating func deviceRootCreateSlot(
+    _ root: Handle, node: UInt64, driver: Handle
+  ) throws(TesseraError) -> Handle {
+    Handle(raw: try call(TarwinCall.deviceRootCreateSlot, root.raw, node, driver.raw).first)
+  }
+
+  /// `DeviceRoot.change(root, after)`. Pass the last registry revision
+  /// consumed, or nil to request a snapshot.
+  public mutating func deviceRootChange(
+    _ root: Handle, after revision: UInt64? = nil
+  ) throws(TesseraError) -> DeviceRootChange {
+    let result = try call(TarwinCall.deviceRootChange, root.raw, revision ?? .max)
+    guard let kind = DeviceRootChangeKind(rawValue: result.detail) else {
+      throw TesseraError(.badState)
+    }
+    return DeviceRootChange(kind: kind, revision: result.first, count: Int(result.second))
+  }
+
+  /// `DeviceRoot.snapshotNode`: read and decode one node record of exactly
+  /// `revision`. `BadState` means the registry moved; ask `deviceRootChange`
+  /// again rather than mixing records of two revisions.
+  public mutating func deviceRootSnapshotNode(
+    _ root: Handle, revision: UInt64, index: Int
+  ) throws(TesseraError) -> DeviceRootNode {
+    guard index >= 0 else { throw TesseraError(.invalidArgument) }
+    var words = [UInt64](repeating: 0, count: 64)
+    var outcome: Result<CallResult, TesseraError>!
+    words.withUnsafeMutableBufferPointer { output in
+      do {
+        outcome = .success(
+          try call(
+            TarwinCall.deviceRootSnapshotNode, root.raw, revision, UInt64(index),
+            address(output.baseAddress)))
+      } catch {
+        outcome = .failure(error as! TesseraError)
+      }
+    }
+    _ = try outcome.get()
+    return try deviceRootNode(words, at: 0)
+  }
+
+  /// `DeviceRoot.changeEvent`: read and decode one event record of exactly
+  /// `revision`, with the same no-mixed-revisions rule as a snapshot node.
+  public mutating func deviceRootChangeEvent(
+    _ root: Handle, revision: UInt64, index: Int
+  ) throws(TesseraError) -> DeviceRootEvent {
+    guard index >= 0 else { throw TesseraError(.invalidArgument) }
+    var words = [UInt64](repeating: 0, count: 66)
+    var outcome: Result<CallResult, TesseraError>!
+    words.withUnsafeMutableBufferPointer { output in
+      do {
+        outcome = .success(
+          try call(
+            TarwinCall.deviceRootChangeEvent, root.raw, revision, UInt64(index),
+            address(output.baseAddress)))
+      } catch {
+        outcome = .failure(error as! TesseraError)
+      }
+    }
+    _ = try outcome.get()
+    switch words[0] {
+    case 1: return .orderlyRemoval(node: words[1])
+    case 2: return .surpriseRemoval(node: words[1])
+    case 3: return try .addition(deviceRootNode(words, at: 2))
+    default: throw TesseraError(.badState)
+    }
+  }
+
   /// One inventory call. A `Handle` is one 64-bit word, so the kernel writes
   /// the caller's handles in place. A destination larger than the kernel
   /// ever fills is offered only up to `bound`.

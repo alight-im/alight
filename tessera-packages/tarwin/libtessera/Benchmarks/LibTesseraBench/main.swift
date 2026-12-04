@@ -16,6 +16,23 @@ struct CountingGate: NativeGate {
   var sum: UInt64 = 0
   mutating func enter(number: UInt64, registers: CallRegisters) -> CallResult {
     sum &+= number &+ registers[0]
+    if number == TarwinCall.deviceRootSnapshotNode || number == TarwinCall.deviceRootChangeEvent {
+      let event = number == TarwinCall.deviceRootChangeEvent
+      let count = event ? 66 : 64
+      if let words = UnsafeMutablePointer<UInt64>(bitPattern: UInt(registers[3])) {
+        for index in 0..<count { words[index] = 0 }
+        let base = event ? 2 : 0
+        if event { words[0] = 3 }
+        words[base] = 1
+        words[base + 3] = 2
+        words[base + 11] = 16
+        for aperture in 0..<16 {
+          let at = base + 16 + aperture * 3
+          words[at] = UInt64(aperture)
+          words[at + 1] = 4096
+        }
+      }
+    }
     return CallResult(first: 1)
   }
 }
@@ -52,6 +69,26 @@ measure("wide call, 7 words (Timer.setPeriodic)", iterations: iterations) { i in
 // A call that exchanges a fixed record keeps it in its own stack frame.
 measure("record call (Handle.info)", iterations: iterations) { i in
   _ = try? tessera.handleInfo(Handle(raw: UInt64(i) | 1))
+}
+
+// A DeviceRoot record is the largest fixed record this library decodes:
+// sixteen apertures, with no input of variable size.
+do {
+  let root = Handle(raw: 0x31)
+  var decoded = 0
+  measure("DeviceRoot.change summary", iterations: iterations) { _ in
+    decoded &+= (try? tessera.deviceRootChange(root).count) ?? 0
+  }
+  measure("DeviceRoot.snapshotNode, 16 apertures", iterations: 500_000) { i in
+    decoded &+= (try? tessera.deviceRootSnapshotNode(root, revision: 1, index: i).mmio.count) ?? 0
+  }
+  measure("DeviceRoot.changeEvent, 16 apertures", iterations: 500_000) { i in
+    if case .addition(let node)? = try? tessera.deviceRootChangeEvent(root, revision: 1, index: i)
+    {
+      decoded &+= node.mmio.count
+    }
+  }
+  precondition(decoded != 0)
 }
 
 // Process.launch marshals its options and every initial handle: linear in
