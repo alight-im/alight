@@ -93,11 +93,33 @@ public struct LiveSnapshots: Sendable {
     return .retired(root)
   }
 
+  /// The entry of a live snapshot, when one is held. A root names at most
+  /// one entry: a train can carry the same system image again, and the
+  /// processes already running from it are uses of the same snapshot.
+  func liveIndex(of root: Digest256) -> Int? {
+    for i in 0..<LiveSnapshots.capacity where entries[i].live && entries[i].root == root {
+      return i
+    }
+    return nil
+  }
+
   /// Make `root` the snapshot new processes start from.
   public mutating func activate(_ root: Digest256) -> SnapshotActivation {
     guard !root.isZero else { return .full }
     if entries[current].root == root { return .alreadyCurrent }
     let old = current
+    if let existing = liveIndex(of: root) {
+      // A roll-forward train can carry an image already in use. The
+      // processes running from it are current again through their existing
+      // bindings; no second entry (and later no second retirement) is made
+      // for the same snapshot.
+      current = existing
+      guard entries[old].users == 0 else { return .activated(retired: nil) }
+      let retired = entries[old].root
+      entries[old].live = false
+      entries[old].root = .zero
+      return .activated(retired: retired)
+    }
     if entries[old].users == 0 {
       // Nothing runs from the old snapshot: its entry is reused in place.
       let retired = entries[old].root
@@ -167,8 +189,11 @@ public func activateSystemSnapshot<P: LiveActivationPlatform & ~Copyable>(
   guard path == .liveActivation else { return .notEligible }
   let root = manifest.targetRoot
   if snapshots.currentRoot == root { return .activated }
-  // A full table is found before anything is measured or mounted.
-  guard snapshots.liveCount < LiveSnapshots.capacity || !snapshotInUse(snapshots) else {
+  // A full table is found before anything is measured or mounted. Reactivating
+  // a root the table already holds needs no new entry even when it is full.
+  let reusesLiveEntry = snapshots.liveIndex(of: root) != nil
+  guard reusesLiveEntry || snapshots.liveCount < LiveSnapshots.capacity || !snapshotInUse(snapshots)
+  else {
     return .refused
   }
   // TRFS measures a system root before mounting it. Once PCR 11 may have been

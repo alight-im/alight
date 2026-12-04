@@ -104,6 +104,51 @@ func served(_ images: borrowing ModelImages, _ root: Digest256) -> [UInt8]? {
     #expect(!mounted && old == nil && new == initOfTarget)
   }
 
+  @Test func reactivatingAMountedSnapshotReusesItAndRetiresItOnce() {
+    let fixture = makeFixture(kernelChanged: false)
+    let live = LiveWorld(fixture)
+    #expect(live.world.install(fixture) == .installed(slot: .b, path: .liveActivation))
+    let baseApp = live.snapshots.bindNewProcess()
+    var images = live.images(
+      bootRoot: fixture.baseRoot,
+      services: ModelServices(bindings: [live.snapshots.bindNewProcess()]))
+    #expect(
+      activateSystemSnapshot(
+        manifest: fixture.decoded, path: .liveActivation, snapshots: &live.snapshots,
+        platform: &images) == .activated)
+    let targetApp = live.snapshots.bindNewProcess()
+
+    // Roll forward to the image the machine booted from, then forward to
+    // the train's image again. Both applications already run from those
+    // snapshots; each reactivation reuses the mounted snapshot rather than
+    // making another logical copy of it.
+    var back = fixture
+    back.remanifest {
+      $0.baseRoot = fixture.targetRoot
+      $0.targetRoot = fixture.baseRoot
+    }
+    #expect(
+      activateSystemSnapshot(
+        manifest: back.decoded, path: .liveActivation, snapshots: &live.snapshots,
+        platform: &images) == .activated)
+    #expect(live.snapshots.isCurrent(baseApp))
+    #expect(!live.snapshots.isCurrent(targetApp))
+    #expect(
+      activateSystemSnapshot(
+        manifest: fixture.decoded, path: .liveActivation, snapshots: &live.snapshots,
+        platform: &images) == .activated)
+    #expect(live.snapshots.isCurrent(targetApp))
+    #expect(!live.snapshots.isCurrent(baseApp))
+
+    // When the last process leaves the boot image it is unmounted once,
+    // however many times it was activated while mounted.
+    #expect(images.releaseProcess(baseApp, in: &live.snapshots) == .retired(fixture.baseRoot))
+    let (baseMounted, mounted, target) = (
+      images.isMounted(fixture.baseRoot), images.mountedCount, served(images, fixture.targetRoot)
+    )
+    #expect(!baseMounted && mounted == 1 && target == initOfTarget)
+  }
+
   @Test func aSnapshotOnlyServicesRanFromIsUnmountedByTheirRestart() {
     let fixture = makeFixture(kernelChanged: false)
     let live = LiveWorld(fixture)

@@ -1419,7 +1419,7 @@ Measured on the reference devices of each train against the latest stable mainli
 | File metadata operations (create, look up, rename, delete) | ≥ 0.95× the faster of ext4 and btrfs |
 | iperf3 TCP throughput; netperf TCP_RR; UDP packets per second | ≥ 0.95× Linux |
 | SPEC CPU 2017 rate and speed (same compiler and options) | ≥ 0.99× Linux |
-| Building the corpus of TIR packages with `tirc` | ≥ 0.95× Linux |
+| Building the corpus of Tarwin's Swift packages with SwiftPM | ≥ 0.95× Linux |
 | Guest kernel build in a virtual machine | ≥ 0.95× KVM |
 | Idle and video-playback power on battery devices | ≤ Linux |
 | Interactive targets | Section 12.11 |

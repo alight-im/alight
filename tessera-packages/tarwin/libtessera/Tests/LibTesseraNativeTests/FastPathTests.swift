@@ -181,7 +181,9 @@ final class Epoch: RandomEpochSource {
       -> [UInt8]
     {
       var out = [UInt8](repeating: 0, count: 64)
-      try out.withUnsafeMutableBytes { try generator.fill($0, kernel: &tessera, epoch: epoch) }
+      try out.withUnsafeMutableBytes {
+        try generator.randomFill($0, kernel: &tessera, epoch: epoch)
+      }
       return out
     }
     let a = try draw(&generator, &tessera)
@@ -202,7 +204,9 @@ final class Epoch: RandomEpochSource {
     epoch.value = nil
     var out = [UInt8](repeating: 0xAB, count: 32)
     refused {
-      try out.withUnsafeMutableBytes { try generator.fill($0, kernel: &tessera, epoch: epoch) }
+      try out.withUnsafeMutableBytes {
+        try generator.randomFill($0, kernel: &tessera, epoch: epoch)
+      }
     }
     #expect(out.allSatisfy { $0 == 0 })
     #expect(seen.raw.count == 2)
@@ -221,8 +225,8 @@ final class Epoch: RandomEpochSource {
     }
     var one = ThreadRandom(), two = ThreadRandom()
     var a = [UInt8](repeating: 0, count: 32), b = [UInt8](repeating: 0, count: 32)
-    try a.withUnsafeMutableBytes { try one.fill($0, kernel: &tessera, epoch: epoch) }
-    try b.withUnsafeMutableBytes { try two.fill($0, kernel: &tessera, epoch: epoch) }
+    try a.withUnsafeMutableBytes { try one.randomFill($0, kernel: &tessera, epoch: epoch) }
+    try b.withUnsafeMutableBytes { try two.randomFill($0, kernel: &tessera, epoch: epoch) }
     #expect(a != b)
   }
 }

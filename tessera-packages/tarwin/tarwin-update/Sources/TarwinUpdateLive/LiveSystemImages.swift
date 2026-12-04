@@ -70,8 +70,8 @@ public struct LiveSystemImages<
   let storage: UnsafeMutableRawBufferPointer
   var volumes: InlineArray<16, TrfsVolume<M>?>
   var roots: InlineArray<16, Digest256>
-  /// Activations that hold each mount: a root activated again while
-  /// processes of an earlier activation still run from it is one mount.
+  /// One ownership count for each mount. Activating a root already mounted
+  /// makes the one mount current again; it is not another mount to retire.
   var holds: InlineArray<16, UInt32>
   public var measurements: Measure
   public var services: Services
@@ -161,12 +161,12 @@ public struct LiveSystemImages<
 
   public mutating func mountMeasured(_ root: Digest256) -> SnapshotMount {
     guard !root.isZero else { return .absent }
-    if let held = index(of: root) {
+    if index(of: root) != nil {
       // Mounted and pinned to this root already. It becomes the running
-      // image again, so the log records it again.
-      guard holds[held] < .max else { return .absent }
+      // image again, so the log records it again. The mount itself is one:
+      // retiring it once its last process has left unmounts it however many
+      // trains activated it while it was held.
       guard measurements.measureSystemRoot(expected: root, observed: root) else { return .failed }
-      holds[held] += 1
       return .mounted
     }
     guard let free = index(of: .zero) else { return .absent }

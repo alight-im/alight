@@ -313,6 +313,29 @@ for processes in [1_000, 1_000_000] {
   }
 }
 
+// Snapshot activation: reactivating roots already live scans only the fixed
+// table, whether two entries or all sixteen are in use.
+for mounted in [2, 16] {
+  var table = LiveSnapshots(bootRoot: base)
+  var pins: [SnapshotBinding] = [table.bindNewProcess()]
+  var roots = [base]
+  for index in 1..<mounted {
+    let root = [UInt8]("snapshot \(index)".utf8).withUnsafeBytes { SHA256.hash($0) }
+    guard case .activated = table.activate(root) else { preconditionFailure() }
+    roots.append(root)
+    pins.append(table.bindNewProcess())
+  }
+  measure("snapshot reactivation, \(mounted) live snapshots", units: 2_000_000, unit: "activation") {
+    var activated: UInt64 = 0
+    for round in 0..<2_000_000 {
+      if case .activated = table.activate(roots[round & 1]) { activated &+= 1 }
+    }
+    precondition(activated == 2_000_000)
+    return activated
+  }
+  withExtendedLifetime(pins) {}
+}
+
 // Change log check: per-entry cost at 52 and 3,400 entries (seventy years of trains).
 for count in [52, 3_400] {
   var text = "# Tarwin changes\n\n"

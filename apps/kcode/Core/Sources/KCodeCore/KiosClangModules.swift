@@ -137,9 +137,14 @@ enum KiosClangModules {
     else { return }
 
     let text = try String(contentsOf: generatedMap.moduleMap, encoding: .utf8)
-    guard let umbrellaPath = quotedStrings(in: text).first(where: {
-      $0.hasPrefix("/") && isDirectory(atPath: $0)
-    }) else {
+    var umbrellaPath: String?
+    for quoted in quotedStrings(in: text) where isAbsoluteModuleMapPath(quoted) {
+      if isDirectory(atPath: quoted) {
+        umbrellaPath = quoted
+        break
+      }
+    }
+    guard let umbrellaPath else {
       throw KCodeError.invalidArgument(
         "generated Clang module map \(generatedMap.moduleMap.path) does not name the _FoundationICU umbrella directory"
       )
@@ -158,23 +163,8 @@ enum KiosClangModules {
     }
     try FileManager.default.copyItem(at: umbrella, to: destination)
 
-    var rewritten = text.replacingOccurrences(
-      of: "\"\(umbrellaPath)\"", with: "\".\"")
-    let resolvedPath = umbrella.resolvingSymlinksInPath().path
-    if resolvedPath != umbrellaPath {
-      rewritten = rewritten.replacingOccurrences(
-        of: "\"\(resolvedPath)\"", with: "\".\"")
-    }
-    if let absolute = quotedStrings(in: rewritten).first(where: { $0.hasPrefix("/") }) {
-      throw KCodeError.invalidArgument(
-        "generated Clang module map \(generatedMap.moduleMap.path) still names absolute path \(absolute)"
-      )
-    }
-    guard rewritten != text else {
-      throw KCodeError.invalidArgument(
-        "generated Clang module map \(generatedMap.moduleMap.path) could not be made relative to its copied headers"
-      )
-    }
+    let rewritten = try rewritingGeneratedModuleMap(
+      text, includeDirectory: umbrella, moduleMap: generatedMap.moduleMap)
     try Data(rewritten.utf8).write(to: destination.appending(path: "module.modulemap"))
   }
 
@@ -283,6 +273,35 @@ enum KiosClangModules {
       && directory.boolValue
   }
 
+  /// The slash spelling Clang uses in module maps on every platform.
+  private static func normalizedModuleMapPath(_ path: String) -> String {
+    path.replacingOccurrences(of: "\\", with: "/")
+  }
+
+  /// Whether `path` is absolute in either POSIX or Windows spelling.
+  private static func isAbsoluteModuleMapPath(_ path: String) -> Bool {
+    let path = normalizedModuleMapPath(path)
+    if path.hasPrefix("/") { return true }
+    guard path.count >= 3, let drive = path.first, drive.isLetter else { return false }
+    let colon = path.index(after: path.startIndex)
+    let slash = path.index(after: colon)
+    return path[colon] == ":" && path[slash] == "/"
+  }
+
+  /// The spellings one absolute path can have in a generated module map:
+  /// Foundation and Clang disagree about `\` against `/` on Windows, and a
+  /// file URL can carry a leading slash before a drive letter.
+  private static func moduleMapPathSpellings(_ path: String) -> [String] {
+    let normalized = normalizedModuleMapPath(path)
+    var spellings = [normalized]
+    if normalized.count > 3, normalized.first == "/",
+       normalized[normalized.index(after: normalized.startIndex)].isLetter,
+       normalized[normalized.index(normalized.startIndex, offsetBy: 2)] == ":" {
+      spellings.append(String(normalized.dropFirst()))
+    }
+    return spellings
+  }
+
   /// The generated module maps of the build layout `buildSystem` produces.
   /// Native keeps them in `<target>.build` beside the products; Swift Build
   /// collects them in `out/Intermediates.noindex/GeneratedModuleMaps` (with
@@ -354,19 +373,26 @@ enum KiosClangModules {
     includeDirectory: URL,
     moduleMap: URL
   ) throws -> String {
-    var prefixes = [
+    let spellings = [
+      includeDirectory.path,
       includeDirectory.standardizedFileURL.path,
       includeDirectory.resolvingSymlinksInPath().path,
-    ]
-    prefixes = prefixes.reduce(into: [String]()) { result, prefix in
-      if !result.contains(prefix) { result.append(prefix) }
-    }
+    ].flatMap(moduleMapPathSpellings)
+    var seenSpellings: Set<String> = []
+    let prefixes = spellings
+      .filter { seenSpellings.insert($0).inserted }
+      .sorted { $0.count > $1.count }
     var replacements: [String: String] = [:]
     for quoted in quotedStrings(in: text) {
+      let normalizedQuoted = normalizedModuleMapPath(quoted)
       for prefix in prefixes {
+        if normalizedQuoted == prefix {
+          replacements[quoted] = "."
+          break
+        }
         let root = prefix + "/"
-        guard quoted.hasPrefix(root) else { continue }
-        let relative = String(quoted.dropFirst(root.count))
+        guard normalizedQuoted.hasPrefix(root) else { continue }
+        let relative = String(normalizedQuoted.dropFirst(root.count))
         guard FileManager.default.fileExists(
           atPath: includeDirectory.appending(path: relative).path)
         else {
@@ -385,10 +411,10 @@ enum KiosClangModules {
     }
     guard !replacements.isEmpty else {
       throw KCodeError.invalidArgument(
-        "generated Clang module map \(moduleMap.path) does not name a public header in \(includeDirectory.path)"
+        "generated Clang module map \(moduleMap.path) does not name a public header or umbrella in \(includeDirectory.path)"
       )
     }
-    if let absolute = quotedStrings(in: rewritten).first(where: { $0.hasPrefix("/") }) {
+    if let absolute = quotedStrings(in: rewritten).first(where: isAbsoluteModuleMapPath) {
       throw KCodeError.invalidArgument(
         "generated Clang module map \(moduleMap.path) still names absolute path \(absolute)"
       )

@@ -311,7 +311,9 @@ do {
     var failures = 0
     measure("random draw, 32 bytes (per-thread generator)", iterations: iterations) { _ in
       out.withUnsafeMutableBytes {
-        do { try generator.fill($0, kernel: &tessera, epoch: generation) } catch { failures += 1 }
+        do {
+          try generator.randomFill($0, kernel: &tessera, epoch: generation)
+        } catch { failures += 1 }
       }
     }
     if failures != 0 { print("  \(failures) draws failed") }

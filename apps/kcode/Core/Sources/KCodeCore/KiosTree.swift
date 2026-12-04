@@ -22,17 +22,27 @@ public struct KiosTree: Sendable {
   public var packages: [URL] { Self.packages(in: url) }
 
   /// The packages whose target interface trees a built module set stages.
-  /// Besides the built frameworks, open-source Foundation's C shims live in
-  /// the vendored `swift-foundation` package even though that package is a
-  /// dependency rather than a `K*` framework folder.
-  func clangModulePackages(built: [String]) -> [URL] {
-    var result = packages.filter { built.contains($0.lastPathComponent) }
-    let swiftFoundation = url.appending(path: "ThirdParty/swift-foundation", directoryHint: .isDirectory)
-    if FileManager.default.fileExists(
-      atPath: swiftFoundation.appending(path: "Package.swift").path) {
-      result.append(swiftFoundation)
-    }
-    return result
+  /// Besides the built frameworks, open-source Foundation, its C shims and
+  /// the other support packages the umbrella graph compiles live under
+  /// `ThirdParty` even though they are dependencies rather than `K*`
+  /// framework folders.
+  func clangModulePackages(built: [String]) throws -> [URL] {
+    packages.filter { built.contains($0.lastPathComponent) }
+      + (try Self.vendoredPackages(in: url))
+  }
+
+  /// Direct children of `ThirdParty` that are SwiftPM packages, sorted by
+  /// name. A directory of source artifacts without a manifest is not one.
+  static func vendoredPackages(in tree: URL) throws -> [URL] {
+    let thirdParty = tree.appending(path: "ThirdParty", directoryHint: .isDirectory)
+    guard FileManager.default.fileExists(atPath: thirdParty.path) else { return [] }
+    return try FileManager.default.contentsOfDirectory(atPath: thirdParty.path)
+      .filter { !$0.hasPrefix(".") }
+      .map { thirdParty.appending(path: $0, directoryHint: .isDirectory) }
+      .filter {
+        FileManager.default.fileExists(atPath: $0.appending(path: "Package.swift").path)
+      }
+      .sorted { $0.lastPathComponent < $1.lastPathComponent }
   }
 
   /// The macro module a SwiftPM compiler-tool executable implements, from
@@ -201,7 +211,7 @@ public struct KiosTree: Sendable {
       }
     }
     let built = umbrella.packages
-    let clangPackages = clangModulePackages(built: built)
+    let clangPackages = try clangModulePackages(built: built)
     try KiosClangModules.install(packages: clangPackages, into: modules)
     try KiosClangModules.installGenerated(
       packages: clangPackages,

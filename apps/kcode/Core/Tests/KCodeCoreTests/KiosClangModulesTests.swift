@@ -261,6 +261,66 @@ struct KiosClangModulesTests {
     #expect(command.arguments.contains("-I\(copiedInclude.path)"))
   }
 
+  @Test func generatedUmbrellaDirectoryIsStagedRelativeToTheCopiedHeaders() throws {
+    let fixture = try Fixture()
+    let sourceInclude = try fixture.addPublicHeaders(
+      "_InstructionCounter", header: "InstructionsExecuted.h")
+    let products = fixture.root.appending(
+      path: "scratch/arm64-apple-macosx/debug", directoryHint: .isDirectory)
+    let targetBuild = products.appending(
+      path: "_InstructionCounter.build", directoryHint: .isDirectory)
+    try FileManager.default.createDirectory(at: targetBuild, withIntermediateDirectories: true)
+    try Data("""
+      module _InstructionCounter {
+          umbrella "\(sourceInclude.path)"
+          export *
+      }
+
+      """.utf8).write(to: targetBuild.appending(path: "module.modulemap"))
+
+    let modules = fixture.root.appending(path: "sdk/usr/lib/kios", directoryHint: .isDirectory)
+    try KiosClangModules.installGenerated(
+      packages: [fixture.package],
+      scratchDirectory: fixture.root.appending(path: "scratch", directoryHint: .isDirectory),
+      productsDirectory: products,
+      buildSystem: .native,
+      configuration: .debug,
+      destination: nil,
+      into: modules)
+
+    let copiedMap = modules.appending(
+      path: "ClangModules/_InstructionCounter/include/module.modulemap")
+    let stagedMap = try String(contentsOf: copiedMap, encoding: .utf8)
+    #expect(stagedMap.contains("umbrella \".\""))
+    #expect(!stagedMap.contains(fixture.package.path))
+    #expect(FileManager.default.fileExists(
+      atPath: modules.appending(
+        path: "ClangModules/_InstructionCounter/include/InstructionsExecuted.h").path))
+  }
+
+  @Test func clangModulePackagesIncludeEveryVendoredPackage() throws {
+    let fixture = try Fixture()
+    let thirdParty = fixture.root.appending(path: "kios/ThirdParty", directoryHint: .isDirectory)
+    let foundation = thirdParty.appending(path: "swift-foundation", directoryHint: .isDirectory)
+    let corelibs = thirdParty.appending(
+      path: "swift-corelibs-foundation", directoryHint: .isDirectory)
+    for package in [foundation, corelibs] {
+      try FileManager.default.createDirectory(at: package, withIntermediateDirectories: true)
+      try Data("// swift-tools-version: 6.4\nimport PackageDescription\n".utf8)
+        .write(to: package.appending(path: "Package.swift"))
+    }
+    try FileManager.default.createDirectory(
+      at: thirdParty.appending(path: "not-a-package", directoryHint: .isDirectory),
+      withIntermediateDirectories: true)
+
+    let tree = try #require(KiosTree(at: fixture.root.appending(path: "kios", directoryHint: .isDirectory)))
+    let packages = try tree.clangModulePackages(built: ["KExample"])
+    #expect(packages.contains(fixture.package))
+    #expect(packages.contains(foundation))
+    #expect(packages.contains(corelibs))
+    #expect(!packages.contains(thirdParty.appending(path: "not-a-package")))
+  }
+
   @Test func reinstallRemovesClangModulesNoLongerInTheTree() throws {
     let fixture = try Fixture()
     try fixture.addIncludeTree("COld")

@@ -65,9 +65,12 @@ and `kcode kios build --out <path>` builds every `K*` package and
 collects its `.swiftmodule`s into `<sdk>/usr/lib/kios` (writing an
 `SDKSettings.klist` when the SDK has none). C targets' public header
 trees and module maps go into the module set's `ClangModules` directory,
-so a later compile can resolve the Clang modules the Swift modules
-import. A `--destination` cross build writes its module set to a child
-named by its target triple, so one SDK can carry every platform's modules
+including every vendored `ThirdParty` package's interface trees and the
+maps SwiftPM generates for C targets without a checked-in map; generated
+maps are rewritten relative to their copied headers so the SDK stays
+relocatable. A later compile can therefore resolve the Clang modules the
+Swift modules import. A `--destination` cross build writes its module set
+to a child named by its target triple, so one SDK can carry every platform's modules
 at once. The output is an SDK `--sdk`/`-sdk` compiles against
 immediately, modules and aliases included.
 

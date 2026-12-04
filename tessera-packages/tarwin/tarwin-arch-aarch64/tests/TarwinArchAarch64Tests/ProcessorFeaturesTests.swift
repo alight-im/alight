@@ -71,6 +71,19 @@ import Testing
   #expect(decoded.optionalFeatures.contains(.tlbiRange))
   #expect(decoded.rasVersion == 2)
   #expect(decoded.randomNumberGenerator)
+
+  var fractionalRAS = v
+  fractionalRAS[1] &= ~(15 << 28)
+  fractionalRAS[1] |= 1 << 28  // base FEAT_RAS
+  fractionalRAS[2] |= 1 << 12  // RAS_frac: FEAT_RASv1p1
+  let normalized = try #require(fractionalRAS.withUnsafeBufferPointer { ArmProcessorFeatures($0) })
+  #expect(normalized.rasVersion == 2)
+
+  var rasV2 = v
+  rasV2[1] &= ~(15 << 28)
+  rasV2[1] |= 3 << 28
+  let version2 = try #require(rasV2.withUnsafeBufferPointer { ArmProcessorFeatures($0) })
+  #expect(version2.rasVersion == 3)
   #expect(decoded.asidBits == 16)
   #expect(decoded.physicalAddressBits == 52)
 
@@ -125,9 +138,13 @@ import Testing
   let first = try #require(
     snapshot(mandatory: true, optionalWord: 3 << 24, mte: 3, asid: 2, physical: 6, ras: 2)
       .withUnsafeBufferPointer { ArmProcessorFeatures($0) })
+  var secondRASSnapshot = snapshot(
+    mandatory: true, optionalWord: 1 << 24, mte: 2, asid: 0, physical: 5, ras: 1)
+  // The second implementer encodes the same FEAT_RASv1p1 error-record
+  // architecture through the original RAS value plus RAS_frac.
+  secondRASSnapshot[2] |= 1 << 12
   let second = try #require(
-    snapshot(mandatory: true, optionalWord: 1 << 24, mte: 2, asid: 0, physical: 5, ras: 2)
-      .withUnsafeBufferPointer { ArmProcessorFeatures($0) })
+    secondRASSnapshot.withUnsafeBufferPointer { ArmProcessorFeatures($0) })
   var set = ArmProcessorSetFeatures()
   #expect(!set.supportsTarwin)
   set.insert(first)
