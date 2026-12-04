@@ -1,7 +1,9 @@
 import Foundation
 import KCompression
 
-// KCompressionBenchmark: compares KCompression with /usr/lib/libcompression.dylib.
+// KCompressionBenchmark: times KCompression against a reference. The reference is the system's
+// compression library where the system has one; elsewhere, or with `--reference kcompression`, it is
+// KCompression itself, so both columns time the same code and a cell reports absolute speed.
 //
 //   KCompressionBenchmark run [filters]   prints one CSV line per cell as it completes
 //   KCompressionBenchmark report FILE...  turns CSV results into Markdown tables
@@ -9,7 +11,8 @@ import KCompression
 //
 // Filters (comma-separated): --group buffer,stream-4K,stream-64K,filter,codec,yzip,cosl,cosmix,touchpad
 // --algorithm 0x205,... --operation encode,decode,decode-leading,train --kind text,binary,...
-// --size 4K,64K,1M,16M; --budget SECONDS sets the minimum time per side and cell.
+// --size 4K,64K,1M,16M; --budget SECONDS sets the minimum time per side and cell;
+// --reference system|kcompression picks the reference side.
 // Build with `swift build -c release`.
 
 setvbuf(stdout, nil, _IOLBF, 0)
@@ -39,9 +42,30 @@ if command == "report" {
     exit(0)
 }
 
-guard let platform = PlatformLibrary() else {
-    FileHandle.standardError.write(Data("libcompression.dylib or one of its symbols is unavailable\n".utf8))
-    exit(1)
+var requestedReference: String?
+if let index = arguments.firstIndex(of: "--reference") {
+    guard index + 1 < arguments.count else { usage() }
+    requestedReference = arguments[index + 1]
+    arguments.removeSubrange(index...index + 1)
+}
+let platform: PlatformLibrary
+switch requestedReference {
+case "kcompression":
+    platform = .kcompression
+case "system":
+    guard let system = PlatformLibrary.system() else {
+        FileHandle.standardError.write(Data("the system has no compression library with every entry point\n".utf8))
+        exit(1)
+    }
+    platform = system
+case nil:
+    platform = PlatformLibrary.system() ?? .kcompression
+default:
+    usage()
+}
+if command == "run" {
+    let name = platform.isSystemLibrary ? "the system's compression library" : "KCompression itself (absolute timings)"
+    FileHandle.standardError.write(Data("reference: \(name)\n".utf8))
 }
 
 if command == "probe" {
