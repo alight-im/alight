@@ -1,7 +1,7 @@
 // SCMI as DeviceKit runs it (DeviceKit.md sections 8.2 and 14.3): the
 // `Driver` of the firmware interface's node, and the `Clock`, `Regulator`,
-// `Reset`, `PowerDomain` and `PinControl` families it registers there, one
-// for each protocol the platform implements.
+// `Reset`, `PowerDomain`, `PinControl` and `Performance` families it
+// registers there, one for each protocol the platform implements.
 
 import PlatformServices
 import Synchronization
@@ -97,6 +97,7 @@ final class SCMIAgent: Sendable {
         + (platform.pinControl.map {
           ", \($0.pinCount) pins in \($0.groupCount) groups"
         } ?? ", no pin control")
+        + (platform.performance.map { ", \($0.count) performance domains" } ?? "")
         + (platform.unusable.isEmpty ? "" : ", unusable protocols \(platform.unusable)")
         + ", commands \(counters.commands), refusals \(counters.refusals)"
         + ", busy retries \(counters.busyRetries), timeouts \(counters.timeouts)"
@@ -189,6 +190,32 @@ public struct SCMIPowerDomains: PowerDomainController {
   }
 }
 
+/// The `Performance` family's implementation.
+public struct SCMIPerformance: PerformanceController {
+  let agent: SCMIAgent
+  public let domainCount: Int
+  public let powerScale: PerformancePowerScale
+  public func describe(domain: Int) -> Result<PerformanceDomainDescription, DriverError> {
+    agent.running { platform throws(DriverError) in try platform.describePerformance(domain: domain) }
+  }
+  public func level(domain: Int) -> Result<UInt32, DriverError> {
+    agent.running { platform throws(DriverError) in try platform.performanceLevel(domain: domain) }
+  }
+  public func setLevel(domain: Int, level: UInt32) -> Result<Void, DriverError> {
+    agent.running { platform throws(DriverError) in
+      try platform.setPerformanceLevel(domain: domain, level: level)
+    }
+  }
+  public func limits(domain: Int) -> Result<PerformanceLimits, DriverError> {
+    agent.running { platform throws(DriverError) in try platform.performanceLimits(domain: domain) }
+  }
+  public func setLimits(domain: Int, _ limits: PerformanceLimits) -> Result<Void, DriverError> {
+    agent.running { platform throws(DriverError) in
+      try platform.setPerformanceLimits(domain: domain, limits: limits)
+    }
+  }
+}
+
 /// The driver of the firmware interface's node. The process's port loop
 /// calls `interruptDelivered()` for a delivery no command was waiting for.
 public final class SCMIDriver: Driver {
@@ -222,7 +249,7 @@ public final class SCMIDriver: Driver {
     ],
     familiesOffered: [
       ClockFamily.familyName, RegulatorFamily.familyName, ResetFamily.familyName,
-      PowerDomainFamily.familyName, PinControlFamily.familyName,
+      PowerDomainFamily.familyName, PinControlFamily.familyName, PerformanceFamily.familyName,
     ], familiesUsed: [],
     power: DriverPowerCapabilities(runtimeIdleMilliseconds: 0, wakeEvents: []))
 
@@ -359,6 +386,18 @@ public final class SCMIDriver: Driver {
       if case .failure(let error) = context.register(
         node: own, implementation: SCMIPowerDomains(agent: agent, domainCount: domains.count),
         as: PowerDomainFamily.self)
+      {
+        return fail(error)
+      }
+    }
+    if let performance = platform.performance {
+      context.setProperty(
+        key: "performance-domain.count", value: .u64(UInt64(performance.count)))
+      if case .failure(let error) = context.register(
+        node: own,
+        implementation: SCMIPerformance(
+          agent: agent, domainCount: performance.count, powerScale: performance.powerScale),
+        as: PerformanceFamily.self)
       {
         return fail(error)
       }

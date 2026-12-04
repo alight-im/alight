@@ -32,6 +32,15 @@ final class ScaleTests: XCTestCase {
     }
     configuration.resets = (0..<count).map { SimulatedSCMIReset(name: "reset\($0)") }
     configuration.domains = (0..<count).map { SimulatedSCMIPowerDomain(name: "domain\($0)") }
+    configuration.performanceDomains = (0..<count).map {
+      SimulatedSCMIPerformanceDomain(
+        name: "pace\($0)",
+        levels: [
+          SimulatedSCMIPerformanceLevel(level: 100, powerCost: 10, transitionLatencyMicroseconds: 5),
+          SimulatedSCMIPerformanceLevel(level: 200, powerCost: 20, transitionLatencyMicroseconds: 5),
+          SimulatedSCMIPerformanceLevel(level: 400, powerCost: 50, transitionLatencyMicroseconds: 5),
+        ], currentLevel: 100)
+    }
     return configuration
   }
 
@@ -132,6 +141,7 @@ final class ScaleTests: XCTestCase {
       let regulators = try bench.regulators
       let resets = try bench.resets
       let domains = try bench.domains
+      let performance = try bench.performance
       let last = count - 1
       let rounds = 2000
       var cost: [Int] = []
@@ -157,6 +167,14 @@ final class ScaleTests: XCTestCase {
       try run("reset pulse") { _ in try resets.pulse(reset: last).get() }
       try run("power domain set") { try domains.setOn(domain: last, $0 % 2 == 0).get() }
       try run("power domain state") { _ in _ = try domains.state(domain: last).get() }
+      try run("performance level set") { round in
+        try performance.setLevel(domain: last, level: round % 2 == 0 ? 200 : 400).get()
+      }
+      try run("performance level") { _ in _ = try performance.level(domain: last).get() }
+      try run("performance limits set") { _ in
+        try performance.setLimits(domain: last, PerformanceLimits(lower: 100, upper: 400)).get()
+      }
+      try run("performance limits") { _ in _ = try performance.limits(domain: last).get() }
       // What a resource is, is asked once.
       try run("clock description") { _ in _ = try clocks.describe(clock: last).get() }
       try run("regulator description") { _ in
@@ -164,13 +182,16 @@ final class ScaleTests: XCTestCase {
       }
       try run("reset description") { _ in _ = try resets.describe(reset: last).get() }
       try run("power domain description") { _ in _ = try domains.describe(domain: last).get() }
+      try run("performance description") { _ in
+        _ = try performance.describe(domain: last).get()
+      }
       XCTAssertEqual(bench.model.findings, [])
       costs.append(cost)
     }
     XCTAssertEqual(costs[0], costs[1])
     // Describing again and again costs the platform less than a command a
     // time.
-    for described in costs[1].suffix(4) { XCTAssertLessThan(described, 10) }
+    for described in costs[1].suffix(5) { XCTAssertLessThan(described, 10) }
   }
 
   func testACommandReadsAndWritesOnlyItsOwnValuesOfTheArea() async throws {
