@@ -112,16 +112,14 @@ extension LibTessera {
       TarwinCall.memoryWrite, memory.raw, offset, address(bytes.baseAddress), UInt64(bytes.count))
   }
 
-  /// Maps `length` bytes of a Memory or File at `offset`. Writable and
-  /// executable together is refused here: the kernel never grants it
-  /// (W^X), so the request cannot succeed.
+  /// Maps `length` bytes of a Memory or File at `offset`. W|X is the
+  /// kernel's entitlement decision: only it can attach the audit reference a
+  /// refusal carries, and a process holding `tessera.jit` may be allowed.
   public mutating func memoryMap(
     _ source: Handle, offset: UInt64, length: UInt64, protection: Protection,
     options: MapOptions = MapOptions(rawValue: 0), hint: UInt64 = 0
   ) throws(TesseraError) -> UInt64 {
-    guard length != 0, !protection.isSuperset(of: Protection.write.union(.execute)) else {
-      throw TesseraError(.invalidArgument)
-    }
+    guard length != 0 else { throw TesseraError(.invalidArgument) }
     return try call(
       TarwinCall.memoryMap, source.raw, offset, length, UInt64(protection.rawValue),
       UInt64(options.rawValue), hint
@@ -135,9 +133,6 @@ extension LibTessera {
   public mutating func memoryProtect(base: UInt64, length: UInt64, protection: Protection)
     throws(TesseraError)
   {
-    guard !protection.isSuperset(of: Protection.write.union(.execute)) else {
-      throw TesseraError(.invalidArgument)
-    }
     _ = try call(TarwinCall.memoryProtect, base, length, UInt64(protection.rawValue))
   }
 

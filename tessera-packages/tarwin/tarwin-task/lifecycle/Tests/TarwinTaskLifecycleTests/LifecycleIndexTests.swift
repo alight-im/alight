@@ -26,7 +26,10 @@ final class LifecycleIndexTests: XCTestCase {
     records.initialize(repeating: LifecycleProcessRecord())
     let addressNodes = UnsafeMutableBufferPointer<LifecycleAddressNode>.allocate(capacity: capacity)
     addressNodes.initialize(repeating: LifecycleAddressNode())
+    let memorySlotNodes = UnsafeMutableBufferPointer<LifecycleAddressNode>.allocate(capacity: capacity)
+    memorySlotNodes.initialize(repeating: LifecycleAddressNode())
     defer {
+      memorySlotNodes.deallocate()
       addressNodes.deallocate()
       records.deallocate()
       pressure.deallocate()
@@ -34,7 +37,7 @@ final class LifecycleIndexTests: XCTestCase {
     }
     var registry = TaskLifecycleRegistry(
       memory: memory, pressure: pressure, records: records, addressNodes: addressNodes,
-      backend: LifecycleTestLock())!
+      memorySlotNodes: memorySlotNodes, backend: LifecycleTestLock())!
     return try body(&registry)
   }
 
@@ -199,6 +202,92 @@ final class LifecycleIndexTests: XCTestCase {
         for _ in 0..<1_024 {
           registry.queueFootprintViolation(slot: 3, generation: 1)
           XCTAssertNotNil(registry.takeFootprintViolation())
+        }
+      }
+    }
+  }
+
+  func testRetirementWaitsForMemoryTeardownCompletion() {
+    withRegistry(capacity: 4) { registry in
+      let slot = 2
+      registry.records[slot].state = LifecycleProcessRecord.live
+      registry.records[slot].koid = 99
+      registry.records[slot].generation = 7
+      registry.records[slot].process = 1
+      registry.records[slot].hasMap = true
+      registry.records[slot].map = 0x9000_0000
+      registry.records[slot].memoryReleaseQueued = true
+      registry.records[slot].addressIndexState = LifecycleProcessRecord.addressMemorySlot
+      registry.memorySlotNodes[slot].map = 42
+      XCTAssertTrue(registry.index.insert(slot))
+      XCTAssertTrue(registry.memorySlotIndex.insert(slot))
+      let token = LifecycleProcessToken(slot: slot, generation: 7)
+
+      XCTAssertTrue(registry.retire(token))
+      XCTAssertEqual(registry.records[slot].state, LifecycleProcessRecord.retired)
+      XCTAssertEqual(registry.records[slot].generation, 7)
+      XCTAssertFalse(registry.memoryTeardownComplete(of: token))
+      XCTAssertFalse(registry.retire(token))
+
+      XCTAssertTrue(registry.addressSpaceReleased(slot: 42))
+      XCTAssertEqual(registry.records[slot].state, LifecycleProcessRecord.free)
+      XCTAssertEqual(registry.records[slot].generation, 8)
+      XCTAssertNil(registry.memorySlotIndex.find(42))
+      XCTAssertTrue(registry.memoryTeardownComplete(of: token))
+    }
+  }
+
+  func testMemoryCompletionBeforeRetirementDoesNotRecycleEarly() {
+    withRegistry(capacity: 4) { registry in
+      let slot = 1
+      registry.records[slot].state = LifecycleProcessRecord.live
+      registry.records[slot].koid = 77
+      registry.records[slot].generation = 3
+      registry.records[slot].process = 1
+      registry.records[slot].hasMap = true
+      registry.records[slot].memoryReleaseQueued = true
+      registry.records[slot].addressIndexState = LifecycleProcessRecord.addressMemorySlot
+      registry.memorySlotNodes[slot].map = 19
+      XCTAssertTrue(registry.index.insert(slot))
+      XCTAssertTrue(registry.memorySlotIndex.insert(slot))
+      let token = LifecycleProcessToken(slot: slot, generation: 3)
+
+      XCTAssertTrue(registry.addressSpaceReleased(slot: 19))
+      XCTAssertEqual(registry.records[slot].state, LifecycleProcessRecord.live)
+      XCTAssertEqual(registry.records[slot].generation, 3)
+      XCTAssertFalse(registry.memoryTeardownComplete(of: token))
+
+      XCTAssertTrue(registry.retire(token))
+      XCTAssertEqual(registry.records[slot].state, LifecycleProcessRecord.free)
+      XCTAssertEqual(registry.records[slot].generation, 4)
+      XCTAssertTrue(registry.memoryTeardownComplete(of: token))
+    }
+  }
+
+  func testTeardownCompletionBenchmarkWithLargeUnrelatedPopulation() {
+    withRegistry(capacity: 16_384) { registry in
+      for slot in 0..<16_383 {
+        registry.records[slot].state = LifecycleProcessRecord.retired
+        registry.records[slot].generation = 1
+        registry.records[slot].koid = UInt64(0x80_0000 + slot * 101)
+        registry.memorySlotNodes[slot].map = UInt64(slot)
+        XCTAssertTrue(registry.index.insert(slot))
+        XCTAssertTrue(registry.memorySlotIndex.insert(slot))
+      }
+      let target = 16_383
+      measure {
+        for _ in 0..<1_024 {
+          registry.records[target].state = LifecycleProcessRecord.retired
+          registry.records[target].pressureRetired = true
+          registry.records[target].generation = 1
+          registry.records[target].koid = 0x90_0000
+          registry.records[target].hasMap = true
+          registry.records[target].memoryReleaseQueued = true
+          registry.records[target].addressIndexState = LifecycleProcessRecord.addressMemorySlot
+          registry.memorySlotNodes[target].map = 20_000
+          XCTAssertTrue(registry.index.insert(target))
+          XCTAssertTrue(registry.memorySlotIndex.insert(target))
+          XCTAssertTrue(registry.addressSpaceReleased(slot: 20_000))
         }
       }
     }

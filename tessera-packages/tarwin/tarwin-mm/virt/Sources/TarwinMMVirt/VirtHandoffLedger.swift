@@ -8,6 +8,15 @@ public struct VirtHandoffRecord {
   fileprivate var lease: VirtPagerLease? = nil
   fileprivate var consumers = 0
   fileprivate var writeConsumers = 0
+  /// In-flight fault admissions: faults that classified this backing and
+  /// hold the record's generation as their epoch proof but have not yet
+  /// published or withdrawn. An admission is never a consumer and never
+  /// blocks a transfer; when a storage handoff closes the epoch every
+  /// outstanding admission handle goes stale with it, which is exactly the
+  /// race proof those faults need. The count exists so an empty epoch whose
+  /// last admission withdraws can be closed instead of leaking fixed
+  /// coordination storage.
+  fileprivate var admissions = 0
   fileprivate var mutation: VirtBackingMutation? = nil
   fileprivate var generation: UInt64 = 0
   fileprivate var previous = -1
@@ -30,6 +39,7 @@ public struct VirtHandoffSnapshot: Equatable, Sendable {
   public let lease: VirtPagerLease?
   public let consumers: Int
   public let writeConsumers: Int
+  public let admissions: Int
   public let mutation: VirtBackingMutation?
 }
 
@@ -163,14 +173,12 @@ public struct VirtHandoffLedger: ~Copyable {
       && state.pointee.activeCount < records.count && records[slot].generation != .max
   }
 
-  /// Open or reuse the ledger record through which backing may be published.
-  /// Nil means the backing already has a transfer in progress, the incoming
-  /// lease is not the lease the record owns, or fixed coordination storage is
-  /// exhausted. A caller must treat the first two as retryable fault races and
-  /// the last as a configuration failure; it must never publish anyway.
-  public borrowing func openForPublication(
+  /// Open or reuse the ledger record for backing without taking a fault
+  /// admission. Transfer requests use this: asking for ownership of backing
+  /// is not a fault epoch and must not count as one.
+  private func openRecord(
     _ identity: VirtBackingIdentity, kind: VirtBackingKind, lease: VirtPagerLease?
-  ) -> VirtHandoffHandle? {
+  ) -> Int? {
     guard identity.valid, kind != .hole else { return nil }
     var probes = 0
     if let existing = slot(for: identity, probes: &probes) {
@@ -188,7 +196,7 @@ public struct VirtHandoffLedger: ~Copyable {
       } else if records[existing].lease == nil {
         records[existing].lease = lease
       }
-      return handle(existing)
+      return existing
     }
     let slot = state.pointee.freeHead
     guard slot >= 0, records.indices.contains(slot), !records[slot].active,
@@ -204,10 +212,53 @@ public struct VirtHandoffLedger: ~Copyable {
     records[slot].lease = lease
     records[slot].consumers = 0
     records[slot].writeConsumers = 0
+    records[slot].admissions = 0
     records[slot].mutation = nil
     link(slot)
     state.pointee.activeCount += 1
-    return handle(slot)
+    return slot
+  }
+
+  /// Admit one in-flight fault against backing it is classified to publish.
+  /// The returned handle is the fault's epoch proof: it is taken when the
+  /// fault begins, before backing I/O leaves the memory owner's serialization,
+  /// and it is validated again when the translation is published. If a
+  /// storage handoff closes this backing epoch while the fault is in flight,
+  /// the record is released and the handle's generation can never match the
+  /// slot again, so publication is refused and the access retried as a fresh
+  /// fault rather than receiving a translation of storage the object no
+  /// longer owns. Nil means the backing already has a transfer in progress,
+  /// the incoming lease is not the lease the record owns, or fixed
+  /// coordination storage is exhausted. A caller must treat the first two as
+  /// retryable fault races and the last as a configuration failure; it must
+  /// never publish anyway.
+  public borrowing func openForPublication(
+    _ identity: VirtBackingIdentity, kind: VirtBackingKind, lease: VirtPagerLease?
+  ) -> VirtHandoffHandle? {
+    guard let opened = openRecord(identity, kind: kind, lease: lease),
+      records[opened].admissions < Int.max
+    else { return nil }
+    records[opened].admissions += 1
+    return handle(opened)
+  }
+
+  /// Withdraw one admission whose fault will never publish: it failed, was
+  /// cancelled, lost the backing epoch or is being retried. When the last
+  /// admission of an empty, unmutated open epoch withdraws, the record
+  /// closes: nothing names the backing here, and keeping the record would
+  /// only spend fixed coordination storage. True means the admission was
+  /// counted and is now gone, whether or not the record itself closed.
+  public borrowing func withdrawAdmission(_ handle: VirtHandoffHandle) -> Bool {
+    guard valid(handle), records[handle.slot].admissions > 0 else { return false }
+    let slot = handle.slot
+    records[slot].admissions -= 1
+    if records[slot].admissions == 0 && records[slot].consumers == 0
+      && records[slot].state == .open && records[slot].mutation == nil
+    {
+      unlink(slot)
+      releaseSlot(slot)
+    }
+    return true
   }
 
   private func requiredConsumers(_ slot: Int) -> Int {
@@ -230,7 +281,9 @@ public struct VirtHandoffLedger: ~Copyable {
   /// During a shared-file write upgrade read-only publication remains legal;
   /// no new writable consumer is admitted until the upgrade finishes.
   public borrowing func publish(_ handle: VirtHandoffHandle, write: Bool) -> Bool {
-    guard valid(handle), records[handle.slot].consumers < Int.max else { return false }
+    guard valid(handle), records[handle.slot].consumers < Int.max,
+      records[handle.slot].admissions > 0
+    else { return false }
     let slot = handle.slot
     if records[slot].state != .open {
       guard records[slot].state == .transferRequested,
@@ -242,6 +295,10 @@ public struct VirtHandoffLedger: ~Copyable {
       lease.dirty = true
       records[slot].lease = lease
     }
+    // Publication converts the fault's admission into a consumer in the same
+    // serialized step: the epoch never carries a translation without an owner
+    // nor an owner-shaped count without the translation.
+    records[slot].admissions -= 1
     records[slot].consumers += 1
     if write { records[slot].writeConsumers += 1 }
     return true
@@ -294,7 +351,7 @@ public struct VirtHandoffLedger: ~Copyable {
     return VirtHandoffSnapshot(
       identity: record.identity, kind: record.kind, state: record.state,
       lease: record.lease, consumers: record.consumers, writeConsumers: record.writeConsumers,
-      mutation: record.mutation)
+      admissions: record.admissions, mutation: record.mutation)
   }
 
   public borrowing func snapshot(
@@ -314,10 +371,10 @@ public struct VirtHandoffLedger: ~Copyable {
     _ identity: VirtBackingIdentity, kind: VirtBackingKind, lease: VirtPagerLease?,
     mutation: VirtBackingMutation
   ) -> VirtTransferStatus {
-    guard let handle = openForPublication(identity, kind: kind, lease: lease) ?? existingTransferHandle(
-      identity, mutation: mutation)
+    guard let opened = openRecord(identity, kind: kind, lease: lease)
+      ?? existingTransferSlot(identity, mutation: mutation)
     else { return .invalid }
-    let slot = handle.slot
+    let slot = opened
     if records[slot].state != .open, records[slot].mutation != mutation { return .conflict }
     if records[slot].state == .open {
       records[slot].mutation = mutation
@@ -328,14 +385,14 @@ public struct VirtHandoffLedger: ~Copyable {
     return required == 0 ? .ready : .revokeRequired(required)
   }
 
-  private func existingTransferHandle(
+  private func existingTransferSlot(
     _ identity: VirtBackingIdentity, mutation: VirtBackingMutation
-  ) -> VirtHandoffHandle? {
+  ) -> Int? {
     var probes = 0
     guard let found = slot(for: identity, probes: &probes),
       records[found].mutation == mutation
     else { return nil }
-    return handle(found)
+    return found
   }
 
   /// Cancel a transfer after revocation but before mutation. Consumers that
@@ -405,6 +462,7 @@ public struct VirtHandoffLedger: ~Copyable {
     guard let found = slot(for: identity, probes: &probes),
       records[found].state == .open,
       records[found].consumers == 0,
+      records[found].admissions == 0,
       records[found].mutation == nil
     else { return nil }
     let release = VirtBackingRelease(identity: identity, lease: records[found].lease)

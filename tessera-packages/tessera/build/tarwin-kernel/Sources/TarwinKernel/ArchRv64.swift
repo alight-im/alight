@@ -395,10 +395,17 @@
     return true
   }
 
+  // Section 30.2's pseudo-NMI band reaches a hart inside ordinary interrupt
+  // critical sections: the mask holds the timer, software interrupts and the
+  // IMSIC's ordinary identities, not the stop IPI or the local counter
+  // overflow. sstatus.SIE therefore stays as it was; only hart halt uses the
+  // architectural global mask directly.
   @_semantics("tarwin.context.any")
-  func archMaskInterrupts() -> UInt64 { rv64MaskInterrupts() }
+  func archMaskInterrupts() -> UInt64 { Rv64OrdinaryInterruptMask().maskInterrupts() }
   @_semantics("tarwin.context.any")
-  func archRestoreInterrupts(_ token: UInt64) { rv64RestoreInterrupts(token) }
+  func archRestoreInterrupts(_ token: UInt64) {
+    Rv64OrdinaryInterruptMask().restoreInterrupts(token)
+  }
   func archUnmaskInterrupts() { rv64UnmaskInterrupts() }
   func archWaitForInterrupt() { rv64WaitForInterrupt() }
   @_semantics("tarwin.context.any")

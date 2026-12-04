@@ -907,6 +907,20 @@ for megabytes in [8, 256] {
     record.deallocate()
     file.deallocate()
   }
+  // Restoring the staging prefix a checkpoint covers is one exact read of
+  // those bytes, at either size; it never scans or faults in the rest of the
+  // staging file.
+  do {
+    let file = UnsafeMutableRawBufferPointer.allocate(
+      byteCount: trainDownloadBackingBytes(stagedBytes: staging.count), alignment: 4096)
+    measure("download staging restore \(megabytes) MiB", units: megabytes, unit: "MiB") {
+      var store = JournaledTrainDownloadStore(
+        staging: staging, backing: BenchDownloadBacking(bytes: file))
+      precondition(store.loadStaged(0..<(2 * half)))
+      return UInt64(2 * half)
+    }
+    file.deallocate()
+  }
   // The same train published by an HTTP server (UP-040): one range request
   // for each read on one connection, so the cost per byte is the copy and
   // the hash plus a response head for each 64 KiB, at either size.

@@ -30,6 +30,13 @@ The package contains these pieces:
   both sides accept the same node/group/process/epoch, retires exhausted
   candidates for the next matching driver, and forgets terminal removed
   bindings rather than letting hot-plug history grow without bound.
+- `DriverRestartTimerQueue`, the shell's exact ownership of replacement
+  backoff timers. A node has at most one live timer, rearming retires every
+  older token, due timers fire once in deadline order, bounded draining leaves
+  the rest live, and superseded heap entries are compacted rather than
+  accumulating with restart history. `applyRestartEffects` arms and disarms
+  those timers directly from the orchestrator's effects, including the
+  implicit cancellation when launch begins or the binding fails.
 - `RestartStateStore`, the crash-safe typed binary format inside the driver
   restart-state Memory object of DeviceKit §8.5.2, together with
   `RestartStateHandoffController`, the manager-side decision of whether the

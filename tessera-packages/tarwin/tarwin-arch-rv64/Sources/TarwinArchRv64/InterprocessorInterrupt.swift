@@ -132,10 +132,16 @@ public enum RvOrdinaryInterruptMask {
   }
 
   /// What `restore` needs: the threshold in the low half, the held sources
-  /// that were enabled in the high half.
+  /// that were enabled in the high half, and sstatus.SIE in bit 63. The
+  /// global bit is part of the token because the KernelInterruptMask contract
+  /// is nestable: an ordinary mask taken inside a raw hard mask must restore
+  /// to hard-masked, not reopen even the pseudo-NMI band.
   @_semantics("tarwin.context.any")
-  public static func token(threshold: UInt64, enabledSources: UInt64) -> UInt64 {
+  public static func token(
+    threshold: UInt64, enabledSources: UInt64, globalInterrupts: UInt64 = 0
+  ) -> UInt64 {
     threshold & 0xffff_ffff | (enabledSources & heldSources) << 32
+      | (globalInterrupts & Rv64SStatus.sie) << 62
   }
 
   @_semantics("tarwin.context.any")
@@ -143,6 +149,9 @@ public enum RvOrdinaryInterruptMask {
 
   @_semantics("tarwin.context.any")
   public static func sources(restoring token: UInt64) -> UInt64 { token >> 32 & heldSources }
+
+  @_semantics("tarwin.context.any")
+  public static func globalInterrupts(restoring token: UInt64) -> UInt64 { token >> 62 & Rv64SStatus.sie }
 }
 
 #if arch(riscv64) && os(none) && hasFeature(Embedded) && hasFeature(Extern)
@@ -180,15 +189,21 @@ public enum RvOrdinaryInterruptMask {
         _ = rvIMSICWriteIndirect(select: RvIMSIC.thresholdSelect, value: masked)
       }
       rv64RestoreInterrupts(enable)
-      return RvOrdinaryInterruptMask.token(threshold: threshold, enabledSources: sources)
+      return RvOrdinaryInterruptMask.token(
+        threshold: threshold, enabledSources: sources, globalInterrupts: enable)
     }
 
     @_semantics("tarwin.context.any")
     public func restoreInterrupts(_ token: UInt64) {
+      // Threshold, sie and sstatus are three registers. Hold delivery closed
+      // while they move so an interrupt cannot arrive with one register new
+      // and another still masked.
+      _ = rv64MaskInterrupts()
       _ = rvIMSICWriteIndirect(
         select: RvIMSIC.thresholdSelect,
         value: RvOrdinaryInterruptMask.threshold(restoring: token))
       rv64EnableInterruptSources(RvOrdinaryInterruptMask.sources(restoring: token))
+      rv64RestoreInterrupts(RvOrdinaryInterruptMask.globalInterrupts(restoring: token))
     }
   }
 

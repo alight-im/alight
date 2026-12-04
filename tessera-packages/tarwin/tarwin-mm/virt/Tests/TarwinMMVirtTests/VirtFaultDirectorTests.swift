@@ -313,7 +313,10 @@ final class VirtFaultDirectorTests: XCTestCase {
       }
       XCTAssertEqual(director.finishPublication(transaction, published: false), .terminal(.retry))
       XCTAssertNil(director.shares.lookup(backingID, consumer: consumer, virtualAddress: 0x1000))
-      XCTAssertEqual(director.handoffs.snapshot(of: backingID)?.consumers, 0)
+      // The fault was the epoch's only admission and it never became a
+      // consumer: withdrawing it closes the empty record rather than leaking
+      // fixed coordination storage.
+      XCTAssertNil(director.handoffs.snapshot(of: backingID))
       XCTAssertEqual(director.activeTransactions(), 0)
     }
   }
@@ -428,6 +431,119 @@ final class VirtFaultDirectorTests: XCTestCase {
       XCTAssertGreaterThan(probes, 0)
       XCTAssertLessThan(probes, inserted.count)
       XCTAssertNotNil(director.shares.entry(for: last.1))
+    }
+  }
+
+  func testInFlightFaultLosingBackingEpochNeverPublishesHandedOffStorage() {
+    withDirector { director in
+      // A plain read fault on resident backing admits the backing epoch when
+      // the fault begins, before its backing step may leave serialization.
+      guard case .transaction(let transaction, .restoreBacking(.none, backingID)) = director.begin(
+        request(access: .read), lookup: mapping(kind: .resident, exclusive: true))
+      else { return XCTFail("resident read must reach backing") }
+      XCTAssertEqual(director.handoffs.snapshot(of: backingID)?.admissions, 1)
+
+      // While the fault is in flight the backing is compressed away. No
+      // consumer was ever published, so the handoff completes and closes the
+      // epoch underneath the fault.
+      XCTAssertEqual(
+        director.beginBackingTransfer(backingID, kind: .resident, lease: nil, mutation: .compression),
+        .ready)
+      XCTAssertNotNil(director.completeBackingTransfer(backingID, mutation: .compression))
+      XCTAssertNil(director.handoffs.snapshot(of: backingID))
+
+      // The fault's backing step finishes honestly, but publication must be
+      // refused: the frame it classified has been handed off and may be
+      // reused. The access retries rather than mapping handed-off storage.
+      XCTAssertTrue(director.backingOperationStarted(transaction))
+      let advanced = director.finishBacking(
+        transaction, completion: .resolvedUnchanged, mappingEpoch: 1)
+      guard case .publish(backingID, _) = advanced.step else {
+        return XCTFail("backing success must still reach the publication offer")
+      }
+      XCTAssertEqual(director.finishPublication(transaction, published: true), .terminal(.retry))
+      XCTAssertNil(director.shares.lookup(backingID, consumer: consumer, virtualAddress: 0x1000))
+      XCTAssertEqual(director.activeTransactions(), 0)
+
+      // The retried fault opens a fresh epoch: frame reuse must never be
+      // poisoned by the closed one.
+      guard case .transaction(_, .restoreBacking(.none, backingID)) = director.begin(
+        request(access: .read), lookup: mapping(kind: .resident, exclusive: true))
+      else { return XCTFail("retried fault must classify afresh") }
+    }
+  }
+
+  func testPublicationDuringUnrelatedTransferIsRefusedAndRetried() {
+    withDirector { director in
+      // A live consumer keeps the compression transfer in its revocation
+      // phase while the straggler read fault is in flight.
+      let stragglerShare = admit(director, kind: .resident, virtualAddress: 0x3000, write: false)
+      guard case .transaction(let transaction, .restoreBacking(.none, backingID)) = director.begin(
+        request(access: .read), lookup: mapping(kind: .resident))
+      else { return XCTFail("read fault must reach backing") }
+      XCTAssertEqual(
+        director.beginBackingTransfer(backingID, kind: .resident, lease: nil, mutation: .compression),
+        .revokeRequired(1))
+
+      XCTAssertTrue(director.backingOperationStarted(transaction))
+      let advanced = director.finishBacking(
+        transaction, completion: .resolvedUnchanged, mappingEpoch: 1)
+      guard case .publish(backingID, _) = advanced.step else {
+        return XCTFail("backing success must reach the publication offer")
+      }
+      XCTAssertEqual(director.finishPublication(transaction, published: true), .terminal(.retry))
+      XCTAssertNil(director.shares.lookup(backingID, consumer: consumer, virtualAddress: 0x1000))
+
+      // The admission withdrawn with the straggler must not have disturbed
+      // the live consumer or its transfer accounting.
+      XCTAssertEqual(director.handoffs.snapshot(of: backingID)?.consumers, 1)
+      XCTAssertEqual(director.completeRevokedTranslation(stragglerShare), .ready)
+      XCTAssertNotNil(director.completeBackingTransfer(backingID, mutation: .compression))
+    }
+  }
+
+  func testConcurrentFaultsShareOneEpochWithoutClosingEachOther() {
+    withDirector { director in
+      guard case .transaction(let first, .restoreBacking(.none, backingID)) = director.begin(
+        request(access: .read), lookup: mapping(kind: .resident, exclusive: true))
+      else { return XCTFail("first read must reach backing") }
+      guard case .transaction(let second, .restoreBacking(.none, backingID)) = director.begin(
+        request(access: .read, address: 0x2000, consumer: .cpu(addressSpace: 11)),
+        lookup: .mapping(
+          VirtMappingSnapshot(
+            base: 0x2000, size: 4096, readable: true, writable: true, executable: false,
+            backing: VirtBackingSnapshot(
+              identity: backingID, kind: .resident, exclusive: true), mappingEpoch: 1)))
+      else { return XCTFail("second read must reach backing") }
+      XCTAssertEqual(director.handoffs.snapshot(of: backingID)?.admissions, 2)
+
+      XCTAssertTrue(director.backingOperationStarted(second))
+      _ = director.finishBacking(second, completion: .resolvedUnchanged, mappingEpoch: 1)
+      XCTAssertEqual(director.finishPublication(second, published: false), .terminal(.retry))
+      // The first fault still holds the epoch open: the empty-check must not
+      // close a record another in-flight fault is about to publish through.
+      XCTAssertEqual(director.handoffs.snapshot(of: backingID)?.admissions, 1)
+
+      XCTAssertTrue(director.backingOperationStarted(first))
+      let advanced = director.finishBacking(first, completion: .resolvedUnchanged, mappingEpoch: 1)
+      guard case .publish(backingID, _) = advanced.step else {
+        return XCTFail("backing success must reach publication")
+      }
+      XCTAssertEqual(director.finishPublication(first, published: true), .completed)
+      XCTAssertEqual(director.handoffs.snapshot(of: backingID)?.consumers, 1)
+      XCTAssertEqual(director.handoffs.snapshot(of: backingID)?.admissions, 0)
+    }
+  }
+
+  func testCancellationWithdrawsBeginAdmissionWithoutStrandingTheEpoch() {
+    withDirector { director in
+      guard case .transaction(_, .restoreBacking(.none, backingID)) = director.begin(
+        request(access: .read), lookup: mapping(kind: .resident, exclusive: true))
+      else { return XCTFail("resident read must reach backing") }
+      XCTAssertEqual(director.handoffs.snapshot(of: backingID)?.admissions, 1)
+      XCTAssertEqual(director.cancelFaults(consumer: consumer), 1)
+      XCTAssertEqual(director.activeTransactions(), 0)
+      XCTAssertNil(director.handoffs.snapshot(of: backingID))
     }
   }
 }
