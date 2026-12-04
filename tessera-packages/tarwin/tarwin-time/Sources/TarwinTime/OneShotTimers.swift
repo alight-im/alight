@@ -131,6 +131,13 @@ public struct OneShotTimers: ~Copyable {
   private var wakeCount = 0
   public private(set) var count = 0
 
+  /// Most armed timers one queue's storage can hold. The process object
+  /// owner enforces section 32's aggregate per-process quota across queues;
+  /// this is the fixed width of one queue, shared by every composition that
+  /// sizes storage for it.
+  @_semantics("tarwin.context.any")
+  public static var maximumSlots: Int { 65_536 }
+
   /// Construct the queue permanently bound to its clock. CPU-time domains
   /// require the nonzero identity whose consumed CPU time they measure;
   /// system-clock domains require `.system`. Invalid combinations fail
@@ -145,7 +152,7 @@ public struct OneShotTimers: ~Copyable {
     storage: UnsafeMutableBufferPointer<TimerSlot>, identity: UInt64, domain: TimerDomain,
     wakesSystem: Bool, clockBinding: TimerClockBinding = .system
   ) {
-    guard identity != 0, !storage.isEmpty, storage.count <= 65_536,
+    guard identity != 0, !storage.isEmpty, storage.count <= Self.maximumSlots,
       clockBinding.matches(domain)
     else { return nil }
     unsafe slots = unsafe storage

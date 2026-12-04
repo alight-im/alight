@@ -48,6 +48,13 @@ private func constructsQueue(
   }
 }
 
+@Test func timerQueueRefusesBackingBeyondItsWidth() throws {
+  var slots = Array(repeating: TimerSlot(), count: OneShotTimers.maximumSlots + 1)
+  slots.withUnsafeMutableBufferPointer { storage in
+    #expect(!constructsQueue(storage: storage, domain: .monotonic, binding: .system))
+  }
+}
+
 @Test func indexedTimersStayOrderedAcrossCancelAndSlotReuse() throws {
   let clock = try #require(SystemClocks(frequency: 1_000_000_000, counter: 0))
   let origin = try #require(clock.read(counter: 0))
@@ -119,13 +126,15 @@ private func constructsQueue(
 @Test func timerCapacityAndQoS() throws {
   let clock = try #require(SystemClocks(frequency: 1_000_000_000, counter: 0))
   let now = try #require(clock.read(counter: 0))
-  try withTimers(.boot, count: 65536) { queue in
-    for i in 1...65536 {
+  try withTimers(.boot, count: OneShotTimers.maximumSlots) { queue in
+    for i in 1...OneShotTimers.maximumSlots {
       guard queue.arm(deadline: UInt64(i), at: now, tolerance: .strict, cookie: UInt64(i)) != nil
       else { Issue.record("refused within capacity"); return }
     }
-    let full = queue.arm(deadline: 100, at: now, tolerance: .strict, cookie: 65537)
-    #expect(full == nil && queue.count == 65536)
+    let full = queue.arm(
+      deadline: 100, at: now, tolerance: .strict,
+      cookie: UInt64(OneShotTimers.maximumSlots + 1))
+    #expect(full == nil && queue.count == OneShotTimers.maximumSlots)
   }
   try withTimers(.monotonic, wake: true, count: 1) { queue in
     for (q,limit) in [(TimerTolerance.interactive, UInt64(1_000_000)), (.standard,5_000_000),

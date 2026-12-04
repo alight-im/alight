@@ -98,7 +98,8 @@ public struct KernelScheduler<Platform: KernelSchedulerPlatform>: @unchecked Sen
   public static func storageBytes(
     cpus: Int, threadsPerCPU: Int, timerSlots: Int, waitEdges: Int = 0
   ) -> Int? {
-    guard cpus > 0, cpus <= Coordinator.maximumCPUs, timerSlots > 0, timerSlots <= 1 << 20,
+    guard cpus > 0, cpus <= Coordinator.maximumCPUs, timerSlots > 0,
+      timerSlots <= OneShotTimers.maximumSlots,
       let cells = SchedulerPlacementBoard.cellCount(cpus: cpus),
       let extra = extensionSlots(threads: threadsPerCPU),
       let graph = waitGraph(cpus: cpus, threadsPerCPU: threadsPerCPU, waitEdges: waitEdges)

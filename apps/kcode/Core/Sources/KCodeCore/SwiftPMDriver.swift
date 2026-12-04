@@ -304,6 +304,67 @@ public struct SwiftPMDriver: Sendable {
     return flags
   }
 
+  /// Linker flags for the system libraries the open-source Foundation
+  /// objects need. A downstream executable consumes those objects through
+  /// the aggregate archive rather than through SwiftPM's package graph, so
+  /// the linker settings declared by the vendored Foundation packages have
+  /// to be restated here. The object archives come first; these libraries
+  /// follow them in link order.
+  static func openSourceFoundationLinkFlags(modules: Set<String>, destination: Destination?) -> [String] {
+    guard modules.contains("Foundation") else { return [] }
+    #if canImport(Darwin)
+    let hostIsApple = true
+    #else
+    let hostIsApple = false
+    #endif
+    let targetIsApple = destination?.targetTriple?.contains("-apple-") ?? hostIsApple
+    if targetIsApple {
+      return [
+        "-Xlinker", "-lcurl",
+        "-Xlinker", "-lxml2",
+        // ICU is C++; a Mac Catalyst link does not bring in the C++ runtime by itself.
+        "-Xlinker", "-lc++",
+        "-Xlinker", "-dead_strip_dylibs",
+      ]
+    }
+
+    #if os(Linux)
+    return [
+      "-Xlinker", "-lcurl",
+      "-Xlinker", "-lxml2",
+      "-Xlinker", "-lstdc++",
+    ]
+    #elseif os(Windows)
+    // Windows linker inputs name their import/static libraries directly;
+    // there is no -l spelling for the MSVC linker.
+    return [
+      "-Xlinker", "libcurl.lib",
+      "-Xlinker", "zlibstatic.lib",
+      "-Xlinker", "brotlicommon.lib",
+      "-Xlinker", "brotlidec.lib",
+      "-Xlinker", "libxml2s.lib",
+    ]
+    #elseif os(Android)
+    return [
+      "-Xlinker", "-lcurl",
+      "-Xlinker", "-lxml2",
+      "-Xlinker", "-llog",
+      "-Xlinker", "-lc++",
+    ]
+    #elseif os(WASI)
+    return [
+      "-Xlinker", "-lwasi-emulated-getpid",
+      "-Xlinker", "-lwasi-emulated-signal",
+      "-Xlinker", "-lwasi-emulated-mman",
+    ]
+    #else
+    return [
+      "-Xlinker", "-lcurl",
+      "-Xlinker", "-lxml2",
+    ]
+    #endif
+  }
+
   /// `-load-plugin-executable` flags for macro plugins, in module-name
   /// order so the command is reproducible.
   static func macroPluginFlags(_ plugins: [String: URL]) -> [String] {
@@ -319,6 +380,7 @@ public struct SwiftPMDriver: Sendable {
     for archive in kiosModules.linkerArchives {
       flags += ["-Xlinker", archive.path]
     }
+    flags += openSourceFoundationLinkFlags(modules: kiosModules.modules, destination: destination)
     return flags
   }
 

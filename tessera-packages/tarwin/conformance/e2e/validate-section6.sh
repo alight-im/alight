@@ -158,6 +158,19 @@ boundary_current() {  # <detail>
     return 0
 }
 
+# Whether the soft-reboot probe is still the tree's only soft-reboot chain:
+# 0 while the composed kernel image links no tarwin-update module, 1 when
+# one does (the probe result can no longer be recorded as the production
+# chain's boundary), 2 when the composition evidence itself is absent.
+soft_reboot_boundary_current() {
+    local build=$here/../../../tessera/build/tarwin-kernel/build-kernel.sh
+    [[ -f $build ]] || return 2
+    if sed '/^[[:space:]]*#/d' "$build" | grep -q 'tarwin-update/'; then
+        return 1
+    fi
+    return 0
+}
+
 rows=$(selected_rows)
 [[ -n $rows ]] || { echo "validate-section6.sh: the selection names no matrix entries" >&2; exit 2; }
 mkdir -p "$output"
@@ -260,6 +273,27 @@ while IFS=$'\t' read -r area chain arch action detail; do
         continue
     fi
     [[ $action == run ]] || { echo "validate-section6.sh: unknown matrix action $action" >&2; exit 2; }
+    if [[ $area/$chain == soft-reboot/probe ]]; then
+        # A passing probe is section 6.4 evidence only while it remains the
+        # chain the tree has. Once the composed kernel links tarwin-update,
+        # the probe is a control and the production-chain validation has to
+        # be implemented in this matrix in the same change.
+        soft_state=0
+        soft_reboot_boundary_current || soft_state=$?
+        case "$soft_state" in
+            0);;
+            1)
+                printf '%s\t%s\t%s\tfailed\t%s\n' "$area" "$chain" "$arch" "$detail,boundary-no-longer-exact" >>"$report"
+                failures=$((failures + 1))
+                continue
+                ;;
+            *)
+                printf '%s\t%s\t%s\tno-verdict\t%s\n' "$area" "$chain" "$arch" "$detail,boundary-evidence-unavailable" >>"$report"
+                without_verdict=$((without_verdict + 1))
+                continue
+                ;;
+        esac
+    fi
     code=0
     run_row "$area" "$chain" "$arch" "$detail" || code=$?
     case "$code" in

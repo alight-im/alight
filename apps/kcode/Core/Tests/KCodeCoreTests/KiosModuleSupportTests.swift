@@ -99,6 +99,71 @@ struct KiosModuleSupportTests {
     }
   }
 
+  @Test func openSourceFoundationAddsItsSystemLinkLibraries() throws {
+    let driver = SwiftPMDriver(console: .quiet)
+    let modules = KiosModuleSet(directories: [], modules: ["Foundation"])
+    let command = try driver.buildCommand(
+      for: BuildRequest(package: FileManager.default.temporaryDirectory), kiosModules: modules)
+
+    #if canImport(Darwin)
+    for library in ["-lcurl", "-lxml2", "-lc++"] {
+      guard let index = command.arguments.firstIndex(of: library) else {
+        Issue.record("missing \(library) in \(command.arguments)")
+        continue
+      }
+      #expect(command.arguments[index - 1] == "-Xlinker")
+    }
+    #expect(command.arguments.contains("-dead_strip_dylibs"))
+    #elseif os(Linux)
+    for library in ["-lcurl", "-lxml2", "-lstdc++"] {
+      guard let index = command.arguments.firstIndex(of: library) else {
+        Issue.record("missing \(library) in \(command.arguments)")
+        continue
+      }
+      #expect(command.arguments[index - 1] == "-Xlinker")
+    }
+    #elseif os(Windows)
+    for library in ["libcurl.lib", "zlibstatic.lib", "brotlicommon.lib", "brotlidec.lib", "libxml2s.lib"] {
+      guard let index = command.arguments.firstIndex(of: library) else {
+        Issue.record("missing \(library) in \(command.arguments)")
+        continue
+      }
+      #expect(command.arguments[index - 1] == "-Xlinker")
+    }
+    #endif
+  }
+
+  @Test func aggregateArchivesLinkBeforeFoundationSystemLibraries() throws {
+    let fixture = try Fixture()
+    let foundation = fixture.addFile("libKiosOpenSourceFoundation.a")
+    let driver = SwiftPMDriver(console: .quiet)
+    let modules = KiosModuleSet(
+      directories: [fixture.modules], modules: ["Foundation"], linkerArchives: [foundation])
+    let command = try driver.buildCommand(
+      for: BuildRequest(package: fixture.root), kiosModules: modules)
+
+    guard let archiveIndex = command.arguments.firstIndex(of: foundation.path) else {
+      Issue.record("missing archive in \(command.arguments)")
+      return
+    }
+    #if canImport(Darwin)
+    let systemLibrary = "-lcurl"
+    #elseif os(Linux) || os(Android)
+    let systemLibrary = "-lcurl"
+    #elseif os(Windows)
+    let systemLibrary = "libcurl.lib"
+    #elseif os(WASI)
+    let systemLibrary = "-lwasi-emulated-getpid"
+    #else
+    let systemLibrary = "-lcurl"
+    #endif
+    guard let libraryIndex = command.arguments.firstIndex(of: systemLibrary) else {
+      Issue.record("missing \(systemLibrary) in \(command.arguments)")
+      return
+    }
+    #expect(archiveIndex < libraryIndex)
+  }
+
   @Test func aggregateArchivesLinkInDependencyOrder() throws {
     let fixture = try Fixture()
     let foundation = fixture.addFile("libKiosOpenSourceFoundation.a")
