@@ -444,21 +444,51 @@ final class WalkerTests: XCTestCase {
       .fault(.stage1Reserved(va)))
   }
 
-  func testRVShadowStackEncodingIsValidButRefusesOrdinaryWrite() {
+  func testRVShadowStackEncodingReadsButRefusesOrdinaryWriteAndExecute() {
     let (memory, stage2) = makeIdentityMachine()
     let data: UInt64 = 0x20000
     let va: UInt64 = 0x678
     // R=0/W=1/X=0 at the leaf level is the Zicfiss shadow-stack encoding.
+    // It is not ordinary write permission: Zicfiss keeps ordinary reads legal
+    // and ordinary stores out, while TVISA has no shadow-stack store form.
+    let leaf = rvLeaf(data, flags: 1 << 2 | 1 << 4)
+    let table = makeRVTables(memory, leaf: leaf, va: va)
+    let walker = RVStageOneWalker(
+      configuration: RVStageOneConfiguration(levels: 3, shadowStack: true))
+
+    XCTAssertEqual(
+      walker.translate(
+        virtualAddress: va, rootIntermediateAddress: table.root, operation: .read,
+        privilege: .user, stage2: stage2, memory: memory),
+      .translated(hostAddress: data + va, intermediateAddress: data + va, permissions: [.read]))
+    XCTAssertEqual(
+      walker.translate(
+        virtualAddress: va, rootIntermediateAddress: table.root, operation: .write,
+        privilege: .user, stage2: stage2, memory: memory),
+      .fault(.stage1Permission(va, .write)))
+    XCTAssertEqual(
+      walker.translate(
+        virtualAddress: va, rootIntermediateAddress: table.root, operation: .execute,
+        privilege: .user, stage2: stage2, memory: memory),
+      .fault(.stage1Permission(va, .execute)))
+    // The successful read publishes the hardware accessed mark; the refused
+    // ordinary write and execute neither clear it nor manufacture a dirty mark.
+    XCTAssertEqual(memory.readWord(table.leafEntryAddress), leaf | 1 << 6)
+  }
+
+  func testRVShadowStackEncodingIsReservedWithoutZicfissEvidence() {
+    let (memory, stage2) = makeIdentityMachine()
+    let data: UInt64 = 0x20000
+    let va: UInt64 = 0x678
     let leaf = rvLeaf(data, flags: 1 << 2 | 1 << 4)
     let table = makeRVTables(memory, leaf: leaf, va: va)
     let walker = RVStageOneWalker(configuration: RVStageOneConfiguration(levels: 3))
 
-    let result = walker.translate(
-      virtualAddress: va, rootIntermediateAddress: table.root, operation: .write,
-      privilege: .user, stage2: stage2, memory: memory)
-
-    XCTAssertEqual(result, .fault(.stage1Permission(va, .write)))
-    XCTAssertEqual(memory.readWord(table.leafEntryAddress), leaf)
+    XCTAssertEqual(
+      walker.translate(
+        virtualAddress: va, rootIntermediateAddress: table.root, operation: .read,
+        privilege: .user, stage2: stage2, memory: memory),
+      .fault(.stage1Reserved(va)))
   }
 
   func testRVWriteWithoutReadWithExecuteOrAboveLeafIsReserved() {
@@ -621,7 +651,7 @@ final class WalkerTests: XCTestCase {
 
     let rvConfiguration = RVStageOneConfiguration(
       levels: 4, physicalBits: 56,
-      supervisorUserMemoryAccess: true, accessAndDirtyBits: true)
+      supervisorUserMemoryAccess: true, accessAndDirtyBits: true, shadowStack: true)
     let rv = NestedStageOneDescription.rv64(
       configuration: rvConfiguration, rootIntermediateAddress: 0x12000)
     XCTAssertEqual(
@@ -631,8 +661,9 @@ final class WalkerTests: XCTestCase {
       rv)
     XCTAssertNil(
       NestedStageOneDescription(
-        mode: rv.mode, packedConfiguration: rv.packedConfiguration | 1 << 18,
-        rootIntermediateAddress: rv.rootIntermediateAddress))
+        mode: rv.mode, packedConfiguration: rv.packedConfiguration | 1 << 19,
+        rootIntermediateAddress: rv.rootIntermediateAddress),
+      "rv64 configuration bit 19 is reserved")
     XCTAssertNil(
       NestedStageOneDescription(
         mode: 0, packedConfiguration: 0, rootIntermediateAddress: 0x1000))

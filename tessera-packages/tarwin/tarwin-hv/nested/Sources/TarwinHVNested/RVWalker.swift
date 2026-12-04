@@ -3,15 +3,21 @@ public struct RVStageOneConfiguration: Equatable, Sendable {
   public var physicalBits: UInt8
   public var supervisorUserMemoryAccess: Bool
   public var accessAndDirtyBits: Bool
+  /// Whether the guest hypervisor exposed Zicfiss shadow-stack memory in
+  /// this stage-one translation regime. Without that evidence the write-only
+  /// leaf encoding is reserved rather than a shadow-stack page.
+  public var shadowStack: Bool
 
   public init(
     levels: UInt8 = 4, physicalBits: UInt8 = 50,
-    supervisorUserMemoryAccess: Bool = false, accessAndDirtyBits: Bool = true
+    supervisorUserMemoryAccess: Bool = false, accessAndDirtyBits: Bool = true,
+    shadowStack: Bool = false
   ) {
     self.levels = levels
     self.physicalBits = physicalBits
     self.supervisorUserMemoryAccess = supervisorUserMemoryAccess
     self.accessAndDirtyBits = accessAndDirtyBits
+    self.shadowStack = shadowStack
   }
 
   public var valid: Bool {
@@ -21,10 +27,13 @@ public struct RVStageOneConfiguration: Equatable, Sendable {
 
 /// An Sv39/Sv48/Sv57 stage-one walker. It implements the RISC-V leaf rules,
 /// user/supervisor access with SUM, naturally aligned superpages, and
-/// hardware A/D updates. Write-without-read is reserved except for the one
-/// Zicfiss shadow-stack encoding, which no ordinary TVISA access may use.
-/// PBMT, global and software bits do not change address translation here;
-/// Svnapot's one architectural 64 KiB contiguous shape is implemented.
+/// hardware A/D updates. Write-without-read is reserved unless Zicfiss is
+/// exposed and the leaf has the architecture's 4 KiB shadow-stack encoding.
+/// That encoding is not ordinary write permission: ordinary reads use it,
+/// ordinary writes and instruction fetches fault, and the shadow-stack store
+/// form is outside TVISA. PBMT, global and software bits do not change
+/// address translation here; Svnapot's one architectural 64 KiB contiguous
+/// shape is implemented.
 public struct RVStageOneWalker: Sendable {
   public let configuration: RVStageOneConfiguration
 
@@ -123,11 +132,12 @@ public struct RVStageOneWalker: Sendable {
       let writeWithoutRead = entry & Self.write != 0 && entry & Self.read == 0
       if writeWithoutRead {
         // Zicfiss gives one write-only encoding a meaning: a shadow-stack
-        // page at the 4 KiB leaf level with X clear. TVISA has no shadow-
-        // stack store operation, so the encoding is a valid shadow-stack
-        // page but every ordinary access through this walker faults below.
-        // Write-only with X set, or above the leaf level, remains reserved.
-        guard level == 0, entry & Self.execute == 0 else {
+        // page at the 4 KiB leaf level with X clear. Without the feature's
+        // control evidence the same bits are reserved. TVISA has no shadow-
+        // stack store operation, so ordinary writes through this walker fault
+        // below even when the encoding itself is valid. Write-only with X
+        // set, or above the leaf level, remains reserved in every regime.
+        guard configuration.shadowStack, level == 0, entry & Self.execute == 0 else {
           return .fault(.stage1Reserved(virtualAddress))
         }
       }
@@ -167,7 +177,10 @@ public struct RVStageOneWalker: Sendable {
     }
     switch operation {
     case .read:
-      guard leafEntry & Self.read != 0 else {
+      // In the shadow-stack encoding the write-only bit pattern is not the
+      // data-read bit's ordinary meaning: Zicfiss explicitly leaves ordinary
+      // reads of a shadow-stack page legal while refusing ordinary writes.
+      guard shadowStackPage || leafEntry & Self.read != 0 else {
         return .fault(.stage1Permission(virtualAddress, operation))
       }
     case .write:
@@ -232,7 +245,7 @@ public struct RVStageOneWalker: Sendable {
       let dataAccessible = privilege == .user || !userPage
         || configuration.supervisorUserMemoryAccess
       if dataAccessible {
-        if leafEntry & Self.read != 0 { stage1.insert(.read) }
+        if shadowStackPage || leafEntry & Self.read != 0 { stage1.insert(.read) }
         if leafEntry & Self.write != 0, !shadowStackPage { stage1.insert(.write) }
       }
       let executeRingAllowed = privilege == .user || !userPage
