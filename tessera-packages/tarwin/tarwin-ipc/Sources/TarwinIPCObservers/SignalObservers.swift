@@ -46,7 +46,7 @@ public struct ObserverSlot {
 /// ports: a wait cannot keep the last port handle or event-pair end alive.
 public struct SignalObservers: ~Copyable {
   private var object: UnsafePointer<ObjectHeader>?
-  private var slots: UnsafeMutableBufferPointer<ObserverSlot>
+  private var slots: IPCPinnedSlab<ObserverSlot>
   private var first = -1, last = -1, free: Int
   public private(set) var count = 0
   /// The generation the next armed observer carries in its operation's
@@ -62,7 +62,7 @@ public struct SignalObservers: ~Copyable {
   /// no position is ever uninitialized or deinitialized while the slab lives.
   public init() {
     object = nil
-    slots = UnsafeMutableBufferPointer(start: nil, count: 0)
+    unsafe slots = IPCPinnedSlab(UnsafeMutableBufferPointer(start: nil, count: 0))
     free = -1
   }
 
@@ -74,16 +74,33 @@ public struct SignalObservers: ~Copyable {
   }
 
   /// At most 256 slots: the attachment names a slot in eight bits.
+  // Invariant: `storage` is initialized, pinned storage that outlives this
+  // list and is never touched outside it. Positions are afterward rewritten
+  // only by ordinary assignment here; none is dynamically initialized,
+  // manually overwritten as raw memory or deinitialized while the list lives.
   public init(
     object: UnsafePointer<ObjectHeader>, storage: UnsafeMutableBufferPointer<ObserverSlot>
   ) {
     precondition(storage.count <= 256)
     self.object = object
-    slots = storage
+    unsafe slots = IPCPinnedSlab(storage)
     free = storage.isEmpty ? -1 : 0
-    for i in storage.indices {
-      storage[i] = ObserverSlot()
-      storage[i].next = i + 1 < storage.count ? i + 1 : -1
+    for i in slots.indices {
+      slots[i] = ObserverSlot()
+      slots[i].next = i + 1 < slots.count ? i + 1 : -1
+    }
+  }
+
+  /// The same list over storage already owned through a pinned slab, such
+  /// as one fixed sub-slab of an observer registry's larger slab.
+  public init(object: UnsafePointer<ObjectHeader>, storage slab: IPCPinnedSlab<ObserverSlot>) {
+    precondition(slab.count <= 256)
+    self.object = object
+    slots = slab
+    free = slab.isEmpty ? -1 : 0
+    for i in slots.indices {
+      slots[i] = ObserverSlot()
+      slots[i].next = i + 1 < slab.count ? i + 1 : -1
     }
   }
 

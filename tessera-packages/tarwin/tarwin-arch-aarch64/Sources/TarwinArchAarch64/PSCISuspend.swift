@@ -130,11 +130,13 @@ public enum ArmSuspendContextLayout {
 
   @_semantics("tarwin.context.any")
   static func addressesAreValid(
-    physical: UInt64, entry: UInt64, transitionRoot: UInt64, keys: UInt64
+    physical: UInt64, entry: UInt64, transitionRoot: UInt64, keys: UInt64,
+    format: ArmDescriptorFormat
   ) -> Bool {
-    let all = physical | entry | transitionRoot | keys
+    let physicalLimit = format.physicalLimit
     return physical != 0 && entry != 0 && transitionRoot != 0 && keys != 0
-      && all >> 48 == 0
+      && physical < physicalLimit && entry < physicalLimit && keys < physicalLimit
+      && transitionRoot < UInt64(1) << 48
       && physical & UInt64(alignment - 1) == 0
       && entry & 3 == 0
       && transitionRoot & 0x3fff == 0
@@ -211,12 +213,12 @@ public func armDecodeFirmwareIdle(routine: UInt64, firmware: UInt64) -> ArmFirmw
       banks: ArmSuspendRegisterBanks
     ) {
       let address = UInt64(UInt(bitPattern: storage))
-      guard address >= 0xffff_8000_0000_0000,
+      guard address >= armKernelHalfBase(format: transitionRoot.format),
         address & UInt64(ArmSuspendContextLayout.alignment - 1) == 0,
         ArmSuspendRegisterBanks.all.isSuperset(of: banks),
         ArmSuspendContextLayout.addressesAreValid(
           physical: physical, entry: resumeEntry, transitionRoot: transitionRoot.physical,
-          keys: keys)
+          keys: keys, format: transitionRoot.format)
       else { return nil }
       var offset = 0
       while offset < ArmSuspendContextLayout.size {

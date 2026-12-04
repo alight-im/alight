@@ -40,7 +40,7 @@ public struct SignalRegistry: ~Copyable {
   /// Initialized fixed storage: position i has a live SignalObservers payload
   /// exactly while entries[i].live. The optional payload owns the lifetime.
   private let observers: IPCPinnedSlab<SignalObserverStorage>
-  private let slotStorage: UnsafeMutableBufferPointer<ObserverSlot>
+  private let slotStorage: IPCPinnedSlab<ObserverSlot>
   private var freeHead = -1
   public private(set) var count = 0
 
@@ -59,7 +59,7 @@ public struct SignalRegistry: ~Copyable {
     else { return nil }
     self.entries = IPCPinnedSlab(index)
     self.observers = IPCPinnedSlab(storage)
-    slotStorage = entries
+    unsafe slotStorage = IPCPinnedSlab(entries)
     for i in index.indices {
       self.entries[i] = Entry()
       self.entries[i].freeNext = i + 1 == index.count ? -1 : i + 1
@@ -139,8 +139,7 @@ public struct SignalRegistry: ~Copyable {
     entries[i].live = true
     linkEntry(i, koid: object.pointee.koid)
     let base = i * Self.observerSlotsPerObject
-    let storage = UnsafeMutableBufferPointer(
-      rebasing: slotStorage[base..<base + Self.observerSlotsPerObject])
+    let storage = slotStorage.slice(base..<base + Self.observerSlotsPerObject)
     observers[i].list = SignalObservers(object: object, storage: storage)
     count += 1
     return pointer(toLiveListAt: i)

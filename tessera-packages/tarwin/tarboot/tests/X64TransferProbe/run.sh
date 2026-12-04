@@ -49,7 +49,7 @@ if [ "${TARBOOT_PREBUILT:-}" != 1 ]; then
   openssl req -x509 -newkey ed25519 -nodes -subj /CN=probe -keyout "$work/root.key" \
     -outform DER -out "$work/root.der" 2>/dev/null
   TARBOOT_RELEASE_ROOT=$work/root.der TARBOOT_REVOCATIONS=$work/revocations \
-    "$tarboot/uefi/build.sh" x64 "$out"
+    sh "$tarboot/uefi/build.sh" x64 "$out"
 fi
 pe=x86_64-unknown-windows-msvc
 five=

@@ -84,10 +84,11 @@ import Testing
 @Test func suspendBlockAddressesAreChecked() {
   func valid(
     physical: UInt64 = 0x4701_0000, entry: UInt64 = 0x4008_1000,
-    root: UInt64 = 0x4110_0000, keys: UInt64 = 0x4008_8008
+    root: UInt64 = 0x4110_0000, keys: UInt64 = 0x4008_8008,
+    format: ArmDescriptorFormat = .bits48
   ) -> Bool {
     ArmSuspendContextLayout.addressesAreValid(
-      physical: physical, entry: entry, transitionRoot: root, keys: keys)
+      physical: physical, entry: entry, transitionRoot: root, keys: keys, format: format)
   }
   #expect(valid())
   #expect(!valid(physical: 0))
@@ -100,6 +101,29 @@ import Testing
   #expect(!valid(keys: 0x4008_8004))
   #expect(!valid(physical: 1 << 48))
   #expect(!valid(keys: 1 << 52))
+}
+
+@Test func suspendBlockPinnedAddressesUseTheSelectedPhysicalOutputWidth() {
+  func valid(
+    physical: UInt64 = 0x4701_0000, entry: UInt64 = 0x4008_1000,
+    root: UInt64 = 0x4110_0000, keys: UInt64 = 0x4008_8008,
+    format: ArmDescriptorFormat
+  ) -> Bool {
+    ArmSuspendContextLayout.addressesAreValid(
+      physical: physical, entry: entry, transitionRoot: root, keys: keys, format: format)
+  }
+  #expect(valid(physical: 1 << 48, format: .bits52))
+  #expect(valid(entry: 1 << 48, format: .bits52))
+  #expect(valid(keys: 1 << 48, format: .bits52))
+  #expect(!valid(physical: 1 << 48, format: .bits48))
+  #expect(!valid(entry: 1 << 48, format: .bits48))
+  #expect(!valid(keys: 1 << 48, format: .bits48))
+  #expect(!valid(physical: 1 << 52, format: .bits52))
+  #expect(!valid(entry: 1 << 52, format: .bits52))
+  #expect(!valid(keys: 1 << 52, format: .bits52))
+  // The transition root is translation-table backing, not ordinary pinned
+  // memory, so it keeps AA-059's narrower bound in either regime.
+  #expect(!valid(root: 1 << 48, format: .bits52))
 }
 
 @Test func suspendBlockLayoutAgreesWithTheAssemblyHeader() throws {

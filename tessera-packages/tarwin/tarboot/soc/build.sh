@@ -53,4 +53,4 @@ clang -target "$asmtriple" $assemble -c "$here/$arch/Entry.S" -o "$out/entry.o"
 ld.lld -pie -z norelro -z max-page-size=4096 --no-dynamic-linker -T "$here/$arch/payload.ld" \
   -o "$out/tarboot.elf" "$out/entry.o" "$out/payload.o"
 llvm-objcopy -O binary "$out/tarboot.elf" "$out/tarboot.img"
-[ "$arch" != rv64 ] || "$here/rv64/landing-pads.sh" "$out/tarboot.elf" "$out/tarboot.img"
+[ "$arch" != rv64 ] || sh "$here/rv64/landing-pads.sh" "$out/tarboot.elf" "$out/tarboot.img"

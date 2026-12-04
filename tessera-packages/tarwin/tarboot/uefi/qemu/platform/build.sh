@@ -37,7 +37,7 @@ if [ -z "$pe" ]; then
     -T "$here/rv64/application.ld" -o "$out/platform.elf" \
     "$out/entry.o" "$out/platform.o" "$out/platform-runtime.o"
   llvm-objcopy -O binary "$out/platform.elf" "$out/platform.efi"
-  "$here/../../../soc/rv64/landing-pads.sh" "$out/platform.elf" "$out/platform.efi"
+  sh "$here/../../../soc/rv64/landing-pads.sh" "$out/platform.elf" "$out/platform.efi"
   exit 0
 fi
 # shellcheck disable=SC2086
