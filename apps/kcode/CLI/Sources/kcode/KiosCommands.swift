@@ -113,6 +113,10 @@ struct KiosBuild: AsyncParsableCommand {
     help: "A framework package to leave out of the graph, such as KwiftData (repeat for more).")
   var excluded: [String] = []
 
+  @Option(
+    help: "Where the build is headed, as an xcodebuild -destination specifier (default: the host). A cross build's modules land in usr/lib/kios/<triple>.")
+  var destination: String?
+
   func run() async throws {
     let tree = try Kios.tree(tree)
     let sdk = out.map(URL.init(fileURLWithPath:))
@@ -120,13 +124,15 @@ struct KiosBuild: AsyncParsableCommand {
     let driver = SwiftPMDriver()
     let configuration = try BuildConfiguration(argument: configuration ?? "Debug")
     let flags = swiftFlags.flatMap { ["-Xswiftc", $0] } + cFlags.flatMap { ["-Xcc", $0] }
+    let target = try destination.map { try Destination(specifier: $0) }
     print("Building \(tree.packages.count) packages (\(configuration.rawValue)) from \(tree.url.path) into \(sdk.path)")
     let unknown = excluded.filter { name in !tree.packages.contains { $0.lastPathComponent == name } }
     guard unknown.isEmpty else {
       throw ValidationError("not packages of the tree: \(unknown.joined(separator: ", "))")
     }
     let built = try await tree.build(
-      into: sdk, using: driver, configuration: configuration, extraSwiftFlags: flags, excluding: Set(excluded))
+      into: sdk, using: driver, configuration: configuration, extraSwiftFlags: flags,
+      excluding: Set(excluded), destination: target)
     print("Built \(built.count) packages; SDK at \(sdk.path)")
   }
 }

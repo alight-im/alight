@@ -110,6 +110,33 @@ struct SDKStoreTests {
     #expect(command.arguments.contains("-isysroot"))
   }
 
+  @Test func crossBuildResolvesTheTriplesModuleFolder() throws {
+    let fixture = try Fixture()
+    let url = try fixture.addSDK("KiOS.sdk", canonicalName: "kios", kiosModules: ["KIOKit"])
+    // A `kcode kios build --destination` SDK keeps each platform's
+    // modules in `usr/lib/kios/<triple>`.
+    let triple = "arm64-apple-ios27.0-macabi"
+    let perPlatform = url.appending(path: "usr/lib/kios/\(triple)", directoryHint: .isDirectory)
+    try FileManager.default.createDirectory(at: perPlatform, withIntermediateDirectories: true)
+    FileManager.default.createFile(
+      atPath: perPlatform.appending(path: "KIOKit.swiftmodule").path, contents: nil)
+    let driver = SwiftPMDriver(sdkStore: fixture.store, console: .quiet)
+
+    var cross = BuildRequest(package: URL(fileURLWithPath: "/tmp/p"))
+    cross.sdk = "kios"
+    cross.destination = try Destination(specifier: "platform=macOS,variant=Mac Catalyst")
+    #expect(try driver.kiosModuleDirectories(for: cross).map(\.path).contains(perPlatform.path))
+    // The flat folder's host modules cannot satisfy a cross compile.
+    #expect(try !driver.kiosModuleDirectories(for: cross)
+      .map(\.path).contains(url.appending(path: "usr/lib/kios").path))
+    // A destination the SDK holds no modules for falls back to the flat
+    // folder, as a host build does.
+    var device = cross
+    device.destination = try Destination(specifier: "platform=iOS")
+    #expect(try driver.kiosModuleDirectories(for: device)
+      .map(\.path).contains(url.appending(path: "usr/lib/kios").path))
+  }
+
   @Test func unknownSDKIsAnError() throws {
     let fixture = try Fixture()
     let driver = SwiftPMDriver(sdkStore: fixture.store, console: .quiet)

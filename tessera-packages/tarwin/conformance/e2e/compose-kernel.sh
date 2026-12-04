@@ -2,13 +2,15 @@
 # Build the composed Tarwin kernel image for one architecture with the tree's
 # own composition (`tessera/build/tarwin-kernel/build-kernel.sh`):
 #
-#   compose-kernel.sh <aarch64|x64|rv64> <output directory> <tool build directory> [probe|preempt]
+#   compose-kernel.sh <aarch64|x64|rv64> <output directory> <tool build directory> [probe|preempt|observe|guard]
 #
-# With `probe` or `preempt` the image is that conformance variant of the
-# composition (`TARWIN_KERNEL_FAULT_PROBE`, `TARWIN_KERNEL_PREEMPT_PROBE`):
-# the same kernel packages around a composition that provokes one kernel
-# fault, or runs two threads that never yield. Its names end in `-probe` or
-# `-preempt`.
+# With `probe`, `preempt`, `observe` or `guard` the image is that conformance
+# variant of the composition (`TARWIN_KERNEL_FAULT_PROBE`,
+# `TARWIN_KERNEL_PREEMPT_PROBE`, `TARWIN_KERNEL_OBSERVE_PROBE`,
+# `TARWIN_KERNEL_GUARD_PROBE`): the same kernel packages around a composition
+# that provokes one kernel fault, runs two threads that never yield, traces
+# those two threads and then faults, or writes one byte past a large
+# allocation. Its names end in `-probe`, `-preempt`, `-observe` or `-guard`.
 #
 # Leaves `tarwin-kernel-<arch>.img` (unsigned kernel image) and `.elf` in the
 # output directory and prints one word:
@@ -25,7 +27,7 @@ set -euo pipefail
 
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 packages=$(CDPATH= cd -- "$here/../../.." && pwd)
-usage="usage: compose-kernel.sh <aarch64|x64|rv64> <output directory> <tool build directory> [probe|preempt]"
+usage="usage: compose-kernel.sh <aarch64|x64|rv64> <output directory> <tool build directory> [probe|preempt|observe|guard]"
 arch=${1:?$usage}
 output=${2:?$usage}
 tools=${3:?$usage}
@@ -34,6 +36,8 @@ case "${4:-}" in
     "") name=$arch;;
     probe) name=$arch-probe variant=(TARWIN_KERNEL_FAULT_PROBE=1);;
     preempt) name=$arch-preempt variant=(TARWIN_KERNEL_PREEMPT_PROBE=1);;
+    observe) name=$arch-observe variant=(TARWIN_KERNEL_OBSERVE_PROBE=1);;
+    guard) name=$arch-guard variant=(TARWIN_KERNEL_GUARD_PROBE=1);;
     *) echo "$usage" >&2; exit 2;;
 esac
 . "$here/toolchain.sh"
@@ -67,7 +71,7 @@ unreliable() {
     while read -r module; do
         log=$output/obj-$arch/$module.log
         if ! grep -aq 'error:' "$log" 2>/dev/null \
-            || grep -aq 'Program crashed\|Stack dump:\|error reading input file' "$log"; then
+            || grep -aq 'Program crashed\|Stack dump:\|error reading input file\|error opening input file' "$log"; then
             rm -f "$output/obj-$arch/$module.failed"
             echo "$module"
         fi

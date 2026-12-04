@@ -13,9 +13,9 @@
 #   (`build-guest.sh`), which runs tarboot's firmware interface and reports
 #   each step. x64 also boots QEMU's Secure Boot capable firmware build with
 #   no keys enrolled (configuration `secure-capable`).
-# - Configurations `staged-kernel`, `preempt-probe` and `panic-probe`: the
-#   kernel the tree composes (`compose-kernel.sh`) and its two conformance
-#   variants, entered directly as tarboot hands a kernel over. `soc-chain`,
+# - Configurations `staged-kernel`, `preempt-probe`, `panic-probe`,
+#   `observe-probe` and `guard-probe`: the kernel the tree composes
+#   (`compose-kernel.sh`) and its four conformance variants, entered directly as tarboot hands a kernel over. `soc-chain`,
 #   `tarboot-uefi` and `secure-uefi` boot the composed kernel through tarboot.
 # - Configuration `signed-w0`: the same boot set goes through tarboot's
 #   kernel-entering diagnostic image (`tarboot/tests/FirmwareProbe`), which
@@ -34,24 +34,12 @@
 #   TARWIN_E2E_SECONDS  how long one guest-image boot may take (default 120)
 #   TARWIN_E2E_UEFI_SECONDS  how long a boot of tarboot's UEFI application may take (default 600)
 #   TARWIN_E2E_TOOLS    a directory that keeps the host tool builds between runs
+#                       (and the copy of the tree they are made from)
+#   TARWIN_E2E_LIVE_TREE=1  build from the tree itself instead of a copy of it
 set -euo pipefail
 
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 . "$here/toolchain.sh"
-
-# The run stays in the tree it started on. A tree on a file system that is
-# taken away and mounted again under the run (a Cairn workspace whose daemon
-# restarts) fails every producer reading it at that moment, and such a
-# failure says nothing about the tree: the directory held here stops
-# answering then, and the run ends without a verdict.
-cd "$here"
-tree_held() {
-    ls . >/dev/null 2>&1 && [[ -r $here/boundaries.tsv ]] && return 0
-    echo "run.sh: the source tree went away during the run; nothing it produced or failed to produce since is a verdict" >&2
-    exit 2
-}
-# Every verdict is given here, and only on a tree that was there throughout.
-verdict() { tree_held; "$evaluator" "$@" || status=1; }
 
 record=()
 keep=0
@@ -66,12 +54,52 @@ for argument in "$@"; do
 done
 [[ ${#architectures[@]} -gt 0 ]] || architectures=(aarch64 x64 rv64)
 
-work=$(mktemp -d "${TMPDIR:-/tmp}/tarwin-e2e.XXXXXX")
+work=${TARWIN_E2E_WORK:-$(mktemp -d "${TMPDIR:-/tmp}/tarwin-e2e.XXXXXX")}
 cleanup() { if [[ $keep == 1 ]]; then echo "work directory: $work"; else rm -rf "$work"; fi; }
 trap cleanup EXIT
 
 tools=${TARWIN_E2E_TOOLS:-$work/tools}
 mkdir -p "$tools"
+
+# The run reads one state of the tree, from a copy on a local file system
+# (`snapshot-tree.sh`). A tree on a file system that is taken away and
+# mounted again under a run (a Cairn workspace whose daemon restarts), or
+# that a sync changes, fails or mixes whatever reads it at that moment, and
+# neither says anything about the tree. From here on `here` is the copy; the
+# record is the copy's until the run ends, when `--record` puts it back.
+# The shell reads a script as it runs it, so the run goes on as the copy's
+# own `run.sh`: nothing of it is read from the tree after the copy is taken.
+# `TARWIN_E2E_LIVE_TREE=1` runs on the tree itself.
+origin=${TARWIN_E2E_ORIGIN:-$here}
+if [[ ${TARWIN_E2E_LIVE_TREE:-0} != 1 && -z ${TARWIN_E2E_ORIGIN:-} ]]; then
+    echo "copying the tree the run builds from"
+    copy=$(bash "$here/snapshot-tree.sh" "$tools/tree") || exit 2
+    trap - EXIT
+    TARWIN_E2E_ORIGIN=$here TARWIN_E2E_WORK=$work exec bash "$copy/run.sh" "$@"
+fi
+cd "$here"
+ledger=$here/boundaries.tsv
+# Which number the kernel publishes for which stage is the kernel's to say:
+# the evaluator reads it from the declaration the kernel is composed from.
+export TARWIN_KERNEL_STAGES=$here/../../../tessera/build/tarwin-kernel/Sources/TarwinKernel/BootRecord.swift
+tree_held() {
+    ls . >/dev/null 2>&1 && [[ -r $ledger ]] && return 0
+    echo "run.sh: the source tree went away during the run; nothing it produced or failed to produce since is a verdict" >&2
+    exit 2
+}
+# Every verdict is given here, and only on a tree that was there throughout.
+verdict() { tree_held; "$evaluator" "$@" || status=1; }
+# Put the record the run wrote back in the tree it was copied from. When
+# that tree is away at this moment the record stays in the work directory.
+return_record() {
+    [[ ${#record[@]} -gt 0 && $here != "$origin" ]] || return 0
+    cmp -s "$ledger" "$origin/boundaries.tsv" 2>/dev/null && return 0
+    if cp "$ledger" "$origin/boundaries.tsv" 2>/dev/null; then return 0; fi
+    cp "$ledger" "$work/boundaries.tsv"
+    keep=1
+    echo "run.sh: the tree is away; the record is $work/boundaries.tsv, to be copied to $origin/boundaries.tsv" >&2
+    exit 2
+}
 
 # The firmware directory holding <file>: the one named, or one QEMU searches.
 firmware_directory() {
@@ -135,7 +163,7 @@ boot() {
     # says how far it got.
     [[ $code_status == 0 ]] || echo "$arch $configuration: QEMU ended with status $code_status (124 is the time limit)"
 
-    verdict evaluate "$arch" "$configuration" "$directory/console.log" "$here/boundaries.tsv" \
+    verdict evaluate "$arch" "$configuration" "$directory/console.log" "$ledger" \
         ${record[@]+"${record[@]}"}
 }
 
@@ -160,7 +188,7 @@ boot_set() {
 }
 
 kernel_entry() {  # <architecture> <outcome>
-    verdict kernel-entry "$1" signed-w0 "$2" "$here/boundaries.tsv" \
+    verdict kernel-entry "$1" signed-w0 "$2" "$ledger" \
         ${record[@]+"${record[@]}"}
 }
 
@@ -226,7 +254,7 @@ staged_kernel() {
         --scratch-path "$tools/tarwin-image" --show-bin-path)/tarwin-image-stage
     if [[ $composition == kernel-unbuildable ]]; then
         verdict staged-kernel "$arch" staged-kernel "$composition" none 0 \
-            "$here/boundaries.tsv" ${record[@]+"${record[@]}"}
+            "$ledger" ${record[@]+"${record[@]}"}
         return
     fi
     echo "$arch staged-kernel: entering the composed kernel under $("$(command -v "qemu-system-$system")" --version | head -n 1)"
@@ -242,18 +270,23 @@ staged_kernel() {
         cat "$work/$arch-staged-kernel.log" >&2
     fi
     verdict staged-kernel "$arch" staged-kernel "$composition" "$stage" "$exceptions" \
-        "$here/boundaries.tsv" ${record[@]+"${record[@]}"}
+        "$ledger" ${record[@]+"${record[@]}"}
 }
 
 # Enter a conformance variant of the composed kernel the same way: the
 # preemption probe (configuration `preempt-probe`: two threads that never
 # yield, sections 12.9 and 17) or the fault probe (`panic-probe`: one kernel
 # fault, the panic record, the reset through firmware and the boot after it,
-# sections 30.1 and 28.4). The variant is the same kernel packages around
-# another composition, composed here; the verdict on what the kernel
-# published is the evaluator's.
-kernel_probe() {  # <architecture> <preempt|panic>
-    local arch=$1 probe=$2 configuration=$2-probe variant=$2 mode=$2 built line stage=none previous=unreadable exceptions=0
+# sections 30.1 and 28.4) or the observation probe (`observe-probe`: the
+# preemption probe traced, one kernel fault, and the log and trace tails of
+# the panic record read by the boot after it, sections 28.1, 28.2 and 28.4)
+# or the guard probe (`guard-probe`: one write to the byte after a large
+# allocation, which only a fault in its guard page turns into the panic
+# record the boot after the reset finds, section 14.4).
+# The variant is the same kernel packages around another composition,
+# composed here; the verdict on what the kernel published is the evaluator's.
+kernel_probe() {  # <architecture> <preempt|panic|observe|guard>
+    local arch=$1 probe=$2 configuration=$2-probe variant=$2 mode=$2 built line stage=none previous=unreadable tails=unreadable exceptions=0
     [[ $probe == panic ]] && variant=probe
     echo "$arch $configuration: composing the kernel's $probe probe"
     built=$(bash "$here/compose-kernel.sh" "$arch" "$tools/kernel" "$tools" "$variant" 2>"$work/$arch-$configuration-compose.log") \
@@ -271,16 +304,18 @@ kernel_probe() {  # <architecture> <preempt|panic>
             exceptions=${BASH_REMATCH[1]}
             [[ $line =~ =\ ([0-9a-f]+), ]] && stage=${BASH_REMATCH[1]}
             [[ $line =~ previous\ panic\ ([0-9a-f]+), ]] && previous=${BASH_REMATCH[1]}
+            line=$(grep -a '^previous panic tails ' "$work/$arch-$configuration.log" | tail -n 1 || true)
+            [[ $line =~ tails\ ([0-9a-f]+)$ ]] && tails=${BASH_REMATCH[1]}
         else
             cat "$work/$arch-$configuration.log" >&2
         fi
     fi
-    verdict kernel-probe "$arch" "$configuration" "$built" "$probe" "$stage" "$previous" "$exceptions" \
-        "$here/boundaries.tsv" ${record[@]+"${record[@]}"}
+    verdict kernel-probe "$arch" "$configuration" "$built" "$probe" "$stage" "$previous" "$tails" "$exceptions" \
+        "$ledger" ${record[@]+"${record[@]}"}
 }
 
 tarboot_result() {  # <architecture> <configuration> <build outcome> <console|-> <kernel stage> [--left-memory]
-    verdict tarboot "${@:1:5}" "$here/boundaries.tsv" ${record[@]+"${record[@]}"} "${@:6}"
+    verdict tarboot "${@:1:5}" "$ledger" ${record[@]+"${record[@]}"} "${@:6}"
 }
 
 # Wait for a tarboot image started by its owner's runner (process <runner>,
@@ -289,7 +324,7 @@ tarboot_result() {  # <architecture> <configuration> <build outcome> <console|->
 # (`absent` when the runner ended without starting one), `stage` and
 # `observation` (arguments for the evaluation).
 observe_tarboot() {  # <runner> <console> <monitor> <scratch> <ram base> <ram bytes> <seconds the runner allows>
-    local runner=$1 console=$2 monitor=$3 scratch=$4 base=$5 bytes=$6 limit=$7 state=running attempt quiet=0 waited=0 counter
+    local runner=$1 console=$2 monitor=$3 scratch=$4 base=$5 bytes=$6 limit=$7 state=running attempt quiet=0 waited=0 counter published
     stage=none
     observation=()
     machine=absent
@@ -329,9 +364,10 @@ observe_tarboot() {  # <runner> <console> <monitor> <scratch> <ram base> <ram by
         # The kernel's bootstrap takes well under a second of machine time.
         for ((attempt = 0; attempt < ${TARWIN_E2E_KERNEL_SECONDS:-20} / 2; attempt++)); do
             sleep 2
-            stage=$("$evaluator" kernel-stage "$monitor" "$scratch" "$base" "$bytes" \
-                | sed -n 's/^stage //p') || break
-            [[ $stage == scheduled ]] && break
+            published=$("$evaluator" kernel-stage "$monitor" "$scratch" "$base" "$bytes") || break
+            stage=$(sed -n 's/^stage //p' <<<"$published")
+            # A kernel that has done all its composition does publishes nothing further.
+            grep -qx settled <<<"$published" && break
         done
         [[ -n $stage ]] || stage=none
     fi
@@ -522,12 +558,22 @@ for arch in "${architectures[@]}"; do
             staged_kernel aarch64
             kernel_probe aarch64 preempt
             kernel_probe aarch64 panic
+            kernel_probe aarch64 observe
+            kernel_probe aarch64 guard
             if kernel_boot_set aarch64 soc-chain tarboot-uefi secure-uefi; then
                 soc_chain aarch64
                 tarboot_uefi aarch64 tarboot-uefi
                 tarboot_uefi aarch64 secure-uefi
             fi;;
         x64) system=x86_64
+            # QEMU's emulated x64 processors lack the speculation controls
+            # section 5.1 mandates; on an x64 machine that offers KVM, boot
+            # the host processor through it instead. BOOT_X64_CPU stays the
+            # operator's override.
+            if [[ -z ${BOOT_X64_CPU:-} && $(uname -m) == x86_64 && -w /dev/kvm ]]; then
+                BOOT_X64_CPU="-accel kvm -cpu host"
+                export BOOT_X64_CPU
+            fi
             boot_set x64 || true
             boot x64 stock edk2-x86_64-code.fd edk2-i386-vars.fd -machine q35 -vga std
             boot x64 secure-capable edk2-x86_64-secure-code.fd edk2-i386-vars.fd \
@@ -539,6 +585,8 @@ for arch in "${architectures[@]}"; do
             staged_kernel x64
             kernel_probe x64 preempt
             kernel_probe x64 panic
+            kernel_probe x64 observe
+            kernel_probe x64 guard
             # tarboot has no raw payload for x64 (section 6.2's SoC chain is
             # aarch64 and rv64); its UEFI application is the x64 chain.
             if kernel_boot_set x64 tarboot-uefi secure-uefi; then
@@ -553,6 +601,8 @@ for arch in "${architectures[@]}"; do
             staged_kernel rv64
             kernel_probe rv64 preempt
             kernel_probe rv64 panic
+            kernel_probe rv64 observe
+            kernel_probe rv64 guard
             if kernel_boot_set rv64 soc-chain tarboot-uefi secure-uefi; then
                 soc_chain rv64
                 tarboot_uefi rv64 tarboot-uefi
@@ -561,4 +611,5 @@ for arch in "${architectures[@]}"; do
     esac
 done
 tree_held
+return_record
 exit $status

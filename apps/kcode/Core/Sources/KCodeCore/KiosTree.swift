@@ -81,17 +81,27 @@ public struct KiosTree: Sendable {
   /// (KFoundation's swift-foundation and KwiftData's kwift-db both reach
   /// swift-collections) cannot build together.
   ///
+  /// `destination` cross-builds the tree for one platform (Mac Catalyst
+  /// for Harmony). A cross build's modules go to
+  /// `usr/lib/kios/<triple>` so an SDK can hold every platform's modules
+  /// at once; a host build keeps the flat `usr/lib/kios` layout.
+  ///
   /// Returns the package names that built.
   @discardableResult
   public func build(
     into sdk: URL, using driver: SwiftPMDriver, configuration: BuildConfiguration = .debug,
-    extraSwiftFlags: [String] = [], excluding: Set<String> = []
+    extraSwiftFlags: [String] = [], excluding: Set<String> = [], destination: Destination? = nil
   ) async throws -> [String] {
-    let modules = sdk.appending(path: "usr/lib/kios", directoryHint: .isDirectory)
+    var modules = sdk.appending(path: "usr/lib/kios", directoryHint: .isDirectory)
+    if let destination,
+       let triple = destination.targetTriple {
+      modules = modules.appending(path: triple, directoryHint: .isDirectory)
+    }
     try FileManager.default.createDirectory(at: modules, withIntermediateDirectories: true)
     let umbrella = try await umbrellaPackage(using: driver, excluding: excluding)
     var request = BuildRequest(package: umbrella.directory, configuration: configuration)
     request.kiosAliasing = false
+    request.destination = destination
     request.extraSwiftFlags = extraSwiftFlags
     driver.console("Building \(umbrella.packages.count) packages as one graph")
     try await driver.build(request)

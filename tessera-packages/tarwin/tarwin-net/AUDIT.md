@@ -436,7 +436,10 @@ words of the owner's, found by peer through a keyed index and chained by
 expiry and by retry time, with the MPTCP tokens they reserve, NET-072),
 `TcpJoinResets` (`TcpJoinReset`, one unsent join rejection that writes
 its own reset; `TcpJoinResetTable`, a listener's unsent rejections found
-by tuple and chained by admission, NET-073).
+by tuple and chained by admission, NET-073) and `NetRxLanes` (the
+`InterfaceRxQueue` objects of a multi-queue receive bridge placed in the
+owner's lane storage, with their bridge-wide pin ownership index in owner
+words, NET-078).
 
 Not converted: every other file of `Sources/TarwinNet`. The heaviest are
 the pump and the worker (classes holding dictionaries and arrays of

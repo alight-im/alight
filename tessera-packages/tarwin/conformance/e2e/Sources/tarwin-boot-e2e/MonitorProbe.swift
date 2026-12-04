@@ -100,7 +100,8 @@ func number(after label: String, in text: String) -> UInt64? {
 /// (idle, refusal or halt) still executes inside its image: the pages around
 /// the boot processor's program counter are read first. Only when no stage
 /// word is there is the whole of memory read, in pieces. Prints `stage
-/// <name>` (`none` when no word is published) and exits 0; 2 when the
+/// <name>` (`none` when no word is published), then `settled` when the
+/// kernel will publish nothing further, and exits 0; 2 when the
 /// monitor could not be used. With `--quit` the machine is ended afterwards.
 func kernelStage(_ arguments: [String]) -> Never {
   let quit = arguments.contains("--quit")
@@ -112,6 +113,7 @@ func kernelStage(_ arguments: [String]) -> Never {
     size > 0
   else { fail("usage: kernel-stage <monitor socket> <scratch file> <ram base> <ram bytes> [--quit]") }
   let scratch = positional[1]
+  let table = kernelStageTable()
   guard let monitor = Monitor(path: positional[0]) else {
     fail("cannot use the monitor at " + positional[0])
   }
@@ -130,7 +132,7 @@ func kernelStage(_ arguments: [String]) -> Never {
       let memory = try? Data(contentsOf: URL(fileURLWithPath: scratch), options: .mappedIfSafe)
     else { return nil }
     return memory.withUnsafeBytes { bytes in
-      KernelStage.find(inPages: bytes).map { ($0.stage, low + UInt64($0.offset)) }
+      KernelStage.find(inPages: bytes, table: table).map { ($0.stage, low + UInt64($0.offset)) }
     }
   }
 
@@ -165,15 +167,8 @@ func kernelStage(_ arguments: [String]) -> Never {
     exit(0)
   }
   print("word 0x" + String(address, radix: 16))
-  switch stage {
-  case .physical: print("stage physical")
-  case .virtual: print("stage virtual")
-  case .established: print("stage established")
-  case .memory: print("stage memory")
-  case .scheduled: print("stage scheduled")
-  case .preempted: print("stage preempted")
-  case .other(let number): print("stage " + String(KernelStage.mark | UInt64(number), radix: 16))
-  }
+  print("stage " + stage.name)
+  if stage.settled { print("settled") }
   exit(0)
 }
 

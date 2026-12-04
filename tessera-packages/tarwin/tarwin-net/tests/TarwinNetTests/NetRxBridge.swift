@@ -5,6 +5,59 @@ import TarwinNetWire
 import XCTest
 
 final class NetRxBridgeTests: XCTestCase {
+  func testLanesAreOwnerStorageSharedByEveryView() {
+    let queueCount = 2, slotsPerQueue = 1
+    guard let laneBytesCount = NetRxLanes.storageBytes(queueCount: queueCount),
+      let pinWordCount = NetRxLanes.pinStorageWords(
+        queueCount: queueCount, slotsPerQueue: slotsPerQueue)
+    else { return XCTFail("no lane shape") }
+    let laneBytes = UnsafeMutableRawBufferPointer.allocate(
+      byteCount: laneBytesCount, alignment: NetRxLanes.laneAlignment)
+    let slots = UnsafeMutableBufferPointer<RxSlot>.allocate(capacity: queueCount * slotsPerQueue)
+    slots.initialize(repeating: RxSlot())
+    let pinWords = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: pinWordCount)
+    pinWords.initialize(repeating: 0)
+    defer {
+      pinWords.deinitialize()
+      pinWords.deallocate()
+      slots.deinitialize()
+      slots.deallocate()
+      laneBytes.deallocate()
+    }
+    guard let lanes = NetRxLanes(
+      formatting: laneBytes, slots: slots, pinWords: pinWords,
+      queueCount: queueCount, slotsPerQueue: slotsPerQueue, maximumFrameBytes: 1514)
+    else { return XCTFail("no lanes") }
+    defer { lanes.deinitialize() }
+    let sameLanes = lanes
+
+    let raw = UnsafeMutableRawBufferPointer.allocate(byteCount: 12288, alignment: 4096)
+    defer { raw.deallocate() }
+    guard let mapping = IoRingMapping(initializing: raw, count: 64, stride: 64),
+      var producer = mapping.endpoint(completion: false, producer: true),
+      var consumer = mapping.endpoint(completion: false, producer: false)
+    else { return XCTFail("no ring") }
+
+    XCTAssertEqual(
+      sameLanes.post(queue: 0, pin: 61, iova: 61 * 4096, ring: &producer),
+      .transferred(notifyPeer: false))
+    // The copied view is the same owner storage: the bridge-wide pin
+    // exclusion and the queue's slot state are visible through either one.
+    XCTAssertEqual(lanes.post(queue: 1, pin: 61, iova: 61 * 4096, ring: &producer), .wait)
+    var record = RingRecord()
+    XCTAssertEqual(consumer.pop(into: &record), .transferred(notifyPeer: false))
+    let frame = NetFrame(record: record)!
+    let done = NetFrameDone(
+      direction: .receive, queue: 0, id: frame.id, epoch: frame.epoch, bytes: 700)!.record()
+    XCTAssertEqual(lanes.receive(done)?.id, frame.id)
+    var delivered = false
+    XCTAssertTrue(
+      sameLanes.deliver(queue: 0, id: frame.id, sync: { $0 == 61 }) { pin, _, bytes, _, _ in
+        delivered = pin == 61 && bytes == 700
+      })
+    XCTAssertTrue(delivered)
+  }
+
   func testCompletionsAndDeliveriesStayOnTheirHardwareQueue() {
     let raw0 = UnsafeMutableRawBufferPointer.allocate(byteCount: 12288, alignment: 4096)
     let raw1 = UnsafeMutableRawBufferPointer.allocate(byteCount: 12288, alignment: 4096)
