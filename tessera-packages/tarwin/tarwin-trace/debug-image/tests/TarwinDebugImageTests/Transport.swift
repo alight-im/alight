@@ -350,6 +350,68 @@ private func putTransportRegister64(_ value: UInt64, at offset: Int, into regist
   #expect(unpackTransportReply(Array(output[watchQueryStart...])) == "T05watch:2000;")
 }
 
+@Test func exactStopCauseIsReportedOnlyForTheProcessorThatRaisedIt() {
+  var transport = DebugTransport()
+  var machine = TransportMachine(registers: [1, 2], memory: [])
+  var scratch = [UInt8](repeating: 0, count: 4096)
+  var output: [UInt8] = []
+  var runThreads: [UInt64] = []
+  let connected = transport.connect(verifiedDebug: true, exclusiveTransport: true, stopAll: { true })
+  #expect(connected)
+  func reply(_ text: String) -> String? {
+    let before = output.count
+    _ = feedThreads(
+      rspPacket(text), &transport, &machine, scratch: &scratch, output: &output,
+      runThreads: &runThreads)
+    return unpackTransportReply(Array(output[before...]))
+  }
+
+  let result = feedThreads(
+    rspPacket("c"), &transport, &machine, scratch: &scratch, output: &output,
+    runThreads: &runThreads)
+  #expect(result == .resumed)
+  let published = transport.machineStopped(
+    thread: 2, cause: .writeWatchpoint(0x2000), send: { output.append($0) })
+  #expect(published)
+
+  // The processor the architecture names owns the exact watchpoint evidence,
+  // address included. Another processor was only frozen by the all-CPU stop:
+  // laundering the same watchpoint into its stop answer would manufacture a
+  // second firing that never happened.
+  #expect(reply("qThreadStopInfo2") == "T05watch:2000;thread:2;")
+  #expect(reply("qThreadStopInfo1") == "T05thread:1;")
+  #expect(reply("?") == "T05watch:2000;thread:2;")
+}
+
+@Test func unownedExactStopCauseIsSuppressedOnAMultiprocessorTarget() {
+  var transport = DebugTransport()
+  var machine = TransportMachine(registers: [1, 2], memory: [])
+  var scratch = [UInt8](repeating: 0, count: 4096)
+  var output: [UInt8] = []
+  var runThreads: [UInt64] = []
+  let connected = transport.connect(verifiedDebug: true, exclusiveTransport: true, stopAll: { true })
+  #expect(connected)
+  func reply(_ text: String) -> String? {
+    let before = output.count
+    _ = feedThreads(
+      rspPacket(text), &transport, &machine, scratch: &scratch, output: &output,
+      runThreads: &runThreads)
+    return unpackTransportReply(Array(output[before...]))
+  }
+
+  let result = feedThreads(
+    rspPacket("c"), &transport, &machine, scratch: &scratch, output: &output,
+    runThreads: &runThreads)
+  #expect(result == .resumed)
+  // A zero thread is the one-processor shorthand. On a multiprocessor target
+  // it cannot name the owner, so no thread may inherit the exact evidence.
+  let published = transport.machineStopped(
+    thread: 0, cause: .softwareBreakpoint, send: { output.append($0) })
+  #expect(published)
+  #expect(reply("qThreadStopInfo1") == "T05thread:1;")
+  #expect(reply("qThreadStopInfo2") == "T05thread:2;")
+}
+
 @Test func detachWhileRunningClosesAndPerformsExactlyOneCloseoutResume() {
   var transport = DebugTransport()
   var machine = TransportMachine(registers: [0xab], memory: .init(repeating: 0, count: 16))

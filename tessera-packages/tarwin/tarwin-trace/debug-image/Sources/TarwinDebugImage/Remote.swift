@@ -86,6 +86,10 @@ public struct RemoteStop {
   /// Why the machine is stopped. The initial synchronous debugger halt is a
   /// trap; every later halt is the exact cause the composition reported.
   public internal(set) var stopCause: DebugStopCause = .trap
+  /// The processor that raised a breakpoint or watchpoint stop cause. Zero
+  /// means no positive processor was named; on a one-processor target that
+  /// is the shorthand for its only processor.
+  var stopThread: UInt64 = 0
   /// The next thread a thread-list request names; zero when the list ended.
   var threadCursor: UInt64 = 0
   public var stopped: Bool { state == .stopped }
@@ -101,6 +105,7 @@ public struct RemoteStop {
     if stopAll() {
       state = .stopped
       stopCause = .trap
+      stopThread = 0
       return true
     }
     return false
@@ -116,11 +121,39 @@ public struct RemoteStop {
   /// Record the synchronous all-CPU stop caused by a breakpoint, completion
   /// of a step or another debug halt. False means the machine was not running
   /// under this debugger session, so the event cannot belong to the protocol.
-  mutating func stopEvent(cause: DebugStopCause = .trap) -> Bool {
+  mutating func stopEvent(cause: DebugStopCause = .trap, thread: UInt64 = 0) -> Bool {
     guard state == .running else { return false }
     state = .stopped
     stopCause = cause
+    stopThread = thread
     return true
+  }
+
+  /// The processor a machine-wide `?` halt answer may name. Exact trap
+  /// evidence chooses its owner; generic or machine-wide stops keep the
+  /// debugger's current processor. An unowned exact cause on a
+  /// multiprocessor target has no owner to choose and also keeps it.
+  func stopReportThread(currentThread: UInt64) -> UInt64 {
+    switch stopCause {
+    case .interrupt, .trap:
+      return currentThread
+    default:
+      return stopThread == 0 ? currentThread : stopThread
+    }
+  }
+
+  /// The cause that may be reported for one processor. Breakpoint and
+  /// watchpoint causes are processor-local evidence: processors merely frozen
+  /// by the all-CPU stop are generic debug halts, while a protocol interrupt
+  /// is a machine-wide request and remains signal 2 for every processor.
+  func stopCause(for thread: UInt64, threadCount: UInt64) -> DebugStopCause {
+    switch stopCause {
+    case .interrupt, .trap:
+      return stopCause
+    default:
+      if stopThread == 0 { return threadCount == 1 ? stopCause : .trap }
+      return thread == stopThread ? stopCause : .trap
+    }
   }
 
   public mutating func disconnect(_ resumeAll: () -> Void) {
@@ -134,6 +167,7 @@ public struct RemoteStop {
     }
     state = .disconnected
     stopCause = .trap
+    stopThread = 0
   }
 }
 public struct Reply {
