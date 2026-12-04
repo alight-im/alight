@@ -118,9 +118,9 @@ name: CI
 #   uncompiled, so the whole-tree environmental backstop would otherwise only
 #   relink and test what a previous environment compiled. Those cold builds
 #   still save their green trees for later incremental ranges. Cache inputs
-#   also include the workflow object itself because the workflow defines the
-#   compile and test invocations: objects built under earlier validation
-#   flags are not evidence for the current ones.
+#   also include the workflow's normative compile and test steps because
+#   those steps define the validation invocations: objects built under
+#   earlier validation flags are not evidence for the current ones.
 # - Environmental failures are isolated from verdicts: the validation base
 #   commit is fetched with retries and its absence is verified before the
 #   everything-dirty fallback is accepted, so a transient network failure
@@ -774,13 +774,30 @@ jobs:
           # Exact object-cache reuse is valid only while the compile and test
           # invocations themselves are unchanged. Those invocations live in
           # this workflow rather than in any package tree, so matrix filtering
-          # must fold the workflow object into every cache fingerprint;
+          # must carry the workflow object in every cache namespace;
           # otherwise a later validation-flag change could silently reuse
           # objects compiled under the previous semantics as same-input
           # evidence.
-          if ! grep -qF 'inputs.append("ci-workflow=" + workflowFingerprint)' \
-              "$workflow"; then
-            echo "matrix cache keys do not include the workflow-defined build input" >&2
+          # These greps necessarily match their own pattern lines once, so
+          # the thresholds below count one self-match plus the real wiring.
+          workflow_cache_entries=$(grep -cF \
+            'completeEntry["workflowCacheKey"] =' "$workflow" || true)
+          if [ "$workflow_cache_entries" -lt 2 ]; then
+            echo "matrix entries do not include the workflow-defined build input" >&2
+            exit 1
+          fi
+          pkg_workflow_cache_keys=$(grep -cF \
+            '${{ matrix.pkg.workflowCacheKey }}' "$workflow" || true)
+          bin_workflow_cache_keys=$(grep -cF \
+            '${{ matrix.bin.workflowCacheKey }}' "$workflow" || true)
+          # Each matrix needs that input in its primary key, both restore
+          # prefixes, the exact-generation probe and the save key. In
+          # particular the package-generation fallback must stay inside the
+          # same workflow semantics rather than widening back to objects
+          # compiled by an earlier workflow.
+          if [ "$pkg_workflow_cache_keys" -lt 6 ] ||
+             [ "$bin_workflow_cache_keys" -lt 6 ]; then
+            echo "object cache keys are not consistently namespaced by the workflow build input" >&2
             exit 1
           fi
       - id: validation-base
@@ -2005,35 +2022,66 @@ jobs:
           var treeHashes: [String: String] = [:]
           var workflowCacheFingerprint: String?
 
+          // The workflow is part of the compile input as well as the package
+          // trees: it chooses the build and test invocations, including
+          // validation flags such as the external target-import check. Keep
+          // this as its own cache-key component rather than folding it into
+          // the package input hash: the restore fallbacks deliberately widen
+          // across package generations, but they must never widen across
+          // objects compiled under different workflow validation semantics.
+          // Fingerprint the normative compile steps rather than the whole
+          // workflow file so artifact, checkpoint and unrelated comment edits
+          // do not needlessly cold-build every package. The selected step
+          // text is deliberately exact, including comments and blank lines:
+          // inside a shell here-document those lines can be data rather than
+          // shell trivia, and the cache key cannot afford to guess. Any edit
+          // to a command, condition, environment value, helper or embedded
+          // payload therefore invalidates the cache.
+          func workflowBuildInputFingerprint() -> String {
+              if let cached = workflowCacheFingerprint { return cached }
+              guard let workflow = try? String(
+                  contentsOfFile: ".github/workflows/ci.yml", encoding: .utf8)
+              else {
+                  fatalError("cannot read the CI workflow build input")
+              }
+              let normativeSteps: Set<String> = [
+                  "Build", "Test", "Build release products",
+              ]
+              var selected: [String] = []
+              var seenCounts: [String: Int] = [:]
+              var capturing = false
+              for line in workflow.split(
+                  separator: "\n", omittingEmptySubsequences: false
+              ).map(String.init) {
+                  if line.hasPrefix("      - ") {
+                      capturing = false
+                      if line.hasPrefix("      - name: ") {
+                          let name = String(line.dropFirst(
+                              "      - name: ".count))
+                          if normativeSteps.contains(name) {
+                              capturing = true
+                              seenCounts[name, default: 0] += 1
+                          }
+                      }
+                  }
+                  if !capturing { continue }
+                  selected.append(line)
+              }
+              guard normativeSteps.allSatisfy({ seenCounts[$0] == 1 }),
+                    !selected.isEmpty
+              else {
+                  fatalError("cannot fingerprint the CI workflow build input")
+              }
+              let fingerprint = sha256(
+                  selected.joined(separator: "\n") + "\n")
+              workflowCacheFingerprint = fingerprint
+              return fingerprint
+          }
+
           func cacheKey(for package: String) -> String {
               if let cached = cacheKeys[package] { return cached }
               let closure = dependencyClosure(package)
               var inputs: [String] = []
-              // The workflow is part of the compile input as well as the
-              // package trees: it chooses the build and test invocations,
-              // including validation flags such as the external target-import
-              // check. Without this object in the key, an incremental cache
-              // written before a workflow-flag change could be restored as
-              // exact same-input evidence although its objects were compiled
-              // under different validation semantics. The blob identifier is
-              // the checkout's own workflow revision, so unrelated workflow
-              // commentary still deliberately costs one cache generation —
-              // the safe direction for an input this broad.
-              let workflowFingerprint: String
-              if let cached = workflowCacheFingerprint {
-                  workflowFingerprint = cached
-              } else {
-                  guard let resolved = standardOutput([
-                      "git", "rev-parse", "HEAD:.github/workflows/ci.yml",
-                  ])?.trimmingCharacters(in: .whitespacesAndNewlines),
-                      !resolved.isEmpty
-                  else {
-                      fatalError("cannot fingerprint the CI workflow build input")
-                  }
-                  workflowFingerprint = resolved
-                  workflowCacheFingerprint = resolved
-              }
-              inputs.append("ci-workflow=" + workflowFingerprint)
               for path in closure {
                   let tree: String
                   if let cached = treeHashes[path] {
@@ -2378,6 +2426,8 @@ jobs:
                   if missing.isEmpty {
                       var completeEntry = entry
                       completeEntry["cacheKey"] = cacheKey(for: path)
+                      completeEntry["workflowCacheKey"] =
+                          workflowBuildInputFingerprint()
                       complete.append(completeEntry)
                   } else {
                       // Detection scans this checkout, so the matrix entry's
@@ -2668,10 +2718,10 @@ jobs:
         continue-on-error: true
         with:
           path: ${{ matrix.pkg.path }}/.build
-          key: v2-build-linux-${{ matrix.pkg.arch }}-${{ matrix.pkg.slug }}-${{ steps.toolchain.outputs.fingerprint }}-${{ matrix.pkg.cacheKey }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: v2-build-linux-${{ matrix.pkg.arch }}-${{ matrix.pkg.slug }}-${{ steps.toolchain.outputs.fingerprint }}-${{ matrix.pkg.workflowCacheKey }}-${{ matrix.pkg.cacheKey }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
-            v2-build-linux-${{ matrix.pkg.arch }}-${{ matrix.pkg.slug }}-${{ steps.toolchain.outputs.fingerprint }}-${{ matrix.pkg.cacheKey }}-
-            v2-build-linux-${{ matrix.pkg.arch }}-${{ matrix.pkg.slug }}-${{ steps.toolchain.outputs.fingerprint }}-
+            v2-build-linux-${{ matrix.pkg.arch }}-${{ matrix.pkg.slug }}-${{ steps.toolchain.outputs.fingerprint }}-${{ matrix.pkg.workflowCacheKey }}-${{ matrix.pkg.cacheKey }}-
+            v2-build-linux-${{ matrix.pkg.arch }}-${{ matrix.pkg.slug }}-${{ steps.toolchain.outputs.fingerprint }}-${{ matrix.pkg.workflowCacheKey }}-
       # A failed restore can already have extracted part of the archive.
       # That partial tree is not merely a cold cache: object and module files
       # may be truncated in ways SwiftPM cannot attribute to the cache, so
@@ -2785,7 +2835,7 @@ jobs:
       - id: cache-generation
         env:
           MATCHED: ${{ steps.cache-restore.outputs.cache-matched-key }}
-          RESTORE_PREFIX: v2-build-linux-${{ matrix.pkg.arch }}-${{ matrix.pkg.slug }}-${{ steps.toolchain.outputs.fingerprint }}-${{ matrix.pkg.cacheKey }}-
+          RESTORE_PREFIX: v2-build-linux-${{ matrix.pkg.arch }}-${{ matrix.pkg.slug }}-${{ steps.toolchain.outputs.fingerprint }}-${{ matrix.pkg.workflowCacheKey }}-${{ matrix.pkg.cacheKey }}-
         run: |
           same_input=0
           case "$MATCHED" in
@@ -2805,7 +2855,7 @@ jobs:
         continue-on-error: true
         with:
           path: ${{ matrix.pkg.path }}/.build
-          key: v2-build-linux-${{ matrix.pkg.arch }}-${{ matrix.pkg.slug }}-${{ steps.toolchain.outputs.fingerprint }}-${{ matrix.pkg.cacheKey }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: v2-build-linux-${{ matrix.pkg.arch }}-${{ matrix.pkg.slug }}-${{ steps.toolchain.outputs.fingerprint }}-${{ matrix.pkg.workflowCacheKey }}-${{ matrix.pkg.cacheKey }}-${{ github.run_id }}-${{ github.run_attempt }}
 
   binaries-linux:
     name: ${{ matrix.bin.name }} binaries (Linux ${{ matrix.bin.arch }}${{ matrix.bin.batchLabel }})
@@ -2980,10 +3030,10 @@ jobs:
         continue-on-error: true
         with:
           path: ${{ matrix.bin.path }}/.build
-          key: v2-release-linux-${{ matrix.bin.arch }}-${{ matrix.bin.slug }}-${{ steps.toolchain.outputs.fingerprint }}-${{ matrix.bin.cacheKey }}-${{ github.run_id }}-${{ github.run_attempt }}-batch-${{ matrix.bin.batch }}
+          key: v2-release-linux-${{ matrix.bin.arch }}-${{ matrix.bin.slug }}-${{ steps.toolchain.outputs.fingerprint }}-${{ matrix.bin.workflowCacheKey }}-${{ matrix.bin.cacheKey }}-${{ github.run_id }}-${{ github.run_attempt }}-batch-${{ matrix.bin.batch }}
           restore-keys: |
-            v2-release-linux-${{ matrix.bin.arch }}-${{ matrix.bin.slug }}-${{ steps.toolchain.outputs.fingerprint }}-${{ matrix.bin.cacheKey }}-
-            v2-release-linux-${{ matrix.bin.arch }}-${{ matrix.bin.slug }}-${{ steps.toolchain.outputs.fingerprint }}-
+            v2-release-linux-${{ matrix.bin.arch }}-${{ matrix.bin.slug }}-${{ steps.toolchain.outputs.fingerprint }}-${{ matrix.bin.workflowCacheKey }}-${{ matrix.bin.cacheKey }}-
+            v2-release-linux-${{ matrix.bin.arch }}-${{ matrix.bin.slug }}-${{ steps.toolchain.outputs.fingerprint }}-${{ matrix.bin.workflowCacheKey }}-
       # Same partial-restore isolation as the debug legs. Forcing the rebuild
       # marker matters here too: the grouped products must all come from the
       # clean tree, never a mixture of partial-cache and rebuilt binaries.
@@ -3090,7 +3140,7 @@ jobs:
       - id: cache-generation
         env:
           MATCHED: ${{ steps.cache-restore.outputs.cache-matched-key }}
-          RESTORE_PREFIX: v2-release-linux-${{ matrix.bin.arch }}-${{ matrix.bin.slug }}-${{ steps.toolchain.outputs.fingerprint }}-${{ matrix.bin.cacheKey }}-
+          RESTORE_PREFIX: v2-release-linux-${{ matrix.bin.arch }}-${{ matrix.bin.slug }}-${{ steps.toolchain.outputs.fingerprint }}-${{ matrix.bin.workflowCacheKey }}-${{ matrix.bin.cacheKey }}-
         run: |
           same_input=0
           case "$MATCHED" in
@@ -3108,7 +3158,7 @@ jobs:
         continue-on-error: true
         with:
           path: ${{ matrix.bin.path }}/.build
-          key: v2-release-linux-${{ matrix.bin.arch }}-${{ matrix.bin.slug }}-${{ steps.toolchain.outputs.fingerprint }}-${{ matrix.bin.cacheKey }}-${{ github.run_id }}-${{ github.run_attempt }}-batch-${{ matrix.bin.batch }}
+          key: v2-release-linux-${{ matrix.bin.arch }}-${{ matrix.bin.slug }}-${{ steps.toolchain.outputs.fingerprint }}-${{ matrix.bin.workflowCacheKey }}-${{ matrix.bin.cacheKey }}-${{ github.run_id }}-${{ github.run_attempt }}-batch-${{ matrix.bin.batch }}
       # Artifact upload is retried once after a backoff: the upload crosses
       # the network twice the build never does, and a transient outage here
       # would otherwise red-mark a leg whose compile and validation both
