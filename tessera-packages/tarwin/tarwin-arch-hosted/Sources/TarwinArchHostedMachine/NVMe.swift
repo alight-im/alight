@@ -179,8 +179,14 @@ public final class HostedNVMeController: HostedDeviceRegisters, @unchecked Senda
   private var configuration: UInt32 = 0
   /// 0 not shut down, 1 processing, 2 complete.
   private var shutdownState = 0
-  private var interruptMaskSet: UInt32 = 0
-  private var interruptMaskClear: UInt32 = 0
+  /// INTM, the mask pin-based and MSI interrupts answer to. Bits above
+  /// the vectors the controller has are meaningless and never set.
+  private var interruptMask: UInt32 = 0
+  /// The controller's internal interrupt status register of pin-based and
+  /// MSI operation: one bit per vector whose unmasked completion queues
+  /// hold something unacknowledged. MSI-X uses the table's pending bits
+  /// instead, as NVMe has it.
+  private var interruptStatus: UInt32 = 0
   private var adminAttributes: UInt32 = 0
   private var adminSQ: UInt64 = 0
   private var adminCQ: UInt64 = 0
@@ -311,6 +317,8 @@ public final class HostedNVMeController: HostedDeviceRegisters, @unchecked Senda
     adminAttributes = 0
     adminSQ = 0
     adminCQ = 0
+    interruptMask = 0
+    interruptStatus = 0
     for index in queues.indices { queues[index] = NVMeQueueState() }
     executing.removeAll()
     interruptRaised.removeAll()
@@ -318,6 +326,14 @@ public final class HostedNVMeController: HostedDeviceRegisters, @unchecked Senda
   }
 
   // MARK: Register access
+
+  /// The bits of INTM that exist: pin and MSI interrupt masking has 32
+  /// vectors at most, and this controller has one more vector than its
+  /// queue capacity.
+  private var maskWidth: UInt32 {
+    let vectors = min(queueCapacity + 1, 32)
+    return vectors == 32 ? .max : (UInt32(1) << UInt32(vectors)) - 1
+  }
 
   private var capabilities: UInt64 {
     var cap = UInt64(Self.maximumQueueEntries - 1) // MQES
@@ -339,8 +355,7 @@ public final class HostedNVMeController: HostedDeviceRegisters, @unchecked Senda
       case 0x00: return capabilities
       case 0x04: return UInt64(capabilities >> 32)
       case 0x08: return 0x0001_0400
-      case 0x0C: return UInt64(interruptMaskSet)
-      case 0x10: return UInt64(interruptMaskClear)
+      case 0x0C, 0x10: return UInt64(interruptMask)
       case 0x14: return UInt64(configuration)
       case 0x1C:
         var status: UInt32 = 0
@@ -376,8 +391,13 @@ public final class HostedNVMeController: HostedDeviceRegisters, @unchecked Senda
         return
       }
       switch offset {
-      case 0x0C: interruptMaskSet = UInt32(truncatingIfNeeded: value)
-      case 0x10: interruptMaskClear = UInt32(truncatingIfNeeded: value)
+      case 0x0C:
+        interruptMask |= UInt32(truncatingIfNeeded: value)
+        interruptMask &= maskWidth
+        updateInterruptsLocked()
+      case 0x10:
+        interruptMask &= ~(UInt32(truncatingIfNeeded: value) & maskWidth)
+        updateInterruptsLocked()
       case 0x14: configureLocked(UInt32(truncatingIfNeeded: value))
       case 0x1C:
         // NSSRO is the one writable bit of CSTS, cleared by writing one.
@@ -575,24 +595,76 @@ public final class HostedNVMeController: HostedDeviceRegisters, @unchecked Senda
     queues[queue].cqTail != queues[queue].cqHead
   }
 
-  /// Sends the messages newly unconsumed completion queues are owed and
-  /// drives the pin at their disjunction. A queue already non-empty owes
-  /// nothing new until the driver has consumed what it holds: one message
-  /// per empty-to-non-empty edge is the coalescing hardware does.
-  private func updateInterruptsLocked() {
-    var anyUnconsumed = false
-    for queue in 0...queueCapacity where queues[queue].cqCreated && queues[queue].cqInterrupts {
-      if queueUnconsumed(queue) {
-        anyUnconsumed = true
-        if !interruptRaised.contains(queue) {
-          interruptRaised.insert(queue)
-          if let function { _ = function.signalMessage(Int(queues[queue].cqVector)) }
-        }
-      } else {
-        interruptRaised.remove(queue)
-      }
+  /// Whether an interrupt vector has an interrupt-enabled completion
+  /// queue holding entries the driver has not consumed.
+  private func vectorUnconsumed(_ vector: UInt32) -> Bool {
+    for queue in 0...queueCapacity
+    where queues[queue].cqCreated && queues[queue].cqInterrupts
+      && UInt32(queues[queue].cqVector) == vector && queueUnconsumed(queue) {
+      return true
     }
-    drivePinLocked(asserted: anyUnconsumed)
+    return false
+  }
+
+  /// Recomputes the controller's interrupt outputs from the completion
+  /// queues and the interrupt mask. MSI-X is the table's behavior: a
+  /// queue already non-empty owes nothing new until the driver has
+  /// consumed what it holds, the empty-to-non-empty edge of the queue's
+  /// vector, and masking and pending are the MSI-X capability's. In
+  /// pin-based and MSI operation the internal IS bit of a vector is set
+  /// only while the vector is unmasked and one of its interrupt-enabled
+  /// completion queues is non-empty; the pin is their level, while MSI
+  /// sends on a bit's rising edge and on unmasking a vector that already
+  /// has unacknowledged completions.
+  private func updateInterruptsLocked() {
+    let delivery = function?.interruptDelivery() ?? .pin
+    if delivery == .messageTable, let function {
+      interruptStatus = 0
+      for queue in 0...queueCapacity where queues[queue].cqCreated && queues[queue].cqInterrupts {
+        if queueUnconsumed(queue) {
+          if !interruptRaised.contains(queue) {
+            interruptRaised.insert(queue)
+            _ = function.signalMessage(Int(queues[queue].cqVector))
+          }
+        } else {
+          interruptRaised.remove(queue)
+        }
+      }
+      drivePinLocked(asserted: false)
+      return
+    }
+
+    var status: UInt32 = 0
+    var vectors = maskWidth
+    // A masked vector sets no IS bit. What is still unconsumed asserts
+    // the bit when the mask write that clears it is made.
+    while vectors != 0 {
+      let vector = vectors.trailingZeroBitCount
+      vectors &= vectors - 1
+      let bit = UInt32(1) << UInt32(vector)
+      if interruptMask & bit == 0, vectorUnconsumed(UInt32(vector)) { status |= bit }
+    }
+    let oldStatus = interruptStatus
+    let rising = status & ~oldStatus
+    let partiallyCleared = oldStatus & ~status != 0 && status != 0
+    interruptStatus = status
+
+    if delivery == .messages, let function {
+      var bits = rising
+      // In multiple-message MSI, acknowledging one vector while another
+      // remains active is itself reportable: the controller sends a
+      // message on a vector whose IS bit is set even though that bit was
+      // already set.
+      if bits == 0, partiallyCleared { bits = status & ~(status - 1) }
+      while bits != 0 {
+        let vector = bits.trailingZeroBitCount
+        bits &= bits - 1
+        _ = function.signalMessage(vector)
+      }
+      drivePinLocked(asserted: false)
+    } else {
+      drivePinLocked(asserted: status != 0)
+    }
   }
 
   private func drivePinLocked(asserted: Bool) {

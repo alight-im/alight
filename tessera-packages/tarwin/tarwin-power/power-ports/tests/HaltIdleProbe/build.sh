@@ -2,9 +2,8 @@
 # Build the x64 halt idle probe image into the directory given: the idle
 # ports, the packages under them and kcore compiled as kernel code is
 # (Embedded Swift, general-purpose registers only, no red zone, landing
-# pads, no allocation), linked in the upper half with this package's idle
-# assembly and the architecture package's. `run.sh` executes the image on
-# QEMU.
+# pads, no allocation), linked in the upper half with the architecture
+# package's assembly. `run.sh` executes the image on QEMU.
 set -eu
 
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
@@ -17,7 +16,6 @@ assemble() { # source, object name
   clang --target=x86_64-unknown-elf -ffreestanding -c "$1" -o "$out/$2.o"
 }
 assemble "$here/Boot.S" Boot
-assemble "$ports/Sources/TarwinPowerPortsX64Asm/Idle.S" Idle
 assemble "$arch/Sources/TarwinArchX64Asm/Entry.S" Entry
 assemble "$arch/Sources/TarwinArchX64Asm/Memory.S" Memory
 
@@ -68,8 +66,8 @@ LAYOUT
 # nothing here reaches, lead to the failure exit.
 ld.lld --gc-sections -T "$out/layout.ld" "$out/Boot.o" "$out/HaltIdleProbe.o" \
   "$out/TarwinPowerPorts.o" "$out/TarwinPower.o" "$out/TarwinSched.o" "$out/TarwinTime.o" \
-  "$out/TarwinArchX64.o" "$out/KCore.o" "$out/Idle.o" "$out/Entry.o" "$out/Memory.o" \
-  --wrap=tarwin_power_x64_halt --wrap=tarwin_power_x64_port_idle \
+  "$out/TarwinArchX64.o" "$out/KCore.o" "$out/Entry.o" "$out/Memory.o" \
+  --wrap=tarwin_x64_halt_wait --wrap=tarwin_x64_port_wait \
   --defsym=tarwin_kernel_bootstrap=probe_fail \
   --defsym=tarwin_kernel_thread_exit=probe_fail \
   --defsym=tarwin_x64_exception_dispatch=probe_fail \
