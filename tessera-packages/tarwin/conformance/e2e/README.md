@@ -161,8 +161,12 @@ they validate slot selection, authentication refusal, rollback protection,
 recovery selection and kernel entry, while `boundaries.tsv` remains the
 record of how far the composed kernel continues the chain. The UEFI chain
 uses tarboot's aarch64 platform stand-in because that is the only one the
-tree implements; x64 and rv64 therefore have no section 6.5 UEFI scenario to
-run on QEMU yet, separate from their recorded admission boundaries.
+tree implements. x64 has no section 6.5 UEFI scenario yet for a deeper
+reason than its admission boundary: tarboot's boot-path test kernel has no
+x64 entry, so there is no kernel with which the scenario can confirm slot
+selection and entry (the stand-in itself can already be compiled for x64 in
+the `secure-uefi` chain). rv64 has the test kernel but no platform stand-in
+or Secure Boot EDK II for QEMU's RISC-V machine.
 
 The guest decides nothing: every verdict is tarboot's (`firmwareBootMode`,
 `meetsFirmwareMinimum`, `locateTables`, `memoryMapSnapshot`,

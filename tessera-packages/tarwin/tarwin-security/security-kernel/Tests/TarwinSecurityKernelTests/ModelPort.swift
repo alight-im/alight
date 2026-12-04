@@ -133,10 +133,14 @@ final class Fixture: @unchecked Sendable {
   private let processLinks: UnsafeMutableBufferPointer<UInt32>
   private let writers: UnsafeMutableBufferPointer<GatedWriter>
 
-  init?(cpus: Int = 1, images: Int = 4, processes: Int = 4, pageWordCount: Int = 512) {
+  init?(
+    cpus: Int = 1, images: Int = 4, processes: Int = 4, pageWordCount: Int = 512,
+    pageTablePages: Int = 0
+  ) {
     guard
       let layout = ProtectedDataLayout(
-        imageCapacity: images, processCapacity: processes, pageWordCount: pageWordCount)
+        imageCapacity: images, processCapacity: processes, pageWordCount: pageWordCount,
+        pageTablePageCount: pageTablePages)
     else { return nil }
     port = ModelPort(
       cpuCount: cpus, pageWordCount: pageWordCount, pageCount: layout.wordCount / pageWordCount)
@@ -147,7 +151,7 @@ final class Fixture: @unchecked Sendable {
     guard
       let data = KernelProtectedData(
         port: port, resources: resourceLayout, state: state, imageLinks: imageLinks,
-        processLinks: processLinks, writers: writers)
+        processLinks: processLinks, writers: writers, pageTablePageCount: pageTablePages)
     else {
       state.deallocate()
       imageLinks.deallocate()

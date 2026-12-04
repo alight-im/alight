@@ -36,36 +36,59 @@ extension EntitlementInstallation: GateRefusable {
   static func gateRefused(_ outcome: GatedWriteOutcome) -> Self { .refused(outcome) }
 }
 
-/// Where the three tables lie in a port's run: code-signing records from
-/// word 0, entitlement records from the next page boundary, and the
-/// resource directory in the page after them.
+/// Where the protected data lies in a port's run: code-signing records from
+/// word 0, entitlement records from the next page boundary, the resource
+/// directory in the page after them, and the pages the memory manager uses
+/// for translation tables after that. The translation-table pages are a
+/// region of whole pages so a page-table word's index is enough for the port
+/// to open the right per-CPU alias; they never overlap the record tables.
 public struct ProtectedDataLayout: Equatable, Sendable {
   public let imageCapacity: Int
   public let processCapacity: Int
   public let pageWordCount: Int
   public let entitlementFirstWord: Int
   public let resourceFirstWord: Int
+  public let pageTableFirstWord: Int
+  public let pageTableWordCount: Int
   /// Words the port's run must have: whole pages.
   public let wordCount: Int
 
-  /// Nil when a capacity is zero or does not fit a slot number, or a page
-  /// holds no whole record.
+  /// A layout with no translation-table pages.
   public init?(imageCapacity: Int, processCapacity: Int, pageWordCount: Int) {
+    self.init(
+      imageCapacity: imageCapacity, processCapacity: processCapacity,
+      pageWordCount: pageWordCount, pageTablePageCount: 0)
+  }
+
+  /// Nil when a capacity is zero or does not fit a slot number, a page holds
+  /// no whole record, or the region arithmetic overflows.
+  public init?(
+    imageCapacity: Int, processCapacity: Int, pageWordCount: Int, pageTablePageCount: Int
+  ) {
     let limit = Int(UInt32.max) - 1
     guard imageCapacity > 0, imageCapacity <= limit, processCapacity > 0,
-      processCapacity <= limit, pageWordCount > 0,
+      processCapacity <= limit, pageWordCount > 0, pageTablePageCount >= 0,
       pageWordCount % CodeSigningRecord.wordCount == 0,
       pageWordCount % EntitlementRecord.wordCount == 0
     else { return nil }
-    func pages(_ words: Int) -> Int { (words + pageWordCount - 1) / pageWordCount }
+    func pages(_ words: Int) -> Int {
+      words / pageWordCount + (words % pageWordCount == 0 ? 0 : 1)
+    }
     let imagePages = pages(imageCapacity * CodeSigningRecord.wordCount)
     let processPages = pages(processCapacity * EntitlementRecord.wordCount)
+    let recordPages = imagePages + processPages + 1
+    let tableWords = pageTablePageCount.multipliedReportingOverflow(by: pageWordCount)
+    let recordWords = recordPages.multipliedReportingOverflow(by: pageWordCount)
+    let totalWords = recordWords.partialValue.addingReportingOverflow(tableWords.partialValue)
+    guard !tableWords.overflow, !recordWords.overflow, !totalWords.overflow else { return nil }
     self.imageCapacity = imageCapacity
     self.processCapacity = processCapacity
     self.pageWordCount = pageWordCount
     entitlementFirstWord = imagePages * pageWordCount
     resourceFirstWord = (imagePages + processPages) * pageWordCount
-    wordCount = (imagePages + processPages + 1) * pageWordCount
+    pageTableFirstWord = recordWords.partialValue
+    pageTableWordCount = tableWords.partialValue
+    wordCount = totalWords.partialValue
   }
 }
 
@@ -76,22 +99,20 @@ public struct KernelProtectedData<Port: ProtectedMemoryPort>: @unchecked Sendabl
   /// One writer per CPU, used only by that CPU with interrupts masked.
   private let writers: UnsafeMutableBufferPointer<GatedWriter>
 
-  /// The three runs of protected words, for reading.
+  /// The four runs of protected words, for reading. `pageTablePages` is not
+  /// itself a translation table: it is the memory manager's region of pages
+  /// that hold translation tables, indexed in 64-bit words from its first
+  /// page.
   public let codeSigningPages: KernelProtectedRecordPages<Port>
   public let entitlementPages: KernelProtectedRecordPages<Port>
   public let resourcePages: KernelProtectedRecordPages<Port>
+  public let pageTablePages: KernelProtectedRecordPages<Port>
 
   public let resources: ProtectedResourceDirectory
 
   /// Protected data for `imageLinks.count` loaded image instances,
-  /// `processLinks.count` processes and the resource directory `resources`,
-  /// over the port's run, which must hold zeroes. `state` (uninitialized),
-  /// the links and `writers` (uninitialized, one per CPU of the port) are
-  /// kernel memory the caller keeps pinned for the life of the kernel; every
-  /// copy of the value shares them. Nil, with the memory still the caller's,
-  /// when a capacity is zero, the directory does not fit in
-  /// one page, the run is shorter than `ProtectedDataLayout.wordCount` or
-  /// `writers` is not one per CPU.
+  /// `processLinks.count` processes, the resource directory `resources`, and
+  /// no page-table pages.
   public init?(
     port: Port, resources directoryLayout: ResourceRightsDirectoryLayout,
     state: UnsafeMutablePointer<ProtectedDataState>,
@@ -99,10 +120,31 @@ public struct KernelProtectedData<Port: ProtectedMemoryPort>: @unchecked Sendabl
     processLinks: UnsafeMutableBufferPointer<UInt32>,
     writers: UnsafeMutableBufferPointer<GatedWriter>
   ) {
+    self.init(
+      port: port, resources: directoryLayout, state: state, imageLinks: imageLinks,
+      processLinks: processLinks, writers: writers, pageTablePageCount: 0)
+  }
+
+  /// Protected data for `imageLinks.count` loaded image instances,
+  /// `processLinks.count` processes, the resource directory `resources` and
+  /// `pageTablePageCount` pages of translation tables, over the port's run,
+  /// which must hold zeroes. `state` (uninitialized), the links and `writers`
+  /// (uninitialized, one per CPU of the port) are kernel memory the caller
+  /// keeps pinned for the life of the kernel; every copy of the value shares
+  /// them. Nil, with the memory still the caller's, when a capacity is zero,
+  /// the directory does not fit in one page, the run is shorter than
+  /// `ProtectedDataLayout.wordCount` or `writers` is not one per CPU.
+  public init?(
+    port: Port, resources directoryLayout: ResourceRightsDirectoryLayout,
+    state: UnsafeMutablePointer<ProtectedDataState>,
+    imageLinks: UnsafeMutableBufferPointer<UInt32>,
+    processLinks: UnsafeMutableBufferPointer<UInt32>,
+    writers: UnsafeMutableBufferPointer<GatedWriter>, pageTablePageCount: Int
+  ) {
     guard
       let layout = ProtectedDataLayout(
         imageCapacity: imageLinks.count, processCapacity: processLinks.count,
-        pageWordCount: port.pageWordCount),
+        pageWordCount: port.pageWordCount, pageTablePageCount: pageTablePageCount),
       port.wordCount >= layout.wordCount, port.cpuCount > 0, writers.count == port.cpuCount,
       let directory = ProtectedResourceDirectory(
         layout: directoryLayout, pageWordCount: layout.pageWordCount),
@@ -125,6 +167,9 @@ public struct KernelProtectedData<Port: ProtectedMemoryPort>: @unchecked Sendabl
     resourcePages = KernelProtectedRecordPages(
       port: port, state: state, firstWord: layout.resourceFirstWord,
       wordCount: directory.wordCount)
+    pageTablePages = KernelProtectedRecordPages(
+      port: port, state: state, firstWord: layout.pageTableFirstWord,
+      wordCount: layout.pageTableWordCount)
   }
 
   public var imageCapacity: Int { layout.imageCapacity }
@@ -275,6 +320,61 @@ public struct KernelProtectedData<Port: ProtectedMemoryPort>: @unchecked Sendabl
       state.entitlements.remove(
         slot: slot, owner: owner, writer: &writer, pages: entitlementPages)
     }
+  }
+
+  // MARK: Translation tables
+
+  /// Read one translation-table word through the read-only mapping. `word`
+  /// counts 64-bit words from the first page of the protected page-table
+  /// region. Zero outside the region.
+  public func readPageTableEntry(_ word: Int) -> UInt64 {
+    guard word >= 0, word < layout.pageTableWordCount else { return 0 }
+    return pageTablePages.load(speculationSafeIndex(word, bound: layout.pageTableWordCount))
+  }
+
+  /// Store one hardware translation-table entry in the protected page-table
+  /// region. The region offset — not a port-wide word number — keeps the
+  /// memory manager from ever naming a code-signing, entitlement or resource
+  /// word through this entry point. The hardware word itself is decoded and
+  /// judged by `writePageTableEntry`; a malformed encoding, an invariant
+  /// violation or an unknown target role writes nothing.
+  ///
+  /// `targetRole` is the memory manager's exact physical-role lookup. It is
+  /// called with interrupts masked and the writable alias open, so it must be
+  /// allocation-free, nonblocking and independent of this protected-data lock.
+  /// The write itself takes no table-allocation lock: independent entries on
+  /// different CPUs may change at once, as memory management requires at
+  /// scale. The per-CPU writer still makes a nested protected write on the
+  /// same CPU `busy`, and the memory manager remains responsible for
+  /// serializing ownership of each translation table and for withdrawing
+  /// translations before it changes a target page's role.
+  public func writeProtectedPageTableEntry(
+    _ word: Int, value: UInt64, architecture: CpuArchitecture, depthFromLeaf: UInt8,
+    space: PageTableSpace,
+    targetRole: (_ physicalAddress: UInt64, _ byteCount: UInt64) -> PageRole?
+  ) -> GatedWriteOutcome {
+    guard word >= 0, word < layout.pageTableWordCount else { return .invalid }
+    let safeWord = speculationSafeIndex(word, bound: layout.pageTableWordCount)
+    let interrupts = port.maskInterrupts()
+    guard let cpu = port.currentCPU(), cpu >= 0, cpu < writers.count else {
+      port.restoreInterrupts(interrupts)
+      return .aliasOpenFailed
+    }
+    guard !aliasLeftOpen else {
+      port.restoreInterrupts(interrupts)
+      return .aliasCloseFailed
+    }
+    let outcome = writers[cpu].writePageTableEntry(
+      value, architecture: architecture, depthFromLeaf: depthFromLeaf, space: space,
+      targetRole: targetRole,
+      maskInterrupts: { pageTablePages.maskInterrupts() },
+      openAlias: { pageTablePages.openAlias(forWord: safeWord) },
+      store: { pageTablePages.store(safeWord, $0) },
+      closeAlias: { pageTablePages.closeAlias() },
+      unmaskInterrupts: { pageTablePages.unmaskInterrupts($0) })
+    // After a failed close the writer left this CPU masked; it stays so.
+    if !aliasLeftOpen { port.restoreInterrupts(interrupts) }
+    return outcome
   }
 
   // MARK: Rights of resources
