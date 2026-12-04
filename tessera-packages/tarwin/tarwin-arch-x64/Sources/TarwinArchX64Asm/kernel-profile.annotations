@@ -1,0 +1,4 @@
+entry tarwin_x64_exception_dispatch
+# tarwin_x64_thread_work is not named here: the exit path calls it on
+# the interrupted thread's own kernel stack after leaving the exception
+# stack, where the thread may sleep.

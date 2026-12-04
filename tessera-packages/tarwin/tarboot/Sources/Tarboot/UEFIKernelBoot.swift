@@ -293,6 +293,14 @@ func uefiWholePageCount(bytes: UInt64) -> UInt? {
       info.height = UInt32(display.mode.height)
       info.stride = UInt32(display.mode.stride)
       info.format = display.mode.format
+      if let framebuffer = UnsafeMutableRawPointer(bitPattern: UInt(display.base)) {
+        // Section 6.6, decision BO-091: the first image of the boot is
+        // tarboot's static splash, drawn while firmware still owns the display.
+        _ = drawBootSplash(
+          mapped: UnsafeMutableRawBufferPointer(
+            start: framebuffer, count: display.mode.byteCount),
+          mode: display.mode)
+      }
     } else {
       info.framebuffer = 0
       info.width = 0

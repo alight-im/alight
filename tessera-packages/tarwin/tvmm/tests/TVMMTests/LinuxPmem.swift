@@ -94,4 +94,115 @@ private func temporaryPmemDirectory() throws -> URL {
   #expect(lane.serialized { port.reset() })
   #expect(port.finishFlush() == nil)
 }
+
+/// The persistent memory's snapshot file (VM-069) through the host backend:
+/// capture keeps the backing's exact bytes and holes, and reverting puts
+/// the shared memory back as it was captured whatever it held since.
+@Test func persistentMemoryIsCapturedAndRevertedThroughItsBacking() throws {
+  let directory = try temporaryPmemDirectory()
+  defer { try? FileManager.default.removeItem(at: directory) }
+  let path = directory.appendingPathComponent("memory").path
+  let bytes = 4 * 4096
+  let sized = try #require(PersistentMemoryFile.openBacking(path: path, bytes: UInt64(bytes)))
+  #expect(close(sized) == 0)
+  let file = open(path, O_RDWR | O_CLOEXEC)
+  try #require(file >= 0)
+  let backing = mmap(nil, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, file, 0)
+  try #require(backing != nil && backing != MAP_FAILED)
+  #expect(close(file) == 0)
+  defer { munmap(backing, bytes) }
+
+  let ramBase = mmap(nil, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0)
+  try #require(ramBase != nil && ramBase != MAP_FAILED)
+  defer { munmap(ramBase, 4096) }
+  let ram = GuestRam(aperture: GuestAperture(base: 0, length: 4096), base: ramBase!)
+  let port = try #require(
+    PersistentMemory(
+      path: path, bytes: UInt64(bytes), base: backing!,
+      aperture: GuestAperture(base: 1 << 40, length: UInt64(bytes)), memory: ram, lane: Lane(),
+      deliver: { _, _ in true }))
+  let volume = try #require(LinuxSnapshotDirectory(path: directory.path))
+
+  backing!.storeBytes(of: 0xa5, toByteOffset: 17, as: UInt8.self)
+  backing!.storeBytes(of: 0x5a, toByteOffset: bytes - 19, as: UInt8.self)
+  var original = [UInt8](repeating: 0, count: bytes)
+  memcpy(&original, backing!, bytes)
+
+  #expect(port.capture(into: volume, as: "kept"))
+  var captured = [UInt8](repeating: 0, count: bytes)
+  memcpy(&captured, backing!, bytes)
+  #expect(volume.read("kept", offset: 0, count: bytes) == captured)
+  // The name is new: a capture never replaces one.
+  #expect(!port.capture(into: volume, as: "kept"))
+
+  memset(backing!, 0, bytes)
+  backing!.storeBytes(of: 0x42, toByteOffset: 4097, as: UInt8.self)
+  var moved = [UInt8](repeating: 0, count: bytes)
+  memcpy(&moved, backing!, bytes)
+  #expect(moved != original)
+
+  #expect(volume.create("other") && volume.resize("other", bytes: UInt64(bytes / 2)))
+  #expect(!port.revert(from: volume, name: "other"))
+  #expect(!port.revert(from: volume, name: "absent"))
+  var unchanged = [UInt8](repeating: 0, count: bytes)
+  memcpy(&unchanged, backing!, bytes)
+  #expect(unchanged == moved)
+
+  #expect(port.revert(from: volume, name: "kept"))
+  var restored = [UInt8](repeating: 0, count: bytes)
+  memcpy(&restored, backing!, bytes)
+  #expect(restored == original)
+}
+
+/// What capturing persistent memory costs follows the data it holds, not
+/// the size of the sparse backing. The report is evidence for the clone and
+/// data-extent paths rather than a tunable time limit.
+@Test func persistentMemoryCaptureBenchmark() throws {
+  let directory = try temporaryPmemDirectory()
+  defer { try? FileManager.default.removeItem(at: directory) }
+  let volume = try #require(LinuxSnapshotDirectory(path: directory.path))
+  var report = "pmem capture and revert, sparse data (microseconds):"
+  for megabytes in [16, 1024, 65536] {
+    let bytes = UInt64(megabytes) << 20
+    let path = directory.appendingPathComponent("memory-\(megabytes)").path
+    let sized = try #require(PersistentMemoryFile.openBacking(path: path, bytes: bytes))
+    #expect(close(sized) == 0)
+    let file = open(path, O_RDWR | O_CLOEXEC)
+    try #require(file >= 0)
+    let backing = mmap(nil, Int(bytes), PROT_READ | PROT_WRITE, MAP_SHARED, file, 0)
+    try #require(backing != nil && backing != MAP_FAILED)
+    #expect(close(file) == 0)
+    let ramBase = mmap(nil, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0)
+    try #require(ramBase != nil && ramBase != MAP_FAILED)
+    let ram = GuestRam(aperture: GuestAperture(base: 0, length: 4096), base: ramBase!)
+    let port = try #require(
+      PersistentMemory(
+        path: path, bytes: bytes, base: backing!,
+        aperture: GuestAperture(base: 1 << 40, length: bytes), memory: ram, lane: Lane(),
+        deliver: { _, _ in true }))
+    for offset in [0, bytes / 4, bytes / 2, bytes - 4096] {
+      backing!.advanced(by: Int(offset)).storeBytes(of: 0x5a, as: UInt8.self)
+    }
+    let name = "kept-\(megabytes)"
+    let start = ContinuousClock.now
+    guard port.capture(into: volume, as: name) else {
+      Issue.record("persistent memory was not captured")
+      return
+    }
+    let captured = ContinuousClock.now
+    guard port.revert(from: volume, name: name) else {
+      Issue.record("persistent memory was not reverted")
+      return
+    }
+    let reverted = ContinuousClock.now
+    func microseconds(_ duration: Duration) -> Int64 {
+      duration.components.seconds * 1_000_000 + duration.components.attoseconds / 1_000_000_000_000
+    }
+    report +=
+      " \(megabytes) MiB backing: \(microseconds(captured - start)) + \(microseconds(reverted - captured));"
+    munmap(backing, Int(bytes))
+    munmap(ramBase, 4096)
+  }
+  print(report)
+}
 #endif

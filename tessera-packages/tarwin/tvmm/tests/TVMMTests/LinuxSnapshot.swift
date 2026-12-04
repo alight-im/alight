@@ -137,6 +137,92 @@ func linuxGuestSnapshotRestoresIntoANewMachineThatCarriesOn(cpus: Int) throws {
     #expect(lesserEnd == .failure(.snapshot(.mismatch)))
   }
 }
+
+/// §24.4 with virtio-pmem end to end (VM-069): the directly addressed
+/// memory is captured with the stopped machine, the backing can move on
+/// afterwards, and a machine restored from the snapshot starts with the
+/// memory exactly as it was captured.
+@Test(.enabled(if: kvmAvailable && linuxKernel != nil && linuxInitrd != nil))
+func linuxGuestSnapshotRestoresPersistentMemoryIntoANewMachine() throws {
+  let kernel = try Data(contentsOf: URL(fileURLWithPath: try #require(linuxKernel)))
+  let initrd = try Data(contentsOf: URL(fileURLWithPath: try #require(linuxInitrd)))
+  let scratch = FileManager.default.temporaryDirectory.appendingPathComponent(
+    "tvmm-pmem-snapshot-\(UUID().uuidString)")
+  try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
+  defer { try? FileManager.default.removeItem(at: scratch) }
+  let volume = try #require(LinuxSnapshotDirectory(path: scratch.path))
+  let backing = scratch.appendingPathComponent("pmem.img")
+  try Data().write(to: backing)
+  let memoryBytes = UInt64(1 << 20)
+  let original = Array("pmem-before-snapshot".utf8)
+  let moved = Array("pmem-after-snapshot!".utf8)
+
+  final class Outcome: @unchecked Sendable {
+    var snapshot: Result<TvmmSnapshotManifest, TvmmSnapshotError>?
+    var done = false
+    let volume: LinuxSnapshotDirectory
+    init(_ volume: LinuxSnapshotDirectory) { self.volume = volume }
+  }
+  let outcome = Outcome(volume)
+  let control = HostMachineControl()
+  let first = try GuestConsole { console in
+    guard !outcome.done, console.text.contains("tvmm-guest-ready") else { return }
+    outcome.done = true
+    // The backing is the memory. This write is present to the machine's
+    // shared pages even though it did not come from the guest.
+    let descriptor = open(backing.path, O_WRONLY | O_CLOEXEC)
+    if descriptor >= 0 {
+      original.withUnsafeBytes { bytes in
+        _ = pwrite(descriptor, bytes.baseAddress, bytes.count, 37)
+      }
+      close(descriptor)
+    }
+    outcome.snapshot = control.snapshot(identifier: 1, stopping: true, to: outcome.volume)
+  }
+
+  var configuration = LinuxGuestConfiguration(kernel: [UInt8](kernel), memoryBytes: 128 << 20)
+  configuration.initrd = [UInt8](initrd)
+  configuration.commandLine = "console=hvc0 quiet panic=-1"
+  configuration.consoleOutput = first.fromGuest[1]
+  configuration.consoleInput = first.toGuest[0]
+  configuration.control = control
+  configuration.persistentMemory = HostMachinePersistentMemory(
+    path: backing.path, bytes: memoryBytes)
+  let firstEnd = LinuxGuest.run(configuration)
+  first.finish()
+  #expect(firstEnd == .success(.stopped))
+  let taken = try #require(outcome.snapshot)
+  let manifest = try taken.get()
+  #expect(manifest.identifier == 1)
+
+  // The backing moves on after the snapshot. Restore discards this, just
+  // as it does a writable disk's later contents.
+  let descriptor = open(backing.path, O_WRONLY | O_CLOEXEC)
+  try #require(descriptor >= 0)
+  moved.withUnsafeBytes { bytes in
+    #expect(pwrite(descriptor, bytes.baseAddress, bytes.count, 37) == bytes.count)
+  }
+  #expect(close(descriptor) == 0)
+
+  let word = "typed-\(UInt32.random(in: 0...UInt32.max))"
+  let second = try GuestConsole { _ in }
+  configuration.consoleOutput = second.fromGuest[1]
+  configuration.consoleInput = second.toGuest[0]
+  configuration.control = nil
+  configuration.restore = HostMachineRestore(volume: volume, identifier: 1)
+  second.type(word)
+  let secondEnd = LinuxGuest.run(configuration)
+  second.finish()
+  #expect(secondEnd == .success(.shutdown))
+  #expect(second.text.contains("tvmm-guest-heard:\(word):"))
+
+  var bytes = [UInt8](repeating: 0, count: original.count)
+  let verify = open(backing.path, O_RDONLY | O_CLOEXEC)
+  try #require(verify >= 0)
+  #expect(bytes.withUnsafeMutableBytes { pread(verify, $0.baseAddress, $0.count, 37) } == bytes.count)
+  #expect(close(verify) == 0)
+  #expect(bytes == original)
+}
 /// A snapshot directory on a file system without clones: a clone is a
 /// copy of the file's data, holes left holes. Only for tests, where the
 /// cost of the copy is no matter.

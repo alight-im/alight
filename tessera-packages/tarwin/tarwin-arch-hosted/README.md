@@ -537,11 +537,18 @@ the code it would run on hardware in its host tests:
   slot's power controller take a function's state and make it unreachable
   for the recovery time (`HostedPCITiming`, counted in
   `prematureAccessCount`). `insert`, `insertSwitch` and `remove(below:)`
-  are hot-plug and surprise removal: the slot's status latches presence
-  and link changes and its port interrupts, and a removed card answers
-  nothing, decodes nothing and can send nothing.
+  are hot-plug and surprise removal. A hot-plug slot exposes the
+  attention button, power controller, indicators, physical slot number
+  and command-completion/link-active capabilities its features declare;
+  insertion and removal latch presence and link changes, the link trains
+  over `linkTrainingTicks`, and a slot-control command completes after
+  `slotCommandTicks`. `pressAttentionButton` is the test's finger;
+  `injectSlotPowerFault` removes power, cold-resets the card and stays
+  faulted until `clearSlotPowerFault`. A removed or unpowered card
+  answers nothing, decodes nothing and can send nothing.
   `HostedPCIConfigurationAccess` has the members of tarwin-device's
-  `PciEnumerationAccess`.
+  `PciEnumerationAccess`; `HostedPCIResetBus` in kernel-ports lets
+  tarwin-device's `PciHotPlugSlot` run that real register behavior.
 - Power domains and reset lines of board devices (sections 19.2, 19.6
   and 26.3, `PlatformPower.swift`): a `HostedPowerController` is a
   register block the kernel maps, with a request, state, reset, flags,

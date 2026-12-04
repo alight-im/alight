@@ -4,6 +4,16 @@ import TarwinLoader
 import TarwinPanic
 import TarwinPanicEntry
 import TarwinRandomCore
+#if arch(x86_64)
+  import TarwinArchX64
+
+  // Activation is called directly, never through the architecture package's
+  // validating Boolean wrapper: the assembly rewrites exactly its direct
+  // caller's return edge onto the new shadow stack, while a wrapper would
+  // still have its own pre-activation return edge missing there.
+  @_extern(c, "tarwin_x64_activate_shadow_stack")
+  private func activateSupervisorShadowStack(_ token: UInt64, _ supervisorCET: UInt64)
+#endif
 
 // The kernel's bootstrap (Tarwin §6.6, §7.5, §7.6, §13.14).
 //
@@ -311,6 +321,23 @@ func bootstrapOnPlacedStack() -> Never {
     record.pointee.stage == .established, record.pointee.memory != 0
   else { archHalt() }
   publishBootStage(record, .memory)
+  #if arch(x86_64)
+    // The boot CPU activates its supervisor shadow stack on the first
+    // thread's own mapped shadow storage before the scheduler can create
+    // or switch a thread. The architecture entry primitive returns only
+    // into its direct caller; this is a `Never` frame, so no return edge
+    // that predates activation is ever taken (Tarwin §6.7, §25.2).
+    // Invariant: the memory-stage record is pinned kernel memory and its
+    // first-thread shadow range is exactly the active root's mapped x64
+    // supervisor shadow-stack page, with no other owner of its top word.
+    guard let memory = UnsafeMutablePointer<KernelMemory>(bitPattern: UInt(record.pointee.memory)),
+      memory.pointee.firstShadowEnd & 7 == 0,
+      memory.pointee.firstShadowEnd >= memory.pointee.firstShadowBase + 8
+    else { archHalt() }
+    let shadowToken = memory.pointee.firstShadowEnd - 8
+    guard x64SupervisorShadowToken(address: shadowToken, la57: false) != nil else { archHalt() }
+    activateSupervisorShadowStack(shadowToken, X64SupervisorCET.tarwinKernel)
+  #endif
   #if TARWIN_KERNEL_FAULT_PROBE
     // Conformance build only (boot-check.sh panic): unless the previous
     // kernel left a panic record, write into the first thread's guard page.

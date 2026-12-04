@@ -553,7 +553,7 @@ func startScheduler(_ record: UnsafeMutablePointer<BootRecord>) {
   // switch away from it; the storage is made a context of this machine so
   // the switch accepts it.
   guard let idle = contextStorage(memory, layout: layout),
-    archInitializeContext(
+    archInitializeRunningContext(
       idle, stackTop: memory.pointee.firstStackTop, entry: address(threadEntry), argument: 0,
       shadowBase: memory.pointee.firstShadowBase, shadowEnd: memory.pointee.firstShadowEnd)
   else { return }

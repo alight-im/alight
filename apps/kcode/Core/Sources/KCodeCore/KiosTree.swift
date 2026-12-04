@@ -64,9 +64,10 @@ public struct KiosTree: Sendable {
   }
 
   /// Builds every framework package in the tree and collects its
-  /// `.swiftmodule`s and libraries into `<sdk>/usr/lib/kios`, writing an
-  /// `SDKSettings.klist` at `<sdk>` when it has none — the output is an
-  /// SDK `kcode sdk list` and `--sdk` can use immediately.
+  /// `.swiftmodule`s, libraries and C target header modules into
+  /// `<sdk>/usr/lib/kios`, writing an `SDKSettings.klist` at `<sdk>` when
+  /// it has none — the output is an SDK `kcode sdk list` and `--sdk` can
+  /// use immediately.
   ///
   /// The tree is built as ONE SwiftPM graph: a generated umbrella package
   /// (`umbrellaPackage(in:)`) depends on every framework's library
@@ -131,6 +132,8 @@ public struct KiosTree: Sendable {
       }
     }
     let built = umbrella.packages
+    try KiosClangModules.install(
+      packages: packages.filter { built.contains($0.lastPathComponent) }, into: modules)
     let settings = sdk.appending(path: "SDKSettings.klist")
     if !FileManager.default.fileExists(atPath: settings.path) {
       let name = sdk.deletingPathExtension().lastPathComponent

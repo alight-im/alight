@@ -368,7 +368,7 @@ public struct KernelServiceSpace<CPU: DirectSwitchCPU & ~Copyable>: ~Copyable, @
     apply: (UInt64, UInt8) -> Bool, notify: (UnsafePointer<ObjectHeader>) -> Void
   ) -> KernelServiceReceive {
     var transfers = KernelNoServicePageTransfers()
-    return receive(
+    return unsafe receive(
       endpoint: endpoint, pair: &pair, server: server, bytes: bytes, names: names,
       size: size, table: &table, areaBytes: areaBytes, areaNames: areaNames,
       areaTransit: areaTransit, transfers: &transfers, cpu: &cpu, on: index, now: now,
@@ -486,7 +486,7 @@ public struct KernelServiceSpace<CPU: DirectSwitchCPU & ~Copyable>: ~Copyable, @
     notify: (UnsafePointer<ObjectHeader>) -> Void
   ) -> KernelServiceStart {
     var transfers = KernelNoServicePageTransfers()
-    return startCall(
+    return unsafe startCall(
       pair: &pair, from: end, caller: caller, deadline: deadline, message: message,
       output: output, sender: &sender, peer: peer, transfers: &transfers, direct: direct,
       cpu: &cpu, on: index, now: now, invalidate: invalidate, retire: retire, notify: notify)
@@ -623,7 +623,7 @@ public struct KernelServiceSpace<CPU: DirectSwitchCPU & ~Copyable>: ~Copyable, @
     notify: (UnsafePointer<ObjectHeader>) -> Void
   ) -> KernelServiceReply {
     var transfers = KernelNoServicePageTransfers()
-    return reply(
+    return unsafe reply(
       endpoint: endpoint, pair: &pair, transaction: transaction, message: message,
       sender: &sender, receiver: receiver, transfers: &transfers, wait: wait,
       cpu: &cpu, on: index, now: now, invalidate: invalidate, retire: retire, notify: notify)

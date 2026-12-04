@@ -156,8 +156,9 @@ What is not composed yet:
   not composed. Every allocation is charged to the kernel's own job: no
   other job exists yet.
 - Thread shadow-stack storage carries the mandatory x64 CET and rv64
-  Zicfiss leaf encodings, but x64 supervisor shadow stacks are not
-  activated over it. aarch64 GCS, an optional machine-wide feature, is not
+  Zicfiss leaf encodings. The x64 boot CPU activates supervisor CET over
+  the first thread's storage before scheduling; x64 secondary processors
+  are not started. aarch64 GCS, an optional machine-wide feature, is not
   composed; there the storage remains ordinary data and unused.
 - The kernel log and trace rings (§28.1, §28.2) have no logger or trace
   service reading them. Trace
@@ -165,8 +166,5 @@ What is not composed yet:
   error store, watchdog or kernel dump target is composed, so the record is
   in RAM only. On x64 the reset does not use the ACPI reset register, and
   the record's time is zero where CPUID does not state the TSC frequency.
-- x64 supervisor shadow stacks are not activated: the architecture
-  package's `tarwin_x64_activate_shadow_stack` is not called on the
-  kernel's tables yet.
 
-Decisions: IM-011 to IM-044 in `../../../tarwin/docs/decisions.md`.
+Decisions: IM-011 to IM-047 in `../../../tarwin/docs/decisions.md`.
