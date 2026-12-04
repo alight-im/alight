@@ -63,16 +63,66 @@ public struct UsbAudioSelection: Equatable, Sendable {
   }
 }
 
-/// The feature unit in a stream's path, and which of its channels have
-/// the controls: channel zero is the master.
+/// One class-control address on the control interface: the selector and
+/// channel or matrix-control number the request's value word carries.
+public struct UsbAudioControlTarget: Equatable, Sendable {
+  public let selector: UInt8
+  public let channel: UInt8
+  public init(selector: UInt8, channel: UInt8) {
+    self.selector = selector
+    self.channel = channel
+  }
+}
+
+/// The controls in a stream's path. Volume and mute may be on different
+/// entities: a mixer nearest the endpoint can carry the volume while a
+/// feature unit nearer the source carries the mute. A feature unit's
+/// volume targets have selector 2 and the channel numbers of the class;
+/// a mixer's are already the matrix addresses of the stream's revision.
 public struct UsbAudioControl: Equatable, Sendable {
-  public let unit: UInt8
-  public let volumeChannels: [UInt8]
+  public let volumeUnit: UInt8?
+  public let volumeTargets: [UsbAudioControlTarget]
+  public let muteUnit: UInt8?
   public let muteChannels: [UInt8]
-  public init(unit: UInt8, volumeChannels: [UInt8], muteChannels: [UInt8]) {
-    self.unit = unit
-    self.volumeChannels = volumeChannels
+
+  public init(
+    volumeUnit: UInt8?, volumeTargets: [UsbAudioControlTarget], muteUnit: UInt8?,
+    muteChannels: [UInt8]
+  ) {
+    self.volumeUnit = volumeUnit
+    self.volumeTargets = volumeTargets
+    self.muteUnit = muteUnit
     self.muteChannels = muteChannels
+  }
+
+  /// A feature unit's controls: channel zero is the master.
+  public init(unit: UInt8, volumeChannels: [UInt8], muteChannels: [UInt8]) {
+    self.init(
+      volumeUnit: volumeChannels.isEmpty ? nil : unit,
+      volumeTargets: volumeChannels.map { UsbAudioControlTarget(selector: 2, channel: $0) },
+      muteUnit: muteChannels.isEmpty ? nil : unit,
+      muteChannels: muteChannels)
+  }
+
+  /// The unit of the only or first control, for a path that has one.
+  public var unit: UInt8 { volumeUnit ?? muteUnit ?? 0 }
+  /// The feature-unit channels of the volume, when it is one.
+  public var volumeChannels: [UInt8] {
+    volumeTargets.compactMap { $0.selector == 2 ? $0.channel : nil }
+  }
+
+  var isEmpty: Bool { volumeTargets.isEmpty && muteChannels.isEmpty }
+
+  /// The nearer entity's volume or mute where it has one, the farther
+  /// one's where it does not: each kind is governed by the control nearest
+  /// the stream's end, however the two kinds are divided between units.
+  func merged(farther: UsbAudioControl?) -> UsbAudioControl {
+    guard let farther else { return self }
+    return UsbAudioControl(
+      volumeUnit: volumeUnit ?? farther.volumeUnit,
+      volumeTargets: volumeTargets.isEmpty ? farther.volumeTargets : volumeTargets,
+      muteUnit: muteUnit ?? farther.muteUnit,
+      muteChannels: muteChannels.isEmpty ? farther.muteChannels : muteChannels)
   }
 }
 
@@ -113,6 +163,9 @@ private enum Entity {
   /// `controls[0]` is the master's, then one per channel.
   case feature(source: UInt8, volume: [Bool], mute: [Bool])
   case unit(sources: [UInt8])
+  /// A mixer: the inputs, the channels of its output cluster, and the
+  /// bytes of its input/output gain bitmap, most significant bit first.
+  case mixer(sources: [UInt8], outputChannels: UInt8, controls: [UInt8])
   case selector(sources: [UInt8])
   case clockSource(settable: Bool)
   case clockSelector(sources: [UInt8])
@@ -406,8 +459,34 @@ public struct UsbAudioFunction: Equatable, Sendable {
       return (d[3], .outputTerminal(type: le16(d, 4), source: d[7], clock: d[8], connector: d[9] & 0x04 != 0)
       )
     case (4, _):
-      guard let sources = sources(count: 4) else { return nil }
-      return (d[3], .unit(sources: sources))
+      guard let sources = sources(count: 4), !sources.isEmpty else { return nil }
+      let pins = sources.count
+      guard size > 5 + pins else { return nil }
+      let outputs = Int(d[5 + pins])
+      guard outputs > 0 else { return nil }
+      let matrixStart: Int
+      let matrixBytes: Int
+      if two {
+        // Revision 2's matrix rows are its input pins, and the matrix
+        // control number of a cell has to fit in the request's low byte.
+        guard pins * outputs <= 256 else { return nil }
+        matrixStart = 11 + pins
+        matrixBytes = (pins * outputs + 7) / 8
+        guard size >= matrixStart + matrixBytes + 2 else { return nil }
+      } else {
+        // Revision 1's rows are input channels. How many the sources
+        // carry is topology, so the bitmap's exact use is checked when
+        // the path is walked; here it only has to fit before iMixer.
+        matrixStart = 9 + pins
+        guard size >= matrixStart + 1 else { return nil }
+        matrixBytes = size - matrixStart - 1
+      }
+      return (
+        d[3],
+        .mixer(
+          sources: sources, outputChannels: UInt8(outputs),
+          controls: Array(d[matrixStart..<matrixStart + matrixBytes]))
+      )
     case (5, _):
       guard let sources = sources(count: 4) else { return nil }
       return (d[3], .selector(sources: sources))
@@ -486,12 +565,74 @@ public struct UsbAudioFunction: Equatable, Sendable {
       }
       let found = UsbAudioControl(
         unit: id, volumeChannels: channels(volume), muteChannels: channels(mute))
-      return found.volumeChannels.isEmpty && found.muteChannels.isEmpty ? nil : found
+      return found.isEmpty ? nil : found
     }
-    // Upstream from `id` to an input terminal `accepts` takes; the first
-    // feature unit met is the one nearest the start. A selector unit's
-    // pin counts from one, and its control selector is the first of
-    // revision 2, none of revision 1.
+
+    /// How many channels an entity carries onward, where the descriptor
+    /// topology says it exactly. A processing unit or a selector whose
+    /// inputs need not agree does not say, and a loop is none.
+    func channelCount(of id: UInt8, depth: Int = 0) -> Int? {
+      guard depth < 8, let entity = entities[id] else { return nil }
+      switch entity {
+      case .inputTerminal(_, let channels, _, _, _): return Int(channels)
+      case .feature(let source, _, _): return channelCount(of: source, depth: depth + 1)
+      case .mixer(_, let outputChannels, _): return Int(outputChannels)
+      case .unit(let sources):
+        return sources.count == 1 ? channelCount(of: sources[0], depth: depth + 1) : nil
+      case .outputTerminal, .selector, .clockSource, .clockSelector, .clockMultiplier: return nil
+      }
+    }
+
+    func matrixBit(_ bitmap: [UInt8], _ index: Int) -> Bool {
+      guard index >= 0, index / 8 < bitmap.count else { return false }
+      return bitmap[index / 8] & (0x80 >> UInt8(index % 8)) != 0
+    }
+
+    /// The matrix cells of the input of mixer `id` that carries this
+    /// stream. Revision 1 addresses a cell by its input and output channel,
+    /// both counting from one, and its rows are input channels across all
+    /// pins. Revision 2's rows are pins and the request carries the flat
+    /// matrix-control number under selector 1.
+    func mixerControl(
+      _ id: UInt8, sources: [UInt8], pin: Int, source: UInt8, outputChannels: UInt8,
+      bitmap: [UInt8]
+    ) -> UsbAudioControl? {
+      let outputs = Int(outputChannels)
+      var targets: [UsbAudioControlTarget] = []
+      if two {
+        for output in 0..<outputs {
+          let index = pin * outputs + output
+          if matrixBit(bitmap, index) {
+            targets.append(UsbAudioControlTarget(selector: 1, channel: UInt8(index)))
+          }
+        }
+      } else {
+        var firstRow = 0
+        for earlier in 0..<pin {
+          guard let count = channelCount(of: sources[earlier]) else { return nil }
+          firstRow += count
+        }
+        guard let inputChannels = channelCount(of: source), inputChannels > 0 else { return nil }
+        for input in 0..<inputChannels {
+          let row = firstRow + input
+          guard row < 255 else { break }
+          for output in 0..<outputs {
+            guard matrixBit(bitmap, row * outputs + output) else { continue }
+            targets.append(
+              UsbAudioControlTarget(selector: UInt8(row + 1), channel: UInt8(output + 1)))
+          }
+        }
+      }
+      guard !targets.isEmpty else { return nil }
+      return UsbAudioControl(
+        volumeUnit: id, volumeTargets: targets, muteUnit: nil, muteChannels: [])
+    }
+
+    // Upstream from `id` to an input terminal `accepts` takes. Each kind
+    // of control nearest the stream's end governs it, whether the kinds
+    // are on one entity or divided between a mixer and a feature unit. A
+    // selector unit's pin counts from one, and its control selector is the
+    // first of revision 2, none of revision 1.
     var visited: Set<UInt8> = []
     func upstream(_ id: UInt8, _ accepts: (UInt8, UInt32) -> Bool) -> (
       UInt8, UInt32, UsbAudioControl?, [UsbAudioSelection]
@@ -501,10 +642,20 @@ public struct UsbAudioFunction: Equatable, Sendable {
       case .inputTerminal(let type, _, _, _, _): return accepts(id, type) ? (id, type, nil, []) : nil
       case .feature(let source, _, _):
         guard let (end, type, further, selections) = upstream(source, accepts) else { return nil }
-        return (end, type, control(id) ?? further, selections)
+        return (end, type, control(id)?.merged(farther: further) ?? further, selections)
       case .unit(let sources):
         for source in sources {
           if let found = upstream(source, accepts) { return found }
+        }
+        return nil
+      case .mixer(let sources, let outputChannels, let bitmap):
+        for (pin, source) in sources.enumerated() {
+          if let (end, type, further, selections) = upstream(source, accepts) {
+            let own = mixerControl(
+              id, sources: sources, pin: pin, source: source, outputChannels: outputChannels,
+              bitmap: bitmap)
+            return (end, type, own?.merged(farther: further) ?? further, selections)
+          }
         }
         return nil
       case .selector(let sources):

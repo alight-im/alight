@@ -362,22 +362,23 @@ public final class UsbAudioDriver {
             ? Job(setup: entityGet(range: true, 1, 0, clock), inputLength: 2 + 12 * 40, purpose: .clockRange(clock))
             : Job(setup: entityGet(range: false, 1, 0, clock), inputLength: 4, purpose: .clockCurrent(clock)))
       }
-      if let control = shape.control {
-        if let channel = control.volumeChannels.first {
-          switch function.version {
-          case .one:
-            for (which, request) in [UInt8(0x82), 0x83, 0x84].enumerated() {
-              enqueue(
-                Job(
-                  setup: featureGet(request, 2, channel, control.unit), inputLength: 2,
-                  purpose: .volumeBound(stream: stream.index, which)))
-            }
-          case .two:
+      if let control = shape.control, let unit = control.volumeUnit,
+        let target = control.volumeTargets.first
+      {
+        switch function.version {
+        case .one:
+          for (which, request) in [UInt8(0x82), 0x83, 0x84].enumerated() {
             enqueue(
               Job(
-                setup: entityGet(range: true, 2, channel, control.unit), inputLength: 2 + 6 * 16,
-                purpose: .volumeRange(stream: stream.index)))
+                setup: featureGet(request, target.selector, target.channel, unit), inputLength: 2,
+                purpose: .volumeBound(stream: stream.index, which)))
           }
+        case .two:
+          enqueue(
+            Job(
+              setup: entityGet(range: true, target.selector, target.channel, unit),
+              inputLength: 2 + 6 * 16,
+              purpose: .volumeRange(stream: stream.index)))
         }
       }
       for selection in shape.selections {
@@ -532,16 +533,16 @@ public final class UsbAudioDriver {
   /// Asks the device where the stream's volume and mute stand.
   private func readControls(_ stream: Stream) {
     guard let control = stream.shape.control else { return }
-    if let channel = control.volumeChannels.first {
+    if let unit = control.volumeUnit, let target = control.volumeTargets.first {
       enqueue(
         Job(
-          setup: currentGet(2, channel, control.unit), inputLength: 2,
+          setup: currentGet(target.selector, target.channel, unit), inputLength: 2,
           purpose: .volumeCurrent(stream: stream.index)))
     }
-    if let channel = control.muteChannels.first {
+    if let unit = control.muteUnit, let channel = control.muteChannels.first {
       enqueue(
         Job(
-          setup: currentGet(1, channel, control.unit), inputLength: 1,
+          setup: currentGet(1, channel, unit), inputLength: 1,
           purpose: .muteCurrent(stream: stream.index)))
     }
   }
@@ -757,7 +758,9 @@ public final class UsbAudioDriver {
     }
     if let entity {
       for stream in streams {
-        if stream.shape.control?.unit == entity { readControls(stream) }
+        if stream.shape.control?.volumeUnit == entity || stream.shape.control?.muteUnit == entity {
+          readControls(stream)
+        }
         if stream.shape.connector == entity {
           enqueue(
             Job(
@@ -942,29 +945,31 @@ public final class UsbAudioDriver {
         reply(.done)
       }
     case .setVolume(let asked, let tag):
-      guard let control = stream.shape.control, let range = stream.volumeRange,
-        !control.volumeChannels.isEmpty
+      guard let control = stream.shape.control, let unit = control.volumeUnit,
+        let range = stream.volumeRange, !control.volumeTargets.isEmpty
       else { return reply(.unsupported) }
       let volume = max(range.minimum, min(asked, range.maximum))
       stream.pending = .volume(tag: tag, volume)
       stream.pendingStatus = .done
       let raw = UInt16(bitPattern: volume)
-      for channel in control.volumeChannels {
+      for target in control.volumeTargets {
         enqueue(
           Job(
-            setup: entitySet(2, channel, control.unit), output: [UInt8(raw & 0xff), UInt8(raw >> 8)],
+            setup: entitySet(target.selector, target.channel, unit),
+            output: [UInt8(raw & 0xff), UInt8(raw >> 8)],
             purpose: .setVolume(
-              stream: stream.index, volume, last: channel == control.volumeChannels.last)))
+              stream: stream.index, volume, last: target == control.volumeTargets.last)))
       }
     case .setMute(let muted, let tag):
-      guard let control = stream.shape.control, stream.hasMute, !control.muteChannels.isEmpty
+      guard let control = stream.shape.control, let unit = control.muteUnit, stream.hasMute,
+        !control.muteChannels.isEmpty
       else { return reply(.unsupported) }
       stream.pending = .mute(tag: tag, muted)
       stream.pendingStatus = .done
       for channel in control.muteChannels {
         enqueue(
           Job(
-            setup: entitySet(1, channel, control.unit), output: [muted ? 1 : 0],
+            setup: entitySet(1, channel, unit), output: [muted ? 1 : 0],
             purpose: .setMute(stream: stream.index, muted, last: channel == control.muteChannels.last)))
       }
     }
