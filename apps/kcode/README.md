@@ -208,7 +208,10 @@ A host module-set build uses the same proxy for those per-module rules; with
 no second destination there is nothing to strip.
 
 Apple framework imports are aliased to KiOS by default
-(`-module-alias SwiftUI=KwiftUI`, `UIKit=KUIKit`, …). Apple's
+(`-module-alias SwiftUI=KwiftUI`, `UIKit=KUIKit`, …). A build whose graph
+carries one of those framework modules always passes
+`-enable-library-evolution`, whether the framework comes from the generated
+framework-set SDK or is compiled as a package dependency of the app. Apple's
 underscore-prefixed SwiftUI integration modules are real modules rather than
 aliases: `kcode kios build` adds any missing `_AuthenticationServices_SwiftUI`
 or `_PhotosUI_SwiftUI` re-export target to the framework-set umbrella, since

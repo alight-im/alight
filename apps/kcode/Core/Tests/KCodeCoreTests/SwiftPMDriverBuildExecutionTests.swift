@@ -17,6 +17,7 @@ struct SwiftPMDriverBuildExecutionTests {
     let invocations = try fixture.invocations()
     #expect(invocations.count == 1)
     #expect(invocations.first?.hasPrefix("build --package-path ") == true)
+    #expect(invocations.first?.contains("-enable-library-evolution") == false)
   }
 
   @Test func kiosBuildReadsTheManifestBeforeInvokingSwiftPM() async throws {
@@ -33,6 +34,8 @@ struct SwiftPMDriverBuildExecutionTests {
     #expect(invocations.count == 2)
     #expect(invocations.first?.hasPrefix("package dump-package ") == true)
     #expect(invocations.last?.hasPrefix("build --package-path ") == true)
+    #expect(invocations.last?.contains("-module-alias SwiftUI=KwiftUI") == true)
+    #expect(invocations.last?.contains("-Xswiftc -enable-library-evolution") == true)
   }
 
   /// A package, toolchain and Swift executable double that records every
@@ -66,7 +69,7 @@ struct SwiftPMDriverBuildExecutionTests {
         printf '%s\\n' "$*" >> '\(log.path)'
         if [ "$1" = package ] && [ "$2" = dump-package ]; then
           cat <<'MANIFEST'
-        {"name":"Fixture","products":[],"targets":[{"name":"Fixture","type":"regular","dependencies":[]}],"dependencies":[]}
+        {"name":"Fixture","products":[],"targets":[{"name":"Fixture","type":"regular","dependencies":[{"product":["KwiftUI"]}]}],"dependencies":[]}
         MANIFEST
         fi
         exit 0
