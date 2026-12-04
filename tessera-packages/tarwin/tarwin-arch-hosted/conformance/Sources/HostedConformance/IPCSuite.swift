@@ -10,7 +10,7 @@ import TarwinIPC
 
 /// One pinned shared ring mapping. The kernel pins a Memory object for a
 /// ring pair; hosted conformance pins host memory in the same shape instead.
-private final class HostedRingMemory: @unchecked Sendable {
+final class HostedRingMemory: @unchecked Sendable {
   let raw: UnsafeMutableRawPointer
   let cells: UnsafeMutableBufferPointer<Atomic<UInt32>>
   var view: UnsafeBufferPointer<Atomic<UInt32>> { UnsafeBufferPointer(cells) }

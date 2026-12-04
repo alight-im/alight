@@ -1165,10 +1165,15 @@ import TvGpuGuest
       object.deinitialize(count: 1)
       object.deallocate()
     }
+  context.completeBehavior()
   }
 
   public func gpuDoorbellCases() -> [GuestCase] {
-    [GuestCase("gpu.doorbell-revocation") { context in doorbellRevocation(&context) }]
+    [GuestCase("gpu.doorbell-revocation") { context in
+      measuredCaseBehavior(
+        &context, rowKind: "gpu-behavior", health: "tarwin-gpu-health",
+        behavior: "doorbell-attributes-and-revocation", doorbellRevocation)
+    }]
   }
 #else
   public func gpuDoorbellCases() -> [GuestCase] { [] }

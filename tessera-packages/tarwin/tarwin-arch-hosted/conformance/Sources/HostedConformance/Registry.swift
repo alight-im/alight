@@ -23,7 +23,9 @@ public func hostedSuites() -> [HostedSuite] {
         makeObjectPopulationCase(),
         makeHandleLifetimeCase(),
         makeRingSemanticsCase(),
+        makePortCompletionCase(),
         makeChannelCompletionCase(),
+        makeSynchronousCallCase(),
       ]),
     HostedSuite(
       name: HostedSuiteName.scheduling,

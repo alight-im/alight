@@ -209,23 +209,40 @@ public struct JetsamEventLedger: ~Copyable {
 
 public enum ReclaimMechanism: UInt8, Equatable, Sendable {
   case purgeVolatile = 0
-  case compress = 1
-  case swap = 2
-  case exhausted = 3
+  case evictCleanFile = 1
+  case compress = 2
+  case swap = 3
+  case exhausted = 4
 }
 
-/// §13.10.3 reclamation order: purging first, then compression, then swap
-/// where the device class allows it. `exhausted` is the exact precondition
-/// for jetsam escalation; the caller must not skip ahead while an earlier
-/// mechanism can still reclaim memory.
+/// §13.10.3 reclamation order in depth (RC-001): purging first, clean
+/// file-cache pages second, compression third, then swap where the device
+/// class allows it. `exhausted` is the exact precondition for jetsam
+/// escalation; the caller must not skip ahead while an earlier mechanism can
+/// still reclaim memory.
+public func reclaimMechanism(
+  volatileAvailable: Bool, cleanFileAvailable: Bool, compressibleAvailable: Bool,
+  swappableAvailable: Bool, device: SwapDeviceClass
+) -> ReclaimMechanism {
+  if volatileAvailable { return .purgeVolatile }
+  if cleanFileAvailable { return .evictCleanFile }
+  if compressibleAvailable { return .compress }
+  if swappableAvailable && swapAllowed(device) { return .swap }
+  return .exhausted
+}
+
+/// Compatibility form for callers composed before clean file-cache eviction
+/// became an explicit rung: they report no clean-file candidates. New memory
+/// pressure composition must use the four-availability form so an empty or
+/// absent file cache can never be confused with a cache that has clean pages.
 public func reclaimMechanism(
   volatileAvailable: Bool, compressibleAvailable: Bool, swappableAvailable: Bool,
   device: SwapDeviceClass
 ) -> ReclaimMechanism {
-  if volatileAvailable { return .purgeVolatile }
-  if compressibleAvailable { return .compress }
-  if swappableAvailable && swapAllowed(device) { return .swap }
-  return .exhausted
+  reclaimMechanism(
+    volatileAvailable: volatileAvailable, cleanFileAvailable: false,
+    compressibleAvailable: compressibleAvailable, swappableAvailable: swappableAvailable,
+    device: device)
 }
 
 /// Result of one pressure-signal pass. `firstFailure` is the first process

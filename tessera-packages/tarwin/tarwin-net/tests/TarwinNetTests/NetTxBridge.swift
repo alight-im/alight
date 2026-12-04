@@ -21,7 +21,7 @@ final class NetTxBridgeTests: XCTestCase {
     let payload = [UInt8](repeating: 0xa5, count: 100)
     XCTAssertTrue(b.publish(egress(payload, connection: 1, flow: 1)))
     var out: [[UInt8]] = []
-    XCTAssertEqual(b.drain(at: 0, congested: false) { bytes, _ in
+    XCTAssertEqual(b.drain(at: 0, congested: false) { bytes, _, _, _, _ in
       out.append(Array(bytes))
       return true
     }, 1)
@@ -31,8 +31,8 @@ final class NetTxBridgeTests: XCTestCase {
   func testDepartureTimesGateEligibility() {
     let b = bridge()
     XCTAssertTrue(b.publish(egress([1], connection: 1, flow: 1, notBefore: 500)))
-    XCTAssertEqual(b.drain(at: 499, congested: false) { _, _ in true }, 0)
-    XCTAssertEqual(b.drain(at: 500, congested: false) { _, _ in true }, 1)
+    XCTAssertEqual(b.drain(at: 499, congested: false) { _, _, _, _, _ in true }, 0)
+    XCTAssertEqual(b.drain(at: 500, congested: false) { _, _, _, _, _ in true }, 1)
   }
 
   func testPerFlowFairnessAlternatesFlows() {
@@ -42,7 +42,7 @@ final class NetTxBridgeTests: XCTestCase {
       XCTAssertTrue(b.publish(egress([UInt8(10 + i)], connection: 2, flow: 2)))
     }
     var order: [[UInt8]] = []
-    XCTAssertEqual(b.drain(at: 0, congested: false) { bytes, _ in
+    XCTAssertEqual(b.drain(at: 0, congested: false) { bytes, _, _, _, _ in
       order.append(Array(bytes))
       return true
     }, 6)
@@ -55,7 +55,7 @@ final class NetTxBridgeTests: XCTestCase {
     XCTAssertTrue(b.publish(egress([1], connection: 1, flow: 1, background: true)))
     XCTAssertTrue(b.publish(egress([2], connection: 2, flow: 2)))
     var order: [[UInt8]] = []
-    XCTAssertEqual(b.drain(at: 0, congested: true) { bytes, _ in
+    XCTAssertEqual(b.drain(at: 0, congested: true) { bytes, _, _, _, _ in
       order.append(Array(bytes))
       return true
     }, 2)
@@ -67,23 +67,23 @@ final class NetTxBridgeTests: XCTestCase {
     XCTAssertTrue(b.publish(egress([1], connection: 1, flow: 1)))
     XCTAssertFalse(b.publish(egress([2], connection: 1, flow: 1)))
     // completion frees the slot, so the retry succeeds
-    XCTAssertEqual(b.drain(at: 0, congested: false) { _, _ in true }, 1)
+    XCTAssertEqual(b.drain(at: 0, congested: false) { _, _, _, _, _ in true }, 1)
     XCTAssertTrue(b.publish(egress([2], connection: 1, flow: 1)))
   }
 
   func testOversizedPacketRejectedWithoutEnqueue() {
     let b = bridge()
     XCTAssertFalse(b.publish(egress([UInt8](repeating: 0, count: 3000), connection: 1, flow: 1)))
-    XCTAssertEqual(b.drain(at: 0, congested: false) { _, _ in true }, 0)
+    XCTAssertEqual(b.drain(at: 0, congested: false) { _, _, _, _, _ in true }, 0)
   }
 
   func testTransmitBackpressureLeavesPacketQueued() {
     let b = bridge()
     XCTAssertTrue(b.publish(egress([1], connection: 1, flow: 1)))
     // ring full: nothing is lost or stuck, the packet stays queued
-    XCTAssertEqual(b.drain(at: 0, congested: false) { _, _ in false }, 0)
+    XCTAssertEqual(b.drain(at: 0, congested: false) { _, _, _, _, _ in false }, 0)
     var out: [[UInt8]] = []
-    XCTAssertEqual(b.drain(at: 0, congested: false) { bytes, _ in
+    XCTAssertEqual(b.drain(at: 0, congested: false) { bytes, _, _, _, _ in
       out.append(Array(bytes))
       return true
     }, 1)
@@ -115,7 +115,7 @@ final class NetTxBridgeTests: XCTestCase {
           background: false)))
     var order: [UInt64] = []
     XCTAssertEqual(
-      b.drain(at: 0, congested: false) { _, flow in
+      b.drain(at: 0, congested: false) { _, flow, _, _, _ in
         order.append(flow)
         return true
       }, 2)
@@ -125,6 +125,23 @@ final class NetTxBridgeTests: XCTestCase {
   func testUnattributedConnectionRejected() {
     let b = NetTxBridge(slots: 4, slotBytes: 2048, queuePackets: 8, queueFlows: 4) { _ in 0 }!
     XCTAssertFalse(b.publish(egress([1], connection: 1, flow: 1)))
+  }
+
+  func testCopyDrainSuppliesTheExactOffloadMetadata() {
+    let b = bridge()
+    XCTAssertTrue(
+      b.publish(
+        egress([1, 2, 3], connection: 1, flow: 1), offloads: netFrameOffloadVlan | 2,
+        segmentSize: 1460, vlanTag: 0x2065))
+    var metadata: (offloads: UInt32, segmentSize: UInt32, vlanTag: UInt16)?
+    XCTAssertEqual(
+      b.drain(at: 0, congested: false) { _, _, offloads, segmentSize, vlanTag in
+        metadata = (offloads, segmentSize, vlanTag)
+        return true
+      }, 1)
+    XCTAssertEqual(metadata?.offloads, netFrameOffloadVlan | 2)
+    XCTAssertEqual(metadata?.segmentSize, 1460)
+    XCTAssertEqual(metadata?.vlanTag, 0x2065)
   }
 }
 
@@ -155,7 +172,7 @@ final class NetTxBridgeZeroCopyTests: XCTestCase {
     var sawPinnedBytes = false
     let sent = b.drain(at: 0, congested: false, read: { pin in
       pin == 42 ? referenced : nil
-    }) { bytes, _ in
+    }) { bytes, _, _, _, _ in
       if bytes.count == payload.count && bytes.baseAddress == referenced.baseAddress {
         sawPinnedBytes = true
       }
@@ -175,7 +192,7 @@ final class NetTxBridgeZeroCopyTests: XCTestCase {
     XCTAssertTrue(b.publishReferenced(packet(flow: 1), pin: 42) { _, _ in })
     var released = 0
     // no reader: nothing dispatches, nothing is lost
-    XCTAssertEqual(b.drain(at: 0, congested: false) { _, _ in true }, 0)
+    XCTAssertEqual(b.drain(at: 0, congested: false) { _, _, _, _, _ in true }, 0)
     // with a reader the same packet transmits
     let pinned = UnsafeMutableRawBufferPointer.allocate(byteCount: 100, alignment: 1)
     defer { pinned.deallocate() }
@@ -184,7 +201,7 @@ final class NetTxBridgeZeroCopyTests: XCTestCase {
       b.drain(
         at: 0, congested: false,
         read: { _ in UnsafeRawBufferPointer(pinned) }
-      ) { _, _ in true }, 1)
+      ) { _, _, _, _, _ in true }, 1)
     _ = released
   }
 
@@ -216,7 +233,7 @@ final class NetTxBridgeZeroCopyTests: XCTestCase {
       var received: [UInt64: [UInt8]] = [:]
       XCTAssertEqual(b.drain(at: 0, congested: false, read: { pin in
         pin == 1 ? UnsafeRawBufferPointer(pinned) : nil
-      }) { bytes, flow in
+      }) { bytes, flow, _, _, _ in
         received[flow] = Array(bytes)
         return true
       }, 2)
@@ -238,7 +255,7 @@ final class NetTxBridgeZeroCopyTests: XCTestCase {
     })
     XCTAssertEqual(b.drain(at: 0, congested: false, read: { _ in
       UnsafeRawBufferPointer(pinned)
-    }) { _, flow in
+    }) { _, flow, _, _, _ in
       XCTAssertEqual(flow, 1)
       return true
     }, 1)
@@ -246,7 +263,7 @@ final class NetTxBridgeZeroCopyTests: XCTestCase {
     XCTAssertTrue(b.publishReferenced(packet(flow: 2), pin: 42) { _, _ in releases += 1 })
     XCTAssertEqual(b.drain(at: 0, congested: false, read: { _ in
       UnsafeRawBufferPointer(pinned)
-    }) { _, _ in true }, 1)
+    }) { _, _, _, _, _ in true }, 1)
     XCTAssertEqual(releases, 2)
   }
 
@@ -263,7 +280,7 @@ final class NetTxBridgeZeroCopyTests: XCTestCase {
       })
       XCTAssertEqual(b.drain(at: 0, congested: false, read: { _ in
         UnsafeRawBufferPointer(pinned)
-      }) { _, _ in true }, 1)
+      }) { _, _, _, _, _ in true }, 1)
       XCTAssertTrue(b.publishReferenced(packet(flow: 1), pin: 43) { pin, disposition in
         if case .deviceRemoved = disposition { removed.append(pin) }
       })
@@ -281,8 +298,8 @@ final class NetTxBridgeZeroCopyTests: XCTestCase {
     for i in pinned.indices { pinned[i] = 1 }
     let referenced = UnsafeRawBufferPointer(pinned)
     XCTAssertTrue(b.publishReferenced(packet(flow: 1, notBefore: 500), pin: 42) { _, _ in })
-    XCTAssertEqual(b.drain(at: 499, congested: false, read: { _ in referenced }) { _, _ in true }, 0)
-    XCTAssertEqual(b.drain(at: 500, congested: false, read: { _ in referenced }) { _, _ in true }, 1)
+    XCTAssertEqual(b.drain(at: 499, congested: false, read: { _ in referenced }) { _, _, _, _, _ in true }, 0)
+    XCTAssertEqual(b.drain(at: 500, congested: false, read: { _ in referenced }) { _, _, _, _, _ in true }, 1)
   }
 
   func testReferencedReaderLengthMismatchStaysQueued() {
@@ -295,7 +312,7 @@ final class NetTxBridgeZeroCopyTests: XCTestCase {
       b.drain(
         at: 0, congested: false,
         read: { _ in UnsafeRawBufferPointer(pinned) }
-      ) { _, _ in true }, 0)
+      ) { _, _, _, _, _ in true }, 0)
   }
 
   func testQueueFullReleasesOwnershipBackToCaller() {
@@ -340,7 +357,8 @@ final class NetTxBridgeZeroCopyTests: XCTestCase {
     let b = bridge()
     let packet = TxPacket(
       process: 100, flow: 9, memory: 7, offset: 4096, bytes: 4096,
-      notBefore: 0, background: false, scatterVectors: 2)
+      notBefore: 0, background: false, offloads: netFrameOffloadVlan | 1, segmentSize: 1200,
+      scatterVectors: 2, vlanTag: 0xa064)
     var released: [(UInt64, TxDisposition)] = []
     XCTAssertTrue(b.publishReferenced(packet, pin: 42) { pin, disposition in
       released.append((pin, disposition))
@@ -351,16 +369,21 @@ final class NetTxBridgeZeroCopyTests: XCTestCase {
     ]
     var transmitted: [[NetDmaVector]] = []
     var flow: UInt64 = 0
+    var metadata: (offloads: UInt32, segmentSize: UInt32, vlanTag: UInt16)?
     let sent = b.drainScatter(at: 0, congested: false, readVectors: { pin in
       pin == 42 ? vectors : nil
-    }) { out, outFlow in
+    }) { out, outFlow, offloads, segmentSize, vlanTag in
       transmitted.append(out)
       flow = outFlow
+      metadata = (offloads, segmentSize, vlanTag)
       return true
     }
     XCTAssertEqual(sent, 1)
     XCTAssertEqual(transmitted, [vectors])
     XCTAssertEqual(flow, 9)
+    XCTAssertEqual(metadata?.offloads, netFrameOffloadVlan | 1)
+    XCTAssertEqual(metadata?.segmentSize, 1200)
+    XCTAssertEqual(metadata?.vlanTag, 0xa064)
     XCTAssertEqual(released.count, 1)
   }
 
@@ -374,12 +397,12 @@ final class NetTxBridgeZeroCopyTests: XCTestCase {
       NetDmaVector(address: 0x1000, bytes: 2048),
       NetDmaVector(address: 0x4000, bytes: 2047),
     ]
-    XCTAssertEqual(b.drainScatter(at: 0, congested: false, readVectors: { _ in shortSum }) { _, _ in
+    XCTAssertEqual(b.drainScatter(at: 0, congested: false, readVectors: { _ in shortSum }) { _, _, _, _, _ in
       XCTFail("invalid scatter shape must not transmit")
       return true
     }, 0)
     let wrongCount = [NetDmaVector(address: 0x1000, bytes: 4096)]
-    XCTAssertEqual(b.drainScatter(at: 0, congested: false, readVectors: { _ in wrongCount }) { _, _ in
+    XCTAssertEqual(b.drainScatter(at: 0, congested: false, readVectors: { _ in wrongCount }) { _, _, _, _, _ in
       XCTFail("invalid scatter shape must not transmit")
       return true
     }, 0)
@@ -389,10 +412,124 @@ final class NetTxBridgeZeroCopyTests: XCTestCase {
     defer { contiguous.deallocate() }
     XCTAssertEqual(b.drain(at: 0, congested: false, read: { _ in
       UnsafeRawBufferPointer(contiguous)
-    }) { _, _ in
+    }) { _, _, _, _, _ in
       XCTFail("scatter packets must not drain as contiguous bytes")
       return true
     }, 0)
+  }
+
+  private func scatterLink(
+    address: [UInt8] = [10, 0, 0, 1], mac: [UInt8] = [2, 0, 0, 0, 0, 1],
+    vlanOffload: Bool = true
+  ) -> EthernetLink {
+    let link = EthernetLink(mac: mac, vlan: 100, priority: 5, vlanOffload: vlanOffload)!
+    XCTAssertTrue(link.attach(NdRuntime(interface: NeighborInterface(mac: mac, address: address)!)!))
+    XCTAssertTrue(link.addOnLink(prefix: [10, 0, 0, 0], length: 24))
+    return link
+  }
+
+  private func ip4Header(source: [UInt8], destination: [UInt8], totalBytes: Int) -> [UInt8] {
+    [0x45, 0, UInt8(totalBytes >> 8), UInt8(totalBytes & 0xff), 0, 0, 0, 0, 64, 17, 0, 0]
+      + source + destination
+  }
+
+  func testLinkAwareScatterDrainComposesEthernetHeaderWithoutPayloadAccess() {
+    let b = bridge()
+    let link = scatterLink()
+    let source = [UInt8]([10, 0, 0, 1])
+    let destination = [UInt8]([224, 129, 2, 3])
+    let packet = ip4Header(source: source, destination: destination, totalBytes: 30)
+    let vectors = [NetDmaVector(address: 0x1000, bytes: 20), NetDmaVector(address: 0x2000, bytes: 10)]
+    let tx = TxPacket(
+      process: 1, flow: 7, memory: 9, offset: 0, bytes: 30, notBefore: 0,
+      background: false, offloads: 2, segmentSize: 1460, scatterVectors: 2)
+    XCTAssertTrue(b.publishReferenced(tx, pin: 88) { _, _ in })
+
+    var emitted: (frame: LinkScatterFrame, flow: UInt64)?
+    XCTAssertEqual(
+      b.drainScatter(
+        at: 0, congested: false, link: link,
+        readVectors: { $0 == 88 ? vectors : nil },
+        readPacket: { $0 == 88 ? packet : nil },
+        emitFrame: { _ in
+          XCTFail("multicast needs no neighbor-resolution control frame")
+          return true
+        },
+        emitScatter: { frame, flow in
+          emitted = (frame, flow)
+          return true
+        }), 1)
+    guard let result = emitted else { return XCTFail("scatter frame was not emitted") }
+    XCTAssertEqual(result.flow, 7)
+    XCTAssertEqual(result.frame.vectors, vectors)
+    XCTAssertEqual(Array(result.frame.header[0..<6]), [1, 0, 0x5e, 1, 2, 3])
+    XCTAssertEqual(Array(result.frame.header[6..<12]), [2, 0, 0, 0, 0, 1])
+    XCTAssertEqual(Array(result.frame.header[12..<14]), [0x08, 0x00])
+    XCTAssertEqual(result.frame.header.count, 14)
+    XCTAssertEqual(result.frame.offloads, 2 | netFrameOffloadVlan)
+    XCTAssertEqual(result.frame.segmentSize, 1460)
+    XCTAssertEqual(result.frame.vlanTag, 0xa064)
+  }
+
+  func testLinkAwareScatterDrainWaitsForResolutionThenUsesTheLearnedNeighbor() {
+    let b = bridge()
+    let a = scatterLink()
+    let peerMac = [UInt8]([2, 0, 0, 0, 0, 2])
+    let peer = scatterLink(address: [10, 0, 0, 2], mac: peerMac)
+    let source = [UInt8]([10, 0, 0, 1])
+    let destination = [UInt8]([10, 0, 0, 2])
+    let packet = ip4Header(source: source, destination: destination, totalBytes: 30)
+    let vectors = [NetDmaVector(address: 0x1000, bytes: 20), NetDmaVector(address: 0x2000, bytes: 10)]
+    let tx = TxPacket(
+      process: 1, flow: 7, memory: 9, offset: 0, bytes: 30, notBefore: 0,
+      background: false, scatterVectors: 2)
+    XCTAssertTrue(b.publishReferenced(tx, pin: 88) { _, _ in })
+
+    var toPeer: [LinkFrame] = []
+    XCTAssertEqual(
+      b.drainScatter(
+        at: 0, congested: false, link: a,
+        readVectors: { $0 == 88 ? vectors : nil },
+        readPacket: { $0 == 88 ? packet : nil },
+        emitFrame: { frame in
+          toPeer.append(frame)
+          return true
+        },
+        emitScatter: { _, _ in
+          XCTFail("an unresolved next hop must not transmit")
+          return true
+        }), 0)
+    XCTAssertEqual(toPeer.count, 1)
+
+    // Answer the resolution probe through the two links, then the same
+    // referenced packet — still owned by the fair queue — composes.
+    var replies: [LinkFrame] = []
+    for frame in toPeer {
+      _ = peer.input(frame.bytes, offloads: frame.offloads & netFrameOffloadVlan,
+        vlanTag: frame.vlanTag, at: 1) { reply in
+          replies.append(reply)
+          return true
+        }
+    }
+    XCTAssertEqual(replies.count, 1)
+    for frame in replies {
+      _ = a.input(frame.bytes, offloads: frame.offloads & netFrameOffloadVlan,
+        vlanTag: frame.vlanTag, at: 1) { _ in true }
+    }
+
+    var emitted: LinkScatterFrame?
+    XCTAssertEqual(
+      b.drainScatter(
+        at: 2, congested: false, link: a,
+        readVectors: { $0 == 88 ? vectors : nil },
+        readPacket: { $0 == 88 ? packet : nil },
+        emitFrame: { _ in true },
+        emitScatter: { frame, _ in
+          emitted = frame
+          return true
+        }), 1)
+    XCTAssertEqual(emitted?.vectors, vectors)
+    XCTAssertEqual(Array(emitted?.header[0..<6] ?? []), peerMac)
   }
 
 }
@@ -431,7 +568,7 @@ final class NetTxBridgePumpTests: XCTestCase {
       b.publish(egress)
     }
     var wire: [[UInt8]] = []
-    _ = b.drain(at: 3, congested: false) { bytes, _ in
+    _ = b.drain(at: 3, congested: false) { bytes, _, _, _, _ in
       wire.append(Array(bytes))
       return true
     }

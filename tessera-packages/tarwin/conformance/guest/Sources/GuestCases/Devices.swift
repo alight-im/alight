@@ -900,6 +900,7 @@ import TarwinSyscall
     context.capture.row("requesters", 2)
     context.capture.note("dma-buffer-create-nanoseconds", mapNanoseconds)
     context.capture.note("dma-buffer-close-nanoseconds", unmapNanoseconds)
+  context.completeBehavior()
   }
 
   // MARK: - device.interrupts
@@ -1410,12 +1411,21 @@ import TarwinSyscall
     context.capture.row("rounds", UInt64(exact))
     context.capture.note("first-delivery-nanoseconds", firstNanoseconds)
     context.capture.note("round-nanoseconds", loopNanoseconds / UInt64(rounds))
+  context.completeBehavior()
   }
 
   func deviceCases() -> [GuestCase] {
     [
-      GuestCase("device.dma-isolation") { context in dmaIsolation(&context) },
-      GuestCase("device.interrupts") { context in deviceInterrupts(&context) },
+      GuestCase("device.dma-isolation") { context in
+      measuredCaseBehavior(
+        &context, rowKind: "device-behavior", health: "tarwin-device-health",
+        behavior: "dma-isolation", dmaIsolation)
+    },
+      GuestCase("device.interrupts") { context in
+      measuredCaseBehavior(
+        &context, rowKind: "device-behavior", health: "tarwin-device-health",
+        behavior: "interrupt-delivery", deviceInterrupts)
+    },
     ]
   }
 

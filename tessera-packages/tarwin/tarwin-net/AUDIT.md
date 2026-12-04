@@ -298,11 +298,15 @@ that wants per-application policy must implement it.
     `NetRxDriver.complete(queue:record:worker:link:…)` are the transmit and
     receive compositions. A packet with no route, or whose next hop never
     answers, comes back from `takeErrors()` as a destination-unreachable
-    for the worker's ordinary ICMP demux. Not done: scatter
-    (referenced) packets get their link header through
-    `header(forPacket:)` only at the driver composition, and one interface
-    carrying several VLANs needs the caller to pick the link with
-    `vlanIdentifier(ofFrame:)`.
+    for the worker's ordinary ICMP demux. Scatter (referenced) packets use
+    the same resolution through `NetTxBridge.drainScatter(at:congested:link:…)`:
+    the worker retains the contiguous IP/transport header it already emitted,
+    the link resolves from those bytes, and the driver receives a
+    `LinkScatterFrame` — Ethernet header first, then the original DMA vectors,
+    with exact checksum/segmentation/VLAN metadata. Not done: the kernel ring
+    fast path must adopt that composition rather than treating a referenced IP
+    train as a complete Ethernet frame, and one interface carrying several
+    VLANs needs the caller to pick the link with `vlanIdentifier(ofFrame:)`.
 
 ## §21.5 Queueing
 

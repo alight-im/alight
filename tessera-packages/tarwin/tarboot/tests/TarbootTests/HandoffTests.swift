@@ -104,6 +104,54 @@ private func record(_ base: UInt64, _ length: UInt64, type: UInt32, attrs: UInt6
   }
 }
 
+@Test func firmwareMapSplitsEveryPinnedExtentWithinItsCapacity() {
+  let p: UInt64 = 4096
+  let efi = [
+    record(1 * p, 3 * p, type: 2), record(4 * p, 3 * p, type: 2),
+    record(7 * p, 3 * p, type: 2), record(10 * p, 3 * p, type: 2),
+  ]
+  let archive = LoaderExtent(base: 2 * p, length: p, kind: 7)
+  let handoff = LoaderExtent(base: 5 * p, length: p, kind: 8)
+  let kernel = LoaderExtent(base: 8 * p, length: p, kind: 1)
+  let panic = LoaderExtent(base: 11 * p, length: p, kind: 9)
+  var bytes = [UInt8](repeating: 0xaa, count: 12 * 32 + 2)
+  let written = efi.withUnsafeBufferPointer { regions in
+    bytes.withUnsafeMutableBytes {
+      writeHandoffMap(
+        regions, archive: archive, handoff: handoff, kernel: kernel, panicRecord: panic,
+        into: .init(rebasing: $0[1..<(1 + 12 * 32)]))
+    }
+  }
+  #expect(written == 12)
+  #expect(bytes[0] == 0xaa && bytes[12 * 32 + 1] == 0xaa)
+  let expected: [(UInt64, UInt64, UInt8)] = [
+    (1, 1, 1), (2, 1, 7), (3, 1, 1),
+    (4, 1, 1), (5, 1, 8), (6, 1, 1),
+    (7, 1, 1), (8, 1, 1), (9, 1, 1),
+    (10, 1, 1), (11, 1, 9), (12, 1, 1),
+  ]
+  bytes.withUnsafeBytes { data in
+    for (index, entry) in expected.enumerated() {
+      let at = 1 + index * 32
+      #expect(data.loadUnaligned(fromByteOffset: at, as: UInt64.self) == entry.0 * p)
+      #expect(data.loadUnaligned(fromByteOffset: at + 8, as: UInt64.self) == entry.1 * p)
+      #expect(data[at + 16] == entry.2)
+    }
+  }
+
+  // One descriptor short is a refusal before output, never a truncated map:
+  // the worst case is two added descriptors for each of the four pins.
+  let validBytes = bytes
+  let short = efi.withUnsafeBufferPointer { regions in
+    bytes.withUnsafeMutableBytes {
+      writeHandoffMap(
+        regions, archive: archive, handoff: handoff, kernel: kernel, panicRecord: panic,
+        into: .init(rebasing: $0[..<(11 * 32)]))
+    }
+  }
+  #expect(short == nil && bytes == validBytes)
+}
+
 @Test func handoffReaderChecksEveryDescriptorAndExternalOwner() {
   let p: UInt64 = 4096
   var info = emptyBootInfo()

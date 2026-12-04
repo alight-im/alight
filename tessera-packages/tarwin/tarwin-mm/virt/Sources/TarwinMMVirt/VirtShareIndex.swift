@@ -1,0 +1,462 @@
+/// One translated page shared by a CPU or device consumer. Records are page
+/// granularity: revocation and backing handoff must never infer that two
+/// pages of one mapping have the same lifetime, large translations included.
+/// The virtual address is part of the exact key because one consumer may map
+/// the same backing page at more than one alias.
+public struct VirtShareRecord {
+  fileprivate var active = false
+  /// True once the translation whose capacity this record reserved has been
+  /// published. A reserved-but-unpublished record is capacity owned by one
+  /// fault transaction and is not a revocation target.
+  fileprivate var live = false
+  fileprivate var identity = VirtBackingIdentity.inactive
+  fileprivate var consumer = VirtConsumer.cpu(addressSpace: 0)
+  fileprivate var virtualAddress: UInt64 = 0
+  fileprivate var writePublished = false
+  fileprivate var executePublished = false
+  fileprivate var generation: UInt64 = 0
+
+  fileprivate var backingPrevious = -1
+  fileprivate var backingNext = -1
+  fileprivate var consumerPrevious = -1
+  fileprivate var consumerNext = -1
+  /// Fixed hash-bucket heads. They are index storage, not payload, so they
+  /// survive teardown and reuse of the record they happen to occupy.
+  fileprivate var backingBucketHead = -1
+  fileprivate var consumerBucketHead = -1
+  fileprivate var freeNext = -1
+
+  public init() {}
+}
+
+public struct VirtShareHandle: Equatable, Sendable {
+  public let slot: Int
+  fileprivate let generation: UInt64
+}
+
+public struct VirtShareEntry: Equatable, Sendable {
+  public let handle: VirtShareHandle
+  public let identity: VirtBackingIdentity
+  public let consumer: VirtConsumer
+  public let virtualAddress: UInt64
+  public let writePublished: Bool
+  public let executePublished: Bool
+}
+
+public struct VirtShareIndexState {
+  public fileprivate(set) var freeHead = -1
+  public fileprivate(set) var activeCount = 0
+  public init() {}
+}
+
+/// Fixed-capacity reverse index of shared mappings. It answers the two
+/// questions the fault path needs without scanning unrelated mappings:
+/// exactly which consumers translate one backing page, and exactly which
+/// backing pages one consumer translates. Both chains are hash-indexed and
+/// intrusive; inserting or removing one page-consumer relation is bounded by
+/// its bucket chain rather than the table or mapping history.
+public struct VirtShareIndex: ~Copyable {
+  private let records: VirtRecordTable<VirtShareRecord>
+  private let state: VirtRecordCell<VirtShareIndexState>
+
+  // Invariant: the storage passed in is the caller's: initialized for its
+  // whole count, kept allocated and reached through nothing else while this
+  // structure is used (the initializer's contract). It is kept as given, and
+  // anything written to it here is at positions inside its own count.
+  public init(
+    records: UnsafeMutableBufferPointer<VirtShareRecord>,
+    state: UnsafeMutablePointer<VirtShareIndexState>
+  ) {
+    for slot in records.indices {
+      let generation = unsafe records[slot].generation
+      let backingHead = unsafe records[slot].backingBucketHead
+      let consumerHead = unsafe records[slot].consumerBucketHead
+      unsafe records[slot] = VirtShareRecord()
+      unsafe records[slot].generation = generation
+      unsafe records[slot].backingBucketHead = backingHead
+      unsafe records[slot].consumerBucketHead = consumerHead
+      unsafe records[slot].freeNext = slot + 1 == records.count ? -1 : slot + 1
+    }
+    unsafe state.pointee = VirtShareIndexState()
+    unsafe state.pointee.freeHead = records.isEmpty ? -1 : 0
+    self.records = unsafe VirtRecordTable(records)
+    self.state = unsafe VirtRecordCell(state)
+  }
+
+  private func backingBucket(_ identity: VirtBackingIdentity) -> Int? {
+    guard !records.isEmpty, identity.valid else { return nil }
+    return Int(virtAvalanche(identity.backing) % UInt64(records.count))
+  }
+
+  private func consumerBucket(_ consumer: VirtConsumer) -> Int? {
+    guard !records.isEmpty, consumer.valid else { return nil }
+    let kind = UInt64(consumer.kind.rawValue)
+    let pasid = UInt64(consumer.pasid)
+    let mixed = consumer.addressSpace ^ (consumer.device &* 0x2545_f491_4f6c_dd1d)
+      ^ (pasid << 32) ^ kind
+    return Int(virtAvalanche(mixed) % UInt64(records.count))
+  }
+
+  private func linkBacking(_ slot: Int) {
+    guard let bucket = backingBucket(records[slot].identity) else { return }
+    let old = records[bucket].backingBucketHead
+    records[slot].backingPrevious = -1
+    records[slot].backingNext = old
+    if old >= 0 { records[old].backingPrevious = slot }
+    records[bucket].backingBucketHead = slot
+  }
+
+  private func unlinkBacking(_ slot: Int) {
+    guard let bucket = backingBucket(records[slot].identity) else { return }
+    let previous = records[slot].backingPrevious
+    let next = records[slot].backingNext
+    if previous >= 0 {
+      records[previous].backingNext = next
+    } else {
+      records[bucket].backingBucketHead = next
+    }
+    if next >= 0 { records[next].backingPrevious = previous }
+    records[slot].backingPrevious = -1
+    records[slot].backingNext = -1
+  }
+
+  private func linkConsumer(_ slot: Int) {
+    guard let bucket = consumerBucket(records[slot].consumer) else { return }
+    let old = records[bucket].consumerBucketHead
+    records[slot].consumerPrevious = -1
+    records[slot].consumerNext = old
+    if old >= 0 { records[old].consumerPrevious = slot }
+    records[bucket].consumerBucketHead = slot
+  }
+
+  private func unlinkConsumer(_ slot: Int) {
+    guard let bucket = consumerBucket(records[slot].consumer) else { return }
+    let previous = records[slot].consumerPrevious
+    let next = records[slot].consumerNext
+    if previous >= 0 {
+      records[previous].consumerNext = next
+    } else {
+      records[bucket].consumerBucketHead = next
+    }
+    if next >= 0 { records[next].consumerPrevious = previous }
+    records[slot].consumerPrevious = -1
+    records[slot].consumerNext = -1
+  }
+
+  private func unlinkIndexes(_ slot: Int) {
+    unlinkBacking(slot)
+    unlinkConsumer(slot)
+  }
+
+  private func entry(_ slot: Int) -> VirtShareEntry {
+    VirtShareEntry(
+      handle: VirtShareHandle(slot: slot, generation: records[slot].generation),
+      identity: records[slot].identity, consumer: records[slot].consumer,
+      virtualAddress: records[slot].virtualAddress,
+      writePublished: records[slot].writePublished,
+      executePublished: records[slot].executePublished)
+  }
+
+  private func exactSlot(
+    _ identity: VirtBackingIdentity, consumer: VirtConsumer, virtualAddress: UInt64,
+    probes: inout Int
+  ) -> Int? {
+    guard let bucket = backingBucket(identity) else { return nil }
+    var slot = records[bucket].backingBucketHead
+    var seen = 0
+    while slot >= 0, seen < records.count {
+      seen += 1
+      probes += 1
+      if records[slot].active && records[slot].live && records[slot].identity == identity
+        && records[slot].consumer == consumer && records[slot].virtualAddress == virtualAddress
+      {
+        return slot
+      }
+      slot = records[slot].backingNext
+    }
+    return nil
+  }
+
+  public borrowing func lookup(
+    _ identity: VirtBackingIdentity, consumer: VirtConsumer, virtualAddress: UInt64
+  ) -> VirtShareEntry? {
+    var probes = 0
+    guard let slot = exactSlot(
+      identity, consumer: consumer, virtualAddress: virtualAddress, probes: &probes)
+    else { return nil }
+    return entry(slot)
+  }
+
+  /// Diagnostic chain cost of one exact lookup, used by the scale tests to
+  /// prove indexed rather than whole-table behavior.
+  public borrowing func lookupProbeCount(
+    _ identity: VirtBackingIdentity, consumer: VirtConsumer, virtualAddress: UInt64
+  ) -> Int {
+    var probes = 0
+    _ = exactSlot(identity, consumer: consumer, virtualAddress: virtualAddress, probes: &probes)
+    return probes
+  }
+
+  /// Whether one exact relation can be represented without mutating the
+  /// index. The fault director makes this proof before a translation is
+  /// published; a live translation for which no reverse-index relation can
+  /// exist would be impossible to revoke exactly.
+  public borrowing func canInsert(
+    _ identity: VirtBackingIdentity, consumer: VirtConsumer, virtualAddress: UInt64
+  ) -> Bool {
+    guard identity.valid, consumer.valid else { return false }
+    var probes = 0
+    if exactSlot(
+      identity, consumer: consumer, virtualAddress: virtualAddress, probes: &probes) != nil
+    {
+      return true
+    }
+    let slot = state.pointee.freeHead
+    return slot >= 0 && records.indices.contains(slot) && !records[slot].active
+      && state.pointee.activeCount < records.count && records[slot].generation != .max
+  }
+
+  /// Reserve fixed reverse-index capacity for one translation before the
+  /// translation owner may publish it. A reserved record is not linked into
+  /// either lookup chain and is not a revocation target; it exists only so a
+  /// later publication cannot fail for lack of coordination storage. Nil means
+  /// invalid input, a duplicate live relation, or exhausted fixed storage.
+  public borrowing func reservePublication(
+    _ identity: VirtBackingIdentity, consumer: VirtConsumer, virtualAddress: UInt64,
+    write: Bool, execute: Bool
+  ) -> VirtShareHandle? {
+    guard identity.valid, consumer.valid else { return nil }
+    var probes = 0
+    guard exactSlot(
+      identity, consumer: consumer, virtualAddress: virtualAddress, probes: &probes) == nil
+    else { return nil }
+    let slot = state.pointee.freeHead
+    guard slot >= 0, records.indices.contains(slot), !records[slot].active,
+      state.pointee.activeCount < records.count, records[slot].generation != .max
+    else { return nil }
+    state.pointee.freeHead = records[slot].freeNext
+    records[slot].freeNext = -1
+    records[slot].generation += 1
+    records[slot].active = true
+    records[slot].live = false
+    records[slot].identity = identity
+    records[slot].consumer = consumer
+    records[slot].virtualAddress = virtualAddress
+    records[slot].writePublished = write
+    records[slot].executePublished = execute
+    records[slot].backingPrevious = -1
+    records[slot].backingNext = -1
+    records[slot].consumerPrevious = -1
+    records[slot].consumerNext = -1
+    state.pointee.activeCount += 1
+    return VirtShareHandle(slot: slot, generation: records[slot].generation)
+  }
+
+  /// Make a reserved relation live after its translation publication and its
+  /// backing-consumer admission have both succeeded. Linking is the exact
+  /// point at which revocation can name the translation.
+  public borrowing func commitPublication(_ handle: VirtShareHandle) -> Bool {
+    guard records.indices.contains(handle.slot), records[handle.slot].active,
+      !records[handle.slot].live, records[handle.slot].generation == handle.generation
+    else { return false }
+    let slot = handle.slot
+    records[slot].live = true
+    linkBacking(slot)
+    linkConsumer(slot)
+    return true
+  }
+
+  /// Release the capacity of a translation that was never published. No
+  /// backing consumer is unpublished here because the reservation itself owns
+  /// no backing consumer count.
+  public borrowing func cancelPublicationReservation(_ handle: VirtShareHandle) -> Bool {
+    guard records.indices.contains(handle.slot), records[handle.slot].active,
+      !records[handle.slot].live, records[handle.slot].generation == handle.generation
+    else { return false }
+    releaseSlot(handle.slot)
+    return true
+  }
+
+  /// Insert one already published page-consumer relation. Integrators use this
+  /// when admission and translation publication are atomic outside the fault
+  /// director; the director itself uses reservation/commit so publication can
+  /// never precede representability.
+  public borrowing func insert(
+    _ identity: VirtBackingIdentity, consumer: VirtConsumer, virtualAddress: UInt64,
+    write: Bool, execute: Bool
+  ) -> VirtShareHandle? {
+    guard let reservation = reservePublication(
+      identity, consumer: consumer, virtualAddress: virtualAddress,
+      write: write, execute: execute)
+    else { return nil }
+    guard commitPublication(reservation) else {
+      _ = cancelPublicationReservation(reservation)
+      return nil
+    }
+    return reservation
+  }
+
+  private func releaseSlot(_ slot: Int) {
+    let generation = records[slot].generation
+    let backingHead = records[slot].backingBucketHead
+    let consumerHead = records[slot].consumerBucketHead
+    records[slot] = VirtShareRecord()
+    records[slot].generation = generation
+    records[slot].backingBucketHead = backingHead
+    records[slot].consumerBucketHead = consumerHead
+    records[slot].freeNext = state.pointee.freeHead
+    state.pointee.freeHead = slot
+    state.pointee.activeCount -= 1
+  }
+
+  /// Remove one exact relation after its CPU translation or device ATC entry
+  /// has been invalidated. A stale generation removes nothing.
+  public borrowing func remove(_ handle: VirtShareHandle) -> VirtShareEntry? {
+    guard records.indices.contains(handle.slot), records[handle.slot].active,
+      records[handle.slot].live, records[handle.slot].generation == handle.generation
+    else { return nil }
+    let slot = handle.slot
+    let removed = entry(slot)
+    unlinkIndexes(slot)
+    releaseSlot(slot)
+    return removed
+  }
+
+  public borrowing func entry(for handle: VirtShareHandle) -> VirtShareEntry? {
+    guard records.indices.contains(handle.slot), records[handle.slot].active,
+      records[handle.slot].live, records[handle.slot].generation == handle.generation
+    else { return nil }
+    return entry(handle.slot)
+  }
+
+  /// Replace the permission bits of an already indexed publication. This is
+  /// used only when the translation itself was atomically upgraded after the
+  /// backing operation; it never performs or replaces revocation.
+  public borrowing func setPermissions(
+    _ handle: VirtShareHandle, write: Bool, execute: Bool
+  ) -> Bool {
+    guard records.indices.contains(handle.slot), records[handle.slot].active,
+      records[handle.slot].live, records[handle.slot].generation == handle.generation
+    else { return false }
+    records[handle.slot].writePublished = write
+    records[handle.slot].executePublished = execute
+    return true
+  }
+
+  /// Visit every live consumer of one backing page. The visitor runs under
+  /// the caller's serialization and must not mutate the index.
+  public borrowing func forEachBacking(
+    _ identity: VirtBackingIdentity, _ visit: (VirtShareEntry) -> Void
+  ) -> Int {
+    guard let bucket = backingBucket(identity) else { return 0 }
+    var count = 0
+    var slot = records[bucket].backingBucketHead
+    var seen = 0
+    while slot >= 0, seen < records.count {
+      seen += 1
+      if records[slot].active && records[slot].live && records[slot].identity == identity {
+        count += 1
+        visit(entry(slot))
+      }
+      slot = records[slot].backingNext
+    }
+    return count
+  }
+
+  /// Visit the consumers revocation must cover for one backing page.
+  public borrowing func forEachRevocationTarget(
+    _ identity: VirtBackingIdentity, scope: VirtRevocationScope,
+    _ visit: (VirtShareEntry) -> Void
+  ) -> Int {
+    guard scope != .none else { return 0 }
+    var count = 0
+    _ = forEachBacking(identity) { entry in
+      if scope == .allConsumers || entry.writePublished {
+        count += 1
+        visit(entry)
+      }
+    }
+    return count
+  }
+
+  /// Visit every backing relation of one consumer, across objects. Process
+  /// teardown and device unbind use this chain rather than scanning backing
+  /// history.
+  public borrowing func forEachConsumer(
+    _ consumer: VirtConsumer, _ visit: (VirtShareEntry) -> Void
+  ) -> Int {
+    guard let bucket = consumerBucket(consumer) else { return 0 }
+    var count = 0
+    var slot = records[bucket].consumerBucketHead
+    var seen = 0
+    while slot >= 0, seen < records.count {
+      seen += 1
+      if records[slot].active && records[slot].live && records[slot].consumer == consumer {
+        count += 1
+        visit(entry(slot))
+      }
+      slot = records[slot].consumerNext
+    }
+    return count
+  }
+
+  /// Remove and return one live relation of a consumer, or nil when none is
+  /// left. Wholesale teardown repeats this exact-chain operation and can
+  /// unpublish backing once per returned entry, which a count-only bulk
+  /// removal could not do safely.
+  public borrowing func removeFirst(consumer: VirtConsumer) -> VirtShareEntry? {
+    guard let bucket = consumerBucket(consumer) else { return nil }
+    var slot = records[bucket].consumerBucketHead
+    var seen = 0
+    while slot >= 0, seen < records.count {
+      seen += 1
+      if records[slot].active && records[slot].live && records[slot].consumer == consumer {
+        let removed = entry(slot)
+        unlinkIndexes(slot)
+        releaseSlot(slot)
+        return removed
+      }
+      slot = records[slot].consumerNext
+    }
+    return nil
+  }
+
+  /// Remove every relation of a consumer whose translations have already
+  /// been invalidated wholesale. Returns the entries removed; callers that
+  /// need per-entry backing handoff use `removeFirst` instead. Removal
+  /// follows the exact consumer chain and stores the next link before
+  /// unlinking.
+  public borrowing func removeAll(consumer: VirtConsumer) -> Int {
+    guard let bucket = consumerBucket(consumer) else { return 0 }
+    var count = 0
+    var slot = records[bucket].consumerBucketHead
+    var seen = 0
+    while slot >= 0, seen < records.count {
+      seen += 1
+      let next = records[slot].consumerNext
+      if records[slot].active && records[slot].live && records[slot].consumer == consumer {
+        unlinkIndexes(slot)
+        releaseSlot(slot)
+        count += 1
+      }
+      slot = next
+    }
+    return count
+  }
+
+  public borrowing func activeCount() -> Int { state.pointee.activeCount }
+
+  /// Number of exact backing-chain nodes inspected by a diagnostic walk.
+  public borrowing func backingChainProbeCount(_ identity: VirtBackingIdentity) -> Int {
+    guard let bucket = backingBucket(identity) else { return 0 }
+    var probes = 0
+    var slot = records[bucket].backingBucketHead
+    var seen = 0
+    while slot >= 0, seen < records.count {
+      seen += 1
+      probes += 1
+      slot = records[slot].backingNext
+    }
+    return probes
+  }
+}

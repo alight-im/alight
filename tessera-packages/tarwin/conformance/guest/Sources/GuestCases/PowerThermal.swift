@@ -472,8 +472,13 @@ private func thermalPolicy(_ context: inout CaseContext) {
   context.capture.note("power-page-notifications", notified)
   context.capture.note("temperature-sensors", 0)
   context.capture.note("frequency-actuators", 0)
+  context.completeBehavior()
 }
 
 func powerThermalCases() -> [GuestCase] {
-  [GuestCase("power.thermal") { context in thermalPolicy(&context) }]
+  [GuestCase("power.thermal") { context in
+      measuredCaseBehavior(
+        &context, rowKind: "power-behavior", health: "tarwin-power-health",
+        behavior: "thermal-policy", thermalPolicy)
+    }]
 }

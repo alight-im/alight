@@ -107,7 +107,7 @@ public struct TxBridge: ~Copyable {
         let token = next
         guard pins.insertPool(
           token: token, slot: slot, flow: flow,
-          offloads: offloads, segmentSize: segmentSize)
+          offloads: offloads, segmentSize: segmentSize, vlanTag: vlanTag)
         else { return 0 }
         issuedPin = token
         return token
@@ -143,7 +143,8 @@ public struct TxBridge: ~Copyable {
         guard pins.insertReferenced(
           token: token, external: external, flow: packet.flow,
           scatterVectors: packet.scatterVectors,
-          offloads: packet.offloads, segmentSize: packet.segmentSize)
+          offloads: packet.offloads, segmentSize: packet.segmentSize,
+          vlanTag: packet.vlanTag)
         else { return 0 }
         issuedPin = token
         return token
@@ -208,7 +209,7 @@ public struct TxBridge: ~Copyable {
     congested: Bool,
     read: ((UInt64) -> UnsafeRawBufferPointer?)? = nil,
     release: (UInt64, TxDisposition) -> Void = { _, _ in },
-    transmit: (UnsafeRawBufferPointer, UInt64) -> Bool
+    transmit: (UnsafeRawBufferPointer, UInt64, UInt32, UInt32, UInt16) -> Bool
   ) -> Int {
     var sent = 0
     while true {
@@ -232,7 +233,8 @@ public struct TxBridge: ~Copyable {
         } else {
           return false
         }
-        guard transmit(bytes, entry.flow) else { return false }
+        guard transmit(bytes, entry.flow, entry.offloads, entry.segmentSize, entry.vlanTag)
+        else { return false }
         key = k
         epoch = e
         return true
@@ -262,7 +264,7 @@ public struct TxBridge: ~Copyable {
     congested: Bool,
     readVectors: (UInt64) -> UnsafeBufferPointer<NetDmaVector>?,
     release: (UInt64, TxDisposition) -> Void = { _, _ in },
-    transmit: (UnsafeBufferPointer<NetDmaVector>, UInt64) -> Bool
+    transmit: (UnsafeBufferPointer<NetDmaVector>, UInt64, UInt32, UInt32, UInt16) -> Bool
   ) -> Int {
     var sent = 0
     while true {
@@ -287,7 +289,9 @@ public struct TxBridge: ~Copyable {
             break
           }
         }
-        guard valid, total == UInt64(n), transmit(vectors, entry.flow) else { return false }
+        guard valid, total == UInt64(n),
+          transmit(vectors, entry.flow, entry.offloads, entry.segmentSize, entry.vlanTag)
+        else { return false }
         key = k
         epoch = e
         return true

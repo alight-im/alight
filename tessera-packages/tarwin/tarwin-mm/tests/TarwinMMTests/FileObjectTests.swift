@@ -1365,3 +1365,135 @@ private func withFileMemorySpace(
     }
   }
 }
+
+@Test func cleanFileLeaseReclaimsBeforeCompressionAndFaultRepins() {
+  withFileMemorySpace(objectCount: 6, pageCapacity: 2, pageSlots: 6) { space in
+    var pager = MockFilePager(fileBytes: [UInt8](repeating: 91, count: 8192))
+    defer { pager.deallocateFrames() }
+    let pin: FilePagePin = { object, offset, validBytes, pageSize, write in
+      pager.pin(object: object, offset: offset, validBytes: validBytes, pageSize: pageSize, write: write)
+    }
+    let unpin: FilePageUnpin = { token, dirty in pager.unpin(token, dirty) }
+    let upgrade: FilePageUpgrade = { token in pager.upgrade(token) }
+    guard let file = space.create(kind: .file, pages: 2, fileObject: 7, fileSize: 8192),
+      let anonymous = space.create(kind: .anonymous, pages: 1)
+    else {
+      Issue.record("file and anonymous objects")
+      return
+    }
+
+    var compressedBytes = [UInt8](repeating: 0, count: 4096)
+    var compressedSlots = [CompressedSlot](repeating: .init(), count: 3)
+    var swapSlots = [SwapSlot](repeating: SwapSlot(), count: 2)
+    let keyMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 32)
+    let nonceMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 24)
+    let scratchMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 4224)
+    let secondScratchMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 4224)
+    defer {
+      keyMemory.deallocate()
+      nonceMemory.deallocate()
+      scratchMemory.deallocate()
+      secondScratchMemory.deallocate()
+    }
+    let keyBuffer = UnsafeMutableBufferPointer(start: keyMemory, count: 32)
+    let nonceScratch = UnsafeMutableBufferPointer(start: nonceMemory, count: 24)
+    guard let swapKey = BootSwapKey(key: keyBuffer) else {
+      Issue.record("swap key")
+      return
+    }
+    compressedBytes.withUnsafeMutableBufferPointer { poolStorage in
+      compressedSlots.withUnsafeMutableBufferPointer { slotBuffer in
+        swapSlots.withUnsafeMutableBufferPointer { swapSlotBuffer in
+          guard var pool = CompressedSegment(identity: 92, storage: poolStorage, slots: slotBuffer)
+          else {
+            Issue.record("compressed pool")
+            return
+          }
+          var ledger = SwapLedger(slots: swapSlotBuffer)
+          let frameScratch = UnsafeMutableBufferPointer(start: scratchMemory, count: 4224)
+          let compressedScratch = UnsafeMutableBufferPointer(start: secondScratchMemory, count: 4224)
+          let swapImage = [UInt8](repeating: 0, count: 4096)
+          var table = TestTable()
+
+          // The file lease and the anonymous resident page are both
+          // reclaimable. RC-001's order must choose the clean cache lease
+          // first even though compression is immediately available.
+          var inputByte: UInt8 = 68
+          let wroteAnonymous = withUnsafeBytes(of: &inputByte) { input in
+            space.write(
+              anonymous, offset: 0, from: input, frameScratch: frameScratch,
+              compressedPool: &pool, ledger: &ledger, key: swapKey,
+              swapInput: { _ in nil },
+              compressedScratch: compressedScratch, nonceScratch: nonceScratch)
+          }
+          #expect(wroteAnonymous)
+          space.ageResidentPages()
+          let readFault = swapImage.withUnsafeBufferPointer { image in
+            space.resolveFault(
+              file, page: 0, writable: false, frameScratch: frameScratch,
+              compressedPool: &pool, ledger: &ledger, key: swapKey,
+              swapInput: { _ in UnsafeRawBufferPointer(image) },
+              compressedScratch: compressedScratch, nonceScratch: nonceScratch,
+              pinFilePage: pin, unpinFilePage: unpin, upgradeFilePage: upgrade)
+          }
+          #expect(readFault == .mapReadOnly)
+          #expect(space.cleanFileReclaimCandidateCount() == 1)
+
+          var revokedPages: [Int] = []
+          let mechanism = space.reclaimStep(
+            compressedPool: &pool, ledger: &ledger, key: swapKey,
+            device: .laptop, coldThreshold: 127,
+            frameScratch: frameScratch, compressedScratch: compressedScratch,
+            swapOutput: { _ in nil }, nonceScratch: nonceScratch, table: &table,
+            unpinFilePage: unpin
+          ) { handle, range in
+            if handle == file { revokedPages.append(contentsOf: range) }
+            return true
+          }
+          #expect(mechanism == .evictCleanFile)
+          #expect(revokedPages == [0])
+          #expect(space.cleanFileReclaimCandidateCount() == 0)
+          // The live anonymous object beside the lease is unrelated memory:
+          // indexed eviction still inspects only the one exact candidate.
+          #expect(space.lastCleanFileEvictVisitCount() == 1)
+          #expect(space.faultBacking(file, page: 0) == .file)
+          #expect(space.faultBacking(anonymous, page: 0) == .resident)
+
+          // The evicted cache page is still the file's backing: a later read
+          // fault repins it from the pager and it becomes reclaimable again.
+          let refault = swapImage.withUnsafeBufferPointer { image in
+            space.resolveFault(
+              file, page: 0, writable: false, frameScratch: frameScratch,
+              compressedPool: &pool, ledger: &ledger, key: swapKey,
+              swapInput: { _ in UnsafeRawBufferPointer(image) },
+              compressedScratch: compressedScratch, nonceScratch: nonceScratch,
+              pinFilePage: pin, unpinFilePage: unpin, upgradeFilePage: upgrade)
+          }
+          #expect(refault == .mapReadOnly)
+          #expect(space.faultBacking(file, page: 0) == .resident)
+          #expect(space.cleanFileReclaimCandidateCount() == 1)
+
+          // Publishing the page writable carries dirty state; a dirty lease
+          // leaves the clean-file class and may not be dropped as cache.
+          let writeFault = swapImage.withUnsafeBufferPointer { image in
+            space.resolveFault(
+              file, page: 0, writable: true, frameScratch: frameScratch,
+              compressedPool: &pool, ledger: &ledger, key: swapKey,
+              swapInput: { _ in UnsafeRawBufferPointer(image) },
+              compressedScratch: compressedScratch, nonceScratch: nonceScratch,
+              pinFilePage: pin, unpinFilePage: unpin, upgradeFilePage: upgrade)
+          }
+          #expect(writeFault == .mapWritable)
+          #expect(space.cleanFileReclaimCandidateCount() == 0)
+          let dirtyEvict = space.evictCleanFilePage(
+            unpinFilePage: unpin, revokeTranslations: { _, _ in true })
+          #expect(!dirtyEvict)
+
+          let destroyedAnonymous = space.destroy(anonymous, compressedPool: &pool, swapLedger: &ledger)
+          let destroyedFile = space.destroy(file, unpinFilePage: unpin)
+          #expect(destroyedAnonymous && destroyedFile)
+        }
+      }
+    }
+  }
+}

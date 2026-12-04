@@ -168,6 +168,13 @@ public struct MemoryObjectPage {
   fileprivate var compressionCandidateFirst = false
   fileprivate var compressionCandidatePrevious = -1
   fileprivate var compressionCandidateNext = -1
+  /// Intrusive membership in the clean unpinned file-lease eviction list.
+  /// Only backing entries join; write-through aliases resolve to the backing
+  /// entry whose lease they use. Membership lets reclamation find exactly the
+  /// file-cache pages it may drop without scanning unrelated objects.
+  fileprivate var fileEvictLinked = false
+  fileprivate var fileEvictPrevious = -1
+  fileprivate var fileEvictNext = -1
   /// Transient mark for one serialized footprint pass. It is not backing
   /// state: a pass clears every mark it can set before returning, so no
   /// allocation or per-pass generation is needed.
@@ -375,6 +382,14 @@ public struct MemoryObjectSpaceIndex {
   /// Indexed entries inspected by the most recent resident compression
   /// candidate search. This is conformance evidence, not backing state.
   public fileprivate(set) var lastCompressionCandidateVisits = 0
+  /// Head, tail and cardinality of clean unpinned file-cache lease entries
+  /// eligible for reclamation. The tail lets one refused translation
+  /// revocation rotate behind the other candidates instead of blocking them.
+  public fileprivate(set) var cleanFileEvictHead = -1
+  public fileprivate(set) var cleanFileEvictTail = -1
+  public fileprivate(set) var cleanFileEvictCount = 0
+  /// Indexed entries inspected by the most recent clean-file eviction scan.
+  public fileprivate(set) var lastCleanFileEvictVisits = 0
   /// Heads and cardinality of the 256 fixed access-age lists for resident
   /// frames. Aging therefore costs in live frames, never in provisioned but
   /// free physical-memory slots.
@@ -469,6 +484,10 @@ public struct MemoryObjectSpace: ~Copyable {
     unsafe index.pointee.firstInLineCandidateHead = -1
     unsafe index.pointee.firstInLineCandidateCount = 0
     unsafe index.pointee.lastCompressionCandidateVisits = 0
+    unsafe index.pointee.cleanFileEvictHead = -1
+    unsafe index.pointee.cleanFileEvictTail = -1
+    unsafe index.pointee.cleanFileEvictCount = 0
+    unsafe index.pointee.lastCleanFileEvictVisits = 0
     for page in pages.indices {
       let physical = unsafe physicalMemory.map {
         unsafe $0[page / 64] & (UInt64(1) << UInt64(page % 64)) != 0
@@ -786,6 +805,102 @@ public struct MemoryObjectSpace: ~Copyable {
     return nil
   }
 
+  /// Whether one backing entry currently holds a clean file-cache lease the
+  /// reclamation ladder may drop. A lease written through or pinned for DMA is
+  /// not clean cache memory; a write-through alias never owns the lease it
+  /// resolves to, so only the backing entry joins the class.
+  private func fileEvictEligible(_ index: Int) -> Bool {
+    guard entries.indices.contains(index), entries[index].aliasObject < 0,
+      entries[index].fileLease != 0, !entries[index].leaseDirty,
+      entries[index].filePins == 0, entries[index].aliasFilePins == 0
+    else { return false }
+    let object = index / pageCapacity
+    let page = index % pageCapacity
+    guard objects.indices.contains(object), objects[object].kind != .empty,
+      page >= 0, page < objects[object].pages, fileBacked(object)
+    else { return false }
+    return true
+  }
+
+  /// Remove one entry from the clean-file eviction list in constant time.
+  private func unlinkFileEvict(_ index: Int) {
+    guard entries.indices.contains(index), entries[index].fileEvictLinked else { return }
+    let previous = entries[index].fileEvictPrevious
+    let next = entries[index].fileEvictNext
+    if previous >= 0 {
+      entries[previous].fileEvictNext = next
+    } else {
+      self.index.pointee.cleanFileEvictHead = next
+    }
+    if next >= 0 {
+      entries[next].fileEvictPrevious = previous
+    } else {
+      self.index.pointee.cleanFileEvictTail = previous
+    }
+    entries[index].fileEvictLinked = false
+    entries[index].fileEvictPrevious = -1
+    entries[index].fileEvictNext = -1
+    self.index.pointee.cleanFileEvictCount -= 1
+  }
+
+  /// Publish one eligible lease in the clean-file eviction list. New entries
+  /// arrive at the head; entries whose translation revocation is refused are
+  /// rotated to the tail, so one device-bound page cannot starve the rest.
+  private func linkFileEvict(_ index: Int) {
+    guard entries.indices.contains(index), !entries[index].fileEvictLinked,
+      fileEvictEligible(index)
+    else { return }
+    let old = self.index.pointee.cleanFileEvictHead
+    entries[index].fileEvictPrevious = -1
+    entries[index].fileEvictNext = old
+    if old >= 0 {
+      entries[old].fileEvictPrevious = index
+    } else {
+      self.index.pointee.cleanFileEvictTail = index
+    }
+    self.index.pointee.cleanFileEvictHead = index
+    self.index.pointee.cleanFileEvictCount += 1
+    entries[index].fileEvictLinked = true
+  }
+
+  /// Reconcile membership after any lease, dirty or pin state transition.
+  private func refreshFileEvictCandidate(_ index: Int) {
+    if fileEvictEligible(index) {
+      linkFileEvict(index)
+    } else {
+      unlinkFileEvict(index)
+    }
+  }
+
+  /// Move a live candidate whose translation revocation was refused behind
+  /// every other candidate. The entry remains in the exact candidate class:
+  /// refusal is a property of this reclamation attempt, not of lease backing.
+  private func rotateFileEvictToTail(_ index: Int) {
+    guard entries.indices.contains(index), entries[index].fileEvictLinked,
+      self.index.pointee.cleanFileEvictTail != index
+    else { return }
+    unlinkFileEvict(index)
+    let tail = self.index.pointee.cleanFileEvictTail
+    entries[index].fileEvictPrevious = tail
+    entries[index].fileEvictNext = -1
+    if tail >= 0 {
+      entries[tail].fileEvictNext = index
+    } else {
+      self.index.pointee.cleanFileEvictHead = index
+    }
+    self.index.pointee.cleanFileEvictTail = index
+    self.index.pointee.cleanFileEvictCount += 1
+    entries[index].fileEvictLinked = true
+  }
+
+  /// Mark a lease dirty and remove it from the clean-cache class. Dirty state
+  /// is monotone for the lease's lifetime because the pager learns whether
+  /// writeback is needed only when the lease is released.
+  private func markFileLeaseDirty(_ index: Int) {
+    entries[index].leaseDirty = true
+    unlinkFileEvict(index)
+  }
+
   /// Whether one backing entry is currently in the resident-compression
   /// candidate class. This is exactly the predicate used by `compressPage`:
   /// anonymous/clone backing, exclusive unpinned resident frame ownership,
@@ -1053,6 +1168,7 @@ public struct MemoryObjectSpace: ~Copyable {
     unlinkFrameShare(index)
     unlinkCompressedEntry(index)
     unlinkCompressionCandidate(index)
+    unlinkFileEvict(index)
     // The slot's compressed bucket head is index storage rather than payload.
     // Preserve it after unlinking: if this slot was itself the bucket head,
     // unlinking may just have advanced that head to the next live chain entry.
@@ -1070,6 +1186,9 @@ public struct MemoryObjectSpace: ~Copyable {
     entry.compressionCandidateAge = 0
     entry.compressionCandidatePrevious = -1
     entry.compressionCandidateNext = -1
+    entry.fileEvictLinked = false
+    entry.fileEvictPrevious = -1
+    entry.fileEvictNext = -1
     // What the footprint summary charged for the slot is the summary's, not
     // the payload's: it changes only when the drain has told its reader.
     entry.footprintResident = entries[index].footprintResident
@@ -1080,6 +1199,7 @@ public struct MemoryObjectSpace: ~Copyable {
     entries[index].compressedBucketHead = compressedBucketHead
     if entry.page >= 0 { linkFrameShare(index) }
     if entry.compressed != nil { linkCompressedEntry(index) }
+    refreshFileEvictCandidate(index)
     noteFootprint(index)
   }
 
@@ -2557,6 +2677,7 @@ public struct MemoryObjectSpace: ~Copyable {
         entries[index].leaseWritable = false
         entries[index].filePins = 0
         entries[index].framePins = 0
+        unlinkFileEvict(index)
         noteFootprint(index)
       }
     }
@@ -2618,6 +2739,7 @@ public struct MemoryObjectSpace: ~Copyable {
     entries[index].leasePhysical = lease.physical
     entries[index].leaseDirty = false
     entries[index].leaseWritable = write
+    refreshFileEvictCandidate(index)
     noteFootprint(index)
     linkVolatileObject(object)
     return true
@@ -2655,6 +2777,7 @@ public struct MemoryObjectSpace: ~Copyable {
     entries[index].leasePhysical = 0
     entries[index].leaseDirty = false
     entries[index].leaseWritable = false
+    unlinkFileEvict(index)
     setEntryFrame(index, copy)
     return true
   }
@@ -3205,6 +3328,72 @@ public struct MemoryObjectSpace: ~Copyable {
     return true
   }
 
+  /// Number of clean unpinned file-cache leases currently eligible for
+  /// reclamation. The count is maintained incrementally with lease, dirty and
+  /// pin state, so the pressure thread's availability snapshot is constant
+  /// time rather than a scan of file-backed memory.
+  public borrowing func cleanFileReclaimCandidateCount() -> Int {
+    index.pointee.cleanFileEvictCount
+  }
+
+  /// Entries inspected by the most recent clean-file eviction attempt. This
+  /// is scale evidence for the indexed mechanism: unrelated objects, holes
+  /// and noncandidate backing never enter the count.
+  public borrowing func lastCleanFileEvictVisitCount() -> Int {
+    index.pointee.lastCleanFileEvictVisits
+  }
+
+  /// Evict one clean file-cache page for the second rung of the reclamation
+  /// ladder (RC-001): drop its lease back to the pager, clean, after every
+  /// translation of the page has been revoked. The object entry becomes the
+  /// file-backed hole a later fault repins; no data is copied or fabricated.
+  /// A pinned or dirty lease is not cache-clean memory and is passed over.
+  /// Entries whose translation revocation is refused rotate to the tail, so
+  /// one unavailable revocation cannot starve every other clean page. The
+  /// scan is bounded by the candidate class present when the call began.
+  public borrowing func evictCleanFilePage(
+    unpinFilePage: FilePageUnpin?,
+    revokeTranslations: PageTranslationRevoke
+  ) -> Bool {
+    guard let unpinFilePage else {
+      index.pointee.lastCleanFileEvictVisits = 0
+      return false
+    }
+    var remaining = index.pointee.cleanFileEvictCount
+    var visits = 0
+    while remaining > 0 {
+      let entryPosition = index.pointee.cleanFileEvictHead
+      guard entryPosition >= 0 else { break }
+      remaining -= 1
+      visits += 1
+      if !fileEvictEligible(entryPosition) {
+        unlinkFileEvict(entryPosition)
+        continue
+      }
+      let object = entryPosition / pageCapacity
+      let page = entryPosition % pageCapacity
+      let handle = MemoryObjectHandle(slot: object, generation: objects[object].generation)
+      guard revokeTranslations(handle, page..<(page + 1)) else {
+        rotateFileEvictToTail(entryPosition)
+        continue
+      }
+      let token = entries[entryPosition].fileLease
+      unpinFilePage(token, false)
+      entries[entryPosition].fileLease = 0
+      entries[entryPosition].leasePhysical = 0
+      entries[entryPosition].leaseDirty = false
+      entries[entryPosition].leaseWritable = false
+      entries[entryPosition].filePins = 0
+      entries[entryPosition].framePins = 0
+      unlinkFileEvict(entryPosition)
+      noteFootprint(entryPosition)
+      index.pointee.lastCleanFileEvictVisits = visits
+      return true
+    }
+    index.pointee.lastCleanFileEvictVisits = visits
+    return false
+  }
+
   /// First object with volatile pages eligible for reclamation. The purge
   /// step of §13.10 runs before compression, so the reclaim scan finds any
   /// volatile object that still holds memory in any backing state. Only the
@@ -3467,7 +3656,7 @@ public struct MemoryObjectSpace: ~Copyable {
           // Writable publication means the user may write without another
           // kernel copy operation. Conservatively carry dirty state from the
           // write fault itself so lease release can never drop a writeback.
-          entries[index].leaseDirty = true
+          markFileLeaseDirty(index)
         } else if entries[index].page >= 0 {
           pages[entries[index].page].dirty = true
         }
@@ -3498,7 +3687,7 @@ public struct MemoryObjectSpace: ~Copyable {
         if writable {
           let current = entries[backingIndex]
           if current.fileLease != 0 {
-            entries[backingIndex].leaseDirty = true
+            markFileLeaseDirty(backingIndex)
           } else if current.page >= 0 {
             pages[current.page].dirty = true
           }
@@ -3628,8 +3817,9 @@ public struct MemoryObjectSpace: ~Copyable {
   }
 
   /// §13.10.3 one reclamation step in mechanism order: purge volatile pages
-  /// first, then compress the coldest resident candidate, then swap the
-  /// coldest compressed candidate where the device class allows. A mechanism
+  /// first, evict a clean file-cache lease second, compress the coldest
+  /// resident candidate third, then swap the coldest compressed candidate
+  /// where the device class allows. A mechanism
   /// whose operation fails — pinned volatile pages, a full compressed pool —
   /// falls through to the next; the order is never skipped while an earlier
   /// mechanism actually reclaims. `exhausted` is the exact precondition for
@@ -3674,6 +3864,15 @@ public struct MemoryObjectSpace: ~Copyable {
       }
     }
     index.pointee.lastVolatileObjectVisits = volatileVisits
+    // Clean file-cache pages are the second rung (RC-001): dropping one costs
+    // the pager a re-read, while compressing an anonymous page costs a
+    // decompression at every later touch. The eviction itself revokes the
+    // page's translations before the lease is released.
+    if evictCleanFilePage(
+      unpinFilePage: unpinFilePage, revokeTranslations: revokeTranslations)
+    {
+      return .evictCleanFile
+    }
     // Try indexed resident candidates from coldest to warmest. The scan cost
     // is the number of candidates actually tested (plus the fixed 256 age
     // domain), never the number of unrelated objects, holes or noncandidate
@@ -4014,7 +4213,7 @@ public struct MemoryObjectSpace: ~Copyable {
         guard entries[entryIndex].leaseWritable else { return false }
         unsafe leasePointer(entries[entryIndex].leasePhysical).advanced(by: interior)
           .copyMemory(from: input.baseAddress! + index, byteCount: amount)
-        if amount != 0 { entries[entryIndex].leaseDirty = true }
+        if amount != 0 { markFileLeaseDirty(entryIndex) }
         index += amount
         continue
       }
@@ -4487,7 +4686,7 @@ public struct MemoryObjectSpace: ~Copyable {
         let index = location.index
         unsafe leasePointer(entries[index].leasePhysical).initializeMemory(
           as: UInt8.self, repeating: 0, count: pageSize)
-        entries[index].leaseDirty = true
+        markFileLeaseDirty(index)
       }
     }
     releaseLeases(object, pageRange: pageRange, unpinFilePage: unpinFilePage)
@@ -4633,7 +4832,7 @@ public struct MemoryObjectSpace: ~Copyable {
         let index = location.index
         unsafe leasePointer(entries[index].leasePhysical).initializeMemory(
           as: UInt8.self, repeating: 0, count: pageSize)
-        entries[index].leaseDirty = true
+        markFileLeaseDirty(index)
       }
     }
     releaseLeases(object, pageRange: pageRange, unpinFilePage: unpinFilePage)
@@ -4693,7 +4892,7 @@ public struct MemoryObjectSpace: ~Copyable {
         if entries[ownerIndex].aliasObject >= 0 {
           entries[location.index].aliasFilePins += 1
         }
-        entries[location.index].leaseDirty = true
+        markFileLeaseDirty(location.index)
       } else {
         guard let slot = materialize(location.object, page: location.page), pages[slot].pins != .max,
           entries[ownerIndex].framePins != .max

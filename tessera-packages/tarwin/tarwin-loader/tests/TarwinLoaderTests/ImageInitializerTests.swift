@@ -216,4 +216,38 @@ final class ImageInitializerTests: XCTestCase {
       XCTAssertTrue(ELFReader(bytes: bytes).validSectionInventory(programs: 64..<120))
     }
   }
+
+  func testNativeSectionInventoryEnforcesTvisaSectionOrder() {
+    var file = initializerFixture(records: ordered)
+    let tirinit = Array(".tirinit".utf8)
+    let tirdeps = Array(".tirdeps".utf8)
+    XCTAssertEqual(tirinit.count, tirdeps.count)
+    var nameOffset: Int?
+    for start in 0x2800..<(0x3000 - tirinit.count)
+    where file[start..<(start + tirinit.count)].elementsEqual(tirinit) {
+      nameOffset = start
+      break
+    }
+    guard let at = nameOffset else {
+      XCTFail("fixture string table is malformed")
+      return
+    }
+    for index in 0..<tirdeps.count { file[at + index] = tirdeps[index] }
+
+    func inventory() -> Bool {
+      file.withUnsafeBytes { ELFReader(bytes: $0).validSectionInventory(programs: 64..<120) }
+    }
+    XCTAssertTrue(inventory())
+
+    // The fixture's sections are .text then .tirdeps, which is TVISA order.
+    // Exchange their section-table entries and the same bytes must be refused:
+    // a non-loaded metadata section cannot move .text after the end of TVISA's
+    // final layout order.
+    let first = 0x3000 + 64
+    let second = 0x3000 + 2 * 64
+    let firstBytes = file[first..<(first + 64)]
+    file[first..<(first + 64)] = file[second..<(second + 64)]
+    file[second..<(second + 64)] = firstBytes
+    XCTAssertFalse(inventory())
+  }
 }

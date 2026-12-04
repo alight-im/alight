@@ -714,10 +714,15 @@
     context.capture.row("operations", UInt64(completed))
     context.capture.note("removed-operations", UInt64(lost))
     context.capture.note("uncertain-writes", UInt64(uncertainChunks))
+  context.completeBehavior()
   }
 
   func deviceHotPlugCases() -> [GuestCase] {
-    [GuestCase("device.hotplug-removal") { context in hotPlugAndRemoval(&context) }]
+    [GuestCase("device.hotplug-removal") { context in
+      measuredCaseBehavior(
+        &context, rowKind: "device-behavior", health: "tarwin-device-health",
+        behavior: "hotplug-and-surprise-removal", hotPlugAndRemoval)
+    }]
   }
 
 #else
