@@ -626,5 +626,44 @@ rounding to a control point, thermal's upper bound, fail-closed actuator
 refusal and recovery; its benchmark holds a change level from 16 to 4,096
 clusters.
 
-The other operations the service has no call for yet (sleep and shutdown,
-wake sources, energy accounts) are the rest of spec-audit open question 9.
+The wake-source calls (§26.2, DeviceKit.md section 16.4, bank `0x10940`,
+PW-114) are over `KernelWakeSourceSpace`, the kernel's owner of the pinned
+`WakeSourceRegistry`. The composition makes one at boot, arms and disarms
+the registry for a sleep through `withRegistry`, activates interrupt sources
+and matches network packets under the same serialization, and calls
+`processExited` for every process that exits. The service calls are:
+
+- `Power.wakeSources(power, version, cursor, address, bytes)`: one page of
+  registrations, oldest first, as 48-byte version-1 records (source, owner,
+  device, kind, owner-enabled and service-selected flags, pattern offset and
+  byte count). Cursor zero starts the list; a cursor whose registration is
+  gone is `BadState` and the reader starts again.
+- `Power.registerWakeSource(power, owner, device, kind, patternAddress)`:
+  register a driver's declaration, attributed to `owner`. Kind 0 is an
+  interrupt, 1 a timer, 2 a network pattern. A network pattern is a fixed
+  288-byte version-1 record (offset, byte count, 128 data bytes, 128 mask
+  bytes); `patternAddress` is zero for the other kinds. The machine's
+  `powerRegisterWakeSource` proves the owner/device pair against DeviceKit's
+  wake-capable devices and the process table, and invokes the registration
+  closure inside the composition serialization that makes a concurrent
+  process exit either refuse the declaration or tear it down. It fails
+  closed until a composition implements it.
+- `Power.unregisterWakeSource(power, owner, source)` and
+  `Power.setWakeSourceEnabled(power, owner, source, enabled)`: the
+  owner-side declaration and enable. A change while the source is armed is
+  `BadState` until resume disarm drains.
+- `Power.selectWakeSource(power, source, selected)`: the service's
+  wake-event selection, independent of the owner's enable, through the
+  authority-bearing policy operation under the power-policy lock.
+- `Power.readWakeSourcePattern(power, source, address)`: export the fixed
+  pattern record, so a restarted power service can reconstruct what is
+  registered without making every listing record carry 288 bytes.
+
+`swift test --filter PowerWakeSourceCallTests` runs registration, listing,
+paging and stale cursors, exact pattern export, independent enable and
+selection, authority refusals, fail-closed admission and process teardown
+through the real handle tables and resource directory. Its benchmark holds
+every call level from 24 to 4,096 registry slots. Nothing composes the space into a kernel yet.
+
+The other operations the service has no call for yet (sleep and shutdown
+and energy accounts) are the rest of spec-audit open question 9.

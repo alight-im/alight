@@ -89,57 +89,69 @@ public enum RecoveryRejection: UInt8, Sendable, Equatable {
 
 public var recoveryFrameHeaderBytes: Int { 16 }
 
+private func recoveryCRCStep(_ value: UInt32) -> UInt32 {
+  var value = value
+  for _ in 0..<8 { value = (value >> 1) ^ (0x82f6_3b78 & (0 &- (value & 1))) }
+  return value
+}
+
+// Invariant: `count` bytes at `bytes` are valid to read.
+private func recoveryCRCAdd(
+  _ crc: UInt32, _ bytes: UnsafeRawBufferPointer, _ count: Int
+) -> UInt32 {
+  var crc = crc
+  for index in 0..<count { crc = unsafe recoveryCRCStep(crc ^ UInt32(bytes[index])) }
+  return crc
+}
+
 /// The CRC-32C (Castagnoli, reflected) of a frame: its first twelve header
 /// bytes, then its payload.
 public func recoveryFrameChecksum(
   header: UnsafeRawBufferPointer, payload: UnsafeRawBufferPointer
 ) -> UInt32 {
   var crc: UInt32 = ~0
-  func step(_ value: UInt32) -> UInt32 {
-    var value = value
-    for _ in 0..<8 { value = (value >> 1) ^ (0x82f6_3b78 & (0 &- (value & 1))) }
-    return value
-  }
   // A long payload pays for a table of the 256 byte steps; a short frame is
   // done before the table would be.
   if payload.count >= 2048 {
     var table = InlineArray<256, UInt32>(repeating: 0)
-    for index in 0..<256 { table[index] = step(UInt32(index)) }
+    for index in 0..<256 { table[index] = recoveryCRCStep(UInt32(index)) }
     for index in 0..<min(header.count, 12) {
-      crc = (crc >> 8) ^ table[Int((crc ^ UInt32(header[index])) & 0xff)]
+      let byte = unsafe header[index]  // Invariant: the buffer range is valid and bounded by its checked count.
+      let step = table[Int((crc ^ UInt32(byte)) & 0xff)]
+      crc = (crc >> 8) ^ step
     }
     for index in 0..<payload.count {
-      crc = (crc >> 8) ^ table[Int((crc ^ UInt32(payload[index])) & 0xff)]
+      let byte = unsafe payload[index]  // Invariant: the buffer range is valid and bounded by its checked count.
+      let step = table[Int((crc ^ UInt32(byte)) & 0xff)]
+      crc = (crc >> 8) ^ step
     }
     return ~crc
   }
-  func add(_ bytes: UnsafeRawBufferPointer, _ count: Int) {
-    for index in 0..<count { crc = step(crc ^ UInt32(bytes[index])) }
-  }
-  add(header, min(header.count, 12))
-  add(payload, payload.count)
+  crc = unsafe recoveryCRCAdd(crc, header, min(header.count, 12))  // Invariant: the buffer range is valid and bounded by its checked count.
+  crc = unsafe recoveryCRCAdd(crc, payload, payload.count)  // Invariant: the buffer range is valid and bounded by its checked count.
   return ~crc
 }
 
 /// Write the header of a frame of `kind` whose payload is `payload` into
 /// `header` (16 bytes). False when `header` is another size or the payload
 /// is longer than a frame can state.
+// Invariant: frame, payload and control memory is caller-owned, valid for its count, and every subscript or rebasing stays inside the bounded area.
 public func writeRecoveryFrameHeader(
   _ kind: RecoveryFrameKind, payload: UnsafeRawBufferPointer,
   into header: UnsafeMutableRawBufferPointer
 ) -> Bool {
   guard header.count == recoveryFrameHeaderBytes, UInt64(payload.count) <= UInt64(UInt32.max)
   else { return false }
-  header[0] = 0x54  // T
-  header[1] = 0x52  // R
-  header[2] = 0x43  // C
-  header[3] = 0x56  // V
-  header[4] = kind.rawValue
-  header[5] = 1
-  header[6] = 0
-  header[7] = 0
-  put32(header, 8, UInt32(payload.count))
-  put32(header, 12, recoveryFrameChecksum(header: UnsafeRawBufferPointer(header), payload: payload))
+  unsafe header[0] = 0x54  // T
+  unsafe header[1] = 0x52  // R
+  unsafe header[2] = 0x43  // C
+  unsafe header[3] = 0x56  // V
+  unsafe header[4] = kind.rawValue
+  unsafe header[5] = 1
+  unsafe header[6] = 0
+  unsafe header[7] = 0
+  unsafe put32(header, 8, UInt32(payload.count))
+  unsafe put32(header, 12, recoveryFrameChecksum(header: UnsafeRawBufferPointer(header), payload: payload))
   return true
 }
 
@@ -154,67 +166,79 @@ public struct RecoveryFrameHeader: Equatable, Sendable {
 }
 
 /// Read a header. Nil when `header` is not 16 bytes that begin "TRCV".
+// Invariant: frame, payload and control memory is caller-owned, valid for its count, and every subscript or rebasing stays inside the bounded area.
 public func readRecoveryFrameHeader(_ header: UnsafeRawBufferPointer) -> RecoveryFrameHeader? {
-  guard header.count == recoveryFrameHeaderBytes, header[0] == 0x54, header[1] == 0x52,
-    header[2] == 0x43, header[3] == 0x56
+  guard header.count == recoveryFrameHeaderBytes, unsafe header[0] == 0x54, unsafe header[1] == 0x52,
+    unsafe header[2] == 0x43, unsafe header[3] == 0x56
   else { return nil }
-  return RecoveryFrameHeader(
+  return unsafe RecoveryFrameHeader(
     kind: header[4], wellFormed: header[5] == 1 && header[6] == 0 && header[7] == 0,
     payloadBytes: get32(header, 8), checksum: get32(header, 12))
 }
 
+// Invariant: frame, payload and control memory is caller-owned, valid for its count, and every subscript or rebasing stays inside the bounded area.
 func put32(_ bytes: UnsafeMutableRawBufferPointer, _ offset: Int, _ value: UInt32) {
-  for index in 0..<4 { bytes[offset + index] = UInt8(truncatingIfNeeded: value >> (index * 8)) }
+  for index in 0..<4 { unsafe bytes[offset + index] = UInt8(truncatingIfNeeded: value >> (index * 8)) }
 }
 
+// Invariant: frame, payload and control memory is caller-owned, valid for its count, and every subscript or rebasing stays inside the bounded area.
 func put64(_ bytes: UnsafeMutableRawBufferPointer, _ offset: Int, _ value: UInt64) {
-  for index in 0..<8 { bytes[offset + index] = UInt8(truncatingIfNeeded: value >> (index * 8)) }
+  for index in 0..<8 { unsafe bytes[offset + index] = UInt8(truncatingIfNeeded: value >> (index * 8)) }
 }
 
+// Invariant: frame, payload and control memory is caller-owned, valid for its count, and every subscript or rebasing stays inside the bounded area.
 func get32(_ bytes: UnsafeRawBufferPointer, _ offset: Int) -> UInt32 {
   var value: UInt32 = 0
-  for index in 0..<4 { value |= UInt32(bytes[offset + index]) << (index * 8) }
+  for index in 0..<4 {
+    let byte = unsafe bytes[offset + index]
+    value |= UInt32(byte) << (index * 8)
+  }
   return value
 }
 
 /// The memory a device frames in: a header and a payload area.
-struct FrameArea {
+@safe struct FrameArea {
   let memory: UnsafeMutableRawBufferPointer
 
+  // Invariant: frame, payload and control memory is caller-owned, valid for its count, and every subscript or rebasing stays inside the bounded area.
   var header: UnsafeMutableRawBufferPointer {
-    UnsafeMutableRawBufferPointer(rebasing: memory[0..<recoveryFrameHeaderBytes])
+    unsafe UnsafeMutableRawBufferPointer(rebasing: memory[0..<recoveryFrameHeaderBytes])
   }
+  // Invariant: frame, payload and control memory is caller-owned, valid for its count, and every subscript or rebasing stays inside the bounded area.
   var payload: UnsafeMutableRawBufferPointer {
-    UnsafeMutableRawBufferPointer(rebasing: memory[recoveryFrameHeaderBytes...])
+    unsafe UnsafeMutableRawBufferPointer(rebasing: memory[recoveryFrameHeaderBytes...])
   }
-  var capacity: Int { memory.count - recoveryFrameHeaderBytes }
+  // Invariant: frame, payload and control memory is caller-owned, valid for its count, and every subscript or rebasing stays inside the bounded area.
+  var capacity: Int { unsafe memory.count - recoveryFrameHeaderBytes }
 
   /// Send a frame whose payload is the first `count` bytes of the payload
   /// area, as one piece.
+  // Invariant: frame, payload and control memory is caller-owned, valid for its count, and every subscript or rebasing stays inside the bounded area.
   func send<L: RecoveryLink>(_ kind: RecoveryFrameKind, _ count: Int, on link: inout L) -> Bool {
     guard count <= capacity else { return false }
-    let whole = UnsafeMutableRawBufferPointer(
+    let whole = unsafe UnsafeMutableRawBufferPointer(
       rebasing: memory[0..<(recoveryFrameHeaderBytes + count)])
     guard
-      writeRecoveryFrameHeader(
+      unsafe writeRecoveryFrameHeader(
         kind, payload: UnsafeRawBufferPointer(rebasing: whole[recoveryFrameHeaderBytes...]),
         into: header)
     else { return false }
-    return link.send(UnsafeRawBufferPointer(whole))
+    return unsafe link.send(UnsafeRawBufferPointer(whole))
   }
 
   /// Receive the frame the device is waiting for, of `kind`, with its
   /// payload in the payload area; nil for anything else. A payload that fits
   /// is taken off the link whatever the frame is, so the stream stays framed.
+  // Invariant: frame, payload and control memory is caller-owned, valid for its count, and every subscript or rebasing stays inside the bounded area.
   func receive<L: RecoveryLink>(_ kind: RecoveryFrameKind, on link: inout L) -> Int? {
-    guard link.receive(into: header),
-      let read = readRecoveryFrameHeader(UnsafeRawBufferPointer(header)),
+    guard unsafe link.receive(into: header),
+      let read = unsafe readRecoveryFrameHeader(UnsafeRawBufferPointer(header)),
       UInt64(read.payloadBytes) <= UInt64(capacity)
     else { return nil }
     let count = Int(read.payloadBytes)
-    let body = UnsafeMutableRawBufferPointer(rebasing: payload[0..<count])
-    guard link.receive(into: body), read.wellFormed, read.kind == kind.rawValue,
-      recoveryFrameChecksum(
+    let body = unsafe UnsafeMutableRawBufferPointer(rebasing: payload[0..<count])
+    guard unsafe link.receive(into: body), read.wellFormed, read.kind == kind.rawValue,
+      unsafe recoveryFrameChecksum(
         header: UnsafeRawBufferPointer(header), payload: UnsafeRawBufferPointer(body))
         == read.checksum
     else { return nil }
@@ -234,37 +258,38 @@ struct HostTrains<L: RecoveryLink> {
   /// The most bytes asked for at once.
   let most: Int
 
+  // Invariant: frame, payload and control memory is caller-owned, valid for its count, and every subscript or rebasing stays inside the bounded area.
   mutating func read(
     _ artifact: TrainArtifact, for slot: TarwinBoot.BootSlot, at offset: UInt64,
     into buffer: UnsafeMutableRawBufferPointer
   ) -> Int? {
     let count = min(buffer.count, most)
-    let ask = control.payload
-    ask[0] = slot.rawValue
-    ask[1] = artifact.rawValue
-    ask[2] = 0
-    ask[3] = 0
-    put32(ask, 4, UInt32(count))
-    put64(ask, 8, offset)
-    guard control.send(.trainRead, 16, on: &link), link.receive(into: control.header),
-      let read = readRecoveryFrameHeader(UnsafeRawBufferPointer(control.header))
+    let ask = unsafe control.payload
+    unsafe ask[0] = slot.rawValue
+    unsafe ask[1] = artifact.rawValue
+    unsafe ask[2] = 0
+    unsafe ask[3] = 0
+    unsafe put32(ask, 4, UInt32(count))
+    unsafe put64(ask, 8, offset)
+    guard control.send(.trainRead, 16, on: &link), unsafe link.receive(into: control.header),
+      let read = unsafe readRecoveryFrameHeader(UnsafeRawBufferPointer(control.header))
     else { return nil }
-    let header = UnsafeRawBufferPointer(control.header)
+    let header = unsafe UnsafeRawBufferPointer(control.header)
     guard read.wellFormed, read.kind == RecoveryFrameKind.trainData.rawValue,
       UInt64(read.payloadBytes) <= UInt64(count)
     else {
       // Whatever it is, take what fits off the link so the next frame is
       // found where it starts.
       if UInt64(read.payloadBytes) <= UInt64(control.capacity) {
-        _ = link.receive(
+        _ = unsafe link.receive(
           into: UnsafeMutableRawBufferPointer(
             rebasing: control.payload[0..<Int(read.payloadBytes)]))
       }
       return nil
     }
-    let data = UnsafeMutableRawBufferPointer(rebasing: buffer[0..<Int(read.payloadBytes)])
-    guard link.receive(into: data),
-      recoveryFrameChecksum(header: header, payload: UnsafeRawBufferPointer(data))
+    let data = unsafe UnsafeMutableRawBufferPointer(rebasing: buffer[0..<Int(read.payloadBytes)])
+    guard unsafe link.receive(into: data),
+      unsafe recoveryFrameChecksum(header: header, payload: UnsafeRawBufferPointer(data))
         == read.checksum
     else { return nil }
     return data.count
@@ -279,6 +304,7 @@ struct ProgramTrains<C: SlotTrainSource, L: RecoveryLink>: SlotTrainSource {
   /// Slots whose train the device does not carry, as `1 << slot`.
   var fromHost: UInt8
 
+  // Invariant: frame, payload and control memory is caller-owned, valid for its count, and every subscript or rebasing stays inside the bounded area.
   mutating func read(
     _ artifact: TrainArtifact, for slot: TarwinBoot.BootSlot, at offset: UInt64,
     into buffer: UnsafeMutableRawBufferPointer
@@ -287,11 +313,11 @@ struct ProgramTrains<C: SlotTrainSource, L: RecoveryLink>: SlotTrainSource {
     let first = artifact == .manifest && offset == 0
     if first { fromHost &= ~bit }
     if fromHost & bit == 0 {
-      let count = carried.read(artifact, for: slot, at: offset, into: buffer)
+      let count = unsafe carried.read(artifact, for: slot, at: offset, into: buffer)
       guard first, count == 0 else { return count }
       fromHost |= bit
     }
-    return host.read(artifact, for: slot, at: offset, into: buffer)
+    return unsafe host.read(artifact, for: slot, at: offset, into: buffer)
   }
 }
 
@@ -312,23 +338,25 @@ struct HostSink<L: RecoveryLink>: DiagnosticSink {
   let data: FrameArea
   let control: FrameArea
 
+  // Invariant: frame, payload and control memory is caller-owned, valid for its count, and every subscript or rebasing stays inside the bounded area.
   mutating func begin(_ artifact: DiagnosticArtifact, size: UInt64) -> Bool {
-    let payload = control.payload
-    for index in 0..<8 { payload[index] = 0 }
-    payload[0] = artifact.rawValue
-    put64(payload, 8, size)
+    let payload = unsafe control.payload
+    for index in 0..<8 { unsafe payload[index] = 0 }
+    unsafe payload[0] = artifact.rawValue
+    unsafe put64(payload, 8, size)
     return control.send(.artifactBegin, 16, on: &link)
   }
 
+  // Invariant: frame, payload and control memory is caller-owned, valid for its count, and every subscript or rebasing stays inside the bounded area.
   mutating func write(_ bytes: UnsafeRawBufferPointer) -> Bool {
-    if bytes.count <= data.capacity, bytes.baseAddress == UnsafeRawPointer(data.payload.baseAddress)
+    if bytes.count <= data.capacity, unsafe bytes.baseAddress == UnsafeRawPointer(data.payload.baseAddress)
     {
       return data.send(.artifactData, bytes.count, on: &link)
     }
     var offset = 0
     while offset < bytes.count {
       let count = min(bytes.count - offset, data.capacity)
-      UnsafeMutableRawBufferPointer(rebasing: data.payload[0..<count]).copyMemory(
+      unsafe UnsafeMutableRawBufferPointer(rebasing: data.payload[0..<count]).copyMemory(
         from: UnsafeRawBufferPointer(rebasing: bytes[offset..<(offset + count)]))
       guard data.send(.artifactData, count, on: &link) else { return false }
       offset += count
@@ -336,19 +364,21 @@ struct HostSink<L: RecoveryLink>: DiagnosticSink {
     return true
   }
 
+  // Invariant: frame, payload and control memory is caller-owned, valid for its count, and every subscript or rebasing stays inside the bounded area.
   mutating func end(_ artifact: DiagnosticArtifact, digest: Digest256) -> Bool {
-    let payload = control.payload
-    for index in 0..<4 { payload[index] = 0 }
-    payload[0] = artifact.rawValue
-    digest.write(into: payload, at: 4)
+    let payload = unsafe control.payload
+    for index in 0..<4 { unsafe payload[index] = 0 }
+    unsafe payload[0] = artifact.rawValue
+    unsafe digest.write(into: payload, at: 4)
     guard control.send(.artifactEnd, 36, on: &link),
       control.receive(.artifactVerdict, on: &link) == 1
     else { return false }
-    return control.payload[0] == 1
+    return unsafe control.payload[0] == 1
   }
 
+  // Invariant: frame, payload and control memory is caller-owned, valid for its count, and every subscript or rebasing stays inside the bounded area.
   mutating func abandon(_ artifact: DiagnosticArtifact) {
-    control.payload[0] = artifact.rawValue
+    unsafe control.payload[0] = artifact.rawValue
     _ = control.send(.artifactAbandon, 1, on: &link)
   }
 }

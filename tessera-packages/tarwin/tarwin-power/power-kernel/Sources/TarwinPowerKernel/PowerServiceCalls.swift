@@ -9,15 +9,18 @@ import TarwinSyscall
 
 // What the power service asks of the kernel through its `Power` resource
 // (Tarwin §9.4, §26.2; decision PW-110): the train-private calls of the
-// banks at 0x10900, 0x10910, 0x10920 and 0x10930. `Power.wakeLocks` is how
-// "the power service sees who holds what", and `Power.revokeWakeLock` is
-// its revocation under thermal or battery policy. The thermal calls (§26.4;
+// banks at 0x10900, 0x10910, 0x10920, 0x10930 and 0x10940. `Power.wakeLocks`
+// is how "the power service sees who holds what", and `Power.revokeWakeLock`
+// is its revocation under thermal or battery policy. The thermal calls (§26.4;
 // decision PW-111) carry a sensor driver's zones and samples to the kernel's
 // zones and give the service the thermal state in force, which it publishes
 // in the power page. The polling calls (§10.5 rule 2; decision PW-112) grant
 // and withdraw the dedicated polling CPUs of system services, and
 // `Power.setFrequencyCeiling` (§9.4; decision PW-113) is the service's CPU
-// power policy for one frequency cluster.
+// power policy for one frequency cluster. The wake-source calls (§26.2,
+// DeviceKit.md section 16.4; decision PW-114) carry drivers' wake-event
+// declarations, their owner-side enables, the service's wake selection and
+// the service's view of the registry.
 
 /// How one call of the power service ended.
 public enum PowerServiceOutcome: Equatable, Sendable {
@@ -77,6 +80,31 @@ public protocol PowerServiceContext {
   /// `cluster` already fits 32 bits; the decoder checked.
   mutating func setFrequencyCeiling(resource: UInt64, cluster: UInt32, hertz: UInt64)
     -> PowerServiceOutcome
+  /// One page of the live wake-source registrations, oldest first, written
+  /// as version-1 records.
+  mutating func wakeSources(resource: UInt64, cursor: UInt64, address: UInt64, bytes: UInt64)
+    -> PowerServiceOutcome
+  /// Register a driver's declared wake source, attributed to `owner`. A
+  /// network pattern's fixed wire record is at `patternAddress` (zero for
+  /// the other kinds). The first result word is the source identifier.
+  mutating func registerWakeSource(
+    resource: UInt64, owner: UInt64, device: UInt64, kind: WakeSourceKind,
+    patternAddress: UInt64
+  ) -> PowerServiceOutcome
+  /// Remove a registration while the machine is running.
+  mutating func unregisterWakeSource(resource: UInt64, owner: UInt64, source: UInt64)
+    -> PowerServiceOutcome
+  /// Change the owner-side enable of future arming.
+  mutating func setWakeSourceEnabled(
+    resource: UInt64, owner: UInt64, source: UInt64, enabled: Bool
+  ) -> PowerServiceOutcome
+  /// Change the power service's selection of future arming (DeviceKit.md
+  /// section 16.4).
+  mutating func selectWakeSource(resource: UInt64, source: UInt64, selected: Bool)
+    -> PowerServiceOutcome
+  /// Write the fixed wire record of a network pattern to `address`.
+  mutating func readWakeSourcePattern(resource: UInt64, source: UInt64, address: UInt64)
+    -> PowerServiceOutcome
 }
 
 /// The first result word of `Power.thermalState`: bits 0 to 7 the state (0
@@ -127,6 +155,50 @@ public enum WakeLockListing {
   public static let pageRecords = 16
 }
 
+/// The version-1 record of `Power.wakeSources`, 48 little-endian bytes:
+/// source identifier, owner and device (`UInt64`); kind (`UInt32`: 0 an
+/// interrupt, 1 a timer, 2 a network pattern); flags (`UInt32`: bit 0 the
+/// owner-side enable, bit 1 the service's selection); and the pattern's
+/// offset and byte count (`UInt64`, zero when it has none). The pattern's
+/// significant bytes and mask are read by `Power.readWakeSourcePattern`, so
+/// a page of the registry stays small and bounded.
+public enum WakeSourceListing {
+  public static let version: UInt64 = 1
+  public static let recordBytes = 48
+  /// The most records one call writes: what the kernel builds in its own
+  /// scratch while the wake-source state is held, before it touches user memory.
+  public static let pageRecords = 16
+}
+
+/// The wire numbering of `WakeSourceKind`.
+public enum WakeSourceKindWire {
+  public static func kind(_ word: UInt64) -> WakeSourceKind? {
+    switch word {
+    case 0: .interrupt
+    case 1: .timer
+    case 2: .networkPattern
+    default: nil
+    }
+  }
+  public static func word(_ kind: WakeSourceKind) -> UInt64 {
+    switch kind {
+    case .interrupt: 0
+    case .timer: 1
+    case .networkPattern: 2
+    }
+  }
+}
+
+/// The fixed version-1 record a network wake pattern crosses in, 288
+/// little-endian bytes: version and the pattern's offset and byte count
+/// (`UInt64`), a zero reserved word, then 128 bytes of significant data and
+/// 128 bytes of mask. A fixed record keeps the call within the six argument
+/// words of x64 and never makes kernel parsing proportional to user input.
+public enum WakePatternWire {
+  public static let version: UInt64 = 1
+  public static let recordBytes = 288
+}
+
 /// `Power.wakeLocks(power, version, cursor, address, bytes)` and
 /// `Power.revokeWakeLock(power, lock)`. The first answers the number of
 /// records written and the cursor of the next page, zero when the list ended.
@@ -150,6 +222,12 @@ public struct PowerServiceCalls<C: PowerServiceContext>: CallProvider {
     case TarwinCall.powerAllowPolling: 3
     case TarwinCall.powerWithdrawPolling: 2
     case TarwinCall.powerSetFrequencyCeiling: 3
+    case TarwinCall.powerWakeSources: 5
+    case TarwinCall.powerRegisterWakeSource: 5
+    case TarwinCall.powerUnregisterWakeSource: 3
+    case TarwinCall.powerSetWakeSourceEnabled: 4
+    case TarwinCall.powerSelectWakeSource: 3
+    case TarwinCall.powerReadWakeSourcePattern: 3
     default: nil
     }
   }
@@ -220,14 +298,66 @@ public struct PowerServiceCalls<C: PowerServiceContext>: CallProvider {
       guard unsafe words[1] <= UInt64(UInt32.max) else { return Self.error(1) }
       return unsafe Self.map(
         context.setFrequencyCeiling(resource: words[0], cluster: UInt32(words[1]), hertz: words[2]))
-    default: break
+    case TarwinCall.powerWakeSources:
+      guard unsafe words[1] == WakeSourceListing.version,
+        unsafe userBufferInRange(
+          words[3], words[4], context.userRange.lowerBound, context.userRange.upperBound)
+      else { return Self.error(1) }
+      return unsafe Self.map(
+        context.wakeSources(
+          resource: words[0], cursor: words[2], address: words[3], bytes: words[4]))
+    case TarwinCall.powerRegisterWakeSource:
+      let device = unsafe words[2]
+      guard unsafe words[1] != 0, let kind = unsafe WakeSourceKindWire.kind(words[3]),
+        kind == .timer || device != 0
+      else {
+        return Self.error(1)
+      }
+      if kind == .networkPattern {
+        guard unsafe words[4] != 0,
+          unsafe userBufferInRange(
+            words[4], UInt64(WakePatternWire.recordBytes), context.userRange.lowerBound,
+            context.userRange.upperBound)
+        else { return Self.error(1) }
+      } else {
+        guard unsafe words[4] == 0 else { return Self.error(1) }
+      }
+      return unsafe Self.map(
+        context.registerWakeSource(
+          resource: words[0], owner: words[1], device: words[2], kind: kind,
+          patternAddress: words[4]))
+    case TarwinCall.powerUnregisterWakeSource:
+      guard unsafe words[1] != 0, unsafe words[2] != 0 else { return Self.error(1) }
+      return unsafe Self.map(
+        context.unregisterWakeSource(resource: words[0], owner: words[1], source: words[2]))
+    case TarwinCall.powerSetWakeSourceEnabled:
+      guard unsafe words[1] != 0, unsafe words[2] != 0, unsafe words[3] <= 1 else {
+        return Self.error(1)
+      }
+      return unsafe Self.map(
+        context.setWakeSourceEnabled(
+          resource: words[0], owner: words[1], source: words[2], enabled: words[3] != 0))
+    case TarwinCall.powerSelectWakeSource:
+      guard unsafe words[1] != 0, unsafe words[2] <= 1 else { return Self.error(1) }
+      return unsafe Self.map(
+        context.selectWakeSource(resource: words[0], source: words[1], selected: words[2] != 0))
+    case TarwinCall.powerReadWakeSourcePattern:
+      guard unsafe words[1] != 0,
+        unsafe userBufferInRange(
+          words[2], UInt64(WakePatternWire.recordBytes), context.userRange.lowerBound,
+          context.userRange.upperBound)
+      else { return Self.error(1) }
+      return unsafe Self.map(
+        context.readWakeSourcePattern(resource: words[0], source: words[1], address: words[2]))
+    case TarwinCall.powerWakeLocks:
+      guard unsafe words[1] == WakeLockListing.version,
+        unsafe userBufferInRange(
+          words[3], words[4], context.userRange.lowerBound, context.userRange.upperBound)
+      else { return Self.error(1) }
+      return unsafe Self.map(
+        context.wakeLocks(resource: words[0], cursor: words[2], address: words[3], bytes: words[4]))
+    default: return Self.error(10)
     }
-    guard unsafe words[1] == WakeLockListing.version,
-      unsafe userBufferInRange(
-        words[3], words[4], context.userRange.lowerBound, context.userRange.upperBound)
-    else { return Self.error(1) }
-    return unsafe Self.map(
-      context.wakeLocks(resource: words[0], cursor: words[2], address: words[3], bytes: words[4]))
   }
 }
 
@@ -238,31 +368,33 @@ public struct PowerServiceCalls<C: PowerServiceContext>: CallProvider {
 ///     PowerServiceCalls(
 ///       context: KernelPowerServiceContext(
 ///         calls: calls, space: power, thermal: thermal, policy: policy,
-///         resources: resources))
+///         wakeSources: wakeSources, resources: resources))
 ///
-/// for the call numbers of the banks at 0x10900, 0x10910, 0x10920 and
-/// 0x10930.
+/// for the call numbers of the banks at 0x10900, 0x10910, 0x10920,
+/// 0x10930 and 0x10940.
 @safe
 public struct KernelPowerServiceContext<M: PowerCallMachine>: PowerServiceContext {
   public var calls: KernelCallContext<M>
   public let space: UnsafePointer<KernelPowerSpace>
   public let thermal: UnsafePointer<KernelThermalSpace>
   public let policy: UnsafePointer<KernelPowerPolicySpace>
+  public let wakeSources: UnsafePointer<KernelWakeSourceSpace>
   public let resources: UnsafePointer<ResourceDirectory>
 
-  /// `space`, `thermal`, `policy` and `resources` are pinned kernel storage
-  /// that outlives the call; `space` is built over the object space `calls`
-  /// uses.
+  /// `space`, `thermal`, `policy`, `wakeSources` and `resources` are pinned
+  /// kernel storage that outlives the call; `space` is built over the object
+  /// space `calls` uses.
   // Invariant: The caller's promise above, taken once.
   public init(
     calls: KernelCallContext<M>, space: UnsafePointer<KernelPowerSpace>,
     thermal: UnsafePointer<KernelThermalSpace>, policy: UnsafePointer<KernelPowerPolicySpace>,
-    resources: UnsafePointer<ResourceDirectory>
+    wakeSources: UnsafePointer<KernelWakeSourceSpace>, resources: UnsafePointer<ResourceDirectory>
   ) {
     self.calls = calls
     unsafe self.space = space
     unsafe self.thermal = thermal
     unsafe self.policy = policy
+    unsafe self.wakeSources = wakeSources
     unsafe self.resources = resources
   }
 
@@ -495,5 +627,196 @@ public struct KernelPowerServiceContext<M: PowerCallMachine>: PowerServiceContex
     case .noSuchCluster, .unsatisfiable: return .invalidArgument
     case .actuatorRefused: return .badState
     }
+  }
+
+  /// The page is built in kernel scratch with the wake-source state held
+  /// and leaves through the fault-recoverable accessor after it is
+  /// released, so a fault in the caller's buffer never sleeps under that
+  /// lock. Its cost is the page's length through the registry's live list.
+  // Invariant: `wakeSources` is the pinned wake-source space. Every record
+  // offset is inside the scratch: at most `pageRecords` records are yielded.
+  public mutating func wakeSources(
+    resource: UInt64, cursor: UInt64, address: UInt64, bytes: UInt64
+  ) -> PowerServiceOutcome {
+    if let refused = refusal(resource) { return refused }
+    let size = WakeSourceListing.recordBytes
+    guard bytes >= UInt64(size) else { return .bufferTooSmall(UInt64(size)) }
+    let room = bytes / UInt64(size)
+    let limit =
+      room < UInt64(WakeSourceListing.pageRecords) ? Int(room) : WakeSourceListing.pageRecords
+    var page = InlineArray<768, UInt8>(repeating: 0)
+    var count = 0
+    let next: UInt64? = unsafe wakeSources.pointee.sources(after: cursor, limit: limit) { source in
+      let base = count * size
+      func put(_ value: UInt64, _ offset: Int, _ width: Int) {
+        for i in 0..<width {
+          page[base + offset + i] = UInt8(truncatingIfNeeded: value >> UInt64(i * 8))
+        }
+      }
+      put(source.id, 0, 8)
+      put(source.owner, 8, 8)
+      put(source.device, 16, 8)
+      put(WakeSourceKindWire.word(source.kind), 24, 4)
+      put((source.enabled ? 1 : 0) | (source.selected ? 2 : 0), 28, 4)
+      if let pattern = source.pattern {
+        put(UInt64(pattern.offset), 32, 8)
+        put(UInt64(pattern.byteCount), 40, 8)
+      }
+      count += 1
+    }
+    guard let next else { return .badState }
+    if count != 0 {
+      var calls = self.calls
+      let written = withUnsafeBytes(of: &page) { raw in
+        unsafe calls.writeBytes(
+          to: address, from: UnsafeRawBufferPointer(rebasing: raw[0..<(count * size)]))
+      }
+      guard written else { return .invalidArgument }
+    }
+    return .done(first: UInt64(count), second: next)
+  }
+
+  /// A network pattern already range-checked by the provider, copied into
+  /// kernel scratch before the registry lock is taken. Nil means either the
+  /// user bytes could not be read or the record is not a valid version-1
+  /// pattern; both are `InvalidArgument` to the call.
+  // Invariant: The scratch is this call's; no user address becomes a pointer.
+  private mutating func patternFromUser(_ address: UInt64) -> WakePattern? {
+    var wire = InlineArray<288, UInt8>(repeating: 0)
+    var calls = self.calls
+    let read = withUnsafeMutableBytes(of: &wire) { bytes in
+      unsafe calls.readBytes(from: address, into: bytes)
+    }
+    guard read else { return nil }
+    func word(_ offset: Int) -> UInt64 {
+      var value: UInt64 = 0
+      for index in 0..<8 {
+        value |= UInt64(wire[offset + index]) << UInt64(index * 8)
+      }
+      return value
+    }
+    guard word(0) == WakePatternWire.version, word(24) == 0 else { return nil }
+    let offset = word(8)
+    let count = word(16)
+    guard offset <= UInt64(Int.max), count <= UInt64(WakePattern.maximumBytes) else { return nil }
+    return WakePattern(offset: Int(offset), count: Int(count)) {
+      wire[32 + $0]
+    } maskByte: {
+      wire[160 + $0]
+    }
+  }
+
+  private static func wakeSourceOutcome(_ change: WakeSourceChange) -> PowerServiceOutcome {
+    switch change {
+    case .done: .done(first: 0, second: 0)
+    case .notFound: .notFound
+    case .armed: .badState
+    }
+  }
+
+  /// §26.2 and DeviceKit.md section 16.4: the declaration is attributed to
+  /// the owner the power service names, but the machine decides whether that
+  /// owner may declare the source for the device. A network pattern is copied
+  /// and validated first so no user memory is touched under the composition's
+  /// process/device serialization; the machine calls the registration closure
+  /// inside that serialization when the declaration is admissible.
+  // Invariant: `wakeSources` is the pinned wake-source space.
+  public mutating func registerWakeSource(
+    resource: UInt64, owner: UInt64, device: UInt64, kind: WakeSourceKind,
+    patternAddress: UInt64
+  ) -> PowerServiceOutcome {
+    if let refused = refusal(resource) { return refused }
+    let pattern: WakePattern?
+    if kind == .networkPattern {
+      guard let copied = patternFromUser(patternAddress) else { return .invalidArgument }
+      pattern = copied
+    } else {
+      pattern = nil
+    }
+    let sources = unsafe self.wakeSources
+    let registration = calls.machine.powerRegisterWakeSource(
+      owner: owner, device: device, kind: kind
+    ) {
+      let id = unsafe sources.pointee.register(
+        owner: owner, device: device, kind: kind, pattern: pattern)
+      return id == 0 ? PowerWakeSourceRegistration.full : .registered(id)
+    }
+    switch registration {
+    case .registered(let id): return .done(first: id, second: 0)
+    case .inadmissible: return .accessDenied
+    case .full: return .outOfMemory
+    }
+  }
+
+  // Invariant: `wakeSources` is the pinned wake-source space.
+  public mutating func unregisterWakeSource(resource: UInt64, owner: UInt64, source: UInt64)
+    -> PowerServiceOutcome
+  {
+    if let refused = refusal(resource) { return refused }
+    return unsafe Self.wakeSourceOutcome(
+      wakeSources.pointee.unregister(owner: owner, id: source))
+  }
+
+  // Invariant: `wakeSources` is the pinned wake-source space.
+  public mutating func setWakeSourceEnabled(
+    resource: UInt64, owner: UInt64, source: UInt64, enabled: Bool
+  ) -> PowerServiceOutcome {
+    if let refused = refusal(resource) { return refused }
+    return unsafe Self.wakeSourceOutcome(
+      wakeSources.pointee.setEnabled(owner: owner, id: source, enabled: enabled))
+  }
+
+  /// The service's selection is an operation of the `Power` resource's
+  /// policy, so the authority-bearing policy operation runs under the
+  /// power-policy lock; the wake-source lock is inside it in every
+  /// composition.
+  // Invariant: `policy` and `wakeSources` are the pinned spaces.
+  public mutating func selectWakeSource(resource: UInt64, source: UInt64, selected: Bool)
+    -> PowerServiceOutcome
+  {
+    let (authority, refused) = provenAuthority(resource)
+    if let refused { return refused }
+    guard let authority else { return .accessDenied }
+    let sources = unsafe self.wakeSources
+    let change = unsafe policy.pointee.withPolicy { powerPolicy in
+      unsafe sources.pointee.withRegistry { registry in
+        guard registry.source(id: source) != nil else { return WakeSourceChange.notFound }
+        guard !registry.isArmed(id: source) else { return WakeSourceChange.armed }
+        return powerPolicy.selectWakeSource(
+          authority, in: &registry, id: source, selected: selected)
+          ? WakeSourceChange.done : WakeSourceChange.notFound
+      }
+    }
+    return Self.wakeSourceOutcome(change)
+  }
+
+  /// Copy the pattern into the fixed wire record after the registry lock
+  /// has been released. The source value itself is fixed storage copied
+  /// under the lock, so user-memory faults are never taken there.
+  // Invariant: `wakeSources` is the pinned wake-source space.
+  public mutating func readWakeSourcePattern(resource: UInt64, source: UInt64, address: UInt64)
+    -> PowerServiceOutcome
+  {
+    if let refused = refusal(resource) { return refused }
+    guard let found = unsafe wakeSources.pointee.source(id: source) else { return .notFound }
+    guard let pattern = found.pattern else { return .wrongType }
+    var wire = InlineArray<288, UInt8>(repeating: 0)
+    func put(_ value: UInt64, _ offset: Int) {
+      for i in 0..<8 {
+        wire[offset + i] = UInt8(truncatingIfNeeded: value >> UInt64(i * 8))
+      }
+    }
+    put(WakePatternWire.version, 0)
+    put(UInt64(pattern.offset), 8)
+    put(UInt64(pattern.byteCount), 16)
+    for index in 0..<pattern.byteCount {
+      wire[32 + index] = pattern.dataByte(at: index) ?? 0
+      wire[160 + index] = pattern.maskByte(at: index) ?? 0
+    }
+    var calls = self.calls
+    let written = withUnsafeBytes(of: &wire) { raw in
+      unsafe calls.writeBytes(to: address, from: raw)
+    }
+    return written ? .done(first: 0, second: 0) : .invalidArgument
   }
 }

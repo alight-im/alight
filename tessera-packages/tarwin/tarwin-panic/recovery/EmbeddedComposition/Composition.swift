@@ -34,10 +34,10 @@ struct GateMedia: TrfsMedia, SectorMedia {
   let slot: UInt8
   var blocks: UInt64 { deviceMediaBlocks(slot) }
   func read(_ block: UInt64, into: UnsafeMutableRawBufferPointer) -> Bool {
-    deviceMediaRead(slot, block, into.baseAddress)
+    unsafe deviceMediaRead(slot, block, into.baseAddress)  // Invariant: the device memory range is valid for exactly the byte count passed with it.
   }
   func write(_ block: UInt64, from: UnsafeRawBufferPointer) -> Bool {
-    deviceMediaWrite(slot, block, from.baseAddress)
+    unsafe deviceMediaWrite(slot, block, from.baseAddress)  // Invariant: the device memory range is valid for exactly the byte count passed with it.
   }
   func flush() -> Bool { deviceMediaFlush(slot) }
 }
@@ -60,7 +60,7 @@ struct GateAuthority: TrainAuthority {
   func manifestAuthentic(
     _ manifest: UnsafeRawBufferPointer, signature: UnsafeRawBufferPointer
   ) -> Bool {
-    deviceManifestAuthentic(
+    unsafe deviceManifestAuthentic(  // Invariant: the device memory range is valid for exactly the byte count passed with it.
       manifest.baseAddress, manifest.count, signature.baseAddress, signature.count)
   }
 
@@ -68,14 +68,14 @@ struct GateAuthority: TrainAuthority {
     var claims: (UInt64, UInt64, UInt64, UInt64, UInt64, UInt64) = (0, 0, 0, 0, 0, 0)
     return withUnsafeMutableBytes(of: &claims) { bytes -> BootSetClaims? in
       guard
-        deviceBootSetClaims(
+        unsafe deviceBootSetClaims(  // Invariant: the device memory range is valid for exactly the byte count passed with it.
           bootSet.archive.baseAddress, bootSet.archive.count, bootSet.signature.baseAddress,
           bootSet.signature.count, bytes.baseAddress),
-        let slot = TarwinBoot.BootSlot(rawValue: bytes[40])
+        let slot = unsafe TarwinBoot.BootSlot(rawValue: bytes[40])  // Invariant: the device memory range is valid for exactly the byte count passed with it.
       else { return nil }
       var version: UInt64 = 0
-      for index in 0..<8 { version |= UInt64(bytes[index]) << (UInt64(index) * 8) }
-      return BootSetClaims(
+      for index in 0..<8 { unsafe version |= UInt64(bytes[index]) << (UInt64(index) * 8) }  // Invariant: the device memory range is valid for exactly the byte count passed with it.
+      return unsafe BootSetClaims(  // Invariant: the device memory range is valid for exactly the byte count passed with it.
         securityVersion: version, systemRoot: Digest256(UnsafeRawBufferPointer(bytes), at: 8),
         slot: slot)
     }
@@ -115,7 +115,7 @@ func deviceBootSetRead(_ slot: UInt8, _ extents: UnsafeMutablePointer<UInt>?) ->
 
 struct GateBootSets: BootSetStore {
   mutating func write(_ bootSet: BootSetObjects, slot: TarwinBoot.BootSlot) -> Bool {
-    deviceBootSetWrite(
+    unsafe deviceBootSetWrite(  // Invariant: the device memory range is valid for exactly the byte count passed with it.
       slot.rawValue, bootSet.archive.baseAddress, bootSet.archive.count,
       bootSet.signature.baseAddress, bootSet.signature.count)
   }
@@ -123,10 +123,10 @@ struct GateBootSets: BootSetStore {
   mutating func read(slot: TarwinBoot.BootSlot, _ body: (BootSetObjects) -> Bool) -> Bool {
     var extents: (UInt, UInt, UInt, UInt) = (0, 0, 0, 0)
     let read = withUnsafeMutablePointer(to: &extents) {
-      $0.withMemoryRebound(to: UInt.self, capacity: 4) { deviceBootSetRead(slot.rawValue, $0) }
+      unsafe $0.withMemoryRebound(to: UInt.self, capacity: 4) { unsafe deviceBootSetRead(slot.rawValue, $0) }  // Invariant: the device memory range is valid for exactly the byte count passed with it.
     }
     guard read else { return false }
-    return body(
+    return unsafe body(  // Invariant: the device memory range is valid for exactly the byte count passed with it.
       BootSetObjects(
         archive: UnsafeRawBufferPointer(
           start: UnsafeRawPointer(bitPattern: extents.0), count: Int(bitPattern: extents.1)),
@@ -146,7 +146,7 @@ struct GateSlots: ProtectedSlotStore {
   mutating func read() -> ProtectedSlotConfiguration? {
     var state: (UInt8, UInt8, UInt8, UInt8, UInt8, UInt8) = (0, 0, 0, 0, 0, 0)
     let read = withUnsafeMutablePointer(to: &state) {
-      $0.withMemoryRebound(to: UInt8.self, capacity: 6) { deviceSlotStateRead($0) }
+      unsafe $0.withMemoryRebound(to: UInt8.self, capacity: 6) { unsafe deviceSlotStateRead($0) }  // Invariant: the device memory range is valid for exactly the byte count passed with it.
     }
     guard read else { return nil }
     return ProtectedSlotConfiguration(
@@ -161,7 +161,7 @@ struct GateSlots: ProtectedSlotStore {
       configuration.recoveryRequested ? 1 : 0
     )
     return withUnsafeMutablePointer(to: &state) {
-      $0.withMemoryRebound(to: UInt8.self, capacity: 6) { deviceSlotStateWrite($0) }
+      unsafe $0.withMemoryRebound(to: UInt8.self, capacity: 6) { unsafe deviceSlotStateWrite($0) }  // Invariant: the device memory range is valid for exactly the byte count passed with it.
     }
   }
 }
@@ -178,7 +178,7 @@ func deviceDiscardUserData() -> Bool
 
 struct GateElement: EraseDevice {
   mutating func checkCredential(_ credential: UnsafeRawBufferPointer) -> CredentialVerdict {
-    switch deviceCheckCredential(credential.baseAddress, credential.count) {
+    switch unsafe deviceCheckCredential(credential.baseAddress, credential.count) {  // Invariant: the device memory range is valid for exactly the byte count passed with it.
     case 0: return .confirmed
     case 1: return .rejected
     case 2: return .lockedOut
@@ -195,19 +195,19 @@ func deviceMemoryRead(_ address: UInt64, _ into: UnsafeMutableRawPointer?, _ byt
 
 struct GateMemory: DiagnosticMemory {
   mutating func read(physical address: UInt64, into bytes: UnsafeMutableRawBufferPointer) -> Bool {
-    deviceMemoryRead(address, bytes.baseAddress, bytes.count)
+    unsafe deviceMemoryRead(address, bytes.baseAddress, bytes.count)  // Invariant: the device memory range is valid for exactly the byte count passed with it.
   }
 }
 
 /// The recovery kernel's own log: a range of its memory.
-struct GateLog: DiagnosticBytes {
+@safe struct GateLog: DiagnosticBytes {
   let bytes: UnsafeRawBufferPointer
-  mutating func byteCount() -> UInt64? { bytes.isEmpty ? nil : UInt64(bytes.count) }
+  mutating func byteCount() -> UInt64? { unsafe bytes.isEmpty ? nil : UInt64(bytes.count) }  // Invariant: the device memory range is valid for exactly the byte count passed with it.
   mutating func read(at offset: UInt64, into: UnsafeMutableRawBufferPointer) -> Bool {
-    guard offset <= UInt64(bytes.count), UInt64(into.count) <= UInt64(bytes.count) - offset
+    guard unsafe offset <= UInt64(bytes.count), unsafe UInt64(into.count) <= UInt64(bytes.count) - offset  // Invariant: the device memory range is valid for exactly the byte count passed with it.
     else { return false }
     let from = Int(offset)
-    into.copyMemory(from: UnsafeRawBufferPointer(rebasing: bytes[from..<(from + into.count)]))
+    unsafe into.copyMemory(from: UnsafeRawBufferPointer(rebasing: bytes[from..<(from + into.count)]))  // Invariant: the device memory range is valid for exactly the byte count passed with it.
     return true
   }
 }
@@ -219,10 +219,10 @@ func deviceLinkSend(_ from: UnsafeRawPointer?, _ bytes: Int) -> Bool
 
 struct GateLink: RecoveryLink {
   mutating func receive(into buffer: UnsafeMutableRawBufferPointer) -> Bool {
-    deviceLinkReceive(buffer.baseAddress, buffer.count)
+    unsafe deviceLinkReceive(buffer.baseAddress, buffer.count)  // Invariant: the device memory range is valid for exactly the byte count passed with it.
   }
   mutating func send(_ bytes: UnsafeRawBufferPointer) -> Bool {
-    deviceLinkSend(bytes.baseAddress, bytes.count)
+    unsafe deviceLinkSend(bytes.baseAddress, bytes.count)  // Invariant: the device memory range is valid for exactly the byte count passed with it.
   }
 }
 
@@ -258,18 +258,18 @@ public func recoveryGateServe(
   guard memoryBytes >= fixed, memoryBytes - fixed >= stagingBytes,
     let slot = TarwinPanic.BootSlot(rawValue: bootSlot)
   else { return 0 }
-  let all = UnsafeMutableRawBufferPointer(start: memory, count: memoryBytes)
+  let all = unsafe UnsafeMutableRawBufferPointer(start: memory, count: memoryBytes)  // Invariant: the device memory range is valid for exactly the byte count passed with it.
   func cut(_ from: Int, _ count: Int) -> UnsafeMutableRawBufferPointer {
-    UnsafeMutableRawBufferPointer(rebasing: all[from..<(from + count)])
+    unsafe UnsafeMutableRawBufferPointer(rebasing: all[from..<(from + count)])  // Invariant: the device memory range is valid for exactly the byte count passed with it.
   }
-  let work = UnsafeMutableBufferPointer<UInt64>(
+  let work = unsafe UnsafeMutableBufferPointer<UInt64>(  // Invariant: the device memory range is valid for exactly the byte count passed with it.
     start: (memory + 3 * page).bindMemory(to: UInt64.self, capacity: workWords),
     count: workWords)
   guard
-    let images = TrfsSlotImages(
+    let images = unsafe TrfsSlotImages(  // Invariant: the device memory range is valid for exactly the byte count passed with it.
       a: GateMedia(slot: 0), b: GateMedia(slot: 1), scratch: cut(0, page), page: cut(page, page),
       work: work),
-    let snapshots = TrfsSlotVolumes(
+    let snapshots = unsafe TrfsSlotVolumes(  // Invariant: the device memory range is valid for exactly the byte count passed with it.
       a: GateMedia(slot: 0), b: GateMedia(slot: 1), scratch: cut(2 * page, page))
   else { return 0 }
   var info = emptyBootInfo()
@@ -278,7 +278,7 @@ public func recoveryGateServe(
   info.panicRecord = panicRecord
   info.logAddress = logAddress
   info.logSize = logSize
-  let machine = GateMachine(
+  let machine = unsafe GateMachine(  // Invariant: the device memory range is valid for exactly the byte count passed with it.
     images: images, snapshots: snapshots,
     diagnostics: BootDiagnosticSource(
       info: info, memory: GateMemory(),
@@ -286,7 +286,7 @@ public func recoveryGateServe(
         bytes: UnsafeRawBufferPointer(start: recoveryLog, count: recoveryLogBytes)),
       kernelDump: NoDiagnosticBytes()))
   guard
-    var program = RecoveryProgram(
+    var program = unsafe RecoveryProgram(  // Invariant: the device memory range is valid for exactly the byte count passed with it.
       bootSlot: slot, image: debugImage ? .debug : .release, machine: machine, link: GateLink(),
       staging: cut(fixed, stagingBytes),
       frame: cut(fixed + stagingBytes, memoryBytes - fixed - stagingBytes))

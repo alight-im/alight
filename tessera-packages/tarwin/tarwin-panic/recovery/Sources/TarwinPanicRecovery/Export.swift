@@ -63,21 +63,23 @@ public var slotStateArtifactBytes: Int { 48 }
 ///     40  u64  security version of slot B's boot set, or zero without bit 2
 ///
 /// Reads only. Returns false when `output` is not exactly that size.
+// Invariant: output and scratch buffers are valid for their stated counts, and every rebasing or subscript stays inside them.
 public func writeSlotStateArtifact<A: TrainAuthority, B: BootSetStore, P: ProtectedSlotStore>(
   authority: A, bootSets: inout B, slots: inout P, into output: UnsafeMutableRawBufferPointer
 ) -> Bool {
   guard output.count == slotStateArtifactBytes else { return false }
-  for index in 0..<output.count { output[index] = 0 }
+  for index in 0..<output.count { unsafe output[index] = 0 }
   var flags: UInt8 = 0
   if let configuration = slots.read(),
-    encodeProtectedSlotConfiguration(
+    unsafe encodeProtectedSlotConfiguration(
       configuration,
       into: UnsafeMutableRawBufferPointer(rebasing: output[8..<(8 + protectedSlotFormatBytes)]))
   {
     flags |= 1
   }
+  // Invariant: output and scratch buffers are valid for their stated counts, and every rebasing or subscript stays inside them.
   func put(_ value: UInt64, at offset: Int) {
-    for index in 0..<8 { output[offset + index] = UInt8(truncatingIfNeeded: value >> (index * 8)) }
+    for index in 0..<8 { unsafe output[offset + index] = UInt8(truncatingIfNeeded: value >> (index * 8)) }
   }
   put(authority.securityFloor(), at: 24)
   var index: UInt8 = 0
@@ -93,12 +95,12 @@ public func writeSlotStateArtifact<A: TrainAuthority, B: BootSetStore, P: Protec
       put(version, at: slot == .a ? 32 : 40)
     }
   }
-  output[0] = 0x54  // T
-  output[1] = 0x53  // S
-  output[2] = 0x4c  // L
-  output[3] = 0x53  // S
-  output[4] = 1
-  output[5] = flags
+  unsafe output[0] = 0x54  // T
+  unsafe output[1] = 0x53  // S
+  unsafe output[2] = 0x4c  // L
+  unsafe output[3] = 0x53  // S
+  unsafe output[4] = 1
+  unsafe output[5] = flags
   return true
 }
 
@@ -117,21 +119,23 @@ public struct SlotStateReport: Equatable, Sendable {
 /// Read a slot-state artifact (`writeSlotStateArtifact`). Nil when `bytes`
 /// is not one: another size, magic or revision, a reserved bit or field
 /// set, or slot state its flag promises that does not decode.
+// Invariant: output and scratch buffers are valid for their stated counts, and every rebasing or subscript stays inside them.
 public func readSlotStateArtifact(_ bytes: UnsafeRawBufferPointer) -> SlotStateReport? {
-  guard bytes.count == slotStateArtifactBytes, bytes[0] == 0x54, bytes[1] == 0x53,
-    bytes[2] == 0x4c, bytes[3] == 0x53, bytes[4] == 1, bytes[5] & ~7 == 0, bytes[6] == 0,
-    bytes[7] == 0
+  guard bytes.count == slotStateArtifactBytes, unsafe bytes[0] == 0x54, unsafe bytes[1] == 0x53,
+    unsafe bytes[2] == 0x4c, unsafe bytes[3] == 0x53, unsafe bytes[4] == 1, unsafe bytes[5] & ~7 == 0, unsafe bytes[6] == 0,
+    unsafe bytes[7] == 0
   else { return nil }
+  // Invariant: output and scratch buffers are valid for their stated counts, and every rebasing or subscript stays inside them.
   func word(_ offset: Int) -> UInt64 {
     var value: UInt64 = 0
-    for index in 0..<8 { value |= UInt64(bytes[offset + index]) << (UInt64(index) * 8) }
+    for index in 0..<8 { unsafe value |= UInt64(bytes[offset + index]) << (UInt64(index) * 8) }
     return value
   }
-  let flags = bytes[5]
+  let flags = unsafe bytes[5]
   var slots: ProtectedSlotConfiguration?
   if flags & 1 != 0 {
     guard
-      let read = decodeProtectedSlotConfiguration(
+      let read = unsafe decodeProtectedSlotConfiguration(
         UnsafeRawBufferPointer(rebasing: bytes[8..<(8 + protectedSlotFormatBytes)]))
     else { return nil }
     slots = read
@@ -149,6 +153,7 @@ public func readSlotStateArtifact(_ bytes: UnsafeRawBufferPointer) -> SlotStateR
 /// stop the rest. Nothing on the device is changed; in particular the panic
 /// record stays where it is for the logger service of the next normal boot
 /// (§28.4). User data is never read.
+// Invariant: output and scratch buffers are valid for their stated counts, and every rebasing or subscript stays inside them.
 public func exportDiagnostics<
   S: DiagnosticSource, K: DiagnosticSink, A: TrainAuthority, B: BootSetStore, P: ProtectedSlotStore
 >(
@@ -166,14 +171,14 @@ public func exportDiagnostics<
       continue
     }
     if artifact == .slotState {
-      let record = UnsafeMutableRawBufferPointer(rebasing: scratch[0..<slotStateArtifactBytes])
+      let record = unsafe UnsafeMutableRawBufferPointer(rebasing: scratch[0..<slotStateArtifactBytes])  // Invariant: the buffer range is valid and bounded by its checked count.
       var sent = false
-      if writeSlotStateArtifact(
+      if unsafe writeSlotStateArtifact(  // Invariant: the buffer range is valid and bounded by its checked count.
         authority: authority, bootSets: &bootSets, slots: &slots, into: record),
         sink.begin(artifact, size: UInt64(record.count))
       {
         let content = UnsafeRawBufferPointer(record)
-        sent = sink.write(content) && sink.end(artifact, digest: SHA256.hash(content))
+        sent = unsafe sink.write(content) && sink.end(artifact, digest: SHA256.hash(content))  // Invariant: the buffer range is valid and bounded by its checked count.
         if !sent { sink.abandon(artifact) }
       }
       if sent { report.exported |= bit } else { report.failed |= bit }
@@ -192,13 +197,13 @@ public func exportDiagnostics<
     var sent = true
     while offset < size {
       let count = Int(min(size - offset, UInt64(scratch.count)))
-      let piece = UnsafeMutableRawBufferPointer(rebasing: scratch[0..<count])
-      guard source.read(artifact, at: offset, into: piece), sink.write(UnsafeRawBufferPointer(piece))
+      let piece = unsafe UnsafeMutableRawBufferPointer(rebasing: scratch[0..<count])  // Invariant: the buffer range is valid and bounded by its checked count.
+      guard unsafe source.read(artifact, at: offset, into: piece), unsafe sink.write(UnsafeRawBufferPointer(piece))  // Invariant: the buffer range is valid and bounded by its checked count.
       else {
         sent = false
         break
       }
-      hash.update(UnsafeRawBufferPointer(piece))
+      unsafe hash.update(UnsafeRawBufferPointer(piece))  // Invariant: the buffer range is valid and bounded by its checked count.
       offset += UInt64(count)
     }
     if sent, sink.end(artifact, digest: hash.finish()) {

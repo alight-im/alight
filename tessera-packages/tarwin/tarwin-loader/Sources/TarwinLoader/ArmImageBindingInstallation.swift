@@ -240,6 +240,9 @@ private func armProtectionStorageIsValid(
   protection: ImageProtectionPlanBuffers,
   signer: inout S, provider: inout P
 ) -> ImageLoadRegistration? {
+  // Invariant: The caller of this unsafe entry point upholds armImageLoad's
+  // buffer contract: every buffer stays valid, stable and exclusive as its role
+  // requires for the call, and `memory` is the private reservation indexed by image RVA.
   unsafe armImageLoad(
     image, directory: directory, file: file, section: section, memory: memory,
     placement: placement, imageRole: imageRole, importAddresses: importAddresses,
@@ -275,6 +278,9 @@ private func armProtectionStorageIsValid(
   protection: ImageProtectionPlanBuffers,
   signer: inout S, provider: inout P
 ) -> ImageLoadRegistration? {
+  // Invariant: The caller of this unsafe entry point upholds armImageLoad's
+  // buffer contract: every buffer stays valid, stable and exclusive as its role
+  // requires for the call, and `memory` is the writable-file staging image indexed by RVA.
   unsafe armImageLoad(
     image, directory: directory, file: file, section: section, memory: memory,
     placement: placement, imageRole: imageRole, importAddresses: importAddresses,
