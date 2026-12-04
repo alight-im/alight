@@ -44,6 +44,12 @@ and run pass SwiftPM's `--disable-automatic-resolution`: they never rewrite
 `Package.resolved` inside the checkout; `kcode resolve` or `kcode update`
 is the explicit dependency-resolution step.
 
+For a package inside a KiOS tree, `kcode run` also starts the program with
+`PACKAGE_RESOURCE_BUNDLE_PATH` naming the products directory and, when a
+KiosHostBridge library has already been built in the tree,
+`KIOS_HOST_BRIDGE` naming the newest library for the running host.
+Explicit environment variables with those names always win.
+
 ## Project config — kcode.klist
 
 A `kcode.klist` beside `Package.swift` sets project defaults a command
