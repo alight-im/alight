@@ -1,0 +1,336 @@
+// §24.4 live-migration endpoint composition. The session types own the
+// machine-state and ownership lockstep; the TVMA layer authenticates every
+// frame; the byte-stream framers recover envelope boundaries. An endpoint is
+// the first object a monitor can put behind one confidential host-to-host
+// byte stream without re-combining those rules at every call site. It still
+// does not open sockets or provision keys: transport establishment and peer
+// identity belong to the host control plane.
+
+/// One control record together with the authenticated envelope that carries
+/// it. The pairing is constructed only inside this file, so a caller cannot
+/// assert one record while sending the bytes of another.
+public struct MigrationControlEnvelope: Equatable, Sendable {
+  public let record: MigrationControlRecord
+  public let bytes: [UInt8]
+
+  init(record: MigrationControlRecord, bytes: [UInt8]) {
+    self.record = record
+    self.bytes = bytes
+  }
+}
+
+public enum MigrationEndpointError: Error, Equatable, Sendable {
+  /// The byte-stream envelope grammar failed or ended inside an envelope.
+  case framing(MigrationAuthenticationError)
+  /// A memory or stopped-state envelope failed authentication or its
+  /// receiver rejected the authenticated frame before committing its effect.
+  case dataTransport(MigrationAuthenticatedTransportError)
+  /// A control envelope failed authentication or carried a malformed record.
+  case controlAuthentication(MigrationAuthenticationError)
+  /// An authenticated control record was out of epoch, sequence, direction
+  /// or ownership phase. Earlier complete envelopes of the same input chunk
+  /// may already have been accepted; this failure is the first unaccepted
+  /// position.
+  case control(MigrationControlError)
+}
+
+private func migrationEndpointSealControl(
+  key: MigrationAuthenticationKey, record: MigrationControlRecord
+) -> MigrationControlEnvelope? {
+  guard let bytes = sealAuthenticatedMigrationControlRecord(key: key, record: record)
+  else { return nil }
+  return MigrationControlEnvelope(record: record, bytes: bytes)
+}
+
+/// The source end of one authenticated live-migration session. Memory and
+/// stopped-state emission methods are exactly the session's operations, but
+/// their output bytes are complete TVMA envelopes ready for the confidential
+/// byte stream. Control output is likewise returned as record/envelope pairs;
+/// the ownership-moving mutation and the existence of its authenticated
+/// record remain one operation.
+public struct MigrationSourceEndpoint: Sendable {
+  public private(set) var session: MigrationSourceSession
+  public let key: MigrationAuthenticationKey
+  private var controlInput: MigrationAuthenticatedEnvelopeAssembler
+
+  public init(session: MigrationSourceSession, key: MigrationAuthenticationKey) {
+    self.session = session
+    self.key = key
+    controlInput = MigrationAuthenticatedEnvelopeAssembler(
+      stream: .control, direction: .destinationToSource)
+  }
+
+  /// Bytes of an incomplete control envelope held for the current incoming
+  /// connection. They have no migration effect until a complete envelope is
+  /// authenticated and accepted.
+  public var bufferedInputBytes: Int { controlInput.bufferedBytes }
+
+  /// Start input for a replacement confidential connection. Migration
+  /// positions are deliberately not reset: incomplete bytes of the old
+  /// connection were never a complete envelope and therefore had no effect,
+  /// while the control plane's exact sequences and the last positions record
+  /// remain the retransmission evidence. The caller uses this only after the
+  /// old stream is known to be closed; it is not a way to forgive malformed
+  /// input within a live stream.
+  public mutating func reconnectInput() {
+    controlInput = MigrationAuthenticatedEnvelopeAssembler(
+      stream: .control, direction: .destinationToSource)
+  }
+
+  /// End the current incoming control stream. A clean end means no partial
+  /// envelope was silently discarded; a truncated end is a framing failure.
+  public mutating func finishInput() -> Result<Void, MigrationEndpointError> {
+    switch controlInput.finish() {
+    case .failure(let error): return .failure(.framing(error))
+    case .success: return .success(())
+    }
+  }
+
+  /// Accept destination→source control bytes at arbitrary transport chunk
+  /// boundaries. The result is the number of complete control envelopes
+  /// accepted before the end of the chunk or the first failure. Acceptance is
+  /// streaming rather than chunk-atomic: earlier complete envelopes are exact
+  /// migration facts even when a later envelope of the same chunk fails.
+  public mutating func acceptDestinationBytes(
+    _ chunk: [UInt8]
+  ) -> Result<Int, MigrationEndpointError> {
+    let envelopes: [[UInt8]]
+    switch controlInput.append(chunk) {
+    case .failure(let error): return .failure(.framing(error))
+    case .success(let complete): envelopes = complete
+    }
+
+    var accepted = 0
+    for bytes in envelopes {
+      switch openExactAuthenticatedMigrationControlRecord(
+        key: key, direction: .destinationToSource, bytes: bytes)
+      {
+      case .failure(let error):
+        return .failure(.controlAuthentication(error))
+      case .success(let record):
+        switch session.acceptControl(record) {
+        case .failure(let error): return .failure(.control(error))
+        case .success: accepted += 1
+        }
+      }
+    }
+    return .success(accepted)
+  }
+
+  public mutating func beginPrecopy(
+    read: (UInt64) -> [UInt8]?,
+    cancellation: () -> Bool = { false },
+    emit: (MigrationFrame, [UInt8]) -> Bool
+  ) -> Bool {
+    let key = self.key
+    return session.beginPrecopy(read: read, cancellation: cancellation) { frame, _ in
+      guard let envelope = sealAuthenticatedMigrationMemoryFrame(key: key, frame: frame)
+      else { return false }
+      return emit(frame, envelope)
+    }
+  }
+
+  public mutating func precopyPass(
+    words: [UInt64],
+    read: (UInt64) -> [UInt8]?,
+    cancellation: () -> Bool = { false },
+    emit: (MigrationFrame, [UInt8]) -> Bool
+  ) -> Bool {
+    let key = self.key
+    return session.precopyPass(words: words, read: read, cancellation: cancellation) { frame, _ in
+      guard let envelope = sealAuthenticatedMigrationMemoryFrame(key: key, frame: frame)
+      else { return false }
+      return emit(frame, envelope)
+    }
+  }
+
+  public mutating func stopAndCapture(
+    cpusExited: Bool,
+    dmaDrained: Bool,
+    inputsFrozen: Bool,
+    dirtyWords: [UInt64],
+    irqTimerSaved: Bool,
+    destinationMemoryDurable: Bool,
+    readMemory: (UInt64) -> [UInt8]?,
+    cpuState: (Int) -> [UInt8]?,
+    deviceState: (Int) -> [UInt8]?,
+    cancellation: () -> Bool = { false },
+    emitMemory: (MigrationFrame, [UInt8]) -> Bool,
+    emitState: (MigrationStateFrame, [UInt8]) -> Bool
+  ) -> Bool {
+    let key = self.key
+    return session.stopAndCapture(
+      cpusExited: cpusExited, dmaDrained: dmaDrained, inputsFrozen: inputsFrozen,
+      dirtyWords: dirtyWords, irqTimerSaved: irqTimerSaved,
+      destinationMemoryDurable: destinationMemoryDurable,
+      readMemory: readMemory, cpuState: cpuState, deviceState: deviceState,
+      cancellation: cancellation,
+      emitMemory: { frame, _ in
+        guard let envelope = sealAuthenticatedMigrationMemoryFrame(key: key, frame: frame)
+        else { return false }
+        return emitMemory(frame, envelope)
+      },
+      emitState: { frame, _ in
+        guard let envelope = sealAuthenticatedMigrationStateFrame(key: key, frame: frame)
+        else { return false }
+        return emitState(frame, envelope)
+      })
+  }
+
+  /// Commit ownership and return the authenticated commit envelope, or do
+  /// neither. The sequence preflight makes the final sealing step total for
+  /// the canonical record the control plane has just constructed; it is not a
+  /// second ownership decision.
+  public mutating func commit(
+    sourceFenced: Bool, decisionDurable: Bool
+  ) -> MigrationControlEnvelope? {
+    guard session.control.outgoingSequence != .max,
+      let record = session.commit(sourceFenced: sourceFenced, decisionDurable: decisionDurable)
+    else { return nil }
+    return migrationEndpointSealControl(key: key, record: record)
+  }
+
+  /// Abort before commit and return the authenticated abort envelope, or do
+  /// neither.
+  public mutating func abort() -> MigrationControlEnvelope? {
+    guard session.control.outgoingSequence != .max, let record = session.abort()
+    else { return nil }
+    return migrationEndpointSealControl(key: key, record: record)
+  }
+
+  /// The authenticated terminal control record to re-emit after reconnecting,
+  /// grounded in the newest positions record this endpoint accepted. Nil means
+  /// the destination's frontier proves the decision already arrived or no
+  /// frontier is known.
+  public func retransmission() -> MigrationControlEnvelope? {
+    guard let positions = session.control.lastPositions,
+      let record = session.retransmission(positions: positions)
+    else { return nil }
+    return migrationEndpointSealControl(key: key, record: record)
+  }
+
+  /// Retire source ownership exactly when the session's control evidence
+  /// permits it.
+  public mutating func retire() -> Bool { session.retire() }
+}
+
+/// The destination end of one authenticated live-migration session. One
+/// source→destination byte stream may carry memory, stopped-state and control
+/// envelopes interleaved; the endpoint demultiplexes them and routes each only
+/// after TVMA authentication. Cross-stream transport order remains no
+/// correctness relation: every stream keeps its own exact sequence.
+public struct MigrationDestinationEndpoint: Sendable {
+  public private(set) var session: MigrationDestinationSession
+  public let key: MigrationAuthenticationKey
+  private var sourceInput: MigrationAuthenticatedEnvelopeDemultiplexer
+
+  public init(session: MigrationDestinationSession, key: MigrationAuthenticationKey) {
+    self.session = session
+    self.key = key
+    sourceInput = MigrationAuthenticatedEnvelopeDemultiplexer(direction: .sourceToDestination)
+  }
+
+  public var bufferedInputBytes: Int { sourceInput.bufferedBytes }
+
+  /// Start input for a replacement confidential connection. Accepted memory,
+  /// state and control positions remain in the session; only the incomplete
+  /// envelope bytes of the closed connection are dropped, because they never
+  /// had a migration effect.
+  public mutating func reconnectInput() {
+    sourceInput = MigrationAuthenticatedEnvelopeDemultiplexer(direction: .sourceToDestination)
+  }
+
+  /// End the current source→destination stream without silently discarding a
+  /// partial envelope.
+  public mutating func finishInput() -> Result<Void, MigrationEndpointError> {
+    switch sourceInput.finish() {
+    case .failure(let error): return .failure(.framing(error))
+    case .success: return .success(())
+    }
+  }
+
+  /// Accept source→destination bytes at arbitrary transport chunk boundaries.
+  /// Memory envelopes write through `write`, stopped-state envelopes apply
+  /// through `apply`, and control envelopes move the session's control plane
+  /// and installation in lockstep. The result counts every complete envelope
+  /// accepted before the end of the chunk or the first failure; earlier
+  /// envelopes are exact migration facts even when a later one fails.
+  public mutating func acceptSourceBytes(
+    _ chunk: [UInt8],
+    write: (UInt64, [UInt8]) -> Bool,
+    apply: (MigrationStateFrameContent) -> Bool
+  ) -> Result<Int, MigrationEndpointError> {
+    let envelopes: [MigrationAuthenticatedFramedEnvelope]
+    switch sourceInput.append(chunk) {
+    case .failure(let error): return .failure(.framing(error))
+    case .success(let complete): envelopes = complete
+    }
+
+    var accepted = 0
+    for envelope in envelopes {
+      switch envelope.stream {
+      case .memory:
+        switch session.acceptMemoryEnvelope(key: key, bytes: envelope.bytes, write: write) {
+        case .failure(let error): return .failure(.dataTransport(error))
+        case .success: accepted += 1
+        }
+      case .stoppedState:
+        switch session.acceptStateEnvelope(key: key, bytes: envelope.bytes, apply: apply) {
+        case .failure(let error): return .failure(.dataTransport(error))
+        case .success: accepted += 1
+        }
+      case .control:
+        switch openExactAuthenticatedMigrationControlRecord(
+          key: key, direction: .sourceToDestination, bytes: envelope.bytes)
+        {
+        case .failure(let error):
+          return .failure(.controlAuthentication(error))
+        case .success(let record):
+          switch session.acceptControl(record) {
+          case .failure(let error): return .failure(.control(error))
+          case .success: accepted += 1
+          }
+        }
+      }
+    }
+    return .success(accepted)
+  }
+
+  private func emission(_ record: MigrationControlRecord?) -> MigrationControlEnvelope? {
+    guard let record else { return nil }
+    return migrationEndpointSealControl(key: key, record: record)
+  }
+
+  /// Emit positions as an authenticated control envelope. The record's
+  /// stream frontiers are read from the installation itself by the session.
+  public mutating func makePositions() -> MigrationControlEnvelope? {
+    guard session.control.outgoingSequence != .max else { return nil }
+    let record = session.makePositions()
+    return emission(record)
+  }
+
+  /// Emit prepared once the transferred machine itself is prepared.
+  public mutating func makePrepared() -> MigrationControlEnvelope? {
+    guard session.control.outgoingSequence != .max else { return nil }
+    let record = session.makePrepared()
+    return emission(record)
+  }
+
+  /// Emit the commit acknowledgement when the caller's durability evidence
+  /// exists.
+  public mutating func makeCommitAcknowledged(
+    decisionDurable: Bool
+  ) -> MigrationControlEnvelope? {
+    guard session.control.outgoingSequence != .max else { return nil }
+    let record = session.makeCommitAcknowledged(decisionDurable: decisionDurable)
+    return emission(record)
+  }
+
+  /// Abandon before commit and return the authenticated abandonment record,
+  /// or do neither.
+  public mutating func abandon() -> MigrationControlEnvelope? {
+    guard session.control.outgoingSequence != .max else { return nil }
+    let record = session.abandon()
+    return emission(record)
+  }
+}
