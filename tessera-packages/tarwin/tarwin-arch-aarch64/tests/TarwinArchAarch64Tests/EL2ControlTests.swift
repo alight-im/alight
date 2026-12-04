@@ -136,11 +136,57 @@ import Testing
   #expect(!software.hardwareAccessUpdate)
   #expect(software.translationControl & ArmHardwareTranslationControl.accessFlagBit == 0)
 
+  let dirty = try #require(
+    ArmEL2TranslationConfiguration(
+      physicalAddressBits: 48,
+      asidBits: 8,
+      layout: .direct,
+      machineWideFeatures: [.hardwareAccessFlag, .hardwareDirtyState]
+    )
+  )
+  #expect(dirty.translationControl & ArmHardwareTranslationControl.accessFlagBit != 0)
+  #expect(dirty.translationControl & ArmHardwareTranslationControl.dirtyStateBit != 0)
+  #expect(dirty.hardwareDirtyUpdate)
+
+  let guardedDirty = try #require(
+    ArmEL2TranslationConfiguration(
+      physicalAddressBits: 48,
+      asidBits: 8,
+      layout: .guarded,
+      machineWideFeatures: [
+        .translationControl2, .stage1PermissionIndirection,
+        .hardwareAccessFlag, .hardwareDirtyState,
+      ]
+    )
+  )
+  #expect(guardedDirty.translationControl & ArmHardwareTranslationControl.accessFlagBit != 0)
+  #expect(guardedDirty.translationControl & ArmHardwareTranslationControl.dirtyStateBit == 0)
+  #expect(!guardedDirty.hardwareDirtyUpdate)
+
+  // Dirty-state evidence without the architecturally paired access-flag
+  // evidence is malformed, not a dirty-only mode.
+  #expect(
+    ArmEL2TranslationConfiguration(
+      physicalAddressBits: 48,
+      asidBits: 8,
+      layout: .direct,
+      machineWideFeatures: [.hardwareDirtyState]
+    ) == nil
+  )
+
   let rewritten = armHardwareAccessFlagUpdateWrite(
     current: 0x57510b510 | ArmHardwareTranslationControl.accessFlagBit
       | ArmHardwareTranslationControl.dirtyStateBit,
     enabled: false)
   #expect(rewritten == 0x57510b510)
+  let exactDirty = armHardwareAccessFlagUpdateWrite(
+    current: 0x57510b510, enabled: true, dirtyEnabled: true)
+  #expect(
+    exactDirty == 0x57510b510 | ArmHardwareTranslationControl.accessFlagBit
+      | ArmHardwareTranslationControl.dirtyStateBit)
+  let malformedDirtyOnly = armHardwareAccessFlagUpdateWrite(
+    current: 0x57510b510, enabled: false, dirtyEnabled: true)
+  #expect(malformedDirtyOnly == 0x57510b510)
 }
 
 @Test func permissionOverlayEnablementFollowsMachineWideEvidence() throws {
