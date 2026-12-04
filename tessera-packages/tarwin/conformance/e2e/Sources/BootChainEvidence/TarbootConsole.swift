@@ -98,6 +98,23 @@ public struct TarbootConsole: Equatable, Sendable {
   /// installed the kernel and has nothing more to say.
   public var finished: Bool { kernelInstalled || refusal != nil || !diagnostics.isEmpty }
 
+  public enum SecureUEFIStartError: Error, Equatable {
+    /// tarboot ran on the Secure Boot chain without the platform stand-in
+    /// firmware was meant to start first.
+    case platformStandInMissing
+  }
+
+  /// Check the Secure Boot chain's start evidence. On every architecture the
+  /// chain is firmware starting the platform stand-in, which has firmware
+  /// verify and start tarboot; a direct tarboot start is not the chain under
+  /// test even when tarboot's later console lines are identical. A console in
+  /// which tarboot never started carries no direct-start evidence here: the
+  /// ordinary chain evaluation places it at firmware start.
+  public static func validateSecureUEFIStart(console: TarbootConsole) throws {
+    guard console.started, !console.platformStandIn else { return }
+    throw SecureUEFIStartError.platformStandInMissing
+  }
+
   private var refusalReasons: [BoundaryReason] {
     var reasons: [BoundaryReason] = []
     for code in diagnostics {

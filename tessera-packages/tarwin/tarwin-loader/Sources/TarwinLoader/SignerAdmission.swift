@@ -1,10 +1,8 @@
 import TarwinSecurity
 
 /// Installation kind established independently by boot measurement and enrollment.
-public enum LoaderInstallationKind: Sendable {
-  case certified
-  case standard
-}
+/// The enumeration itself is TarwinSecurity's, shared with attestation.
+public typealias LoaderInstallationKind = InstallationKind
 
 /// Trust-store class of a validated certificate chain or key. The class is
 /// independent evidence; image bytes never choose it.
@@ -57,6 +55,16 @@ public struct LoaderSignerContext {
     self.installationKind = installationKind
     self.deviceKeyIsThisDevice = deviceKeyIsThisDevice
     self.developerMode = developerMode
+  }
+
+  /// The signer context the boot chain's security state establishes. Taking
+  /// the state rather than separate booleans keeps a composition from
+  /// pairing one bit's evidence with another boot's installation kind.
+  public init(bootSecurity: LoaderBootSecurityState, deviceKeyIsThisDevice: Bool) {
+    self.init(
+      installationKind: bootSecurity.installationKind,
+      deviceKeyIsThisDevice: deviceKeyIsThisDevice,
+      developerMode: bootSecurity.developerMode)
   }
 }
 

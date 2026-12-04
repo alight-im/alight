@@ -216,6 +216,28 @@ public struct KernelImageTrust: ~Copyable {
     self.store = store
   }
 
+  /// The trust state the boot chain establishes. Developer-signed images are
+  /// admitted exactly when the measured state says developer mode is on, and
+  /// a user-enrolled platform key exactly when it says the installation is
+  /// standard (sections 25.3 and 25.5). Taking the whole byte's decoded state
+  /// keeps a composition from combining bits read at different times or from
+  /// different boots.
+  public init?(
+    machine: UInt16, addressLimit: UInt64, trustedFeatures: UnsafeRawBufferPointer,
+    architectureBaselineSupported: Bool,
+    authorizedEntitlements: UnsafeRawBufferPointer, bootSecurity: LoaderBootSecurityState,
+    train: LoaderTrainVersion, revocations: UnsafeRawBufferPointer,
+    now: Int64, store: consuming ImageTrustStore
+  ) {
+    self.init(
+      machine: machine, addressLimit: addressLimit, trustedFeatures: trustedFeatures,
+      architectureBaselineSupported: architectureBaselineSupported,
+      authorizedEntitlements: authorizedEntitlements,
+      installationKind: bootSecurity.installationKind,
+      train: train, revocations: revocations, developerMode: bootSecurity.developerMode,
+      now: now, store: store)
+  }
+
   // MARK: Changes
 
   /// Install a later revocation member (section 25.3 rule 4). It is refused

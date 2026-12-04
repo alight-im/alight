@@ -19,7 +19,9 @@ public struct ArenaAssignment {
 /// A fixed set of 64-page buddy leaves with per-CPU ownership. Ordinary
 /// allocation tries the caller's CPU list before remote leaves; contiguous DMA
 /// order allocations come only from boot-reserved leaves and never consume the
-/// general per-CPU supply. Interrupt/CPU exclusion is supplied by the caller.
+/// general per-CPU supply. An order above one leaf is one aligned run of
+/// adjacent whole reserve leaves, never a collection of disconnected blocks.
+/// Interrupt/CPU exclusion is supplied by the caller.
 ///
 /// Availability is indexed intrusively: each leaf is on at most one per-order
 /// list (its immutable CPU/use class), and that list's head either satisfies
@@ -82,6 +84,7 @@ public struct PerCPUBuddySet: ~Copyable {
       unsafe arenas[i].freeNext = InlineArray<7, Int>(repeating: -1)
       unsafe arenas[i].availabilityMask = 0
       unsafe arenas[i].lookupNext = InlineArray<4, Int>(repeating: -1)
+      unsafe arenas[i].contiguousOrder = 0
     }
     for i in listHeads.indices { unsafe listHeads[i] = -1 }
     self.arenas = unsafe RecordTable(arenas)
@@ -298,12 +301,176 @@ public struct PerCPUBuddySet: ~Copyable {
   }
 
   public mutating func allocateContiguous(cpu: Int, order: UInt8) -> Allocation {
-    allocate(cpu: cpu, use: .contiguousReserve, order: order)
+    if order <= 6 { return allocate(cpu: cpu, use: .contiguousReserve, order: order) }
+    return allocateContiguousAcrossLeaves(cpu: cpu, order: order)
+  }
+
+  /// Number of adjacent whole leaves a contiguous allocation above the leaf
+  /// order needs, or nil when no representable extent of that order can exist
+  /// in this fixed arena table. Rejecting an order whose byte extent cannot
+  /// fit in the 64-bit physical-address model is not an arbitrary size cap:
+  /// such an allocation could never be described by the interface itself.
+  private func contiguousLeafCount(order: UInt8) -> Int? {
+    guard order > 6 else { return nil }
+    let leafShift = Int(order) - 6
+    guard leafShift < 63 else { return nil }
+    let count = UInt64(1) << UInt64(leafShift)
+    guard count <= UInt64(arenas.count) else { return nil }
+    return Int(count)
+  }
+
+  private func wholeLeafFree(_ arena: Int, cpuUse: ArenaUse) -> Bool {
+    arenas.indices.contains(arena) && assignments[arena].assigned
+      && assignments[arena].use == cpuUse && arenas[arena].usable == .max
+      && arenas[arena].occupied == 0 && arenas[arena].retired == 0
+  }
+
+  /// Prove that the aligned run beginning at `startArena` is present as
+  /// adjacent, wholly free reserve leaves. Every hop after the first is an
+  /// exact-address hash lookup, never a scan of unrelated memory.
+  private mutating func contiguousRunReady(
+    startArena: Int, leafCount: Int, leafBytes: UInt64
+  ) -> Bool {
+    guard wholeLeafFree(startArena, cpuUse: .contiguousReserve) else { return false }
+    let (totalBytes, overflow) = UInt64(leafCount).multipliedReportingOverflow(by: leafBytes)
+    let base = arenas[startArena].base
+    guard !overflow, totalBytes != 0, alignedTo(base, alignment: totalBytes),
+      validExtent(base, length: totalBytes)
+    else { return false }
+    let pageSize = arenas[startArena].pageSize
+    for leaf in 1..<leafCount {
+      let expected = base + UInt64(leaf) * leafBytes
+      guard let arena = lookupArenaCounting(address: expected), wholeLeafFree(arena, cpuUse: .contiguousReserve),
+        arenas[arena].base == expected, arenas[arena].pageSize == pageSize
+      else { return false }
+    }
+    return true
+  }
+
+  /// Allocate one aligned run of whole reserve leaves. Candidate leaves come
+  /// only from the reserve's order-6 availability lists: ordinary memory and
+  /// fragmented reserve leaves are never inspected. The scan therefore visits
+  /// only reserve leaves that are themselves whole free allocation candidates.
+  private mutating func allocateContiguousAcrossLeaves(cpu: Int, order: UInt8) -> Allocation {
+    guard cpu >= 0, cpu < cpuCount, let leafCount = contiguousLeafCount(order: order)
+    else { return Allocation(ok: false, address: 0) }
+    lastAllocationArenaProbes = 0
+    lastAllocationCPUProbes = 0
+
+    func scanList(cpu listCPU: Int) -> Allocation {
+      lastAllocationCPUProbes += 1
+      var cursor = heads[headIndex(use: .contiguousReserve, cpu: listCPU, order: 6)]
+      var visited = 0
+      while cursor >= 0, visited < arenas.count {
+        guard arenas.indices.contains(cursor) else {
+          return Allocation(ok: false, address: 0)
+        }
+        visited += 1
+        lastAllocationArenaProbes += 1
+        let leafBytes = arenas[cursor].pageSize * 64
+        if contiguousRunReady(startArena: cursor, leafCount: leafCount, leafBytes: leafBytes) {
+          let base = arenas[cursor].base
+          var taken = 0
+          var complete = true
+          for leaf in 0..<leafCount {
+            let address = base + UInt64(leaf) * leafBytes
+            guard let arena = lookupArenaCounting(address: address) else {
+              complete = false
+              break
+            }
+            let result = takePages(&arenas[arena], order: 6)
+            guard result.ok, result.address == address else {
+              complete = false
+              break
+            }
+            arenas[arena].contiguousOrder = order
+            refreshArena(arena)
+            taken += 1
+          }
+          if complete {
+            return Allocation(ok: true, address: base)
+          }
+          // Validation and allocation are serialized, so this rollback is
+          // only the fail-safe path for a caller that violated that ownership
+          // boundary. Never leave a half-published multi-leaf allocation.
+          for leaf in 0..<taken {
+            let address = base + UInt64(leaf) * leafBytes
+            if let arena = lookupArenaCounting(address: address),
+              givePages(&arenas[arena], address: address, order: 6)
+            {
+              arenas[arena].contiguousOrder = 0
+              refreshArena(arena)
+            }
+          }
+          return Allocation(ok: false, address: 0)
+        }
+        cursor = arenas[cursor].freeNext[6]
+      }
+      return Allocation(ok: false, address: 0)
+    }
+
+    let local = scanList(cpu: cpu)
+    if local.ok { return local }
+    var firstRemote = -1
+    var cursorCPU = cpu
+    while let remote = nextAvailableCPU(after: cursorCPU, use: .contiguousReserve, order: 6) {
+      if remote == cpu || remote == firstRemote { break }
+      if firstRemote < 0 { firstRemote = remote }
+      let result = scanList(cpu: remote)
+      if result.ok { return result }
+      cursorCPU = remote
+    }
+    return Allocation(ok: false, address: 0)
+  }
+
+  /// Validate every leaf of a multi-leaf contiguous allocation before any of
+  /// it is released, making the free atomic at the allocator's serialized
+  /// boundary. A whole allocated leaf has exactly the order-6 start/end bits
+  /// and every page occupied.
+  private mutating func contiguousRunAllocated(
+    base: UInt64, leafCount: Int, leafBytes: UInt64, pageSize: UInt64, order: UInt8
+  ) -> Bool {
+    for leaf in 0..<leafCount {
+      let expected = base + UInt64(leaf) * leafBytes
+      guard let arena = lookupArenaCounting(address: expected),
+        arenas[arena].base == expected, arenas[arena].pageSize == pageSize,
+        assignments[arena].assigned, assignments[arena].use == .contiguousReserve,
+        arenas[arena].usable == .max, arenas[arena].occupied == .max,
+        arenas[arena].starts == 1, arenas[arena].ends == UInt64(1) << 63,
+        arenas[arena].contiguousOrder == order
+      else { return false }
+    }
+    return true
+  }
+
+  private mutating func freeContiguousAcrossLeaves(address: UInt64, order: UInt8) -> Bool {
+    guard let leafCount = contiguousLeafCount(order: order),
+      let first = lookupArenaCounting(address: address),
+      arenas[first].base == address
+    else { return false }
+    let leafBytes = arenas[first].pageSize * 64
+    let (totalBytes, overflow) = UInt64(leafCount).multipliedReportingOverflow(by: leafBytes)
+    guard !overflow, alignedTo(address, alignment: totalBytes), validExtent(address, length: totalBytes),
+      contiguousRunAllocated(
+        base: address, leafCount: leafCount, leafBytes: leafBytes,
+        pageSize: arenas[first].pageSize, order: order)
+    else { return false }
+    for leaf in 0..<leafCount {
+      let leafAddress = address + UInt64(leaf) * leafBytes
+      guard let arena = lookupArenaCounting(address: leafAddress),
+        givePages(&arenas[arena], address: leafAddress, order: 6)
+      else { return false }
+      arenas[arena].contiguousOrder = 0
+      refreshArena(arena)
+    }
+    return true
   }
 
   public mutating func free(address: UInt64, order: UInt8) -> Bool {
     lastFreeLookupProbes = 0
-    guard let arena = lookupArenaCounting(address: address) else { return false }
+    if order > 6 { return freeContiguousAcrossLeaves(address: address, order: order) }
+    guard let arena = lookupArenaCounting(address: address), arenas[arena].contiguousOrder == 0
+    else { return false }
     guard givePages(&arenas[arena], address: address, order: order) else { return false }
     refreshArena(arena)
     return true

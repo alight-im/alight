@@ -8737,6 +8737,17 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   frame pool is a buddy allocator too, with orders up to 2^18 frames
   (MM-188); `frameAllocationAndReleaseCostFollowsBuddyOrdersNotPoolSize`
   holds each allocation and release to one list operation per order.
+- Since MM-236 the boot-reserve half of the page allocator is not limited
+  to one 64-page leaf: `PerCPUBuddySet.allocateContiguous` composes an
+  order above 6 as one aligned run of adjacent whole reserve leaves,
+  proves adjacency by exact lookup, records the run order in fixed leaf
+  metadata so a smaller-order free cannot return half of it, and never
+  inspects ordinary or fragmented reserve leaves as candidates
+  (`BuddySet.swift`). Tests `ContiguousBuddyTests.swift` cover aligned
+  placement, fragmentation, exact-order free, 4 KiB and 16 KiB leaves,
+  and independence from unrelated ordinary memory. **Gap unchanged in
+  composition:** the linked kernel still assigns every leaf `.ordinary`,
+  so no boot-sized reserve exists there for this mechanism to use.
 - §14.2 ("Virtual address ranges given to a zone are never reused by another
   zone"): small zones only ever gain slabs (`HeapZone.swift` `provision`;
   no slab is returned or re-typed), and a retired large-object range is

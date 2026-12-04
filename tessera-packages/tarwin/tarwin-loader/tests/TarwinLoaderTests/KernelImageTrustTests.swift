@@ -158,6 +158,28 @@ private final class TrustFixture {
     else { throw TrustFixtureError.refused }
     return trust
   }
+
+  /// A trust state formed directly from boot-chain security evidence.
+  func trust(
+    bootSecurity: LoaderBootSecurityState, enrolled: LoaderSignerClass? = .tesseraRelease,
+    revoked: [[UInt8]] = [], train: LoaderTrainVersion = loaderRevocationTrain()
+  ) throws -> KernelImageTrust {
+    guard var store = ImageTrustStore(roots: roots, buckets: buckets) else {
+      throw TrustFixtureError.refused
+    }
+    if let enrolled {
+      XCTAssertEqual(store.enroll(UnsafeRawBufferPointer(root), as: enrolled), .enrolled)
+    }
+    guard
+      let trust = KernelImageTrust(
+        machine: ElfMachine.aarch64, addressLimit: UInt64.max,
+        trustedFeatures: UnsafeRawBufferPointer(features), architectureBaselineSupported: true,
+        authorizedEntitlements: UnsafeRawBufferPointer(grants), bootSecurity: bootSecurity,
+        train: train, revocations: keep(authenticationRevocationWire(identifiers: revoked)),
+        now: fixtureTime, store: store)
+    else { throw TrustFixtureError.refused }
+    return trust
+  }
 }
 
 private enum TrustFixtureError: Error { case noRoot, refused }
@@ -195,6 +217,31 @@ final class KernelImageTrustTests: XCTestCase {
         trust.judgeShared(UnsafeRawBufferPointer(fixture.file), finalization: nil, memory: &heap)))
     XCTAssertEqual(heap.live, 0)
     XCTAssertEqual(heap.served, 1, "a judgement takes its workspace in one block")
+  }
+
+  func testBootSecurityStateFormsTheTrustPolicy() throws {
+    let standard = try XCTUnwrap(LoaderBootSecurityState(byte: 8))
+    let standardDeveloper = try XCTUnwrap(LoaderBootSecurityState(byte: 8 | 4))
+
+    let closedFixture = try TrustFixture()
+    let closedTrust = try closedFixture.trust(bootSecurity: standard, enrolled: .developer)
+    XCTAssertFalse(admitted(judge(closedTrust, closedFixture)))
+    let developerFixture = try TrustFixture()
+    let developerTrust = try developerFixture.trust(bootSecurity: standardDeveloper, enrolled: .developer)
+    XCTAssertTrue(admitted(judge(developerTrust, developerFixture)))
+
+    let certifiedFixture = try TrustFixture()
+    var certified = try certifiedFixture.trust(
+      bootSecurity: try XCTUnwrap(LoaderBootSecurityState(byte: 4)))
+    var catalog = try certifiedFixture.catalog()
+    let certifiedUserRoot = certifiedFixture.keep([9, 1, 7])
+    XCTAssertEqual(
+      certified.enroll(root: certifiedUserRoot, as: .userPlatform, advancing: &catalog), .invalid)
+    let standardFixture = try TrustFixture()
+    var standardTrust = try standardFixture.trust(bootSecurity: standard)
+    let standardUserRoot = standardFixture.keep([9, 1, 7])
+    XCTAssertEqual(
+      standardTrust.enroll(root: standardUserRoot, as: .userPlatform, advancing: &catalog), .enrolled)
   }
 
   func testAnImageWhoseRootIsNotEnrolledIsRefused() throws {
