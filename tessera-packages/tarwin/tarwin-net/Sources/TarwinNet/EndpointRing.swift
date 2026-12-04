@@ -35,36 +35,84 @@ public let endpointCompletionKind: UInt32 = 7
 /// are outstanding (`EndpointRingScaleTests`). Cancelling one the worker
 /// holds costs what the worker's own cancellation does.
 public final class EndpointRingOperations {
-  struct Entry {
-    let port: UInt64
-    let operation: PortOperation
-    let call: UInt64
-    let key: UInt64
-    let operands: (UInt64, UInt64, UInt64, UInt64, UInt64)
-    /// The worker holds the operation: it was carried out and accepted.
-    var started = false
-  }
-  var entries: [UInt64: Entry] = [:]
-  /// The tickets outstanding on each port, for the port's closing.
-  var byPort: [UInt64: Set<UInt64>] = [:]
+  /// The hosted owner of the table's storage: an `EndpointRingTable` in
+  /// words this owns, moved into storage twice the size when an operation
+  /// does not fit (decision NET-079). A kernel composition sizes the
+  /// storage once and uses the table directly.
+  private var words: [UInt64]
   var nextTicket: UInt64 = 0
 
-  public init() {}
-
-  /// The operations taken and not yet completed.
-  public var outstanding: Int { entries.count }
-
-  func insert(_ entry: Entry, ticket: UInt64) {
-    entries[ticket] = entry
-    byPort[entry.port, default: []].insert(ticket)
+  public init() {
+    words = Self.formatted(capacity: 16)
   }
 
-  func remove(_ ticket: UInt64) -> Entry? {
-    guard let entry = entries.removeValue(forKey: ticket) else { return nil }
-    if byPort[entry.port]?.remove(ticket) != nil, byPort[entry.port]?.isEmpty == true {
-      byPort[entry.port] = nil
+  private static func formatted(capacity: Int) -> [UInt64] {
+    guard let needed = EndpointRingTable.storageWords(capacity: capacity)
+    else { preconditionFailure("ring operation capacity out of range") }
+    var fresh = [UInt64](repeating: 0, count: needed)
+    fresh.withUnsafeMutableBufferPointer {
+      _ = EndpointRingTable(formatting: $0, capacity: capacity)!
     }
-    return entry
+    return fresh
+  }
+
+  private func withTable<R>(_ body: (EndpointRingTable) -> R) -> R {
+    words.withUnsafeMutableBufferPointer { body(EndpointRingTable(attaching: $0)!) }
+  }
+
+  private func grow() {
+    let capacity = withTable { $0.capacity * 2 }
+    var larger = Self.formatted(capacity: capacity)
+    let moved = withTable { table in
+      larger.withUnsafeMutableBufferPointer { table.move(into: EndpointRingTable(attaching: $0)!) }
+    }
+    precondition(moved, "ring operations did not fit their larger storage")
+    words = larger
+  }
+
+  /// The operations taken and not yet completed.
+  public var outstanding: Int { withTable { $0.count } }
+
+  /// The operation held under `ticket`.
+  func entry(ticket: UInt64) -> EndpointRingEntry? {
+    withTable { table in table.number(of: ticket).flatMap { table.entry($0) } }
+  }
+
+  /// Mark the operation of `ticket` started: the worker accepted it.
+  func markStarted(_ ticket: UInt64) {
+    withTable { table in
+      if let name = table.number(of: ticket) { table.markStarted(name) }
+    }
+  }
+
+  func insert(_ entry: EndpointRingEntry, ticket: UInt64) {
+    while true {
+      let inserted = withTable { $0.insert(entry, ticket: ticket) != nil }
+      if inserted { return }
+      grow()
+    }
+  }
+
+  func remove(_ ticket: UInt64) -> EndpointRingEntry? {
+    withTable { table in
+      guard let name = table.number(of: ticket) else { return nil }
+      return table.remove(name)
+    }
+  }
+
+  /// The tickets and operations outstanding on `port`, for its closing.
+  func entries(ofPort port: UInt64) -> [(ticket: UInt64, entry: EndpointRingEntry)] {
+    withTable { table in
+      var out: [(ticket: UInt64, entry: EndpointRingEntry)] = []
+      var name = table.firstOfPort(port)
+      while let current = name {
+        if let entry = table.entry(current), let ticket = table.ticket(of: current) {
+          out.append((ticket, entry))
+        }
+        name = table.nextInPortChain(current)
+      }
+      return out
+    }
   }
 }
 
@@ -214,9 +262,10 @@ public struct EndpointRingCalls<Context: EndpointRingContext>: PortRingAsyncCall
       return RingCallOutcome(kind: kind, outcome: .submitted)
     }
     operations.insert(
-      EndpointRingOperations.Entry(
+      EndpointRingEntry(
         port: port, operation: operation, call: call.call, key: call.key,
-        operands: (call.operand0, call.operand1, call.operand2, call.operand3, call.operand4)),
+        operand0: call.operand0, operand1: call.operand1, operand2: call.operand2,
+        operand3: call.operand3, operand4: call.operand4, started: false),
       ticket: ticket)
     return RingCallOutcome(kind: kind, outcome: .submitted)
   }
@@ -228,7 +277,7 @@ public struct EndpointRingCalls<Context: EndpointRingContext>: PortRingAsyncCall
   /// while parked is not carried out and completes as Cancelled.
   public func carryOut(_ work: PortDeferredWork, port: UInt64) {
     let ticket = work.operands.0
-    guard let entry = operations.entries[ticket], entry.port == port,
+    guard let entry = operations.entry(ticket: ticket), entry.port == port,
       entry.operation == work.operation, !entry.started
     else { return }
     // A cancellation may have come between the drain taking this work and
@@ -245,7 +294,7 @@ public struct EndpointRingCalls<Context: EndpointRingContext>: PortRingAsyncCall
       if woken != 0 { context.wakeRingPort(port, count: woken) }
       return
     }
-    operations.entries[ticket]?.started = true
+    operations.markStarted(ticket)
     let ring = EndpointRingCallContext(base: context, operations: operations)
     let count = Self.operandCount(of: entry.call) ?? 0
     let operands = [
@@ -271,7 +320,7 @@ public struct EndpointRingCalls<Context: EndpointRingContext>: PortRingAsyncCall
   /// stops using its buffers before the port reports Cancelled.
   public func cancel(port: UInt64, operation: PortOperation) {
     let ticket = operation.attachment
-    guard let entry = operations.entries[ticket], entry.port == port,
+    guard let entry = operations.entry(ticket: ticket), entry.port == port,
       entry.operation == operation, entry.started
     else { return }
     _ = context.worker.cancelOperations(port: ticket, key: entry.key)
@@ -280,9 +329,7 @@ public struct EndpointRingCalls<Context: EndpointRingContext>: PortRingAsyncCall
   /// The port `port` is closed: its operations are withdrawn from the
   /// worker and forgotten. Nothing is posted to a closed port.
   public func portClosed(_ port: UInt64) {
-    guard let tickets = operations.byPort[port] else { return }
-    for ticket in tickets {
-      guard let entry = operations.entries[ticket] else { continue }
+    for (ticket, entry) in operations.entries(ofPort: port) {
       if entry.started { _ = context.worker.cancelOperations(port: ticket, key: entry.key) }
       _ = operations.remove(ticket)
     }

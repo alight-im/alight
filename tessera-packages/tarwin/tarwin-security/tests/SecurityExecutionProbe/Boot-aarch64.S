@@ -18,6 +18,8 @@
 .set VALUE, 32
 .set GADGET, 40
 .set GUARD, 48
+.set PROBE_KERNEL_IA_LO, 0x6b1d9f0c35a7e284
+.set PROBE_KERNEL_IA_HI, 0xd2c4583e91f7a06b
 
 .macro state register
     adrp \register, probe_state
@@ -43,9 +45,9 @@ _start:
     isb
     /* Kernel IA key and PACIA/AUTIA on before any protected prologue runs,
      * so a return address signed on entry authenticates on exit. */
-    ldr x0, =0x6b1d9f0c35a7e284
+    ldr x0, =PROBE_KERNEL_IA_LO
     msr apiakeylo_el1, x0
-    ldr x0, =0xd2c4583e91f7a06b
+    ldr x0, =PROBE_KERNEL_IA_HI
     msr apiakeyhi_el1, x0
     mrs x0, sctlr_el2
     orr x0, x0, #(1 << 31)      /* EnIA */
@@ -240,6 +242,26 @@ probe_sign_slot:
     orr x10, x10, x1, lsl #48
     pacia x9, x10
     str x9, [x0]
+    ret
+
+/* uint64_t probe_kernel_ia_matches(): whether the host IA pair is exactly
+ * the one installed before any protected prologue ran. */
+.balign 16
+.globl probe_kernel_ia_matches
+probe_kernel_ia_matches:
+    bti c
+    mrs x1, apiakeylo_el1
+    ldr x2, =PROBE_KERNEL_IA_LO
+    cmp x1, x2
+    b.ne .Lkernel_ia_mismatch
+    mrs x1, apiakeyhi_el1
+    ldr x2, =PROBE_KERNEL_IA_HI
+    cmp x1, x2
+    b.ne .Lkernel_ia_mismatch
+    mov x0, #1
+    ret
+.Lkernel_ia_mismatch:
+    mov x0, #0
     ret
 
 /* uint64_t probe_try(routine, a, b): run one routine below.  Returns 0 when
@@ -477,13 +499,15 @@ symbols:
     .quad probe_tables_start, probe_tables_end, probe_alias_table
     .quad probe_user_data, probe_user_code, probe_spare, probe_image_end
     .quad gadget, routine_landing, probe_scratch, probe_image_end
-    .quad probe_protected, probe_keyed, probe_port_state
+    .quad probe_protected, probe_keyed, probe_port_state, probe_process_keys
 
 .section .bss,"aw",%nobits
 .balign 16
 probe_state: .skip 56
 .balign 16
 probe_scratch: .skip 32
+.balign 16
+probe_process_keys: .skip 16
 .balign 16
 probe_stack_bottom: .skip 262144
 probe_stack_top:

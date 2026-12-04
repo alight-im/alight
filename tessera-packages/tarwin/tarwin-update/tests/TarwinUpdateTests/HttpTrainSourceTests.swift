@@ -35,6 +35,8 @@ final class ModelTrainServer: TrainConnection {
   /// When set, the complete length announced in `Content-Range`; text that
   /// does not parse as one makes the response malformed.
   var contentRangeTotal: String?
+  /// Say `Content-Range` twice, as a malformed server does.
+  var duplicateContentRange = false
   /// Refuse connections.
   var down = false
   /// Field names in lower case, with padding around values.
@@ -151,6 +153,7 @@ final class ModelTrainServer: TrainConnection {
         body = Array(object[from...to])
         let total = contentRangeTotal ?? "\(object.count)"
         head = "HTTP/1.1 206 Partial Content\r\n" + field("Content-Range", "bytes \(from)-\(to)/\(total)")
+        if duplicateContentRange { head += field("Content-Range", "bytes \(from)-\(to)/\(total)") }
       }
       if chunked {
         head += field("Transfer-Encoding", "chunked")
@@ -468,6 +471,15 @@ final class HttpSource {
     unknown.contentRangeTotal = "*"
     let http = HttpSource(unknown, slot: fixture.decoded.slot)
     #expect(http.read(.bootSet, at: 16, count: 64) == Array(fixture.bootSet[16..<80]))
+  }
+
+  @Test func aSecondContentRangeFieldIsMalformed() {
+    let fixture = makeFixture()
+    let server = ModelTrainServer(fixture)
+    server.duplicateContentRange = true
+    let http = HttpSource(server, slot: fixture.decoded.slot)
+    #expect(http.read(.bootSet, at: 16, count: 64) == nil)
+    #expect(http.source!.lastFailure == .malformedResponse)
   }
 
   @Test func aResponseHeadThatDoesNotFitTheScratchMemoryIsRefusedNotOverrun() {

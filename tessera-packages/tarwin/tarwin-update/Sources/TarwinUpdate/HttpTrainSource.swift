@@ -356,6 +356,7 @@ struct HttpResponseHead {
   var status: UInt16 = 0
   var contentLength: UInt64? = nil
   var range: (first: UInt64, last: UInt64)? = nil
+  private var rangeFieldSeen = false
   /// The server closes the connection after this response.
   var close = false
   /// The body is in a transfer or content coding, so its bytes are not the
@@ -398,7 +399,8 @@ struct HttpResponseHead {
         } else if name == 13, Self.matches(head, line, "content-range") {
           // "bytes first-last/size", or "bytes */size" when the object
           // has no such range.
-          guard to - from > 6, Self.matches(head, from, "bytes ") else { return nil }
+          guard !rangeFieldSeen, to - from > 6, Self.matches(head, from, "bytes ") else { return nil }
+          rangeFieldSeen = true
           if head[from + 6] == 0x2a {
             // "bytes */size": the form a 416 answer takes. The size is still
             // a decimal number that ends with the field.

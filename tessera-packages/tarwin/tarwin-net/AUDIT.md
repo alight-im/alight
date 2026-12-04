@@ -439,7 +439,9 @@ its own reset; `TcpJoinResetTable`, a listener's unsent rejections found
 by tuple and chained by admission, NET-073) and `NetRxLanes` (the
 `InterfaceRxQueue` objects of a multi-queue receive bridge placed in the
 owner's lane storage, with their bridge-wide pin ownership index in owner
-words, NET-078).
+words, NET-078) and `EndpointRingTable` (the endpoint operations taken
+from port rings and not yet completed, one inline record each with a keyed
+ticket index and per-port chains in the owner's words, NET-079).
 
 Not converted: every other file of `Sources/TarwinNet`. The heaviest are
 the pump and the worker (classes holding dictionaries and arrays of

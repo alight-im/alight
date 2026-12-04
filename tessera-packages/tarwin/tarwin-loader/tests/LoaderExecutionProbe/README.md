@@ -49,8 +49,9 @@ count of admission, a refusal, one page-in and each relocation pass
   the aarch64 image has an independent signer. The x64 and rv64 images have
   no data segment, imports or loader records.
 - On aarch64 authenticated relocations are signed with `pacia` under a key
-  the boot code installs, and checked with `autia`. No kernel package
-  provides a `StoragePointerSigner` yet; the probe's is the only one that
-  executes the instruction.
+  the boot code installs, and checked with `autia`. The kernel-facing
+  implementation is `TarwinProcessKeys.ArmProcessKeySigner` over the security
+  ports' process-IA leaf; this probe still uses its own boot-key signer so the
+  loader records are exercised without the process-creation composition.
 - The probe calls the loader entry points directly. Process creation calling
   them in the booted kernel is not covered here.

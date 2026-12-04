@@ -194,5 +194,31 @@ private final class PmemBackend: VirtioPCIBackend {
   }
 
   func writeConfig(offset: Int, width: Int, value: UInt64) -> Bool { false }
+
+  // A stopped machine can carry the queue's position only when no backing
+  // flush is in flight. The completion of one belongs to the host operation
+  // generation that started it; carrying the device-visible bit without that
+  // generation would complete or drop the wrong flush after restore (VM-066).
+  func stoppedState() -> [UInt8]? {
+    guard !flushActive else { return nil }
+    return encodeQueues([pump], master: master)
+  }
+
+  func restoreStoppedState(_ bytes: [UInt8], queues: [SplitQueueLayout]) -> Bool {
+    guard !flushActive, pump == nil,
+      let decoded = decodeQueues(bytes, count: 1, layouts: queues)
+    else { return false }
+    transportStateDidChange()
+    if let position = decoded.queues[0] {
+      guard pin(queue: 0, layout: queues[0]) else {
+        _ = reset()
+        return false
+      }
+      pump?.nextAvail = position.nextAvail
+      pump?.nextUsed = position.nextUsed
+      pump?.broken = position.broken
+    }
+    return setBusMaster(decoded.master)
+  }
 }
 

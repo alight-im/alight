@@ -13,7 +13,7 @@ import TarwinSched
 import TarwinSyscall
 import XCTest
 
-typealias Services = KernelServiceContext<Host.Machine, Memory, ChannelWriteNoPageTransfers>
+typealias Services = KernelServiceContext<Host.Machine, Memory, HostSnapshotTransfers>
 
 /// The synchronous calls of one kernel thread, composed over the kernel's
 /// service context the way a kernel composes them. Each thread slot has its
@@ -33,7 +33,7 @@ struct ServiceThread {
     let context = Services(
       calls: rig.host.context(process, thread: slot, objectWait: true),
       services: UnsafePointer(rig.services), areas: rig.areas, memory: Memory(host: rig.host),
-      transfers: ChannelWriteNoPageTransfers())
+      transfers: HostSnapshotTransfers(host: rig.host))
     calls = BlockingChannelCalls(context: context)
     receives = ServiceReceiveCalls(context: context)
     replies = ServiceReplyCalls(context: context)
@@ -150,8 +150,11 @@ final class ServiceWorld {
   let client: UnsafeMutablePointer<ProcessCallState>
   let server: UnsafeMutablePointer<ProcessCallState>
 
-  init(cpus: Int = 1, channels: Int = 8, bindings: Int = 8, queued: Int = 8) {
-    host = Host(channels: channels, messages: 4, queueBytes: 1024, userWords: 8 * 512)
+  init(
+    cpus: Int = 1, channels: Int = 8, bindings: Int = 8, queued: Int = 8,
+    userWords: Int = 8 * 512, queueBytes: Int = 1024
+  ) {
+    host = Host(channels: channels, messages: 4, queueBytes: queueBytes, userWords: userWords)
     rig = ServiceRig(host: host, cpus: cpus, bindings: bindings, queued: queued)
     client = host.process(handles: 16)
     server = host.process(handles: 16)
@@ -263,6 +266,49 @@ final class ServiceContextTests: XCTestCase {
     // reply, and the server runs on once the client is done: nothing else.
     XCTAssertEqual(rig.ran(on: 0), [1, 2, 1, 2, 1])
     XCTAssertEqual(rig.services.pointee.queuedCount, 0)
+  }
+
+  func testLargeAlignedCallsAndRepliesAreSnapshottedWithoutAPayloadPrecapture() {
+    let world = ServiceWorld(userWords: 24 * 512, queueBytes: 32 * 1024)
+    let rig = world.rig
+    let channel = world.channel()
+    let count = 16 * 1024
+    let request = serviceWire(9, response: false, byteCount: count, fill: 41)
+    let answer = serviceWire(9, response: true, byteCount: count, fill: 87)
+    let requestOffset = 0x8000
+    let replyOffset = 0xC000
+    func userAddress(_ offset: Int) -> UInt64 { Host.userBase + UInt64(offset) }
+    func write(_ bytes: [UInt8], at offset: Int) {
+      let base = UnsafeMutableRawPointer(world.host.words) + offset
+      for (index, byte) in bytes.enumerated() {
+        base.storeBytes(of: byte, toByteOffset: index, as: UInt8.self)
+      }
+    }
+    write(request, at: requestOffset)
+    write(answer, at: replyOffset)
+    let scratch = userAddress(1024)
+
+    let running = rig.thread(client, on: 0, qos: SchedClass.background) {
+      var thread = ServiceThread(rig, world.client, slot: self.client)
+      // Both calls are rejected after capture: no service is bound yet, and the
+      // reply names no live transaction. The capture shape being checked is
+      // before either lookup.
+      let invalid = channel.a
+      let call = thread.calls.call(
+        TarwinCall.channelCall,
+        [
+          invalid, userAddress(requestOffset), UInt64(count), scratch, 0,
+          userAddress(0x10000), UInt64(count), scratch, 0, UInt64.max, 0, 0,
+        ])
+      let reply = thread.replies.call(
+        TarwinCall.serviceReply,
+        [invalid, 9, userAddress(replyOffset), UInt64(count), scratch, 0])
+      return (call.status, reply.status)
+    }
+    guard let result = running.result() else { return }
+    XCTAssertNotEqual(result.0, 0)
+    XCTAssertNotEqual(result.1, 0)
+    XCTAssertFalse(world.host.payloadCaptures().contains(count))
   }
 
   func testACallWithNoReceiverWaitsAndItsServerInheritsTheCallersClass() {

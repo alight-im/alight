@@ -408,73 +408,106 @@ extension KernelServiceContext: BlockingChannelCallCaller {
     let buffers = self.buffers
     let routed = self.transfers
     var serviceTransfers = self.transfers
+    defer { self.transfers = serviceTransfers }
     var start = BlockingCallStart.failed(code: 1)
     var notify: UInt32? = nil
+    let requestByteCount = parameters.requestByteCount <= UInt64(Int.max)
+      ? Int(parameters.requestByteCount) : 0
+    guard
+      let byteSpan = userSpan(
+        parameters.requestAddress, parameters.requestByteCount, within: memory.userRange)
+    else {
+      settle()
+      return .failed(code: 1)
+    }
+    let copyOnWrite = channelCopyOnWriteEligible(
+      address: parameters.requestAddress, byteCount: requestByteCount,
+      pageSize: serviceTransfers.pageSize)
+    // A payload carried copy-on-write is not first copied into capture
+    // storage. Its wire header alone is read for routing, exactly as the
+    // asynchronous call path does; the pages themselves are captured by the
+    // transfer owner inside the channel write.
+    var head: (UInt64, UInt64, UInt64) = (0, 0, 0)
+    if copyOnWrite {
+      let read = withUnsafeMutableBytes(of: &head) { raw in
+        unsafe calls.readWords(
+          from: parameters.requestAddress, into: raw.bindMemory(to: UInt64.self))
+      }
+      guard read else {
+        settle()
+        return .failed(code: 1)
+      }
+    }
     let captured = unsafe memory.withCaptured(
       names: parameters.requestHandlesAddress..<parameters.requestHandlesAddress
         + parameters.requestHandleCount * 8,
-      bytes: parameters.requestAddress..<parameters.requestAddress + parameters.requestByteCount
+      bytes: copyOnWrite ? nil : byteSpan
     ) { names, bytes in
-      guard let bytes = unsafe bytes else { return done() }
-      let requestByteCount = parameters.requestByteCount <= UInt64(Int.max)
-        ? Int(parameters.requestByteCount) : 0
-      let copyOnWriteAddress = channelCopyOnWriteEligible(
-        address: parameters.requestAddress, byteCount: requestByteCount,
-        pageSize: serviceTransfers.pageSize) ? parameters.requestAddress : nil
-      let message = unsafe ServiceMessage(
-        bytes: bytes, names: names, copyOnWriteAddress: copyOnWriteAddress)
-      _ = machine.onCPU(deadline: .max) { cpu, index in
-        calls.withWriter { table, lifecycle in
-          // A thread that still owes itself a retained request (IP-080) has
-          // its message area in use: a reply could not be delivered there.
-          guard
-            unsafe !Self.owesRequest(areas, slot, services, index, &lifecycle)
-          else {
-            start = .failed(code: 23)
-            return
-          }
-          let (found, code) = unsafe Self.end(
-            channel, need: TarwinRights.read | TarwinRights.write, table, &lifecycle)
-          guard let header = unsafe found else {
-            start = .failed(code: code)
-            return
-          }
-          guard unsafe header.pointee.retainIfLive() else {
-            start = .failed(code: 2)
-            return
-          }
-          let started = unsafe channels.pointee.withPair(header, writer: buffers) {
-            pair -> KernelServiceStart in
-            guard let end = unsafe pair.end(of: header) else { return .failed(code: 2) }
-            let started = unsafe services.pointee.startCall(
-              pair: &pair, from: end, caller: machine.thread, deadline: deadline,
-              message: message, output: output, sender: &table, peer: nil,
-              transfers: &serviceTransfers, cpu: &cpu, on: index,
-              now: machine.monotonic(), invalidate: { lifecycle.invalidate($0) },
-              retire: { unsafe lifecycle.retire($0) },
-              notify: { unsafe publishChannelSignals(objects, machine, $0) })
-            unsafe Self.route(
-              routing, &pair, objects, machine, routed, retire: { unsafe lifecycle.retire($0) })
-            return started
-          }
-          switch started {
-          case .started(let how, let service, let other):
-            unsafe state.pointee.endpoint = header
-            unsafe state.pointee.service = service
-            unsafe state.pointee.behind = false
-            start = how
-            notify = other
-          case .failed(let code):
-            start = .failed(code: code)
-            unsafe Self.release(header, &lifecycle)
-          case nil:
-            start = .failed(code: 2)
-            unsafe Self.release(header, &lifecycle)
-          }
+      withUnsafeBytes(of: &head) { headerBytes in
+        let messageBytes: UnsafeRawBufferPointer
+        if copyOnWrite {
+          messageBytes = headerBytes
+        } else {
+          guard let capturedBytes = unsafe bytes else { return done() }
+          messageBytes = capturedBytes
         }
-        if let notify { machine.notifyService(cpu: notify) }
+        let message = unsafe ServiceMessage(
+          bytes: messageBytes, names: names,
+          copyOnWriteAddress: copyOnWrite ? parameters.requestAddress : nil,
+          byteCount: requestByteCount)
+        _ = machine.onCPU(deadline: .max) { cpu, index in
+          calls.withWriter { table, lifecycle in
+            // A thread that still owes itself a retained request (IP-080) has
+            // its message area in use: a reply could not be delivered there.
+            guard
+              unsafe !Self.owesRequest(areas, slot, services, index, &lifecycle)
+            else {
+              start = .failed(code: 23)
+              return
+            }
+            let (found, code) = unsafe Self.end(
+              channel, need: TarwinRights.read | TarwinRights.write, table, &lifecycle)
+            guard let header = unsafe found else {
+              start = .failed(code: code)
+              return
+            }
+            guard unsafe header.pointee.retainIfLive() else {
+              start = .failed(code: 2)
+              return
+            }
+            let started = unsafe channels.pointee.withPair(header, writer: buffers) {
+              pair -> KernelServiceStart in
+              guard let end = unsafe pair.end(of: header) else { return .failed(code: 2) }
+              let started = unsafe services.pointee.startCall(
+                pair: &pair, from: end, caller: machine.thread, deadline: deadline,
+                message: message, output: output, sender: &table, peer: nil,
+                transfers: &serviceTransfers, cpu: &cpu, on: index,
+                now: machine.monotonic(), invalidate: { lifecycle.invalidate($0) },
+                retire: { unsafe lifecycle.retire($0) },
+                notify: { unsafe publishChannelSignals(objects, machine, $0) })
+              unsafe Self.route(
+                routing, &pair, objects, machine, routed, retire: { unsafe lifecycle.retire($0) })
+              return started
+            }
+            switch started {
+            case .started(let how, let service, let other):
+              unsafe state.pointee.endpoint = header
+              unsafe state.pointee.service = service
+              unsafe state.pointee.behind = false
+              start = how
+              notify = other
+            case .failed(let code):
+              start = .failed(code: code)
+              unsafe Self.release(header, &lifecycle)
+            case nil:
+              start = .failed(code: 2)
+              unsafe Self.release(header, &lifecycle)
+            }
+          }
+          if let notify { machine.notifyService(cpu: notify) }
+        }
+        return done()
       }
-      return done()
     }
     if captured == nil { start = .failed(code: 1) }
     settle()
@@ -677,6 +710,7 @@ extension KernelServiceContext: ServiceReceiveContext {
     let buffers = self.buffers
     let routed = self.transfers
     var serviceTransfers = self.transfers
+    defer { self.transfers = serviceTransfers }
     var outcome: ServiceReceiveOutcome? = nil
     let written = unsafe memory.withWritable(
       bytes: request..<request + requestCapacity,
@@ -686,18 +720,38 @@ extension KernelServiceContext: ServiceReceiveContext {
       var parkedResume: ServiceResume? = nil
       if let replying {
         replyFailure = .invalidArgument
+        let replyByteCount = replying.byteCount <= UInt64(Int.max) ? Int(replying.byteCount) : 0
+        guard
+          let byteSpan = userSpan(
+            replying.bytes, replying.byteCount, within: input.userRange)
+        else { return done() }
+        let copyOnWrite = channelCopyOnWriteEligible(
+          address: replying.bytes, byteCount: replyByteCount,
+          pageSize: serviceTransfers.pageSize)
+        var head: (UInt64, UInt64, UInt64) = (0, 0, 0)
+        if copyOnWrite {
+          let read = withUnsafeMutableBytes(of: &head) { raw in
+            unsafe calls.readWords(from: replying.bytes, into: raw.bindMemory(to: UInt64.self))
+          }
+          guard read else { return done() }
+        }
         _ = unsafe input.withCaptured(
           names: replying.handles..<replying.handles + UInt64(replying.handleCount) * 8,
-          bytes: replying.bytes..<replying.bytes + replying.byteCount
+          bytes: copyOnWrite ? nil : byteSpan
         ) { replyNames, replyBytes in
-          guard let replyBytes = unsafe replyBytes else { return done() }
-          let replyByteCount = replying.byteCount <= UInt64(Int.max) ? Int(replying.byteCount) : 0
-          let copyOnWriteAddress = channelCopyOnWriteEligible(
-            address: replying.bytes, byteCount: replyByteCount,
-            pageSize: serviceTransfers.pageSize) ? replying.bytes : nil
-          let message = unsafe ServiceMessage(
-            bytes: replyBytes, names: replyNames, copyOnWriteAddress: copyOnWriteAddress)
-          var parked = false
+          withUnsafeBytes(of: &head) { headerBytes in
+            let messageBytes: UnsafeRawBufferPointer
+            if copyOnWrite {
+              messageBytes = headerBytes
+            } else {
+              guard let capturedBytes = unsafe replyBytes else { return done() }
+              messageBytes = capturedBytes
+            }
+            let message = unsafe ServiceMessage(
+              bytes: messageBytes, names: replyNames,
+              copyOnWriteAddress: copyOnWrite ? replying.bytes : nil,
+              byteCount: replyByteCount)
+            var parked = false
           let (_, resume) = machine.onCPU(deadline: .max) { cpu, index in
             calls.withWriter { table, lifecycle in
               // Both halves' rights, before anything is replied.
@@ -745,8 +799,9 @@ extension KernelServiceContext: ServiceReceiveContext {
               }
             }
           }
-          if parked { parkedResume = resume }
-          return done()
+            if parked { parkedResume = resume }
+            return done()
+          }
         }
         guard replyFailure == nil else { return done() }
       }
@@ -955,49 +1010,74 @@ extension KernelServiceContext: ServiceReplyContext {
     let buffers = self.buffers
     let routed = self.transfers
     var serviceTransfers = self.transfers
+    defer { self.transfers = serviceTransfers }
     var outcome = ServiceReplyOutcome.failed(.invalidArgument)
+    let responseByteCount = responseCount <= UInt64(Int.max) ? Int(responseCount) : 0
+    guard let byteSpan = userSpan(response, responseCount, within: memory.userRange) else {
+      settle()
+      return .failed(.invalidArgument)
+    }
+    let copyOnWrite = channelCopyOnWriteEligible(
+      address: response, byteCount: responseByteCount,
+      pageSize: serviceTransfers.pageSize)
+    var head: (UInt64, UInt64, UInt64) = (0, 0, 0)
+    if copyOnWrite {
+      let read = withUnsafeMutableBytes(of: &head) { raw in
+        unsafe calls.readWords(from: response, into: raw.bindMemory(to: UInt64.self))
+      }
+      guard read else {
+        settle()
+        return .failed(.invalidArgument)
+      }
+    }
     let captured = unsafe memory.withCaptured(
       names: responseHandles..<responseHandles + UInt64(responseHandleCount) * 8,
-      bytes: response..<response + responseCount
+      bytes: copyOnWrite ? nil : byteSpan
     ) { names, bytes in
-      guard let bytes = unsafe bytes else { return done() }
-      let responseByteCount = responseCount <= UInt64(Int.max) ? Int(responseCount) : 0
-      let copyOnWriteAddress = channelCopyOnWriteEligible(
-        address: response, byteCount: responseByteCount,
-        pageSize: serviceTransfers.pageSize) ? response : nil
-      let message = unsafe ServiceMessage(
-        bytes: bytes, names: names, copyOnWriteAddress: copyOnWriteAddress)
-      _ = machine.onCPU(deadline: .max) { cpu, index in
-        calls.withWriter { table, lifecycle in
-          let (found, code) = unsafe Self.end(channel, need: TarwinRights.write, table, &lifecycle)
-          guard let header = unsafe found else {
-            outcome = .failed(Self.error(code))
-            return
-          }
-          let replied = unsafe channels.pointee.withPair(header, writer: buffers) { pair in
-            defer {
-              unsafe Self.route(
-                routing, &pair, objects, machine, routed, retire: { unsafe lifecycle.retire($0) })
+      withUnsafeBytes(of: &head) { headerBytes in
+        let messageBytes: UnsafeRawBufferPointer
+        if copyOnWrite {
+          messageBytes = headerBytes
+        } else {
+          guard let capturedBytes = unsafe bytes else { return done() }
+          messageBytes = capturedBytes
+        }
+        let message = unsafe ServiceMessage(
+          bytes: messageBytes, names: names,
+          copyOnWriteAddress: copyOnWrite ? response : nil,
+          byteCount: responseByteCount)
+        _ = machine.onCPU(deadline: .max) { cpu, index in
+          calls.withWriter { table, lifecycle in
+            let (found, code) = unsafe Self.end(channel, need: TarwinRights.write, table, &lifecycle)
+            guard let header = unsafe found else {
+              outcome = .failed(Self.error(code))
+              return
             }
-            return unsafe services.pointee.reply(
-              endpoint: header, pair: &pair, transaction: transaction, message: message,
-              sender: &table, receiver: nil, transfers: &serviceTransfers,
-              cpu: &cpu, on: index, now: machine.monotonic(),
-              invalidate: { lifecycle.invalidate($0) }, retire: { unsafe lifecycle.retire($0) },
-              notify: { unsafe publishChannelSignals(objects, machine, $0) })
-          }
-          switch replied {
-          case .switched, .switchedAndParked, .queued: outcome = .replied
-          case .notFound: outcome = .failed(.notFound)
-          case .rejected: outcome = .failed(.invalidArgument)
-          case .wouldBlock: outcome = .failed(.shouldWait)
-          case .failed(let status): outcome = .failed(serviceError(status))
-          case .inconsistent: outcome = .failed(.internalError)
-          case nil: outcome = .failed(.invalidHandle)
+            let replied = unsafe channels.pointee.withPair(header, writer: buffers) { pair in
+              defer {
+                unsafe Self.route(
+                  routing, &pair, objects, machine, routed, retire: { unsafe lifecycle.retire($0) })
+              }
+              return unsafe services.pointee.reply(
+                endpoint: header, pair: &pair, transaction: transaction, message: message,
+                sender: &table, receiver: nil, transfers: &serviceTransfers,
+                cpu: &cpu, on: index, now: machine.monotonic(),
+                invalidate: { lifecycle.invalidate($0) }, retire: { unsafe lifecycle.retire($0) },
+                notify: { unsafe publishChannelSignals(objects, machine, $0) })
+            }
+            switch replied {
+            case .switched, .switchedAndParked, .queued: outcome = .replied
+            case .notFound: outcome = .failed(.notFound)
+            case .rejected: outcome = .failed(.invalidArgument)
+            case .wouldBlock: outcome = .failed(.shouldWait)
+            case .failed(let status): outcome = .failed(serviceError(status))
+            case .inconsistent: outcome = .failed(.internalError)
+            case nil: outcome = .failed(.invalidHandle)
+            }
           }
         }
+        return done()
       }
-      return done()
     }
     if captured == nil { outcome = .failed(.invalidArgument) }
     self.calls = calls
