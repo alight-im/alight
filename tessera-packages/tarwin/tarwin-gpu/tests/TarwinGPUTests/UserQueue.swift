@@ -47,8 +47,8 @@ final class UserQueueTests: XCTestCase {
 
   func testSystemSubmissionAndCompletionBindingsValidateExactComposition() {
     accounting(
-      entitlements: TarwinEntitlement.ember(0)!,
-      executableEntitlements: TarwinEntitlement.ember(0)!) { client, driver, tree, child, sibling, _ in
+      entitlements: TarwinEntitlement.kmetal(0)!,
+      executableEntitlements: TarwinEntitlement.kmetal(0)!) { client, driver, tree, child, sibling, _ in
       guard case .installed(let name) = driver.install(client.header, rights: 0x200) else {
         return XCTFail()
       }
@@ -247,8 +247,8 @@ final class UserQueueTests: XCTestCase {
 
   func testDeviceLocalQueueRequiresChargedCpuVisibleApertureObject() {
     accounting(
-      entitlements: TarwinEntitlement.ember(0)!,
-      executableEntitlements: TarwinEntitlement.ember(0)!) { client, driver, tree, _, _, _ in
+      entitlements: TarwinEntitlement.kmetal(0)!,
+      executableEntitlements: TarwinEntitlement.kmetal(0)!) { client, driver, tree, _, _, _ in
       guard case .installed(let name) = driver.install(client.header, rights: 0x200) else {
         return XCTFail()
       }

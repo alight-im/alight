@@ -2,8 +2,8 @@ import TarwinGPU
 import TarwinObject
 import XCTest
 
-private func emberBit(_ index: UInt32) -> UInt64 {
-  guard let bit = TarwinEntitlement.ember(index) else { fatalError("bad entitlement") }
+private func kmetalBit(_ index: UInt32) -> UInt64 {
+  guard let bit = TarwinEntitlement.kmetal(index) else { fatalError("bad entitlement") }
   return bit
 }
 
@@ -46,7 +46,7 @@ final class GpuResourceTests: XCTestCase {
   }
 
   func testBufferAdmissionComposesChargeContextUsageAndExactRemoval() {
-    let render = emberBit(0)
+    let render = kmetalBit(0)
     accounting(entitlements: render, executableEntitlements: render) {
       client, driver, tree, child, _, _ in
       guard case .installed(let name) = driver.install(client.header, rights: 0x200) else {
@@ -156,7 +156,7 @@ final class GpuResourceTests: XCTestCase {
   }
 
   func testForeignContextAndUnchargedOrDeviceLocalUnboundAllocationAreDenied() {
-    let render = emberBit(0)
+    let render = kmetalBit(0)
     accounting(entitlements: render, executableEntitlements: render) {
       client, driver, tree, _, _, _ in
       guard case .installed(let name) = driver.install(client.header, rights: 0x200) else {
@@ -260,9 +260,9 @@ final class GpuResourceTests: XCTestCase {
     XCTAssertTrue(
       GpuResourceUsage.validClassAuthority(
         GpuResourceUsage.scanout, operations: GpuOperationClass.render))
-    let render = emberBit(0)
-    let decode = emberBit(2)
-    let protected = emberBit(4)
+    let render = kmetalBit(0)
+    let decode = kmetalBit(2)
+    let protected = kmetalBit(4)
     let all = render | decode | protected
     accounting(entitlements: all, executableEntitlements: all) {
       client, driver, tree, _, _, _ in

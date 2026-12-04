@@ -30,7 +30,7 @@ final class MediatedQueueTests: XCTestCase {
       inout ProcessExecution, inout JobTree
     ) -> ContextBody
   ) -> ContextBody? {
-    guard let render = TarwinEntitlement.ember(0) else { return nil }
+    guard let render = TarwinEntitlement.kmetal(0) else { return nil }
     var result: ContextBody?
     accounting(entitlements: render, executableEntitlements: render) {
       client, driver, tree, _, _, _ in
@@ -83,7 +83,7 @@ final class MediatedQueueTests: XCTestCase {
   }
 
   func testQueueGeometryAndOperationAdmissionAreExact() {
-    guard let render = TarwinEntitlement.ember(0) else {
+    guard let render = TarwinEntitlement.kmetal(0) else {
       XCTFail("render entitlement bit missing")
       return
     }
@@ -268,7 +268,7 @@ final class MediatedQueueTests: XCTestCase {
   }
 
   func testTightenedJobCeilingStopsNewMediatedSubmission() {
-    guard let render = TarwinEntitlement.ember(0) else {
+    guard let render = TarwinEntitlement.kmetal(0) else {
       XCTFail("render entitlement bit missing")
       return
     }

@@ -111,7 +111,7 @@ final class GpuProgramTests: XCTestCase {
   }
 
   func testUseFollowsLiveEntitlementsAndRemovalIsDrainGated() {
-    guard let render = TarwinEntitlement.ember(0), let compute = TarwinEntitlement.ember(1)
+    guard let render = TarwinEntitlement.kmetal(0), let compute = TarwinEntitlement.kmetal(1)
     else { return XCTFail() }
     protectedPresentationFixture(operations: both, entitlements: render | compute) {
       client, tree, child, adapter, context, _, _, _, allocation in

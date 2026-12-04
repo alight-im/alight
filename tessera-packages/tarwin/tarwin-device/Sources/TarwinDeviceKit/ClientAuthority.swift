@@ -60,9 +60,9 @@ public enum FamilyClientPrincipal: Equatable, Sendable {
   case kernel
   /// A system service whose process identity has already been authenticated.
   case systemService(SystemServiceIdentity)
-  /// A process connecting through Ember. Ember's own entitlement check is a
+  /// A process connecting through KMetal. KMetal's own entitlement check is a
   /// required input, not an optional manager policy (section 18.4).
-  case ember(entitlementSatisfied: Bool)
+  case kmetal(entitlementSatisfied: Bool)
   /// Another driver using a bus or platform family. The manager knows whether
   /// the driver's manifest declared that family in `uses` and the launch-time
   /// endpoint grant covered it.
@@ -76,7 +76,7 @@ public enum FamilyClientPrincipal: Equatable, Sendable {
 enum FamilyConnectionRule: Equatable {
   case kernelOnly
   case systemService(SystemServiceIdentity)
-  case ember
+  case kmetal
   case driverOnly
   case applicationDeviceAccess
   case driverOrApplicationDeviceAccess
@@ -116,7 +116,7 @@ public enum FamilyAuthority {
     case "Printer": return .systemService(.print)
 
     case "Gpu", "Npu", "VideoEngine":
-      return .ember
+      return .kmetal
 
     case "I2C", "I3C", "SPI", "UART", "GPIO", "SDIO",
       "Clock", "Regulator", "Reset", "PinControl", "PowerDomain", "Interconnect",
@@ -135,7 +135,7 @@ public enum FamilyAuthority {
 
   /// Whether any driver may consume this family through `DriverContext.connect`.
   /// Bus/platform families are driver-only, while `UsbDevice` is both a driver
-  /// family and an application device-access family. System-service, Ember,
+  /// family and an application device-access family. System-service, KMetal,
   /// kernel-only and unknown families are never driver-consumable authority,
   /// even if a malicious or malformed manifest names them in `uses`.
   public static func admitsDriverUse(_ family: String) -> Bool {
@@ -143,7 +143,7 @@ public enum FamilyAuthority {
     switch rule {
     case .driverOnly, .driverOrApplicationDeviceAccess:
       return true
-    case .kernelOnly, .systemService, .ember, .applicationDeviceAccess:
+    case .kernelOnly, .systemService, .kmetal, .applicationDeviceAccess:
       return false
     }
   }
@@ -163,7 +163,7 @@ public enum FamilyAuthority {
     case (.systemService(let required), .systemService(let actual)):
       allowed = required == actual
 
-    case (.ember, .ember(let entitlementSatisfied)):
+    case (.kmetal, .kmetal(let entitlementSatisfied)):
       allowed = entitlementSatisfied
 
     case (.driverOnly, .driver(let declaredUse)):
