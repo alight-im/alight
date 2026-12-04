@@ -318,7 +318,7 @@ extension ServiceWaiters where CPU: ~Copyable {
     parking: inout ServiceParking, on cpuIndex: UInt32, direct: Bool = true
   ) -> ServiceRoutedSubmission<CPU> {
     withUnsafeMutablePointer(to: &receiver) {
-      submitCall(
+      unsafe submitCall(
         service: service, pair: &pair, from: end, transaction: transaction, deadline: deadline,
         now: now, cpu: &cpu, message: message, replyTo: area, sender: &sender, peer: $0,
         invalidate: invalidate, retire: retire, notify: notify, parking: &parking,
@@ -336,7 +336,7 @@ extension ServiceWaiters where CPU: ~Copyable {
     parking: inout ServiceParking, on cpuIndex: UInt32, direct: Bool = true
   ) -> ServiceRoutedSubmission<CPU> {
     var transfers = NoServicePageTransfers()
-    return submitCall(
+    return unsafe submitCall(
       service: service, pair: &pair, from: end, transaction: transaction, deadline: deadline,
       now: now, cpu: &cpu, message: message, replyTo: area, sender: &sender, peer: peer,
       transfers: &transfers, invalidate: invalidate, retire: retire, notify: notify,
@@ -354,7 +354,7 @@ extension ServiceWaiters where CPU: ~Copyable {
     parking: inout ServiceParking, on cpuIndex: UInt32, direct: Bool = true
   ) -> ServiceRoutedSubmission<CPU> {
     let before = count
-    let submission = submitCall(
+    let submission = unsafe submitCall(
       service: service, pair: &pair, from: end, transaction: transaction, deadline: deadline,
       now: now, cpu: &cpu, message: message, replyTo: area, sender: &sender,
       peer: peer, transfers: &transfers, invalidate: invalidate, retire: retire, notify: notify,
@@ -416,7 +416,7 @@ extension ActiveServiceCalls where CPU: ~Copyable {
     parking: inout ServiceParking, on cpuIndex: UInt32, direct: Bool = true
   ) -> (TrackedServiceSubmission, ServiceQueuedWake) {
     withUnsafeMutablePointer(to: &receiver) {
-      submitTracked(
+      unsafe submitTracked(
         service: service, pair: &pair, from: end, transaction: transaction, deadline: deadline,
         now: now, cpu: &cpu, waiters: &waiters, message: message, replyTo: area,
         sender: &sender, peer: $0, invalidate: invalidate, retire: retire, notify: notify,
@@ -435,7 +435,7 @@ extension ActiveServiceCalls where CPU: ~Copyable {
     parking: inout ServiceParking, on cpuIndex: UInt32, direct: Bool = true
   ) -> (TrackedServiceSubmission, ServiceQueuedWake) {
     var transfers = NoServicePageTransfers()
-    return submitTracked(
+    return unsafe submitTracked(
       service: service, pair: &pair, from: end, transaction: transaction, deadline: deadline,
       now: now, cpu: &cpu, waiters: &waiters, message: message, replyTo: area,
       sender: &sender, peer: peer, transfers: &transfers,
@@ -458,7 +458,7 @@ extension ActiveServiceCalls where CPU: ~Copyable {
     case .duplicate: return (.duplicate, .none)
     case .noSpace: return (.noSpace, .none)
     case .reserved(let reservation):
-      let submission = waiters.submitCall(
+      let submission = unsafe waiters.submitCall(
         service: service, pair: &pair, from: end,
         transaction: transaction, deadline: deadline, now: now, cpu: &cpu,
         message: message, replyTo: area, sender: &sender, peer: peer,

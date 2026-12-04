@@ -4,6 +4,7 @@ import TarwinObject
 /// Kernel-private immutable input and pinned, disjoint per-thread output.
 /// Handle names must already be captured in the thread's register-save area,
 /// not a writable user alias. Both table writers are held in process order.
+@safe
 public struct ServiceMessage {
   /// The immutable bytes the caller captured. For a message whose payload is
   /// carried by the §16.1 copy-on-write snapshot this is at least the wire
@@ -21,8 +22,8 @@ public struct ServiceMessage {
     bytes: UnsafeRawBufferPointer, names: UnsafeBufferPointer<UInt64>,
     copyOnWriteAddress: UInt64? = nil, byteCount: Int? = nil
   ) {
-    self.bytes = bytes
-    self.names = names
+    unsafe self.bytes = unsafe bytes
+    unsafe self.names = unsafe names
     self.byteCount = byteCount ?? bytes.count
     self.copyOnWriteAddress = copyOnWriteAddress
   }
@@ -32,7 +33,7 @@ public struct ServiceMessage {
     invalidate: (UInt64) -> Void
   ) -> Bool {
     withUnsafeMutablePointer(to: &receiver) {
-      deliver(to: area, sender: &sender, peer: $0, invalidate: invalidate)
+      unsafe deliver(to: area, sender: &sender, peer: $0, invalidate: invalidate)
     }
   }
 
@@ -44,52 +45,53 @@ public struct ServiceMessage {
     to area: ServiceArea, sender: inout HandleTable, peer: UnsafeMutablePointer<HandleTable>?,
     invalidate: (UInt64) -> Void
   ) -> Bool {
-    guard byteCount == bytes.count, byteCount <= 128, names.count <= 4,
-      byteCount <= area.bytes.count, names.count <= area.names.count
+    guard unsafe byteCount == bytes.count, byteCount <= 128, unsafe names.count <= 4,
+      unsafe byteCount <= area.bytes.count, unsafe names.count <= area.names.count
     else { return false }
-    if let peer {
-      guard peer.pointee.owns(area.table), peer.pointee.freeCount >= names.count else {
+    if let peer = unsafe peer {
+      guard unsafe peer.pointee.owns(area.table), unsafe peer.pointee.freeCount >= names.count else {
         return false
       }
       var i = 0
       guard
-        case .allowed = sender.moveForChannel(
+        case .allowed = unsafe sender.moveForChannel(
           names, invalidate: invalidate,
           take: { (g: consuming ObjectGrant) in
-            guard case .installed(let name) = peer.pointee.installMoved(g) else {
+            guard case .installed(let name) = unsafe peer.pointee.installMoved(g) else {
               preconditionFailure("receiver table changed under writer lock")
             }
-            area.names[i] = name
+            unsafe area.names[i] = name
             i += 1
           })
       else { return false }
-    } else if names.isEmpty {
+    } else if unsafe names.isEmpty {
       guard !sender.owns(area.table) else { return false }
     } else {
       // The receiver's table is not locked: the handles leave the sender's
       // table and wait in the receiver's area, which the receiving thread
       // installs from under its own table's lock when it runs (IP-080).
-      guard let transit = area.transit, names.count <= transit.count,
+      guard let transit = unsafe area.transit, unsafe names.count <= transit.count,
         !sender.owns(area.table)
       else { return false }
       var i = 0
       guard
-        case .allowed = sender.moveForChannel(
+        case .allowed = unsafe sender.moveForChannel(
           names, invalidate: invalidate,
           take: { (g: consuming ObjectGrant) in
-            (transit.baseAddress! + i).initialize(to: g)
+            unsafe (transit.baseAddress! + i).initialize(to: g)
             i += 1
           })
       else { return false }
     }
-    if bytes.count != 0 {
-      area.bytes.baseAddress!.copyMemory(from: bytes.baseAddress!, byteCount: bytes.count)
+    if unsafe bytes.count != 0 {
+      unsafe area.bytes.baseAddress!.copyMemory(from: bytes.baseAddress!, byteCount: bytes.count)
     }
-    area.size.pointee = ChannelSize(bytes: byteCount, handles: names.count)
+    unsafe area.size.pointee = unsafe ChannelSize(bytes: byteCount, handles: names.count)
     return true
   }
 }
 
+@safe
 public struct ServiceArea {
   let bytes: UnsafeMutableRawBufferPointer
   let names: UnsafeMutableBufferPointer<UInt64>
@@ -109,16 +111,16 @@ public struct ServiceArea {
     size: UnsafeMutablePointer<ChannelSize>, table: borrowing HandleTable,
     transit: UnsafeMutableBufferPointer<ObjectGrant>? = nil
   ) {
-    self.bytes = bytes
-    self.names = names
-    self.size = size
+    unsafe self.bytes = unsafe bytes
+    unsafe self.names = unsafe names
+    unsafe self.size = unsafe size
     self.table = table.reader
-    self.transit = transit
+    unsafe self.transit = unsafe transit
   }
 
   /// The handles a message may carry into this area when its table is not
   /// locked.
-  var transitCapacity: Int { transit?.count ?? 0 }
+  var transitCapacity: Int { unsafe transit?.count ?? 0 }
 }
 
 /// The receiving thread's half of a delivery that left handles in transit
@@ -136,9 +138,9 @@ public enum ServiceTransit {
     precondition(count <= transit.count && count <= names.count)
     guard table.freeCount >= count else { return false }
     for index in 0..<count {
-      guard case .installed(let name) = table.installMoved((transit.baseAddress! + index).move())
+      guard case .installed(let name) = unsafe table.installMoved((transit.baseAddress! + index).move())
       else { preconditionFailure("receiver table changed under writer lock") }
-      names[index] = name
+      unsafe names[index] = name
     }
     return true
   }
@@ -149,7 +151,7 @@ public enum ServiceTransit {
     retire: (UnsafePointer<ObjectHeader>) -> Void
   ) {
     precondition(count <= transit.count)
-    for index in 0..<count { (transit.baseAddress! + index).move().drop(retire: retire) }
+    for index in 0..<count { unsafe (transit.baseAddress! + index).move().drop(retire: retire) }
   }
 }
 
@@ -227,18 +229,18 @@ public struct DirectServiceCall<CPU: DirectSwitchCPU & ~Copyable>: ~Copyable {
     // space, whatever else is true of it. Deciding that first keeps the
     // common reply from validating its header and channel twice: `reply`
     // makes every other check itself.
-    let inline = message.byteCount <= 128 && message.names.count <= 4
+    let inline = unsafe message.byteCount <= 128 && message.names.count <= 4
       && message.byteCount <= replyArea.bytes.count && message.names.count <= replyArea.names.count
       && receiverFree >= message.names.count
     guard !inline else { return false }
     guard let open = channel.serviceOpen(openService), open,
       deadline == .max || now < deadline,
       receiverOwnsArea, sender.owns(serverTable),
-      serviceReplyTransactionValid(message.bytes, transaction: transaction)
+      unsafe serviceReplyTransactionValid(message.bytes, transaction: transaction)
     else { return false }
     var next = call
     guard next.reply(transaction, cpu.running, now) else { return false }
-    return !channel.canSend(
+    return unsafe !channel.canSend(
       from: serverEnd, byteCount: message.byteCount, handleCount: message.names.count)
   }
 
@@ -250,7 +252,7 @@ public struct DirectServiceCall<CPU: DirectSwitchCPU & ~Copyable>: ~Copyable {
     notify: (UnsafePointer<ObjectHeader>) -> Void = { _ in }
   ) -> Bool {
     withUnsafeMutablePointer(to: &receiver) {
-      reply(
+      unsafe reply(
         transaction: transaction, channel: &channel, now: now, cpu: &cpu, message: message,
         sender: &sender, peer: $0, invalidate: invalidate, retire: retire, notify: notify)
     }
@@ -269,7 +271,7 @@ public struct DirectServiceCall<CPU: DirectSwitchCPU & ~Copyable>: ~Copyable {
   ) -> Bool {
     var transfers = NoServicePageTransfers()
     var parked: CPU.Receiver? = nil
-    return reply(
+    return unsafe reply(
       transaction: transaction, channel: &channel, now: now, cpu: &cpu, message: message,
       sender: &sender, peer: peer, transfers: &transfers, wait: false, parked: &parked,
       invalidate: invalidate, retire: retire, notify: notify)
@@ -286,7 +288,7 @@ public struct DirectServiceCall<CPU: DirectSwitchCPU & ~Copyable>: ~Copyable {
     notify: (UnsafePointer<ObjectHeader>) -> Void = { _ in }
   ) -> Bool {
     var parked: CPU.Receiver? = nil
-    return reply(
+    return unsafe reply(
       transaction: transaction, channel: &channel, now: now, cpu: &cpu, message: message,
       sender: &sender, peer: peer, transfers: &transfers, wait: false, parked: &parked,
       invalidate: invalidate, retire: retire, notify: notify)
@@ -313,20 +315,20 @@ public struct DirectServiceCall<CPU: DirectSwitchCPU & ~Copyable>: ~Copyable {
     // donation live so the expiry or close drain can consume it, revoke the
     // loan and produce the caller's terminal completion exactly once.
     guard deadline == .max || now < deadline else { return false }
-    let areaMatches = peer.map { $0.pointee.owns(replyArea.table) } ?? !sender.owns(replyArea.table)
-    let free = peer.map { $0.pointee.freeCount } ?? replyArea.transitCapacity
-    let inline = areaMatches && message.byteCount <= 128 && message.names.count <= 4
+    let areaMatches = unsafe peer.map { unsafe $0.pointee.owns(replyArea.table) } ?? !sender.owns(replyArea.table)
+    let free = unsafe peer.map { unsafe $0.pointee.freeCount } ?? replyArea.transitCapacity
+    let inline = unsafe areaMatches && message.byteCount <= 128 && message.names.count <= 4
       && message.byteCount <= replyArea.bytes.count && message.names.count <= replyArea.names.count
       && free >= message.names.count
     var next = call
-    guard serviceReplyTransactionValid(message.bytes, transaction: transaction),
+    guard unsafe serviceReplyTransactionValid(message.bytes, transaction: transaction),
       sender.owns(serverTable), next.reply(transaction, cpu.running, now)
     else { return false }
     if wait {
       let ended = cpu.replyAndWaitResult(
         loan, now: now,
         deliver: {
-          publish(
+          unsafe publish(
             message, inline: inline, areaMatches: areaMatches, channel: &channel,
             sender: &sender, peer: peer, transfers: &transfers,
             invalidate: invalidate, retire: retire, notify: notify)
@@ -341,7 +343,7 @@ public struct DirectServiceCall<CPU: DirectSwitchCPU & ~Copyable>: ~Copyable {
         cpu.reply(
           loan, now: now,
           deliver: {
-            publish(
+            unsafe publish(
               message, inline: inline, areaMatches: areaMatches, channel: &channel,
               sender: &sender, peer: peer, transfers: &transfers,
               invalidate: invalidate, retire: retire, notify: notify)
@@ -361,7 +363,7 @@ public struct DirectServiceCall<CPU: DirectSwitchCPU & ~Copyable>: ~Copyable {
     notify: (UnsafePointer<ObjectHeader>) -> Void = { _ in }
   ) -> Bool {
     var transfers = NoServicePageTransfers()
-    return reply(
+    return unsafe reply(
       transaction: transaction, channel: &channel, now: now, cpu: &cpu, message: message,
       sender: &sender, peer: peer, transfers: &transfers, wait: wait, parked: &parked,
       invalidate: invalidate, retire: retire, notify: notify)
@@ -376,13 +378,13 @@ public struct DirectServiceCall<CPU: DirectSwitchCPU & ~Copyable>: ~Copyable {
     notify: (UnsafePointer<ObjectHeader>) -> Void
   ) -> Bool {
     if inline {
-      return message.deliver(to: replyArea, sender: &sender, peer: peer, invalidate: invalidate)
+      return unsafe message.deliver(to: replyArea, sender: &sender, peer: peer, invalidate: invalidate)
     }
     guard areaMatches,
-      channel.canSend(
+      unsafe channel.canSend(
         from: serverEnd, byteCount: message.byteCount, handleCount: message.names.count)
     else { return false }
-    return channel.sendServiceMessage(
+    return unsafe channel.sendServiceMessage(
       from: serverEnd, message: message, transfers: &transfers, table: &sender,
       invalidate: invalidate, retire: retire, notify: notify) == .ok
   }

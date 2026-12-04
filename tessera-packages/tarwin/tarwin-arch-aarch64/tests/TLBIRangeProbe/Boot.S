@@ -43,9 +43,38 @@ _start:
     cmp x0, #1
     b.ne fail_range_leaf
 
+    /* Stage-two selectors share the dispatcher's barrier contract.  IPA
+     * 0x10000000 in a 16 KiB-granule regime has single operand IPA[55:12];
+     * its six-page range operand carries no ASID.
+     */
+    adr x9, stage2_single_operand
+    ldr x1, [x9]
+    mov x0, #3
+    bl tarwin_aarch64_tlbi_stage2
+    cmp x0, #1
+    b.ne fail_stage2_leaf
+
+    adr x9, stage2_range_operand
+    ldr x1, [x9]
+    mov x0, #4
+    bl tarwin_aarch64_tlbi_stage2
+    cmp x0, #1
+    b.ne fail_stage2_range_all
+
+    adr x9, stage2_range_operand
+    ldr x1, [x9]
+    mov x0, #5
+    bl tarwin_aarch64_tlbi_stage2
+    cmp x0, #1
+    b.ne fail_stage2_range_leaf
+
     mov x0, #99
     mov x1, xzr
     bl tarwin_aarch64_tlbi
+    cbnz x0, fail_unknown
+    mov x0, #99
+    mov x1, xzr
+    bl tarwin_aarch64_tlbi_stage2
     cbnz x0, fail_unknown
 
 pass:
@@ -65,6 +94,15 @@ fail_range_all:
     b fail
 fail_range_leaf:
     adr x1, range_leaf_message
+    b fail
+fail_stage2_leaf:
+    adr x1, stage2_leaf_message
+    b fail
+fail_stage2_range_all:
+    adr x1, stage2_range_all_message
+    b fail
+fail_stage2_range_leaf:
+    adr x1, stage2_range_leaf_message
     b fail
 fail_unknown:
     adr x1, unknown_message
@@ -104,10 +142,19 @@ tarwin_kernel_thread_exit:
 range_operand:
     /* (7 << 48) | (2 << 46) | (2 << 39) | (0x10000000 >> 14) */
     .quad 0x0007810000004000
+stage2_single_operand:
+    /* 0x10000000 >> 12 */
+    .quad 0x0000000000010000
+stage2_range_operand:
+    /* (2 << 46) | (2 << 39) | (0x10000000 >> 14); no ASID in stage two */
+    .quad 0x0000810000004000
 pass_message: .asciz "AARCH64-TLBI-RANGE-DISPATCH\n"
 feature_message: .asciz "AARCH64-TLBI-RANGE-FEATURE-MISSING\n"
 range_all_message: .asciz "AARCH64-TLBI-RVAE1IS-FAILED\n"
 range_leaf_message: .asciz "AARCH64-TLBI-RVALE1IS-FAILED\n"
+stage2_leaf_message: .asciz "AARCH64-TLBI-IPAS2LE1IS-FAILED\n"
+stage2_range_all_message: .asciz "AARCH64-TLBI-RIPAS2E1IS-FAILED\n"
+stage2_range_leaf_message: .asciz "AARCH64-TLBI-RIPAS2LE1IS-FAILED\n"
 unknown_message: .asciz "AARCH64-TLBI-UNKNOWN-SELECTOR-FAILED\n"
 .balign 8
 exit_block: .quad 0x20026, 0

@@ -1,0 +1,68 @@
+import HostedConformance
+import XCTest
+
+// The suites' behavior against the production kernel packages: the object
+// population matches the sealed vocabulary, handle lifetime holds, and the
+// scheduling behaviors the machine observed are the ones section 12
+// requires. A failure here is evidence against the kernel package, not the
+// harness — which is exactly what the conformance exists to report.
+final class SuiteExecutionTests: XCTestCase {
+  private func run(_ key: String) -> HostedCaseResult {
+    guard let kase = allHostedCases().first(where: { $0.key == key }) else {
+      XCTFail("no case \(key) in the registry")
+      fatalError()
+    }
+    return HostedRunner().run(kase)
+  }
+
+  func testObjectPopulationMatchesTheSealedVocabulary() {
+    let result = run("objects.types-rights-signals")
+    // The rows exist whatever the outcome; the outcome must be pass because
+    // TarwinObject implements the object model of sections 3 and 4.
+    XCTAssertEqual(
+      result.outcome.status, .pass,
+      "object population wrong: \(result.outcome.summary)")
+    XCTAssertTrue(
+      result.outcome.rows.contains { $0.hasPrefix("object-type\t17\treserved-rejected") })
+    XCTAssertTrue(
+      result.outcome.rows.contains { $0.hasPrefix("object-right\t0\tenforced") })
+    XCTAssertTrue(
+      result.outcome.rows.contains { $0.hasPrefix("object-signal\t24\tobserved") })
+  }
+
+  func testHandleLifetimeHolds() {
+    let result = run("objects.handle-lifetime")
+    XCTAssertEqual(
+      result.outcome.status, .pass, "handle lifetime wrong: \(result.outcome.summary)")
+  }
+
+  func testSchedulingPrecedenceHolds() {
+    let result = run("sched.precedence-starvation")
+    XCTAssertEqual(
+      result.outcome.status, .pass, "precedence wrong: \(result.outcome.summary)")
+  }
+
+  func testSchedulingKernelFloatingPointHolds() {
+    let result = run("sched.kernel-floating-point")
+    XCTAssertEqual(
+      result.outcome.status, .pass, "kernel floating point wrong: \(result.outcome.summary)")
+  }
+
+  func testSchedulingLazyExtendedVectorHolds() {
+    let result = run("sched.lazy-extended-vector")
+    XCTAssertEqual(
+      result.outcome.status, .pass, "lazy extended vector wrong: \(result.outcome.summary)")
+  }
+
+  func testSchedulingFairnessHolds() {
+    let result = run("sched.fairness")
+    XCTAssertEqual(
+      result.outcome.status, .pass, "fairness wrong: \(result.outcome.summary)")
+  }
+
+  func testDeadlineAdmissionHolds() {
+    let result = run("sched.deadline-admission-budget")
+    XCTAssertEqual(
+      result.outcome.status, .pass, "deadline admission wrong: \(result.outcome.summary)")
+  }
+}

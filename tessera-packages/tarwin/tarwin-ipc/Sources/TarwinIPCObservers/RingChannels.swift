@@ -96,9 +96,9 @@ func ringChannelCopyHandles<Memory: RingSubmissionMemory & ~Copyable>(
   guard count != 0 else { return true }
   guard address & 7 == 0, let base = scratch.baseAddress else { return false }
   let byteCount = count &* MemoryLayout<UInt64>.stride
-  let copied: Bool? = memory.withReadableBytes(address: address, count: byteCount) { source in
+  let copied: Bool? = unsafe memory.withReadableBytes(address: address, count: byteCount) { source in
     guard source.count == byteCount else { return false }
-    UnsafeMutableRawBufferPointer(start: base, count: byteCount).copyMemory(from: source)
+    unsafe UnsafeMutableRawBufferPointer(start: base, count: byteCount).copyMemory(from: source)
     return true
   }
   return copied ?? false
@@ -118,50 +118,50 @@ func ringChannelWriteWithHandles<
   events: inout Events, scratch: UnsafeMutableBufferPointer<UInt64>
 ) -> RingChannelWriteStep {
   let handleCount = Int(message.handleCount)
-  guard ringChannelCopyHandles(
+  guard unsafe ringChannelCopyHandles(
     memory: &memory, scratch: scratch, address: message.handlesAddress, count: handleCount)
   else {
     return handleCount != 0 && message.handlesAddress & 7 != 0 ? .malformed : .memoryFailed
   }
-  let names = UnsafeBufferPointer(start: scratch.baseAddress, count: handleCount)
+  let names = unsafe UnsafeBufferPointer(start: scratch.baseAddress, count: handleCount)
   let byteCount = Int(message.byteCount)
   if channelCopyOnWriteEligible(
     address: message.bytesAddress, byteCount: byteCount, pageSize: transfers.pageSize)
   {
-    return .status(
+    return unsafe .status(
       pair.sendCopyOnWrite(
         from: end, address: message.bytesAddress, byteCount: byteCount,
         names: names, transfers: &transfers, table: &table,
         invalidate: { events.invalidateHandle($0) },
-        retire: { events.retireObject($0) },
-        notify: { events.notifyChannel($0) }))
+        retire: { unsafe events.retireObject($0) },
+        notify: { unsafe events.notifyChannel($0) }))
   }
   if byteCount == 0 {
-    let empty = UnsafeRawBufferPointer(start: nil, count: 0)
-    return .status(
+    let empty = unsafe UnsafeRawBufferPointer(start: nil, count: 0)
+    return unsafe .status(
       pair.send(
         from: end, empty, names: names, table: &table,
         invalidate: { events.invalidateHandle($0) },
-        retire: { events.retireObject($0) },
-        notify: { events.notifyChannel($0) }))
+        retire: { unsafe events.retireObject($0) },
+        notify: { unsafe events.notifyChannel($0) }))
   }
-  let result: ChannelStatus? = memory.withReadableBytes(
+  let result: ChannelStatus? = unsafe memory.withReadableBytes(
     address: message.bytesAddress, count: byteCount
   ) { bytes in
-    pair.send(
+    unsafe pair.send(
       from: end, bytes, names: names, table: &table,
       invalidate: { events.invalidateHandle($0) },
-      retire: { events.retireObject($0) },
-      notify: { events.notifyChannel($0) })
+      retire: { unsafe events.retireObject($0) },
+      notify: { unsafe events.notifyChannel($0) })
   }
   guard let result else {
     // A payload-copy fault is still a failed Channel.write. Transferable
     // handles therefore leave the sender and are closed exactly as they are
     // for backpressure or peer death; an invalid or non-transferable list
     // is preflighted by moveForChannel and remains untouched.
-    switch table.moveForChannel(
+    switch unsafe table.moveForChannel(
       names, invalidate: { events.invalidateHandle($0) },
-      take: { (grant: consuming ObjectGrant) in grant.drop { events.retireObject($0) } })
+      take: { (grant: consuming ObjectGrant) in unsafe grant.drop { unsafe events.retireObject($0) } })
     {
     case .allowed: return .memoryFailed
     case .accessDenied: return .status(.accessDenied)
@@ -177,6 +177,7 @@ func ringChannelWriteWithHandles<
 /// manager's copy-on-write token boundary. Reads dequeue directly into both
 /// pinned user output regions and install moved handles under the same table
 /// writer lock that authorized the operation.
+@safe
 public struct RingChannelExecutor<
   Lookup: RingChannelLookup & ~Copyable,
   Memory: RingSubmissionMemory & ~Copyable,
@@ -200,13 +201,13 @@ public struct RingChannelExecutor<
     calls: consuming Calls,
     handleScratch: UnsafeMutableBufferPointer<UInt64>
   ) {
-    guard handleScratch.count >= 64, handleScratch.baseAddress != nil else { return nil }
+    guard handleScratch.count >= 64, unsafe handleScratch.baseAddress != nil else { return nil }
     self.lookup = lookup
     self.memory = memory
     self.transfers = transfers
     self.events = events
     self.calls = calls
-    self.handleScratch = handleScratch
+    unsafe self.handleScratch = unsafe handleScratch
   }
 
   private static func writeWithHandles(
@@ -214,7 +215,7 @@ public struct RingChannelExecutor<
     table: inout HandleTable, memory: inout Memory, transfers: inout Transfers,
     events: inout Events, scratch: UnsafeMutableBufferPointer<UInt64>
   ) -> RingChannelWriteStep {
-    ringChannelWriteWithHandles(
+    unsafe ringChannelWriteWithHandles(
       pair: &pair, end: end, message: message, table: &table,
       memory: &memory, transfers: &transfers, events: &events, scratch: scratch)
   }
@@ -226,7 +227,7 @@ public struct RingChannelExecutor<
     let looked = lookup.withChannel(
       process: process, object: object, right: TarwinRights.write, table: &table
     ) { pair, end, table in
-      Self.writeWithHandles(
+      unsafe Self.writeWithHandles(
         pair: &pair, end: end, message: message, table: &table,
         memory: &memory, transfers: &transfers, events: &events, scratch: handleScratch)
     }
@@ -266,15 +267,15 @@ public struct RingChannelExecutor<
       process: process, object: object, right: TarwinRights.read, table: &table
     ) { pair, end, table -> RingChannelReadStep in
       if handleCount != 0 && message.handlesAddress & 7 != 0 { return .malformed }
-      let received: RingChannelReadStep? = memory.withWritableMessage(
+      let received: RingChannelReadStep? = unsafe memory.withWritableMessage(
         bytesAddress: message.bytesAddress, byteCount: byteCount,
         handlesAddress: message.handlesAddress, handleCount: handleCount
       ) { bytes, names in
         var size = ChannelSize()
-        let status = pair.receive(
+        let status = unsafe pair.receive(
           at: end, into: bytes, names: names, table: &table, size: &size,
           transfers: &transfers,
-          notify: { events.notifyChannel($0) })
+          notify: { unsafe events.notifyChannel($0) })
         return RingChannelReadStep.status(status, size)
       }
       return received ?? .memoryFailed

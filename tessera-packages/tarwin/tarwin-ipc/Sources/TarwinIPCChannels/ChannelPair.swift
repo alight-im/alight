@@ -7,6 +7,7 @@ public enum ChannelEnd { case a, b }
 /// The owner serializes pair operations and keeps both distinct headers
 /// mapped for the pair's lifetime. Retire callbacks only enqueue destruction:
 /// they must not synchronously reacquire process or channel locks.
+@safe
 public struct ChannelPair: ~Copyable {
   private var toA: ChannelQueue, toB: ChannelQueue
   private let a: UnsafePointer<ObjectHeader>, b: UnsafePointer<ObjectHeader>
@@ -15,14 +16,14 @@ public struct ChannelPair: ~Copyable {
     a: UnsafePointer<ObjectHeader>, b: UnsafePointer<ObjectHeader>,
     toA: consuming ChannelQueue, toB: consuming ChannelQueue
   ) {
-    guard a != b, a.pointee.kind == TarwinKind.channel, b.pointee.kind == TarwinKind.channel else {
+    guard unsafe a != b, unsafe a.pointee.kind == TarwinKind.channel, unsafe b.pointee.kind == TarwinKind.channel else {
       return nil
     }
-    self.a = a
-    self.b = b
+    unsafe self.a = unsafe a
+    unsafe self.b = unsafe b
     self.toA = toA
     self.toB = toB
-    refresh { _ in }
+    unsafe refresh { _ in }
   }
 
   /// Name the buffer account (`ChannelBufferAccounts.open`) of the process
@@ -41,19 +42,19 @@ public struct ChannelPair: ~Copyable {
 
   /// Match the caller's pinned channel grant, not an integer endpoint selector.
   public func end(of header: UnsafePointer<ObjectHeader>) -> ChannelEnd? {
-    if header == a { return .a }
-    if header == b { return .b }
+    if unsafe header == a { return .a }
+    if unsafe header == b { return .b }
     return nil
   }
 
   /// The object header of one end, kept mapped by the owner for the pair's
   /// lifetime.
   public func header(of end: ChannelEnd) -> UnsafePointer<ObjectHeader> {
-    end == .a ? a : b
+    unsafe end == .a ? a : b
   }
 
   public func endpointKoid(_ end: ChannelEnd) -> UInt64 {
-    end == .a ? a.pointee.koid : b.pointee.koid
+    unsafe end == .a ? a.pointee.koid : b.pointee.koid
   }
 
   /// Transport-only bounded-queue preflight for a write from `end`. It never
@@ -88,7 +89,7 @@ public struct ChannelPair: ~Copyable {
   }
 
   func serviceOpen(_ id: UInt64) -> Bool? {
-    guard id == a.pointee.koid || id == b.pointee.koid else { return nil }
+    guard unsafe id == a.pointee.koid || id == b.pointee.koid else { return nil }
     return !toA.senderClosed && !toA.receiverClosed && !toB.senderClosed && !toB.receiverClosed
   }
 
@@ -130,7 +131,7 @@ public struct ChannelPair: ~Copyable {
     receiver: inout HandleTable, invalidate: (UInt64) -> Void
   ) -> DirectServiceCall<CPU>? {
     withUnsafeMutablePointer(to: &receiver) {
-      directCall(
+      unsafe directCall(
         service: service, from: end, waiting: waiting, transaction: transaction,
         deadline: deadline, now: now, cpu: &cpu, message: message, replyTo: area,
         sender: &sender, peer: $0, invalidate: invalidate)
@@ -148,12 +149,12 @@ public struct ChannelPair: ~Copyable {
   ) -> DirectServiceCall<CPU>? {
     guard service.bound(to: self), service.end != end,
       transaction != 0, deadline == .max || now < deadline,
-      serviceRequestTransactionValid(message.bytes, transaction: transaction),
-      sender.owns(area.table), !(peer.map { $0.pointee.owns(area.table) } ?? sender.owns(waiting.area.table)), directWaitingOpen(at: service.end),
+      unsafe serviceRequestTransactionValid(message.bytes, transaction: transaction),
+      sender.owns(area.table), unsafe !(peer.map { unsafe $0.pointee.owns(area.table) } ?? sender.owns(waiting.area.table)), directWaitingOpen(at: service.end),
       let loan = cpu.call(
         service.service, waiting: waiting.wait, now: now,
         deliver: {
-          message.deliver(
+          unsafe message.deliver(
             to: waiting.area, sender: &sender, peer: peer, invalidate: invalidate)
         })
     else { return nil }
@@ -172,7 +173,7 @@ public struct ChannelPair: ~Copyable {
     receiver: inout HandleTable, invalidate: (UInt64) -> Void
   ) -> DirectServiceCall<CPU>? {
     guard transaction != 0, deadline == .max || now < deadline,
-      serviceRequestTransactionValid(message.bytes, transaction: transaction),
+      unsafe serviceRequestTransactionValid(message.bytes, transaction: transaction),
       sender.owns(area.table), !receiver.owns(area.table),
       let endpoint = waitingEndpoint(at: end == .a ? .b : .a),
       let loan = cpu.call(
@@ -200,40 +201,40 @@ public struct ChannelPair: ~Copyable {
   ) -> ChildBootstrap? {
     let member = child.member
     let childMap = child.initialMap
-    guard child.phase == .created, b.pointee.ownerJob == child.job.id,
+    guard child.phase == .created, unsafe b.pointee.ownerJob == child.job.id,
       toA.writable, toB.writable, toA.count == 0, toB.count == 0, tags.count == names.count,
       let id = StartupIdentity(flags: flags, app: app, process: member.id, job: child.job.id),
-      let size = id.encode(tags: tags, into: scratch)
+      let size = unsafe id.encode(tags: tags, into: scratch)
     else { return nil }
-    let bytes = UnsafeRawBufferPointer(rebasing: UnsafeRawBufferPointer(scratch)[..<size])
+    let bytes = unsafe UnsafeRawBufferPointer(rebasing: UnsafeRawBufferPointer(scratch)[..<size])
     return child.withHandles(tree: tree) { table -> ChildBootstrap? in
       guard table.count == 0, table.freeCount > names.count,
-        case .installed(let name) = table.install(b, rights: 1 << 2)
+        case .installed(let name) = unsafe table.install(b, rights: 1 << 2)
       else { return nil }
       // Startup installation is kernel-mediated only in its destination: the
       // Launcher still needs Transfer on every source handle. Preflight the
       // whole batch after taking the bootstrap slot and before the privileged
       // move; failure withdraws that slot and leaves no visible handle.
-      for source in names {
+      for unsafe source in unsafe names {
         guard case .found(let pin) = staging.reader.pinWithinEpoch(
           source, kind: 0, need: TarwinRights.transfer)
         else {
-          _ = table.close(name, retire: retire)
+          _ = unsafe table.close(name, retire: retire)
           return nil
         }
-        pin.drop { _ in preconditionFailure("lost locked startup source") }
+        unsafe pin.drop { _ in preconditionFailure("lost locked startup source") }
       }
       // Preload happens before either end is published: no waiter can exist.
-      let result = toB.writeKernel(
+      let result = unsafe toB.writeKernel(
         bytes, names: names, from: &staging,
         invalidate: invalidate, retire: retire)
-      refresh { _ in }
+      unsafe refresh { _ in }
       guard result == .ok else {
-        _ = table.close(name, retire: retire)
+        _ = unsafe table.close(name, retire: retire)
         return nil
       }
-      close(.a, retire: retire, notify: { _ in })
-      return ChildBootstrap(
+      unsafe close(.a, retire: retire, notify: { _ in })
+      return unsafe ChildBootstrap(
         process: member, initialMap: childMap, endpoint: b.pointee.koid, name: name)
     } ?? nil
   }
@@ -246,9 +247,9 @@ public struct ChannelPair: ~Copyable {
   ) -> UInt64? {
     guard token.process == child.member, token.initialMap == initialMap,
       initialMap == child.initialMap,
-      token.endpoint == b.pointee.koid,
+      unsafe token.endpoint == b.pointee.koid,
       tree.returnGate(child.member) == .run, toB.senderClosed, toB.count == 1, toB.readable,
-      child.soleStartupHandle(token.name, channel: b)
+      unsafe child.soleStartupHandle(token.name, channel: b)
     else { return nil }
     return token.name
   }
@@ -267,11 +268,11 @@ public struct ChannelPair: ~Copyable {
     let result: ChannelStatus
     switch end {
     case .a:
-      result = toB.write(bytes, names: names, from: &table, invalidate: invalidate, retire: retire)
+      result = unsafe toB.write(bytes, names: names, from: &table, invalidate: invalidate, retire: retire)
     case .b:
-      result = toA.write(bytes, names: names, from: &table, invalidate: invalidate, retire: retire)
+      result = unsafe toA.write(bytes, names: names, from: &table, invalidate: invalidate, retire: retire)
     }
-    refresh(notify)
+    unsafe refresh(notify)
     return result
   }
 
@@ -289,15 +290,15 @@ public struct ChannelPair: ~Copyable {
     let result: ChannelStatus
     switch end {
     case .a:
-      result = toB.writeCopyOnWrite(
+      result = unsafe toB.writeCopyOnWrite(
         address: address, byteCount: byteCount, names: names, transfers: &transfers,
         from: &table, invalidate: invalidate, retire: retire)
     case .b:
-      result = toA.writeCopyOnWrite(
+      result = unsafe toA.writeCopyOnWrite(
         address: address, byteCount: byteCount, names: names, transfers: &transfers,
         from: &table, invalidate: invalidate, retire: retire)
     }
-    refresh(notify)
+    unsafe refresh(notify)
     return result
   }
 
@@ -317,15 +318,15 @@ public struct ChannelPair: ~Copyable {
       channelCopyOnWriteEligible(
         address: address, byteCount: message.byteCount, pageSize: transfers.pageSize)
     {
-      return sendCopyOnWrite(
+      return unsafe sendCopyOnWrite(
         from: end, address: address, byteCount: message.byteCount, names: message.names,
         transfers: &transfers, table: &table,
         invalidate: invalidate, retire: retire, notify: notify)
     }
     // A partial captured prefix has no copy fallback: the payload bytes are
     // only in the user pages the copy-on-write capture was chosen for.
-    guard message.byteCount == message.bytes.count else { return .invalidArgument }
-    return send(
+    guard unsafe message.byteCount == message.bytes.count else { return .invalidArgument }
+    return unsafe send(
       from: end, message.bytes, names: message.names, table: &table,
       invalidate: invalidate, retire: retire, notify: notify)
   }
@@ -337,10 +338,10 @@ public struct ChannelPair: ~Copyable {
   ) -> ChannelStatus {
     let result: ChannelStatus
     switch end {
-    case .a: result = toA.read(into: bytes, names: names, to: &table, size: &size)
-    case .b: result = toB.read(into: bytes, names: names, to: &table, size: &size)
+    case .a: result = unsafe toA.read(into: bytes, names: names, to: &table, size: &size)
+    case .b: result = unsafe toB.read(into: bytes, names: names, to: &table, size: &size)
     }
-    refresh(notify)
+    unsafe refresh(notify)
     return result
   }
 
@@ -352,9 +353,9 @@ public struct ChannelPair: ~Copyable {
     names: UnsafeMutableBufferPointer<UInt64>, table: inout HandleTable, size: inout ChannelSize,
     transfers: inout Transfers, notify: (UnsafePointer<ObjectHeader>) -> Void
   ) -> ChannelStatus {
-    receiveIfValid(
+    unsafe receiveIfValid(
       at: end, into: bytes, names: names, table: &table, size: &size,
-      transfers: &transfers, validate: { _ in true }, notify: notify).0
+      transfers: &transfers, validate: { _ in true }, notify: unsafe notify).0
   }
 
   /// The leading bytes of the message at the head of `end`'s queue, left
@@ -363,8 +364,8 @@ public struct ChannelPair: ~Copyable {
     at end: ChannelEnd, into bytes: UnsafeMutableRawBufferPointer, transfers: inout Transfers
   ) -> Int? {
     switch end {
-    case .a: return toA.peekPrefix(into: bytes, transfers: &transfers)
-    case .b: return toB.peekPrefix(into: bytes, transfers: &transfers)
+    case .a: return unsafe toA.peekPrefix(into: bytes, transfers: &transfers)
+    case .b: return unsafe toB.peekPrefix(into: bytes, transfers: &transfers)
     }
   }
 
@@ -381,15 +382,15 @@ public struct ChannelPair: ~Copyable {
     let result: (ChannelStatus, Bool)
     switch end {
     case .a:
-      result = toA.readIfValid(
+      result = unsafe toA.readIfValid(
         into: bytes, names: names, to: &table, size: &size, transfers: &transfers,
         validate: validate)
     case .b:
-      result = toB.readIfValid(
+      result = unsafe toB.readIfValid(
         into: bytes, names: names, to: &table, size: &size, transfers: &transfers,
         validate: validate)
     }
-    refresh(notify)
+    unsafe refresh(notify)
     return result
   }
 
@@ -403,10 +404,10 @@ public struct ChannelPair: ~Copyable {
   ) -> Bool {
     let dropped: Bool
     switch end {
-    case .a: dropped = toA.discardNext(transfers: &transfers, retire: retire)
-    case .b: dropped = toB.discardNext(transfers: &transfers, retire: retire)
+    case .a: dropped = unsafe toA.discardNext(transfers: &transfers, retire: retire)
+    case .b: dropped = unsafe toB.discardNext(transfers: &transfers, retire: retire)
     }
-    refresh(notify)
+    unsafe refresh(notify)
     return dropped
   }
 
@@ -425,13 +426,13 @@ public struct ChannelPair: ~Copyable {
   ) {
     switch end {
     case .a:
-      toA.closeReceiver(retire: retire)
+      unsafe toA.closeReceiver(retire: retire)
       toB.closeSender()
     case .b:
-      toB.closeReceiver(retire: retire)
+      unsafe toB.closeReceiver(retire: retire)
       toA.closeSender()
     }
-    refresh(notify)
+    unsafe refresh(notify)
   }
 
   /// Transfer-aware close. Unread copy-on-write captures in the closing
@@ -443,18 +444,18 @@ public struct ChannelPair: ~Copyable {
   ) {
     switch end {
     case .a:
-      toA.closeReceiver(transfers: &transfers, retire: retire)
+      unsafe toA.closeReceiver(transfers: &transfers, retire: retire)
       toB.closeSender()
     case .b:
-      toB.closeReceiver(transfers: &transfers, retire: retire)
+      unsafe toB.closeReceiver(transfers: &transfers, retire: retire)
       toA.closeSender()
     }
-    refresh(notify)
+    unsafe refresh(notify)
   }
 
   private func refresh(_ notify: (UnsafePointer<ObjectHeader>) -> Void) {
-    set(a, incoming: toA, outgoing: toB, notify: notify)
-    set(b, incoming: toB, outgoing: toA, notify: notify)
+    unsafe set(a, incoming: toA, outgoing: toB, notify: notify)
+    unsafe set(b, incoming: toB, outgoing: toA, notify: notify)
   }
 
   private func set(
@@ -463,9 +464,9 @@ public struct ChannelPair: ~Copyable {
   ) {
     let state: UInt32 =
       (incoming.readable ? 1 : 0) | (outgoing.writable ? 2 : 0) | (incoming.senderClosed ? 4 : 0)
-    if header.pointee.signals & 7 != state {
-      _ = header.pointee.updateSignals(clear: 7, set: state)
-      notify(header)
+    if unsafe header.pointee.signals & 7 != state {
+      _ = unsafe header.pointee.updateSignals(clear: 7, set: state)
+      unsafe notify(header)
     }
   }
 }

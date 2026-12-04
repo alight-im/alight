@@ -9,6 +9,13 @@ import TarwinBoot
 // visible width of each row is written; stride padding belongs to firmware's
 // aperture but is not a pixel.
 
+private struct BootSplashMosaic {
+  let tile: Int
+  let joint: Int
+  let left: Int
+  let top: Int
+}
+
 @_semantics("tarwin.context.any")
 private func bootSplashPixel(red: UInt32, green: UInt32, blue: UInt32, format: UInt32) -> UInt32 {
   // Format 0 has red in the low byte and format 1 blue there; green is the
@@ -16,6 +23,54 @@ private func bootSplashPixel(red: UInt32, green: UInt32, blue: UInt32, format: U
   format == 0
     ? red | green << 8 | blue << 16
     : blue | green << 8 | red << 16
+}
+
+@_semantics("tarwin.context.any")
+private func bootSplashMosaic(_ mode: DisplayMode) -> BootSplashMosaic? {
+  // Four tesserae in a two-by-two mosaic. Its size follows the panel rather
+  // than a pixel count fixed for one machine, with a background-coloured
+  // joint between the tiles.
+  let tile = min(mode.width, mode.height) / 8
+  guard tile > 0 else { return nil }
+  let joint = max(tile / 12, 1)
+  let mosaic = 2 * tile + joint
+  return BootSplashMosaic(
+    tile: tile, joint: joint,
+    left: (mode.width - mosaic) / 2, top: (mode.height - mosaic) / 2)
+}
+
+@_semantics("tarwin.context.any")
+private func bootSplashTessera(_ index: Int, format: UInt32) -> UInt32 {
+  switch index {
+  case 0: return bootSplashPixel(red: 42, green: 180, blue: 205, format: format)
+  case 1: return bootSplashPixel(red: 35, green: 92, blue: 190, format: format)
+  case 2: return bootSplashPixel(red: 225, green: 239, blue: 244, format: format)
+  default: return bootSplashPixel(red: 218, green: 151, blue: 49, format: format)
+  }
+}
+
+@_semantics("tarwin.context.any")
+private func expectedBootSplashPixel(
+  x: Int, y: Int, mode: DisplayMode, mosaic: BootSplashMosaic
+) -> UInt32 {
+  let background = bootSplashPixel(red: 5, green: 7, blue: 13, format: mode.format)
+  let right = mosaic.left + mosaic.tile
+  let lower = mosaic.top + mosaic.tile
+  let secondX = right + mosaic.joint
+  let secondY = lower + mosaic.joint
+  if x >= mosaic.left && x < right && y >= mosaic.top && y < lower {
+    return bootSplashTessera(0, format: mode.format)
+  }
+  if x >= secondX && x < secondX + mosaic.tile && y >= mosaic.top && y < lower {
+    return bootSplashTessera(1, format: mode.format)
+  }
+  if x >= mosaic.left && x < right && y >= secondY && y < secondY + mosaic.tile {
+    return bootSplashTessera(2, format: mode.format)
+  }
+  if x >= secondX && x < secondX + mosaic.tile && y >= secondY && y < secondY + mosaic.tile {
+    return bootSplashTessera(3, format: mode.format)
+  }
+  return background
 }
 
 @_semantics("tarwin.context.any")
@@ -41,6 +96,7 @@ private func fillBootSplashRect(
 @unsafe @discardableResult
 public func drawBootSplash(mapped: UnsafeMutableRawBufferPointer, mode: DisplayMode) -> Bool {
   guard mode.width >= 32, mode.height >= 32, mapped.count >= mode.byteCount,
+    let mosaic = bootSplashMosaic(mode),
     let base = mapped.baseAddress, UInt(bitPattern: base) & 3 == 0
   else { return false }
   let pixels = base.assumingMemoryBound(to: UInt32.self)
@@ -56,32 +112,53 @@ public func drawBootSplash(mapped: UnsafeMutableRawBufferPointer, mode: DisplayM
     y += 1
   }
 
-  // Four tesserae in a two-by-two mosaic. Its size follows the panel rather
-  // than a pixel count fixed for one machine, with a background-coloured
-  // joint between the tiles.
-  let tile = min(mode.width, mode.height) / 8
-  guard tile > 0 else { return false }
-  let joint = max(tile / 12, 1)
-  let mosaicWidth = 2 * tile + joint
-  let mosaicHeight = mosaicWidth
-  let left = (mode.width - mosaicWidth) / 2
-  let top = (mode.height - mosaicHeight) / 2
-  let colours = (
-    bootSplashPixel(red: 42, green: 180, blue: 205, format: mode.format),
-    bootSplashPixel(red: 35, green: 92, blue: 190, format: mode.format),
-    bootSplashPixel(red: 225, green: 239, blue: 244, format: mode.format),
-    bootSplashPixel(red: 218, green: 151, blue: 49, format: mode.format)
-  )
   fillBootSplashRect(
-    pixels, stride: mode.stride, x: left, y: top, width: tile, height: tile, color: colours.0)
+    pixels, stride: mode.stride, x: mosaic.left, y: mosaic.top,
+    width: mosaic.tile, height: mosaic.tile, color: bootSplashTessera(0, format: mode.format))
   fillBootSplashRect(
-    pixels, stride: mode.stride, x: left + tile + joint, y: top,
-    width: tile, height: tile, color: colours.1)
+    pixels, stride: mode.stride, x: mosaic.left + mosaic.tile + mosaic.joint, y: mosaic.top,
+    width: mosaic.tile, height: mosaic.tile, color: bootSplashTessera(1, format: mode.format))
   fillBootSplashRect(
-    pixels, stride: mode.stride, x: left, y: top + tile + joint,
-    width: tile, height: tile, color: colours.2)
+    pixels, stride: mode.stride, x: mosaic.left, y: mosaic.top + mosaic.tile + mosaic.joint,
+    width: mosaic.tile, height: mosaic.tile, color: bootSplashTessera(2, format: mode.format))
   fillBootSplashRect(
-    pixels, stride: mode.stride, x: left + tile + joint, y: top + tile + joint,
-    width: tile, height: tile, color: colours.3)
+    pixels, stride: mode.stride, x: mosaic.left + mosaic.tile + mosaic.joint,
+    y: mosaic.top + mosaic.tile + mosaic.joint,
+    width: mosaic.tile, height: mosaic.tile, color: bootSplashTessera(3, format: mode.format))
   return true
+}
+
+/// Whether an already reachable framebuffer holds the splash this file draws.
+/// The checker samples the background, the joint and the centre of every
+/// tessera rather than rereading the whole aperture: those points give every
+/// layer of the procedural image a machine-observable witness, and the sample
+/// is small enough to run in the kernel before it first writes to the display.
+/// Stride padding is not a pixel and is never inspected.
+@unsafe
+public func bootSplashIsDrawn(mapped: UnsafeRawBufferPointer, mode: DisplayMode) -> Bool {
+  guard mode.width >= 32, mode.height >= 32, mapped.count >= mode.byteCount,
+    let mosaic = bootSplashMosaic(mode),
+    let base = mapped.baseAddress, UInt(bitPattern: base) & 3 == 0
+  else { return false }
+  let pixels = base.assumingMemoryBound(to: UInt32.self)
+
+  func holds(_ x: Int, _ y: Int) -> Bool {
+    pixels[y * mode.stride + x] == expectedBootSplashPixel(x: x, y: y, mode: mode, mosaic: mosaic)
+  }
+  let half = mosaic.tile / 2
+  let jointMiddle = mosaic.joint / 2
+  let leftCentre = mosaic.left + half
+  let topCentre = mosaic.top + half
+  let rightCentre = mosaic.left + mosaic.tile + mosaic.joint + half
+  let lowerCentre = mosaic.top + mosaic.tile + mosaic.joint + half
+  return holds(0, 0)
+    && holds(mode.width - 1, 0)
+    && holds(0, mode.height - 1)
+    && holds(mode.width - 1, mode.height - 1)
+    && holds(leftCentre, topCentre)
+    && holds(rightCentre, topCentre)
+    && holds(leftCentre, lowerCentre)
+    && holds(rightCentre, lowerCentre)
+    && holds(mosaic.left + mosaic.tile + jointMiddle, topCentre)
+    && holds(leftCentre, mosaic.top + mosaic.tile + jointMiddle)
 }

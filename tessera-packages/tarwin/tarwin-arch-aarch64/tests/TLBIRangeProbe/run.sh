@@ -1,7 +1,7 @@
 #!/bin/sh
-# Execute both optional range-TLBI selectors on QEMU's architected aarch64
-# CPU. The probe is assembly-only because the mechanism under test is the
-# production architecture-private instruction boundary.
+# Execute the optional stage-one and stage-two range-TLBI selectors on QEMU's
+# architected aarch64 CPU. The probe is assembly-only because the mechanism
+# under test is the production architecture-private instruction boundary.
 set -eu
 
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
@@ -42,4 +42,4 @@ if [ "$status" -ne 0 ]; then
 fi
 grep -Fx 'AARCH64-TLBI-RANGE-DISPATCH' "$out/qemu.log" >/dev/null
 
-echo "aarch64 TLBI range: feature gate, both selectors, barriers and unknown-selector failure passed"
+echo "aarch64 TLBI range: feature gate, stage-one/stage-two selectors, barriers and unknown-selector failure passed"

@@ -49,22 +49,22 @@ public enum RoundTripMessage {
   /// A request whose body is `seed` repeated; the transaction is the
   /// caller's to fill.
   public static func request(into bytes: UnsafeMutableRawBufferPointer, seed: UInt8) {
-    for index in 0..<headerBytes { bytes[index] = 0 }
-    for index in headerBytes..<byteCount { bytes[index] = seed }
+    for index in 0..<headerBytes { unsafe bytes[index] = 0 }
+    for index in headerBytes..<byteCount { unsafe bytes[index] = seed }
   }
 
   /// Turn the request in `bytes` into its reply in place: the same
   /// transaction and ordinal, the RESPONSE flag, every body byte
   /// incremented, so a reply cannot be a request handed back.
   static func answer(_ bytes: UnsafeMutableRawBufferPointer) {
-    bytes[flagsOffset] = responseFlag
-    for index in headerBytes..<byteCount { bytes[index] = bytes[index] &+ 1 }
+    unsafe bytes[flagsOffset] = responseFlag
+    for index in headerBytes..<byteCount { unsafe bytes[index] = unsafe bytes[index] &+ 1 }
   }
 
   /// Whether `bytes` is the reply to a request with body `seed`.
   static func isAnswer(_ bytes: UnsafeMutableRawBufferPointer, count: Int, seed: UInt8) -> Bool {
-    guard count == byteCount, bytes[flagsOffset] & responseFlag != 0 else { return false }
-    for index in headerBytes..<byteCount where bytes[index] != seed &+ 1 { return false }
+    guard count == byteCount, unsafe bytes[flagsOffset] & responseFlag != 0 else { return false }
+    for index in headerBytes..<byteCount where unsafe bytes[index] != seed &+ 1 { return false }
     return true
   }
 }
@@ -77,11 +77,11 @@ public enum RoundTripServer {
   ) -> UInt64 {
     precondition(scratch.count >= RoundTripMessage.byteCount)
     var served: UInt64 = 0
-    guard var request = kernel.receive(request: scratch) else { return 0 }
+    guard var request = unsafe kernel.receive(request: scratch) else { return 0 }
     while request.bytes == RoundTripMessage.byteCount {
-      RoundTripMessage.answer(scratch)
+      unsafe RoundTripMessage.answer(scratch)
       // One system call a request: the reply and the wait for the next.
-      switch kernel.replyAndReceive(
+      switch unsafe kernel.replyAndReceive(
         transaction: request.transaction, message: scratch,
         responseBytes: RoundTripMessage.byteCount)
       {
@@ -91,7 +91,7 @@ public enum RoundTripServer {
         request = (transaction, bytes)
       case .replied:
         served &+= 1
-        guard let next = kernel.receive(request: scratch) else { return served }
+        guard let next = unsafe kernel.receive(request: scratch) else { return served }
         request = next
       }
     }
@@ -139,13 +139,13 @@ public struct RoundTripResult: Equatable, Sendable {
     }
     guard text.count >= digits + 7 else { return 0 }
     for index in stride(from: digits - 1, through: 0, by: -1) {
-      text[index] = UInt8(ascii: "0") + UInt8(whole % 10)
+      unsafe text[index] = UInt8(ascii: "0") + UInt8(whole % 10)
       whole /= 10
     }
-    text[digits] = UInt8(ascii: ".")
+    unsafe text[digits] = UInt8(ascii: ".")
     var fraction = each % 1_000_000
     for index in stride(from: digits + 6, to: digits, by: -1) {
-      text[index] = UInt8(ascii: "0") + UInt8(fraction % 10)
+      unsafe text[index] = UInt8(ascii: "0") + UInt8(fraction % 10)
       fraction /= 10
     }
     return digits + 7
@@ -162,13 +162,13 @@ public enum RoundTripClient {
   ) -> RoundTripResult {
     precondition(
       request.count >= RoundTripMessage.byteCount && response.count >= RoundTripMessage.byteCount)
-    let message = UnsafeMutableRawBufferPointer(
+    let message = unsafe UnsafeMutableRawBufferPointer(
       start: request.baseAddress, count: RoundTripMessage.byteCount)
     var failures: UInt64 = 0
     var seed: UInt8 = 0
-    for _ in 0..<warmup { once(&kernel, message, response, &seed, &failures) }
+    for _ in 0..<warmup { unsafe once(&kernel, message, response, &seed, &failures) }
     let start = kernel.now()
-    for _ in 0..<rounds { once(&kernel, message, response, &seed, &failures) }
+    for _ in 0..<rounds { unsafe once(&kernel, message, response, &seed, &failures) }
     let end = kernel.now()
     return RoundTripResult(rounds: rounds, nanoseconds: end &- start, failures: failures)
   }
@@ -179,9 +179,9 @@ public enum RoundTripClient {
     _ response: UnsafeMutableRawBufferPointer, _ seed: inout UInt8, _ failures: inout UInt64
   ) {
     seed &+= 1
-    RoundTripMessage.request(into: message, seed: seed)
-    guard let count = kernel.call(request: message, response: response),
-      RoundTripMessage.isAnswer(response, count: count, seed: seed)
+    unsafe RoundTripMessage.request(into: message, seed: seed)
+    guard let count = unsafe kernel.call(request: message, response: response),
+      unsafe RoundTripMessage.isAnswer(response, count: count, seed: seed)
     else {
       failures &+= 1
       return

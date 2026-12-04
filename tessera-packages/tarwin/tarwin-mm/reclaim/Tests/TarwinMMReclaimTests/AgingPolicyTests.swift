@@ -3,39 +3,43 @@ import Testing
 
 @Test func coldnessClassesOrderByAgeAndThresholds() {
   let thresholds = machineColdnessThresholds()
-  #expect(thresholds.cold < thresholds.coldest)
-  #expect(coldnessOf(age: 0, thresholds: thresholds) == .hot)
-  #expect(coldnessOf(age: 1, thresholds: thresholds) == .hot)
-  #expect(coldnessOf(age: 2, thresholds: thresholds) == .warm)
+  #expect(thresholds.cold > thresholds.coldest)
+  // Ages decay by halving from 255 at the last access: coldness is a low
+  // age, hot is exactly the just-accessed 255.
+  #expect(coldnessOf(age: 255, thresholds: thresholds) == .hot)
+  #expect(coldnessOf(age: 254, thresholds: thresholds) == .warm)
+  #expect(coldnessOf(age: thresholds.cold + 1, thresholds: thresholds) == .warm)
   #expect(coldnessOf(age: thresholds.cold, thresholds: thresholds) == .cold)
   #expect(coldnessOf(age: thresholds.coldest, thresholds: thresholds) == .coldest)
-  #expect(coldnessOf(age: 255, thresholds: thresholds) == .coldest)
+  #expect(coldnessOf(age: 0, thresholds: thresholds) == .coldest)
   #expect(ColdnessClass.hot < .warm)
   #expect(ColdnessClass.warm < .cold)
   #expect(ColdnessClass.cold < .coldest)
-  // Malformed thresholds are refused.
+  // Malformed thresholds are refused: cold must exceed coldest, so a page
+  // is compressed before it is ever cold enough to swap.
   #expect(ColdnessThresholds(cold: 7, coldest: 7) == nil)
-  #expect(ColdnessThresholds(cold: 8, coldest: 7) == nil)
-  #expect(ColdnessThresholds(cold: 4, coldest: 7) != nil)
+  #expect(ColdnessThresholds(cold: 3, coldest: 7) == nil)
+  #expect(ColdnessThresholds(cold: 255, coldest: 3) == nil)
+  #expect(ColdnessThresholds(cold: 15, coldest: 3) != nil)
 }
 
 @Test func compressionCandidacyRespectsFrozenFirstInLine() {
   let thresholds = machineColdnessThresholds()
-  // Unfrozen: exactly the cold threshold.
-  #expect(compressionCandidate(age: thresholds.cold - 1, frozen: false, thresholds: thresholds) == false)
+  // Unfrozen: exactly the cold threshold, and coldness is a low age.
+  #expect(compressionCandidate(age: thresholds.cold + 1, frozen: false, thresholds: thresholds) == false)
   #expect(compressionCandidate(age: thresholds.cold, frozen: false, thresholds: thresholds) == true)
-  // Frozen (section 11.1 first-in-line): admitted one class earlier.
-  #expect(compressionCandidate(age: thresholds.cold / 2, frozen: true, thresholds: thresholds) == true)
-  #expect(compressionCandidate(age: thresholds.cold / 2, frozen: false, thresholds: thresholds) == false)
-  // But even frozen, a hot page is never compressed.
-  #expect(compressionCandidate(age: 0, frozen: true, thresholds: thresholds) == false)
+  // Frozen (section 11.1 first-in-line): admitted one epoch-class earlier.
+  #expect(compressionCandidate(age: thresholds.cold * 2, frozen: true, thresholds: thresholds) == true)
+  #expect(compressionCandidate(age: thresholds.cold * 2, frozen: false, thresholds: thresholds) == false)
+  // But even frozen, a just-accessed hot page is never compressed.
+  #expect(compressionCandidate(age: 255, frozen: true, thresholds: thresholds) == false)
 }
 
 @Test func recompressionAndSwapGateOnColdest() {
   let thresholds = machineColdnessThresholds()
-  #expect(recompressionCandidate(age: thresholds.coldest - 1, thresholds: thresholds) == false)
+  #expect(recompressionCandidate(age: thresholds.coldest + 1, thresholds: thresholds) == false)
   #expect(recompressionCandidate(age: thresholds.coldest, thresholds: thresholds) == true)
-  #expect(swapCandidate(age: thresholds.coldest - 1, thresholds: thresholds) == false)
+  #expect(swapCandidate(age: thresholds.coldest + 1, thresholds: thresholds) == false)
   #expect(swapCandidate(age: thresholds.coldest, thresholds: thresholds) == true)
 }
 

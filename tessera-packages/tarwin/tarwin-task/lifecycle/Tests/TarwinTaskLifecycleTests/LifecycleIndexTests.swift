@@ -70,7 +70,11 @@ final class LifecycleIndexTests: XCTestCase {
         registry.records[slot].koid = koid
         XCTAssertTrue(registry.index.insert(slot))
       }
-      let keys = (0..<1_024).map { UInt64(0x40_0000 + (($0 * 16 + 3) % 16_384) * 167) }
+      var keys: [UInt64] = []
+      for i in 0..<1_024 {
+        let slot = (i * 16 + 3) % 16_384
+        keys.append(UInt64(0x40_0000 + slot * 167))
+      }
       measure {
         var sum = 0
         for key in keys { sum &+= registry.index.find(key) ?? -1 }

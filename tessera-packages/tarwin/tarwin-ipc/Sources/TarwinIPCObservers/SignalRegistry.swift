@@ -55,10 +55,10 @@ public struct SignalRegistry: ~Copyable {
   ) {
     guard !entries.isEmpty, index.count == storage.count,
       entries.count == index.count * Self.observerSlotsPerObject,
-      index.baseAddress != nil, storage.baseAddress != nil, entries.baseAddress != nil
+      unsafe index.baseAddress != nil, unsafe storage.baseAddress != nil, unsafe entries.baseAddress != nil
     else { return nil }
-    self.entries = IPCPinnedSlab(index)
-    self.observers = IPCPinnedSlab(storage)
+    self.entries = unsafe IPCPinnedSlab(index)
+    self.observers = unsafe IPCPinnedSlab(storage)
     unsafe slotStorage = IPCPinnedSlab(entries)
     for i in index.indices {
       self.entries[i] = Entry()
@@ -111,7 +111,7 @@ public struct SignalRegistry: ~Copyable {
   // does not let the pointer outlive the registry lock under which it asked.
   private func pointer(toLiveListAt index: Int) -> UnsafeMutablePointer<SignalObservers>? {
     guard entries[index].live, observers[index].list != nil else { return nil }
-    return withUnsafeMutablePointer(to: &observers[index].list!) { $0 }
+    return withUnsafeMutablePointer(to: &observers[index].list!) { unsafe $0 }
   }
 
   /// The live observer list for an object, or nil when none is registered.
@@ -119,7 +119,7 @@ public struct SignalRegistry: ~Copyable {
   /// The pointer borrows the registry and dies with the caller's lock scope.
   public func lookup(_ koid: UInt64) -> UnsafeMutablePointer<SignalObservers>? {
     guard let i = slot(for: koid) else { return nil }
-    return pointer(toLiveListAt: i)
+    return unsafe pointer(toLiveListAt: i)
   }
 
   /// Vend the observer list for an object, creating it on first use. nil
@@ -128,21 +128,21 @@ public struct SignalRegistry: ~Copyable {
   public mutating func vend(
     for object: UnsafePointer<ObjectHeader>
   ) -> UnsafeMutablePointer<SignalObservers>? {
-    if let existing = slot(for: object.pointee.koid) {
-      return pointer(toLiveListAt: existing)
+    if let existing = unsafe slot(for: object.pointee.koid) {
+      return unsafe pointer(toLiveListAt: existing)
     }
     let i = freeHead
     guard i >= 0 else { return nil }
     freeHead = entries[i].freeNext
     entries[i].freeNext = -1
-    entries[i].koid = object.pointee.koid
+    entries[i].koid = unsafe object.pointee.koid
     entries[i].live = true
-    linkEntry(i, koid: object.pointee.koid)
+    unsafe linkEntry(i, koid: object.pointee.koid)
     let base = i * Self.observerSlotsPerObject
     let storage = slotStorage.slice(base..<base + Self.observerSlotsPerObject)
-    observers[i].list = SignalObservers(object: object, storage: storage)
+    observers[i].list = unsafe SignalObservers(object: object, storage: storage)
     count += 1
-    return pointer(toLiveListAt: i)
+    return unsafe pointer(toLiveListAt: i)
   }
 
   /// Resolve a ring-carried Object.waitAsync source, vend its observer list
@@ -162,16 +162,16 @@ public struct SignalRegistry: ~Copyable {
     case .wrongType: return SignalRingArmResult(status: .wrongType, wake: 0)
     case .accessDenied: return SignalRingArmResult(status: .denied, wake: 0)
     case .found(let ref):
-      let koid = ref.header.pointee.koid
-      guard let list = vend(for: ref.header) else {
-        ref.drop { _ in preconditionFailure("lost locked ring-wait source") }
+      let koid = unsafe ref.header.pointee.koid
+      guard let list = unsafe vend(for: ref.header) else {
+        unsafe ref.drop { _ in preconditionFailure("lost locked ring-wait source") }
         return SignalRingArmResult(status: .limit, wake: 0)
       }
-      let result = list.pointee.armInPort(
+      let result = unsafe list.pointee.armInPort(
         process: process, source: source, mask: mask, mode: mode,
         key: key, table: table, at: now, port: port, queue: &queue)
-      ref.drop { _ in preconditionFailure("lost locked ring-wait source") }
-      if list.pointee.count == 0, let index = slot(for: koid) { release(index) }
+      unsafe ref.drop { _ in preconditionFailure("lost locked ring-wait source") }
+      if unsafe list.pointee.count == 0, let index = slot(for: koid) { release(index) }
       return result
     }
   }
@@ -183,9 +183,9 @@ public struct SignalRegistry: ~Copyable {
     _ koid: UInt64, at now: UInt64, ports: inout P
   ) {
     guard let i = slot(for: koid) else { return }
-    guard let list = pointer(toLiveListAt: i) else { return }
-    list.pointee.changed(at: now, ports: &ports)
-    if list.pointee.count == 0 { release(i) }
+    guard let list = unsafe pointer(toLiveListAt: i) else { return }
+    unsafe list.pointee.changed(at: now, ports: &ports)
+    if unsafe list.pointee.count == 0 { release(i) }
   }
 
   /// Cancel every waiter of a dying object and release its entry. Must run
@@ -196,8 +196,8 @@ public struct SignalRegistry: ~Copyable {
     _ koid: UInt64, at now: UInt64, ports: inout P
   ) {
     guard let i = slot(for: koid) else { return }
-    guard let list = pointer(toLiveListAt: i) else { return }
-    list.pointee.destroy(at: now, ports: &ports)
+    guard let list = unsafe pointer(toLiveListAt: i) else { return }
+    unsafe list.pointee.destroy(at: now, ports: &ports)
     release(i)
   }
 
@@ -217,24 +217,24 @@ public struct SignalRegistry: ~Copyable {
     _ koid: UInt64, op: PortOperation, port: UInt64, at now: UInt64, ports: inout P
   ) {
     guard let i = slot(for: koid) else { return }
-    guard let list = pointer(toLiveListAt: i) else { return }
-    list.pointee.consumed(op, port: port, at: now, ports: &ports)
-    if list.pointee.count == 0 { release(i) }
+    guard let list = unsafe pointer(toLiveListAt: i) else { return }
+    unsafe list.pointee.consumed(op, port: port, at: now, ports: &ports)
+    if unsafe list.pointee.count == 0 { release(i) }
   }
 
   public mutating func cancelled<P: SignalPorts & ~Copyable>(
     _ koid: UInt64, op: PortOperation, port: UInt64, at now: UInt64, ports: inout P
   ) {
     guard let i = slot(for: koid) else { return }
-    guard let list = pointer(toLiveListAt: i) else { return }
-    list.pointee.cancelled(op, port: port, at: now, ports: &ports)
-    if list.pointee.count == 0 { release(i) }
+    guard let list = unsafe pointer(toLiveListAt: i) else { return }
+    unsafe list.pointee.cancelled(op, port: port, at: now, ports: &ports)
+    if unsafe list.pointee.count == 0 { release(i) }
   }
 
   public mutating func portClosed(_ koid: UInt64, op: PortOperation, port: UInt64) {
     guard let i = slot(for: koid) else { return }
-    guard let list = pointer(toLiveListAt: i) else { return }
-    list.pointee.portClosed(op, port: port)
-    if list.pointee.count == 0 { release(i) }
+    guard let list = unsafe pointer(toLiveListAt: i) else { return }
+    unsafe list.pointee.portClosed(op, port: port)
+    if unsafe list.pointee.count == 0 { release(i) }
   }
 }

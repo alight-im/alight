@@ -44,6 +44,7 @@ public struct ObserverSlot {
 /// One FIFO beside each observable header; serialize registration and signal
 /// mutation with its observer lock. Store only non-reusable KOIDs/tokens for
 /// ports: a wait cannot keep the last port handle or event-pair end alive.
+@safe
 public struct SignalObservers: ~Copyable {
   private var object: UnsafePointer<ObjectHeader>?
   private var slots: IPCPinnedSlab<ObserverSlot>
@@ -61,7 +62,7 @@ public struct SignalObservers: ~Copyable {
   /// every position with one before use, then replace it with a bound list;
   /// no position is ever uninitialized or deinitialized while the slab lives.
   public init() {
-    object = nil
+    unsafe object = nil
     unsafe slots = IPCPinnedSlab(UnsafeMutableBufferPointer(start: nil, count: 0))
     free = -1
   }
@@ -69,8 +70,8 @@ public struct SignalObservers: ~Copyable {
   /// The object a live list evaluates. Every public operation is called only
   /// on a bound list, under its observer lock.
   private var boundObject: UnsafePointer<ObjectHeader> {
-    guard let object else { preconditionFailure("observer list used while unbound") }
-    return object
+    guard let object = unsafe object else { preconditionFailure("observer list used while unbound") }
+    return unsafe object
   }
 
   /// At most 256 slots: the attachment names a slot in eight bits.
@@ -82,7 +83,7 @@ public struct SignalObservers: ~Copyable {
     object: UnsafePointer<ObjectHeader>, storage: UnsafeMutableBufferPointer<ObserverSlot>
   ) {
     precondition(storage.count <= 256)
-    self.object = object
+    unsafe self.object = unsafe object
     unsafe slots = IPCPinnedSlab(storage)
     free = storage.isEmpty ? -1 : 0
     for i in slots.indices {
@@ -95,7 +96,7 @@ public struct SignalObservers: ~Copyable {
   /// as one fixed sub-slab of an observer registry's larger slab.
   public init(object: UnsafePointer<ObjectHeader>, storage slab: IPCPinnedSlab<ObserverSlot>) {
     precondition(slab.count <= 256)
-    self.object = object
+    unsafe self.object = unsafe object
     slots = slab
     free = slab.isEmpty ? -1 : 0
     for i in slots.indices {
@@ -146,8 +147,8 @@ public struct SignalObservers: ~Copyable {
     case .wrongType: return .wrongType
     case .accessDenied: return .denied
     case .found(let ref):
-      let same = ref.header == boundObject
-      ref.drop { _ in preconditionFailure("lost locked source") }
+      let same = unsafe ref.header == boundObject
+      unsafe ref.drop { _ in preconditionFailure("lost locked source") }
       guard same else { return .invalidHandle }
     }
     let port: UInt64
@@ -156,12 +157,12 @@ public struct SignalObservers: ~Copyable {
     case .wrongType: return .wrongType
     case .accessDenied: return .denied
     case .found(let ref):
-      port = ref.header.pointee.koid
-      ref.drop { _ in preconditionFailure("lost locked port") }
+      port = unsafe ref.header.pointee.koid
+      unsafe ref.drop { _ in preconditionFailure("lost locked port") }
     }
     guard free >= 0 else { return .limit }
     let i = free
-    let id = boundObject.pointee.koid
+    let id = unsafe boundObject.pointee.koid
     guard
       let reservation = ports.withPort(
         port,
@@ -180,7 +181,7 @@ public struct SignalObservers: ~Copyable {
     slots[i].operation = op
     slots[i].mode = mode
     slots[i].mask = mask
-    let signals = boundObject.pointee.signals
+    let signals = unsafe boundObject.pointee.signals
     slots[i].previous = signals & mask
     if prev < 0 { first = i } else { slots[prev].next = i }
     last = i
@@ -208,13 +209,13 @@ public struct SignalObservers: ~Copyable {
     case .wrongType: return SignalRingArmResult(status: .wrongType, wake: 0)
     case .accessDenied: return SignalRingArmResult(status: .denied, wake: 0)
     case .found(let ref):
-      let same = ref.header == boundObject
-      ref.drop { _ in preconditionFailure("lost locked source") }
+      let same = unsafe ref.header == boundObject
+      unsafe ref.drop { _ in preconditionFailure("lost locked source") }
       guard same else { return SignalRingArmResult(status: .invalidHandle, wake: 0) }
     }
     guard free >= 0 else { return SignalRingArmResult(status: .limit, wake: 0) }
     let i = free
-    let id = boundObject.pointee.koid
+    let id = unsafe boundObject.pointee.koid
     guard
       let op = queue.reserve(
         object: id, key: key, kind: 1, owner: owner, repeating: mode != .once,
@@ -228,7 +229,7 @@ public struct SignalObservers: ~Copyable {
     slots[i].operation = op
     slots[i].mode = mode
     slots[i].mask = mask
-    let signals = boundObject.pointee.signals
+    let signals = unsafe boundObject.pointee.signals
     slots[i].previous = signals & mask
     if prev < 0 { first = i } else { slots[prev].next = i }
     last = i
@@ -306,7 +307,7 @@ public struct SignalObservers: ~Copyable {
   }
 
   public mutating func changed<P: SignalPorts & ~Copyable>(at now: UInt64, ports: inout P) {
-    let signals = boundObject.pointee.signals
+    let signals = unsafe boundObject.pointee.signals
     var i = first
     while i >= 0 {
       let next = slots[i].next
@@ -332,7 +333,7 @@ public struct SignalObservers: ~Copyable {
     _ op: PortOperation, port: UInt64, at now: UInt64, ports: inout P
   ) {
     guard let i = index(of: op, port: port) else { return }
-    if !evaluate(i, signals: boundObject.pointee.signals, now: now, ports: &ports) {
+    if unsafe !evaluate(i, signals: boundObject.pointee.signals, now: now, ports: &ports) {
       remove(i)
     }
   }

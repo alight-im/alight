@@ -80,25 +80,25 @@ public struct SplitBlockingChannelCalls<C: BlockingChannelCallCaller> {
   public mutating func begin(words: UnsafeBufferPointer<UInt64>) -> BlockingCallStep {
     // Words 10 and 11 are the completion port and key of the asynchronous
     // form. The blocking form has neither.
-    guard words.count == 12, words[10] == 0, words[11] == 0 else {
+    guard words.count == 12, unsafe words[10] == 0, unsafe words[11] == 0 else {
       return .completed(blockingError(1))
     }
-    let channel = words[0]
-    let deadline = words[9]
+    let channel = unsafe words[0]
+    let deadline = unsafe words[9]
     let denied = context.authorizeChannel(channel)
     guard denied == 0 else { return .completed(blockingError(denied)) }
 
     let range = context.userRange
     guard
-      let parameters = ChannelCallParameters(
+      let parameters = unsafe ChannelCallParameters(
         requestAddress: words[1], requestByteCount: words[2],
         requestHandlesAddress: words[3], requestHandleCount: words[4],
         responseAddress: words[5], responseByteCapacity: words[6],
         responseHandlesAddress: words[7], responseHandleCapacity: words[8]),
-      userBufferInRange(words[1], words[2], range.lowerBound, range.upperBound),
-      userBufferInRange(words[3], words[4] &* 8, range.lowerBound, range.upperBound),
-      userBufferInRange(words[5], words[6], range.lowerBound, range.upperBound),
-      userBufferInRange(words[7], words[8] &* 8, range.lowerBound, range.upperBound)
+      unsafe userBufferInRange(words[1], words[2], range.lowerBound, range.upperBound),
+      unsafe userBufferInRange(words[3], words[4] &* 8, range.lowerBound, range.upperBound),
+      unsafe userBufferInRange(words[5], words[6], range.lowerBound, range.upperBound),
+      unsafe userBufferInRange(words[7], words[8] &* 8, range.lowerBound, range.upperBound)
     else { return .completed(blockingError(1)) }
 
     switch context.startCall(channel: channel, parameters: parameters, deadline: deadline) {
@@ -161,7 +161,7 @@ public struct BlockingChannelCalls<C: BlockingChannelCallCaller>: CallProvider {
 
   public mutating func invoke(number: UInt64, words: UnsafeBufferPointer<UInt64>) -> CallResult {
     guard number == TarwinCall.channelCall else { return blockingError(10) }
-    var step = split.begin(words: words)
+    var step = unsafe split.begin(words: words)
     while true {
       switch step {
       case .completed(let result): return result
@@ -194,9 +194,9 @@ public struct ChannelCalls<Async: ChannelCallCaller, Blocking: BlockingChannelCa
   }
 
   public mutating func invoke(number: UInt64, words: UnsafeBufferPointer<UInt64>) -> CallResult {
-    guard words.count == 12, words[10] != 0 else {
-      return blocking.invoke(number: number, words: words)
+    guard words.count == 12, unsafe words[10] != 0 else {
+      return unsafe blocking.invoke(number: number, words: words)
     }
-    return asynchronous.invoke(number: number, words: words)
+    return unsafe asynchronous.invoke(number: number, words: words)
   }
 }

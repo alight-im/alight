@@ -236,7 +236,7 @@ public struct ServiceWaiters<CPU: DirectSwitchCPU & ~Copyable>: ~Copyable {
     receiver: inout HandleTable, invalidate: (UInt64) -> Void
   ) -> DirectServiceCall<CPU>? {
     withUnsafeMutablePointer(to: &receiver) {
-      directCall(
+      unsafe directCall(
         service: service, pair: pair, from: end, transaction: transaction, deadline: deadline,
         now: now, cpu: &cpu, message: message, replyTo: area, sender: &sender, peer: $0,
         invalidate: invalidate)
@@ -251,7 +251,7 @@ public struct ServiceWaiters<CPU: DirectSwitchCPU & ~Copyable>: ~Copyable {
     peer: UnsafeMutablePointer<HandleTable>?, invalidate: (UInt64) -> Void
   ) -> DirectServiceCall<CPU>? {
     guard let index = firstIndex(of: service.service), let waiting = slots[index].waiting,
-      let call = pair.directCall(
+      let call = unsafe pair.directCall(
         service: service, from: end, waiting: waiting,
         transaction: transaction, deadline: deadline, now: now, cpu: &cpu,
         message: message, replyTo: area, sender: &sender, peer: peer,
@@ -276,7 +276,7 @@ public struct ServiceWaiters<CPU: DirectSwitchCPU & ~Copyable>: ~Copyable {
     direct: Bool = true
   ) -> ServiceSubmission<CPU> {
     withUnsafeMutablePointer(to: &receiver) {
-      submitCall(
+      unsafe submitCall(
         service: service, pair: &pair, from: end, transaction: transaction, deadline: deadline,
         now: now, cpu: &cpu, message: message, replyTo: area, sender: &sender, peer: $0,
         invalidate: invalidate, retire: retire, notify: notify, direct: direct)
@@ -293,7 +293,7 @@ public struct ServiceWaiters<CPU: DirectSwitchCPU & ~Copyable>: ~Copyable {
     direct: Bool = true
   ) -> ServiceSubmission<CPU> {
     var transfers = NoServicePageTransfers()
-    return submitCall(
+    return unsafe submitCall(
       service: service, pair: &pair, from: end, transaction: transaction, deadline: deadline,
       now: now, cpu: &cpu, message: message, replyTo: area, sender: &sender, peer: peer,
       transfers: &transfers, invalidate: invalidate, retire: retire, notify: notify,
@@ -325,25 +325,25 @@ public struct ServiceWaiters<CPU: DirectSwitchCPU & ~Copyable>: ~Copyable {
     // fallback. Response-shaped, event-shaped or cross-transaction bytes are
     // not service requests at all; queueing them would strand the call as
     // undrainable ordinary input instead of reporting the invalid submission.
-    switch validateChannelHandleNames(message.names, table: sender) {
+    switch unsafe validateChannelHandleNames(message.names, table: sender) {
     case .allowed: break
     case .invalidHandle, .wrongType: return .failed(.invalidHandle)
     case .accessDenied: return .failed(.accessDenied)
     }
-    guard serviceRequestTransactionValid(message.bytes, transaction: transaction) else {
+    guard unsafe serviceRequestTransactionValid(message.bytes, transaction: transaction) else {
       return .failed(.invalidArgument)
     }
     // `direct` is false when the owner could not lock the table of the
     // process whose receivers are parked: the request then takes the ordered
     // channel path, which is always a valid way to deliver it.
-    if direct, let call = directCall(
+    if direct, let call = unsafe directCall(
       service: service, pair: pair, from: end, transaction: transaction,
       deadline: deadline, now: now, cpu: &cpu, message: message, replyTo: area,
       sender: &sender, peer: peer, invalidate: invalidate)
     {
       return .direct(call)
     }
-    let status = pair.sendServiceMessage(
+    let status = unsafe pair.sendServiceMessage(
       from: end, message: message, transfers: &transfers, table: &sender,
       invalidate: invalidate, retire: retire, notify: notify)
     guard status == .ok else { return .failed(status) }

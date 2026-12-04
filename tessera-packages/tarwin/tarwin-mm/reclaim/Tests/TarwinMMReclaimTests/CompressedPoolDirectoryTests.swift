@@ -92,15 +92,17 @@ private func withDirectory(
     for segment in [warm, cold, coldest] {
       directory.noteStored(segment, liveBytes: 2000, pageCount: 5)
     }
-    directory.noteColdestAge(warm, age: 1)
+    // Coldness is a low age: the coldest block is the smallest age.
+    directory.noteColdestAge(warm, age: 200)
     directory.noteColdestAge(cold, age: thresholds.coldest)
-    directory.noteColdestAge(coldest, age: thresholds.coldest + 3)
-    // Only segments at the coldest class are swap victims at all.
+    directory.noteColdestAge(coldest, age: thresholds.coldest > 3 ? thresholds.coldest - 3 : 0)
+    // Only segments at the coldest class are swap victims at all, and the
+    // smaller age wins.
     #expect(directory.pickSwapVictim(thresholds: thresholds) == coldest)
-    directory.noteColdestAge(coldest, age: 0)
+    directory.noteColdestAge(coldest, age: 250)
     #expect(directory.pickSwapVictim(thresholds: thresholds) == cold)
     // Warmed up entirely: no victim.
-    directory.noteColdestAge(cold, age: 2)
+    directory.noteColdestAge(cold, age: 100)
     #expect(directory.pickSwapVictim(thresholds: thresholds) == nil)
     // The ladder's estimate counts exactly the swappable segments' pages.
     directory.noteColdestAge(cold, age: thresholds.coldest)

@@ -1,0 +1,172 @@
+public enum TRFSJournalCommitFailure: Equatable {
+  case invalidInput
+  case noRecoveredAnchor
+  case transactionInactive
+  case volumeFull
+  case generationExhausted
+  case media
+  case fenced
+}
+
+/// Ordered publication of one append-only transaction. The caller serializes
+/// this value and supplies one private 4 KiB scratch page. Its ordering is the
+/// TRFS publication rule exactly: append, flush, write the other anchor
+/// durably, then acknowledge. A failed or uncertain flush or anchor write
+/// fences the writer until fresh recovery.
+public struct TRFSJournalCommitter<M: TRFSJournalMedia> {
+  public let media: M
+  public let mount: UInt64
+  let scratch: UnsafeMutableRawBufferPointer
+  public private(set) var anchor: TRFSJournalAnchor?
+  public private(set) var sectors: TRFSJournalCommittedSectors
+  public private(set) var fenced = false
+  public private(set) var lastFailure: TRFSJournalCommitFailure?
+
+  public init?(media: M, scratch: UnsafeMutableRawBufferPointer, mount: UInt64) {
+    guard media.sectors >= 4, scratch.count == TRFSJournalAnchors.sectorBytes,
+      scratch.baseAddress != nil,
+      let sectors = TRFSJournalCommittedSectors(volumeSectors: media.sectors, highWater: 2)
+    else { return nil }
+    self.media = media
+    self.mount = mount
+    self.scratch = scratch
+    self.sectors = sectors
+  }
+
+  private mutating func fail(_ failure: TRFSJournalCommitFailure) -> Bool {
+    lastFailure = failure
+    return false
+  }
+
+  /// Recover both anchors and install the selected high-water mark. Recovery
+  /// never formats a blank device.
+  @discardableResult
+  public mutating func recover(
+    verifyHead: (TRFSJournalReference) -> Bool = { _ in true }
+  ) -> TRFSJournalRecovery {
+    let recovered = TRFSJournalAnchors.recover(
+      media: media, scratch: scratch, verifyHead: verifyHead)
+    guard case .selected(let selected) = recovered else { return recovered }
+    guard sectors.installRecoveredHighWater(selected.firstUnused) else { return .malformed }
+    anchor = selected
+    return recovered
+  }
+
+  /// Format only a device whose two anchor sectors read as zeros. The body
+  /// discard is advisory and precedes the first anchor, so a power cut in
+  /// between leaves a blank volume rather than a partial one.
+  @discardableResult
+  public mutating func formatBlank() -> Bool {
+    guard !fenced, anchor == nil else { return fail(.invalidInput) }
+    for slot in UInt64(0)...1 {
+      guard media.readSector(slot, into: scratch) else { return fail(.media) }
+      guard TRFSJournalAnchors.zeros(UnsafeRawBufferPointer(scratch), from: 0, before: 4096)
+      else { return fail(.invalidInput) }
+    }
+    if sectors.admitsDiscard(first: 2, count: media.sectors - 2) {
+      media.discard(2, count: media.sectors - 2)
+    }
+    let first = TRFSJournalAnchor(
+      generation: 1, firstUnused: 2, volumeSectors: media.sectors, head: .empty)
+    guard TRFSJournalAnchors.encode(first, into: scratch) else { return fail(.invalidInput) }
+    guard media.writeSectorDurable(1, from: UnsafeRawBufferPointer(scratch)) else {
+      fenced = true
+      return fail(.media)
+    }
+    anchor = first
+    return true
+  }
+
+  @discardableResult
+  public mutating func beginTransaction() -> Bool {
+    guard !fenced else { return fail(.fenced) }
+    guard anchor != nil else { return fail(.noRecoveredAnchor) }
+    guard !sectors.full else { return fail(.volumeFull) }
+    guard sectors.beginTransaction() else { return fail(.transactionInactive) }
+    return true
+  }
+
+  /// Append one exact 4096-byte sector and return its partition-relative
+  /// index. A write failure fails the whole transaction; abandoning rewinds
+  /// the tail because nothing written here is reachable from a stable anchor.
+  public mutating func appendSector(_ bytes: UnsafeRawBufferPointer) -> UInt64? {
+    guard !fenced else {
+      _ = fail(.fenced)
+      return nil
+    }
+    guard bytes.count == TRFSJournalAnchors.sectorBytes, bytes.baseAddress != nil else {
+      _ = fail(.invalidInput)
+      return nil
+    }
+    guard let sector = sectors.allocateAppend() else {
+      _ = fail(sectors.transactionActive ? .volumeFull : .transactionInactive)
+      return nil
+    }
+    guard sectors.admitsTransactionWrite(sector), media.writeSector(sector, from: bytes) else {
+      _ = fail(.media)
+      return nil
+    }
+    return sector
+  }
+
+  /// Reserve mutable extent sectors in the open transaction's append run. The
+  /// sectors themselves are not written as contents; the metadata that names
+  /// this lease is what makes them committed allocation.
+  public mutating func reserveExtent(sectors count: UInt64) -> TRFSJournalExtentLease? {
+    guard !fenced, let lease = sectors.allocateExtent(sectors: count, mount: mount) else {
+      _ = fail(sectors.transactionActive ? .invalidInput : .transactionInactive)
+      return nil
+    }
+    return lease
+  }
+
+  /// Rewind an unpublished transaction. This is not deallocation of committed
+  /// storage: the transaction's sectors were never named by a stable anchor.
+  public mutating func abandonTransaction() {
+    sectors.abandonTransaction()
+  }
+
+  /// Publish `head` with every sector appended since `beginTransaction`.
+  /// `head` may be an older immutable root when branching; the high-water
+  /// mark still moves only forward.
+  @discardableResult
+  public mutating func commit(head: TRFSJournalReference) -> Bool {
+    guard !fenced else { return fail(.fenced) }
+    guard let base = anchor else { return fail(.noRecoveredAnchor) }
+    guard base.generation < UInt64.max else { return fail(.generationExhausted) }
+    guard let firstUnused = sectors.proposedFirstUnused else {
+      return fail(.transactionInactive)
+    }
+    guard head.valid(before: firstUnused) else { return fail(.invalidInput) }
+
+    // From the flush onward a lost answer is uncertain. Do not reuse the
+    // in-memory tail: the device may nevertheless hold the new anchor.
+    guard media.flush() else {
+      sectors.abandonTransaction()
+      fenced = true
+      return fail(.media)
+    }
+    let next = TRFSJournalAnchor(
+      generation: base.generation + 1,
+      firstUnused: firstUnused,
+      volumeSectors: media.sectors,
+      head: head)
+    guard TRFSJournalAnchors.encode(next, into: scratch) else {
+      sectors.abandonTransaction()
+      return fail(.invalidInput)
+    }
+    guard media.writeSectorDurable(next.slot, from: UnsafeRawBufferPointer(scratch)) else {
+      sectors.abandonTransaction()
+      fenced = true
+      return fail(.media)
+    }
+    guard sectors.commitTransaction() else {
+      // Same serialized state machine; reaching this is a composition bug,
+      // not a media state that can be retried safely.
+      fenced = true
+      return fail(.media)
+    }
+    anchor = next
+    return true
+  }
+}

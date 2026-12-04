@@ -351,6 +351,19 @@ printf '%s\n' "$tlbi" | grep -Eq 'cmp[[:space:]]+x0,[[:space:]]*#0x6'
 test "$(printf '%s\n' "$tlbi" | grep -cE 'dsb[[:space:]]+ishst')" -eq 1
 test "$(printf '%s\n' "$tlbi" | grep -cE 'dsb[[:space:]]+ish$')" -eq 1
 
+# Stage-two invalidation dispatch includes the leaf-exact and optional range
+# forms behind distinct selectors, inside the same barrier pair as the
+# all-levels and VM-wide operations.
+tlbi2=$(llvm-objdump -d "$out/Entry.o" | sed -n '/<tarwin_aarch64_tlbi_stage2>:/,/^$/p')
+printf '%s\n' "$tlbi2" | grep -Eq 'tlbi[[:space:]]+ipas2e1is,[[:space:]]*x1'
+printf '%s\n' "$tlbi2" | grep -Eq 'tlbi[[:space:]]+ipas2le1is,[[:space:]]*x1'
+printf '%s\n' "$tlbi2" | grep -Eq 'tlbi[[:space:]]+ripas2e1is,[[:space:]]*x1'
+printf '%s\n' "$tlbi2" | grep -Eq 'tlbi[[:space:]]+ripas2le1is,[[:space:]]*x1'
+printf '%s\n' "$tlbi2" | grep -Eq 'tlbi[[:space:]]+vmalls12e1is'
+printf '%s\n' "$tlbi2" | grep -Eq 'cmp[[:space:]]+x0,[[:space:]]*#0x5'
+test "$(printf '%s\n' "$tlbi2" | grep -cE 'dsb[[:space:]]+ishst')" -eq 1
+test "$(printf '%s\n' "$tlbi2" | grep -cE 'dsb[[:space:]]+ish$')" -eq 1
+
 # Local GIC CPU-interface initialization proves the system-register enable and
 # separate-deactivation control by read-back, rejects reserved priority widths
 # and noncanonical PMR bytes before enabling Group 1, clears exactly the

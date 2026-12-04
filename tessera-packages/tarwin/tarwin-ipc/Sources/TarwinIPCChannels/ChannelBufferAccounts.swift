@@ -25,6 +25,7 @@ public struct ChannelBufferAccount: ~Copyable {
 /// processes, channels or messages exist. An account's lock is a leaf, held
 /// for a few instructions; callers run with preemption disabled, as every
 /// holder of a channel pair's lock does.
+@safe
 public struct ChannelBufferAccounts: @unchecked Sendable {
   /// The most process slots a table can have, and the uses of one slot that
   /// can be told apart; a stamp holds both.
@@ -41,8 +42,8 @@ public struct ChannelBufferAccounts: @unchecked Sendable {
     guard let base = storage.baseAddress, (1...Self.maxSlots).contains(storage.count) else {
       return nil
     }
-    for slot in 0..<storage.count { (base + slot).initialize(to: ChannelBufferAccount()) }
-    accounts = base
+    for slot in 0..<storage.count { unsafe (base + slot).initialize(to: ChannelBufferAccount()) }
+    unsafe accounts = unsafe base
     count = storage.count
   }
 
@@ -53,10 +54,10 @@ public struct ChannelBufferAccounts: @unchecked Sendable {
     let generation = stamp >> 24
     guard generation != 0, slot < count else { return nil }
     while true {
-      let seen = accounts[slot].state.load(ordering: .relaxed)
+      let seen = unsafe accounts[slot].state.load(ordering: .relaxed)
       guard seen >> 1 == generation else { return nil }
       if seen & 1 == 0,
-        accounts[slot].state.compareExchange(
+        unsafe accounts[slot].state.compareExchange(
           expected: seen, desired: seen | 1, successOrdering: .acquiring,
           failureOrdering: .relaxed
         ).exchanged
@@ -69,9 +70,9 @@ public struct ChannelBufferAccounts: @unchecked Sendable {
   // Take the lock of a slot whatever it stands for.
   private func lockSlot(_ slot: Int) -> UInt64 {
     while true {
-      let seen = accounts[slot].state.load(ordering: .relaxed)
+      let seen = unsafe accounts[slot].state.load(ordering: .relaxed)
       if seen & 1 == 0,
-        accounts[slot].state.compareExchange(
+        unsafe accounts[slot].state.compareExchange(
           expected: seen, desired: seen | 1, successOrdering: .acquiring,
           failureOrdering: .relaxed
         ).exchanged
@@ -82,7 +83,7 @@ public struct ChannelBufferAccounts: @unchecked Sendable {
   }
 
   private func unlock(_ slot: Int, generation: UInt64) {
-    accounts[slot].state.store(generation << 1, ordering: .releasing)
+    unsafe accounts[slot].state.store(generation << 1, ordering: .releasing)
   }
 
   /// Start the account of the process that now has `slot`, with nothing
@@ -97,7 +98,7 @@ public struct ChannelBufferAccounts: @unchecked Sendable {
       unlock(slot, generation: generation)
       return nil
     }
-    accounts[slot].bytes.store(0, ordering: .relaxed)
+    unsafe accounts[slot].bytes.store(0, ordering: .relaxed)
     unlock(slot, generation: generation + 1)
     return (generation + 1) << 24 | UInt64(slot)
   }
@@ -108,7 +109,7 @@ public struct ChannelBufferAccounts: @unchecked Sendable {
   public func close(_ stamp: UInt64) {
     guard let generation = lock(stamp) else { return }
     let slot = Int(truncatingIfNeeded: stamp & 0xff_ffff)
-    accounts[slot].bytes.store(0, ordering: .relaxed)
+    unsafe accounts[slot].bytes.store(0, ordering: .relaxed)
     // The generation of a closed slot differs from every stamp given out; an
     // exhausted slot stays closed for good.
     unlock(slot, generation: min(generation + 1, Self.maxGeneration))
@@ -120,9 +121,9 @@ public struct ChannelBufferAccounts: @unchecked Sendable {
     guard stamp >> 24 != 0, slot < count else { return 0 }
     // The byte count is loaded between two looks at the generation, so a
     // count of another use of the slot is never reported.
-    let before = accounts[slot].state.load(ordering: .acquiring) >> 1
-    let bytes = accounts[slot].bytes.load(ordering: .acquiring)
-    let after = accounts[slot].state.load(ordering: .acquiring) >> 1
+    let before = unsafe accounts[slot].state.load(ordering: .acquiring) >> 1
+    let bytes = unsafe accounts[slot].bytes.load(ordering: .acquiring)
+    let after = unsafe accounts[slot].state.load(ordering: .acquiring) >> 1
     return before == stamp >> 24 && after == before ? bytes : 0
   }
 
@@ -131,7 +132,7 @@ public struct ChannelBufferAccounts: @unchecked Sendable {
   func charge(_ stamp: UInt64, _ amount: Int) -> Bool {
     guard let generation = lock(stamp) else { return false }
     let slot = Int(truncatingIfNeeded: stamp & 0xff_ffff)
-    accounts[slot].bytes.store(
+    unsafe accounts[slot].bytes.store(
       accounts[slot].bytes.load(ordering: .relaxed) &+ UInt64(amount), ordering: .releasing)
     unlock(slot, generation: generation)
     return true
@@ -142,9 +143,9 @@ public struct ChannelBufferAccounts: @unchecked Sendable {
   func release(_ stamp: UInt64, _ amount: Int) {
     guard let generation = lock(stamp) else { return }
     let slot = Int(truncatingIfNeeded: stamp & 0xff_ffff)
-    let held = accounts[slot].bytes.load(ordering: .relaxed)
+    let held = unsafe accounts[slot].bytes.load(ordering: .relaxed)
     assert(held >= UInt64(amount))
-    accounts[slot].bytes.store(held &- min(held, UInt64(amount)), ordering: .releasing)
+    unsafe accounts[slot].bytes.store(held &- min(held, UInt64(amount)), ordering: .releasing)
     unlock(slot, generation: generation)
   }
 }

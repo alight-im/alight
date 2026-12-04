@@ -77,10 +77,10 @@ public struct AsyncChannelCalls<C: ChannelCallCaller>: CallProvider {
   public mutating func invoke(number: UInt64, words: UnsafeBufferPointer<UInt64>) -> CallResult {
     guard number == TarwinCall.channelCall else { return callError(10) }
     guard words.count == 12 else { return callError(1) }
-    let channel = words[0]
-    let deadline = words[9]
-    let portName = words[10]
-    let key = words[11]
+    let channel = unsafe words[0]
+    let deadline = unsafe words[9]
+    let portName = unsafe words[10]
+    let key = unsafe words[11]
 
     // Handles before memory: the channel with Write, then the port with Write.
     let denied = context.authorizeChannel(channel)
@@ -93,21 +93,21 @@ public struct AsyncChannelCalls<C: ChannelCallCaller>: CallProvider {
 
     let range = context.userRange
     guard
-      let parameters = ChannelCallParameters(
+      let parameters = unsafe ChannelCallParameters(
         requestAddress: words[1], requestByteCount: words[2],
         requestHandlesAddress: words[3], requestHandleCount: words[4],
         responseAddress: words[5], responseByteCapacity: words[6],
         responseHandlesAddress: words[7], responseHandleCapacity: words[8]),
-      userBufferInRange(words[1], words[2], range.lowerBound, range.upperBound),
-      userBufferInRange(words[3], words[4] &* 8, range.lowerBound, range.upperBound),
-      userBufferInRange(words[5], words[6], range.lowerBound, range.upperBound),
-      userBufferInRange(words[7], words[8] &* 8, range.lowerBound, range.upperBound)
+      unsafe userBufferInRange(words[1], words[2], range.lowerBound, range.upperBound),
+      unsafe userBufferInRange(words[3], words[4] &* 8, range.lowerBound, range.upperBound),
+      unsafe userBufferInRange(words[5], words[6], range.lowerBound, range.upperBound),
+      unsafe userBufferInRange(words[7], words[8] &* 8, range.lowerBound, range.upperBound)
     else { return callError(1) }
 
     return context.withCallPort(named: portName) { port, table, process, calls, notifications, now in
       let status = port.authorize(portName, need: TarwinRights.write, table: table)
       guard status == 0 else { return callError(status) }
-      let id = port.header.pointee.koid
+      let id = unsafe port.header.pointee.koid
       let step: ChannelCallStep = port.withQueue(notify: { notifications.portEvent($0) }) { queue in
         switch calls.callChannel(
           process: process, object: channel, parameters: parameters, deadline: deadline,

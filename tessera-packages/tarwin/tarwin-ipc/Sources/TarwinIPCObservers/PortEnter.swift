@@ -31,8 +31,8 @@ struct OwnedPortRings: ~Copyable {
   private var submissions: PortSubmissions
   private var completion: RingEndpoint
   init?(process: UInt64, words: UnsafeBufferPointer<Atomic<UInt32>>) {
-    guard process != 0, let reader = PortSubmissions(fresh: words),
-      let writer = RingEndpoint(fresh: words, completion: true, producer: true),
+    guard process != 0, let reader = unsafe PortSubmissions(fresh: words),
+      let writer = unsafe RingEndpoint(fresh: words, completion: true, producer: true),
       reader.isPaired(with: writer)
     else { return nil }
     owner = process

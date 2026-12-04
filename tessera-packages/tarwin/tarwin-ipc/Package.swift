@@ -14,9 +14,9 @@ let package = Package(
     .package(path: "../tarwin-sched"), .package(path: "../tarwin-time"),
   ],
   targets: [
-    .target(name: "TarwinIPC"),
+    .target(name: "TarwinIPC", swiftSettings: [.strictMemorySafety()]),
     // The section 34.2 round-trip workload: user code, on no kernel table.
-    .target(name: "TarwinIPCRoundTrip"),
+    .target(name: "TarwinIPCRoundTrip", swiftSettings: [.strictMemorySafety()]),
     .target(
       name: "TarwinIPCObservers",
       dependencies: [
@@ -25,14 +25,14 @@ let package = Package(
         .product(name: "TarwinTime", package: "tarwin-time"),
         .product(name: "TarwinABI", package: "tarwin-syscall"),
         .product(name: "TarwinSyscall", package: "tarwin-syscall"),
-      ]),
+      ], swiftSettings: [.strictMemorySafety()]),
     .target(
       name: "TarwinIPCChannels",
       dependencies: [
         "TarwinIPC", .product(name: "TarwinObject", package: "tarwin-object"),
         .product(name: "TarwinSched", package: "tarwin-sched"),
         .product(name: "TarwinABI", package: "tarwin-syscall"),
-      ]),
+      ], swiftSettings: [.strictMemorySafety()]),
     .testTarget(
       name: "TarwinIPCTests",
       dependencies: [

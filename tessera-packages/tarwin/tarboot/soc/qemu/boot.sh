@@ -112,13 +112,15 @@ grep -q '^BOOT-TEST PASS' "$work/console.norecord" &&
 echo "boot.sh: panic record handed to the boot after a reset"
 
 # Section 6.6 (decision BO-082): the first boot was told of the display the
-# chain left configured, with the geometry the chain declared; the boot of a
-# chain that declares one in memory it leaves usable is told of none.
+# chain left configured, with the geometry the chain declared, and found
+# tarboot's splash still in it at kernel entry; the boot of a chain that
+# declares one in memory it leaves usable is told of none.
 [ -n "$(word framebuffer "$work/console.1")" ] &&
   [ "$(printf '%d' "0x$(word framebuffer-width "$work/console.1")")" = 640 ] &&
   [ "$(printf '%d' "0x$(word framebuffer-height "$work/console.1")")" = 480 ] &&
-  [ "$(printf '%d' "0x$(word framebuffer-stride "$work/console.1")")" = 640 ] || {
-  echo "boot.sh: the kernel was not told of the chain's framebuffer" >&2; exit 1; }
+  [ "$(printf '%d' "0x$(word framebuffer-stride "$work/console.1")")" = 640 ] &&
+  grep -q "ok   the framebuffer holds tarboot's splash at kernel entry" "$work/console.1" || {
+  echo "boot.sh: the kernel was not told of the chain's framebuffer and splash" >&2; exit 1; }
 TARBOOT_PREBUILT=1 TARBOOT_FRAMEBUFFER=unreserved sh "$here/run.sh" "$set/BOOT.TIR" "$set/BOOT.SIG" \
   "$utc" "$work" "$seconds" > "$work/console.noframebuffer"
 cat "$work/console.noframebuffer"
