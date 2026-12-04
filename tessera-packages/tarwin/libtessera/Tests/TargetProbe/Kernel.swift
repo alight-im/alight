@@ -1064,13 +1064,10 @@ struct ObserverSettlingProvider<P: CallProvider>: CallProvider {
     base.copyUserWords(number: number, from: address, into: destination)
   }
   mutating func invoke(number: UInt64, words: UnsafeBufferPointer<UInt64>) -> CallResult {
-    // Carry the value through its own mutating call rather than keeping a
-    // coroutine access to this stored property alive across the composition.
-    // The providers are value types over pinned kernel state, so the copy is
-    // only their pointers and small bookkeeping and is optimized away.
-    var copy = base
-    let result = copy.invoke(number: number, words: words)
-    base = copy
+    // The providers are value types over pinned kernel state, so the
+    // mutation is their small bookkeeping in place; the copy hooks above
+    // mutate through the same stored property directly.
+    let result = base.invoke(number: number, words: words)
     serviceTimers()
     settleObserverReports()
     return result
