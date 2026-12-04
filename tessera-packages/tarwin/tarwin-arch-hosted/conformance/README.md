@@ -49,9 +49,21 @@ Implemented suites so far:
 | `sched.work-interval` | Owner-only interval control, membership capacity, epoch-bound charging and completion, deadline-risk boost and capacity-scaled accounting |
 | `sched.heterogeneous-placement` | Background/utility core confinement, ISA feature and sibling-isolation filters, energy-aware wake selection and thermal frequency ceilings |
 | `sched.preemption-critical-section` | Exact 20 µs preemption-off boundary, nested windows as one outermost section, invalid exits and permanent clock-failure closure |
+| `memory.cow` | Clone write isolation, untouched sharing, pinned lifetime and tag-carrying copies through `MemoryObjectSpace` |
+| `memory.file` | Pager-lease faults, atomic read-to-write upgrade, partial-page tail zeroing and private file copy-on-write |
+| `memory.compression-swap` | Compressed-page ownership and restoration plus encrypted shared swap publication, per-owner reference retirement and decrypting restoration |
+| `memory.purge-jetsam` | Whole-object volatile discard with pin refusal and loss reporting, victim ordering, footprint limits and bounded jetsam evidence |
+| `memory.large-pages` | Transparent 2 MiB promotion only for uniform populated contiguous extents, with exact split-before-mutation behavior |
+| `memory.tags` | Tag preservation and independence across shared aliases, seals and copy-on-write snapshots |
+| `memory.sva` | Device-binding permission checks, PASID identity and invalidation-acknowledged unbind |
 | `time.clock-page` | Shared-page architectural addresses, frame validation, seqlocked publication, suspended-clock refusal and monotonic/boot split across sleep |
 | `time.timer-deadlines` | Upward comparator conversion, exact deadline ordering, generation-checked cancellation, periodic phase accounting, CPU-clock identity binding and monotonic wake sleep refusal |
 | `sched.deadline-admission-budget` | Feasible admission, overcommit refusal, unentitled refusal, deadline precedence |
+| `allocator.type-isolation` | Exact type-keyed heap zones: a freed slot is never reissued to another type, while the owning type can reuse it after quarantine |
+| `allocator.zero-tag-quarantine` | Allocation zero-fill, synchronous memory-tag issue/free/reuse access behavior, and the untagged heap's quarantine grace interval |
+| `allocator.failure` | Invalid-shape refusal, clean exhaustion without phantom charging, single-attempt contexts and externally driven reclamation retry |
+| `power.10000-cycles` | The production suspend-cycle suite at its full 10,000-cycle count over real hosted-CPU parking, memory self-refresh, device-plane ordering and wake-alarm interruption |
+| `power.connected-standby` | Connected-standby admission, maintenance wake handling and return to Running over the same production suspend path |
 
 Supplemental hosted development evidence (deliberately not acceptance-catalog
 keys, because the catalog's syscall coverage cases require the full valid and

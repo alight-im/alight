@@ -186,6 +186,13 @@ private func validate(
     if case .failure(let rejection) = validate(info, handoffRegions(panic: true)) {
       Issue.record("the panic-record region base was rejected: \(rejection)")
     }
+
+    info.framebuffer = 0x7_0008
+    info.width = 2
+    info.height = 2
+    info.stride = 2
+    info.format = 0
+    #expect(validate(info, handoffRegions(panic: true)) == .failure(.overlappingHandoffExtents))
   }
 
   @Test func physicalExtentsNamedByTheBlockCannotOverlap() {
@@ -244,6 +251,46 @@ private func validate(
     if case .failure(let rejection) = validate(info, regions) {
       Issue.record("firmware-runtime-data backing was rejected: \(rejection)")
     }
+  }
+
+  @Test func ownershipCoverageMayBeSplitAtMemoryMapBoundaries() {
+    var info = handoffInfo()
+    info.logAddress = 0x9_0000
+    info.logSize = 0x1800
+    let regions = [
+      PhysicalRegion(base: 0x2_0000, length: 0x1000, kind: 8, attributes: 0),
+      PhysicalRegion(base: 0x2_1000, length: 0x2000, kind: 8, attributes: 0),
+      PhysicalRegion(base: 0x3_0000, length: 0x1000, kind: 1, attributes: 0),
+      PhysicalRegion(base: 0x4_0000, length: 0x2800, kind: 7, attributes: 0),
+      PhysicalRegion(base: 0x4_2800, length: 0x2800, kind: 7, attributes: 0),
+      PhysicalRegion(base: 0x5_0000, length: testImageBytes, kind: 1, attributes: 0),
+      PhysicalRegion(base: 0x9_0000, length: 0x1000, kind: 1, attributes: 0),
+      PhysicalRegion(base: 0x9_1000, length: 0x1000, kind: 1, attributes: 0),
+    ]
+    if case .failure(let rejection) = validate(info, regions) {
+      Issue.record("split ownership coverage rejected: \(rejection)")
+    }
+  }
+
+  @Test func firmwareTablesEventLogAndFramebufferCannotOverlapEachOther() {
+    var info = handoffInfo()
+    info.deviceTree = 0
+    info.rsdp = 0x3_0000
+    info.uefiTable = 0x3_0010
+    #expect(validate(info, handoffRegions()) == .failure(.overlappingHandoffExtents))
+
+    info = handoffInfo()
+    info.logAddress = 0x3_0008
+    info.logSize = 0x100
+    #expect(validate(info, handoffRegions()) == .failure(.overlappingHandoffExtents))
+
+    info = handoffInfo()
+    info.framebuffer = 0x3_0000
+    info.width = 2
+    info.height = 2
+    info.stride = 2
+    info.format = 0
+    #expect(validate(info, handoffRegions()) == .failure(.overlappingHandoffExtents))
   }
 
   @Test func unsortedOverlappingOrUnknownMemoryMapEntriesAreMalformed() {

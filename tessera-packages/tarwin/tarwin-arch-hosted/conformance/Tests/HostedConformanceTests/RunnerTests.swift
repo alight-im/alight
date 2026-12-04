@@ -8,10 +8,14 @@ import XCTest
 // evidence is the kernel's behavior, and pinning it here would restate
 // constants rather than test behavior.
 final class RunnerTests: XCTestCase {
-  func testEveryCaseBootsItsOwnMachineAndRuns() {
+  func testEveryNonPowerCaseBootsItsOwnMachineAndRuns() {
+    // power.10000-cycles is the acceptance-length hardware interaction and
+    // belongs to an explicit conformance run, not to every edit-time harness
+    // execution; the shorter power cases still execute in SuiteExecutionTests.
+    let cases = allHostedCases().filter { $0.suite != HostedSuiteName.power }
     let runner = HostedRunner()
-    let results = runner.runAll(allHostedCases())
-    XCTAssertEqual(results.count, allHostedCases().count)
+    let results = runner.runAll(cases)
+    XCTAssertEqual(results.count, cases.count)
     for result in results {
       // Whatever the kernel did, the case executed: a machine was booted,
       // the body ran and reported one of the three outcomes with a summary.
@@ -63,6 +67,8 @@ final class RunnerTests: XCTestCase {
       XCTAssertTrue(seen.insert(kase.key).inserted, "duplicate key \(kase.key)")
       XCTAssertTrue(kase.key.contains("."), "\(kase.key) is not an acceptance-catalog key")
       XCTAssertGreaterThanOrEqual(kase.cpuCount, 1)
+      XCTAssertGreaterThanOrEqual(kase.lineCount, 0)
+      XCTAssertGreaterThanOrEqual(kase.messageVectorCount, 0)
     }
   }
 }

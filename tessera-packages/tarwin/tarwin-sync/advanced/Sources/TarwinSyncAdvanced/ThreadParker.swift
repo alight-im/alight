@@ -190,19 +190,23 @@ public struct ThreadParker: ~Copyable {
   /// consumes would either leak the fixed queue slot or leave a completed
   /// notification indistinguishable from one belonging to the next park.
   ///
-  /// `.alreadyConsumed` still participates in token consumption: it proves the
-  /// wake existed and a duplicate owner-side terminal path may be completing
-  /// the token half. `.stale` does not, because after re-arming the ticket can
-  /// no longer prove that this token belongs to its own wake rather than to
+  /// Only the call that performs the queue's `.consumed` transition consumes
+  /// the token. That transition happens exactly once for the wake, so it is
+  /// the unique owner of the token half; an `.alreadyConsumed` repeat carries
+  /// no authority over tokens. Treating it as authority would let a delayed
+  /// duplicate consume an unrelated unpark published for the successor park
+  /// after the first consumption but before the fixed slot re-armed.
+  /// `.stale` does not participate either, because after re-arming the ticket
+  /// can no longer prove that a token belongs to its own wake rather than to
   /// the successor park.
   @_semantics("tarwin.context.any")
   public borrowing func consumeWake(_ ticket: ParkTicket) -> ParkWakeConsumption {
     let edge = queue.consumeWake(ticket.edge)
     let consumedToken: Bool
     switch edge {
-    case .consumed, .alreadyConsumed:
+    case .consumed:
       consumedToken = consumeToken()
-    case .notWoken, .stale, .invalid:
+    case .alreadyConsumed, .notWoken, .stale, .invalid:
       consumedToken = false
     }
     return ParkWakeConsumption(edge: edge, tokenConsumed: consumedToken)

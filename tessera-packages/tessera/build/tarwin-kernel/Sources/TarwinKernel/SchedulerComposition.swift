@@ -2,6 +2,7 @@ import KCore
 import TarwinSched
 import TarwinSchedKernel
 import TarwinTime
+import TarwinWatchdogEntry
 
 // The composition of `TarwinSchedKernel`'s `KernelScheduler` into the
 // kernel image (Tarwin §12, §17.2): the machine boundary of every run
@@ -254,7 +255,8 @@ extension CompositionSchedulerPlatform: KernelSchedulerPlatform {
     let disarmed = scheduler()?.processorCounts(cpu)?.programmedDeadline == nil
     // Invariant: the processor's scheduling state is written only by
     // this processor, and this wait runs on it.
-    if disarmed && !unsafe state.pointee.idleNotified {
+    let notified = unsafe state.pointee.idleNotified
+    if disarmed && !notified {
       tarwinWatchdogCPUEnterIdle(UInt32(cpu))
       unsafe state.pointee.idleNotified = true
     }

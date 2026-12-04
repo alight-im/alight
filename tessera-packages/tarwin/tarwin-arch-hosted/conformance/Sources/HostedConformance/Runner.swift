@@ -27,10 +27,14 @@ public struct HostedCaseResult: Sendable {
 public struct HostedRunner: Sendable {
   public init() {}
 
-  /// Boots a machine of the case's geometry with a manual counter, so time
-  /// in the evidence advances only where the case advances it.
+  /// Boots a machine of the case's geometry and clock. Most cases use the
+  /// registry's manual default, so time in their evidence advances only where
+  /// the case advances it; a case that models a real suspend or interrupt
+  /// interaction explicitly asks for the host counter.
   private func boot(for kase: HostedCase) -> HostedMachine? {
-    HostedMachine(cpuCount: kase.cpuCount, counter: .manual(start: 1_000))
+    HostedMachine(
+      cpuCount: kase.cpuCount, lineCount: kase.lineCount,
+      messageVectorCount: kase.messageVectorCount, counter: kase.counter)
   }
 
   public func run(_ kase: HostedCase) -> HostedCaseResult {

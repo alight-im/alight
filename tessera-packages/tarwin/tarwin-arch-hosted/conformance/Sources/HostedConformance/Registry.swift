@@ -40,8 +40,17 @@ public func hostedSuites() -> [HostedSuite] {
       name: HostedSuiteName.scheduling,
       cases: schedulingCases()),
     HostedSuite(
+      name: HostedSuiteName.memory,
+      cases: memoryCases()),
+    HostedSuite(
       name: "time",
       cases: timeCases()),
+    HostedSuite(
+      name: HostedSuiteName.allocator,
+      cases: allocatorCases()),
+    HostedSuite(
+      name: HostedSuiteName.power,
+      cases: powerCases()),
   ]
 }
 

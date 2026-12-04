@@ -590,9 +590,8 @@ func startScheduler(_ record: UnsafeMutablePointer<BootRecord>) {
   guard record.pointee.firstThreadContext != 0 else { return }
   states.pointee.idleContext = record.pointee.firstThreadContext
 
+  let startup = createKernelThread(entry: address(threadEntry), argument: 0)
   guard archStartTimer(info: record.pointee.info, layout: layout),
-    case let startup = createKernelThread(
-      entry: address(threadEntry), argument: 0),
     startup != 0,
     composed.create(thread: startup, qos: SchedClass.normal)
   else { return }
