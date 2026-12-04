@@ -93,7 +93,9 @@ struct TaskRuntime {
         mach_task_self_, &address, length, 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE, 0, 0, 0,
         VM_PROT_NONE, VM_PROT_NONE, VM_INHERIT_NONE)
     case .createThread(let id, let entry, let argument, let stack, let tls):
-      guard id != 0, threadIndex(id) == nil else { return KERN_INVALID_ARGUMENT }
+      guard id != 0, threadIndex(id) == nil,
+        Self.containsGuestByte(entry), Self.containsGuestByte(stack), Self.containsGuestByte(tls)
+      else { return KERN_INVALID_ARGUMENT }
       guard let index = (0..<threads.count).first(where: { threads[$0].port == 0 }) else {
         return KERN_RESOURCE_SHORTAGE
       }
@@ -135,7 +137,9 @@ struct TaskRuntime {
       threads[index] = ThreadSlot(id: id, port: thread, reply: reply, pthread: pthread)
       return KERN_SUCCESS
     case .setThreadState(let id, let requested):
-      guard let index = threadIndex(id) else { return KERN_INVALID_ARGUMENT }
+      guard let index = threadIndex(id),
+        Self.containsGuestByte(requested.pc), Self.containsGuestByte(requested.stack)
+      else { return KERN_INVALID_ARGUMENT }
       var state = arm_thread_state64_t()
       withUnsafeMutableBytes(of: &state.__x) { destination in
         for i in 0..<29 { destination.storeBytes(of: requested.registers[i], toByteOffset: i * 8, as: UInt64.self) }
@@ -182,6 +186,10 @@ struct TaskRuntime {
   private static func containsGuestPages(address: UInt64, length: UInt64) -> Bool {
     TaskWindow.contains(address: address, length: length)
       && address < TaskGatePage.address && length <= TaskGatePage.address - address
+  }
+
+  private static func containsGuestByte(_ address: UInt64) -> Bool {
+    address >= TaskWindow.base && address < TaskGatePage.address
   }
 
   private static func set(_ state: arm_thread_state64_t, on thread: mach_port_t) -> kern_return_t {
