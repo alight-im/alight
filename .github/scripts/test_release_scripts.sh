@@ -2198,7 +2198,11 @@ echo "== publish_release.sh / reconcile_release_assets.sh / verify_release_asset
 # *-applied variants applying the mutation and then dropping the response —
 # the failure mode idempotent retry exists for. asset-list instead fails
 # persistently, because the unlistable-release fixture must exhaust the
-# reconciliation read retry rather than succeeding on the second read.
+# reconciliation read retry rather than succeeding on the second read. The
+# ref-read, state-read and body-read keys fail one read of the tag ref, the
+# release state or the release notes — the transient shape the read-only
+# retry in validate_release_state.sh exists for — while their *-always
+# variants fail every attempt so the exhaustion verdict is exercised too.
 export RELEASE_RETRY_BACKOFF=0
 export RELEASE_RUN_ID=424242
 export RELEASE_TAG_STATE=absent
@@ -2262,6 +2266,16 @@ if [ "${1:-}" = api ]; then
             ;;
         'repos/{owner}/{repo}/git/ref/tags/'*)
             ref=${endpoint#'repos/{owner}/{repo}/git/ref/tags/'}
+            # Read-failure injection exercises the read retry in the state
+            # validation scripts: the once-only key must be retried into an
+            # acceptance, the persistent key must exhaust the retry into a
+            # refusal rather than ever validating unread state.
+            if fired ref-read; then
+                exit 1
+            fi
+            case ",${GH_STUB_FAIL:-}," in
+                *,ref-read-always,*) exit 1 ;;
+            esac
             if [ -f "$state/.refs/$ref" ]; then
                 ref_value=$(cat "$state/.refs/$ref")
             elif [ -d "$state/$ref" ]; then
@@ -2339,9 +2353,21 @@ case $op in
             exit 0
         fi
         if [ "$json_fields" = body ]; then
+            if fired body-read; then
+                exit 1
+            fi
+            case ",${GH_STUB_FAIL:-}," in
+                *,body-read-always,*) exit 1 ;;
+            esac
             cat "$state/$tag/.body" 2>/dev/null || true
             exit 0
         fi
+        if fired state-read; then
+            exit 1
+        fi
+        case ",${GH_STUB_FAIL:-}," in
+            *,state-read-always,*) exit 1 ;;
+        esac
         draft=false
         prerelease=false
         [ -e "$state/$tag/.draft" ] && draft=true
@@ -2805,6 +2831,183 @@ check "stale scratch bytes cannot mask published corruption" 1 \
     bash "$scripts/verify_release_assets.sh" "$pub_tag" "$pub_dist" "$work/verify" deadbeef
 expect_in "scratch-masked corruption is still named" \
     "differs from the built binary"
+
+new_pub_fixture
+
+echo "== validate_release_state.sh =="
+
+# Publication, reconciliation and round-trip verification all revalidate the
+# release through this script before mutating or trusting it, so its own
+# verdict matrix is pinned directly here rather than only indirectly through
+# whichever caller happened to seed foreign state. Each fixture begins from
+# one automation-owned release and breaks exactly one property.
+new_validate_fixture() {
+    rm -rf "$pub_state"
+    mkdir -p "$pub_state/$pub_tag" "$pub_state/.refs"
+    echo deadbeef > "$pub_state/.refs/$pub_tag"
+    printf '%s\n' "$pub_marker" > "$pub_state/$pub_tag/.body"
+    GH_STUB_FAIL=
+}
+
+new_validate_fixture
+check "automation-owned release state validates" 0 \
+    bash "$scripts/validate_release_state.sh" "$pub_tag" deadbeef
+expect_in "state acceptance announces the match" "still matches deadbeef"
+
+new_validate_fixture
+check "state validation refuses missing arguments" 2 \
+    bash "$scripts/validate_release_state.sh" "$pub_tag"
+
+new_validate_fixture
+check "state validation refuses a non-hexadecimal target" 2 \
+    bash "$scripts/validate_release_state.sh" "$pub_tag" nothex
+
+new_validate_fixture
+check "state validation refuses an uppercase target" 2 \
+    bash "$scripts/validate_release_state.sh" "$pub_tag" DEADBEEF
+
+new_validate_fixture
+check "state validation refuses an empty run id" 2 \
+    env RELEASE_RUN_ID= bash "$scripts/validate_release_state.sh" "$pub_tag" deadbeef
+
+new_validate_fixture
+check "state validation refuses a non-numeric run id" 2 \
+    env RELEASE_RUN_ID=run-x bash "$scripts/validate_release_state.sh" "$pub_tag" deadbeef
+
+new_validate_fixture
+check "state validation refuses an unknown plan-time tag state" 2 \
+    env RELEASE_TAG_STATE=conflicting bash "$scripts/validate_release_state.sh" \
+        "$pub_tag" deadbeef
+
+new_validate_fixture
+check "state validation refuses an empty plan-time tag state" 2 \
+    env RELEASE_TAG_STATE= bash "$scripts/validate_release_state.sh" "$pub_tag" deadbeef
+
+new_validate_fixture
+echo cafebabe > "$pub_state/.refs/$pub_tag"
+check "moved lightweight tag refused during state validation" 1 \
+    bash "$scripts/validate_release_state.sh" "$pub_tag" deadbeef
+expect_in "state moved-tag refusal names the foreign commit" "exists at cafebabe"
+
+new_validate_fixture
+mkdir -p "$pub_state/.tag-objects"
+echo tag:annotated-object > "$pub_state/.refs/$pub_tag"
+echo deadbeef > "$pub_state/.tag-objects/annotated-object"
+check "annotated tag at the target validates" 0 \
+    bash "$scripts/validate_release_state.sh" "$pub_tag" deadbeef
+
+new_validate_fixture
+mkdir -p "$pub_state/.tag-objects"
+echo tag:annotated-object > "$pub_state/.refs/$pub_tag"
+echo cafebabe > "$pub_state/.tag-objects/annotated-object"
+check "annotated tag peeled to another commit refused" 1 \
+    bash "$scripts/validate_release_state.sh" "$pub_tag" deadbeef
+expect_in "peeled-move refusal names the foreign commit" "exists at cafebabe"
+
+new_validate_fixture
+touch "$pub_state/$pub_tag/.draft"
+check "draft release refused during state validation" 1 \
+    bash "$scripts/validate_release_state.sh" "$pub_tag" deadbeef
+expect_in "state draft refusal says why" "is a draft"
+
+new_validate_fixture
+echo cafebabe > "$pub_state/$pub_tag/.target"
+check "re-targeted release refused during state validation" 1 \
+    bash "$scripts/validate_release_state.sh" "$pub_tag" deadbeef
+expect_in "state target refusal names the foreign target" "targets cafebabe"
+
+new_validate_fixture
+touch "$pub_state/$pub_tag/.prerelease"
+check "prerelease shape mismatch refused for a final tag" 1 \
+    bash "$scripts/validate_release_state.sh" "$pub_tag" deadbeef
+expect_in "state final-tag mismatch is named" "prerelease=true, expected false"
+
+new_validate_fixture
+mkdir -p "$pub_state/$pre_tag"
+echo deadbeef > "$pub_state/.refs/$pre_tag"
+printf '%s\n' "$pub_marker" > "$pub_state/$pre_tag/.body"
+touch "$pub_state/$pre_tag/.prerelease"
+check "matching prerelease shape validates" 0 \
+    bash "$scripts/validate_release_state.sh" "$pre_tag" deadbeef
+
+new_validate_fixture
+mkdir -p "$pub_state/$pre_tag"
+echo deadbeef > "$pub_state/.refs/$pre_tag"
+printf '%s\n' "$pub_marker" > "$pub_state/$pre_tag/.body"
+check "missing prerelease flag refused for a prerelease tag" 1 \
+    bash "$scripts/validate_release_state.sh" "$pre_tag" deadbeef
+expect_in "state prerelease-tag mismatch is named" "prerelease=false, expected true"
+
+new_validate_fixture
+printf 'hand-written release notes\n' > "$pub_state/$pub_tag/.body"
+check "release without an automation marker refused in validation" 1 \
+    bash "$scripts/validate_release_state.sh" "$pub_tag" deadbeef
+expect_in "state marker refusal says why" \
+    "does not carry a resumable automation marker"
+
+new_validate_fixture
+printf 'notes <!-- tarwin-release-automation-run:%s --> trailing\n' \
+    "$RELEASE_RUN_ID" > "$pub_state/$pub_tag/.body"
+check "marker embedded in a larger line does not count" 1 \
+    bash "$scripts/validate_release_state.sh" "$pub_tag" deadbeef
+
+new_validate_fixture
+printf '%s \n' "$pub_marker" > "$pub_state/$pub_tag/.body"
+check "marker with trailing whitespace does not count" 1 \
+    bash "$scripts/validate_release_state.sh" "$pub_tag" deadbeef
+
+new_validate_fixture
+printf '%s\n' '<!-- tarwin-release-automation-run:999999 -->' \
+    > "$pub_state/$pub_tag/.body"
+check "another run's marker refused when the tag was absent" 1 \
+    bash "$scripts/validate_release_state.sh" "$pub_tag" deadbeef
+expect_in "absent-tag race refusal says why" "same-tag race state"
+
+new_validate_fixture
+printf '%s\n' '<!-- tarwin-release-automation-run:999999 -->' \
+    > "$pub_state/$pub_tag/.body"
+check "another run's marker accepted when the tag pre-existed" 0 \
+    env RELEASE_TAG_STATE=matching bash "$scripts/validate_release_state.sh" \
+        "$pub_tag" deadbeef
+
+new_validate_fixture
+printf '%s\n%s\n' '<!-- tarwin-release-automation-run:999999 -->' \
+    "$pub_marker" > "$pub_state/$pub_tag/.body"
+check "this run's marker wins beside an earlier one" 0 \
+    bash "$scripts/validate_release_state.sh" "$pub_tag" deadbeef
+
+new_validate_fixture
+check "transient tag ref read failure retried into acceptance" 0 \
+    env GH_STUB_FAIL=ref-read bash "$scripts/validate_release_state.sh" \
+        "$pub_tag" deadbeef
+
+new_validate_fixture
+check "persistently unreadable tag ref refused" 1 \
+    env GH_STUB_FAIL=ref-read-always bash "$scripts/validate_release_state.sh" \
+        "$pub_tag" deadbeef
+expect_in "unreadable-ref refusal says why" "could not verify that tag"
+
+new_validate_fixture
+check "transient release state read failure retried" 0 \
+    env GH_STUB_FAIL=state-read bash "$scripts/validate_release_state.sh" \
+        "$pub_tag" deadbeef
+
+new_validate_fixture
+check "persistently unreadable release state refused" 1 \
+    env GH_STUB_FAIL=state-read-always bash "$scripts/validate_release_state.sh" \
+        "$pub_tag" deadbeef
+expect_in "unreadable-state refusal says why" "could not inspect release"
+
+new_validate_fixture
+check "transient release notes read failure retried" 0 \
+    env GH_STUB_FAIL=body-read bash "$scripts/validate_release_state.sh" \
+        "$pub_tag" deadbeef
+
+new_validate_fixture
+check "persistently unreadable release notes refused" 1 \
+    env GH_STUB_FAIL=body-read-always bash "$scripts/validate_release_state.sh" \
+        "$pub_tag" deadbeef
+expect_in "unreadable-notes refusal says why" "could not inspect the release notes"
 
 new_pub_fixture
 
