@@ -37,30 +37,22 @@ final class SuiteExecutionTests: XCTestCase {
   }
 
   func testRingSemanticsHold() {
-    let result = run("objects.ring-semantics")
+    let result = run("ipc.ring")
     XCTAssertEqual(
       result.outcome.status, .pass, "ring semantics wrong: \(result.outcome.summary)")
     XCTAssertTrue(
       result.outcome.rows.contains {
-        $0.hasPrefix("ring-behavior\tstride-64-ordered-capacity-notifications\tcompleted-passed")
-      })
-    XCTAssertTrue(
-      result.outcome.rows.contains {
-        $0.hasPrefix("ring-behavior\thostile-cursor-fails-closed\tcompleted-passed")
+        $0 == "object-ipc-behavior\tring-semantics\tcompleted-passed"
       })
   }
 
   func testPortCompletionSemanticsHold() {
-    let result = run("objects.port-completion-semantics")
+    let result = run("ipc.port")
     XCTAssertEqual(
       result.outcome.status, .pass, "port semantics wrong: \(result.outcome.summary)")
     XCTAssertTrue(
       result.outcome.rows.contains {
-        $0.hasPrefix("port-completion\tcompletion-ring-backpressure-no-loss\tcompleted-passed")
-      })
-    XCTAssertTrue(
-      result.outcome.rows.contains {
-        $0.hasPrefix("port-completion\tclose-disarms-and-invalidates\tcompleted-passed")
+        $0 == "object-ipc-behavior\tport-semantics\tcompleted-passed"
       })
   }
 
@@ -107,31 +99,34 @@ final class SuiteExecutionTests: XCTestCase {
   }
 
   func testChannelCompletionCancellationAndPeerDeathHold() {
-    let result = run("objects.channel-completion-cancel-close")
+    let result = run("ipc.cancel")
     XCTAssertEqual(
       result.outcome.status, .pass,
       "channel completion ownership wrong: \(result.outcome.summary)")
     XCTAssertTrue(
       result.outcome.rows.contains {
-        $0.hasPrefix("channel-completion\tcancellation-completion-exactly-once\tcompleted-passed")
+        $0 == "object-ipc-behavior\tcancellation\tcompleted-passed"
       })
+  }
+
+  func testChannelPeerDeathHolds() {
+    let result = run("ipc.peer-death")
+    XCTAssertEqual(
+      result.outcome.status, .pass,
+      "channel peer-death ownership wrong: \(result.outcome.summary)")
     XCTAssertTrue(
       result.outcome.rows.contains {
-        $0.hasPrefix("channel-completion\tpeer-close-completion-exactly-once\tcompleted-passed")
+        $0 == "object-ipc-behavior\tpeer-death\tcompleted-passed"
       })
   }
 
   func testSynchronousCallSemanticsHold() {
-    let result = run("objects.synchronous-call-semantics")
+    let result = run("ipc.call")
     XCTAssertEqual(
       result.outcome.status, .pass, "synchronous calls wrong: \(result.outcome.summary)")
     XCTAssertTrue(
       result.outcome.rows.contains {
-        $0.hasPrefix("synchronous-call\tdirect-switch-charges-caller\tcompleted-passed")
-      })
-    XCTAssertTrue(
-      result.outcome.rows.contains {
-        $0.hasPrefix("synchronous-call\ttransaction-matching-exactly-once\tcompleted-passed")
+        $0 == "object-ipc-behavior\tsynchronous-call-semantics\tcompleted-passed"
       })
   }
 
@@ -187,5 +182,15 @@ final class SuiteExecutionTests: XCTestCase {
     let result = run("sched.preemption-critical-section")
     XCTAssertEqual(
       result.outcome.status, .pass, "preemption budget wrong: \(result.outcome.summary)")
+  }
+
+  func testClockPageHolds() {
+    let result = run("time.clock-page")
+    XCTAssertEqual(result.outcome.status, .pass, "clock page wrong: \(result.outcome.summary)")
+  }
+
+  func testTimerDeadlinesHold() {
+    let result = run("time.timer-deadlines")
+    XCTAssertEqual(result.outcome.status, .pass, "timers wrong: \(result.outcome.summary)")
   }
 }

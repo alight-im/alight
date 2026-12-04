@@ -468,3 +468,75 @@ import Testing
     }
   }
 }
+
+@Test func crossShardCompactionMovesBytesWithoutChangingCompressedIdentity() {
+  let shardCount = 3
+  var backing = [UInt8](repeating: 0, count: shardCount * 4096)
+  var slotRecords = [CompressedSlot](repeating: CompressedSlot(), count: shardCount * 64)
+  var shardRecords = [CompressedSegmentShard](repeating: CompressedSegmentShard(), count: shardCount)
+  var positionRecords = [Int](repeating: 0, count: shardCount)
+
+  backing.withUnsafeMutableBufferPointer { storage in
+    slotRecords.withUnsafeMutableBufferPointer { slots in
+      shardRecords.withUnsafeMutableBufferPointer { shards in
+        positionRecords.withUnsafeMutableBufferPointer { positions in
+          guard var pool = CompressedSegment(
+            identity: 304, storage: storage, slots: slots, shards: shards,
+            shardPositions: positions)
+          else {
+            Issue.record("compaction pool")
+            return
+          }
+          var frame = buffer(4096)
+          var table = TestTable()
+          var references: [CompressedPage] = []
+          for index in 0..<96 {
+            frame.data[0] = UInt8(index)
+            guard let stored = pool.store(frame, tagged: false, table: &table) else {
+              Issue.record("store \(index)")
+              return
+            }
+            references.append(stored)
+          }
+
+          // Free-space selection rotates tiny blocks across the shards, so
+          // choose victim shard zero from observed storage rather than assuming
+          // an artificial fill order. Move every one of its occupants into the
+          // emptier of the other two shards. Stable slot ownership stays where
+          // each block was first issued; only byte occupancy moves.
+          var victimBlocks: [CompressedPage] = []
+          for reference in references where pool.storageShard(of: reference) == 0 {
+            victimBlocks.append(reference)
+          }
+          #expect(!victimBlocks.isEmpty)
+          #expect(pool.moveCompressedBlock(victimBlocks[0], toShard: 0) == false)
+          for reference in victimBlocks {
+            let firstCount = pool.shardOccupancyCount(1) ?? Int.max
+            let secondCount = pool.shardOccupancyCount(2) ?? Int.max
+            let target = firstCount <= secondCount ? 1 : 2
+            #expect(pool.moveCompressedBlock(reference, toShard: target) == true)
+          }
+          #expect(pool.shardUsedBytes(0) == 0)
+          #expect(pool.shardOccupancyCount(0) == 0)
+          #expect(pool.firstOccupant(ofShard: 0) == nil)
+          #expect(pool.storageShard(of: victimBlocks[0]) != 0)
+
+          var output = buffer(4096)
+          for index in [0, 1, 31, 32, 63, 95] {
+            #expect(pool.restore(references[index], into: &output, tagged: false) == true)
+            #expect(output.data[0] == UInt8(index))
+          }
+
+          // Final discard removes bytes from the shard that currently holds
+          // them, not from the shard that owns the stable slot. The pool still
+          // returns exactly to empty.
+          for reference in references { #expect(pool.discard(reference) == true) }
+          #expect(pool.usedBytes == 0)
+          #expect(pool.shardUsedBytes(0) == 0)
+          #expect(pool.shardUsedBytes(1) == 0)
+          #expect(pool.shardUsedBytes(2) == 0)
+        }
+      }
+    }
+  }
+}

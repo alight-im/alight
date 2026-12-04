@@ -213,41 +213,27 @@ private func synchronousDirectSwitchDonationHolds(machine: HostedMachine) -> Boo
   return true
 }
 
-/// `objects.synchronous-call-semantics`: service-wire routing, transaction
+/// `ipc.call`: service-wire routing, transaction
 /// matching, call-state ownership and the direct-switch scheduling donation
 /// of section 16.4 on the hosted machine.
 func makeSynchronousCallCase() -> HostedCase {
   HostedCase(
-    key: "objects.synchronous-call-semantics", suite: HostedSuiteName.objectsIPC,
+    key: "ipc.call", suite: HostedSuiteName.objectsIPC,
     title: "synchronous calls, direct switch and context donation"
   ) { context in
     guard let outcome = context.onCPU(0, {
       () -> HostedCaseOutcome in
-      var rows: [String] = []
       var failures: [String] = []
-      ipcEvidence(
-        &rows, &failures, behavior: "wire-routing-shape",
-        passed: synchronousWireRoutingHolds(),
-        detail: "request, reply or event routing wrong", family: "synchronous-call")
-      ipcEvidence(
-        &rows, &failures, behavior: "transaction-matching-exactly-once",
-        passed: synchronousTransactionTableHolds(),
-        detail: "duplicate, expiry, cancellation or peer close wrong", family: "synchronous-call")
-      ipcEvidence(
-        &rows, &failures, behavior: "service-call-state-single-winner",
-        passed: synchronousServiceCallStateHolds(),
-        detail: "receive, reply, timeout or cancellation transition wrong",
-        family: "synchronous-call")
-      ipcEvidence(
-        &rows, &failures, behavior: "direct-switch-charges-caller",
-        passed: synchronousDirectSwitchDonationHolds(machine: context.machine),
-        detail: "server did not execute on the caller context or hand back directly",
-        family: "synchronous-call")
-      if failures.isEmpty {
-        return .passed(
-          "wire routing, transaction ownership, service state and direct-switch donation held",
-          rows: rows)
-      }
+      if !synchronousWireRoutingHolds() { failures.append("wire-routing") }
+      if !synchronousTransactionTableHolds() { failures.append("transaction-matching") }
+      if !synchronousServiceCallStateHolds() { failures.append("service-call-state") }
+      if !synchronousDirectSwitchDonationHolds(machine: context.machine) { failures.append("direct-switch-donation") }
+      let passed = failures.isEmpty && context.machine.frameFaultCount == 0
+      let rows = [
+        "object-ipc-behavior\tsynchronous-call-semantics\t\(passed ? "completed-passed" : "completed-failed")"
+      ]
+      if passed { return .passed("wire routing, transaction ownership, service state and direct-switch donation held", rows: rows) }
+      if context.machine.frameFaultCount != 0 { failures.append("machine-frame-faults") }
       return .failed(failures.joined(separator: ","), rows: rows)
     })
     else { return .notVerified("the machine refused the cpu entry") }

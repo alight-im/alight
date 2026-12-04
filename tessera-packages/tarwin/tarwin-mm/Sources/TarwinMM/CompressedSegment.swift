@@ -12,10 +12,16 @@ public struct CompressedSlot {
   fileprivate var codec = CompressedCodec.lz4Reclaim
   fileprivate var references: UInt32 = 0
   fileprivate var accessAge: UInt8 = 0
+  /// The shard whose storage bytes hold this block. It is deliberately not
+  /// derived from the slot index: compaction may move immutable bytes into a
+  /// shard with free space while the stable slot identity remains owned by the
+  /// shard that issued it. -1 means no stored bytes.
+  fileprivate var storageShard = -1
   /// -2 means detached; -1 is the end of a caller-visible intrusive chain.
   fileprivate var freeNext = -2
   fileprivate var allAgePrevious = -2, allAgeNext = -2
   fileprivate var lz4AgePrevious = -2, lz4AgeNext = -2
+  fileprivate var occupancyPrevious = -2, occupancyNext = -2
   public init() {}
 }
 
@@ -30,6 +36,12 @@ public struct CompressedSegmentShard {
   fileprivate var freeSlotHead = -1
   fileprivate var freeSlots = 0
   fileprivate var heapPosition = -1
+  /// Head and cardinality of the live blocks whose bytes occupy this shard,
+  /// regardless of which shard owns their stable slots. Movement keeps this
+  /// count no larger than the fixed slot count of one shard, so byte-shifting
+  /// maintenance remains bounded by one shard rather than pool history.
+  fileprivate var occupancyHead = -1
+  fileprivate var occupancyCount = 0
   public init() {}
 }
 
@@ -183,6 +195,9 @@ public struct CompressedSegment: ~Copyable {
     for local in 0..<slotCount {
       let slot = slotBase + local
       slots[slot].freeNext = head
+      slots[slot].storageShard = -1
+      slots[slot].occupancyPrevious = -2
+      slots[slot].occupancyNext = -2
       head = slot
     }
     value.freeSlotHead = head
@@ -324,6 +339,43 @@ public struct CompressedSegment: ~Copyable {
     setAgeLink(slot, kind, previous: -2, next: -2)
   }
 
+  private func occupancyLinked(_ slot: Int) -> Bool {
+    slots[slot].occupancyPrevious != -2
+  }
+
+  /// Insert one live slot in the occupant list of the shard whose bytes hold
+  /// it. Slot ownership and byte occupancy are separate on purpose: stable
+  /// compressed-page identities never move across owner slots, while their
+  /// immutable bytes may compact into another shard.
+  private mutating func linkOccupancy(_ slot: Int, shardIndex: Int) {
+    guard !occupancyLinked(slot) else { return }
+    var shard = shardPayload(shardIndex)
+    let oldHead = shard.occupancyHead
+    slots[slot].occupancyPrevious = -1
+    slots[slot].occupancyNext = oldHead
+    if oldHead >= 0 { slots[oldHead].occupancyPrevious = slot }
+    shard.occupancyHead = slot
+    shard.occupancyCount += 1
+    writeShard(shardIndex, shard)
+  }
+
+  private mutating func unlinkOccupancy(_ slot: Int, shardIndex: Int) {
+    guard occupancyLinked(slot) else { return }
+    var shard = shardPayload(shardIndex)
+    let previous = slots[slot].occupancyPrevious
+    let next = slots[slot].occupancyNext
+    if previous >= 0 {
+      slots[previous].occupancyNext = next
+    } else {
+      shard.occupancyHead = next
+    }
+    if next >= 0 { slots[next].occupancyPrevious = previous }
+    slots[slot].occupancyPrevious = -2
+    slots[slot].occupancyNext = -2
+    shard.occupancyCount -= 1
+    writeShard(shardIndex, shard)
+  }
+
   private mutating func linkLiveSlot(_ slot: Int, codec: CompressedCodec) {
     linkAge(slot, .all)
     if codec == .lz4Reclaim { linkAge(slot, .lz4) }
@@ -369,8 +421,10 @@ public struct CompressedSegment: ~Copyable {
     slots[slot].codec = codec
     slots[slot].references = 1
     slots[slot].accessAge = 255
+    slots[slot].storageShard = shardIndex
     writeShard(shardIndex, shard)
     repairShardHeap(shardIndex)
+    linkOccupancy(slot, shardIndex: shardIndex)
     linkLiveSlot(slot, codec: codec)
     usedBytes += Int(result.count)
     return CompressedPage(segment: id, serial: serial, slot: slot, storedBytes: result.count)
@@ -690,6 +744,93 @@ public struct CompressedSegment: ~Copyable {
     return s.codec == .lz4Reclaim && s.accessAge <= coldThreshold
   }
 
+  /// Used and free byte accounting of one shard. The compactor uses these
+  /// exact values rather than deriving fragmentation from slot ownership:
+  /// after a cross-shard move a block's stable slot and its byte home are
+  /// intentionally different shards.
+  public borrowing func shardUsedBytes(_ shardIndex: Int) -> Int? {
+    guard shardIndex >= 0, shardIndex < shardCount else { return nil }
+    return shardPayload(shardIndex).usedBytes
+  }
+
+  public borrowing func shardFreeBytes(_ shardIndex: Int) -> Int? {
+    guard shardIndex >= 0, shardIndex < shardCount else { return nil }
+    return shardBytes - shardPayload(shardIndex).usedBytes
+  }
+
+  public borrowing func shardOccupancyCount(_ shardIndex: Int) -> Int? {
+    guard shardIndex >= 0, shardIndex < shardCount else { return nil }
+    return shardPayload(shardIndex).occupancyCount
+  }
+
+  /// First live block whose bytes occupy `shardIndex`. The order is an
+  /// intrusive occupancy order, not coldness order; it exists so a compactor
+  /// can empty one victim shard in bounded pieces.
+  public borrowing func firstOccupant(ofShard shardIndex: Int) -> CompressedPage? {
+    guard shardIndex >= 0, shardIndex < shardCount else { return nil }
+    let slot = shardPayload(shardIndex).occupancyHead
+    guard slot >= 0, slots[slot].serial != 0 else { return nil }
+    return compressedPage(slot)
+  }
+
+  /// Next occupant in the same byte shard. The caller holds the pool lock for
+  /// one victim scan; moving the returned block itself invalidates only that
+  /// cursor, not the rest of the list.
+  public borrowing func nextOccupant(after ref: CompressedPage) -> CompressedPage? {
+    guard slot(ref) != nil else { return nil }
+    let next = slots[ref.slot].occupancyNext
+    guard next >= 0, slots[next].serial != 0 else { return nil }
+    return compressedPage(next)
+  }
+
+  /// Shard whose bytes currently hold one live compressed block.
+  public borrowing func storageShard(of ref: CompressedPage) -> Int? {
+    guard let s = slot(ref), s.references != 0 else { return nil }
+    return s.storageShard
+  }
+
+  /// Move one immutable compressed block into another shard's packed free
+  /// tail. The compressed-page identity does not change: serial and slot are
+  /// the identity and object-memory owners need no reverse-index migration.
+  /// Only the bytes move. A move is refused rather than partially performed
+  /// when the destination lacks byte room or when accepting it would make the
+  /// destination occupant list exceed one shard's fixed slot cardinality.
+  // Invariant: the storage passed in is the caller's, valid for its count for
+  // the duration of the call, or this structure's own storage, fixed for its
+  // life. Every position and byte count used comes from those counts or from
+  // the structure's shard geometry, so no access leaves them.
+  public mutating func moveCompressedBlock(_ ref: CompressedPage, toShard targetIndex: Int) -> Bool {
+    guard let s = slot(ref), s.references != 0,
+      targetIndex >= 0, targetIndex < shardCount,
+      s.storageShard >= 0, s.storageShard < shardCount,
+      targetIndex != s.storageShard
+    else { return false }
+    let sourceIndex = s.storageShard
+    var target = shardPayload(targetIndex)
+    guard s.size <= shardBytes - target.usedBytes,
+      target.occupancyCount < slotsPerShard
+    else { return false }
+
+    let targetOffset = target.storageBase + target.usedBytes
+    // Copy before removing the source bytes. Distinct shards occupy disjoint
+    // base-page storage ranges, so this byte loop cannot overlap itself.
+    for i in 0..<s.size {
+      unsafe storage[targetOffset + i] = storage[s.offset + i]
+    }
+
+    unlinkOccupancy(ref.slot, shardIndex: sourceIndex)
+    removeStoredBytes(shardIndex: sourceIndex, offset: s.offset, size: s.size)
+
+    target = shardPayload(targetIndex)
+    slots[ref.slot].offset = targetOffset
+    slots[ref.slot].storageShard = targetIndex
+    target.usedBytes += s.size
+    writeShard(targetIndex, target)
+    repairShardHeap(targetIndex)
+    linkOccupancy(ref.slot, shardIndex: targetIndex)
+    return true
+  }
+
   /// Compressed blocks are immutable, so object clones may share one block.
   /// Retention is explicit and bounded; the final discard reclaims storage.
   public mutating func retain(_ ref: CompressedPage) -> Bool {
@@ -698,40 +839,67 @@ public struct CompressedSegment: ~Copyable {
     return true
   }
 
-  /// Drop one reference. Only the final drop moves the owning shard's tail
-  /// down in place; surviving references name slots, not offsets.
+  /// Remove packed bytes from one storage shard and shift every surviving
+  /// occupant above the removed range down. The scan walks that shard's
+  /// occupant list, capped at one shard's fixed slot cardinality, never the
+  /// pool's whole slot history.
+  // Invariant: each buffer is the caller's, valid for its count for the
+  // duration of the call, or this structure's own storage, fixed for its
+  // life. Every position and byte count used comes from those counts or from
+  // the structure's page geometry, so no access leaves them.
+  private mutating func removeStoredBytes(shardIndex: Int, offset: Int, size: Int) {
+    var shard = shardPayload(shardIndex)
+    let shardEnd = shard.storageBase + shard.usedBytes
+    for src in (offset + size)..<shardEnd { unsafe storage[src - size] = storage[src] }
+    let end = shardEnd - size
+    for i in end..<shardEnd { unsafe storage[i] = 0 }
+    var occupant = shard.occupancyHead
+    while occupant >= 0 {
+      let next = slots[occupant].occupancyNext
+      if slots[occupant].serial != 0 && slots[occupant].storageShard == shardIndex
+        && slots[occupant].offset > offset
+      {
+        slots[occupant].offset -= size
+      }
+      occupant = next
+    }
+    shard.usedBytes -= size
+    writeShard(shardIndex, shard)
+    repairShardHeap(shardIndex)
+  }
+
+  /// Drop one reference. Only the final drop removes the immutable bytes from
+  /// the shard currently holding them; surviving references name stable slots,
+  /// never offsets, so compaction may already have moved those bytes across
+  /// shards without retargeting object-memory owners.
   // Invariant: each buffer is the caller's, valid for its count for the
   // duration of the call, or this structure's own storage, fixed for its
   // life. Every position and byte count used comes from those counts or from
   // the structure's page geometry, so no access leaves them.
   public mutating func discard(_ ref: CompressedPage) -> Bool {
-    guard let s = slot(ref), s.references != 0 else { return false }
+    guard let s = slot(ref), s.references != 0,
+      s.storageShard >= 0, s.storageShard < shardCount
+    else { return false }
     slots[ref.slot].references -= 1
     guard slots[ref.slot].references == 0 else { return true }
 
     unlinkLiveSlot(ref.slot, codec: s.codec)
-    let shardIndex = shardIndexForSlot(ref.slot)
-    var shard = shardPayload(shardIndex)
-    let shardEnd = shard.storageBase + shard.usedBytes
-    for src in (s.offset + s.size)..<shardEnd { unsafe storage[src - s.size] = storage[src] }
-    let end = shardEnd - s.size
-    for i in end..<shardEnd { unsafe storage[i] = 0 }
-    let firstSlot = shard.slotBase
-    let lastSlot = shard.slotBase + shard.slotCount
-    for i in firstSlot..<lastSlot where slots[i].serial != 0 && slots[i].offset > s.offset {
-      slots[i].offset -= s.size
-    }
+    unlinkOccupancy(ref.slot, shardIndex: s.storageShard)
+    removeStoredBytes(shardIndex: s.storageShard, offset: s.offset, size: s.size)
+
+    let ownerShardIndex = shardIndexForSlot(ref.slot)
+    var ownerShard = shardPayload(ownerShardIndex)
     slots[ref.slot].serial = 0
     slots[ref.slot].offset = 0
     slots[ref.slot].size = 0
     slots[ref.slot].tagged = false
     slots[ref.slot].accessAge = 0
-    slots[ref.slot].freeNext = shard.freeSlotHead
-    shard.freeSlotHead = ref.slot
-    shard.freeSlots += 1
-    shard.usedBytes -= s.size
-    writeShard(shardIndex, shard)
-    repairShardHeap(shardIndex)
+    slots[ref.slot].storageShard = -1
+    slots[ref.slot].freeNext = ownerShard.freeSlotHead
+    ownerShard.freeSlotHead = ref.slot
+    ownerShard.freeSlots += 1
+    writeShard(ownerShardIndex, ownerShard)
+    repairShardHeap(ownerShardIndex)
     usedBytes -= s.size
     return true
   }

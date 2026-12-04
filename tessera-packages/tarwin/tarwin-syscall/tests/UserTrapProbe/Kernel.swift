@@ -336,6 +336,12 @@ public func kernelStart() -> UInt64 {
       cells: carve(&cursor, HandleCell.self, Layout.cellCount), salt: 7, machine: ProbeMachine())
   else { fail("USER-TRAP-PROBE-FAILED process\n") }
 
+  // Tarwin §10.1: the process carries the range the loader recorded, and the
+  // trap entry below reads it from the process, never from anywhere else.
+  guard process.pointee.recordSystemCallRange(libraryCode()) else {
+    fail("USER-TRAP-PROBE-FAILED system-call range\n")
+  }
+
   // Its first object: a directory it may rename entries in.
   let nodeRights = TarwinRights.defaultCreated | TarwinRights.create | TarwinRights.delete
   let object = carve(&cursor, ObjectHeader.self, 1)
@@ -445,6 +451,12 @@ func libraryCode() -> Range<UInt64> {
   return begin..<end
 }
 
+/// The trapping process's recorded LibTessera range (Tarwin §10.1), empty
+/// when the process carries none, so no instruction passes the origin check.
+func processLibraryCode() -> Range<UInt64> {
+  Layout.state.pointee.process.pointee.systemCallRange ?? (0..<0)
+}
+
 /// One synchronous trap from the process. Returns only to resume it.
 /// `cause`, `status` and `pc` are the architecture's exception registers.
 @_cdecl("probe_trap")
@@ -457,7 +469,7 @@ public func trap(
   #if arch(arm64)
     let gprs = UnsafeMutableBufferPointer(start: frame, count: 31)
     switch dispatchArm64EL0(
-      esr: cause, spsr: status, elr: pc, gprs: gprs, libraryCode: libraryCode(),
+      esr: cause, spsr: status, elr: pc, gprs: gprs, libraryCode: processLibraryCode(),
       userRange: range, scratch: Layout.state.pointee.scratch, provider: &provider)
     {
     case .resumeEL0: return
@@ -469,7 +481,7 @@ public func trap(
   #elseif arch(riscv64)
     let gprs = UnsafeMutableBufferPointer(start: frame, count: 32)
     switch dispatchRv64EL0(
-      scause: cause, sstatus: status, sepc: pc, gprs: gprs, libraryCode: libraryCode(),
+      scause: cause, sstatus: status, sepc: pc, gprs: gprs, libraryCode: processLibraryCode(),
       userRange: range, scratch: Layout.state.pointee.scratch, provider: &provider)
     {
     case .resumeUser: return
@@ -482,7 +494,7 @@ public func trap(
     // The entry body saves the registers in X64SyscallFrame's order.
     let saved = UnsafeMutableRawPointer(frame).assumingMemoryBound(to: X64SyscallFrame.self)
     switch dispatchX64Syscall(
-      frame: &saved.pointee, libraryCode: libraryCode(), userRange: range,
+      frame: &saved.pointee, libraryCode: processLibraryCode(), userRange: range,
       scratch: Layout.state.pointee.scratch, provider: &provider)
     {
     case .resumeUser: return

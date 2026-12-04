@@ -5,6 +5,7 @@ import GpuFuzz
 import HypervisorFuzz
 import IpcFuzz
 import ImageFuzz
+import JournalFuzz
 import InputFuzz
 import MemoryFuzz
 import NetFuzz
@@ -37,6 +38,6 @@ public func fuzzDrivers() -> [FuzzDriver] {
     FuzzDriver(TvmmTpmFuzz.self),
     FuzzDriver(GpuMemoryFuzz.self), FuzzDriver(GpuFenceFuzz.self), FuzzDriver(GpuDoorbellFuzz.self), FuzzDriver(GpuQueueFuzz.self),
     FuzzDriver(PowerWakeFuzz.self), FuzzDriver(ObjectHandleFuzz.self), FuzzDriver(ChannelWireFuzz.self), FuzzDriver(ServiceCallFuzz.self),
-    FuzzDriver(SyncWaitFuzz.self),
+    FuzzDriver(SyncWaitFuzz.self), FuzzDriver(JournalFuzz.self),
   ]
 }

@@ -21,14 +21,19 @@ public enum AttestationPCR: UInt8, Equatable, Sendable {
 
 /// A complete SHA-256 PCR 8-through-12 snapshot.
 ///
-/// The value is fixed storage. It is evidence, not authority: authority comes
-/// from validating it against the protected event log and, on a TPM platform,
-/// with one complete read of the live registers.
+/// The value is fixed storage: twenty 64-bit words, four per register, each
+/// packing its register's byte string least-significant byte first. That is
+/// the byte spelling the canonical attestation transcript already uses, so a
+/// whole-snapshot comparison is twenty word comparisons rather than 160 byte
+/// operations, and the canonical measurements are a direct word copy. The
+/// state is evidence, not authority: authority comes from validating it
+/// against the protected event log and, on a TPM platform, with one complete
+/// read of the live registers.
 public struct AttestationPCRState: Equatable, Sendable {
-  private var storage: InlineArray<160, UInt8>
+  private var storage: InlineArray<20, UInt64>
 
   public init() {
-    storage = InlineArray<160, UInt8>(repeating: 0)
+    storage = InlineArray<20, UInt64>(repeating: 0)
   }
 
   public init(
@@ -47,20 +52,39 @@ public struct AttestationPCRState: Equatable, Sendable {
   }
 
   public static func == (left: AttestationPCRState, right: AttestationPCRState) -> Bool {
-    for index in 0..<160 where left.storage[index] != right.storage[index] { return false }
-    return true
+    var difference: UInt64 = 0
+    for index in 0..<20 { difference |= left.storage[index] ^ right.storage[index] }
+    return difference == 0
   }
 
   public func digest(_ pcr: AttestationPCR) -> InlineArray<32, UInt8> {
     var result = InlineArray<32, UInt8>(repeating: 0)
-    let base = pcr.storageIndex * 32
-    for index in 0..<32 { result[index] = storage[base + index] }
+    let base = pcr.storageIndex * 4
+    for index in 0..<32 {
+      result[index] = UInt8(
+        truncatingIfNeeded: storage[base + index / 8] >> UInt64((index % 8) * 8))
+    }
     return result
   }
 
   mutating func replace(_ pcr: AttestationPCR, with digest: InlineArray<32, UInt8>) {
-    let base = pcr.storageIndex * 32
-    for index in 0..<32 { storage[base + index] = digest[index] }
+    let base = pcr.storageIndex * 4
+    for word in 0..<4 {
+      var value: UInt64 = 0
+      for byte in 0..<8 {
+        value |= UInt64(digest[word * 8 + byte]) << UInt64(byte * 8)
+      }
+      storage[base + word] = value
+    }
+  }
+
+  /// One register's canonical measurement: the four words of its byte
+  /// string, least-significant byte first, exactly as the register is stored.
+  func measurement(_ pcr: AttestationPCR) -> Measurement256 {
+    let base = pcr.storageIndex * 4
+    return Measurement256(
+      w0: storage[base], w1: storage[base + 1],
+      w2: storage[base + 2], w3: storage[base + 3])
   }
 
   /// PCR extend semantics for the SHA-256 bank:
@@ -83,14 +107,15 @@ public struct AttestationPCRState: Equatable, Sendable {
 
   /// The canonical five measurements of an attestation statement. PCR byte
   /// strings are represented as Measurement256 words least-significant byte
-  /// first, the same byte spelling the canonical transcript uses.
+  /// first, the same byte spelling the canonical transcript uses, which is
+  /// exactly how the registers are stored.
   public var bootMeasurements: BootMeasurements {
     BootMeasurements(
-      bootSet: measurement256(fromPCRDigest: digest(.bootSet)),
-      bootConfiguration: measurement256(fromPCRDigest: digest(.bootConfiguration)),
-      earlyProcesses: measurement256(fromPCRDigest: digest(.earlyProcesses)),
-      systemSnapshot: measurement256(fromPCRDigest: digest(.systemSnapshot)),
-      softRebootBootSet: measurement256(fromPCRDigest: digest(.softRebootBootSet)))
+      bootSet: measurement(.bootSet),
+      bootConfiguration: measurement(.bootConfiguration),
+      earlyProcesses: measurement(.earlyProcesses),
+      systemSnapshot: measurement(.systemSnapshot),
+      softRebootBootSet: measurement(.softRebootBootSet))
   }
 }
 

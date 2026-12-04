@@ -192,6 +192,14 @@ public struct DeepTimerLane: ~Copyable {
     center.publish(key, publication: publication)
   }
 
+  /// The registered clock base of a live external source. Projection owners
+  /// check this before publishing so a key routed to the wrong domain fails
+  /// closed instead of reinterpreting a Boot instant as Monotonic.
+  @_semantics("tarwin.context.any")
+  public func deadlineSourceDomain(_ key: DeepDeadlineKey) -> DeepDeadlineDomain? {
+    center.domain(of: key)
+  }
+
   /// Withdraw another subsystem's registration after its owner has drained
   /// or transferred every timer behind it.
   @_semantics("tarwin.context.any")

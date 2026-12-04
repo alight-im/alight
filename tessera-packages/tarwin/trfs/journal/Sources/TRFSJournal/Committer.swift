@@ -103,6 +103,12 @@ public struct TRFSJournalCommitter<M: TRFSJournalMedia> {
       return nil
     }
     guard sectors.admitsTransactionWrite(sector), media.writeSector(sector, from: bytes) else {
+      // A write whose answer is failure may nevertheless have reached the
+      // device. It is still unreachable from every stable anchor, so the safe
+      // and sufficient recovery is to rewind this transaction as a whole. The
+      // caller may start again from the same committed tail, but it must never
+      // publish a transaction that contains a sector with an uncertain write.
+      sectors.abandonTransaction()
       _ = fail(.media)
       return nil
     }
@@ -126,6 +132,38 @@ public struct TRFSJournalCommitter<M: TRFSJournalMedia> {
       return nil
     }
     return lease
+  }
+
+  /// Read one sector of a committed reserved extent for this mount
+  /// incarnation. Extent contents are outside every snapshot, so this read is
+  /// intentionally outside the transaction protocol; the caller is responsible
+  /// for authenticating whatever boot-scoped bytes it stored there.
+  @discardableResult
+  public func readReservedSector(
+    _ sector: UInt64, lease: TRFSJournalExtentLease,
+    into bytes: UnsafeMutableRawBufferPointer
+  ) -> Bool {
+    guard sectors.admitsReservedAccess(sector, lease: lease, mount: mount),
+      bytes.count == TRFSJournalAnchors.sectorBytes,
+      bytes.baseAddress != nil
+    else { return false }
+    return media.readSector(sector, into: bytes)
+  }
+
+  /// Rewrite one sector of a committed reserved extent in place. This is the
+  /// single in-place data write TRFS v1 admits. A writer fenced by a failed
+  /// publication deliberately keeps this access: no anchor it can leave behind
+  /// makes the extent's sectors available to another allocation.
+  @discardableResult
+  public func writeReservedSector(
+    _ sector: UInt64, lease: TRFSJournalExtentLease,
+    from bytes: UnsafeRawBufferPointer
+  ) -> Bool {
+    guard sectors.admitsReservedWrite(sector, lease: lease, mount: mount),
+      bytes.count == TRFSJournalAnchors.sectorBytes,
+      bytes.baseAddress != nil
+    else { return false }
+    return media.writeSector(sector, from: bytes)
   }
 
   /// Rewind an unpublished transaction. This is not deallocation of committed

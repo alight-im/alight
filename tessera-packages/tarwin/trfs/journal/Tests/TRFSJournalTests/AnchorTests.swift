@@ -2,6 +2,18 @@ import XCTest
 @testable import TRFSJournal
 
 final class TRFSJournalAnchorTests: XCTestCase {
+  func testReferenceCanAuthenticateExactlyOneSector() {
+    let bytes = sectorBytes(5)
+    bytes.withUnsafeBytes { input in
+      XCTAssertEqual(
+        TRFSJournalReference(sector: 2, plaintext: input),
+        reference(to: bytes, sector: 2))
+      XCTAssertNil(TRFSJournalReference(
+        sector: 2,
+        plaintext: UnsafeRawBufferPointer(rebasing: input[..<4095])))
+    }
+  }
+
   func testAnchorRoundTripAndTornWriteClassification() {
     let head = reference(to: sectorBytes(7), sector: 2)
     let anchor = TRFSJournalAnchor(

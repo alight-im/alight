@@ -128,39 +128,34 @@ private func ringGeometryValidationHolds() -> Bool {
   return true
 }
 
-/// `objects.ring-semantics`: fixed-size shared-ring ordering, capacity,
+/// `ipc.ring`: fixed-size shared-ring ordering, capacity,
 /// payload integrity, notifications, wrong-side refusal and hostile-peer
 /// failure, all through the production endpoint on a virtual CPU.
 func makeRingSemanticsCase() -> HostedCase {
   HostedCase(
-    key: "objects.ring-semantics", suite: HostedSuiteName.objectsIPC,
+    key: "ipc.ring", suite: HostedSuiteName.objectsIPC,
     title: "ring ordering, capacity, notifications and hostile-peer failure"
   ) { context in
     guard let outcome = context.onCPU(0, {
       () -> HostedCaseOutcome in
-      var rows: [String] = []
       var failures: [String] = []
-      for stride in [64, 128] {
-        ipcEvidence(
-          &rows, &failures, behavior: "stride-\(stride)-ordered-capacity-notifications",
-          passed: ringStrideHolds(stride: stride),
-          detail: "payload, capacity or notification edge wrong")
-      }
-      ipcEvidence(
-        &rows, &failures, behavior: "wrong-side-refused", passed: ringWrongSideRefused(),
-        detail: "cross-side operation transferred")
-      ipcEvidence(
-        &rows, &failures, behavior: "hostile-cursor-fails-closed",
-        passed: ringInvalidPeerIsPermanent(), detail: "impossible peer cursor not permanent")
-      ipcEvidence(
-        &rows, &failures, behavior: "geometry-validated-and-captured",
-        passed: ringGeometryValidationHolds(), detail: "header mutation changed live geometry")
-      if failures.isEmpty {
-        return .passed("both ring strides preserved order, capacity, notification and failure edges", rows: rows)
-      }
+      let stride64 = ringStrideHolds(stride: 64)
+      if !stride64 { failures.append("stride-64") }
+      let stride128 = ringStrideHolds(stride: 128)
+      if !stride128 { failures.append("stride-128") }
+      if !ringWrongSideRefused() { failures.append("wrong-side-refusal") }
+      if !ringInvalidPeerIsPermanent() { failures.append("hostile-peer-not-permanent") }
+      if !ringGeometryValidationHolds() { failures.append("geometry-validation") }
+      let passed = failures.isEmpty && context.machine.frameFaultCount == 0
+      let rows = [
+        "object-ipc-behavior\tring-semantics\t\(passed ? "completed-passed" : "completed-failed")"
+      ]
+      if passed { return .passed("both ring strides preserved order, capacity, notification and failure edges", rows: rows) }
+      if context.machine.frameFaultCount != 0 { failures.append("machine-frame-faults") }
       return .failed(failures.joined(separator: ","), rows: rows)
     })
     else { return .notVerified("the machine refused the cpu entry") }
     return outcome
   }
+
 }

@@ -251,4 +251,156 @@ final class MeasuredBootVerificationTests: XCTestCase {
       mutated.withUnsafeBytes { XCTAssertFalse(validTarwinPCRSelection($0)) }
     }
   }
+
+  func testTwoSoftRebootsChainEveryEpochInOrder() throws {
+    let digests = BootDigests()
+    let reboot1 = inline32(10)
+    let processEpoch2 = inline32(11)
+    let snapshot2 = inline32(12)
+    let records = logEvent(8, "Tarwin boot set", digest: digests.bootSet)
+      + logEvent(9, "Tarwin boot configuration", digest: digests.configuration)
+      + logEvent(10, "tessera.init", digest: digests.process0)
+      + logEvent(10, "devicekit.manager", digest: digests.process1)
+      + logEvent(11, "Tarwin system snapshot", digest: digests.snapshot0)
+      + logEvent(12, "Tarwin soft reboot boot set", digest: digests.reboot0)
+      + logEvent(10, "tessera.init", digest: digests.process0Epoch1)
+      + logEvent(11, "Tarwin system snapshot", digest: digests.snapshot1)
+      + logEvent(12, "Tarwin soft reboot boot set", digest: reboot1)
+      + logEvent(10, "tessera.init", digest: processEpoch2)
+      + logEvent(11, "Tarwin system snapshot", digest: snapshot2)
+
+    let verified = log2Verify(
+      firmwareLog(records), digests: digests,
+      processCounts: [2, 1, 1],
+      processEpoch2: processEpoch2,
+      snapshots: [digests.snapshot0, digests.snapshot1, snapshot2],
+      softReboots: [digests.reboot0, reboot1])
+    guard case .success(let boot) = verified else {
+      XCTFail("two-epoch soft-reboot chain rejected")
+      return
+    }
+    XCTAssertEqual(boot.softRebootCount, 2)
+    XCTAssertEqual(boot.systemSnapshotCount, 3)
+    XCTAssertEqual(boot.earlyProcessCount, 4)
+    XCTAssertEqual(boot.currentEpochEarlyProcessCount, 1)
+    XCTAssertEqual(boot.currentEpochEarlyProcessesMeasured, 1)
+
+    let zero = inline32(0)
+    var pcr12 = chain(zero, digests.reboot0)
+    pcr12 = chain(pcr12, reboot1)
+    XCTAssertEqual(bytes(boot.pcrs.digest(.softRebootBootSet)), bytes(pcr12))
+    var pcr11 = chain(zero, digests.snapshot0)
+    pcr11 = chain(pcr11, digests.snapshot1)
+    pcr11 = chain(pcr11, snapshot2)
+    XCTAssertEqual(bytes(boot.pcrs.digest(.systemSnapshot)), bytes(pcr11))
+  }
+
+  func testLiveActivationSnapshotsExtendPCR11WithinOneEpoch() throws {
+    let digests = BootDigests()
+    let activation = inline32(20)
+    let records = logEvent(8, "Tarwin boot set", digest: digests.bootSet)
+      + logEvent(9, "Tarwin boot configuration", digest: digests.configuration)
+      + logEvent(10, "tessera.init", digest: digests.process0)
+      + logEvent(10, "devicekit.manager", digest: digests.process1)
+      + logEvent(11, "Tarwin system snapshot", digest: digests.snapshot0)
+      + logEvent(11, "Tarwin system snapshot", digest: activation)
+
+    let verified = log2Verify(
+      firmwareLog(records), digests: digests,
+      processCounts: [2, 1],
+      processEpoch2: nil,
+      snapshots: [digests.snapshot0, activation],
+      softReboots: [])
+    guard case .success(let boot) = verified else {
+      XCTFail("live-activation chain rejected")
+      return
+    }
+    XCTAssertEqual(boot.systemSnapshotCount, 2)
+    XCTAssertEqual(boot.softRebootCount, 0)
+    var pcr11 = chain(inline32(0), digests.snapshot0)
+    pcr11 = chain(pcr11, activation)
+    XCTAssertEqual(bytes(boot.pcrs.digest(.systemSnapshot)), bytes(pcr11))
+  }
+
+  func testTruncationAtEveryEventBoundaryIsMalformedOrIncompleteNeverSuccess() {
+    let digests = BootDigests()
+    let records = logEvent(8, "Tarwin boot set", digest: digests.bootSet)
+      + logEvent(9, "Tarwin boot configuration", digest: digests.configuration)
+      + logEvent(10, "tessera.init", digest: digests.process0)
+      + logEvent(10, "devicekit.manager", digest: digests.process1)
+      + logEvent(11, "Tarwin system snapshot", digest: digests.snapshot0)
+    let whole = firmwareLog(records)
+    guard case .success = verifyLog(whole, digests: digests) else {
+      XCTFail("untruncated log rejected")
+      return
+    }
+    // Cutting inside any event record must never verify; cutting exactly at
+    // an event boundary before the final snapshot is an incomplete chain.
+    for length in 1..<whole.count {
+      let truncated = Array(whole[0..<length])
+      if case .success = verifyLog(truncated, digests: digests) {
+        XCTFail("truncated log of \(length) bytes verified")
+      }
+    }
+  }
+
+  func testUnknownEventOnEveryTarwinPCRIsRejected() {
+    let digests = BootDigests()
+    let boot = logEvent(8, "Tarwin boot set", digest: digests.bootSet)
+      + logEvent(9, "Tarwin boot configuration", digest: digests.configuration)
+    let processes = logEvent(10, "tessera.init", digest: digests.process0)
+      + logEvent(10, "devicekit.manager", digest: digests.process1)
+    let snapshot = logEvent(11, "Tarwin system snapshot", digest: digests.snapshot0)
+
+    // An EV_IPL digest event with no Tarwin label on PCR 9 or 12, and a
+    // mislabeled event on PCR 8 or 11, are all unknown measurements.
+    failure(
+      verifyLog(
+        firmwareLog(logEvent(8, "firmware boot set", digest: digests.bootSet)
+          + boot.dropFirst(logEvent(8, "Tarwin boot set", digest: digests.bootSet).count)
+          + processes + snapshot),
+        digests: digests),
+      .invalidBootSetEvent)
+    failure(
+      verifyLog(
+        firmwareLog(boot + processes + snapshot
+          + logEvent(12, "not a tarwin reboot", digest: digests.reboot0)),
+        digests: digests, softReboots: [digests.reboot0]),
+      .invalidSoftRebootEvent)
+    failure(
+      verifyLog(
+        firmwareLog(boot + logEvent(9, "mystery", digest: inline32(77)) + processes + snapshot),
+        digests: digests),
+      .unexpectedMeasuredEvent)
+  }
+
+  private func log2Verify(
+    _ log: [UInt8], digests: BootDigests,
+    processCounts: [Int],
+    processEpoch2: InlineArray<32, UInt8>?,
+    snapshots: [InlineArray<32, UInt8>],
+    softReboots: [InlineArray<32, UInt8>?]
+  ) -> Result<MeasuredBootVerification, MeasuredBootRejection> {
+    log.withUnsafeBytes { buffer in
+      verifyMeasuredBootLog(
+        buffer,
+        bootSetDigest: digests.bootSet,
+        bootConfigurationDigest: digests.configuration,
+        expectDeveloperMode: false,
+        earlyProcessCount: { epoch in epoch < processCounts.count ? processCounts[epoch] : 0 },
+        earlyProcessDigest: { epoch, index in
+          switch epoch {
+          case 0: return index == 0 ? digests.process0 : index == 1 ? digests.process1 : nil
+          case 1: return index == 0 ? digests.process0Epoch1 : nil
+          default: return index == 0 ? processEpoch2 : nil
+          }
+        },
+        systemSnapshotDigest: { index in
+          index < snapshots.count ? snapshots[index] : nil
+        },
+        softRebootBootSetDigest: { index in
+          index < softReboots.count ? softReboots[index] : nil
+        })
+    }
+  }
 }

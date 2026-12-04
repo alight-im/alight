@@ -204,43 +204,28 @@ private func portCloseDisarmsAndInvalidates() -> Bool {
   return true
 }
 
-/// `objects.port-completion-semantics`: completion order, provenance,
+/// `ipc.port`: completion order, provenance,
 /// repeating credits, deferred-work ownership, completion-ring backpressure
 /// and close invalidation through the production completion port.
 func makePortCompletionCase() -> HostedCase {
   HostedCase(
-    key: "objects.port-completion-semantics", suite: HostedSuiteName.objectsIPC,
+    key: "ipc.port", suite: HostedSuiteName.objectsIPC,
     title: "port completion ordering, rings, credits and close"
   ) { context in
     guard let outcome = context.onCPU(0, {
       () -> HostedCaseOutcome in
-      var rows: [String] = []
       var failures: [String] = []
-      ipcEvidence(
-        &rows, &failures, behavior: "per-object-order-and-post-provenance",
-        passed: portOrderingAndPostProvenanceHold(),
-        detail: "ordering or completion provenance wrong", family: "port-completion")
-      ipcEvidence(
-        &rows, &failures, behavior: "repeating-credit-rearms-and-terminates",
-        passed: portRepeatingCreditHolds(),
-        detail: "MORE credit or terminal completion wrong", family: "port-completion")
-      ipcEvidence(
-        &rows, &failures, behavior: "deferred-work-owned-by-process",
-        passed: portDeferredWorkOwnershipHolds(),
-        detail: "foreign process drained or operands changed", family: "port-completion")
-      ipcEvidence(
-        &rows, &failures, behavior: "completion-ring-backpressure-no-loss",
-        passed: portCompletionRingBackpressureHolds(),
-        detail: "backpressure dropped or reordered a completion", family: "port-completion")
-      ipcEvidence(
-        &rows, &failures, behavior: "close-disarms-and-invalidates",
-        passed: portCloseDisarmsAndInvalidates(),
-        detail: "close left work alive or accepted a post", family: "port-completion")
-      if failures.isEmpty {
-        return .passed(
-          "ordering, provenance, subscription credits, process ownership, ring backpressure and close held",
-          rows: rows)
-      }
+      if !portOrderingAndPostProvenanceHold() { failures.append("ordering-or-provenance") }
+      if !portRepeatingCreditHolds() { failures.append("repeating-credit") }
+      if !portDeferredWorkOwnershipHolds() { failures.append("deferred-work-ownership") }
+      if !portCompletionRingBackpressureHolds() { failures.append("completion-ring-backpressure") }
+      if !portCloseDisarmsAndInvalidates() { failures.append("close-invalidation") }
+      let passed = failures.isEmpty && context.machine.frameFaultCount == 0
+      let rows = [
+        "object-ipc-behavior\tport-semantics\t\(passed ? "completed-passed" : "completed-failed")"
+      ]
+      if passed { return .passed("ordering, provenance, subscription credits, process ownership, ring backpressure and close held", rows: rows) }
+      if context.machine.frameFaultCount != 0 { failures.append("machine-frame-faults") }
       return .failed(failures.joined(separator: ","), rows: rows)
     })
     else { return .notVerified("the machine refused the cpu entry") }

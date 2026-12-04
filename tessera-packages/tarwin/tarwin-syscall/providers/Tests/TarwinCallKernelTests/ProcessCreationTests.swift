@@ -177,6 +177,37 @@ final class ProcessCreationTests: XCTestCase {
       fixture.child(high.first).pointee.systemCallRange, 0x6000_0000_0000..<0x6000_0001_0000)
   }
 
+  /// Tarwin §10.1: the range is write-once. `Process.create` records the
+  /// image's, after which a composition's own recording is refused and the
+  /// first stands; a process created without one (the boot process's shape)
+  /// takes the composition's recording exactly once.
+  func testTheSystemCallRangeIsRecordedOnce() {
+    let host = Host(events: 4)
+    let fixture = LauncherFixture(host: host)
+    var kernel = fixture.calls
+
+    let made = kernel.call(
+      TarwinCall.processCreate,
+      fixture.arguments(bootstrap: host.install(
+        host.make(TarwinKind.channel, rights: TarwinRights.genericMask),
+        rights: TarwinRights.read | TarwinRights.write | TarwinRights.transfer,
+        in: fixture.launcher)))
+    XCTAssertEqual(made.status, 0)
+    let child = fixture.child(made.first)
+    XCTAssertEqual(child.pointee.systemCallRange, 0x40_0000..<0x41_0000)
+    XCTAssertFalse(child.pointee.recordSystemCallRange(0x1000..<0x2000))
+    XCTAssertEqual(child.pointee.systemCallRange, 0x40_0000..<0x41_0000)
+
+    // A kernel-made process (no Launcher call, no image) records the
+    // composition's range once, before its first trap.
+    let boot = host.process(handles: 4)
+    XCTAssertNil(boot.pointee.systemCallRange)
+    XCTAssertTrue(boot.pointee.recordSystemCallRange(0x6000..<0x7000))
+    XCTAssertEqual(boot.pointee.systemCallRange, 0x6000..<0x7000)
+    XCTAssertFalse(boot.pointee.recordSystemCallRange(0x1000..<0x2000))
+    XCTAssertEqual(boot.pointee.systemCallRange, 0x6000..<0x7000)
+  }
+
   /// Tarwin §9.4: only the registered Launch resource authorizes creation;
   /// the job needs Manage, the executable Read | Execute and the bootstrap
   /// channel Transfer. A refused call builds nothing.
