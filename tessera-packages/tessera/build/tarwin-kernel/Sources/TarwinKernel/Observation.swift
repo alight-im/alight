@@ -115,6 +115,10 @@ private func observingProcessor() -> UInt64 { UInt64(currentProcessorIndex()) }
 
 /// Log a message held in the image from the processor running this code.
 func kernelLog(_ category: KernelCategory, _ level: KernelLogLevel, _ message: StaticString) {
+  // A debug image's early console mirrors the message before the ring is
+  // asked for storage; the ring may be gone or full on the panic path, while
+  // the framebuffer needs neither.
+  earlyConsoleWriteLine(message)
   guard let observation = kernelObservation() else { return }
   _ = observation.pointee.log.log(
     category, level, cpu: observingProcessor(), at: { schedulerMonotonicNow() }, message)
@@ -122,6 +126,7 @@ func kernelLog(_ category: KernelCategory, _ level: KernelLogLevel, _ message: S
 
 /// Log a section 35 diagnostic under its own category and level.
 func kernelLog(_ report: TarwinDiagnosticReport) {
+  earlyConsoleWriteLine("tarwin panic")
   guard let observation = kernelObservation() else { return }
   _ = observation.pointee.log.report(
     report, cpu: observingProcessor(), at: { schedulerMonotonicNow() })

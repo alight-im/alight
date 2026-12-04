@@ -7,7 +7,7 @@ import TarwinImage
 //     --load <address> --ram <start>:<bytes> [--seed <hex>] [--firmware-table <address>]
 //     [--device-tree <file>]
 //     [--panic-record <bytes>] [--machine-entry] [--machine-reset <address>]
-//     [--machine-clint <address>]
+//     [--machine-clint <address>] [--debug-console]
 //
 // Stages a kernel image the way tarboot hands it off (Tarwin §6.6, §7.6) and
 // writes the result as one flat memory image to be placed at `--load`:
@@ -38,6 +38,11 @@ import TarwinImage
 // map's panic-record extent (§28.4). The staged image does not cover it, so
 // an emulator that reloads the image on reset leaves it as the kernel wrote it.
 //
+// --debug-console reserves a 640 by 480, format-0 framebuffer immediately
+// before the panic-record extent, describes it in the block and sets the
+// block's debug-image bit, as a signed debug boot set would (§6.6). The
+// memory map keeps the aperture reserved, never usable.
+//
 // --machine-entry (rv64) enters in M-mode with no supervisor firmware: the
 // staging code is then the machine-mode stand-in of MachineFirmware.swift.
 // Every hart of the machine enters it; hart 0 goes on to the kernel. With
@@ -66,8 +71,8 @@ var options: [String: String] = [:]
 var arguments = CommandLine.arguments.dropFirst().makeIterator()
 while let argument = arguments.next() {
   if argument.hasPrefix("--") {
-    if argument == "--machine-entry" {
-      options["machine-entry"] = ""
+    if argument == "--machine-entry" || argument == "--debug-console" {
+      options[String(argument.dropFirst(2))] = ""
       continue
     }
     guard let value = arguments.next() else { fail("\(argument) needs a value") }
@@ -78,7 +83,7 @@ while let argument = arguments.next() {
 }
 guard positional.count == 3 else {
   fail(
-    "usage: tarwin-image-stage <aarch64|x64|rv64> <kernel-image> <memory-image> --load <address> --ram <start>:<bytes> [--seed <hex>] [--firmware-table <address>] [--device-tree <file>] [--panic-record <bytes>] [--machine-entry] [--machine-reset <address>] [--machine-clint <address>]"
+    "usage: tarwin-image-stage <aarch64|x64|rv64> <kernel-image> <memory-image> --load <address> --ram <start>:<bytes> [--seed <hex>] [--firmware-table <address>] [--device-tree <file>] [--panic-record <bytes>] [--machine-entry] [--machine-reset <address>] [--machine-clint <address>] [--debug-console]"
   )
 }
 let architecture: KernelImageArchitecture
@@ -88,7 +93,7 @@ case "x64": architecture = .x64
 case "rv64": architecture = .rv64
 default: fail("unknown architecture \(positional[0])")
 }
-for key in options.keys where !["load", "ram", "seed", "firmware-table", "device-tree", "machine-entry", "panic-record", "machine-reset", "machine-clint"]
+for key in options.keys where !["load", "ram", "seed", "firmware-table", "device-tree", "machine-entry", "panic-record", "machine-reset", "machine-clint", "debug-console"]
   .contains(key) {
   fail("unknown option --\(key)")
 }
@@ -107,8 +112,26 @@ if let text = options["panic-record"] {
   }
   panicBytes = bytes
 }
+// The debug console's framebuffer is a reserved aperture immediately before
+// the panic-record extent. It is outside what the kernel and usable memory
+// may occupy, exactly as a firmware framebuffer kept out of usable memory is.
+let debugConsole = options["debug-console"] != nil
+let framebufferWidth: UInt32 = 640
+let framebufferHeight: UInt32 = 480
+let framebufferStride: UInt32 = 640
+let framebufferFormat: UInt32 = 0
+let framebufferPixels = UInt64(framebufferStride) * UInt64(framebufferHeight) * 4
+let framebufferBytes = debugConsole ? (framebufferPixels + page - 1) & ~(page - 1) : 0
+guard framebufferBytes + panicBytes < ramBytes else {
+  fail("--debug-console and --panic-record do not fit inside --ram")
+}
+guard !debugConsole || (ramStart + ramBytes) % page == 0 else {
+  fail("--debug-console needs a RAM extent ending on a page boundary")
+}
+let panicBase = ramStart + ramBytes - panicBytes
+let framebufferBase = panicBase - framebufferBytes
 // The end of what the kernel and usable memory may occupy.
-let ramEnd = ramStart + ramBytes - panicBytes
+let ramEnd = framebufferBase
 var machineReset: UInt64?
 if let text = options["machine-reset"] {
   guard architecture == .rv64, options["machine-entry"] != nil, let address = number(text),
@@ -254,7 +277,8 @@ for (base, end, kind) in [
   (load + 4 * page, load + (4 + deviceTreePages) * page, 8),
   (load + (4 + deviceTreePages) * page, handoffEnd, 1),
   (handoffEnd, staged.physicalBase, 0), (staged.physicalBase, kernelEnd, 1),
-  (kernelEnd, ramEnd, 0), (ramEnd, ramEnd + panicBytes, 9),
+  (kernelEnd, ramEnd, 0), (ramEnd, ramEnd + framebufferBytes, 1),
+  (ramEnd + framebufferBytes, ramEnd + framebufferBytes + panicBytes, 9),
 ] where base < end {
   map.append((base, end - base, kind))
 }
@@ -279,6 +303,15 @@ info.entropy6 = seedWord(6)
 info.entropy7 = seedWord(7)
 info.kernelVirtual = staged.virtualBase
 info.kernelPhysical = staged.physicalBase
+if debugConsole {
+  info.framebuffer = framebufferBase
+  info.width = framebufferWidth
+  info.height = framebufferHeight
+  info.stride = framebufferStride
+  info.format = framebufferFormat
+  // Bit 1 is the signed debug-image flag of the security state (BO-077).
+  info.security = 2
+}
 guard validBootInfo(info) else { fail("the boot information block is not valid") }
 
 var image = [UInt8](repeating: 0, count: Int(staged.physicalBase - load))
@@ -393,5 +426,6 @@ guard FileManager.default.createFile(atPath: positional[2], contents: Data(image
 func hex(_ value: UInt64) -> String { String(value, radix: 16) }
 print("staged \(positional[0]): \(image.count) bytes at \(hex(load))")
 print("  block \(hex(block)) entry \(hex(staged.entry))")
-if panicBytes != 0 { print("  panic-record \(hex(ramEnd)) bytes \(hex(panicBytes))") }
+if panicBytes != 0 { print("  panic-record \(hex(panicBase)) bytes \(hex(panicBytes))") }
+if debugConsole { print("  framebuffer \(hex(framebufferBase)) bytes \(hex(framebufferBytes))") }
 print("  physical \(hex(staged.physicalBase)) virtual \(hex(staged.virtualBase)) bytes \(hex(UInt64(staged.memory.count)))")

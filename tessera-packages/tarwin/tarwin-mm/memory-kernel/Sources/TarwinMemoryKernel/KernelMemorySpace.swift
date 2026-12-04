@@ -394,6 +394,21 @@ public struct KernelMemorySpace<Lock: KernelSleepLockBackend>: ~Copyable, @unche
     body(spaces[slot])
   }
 
+  /// §11.1's frozen-process memory ordering at the kernel composition
+  /// boundary. The job layer calls this after the process's threads are
+  /// stopped by `Job.freeze`, and again with `false` at `Job.thaw`; the
+  /// memory lock serializes the mark change with mapping, fault and
+  /// reclamation state. Returns the number of resident frames whose
+  /// first-in-line mark changed, or nil when `map` names no live address
+  /// space or the caller is not a thread that may sleep.
+  @_semantics("tarwin.context.sleepable")
+  public func setFrozen(_ frozen: Bool, ofAddressSpace map: UInt64) -> Int? {
+    guard let slot = slot(ofAddressSpace: map) else { return nil }
+    return serialized {
+      unsafe spaces[slot].setFrozen(frozen, objects: composition.pointee.objects)
+    }
+  }
+
   // MARK: Which address spaces map an object
 
   private func pairBucket(_ object: MemoryObjectHandle, _ space: Int) -> Int {

@@ -139,6 +139,15 @@ if [ "$mode" = panic ] || [ "$mode" = observe ] || [ "$mode" = guard ] || [ "$mo
     # stands in for the SBI firmware's system reset with it.
     [ "$arch" = rv64 ] && extra="$extra --machine-reset 0x100000"
 fi
+extra="$extra --debug-console"
+ram_start=${memory%%:*}; ram_size=${memory#*:}
+panic_bytes=0
+if [ "$mode" = panic ] || [ "$mode" = observe ] || [ "$mode" = guard ] || [ "$mode" = shootdown ]; then
+    panic_bytes=0x100000
+fi
+# tarwin-image-stage's --debug-console mode is 640x480x32 immediately before
+# the panic-record extent: 300 4 KiB pages, also a whole number of 16 KiB pages.
+framebuffer=$(printf '0x%x' $((ram_start + ram_size - panic_bytes - 0x12c000)))
 
 # shellcheck disable=SC2086
 placed=$("$stage" "$arch" "$image" "$ram" --load "$load" --ram "$memory" $extra ${seed:+--seed "$seed"})
@@ -152,7 +161,7 @@ tails=$(printf '0x%x' $((0x$physical + 0x$record + 4064)))
 wakes=$(printf '0x%x' $((0x$physical + 0x$record + 4056)))
 
 # shellcheck disable=SC2086
-(sleep "${BOOT_SECONDS:-5}"; echo "xp /1gx $word"; echo "xp /1gx $previous"; echo "xp /1gx $tails"; echo "xp /1gx $wakes"; sleep 1; echo quit) |
+(sleep "${BOOT_SECONDS:-5}"; echo "xp /1gx $word"; echo "xp /1gx $previous"; echo "xp /1gx $tails"; echo "xp /1gx $wakes"; echo "xp /1wx $framebuffer"; sleep 1; echo quit) |
     "$qemu" $machine -m 128M -smp "$processors" -display none -serial null -monitor stdio \
         -d int -D "$log" > "$monitor" 2>&1 || true
 value=$(sed -n 's/^[0-9a-f]*: 0x\([0-9a-f]*\).*/\1/p' "$monitor" | tr -d '\r' | sed -n 1p)
@@ -166,7 +175,12 @@ code=$(sed -n 's/^[0-9a-f]*: 0x\([0-9a-f]*\).*/\1/p' "$monitor" | tr -d '\r' | s
 faults=$(grep -E 'Taking exception|riscv_cpu_do_interrupt|check_exception|^ *[0-9]+: v=' "$log" |
     grep -c -v -E 'Taking exception [0-9]+ \[(IRQ|Secure Monitor Call)\]|async:1|desc=supervisor_ecall|: v=[2-9a-f][0-9a-f] ' || true)
 held=$(sed -n 's/^[0-9a-f]*: 0x\([0-9a-f]*\).*/\1/p' "$monitor" | tr -d '\r' | sed -n 3p)
+pixel=$(sed -n 's/^[0-9a-f]*: 0x\([0-9a-f]*\).*/\1/p' "$monitor" | tr -d '\r' | sed -n 5p)
 echo "stage word $word = ${value:-unreadable}, previous panic ${code:-unreadable}, exceptions $faults"
+case $pixel in
+    *[!0]*) ;;
+    *) echo "boot-check: $arch did not draw its early console line in the framebuffer" >&2; exit 1 ;;
+esac
 if [ "$mode" = observe ]; then
     # The tails word, high to low 16 bits each: newest log entry is the
     # record's cause, interrupt records, context-switch records, log entries.
