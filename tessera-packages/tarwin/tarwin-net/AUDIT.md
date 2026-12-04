@@ -425,7 +425,18 @@ holds, in the order given, indexed by source so a withdrawal costs the
 same however many are held, NET-067) and `TcpOptionSpace` (the forty
 bytes of a segment's options held inline while the connection puts them
 together, the MPTCP option written whole or not at all, and the checksum
-of a mapping over a payload in two pieces, NET-068).
+of a mapping over a payload in two pieces, NET-068) and `TcpPeerSyn`
+(`TcpOptionBytes`: an option body or a Fast Open cookie held inline;
+`TcpPeerSyn`: what a listener or a crossed open keeps of the peer's SYN,
+and the SYN/ACK that answers it written whole or not at all, with the
+options that give way when forty bytes do not hold them all, NET-071)
+and `TcpHalfOpens` (`TcpHalfOpen`: one half-open handshake as an inline
+value; `TcpHalfOpenTable`: the handshakes a listener has answered, in
+words of the owner's, found by peer through a keyed index and chained by
+expiry and by retry time, with the MPTCP tokens they reserve, NET-072),
+`TcpJoinResets` (`TcpJoinReset`, one unsent join rejection that writes
+its own reset; `TcpJoinResetTable`, a listener's unsent rejections found
+by tuple and chained by admission, NET-073).
 
 Not converted: every other file of `Sources/TarwinNet`. The heaviest are
 the pump and the worker (classes holding dictionaries and arrays of
@@ -437,9 +448,19 @@ through growing wrappers; it writes each segment, options and all,
 through the converted writers (NET-068), and its sending path takes
 payload and hands segments on as views, reading the rings in place
 (NET-069), and it takes each segment as a view of its packet and shows
-readers the receive ring in place (NET-070); the Fast Open cookie, the
-crossed SYN and its answer and the events it drains for its session are
-still arrays), the MPTCP pipe, the Ethernet link and the endpoint
+readers the receive ring in place (NET-070), and it holds the Fast Open cookie and the
+crossed SYN inline and writes the answer through the converted writer
+(NET-071); the Fast Open payload it hands its session, the flight it
+retains and the events it drains for its session are still arrays), the
+listener (it keeps each SYN inline and its half-open handshakes in the
+converted table through a growing wrapper, and a half-open handshake
+holds no payload, NET-072; the join resets it could not send are kept as
+what they answer in a converted table through a growing wrapper and
+written when sent, NET-073; it takes each segment as a view of its
+packet, writes every answer into room on its stack and hands it on as a
+view, and tells its caller of each token change as it happens, NET-074;
+its cookie keys, its MPTCP key source and its session lookups are
+closures of its owner, and it makes a connection, which is not converted), the MPTCP pipe, the Ethernet link and the endpoint
 mailboxes (they hold received messages and packets to send through the
 converted rings; the mailbox classes themselves, which own and grow the
 rings' storage, are not converted).

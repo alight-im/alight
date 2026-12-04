@@ -106,6 +106,7 @@ final class TcpListenerScaleTests: XCTestCase {
 
   func testHalfOpenTokensAreReservedAndReleasedOnce() {
     var l = listener(backlog: 8, multipath: true)
+    var changes: [(token: UInt32, delta: Int)] = []
     func capable(_ index: Int, at now: UInt64) -> String {
       let out = TcpPath(local: local, remote: peer(index), localPort: port, remotePort: 4000, mtu: 1500)!
       let back = TcpPath(local: peer(index), remote: local, localPort: 4000, remotePort: port, mtu: 1500)!
@@ -116,28 +117,50 @@ final class TcpListenerScaleTests: XCTestCase {
       let segment = tcpSegment(back.encode(10, 0, 2, 4, [30, UInt8(2 + body.count)] + body, []))!
       let result = l.input(
         segment, path: out, interface: 7, epoch: 9, at: now, permit: { _ in true },
-        initial: { (77, nil) }, canPromote: { true }, emit: { _, _ in true })
+        initial: { (77, nil) }, canPromote: { true }, emit: { _, _ in true },
+        multipathTokenChange: { changes.append((token: $0, delta: $1)) })
       switch consume result {
       case .pending: return "pending"
       default: return "other"
       }
     }
+    /// The changes reported since the last call.
+    func drain() -> [(token: UInt32, delta: Int)] {
+      defer { changes.removeAll() }
+      return changes
+    }
     for index in 0..<8 { XCTAssertEqual(capable(index, at: 1), "pending") }
-    let reserved = l.drainMultipathTokenEvents()
+    let reserved = drain()
     XCTAssertEqual(reserved.count, 8)
     XCTAssertTrue(reserved.allSatisfy { $0.delta == 1 })
     XCTAssertEqual(l.multipathTokens(), Set(reserved.map(\.token)))
     for event in reserved { XCTAssertTrue(l.hasMultipathToken(event.token)) }
-    // A reset retires one; expiry retires the rest.
-    XCTAssertEqual(offer(&l, 3, at: 2, sequence: 11, flags: 4).0, "ignored")
-    let reset = l.drainMultipathTokenEvents()
+    // A reset retires one; expiry retires the rest but for the one closing
+    // the listener retires.
+    let back = TcpPath(local: peer(3), remote: local, localPort: 4000, remotePort: port, mtu: 1500)!
+    let out = TcpPath(local: local, remote: peer(3), localPort: port, remotePort: 4000, mtu: 1500)!
+    let result = l.input(
+      tcpSegment(back.encode(11, 0, 4, 4, [], []))!, path: out, interface: 7, epoch: 9, at: 2,
+      permit: { _ in true }, initial: { (77, nil) }, canPromote: { true }, emit: { _, _ in true },
+      multipathTokenChange: { changes.append((token: $0, delta: $1)) })
+    _ = consume result
+    let reset = drain()
     XCTAssertEqual(reset.count, 1)
     XCTAssertEqual(reset.first?.delta, -1)
     XCTAssertFalse(l.hasMultipathToken(reset[0].token))
-    l.pump(at: 61_000_000_000) { _, _ in true }
-    let expired = l.drainMultipathTokenEvents()
+    // A handshake admitted later outlives the others' expiry.
+    XCTAssertEqual(capable(9, at: 30_000_000_000), "pending")
+    let late = drain()
+    XCTAssertEqual(late.count, 1)
+    l.pump(at: 61_000_000_000, emit: { _, _ in true }) { changes.append((token: $0, delta: $1)) }
+    let expired = drain()
     XCTAssertEqual(Set(expired.map(\.token)).union([reset[0].token]), Set(reserved.map(\.token)))
     XCTAssertTrue(expired.allSatisfy { $0.delta == -1 })
+    XCTAssertEqual(l.multipathTokens(), Set(late.map(\.token)))
+    l.close { changes.append((token: $0, delta: $1)) }
+    let closed = drain()
+    XCTAssertEqual(closed.map(\.token), late.map(\.token))
+    XCTAssertEqual(closed.map(\.delta), [-1])
     XCTAssertTrue(l.multipathTokens().isEmpty)
   }
 

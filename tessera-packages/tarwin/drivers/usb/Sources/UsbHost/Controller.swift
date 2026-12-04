@@ -144,6 +144,8 @@ public final class XHCIController {
   var finished: [UInt64: UsbCompletion] = [:]
   var completions: [UsbCompletion] = []
   var hubsToScan: Set<UInt8> = []
+  /// Devices whose port is to be reset and enumerated anew (`requestReset`).
+  var resetsWanted: Set<UInt8> = []
   var nextTransfer: UInt64 = 1
   /// Queued control requests in the order of their deadlines, which is the
   /// order they were queued in, and the ones among them not yet finished.

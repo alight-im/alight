@@ -120,6 +120,13 @@ halt) go through their own operations or are refused. Offsets and lengths
 are checked against the region, a session has a bounded number of requests
 on the bus, completions wait in order when the client's ring is full, and
 a client that corrupts its ring is cut off with its transfers cancelled.
+
+`reset` resets the device's port (PD-105). The request completes when the
+host has taken it; the next `service()` takes the device off the bus as if
+it were unplugged (its sessions end, its nodes go) and enumerates what
+answers the reset as a new device. The device's own session may ask, and
+the session of a device firmware upgrade interface, whose class has the
+host reset the device to change its mode.
 `Wire.swift` documents the record layout.
 
 ## UsbHID
