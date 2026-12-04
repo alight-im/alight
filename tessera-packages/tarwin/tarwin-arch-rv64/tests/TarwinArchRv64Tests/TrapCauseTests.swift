@@ -59,3 +59,101 @@ import Testing
   let userSystemCall = frame.isSystemCall
   #expect(userSystemCall)
 }
+
+private func withRv64Frame(user: Bool, _ body: (inout Rv64TrapFrame) -> Void) {
+  let bytes = UnsafeMutableRawBufferPointer.allocate(byteCount: Rv64TrapLayout.size, alignment: 16)
+  defer { bytes.deallocate() }
+  bytes.initializeMemory(as: UInt8.self, repeating: 0)
+  bytes.baseAddress!.storeBytes(
+    of: user ? UInt64(0) : Rv64TrapLayout.sstatusSPP,
+    toByteOffset: Rv64TrapLayout.sstatus, as: UInt64.self)
+  guard var frame = Rv64TrapFrame(base: UInt64(UInt(bitPattern: bytes.baseAddress!))) else {
+    Issue.record("missing rv64 trap frame")
+    return
+  }
+  body(&frame)
+}
+
+@Test func rv64DebuggerFrameWritesValidateRegisterNumberAlignmentAndCanonicalHalf() {
+  let kernelBase = rvKernelHalfBase(sv57: false)
+  withRv64Frame(user: false) { frame in
+    var outcomes: [Bool] = []
+    for number in 1...31 {
+      let value = number == 2 ? kernelBase + 0x9000 : UInt64(number) + 100
+      outcomes.append(frame.setDebuggerRegister(number, value, sv57: false))
+    }
+    outcomes.append(frame.setDebuggerRegister(0, 1, sv57: false))
+    outcomes.append(frame.setDebuggerRegister(32, 1, sv57: false))
+    let ra = frame.loadWord(Rv64TrapLayout.ra)
+    let sp = frame.loadWord(Rv64TrapLayout.sp)
+    let t6 = frame.loadWord(Rv64TrapLayout.t6)
+    #expect(outcomes == [Bool](repeating: true, count: 31) + [false, false])
+    #expect(ra == 101)
+    #expect(sp == kernelBase + 0x9000)
+    #expect(t6 == 131)
+
+    outcomes = [
+      frame.setDebuggerStackPointer(kernelBase + 0x9010, sv57: false),
+      frame.setDebuggerStackPointer(kernelBase + 0x9018, sv57: false),
+      frame.setDebuggerStackPointer(0x1_0000_0000, sv57: false),
+      frame.setDebuggerProgramCounter(kernelBase + 0x1002, sv57: false),
+      frame.setDebuggerProgramCounter(kernelBase + 0x1001, sv57: false),
+      frame.setDebuggerProgramCounter(0x1_0000_0000, sv57: false),
+    ]
+    let pc = frame.loadWord(Rv64TrapLayout.sepc)
+    #expect(outcomes == [true, false, false, true, false, false])
+    #expect(pc == kernelBase + 0x1002)
+  }
+
+  withRv64Frame(user: true) { frame in
+    let outcomes = [
+      frame.setDebuggerStackPointer(0x1_0000_1000, sv57: false),
+      frame.setDebuggerStackPointer(0x1_0000_1008, sv57: false),
+      frame.setDebuggerStackPointer(rvKernelHalfBase(sv57: false), sv57: false),
+      frame.setDebuggerProgramCounter(0x1_0000_2002, sv57: false),
+      frame.setDebuggerProgramCounter(rvKernelHalfBase(sv57: false), sv57: false),
+    ]
+    #expect(outcomes == [true, false, false, true, false])
+  }
+}
+
+@Test func rv64DebuggerFrameWritesFollowTheSelectedCanonicalBoundary() {
+  let sv57Only: UInt64 = 0xff00_0000_0000_2000
+  #expect(rvCanonicalUserAddress(0x1_0000_0000, sv57: false))
+  #expect(!rvCanonicalUserAddress(0x8000, sv57: false))
+  #expect(!rvCanonicalUserAddress(UInt64(1) << 47, sv57: false))
+  #expect(rvCanonicalUserAddress(UInt64(1) << 47, sv57: true))
+  withRv64Frame(user: false) { frame in
+    let outcomes = [
+      frame.setDebuggerProgramCounter(sv57Only, sv57: true),
+      frame.setDebuggerProgramCounter(sv57Only, sv57: false),
+      frame.setDebuggerStackPointer(sv57Only, sv57: true),
+      frame.setDebuggerStackPointer(sv57Only, sv57: false),
+    ]
+    #expect(outcomes == [true, false, true, false])
+  }
+}
+
+@Test func rv64DebuggerWriteCostIsIndependentOfHistory() {
+  withRv64Frame(user: false) { frame in
+    let kernelBase = rvKernelHalfBase(sv57: false)
+    let clock = ContinuousClock()
+    func writes(_ count: Int) -> Duration {
+      clock.measure {
+        for index in 0..<count {
+          guard frame.setDebuggerRegister(10, UInt64(index), sv57: false),
+            frame.setDebuggerProgramCounter(kernelBase + 0x2000, sv57: false)
+          else {
+            Issue.record("debugger write refused")
+            return
+          }
+        }
+      }
+    }
+    let early = writes(2_000)
+    _ = writes(100_000)
+    let late = writes(2_000)
+    print("rv64 debugger frame write pair: \(early / 2_000) early, \(late / 2_000) after 100,000 rounds")
+    #expect(late < early * 8 + .milliseconds(5))
+  }
+}

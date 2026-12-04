@@ -699,7 +699,8 @@ let hostSuiteEntries: [HostSuiteEntry] = [
     path: "conformance/check-probes-guest.sh",
     relatedCases: [
       "probes.verifier-positive", "probes.verifier-negative", "probes.hooks",
-      "probes.maps-and-rings", "probes.helper-isolation", "probes.hook.tracepoint",
+      "probes.overhead", "probes.maps-and-rings", "probes.helper-isolation",
+      "probes.hook.tracepoint",
       "probes.hook.function", "probes.hook.scheduler", "probes.hook.syscall",
       "probes.hook.block-file", "probes.hook.packet", "probes.hook.endpoint",
       "probes.hook.audit",
@@ -1061,6 +1062,12 @@ let hostSuiteEntries: [HostSuiteEntry] = [
   HostSuiteEntry(
     script: "probe.aarch64.sve-state", suite: "scheduling",
     path: "tarwin-arch-aarch64/tests/SVEStateProbe/run.sh",
+    relatedCases: ["sched.lazy-extended-vector"],
+    additionalSuites: ["platform"],
+    requirements: [.qemu]),
+  HostSuiteEntry(
+    script: "probe.aarch64.sme-state", suite: "scheduling",
+    path: "tarwin-arch-aarch64/tests/SMEStateProbe/run.sh",
     relatedCases: ["sched.lazy-extended-vector"],
     additionalSuites: ["platform"],
     requirements: [.qemu]),

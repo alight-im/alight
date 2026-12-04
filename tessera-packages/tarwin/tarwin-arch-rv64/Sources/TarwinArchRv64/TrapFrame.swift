@@ -86,4 +86,50 @@ public struct Rv64TrapFrame: ~Copyable {
     storeWord(Rv64TrapLayout.sepc, pc + 4)
     return true
   }
+
+  /// Write one stopped integer register for the kernel debugger. `number` is
+  /// the architectural x-register number; x0 is hard-wired zero and absent
+  /// from the frame, so writing it is refused rather than silently dropped.
+  /// x2 is the interrupted stack pointer and receives that path's alignment
+  /// and canonical-half validation.
+  @discardableResult
+  @_semantics("tarwin.context.any")
+  public mutating func setDebuggerRegister(_ number: Int, _ value: UInt64, sv57: Bool) -> Bool {
+    guard number >= 1, number <= 31 else { return false }
+    if number == 2 { return setDebuggerStackPointer(value, sv57: sv57) }
+    storeWord((number - 1) * 8, value)
+    return true
+  }
+
+  /// Set the stopped frame's interrupted stack pointer. Tarwin's kernel ABI
+  /// and the rv64 user ABI both keep stacks 16-byte aligned; the address must
+  /// also be canonical for the privilege level the frame will return to.
+  @discardableResult
+  @_semantics("tarwin.context.any")
+  public mutating func setDebuggerStackPointer(_ value: UInt64, sv57: Bool) -> Bool {
+    guard value & 15 == 0 else { return false }
+    let valid = isUser
+      ? rvCanonicalUserAddress(value, sv57: sv57)
+      : rvCanonicalKernelAddress(value, sv57: sv57)
+    guard valid else { return false }
+    storeWord(Rv64TrapLayout.sp, value)
+    return true
+  }
+
+  /// Set the stopped frame's interrupted program counter. Compressed rv64
+  /// instructions make two bytes the architectural instruction alignment;
+  /// the address must be canonical for the privilege level the frame will
+  /// return to. This proves frame encoding, never that the destination holds
+  /// valid or authorized code.
+  @discardableResult
+  @_semantics("tarwin.context.any")
+  public mutating func setDebuggerProgramCounter(_ value: UInt64, sv57: Bool) -> Bool {
+    guard value & 1 == 0 else { return false }
+    let valid = isUser
+      ? rvCanonicalUserAddress(value, sv57: sv57)
+      : rvCanonicalKernelAddress(value, sv57: sv57)
+    guard valid else { return false }
+    storeWord(Rv64TrapLayout.sepc, value)
+    return true
+  }
 }

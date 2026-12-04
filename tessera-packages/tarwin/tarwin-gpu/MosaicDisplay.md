@@ -154,7 +154,124 @@ device's enumerated contract says loads and fetches fault beneath it (Tarwin
 section 22.3, Tarwin.md section 22; decisions GP-044 and GP-045). The guest's
 own leaf for the page is still uncached and never executable.
 
-## Compositing and acceptance
+## Device interface 1
+
+The wire contract above says what a negotiated lane does; this section is
+how a guest finds the device and negotiates one. `tessera.tvgpu` is a
+memory-mapped platform device, never virtio and never a PCI function: the
+hosting machine describes it in the guest's firmware device inventory (the
+DTSpec tree a Tarwin guest boots with) as one contiguous uncached MMIO
+region plus one interrupt per lane. The region is byte layout:
+
+|Range|Content|
+|---|---|
+|page 0|The control page below|
+|lane *i*'s 64 KiB slot, from byte `65536 * (i + 1)`|That lane's doorbell page at the slot's base; the rest of the slot is not present|
+
+The 64 KiB stride holds any guest page size up to 64 KiB, so every lane's
+doorbell sits at a fixed offset whatever the guest's page size is. The
+region's total byte count follows from the lane count the control page
+advertises. Every access width is exact and naturally aligned: a narrow,
+wide, misaligned or out-of-range access faults to the accessing processor
+and changes nothing, except that a doorbell-page access follows the
+doorbell rules above. Loads and stores to unlisted offsets of the control
+page fault. All values are little-endian. The device model mediates every
+access; none of these bytes are backed by memory the guest can read or
+write underneath it.
+
+### Control page
+
+Read-only identity, all valid from the first access:
+
+|Offset|Width|Field|
+|---:|---:|---|
+|0|4|ASCII `TVG1` (bytes 54 56 47 31)|
+|4|4|interface version 1|
+|8|8|feature bits, the same bits profile negotiation uses; the baseline bits `mosaicDisplay1`, `userModeQueue` and `trappedDoorbell` are always set|
+|16|4|maximum command-ring capacity|
+|20|4|maximum receipt-ring capacity|
+|24|4|lane count, 1…64|
+|28|4|reserved zero|
+|32|8|device epoch: nonzero while the device is live, advancing on device reset or power loss. A lane epoch never survives it|
+
+Per-lane negotiation, addressed through the lane selector:
+
+|Offset|Width|Field|
+|---:|---:|---|
+|64|4|`LANE_SELECT`, read/write: the lane the registers at 72…192 address. Values outside the lane count fault the store|
+|68|4|`LANE_STATUS`, read-only: 0 idle, 1 live, 2 quarantined|
+|72|8|`LANE_EPOCH`, read-only: nonzero exactly while the lane is live; a fresh negotiation never repeats it|
+|80|8|`REQ_FEATURES`: the complete optional feature set the client will use|
+|88|4|`REQ_COMMAND_CAPACITY`
+|92|4|`REQ_RECEIPT_CAPACITY`
+|96|8|`REQ_CLIENT`: the nonzero guest-chosen client identity of the lane|
+|104|8|`REQ_CONTEXT`: the nonzero guest-chosen context identity|
+|112|8|`COMMAND_RING_BASE`: guest-physical base of the command ring's bytes|
+|120|8|`RECEIPT_RING_BASE`: guest-physical base of the receipt ring's bytes|
+|128|4|`NEGOTIATE`, write-only: a store of 1 evaluates the request atomically|
+|132|4|`NEGOTIATE_RESULT`, read-only: 0 unevaluated, 1 accepted, 2 refused|
+|136|4|`LANE_RESET`, write-only: a store of 1 tears the lane down|
+|140|4|reserved zero|
+
+The negotiation registers are writable only while the lane is idle; a store
+to one of them on a live or quarantined lane faults and changes nothing.
+The evaluation is the negotiation of transport profile 1 done atomically:
+version 1 exactly, requested bits present in the device's features, unknown
+bits refused, capacities inside the advertised maxima, nonzero identities,
+each ring base aligned to 128 and holding exactly the ring byte count of
+its capacity, the two rings disjoint, and every ring byte inside memory the
+machine gives the device. Failure of any rule is refusal, never a weaker
+lane; refusal leaves the lane idle and the request registers untouched, and
+a refused client may rewrite them and evaluate again. Acceptance zeroes the
+ring bytes before the lane is published, makes the lane live with a fresh
+nonzero epoch bound to the current device epoch, and binds the doorbell
+page of the lane's slot to it. Ring memory stays the client's: the device
+reads command slots and writes receipt slots there, and the client
+reclaims it only after teardown completes.
+
+`LANE_RESET` is terminal teardown: the doorbell page closes first, every
+further access to it faults, a valid command already published but not yet
+consumed and an outstanding uncompleted frame each receive exact failure
+ownership, and the lane returns to idle only after GPU and scanout access
+has drained. A lane that misuses its doorbell or corrupts its rings is
+quarantined rather than reset; a quarantined lane never accepts a new
+negotiation under its old epoch, and `LANE_RESET` is what returns it to
+idle.
+
+Per-lane image registration, under the same selector:
+
+|Offset|Width|Field|
+|---:|---:|---|
+|144|8|`REG_ID`: the nonzero context-local image or surface identity|
+|152|8|`REG_BASE`: guest-physical base of the backing, page-aligned|
+|160|8|`REG_BYTES`: backing byte count|
+|168|4|`REG_WIDTH`
+|172|4|`REG_HEIGHT`
+|176|4|`REG_SUBMIT`, write-only: a store of 1 registers, a store of 2 retires|
+|180|4|`REG_RESULT`, read-only: 0 unevaluated, 1 accepted, 2 refused|
+
+Registration is how wire commands that name a surface or a blit source
+resolve: the command's 64-bit identity is valid only against a live
+registration of the lane's own context. A registration is exact: linear
+BGRA8, width and height in 1…16384, `width * height * 4` within the byte
+count, and the whole backing inside memory the machine gives the device.
+Duplicate live identities, another lane's memory, unaligned bases and
+short backing refuse. Retirement refuses while a frame sampling or
+presenting the image is outstanding; after it the identity resolves
+nothing, and re-registration is a new registration, never a continuation
+of the old one. A lane teardown or device epoch change retires every
+registration of the lane after the same drain.
+
+### Interrupts
+
+Lane *i*'s completion interrupt is the *i*-th interrupt of the device's
+firmware description. The device raises it only after release-publishing a
+receipt-ring position for that lane, never for command consumption,
+negotiation or a doorbell edge, and never when the position did not
+advance. Edges of it coalesce exactly as doorbell edges do: the ring
+positions, not the interrupt count, say how much there is.
+
+
 
 The opaque baseline clears the private target to black and copies each ready
 surface back-to-front, clipping in widened signed coordinates at output

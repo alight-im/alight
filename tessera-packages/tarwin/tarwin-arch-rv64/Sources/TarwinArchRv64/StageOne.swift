@@ -124,6 +124,13 @@ public func rvCanonicalKernelAddress(_ address: UInt64, sv57: Bool) -> Bool {
   address >= rvKernelHalfBase(sv57: sv57)
 }
 
+/// Whether `address` is canonical in the rv64 low user half. The null guard
+/// keeps every Tarwin user mapping at or above 2^32 regardless of walk depth.
+@_semantics("tarwin.context.any")
+public func rvCanonicalUserAddress(_ address: UInt64, sv57: Bool) -> Bool {
+  address >= UInt64(1) << 32 && address < UInt64(1) << (sv57 ? 56 : 47)
+}
+
 /// A kernel 4 KiB leaf. User is clear, W^X is enforced, A is set and D
 /// follows writability: kernel mappings are published complete rather than
 /// demand-accounted like user memory. `global` is explicit composition policy

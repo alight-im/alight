@@ -50,21 +50,23 @@ final class TestUserTraceRing {
     return result
   }
 
-  func takeOne(accept: Bool = true) -> (result: UserTraceDrainResult, slot: UInt64?, header: UserTraceRecordHeader?) {
+  func takeOne(accept: Bool = true) -> (result: UserTraceDrainResult, slot: UInt64?, header: UserTraceRecordHeader?, record: UserTraceRecord?) {
     var takenSlot: UInt64?
     var takenHeader: UserTraceRecordHeader?
+    var takenRecord: UserTraceRecord?
     let result = drain.step(
       head: view.head(),
       copyByte: { view.copyByte($0, $1) },
-      sink: { slot, header in
+      sink: { slot, record in
         if accept {
           takenSlot = slot
-          takenHeader = header
+          takenHeader = record.header
+          takenRecord = record
         }
         return accept
       },
       releaseTail: { view.releaseTail($0) })
-    return (result, takenSlot, takenHeader)
+    return (result, takenSlot, takenHeader, takenRecord)
   }
 }
 
@@ -105,9 +107,12 @@ final class TestUserTraceRing {
   #expect(first.slot == 0)
   let header = try #require(first.header)
   #expect(header.kind == .instant && header.monotonicNanos == 99)
+  let record = try #require(first.record)
   #expect(header.categoryBytes == 3 && header.nameBytes == 4 && header.argsBytes == 2)
   #expect(box.view.copyByte(0, 32) == 97 && box.view.copyByte(0, 33) == 98)
   #expect(box.view.copyByte(0, 35) == 110 && box.view.copyByte(0, 39) == 1)
+  box.memory.write(0, 32, 65)
+  #expect(record.byte(32) == 97 && record.byte(record.header.nameOffset) == 110)
   #expect(box.view.tail() == 1)
   #expect(box.takeOne().result == .empty)
 
@@ -127,8 +132,8 @@ final class TestUserTraceRing {
   let result = resumed.step(
     head: box.view.head(),
     copyByte: { box.view.copyByte($0, $1) },
-    sink: { _, header in
-      monotonic = header.monotonicNanos
+    sink: { _, record in
+      monotonic = record.header.monotonicNanos
       return true
     },
     releaseTail: { box.view.releaseTail($0) })
