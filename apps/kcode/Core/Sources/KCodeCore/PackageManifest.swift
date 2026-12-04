@@ -165,6 +165,59 @@ public struct PackageManifest: Decodable, Sendable {
     return modules
   }
 
+  /// The sibling-target dependency closure of `target`, including `target`
+  /// itself. Product dependencies are outside a package's target graph, so
+  /// they do not make one executable a stand-in for another entry point.
+  func targetDependencyClosure(target: String) -> Set<String> {
+    targetDependencyClosure(targets: [target])
+  }
+
+  /// The sibling-target dependency closure of every target in `roots`,
+  /// including the roots themselves. A dependency encoded as a product is
+  /// never followed; an unqualified name is followed only when it is one of
+  /// this package's targets.
+  func targetDependencyClosure(targets roots: [String]) -> Set<String> {
+    Set(targetDependencyDepths(targets: roots).keys)
+  }
+
+  /// The sibling targets reachable from `roots`, keyed by target name with
+  /// the fewest dependency edges between it and the nearest root. Product
+  /// dependencies are outside the package's target graph; an unqualified
+  /// name is followed only when it is one of this package's targets.
+  func targetDependencyDepths(targets roots: [String]) -> [String: Int] {
+    let targetNames = Set(targets.map(\.name))
+    let entries = Dictionary(
+      targets.map { ($0.name, $0) },
+      uniquingKeysWith: { first, _ in first })
+    var depths: [String: Int] = [:]
+    var queue: [String] = []
+    for root in roots where targetNames.contains(root) {
+      depths[root] = 0
+      queue.append(root)
+    }
+    var index = 0
+    while index < queue.count {
+      let name = queue[index]
+      index += 1
+      guard let entry = entries[name],
+            let depth = depths[name]
+      else { continue }
+      for dependency in entry.dependencies ?? [] {
+        guard dependency.product == nil,
+          let dependencyName = dependency.name,
+          targetNames.contains(dependencyName)
+        else { continue }
+        let dependencyDepth = depth + 1
+        if let known = depths[dependencyName], known <= dependencyDepth {
+          continue
+        }
+        depths[dependencyName] = dependencyDepth
+        queue.append(dependencyName)
+      }
+    }
+    return depths
+  }
+
   /// Resolves an xcodebuild-style `-scheme`/`-target` name to the product
   /// or target it matches. Returns `nil` when nothing matches.
   public func resolve(scheme: String) -> Resolution? {

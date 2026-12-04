@@ -19,9 +19,11 @@ struct Run: AsyncParsableCommand {
     let driver = SwiftPMDriver()
     let request = try await options.resolvedRequest(driver: driver)
     if options.dryRun {
-      let modules = try await driver.resolvableKiosModules(for: request)
+      let manifest = try await driver.manifest(for: request.package, using: request)
+      let runRequest = try driver.runRequest(for: request, manifest: manifest)
+      let modules = try await driver.resolvableKiosModules(for: runRequest, manifest: manifest)
       print(try driver.runCommand(
-        for: request, arguments: programArguments, kiosModules: modules).display)
+        for: runRequest, arguments: programArguments, kiosModules: modules).display)
       return
     }
     try await driver.run(request, arguments: programArguments)

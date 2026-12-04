@@ -209,3 +209,78 @@ final class TestUserTraceRing {
     start: storage.buffer.baseAddress, count: Int(bytes) - 1)
   #expect(UserTraceRingView(mapping: short) == nil)
 }
+
+/// The composed thread end in test storage.
+private final class TestUserTraceThreadRing {
+  let storage: RingStorage
+  var ring: UserTraceThreadRing
+
+  init?(capacity: UInt64, thread: UInt64 = 77) {
+    guard let bytes = UserTraceRingLayout.regionBytes(capacity: capacity) else { return nil }
+    let storage = RingStorage(bytes: bytes)
+    guard let ring = UserTraceThreadRing(region: storage.buffer, capacity: capacity, thread: thread)
+    else { return nil }
+    self.storage = storage
+    self.ring = ring
+  }
+
+  func write(
+    enabled: Bool = true, thread: UInt64 = 77, monotonic: UInt64 = 500,
+    kind: UserTraceKind = .counter, value: UInt64 = 9, phase: UInt8 = 0,
+    categoryBytes: UInt64 = 3, nameBytes: UInt64 = 4, argsBytes: UInt64 = 0
+  ) -> UserTraceWriteResult {
+    ring.write(
+      enabled: enabled, currentThread: thread, { monotonic }, kind, value, phase,
+      categoryBytes, utCat, nameBytes, utName, argsBytes, utArg)
+  }
+
+  func view() -> UserTraceRingView? { UserTraceRingView(mapping: storage.buffer) }
+}
+
+@Test func userTraceThreadRingComposesCanonicalMemoryPublicationAndDropCounting() throws {
+  let box = try #require(TestUserTraceThreadRing(capacity: 64))
+  let view = try #require(box.view())
+  #expect(view.head() == 0 && view.tail() == 0 && view.dropped == 0)
+
+  var evaluated = false
+  let disabled = box.ring.write(
+    enabled: false, currentThread: 77,
+    {
+      evaluated = true
+      return 0
+    }, .instant, 0, 0, 1, { _ in evaluated = true; return 65 }, 1, { _ in 66 }, 0, { _ in 0 })
+  #expect(disabled == .disabled && !evaluated && view.head() == 0 && view.dropped == 0)
+  #expect(box.write(thread: 78) == .wrongThread && view.head() == 0 && view.dropped == 0)
+
+  #expect(box.write(monotonic: 501) == .stored)
+  #expect(view.head() == 1 && view.dropped == 0)
+  guard var drain = UserTraceDrain(capacity: 64) else {
+    Issue.record("a user trace drain has valid geometry")
+    return
+  }
+  var seen: UInt64 = 0
+  let drained = drain.step(
+    head: view.head(), copyByte: { view.copyByte($0, $1) },
+    sink: { _, record in
+      seen = record.header.monotonicNanos
+      return true
+    }, releaseTail: { view.releaseTail($0) })
+  #expect(drained == .progress && seen == 501 && view.tail() == 1)
+
+  var published = view.head()
+  let fullHead = view.tail() + 64
+  while published < fullHead {
+    #expect(box.write(monotonic: 600 + published) == .stored)
+    published += 1
+  }
+  #expect(box.write(monotonic: 700) == .full)
+  #expect(box.write(monotonic: 701) == .full)
+  #expect(view.head() == fullHead && view.dropped == 2)
+  #expect(box.write(enabled: false, monotonic: 702) == .disabled && view.dropped == 2)
+
+  #expect(drain.step(
+    head: view.head(), copyByte: { view.copyByte($0, $1) }, sink: { _, _ in true },
+    releaseTail: { view.releaseTail($0) }) == .progress)
+  #expect(box.write(monotonic: 703) == .stored)
+  #expect(view.head() == fullHead + 1 && view.dropped == 2)
+}

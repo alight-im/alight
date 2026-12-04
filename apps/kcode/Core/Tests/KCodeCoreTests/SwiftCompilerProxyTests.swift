@@ -4,6 +4,34 @@ import Testing
 
 @Suite("Swift compiler proxy")
 struct SwiftCompilerProxyTests {
+  /// A toolchain-shaped directory whose compiler exists beside `swift`, so
+  /// proxy command construction never has to interrogate the machine's real
+  /// toolchain. The test only needs the path resolution, not a compiler run.
+  private func fakeToolchainStore() throws -> ToolchainStore {
+    let root = FileManager.default.temporaryDirectory
+      .appending(path: "kcode-proxy-tests-\(UUID().uuidString)", directoryHint: .isDirectory)
+    let toolchains = root.appending(path: "toolchains", directoryHint: .isDirectory)
+    let bin = toolchains
+      .appending(path: "Fake.xctoolchain/usr/bin", directoryHint: .isDirectory)
+    try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: true)
+    for name in ["swift", "swiftc"] {
+      let executable = bin.appending(path: name)
+      try Data("#!/bin/sh\nexit 1\n".utf8).write(to: executable)
+      try FileManager.default.setAttributes(
+        [.posixPermissions: 0o755], ofItemAtPath: executable.path)
+    }
+    try Data("Fake\n".utf8).write(to: toolchains.appending(path: ToolchainStore.selectionFile))
+    return ToolchainStore(directory: toolchains, console: .quiet)
+  }
+
+  /// A directory token identifying that a transform is being applied to a
+  /// compile which carries the KiOS module set. It does not need to exist:
+  /// argument rewriting only compares paths.
+  private func targetModuleDirectory() -> URL {
+    FileManager.default.temporaryDirectory
+      .appending(path: "target-modules", directoryHint: .isDirectory)
+  }
+
   @Test func targetCompilesKeepTheKiosSurfaceAndGetTheDestinationTriple() {
     let modules = FileManager.default.temporaryDirectory
       .appending(path: "target-modules", directoryHint: .isDirectory)
@@ -68,6 +96,127 @@ struct SwiftCompilerProxyTests {
     #expect(transformed.contains(hostInclude.path))
   }
 
+  @Test func atomicsTargetCompilesDoNotImportFoundationPiecesImplicitly() {
+    let transformed = SwiftCompilerProxy.transformArguments(
+      [
+        "-module-name", "Atomics",
+        "-target", "arm64-apple-ios27.0-macabi",
+        "-Xfrontend", "-import-module", "-Xfrontend", "FoundationNetworking",
+        "-import-module", "FoundationXML",
+        "-Xfrontend", "-import-module", "-Xfrontend", "Darwin",
+        "-module-alias", "SwiftUI=KwiftUI",
+      ],
+      targetTriple: "arm64-apple-ios27.0-macabi",
+      moduleDirectories: [targetModuleDirectory()])
+
+    #expect(!transformed.contains("FoundationNetworking"))
+    #expect(!transformed.contains("FoundationXML"))
+    #expect(transformed.contains("Darwin"))
+    #expect(transformed.contains("SwiftUI=KwiftUI"))
+  }
+
+  @Test func harmonyAppKeepsOtherAliasesWhileDirectKGeometryModulesStayNamed() {
+    let transformed = SwiftCompilerProxy.transformArguments(
+      [
+        "-module-name", "HarmonyApp",
+        "-target", "arm64-apple-ios27.0-macabi",
+        "-module-alias", "CoreGraphics=KCoreGraphics",
+        "-module-alias", "CoreImage=KCoreImage",
+        "-module-alias", "ImageIO=KImageIO",
+        "-module-alias", "SwiftUI=KwiftUI",
+        "-module-alias", "UIKit=KUIKit",
+      ],
+      targetTriple: "arm64-apple-ios27.0-macabi",
+      moduleDirectories: [targetModuleDirectory()])
+
+    #expect(!transformed.contains("CoreGraphics=KCoreGraphics"))
+    #expect(!transformed.contains("CoreImage=KCoreImage"))
+    #expect(!transformed.contains("ImageIO=KImageIO"))
+    #expect(transformed.contains("SwiftUI=KwiftUI"))
+    #expect(transformed.contains("UIKit=KUIKit"))
+  }
+
+  @Test func cryptoCannotAliasCryptoKitToItself() {
+    let transformed = SwiftCompilerProxy.transformArguments(
+      [
+        "-module-name", "Crypto",
+        "-target", "arm64-apple-ios27.0-macabi",
+        "-module-alias", "CryptoKit=Crypto",
+        "-module-alias", "SwiftUI=KwiftUI",
+      ],
+      targetTriple: "arm64-apple-ios27.0-macabi",
+      moduleDirectories: [targetModuleDirectory()])
+
+    #expect(!transformed.contains("CryptoKit=Crypto"))
+    #expect(transformed.contains("SwiftUI=KwiftUI"))
+  }
+
+  @Test func clerkTargetCompilesReceiveCryptoFromSwiftCrypto() {
+    let transformed = SwiftCompilerProxy.transformArguments(
+      [
+        "-module-name", "ClerkKit",
+        "-target", "arm64-apple-ios27.0-macabi",
+        "-module-alias", "SwiftUI=KwiftUI",
+      ],
+      targetTriple: "arm64-apple-ios27.0-macabi",
+      moduleDirectories: [targetModuleDirectory()])
+
+    let aliasIndex = transformed.lastIndex(of: "-module-alias")
+    #expect(aliasIndex != nil)
+    if let aliasIndex, aliasIndex + 1 < transformed.count {
+      #expect(transformed[aliasIndex + 1] == "CryptoKit=Crypto")
+    }
+    #expect(transformed.filter { $0 == "CryptoKit=Crypto" }.count == 1)
+    #expect(transformed.contains("SwiftUI=KwiftUI"))
+  }
+
+  @Test func hostModuleBuildsApplyDependencyTransformsWithoutATargetTriple() {
+    let transformed = SwiftCompilerProxy.transformArguments(
+      [
+        "-module-name", "ClerkKit",
+        "-module-alias", "SwiftUI=KwiftUI",
+      ],
+      targetTriple: nil,
+      moduleDirectories: [targetModuleDirectory()])
+
+    #expect(transformed.contains("CryptoKit=Crypto"))
+    #expect(transformed.contains("SwiftUI=KwiftUI"))
+  }
+
+  @Test func clerkDoesNotOverrideAnExistingCryptoKitAliasAndHostCompilesGetNoInjection() {
+    let target = SwiftCompilerProxy.transformArguments(
+      [
+        "-module-name", "ClerkKit",
+        "-target", "arm64-apple-ios27.0-macabi",
+        "-module-alias", "CryptoKit=KCryptoKit",
+      ],
+      targetTriple: "arm64-apple-ios27.0-macabi",
+      moduleDirectories: [targetModuleDirectory()])
+    #expect(target.contains("CryptoKit=KCryptoKit"))
+    #expect(!target.contains("CryptoKit=Crypto"))
+
+    let host = SwiftCompilerProxy.transformArguments(
+      [
+        "-module-name", "ClerkKit",
+        "-target", "arm64-apple-macosx26.0",
+      ],
+      targetTriple: "arm64-apple-ios27.0-macabi",
+      moduleDirectories: [targetModuleDirectory()])
+    #expect(!host.contains("CryptoKit=Crypto"))
+  }
+
+  @Test func destinationCompilationWithoutAKiosModuleSetDoesNotInjectDependencyAliases() {
+    let transformed = SwiftCompilerProxy.transformArguments(
+      [
+        "-module-name", "ClerkKit",
+        "-target", "arm64-apple-ios27.0-macabi",
+      ],
+      targetTriple: "arm64-apple-ios27.0-macabi",
+      moduleDirectories: [])
+
+    #expect(!transformed.contains("CryptoKit=Crypto"))
+  }
+
   @Test func tripleShapesIgnoreOperatingSystemVersionsButNotArchitectures() {
     #expect(SwiftCompilerProxy.sameTripleShape(
       "arm64-apple-ios12.0-macabi", "arm64-apple-ios27.0-macabi"))
@@ -83,7 +232,7 @@ struct SwiftCompilerProxyTests {
     request.buildSystem = .swiftbuild
     let modules = FileManager.default.temporaryDirectory
       .appending(path: "target-modules", directoryHint: .isDirectory)
-    let command = try SwiftPMDriver(console: .quiet).buildCommand(
+    let command = try SwiftPMDriver(store: fakeToolchainStore(), console: .quiet).buildCommand(
       for: request,
       kiosModules: KiosModuleSet(directories: [modules], modules: ["KwiftUI"]))
 
@@ -95,15 +244,16 @@ struct SwiftCompilerProxyTests {
     #expect(command.environment[SwiftCompilerProxy.realCompilerVariable]?.contains("swiftc") == true)
   }
 
-  @Test func hostBuildsAndModulelessSwiftBuildsStayDirect() throws {
+  @Test func hostBuildsWithModulesUseTheProxyAndModulelessSwiftBuildsStayDirect() throws {
     let modules = FileManager.default.temporaryDirectory
       .appending(path: "target-modules", directoryHint: .isDirectory)
-    let driver = SwiftPMDriver(console: .quiet)
+    let driver = SwiftPMDriver(store: try fakeToolchainStore(), console: .quiet)
 
     let host = try driver.buildCommand(
       for: BuildRequest(package: FileManager.default.temporaryDirectory),
       kiosModules: KiosModuleSet(directories: [modules], modules: ["KwiftUI"]))
-    #expect(host.environment["SWIFT_EXEC"] == nil)
+    #expect(host.environment["SWIFT_EXEC"]?.isEmpty == false)
+    #expect(host.environment[SwiftCompilerProxy.targetTripleVariable] == "")
 
     var crossWithoutModules = BuildRequest(package: FileManager.default.temporaryDirectory)
     crossWithoutModules.destination = Destination(platform: .macCatalyst)

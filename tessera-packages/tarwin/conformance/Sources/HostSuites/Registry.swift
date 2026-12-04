@@ -128,7 +128,7 @@ private let deviceCases = [
 private let gpuCases = [
   "gpu.memory-charging", "gpu.device-local-aperture", "gpu.fences",
   "gpu.doorbell-revocation", "gpu.address-spaces", "gpu.user-mode-queues",
-  "gpu.presentation-deadline",
+  "gpu.presentation-deadline", "gpu.device-interface",
 ]
 private let storageCases = [
   "storage.trfs-format-reference", "storage.power-cut", "storage.encryption", "storage.qos",
@@ -396,7 +396,8 @@ let hostSuiteEntries: [HostSuiteEntry] = [
     filter: "USBMassStorageTests", relatedCases: storageCases),
   HostSuiteEntry(
     "drivers.tvgpu", suite: "gpu", package: "drivers/tvgpu",
-    filter: "TvGpuGuestTests", relatedCases: ["device.kmetal-paravirtual-gpu"],
+    filter: "TvGpuGuestTests",
+    relatedCases: ["device.kmetal-paravirtual-gpu", "gpu.device-interface"],
     additionalSuites: ["devices"]),
   HostSuiteEntry(
     "drivers.tvgpu-metal", suite: "gpu", package: "drivers/tvgpu",
@@ -758,7 +759,7 @@ let hostSuiteEntries: [HostSuiteEntry] = [
     relatedCases: [
       "gpu.memory-charging", "gpu.device-local-aperture", "gpu.fences",
       "gpu.doorbell-revocation", "gpu.address-spaces", "gpu.user-mode-queues",
-      "gpu.presentation-deadline", "device.kmetal-paravirtual-gpu",
+      "gpu.presentation-deadline", "gpu.device-interface", "device.kmetal-paravirtual-gpu",
     ],
     requirements: [.qemu, .timeout]),
   HostSuiteEntry(

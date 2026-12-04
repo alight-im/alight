@@ -115,6 +115,50 @@ public struct UserTraceRingMemory: @unchecked Sendable {
   }
 }
 
+/// One thread's producing end of a canonical user trace ring: the validated
+/// producer and the shared-memory publication operations composed together.
+/// This is the boundary a thread runtime or LibTessera composition uses after
+/// the kernel has created and mapped the ring's Memory object. It owns no
+/// allocation and performs no system call; it only guarantees that every
+/// write uses the same ring tail, slot bytes, release publication and shared
+/// dropped-event count.
+public struct UserTraceThreadRing: ~Copyable {
+  public private(set) var producer: UserTraceProducer
+  public let memory: UserTraceRingMemory
+
+  /// Initialize `region` as the canonical ring of `thread`. Nil when the
+  /// geometry or alignment is not one §28.2 ring. The caller keeps the Memory
+  /// object storage alive and publishes the region to the thread only after
+  /// this initialization succeeds.
+  public init?(region: UnsafeMutableRawBufferPointer, capacity: UInt64, thread: UInt64) {
+    guard let memory = UserTraceRingMemory(region: region, capacity: capacity),
+      let producer = UserTraceProducer(thread: thread, capacity: capacity)
+    else { return nil }
+    self.memory = memory
+    self.producer = producer
+  }
+
+  /// Write one already classified LibTessera trace operation. A disabled
+  /// category returns before timestamp or content evaluation; a full ring
+  /// drops the new event and counts it in the shared header exactly once.
+  public mutating func write(
+    enabled: Bool, currentThread: UInt64, _ monotonic: () -> UInt64, _ kind: UserTraceKind,
+    _ value: UInt64, _ phase: UInt8,
+    _ categoryBytes: UInt64, _ categoryByte: (UInt64) -> UInt8,
+    _ nameBytes: UInt64, _ nameByte: (UInt64) -> UInt8,
+    _ argsBytes: UInt64, _ argsByte: (UInt64) -> UInt8
+  ) -> UserTraceWriteResult {
+    let result = producer.write(
+      enabled: enabled, currentThread: currentThread, monotonic, kind, value, phase,
+      categoryBytes, categoryByte, nameBytes, nameByte, argsBytes, argsByte,
+      tail: { memory.consumed() },
+      writeByte: { memory.write($0, $1, $2) },
+      publish: { memory.publish($0) })
+    if result == .full { memory.countDropped() }
+    return result
+  }
+}
+
 /// The trace service's side of one mapped user trace ring. Nothing in the
 /// region is trusted beyond what `init` checked: the head is validated by
 /// the drain cursor against its own position, and records by the record
