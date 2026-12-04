@@ -50,6 +50,9 @@ final class TaskKernel: @unchecked Sendable {
   /// The machine's counter and the scheduler's CPU accounts
   /// (`ClockKernelTests`).
   let timekeeping = Timekeeping()
+  /// The memory manager's side of a spawned thread, the crash handler and
+  /// the published system information (`TaskServicesKernelTests`).
+  let services = TaskServices()
 
   func slab<T: ~Copyable>(_ type: T.Type, _ count: Int) -> UnsafeMutableBufferPointer<T> {
     let buffer = UnsafeMutableBufferPointer<T>.allocate(capacity: count)
@@ -191,7 +194,7 @@ final class TaskKernel: @unchecked Sendable {
 
   /// The switch path: every thread told to stop leaves its CPU, and the task
   /// space is told once nothing uses its stacks. True when `caller` was one.
-  fileprivate func reschedule(caller: UInt64, of process: Process) -> Bool {
+  func reschedule(caller: UInt64, of process: Process) -> Bool {
     var callerStopped = false
     // A kicked process's threads take the gate again; the ones it turns away
     // for good leave like any stopped thread.
@@ -280,7 +283,9 @@ final class TaskKernel: @unchecked Sendable {
       _ object: UnsafePointer<ObjectHeader>, version: UInt32, address: UInt64,
       bytesAvailable: UInt64
     ) -> ObjectInfoOutcome { .unsupported }
-    func destroy(_ header: UnsafePointer<ObjectHeader>) {}
+    func destroy(_ header: UnsafePointer<ObjectHeader>) {
+      kernel.services.destroyed(header.pointee.koid)
+    }
     func lastHandleClosed(koid: UInt64, kind: UInt32) {}
     func invalidated(process: UInt64, name: UInt64) {}
     func signalsChanged(_ object: UnsafePointer<ObjectHeader>) {}
@@ -307,7 +312,10 @@ final class TaskKernel: @unchecked Sendable {
     func prepareThread(
       _ thread: UnsafePointer<ObjectHeader>, launch: ThreadLaunch,
       of process: UnsafeMutablePointer<ProcessCallState>
-    ) -> ThreadPreparation { .ready }
+    ) -> ThreadPreparation {
+      kernel.services.prepared(thread.pointee.koid, launch)
+      return .ready
+    }
     func discardThread(_ thread: UInt64, of process: UnsafeMutablePointer<ProcessCallState>) {}
     func started(thread: UInt64, of process: UnsafeMutablePointer<ProcessCallState>) {
       kernel.lock.withLock {
@@ -334,8 +342,9 @@ final class TaskKernel: @unchecked Sendable {
 }
 
 /// The trap of one thread: the entry dispatcher in front of the job,
-/// process, thread, handle and object-wait providers over the kernel's
-/// contexts for this call, then the switch path.
+/// process, thread, handle, object-wait, thread-spawn, crash-reporter and
+/// system-information providers over the kernel's contexts for this call,
+/// then the switch path.
 struct TaskGate: NativeGate {
   typealias Tasks = KernelTaskContext<TaskKernel.Machine>
   typealias Objects = KernelCallContext<TaskKernel.Machine>
@@ -374,7 +383,13 @@ struct TaskGate: NativeGate {
                       first: ThreadCalls(context: objects),
                       second: CallProviderRouter(
                         first: HandleCalls(context: objects),
-                        second: ObjectWaitCalls(context: objects))))))))))))
+                        second: CallProviderRouter(
+                          first: ObjectWaitCalls(context: objects),
+                          second: CallProviderRouter(
+                            first: ThreadSpawnCalls(context: tasks),
+                            second: CallProviderRouter(
+                              first: CrashReporterCalls(context: tasks),
+                              second: SystemInfoCalls(context: tasks)))))))))))))))
     var scratch = [UInt64](repeating: 0, count: 16)
     let outcome = scratch.withUnsafeMutableBufferPointer { scratch in
       dispatchCall(
@@ -895,7 +910,7 @@ extension TaskKernel {
 
 /// A Launcher: a process holding the `Launch` resource, the root job, an
 /// executable's node and the child's end of a bootstrap channel.
-private struct Launcher {
+struct Launcher {
   let kernel: TaskKernel
   let process: TaskKernel.Process
   let launch, unregistered, root, node: Handle
