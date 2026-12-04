@@ -134,6 +134,11 @@ name: CI
 #   resolution failure — a missing or renamed dependency — fails the
 #   retry exactly as it failed the first attempt, so the retry can never
 #   turn a red verdict green; it only absorbs the outage.
+# - System-package installation is isolated the same way before a leg compiles:
+#   the Cairn FUSE headers come from Ubuntu's package service rather than the
+#   checkout, so one transient archive or mirror outage is retried once after a
+#   backoff. A genuine package or image breakage fails the retry exactly as it
+#   failed the first attempt, never turning the retry into a green verdict.
 # - Containerised build matrices explicitly select Bash for their run steps:
 #   GitHub's default shell inside a container is `sh`, while these compile,
 #   cache and staging scripts deliberately use Bash arrays, conditionals and
@@ -2469,8 +2474,21 @@ jobs:
       - name: Install Cairn FUSE headers
         if: matrix.pkg.path == 'infrastructure/cairn-external'
         run: |
-          apt-get update
-          apt-get install -y --no-install-recommends libfuse3-dev
+          install_fuse_headers() {
+            apt-get update &&
+              apt-get install -y --no-install-recommends libfuse3-dev
+          }
+          # These bytes come from Ubuntu's package service rather than the
+          # checkout, so an archive or mirror outage is environmental in the
+          # same way as a failed dependency clone below. Retry once after a
+          # backoff; a genuine package or image breakage fails the retry
+          # exactly as it failed the first attempt, so this cannot mask one.
+          if install_fuse_headers; then
+            exit 0
+          fi
+          echo "system package installation failed; retrying once after a backoff" >&2
+          sleep 20
+          install_fuse_headers
       - id: toolchain
         name: Fingerprint the toolchain cache input
         run: |
@@ -2739,8 +2757,20 @@ jobs:
       - name: Install Cairn FUSE headers
         if: matrix.bin.path == 'infrastructure/cairn-external'
         run: |
-          apt-get update
-          apt-get install -y --no-install-recommends libfuse3-dev
+          install_fuse_headers() {
+            apt-get update &&
+              apt-get install -y --no-install-recommends libfuse3-dev
+          }
+          # Same environmental isolation as the debug leg: the Ubuntu package
+          # service is outside the tested revision, so one transient archive
+          # or mirror outage is retried once rather than red-marking a sound
+          # release binary input. Genuine breakage fails the retry too.
+          if install_fuse_headers; then
+            exit 0
+          fi
+          echo "system package installation failed; retrying once after a backoff" >&2
+          sleep 20
+          install_fuse_headers
       - id: toolchain
         name: Fingerprint the toolchain cache input
         run: |
