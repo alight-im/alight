@@ -1,4 +1,5 @@
 import TarwinObject
+import TarwinSync
 import TarwinSyscall
 
 /// What a handle proved about one kernel resource (Tarwin §9.4).

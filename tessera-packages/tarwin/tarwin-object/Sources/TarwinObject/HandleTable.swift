@@ -57,6 +57,33 @@ public struct ObjectGrant: ~Copyable {
     return unsafe ObjectGrant(header: header, rights: narrowed, countsHandle: countsHandle)
   }
 
+  /// The same capability with only the rights also in `mask` (a parent
+  /// narrowing a startup handle for its child; LibTessera 11.2).
+  // Invariant: The header is the one this grant already holds alive.
+  @_semantics("tarwin.context.any")
+  public consuming func narrowed(to mask: UInt64) -> ObjectGrant {
+    unsafe ObjectGrant(header: header, rights: rights & mask, countsHandle: countsHandle)
+  }
+
+  /// A reference pinned from a handle becomes a closeable capability of its
+  /// own, as a duplicate of that handle would be, for the kernel to carry to
+  /// another table (the executable a `Process.launch` names goes to the
+  /// Launcher). Nil when the object's handle count is saturated; the
+  /// reference is then released through `retire`. A grant that already is a
+  /// capability is returned as it is.
+  // Invariant: The header is the one this grant already holds alive.
+  @_semantics("tarwin.context.any")
+  public consuming func mintingHandle(
+    retire: (UnsafePointer<ObjectHeader>) -> Void
+  ) -> ObjectGrant? {
+    if countsHandle { return self }
+    guard object.retainHandle() else {
+      unsafe drop(retire: retire)
+      return nil
+    }
+    return unsafe ObjectGrant(header: header, rights: rights, countsHandle: true)
+  }
+
   // The final releaser schedules destruction; storage is freed after the epoch.
   // The result is true when this drop closed the object's last closeable
   // handle, including handles in transit that were dropped rather than moved.
@@ -518,6 +545,50 @@ public struct HandleTable: ~Copyable {
       let grant = remove(live(name)!)
       invalidate(name)
       take(grant)
+    }
+    return .allowed
+  }
+
+  /// The startup handles of one `Process.launch` (LibTessera 11.2: consumed
+  /// on submission, like `Channel.write`): every name must be live, movable
+  /// and carry `Transfer`, and no name may repeat; otherwise nothing moves.
+  /// `admit` runs once the names are proved and before any moves (the
+  /// caller's last fallible step, such as reserving the completion); when it
+  /// refuses nothing moves and the answer is `accessDenied`.
+  /// `take` receives each grant with its index in `names`. At most 256 names
+  /// (decision EX-125); repeats are found with a hash set on the stack, so
+  /// the check is linear in the count.
+  // Invariant: `names` is the caller's kernel-private copy, read only inside
+  // its bounds; headers are read under the table's writer lock.
+  @_semantics("tarwin.context.any")
+  public mutating func moveForLaunch(
+    _ names: UnsafeBufferPointer<UInt64>,
+    admit: () -> Bool = { true },
+    invalidate: (UInt64) -> Void = { _ in },
+    take: (Int, consuming ObjectGrant) -> Void
+  ) -> HandleCheck {
+    guard names.count <= 256 else { return .invalidHandle }
+    // Open addressing at half load; zero marks an empty slot and is never a
+    // live name.
+    var seen = InlineArray<512, UInt64>(repeating: 0)
+    for i in names.indices {
+      let name = unsafe names[i]
+      guard name != 0, let c = live(name), !cells[c].borrowed else { return .invalidHandle }
+      guard cells[c].rights.load(ordering: .sequentiallyConsistent) & TarwinRights.transfer != 0
+      else { return .accessDenied }
+      var slot = Int(truncatingIfNeeded: (name &* 0x9e37_79b9_7f4a_7c15) >> 55)
+      while seen[slot] != 0 {
+        if seen[slot] == name { return .invalidHandle }
+        slot = (slot + 1) & 511
+      }
+      seen[slot] = name
+    }
+    guard admit() else { return .accessDenied }
+    for i in names.indices {
+      let name = unsafe names[i]
+      let grant = remove(live(name)!)
+      invalidate(name)
+      take(i, grant)
     }
     return .allowed
   }

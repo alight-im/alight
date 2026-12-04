@@ -1,5 +1,6 @@
 import TarwinKernelCalls
 import TarwinObject
+import TarwinObjectCalls
 import TarwinSyscall
 
 /// What `System.info(.Version)` reports (LibTessera 20.3).
@@ -239,7 +240,7 @@ extension KernelTaskContext: SystemInfoContext where M: SystemInfoMachine {
   public mutating func copyInfo(
     topic: UInt32, version: UInt32, into: UnsafeMutableRawBufferPointer
   ) {
-    if machine.systemInfo.copy(topic: topic, into: into) { return }
+    if unsafe machine.systemInfo.copy(topic: topic, into: into) { return }
     guard topic == 5, UInt64(into.count) == systemInfoTopicSize(5), let base = into.baseAddress
     else { return }
     let identity = unsafe process.pointee.identity

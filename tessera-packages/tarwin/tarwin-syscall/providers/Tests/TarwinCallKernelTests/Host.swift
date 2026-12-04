@@ -99,6 +99,10 @@ final class Host: @unchecked Sendable {
   /// The handler's side of an offer: false refuses the message. Runs on the
   /// faulting thread, with no host lock held, so it may answer at once.
   var onOffer: ((_ lane: ExceptionDestination, _ exchange: UInt64, _ handler: UInt64) -> Bool)?
+  /// Every request handed to the Presence service, with the argument words
+  /// that went beside it, and what the service answers the next one with.
+  private(set) var presenceRequests: [(request: PresenceForward, words: [UInt64])] = []
+  var presenceAnswer = PresenceOutcome.submitted
   private var storage: [UnsafeMutableRawPointer] = []
 
   private func slab<T: ~Copyable>(_ type: T.Type, _ count: Int) -> UnsafeMutableBufferPointer<T> {
@@ -753,5 +757,26 @@ extension Host.Machine: DebugBreakMachine {
     registers.withUnsafeBufferPointer { registers in
       frames.withUnsafeBufferPointer { frames in body(address, registers, frames) }
     }
+  }
+}
+
+extension Host.Machine: PresenceCallMachine {
+  func forwardPresence(_ request: PresenceForward, words: UnsafeBufferPointer<UInt64>)
+    -> PresenceOutcome
+  {
+    var answer = PresenceOutcome.submitted
+    host.record {
+      answer = $0.presenceAnswer
+      if answer == .submitted { $0.presenceRequests.append((request, Array(words))) }
+    }
+    return answer
+  }
+}
+
+extension Host {
+  func forwardedPresence() -> [(request: PresenceForward, words: [UInt64])] {
+    var requests: [(request: PresenceForward, words: [UInt64])] = []
+    record { requests = $0.presenceRequests }
+    return requests
   }
 }
