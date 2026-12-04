@@ -693,3 +693,142 @@ func networkEndpointCloseWithOverflowedOutputResetsInsteadOfFinishingTruncatedBy
   #expect(reset.tcp.flags & DebugTCPFlag.rst != 0)
   #expect(reset.tcp.flags & DebugTCPFlag.fin == 0)
 }
+
+private final class NetworkTransportRig {
+  var endpoint = DebugNetworkEndpoint(
+    configuration: DebugNetworkConfiguration(
+      localMAC: endpointLocalMAC, localIPv4: endpointLocalIP, port: endpointPort,
+      initialSequence: 5000, retransmitNanoseconds: 200))
+  var transport = DebugTransport()
+  var stream = DebugNetworkStreamBuffer()
+  var scratch = DebugNetworkPacketScratch()
+  var emitted: [[UInt8]] = []
+  var registers: [UInt8] = [0xab, 0xcd]
+  var stops = 0
+  var resumes = 0
+
+  func emit(_ length: UInt64, _ byte: (UInt64) -> UInt8) {
+    var frame = [UInt8](repeating: 0, count: Int(length))
+    for index in 0..<Int(length) { frame[index] = byte(UInt64(index)) }
+    emitted.append(frame)
+  }
+
+  func receive(_ frame: [UInt8], now: UInt64 = 0, verifiedDebug: Bool = true) {
+    receiveDebugNetworkTransportFrame(
+      length: UInt64(frame.count), byte: { frame[Int($0)] }, now: now,
+      endpoint: &endpoint, transport: &transport, stream: &stream, scratch: &scratch,
+      verifiedDebug: verifiedDebug, exclusiveTransport: true,
+      stopAll: {
+        self.stops += 1
+        return true
+      },
+      resumeAll: { self.resumes += 1 },
+      registerBytes: UInt64(self.registers.count),
+      getRegisterByte: { self.registers[Int($0)] },
+      setRegisterByte: { index, value in
+        self.registers[Int(index)] = value
+        return true
+      },
+      readMemory: { _ in nil },
+      writeMemory: { _, _ in false },
+      continueAll: { true },
+      stepAll: { true },
+      emitFrame: emit)
+  }
+
+  func handshake() {
+    receive(peerTCPFrame(sequence: 1000, acknowledgement: 0, flags: DebugTCPFlag.syn))
+    receive(peerTCPFrame(sequence: 1001, acknowledgement: 5001, flags: DebugTCPFlag.ack))
+  }
+}
+
+private func endpointPayload(_ frame: [UInt8], _ parsed: (ethernet: DebugEthernetFrame, ipv4: DebugIPv4Packet, tcp: DebugTCPSegment, payloadOffset: Int)) -> [UInt8] {
+  var payload: [UInt8] = []
+  for index in 0..<Int(parsed.tcp.payloadBytes) { payload.append(frame[parsed.payloadOffset + index]) }
+  return payload
+}
+
+@Test
+func networkTransportComposesTcpEndpointAndVerifiedDebugBytePump() {
+  let rig = NetworkTransportRig()
+  rig.handshake()
+  #expect(rig.stops == 1)
+  rig.emitted.removeAll()
+
+  rig.receive(
+    peerTCPFrame(
+      sequence: 1001, acknowledgement: 5001, flags: DebugTCPFlag.psh | DebugTCPFlag.ack,
+      payload: endpointRSPPacket("g")))
+  #expect(rig.emitted.count == 1)
+  guard let parsed = parseEndpointFrame(rig.emitted[0]) else {
+    Issue.record("composed transport reply did not parse")
+    return
+  }
+  let payload = endpointPayload(rig.emitted[0], parsed)
+  #expect(payload.first == 43)
+  #expect(payload.count >= 8)
+  if payload.count >= 8 {
+    #expect(String(decoding: payload[2..<6], as: UTF8.self) == "abcd")
+  }
+}
+
+@Test
+func networkTransportDetachRepliesBeforeDrainingIntoTcpClose() {
+  let rig = NetworkTransportRig()
+  rig.handshake()
+  rig.emitted.removeAll()
+  rig.receive(
+    peerTCPFrame(
+      sequence: 1001, acknowledgement: 5001, flags: DebugTCPFlag.psh | DebugTCPFlag.ack,
+      payload: endpointRSPPacket("D")))
+  #expect(rig.resumes == 1)
+  #expect(rig.emitted.count == 1)
+  guard let data = parseEndpointFrame(rig.emitted[0]) else {
+    Issue.record("detach reply did not parse")
+    return
+  }
+  #expect(data.tcp.flags & DebugTCPFlag.fin == 0)
+  let payload = endpointPayload(rig.emitted[0], data)
+  #expect(payload.first == 43)
+  #expect(payload.count >= 7)
+  if payload.count >= 7 {
+    #expect(String(decoding: payload[2..<4], as: UTF8.self) == "OK")
+  }
+  let dataEnd = data.tcp.sequence &+ UInt32(truncatingIfNeeded: data.tcp.payloadBytes)
+
+  rig.receive(peerTCPFrame(sequence: 1006, acknowledgement: dataEnd, flags: DebugTCPFlag.ack))
+  #expect(rig.emitted.count == 2)
+  guard let fin = parseEndpointFrame(rig.emitted[1]) else {
+    Issue.record("detach close FIN did not parse")
+    return
+  }
+  #expect(fin.tcp.flags & DebugTCPFlag.fin != 0)
+  #expect(fin.tcp.payloadBytes == 0)
+}
+
+@Test
+func networkTransportDetachInHandshakePayloadStillClosesAfterReply() {
+  let rig = NetworkTransportRig()
+  rig.receive(peerTCPFrame(sequence: 1000, acknowledgement: 0, flags: DebugTCPFlag.syn))
+  rig.receive(
+    peerTCPFrame(
+      sequence: 1001, acknowledgement: 5001, flags: DebugTCPFlag.psh | DebugTCPFlag.ack,
+      payload: endpointRSPPacket("D")))
+  #expect(rig.stops == 1)
+  #expect(rig.resumes == 1)
+  #expect(!rig.emitted.isEmpty)
+  guard let data = parseEndpointFrame(rig.emitted[rig.emitted.count - 1]) else {
+    Issue.record("handshake-payload detach reply did not parse")
+    return
+  }
+  #expect(data.tcp.payloadBytes != 0)
+  #expect(data.tcp.flags & DebugTCPFlag.fin == 0)
+  let dataEnd = data.tcp.sequence &+ UInt32(truncatingIfNeeded: data.tcp.payloadBytes)
+  rig.receive(peerTCPFrame(sequence: 1006, acknowledgement: dataEnd, flags: DebugTCPFlag.ack))
+  guard let fin = parseEndpointFrame(rig.emitted[rig.emitted.count - 1]) else {
+    Issue.record("handshake-payload detach close FIN did not parse")
+    return
+  }
+  #expect(fin.tcp.flags & DebugTCPFlag.fin != 0)
+  #expect(fin.tcp.payloadBytes == 0)
+}

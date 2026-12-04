@@ -67,13 +67,13 @@ public func inlineCall(_ bytes: UInt32, _ handles: UInt32) -> Bool {
 @inline(__always)
 private func serviceWireWord(_ bytes: UnsafeRawBufferPointer, at offset: Int) -> UInt64 {
   var value: UInt64 = 0
-  for index in 0..<8 { value |= UInt64(bytes[offset + index]) << UInt64(index * 8) }
+  for index in 0..<8 { value |= unsafe UInt64(bytes[offset + index]) << UInt64(index * 8) }
   return value
 }
 
 @inline(__always)
 private func serviceWireFlags(_ bytes: UnsafeRawBufferPointer) -> UInt32 {
-  UInt32(bytes[16]) | UInt32(bytes[17]) << 8 | UInt32(bytes[18]) << 16
+  unsafe UInt32(bytes[16]) | UInt32(bytes[17]) << 8 | UInt32(bytes[18]) << 16
     | UInt32(bytes[19]) << 24
 }
 
@@ -87,18 +87,18 @@ public func serviceRequestTransactionValid(
   _ bytes: UnsafeRawBufferPointer, transaction: UInt64
 ) -> Bool {
   guard bytes.count >= 24, transaction != 0,
-    serviceWireWord(bytes, at: 0) == transaction
+    unsafe serviceWireWord(bytes, at: 0) == transaction
   else { return false }
-  return serviceWireFlags(bytes) & 7 == 0
+  return unsafe serviceWireFlags(bytes) & 7 == 0
 }
 
 public func serviceReplyTransactionValid(
   _ bytes: UnsafeRawBufferPointer, transaction: UInt64
 ) -> Bool {
   guard bytes.count >= 24, transaction != 0,
-    serviceWireWord(bytes, at: 0) == transaction
+    unsafe serviceWireWord(bytes, at: 0) == transaction
   else { return false }
-  let flags = serviceWireFlags(bytes)
+  let flags = unsafe serviceWireFlags(bytes)
   return flags & 1 != 0 && flags & 4 == 0
 }
 

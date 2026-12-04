@@ -474,16 +474,24 @@ public final class NetWorker {
     let candidates = interfaceAddresses.filter {
       $0.family == family && $0.valid(at: now) && $0.preferred(at: now)
         && !Self.isUnspecifiedAddress($0.bytes)
-    }.map { $0.bytes }
+    }
     guard !candidates.isEmpty else { return nil }
-    if Self.isLoopbackAddress(remote), let loopback = candidates.first(where: Self.isLoopbackAddress) {
-      return loopback
+    if Self.isLoopbackAddress(remote),
+      let loopback = candidates.first(where: { Self.isLoopbackAddress($0.bytes) })
+    { return loopback.bytes }
+    if Self.isLinkLocalAddress(remote),
+      let linkLocal = candidates.first(where: { Self.isLinkLocalAddress($0.bytes) })
+    { return linkLocal.bytes }
+    // RFC 8981: a valid preferred temporary address is the ordinary
+    // outgoing source before the stable address of the same scope. It does
+    // not override exact loopback or link-local selection above.
+    let ordinary = candidates.filter {
+      !Self.isLinkLocalAddress($0.bytes) && !Self.isLoopbackAddress($0.bytes)
     }
-    if Self.isLinkLocalAddress(remote), let linkLocal = candidates.first(where: Self.isLinkLocalAddress) {
-      return linkLocal
+    if family == .v6, let temporary = ordinary.first(where: { $0.temporary }) {
+      return temporary.bytes
     }
-    return candidates.first(where: { !Self.isLinkLocalAddress($0) && !Self.isLoopbackAddress($0) })
-      ?? candidates.first
+    return ordinary.first?.bytes ?? candidates.first?.bytes
   }
 
   /// RFC 4443 §2.2 source selection for ICMPv6 errors originated by this

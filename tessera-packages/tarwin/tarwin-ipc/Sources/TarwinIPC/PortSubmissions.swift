@@ -172,22 +172,22 @@ public struct ChannelCallParameters {
   public init?(words: UnsafeBufferPointer<UInt64>) {
     guard words.count == 8 else { return nil }
     self.init(
-      requestAddress: words[0], requestByteCount: words[1],
-      requestHandlesAddress: words[2], requestHandleCount: words[3],
-      responseAddress: words[4], responseByteCapacity: words[5],
-      responseHandlesAddress: words[6], responseHandleCapacity: words[7])
+      requestAddress: unsafe words[0], requestByteCount: unsafe words[1],
+      requestHandlesAddress: unsafe words[2], requestHandleCount: unsafe words[3],
+      responseAddress: unsafe words[4], responseByteCapacity: unsafe words[5],
+      responseHandlesAddress: unsafe words[6], responseHandleCapacity: unsafe words[7])
   }
 
   public func write(into words: UnsafeMutableBufferPointer<UInt64>) -> Bool {
     guard words.count == 8 else { return false }
-    words[0] = requestAddress
-    words[1] = requestByteCount
-    words[2] = requestHandlesAddress
-    words[3] = requestHandleCount
-    words[4] = responseAddress
-    words[5] = responseByteCapacity
-    words[6] = responseHandlesAddress
-    words[7] = responseHandleCapacity
+    unsafe words[0] = requestAddress
+    unsafe words[1] = requestByteCount
+    unsafe words[2] = requestHandlesAddress
+    unsafe words[3] = requestHandleCount
+    unsafe words[4] = responseAddress
+    unsafe words[5] = responseByteCapacity
+    unsafe words[6] = responseHandlesAddress
+    unsafe words[7] = responseHandleCapacity
     return true
   }
 }
@@ -315,12 +315,13 @@ public struct PortCallSubmission: Equatable {
 /// the underlying Memory object and keeps it pinned until both endpoints are
 /// torn down. This type neither resets a live ring nor interprets trailing
 /// pages past the exact ring storage.
+@safe
 public struct RingMapping {
   private let words: UnsafeBufferPointer<Atomic<UInt32>>
 
   /// The exact initialized ring storage. It remains valid only while the
   /// caller keeps its Memory allocation pinned and mapped.
-  public var storage: UnsafeBufferPointer<Atomic<UInt32>> { words }
+  public var storage: UnsafeBufferPointer<Atomic<UInt32>> { unsafe words }
 
   public init?(initializing memory: UnsafeMutableRawBufferPointer, count: UInt32, stride: UInt32) {
     let geometry = RingGeometry(count: count, stride: stride)
@@ -332,16 +333,16 @@ public struct RingMapping {
       UInt(bitPattern: base) & 63 == 0
     else { return nil }
     let wordCount = (Int(RingFormat.records) + 2 * Int(count) * Int(stride)) / 4
-    let storage = base.bindMemory(to: Atomic<UInt32>.self, capacity: wordCount)
-    for i in 0..<wordCount { storage.advanced(by: i).initialize(to: Atomic(0)) }
-    words = UnsafeBufferPointer(start: storage, count: wordCount)
-    words[0].store(RingFormat.magic, ordering: .relaxed)
-    words[1].store(UInt32(RingFormat.version), ordering: .relaxed)
-    words[2].store(count, ordering: .relaxed)
-    words[3].store(stride, ordering: .releasing)
+    let storage = unsafe base.bindMemory(to: Atomic<UInt32>.self, capacity: wordCount)
+    for i in 0..<wordCount { unsafe storage.advanced(by: i).initialize(to: Atomic(0)) }
+    unsafe words = UnsafeBufferPointer(start: storage, count: wordCount)
+    unsafe words[0].store(RingFormat.magic, ordering: .relaxed)
+    unsafe words[1].store(UInt32(RingFormat.version), ordering: .relaxed)
+    unsafe words[2].store(count, ordering: .relaxed)
+    unsafe words[3].store(stride, ordering: .releasing)
   }
 
   public func endpoint(completion: Bool, producer: Bool) -> RingEndpoint? {
-    RingEndpoint(fresh: words, completion: completion, producer: producer)
+    unsafe RingEndpoint(fresh: words, completion: completion, producer: producer)
   }
 }

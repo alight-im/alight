@@ -1,7 +1,8 @@
 /* Bare-metal execution probe for Tarwin's rv64 Zkr entropy primitive
- * (Tarwin section 5.2, row "Random"). QEMU's virt machine enters in S-mode
- * through OpenSBI. OpenSBI is the platform firmware here: it grants the
- * supervisor seed-CSR access (mseccfg.SSEED) and clears user access. The
+ * (Tarwin section 5.2, row "Random"). QEMU's virt machine with no BIOS
+ * enters the kernel in machine mode, so the harness prelude is the platform
+ * firmware: it grants the supervisor seed-CSR access (mseccfg.SSEED) and
+ * clears user access before dropping to supervisor mode. The
  * probe calls the exact tarwin_rv64_seed_csr object in Entry.S, accepts the
  * architectural WAIT/BIST answers only as bounded retries, requires ES16
  * entropy four times for one 64-bit seed image, checks the architectural
@@ -39,6 +40,54 @@
 .balign 4
 .globl _start
 _start:
+    /* QEMU's virt machine with no BIOS enters the kernel in machine mode,
+       so the harness is the platform firmware. It installs the machine
+       trap surface before anything can take one, opens the PMP for the
+       supervisor, delegates exceptions to it, grants supervisor seed-CSR
+       access in mseccfg (SSEED, bit 9) with user access clear, and drops
+       into the supervisor body. No OpenSBI build is involved, so the run
+       does not depend on whether one firmware version delegates Zkr. */
+    la t0, machine_trap
+    csrw mtvec, t0
+    li t0, -1                       /* one NAPOT entry for the whole space */
+    csrw pmpaddr0, t0
+    li t0, 0x1f                     /* entry 0: R, W, X, A=NAPOT, unlocked */
+    csrw pmpcfg0, t0
+    li t0, 0x200                    /* mseccfg.SSEED; USEED stays clear */
+    csrw mseccfg, t0
+    li t0, 0xb1ff                   /* every exception but ecalls */
+    csrw medeleg, t0
+    la t0, supervisor_entry
+    csrw mepc, t0
+    li t0, 0x800                    /* mstatus.MPP = S-mode */
+    csrw mstatus, t0
+    mret
+
+/* The only machine trap a correct run takes is the harness shutdown ecall.
+   It is answered through the virt machine's sifive_test finisher at
+   0x100000: 0x5555 exits the emulator cleanly, anything else is a harness
+   failure. A failure exit still carries the probe's UART output. */
+.balign 4
+machine_trap:
+    csrr t0, mcause
+    li t1, 9                        /* environment call from S-mode */
+    bne t0, t1, machine_fail
+    li t1, 0x53525354               /* SRST */
+    bne a7, t1, machine_fail
+    li t0, 0x100000
+    li t1, 0x5555
+    sw t1, 0(t0)
+0:  wfi
+    j 0b
+machine_fail:
+    li t0, 0x100000
+    li t1, 0x13333                  /* finisher fail, nonzero exit */
+    sw t1, 0(t0)
+0:  wfi
+    j 0b
+
+.balign 4
+supervisor_entry:
     csrw sie, zero
     la sp, boot_stack_top
     mv fp, zero

@@ -46,19 +46,25 @@ public struct InterfaceAddress: Equatable, Sendable {
   public let prefixLength: UInt8
   public let validUntil: UInt64?
   public let preferredUntil: UInt64?
+  /// True when this is an RFC 8981 temporary address. Source selection
+  /// prefers such an address for ordinary outgoing traffic.
+  public let temporary: Bool
 
-  /// Nil when the prefix is longer than the address or the address would
-  /// be preferred after it stops being valid.
+  /// Nil when the prefix is longer than the address, the address would
+  /// be preferred after it stops being valid, or a non-IPv6 address is
+  /// marked temporary (RFC 8981 temporary addresses are IPv6 SLAAC state).
   public init?(
     address: NetAddress, prefixLength: UInt8, validUntil: UInt64? = nil,
-    preferredUntil: UInt64? = nil
+    preferredUntil: UInt64? = nil, temporary: Bool = false
   ) {
     guard Int(prefixLength) <= address.count * 8 else { return nil }
     if let v = validUntil, let p = preferredUntil, p > v { return nil }
+    if temporary && !address.isV6 { return nil }
     self.address = address
     self.prefixLength = prefixLength
     self.validUntil = validUntil
     self.preferredUntil = preferredUntil
+    self.temporary = temporary
   }
 
   public var family: IpFamily { address.family }
@@ -394,7 +400,8 @@ public struct InterfaceAddressList {
       let value = InterfaceAddress(
         address: address, prefixLength: UInt8(truncatingIfNeeded: meta >> 8),
         validUntil: meta & 2 == 2 ? words[at + 3] : nil,
-        preferredUntil: meta & 4 == 4 ? words[at + 4] : nil)
+        preferredUntil: meta & 4 == 4 ? words[at + 4] : nil,
+        temporary: meta & 8 == 8)
     else { preconditionFailure("interface address record is not one this list wrote") }
     return value
   }
@@ -407,6 +414,7 @@ public struct InterfaceAddressList {
     if address.address.isV6 { meta |= 1 }
     if address.validUntil != nil { meta |= 2 }
     if address.preferredUntil != nil { meta |= 4 }
+    if address.temporary { meta |= 8 }
     words[at + 2] = meta
     words[at + 3] = address.validUntil ?? 0
     words[at + 4] = address.preferredUntil ?? 0
@@ -468,17 +476,20 @@ public struct InterfaceAddressList {
     retain { _ in false }
   }
 
-  /// The first valid, preferred address of a family — source selection's
-  /// simplest correct answer before policy exists.
+  /// The first valid, preferred address of a family, except that IPv6
+  /// source selection applies RFC 6724 rule 7: a temporary address is
+  /// preferred over the stable addresses of the same interface.
   public func sourceAddress(family: IpFamily, at now: UInt64) -> NetAddress? {
+    var fallback: NetAddress?
     var position = 0
     while position < count {
       let address = self[position]
       if address.family == family, address.valid(at: now), address.preferred(at: now) {
-        return address.address
+        if family == .v6 && address.temporary { return address.address }
+        if fallback == nil { fallback = address.address }
       }
       position += 1
     }
-    return nil
+    return fallback
   }
 }
