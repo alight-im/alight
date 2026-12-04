@@ -193,7 +193,8 @@ public struct ClusterThermalReaction: Equatable, Sendable {
 
   @_semantics("tarwin.context.any")
   public var placementHeadroom: Bool {
-    frequencyEnforced && frequencyCeilingPpb == 1_000_000_000 && throttlePolicy == nil
+    level == .nominal && measuredLevel == .nominal && frequencyEnforced
+      && frequencyCeilingPpb == 1_000_000_000 && throttlePolicy == nil
   }
 
   /// Republish this policy with new frequency-enforcement evidence. The

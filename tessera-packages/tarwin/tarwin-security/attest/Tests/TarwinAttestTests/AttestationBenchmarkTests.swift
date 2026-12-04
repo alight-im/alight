@@ -29,6 +29,30 @@ private func benchmarkLog(_ records: [UInt8]) -> [UInt8] {
     + benchmarkLE(UInt32(spec.count)) + spec + records
 }
 
+private func pcrBenchmarkBE16(_ value: UInt16) -> [UInt8] {
+  [UInt8(truncatingIfNeeded: value >> 8), UInt8(truncatingIfNeeded: value)]
+}
+
+private func pcrBenchmarkBE32(_ value: UInt32) -> [UInt8] {
+  [
+    UInt8(truncatingIfNeeded: value >> 24),
+    UInt8(truncatingIfNeeded: value >> 16),
+    UInt8(truncatingIfNeeded: value >> 8),
+    UInt8(truncatingIfNeeded: value),
+  ]
+}
+
+private func pcrBenchmarkResponse(selectionBytes: [UInt8]) -> [UInt8] {
+  var body = pcrBenchmarkBE32(1) + pcrBenchmarkBE32(1) + pcrBenchmarkBE16(0x000b)
+    + [UInt8(selectionBytes.count)] + selectionBytes + pcrBenchmarkBE32(5)
+  for index in 0..<5 {
+    body += pcrBenchmarkBE16(32)
+    body += benchmarkBytes(benchmarkInline32(UInt8(index + 1)))
+  }
+  let count = UInt32(10 + body.count)
+  return pcrBenchmarkBE16(0x8001) + pcrBenchmarkBE32(count) + pcrBenchmarkBE32(0) + body
+}
+
 private func bestOf(_ repetitions: Int, _ body: () -> Void) -> UInt64 {
   var best = UInt64.max
   for _ in 0..<repetitions {
@@ -127,7 +151,8 @@ final class AttestationBenchmarkTests: XCTestCase {
     func batch(_ count: Int) {
       for index in 0..<count {
         if state.measureSystemSnapshot(
-          rootDigest: benchmarkInline32(UInt8(index % 251 + 1))) { _ in true }
+          rootDigest: benchmarkInline32(UInt8(index % 251 + 1)),
+          extendAndVerify: { _ in true })
         {
           accepted += 1
         }
@@ -167,5 +192,41 @@ final class AttestationBenchmarkTests: XCTestCase {
     XCTAssertLessThan(
       compareCost, transitionCost,
       "a five-PCR comparison is cheaper than a transition that also hashes")
+  }
+
+  func testPCRReadValidationCostStaysLinearInItsBoundedInput() {
+    let compact = pcrBenchmarkResponse(selectionBytes: [0, 0x1f])
+    var paddedSelection = [UInt8](repeating: 0, count: 255)
+    paddedSelection[1] = 0x1f
+    let padded = pcrBenchmarkResponse(selectionBytes: paddedSelection)
+
+    var accepted = 0
+    func batch(_ response: [UInt8], _ count: Int) {
+      for _ in 0..<count {
+        if case .success = response.withUnsafeBytes({ decodeTarwinPCRReadResponse($0) }) {
+          accepted += 1
+        }
+      }
+    }
+
+    // Both representations name exactly the same five PCRs; only TPM padding
+    // changes input size. Interleave batches so machine load affects both,
+    // then compare best costs. A quadratic or rescanning implementation would
+    // blow far past this loose ratio at the 255-byte representation bound.
+    var compactCost = UInt64.max
+    var paddedCost = UInt64.max
+    for round in 0..<4 {
+      if round % 2 == 0 {
+        compactCost = min(compactCost, bestOf(1) { batch(compact, 300) })
+        paddedCost = min(paddedCost, bestOf(1) { batch(padded, 300) })
+      } else {
+        paddedCost = min(paddedCost, bestOf(1) { batch(padded, 300) })
+        compactCost = min(compactCost, bestOf(1) { batch(compact, 300) })
+      }
+    }
+    XCTAssertEqual(accepted, 2_400)
+    XCTAssertLessThan(
+      paddedCost, compactCost * 8,
+      "PCR-read validation remains input-linear across representation padding")
   }
 }

@@ -240,14 +240,24 @@ final class MeasuredBootVerificationTests: XCTestCase {
   }
 
   func testPCRSelectionIsExactlySha256PCRs8Through12() {
-    let valid: [UInt8] = [0, 0x0b, 2, 0, 0x1f]
-    valid.withUnsafeBytes { XCTAssertTrue(validTarwinPCRSelection($0)) }
-    for mutated in [
+    let validSelections: [[UInt8]] = [
+      [0, 0x0b, 2, 0, 0x1f],
+      [0, 0x0b, 3, 0, 0x1f, 0],
+      [0, 0x0b, 4, 0, 0x1f, 0, 0],
+    ]
+    for valid in validSelections {
+      valid.withUnsafeBytes { XCTAssertTrue(validTarwinPCRSelection($0)) }
+    }
+    let invalidSelections: [[UInt8]] = [
       [0, 0x0b, 2, 0, 0x0f],
       [0, 0x0b, 2, 1, 0x1f],
       [0, 0x04, 2, 0, 0x1f],
       [0, 0x0b, 1, 0, 0x1f],
-    ] {
+      [0, 0x0b, 3, 0, 0x1f],
+      [0, 0x0b, 3, 0, 0x1f, 1],
+      [0, 0x0b, 2, 0, 0x1f, 0],
+    ]
+    for mutated in invalidSelections {
       mutated.withUnsafeBytes { XCTAssertFalse(validTarwinPCRSelection($0)) }
     }
   }

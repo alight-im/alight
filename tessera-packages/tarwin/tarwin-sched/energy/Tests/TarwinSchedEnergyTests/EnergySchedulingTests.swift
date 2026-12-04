@@ -174,6 +174,26 @@ private func validLadder() -> ThermalResponseLadder? {
   #expect(!reaction.placementHeadroom)
 }
 
+@Test func pressureWithoutNumericCapsStillHasNoPlacementHeadroom() {
+  // The platform ladder is evidence, not a generator of restrictions: a
+  // malformed-but-monotonic curve can name pressure while imposing no lower
+  // ceiling or runtime cap. Even then the pressure is not thermal headroom;
+  // only a measured and enforced Nominal reaction may be one.
+  guard let ladder = ThermalResponseLadder(
+    nominal: ThermalResponseStep(frequencyCeilingPpb: 1_000_000_000),
+    fair: ThermalResponseStep(frequencyCeilingPpb: 1_000_000_000),
+    serious: ThermalResponseStep(frequencyCeilingPpb: 1_000_000_000),
+    critical: ThermalResponseStep(frequencyCeilingPpb: 1_000_000_000))
+  else { Issue.record("the no-op pressure ladder is monotonic and must build"); return }
+  guard let reaction = clusterThermalReaction(
+    level: .fair, ladder: ladder, maximumFrequencyHz: 1_000_000_000,
+    windowNS: 50_000_000, frequencyEnforced: true)
+  else { Issue.record("reaction must compose"); return }
+  #expect(reaction.throttlePolicy == nil)
+  #expect(reaction.frequencyCeilingPpb == 1_000_000_000)
+  #expect(!reaction.placementHeadroom)
+}
+
 @Test func reactionRefusesZeroWindow() {
   guard let ladder = validLadder() else { Issue.record("ladder must build"); return }
   #expect(

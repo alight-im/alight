@@ -9,10 +9,14 @@ import PackageDescription
 let package = Package(
   name: "TarwinAttest",
   platforms: [.macOS(.v26)],
-  products: [.library(name: "TarwinAttest", targets: ["TarwinAttest"])],
+  products: [
+    .library(name: "TarwinAttest", targets: ["TarwinAttest"]),
+    .library(name: "TarwinAttestService", targets: ["TarwinAttestService"]),
+  ],
   dependencies: [
     .package(name: "TarwinSecurity", path: ".."),
     .package(name: "TarwinBoot", path: "../../tarwin-boot"),
+    .package(name: "KCore", path: "../../kcore"),
   ],
   targets: [
     .target(
@@ -20,12 +24,22 @@ let package = Package(
       dependencies: [
         .product(name: "TarwinSecurity", package: "TarwinSecurity"),
         .product(name: "TarwinBoot", package: "TarwinBoot"),
+        .product(name: "KCore", package: "KCore"),
+      ]),
+    .target(
+      name: "TarwinAttestService",
+      dependencies: [
+        "TarwinAttest",
+        .product(name: "TarwinSecurity", package: "TarwinSecurity"),
+        .product(name: "TarwinSecurityService", package: "TarwinSecurity"),
       ]),
     .testTarget(
       name: "TarwinAttestTests",
       dependencies: [
         "TarwinAttest",
+        "TarwinAttestService",
         .product(name: "TarwinSecurity", package: "TarwinSecurity"),
+        .product(name: "TarwinSecurityService", package: "TarwinSecurity"),
         .product(name: "TarwinBoot", package: "TarwinBoot"),
       ]),
   ],
