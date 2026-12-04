@@ -145,6 +145,26 @@ final class LinuxHostedTests: XCTestCase {
     XCTAssertThrowsError(try queue.registerProcessExit(-1))
   }
 
+  func testCPUTopologyIsTheProcessAffinity() throws {
+    let status = try String(contentsOfFile: "/proc/self/status", encoding: .utf8)
+    let line = try XCTUnwrap(status.split(separator: "\n").first { $0.hasPrefix("Cpus_allowed_list:") })
+    let list = line.dropFirst("Cpus_allowed_list:".count).trimmingCharacters(in: .whitespaces)
+    var expected = 0
+    for part in list.split(separator: ",") {
+      let ends = part.split(separator: "-", omittingEmptySubsequences: false)
+      XCTAssertLessThanOrEqual(ends.count, 2)
+      let first = try XCTUnwrap(Int(ends[0]))
+      var last = first
+      if ends.count == 2 { last = try XCTUnwrap(Int(ends[1])) }
+      XCTAssertGreaterThanOrEqual(last, first)
+      expected += last - first + 1
+    }
+    XCTAssertGreaterThan(expected, 0)
+    let cpu = HostCPU()
+    XCTAssertEqual(cpu.logicalCount, expected)
+    XCTAssertEqual(cpu.performanceCount, expected)
+  }
+
   func testWorkerPolicy() throws {
     let cpu = HostCPU()
     XCTAssertGreaterThan(cpu.logicalCount, 0)

@@ -406,6 +406,17 @@ struct HvContext: VirtualMachineCallContext, RegisterCallContext {
 
   func integerCount(of cpu: UnsafePointer<ObjectHeader>) -> Int? { world.cpu(cpu).bank.count }
 
+  func offersRegisterSet(_ cpu: UnsafePointer<ObjectHeader>, set: UInt64) -> Bool {
+    switch set {
+    case GuestRegisterSet.integer, GuestRegisterSet.program, GuestRegisterSet.completion:
+      return true
+    case GuestRegisterSet.system:
+      return world.cpu(cpu).architecture == .x64
+    default:
+      return false
+    }
+  }
+
   mutating func withStateLocked(
     _ cpu: UnsafePointer<ObjectHeader>, _ body: (VirtualCpuState, GuestIntegerRegisters) -> HvError
   ) -> HvError {

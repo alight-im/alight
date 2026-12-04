@@ -204,9 +204,9 @@ public struct SubmissionRing: ~Copyable {
     return try submit(call: number, key: key, deadline: deadline, a, b, c, d, address(tail))
   }
 
-  /// `File.read` through the ring; result0 = bytes read.
+  /// `fileReadAt` through the ring; result0 = bytes read.
   @discardableResult
-  public mutating func fileRead(
+  public mutating func fileReadAt(
     _ file: Handle, offset: UInt64, buffers: UnsafeBufferPointer<Buffer>, key: UInt64
   ) throws(TesseraError) -> Bool {
     guard !buffers.isEmpty, buffers.count <= Int(UInt32.max) else {
@@ -217,9 +217,9 @@ public struct SubmissionRing: ~Copyable {
       UInt64(buffers.count))
   }
 
-  /// `File.write` through the ring; result0 = bytes written.
+  /// `fileWriteAt` through the ring; result0 = bytes written.
   @discardableResult
-  public mutating func fileWrite(
+  public mutating func fileWriteAt(
     _ file: Handle, offset: UInt64, buffers: UnsafeBufferPointer<Buffer>, key: UInt64
   ) throws(TesseraError) -> Bool {
     guard !buffers.isEmpty, buffers.count <= Int(UInt32.max) else {

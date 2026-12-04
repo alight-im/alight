@@ -56,8 +56,9 @@ extension LibTessera {
   }
 
   /// Positional scatter read; result0 = bytes read, short only at the end
-  /// of the file. The buffers must stay valid until the completion.
-  public mutating func fileRead(
+  /// of the file. The buffers must stay valid until the completion. The
+  /// exported name is `fileReadAt` (LibTessera.md section 2.2).
+  public mutating func fileReadAt(
     _ file: Handle, offset: UInt64, buffers: UnsafeBufferPointer<Buffer>, port: Handle,
     key: UInt64
   ) throws(TesseraError) {
@@ -69,8 +70,9 @@ extension LibTessera {
       port.raw, key)
   }
 
-  /// Positional gather write; `fileAppendOffset` appends atomically.
-  public mutating func fileWrite(
+  /// Positional gather write; `fileAppendOffset` appends atomically. The
+  /// exported name is `fileWriteAt` (LibTessera.md section 2.2).
+  public mutating func fileWriteAt(
     _ file: Handle, offset: UInt64, buffers: UnsafeBufferPointer<Buffer>, port: Handle,
     key: UInt64
   ) throws(TesseraError) {

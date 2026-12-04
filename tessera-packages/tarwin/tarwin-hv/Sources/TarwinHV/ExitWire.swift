@@ -46,6 +46,13 @@ public func encodeExit(_ record: ExitRecord, into words: UnsafeMutableBufferPoin
 
   if record.portIO != nil && record.reason != .portIo { return false }
   if record.hypercall != nil && record.reason != .hypercall { return false }
+  // Wire word five is the target register of an MMIO or system-register
+  // access only (HV-015); every other exit kind carries zero there. An
+  // exception's error code or a port number must never reach the VMM as
+  // register authority through the fixed record.
+  if record.reason != .mmio && record.reason != .systemRegister && record.registerIndex != 0 {
+    return false
+  }
 
   words[0] = exitReasonWord(record.reason)
   words[1] = record.address

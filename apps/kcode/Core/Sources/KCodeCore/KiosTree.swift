@@ -50,10 +50,12 @@ public struct KiosTree: Sendable {
 
   /// The `K*` directories inside `directory` that hold a `Package.swift`.
   static func packages(in directory: URL) -> [URL] {
+    guard FileManager.default.fileExists(atPath: directory.path) else { return [] }
     let entries: [String]
     do {
       entries = try FileManager.default.contentsOfDirectory(atPath: directory.path)
     } catch {
+      Console.standard("note: could not list a possible KiOS tree at \(directory.path): \(error)")
       return []
     }
     return entries
@@ -136,16 +138,24 @@ public struct KiosTree: Sendable {
     request.destination = destination
     request.toolchain = toolchain
     request.buildSystem = buildSystem
+    let scratch = driver.derivedData(for: request)
+    var extraSwiftFlags = extraSwiftFlags
+    if KiosClangModules.sqliteNeedsModuleShim(for: destination) {
+      let sqliteMap = try KiosClangModules.prepareSQLiteShim(in: scratch)
+      extraSwiftFlags += ["-Xcc", "-fmodule-map-file=\(sqliteMap.path)"]
+    }
     request.extraSwiftFlags = extraSwiftFlags
     driver.console("Building \(umbrella.packages.count) packages as one graph")
     try await driver.build(request)
     let bin = try await driver.binPath(for: request)
     for pattern in ["Modules", "."] {
       let source = pattern == "." ? bin : bin.appending(path: pattern, directoryHint: .isDirectory)
+      guard FileManager.default.fileExists(atPath: source.path) else { continue }
       let entries: [String]
       do {
         entries = try FileManager.default.contentsOfDirectory(atPath: source.path)
       } catch {
+        driver.console("note: could not list KiOS build products at \(source.path): \(error)")
         continue
       }
       for entry in entries
@@ -192,7 +202,6 @@ public struct KiosTree: Sendable {
     }
     let built = umbrella.packages
     let clangPackages = clangModulePackages(built: built)
-    let scratch = driver.derivedData(for: request)
     try KiosClangModules.install(packages: clangPackages, into: modules)
     try KiosClangModules.installGenerated(
       packages: clangPackages,
@@ -209,6 +218,9 @@ public struct KiosTree: Sendable {
       configuration: configuration,
       destination: destination,
       into: modules)
+    if KiosClangModules.sqliteNeedsModuleShim(for: destination) {
+      try KiosClangModules.installSQLiteShim(into: modules)
+    }
     let settings = sdk.appending(path: "SDKSettings.klist")
     if !FileManager.default.fileExists(atPath: settings.path) {
       let name = sdk.deletingPathExtension().lastPathComponent

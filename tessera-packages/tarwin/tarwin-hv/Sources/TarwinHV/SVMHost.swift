@@ -489,12 +489,16 @@ public func svmExit(_ state: SVMExitState, kernelHandles: (UInt32, Bool) -> Bool
       if vector == 18 { return .hostEvent }
       // #DB and #BP are debug events; any other vector is here only because
       // the VMM asked to see it. The error code travels as data; for #PF
-      // EXITINFO2 is the faulting linear address.
+      // EXITINFO2 is the faulting linear address. An exception has no target
+      // register: wire word five names a register only for MMIO and
+      // system-register accesses (HV-015), so it is zero here — the error
+      // code must not become register authority for a VMM reading the fixed
+      // record.
       if vector == 1 || vector == 3 { return .exit(plainExit(.debug, address: vector)) }
       return .exit(
         ExitRecord(
           reason: .exception, address: vector, width: 0, write: false,
-          data: vector == 14 ? state.info2 : state.info1, registerIndex: state.info1))
+          data: vector == 14 ? state.info2 : state.info1, registerIndex: 0))
     }
     return .failed
   }

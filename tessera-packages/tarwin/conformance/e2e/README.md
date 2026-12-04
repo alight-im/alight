@@ -185,12 +185,12 @@ The scenarios boot tarboot's boot-path test kernel, not the composed kernel:
 they validate slot selection, authentication refusal, rollback protection,
 recovery selection and kernel entry, while `boundaries.tsv` remains the
 record of how far the composed kernel continues the chain. The UEFI chain
-uses tarboot's aarch64 platform stand-in because that is the only one the
-tree implements. x64 has no section 6.5 UEFI scenario yet for a deeper
-reason than its admission boundary: tarboot's boot-path test kernel has no
-x64 entry, so there is no kernel with which the scenario can confirm slot
-selection and entry. rv64 has the test kernel but no platform stand-in
-or Secure Boot EDK II for QEMU's RISC-V machine.
+runs through tarboot's platform stand-in. x64 has no section 6.5 UEFI
+scenario yet although the stand-in builds for it: tarboot's boot-path test
+kernel has no x64 entry, so there is no kernel with which the scenario can
+confirm slot selection and entry. rv64 has the test kernel but the stand-in
+has no rv64 target, and QEMU ships no Secure Boot EDK II for its RISC-V
+machine.
 
 `handoff-scenarios.sh` runs tarboot's own machine scenarios for the rest of
 the section 6.2/6.6 handoff: two entries of the same kernel at different

@@ -49,6 +49,17 @@ struct RegisterFixture: RegisterCallContext {
   func integerCount(of object: UnsafePointer<ObjectHeader>) -> Int? {
     object == cpu ? bank.count : nil
   }
+  func offersRegisterSet(_ object: UnsafePointer<ObjectHeader>, set: UInt64) -> Bool {
+    precondition(object == cpu)
+    switch set {
+    case GuestRegisterSet.integer: return true
+    case GuestRegisterSet.program, GuestRegisterSet.completion: return program != nil
+    case GuestRegisterSet.system: return system != nil
+    case GuestRegisterSet.extended, GuestRegisterSet.vector: return context != nil
+    case GuestRegisterSet.interruptController: return context != nil && apic != nil
+    default: return false
+    }
+  }
   mutating func withStateLocked(
     _ object: UnsafePointer<ObjectHeader>,
     _ body: (VirtualCpuState, GuestIntegerRegisters) -> HvError

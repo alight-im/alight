@@ -87,9 +87,7 @@ enum KiosClangModules {
 
     let root = moduleDirectory.appending(path: directoryName, directoryHint: .isDirectory)
     try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-    var staged = Set(
-      (try? FileManager.default.contentsOfDirectory(atPath: root.path)) ?? []
-    )
+    var staged = Set(try FileManager.default.contentsOfDirectory(atPath: root.path))
     for map in generated.sorted(by: { $0.target < $1.target }) {
       guard !staged.contains(map.target),
             let include = publicIncludeDirectory(for: map.target, in: packages)
@@ -180,6 +178,66 @@ enum KiosClangModules {
     try Data(rewritten.utf8).write(to: destination.appending(path: "module.modulemap"))
   }
 
+  /// Whether this build needs a Clang module shim over the platform's
+  /// SQLite library. Apple's SDKs already carry a `SQLite3` module; other
+  /// system-library shapes have the library and header without carrying a
+  /// Clang module SwiftPM can assume.
+  static func sqliteNeedsModuleShim(for destination: Destination?) -> Bool {
+    if let triple = destination?.targetTriple {
+      return !triple.contains("-apple-")
+    }
+    #if canImport(Darwin)
+    return false
+    #else
+    return true
+    #endif
+  }
+
+  /// Writes the SQLite shim `kcode kios build` passes while compiling the
+  /// tree, returning its module map. Rewriting only when the text changes
+  /// keeps an incremental build from invalidating every C compile that
+  /// reads the map. The header is spelled as a system include rather than
+  /// as one machine's absolute path: each platform's compiler resolves it
+  /// against that platform's own include search paths.
+  static func prepareSQLiteShim(in scratchDirectory: URL) throws -> URL {
+    let include = scratchDirectory.appending(path: "sqlite3-shim", directoryHint: .isDirectory)
+    let map = include.appending(path: "module.modulemap")
+    try writeSQLiteModuleMap(to: map)
+    return map
+  }
+
+  /// Stages the SQLite shim in a KiOS module directory. The include
+  /// directory intentionally stays empty apart from the map: the header
+  /// and library remain the platform's, as they do when Apple's SDK
+  /// provides the module itself.
+  static func installSQLiteShim(into moduleDirectory: URL) throws {
+    let include = moduleDirectory
+      .appending(path: directoryName, directoryHint: .isDirectory)
+      .appending(path: "SQLite3", directoryHint: .isDirectory)
+      .appending(path: "include", directoryHint: .isDirectory)
+    try writeSQLiteModuleMap(to: include.appending(path: "module.modulemap"))
+  }
+
+  /// Writes the SQLite module map at `map`, creating its directory and
+  /// leaving an identical file untouched.
+  private static func writeSQLiteModuleMap(to map: URL) throws {
+    let text = """
+      module SQLite3 [system] {
+          header <sqlite3.h>
+          link "sqlite3"
+          export *
+      }
+
+      """
+    try FileManager.default.createDirectory(
+      at: map.deletingLastPathComponent(), withIntermediateDirectories: true)
+    if FileManager.default.fileExists(atPath: map.path),
+       try String(contentsOf: map, encoding: .utf8) == text {
+      return
+    }
+    try Data(text.utf8).write(to: map)
+  }
+
   /// The Clang modules visible in KiOS module directories, in search order.
   /// The first copy of a name wins, matching the module directories' search
   /// order; duplicates would make Clang report one module defined twice.
@@ -220,10 +278,9 @@ enum KiosClangModules {
 
   /// Whether `path` is an existing directory.
   private static func isDirectory(atPath path: String) -> Bool {
-    guard let attributes = try? FileManager.default.attributesOfItem(atPath: path),
-          let type = attributes[.type] as? FileAttributeType
-    else { return false }
-    return type == .typeDirectory
+    var directory = ObjCBool(false)
+    return FileManager.default.fileExists(atPath: path, isDirectory: &directory)
+      && directory.boolValue
   }
 
   /// The generated module maps of the build layout `buildSystem` produces.

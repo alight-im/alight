@@ -448,10 +448,10 @@ for entries: UInt32 in [64, 65_536] {
   var taken: UInt64 = 0
   let buffers = [Buffer(address: 0x10000, length: 4096)]
   buffers.withUnsafeBufferPointer { buffers in
-    measure("ring submission, File.read (\(entries) entries)", iterations: iterations) { i in
+    measure("ring submission, fileReadAt (\(entries) entries)", iterations: iterations) { i in
       while true {
         do {
-          try ring.fileRead(
+          try ring.fileReadAt(
             Handle(raw: 7), offset: UInt64(i) << 12, buffers: buffers, key: UInt64(i))
           return
         } catch {
