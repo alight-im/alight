@@ -131,19 +131,20 @@
   /// Two machine contexts in the reserved storage: the one the physical
   /// stage is saved into and never resumed from, and the first thread's.
   func archPrepareThread(
-    _ storage: BootStorage, entry: UInt64, stackTop: UInt64
+    _ storage: BootStorage, entry: UInt64, stackTop: UInt64, shadowEnd: UInt64
   ) -> (save: UInt64, restore: UInt64)? {
     let alignment = UInt64(ArmMachineContextLayout.alignment)
     let each = (UInt64(ArmMachineContextLayout.size) + alignment - 1) & ~(alignment - 1)
     let save = (storage.contexts + alignment - 1) & ~(alignment - 1)
     let restore = save + each
-    guard restore + each <= storage.contextsEnd, entry != 0,
+    let shadowPointer = shadowEnd != 0 ? shadowEnd - 8 : storage.shadowStackTop - 8
+    guard restore + each <= storage.contextsEnd, entry != 0, shadowPointer & 7 == 0,
       initializeArmMachineContext(
         storage: save, stackTop: stackTop, entry: entry, argument: 0,
-        shadowStackPointer: storage.shadowStackTop - 8),
+        shadowStackPointer: shadowPointer),
       initializeArmMachineContext(
         storage: restore, stackTop: stackTop, entry: entry, argument: 0,
-        shadowStackPointer: storage.shadowStackTop - 8)
+        shadowStackPointer: shadowPointer)
     else { return nil }
     return (save, restore)
   }
@@ -216,20 +217,6 @@
       && initializeArmMachineContext(
         storage: context, stackTop: stackTop, entry: entry, argument: argument,
         shadowStackPointer: shadowEnd - 8)
-  }
-
-  /// The context of the thread already running on this CPU. These boot
-  /// paths activate no CET-style token over the thread's own dynamic shadow
-  /// storage before initialization, so the ordinary first-context form is
-  /// exact here; the first switch away still replaces the shadow field with
-  /// the live suspended state.
-  func archInitializeRunningContext(
-    _ context: UInt64, stackTop: UInt64, entry: UInt64, argument: UInt64, shadowBase: UInt64,
-    shadowEnd: UInt64
-  ) -> Bool {
-    archInitializeContext(
-      context, stackTop: stackTop, entry: entry, argument: argument,
-      shadowBase: shadowBase, shadowEnd: shadowEnd)
   }
 
   func archPublishThreadStackTop(_ stackTop: UInt64) -> Bool {

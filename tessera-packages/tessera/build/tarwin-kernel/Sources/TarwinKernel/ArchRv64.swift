@@ -89,7 +89,7 @@
   /// Two machine contexts in the reserved storage: the one the physical
   /// stage is saved into and never resumed from, and the first thread's.
   func archPrepareThread(
-    _ storage: BootStorage, entry: UInt64, stackTop: UInt64
+    _ storage: BootStorage, entry: UInt64, stackTop: UInt64, shadowEnd: UInt64
   ) -> (save: UInt64, restore: UInt64)? {
     guard let bytes = Rv64MachineContextLayout.size(vlenb: rv64VectorLengthBytes()) else {
       return nil
@@ -110,11 +110,21 @@
     // pointer in that same switch: the new thread takes the lane the stage
     // being left is not on. The lower half of the storage is the trap
     // lane (archInstallTraps); the two thread lanes are the quarters above.
-    let quarter = (storage.shadowStackTop - storage.shadowStack) / 4
-    let upper = storage.shadowStackTop - quarter
-    let live = rv64ShadowStackPointer()
-    let onUpperLane = live > upper && live <= storage.shadowStackTop
-    let shadowSP = (onUpperLane ? upper : storage.shadowStackTop) - 8
+    let shadowSP: UInt64
+    if shadowEnd != 0 {
+      // The memory-stage transition leaves an image lane for the thread's own
+      // storage. It is inactive here, so initialization may publish the first
+      // return word in it; when the switch consumes that word the thread runs
+      // on the shadow stack §8.3 gives it rather than on a bootstrap lane.
+      guard shadowEnd & 7 == 0 else { return nil }
+      shadowSP = shadowEnd - 8
+    } else {
+      let quarter = (storage.shadowStackTop - storage.shadowStack) / 4
+      let upper = storage.shadowStackTop - quarter
+      let live = rv64ShadowStackPointer()
+      let onUpperLane = live > upper && live <= storage.shadowStackTop
+      shadowSP = (onUpperLane ? upper : storage.shadowStackTop) - 8
+    }
     // The switch refuses a save area that is not a context of this vector
     // length, so the area the physical stage is saved into is one too.
     initializeRv64MachineContext(
@@ -186,20 +196,6 @@
     initializeRv64MachineContext(
       context, stackTop: stackTop, entry: entry, argument: argument, shadowSP: shadowEnd - 8)
     return true
-  }
-
-  /// The context of the thread already running on this CPU. These boot
-  /// paths activate no CET-style token over the thread's own dynamic shadow
-  /// storage before initialization, so the ordinary first-context form is
-  /// exact here; the first switch away still replaces the shadow field with
-  /// the live suspended state.
-  func archInitializeRunningContext(
-    _ context: UInt64, stackTop: UInt64, entry: UInt64, argument: UInt64, shadowBase: UInt64,
-    shadowEnd: UInt64
-  ) -> Bool {
-    archInitializeContext(
-      context, stackTop: stackTop, entry: entry, argument: argument,
-      shadowBase: shadowBase, shadowEnd: shadowEnd)
   }
 
   func archPublishThreadStackTop(_ stackTop: UInt64) -> Bool {

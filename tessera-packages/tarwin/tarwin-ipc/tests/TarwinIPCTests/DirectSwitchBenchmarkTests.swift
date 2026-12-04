@@ -132,14 +132,15 @@ final class DirectSwitchBenchmarkTests: XCTestCase {
   /// lower waiter slots than the measured service, so a slot-order scan would
   /// show up in the per-round-trip cost.
   private func roundTrips<CPU: RoundTripCPU & ~Copyable>(
-    on cpu: inout CPU
+    on cpu: inout CPU, unrelatedCount: Int = DirectSwitchBenchmarkTests.unrelatedCount,
+    iterations: Int = DirectSwitchBenchmarkTests.iterations
   ) -> (batches: [UInt64], failures: Int) {
     let ids = KoidSource()
     let fixture = BenchFixture(ids: ids)
     var unrelated: [BenchFixture] = []
-    for _ in 0..<Self.unrelatedCount { unrelated.append(BenchFixture(ids: ids)) }
+    for _ in 0..<unrelatedCount { unrelated.append(BenchFixture(ids: ids)) }
     let storage = UnsafeMutableBufferPointer<ServiceWaiterSlot<CPU>>.allocate(
-      capacity: Self.unrelatedCount + 4)
+      capacity: unrelatedCount + 4)
     storage.initialize(repeating: ServiceWaiterSlot())
     defer {
       storage.deinitialize()
@@ -154,24 +155,25 @@ final class DirectSwitchBenchmarkTests: XCTestCase {
       activeStorage.deallocate()
     }
     var active = ActiveServiceCalls<CPU>(slots: activeStorage)!
+    var failures = 0
 
-    for index in 0..<Self.unrelatedCount {
+    // Setup is outside the measured batches; count its failures rather than
+    // paying thousands of XCTest assertions when the scale fixture is large.
+    for index in 0..<unrelatedCount {
       let thread = UInt64(100 + index)
-      XCTAssertTrue(cpu.wake(thread, now: 0))
-      XCTAssertEqual(cpu.pick(now: 0), thread)
-      XCTAssertTrue(
-        waiters.receive(
+      if !cpu.wake(thread, now: 0) || cpu.pick(now: 0) != thread
+        || !waiters.receive(
           service: unrelated[index].service, pair: unrelated[index].pair,
-          into: unrelated[index].serverArea, cpu: &cpu, now: 0))
+          into: unrelated[index].serverArea, cpu: &cpu, now: 0)
+      { failures &+= 1 }
     }
-    XCTAssertEqual(waiters.count, Self.unrelatedCount)
+    if waiters.count != unrelatedCount { failures &+= 1 }
     XCTAssertTrue(cpu.wake(1, now: 0))
     XCTAssertEqual(cpu.pick(now: 0), 1)
 
     let batch = Self.batch
     var batchTimes: [UInt64] = []
-    batchTimes.reserveCapacity(Self.iterations / batch)
-    var failures = 0
+    batchTimes.reserveCapacity(iterations / batch)
     let wireCall = wireRequestMessage(1, byteCount: 64, fill: 0x5a)
     let wireReply = wireReplyMessage(1, byteCount: 64, fill: 0xa5)
     let call = ServiceMessage(
@@ -187,7 +189,7 @@ final class DirectSwitchBenchmarkTests: XCTestCase {
       // far more than the state machine being measured.
       var start = Self.nanoseconds()
       var now: UInt64 = 1
-      for iteration in 0..<Self.iterations {
+      for iteration in 0..<iterations {
         // The server (higher class) is selected and parks in receive.
         now &+= 1
         if cpu.pick(now: now) != 1 { failures &+= 1 }
@@ -232,9 +234,12 @@ final class DirectSwitchBenchmarkTests: XCTestCase {
     return (batchTimes, failures)
   }
 
-  private func check(_ result: (batches: [UInt64], failures: Int), _ label: String) {
+  private func check(
+    _ result: (batches: [UInt64], failures: Int), _ label: String,
+    iterations: Int = DirectSwitchBenchmarkTests.iterations
+  ) {
     XCTAssertEqual(result.failures, 0)
-    XCTAssertEqual(result.batches.count, Self.iterations / Self.batch)
+    XCTAssertEqual(result.batches.count, iterations / Self.batch)
     guard let (first, last) = steadyEnds(result.batches) else { return }
     let perTrip = Double(result.batches.min() ?? last) / Double(Self.batch)
     print("\(label): \(perTrip) ns per 64-byte call+reply")
@@ -243,7 +248,7 @@ final class DirectSwitchBenchmarkTests: XCTestCase {
     // A linear scan over accrued state would diverge far beyond this factor.
     XCTAssertLessThanOrEqual(
       last, first * 3,
-      "\(label) grew from \(first) to \(last) ns per batch over \(Self.iterations) iterations")
+      "\(label) grew from \(first) to \(last) ns per batch over \(iterations) iterations")
     // Generous debug-build ceiling on the shared host. At -Onone without
     // inlining, the fixed-slot state machine costs tens of microseconds here
     // while the Embedded kernel path is the constant-time work §16.4.4 bounds
@@ -272,6 +277,29 @@ final class DirectSwitchBenchmarkTests: XCTestCase {
     var cpu = SwitchOnlyCPU()
     check(roundTrips(on: &cpu), "direct-switch IPC state machine")
   }
+
+  /// The waiter registry is a fixed hash table whose chains live in its
+  /// slots. Prove the direct-call lookup and removal do not become scans as
+  /// unrelated services fill the registry: the same round trip is timed with
+  /// a small working set and with 4,096 other parked receivers. Each side's
+  /// fastest batch is the measurement, so host preemption cannot make a
+  /// constant-time table look worse than it is.
+  func testStateMachineCostDoesNotGrowWithParkedServiceLoad() {
+    let iterations = 2000
+    var smallCPU = SwitchOnlyCPU()
+    let small = roundTrips(on: &smallCPU, unrelatedCount: 16, iterations: iterations)
+    var largeCPU = SwitchOnlyCPU()
+    let large = roundTrips(on: &largeCPU, unrelatedCount: 4096, iterations: iterations)
+    check(small, "direct-switch IPC state machine, 16 unrelated receivers", iterations: iterations)
+    check(large, "direct-switch IPC state machine, 4096 unrelated receivers", iterations: iterations)
+    guard let smallBest = small.batches.min(), let largeBest = large.batches.min() else { return }
+    print(
+      "parked-service scale: small \(smallBest) ns, large \(largeBest) ns per \(Self.batch) round trips")
+    XCTAssertLessThanOrEqual(
+      largeBest, smallBest * 3,
+      "direct switching cost \(largeBest) ns with 4,096 unrelated receivers against \(smallBest) ns with 16")
+  }
+
 }
 
 /// What the measured loop needs from a CPU besides the §16.4 boundary.

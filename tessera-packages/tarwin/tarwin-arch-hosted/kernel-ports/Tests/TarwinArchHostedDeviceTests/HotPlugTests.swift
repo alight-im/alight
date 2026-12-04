@@ -16,14 +16,17 @@ private struct HostedHotPlugHarness {
 /// The pieces of a powered hot-plug slot before a card is inserted. The
 /// function target of the bus is device 0, function 0 on the port's
 /// secondary bus, which the port numbering written here makes bus 1.
-private func makeHostedHotPlugHarness() throws -> HostedHotPlugHarness {
+private func makeHostedHotPlugHarness(
+  slotFeatures: HostedPCISlotFeatures? = nil
+) throws -> HostedHotPlugHarness {
   let machine = try XCTUnwrap(
     HostedMachine(cpuCount: 1, lineCount: 4, messageVectorCount: 4, counter: .manual(start: 0)))
   let bridge = try XCTUnwrap(
     HostedPCIHostBridge(
       machine: machine, firstBus: 0, lastBus: 7,
       memoryBase: 0x8000_0000, memoryBytes: 0x1000_0000))
-  let port = try XCTUnwrap(bridge.addRootPort(device: 1, powerController: true))
+  let port = try XCTUnwrap(
+    bridge.addRootPort(device: 1, powerController: true, slotFeatures: slotFeatures))
   let portRequester = try XCTUnwrap(port.address).requester
   var access = HostedPCIConfigurationAccess(bridge: bridge)
   access.write32(
@@ -58,7 +61,8 @@ private func serviceHostedHotPlug(
 }
 
 private func arriveHostedCard(
-  harness: HostedHotPlugHarness, slot: inout PciHotPlugSlot<HostedPCIResetBus>
+  harness: HostedHotPlugHarness, slot: inout PciHotPlugSlot<HostedPCIResetBus>,
+  milliseconds: Int = 1_250
 ) throws -> HostedPCIFunction {
   XCTAssertTrue(slot.start())
   _ = serviceHostedHotPlug(&slot, machine: harness.machine, milliseconds: 8)
@@ -69,7 +73,7 @@ private func arriveHostedCard(
   // The slot was powered down while empty; the power controller observes
   // the required off time before the new card can come up, then the link
   // trains and the card settles.
-  let events = serviceHostedHotPlug(&slot, machine: harness.machine, milliseconds: 1_250)
+  let events = serviceHostedHotPlug(&slot, machine: harness.machine, milliseconds: milliseconds)
   XCTAssertEqual(events, [.arrived])
   XCTAssertEqual(slot.phase, .on)
   return endpoint
@@ -113,6 +117,29 @@ final class HostedPCIHotPlugTests: XCTestCase {
       access.read32(
         segment: harness.bridge.segment, requester: harness.functionRequester, offset: 0),
       UInt32.max)
+  }
+
+  func testTarwinDeviceHotPlugWorksWithoutCommandOrLinkEvents() throws {
+    let harness = try makeHostedHotPlugHarness(
+      slotFeatures: HostedPCISlotFeatures(
+        attentionButton: false, attentionIndicator: false, powerIndicator: false,
+        noCommandCompleted: true, linkActiveReporting: false, physicalSlot: 9))
+    XCTAssertFalse(harness.facts.attentionButton)
+    XCTAssertFalse(harness.facts.attentionIndicator)
+    XCTAssertFalse(harness.facts.powerIndicator)
+    XCTAssertTrue(harness.facts.noCommandCompleted)
+    XCTAssertFalse(harness.facts.linkActiveReporting)
+    XCTAssertEqual(harness.facts.physicalSlot, 9)
+    XCTAssertFalse(harness.bridge.pressAttentionButton(on: harness.port))
+
+    var slot = PciHotPlugSlot(bus: harness.bus, facts: harness.facts)
+    _ = try arriveHostedCard(harness: harness, slot: &slot, milliseconds: 2_300)
+
+    var access = HostedPCIConfigurationAccess(bridge: harness.bridge)
+    XCTAssertEqual(
+      access.read32(
+        segment: harness.bridge.segment, requester: harness.functionRequester, offset: 0) & 0xFFFF,
+      0x1AF4)
   }
 
   func testTarwinDeviceHotPlugReportsAPowerFaultAndLeavesTheSlotOff() throws {

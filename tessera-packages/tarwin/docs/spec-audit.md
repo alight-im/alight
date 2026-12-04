@@ -1775,6 +1775,42 @@ No status word changed and no text of the specification was changed.
 No test was run; this round is a record audit by script. Main stood
 at 12990 in this workspace when the round was written.
 
+Audited at main sequence 13072 (round 84). The round folds the Tarwin
+changes of 12991 to 13072. Folded: 12992 (the duplicated central LD-148
+row removed; section 38), 12996 (typed object operations resolve type and
+rights in one handle-table publication, EX-191; section 9), 12998 (strict
+completion evidence for the allocator cases; sections 14 and 34), 13004
+(a KMetal executable fetch requires device-read access; section 22.7 rule
+3), 13005 (two TRFSKernel imports made explicit for the Swift 6 embedded
+mode; no semantic change), 13006 (the soft-reboot probe harness,
+QE-022; sections 6.4, 29.3 and 34), 13009 (the architectural FRED frame,
+AX-067; sections 5 and 18), 13011 (LT-055, the LibTessera user side of
+the power service's resource calls; the entry its own change wrote in
+section 31 was read against `PowerService.swift` and `PowerServiceKernelTests`
+and stands), 13014 (tarboot's boot splash, BO-091; section 6.6), 13023
+(the hosted PCI Express hot-plug slot model, AH-080; sections 19 and 34),
+13035 (the x64 exception dispatch named as a kernel-profile entry; section
+8), 13036 (the synchronous-service message-area geometry checked;
+section 16.4 rule 3), 13040 (virtio-pmem memory carried by snapshots and
+restores, VM-069; section 24.4), 13052 (a central decision-record change
+for AX-065 only; the probe itself was already audited at 12584), 13057
+(GICv4.1 direct-injection capability evidence, AA-073; section 18.1),
+13065 (exact KMetal texture metadata and usage authority, GP-071; section
+22.7 rule 4) and 13072 (strict completion evidence for the signed-image
+loader cases; sections 7 and 34). The specification file appears in no
+landed path since 12853, so it is unchanged in this interval. The central
+decision record was recounted by row identifier: 2,382 rows and 2,378
+distinct identifiers. LD-148 is no longer duplicated; the four long-standing
+duplicates AR-045, EX-106, SY-001 and SY-005 remain. Counted by row-start
+identifier, 115 package decisions still have no central row: 19 of
+`tarwin-object`, all 21 of `tarwin-sync`, 68 of `tarwin-syscall`, all 3 of
+`tarwin-task`, and PW-112, PW-113, PW-115 and PW-116 of `tarwin-power`.
+IM-037 to IM-042 remain absent centrally and GP-067 still names the tvgpu
+lane rather than the KMetal contract it first named. No test was run; this
+round is a source and record audit. No status word changed and no text of
+the specification was changed. Main stood at 13072 in this workspace when
+the round was written.
+
 Line numbers
 are those of the sequence at which an entry was written. Method: every section of the specification
 was read, then each clause was searched for, ignoring letter case, in the
@@ -2818,6 +2854,18 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
 
 ### §6 Boot — Partial
 
+- Folded at 13072 (BO-091, the change of 13014; read, not run), §6.6's
+  framebuffer use for the boot splash. `drawBootSplash`
+  (`tarboot/Sources/Tarboot/BootSplash.swift`) draws a static procedural
+  two-by-two tessera mosaic into an accepted linear framebuffer in either
+  Appendix A pixel format, writing only the visible width and never stride
+  padding. Both boot paths call it before boot-set verification and
+  measurement (`tarboot/Sources/Tarboot/UEFIKernelBoot.swift:299`,
+  `tarboot/soc/Boot.swift:275`); a small, short or misaligned aperture is
+  left untouched because decoration is not a boot failure. Host tests cover
+  the geometry and pixels. **Gap:** no target or QEMU boot observed here
+  proves the splash on a machine; the boot information contract itself is
+  unchanged.
 - §6.2: UEFI path `tarboot/Sources/Tarboot/UEFIKernelBoot.swift`; SoC path
   `tarboot/Sources/Tarboot/SoCKernelBootPreparation.swift`. The raw aarch64
   payload for SoC chains is `tarboot/soc` (`aarch64/Main.swift`, built by
@@ -3542,6 +3590,17 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
 
 ### §7 Images and the loader — Mechanism
 
+- Folded at 13072 (the change of 13072; read, not run), the evidence side
+  of §7.2 and §34.1's Loader and code-signing suite. Every signed-image
+  loader case now owes one strict completion row in a
+  `tarwin-loader-health` prefix (`conformance/Sources/Acceptance/LoaderBehaviorHealth.swift`):
+  image integrity, page integrity, expiry/revocation, train target and
+  trust state. The collector accepts `completed-passed`, turns
+  `completed-failed` and `failed-incomplete` into failure, and treats an
+  incomplete, missing, duplicate or malformed behavior row as unverified
+  through the shared checker (`BehaviorHealth.swift`). **Standing:** this
+  is stricter evidence accounting, not new loader machinery and not an
+  observed target pass.
 - §7.1, read at 2456: the profile is checked when an image is inspected.
   Page size per machine `tarwin-loader/Sources/TarwinLoader/Image.swift:7`;
   a `PT_LOAD` that is misaligned, carries a flag other than R, W and X, or
@@ -3998,6 +4057,21 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
 
 ### §8 The Swift kernel profile — Partial
 
+- Folded at 13072 (the changes of 12948 and 13035; read, the image not
+  built here), §8.1 rules 2 and 3. The whole-link general-register check
+  is no longer aarch64-only: `tessera/build/tarwin-kernel/build-kernel.sh:416`
+  to `:418` invokes the architecture package's own
+  `check-image-general-registers.sh` for the target being linked. The x64
+  exception dispatch is now named as a kernel-profile root by
+  `tarwin-arch-x64/Sources/TarwinArchX64Asm/kernel-profile.annotations`,
+  and the composition's `_cdecl` function carries the matching
+  `@_semantics("tarwin.context.any")`
+  (`tessera/build/tarwin-kernel/Sources/TarwinKernel/ArchX64.swift:420`
+  to `:422`). This closes the x64 half of the root gap recorded at 9247.
+  **Gaps that stand:** rv64 still has no `kernel-profile.annotations`
+  file and `tarwin_rv64_exception_dispatch` no context semantics
+  (`ArchRv64.swift:647`); the pending-file list, the image's missing
+  strict-memory-safety flags and the unobserved diagnostic counts stand.
 - §8.1 rule 1 (`TARWIN-K0003`): `kcore/Sources/KernelProfileCheck/UnsafeCheck.swift`
   refuses an `unsafe` expression with no `// Invariant:` comment on it, its
   statement or an enclosing block up to the function. kcore is compiled with
@@ -4894,6 +4968,17 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
 
 ### §9 Objects, handles and rights — Mechanism
 
+- Folded at 13072 (EX-191, the change of 12996; read, not run), §9.3
+  rule 2's type-and-rights check as one object publication.
+  `KernelCallContext.withTypedObject`
+  (`tarwin-syscall/providers/Sources/TarwinCallKernel/CallContext.swift:488`)
+  resolves kind and rights together through `pinWithinEpoch` inside one
+  read epoch (`:439` to `:457`) and pins that exact object for the
+  operation. The work-interval context uses it for interval and thread
+  resolution (`tarwin-syscall/work-intervals/Sources/TarwinWorkIntervalKernel/KernelWorkIntervalContext.swift:33`),
+  removing the close-and-reuse splice between a type-only lookup and a
+  rights lookup; wrong type still precedes missing rights. Host tests
+  cover the matrix. No object-model status changes.
 - §9.2: kind codes `tarwin-object/Sources/TarwinObject/ObjectKind.swift:24`.
 - §9.3: handle value layout `tarwin-object/Sources/TarwinObject/Handle.swift:36`,
   table limit `Handle.swift:2`.
@@ -7844,6 +7929,15 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
 
 ### §14 Kernel memory allocation — Partial
 
+- Folded at 13072 (the change of 12998; read, not run), the evidence side
+  of §14 and §34.1's Allocator suite. Each allocator guest case now wraps
+  its finite observation sequence in a strict `tarwin-allocator-health`
+  capture and emits a completion outcome; the collector requires exactly
+  the behavior row belonging to the case and treats incomplete evidence
+  as unverified rather than pass (`conformance/guest/Sources/GuestCases/Allocator.swift`,
+  `conformance/Sources/Acceptance/AllocatorHealth.swift`). This improves
+  evidence accounting only; it adds no allocator mechanism and is not an
+  observed target pass.
 - §14.1: `tarwin-mm/Sources/TarwinMM/AllocatorEntries.swift:305`.
   §14.3: quarantine and retagging `AllocatorStructure.swift:22`, `:193`.
 - §14.4: per-CPU caches and per-CPU page lists both take the §32 limit of
@@ -8602,6 +8696,17 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
 
 ### §16 Inter-process communication — Mechanism
 
+- Folded at 13072 (the change of 13036; read, not run), §16.4 rule 3's
+  per-thread message areas. `KernelServiceAreas.init`
+  (`tarwin-ipc/kernel/Sources/TarwinIPCKernel/KernelServiceContext.swift:145`)
+  now proves the complete final byte and handle-name area at the caller's
+  strides and enough transit storage before accepting the pinned buffers
+  (`:150` to `:154`); strides smaller than one area are refused.
+  `ServiceAreaTests` covers truncated final areas, overlapping byte and
+  name areas, insufficient grants and exact coverage. This is memory-safety
+  evidence for the no-copy layout IP-090 describes, not a new measured
+  round trip and not proof that the composed kernel's control pages are
+  already wired end to end.
 - §16.1: queue limit `tarwin-ipc/Sources/TarwinIPCChannels/ChannelQueue.swift:46`;
   copy-on-write transfer from 16 KiB `ChannelTransfers.swift:51`.
 - §16.2: `tarwin-object/Sources/TarwinObject/EventEndpoints.swift`.
@@ -9909,6 +10014,23 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
 
 ### §18 Interrupts, exceptions and traps — Partial
 
+- Folded at 13072 (AX-067 and AA-073, the changes of 13009 and 13057;
+  read, not run). x64 FRED now has an architectural representation before
+  any entry-path switch-over: CR4.FRED and the FRED MSRs, the CS and
+  SS/event-information words, the eight-quadword frame layout and a
+  fail-closed decoder in `tarwin-arch-x64/Sources/TarwinArchX64/Fred.swift`.
+  The decoder rejects reserved bits and event types, inconsistent NMI
+  duplication, a nested double fault and instruction lengths the event
+  kind cannot carry. **Gap:** no interrupt or exception entry uses FRED
+  yet. On aarch64, `ArmGICv41DirectInjectionCapabilities`
+  (`tarwin-arch-aarch64/Sources/TarwinArchAarch64/GICv3ITS.swift:83`)
+  admits direct injection only when ITS virtual-LPI/VMAPP evidence and
+  every redistributor's virtual-LPI/RVPEID evidence agree, with
+  GICD_TYPER2's vPE width decoded fail-closed and VMOVP reported as the
+  movement-serialization fact. **Gap:** this is capability evidence only;
+  vPE allocation, command serialization, table placement, vCPU residency
+  and direct injection itself remain uncomposed, and QEMU here still does
+  not model it.
 - §18.1: pseudo-NMI plan
   `tarwin-arch-aarch64/Sources/TarwinArchAarch64/GICPriority.swift:63`; x64
   remapped messages `tarwin-arch-x64/Sources/TarwinArchX64/InterruptControllers.swift:177`.
@@ -10493,6 +10615,19 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
 
 ### §19 Device access and the kernel side of DeviceKit — Partial
 
+- Folded at 13072 (AH-080, the change of 13023; read, not run), §19.1's
+  hot-plug evidence. The hosted PCI machine now models hot-plug slots as
+  register behavior rather than a presence bit: slot-feature facts,
+  link-training and command-completion timing, attention-button events,
+  power faults and powered-off access in
+  `tarwin-arch-hosted/Sources/TarwinArchHostedMachine/PCIExpress.swift`.
+  `tarwin-arch-hosted/kernel-ports/Tests/TarwinArchHostedDeviceTests/HotPlugTests.swift`
+  drives tarwin-device's real `PciHotPlugSlot` through discovery, card
+  arrival, button-requested orderly removal and surprise power-fault
+  removal over that model. **Gaps:** this is hosted-machine evidence, not
+  target hardware; it does not compose hot-plug events into the hardware
+  registry or DeviceKit manager, and the booted kernel still does not run
+  the enumeration path.
 - §19.1: hardware registry and unplug
   `tarwin-device/Sources/TarwinDevice/HardwareRegistry.swift`, over caller
   storage with indexed lookups (DV-091). ACPI namespace enumeration by an AML
@@ -13323,6 +13458,21 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
 
 ### §22 GPU and accelerator support — Partial
 
+- Folded at 13072 (the changes of 13004 and 13065, GP-071; read, not
+  run), §22.7 rules 3 and 4. `KMetalBufferAccess.permitted`
+  (`tarwin-gpu/kmetal-driver/Sources/TarwinKMetal/Buffer.swift:13`)
+  rejects a translation that is both device-writable and executable and
+  now requires device-read access wherever device execution is claimed,
+  as the rule's fetch direction requires. `KMetalTextureTable`
+  (`tarwin-gpu/kmetal-driver/Sources/TarwinKMetal/Texture.swift`) carries
+  exact dimensions, layer and mip counts, sample count, nonzero family
+  format/layout tokens, compression metadata and the seven explicit usage
+  bits; creation validates the usage mask against the context's operation
+  classes and use is refused when the object's usage set lacks it.
+  **Gaps:** format, layout, compression and family support remain the
+  hardware family's validation boundary, no hardware family or composed
+  kernel driver is proven here, and the table is still package/host
+  evidence rather than a device epoch running under Tarwin.
 - §22.1: `tarwin-gpu/Sources/TarwinGPU/Memory.swift:40`. §22.2:
   `FenceObject.swift:12`. §22.3: `Doorbell.swift:2`,
   `tarwin-device/Sources/TarwinDevice/DoorbellCall.swift`.
@@ -14387,6 +14537,19 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
 
 ### §24 The reference virtual machine monitor — Partial
 
+- Folded at 13072 (VM-069 with VM-066, the change of 13040; read, not
+  run), §24.4 snapshots of a machine with virtio-pmem. A pmem device
+  yields a stopped-state record only while no backing flush is in flight
+  (`tvmm/Sources/TVMM/Pmem.swift:203` to `:210`); the snapshot format
+  carries the backing memory as `<id>.pmem`, with capture and restore
+  closures in `tvmm/Sources/TVMM/Snapshot.swift`, and the KVM-hosted
+  machine wires those closures to the real backing file
+  (`tvmm/Sources/TVMMLinux/HostMachine.swift:753`, `:981`). `tvmm run`
+  documents that `--pmem` memory is part of the snapshot and is restored
+  over the backing file (`TVMMHost/RunSpec.swift:165` to `:170`).
+  **Gaps:** an active flush makes capture refuse the device; the volume
+  is still a Linux host directory rather than TRFS, this is the x64 KVM
+  composition only, and no live migration carries the state.
 - §24.3: device models under `tvmm/Sources/TVMM/` (`Vsock`, `FileSystem`,
   `Pmem`, `Iommu`, `Audio`, `Rtc`). §24.4: `Checkpoint.swift:43`,
   `MigrationWire.swift:3`.
@@ -17713,6 +17876,17 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
 
 ### §29 Updates and soft reboot — Mechanism
 
+- Folded at 13072 (QE-022, the change of 13006; read, not run), §29.3's
+  end-to-end evidence. `conformance/e2e/soft-reboot.sh` runs the real
+  QEMU soft-reboot probe composition on one, several or all three
+  architectures over the end-to-end harness's reusable one-state tree
+  snapshot. The probe chain verifies and measures the next boot set,
+  extends PCR 12, parks and releases the second processor, enters the new
+  kernel through the reserved trampoline and validates the handoff. Its
+  own recorded boundary is exact: it is not linked into the composed
+  kernel image, and no real services or applications take part in the
+  save-and-stop phase. It is therefore probe-chain evidence for §6.4 rule
+  3 and §29.3, not a production soft-reboot pass.
 - Package `tarwin-update` (decisions UP-001 to UP-027), host tests
   `tarwin-update/tests/TarwinUpdateTests`, benchmark
   `tarwin-update/Sources/tarwin-update-bench`.
@@ -20303,6 +20477,19 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
 
 ### §34 Conformance and performance — Gap
 
+- Folded at 13072 (the changes of 12998, 13006, 13023 and 13072; read,
+  not run). The acceptance collector's strict behavior-evidence vocabulary
+  now covers the allocator and signed-image loader cases: the shared
+  checker (`conformance/Sources/Acceptance/BehaviorHealth.swift:9` to
+  `:37`) requires the exact behavior rows, rejects duplicates, omissions
+  and malformed structure as unverified, and makes `completed-failed` or
+  `failed-incomplete` a failure. The soft-reboot probe has an end-to-end
+  entry point (`conformance/e2e/soft-reboot.sh`) and hosted PCI hot-plug
+  now exercises the real slot state machine against register behavior.
+  These additions strengthen what a pass means. They do not change the
+  suite's standing gap: nothing here is a pass on reference hardware, the
+  soft-reboot probe is not the production chain, and hot-plug evidence is
+  still hosted or emulated rather than a device suite on target.
 - The collection and checking harness exists (`conformance/`, see its
   README). It states that host and QEMU results "are not … §34 suite passes".
 - §34.1: no suite has run on a reference device. On aarch64, x64 and rv64
@@ -21510,6 +21697,21 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   `tarwin-power`, 20 of `tarwin-sync`, 67 of `tarwin-syscall` and all 3
   of `tarwin-task`. These remain implementation-owner record defects;
   this audit does not edit `docs/decisions.md`.
+
+- **Recounted by script at 13072.** `docs/decisions.md` has 2,378
+  distinct identifiers in 2,382 rows. The duplicated LD-148 row recorded
+  in round 83 is gone; the four long-standing duplicates remain (AR-045,
+  EX-106, SY-001 and SY-005, two rows each). Counted by row-start
+  identifier, 115 distinct package decisions still have no central row:
+  19 of `tarwin-object`, all 21 of `tarwin-sync`, 68 of
+  `tarwin-syscall`, all 3 of `tarwin-task`, and PW-112, PW-113, PW-115
+  and PW-116 of `tarwin-power`. The panic, probe, trace and update rows
+  are now all mirrored centrally by identifier; `tarwin-boot/decisions.md`
+  remains a prose list with no table rows. IM-037 to IM-042 remain absent
+  centrally and GP-067 still names the tvgpu device-service lane rather
+  than the KMetal contract it first named, so both citation defects stand.
+  These remain implementation-owner record defects; this audit does not
+  edit `docs/decisions.md`.
 
 ## Boundary protocols and what conforms to them
 
