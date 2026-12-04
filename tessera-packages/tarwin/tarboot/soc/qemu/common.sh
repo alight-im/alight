@@ -28,6 +28,12 @@ esac
 # name, which a bare word depending on the caller's working directory is not.
 openssl=$(command -v "${OPENSSL:-openssl}") || {
   echo "common.sh: no openssl on PATH (set OPENSSL)" >&2; exit 2; }
+# Signing is hybrid Ed25519 and ML-DSA-65 (section 7.1 note 2). OpenSSL
+# gained ML-DSA in 3.5; an older one only fails the fixture's key generation
+# far into the build, so refuse it here.
+"$openssl" list -signature-algorithms 2>/dev/null | grep -q 'ML-DSA-65' || {
+  echo "common.sh: $openssl has no ML-DSA-65 (need OpenSSL 3.5 or later; set OPENSSL)" >&2
+  exit 2; }
 swiftc=${EMBEDDED_SWIFTC:-$(command -v swiftc)}
 mkdir -p "$work"
 work=$(cd "$work" && pwd)

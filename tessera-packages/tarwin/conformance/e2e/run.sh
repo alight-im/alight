@@ -15,9 +15,10 @@
 #   each step. x64 also boots QEMU's Secure Boot capable firmware build with
 #   no keys enrolled (configuration `secure-capable`).
 # - Configurations `staged-kernel`, `preempt-probe`, `panic-probe`,
-#   `observe-probe`, `guard-probe` and `shootdown-probe`: the kernel the
-#   tree composes (`compose-kernel.sh`) and its five conformance variants,
-#   entered directly as tarboot hands a kernel over. `soc-chain`,
+#   `observe-probe`, `guard-probe`, `shootdown-probe` and `lockup-probe`:
+#   the kernel the tree composes (`compose-kernel.sh`) and its six
+#   conformance variants, entered directly as tarboot hands a kernel over.
+#   `soc-chain`,
 #   `tarboot-uefi` and `secure-uefi` boot the composed kernel through tarboot.
 # - Configuration `signed-w0`: the same boot set goes through tarboot's
 #   kernel-entering diagnostic image (`tarboot/tests/FirmwareProbe`), which
@@ -37,6 +38,10 @@
 #   TARWIN_E2E_UEFI_SECONDS  how long a boot of tarboot's UEFI application may take (default 600)
 #   TARWIN_E2E_TOOLS    a directory that keeps the host tool builds between runs
 #                       (and the copy of the tree they are made from)
+#   TARWIN_E2E_KERNEL_SECONDS  how long a composed kernel is given to publish
+#                       its last stage (default 20; the lockup probe's default is 40)
+#   TARWIN_E2E_LOCKUP_SECONDS  the lockup probe's machine time limit (default 40,
+#                       or TARWIN_E2E_KERNEL_SECONDS when that is set)
 #   TARWIN_E2E_LIVE_TREE=1  build from the tree itself instead of a copy of it
 set -euo pipefail
 
@@ -47,7 +52,7 @@ record=()
 keep=0
 architectures=()
 only=()
-configurations=(stock secure-capable signed-w0 staged-kernel preempt-probe panic-probe observe-probe guard-probe shootdown-probe soc-chain tarboot-uefi secure-uefi)
+configurations=(stock secure-capable signed-w0 staged-kernel preempt-probe panic-probe observe-probe guard-probe shootdown-probe lockup-probe soc-chain tarboot-uefi secure-uefi)
 for argument in "$@"; do
     case "$argument" in
         --record) record=(--record);;
@@ -345,11 +350,15 @@ staged_kernel() {
 # probe (`shootdown-probe`: memory of the heap's large range read on every
 # processor through a remote call, freed, then read again, which only the
 # withdrawal of its cached translations turns into the fault whose record
-# the boot after the reset finds, section 18.3).
+# the boot after the reset finds, section 18.3) or the lockup probe
+# (`lockup-probe`: processor 1 wedged with interrupts masked once the machine
+# is up, whose hard lockup a healthy neighbour has to find, panic and reset
+# out of; the boot after the reset publishes the TARWIN-P0006 record it
+# found, section 30.2 item 2).
 # The variant is the same kernel packages around another composition,
 # composed here; the verdict on what the kernel published is the evaluator's.
-kernel_probe() {  # <architecture> <preempt|panic|observe|guard|shootdown>
-    local arch=$1 probe=$2 configuration=$2-probe variant=$2 mode=$2 built line stage=none previous=unreadable tails=unreadable exceptions=0 qemu
+kernel_probe() {  # <architecture> <preempt|panic|observe|guard|shootdown|lockup>
+    local arch=$1 probe=$2 configuration=$2-probe variant=$2 mode=$2 built line stage=none previous=unreadable tails=unreadable digits=unreadable exceptions=0 qemu seconds
     [[ $probe == panic ]] && variant=probe
     echo "$arch $configuration: composing the kernel's $probe probe"
     built=$(bash "$here/compose-kernel.sh" "$arch" "$tools/kernel" "$tools" "$variant" 2>"$work/$arch-$configuration-compose.log") \
@@ -363,7 +372,11 @@ kernel_probe() {  # <architecture> <preempt|panic|observe|guard|shootdown>
             || { echo "run.sh: no qemu-system-$system on PATH" >&2; exit 2; }
         require_qemu "$qemu" 10 1
         echo "$arch $configuration: entering it under $("$qemu" --version | head -n 1)"
-        PATH=$bin:$PATH TARWIN_IMAGE_STAGE=$stager BOOT_SECONDS=${TARWIN_E2E_KERNEL_SECONDS:-20} \
+        seconds=${TARWIN_E2E_KERNEL_SECONDS:-20}
+        if [[ $probe == lockup ]]; then
+            seconds=${TARWIN_E2E_LOCKUP_SECONDS:-${TARWIN_E2E_KERNEL_SECONDS:-40}}
+        fi
+        PATH=$bin:$PATH TARWIN_IMAGE_STAGE=$stager BOOT_SECONDS=$seconds \
             run sh "$here/../../../tessera/build/tarwin-kernel/boot-check.sh" "$arch" "$tools/kernel" - "$mode" \
             >"$work/$arch-$configuration.log" 2>&1 || true
         line=$(grep -a '^stage word ' "$work/$arch-$configuration.log" | tail -n 1 || true)
@@ -373,11 +386,13 @@ kernel_probe() {  # <architecture> <preempt|panic|observe|guard|shootdown>
             [[ $line =~ previous\ panic\ ([0-9a-f]+), ]] && previous=${BASH_REMATCH[1]}
             line=$(grep -a '^previous panic tails ' "$work/$arch-$configuration.log" | tail -n 1 || true)
             [[ $line =~ tails\ ([0-9a-f]+)$ ]] && tails=${BASH_REMATCH[1]}
+            line=$(grep -a '^previous panic code digits ' "$work/$arch-$configuration.log" | tail -n 1 || true)
+            [[ $line =~ digits\ ([0-9a-f]+)$ ]] && digits=${BASH_REMATCH[1]}
         else
             cat "$work/$arch-$configuration.log" >&2
         fi
     fi
-    verdict kernel-probe "$arch" "$configuration" "$built" "$probe" "$stage" "$previous" "$tails" "$exceptions" \
+    verdict kernel-probe "$arch" "$configuration" "$built" "$probe" "$stage" "$previous" "$tails" "$digits" "$exceptions" \
         "$ledger" ${record[@]+"${record[@]}"}
 }
 
@@ -623,7 +638,7 @@ tarboot_uefi() {  # <architecture> <configuration>
 
 run_probes() {  # <architecture>
     local arch=$1 probe
-    for probe in preempt panic observe guard shootdown; do
+    for probe in preempt panic observe guard shootdown lockup; do
         if selected "$probe-probe"; then kernel_probe "$arch" "$probe"; fi
     done
 }

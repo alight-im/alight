@@ -67,7 +67,7 @@ public func efiMain(_ image: UnsafeRawPointer?, _ system: UnsafeRawPointer?) -> 
   arena = Arena(next: work.base, end: work.base + work.length)
   guard let map = arena.bytes(1 << 17, alignment: 4096),
     var regions = arena.array(FirmwareRegion.self, 2048),
-    let words = arena.array(UInt64.self, 38)?.baseAddress,
+    let words = arena.array(UInt64.self, 46)?.baseAddress,
     let seen = arena.bytes(4096),
     let inventoryScratch = arena.array(FirmwareProcessor.self, 4096),
     let block = firmware.reserveLoaderPages(1),

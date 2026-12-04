@@ -34,3 +34,6 @@ rv64	guard-probe	-	firmware-start	kernel-composition-unbuildable
 aarch64	shootdown-probe	-	firmware-start	kernel-composition-unbuildable
 x64	shootdown-probe	-	firmware-start	kernel-composition-unbuildable
 rv64	shootdown-probe	-	firmware-start	kernel-composition-unbuildable
+aarch64	lockup-probe	-	firmware-start	kernel-composition-unbuildable
+x64	lockup-probe	kernel-entry	kernel-bootstrap	kernel-composition-partial,kernel-stopped-at-virtual-stage
+rv64	lockup-probe	-	firmware-start	kernel-composition-unbuildable

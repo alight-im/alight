@@ -11,7 +11,7 @@ import Foundation
 //   tarwin-boot-e2e composition-check <ledger> <architecture>:<configuration>:<build outcome>...
 //   tarwin-boot-e2e w0-check <ledger> <architecture>:signed-w0:<builds|unbuildable>...
 //   tarwin-boot-e2e staged-kernel <architecture> <configuration> <build outcome> <kernel stage> <exceptions> [<ledger>] [--record]
-//   tarwin-boot-e2e kernel-probe <architecture> <configuration> <build outcome> <preempt|panic|observe|guard|shootdown> <kernel stage> <previous panic word> <panic tails word> <exceptions> [<ledger>] [--record]
+//   tarwin-boot-e2e kernel-probe <architecture> <configuration> <build outcome> <preempt|panic|observe|guard|shootdown|lockup> <kernel stage> <previous panic word> <panic tails word> <panic code digits> <exceptions> [<ledger>] [--record]
 //   tarwin-boot-e2e kernel-stage <monitor socket> <scratch file> <ram base> <ram bytes> [--quit]
 //   tarwin-boot-e2e counter <monitor socket>
 //   tarwin-boot-e2e end-machine <monitor socket>
@@ -24,11 +24,12 @@ import Foundation
 // through one of tarboot's own images from its console and the stage the
 // kernel published (`kernel-stage` reads that out of the running machine);
 // `staged-kernel` a composed kernel entered directly, and `kernel-probe` one
-// of its conformance variants (the previous panic word and the panic tails
-// word are the hexadecimal words the kernel published for the panic record
-// it found, or `unreadable`). A kernel stage is `none`, the kernel's name for
-// the stage or the published word in hexadecimal; the kernel's stage numbers
-// are read from its declaration, the file `TARWIN_KERNEL_STAGES` names. All
+// of its conformance variants (the previous panic word, panic tails word and
+// panic code digits are the hexadecimal words the kernel published for the
+// panic record it found, or `unreadable`). A kernel stage is `none`, the
+// kernel's name for the stage or the published word in hexadecimal; the
+// kernel's stage numbers are read from its declaration, the file
+// `TARWIN_KERNEL_STAGES` names. All
 // exit 0 when they agree (or the boot was recorded
 // with `--record`), 1 when they differ and 2 when it could not run.
 
@@ -350,28 +351,30 @@ func stagedKernel(_ arguments: [String]) -> Never {
 
 func kernelProbe(_ arguments: [String]) -> Never {
   let (positional, record) = split(arguments)
-  guard positional.count == 8 || positional.count == 9,
+  guard positional.count == 9 || positional.count == 10,
     let architecture = Architecture(rawValue: positional[0]),
     let build = BuildOutcome(rawValue: positional[2]),
     let probe = KernelProbe(rawValue: positional[3]), let stage = stageArgument(positional[4]),
     positional[5] == "unreadable" || UInt64(positional[5], radix: 16) != nil,
     positional[6] == "unreadable" || UInt64(positional[6], radix: 16) != nil,
-    let exceptions = Int(positional[7]), exceptions >= 0
+    positional[7] == "unreadable" || UInt64(positional[7], radix: 16) != nil,
+    let exceptions = Int(positional[8]), exceptions >= 0
   else {
     fail(
       "usage: kernel-probe <aarch64|x64|rv64> <configuration> <"
         + BuildOutcome.allCases.map(\.rawValue).joined(separator: "|") + "> <"
         + KernelProbe.allCases.map(\.rawValue).joined(separator: "|")
-        + "> <kernel stage> <previous panic word|unreadable> <panic tails word|unreadable> <exceptions> [<ledger>] [--record]"
+        + "> <kernel stage> <previous panic word|unreadable> <panic tails word|unreadable> <panic code digits|unreadable> <exceptions> [<ledger>] [--record]"
     )
   }
   let key = BoundaryLedger.Key(architecture: architecture, configuration: positional[1])
   let result = kernelProbeResult(
     build: build, probe: probe, stage: stage, previousPanic: UInt64(positional[5], radix: 16),
-    tails: UInt64(positional[6], radix: 16), exceptions: exceptions)
+    tails: UInt64(positional[6], radix: 16), panicDigits: UInt64(positional[7], radix: 16),
+    exceptions: exceptions)
   print(key.architecture.rawValue + " " + key.configuration + ": " + describe(result))
-  guard positional.count == 9 else { exit(0) }
-  settle(result, for: key, ledger: positional[8], record: record)
+  guard positional.count == 10 else { exit(0) }
+  settle(result, for: key, ledger: positional[9], record: record)
 }
 
 /// Reading a console capture is one pass over its bytes: the time per byte

@@ -10,7 +10,7 @@ private func largeChannelFailure(_ code: UInt32, detail: UInt64 = 0) -> CallResu
 }
 
 @inline(__always)
-private func largeChannelSpan(
+func largeChannelSpan(
   _ address: UInt64, _ count: UInt64, within range: Range<UInt64>
 ) -> Range<UInt64>? {
   if count == 0 { return 0..<0 }
@@ -20,14 +20,14 @@ private func largeChannelSpan(
   return address..<(address + count)
 }
 
-private enum LargeResolvedEnd {
+enum LargeResolvedEnd {
   case denied(UInt32)
   case found(ChannelEnd)
 }
 
 // Invariant: `table` is locked by the namespace and keeps its own reference
 // to the header for the whole use.
-private func largeResolveEnd(
+func largeResolveEnd(
   _ name: UInt64, need: UInt64, pair: borrowing ChannelPair, table: borrowing HandleTable
 ) -> LargeResolvedEnd {
   switch table.reader.pinWithinEpoch(name, kind: TarwinKind.channel, need: need) {

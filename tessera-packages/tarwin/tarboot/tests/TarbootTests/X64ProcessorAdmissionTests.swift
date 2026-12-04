@@ -6,7 +6,7 @@ private func admission(_ raw: [UInt64]) -> X64ProcessorAdmission? {
 }
 
 private func capableX64(vmx: Bool = true) -> [UInt64] {
-  var words = [UInt64](repeating: 0, count: 36)
+  var words = [UInt64](repeating: 0, count: 44)
   words[0] = 0xd
   words[4] = 0x8000_000a
   words[10] = 0x76d8_3203 | (1 << 21) | (1 << 24)
@@ -19,8 +19,8 @@ private func capableX64(vmx: Bool = true) -> [UInt64] {
   words[24] = 7
   if vmx {
     words[10] |= 1 << 5
-    words[32] = 1 << (32 + 7)
-    words[33] = (1 << (32 + 1)) | (1 << (32 + 7))
+    words[40] = 1 << (32 + 7)
+    words[41] = (1 << (32 + 1)) | (1 << (32 + 7))
   } else {
     words[18] |= 1 << 2
     words[31] = (1 << 0) | (1 << 13)
@@ -37,9 +37,9 @@ private func capableX64(vmx: Bool = true) -> [UInt64] {
   #expect(decoded.mandatory)
   #expect(decoded.optionalFeatures == 0)
 
-  #expect(admission(Array(words.prefix(35))) == nil)
+  #expect(admission(Array(words.prefix(43))) == nil)
   var nonzeroReserved = words
-  nonzeroReserved[34] = 1
+  nonzeroReserved[42] = 1
   #expect(admission(nonzeroReserved) == nil)
   #expect(admission(words + [0]) == nil)
 
@@ -84,16 +84,16 @@ private func capableX64(vmx: Bool = true) -> [UInt64] {
   #expect(admission(words)?.virtualization == true)
 
   var noPostedInterrupts = words
-  noPostedInterrupts[32] = 0
+  noPostedInterrupts[40] = 0
   #expect(admission(noPostedInterrupts)?.virtualization == false)
   #expect(admission(noPostedInterrupts)?.mandatory == false)
 
   var noEPT = words
-  noEPT[33] &= ~(1 << (32 + 1))
+  noEPT[41] &= ~(1 << (32 + 1))
   #expect(admission(noEPT)?.virtualization == false)
 
   var noUnrestrictedGuest = words
-  noUnrestrictedGuest[33] &= ~(1 << (32 + 7))
+  noUnrestrictedGuest[41] &= ~(1 << (32 + 7))
   #expect(admission(noUnrestrictedGuest)?.virtualization == false)
 
   let svm = capableX64(vmx: false)
@@ -188,4 +188,65 @@ private func capableX64(vmx: Bool = true) -> [UInt64] {
   var noLeafD = words
   noLeafD[0] = 7
   #expect((admission(noLeafD)?.optionalFeatures ?? 0) & 2 == 0)
+}
+
+@Test func x64BootAdmissionDecodesTheAVX10ClosureOnlyComplete() {
+  var words = capableX64()
+  #expect((admission(words)?.optionalFeatures ?? 0) & 4 == 0)
+
+  words[0] = 0x24
+  words[12] = 1  // leaf 7 subleaf 1 exists
+  words[13] |= (1 << 16) | (1 << 17) | (1 << 21) | (1 << 28) | (1 << 30) | (1 << 31)
+  words[14] |= (1 << 1) | (1 << 6) | (1 << 11) | (1 << 12) | (1 << 14)
+  words[15] |= 1 << 23
+  words[24] |= 7 << 5
+  words[32] |= 1 << 5
+  words[35] |= 1 << 19
+  words[37] = 2
+  #expect((admission(words)?.optionalFeatures ?? 0) & 4 == 4)
+
+  // Every publication-closure instruction subset, the AVX10 architecture
+  // bit, version 2 and the wide-vector XSAVE state are needed.
+  for (index, bit) in [(13, 21), (14, 1), (14, 6), (14, 11), (14, 12), (14, 14), (15, 23), (32, 5)] {
+    var missing = words
+    missing[index] &= ~(1 << UInt64(bit))
+    #expect((admission(missing)?.optionalFeatures ?? 0) & 4 == 0)
+  }
+  var missing = words
+  missing[24] &= ~(7 << 5)
+  #expect((admission(missing)?.optionalFeatures ?? 0) & 4 == 0)
+  missing = words
+  missing[35] &= ~(1 << 19)
+  #expect((admission(missing)?.optionalFeatures ?? 0) & 4 == 0)
+  missing = words
+  missing[37] = 1
+  #expect((admission(missing)?.optionalFeatures ?? 0) & 4 == 0)
+
+  // Rows outside the CPU-reported maximum leaf or subleaf are not evidence.
+  missing = words
+  missing[12] = 0
+  #expect((admission(missing)?.optionalFeatures ?? 0) & 4 == 0)
+  missing = words
+  missing[0] = 0xd
+  #expect((admission(missing)?.optionalFeatures ?? 0) & 4 == 0)
+}
+
+@Test func x64BootAdmissionDecodesAPXOnlyWithItsXSAVEState() {
+  var words = capableX64()
+  #expect((admission(words)?.optionalFeatures ?? 0) & 8 == 0)
+
+  words[12] = 1
+  words[35] |= 1 << 21
+  words[24] |= 1 << 19
+  #expect((admission(words)?.optionalFeatures ?? 0) & 8 == 8)
+
+  var missing = words
+  missing[35] &= ~(1 << 21)
+  #expect((admission(missing)?.optionalFeatures ?? 0) & 8 == 0)
+  missing = words
+  missing[24] &= ~(1 << 19)
+  #expect((admission(missing)?.optionalFeatures ?? 0) & 8 == 0)
+  missing = words
+  missing[12] = 0
+  #expect((admission(missing)?.optionalFeatures ?? 0) & 8 == 0)
 }

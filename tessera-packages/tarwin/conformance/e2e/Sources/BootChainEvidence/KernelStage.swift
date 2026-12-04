@@ -199,12 +199,23 @@ public enum KernelProbe: String, CaseIterable, Sendable {
   /// withdrawal reaching every processor's cached translations makes the
   /// second read the fault whose record the boot after the reset finds.
   case shootdown
+  /// One processor wedged with its interrupts masked once the machine is up
+  /// (section 30.2 item 2): a healthy neighbour's timer interrupt has to find
+  /// the hard lockup, panic the kernel and reset it, and the boot after the
+  /// reset has to publish the hard-lockup record it found.
+  case lockup
 }
 
 /// The first eight bytes of a section 35 panic code, `TARWIN-P`, as the
 /// little-endian word the kernel publishes beside its stage after a boot
 /// that found a panic record.
 public let panicCodePrefix: UInt64 = 0x502d_4e49_5752_4154
+
+/// Bytes 8 through 11 of the section 35 hard-lockup panic code
+/// (`TARWIN-P0006`) as the little-endian 32-bit word QEMU's memory monitor
+/// prints. The first eight bytes are `panicCodePrefix`; these digits are what
+/// distinguishes the lockup detector's panic from any other.
+public let hardLockupPanicDigits: UInt64 = 0x3630_3030
 
 /// What the observation probe's kernel published about the log and trace
 /// tails of the panic record it found: four 16-bit fields, high to low.
@@ -238,7 +249,7 @@ public struct PanicTails: Equatable, Sendable {
 /// it shows more of the kernel working, not more of the chain.
 public func kernelProbeResult(
   build: BuildOutcome, probe: KernelProbe, stage: KernelStage?, previousPanic: UInt64?,
-  tails: UInt64? = nil, exceptions: Int
+  tails: UInt64? = nil, panicDigits: UInt64? = nil, exceptions: Int
 ) -> ChainResult {
   if let refusal = build.refusal { return refusal }
   // A probe's fault is an exception it is built to take.
@@ -258,6 +269,19 @@ public func kernelProbeResult(
     missing = .crossProcessorUnobserved
   } else if probe == .preempt {
     missing = nil
+  } else if probe == .lockup {
+    // The lockup detector's panic is not a fault the probe provokes directly:
+    // its evidence is the healthy boot after the reset reaching the end of
+    // the composition and publishing a recovered TARWIN-P0006 record.
+    if stage != .processors {
+      missing = .hardLockupUnobserved
+    } else if previousPanic != panicCodePrefix {
+      missing = .panicRecordUnrecovered
+    } else if panicDigits != hardLockupPanicDigits {
+      missing = .hardLockupUnobserved
+    } else {
+      missing = nil
+    }
   } else if exceptions == 0 {
     missing = .probeFaultNotTaken
   } else if previousPanic != panicCodePrefix {

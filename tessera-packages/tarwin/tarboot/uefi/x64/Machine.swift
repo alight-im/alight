@@ -43,19 +43,19 @@ enum ProcessorSurvey {
   case refused(StaticString)
 }
 
-/// Hand `visit` the 36-word evidence of every processor of `inventory`,
+/// Hand `visit` the 44-word evidence of every processor of `inventory`,
 /// each read on the processor it describes: the boot processor reads its
 /// own; firmware runs the same probe on each of the others, one at a time.
 /// Returns the boot processor's hardware identifier, or the reason the
 /// survey stopped: `visit`'s own, or that some processor of the inventory
-/// could not be reached. `words` holds 38 words and `seen` one byte per
+/// could not be reached. `words` holds 46 words and `seen` one byte per
 /// inventory entry.
 func visitProcessors(
   firmware: borrowing FirmwareBootServices, inventory: UnsafeBufferPointer<FirmwareProcessor>,
   words: UnsafeMutablePointer<UInt64>, seen: UnsafeMutableRawBufferPointer,
   visit: (UnsafeBufferPointer<UInt64>) -> StaticString?
 ) -> (bootHardwareID: UInt64, refusal: StaticString?) {
-  let evidence = UnsafeBufferPointer(start: words, count: 36)
+  let evidence = UnsafeBufferPointer(start: words, count: 44)
   let bootHardwareID = localAPICIdentifier()
   guard seen.count >= inventory.count else { return (bootHardwareID, "no processor inventory") }
   for index in 0..<inventory.count { seen[index] = 0 }
@@ -75,12 +75,12 @@ func visitProcessors(
       let index = inventory.firstIndex(where: { $0.hardwareID == hardwareID }), seen[index] == 0
     else { return (bootHardwareID, "firmware's CPUs are not those of the processor inventory") }
     seen[index] = 1
-    for word in 0..<38 { words[word] = 0 }
+    for word in 0..<46 { words[word] = 0 }
     guard
       service.run(
         on: number, procedure: processorProbeEntry(), argument: UnsafeMutableRawPointer(words),
         timeoutMicroseconds: 1_000_000),
-      words[37] == 1, words[36] == hardwareID
+      words[45] == 1, words[44] == hardwareID
     else { return (bootHardwareID, "a CPU did not report its features") }
     if let refusal = visit(evidence) { return (bootHardwareID, refusal) }
   }
