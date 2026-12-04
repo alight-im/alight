@@ -49,6 +49,13 @@ public func hostedSuites() -> [HostedSuite] {
       name: HostedSuiteName.allocator,
       cases: allocatorCases()),
     HostedSuite(
+      name: HostedSuiteName.loader,
+      cases: [
+        makeLoaderRelocationsCase(), makeLoaderImageIntegrityCase(),
+        makeLoaderPageIntegrityCase(), makeLoaderExpiryRevocationCase(),
+        makeLoaderTrainTargetCase(), makeLoaderTrustStateCase(),
+      ]),
+    HostedSuite(
       name: HostedSuiteName.synchronization,
       cases: synchronizationCases()),
     HostedSuite(
