@@ -30,6 +30,19 @@ struct KiosClangModulesTests {
       try addInterfaceTree(target, child: "Underlying", header: header)
     }
 
+    /// Adds public headers of a C target whose module map SwiftPM must
+    /// generate because the source tree does not carry one.
+    @discardableResult
+    func addPublicHeaders(_ target: String, header: String? = nil) throws -> URL {
+      let header = header ?? "\(target).h"
+      let include = package.appending(
+        path: "Sources/\(target)/include", directoryHint: .isDirectory)
+      try FileManager.default.createDirectory(at: include, withIntermediateDirectories: true)
+      try Data("// \(target) public interface\n".utf8)
+        .write(to: include.appending(path: header))
+      return include
+    }
+
     /// Adds the interface tree `child` of `target`, with its module map and
     /// umbrella header.
     @discardableResult
@@ -104,6 +117,83 @@ struct KiosClangModulesTests {
       kiosModules: KiosModuleSet(directories: [modules], modules: []))
     #expect(command.arguments.contains("-fmodule-map-file=\(copiedMap.path)"))
     #expect(command.arguments.contains("-I\(copiedInclude.path)"))
+  }
+
+  @Test func nativeBuildsGeneratedTargetMapIsStagedWithoutCheckoutPaths() throws {
+    let fixture = try Fixture()
+    let sourceInclude = try fixture.addPublicHeaders("KBackBoardServicesCF")
+    let products = fixture.root.appending(
+      path: "scratch/arm64-apple-macosx/debug", directoryHint: .isDirectory)
+    let targetBuild = products.appending(
+      path: "KBackBoardServicesCF.build", directoryHint: .isDirectory)
+    try FileManager.default.createDirectory(at: targetBuild, withIntermediateDirectories: true)
+    let header = sourceInclude.appending(path: "KBackBoardServicesCF.h").path
+    try Data("""
+      module KBackBoardServicesCF {
+          umbrella header "\(header)"
+          export *
+      }
+
+      """.utf8).write(to: targetBuild.appending(path: "module.modulemap"))
+
+    let modules = fixture.root.appending(path: "sdk/usr/lib/kios", directoryHint: .isDirectory)
+    try KiosClangModules.install(packages: [fixture.package], into: modules)
+    try KiosClangModules.installGenerated(
+      packages: [fixture.package],
+      scratchDirectory: fixture.root.appending(path: "scratch", directoryHint: .isDirectory),
+      productsDirectory: products,
+      buildSystem: .native,
+      configuration: .debug,
+      destination: nil,
+      into: modules)
+
+    let copiedInclude = modules.appending(
+      path: "ClangModules/KBackBoardServicesCF/include", directoryHint: .isDirectory)
+    let copiedMap = copiedInclude.appending(path: "module.modulemap")
+    let stagedMap = try String(contentsOf: copiedMap, encoding: .utf8)
+    #expect(stagedMap.contains("umbrella header \"KBackBoardServicesCF.h\""))
+    #expect(!stagedMap.contains(fixture.package.path))
+    #expect(FileManager.default.fileExists(
+      atPath: copiedInclude.appending(path: "KBackBoardServicesCF.h").path))
+
+    let command = try SwiftPMDriver(console: .quiet).buildCommand(
+      for: BuildRequest(package: fixture.package),
+      kiosModules: KiosModuleSet(directories: [modules], modules: []))
+    #expect(command.arguments.contains("-fmodule-map-file=\(copiedMap.path)"))
+  }
+
+  @Test func swiftBuildGeneratedTargetMapUsesTheMacCatalystIntermediateFolder() throws {
+    let fixture = try Fixture()
+    let sourceInclude = try fixture.addPublicHeaders("KFrontBoardPlatform")
+    let scratch = fixture.root.appending(path: "scratch", directoryHint: .isDirectory)
+    let generatedRoot = scratch.appending(
+      path: "out/Intermediates.noindex/GeneratedModuleMaps-maccatalyst",
+      directoryHint: .isDirectory)
+    try FileManager.default.createDirectory(at: generatedRoot, withIntermediateDirectories: true)
+    let header = sourceInclude.appending(path: "KFrontBoardPlatform.h").path
+    try Data("""
+      module KFrontBoardPlatform {
+          umbrella header "\(header)"
+          export *
+      }
+
+      """.utf8).write(to: generatedRoot.appending(path: "KFrontBoardPlatform.modulemap"))
+
+    let modules = fixture.root.appending(path: "sdk/usr/lib/kios", directoryHint: .isDirectory)
+    try KiosClangModules.installGenerated(
+      packages: [fixture.package],
+      scratchDirectory: scratch,
+      productsDirectory: scratch.appending(path: "out/Products/Debug-maccatalyst"),
+      buildSystem: .swiftbuild,
+      configuration: .debug,
+      destination: Destination(specifier: "platform=macOS,variant=Mac Catalyst"),
+      into: modules)
+
+    let copiedMap = modules.appending(
+      path: "ClangModules/KFrontBoardPlatform/include/module.modulemap")
+    let stagedMap = try String(contentsOf: copiedMap, encoding: .utf8)
+    #expect(stagedMap.contains("umbrella header \"KFrontBoardPlatform.h\""))
+    #expect(!stagedMap.contains(fixture.package.path))
   }
 
   @Test func reinstallRemovesClangModulesNoLongerInTheTree() throws {

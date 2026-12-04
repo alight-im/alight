@@ -51,7 +51,7 @@ import Testing
   }
 
   /// The validator in a fixture tree at its production relative place, with
-  /// just the tarboot files its boundary probes read.
+  /// just the owner-package files its boundary probes read.
   private func fixture(x64BootTestKernel: Bool) throws -> (script: URL, output: URL, cleanup: () throws -> Void) {
     let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     let harness = root.appendingPathComponent("tessera-packages/tarwin/conformance/e2e")
@@ -71,6 +71,10 @@ import Testing
     try write(
       "  aarch64) triple=aarch64-none-none-elf ;;\n",
       at: tarboot.appendingPathComponent("uefi/qemu/platform/build.sh"))
+    try write(
+      "  aarch64) target=aarch64-none-none-elf ;;\n  rv64) target=riscv64-none-none-eabi ;;\n",
+      at: root.appendingPathComponent(
+        "tessera-packages/tarwin/tarwin-panic/recovery/RecoveryBootSet/build.sh"))
     let output = root.appendingPathComponent("validation")
     let cleanup: () throws -> Void = {
       try? FileManager.default.removeItem(at: root)
@@ -146,5 +150,39 @@ import Testing
     #expect(rows[0].count == 5)
     #expect(rows[0][3] == "failed")
     #expect(rows[0][4].contains("boundary-no-longer-exact"))
+  }
+
+  @Test func theRecoveryBoundaryIsReportedAndRechecked() throws {
+    let (script, output, cleanup) = try fixture(x64BootTestKernel: false)
+    defer { try? cleanup() }
+    let result = try run(
+      script: script,
+      arguments: ["--only=recovery", "x64"],
+      output: output,
+      environment: ["TARWIN_E2E_LIVE_TREE": "1"])
+    #expect(result.status == 0)
+    var report = try String(
+      contentsOf: output.appendingPathComponent("section6-validation.tsv"), encoding: .utf8)
+    var reportRows = rows(report).filter { $0.first?.hasPrefix("#") != true }
+    #expect(reportRows.count == 1)
+    #expect(reportRows[0][0] == "recovery" && reportRows[0][1] == "uefi")
+    #expect(reportRows[0][3] == "implementation-boundary")
+
+    try write(
+      "  x64) target=x86_64-none-none ;;\n",
+      at: script.deletingLastPathComponent()
+        .appendingPathComponent("../../tarwin-panic/recovery/RecoveryBootSet/build.sh"))
+    let moved = try run(
+      script: script,
+      arguments: ["--only=recovery", "x64"],
+      output: output,
+      environment: ["TARWIN_E2E_LIVE_TREE": "1"])
+    #expect(moved.status == 1)
+    report = try String(
+      contentsOf: output.appendingPathComponent("section6-validation.tsv"), encoding: .utf8)
+    reportRows = rows(report).filter { $0.first?.hasPrefix("#") != true }
+    #expect(reportRows.count == 1)
+    #expect(reportRows[0][3] == "failed")
+    #expect(reportRows[0][4].contains("boundary-no-longer-exact"))
   }
 }

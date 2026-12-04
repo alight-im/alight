@@ -21,6 +21,9 @@ struct KiosClangModule: Sendable, Equatable {
 /// `Sources/<target>/Underlying` interface tree of a Swift target — that has
 /// a `module.modulemap` into `<modules>/ClangModules/<target>/include`, and
 /// every compile using that module directory passes those maps to Clang.
+/// C targets whose public headers have no source module map get the map
+/// SwiftPM generated for them, rewritten onto the headers copied into the
+/// SDK so the SDK never points back into the checkout that built it.
 enum KiosClangModules {
   /// The child of a KiOS module directory that carries Clang modules.
   static let directoryName = "ClangModules"
@@ -53,6 +56,59 @@ enum KiosClangModules {
       try FileManager.default.createDirectory(
         at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
       try FileManager.default.copyItem(at: include.directory, to: destination)
+    }
+  }
+
+  /// Adds the Clang modules SwiftPM generated during the umbrella build.
+  ///
+  /// A C target with public headers but no source `module.modulemap` still
+  /// becomes a Clang module: SwiftPM writes that map in its intermediates,
+  /// with the checkout's absolute header paths inside it. Copying the file
+  /// verbatim would make an SDK depend on the machine and checkout that built
+  /// it, so each generated path is rewritten to the same header's relative
+  /// path in the copied include tree. Targets already staged from a source
+  /// module map keep that map.
+  static func installGenerated(
+    packages: [URL],
+    scratchDirectory: URL,
+    productsDirectory: URL,
+    buildSystem: BuildSystem?,
+    configuration: BuildConfiguration,
+    destination: Destination?,
+    into moduleDirectory: URL
+  ) throws {
+    let generated = try generatedModuleMaps(
+      scratchDirectory: scratchDirectory,
+      productsDirectory: productsDirectory,
+      buildSystem: buildSystem,
+      configuration: configuration,
+      destination: destination)
+    guard !generated.isEmpty else { return }
+
+    let root = moduleDirectory.appending(path: directoryName, directoryHint: .isDirectory)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    var staged = Set(
+      (try? FileManager.default.contentsOfDirectory(atPath: root.path)) ?? []
+    )
+    for map in generated.sorted(by: { $0.target < $1.target }) {
+      guard !staged.contains(map.target),
+            let include = publicIncludeDirectory(for: map.target, in: packages)
+      else { continue }
+      try validateCopyableTree(at: include)
+      let destination = root
+        .appending(path: map.target, directoryHint: .isDirectory)
+        .appending(path: "include", directoryHint: .isDirectory)
+      try FileManager.default.createDirectory(
+        at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
+      if FileManager.default.fileExists(atPath: destination.path) {
+        try FileManager.default.removeItem(at: destination)
+      }
+      try FileManager.default.copyItem(at: include, to: destination)
+      let text = try String(contentsOf: map.moduleMap, encoding: .utf8)
+      let rewritten = try rewritingGeneratedModuleMap(
+        text, includeDirectory: include, moduleMap: map.moduleMap)
+      try Data(rewritten.utf8).write(to: destination.appending(path: "module.modulemap"))
+      staged.insert(map.target)
     }
   }
 
@@ -92,6 +148,137 @@ enum KiosClangModules {
       ]
     }
     return flags
+  }
+
+  /// The generated module maps of the build layout `buildSystem` produces.
+  /// Native keeps them in `<target>.build` beside the products; Swift Build
+  /// collects them in `out/Intermediates.noindex/GeneratedModuleMaps` (with
+  /// the same cross-platform variant suffix the products folder carries).
+  private static func generatedModuleMaps(
+    scratchDirectory: URL,
+    productsDirectory: URL,
+    buildSystem: BuildSystem?,
+    configuration: BuildConfiguration,
+    destination: Destination?
+  ) throws -> [(target: String, moduleMap: URL)] {
+    if buildSystem == .native {
+      guard FileManager.default.fileExists(atPath: productsDirectory.path) else { return [] }
+      return try FileManager.default.contentsOfDirectory(atPath: productsDirectory.path)
+        .filter { $0.hasSuffix(".build") }
+        .map { entry in
+          let directory = productsDirectory.appending(path: entry, directoryHint: .isDirectory)
+          return (
+            target: String(entry.dropLast(".build".count)),
+            moduleMap: directory.appending(path: "module.modulemap")
+          )
+        }
+        .filter { FileManager.default.fileExists(atPath: $0.moduleMap.path) }
+    }
+
+    // Swift Build suffixes intermediates with the same platform variant it
+    // adds to the products folder (`Debug-maccatalyst`, `Debug-iphonesimulator`).
+    // Deriving it there keeps every cross platform covered, not only Mac Catalyst.
+    let products = productsDirectory.lastPathComponent
+    var variant = ""
+    if products.hasPrefix(configuration.rawValue) {
+      variant = String(products.dropFirst(configuration.rawValue.count))
+    }
+    if variant.isEmpty, destination?.targetTriple?.hasSuffix("-macabi") == true {
+      variant = "-maccatalyst"
+    }
+    let generatedRoot = scratchDirectory
+      .appending(path: "out/Intermediates.noindex/GeneratedModuleMaps\(variant)", directoryHint: .isDirectory)
+    guard FileManager.default.fileExists(atPath: generatedRoot.path) else { return [] }
+    return try FileManager.default.contentsOfDirectory(atPath: generatedRoot.path)
+      .filter { $0.hasSuffix(".modulemap") }
+      .map { entry in
+        (
+          target: String(entry.dropLast(".modulemap".count)),
+          moduleMap: generatedRoot.appending(path: entry)
+        )
+      }
+  }
+
+  /// The conventional public-header directory of `target` in `packages`,
+  /// whether or not it carries a source module map.
+  private static func publicIncludeDirectory(for target: String, in packages: [URL]) -> URL? {
+    for package in packages {
+      let include = package.appending(
+        path: "Sources/\(target)/include", directoryHint: .isDirectory)
+      if FileManager.default.fileExists(atPath: include.path) {
+        return include
+      }
+    }
+    return nil
+  }
+
+  /// Rewrites the checkout-absolute header references in a generated module
+  /// map onto the copied include tree. Refusing a map that still contains an
+  /// absolute path is deliberate: an SDK module may not point back into the
+  /// checkout or machine that built it.
+  private static func rewritingGeneratedModuleMap(
+    _ text: String,
+    includeDirectory: URL,
+    moduleMap: URL
+  ) throws -> String {
+    var prefixes = [
+      includeDirectory.standardizedFileURL.path,
+      includeDirectory.resolvingSymlinksInPath().path,
+    ]
+    prefixes = prefixes.reduce(into: [String]()) { result, prefix in
+      if !result.contains(prefix) { result.append(prefix) }
+    }
+    var replacements: [String: String] = [:]
+    for quoted in quotedStrings(in: text) {
+      for prefix in prefixes {
+        let root = prefix + "/"
+        guard quoted.hasPrefix(root) else { continue }
+        let relative = String(quoted.dropFirst(root.count))
+        guard FileManager.default.fileExists(
+          atPath: includeDirectory.appending(path: relative).path)
+        else {
+          throw KCodeError.invalidArgument(
+            "generated Clang module map \(moduleMap.path) names missing header \(quoted)"
+          )
+        }
+        replacements[quoted] = relative
+        break
+      }
+    }
+    var rewritten = text
+    for (absolute, relative) in replacements {
+      rewritten = rewritten.replacingOccurrences(
+        of: "\"\(absolute)\"", with: "\"\(relative)\"")
+    }
+    guard !replacements.isEmpty else {
+      throw KCodeError.invalidArgument(
+        "generated Clang module map \(moduleMap.path) does not name a public header in \(includeDirectory.path)"
+      )
+    }
+    if let absolute = quotedStrings(in: rewritten).first(where: { $0.hasPrefix("/") }) {
+      throw KCodeError.invalidArgument(
+        "generated Clang module map \(moduleMap.path) still names absolute path \(absolute)"
+      )
+    }
+    return rewritten
+  }
+
+  /// The contents of every double-quoted string in a module map. Generated
+  /// module maps do not use escaped quotes in these paths.
+  private static func quotedStrings(in text: String) -> [String] {
+    var strings: [String] = []
+    var current = ""
+    var quoted = false
+    for character in text {
+      if character == "\"" {
+        if quoted { strings.append(current) }
+        current.removeAll()
+        quoted.toggle()
+      } else if quoted {
+        current.append(character)
+      }
+    }
+    return strings
   }
 
   /// Every target interface tree in `packages`, validated before copying.

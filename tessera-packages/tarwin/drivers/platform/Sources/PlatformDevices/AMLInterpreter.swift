@@ -177,8 +177,12 @@ public final class AMLNamespace {
     waitedMicroseconds = 0
     do throws(AMLError) {
       guard let object = lookup(path) else { throw AMLError.undefined(path) }
-      if case .method = object.object {
-        return .success(try invoke(object.path, arguments, depth: 0))
+      switch object.object {
+      case .method, .interfaceQuery:
+        return .success(
+          try invoke(
+            object.path, arguments, depth: 0, integerBytes: tableIntegerBytes.first ?? 8))
+      default: break
       }
       let frame = newFrame(table: 0, isMethod: false, scope: "\\", depth: 0)
       return .success(try readObject(object.path, frame))
@@ -532,7 +536,8 @@ public final class AMLNamespace {
       else { throw .type }
       let part = amlExtract(bytes, bit: bit, count: bits)
       return bits <= frame.integerBytes * 8 ? .integer(amlInteger(part)) : .buffer(part)
-    case .method: return try invoke(found.path, [], depth: frame.depth + 1)
+    case .method:
+      return try invoke(found.path, [], depth: frame.depth + 1, integerBytes: frame.integerBytes)
     default: return .reference(.name(found.path))
     }
   }
@@ -963,15 +968,19 @@ public final class AMLNamespace {
     code.at = end
   }
 
-  private func invoke(_ path: String, _ arguments: [AMLValue], depth: Int) throws(AMLError)
-    -> AMLValue
-  {
+  private func invoke(
+    _ path: String, _ arguments: [AMLValue], depth: Int, integerBytes: Int
+  ) throws(AMLError) -> AMLValue {
     guard depth <= AMLLimits.callDepth else { throw .limit }
     guard let found = lookup(path) else { throw .undefined(path) }
     switch found.object {
     case .interfaceQuery:
       guard case .string(let name)? = arguments.first else { throw .type }
-      return .integer(host.supportsInterface(name) ? ~0 : 0)
+      // `_OSI` answers the integer constant Ones, whose width is the caller's
+      // integer width just as the opcode's is. Narrow firmware must not see
+      // bits it cannot represent.
+      let ones: UInt64 = integerBytes == 4 ? 0xffff_ffff : ~0
+      return .integer(host.supportsInterface(name) ? ones : 0)
     case .method(let table, let start, let end, _):
       let frame = newFrame(table: table, isMethod: true, scope: found.path, depth: depth)
       for (index, value) in arguments.prefix(7).enumerated() { frame.arguments[index] = value }
@@ -1523,9 +1532,12 @@ public final class AMLNamespace {
       case .method(_, _, _, let count):
         var arguments = [AMLValue]()
         for _ in 0..<count { arguments.append(try term(&code, frame)) }
-        return try invoke(found.path, arguments, depth: frame.depth + 1)
+        return try invoke(
+          found.path, arguments, depth: frame.depth + 1, integerBytes: frame.integerBytes)
       case .interfaceQuery:
-        return try invoke(found.path, [try term(&code, frame)], depth: frame.depth + 1)
+        return try invoke(
+          found.path, [try term(&code, frame)], depth: frame.depth + 1,
+          integerBytes: frame.integerBytes)
       default:
         return try readObject(found.path, frame)
       }

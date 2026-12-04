@@ -342,15 +342,26 @@ final class InterpreterTests: XCTestCase {
   func testTheHostAnswersInterfaceQueries() {
     let host = MemoryHost()
     host.interfaces = ["Windows 2015"]
-    let namespace = loaded(
-      [
-        AML.method(
-          "ASKS", arguments: 1,
-          [AML.if(AML.call("_OSI", [AML.argument(0)]), [AML.return(AML.integer(1))]),
-            AML.return(AML.integer(0))])
-      ], host: host)
-    XCTAssertEqual(integer(namespace, "\\ASKS", [.string(Array("Windows 2015".utf8))]), 1)
-    XCTAssertEqual(integer(namespace, "\\ASKS", [.string(Array("Linux".utf8))]), 0)
+    let body: [AML.Code] = [
+      AML.method(
+        "ASKS", arguments: 1,
+        [AML.if(AML.call("_OSI", [AML.argument(0)]), [AML.return(AML.integer(1))]),
+          AML.return(AML.integer(0))]),
+      AML.method("RAW_", arguments: 1, [AML.return(AML.call("_OSI", [AML.argument(0)]))]),
+    ]
+    let wide = loaded(body, host: host)
+    let narrow = loaded(body, revision: 1, host: host)
+    let windows = AMLValue.string(Array("Windows 2015".utf8))
+    XCTAssertEqual(integer(wide, "\\ASKS", [windows]), 1)
+    XCTAssertEqual(integer(wide, "\\ASKS", [.string(Array("Linux".utf8))]), 0)
+    // Ones follows the caller table's integer width, as the Ones opcode does.
+    XCTAssertEqual(integer(wide, "\\RAW_", [windows]), UInt64.max)
+    XCTAssertEqual(integer(narrow, "\\RAW_", [windows]), 0xffff_ffff)
+    XCTAssertEqual(integer(narrow, "\\RAW_", [.string(Array("Linux".utf8))]), 0)
+    // The predefined object itself evaluates as the method it is, in the
+    // integer width of the machine's first definition block.
+    XCTAssertEqual(try wide.evaluate("\\_OSI", arguments: [windows]).get(), .integer(UInt64.max))
+    XCTAssertEqual(try narrow.evaluate("\\_OSI", arguments: [windows]).get(), .integer(0xffff_ffff))
   }
 
   func testRunawayFirmwareIsStoppedNotFollowed() {
