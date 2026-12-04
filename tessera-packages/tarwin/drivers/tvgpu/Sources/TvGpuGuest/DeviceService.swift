@@ -126,6 +126,15 @@ public struct TvGpuDeviceServiceLane<Interrupt: TvGpuCompletionInterruptHook & ~
     return lane.powerDown(recoveryPossible: recoveryPossible, interrupt: &interrupt)
   }
 
+  /// Bind execution to a fresh live surface registration of this same lane.
+  /// The doorbell, endpoint, interrupt and serial ordering are preserved;
+  /// the inner lane refuses while any old-registration frame, copy or
+  /// completion is still retained.
+  @discardableResult
+  public mutating func rebindSurface(grant: MosaicGrant, target: TvGpuSoftwareImage) -> Bool {
+    lane.rebindSurface(grant: grant, target: target)
+  }
+
   /// Sample the completed frame for the trusted compositor path.
   public func sample(
     by compositor: UInt64, command: MetalSurfaceCommand

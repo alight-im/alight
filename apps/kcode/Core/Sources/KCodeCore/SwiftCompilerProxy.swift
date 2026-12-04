@@ -284,12 +284,7 @@ public enum SwiftCompilerProxy {
   ///   three aliases stay in force for every other module only.
   /// - `Crypto` must never see `CryptoKit=Crypto`: inside swift-crypto that
   ///   alias makes the module import itself.
-  /// - Clerk's modules import CryptoKit unconditionally. When the module set
-  ///   does not already provide CryptoKit through an alias such as
-  ///   `CryptoKit=KCryptoKit`, swift-crypto's `Crypto` module is the fallback
-  ///   implementation, so that alias is injected only there rather than
-  ///   rewriting every `Crypto` import in the graph.
-  /// - ClerkKit, SwiftTLS, X509, SwiftNetwork and NIOQUIC use CoreFoundation
+  /// - SwiftTLS, X509, SwiftNetwork and NIOQUIC use CoreFoundation
   ///   or Security names that Apple's module re-exports used to make visible.
   ///   The proxy makes the same modules visible as compiler inputs where the
   ///   KiOS compile surface provides them, instead of patching the dependency
@@ -301,8 +296,7 @@ public enum SwiftCompilerProxy {
     let transformsCrypto = moduleName == "Crypto"
     let implicitImports = dependencyImplicitImports(for: moduleName)
 
-    guard transformsAtomics || transformsHarmonyApp || transformsCrypto || moduleName.hasPrefix("Clerk")
-          || !implicitImports.isEmpty
+    guard transformsAtomics || transformsHarmonyApp || transformsCrypto || !implicitImports.isEmpty
     else { return arguments }
 
     var output: [String] = []
@@ -333,9 +327,6 @@ public enum SwiftCompilerProxy {
       }
     }
 
-    if moduleName.hasPrefix("Clerk"), !aliasesCryptoKit(output) {
-      output += ["-module-alias", "CryptoKit=Crypto"]
-    }
     return appendingDependencyImplicitImports(implicitImports, to: output)
   }
 
@@ -344,8 +335,6 @@ public enum SwiftCompilerProxy {
   /// module arrangement.
   static func dependencyImplicitImports(for moduleName: String) -> [String] {
     switch moduleName {
-    case "ClerkKit":
-      return ["CoreFoundation"]
     case "SwiftTLS", "SwiftNetwork":
       return ["Security"]
     case "X509":
@@ -443,15 +432,6 @@ public enum SwiftCompilerProxy {
   static func aliasesSecurity(_ arguments: [String]) -> Bool {
     for index in arguments.indices.dropLast()
     where arguments[index] == "-module-alias" && arguments[index + 1].hasPrefix("Security=") {
-      return true
-    }
-    return false
-  }
-
-  /// Whether the arguments already alias `CryptoKit` to another module.
-  static func aliasesCryptoKit(_ arguments: [String]) -> Bool {
-    for index in arguments.indices.dropLast()
-    where arguments[index] == "-module-alias" && arguments[index + 1].hasPrefix("CryptoKit=") {
       return true
     }
     return false

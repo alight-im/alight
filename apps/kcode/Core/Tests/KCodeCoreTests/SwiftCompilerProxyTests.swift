@@ -171,60 +171,6 @@ struct SwiftCompilerProxyTests {
     #expect(transformed.contains("SwiftUI=KwiftUI"))
   }
 
-  @Test func clerkTargetCompilesReceiveCryptoFromSwiftCrypto() {
-    let transformed = SwiftCompilerProxy.transformArguments(
-      [
-        "-module-name", "ClerkKit",
-        "-target", "arm64-apple-ios27.0-macabi",
-        "-module-alias", "SwiftUI=KwiftUI",
-      ],
-      targetTriple: "arm64-apple-ios27.0-macabi",
-      moduleDirectories: [targetModuleDirectory()])
-
-    let aliasIndex = transformed.lastIndex(of: "-module-alias")
-    #expect(aliasIndex != nil)
-    if let aliasIndex, aliasIndex + 1 < transformed.count {
-      #expect(transformed[aliasIndex + 1] == "CryptoKit=Crypto")
-    }
-    #expect(transformed.filter { $0 == "CryptoKit=Crypto" }.count == 1)
-    #expect(transformed.contains("SwiftUI=KwiftUI"))
-  }
-
-  @Test func hostModuleBuildsApplyDependencyTransformsWithoutATargetTriple() {
-    let transformed = SwiftCompilerProxy.transformArguments(
-      [
-        "-module-name", "ClerkKit",
-        "-module-alias", "SwiftUI=KwiftUI",
-      ],
-      targetTriple: nil,
-      moduleDirectories: [targetModuleDirectory()])
-
-    #expect(transformed.contains("CryptoKit=Crypto"))
-    #expect(transformed.contains("SwiftUI=KwiftUI"))
-  }
-
-  @Test func clerkDoesNotOverrideAnExistingCryptoKitAliasAndHostCompilesGetNoInjection() {
-    let target = SwiftCompilerProxy.transformArguments(
-      [
-        "-module-name", "ClerkKit",
-        "-target", "arm64-apple-ios27.0-macabi",
-        "-module-alias", "CryptoKit=KCryptoKit",
-      ],
-      targetTriple: "arm64-apple-ios27.0-macabi",
-      moduleDirectories: [targetModuleDirectory()])
-    #expect(target.contains("CryptoKit=KCryptoKit"))
-    #expect(!target.contains("CryptoKit=Crypto"))
-
-    let host = SwiftCompilerProxy.transformArguments(
-      [
-        "-module-name", "ClerkKit",
-        "-target", "arm64-apple-macosx26.0",
-      ],
-      targetTriple: "arm64-apple-ios27.0-macabi",
-      moduleDirectories: [targetModuleDirectory()])
-    #expect(!host.contains("CryptoKit=Crypto"))
-  }
-
   @Test func dependencyCompilesReceiveTheirMissingCoreFoundationAndSecurityImports() {
     let x509 = SwiftCompilerProxy.transformArguments(
       [
@@ -297,7 +243,7 @@ struct SwiftCompilerProxyTests {
 
     let noOpenSourceFoundation = SwiftCompilerProxy.transformArguments(
       [
-        "-module-name", "ClerkKit",
+        "-module-name", "NIOQUIC",
         "-target", "arm64-apple-ios27.0-macabi",
       ],
       targetTriple: "arm64-apple-ios27.0-macabi",
@@ -320,16 +266,29 @@ struct SwiftCompilerProxyTests {
     #expect(!transformed.contains("Security=KSecurity"))
   }
 
-  @Test func destinationCompilationWithoutAKiosModuleSetDoesNotInjectDependencyAliases() {
+  @Test func hostModuleBuildsApplyDependencyTransformsWithoutATargetTriple() {
     let transformed = SwiftCompilerProxy.transformArguments(
       [
-        "-module-name", "ClerkKit",
+        "-module-name", "SwiftTLS",
+        "-DKIOS_OPEN_SOURCE_FOUNDATION",
+        "-module-alias", "Security=KSecurity",
+      ],
+      targetTriple: nil,
+      moduleDirectories: [targetModuleDirectory()])
+
+    #expect(Array(transformed.suffix(4)) == ["-Xfrontend", "-import-module", "-Xfrontend", "Security"])
+  }
+
+  @Test func destinationCompilationWithoutAKiosModuleSetDoesNotInjectDependencyImports() {
+    let transformed = SwiftCompilerProxy.transformArguments(
+      [
+        "-module-name", "SwiftTLS",
         "-target", "arm64-apple-ios27.0-macabi",
       ],
       targetTriple: "arm64-apple-ios27.0-macabi",
       moduleDirectories: [])
 
-    #expect(!transformed.contains("CryptoKit=Crypto"))
+    #expect(!transformed.contains("Security"))
   }
 
   @Test func tripleShapesIgnoreOperatingSystemVersionsButNotArchitectures() {

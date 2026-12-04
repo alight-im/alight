@@ -230,4 +230,116 @@ final class TvGpuDeviceLaneBindingTests: XCTestCase {
     XCTAssertEqual(Array(UnsafeBufferPointer(start: pixels, count: 4)), [0xff, 0, 0, 0xff])
     XCTAssertEqual(ram.memory.advanced(by: 0x10_000 + 64).assumingMemoryBound(to: UInt8.self).pointee, 0)
   }
+
+  private func rebind(
+    _ opened: inout Opened, id: UInt64, offset: UInt64, width: UInt32, height: UInt32
+  ) -> Bool {
+    let ram = opened.ram
+    let registration = TvGpuInterfaceImage(
+      id: id, base: ram.ramBase + offset, bytes: 4096, width: width, height: height)
+    return TvGpuDeviceLaneBinding.rebindServiceLane(
+      &opened.service, surface: registration, compositor: 9,
+      commandScratch: UnsafeMutableRawBufferPointer(
+        start: ram.memory.advanced(by: 0x28_000), count: 64),
+      completionScratch: UnsafeMutableRawBufferPointer(
+        start: ram.memory.advanced(by: 0x28_040), count: 64),
+      memory: { base, count in ram.span(base: base, count: count) })
+  }
+
+  func testSurfaceRebindKeepsTheLaneAndUsesTheFreshRegistration() {
+    guard var opened = open() else { return XCTFail("binding rejected") }
+    let ram = opened.ram
+    XCTAssertTrue(rebind(&opened, id: 23, offset: 0x18_000, width: 2, height: 2))
+    guard let grant = MosaicGrant(
+      client: 5, context: 44, compositor: 9, epoch: 7, surface: 23,
+      width: 2, height: 2, chargedBytes: 4096)
+    else { return XCTFail("grant rejected") }
+    let wire = bindingClear(grant: grant, serial: 1, color: 0xff80_4000)
+    wire.withUnsafeBytes { bytes in
+      XCTAssertEqual(opened.guest.submitCommand(bytes), .written)
+    }
+    _ = opened.service.accessDoorbell(.store, offset: 0, bytes: 4)
+    let poll = opened.service.service(now: 1) { _ in nil }
+    XCTAssertEqual(poll.command, .accepted)
+    XCTAssertEqual(poll.completion, .published)
+    let fresh = ram.memory.advanced(by: 0x18_000).assumingMemoryBound(to: UInt8.self)
+    XCTAssertEqual(Array(UnsafeBufferPointer(start: fresh, count: 4)), [0, 0x40, 0x80, 0xff])
+    XCTAssertEqual(ram.memory.advanced(by: 0x10_000).assumingMemoryBound(to: UInt8.self).pointee, 0)
+    XCTAssertTrue(opened.service.doorbellOpen)
+  }
+
+  func testSurfaceRebindRefusesADifferentCompositor() {
+    guard var opened = open() else { return XCTFail("binding rejected") }
+    let ram = opened.ram
+    let registration = TvGpuInterfaceImage(
+      id: 23, base: ram.ramBase + 0x18_000, bytes: 4096, width: 2, height: 2)
+    XCTAssertFalse(
+      TvGpuDeviceLaneBinding.rebindServiceLane(
+        &opened.service, surface: registration, compositor: 10,
+        commandScratch: UnsafeMutableRawBufferPointer(
+          start: ram.memory.advanced(by: 0x28_000), count: 64),
+        completionScratch: UnsafeMutableRawBufferPointer(
+          start: ram.memory.advanced(by: 0x28_040), count: 64),
+        memory: { base, count in ram.span(base: base, count: count) }))
+    XCTAssertTrue(rebind(&opened, id: 23, offset: 0x18_000, width: 2, height: 2))
+  }
+
+  func testSurfaceRebindIsRefusedWhileOldFrameEvidenceIsRetained() {
+    guard var opened = open() else { return XCTFail("binding rejected") }
+    guard let grant = MosaicGrant(
+      client: 5, context: 44, compositor: 9, epoch: 7, surface: 19,
+      width: 4, height: 4, chargedBytes: 4096)
+    else { return XCTFail("grant rejected") }
+    let wire = bindingClear(grant: grant, serial: 1, color: 0xff00_00ff)
+    wire.withUnsafeBytes { bytes in
+      XCTAssertEqual(opened.guest.submitCommand(bytes), .written)
+    }
+    _ = opened.service.accessDoorbell(.store, offset: 0, bytes: 4)
+    XCTAssertEqual(opened.service.service(now: 1) { _ in nil }.completion, .published)
+    XCTAssertNotNil(opened.service.outstanding)
+    XCTAssertFalse(rebind(&opened, id: 23, offset: 0x18_000, width: 2, height: 2))
+
+    let command = opened.service.outstanding
+    XCTAssertNotNil(command)
+    if let command {
+      XCTAssertNotNil(opened.service.sample(by: 9, command: command))
+    }
+    opened.service.holdForCopy()
+    opened.service.endCopy()
+    XCTAssertEqual(
+      opened.service.publishRelease(by: 9, epoch: grant.epoch, serial: 1), .published)
+    XCTAssertNil(opened.service.outstanding)
+    XCTAssertTrue(rebind(&opened, id: 23, offset: 0x18_000, width: 2, height: 2))
+  }
+
+  func testSurfaceRebindDoesNotRestartSerialOrdering() {
+    guard var opened = open() else { return XCTFail("binding rejected") }
+    XCTAssertTrue(rebind(&opened, id: 23, offset: 0x18_000, width: 2, height: 2))
+    guard let grant = MosaicGrant(
+      client: 5, context: 44, compositor: 9, epoch: 7, surface: 23,
+      width: 2, height: 2, chargedBytes: 4096)
+    else { return XCTFail("grant rejected") }
+    let first = bindingClear(grant: grant, serial: 7, color: 0xff00_00ff)
+    first.withUnsafeBytes { bytes in
+      XCTAssertEqual(opened.guest.submitCommand(bytes), .written)
+    }
+    _ = opened.service.accessDoorbell(.store, offset: 0, bytes: 4)
+    XCTAssertEqual(opened.service.service(now: 1) { _ in nil }.command, .accepted)
+    XCTAssertEqual(
+      opened.service.publishRelease(by: 9, epoch: grant.epoch, serial: 7), .published)
+    XCTAssertTrue(rebind(&opened, id: 24, offset: 0x20_000, width: 2, height: 2))
+
+    guard let secondGrant = MosaicGrant(
+      client: 5, context: 44, compositor: 9, epoch: 7, surface: 24,
+      width: 2, height: 2, chargedBytes: 4096)
+    else { return XCTFail("grant rejected") }
+    let regressed = bindingClear(grant: secondGrant, serial: 7, color: 0xff00_00ff)
+    regressed.withUnsafeBytes { bytes in
+      XCTAssertEqual(opened.guest.submitCommand(bytes), .written)
+    }
+    _ = opened.service.accessDoorbell(.store, offset: 0, bytes: 4)
+    let poll = opened.service.service(now: 2) { _ in nil }
+    XCTAssertEqual(poll.command, .rejected)
+    XCTAssertTrue(opened.service.isQuarantined)
+  }
 }

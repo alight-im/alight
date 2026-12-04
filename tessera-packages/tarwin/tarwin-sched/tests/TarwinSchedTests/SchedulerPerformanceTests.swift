@@ -61,6 +61,29 @@ final class SchedulerPerformanceTests: XCTestCase {
     XCTAssertEqual(heart.running, 1)
   }
 
+  /// A live EEVDF parameter change requeues one thread through the ordered
+  /// class index. Even at a full resident set it must not enumerate other
+  /// threads or rewrite their virtual-service state.
+  func testPriorityAndSliceMutationBenchmarkAtFullResidentSet() {
+    var heart = SchedulerHeart(now: 0, identity: 1, machine: BenchmarkMachine())
+    for id in UInt64(1)...UInt64(64) {
+      XCTAssertTrue(heart.create(id: id, qos: SchedClass.normal, priority: 0, slice: 3_000_000))
+      XCTAssertNotNil(heart.wake(id, now: 0))
+    }
+    XCTAssertEqual(heart.running, 1)
+
+    var now = UInt64(1)
+    measure {
+      for step in 0..<2_048 {
+        let priority = step % 2 == 0 ? 15 : -16
+        let slice: UInt64 = step % 2 == 0 ? 1_000_000 : 20_000_000
+        XCTAssertTrue(
+          heart.setPriorityAndSlice(1, priority: priority, slice: slice, now: now))
+        now += 1
+      }
+    }
+  }
+
   /// Frequency utilization sampling is on the same timer path as frequency
   /// selection. It must stay constant at the full per-CPU resident-set limit:
   /// the cumulative counter makes thread history, migration and teardown

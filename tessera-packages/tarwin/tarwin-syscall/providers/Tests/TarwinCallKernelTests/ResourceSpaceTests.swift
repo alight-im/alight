@@ -102,6 +102,116 @@ final class ResourceSpaceTests: XCTestCase {
     XCTAssertFalse(fixture.directory.pointee.registers(koid: koid, kind: .power))
   }
 
+  func testBootSetCreationInstallsTransferableHandlesAndSealsTheDirectory() {
+    let fixture = Fixture()
+    let storage = UnsafeMutableBufferPointer<HandleCell>.allocate(capacity: 12)
+    let output = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: TarwinResourceKind.kindCount)
+    output.initialize(repeating: 0)
+    defer {
+      output.deinitialize()
+      output.deallocate()
+      storage.deinitialize()
+      storage.deallocate()
+    }
+    var table = HandleTable(storage: storage, salt: 0x5a)!
+
+    XCTAssertEqual(
+      fixture.space.pointee.createAndInstallBootSet(
+        ownerJob: 31, into: &table, handles: output),
+      .installed)
+    XCTAssertTrue(fixture.directory.pointee.isSealed)
+    XCTAssertEqual(table.count, TarwinResourceKind.kindCount)
+    XCTAssertEqual(Set(UnsafeBufferPointer(output).map { $0 }).count, TarwinResourceKind.kindCount)
+
+    var koids: [UInt64] = []
+    for raw in 0..<UInt32(TarwinResourceKind.kindCount) {
+      let kind = TarwinResourceKind(rawValue: raw)!
+      let name = output[Int(raw)]
+      XCTAssertNotEqual(name, 0)
+      guard case .found(let pin) = table.reader.pinWithinEpoch(
+        name, kind: TarwinKind.resource,
+        need: TarwinRights.transfer | TarwinRights.inspect)
+      else { return XCTFail("boot resource handle did not pin") }
+      XCTAssertTrue(fixture.directory.pointee.authorizes(pin.header.pointee, kind: kind))
+      XCTAssertEqual(pin.header.pointee.ownerJob, 31)
+      koids.append(pin.header.pointee.koid)
+      pin.drop { _ in XCTFail("the table still holds the boot resource") }
+    }
+    XCTAssertEqual(Set(koids).count, TarwinResourceKind.kindCount)
+
+    var retired = 0
+    for raw in 0..<TarwinResourceKind.kindCount {
+      XCTAssertTrue(table.close(output[raw]) { header in
+        if fixture.space.pointee.retire(header) { retired += 1 }
+      })
+    }
+    XCTAssertEqual(retired, TarwinResourceKind.kindCount)
+    XCTAssertEqual(table.count, 0)
+  }
+
+  func testBootSetCapacityIsPreflightedBeforeAnySingletonIsSpent() {
+    let fixture = Fixture()
+    let storage = UnsafeMutableBufferPointer<HandleCell>.allocate(capacity: 9)
+    let output = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: TarwinResourceKind.kindCount)
+    output.initialize(repeating: 0)
+    defer {
+      output.deinitialize()
+      output.deallocate()
+      storage.deinitialize()
+      storage.deallocate()
+    }
+    var table = HandleTable(storage: storage, salt: 0x33)!
+
+    XCTAssertEqual(
+      fixture.space.pointee.createAndInstallBootSet(
+        ownerJob: 1, into: &table, handles: output),
+      .limit)
+    XCTAssertFalse(fixture.directory.pointee.isSealed)
+    XCTAssertEqual(table.count, 0)
+    XCTAssertTrue(UnsafeBufferPointer(output).allSatisfy { $0 == 0 })
+
+    // Because capacity was rejected before creation, no resource-kind slot was
+    // spent. Normal creation remains possible for the boot code that reports
+    // and remakes its process-table sizing mistake before continuing.
+    guard case .created(let launch) = fixture.space.pointee.create(kind: .launch, ownerJob: 1)
+    else { return XCTFail("preflight failure spent the launch resource") }
+    XCTAssertTrue(fixture.directory.pointee.authorizes(launch.pointee, kind: .launch))
+    XCTAssertEqual(launch.pointee.release(), .destroy)
+    XCTAssertTrue(fixture.space.pointee.retire(launch))
+    XCTAssertFalse(fixture.space.pointee.retire(launch))
+  }
+
+  func testBootSetDuplicateCreationDestroysThePartialSetWithoutSpendingHandles() {
+    let fixture = Fixture()
+    guard case .created(let clock) = fixture.space.pointee.create(kind: .clock, ownerJob: 1)
+    else { return XCTFail("precreated clock resource missing") }
+
+    let storage = UnsafeMutableBufferPointer<HandleCell>.allocate(capacity: 12)
+    let output = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: TarwinResourceKind.kindCount)
+    output.initialize(repeating: 0)
+    defer {
+      output.deinitialize()
+      output.deallocate()
+      storage.deinitialize()
+      storage.deallocate()
+    }
+    var table = HandleTable(storage: storage, salt: 0x44)!
+
+    XCTAssertEqual(
+      fixture.space.pointee.createAndInstallBootSet(
+        ownerJob: 1, into: &table, handles: output),
+      .duplicate)
+    XCTAssertEqual(table.count, 0)
+    XCTAssertTrue(UnsafeBufferPointer(output).allSatisfy { $0 == 0 })
+    XCTAssertTrue(fixture.directory.pointee.authorizes(clock.pointee, kind: .clock))
+    for kind in [TarwinResourceKind.launch, .deviceRoot, .namespace, .power] {
+      XCTAssertFalse(fixture.directory.pointee.registers(koid: clock.pointee.koid, kind: kind))
+    }
+
+    XCTAssertEqual(clock.pointee.release(), .destroy)
+    XCTAssertTrue(fixture.space.pointee.retire(clock))
+  }
+
   func testSealingStopsFurtherCreationAndForeignHeadersAreNotRetired() {
     let fixture = Fixture()
     guard case .created = fixture.space.pointee.create(kind: .debug, ownerJob: 1) else {
