@@ -380,6 +380,11 @@ public struct SchedulerTargetMachine<Machine: SchedulerMachine, Clock: Scheduler
   }
 
   @_semantics("tarwin.context.any")
+  public mutating func releaseExtendedVectors(thread: UInt64) {
+    machine.releaseExtendedVectors(thread: thread)
+  }
+
+  @_semantics("tarwin.context.any")
   public mutating func enterIdle(state: Int?) { machine.enterIdle(state: state) }
 
   @_semantics("tarwin.context.any")

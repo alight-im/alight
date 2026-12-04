@@ -10,8 +10,6 @@ struct FrameworkAliasesTests {
     #expect(FrameworkAliases.alias(for: "UIKit")?.kiosModule == "KUIKit")
     #expect(FrameworkAliases.alias(for: "os")?.kiosModule == "Kos")
     #expect(FrameworkAliases.alias(for: "WebKit")?.kiosModule == "KWebKit")
-    #expect(FrameworkAliases.alias(for: "_AuthenticationServices_SwiftUI")?.kiosModule == "KAuthenticationServices")
-    #expect(FrameworkAliases.alias(for: "_PhotosUI_SwiftUI")?.kiosModule == "KPhotosUI")
   }
 
   @Test func foundationIsNotAliased() {
@@ -47,21 +45,12 @@ struct FrameworkAliasesTests {
     #expect(flags == ["-Xswiftc", "-module-alias", "-Xswiftc", "SwiftUI=KwiftUI"])
   }
 
-  @Test func swiftUIIntegrationModulesAliasToTheirFrameworks() {
-    // Harmony imports Apple's underscore integration modules directly. Kios
-    // keeps that API in the integrated framework, so those imports rewrite
-    // there whenever the framework module is in the module set.
-    let flags = FrameworkAliases.swiftPMFlags(
-      availableModules: ["KAuthenticationServices", "KPhotosUI"])
-    #expect(flags == [
-      "-Xswiftc", "-module-alias", "-Xswiftc",
-      "_AuthenticationServices_SwiftUI=KAuthenticationServices",
-      "-Xswiftc", "-module-alias", "-Xswiftc",
-      "_PhotosUI_SwiftUI=KPhotosUI",
-      "-Xswiftc", "-module-alias", "-Xswiftc",
-      "AuthenticationServices=KAuthenticationServices",
-      "-Xswiftc", "-module-alias", "-Xswiftc",
-      "PhotosUI=KPhotosUI",
-    ])
+  @Test func swiftUIIntegrationModulesAreNotAliases() {
+    // Apple ships these as real modules. They cannot alias to
+    // KAuthenticationServices or KPhotosUI: the compiler rejects two module
+    // aliases with the same underlying module, and the framework alias is
+    // already present. Kios therefore builds re-export modules of these names.
+    #expect(FrameworkAliases.alias(for: "_AuthenticationServices_SwiftUI") == nil)
+    #expect(FrameworkAliases.alias(for: "_PhotosUI_SwiftUI") == nil)
   }
 }

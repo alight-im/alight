@@ -97,38 +97,38 @@ public func emitAuthenticatedMigrationStateFrames(
   }
 }
 
-/// Reassemble one direction of one authenticated migration stream from the
-/// arbitrary byte chunks a confidential host-to-host transport delivers.
-///
-/// TVMA envelopes are self-delimiting, but a stream transport is not required
-/// to preserve write boundaries. This assembler owns only that framing
-/// problem: it buffers at most one bounded incomplete envelope, validates the
-/// fixed header's stream grammar as soon as it is present, and returns each
-/// complete envelope unchanged. The returned bytes are still handed to the
-/// authenticated memory/state acceptance operation before any migration
-/// effect; framing never authenticates or decodes the inner frame itself.
-/// Once the fixed grammar is violated there is no resynchronization position
-/// in a byte stream, so the failure is sticky. A truncated `finish` is a
-/// failure too: silence is not permission to discard bytes that may be the
-/// beginning of the next sequence.
-public struct MigrationAuthenticatedEnvelopeAssembler: Sendable {
+/// One complete TVMA envelope framed from a byte stream, with the stream it
+/// belongs to. The bytes are unaltered and still unauthenticated: framing only
+/// finds the envelope boundary; the authenticated acceptance operations remain
+/// the only path to memory or machine-state effects.
+public struct MigrationAuthenticatedFramedEnvelope: Equatable, Sendable {
   public let stream: MigrationAuthenticatedStream
-  public let direction: MigrationAuthenticationDirection
+  public let bytes: [UInt8]
+
+  public init(stream: MigrationAuthenticatedStream, bytes: [UInt8]) {
+    self.stream = stream
+    self.bytes = bytes
+  }
+}
+
+/// Shared byte-stream framer. `expectedStream` is nil when one confidential
+/// connection carries both migration streams and the envelopes are being
+/// demultiplexed rather than selectively reassembled.
+private struct MigrationAuthenticatedEnvelopeFramer: Sendable {
+  let expectedStream: MigrationAuthenticatedStream?
+  let direction: MigrationAuthenticationDirection
   private var pending: [UInt8] = []
   private var position = 0
   private var failure: MigrationAuthenticationError?
 
-  /// Bytes currently held because they do not yet form one complete envelope.
-  public var bufferedBytes: Int { pending.count - position }
-  /// Complete envelopes framed by this assembler. The count is diagnostic
-  /// only; no framing decision depends on migration history.
-  public private(set) var completedEnvelopes: UInt64 = 0
+  var bufferedBytes: Int { pending.count - position }
+  private(set) var completedEnvelopes: UInt64 = 0
 
-  public init(
-    stream: MigrationAuthenticatedStream,
-    direction: MigrationAuthenticationDirection = .sourceToDestination
+  init(
+    expectedStream: MigrationAuthenticatedStream?,
+    direction: MigrationAuthenticationDirection
   ) {
-    self.stream = stream
+    self.expectedStream = expectedStream
     self.direction = direction
   }
 
@@ -142,13 +142,9 @@ public struct MigrationAuthenticatedEnvelopeAssembler: Sendable {
     if failure == nil { failure = error }
   }
 
-  /// Append transport bytes and return every envelope completed by them.
-  /// Concatenated envelopes, envelope fragments split at any byte boundary
-  /// and several envelopes in one chunk are all ordinary input. An empty
-  /// chunk only frames bytes already buffered.
-  public mutating func append(
+  mutating func append(
     _ chunk: [UInt8]
-  ) -> Result<[[UInt8]], MigrationAuthenticationError> {
+  ) -> Result<[MigrationAuthenticatedFramedEnvelope], MigrationAuthenticationError> {
     if let failure { return .failure(failure) }
 
     if position == pending.count {
@@ -157,7 +153,7 @@ public struct MigrationAuthenticatedEnvelopeAssembler: Sendable {
     }
     pending.append(contentsOf: chunk)
 
-    var complete: [[UInt8]] = []
+    var complete: [MigrationAuthenticatedFramedEnvelope] = []
     while pending.count - position >= MigrationAuthentication.headerBytes {
       let base = position
       let header = Array(pending[base..<(base + MigrationAuthentication.headerBytes)])
@@ -170,7 +166,14 @@ public struct MigrationAuthenticatedEnvelopeAssembler: Sendable {
         reject(.unsupportedVersion)
         return .failure(.unsupportedVersion)
       }
-      guard Self.word(header, 6, 2) == UInt64(stream.rawValue) else {
+      let streamBits = Self.word(header, 6, 2)
+      guard streamBits <= UInt64(UInt16.max),
+        let stream = MigrationAuthenticatedStream(rawValue: UInt16(streamBits))
+      else {
+        reject(.wrongStream)
+        return .failure(.wrongStream)
+      }
+      if let expectedStream, stream != expectedStream {
         reject(.wrongStream)
         return .failure(.wrongStream)
       }
@@ -189,7 +192,9 @@ public struct MigrationAuthenticatedEnvelopeAssembler: Sendable {
 
       let envelopeBytes = MigrationAuthentication.envelopeOverhead + Int(payloadLength)
       guard pending.count - position >= envelopeBytes else { break }
-      complete.append(Array(pending[position..<(position + envelopeBytes)]))
+      complete.append(
+        MigrationAuthenticatedFramedEnvelope(
+          stream: stream, bytes: Array(pending[position..<(position + envelopeBytes)])))
       position += envelopeBytes
       completedEnvelopes += 1
     }
@@ -211,16 +216,100 @@ public struct MigrationAuthenticatedEnvelopeAssembler: Sendable {
     return .success(complete)
   }
 
-  /// End the transport stream. Exactly zero buffered bytes means every byte
-  /// belonged to a complete envelope; any suffix is a truncated envelope and
-  /// makes the stream fail closed.
-  public mutating func finish() -> Result<Void, MigrationAuthenticationError> {
+  mutating func finish() -> Result<Void, MigrationAuthenticationError> {
     if let failure { return .failure(failure) }
     guard bufferedBytes == 0 else {
       reject(.truncated)
       return .failure(.truncated)
     }
     return .success(())
+  }
+}
+
+/// Reassemble one direction of one authenticated migration stream from the
+/// arbitrary byte chunks a confidential host-to-host transport delivers.
+///
+/// TVMA envelopes are self-delimiting, but a stream transport is not required
+/// to preserve write boundaries. This assembler owns only that framing
+/// problem: it buffers at most one bounded incomplete envelope, validates the
+/// fixed header's stream grammar as soon as it is present, and returns each
+/// complete envelope unchanged. The returned bytes are still handed to the
+/// authenticated memory/state acceptance operation before any migration
+/// effect; framing never authenticates or decodes the inner frame itself.
+/// Once the fixed grammar is violated there is no resynchronization position
+/// in a byte stream, so the failure is sticky. A truncated `finish` is a
+/// failure too: silence is not permission to discard bytes that may be the
+/// beginning of the next sequence.
+public struct MigrationAuthenticatedEnvelopeAssembler: Sendable {
+  public let stream: MigrationAuthenticatedStream
+  public let direction: MigrationAuthenticationDirection
+  private var framer: MigrationAuthenticatedEnvelopeFramer
+
+  /// Bytes currently held because they do not yet form one complete envelope.
+  public var bufferedBytes: Int { framer.bufferedBytes }
+  /// Complete envelopes framed by this assembler. The count is diagnostic
+  /// only; no framing decision depends on migration history.
+  public var completedEnvelopes: UInt64 { framer.completedEnvelopes }
+
+  public init(
+    stream: MigrationAuthenticatedStream,
+    direction: MigrationAuthenticationDirection = .sourceToDestination
+  ) {
+    self.stream = stream
+    self.direction = direction
+    framer = MigrationAuthenticatedEnvelopeFramer(
+      expectedStream: stream, direction: direction)
+  }
+
+  /// Append transport bytes and return every envelope completed by them.
+  /// Concatenated envelopes, envelope fragments split at any byte boundary
+  /// and several envelopes in one chunk are all ordinary input. An empty
+  /// chunk only frames bytes already buffered.
+  public mutating func append(
+    _ chunk: [UInt8]
+  ) -> Result<[[UInt8]], MigrationAuthenticationError> {
+    switch framer.append(chunk) {
+    case .failure(let error): return .failure(error)
+    case .success(let envelopes): return .success(envelopes.map(\.bytes))
+    }
+  }
+
+  /// End the transport stream. Exactly zero buffered bytes means every byte
+  /// belonged to a complete envelope; any suffix is a truncated envelope and
+  /// makes the stream fail closed.
+  public mutating func finish() -> Result<Void, MigrationAuthenticationError> {
+    framer.finish()
+  }
+}
+
+/// Demultiplex one direction of a confidential byte stream that carries both
+/// authenticated migration streams. Live migration may use separate memory and
+/// stopped-state connections, but it does not have to: the TVMA header already
+/// binds each envelope's stream, so this framer returns the unchanged envelope
+/// with its stream kind. Ordering between the two streams is transport order
+/// only; each receiver's own sequence remains the authority for migration
+/// correctness. No byte here is authenticated until the corresponding
+/// acceptance operation opens it.
+public struct MigrationAuthenticatedEnvelopeDemultiplexer: Sendable {
+  public let direction: MigrationAuthenticationDirection
+  private var framer: MigrationAuthenticatedEnvelopeFramer
+
+  public var bufferedBytes: Int { framer.bufferedBytes }
+  public var completedEnvelopes: UInt64 { framer.completedEnvelopes }
+
+  public init(direction: MigrationAuthenticationDirection = .sourceToDestination) {
+    self.direction = direction
+    framer = MigrationAuthenticatedEnvelopeFramer(expectedStream: nil, direction: direction)
+  }
+
+  public mutating func append(
+    _ chunk: [UInt8]
+  ) -> Result<[MigrationAuthenticatedFramedEnvelope], MigrationAuthenticationError> {
+    framer.append(chunk)
+  }
+
+  public mutating func finish() -> Result<Void, MigrationAuthenticationError> {
+    framer.finish()
   }
 }
 

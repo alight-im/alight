@@ -137,6 +137,14 @@ public struct X64LazyTiles<Hardware: X64LazyTileHardware, Storage: LazyVectorSto
     }
   }
 
+  /// Return the thread's pinned tile area to the composition-wide bank.
+  /// The scheduler calls this only after the thread can never be saved into
+  /// it again; migration deliberately does not take this path.
+  @_semantics("tarwin.context.any")
+  public mutating func release(thread: UInt64) {
+    _ = storage.release(thread: thread)
+  }
+
   @_semantics("tarwin.context.any")
   public mutating func enable(_ unit: ExtendedVectorUnit, thread: UInt64, mask: UInt8) -> Bool {
     guard unit == .amx, let area = area(thread, firstUse: true), clearHeader(area) else { return false }

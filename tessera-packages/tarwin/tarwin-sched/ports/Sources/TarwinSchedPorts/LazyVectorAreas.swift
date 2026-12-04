@@ -349,8 +349,9 @@ public struct LazyVectorUnitBank {
 /// The lazy-unit save-area store a kernel composition gives its
 /// architecture port. There is one independent bank per unit because SVE,
 /// SME and AMX have different machine-sized areas; a thread may hold any
-/// subset. The composition calls `release(thread:)` exactly once when the
-/// thread object is gone, after the thread can no longer run on any CPU.
+/// subset. The scheduler calls `release(thread:)` exactly once when the
+/// thread leaves its run queues for good, after the thread can no longer run
+/// on any CPU.
 public struct LazyVectorAreas: LazyVectorStorage {
   public var sve: LazyVectorUnitBank?
   public var sme: LazyVectorUnitBank?

@@ -10,7 +10,7 @@ private func securityFixture() throws -> (URL, Reference, UUID) {
   return (root, ref, UUID())
 }
 
-private func writeSecurityCapture(
+func writeSecurityCapture(
   root: URL, ref: Reference, key: String, collection: UUID,
   outcome: String = "completed-passed", extraRow: String? = nil
 ) throws {

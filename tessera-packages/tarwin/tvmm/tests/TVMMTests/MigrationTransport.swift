@@ -300,6 +300,140 @@ private func transportNanoseconds() -> UInt64 {
   #expect(applied == [.cpu(index: 0, payload: [0xaa]), .finish])
 }
 
+@Test func authenticatedEnvelopeDemultiplexerCarriesBothStreamsOnOneByteStream() throws {
+  let key = transportKey()
+  let run = try #require(MigrationMemoryRun(firstPage: 0, pageCount: 1))
+  let memoryFrame = MigrationFrame(
+    epoch: 31, sequence: 0, pageShift: 12, content: .memory(run, transportPage(0)))
+  let memoryFinish = MigrationFrame(epoch: 31, sequence: 1, pageShift: 12, content: .finish)
+  let cpu = MigrationStateFrame(epoch: 31, sequence: 0, content: .cpu(index: 0, payload: [0xaa]))
+  let stateFinish = MigrationStateFrame(epoch: 31, sequence: 1, content: .finish)
+  let envelopes = [
+    try #require(sealAuthenticatedMigrationMemoryFrame(key: key, frame: memoryFrame)),
+    try #require(sealAuthenticatedMigrationStateFrame(key: key, frame: cpu)),
+    try #require(sealAuthenticatedMigrationMemoryFrame(key: key, frame: memoryFinish)),
+    try #require(sealAuthenticatedMigrationStateFrame(key: key, frame: stateFinish)),
+  ]
+  let stream = envelopes.reduce(into: [UInt8]()) { $0.append(contentsOf: $1) }
+
+  var demultiplexer = MigrationAuthenticatedEnvelopeDemultiplexer()
+  var framed: [MigrationAuthenticatedFramedEnvelope] = []
+  var position = 0
+  var chunkSize = 7
+  while position < stream.count {
+    let end = min(stream.count, position + chunkSize)
+    switch demultiplexer.append(Array(stream[position..<end])) {
+    case .success(let complete): framed.append(contentsOf: complete)
+    case .failure(let error):
+      Issue.record("valid interleaved stream was rejected: \(error)")
+      return
+    }
+    position = end
+    chunkSize = chunkSize % 61 + 19
+  }
+  #expect(framed.map(\.stream) == [.memory, .stoppedState, .memory, .stoppedState])
+  #expect(framed.map(\.bytes) == envelopes)
+  #expect(demultiplexer.bufferedBytes == 0 && demultiplexer.completedEnvelopes == 4)
+  var finished = false
+  if case .success = demultiplexer.finish() { finished = true }
+  #expect(finished)
+
+  var memoryReceiver = try #require(
+    MigrationMemoryReceiver(epoch: 31, memoryBytes: 4096, pageShift: 12))
+  var stateReceiver = try #require(
+    MigrationStateReceiver(epoch: 31, cpuCount: 1, requiredDevices: 0))
+  var destination = [UInt8](repeating: 0, count: 4096)
+  var applied: [MigrationStateFrameContent] = []
+  for envelope in framed {
+    switch envelope.stream {
+    case .memory:
+      switch acceptAuthenticatedMigrationMemoryEnvelope(
+        key: key, bytes: envelope.bytes, receiver: &memoryReceiver,
+        write: { offset, bytes in
+          guard offset == 0, bytes.count == destination.count else { return false }
+          destination.replaceSubrange(0..<destination.count, with: bytes)
+          return true
+        })
+      {
+      case .success(let consumed): #expect(consumed == envelope.bytes.count)
+      case .failure(let error):
+        Issue.record("interleaved memory envelope was rejected: \(error)")
+        return
+      }
+    case .stoppedState:
+      switch acceptAuthenticatedMigrationStateEnvelope(
+        key: key, bytes: envelope.bytes, receiver: &stateReceiver,
+        apply: { content in
+          applied.append(content)
+          return true
+        })
+      {
+      case .success(let consumed): #expect(consumed == envelope.bytes.count)
+      case .failure(let error):
+        Issue.record("interleaved state envelope was rejected: \(error)")
+        return
+      }
+    }
+  }
+  #expect(memoryReceiver.finished && stateReceiver.finished)
+  #expect(destination == transportPage(0))
+  #expect(applied == [.cpu(index: 0, payload: [0xaa]), .finish])
+}
+
+@Test func authenticatedEnvelopeDemultiplexerFailsClosedOnDirectionAndUnknownStream() throws {
+  let key = transportKey()
+  let frame = MigrationStateFrame(epoch: 32, sequence: 0, content: .finish)
+  let envelope = try #require(sealAuthenticatedMigrationStateFrame(key: key, frame: frame))
+
+  var reversed = envelope
+  reversed[8] = UInt8(MigrationAuthenticationDirection.destinationToSource.rawValue)
+  var wrongDirection = MigrationAuthenticatedEnvelopeDemultiplexer()
+  #expect(wrongDirection.append(reversed) == .failure(.wrongDirection))
+  #expect(wrongDirection.append(envelope) == .failure(.wrongDirection))
+
+  var unknown = envelope
+  unknown[6] = 99
+  var demultiplexer = MigrationAuthenticatedEnvelopeDemultiplexer()
+  #expect(demultiplexer.append(unknown) == .failure(.wrongStream))
+  #expect(demultiplexer.append(envelope) == .failure(.wrongStream))
+}
+
+/// Demultiplexing one fixed-size envelope is constant work no matter how much
+/// interleaved migration traffic preceded it.
+@Test func authenticatedEnvelopeDemultiplexCostDoesNotGrowWithStreamHistory() throws {
+  let key = transportKey()
+  let frame = MigrationStateFrame(
+    epoch: 33, sequence: 0, content: .cpu(index: 0, payload: [1, 2, 3]))
+  let envelope = try #require(sealAuthenticatedMigrationStateFrame(key: key, frame: frame))
+  let iterations = 2_000
+  let batch = 200
+  var batchTimes: [UInt64] = []
+  var completed = 0
+  var demultiplexer = MigrationAuthenticatedEnvelopeDemultiplexer()
+  var start = transportNanoseconds()
+
+  for iteration in 0..<iterations {
+    let split = envelope.count / 2
+    guard case .success(let first) = demultiplexer.append(Array(envelope[..<split])),
+      case .success(let second) = demultiplexer.append(Array(envelope[split...]))
+    else { continue }
+    completed += first.count + second.count
+    if (iteration + 1) % batch == 0 {
+      let end = transportNanoseconds()
+      batchTimes.append(end - start)
+      start = end
+    }
+  }
+
+  #expect(completed == iterations)
+  #expect(demultiplexer.bufferedBytes == 0)
+  let halves = batchTimes.count / 2
+  let early = batchTimes[..<halves].min() ?? 0
+  let late = batchTimes[halves...].min() ?? 0
+  print("authenticated envelope demultiplex batch times (ns per \(batch)): \(batchTimes)")
+  #expect(late <= max(early * 2, 1_000_000))
+}
+
 @Test func authenticatedEnvelopeAssemblerFailsClosedOnGrammarAndTruncation() throws {
   let key = transportKey()
   let frame = MigrationStateFrame(epoch: 4, sequence: 0, content: .finish)
