@@ -5,6 +5,10 @@ import TarwinMemoryKernel
 import TarwinSyscall
 import XCTest
 
+private final class DeviceFaultResult: @unchecked Sendable {
+  var value: ObjectFaultResolution? = nil
+}
+
 /// Shared virtual addressing with devices (Tarwin section 13.12) over the
 /// kernel memory space: bindings, device fault servicing, and the
 /// propagation of memory revocation to device translation caches.
@@ -237,9 +241,94 @@ final class SharedVirtualTests: XCTestCase {
     XCTAssertNil(
       host.memory.pointee.bindDeviceMemory(device: 12, pasid: 1, ofAddressSpace: map + (1 << 32)))
   }
+
+  /// Run a device fault that needs a frame on another thread while this one
+  /// is the pressure thread.
+  private func serveWaiting(
+    _ pressure: Pressure, device: UInt64, pasid: UInt32, process: UInt64,
+    address: UInt64, write: Bool
+  ) -> (resolution: ObjectFaultResolution?, finished: Bool, waits: Int) {
+    let done = DispatchSemaphore(value: 0)
+    let result = DeviceFaultResult()
+    let host = pressure.host
+    let initialWaits = host.sleepers.waits
+    let epoch = host.memory.pointee.devicePageTableEpoch(device: device, pasid: pasid, process: process) ?? 0
+    let request = DevicePageRequest(
+      kind: .pageRequestInterface, device: device, pasid: pasid, process: process,
+      address: address, write: write, execute: false, pageTableEpoch: epoch)
+    Thread.detachNewThread {
+      result.value = host.memory.pointee.serviceDeviceFaultWaitingForMemory(
+        request, translations: host.translations,
+        pressure: UnsafePointer(pressure.pointer), host: host.machine(cpu: 2)
+      ) { device, pasid, base, size in
+        host.machine().invalidateDeviceTranslations(device: device, pasid: pasid, base: base, size: size)
+      }
+      done.signal()
+    }
+    for _ in 0..<2000 {
+      if host.sleepers.waits > initialWaits { _ = pressure.step() }
+      if done.wait(timeout: .now() + .milliseconds(2)) == .success {
+        return (result.value, true, host.sleepers.waits - initialWaits)
+      }
+    }
+    return (nil, false, host.sleepers.waits - initialWaits)
+  }
+
+  func testADevicePageRequestThatNeedsAFrameWaitsForReclamationAndRetries() {
+    let host = Host(objects: 8, pages: 8, pagesPerObject: 8)
+    let pressure = Pressure(host)
+    var owner = Client(host)
+    var client = Client(host, cpu: 1)
+
+    // Every frame belongs to the owner's compressible pages.
+    let full = owner.create(pages: 8).first
+    for page in 0..<8 {
+      XCTAssertEqual(owner.write(full, offset: UInt64(page) * Host.pageSize, [UInt64(page) + 1]), 0)
+    }
+    XCTAssertEqual(pressure.freePages, 0)
+
+    let object = client.create(pages: 1).first
+    XCTAssertEqual(client.map(object, pages: 1, at: base).status, 0)
+    guard let map = client.process.pointee.initialMap else { return XCTFail("no address space") }
+    guard bind(host, client) != nil else { return XCTFail("bind") }
+
+    let outcome = serveWaiting(
+      pressure, device: 9, pasid: 4, process: map, address: base, write: true)
+    XCTAssertTrue(outcome.finished, "the device fault never stopped waiting")
+    XCTAssertEqual(outcome.resolution?.permission, .mapWritable)
+    XCTAssertGreaterThan(outcome.waits, 0)
+    XCTAssertEqual(backing(host, client), .resident)
+
+    // Reclamation compressed the owner's pages rather than destroying them.
+    XCTAssertEqual(owner.read(full, offset: 0, count: 1), [1])
+  }
 }
 
 extension SharedVirtualTests {
+  func testARejectedDeviceWriteDoesNotRevokeACopyOnWriteTranslation() {
+    let host = Host()
+    var client = Client(host)
+    let object = client.create(pages: 1).first
+    XCTAssertEqual(client.write(object, [5]), 0)
+    XCTAssertEqual(client.map(object, pages: 1, protection: Client.read, at: base).status, 0)
+    let made = client.memory.call(TarwinCall.memorySlice, [object, 0, page, 1])
+    XCTAssertEqual(made.status, 0)
+    guard let map = client.process.pointee.initialMap else { return XCTFail("no address space") }
+    guard bind(host, client) != nil else { return XCTFail("bind") }
+    XCTAssertEqual(host.fault(client.process, base), .resume)
+    XCTAssertEqual(backing(host, client), .copyOnWrite)
+    XCTAssertNotNil(host.translation(client.process, base))
+    let invalidationsBefore = host.deviceInvalidationCount()
+
+    // The write is outside the read-only mapping's rights. It is rejected
+    // before copy-on-write revocation, so the valid read translation stays.
+    let write = serve(host, device: 9, pasid: 4, process: map, address: base, write: true)
+    XCTAssertEqual(write?.permission, .exception)
+    XCTAssertNotNil(host.translation(client.process, base))
+    XCTAssertEqual(host.deviceInvalidationCount(), invalidationsBefore)
+    client.close(made.first)
+  }
+
   /// A device write fault on a copy-on-write page copies the frame exactly
   /// as a processor's write fault does, and the translations of the old
   /// frame — the processor's own in the same address space — go first.

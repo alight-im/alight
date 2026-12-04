@@ -142,15 +142,6 @@ func transparentLargePageKind(
   }
 }
 
-private func faultNeedsFrame(_ backing: FaultBacking?, write: Bool) -> Bool {
-  guard let backing else { return false }
-  switch backing {
-  case .demandZero, .compressed, .swapped: return true
-  case .copyOnWrite, .file: return write
-  case .resident: return false
-  }
-}
-
 extension UserAddressSpace {
   private borrowing func populatedForLargePage(
     _ space: borrowing MemoryObjectSpace, _ object: MemoryObjectHandle, page: Int
@@ -286,7 +277,7 @@ extension UserAddressSpace {
       return failed(.pageNotMapped)
     }
     let page = Int(info.objectOffset / pageSize)
-    let needsFrame = faultNeedsFrame(space.faultBacking(info.object, page: page), write: write)
+    let needsFrame = faultNeedsMemoryFrame(space.faultBacking(info.object, page: page), write: write)
     let resolution = unsafe space.resolveFault(
       info.object, page: page, writable: write,
       frameScratch: frameScratch, compressedPool: &pool,
