@@ -554,9 +554,16 @@ public struct VirtFaultDirector: ~Copyable {
   /// does not name the faulting page and consumer can never be indexed —
   /// indexing it would let revocation invalidate one translation while
   /// counting another.
+  /// `permission` is the proof of exactly which access bits the translation
+  /// owner wrote. It must be the step's permission: a translation published
+  /// with more authority than the step granted would escape the revocation
+  /// class that authority belongs to — a writable translation the index
+  /// counts as read-only survives copy-on-write revocation while still
+  /// writing the shared frame.
   public borrowing func finishPublication(
     _ handle: VirtFaultTransactionHandle, published: Bool,
-    pageBase: UInt64, consumer publishedConsumer: VirtConsumer
+    pageBase: UInt64, consumer publishedConsumer: VirtConsumer,
+    permission publishedPermission: VirtPublicationPermission
   ) -> VirtFaultStep {
     guard valid(handle), transactions[handle.slot].state == .awaitingPublication else {
       return .terminal(.tablesRefused)
@@ -571,7 +578,9 @@ public struct VirtFaultDirector: ~Copyable {
       releaseTransaction(slot)
       return .terminal(.retry)
     }
-    guard publishedConsumer == request.consumer, pageBase == request.pageBase else {
+    guard publishedConsumer == request.consumer, pageBase == request.pageBase,
+      publishedPermission == publication.permission
+    else {
       if let reservation { _ = shares.cancelPublicationReservation(reservation) }
       releaseTransaction(slot)
       return .terminal(.tablesRefused)
