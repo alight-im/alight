@@ -1,3 +1,4 @@
+import ArgumentParser
 import Testing
 
 @testable import kcode
@@ -8,13 +9,13 @@ struct RunCommandParsingTests {
     let command = try Run.parse(["--scheme", "Harmony", "--", "--program-argument", "value"])
 
     #expect(command.programArguments == ["--program-argument", "value"])
-    #expect(command.scheme == "Harmony")
+    #expect(command.options.scheme == "Harmony")
   }
 
   @Test func ordinaryProgramArgumentsRemainForwardable() throws {
     let command = try Run.parse(["--scheme", "Harmony", "first", "second"])
 
     #expect(command.programArguments == ["first", "second"])
-    #expect(command.scheme == "Harmony")
+    #expect(command.options.scheme == "Harmony")
   }
 }
