@@ -105,6 +105,17 @@ let usageText = """
            --boot-driver <member>...
            [--trust certified|standard] [--revocations <file>]
            [--now <seconds>] [--security-floor <version>]
+         tarwin-package-pack releasebundle --package <archive> --output <bundle>
+           --recovery-boot-set <archive> --recovery-signature <signature>
+           (--release-root <der> | --platform-root <der>)...
+           --boot-driver <member>...
+           [--trust certified|standard] [--revocations <file>]
+           [--now <seconds>] [--security-floor <version>]
+         tarwin-package-pack releasebundlecheck --release-bundle <bundle>
+           (--release-root <der> | --platform-root <der>)...
+           --boot-driver <member>...
+           [--trust certified|standard] [--revocations <file>]
+           [--now <seconds>] [--security-floor <version>]
          tarwin-package-pack mirrorstage --package <archive> --output <mirror-root>
            (--release-root <der> | --platform-root <der>)...
            --boot-driver <member>...
@@ -205,7 +216,8 @@ guard let mode = arguments.first,
     "pack", "verify", "contents", "extract", "metadata", "metacheck", "validate", "media",
     "mediacheck", "bootmedia", "bootmediacheck", "bootimage", "bootimagecheck",
     "bootdisk", "bootdiskcheck", "release", "releasecheck", "macosarchive",
-    "macosarchivecheck", "macosimage", "macosimagecheck", "mirrorstage",
+    "macosarchivecheck", "macosimage", "macosimagecheck", "releasebundle",
+    "releasebundlecheck", "mirrorstage",
     "mirrorlayoutcheck", "mirrorrelease",
     "mirrorreleasecheck", "mirrorcheck", "mirrordiscoverycheck", "mirrorsitecheck",
     "catalog", "catalogcheck",
@@ -228,6 +240,7 @@ var imagePath: String?
 var releasePath: String?
 var releaseArchivePath: String?
 var releaseDiskImagePath: String?
+var releaseBundlePath: String?
 var mirrorLayoutPath: String?
 var mirrorHost: String?
 var mirrorPort: UInt16 = 80
@@ -297,6 +310,7 @@ while !arguments.isEmpty {
   case "--release": releasePath = value
   case "--release-archive": releaseArchivePath = value
   case "--release-disk-image": releaseDiskImagePath = value
+  case "--release-bundle": releaseBundlePath = value
   case "--mirror": mirrorLayoutPath = value
   case "--host": mirrorHost = value
   case "--prefix": mirrorPrefix = value
@@ -461,6 +475,12 @@ func printMacOSDiskImageReport(_ report: MacOSReleaseDiskImageReport) {
   print("macos disk image \(report.imageBytes) bytes")
 }
 
+func printReleaseBundleReport(_ report: TrainReleaseBundleReport) {
+  printReleaseReport(report.release)
+  print("macos archive \(report.archiveBytes) bytes")
+  print("macos disk image \(report.diskImageBytes) bytes")
+}
+
 func printCatalog(_ catalog: TrainReleaseCatalog) {
   print("catalog entries \(catalog.entries.count)")
   for entry in catalog.entries {
@@ -596,6 +616,19 @@ do {
     printMacOSDiskImageReport(
       try validateMacOSTrainReleaseDiskImage(
         path: releaseDiskImagePath, options: validationOptions()))
+  case "releasebundle":
+    guard let package, let output, let recoveryBootSetPath, let recoverySignaturePath
+    else { usage() }
+    printReleaseBundleReport(
+      try stageTrainReleaseBundle(
+        package: package, recoveryBootSet: recoveryBootSetPath,
+        recoverySignature: recoverySignaturePath, output: output,
+        options: validationOptions()))
+  case "releasebundlecheck":
+    guard let releaseBundlePath else { usage() }
+    printReleaseBundleReport(
+      try validateTrainReleaseBundle(
+        bundle: releaseBundlePath, options: validationOptions()))
   case "mirrorstage":
     guard let package, let output else { usage() }
     printMirrorLayoutReport(
@@ -664,6 +697,10 @@ do {
 } catch let error as TrainMirrorSiteError {
   stop(1, error.description)
 } catch let error as MacOSReleaseArchiveError {
+  stop(1, error.description)
+} catch let error as MacOSReleaseDiskImageError {
+  stop(1, error.description)
+} catch let error as TrainReleaseBundleError {
   stop(1, error.description)
 } catch {
   stop(1, "\(error)")
