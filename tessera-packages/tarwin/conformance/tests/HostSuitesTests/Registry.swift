@@ -207,6 +207,36 @@ private func tarwinRoot() -> URL {
   }
 }
 
+// Nothing before a guest's first test execution has observed the kernel.
+// A refusal there is missing harness evidence (exit 2), never a failed kernel
+// assertion (exit 1); signal traps are process control, not evidence.
+@Test func guestPreflightFailuresUseTheUnavailableExitStatus() throws {
+  let root = tarwinRoot()
+  for entry in hostSuiteEntries {
+    guard case .script(let path) = entry.execution,
+      path.hasPrefix("conformance/check-"), path.hasSuffix("-guest.sh")
+    else { continue }
+    let text = try String(contentsOf: root.appendingPathComponent(path), encoding: .utf8)
+    let lines = text.components(separatedBy: "\n")
+    let firstExecution = lines.firstIndex { line in
+      let trimmed = line.trimmingCharacters(in: .whitespaces)
+      return !trimmed.hasPrefix("#")
+        && (line.contains("run-plan.sh") || line.contains("StageTwoHarness/run.sh")
+          || line.contains("\"$runner\""))
+    } ?? lines.count
+    let exitExpression = try NSRegularExpression(pattern: #"\bexit\s+([0-9]+)\b"#)
+    for line in lines[..<firstExecution] {
+      let trimmed = line.trimmingCharacters(in: .whitespaces)
+      if trimmed.hasPrefix("trap ") { continue }
+      let range = NSRange(trimmed.startIndex..<trimmed.endIndex, in: trimmed)
+      for match in exitExpression.matches(in: trimmed, range: range) {
+        guard let statusRange = Range(match.range(at: 1), in: trimmed) else { continue }
+        #expect(String(trimmed[statusRange]) == "2", Comment(rawValue: entry.id + ": " + trimmed))
+      }
+    }
+  }
+}
+
 @Test func portableHostedPagerIntegrationIsNotAppleOnly() throws {
   let entry = try #require(hostSuiteEntry(id: "memory.hosted-integration"))
   #expect(!entry.requirements.contains(.apple))

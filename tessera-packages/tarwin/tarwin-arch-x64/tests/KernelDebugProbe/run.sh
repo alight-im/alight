@@ -41,10 +41,10 @@ if [ "$status" -ne 33 ]; then
   echo "qemu kernel-debug probe exited with status $status" >&2
   exit 1
 fi
-grep -Fx 'X64-KERNEL-DEBUG-EXECUTION-AND-WRITE' "$out/uart" >/dev/null
+grep -Fx 'X64-KERNEL-DEBUG-BREAK-STEP-AND-WATCH' "$out/uart" >/dev/null
 if grep -Fq 'X64-KERNEL-DEBUG-FAIL' "$out/uart"; then
   echo "x64 kernel-debug probe reported failure" >&2
   exit 1
 fi
 
-echo "x64 kernel debug: production debug-register accessors, execution breakpoint and write watchpoint passed ($accel)"
+echo "x64 kernel debug: production debug-register accessors, placed break, four single steps, execution breakpoint and write watchpoint passed ($accel)"

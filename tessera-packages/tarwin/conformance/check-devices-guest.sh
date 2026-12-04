@@ -17,14 +17,14 @@
 set -eu
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 command -v qemu-system-aarch64 > /dev/null || {
-    echo "devices guest: qemu-system-aarch64 is not on PATH" >&2; exit 1; }
+    echo "devices guest: qemu-system-aarch64 is not on PATH" >&2; exit 2; }
 major=$(qemu-system-aarch64 --version | sed -n 's/^QEMU emulator version \([0-9][0-9]*\)\..*/\1/p')
 case $major in
-    ''|*[!0-9]*) echo "devices guest: cannot read the QEMU version" >&2; exit 1 ;;
+    ''|*[!0-9]*) echo "devices guest: cannot read the QEMU version" >&2; exit 2 ;;
 esac
 [ "$major" -ge 8 ] || {
     echo "devices guest: QEMU $major has no SMMUv3 global bypass register; 8.0 or later is required" >&2
-    exit 1; }
+    exit 2; }
 TARWIN_GUEST_ARCHS=aarch64 \
 TARWIN_QEMU_HARDWARE="-machine iommu=smmuv3 -device edu -device edu" \
     exec nice -n 10 sh "$here/guest/run-plan.sh" "devices guest" device.dma-isolation device.interrupts

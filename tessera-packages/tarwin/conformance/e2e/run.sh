@@ -522,8 +522,9 @@ secure_boot_store() {  # <directory> <variable store template>
 # and has firmware load the application. On x64 the same unmodified stand-in
 # builds as a PE32+ application; no CPU QEMU invents passes section 5.1,
 # while this chain can use the host processor.
-# On rv64 there is no stand-in, and QEMU ships no EDK II with Secure Boot for its
-# RISC-V `virt`: SECURE_FIRMWARE_RV64 names one (its variable store template
+# On rv64 the stand-in is the flat PE32+ form of tarboot's application, but
+# QEMU ships no EDK II with Secure Boot for its RISC-V `virt`:
+# SECURE_FIRMWARE_RV64 names one (its variable store template
 # in SECURE_FIRMWARE_RV64_VARS), and without it the chain is not started.
 tarboot_uefi() {  # <architecture> <configuration>
     local arch=$1 configuration=$2 directory=$work/$1-$2 set=$work/$1-kernel-set qemu firmware package
@@ -571,6 +572,7 @@ tarboot_uefi() {  # <architecture> <configuration>
             secure+=(TARBOOT_PLATFORM_STANDIN=1)
         elif [[ $arch == rv64 ]]; then
             code=$SECURE_FIRMWARE_RV64
+            secure+=(TARBOOT_PLATFORM_STANDIN=1)
             [[ -f ${SECURE_FIRMWARE_RV64_VARS:-} ]] || { echo "run.sh: secure-uefi on rv64 needs SECURE_FIRMWARE_RV64_VARS, the variable store template of SECURE_FIRMWARE_RV64" >&2; exit 2; }
             vars=$SECURE_FIRMWARE_RV64_VARS
         fi

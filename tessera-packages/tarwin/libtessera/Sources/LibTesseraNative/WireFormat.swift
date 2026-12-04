@@ -308,6 +308,12 @@ struct WireValueCursor {
     return field
   }
 
+  mutating func presence() throws(TesseraError) -> Bool {
+    let raw: UInt64 = try integer()
+    guard raw <= 1 else { throw TesseraError(.invalidArgument) }
+    return raw == 1
+  }
+
   mutating func beginVector(minimumElementSize: Int) throws(TesseraError) -> Int {
     let count: UInt64 = try integer()
     guard minimumElementSize > 0, count <= UInt64(remaining / minimumElementSize) else {

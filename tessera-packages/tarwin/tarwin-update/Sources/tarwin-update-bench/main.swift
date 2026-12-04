@@ -1634,6 +1634,44 @@ for mounted in [1, 16] {
   }
 }
 
+for mounted in [1, 16] {
+  // Mounting a train whose snapshot replaces the unused current one of a
+  // full table transiently needs one slot beyond the snapshots already
+  // held. Measure that worst case against the first mount; both bounds are
+  // fixed, so per-mount cost must not grow unboundedly.
+  let disk = BenchDisk(blocks: 4096)
+  var images = BenchImages(
+    a: BenchDisk(blocks: 16), b: disk, storage: imageStorage, measurements: BenchRootMeasure(),
+    services: BenchServices())!
+  for index in 0..<mounted {
+    var volume = TrfsVolume(media: disk, scratch: page)!
+    precondition(volume.mount())
+    precondition(volume.create(1, name: Array("held-\(index)".utf8), kind: .file) != nil)
+    var raw = [UInt8](repeating: 0, count: 32)
+    precondition(raw.withUnsafeMutableBytes { volume.snapshot!.digest.encode(into: $0) })
+    let root = raw.withUnsafeBytes { Digest256($0, at: 0) }
+    precondition(images.mountMeasured(root) == .mounted)
+  }
+  var volume = TrfsVolume(media: disk, scratch: page)!
+  precondition(volume.mount())
+  precondition(volume.create(1, name: Array("replacement".utf8), kind: .file) != nil)
+  var raw = [UInt8](repeating: 0, count: 32)
+  precondition(raw.withUnsafeMutableBytes { volume.snapshot!.digest.encode(into: $0) })
+  let replacement = raw.withUnsafeBytes { Digest256($0, at: 0) }
+  precondition(images.mountedCount == mounted)
+  measure(
+    "live snapshot mount and unmount beside \(mounted) mounted", units: 2_000, unit: "mount"
+  ) {
+    var done: UInt64 = 0
+    for _ in 0..<2_000 where images.mountMeasured(replacement) == .mounted {
+      images.retireSnapshot(replacement)
+      done &+= 1
+    }
+    precondition(done == 2_000)
+    return done
+  }
+}
+
 // §29.3 steps 2 and 3: the next kernel's image admitted and installed. Both
 // read every byte of the image once (the signature's digest, the segments'
 // copy), so the cost per byte must not rise with the image.

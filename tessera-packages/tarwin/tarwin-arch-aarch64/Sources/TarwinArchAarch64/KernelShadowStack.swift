@@ -44,10 +44,13 @@ public struct ArmKernelShadowStacks: Sendable {
   }
 
   @_semantics("tarwin.context.any")
-  static func wellFormed(_ thread: Range<UInt64>, _ exception: Range<UInt64>) -> Bool {
+  static func wellFormed(
+    _ thread: Range<UInt64>, _ exception: Range<UInt64>,
+    kernelBase: UInt64
+  ) -> Bool {
     let page = pageBytes
-    return thread.lowerBound >= ArmKernelThreadStack.upperHalfBase + page
-      && exception.lowerBound >= ArmKernelThreadStack.upperHalfBase + page
+    return thread.lowerBound >= kernelBase + page
+      && exception.lowerBound >= kernelBase + page
       && !thread.isEmpty && !exception.isEmpty
       && (thread.lowerBound | thread.upperBound | exception.lowerBound | exception.upperBound)
         & (page - 1) == 0
@@ -66,7 +69,8 @@ public struct ArmKernelShadowStacks: Sendable {
   ) {
     let page = Self.pageBytes
     guard Self.admitted(machineWideFeatures: machineWideFeatures, layout: tables.layout),
-      Self.wellFormed(thread, exception),
+      Self.wellFormed(
+        thread, exception, kernelBase: armKernelHalfBase(format: tables.format)),
       threadPhysical <= UInt64.max - (thread.upperBound - thread.lowerBound),
       exceptionPhysical <= UInt64.max - (exception.upperBound - exception.lowerBound),
       !(threadPhysical..<threadPhysical + (thread.upperBound - thread.lowerBound)).overlaps(
@@ -98,8 +102,13 @@ public struct ArmKernelShadowStacks: Sendable {
   // FEAT_GCS on every CPU, the guarded layout, and both extents mapped page
   // for page with `armKernelShadowStackPage` above an unmapped guard page.
   @_semantics("tarwin.context.any")
-  @unsafe public init?(uncheckedThread thread: Range<UInt64>, exception: Range<UInt64>) {
-    guard Self.wellFormed(thread, exception) else { return nil }
+  @unsafe public init?(
+    uncheckedThread thread: Range<UInt64>, exception: Range<UInt64>,
+    format: ArmDescriptorFormat
+  ) {
+    guard Self.wellFormed(
+      thread, exception, kernelBase: armKernelHalfBase(format: format))
+    else { return nil }
     self.thread = thread
     self.exception = exception
   }

@@ -27,7 +27,8 @@
 # EDK II on QEMU for its UEFI 2.70 and old ACPI (TARWIN-B0004). On x64 the
 # stand-in is for a host-processor machine: QEMU's emulated x64 processors
 # still lack section 5.1 features and are refused first (decision BO-069).
-# rv64 has no stand-in (decision BO-071). The rv64 machine has no IOMMU: the EDK II build
+# The rv64 stand-in uses the same flat PE32+ form as tarboot's rv64
+# application (decision BO-071). The rv64 machine has no IOMMU: the EDK II build
 # QEMU ships does not program one, and behind an unprogrammed IOMMU its NVMe
 # driver cannot read the disk tarboot is on.
 # TARBOOT_PREBUILT=1 uses the tarboot.efi already in <work directory>/build.
@@ -128,8 +129,8 @@ install() { # image, name, path on the volume: signed when a key is given
   fi
   mcopy -i "$work/esp.img" "$image" "$3"
 }
-if [ "${TARBOOT_PLATFORM_STANDIN:-}" = 1 ] && [ "$arch" != aarch64 ] && [ "$arch" != x64 ]; then
-  echo "run.sh: the platform stand-in exists for aarch64 and x64 only" >&2
+if [ "${TARBOOT_PLATFORM_STANDIN:-}" = 1 ] && [ "$arch" != aarch64 ] && [ "$arch" != x64 ] && [ "$arch" != rv64 ]; then
+  echo "run.sh: the platform stand-in exists for aarch64, x64 and rv64 only" >&2
   exit 2
 fi
 if [ "${TARBOOT_PLATFORM_STANDIN:-}" = 1 ]; then

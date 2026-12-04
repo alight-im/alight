@@ -149,6 +149,61 @@ func served(_ images: borrowing ModelImages, _ root: Digest256) -> [UInt8]? {
     #expect(!baseMounted && mounted == 1 && target == initOfTarget)
   }
 
+  @Test func aFullTableWithAnUnusedCurrentSnapshotStillActivatesANewSnapshot() {
+    let fixture = makeFixture(kernelChanged: false)
+    let live = LiveWorld(fixture)
+    var images = live.images(bootRoot: fixture.baseRoot)
+    var update = fixture
+    var pins: [SnapshotBinding] = []
+    var roots: [Digest256] = []
+
+    // Fill the logical table. Every generation but the last is pinned by a
+    // process; the last is current with no user, exactly the one activation
+    // may reuse. Each root is published while it is activated, and its mount
+    // stays pinned to it as later generations publish.
+    for generation in 1...LiveSnapshots.capacity {
+      let root = withVolume(live.world.diskB) { volume in
+        precondition(
+          volume.create(1, name: Array("pinned\(generation)".utf8), kind: .file) != nil)
+      }
+      roots.append(root)
+      update.remanifest { $0.targetRoot = root }
+      #expect(
+        activateSystemSnapshot(
+          manifest: update.decoded, path: .liveActivation, snapshots: &live.snapshots,
+          platform: &images) == .activated)
+      if generation != LiveSnapshots.capacity {
+        pins.append(live.snapshots.bindNewProcess())
+      }
+    }
+    let mountedBefore = images.mountedCount
+    #expect(live.snapshots.liveCount == LiveSnapshots.capacity)
+    #expect(mountedBefore == LiveSnapshots.capacity)
+
+    // The replacement needs a transient mount beside every live snapshot;
+    // once activated, the unused current one is retired and the number of
+    // mounts is back at the table's bound.
+    let replacement = withVolume(live.world.diskB) { volume in
+      precondition(volume.create(1, name: Array("replacement".utf8), kind: .file) != nil)
+    }
+    update.remanifest { $0.targetRoot = replacement }
+    #expect(
+      activateSystemSnapshot(
+        manifest: update.decoded, path: .liveActivation, snapshots: &live.snapshots,
+        platform: &images) == .activated)
+    let after = (
+      current: live.snapshots.currentRoot, count: live.snapshots.liveCount,
+      replacementMounted: images.isMounted(replacement), oldMounted: images.isMounted(roots.last!),
+      mounted: images.mountedCount, replacementServed: served(images, replacement)
+    )
+    #expect(after.count == LiveSnapshots.capacity)
+    #expect(after.current == replacement)
+    #expect(after.replacementMounted && !after.oldMounted)
+    #expect(after.mounted == LiveSnapshots.capacity)
+    #expect(after.replacementServed != nil)
+    withExtendedLifetime(pins) {}
+  }
+
   @Test func aSnapshotOnlyServicesRanFromIsUnmountedByTheirRestart() {
     let fixture = makeFixture(kernelChanged: false)
     let live = LiveWorld(fixture)

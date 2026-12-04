@@ -8,6 +8,8 @@ final class MemoryHost: AMLHost, @unchecked Sendable {
   var interfaces: Set<String> = []
   var waits: [UInt64] = []
   var waitsSucceed = true
+  var times: [UInt64] = []
+  var timerReads = 0
   func read(space: UInt8, region: String, address: UInt64, bytes count: Int) -> UInt64? {
     var value: UInt64 = 0
     for index in 0..<count {
@@ -29,6 +31,12 @@ final class MemoryHost: AMLHost, @unchecked Sendable {
   func wait(microseconds: UInt64) -> Bool {
     waits.append(microseconds)
     return waitsSucceed
+  }
+  func timer() -> UInt64? {
+    timerReads += 1
+    guard let first = times.first else { return nil }
+    if times.count > 1 { times.removeFirst() }
+    return first
   }
 }
 
@@ -337,6 +345,19 @@ final class InterpreterTests: XCTestCase {
       ], host: host)
     XCTAssertEqual(namespace.evaluate("\\WAIT"), .failure(.limit))
     XCTAssertEqual(integer(namespace, "\\WAIT"), nil)
+  }
+
+  func testTimerReadsTheMachinesMonotonicClock() {
+    let host = MemoryHost()
+    host.times = [1_234_567, 2_345_678]
+    let namespace = loaded(
+      [AML.method("NOW_", [AML.return(AML.timer)])], host: host)
+    XCTAssertEqual(integer(namespace, "\\NOW_"), 1_234_567)
+    XCTAssertEqual(integer(namespace, "\\NOW_"), 2_345_678)
+    XCTAssertEqual(host.timerReads, 2)
+
+    let timeless = loaded([AML.method("NOW_", [AML.return(AML.timer)])])
+    XCTAssertEqual(timeless.evaluate("\\NOW_"), .failure(.unsupported(opcode: 0x5b33)))
   }
 
   func testTheHostAnswersInterfaceQueries() {

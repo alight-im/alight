@@ -22,9 +22,9 @@ for arch in $archs; do
         rv64) qemu=qemu-system-riscv64 ;;
         *) echo "dump guest: unknown architecture $arch" >&2; exit 2 ;;
     esac
-    command -v "$qemu" > /dev/null || { echo "dump guest: $qemu is not on PATH" >&2; exit 1; }
+    command -v "$qemu" > /dev/null || { echo "dump guest: $qemu is not on PATH" >&2; exit 2; }
     "$qemu" -device help 2>&1 | grep -q '^name "ufs-lu"' || {
-        echo "dump guest: $qemu has no UFS device; QEMU 8.2 or later is required" >&2; exit 1; }
+        echo "dump guest: $qemu has no UFS device; QEMU 8.2 or later is required" >&2; exit 2; }
 done
 
 work=$(mktemp -d)

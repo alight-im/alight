@@ -29,12 +29,12 @@ if [ -z "$lldb" ]; then
     resources=$(swiftc -print-target-info | sed -n 's/.*"runtimeResourcePath": "\(.*\)".*/\1/p')
     lldb="$resources/../../bin/lldb"
     [ -x "$lldb" ] || lldb=$(command -v lldb) || {
-        echo "stop guest: no lldb beside swiftc or on PATH" >&2; exit 1; }
+        echo "stop guest: no lldb beside swiftc or on PATH" >&2; exit 2; }
 fi
 # The symbol lister beside the debugger, or the one on PATH.
 nm=$(dirname -- "$lldb")/llvm-nm
 [ -x "$nm" ] || nm=$(command -v llvm-nm) || nm=$(command -v nm) || {
-    echo "stop guest: no llvm-nm or nm to find the image's symbols" >&2; exit 1; }
+    echo "stop guest: no llvm-nm or nm to find the image's symbols" >&2; exit 2; }
 smp=${TARWIN_QEMU_SMP:-4}
 
 work=$(mktemp -d)

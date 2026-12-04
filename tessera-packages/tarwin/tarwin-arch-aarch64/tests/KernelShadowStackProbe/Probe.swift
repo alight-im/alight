@@ -321,7 +321,7 @@ public func probeHigh(_ argument: UInt64) -> UInt64 {
   // probe_boot (the checked initializer), and the features with them.
   guard
     let stacks = unsafe ArmKernelShadowStacks(
-      uncheckedThread: bootShadow, exception: exceptionShadow)
+      uncheckedThread: bootShadow, exception: exceptionShadow, format: .bits48)
   else { return 0x25 }
   // No per-CPU block: nowhere to publish the exception shadow stack.
   let continuation = guardedEntry()

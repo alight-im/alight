@@ -35,7 +35,7 @@ the A.3 argument block), enters once, and decodes the result.
 | `Launcher.swift` | The Launcher's train-private `Process.create` and `Process.start` (section 11.2, LT-029), and its `Launch.next`/`Launch.complete` service calls with the strict zero-copy `LaunchRequest` view (section 11.3, LT-058) |
 | `SystemChannel.swift` | The `tessera.system` protocol: requests and events |
 | `Namespace.swift`, `Files.swift` | Nodes, watches, files; the positional data calls have their contract names `fileReadAt` and `fileWriteAt` (LT-059) |
-| `Grants.swift` | Grants, picker, authorization, settings |
+| `Grants.swift` | Grants, picker, authorization, settings; `GrantRecord` and its strict borrowing vector walk (LT-062) |
 | `Network.swift` | Endpoints; a datagram's transmit time (section 21.5, LT-024) |
 | `Streams.swift` | Devices and streams; `SensorKind`, the variable `DeviceInfo` record and its strict borrowing vector walk (LT-061) |
 | `Hypervisor.swift` | The hypervisor domain (sections 23.3 and 33 rule 5): virtual machines, guest memory, dirty log, interrupts, virtual CPUs, register sets, typed exits (LT-025 to LT-028) |
@@ -364,7 +364,7 @@ Both need `swiftc`, `clang`, `ld.lld`, `llvm-objcopy`, `llvm-objdump` and
     nice -n 10 swift run -c release -j 2 libtessera-bench
 
 prints the user-side cost per operation (marshalling, wire format, the
-`DeviceInfo` vector walk at 16 and 1024 records, path
+`DeviceInfo` and `GrantRecord` vector walks at 16 and 1024 records, path
 check, entitlement lookup, uncontended lock, shared-page reads, the
 machine's counter and a clock read through the time page, a `System.info`
 record from its shared page, a generation check and a random draw, serving a
@@ -379,5 +379,5 @@ and with 64, a probe ring record read from a ring of 64 slots and of
 65,536, and a trace event of a disabled category and one written to a ring
 of 64 slots and of 65,536).
 
-Choices made where the specification is silent are LT-001 to LT-061 in
+Choices made where the specification is silent are LT-001 to LT-062 in
 `../docs/decisions.md`.

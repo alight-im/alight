@@ -9,8 +9,9 @@
 #   handoff-scenarios.sh <soc|uefi> <aarch64|x64|rv64> <output directory> [<seconds per boot>]
 #
 # `soc` is tarboot's raw payload chain (aarch64 and rv64). `uefi` is the
-# application chain under EDK II with Secure Boot enforcing. aarch64 and x64
-# run; rv64 has no platform stand-in. The output directory keeps the owner
+# application chain under EDK II with Secure Boot enforcing. aarch64, x64 and
+# rv64 run; rv64 needs the operator's Secure Boot firmware. The output
+# directory keeps the owner
 # suite's machines, consoles and boot artifacts; its disposable signing
 # identity is destroyed as the owner suite intends.
 #
@@ -40,10 +41,6 @@ case "$arch" in
         fi;;
     *) echo "$usage" >&2; exit 2;;
 esac
-if [[ $mode == uefi && $arch == rv64 ]]; then
-    echo "handoff-scenarios.sh: tarboot's platform stand-in has no rv64 target" >&2
-    exit 3
-fi
 mkdir -p "$output"
 output=$(CDPATH= cd -- "$output" && pwd)
 . "$here/toolchain.sh"
@@ -53,10 +50,9 @@ command -v "$qemu" >/dev/null \
     || { echo "handoff-scenarios.sh: no $qemu on PATH" >&2; exit 2; }
 if [[ $mode == soc ]]; then
     require_tarboot_soc_qemu "$qemu" "$arch"
-elif [[ $arch == x64 ]]; then
-    # The x64 Secure Boot chain uses QEMU's edk2-x86_64-secure-code.fd
-    # image name, present in the firmware layout these scripts share with
-    # run.sh's composed-kernel machines.
+elif [[ $arch == x64 || $arch == rv64 ]]; then
+    # The boot-path test kernel needs QEMU 10.1. x64 also uses QEMU's
+    # edk2-x86_64-secure-code.fd image name from that layout.
     require_qemu "$qemu" 10 1
 else
     require_qemu "$qemu"
@@ -121,15 +117,25 @@ else
         code=${SECURE_FIRMWARE_AARCH64:-}
         [[ -f $code ]] || { echo "handoff-scenarios.sh: the UEFI scenarios need SECURE_FIRMWARE_AARCH64, an EDK II code image for aarch64 virt built with Secure Boot" >&2; exit 2; }
         vars_name=edk2-arm-vars.fd
-    else
+        vars_template=$(bash "$here/qemu-firmware.sh" "$qemu" "$vars_name") \
+            || { echo "handoff-scenarios.sh: no $vars_name for $qemu; set QEMU_FIRMWARE" >&2; exit 2; }
+        vars_file=$vars_template/$vars_name
+    elif [[ $arch == x64 ]]; then
         vars_name=edk2-i386-vars.fd
         secure_firmware=$(bash "$here/qemu-firmware.sh" "$qemu" edk2-x86_64-secure-code.fd) \
             || { echo "handoff-scenarios.sh: no edk2-x86_64-secure-code.fd for $qemu; set QEMU_FIRMWARE" >&2; exit 2; }
         code=$secure_firmware/edk2-x86_64-secure-code.fd
+        vars_template=$(bash "$here/qemu-firmware.sh" "$qemu" "$vars_name") \
+            || { echo "handoff-scenarios.sh: no $vars_name for $qemu; set QEMU_FIRMWARE" >&2; exit 2; }
+        vars_file=$vars_template/$vars_name
+    else
+        # QEMU's stock RISC-V EDK II is not a Secure Boot build; the operator
+        # names such a firmware build and its variable-store template.
+        code=${SECURE_FIRMWARE_RV64:-}
+        vars_file=${SECURE_FIRMWARE_RV64_VARS:-}
+        [[ -f $code && -f $vars_file ]] || { echo "handoff-scenarios.sh: the rv64 UEFI scenarios need SECURE_FIRMWARE_RV64 and SECURE_FIRMWARE_RV64_VARS" >&2; exit 2; }
     fi
-    vars_template=$(bash "$here/qemu-firmware.sh" "$qemu" "$vars_name") \
-        || { echo "handoff-scenarios.sh: no $vars_name for $qemu; set QEMU_FIRMWARE" >&2; exit 2; }
-    bash "$here/secure-boot-store.sh" "$output/secure-boot" "$vars_template/$vars_name"
+    bash "$here/secure-boot-store.sh" "$output/secure-boot" "$vars_file"
     environment+=(
         "EDK2_CODE=$code"
         "EDK2_VARS=$output/secure-boot/secure-vars.fd"

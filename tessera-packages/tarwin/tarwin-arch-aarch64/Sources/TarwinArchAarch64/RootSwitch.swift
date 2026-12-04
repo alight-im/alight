@@ -57,7 +57,8 @@ extension ArmFinishedKernelRoot {
   /// use. This checks one host VA, not aliases, DMA or process ownership.
   @_semantics("tarwin.context.any")
   @unsafe public func permitsLocalWrite(virtual: UInt64, physical frame: UInt64) -> Bool {
-    guard virtual >= 0xffff_8000_0000_0000, frame != 0, frame < 1 << 48,
+    guard virtual >= armKernelHalfBase(format: format), frame != 0,
+      frame < format.physicalLimit,
       (virtual | frame) & 16383 == 0 else { return false }
     #if hasFeature(Embedded) && hasFeature(Extern) && arch(arm64) && os(none)
       return checkHostWrite(physical, virtual, frame) == 1

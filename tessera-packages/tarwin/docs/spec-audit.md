@@ -2035,6 +2035,32 @@ the section 6 matrix and e2e runner still call the platform stand-in
 aarch64-only in places although BO-092 added x64. No status word changed.
 Changes 13694 and later remain for the next round.
 
+Round 93, at 13808: read the tarwin-affecting landed changes of 13730 to
+13808, excluding this audit's own landing at 13789, and folded them into the
+section entries. The substantive interval was 13734 (scheduler measurement
+readout scale evidence; section 12), 13737 (combined section 6 validation
+evidence; section 34), 13748 (AA-077 aarch64 RASv1.1 evidence normalization;
+section 5), 13753 with 13803 (the `tessera.tvgpu` register file and GP-076's
+one presentation surface per lane; section 22), 13755 (UP-058 live system
+snapshot reactivation; section 29), 13758 (LT-060 `randomFill` under its
+contract name; section 31), 13764 (IM-050 static ACPI table walking for x64
+processor enumeration; section 6), 13771 (LibTessera's `Port.create` options;
+section 31), 13776 (PD-125/PD-126, the USB4 host interface, control channel
+and fabric enumeration; section 19), 13786 (OB-093, the probe instruction
+meter as one boot-claimed counter per CPU; section 27), 13793 (NET-090, the
+allocation-free Ethernet route table; section 21), 13796 (a named end-to-end
+work directory; section 34) and 13808 (the x64 CPU-AES TRFS guest; sections
+20 and 34). No roadmap text changed. Run here: `nice -n 10 swift test -j 2
+--filter DeviceInterface` in `drivers/tvgpu`, which built the affected
+packages and passed 16 tests with 0 failures; the build emitted unused-result
+warnings in the scale benchmark. No other test, probe, image, matrix or
+conformance guest was run. **Decision-record defect:** the change of 13764
+cut 46 identifiers from central `docs/decisions.md`; later changes restored
+some, but at 13808 the central file still lacks 24 identifiers it had at
+13758, including AA-077, UP-058 and LT-060, which this interval itself
+introduced. Section 38 has the exact accounting. No status word changed.
+Changes 13809 and later remain for the next round.
+
 Line numbers
 are those of the sequence at which an entry was written. Method: every section of the specification
 was read, then each clause was searched for, ignoring letter case, in the
@@ -2581,6 +2607,17 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
 
 ### §5 Hardware requirements — Partial
 
+- Folded at 13808 (the change of 13748, AA-077; read, not run): aarch64
+  RAS evidence is normalized before cross-core comparison. FEAT_RASv1p1 is
+  recognized both as the direct RAS field value and as the original RAS
+  implementation value qualified by `RAS_frac`
+  (`tarwin-arch-aarch64/Sources/TarwinArchAarch64/ProcessorFeatures.swift:149`
+  to `:155`), so heterogeneous cores that report the same error-record
+  architecture through the two architected encodings no longer shrink the
+  machine-wide feature intersection. This is processor-feature decoding
+  evidence only; it does not change which kernel composition consumes RAS
+  evidence. No status change.
+
 - Feature discovery exists per architecture (`tarwin-arch-aarch64`,
   `tarwin-arch-x64`, `tarwin-arch-rv64`: PAuth, BTI, MTE, GCS, CET, LA57,
   Sv48, Zicfiss and others appear in source).
@@ -3107,6 +3144,24 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   composed entropy fill. Status unchanged.
 
 ### §6 Boot — Partial
+
+- Folded at 13808 (the changes of 13764 and 13796; read, not run), §6.7
+  and §34 evidence hygiene. `TarwinKernelFirmware`
+  (`tessera/build/tarwin-kernel/firmware/Sources/TarwinKernelFirmware/ACPITables.swift`)
+  now implements the x64 static ACPI chain: validated RSDP
+  (`acpiRootTable`, `:46`), root-directory child lookup (`acpiChildTable`,
+  `:95`) and the MADT (`acpiMADT`, `:121`), with lengths, alignments and
+  checksums proven before use and no allocation. Its own host tests include
+  a bounded large-directory walk. **Gap:** a search finds no production use
+  of `TarwinKernelFirmware` outside that nested package and the README, so
+  the linked x64 kernel still does not enumerate processors through ACPI;
+  this is a kernel-linkable mechanism, not composition. The end-to-end
+  runner also accepts `TARWIN_E2E_WORK` for a named boot-validation work
+  directory (`conformance/e2e/run.sh:96`) and has behavior tests for it.
+  The previously recorded stand-in comment is now precise rather than
+  stale: it explains that tarboot's owner offer remains aarch64-only while
+  the x64 harness compiles the same stand-in unmodified for host-processor
+  chains (`run.sh:520` to `:525`). No status change.
 
 - Folded at 13729 (the change of 13716, E2E-005; read, not run): the
   matrix part of the evidence-hygiene defect recorded at 13693 is corrected.
@@ -7053,6 +7108,17 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   only at 13194 (section 38).
 
 ### §12 Scheduling — Mechanism
+
+- Folded at 13808 (the change of 13734; read, not run), §12.11's
+  measurement readout. `testTargetReportBenchmarkAtThreadLimit` and
+  `testTargetAggregationBenchmarkAtThreadLimit`
+  (`tarwin-sched/sched-kernel/tests/TarwinSchedKernelTests/KernelSchedulerBenchmarks.swift:481`
+  to `:527`) now measure the per-processor report and whole-system
+  aggregation with the scheduler populated to the section 32 thread limit,
+  catching implementations that enumerate resident threads instead of
+  reading fixed distributions. This strengthens scale evidence for the
+  measurement surface; it is still host benchmark evidence, not a QEMU or
+  reference-device pass. No status change.
 
 - Folded at 13568 (the changes of 13367, 13418, 13439, 13452, 13492, 13536
   and 13555; read, not run), §12.7, §12.9 and §12.10.
@@ -11324,6 +11390,22 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
 
 ### §19 Device access and the kernel side of DeviceKit — Partial
 
+- Folded at 13808 (the change of 13776, PD-125/PD-126; read, not run):
+  `drivers/usb4` adds a regular-Swift USB4/Thunderbolt host-interface and
+  control-channel mechanism. `Usb4ControlChannel`
+  (`drivers/usb4/Sources/Usb4/HostInterface.swift`) programs the NHI ring
+  pair, posts receive frames, serializes at most four sequence-numbered
+  requests, validates CRC32C and frame shape before parsing, matches
+  responses by route/port/space/offset/sequence rather than arrival order,
+  retries and times out requests, and surfaces hot-plug events;
+  `Usb4Enumerator` (`Topology.swift`) walks router and adapter
+  configuration spaces once and records inaccessible fabric rather than
+  guessing. **Gaps, by the package's own README:** tunnel establishment,
+  the user-approval gate for PCIe tunnels, interdomain service, retimer
+  access and the DeviceKit driver object that binds a PCI function are not
+  here; this is simulation-tested user-space driver machinery, not a
+  composed Tarwin device driver. No status change.
+
 - Folded at 13729 (the change of 13706; read, not run): the virtio hostile
   device fuzz harness now parameterizes the exact MMIO and PCI register
   layouts and access widths, judging transport accesses against the common
@@ -12973,6 +13055,15 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
 
 ### §20 Storage — Partial
 
+- Folded at 13808 (the change of 13808; read, not run), §20.3's CPU-AES
+  evidence. `trfs/tests/CpuAesGuest/check.sh` now builds and boots an x64
+  microvm image beside the existing aarch64 and rv64 images. The guest
+  compares the instruction cipher with the portable cipher and mounts the
+  encrypted volume each cipher wrote; a missing emulator or one without the
+  required instruction evidence fails the check. This broadens the guest
+  matrix but remains QEMU/storage-probe evidence, not a composed kernel
+  block stack. Not run here. No status change.
+
 - Folded at 13568 (the changes of 13352, 13378 and 13537; read, not run),
   §20.5. Server-originated change events now reach kernel `Watch` objects:
   a recursive watch of the exact object an event names receives that event,
@@ -13468,6 +13559,20 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   rescans, as ST-078 records. Status unchanged.
 
 ### §21 Networking — Partial
+
+- Folded at 13808 (the change of 13793, NET-090; read, not run), §21.1's
+  neighbor/routing mechanism. `EthernetRouteTable`
+  (`tarwin-net/Sources/TarwinNet/EthernetRoutes.swift:1` to `:19`) keeps
+  on-link prefixes and family gateways in owner-supplied words, stores a
+  duplicated prefix once with a reference count, and finds the longest
+  covering prefix by exact keyed probes over lengths in use rather than by
+  scanning unrelated prefixes. `EthernetLink` formats and uses it for
+  on-link declarations and gateways
+  (`tarwin-net/Sources/TarwinNet/EthernetLink.swift:146` to `:157`, `:186`
+  to `:213`), and `EthernetRoutes.swift` is in the allocation-free kernel
+  profile gate. **Gap:** `EthernetLink` itself remains outside that gate
+  and still owns array-backed storage, so the production link and any
+  composed kernel network interface remain unproven. No status change.
 
 - Folded at 13693 (the change of 13668, DV-133; read, not run), §21.4's
   receive-side segmentation/coalescing offload. The virtio-net guest driver
@@ -14360,6 +14465,24 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   Status unchanged.
 
 ### §22 GPU and accelerator support — Partial
+
+- Folded at 13808 (the changes of 13753 and 13803, GP-076; tests run here),
+  §22.12. `TvGpuDeviceInterface`
+  (`drivers/tvgpu/Sources/TvGpuGuest/DeviceInterface.swift:77` to `:123`)
+  is now an implementation of the documented `tessera.tvgpu` register file:
+  exact control-page widths and alignments, atomic lane negotiation with
+  validated disjoint ring memory zeroed before publication, fresh lane
+  epochs, doorbell routing only for live lanes, exact image registration
+  and retirement, quarantine, drain-gated teardown and per-lane storage
+  owned by the caller. The change of 13803 makes a store of 3 register the
+  lane's one presentation surface and refuses a second live surface
+  (`DeviceInterface.swift:456` to `:505`), matching the contract now stated
+  in `tarwin-gpu/MosaicDisplay.md`. Run here: `nice -n 10 swift test -j 2
+  --filter DeviceInterface` in `drivers/tvgpu`, 16 tests passed.
+  **Gaps:** the register file is not composed by tvmm or another hosting
+  machine, no DTSpec-described machine device is discovered, live lanes are
+  not yet bound to `TvGpuDeviceServiceLane` instances with interrupts, and
+  the evidence is host tests plus a scale benchmark. No status change.
 
 - Folded at 13659 (the change of 13607, GP-074/GP-075; read, not run),
   §22.12's otherwise undefined device boundary. `tarwin-gpu/MosaicDisplay.md`
@@ -17834,6 +17957,18 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
 
 ### §27 Probes — Partial
 
+- Folded at 13808 (the change of 13786, OB-093; read, not run), §27.2
+  rule 2's run-time instruction meter. `CpuCounters.armInstructionMeter`
+  (`tarwin-trace/counters/Sources/TarwinCounters/CpuCounters.swift:304` to
+  `:331`) claims one hardware counter for the rest of the boot, counts
+  kernel-retired instructions with user counting off, and never gives that
+  slot to a session; `readInstructionMeter` (`:336` to `:357`) widens a
+  narrow free-running counter from sequential per-CPU reads. The comments
+  correctly state the composition rule: without a meter a kernel must not
+  attach probes. **Gap:** a search finds no caller outside the counter
+  package's own tests, so no booted kernel or probe dispatcher yet arms or
+  reads this meter. No status change.
+
 - Folded at 13659 (the change of 13610, AC-047; read, not run), §27.4
   rule 3 and §34.1. `probes.overhead` now measures an attached compiled and
   verified native tracepoint probe on target: seven repetitions each compare
@@ -19095,6 +19230,20 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   evidence still stand. The status stays Partial.
 
 ### §29 Updates and soft reboot — Mechanism
+
+- Folded at 13808 (the change of 13755, UP-058; read, not run), §29.2's
+  snapshot table. `LiveSnapshots` now holds one system-image root in at
+  most one entry: activating a root that is already live makes that entry
+  current, preserves the bindings of processes already running from those
+  bits, and retires the superseded current entry at once when it has no
+  users (`tarwin-update/Sources/TarwinUpdate/LiveActivation.swift:96` to
+  `:140`). `activateSystemSnapshot` preflights that reuse before measuring
+  or mounting (`:190` to `:216`), and the package decision records one
+  mount ownership for an already mounted root rather than one ownership per
+  activation. **Gaps:** this remains update-package mechanism with host
+  tests, not a service composition in a booted kernel; separately, central
+  `docs/decisions.md` lacks the UP-058 row although the package decision
+  file has it (section 38). No status change.
 
 - Folded at 13659 (the change of 13625; read, not run): unsafe update
   measurement and platform train-authority calls now state their memory
@@ -20722,6 +20871,17 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
 
 ### §31 LibTessera on Tarwin — Partial
 
+- Folded at 13808 (the changes of 13758 and 13771, LT-060; read, not run):
+  the user surface now exports the random operation as `randomFill`
+  (`libtessera/Sources/LibTesseraNative/Random.swift:23` to `:34`), still
+  zeroing the whole output on failure and reseeding on a virtual-machine
+  generation change; and `Port.create` exposes the versioned options form
+  with only `PortOptions.none` for user code beside the train-private
+  ring-descriptor form (`libtessera/Sources/LibTesseraNative/Ports.swift:78`
+  to `:124`). These are API-contract conformance details exercised through
+  kernel decoders in host tests, not new kernel composition. Central
+  `docs/decisions.md` lacks the LT-060 row (section 38). No status change.
+
 - Folded at 13729 (the change of 13721, LT-059; read, not run): positional
   file data methods are exported under the exact user-facing names
   `fileReadAt` and `fileWriteAt`, while the train-private system-call
@@ -21805,6 +21965,17 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
 
 ### §34 Conformance and performance — Gap
 
+- Folded at 13808 (the changes of 13737, 13796 and 13808; read, not run):
+  the section 6 validation tests now cover combined case-target evidence
+  and stale-boundary failure through the production validator
+  (`conformance/e2e/Tests/BootChainEvidenceTests/ValidationPlanTests.swift`),
+  `conformance/e2e/run.sh` accepts `TARWIN_E2E_WORK` for a named
+  boot-validation work directory with behavior tests, and the TRFS CPU-AES
+  guest has an x64 boot half (`trfs/tests/CpuAesGuest/X64Boot.S`,
+  `X64.ld`, `check.sh`). These strengthen harness coverage and determinism.
+  None was run here, and none is the missing reference-device conformance
+  suite or a composed-kernel boot to user space. No status change.
+
 - Folded at 13729 (the changes of 13699, 13706, 13709, 13716, 13717 and
   13721; read except the targeted fuzz tests noted in section 23):
   conformance bookkeeping now expects allocator, loader and boot
@@ -22875,6 +23046,27 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
 
 
 ### §38 Appendix B: decisions — Mechanism
+
+- Recounted at 13808. Central `docs/decisions.md` has 2,442
+  decision-shaped rows and 2,438 distinct identifiers; the duplicate
+  identifier set is back to the four long-standing cases (`AR-045`,
+  `EX-106`, `SY-001`, `SY-005`) because IM-037 through IM-041 are no
+  longer duplicated. A delimiter count finds 185 rows outside the simple
+  three-cell shape, and 124 distinct package decisions have no central
+  row. **The record was cut again.** The change of 13764 dropped 46
+  identifiers that were central at 13758. Later changes in this interval
+  restored some of them, but at 13808 these 24 are still absent centrally:
+  AA-076, AA-077, AC-047, BO-092, DV-133, E2E-003, E2E-004, E2E-005,
+  FZ-040, LD-149, LT-058, LT-059, LT-060, OB-090, OB-091, OB-092, PW-112,
+  PW-113, PW-115, PW-116, PW-117, PW-118, PW-119 and UP-058. Of these,
+  AA-076, AC-047, BO-092, DV-133, E2E-003 to E2E-005, FZ-040, LD-149,
+  LT-058 and LT-059 have no row in any package decision file either; their
+  text is recoverable only from history. OB-090 to OB-092, PW-112,
+  PW-113, PW-115 to PW-119 and UP-058 survive in package files. AA-077,
+  LT-060 and UP-058 were introduced by this interval and are missing
+  centrally again, so the record now contradicts the very changes it should
+  describe. This audit does not edit `docs/decisions.md`; repair is the
+  implementation owners' work. No status change.
 
 - Recounted at 13729. Since 13693 the central decision record added
   E2E-005, HV-033, LD-149 and LT-059 and removed the malformed duplicate

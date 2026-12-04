@@ -61,18 +61,25 @@ public struct LiveSystemImages<
   M: TrfsMedia & SectorMedia, Measure: SystemRootMeasurement,
   Services: SystemServiceManager & ~Copyable
 >: ~Copyable, LiveActivationPlatform {
-  /// Bytes of storage a value needs: a page for each mounted snapshot and
-  /// one to read a volume's anchors with.
-  public static var storageBytes: Int { (LiveSnapshots.capacity + 1) * 4096 }
+  /// Bytes of storage a value needs: a page for each mounted snapshot, one
+  /// for the snapshot being activated while a full table's unused current
+  /// snapshot still occupies its own, and one to read a volume's anchors with.
+  public static var storageBytes: Int { (LiveSnapshots.capacity + 2) * 4096 }
+
+  /// The logical table can be full of pinned snapshots while its current,
+  /// unused one is replaced. The replacement must be measured and mounted
+  /// before that replacement, so there is one transient mount slot beyond
+  /// the snapshots the table can hold.
+  static var mountSlots: Int { LiveSnapshots.capacity + 1 }
 
   let a: M
   let b: M
   let storage: UnsafeMutableRawBufferPointer
-  var volumes: InlineArray<16, TrfsVolume<M>?>
-  var roots: InlineArray<16, Digest256>
+  var volumes: InlineArray<17, TrfsVolume<M>?>
+  var roots: InlineArray<17, Digest256>
   /// One ownership count for each mount. Activating a root already mounted
   /// makes the one mount current again; it is not another mount to retire.
-  var holds: InlineArray<16, UInt32>
+  var holds: InlineArray<17, UInt32>
   public var measurements: Measure
   public var services: Services
 
@@ -103,14 +110,14 @@ public struct LiveSystemImages<
   }
 
   private func index(of root: Digest256) -> Int? {
-    for i in 0..<LiveSnapshots.capacity where roots[i] == root { return i }
+    for i in 0..<Self.mountSlots where roots[i] == root { return i }
     return nil
   }
 
   /// How many snapshots are mounted.
   public var mountedCount: Int {
     var count = 0
-    for i in 0..<LiveSnapshots.capacity where !roots[i].isZero { count += 1 }
+    for i in 0..<Self.mountSlots where !roots[i].isZero { count += 1 }
     return count
   }
 
