@@ -195,6 +195,22 @@ private func admitComposition(
   }
 }
 
+/// Admit the fixture kernel's exact measured extent. The fixture reserves
+/// precisely the one 4 KiB page at the immutable kernel base, so this is the
+/// same ownership proof a production kernel performs with its measured image
+/// geometry; direct aarch64/rv64 entry tests then use entries inside it.
+private func admitCompositionKernelImage(
+  _ fixture: CompositionFixture, into composition: inout EarlyBootComposition
+) -> EarlyBootCompositionFailure? {
+  fixture.map.withUnsafeBytes { map in
+    if case .failure(let failure) = composition.admitKernelImageExtent(
+      physicalBase: fixture.info.kernelPhysical, length: 0x1000,
+      map: map, at: fixture.mapAddress)
+    { return failure }
+    return nil
+  }
+}
+
 private func twoUsableRegions() -> [PhysicalRegion] {
   // The low region backs the architectural below-1-MiB x64 secondary-entry
   // trampoline window. It begins exactly where the fixture's firmware and
@@ -1606,6 +1622,9 @@ private func admitCompositionDeviceTreeInventory(
       map: map, at: fixture.mapAddress)
     { failure = exact }
   }
+  if failure == nil {
+    failure = admitCompositionKernelImage(fixture, into: &composition)
+  }
   return failure
 }
 
@@ -1642,7 +1661,7 @@ private func publishARMCompositionPopulation(
         var clock: UInt64 = 0
         _ = composition.driveAArch64PSCIStartup(
           controller: &controller,
-          entryPoint: 0x80000,
+          entryPoint: 0x40800,
           contextID: 0,
           invoke: { _, _, _, _ in 0 },
           securityEvidence: { _ in CPUStartupSecurityFeatureSet.required(for: .arm64) },
@@ -1705,6 +1724,7 @@ private func publishARMCompositionPopulation(
     Issue.record("valid arm64 ACPI inventory refused: \(acpiAdmissionFailure)")
     return
   }
+  try #require(admitCompositionKernelImage(fixture, into: &composition) == nil)
   try #require(admitCompositionPSCI(fixture: fixture, into: &composition, memory: acpiMemory) == nil)
   #expect(composition.aarch64PSCIDiscovery == .acpiFixedTable)
   let inventory = [
@@ -2517,6 +2537,9 @@ private func admitCompositionRV64TreeInventory(
       map: map, at: fixture.mapAddress)
     { failure = exact }
   }
+  if failure == nil {
+    failure = admitCompositionKernelImage(fixture, into: &composition)
+  }
   return failure
 }
 
@@ -2539,7 +2562,7 @@ private func publishRV64CompositionPopulation(
         var clock: UInt64 = 0
         _ = composition.driveRV64SBIHartStartup(
           controller: &controller,
-          entryPoint: 0x80000,
+          entryPoint: 0x40800,
           contextID: 0,
           invoke: { _, _, _, _, _ in 0 },
           securityEvidence: { _ in CPUStartupSecurityFeatureSet.required(for: .rv64) },
@@ -3372,6 +3395,9 @@ private func admitCompositionDeviceTreeInventoryFamily(
       map: map, at: fixture.mapAddress)
     { failure = exact }
   }
+  if failure == nil {
+    failure = admitCompositionKernelImage(fixture, into: &composition)
+  }
   return failure
 }
 
@@ -3393,7 +3419,7 @@ private func admitCompositionDeviceTreeInventoryFamily(
   armStartupController(compositionDeviceTreeInventory(), states: &states) { controller in
     if case .success(let completed) = composition.driveAArch64PSCIStartup(
       controller: &controller,
-      entryPoint: 0x80000,
+      entryPoint: 0x40800,
       contextID: 0x2a,
       invoke: { x0, x1, x2, x3 in
         calls.append([x0, x1, x2, x3])
@@ -3408,7 +3434,7 @@ private func admitCompositionDeviceTreeInventoryFamily(
   // The one secondary carries hardware identity 1 in immutable inventory
   // order; the boot processor 0 is never doorbelled.
   #expect(report?.enteredSecondaryCount == 1 && composition.secondaryStartupReport == report)
-  #expect(calls == [[AArch64PSCIStartTransaction.cpuOnSMC64FunctionID, 1, 0x80000, 0x2a]])
+  #expect(calls == [[AArch64PSCIStartTransaction.cpuOnSMC64FunctionID, 1, 0x40800, 0x2a]])
 }
 
 @Test func psciDriveRefusesAnX64ControllerBeforeAnyMonitorCall() throws {
@@ -3431,7 +3457,7 @@ private func admitCompositionDeviceTreeInventoryFamily(
   startupController(compositionInventory(), states: &states) { controller in
     if case .failure(let exact) = composition.driveAArch64PSCIStartup(
       controller: &controller,
-      entryPoint: 0x80000,
+      entryPoint: 0x40800,
       contextID: 0,
       invoke: { _, _, _, _ in calls += 1; return 0 },
       securityEvidence: { _ in nil },
@@ -3461,7 +3487,7 @@ private func admitCompositionDeviceTreeInventoryFamily(
   armStartupController(compositionDeviceTreeInventory(), states: &states) { controller in
     if case .failure(let exact) = composition.driveAArch64PSCIStartup(
       controller: &controller,
-      entryPoint: 0x80000,
+      entryPoint: 0x40800,
       contextID: 0,
       invoke: { _, _, _, _ in calls += 1; return 0 },
       securityEvidence: { _ in nil },
@@ -3481,7 +3507,7 @@ private func admitCompositionDeviceTreeInventoryFamily(
   armStartupController(compositionDeviceTreeInventory(), states: &states) { controller in
     if case .success(let completed) = composition.driveAArch64PSCIStartup(
       controller: &controller,
-      entryPoint: 0x80000,
+      entryPoint: 0x40800,
       contextID: 0,
       invoke: { _, _, _, _ in 0 },
       securityEvidence: { _ in CPUStartupSecurityFeatureSet.required(for: .arm64) },
@@ -3515,7 +3541,7 @@ private func admitCompositionDeviceTreeInventoryFamily(
   rvStartupController(compositionDeviceTreeInventory(), states: &states) { controller in
     if case .success(let completed) = composition.driveRV64SBIHartStartup(
       controller: &controller,
-      entryPoint: 0x80000,
+      entryPoint: 0x40800,
       contextID: 0x2a,
       invoke: { a0, a1, a2, a6, a7 in
         calls.append([a0, a1, a2, a6, a7])
@@ -3532,7 +3558,7 @@ private func admitCompositionDeviceTreeInventoryFamily(
   #expect(report?.enteredSecondaryCount == 1 && composition.secondaryStartupReport == report)
   #expect(
     calls == [[
-      1, 0x80000, 0x2a,
+      1, 0x40800, 0x2a,
       RV64SBIHartStartTransaction.hartStartFunctionID,
       RV64SBIHartStartTransaction.hsmExtensionID,
     ]])
@@ -3554,7 +3580,7 @@ private func admitCompositionDeviceTreeInventoryFamily(
   startupController(compositionInventory(), states: &states) { controller in
     if case .failure(let exact) = composition.driveRV64SBIHartStartup(
       controller: &controller,
-      entryPoint: 0x80000,
+      entryPoint: 0x40800,
       contextID: 0,
       invoke: { _, _, _, _, _ in calls += 1; return 0 },
       securityEvidence: { _ in nil },
@@ -3584,7 +3610,7 @@ private func admitCompositionDeviceTreeInventoryFamily(
   rvStartupController(compositionDeviceTreeInventory(), states: &states) { controller in
     if case .failure(let exact) = composition.driveRV64SBIHartStartup(
       controller: &controller,
-      entryPoint: 0x80000,
+      entryPoint: 0x40800,
       contextID: 0,
       invoke: { _, _, _, _, _ in calls += 1; return 0 },
       securityEvidence: { _ in nil },
@@ -3609,7 +3635,7 @@ private func admitCompositionDeviceTreeInventoryFamily(
   rvStartupController(compositionDeviceTreeInventory(), states: &states) { controller in
     if case .success(let completed) = composition.driveRV64SBIHartStartup(
       controller: &controller,
-      entryPoint: 0x80000,
+      entryPoint: 0x40800,
       contextID: 0,
       invoke: { _, _, _, _, _ in 0 },
       securityEvidence: { _ in CPUStartupSecurityFeatureSet.required(for: .rv64) },
@@ -3659,7 +3685,7 @@ private func admitCompositionDeviceTreeInventoryFamily(
   armStartupController(compositionDeviceTreeInventory(), states: &states) { controller in
     if case .success(let completed) = composition.driveAArch64PSCIStartup(
       controller: &controller,
-      entryPoint: 0x80000,
+      entryPoint: 0x40800,
       contextID: 0,
       invoke: { _, _, _, _ in 0 },
       securityEvidence: { _ in CPUStartupSecurityFeatureSet.required(for: .arm64) },
@@ -3670,10 +3696,9 @@ private func admitCompositionDeviceTreeInventoryFamily(
   #expect(report?.enteredSecondaryCount == 1)
 }
 
-@Test func psciDriveAcceptsAnEntryAtTheExactEndOfUsableMemory() throws {
-  // 0x60000 is the exact end of the low usable region: half-open
-  // containment means the first byte outside the inventory is not
-  // allocator memory, so no refusal can be manufactured there.
+@Test func psciDriveNamesAnEntryOutsideTheKernelExtentAtTheEndOfUsableMemory() throws {
+  // 0x60000 is the exact end of the low usable region: the negative proof
+  // no longer suffices there because it is not kernel-image memory either.
   let fixture = compositionFixture(usableRegions: twoUsableRegions())
   var composition = EarlyBootComposition()
   try #require(admitComposition(fixture, into: &composition) == nil)
@@ -3685,20 +3710,22 @@ private func admitCompositionDeviceTreeInventoryFamily(
   try #require(admitCompositionPSCI(fixture: fixture, into: &composition) == nil)
 
   var states = [UInt8](repeating: 0, count: compositionDeviceTreeInventory().count)
-  var clock: UInt64 = 0
-  var report: SecondaryCPUStartupDriveReport?
+  var calls = 0
+  var failure: SecondaryStartupCompositionFailure<AArch64PSCIStartFailure>?
   armStartupController(compositionDeviceTreeInventory(), states: &states) { controller in
-    if case .success(let completed) = composition.driveAArch64PSCIStartup(
+    if case .failure(let exact) = composition.driveAArch64PSCIStartup(
       controller: &controller,
       entryPoint: 0x60000,
       contextID: 0,
-      invoke: { _, _, _, _ in 0 },
+      invoke: { _, _, _, _ in calls += 1; return 0 },
       securityEvidence: { _ in CPUStartupSecurityFeatureSet.required(for: .arm64) },
       kernelEntryEvidence: { _ in true },
-      now: { defer { clock &+= 1 }; return clock })
-    { report = completed }
+      now: { 0 })
+    { failure = exact }
   }
-  #expect(report?.enteredSecondaryCount == 1)
+  #expect(
+    failure == .composition(.startupEntryOutsideKernelImage(entryPoint: 0x60000))
+      && calls == 0 && composition.secondaryStartupReport == nil)
 }
 
 @Test func sbiHartDriveRefusesAnEntryInsideUsableMemoryBeforeAnyECALL() throws {
@@ -3742,10 +3769,150 @@ private func admitCompositionDeviceTreeInventoryFamily(
   rvStartupController(compositionDeviceTreeInventory(), states: &states) { controller in
     if case .success(let completed) = composition.driveRV64SBIHartStartup(
       controller: &controller,
-      entryPoint: 0x80000,
+      entryPoint: 0x40800,
       contextID: 0,
       invoke: { _, _, _, _, _ in 0 },
       securityEvidence: { _ in CPUStartupSecurityFeatureSet.required(for: .rv64) },
+      kernelEntryEvidence: { _ in true },
+      now: { defer { clock &+= 1 }; return clock })
+    { report = completed }
+  }
+  #expect(report?.enteredSecondaryCount == 1)
+}
+
+@Test func kernelImageExtentAdmissionIsExactAndOneShot() throws {
+  let fixture = compositionFixture(usableRegions: twoUsableRegions())
+  var composition = EarlyBootComposition()
+  #expect(
+    admitCompositionKernelImage(fixture, into: &composition)
+      == .ordering(.handoffNotAdmitted))
+  try #require(admitComposition(fixture, into: &composition) == nil)
+  try #require(admitCompositionKernelImage(fixture, into: &composition) == nil)
+  #expect(composition.kernelImageExtent == KernelImageExtent(base: 0x40000, length: 0x1000))
+  #expect(
+    admitCompositionKernelImage(fixture, into: &composition) == .kernelImageExtentAlreadyAdmitted)
+
+  var malformed: EarlyBootCompositionFailure?
+  var substituted: EarlyBootCompositionFailure?
+  var wrongMap: EarlyBootCompositionFailure?
+  var fresh = EarlyBootComposition()
+  try #require(admitComposition(fixture, into: &fresh) == nil)
+  fixture.map.withUnsafeBytes { map in
+    if case .failure(let exact) = fresh.admitKernelImageExtent(
+      physicalBase: 0x40000, length: 0x800, map: map, at: fixture.mapAddress)
+    { malformed = exact }
+    if case .failure(let exact) = fresh.admitKernelImageExtent(
+      physicalBase: 0x41000, length: 0x1000, map: map, at: fixture.mapAddress)
+    { substituted = exact }
+    if case .failure(let exact) = fresh.admitKernelImageExtent(
+      physicalBase: 0x40000, length: 0x1000, map: map, at: fixture.mapAddress + 32)
+    { wrongMap = exact }
+  }
+  #expect(malformed == .malformedKernelImageExtent(base: 0x40000, length: 0x800))
+  #expect(substituted == .kernelImageExtentBaseMismatch(admitted: 0x40000, presented: 0x41000))
+  #expect(
+    wrongMap == .memoryMapAddressMismatch(
+      admitted: fixture.mapAddress, presented: fixture.mapAddress + 32))
+}
+
+@Test func kernelImageOwnershipNamesUsableNonReservedAndIncompleteCoverage() throws {
+  let cases: [(UInt8, UInt64, KernelImageOwnershipFailure)] = [
+    (0, 0x1000, .kernelImageInUsableMemory),
+    (7, 0x1000, .kernelImageOverlapsNonReservedMemory(kind: 7)),
+    (1, 0x800, .uncoveredKernelImageExtent(coveredBytes: 0x800, requiredBytes: 0x1000)),
+  ]
+  for (kind, length, expected) in cases {
+    let fixture = compositionFixture(usableRegions: twoUsableRegions())
+    var composition = EarlyBootComposition()
+    try #require(admitComposition(fixture, into: &composition) == nil)
+    var map = fixture.map
+    // The kernel-reservation descriptor is the sorted fixture's sixth entry.
+    map[5 * 32 + 16] = kind
+    for byte in 0..<8 {
+      map[5 * 32 + 8 + byte] = UInt8(truncatingIfNeeded: length >> UInt64(8 * byte))
+    }
+    var failure: EarlyBootCompositionFailure?
+    map.withUnsafeBytes { bytes in
+      if case .failure(let exact) = composition.admitKernelImageExtent(
+        physicalBase: 0x40000, length: 0x1000, map: bytes, at: fixture.mapAddress)
+      { failure = exact }
+    }
+    #expect(failure == .kernelImageOwnership(expected))
+    #expect(composition.kernelImageExtent == nil)
+  }
+}
+
+@Test func kernelImageCoverageDoesNotSumAcrossAHole() throws {
+  let fixture = compositionFixture(
+    usableRegions: [PhysicalRegion(base: 0x41800, length: 0x800, kind: 1, attributes: 0)]
+      + twoUsableRegions())
+  var composition = EarlyBootComposition()
+  try #require(admitComposition(fixture, into: &composition) == nil)
+  var failure: EarlyBootCompositionFailure?
+  fixture.map.withUnsafeBytes { map in
+    if case .failure(let exact) = composition.admitKernelImageExtent(
+      physicalBase: 0x40000, length: 0x2000, map: map, at: fixture.mapAddress)
+    { failure = exact }
+  }
+  // The first page and the disjoint fragment cover only 0x1800 bytes: the
+  // hole at 0x41000...0x417ff is exact uncovered kernel image memory.
+  #expect(
+    failure == .kernelImageOwnership(
+      .uncoveredKernelImageExtent(coveredBytes: 0x1800, requiredBytes: 0x2000)))
+}
+
+@Test func psciDriveRequiresTheKernelExtentAndBoundsTheEntryInsideIt() throws {
+  let fixture = compositionFixture(usableRegions: twoUsableRegions())
+  var composition = EarlyBootComposition()
+  try #require(admitComposition(fixture, into: &composition) == nil)
+  try #require(establishCompositionInventory(fixture, into: &composition) == nil)
+  let scratch = CompositionDeviceTreeInventoryScratch()
+  // Use the inventory API rather than the test helper so the kernel extent
+  // artifact remains absent for the first pre-machine refusal.
+  var inventoryFailure: EarlyBootCompositionFailure?
+  fixture.map.withUnsafeBytes { map in
+    if case .failure(let exact) = composition.admitDeviceTreeProcessorInventory(
+      compositionDeviceTreeMemory(), family: .arm64, into: scratch.storage,
+      map: map, at: fixture.mapAddress)
+    { inventoryFailure = exact }
+  }
+  try #require(inventoryFailure == nil)
+  try #require(admitCompositionPSCI(fixture: fixture, into: &composition) == nil)
+
+  var states = [UInt8](repeating: 0, count: compositionDeviceTreeInventory().count)
+  var calls = 0
+  var missing: SecondaryStartupCompositionFailure<AArch64PSCIStartFailure>?
+  armStartupController(compositionDeviceTreeInventory(), states: &states) { controller in
+    if case .failure(let exact) = composition.driveAArch64PSCIStartup(
+      controller: &controller, entryPoint: 0x40800, contextID: 0,
+      invoke: { _, _, _, _ in calls += 1; return 0 },
+      securityEvidence: { _ in nil }, kernelEntryEvidence: { _ in false }, now: { 0 })
+    { missing = exact }
+  }
+  #expect(missing == .composition(.kernelImageExtentNotAdmitted) && calls == 0)
+
+  try #require(admitCompositionKernelImage(fixture, into: &composition) == nil)
+  var outside: SecondaryStartupCompositionFailure<AArch64PSCIStartFailure>?
+  armStartupController(compositionDeviceTreeInventory(), states: &states) { controller in
+    if case .failure(let exact) = composition.driveAArch64PSCIStartup(
+      controller: &controller, entryPoint: 0x41000, contextID: 0,
+      invoke: { _, _, _, _ in calls += 1; return 0 },
+      securityEvidence: { _ in nil }, kernelEntryEvidence: { _ in false }, now: { 0 })
+    { outside = exact }
+  }
+  #expect(
+    outside == .composition(.startupEntryOutsideKernelImage(entryPoint: 0x41000))
+      && calls == 0 && composition.secondaryStartupReport == nil)
+
+  // Both refusals are pre-machine and consume nothing: the in-extent entry
+  // still reaches the composition's one drive attempt.
+  var clock: UInt64 = 0
+  var report: SecondaryCPUStartupDriveReport?
+  armStartupController(compositionDeviceTreeInventory(), states: &states) { controller in
+    if case .success(let completed) = composition.driveAArch64PSCIStartup(
+      controller: &controller, entryPoint: 0x40800, contextID: 0,
+      invoke: { _, _, _, _ in 0 },
+      securityEvidence: { _ in CPUStartupSecurityFeatureSet.required(for: .arm64) },
       kernelEntryEvidence: { _ in true },
       now: { defer { clock &+= 1 }; return clock })
     { report = completed }

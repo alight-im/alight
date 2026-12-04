@@ -282,6 +282,27 @@ public enum EarlyBootCompositionFailure: Error, Equatable {
   /// the immutable handoff evidence itself or nothing backed at all —
   /// or straddle a hole no single region backs.
   case x64TrampolineOutsideUsableMemory(address: UInt64)
+  /// aarch64 or rv64 startup over a direct kernel-memory entry requires
+  /// the admitted measured-kernel extent. Without that artifact the
+  /// composition can prove allocator memory wrong but cannot prove the
+  /// presented entry is kernel memory at all.
+  case kernelImageExtentNotAdmitted
+  /// The complete measured-kernel extent artifact already exists. The
+  /// boot's authority is the first extent proven against the immutable
+  /// handoff map, not whichever length a later caller presents.
+  case kernelImageExtentAlreadyAdmitted
+  /// The presented kernel extent does not begin at the immutable block's
+  /// physical kernel base. The block cannot have two opinions about where
+  /// the measured image starts.
+  case kernelImageExtentBaseMismatch(admitted: UInt64, presented: UInt64)
+  /// The presented kernel extent is zero bytes, shorter than the 4 KiB
+  /// structural kernel prefix handoff admission already proved, or not
+  /// representable without wraparound.
+  case malformedKernelImageExtent(base: UInt64, length: UInt64)
+  /// The immutable handoff memory map does not own the complete measured
+  /// kernel reservation as reserved memory, or the pinned map bytes were
+  /// mutated after admission.
+  case kernelImageOwnership(KernelImageOwnershipFailure)
   /// A transport-specific startup drive was requested for a controller
   /// admitted for another transport. The controller's transport is
   /// immutable admission evidence, so issuing the requested doorbell would
@@ -336,6 +357,14 @@ public enum EarlyBootCompositionFailure: Error, Equatable {
   /// because their architectural entry is the copied trampoline, which
   /// BO-139 requires inside exactly one usable region.
   case startupEntryInUsableMemory(entryPoint: UInt64, regionIndex: Int)
+  /// The secondary kernel entry presented to an aarch64 or rv64 startup
+  /// drive is outside the admitted measured-kernel extent. CPU_ON and
+  /// `hart_start` release the processor directly at that physical entry;
+  /// once the exact kernel reservation is composition evidence, an entry
+  /// outside it is caller substitution or corruption rather than kernel
+  /// memory the composition merely failed to prove. Containment is
+  /// half-open: the first byte beyond the image is outside it.
+  case startupEntryOutsideKernelImage(entryPoint: UInt64)
   /// Heap establishment requires the admitted boot entropy evidence. The
   /// randomized allocator-range draw has no authority on a machine whose
   /// boot seed was never validated, because nothing proves the draw is not
@@ -525,6 +554,12 @@ public struct EarlyBootComposition {
   /// startup entries are kernel-image or caller-proven addresses rather
   /// than an architectural below-1-MiB real-mode page.
   public private(set) var x64TrampolinePage: UInt64?
+  /// The measured physical kernel-image reservation, present after its
+  /// exact extent has been bound to the immutable handoff memory map.
+  /// Revision 1 of the block carries only the base, so the kernel image's
+  /// measured geometry is what completes the ownership proof handoff
+  /// admission begins for the first 4 KiB.
+  public private(set) var kernelImageExtent: KernelImageExtent?
   /// Whether the seed words of the immutable admitted block have been
   /// proven nonzero. Validation is one-shot and changes no machine state,
   /// so it is not an IM-044 phase, but heap establishment cannot occur
@@ -942,6 +977,44 @@ public struct EarlyBootComposition {
     }
     x64TrampolinePage = physical
     return .success(())
+  }
+
+  /// Admit the kernel image's exact measured physical extent as boot
+  /// evidence. The revision-1 handoff block carries the base but no
+  /// length, so the kernel image supplies the measured length as its own
+  /// evidence; admission binds the complete extent to the same immutable
+  /// memory-map bytes handoff admission validated. Coverage may be
+  /// piecewise across sorted reserved entries, but usable-memory overlap,
+  /// overlap with another map owner or a hole is exact refusal evidence.
+  /// Validation is one-shot and inert and is therefore not an IM-044
+  /// phase; aarch64 and rv64 startup drives cannot positively prove their
+  /// direct kernel-memory entry without the artifact.
+  @unsafe public mutating func admitKernelImageExtent(
+    physicalBase: UInt64, length: UInt64,
+    map: UnsafeRawBufferPointer, at mapAddress: UInt64
+  ) -> Result<Void, EarlyBootCompositionFailure> {
+    guard let info = bootInfo else { return .failure(.ordering(.handoffNotAdmitted)) }
+    guard kernelImageExtent == nil else { return .failure(.kernelImageExtentAlreadyAdmitted) }
+    guard info.mapAddress == mapAddress else {
+      return .failure(
+        .memoryMapAddressMismatch(admitted: info.mapAddress, presented: mapAddress))
+    }
+    guard length >= 4096, validExtent(physicalBase, length: length) else {
+      return .failure(.malformedKernelImageExtent(base: physicalBase, length: length))
+    }
+    guard physicalBase == info.kernelPhysical else {
+      return .failure(
+        .kernelImageExtentBaseMismatch(admitted: info.kernelPhysical, presented: physicalBase))
+    }
+    switch bindKernelImageOwnership(
+      base: physicalBase, length: length, map: map, mapCount: info.mapCount)
+    {
+    case .failure(let failure):
+      return .failure(.kernelImageOwnership(failure))
+    case .success:
+      kernelImageExtent = KernelImageExtent(base: physicalBase, length: length)
+      return .success(())
+    }
   }
 
   /// Admit the boot entropy seed of the immutable handoff block as boot
@@ -1467,24 +1540,28 @@ public struct EarlyBootComposition {
     return validateStartupControllerAgainstInventory(controller)
   }
 
-  /// The composition refusal when a direct kernel-memory entry point lies
-  /// inside the admitted usable-memory inventory. This is the negative
-  /// ownership proof the composition can complete for aarch64 and rv64
-  /// entries: the positive proof — that the entry names kernel image
-  /// memory — needs the kernel extent the boot-information block does not
-  /// carry, but entry memory the allocator owns is never kernel memory
-  /// regardless. Pre-machine and consuming nothing, like every other
-  /// drive refusal.
+  /// The composition refusal when a direct kernel-memory entry point is
+  /// provably wrong for aarch64 or rv64 startup. Allocator memory is the
+  /// more exact negative proof because it can never be kernel memory;
+  /// outside that inventory the admitted measured-kernel extent is the
+  /// positive proof, and an entry beyond the half-open extent is exact
+  /// substitution evidence. A missing extent is exact missing-artifact
+  /// evidence. Every refusal is pre-machine and consumes nothing.
   private func startupEntryOverlapRefusal(
     entryPoint: UInt64
   ) -> EarlyBootCompositionFailure? {
-    guard let regions = usableMemoryRegions else { return nil }
-    for index in 0..<regions.count {
-      let region = regions[index]
-      guard region.length != 0, entryPoint >= region.base else { continue }
-      if entryPoint - region.base < region.length {
-        return .startupEntryInUsableMemory(entryPoint: entryPoint, regionIndex: index)
+    if let regions = usableMemoryRegions {
+      for index in 0..<regions.count {
+        let region = regions[index]
+        guard region.length != 0, entryPoint >= region.base else { continue }
+        if entryPoint - region.base < region.length {
+          return .startupEntryInUsableMemory(entryPoint: entryPoint, regionIndex: index)
+        }
       }
+    }
+    guard let kernelImageExtent else { return .kernelImageExtentNotAdmitted }
+    if !kernelImageExtent.contains(entryPoint) {
+      return .startupEntryOutsideKernelImage(entryPoint: entryPoint)
     }
     return nil
   }
@@ -1668,11 +1745,14 @@ public struct EarlyBootComposition {
   /// kernel memory, and kernel memory is never allocator-usable, so an
   /// entry inside a usable region is exact pre-machine
   /// `startupEntryInUsableMemory` evidence rather than a doorbell into
-  /// memory the allocator can hand out. Beyond that negative proof the
-  /// entry point and context remain caller evidence because they name
-  /// kernel memory the boot composition does not own, exactly as the
-  /// transaction defines them; `invoke` is the architecture's SMC
-  /// primitive taking x0 through x3 and returning the x0 result word,
+  /// memory the allocator can hand out. Outside the usable inventory the
+  /// admitted measured-kernel extent is the positive proof: an entry
+  /// beyond its half-open end is exact pre-machine
+  /// `startupEntryOutsideKernelImage` evidence, while the missing extent
+  /// artifact is `kernelImageExtentNotAdmitted`. The context remains
+  /// caller evidence exactly as the transaction defines it; `invoke` is
+  /// the architecture's SMC primitive taking x0 through x3 and returning
+  /// the x0 result word,
   /// performing exactly one secure monitor call per invocation. The
   /// evidence closures are the same non-destructive per-processor
   /// publication readers the raw drive consumes.
@@ -1728,11 +1808,13 @@ public struct EarlyBootComposition {
   /// releases the hart directly at the entry in kernel memory, and kernel
   /// memory is never allocator-usable, so an entry inside a usable region
   /// is exact pre-machine `startupEntryInUsableMemory` evidence rather
-  /// than a doorbell into memory the allocator can hand out. Beyond that
-  /// negative proof the entry point and context remain caller evidence
-  /// because they name kernel memory the boot composition does not own,
-  /// exactly as the transaction defines them; `invoke` is the
-  /// architecture's ECALL primitive taking a0, a1, a2, a6 and a7 in that
+  /// than a doorbell into memory the allocator can hand out. Outside the
+  /// usable inventory the admitted measured-kernel extent is the positive
+  /// proof: an entry beyond its half-open end is exact pre-machine
+  /// `startupEntryOutsideKernelImage` evidence, while the missing extent
+  /// artifact is `kernelImageExtentNotAdmitted`. The context remains
+  /// caller evidence exactly as the transaction defines it; `invoke` is
+  /// the architecture's ECALL primitive taking a0, a1, a2, a6 and a7 in that
   /// order and returning the a0 error word, performing exactly one ECALL
   /// per invocation. The evidence closures are the same non-destructive
   /// per-processor publication readers the raw drive consumes.
