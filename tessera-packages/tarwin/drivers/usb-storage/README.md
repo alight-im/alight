@@ -147,6 +147,33 @@ old-epoch records have no completion. Unsupported operations (including
 zero, zones and atomic writes) do not touch the disk. The block
 scheduler owns ring publication, pin retirement and client port completion.
 
+`PolledUSBStorage` is the dependency-free panic/dump-writer target. It is
+not a second runtime storage stack: constructing `PolledUSBMassStorage`
+takes over the xHCI controller after the running system is dead, resets it,
+claims firmware ownership, enumerates only a directly attached Bulk-Only
+mass-storage device on a root port, chooses its first alternate-zero BOT
+interface, and writes whole blocks with WRITE(10) or WRITE(16) followed by
+SYNCHRONIZE CACHE when the dump writer flushes. Hubs, multi-device topology
+and UAS are deliberately outside this writer: they multiply the number of
+state machines that would have to be taken down safely at panic time without
+making the boot disk's write itself more reliable. A unit that is absent,
+not direct-access, or write-protected is skipped; a write whose SCSI or USB
+outcome is unknown makes the writer fail closed rather than replaying it.
+
+The writer allocates nothing and owns no memory outside the caller's fixed,
+page-aligned work area. Pages are assigned in order to the DCBAA,
+scratchpad array, command ring, event-segment table, event ring, device
+context, input context, endpoint-zero ring, bulk-out ring, bulk-in ring,
+control descriptor buffer, CBW/CSW page and scratchpads; the remaining pages
+(up to 64 KiB) are the write buffer exposed as `transfer`. Register access,
+delay and bus-memory translation are composition protocols, so the same
+bounded logic runs against direct memory in a debug kernel and against the
+register-level simulated xHCI in tests. USB 2 and SuperSpeed root ports are
+both in scope; a SuperSpeed link that did not train is brought back with a
+warm reset and its warm-reset-change completion, not conflated with a hot
+reset's reset-change completion. All controller, transfer and device waits
+are bounded by `PolledUSBStorageLimits`.
+
 Run from this directory on macOS with QEMU installed:
 
 ```sh
@@ -165,7 +192,11 @@ geometry while writes never reach the bus, scans sparse multi-unit UAS targets
 and keeps their media separate over shared boot and ring-session logical-unit
 channels, and drives the same disk through the ring session
 transport: probe, reads and writes, a removal that detaches the transport
-and a host that stops answering. UAS is driven through the ring host at
+and a host that stops answering. The polled panic writer is exercised on
+high-speed and SuperSpeed root ports, including warm-reset recovery of an
+untrained SuperSpeed link, partition bounds, non-disk units, absence of a
+device, and enough single-block writes to wrap its transfer and event rings.
+UAS is driven through the ring host at
 SuperSpeed with streams and at high speed without them, including automatic
 sense, protocol-error recovery and removal, then the package uses a QEMU UHCI controller and USB disk for scatter
 I/O through the block rings and completion port. The separate q35 check uses translated

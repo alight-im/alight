@@ -3,13 +3,17 @@ import PackageDescription
 
 let package = Package(
   name: "USBMassStorage", platforms: [.macOS(.v26)],
-  products: [.library(name: "USBMassStorage", targets: ["USBMassStorage"])],
+  products: [
+    .library(name: "USBMassStorage", targets: ["USBMassStorage"]),
+    .library(name: "PolledUSBStorage", targets: ["PolledUSBStorage"]),
+  ],
   dependencies: [
     .package(path: "../../tarwin-block"), .package(path: "../../tarwin-ipc"),
     .package(path: "../../tarwin-device"),
     .package(path: "../usb"),
   ],
   targets: [
+    .target(name: "PolledUSBStorage", dependencies: []),
     .target(
       name: "USBMassStorage",
       dependencies: [
@@ -23,7 +27,8 @@ let package = Package(
     .testTarget(
       name: "USBMassStorageTests",
       dependencies: [
-        "USBMassStorage", .product(name: "TarwinDevice", package: "tarwin-device"),
+        "USBMassStorage", "PolledUSBStorage",
+        .product(name: "TarwinDevice", package: "tarwin-device"),
         .product(name: "TarwinIoCompletion", package: "tarwin-device"),
         .product(name: "TarwinBlock", package: "tarwin-block"),
         .product(name: "UsbHost", package: "usb"),
