@@ -1,4 +1,4 @@
-import TarwinMM
+@testable import TarwinMM
 import Testing
 
 @Test func zstdFrameRoundTripAndValidation() {
@@ -329,6 +329,33 @@ private func decodeHexBytes(_ hex: String) -> [UInt8]? {
     #expect(metadata?.codec == .lz4Reclaim)
     #expect((0..<100).allSatisfy { readBack[$0] == plaintext[$0] })
 
+    // Authentication precedes decryption: one flipped ciphertext bit is
+    // refused without touching the caller's output or retiring the only copy.
+    swapImage[17] ^= 1
+    for i in readBack.indices { readBack[i] = 0 }
+    let tamperedRead = swapImage.withUnsafeBufferPointer { image in
+      readBack.withUnsafeMutableBufferPointer { output in
+        swapReadFrame(
+          ledger: ledger, key: swapKey, slot: slot,
+          swapInput: UnsafeRawBufferPointer(image), output: output,
+          nonceScratch: nonceScratch)
+      }
+    }
+    #expect(tamperedRead == nil)
+    #expect(ledger.metadata(slot) != nil)
+    #expect((0..<100).allSatisfy { readBack[$0] == 0 })
+    swapImage[17] ^= 1
+    let repairedRead = swapImage.withUnsafeBufferPointer { image in
+      readBack.withUnsafeMutableBufferPointer { output in
+        swapReadFrame(
+          ledger: ledger, key: swapKey, slot: slot,
+          swapInput: UnsafeRawBufferPointer(image), output: output,
+          nonceScratch: nonceScratch)
+      }
+    }
+    #expect(repairedRead != nil)
+    #expect((0..<100).allSatisfy { readBack[$0] == plaintext[$0] })
+
     // Reading never retires: the frame survives until re-publication succeeds.
     let stillActive = ledger.metadata(slot) != nil
     let retired = ledger.retire(slot)
@@ -383,4 +410,26 @@ private func decodeHexBytes(_ hex: String) -> [UInt8]? {
     }
     #expect(badLogical == nil && badLength == nil)
   }
+}
+
+@Test func poly1305MatchesRFC8439Vector() {
+  let keyBytes: [UInt8] = [
+    0x85, 0xd6, 0xbe, 0x78, 0x57, 0x55, 0x6d, 0x33,
+    0x7f, 0x44, 0x52, 0xfe, 0x42, 0xd5, 0x06, 0xa8,
+    0x01, 0x03, 0x80, 0x8a, 0xfb, 0x0d, 0xb2, 0xfd,
+    0x4a, 0xbf, 0xf6, 0xaf, 0x41, 0x49, 0xf5, 0x1b,
+  ]
+  let expected: [UInt8] = [
+    0xa8, 0x06, 0x1d, 0xc1, 0x30, 0x51, 0x36, 0xc6,
+    0xc2, 0x2b, 0x8b, 0xaf, 0x0c, 0x01, 0x27, 0xa9,
+  ]
+  var key = InlineArray<32, UInt8>(repeating: 0)
+  for i in 0..<32 { key[i] = keyBytes[i] }
+  var poly = Poly1305(key: key)
+  var message = Array("Cryptographic Forum Research Group".utf8)
+  message.withUnsafeBytes { bytes in
+    poly.absorb(UnsafeRawBufferPointer(bytes))
+  }
+  let tag = poly.tag()
+  for i in 0..<16 { #expect(tag[i] == expected[i]) }
 }
