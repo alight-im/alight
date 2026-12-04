@@ -136,14 +136,16 @@ final class HostedIommuLoopbackTests: XCTestCase {
       })
     let memory = IommuLoopbackMemory(iommu: iommu, domain: domain)
     let device = try HostedBlockDevice.create(path: dir + "/iommu.img", blocks: 16)
-    let service = HostedBlockService(driver: HostedBlockDriver(device: device, dma: dma))
+    let driver = HostedBlockDriver(device: device, dma: dma)
+    let service = HostedBlockService(driver: driver)
     let slots = makeSlots(8)
     defer {
       slots.deinitialize()
       slots.deallocate()
     }
-    var queue = BlockQueue(
-      limits: schedulerLimits(device), queueCount: 1, pendingLimit: 8, depth: 4, slots: slots)!
+    var queue = makeRegisteredQueue(
+      driver: driver, queueCount: 1, pendingLimit: 8, depth: 4,
+      slots: slots)!
 
     guard let source = memory.allocate(bytes: 8192, access: .deviceRead),
       let writeList = memory.allocate(bytes: 4096, access: .deviceRead)
