@@ -284,6 +284,57 @@ private final class PressurePassHarness {
     }
   }
 
+  /// Run one unified pressure/recompression turn. The turn uses the same
+  /// production memory owner and director shape as `runPass`, with the
+  /// recompression quantum limited by the caller so continuation behavior is
+  /// exercised deterministically.
+  func runMaintenancePass(
+    state: inout VirtPressureMaintenanceState,
+    freePages: UInt64,
+    watermarks: ReclaimWatermarks,
+    freePagesAfter: UInt64,
+    recompressionBlocks: UInt32
+  ) -> VirtPressureMaintenanceReport {
+    withDirectorResult { director in
+      var revocationCursor = VirtTranslationRevocationCursor()
+      return executeVirtPressureMaintenancePass(
+        state: &state, freePages: freePages, watermarks: watermarks,
+        swapEnabled: true,
+        space: compositionPointer.pointee.objects,
+        directory: &directoryPointer.pointee,
+        thresholds: machineColdnessThresholds(),
+        frameScratch: frameScratch,
+        compressedScratch: compressedScratch,
+        nonceScratch: nonceScratch,
+        table: &tablePointer.pointee,
+        ledger: &ledgerPointer.pointee,
+        key: keyPointer.pointee,
+        swapOutput: { slot in
+          guard slot >= 0, slot < PressurePassHarness.swapSlotCount,
+            let base = swapImage.baseAddress
+          else { return nil }
+          return UnsafeMutableBufferPointer(
+            start: (base + slot * PressurePassHarness.swapStride).assumingMemoryBound(to: UInt8.self),
+            count: PressurePassHarness.swapStride)
+        },
+        purgePool: &poolPointer.pointee,
+        purgePoolSegment: poolSegment,
+        backingScratch: backingScratch,
+        unpinFilePage: { _, _ in },
+        withPoolSegment: { index, body in
+          guard index == poolSegment else { return false }
+          body(&poolPointer.pointee)
+          return true
+        },
+        director: director,
+        revocationCursor: &revocationCursor,
+        invalidate: { _ in true },
+        recompressionWorkspace: &workspacePointer.pointee,
+        recompressionBlocks: recompressionBlocks,
+        measureFreePages: { freePagesAfter })
+    }
+  }
+
   private func withDirectorResult<T>(_ body: (borrowing VirtFaultDirector) -> T) -> T {
     let shares = VirtShareIndex(records: shareRecords, state: shareState)
     let handoffs = VirtHandoffLedger(records: handoffRecords, state: handoffState)
@@ -438,6 +489,85 @@ final class VirtPressurePassTests: XCTestCase {
         harness.pageMatches(object, page: page, marker: UInt8(0x40 + page)),
         "page \(page) bytes must survive compression and swap exactly")
     }
+  }
+
+  /// Reclamation and background recompression are both aging consumers, but
+  /// they are not two aging epochs. The first unified turn halve-ages cold
+  /// compressed memory once before availability and victim selection; the next
+  /// turn continues the full one-owner conversion quantum without aging again,
+  /// so the second replacement carries the same inherited age as the first.
+  func testPressureMaintenanceSharesOneAgingEpochAndContinuationDoesNotAgeAgain() {
+    guard let harness = PressurePassHarness(), let marks = passWatermarks() else {
+      return XCTFail("fixture")
+    }
+    guard let object = harness.space.create(kind: .anonymous, pages: 2) else {
+      return XCTFail("create")
+    }
+    for page in 0..<2 {
+      XCTAssertTrue(harness.writePage(object, page: page, marker: UInt8(0x60 + page)))
+    }
+
+    let compressionMemory = UnsafeMutablePointer<UInt8>.allocate(capacity: 4096)
+    defer { compressionMemory.deallocate() }
+    let compressionScratch = UnsafeMutableBufferPointer(start: compressionMemory, count: 4096)
+    for page in 0..<2 {
+      XCTAssertTrue(
+        harness.space.compressPage(
+          object, page: page, tagged: false, scratch: compressionScratch,
+          pool: &harness.poolPointer.pointee, table: &harness.tablePointer.pointee))
+    }
+    guard let source0 = harness.space.compressedReference(object, page: 0),
+      let source1 = harness.space.compressedReference(object, page: 1)
+    else { return XCTFail("compressed sources") }
+
+    for _ in 0..<6 {
+      _ = executeCompressedSegmentAgingEpoch(
+        segment: &harness.poolPointer.pointee,
+        segmentIndex: harness.poolSegment,
+        directory: &harness.directoryPointer.pointee)
+    }
+    guard let ageBefore0 = harness.poolPointer.pointee.accessAge(source0),
+      let ageBefore1 = harness.poolPointer.pointee.accessAge(source1)
+    else { return XCTFail("source ages") }
+    XCTAssertEqual(ageBefore0, ageBefore1)
+
+    var state = VirtPressureMaintenanceState()
+    let first = harness.runMaintenancePass(
+      state: &state, freePages: 10, watermarks: marks,
+      freePagesAfter: 10, recompressionBlocks: 1)
+
+    XCTAssertTrue(first.reclaim.ranAgingEpoch)
+    XCTAssertEqual(first.reclaim.plan.goal, 0)
+    XCTAssertEqual(first.reclaim.outcome.produced, 0)
+    XCTAssertEqual(first.recompression?.cause, .agingEpoch)
+    XCTAssertEqual(first.recompression?.aging?.segmentsAged, 1)
+    XCTAssertEqual(first.recompression?.pass.recompressed, 1)
+    XCTAssertTrue(state.recompressionContinuationPending)
+
+    let second = harness.runMaintenancePass(
+      state: &state, freePages: 10, watermarks: marks,
+      freePagesAfter: 10, recompressionBlocks: 1)
+
+    XCTAssertFalse(second.reclaim.ranAgingEpoch)
+    XCTAssertEqual(second.recompression?.cause, .continuation)
+    XCTAssertNil(second.recompression?.aging)
+    XCTAssertEqual(second.recompression?.pass.recompressed, 1)
+
+    guard let replacement0 = harness.space.compressedReference(object, page: 0),
+      let replacement1 = harness.space.compressedReference(object, page: 1)
+    else { return XCTFail("replacements") }
+    XCTAssertNotEqual(replacement0, source0)
+    XCTAssertNotEqual(replacement1, source1)
+    XCTAssertEqual(harness.poolPointer.pointee.codec(replacement0), .zstdLevel1Background)
+    XCTAssertEqual(harness.poolPointer.pointee.codec(replacement1), .zstdLevel1Background)
+
+    // Six pre-pass epochs left both sources at the same age. The unified
+    // pass's one additional epoch halves that age once; continuation of the
+    // conversion debt is not another epoch, so both replacements inherit the
+    // same age. A second halving here would be observable as a lower age.
+    let expectedAge = ageBefore0 / 2
+    XCTAssertEqual(harness.poolPointer.pointee.accessAge(replacement0), expectedAge)
+    XCTAssertEqual(harness.poolPointer.pointee.accessAge(replacement1), expectedAge)
   }
 
   /// An idle pass above the target owes nothing: no aging-independent work,

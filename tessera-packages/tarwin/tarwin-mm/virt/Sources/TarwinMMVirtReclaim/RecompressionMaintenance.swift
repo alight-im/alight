@@ -126,7 +126,7 @@ public struct VirtRecompressionMaintenanceReport: Equatable, Sendable {
 /// 4. if pool aging names a segment the composition does not hold, no victim
 ///    pass runs. Aging already performed cannot be rolled back, but using its
 ///    partial directory evidence for mutation would hide the invariant break.
-public func executeVirtRecompressionMaintenance<H: MatchTable>(
+func executeVirtRecompressionMaintenanceWithAging<H: MatchTable>(
   state: inout VirtRecompressionMaintenanceState,
   space: borrowing MemoryObjectSpace,
   directory: inout CompressedPoolDirectory,
@@ -138,12 +138,13 @@ public func executeVirtRecompressionMaintenance<H: MatchTable>(
   withPoolSegment: PoolSegmentAccess,
   director: borrowing VirtFaultDirector,
   revocationCursor: inout VirtTranslationRevocationCursor,
-  invalidate: (VirtShareEntry) -> Bool
+  invalidate: (VirtShareEntry) -> Bool,
+  preaged: PoolCompressedAgingReport?
 ) -> VirtRecompressionMaintenanceReport? {
   guard let cause = state.beginPass() else { return nil }
   var aging: PoolCompressedAgingReport? = nil
   if cause == .agingEpoch {
-    aging = executePoolAgingEpoch(
+    aging = preaged ?? executePoolAgingEpoch(
       space: space, directory: &directory, withPoolSegment: withPoolSegment)
   }
   var report = VirtRecompressionMaintenanceReport(cause: cause, aging: aging)
@@ -162,4 +163,32 @@ public func executeVirtRecompressionMaintenance<H: MatchTable>(
   state.finishPass(workRemains: workRemains)
   report.continuationPending = workRemains
   return report
+}
+
+/// Execute one due background-recompression maintenance turn, or nil when the
+/// state owes neither aging nor continuation. This is the independent-entry
+/// form: consuming an aging notice performs the physical resident+pool aging
+/// epoch here. The pressure-maintenance composition uses the internal
+/// pre-aged form above so one clock-opened epoch is shared with reclamation
+/// availability rather than halved once for the ladder and again for victim
+/// selection.
+public func executeVirtRecompressionMaintenance<H: MatchTable>(
+  state: inout VirtRecompressionMaintenanceState,
+  space: borrowing MemoryObjectSpace,
+  directory: inout CompressedPoolDirectory,
+  thresholds: ColdnessThresholds,
+  blocks: UInt32 = compactorPassBudget(),
+  scratch: UnsafeMutableBufferPointer<UInt8>,
+  table: inout H,
+  workspace: inout ZstdWorkspace,
+  withPoolSegment: PoolSegmentAccess,
+  director: borrowing VirtFaultDirector,
+  revocationCursor: inout VirtTranslationRevocationCursor,
+  invalidate: (VirtShareEntry) -> Bool
+) -> VirtRecompressionMaintenanceReport? {
+  executeVirtRecompressionMaintenanceWithAging(
+    state: &state, space: space, directory: &directory, thresholds: thresholds,
+    blocks: blocks, scratch: scratch, table: &table, workspace: &workspace,
+    withPoolSegment: withPoolSegment, director: director,
+    revocationCursor: &revocationCursor, invalidate: invalidate, preaged: nil)
 }
