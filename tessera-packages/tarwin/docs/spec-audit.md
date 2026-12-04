@@ -1,5 +1,97 @@
 # Tarwin specification audit
 
+Documentation fold at 18539: fold the Tarwin-affecting landed changes of
+18510 to 18539. They are 18513 (release reproducibility validation carries
+vetted build-plugin input paths in the staged input closure, so inputs that
+can influence a build plugin are part of the verified release evidence rather
+than ambient checkout state; sections 34 and 36), 18514 (default-branch
+validation dispatches publish the full-validation checkpoint evidence the
+cadence logic consults, with the artifact wiring itself checked so a missing
+retry or upload path cannot silently degrade later full-matrix decisions;
+validation infrastructure rather than machine behavior; section 34), 18517
+(the rv64 wired-interrupt probe now proves device MSI serialization on
+QEMU's real Advanced Interrupt Architecture machine model: a contiguous
+four-vector device run writes the exact IMSIC address/data pairs into the
+supervisor interrupt file and is claimed in architectural identity order,
+beside the existing genmsi synchronization, edge injection, priority,
+threshold, enable-bit and real-time-clock evidence. This is emulator
+machine-code evidence, not physical interrupt-controller acceptance;
+sections 18 and 34), 18518 (removable GPT scanning validates exact geometry
+before publishing partition ranges: the protective entry covers exactly the
+medium's protective extent, the backup header is the final sector, entry
+count and power-of-two entry width stay in the admitted bounds, the
+entry-array footprint reserves at least 16 KiB, primary and backup arrays
+are confined outside usable space, and malformed GPT never falls through to
+whole-media bytes; sections 20 and 34), 18521 (hosted conformance gains
+production probe verifier and hook rows: positive coverage admits exact
+sequence, branch and bounded-loop costs at the instruction bound, pins image
+and maps before publication and releases only after drain; negative coverage
+refuses one-past-bound, overflowing or malformed cost, resource, hook,
+image, token, map, CPU, quota, verification, publication and live-attach
+shapes with pins returned; hook coverage separates observing and filter
+effects, verdict families, redirect resolution, exact-cost completion,
+over-cost and backwards-meter refusal, claim/arm/hit/drain ownership,
+rejected hits, wrong-family contexts and drain-held ownership. These are
+hosted development rows over production probe machinery, not completion of
+the acceptance catalog or of signed native-image compiler evidence;
+sections 27 and 34), 18522 (TVMM composes authenticated live-migration
+endpoints over the session lockstep, TVMA authentication and byte-stream
+framers: memory, stopped-state and control output is complete authenticated
+envelopes, control input is accepted at arbitrary chunk boundaries with
+earlier complete envelopes remaining exact migration facts, reconnecting
+input preserves sequence and positions evidence, commit/abort mutation is
+paired with the authenticated record that carries it, retransmission is
+grounded in the newest positions record and destination input is routed only
+after authentication. Socket establishment, peer identity and key
+provisioning remain outside the endpoint; sections 24 and 34), 18523
+(BR-001, copied centrally: boot resource creation is one atomic
+fixed-population edge. The ten privileged Resource objects are constructed
+in kind-number order, registered by exact never-reused identity, sealed only
+after all ten exist and rolled back in reverse order on refusal while
+pre-existing registrations remain untouched; sections 9 and 34), 18524
+(the root platform gate can be scoped with `TARWIN_GATE_SELECT`, whose
+comma-separated case-insensitive substrings match recorded gate names.
+Deselected gates are accounted separately from executed, failed and
+equipment-skipped gates, so a scoped green run remains visibly scoped and
+never reads as a full root-gate pass; validation infrastructure, section
+34), 18526 (the conformance build is repaired for the tarboot SoC placement
+`pageSize` parameter; harness integrity only, not production behavior;
+section 34), 18527 (BO-142, copied centrally: the aarch64 PSCI and rv64
+SBI transport-specific startup drives bind the secondary kernel entry point
+against the admitted usable-memory inventory before any monitor call or
+ECALL. Kernel memory is never allocator-usable, so an entry inside a usable
+region is exact pre-machine `startupEntryInUsableMemory` evidence; the
+half-open exact end is outside the inventory, while positive kernel-image
+containment remains caller evidence because the handoff carries no kernel
+extent. The refusal follows transport and mechanism validation, precedes
+consumption and never reaches the machine; sections 5, 6 and 34), 18532
+(raw-SoC handoff ownership closes outward-rounding overflow: expanding an
+unaligned handoff object to whole pages cannot wrap and claim the physical
+address space, and an unrepresentable rounded end is invalid memory-layout
+evidence before authentication or measurement; section 6), 18537 (USB mass
+storage serves multi-LUN devices over one session. Bulk-Only units are
+scanned through the exact GET MAX LUN answer, UAS units through REPORT LUNS
+over logical-unit channels, direct-access and optical units each become a
+`USBDisk`, and the serialized SCSI contract keeps one command on the wire
+across the interface. UAS lanes use transport-owned tags so a late answer
+after cancellation cannot alias a later command; SuperSpeed uses streams
+and posted tagged data, USB 2 honours READ_READY and WRITE_READY, and
+recovery cancels the pipes, waits for region-writing completions, clears
+halts and performs a logical-unit reset. Host, ring-host, xHCI-model and
+QEMU evidence only, not a native DeviceKit launch or physical USB test;
+sections 19, 20 and 34), and 18539 (macOS hosted event timers never fire
+before their absolute nanosecond deadline: conversion chooses the first
+host tick that does not start before the deadline, repeating timers stay
+anchored to the first deadline, are rearmed at absolute Mach deadlines and
+count missed intervals without drift. This is hosted user-mode timing
+evidence, not native timer-hardware acceptance; sections 17 and 34).
+
+None of these changes moves the release state. The range strengthens exact
+boot-ownership, removable-media, probe, migration, object-publication,
+interrupt, storage, hosted-timing and validation evidence, but it is not
+native hardware acceptance, not completion of the section 34 suites or
+performance gates and not a W0-W12 milestone exit.
+
 Documentation fold at 18509: fold the Tarwin-affecting landed changes of
 18487 to 18509. They are 18489 (rv64 IMSIC device MSI routing serializes
 every vector exactly: one contiguous identity run remains inside the

@@ -110,13 +110,33 @@ Run it as:
 sh platform-tests.sh
 ```
 
+A full run is the default and is the only form that can be read as the root
+integration gate. For scoped integration evidence, `TARWIN_GATE_SELECT` takes
+a comma-separated list of case-insensitive substrings matched against each
+gate's recorded name: the script path for script gates and `swift suite
+<package path>` for host suites. For example:
+
+```sh
+TARWIN_GATE_SELECT=boot-tests sh platform-tests.sh
+TARWIN_GATE_SELECT='tarwin-arch-rv64,packaging' sh platform-tests.sh
+```
+
+Whitespace at the edges of a selector is list formatting; spaces inside the
+selector are significant because gate names themselves contain spaces. A
+deselected gate is neither executed nor treated as missing equipment: it is
+recorded separately in the closing count as deselected by the operator, so a
+green scoped run can never be mistaken for a green full run. Host-equipment
+probing still happens first where a gate performs it, and selection does not
+turn a failure, skip or deselection into a pass.
+
 This is an integration gate, not the normal inner loop for a one-package
 change. While iterating, run the narrow test filter for the behavior changed;
-use the root gate when integration evidence is required or when nothing else
-remains unblocked. The script detects machine-local equipment itself. Missing
-QEMU, `timeout`, Embedded Swift target support, LLVM object tools, firmware,
-LLDB, `swtpm`, Metal or the compile queue is reported as missing harness
-evidence for that probe rather than as proof of success or failure.
+use the root gate, scoped when appropriate, when integration evidence is
+required or when nothing else remains unblocked. The script detects
+machine-local equipment itself. Missing QEMU, `timeout`, Embedded Swift
+target support, LLVM object tools, firmware, LLDB, `swtpm`, Metal or the
+compile queue is reported as missing harness evidence for that probe rather
+than as proof of success or failure.
 
 The gate's verdicts are independent evidence. It deliberately does not fail
 fast: every executed script, compile gate and Swift suite is recorded once,
@@ -166,6 +186,7 @@ Important harness variables are:
 | --- | --- |
 | `EMBEDDED_SWIFTC` | Compiler used for Embedded Swift freestanding targets when the default `swiftc` is not the intended one |
 | `TARWIN_SWIFTQ` | Queue command when it is not `swiftq` on `PATH` |
+| `TARWIN_GATE_SELECT` | Optional comma-separated case-insensitive substrings selecting root integration gates by recorded name; deselected gates are reported separately |
 | `QEMU_FIRMWARE` | QEMU firmware data directory; the harness derives per-ISA EDK II image paths from its layout |
 | `EDK2_CODE`, `EDK2_VARS` | Explicit EDK II code/variable-store images when `QEMU_FIRMWARE` does not supply the pair |
 | `SECURE_FIRMWARE_RV64`, `SECURE_FIRMWARE_RV64_VARS` | Secure-Boot-capable rv64 firmware and variable-store template, which QEMU's stock rv64 firmware does not provide |
