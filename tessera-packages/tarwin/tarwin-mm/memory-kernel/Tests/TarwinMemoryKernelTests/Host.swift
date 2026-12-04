@@ -104,6 +104,9 @@ extension Host.Machine: MemoryPressureHost {
     return true
   }
   func reclamationWaitInterrupted() -> Bool { host.pressureLog.interrupted }
+  func collectMemoryAccesses() -> Bool {
+    host.memory.pointee.collectMemoryAccesses(translations: host.translations)
+  }
   func panicOnlySystemCriticalProcessesRemain() -> Never {
     fatalError("only system-critical processes remain")
   }
@@ -135,10 +138,10 @@ struct PlainFormat: TranslationFormat {
     guard !grouped, leaf.cachePolicy == .writeBack, !leaf.tagged else { return 0 }
     switch depth {
     case 0:
-      return leaf.physical | 1 | (leaf.writable ? 4 : 0) | (leaf.executable ? 8 : 0)
+      return leaf.physical | 1 | (leaf.writable ? 4 : 0) | (leaf.executable ? 8 : 0) | 0x200
     case 1:
       guard leaf.physical & (2 * 1024 * 1024 - 1) == 0 else { return 0 }
-      return leaf.physical | 1 | 0x10 | (leaf.writable ? 4 : 0) | (leaf.executable ? 8 : 0)
+      return leaf.physical | 1 | 0x10 | (leaf.writable ? 4 : 0) | (leaf.executable ? 8 : 0) | 0x200
     default: return 0
     }
   }
@@ -150,8 +153,11 @@ struct PlainFormat: TranslationFormat {
         cachePolicy: .writeBack, tagged: false), false
     )
   }
+  func leafAccessed(_ entry: UInt64, depth: Int) -> Bool { entry & 0x200 != 0 }
+  func clearingLeafAccess(_ entry: UInt64, depth: Int) -> UInt64 { entry & ~UInt64(0x200) }
+
   func replacementNeedsBreak(old: UInt64, new: UInt64, depth: Int) -> Bool {
-    (old ^ new) & ~UInt64(4 | 8) != 0
+    (old ^ new) & ~UInt64(4 | 8 | 0x200) != 0
   }
 }
 

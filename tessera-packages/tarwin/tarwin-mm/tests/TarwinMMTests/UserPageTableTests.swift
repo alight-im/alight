@@ -43,6 +43,7 @@ private struct PlainFormat: TranslationFormat {
     if grouped { entry |= 16 }
     if leaf.tagged { entry |= 32 }
     entry |= UInt64(leaf.cachePolicy.rawValue) << 6
+    entry |= 0x200
     return entry
   }
 
@@ -57,8 +58,11 @@ private struct PlainFormat: TranslationFormat {
     )
   }
 
+  func leafAccessed(_ entry: UInt64, depth: Int) -> Bool { entry & 0x200 != 0 }
+  func clearingLeafAccess(_ entry: UInt64, depth: Int) -> UInt64 { entry & ~UInt64(0x200) }
+
   func replacementNeedsBreak(old: UInt64, new: UInt64, depth: Int) -> Bool {
-    (old ^ new) & ~UInt64(4 | 8) != 0
+    (old ^ new) & ~UInt64(4 | 8 | 0x200) != 0
   }
 }
 
@@ -713,5 +717,40 @@ private struct Generator {
   memory.refuseStores = true
   #expect(!table.adoptKernelHalf(memory: &memory) { _ in 0x7000_0003 })
   memory.refuseStores = false
+  _ = table.destroy(memory: &memory)
+}
+
+@Test func userPageTableCollectsAndClearsHardwareAccessEvidence() {
+  var memory = TableMemory()
+  var table = UserPageTable(format: PlainFormat(), memory: &memory)!
+  #expect(table.publish(virtual: userBase, leaf: page(0x8000_0000), memory: &memory) == .done)
+  #expect(
+    table.publish(virtual: userBase + 4096, leaf: page(0x8000_1000, write: true), memory: &memory)
+      == .done)
+  memory.invalidations.removeAll()
+
+  var visited: [(physical: UInt64, size: UInt64)] = []
+  let firstScan = table.clearAccessedLeaves(memory: &memory, visit: { _, physical, size in
+    visited.append((physical, size))
+  })
+  #expect(firstScan == .done)
+  #expect(visited.map { $0.physical } == [0x8000_0000, 0x8000_1000])
+  #expect(visited.allSatisfy { $0.size == 4096 })
+  // Clearing access evidence weakens what a walker may use, so the scan
+  // completes one invalidation before the table is trusted for the epoch.
+  #expect(memory.invalidations == [Invalidation(base: 0, size: UInt64(1) << 47, tables: false)])
+  settled(memory)
+
+  // The evidence is clear until hardware (or the access-fault republication
+  // path) sets it again: a second scan of the same epoch visits nothing.
+  visited.removeAll()
+  let secondScan = table.clearAccessedLeaves(memory: &memory, visit: { _, physical, size in
+    visited.append((physical, size))
+  })
+  #expect(secondScan == .unchanged)
+  #expect(visited.isEmpty)
+  #expect(memory.invalidations.count == 1)
+  settled(memory)
+
   _ = table.destroy(memory: &memory)
 }

@@ -213,6 +213,37 @@ public struct UserTranslations<Format: TranslationFormat>: ~Copyable {
     return result
   }
 
+  // MARK: Access aging
+
+  /// Collect the hardware access evidence of the whole address space into
+  /// the object space's frame ages, clearing it for the next epoch. The
+  /// scan sees what no fault or kernel copy sees: user accesses satisfied
+  /// entirely by the processor's walk. Base pages of one accessed large
+  /// translation are all touched, because the architecture's evidence does
+  /// not say which part of the translation was used. The virtual mapping —
+  /// not the physical address — decides the object page, so a file lease or
+  /// other backing outside the object pool cannot be mistaken for an
+  /// anonymous frame that happens to lie at the same physical offset.
+  public mutating func collectAccessedFrames<Memory: TranslationTableMemory & ~Copyable>(
+    objects: borrowing MemoryObjectSpace, addressSpace: borrowing UserAddressSpace,
+    memory: inout Memory
+  ) -> TranslationEditResult {
+    guard objects.pageSize == Int(pageSize), addressSpace.pageSize == pageSize else {
+      return .invalid
+    }
+    let pageSize = self.pageSize
+    return table.clearAccessedLeaves(memory: &memory) { virtual, _, size in
+      var address = virtual
+      let end = virtual + size
+      while address < end {
+        if let info = addressSpace.lookup(address, write: false, execute: false) {
+          _ = objects.noteAccess(info.object, page: Int(info.objectOffset / pageSize))
+        }
+        address += pageSize
+      }
+    }
+  }
+
   // MARK: Pages of an object
 
   /// Take away this address space's translations of `pageRange` of

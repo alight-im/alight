@@ -22,6 +22,14 @@ public protocol KernelAddressTranslations {
   func settle(
     slot: Int, _ outcome: PageFaultOutcome, objects: borrowing MemoryObjectSpace
   ) -> PageFaultDisposition
+  /// Collect the access evidence hardware left in the address space's
+  /// tables into the object space, clearing it for the next aging epoch.
+  /// `.unchanged` is correct where the address space has no processor-walked
+  /// tables. `.refused` means the tables cannot be trusted.
+  @_semantics("tarwin.context.any")
+  func collectAccessed(
+    slot: Int, objects: borrowing MemoryObjectSpace, addressSpace: borrowing UserAddressSpace
+  ) -> TranslationEditResult
   /// The address space has no mapping left and none of its threads will
   /// run again: invalidate its whole context and release its tables.
   @_semantics("tarwin.context.any")
@@ -51,6 +59,12 @@ public struct NoAddressTranslations: KernelAddressTranslations {
     case .kernelPanic(let panic): return .kernelPanic(panic)
     case .publish: return .tablesRefused
     }
+  }
+  @_semantics("tarwin.context.any")
+  public func collectAccessed(
+    slot: Int, objects: borrowing MemoryObjectSpace, addressSpace: borrowing UserAddressSpace
+  ) -> TranslationEditResult {
+    .unchanged
   }
   @_semantics("tarwin.context.any")
   public func addressSpaceEnded(slot: Int) {}
@@ -160,6 +174,18 @@ public struct KernelTranslationSpace<
   /// (section 13.13).
   @_semantics("tarwin.context.any")
   public func tableBytes(slot: Int) -> UInt64 { attached(slot) ? translations[slot].tableBytes : 0 }
+
+  /// Collect and clear hardware access evidence of the address space's
+  /// tables, touching the object-space frames it names. `.unchanged` when
+  /// the slot has no tables or no leaf carried evidence.
+  @_semantics("tarwin.context.any")
+  public func collectAccessed(
+    slot: Int, objects: borrowing MemoryObjectSpace, addressSpace: borrowing UserAddressSpace
+  ) -> TranslationEditResult {
+    guard attached(slot) else { return .unchanged }
+    return translations[slot].collectAccessedFrames(
+      objects: objects, addressSpace: addressSpace, memory: &tables[slot])
+  }
 
   /// What the tables of the address space translate `address` to.
   @_semantics("tarwin.context.any")

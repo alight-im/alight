@@ -191,12 +191,13 @@ private func nextBoot(_ world: InstallWorld, _ trains: [TrainFixture]) -> (BootS
     #expect(world.slots.configuration == pendingInB)
   }
 
-  @Test func aSystemTwoTrainsBehindItsImageIsNotActivatedLive() {
-    // Without the record of the first activation the second train's "no
-    // change" compares with a train that is not the one running.
+  @Test func aSystemBehindInTrainsButRunningTheSameKernelActivatesLive() {
+    // The second train's record compares with the first, but the kernel and
+    // table digests are the running system's own evidence: all three trains
+    // carry the same interface here, so there is no kernel to reboot into.
     let first = makeFixture(kernelChanged: false)
     let second = makeFollowing(first, running: first.running, kernelChanged: false)
-    #expect(updatePath(manifest: second.decoded, running: first.running) == .softReboot)
+    #expect(updatePath(manifest: second.decoded, running: first.running) == .liveActivation)
     var running = first.running
     running.activated(first.decoded)
     #expect(updatePath(manifest: second.decoded, running: running) == .liveActivation)

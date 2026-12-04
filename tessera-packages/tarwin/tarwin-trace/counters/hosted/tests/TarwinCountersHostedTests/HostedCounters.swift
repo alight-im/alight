@@ -31,6 +31,37 @@ import Testing
   #expect(rig.samples.values.isEmpty)
 }
 
+@Test func theHostedInstructionMeterCountsKernelExecutionAndKeepsItsCounterFromSessions() throws {
+  let rig = try Rig(counters: [try counter(48), try counter(48)])
+  let instructions = try selection(.instructions)
+  let cycles = try selection(.cycles)
+  rig.machine.run(cpu: 0) {
+    #expect(rig.counters.hasInstructionMeter == false)
+    #expect(rig.counters.readInstructionMeter() == 0)
+    rig.machine.execute(HostedExecution(instructions: 900), origin: .kernel)
+    #expect(rig.counters.readInstructionMeter() == 0)
+    #expect(rig.counters.armInstructionMeter())
+    #expect(rig.counters.hasInstructionMeter)
+    #expect(rig.counters.armInstructionMeter() == false)
+    let before = rig.counters.readInstructionMeter()
+    rig.machine.execute(HostedExecution(instructions: 700), origin: .user)
+    #expect(rig.counters.readInstructionMeter() == before)
+    rig.machine.execute(HostedExecution(instructions: 400), origin: .kernel)
+    #expect(rig.counters.readInstructionMeter() - before == 400)
+
+    // Two hardware counters exist; the meter holds one boot claim, so exactly
+    // one session can be scheduled at a time.
+    rig.counters.switched(thread: 3, process: 1)
+    let first = rig.counters.start(.thread, target: 3, instructions)
+    let second = rig.counters.start(.thread, target: 3, cycles)
+    #expect(first != 0)
+    #expect(second != 0)
+    #expect(rig.counters.scheduledCount == 1)
+    #expect(rig.counters.stop(first) != nil)
+    #expect(rig.counters.stop(second) != nil)
+  }
+}
+
 @Test func aCountingSessionOnANarrowCounterIsExactAcrossItsWraps() throws {
   let rig = try Rig(counters: [try counter(32)])
   let chosen = try selection(.cycles)

@@ -89,7 +89,7 @@ final class ProcessImageInstallBenchmarks: XCTestCase {
     try protected.machine.run(cpu: 0) {
       let process = try InstallProcess(kernel, in: protected)
       guard case .loaded = process.launch(executable).load else { return XCTFail("launch") }
-      XCTAssertTrue(process.layout.pointee.reserveSurplus())
+      XCTAssertTrue(process.layout.pointee.hasSurplus)
       for _ in 0..<threads { process.state.addThread() }
       let made = process.loadLater("LateTLSPlugin")
       guard case .loaded = made.load else { return XCTFail("late load") }

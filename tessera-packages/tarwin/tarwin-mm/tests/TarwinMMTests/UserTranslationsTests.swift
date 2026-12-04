@@ -31,7 +31,7 @@ private struct JoinFormat: TranslationFormat {
     if leaf.executable { entry |= 8 }
     if grouped { entry |= 16 }
     if leaf.tagged { entry |= 32 }
-    return entry | UInt64(leaf.cachePolicy.rawValue) << 6
+    return entry | UInt64(leaf.cachePolicy.rawValue) << 6 | 0x200
   }
   func decode(_ entry: UInt64, depth: Int, index: Int) -> (leaf: TranslationLeaf, grouped: Bool)? {
     guard kind(entry, depth: depth) == .leaf,
@@ -43,8 +43,11 @@ private struct JoinFormat: TranslationFormat {
         cachePolicy: policy, tagged: entry & 32 != 0), entry & 16 != 0
     )
   }
+  func leafAccessed(_ entry: UInt64, depth: Int) -> Bool { entry & 0x200 != 0 }
+  func clearingLeafAccess(_ entry: UInt64, depth: Int) -> UInt64 { entry & ~UInt64(0x200) }
+
   func replacementNeedsBreak(old: UInt64, new: UInt64, depth: Int) -> Bool {
-    (old ^ new) & ~UInt64(4 | 8) != 0
+    (old ^ new) & ~UInt64(4 | 8 | 0x200) != 0
   }
 }
 
@@ -642,4 +645,73 @@ private func reclaim(
   let few = cost(bystanders: 4)
   let many = cost(bystanders: 1500)
   #expect(few > 0 && many == few)
+}
+
+/// Set the test format's access bit on the leaf that translates `physical`,
+/// as hardware does when a processor uses that translation.
+private func markAccessed(_ tables: inout JoinTables, physical: UInt64) -> Bool {
+  for table in tables.tables.keys {
+    guard var entries = tables.tables[table] else { continue }
+    for index in entries.indices
+    where entries[index] & 1 != 0 && entries[index] & ~UInt64(0xFFF) == physical {
+      entries[index] |= 0x200
+      tables.tables[table] = entries
+      return true
+    }
+  }
+  return false
+}
+
+@Test func accessAgingSeesUsesSatisfiedByHardwareWalkedTranslations() {
+  let world = JoinWorld(frames: 8, objectCount: 2, pageCapacity: 4)
+  world.run { memory, user, translations, tables, pool in
+    guard let data = memory.create(kind: .anonymous, pages: 4),
+      let base = user.map(
+        space: memory, object: data, objectOffset: 0, size: 4 * 4096, fixedBase: nil,
+        dynamicBase: joinBase, protection: .readWrite, writeRight: true, executeRight: false)
+    else {
+      Issue.record("setup")
+      return
+    }
+    for page in 0..<4 {
+      #expect(
+        world.fault(user, memory, &translations, &tables, &pool, base + UInt64(page * 4096), .write)
+          == .resume)
+    }
+
+    // Publishing is itself an access. The first epoch scan collects that
+    // evidence and clears every leaf; a repeated scan has nothing to collect.
+    let initialScan = translations.collectAccessedFrames(objects: memory, addressSpace: user, memory: &tables)
+    let repeatedScan = translations.collectAccessedFrames(objects: memory, addressSpace: user, memory: &tables)
+    #expect(initialScan == .done)
+    #expect(repeatedScan == .unchanged)
+    memory.ageResidentPages()
+
+    // Hardware then uses only page 1 through the already-published tables.
+    guard let translation = memory.translationFrame(data, page: 1),
+      case .frame(let position) = translation.location
+    else {
+      Issue.record("resident frame")
+      return
+    }
+    let physical = frameBase + UInt64(position) * 4096
+    #expect(markAccessed(&tables, physical: physical))
+    let accessScan = translations.collectAccessedFrames(objects: memory, addressSpace: user, memory: &tables)
+    let repeatedAccessScan = translations.collectAccessedFrames(objects: memory, addressSpace: user, memory: &tables)
+    #expect(accessScan == .done)
+    #expect(repeatedAccessScan == .unchanged)
+
+    // Three epochs cool an untouched page from 127 to 15 but the used page
+    // only from 255 to 31. Cold-page selection must therefore pass over the
+    // hardware-used page and choose one of the untouched pages.
+    memory.ageResidentPages()
+    memory.ageResidentPages()
+    memory.ageResidentPages()
+    guard let candidate = memory.compressionCandidate(coldThreshold: 15) else {
+      Issue.record("cold candidate missing")
+      return
+    }
+    #expect(candidate.handle == data)
+    #expect(candidate.page != 1)
+  }
 }

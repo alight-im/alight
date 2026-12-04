@@ -91,6 +91,24 @@ public final class HostedCounters: @unchecked Sendable {
     set.active = false
   }
 
+  /// Claim this CPU's probe instruction meter (§27.2 rule 2, OB-093).
+  /// The composing kernel calls it once when the CPU's counters are started;
+  /// false means the unit has no spare instructions counter and no probe may
+  /// be attached on this machine.
+  @discardableResult
+  public func armInstructionMeter() -> Bool {
+    onCurrent { $0.armInstructionMeter() } ?? false
+  }
+
+  /// Whether the calling CPU's probe instruction meter is armed.
+  public var hasInstructionMeter: Bool { onCurrent { $0.hasInstructionMeter } ?? false }
+
+  /// The calling CPU's widened retired-kernel-instruction count, for an
+  /// observation platform's `retiredInstructions`.
+  public func readInstructionMeter() -> UInt64 {
+    onCurrent { $0.readInstructionMeter() } ?? 0
+  }
+
   /// Starts a session; zero when it cannot be started. A system session
   /// counts on the other CPUs from their next tick or switch.
   public func start(_ scope: CounterTargetScope, target: UInt64, _ selection: CounterSelection) -> UInt64 {

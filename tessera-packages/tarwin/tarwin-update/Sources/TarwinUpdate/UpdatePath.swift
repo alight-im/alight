@@ -62,15 +62,15 @@ public enum UpdatePath: Equatable, Sendable {
 ///
 /// Firmware or `tarboot` changes always reboot through firmware. The system
 /// image is activated live only when the train records no kernel or
-/// system-call-table change, the running train is the one that record
-/// compares against, and the running kernel and table are bit-for-bit the
-/// train's. A soft reboot needs the new kernel to accept a boot information
+/// system-call-table change and the running kernel and table are bit-for-bit
+/// the train's; the digests decide whether an update that skipped trains
+/// still runs the same kernel. A soft reboot needs the new kernel to accept a
+/// boot information
 /// block produced by the running one (§33.4), which names the train that
 /// kernel was built for.
 public func updatePath(manifest: TrainManifest, running: RunningSystem) -> UpdatePath {
   if manifest.firmwareChanged || manifest.tarbootChanged { return .fullReboot }
-  if !manifest.kernelChanged, let previous = manifest.previousTrain, previous == running.train,
-    manifest.kernelDigest == running.kernelDigest,
+  if !manifest.kernelChanged, manifest.kernelDigest == running.kernelDigest,
     manifest.systemCallTable == running.systemCallTable
   {
     return .liveActivation

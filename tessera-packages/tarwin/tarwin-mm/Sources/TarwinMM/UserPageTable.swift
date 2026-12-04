@@ -82,6 +82,18 @@ public protocol TranslationFormat {
   /// go through an invalid entry and a completed invalidation, because the
   /// two may never be usable at once.
   func replacementNeedsBreak(old: UInt64, new: UInt64, depth: Int) -> Bool
+  /// Whether a leaf entry's hardware access evidence is set (x64 and rv64's
+  /// accessed bit, aarch64's access flag). Only meaningful when `kind` says
+  /// the entry is a leaf. The bit is set when the leaf is published: the
+  /// fault itself is an access. Thereafter hardware, or a hart that faults
+  /// instead of updating it and whose fault republishes the leaf, is the
+  /// evidence the aging scan collects.
+  func leafAccessed(_ entry: UInt64, depth: Int) -> Bool
+  /// The same leaf entry with only its access evidence clear. Every other
+  /// bit — the translation, permissions, memory type, tag bit, software
+  /// bits and the architecture's reserved or implemented bits — is kept.
+  /// The result must differ from `entry` whenever `leafAccessed` is true.
+  func clearingLeafAccess(_ entry: UInt64, depth: Int) -> UInt64
 }
 
 /// The memory behind a translation table. `table` arguments are the
@@ -816,6 +828,73 @@ public struct UserPageTable<Format: TranslationFormat>: ~Copyable {
       address = entryBase + extent
     }
     return outcome
+  }
+
+  // MARK: Access aging
+
+  /// Collect and clear the hardware access evidence of every leaf of the
+  /// user half, visiting `(virtual, physical, size)` once for each leaf whose
+  /// evidence was set. The scan is the compressed-memory aging epoch's way
+  /// of seeing uses the fault path does not: a processor walks these tables
+  /// without calling the memory manager, so section 13.6's coldness order
+  /// would otherwise age a hot page exactly as a cold one.
+  ///
+  /// Every cleared entry is invalidated before return: a walker may still
+  /// hold the more permissive accessed form until then, and an extra access
+  /// through it is conservative but never wrong. The scan invalidates the
+  /// user range once rather than once a leaf. Hardware or the access-flag
+  /// fault path sets the evidence again on the next use. Entries this
+  /// kernel never writes make the tables untrusted exactly as they do every
+  /// other edit. The work is the table entries; an aging epoch necessarily
+  /// reads what it ages.
+  public mutating func clearAccessedLeaves<Memory: TranslationTableMemory & ~Copyable>(
+    memory: inout Memory, visit: (UInt64, UInt64, UInt64) -> Void
+  ) -> TranslationEditResult {
+    lastLoads = 0
+    lastStores = 0
+    var tables = InlineArray<5, UInt64>(repeating: 0)
+    var next = InlineArray<5, Int>(repeating: 0)
+    var bases = InlineArray<5, UInt64>(repeating: 0)
+    var level = rootDepth
+    tables[level] = root
+    var changed = false
+    while true {
+      let count = level == rootDepth ? rootEntries : entries
+      if next[level] == count {
+        if level == rootDepth { break }
+        level += 1
+        continue
+      }
+      let position = next[level]
+      next[level] += 1
+      let entry = load(&memory, tables[level], position)
+      guard let kind = format.kind(entry, depth: level) else { return .refused }
+      let entryBase = bases[level] + UInt64(position) * span(depth: level)
+      switch kind {
+      case .invalid:
+        continue
+      case .table:
+        guard level > 0 else { return .refused }
+        level -= 1
+        tables[level] = format.tablePhysical(entry)
+        bases[level] = entryBase
+        next[level] = 0
+      case .leaf:
+        guard format.leafAccessed(entry, depth: level) else { continue }
+        guard let decoded = format.decode(entry, depth: level, index: position) else {
+          return .refused
+        }
+        let cleared = format.clearingLeafAccess(entry, depth: level)
+        guard cleared != entry, store(&memory, tables[level], position, level, cleared) else {
+          return .refused
+        }
+        changed = true
+        visit(entryBase, decoded.leaf.physical, span(depth: level))
+      }
+    }
+    guard changed else { return .unchanged }
+    memory.invalidate(base: 0, size: UInt64(1) << UInt64(format.userBits), tables: false)
+    return .done
   }
 
   // MARK: Reading

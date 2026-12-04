@@ -10,7 +10,9 @@
   /// writable leaf, dirty: a hart without hardware updating faults on a
   /// leaf that has them clear, the fault that publishes a leaf is the
   /// access, and the memory manager counts a page as written from the
-  /// moment it is published writable.
+  /// moment it is published writable. Later uses are the aging scan's
+  /// evidence: it clears accessed once an epoch, and hardware or the
+  /// access-fault republication path sets it again (decision MM-233).
   public struct Rv64TranslationFormat: TranslationFormat {
     public let sv57: Bool
     /// A valid entry stored over an invalid one is seen without a fence.
@@ -112,6 +114,10 @@
         grouped
       )
     }
+
+    public func leafAccessed(_ entry: UInt64, depth: Int) -> Bool { entry & 0x40 != 0 }
+
+    public func clearingLeafAccess(_ entry: UInt64, depth: Int) -> UInt64 { entry & ~UInt64(0x40) }
 
     public func replacementNeedsBreak(old: UInt64, new: UInt64, depth: Int) -> Bool {
       guard depth >= 0, depth < levels else { return true }

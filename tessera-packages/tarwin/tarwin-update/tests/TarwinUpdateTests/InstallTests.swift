@@ -344,14 +344,16 @@ import Testing
     }
   }
 
-  @Test func anUnchangedKernelActivatesLiveOnlyFromThePreviousTrainsExactKernel() {
+  @Test func anUnchangedKernelActivatesLiveFromItsExactKernelAndTable() {
     let f = makeFixture(kernelChanged: false)
     #expect(updatePath(manifest: f.decoded, running: f.running) == .liveActivation)
 
-    // Two trains behind: "unchanged from the previous train" says nothing about this kernel.
+    // Two trains behind the train can still be running exactly this
+    // kernel and table; their digests, not the train label's place in the
+    // chain, decide that. The update then has no kernel to replace.
     var skipped = f.running
     skipped.train = trainSequence(3)[0]
-    #expect(updatePath(manifest: f.decoded, running: skipped) == .softReboot)
+    #expect(updatePath(manifest: f.decoded, running: skipped) == .liveActivation)
 
     var otherKernel = f.running
     otherKernel.kernelDigest = digest("a debug kernel")
