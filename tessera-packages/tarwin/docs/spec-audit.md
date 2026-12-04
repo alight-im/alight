@@ -6933,21 +6933,20 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     (`tessera/build/tarwin-hosted/Sources/TarwindKernel/Pressure.swift:23`)
     collects each process's band, limit and space, signals through a
     sink (`:56`), and hands the set to `HostedJetsam.handle`
-    (`tarwin-mm/hosted/TarwinMMHosted/Sources/TarwinMMHosted/Pressure.swift:85`),
+    (`tarwin-mm/hosted/TarwinMMHosted/Sources/TarwinMMHosted/Pressure.swift:102`),
     which picks the victim with `selectVictim` and never picks band 6.
-    Three gaps. (1) **The two sources do not agree:**
-    `Pressure.swift:47` of the kernel constructs
-    `HostedPressureAddressSpace(id:band:additionalFootprint:limit:space:)`
-    and `:66` reads its `footprint`, and the library's type
-    (`Pressure.swift:34`–`:48`) has the initializer
-    `init(id:band:limit:space:)` and no `footprint` member;
-    `additionalFootprint` occurs nowhere else in the repository. As
-    read, `TarwindKernel` does not compile against `TarwinMMHosted` at
-    4824; not built here. (2) Nothing calls `noteHostPressure` (`:10`)
-    or `serviceMemoryPressure` outside
+    Two gaps remain; the interface mismatch recorded here at 4824 is
+    closed by MM-226. The library's `HostedPressureAddressSpace` now
+    carries `additionalFootprint` and its `footprint` is the space's
+    bytes plus that charged kernel memory
+    (`tarwin-mm/hosted/TarwinMMHosted/Sources/TarwinMMHosted/Pressure.swift:34`–`:66`),
+    so the constructor at `Pressure.swift:47` and the read at `:66`
+    agree. `jetsamVictimOrderCountsKernelMemoryChargedToTheProcess`
+    proves the victim order and event use the sum. (1) Nothing calls
+    `noteHostPressure` (`:10`) or `serviceMemoryPressure` outside
     `Tests/TarwindKernelTests/MemoryPressureTests.swift:57`, so no host
     pressure event reaches rule 2 ("to processes through LibTessera,
-    starting with the lowest bands") or rule 3. (3) Rule 5's "the
+    starting with the lowest bands") or rule 3. (2) Rule 5's "the
     system panics with a diagnostic" is `memoryPressureMisconfigured`
     (`:94`) there, behind the same uncalled service. Rule 4 does run: after a system call
     `synchronizeFootprint` (`ProcessLifecycle.swift:237`) resizes the
@@ -9469,6 +9468,26 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     (`tarwin-panic/Sources/TarwinPanic/PanicCause.swift:234`) that "in
     kernel memory it panics" has a cause for: nothing reads the error
     record to tell a memory error from another machine check.
+- Folded at 11796 (AA-068, the change of 11752; read,
+  `MachineCheckTests` run here, 5 passed), §18.5. aarch64 now has the
+  exception-delivered decoder the entry above says was missing:
+  `ArmSErrorSyndrome` accepts only well-formed SError evidence and
+  distinguishes implementation-defined, reserved, corrected and every
+  architected uncorrected asynchronous error type
+  (`tarwin-arch-aarch64/Sources/TarwinArchAarch64/MachineCheck.swift:49`
+  to `:82`); `armMemoryErrorException` separately recognizes the
+  synchronous external-abort and parity/ECC fault statuses, their
+  table-walk levels, instruction fetches and whether the vector came
+  from user execution, while refusing ordinary memory faults and other
+  vectors (`:124` to `:186`). The tests cover every architected AET,
+  malformed evidence and the synchronous forms. **Gaps that stand:**
+  this is a pure decoder. Nothing outside `MachineCheck.swift` and its
+  tests names `armMemoryErrorException` or `ArmSErrorSyndrome`; the
+  linked kernel's machine-check disposition still takes the generic
+  `kernelFault` panic path, and no source joins the decode to
+  `armMemoryErrorAction`, ownership lookup, per-page counting,
+  termination, retirement or the `uncorrectableMemoryError` panic. The
+  §18.5 composition gaps above are unchanged.
 - §18.1 in the linked kernel at 5274 (IM-028, IM-029; read at 5284,
   not run). The entry of 5046 said the linked kernel has "no machine
   that supplies its interrupt hardware"; for the processor's own timer

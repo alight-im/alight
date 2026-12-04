@@ -783,6 +783,22 @@ let hostSuiteEntries: [HostSuiteEntry] = [
     "gpu.donation", suite: "gpu", package: "tarwin-gpu/gpu-donation",
     filter: "TarwinGPUDonationTests", relatedCases: ["gpu.fences"]),
   HostSuiteEntry(
+    "gpu.kmetal-driver", suite: "gpu", package: "tarwin-gpu/kmetal-driver",
+    filter: "TarwinKMetalTests",
+    relatedCases: [
+      "gpu.memory-charging", "gpu.fences", "gpu.address-spaces", "gpu.user-mode-queues",
+      "gpu.presentation-deadline",
+    ]),
+  HostSuiteEntry(
+    "gpu.kmetal-fence", suite: "gpu", package: "tarwin-gpu/kmetal-driver/tarwin-fence",
+    filter: "TarwinKMetalFenceTests", relatedCases: ["gpu.fences"]),
+  HostSuiteEntry(
+    "gpu.kmetal-address", suite: "gpu", package: "tarwin-gpu/kmetal-driver/tarwin-address",
+    filter: "TarwinKMetalAddressTests", relatedCases: ["gpu.address-spaces"]),
+  HostSuiteEntry(
+    "gpu.memory-fuzz", suite: "gpu", package: "conformance/fuzz",
+    filter: "GpuFuzzTests", relatedCases: ["gpu.memory-charging", "gpu.address-spaces"]),
+  HostSuiteEntry(
     "drivers.hid-sensors", suite: "devices", package: "drivers/hid-sensors",
     filter: "HIDSensorsTests", relatedCases: deviceCases),
   HostSuiteEntry(
