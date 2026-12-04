@@ -32,14 +32,20 @@
 private func armRootSwitchWitnesses(
   layout: ArmPermissionLayout, configuration: ArmEL2TranslationConfiguration
 ) -> (tcr2: UInt64, pir: UInt64, pire0: UInt64)? {
+  // Layout consistency, not overlay policy: TCR2_EL2.PIE (bit 1) is exactly
+  // the guarded layout's indirection enable, while machine-wide overlay
+  // evidence may add TCR2_EL2.POE in either layout through the configuration
+  // constructor. The assembly boundary still requires the live register to
+  // equal the witnessed value exactly, so a configuration bit the machine
+  // does not implement can never publish a root.
   switch layout {
   case .direct:
     guard configuration.permissionIndirection == nil,
-      configuration.userPermissionIndirection == nil,
-      configuration.translationControl2 == nil || configuration.translationControl2 == 0
+      configuration.userPermissionIndirection == nil
     else { return nil }
+    if let tcr2 = configuration.translationControl2, tcr2 & 2 != 0 { return nil }
   case .guarded:
-    guard configuration.translationControl2 == 2,
+    guard let tcr2 = configuration.translationControl2, tcr2 & 2 != 0,
       configuration.permissionIndirection == ArmPermissionLayout.pir,
       configuration.userPermissionIndirection == ArmPermissionLayout.pire0
     else { return nil }
