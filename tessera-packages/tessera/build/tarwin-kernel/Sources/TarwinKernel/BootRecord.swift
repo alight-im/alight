@@ -21,6 +21,11 @@ struct BootRecord {
   /// Address of the kernel's memory authorities (`KernelMemory`), zero
   /// until the memory stage establishes them.
   var memory: UInt64
+  /// Machine-context storage initialized for the memory-stage transition and
+  /// adopted as the running first thread's context by the scheduler. The
+  /// first switch away replaces every resumable field; adopting the transition
+  /// context avoids writing a fictitious initial frame into a live shadow stack.
+  var firstThreadContext: UInt64 = 0
   /// What the panic path needs of this boot (Panic.swift).
   var panic: PanicComposition
   /// Firmware's identifier of the processor the boot chain entered the

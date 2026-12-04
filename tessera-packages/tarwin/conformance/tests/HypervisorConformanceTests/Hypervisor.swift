@@ -246,7 +246,11 @@ private func hostCapabilities(
     { lease in events.append("dma:\(lease)"); return true },
     { lease in events.append("interrupts:\(lease)"); return true },
     { lease in events.append("mmio:\(lease)"); return true },
-    { lease in events.append("enable:\(lease)"); return true })
+    { lease in events.append("enable:\(lease)"); return true },
+    { lease in events.append("remove-mmio:\(lease)"); return true },
+    { lease in events.append("unroute:\(lease)"); return true },
+    { lease in events.append("detach-dma:\(lease)"); return true },
+    { lease in events.append("reset:\(lease)"); return true })
   #expect(assigned == .ok)
   #expect(assignment.state == .active)
   #expect(events == ["reserve:9:4", "dma:77", "interrupts:77", "mmio:77", "enable:77"])
@@ -269,10 +273,12 @@ private func hostCapabilities(
   var denied = Assignment()
   let deniedWithoutAuthority = denied.assign(
     9, 4, false, false, true, true, true,
-    { _, _ in 1 }, { _ in true }, { _ in true }, { _ in true }, { _ in true })
+    { _, _ in 1 }, { _ in true }, { _ in true }, { _ in true }, { _ in true },
+    { _ in true }, { _ in true }, { _ in true }, { _ in true })
   let deniedWithoutIsolation = denied.assign(
     9, 4, true, false, false, true, true,
-    { _, _ in 1 }, { _ in true }, { _ in true }, { _ in true }, { _ in true })
+    { _, _ in 1 }, { _ in true }, { _ in true }, { _ in true }, { _ in true },
+    { _ in true }, { _ in true }, { _ in true }, { _ in true })
   #expect(deniedWithoutAuthority == .accessDenied)
   #expect(deniedWithoutIsolation == .featureUnavailable)
   #expect(denied.state == .free)

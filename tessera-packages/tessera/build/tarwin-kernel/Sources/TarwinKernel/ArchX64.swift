@@ -120,7 +120,7 @@
   }
 
   func archPrepareThread(
-    _ storage: BootStorage, entry: UInt64, stackTop: UInt64
+    _ storage: BootStorage, entry: UInt64, stackTop: UInt64, shadowEnd: UInt64
   ) -> (save: UInt64, restore: UInt64)? {
     let alignment = UInt64(X64MachineContextLayout.alignment)
     let each = (UInt64(X64MachineContextLayout.size) + alignment - 1) & ~(alignment - 1)
@@ -265,22 +265,6 @@
       x64WriteShadowStackWord(address: token + 8, value: initial.returnAddress)
     else { return false }
     return true
-  }
-
-  /// The context of the thread already running on this CPU. Its shadow
-  /// stack is active, so constructing a first-thread token in it would
-  /// overwrite live return state; the first switch away records the real
-  /// restore token in this context before the context can ever be restored.
-  func archInitializeRunningContext(
-    _ context: UInt64, stackTop: UInt64, entry: UInt64, argument: UInt64, shadowBase: UInt64,
-    shadowEnd: UInt64
-  ) -> Bool {
-    guard shadowEnd >= shadowBase + 16 else { return false }
-    // Invariant: the caller supplies the pinned, private context and stack
-    // ranges of the thread already running on this CPU; initialization writes
-    // no shadow memory because that shadow stack is live.
-    return unsafe initializeX64MachineContext(
-      storage: context, stackTop: stackTop, entry: entry, argument: argument, shadowToken: 0)
   }
 
   /// The task state segment follows the control block in the boot

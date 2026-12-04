@@ -549,14 +549,11 @@ func startScheduler(_ record: UnsafeMutablePointer<BootRecord>) {
   guard startObservation(record, memory: memory, layout: layout) else { return }
   kernelLog(.boot, .info, "log and trace rings established")
 
-  // The idle thread is this one. Its context is filled in by the first
-  // switch away from it; the storage is made a context of this machine so
-  // the switch accepts it.
-  guard let idle = contextStorage(memory, layout: layout),
-    archInitializeRunningContext(
-      idle, stackTop: memory.pointee.firstStackTop, entry: address(threadEntry), argument: 0,
-      shadowBase: memory.pointee.firstShadowBase, shadowEnd: memory.pointee.firstShadowEnd)
-  else { return }
+  // The idle thread is this one. Its context is the memory-stage transition
+  // context: every resumable field is filled in by the first switch away from
+  // it, and no initialization writes into the shadow stack already in use.
+  guard record.pointee.firstThreadContext != 0 else { return }
+  let idle = record.pointee.firstThreadContext
   scheduler.pointee.contexts[0] = idle
   scheduler.pointee.stackTops[0] = memory.pointee.firstStackTop
 

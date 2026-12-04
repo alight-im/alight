@@ -24,7 +24,7 @@ import VirtioFuzz
 /// Every malformed-input target of the kernel, in a stable order.
 public func fuzzDrivers() -> [FuzzDriver] {
   [
-    FuzzDriver(ImageFuzz.self),
+    FuzzDriver(ImageFuzz.self), FuzzDriver(ImagePagingFuzz.self),
     FuzzDriver(SyscallEntryFuzz.self), FuzzDriver(MemoryCallFuzz.self), FuzzDriver(NetFuzz.self), FuzzDriver(TcpStreamFuzz.self), FuzzDriver(FileSystemFuzz.self), FuzzDriver(HypervisorFuzz.self), FuzzDriver(VMXGuestFuzz.self), FuzzDriver(RingPeerFuzz.self),
     FuzzDriver(HardeningFuzz.self), FuzzDriver(PanicFuzz.self), FuzzDriver(ProbeFuzz.self), FuzzDriver(ProbeVerifierFuzz.self), FuzzDriver(BootFuzz.self),
     FuzzDriver(UpdateFuzz.self), FuzzDriver(AcpiFuzz.self), FuzzDriver(PciConfigFuzz.self),
