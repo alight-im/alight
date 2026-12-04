@@ -150,6 +150,28 @@ final class InterpreterTests: XCTestCase {
     XCTAssertEqual(try narrow.evaluate("\\WRAP").get(), .integer(1))
   }
 
+  func testBCDConversionsFollowTheTableWidthAndRejectBadDigits() {
+    let body: [AML.Code] = [
+      AML.name("OUT_", AML.integer(7)),
+      AML.method("FROM", arguments: 1, [AML.return(AML.fromBCD(AML.argument(0), AML.path("OUT_")))]),
+      AML.method("TO__", arguments: 1, [AML.return(AML.toBCD(AML.argument(0), AML.path("OUT_")))]),
+    ]
+    let wide = loaded(body)
+    XCTAssertEqual(integer(wide, "\\FROM", [.integer(0x1234_5678)]), 12_345_678)
+    XCTAssertEqual(integer(wide, "\\OUT_"), 12_345_678)
+    XCTAssertEqual(integer(wide, "\\TO__", [.integer(12_345_678)]), 0x1234_5678)
+    XCTAssertEqual(integer(wide, "\\OUT_"), 0x1234_5678)
+
+    XCTAssertEqual(wide.evaluate("\\FROM", arguments: [.integer(0x1a)]), .failure(.numericOverflow))
+    XCTAssertEqual(integer(wide, "\\OUT_"), 0x1234_5678)
+
+    let narrow = loaded(body, revision: 1)
+    XCTAssertEqual(integer(narrow, "\\TO__", [.integer(99_999_999)]), 0x9999_9999)
+    XCTAssertEqual(
+      narrow.evaluate("\\TO__", arguments: [.integer(100_000_000)]), .failure(.numericOverflow))
+    XCTAssertEqual(integer(wide, "\\TO__", [.integer(100_000_000)]), 0x1_0000_0000)
+  }
+
   func testNamesResolveOutwardAndMethodLocalsDoNotOutliveTheCall() {
     let namespace = loaded([
       AML.name("TOP_", AML.integer(11)),

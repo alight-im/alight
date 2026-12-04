@@ -71,18 +71,42 @@ func parseEndpoints(_ text: String) -> [Endpoint] {
   }
 }
 
-let configuration = AgentConfiguration(
+// The host's own resolvers before the integration points everything at
+// Magic DNS: they become the upstreams of last resort, so an enrollment
+// with empty or wrong upstreams never costs ordinary resolution.
+// Loopback entries are unusable as upstreams (they are the integration's
+// own handwriting or resolved's stub) and are skipped.
+func originalResolvers() -> [Endpoint] {
+  guard let contents = try? String(contentsOfFile: "/etc/resolv.conf", encoding: .utf8) else { return [] }
+  return contents.split(separator: "\n").compactMap { line in
+    let fields = line.split(separator: " ", omittingEmptySubsequences: true)
+    guard fields.count >= 2, fields[0] == "nameserver" else { return nil }
+    let host = String(fields[1])
+    guard !host.hasPrefix("127."), host != "::1" else { return nil }
+    return Endpoint(host: host, port: 53)
+  }
+}
+
+#if os(Linux)
+// The Linux integration writes resolv.conf, which cannot carry a port.
+let defaultDNSListen = Endpoint(host: "::1", port: 53)
+#else
+let defaultDNSListen = Endpoint(host: "::1", port: 5354)
+#endif
+
+var configuration = AgentConfiguration(
   stateDir: usableStateDir,
   managementURL: management,
   setupKey: env["MESH_SETUP_KEY"],
   tcsToken: env["MESH_TCS_TOKEN"],
   deviceName: env["MESH_NAME"] ?? ProcessInfo.processInfo.hostName,
   listenPort: Int(env["MESH_LISTEN_PORT"] ?? "0") ?? 0,
-  dnsListen: env["MESH_DNS_LISTEN"].flatMap { Endpoint(parsing: $0) } ?? Endpoint(host: "::1", port: 5354),
+  dnsListen: env["MESH_DNS_LISTEN"].flatMap { Endpoint(parsing: $0) } ?? defaultDNSListen,
   socketPath: env["MESH_SOCKET"] ?? DaemonProtocol.defaultSocketPath,
   socketGroup: env["MESH_SOCKET_GROUP"],
   dnsName: env["MESH_DNS_NAME"],
   publicEndpoints: parseEndpoints(env["MESH_ENDPOINTS"] ?? ""))
+configuration.fallbackUpstreams = originalResolvers()
 
 let tunnel: any TunnelDevice
 if env["MESH_TUNNEL"] == "none" {

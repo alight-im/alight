@@ -1624,20 +1624,28 @@ public final class AMLNamespace {
       _ = try integer(&code, frame)
       return frame.ones
     case 0x28:
+      // FromBCD: every consumed nibble is a decimal digit. The integer
+      // conversion has already narrowed the operand to the table's width.
       var value = try integer(&code, frame)
       var result: UInt64 = 0
       var scale: UInt64 = 1
       while value != 0 {
-        result &+= (value & 0xf) &* scale
+        let digit = value & 0xf
+        guard digit <= 9 else { throw .numericOverflow }
+        result &+= digit &* scale
         scale &*= 10
         value >>= 4
       }
       return try finish(.integer(frame.mask(result)), &code, frame)
     case 0x29:
+      // ToBCD is defined only when the decimal digits fit the table's
+      // integer width: eight digits in a 32-bit table, sixteen in a 64-bit
+      // one. A wider value is an error, not a truncated encoding.
       var value = try integer(&code, frame)
       var result: UInt64 = 0
       var shift: UInt64 = 0
-      while value != 0, shift < 64 {
+      while value != 0 {
+        guard shift < UInt64(frame.integerBytes * 8) else { throw .numericOverflow }
         result |= (value % 10) << shift
         value /= 10
         shift += 4

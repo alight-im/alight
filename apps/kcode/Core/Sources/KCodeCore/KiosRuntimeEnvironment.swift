@@ -45,7 +45,7 @@ struct KiosRuntimeEnvironment: Sendable, Equatable {
       path: "Tools/KiosHostBridge/.build", directoryHint: .isDirectory)
     var candidates: [URL] = []
     let destinationTriple = destination?.targetTriple
-    if destinationTriple == nil || destination?.platform == .macOS {
+    if flatHostProductsAreCompatible(for: destination) {
       for products in [
         scratch.appending(path: "debug", directoryHint: .isDirectory),
         scratch.appending(path: "out/Products/Debug", directoryHint: .isDirectory),
@@ -78,6 +78,12 @@ struct KiosRuntimeEnvironment: Sendable, Equatable {
         if let destinationTriple {
           let versionless = versionlessTriple(destinationTriple)
           guard triple == destinationTriple || triple == versionless else { continue }
+        } else {
+          #if canImport(Darwin)
+          // A host macOS run cannot load a Mac Catalyst or simulator bridge
+          // merely because both triples are Apple triples for this machine.
+          guard triple.contains("-apple-macosx") else { continue }
+          #endif
         }
         candidates.append(
           libraryCandidate(
@@ -103,6 +109,18 @@ struct KiosRuntimeEnvironment: Sendable, Equatable {
         return left.modified > right.modified
       }
       .first?.url
+  }
+
+  /// Whether SwiftPM's unqualified host products can serve `destination`.
+  /// They are host macOS libraries: an iOS-family destination cannot load
+  /// them, and an explicitly cross-architecture macOS destination cannot
+  /// load this process architecture's copy.
+  static func flatHostProductsAreCompatible(for destination: Destination?) -> Bool {
+    guard let destination else { return true }
+    guard destination.platform == .macOS else { return false }
+    guard let architecture = destination.arch else { return true }
+    guard let hostArchitecture else { return false }
+    return architecture == hostArchitecture
   }
 
   /// The products-directory spelling the harness uses for a versioned

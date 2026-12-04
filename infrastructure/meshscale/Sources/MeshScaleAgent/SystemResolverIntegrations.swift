@@ -11,28 +11,26 @@ import MeshScaleDNS
   import Darwin
 #endif
 
-/// Linux: a `systemd-resolved` drop-in that routes mesh names to Magic DNS,
-/// and `/etc/resolv.conf` pointed at resolved's stub so every program
-/// reaches it.
+/// Linux: `/etc/resolv.conf` pointed straight at Magic DNS on loopback.
 ///
-/// Each mesh name's last label (and the zone) is a routing domain, which
-/// outranks a link's default route, so only Magic DNS answers mesh names.
-/// Everything else keeps going to the links' own DNS servers, so a dead
-/// agent degrades to ordinary resolution.
+/// Magic DNS answers mesh names itself and forwards everything else
+/// upstream over the host network, so resolution keeps working whether or
+/// not the mesh is up — the mesh never depends on the resolution it is
+/// supposed to serve. The design this replaces routed through
+/// systemd-resolved, whose uplink servers Amazon Linux never populates:
+/// once it activated, ordinary resolution died, rendezvous died with it,
+/// and finally Magic DNS itself. Nothing may sit between the system
+/// resolver and Magic DNS again.
 ///
-/// The drop-in reaches only queries resolved sees. A system whose
-/// `/etc/resolv.conf` is resolved's uplink file (the links' servers, as on
-/// Amazon Linux) sends every program that reads it (static binaries, musl,
-/// glibc's `dns` source) straight to those servers, past Magic DNS. The
-/// integration points it at the stub and restores it on release.
+/// Zone and names no longer matter here — every query reaches Magic DNS —
+/// but the resolved drop-ins earlier versions wrote are removed so
+/// resolved-native clients do not half-work beside the real path.
 public actor SystemdResolvedIntegration: ResolverIntegration {
   private let dropIn: URL
   private let resolvConf: URL
   private var installed: String?
   /// Where `/etc/resolv.conf` pointed before the integration repointed it.
   private var replacedResolvConf: OriginalResolvConf?
-
-  static let stubResolvConf = "/run/systemd/resolve/stub-resolv.conf"
 
   /// systemd applies `resolved.conf.d` drop-ins in name order, the last one
   /// winning. Distributions ship their own (Amazon Linux's turns the stub
@@ -50,77 +48,56 @@ public actor SystemdResolvedIntegration: ResolverIntegration {
   }
 
   public func route(zone: String, names: [String], to server: Endpoint) async throws {
-    var suffixes: Set<String> = [zone]
-    for name in names {
-      if let last = name.split(separator: ".").last { suffixes.insert(String(last)) }
+    // Nothing between the system resolver and Magic DNS: resolv.conf names
+    // the loopback listener directly, and every query reaches it — mesh
+    // names answered locally, everything else forwarded upstream over the
+    // host network. Resolution therefore never depends on the mesh, so
+    // the rendezvous the mesh depends on cannot die with it.
+    guard server.port == 53 else {
+      #log(.error, "magic dns is not on port 53; resolv.conf cannot carry a port", in: "meshscale.dns") {
+        "server" => server.description
+      }
+      throw MeshScaleError.malformed("magic dns must listen on port 53 for the linux resolver integration")
     }
-    let domains = suffixes.sorted().map { "~\($0)" }.joined(separator: " ")
+    // Whatever resolved drop-ins earlier versions wrote, gone: resolved
+    // native clients are rare on these machines and a half-working second
+    // path is worse than one true one. No restart — resolved is no longer
+    // part of resolution.
+    for name in [Self.dropInName, Self.formerDropInName] {
+      let legacy = dropIn.deletingLastPathComponent().appending(path: name)
+      if FileManager.default.fileExists(atPath: legacy.path()) { try? FileManager.default.removeItem(at: legacy) }
+    }
     let contents = """
-      # Written by meshscaled: Magic DNS answers mesh names (\(zone) and
-      # explicit names); ordinary names stay on the links' resolvers.
-      # The stub listener is on: /etc/resolv.conf points at it, so every
-      # program reaches resolved (Amazon Linux ships it off).
-      [Resolve]
-      DNS=\(server)
-      Domains=\(domains)
-      DNSStubListener=yes
+      # Written by meshscaled: Magic DNS on loopback answers mesh names and
+      # forwards everything else upstream. Restored on release.
+      nameserver \(server.host)
 
       """
     guard contents != installed else { return }
-    try FileManager.default.createDirectory(
-      at: dropIn.deletingLastPathComponent(), withIntermediateDirectories: true)
-    let former = dropIn.deletingLastPathComponent().appending(path: Self.formerDropInName)
-    if FileManager.default.fileExists(atPath: former.path()) { try FileManager.default.removeItem(at: former) }
-    try Data(contents.utf8).write(to: dropIn, options: .atomic)
-    try await SystemCommand.run("/usr/bin/systemctl", ["restart", "systemd-resolved"])
-    installed = contents
-    // After the restart, so the stub file names the stub listener.
-    try useStubResolver()
-    #log(.info, "systemd-resolved routes queries to magic dns", in: "meshscale.dns") {
-      "server" => server.description
-      "domains" => suffixes.sorted()
-      "dropIns" => Self.dropIns()
-    }
-  }
-
-  /// Every `resolved.conf.d` drop-in on the system, in the order systemd
-  /// applies them.
-  static func dropIns() -> [String] {
-    let directories = ["/etc/systemd/resolved.conf.d", "/run/systemd/resolved.conf.d", "/usr/lib/systemd/resolved.conf.d"]
-    var names: Set<String> = []
-    for directory in directories {
-      guard let entries = try? FileManager.default.contentsOfDirectory(atPath: directory) else { continue }
-      names.formUnion(entries.filter { $0.hasSuffix(".conf") })
-    }
-    return names.sorted()
-  }
-
-  /// Points `/etc/resolv.conf` at resolved's stub when it names other
-  /// servers, remembering the original.
-  private func useStubResolver() throws {
-    let fm = FileManager.default
-    guard fm.fileExists(atPath: Self.stubResolvConf) else {
-      #log(.warning, "systemd-resolved has no stub resolv.conf; programs reading /etc/resolv.conf miss magic dns", in: "meshscale.dns") {
-        "stub" => Self.stubResolvConf
-      }
-      return
-    }
-    let stub = (try String(contentsOfFile: Self.stubResolvConf, encoding: .utf8))
-      .split(separator: "\n").filter { $0.hasPrefix("nameserver") }.map(String.init)
-    guard stub.contains(where: { $0.contains("127.0.0.53") }) else {
-      #log(.error, "the systemd-resolved stub file does not name the stub listener", in: "meshscale.dns") {
-        "stub" => Self.stubResolvConf
-        "nameservers" => stub
-      }
-      return
-    }
     let current = try OriginalResolvConf(reading: resolvConf)
-    if case .link(Self.stubResolvConf) = current { return }
-    try Self.link(resolvConf, to: Self.stubResolvConf)
+    // Already ours from an earlier incarnation: nothing is rewritten, but
+    // the original stays remembered for restore.
+    if case .file(let data) = current, String(decoding: data, as: UTF8.self) == contents {
+      installed = contents
+      return
+    }
+    try Self.writeFile(resolvConf, contents: Data(contents.utf8))
     if replacedResolvConf == nil { replacedResolvConf = current }
-    #log(.notice, "/etc/resolv.conf now points at the systemd-resolved stub", in: "meshscale.dns") {
+    installed = contents
+    #log(.notice, "/etc/resolv.conf now points at magic dns", in: "meshscale.dns") {
       "previous" => current.description
-      "stub" => Self.stubResolvConf
+      "server" => server.description
+    }
+  }
+
+  /// Writes `contents` as a regular file at `file`, replacing whatever is
+  /// there — including a symlink, which an ordinary write would follow —
+  /// in one `rename`.
+  private static func writeFile(_ file: URL, contents: Data) throws {
+    let staged = file.deletingLastPathComponent().appending(path: ".\(file.lastPathComponent).meshscale")
+    try contents.write(to: staged)
+    guard rename(staged.path(), file.path()) == 0 else {
+      throw MeshScaleError.tunnelUnavailable("rename onto \(file.path()) failed: errno \(errno)")
     }
   }
 
@@ -157,14 +134,7 @@ public actor SystemdResolvedIntegration: ResolverIntegration {
 
   public func release() async {
     restoreResolvConf()
-    guard installed != nil else { return }
     installed = nil
-    do {
-      try FileManager.default.removeItem(at: dropIn)
-      try await SystemCommand.run("/usr/bin/systemctl", ["restart", "systemd-resolved"])
-    } catch {
-      #log(.notice, "could not remove the resolved drop-in", in: "meshscale.dns") { "error" => "\(error)" }
-    }
   }
 }
 
