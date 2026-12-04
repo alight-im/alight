@@ -572,6 +572,8 @@ public struct HandleTable: ~Copyable {
     // live name.
     var seen = InlineArray<512, UInt64>(repeating: 0)
     for i in names.indices {
+      // Invariant: `names` is the caller's kernel-private copy, read only
+      // inside its bounds.
       let name = unsafe names[i]
       guard name != 0, let c = live(name), !cells[c].borrowed else { return .invalidHandle }
       guard cells[c].rights.load(ordering: .sequentiallyConsistent) & TarwinRights.transfer != 0
@@ -585,6 +587,8 @@ public struct HandleTable: ~Copyable {
     }
     guard admit() else { return .accessDenied }
     for i in names.indices {
+      // Invariant: `names` is the caller's kernel-private copy, read only
+      // inside its bounds.
       let name = unsafe names[i]
       let grant = remove(live(name)!)
       invalidate(name)

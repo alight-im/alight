@@ -22,10 +22,26 @@ public protocol FsServerLink {
   func wait() -> Bool
   /// The file events of section 27.3; empty without an observer.
   func observe(_ event: FsEvent)
+  /// One server-originated watch event (decision ST-078), reported while the
+  /// mount's lock is held: the watches of `object` learn that `node` changed
+  /// in the `mask` ways, with the rename pairing cookie and the name bytes of
+  /// the wire record, which are borrowed for this call only. `overflow` means
+  /// the server lost events: every watch of the volume rescans. Empty when
+  /// the volume never subscribes.
+  func watchEvent(
+    mask: UInt16, object: UInt64, node: UInt64, cookie: UInt16,
+    name: UnsafeBufferPointer<UInt8>
+  )
+  func watchOverflow()
 }
 
 extension FsServerLink {
   public func observe(_ event: FsEvent) {}
+  public func watchEvent(
+    mask: UInt16, object: UInt64, node: UInt64, cookie: UInt16,
+    name: UnsafeBufferPointer<UInt8>
+  ) {}
+  public func watchOverflow() {}
 }
 
 public enum ServerVolumeError: Error, Equatable {
@@ -56,6 +72,19 @@ public struct ServerVolume<Link: FsServerLink>: ~Copyable {
   private let link: Link
   private let input: FsStage, output: FsStage
   private let walk: TrfsWalkStorage
+  /// The dedicated stage of the server-originated watch subscription
+  /// (decision ST-078). It stays granted to the server for one outstanding
+  /// `watch` request at a time, so it must share no backing bytes with the
+  /// two operation stages; a mount without one never subscribes.
+  private let watchStage: FsStage?
+  /// The outstanding `watch` request's id, 0 for none.
+  private var watchRequest: UInt64 = 0
+  /// Set once any kernel Watch of the volume asked for the subscription:
+  /// re-armed whenever an operation passes until the server ends it.
+  private var watchWanted = false
+  /// Once the server has answered the subscription with anything but events
+  /// it is never armed again: the change service is the server's to offer.
+  private var watchEnded = false
   /// The rules a TRFS volume's handles follow, for this volume's.
   let rules: TrfsNamespace
   public private(set) var lost = false
@@ -71,12 +100,20 @@ public struct ServerVolume<Link: FsServerLink>: ~Copyable {
 
   public init?(
     session: consuming FsRingSession, root: UInt64, link: Link, input: FsStage, output: FsStage,
-    walk: TrfsWalkStorage
+    walk: TrfsWalkStorage, watch watchStage: FsStage? = nil
   ) {
     guard root != 0, input.id != output.id, input.bytes.count >= Self.inputBytes,
       output.bytes.count >= Self.outputBytes,
       let rules = TrfsNamespace(volume: session.volume, mount: session.epoch)
     else { return nil }
+    if let watchStage {
+      // The subscription's share is granted beside one request of either
+      // operation stage at all times; overlapping backing would make the
+      // channel refuse their requests for sharing memory with it.
+      guard watchStage.id != input.id, watchStage.id != output.id,
+        !Self.overlaps(watchStage, input), !Self.overlaps(watchStage, output)
+      else { return nil }
+    }
     self.rules = rules
     volume = session.volume
     epoch = session.epoch
@@ -86,6 +123,13 @@ public struct ServerVolume<Link: FsServerLink>: ~Copyable {
     self.input = input
     self.output = output
     self.walk = walk
+    self.watchStage = watchStage
+  }
+
+  private static func overlaps(_ a: FsStage, _ b: FsStage) -> Bool {
+    guard a.backing == b.backing else { return false }
+    if a.offset <= b.offset { return b.offset - a.offset < UInt64(a.bytes.count) }
+    return a.offset - b.offset < UInt64(b.bytes.count)
   }
 
   /// The server is gone or broke the protocol: take its access away. Call
@@ -97,7 +141,85 @@ public struct ServerVolume<Link: FsServerLink>: ~Copyable {
       revoke: { link.revoke(input: $0.input, output: $0.output) }, fail: { _ in })
   }
 
-  /// Wait for the receipt of the one request outstanding.
+  /// Arm the server-originated watch subscription (decision ST-078): one
+  /// outstanding `watch` request naming the volume's root, its output share
+  /// the dedicated stage. A mount arms it when its first kernel Watch is
+  /// minted; once armed in intent the volume re-arms it whenever an
+  /// operation passes, until the server ends the service or the volume is
+  /// gone. False only when it could not be put to the server this time.
+  @discardableResult public mutating func armServerWatch() -> Bool {
+    watchWanted = true
+    return serveWatchArming()
+  }
+
+  /// Publish the one outstanding `watch` request. Servers with nothing
+  /// outside the kernel's mediation to report answer `unsupported` once and
+  /// are never asked again.
+  private mutating func serveWatchArming() -> Bool {
+    guard !lost, !watchEnded, watchRequest == 0, let stage = watchStage,
+      stage.bytes.count <= Int(UInt32.max)
+    else { return false }
+    let link = self.link
+    let share = stage.share(volume: volume, length: UInt32(stage.bytes.count), writable: true)
+    guard link.grant(share) else {
+      disconnect()
+      return false
+    }
+    var seen: FsEvent?
+    let outcome = session.submit(
+      .watch, node: VolumeNode(volume: volume, node: root), other: VolumeNode(volume: 0, node: 0),
+      offset: 0, input: 0, inputBytes: 0, output: share.id, outputBytes: share.length,
+      resolveShare: { $0 == share.id ? share : nil }, events: { seen = $0 })
+    if let seen { link.observe(seen) }
+    guard case .ring(.transferred(let wake)) = outcome else {
+      // Nothing was published: the server holds no request that names it.
+      _ = link.revoke(input: 0, output: share.id)
+      if case .ring(.wait) = outcome { return false }
+      disconnect()
+      return false
+    }
+    watchRequest = session.lastPublished
+    requests &+= 1
+    if wake { link.notify() }
+    return true
+  }
+
+  /// The events of one completed watch request, then its re-arming. False is
+  /// protocol damage: a malformed stream is a broken server, never a shorter
+  /// valid one. Any answer that is not events — an error status or an empty
+  /// completion — ends the service without faulting the volume: the server
+  /// has nothing outside the kernel's mediation to report. A re-arming that
+  /// the ring cannot take now is tried again by the next operation.
+  private mutating func serveWatchCompletion(_ receipt: FsReceipt) -> Bool {
+    guard let stage = watchStage, receipt.status != nil else { return false }
+    guard receipt.status == .ok, receipt.count != 0 else {
+      watchEnded = true
+      return true
+    }
+    let count = min(Int(receipt.count), stage.bytes.count)
+    let link = self.link
+    let walked = fsForEachWatchEvent(
+      in: UnsafeBufferPointer(
+        start: stage.bytes.baseAddress?.assumingMemoryBound(to: UInt8.self), count: count)
+    ) { event in
+      if event.overflow {
+        link.watchOverflow()
+      } else {
+        link.watchEvent(
+          mask: event.mask, object: event.object, node: event.node, cookie: event.cookie,
+          name: event.name)
+      }
+      return true
+    }
+    guard walked != nil else { return false }
+    _ = serveWatchArming()
+    return true
+  }
+
+  /// Wait for the receipt of the one request outstanding. Completions of
+  /// the watch subscription are served on the way: they are the only other
+  /// requests the volume ever has outstanding, and they never answer the
+  /// operation the caller waits for.
   private mutating func receipt() -> FsReceipt? {
     let link = self.link
     while true {
@@ -109,7 +231,16 @@ public struct ServerVolume<Link: FsServerLink>: ~Copyable {
         deliver: { done = $0 })
       if let seen { link.observe(seen) }
       switch step {
-      case .completed: return done
+      case .completed:
+        if let done, done.request != 0, done.request == watchRequest {
+          watchRequest = 0
+          guard serveWatchCompletion(done) else {
+            disconnect()
+            return nil
+          }
+          continue
+        }
+        return done
       case .wait, .retiring:
         guard link.wait() else {
           disconnect()
@@ -131,6 +262,7 @@ public struct ServerVolume<Link: FsServerLink>: ~Copyable {
     guard node != 0, sent <= input.bytes.count, room <= output.bytes.count else {
       return .failure(.invalid)
     }
+    if watchWanted, watchRequest == 0 { _ = serveWatchArming() }
     let link = self.link
     let source = sent == 0 ? nil : input.share(volume: volume, length: UInt32(sent), writable: false)
     let destination =
@@ -200,6 +332,7 @@ public struct ServerVolume<Link: FsServerLink>: ~Copyable {
     from start: UInt64, relative: UnsafeRawBufferPointer, followLinks: Bool
   ) -> MountedLookupResult {
     guard !lost else { return .unmounted }
+    if watchWanted, watchRequest == 0 { _ = serveWatchArming() }
     guard
       var walking = MountedLookup(
         volume: volume, epoch: epoch, root: start, relative: relative, followLinks: followLinks,

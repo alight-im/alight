@@ -20,19 +20,29 @@ run() { if [[ -n $nicecmd ]]; then "$nicecmd" -n 10 "$@"; else "$@"; fi; }
 snapshot_paths=()
 # Refuse a QEMU below the machine the harness documents. A boundary measured
 # on an older emulator can be the emulator's missing device or processor, not
-# the implementation's.
-require_qemu() {  # <qemu binary>
-    local qemu=$1 line major minor
+# the implementation's. The guest-image boots need QEMU 8.1; the composed
+# kernel's machine needs 10.1 (its architecture features are `-cpu max`'s).
+require_qemu() {  # <qemu binary> [minimum major] [minimum minor]
+    local qemu=$1 need_major=${2:-8} need_minor=${3:-1} line major minor
     line=$("$qemu" --version 2>/dev/null | head -n 1)
     if [[ ! $line =~ QEMU[[:space:]]emulator[[:space:]]version[[:space:]]([0-9]+)\.([0-9]+) ]]; then
         echo "$qemu does not report a QEMU version" >&2
         exit 2
     fi
     major=${BASH_REMATCH[1]} minor=${BASH_REMATCH[2]}
-    if ((major < 8 || (major == 8 && minor < 1))); then
-        echo "$qemu is QEMU $major.$minor; Tarwin end-to-end boot validation needs 8.1 or later" >&2
+    if ((major < need_major || (major == need_major && minor < need_minor))); then
+        echo "$qemu is QEMU $major.$minor; Tarwin end-to-end boot validation needs $need_major.$need_minor or later" >&2
         exit 2
     fi
+}
+# tarboot's raw-payload machine needs the processor features its owner runner
+# documents: QEMU 8.2 on aarch64, and 10.1 on rv64 for the RVA23 extensions.
+require_tarboot_soc_qemu() {  # <qemu binary> <architecture>
+    case "$2" in
+        aarch64) require_qemu "$1" 8 2;;
+        rv64) require_qemu "$1" 10 1;;
+        *) require_qemu "$1";;
+    esac
 }
 # Execute one long-running scenario script from the snapshot of the tree it
 # validates. The caller passes the script's file name, its canonical output

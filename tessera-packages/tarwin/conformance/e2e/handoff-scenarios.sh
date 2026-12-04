@@ -53,7 +53,11 @@ output=$(CDPATH= cd -- "$output" && pwd)
 qemu=${QEMU:-qemu-system-$system}
 command -v "$qemu" >/dev/null \
     || { echo "handoff-scenarios.sh: no $qemu on PATH" >&2; exit 2; }
-require_qemu "$qemu"
+if [[ $mode == soc ]]; then
+    require_tarboot_soc_qemu "$qemu" "$arch"
+else
+    require_qemu "$qemu"
+fi
 command -v python3 >/dev/null \
     || { echo "handoff-scenarios.sh: no python3 on PATH" >&2; exit 2; }
 command -v swtpm >/dev/null \

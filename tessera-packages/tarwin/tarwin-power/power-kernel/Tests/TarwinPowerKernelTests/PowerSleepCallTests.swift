@@ -38,6 +38,67 @@ final class PowerSleepCallTests: XCTestCase {
     XCTAssertEqual(host.read { $0.sleepFollowUps }, [.resumed])
   }
 
+  private func registerWakeSource(
+    _ service: inout Service, owner: UInt64, device: UInt64, kind: UInt64
+  ) -> UInt64 {
+    let result = service.calls.call(
+      TarwinCall.powerRegisterWakeSource, [service.power, owner, device, kind, 0])
+    XCTAssertEqual(result.status, 0)
+    return result.first
+  }
+
+  /// §26.2: sleep arming is the registry's selected owner-enabled set, not a
+  /// platform blanket operation. The kernel arms exactly those registrations
+  /// before the first device and disarms exactly them after the devices are
+  /// running again.
+  func testSleepArmsOnlyTheSelectedWakeSourcesAndDisarmsThemOnResume() {
+    let host = Host(userWords: 512)
+    let resources = Resources(host)
+    var service = Service(host, resources)
+    let owner = Client(host, handles: 4).koid
+    let interrupt = registerWakeSource(&service, owner: owner, device: 44, kind: 0)
+    let timer = registerWakeSource(&service, owner: owner, device: 0, kind: 1)
+    let unselected = registerWakeSource(&service, owner: owner, device: 45, kind: 0)
+    XCTAssertEqual(
+      service.calls.call(TarwinCall.powerSelectWakeSource, [service.power, unselected, 0]).status,
+      0)
+
+    let result = sleep(&service, mode: 0)
+    XCTAssertEqual(result.status, 0)
+    XCTAssertEqual(result.first, 0)
+    XCTAssertEqual(host.read { $0.armedWakeSources }, [interrupt, timer])
+    XCTAssertEqual(host.read { $0.disarmedWakeSources }, [interrupt, timer])
+    XCTAssertEqual(
+      host.read { $0.sleepLog },
+      [200, 0, 1, 2, 400, 500, 600, 700, 800, 102, 101, 100, 300])
+  }
+
+  /// §26.2: a board refusal during arming rolls the already armed prefix back
+  /// before the first device is suspended; it is not sticky once the board
+  /// operation succeeds again.
+  func testAnArmingRefusalRollsBackTheArmedPrefixBeforeThePlane() {
+    let host = Host(userWords: 512)
+    let resources = Resources(host)
+    var service = Service(host, resources)
+    let owner = Client(host, handles: 4).koid
+    let first = registerWakeSource(&service, owner: owner, device: 44, kind: 0)
+    let second = registerWakeSource(&service, owner: owner, device: 45, kind: 0)
+    host.refuseSleepArmDevice = 45
+
+    let refused = sleep(&service, mode: 0)
+    XCTAssertEqual(refused.status, 0)
+    XCTAssertEqual(refused.first, 4, "arming failed")
+    XCTAssertEqual(host.read { $0.armedWakeSources }, [first])
+    XCTAssertEqual(host.read { $0.disarmedWakeSources }, [first])
+    XCTAssertEqual(host.read { $0.sleepLog }, [200, 300])
+
+    host.refuseSleepArmDevice = -1
+    let retry = sleep(&service, mode: 0)
+    XCTAssertEqual(retry.status, 0)
+    XCTAssertEqual(retry.first, 0, "the refusal was not sticky")
+    XCTAssertEqual(host.read { Array($0.armedWakeSources.suffix(2)) }, [first, second])
+  }
+
   /// Connected standby uses the same cycle and carries its own wake cause;
   /// the composition proved its live periodic maintenance registration at
   /// admission rather than merely having a mode bit set.

@@ -2,8 +2,8 @@ import LibTesseraTarwin
 import TarwinABI
 
 // The power service's own calls (Tarwin.md sections 9.4 and 26, decisions
-// PW-110 to PW-116): the seventeen train-private calls of the banks at
-// 0x10900 through 0x10960. Applications see only `Power.read`,
+// PW-110 to PW-117): the eighteen train-private calls of the banks at
+// 0x10900 through 0x10970. Applications see only `Power.read`,
 // `WakeLock.acquire` and `Power.scheduleWake` (`Power.swift`); these methods
 // are how the service holding the `Power` resource inspects and governs the
 // kernel's wake locks, thermal zones, polling-CPU policy, frequency ceilings,
@@ -41,6 +41,30 @@ public enum PowerShutdownOutcome: UInt64, Sendable {
   /// The shutdown was refused, but rollback has not finished. The machine is
   /// degraded until the composition's recovery machinery completes it.
   case rollbackInProgress = 3
+}
+
+/// The system sleep state the power service enters (Tarwin.md section 26.1).
+public enum PowerSleepMode: UInt64, Sendable {
+  case suspendToIdle = 0
+  case connectedStandby = 1
+}
+
+/// What one synchronous sleep cycle reached. The wake cases are successful
+/// entries that returned; the other cases are refusals or unfinished recovery,
+/// with the machine running rather than asleep.
+public enum PowerSleepOutcome: UInt64, Sendable {
+  case wakeInterrupt = 0
+  case wakeTimer = 1
+  case wakeNetworkPattern = 2
+  case wakePolicyChange = 3
+  case armingFailed = 4
+  case deviceRefused = 5
+  case platformRefused = 6
+  /// Deep idle returned with no latched wake.
+  case platformReturned = 7
+  /// A refusal's rollback or drain has not finished. The machine is degraded
+  /// until the composition's recovery machinery completes it.
+  case recovering = 8
 }
 
 /// The thermal state the kernel is enforcing.
@@ -481,6 +505,21 @@ extension LibTessera {
   ) throws(TesseraError) -> PowerShutdownOutcome {
     let result = try call(TarwinCall.powerShutdown, power.raw, kind.rawValue)
     guard let outcome = PowerShutdownOutcome(rawValue: result.first) else {
+      throw TesseraError(.badState)
+    }
+    return outcome
+  }
+
+  /// Train-private: enter suspend-to-idle or connected standby. The call is
+  /// synchronous through the deep-idle cycle. `Busy` is a temporary inhibitor
+  /// such as a wake lock or a pending wake; `BadState` is a transition already
+  /// in flight or the terminal state after shutdown; `Unsupported` is a mode
+  /// the board does not have. No supported mode is silently demoted.
+  public mutating func powerSleep(
+    _ power: Handle, mode: PowerSleepMode
+  ) throws(TesseraError) -> PowerSleepOutcome {
+    let result = try call(TarwinCall.powerSleep, power.raw, mode.rawValue)
+    guard let outcome = PowerSleepOutcome(rawValue: result.first) else {
       throw TesseraError(.badState)
     }
     return outcome

@@ -27,6 +27,8 @@ final class ServiceRig: @unchecked Sendable {
   let cpus: UnsafeMutablePointer<BootstrapCPU>
   let cpuCount: Int
   let areas: KernelServiceAreas
+  /// The pinned control-page window `areas` strides through.
+  let areaPages: UnsafeMutableRawBufferPointer
   private let graph: UnsafeMutablePointer<WaitPropagation>
   private let tables: UnsafeMutablePointer<KernelServiceTables>
   private var storage: [UnsafeMutableRawPointer] = []
@@ -74,6 +76,7 @@ final class ServiceRig: @unchecked Sendable {
     let pages = UnsafeMutableRawBufferPointer.allocate(
       byteCount: host.threadCount * 4096, alignment: 4096)
     memset(pages.baseAddress!, 0, pages.count)
+    areaPages = pages
     let areaBytes = UnsafeMutableRawBufferPointer(
       start: pages.baseAddress!.advanced(by: KernelServiceAreaLayout.messageBytesOffset),
       count: pages.count - KernelServiceAreaLayout.messageBytesOffset)
