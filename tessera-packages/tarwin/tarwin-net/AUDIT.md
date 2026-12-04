@@ -359,7 +359,8 @@ ring refill, completion synchronization retry and epoch-recovery reset over
 owner-supplied lane, retry and pool storage, NET-094), `TxPins` (`TxPinTable`: what every outstanding transmit
 bridge pin names, with exact token and caller-pin indexes and the offload
 request of both copy and referenced packets, NET-092),
-`NetBytes` (packet views, addresses), `TimerQueue` (`TimerHeap`
+`NetBytes` (packet views, addresses and the concatenated-span Internet
+checksum accumulator, NET-095), `TimerQueue` (`TimerHeap`
 in owner-supplied storage), `Sha256` (streaming digest and HMAC), `Ipv4`,
 `Ipv6Chain`, `Datagram` (UDP decode), `Rss`, `Pacing`, `AccEcn`,
 `BbrControl`, `CubicControl`, `PragueControl`, `TcpSegment` (segment and

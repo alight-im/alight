@@ -309,6 +309,23 @@ final class EndpointZeroCopyTests: XCTestCase {
     XCTAssertEqual(ctx.worker.pumpMailbox(koid!)?.bytesSent, UInt64(payload.count))
   }
 
+  func testConcatenatedChecksumReadsSpansInPlaceAcrossOddBoundaries() {
+    let bytes: [UInt8] = [0xaa, 0xbb, 0xcc, 0xdd, 1, 2, 3, 4, 5]
+    let cuts = [1, 0, 2, 1, 3, 0, 2]
+    bytes.withUnsafeBytes { raw in
+      let view = PacketBytes(raw)
+      var checksum = ConcatenatedChecksum()
+      var at = 0
+      for length in cuts {
+        guard let piece = view.slice(at, length) else { return XCTFail("test cut outside bytes") }
+        checksum.add(piece)
+        at += length
+      }
+      XCTAssertEqual(at, bytes.count)
+      XCTAssertEqual(checksum.folded, sumBytes(view, 0, view.count, 0))
+    }
+  }
+
   func testConcatenatedSpanChecksumUsesWireAlignmentAcrossOddBoundaries() {
     let pieces: [(address: UInt64, bytes: [UInt8])] = [
       (0x100, [0xaa, 0xbb, 0xcc]),

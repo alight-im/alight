@@ -391,6 +391,50 @@ public struct TvGpuDeviceInterface: ~Copyable {
     }
   }
 
+  private static func spansOverlap(
+    baseA: UInt64, bytesA: UInt64, baseB: UInt64, bytesB: UInt64
+  ) -> Bool {
+    baseA < baseB + bytesB && baseB < baseA + bytesA
+  }
+
+  /// Whether a span overlaps memory already owned by the transport. Every
+  /// non-idle lane's rings are owned memory, including the rings of the lane
+  /// registering an image. Registered backing is owned by its own lane; an
+  /// overlap there refuses only across lanes, because same-context aliases
+  /// are admitted once and exact source/destination disjointness is enforced
+  /// when a command uses them. The lane and image bounds make this a fixed
+  /// cost of the device geometry, never a scan of transport history.
+  private func overlapsOwnedMemory(
+    base: UInt64, bytes: UInt64, sameLane: Int?
+  ) -> Bool {
+    for lane in lanes.indices where lanes[lane].status != .idle {
+      guard let commandBytes = TvGpuTransportLayout.commandBytes(
+        capacity: Int(lanes[lane].commandCapacity)),
+        let receiptBytes = TvGpuTransportLayout.receiptBytes(
+          capacity: Int(lanes[lane].receiptCapacity))
+      else { continue }
+      if Self.spansOverlap(
+        baseA: base, bytesA: bytes,
+        baseB: lanes[lane].commandRingBase, bytesB: UInt64(commandBytes))
+        || Self.spansOverlap(
+          baseA: base, bytesA: bytes,
+          baseB: lanes[lane].receiptRingBase, bytesB: UInt64(receiptBytes))
+      {
+        return true
+      }
+    }
+    for index in images.indices {
+      if let sameLane, images[index].lane == sameLane { continue }
+      guard let image = images[index].image else { continue }
+      if Self.spansOverlap(
+        baseA: base, bytesA: bytes, baseB: image.base, bytesB: image.bytes)
+      {
+        return true
+      }
+    }
+    return false
+  }
+
   /// The atomic negotiation evaluation of GP-075: every rule of the
   /// transport profile 1 negotiation plus the wire's ring-memory rules,
   /// either accepted whole or refused with nothing changed.
@@ -424,7 +468,16 @@ public struct TvGpuDeviceInterface: ~Copyable {
       machine.validateInterfaceGuestMemory(
         base: slot.commandRingBase, bytes: commandByteCount),
       machine.validateInterfaceGuestMemory(
-        base: slot.receiptRingBase, bytes: receiptByteCount),
+        base: slot.receiptRingBase, bytes: receiptByteCount)
+    else { return .stored }
+    // Ownership is exact before either byte is written: no ring may overlap
+    // another lane's rings or registered backing. This test must precede
+    // zeroing, since zeroing the memory first would already corrupt the
+    // owner the negotiation is required to refuse.
+    guard !overlapsOwnedMemory(
+      base: slot.commandRingBase, bytes: commandByteCount, sameLane: nil),
+      !overlapsOwnedMemory(
+        base: slot.receiptRingBase, bytes: receiptByteCount, sameLane: nil),
       machine.zeroInterfaceGuestMemory(base: slot.commandRingBase, bytes: commandByteCount),
       machine.zeroInterfaceGuestMemory(base: slot.receiptRingBase, bytes: receiptByteCount)
     else { return .stored }
@@ -492,7 +545,8 @@ public struct TvGpuDeviceInterface: ~Copyable {
       imageBase <= UInt64.max - byteCount,
       UInt64(width) * UInt64(height) * 4 <= byteCount,
       resolveImage(lane: lane, id: id) == nil,
-      machine.validateInterfaceGuestMemory(base: imageBase, bytes: byteCount)
+      machine.validateInterfaceGuestMemory(base: imageBase, bytes: byteCount),
+      !overlapsOwnedMemory(base: imageBase, bytes: byteCount, sameLane: lane)
     else { return .stored }
     // One lane presents exactly one surface (decision GP-076).
     guard !surface || lanes[lane].surfaceId == 0 else { return .stored }

@@ -17,12 +17,32 @@ public struct LazyVectorArea: Equatable, Sendable {
 /// the memory: it gives a thread an area before it reports the thread's
 /// first-use trap to the scheduler (the trap comes from user code, so it
 /// can allocate), keeps the area where it is until the thread is gone, and
-/// answers by the thread's identity without searching, since a switch asks.
+/// answers by the thread's identity without scanning, since a switch asks.
 public protocol LazyVectorStorage {
-  /// The area of `unit` for `thread`, or nil when the thread has none: the
-  /// unit is then refused at first use.
+  /// The area of `unit` already assigned to `thread`, or nil when the thread
+  /// has none. Looking one up is the context-switch path: it may not
+  /// allocate, because the switch itself cannot fail or wait for memory.
   @_semantics("tarwin.context.any")
   mutating func area(of unit: ExtendedVectorUnit, thread: UInt64) -> LazyVectorArea?
+
+  /// The area of `unit` for `thread` at the thread's first-use trap,
+  /// assigning pinned memory when this unit has none yet. The trap is taken
+  /// from user code, so this is the one place the composition may do that
+  /// bounded work; nil refuses the unit.
+  @_semantics("tarwin.context.any")
+  mutating func prepareArea(of unit: ExtendedVectorUnit, thread: UInt64) -> LazyVectorArea?
+}
+
+extension LazyVectorStorage {
+  /// Compositions that preassign every thread area need no work in the
+  /// first-use path. Fixed-pool storage overrides this hook so context
+  /// switches remain lookups while first use can take memory from the pool.
+  @_semantics("tarwin.context.any")
+  public mutating func prepareArea(
+    of unit: ExtendedVectorUnit, thread: UInt64
+  ) -> LazyVectorArea? {
+    area(of: unit, thread: thread)
+  }
 }
 
 /// One architecture's lazy units, as the three calls the scheduler makes

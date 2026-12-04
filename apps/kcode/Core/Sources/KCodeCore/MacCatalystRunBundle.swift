@@ -21,6 +21,18 @@ public struct MacCatalystRunPlan: Sendable, Equatable {
     self.executableName = executableName
     self.bundle = bundle
   }
+
+  /// What `kcode run --dry-run` prints for this arrangement. The staging
+  /// step is a comment because it is KCode file work rather than one shell
+  /// command; the final line keeps the bundled executable's whole path,
+  /// since the products-directory name is not on `PATH`.
+  public var dryRunDescription: String {
+    """
+    \(buildCommand.display)
+    # stage \(executableName) as \(bundle.path)
+    \(runCommand.invocation)
+    """
+  }
 }
 
 /// The temporary application bundle a Mac Catalyst executable runs from.
