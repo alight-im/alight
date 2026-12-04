@@ -90,18 +90,10 @@ public final class EthernetLink {
   private var runtimes: [NdRuntime] = []
   private let runtimeLimit: Int
 
-  private struct PrefixKey: Hashable {
-    let length: Int
-    let bytes: [UInt8]
-  }
-  /// On-link prefixes, found by exact masked key per distinct length.
-  private var onLink: [PrefixKey: Int] = [:]
-  /// Distinct prefix lengths present, longest first, per address width.
-  private var lengths4: [Int] = []
-  private var lengths6: [Int] = []
-  private let prefixLimit: Int
-  private var gateway4: [UInt8]?
-  private var gateway6: [UInt8]?
+  /// On-link prefixes and default gateways in the allocation-free route
+  /// table (NET-090). The hosted link owns the table's words; a kernel
+  /// composition sizes and uses the table directly.
+  private var routeWords: [UInt64]
 
   private struct Held {
     let packet: [UInt8]
@@ -135,7 +127,8 @@ public final class EthernetLink {
   public init?(
     mac: [UInt8], vlan: UInt16? = nil, priority: UInt8 = 0, vlanOffload: Bool = false,
     heldPerHop: Int = 3, heldLimit: Int = 256, hopLimit: Int = 64,
-    holdNs: UInt64 = 3_000_000_000, runtimeLimit: Int = 16, prefixLimit: Int = 64
+    holdNs: UInt64 = 3_000_000_000, runtimeLimit: Int = 16, prefixLimit: Int = 64,
+    routeKey: (UInt64, UInt64) = (0, 0)
   ) {
     guard unicastMac(mac), vlan.map({ (1...4094).contains($0) }) ?? true, priority < 8,
       heldPerHop > 0, heldLimit >= heldPerHop, hopLimit > 0, holdNs > 0, runtimeLimit > 0,
@@ -150,7 +143,18 @@ public final class EthernetLink {
     self.hopLimit = hopLimit
     self.holdNs = holdNs
     self.runtimeLimit = runtimeLimit
-    self.prefixLimit = prefixLimit
+    guard let routeWords = EthernetRouteTable.storageWords(capacity: prefixLimit).map({
+      [UInt64](repeating: 0, count: $0)
+    }) else { return nil }
+    self.routeWords = routeWords
+    let formatted = self.routeWords.withUnsafeMutableBufferPointer {
+      EthernetRouteTable(formatting: $0, capacity: prefixLimit, key: routeKey) != nil
+    }
+    guard formatted else { return nil }
+  }
+
+  private func withRoutes<R>(_ body: (EthernetRouteTable) -> R) -> R {
+    routeWords.withUnsafeMutableBufferPointer { body(EthernetRouteTable(attaching: $0)!) }
   }
 
   // MARK: Configuration
@@ -179,67 +183,33 @@ public final class EthernetLink {
     return true
   }
 
-  private static func masked(_ address: [UInt8], _ length: Int) -> [UInt8] {
-    var out = address
-    for index in 0..<out.count {
-      let bit = index * 8
-      if bit >= length {
-        out[index] = 0
-      } else if length - bit < 8 {
-        out[index] &= UInt8(truncatingIfNeeded: 0xff00 >> (length - bit))
-      }
-    }
-    return out
-  }
-
-  /// Declare a prefix on-link: its destinations are neighbors.
+  /// Declare a prefix on-link: its destinations are neighbors. The prefix
+  /// must be canonical (host bits clear); duplicate declarations are
+  /// reference-counted as before.
   @discardableResult
   public func addOnLink(prefix: [UInt8], length: Int) -> Bool {
-    guard prefix.count == 4 || prefix.count == 16, length >= 0, length <= prefix.count * 8,
-      Self.masked(prefix, length) == prefix
-    else { return false }
-    let key = PrefixKey(length: length, bytes: prefix)
-    if let count = onLink[key] {
-      onLink[key] = count + 1
-      return true
-    }
-    guard onLink.count < prefixLimit else { return false }
-    onLink[key] = 1
-    if prefix.count == 4 {
-      if !lengths4.contains(length) { lengths4 = (lengths4 + [length]).sorted(by: >) }
-    } else if !lengths6.contains(length) {
-      lengths6 = (lengths6 + [length]).sorted(by: >)
-    }
-    return true
+    guard let address = NetAddress(prefix) else { return false }
+    return withRoutes { $0.add(prefix: address, length: length) }
   }
 
   @discardableResult
   public func removeOnLink(prefix: [UInt8], length: Int) -> Bool {
-    let key = PrefixKey(length: length, bytes: prefix)
-    guard let count = onLink[key] else { return false }
-    if count > 1 {
-      onLink[key] = count - 1
-      return true
-    }
-    onLink[key] = nil
-    if !onLink.keys.contains(where: { $0.length == length && $0.bytes.count == prefix.count }) {
-      if prefix.count == 4 {
-        lengths4.removeAll { $0 == length }
-      } else {
-        lengths6.removeAll { $0 == length }
-      }
-    }
-    return true
+    guard let address = NetAddress(prefix) else { return false }
+    return withRoutes { $0.remove(prefix: address, length: length) }
   }
 
   /// Set or clear the router for destinations no on-link prefix covers.
   /// Without one, IPv6 uses the routers its advertisements announced.
   @discardableResult
   public func setGateway(family: IpFamily, _ address: [UInt8]?) -> Bool {
-    let width = family == .v4 ? 4 : 16
-    if let address { guard address.count == width, validNextHop(address) else { return false } }
-    if family == .v4 { gateway4 = address } else { gateway6 = address }
-    return true
+    let inline: NetAddress?
+    if let address {
+      guard let parsed = NetAddress(address) else { return false }
+      inline = parsed
+    } else {
+      inline = nil
+    }
+    return withRoutes { $0.setGateway(family: family, inline) }
   }
 
   // MARK: Receive
@@ -352,11 +322,8 @@ public final class EthernetLink {
 
   /// Longest on-link prefix covering `address`, as its length.
   private func onLinkLength(_ address: [UInt8]) -> Int? {
-    for length in address.count == 4 ? lengths4 : lengths6
-    where onLink[PrefixKey(length: length, bytes: Self.masked(address, length))] != nil {
-      return length
-    }
-    return nil
+    guard let inline = NetAddress(address) else { return nil }
+    return withRoutes { $0.onLinkLength(inline) }
   }
 
   private func hop(source: [UInt8], destination: [UInt8], at now: UInt64) -> Hop {
@@ -381,12 +348,13 @@ public final class EthernetLink {
         return .neighbor(destination)
       }
       if destination[0] == 169, destination[1] == 254 { return .neighbor(destination) }
-      return gateway4.map { .neighbor($0) } ?? .none
+      if let gateway = withRoutes({ $0.gateway(.v4) }) { return .neighbor(gateway.bytes) }
+      return .none
     }
     if destination[0] == 0xff { return .group(multicastMac(destination)) }
     if destination[0] == 0xfe, destination[1] & 0xc0 == 0x80 { return .neighbor(destination) }
     if onLinkLength(destination) != nil { return .neighbor(destination) }
-    if let gateway6 { return .neighbor(gateway6) }
+    if let gateway = withRoutes({ $0.gateway(.v6) }) { return .neighbor(gateway.bytes) }
     for runtime in runtimes where runtime.interface.address.count == 16 {
       if let router = runtime.defaultRouters(at: now).first { return .neighbor(router) }
     }

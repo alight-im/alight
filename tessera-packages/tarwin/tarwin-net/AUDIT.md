@@ -349,6 +349,9 @@ unconverted worker surface, NET-087), `UdpErrors` (the UDP fatal,
 extended-error and path-MTU classification of ICMP errors, NET-088),
 `EthernetInput` (`EthernetFrameView`: inline link addresses, EtherType,
 tag and payload offset of one frame, read in place, NET-089),
+`EthernetRoutes` (`EthernetRouteTable`: canonical on-link prefixes,
+their declaration references and the two default gateways in the owner's
+words, longest-prefix lookup through the keyed exact-prefix index, NET-090),
 `NetBytes` (packet views, addresses), `TimerQueue` (`TimerHeap`
 in owner-supplied storage), `Sha256` (streaming digest and HMAC), `Ipv4`,
 `Ipv6Chain`, `Datagram` (UDP decode), `Rss`, `Pacing`, `AccEcn`,

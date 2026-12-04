@@ -1,0 +1,66 @@
+# USB4 and Thunderbolt routers
+
+Regular Swift user-space driver code. `Usb4` is the host-interface and
+control-channel side of DeviceKit.md section 10.2 item 3: the driver of a
+USB4 host router's PCIe function, which discovers the router fabric, and on
+which the tunnel-establishment logic (USB3, DisplayPort and PCIe tunnels,
+with PCIe tunnels behind user approval) is built.
+
+## What is here
+
+`Usb4ControlChannel` (`HostInterface.swift`) takes the host interface's
+register block (the NHI behind the function's BAR0), DMA memory and time.
+It programs the control ring pair (ring entries of the transmit and receive
+ring register areas, enabled through the options areas), posts every
+receive frame at start, and from then on `service(now:)` — called on the
+interface's interrupt and on polling — moves queued requests onto the wire,
+retires transmit frames the interface has consumed, takes receive frames
+apart and matches answers to their requests.
+
+Control channel frames are big-endian, dword-aligned, and end in a
+four-byte big-endian CRC32C of everything before them (decision PD-125);
+ring descriptors and the register block are little-endian. A frame with a
+bad CRC, a bad size, or start and end type fields that disagree is dropped
+and counted, never parsed. A response is matched to its request by route,
+port, space, offset and the two-bit sequence number, never by arrival
+order. An error packet carries no sequence number and answers the oldest
+request still on the wire, as the control channel serializes them.
+
+Requests wait at most `requestTimeLimitMicroseconds` on the wire before
+being retransmitted, up to `Usb4Limits.retries` times; then they complete
+as `timedOut`. At most four requests are on the wire at once (the sequence
+field is two bits); the rest wait in order. Reads and writes are bounded
+to the wire's sixty dwords.
+
+Hot-plug events arrive through `service` as `Usb4PlugEvent` values (the
+route of the router reporting, its adapter number, plug or unplug) and are
+acknowledged with the shaped error packet the specification wants, so the
+router raises the next one.
+
+`Usb4Enumerator` (`Topology.swift`) walks the fabric: the host router's
+configuration space gives its ports, each port's adapter configuration
+space gives its type, a trained lane adapter (a nonzero current speed in
+`LANE_ADP_CS_1`) that is not the router's upstream port leads to the router
+below it. Every router and adapter is read exactly once; what cannot be
+read is listed in `inaccessible` rather than guessed. `readConfig` and
+`writeConfig` are the waited-for form of the channel's operations, pumping
+`service` through a delay source.
+
+## What is not here yet
+
+Tunnel establishment (USB3, DisplayPort, PCIe paths through the fabric),
+the user-approval gate for PCIe tunnels of DeviceKit.md 10.2 item 3,
+interdomain service, retimer access and the DeviceKit driver object that
+binds this to a PCI function's node. The wire-level pieces below are
+written so those land on top without reshaping them.
+
+## Simulation
+
+`Usb4Simulation` is a memory-backed host interface plus a router network:
+the NHI emulation consumes posted transmit descriptors, answers their
+packets through the network, fills posted receive descriptors with the
+answers and with plug events the routers raise, and can be told to corrupt
+a frame or go silent. Tests cover the wire formats (including the CRC32C
+vector), read/write round trips, refusal of absent routers, retries after
+corruption, timeout of a dead fabric, fabric enumeration with bounded
+access counts, and plug/unplug events in both directions.
