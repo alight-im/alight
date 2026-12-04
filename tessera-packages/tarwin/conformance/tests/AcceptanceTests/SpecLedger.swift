@@ -240,7 +240,7 @@ private func budget(named name: String) -> Budget? {
     "GPU": [
       "gpu.memory-charging", "gpu.device-local-aperture", "gpu.fences",
       "gpu.doorbell-revocation", "gpu.address-spaces", "gpu.user-mode-queues",
-      "gpu.presentation-deadline", "device.kmetal-paravirtual-gpu",
+      "gpu.presentation-deadline", "gpu.device-interface", "device.kmetal-paravirtual-gpu",
     ],
     "Hypervisor": [
       "hv.guest-tessera", "hv.guest-linux", "hv.guest-android", "hv.guest-windows",

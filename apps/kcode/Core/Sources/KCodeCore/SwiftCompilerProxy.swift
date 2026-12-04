@@ -196,7 +196,17 @@ public enum SwiftCompilerProxy {
     targetTriple: String?,
     moduleDirectories: [URL]
   ) -> [String] {
-    guard let targetTriple, !targetTriple.isEmpty else { return arguments }
+    let carriesKiosModuleSet = !moduleDirectories.isEmpty
+    guard let targetTriple, !targetTriple.isEmpty else {
+      // A host build has no second target environment to separate: the
+      // destination and any host tools are the same platform, so every
+      // compile keeps the module surface and receives only the per-module
+      // dependency behavior.
+      if carriesKiosModuleSet {
+        return applyingDependencyModuleTransforms(arguments)
+      }
+      return arguments
+    }
     var transformed = arguments
     for index in transformed.indices.dropLast()
     where transformed[index] == "-target" && sameTripleShape(transformed[index + 1], targetTriple) {
@@ -207,8 +217,10 @@ public enum SwiftCompilerProxy {
     for index in transformed.indices.dropLast() where transformed[index] == "-target" {
       finalTarget = transformed[index + 1]
     }
-    guard finalTarget != targetTriple else { return transformed }
-    return strippingTargetOnlyArguments(transformed, moduleDirectories: moduleDirectories)
+    guard finalTarget == targetTriple else {
+      return strippingTargetOnlyArguments(transformed, moduleDirectories: moduleDirectories)
+    }
+    return carriesKiosModuleSet ? applyingDependencyModuleTransforms(transformed) : transformed
   }
 
   /// Whether two triples differ only by OS version numbers. Unlike a plain
@@ -246,6 +258,90 @@ public enum SwiftCompilerProxy {
     return String(component[..<firstVersionCharacter])
   }
 
+  /// Applies the module-specific compile behavior needed by packages in
+  /// Harmony's dependency graph. These are source-level compatibility
+  /// constraints, not patches to the dependency checkouts:
+  ///
+  /// - `Atomics` compiles outside Foundation's compatibility surface, so the
+  ///   imports that make the open-source Foundation look like Apple's one
+  ///   module must not be forced into it.
+  /// - `HarmonyApp` has transitional files that import KCoreGraphics,
+  ///   KCoreImage and KImageIO by their real module names. A module cannot
+  ///   also be named directly while it is the target of an alias, so those
+  ///   three aliases stay in force for every other module only.
+  /// - `Crypto` must never see `CryptoKit=Crypto`: inside swift-crypto that
+  ///   alias makes the module import itself.
+  /// - Clerk's modules import CryptoKit unconditionally. When the module set
+  ///   does not already provide CryptoKit through an alias such as
+  ///   `CryptoKit=KCryptoKit`, swift-crypto's `Crypto` module is the fallback
+  ///   implementation, so that alias is injected only there rather than
+  ///   rewriting every `Crypto` import in the graph.
+  static func applyingDependencyModuleTransforms(_ arguments: [String]) -> [String] {
+    guard let moduleName = moduleName(in: arguments) else { return arguments }
+    let transformsAtomics = moduleName == "Atomics"
+    let transformsHarmonyApp = moduleName == "HarmonyApp"
+    let transformsCrypto = moduleName == "Crypto"
+
+    guard transformsAtomics || transformsHarmonyApp || transformsCrypto || moduleName.hasPrefix("Clerk")
+    else { return arguments }
+
+    var output: [String] = []
+    var index = 0
+    while index < arguments.count {
+      let argument = arguments[index]
+      let next = index + 1 < arguments.count ? arguments[index + 1] : nil
+      let next2 = index + 2 < arguments.count ? arguments[index + 2] : nil
+      let next3 = index + 3 < arguments.count ? arguments[index + 3] : nil
+
+      if transformsAtomics,
+         argument == "-Xfrontend", next == "-import-module", next2 == "-Xfrontend",
+         implicitlyImportedFoundationModule(next3) {
+        index += 4
+      } else if transformsAtomics,
+                argument == "-import-module", implicitlyImportedFoundationModule(next) {
+        index += 2
+      } else if transformsHarmonyApp,
+                argument == "-module-alias",
+                next == "CoreGraphics=KCoreGraphics" || next == "CoreImage=KCoreImage" || next == "ImageIO=KImageIO" {
+        index += 2
+      } else if transformsCrypto,
+                argument == "-module-alias", next == "CryptoKit=Crypto" {
+        index += 2
+      } else {
+        output.append(argument)
+        index += 1
+      }
+    }
+
+    if moduleName.hasPrefix("Clerk"), !aliasesCryptoKit(output) {
+      output += ["-module-alias", "CryptoKit=Crypto"]
+    }
+    return output
+  }
+
+  /// The `-module-name` of one compiler invocation.
+  static func moduleName(in arguments: [String]) -> String? {
+    for index in arguments.indices.dropLast() where arguments[index] == "-module-name" {
+      return arguments[index + 1]
+    }
+    return nil
+  }
+
+  /// Whether `module` is one of the open-source Foundation pieces Apple's
+  /// Foundation folds into the `Foundation` module.
+  static func implicitlyImportedFoundationModule(_ module: String?) -> Bool {
+    module == "FoundationNetworking" || module == "FoundationXML"
+  }
+
+  /// Whether the arguments already alias `CryptoKit` to another module.
+  static func aliasesCryptoKit(_ arguments: [String]) -> Bool {
+    for index in arguments.indices.dropLast()
+    where arguments[index] == "-module-alias" && arguments[index + 1].hasPrefix("CryptoKit=") {
+      return true
+    }
+    return false
+  }
+
   /// Removes the compile and link surface that belongs only to the target's
   /// KiOS module set. The open-source Foundation's `Darwin` implicit import
   /// deliberately stays: host Apple compiles use Apple's Foundation, whose
@@ -259,9 +355,6 @@ public enum SwiftCompilerProxy {
       modulePaths.contains { modulePath in
         path == modulePath || path.hasPrefix(modulePath + "/")
       }
-    }
-    func implicitlyImportedFoundationModule(_ module: String?) -> Bool {
-      module == "FoundationNetworking" || module == "FoundationXML"
     }
 
     var output: [String] = []

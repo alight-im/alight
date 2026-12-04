@@ -16,7 +16,7 @@ import MeshScaleWireGuard
 ///   MESH_TCS_TOKEN     enroll through the TCS bridge instead
 ///   MESH_NAME          device name          (default hostname)
 ///   MESH_LISTEN_PORT   wireguard udp port   (default 0 = kernel-chosen)
-///   MESH_DNS_LISTEN    magic dns bind       (default [::1]:5354)
+///   MESH_DNS_LISTEN    magic dns bind       (default [::1]:53 on Linux, [::1]:5354 elsewhere)
 ///   MESH_SOCKET        ipc socket path      (default /var/run/meshscaled.sock)
 ///   MESH_SOCKET_GROUP  group allowed to use the socket (mode 0660;
 ///                       default none: 0600, owner only)

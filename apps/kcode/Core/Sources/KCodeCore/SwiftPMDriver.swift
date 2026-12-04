@@ -222,7 +222,18 @@ public struct SwiftPMDriver: Sendable {
   /// those are safe to alias — see
   /// `FrameworkAliases.swiftPMFlags(availableModules:)`.
   public func resolvableKiosModules(for request: BuildRequest) async throws -> KiosModuleSet {
-    let manifest = try await manifest(for: request.package, using: request)
+    try await resolvableKiosModules(
+      for: request,
+      manifest: try await manifest(for: request.package, using: request))
+  }
+
+  /// `resolvableKiosModules(for:)` with the package's manifest already
+  /// loaded. Run uses this so executable selection and alias resolution do
+  /// not pay for a second `swift package dump-package` process.
+  public func resolvableKiosModules(
+    for request: BuildRequest,
+    manifest: PackageManifest
+  ) async throws -> KiosModuleSet {
     let directories = try kiosModuleDirectories(for: request)
     return KiosModuleSet(
       directories: directories,
@@ -373,26 +384,27 @@ public struct SwiftPMDriver: Sendable {
     }
   }
 
-  /// Adds the compiler proxy to a SwiftPM command when the build plans both
-  /// destination and host compilations. Native-engine destination builds need
-  /// the proxy for their target-triple rewrite even without KiOS modules;
-  /// other build systems need it only when the command carries a target KiOS
-  /// module set host tools must not see.
+  /// Adds the compiler proxy to a SwiftPM command when the build needs
+  /// compiler-argument mediation. Native-engine destination builds need the
+  /// proxy for their target-triple rewrite even without KiOS modules; any
+  /// build carrying a KiOS module set needs it for host/target separation in
+  /// a cross build and for the per-module dependency behavior in every build.
   func commandWithCompilerProxy(
     _ command: Command,
     for request: BuildRequest,
     kiosModules: KiosModuleSet
   ) throws -> Command {
-    guard let targetTriple = request.destination?.targetTriple else { return command }
+    let targetTriple = request.destination?.targetTriple
     let carriesTargetModules = request.kiosAliasing && !kiosModules.directories.isEmpty
-    guard request.buildSystem == .native || carriesTargetModules else { return command }
+    guard carriesTargetModules || (targetTriple != nil && request.buildSystem == .native)
+    else { return command }
 
     let swift = try swiftExecutable(for: request)
     let realCompiler = try SwiftCompilerProxy.swiftCompiler(forSwift: swift)
     var command = command
     command.environment.merge(
       SwiftCompilerProxy.environment(
-        targetTriple: targetTriple,
+        targetTriple: targetTriple ?? "",
         moduleDirectories: kiosModules.directories,
         realCompiler: realCompiler,
         proxyExecutable: SwiftCompilerProxy.proxyExecutablePath()),
@@ -526,9 +538,101 @@ public struct SwiftPMDriver: Sendable {
       for: request, kiosModules: kiosModules)
   }
 
+  /// The request `swift run` should receive for `request`, resolved
+  /// against `manifest`.
+  ///
+  /// SwiftPM runs executable targets, while a package can keep an app
+  /// entry point in a library target for a bundling tool. When the request
+  /// names such a target (or a library product made of one), this chooses
+  /// the package executable whose own target dependency graph reaches it or
+  /// shares its application target. Harmony is the motivating shape: its
+  /// iOS entry target and its macOS executable both depend on the same
+  /// application target, while the tunnel helper does not.
+  public func runRequest(
+    for request: BuildRequest,
+    manifest: PackageManifest
+  ) throws -> BuildRequest {
+    let executableTargets = manifest.targets.filter { $0.type == "executable" }
+    guard !executableTargets.isEmpty else {
+      throw KCodeError.invalidArgument(
+        "`kcode run` needs an executable target; \(manifest.name) declares none"
+      )
+    }
+
+    var selected = request
+    var roots: [String]
+    if let product = request.product {
+      if executableTargets.contains(where: { $0.name == product }) {
+        return request
+      }
+      if let entry = manifest.products.first(where: { $0.name == product }) {
+        let targets = entry.targets ?? []
+        if targets.contains(where: { target in
+          executableTargets.contains(where: { $0.name == target })
+        }) {
+          return request
+        }
+        roots = targets
+      } else {
+        roots = [product]
+      }
+    } else if let target = request.target {
+      if executableTargets.contains(where: { $0.name == target }) {
+        return request
+      }
+      roots = [target]
+    } else {
+      guard executableTargets.count == 1,
+            let executable = executableTargets.first
+      else {
+        let names = executableTargets.map(\.name).sorted().joined(separator: ", ")
+        throw KCodeError.invalidArgument(
+          "`kcode run` cannot choose among the package's executables (\(names)); pass --scheme, --product or --target"
+        )
+      }
+      selected.target = executable.name
+      return selected
+    }
+
+    let rootDepths = manifest.targetDependencyDepths(targets: roots)
+    let nearest: [(target: PackageManifest.Target, depth: Int)] = executableTargets.compactMap { executable in
+      let closure = manifest.targetDependencyClosure(target: executable.name)
+      let depth = closure.compactMap { rootDepths[$0] }.min()
+      guard let depth else { return nil }
+      return (target: executable, depth: depth)
+    }
+    let closestDepth = nearest.map(\.depth).min()
+    let candidates = nearest.filter { $0.depth == closestDepth }.map(\.target)
+    guard candidates.count == 1, let executable = candidates.first else {
+      let names = candidates.map(\.name).sorted().joined(separator: ", ")
+      if candidates.isEmpty {
+        throw KCodeError.invalidArgument(
+          "`kcode run` found no executable target reaching \(roots.joined(separator: ", "))"
+        )
+      }
+      throw KCodeError.invalidArgument(
+        "`kcode run` cannot choose among the executables reaching \(roots.joined(separator: ", ")) (\(names)); pass the executable with --scheme, --product or --target"
+      )
+    }
+    selected.product = nil
+    selected.target = executable.name
+    return selected
+  }
+
+  /// The request `swift run` should receive for `request`, with the
+  /// package's manifest loaded through this driver's toolchain and scratch
+  /// settings.
+  public func runRequest(for request: BuildRequest) async throws -> BuildRequest {
+    try runRequest(
+      for: request,
+      manifest: try await manifest(for: request.package, using: request))
+  }
+
   /// The `swift run` command for `request`: a build's flags (minus
   /// `--product`/`--target`, which `run` takes as a positional executable
   /// after every SwiftPM option), plus `--` and the program's own arguments.
+  /// Pass the result of `runRequest(for:)` so library app-entry targets
+  /// resolve to their executable before this command is formed.
   public func runCommand(
     for request: BuildRequest,
     arguments programArguments: [String] = [],
@@ -750,18 +854,20 @@ public struct SwiftPMDriver: Sendable {
   /// `console`. The program inherits the terminal.
   public func run(_ request: BuildRequest, arguments programArguments: [String] = []) async throws {
     try Self.requirePackage(at: request.package)
+    let manifest = try await manifest(for: request.package, using: request)
+    let runRequest = try runRequest(for: request, manifest: manifest)
     var command = try runCommand(
-      for: request, arguments: programArguments,
-      kiosModules: try await resolvableKiosModules(for: request))
-    if let tree = kiosTree(for: request) {
-      let products = try await binPath(for: request)
+      for: runRequest, arguments: programArguments,
+      kiosModules: try await resolvableKiosModules(for: runRequest, manifest: manifest))
+    if let tree = kiosTree(for: runRequest) {
+      let products = try await binPath(for: runRequest)
       let environment = ProcessInfo.processInfo.environment
       var runtime = try KiosRuntimeEnvironment(
-        kiosTree: tree.url, products: products, destination: request.destination,
+        kiosTree: tree.url, products: products, destination: runRequest.destination,
         environment: environment).variables
       if runtime["KIOS_HOST_BRIDGE"] == nil,
          environment["KIOS_HOST_BRIDGE"]?.isEmpty != false,
-         let bridge = try await hostBridge(for: request, in: tree) {
+         let bridge = try await hostBridge(for: runRequest, in: tree) {
         runtime["KIOS_HOST_BRIDGE"] = bridge.path
       }
       for (name, value) in runtime {
