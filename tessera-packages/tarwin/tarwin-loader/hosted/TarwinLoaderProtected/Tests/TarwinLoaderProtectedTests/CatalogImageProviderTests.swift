@@ -18,6 +18,8 @@ final class CatalogKernelState {
   var locked = false
   /// Module names judged, in order.
   var judged: [String] = []
+  /// The process `svec` scales executable judgement was asked with.
+  var executableJudgements: [UInt8?] = []
   /// Blocks out, by address.
   var live: [UnsafeMutableRawPointer: Int] = [:]
   /// Allocations until one is refused; nil refuses none.
@@ -97,6 +99,18 @@ struct CatalogKernel: ImageLoadKernel {
       return .refused(.invalid)
     }
     XCTAssertEqual(file.baseAddress, image.file.baseAddress)
+    return image.admission
+  }
+
+  mutating func judgeExecutable(_ file: UnsafeRawBufferPointer, processVScale: UInt8?)
+    -> LoaderExecutionAdmission?
+  {
+    XCTAssertFalse(state.locked, "an executable was judged under the catalog's lock")
+    state.executableJudgements.append(processVScale)
+    if state.judgeWithoutMemory { return nil }
+    guard let image = state.anyImage, file.baseAddress == image.file.baseAddress else {
+      return .refused(.invalid)
+    }
     return image.admission
   }
 
@@ -225,12 +239,10 @@ final class CatalogProcess {
     image: Int?, load: ProcessImageSetLoad?
   ) {
     state.anyImage = executable
-    guard
-      let resources = installer.provider.pinExecutable(
-        executable.fixture.inspected, file: executable.file)
+    guard case .found(let admission, let resources) = installer.provider.findExecutable(executable.file)
     else { return (nil, nil) }
     let opened = installer.openExecutable(
-      executable.admission, resources: resources,
+      admission, resources: resources,
       owner: ProcessImageOwner(process: owner, jobCeiling: ~0))
     guard case .opened(let image, let records) = opened else { return (nil, nil) }
     return (
@@ -336,13 +348,52 @@ final class CatalogImageProviderTests: XCTestCase {
       XCTAssertEqual(process.installer.provider.lastShortage, .memory)
       XCTAssertTrue(process.isEmpty)
       XCTAssertTrue(state.live.isEmpty)
-      // With memory again the image is judged, and loads.
+      // With memory again the executable and then the image are judged, and
+      // the process loads.
       state.judgeWithoutMemory = false
       XCTAssertEqual(process.launch(executable).load, .loaded(first: 0, count: 2))
-      XCTAssertEqual(state.judged, ["Kit", "Kit"])
+      // The first attempt spent its memory failure on executable admission,
+      // before the framework was reached; only the second attempt judges Kit.
+      XCTAssertEqual(state.judged, ["Kit"])
+      XCTAssertEqual(state.executableJudgements, [1, 1])
       process.unload()
     }
     XCTAssertTrue(state.catalog.pointee.validate())
+  }
+
+  func testARefusedExecutablePinsNothingAndCanBeRetried() throws {
+    let state = try CatalogKernelState(InstallKernel())
+    let executable = try state.kernel.executable()
+    let protected = try protectedData(images: 8)
+    try protected.machine.run(cpu: 0) {
+      let process = try CatalogProcess(state, in: protected)
+      executable.refusal = .signatureInvalid
+      XCTAssertNil(process.launch(executable).load)
+      XCTAssertEqual(state.executableJudgements, [1])
+      XCTAssertTrue(process.isEmpty)
+      XCTAssertTrue(state.live.isEmpty)
+
+      // The refusal is the trust state's answer at that attempt, not a mark
+      // against the file: a later attempt is judged again.
+      executable.refusal = nil
+      XCTAssertEqual(process.launch(executable).load, .loaded(first: 0, count: 1))
+      XCTAssertEqual(state.executableJudgements, [1, 1])
+      process.unload()
+      XCTAssertTrue(process.isEmpty)
+    }
+    XCTAssertTrue(state.kernel.cache.validate())
+  }
+
+  func testExecutableJudgementIsAskedWithTheProcessVScale() throws {
+    let state = try CatalogKernelState(InstallKernel())
+    let executable = try state.kernel.executable()
+    let protected = try protectedData(images: 8)
+    try protected.machine.run(cpu: 0) {
+      let process = try CatalogProcess(state, in: protected, vscale: nil)
+      XCTAssertEqual(process.launch(executable).load, .loaded(first: 0, count: 1))
+      XCTAssertEqual(state.executableJudgements, [nil])
+      process.unload()
+    }
   }
 
   func testARefusedFrameworkIsJudgedOnceAndPinsNothing() throws {
@@ -589,6 +640,46 @@ final class CatalogImageProviderBenchmarks: XCTestCase {
     let large = try cost(installed: 200_000, operations: operations)
     print(
       "framework open+install+close through the catalog: \(small / UInt64(operations)) ns among "
+        + "16 installed frameworks, \(large / UInt64(operations)) ns among 200000")
+    XCTAssertLessThan(large, small * 4, "the cost grew with the frameworks installed")
+  }
+
+  private func executableCost(installed: Int, operations: Int) throws -> UInt64 {
+    let state = try CatalogKernelState(InstallKernel(), frameworks: installed + 1)
+    let executable = try state.kernel.executable()
+    state.anyImage = executable
+    let plugin = try state.framework("Plugin", variant: 255, exports: ["plugin"])
+    for n in 0..<installed { state.alias("F\(n)", of: plugin) }
+    let protected = try protectedData(images: 8)
+    var best = UInt64.max
+    try protected.machine.run(cpu: 0) {
+      let process = try CatalogProcess(state, in: protected)
+      for _ in 0..<5 {
+        let start = DispatchTime.now().uptimeNanoseconds
+        var done = 0
+        for _ in 0..<operations {
+          guard case .found(_, let resources) = process.installer.provider.findExecutable(executable.file)
+          else { continue }
+          done += 1
+          process.installer.provider.giveBack(resources)
+        }
+        best = min(best, DispatchTime.now().uptimeNanoseconds - start)
+        XCTAssertEqual(done, operations)
+      }
+      XCTAssertTrue(process.isEmpty)
+      XCTAssertTrue(state.live.isEmpty)
+    }
+    XCTAssertEqual(state.executableJudgements.count, operations * 5)
+    return best
+  }
+
+  func testFindingAnExecutableCostsTheSameAmongManyInstalledFrameworks() throws {
+    let operations = 50
+    _ = try executableCost(installed: 16, operations: operations)
+    let small = try executableCost(installed: 16, operations: operations)
+    let large = try executableCost(installed: 200_000, operations: operations)
+    print(
+      "executable judge+pin+release through the provider: \(small / UInt64(operations)) ns among "
         + "16 installed frameworks, \(large / UInt64(operations)) ns among 200000")
     XCTAssertLessThan(large, small * 4, "the cost grew with the frameworks installed")
   }

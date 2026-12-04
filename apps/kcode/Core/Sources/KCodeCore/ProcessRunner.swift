@@ -53,25 +53,27 @@ public enum ProcessRunner {
 
   static func makeProcess(_ command: Command) throws -> Process {
     let process = Process()
-    if command.executable.contains("/") {
+    if command.executable.contains("/") || command.executable.contains("\\") {
       process.executableURL = URL(fileURLWithPath: command.executable)
       process.arguments = command.arguments
     } else {
-      guard ExecutableLocator.find(command.executable) != nil else {
+      guard let executable = ExecutableLocator.find(command.executable) else {
         throw KCodeError.programMissing(
           name: command.executable,
           hint: "Add it to PATH or set its override environment variable."
         )
       }
-      // `env` resolves the program on PATH, which Process cannot do itself.
-      process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-      process.arguments = [command.executable] + command.arguments
+      process.executableURL = URL(fileURLWithPath: executable)
+      process.arguments = command.arguments
     }
     if let directory = command.directory {
       process.currentDirectoryURL = directory
     }
-    if !command.environment.isEmpty {
+    if !command.environment.isEmpty || !command.environmentRemovals.isEmpty {
       var environment = ProcessInfo.processInfo.environment
+      for name in command.environmentRemovals {
+        environment.removeValue(forKey: name)
+      }
       environment.merge(command.environment) { _, new in new }
       process.environment = environment
     }

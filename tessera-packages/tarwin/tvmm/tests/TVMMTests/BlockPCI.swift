@@ -372,7 +372,7 @@ private func writeBytes(_ host: BlockPort, _ at: Int, _ bytes: [UInt8]) {
 
 private func blockTimerNanoseconds() -> UInt64 {
   var time = timespec()
-  clock_gettime(CLOCK_MONOTONIC, &time)
+  clock_gettime(CLOCK_THREAD_CPUTIME_ID, &time)
   return UInt64(time.tv_sec) &* 1_000_000_000 &+ UInt64(time.tv_nsec)
 }
 

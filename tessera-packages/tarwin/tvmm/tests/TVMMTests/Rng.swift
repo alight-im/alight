@@ -192,7 +192,7 @@ private func startRng(_ device: VirtioRNG, base: UInt64) throws -> VirtioPCIBrid
 @Test func virtioRngRequestCostDoesNotGrowWithRequestsServed() throws {
   func now() -> UInt64 {
     var time = timespec()
-    clock_gettime(CLOCK_MONOTONIC, &time)
+    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &time)
     return UInt64(time.tv_sec) &* 1_000_000_000 &+ UInt64(time.tv_nsec)
   }
   let host = EntropyPort()

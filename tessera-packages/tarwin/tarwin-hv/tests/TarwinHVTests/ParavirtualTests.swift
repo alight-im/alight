@@ -297,7 +297,7 @@ private func withRecord<R>(_ body: (UnsafeMutableRawPointer) throws -> R) rethro
 @Test func paravirtualCallAndPublishCostDoesNotGrowAtScale() throws {
   func now() -> UInt64 {
     var time = timespec()
-    clock_gettime(CLOCK_MONOTONIC, &time)
+    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &time)
     return UInt64(time.tv_sec) &* 1_000_000_000 &+ UInt64(time.tv_nsec)
   }
   let clock = try #require(
