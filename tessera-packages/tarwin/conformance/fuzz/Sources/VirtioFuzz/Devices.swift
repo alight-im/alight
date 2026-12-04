@@ -338,23 +338,82 @@ extension VirtioGuestFuzz {
   static func checksumPosition(_ bytes: inout FuzzBytes) -> FuzzEvaluation {
     var e = FuzzEvaluation(outcome: "checksum-position")
     let frame = bytes.rest()
+    func byte(_ at: Int) -> UInt8? {
+      at >= 0 && at < frame.count ? frame[at] : nil
+    }
+    func word(_ at: Int) -> UInt16? {
+      guard let high = byte(at), let low = byte(at + 1) else { return nil }
+      return UInt16(high) << 8 | UInt16(low)
+    }
+
+    // Independent oracle for the virtio checksum placement contract: skip
+    // every complete provider tag, reject fragmented or hidden transport
+    // headers, walk the length-determined IPv6 extension chain, and require a
+    // TCP header large enough for its own data offset before accepting TCP.
     var expected: (UInt16, UInt16)?
-    if frame.count >= 14 {
-      let type = UInt16(frame[12]) << 8 | UInt16(frame[13])
-      var transport: (start: Int, proto: UInt8)?
-      if type == 0x0800, frame.count >= 34, frame[14] >> 4 == 4 {
-        let header = Int(frame[14] & 15) * 4
-        let fragment = (UInt16(frame[20]) << 8 | UInt16(frame[21])) & 0x3fff
-        if header >= 20, 14 + header <= frame.count, fragment == 0 {
-          transport = (14 + header, frame[23])
+    if frame.count >= 14, let initialType = word(12) {
+      var type = initialType
+      var network = 14
+      var tagsAreComplete = true
+      while type == 0x8100 || type == 0x88a8 || type == 0x9100 {
+        guard let encapsulated = word(network + 2) else {
+          tagsAreComplete = false
+          break
         }
-      } else if type == 0x86dd, frame.count >= 54, frame[14] >> 4 == 6 {
-        transport = (54, frame[20])
+        type = encapsulated
+        network += 4
       }
-      if let transport, transport.proto == 6 || transport.proto == 17 {
-        let field = transport.proto == 6 ? 16 : 6
-        if transport.start + field + 2 <= frame.count {
-          expected = (UInt16(transport.start), UInt16(field))
+      if tagsAreComplete {
+        var transport: (start: Int, proto: UInt8)?
+        if type == 0x0800, network + 20 <= frame.count, let first = byte(network),
+          first >> 4 == 4, let fragmentWord = word(network + 6), let ipv4Proto = byte(network + 9)
+        {
+          let header = Int(first & 15) * 4
+          if header >= 20, network + header <= frame.count, fragmentWord & 0x3fff == 0 {
+            transport = (network + header, ipv4Proto)
+          }
+        } else if type == 0x86dd, network + 40 <= frame.count, let first = byte(network),
+          first >> 4 == 6, let firstNext = byte(network + 6)
+        {
+          var next = firstNext
+          var cursor = network + 40
+          var chainIsUsable = true
+          while next == 0 || next == 43 || next == 44 || next == 51 || next == 60
+            || next == 135 || next == 139 || next == 140
+          {
+            if next == 44 {
+              chainIsUsable = false
+              break
+            }
+            guard let following = byte(cursor), let encodedLength = byte(cursor + 1) else {
+              chainIsUsable = false
+              break
+            }
+            let length = next == 51 ? (Int(encodedLength) + 2) * 4 : (Int(encodedLength) + 1) * 8
+            guard length >= 8, cursor + length <= frame.count else {
+              chainIsUsable = false
+              break
+            }
+            next = following
+            cursor += length
+          }
+          if chainIsUsable { transport = (cursor, next) }
+        }
+        if let transport {
+          if transport.proto == 6, transport.start + 20 <= frame.count,
+            let dataOffset = byte(transport.start + 12)
+          {
+            let header = Int(dataOffset >> 4) * 4
+            if header >= 20, transport.start + header <= frame.count,
+              transport.start + 17 < frame.count, transport.start <= 65535
+            {
+              expected = (UInt16(transport.start), 16)
+            }
+          } else if transport.proto == 17, transport.start + 8 <= frame.count,
+            transport.start + 7 < frame.count, transport.start <= 65535
+          {
+            expected = (UInt16(transport.start), 6)
+          }
         }
       }
     }

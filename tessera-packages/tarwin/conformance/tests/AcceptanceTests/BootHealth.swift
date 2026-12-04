@@ -10,7 +10,7 @@ private func bootFixture() throws -> (URL, Reference, UUID) {
   return (root, ref, UUID())
 }
 
-private func writeBootCapture(
+func writeBootCapture(
   root: URL, ref: Reference, collection: UUID, result: String = "pass",
   outcomes: [String]? = nil, omitLast: Bool = false, duplicateFirst: Bool = false
 ) throws {

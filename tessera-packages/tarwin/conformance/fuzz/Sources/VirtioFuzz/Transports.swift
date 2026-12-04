@@ -305,7 +305,7 @@ extension VirtioGuestFuzz {
     let index = UInt32(bytes.u8() % 6)
     let memory = queueMemory(&bytes)
     let result = negotiateMmio(
-      wanted, supported, { device.mmioRead($0) }, { device.mmioWrite($0, $1) },
+      wanted, UInt64(supported), { device.mmioRead($0) }, { device.mmioWrite($0, $1) },
       { device.timedOut() })
     let identity = [UInt32(0), 4, 8].map { register in
       device.log.first { !$0.write && $0.register == register }?.value
@@ -478,7 +478,7 @@ extension VirtioGuestFuzz {
     }
 
     let result = negotiatePci(
-      supported, { device.pciRead($0, $1) }, { device.pciWrite($0, $1, $2) }, { device.timedOut() })
+      UInt64(supported), { device.pciRead($0, $1) }, { device.pciWrite($0, $1, $2) }, { device.timedOut() })
     judgeNegotiation(result, device, .pci, supported: supported, &e)
     if !device.stuck, device.liesTold == 0, device.offered & 0x3_0000_0000 == 0x3_0000_0000 {
       e.require(result != .unavailable, "sound-device-refused")

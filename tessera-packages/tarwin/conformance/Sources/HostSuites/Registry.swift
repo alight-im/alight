@@ -489,8 +489,8 @@ let hostSuiteEntries: [HostSuiteEntry] = [
     additionalSuites: ["devices"], requirements: [.apple]),
   HostSuiteEntry(
     "platform.arch-hosted-machine", suite: "platform", package: "tarwin-arch-hosted",
-    filter: "TarwinArchHostedMachineTests", relatedCases: platformCases,
-    additionalSuites: ["scheduling"]),
+    filter: "TarwinArchHostedMachineTests", relatedCases: platformCases + ["limits.numa-nodes"],
+    additionalSuites: ["scheduling", "limits"]),
   HostSuiteEntry(
     "syscall.libtessera-native", suite: "system-calls", package: "libtessera",
     filter: "LibTesseraNativeTests", relatedCases: syscallCases),
@@ -530,6 +530,11 @@ let hostSuiteEntries: [HostSuiteEntry] = [
     filter: "RealTimeClockDriverTests",
     relatedCases: ["device.interrupts", "device.restart-under-load"],
     additionalSuites: ["power"]),
+  HostSuiteEntry(
+    "drivers.native-rtc", suite: "devices", package: "drivers/rtc",
+    filter: "NativeRealTimeClockTests",
+    relatedCases: ["platform.driver-boundary", "device.interrupts", "power.wake"],
+    additionalSuites: ["power", "platform"]),
   HostSuiteEntry(
     "trace.panic", suite: "probes", package: "tarwin-panic", filter: "TarwinPanicTests",
     relatedCases: ["trace.panic-warm-reset", "trace.crash-report"]),
@@ -1510,6 +1515,14 @@ let hostSuiteEntries: [HostSuiteEntry] = [
     "arch-hosted.time", suite: "scheduling", package: "tarwin-arch-hosted/kernel-ports",
     filter: "TarwinArchHostedTimeTests", relatedCases: ["trace.monotonic"],
     additionalSuites: ["probes", "platform"]),
+  HostSuiteEntry(
+    "arch-hosted.sched", suite: "scheduling", package: "tarwin-arch-hosted/kernel-ports",
+    filter: "TarwinArchHostedSchedTests",
+    relatedCases: [
+      "sched.heterogeneous-placement", "sched.kernel-floating-point",
+      "sched.lazy-extended-vector", "sched.preemption-critical-section",
+    ],
+    additionalSuites: ["platform"]),
   HostSuiteEntry(
     "arch-hosted.security", suite: "security", package: "tarwin-arch-hosted/kernel-ports",
     filter: "TarwinArchHostedSecurityTests",

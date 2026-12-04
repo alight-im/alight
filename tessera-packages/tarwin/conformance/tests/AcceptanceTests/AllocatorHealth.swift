@@ -10,7 +10,7 @@ private func allocatorFixture() throws -> (URL, Reference, UUID) {
   return (root, ref, UUID())
 }
 
-private func writeAllocatorCapture(
+func writeAllocatorCapture(
   root: URL, ref: Reference, key: String, collection: UUID,
   outcome: String = "completed-passed", result: String = "pass", extraRow: String? = nil
 ) throws {

@@ -131,6 +131,23 @@ final class InstallKernel {
   }
 }
 
+/// Direct user-memory writer for the hosted install tests. The model's
+/// thread control blocks are pinned host allocations, so a copy is direct;
+/// production goes through the architecture's bounded user-copy path.
+struct InstallUserWriter: LateTLSUserWriter {
+  let state: InstallProcessState
+
+  mutating func writeUser(address: UInt64, from bytes: UnsafeRawBufferPointer) -> Bool {
+    guard !state.failLateTLSWrites, address <= UInt64(UInt.max), bytes.count > 0,
+      let target = UnsafeMutableRawPointer(bitPattern: UInt(address)),
+      let source = bytes.baseAddress
+    else { return false }
+    target.copyMemory(from: source, byteCount: bytes.count)
+    state.lateTLSWrites.append((address, bytes.count))
+    return true
+  }
+}
+
 /// What one process of these tests pins for its images, and what the
 /// provider did for it.
 final class InstallProcessState {
@@ -147,6 +164,13 @@ final class InstallProcessState {
   var noPlacement = false
   var noBinderFor: String?
   var unknownFeatureFor: String?
+  /// Thread pointers of threads that already exist in the process, as the
+  /// kernel's thread registry would report them.
+  var threadPointers: [UInt64] = []
+  /// Make every late-TLS user write fail.
+  var failLateTLSWrites = false
+  /// `(address, bytes)` of every late-TLS user write the model performed.
+  var lateTLSWrites: [(UInt64, Int)] = []
   private let pins = InstallPins()
 
   init(_ kernel: InstallKernel, images: Int) throws {
@@ -190,6 +214,20 @@ final class InstallProcessState {
       staging: pins.bytes(pages * InstallKernel.page),
       data: pins.pointer(ImageProcessData()),
       machine: LoggedImageMachine(log: image.log, objects: kernel.objects), token: token)
+  }
+
+  /// Add one already-created thread: an aligned zeroed area large enough
+  /// for its control block and static-TLS surplus, its base the thread
+  /// pointer of the model.
+  @discardableResult
+  func addThread() -> UInt64 {
+    let bytes = 2 * (64 * 1024)
+    let memory = pins.bytes(bytes, alignment: 64)
+    guard let base = memory.baseAddress else { return 0 }
+    memory.initializeMemory(as: UInt8.self, repeating: 0)
+    let pointer = UInt64(UInt(bitPattern: base))
+    threadPointers.append(pointer)
+    return pointer
   }
 }
 
@@ -256,6 +294,26 @@ struct InstallProvider: ProcessImageProvider {
       initializerContext: context, scratch: pins.bytes(max(scratch, 1)),
       exceptionScratch: pins.bytes(max(exception, 1)), rollback: pins.bytes(0x400),
       signer: LaunchSigner(), provider: LaunchFeatures(known: state.unknownFeatureFor != image.name))
+  }
+
+  mutating func initializeLateTLS(image: ProcessTLSImage, layout: StaticTLSLayout) -> Bool {
+    let count = state.threadPointers.count
+    let pinned = InstallPins()
+    let orderStorage = pinned.buffer(max(count, 1), 0)
+    let order = UnsafeMutableBufferPointer(start: orderStorage.baseAddress, count: count)
+    // Thirty-two bytes exercise the chunked copy path: the fixture block is
+    // ninety-six bytes, with zero-filled TLS BSS in its last chunk.
+    let scratch = pinned.bytes(32)
+    defer { withExtendedLifetime(pinned) {} }
+    var writer = InstallUserWriter(state: state)
+    var result: ProcessLateTLSInitialization = .copyFailed
+    state.threadPointers.withUnsafeBufferPointer { threads in
+      result = ProcessLateTLS.initialize(
+        layout: layout, image: image, threadPointers: threads,
+        objects: UnsafePointer(state.kernel.objects), scratch: scratch, orderScratch: order,
+        writer: &writer)
+    }
+    return result == .initialized
   }
 }
 
@@ -565,5 +623,126 @@ final class ProcessImageInstallTests: XCTestCase {
       process.images.unloadAll(installer: &process.installer)
       XCTAssertTrue(process.isEmpty)
     }
+  }
+
+  func testALateImageInitializesTLSInEveryExistingThreadBeforePublishingIt() throws {
+    let kernel = try InstallKernel()
+    try kernel.framework("LateKit", variant: 3, tls: true)
+    let executable = try kernel.executable()
+    let protected = try protectedData(images: 8)
+    try protected.machine.run(cpu: 0) {
+      let process = try InstallProcess(kernel, in: protected)
+      XCTAssertEqual(process.launch(executable).load, .loaded(first: 0, count: 1))
+      // Process creation closes the set of initial images by reserving the
+      // late-load surplus. The two threads already exist when the image loads.
+      XCTAssertTrue(process.layout.pointee.reserveSurplus())
+      let firstThread = process.state.addThread()
+      let secondThread = process.state.addThread()
+      let before = process.layout.pointee
+
+      let made = process.loadLater("LateKit")
+      XCTAssertEqual(made.load, .loaded(first: 1, count: 1))
+      let image = try XCTUnwrap(made.image)
+      let tls = try XCTUnwrap(process.installer.threadLocals(of: image))
+      guard case .template(let template) = tls.reservation.tls else { return XCTFail("no template") }
+      let base = try process.base(of: image)
+
+      // Three bounded writes per thread (the block is three copy chunks), at
+      // exact ascending chunk addresses, and no thread differs.
+      XCTAssertEqual(process.state.lateTLSWrites.count, 6)
+      for thread in [firstThread, secondThread] {
+        let block = thread + UInt64(tls.reservation.blockOffset)
+        let writes = process.state.lateTLSWrites.filter {
+          $0.0 >= block && $0.0 < block + template.memoryBytes
+        }
+        XCTAssertEqual(writes.count, 3)
+        for chunk in 0..<3 {
+          XCTAssertEqual(writes[chunk].0, block + UInt64(chunk * 32))
+          XCTAssertEqual(writes[chunk].1, 32)
+        }
+        let bytes = UnsafeRawBufferPointer(
+          start: UnsafeRawPointer(bitPattern: UInt(block)), count: Int(template.memoryBytes))
+        XCTAssertEqual(bytes.loadUnaligned(as: UInt64.self), base + CodeImageFixture.relativeTargetRVA)
+        // The file-backed template is 0x40 bytes; its TLS memory image is
+        // larger. Everything after the file bytes is zeroed BSS.
+        for at in Int(template.fileRange.count)..<Int(template.memoryBytes) {
+          XCTAssertEqual(bytes[at], 0)
+        }
+      }
+
+      // The reservation is inside the already reserved surplus, whose size
+      // does not change when a late block in it is published.
+      XCTAssertEqual(process.layout.pointee.bytesAboveThreadPointer, before.bytesAboveThreadPointer)
+      XCTAssertLessThan(
+        UInt64(tls.reservation.blockOffset) + template.memoryBytes,
+        process.layout.pointee.bytesAboveThreadPointer)
+      process.images.unloadAll(installer: &process.installer)
+      XCTAssertTrue(process.isEmpty)
+    }
+    XCTAssertEqual(kernel.cache.holds, 0)
+  }
+
+  func testLateTLSInitializationRefusesOverlappingThreadMemoryBeforeWriting() throws {
+    let kernel = try InstallKernel()
+    try kernel.framework("LateKit", variant: 5, tls: true)
+    let executable = try kernel.executable()
+    let protected = try protectedData(images: 8)
+    try protected.machine.run(cpu: 0) {
+      let process = try InstallProcess(kernel, in: protected)
+      XCTAssertEqual(process.launch(executable).load, .loaded(first: 0, count: 1))
+      XCTAssertTrue(process.layout.pointee.reserveSurplus())
+      let thread = process.state.addThread()
+      let made = process.loadLater("LateKit")
+      XCTAssertEqual(made.load, .loaded(first: 1, count: 1))
+      let image = try XCTUnwrap(made.image)
+      let tls = try XCTUnwrap(process.installer.threadLocals(of: image))
+      let writes = process.state.lateTLSWrites.count
+
+      // Equal control blocks overlap. Sixty-four bytes apart they do not,
+      // but the first thread's TLS block then begins exactly at the second
+      // control block. Both shapes fail validation before any user write.
+      process.state.threadPointers = [thread, thread]
+      XCTAssertFalse(process.installer.provider.initializeLateTLS(image: tls, layout: process.layout.pointee))
+      process.state.threadPointers = [thread, thread + 64]
+      XCTAssertFalse(process.installer.provider.initializeLateTLS(image: tls, layout: process.layout.pointee))
+      XCTAssertEqual(process.state.lateTLSWrites.count, writes)
+      process.images.unloadAll(installer: &process.installer)
+      XCTAssertTrue(process.isEmpty)
+    }
+    XCTAssertEqual(kernel.cache.holds, 0)
+  }
+
+  func testALateTLSWriteFailureUnloadsTheImageAndLeavesTheLayoutUnpublished() throws {
+    let kernel = try InstallKernel()
+    try kernel.framework("LateKit", variant: 4, tls: true)
+    let executable = try kernel.executable()
+    let protected = try protectedData(images: 8)
+    try protected.machine.run(cpu: 0) {
+      let process = try InstallProcess(kernel, in: protected)
+      XCTAssertEqual(process.launch(executable).load, .loaded(first: 0, count: 1))
+      XCTAssertTrue(process.layout.pointee.reserveSurplus())
+      _ = process.state.addThread()
+      let before = process.layout.pointee
+      let holds = kernel.cache.holds
+
+      process.state.failLateTLSWrites = true
+      XCTAssertEqual(process.loadLater("LateKit").load, .refused(.install))
+      guard case .threadInitialization = process.installer.lastRefusal else {
+        return XCTFail("\(String(describing: process.installer.lastRefusal))")
+      }
+      XCTAssertEqual(process.layout.pointee.bytesAboveThreadPointer, before.bytesAboveThreadPointer)
+      XCTAssertEqual(process.images.count, 1)
+      XCTAssertEqual(kernel.cache.holds, holds)
+
+      // The failure is transient to the process: when the user-copy path can
+      // write, the same module loads and initializes the thread.
+      process.state.failLateTLSWrites = false
+      let made = process.loadLater("LateKit")
+      XCTAssertEqual(made.load, .loaded(first: 1, count: 1))
+      XCTAssertNil(process.installer.lastRefusal)
+      process.images.unloadAll(installer: &process.installer)
+      XCTAssertTrue(process.isEmpty)
+    }
+    XCTAssertEqual(kernel.cache.holds, 0)
   }
 }

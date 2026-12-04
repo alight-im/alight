@@ -83,6 +83,11 @@ public protocol ImageLoadKernel: ImageJudgementMemory {
     tls: ImageTLSReservation, context: ImageInitializerContext,
     scratch: UnsafeMutableRawBufferPointer
   ) -> Binder?
+
+  /// Initialize a late-loaded image's TLS block in every existing thread of
+  /// the process, as `ProcessImageProvider.initializeLateTLS` requires. The
+  /// kernel owns the thread list, quiescing and user-copy path.
+  mutating func initializeLateTLS(image: ProcessTLSImage, layout: StaticTLSLayout) -> Bool
 }
 
 /// The head of a block of shared state built for a catalog image; the
@@ -475,6 +480,10 @@ public struct CatalogImageProvider<Kernel: ImageLoadKernel>: ProcessImageProvide
 
   public mutating func release(_ hold: ImageInstanceHold) -> ImageInstanceRelease {
     kernel.release(hold)
+  }
+
+  public mutating func initializeLateTLS(image: ProcessTLSImage, layout: StaticTLSLayout) -> Bool {
+    kernel.initializeLateTLS(image: image, layout: layout)
   }
 
   public mutating func place(_ resources: ProcessImageResources<Machine>, bytes: UInt64)

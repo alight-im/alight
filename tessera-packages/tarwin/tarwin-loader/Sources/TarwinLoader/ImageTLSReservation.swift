@@ -91,9 +91,9 @@ public func lateImageTLSReservation(
 
 /// Reserve a late-loaded image's TLS block inside the already reserved surplus.
 ///
-/// Failure leaves `layout` unchanged. Before the image's code runs, the caller
-/// must still initialize this template in every existing thread with
-/// `initializeLateTLSBlocks` while those threads are quiesced.
+/// Failure leaves `layout` unchanged. Before the image's code runs, the
+/// process loader must still initialize this template in every existing
+/// thread while those threads are quiesced.
 public func reserveLateImageTLS(
   _ image: InspectedImage, file: UnsafeRawBufferPointer,
   layout: inout StaticTLSLayout

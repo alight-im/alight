@@ -139,6 +139,17 @@ public protocol ProcessImageProvider {
     section: UnsafeRawBufferPointer, imports: UnsafeBufferPointer<UInt64>,
     tls: ImageTLSReservation, context: ImageInitializerContext
   ) -> Binder?
+
+  /// Initialize a late-loaded image's TLS block in every thread the process
+  /// already has (TVISA.md section 19.2). Called after the image's loader
+  /// writes and final protections are in place and before its reservation in
+  /// `layout` is published. `image` names the process's written copy of the
+  /// template. The implementation holds the process's thread registry stable,
+  /// quiesces the threads it writes (the loading thread excepted), writes only
+  /// through the user-copy path, and
+  /// answers false when any block cannot be initialized; the installer then
+  /// unloads the image and leaves the layout unpublished.
+  mutating func initializeLateTLS(image: ProcessTLSImage, layout: StaticTLSLayout) -> Bool
 }
 
 /// The process an executable is launched as (section 11.2 step 1).
@@ -169,6 +180,9 @@ public enum ProcessImageInstallRefusal {
   case load(ImageBoundLoad)
   /// The executable could not be launched.
   case launch(ImageProcessLaunch)
+  /// A late image's TLS block could not be initialized in every existing
+  /// thread; the image was unloaded and its layout was not published.
+  case threadInitialization
 }
 
 /// One opened image of the process.
@@ -381,6 +395,7 @@ public struct ProcessImageMemoryInstaller<Port: ProtectedMemoryPort, Provider: P
 
     let target = target(open, base: placement.range.lowerBound)
     let bound: ImageBoundProcess
+    var launchedProcess: ImageProcessLaunched? = nil
     if let owner = open.owner {
       let launch = protected.launchExecutable(
         owner: owner.process, admission: open.admission, jobCeiling: owner.jobCeiling,
@@ -395,6 +410,7 @@ public struct ProcessImageMemoryInstaller<Port: ProtectedMemoryPort, Provider: P
         lastRefusal = .launch(launch)
         return nil
       }
+      launchedProcess = launched
       open.launched = launched
       bound = launched.process
     } else {
@@ -411,6 +427,37 @@ public struct ProcessImageMemoryInstaller<Port: ProtectedMemoryPort, Provider: P
         return nil
       }
       bound = made
+    }
+
+    if context == .loadingThread, tls.hasTemplate {
+      let tlsImage = ProcessTLSImage(
+        reservation: tls, data: UnsafePointer(open.resources.data),
+        protections: UnsafeBufferPointer(open.resources.plan))
+      guard provider.initializeLateTLS(image: tlsImage, layout: staged) else {
+        // The load is already sealed in the process; undo exactly the half
+        // that was made, then give the placement back. The layout was never
+        // published, so no thread can have observed partially written surplus
+        // as TLS.
+        if let launchedProcess {
+          _ = protected.endLaunchedProcess(
+            launchedProcess, code: open.resources.code, plan: UnsafeBufferPointer(open.resources.plan),
+            objects: objects, storage: open.hold.storage, target: target, frame: frame,
+            machine: &open.resources.machine)
+        } else {
+          _ = protected.unloadProcess(
+            bound.instance, code: open.resources.code,
+            protections: UnsafeBufferPointer(open.resources.plan), objects: objects,
+            storage: open.hold.storage, target: target, frame: frame, machine: &open.resources.machine)
+        }
+        // The process record and instance hold consumed above are gone with
+        // the load; nothing may end them a second time when the refused
+        // image is closed.
+        open.launched = nil
+        slots[image].open = open
+        provider.unplace(placement)
+        lastRefusal = .threadInitialization
+        return nil
+      }
     }
 
     layout.pointee = staged
