@@ -45,6 +45,37 @@ public struct MutexDonation: Equatable, Sendable {
   public let precedence: UInt32
 }
 
+/// One instant of guest-visible evidence about the virtual CPU running a
+/// mutex owner. `cpu` is the architecture's directed-yield operand; the
+/// scheduler owns the thread-to-vCPU translation. `preempted` comes from
+/// that vCPU's steal-time record and means spinning behind the owner cannot
+/// make progress until the host runs it again.
+public struct MutexParavirtualOwnerEvidence: Equatable, Sendable {
+  public let cpu: UInt64
+  public let preempted: Bool
+
+  @_semantics("tarwin.context.any")
+  public init(cpu: UInt64, preempted: Bool) {
+    self.cpu = cpu
+    self.preempted = preempted
+  }
+}
+
+/// Samples the current owner thread's paravirtual CPU state. Nil means no
+/// consistent evidence is available; acquisition then uses the ordinary
+/// architectural adaptive-spin fallback rather than inventing a hint. The
+/// closure runs outside every mutex gate and interrupt mask, and in kernel
+/// use must not take a lock, sleep, fault or allocate: it is a read of the
+/// scheduler's already-published thread-to-vCPU and steal-time state.
+public typealias MutexParavirtualOwnerProbe = (UInt64) -> MutexParavirtualOwnerEvidence?
+
+/// Issues one directed yield to a virtual CPU. The closure is the
+/// architecture's hypercall (or the hosted machine's exact model of it); it
+/// runs outside every mutex gate and interrupt mask, and in kernel use must
+/// not take a lock, sleep other than by the hypercall itself, fault or
+/// allocate.
+public typealias MutexParavirtualYield = (UInt64) -> Void
+
 /// Snapshot of the sole mutex owner's base and inherited scheduling state.
 /// Cancellation or timeout of a waiter can lower the inheritance maximum;
 /// the scheduler uses this exact post-mutation state to restore or replace
@@ -229,12 +260,17 @@ public struct KernelMutex: ~Copyable {
     return .queued(MutexTicket(slot: slot, serial: waiters[slot].serial), donation: donation)
   }
 
+  /// Validate admission and record the sleeping acquisition's ordering edge
+  /// before any adaptive spinning. The context is -1 outside lock-order
+  /// debug images; `valid` distinguishes that from a refusal.
   @_semantics("tarwin.context.any")
-  public borrowing func lock(
-    thread: UInt64, context: UInt64, precedence: UInt32, ownerRunning: Bool
-  ) -> MutexAcquireResult {
-    guard thread != 0, thread <= UInt64(UInt32.max), context != 0 else { return .invalid }
-    if owner() == thread { return .invalid }
+  private borrowing func admissionOrder(thread: UInt64, context: UInt64) -> (
+    valid: Bool, orderContext: Int
+  ) {
+    guard thread != 0, thread <= UInt64(UInt32.max), context != 0 else {
+      return (false, -1)
+    }
+    if owner() == thread { return (false, -1) }
     var orderContext = -1
     #if TARWIN_LOCK_ORDER
       // A sleeping wait is an ordering edge too: the opposite order in
@@ -245,11 +281,13 @@ public struct KernelMutex: ~Copyable {
       // after the queue gate proves no handoff happened.
       orderContext = LockOrderDebug.acquire(lockClass)
     #endif
-    var spins = Self.adaptiveSpinLimit(ownerRunning: ownerRunning)
-    while ownerWord.load(ordering: .acquiring) != 0, spins != 0 {
-      spins -= 1
-    }
+    return (true, orderContext)
+  }
 
+  @_semantics("tarwin.context.any")
+  private borrowing func finishLock(
+    thread: UInt64, context: UInt64, precedence: UInt32, orderContext: Int
+  ) -> MutexAcquireResult {
     gate.lock()
     let result = lockCritical(
       thread: thread, context: context, precedence: precedence, orderContext: orderContext)
@@ -262,30 +300,11 @@ public struct KernelMutex: ~Copyable {
     return result
   }
 
-  /// Interrupt-safe acquisition. The architecture mask starts immediately
-  /// before the queue gate is taken and the exact caller token is restored
-  /// only after that gate is released. Admission, ownership publication,
-  /// inheritance mutation and ticket evidence keep `lock`'s exact ordering
-  /// inside the masked section. The adaptive spin needs no mask because it
-  /// holds no gate; a sleeping acquisition itself remains a thread-context
-  /// operation even though timer cancellation of its ticket can be driven
-  /// from interrupt context.
   @_semantics("tarwin.context.any")
-  public borrowing func lockInterrupts(
-    thread: UInt64, context: UInt64, precedence: UInt32, ownerRunning: Bool,
+  private borrowing func finishLockInterrupts(
+    thread: UInt64, context: UInt64, precedence: UInt32, orderContext: Int,
     mask: () -> UInt64, restore: (UInt64) -> Void
   ) -> MutexAcquireResult {
-    guard thread != 0, thread <= UInt64(UInt32.max), context != 0 else { return .invalid }
-    if owner() == thread { return .invalid }
-    var orderContext = -1
-    #if TARWIN_LOCK_ORDER
-      orderContext = LockOrderDebug.acquire(lockClass)
-    #endif
-    var spins = Self.adaptiveSpinLimit(ownerRunning: ownerRunning)
-    while ownerWord.load(ordering: .acquiring) != 0, spins != 0 {
-      spins -= 1
-    }
-
     let interruptTicket = gate.lockInterrupts(mask: mask)
     let result = lockCritical(
       thread: thread, context: context, precedence: precedence, orderContext: orderContext)
@@ -296,6 +315,165 @@ public struct KernelMutex: ~Copyable {
       }
     #endif
     return result
+  }
+
+  @_semantics("tarwin.context.any")
+  private borrowing func adaptiveSpinArchitectural(ownerRunning: Bool) {
+    var spins = Self.adaptiveSpinLimit(ownerRunning: ownerRunning)
+    while ownerWord.load(ordering: .acquiring) != 0, spins != 0 {
+      spins -= 1
+    }
+  }
+
+  /// The bounded adaptive phase before sleeping admission. In a guest, a
+  /// consistently preempted owner ends spinning immediately: the host must
+  /// run its virtual CPU before the owner word can change, so continuing
+  /// would burn the waiting virtual CPU without any ordering benefit. When
+  /// directed yield evidence is available the acquisition issues at most one
+  /// yield, then rechecks the owner word. Rechecking is the linearization
+  /// with release: an owner released during the hypercall is acquired
+  /// normally, while a still-preempted owner goes to the sleeping queue
+  /// rather than repeating an unbounded hypercall stream. Nil evidence is
+  /// not treated as preemption; it is exactly the architectural spin.
+  ///
+  /// Both closures are non-optional non-escaping parameters rather than a
+  /// stored optional closure: the composition can close over scheduler or
+  /// architecture state in a no-allocation kernel path. `yieldAvailable`
+  /// distinguishes an interface without the call from the dummy closure the
+  /// no-yield entry passes internally.
+  @_semantics("tarwin.context.any")
+  private borrowing func adaptiveSpinParavirtual(
+    ownerRunning: Bool,
+    paravirtualOwner: MutexParavirtualOwnerProbe,
+    yieldToOwner: MutexParavirtualYield,
+    yieldAvailable: Bool
+  ) {
+    var spins = Self.adaptiveSpinLimit(ownerRunning: ownerRunning)
+    var yieldUsed = false
+    while ownerWord.load(ordering: .acquiring) != 0, spins != 0 {
+      if ownerRunning {
+        let ownerThread = owner()
+        if ownerThread != 0, let evidence = paravirtualOwner(ownerThread), evidence.preempted,
+          owner() == ownerThread
+        {
+          guard yieldAvailable, !yieldUsed else { return }
+          yieldUsed = true
+          yieldToOwner(evidence.cpu)
+          continue
+        }
+      }
+      spins -= 1
+    }
+  }
+
+  @_semantics("tarwin.context.any")
+  public borrowing func lock(
+    thread: UInt64, context: UInt64, precedence: UInt32, ownerRunning: Bool
+  ) -> MutexAcquireResult {
+    let admission = admissionOrder(thread: thread, context: context)
+    guard admission.valid else { return .invalid }
+    adaptiveSpinArchitectural(ownerRunning: ownerRunning)
+    return finishLock(
+      thread: thread, context: context, precedence: precedence,
+      orderContext: admission.orderContext)
+  }
+
+  /// Acquire with steal-time owner evidence but no directed-yield interface.
+  /// Consistent evidence that the owner's virtual CPU is host-preempted ends
+  /// adaptive spinning before the sleeping queue; missing or negative
+  /// evidence remains the architectural bounded spin.
+  @_semantics("tarwin.context.any")
+  public borrowing func lockParavirtual(
+    thread: UInt64, context: UInt64, precedence: UInt32, ownerRunning: Bool,
+    paravirtualOwner: MutexParavirtualOwnerProbe
+  ) -> MutexAcquireResult {
+    let admission = admissionOrder(thread: thread, context: context)
+    guard admission.valid else { return .invalid }
+    adaptiveSpinParavirtual(
+      ownerRunning: ownerRunning, paravirtualOwner: paravirtualOwner,
+      yieldToOwner: { _ in }, yieldAvailable: false)
+    return finishLock(
+      thread: thread, context: context, precedence: precedence,
+      orderContext: admission.orderContext)
+  }
+
+  /// Acquire with steal-time owner evidence and the detected directed-yield
+  /// call. At most one hypercall is issued; the owner word is rechecked
+  /// after it, so a release during the yield is acquired normally.
+  @_semantics("tarwin.context.any")
+  public borrowing func lockParavirtualYield(
+    thread: UInt64, context: UInt64, precedence: UInt32, ownerRunning: Bool,
+    paravirtualOwner: MutexParavirtualOwnerProbe,
+    yieldToOwner: MutexParavirtualYield
+  ) -> MutexAcquireResult {
+    let admission = admissionOrder(thread: thread, context: context)
+    guard admission.valid else { return .invalid }
+    adaptiveSpinParavirtual(
+      ownerRunning: ownerRunning, paravirtualOwner: paravirtualOwner,
+      yieldToOwner: yieldToOwner, yieldAvailable: true)
+    return finishLock(
+      thread: thread, context: context, precedence: precedence,
+      orderContext: admission.orderContext)
+  }
+
+  /// Interrupt-safe acquisition. The architecture mask starts immediately
+  /// before the queue gate is taken and the exact caller token is restored
+  /// only after that gate is released. Admission, ownership publication,
+  /// inheritance mutation and ticket evidence keep `lock`'s exact ordering
+  /// inside the masked section. The adaptive spin and any directed yield
+  /// stay before the mask because they hold no gate and a hypercall is not
+  /// interrupt-critical-section work; a sleeping acquisition itself remains
+  /// a thread-context operation even though timer cancellation of its
+  /// ticket can be driven from interrupt context.
+  @_semantics("tarwin.context.any")
+  public borrowing func lockInterrupts(
+    thread: UInt64, context: UInt64, precedence: UInt32, ownerRunning: Bool,
+    mask: () -> UInt64, restore: (UInt64) -> Void
+  ) -> MutexAcquireResult {
+    let admission = admissionOrder(thread: thread, context: context)
+    guard admission.valid else { return .invalid }
+    adaptiveSpinArchitectural(ownerRunning: ownerRunning)
+    return finishLockInterrupts(
+      thread: thread, context: context, precedence: precedence,
+      orderContext: admission.orderContext, mask: mask, restore: restore)
+  }
+
+  /// Interrupt-safe acquisition with steal-time evidence but no directed
+  /// yield. Probe and spin stay before the architecture mask.
+  @_semantics("tarwin.context.any")
+  public borrowing func lockParavirtualInterrupts(
+    thread: UInt64, context: UInt64, precedence: UInt32, ownerRunning: Bool,
+    mask: () -> UInt64, restore: (UInt64) -> Void,
+    paravirtualOwner: MutexParavirtualOwnerProbe
+  ) -> MutexAcquireResult {
+    let admission = admissionOrder(thread: thread, context: context)
+    guard admission.valid else { return .invalid }
+    adaptiveSpinParavirtual(
+      ownerRunning: ownerRunning, paravirtualOwner: paravirtualOwner,
+      yieldToOwner: { _ in }, yieldAvailable: false)
+    return finishLockInterrupts(
+      thread: thread, context: context, precedence: precedence,
+      orderContext: admission.orderContext, mask: mask, restore: restore)
+  }
+
+  /// Interrupt-safe acquisition with steal-time evidence and the detected
+  /// directed-yield call. Probe and hypercall stay before the architecture
+  /// mask; masking still wraps only the queue gate critical section.
+  @_semantics("tarwin.context.any")
+  public borrowing func lockParavirtualYieldInterrupts(
+    thread: UInt64, context: UInt64, precedence: UInt32, ownerRunning: Bool,
+    mask: () -> UInt64, restore: (UInt64) -> Void,
+    paravirtualOwner: MutexParavirtualOwnerProbe,
+    yieldToOwner: MutexParavirtualYield
+  ) -> MutexAcquireResult {
+    let admission = admissionOrder(thread: thread, context: context)
+    guard admission.valid else { return .invalid }
+    adaptiveSpinParavirtual(
+      ownerRunning: ownerRunning, paravirtualOwner: paravirtualOwner,
+      yieldToOwner: yieldToOwner, yieldAvailable: true)
+    return finishLockInterrupts(
+      thread: thread, context: context, precedence: precedence,
+      orderContext: admission.orderContext, mask: mask, restore: restore)
   }
 
   @_semantics("tarwin.context.any")
