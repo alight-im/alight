@@ -24,7 +24,76 @@ struct ReadACPI {
     let name: String
     var names: [String: Value] = [:]
     var children: [Node] = []
-    init(name: String) { self.name = name }
+    /// Operation regions in system memory: where and how long.
+    var regions: [String: (base: UInt64, bytes: UInt64)] = [:]
+    /// Field units: the region, the bit they begin at and their width.
+    var fields: [String: (region: String, bit: Int, bits: Int)] = [:]
+    /// Methods without arguments: their terms.
+    var methods: [String: [UInt8]] = [:]
+    weak var parent: Node?
+    init(name: String, parent: Node? = nil) {
+      self.name = name
+      self.parent = parent
+    }
+
+    /// The physical address and width in bytes of the field a method
+    /// names, searched for upward as the namespace rules have it.
+    func field(_ name: String) -> (address: UInt64, bytes: Int)? {
+      var node: Node? = self
+      while let current = node {
+        if let field = current.fields[name] {
+          guard let region = current.regions[field.region], field.bit % 8 == 0, field.bits % 8 == 0,
+            UInt64(field.bit / 8 + field.bits / 8) <= region.bytes
+          else { return nil }
+          return (region.base + UInt64(field.bit / 8), field.bits / 8)
+        }
+        node = current.parent
+      }
+      return nil
+    }
+  }
+
+  /// What a method does to memory: runs `Store (integer, field)` terms
+  /// through `store` and answers what `Return (field)` loaded (nothing
+  /// for a method that returns nothing), the only terms the tables here
+  /// use. Nil for a method the node lacks or one with any other term.
+  static func run(
+    _ method: String, of node: Node, load: (UInt64, Int) -> UInt64,
+    store: (UInt64, Int, UInt64) -> Void
+  ) -> [UInt64]? {
+    guard let bytes = node.methods[method] else { return nil }
+    var at = 0
+    var result: [UInt64] = []
+    while at < bytes.count {
+      let opcode = bytes[at]
+      at += 1
+      switch opcode {
+      case 0x70:
+        guard let value = value(bytes, &at, bytes.count)?.integer,
+          let name = segment(bytes, &at, bytes.count), let field = node.field(name)
+        else { return nil }
+        store(field.address, field.bytes, value)
+      case 0xA4:
+        guard let name = segment(bytes, &at, bytes.count), let field = node.field(name),
+          at == bytes.count
+        else { return nil }
+        result.append(load(field.address, field.bytes))
+      default: return nil
+      }
+    }
+    return result
+  }
+
+  /// A length that is not a package's own.
+  private static func length(_ bytes: [UInt8], _ at: inout Int, _ limit: Int) -> Int? {
+    guard at < limit else { return nil }
+    let lead = Int(bytes[at])
+    let following = lead >> 6
+    guard at + following < limit else { return nil }
+    var length = following == 0 ? lead & 0x3F : lead & 0x0F
+    for index in 0..<following { length |= Int(bytes[at + 1 + index]) << (4 + 8 * index) }
+    at += 1 + following
+    return length
   }
 
   let memory: [UInt8]
@@ -176,17 +245,56 @@ struct ReadACPI {
         if let known = root.children.first(where: { $0.name == name }) {
           scope = known
         } else {
-          scope = Node(name: name)
+          scope = Node(name: name, parent: root)
           root.children.append(scope)
         }
         guard terms(bytes, &at, end, into: scope, scopeOf: root), at == end else { return false }
+      case 0x5B where at < limit && bytes[at] == 0x80:
+        // An operation region in system memory.
+        at += 1
+        guard let name = segment(bytes, &at, limit), node.regions[name] == nil, at < limit,
+          bytes[at] == 0x00
+        else { return false }
+        at += 1
+        guard let base = value(bytes, &at, limit)?.integer,
+          let count = value(bytes, &at, limit)?.integer
+        else { return false }
+        node.regions[name] = (base, count)
+      case 0x5B where at < limit && bytes[at] == 0x81:
+        at += 1
+        guard let end = packageLength(bytes, &at, limit), let region = segment(bytes, &at, end),
+          at < end
+        else { return false }
+        // Access four bytes at a time, no lock, preserve.
+        guard bytes[at] == 0x03 else { return false }
+        at += 1
+        var bit = 0
+        while at < end {
+          if bytes[at] == 0x00 {
+            at += 1
+            guard let skipped = length(bytes, &at, end) else { return false }
+            bit += skipped
+          } else {
+            guard let name = segment(bytes, &at, end), node.fields[name] == nil,
+              let bits = length(bytes, &at, end)
+            else { return false }
+            node.fields[name] = (region, bit, bits)
+            bit += bits
+          }
+        }
+      case 0x14:
+        guard let end = packageLength(bytes, &at, limit), let name = segment(bytes, &at, end),
+          node.methods[name] == nil, at < end, bytes[at] == 0x00
+        else { return false }
+        node.methods[name] = Array(bytes[at + 1..<end])
+        at = end
       case 0x5B:
         guard at < limit, bytes[at] == 0x82 else { return false }
         at += 1
         guard let end = packageLength(bytes, &at, limit), let name = segment(bytes, &at, end),
           !node.children.contains(where: { $0.name == name })
         else { return false }
-        let device = Node(name: name)
+        let device = Node(name: name, parent: node)
         node.children.append(device)
         guard terms(bytes, &at, end, into: device, scopeOf: root), at == end else { return false }
       case 0x08:
