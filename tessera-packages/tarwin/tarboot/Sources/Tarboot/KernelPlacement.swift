@@ -1,3 +1,4 @@
+import KCore
 import TarwinBoot
 
 /// The contiguous reservation geometry needed by the measured kernel image.
@@ -141,6 +142,19 @@ public struct InstalledMeasuredKernel {
     measured: measured, entryPhysical: entry,
     virtualBase: virtualBase, physicalBase: physicalBase, machine: machine,
     reservationBytes: UInt64(memory.count))
+}
+
+/// Whether a produced handoff carries the machine evidence the kernel's
+/// early composition must be able to verify: a nonzero boot-entropy seed and
+/// one nonempty measured-boot event-log extent. Cross-train readers accept
+/// older revision-1 blocks without imposing this production rule; this train's
+/// loader fails closed instead of publishing a handoff the receiving kernel
+/// cannot admit as measured, entropy-bearing machine evidence.
+func bootHandoffMachineEvidencePresent(_ info: BootInfo) -> Bool {
+  info.logAddress != 0 && info.logSize != 0
+    && validExtent(info.logAddress, length: info.logSize)
+    && (info.entropy0 | info.entropy1 | info.entropy2 | info.entropy3
+      | info.entropy4 | info.entropy5 | info.entropy6 | info.entropy7) != 0
 }
 
 /// Populate the TBIB fields that must come from the admitted configuration

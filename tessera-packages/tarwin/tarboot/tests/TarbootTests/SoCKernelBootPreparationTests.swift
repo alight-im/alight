@@ -76,6 +76,9 @@ private func soCInitialBootInfo(year: UInt8 = 26) -> BootInfo {
   info.month = 11
   info.week = 1
   info.deviceTree = 0x21000
+  info.entropy0 = 0x746f6f62
+  info.logAddress = 0x35000
+  info.logSize = 0x1000
   info.security = 2
   return info
 }
@@ -113,10 +116,10 @@ private func withSoCKernelBootResult(
       if pinnedOverride == nil, !omitPinnedBootInformation { pinnedValues.append(bootInformation) }
       pinnedValues.withUnsafeBufferPointer { pinned in
         [SoCMemorySpan(base: 0x1000, length: 0x37000)].withUnsafeBufferPointer { banks in
-          [SoCMemorySpan]().withUnsafeBufferPointer { empty in
+          [SoCMemorySpan(base: 0x35000, length: 0x1000)].withUnsafeBufferPointer { reservations in
             let layout = SoCBootMemoryLayout(
               memoryBanks: banks,
-              reservations: empty,
+              reservations: reservations,
               pinned: pinned,
               deviceTree: SoCMemorySpan(base: 0x21000, length: 0x1000),
               bootSet: bootSet,
@@ -343,6 +346,35 @@ private func statusOverlay(path: String, status: String) -> [UInt8] {
   #expect(measurementRefused)
   #expect(events == ["signature", "floor", "measure"])
   #expect(memory[0x26000...].allSatisfy { $0 == 0xa5 })
+}
+
+@Test func soCKernelBootRefusesHandoffWithoutMachineEvidenceBeforeAuthentication() {
+  let fixture = SoCPreparationFixture()
+  var refused = 0
+  for change in 0..<3 {
+    var info = soCInitialBootInfo()
+    if change == 0 {
+      info.entropy0 = 0
+      info.entropy1 = 0
+      info.entropy2 = 0
+      info.entropy3 = 0
+      info.entropy4 = 0
+      info.entropy5 = 0
+      info.entropy6 = 0
+      info.entropy7 = 0
+    } else if change == 1 {
+      info.logAddress = 0
+      info.logSize = 0
+    } else {
+      info.logAddress = 0
+    }
+    var events: [String] = []
+    var memory: [UInt8] = []
+    withSoCKernelBootResult(fixture, initialBootInfo: info, events: &events, memory: &memory) { result in
+      if case .handoffEvidenceUnavailable = result, events.isEmpty { refused += 1 }
+    }
+  }
+  #expect(refused == 3)
 }
 
 @Test func soCKernelBootDoesNotInstallWhenBootInfoCannotBePublished() {

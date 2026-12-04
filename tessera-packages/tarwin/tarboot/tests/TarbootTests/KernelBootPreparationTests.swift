@@ -334,6 +334,9 @@ private func handoffTestRegion(_ base: UInt64, _ length: UInt64, type: UInt32 = 
       initial.week = 1
       initial.rsdp = page
       initial.uefiTable = 7 * page
+      initial.entropy0 = 0x746f6f62
+      initial.logAddress = 30 * page
+      initial.logSize = 64
       initial.security = 2
 
       var handoff = [UInt8](repeating: 0xaa, count: 8192)
@@ -406,6 +409,9 @@ private func handoffTestRegion(_ base: UInt64, _ length: UInt64, type: UInt32 = 
       initial.week = 1
       initial.rsdp = page
       initial.uefiTable = 7 * page
+      initial.entropy0 = 0x746f6f62
+      initial.logAddress = 30 * page
+      initial.logSize = 64
       let handoffArchiveLength = archiveLength
 
       func attempt(
@@ -474,6 +480,29 @@ private func handoffTestRegion(_ base: UInt64, _ length: UInt64, type: UInt32 = 
       let noUEFITable = attempt(kernel: exact)
       #expect(!noUEFITable.published && noUEFITable.bytes.allSatisfy { $0 == 0xaa })
       initial.uefiTable = 7 * page
+      initial.entropy0 = 0x746f6f62
+      initial.logAddress = 30 * page
+      initial.logSize = 64
+
+      initial.entropy0 = 0
+      initial.entropy1 = 0
+      initial.entropy2 = 0
+      initial.entropy3 = 0
+      initial.entropy4 = 0
+      initial.entropy5 = 0
+      initial.entropy6 = 0
+      initial.entropy7 = 0
+      let noSeed = attempt(kernel: exact)
+      #expect(!noSeed.published && noSeed.bytes.allSatisfy { $0 == 0xaa })
+      initial.entropy0 = 0x746f6f62
+      initial.logSize = 0
+      let noEventLog = attempt(kernel: exact)
+      #expect(!noEventLog.published && noEventLog.bytes.allSatisfy { $0 == 0xaa })
+      initial.logSize = 64
+      initial.logAddress = 0
+      let unownedEventLog = attempt(kernel: exact)
+      #expect(!unownedEventLog.published && unownedEventLog.bytes.allSatisfy { $0 == 0xaa })
+      initial.logAddress = 30 * page
 
       let unmeasured = attempt(kernel: exact, preparation: .measurementFailed)
       #expect(!unmeasured.published && unmeasured.bytes.allSatisfy { $0 == 0xaa })
@@ -516,6 +545,9 @@ private func transferIdentityMemory() -> TransferPhysicalMemory {
       initial.week = 1
       initial.rsdp = page
       initial.uefiTable = 7 * page
+      initial.entropy0 = 0x746f6f62
+      initial.logAddress = 30 * page
+      initial.logSize = 64
       var handoffBytes = [UInt8](repeating: 0, count: 8192)
       handoffBytes.withUnsafeMutableBytes { handoffMemory in
         [handoffTestRegion(page, 40 * page)].withUnsafeBufferPointer { regions in
@@ -601,6 +633,9 @@ private func transferIdentityMemory() -> TransferPhysicalMemory {
         initial.week = 1
         initial.rsdp = page
         initial.uefiTable = 7 * page
+        initial.entropy0 = 0x746f6f62
+        initial.logAddress = 30 * page
+        initial.logSize = 64
         initial.security = 2
         initial.panicRecord = stated
         var handoff = [UInt8](repeating: 0xaa, count: 8192)

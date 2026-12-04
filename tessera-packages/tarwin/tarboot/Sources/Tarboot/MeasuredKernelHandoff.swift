@@ -116,6 +116,7 @@ func validUEFIHandoffFirmwareTables(_ info: BootInfo) -> Bool {
 ) -> PreparedMeasuredKernelHandoff? {
   guard case .prepared(let installed) = preparation,
     validUEFIHandoffFirmwareTables(initialBootInfo),
+    bootHandoffMachineEvidencePresent(initialBootInfo),
     processorHoldMatches(machine: installed.machine, hold: processorHold),
     kernel.base == installed.physicalBase,
     kernel.length == installed.reservationBytes,

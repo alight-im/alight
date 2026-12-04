@@ -93,6 +93,10 @@ public enum SoCKernelBootPreparation {
   /// The physical inventory, pinned-extent evidence or fixed TBIB layout is
   /// inconsistent before authentication. Nothing was measured or written.
   case invalidMemoryLayout
+  /// The caller's initial handoff state lacks the nonzero boot-entropy seed
+  /// or nonempty measured-boot event-log extent this train must publish.
+  /// Nothing was authenticated, measured or written.
+  case handoffEvidenceUnavailable
   /// Fresh secondary-processor hold evidence is absent or belongs to another
   /// architecture. Nothing was measured or written.
   case processorHoldUnavailable
@@ -268,6 +272,8 @@ private func validSoCBootLayout(
   guard archive.baseAddress != nil,
     validSoCBootLayout(layout, archiveBytes: UInt64(archive.count))
   else { return .invalidMemoryLayout }
+  guard bootHandoffMachineEvidencePresent(initialBootInfo)
+  else { return .handoffEvidenceUnavailable }
 
   var publishedInfo: BootInfo?
   var publishedMapCount: Int?
