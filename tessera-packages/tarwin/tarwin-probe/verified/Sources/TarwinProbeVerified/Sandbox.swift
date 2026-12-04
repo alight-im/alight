@@ -1,0 +1,106 @@
+import TarwinProbe
+import TarwinProbeEntries
+
+// Sandboxed native probe execution composition (Tarwin §27.2 to §27.4). A
+// signed probe's machine code is never trusted with kernel memory: its only
+// input lanes are the typed context, its only state operations are the seven
+// bounded helpers, and its only control output is the verdict word decoded by
+// the hook point. The pieces below centralize the two things every kernel
+// composition otherwise had to improvise: the read-only helper vector directly
+// below canonical text, and the one per-boot dispatcher/trap boundary.
+
+/// The writable page directly below a canonical probe text load, or nil when
+/// the text does not begin exactly at a page boundary with one whole page
+/// below it. In the canonical probe memory layout the ELF metadata page is
+/// not part of the executed image: after authentication and before sealing,
+/// the loader repurposes that page as the kernel-controlled helper vector.
+/// The caller must own the whole image slot and must make the page read-only
+/// before any hit can run.
+@safe
+public func probeHelperVectorPage(
+  belowText text: UnsafeMutableRawBufferPointer
+) -> UnsafeMutableRawBufferPointer? {
+  guard let textBase = text.baseAddress else { return nil }
+  let address = UInt(bitPattern: textBase)
+  guard address % UInt(ProbeHelperVector.pageBytes) == 0,
+    address >= UInt(ProbeHelperVector.pageBytes)
+  else { return nil }
+  return unsafe UnsafeMutableRawBufferPointer(
+    start: UnsafeMutableRawPointer(bitPattern: address - UInt(ProbeHelperVector.pageBytes)),
+    count: Int(ProbeHelperVector.pageBytes))
+}
+
+/// Fill the helper-vector page below canonical `text` with the entries of
+/// the kernel's seven bounded helpers. False leaves the page unsealed and the
+/// image unattached. The verifier never signs these addresses: they are the
+/// running kernel's own entries, so they must be written after signature
+/// verification and before W^X sealing, never taken from image bytes.
+@safe
+public func installProbeHelperVector(belowText text: UnsafeMutableRawBufferPointer) -> Bool {
+  guard let page = probeHelperVectorPage(belowText: text) else { return false }
+  return unsafe ProbeHelperVector.fill(page, entry: probeHelperEntryAddress)
+}
+
+/// The boot-time owner of native probe execution. Storage is fixed and
+/// per-CPU; entering a hit takes no lock and its cost is independent of how
+/// many probes are attached. `ProbeDispatcher` supplies exact trap recovery
+/// and helper-frame nesting; the harness's purpose is to give compositions
+/// one typed object to place next to the probe space instead of recreating
+/// that wiring in every kernel.
+@safe
+public struct ProbeExecutionHarness: ~Copyable, @unchecked Sendable {
+  public let dispatcher: ProbeDispatcher
+  public let cpus: UInt64
+
+  /// `storage` is pinned kernel memory of at least
+  /// `ProbeDispatcher.storageBytes(cpus:)`, pointer-aligned and immutable in
+  /// composition after boot except by the dispatcher itself.
+  public init?(storage: UnsafeMutableRawBufferPointer, cpus: UInt64, shadowStack: Bool = false) {
+    guard let dispatcher = unsafe ProbeDispatcher(
+      storage: storage, cpus: cpus, shadowStack: shadowStack)
+    else { return nil }
+    self.dispatcher = dispatcher
+    self.cpus = cpus
+  }
+
+  /// Enter a pinned loaded image through the sandboxed dispatcher. A wrong
+  /// hook family, unavailable CPU slot, helper fault or trap produces the
+  /// failed native word rather than escaping as kernel state.
+  @inlinable @inline(__always)
+  public func enter(
+    image: UInt64, cpu: UInt64, context: borrowing ProbeContext, packet: ProbePacket = .none
+  ) -> UInt64 {
+    dispatcher.enter(image: image, cpu: cpu, context: context, packet: packet)
+  }
+
+  /// Run one hook hit through a hook point and this sandbox. The hook point
+  /// remains the authority on publication, drainage, the signed instruction
+  /// bound and verdict acceptance; the harness supplies only image entry.
+  @inlinable @inline(__always)
+  public func hit(
+    point: UnsafePointer<ProbeHookPoint>, cpu: UInt64,
+    context: () -> ProbeContext?, meter: () -> UInt64,
+    packet: ProbePacket = .none,
+    redirectEndpointValid: (UInt64) -> Bool = { _ in false }
+  ) -> ProbeHitResult {
+    unsafe point.pointee.hit(
+      cpu: cpu, context: context, meter: meter,
+      enter: { image, lanes in
+        dispatcher.enter(image: image, cpu: cpu, context: lanes, packet: packet)
+      },
+      redirectEndpointValid: redirectEndpointValid)
+  }
+
+  /// What the architecture's `tarwin_probe_current_frame` answers on `cpu`.
+  @inlinable @inline(__always)
+  public func currentFrame(cpu: UInt64) -> UnsafeMutableRawPointer? {
+    unsafe dispatcher.currentFrame(cpu: cpu)
+  }
+
+  /// The architecture trap handler's probe answer. A program counter outside
+  /// the text of the image running on this CPU is not a probe trap and must
+  /// continue down the kernel's fatal-fault path.
+  public func trapResume(programCounter: UInt64, cpu: UInt64) -> ProbeTrapResume? {
+    dispatcher.trapResume(programCounter: programCounter, cpu: cpu)
+  }
+}

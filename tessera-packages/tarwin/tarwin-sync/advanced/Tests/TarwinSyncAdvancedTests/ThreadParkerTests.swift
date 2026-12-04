@@ -104,6 +104,39 @@ final class ThreadParkerTests: XCTestCase {
     XCTAssertFalse(rig.parker.pointee.hasToken())
   }
 
+  func testParkTimedOutBeforeInsertionHasNoTicket() {
+    let rig = ParkerRig()
+    XCTAssertEqual(
+      rig.parker.pointee.parkTimed(thread: 7, context: 8, deadline: 20, now: { 20 }),
+      .timedOut)
+    XCTAssertEqual(rig.parker.pointee.queuedCount(), 0)
+  }
+
+  func testParkDeadlineDuringArmingRetractsWithoutConsumingFutureUnpark() {
+    let rig = ParkerRig()
+    var clock: UInt64 = 10
+    XCTAssertEqual(
+      rig.parker.pointee.parkTimed(
+        thread: 7, context: 8, deadline: 12,
+        now: {
+          defer { clock = 12 }
+          return clock
+        }),
+      .timedOut)
+    XCTAssertEqual(rig.parker.pointee.queuedCount(), 0)
+
+    _ = rig.parker.pointee.unpark { _ in }
+    XCTAssertEqual(rig.parker.pointee.park(thread: 7, context: 8), .notified)
+  }
+
+  func testParkTimedQueuedBeforeDeadlineUsesSameExactlyOnceFinish() throws {
+    let rig = ParkerRig()
+    let ticket = try XCTUnwrap(queuedTicket(rig.parker.pointee.parkTimed(
+      thread: 7, context: 8, deadline: 30, now: { 29 })))
+    XCTAssertEqual(rig.parker.pointee.finish(ticket, as: .timeout), .ended(tokenLeft: false))
+    XCTAssertEqual(rig.parker.pointee.finish(ticket, as: .cancelled), .stale)
+  }
+
   func testInvalidOwnerIdentityIsRefused() {
     let rig = ParkerRig()
     XCTAssertEqual(rig.parker.pointee.park(thread: 0, context: 1), .invalid)

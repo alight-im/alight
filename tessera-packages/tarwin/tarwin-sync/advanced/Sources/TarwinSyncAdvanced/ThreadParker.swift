@@ -8,6 +8,9 @@ public enum ParkAdmission: Equatable {
   /// No token was present under the queue gate. The scheduler owns this exact
   /// ticket's block transition.
   case queued(ParkTicket)
+  /// A timed admission's deadline fired before its block was committed. No
+  /// ticket exists and any token remains owned by the usual token protocol.
+  case timedOut
   case full
   case invalid
 }
@@ -123,6 +126,33 @@ public struct ThreadParker: ~Copyable {
     ) {
     case .queued(let ticket): return .queued(ParkTicket(ticket))
     case .satisfied: return .notified
+    case .full: return .full
+    case .invalid: return .invalid
+    }
+  }
+
+  /// Park with a monotonic-clock deadline. The edge queue samples the token
+  /// before and after insertion and the clock before insertion and before
+  /// commit. A token observed at either sample completes as notification even
+  /// if the clock has also reached the deadline inside the bounded arming
+  /// section; a deadline already reached at entry times out before insertion.
+  /// After `.queued`, the timer uses `finish(_:as:)` exactly as for `park`.
+  @_semantics("tarwin.context.any")
+  public borrowing func parkTimed(
+    thread: UInt64, context: UInt64, deadline: UInt64, now: () -> UInt64
+  ) -> ParkAdmission {
+    guard thread != 0, context != 0 else { return .invalid }
+    if consumeToken() { return .notified }
+    switch queue.prepareTimed(
+      thread: thread, context: context, selector: 0, deadline: deadline, now: now,
+      sample: {
+        if consumeToken() { return UInt64(1) }
+        return nil
+      }
+    ) {
+    case .queued(let ticket): return .queued(ParkTicket(ticket))
+    case .satisfied: return .notified
+    case .timeout: return .timedOut
     case .full: return .full
     case .invalid: return .invalid
     }

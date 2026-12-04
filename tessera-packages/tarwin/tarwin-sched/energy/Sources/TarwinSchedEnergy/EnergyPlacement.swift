@@ -116,7 +116,7 @@ public enum EnergyPlacementSelection: Equatable, Sendable {
   case invalidConfiguration
 }
 
-private struct EnergyPlacementRank {
+struct EnergyPlacementRank {
   var choice: EnergyOperatingChoice
   var preferred: Bool
   var staticEnergy: UInt32

@@ -219,7 +219,7 @@ final class PortEnterCallsTests: XCTestCase {
       m.cells[1024 + index].store(record.words[index], ordering: .relaxed)
     }
     let iterations = 4000
-    let batch = 500
+    let batch = 200
     var batchTimes: [UInt64] = []
     var failures = 0
     var start = Self.nanoseconds()

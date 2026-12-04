@@ -287,7 +287,7 @@ final class RingChannelCallExecutorTests: XCTestCase {
     fixture.request(transaction: 90)
     let block = fixture.parameters()
     let iterations = 2000
-    let batch = 250
+    let batch = 100
     var batchTimes: [UInt64] = []
     var failures = 0
     var start = nanoseconds()

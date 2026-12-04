@@ -1,0 +1,170 @@
+import TarwinCallKernel
+import TarwinObject
+import TarwinObjectCalls
+import TarwinProbe
+import TarwinProbeKernel
+import TarwinSync
+import TarwinSyncCalls
+import TarwinSyscall
+
+/// The page-table, memory-pinning and entropy operations a kernel owes the
+/// verified probe machine. These are composition operations, not policy:
+/// implementations must make text executable-and-not-writable, make helper
+/// vectors read-only-and-not-executable, reverse both only after drainage,
+/// and keep pinned map memory stable until its token is returned.
+public protocol ProbeVerifiedBacking: ~Copyable {
+  func sealVerifiedProbeText(_ text: UnsafeMutableRawBufferPointer) -> Bool
+  func unsealVerifiedProbeText(_ text: UnsafeMutableRawBufferPointer)
+  func sealVerifiedProbeHelperVector(_ page: UnsafeMutableRawBufferPointer) -> Bool
+  func unsealVerifiedProbeHelperVector(_ page: UnsafeMutableRawBufferPointer)
+  func pinVerifiedProbeMap(_ memory: UnsafePointer<ObjectHeader>, bytes: UInt64) -> ProbeMapMemory?
+  func unpinVerifiedProbeMap(_ token: UInt64)
+  func verifiedProbeMapKey() -> (UInt64, UInt64)
+}
+
+/// A `ProbeCallMachine` composed from the kernel's existing `CallMachine`,
+/// the boot-pinned signature verifier, and the platform backing above. This
+/// is the reusable conformer the kernel composition links: it forwards every
+/// unrelated call-machine operation unchanged and adds only the verified
+/// probe-loading rules.
+///
+/// `sealProbeText` also installs and seals the helper vector in the canonical
+/// page below the text. That ordering is part of the sandbox, not an optional
+/// optimization: helper stubs in the signed text read kernel entry addresses
+/// only from that kernel-controlled read-only page. The authenticated ELF
+/// metadata bytes in the page are not executable input and are not needed
+/// after verification, so replacing them cannot change what the signature
+/// authenticated.
+@safe
+public struct VerifiedProbeMachine<
+  Base: CallMachine,
+  Trust: ProbeVerificationTrust,
+  Backing: ProbeVerifiedBacking
+> {
+  public typealias Copy = Base.Copy
+  public typealias Word = Base.Word
+
+  public var base: Base
+  public var backing: Backing
+  public let verifier: UnsafeMutablePointer<ProbeSignatureVerifier<Trust>>
+
+  public init(
+    base: Base,
+    verifier: UnsafeMutablePointer<ProbeSignatureVerifier<Trust>>,
+    backing: Backing
+  ) {
+    self.base = base
+    unsafe self.verifier = verifier
+    self.backing = backing
+  }
+
+  // MARK: ProbeCallMachine
+
+  public func probeImageStanding(
+    image: UnsafeRawBufferPointer, signature: UnsafeRawBufferPointer
+  ) -> ProbeImageStanding {
+    switch unsafe verifier.pointee.verify(image: image, signature: signature) {
+    case .authentic: return .authentic
+    case .busy: return .busy
+    case .malformedInput, .foreignDevice, .signerRevoked, .imageRevoked, .signatureInvalid:
+      return .refused
+    }
+  }
+
+  public func sealProbeText(_ text: UnsafeMutableRawBufferPointer) -> Bool {
+    guard installProbeHelperVector(belowText: text),
+      let vector = probeHelperVectorPage(belowText: text)
+    else { return false }
+    guard unsafe backing.sealVerifiedProbeHelperVector(vector) else { return false }
+    guard unsafe backing.sealVerifiedProbeText(text) else {
+      unsafe backing.unsealVerifiedProbeHelperVector(vector)
+      return false
+    }
+    return true
+  }
+
+  public func unsealProbeText(_ text: UnsafeMutableRawBufferPointer) {
+    unsafe backing.unsealVerifiedProbeText(text)
+    if let vector = probeHelperVectorPage(belowText: text) {
+      unsafe backing.unsealVerifiedProbeHelperVector(vector)
+    }
+  }
+
+  public func pinProbeMap(_ memory: UnsafePointer<ObjectHeader>, bytes: UInt64) -> ProbeMapMemory? {
+    unsafe backing.pinVerifiedProbeMap(memory, bytes: bytes)
+  }
+
+  public func unpinProbeMap(_ token: UInt64) {
+    backing.unpinVerifiedProbeMap(token)
+  }
+
+  public func probeMapKey() -> (UInt64, UInt64) {
+    backing.verifiedProbeMapKey()
+  }
+
+  // MARK: CallMachine forwarding
+
+  public var copy: Copy { base.copy }
+  public var userRange: Range<UInt64> { base.userRange }
+  public var cpuSlot: Int { base.cpuSlot }
+  public var threadSlot: Int { base.threadSlot }
+
+  public func withWaitWord<R>(_ address: UInt64, width: UInt32, _ body: (Word) -> R) -> R? {
+    base.withWaitWord(address, width: width, body)
+  }
+  public func critical<R>(_ body: () -> R) -> R { base.critical(body) }
+  public func monotonic() -> UInt64 { base.monotonic() }
+  public func liveOwner32(encodedWord: UInt32) -> UInt64 {
+    base.liveOwner32(encodedWord: encodedWord)
+  }
+  public func schedule(_ event: AddressChange, deadline: UInt64) {
+    base.schedule(event, deadline: deadline)
+  }
+  public func park(_ ticket: SleepTicket) -> WaitEnd { base.park(ticket) }
+  public func destroy(_ header: UnsafePointer<ObjectHeader>) { unsafe base.destroy(header) }
+  public func objectInfo(
+    _ object: UnsafePointer<ObjectHeader>, version: UInt32, address: UInt64,
+    bytesAvailable: UInt64
+  ) -> ObjectInfoOutcome {
+    unsafe base.objectInfo(object, version: version, address: address, bytesAvailable: bytesAvailable)
+  }
+  public func lastHandleClosed(koid: UInt64, kind: UInt32) {
+    base.lastHandleClosed(koid: koid, kind: kind)
+  }
+  public func invalidated(process: UInt64, name: UInt64) {
+    base.invalidated(process: process, name: name)
+  }
+  public func signalsChanged(_ object: UnsafePointer<ObjectHeader>) {
+    unsafe base.signalsChanged(object)
+  }
+  public func kick(process: UnsafeMutablePointer<ProcessCallState>) {
+    unsafe base.kick(process: process)
+  }
+  public func stop(thread: UInt64, of process: UnsafeMutablePointer<ProcessCallState>) {
+    unsafe base.stop(thread: thread, of: process)
+  }
+  public func exitCurrentThread(code: Int64) { base.exitCurrentThread(code: code) }
+  public func terminated(process: UnsafeMutablePointer<ProcessCallState>) {
+    unsafe base.terminated(process: process)
+  }
+  public func prepareThread(
+    _ thread: UnsafePointer<ObjectHeader>, launch: ThreadLaunch,
+    of process: UnsafeMutablePointer<ProcessCallState>
+  ) -> ThreadPreparation {
+    unsafe base.prepareThread(thread, launch: launch, of: process)
+  }
+  public func discardThread(_ thread: UInt64, of process: UnsafeMutablePointer<ProcessCallState>) {
+    unsafe base.discardThread(thread, of: process)
+  }
+  public func started(thread: UInt64, of process: UnsafeMutablePointer<ProcessCallState>) {
+    unsafe base.started(thread: thread, of: process)
+  }
+  public func apply(
+    _ policy: ThreadPolicy, toThread thread: UInt64,
+    of process: UnsafeMutablePointer<ProcessCallState>
+  ) -> ThreadApplyResult {
+    unsafe base.apply(policy, toThread: thread, of: process)
+  }
+}
+
+extension VerifiedProbeMachine: ProbeCallMachine {}

@@ -1,0 +1,143 @@
+import TarwinProbe
+import TarwinProbeVerified
+import Testing
+
+private func withVerificationTrust<R>(
+  _ keys: VerifiedDeviceKeyFixture,
+  thisDevice: Bool = true,
+  keyRevoked: Bool = false,
+  imageRevoked: @escaping (ProbeBuildIdentifier) -> Bool = { _ in false },
+  maximumImageBytes: UInt64 = 8192,
+  _ body: (ProbeMemoryVerificationTrust, UnsafeMutableRawBufferPointer, UnsafeMutableBufferPointer<Int32>) -> R
+) -> R {
+  keys.edPublic.withUnsafeBytes { ed in
+    keys.mlPublic.withUnsafeBytes { ml in
+      let trust = ProbeMemoryVerificationTrust(
+        ed25519Key: ed, mldsa65Key: ml, thisDevice: thisDevice,
+        keyRevoked: keyRevoked, imageRevoked: imageRevoked)
+      let scratchBytes = Int(ProbeSignatureVerifier<ProbeMemoryVerificationTrust>.scratchBytes(
+        imageBytes: maximumImageBytes)!)
+      let scratch = UnsafeMutableRawBufferPointer.allocate(byteCount: scratchBytes, alignment: 16)
+      let work = UnsafeMutableBufferPointer<Int32>.allocate(capacity: 2048)
+      defer {
+        scratch.deallocate()
+        work.deallocate()
+      }
+      return body(trust, scratch, work)
+    }
+  }
+}
+
+@Test func aValidHybridSignatureAdmitsExactlyTheCanonicalImage() throws {
+  let keys = try #require(VerifiedDeviceKeyFixture())
+  let image = try #require(canonicalProbeImage())
+  let wire = try #require(keys.signedWire(image: image))
+  withVerificationTrust(keys) { trust, scratch, work in
+    guard let verifier = ProbeSignatureVerifier(
+      trust: trust, maximumImageBytes: 8192, scratch: scratch, work: work)
+    else {
+      Issue.record("verifier workspace refused")
+      return
+    }
+    let admission = wire.withUnsafeBytes {
+      admitVerifiedProbeAttachWire(
+        $0, verifier: verifier, architecture: .x64,
+        hardening: verifiedTestHardening, train: verifiedTestTrain)
+    }
+    guard case .admitted(let admitted) = admission else {
+      Issue.record("signed canonical image refused: \(admission)")
+      return
+    }
+    #expect(admitted.layout.executableBytes == UInt64(verifiedX64Text.count))
+    #expect(admitted.manifest.hookIdentifier == 5)
+    var scratchHash = ProbeBlake3Scratch()
+    let identifier = image.withUnsafeBytes { probeBlake3($0, scratch: &scratchHash) }
+    #expect(admitted.buildIdentifier == identifier)
+    #expect(verifiedProbeImageMatchesAttachment(admitted, hook: .audit, hookIdentifier: 5, mapCount: 0))
+    #expect(!verifiedProbeImageMatchesAttachment(admitted, hook: .tracepoint, hookIdentifier: 5, mapCount: 0))
+    #expect(!verifiedProbeImageMatchesAttachment(admitted, hook: .audit, hookIdentifier: 6, mapCount: 0))
+  }
+}
+
+@Test func changedBytesTrustPolicyAndRevocationAreAllRefusedBeforeLoading() throws {
+  let keys = try #require(VerifiedDeviceKeyFixture())
+  let image = try #require(canonicalProbeImage())
+  let goodWire = try #require(keys.signedWire(image: image))
+  var changedImage = image
+  changedImage[0x1000] ^= 1
+  let changedWire = try #require(keys.signedWire(image: changedImage))
+
+  func admission(
+    _ wire: [UInt8], thisDevice: Bool = true, keyRevoked: Bool = false,
+    imageRevoked: @escaping (ProbeBuildIdentifier) -> Bool = { _ in false }
+  ) -> ProbeWireAdmission {
+    withVerificationTrust(
+      keys, thisDevice: thisDevice, keyRevoked: keyRevoked, imageRevoked: imageRevoked
+    ) { trust, scratch, work in
+      guard let verifier = ProbeSignatureVerifier(
+        trust: trust, maximumImageBytes: 8192, scratch: scratch, work: work)
+      else { return .malformedWire }
+      return wire.withUnsafeBytes {
+        admitVerifiedProbeAttachWire(
+          $0, verifier: verifier, architecture: .x64,
+          hardening: verifiedTestHardening, train: verifiedTestTrain)
+      }
+    }
+  }
+
+  #expect(admission(changedWire) == .malformedImage)
+  #expect(admission(goodWire, thisDevice: false) == .foreignDevice)
+  #expect(admission(goodWire, keyRevoked: true) == .signerRevoked)
+  guard case .imageRevoked = admission(goodWire, imageRevoked: { _ in true }) else {
+    Issue.record("a revoked build was not refused as revoked")
+    return
+  }
+
+  var tampered = goodWire
+  tampered[0x1000] ^= 1
+  #expect(admission(tampered) == .signatureInvalid)
+  #expect(admission(Array(goodWire.prefix(Int(ProbeDeviceSignatureLayout.bytes)))) == .malformedWire)
+}
+
+@Test func admissionValidatesAttachmentMapsFromTheAuthenticatedImage() throws {
+  let shape = ProbeMapShape(kind: .arrayMap, capacity: 16, elementSize: 8)
+  let keys = try #require(VerifiedDeviceKeyFixture())
+  let image = try #require(canonicalProbeImage(maps: [shape]))
+  let wire = try #require(keys.signedWire(image: image))
+  withVerificationTrust(keys) { trust, scratch, work in
+    guard let verifier = ProbeSignatureVerifier(
+      trust: trust, maximumImageBytes: 8192, scratch: scratch, work: work)
+    else {
+      Issue.record("verifier workspace refused")
+      return
+    }
+    let admission = wire.withUnsafeBytes {
+      admitVerifiedProbeAttachWire(
+        $0, verifier: verifier, architecture: .x64,
+        hardening: verifiedTestHardening, train: verifiedTestTrain)
+    }
+    guard let admitted = admission.admittedImage else {
+      Issue.record("signed image with one map refused")
+      return
+    }
+    let accepted = verifiedProbeImageAcceptedForAttachment(
+      admitted, hook: .audit, hookIdentifier: 5, mapCount: 1,
+      cpus: 2, byteQuota: 1024,
+      imageRead: { image[Int($0)] },
+      attachmentMap: { $0 == 0 ? shape : nil })
+    #expect(accepted)
+    #expect(
+      !verifiedProbeImageAcceptedForAttachment(
+        admitted, hook: .audit, hookIdentifier: 5, mapCount: 0,
+        cpus: 2, byteQuota: 1024,
+        imageRead: { image[Int($0)] },
+        attachmentMap: { _ in shape }))
+    let wrong = ProbeMapShape(kind: .arrayMap, capacity: 16, elementSize: 16)
+    #expect(
+      !verifiedProbeImageAcceptedForAttachment(
+        admitted, hook: .audit, hookIdentifier: 5, mapCount: 1,
+        cpus: 2, byteQuota: 1024,
+        imageRead: { image[Int($0)] },
+        attachmentMap: { _ in wrong }))
+  }
+}
