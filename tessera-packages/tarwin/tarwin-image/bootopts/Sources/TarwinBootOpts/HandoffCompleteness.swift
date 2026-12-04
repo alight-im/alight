@@ -76,8 +76,12 @@ public enum KernelHandoffRejection: UInt8, Equatable, Sendable, Error {
   /// hands to the kernel allocator as usable.
   case firmwareTableInUsableMemory = 16
   /// A UEFI handoff carries only half of its RSDP/system-table pair, or a
-  /// flattened device-tree address violates the format's 8-byte alignment.
+  /// firmware-table address violates the alignment or representable-extent
+  /// rule of the table format it names.
   case malformedFirmwareTable = 17
+  /// A nonzero firmware-table address is not backed for its structural
+  /// prefix by readable memory that the map does not hand to another owner.
+  case uncoveredFirmwareTable = 18
 }
 
 /// The result of the complete structural admission of one handoff.
@@ -111,12 +115,6 @@ private func handoffCovers(
   return offset <= regionLength && length <= regionLength - offset
 }
 
-private func handoffContains(
-  regionBase: UInt64, regionLength: UInt64, address: UInt64
-) -> Bool {
-  address >= regionBase && address - regionBase < regionLength
-}
-
 private func handoffOverlaps(
   _ aBase: UInt64, _ aLength: UInt64, _ bBase: UInt64, _ bLength: UInt64
 ) -> Bool {
@@ -126,6 +124,42 @@ private func handoffOverlaps(
   if aBase == bBase { return true }
   return aBase < bBase ? bBase - aBase < aLength : aBase - bBase < bLength
 }
+
+private func handoffOverlapBytes(
+  _ aBase: UInt64, _ aLength: UInt64, _ bBase: UInt64, _ bLength: UInt64
+) -> UInt64 {
+  // Both extents are validated before this helper is used, so their ends do
+  // not wrap.
+  guard handoffOverlaps(aBase, aLength, bBase, bLength) else { return 0 }
+  let start = max(aBase, bBase)
+  let end = min(aBase + aLength, bBase + bLength)
+  return end - start
+}
+
+// The structural prefix of a firmware table must be readable memory whose
+// map ownership is not already assigned to the kernel image, the boot set,
+// the handoff itself or the panic record. Runtime code is execution memory,
+// not table storage; unusable memory is no backing at all. ACPI-reclaimable
+// memory counts here because the kernel reads the tables before reclaiming
+// it, exactly as the type's name provides.
+private func handoffFirmwareBackingKind(_ kind: UInt32) -> Bool {
+  kind == KernelHandoffMemoryKind.reserved.rawValue
+    || kind == KernelHandoffMemoryKind.firmwareRuntimeData.rawValue
+    || kind == KernelHandoffMemoryKind.acpiReclaimable.rawValue
+    || kind == KernelHandoffMemoryKind.acpiNVS.rawValue
+    || kind == KernelHandoffMemoryKind.persistent.rawValue
+}
+
+// ACPI 6.4's extended RSDP is 36 bytes on a 16-byte boundary. A flattened
+// device tree begins with its 40-byte header on an 8-byte boundary. The
+// fixed 64-bit UEFI system table is 120 bytes and naturally 8-byte aligned.
+// A device tree's total length and every ACPI/UEFI table reached through
+// these roots remain the separate format validators' proofs; ownership of
+// these prefixes is what the handoff itself can prove without dereferencing
+// an untrusted physical address.
+private let kernelHandoffRSDPBytes: UInt64 = 36
+private let kernelHandoffDeviceTreeHeaderBytes: UInt64 = 40
+private let kernelHandoffUEFISystemTableBytes: UInt64 = 120
 
 private func handoffFramebufferBytes(_ info: BootInfo) -> UInt64? {
   if info.framebuffer == 0 {
@@ -223,11 +257,23 @@ public func validateKernelHandoffStructure(
   else { return .failure(.malformedFramebuffer) }
 
   // BO-037: a UEFI handoff is the RSDP and system-table pair, never one
-  // without the other. BO-015: a flattened device tree's physical address
-  // carries the format's required 8-byte alignment.
+  // without the other. The nonzero table addresses then carry their
+  // format's alignment and enough representable bytes for the structural
+  // prefix whose backing the memory-map pass proves below.
   guard (info.rsdp == 0) == (info.uefiTable == 0),
-    info.deviceTree == 0 || info.deviceTree & 7 == 0
+    info.rsdp == 0
+      || (info.rsdp & 15 == 0 && handoffExtentValid(info.rsdp, kernelHandoffRSDPBytes)),
+    info.deviceTree == 0
+      || (info.deviceTree & 7 == 0
+        && handoffExtentValid(info.deviceTree, kernelHandoffDeviceTreeHeaderBytes)),
+    info.uefiTable == 0
+      || (info.uefiTable & 7 == 0
+        && handoffExtentValid(info.uefiTable, kernelHandoffUEFISystemTableBytes))
   else { return .failure(.malformedFirmwareTable) }
+
+  let rsdpBytes = info.rsdp == 0 ? 0 : kernelHandoffRSDPBytes
+  let deviceTreeBytes = info.deviceTree == 0 ? 0 : kernelHandoffDeviceTreeHeaderBytes
+  let uefiBytes = info.uefiTable == 0 ? 0 : kernelHandoffUEFISystemTableBytes
 
   let debugImage = info.security & 2 != 0
   let decoded = decodeKernelBootOptions(info.options, debugImage: debugImage)
@@ -253,9 +299,12 @@ public func validateKernelHandoffStructure(
   var kernelReservedBytes: UInt64 = 0
   var logCovered = info.logSize == 0
   var panicCovered = info.panicRecord == 0
-  var rsdpClear = info.rsdp == 0
-  var deviceTreeClear = info.deviceTree == 0
-  var uefiClear = info.uefiTable == 0
+  var rsdpBacked: UInt64 = 0
+  var deviceTreeBacked: UInt64 = 0
+  var uefiBacked: UInt64 = 0
+  var rsdpInUsable = false
+  var deviceTreeInUsable = false
+  var uefiInUsable = false
 
   var framebufferInUsable = false
 
@@ -317,19 +366,26 @@ public func validateKernelHandoffStructure(
       // base address, not merely some byte inside that region.
       panicCovered = panicCovered || region.base == info.panicRecord
     }
-    if region.kind != KernelHandoffMemoryKind.usable.rawValue {
-      if info.rsdp != 0 {
-        rsdpClear = rsdpClear
-          || handoffContains(regionBase: region.base, regionLength: region.length, address: info.rsdp)
+    if rsdpBytes != 0 {
+      let overlap = handoffOverlapBytes(info.rsdp, rsdpBytes, region.base, region.length)
+      if overlap != 0 {
+        if region.kind == KernelHandoffMemoryKind.usable.rawValue { rsdpInUsable = true }
+        if handoffFirmwareBackingKind(region.kind) { rsdpBacked += overlap }
       }
-      if info.deviceTree != 0 {
-        deviceTreeClear = deviceTreeClear
-          || handoffContains(
-            regionBase: region.base, regionLength: region.length, address: info.deviceTree)
+    }
+    if deviceTreeBytes != 0 {
+      let overlap = handoffOverlapBytes(
+        info.deviceTree, deviceTreeBytes, region.base, region.length)
+      if overlap != 0 {
+        if region.kind == KernelHandoffMemoryKind.usable.rawValue { deviceTreeInUsable = true }
+        if handoffFirmwareBackingKind(region.kind) { deviceTreeBacked += overlap }
       }
-      if info.uefiTable != 0 {
-        uefiClear = uefiClear
-          || handoffContains(regionBase: region.base, regionLength: region.length, address: info.uefiTable)
+    }
+    if uefiBytes != 0 {
+      let overlap = handoffOverlapBytes(info.uefiTable, uefiBytes, region.base, region.length)
+      if overlap != 0 {
+        if region.kind == KernelHandoffMemoryKind.usable.rawValue { uefiInUsable = true }
+        if handoffFirmwareBackingKind(region.kind) { uefiBacked += overlap }
       }
     }
 
@@ -348,9 +404,12 @@ public func validateKernelHandoffStructure(
   guard kernelReservedBytes == geometry.bytes else { return .failure(.kernelMemoryNotReserved) }
   guard logCovered else { return .failure(.uncoveredEventLog) }
   guard panicCovered else { return .failure(.uncoveredPanicRecord) }
-  guard rsdpClear && deviceTreeClear && uefiClear else {
+  guard !rsdpInUsable && !deviceTreeInUsable && !uefiInUsable else {
     return .failure(.firmwareTableInUsableMemory)
   }
+  guard rsdpBacked == rsdpBytes && deviceTreeBacked == deviceTreeBytes
+    && uefiBacked == uefiBytes
+  else { return .failure(.uncoveredFirmwareTable) }
   guard !framebufferInUsable else { return .failure(.framebufferInUsableMemory) }
 
   return .success(
