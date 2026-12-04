@@ -273,7 +273,7 @@ func main() -> UInt64 {
   store(handoff, ArmSecondaryEntryLayout.reserved1, 0)
   guard ArmSecondaryEntryLayout.validate(
     handoffPhysical: handoff, stackTopPhysical: secondaryStackTop(),
-    keysPhysical: keysAddress()),
+    keysPhysical: keysAddress(), format: .bits48),
     secondaryPowerState() == 1,
     startSecondary(entry: secondaryEntryAddress(), handoff: handoff)
   else { return 0x03 }

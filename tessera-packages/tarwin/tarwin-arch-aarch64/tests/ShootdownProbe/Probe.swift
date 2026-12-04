@@ -501,7 +501,8 @@ public func probeHigh(_ kernelRoot: UInt64) -> UInt64 {
   let keys = keysAddress() - imageOffset
   guard
     ArmSecondaryEntryLayout.validate(
-      handoffPhysical: handoff - imageOffset, stackTopPhysical: stack, keysPhysical: keys),
+      handoffPhysical: handoff - imageOffset, stackTopPhysical: stack, keysPhysical: keys,
+      format: .bits48),
     tryWrite(handoff + UInt64(ArmSecondaryEntryLayout.stackTop), stack) == 1,
     tryWrite(handoff + UInt64(ArmSecondaryEntryLayout.context), secondaryContext) == 1,
     tryWrite(handoff + UInt64(ArmSecondaryEntryLayout.keys), keys) == 1,
