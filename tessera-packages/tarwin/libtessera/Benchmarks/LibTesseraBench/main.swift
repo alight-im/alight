@@ -204,6 +204,47 @@ measure("message decode (same message)", iterations: iterations) { _ in
   }
 }
 
+// Device.list answers a variable-length vector whose records must be walked
+// in order. The measured walk validates and decodes each record once; its
+// cost stays linear in the records the answer actually carries.
+for count in [16, 1024] {
+  let sensorName = Array("motion-sensor".utf8)
+  let vendor = Array("Tessera".utf8)
+  let capabilities = [UInt8](repeating: 3, count: 6)
+  var backing = [UInt8](repeating: 0, count: count * 112 + 64)
+  let length = backing.withUnsafeMutableBytes { raw -> Int in
+    var encoder = MessageEncoder(
+      bytes: raw, header: MessageHeader(transactionId: 0, ordinal: 0, version: 1))
+    encoder.beginVector(count: count)
+    for index in 0..<count {
+      encoder.put(UInt64(index + 1))
+      encoder.putEnum(DeviceClass.sensor.rawValue)
+      encoder.put(UInt32(SensorKind.accelerometer.rawValue))
+      sensorName.withUnsafeBytes { encoder.put(bytes: $0) }
+      vendor.withUnsafeBytes { encoder.put(bytes: $0) }
+      capabilities.withUnsafeBytes { encoder.put(bytes: $0) }
+      encoder.put(UInt32(1))
+      encoder.endVector()
+    }
+    encoder.endVector()
+    return (try? encoder.finish()) ?? 0
+  }
+  let vector = Array(backing[MessageHeader.byteCount..<length])
+  var decodedDevices: UInt64 = 0
+  measure(
+    "DeviceInfo vector parse, \(count) records",
+    iterations: count == 16 ? 200_000 : 2_000
+  ) { _ in
+    vector.withUnsafeBytes { raw in
+      guard var list = try? DeviceInfoList(wire: raw) else { return }
+      while let info = try? list.next() {
+        decodedDevices &+= info.deviceId &+ UInt64(info.capabilities.count)
+      }
+    }
+  }
+  precondition(decodedDevices != 0)
+}
+
 // Entitlement lookup up to the largest set one message-sized page holds: the cost grows
 // with the logarithm of the count.
 for count in [16, 128, 1024] {

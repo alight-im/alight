@@ -267,3 +267,98 @@ public struct MessageDecoder {
     throw error
   }
 }
+
+/// Cursor over a standalone wire-format value (one that is not a channel
+/// message and therefore has no 24-byte header). Device and grant listings
+/// use this form: the output buffer is exactly the encoded Vector.
+struct WireValueCursor {
+  let bytes: UnsafeRawBufferPointer
+  private(set) var offset = 0
+
+  init(_ bytes: UnsafeRawBufferPointer) { self.bytes = bytes }
+
+  var remaining: Int { bytes.count - offset }
+  var atEnd: Bool { offset == bytes.count }
+
+  @inline(__always)
+  mutating func take(_ size: Int, alignment: Int) throws(TesseraError) -> Int {
+    let start = (offset + alignment - 1) & ~(alignment - 1)
+    guard size >= 0, start <= bytes.count, size <= bytes.count - start else {
+      throw TesseraError(.invalidArgument)
+    }
+    offset = start + size
+    return start
+  }
+
+  @inline(__always)
+  mutating func integer<T: FixedWidthInteger>(_: T.Type = T.self) throws(TesseraError) -> T {
+    let at = try take(MemoryLayout<T>.size, alignment: MemoryLayout<T>.size)
+    return T(littleEndian: bytes.loadUnaligned(fromByteOffset: at, as: T.self))
+  }
+
+  /// A String or Bytes field: count, bytes, zero padding to 8. The result
+  /// borrows the input buffer.
+  mutating func fieldBytes(utf8: Bool = false) throws(TesseraError) -> UnsafeRawBufferPointer {
+    let count: UInt64 = try integer()
+    guard count <= UInt64(remaining) else { throw TesseraError(.invalidArgument) }
+    let length = Int(count)
+    let at = try take((length + 7) & ~7, alignment: 8)
+    let field = UnsafeRawBufferPointer(rebasing: bytes[at..<at + length])
+    if utf8, !wireValidUTF8(field) { throw TesseraError(.invalidArgument) }
+    return field
+  }
+
+  mutating func beginVector(minimumElementSize: Int) throws(TesseraError) -> Int {
+    let count: UInt64 = try integer()
+    guard minimumElementSize > 0, count <= UInt64(remaining / minimumElementSize) else {
+      throw TesseraError(.invalidArgument)
+    }
+    return Int(count)
+  }
+
+  mutating func align() throws(TesseraError) { _ = try take(0, alignment: 8) }
+}
+
+/// UTF-8 validation without copying the field into a String. The wire
+/// format's String type is defined as UTF-8; accepting an invalid byte string
+/// here would hand the caller a value outside the contract.
+func wireValidUTF8(_ bytes: UnsafeRawBufferPointer) -> Bool {
+  var index = 0
+  while index < bytes.count {
+    let first = bytes[index]
+    if first < 0x80 {
+      index += 1
+      continue
+    }
+    let continuationCount: Int
+    var code: UInt32
+    let minimum: UInt32
+    switch first {
+    case 0xC2...0xDF:
+      continuationCount = 1
+      code = UInt32(first & 0x1F)
+      minimum = 0x80
+    case 0xE0...0xEF:
+      continuationCount = 2
+      code = UInt32(first & 0x0F)
+      minimum = 0x800
+    case 0xF0...0xF4:
+      continuationCount = 3
+      code = UInt32(first & 0x07)
+      minimum = 0x1_0000
+    default:
+      return false
+    }
+    guard continuationCount < bytes.count - index else { return false }
+    for continuation in 1...continuationCount {
+      let byte = bytes[index + continuation]
+      guard byte & 0xC0 == 0x80 else { return false }
+      code = (code << 6) | UInt32(byte & 0x3F)
+    }
+    guard code >= minimum, !(0xD800...0xDFFF).contains(code), code <= 0x10_FFFF else {
+      return false
+    }
+    index += continuationCount + 1
+  }
+  return true
+}
