@@ -27,6 +27,26 @@ struct TcpOptionSpace {
   }
 }
 
+/// Room for the headers of one segment without payload, held inline: an
+/// IPv6 header and a TCP header with all forty bytes of options.
+struct TcpHeaderSpace {
+  private var room: (
+    UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64,
+    UInt64, UInt64
+  ) = (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+
+  /// Run `body` with a writer over the room, then `use` with what it
+  /// wrote when `body` answers true; false when it does not.
+  mutating func compose(
+    _ body: (inout PacketWriter) -> Bool, then use: (PacketBytes) -> Bool
+  ) -> Bool {
+    withUnsafeMutableBytes(of: &room) { raw in
+      var writer = PacketWriter(raw)
+      return body(&writer) && use(writer.written)
+    }
+  }
+}
+
 /// What became of an option offered to a segment.
 enum TcpOptionWrite: Equatable {
   /// There is no such option to send.

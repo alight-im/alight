@@ -940,6 +940,11 @@ Main stood at 9311 when this was written; the Tarwin changes of
 9248 to 9311 are not read yet (among them EX-171, LT-041, MM-220,
 TS-139 to TS-142 and the aarch64 platform description), and every
 statement of this round is of 9247.
+At 9368 the specification was corrected by direction of the
+project's owner: the GPU API and its driver contract are KMetal's,
+not Ember's (TW-050 in Tarwin.md, DK-D15 in DeviceKit.md, `Ember.md`
+marked superseded; section 22 entry, the corrections table and open
+question 45). The changes of 9248 to 9368 are otherwise still unread.
 Line numbers
 are those of the sequence at which an entry was written. Method: every section of the specification
 was read, then each clause was searched for, ignoring letter case, in the
@@ -10467,6 +10472,41 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   - §22.4: unchanged. `FenceDonation` (GP-053) and `PresentationQueue`
     are composed with a scheduler by tests and the guest cases only;
     the waiters of `gpu.fences` are processors parked in the call.
+- **Corrected at 9368 (TW-050): the GPU driver contract is KMetal's,
+  not Ember's.** By direction of the project's owner, every reference
+  of §22 (and of §1.2, §4.2, §9.5, §10.4, §12.4, §13.9, §13.12,
+  §24.3, §25.4, §28.1, §34.1, §36.2 and A.2) to Ember or to a section of
+  `Ember.md` now names KMetal or states the rule itself: §22.1 rule 1
+  ("on KMetal's request"), rule 3 ("a KMetal allocation's GPU address
+  comes from the driver's allocator"), §22.2 ("KMetal's shared events
+  (`MTLSharedEvent`) are fences"), §22.3 (the refusal of a doorbell
+  grant stands without its citation), §22.4 ("the time a KMetal
+  drawable is to be presented"). Wherever an entry of this ledger
+  written before 9368 quotes §22 with "Ember" in it, the quotation is
+  of the text as it then stood. What main implements against the
+  corrected text:
+  - The kernel side (`tarwin-gpu`, its `gpu-kernel` providers,
+    `drivers/tvgpu`) names no API above it and is unaffected: every
+    status of this section stands.
+  - Above it, the only user of §22 on main is still Ember: the
+    package `tessera-packages/ember` and `ember/ember-tarwin`'s fence
+    (GP-061, the change of 9333). That code is written against
+    `Ember.md`, which is now superseded.
+  - **Gap.** KMetal does not use §22. Its one hardware family has a
+    Tarwin adapter
+    (`kios/KMetal/Sources/KMetal/Driver/Hardware/Adreno/Kernel/Tarwin/`,
+    three files behind the protocol `AdrenoTarwinProvider`,
+    `AdrenoTarwinProvider.swift:84`) that imports no Tarwin or
+    DeviceKit module, and `kios/KMetal/Drivers/README.md` has the
+    adapter "unassigned until staffed". No KMetal source makes a
+    `Fence`, takes a doorbell grant or maps a `DmaBuffer`; the
+    rows of §34.1 and §36.2 that now read "KMetal presentation
+    on the paravirtual GPU" and "KMetal on the paravirtual GPU" have
+    nothing behind them, where the Ember rows had a test
+    (`ember/Tests/EmberTests/ParavirtualPresentation.swift`).
+  - The entitlement names `tessera.ember.*` are unchanged in the text
+    and in `tarwin-security` (open question 45).
+  The status stays Partial.
 
 ### §23 The hypervisor — Partial
 
@@ -16498,6 +16538,7 @@ is the later reading.
 | 6045 | §22.3, Appendix B | A doorbell mapping is also never executable, and the kernel refuses the grant where it cannot make the client's mapping refuse loads and fetches, by the client's own translation or by a device model beneath the kernel that receives every access to the page (TW-048). §22.3 required a write-only mapping and was silent about a processor with no store-only user page; Ember.md §29.4 already had such platforms refuse the grant, and `tarwin-gpu` decides it so (`DoorbellEnforcement`, GP-044) |
 | 7358 | DeviceKit.md Appendix A.2, Appendix B | A form other than `present` matches an array-valued property when the whole value or any one of the array's own elements satisfies it; specificity counts the dictionary's keys (DK-D14). A.2 defined the forms over one value while section 5.2 allows arrays and `dt.compatible` and `acpi.cid` are lists; `tarwin-device` had chosen this reading (DV-109, `MatchForm.matches`) after comparing the whole property made a dictionary naming one `compatible` string match no node that carries two |
 | 7798 | §7.5, §7.6, §29.3 steps 2 and 3, Appendix B | At a soft reboot the running kernel verifies the boot set and its kernel image as `tarboot` does at a boot, applies the image's relative relocations and chooses its virtual base and physical placement from fresh entropy (TW-049). §7.5 and §7.6 gave relocation and randomization to `tarboot` alone and §29.3, which has no `tarboot`, said "verifies it" of the boot set and named no one who admits, relocates or places the kernel image; `tarwin-update` implements the rule (UP-047, `admitSoftRebootKernel`, `placeSoftRebootKernel`), though no soft reboot that runs calls it yet (section 29) |
+| 9368 | §1.2, §4.2, §9.5, §10.4, §12.4, §13.9, §13.12, §22.1 to §22.4, §24.3, §25.4, §28.1, §34.1, §36.2, A.2, Appendix B; DeviceKit.md; Ember.md | The GPU API and its driver contract are KMetal's (Metal, the `MTL4Driver` protocols of `kios/KMetal/ARCHITECTURE.md`), not Ember's (TW-050; DeviceKit.md DK-D15), by direction of the project's owner. Tarwin.md: 18 references to Ember or to a section of `Ember.md` replaced by KMetal or by the rule itself; the entitlement prefix `tessera.ember.*` kept as the signed name; TW-036 and TW-048 left as written. DeviceKit.md: 13 references replaced. Ember.md: marked superseded at its head, text kept. The numbered roadmap chapters (`07-graphics.md`, `17-devicekit.md` and nine more) and `TarwinHosted.md` still name Ember and are not this audit's to change; HS-013 of `TarwinHosted.md` already says the same. Open question 45. |
 
 ## Open questions about the specification
 
@@ -17210,5 +17251,32 @@ is the later reading.
    not allow. Rule 3 neither permits nor forbids that. Not corrected
    here: the choice is the probe owner's, recorded so far in
    `tarwin-probe/decisions.md` only.
+
+45. What replaces the rules that were cited from `Ember.md`. TW-050
+   makes KMetal the GPU API and its `MTL4Driver` protocols the driver
+   contract, and the specification no longer cites `Ember.md`. KMetal's
+   documents (`kios/KMetal/ARCHITECTURE.md`, `SPEC.md`,
+   `Specs/MetalDriver.md`) state Metal's behaviour and the driver
+   protocols; they have no numbered rule for what these citations
+   carried, so the specification now states each rule without a
+   source or leaves it to the driver: shared virtual addressing
+   (§13.12, was Ember.md 8.1), process GPU address spaces (§22.1 rule
+   3, was 29.3), user-mode queues and the refusal of a doorbell grant
+   (§10.4 and §22.3, was 29.4), presentation deadlines (§22.4, was
+   21), the log lists (§28.1, was 6.4), and the GPU entitlements
+   (§9.5 and §25.4, was 32). Three things are undecided by the
+   correction. (a) The entitlement prefix: `tessera.ember.*` is kept
+   because signed notes and `tarwin-security`'s canonical list carry
+   it (`tarwin-security/Sources/TarwinSecurity/CanonicalEntitlements.swift`);
+   a rename is a change of a signed name and of that package, not of
+   this text alone. (b) §24.3 had Linux and Android guests' Venus
+   context "served by Vulkan on Ember"; it now reads "served by the
+   host's GPU driver", and what implements Vulkan for a guest over a
+   Metal driver is not stated anywhere. (c) Which document is to hold
+   the Tarwin side of KMetal's contract (what a hardware driver may
+   ask of §22: memory, fences, doorbells, hints) now that `Ember.md`
+   sections 29.3 and 29.4 are not normative: KMetal's
+   `Drivers/README.md` calls its `Kernel/Tarwin/` adapter
+   "unassigned until staffed".
 
 End of the audit.

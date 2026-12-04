@@ -3552,20 +3552,26 @@ struct TcpOutputQueue {
     precondition(taken, "the output ring was grown for these bytes")
   }
 
+  mutating func append(_ more: PacketBytes) {
+    reserve(more.count)
+    let taken = withRing { $0.append(more) }
+    precondition(taken, "the output ring was grown for these bytes")
+  }
+
+  /// Run `body` over the first `n` owned bytes where they lie; `n` is
+  /// within the head run of owned bytes, or the payload is empty.
+  func withHead<R>(_ n: Int, _ body: (TcpPayload) -> R) -> R {
+    reading { ring in
+      body(ring.headBytes(n).map { TcpPayload($0.first, $0.second) } ?? TcpPayload())
+    }
+  }
+
   mutating func append(_ range: TcpReference) {
     if referenceCount == referenceCapacity {
       grow(bytes: storage.count, references: 2 * referenceCapacity)
     }
     let taken = withRing { $0.append(range) }
     precondition(taken, "the output ring was grown for this range")
-  }
-
-  /// The first `n` owned bytes; `n` is within the head run of owned bytes.
-  func prefixBytes(_ n: Int) -> [UInt8] {
-    reading { ring in
-      guard let held = ring.headBytes(n) else { return [] }
-      return packetArray(room: n) { $0.append(held.first) && $0.append(held.second) } ?? []
-    }
   }
 
   /// Remove `n` bytes of the head run.
@@ -3682,6 +3688,28 @@ struct TcpFlightQueue {
     reserve(data.count)
     let taken = data.withPacketBytes { held in withRing { $0.append(flight, payload: held) } }
     precondition(taken, "a flight has owned bytes or a range, and the ring was grown for it")
+  }
+
+  /// Add `flight` as the newest, owning a copy of `payload`.
+  mutating func append(_ flight: TcpFlight, payload: TcpPayload) {
+    if count == capacity { grow(bytes: storage.count, flights: 2 * capacity) }
+    reserve(payload.count)
+    let taken = withRing { $0.append(flight, payload: payload) }
+    precondition(taken, "a flight has owned bytes or a range, and the ring was grown for it")
+  }
+
+  /// Run `body` over the owned payload of flight `index` where it lies, or
+  /// over `count` bytes of it from `from`; the payload is empty when the
+  /// flight owns none there.
+  func withPayload<R>(
+    _ index: Int, from: Int = 0, count: Int? = nil, _ body: (TcpPayload) -> R
+  ) -> R {
+    reading { ring in
+      guard let flight = ring.flight(index) else { return body(TcpPayload()) }
+      let n = min(count ?? Int.max, max(0, flight.ownedBytes - from))
+      guard n > 0, let held = ring.payload(index, from: from, n) else { return body(TcpPayload()) }
+      return body(TcpPayload(held.first, held.second))
+    }
   }
 
   /// The owned payload of flight `index`, or `count` bytes of it from
@@ -3949,4 +3977,129 @@ struct TcpReferenceHoldQueue {
   mutating func withdraw(_ source: UInt64) -> Bool { withHolds { $0.withdraw(source) } ?? false }
   func each(_ body: (UInt64) -> Void) { reading { $0.each(body) } }
   mutating func removeAll() { words = [] }
+}
+
+/// The room a connection writes one segment into before handing it on,
+/// until the connection takes that room from its owner. It grows to the
+/// largest segment asked for and is kept from one segment to the next.
+struct TcpSegmentScratch {
+  private var bytes: [UInt8] = []
+
+  /// Run `body` over at least `room` bytes.
+  mutating func with<R>(room: Int, _ body: (UnsafeMutableRawBufferPointer) -> R) -> R {
+    if bytes.count < room { bytes = [UInt8](repeating: 0, count: max(room, 2 * bytes.count)) }
+    return bytes.withUnsafeMutableBytes(body)
+  }
+}
+
+/// A copy of a view's bytes.
+private func packetCopy(_ bytes: PacketBytes) -> [UInt8] {
+  packetArray(room: bytes.count) { $0.append(bytes) } ?? []
+}
+
+/// The array forms of what a connection sends and is given to send: each
+/// views the array for the form in `TcpConnection.swift`, and hands on a
+/// copy of each segment.
+extension TcpConnection {
+  @discardableResult
+  public mutating func reset(at now: UInt64, emit: ([UInt8]) -> Bool) -> Bool {
+    reset(at: now, emit: { (wire: PacketBytes) in emit(packetCopy(wire)) })
+  }
+  public mutating func connect(at now: UInt64, emit: ([UInt8]) -> Bool) -> Bool {
+    connect(at: now, emit: { (wire: PacketBytes) in emit(packetCopy(wire)) })
+  }
+  public mutating func connect(
+    at now: UInt64, fastOpen startKind: TcpFastOpenStart, data: ArraySlice<UInt8>,
+    emit: ([UInt8]) -> Bool
+  ) -> Bool {
+    data.withPacketBytes {
+      connect(
+        at: now, fastOpen: startKind, data: $0,
+        emit: { (wire: PacketBytes) in emit(packetCopy(wire)) })
+    }
+  }
+  public mutating func write(_ bytes: ArraySlice<UInt8>, at now: UInt64, emit: ([UInt8]) -> Bool)
+    -> Int
+  {
+    bytes.withPacketBytes {
+      write($0, at: now, emit: { (wire: PacketBytes) in emit(packetCopy(wire)) })
+    }
+  }
+  public mutating func writeBuffered(
+    _ bytes: ArraySlice<UInt8>, at now: UInt64, drain: Bool = true, emit: ([UInt8]) -> Bool
+  ) -> Int {
+    bytes.withPacketBytes {
+      writeBuffered(
+        $0, at: now, drain: drain, emit: { (wire: PacketBytes) in emit(packetCopy(wire)) })
+    }
+  }
+  public mutating func finish(at now: UInt64, emit: ([UInt8]) -> Bool) -> Bool {
+    finish(at: now, emit: { (wire: PacketBytes) in emit(packetCopy(wire)) })
+  }
+  @discardableResult public mutating func pump(at now: UInt64, emit: ([UInt8]) -> Bool) -> Bool {
+    pump(at: now, emit: { (wire: PacketBytes) in emit(packetCopy(wire)) })
+  }
+  mutating func enqueueOutput<C: Collection>(_ bytes: C, flags: UInt32, at now: UInt64)
+  where C.Element == UInt8 {
+    let queued: Void? = bytes.withContiguousStorageIfAvailable {
+      enqueueOutput(PacketBytes(UnsafeRawBufferPointer($0)), flags: flags, at: now)
+    }
+    if queued == nil {
+      Array(bytes).withPacketBytes { enqueueOutput($0, flags: flags, at: now) }
+    }
+  }
+  mutating func writeReferenced(
+    _ range: TcpReference, sink: TcpReferenceSink, at now: UInt64, emit: ([UInt8]) -> Bool
+  ) -> Bool {
+    writeReferenced(
+      range, sink: sink, at: now, emit: { (wire: PacketBytes) in emit(packetCopy(wire)) })
+  }
+  mutating func sendTcpRst(
+    transient: Bool, reason: UInt8, at now: UInt64, emit: ([UInt8]) -> Bool
+  ) -> Bool {
+    sendTcpRst(
+      transient: transient, reason: reason, at: now,
+      emit: { (wire: PacketBytes) in emit(packetCopy(wire)) })
+  }
+  mutating func sendMultipathControl(
+    body: [UInt8], at now: UInt64, emit: ([UInt8]) -> Bool
+  ) -> Bool {
+    body.withPacketBytes {
+      sendMultipathControl(
+        body: $0, at: now, emit: { (wire: PacketBytes) in emit(packetCopy(wire)) })
+    }
+  }
+  mutating func sendMultipathFail(
+    dataSequence: UInt64, at now: UInt64, emit: ([UInt8]) -> Bool
+  ) -> Bool {
+    sendMultipathFail(
+      dataSequence: dataSequence, at: now,
+      emit: { (wire: PacketBytes) in emit(packetCopy(wire)) })
+  }
+  mutating func sendRemovalProbe(at now: UInt64, emit: ([UInt8]) -> Bool) -> Bool {
+    sendRemovalProbe(at: now, emit: { (wire: PacketBytes) in emit(packetCopy(wire)) })
+  }
+  @discardableResult
+  mutating func resetWithMultipathFail(
+    dataSequence: UInt64, at now: UInt64, emit: ([UInt8]) -> Bool
+  ) -> Bool {
+    resetWithMultipathFail(
+      dataSequence: dataSequence, at: now,
+      emit: { (wire: PacketBytes) in emit(packetCopy(wire)) })
+  }
+  mutating func resetForMultipathError(
+    reason: UInt8, at now: UInt64, emit: ([UInt8]) -> Bool
+  ) -> Bool {
+    resetForMultipathError(
+      reason: reason, at: now, emit: { (wire: PacketBytes) in emit(packetCopy(wire)) })
+  }
+  mutating func resetForSubflow(at now: UInt64, emit: ([UInt8]) -> Bool) -> Bool {
+    resetForSubflow(at: now, emit: { (wire: PacketBytes) in emit(packetCopy(wire)) })
+  }
+  mutating func resetWithMultipathFastClose(
+    receiverKey: UInt64, emit: ([UInt8]) -> Bool
+  ) -> Bool {
+    resetWithMultipathFastClose(
+      receiverKey: receiverKey, emit: { (wire: PacketBytes) in emit(packetCopy(wire)) })
+  }
 }

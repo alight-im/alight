@@ -1,5 +1,13 @@
 # Ember 1 — GPU, accelerator and media API
 
+> **Superseded.** Tessera's GPU API is Metal, implemented by KMetal
+> (`kios/KMetal`), and the GPU driver contract is KMetal's `MTL4Driver`
+> protocols (`kios/KMetal/ARCHITECTURE.md`), not this document
+> (Tarwin.md TW-050, DeviceKit.md DK-D15, TarwinHosted.md HS-013).
+> Nothing below is normative for Tarwin or DeviceKit any longer; the
+> text is kept as the record of what the packages written against it
+> implemented.
+
 Ember is Tessera's graphics and accelerator API. Applications, KiraUI and
 MosaicDisplay use Ember; they never open device nodes or call DeviceKit's
 driver operations directly. This document is the normative contract between
