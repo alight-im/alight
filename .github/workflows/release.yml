@@ -78,7 +78,10 @@ name: Release
 #   releases cite the exact train section named by the tag instead of using
 #   generated notes that omit the release record;
 # - Tarwin packages registered in detect_dirty.swift run their release
-#   validation suites on Linux and macOS before the build matrix starts.
+#   validation suites in release configuration on Linux and macOS before the
+#   build matrix starts. Debug-only evidence cannot speak for the optimized
+#   artifact being published: conditional compilation, assertions and
+#   optimizer-visible behavior all change with the build configuration.
 #   Packaging validates its complete test target, including the large-object
 #   throughput benchmark, so a newly added contract suite cannot be forgotten
 #   by a hand-maintained list. The plan first resolves every registered

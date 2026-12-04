@@ -529,9 +529,14 @@ mkdir -p "$fakebin" "$work/fakepkg"
 printf '// fixture\n' > "$work/fakepkg/Package.swift"
 cat > "$fakebin/swift" <<'EOF'
 #!/bin/bash
-# The validation script must force a portable console transcript before
-# trusting it as evidence. Emit no summary at all when that controlled
-# environment is missing, which the parser correctly rejects.
+# The validation script must test the release configuration it publishes and
+# force a portable console transcript before trusting it as evidence. Emit no
+# summary at all when either contract is missing, which the parser correctly
+# rejects.
+if [ "$#" -lt 4 ] || [ "$1" != test ] || [ "$2" != -c ] || [ "$3" != release ]; then
+    echo "validation did not use the release test configuration"
+    exit 0
+fi
 if [ "${NO_COLOR:-}" != 1 ] || [ "${TERM:-}" != dumb ] ||
     [ "${SWT_SF_SYMBOLS_ENABLED:-}" != 0 ] ||
     [ "${SWT_ENABLE_EXPERIMENTAL_CONSOLE_OUTPUT:-}" != 0 ]; then
