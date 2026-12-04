@@ -22,6 +22,7 @@ public struct VirtFaultTransactionRecord {
   fileprivate var revocation = VirtRevocationScope.none
   fileprivate var operation = VirtBackingOperation.none
   fileprivate var publication = VirtPublication(permission: .readOnly, cachePolicy: .writeBack)
+  fileprivate var mappingEpoch: UInt64 = 0
   fileprivate var mutation: VirtBackingMutation? = nil
   /// Reverse-index capacity owned by this transaction while the translation
   /// owner is publishing. It is not a live relation until backing admission
@@ -53,8 +54,11 @@ public enum VirtFaultStep: Equatable, Sendable {
   /// Run the backing operation under the memory object's backing ownership.
   case restoreBacking(VirtBackingOperation, VirtBackingIdentity)
   /// Publish exactly the faulting page's translation, then answer through
-  /// `finishPublication`. Large-page merging remains the translation owner's
-  /// separate decision after this base-page publication.
+  /// `finishPublication`. The publication and answer are one serialized
+  /// critical section with unmap/protect teardown: that is what makes the
+  /// mapping-generation proof at backing completion sufficient. Large-page
+  /// merging remains the translation owner's separate decision after this
+  /// base-page publication.
   case publish(VirtBackingIdentity, VirtPublication)
   case terminal(VirtFaultTerminal)
   case completed
@@ -219,6 +223,7 @@ public struct VirtFaultDirector: ~Copyable {
       transactions[slot].revocation = plan.revocation
       transactions[slot].operation = plan.operation
       transactions[slot].publication = plan.publication
+      transactions[slot].mappingEpoch = plan.mappingEpoch
       transactions[slot].mutation = mutation
       transactions[slot].state = plan.revocation == .none ? .awaitingBacking : .awaitingRevocation
       transactionState.pointee.activeCount += 1
@@ -276,7 +281,8 @@ public struct VirtFaultDirector: ~Copyable {
   /// read-only lease. A successful mutation completes the old backing's
   /// handoff before publication and returns exactly what may now be released.
   public borrowing func finishBacking(
-    _ handle: VirtFaultTransactionHandle, completion: VirtBackingCompletion
+    _ handle: VirtFaultTransactionHandle, completion: VirtBackingCompletion,
+    mappingEpoch: UInt64
   ) -> VirtBackingAdvance {
     guard valid(handle), transactions[handle.slot].state == .awaitingBacking else {
       return VirtBackingAdvance(step: .terminal(.tablesRefused), handoff: nil)
@@ -372,6 +378,14 @@ public struct VirtFaultDirector: ~Copyable {
         return VirtBackingAdvance(step: .terminal(backingFailureTerminal(request)), handoff: nil)
       }
       handoff = completed
+    }
+
+    if mappingEpoch != transactions[slot].mappingEpoch {
+      // The backing operation's object mutation, if any, was real and its
+      // handoff remains releaseable, but the faulting virtual translation no
+      // longer belongs to the mapping snapshot that authorized it.
+      releaseTransaction(slot)
+      return VirtBackingAdvance(step: .terminal(.retry), handoff: handoff)
     }
 
     var kind = old.kind

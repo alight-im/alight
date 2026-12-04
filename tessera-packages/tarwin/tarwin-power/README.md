@@ -42,7 +42,7 @@ The `TarwinPowerCalls` product binds that backend to the system-call layer. Pin 
 
 ### Power suite cycles (§34.1)
 
-Implement `SuspendPlatform` once for the board: the Boot clock, wake-source arming, device suspend and resume, and the secondary-CPU, memory self-refresh and boot-CPU idle steps. `SystemSleep.suspend(_:on:)` and `recover(on:)` run a cycle over that value. `runSuspendCycles` runs a `SuspendCyclePlan` (mode, cycle count, self-wake interval and tolerance, resume bound, recovery attempts, all supplied by the lab) through the normal admission and suspend path and returns a `SuspendCycleTally`: successful and failed cycles, the first failure and its cycle, and the worst resume latency. A cycle succeeds only when it finished by the wake timer, not early and within the bound, with the Boot clock monotonic, devices balanced and its alarm due. `SuspendCycleTally.writeEvidence` writes the counter record that the acceptance collection reads from the `power.10000-cycles` capture into a caller-provided buffer. The conformance guest holds one such implementation for the aarch64, x64 and rv64 QEMU machines (`conformance/guest/Sources/GuestCases/Power.swift`); `sh conformance/check-power-guest.sh` runs the 10,000 cycles on them (PW-038), then the wake-source case `power.wake` (PW-039, PW-040) and the thermal-policy case `power.thermal` (PW-041).
+Implement `SuspendPlatform` once for the board: the Boot clock, wake-source arming, device suspend and resume, and the secondary-CPU, memory self-refresh and boot-CPU idle steps. `SystemSleep.suspend(_:on:)` and `recover(on:)` run a cycle over that value. `runSuspendCycles` runs a `SuspendCyclePlan` (mode, cycle count, self-wake interval and tolerance, resume bound, recovery attempts, all supplied by the lab) through the normal admission and suspend path and returns a `SuspendCycleTally`: successful and failed cycles, the first failure and its cycle, and the worst resume latency. A cycle succeeds only when it finished by the wake timer, not early and within the bound, with the Boot clock monotonic, devices balanced and its alarm due. `SuspendCycleTally.writeEvidence` writes the counter record that the acceptance collection reads from the `power.10000-cycles` capture into a caller-provided buffer. The conformance guest holds one such implementation for the aarch64, x64 and rv64 QEMU machines (`conformance/guest/Sources/GuestCases/Power.swift`); `sh conformance/check-power-guest.sh` runs the 10,000 cycles on them (PW-038), the connected-standby case `power.connected-standby` (PW-127), then the wake-source case `power.wake` (PW-039, PW-040) and the thermal-policy case `power.thermal` (PW-041).
 
 ### Process energy (§26.5)
 
@@ -200,7 +200,9 @@ Boot-clock time: `enter` before the CPU idles, `leave` when it is back,
 `residency` from any CPU for the power service. The tests run the scheduler's
 own governor over the set and measure the idle path on 16 and 4,096 CPUs
 (`swift test --filter IdleStateTests`). The conformance guest's
-`power.10000-cycles` enters the suspend state on the QEMU machines (PW-059).
+`power.10000-cycles` enters the suspend state on the QEMU machines (PW-059),
+and `power.connected-standby` enters the same state through connected-standby
+maintenance cycles (PW-127).
 On this lab's QEMU 6.2 that is PSCI `CPU_SUSPEND` standby on aarch64 and the
 architectural wait on x64 and rv64: the rv64 firmware QEMU 6.2 bundles
 implements SBI 0.2, which has no `hart_suspend`. The SBI entry was run once

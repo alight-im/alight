@@ -64,6 +64,20 @@ final class SuiteExecutionTests: XCTestCase {
       })
   }
 
+  func testChannelMessageSemanticsHold() {
+    let result = run("objects.channel-message-semantics")
+    XCTAssertEqual(
+      result.outcome.status, .pass, "channel messages wrong: \(result.outcome.summary)")
+    XCTAssertTrue(
+      result.outcome.rows.contains {
+        $0.hasPrefix("channel-message\tfifo-byte-quota-wrap-and-signals\tcompleted-passed")
+      })
+    XCTAssertTrue(
+      result.outcome.rows.contains {
+        $0.hasPrefix("channel-message\thandles-move-exactly-once-atomically\tcompleted-passed")
+      })
+  }
+
   func testChannelCompletionCancellationAndPeerDeathHold() {
     let result = run("objects.channel-completion-cancel-close")
     XCTAssertEqual(

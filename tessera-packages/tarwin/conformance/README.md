@@ -193,10 +193,13 @@ and the card arrives, is asked out, is torn out under load and is ejected. `sh c
 §22 GPU cases and the KMetal driver contract on the paravirtual GPU, and `sh
 conformance/check-power-guest.sh` for the Power suite: `power.10000-cycles`,
 10,000 suspend-to-idle cycles through `TarwinPower`'s suspend path on each
-machine's own processors, wake timer and interrupt controller; `power.wake`,
-wakes by a flagged timer and by a device interrupt through the machine's
-interrupt controller, WakeLocks and network patterns; and `power.thermal`,
-the thermal policy on zones, the frequency ceiling and scheduler classes.
+machine's own processors, wake timer and interrupt controller;
+`power.connected-standby`, 200 connected-standby cycles whose wake timers
+start maintenance intervals inside one standby state before the machine ends
+Running; `power.wake`, wakes by a flagged timer and by a device interrupt
+through the machine's interrupt controller, WakeLocks and network patterns;
+and `power.thermal`, the thermal policy on zones, the frequency ceiling and
+scheduler classes.
 The machines have no network device, temperature sensor or frequency
 actuator.
 

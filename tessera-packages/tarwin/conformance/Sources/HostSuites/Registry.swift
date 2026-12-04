@@ -171,7 +171,7 @@ private let androidCases = [
   "android.clipboard", "android.notifications", "android.audio", "android.camera-grant",
   "android.file-grant", "android.job-sandbox",
 ]
-private let powerCases = ["power.10000-cycles", "power.wake", "power.thermal"]
+private let powerCases = ["power.10000-cycles", "power.connected-standby", "power.wake", "power.thermal"]
 private let bootCases = [
   "boot.ab-fallback", "boot.rollback", "boot.recovery", "boot.soft-reboot", "boot.live-update",
 ]
@@ -1724,6 +1724,10 @@ let hostSuiteEntries: [HostSuiteEntry] = [
       "tvmm.console", "tvmm.block-multiqueue", "tvmm.net-nat-bridge", "tvmm.rng",
       "tvmm.balloon", "tvmm.pmem",
     ]),
+  HostSuiteEntry(
+    "image.boot-options", suite: "boot-update", package: "tarwin-image/bootopts",
+    filter: "TarwinBootOptsTests", relatedCases: bootCases,
+    additionalSuites: ["loader-signing"]),
 ]
 
 func hostSuiteEntrySuites(_ entry: HostSuiteEntry) -> [String] {

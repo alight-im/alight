@@ -259,6 +259,18 @@ emulated machine has no memory controller to put into self-refresh, no device
 power states beyond the serial port and no drain to measure, so the case says
 nothing about those.
 
+`power.connected-standby` runs 200 cycles through the same machine platform
+with connected standby admitted (§26.1). Each self-wake is a periodic
+maintenance wake: the power-state trace must show the machine staying in
+connected standby across the maintenance phase, entering deep idle again for
+the next cycle, and leaving standby exactly once at the end. The capture is a
+strict `tarwin-power-health` record for the `connected-standby` behavior,
+followed by the same processor, idle-state, latency and residency
+observations; `standby-idle-ns` must cover every planned interval and every
+wake must be counted as maintenance. The run is 200 cycles because it proves
+the standby transition and accounting, not the endurance that
+`power.10000-cycles` already proves.
+
 `power.wake` puts the same machine to sleep seven times through
 `SystemSleep`, with its wake sources registered in a `WakeSourceRegistry` and
 armed for each sleep, and checks what ended every idle (§26.2, §17). A timer

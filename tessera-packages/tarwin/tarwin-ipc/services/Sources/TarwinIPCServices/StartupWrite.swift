@@ -104,7 +104,7 @@ public enum StartupWritePlan {
     authority: (UInt64) -> Bool,
     transport: inout Transport
   ) -> StartupWriteOutcome {
-    guard validShape(tags: tags, handles: handles) else { return .invalidShape }
+    guard unsafe validShape(tags: tags, handles: handles) else { return .invalidShape }
     guard let byteCount = unsafe identity.encode(tags: tags, into: scratch) else {
       return .invalidShape
     }

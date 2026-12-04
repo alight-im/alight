@@ -368,8 +368,8 @@ public struct VirtHandoffLedger: ~Copyable {
 
   /// Complete the mutation. A mutation that replaces or releases backing
   /// closes the ownership epoch and returns the pager lease that may now be
-  /// unpinned. A shared-file write upgrade instead reopens the same backing
-  /// epoch: read-only consumers were allowed to survive it, and its lease is
+  /// unpinned. An authority-only mutation (a shared-file write upgrade or a
+  /// cache-policy change) instead reopens the same backing epoch: its lease is
   /// still backing ownership rather than a release. A nonnil result is the
   /// success proof; nil means the mutation is not the owner or the consumers
   /// it requires have not all been revoked, and nothing may be unpinned.
@@ -382,7 +382,7 @@ public struct VirtHandoffLedger: ~Copyable {
       records[found].mutation == mutation,
       requiredConsumers(found) == 0
     else { return nil }
-    if mutation == .fileWriteUpgrade {
+    if !virtBackingMutationHandsOffStorage(mutation) {
       records[found].mutation = nil
       records[found].state = .open
       return VirtBackingRelease(identity: identity, lease: nil)

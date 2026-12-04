@@ -197,15 +197,20 @@ public struct VirtFaultResolutionPlan: Equatable, Sendable {
   public let revocation: VirtRevocationScope
   public let operation: VirtBackingOperation
   public let publication: VirtPublication
+  /// Generation of the mapping snapshot this plan was made from. Backing I/O
+  /// may leave the memory owner's serialization; publication must be refused
+  /// if the mapping generation has moved.
+  public let mappingEpoch: UInt64
 
   public init(
     backing: VirtBackingSnapshot, revocation: VirtRevocationScope,
-    operation: VirtBackingOperation, publication: VirtPublication
+    operation: VirtBackingOperation, publication: VirtPublication, mappingEpoch: UInt64
   ) {
     self.backing = backing
     self.revocation = revocation
     self.operation = operation
     self.publication = publication
+    self.mappingEpoch = mappingEpoch
   }
 }
 
@@ -248,10 +253,15 @@ public struct VirtMappingSnapshot: Equatable, Sendable {
   public let executable: Bool
   public let backing: VirtBackingSnapshot
   public let largePage: VirtLargePageEvidence?
+  /// Address-space generation of this exact mapping snapshot. Zero is not a
+  /// valid generation; it would make stale-proofing indistinguishable from no
+  /// proof at all.
+  public let mappingEpoch: UInt64
 
   public init(
     base: UInt64, size: UInt64, readable: Bool, writable: Bool, executable: Bool,
-    backing: VirtBackingSnapshot, largePage: VirtLargePageEvidence? = nil
+    backing: VirtBackingSnapshot, largePage: VirtLargePageEvidence? = nil,
+    mappingEpoch: UInt64
   ) {
     self.base = base
     self.size = size
@@ -260,6 +270,7 @@ public struct VirtMappingSnapshot: Equatable, Sendable {
     self.executable = executable
     self.backing = backing
     self.largePage = largePage
+    self.mappingEpoch = mappingEpoch
   }
 
   public func contains(_ address: UInt64) -> Bool {
@@ -313,6 +324,7 @@ public func planVirtFault(_ request: VirtFaultRequest, lookup: VirtMappingLookup
   guard mapping.contains(request.address), mapping.backing.identity.valid else {
     return virtFailure(request, .pageNotMapped)
   }
+  guard mapping.mappingEpoch != 0 else { return virtFailure(request, .backingFailure) }
   let permitted =
     switch request.access {
     case .read: mapping.readable
@@ -322,6 +334,18 @@ public func planVirtFault(_ request: VirtFaultRequest, lookup: VirtMappingLookup
   guard permitted else { return virtFailure(request, .permission) }
 
   let backing = mapping.backing
+  if let lease = backing.lease, !lease.valid {
+    return virtFailure(request, .backingFailure)
+  }
+  switch backing.kind {
+  case .fileShared, .filePrivate, .physical, .contiguous, .code:
+    // Memory tagging is a property of ordinary memory backed by RAM. File-cache
+    // storage, device memory and sealed code do not acquire a per-process heap
+    // tag state by being mapped into one.
+    if backing.tagged { return virtFailure(request, .backingFailure) }
+  case .hole, .demandZero, .copyOnWrite, .compressed, .swapped, .resident:
+    break
+  }
   var revocation: VirtRevocationScope = .none
   var operation: VirtBackingOperation = .none
   var permission: VirtPublicationPermission
@@ -424,7 +448,8 @@ public func planVirtFault(_ request: VirtFaultRequest, lookup: VirtMappingLookup
       backing: backing, revocation: revocation, operation: operation,
       publication: VirtPublication(
         permission: permission, cachePolicy: backing.cachePolicy,
-        largePageSize: largePageSize)))
+        largePageSize: largePageSize),
+      mappingEpoch: mapping.mappingEpoch))
 }
 
 /// Transparent large-page publication is a merge hint, never a reason to

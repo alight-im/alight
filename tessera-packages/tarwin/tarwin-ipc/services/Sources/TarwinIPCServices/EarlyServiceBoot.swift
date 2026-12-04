@@ -100,7 +100,7 @@ public enum EarlyServiceBoot {
       return .installFailed
     }
 
-    let resolution = BootWiringResolution.resolve(
+    let resolution = unsafe BootWiringResolution.resolve(
       service: service, wiring: services, registry: &table, object: objects,
       tags: tags, handles: handles)
     let count: Int

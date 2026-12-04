@@ -10,4 +10,4 @@
 # network device to wake it and no temperature sensor or frequency actuator.
 set -eu
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-exec nice -n 10 sh "$here/guest/run-plan.sh" "power guest" power.10000-cycles power.wake power.thermal
+exec nice -n 10 sh "$here/guest/run-plan.sh" "power guest" power.10000-cycles power.connected-standby power.wake power.thermal

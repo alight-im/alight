@@ -37,6 +37,7 @@ Implemented suites so far:
 | `objects.handle-lifetime` | Install, duplicate-right enforcement, attenuation, close invalidation, double-close refusal |
 | `objects.ring-semantics` | Shared-ring ordering, payload integrity, capacity, idle-notification edges, wrong-side refusal, geometry capture and hostile-peer failure |
 | `objects.port-completion-semantics` | Per-object completion order, post provenance, repeating credits, deferred-work ownership, completion-ring backpressure and close invalidation |
+| `objects.channel-message-semantics` | Bounded channel FIFO, byte quota, exact handle transfer, admission validation, peer-close draining, signals and copy-on-write snapshots |
 | `objects.channel-completion-cancel-close` | Asynchronous Channel.call completion ownership across cancellation, deadline order, response matching and peer death |
 | `objects.synchronous-call-semantics` | Service-wire routing, transaction matching, service-call state, direct switch and caller-context accounting |
 | `sched.precedence-starvation` | Class precedence both directions, idle class last, no lockout of ready work |

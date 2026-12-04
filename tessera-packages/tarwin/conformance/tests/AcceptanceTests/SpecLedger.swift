@@ -247,7 +247,7 @@ private func budget(named name: String) -> Budget? {
       "hv.architecture-suite", "hv.device-assignment", "hv.nested", "hv.reject-nested",
       "hv.confidential-attestation", "hv.reject-confidential",
     ],
-    "Power": ["power.10000-cycles", "power.wake", "power.thermal"],
+    "Power": ["power.10000-cycles", "power.connected-standby", "power.wake", "power.thermal"],
     "Boot and update": [
       "boot.ab-fallback", "boot.rollback", "boot.recovery", "boot.soft-reboot",
       "boot.live-update",

@@ -41,7 +41,8 @@ func cases() -> [String] {
     "tvmm.snapshot-restore", "tvmm.migration", "tvmm.hotplug", "tvmm.job-limits",
     "tvmm.venus", "tvmm.tvgpu-kmetal", "tvmm.console", "android.per-window-surfaces",
     "android.grant-isolation",
-    "power.10000-cycles", "power.wake", "power.thermal", "boot.ab-fallback", "boot.rollback",
+    "power.10000-cycles", "power.connected-standby", "power.wake", "power.thermal",
+    "boot.ab-fallback", "boot.rollback",
     "boot.recovery", "boot.soft-reboot", "boot.live-update", "probes.verifier-positive",
     "probes.verifier-negative", "probes.hooks", "probes.overhead", "trace.log-filter-ring",
     "trace.perfetto",
@@ -78,8 +79,7 @@ func cases() -> [String] {
 // included: a train proves each decision of the log it was built from.
 // `decisionCasesTrackTheNormativeAppendixBLog` holds this to the table.
 let decisionCases =
-  (1...51).map { String(format: "decision.TW-%03d", $0) }
-  + ["decision.TW-053"]  // Appendix B has no TW-052 row.
+  (1...54).map { String(format: "decision.TW-%03d", $0) }
 
 struct LimitRequirement {
   let key, rule, first, second, unit: String

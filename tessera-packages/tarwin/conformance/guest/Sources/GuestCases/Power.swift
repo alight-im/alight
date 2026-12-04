@@ -251,9 +251,13 @@ private func machineIdleStates(processors: Int) -> (states: [CPUIdleState], rang
   return (states, [CPUIdleRange](repeating: range, count: processors))
 }
 
-/// Runs `cycles` suspend-to-idle cycles through the kernel's suspend path on
-/// this machine and leaves the counter record the controller reads.
-private func suspendCycles(_ context: inout CaseContext, cycles: UInt64) {
+/// Runs `cycles` suspend cycles through the kernel's suspend path on this
+/// machine. The 10,000-cycle suspend-to-idle case leaves the counter record
+/// the controller reads; the connected-standby case is the same machine
+/// offered as a mobile platform, with a periodic maintenance wake.
+private func suspendCycles(
+  _ context: inout CaseContext, cycles: UInt64, mode: SleepMode, suiteEvidence: Bool
+) {
   // The lab plan for an emulated machine on a shared host: an idle short
   // enough that the run fits the suite and long enough that the machine
   // usually gets from planning a cycle to its sleep before the wake is due
@@ -263,7 +267,7 @@ private func suspendCycles(_ context: inout CaseContext, cycles: UInt64) {
   // kernel.
   guard
     let plan = SuspendCyclePlan(
-      mode: .suspendToIdle, cycles: cycles, sleepInterval: 2_000_000, tolerance: 500_000,
+      mode: mode, cycles: cycles, sleepInterval: 2_000_000, tolerance: 500_000,
       resumeBound: 2_000_000_000, recoveryAttempts: 3),
     let collection = identifierBytes(context.collection),
     guestLowPowerPrepare()
@@ -397,7 +401,7 @@ private func suspendCycles(_ context: inout CaseContext, cycles: UInt64) {
   guard
     var sleep = SystemSleep(
       nodes: nodes, dependencies: UnsafeBufferPointer(edges), scratch: scratch, order: order,
-      gate: gate),
+      gate: gate, connectedStandbySupported: mode == .connectedStandby),
     var alarms = WakeAlarms(slots: alarmSlots),
     var locks = WakeLocks(slots: lockSlots, deviceBuckets: buckets)
   else {
@@ -410,9 +414,13 @@ private func suspendCycles(_ context: inout CaseContext, cycles: UInt64) {
     secondaryEntry: secondaryEntry, book: book, idleSet: idleSetPin,
     withdrawals: withdrawalBook, portRefusals: portRefusals)
   let began = guestBootNanoseconds()
-  var state = SystemPowerStateMachine(bootNow: began)
+  var state = SystemPowerStateMachine(
+    bootNow: began,
+    standby: mode == .connectedStandby
+      ? StandbyPolicy(maintenanceBudget: 10_000_000, spuriousLimit: 4) : nil)
   var entries: UInt64 = 0
   var timerWakes: UInt64 = 0
+  var standbyExits: UInt64 = 0
   var otherEvents: UInt64 = 0
   var eventsOutOfOrder: UInt64 = 0
   var lastEvent = began
@@ -422,12 +430,29 @@ private func suspendCycles(_ context: inout CaseContext, cycles: UInt64) {
   ) { event in
     if event.boot < lastEvent { eventsOutOfOrder &+= 1 }
     lastEvent = event.boot
-    if event.from == .running, event.to == .suspendToIdle {
-      entries &+= 1
-    } else if event.from == .suspendToIdle, event.to == .running, event.cause == .wakeTimer {
-      timerWakes &+= 1
-    } else {
-      otherEvents &+= 1
+    switch mode {
+    case .suspendToIdle:
+      if event.from == .running, event.to == .suspendToIdle {
+        entries &+= 1
+      } else if event.from == .suspendToIdle, event.to == .running, event.cause == .wakeTimer {
+        timerWakes &+= 1
+      } else {
+        otherEvents &+= 1
+      }
+    case .connectedStandby:
+      if event.to == .connectedStandby, event.phase == .idle,
+        event.cause == .request || event.cause == .maintenanceDone
+      {
+        entries &+= 1
+      } else if event.from == .connectedStandby, event.to == .connectedStandby,
+        event.phase == .maintenance, event.cause == .wakeTimer
+      {
+        timerWakes &+= 1
+      } else if event.from == .connectedStandby, event.to == .running, event.cause == .request {
+        standbyExits &+= 1
+      } else {
+        otherEvents &+= 1
+      }
     }
   }
   let ended = guestBootNanoseconds()
@@ -435,29 +460,31 @@ private func suspendCycles(_ context: inout CaseContext, cycles: UInt64) {
   platform.refusedEntries &+= portRefusals.pointee
   let idled = book.pointee.residency(cpu: 0, state: bootState)
 
-  let record = UnsafeMutableBufferPointer<UInt8>.allocate(capacity: 512)
-  record.initialize(repeating: 0)
-  defer { record.deallocate() }
-  let architecture = staticBytes(context.architecture)
-  let build = staticBytes(context.build)
-  let release = staticBytes("26.11.1")
-  let written = release.withUnsafeBufferPointer { release in
-    collection.withUnsafeBufferPointer { collection in
-      architecture.withUnsafeBufferPointer { architecture in
-        build.withUnsafeBufferPointer { build in
-          tally.writeEvidence(
-            into: record, release: release, collection: collection, arch: architecture,
-            build: build)
+  if suiteEvidence {
+    let record = UnsafeMutableBufferPointer<UInt8>.allocate(capacity: 512)
+    record.initialize(repeating: 0)
+    defer { record.deallocate() }
+    let architecture = staticBytes(context.architecture)
+    let build = staticBytes(context.build)
+    let release = staticBytes("26.11.1")
+    let written = release.withUnsafeBufferPointer { release in
+      collection.withUnsafeBufferPointer { collection in
+        architecture.withUnsafeBufferPointer { architecture in
+          build.withUnsafeBufferPointer { build in
+            tally.writeEvidence(
+              into: record, release: release, collection: collection, arch: architecture,
+              build: build)
+          }
         }
       }
     }
+    guard let written else {
+      context.fail("the cycle record could not be written")
+      return
+    }
+    // The counter record leads the capture; observations follow its terminator.
+    context.capture.text(Array(record[0..<written]))
   }
-  guard let written else {
-    context.fail("the cycle record could not be written")
-    return
-  }
-  // The counter record leads the capture; observations follow its terminator.
-  context.capture.text(Array(record[0..<written]))
 
   let residency = state.residency(at: ended)
   context.capture.note("cycles-planned", cycles)
@@ -468,6 +495,10 @@ private func suspendCycles(_ context: inout CaseContext, cycles: UInt64) {
   context.capture.note("worst-resume-latency-ns", tally.worstResumeLatency)
   context.capture.note("elapsed-ns", ended &- began)
   context.capture.note("suspended-ns", residency?.suspendToIdle ?? 0)
+  context.capture.note("standby-idle-ns", residency?.standbyIdle ?? 0)
+  context.capture.note("standby-maintenance-ns", residency?.standbyMaintenance ?? 0)
+  context.capture.note("maintenance-wakes", residency?.maintenanceWakes ?? 0)
+  context.capture.note("trace-standby-exits", standbyExits)
   context.capture.note("processor-park-ns", platform.parkTime)
   context.capture.note("boot-processor-idle-ns", platform.idleTime)
   context.capture.note("processor-resume-ns", platform.resumeTime)
@@ -498,6 +529,9 @@ private func suspendCycles(_ context: inout CaseContext, cycles: UInt64) {
     entries == cycles && timerWakes == cycles && otherEvents == 0 && eventsOutOfOrder == 0,
     "the trace holds one entry and one timer wake per cycle, in Boot-time order")
   context.expect(
+    mode == .suspendToIdle || standbyExits == 1,
+    "connected standby ends in exactly one exit to Running")
+  context.expect(
     state.state == .running && residency?.sleepEntries == cycles && residency?.wakes == cycles,
     "the machine ended Running with one counted wake per entry")
   context.expect(
@@ -517,12 +551,29 @@ private func suspendCycles(_ context: inout CaseContext, cycles: UInt64) {
       && (idled?.nanoseconds ?? 0) != 0,
     "the boot processor's idle-state residency accounts for every idle")
   // Idle time is real: the machine spent at least the planned intervals idle.
+  let deepIdleResidency = mode == .suspendToIdle
+    ? residency?.suspendToIdle : residency?.standbyIdle
   context.expect(
-    (residency?.suspendToIdle ?? 0) >= cycles &* plan.sleepInterval,
-    "suspend-to-idle residency covers every planned interval")
+    (deepIdleResidency ?? 0) >= cycles &* plan.sleepInterval,
+    "deep-idle residency covers every planned interval")
+  context.expect(
+    mode == .suspendToIdle || residency?.maintenanceWakes == cycles,
+    "every connected-standby wake is counted as maintenance")
+  context.completeBehavior()
 }
 
 func powerCases() -> [GuestCase] {
-  [GuestCase("power.10000-cycles") { context in suspendCycles(&context, cycles: 10_000) }]
-    + powerWakeCases() + powerThermalCases()
+  [
+    GuestCase("power.10000-cycles") { context in
+      suspendCycles(&context, cycles: 10_000, mode: .suspendToIdle, suiteEvidence: true)
+    },
+    GuestCase("power.connected-standby") { context in
+      measuredCaseBehavior(
+        &context, rowKind: "power-behavior", health: "tarwin-power-health",
+        behavior: "connected-standby"
+      ) { context in
+        suspendCycles(&context, cycles: 200, mode: .connectedStandby, suiteEvidence: false)
+      }
+    },
+  ] + powerWakeCases() + powerThermalCases()
 }

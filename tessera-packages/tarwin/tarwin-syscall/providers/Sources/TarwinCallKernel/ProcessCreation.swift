@@ -19,6 +19,15 @@ public struct ProcessImage {
   public var executableEntitlements: UInt64
   /// The handle-name salt, drawn from the kernel's entropy source (§9.3).
   public var salt: UInt8
+  /// The address range of LibTessera's executable code in the process's
+  /// address space, the one interval a system-call instruction may be
+  /// issued from (Tarwin §10.1): the range the loader recorded for the
+  /// image (`ImageLoadRegistration.systemCallRange`). Nil when the machine
+  /// did not record one; the call layer stores it with the process, and the
+  /// composition's trap entry passes it to `dispatchCall` as `libraryCode`,
+  /// treating nil as an empty range, so a process with no recorded range
+  /// has no system call at all.
+  public var systemCallRange: Range<UInt64>?
   /// Pinned storage, `threads` initialized empty; the task space returns it
   /// through `takeReleased` once the process is gone.
   public var storage: ProcessStorage
@@ -26,12 +35,14 @@ public struct ProcessImage {
   @_semantics("tarwin.context.any")
   public init(
     map: UInt64, launch: ThreadLaunch, executableEntitlements: UInt64, salt: UInt8,
+    systemCallRange: Range<UInt64>? = nil,
     storage: ProcessStorage
   ) {
     self.map = map
     self.launch = launch
     self.executableEntitlements = executableEntitlements
     self.salt = salt
+    self.systemCallRange = systemCallRange
     self.storage = storage
   }
 }
@@ -217,6 +228,7 @@ extension KernelTaskContext: ProcessCreationContext where M: ProcessLaunchMachin
     unsafe child.pointee.lock.lock()
     unsafe tasks.pointee.treeLock.lock()
     unsafe child.pointee.identity = request.identity
+    unsafe child.pointee.systemCallRange = image.systemCallRange
     var admitted: ProcessCreateOutcome? = nil
     var qos: UInt8 = 2
     if let policy = unsafe tasks.pointee.tree.policy(child.pointee.execution.job),

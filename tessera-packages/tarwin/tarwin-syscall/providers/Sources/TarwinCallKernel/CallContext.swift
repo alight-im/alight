@@ -30,6 +30,16 @@ public struct ProcessCallState: ~Copyable {
   /// process.
   public internal(set) var identity = ProcessIdentity()
   public internal(set) var mainThread: UInt64 = 0
+  /// The address range of LibTessera's executable code in this process, the
+  /// one interval a system-call instruction may be issued from (Tarwin
+  /// §10.1), as the machine recorded it in the process's image. Written
+  /// once, before any handle names the process; nil for a process whose
+  /// image recorded none. The composition's trap entry passes it to
+  /// `dispatchCall` as `libraryCode` on every system-call trap of a thread
+  /// of this process, treating nil as an empty range, so an instruction
+  /// outside the range — any instruction, when none was recorded — ends the
+  /// process with `TARWIN-S0001` instead of reaching a provider.
+  public internal(set) var systemCallRange: Range<UInt64>?
   /// The `Process.launch` requests of this process the Launcher has not
   /// answered yet (the launch space bounds them per process).
   public let pendingLaunches = Atomic<UInt32>(0)
