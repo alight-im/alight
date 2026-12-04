@@ -22,6 +22,8 @@ final class ArmCPU: ArmLazyVectorHardware {
   /// Kernel instructions that would have trapped: always a port error.
   var kernelTraps = 0
   var accessWrites = 0
+  var failRestoreSVE = false
+  var failSetStatusControl = false
 
   init(sveBytes: Int, streamingBytes: Int) {
     self.sveBytes = sveBytes
@@ -121,7 +123,7 @@ final class ArmCPU: ArmLazyVectorHardware {
   }
 
   func restoreSVE(_ area: LazyVectorArea) -> Bool {
-    guard kernelCan(.sve), !streaming,
+    guard !failRestoreSVE, kernelCan(.sve), !streaming,
       ArmSVEStateLayout.validStorage(
         address: area.address, count: area.count, vectorLengthBytes: UInt64(sveBytes))
     else { return false }
@@ -139,7 +141,7 @@ final class ArmCPU: ArmLazyVectorHardware {
   func statusControl() -> UInt64 { kernelCan(.sme) ? svcr : 0 }
 
   func setStatusControl(_ value: ArmSMEStatusControl) -> Bool {
-    guard kernelCan(.sme) else { return false }
+    guard !failSetStatusControl, kernelCan(.sme) else { return false }
     changeStatus(value.rawValue)
     return true
   }

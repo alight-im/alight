@@ -47,6 +47,31 @@ final class PowerThermalCallTests: XCTestCase {
     host.thermal.pointee.evaluateAndApply(now: host.read { $0.boot }, machine: host.machine)
   }
 
+  private func firmwareTrips() -> [ThermalTrip] {
+    [
+      ThermalTrip(kind: .passive, millidegrees: 60_000)!,
+      ThermalTrip(kind: .hot, millidegrees: 80_000)!,
+      ThermalTrip(kind: .critical, millidegrees: 95_000)!,
+    ]
+  }
+
+  private func firmwareMargins() -> ThermalTripMargins {
+    ThermalTripMargins(seriousBelowCritical: 5_000, fairBelowSerious: 5_000)!
+  }
+
+  private func registerFirmware(_ host: Host, firstDue: UInt64, pollingMilliseconds: UInt32 = 100)
+    -> (zone: UInt64, owner: UInt64)
+  {
+    let owner = UInt64.max
+    let trips = firmwareTrips()
+    let zone = trips.withUnsafeBufferPointer {
+      host.thermal.pointee.registerFirmwareZone(
+        owner: owner, role: .platform, trips: $0, margins: firmwareMargins(),
+        pollingMilliseconds: pollingMilliseconds, missedPolls: 2, firstDue: firstDue)
+    }
+    return (zone, owner)
+  }
+
   /// §26.4 rule 1: zones "from sensor drivers" reach the kernel's policy,
   /// and rule 2: the service learns the state the kernel has in force.
   func testASensorDriversSamplesDecideTheStateInForce() {
@@ -131,6 +156,75 @@ final class PowerThermalCallTests: XCTestCase {
       XCTAssertEqual(host.read { $0.programmedMaximums[index] }, 500_000_000)
       XCTAssertEqual(host.frequencyClusters[index].maximumHz, 500_000_000)
     }
+  }
+
+  /// §26.4 rule 1's firmware half: a table polling period reaches the
+  /// machine's sensor channel, the sample decides the enforced state, an
+  /// unavailable read is not invented input, and age turns it Critical.
+  func testFirmwarePollSamplesEvaluateAndProgramClusters() {
+    let host = Host(userWords: 512, zones: 4, polls: 2, clusters: 2)
+    let start = host.read { $0.boot }
+    let registered = registerFirmware(host, firstDue: start)
+    let zone = registered.zone
+    XCTAssertNotEqual(zone, 0)
+    XCTAssertEqual(host.thermal.pointee.nextFirmwarePollDue, start)
+    host.read { $0.firmwareTemperatures[zone] = 30_000 }
+
+    let first = host.thermal.pointee.pollFirmwareAndApply(
+      now: start, limit: 4, machine: host.machine)
+    XCTAssertEqual(
+      [first.batch.expirations, first.batch.recorded, first.batch.unavailable, first.batch.dropped],
+      [1, 1, 0, 0])
+    XCTAssertEqual(first.evaluation.band, .nominal)
+    XCTAssertTrue(first.evaluation.complete)
+    XCTAssertEqual(first.nextDue, start + 100_000_000)
+    XCTAssertEqual(host.read { $0.firmwareSensorReads.first?.zone }, zone)
+    XCTAssertEqual(host.read { $0.firmwareSensorReads.first?.owner }, registered.owner)
+    XCTAssertEqual(host.read { $0.programmedMaximums[0] }, 2_000_000_000)
+
+    let secondTime = start + 100_000_000
+    host.read { $0.boot = secondTime }
+    host.read { $0.firmwareTemperatures[zone] = 85_000 }
+    let second = host.thermal.pointee.pollFirmwareAndApply(
+      now: secondTime, limit: 4, machine: host.machine)
+    XCTAssertEqual(second.batch.recorded, 1)
+    XCTAssertEqual(second.evaluation.band, .serious)
+    XCTAssertEqual(host.read { $0.programmedMaximums[0] }, 1_000_000_000)
+
+    host.read { _ = $0.firmwareTemperatures.removeValue(forKey: zone) }
+    let unavailableTime = start + 200_000_000
+    host.read { $0.boot = unavailableTime }
+    let unavailable = host.thermal.pointee.pollFirmwareAndApply(
+      now: unavailableTime, limit: 4, machine: host.machine)
+    XCTAssertEqual(unavailable.batch.unavailable, 1)
+    XCTAssertEqual(unavailable.evaluation.band, .serious, "the last fresh sample still counts")
+
+    let staleTime = secondTime + 200_000_000 + 1
+    host.read { $0.boot = staleTime }
+    let stale = host.thermal.pointee.pollFirmwareAndApply(
+      now: staleTime, limit: 4, machine: host.machine)
+    XCTAssertEqual(stale.evaluation.band, .critical)
+    XCTAssertFalse(stale.evaluation.complete)
+    XCTAssertEqual(host.read { $0.programmedMaximums[0] }, 500_000_000)
+
+    XCTAssertEqual(
+      host.thermal.pointee.remove(owner: registered.owner - 1, zone: zone), .notFound)
+    XCTAssertNotNil(host.thermal.pointee.nextFirmwarePollDue, "a wrong owner stops no poll")
+    XCTAssertEqual(host.thermal.pointee.remove(owner: registered.owner, zone: zone), .done)
+    XCTAssertNil(host.thermal.pointee.nextFirmwarePollDue)
+  }
+
+  func testAFullKernelPollTableRollsBackTheFirmwareZone() {
+    let host = Host(userWords: 512, zones: 2, polls: 1, clusters: 1)
+    let start = host.read { $0.boot }
+    let first = registerFirmware(host, firstDue: start)
+    XCTAssertNotEqual(first.zone, 0)
+    XCTAssertEqual(registerFirmware(host, firstDue: start).zone, 0)
+    host.firmwareTemperature = 30_000
+    let outcome = host.thermal.pointee.pollFirmwareAndApply(
+      now: start, limit: 1, machine: host.machine)
+    XCTAssertEqual(outcome.batch.recorded, 1)
+    XCTAssertEqual(outcome.evaluation.zoneCount, 1, "the refused second zone was rolled back")
   }
 
   /// A sample is as old as the Boot clock says: one that outlives its
@@ -222,18 +316,14 @@ final class PowerThermalCallTests: XCTestCase {
     let host = Host(userWords: 512)
     let resources = Resources(host)
     var service = Service(host, resources)
-    let kernel: UInt64 = 1
-    let firmware = host.thermal.pointee.withZones {
-      $0.register(
-        owner: kernel, origin: .firmwareTable, role: .platform, fair: 70_000, serious: 85_000,
-        critical: 100_000, staleAfter: 1_000)
-    }
+    let registered = registerFirmware(host, firstDue: 0, pollingMilliseconds: 0)
+    let firmware = registered.zone
     XCTAssertNotEqual(firmware, 0)
     let now = host.read { $0.boot }
-    XCTAssertTrue(
-      host.thermal.pointee.withZones {
-        $0.record(owner: kernel, id: firmware, millidegrees: 72_000, now: now)
-      })
+    XCTAssertEqual(
+      host.thermal.pointee.record(
+        owner: registered.owner, zone: firmware, millidegrees: 72_000, bootTime: { now }),
+      .done)
     let sensor = register(&service).first
     XCTAssertEqual(sample(&service, sensor, 30_000), 0)
     XCTAssertEqual(poll(host).band, .fair, "the hotter of the two")
@@ -418,6 +508,44 @@ final class PowerThermalCallTests: XCTestCase {
     let small = measureEvaluation(capacity: 16)
     let large = measureEvaluation(capacity: 4096)
     print("thermal evaluation+apply ns/op with capacity 16 and 4096: \(small) \(large)")
+    XCTAssertLessThan(large, small * 6 + 2_000)
+  }
+
+  /// Nanoseconds for one kernel firmware registration, due sample,
+  /// evaluation/application and removal. Empty fixed capacity must stay out
+  /// of the timer path.
+  private func measureFirmwarePoll(capacity: Int) -> Double {
+    let host = Host(userWords: 512, zones: capacity, polls: capacity, clusters: 2)
+    host.recording = false
+    host.firmwareTemperature = 30_000
+    let rounds = 1_000
+    var best = UInt64.max
+    for _ in 0..<8 {
+      let start = Self.nanoseconds()
+      for _ in 0..<rounds {
+        let registered = registerFirmware(host, firstDue: 1)
+        guard registered.zone != 0 else {
+          XCTFail("a firmware zone could not be registered")
+          return .infinity
+        }
+        let outcome = host.thermal.pointee.pollFirmwareAndApply(
+          now: host.read { $0.boot }, limit: 1, machine: host.machine)
+        guard outcome.batch.recorded == 1, outcome.evaluation.zoneCount == 1,
+          host.thermal.pointee.remove(owner: registered.owner, zone: registered.zone) == .done
+        else {
+          XCTFail("a firmware poll could not complete and roll back")
+          return .infinity
+        }
+      }
+      best = min(best, Self.nanoseconds() - start)
+    }
+    return Double(best) / Double(rounds)
+  }
+
+  func testFirmwarePollKernelPathDoesNotSlowDownWithTableCapacity() {
+    let small = measureFirmwarePoll(capacity: 16)
+    let large = measureFirmwarePoll(capacity: 4096)
+    print("firmware thermal kernel poll ns/op with capacity 16 and 4096: \(small) \(large)")
     XCTAssertLessThan(large, small * 6 + 2_000)
   }
 

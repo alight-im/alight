@@ -552,12 +552,16 @@ level from 32 to 4,096 locks holding power.
 The thermal calls (§26.4, bank `0x10910`, PW-111) are over
 `KernelThermalSpace`, the kernel's owner of the `ThermalZones` table and of
 the thermal state in force. The kernel makes one at boot from pinned
-storage and the machine's `MachineForm`, registers firmware's zones through
-`withZones`, and calls `evaluateAndApply(now:machine:)` from its thermal
-poll: the answer stays in the space as the state in force and the machine's
-`powerApplyThermalState` refreshes every serialized cluster governor with
-that same value before the poll returns. `processExited(_:)` removes the
-zones of a process that exited.
+storage and the machine's `MachineForm`. Its pinned state also owns the
+firmware `ThermalPoll`: boot registers table zones and their periods through
+`registerFirmwareZone`, and the thermal timer calls
+`pollFirmwareAndApply(now:limit:machine:)`. That pass reads due sensors
+through the machine's bounded `powerReadThermalSensor`, evaluates even when
+nothing was due so aged input cannot remain fresh, stores the answer as the
+state in force, and has `powerApplyThermalState` refresh every serialized
+cluster governor with that same value before returning the next deadline.
+`processExited(_:)` removes the zones and poll entries of a process that
+exited.
 
 - `Power.registerThermalZone(power, role, fair, serious, critical,
   staleAfter)`: a sensor driver's zone, owned by the calling process. Role
@@ -574,10 +578,11 @@ zones of a process that exited.
   sample changes it at the kernel's next poll.
 
 `swift test --filter PowerThermalCallTests` runs them through the real
-handle tables and resource directory; its benchmark holds a sample, a
-state read and a registration with its removal level from 16 to 4,096
-zones. Nothing composes the space into a kernel yet, and no `Thermal`
-driver exists to feed the service.
+handle tables and resource directory; its benchmarks hold a sample, a
+state read, a registration with its removal, evaluation/application and
+the firmware-poll kernel path level from 16 to 4,096 zones. Nothing
+composes the space into a kernel yet, and no `Thermal` driver exists to
+feed the service.
 
 The polling calls (§10.5 rule 2, bank `0x10920`, PW-112) are over
 `KernelPowerPolicySpace`, the kernel's owner of the `Power` resource's
