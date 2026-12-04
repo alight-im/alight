@@ -242,6 +242,33 @@ final class KernelSchedulerTests: XCTestCase {
     XCTAssertTrue(reported.allSatisfy { $0.status == .exceeded })
   }
 
+  /// Section 12.9: the window opens when interrupts are masked. Time spent
+  /// identifying the processor before the run queue's lock is taken is part
+  /// of it, not unmeasured time outside the bound.
+  func testWindowMeasuresWorkBeforeTheSchedulerLock() {
+    let world = HostWorld(cpus: 1)
+    let lost: UInt64 = 5_000_000
+    let result = Mutex<(count: UInt64, reported: [PreemptionWindow])>((0, []))
+    world.boot { world in
+      let scheduler = world.scheduler!
+      let before = world.countedOverBudget
+      let seen = world.windowsOverBudget.count
+      world.cpuLookupStall.store(lost, ordering: .relaxed)
+      _ = scheduler.create(thread: 2, qos: SchedClass.background)
+      result.withLock {
+        $0 = (
+          world.countedOverBudget - before,
+          Array(world.windowsOverBudget.dropFirst(seen))
+        )
+      }
+      world.done.signal()
+    }
+    XCTAssertTrue(world.finish())
+    let (count, reported) = result.withLock { $0 }
+    XCTAssertGreaterThan(count, 0)
+    XCTAssertTrue(reported.contains { $0.exitedAt - $0.enteredAt >= lost })
+  }
+
   /// Threads that park and wake each other across processors all complete:
   /// no wake is lost and no thread runs on two processors.
   func testParkAndWakeAcrossProcessorsLoseNothing() {
