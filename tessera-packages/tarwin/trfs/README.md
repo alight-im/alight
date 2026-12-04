@@ -143,8 +143,12 @@ only ever given a node number and one name.
 `ServerNamespace.swift` gives the volume the Node and File operations with
 the rights rules of `TrfsNamespace` itself, checked before the server is
 asked, so a handle allows on a server volume exactly what it allows on a
-TRFS volume. A recursive delete walks the subtree bottom up through the
-wire's one-name removals; it is truthful rather than atomic when the server
+TRFS volume. `KernelServerMount` carries the composing system's maximum file
+size exactly as `KernelMount` does; positional scatter writes preflight the
+concatenated range, appends preflight the serialized end of the file, and
+resize, allocation and clone are refused across that ceiling before a wire
+request can publish a prefix. A recursive delete walks the subtree bottom up
+through the wire's one-name removals; it is truthful rather than atomic when the server
 or an outside writer changes the tree during the walk. The kernel client
 speaks the A.5 extended-attribute, allocation and clone operations as well
 as the namespace and data operations; a backing file system that cannot

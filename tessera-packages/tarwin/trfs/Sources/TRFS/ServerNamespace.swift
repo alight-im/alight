@@ -335,16 +335,27 @@ extension ServerVolume {
   }
 
   /// Write at `offset`, `UInt64.max` for the end of the file. A file opened
-  /// for appending is written nowhere else.
+  /// for appending is written nowhere else. The composing system's hard size
+  /// ceiling is checked over the whole range before the server is asked, so
+  /// an out-of-range write publishes no prefix.
   // Invariant: borrowed names and namespace scratch stay live; every copied component is length-checked.
   public mutating func writeFile(
-    file: TrfsFileCapability, offset: UInt64, bytes: UnsafeRawBufferPointer
+    file: TrfsFileCapability, offset: UInt64, bytes: UnsafeRawBufferPointer, limit: UInt64
   ) -> Result<Int, TrfsNamespaceError> {
     if let error = rules.valid(file: file) { return .failure(error) }
     guard file.rights & TrfsRights.write != 0 else { return .failure(.accessDenied) }
     if file.mode & TrfsOpenMode.append != 0, offset != .max { return .failure(.invalidArgument) }
     // An append is one request so that it lands in one piece.
     guard offset != .max || bytes.count <= transferBytes else { return .failure(.outOfRange) }
+    var start = offset
+    if offset == .max {
+      switch attributes(of: file.object) {
+      case .failure(let failure): return .failure(error(failure))
+      case .success(let found): start = found.size
+      }
+    }
+    guard UInt64(bytes.count) <= UInt64.max - start, start + UInt64(bytes.count) <= limit
+    else { return .failure(.outOfRange) }
     switch unsafe write(file.object, at: offset, from: bytes) {
     case .failure(let failure): return .failure(error(failure))
     case .success(let count):
@@ -358,10 +369,12 @@ extension ServerVolume {
   /// `isUnmapped` says whether no mapping holds bytes of the file in the
   /// range: a file is not cut below what a mapping of it reaches.
   public mutating func resizeFile(
-    file: TrfsFileCapability, size: UInt64, isUnmapped: (Range<UInt64>) -> Bool = { _ in true }
+    file: TrfsFileCapability, size: UInt64, limit: UInt64,
+    isUnmapped: (Range<UInt64>) -> Bool = { _ in true }
   ) -> TrfsNamespaceError? {
     if let error = rules.valid(file: file) { return error }
     guard file.rights & TrfsRights.write != 0 else { return .accessDenied }
+    guard size <= limit else { return .outOfRange }
     guard size == .max || isUnmapped(size..<UInt64.max) else { return .busy }
     return resize(file.object, to: size).map { error($0) }
   }
@@ -404,6 +417,11 @@ extension ServerVolume {
       source.rights & TrfsRights.read != 0
     else { return .accessDenied }
     guard destination.object != source.object else { return .invalidArgument }
+    switch attributes(of: source.object) {
+    case .failure(let failure): return error(failure)
+    case .success(let found):
+      guard found.size <= limit else { return .outOfRange }
+    }
     return clone(into: destination.object, from: source.object).map { error($0) }
   }
 
