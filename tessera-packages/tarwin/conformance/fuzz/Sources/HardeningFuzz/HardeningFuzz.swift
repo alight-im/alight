@@ -17,6 +17,8 @@ import TarwinSecurity
 ///   4  a machine's per-CPU hardening evidence offered as complete
 ///   5  executable-memory provenance, speculative-index and mitigation
 ///      policy, or stack-guard installation from untrusted parameters
+///   6  a train-versioned CPU mitigation table, its row patterns, first-match
+///      precedence, capacity and train binding
 ///
 /// The oracle reads each page-table word the way the processor does
 /// (`PageTableOracle.swift`) and judges what it grants against what the
@@ -24,7 +26,7 @@ import TarwinSecurity
 public enum HardeningFuzz: FuzzTarget {
   public static let name = "hardening"
   public static let surface = "kernel-hardening-gates"
-  public static let maximumInputBytes = 96
+  public static let maximumInputBytes = 128
   public static let failureVocabulary = [
     "writable-and-executable", "code-page-writable", "kernel-memory-in-user-space",
     "kernel-executes-non-kernel-code", "protected-data-mapped-writable",
@@ -38,7 +40,8 @@ public enum HardeningFuzz: FuzzTarget {
     "gate-stuck-busy", "valid-copy-refused", "boot-complete-without-protection",
     "executable-admission-differs", "protection-change-differs", "speculative-index-differs",
     "mitigation-decision-differs", "predictor-barrier-differs", "sibling-decision-differs",
-    "stack-guard-differs", "stack-guard-store-wrong",
+    "stack-guard-differs", "stack-guard-store-wrong", "mitigation-table-differs",
+    "mitigation-row-access-differs", "mitigation-capacity-differs",
   ]
 
   public static func seeds() -> [[UInt8]] {
@@ -219,18 +222,91 @@ public enum HardeningFuzz: FuzzTarget {
     out.append(policy(2, 1, 0, 0, 0, UInt64(1) << 63, 0, 0))
     out.append(policy(2, 2, 0, 0, 0, 0xff, 0x100, 0))
     out.append(policy(2, 1, 1, 0, 0, 0x100, 0, 0))
+
+    // CPU mitigation tables. A row is five words: control and requirements,
+    // then four identity fields whose meaning follows the architecture.
+    func mitigationRow(
+      _ control: UInt8, _ required: UInt64, _ a: UInt64, _ b: UInt64, _ c: UInt64,
+      _ d: UInt64 = 0
+    ) -> [UInt64] {
+      [UInt64(control) | required << 8, a, b, c, d]
+    }
+    func mitigation(
+      _ rowControl: UInt8, _ tableTrain: UInt32, _ runningTrain: UInt32,
+      _ cpuArchitecture: UInt8, _ cpu: (UInt64, UInt64, UInt64), rows: [[UInt64]]
+    ) -> [UInt8] {
+      var writer = FuzzWriter()
+      writer.u8(6)
+      writer.u8(rowControl)
+      writer.u32(tableTrain)
+      writer.u32(runningTrain)
+      writer.u8(cpuArchitecture)
+      writer.u64(cpu.0)
+      writer.u64(cpu.1)
+      writer.u64(cpu.2)
+      for row in rows { for word in row { writer.u64(word) } }
+      return writer.bytes
+    }
+    // x64 exact model and stepping, first-match precedence, and a train bind.
+    let intel = UInt64(0x1000)
+    let model42Stepping3 = UInt64(0x42 | 3 << 8)
+    out.append(
+      mitigation(
+        1, 7, 7, 1, (intel, 6, model42Stepping3),
+        rows: [mitigationRow(1 | 128, 0xff, intel, 6, model42Stepping3)]))
+    out.append(
+      mitigation(
+        2, 7, 7, 1, (intel, 6, model42Stepping3),
+        rows: [
+          mitigationRow(1, 0xff, intel, 5, model42Stepping3),
+          mitigationRow(1 | 4 | 128, 0x33, intel, 6, model42Stepping3),
+        ]))
+    // Both rows match this CPU: the answer must be the first row's model,
+    // never the different row behind it. Model 42 also lies in a range row
+    // beginning at 40.
+    out.append(
+      mitigation(
+        2, 7, 7, 1, (intel, 6, model42Stepping3),
+        rows: [
+          mitigationRow(1 | 128, 0xff, intel, 6, model42Stepping3),
+          mitigationRow(1 | 4 | 128, 0x33, intel, 6, model42Stepping3),
+        ]))
+    out.append(
+      mitigation(
+        1, 7, 7, 1, (intel, 6, model42Stepping3),
+        rows: [mitigationRow(1 | 64, 0x5f, intel, 6, 0x40, 2)]))
+    out.append(
+      mitigation(
+        1, 7, 8, 1, (intel, 6, model42Stepping3),
+        rows: [mitigationRow(1 | 128, 0xff, intel, 6, model42Stepping3)]))
+    // aarch64 pinned variant and revision, an rv64 vendor row with wildcard
+    // implementation, an empty table, and the fixed capacity.
+    out.append(
+      mitigation(
+        1, 3, 3, 0, (0x41, 0xd05, 0x21),
+        rows: [mitigationRow(64 | 128, 0x7f, 0x41, 0xd05, 0x21)]))
+    out.append(
+      mitigation(
+        1, 3, 3, 2, (9, 0x1111, 0x2222),
+        rows: [mitigationRow(2, 0xff, 9, 0, 0)]))
+    out.append(mitigation(0, 3, 3, 0, (0, 0, 0), rows: []))
+    out.append(
+      mitigation(
+        0x81, 3, 3, 1, (intel, 6, model42Stepping3),
+        rows: [mitigationRow(1 | 128, 0xff, intel, 6, model42Stepping3)]))
     return out
   }
 
   public static func evaluate(_ input: [UInt8]) -> FuzzEvaluation {
     var bytes = FuzzBytes(input)
-    switch bytes.u8() % 6 {
+    switch bytes.u8() % 7 {
     case 0: return pageTableEntry(&bytes)
     case 1: return gateSequence(&bytes)
     case 2: return protectedUpdate(&bytes)
     case 3: return userCopy(&bytes)
     case 4: return bootHardening(&bytes)
-    default: return policy(&bytes)
+    case 5: return policy(&bytes)
+    default: return mitigationTable(&bytes)
     }
   }
 
@@ -831,6 +907,237 @@ public enum HardeningFuzz: FuzzTarget {
       actual == expectedSuccess && installation.installed == (preinstalled || expectedSuccess),
       "stack-guard-differs")
     evaluation.require(stores == expectedStores, "stack-guard-store-wrong")
+    return evaluation
+  }
+
+  // MARK: The train-versioned CPU mitigation table
+
+  private struct EncodedCpu {
+    var architectureIndex: Int
+    var a: UInt64
+    var b: UInt64
+    var c: UInt64
+  }
+
+  private struct EncodedMitigationRow {
+    var architectureIndex: Int
+    var vulnerable: Bool
+    var omitPrimary: Bool
+    var omitSecondary: Bool
+    var omitPattern: Bool
+    var pinFirst: Bool
+    var pinSecond: Bool
+    var required: UInt64
+    var a: UInt64
+    var b: UInt64
+    var c: UInt64
+    var d: UInt64
+  }
+
+  private static func x64Model(_ value: UInt64) -> UInt32 {
+    UInt32(truncatingIfNeeded: value & 0xff)
+  }
+
+  private static func x64Stepping(_ value: UInt64) -> UInt32 {
+    UInt32(truncatingIfNeeded: value >> 8 & 0xff)
+  }
+
+  private static func x64RangeHigh(_ row: EncodedMitigationRow) -> UInt32 {
+    x64Model(row.c) + UInt32(truncatingIfNeeded: row.d & 0xf)
+  }
+
+  private static func cpuIdentifier(_ cpu: EncodedCpu) -> CpuModelIdentifier {
+    switch cpu.architectureIndex {
+    case 0:
+      return .aarch64(
+        implementer: UInt8(truncatingIfNeeded: cpu.a),
+        part: UInt16(truncatingIfNeeded: cpu.b),
+        variant: UInt8(truncatingIfNeeded: cpu.c & 0xf),
+        revision: UInt8(truncatingIfNeeded: cpu.c >> 4 & 0xf))
+    case 1:
+      return .x64(
+        vendor: UInt32(truncatingIfNeeded: cpu.a),
+        family: UInt32(truncatingIfNeeded: cpu.b),
+        model: x64Model(cpu.c), stepping: x64Stepping(cpu.c))
+    default:
+      return .rv64(vendor: cpu.a, architecture: cpu.b, implementation: cpu.c)
+    }
+  }
+
+  private static func mitigationRow(_ encoded: EncodedMitigationRow) -> CpuMitigationRow {
+    let required = SpeculativeMitigations(rawValue: encoded.required)
+    switch encoded.architectureIndex {
+    case 0:
+      return CpuMitigationRow(
+        architecture: .aarch64,
+        armImplementer: encoded.omitPrimary ? nil : UInt8(truncatingIfNeeded: encoded.a),
+        armPart: encoded.omitSecondary ? nil : UInt16(truncatingIfNeeded: encoded.b),
+        armVariant: encoded.pinFirst ? UInt8(truncatingIfNeeded: encoded.c & 0xf) : nil,
+        armRevision: encoded.pinSecond ? UInt8(truncatingIfNeeded: encoded.c >> 4 & 0xf) : nil,
+        required: required, vulnerableToSiblingLeak: encoded.vulnerable)
+    case 1:
+      return CpuMitigationRow(
+        architecture: .x64,
+        x64Vendor: encoded.omitPrimary ? nil : UInt32(truncatingIfNeeded: encoded.a),
+        x64Family: encoded.omitSecondary ? nil : UInt32(truncatingIfNeeded: encoded.b),
+        x64ModelLow: encoded.omitPattern ? nil : x64Model(encoded.c),
+        x64ModelHigh: encoded.pinFirst && !encoded.omitPattern ? x64RangeHigh(encoded) : nil,
+        x64Stepping: encoded.pinSecond ? x64Stepping(encoded.c) : nil,
+        required: required, vulnerableToSiblingLeak: encoded.vulnerable)
+    default:
+      return CpuMitigationRow(
+        architecture: .rv64,
+        rvVendor: encoded.omitPrimary ? nil : encoded.a,
+        rvArchitecture: encoded.pinFirst ? encoded.b : nil,
+        rvImplementation: encoded.pinSecond ? encoded.c : nil,
+        required: required, vulnerableToSiblingLeak: encoded.vulnerable)
+    }
+  }
+
+  /// The row-pattern language of section 25.8's table, restated from the
+  /// architecture identity rules rather than evaluated by `CpuMitigationRow`.
+  private static func encodedRowMatches(
+    _ row: EncodedMitigationRow, cpu: EncodedCpu
+  ) -> Bool {
+    guard row.architectureIndex == cpu.architectureIndex else { return false }
+    switch row.architectureIndex {
+    case 0:
+      guard !row.omitPrimary,
+        UInt8(truncatingIfNeeded: row.a) == UInt8(truncatingIfNeeded: cpu.a),
+        !row.omitSecondary,
+        UInt16(truncatingIfNeeded: row.b) == UInt16(truncatingIfNeeded: cpu.b)
+      else { return false }
+      if row.pinFirst && row.c & 0xf != cpu.c & 0xf { return false }
+      if row.pinSecond && row.c >> 4 & 0xf != cpu.c >> 4 & 0xf { return false }
+      return true
+    case 1:
+      guard !row.omitPrimary,
+        UInt32(truncatingIfNeeded: row.a) == UInt32(truncatingIfNeeded: cpu.a),
+        !row.omitSecondary,
+        UInt32(truncatingIfNeeded: row.b) == UInt32(truncatingIfNeeded: cpu.b),
+        !row.omitPattern
+      else { return false }
+      let low = x64Model(row.c)
+      let high = row.pinFirst ? x64RangeHigh(row) : low
+      guard x64Model(cpu.c) >= low && x64Model(cpu.c) <= high else { return false }
+      return !row.pinSecond || x64Stepping(row.c) == x64Stepping(cpu.c)
+    default:
+      guard !row.omitPrimary && row.a == cpu.a else { return false }
+      if row.pinFirst && row.b != cpu.b { return false }
+      if row.pinSecond && row.c != cpu.c { return false }
+      return true
+    }
+  }
+
+  private static func rowFieldsMatch(
+    _ actual: CpuMitigationRow, _ encoded: EncodedMitigationRow
+  ) -> Bool {
+    guard actual.architecture == architectures[encoded.architectureIndex],
+      actual.required.rawValue == encoded.required,
+      actual.vulnerableToSiblingLeak == encoded.vulnerable
+    else { return false }
+    switch encoded.architectureIndex {
+    case 0:
+      return actual.armImplementer == (encoded.omitPrimary ? nil : UInt8(truncatingIfNeeded: encoded.a))
+        && actual.armPart == (encoded.omitSecondary ? nil : UInt16(truncatingIfNeeded: encoded.b))
+        && actual.armVariant
+          == (encoded.pinFirst ? UInt8(truncatingIfNeeded: encoded.c & 0xf) : nil)
+        && actual.armRevision
+          == (encoded.pinSecond ? UInt8(truncatingIfNeeded: encoded.c >> 4 & 0xf) : nil)
+    case 1:
+      return actual.x64Vendor == (encoded.omitPrimary ? nil : UInt32(truncatingIfNeeded: encoded.a))
+        && actual.x64Family == (encoded.omitSecondary ? nil : UInt32(truncatingIfNeeded: encoded.b))
+        && actual.x64ModelLow == (encoded.omitPattern ? nil : x64Model(encoded.c))
+        && actual.x64ModelHigh
+          == (encoded.pinFirst && !encoded.omitPattern ? x64RangeHigh(encoded) : nil)
+        && actual.x64Stepping == (encoded.pinSecond ? x64Stepping(encoded.c) : nil)
+    default:
+      return actual.rvVendor == (encoded.omitPrimary ? nil : encoded.a)
+        && actual.rvArchitecture == (encoded.pinFirst ? encoded.b : nil)
+        && actual.rvImplementation == (encoded.pinSecond ? encoded.c : nil)
+    }
+  }
+
+  private static func mitigationTable(_ bytes: inout FuzzBytes) -> FuzzEvaluation {
+    let rowControl = bytes.u8()
+    let tableTrain = bytes.u32()
+    let runningTrain = bytes.u32()
+    let cpu = EncodedCpu(
+      architectureIndex: Int(bytes.u8() % 3), a: bytes.u64(), b: bytes.u64(), c: bytes.u64())
+    let rowCount = min(Int(rowControl & 3), 2)
+    var encodedRows: [EncodedMitigationRow] = []
+    var rows: [CpuMitigationRow] = []
+    for _ in 0..<rowCount {
+      let word = bytes.u64()
+      let control = UInt8(truncatingIfNeeded: word)
+      let encoded = EncodedMitigationRow(
+        architectureIndex: Int(control & 3) % 3,
+        vulnerable: control & 4 != 0,
+        omitPrimary: control & 8 != 0,
+        omitSecondary: control & 16 != 0,
+        omitPattern: control & 32 != 0,
+        pinFirst: control & 64 != 0,
+        pinSecond: control & 128 != 0,
+        required: word >> 8,
+        a: bytes.u64(), b: bytes.u64(), c: bytes.u64(), d: bytes.u64())
+      encodedRows.append(encoded)
+      rows.append(mitigationRow(encoded))
+    }
+
+    var table = CpuMitigationTable(train: tableTrain)
+    var appended = true
+    for row in rows { appended = table.append(row) && appended }
+    var evaluation = FuzzEvaluation(outcome: "mitigation-table")
+    evaluation.require(appended, "mitigation-capacity-differs")
+
+    var expected: CpuSecurityModel?
+    var matchedIndex = -1
+    for (index, row) in encodedRows.enumerated() {
+      if encodedRowMatches(row, cpu: cpu) {
+        expected = CpuSecurityModel(
+          architecture: architectures[row.architectureIndex],
+          required: SpeculativeMitigations(rawValue: row.required),
+          vulnerableToSiblingLeak: row.vulnerable)
+        matchedIndex = index
+        break
+      }
+    }
+    let identifier = cpuIdentifier(cpu)
+    let actual = table.model(for: identifier)
+    let actualBound = table.model(for: identifier, runningTrain: runningTrain)
+    let expectedBound = runningTrain == tableTrain ? expected : nil
+    evaluation.edge("mitigation:rows:\(rowCount):cpu:\(cpu.architectureIndex):match:\(matchedIndex)")
+    evaluation.edge("mitigation:train:\(runningTrain == tableTrain):bound:\(actualBound != nil)")
+    evaluation.require(actual == expected, "mitigation-table-differs")
+    evaluation.require(actualBound == expectedBound, "mitigation-table-differs")
+
+    for index in 0..<2 {
+      let stored = table.row(at: index)
+      if index < encodedRows.count {
+        evaluation.require(
+          stored != nil && rowFieldsMatch(stored!, encodedRows[index]),
+          "mitigation-row-access-differs")
+      } else {
+        evaluation.require(stored == nil, "mitigation-row-access-differs")
+      }
+    }
+
+    if rowControl & 0x80 != 0 {
+      let filler = rows.first
+        ?? CpuMitigationRow(
+          architecture: .x64, required: SpeculativeMitigations(rawValue: 0),
+          vulnerableToSiblingLeak: false)
+      var results: [Bool] = []
+      for _ in 0...CpuMitigationTable.rowCapacity { results.append(table.append(filler)) }
+      let expectedTrue = CpuMitigationTable.rowCapacity - rowCount
+      let ordered = results.enumerated().allSatisfy { index, result in
+        result == (index < expectedTrue)
+      }
+      evaluation.edge("mitigation:capacity:\(table.rowCount)")
+      evaluation.require(
+        ordered && table.rowCount == CpuMitigationTable.rowCapacity,
+        "mitigation-capacity-differs")
+    }
     return evaluation
   }
 }

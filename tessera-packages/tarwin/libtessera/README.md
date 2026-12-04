@@ -27,7 +27,7 @@ the A.3 argument block), enters once, and decodes the result.
 | `Memory.swift` | Memory objects and mappings |
 | `Threads.swift` | Threads, wait-on-address, the owner lock (priority inheritance) |
 | `ThreadCreation.swift` | Thread creation composed here (section 11.3): guarded stack, static TLS layout, control block, reclaiming exited threads |
-| `Time.swift` | Clocks, the time page, timers |
+| `Time.swift` | Clocks, the time page (`Time.read` of its three clocks never enters the kernel, LT-049), timers |
 | `ClockService.swift` | The time service's train-private `Clock.step`, `Clock.slew` and `Clock.leap` (sections 9.4 and 17.1, LT-041): UTC set, corrected and smeared through the `Clock` resource |
 | `Counter.swift`, `Sources/LibTesseraCounter` | The machine's counter under the time page (section 17.1, LT-032): one ordered instruction in assembly, per instruction set |
 | `WireFormat.swift`, `Channels.swift` | Channel wire format v1, channel calls in both forms (completion on a port, or blocking with the direct switch of section 16.4), the request-reply transport, serving synchronous calls (`serviceReceive`, `serviceReply`, and `serviceReplyAndReceive`, the reply that waits for the next call in the same kernel entry, LT-043) |
@@ -343,5 +343,5 @@ and with 64, a probe ring record read from a ring of 64 slots and of
 65,536, and a trace event of a disabled category and one written to a ring
 of 64 slots and of 65,536).
 
-Choices made where the specification is silent are LT-001 to LT-048 in
+Choices made where the specification is silent are LT-001 to LT-049 in
 `../docs/decisions.md`.

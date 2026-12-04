@@ -153,6 +153,26 @@ let fileBytes = [UInt8](file)
 var placement = SystemRandomNumberGenerator()
 let virtualWord = options["seed"] == nil ? placement.next() : seedWord(0) ^ seedWord(1)
 let physicalWord = options["seed"] == nil ? placement.next() : seedWord(2) ^ seedWord(3)
+// Physical placement rejects biased words and retries with fresh ones. The
+// first retry stream word is the historical physical draw, so an accepted
+// seeded placement is unchanged; a rejected one continues through SplitMix64
+// keyed by that draw rather than folding the biased tail into low positions.
+func splitMix64(_ state: UInt64) -> UInt64 {
+  var z = state
+  z = (z ^ (z >> 30)) &* 0xbf58_476d_1ce4_e5b9
+  z = (z ^ (z >> 27)) &* 0x94d0_49bb_1331_11eb
+  return z ^ (z >> 31)
+}
+var physicalWords = [physicalWord]
+if options["seed"] == nil {
+  for _ in 1..<8 { physicalWords.append(placement.next()) }
+} else {
+  var physicalState = physicalWord
+  for _ in 1..<8 {
+    physicalState &+= 0x9e37_79b9_7f4a_7c15
+    physicalWords.append(splitMix64(physicalState))
+  }
+}
 
 var deviceTree: [UInt8] = []
 if let path = options["device-tree"] {
@@ -197,7 +217,15 @@ let staged: (memory: [UInt8], entry: UInt64, virtualBase: UInt64, physicalBase: 
     let first = load + handoffPages * page
     guard ramEnd >= first + imageBytes else { fail("--ram is too small") }
     let positions = (ramEnd - first - imageBytes) / page + 1
-    let physicalBase = first + (physicalWord % positions) * page
+    var physicalIndex: UInt64?
+    for word in physicalWords {
+      if case .index(let index) = chooseKernelUniformIndex(count: positions, word: word) {
+        physicalIndex = index
+        break
+      }
+    }
+    guard let physicalIndex else { fail("no unbiased physical placement draw") }
+    let physicalBase = first + physicalIndex * page
     var memory = [UInt8](repeating: 0, count: Int(imageBytes))
     let entry = memory.withUnsafeMutableBytes { target in
       Tarboot.installKernelImage(

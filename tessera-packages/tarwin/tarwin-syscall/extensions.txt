@@ -115,3 +115,6 @@ Power.setFrequencyCeiling
 # own so every existing private number stays where it is (decision DV-122).
 @0x10a00
 DeviceRoot.createSlot
+DeviceRoot.change
+DeviceRoot.snapshotNode
+DeviceRoot.changeEvent

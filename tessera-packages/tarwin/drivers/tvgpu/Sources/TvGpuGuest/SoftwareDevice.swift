@@ -87,6 +87,10 @@ public struct TvGpuSoftwareDeviceLane: ~Copyable {
 
   public var outstanding: MetalSurfaceCommand? { surface.outstanding }
   public var pendingCompletion: MosaicReceipt? { pending }
+  /// The immutable client/context/device/epoch and ring-geometry proof this
+  /// lane's endpoint was opened under. Device-service composition uses it to
+  /// keep a lane and its doorbell page from different negotiations apart.
+  public var negotiation: TvGpuQueueNegotiation { endpoint.negotiation }
   /// Number of exact receipts retained behind valid completion-ring
   /// backpressure, in publication order. Two is the reset case described at
   /// `followingPending`; the count never grows with transport history.
@@ -389,10 +393,10 @@ public struct TvGpuSoftwareDeviceLane: ~Copyable {
     return revoke(kind: .reset, recoveryPossible: false, interrupt: &noInterrupt)
   }
 
-  /// Revoke with the caller's honest reset/removal classification, raising
-  /// the bound interrupt only when the exact failure receipt is actually
-  /// release-published. Repeated revocation is idempotent and never creates
-  /// a duplicate timeline completion.
+  /// Revoke with the caller's honest reset, removal or protocol-violation
+  /// classification, raising the bound interrupt only when the exact failure
+  /// receipt is actually release-published. Repeated revocation is idempotent
+  /// and never creates a duplicate timeline completion.
   @discardableResult
   public mutating func revoke<I: TvGpuCompletionInterruptHook & ~Copyable>(
     kind: TvGpuRevocationCause, recoveryPossible: Bool, interrupt: inout I
