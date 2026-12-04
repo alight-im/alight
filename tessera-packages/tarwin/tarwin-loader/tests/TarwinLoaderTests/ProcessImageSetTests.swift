@@ -120,6 +120,7 @@ final class SetInstaller: ProcessImageInstaller {
   var log: [String] = []
   var refusesInstall: Set<String> = []
   var finishLoadSucceeds = true
+  var systemCallRangeForExecutables = false
   var context = ImageInitializerContext.processMainThread
   private(set) var bases: [Int: UInt64] = [:]
   private(set) var bound: [Int: [UInt64]] = [:]
@@ -204,7 +205,10 @@ final class SetInstaller: ProcessImageInstaller {
       registration: ImageLoadRegistration(
         exceptionTables: ImageExceptionTables(
           trap: nil, unwindIndex: nil, unwindFrame: nil, lsda: nil),
-        initializers: plan, systemCallRange: nil, gpuEntryCount: 0))
+        initializers: plan,
+        systemCallRange: pinned.described.executable && systemCallRangeForExecutables
+          ? (base + 0x1000)..<(base + 0x1100) : nil,
+        gpuEntryCount: 0))
   }
 
   func remove(_ image: Int) {
