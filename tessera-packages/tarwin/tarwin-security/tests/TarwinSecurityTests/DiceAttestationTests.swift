@@ -340,6 +340,44 @@ final class DiceAttestationTests: XCTestCase {
     XCTAssertTrue(written == nil && unchanged)
   }
 
+  func testCertificateIssuanceWithUnusableIssuerCDIWritesNothing() {
+    // A short issuer CDI passes the shape guard but cannot derive a signing
+    // key: the refusal must leave every output byte unchanged.
+    let shortIssuer = Array(cdi(3)[0..<16])
+    let subject = publicKey(cdi(9))
+    var output = [UInt8](repeating: 0xAB, count: diceLayerCertificateBytes)
+    let expected = output
+    let issued = shortIssuer.withUnsafeBytes { issuer in
+      subject.withUnsafeBytes { subject in
+        output.withUnsafeMutableBytes {
+          issueDiceLayerCertificate(
+            issuerCDI: issuer, layer: 0, first: 0, count: 2,
+            measurements: diceMeasurements(), subjectPublicKey: subject, into: $0)
+        }
+      }
+    }
+    XCTAssertTrue(!issued && output == expected)
+  }
+
+  func testEvidenceIssuanceWithUnusableCDIWritesNothing() throws {
+    let device = standardDevice()
+    let chain = device.certificates()
+    let evidenceBytes = try XCTUnwrap(diceEvidenceByteCount(layers: 2))
+    let shortLeaf = Array(device.cdis[2][0..<8])
+    var output = [UInt8](repeating: 0xAB, count: evidenceBytes)
+    let expected = output
+    let written = shortLeaf.withUnsafeBytes { leaf in
+      chain.withUnsafeBytes { chain in
+        transcript.withUnsafeBytes { transcript in
+          output.withUnsafeMutableBytes {
+            writeDiceEvidence(cdi: leaf, certificates: chain, transcript: transcript, into: $0)
+          }
+        }
+      }
+    }
+    XCTAssertTrue(written == nil && output == expected)
+  }
+
   func testStatementWithDiceEvidenceVerifiesEndToEndAndBindsTheIdentityKey() throws {
     let device = standardDevice()
     let nonce: [UInt8] = (0..<attestationNonceMinimumBytes).map { UInt8(3 &+ $0) }
