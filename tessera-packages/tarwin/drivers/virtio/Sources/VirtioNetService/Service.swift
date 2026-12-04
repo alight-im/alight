@@ -164,14 +164,19 @@ public func prepareNetFrame(
     maximum <= 65553, direction != .receive || f.bytes == maximum,
     header <= UInt64.max - 11
   else { return nil }
-  let segmentationRequested = direction == .transmit && f.offloads & 2 != 0
+  let tcpSegmentation = direction == .transmit && f.offloads & 2 != 0
+  let udpSegmentation = direction == .transmit && f.offloads & 4 != 0
+  let segmentationRequested = tcpSegmentation || udpSegmentation
   guard f.bytes <= (segmentationRequested ? 65553 : maximum) else { return nil }
 
   // The transmit offloads this virtio translation can satisfy are a transport
-  // checksum and TCP segmentation. Other ring requests are rejected rather
-  // than silently dropped: dropping a checksum bit would emit a partial sum,
-  // and dropping a segmentation bit would emit an oversized frame.
-  guard direction == .transmit || f.offloads == 0, f.offloads & ~3 == 0 else { return nil }
+  // checksum and exactly one TCP or UDP segmentation request. Other ring
+  // requests are rejected rather than silently dropped: dropping a checksum
+  // bit would emit a partial sum, and dropping a segmentation bit would emit
+  // an oversized frame.
+  guard direction == .transmit || f.offloads == 0, f.offloads & ~7 == 0,
+    !(tcpSegmentation && udpSegmentation)
+  else { return nil }
 
   var payloadSegments: [Segment]?
   var vectors: [NetDmaVector] = []
@@ -235,26 +240,33 @@ public func prepareNetFrame(
     if segmentationRequested {
       let headerBytes64 = UInt32(layout.checksumStart) + UInt32(layout.transportHeaderBytes)
       let payloadBytes = layout.transportBytes - UInt32(layout.transportHeaderBytes)
-      guard layout.transportProtocol == 6, f.segmentSize <= UInt16.max,
-        payloadBytes > f.segmentSize, headerBytes64 <= UInt16.max
+      guard f.segmentSize <= UInt16.max, payloadBytes > f.segmentSize,
+        headerBytes64 <= UInt16.max
       else { return nil }
 
       var gsoType: UInt8
-      if layout.ipVersion == 4 {
-        guard transmitSegmentation.tcp4 else { return nil }
-        gsoType = 1  // VIRTIO_NET_HDR_GSO_TCPV4
-      } else {
-        guard layout.ipVersion == 6, transmitSegmentation.tcp6 else { return nil }
-        gsoType = 4  // VIRTIO_NET_HDR_GSO_TCPV6
-      }
+      if layout.transportProtocol == 6 {
+        guard tcpSegmentation else { return nil }
+        if layout.ipVersion == 4 {
+          guard transmitSegmentation.tcp4 else { return nil }
+          gsoType = 1  // VIRTIO_NET_HDR_GSO_TCPV4
+        } else {
+          guard layout.ipVersion == 6, transmitSegmentation.tcp6 else { return nil }
+          gsoType = 4  // VIRTIO_NET_HDR_GSO_TCPV6
+        }
 
-      // Virtio's GSO ECN bit follows the TCP CWR flag in the first segment's
-      // replicated header. CWR is the high bit of the TCP flags byte.
-      let start = Int(layout.checksumStart)
-      guard let flags = bytes.byte(at: start + 13, read: read) else { return nil }
-      if flags & 0x80 != 0 {
-        guard transmitSegmentation.ecn else { return nil }
-        gsoType |= 0x80  // VIRTIO_NET_HDR_GSO_ECN
+        // Virtio's GSO ECN bit follows the TCP CWR flag in the first segment's
+        // replicated header. CWR is the high bit of the TCP flags byte.
+        let start = Int(layout.checksumStart)
+        guard let flags = bytes.byte(at: start + 13, read: read) else { return nil }
+        if flags & 0x80 != 0 {
+          guard transmitSegmentation.ecn else { return nil }
+          gsoType |= 0x80  // VIRTIO_NET_HDR_GSO_ECN
+        }
+      } else {
+        guard udpSegmentation, layout.transportProtocol == 17, transmitSegmentation.udp
+        else { return nil }
+        gsoType = 5  // VIRTIO_NET_HDR_GSO_UDP_L4
       }
       segmentation = NetSegmentation(
         gsoType: gsoType, headerBytes: UInt16(headerBytes64), segmentBytes: UInt16(f.segmentSize))

@@ -110,6 +110,21 @@ private final class Pair: Sendable {
     #expect(wrap > 4_600_000_000 && wrap < 4_700_000_000)
   }
 
+  @Test func wrapDurationCountsEveryCountOfTheCounterWidth() throws {
+    func oracle(frequency: UInt64, bits: UInt64) -> UInt64? {
+      let counts = UInt128(1) << bits
+      let ns = counts * 1_000_000_000 / UInt128(frequency)
+      return ns <= UInt128(UInt64.max) ? UInt64(ns) : nil
+    }
+    let frequencies: [UInt64] = [1, 3_579_545, 1_000_000_000, 1 << 32, 1 << 63, .max]
+    for bits in [UInt64(1), 4, 24, 32, 63, 64] {
+      for frequency in frequencies {
+        let counter = try #require(ReferenceCounter(frequency: frequency, bits: bits, first: 0))
+        #expect(counter.wrapNS == oracle(frequency: frequency, bits: bits))
+      }
+    }
+  }
+
   @Test func aReferenceRefusesWhatItCannotCount() throws {
     #expect(ReferenceCounter(frequency: 0, bits: 24, first: 0) == nil)
     #expect(ReferenceCounter(frequency: 1_000, bits: 0, first: 0) == nil)

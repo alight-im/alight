@@ -237,6 +237,53 @@ final class HostFolderTests: XCTestCase {
     XCTAssertEqual(call(.statFileSystem, 1, out: 16).0, .invalid)
   }
 
+  func testXattrsRoundTrip() throws {
+    let docs = try XCTUnwrap(lookup(1, "docs"))
+    let file = try XCTUnwrap(lookup(docs, "a.txt"))
+    let xname = Array("user.tarwin".utf8)
+    let value: [UInt8] = [0, 1, 2, 0, 255]
+    let encoded = xname + [0] + value
+
+    XCTAssertEqual(call(.setXattr, file, input: encoded).0, .ok)
+    let got = call(.getXattr, file, input: xname, out: 64)
+    XCTAssertEqual(got.0, .ok)
+    XCTAssertEqual(got.1, value)
+
+    XCTAssertEqual(call(.getXattr, file, input: xname, out: 2).0, .noSpace)
+    XCTAssertEqual(shares.output, [], "a short share never receives a value prefix")
+
+    let list = call(.listXattr, file, out: 256)
+    XCTAssertEqual(list.0, .ok)
+    XCTAssertTrue(list.1.split(separator: 0, omittingEmptySubsequences: true).contains { Array($0) == xname })
+
+    let replacement: [UInt8] = [9, 8]
+    XCTAssertEqual(call(.setXattr, file, input: xname + [0] + replacement).0, .ok)
+    XCTAssertEqual(call(.getXattr, file, input: xname, out: 64).1, replacement)
+
+    let emptyName = Array("user.empty".utf8)
+    XCTAssertEqual(call(.setXattr, file, input: emptyName + [0]).0, .ok)
+    let empty = call(.getXattr, file, input: emptyName, out: 8)
+    XCTAssertEqual(empty.0, .ok)
+    XCTAssertEqual(empty.1, [])
+    XCTAssertEqual(call(.removeXattr, file, input: emptyName).0, .ok)
+
+    let rootName = Array("user.root".utf8)
+    XCTAssertEqual(call(.setXattr, HostFolderVolume.root, input: rootName + [0] + value).0, .ok)
+    XCTAssertEqual(call(.getXattr, HostFolderVolume.root, input: rootName, out: 64).1, value)
+    XCTAssertEqual(call(.removeXattr, HostFolderVolume.root, input: rootName).0, .ok)
+
+    XCTAssertEqual(call(.removeXattr, file, input: xname).0, .ok)
+    XCTAssertEqual(call(.getXattr, file, input: xname, out: 64).0, .notFound)
+    XCTAssertEqual(call(.getXattr, file, input: [], out: 64).0, .invalid)
+    XCTAssertEqual(call(.setXattr, file, input: value).0, .invalid)
+
+    let ro = try XCTUnwrap(HostFolderVolume(path: dir, readOnly: true))
+    let roDocs = try XCTUnwrap(id(call(.lookup, 1, input: Array("docs".utf8), out: 8, on: ro).1))
+    let roFile = try XCTUnwrap(id(call(.lookup, roDocs, input: Array("a.txt".utf8), out: 8, on: ro).1))
+    XCTAssertEqual(call(.setXattr, roFile, input: encoded, on: ro).0, .readOnly)
+    XCTAssertEqual(call(.listXattr, roFile, out: 256, on: ro).0, .ok)
+  }
+
   func testReadOnlyGrant() throws {
     let ro = try XCTUnwrap(HostFolderVolume(path: dir, readOnly: true))
     let docs = try XCTUnwrap(id(call(.lookup, 1, input: Array("docs".utf8), out: 8, on: ro).1))
