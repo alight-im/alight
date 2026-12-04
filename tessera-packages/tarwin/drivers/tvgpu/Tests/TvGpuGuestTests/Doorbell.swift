@@ -2,6 +2,8 @@ import XCTest
 
 @testable import TvGpuGuest
 
+import Synchronization
+
 final class TvGpuDoorbellPageTests: XCTestCase {
   private func page(_ pageBytes: UInt64 = 4096) -> TvGpuDoorbellPage? {
     guard let negotiation = tvGpuTestNegotiation() else { return nil }
@@ -82,6 +84,26 @@ final class TvGpuDoorbellPageTests: XCTestCase {
     XCTAssertEqual(page.access(.load, offset: edge.0, bytes: edge.1), .fault)
     XCTAssertFalse(page.takeEdge())
     XCTAssertTrue(page.stop())
+  }
+
+  func testClientDoorbellStoreWritesOnlyTheNotificationWord() {
+    let raw = UnsafeMutableRawPointer.allocate(byteCount: 64, alignment: 64)
+    defer { raw.deallocate() }
+    let word = raw.assumingMemoryBound(to: Atomic<UInt32>.self)
+    word.initialize(to: Atomic(0xffff_ffff))
+    defer { word.deinitialize(count: 1) }
+    raw.advanced(by: 4).initializeMemory(as: UInt8.self, repeating: 0xa5, count: 60)
+    guard var store = TvGpuDoorbellStore(page: raw) else {
+      return XCTFail("aligned doorbell page rejected")
+    }
+    store.ring()
+    XCTAssertEqual(word.pointee.load(ordering: .acquiring), 0)
+    for index in 4..<64 {
+      XCTAssertEqual(raw.load(fromByteOffset: index, as: UInt8.self), 0xa5)
+    }
+    if let _ = TvGpuDoorbellStore(page: raw.advanced(by: 1)) {
+      XCTFail("an unaligned doorbell page was accepted")
+    }
   }
 
   func testPageSizeMustBeAPowerOfTwoPage() {

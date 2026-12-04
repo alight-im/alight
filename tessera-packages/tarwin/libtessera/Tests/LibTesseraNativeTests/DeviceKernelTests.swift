@@ -191,6 +191,98 @@ private var everyDeviceISA: [CallISA] { [.aarch64, .x64, .rv64] }
   }
 }
 
+/// The kernel provider's context for DeviceRoot calls. It answers one fixed
+/// record and records the words the provider decoded.
+private final class DeviceRootKernel: DeviceRootCallContext {
+  var asked: [[UInt64]] = []
+
+  private func writeNode(_ words: inout [UInt64], at base: Int) {
+    words[base] = DeviceRootRecord.version
+    words[base + 1] = 7
+    words[base + 2] = 3
+    words[base + 3] = DeviceRootRecord.locationFirmware
+    words[base + 4] = 41
+    words[base + 6] = 11
+    words[base + 7] = 12
+    words[base + 8] = 13
+    words[base + 9] = 2
+    words[base + 10] = 4
+    words[base + 11] = 1
+    words[base + 12] = 6
+    words[base + 13] = 9
+    words[base + 14] = DeviceRootRecord.deviceWakeCapable
+    words[base + 16] = 0x1000
+    words[base + 17] = 0x2000
+    words[base + 18] = DeviceRootRecord.apertureFrameBuffer
+  }
+
+  private func write(_ words: [UInt64], to output: UInt64) -> CallResult {
+    let copied = words.withUnsafeBytes { bytes in poke(output, from: bytes) }
+    return copied ? CallResult() : CallResult(status: syscallStatus(12, 5))
+  }
+
+  func createSlot(root: UInt64, node: UInt64, driver: UInt64) -> CallResult {
+    asked.append([root, node, driver])
+    return CallResult(first: 0x99)
+  }
+
+  func change(root: UInt64, after: UInt64) -> CallResult {
+    asked.append([root, after])
+    return CallResult(detail: DeviceRootChangeQuery.changes, first: 9, second: 1)
+  }
+
+  func snapshotNode(root: UInt64, revision: UInt64, index: UInt64, output: UInt64) -> CallResult {
+    asked.append([root, revision, index, output])
+    var words = [UInt64](repeating: 0, count: DeviceRootRecord.nodeWords)
+    writeNode(&words, at: 0)
+    return write(words, to: output)
+  }
+
+  func changeEvent(root: UInt64, revision: UInt64, index: UInt64, output: UInt64) -> CallResult {
+    asked.append([root, revision, index, output])
+    var words = [UInt64](repeating: 0, count: DeviceRootRecord.eventWords)
+    words[0] = DeviceRootRecord.eventAddition
+    writeNode(&words, at: 2)
+    return write(words, to: output)
+  }
+}
+
+@Test func deviceRootCallsCarryTheirWordsAndDecodeTheirRecords() throws {
+  for isa in everyDeviceISA {
+    let kernel = DeviceRootKernel()
+    var tessera = LibTessera(gate: ProviderGate(isa: isa, provider: DeviceRootCalls(kernel)))
+    let root = Handle(raw: 0x31)
+    let driver = Handle(raw: 0x32)
+    let slot = try tessera.deviceRootCreateSlot(root, node: 7, driver: driver)
+    #expect(slot == Handle(raw: 0x99))
+    #expect(kernel.asked[0] == [root.raw, 7, driver.raw])
+
+    let summary = try tessera.deviceRootChange(root)
+    #expect(summary.kind == .changes && summary.revision == 9 && summary.count == 1)
+    #expect(kernel.asked[1] == [root.raw, UInt64.max])
+
+    let node = try tessera.deviceRootSnapshotNode(root, revision: 9, index: 2)
+    #expect(node.id == 7 && node.parent == 3)
+    #expect(node.location == .firmware(41))
+    #expect(node.stableHigh == 11 && node.stableLow == 12 && node.identity == 13)
+    #expect(node.deviceClass == 2 && node.group == 4)
+    #expect(node.mmio == [DeviceRootAperture(base: 0x1000, length: 0x2000, frameBuffer: true)])
+    #expect(node.wiredInterrupts == 6 && node.powerStates == 9 && node.wakeCapable)
+
+    let event = try tessera.deviceRootChangeEvent(root, revision: 9, index: 0)
+    #expect(event == .addition(node))
+    #expect(kernel.asked[2][0...2] == [root.raw, 9, 2])
+    #expect(kernel.asked[3][0...2] == [root.raw, 9, 0])
+
+    // A negative record index is rejected in the library and never enters.
+    let entries = tessera.gate.entries
+    #expect(throws: TesseraError(.invalidArgument)) {
+      try tessera.deviceRootSnapshotNode(root, revision: 9, index: -1)
+    }
+    #expect(tessera.gate.entries == entries)
+  }
+}
+
 /// The kernel's fence provider over a timeline the test keeps.
 private final class Timeline: FenceCallContext {
   var value: UInt64 = 0
