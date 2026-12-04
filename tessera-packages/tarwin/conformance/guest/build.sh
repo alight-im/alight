@@ -85,6 +85,9 @@ tarwin-trace/Sources/TarwinTrace
 tarwin-trace/debug-image/Sources/TarwinDebugImage
 tarwin-security/Sources/TarwinSecurity
 tarwin-loader/Sources/TarwinLoader
+tarwin-security/random/Sources/TarwinRandomCore
+tarwin-security/random/Sources/TarwinKernelRandom
+tarwin-security/random/Sources/TarwinRandomCalls
 tarwin-ipc/Sources/TarwinIPC
 tarwin-ipc/Sources/TarwinIPCChannels
 tarwin-ipc/Sources/TarwinIPCObservers

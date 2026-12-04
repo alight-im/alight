@@ -156,3 +156,35 @@ import Testing
   #expect(!overlappingBlockContiguous)
   #expect(Array(words) == before)
 }
+
+@Test func contiguous2MiBExtentUsesTheSelectedPhysicalOutputWidth() {
+  let storage = UnsafeMutableRawBufferPointer.allocate(byteCount: 4 * 16384, alignment: 16)
+  defer { storage.deallocate() }
+  let root: UInt64 = 0x80000
+  let va: UInt64 = 1 << 32
+  let physical: UInt64 = 1 << 48
+
+  guard var wide = ArmUserTranslation(backing: storage, physical: root, format: .bits52)
+  else {
+    Issue.record("failed to open a 52-bit owned arena")
+    return
+  }
+  let insertedWide = wide.insertContiguous2MiB(
+    virtual: va, physical: physical, write: true, execute: false)
+  #expect(insertedWide)
+  let mappedWide = wide.mapsContiguous2MiB(va, physical: physical, write: true, execute: false)
+  #expect(mappedWide)
+  let wideFormat = wide.format
+  #expect(wideFormat == .bits52)
+
+  let narrowStorage = UnsafeMutableRawBufferPointer.allocate(byteCount: 4 * 16384, alignment: 16)
+  defer { narrowStorage.deallocate() }
+  guard var narrow = ArmUserTranslation(backing: narrowStorage, physical: root, format: .bits48)
+  else {
+    Issue.record("failed to open a 48-bit owned arena")
+    return
+  }
+  let insertedNarrow = narrow.insertContiguous2MiB(
+    virtual: va, physical: physical, write: true, execute: false)
+  #expect(!insertedNarrow)
+}
