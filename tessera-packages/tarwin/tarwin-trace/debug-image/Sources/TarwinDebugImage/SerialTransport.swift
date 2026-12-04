@@ -1,0 +1,138 @@
+// §28.5 composition boundary between a polled 16550 serial line and the
+// transport-independent debugger byte pump. Serial has no handshake: the
+// first remote-protocol packet start or interrupt byte is the connection
+// attempt, and `DebugTransport.connect` still decides whether this is a
+// verified-debug exclusive transport and captures every CPU before the byte
+// is interpreted. Output goes through fixed erasing storage so a byte pump
+// never waits on the UART and a transmit failure cannot silently truncate a
+// reply in the middle.
+
+/// Drain at most `maximumBytes` of debugger output into the serial line's
+/// transmitter. Bytes are erased only after the UART accepts them. The small
+/// bound keeps one polling turn bounded; later polls drain the rest.
+@discardableResult
+public func drainDebugSerialOutput<Registers: DebugSerialRegisters>(
+  line: PolledSerial16550<Registers>, output: inout DebugOutputBuffer,
+  maximumBytes: UInt64 = 32
+) -> UInt64 {
+  var sent: UInt64 = 0
+  while sent < maximumBytes, output.count != 0, line.sendNow(output.byte(0)) {
+    output.dropFirst(1)
+    sent += 1
+  }
+  return sent
+}
+
+/// Poll one serial debugger turn: drain pending output, receive at most one
+/// input byte, and feed it to the remote-protocol byte pump in order.
+///
+/// While no session exists, bytes other than `$` and the protocol interrupt
+/// byte are line noise and are ignored. `$` or the interrupt byte attempts
+/// the connection; the byte is dropped when the image is not verified debug,
+/// the transport is not exclusive, or the all-CPU stop fails. Once connected,
+/// every byte is the byte pump's. The result is true exactly when an
+/// interrupt byte arrived while the debugger owned a running machine. As in
+/// the network composition, stopping that machine is the architecture polling
+/// loop's stop-board operation, not this function's.
+///
+/// If fixed output storage overflows, the serial session is abandoned: the
+/// machine is resumed through the transport's one closeout operation and the
+/// partial reply is erased. A serial line has no reset frame with which a
+/// half-written packet could be cancelled, so no truncated reply is emitted.
+@discardableResult
+public func pollDebugSerialTransport<Registers: DebugSerialRegisters>(
+  line: PolledSerial16550<Registers>,
+  transport: inout DebugTransport,
+  output: inout DebugOutputBuffer,
+  scratch: inout DebugPacketScratch,
+  verifiedDebug: Bool,
+  exclusiveTransport: Bool,
+  stopAll: () -> Bool,
+  resumeAll: () -> Void,
+  registerBytes: UInt64,
+  getRegisterByte: (UInt64) -> UInt8,
+  setRegisterByte: (UInt64, UInt8) -> Bool,
+  readMemory: (UInt64) -> UInt8?,
+  writeMemory: (UInt64, UInt8) -> Bool,
+  continueAll: () -> Bool,
+  stepAll: () -> Bool,
+  setBreakpoint: (DebugBreakpointType, UInt64, UInt64) -> Bool = { _, _, _ in false },
+  clearBreakpoint: (DebugBreakpointType, UInt64, UInt64) -> Bool = { _, _, _ in false },
+  targetXmlBytes: UInt64 = 0,
+  targetXmlByte: (UInt64) -> UInt8? = { _ in nil },
+  threadCount: UInt64 = 1,
+  currentThread: UInt64 = 1,
+  selectThread: (UInt64) -> Bool = { $0 == 1 },
+  registerSpan: (UInt64) -> (offset: UInt64, bytes: UInt64)? = { _ in nil },
+  selectRunThread: (UInt64) -> Bool = { _ in true }
+) -> Bool {
+  drainDebugSerialOutput(line: line, output: &output)
+  guard let input = line.receive() else { return false }
+
+  if !transport.connected {
+    // RSP has no serial handshake. A packet start is unambiguous; the
+    // interrupt byte is the other way a debugger first addresses a running
+    // target. ACKs and every other byte mean nothing before a session.
+    guard input == 36 || input == 3 else { return false }
+    guard
+      transport.connect(
+        verifiedDebug: verifiedDebug, exclusiveTransport: exclusiveTransport,
+        stopAll: stopAll)
+    else { return false }
+  }
+
+  var interruptRequested = false
+  let result = transport.receive(
+    input,
+    savePacketByte: { scratch.save($0, $1) },
+    packetByte: { scratch.byte($0) },
+    registerBytes: registerBytes,
+    getRegisterByte: getRegisterByte,
+    setRegisterByte: setRegisterByte,
+    readMemory: readMemory,
+    writeMemory: writeMemory,
+    continueAll: continueAll,
+    stepAll: stepAll,
+    setBreakpoint: setBreakpoint,
+    clearBreakpoint: clearBreakpoint,
+    targetXmlBytes: targetXmlBytes,
+    targetXmlByte: targetXmlByte,
+    threadCount: threadCount,
+    currentThread: currentThread,
+    selectThread: selectThread,
+    registerSpan: registerSpan,
+    selectRunThread: selectRunThread,
+    resumeAll: resumeAll,
+    send: { output.write($0) })
+  if case .some(.interrupted) = result { interruptRequested = true }
+
+  if output.overflowed {
+    transport.disconnect(resumeAll: resumeAll)
+    output.removeAll()
+    return interruptRequested
+  }
+  drainDebugSerialOutput(line: line, output: &output)
+  return interruptRequested
+}
+
+/// Publish a synchronous all-CPU stop reply into serial output storage and
+/// drain what the transmitter can take. False means no running debugger
+/// session owned the event; no bytes are published then. Output overflow uses
+/// the same fail-closed session abandonment as input-driven output.
+@discardableResult
+public func machineStoppedDebugSerialTransport<Registers: DebugSerialRegisters>(
+  thread: UInt64,
+  line: PolledSerial16550<Registers>,
+  transport: inout DebugTransport,
+  output: inout DebugOutputBuffer,
+  resumeAll: () -> Void
+) -> Bool {
+  let published = transport.machineStopped(thread: thread) { output.write($0) }
+  if output.overflowed {
+    transport.disconnect(resumeAll: resumeAll)
+    output.removeAll()
+    return published
+  }
+  drainDebugSerialOutput(line: line, output: &output)
+  return published
+}

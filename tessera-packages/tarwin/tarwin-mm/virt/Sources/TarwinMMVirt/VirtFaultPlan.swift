@@ -22,6 +22,26 @@ public enum VirtFaultCause: UInt8, Equatable, Sendable {
   case tagCheck = 2
 }
 
+/// Snapshot proof that a device consumer is bound to the process page tables
+/// it is asking about. The binding table itself remains in the memory owner;
+/// the fault path requires this exact snapshot so a device tuple cannot be
+/// serviced merely because it is syntactically valid.
+public struct VirtDeviceBindingSnapshot: Equatable, Sendable {
+  public let consumer: VirtConsumer
+  /// Generation of the page-table binding the device was using when the PRI
+  /// or ATS request was taken. Zero is never a bound epoch.
+  public let pageTableEpoch: UInt64
+
+  public init(consumer: VirtConsumer, pageTableEpoch: UInt64) {
+    self.consumer = consumer
+    self.pageTableEpoch = pageTableEpoch
+  }
+
+  public var valid: Bool {
+    consumer.valid && consumer.kind != .cpu && pageTableEpoch != 0
+  }
+}
+
 public struct VirtFaultRequest: Equatable, Sendable {
   public let consumer: VirtConsumer
   public let address: UInt64
@@ -35,10 +55,15 @@ public struct VirtFaultRequest: Equatable, Sendable {
   /// Base page size of the address space, used only to prove the page base a
   /// publication completion names is the faulting page.
   public let pageSize: UInt64
+  /// Device-binding evidence for a PRI/ATS request. CPU and kernel-copy
+  /// requests carry none; device requests must carry a snapshot naming the
+  /// same consumer.
+  public let deviceBinding: VirtDeviceBindingSnapshot?
 
   public init(
     consumer: VirtConsumer, address: UInt64, access: VirtFaultAccess,
-    origin: VirtFaultOrigin, cause: VirtFaultCause, userBits: UInt8, pageSize: UInt64
+    origin: VirtFaultOrigin, cause: VirtFaultCause, userBits: UInt8, pageSize: UInt64,
+    deviceBinding: VirtDeviceBindingSnapshot? = nil
   ) {
     self.consumer = consumer
     self.address = address
@@ -47,12 +72,21 @@ public struct VirtFaultRequest: Equatable, Sendable {
     self.cause = cause
     self.userBits = userBits
     self.pageSize = pageSize
+    self.deviceBinding = deviceBinding
   }
 
   public var valid: Bool {
-    consumer.valid && userBits > 0 && userBits < 64
-      && (pageSize == 4096 || pageSize == 16384)
-      && (origin == .device) == (consumer.kind != .cpu)
+    guard consumer.valid, userBits > 0, userBits < 64,
+      pageSize == 4096 || pageSize == 16384,
+      (origin == .device) == (consumer.kind != .cpu)
+    else { return false }
+    if origin == .device {
+      guard let deviceBinding, deviceBinding.valid, deviceBinding.consumer == consumer
+      else { return false }
+    } else if deviceBinding != nil {
+      return false
+    }
+    return true
   }
 
   public var pageBase: UInt64 {
@@ -139,10 +173,17 @@ public enum VirtPublicationPermission: UInt8, Equatable, Sendable {
 public struct VirtPublication: Equatable, Sendable {
   public let permission: VirtPublicationPermission
   public let cachePolicy: MemoryCachePolicy
+  /// Transparent large-page span the translation owner may merge after the
+  /// faulting base page is published. Nil means base-page publication only.
+  public let largePageSize: UInt64?
 
-  public init(permission: VirtPublicationPermission, cachePolicy: MemoryCachePolicy) {
+  public init(
+    permission: VirtPublicationPermission, cachePolicy: MemoryCachePolicy,
+    largePageSize: UInt64? = nil
+  ) {
     self.permission = permission
     self.cachePolicy = cachePolicy
+    self.largePageSize = largePageSize
   }
 }
 
@@ -178,6 +219,22 @@ public enum VirtMappingLookup: Equatable, Sendable {
   case mapping(VirtMappingSnapshot)
 }
 
+/// Evidence the serialized memory owner has already proved about one
+/// architecture-supported large-page span around the fault. The fault planner
+/// validates the geometry and backing kind; it does not scan neighboring pages
+/// or guess which sizes an architecture has.
+public struct VirtLargePageEvidence: Equatable, Sendable {
+  public let size: UInt64
+  public let aligned: Bool
+  public let fullyPopulated: Bool
+
+  public init(size: UInt64, aligned: Bool, fullyPopulated: Bool) {
+    self.size = size
+    self.aligned = aligned
+    self.fullyPopulated = fullyPopulated
+  }
+}
+
 public struct VirtMappingSnapshot: Equatable, Sendable {
   public let base: UInt64
   public let size: UInt64
@@ -185,10 +242,11 @@ public struct VirtMappingSnapshot: Equatable, Sendable {
   public let writable: Bool
   public let executable: Bool
   public let backing: VirtBackingSnapshot
+  public let largePage: VirtLargePageEvidence?
 
   public init(
     base: UInt64, size: UInt64, readable: Bool, writable: Bool, executable: Bool,
-    backing: VirtBackingSnapshot
+    backing: VirtBackingSnapshot, largePage: VirtLargePageEvidence? = nil
   ) {
     self.base = base
     self.size = size
@@ -196,6 +254,7 @@ public struct VirtMappingSnapshot: Equatable, Sendable {
     self.writable = writable
     self.executable = executable
     self.backing = backing
+    self.largePage = largePage
   }
 
   public func contains(_ address: UInt64) -> Bool {
@@ -354,8 +413,37 @@ public func planVirtFault(_ request: VirtFaultRequest, lookup: VirtMappingLookup
     permission = .executable
   }
 
+  let largePageSize = virtLargePageSize(request, mapping: mapping)
   return .resolve(
     VirtFaultResolutionPlan(
       backing: backing, revocation: revocation, operation: operation,
-      publication: VirtPublication(permission: permission, cachePolicy: backing.cachePolicy)))
+      publication: VirtPublication(
+        permission: permission, cachePolicy: backing.cachePolicy,
+        largePageSize: largePageSize)))
+}
+
+/// Transparent large-page publication is a merge hint, never a reason to
+/// widen the fault's ownership or permission decision. Only anonymous memory
+/// and file-cache backing participate, matching section 13.2; device,
+/// contiguous and sealed-code backing keep their exact translation semantics.
+/// The memory owner supplies the population evidence because it alone knows
+/// whether backing after the fault operation fills the span.
+private func virtLargePageSize(
+  _ request: VirtFaultRequest, mapping: VirtMappingSnapshot
+) -> UInt64? {
+  switch mapping.backing.kind {
+  case .demandZero, .copyOnWrite, .fileShared, .filePrivate, .compressed, .swapped, .resident:
+    break
+  case .hole, .physical, .contiguous, .code:
+    return nil
+  }
+  guard let evidence = mapping.largePage, evidence.aligned, evidence.fullyPopulated,
+    evidence.size > request.pageSize, evidence.size % request.pageSize == 0,
+    evidence.size & (evidence.size - 1) == 0
+  else { return nil }
+  let spanBase = request.address - request.address % evidence.size
+  guard spanBase >= mapping.base, evidence.size <= mapping.size,
+    spanBase - mapping.base <= mapping.size - evidence.size
+  else { return nil }
+  return evidence.size
 }

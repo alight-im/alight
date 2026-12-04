@@ -74,6 +74,24 @@ import Testing
   #expect(MemoryLayout<KernelAtomicRawPointer>.alignment == 8)
 }
 
+@Test func standaloneMemoryFencesPreserveAtomicPublication() {
+  let payload = KernelAtomicUInt64(0)
+  let published = KernelAtomicUInt64(0)
+
+  payload.storeRelaxed(0x5a17_c0de)
+  kernelMemoryFenceRelease()
+  published.storeRelaxed(1)
+  #expect(published.loadRelaxed() == 1)
+  kernelMemoryFenceAcquire()
+  #expect(payload.loadRelaxed() == 0x5a17_c0de)
+
+  payload.storeRelaxed(0)
+  kernelMemoryFenceAcqRel()
+  payload.storeSeqCst(0x5a17_c0df)
+  kernelMemoryFenceSeqCst()
+  #expect(payload.loadSeqCst() == 0x5a17_c0df)
+}
+
 @Test func kernelAtomicRawPointerOperationsPreserveExactPointerValues() {
   var byte: UInt64 = 0
   let first = withUnsafeMutablePointer(to: &byte) { UnsafeMutableRawPointer($0) }

@@ -1,5 +1,3 @@
-import Builtin
-
 /// A sequence lock for read-mostly kernel data in any context. Bit zero is
 /// the writer-ownership bit; the remaining bits are the publication sequence.
 /// Writers are therefore mutually exclusive without a second lock, while
@@ -36,7 +34,7 @@ public struct KernelSeqLock: ~Copyable, Sendable {
   @_semantics("tarwin.context.any")
   public borrowing func readEnd(_ token: UInt64) -> Bool {
     guard token & 1 == 0 else { return false }
-    Builtin.fence_seqcst()
+    kernelMemoryFenceSeqCst()
     return sequence.loadSeqCst() == token
   }
 

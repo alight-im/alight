@@ -73,10 +73,13 @@ public enum VirtBackingCompletion: Equatable, Sendable {
   /// The operation replaced backing with ordinary resident memory and no
   /// pager lease survives on the object entry. The identity is the exact new
   /// backing storage; it normally differs from the copy-on-write, compressed,
-  /// swap or demand-zero placeholder being replaced.
-  case resolvedWithoutLease(VirtBackingIdentity)
+  /// swap or demand-zero placeholder being replaced. `tags` is the logical
+  /// memory-tag state of the replacement page.
+  case resolvedWithoutLease(VirtBackingIdentity, tags: Bool)
   /// The pager supplied or upgraded exactly this lease for this exact backing.
-  case resolvedWithLease(VirtBackingIdentity, VirtPagerLease)
+  /// File-cache storage itself is not a tagged heap page, so `tags` must be
+  /// false for pager completions.
+  case resolvedWithLease(VirtBackingIdentity, VirtPagerLease, tags: Bool)
   /// No frame was available. The mutation was not performed and the fault may
   /// wait for reclamation; the old backing and lease are unchanged.
   case noMemory
@@ -293,6 +296,7 @@ public struct VirtFaultDirector: ~Copyable {
     let old = transactions[slot].backing
     var finalIdentity = old.identity
     var finalLease = old.lease
+    var finalTagged = old.tagged
     var resultIsHonest = false
     switch completion {
     case .resolvedUnchanged:
@@ -306,27 +310,33 @@ public struct VirtFaultDirector: ~Copyable {
       case .zeroFill, .copyOnWrite, .copyPrivateFile, .decompress, .swapIn:
         resultIsHonest = false
       }
-    case .resolvedWithoutLease(let replacement):
+    case .resolvedWithoutLease(let replacement, let tags):
       finalLease = nil
       finalIdentity = replacement
+      finalTagged = tags
       switch operation {
       case .zeroFill, .copyOnWrite, .copyPrivateFile, .decompress, .swapIn:
-        resultIsHonest = true
+        // Anonymous replacement memory carries the logical tag state of the
+        // object page. Compression and swap preserve it; copies carry it with
+        // the copied bytes; zero fill initializes that same tagged state.
+        resultIsHonest = tags == old.tagged
       case .none:
-        // An operation that changed nothing cannot discard a pager lease.
-        resultIsHonest = old.lease == nil && replacement == old.identity
+        // An operation that changed nothing cannot discard a pager lease or
+        // change memory-tag state.
+        resultIsHonest = old.lease == nil && replacement == old.identity && tags == old.tagged
       case .pagerRead, .pagerWriteUpgrade:
         resultIsHonest = false
       }
-    case .resolvedWithLease(let replacement, let lease):
+    case .resolvedWithLease(let replacement, let lease, let tags):
       guard lease.valid else { break }
       finalLease = lease
       finalIdentity = replacement
+      finalTagged = tags
       switch operation {
       case .pagerRead:
-        resultIsHonest = true
+        resultIsHonest = !tags
       case .pagerWriteUpgrade:
-        resultIsHonest = lease.write && replacement == old.identity
+        resultIsHonest = lease.write && replacement == old.identity && !tags
       case .none:
         // A no-op backing step does not create or replace lease ownership.
         resultIsHonest = false
@@ -377,7 +387,7 @@ public struct VirtFaultDirector: ~Copyable {
     }
     let finalBacking = VirtBackingSnapshot(
       identity: finalIdentity, kind: kind, exclusive: exclusive, lease: finalLease,
-      cachePolicy: old.cachePolicy)
+      cachePolicy: old.cachePolicy, tagged: finalTagged)
     // Publication must already be representable in both ownership indexes.
     // Once the translation owner is told to publish, a capacity failure could
     // otherwise leave a live CPU or device translation that copy-on-write and

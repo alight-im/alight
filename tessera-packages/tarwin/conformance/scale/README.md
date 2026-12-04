@@ -18,10 +18,13 @@ populations live at once:
 | Mappings at the maximum | The §32 maximum of 1,048,576 mappings in one address space sustained at once, lookup exact across the population, a quarter unmapped and remapped at exactly the vacated addresses, refusal clean at the exact boundary |
 | Processes | §32's system population of 1,048,576 processes accounted at once across 1,024 jobs, per-job and root-ceiling admission exact at the boundary, drain and repopulation leak-free; admission chains exact along a 256-deep tree |
 | Channel handles | The maximum 64 handles per message sustained across the default 1,024-message queue — 65,536 transfers in flight at once — sender consumption exact, untransferable and oversized batches moving nothing, the default queue filled and drained in order |
+| Memory objects | 4,096 memory objects live in one object space, creation shapes exact, destruction and generationed slot reuse exact, resize churn at 2,048, rolling create/destroy over 20,000 cycles |
+| Wait queues | 8,192 armed waits across 2,048 distinct addresses woken in exact per-key FIFO order; requeue of 3,072 waiters preserving order; timeout/cancellation completing each ticket exactly once at 4,096; object-signal waits waking only matching masks |
 | Connections | 2,000 channel pairs open at once, every one carrying verified round-trip traffic in both directions while the whole population stays open |
+| Peer death | 1,024 pairs dying with handle-carrying traffic in flight: every in-flight grant retired exactly once (no leak, no double drop), the survivor's queued input drained exact, writes after death refused, mass death in both directions leaving no residue |
 
 These are host component evidence over the production kernel primitives
-(`TarwinObject`, `TarwinIPC`, `TarwinSched`, `TarwinTime`, `TarwinMM`); the
+(`TarwinObject`, `TarwinIPC`, `TarwinSched`, `TarwinTime`, `TarwinMM`, `TarwinSync`); the
 on-target acceptance keys still require execution on Tarwin.
 
 Run with `swift test` in this directory, or one suite with

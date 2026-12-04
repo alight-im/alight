@@ -84,11 +84,13 @@ public enum SyscallRestartDisposition: Equatable, Sendable {
   case notApplicable
 }
 
-/// The restart/cancellation edge rule shared by blocking syscalls. A normal
-/// object completion and a racing timeout/cancel/termination are exactly-once
-/// outcomes; a scheduler-defined spurious wake only causes revalidation, and
-/// termination has no user-visible error because the calling thread never
-/// resumes.
+/// The conservative restart/cancellation fallback for a blocking syscall
+/// whose primitive kind is not known. New conformance code uses
+/// `syscallBlockingRestartDisposition(primitive:event:)`, which is exact;
+/// this shape-only rule never invents a cancellation outcome it cannot prove
+/// the primitive admits. A scheduler-defined spurious wake conservatively
+/// causes revalidation, and termination has no user-visible error because the
+/// calling thread never resumes.
 public func syscallRestartDisposition(
   shape: SyscallExecutionShape, event: SyscallExternalEvent
 ) -> SyscallRestartDisposition {
@@ -99,7 +101,7 @@ public func syscallRestartDisposition(
   case .terminateThread, .terminateProcess:
     return .terminateNoResult
   case .explicitCancel:
-    return .finishCancelled
+    return .notApplicable
   case .deadline:
     return .finishTimeout
   case .objectCompletion:
