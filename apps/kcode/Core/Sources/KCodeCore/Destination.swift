@@ -80,13 +80,19 @@ public struct Destination: Sendable, Equatable {
     arch = keys["arch"]
   }
 
+  /// The Swift target triple this destination builds for, or nil for a
+  /// host macOS build whose architecture is not named.
+  public var targetTriple: String? {
+    platform.triple(osVersion: osVersion, architecture: arch)
+  }
+
   /// SwiftPM arguments that make the whole build plan for this destination.
   /// SwiftPM's `--triple` decides the products directory, platform conditions
   /// in manifests and the SDK layout; passing the triple only to `swiftc`
   /// would leave those decisions on the host. The host platform (`macOS`
   /// with no explicit arch) adds nothing.
   public var swiftPMFlags: [String] {
-    guard let triple = platform.triple(osVersion: osVersion, architecture: arch) else { return [] }
+    guard let triple = targetTriple else { return [] }
     return ["--triple", triple]
   }
 

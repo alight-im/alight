@@ -56,10 +56,16 @@ For each architecture `run.sh`:
    three architectures) with the composition's own check, `boot-check.sh`:
    the image is staged as tarboot hands it over and entered under QEMU; the
    check reads the stage word the kernel publishes in its boot record
-   (physical, virtual, established, memory, scheduled) and the exceptions it
-   took. The composition's two conformance variants are composed and entered
-   the same way (`compose-kernel.sh <arch> … preempt|probe`, the same kernel
-   packages around another composition):
+   (physical, virtual, established, memory, scheduled, heap, processors) and the
+   exceptions it took. Which number the word carries for which stage is read
+   from the declaration the kernel is composed from (`enum BootStage` in
+   `tessera/build/tarwin-kernel/Sources/TarwinKernel/BootRecord.swift`); the
+   harness knows the stages by name, so a kernel that gains a stage and
+   renumbers the later ones is still read correctly, and a stage the harness
+   has no name for is reported as `kernel-stage-unknown`, never taken for
+   another. The composition's four conformance variants are composed and
+   entered the same way (`compose-kernel.sh <arch> … preempt|probe|observe|guard`,
+   the same kernel packages around another composition):
    - `preempt-probe`: two kernel threads that never yield, each waiting to
      see the other make progress. The kernel publishes the `preempted` stage
      once the timer has taken the processor from each of them repeatedly
@@ -68,6 +74,15 @@ For each architecture `run.sh`:
      panics, writes the panic record and resets through firmware; the boot
      after the reset publishes the cause it found in the record (sections
      30.1 and 28.4).
+   - `observe-probe`: the preemption probe with the context-switch and
+     interrupt trace classes on, then one kernel-mode fault. The boot after
+     the reset finishes the probe again and publishes what it read in the
+     log and trace tails of the previous boot's panic record (sections 28.1,
+     28.2 and 28.4).
+   - `guard-probe`: one allocation above 64 KiB from the kernel heap, its
+     last byte written and then the byte after it, which lies in the
+     allocation's guard page. Only a fault at that write leaves the panic
+     record the boot after the reset finds (section 14.4).
 7. **Boots the composed kernel through tarboot**, through each image tarboot
    has: the raw payload on aarch64 and rv64, the UEFI application on all
    three. `assemble-kernel-boot-set.sh` signs the composed kernel
@@ -126,7 +141,7 @@ misses.
 | `kernel-placement` | 6.2 step 5 |
 | `firmware-exit` | 6.2 step 7 |
 | `kernel-entry` | 6.6 |
-| `kernel-bootstrap` | 7.6, 13.14: running at the randomized virtual base on the kernel's own tables, trap vectors installed (stage words `established`, `memory` and `scheduled`) |
+| `kernel-bootstrap` | 7.6, 13.14: running at the randomized virtual base on the kernel's own tables, trap vectors installed (stage words `established`, `memory`, `scheduled`, `heap` and `processors`) |
 | `kernel-core` | 6.1: boot-critical drivers, memory, scheduler |
 | `early-processes` | 6.1: init, DeviceKit manager, boot-device drivers |
 | `system-image` | 6.1: the TRFS system image is mounted |
@@ -159,9 +174,12 @@ firmware's, not a missing subsystem. The guest here ends at
 same place by its own verdict. EDK II starts the application from the NVMe
 disk, it prints `tarboot`, then `TARWIN-B0004` and `Secure Boot state is
 unreadable`, and returns to the firmware: reached `boot-services`, stopped
-before `firmware-admission` (`mandatory-hardware-missing`). x64
-and rv64 have an application too, and their boundary is the composition's
-(below): there is no composed kernel to put in its boot set.
+before `firmware-admission` (`mandatory-hardware-missing`). On x64 the
+application is started the same way and stops at the same boundary for
+another reason of its own: `TARWIN-B0004`, `a CPU lacks CET shadow stacks`
+(section 5.1; no CPU QEMU emulates has them). rv64 has an application too,
+and its boundary is the composition's (below): there is no composed kernel
+to put in its boot set.
 
 **tarboot's UEFI application under Secure Boot (`secure-uefi`):** on aarch64
 this is the UEFI chain of section 6.2 end to end. Firmware, enforcing Secure
@@ -183,14 +201,18 @@ interrupt controller a device tree names
 `interruptControllerRegisters`); a UEFI handoff carries ACPI tables and no
 device tree, so `startScheduler` returns and the kernel halts. What stands
 in is the firmware's reported versions (the stand-in) and the early members
-of the set. x64 and rv64 stop at the composition (below).
+of the set. On x64 there is no stand-in, and the application, verified and
+started by firmware enforcing Secure Boot, refuses the CPU as it does under
+`tarboot-uefi` (`TARWIN-B0004`, no CET shadow stacks): reached
+`boot-services`, stopped before `firmware-admission`
+(`mandatory-hardware-missing`). rv64 stops at the composition (below).
 
 **tarboot's raw payload (`soc-chain`):** on aarch64 this is the furthest
 boot through the whole chain. The payload is entered at EL2 after the played
 ROM and first stage, admits the platform, selects slot A, loads and
 authenticates the complete boot set, measures it, places the composed kernel
 and enters it (`tarboot: kernel measured and installed`); the kernel then
-publishes the `scheduled` stage, read out of the running machine: reached
+publishes the `heap` stage, read out of the running machine: reached
 `kernel-bootstrap`, stopped before `kernel-core` (`chain-ends`, and
 `kernel-composition-partial`). The early members of the set (init, the
 DeviceKit manager, LibTessera, the NVMe driver) are a stand-in image
@@ -203,47 +225,58 @@ composition's (below).
 links only without the packages that do not compile in the kernel profile
 (`kernel-composition-partial`; `run.sh` prints which). The boundary each
 architecture reaches is in `boundaries.tsv`: a kernel that publishes the
-`scheduled` stage (physical memory in the page allocator, the boot processor
+`processors` stage (physical memory in the page allocator, the boot processor
 on its placed stack and control block with its clock, local timer and run
-queue, the bootstrap on a kernel thread the run queue chose) reached
+queue, the bootstrap on a kernel thread the run queue chose, the kernel heap
+of section 14 established and answering the kernel's startup check, every
+processor firmware describes started and online) reached
 `kernel-bootstrap` and stops before `kernel-core` (`chain-ends`: after its
-scheduler stage the bootstrap thread sleeps; the composition starts no
-boot-critical driver, kernel heap, secondary processor or first process
-yet, so section 6.1's kernel step is not complete). One that stops earlier
-names the stage it stopped at (`kernel-stopped-at-physical-stage`,
-`kernel-stopped-at-virtual-stage`, `kernel-stopped-at-established-stage`,
-`kernel-stopped-at-memory-stage`).
+processors stage the bootstrap thread sleeps; the composition starts no
+boot-critical driver or first process yet, so section 6.1's kernel step is
+not complete). One that stops earlier names the stage it stopped at
+(`kernel-stopped-at-physical-stage`, `kernel-stopped-at-virtual-stage`,
+`kernel-stopped-at-established-stage`, `kernel-stopped-at-memory-stage`,
+`kernel-stopped-at-scheduled-stage`, `kernel-stopped-at-heap-stage`).
 
-**The kernel's conformance compositions (`preempt-probe`, `panic-probe`):**
-each is the composed kernel built in one of its two probe variants and
+**The kernel's conformance compositions (`preempt-probe`, `panic-probe`,
+`observe-probe`, `guard-probe`):**
+each is the composed kernel built in one of its four probe variants and
 entered directly, as `staged-kernel` is, so it is placed where the
 composition stops (`kernel-bootstrap`, before `kernel-core`) and never
 further. What it adds is the reason. `preempt-probe` reports `chain-ends`
 only when the kernel published its `preempted` stage (two kernel threads that
 never yield, each preempted by the timer repeatedly) with no exception;
-`preemption-unobserved` when it got as far as the scheduler and no further.
+`preemption-unobserved` when it finished the composition's stages and no more.
 `panic-probe` reports `chain-ends` only when the kernel took the fault it is
 built to take and, entered again over the same memory, recovered its own
 panic record; `probe-fault-not-taken` or
-`panic-record-unrecovered` when it reached the scheduler without one of them.
-A probe that stops before the scheduler names the stage it stopped at, as
-`staged-kernel` does. On aarch64 both probes pass (`chain-ends`,
-`kernel-composition-partial`): the timer preempts both threads, and the
-kernel faults, is reset and finds its panic record. `boundaries.tsv` holds
-what each other boot reached.
+`panic-record-unrecovered` when it finished the composition's stages without
+one of them. `observe-probe` reports `chain-ends` only when the kernel
+published `preempted`, took its fault, recovered its panic record and read
+in the record's tails log entries ending in the record's cause and records
+of both trace classes; `panic-tails-unrecovered` when only the tails are
+missing, and the other probes' reasons for the steps before. `guard-probe`
+reports `chain-ends` as `panic-probe` does, by the same two observations: a
+write past the allocation that did not fault is `probe-fault-not-taken`.
+A probe that stops before the composition's last stage names the stage it
+stopped at, as `staged-kernel` does. On aarch64 all four probes pass
+(`chain-ends`, `kernel-composition-partial`): the timer preempts both
+threads, and the kernel faults, is reset, finds its panic record, reads
+its log and both traces in the record's tails and faults in the guard page
+of a large allocation. `boundaries.tsv` holds what each other boot reached.
 
-On x64 the composition now builds too, partial as on aarch64 (TarwinHV and
-TarwinNet left out), and the kernel entered directly publishes `virtual` and
+On x64 the composition builds too, partial as on aarch64 (TarwinNet left
+out), and the kernel entered directly publishes `virtual` and
 never `established`, with no exception taken: reached `kernel-entry`, stopped
 before `kernel-bootstrap` (`kernel-stopped-at-virtual-stage`,
-`kernel-composition-partial`). Both probe variants stop at the same stage, so
-neither probe's own reason applies to them. The lines for x64 through
-tarboot's UEFI application (`tarboot-uefi`, `secure-uefi`) and every rv64
-line for the composed kernel still say `kernel-composition-unbuildable`:
-they were recorded when the composition's stack-depth check refused both
-architectures with `TARWIN-K0002`, and no run since the x64 composition
-began to build has got as far as those boots. They are the last observation,
-not a current one; the next recording run replaces them.
+`kernel-composition-partial`). The four probe variants stop at the same
+stage, so no probe's own reason applies to them.
+
+On rv64 the composition does not build, so every rv64 boot of the composed
+kernel is `kernel-composition-unbuildable`: with TarwinNet left out as on the
+other two, the composition's stack-depth check refuses the
+link with `TARWIN-K0002` (an indirect jump it cannot bound, in
+`TarwinPanic`'s cause encoding).
 
 **Signed W0 kernel entry (`signed-w0`):** `kernel-image-unbuildable` on all
 three architectures. `tessera/build/tarwin-stage0/kernel-object.sh` compiles
@@ -251,7 +284,7 @@ a fixed list of `TarwinMM` sources, and the allocator sources in it
 (`AllocatorEntries.swift`, `AllocatorStructure.swift`, `BuddySet.swift`) now
 need `RecordTable`, whose source the list does not name; its host tools also stop
 on `posix_spawn_file_actions_addchdir_np` in `klf-swift`'s `KLFRuntime` on
-Linux; rv64 has no kernel object at all. With no W0 boot set the `stock` boots report `boot-set-unavailable`.
+Linux; rv64 has no kernel object at all.
 When the object builds again, aarch64 goes on to tarboot's kernel-entering
 diagnostic image and x64 stops at `no-kernel-entry-path`.
 
@@ -264,10 +297,22 @@ is run once more; a composition that ended without an image or a diagnostic
 is run once more; a producer that built and cannot be found, or a tarboot
 runner that ended without starting its machine, ends the run. In each case
 `run.sh` exits 2 and records nothing if the step fails the same way again.
-A source tree that went away during the run (a Cairn workspace whose daemon
-restarted, which fails whatever was reading it) ends the run the same way:
-`run.sh` holds its directory from the start, and gives no verdict once that
-directory has stopped answering.
+
+**One state of the tree.** `run.sh` first copies what it builds from onto a
+local file system (`snapshot-tree.sh`: the Tarwin packages, the tessera build
+compositions and every package those reach through a `path:` dependency,
+each at its path below the repository root) and runs from the copy. A Cairn
+workspace is a mounted file system: its daemon restarting takes it away for
+a moment, which fails whatever was reading it, and a sync changes it under a
+run that takes hours, which would give boundaries of two trees in one
+record. Neither reaches the copy. The copy is in the tool directory and is
+brought up to date in place on the next run, so builds made from it stay
+valid. `--record` writes the copy's `boundaries.tsv` and puts it back in the
+tree when the run ends; if the tree is away at that moment the record is
+left in the work directory, its path is printed and `run.sh` exits 2. A tree
+that goes away while it is being copied, or whose copy holds a file the
+workspace has not downloaded (it reads as zero bytes), ends the run with no
+verdict (exit 2). `TARWIN_E2E_LIVE_TREE=1` runs on the tree itself.
 
 ## Requirements
 
@@ -292,8 +337,8 @@ directory has stopped answering.
 - For rv64, built EDK II BaseTools in `EDK_BASETOOLS` (`GenFw` turns the
   linked ELF into PE32+; LLVM has no RISC-V PE/COFF target).
 
-`TARWIN_E2E_TOOLS` names a directory that keeps the host tool builds between
-runs. `run.sh` works from its own directory, so paths given in the
+`TARWIN_E2E_TOOLS` names a directory that keeps the host tool builds and
+the copy of the tree between runs. `run.sh` works from its own directory, so paths given in the
 environment are absolute. All Swift builds run at lowered priority with two jobs.
 
 ## Host package

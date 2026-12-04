@@ -141,15 +141,32 @@ public struct SwiftPMDriver: Sendable {
     }
     if let sdk = try sdk(for: request),
        FileManager.default.fileExists(atPath: sdk.kiosModules.path) {
-      directories.append(sdk.kiosModules)
+      directories.append(Self.moduleDirectory(sdk.kiosModules, for: request.destination))
     }
     if let toolchain = try toolchain(for: request) {
       let kios = toolchain.usr.appending(path: "lib/kios", directoryHint: .isDirectory)
       if FileManager.default.fileExists(atPath: kios.path) {
-        directories.append(kios)
+        directories.append(Self.moduleDirectory(kios, for: request.destination))
       }
     }
     return directories
+  }
+
+  /// The module directory inside `base` a build for `destination`
+  /// resolves: `base/<triple>` when the destination is a cross build and
+  /// that folder exists (an SDK or toolchain `kcode kios build` wrote for
+  /// one platform keeps each platform's modules apart, and the flat
+  /// folder's host modules cannot satisfy a cross compile), `base`
+  /// itself otherwise.
+  static func moduleDirectory(_ base: URL, for destination: Destination?) -> URL {
+    guard let destination,
+          let triple = destination.targetTriple
+    else { return base }
+    let perPlatform = base.appending(path: triple, directoryHint: .isDirectory)
+    if FileManager.default.fileExists(atPath: perPlatform.path) {
+      return perPlatform
+    }
+    return base
   }
 
   /// The `*.swiftmodule` module names in `directories`; unreadable
@@ -330,6 +347,8 @@ public struct SwiftPMDriver: Sendable {
   }
 
   /// The directory `swift build` puts products in (`--show-bin-path`).
+  /// A cross build's products live under its triple, so the destination's
+  /// flags are part of the question.
   public func binPath(for request: BuildRequest) async throws -> URL {
     var arguments = [
       "build", "--show-bin-path", "-c", request.configuration.swiftPMValue,
@@ -348,6 +367,21 @@ public struct SwiftPMDriver: Sendable {
         arguments: arguments))
     guard let last = lines.last?.trimmingCharacters(in: .whitespaces), !last.isEmpty else {
       throw KCodeError.invalidArgument("swift gave no binary path for \(request.package.path)")
+    }
+    // `--show-bin-path` answers a Mac Catalyst build's products folder
+    // without its `-maccatalyst` suffix (`…/Debug` where the build put
+    // them in `…/Debug-maccatalyst`); a simulator triple's suffix it gets
+    // right. When the suffixed folder is there, it is the answer.
+    if let destination = request.destination,
+       let triple = destination.targetTriple,
+       triple.hasSuffix("-macabi") {
+      let bare = URL(fileURLWithPath: last)
+      let variant = bare.deletingLastPathComponent()
+        .appending(path: bare.lastPathComponent + "-maccatalyst", directoryHint: .isDirectory)
+      if !bare.lastPathComponent.hasSuffix("-maccatalyst"),
+         FileManager.default.fileExists(atPath: variant.path) {
+        return variant
+      }
     }
     return URL(fileURLWithPath: last)
   }

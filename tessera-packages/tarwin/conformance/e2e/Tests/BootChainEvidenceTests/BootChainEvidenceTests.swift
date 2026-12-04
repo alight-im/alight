@@ -250,14 +250,24 @@ private let healthy = [
     let memory = console(installed).chainResult(build: .complete, stage: .memory)
     #expect(memory.boundary == established.boundary)
     #expect(memory.reasons != established.reasons)
-    #expect(memory == stagedKernelResult(build: .complete, stage: KernelStage(word: KernelStage.mark | 4), exceptions: 0))
-    // The scheduler stage is where the composed kernel sleeps: the same
-    // boundary again, and the chain ending there rather than a stop.
+    #expect(memory == stagedKernelResult(build: .complete, stage: .memory, exceptions: 0))
+    // A kernel that stopped at its scheduler stage is short of it again.
     let scheduled = console(installed).chainResult(build: .complete, stage: .scheduled)
     #expect(scheduled.boundary == memory.boundary)
     #expect(scheduled.reasons != memory.reasons)
     #expect(scheduled.reasons != established.reasons)
-    #expect(scheduled == stagedKernelResult(build: .complete, stage: KernelStage(word: KernelStage.mark | 5), exceptions: 0))
+    // A kernel that stopped at its heap stage is short of it once more.
+    let heap = console(installed).chainResult(build: .complete, stage: .heap)
+    #expect(heap.boundary == scheduled.boundary)
+    #expect(heap.reasons != scheduled.reasons)
+    #expect(heap.reasons != memory.reasons)
+    // The processors stage is where the composed kernel sleeps: the same
+    // boundary again, and the chain ending there rather than a stop.
+    let processors = console(installed).chainResult(build: .complete, stage: .processors)
+    #expect(processors.boundary == heap.boundary)
+    #expect(processors.reasons != heap.reasons)
+    #expect(processors.reasons != scheduled.reasons)
+    #expect(processors == stagedKernelResult(build: .complete, stage: .processors, exceptions: 0))
   }
 
   @Test func aQuietAdmittedBootIsCreditedTheStageItsKernelPublished() {
@@ -320,6 +330,19 @@ private let healthy = [
 }
 
 @Suite struct KernelStageTests {
+  /// A kernel's declaration of its stages, in the given order from 1.
+  private func table(_ names: [String]) -> KernelStageTable {
+    var source = "let before = 3\n\npublic enum BootStage: UInt8 {\n"
+    for (index, name) in names.enumerated() {
+      source += "  /// What \(name) means, case other = 99 in a comment.\n  case \(name) = \(index + 1)\n"
+    }
+    source += "}\n\nenum Later: UInt8 {\n  case heap = 1\n}\n"
+    return KernelStageTable(declaration: source)!
+  }
+  private var kernel: KernelStageTable {
+    table(["physical", "virtual", "established", "memory", "scheduled", "heap", "processors", "preempted"])
+  }
+
   private func memory(pages: Int, words: [(page: Int, word: UInt64)]) -> [UInt8] {
     var bytes = [UInt8](repeating: 0, count: pages * KernelStage.pageGranule)
     for (page, word) in words {
@@ -331,7 +354,7 @@ private let healthy = [
 
   @Test func theWordIsFoundWhereTheKernelPublishedIt() {
     let bytes = memory(pages: 64, words: [(41, KernelStage.mark | 2)])
-    let found = bytes.withUnsafeBytes { KernelStage.find(inPages: $0) }
+    let found = bytes.withUnsafeBytes { KernelStage.find(inPages: $0, table: kernel) }
     #expect(found?.stage == .virtual)
     #expect(found?.offset == 41 * KernelStage.pageGranule + KernelStage.wordOffsetInPage)
   }
@@ -341,13 +364,55 @@ private let healthy = [
     // stage without the mark, and the mark elsewhere in a page.
     var bytes = memory(pages: 8, words: [(1, KernelStage.mark), (2, 3), (3, KernelStage.mark | 0x103)])
     for index in 0..<8 { bytes[5 * KernelStage.pageGranule + index] = bytes[3 * KernelStage.pageGranule + KernelStage.wordOffsetInPage + index] }
-    #expect(bytes.withUnsafeBytes { KernelStage.find(inPages: $0) } == nil)
-    #expect(KernelStage(word: KernelStage.mark | 9) == .other(9))
+    #expect(bytes.withUnsafeBytes { KernelStage.find(inPages: $0, table: kernel) } == nil)
+  }
+
+  @Test func aStageIsTheOneTheKernelNamesWhateverItsNumber() {
+    // A kernel that gains a stage in the middle renumbers the later ones;
+    // the same published word then means another stage.
+    let earlier = table(["physical", "virtual", "established", "memory", "scheduled", "preempted"])
+    let word = KernelStage.mark | 6
+    #expect(KernelStage(word: word, table: earlier) == .preempted)
+    #expect(KernelStage(word: word, table: kernel) == .heap)
+    #expect(KernelStage(word: KernelStage.mark | 8, table: kernel) == .preempted)
+    for name in ["physical", "virtual", "established", "memory", "scheduled", "heap", "processors", "preempted"] {
+      #expect(KernelStage(name: name)?.name == name)
+    }
+  }
+
+  @Test func aStageTheHarnessDoesNotKnowIsNotTakenForOneItDoes() {
+    let grown = table(["physical", "virtual", "drivers"])
+    let named = KernelStage(word: KernelStage.mark | 3, table: grown)
+    let undeclared = KernelStage(word: KernelStage.mark | 9, table: grown)
+    #expect(named == .other(3, name: "drivers"))
+    #expect(undeclared == .other(9, name: nil))
+    #expect(named?.name != undeclared?.name)
+    for stage in [named, undeclared] {
+      let result = stagedKernelResult(build: .complete, stage: stage, exceptions: 0)
+      #expect(result.reasons.contains(.kernelStageUnknown))
+      #expect(stage?.settled == false)
+    }
+    #expect(KernelStage(name: "drivers") == nil)
+  }
+
+  @Test func aSourceWithoutTheDeclarationGivesNoTable() {
+    #expect(KernelStageTable(declaration: "enum Other: UInt8 {\n  case heap = 1\n}\n") == nil)
+    #expect(KernelStageTable(declaration: "enum BootStage: UInt8 {\n}\n") == nil)
+    #expect(KernelStageTable(declaration: "enum BootStage: UInt8 {\n  case a = 1\n  case b = 1\n}\n") == nil)
+  }
+
+  @Test func onlyTheLastStageOfACompositionIsSettled() {
+    #expect(KernelStage.processors.settled)
+    #expect(KernelStage.preempted.settled)
+    for stage in [KernelStage.physical, .virtual, .established, .memory, .scheduled, .heap] {
+      #expect(!stage.settled)
+      #expect(!stagedKernelResult(build: .complete, stage: stage, exceptions: 0).reasons.contains(.chainEnds))
+    }
   }
 
   @Test func twoWordsAreAmbiguous() {
     let bytes = memory(pages: 8, words: [(1, KernelStage.mark | 1), (6, KernelStage.mark | 3)])
-    #expect(bytes.withUnsafeBytes { KernelStage.find(inPages: $0) } == nil)
+    #expect(bytes.withUnsafeBytes { KernelStage.find(inPages: $0, table: kernel) } == nil)
   }
 
   @Test func aStagedKernelIsCreditedOnlyWhatItPublished() {
@@ -363,38 +428,58 @@ private let healthy = [
 }
 
 @Suite struct KernelProbeTests {
+  /// A tails word: cause flag, interrupt records, context switches, entries.
+  private func tails(_ cause: UInt64, _ interrupts: UInt64, _ switches: UInt64, _ entries: UInt64) -> UInt64 {
+    cause << 48 | interrupts << 32 | switches << 16 | entries
+  }
+
   private func probe(
-    _ probe: KernelProbe, _ stage: KernelStage?, panic: UInt64? = 0, exceptions: Int = 0,
-    build: BuildOutcome = .complete
+    _ probe: KernelProbe, _ stage: KernelStage?, panic: UInt64? = 0, tails: UInt64? = nil,
+    exceptions: Int = 0, build: BuildOutcome = .complete
   ) -> ChainResult {
     kernelProbeResult(
-      build: build, probe: probe, stage: stage, previousPanic: panic, exceptions: exceptions)
+      build: build, probe: probe, stage: stage, previousPanic: panic, tails: tails,
+      exceptions: exceptions)
+  }
+
+  /// The observations of a probe that did what it is built to do.
+  private func passing(_ kind: KernelProbe, build: BuildOutcome = .complete) -> ChainResult {
+    switch kind {
+    case .preempt: return probe(.preempt, .preempted, build: build)
+    case .panic, .guard:
+      return probe(kind, .processors, panic: panicCodePrefix, exceptions: 3, build: build)
+    case .observe:
+      return probe(
+        .observe, .preempted, panic: panicCodePrefix, tails: tails(1, 5, 7, 9), exceptions: 2,
+        build: build)
+    }
   }
 
   @Test func aProbeThatPassedStopsWhereTheCompositionDoes() {
-    let composition = stagedKernelResult(build: .complete, stage: .scheduled, exceptions: 0)
-    #expect(probe(.preempt, KernelStage(word: KernelStage.mark | 6)) == composition)
-    #expect(probe(.panic, .scheduled, panic: panicCodePrefix, exceptions: 3) == composition)
+    let composition = stagedKernelResult(build: .complete, stage: .processors, exceptions: 0)
+    for kind in KernelProbe.allCases { #expect(passing(kind) == composition) }
   }
 
   @Test func preemptionIsCreditedOnlyWhenTheKernelPublishedIt() {
-    let passed = probe(.preempt, .preempted)
-    let idle = probe(.preempt, .scheduled)
+    let passed = passing(.preempt)
+    let idle = probe(.preempt, .processors)
     #expect(idle.boundary == passed.boundary)
     #expect(idle.reasons != passed.reasons)
     // A fault on the way is still a fault.
     #expect(probe(.preempt, .preempted, exceptions: 1).reasons != passed.reasons)
-    // A probe that stopped before its scheduler is the composition's stop.
-    #expect(probe(.preempt, .memory) == stagedKernelResult(build: .complete, stage: .memory, exceptions: 0))
+    // A probe that stopped before the composition's last stage is the composition's stop.
+    for stage in [KernelStage.memory, .scheduled, .heap] {
+      #expect(probe(.preempt, stage) == stagedKernelResult(build: .complete, stage: stage, exceptions: 0))
+    }
     #expect(probe(.preempt, nil) == stagedKernelResult(build: .complete, stage: nil, exceptions: 0))
   }
 
   @Test func aPanicIsCreditedOnlyWithItsFaultAndItsRecord() {
-    let passed = probe(.panic, .scheduled, panic: panicCodePrefix, exceptions: 1)
-    let noFault = probe(.panic, .scheduled, panic: panicCodePrefix, exceptions: 0)
-    let noRecord = probe(.panic, .scheduled, panic: 0, exceptions: 1)
-    let unreadable = probe(.panic, .scheduled, panic: nil, exceptions: 1)
-    let otherWord = probe(.panic, .scheduled, panic: panicCodePrefix + 1, exceptions: 1)
+    let passed = passing(.panic)
+    let noFault = probe(.panic, .processors, panic: panicCodePrefix, exceptions: 0)
+    let noRecord = probe(.panic, .processors, panic: 0, exceptions: 1)
+    let unreadable = probe(.panic, .processors, panic: nil, exceptions: 1)
+    let otherWord = probe(.panic, .processors, panic: panicCodePrefix + 1, exceptions: 1)
     for failed in [noFault, noRecord, unreadable, otherWord] {
       #expect(failed.boundary == passed.boundary)
       #expect(failed.reasons != passed.reasons)
@@ -408,12 +493,52 @@ private let healthy = [
         == stagedKernelResult(build: .complete, stage: .virtual, exceptions: 0))
   }
 
+  @Test func aGuardPageIsCreditedOnlyWithTheFaultAtItAndTheRecord() {
+    let passed = passing(.guard)
+    // A write past the allocation that did not fault left no record.
+    let wrote = probe(.guard, .processors, panic: 0, exceptions: 0)
+    let noRecord = probe(.guard, .processors, panic: 0, exceptions: 1)
+    for failed in [wrote, noRecord] {
+      #expect(failed.boundary == passed.boundary)
+      #expect(failed.reasons != passed.reasons)
+    }
+    #expect(wrote.reasons != noRecord.reasons)
+    // It runs no threads to preempt: it is not asked for the preempted stage.
+    #expect(probe(.guard, .preempted, panic: panicCodePrefix, exceptions: 1) == passed)
+  }
+
+  @Test func anObservationIsCreditedOnlyWithItsLogAndBothTraces() {
+    let passed = passing(.observe)
+    func observed(_ stage: KernelStage = .preempted, panic: UInt64? = panicCodePrefix, tails: UInt64?, exceptions: Int = 1) -> ChainResult {
+      probe(.observe, stage, panic: panic, tails: tails, exceptions: exceptions)
+    }
+    let full = tails(1, 5, 7, 9)
+    let noTails = [
+      observed(tails: nil), observed(tails: 0), observed(tails: tails(0, 5, 7, 9)),
+      observed(tails: tails(1, 0, 7, 9)), observed(tails: tails(1, 5, 0, 9)),
+      observed(tails: tails(1, 5, 7, 0)),
+    ]
+    for failed in noTails {
+      #expect(failed.boundary == passed.boundary)
+      #expect(failed.reasons != passed.reasons)
+      #expect(failed == noTails[0])
+    }
+    // Each earlier step that is missing is its own reason.
+    let unpreempted = observed(.processors, tails: full)
+    let noFault = observed(tails: full, exceptions: 0)
+    let noRecord = observed(panic: 0, tails: full)
+    let reasons = [passed, noTails[0], unpreempted, noFault, noRecord].map(\.reasons)
+    for (index, one) in reasons.enumerated() {
+      for other in reasons[(index + 1)...] { #expect(one != other) }
+    }
+    #expect(unpreempted == probe(.preempt, .processors))
+    #expect(noRecord == probe(.panic, .processors, panic: 0, exceptions: 1))
+  }
+
   @Test func aProbeThatDoesNotBuildBootsNothing() {
     for kind in KernelProbe.allCases {
-      let unbuilt = probe(kind, .preempted, panic: panicCodePrefix, exceptions: 1, build: .kernelUnbuildable)
-      #expect(unbuilt == stagedKernelResult(build: .kernelUnbuildable, stage: nil, exceptions: 0))
-      let partial = probe(kind, kind == .preempt ? .preempted : .scheduled, panic: panicCodePrefix, exceptions: kind == .panic ? 1 : 0, build: .partialKernel)
-      #expect(partial == stagedKernelResult(build: .partialKernel, stage: .scheduled, exceptions: 0))
+      #expect(passing(kind, build: .kernelUnbuildable) == stagedKernelResult(build: .kernelUnbuildable, stage: nil, exceptions: 0))
+      #expect(passing(kind, build: .partialKernel) == stagedKernelResult(build: .partialKernel, stage: .processors, exceptions: 0))
     }
   }
 }

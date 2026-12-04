@@ -1,7 +1,42 @@
 /// The stage the composed kernel (`tessera/build/tarwin-kernel`) publishes in
 /// its boot record for an observer of physical memory: one 64-bit word,
 /// `TARWIN` in its upper six bytes and the stage in its low byte, at a fixed
-/// offset of the record page.
+/// offset of the record page. Which number is which stage is the kernel's to
+/// say and changes as it gains stages: it is read from the kernel's own
+/// declaration (`KernelStageTable`), and this harness knows stages by name.
+/// The kernel's stage numbers and their names, read from the declaration the
+/// composed kernel is built from (`enum BootStage` in
+/// `tessera/build/tarwin-kernel/Sources/TarwinKernel/BootRecord.swift`).
+public struct KernelStageTable: Equatable, Sendable {
+  private var names: [UInt8: String] = [:]
+
+  /// The table `enum BootStage` declares in `source`: one `case <name> =
+  /// <number>` a line. Nil when the source has no such enumeration, or it
+  /// declares no stage or one number twice.
+  public init?(declaration source: String) {
+    var inside = false
+    for line in source.split(separator: "\n", omittingEmptySubsequences: false) {
+      let words = line.split(whereSeparator: { $0 == " " || $0 == "\t" })
+      if !inside {
+        for index in words.indices.dropLast() where words[index] == "enum" {
+          inside = words[index + 1] == "BootStage" || words[index + 1] == "BootStage:"
+          break
+        }
+        continue
+      }
+      if words.first == "}" { break }
+      guard words.count >= 4, words[0] == "case", words[2] == "=",
+        let number = UInt8(words[3].prefix(while: \.isNumber))
+      else { continue }
+      guard names.updateValue(String(words[1]), forKey: number) == nil else { return nil }
+    }
+    guard !names.isEmpty else { return nil }
+  }
+
+  /// The name the kernel gives stage `number`; nil when it declares none.
+  public func name(of number: UInt8) -> String? { names[number] }
+}
+
 public enum KernelStage: Equatable, Sendable {
   /// Running at the physical placement: handoff admitted, tables built.
   case physical
@@ -15,11 +50,18 @@ public enum KernelStage: Equatable, Sendable {
   /// The boot processor has its clock, local timer and run queue; the
   /// bootstrap continues on a kernel thread the run queue chose.
   case scheduled
+  /// The kernel heap serves the section 14 entry points and answered the
+  /// kernel's startup check.
+  case heap
+  /// Every processor firmware describes has been started, runs on its own
+  /// stacks and control block and reported itself online.
+  case processors
   /// Preemption-probe composition only: two kernel threads that never yield
   /// have each been preempted by the timer, repeatedly.
   case preempted
-  /// A stage number this harness does not know.
-  case other(UInt8)
+  /// A stage this harness does not know: the number the kernel published,
+  /// and the name the kernel declares for it, if any.
+  case other(UInt8, name: String?)
 
   /// The upper six bytes of a published stage word.
   public static let mark: UInt64 = 0x5441_5257_494e_0000
@@ -28,30 +70,53 @@ public enum KernelStage: Equatable, Sendable {
   /// The granule the record page is aligned to on every architecture.
   public static let pageGranule = 4096
 
-  /// The stage a published word names; nil when the word is not a stage word.
-  public init?(word: UInt64) {
-    guard word & ~0xffff == Self.mark, word & 0xff00 == 0, word & 0xff != 0 else { return nil }
-    switch UInt8(word & 0xff) {
-    case 1: self = .physical
-    case 2: self = .virtual
-    case 3: self = .established
-    case 4: self = .memory
-    case 5: self = .scheduled
-    case 6: self = .preempted
-    case let number: self = .other(number)
-    }
+  /// The stages this harness knows, by the kernel's name for each.
+  private static let known: [(name: String, stage: KernelStage)] = [
+    ("physical", .physical), ("virtual", .virtual), ("established", .established),
+    ("memory", .memory), ("scheduled", .scheduled), ("heap", .heap), ("processors", .processors),
+    ("preempted", .preempted),
+  ]
+
+  /// The stage the kernel calls `name`; nil when this harness knows none.
+  public init?(name: String) {
+    guard let entry = Self.known.first(where: { $0.name == name }) else { return nil }
+    self = entry.stage
   }
+
+  /// The kernel's name for the stage; for one this harness does not know,
+  /// the kernel's name with the number, or the number alone.
+  public var name: String {
+    if case .other(let number, let name) = self {
+      return (name.map { $0 + "=" } ?? "") + String(number)
+    }
+    return Self.known.first(where: { $0.stage == self })!.name
+  }
+
+  /// The stage a published word names under the kernel's `table`; nil when
+  /// the word is not a stage word.
+  public init?(word: UInt64, table: KernelStageTable) {
+    guard word & ~0xffff == Self.mark, word & 0xff00 == 0, word & 0xff != 0 else { return nil }
+    let number = UInt8(word & 0xff)
+    let name = table.name(of: number)
+    self = name.flatMap(KernelStage.init(name:)) ?? .other(number, name: name)
+  }
+
+  /// Whether a kernel at this stage has done everything its composition is
+  /// built to do, so that it will publish nothing further.
+  public var settled: Bool { self == .processors || self == .preempted }
 
   /// The published stage word in a span of physical memory that starts on a
   /// page boundary, and its offset. One read per page: the cost is the span's
   /// page count, whatever the pages hold. A span holding more than one word
   /// (two kernels, or stale memory) is ambiguous and yields nothing.
-  public static func find(inPages memory: UnsafeRawBufferPointer) -> (stage: KernelStage, offset: Int)? {
+  public static func find(inPages memory: UnsafeRawBufferPointer, table: KernelStageTable)
+    -> (stage: KernelStage, offset: Int)?
+  {
     var found: (stage: KernelStage, offset: Int)?
     var offset = wordOffsetInPage
     while offset + 8 <= memory.count {
       let word = UInt64(littleEndian: memory.loadUnaligned(fromByteOffset: offset, as: UInt64.self))
-      if let stage = KernelStage(word: word) {
+      if let stage = KernelStage(word: word, table: table) {
         if found != nil { return nil }
         found = (stage, offset)
       }
@@ -85,11 +150,19 @@ public enum KernelStage: Equatable, Sendable {
       return ChainResult(
         reached: .kernelBootstrap, boundary: .kernelCore,
         reasons: reasons + [.kernelStoppedAtMemoryStage])
-    case .scheduled, .preempted:
-      // After its scheduler stage the bootstrap thread sleeps: the
-      // composition starts no boot-critical driver, kernel heap, secondary
-      // processor or early process, so section 6.1's kernel step is not
-      // complete and nothing continues the chain.
+    case .scheduled:
+      return ChainResult(
+        reached: .kernelBootstrap, boundary: .kernelCore,
+        reasons: reasons + [.kernelStoppedAtScheduledStage])
+    case .heap:
+      return ChainResult(
+        reached: .kernelBootstrap, boundary: .kernelCore,
+        reasons: reasons + [.kernelStoppedAtHeapStage])
+    case .processors, .preempted:
+      // After its processors stage the bootstrap thread sleeps: the
+      // composition starts no boot-critical driver or early process, so
+      // section 6.1's kernel step is not complete and nothing continues the
+      // chain.
       return ChainResult(
         reached: .kernelBootstrap, boundary: .kernelCore,
         reasons: reasons + [.chainEnds])
@@ -109,6 +182,15 @@ public enum KernelProbe: String, CaseIterable, Sendable {
   /// kernel panics, writes the panic record and resets through firmware, and
   /// the boot after the reset publishes the cause it found in the record.
   case panic
+  /// The preemption probe with the context-switch and interrupt trace
+  /// classes on, then one kernel-mode fault (sections 28.1, 28.2 and 28.4):
+  /// the boot after the reset finishes the probe again and publishes what it
+  /// read in the previous record's log and trace tails.
+  case observe
+  /// One write to the byte after an allocation above 64 KiB, which lies in
+  /// the allocation's guard page (section 14.4): only a fault at that write
+  /// leaves the panic record the boot after the reset finds.
+  case `guard`
 }
 
 /// The first eight bytes of a section 35 panic code, `TARWIN-P`, as the
@@ -116,18 +198,43 @@ public enum KernelProbe: String, CaseIterable, Sendable {
 /// that found a panic record.
 public let panicCodePrefix: UInt64 = 0x502d_4e49_5752_4154
 
+/// What the observation probe's kernel published about the log and trace
+/// tails of the panic record it found: four 16-bit fields, high to low.
+public struct PanicTails: Equatable, Sendable {
+  /// The newest log entry is the diagnostic the record names as its cause.
+  public var causeIsNewestEntry: Bool
+  public var interruptRecords: Int
+  public var contextSwitchRecords: Int
+  public var logEntries: Int
+
+  public init(word: UInt64) {
+    causeIsNewestEntry = word >> 48 == 1
+    interruptRecords = Int(word >> 32 & 0xffff)
+    contextSwitchRecords = Int(word >> 16 & 0xffff)
+    logEntries = Int(word & 0xffff)
+  }
+
+  /// The tails were written from the live rings, kept across the reset and
+  /// parsed back: log entries ending in the cause, and records of both
+  /// trace classes.
+  public var recovered: Bool {
+    causeIsNewestEntry && interruptRecords > 0 && contextSwitchRecords > 0 && logEntries > 0
+  }
+}
+
 /// A probe variant of the composed kernel, staged and entered directly.
 /// `previousPanic` is the word the kernel published for the panic record it
-/// found at boot (zero when it found none, nil when it could not be read).
+/// found at boot (zero when it found none, nil when it could not be read),
+/// `tails` the word it published for that record's tails (observation probe).
 /// A probe that did what it is built to do stops where the composition does:
 /// it shows more of the kernel working, not more of the chain.
 public func kernelProbeResult(
   build: BuildOutcome, probe: KernelProbe, stage: KernelStage?, previousPanic: UInt64?,
-  exceptions: Int
+  tails: UInt64? = nil, exceptions: Int
 ) -> ChainResult {
   if let refusal = build.refusal { return refusal }
-  // The panic probe's fault is an exception it is built to take.
-  let counted = probe == .panic ? 0 : exceptions
+  // A probe's fault is an exception it is built to take.
+  let counted = probe == .preempt ? exceptions : 0
   guard let stage else {
     return stagedKernelResult(build: build, stage: nil, exceptions: counted)
   }
@@ -136,17 +243,19 @@ public func kernelProbeResult(
     return result
   }
   let missing: BoundaryReason?
-  switch probe {
-  case .preempt:
-    missing = stage == .preempted ? nil : .preemptionUnobserved
-  case .panic:
-    if exceptions == 0 {
-      missing = .probeFaultNotTaken
-    } else if previousPanic != panicCodePrefix {
-      missing = .panicRecordUnrecovered
-    } else {
-      missing = nil
-    }
+  let preempts = probe == .preempt || probe == .observe
+  if preempts, stage != .preempted {
+    missing = .preemptionUnobserved
+  } else if probe == .preempt {
+    missing = nil
+  } else if exceptions == 0 {
+    missing = .probeFaultNotTaken
+  } else if previousPanic != panicCodePrefix {
+    missing = .panicRecordUnrecovered
+  } else if probe == .observe, tails.map({ PanicTails(word: $0).recovered }) != true {
+    missing = .panicTailsUnrecovered
+  } else {
+    missing = nil
   }
   if let missing {
     result = ChainResult(
