@@ -67,6 +67,21 @@ written from the ACPI specification, and `ClockFirmwareTests` in
 they cannot wake from S4 or S5 are armed all the same; the driver does not
 report which sleep states the alarm reaches.
 
+## RTCSimulation
+
+`RTCSimulation` is the register-level Swift device model of DeviceKit.md
+section 20.3: `SimulatedPL031`, `SimulatedGoldfishRTC` and
+`SimulatedMC146818` implement the three hardware clocks' registers, virtual
+time, alarm latches and interrupt levels. Each model counts the driver's
+accesses and lists in `findings` what the hardware leaves undefined. The
+CMOS model keeps time in all four BCD/binary and 12/24-hour encodings,
+implements SET, the update-in-progress window, century rollover and the
+alarm registers' don't-care fields without multiplying a year-9999 date
+into nanoseconds (which would overflow); its 12-hour alarm uses the alarm
+register's own AM/PM bit, the correct hardware behavior QEMU 8 lacks.
+`SimulationTests` run the whole clock contract against the models without
+an emulator and fuzz hostile CMOS contents.
+
 Tests: `swift test --filter RealTimeClockDriverTests`. `ClockDeviceTests` run
 each driver against QEMU's device models under the qtest accelerator
 (`qemu-system-aarch64`, `-riscv64`, `-x86_64` on `PATH`, or

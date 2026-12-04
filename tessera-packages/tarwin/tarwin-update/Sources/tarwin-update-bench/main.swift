@@ -452,32 +452,36 @@ struct BenchTransport: TrainTransport {
   }
 }
 
-/// The file behind a download's staging memory and the record beside it.
-struct BenchDownloadStore: TrainDownloadStore {
-  let memory: UnsafeMutableRawBufferPointer
-  let file: UnsafeMutableRawBufferPointer
+/// Byte storage for the journaled download store: memory standing for the
+/// data-volume file, with writes counted by whether they are staged bytes or
+/// record journal entries.
+final class BenchDownloadBacking: TrainDownloadBacking {
+  let bytes: UnsafeMutableRawBufferPointer
   var stored = 0
   var records = 0
-  var record = [UInt8](repeating: 0, count: trainDownloadCheckpointBytes)
+  var flushes = 0
 
-  init(memory: UnsafeMutableRawBufferPointer, file: UnsafeMutableRawBufferPointer) {
-    self.memory = memory
-    self.file = file
-  }
+  init(bytes: UnsafeMutableRawBufferPointer) { self.bytes = bytes }
 
-  mutating func storeStaged(_ range: Range<Int>) -> Bool {
-    UnsafeMutableRawBufferPointer(rebasing: file[range]).copyMemory(
-      from: UnsafeRawBufferPointer(rebasing: memory[range]))
-    stored += range.count
+  func read(at offset: Int, into output: UnsafeMutableRawBufferPointer) -> Bool {
+    guard offset >= 0, offset + output.count <= bytes.count else { return false }
+    output.copyMemory(
+      from: UnsafeRawBufferPointer(rebasing: bytes[offset..<(offset + output.count)]))
     return true
   }
-  mutating func storeRecord(_ bytes: UnsafeRawBufferPointer) -> Bool {
-    record.withUnsafeMutableBytes { $0.copyMemory(from: bytes) }
-    records += 1
+
+  func write(at offset: Int, from input: UnsafeRawBufferPointer) -> Bool {
+    guard offset >= 0, offset + input.count <= bytes.count else { return false }
+    UnsafeMutableRawBufferPointer(rebasing: bytes[offset..<(offset + input.count)])
+      .copyMemory(from: input)
+    if offset < trainDownloadStagingOffset { records += 1 } else { stored += input.count }
     return true
   }
-  mutating func loadRecord(into bytes: UnsafeMutableRawBufferPointer) -> Bool { false }
-  mutating func discardRecord() {}
+
+  func flush() -> Bool {
+    flushes += 1
+    return true
+  }
 }
 
 /// Slot volumes that hold nothing: the round's train is asked for whole.
@@ -609,6 +613,42 @@ struct BenchDownloadAuthority: TrainAuthority {
   func securityFloor() -> UInt64 { 0 }
 }
 
+// A record replacement is one 280-byte journaled write, its digest and
+// two slot reads only when a run of the service begins; the cost is constant
+// as generations accumulate because only the newest generation is compared.
+do {
+  let staging = UnsafeMutableRawBufferPointer.allocate(byteCount: 4096, alignment: 4096)
+  let file = UnsafeMutableRawBufferPointer.allocate(
+    byteCount: trainDownloadBackingBytes(stagedBytes: staging.count), alignment: 4096)
+  let record = UnsafeMutableRawBufferPointer.allocate(
+    byteCount: trainDownloadCheckpointBytes, alignment: 8)
+  let backing = BenchDownloadBacking(bytes: file)
+  measure("download record journal replacement", units: 1000, unit: "write") {
+    var store = JournaledTrainDownloadStore(staging: staging, backing: backing)
+    var written: UInt64 = 0
+    for i in 0..<1000 {
+      record[0] = UInt8(i)
+      precondition(store.storeRecord(UnsafeRawBufferPointer(record)))
+      written += 1
+    }
+    return written
+  }
+  // A run of the service reads both slots once and continues from the newer
+  // whole generation; that cost does not grow with the generation count.
+  measure("download record journal continuation", units: 1000, unit: "restart") {
+    var continued: UInt64 = 0
+    for _ in 0..<1000 {
+      var next = JournaledTrainDownloadStore(staging: staging, backing: backing)
+      precondition(next.loadRecord(into: record))
+      continued += 1
+    }
+    return continued
+  }
+  record.deallocate()
+  file.deallocate()
+  staging.deallocate()
+}
+
 for megabytes in [8, 256] {
   let half = megabytes << 19
   let payload = UnsafeMutableRawBufferPointer.allocate(byteCount: 2 * half, alignment: 4096)
@@ -713,7 +753,8 @@ for megabytes in [8, 256] {
   // download's plus one copy to the store, at either size, and the cost of
   // an interval does not depend on how many came before it.
   do {
-    let file = UnsafeMutableRawBufferPointer.allocate(byteCount: staging.count, alignment: 4096)
+    let file = UnsafeMutableRawBufferPointer.allocate(
+      byteCount: trainDownloadBackingBytes(stagedBytes: staging.count), alignment: 4096)
     let record = UnsafeMutableRawBufferPointer.allocate(
       byteCount: trainDownloadCheckpointBytes, alignment: 8)
     measure(
@@ -724,7 +765,8 @@ for megabytes in [8, 256] {
         manifest: encoded, signature: [UInt8](repeating: 1, count: 64), payload: whole,
         bootSetSize: half, bootSetSignature: detached)
       var download = TrainDownload(staging: staging)!
-      var store = BenchDownloadStore(memory: staging, file: file)
+      var store = JournaledTrainDownloadStore(
+        staging: staging, backing: BenchDownloadBacking(bytes: file))
       var system = running
       var volumes = BenchNoVolumes()
       var bootSets = BenchBootSets(archive: [], signature: [])
@@ -737,8 +779,8 @@ for megabytes in [8, 256] {
         bootSets: &bootSets, slots: &slots, live: &live, platform: &platform, chunk: 65536,
         interval: 1 << 20, refetches: 0)
       precondition(end == .finished(.refused(.bootSetSignature)))
-      precondition(store.records >= megabytes && store.stored >= 2 * half)
-      return UInt64(store.records)
+      precondition(store.backing.records >= megabytes && store.backing.stored >= 2 * half)
+      return UInt64(store.backing.records)
     }
     record.deallocate()
     file.deallocate()

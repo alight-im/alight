@@ -4,6 +4,8 @@ The [TRFS v1 format](TRFS.md) defines native snapshot volumes. `TrfsVolume` uses
 
 Authentication is inside TRFS: `TrfsSHA256` is a fixed-storage, non-allocating FIPS 180-4 implementation used for every anchor and reference. `TrfsMedia` only reads, writes and flushes sectors, writes an anchor durably and passes on an advisory discard; encrypted-media transports additionally erase their private staging pins. Neither block media nor a driver chooses or supplies the digest primitive.
 
+`external-reference/tools/trfs_ref.py` is a dependency-free second implementation of the format's read side. It authenticates anchors, records and data references, validates the index tree, replays the chain (including directory hash-key gap markers, truncate barriers and reserved extents) and requires index and chain answers to be equal. `ReferenceLayoutTests` writes a volume through `TrfsVolume` with clones, truncation, rename, unlink, a sparse EOF, a reservation and enough long names to split leaves into an internal index node, then requires that checker to accept the exact pinned root, reject another root and reject a corrupted chain sector. This is a second reading of TRFS v1, not yet an independently produced writer or corpus.
+
 Run only filtered package tests on the host. For Embedded Swift object-only checks, run `sh tests/XtsProfile/check.sh` and `sh tests/EarlyRootProfile/check.sh` (with `SWIFTC` set when the desired compiler is not first on `PATH`). Host tests and cross-compiled objects do not demonstrate a booted Tarwin kernel.
 
 Build the virtio driver's BlockQTest in release mode. From its package directory,

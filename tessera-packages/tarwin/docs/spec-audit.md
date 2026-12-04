@@ -9614,7 +9614,7 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   behind those tests is the test board's, not an IOMMU.
   Narrowed by DV-107: `IommuDma`
   (`kernel/Sources/TarwinDeviceKernel/IommuDma.swift`) is a
-  `DeviceDmaHardware` over any of the four backends through
+  `DeviceDmaHardware` over a backend through
   `DmaTranslation` (`Sources/TarwinDevice/DmaTranslation.swift`), with
   `IommuDomains` holding a domain per group and `IommuTeardown` blocking
   the group's requesters after reset. The device calls now run over the
@@ -9623,10 +9623,9 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   (`kernel/Tests/TarwinDeviceKernelTests/IommuDmaTests.swift`); each
   backend's adapter is checked against its own emulated walk
   (`testServesTheKernelDmaPathAsATranslation` in
-  `tests/TarwinDeviceTests/{Smmuv3,VtdScalable,AmdVi,RiscvIommu}.swift`).
+  `tests/TarwinDeviceTests/{Smmuv3,Vtd,VtdScalable,AmdVi,RiscvIommu}.swift`).
   Still open here: `DmaMemoryPins`, the boundary to `tarwin-mm`, has no
-  conformer outside tests; legacy-mode VT-d (`VtdDomain`) has no
-  `DmaTranslation` adapter; and no kernel composes any of it.
+  conformer outside tests, and no kernel composes any of the backends.
   Narrowed by DV-099: the slot carries its `Interrupt` objects;
   `KernelDeviceContext` conforms to `InterruptsCallContext` and
   `InterruptCallContext`, so `DeviceSlot.interrupts`,
