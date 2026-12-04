@@ -410,6 +410,9 @@ private func putTransportRegister64(_ value: UInt64, at offset: Int, into regist
   #expect(published)
   #expect(reply("qThreadStopInfo1") == "T05thread:1;")
   #expect(reply("qThreadStopInfo2") == "T05thread:2;")
+  // The machine-wide halt answer still carries the machine's exact cause,
+  // but with no invented thread owner.
+  #expect(reply("?") == "T05swbreak:;")
 }
 
 @Test func detachWhileRunningClosesAndPerformsExactlyOneCloseoutResume() {

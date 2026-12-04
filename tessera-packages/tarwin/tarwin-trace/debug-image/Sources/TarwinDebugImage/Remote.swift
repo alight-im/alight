@@ -130,15 +130,17 @@ public struct RemoteStop {
   }
 
   /// The processor a machine-wide `?` halt answer may name. Exact trap
-  /// evidence chooses its owner; generic or machine-wide stops keep the
-  /// debugger's current processor. An unowned exact cause on a
-  /// multiprocessor target has no owner to choose and also keeps it.
-  func stopReportThread(currentThread: UInt64) -> UInt64 {
+  /// evidence chooses its owner when one is known; on a one-processor target
+  /// an omitted owner is its only processor. No processor is invented for an
+  /// unowned exact cause on a multiprocessor target, while generic or
+  /// machine-wide stops keep the debugger's current processor.
+  func stopReportThread(currentThread: UInt64, threadCount: UInt64) -> UInt64 {
     switch stopCause {
     case .interrupt, .trap:
       return currentThread
     default:
-      return stopThread == 0 ? currentThread : stopThread
+      if stopThread != 0 { return stopThread }
+      return threadCount == 1 ? currentThread : 0
     }
   }
 

@@ -397,10 +397,11 @@ public func handleDebugPacket(
   }
   if !session.stopped { return .ignored }
   if command == 63 && n == 1 {  // ?
-    let reportThread = session.stopReportThread(currentThread: currentThread)
+    let reportThread = session.stopReportThread(
+      currentThread: currentThread, threadCount: threadCount)
     replyStop(
       thread: threadCount > 1 ? reportThread : 0,
-      cause: session.stopCause(for: reportThread, threadCount: threadCount),
+      cause: session.stopCause,
       targetArchitecture: reportThread == currentThread ? targetArchitecture : nil,
       registerBytes: registerBytes,
       getRegisterByte: getRegisterByte, registerSpan: registerSpan, send)
