@@ -138,6 +138,11 @@ extension ServerVolume {
   {
     bytes.withUnsafeBytes { write(node, at: offset, from: $0) }
   }
+  mutating func hardLink(_ node: UInt64, _ directory: UInt64, _ name: String)
+    -> ServerVolumeError?
+  {
+    Array(name.utf8).withUnsafeBytes { link(node, into: directory, name: $0) }
+  }
   mutating func get(_ node: UInt64, _ offset: UInt64, _ count: Int) -> [UInt8]? {
     var bytes = [UInt8](repeating: 0xEE, count: count)
     let done = bytes.withUnsafeMutableBytes { read(node, at: offset, into: $0) }
@@ -235,6 +240,58 @@ final class ServerVolumeTests: XCTestCase {
     XCTAssertNil(Array("moved".utf8).withUnsafeBytes { volume.remove(from: sub, name: $0) })
     XCTAssertNil(Array("sub".utf8).withUnsafeBytes { volume.remove(from: docs, name: $0) })
     XCTAssertEqual(volume.find("docs/sub"), .notFound)
+    XCTAssertEqual(mount.link.refused, 0)
+  }
+
+  func testHardLinksCrossTheServerRing() throws {
+    var volume = mount.mount(dir)
+    let docs = try XCTUnwrap(volume.node("docs"))
+    guard case .found(let file) = volume.find("docs/a.txt") else { return XCTFail() }
+    XCTAssertNil(volume.hardLink(file.node, docs, "copy.txt"))
+    let copy = try XCTUnwrap(volume.node("docs/copy.txt"))
+    XCTAssertEqual(try volume.put(copy, 0, Array("ALPHA".utf8)).get(), 5)
+    XCTAssertEqual(volume.get(file.node, 0, 8), Array("ALPHA".utf8))
+    XCTAssertEqual(volume.hardLink(file.node, docs, "copy.txt"), .status(.exists))
+    XCTAssertEqual(volume.hardLink(docs, docs, "dircopy"), .status(.invalid))
+    XCTAssertEqual(volume.hardLink(file.node, docs, "bad/name"), .invalid)
+    XCTAssertEqual(readFile(dir + "/docs/copy.txt"), "ALPHA")
+    XCTAssertEqual(mount.link.refused, 0)
+    XCTAssertFalse(volume.lost)
+  }
+
+  /// A hard-link create/remove cycle is the same two requests and bounded
+  /// staging however much the volume already holds.
+  func testHardLinkCostDoesNotGrowWithTheFolderOrItsHistory() throws {
+    var volume = mount.mount(dir)
+    guard case .found(let file) = volume.find("docs/a.txt") else { return XCTFail() }
+    func removeBenchLink() -> ServerVolumeError? {
+      Array("benchlink".utf8).withUnsafeBytes { volume.remove(from: volume.root, name: $0) }
+    }
+    XCTAssertNil(volume.hardLink(file.node, volume.root, "benchlink"))
+    XCTAssertNil(removeBenchLink())
+    func round(_ count: Int) -> (time: UInt64, requests: UInt64) {
+      let before = volume.requests
+      let start = nanoseconds()
+      for _ in 0..<count {
+        if volume.hardLink(file.node, volume.root, "benchlink") != nil
+          || removeBenchLink() != nil
+        {
+          XCTFail("the measured hard-link cycle failed")
+          return (0, 0)
+        }
+      }
+      let spent = nanoseconds() - start
+      return (spent / UInt64(count), volume.requests - before)
+    }
+    let early = round(400)
+    for index in 0..<2_000 { _ = try volume.make(volume.root, "linkfill\(index)").get() }
+    for _ in 0..<2_000 { _ = volume.find("docs/a.txt") }
+    let late = round(400)
+    print(
+      "server volume hard-link cycle: \(early.time) ns early, \(late.time) ns after 2000 files "
+        + "and 2000 calls, \(late.requests / 400) requests each")
+    XCTAssertEqual(late.requests, early.requests)
+    XCTAssertEqual(late.requests, 800, "one link and one remove request per cycle")
     XCTAssertEqual(mount.link.refused, 0)
   }
 

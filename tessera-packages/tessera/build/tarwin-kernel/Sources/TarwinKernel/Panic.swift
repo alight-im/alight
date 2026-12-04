@@ -267,6 +267,10 @@ public func panicPlatformRequestStop(_ cpu: UInt32) {
     if processorIsOnline(Int(cpu)), Int(cpu) != currentProcessorIndex() {
       archRequestStop(Int(cpu))
     }
+  #elseif arch(x86_64)
+    // The NMI broadcast reaches every other processor however it masked
+    // interrupts; it carries no vector, so no target is named.
+    if processorIsOnline(Int(cpu)), Int(cpu) != currentProcessorIndex() { archRequestStop() }
   #endif
 }
 

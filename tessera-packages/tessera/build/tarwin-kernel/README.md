@@ -145,9 +145,11 @@ What is not composed yet:
   every processor, and what it withdraws is removed from every processor's
   cached translations (IM-042). Remote calls and large-range translation
   shootdown are composed on x64 too — INVLPGB/TLBSYNC where the machine has
-  them, fixed x2APIC vectors otherwise — but secondary processors start on
-  aarch64 and rv64 alone: on x64 (INIT-SIPI-SIPI, the ACPI wakeup mailbox)
-  the kernel still runs on the boot processor alone (IM-039, IM-043).
+  them, fixed x2APIC vectors otherwise. Secondary processors start on all
+  three architectures: on x64 the inventory is the firmware's ACPI tables
+  (IM-050) and the start is INIT-SIPI-SIPI through a copied real-mode
+  trampoline and a per-start secondary page-table root (IM-051, IM-052);
+  the ACPI wakeup mailbox is not composed.
 - On aarch64 the heap is tagged when MTE is machine-wide: processors
   publish their own feature evidence before the heap exists, every CPU
   programs the tagged translation controls and synchronous checking, and
@@ -158,8 +160,9 @@ What is not composed yet:
   other job exists yet.
 - Thread shadow-stack storage carries the mandatory x64 CET and rv64
   Zicfiss leaf encodings. The x64 boot CPU activates supervisor CET over
-  the first thread's storage before scheduling; x64 secondary processors
-  are not started. aarch64 GCS, an optional machine-wide feature, is not
+  the first thread's storage before scheduling, and an x64 secondary's
+  trampoline activates it before the processor's first upper-half
+  instruction. aarch64 GCS, an optional machine-wide feature, is not
   composed; there the storage remains ordinary data and unused.
 - The kernel log and trace rings (§28.1, §28.2) have no logger or trace
   service reading them. Trace
@@ -168,4 +171,4 @@ What is not composed yet:
   in RAM only. On x64 the reset does not use the ACPI reset register, and
   the record's time is zero where CPUID does not state the TSC frequency.
 
-Decisions: IM-011 to IM-048 in `../../../tarwin/docs/decisions.md`.
+Decisions: IM-011 to IM-052 in `../../../tarwin/docs/decisions.md`.

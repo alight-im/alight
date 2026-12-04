@@ -446,6 +446,21 @@ public struct ServerVolume<Link: FsServerLink>: ~Copyable {
     return nil
   }
 
+  /// Give the regular file `node` the additional name `name` in
+  /// `destination` (decision ST-082). The server answers unsupported when
+  /// its format has no hard links.
+  public mutating func link(
+    _ node: UInt64, into destination: UInt64, name: UnsafeRawBufferPointer
+  ) -> ServerVolumeError? {
+    guard destination != 0, stage(name) else { return .invalid }
+    if case .failure(let error) = call(
+      .link, node: node, other: destination, sent: name.count)
+    {
+      return error
+    }
+    return nil
+  }
+
   // MARK: Data
 
   /// Read from `offset` of the file `node` into `bytes`; short only at the

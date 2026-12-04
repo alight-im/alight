@@ -142,8 +142,21 @@ enum AML {
       + string(parameter) + data
   }
   static func unload(_ handle: Code) -> Code { [0x5b, 0x2a] + handle }
+  static func mutex(_ name: String, syncLevel: UInt8 = 0) -> Code {
+    [0x5b, 0x01] + path(name) + [syncLevel]
+  }
+  static func event(_ name: String) -> Code { [0x5b, 0x02] + path(name) }
   static func stall(_ microseconds: UInt64) -> Code { [0x5b, 0x21] + integer(microseconds) }
   static func sleep(_ milliseconds: UInt64) -> Code { [0x5b, 0x22] + integer(milliseconds) }
+  static func acquire(_ object: Code, timeout: UInt16 = 0xffff) -> Code {
+    [0x5b, 0x23] + object + [UInt8(timeout & 0xff), UInt8(timeout >> 8)]
+  }
+  static func signal(_ object: Code) -> Code { [0x5b, 0x24] + object }
+  static func wait(_ object: Code, timeout: UInt64) -> Code {
+    [0x5b, 0x25] + object + integer(timeout)
+  }
+  static func reset(_ object: Code) -> Code { [0x5b, 0x26] + object }
+  static func release(_ object: Code) -> Code { [0x5b, 0x27] + object }
   static let timer: Code = [0x5b, 0x33]
   static func fromBCD(_ value: Code, _ place: Code = nowhere) -> Code {
     [0x5b, 0x28] + value + place
