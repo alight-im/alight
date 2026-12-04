@@ -432,7 +432,7 @@ final class RemovalSequencingTests: XCTestCase {
 
   func testRemovalBatchRejectsDuplicateRootsAndEmptyScriptsFinishImmediately() {
     let empty = HardwareRemovalPlan(root: 99, ordering: .orderly, script: [])
-    let batch = try! XCTUnwrap(HardwareRemovalBatchExecution(removals: [empty]))
+    var batch = try! XCTUnwrap(HardwareRemovalBatchExecution(removals: [empty]))
     XCTAssertTrue(batch.finished)
     XCTAssertEqual(batch.start(), [])
     XCTAssertNil(
