@@ -28,9 +28,11 @@ private func linuxFRemoveXattr(_ fd: Int32, _ name: UnsafePointer<CChar>) -> Int
 /// Request shapes beyond the read-only set: `create` takes the name as input
 /// and the kind in `offset` (1 file, 2 directory) and returns the new node;
 /// `remove` takes the name; `rename` takes `old 0x00 new` from directory
-/// `node` to directory `other`; `symbolicLink` takes `name 0x00 target` and
-/// returns the new node; `setAttributes` sets the file size to `offset`;
-/// `statFileSystem` returns the fixed 64-byte `FsVolumeStatistics`.
+/// `node` to directory `other`; `link` takes the new name, links the regular
+/// file `node` into directory `other` and returns nothing; `symbolicLink`
+/// takes `name 0x00 target` and returns the new node; `setAttributes` sets
+/// the file size to `offset`; `statFileSystem` returns the fixed 64-byte
+/// `FsVolumeStatistics`.
 public final class HostFolderVolume: @unchecked Sendable {
   public static let root: UInt64 = 1
   public let readOnly: Bool
@@ -314,7 +316,7 @@ public final class HostFolderVolume: @unchecked Sendable {
       }
       return (.ok, UInt32(bytes.count))
     }
-    let mutating: Set<FsOp> = [.write, .setAttributes, .create, .remove, .rename, .symbolicLink, .setXattr, .removeXattr]
+    let mutating: Set<FsOp> = [.write, .setAttributes, .create, .remove, .rename, .link, .symbolicLink, .setXattr, .removeXattr]
     if readOnly && mutating.contains(r.op) { return (.readOnly, 0) }
 
     switch r.op {
@@ -410,6 +412,39 @@ public final class HostFolderVolume: @unchecked Sendable {
       }
       guard ok else { return (Self.status(errno), 0) }
       return reply(le(id(for: path + [n])))
+
+    case .link:
+      // Input is the exact new name. `node` is the existing regular file
+      // and `other` its destination directory; both are already volume-local
+      // capabilities. The final source is statted without following a link,
+      // and linkat is never given AT_SYMLINK_FOLLOW.
+      guard r.output == 0, r.offset == 0, let destination = self.path(r.other) else {
+        return (.invalid, 0)
+      }
+      guard let n = name() else { return (.denied, 0) }
+      guard Self.validName(n) else { return (.invalid, 0) }
+      guard let source = lstat(path) else { return (Self.status(errno), 0) }
+      guard Self.kind(source).file else { return (.invalid, 0) }
+      guard let directory = lstat(destination) else { return (Self.status(errno), 0) }
+      guard Self.kind(directory).dir else { return (.notDirectory, 0) }
+      let sourceDirectory = openDir(path.dropLast())
+      let destinationDirectory = openDir(destination[...])
+      defer {
+        if sourceDirectory >= 0 { close(sourceDirectory) }
+        if destinationDirectory >= 0 { close(destinationDirectory) }
+      }
+      guard sourceDirectory >= 0, destinationDirectory >= 0 else {
+        return (Self.status(errno), 0)
+      }
+      guard let sourceName = path.last else { return (.invalid, 0) }
+      let rc = Self.cstr(sourceName) { sourceBytes in
+        Self.cstr(n) { newBytes in
+          linkat(sourceDirectory, sourceBytes, destinationDirectory, newBytes, 0)
+        }
+      }
+      guard rc == 0 else { return (Self.status(errno), 0) }
+      _ = id(for: destination + [n])
+      return (.ok, 0)
 
     case .symbolicLink:
       // Input is the exact byte shape `name 0x00 target`. The target is not

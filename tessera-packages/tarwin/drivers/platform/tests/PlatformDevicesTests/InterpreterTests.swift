@@ -382,6 +382,128 @@ final class InterpreterTests: XCTestCase {
     XCTAssertEqual(timeless.evaluate("\\NOW_"), .failure(.unsupported(opcode: 0x5b33)))
   }
 
+  func testEventsCountSignalsAndWaitsFailClosed() {
+    let host = MemoryHost()
+    let event = AML.path("EVT0")
+    let namespace = loaded(
+      [
+        AML.event("EVT0"),
+        AML.method("SIG2", [AML.signal(event), AML.signal(event), AML.return(AML.integer(0))]),
+        AML.method("WTIN", [AML.return(AML.wait(event, timeout: 0xffff))]),
+        AML.method("WT3_", [AML.return(AML.wait(event, timeout: 3))]),
+        AML.method(
+          "RSTW",
+          [AML.signal(event), AML.signal(event), AML.reset(event),
+            AML.return(AML.wait(event, timeout: 0))]),
+        AML.method(
+          "THRU", arguments: 1,
+          [AML.signal(AML.argument(0)), AML.return(AML.wait(AML.argument(0), timeout: 0xffff))]),
+      ], host: host)
+
+    // An unsignaled finite wait is a timeout after the requested real time;
+    // an unsignaled infinite wait can never complete in one AML thread.
+    XCTAssertEqual(integer(namespace, "\\WT3_"), UInt64.max)
+    XCTAssertEqual(host.waits, [3_000])
+    XCTAssertEqual(namespace.evaluate("\\WTIN"), .failure(.wouldBlock))
+    XCTAssertEqual(host.waits, [3_000])
+
+    // Events are counting semaphores: two signals satisfy two waits.
+    XCTAssertEqual(integer(namespace, "\\SIG2"), 0)
+    XCTAssertEqual(integer(namespace, "\\WTIN"), 0)
+    XCTAssertEqual(integer(namespace, "\\WTIN"), 0)
+    XCTAssertEqual(namespace.evaluate("\\WTIN"), .failure(.wouldBlock))
+
+    // Reset discards pending signals, and a zero timeout is only a poll.
+    XCTAssertEqual(integer(namespace, "\\RSTW"), UInt64.max)
+    XCTAssertEqual(host.waits, [3_000])
+
+    // A synchronization object passed by reference is the same object.
+    XCTAssertEqual(integer(namespace, "\\THRU", [.reference(.name("\\EVT0"))]), 0)
+  }
+
+  func testMutexesCountAcquisitionAndRefuseUnbalancedRelease() {
+    let mutex = AML.path("MTX0")
+    let namespace = loaded([
+      AML.mutex("MTX0", syncLevel: 3),
+      AML.method(
+        "GOOD",
+        [
+          AML.store(AML.acquire(mutex), AML.local(0)),
+          AML.store(AML.acquire(mutex), AML.local(1)),
+          AML.release(mutex),
+          AML.release(mutex),
+          AML.return(AML.add(AML.local(0), AML.local(1))),
+        ]),
+      AML.method("BAD_", [AML.release(mutex), AML.return(AML.integer(1))]),
+      AML.method(
+        "THRU", arguments: 1,
+        [
+          AML.store(AML.acquire(AML.argument(0)), AML.local(0)),
+          AML.release(AML.argument(0)),
+          AML.return(AML.local(0)),
+        ]),
+    ])
+
+    // Recursive acquisition succeeds while the object is held, and both
+    // balanced releases leave it available.
+    XCTAssertEqual(integer(namespace, "\\GOOD"), 0)
+    XCTAssertEqual(integer(namespace, "\\GOOD"), 0)
+    XCTAssertEqual(namespace.evaluate("\\BAD_"), .failure(.mutex))
+    XCTAssertEqual(integer(namespace, "\\THRU", [.reference(.name("\\MTX0"))]), 0)
+  }
+
+  func testMutexSyncLevelsOrderAndInterpreterExitReleases() {
+    let low = AML.path("LOW0")
+    let high = AML.path("HGH0")
+    let first = AML.path("SMA0")
+    let second = AML.path("SMB0")
+    let namespace = loaded([
+      AML.mutex("LOW0", syncLevel: 1),
+      AML.mutex("HGH0", syncLevel: 2),
+      AML.mutex("SMA0", syncLevel: 1),
+      AML.mutex("SMB0", syncLevel: 1),
+      AML.method(
+        "ORD_",
+        [
+          AML.store(AML.acquire(high), AML.local(0)),
+          AML.store(AML.acquire(low), AML.local(1)),
+          AML.return(AML.integer(0)),
+        ]),
+      AML.method(
+        "SAME",
+        [
+          AML.store(AML.acquire(first), AML.local(0)),
+          AML.store(AML.acquire(second), AML.local(1)),
+          AML.release(first),
+          AML.release(second),
+          AML.return(AML.add(AML.local(0), AML.local(1))),
+        ]),
+      AML.method("ACQH", [AML.store(AML.acquire(high), AML.local(0)), AML.return(AML.local(0))]),
+      AML.method("RELH", [AML.release(high), AML.return(AML.integer(0))]),
+      AML.method(
+        "BOTH",
+        [
+          AML.store(AML.call("ACQH"), AML.local(0)),
+          AML.store(AML.call("RELH"), AML.local(1)),
+          AML.return(AML.add(AML.local(0), AML.local(1))),
+        ]),
+    ])
+
+    // Holding level 2 forbids acquiring level 1, even though only one thread
+    // exists. The failed evaluation's force-release leaves later work usable.
+    XCTAssertEqual(namespace.evaluate("\\ORD_"), .failure(.mutex))
+    XCTAssertEqual(integer(namespace, "\\SAME"), 0)
+
+    // Nested methods are one AML thread, so one may acquire and another may
+    // release under the same public evaluation.
+    XCTAssertEqual(integer(namespace, "\\BOTH"), 0)
+
+    // A public evaluation leaving the interpreter force-releases what it
+    // forgot; the next evaluation is a new thread and cannot release it.
+    XCTAssertEqual(integer(namespace, "\\ACQH"), 0)
+    XCTAssertEqual(namespace.evaluate("\\RELH"), .failure(.mutex))
+  }
+
   func testTheHostAnswersInterfaceQueries() {
     let host = MemoryHost()
     host.interfaces = ["Windows 2015"]

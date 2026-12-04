@@ -176,7 +176,9 @@ rescan, and a server overflow rescans every Watch of the mount.
 
 Tests: `hosted/trfs-hosted/tests/TRFSHostedTests/ServerVolumeTests.swift`
 drives a real folder through the host-folder server, whose regular files,
-directories and granted root carry A.5 extended attributes (ST-081);
+directories and granted root carry A.5 extended attributes (ST-081) and
+whose regular files can be hard-linked into a directory of the grant
+(ST-082);
 `kernel/Tests/TRFSKernelTests/ServerVolumeCallTests.swift` drives the system
 calls against an in-memory server, including server-originated events and
 overflows at the `Watch.read` surface, and

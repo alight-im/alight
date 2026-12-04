@@ -1715,7 +1715,7 @@ and 34), 12860 (the aarch64 GIC discovers its extended PPI
 implementation, `extendedPPI` in `GICv3.swift`; section 18), 12870
 (scheduler work-interval boosts connected, `WorkIntervals.swift`;
 section 12.4), 12874 (probe text carries its forward-edge hardening,
-proven from the machine code, PR-053; section 27.4 rule 1, the clause
+proven from the machine code, PR-056; section 27.4 rule 1, the clause
 it cites), 12887, 12906 and 12913 (central decision-record
 administration; section 38), 12893 (the end-to-end runner snapshots
 long-running scenario trees; section 34), 12899 (sleeping locks
@@ -1747,7 +1747,7 @@ section 8.1 rule 2's general-purpose-registers-only rule proven from
 the linked image), 12950 and 12962 (the loader's late TLS
 initialization scaled; section 7 — the same change landed twice, see
 the defect below), 12956 (the probe landing-pad audit proves the
-exact indirectly callable surface, PR-053; section 27.4 rule 1), 12969
+exact indirectly callable surface, PR-056; section 27.4 rule 1), 12969
 (watchdog entries exercised in the live panic probe; sections 30 and
 34), 12980 (the update HTTP train source fuzzed for fragmentation,
 truncation and faults, UP-040; sections 29 and 34), 12983 (encrypted

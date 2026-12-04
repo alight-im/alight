@@ -137,6 +137,82 @@ private func mapEntry(_ map: UnsafeRawPointer, _ index: Int) -> (base: UInt64, l
   )
 }
 
+#if arch(x86_64)
+  /// The end of a usable extent after the x64 start mechanism's reserved
+  /// frames are excised (IM-051). Each reservation is the last aligned
+  /// frame of its extent, so excision only ever shortens the extent at its
+  /// end; in one extent the trampoline's frame is the higher and clips
+  /// first. The donor accounting and the entries handed to the allocator
+  /// clip identically, so no extent both donates the metadata and feeds a
+  /// reserved frame to either.
+  private func x64ClippedEnd(start: UInt64, whole: UInt64, page: UInt64, table: KernelProcessorTable)
+    -> UInt64
+  {
+    var end = whole
+    if table.x64TrampolinePhysical != 0, table.x64TrampolinePhysical + page == end {
+      end -= page
+    }
+    if table.x64SecondaryRootPhysical != 0, table.x64SecondaryRootPhysical + page == end {
+      end -= page
+    }
+    return end
+  }
+
+  /// The clip applied to a possibly already shortened extent in the entries
+  /// loop: `length` is the extent's length after the donor and zero-frame
+  /// adjustments, and the answer is where it ends without the reservations.
+  private func x64ClippedExtentEnd(base: UInt64, length: UInt64, page: UInt64, table: KernelProcessorTable)
+    -> UInt64
+  {
+    let start = max((base + page - 1) & ~(page - 1), page)
+    let whole = (base + length) & ~(page - 1)
+    guard start < whole else { return base }
+    let end = x64ClippedEnd(start: start, whole: whole, page: page, table: table)
+    return max(end, base)
+  }
+
+  /// Choose the x64 start mechanism's frames (IM-051): the real-mode
+  /// trampoline below 1 MiB and the secondary page-table root below 4 GiB,
+  /// each the last aligned frame of a usable extent ending at or below its
+  /// limit, and never the same frame. Where the only frame low enough for
+  /// the root is the trampoline's own, the root is the frame below it in
+  /// the same extent. A machine without either degrades to its boot
+  /// processor: the fields stay zero and enumeration finds one processor.
+  private func selectX64StartFrames(
+    map: UnsafeRawPointer, count: Int, page: UInt64, into table: inout KernelProcessorTable
+  ) {
+    var trampoline: UInt64 = 0
+    var trampolineStart: UInt64 = 0
+    var root: UInt64 = 0
+    for index in 0..<count {
+      let entry = mapEntry(map, index)
+      guard entry.kind == PhysicalMemoryMapKind.usable.rawValue else { continue }
+      let start = max((entry.base + page - 1) & ~(page - 1), page)
+      let end = (entry.base + entry.length) & ~(page - 1)
+      guard start < end else { continue }
+      if end <= 1 << 20, end - page >= start, end - page > trampoline {
+        trampoline = end - page
+        trampolineStart = start
+      }
+      if end <= UInt64(4) << 30, end - page >= start, end - page > root {
+        root = end - page
+      }
+    }
+    if root == trampoline {
+      // The frame low enough for both is one: the root takes the frame
+      // below it when the trampoline's own extent holds a second frame
+      // there, and the machine degrades when it does not.
+      if trampoline >= page, trampoline - page >= trampolineStart {
+        root = trampoline - page
+      } else {
+        root = 0
+      }
+    }
+    table.x64TrampolinePhysical = trampoline
+    table.x64SecondaryRootPhysical = root
+  }
+#endif
+
 /// Hand the memory map to the page allocator and record the kernel half's
 /// regions. Nil refuses the boot: a map the memory manager does not accept,
 /// usable memory that overlaps what the boot chain placed, or no extent
@@ -149,16 +225,27 @@ func establishKernelMemory(
   let leafBytes = page * 64
   // Processors are enumerated first: everything below that is per processor
   // is sized for the count.
+  guard let mapVirtual = layout.directMapAddress(physical: info.mapAddress),
+    let map = UnsafeRawPointer(bitPattern: UInt(mapVirtual)), info.mapCount <= UInt64(Int32.max)
+  else { return nil }
+  let count = Int(info.mapCount)
   var table = KernelProcessorTable()
-  #if arch(arm64) || arch(riscv64)
+  #if arch(x86_64)
+    // x64's start mechanism needs a real-mode trampoline frame below 1 MiB
+    // and a secondary page-table root below 4 GiB (IM-051). Choose both
+    // before anything is sized: each is the last aligned frame of a usable
+    // extent ending at or below its limit, so excising it only ever
+    // shortens an extent at its end. A machine without either degrades to
+    // its boot processor.
+    selectX64StartFrames(map: map, count: count, page: page, into: &table)
+  #endif
+  #if arch(arm64) || arch(riscv64) || arch(x86_64)
     archEnumerateProcessors(info: info, layout: layout, into: &table)
   #endif
   let processors = table.count
-  guard let mapVirtual = layout.directMapAddress(physical: info.mapAddress),
-    let map = UnsafeRawPointer(bitPattern: UInt(mapVirtual)), info.mapCount <= UInt64(Int32.max),
+  guard
     let availabilityWords = PerCPUBuddySet.availabilityWordCount(cpuCount: processors)
   else { return nil }
-  let count = Int(info.mapCount)
 
   // What the boot chain placed is never the allocator's, whatever the map
   // says about it; and the frame at address zero is never handed out, so
@@ -178,7 +265,10 @@ func establishKernelMemory(
       !overlaps(entry.base, end, info.bootSet, info.bootSetSize)
     else { return nil }
     let start = max((entry.base + page - 1) & ~(page - 1), page)
-    let whole = end & ~(page - 1)
+    var whole = end & ~(page - 1)
+    #if arch(x86_64)
+      whole = x64ClippedEnd(start: start, whole: whole, page: page, table: table)
+    #endif
     guard start < whole else { continue }
     leafBound += Int((whole - start) / leafBytes) + 2
     if whole - start >= donorBytes {
@@ -208,7 +298,12 @@ func establishKernelMemory(
   // The donor keeps at least one leaf for the allocator.
   guard needed <= donorBytes, donorBytes - needed >= leafBytes else { return nil }
   let donorEntry = mapEntry(map, donor)
-  let metadataEnd = (donorEntry.base + donorEntry.length) & ~(page - 1)
+  var metadataEnd = (donorEntry.base + donorEntry.length) & ~(page - 1)
+  #if arch(x86_64)
+    metadataEnd = x64ClippedEnd(
+      start: max((donorEntry.base + page - 1) & ~(page - 1), page), whole: metadataEnd,
+      page: page, table: table)
+  #endif
   let metadataStart = metadataEnd - needed
   guard let metadataVirtual = layout.directMapAddress(physical: metadataStart),
     let metadata = UnsafeMutableRawPointer(bitPattern: UInt(metadataVirtual))
@@ -247,6 +342,13 @@ func establishKernelMemory(
         base += skipped
         length -= skipped
       }
+      #if arch(x86_64)
+        // The start mechanism's frames are never the allocator's (IM-051):
+        // the same end-clip the donor accounting used.
+        let clipped = x64ClippedExtentEnd(
+          base: base, length: length, page: page, table: table)
+        length = clipped &- base
+      #endif
     }
     if length == 0 {
       // Nothing of the entry is left: it stays in the map, in order, as

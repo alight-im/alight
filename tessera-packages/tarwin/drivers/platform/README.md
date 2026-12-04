@@ -77,8 +77,15 @@ and refuses writes; bank fields select their bank before every access;
 `Match` compares integers, strings and buffers as ACPICA does. `Stall` and
 `Sleep` wait through the machine host (`AMLHost.wait`), never disappear as a
 zero-length pause, and together have a bounded budget in one evaluation so
-firmware cannot suspend enumeration forever. Mutexes do not wait: evaluation
-is single-threaded.
+firmware cannot suspend enumeration forever. Events are counting objects:
+`Signal` adds a pending wakeup, `Reset` discards them, and `Wait` consumes one
+or times out after real time; because no other AML thread runs inside an
+evaluation, an infinite wait on an unsignaled event is refused instead of
+hanging. Mutexes count recursive acquisition by that one evaluation context,
+enforce ACPI's sync-level ordering even for recursive acquisition, preserve
+ordering when same-level mutexes are released out of order, and are
+force-released when the public evaluation or table load leaves the
+interpreter. Releasing an unheld or wrongly ordered mutex is an error.
 
 Fields behind a `Connection` reach their hardware through the host (decision
 PD-092). A field of a `GeneralPurposeIo` region is pins: its bits are the

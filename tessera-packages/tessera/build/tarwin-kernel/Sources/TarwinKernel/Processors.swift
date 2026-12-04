@@ -53,6 +53,28 @@ struct KernelProcessorTable {
   /// in a software-generated interrupt's target (GICD_TYPER.RSS).
   var rangeSelectors: UInt64 = 0
   var startPages = InlineArray<64, UInt64>(repeating: 0)
+  #if arch(x86_64)
+    /// The x64 start mechanism's frames, reserved at the memory stage
+    /// before the allocator saw the map: the real-mode trampoline frame
+    /// below 1 MiB and the secondary root frame below 4 GiB. Zero where no
+    /// suitable memory exists, which degrades the machine to its boot
+    /// processor (IM-051).
+    var x64TrampolinePhysical: UInt64 = 0
+    var x64SecondaryRootPhysical: UInt64 = 0
+    /// The frames of the secondary root's identity chain (PDPT, PD, PT),
+    /// allocated once while processors start and never handed back.
+    var x64IdentityTables = InlineArray<3, UInt64>(repeating: 0)
+    /// Each started processor's idle-thread ordinary stack top, exception
+    /// stack top and shadow token, by index: the trampoline hands the entry
+    /// only the processor's APIC identifier, so the start placement is kept
+    /// here for the processor to find itself.
+    var x64ThreadStackTops = InlineArray<64, UInt64>(repeating: 0)
+    var x64ExceptionStackTops = InlineArray<64, UInt64>(repeating: 0)
+    var x64ShadowTokens = InlineArray<64, UInt64>(repeating: 0)
+    /// The boot processor's feature snapshot, taken before processors
+    /// start; a started processor whose own differs never comes online.
+    var x64BootFeatures = InlineArray<36, UInt64>(repeating: 0)
+  #endif
   #if arch(arm64)
     /// The processor's own decoded evidence, written by that processor before
     /// it publishes `featureEvidence` in its scheduling state. Optional
@@ -83,17 +105,12 @@ struct ProcessorPlacement {
 /// in the per-CPU range. Zero before the processor has a block there.
 @_semantics("tarwin.context.any")
 func currentProcessorIndex() -> Int {
-  #if arch(arm64) || arch(riscv64)
-    guard let record = bootRecord(), let layout = record.pointee.layout else { return 0 }
-    let block = archControlBlock()
-    let base = layout.perCPUBase
-    guard block >= base, block - base < layout.perCPUBytes else { return 0 }
-    let index = Int((block - base) / perCPUSlotBytes)
-    return index < composedProcessorLimit ? index : 0
-  #else
-    // One processor is enumerated on this architecture.
-    return 0
-  #endif
+  guard let record = bootRecord(), let layout = record.pointee.layout else { return 0 }
+  let block = archControlBlock()
+  let base = layout.perCPUBase
+  guard block >= base, block - base < layout.perCPUBytes else { return 0 }
+  let index = Int((block - base) / perCPUSlotBytes)
+  return index < composedProcessorLimit ? index : 0
 }
 
 /// Whether processor `index` runs kernel code.
@@ -105,7 +122,7 @@ func processorIsOnline(_ index: Int) -> Bool {
   return memory.pointee.processors.online[index] != 0
 }
 
-#if arch(arm64) || arch(riscv64)
+#if arch(arm64) || arch(riscv64) || arch(x86_64)
   /// Stack-table owner of processor `index`'s idle stack: past every
   /// run-queue thread's (Scheduler.swift).
   private func idleStackOwner(_ index: Int) -> KernelStackOwner {
@@ -216,16 +233,6 @@ func processorIsOnline(_ index: Int) -> Bool {
       let memory = UnsafeMutablePointer<KernelMemory>(bitPattern: UInt(record.pointee.memory))
     else { return false }
     memory.pointee.processors.online[index] = 1
-    return true
-  }
-#else
-  /// This architecture's start is not composed: the boot processor is the
-  /// only one enumerated, and it is online.
-  func startSecondaryProcessors(_ record: UnsafeMutablePointer<BootRecord>) -> Bool {
-    guard let memory = UnsafeMutablePointer<KernelMemory>(bitPattern: UInt(record.pointee.memory)),
-      memory.pointee.processors.count == 1
-    else { return false }
-    memory.pointee.processors.online[0] = 1
     return true
   }
 #endif

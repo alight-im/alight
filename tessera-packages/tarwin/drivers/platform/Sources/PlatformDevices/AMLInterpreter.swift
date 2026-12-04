@@ -73,6 +73,14 @@ public final class AMLNamespace {
   /// the value of that `Store`.
   var transactionAnswer: AMLValue?
 
+  /// The one AML thread's mutex ordering state while the interpreter is
+  /// entered. The list is most-recently acquired first, matching ACPICA's
+  /// thread list; original levels are needed to restore ordering when several
+  /// mutexes share one sync level but are released out of order.
+  var currentMutexSyncLevel: UInt8 = 0
+  var acquiredMutexes: [String] = []
+  var mutexOriginalSyncLevels: [String: UInt8] = [:]
+
   public init(host: any AMLHost = AMLIsolatedHost()) {
     self.host = host
     objects["\\"] = .scope
@@ -80,7 +88,7 @@ public final class AMLNamespace {
     define("\\_OSI", .interfaceQuery)
     define("\\_OS_", .value(.string(Array("Microsoft Windows NT".utf8))))
     define("\\_REV", .value(.integer(2)))
-    define("\\_GL_", .mutex)
+    define("\\_GL_", .mutex(syncLevel: 0, held: 0))
   }
 
   // MARK: Public surface
@@ -90,6 +98,8 @@ public final class AMLNamespace {
   public func load(table: [UInt8]) -> Result<Void, AMLError> {
     steps = 0
     waitedMicroseconds = 0
+    forceReleaseMutexes()
+    defer { forceReleaseMutexes() }
     do throws(AMLError) {
       _ = try loadBlock(table, scope: "\\", depth: 0, anySignature: false)
       return .success(())
@@ -175,6 +185,8 @@ public final class AMLNamespace {
   public func evaluate(_ path: String, arguments: [AMLValue] = []) -> Result<AMLValue, AMLError> {
     steps = 0
     waitedMicroseconds = 0
+    forceReleaseMutexes()
+    defer { forceReleaseMutexes() }
     do throws(AMLError) {
       guard let object = lookup(path) else { throw AMLError.undefined(path) }
       switch object.object {
@@ -622,6 +634,63 @@ public final class AMLNamespace {
       }
       try write(container, inner, frame, convert: false)
     }
+  }
+
+  /// The namespace path a synchronization-object operand names. Passing the
+  /// object by reference through a local or argument is equivalent to naming
+  /// it; anything else is a type error.
+  private func objectPath(_ target: AMLTarget, _ frame: AMLFrame) throws(AMLError) -> String {
+    var current = target
+    for _ in 0..<8 {
+      switch current {
+      case .name(let path):
+        guard let found = lookup(path) else { throw .undefined(path) }
+        return found.path
+      case .local, .argument:
+        guard case .reference(let inner) = try read(current, frame) else { throw .type }
+        current = inner
+      case .none, .debug, .index:
+        throw .type
+      }
+    }
+    throw .limit
+  }
+
+  private func eventObject(_ target: AMLTarget, _ frame: AMLFrame) throws(AMLError) -> String {
+    let path = try objectPath(target, frame)
+    guard case .event = lookup(path)?.object else { throw .type }
+    return path
+  }
+
+  private func mutexObject(_ target: AMLTarget, _ frame: AMLFrame) throws(AMLError) -> String {
+    let path = try objectPath(target, frame)
+    guard case .mutex = lookup(path)?.object else { throw .type }
+    return path
+  }
+
+  /// Removes a first acquisition from the thread's list. As in ACPICA, the
+  /// original level of a mutex released out of order migrates to the next
+  /// older acquisition so the final release restores the right level.
+  private func unlinkMutex(_ path: String) {
+    guard let index = acquiredMutexes.firstIndex(of: path) else { return }
+    if index + 1 < acquiredMutexes.count, let original = mutexOriginalSyncLevels[path] {
+      mutexOriginalSyncLevels[acquiredMutexes[index + 1]] = original
+    }
+    acquiredMutexes.remove(at: index)
+    mutexOriginalSyncLevels[path] = nil
+  }
+
+  /// A thread that leaves the interpreter cannot keep firmware mutexes. This
+  /// is not a nested-method boundary: methods called under one public
+  /// evaluation intentionally share the same acquisition list.
+  private func forceReleaseMutexes() {
+    for path in acquiredMutexes {
+      guard case .mutex(let level, _) = objects[path] else { continue }
+      objects[path] = .mutex(syncLevel: level, held: 0)
+    }
+    acquiredMutexes = []
+    mutexOriginalSyncLevels = [:]
+    currentMutexSyncLevel = 0
   }
 
   // MARK: Fields
@@ -1552,10 +1621,10 @@ public final class AMLNamespace {
     switch opcode {
     case 0x01:
       let path = declared(try name(&code), frame.scope)
-      _ = try byte(&code)
-      try create(path, .mutex, frame)
+      let flags = try byte(&code)
+      try create(path, .mutex(syncLevel: flags & 0x0f, held: 0), frame)
     case 0x02:
-      try create(declared(try name(&code), frame.scope), .event, frame)
+      try create(declared(try name(&code), frame.scope), .event(pending: 0), frame)
     case 0x12:
       let source = try target(&code, frame, missing: true)
       let destination = try place(&code, frame)
@@ -1613,16 +1682,56 @@ public final class AMLNamespace {
       guard !overflow else { throw .limit }
       try wait(microseconds: microseconds)
     case 0x23:
-      _ = try place(&code, frame)
+      let path = try mutexObject(try place(&code, frame), frame)
       _ = try fixed(&code, 2)
+      guard case .mutex(let level, let held) = objects[path] else { throw .type }
+      // ACPI's ordering rule applies even to recursive acquisition: the
+      // running thread may only acquire at or above its current sync level.
+      guard currentMutexSyncLevel <= level, held < .max else { throw .mutex }
+      if held == 0 {
+        mutexOriginalSyncLevels[path] = currentMutexSyncLevel
+        acquiredMutexes.insert(path, at: 0)
+        currentMutexSyncLevel = level
+      }
+      objects[path] = .mutex(syncLevel: level, held: held + 1)
       return .integer(0)
-    case 0x24, 0x26, 0x27:
-      _ = try place(&code, frame)
+    case 0x24:
+      let path = try eventObject(try place(&code, frame), frame)
+      guard case .event(let pending) = objects[path] else { throw .type }
+      objects[path] = .event(pending: pending == .max ? pending : pending + 1)
     case 0x25:
-      // No other thread can signal the event, so the wait times out.
-      _ = try place(&code, frame)
-      _ = try integer(&code, frame)
+      let path = try eventObject(try place(&code, frame), frame)
+      let timeout = try integer(&code, frame)
+      guard case .event(let pending) = objects[path] else { throw .type }
+      if pending > 0 {
+        objects[path] = .event(pending: pending - 1)
+        return .integer(0)
+      }
+      // No other AML thread runs inside this evaluation, so an infinite wait
+      // can never be woken; a finite one necessarily times out after real time.
+      guard timeout < 0xffff else { throw .wouldBlock }
+      let (microseconds, overflow) = timeout.multipliedReportingOverflow(by: 1000)
+      guard !overflow else { throw .limit }
+      // A zero timeout is a poll, not a host sleep of zero duration.
+      if microseconds != 0 { try wait(microseconds: microseconds) }
       return frame.ones
+    case 0x26:
+      let path = try eventObject(try place(&code, frame), frame)
+      guard case .event = objects[path] else { throw .type }
+      objects[path] = .event(pending: 0)
+    case 0x27:
+      let path = try mutexObject(try place(&code, frame), frame)
+      guard case .mutex(let level, let held) = objects[path] else { throw .type }
+      // Releasing below the thread's current level means firmware violated
+      // mutex ordering; a mutex nobody holds has nothing to release.
+      guard held > 0, level == currentMutexSyncLevel else { throw .mutex }
+      let previous = acquiredMutexes.first.flatMap { mutexOriginalSyncLevels[$0] } ?? 0
+      let remaining = held - 1
+      objects[path] = .mutex(syncLevel: level, held: remaining)
+      if remaining == 0 {
+        unlinkMutex(path)
+        currentMutexSyncLevel = previous
+      }
     case 0x28:
       // FromBCD: every consumed nibble is a decimal digit. The integer
       // conversion has already narrowed the operand to the table's width.
