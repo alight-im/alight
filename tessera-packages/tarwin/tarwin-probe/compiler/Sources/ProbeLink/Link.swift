@@ -568,20 +568,51 @@ private struct Linker {
     }
   }
 
-  /// Every function symbol the entry reaches — the complete callable surface
-  /// of the text, because sections nothing reaches are dropped before this
-  /// point — must begin with the target's landing pad. Indirect control
-  /// transfers inside probe code can land only at a padded entry or they
-  /// fault under the tracking the kernel runs with; jump tables are
-  /// suppressed by the code model, so there is no indirect target this audit
-  /// cannot see. A function the compiler left unpadded is proof the object
-  /// was not compiled under the kernel target's forward-edge hardening, and
-  /// the link refuses it no matter what its manifest would go on to declare.
+  /// Relocations whose target is reached by a direct branch or call: the
+  /// target of one needs no landing pad under the target's tracking, because
+  /// indirect-branch tracking constrains where indirect control transfers
+  /// land, never direct ones.
+  func controlFlow(_ kind: UInt32) -> Bool {
+    switch architecture {
+    case .x64: return kind == 4  // R_X86_64_PLT32, the direct call/jump form
+    case .aarch64: return kind == 280 || kind == 282 || kind == 283  // CONDBR19, JUMP26, CALL26
+    case .rv64: return kind == 16 || kind == 17 || kind == 18 || kind == 19
+      || kind == 44 || kind == 45  // BRANCH, JAL, CALL, CALL_PLT, RVC_BRANCH, RVC_JUMP
+    }
+  }
+
+  /// Every function symbol the entry reaches whose bytes an indirect control
+  /// transfer can name — the complete indirectly callable surface of the
+  /// text, because sections nothing reaches are dropped before this point —
+  /// must begin with the target's landing pad. That surface is exact: the
+  /// image is sealed, so a function is reached indirectly only when it is
+  /// global (the entry the kernel transfers into above all), or a relocation
+  /// that is not a direct branch materializes its address. A local function
+  /// every reference to which is a direct call or jump — a merged duplicate
+  /// the compiler emits without a pad, for example — can never be the target
+  /// of an indirect transfer inside the image, so its missing pad proves
+  /// nothing about the compile. Any other function without the pad is proof
+  /// the object was not compiled under the kernel target's forward-edge
+  /// hardening, and the link refuses it no matter what its manifest would go
+  /// on to declare.
   mutating func auditHardening() throws(Refused) {
+    // Sections a non-control-flow relocation of the link references. The
+    // compile gives every function a section of its own, so this is the
+    // function granularity the object carries.
+    var indirectSections: Set<Int> = []
+    for (index, list) in relocations where placed[index] != nil {
+      for relocation in list where !ignored(relocation.kind) && !controlFlow(relocation.kind) {
+        let target = symbols[Int(relocation.symbol)]
+        guard target.section != 0, target.section < 0xff00 else { continue }
+        indirectSections.insert(Int(target.section))
+      }
+    }
     for symbol in symbols
     where symbol.info & 0xf == 2 && symbol.section != 0 && symbol.section < 0xff00
     {
       guard let base = placed[Int(symbol.section)] else { continue }
+      let global = symbol.info >> 4 != 0
+      guard global || indirectSections.contains(Int(symbol.section)) else { continue }
       let at = base + symbol.value
       guard landingPad(at: at) else {
         throw Refused(

@@ -139,3 +139,35 @@ private func codeContains(_ code: [UInt8], after: UInt64, _ needle: [UInt8]) -> 
       "\(architecture): a jump table or another unreadable shape appeared")
   }
 }
+
+/// The exact surface rule: a local function every reference to which is a
+/// direct branch — the compiler's merged duplicates are exactly this — can
+/// never be the target of an indirect transfer inside the sealed image, so
+/// it links unpadded; the same function with its address materialized by a
+/// read-only data reference is indirectly reachable and must carry the pad.
+@Test func aLocalDirectOnlyFunctionNeedsNoPadButAnAddressTakenOneDoes() {
+  func build(dataReference: Bool) -> ObjectBuilder {
+    var builder = ObjectBuilder()
+    builder.parts.append(
+      .init(name: ".text.entry", bytes: ObjectBuilder.jump, relocations: [(5, 4, 1, -4)]))
+    builder.names.append(.init(name: "tarwin_probe_entry", part: 0))
+    // Local, unpadded, reached only by the entry's direct jump.
+    builder.parts.append(
+      .init(name: ".text.thunk", bytes: [0xb8, 7, 0, 0, 0, 0xc3]))
+    builder.names.append(.init(name: "thunk", part: 1, info: 0x02))
+    if dataReference {
+      builder.parts.append(.init(name: ".rodata", bytes: [1, 2, 3, 4], flags: 2))
+      builder.names.append(.init(name: "table", part: 2, info: 0x11))
+      // The entry also reads the thunk's address into a register: a PC32
+      // data reference, not a direct branch.
+      builder.parts[0].bytes =
+        ObjectBuilder.endbr + [0x48, 0x8d, 0x05, 0, 0, 0, 0, 0xe9, 0, 0, 0, 0]
+      builder.parts[0].relocations = [(7, 2, 1, -4), (12, 4, 1, -4)]
+    }
+    return builder
+  }
+  #expect(linked(linkProbeObject(build(dataReference: false).build(), architecture: .x64)) != nil)
+  #expect(
+    refusal(linkProbeObject(build(dataReference: true).build(), architecture: .x64))
+      == .hardening(section: ".text.thunk", offset: 0))
+}
