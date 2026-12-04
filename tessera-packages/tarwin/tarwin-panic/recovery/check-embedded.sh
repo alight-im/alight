@@ -38,6 +38,7 @@ for target in ${TARGETS:-aarch64-none-none-elf x86_64-unknown-none-elf riscv64-n
     # left as the C symbols `recovery_gate_device_*`.
     nice -n 10 "$compiler" \
         -target "$target" -wmo -Osize -no-allocations -parse-as-library \
+        -strict-memory-safety -warnings-as-errors \
         -enable-experimental-feature Embedded \
         -enable-experimental-feature Extern \
         -Xfrontend -function-sections \

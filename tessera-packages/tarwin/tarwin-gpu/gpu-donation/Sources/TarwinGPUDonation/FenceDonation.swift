@@ -187,6 +187,8 @@ public struct FenceDonation: @unchecked Sendable {
   // that index's power-of-two count.
 
   @_semantics("tarwin.context.any")
+  // Invariant: Called under the gate; bucket heads and chain links are
+  // indices of their fixed tables or -1.
   private func findGroup(_ group: UInt64) -> Int {
     var at = unsafe groupIndex[Self.bucket(group, groupIndex.count)]
     while at != -1, unsafe groups[at].group != group { at = unsafe groups[at].next }
@@ -194,6 +196,8 @@ public struct FenceDonation: @unchecked Sendable {
   }
 
   @_semantics("tarwin.context.any")
+  // Invariant: Called under the gate; the free-list head is a record of
+  // the fixed group table or -1.
   private func makeGroup(_ group: UInt64) -> Int {
     let at = unsafe state.pointee.freeGroup
     guard at != -1 else { return -1 }
@@ -209,6 +213,8 @@ public struct FenceDonation: @unchecked Sendable {
 
   /// Free the group's record once it holds neither a fence nor a thread.
   @_semantics("tarwin.context.any")
+  // Invariant: Called under the gate with `at` a live group index; every
+  // chain link is an index of the fixed group table or -1.
   private func settleGroup(_ at: Int) {
     guard unsafe groups[at].fences == 0, unsafe groups[at].workers == 0 else { return }
     let b = unsafe Self.bucket(groups[at].group, groupIndex.count)
@@ -232,6 +238,7 @@ public struct FenceDonation: @unchecked Sendable {
 
   /// Recompute the group's floor. True when it moved.
   @_semantics("tarwin.context.any")
+  // Invariant: Called under the gate with `at` a live group index.
   private func refloor(_ at: Int) -> Bool {
     var floor = UInt8(0)
     var c = Int(SchedClass.interactive)
@@ -249,6 +256,8 @@ public struct FenceDonation: @unchecked Sendable {
 
   /// The threads of the group, copied so the caller can leave the gate.
   @_semantics("tarwin.context.any")
+  // Invariant: Called under the gate with `at` a live group index; worker
+  // chain links are indices of the fixed worker table or -1.
   private func threads(of at: Int, into list: inout InlineArray<8, UInt64>) -> Int {
     var count = 0
     var w = unsafe groups[at].workerHead

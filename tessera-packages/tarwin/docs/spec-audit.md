@@ -20976,9 +20976,13 @@ is the later reading.
    `KernelPowerPolicySpace` (`PowerPollingCallTests`). PW-113 adds bank
    `0x10930`: the per-cluster frequency ceiling
    (`Power.setFrequencyCeiling`) through the composition's serialized
-   cluster governors (`PowerFrequencyCallTests`). Still without a number:
-   sleep, restart and shutdown, wake sources and network wake patterns,
-   the energy accounts.
+   cluster governors (`PowerFrequencyCallTests`). PW-114 adds bank
+   `0x10940`: wake-source registration, paged listing, owner enable,
+   service selection and fixed-record network-pattern export over
+   `KernelWakeSourceSpace` (`PowerWakeSourceCallTests`). No composition
+   implements the machine's owner/device admission or wires the space into
+   its process-exit and sleep paths yet. Still without a number: sleep,
+   restart and shutdown, and the energy accounts.
 10. Job policy that no call can set. §11.1 lists eight policies of a job.
    The `JobPolicy` of 16-libtessera.md (64 bytes: `maxProcesses`,
    `maxThreads`, `maxHandlesPerProcess`, `memoryLimit`, `cpuShare`,

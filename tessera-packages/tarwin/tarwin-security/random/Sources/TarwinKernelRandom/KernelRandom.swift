@@ -119,6 +119,10 @@ public struct KernelRandom: ~Copyable {
     remainingBlocks = Self.blocksPerSample
     return true
   }
+  /// Produce output without blocking. The caller holds the kernel RNG lock;
+  /// reseeding is a separate sleepable operation, so filling the already
+  /// seeded stream is valid where interrupts are masked.
+  @_semantics("tarwin.context.any")
   public mutating func fill(_ output: UnsafeMutableRawBufferPointer, generation: RandomEpoch?)
     -> Bool
   {

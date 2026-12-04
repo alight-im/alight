@@ -40,6 +40,7 @@ public enum SlotRestoreResult: Equatable, Sendable {
 /// reported to the session as a reinstallation: either way the slot then
 /// holds exactly the train, which is what makes an erased device bootable
 /// again.
+// Invariant: restored boot-set and image buffers are valid for the extents authentication established.
 public func restoreSlot<
   A: TrainAuthority, D: RequiredDriverInventory, S: SystemVolumeInspector, B: BootSetStore,
   P: ProtectedSlotStore
@@ -65,7 +66,7 @@ public func restoreSlot<
   case .refused(let refusal): return .refused(.reinstall(refusal))
   case .repaired(_, let work): rewrote = work
   }
-  let installed = BootSetObjects(
+  let installed = unsafe BootSetObjects(  // Invariant: the buffer range is valid and bounded by its checked count.
     archive: download.staged(.bootSet), signature: download.staged(.bootSetSignature))
   if let refusal = noteInstalled(&session, slot: slot, bootSet: installed, authority: authority) {
     return .refused(.session(refusal))

@@ -141,6 +141,7 @@ func noteInstalled<A: TrainAuthority>(
 /// train is then refused the device still boots recovery, as it did.
 /// A completed reinstallation is reported to the session, which is how a
 /// device that was erased becomes repairable again.
+// Invariant: the slot operation uses only buffers whose extents the authenticated objects state.
 public func reinstallSlot<
   A: TrainAuthority, D: RequiredDriverInventory, S: SystemVolumeFormatter, B: BootSetStore,
   P: ProtectedSlotStore
@@ -154,7 +155,7 @@ public func reinstallSlot<
   guard let rebuilt = rebuildUnreadableSlotState(before: slot, &slots) else {
     return .refused(.slotStateUncertain)
   }
-  let result = TarwinUpdate.reinstallSlot(
+  let result = unsafe TarwinUpdate.reinstallSlot(  // Invariant: the buffer range is valid and bounded by its checked count.
     slot: slot, bootedSlot: bootInfoRecoverySlot, manifest: manifest, signature: signature,
     bootSet: bootSet, image: image, authority: authority, drivers: drivers,
     snapshots: &snapshots, bootSets: &bootSets, slots: &slots)

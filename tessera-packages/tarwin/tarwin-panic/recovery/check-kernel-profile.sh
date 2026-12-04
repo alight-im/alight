@@ -3,7 +3,9 @@
 # program links them, to the kernel profile. `tarwin-kernel-check` reads one
 # SIL lowering of every module, so TARWIN-K0001 context discipline is checked
 # across module boundaries; it also checks the floating-point rule, recursion
-# bounds and every written `unsafe` invariant (TARWIN-K0003). The composition
+# bounds and every written `unsafe` invariant (TARWIN-K0003). TarwinPanic,
+# TarwinPanicRecovery and the composition are lowered with strict memory
+# safety and warnings as errors. The composition
 # in `EmbeddedComposition` is part of the program: the recovery operations are
 # generic, and their checked code is emitted at that use.
 #
@@ -43,9 +45,14 @@ emit_sil() { # module, source directory under the kernel packages, extra sources
     module=$1
     path=$2
     shift 2
+    strict=
+    case $module in
+        TarwinPanic|TarwinPanicRecovery) strict="-strict-memory-safety -warnings-as-errors" ;;
+    esac
     # shellcheck disable=SC2086
     nice -n 10 "$compiler" \
         -target "$target" -wmo -parse-as-library \
+        $strict \
         -enable-experimental-feature Embedded \
         -enable-experimental-feature Extern \
         -enable-experimental-feature RawLayout \
@@ -53,13 +60,16 @@ emit_sil() { # module, source directory under the kernel packages, extra sources
         -enable-builtin-module \
         -I "$dir" -module-name "$module" \
         -emit-silgen -Xllvm -sil-print-debuginfo \
-        -emit-module -emit-module-path "$dir/$module.swiftmodule" \
-        "$tarwin/$path"/*.swift "$@" -o "$dir/$module.sil" \
+        -emit-module -emit-module-path "$dir/$module.swiftmodule.new" \
+        "$tarwin/$path"/*.swift "$@" -o "$dir/$module.sil.new" \
         >"$dir/$module.sil.log" 2>&1 || {
             cat "$dir/$module.sil.log" >&2
             echo "$target: $module could not be lowered for the kernel-profile check" >&2
+            rm -f "$dir/$module.sil.new" "$dir/$module.swiftmodule.new"
             exit 1
         }
+    mv "$dir/$module.sil.new" "$dir/$module.sil"
+    mv "$dir/$module.swiftmodule.new" "$dir/$module.swiftmodule"
 }
 
 for target in ${TARGETS:-aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi}; do
@@ -116,6 +126,7 @@ EOF_MODULES
         # shellcheck disable=SC2086
         nice -n 10 "$compiler" \
             -target "$target" -wmo -parse-as-library \
+            -strict-memory-safety -warnings-as-errors \
             -enable-experimental-feature Embedded \
             -enable-experimental-feature Extern \
             -enable-experimental-feature RawLayout \
@@ -123,12 +134,14 @@ EOF_MODULES
             -enable-builtin-module \
             -I "$dir" -module-name RecoveryGate \
             -emit-silgen -Xllvm -sil-print-debuginfo \
-            "$here/EmbeddedComposition"/*.swift -o "$dir/RecoveryGate.sil" \
+            "$here/EmbeddedComposition"/*.swift -o "$dir/RecoveryGate.sil.new" \
             >"$dir/RecoveryGate.sil.log" 2>&1 || {
                 cat "$dir/RecoveryGate.sil.log" >&2
                 echo "$target: the recovery composition could not be lowered for the kernel-profile check" >&2
+                rm -f "$dir/RecoveryGate.sil.new"
                 exit 1
             }
+        mv "$dir/RecoveryGate.sil.new" "$dir/RecoveryGate.sil"
     fi
     printf '%s\n' --module RecoveryGate --sil "$dir/RecoveryGate.sil" >>"$arguments"
     for file in "$here/EmbeddedComposition"/*.swift; do

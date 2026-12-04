@@ -1,4 +1,5 @@
 /// RFC 8439 section 2.3. Little-endian key words, 32-bit counter and 96-bit nonce.
+@_semantics("tarwin.context.any")
 func chachaBlock(
   _ k: InlineArray<8, UInt32>, _ counter: UInt32, _ n0: UInt32, _ n1: UInt32, _ n2: UInt32
 )
@@ -9,7 +10,9 @@ func chachaBlock(
     k[0], k[1], k[2], k[3], k[4], k[5], k[6], k[7], counter, n0, n1, n2,
   ]
   var x = start
+  @_semantics("tarwin.context.any")
   func rol(_ n: UInt32, _ r: Int) -> UInt32 { n << r | n >> (32 - r) }
+  @_semantics("tarwin.context.any")
   func qr(_ a: Int, _ b: Int, _ c: Int, _ d: Int) {
     x[a] &+= x[b]
     x[d] = rol(x[d] ^ x[a], 16)
@@ -52,6 +55,7 @@ public struct ChaChaStream: ~Copyable {
       key[i] = UInt32(littleEndian: seed.loadUnaligned(fromByteOffset: 4 * i, as: UInt32.self))
     }
   }
+  @_semantics("tarwin.context.any")
   public mutating func fill(_ output: UnsafeMutableRawBufferPointer) {
     var pos = 0
     while pos < output.count {

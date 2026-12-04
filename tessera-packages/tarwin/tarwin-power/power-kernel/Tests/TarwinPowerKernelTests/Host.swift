@@ -30,6 +30,7 @@ final class Host: @unchecked Sendable {
   let power: UnsafeMutablePointer<KernelPowerSpace>
   let thermal: UnsafeMutablePointer<KernelThermalSpace>
   let powerPolicy: UnsafeMutablePointer<KernelPowerPolicySpace>
+  let wakeSources: UnsafeMutablePointer<KernelWakeSourceSpace>
   /// Two real cluster governors standing where a composition keeps them:
   /// serialized with their dispatches and programmed through the machine.
   let frequencyClusters: UnsafeMutableBufferPointer<ClusterGovernor>
@@ -60,6 +61,7 @@ final class Host: @unchecked Sendable {
   var frontMost: Set<UInt64> = []
   var audio: Set<UInt64> = []
   var systemServices: Set<UInt64> = []
+  var admitWakeSources = true
   var refuseFrequencyActuator = false
   private(set) var programmedMaximums: [Int: UInt64] = [:]
   private(set) var pollingGranted: [(process: UInt64, cpu: UInt32)] = []
@@ -112,7 +114,8 @@ final class Host: @unchecked Sendable {
     locks lockLimit: Int = 8, alarms alarmLimit: Int = 8, objects objectPool: Int? = nil,
     threads: Int = 8, cpus: Int = 8, userWords: Int = 64, processes: Int = 8,
     policy: WakeLockPolicy = Host.policy(), zones zoneLimit: Int = 8,
-    clusters clusterCount: Int = 2, form: MachineForm = .desktop
+    clusters clusterCount: Int = 2, form: MachineForm = .desktop,
+    wakeSources sourceLimit: Int = 8
   ) {
     ends = Array(repeating: nil, count: threads)
     blockedTickets = Array(repeating: nil, count: threads)
@@ -127,6 +130,7 @@ final class Host: @unchecked Sendable {
     power = .allocate(capacity: 1)
     thermal = .allocate(capacity: 1)
     powerPolicy = .allocate(capacity: 1)
+    wakeSources = .allocate(capacity: 1)
     let clusters: UnsafeMutableBufferPointer<ClusterGovernor> = .allocate(capacity: clusterCount)
     for index in 0..<clusters.count {
       var governor = ClusterGovernor(limits: Host.frequencyLimits, now: 1_000)
@@ -222,6 +226,24 @@ final class Host: @unchecked Sendable {
       to: KernelPowerPolicyState(
         policy: PowerResourcePolicy(slots: allowanceSlots, buckets: allowanceBuckets)!))
     powerPolicy.initialize(to: KernelPowerPolicySpace(state: policyState))
+
+    let sourceSlots = slab(WakeSourceSlot.self, sourceLimit)
+    sourceSlots.initialize(repeating: WakeSourceSlot())
+    var ownerBuckets = 1
+    while ownerBuckets < sourceLimit { ownerBuckets *= 2 }
+    let sourceOwners = slab(Int.self, ownerBuckets)
+    sourceOwners.initialize(repeating: -1)
+    var deviceBuckets = 1
+    while deviceBuckets < sourceLimit { deviceBuckets *= 2 }
+    let sourceDevices = slab(Int.self, deviceBuckets)
+    sourceDevices.initialize(repeating: -1)
+    let sourceState = UnsafeMutablePointer<KernelWakeSourceState>.allocate(capacity: 1)
+    storage.append(UnsafeMutableRawPointer(sourceState))
+    sourceState.initialize(
+      to: KernelWakeSourceState(
+        registry: WakeSourceRegistry(
+          slots: sourceSlots, ownerBuckets: sourceOwners, deviceBuckets: sourceDevices)!))
+    wakeSources.initialize(to: KernelWakeSourceSpace(state: sourceState))
   }
 
   deinit {
@@ -506,6 +528,12 @@ final class Host: @unchecked Sendable {
     }
     func powerSystemService(process: UInt64) -> Bool {
       host.read { $0.systemServices.contains(process) }
+    }
+    func powerRegisterWakeSource(
+      owner: UInt64, device: UInt64, kind: WakeSourceKind,
+      register: () -> PowerWakeSourceRegistration
+    ) -> PowerWakeSourceRegistration {
+      host.read { $0.admitWakeSources } ? register() : .inadmissible
     }
     func powerPollingGranted(process: UInt64, cpu: UInt32) {
       host.record { if $0.recording { $0.pollingGranted.append((process, cpu)) } }

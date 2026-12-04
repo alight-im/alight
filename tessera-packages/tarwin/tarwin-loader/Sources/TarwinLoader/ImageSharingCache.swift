@@ -330,15 +330,16 @@ public struct ImageSharingCache: ~Copyable {
   public func validate() -> Bool {
     var seen = 0
 
+    // A valid AVL whose population is an Int has height at most 90: the
+    // minimum population of height 91 exceeds Int64.max. Depths 0 through 90
+    // each hold one activation, the last only to reject a corrupt tree.
+    @_semantics("tarwin.recursion.bound.91")
     func check(
       _ index: Int, minimum: ImageSharingKey?, maximum: ImageSharingKey?,
       seen: inout Int, depth: Int
     ) -> Bool {
       if index < 0 { return true }
-      // An AVL over even Int.max nodes is shallower than this fixed recursion
-      // limit. A corrupt tree that claims otherwise is invalid, so this
-      // diagnostic recursion has the static bound section 8.1 requires.
-      guard depth <= 96, nodes.indices.contains(index), nodes[index].occupied,
+      guard depth < 90, nodes.indices.contains(index), nodes[index].occupied,
         let key = nodes[index].key, nodes[index].backingToken != 0
       else { return false }
       if let minimum, compare(key, minimum) <= 0 { return false }

@@ -101,13 +101,14 @@ public struct BootDiagnosticSource<Memory: DiagnosticMemory, Log: DiagnosticByte
   }
 
   /// One 32-byte memory map entry: base, length and type, little-endian.
+  // Invariant: memory reads and byte-source reads are bounds-checked before use, and the caller keeps every buffer valid for the call.
   private static func mapEntry(
     _ memory: inout Memory, at address: UInt64
   ) -> (base: UInt64, length: UInt64, type: UInt32)? {
     var words: (UInt64, UInt64, UInt64, UInt64) = (0, 0, 0, 0)
     return withUnsafeMutableBytes(of: &words) { raw in
-      guard memory.read(physical: address, into: raw) else { return nil }
-      return (
+      guard unsafe memory.read(physical: address, into: raw) else { return nil }
+      return unsafe (
         UInt64(littleEndian: raw.loadUnaligned(fromByteOffset: 0, as: UInt64.self)),
         UInt64(littleEndian: raw.loadUnaligned(fromByteOffset: 8, as: UInt64.self)),
         UInt32(littleEndian: raw.loadUnaligned(fromByteOffset: 16, as: UInt32.self))
@@ -126,6 +127,7 @@ public struct BootDiagnosticSource<Memory: DiagnosticMemory, Log: DiagnosticByte
       (0, 0, 0, 0, 0, 0, 0, 0)
     var windowStart = UInt64.max
     let capacity = recordCapacity
+    // Invariant: memory reads and byte-source reads are bounds-checked before use, and the caller keeps every buffer valid for the call.
     let size = withUnsafeMutableBytes(of: &window) { raw in
       panicSize(capacity) { offset in
         guard readable, offset < capacity else { return 0 }
@@ -133,7 +135,7 @@ public struct BootDiagnosticSource<Memory: DiagnosticMemory, Log: DiagnosticByte
         if start != windowStart {
           let count = Int(min(64, capacity - start))
           guard
-            memory.read(
+            unsafe memory.read(
               physical: base + start,
               into: UnsafeMutableRawBufferPointer(rebasing: raw[0..<count]))
           else {
@@ -142,7 +144,7 @@ public struct BootDiagnosticSource<Memory: DiagnosticMemory, Log: DiagnosticByte
           }
           windowStart = start
         }
-        return raw[Int(offset - start)]
+        return unsafe raw[Int(offset - start)]
       }
     }
     let bytes = readable ? size : 0
@@ -163,6 +165,7 @@ public struct BootDiagnosticSource<Memory: DiagnosticMemory, Log: DiagnosticByte
     }
   }
 
+  // Invariant: memory reads and byte-source reads are bounds-checked before use, and the caller keeps every buffer valid for the call.
   public mutating func read(
     _ artifact: DiagnosticArtifact, at offset: UInt64, into bytes: UnsafeMutableRawBufferPointer
   ) -> Bool {
@@ -171,12 +174,12 @@ public struct BootDiagnosticSource<Memory: DiagnosticMemory, Log: DiagnosticByte
     case .panicRecord:
       let held = validatedRecordBytes()
       guard offset <= held, count <= held - offset else { return false }
-      return memory.read(physical: recordAddress + offset, into: bytes)
+      return unsafe memory.read(physical: recordAddress + offset, into: bytes)
     case .measurementLog:
       guard offset <= logBytes, count <= logBytes - offset else { return false }
-      return memory.read(physical: logAddress + offset, into: bytes)
-    case .recoveryLog: return recoveryLog.read(at: offset, into: bytes)
-    case .kernelDump: return kernelDump.read(at: offset, into: bytes)
+      return unsafe memory.read(physical: logAddress + offset, into: bytes)
+    case .recoveryLog: return unsafe recoveryLog.read(at: offset, into: bytes)
+    case .kernelDump: return unsafe kernelDump.read(at: offset, into: bytes)
     case .slotState: return false
     }
   }

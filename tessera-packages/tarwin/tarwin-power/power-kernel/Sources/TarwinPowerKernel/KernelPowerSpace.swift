@@ -21,6 +21,15 @@ public enum PowerFrequencyCeilingApplication: Equatable, Sendable {
   case actuatorRefused
 }
 
+/// How a wake-source declaration ended at the machine boundary. Only the
+/// machine can decide that the named owner may declare the source; only the
+/// registry can decide that a fixed slot is free.
+public enum PowerWakeSourceRegistration: Equatable, Sendable {
+  case registered(UInt64)
+  case inadmissible
+  case full
+}
+
 /// What the power calls need from the kernel besides the call machine
 /// (Tarwin §26.2, LibTessera §18.2): the Boot clock, the security layer's
 /// answer about the two power entitlements, the window server's and the
@@ -87,6 +96,33 @@ public protocol PowerCallMachine: CallMachine {
     cluster: UInt32, hertz: UInt64,
     apply: (inout ClusterGovernor, UInt64, (UInt64) -> Bool) -> Bool
   ) -> PowerFrequencyCeilingApplication
+  /// Register a declared wake source if `owner` is a live process entitled
+  /// by the device composition to declare `kind` for `device` (Tarwin §26.2,
+  /// DeviceKit.md section 16.4): for an interrupt, the driver of a
+  /// wake-capable device; for a network pattern, the network service or
+  /// driver the composition has bound to that device. The power service
+  /// supplies both words and is not trusted to attest them. `register` enters
+  /// the wake-source registry and answers whether a fixed slot was free;
+  /// call it once, only when the declaration is admissible, inside whatever
+  /// composition serialization makes the live-process answer atomic with the
+  /// process-exit cleanup that rescinds the owner's registrations. That
+  /// serialization is outside the wake-source lock and never calls back into
+  /// the machine requirement.
+  func powerRegisterWakeSource(
+    owner: UInt64, device: UInt64, kind: WakeSourceKind,
+    register: () -> PowerWakeSourceRegistration
+  ) -> PowerWakeSourceRegistration
+}
+
+extension PowerCallMachine {
+  /// Fail closed until a composition connects this decision to DeviceKit's
+  /// wake-capable device registry and its process table.
+  public func powerRegisterWakeSource(
+    owner: UInt64, device: UInt64, kind: WakeSourceKind,
+    register: () -> PowerWakeSourceRegistration
+  ) -> PowerWakeSourceRegistration {
+    .inadmissible
+  }
 }
 
 /// The wake-lock table and the wake alarms, in storage the composition pins

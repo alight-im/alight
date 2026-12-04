@@ -215,5 +215,11 @@ let syscallCallDefinitions: [SyscallCallDefinition] = [
   SyscallCallDefinition(symbol: "powerAllowPolling", number: 67872),
   SyscallCallDefinition(symbol: "powerWithdrawPolling", number: 67873),
   SyscallCallDefinition(symbol: "powerSetFrequencyCeiling", number: 67888),
+  SyscallCallDefinition(symbol: "powerReadWakeSourcePattern", number: 67904),
+  SyscallCallDefinition(symbol: "powerRegisterWakeSource", number: 67905),
+  SyscallCallDefinition(symbol: "powerSelectWakeSource", number: 67906),
+  SyscallCallDefinition(symbol: "powerSetWakeSourceEnabled", number: 67907),
+  SyscallCallDefinition(symbol: "powerUnregisterWakeSource", number: 67908),
+  SyscallCallDefinition(symbol: "powerWakeSources", number: 67909),
   SyscallCallDefinition(symbol: "deviceRootCreateSlot", number: 68096),
 ]
