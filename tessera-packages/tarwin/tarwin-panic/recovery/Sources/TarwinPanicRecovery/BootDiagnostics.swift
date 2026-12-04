@@ -173,7 +173,7 @@ public struct BootDiagnosticSource<Memory: DiagnosticMemory, Log: DiagnosticByte
         return unsafe raw[Int(offset - start)]
       }
       guard
-        let validation = validatePanicRecordEvidence(capacity, byte: recordByte),
+        let validation = validatePanicRecordEvidence(capacity, recordByte),
         let terminal = panicLogTailEntry(
           length: validation.tails.logBytes, fromNewest: 0,
           byte: { recordByte(validation.tails.logOffset + $0) }),
