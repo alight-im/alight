@@ -41,6 +41,7 @@ Implemented suites so far:
 | `objects.channel-completion-cancel-close` | Asynchronous Channel.call completion ownership across cancellation, deadline order, response matching and peer death |
 | `objects.synchronous-call-semantics` | Service-wire routing, transaction matching, service-call state, direct switch and caller-context accounting |
 | `syscalls.dispatch-origin-arguments` | LibTessera origin enforcement, assigned-number and signature refusals, x64 argument tails, observer pairing, process-exit handoff and ISA result discipline |
+| `syscalls.user-copy-fault-isolation` | Byte-granular copies, argument-word alignment and endianness, range preflight, failed-input zeroing and primitive-backed dispatcher composition |
 | `sched.precedence-starvation` | Class precedence both directions, idle class last, no lockout of ready work |
 | `sched.fairness` | Within-class fairness over a hundred yielded dispatches, cross-checked against machine accounting |
 | `sched.kernel-floating-point` | Bracket nesting, no switch inside a bracket, exact user-state restoration, bounded depth |

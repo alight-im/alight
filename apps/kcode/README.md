@@ -162,8 +162,13 @@ kcode build --sdk <name-or-path>     # compile against it
 A build picks its SDK from `--sdk` (`-sdk` in compat mode) or
 `KCODE_SDK`: a canonical name matched against the resolved toolchain's
 SDKs first, then installed, then bundled; or a path to a `.sdk`
-directory. For a host build the SDK's `usr/lib/kios` joins the K-module
-search paths; for a cross build only that target triple's child, such as
+directory. When neither is set and KiOS aliasing is on, the visible KiOS
+module overlay named `kios` applies automatically — that is the SDK
+`kcode kios build` writes by default, so building the tree once is enough
+for later bare `kcode build` and `kcode run` invocations. `--no-kios`
+leaves that implicit overlay out; an explicit SDK always wins. For a host
+build the SDK's `usr/lib/kios` joins the K-module search paths; for a
+cross build only that target triple's child, such as
 `usr/lib/kios/arm64-apple-ios27.0-macabi`, can join them. Host modules are
 never substituted for a missing destination set: Swift modules record the
 target they were compiled for. KCode reads SDK settings — and toolchain

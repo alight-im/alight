@@ -1,7 +1,7 @@
 # LibTessera on Tarwin
 
 The user-facing API surface of the Tarwin kernel (Tarwin.md section 31):
-every call of LibTessera's 135-call index as a typed Swift method, the
+every call of LibTessera's 134-call index as a typed Swift method, the
 records those calls exchange, and the parts of LibTessera that run without
 entering the kernel.
 
@@ -31,7 +31,7 @@ the A.3 argument block), enters once, and decodes the result.
 | `ClockService.swift` | The time service's train-private `Clock.step`, `Clock.slew` and `Clock.leap` (sections 9.4 and 17.1, LT-041): UTC set, corrected and smeared through the `Clock` resource |
 | `Counter.swift`, `Sources/LibTesseraCounter` | The machine's counter under the time page (section 17.1, LT-032): one ordered instruction in assembly, per instruction set |
 | `WireFormat.swift`, `Channels.swift` | Channel wire format v1, channel calls in both forms (completion on a port, or blocking with the direct switch of section 16.4), the request-reply transport, serving synchronous calls (`serviceReceive`, `serviceReply`, and `serviceReplyAndReceive`, the reply that waits for the next call in the same kernel entry, LT-043) |
-| `Processes.swift`, `Startup.swift` | Processes, jobs, the startup message, `launchInfoCreate` and typed-URL `launchInfoCreateURL`, the strict zero-copy `LaunchInfo` reader, and strict entitlement pages (LT-063 through LT-066) |
+| `Processes.swift`, `Startup.swift` | Processes, jobs, the startup message and its readback from the bootstrap channel, `processArguments` and entitlement-set readback through their startup Memory objects, `launchInfoCreate` and typed-URL `launchInfoCreateURL`, the strict zero-copy `LaunchInfo` reader, and strict entitlement pages (LT-063 through LT-066, LT-068) |
 | `Launcher.swift` | The Launcher's train-private `Process.create` and `Process.start` (section 11.2, LT-029), and its `Launch.next`/`Launch.complete` service calls with the strict zero-copy `LaunchRequest` view (section 11.3, LT-058) |
 | `SystemChannel.swift` | The `tessera.system` protocol: requests and events, with strict UTF-8 String fields (LT-067) |
 | `Namespace.swift`, `Files.swift` | Nodes, watches, files; the positional data calls have their contract names `fileReadAt` and `fileWriteAt` (LT-059) |
@@ -68,7 +68,9 @@ kernel's channel pair and its write, read and peek handlers
 bootstrap channel. `MemoryKernelTests` creates, reads, writes, slices,
 resizes, locks, maps, protects, queries, reserves and unmaps memory through
 the memory manager's object space, address space and call handlers
-(`TarwinMM`). `NetworkKernelTests` creates, binds, listens, connects, accepts
+(`TarwinMM`), then composes `processArguments` and the entitlement-set
+reader over the generic `Object.info` memory size and `Memory.read`.
+`NetworkKernelTests` creates, binds, listens, connects, accepts
 and sets options on endpoints through the kernel's endpoint calls and its
 network worker on a loopback interface (`TarwinNet`), and transfers a
 stream, a datagram with its source address, a timed datagram and a batch.

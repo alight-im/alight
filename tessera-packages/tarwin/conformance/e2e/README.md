@@ -242,17 +242,19 @@ under the same disposable identity. Canonical empty and debug-flag
 configurations must enter the kernel from slot A (the debug boot is the
 positive control proving the signature's flag allowance is not simply a
 refusal of every flag). A configuration naming a kernel option (this train's
-signatures allow none), a noncanonical member order, an unknown flag or a
-repeated flag must be refused on each of slot A's three tries. The correctly
-signed slot-B control then boots exactly once, and the protected state must
-be the spent-A/fallback-B state; a signature or anti-rollback diagnostic
-fails the scenario. Because every archive is validly signed by the same
-identity, those refusals cannot be mistaken for signature or anti-rollback
-failures. The raw chain names the malformed configuration on its console;
-the UEFI application has only its generic authenticated-set refusal there,
-so the positive controls, exact try count, fallback and protected state are
-what make the refusal specific. x64 has no raw-payload chain and is covered
-by the UEFI chain.
+signatures allow none), a noncanonical member order, an unknown flag, a
+repeated flag, a member outside the closed object, whitespace outside the
+canonical spelling, a noncanonical security-version integer or a
+noncanonical slot spelling must be refused on each of slot A's three tries.
+The correctly signed slot-B control then boots exactly once, and the
+protected state must be the spent-A/fallback-B state; a signature or
+anti-rollback diagnostic fails the scenario. Because every archive is
+validly signed by the same identity, those refusals cannot be mistaken for
+signature or anti-rollback failures. The raw chain names the malformed
+configuration on its console; the UEFI application has only its generic
+authenticated-set refusal there, so the positive controls, exact try count,
+fallback and protected state are what make the refusal specific. x64 has no
+raw-payload chain and is covered by the UEFI chain.
 
 `soft-reboot.sh` runs the tree's QEMU soft-reboot probe for section 6.4
 rule 3 (and the section 29.3 sequence it depends on) on one, several or all

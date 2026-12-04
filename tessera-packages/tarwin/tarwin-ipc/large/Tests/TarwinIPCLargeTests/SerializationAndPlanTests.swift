@@ -1,5 +1,11 @@
 import TarwinABI
+import TarwinChannelCalls
+import TarwinIPC
+import TarwinIPCChannels
+import TarwinIPCObservers
 import TarwinIPCLarge
+import TarwinObject
+import TarwinObjectCalls
 import TarwinSyscall
 import XCTest
 
@@ -31,6 +37,112 @@ private struct ProbeProvider: CallProvider {
     sawSerialized = witness.depth == 1
     return CallResult(first: 11, second: 22)
   }
+}
+
+private struct ProbeSubmitter: ChannelCallSubmitter {
+  mutating func callChannel(
+    process: UInt64, object: UInt64, parameters: ChannelCallParameters, deadline: UInt64,
+    key: UInt64, table: inout HandleTable, at now: UInt64,
+    port: UInt64, queue: inout CompletionPort
+  ) -> RingOperationOutcome {
+    .failure(2)
+  }
+}
+
+private struct ProbePortNotes: PortNotifications {
+  mutating func portEvent(_ event: PortQueueEvent) {}
+  mutating func wakeOne(port: UInt64) {}
+  mutating func scheduleCancel(port: UInt64, source: UInt64, operation: PortOperation) {}
+}
+
+private struct ProbeAsyncCaller: ChannelCallCaller {
+  typealias Calls = ProbeSubmitter
+  typealias Notifications = ProbePortNotes
+  var userRange: Range<UInt64> { 4096..<8192 }
+  var portUses = 0
+
+  mutating func authorizeChannel(_ name: UInt64) -> UInt32 { 0 }
+
+  mutating func withCallPort(
+    named: UInt64,
+    _ body: (
+      inout PortObject, inout HandleTable, UInt64, inout ProbeSubmitter,
+      inout ProbePortNotes, UInt64
+    ) -> CallResult
+  ) -> CallResult {
+    portUses += 1
+    return CallResult(status: syscallStatus(2, 1))
+  }
+}
+
+private struct ProbeBlockingCaller: BlockingChannelCallCaller {
+  var userRange: Range<UInt64> { 4096..<8192 }
+  var starts = 0
+  var parks = 0
+  var ends = 0
+
+  mutating func authorizeChannel(_ name: UInt64) -> UInt32 { 0 }
+
+  mutating func startCall(
+    channel: UInt64, parameters: ChannelCallParameters, deadline: UInt64
+  ) -> BlockingCallStart {
+    starts += 1
+    return .failed(code: 23)
+  }
+
+  mutating func parkCaller(_ wait: BlockingCallWait) -> BlockingCallWake {
+    parks += 1
+    return .cancelled
+  }
+
+  mutating func collectCall(_ wait: BlockingCallWait) -> BlockingCallCollect {
+    .failed(code: 23, detail: 0)
+  }
+
+  mutating func endCall(_ wait: BlockingCallWait) { ends += 1 }
+}
+
+private struct ProbeChannelNamespace: ChannelNamespace {
+  mutating func withPair(
+    named: UInt64,
+    _ body: (inout ChannelPair, inout HandleTable, (UnsafePointer<ObjectHeader>) -> Void)
+      -> CallResult
+  ) -> CallResult {
+    CallResult(status: syscallStatus(2, 1))
+  }
+}
+
+private struct ProbeUserInput: ChannelUserInput {
+  var userRange: Range<UInt64> { 4096..<8192 }
+  mutating func withCaptured(
+    names: Range<UInt64>, bytes: Range<UInt64>?,
+    _ body: (UnsafeBufferPointer<UInt64>, UnsafeRawBufferPointer?) -> CallResult
+  ) -> CallResult? { nil }
+}
+
+private struct ProbeUserOutput: ChannelUserOutput {
+  var userRange: Range<UInt64> { 4096..<8192 }
+  mutating func withWritable(
+    bytes: Range<UInt64>, names: Range<UInt64>,
+    _ body: (UnsafeMutableRawBufferPointer, UnsafeMutableBufferPointer<UInt64>) -> CallResult
+  ) -> CallResult? { nil }
+}
+
+private struct ProbeLifecycle: HandleRetirement {
+  func retire(_ header: UnsafePointer<ObjectHeader>) {}
+  func invalidate(_ name: UInt64) {}
+  func lastHandleClosed(koid: UInt64, kind: UInt32) {}
+}
+
+private struct ProbeTransfers: ChannelPageTransfers {
+  var pageSize: UInt64 { 4096 }
+  mutating func captureCopyOnWrite(address: UInt64, byteCount: Int) -> ChannelCaptureResult {
+    .internalFailure
+  }
+  mutating func readCopyOnWrite(
+    _ token: UInt64, byteCount: Int, into output: UnsafeMutableRawBufferPointer
+  ) -> Bool { false }
+  mutating func releaseCopyOnWrite(_ token: UInt64) {}
 }
 
 final class SerializationAndPlanTests: XCTestCase {
@@ -80,9 +192,79 @@ final class SerializationAndPlanTests: XCTestCase {
     XCTAssertEqual(largeMessageMemoryObjectPages(byteCount: 65_537, pageSize: 4096), 17)
     XCTAssertEqual(largeMessageMemoryObjectPages(byteCount: 65_536, pageSize: 4096), 16)
     XCTAssertNil(largeMessageMemoryObjectPages(byteCount: 1, pageSize: 0))
+    XCTAssertNil(largeMessageMemoryObjectPages(byteCount: UInt64.max, pageSize: 4096))
+  }
+
+  func testMemoryObjectPlanUsesOnePageGranularObjectUpToTheKernelLimit() {
+    guard let plan = largeMessageMemoryObjectPlan(byteCount: 65_537, pageSize: 4096)
+    else { return XCTFail("a minimal oversized payload must fit one memory object") }
+    XCTAssertEqual(plan.pageCount, 17)
+    XCTAssertEqual(plan.objectBytes, 17 * 4096)
+    XCTAssertEqual(plan.finalPageBytes, 1)
+    XCTAssertEqual(plan.slackBytes, 4095)
+
+    let limit = largeMessageMemoryObjectByteLimit
+    XCTAssertNotNil(largeMessageMemoryObjectPlan(byteCount: limit, pageSize: 4096))
+    XCTAssertNil(largeMessageMemoryObjectPlan(byteCount: limit + 1, pageSize: 4096))
+    XCTAssertNil(largeMessageMemoryObjectPlan(byteCount: 65_536, pageSize: 4096))
+  }
+
+  func testWritePlanCarriesExactCopyOnWriteAndOversizedGeometry() {
+    let copyOnWrite = largeMessageWritePlan(
+      address: 8192, byteCount: 16 * 1024 + 1, pageSize: 4096)
+    guard case .channelCopyOnWrite(let byteCount, let capturePages) = copyOnWrite else {
+      return XCTFail("an aligned large channel payload must use copy-on-write")
+    }
+    XCTAssertEqual(byteCount, 16 * 1024 + 1)
+    XCTAssertEqual(capturePages, 5)
+
+    let oversized = largeMessageWritePlan(address: 8192, byteCount: 65_537, pageSize: 4096)
+    guard case .memoryObject(let object) = oversized else {
+      return XCTFail("an oversized payload must plan a memory object")
+    }
+    XCTAssertEqual(object.pageCount, 17)
+
     XCTAssertEqual(
-      largeMessageMemoryObjectPages(byteCount: UInt64.max, pageSize: 4096),
-      Int((UInt64.max / 4096) + 1))
+      largeMessageWritePlan(
+        address: 8192, byteCount: largeMessageMemoryObjectByteLimit + 1, pageSize: 4096),
+      .unrepresentable)
+    XCTAssertEqual(
+      largeMessageWritePlan(address: 8193, byteCount: 16 * 1024, pageSize: 4096),
+      .channelCopy(byteCount: 16 * 1024))
+  }
+
+  func testCombinedProviderSerializesBlockingStartAndPreservesContextMutation() {
+    let witness = SerializationWitness()
+    let transfers = ProbeTransfers()
+    let write = ChannelWriteCalls(
+      space: ProbeChannelNamespace(), memory: ProbeUserInput(),
+      lifecycle: ProbeLifecycle(), transfers: transfers)
+    let receive = LargeChannelReceiveCalls(
+      space: ProbeChannelNamespace(), memory: ProbeUserOutput(), transfers: transfers)
+    let bytes = LargeChannelCalls(write: write, receive: receive, serialization: witness)
+    var provider = LargeIPCCalls(
+      bytes: bytes, asynchronous: ProbeAsyncCaller(), blocking: ProbeBlockingCaller(),
+      serialization: witness)
+    let words: [UInt64] = [1, 4096, 24, 0, 0, 4224, 128, 0, 0, UInt64.max, 0, 0]
+    let result = words.withUnsafeBufferPointer {
+      provider.invoke(number: TarwinCall.channelCall, words: $0)
+    }
+    XCTAssertNotEqual(result.status, 0)
+    XCTAssertEqual(provider.blocking.starts, 1)
+    XCTAssertEqual(provider.blocking.parks, 0)
+    XCTAssertEqual(witness.entries, 1)
+    XCTAssertEqual(witness.depth, 0)
+  }
+
+  func testCaptureTableGeometryCoversEveryQueueSlotWithoutAllocation() {
+    XCTAssertEqual(largeMessageCaptureTableCapacity(channelCount: 3, messagesPerChannel: 4), 24)
+    XCTAssertTrue(
+      largeMessageCaptureTableCovers(capacity: 24, channelCount: 3, messagesPerChannel: 4))
+    XCTAssertFalse(
+      largeMessageCaptureTableCovers(capacity: 23, channelCount: 3, messagesPerChannel: 4))
+    XCTAssertNil(largeMessageCaptureTableCapacity(channelCount: Int.max, messagesPerChannel: 2))
+    XCTAssertFalse(
+      largeMessageCaptureTableCovers(capacity: -1, channelCount: 3, messagesPerChannel: 4))
   }
 
   func testPayloadPlanningCostDoesNotGrowWithSize() {
@@ -92,7 +274,12 @@ final class SerializationAndPlanTests: XCTestCase {
       if largeMessagePayloadPath(address: 4096, byteCount: size, pageSize: 4096) == .memoryObject {
         checksum &+= 1
       }
+      if case .memoryObject = largeMessageWritePlan(
+        address: 4096, byteCount: size, pageSize: 4096)
+      {
+        checksum &+= 1
+      }
     }
-    XCTAssertEqual(checksum, 4096)
+    XCTAssertEqual(checksum, 8192)
   }
 }

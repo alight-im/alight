@@ -9,8 +9,10 @@ populations live at once:
 | Case | Population |
 | --- | --- |
 | Handles | A default 65,536-slot table and a maximum 1,048,576-slot table filled to their exact populations, pinned through the epoch reader, closed and refilled with generation reuse exact, churned over tens of thousands of close/install cycles |
-| Channels | The maximum 65,536-message queue filled to the message count and 4 MiB payload bounds at once and drained in exact FIFO order; circular-buffer wraparound over 200,000 messages; varied-size framing at 8,192 messages |
-| Ports | The maximum 65,536-slot completion port filled with pending operations, completed in reverse order, drained exactly once each; per-object submission order at full population; cancellation of half a full port by key |
+| Channels | The maximum 65,536-message queue filled to the message count and 4 MiB payload bounds at once and drained in exact FIFO order; 64 maximum-size 65,536-byte messages exactly filling the payload budget with one-byte-over refusal moving nothing; the default 1,024-message queue filled and drained exactly; circular-buffer wraparound over 200,000 messages; varied-size framing at 8,192 messages |
+| Rings | Every power-of-two ring population from 64 through 65,536 filled and drained exactly; the maximum ring sustained full; index wraparound exact over 400,000 transfers |
+| Machine limits | The full 4,096-CPU placement board indexed through hotplug transitions; the full 64-node NUMA topology holding 4,096 CPUs with its complete distance matrix exact; 4,096 sparse memory descriptors spanning the 2^52-byte physical address limit carved into exact arena inventory |
+| Ports | The maximum 65,536-slot completion port filled with pending operations, completed in reverse order, drained exactly once each; per-object submission order at full population; cancellation of half a full port by key; the maximum 65,536 pending user-packet credit population filled, drained and churned exactly |
 | Timers | The maximum 65,536-armed-timer process queue drained in exact deadline order; cancellation of half a full queue exact per key; arm/cancel/drain churn |
 | Threads | The per-process default 8,192 threads resident on one run queue, every one dispatched under EEVDF fairness with bounded dominance; removal never dispatched; sleep/wake churn; class precedence over thousands of background threads |
 | Threads at the maximum | The job-policy maximum of 65,536 threads per process resident on one run queue at once, all dispatched under fairness, half removed before dispatch and never run, sleep/wake exactness at 32,768 |
@@ -25,7 +27,7 @@ populations live at once:
 | Peer death | 1,024 pairs dying with handle-carrying traffic in flight: every in-flight grant retired exactly once (no leak, no double drop), the survivor's queued input drained exact, writes after death refused, mass death in both directions leaving no residue |
 
 These are host component evidence over the production kernel primitives
-(`TarwinObject`, `TarwinIPC`, `TarwinSched`, `TarwinTime`, `TarwinMM`, `TarwinSync`); the
+(`TarwinObject`, `TarwinIPC`, `TarwinSched`, `TarwinTime`, `TarwinMM`, `TarwinSync`, `TarwinArchHostedMachine`); the
 on-target acceptance keys still require execution on Tarwin.
 
 Run with `swift test` in this directory, or one suite with

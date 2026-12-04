@@ -8,10 +8,10 @@ import TarwinSyscall
 // register and memory-tail argument gathering, observer pairing, process-exit
 // stack handoff and result register discipline on all three ISAs.
 
-private let hostedLibraryCode: Range<UInt64> = 0x1000..<0x2000
-private let hostedUserRange: Range<UInt64> = 0x4000..<0x8000
+let hostedLibraryCode: Range<UInt64> = 0x1000..<0x2000
+let hostedUserRange: Range<UInt64> = 0x4000..<0x8000
 
-private struct HostedCallProvider: CallProvider {
+struct HostedCallProvider: CallProvider {
   var counts: [UInt64: UInt32]
   var memory: [UInt64: UInt64]
   var copyFailures: Set<UInt64> = []
@@ -68,13 +68,13 @@ private struct HostedCallObserver: CallObserver {
   }
 }
 
-private func scratch(_ count: Int = 8) -> UnsafeMutableBufferPointer<UInt64> {
+func syscallScratch(_ count: Int = 8) -> UnsafeMutableBufferPointer<UInt64> {
   let buffer = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: count)
   buffer.initialize(repeating: 0)
   return buffer
 }
 
-private func release(_ buffer: UnsafeMutableBufferPointer<UInt64>) {
+func releaseSyscallScratch(_ buffer: UnsafeMutableBufferPointer<UInt64>) {
   buffer.deinitialize()
   buffer.deallocate()
 }
@@ -86,8 +86,8 @@ private func syscallValidRegisterCallHolds() -> Bool {
   var provider = HostedCallProvider(
     counts: [TarwinCall.timeRead: 2], memory: [:])
   var observer = HostedCallObserver()
-  let storage = scratch()
-  defer { release(storage) }
+  let storage = syscallScratch()
+  defer { releaseSyscallScratch(storage) }
   let outcome = dispatchCall(
     isa: .x64, savedPC: 0x1102, libraryCode: hostedLibraryCode,
     userRange: hostedUserRange, number: TarwinCall.timeRead,
@@ -109,8 +109,8 @@ private func syscallValidRegisterCallHolds() -> Bool {
 private func syscallOriginGateHolds() -> Bool {
   var provider = HostedCallProvider(counts: [TarwinCall.timeRead: 0], memory: [:])
   var observer = HostedCallObserver()
-  let storage = scratch()
-  defer { release(storage) }
+  let storage = syscallScratch()
+  defer { releaseSyscallScratch(storage) }
   for savedPC in [UInt64(1), 0x1001, 0x2001, 0x3002] {
     let outcome = dispatchCall(
       isa: .x64, savedPC: savedPC, libraryCode: hostedLibraryCode,
@@ -129,8 +129,8 @@ private func syscallOriginGateHolds() -> Bool {
 private func syscallPreHandlerRefusalsHold() -> Bool {
   var provider = HostedCallProvider(counts: [TarwinCall.timeRead: 8], memory: [:])
   var observer = HostedCallObserver()
-  let storage = scratch(2)
-  defer { release(storage) }
+  let storage = syscallScratch(2)
+  defer { releaseSyscallScratch(storage) }
 
   let unassigned = dispatchCall(
     isa: .x64, savedPC: 0x1102, libraryCode: hostedLibraryCode,
@@ -174,8 +174,8 @@ private func syscallArgumentTailHolds() -> Bool {
     counts: [TarwinCall.memoryMap: 8],
     memory: [tail: 101, tail + 8: 102, tail + 16: 103])
   var observer = HostedCallObserver()
-  let storage = scratch()
-  defer { release(storage) }
+  let storage = syscallScratch()
+  defer { releaseSyscallScratch(storage) }
   let registers = CallRegisters(1, 2, 3, 4, 5, tail)
   let valid = dispatchCall(
     isa: .x64, savedPC: 0x1102, libraryCode: hostedLibraryCode,
@@ -220,8 +220,8 @@ private func syscallArgumentTailHolds() -> Bool {
 private func syscallProcessExitHandoffHolds() -> Bool {
   var provider = HostedCallProvider(counts: [TarwinCall.processExit: 1], memory: [:])
   var observer = HostedCallObserver()
-  let storage = scratch()
-  defer { release(storage) }
+  let storage = syscallScratch()
+  defer { releaseSyscallScratch(storage) }
   let outcome = dispatchCall(
     isa: .x64, savedPC: 0x1102, libraryCode: hostedLibraryCode,
     userRange: hostedUserRange, number: TarwinCall.processExit,
@@ -254,8 +254,8 @@ private func syscallX64TrapRegisterDisciplineHolds() -> Bool {
   frame.r13 = 13
   frame.r14 = 14
   frame.r15 = 15
-  let storage = scratch()
-  defer { release(storage) }
+  let storage = syscallScratch()
+  defer { releaseSyscallScratch(storage) }
   let outcome = dispatchX64Syscall(
     frame: &frame, libraryCode: hostedLibraryCode, userRange: hostedUserRange,
     scratch: storage, provider: &provider)
@@ -280,8 +280,8 @@ private func syscallArchitectureTrapBodiesHold() -> Bool {
   arm[0] = 111
   arm[1] = 222
   arm[16] = TarwinCall.timeRead
-  let armScratch = scratch()
-  defer { release(armScratch) }
+  let armScratch = syscallScratch()
+  defer { releaseSyscallScratch(armScratch) }
   let armOutcome = dispatchArm64EL0(
     esr: (UInt64(0x15) << 26) | (1 << 25), spsr: 0, elr: 0x1104,
     gprs: arm, libraryCode: hostedLibraryCode, userRange: hostedUserRange,
@@ -301,8 +301,8 @@ private func syscallArchitectureTrapBodiesHold() -> Bool {
   rv[10] = 111
   rv[11] = 222
   rv[17] = TarwinCall.timeRead
-  let rvScratch = scratch()
-  defer { release(rvScratch) }
+  let rvScratch = syscallScratch()
+  defer { releaseSyscallScratch(rvScratch) }
   let rvOutcome = dispatchRv64EL0(
     scause: 8, sstatus: 0, sepc: 0x1100,
     gprs: rv, libraryCode: hostedLibraryCode, userRange: hostedUserRange,

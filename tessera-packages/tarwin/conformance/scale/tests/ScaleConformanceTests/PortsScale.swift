@@ -166,3 +166,47 @@ private func blankPacket() -> PortPacket {
     #expect(recancel == 0)
   }
 }
+
+@Test func portUserPacketCreditsSustainTheMaximumPendingPopulation() {
+  // §32's 65,536 pending user packets are credits independent of reserved
+  // kernel operations. Fill the accounting exactly, refuse one more, drain
+  // exactly once each, then churn the full credit cycle without leakage.
+  var credits = PortCredits(capacity: 65_536, pending: 0, available: 0)
+  var posted = 0
+  while credits.postUser() { posted += 1 }
+  #expect(posted == 65_536)
+  #expect(credits.available == 65_536)
+  #expect(credits.free() == 0)
+  let postBeyondFull = credits.postUser()
+  #expect(!postBeyondFull)
+  #expect(credits.available == 65_536)
+
+  var taken = 0
+  while credits.take() { taken += 1 }
+  #expect(taken == 65_536)
+  #expect(credits.available == 0)
+  #expect(credits.free() == 65_536)
+  let takeWhenEmpty = credits.take()
+  #expect(!takeWhenEmpty)
+
+  // A hundred full fill/drain cycles exercise slot accounting reuse at the
+  // same population without the count drifting or going negative.
+  var cycle = 0
+  var cycleFailures = 0
+  while cycle < 100 {
+    var roundPosted = 0
+    while roundPosted < 65_536 {
+      if !credits.postUser() { cycleFailures += 1; break }
+      roundPosted += 1
+    }
+    if roundPosted != 65_536 || credits.free() != 0 { cycleFailures += 1 }
+    var roundTaken = 0
+    while roundTaken < 65_536 {
+      if !credits.take() { cycleFailures += 1; break }
+      roundTaken += 1
+    }
+    if roundTaken != 65_536 || credits.available != 0 { cycleFailures += 1 }
+    cycle += 1
+  }
+  #expect(cycleFailures == 0)
+}

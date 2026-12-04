@@ -32,6 +32,7 @@ public func hostedSuites() -> [HostedSuite] {
       name: HostedSuiteName.systemCalls,
       cases: [
         makeSystemCallDispatchCase(),
+        makeUserCopyCase(),
       ]),
     HostedSuite(
       name: HostedSuiteName.scheduling,

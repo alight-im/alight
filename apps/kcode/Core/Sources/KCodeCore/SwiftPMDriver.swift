@@ -102,22 +102,34 @@ public struct SwiftPMDriver: Sendable {
       ?? "swift"
   }
 
-  /// The SDK a request compiles against, resolved from `request.sdk` or
-  /// `KCODE_SDK` — a canonical name matched against the resolved
-  /// toolchain's SDKs first, then installed, then bundled; or a path to
-  /// an `.sdk` directory. Nil compiles against the toolchain's default
-  /// sysroot. An explicitly named SDK that cannot be found is an error.
+  /// The SDK a request compiles against. `request.sdk` or `KCODE_SDK` is
+  /// a canonical name matched against the resolved toolchain's SDKs first,
+  /// then installed, then bundled; or a path to an `.sdk` directory. When
+  /// neither names one and KiOS aliasing is on, the visible KiOS module
+  /// overlay named `kios` applies automatically: it is the SDK
+  /// `kcode kios build` writes into the SDKs directory by default. Without
+  /// that overlay the build uses the toolchain's default sysroot. An
+  /// explicitly named SDK that cannot be found is an error.
   public func sdk(for request: BuildRequest) throws -> SDK? {
-    let environment = ProcessInfo.processInfo.environment
-    guard let id = request.sdk ?? environment["KCODE_SDK"].flatMap({ $0.isEmpty ? nil : $0 })
-    else { return nil }
+    try sdk(for: request, environment: ProcessInfo.processInfo.environment)
+  }
+
+  /// `sdk(for:)`, with the environment explicit so resolution can be
+  /// exercised without changing process-wide state.
+  func sdk(for request: BuildRequest, environment: [String: String]) throws -> SDK? {
     let toolchain = try toolchain(for: request)
-    guard let sdk = sdkStore.find(id, in: toolchain) else {
-      throw KCodeError.invalidArgument(
-        "unknown SDK `\(id)`; `kcode sdk list` shows the installed ones"
-      )
+    if let id = request.sdk ?? environment["KCODE_SDK"].flatMap({ $0.isEmpty ? nil : $0 }) {
+      guard let sdk = sdkStore.find(id, in: toolchain) else {
+        throw KCodeError.invalidArgument(
+          "unknown SDK `\(id)`; `kcode sdk list` shows the installed ones"
+        )
+      }
+      return sdk
     }
-    return sdk
+    guard request.kiosAliasing else { return nil }
+    return sdkStore.all(in: toolchain).first { sdk in
+      sdk.name == "kios" && sdk.isModuleOverlay
+    }
   }
 
   /// The build-products directory `request` uses: its explicit
