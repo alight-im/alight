@@ -178,15 +178,37 @@ public struct UserTraceRingView: @unchecked Sendable {
   }
 }
 
+
+/// One stable copy of a fixed user trace record. Validation and the service's
+/// output read these bytes, never the shared slot a second time: user memory
+/// may change while it is being read, but it cannot change the evidence the
+/// service accepted after validation.
+public struct UserTraceRecord: Sendable {
+  public let header: UserTraceRecordHeader
+  public let bytes: InlineArray<256, UInt8>
+
+  init(header: UserTraceRecordHeader, bytes: InlineArray<256, UInt8>) {
+    self.header = header
+    self.bytes = bytes
+  }
+
+  /// Byte `index` of the accepted record, zero outside the fixed record.
+  public func byte(_ index: UInt64) -> UInt8 {
+    index < UserTraceLayout.recordBytes ? bytes[Int(index)] : 0
+  }
+}
+
 public enum UserTraceDrainResult: Equatable {
   case empty, progress, backpressure, invalid
 }
 
 /// The trace-service cursor for one per-thread user trace ring. Validation
 /// and output backpressure happen before the shared consumer tail moves:
-/// malformed or undelivered evidence can never be skipped silently. `copyByte`
-/// reads a stable slot after the service acquired the head; a producer cannot
-/// reuse that slot until this tail moves.
+/// malformed or undelivered evidence can never be skipped silently. The drain
+/// copies the fixed record once after acquiring the head; validation and the
+/// sink read that snapshot, so writable user memory cannot change evidence
+/// between validation and output. A correct producer cannot reuse the slot
+/// until this tail moves.
 public struct UserTraceDrain: ~Copyable {
   public let capacity: UInt64
   public private(set) var consumed: UInt64 = 0
@@ -198,27 +220,31 @@ public struct UserTraceDrain: ~Copyable {
   }
 
   /// Take at most one record. `sink` receives the record's slot and its
-  /// already validated fixed header; returning false is service backpressure,
+  /// already validated fixed record snapshot; returning false is service backpressure,
   /// not evidence consumed.
   public mutating func step(
     head: UInt64,
     copyByte: (UInt64, UInt64) -> UInt8?,
-    sink: (UInt64, borrowing UserTraceRecordHeader) -> Bool,
+    sink: (UInt64, borrowing UserTraceRecord) -> Bool,
     releaseTail: (UInt64) -> Void
   ) -> UserTraceDrainResult {
     guard head >= consumed, head - consumed <= capacity else { return .invalid }
     guard head != consumed else { return .empty }
     let slot = consumed & (capacity - 1)
+    var bytes: InlineArray<256, UInt8> = .init(repeating: 0)
     var missing = false
-    let parsed = parseUserTraceRecord { index in
-      guard let byte = copyByte(slot, index) else {
+    var index = 0
+    while index < Int(UserTraceLayout.recordBytes) {
+      guard let byte = copyByte(slot, UInt64(index)) else {
         missing = true
-        return 0
+        break
       }
-      return byte
+      bytes[index] = byte
+      index += 1
     }
-    guard !missing, let header = parsed else { return .invalid }
-    guard sink(slot, header) else { return .backpressure }
+    guard !missing, let header = parseUserTraceRecord({ bytes[Int($0)] }) else { return .invalid }
+    let record = UserTraceRecord(header: header, bytes: bytes)
+    guard sink(slot, record) else { return .backpressure }
     consumed += 1
     releaseTail(consumed)
     return .progress

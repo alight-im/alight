@@ -6,7 +6,7 @@
 set -eu
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 exec nice -n 10 sh "$here/guest/run-plan.sh" "probes guest" \
-    probes.verifier-positive probes.verifier-negative probes.hooks \
+    probes.verifier-positive probes.verifier-negative probes.hooks probes.overhead \
     probes.maps-and-rings probes.helper-isolation \
     probes.hook.tracepoint probes.hook.function probes.hook.scheduler probes.hook.syscall \
     probes.hook.block-file probes.hook.packet probes.hook.endpoint probes.hook.audit

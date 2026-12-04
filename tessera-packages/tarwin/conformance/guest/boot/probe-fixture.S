@@ -32,6 +32,7 @@ guest_probe_table:
     probe   block
     probe   file
     probe   audit
+    probe   trivial
 
     // void guest_probe_sync_text(start, bytes): make instructions stored at
     // [start, start + bytes) the ones that execute there.

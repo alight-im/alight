@@ -32,6 +32,7 @@ private struct CompiledProbe {
 private enum Compiled: Int {
   case tally, guardFilter, route, deliver
   case tracepoint, entry, exit, scheduler, sysEnter, sysExit, block, fileEvent, audit
+  case trivial
 
   var probe: CompiledProbe { withUnsafePointer(to: &probeTable) { $0[rawValue] } }
 }
@@ -1448,6 +1449,137 @@ private func endpointHook(_ checks: inout Observations) {
     "with the filter detached the packet is delivered and no context is built")
 }
 
+// MARK: probes.overhead
+
+// §34.1 Probes: "overhead". The attached probe is the compiled and verified
+// `probes/trivial.swift` text, entered through the same helper-vector and
+// native trampoline path as every other native probe here; it reads nothing,
+// writes nothing and returns no verdict. A repetition is `rounds` tracepoint
+// hits through the kernel's hook-point dispatcher. Unarmed and armed
+// repetitions interleave and each side keeps its best, so interruption and
+// emulator jitter raise a measurement instead of lowering it. The case proves
+// the measurement and the attach/detach lifecycle on target; whether the
+// number meets §27.4's reference-device budget is the controller's sealed
+// `probe.trivial-ns` performance gate, not a judgement this emulator makes.
+
+private let overheadRounds: UInt64 = 4096
+private let overheadRepetitions: UInt64 = 7
+
+private struct TrivialOverhead {
+  var clock = false
+  var built = false
+  var completed = false
+  var armFailed = false
+  var drainFailed = false
+  var cost: UInt64 = 0
+  var unarmedBest: UInt64 = .max
+  var armedBest: UInt64 = .max
+  var unarmedEntries: UInt64 = 0
+  var armedEntries: UInt64 = 0
+  var failures: UInt64 = 0
+  var owned = true
+}
+
+private func trivialOverheadRepetition(
+  _ point: UnsafeMutablePointer<ProbeHookPoint>,
+  dispatcher: UnsafeMutablePointer<ProbeDispatcher>, entries: inout UInt64
+) -> UInt64 {
+  let start = guestBootNanoseconds()
+  var round: UInt64 = 0
+  while round < overheadRounds {
+    point.pointee.observe(
+      cpu: 0,
+      context: { ProbeContext.tracepoint(wordCount: 1, word: { _ in 0 }) },
+      meter: { 0 },
+      enter: { image, lanes in
+        entries &+= 1
+        actingCpu = 0
+        return dispatcher.pointee.enter(image: image, cpu: 0, context: lanes)
+      })
+    round &+= 1
+  }
+  return guestBootNanoseconds() &- start
+}
+
+private func measureTrivialOverhead() -> TrivialOverhead {
+  var result = TrivialOverhead()
+  guard guestLowPowerPrepare() else { return result }
+  result.clock = true
+  var blocks = Blocks()
+  defer {
+    dispatcher = nil
+    blocks.release()
+  }
+  guard installDispatcher(&blocks), let dispatcher,
+    let text = mapText(&blocks, .trivial),
+    let image = loaded(&blocks, text, hook: .tracepoint, maps: noMaps),
+    let made = ProbeHookPoint(identifier: 24, hook: .tracepoint)
+  else { return result }
+  result.built = true
+  let point = blocks.place(made)
+  result.cost = Compiled.trivial.probe.cost
+
+  var repetition: UInt64 = 0
+  while repetition < overheadRepetitions {
+    let unarmed = trivialOverheadRepetition(
+      point, dispatcher: dispatcher, entries: &result.unarmedEntries)
+    guard point.pointee.claim(image: image),
+      point.pointee.arm(image: image, worstCaseCost: result.cost)
+    else {
+      result.armFailed = true
+      return result
+    }
+    let armed = trivialOverheadRepetition(
+      point, dispatcher: dispatcher, entries: &result.armedEntries)
+    if !point.pointee.unpublishAndDrain(image: image) { result.drainFailed = true }
+    if unarmed < result.unarmedBest { result.unarmedBest = unarmed }
+    if armed < result.armedBest { result.armedBest = armed }
+    repetition &+= 1
+  }
+  result.failures = point.pointee.failureCount
+  result.owned = point.pointee.owned
+  result.completed = !result.armFailed && !result.drainFailed
+  return result
+}
+
+private func overhead(_ context: inout CaseContext) {
+  let heap = HeapMark()
+  let result = measureTrivialOverhead()
+  let restored = heap.restored
+
+  context.capture.note("rounds", overheadRounds)
+  context.capture.note("repetitions", overheadRepetitions)
+  context.capture.note("verified-worst-case-instructions", result.cost)
+  if result.unarmedBest != .max {
+    context.capture.note("unarmed-total-nanoseconds", result.unarmedBest)
+    context.capture.note("unarmed-hit-nanoseconds", result.unarmedBest / overheadRounds)
+  }
+  if result.armedBest != .max {
+    context.capture.note("armed-total-nanoseconds", result.armedBest)
+    context.capture.note("armed-hit-nanoseconds", result.armedBest / overheadRounds)
+  }
+  if result.unarmedBest != .max && result.armedBest != .max {
+    context.capture.note(
+      "hit-overhead-nanoseconds",
+      result.armedBest > result.unarmedBest
+        ? (result.armedBest &- result.unarmedBest) / overheadRounds : 0)
+  }
+  context.expect(result.clock, "the machine has a boot clock")
+  context.expect(result.built, "the compiled trivial probe is loaded at a tracepoint")
+  context.expect(
+    result.cost != 0 && result.cost <= ProbeLimit.instructions,
+    "the trivial probe carries a verified cost inside the instruction bound")
+  context.expect(result.completed, "every repetition arms, measures and drains the probe")
+  context.expect(!result.armFailed, "the trivial probe is armed by its owning image")
+  context.expect(!result.drainFailed && !result.owned, "every repetition's probe drains exactly once")
+  context.expect(result.unarmedEntries == 0, "an unarmed hit never enters a probe")
+  context.expect(
+    result.armedEntries == overheadRounds &* overheadRepetitions,
+    "every armed hit enters the compiled probe exactly once")
+  context.expect(result.failures == 0, "no trivial hit is rejected")
+  context.expect(restored, "the heap returned to its starting state")
+}
+
 func nativeProbeCases() -> [GuestCase] {
   [
     GuestCase("probes.maps-and-rings") { context in
@@ -1455,6 +1587,7 @@ func nativeProbeCases() -> [GuestCase] {
       measured(&context) { mapsAndRings(&$0, actors: actors) }
     },
     GuestCase("probes.helper-isolation") { context in measured(&context, helperIsolation) },
+    GuestCase("probes.overhead", overhead),
     GuestCase("probes.hook.tracepoint") { context in measured(&context, tracepointHook) },
     GuestCase("probes.hook.function") { context in measured(&context, functionHook) },
     GuestCase("probes.hook.scheduler") { context in measured(&context, schedulerHook) },
