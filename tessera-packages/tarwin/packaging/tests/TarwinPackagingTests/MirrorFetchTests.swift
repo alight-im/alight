@@ -275,6 +275,31 @@ final class MirrorFetchTests: XCTestCase {
     XCTAssertFalse(FileManager.default.fileExists(atPath: output))
   }
 
+  func testMetadataEditionInventoryMismatchFailsTheCrossCheck() throws {
+    let fixture = try prepareMirrorFetchFixture()
+    defer { removeMirrorFetchFixture(fixture) }
+    // The package binding stays exact while one edition's device-facing size
+    // evidence lies; reconstruction must refuse that discovery record rather
+    // than letting the archive digest excuse it.
+    var foreign = fixture.metadata
+    foreign.editions[0].imageSize += 1
+    let server = try serveMirrorFetch(fixture) { server in
+      let inside = String(fixture.releasePrefix.dropFirst())
+      server.publish(
+        inside + "train.trm", bytes: encodeTrainReleaseMetadata(foreign))
+    }
+    defer { server.stop() }
+    let output = fetchOutputPath()
+
+    XCTAssertThrowsError(try fetch(fixture, server: server, output: output)) { error in
+      guard case TrainMirrorFetchError.metadataMismatch = error else {
+        XCTFail("expected metadataMismatch, got \(error)")
+        return
+      }
+    }
+    XCTAssertFalse(FileManager.default.fileExists(atPath: output))
+  }
+
   func testExistingOutputIsNeverReplaced() throws {
     let fixture = try prepareMirrorFetchFixture()
     defer { removeMirrorFetchFixture(fixture) }
