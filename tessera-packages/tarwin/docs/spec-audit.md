@@ -1465,8 +1465,11 @@ ends with the line "End of the audit."; a copy that does not is cut.
 
 - §1.4 rule 2 (Swift only, Embedded Swift, strict concurrency): the kernel
   packages are Swift; the freestanding gate is
-  `conformance/check-embedded.sh`. Gap: `Tarboot` and `TarwinNet` fail the
-  no-allocation embedded gate; `TarwinDevice` (DV-091), `TRFS` and
+  `conformance/check-embedded.sh`. Gap: `TarwinNet` fails the
+  no-allocation embedded gate. `Tarboot` passes it for the three targets
+  now that the gate compiles its `Signing` sources with the rest of the
+  module, after `TarwinSecurity`, which they import (it had failed on
+  `BootSignerClass` not being found, not on an allocation); `TarwinDevice` (DV-091), `TRFS` and
   `TRFSBlock` pass it. `tarwin-device/Sources/TarwinFirmware` (AML and
   device-tree interpretation, DV-092) allocates and is outside the gate.
 - §1.4 rule 3 ("A section is implemented when its conformance tests (section
@@ -2382,6 +2385,20 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     no refusal stands for slot selection, load, authentication,
     measurement, placement and exit. The harness does not read the TPM's
     PCR 8 and 9 or the event log on this path.
+    `tarboot/uefi/qemu/tarwin.sh` now runs the same boot from tarboot's
+    own tree (the unchanged application, Secure Boot enforcing, behind
+    the stand-in) and reads the stage through the QEMU monitor
+    (`TARBOOT_INSPECT` of `uefi/qemu/run.sh`): with a composed aarch64
+    kernel on QEMU 10.1 it reads `stage 4` twice, at two different
+    virtual bases. It is the same credit, not an observation of the
+    steps.
+  - The composed aarch64 kernel entered this way idles at `memory` and
+    goes no further, where the raw payload's boot goes on to the
+    scheduler: the application hands over ACPI and no device tree, and
+    the kernel composition finds its interrupt controller only in a
+    device tree (`tessera/build/tarwin-kernel/Sources/TarwinKernel/ArchAarch64.swift`,
+    `DeviceMemory.swift`). A gap of the composition, not of what
+    tarboot hands over (§6.4, decision BO-070).
   - What stands in: the firmware's reported UEFI and ACPI versions (the
     stand-in reports UEFI 2.10 and ACPI 6.5; the EDK II under it reports
     2.70 and 6.3, which the `stock` rows still refuse), the early

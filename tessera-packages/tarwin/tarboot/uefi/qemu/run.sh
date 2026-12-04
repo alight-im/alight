@@ -36,6 +36,14 @@
 # TARBOOT_PANIC_RESET=1 asks the boot-path test kernel, through a file in
 # QEMU's firmware configuration, to commit a panic record and reset the
 # machine.
+# TARBOOT_INSPECT names a command that examines the running machine through
+# its QEMU monitor (`$TARBOOT_INSPECT <monitor socket>`, exit status 0 when
+# it found what it looks for). The application has no console once it has
+# left boot services, so from the admission line on the command is run every
+# few seconds; when it first succeeds the machine runs TARBOOT_SETTLE
+# seconds more (default 5), the command examines it once more with its
+# output shown, and run.sh exits with that status, or with 1 when the
+# command never succeeded.
 #
 # The machine runs, across any restarts tarboot asks for, until the kernel
 # powers it off, tarboot hands back to firmware (`tarboot: stopped`) or
@@ -163,9 +171,14 @@ trap 'kill "$(cat "$work/tpm.pid" 2>/dev/null)" 2>/dev/null || true' EXIT
 # continues with those the previous run left.
 if [ "${TARBOOT_VARS:-}" != keep ] || [ ! -f "$work/vars.fd" ]; then cp "$vars" "$work/vars.fd"; fi
 rm -f "$work/console" && : > "$work/console"
+monitor=none
+[ -z "${TARBOOT_INSPECT:-}" ] || {
+  rm -f "$work/monitor"
+  monitor=unix:$work/monitor,server=on,wait=off
+}
 # shellcheck disable=SC2086
 "$qemu" $machine -cpu "${GUEST_CPU:-max}" -smp "${GUEST_CPUS:-2}" -m "${GUEST_MEMORY:-16G}" \
-  -display none -monitor none -serial file:"$work/console" \
+  -display none -monitor "$monitor" -serial file:"$work/console" \
   -drive if=pflash,format=raw,readonly=on,file="$code" \
   -drive if=pflash,format=raw,file="$work/vars.fd" \
   -chardev socket,id=tpm,path="$work/tpm.ctrl" -tpmdev emulator,id=tpm0,chardev=tpm \
@@ -176,12 +189,23 @@ rm -f "$work/console" && : > "$work/console"
 machine_pid=$!
 # The kernel powers the machine off; a tarboot that hands back to firmware
 # says so, and firmware then idles or tries other boot options.
-waited=0
+waited=0 status=0
+[ -z "${TARBOOT_INSPECT:-}" ] || status=1  # until the kernel is inspected
 while kill -0 $machine_pid 2>/dev/null && [ $waited -lt "$seconds" ] &&
   ! grep -q '^tarboot: stopped' "$work/console"; do
+  if [ -n "${TARBOOT_INSPECT:-}" ] && [ $((waited % 3)) = 0 ] &&
+    grep -q '^tarboot: platform admitted' "$work/console" &&
+    $TARBOOT_INSPECT "$work/monitor" >/dev/null 2>&1
+  then
+    sleep "${TARBOOT_SETTLE:-5}"
+    status=0
+    $TARBOOT_INSPECT "$work/monitor" >&2 || status=$?
+    break
+  fi
   sleep 1
   waited=$((waited + 1))
 done
 kill $machine_pid 2>/dev/null || true
 wait $machine_pid 2>/dev/null || true
 cat "$work/console"
+exit $status
