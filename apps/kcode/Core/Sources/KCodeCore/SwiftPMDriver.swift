@@ -44,6 +44,12 @@ public struct SwiftPMDriver: Sendable {
   /// does not name one explicitly.
   public var derivedDataStore: DerivedDataStore
 
+  /// Unless a request opts in, build-like operations do not resolve
+  /// dependencies implicitly: SwiftPM's automatic resolution can rewrite
+  /// `Package.resolved` inside a read-only checkout. Resolving or updating is
+  /// then an explicit `kcode resolve`/`update`.
+  private static let resolutionPinningFlags = ["--disable-automatic-resolution"]
+
   /// Creates a driver. `store` and `sdkStore` default to the ambient
   /// directories (`KCODE_TOOLCHAINS`/`KCODE_HOME`/`~/.kcode/…`).
   public init(
@@ -337,6 +343,9 @@ public struct SwiftPMDriver: Sendable {
       arguments += ["--target", target]
     }
     arguments += ["--scratch-path", derivedData(for: request).path]
+    if !request.automaticallyResolveDependencies {
+      arguments += Self.resolutionPinningFlags
+    }
     if let sdk = try sdk(for: request) {
       arguments += Self.sdkFlags(sdk)
     }
@@ -397,6 +406,9 @@ public struct SwiftPMDriver: Sendable {
       arguments += ["--enable-code-coverage"]
     }
     arguments += ["--scratch-path", derivedData(for: request).path]
+    if !request.automaticallyResolveDependencies {
+      arguments += Self.resolutionPinningFlags
+    }
     if let sdk = try sdk(for: request) {
       arguments += Self.sdkFlags(sdk)
     }
@@ -438,6 +450,9 @@ public struct SwiftPMDriver: Sendable {
       arguments.append(executable)
     }
     arguments += ["--scratch-path", derivedData(for: request).path]
+    if !request.automaticallyResolveDependencies {
+      arguments += Self.resolutionPinningFlags
+    }
     if let sdk = try sdk(for: request) {
       arguments += Self.sdkFlags(sdk)
     }
@@ -496,6 +511,9 @@ public struct SwiftPMDriver: Sendable {
       arguments += ["--build-system", buildSystem.rawValue]
     }
     arguments += ["--scratch-path", derivedData(for: request).path]
+    if !request.automaticallyResolveDependencies {
+      arguments += Self.resolutionPinningFlags
+    }
     if let destination = request.destination {
       arguments += destination.swiftPMFlags
       arguments += destination.iOSFamilySwiftPMFlags

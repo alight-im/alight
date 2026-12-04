@@ -7,6 +7,9 @@ import TarwinSync
 /// slots as the ledger has accounts; while an account is open its slot
 /// holds the koid the composition opened it with, and attribution never
 /// depends on a later process-table lookup.
+// Invariant: the caller's pinning promise above, taken once; the buffer is
+// read and written only under the space's lock.
+@safe
 public struct KernelEnergyState: ~Copyable {
   var ledger: EnergyLedger
   let koids: UnsafeMutableBufferPointer<UInt64>

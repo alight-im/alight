@@ -40,6 +40,7 @@ public enum ThermalZoneChange: Equatable, Sendable {
 ///
 /// One spin lock covers the table. It is taken with nothing else held and
 /// nothing is called under it except the Boot clock.
+@safe
 public struct KernelThermalSpace: ~Copyable, @unchecked Sendable {
   private let state: UnsafeMutablePointer<KernelThermalState>
   private let lock = KernelSpinLock()

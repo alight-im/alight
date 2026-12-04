@@ -36,6 +36,24 @@ struct KiosModuleSupportTests {
     #expect(KiosTree.compilerToolModuleName("-tool") == nil)
   }
 
+  @Test func clangModulePackagesIncludeVendoredFoundation() throws {
+    let root = FileManager.default.temporaryDirectory
+      .appending(path: "kcode-kios-tree-\(UUID().uuidString)", directoryHint: .isDirectory)
+    let framework = root.appending(path: "KExample", directoryHint: .isDirectory)
+    let foundation = root.appending(path: "ThirdParty/swift-foundation", directoryHint: .isDirectory)
+    for package in [framework, foundation] {
+      try FileManager.default.createDirectory(at: package, withIntermediateDirectories: true)
+      try Data("// swift-tools-version: 6.4\nimport PackageDescription\n".utf8)
+        .write(to: package.appending(path: "Package.swift"))
+    }
+
+    let tree = try #require(KiosTree(at: root))
+    let clangPackages = tree.clangModulePackages(built: ["KExample"])
+    #expect(clangPackages.contains(framework))
+    #expect(clangPackages.contains(foundation))
+    #expect(!tree.clangModulePackages(built: []).contains(framework))
+  }
+
   @Test func macroToolsJoinTheCompileCommand() throws {
     let fixture = try Fixture()
     let tool = try fixture.addTool("KSwiftUICoreMacros-tool")
