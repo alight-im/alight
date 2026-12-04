@@ -297,6 +297,41 @@ measure("boot block admission", units: 2_000_000, unit: "block") {
 let base = [UInt8]("base".utf8).withUnsafeBytes { SHA256.hash($0) }
 let target = [UInt8]("target".utf8).withUnsafeBytes { SHA256.hash($0) }
 
+// Update-path choice: live activation is a fixed number of digest
+// comparisons and the fallback window lookup is bounded, short window or full.
+for windowLength in [2, 52] {
+  let pathHistory = trains(windowLength)
+  let pathWindow = pathHistory.withUnsafeBufferPointer { TrainWindow(history: $0)! }
+  let kernel = [UInt8]("kernel".utf8).withUnsafeBytes { SHA256.hash($0) }
+  let tableDigest = [UInt8]("table".utf8).withUnsafeBytes { SHA256.hash($0) }
+  let pathManifest = TrainManifest(
+    window: pathWindow, slot: .b, kernelChanged: false, firmwareChanged: false,
+    tarbootChanged: false, securityVersion: 1, bootSetSize: 4096, bootSetDigest: kernel,
+    bootSetSignatureSize: 64, bootSetSignatureDigest: tableDigest, kernelDigest: kernel,
+    systemCallTable: tableDigest, baseRoot: base, targetRoot: target,
+    deltaSize: UInt64(systemDeltaHeaderBytes), deltaDigest: target)!
+  let pathRunning = RunningSystem(
+    train: pathHistory[0], slot: .a, kernelDigest: kernel, systemCallTable: tableDigest,
+    softRebootAvailable: true)
+  let otherKernelRunning = RunningSystem(
+    train: pathHistory[0], slot: .a, kernelDigest: target, systemCallTable: tableDigest,
+    softRebootAvailable: true)
+  measure("update path choice, \(windowLength)-train window", units: 2_000_000, unit: "choice") {
+    var live: UInt64 = 0
+    var soft: UInt64 = 0
+    for round in 0..<2_000_000 {
+      let running = round & 1 == 0 ? pathRunning : otherKernelRunning
+      switch updatePath(manifest: pathManifest, running: running) {
+      case .liveActivation: live &+= 1
+      case .softReboot: soft &+= 1
+      case .fullReboot: break
+      }
+    }
+    precondition(live == 1_000_000 && soft == 1_000_000)
+    return live + soft
+  }
+}
+
 // Snapshot table: bind and release cost with 1,000 and 1,000,000 live processes.
 for processes in [1_000, 1_000_000] {
   var table = LiveSnapshots(bootRoot: base)

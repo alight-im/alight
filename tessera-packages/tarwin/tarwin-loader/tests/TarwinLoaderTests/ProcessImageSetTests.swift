@@ -119,6 +119,7 @@ final class SetInstaller: ProcessImageInstaller {
   private var byName: [String: Int] = [:]
   var log: [String] = []
   var refusesInstall: Set<String> = []
+  var finishLoadSucceeds = true
   var context = ImageInitializerContext.processMainThread
   private(set) var bases: [Int: UInt64] = [:]
   private(set) var bound: [Int: [UInt64]] = [:]
@@ -179,6 +180,8 @@ final class SetInstaller: ProcessImageInstaller {
   func importAddresses(of image: Int) -> UnsafeMutableBufferPointer<UInt64>? {
     images[image].addresses
   }
+
+  func finishLoad(context: ImageInitializerContext) -> Bool { finishLoadSucceeds }
 
   func install(_ image: Int, imports: UnsafeBufferPointer<UInt64>) -> ProcessImageInstalled? {
     let pinned = images[image]
@@ -473,6 +476,24 @@ final class ProcessImageSetTests: XCTestCase {
     XCTAssertEqual(installer.calls("remove"), ["core"])
     XCTAssertEqual(installer.calls("close").sorted(), ["app", "core", "ui"])
     XCTAssertTrue(process.isEmpty)
+  }
+
+  func testAFinishRefusalAfterEveryInstallUndoesTheWholeLoadBeforeInitializers() {
+    let process = SetProcess()
+    let installer = process.installer
+    installer.add(SetImage(name: "app", imports: [call("ui", "draw")], executable: true))
+    installer.add(SetImage(name: "ui", exports: [function("draw")]))
+    installer.finishLoadSucceeds = false
+    XCTAssertEqual(process.load("app"), .refused(.install))
+    // Both installed images leave dependent before dependency, although the
+    // refusal came only after both installs and registrations completed.
+    XCTAssertEqual(installer.calls("remove"), ["app", "ui"])
+    XCTAssertEqual(installer.calls("close").sorted(), ["app", "ui"])
+    XCTAssertTrue(process.isEmpty)
+    XCTAssertEqual(process.initializers(on: .processMainThread).last, .done)
+
+    installer.finishLoadSucceeds = true
+    XCTAssertEqual(process.load("app"), .loaded(first: 0, count: 2))
   }
 
   func testStorageBoundsTheChainAndTheImagesAndARefusalForItLeavesNothing() {

@@ -696,6 +696,38 @@ public struct KernelMemorySpace<Lock: KernelSleepLockBackend>: ~Copyable, @unche
 
   // MARK: Translations
 
+  /// Collect every live address space's hardware access evidence into the
+  /// object space's frame ages and clear it for the next aging epoch. This
+  /// is the memory lock's composition of `KernelAddressTranslations.collectAccessed`:
+  /// the pressure thread calls it immediately before `MemoryComposition.ageMemoryColdness`,
+  /// so user accesses satisfied entirely by a processor's page-table walk are
+  /// hot evidence rather than indistinguishable from a cold page. False when
+  /// the caller cannot hold the memory lock or any address space's tables
+  /// refuse the scan; the epoch is skipped then rather than aging memory
+  /// blind.
+  @_semantics("tarwin.context.sleepable")
+  public func collectMemoryAccesses<Translations: KernelAddressTranslations>(
+    translations: Translations
+  ) -> Bool {
+    let complete: Bool? = serialized {
+      var complete = true
+      for slot in 0..<spaceRecords.count {
+        gate.lock()
+        let live = spaceRecords[slot].state == AddressSpaceRecord.live
+        gate.unlock()
+        guard live else { continue }
+        switch translations.collectAccessed(slot: slot, objects: memory.objects, addressSpace: spaces[slot]) {
+        case .done, .unchanged:
+          continue
+        case .noMemory, .invalid, .refused:
+          complete = false
+        }
+      }
+      return complete
+    }
+    return complete ?? false
+  }
+
   /// Invalidate the device translation caches of every binding of the
   /// process whose address space is in `slot`, for `[base, base + size)`.
   /// Section 13.12's "with the same permissions": a device bound to the

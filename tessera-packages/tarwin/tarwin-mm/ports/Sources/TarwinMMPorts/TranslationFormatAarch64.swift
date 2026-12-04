@@ -108,6 +108,10 @@
       )
     }
 
+    public func leafAccessed(_ entry: UInt64, depth: Int) -> Bool { entry & 0x400 != 0 }
+
+    public func clearingLeafAccess(_ entry: UInt64, depth: Int) -> UInt64 { entry & ~UInt64(0x400) }
+
     public func replacementNeedsBreak(old: UInt64, new: UInt64, depth: Int) -> Bool {
       guard depth >= 0, depth <= 3 else { return true }
       switch armStageOneLiveEdit(old: old, new: new, level: UInt8(3 - depth)) {

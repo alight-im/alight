@@ -90,6 +90,14 @@ public protocol ProcessImageInstaller {
   mutating func install(_ image: Image, imports: UnsafeBufferPointer<UInt64>)
     -> ProcessImageInstalled?
 
+  /// Every image of one load is installed and registered, before any of its
+  /// initializers is sealed for execution. Finish the process-wide state the
+  /// load as a whole establishes. False refuses the whole load, which is then
+  /// rolled back newest first. For the process's initial load this is where
+  /// the static-TLS surplus is reserved: every initial image's block is known
+  /// and no initializer has run.
+  mutating func finishLoad(context: ImageInitializerContext) -> Bool
+
   /// Unmap an installed image from the process. Its registration and its
   /// module name are withdrawn already.
   mutating func remove(_ image: Image)
@@ -390,8 +398,13 @@ public struct ProcessImageSet<Installer: ProcessImageInstaller>: ~Copyable {
       }
     }
 
-    // Every image of the call is bound, sealed and registered: only now can
-    // an initializer of any of them be given out.
+    // Every image of the call is bound, sealed and registered. Process-wide
+    // state that needs the whole set (the static-TLS surplus of an initial
+    // load) is finished before any initializer may run.
+    guard installer.finishLoad(context: context) else {
+      return fail(.install, depth, first, installer: &installer)
+    }
+    // Only now can an initializer of any of them be given out.
     for index in first..<count {
       guard var entry = entries[index] else { continue }
       _ = entry.initializers.sealForExecution()

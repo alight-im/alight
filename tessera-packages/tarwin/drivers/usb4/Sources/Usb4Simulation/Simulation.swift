@@ -77,6 +77,8 @@ public final class SimulatedPort {
   public var type: Usb4AdapterType = .inactive
   /// The adapter configuration space, dwords.
   public var space: [UInt32] = [UInt32](repeating: 0, count: 256)
+  /// The HOPS configuration space: two dwords per entry by input hop ID.
+  public var hops: [Int: [UInt32]] = [:]
   /// Lane ports: whether a trained link is up, and what it connects.
   public var linkUp = false
   public var linkPartner: (router: Usb4Route, port: Int)?
@@ -169,18 +171,27 @@ public final class SimulatedNetwork {
   private func read(space: Usb4ConfigSpace, port: UInt8, router: SimulatedRouter, offset: Int, length: Int)
     -> [UInt32]?
   {
-    let backing: [UInt32]
     switch space {
     case .router:
-      backing = router.routerSpace
+      let backing = router.routerSpace
+      guard length > 0, offset >= 0, offset + length <= backing.count else { return nil }
+      return Array(backing[offset..<offset + length])
     case .port:
       guard let adapter = router.ports[Int(port)] else { return nil }
-      backing = adapter.space
+      let backing = adapter.space
+      guard length > 0, offset >= 0, offset + length <= backing.count else { return nil }
+      return Array(backing[offset..<offset + length])
+    case .hops:
+      guard let adapter = router.ports[Int(port)], length > 0, length % 2 == 0, offset % 2 == 0
+      else { return nil }
+      var out: [UInt32] = []
+      for index in stride(from: offset, to: offset + length, by: 2) {
+        out.append(contentsOf: adapter.hops[index] ?? [0, 0])
+      }
+      return out
     default:
       return nil
     }
-    guard length > 0, offset >= 0, offset + length <= backing.count else { return nil }
-    return Array(backing[offset..<offset + length])
   }
 
   private func write(space: Usb4ConfigSpace, port: UInt8, router: SimulatedRouter, offset: Int, data: [UInt32])
@@ -196,9 +207,35 @@ public final class SimulatedNetwork {
         offset + data.count <= adapter.space.count
       else { return false }
       adapter.space.replaceSubrange(offset..<offset + data.count, with: data)
+      if adapter.type == .pcieUp || adapter.type == .pcieDown {
+        trainPcie(adapter)
+      }
+      return true
+    case .hops:
+      guard let adapter = router.ports[Int(port)], data.count % 2 == 0, offset % 2 == 0
+      else { return false }
+      for index in stride(from: 0, to: data.count, by: 2) {
+        adapter.hops[offset + index] = [data[index], data[index + 1]]
+      }
       return true
     default:
       return false
+    }
+  }
+
+  /// The PCIe link training model: a PCIe adapter reaches L0 when its
+  /// own path is enabled and training is asked for. A link that never
+  /// gets both stays in detect, which the driver's time limit catches.
+  private func trainPcie(_ adapter: SimulatedPort) {
+    let state = adapter.space[0]
+    let control = adapter.space[1]
+    let pathEnabled = state & 1 << 31 != 0
+    let training = control & 1 != 0
+    let ltssm = state >> 25 & 0xf
+    if pathEnabled, training, ltssm != 6 {
+      adapter.space[0] = state & ~(0xf << 25) | 6 << 25
+    } else if !training {
+      adapter.space[0] = state & ~(0xf << 25)
     }
   }
 }

@@ -475,6 +475,14 @@ public struct ProcessImageMemoryInstaller<Port: ProtectedMemoryPort, Provider: P
       placement: placement, exports: open.resources.exports, registration: bound.registration)
   }
 
+  public mutating func finishLoad(context: ImageInitializerContext) -> Bool {
+    guard context == .processMainThread else { return true }
+    // The surplus is process-lifetime state. Publishing it is idempotent:
+    // the set of initial images is closed the first time an initial load
+    // completes, and later initial-context completions change nothing.
+    return layout.pointee.hasSurplus || layout.pointee.reserveSurplus()
+  }
+
   public mutating func remove(_ image: Int) {
     guard var open = opened(image), let bound = open.bound, let placement = open.placement
     else { return }
@@ -496,7 +504,15 @@ public struct ProcessImageMemoryInstaller<Port: ProtectedMemoryPort, Provider: P
     // back to what it was. An older image's block stays reserved, as blocks
     // after it were laid out from it.
     if newest == image {
-      if let before = open.layoutBefore { layout.pointee = before }
+      let hadSurplus = layout.pointee.hasSurplus
+      if let before = open.layoutBefore {
+        layout.pointee = before
+        // The 64 KiB late-load surplus belongs to the process once the
+        // initial load publishes it, not to the newest image being removed.
+        // Restore it over the blocks that remain so a later image can still
+        // use it.
+        if hadSurplus, !layout.pointee.hasSurplus { _ = layout.pointee.reserveSurplus() }
+      }
       newest = open.older
     }
     if open.older >= 0 { slots[open.older].open?.newer = open.newer }
