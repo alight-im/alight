@@ -1,9 +1,44 @@
-/// What a texture may be used for.
+/// What a texture may be used for. The bit positions are the resource usage
+/// bits of Tarwin.md section 22.7 rule 4, so the driver object and Tarwin's
+/// registry proof name the same authority. `renderTarget` and
+/// `presentSource` remain the KMetal-facing names of rendering and blit-source
+/// authority.
 public enum KMetalTextureUsage {
-  public static let renderTarget: UInt64 = 1 << 0
-  /// May be copied to a drawable by a presentation.
-  public static let presentSource: UInt64 = 1 << 1
-  public static let all: UInt64 = (1 << 2) - 1
+  public static let scanout: UInt64 = 1 << 0
+  public static let sharing: UInt64 = 1 << 1
+  public static let rendering: UInt64 = 1 << 2
+  public static let blitSource: UInt64 = 1 << 3
+  public static let blitDestination: UInt64 = 1 << 4
+  public static let videoReference: UInt64 = 1 << 5
+  public static let protected: UInt64 = 1 << 6
+  public static let all: UInt64 = (1 << 7) - 1
+
+  public static let renderTarget = rendering
+  public static let presentSource = blitSource
+
+  /// Whether the exact usage mask is representable and the context's
+  /// operation classes are enough authority for it. Sharing is not itself a
+  /// render operation; scanout, rendering and blit uses are. A video reference
+  /// needs one explicit video class, and protected content the protected
+  /// class. Family feature support is checked separately.
+  public static func validClassAuthority(_ usage: UInt64, operations: UInt64) -> Bool {
+    guard usage != 0, usage & ~all == 0,
+      operations != 0, operations & ~KMetalOperation.all == 0
+    else { return false }
+    if usage & (scanout | rendering | blitSource | blitDestination) != 0,
+      operations & KMetalOperation.render == 0
+    { return false }
+    if usage & videoReference != 0,
+      operations & (KMetalOperation.videoDecode | KMetalOperation.videoEncode) == 0
+    { return false }
+    if usage & protected != 0, operations & KMetalOperation.protected == 0 { return false }
+    return true
+  }
+
+  /// Whether one command use is present in a texture's explicit usage set.
+  public static func permits(_ usage: UInt64, objectUsage: UInt64) -> Bool {
+    usage != 0 && usage & ~all == 0 && objectUsage & usage == usage
+  }
 }
 
 /// A client reference to one texture. It names a slot and a generation of
@@ -22,6 +57,13 @@ public struct KMetalTextureSlot {
   internal var binding: UInt64 = 0
   internal var width: UInt32 = 0
   internal var height: UInt32 = 0
+  internal var depth: UInt32 = 0
+  internal var layers: UInt32 = 0
+  internal var mipLevels: UInt32 = 0
+  internal var sampleCount: UInt32 = 0
+  internal var format: UInt32 = 0
+  internal var layout: UInt32 = 0
+  internal var compression: UInt32 = 0
   internal var usage: UInt64 = 0
   /// Presentations that reference the texture and have not completed on the
   /// GPU.
@@ -37,7 +79,23 @@ public struct KMetalTextureDescription: Equatable {
   public let binding: UInt64
   public let width: UInt32
   public let height: UInt32
+  public let depth: UInt32
+  public let layers: UInt32
+  public let mipLevels: UInt32
+  public let sampleCount: UInt32
+  /// Exact nonzero family/KMetal format and memory-layout tokens. The table
+  /// compares and preserves them; the family that admitted the texture is
+  /// responsible for their meaning and support.
+  public let format: UInt32
+  public let layout: UInt32
+  /// Zero is uncompressed. A nonzero token is the exact compression metadata
+  /// admitted by the family.
+  public let compression: UInt32
   public let usage: UInt64
+
+  public func permitsUsage(_ usage: UInt64) -> Bool {
+    KMetalTextureUsage.permits(usage, objectUsage: self.usage)
+  }
 }
 
 /// The textures of one process's contexts (Tarwin.md section 22).
@@ -74,12 +132,19 @@ public struct KMetalTextureTable: ~Copyable {
   }
 
   /// Create a texture over a binding the driver established in `context`.
+  /// Every dimension, sample count, exact format, memory layout, compression
+  /// token and usage capability is stated by the family after it validates
+  /// support; none is inferred later from mutable client memory.
   public mutating func create(
     context: borrowing KMetalContext, binding: UInt64, width: UInt32, height: UInt32,
-    usage: UInt64
+    depth: UInt32, layers: UInt32, mipLevels: UInt32, sampleCount: UInt32,
+    format: UInt32, layout: UInt32, compression: UInt32, usage: UInt64
   ) -> KMetalTexture? {
-    guard context.acceptsWork, context.permits(KMetalOperation.render), binding != 0,
-      width != 0, height != 0, usage != 0, usage & ~KMetalTextureUsage.all == 0, freeHead >= 0
+    guard context.acceptsWork, binding != 0,
+      width != 0, height != 0, depth != 0, layers != 0,
+      mipLevels != 0, sampleCount != 0, format != 0, layout != 0,
+      KMetalTextureUsage.validClassAuthority(usage, operations: context.operations),
+      freeHead >= 0
     else { return nil }
     let index = Int(freeHead)
     guard slots[index].generation < Self.maximumGeneration else { return nil }
@@ -90,6 +155,13 @@ public struct KMetalTextureTable: ~Copyable {
     slots[index].binding = binding
     slots[index].width = width
     slots[index].height = height
+    slots[index].depth = depth
+    slots[index].layers = layers
+    slots[index].mipLevels = mipLevels
+    slots[index].sampleCount = sampleCount
+    slots[index].format = format
+    slots[index].layout = layout
+    slots[index].compression = compression
     slots[index].usage = usage
     slots[index].uses = 0
     count += 1
@@ -105,7 +177,11 @@ public struct KMetalTextureTable: ~Copyable {
       slots[index].context == context.id, slots[index].epoch == context.epoch
     else { return nil }
     return KMetalTextureDescription(
-      binding: slots[index].binding, width: slots[index].width, height: slots[index].height,
+      binding: slots[index].binding,
+      width: slots[index].width, height: slots[index].height, depth: slots[index].depth,
+      layers: slots[index].layers, mipLevels: slots[index].mipLevels,
+      sampleCount: slots[index].sampleCount, format: slots[index].format,
+      layout: slots[index].layout, compression: slots[index].compression,
       usage: slots[index].usage)
   }
 

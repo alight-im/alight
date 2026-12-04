@@ -130,6 +130,11 @@ func requiredDefinitions(_ ref: Reference, run: UUID) -> String {
       "coverage\t\(key)\ttarwin-allocator-health\tv1\tallocator-behavior:completed-passed")
     lines.append(["allocator-behavior", behavior, "required"].joined(separator: "\t"))
   }
+  for (key, behavior) in loaderBehaviorNames.sorted(by: { $0.key < $1.key }) where required.contains(key) {
+    lines.append(
+      "coverage\t\(key)\ttarwin-loader-health\tv1\tloader-behavior:completed-passed")
+    lines.append(["loader-behavior", behavior, "required"].joined(separator: "\t"))
+  }
   for limit in limitRequirements where required.contains(limit.key) {
     lines.append("limit\t" + limit.row)
     lines.append(limitEvidenceRow(limit))

@@ -173,7 +173,7 @@ public struct KMetalPresentationQueue<Backend: KMetalPresentationBackend & ~Copy
     case .clear(let color): backendSource = .clear(color)
     case .texture(let reference):
       guard let description = textures.resolve(reference, context: context),
-        description.usage & KMetalTextureUsage.presentSource != 0,
+        description.permitsUsage(KMetalTextureUsage.presentSource),
         description.width == backend.width, description.height == backend.height
       else { return .refused(.invalidSource) }
       backendSource = .binding(description.binding)
