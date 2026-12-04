@@ -1,14 +1,21 @@
 import TarwinIPC
 import TarwinObject
 
+/// Initialized storage for one kernel-private Service object. The optional
+/// payload lets the compiler own the header's memory lifetime: every slot is
+/// initialized empty before the table exists, filled when a service is bound
+/// and emptied when that binding is torn down.
+public struct ServiceBindingObjectStorage: ~Copyable {
+  fileprivate var header: ObjectHeader?
+  public init() { self.header = nil }
+}
+
 /// Fixed bookkeeping for one kernel-private Service object binding. The
-/// object header storage backing the same index is uninitialized until the
-/// table mints a service there; callers supply both arrays for the table's
-/// whole lifetime.
+/// object header storage backing the same index starts empty; callers supply
+/// initialized, pinned arrays for the table's whole lifetime.
 public struct ServiceBindingSlot {
   fileprivate var endpoint: UInt64 = 0
   fileprivate var end: ChannelEnd = .a
-  fileprivate var object: UnsafeMutablePointer<ObjectHeader>?
   /// Bucket heads live in every slot, including occupied ones. The prev/next
   /// chain links only occupied slots; nextFree links only empty slots. Keeping
   /// all three in the slab avoids a side table or allocation in the kernel.
@@ -37,27 +44,26 @@ public enum ServiceUnbindResult: Equatable {
 /// unbinding, composition must withdraw waiters and cancel active donations
 /// for the endpoint; violating that ordering is a kernel invariant failure.
 public struct ServiceBindingTable: ~Copyable {
-  private let slots: UnsafeMutableBufferPointer<ServiceBindingSlot>
-  private let objects: UnsafeMutableBufferPointer<ObjectHeader>
+  private let slots: IPCPinnedSlab<ServiceBindingSlot>
+  private let objects: IPCPinnedSlab<ServiceBindingObjectStorage>
   private var freeHead = -1
   public private(set) var count = 0
 
   public init?(
     slots: UnsafeMutableBufferPointer<ServiceBindingSlot>,
-    objects: UnsafeMutableBufferPointer<ObjectHeader>
+    objects: UnsafeMutableBufferPointer<ServiceBindingObjectStorage>
   ) {
     guard slots.count != 0, slots.count == objects.count,
       slots.baseAddress != nil, objects.baseAddress != nil
     else { return nil }
-    self.slots = slots
-    self.objects = objects
+    self.slots = IPCPinnedSlab(slots)
+    self.objects = IPCPinnedSlab(objects)
     for index in slots.indices {
-      slots[index].endpoint = 0
-      slots[index].object = nil
-      slots[index].bucketHead = -1
-      slots[index].prev = -1
-      slots[index].next = -1
-      slots[index].nextFree = index + 1 == slots.count ? -1 : index + 1
+      self.slots[index].endpoint = 0
+      self.slots[index].bucketHead = -1
+      self.slots[index].prev = -1
+      self.slots[index].next = -1
+      self.slots[index].nextFree = index + 1 == slots.count ? -1 : index + 1
     }
     freeHead = 0
   }
@@ -99,6 +105,18 @@ public struct ServiceBindingTable: ~Copyable {
     return nil
   }
 
+  /// The storage address of a live service header. The object slab is pinned
+  /// and a live payload never moves until the binding lock releases it, so the
+  /// pointer is valid exactly for the witness scope ServiceEnd documents.
+  // Invariant: `index` is inside the slab and names a bound endpoint; the
+  // caller does not let the pointer outlive the binding/table lock.
+  private func objectPointer(at index: Int) -> UnsafeMutablePointer<ObjectHeader>? {
+    guard slots.indices.contains(index), slots[index].endpoint != 0,
+      objects[index].header != nil
+    else { return nil }
+    return withUnsafeMutablePointer(to: &objects[index].header!) { $0 }
+  }
+
   /// The slot holding an endpoint's binding, below `capacity`: where an owner
   /// keeps its own per-binding state. Stable until the endpoint is unbound.
   public func slot(endpoint: UInt64) -> Int? {
@@ -112,7 +130,7 @@ public struct ServiceBindingTable: ~Copyable {
     endpoint: UInt64, pair: borrowing ChannelPair, end: ChannelEnd
   ) -> ServiceEnd? {
     guard endpoint != 0, pair.endpointKoid(end) == endpoint,
-      let index = index(ofEndpoint: endpoint), let object = slots[index].object
+      let index = index(ofEndpoint: endpoint), let object = objectPointer(at: index)
     else { return nil }
     return ServiceEnd(object: UnsafePointer(object), pair: pair, end: end)
   }
@@ -136,25 +154,25 @@ public struct ServiceBindingTable: ~Copyable {
     else { return free >= 0 ? .unavailable : .noSpace }
     freeHead = slots[free].nextFree
     slots[free].nextFree = -1
-    let object = objects.baseAddress! + free
-    object.initialize(to: consume header)
+    objects[free].header = consume header
     slots[free].endpoint = endpoint
     slots[free].end = end
-    slots[free].object = object
     link(free, endpoint: endpoint)
     count += 1
-    guard let service = ServiceEnd(object: UnsafePointer(object), pair: pair, end: end) else {
+    guard let object = objectPointer(at: free),
+      let service = ServiceEnd(object: UnsafePointer(object), pair: pair, end: end)
+    else {
       preconditionFailure("fresh service object did not form a binding witness")
     }
     return .bound(service)
   }
 
   private func destroy(_ index: Int) {
-    guard let object = slots[index].object else { return }
+    guard let object = objectPointer(at: index) else { return }
     precondition(
       object.pointee.release() == .destroy,
       "private service object escaped its binding table")
-    object.deinitialize(count: 1)
+    _ = objects[index].header.take()
   }
 
   /// Remove one endpoint binding after its waiters and active calls have been
@@ -162,14 +180,13 @@ public struct ServiceBindingTable: ~Copyable {
   /// grant may ever keep it alive.
   @discardableResult
   public mutating func unbind(endpoint: UInt64) -> ServiceUnbindResult {
-    guard let index = index(ofEndpoint: endpoint), let object = slots[index].object else {
+    guard let index = index(ofEndpoint: endpoint), let object = objectPointer(at: index) else {
       return .notFound
     }
     let service = object.pointee.koid
     unlink(index, endpoint: endpoint)
     destroy(index)
     slots[index].endpoint = 0
-    slots[index].object = nil
     slots[index].nextFree = freeHead
     freeHead = index
     count -= 1
@@ -187,7 +204,7 @@ public struct ServiceBindingTable: ~Copyable {
   }
 
   deinit {
-    for index in slots.indices where slots[index].object != nil {
+    for index in slots.indices where slots[index].endpoint != 0 {
       destroy(index)
     }
   }

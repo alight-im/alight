@@ -42,10 +42,14 @@ public struct SystemDeltaExtent: Equatable, Sendable {
   }
 
   /// TRFS keeps sectors 0 and 1 for its anchors; a delta adds at least the
-  /// new head record, and that record is one of the sectors it adds.
+  /// new head record, and that record is one of the sectors it adds. A zero
+  /// base root is exactly the formatted, empty volume, whose first unused
+  /// sector is 2; a snapshot that exists has at least its head record after
+  /// the anchors, so its first unused sector is later.
   public var valid: Bool {
-    baseTail >= 2 && targetTail > baseTail && targetHead >= baseTail && targetHead < targetTail
-      && !targetRoot.isZero && baseRoot != targetRoot
+    let basePossible = baseRoot.isZero ? baseTail == 2 : baseTail > 2
+    return basePossible && targetTail > baseTail && targetHead >= baseTail
+      && targetHead < targetTail && !targetRoot.isZero && baseRoot != targetRoot
   }
 
   public var sectorCount: UInt64 { targetTail - baseTail }

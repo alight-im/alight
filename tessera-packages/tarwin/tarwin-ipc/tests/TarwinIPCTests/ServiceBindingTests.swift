@@ -80,15 +80,19 @@ private func withServiceBindings<R>(
   capacity: Int, _ body: (inout ServiceBindingTable) throws -> R
 ) rethrows -> R {
   let slots = UnsafeMutableBufferPointer<ServiceBindingSlot>.allocate(capacity: capacity)
-  let objects = UnsafeMutableBufferPointer<ObjectHeader>.allocate(capacity: capacity)
+  let objects = UnsafeMutableBufferPointer<ServiceBindingObjectStorage>.allocate(capacity: capacity)
   slots.initialize(repeating: ServiceBindingSlot())
+  for index in objects.indices {
+    (objects.baseAddress! + index).initialize(to: ServiceBindingObjectStorage())
+  }
   let result = try {
     var table = ServiceBindingTable(slots: slots, objects: objects)!
     return try body(&table)
   }()
   slots.deinitialize()
   slots.deallocate()
-  // Live objects are owned and deinitialized by ServiceBindingTable.
+  // Live object payloads are owned and emptied by ServiceBindingTable.
+  objects.deinitialize()
   objects.deallocate()
   return result
 }

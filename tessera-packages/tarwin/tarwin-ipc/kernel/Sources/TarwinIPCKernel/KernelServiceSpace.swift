@@ -172,7 +172,7 @@ public struct KernelServiceSpace<CPU: DirectSwitchCPU & ~Copyable>: ~Copyable, @
     locals: UnsafeMutableBufferPointer<KernelServiceLocal<CPU>>,
     workHeads: UnsafeMutableBufferPointer<Int>,
     bindingSlots: UnsafeMutableBufferPointer<ServiceBindingSlot>,
-    bindingObjects: UnsafeMutableBufferPointer<ObjectHeader>,
+    bindingObjects: UnsafeMutableBufferPointer<ServiceBindingObjectStorage>,
     work: UnsafeMutableBufferPointer<KernelServiceWork>,
     parkSlots: UnsafeMutableBufferPointer<ServiceParkSlot>,
     servingSlots: UnsafeMutableBufferPointer<ServiceParkSlot>,
@@ -185,10 +185,14 @@ public struct KernelServiceSpace<CPU: DirectSwitchCPU & ~Copyable>: ~Copyable, @
       let localSlab = unsafe ChannelSlab(locals), let headSlab = unsafe ChannelSlab(workHeads),
       let workSlab = unsafe ChannelSlab(work), work.count == bindingSlots.count,
       let waiterBase = waiterSlots.baseAddress, let activeBase = activeSlots.baseAddress,
+      let bindingObjectBase = bindingObjects.baseAddress,
       waiterSlots.count >= cpus, waiterSlots.count % cpus == 0,
       activeSlots.count >= cpus, activeSlots.count % cpus == 0
     else { return nil }
     unsafe bindingSlots.initialize(repeating: ServiceBindingSlot())
+    for index in bindingObjects.indices {
+      unsafe (bindingObjectBase + index).initialize(to: ServiceBindingObjectStorage())
+    }
     unsafe parkSlots.initialize(repeating: ServiceParkSlot())
     unsafe servingSlots.initialize(repeating: ServiceParkSlot())
     unsafe queuedSlots.initialize(repeating: QueuedServiceWaitSlot())
