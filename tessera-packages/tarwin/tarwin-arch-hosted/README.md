@@ -20,6 +20,9 @@ with the number of registrations the queue holds.
 
 Workers set a background pthread QoS baseline and use owned pthread QoS
 overrides for remote class changes, releasing overrides on change and exit.
+On Linux the CPU counts are the calling thread's affinity mask (falling back
+to the online count only when the kernel refuses that read), never the whole
+machine's count when a container or cpuset admits fewer processors.
 Initial policy is applied before the body runs. Failed time constraints
 throw rather than silently claiming realtime service. `waitUntilFinished()`
 must not be called on the worker itself. Memory-pressure callbacks run on a

@@ -63,19 +63,19 @@ handoff	soc	aarch64	run	tarboot-boot-path-test-kernel
 handoff	soc	rv64	run	tarboot-boot-path-test-kernel
 handoff	uefi	aarch64	run	tarboot-boot-path-test-kernel
 handoff	uefi	x64	boundary	tarboot-boot-path-test-kernel-has-no-x64-entry
-handoff	uefi	rv64	boundary	tarboot-platform-stand-in-exists-for-aarch64-only
+handoff	uefi	rv64	boundary	tarboot-platform-stand-in-has-no-rv64-target
 slots	soc	aarch64	run	tarboot-boot-path-test-kernel
 slots	soc	rv64	run	tarboot-boot-path-test-kernel
 slots	uefi	aarch64	run	tarboot-boot-path-test-kernel
 slots	uefi	x64	boundary	tarboot-boot-path-test-kernel-has-no-x64-entry
-slots	uefi	rv64	boundary	tarboot-platform-stand-in-exists-for-aarch64-only
+slots	uefi	rv64	boundary	tarboot-platform-stand-in-has-no-rv64-target
 soft-reboot	probe	aarch64	run	probe-composition-not-production-chain
 soft-reboot	probe	x64	run	probe-composition-not-production-chain
 soft-reboot	probe	rv64	run	probe-composition-not-production-chain
 recovery	soc	aarch64	run	recovery-boot-set-probe
 recovery	soc	rv64	run	recovery-boot-set-probe
 recovery	uefi	aarch64	boundary	recovery-boot-set-probe-has-no-uefi-chain
-recovery	uefi	rv64	boundary	tarboot-platform-stand-in-exists-for-aarch64-only
+recovery	uefi	rv64	boundary	tarboot-platform-stand-in-has-no-rv64-target
 recovery	uefi	x64	boundary	recovery-boot-set-kernel-has-no-x64-entry
 MATRIX
 }
@@ -104,6 +104,12 @@ if ((print_plan == 1)); then
     exit 0
 fi
 
+# Whether a shell `case` target list in <file> names <target>, whether the
+# target is one alternative of several or the whole pattern.
+case_target_listed() {  # <file> <target>
+    grep -Eq "^[[:space:]]*([[:alnum:]_-]+[[:space:]]*\\|[[:space:]]*)*$2([[:space:]]*\\|[[:space:]]*[[:alnum:]_-]+)*[[:space:]]*\\)" "$1"
+}
+
 # Whether the implementation boundary a matrix row records is still the
 # tree's boundary: 0 while it is, 1 when the tree shows the missing piece,
 # 2 when the evidence itself is absent. These probes are source-level
@@ -122,19 +128,19 @@ boundary_current() {  # <detail>
     case "$detail" in
         tarboot-boot-path-test-kernel-has-no-x64-entry)
             [[ -f $common && -f $entry ]] || return 2
-            if grep -Eq '^[[:space:]]*x64\)' "$common" || grep -q '__x86_64__' "$entry"; then
+            if case_target_listed "$common" x64 || grep -q '__x86_64__' "$entry"; then
                 return 1
             fi
             ;;
-        tarboot-platform-stand-in-exists-for-aarch64-only)
+        tarboot-platform-stand-in-has-no-rv64-target)
             [[ -f $platform ]] || return 2
-            if grep -Eq '^[[:space:]]*rv64\)' "$platform"; then
+            if case_target_listed "$platform" rv64; then
                 return 1
             fi
             ;;
         recovery-boot-set-kernel-has-no-x64-entry)
             [[ -f $recovery_build ]] || return 2
-            if grep -Eq '^[[:space:]]*x64\)' "$recovery_build" || [[ -f $recovery_x64 ]]; then
+            if case_target_listed "$recovery_build" x64 || [[ -f $recovery_x64 ]]; then
                 return 1
             fi
             ;;

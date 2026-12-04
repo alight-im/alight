@@ -339,9 +339,9 @@ import Testing
       try b.withUnsafeMutableBytes { b in
         let buffers = [Buffer(a), Buffer(b)]
         try buffers.withUnsafeBufferPointer {
-          try tessera.fileRead(
+          try tessera.fileReadAt(
             Handle(raw: 0x20), offset: 4096, buffers: $0, port: Handle(raw: 0x9), key: 90)
-          try tessera.fileWrite(
+          try tessera.fileWriteAt(
             Handle(raw: 0x20), offset: fileAppendOffset, buffers: $0, port: Handle(raw: 0x9),
             key: 91)
         }
@@ -367,7 +367,7 @@ import Testing
     #expect(fileInfo.size == 777)
     // No buffers is no transfer.
     refused {
-      try tessera.fileRead(
+      try tessera.fileReadAt(
         Handle(raw: 0x20), offset: 0, buffers: UnsafeBufferPointer(start: nil, count: 0),
         port: Handle(raw: 0x9), key: 93)
     }

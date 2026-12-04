@@ -105,8 +105,14 @@ public final class HostThread: @unchecked Sendable {
 /// Host CPU topology and explicitly managed worker creation.
 public struct HostCPU: Sendable {
   public init() {}
-  /// Online logical processors available to the host.
-  public var logicalCount: Int { max(1, sysconf(Int32(_SC_NPROCESSORS_ONLN))) }
+  /// Logical processors the calling thread may execute on. The affinity mask, not
+  /// the machine's online count, is the worker-pool fact: a hosted kernel in
+  /// a constrained container must not size itself for processors it can never use.
+  public var logicalCount: Int {
+    let affinity = thl_affinity_cpu_count()
+    if affinity > 0 { return Int(affinity) }
+    return max(1, sysconf(Int32(_SC_NPROCESSORS_ONLN)))
+  }
   /// Linux does not expose XNU performance-level numbering through this edge.
   public var performanceCount: Int { logicalCount }
   /// Starts a named worker after successfully validating its initial policy.

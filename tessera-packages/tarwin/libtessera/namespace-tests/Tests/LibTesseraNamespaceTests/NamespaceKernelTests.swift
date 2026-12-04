@@ -516,7 +516,7 @@ extension LibTessera where G == NamespaceGate {
     }
     let done = try list.withUnsafeBufferPointer { list in
       try finish { tessera, port, key in
-        try tessera.fileWrite(file, offset: offset, buffers: list, port: port, key: key)
+        try tessera.fileWriteAt(file, offset: offset, buffers: list, port: port, key: key)
       }
     }
     return Int(done.result0)
@@ -535,7 +535,7 @@ extension LibTessera where G == NamespaceGate {
     }
     let done = try list.withUnsafeBufferPointer { list in
       try finish { tessera, port, key in
-        try tessera.fileRead(file, offset: offset, buffers: list, port: port, key: key)
+        try tessera.fileReadAt(file, offset: offset, buffers: list, port: port, key: key)
       }
     }
     var all: [UInt8] = []

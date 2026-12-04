@@ -242,6 +242,25 @@ struct KiosClangModulesTests {
     #expect(command.arguments.contains("-I\(copiedInclude.path)"))
   }
 
+  @Test func sqliteShimUsesThePlatformHeaderAndIsPassedToClang() throws {
+    let fixture = try Fixture()
+    let modules = fixture.root.appending(path: "sdk/usr/lib/kios", directoryHint: .isDirectory)
+    try KiosClangModules.installSQLiteShim(into: modules)
+
+    let copiedInclude = modules.appending(
+      path: "ClangModules/SQLite3/include", directoryHint: .isDirectory)
+    let copiedMap = copiedInclude.appending(path: "module.modulemap")
+    let stagedMap = try String(contentsOf: copiedMap, encoding: .utf8)
+    #expect(stagedMap.contains("header <sqlite3.h>"))
+    #expect(!stagedMap.contains("header \"/"))
+
+    let command = try SwiftPMDriver(console: .quiet).buildCommand(
+      for: BuildRequest(package: fixture.package),
+      kiosModules: KiosModuleSet(directories: [modules], modules: []))
+    #expect(command.arguments.contains("-fmodule-map-file=\(copiedMap.path)"))
+    #expect(command.arguments.contains("-I\(copiedInclude.path)"))
+  }
+
   @Test func reinstallRemovesClangModulesNoLongerInTheTree() throws {
     let fixture = try Fixture()
     try fixture.addIncludeTree("COld")

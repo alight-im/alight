@@ -1993,6 +1993,27 @@ outside Appendix B's three-cell shape by the audit's unescaped-delimiter
 count, and 113 package decisions remain uncopied centrally. No status word
 changed. Changes 13660 and later remain for the next round.
 
+Round 91, at 13693: read the tarwin-affecting landed changes of 13660 to
+13692, excluding this audit's own landing at 13693, and folded them into the
+section entries. The substantive interval was 13665 (BO-092, the x64 UEFI
+platform stand-in as an owner target; section 6), 13668 (DV-133 virtio-net
+guest TCP segmentation offload; sections 21 and 34), 13671 with 13677
+(memory-safe queued service and port completion waits; sections 8 and 16),
+13672 (OB-092 service-interned Perfetto counter tracks; sections 28 and
+34), 13680 (the thermal-cap test expectation aligned with TS-148; section
+26), 13682 (constant-time hosted event registration bookkeeping; section
+34) and 13686 (FZ-040 malformed system-register-exit fuzzing; sections 23
+and 34). No roadmap text changed. Run here: `nice -n 10 swift test -j 2
+--filter CounterTrack` in `tarwin-trace/export`, which built the affected
+package and passed 2 tests with 0 failures. No other test, probe, image or
+matrix was run. Central `docs/decisions.md` now has 2,459 decision-shaped
+rows and 2,449 distinct identifiers; the same ten duplicate identifiers,
+196 malformed-shape rows by the audit's delimiter count and 113 uncopied
+package decisions remain. The round also records one evidence-hygiene gap:
+the section 6 matrix and e2e runner still call the platform stand-in
+aarch64-only in places although BO-092 added x64. No status word changed.
+Changes 13694 and later remain for the next round.
+
 Line numbers
 are those of the sequence at which an entry was written. Method: every section of the specification
 was read, then each clause was searched for, ignoring letter case, in the
@@ -3065,6 +3086,20 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   composed entropy fill. Status unchanged.
 
 ### §6 Boot — Partial
+
+- Folded at 13693 (the change of 13665, BO-092; read, not run): tarboot's
+  QEMU platform stand-in is now an owner PE32+ target for both aarch64 and
+  x64, built by `tarboot/uefi/qemu/platform/build.sh` from the same source
+  and compile line. The x64 Secure Boot chain uses it only on a host-processor
+  machine because QEMU's emulated x64 processors still fail §5.1 admission;
+  the stand-in does not broaden production tarboot admission. The x64 UEFI
+  handoff/slot matrix rows remain boundaries because the boot-path test
+  kernel has no x64 entry. **Evidence hygiene gap:** the matrix still names
+  the rv64 boundary `tarboot-platform-stand-in-exists-for-aarch64-only`, and
+  `conformance/e2e/run.sh:521` still says tarboot offers the stand-in for
+  aarch64 only, although BO-092 and the owner script now include x64; the
+  actual remaining boundary is the lack of an rv64 stand-in. No status
+  change.
 
 - Folded at 13659 (the changes of 13624 and 13634, E2E-004; read, not run):
   recovery coverage in the section 6 matrix is now chain-specific. The
@@ -4345,6 +4380,12 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   failure path; §7's target loader gaps stand.
 
 ### §8 The Swift kernel profile — Partial
+
+- Folded at 13693 (the changes of 13671 and 13677; read, not run): queued
+  service waits and port completion waits in `tarwin-ipc` now use explicit
+  memory-safe owner storage, continuing the kernel-profile conversion of
+  §16's wait state. This is source hygiene evidence only; no composed kernel
+  reaches those waits. No status change.
 
 - Folded at 13659 (the changes of 13625 and 13650; read, not run): the
   update measurement and platform train-authority unsafe calls now state
@@ -9202,6 +9243,12 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
 
 ### §16 Inter-process communication — Mechanism
 
+- Folded at 13693 (the changes of 13671 and 13677; read, not run):
+  `QueuedServiceWaits` and `PortCompletionWaits` join the memory-safe
+  storage conversion of the IPC wait paths. The change does not alter the
+  donation, queueing or completion semantics of §16.3/§16.4 and supplies no
+  linked-kernel composition evidence. No status change.
+
 - Folded at 13568 (the changes of 13442, 13469, 13499, 13524 and 13552;
   read, not run): completion-port slots, ring-poll directory entries,
   service transactions, channel-call records and active service calls in
@@ -13353,6 +13400,22 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
 
 ### §21 Networking — Partial
 
+- Folded at 13693 (the change of 13668, DV-133; read, not run), §21.4's
+  receive-side segmentation/coalescing offload. The virtio-net guest driver
+  now negotiates GUEST_TSO4/GUEST_TSO6/GUEST_ECN only behind GUEST_CSUM,
+  keeps mergeable buffers, UFO/USO and RSC_EXT unclaimed, requires one
+  buffer plus NEEDS_CSUM and a nonzero MSS for a TCP GSO completion, and
+  treats `hdr_len` as untrusted. The QTest composition chooses the virtio
+  large-receive maximum of 65,550 bytes when either guest TSO feature is
+  negotiated; the library itself takes that maximum from its caller, so no
+  production driver composition yet proves the posting policy. A valid
+  completion is reported to Tarwin's ring as checksum validation, TCP
+  segmentation and receive coalescing. **Open
+  negative evidence unchanged:** the fuzz ledger still records
+  `transmit-header-differs-from-layout`, so transmit checksum offload writes
+  the virtio header's checksum fields at wrong offsets. No composed Tarwin
+  network interface uses either path. No status change.
+
 - Folded at 13568 (the changes of 13360, 13434, 13528 and 13531; read, not
   run): NET-085 to NET-089 move five network decisions into owner-formatted
   kernel-profile mechanism — per-connection rendered TCP state, raw/ICMP
@@ -14908,6 +14971,17 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   remains unconformed end to end. Status unchanged.
 
 ### §23 The hypervisor — Partial
+
+- Folded at 13693 (the change of 13686, FZ-040; read, not run): the
+  `system-exit` fuzz target mutates aarch64 ESR syndromes and rv64
+  virtual-instruction trap state against an independent decode oracle,
+  including HVC immediates and RES0 bits, WFI/WFE interrupt shapes, MSR/MRS
+  selectors, delegation callback order, transformed instructions and CSR
+  forms. Its first landing exposed the open defect
+  `arm-malformed-esr-accepted`: malformed upper/RES0 syndrome bits can still
+  be accepted as WFI or MSR/MRS authority, and the HVC mask omits bit 24
+  (`conformance/fuzz/README.md:90`). This is negative conformance evidence,
+  not a passed row. No status change.
 
 - Folded at 13568 (the change of 13401, FZ-039; read, not run): the
   `svm-exit` fuzz target mutates raw AMD #VMEXIT codes, information words,
@@ -16855,6 +16929,13 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
 
 ### §26 Power and thermal management — Mechanism
 
+- Folded at 13693 (the change of 13680; read, not run): the thermal
+  throttle test expectation now matches the TS-148 class-band outcome in
+  which Default and UserInitiated share the cap, so unclassified work cannot
+  escape a thermal step by staying unclassified. This is a correction of package
+  test evidence, not a new production mechanism or composition. No status
+  change.
+
 - Folded at 13659 (the changes of 13570 and 13650; read, not run): the power
   implementation decisions PW-112 through PW-119 are now central rather than
   package-only. They record the train-private power calls and kernel-space
@@ -18142,6 +18223,17 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   measurement. Status unchanged.
 
 ### §28 Observability and debugging — Partial
+
+- Folded at 13693 (the change of 13672, OB-092; `CounterTrack` tests run
+  here, 2 passed): Perfetto export track UUIDs now come from one
+  service-owned allocator shared by kernel-CPU, user-thread and interned
+  user-counter tracks. A validated `(category, name)` counter is interned
+  once, receives the `category/name` label and a descriptor only on first
+  use, never supplies its own track identity, and a full service-supplied
+  table interns nothing rather than growing without bound. This closes a
+  real export identity collision class in the Perfetto mechanism; no trace
+  service composition yet uses it with kernel or user rings. No status
+  change.
 
 - Folded at 13659 (the changes of 13598 and 13621, AR-069 with the OB-091
   revision; read, not run): rv64 stopped trap frames now have debugger
@@ -21619,6 +21711,17 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
 
 ### §34 Conformance and performance — Gap
 
+- Folded at 13693 (the changes of 13665, 13668, 13672, 13682 and 13686;
+  read except the two `CounterTrack` tests noted in section 28): the x64
+  platform stand-in is now owner-built, virtio-net receive TSO has driver
+  tests, Perfetto counter interning has behavior and scale tests, hosted
+  event registration/cancellation no longer scans every registration, and
+  `system-exit` joins the hypervisor fuzz corpus. The fuzz target's open
+  `arm-malformed-esr-accepted` finding is evidence of missing §23/§34
+  conformance, while the pre-existing virtio transmit-header defect remains
+  open. The hosted event-queue change is test-harness performance hygiene,
+  not kernel evidence. No status change.
+
 - Folded at 13659 (the changes of 13586, 13610, 13618 and 13624; read, not
   run): the conformance registry now names the aarch64 SME state probe, the
   probes guest carries `probes.overhead`, and the scheduling guest carries
@@ -22666,6 +22769,15 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
 
 
 ### §38 Appendix B: decisions — Mechanism
+
+- Recounted at 13693. Since 13659 the central decision record added BO-092,
+  DV-133, FZ-040 and OB-092 and removed none; it now has 2,459
+  decision-shaped rows and 2,449 distinct identifiers. The same ten
+  duplicate identifiers remain, the unescaped-delimiter count of rows outside
+  Appendix B's three-cell shape remains 196, and 113 package decisions still
+  have no central row. Separately, the section 6 matrix still carries the
+  stale `platform-stand-in-exists-for-aarch64-only` boundary label recorded
+  there. No status change.
 
 - Recounted at 13659. Central `docs/decisions.md` now has 2,455
   decision-shaped rows and 2,445 distinct identifiers. Since 13568 it added

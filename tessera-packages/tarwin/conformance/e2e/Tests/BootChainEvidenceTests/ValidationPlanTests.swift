@@ -66,15 +66,18 @@ import Testing
     try write(
       "#!/bin/bash\nmkdir -p \"$1\"\nprintf '%s\\n' \"$2\" >\"$1/architecture\"\n",
       at: harness.appendingPathComponent("recovery-scenarios.sh"))
+    try write(
+      "#!/bin/bash\nmkdir -p \"$3\"\nprintf '%s\\n' \"$1:$2\" >\"$3/invocation\"\n",
+      at: harness.appendingPathComponent("handoff-scenarios.sh"))
     let tarboot = root.appendingPathComponent("tessera-packages/tarwin/tarboot")
     try write(
-      x64BootTestKernel ? "  x64) triple=x86_64-none-none ;;\n" : "  rv64) triple=riscv64-none-none-eabi ;;\n",
+      x64BootTestKernel ? "  aarch64|x64) triple=x86_64-none-none ;;\n" : "  rv64) triple=riscv64-none-none-eabi ;;\n",
       at: tarboot.appendingPathComponent("soc/qemu/common.sh"))
     try write(
       x64BootTestKernel ? "#if defined(__x86_64__)\n" : "#if defined(__aarch64__)\n",
       at: tarboot.appendingPathComponent("soc/qemu/kernel/Entry.S"))
     try write(
-      "  aarch64) triple=aarch64-none-none-elf ;;\n",
+      "  aarch64) triple=aarch64-none-none-elf ;;\n  x64) triple=x86_64-unknown-none-elf ;;\n",
       at: tarboot.appendingPathComponent("uefi/qemu/platform/build.sh"))
     try write(
       "  aarch64) target=aarch64-none-none-elf ;;\n  rv64) target=riscv64-none-none-eabi ;;\n",
@@ -219,7 +222,7 @@ import Testing
     #expect(reportRows[0][3] == "implementation-boundary")
 
     try write(
-      "  x64) target=x86_64-none-none ;;\n",
+      "  aarch64|x64) target=x86_64-none-none ;;\n",
       at: script.deletingLastPathComponent()
         .appendingPathComponent("../../tarwin-panic/recovery/RecoveryBootSet/build.sh"))
     let moved = try run(
@@ -234,5 +237,42 @@ import Testing
     #expect(reportRows.count == 1)
     #expect(reportRows[0][3] == "failed")
     #expect(reportRows[0][4].contains("boundary-no-longer-exact"))
+  }
+
+  @Test func theRv64UefiBoundaryTracksThePlatformStandInTargetList() throws {
+    let (script, output, cleanup) = try fixture(x64BootTestKernel: false)
+    defer { try? cleanup() }
+    let result = try run(
+      script: script,
+      arguments: ["--only=handoff", "rv64"],
+      output: output,
+      environment: ["TARWIN_E2E_LIVE_TREE": "1"])
+    #expect(result.status == 0)
+    var report = try String(
+      contentsOf: output.appendingPathComponent("section6-validation.tsv"), encoding: .utf8)
+    var reportRows = rows(report).filter { $0.first?.hasPrefix("#") != true }
+    #expect(reportRows.count == 2)
+    #expect(reportRows[0][0] == "handoff" && reportRows[0][1] == "soc")
+    #expect(reportRows[0][3] == "passed")
+    #expect(reportRows[1][0] == "handoff" && reportRows[1][1] == "uefi")
+    #expect(reportRows[1][3] == "implementation-boundary")
+    #expect(reportRows[1][4].contains("tarboot-platform-stand-in-has-no-rv64-target"))
+
+    try write(
+      "  aarch64|x64|rv64) triple=riscv64-unknown-elf ;;\n",
+      at: script.deletingLastPathComponent()
+        .appendingPathComponent("../../tarboot/uefi/qemu/platform/build.sh"))
+    let moved = try run(
+      script: script,
+      arguments: ["--only=handoff", "rv64"],
+      output: output,
+      environment: ["TARWIN_E2E_LIVE_TREE": "1"])
+    #expect(moved.status == 1)
+    report = try String(
+      contentsOf: output.appendingPathComponent("section6-validation.tsv"), encoding: .utf8)
+    reportRows = rows(report).filter { $0.first?.hasPrefix("#") != true }
+    #expect(reportRows.count == 2)
+    #expect(reportRows[1][3] == "failed")
+    #expect(reportRows[1][4].contains("boundary-no-longer-exact"))
   }
 }

@@ -20,6 +20,9 @@ struct FlatState {
   var draining = false
   var points: UnsafeMutableBufferPointer<FrequencyPoint>?
   var frequencyRequests = 0
+  /// Per-processor section 12.11 meters, plus one aggregate at index `cpus`.
+  var targetMeterWords: UnsafeMutablePointer<UInt64>?
+  var targetMeterHandles: UnsafeMutablePointer<SchedulerTargetMeter>?
 }
 
 enum FlatPlatform: KernelSchedulerPlatform {
@@ -65,6 +68,12 @@ enum FlatPlatform: KernelSchedulerPlatform {
     state.frequencyRequests += 1
     return now
   }
+  static func targetMeter(on cpu: Int) -> SchedulerTargetMeter? {
+    guard cpu >= 0, cpu < state.pending.count, let handles = state.targetMeterHandles else {
+      return nil
+    }
+    return (handles + cpu).pointee
+  }
   static func fault(_ fault: KernelSchedulerFault) -> Never { fatalError("scheduler fault \(fault)") }
 
   /// Take every pending reschedule interrupt on its processor.
@@ -101,6 +110,18 @@ final class KernelSchedulerBenchmarks: XCTestCase {
     records.initialize(repeating: KernelSchedulerThread(), count: residents + 1)
     FlatPlatform.state = FlatState(
       pending: [Bool](repeating: false, count: cpus), records: records, threadLimit: residents)
+    let meterWords = UnsafeMutablePointer<UInt64>.allocate(
+      capacity: SchedulerTargetMeter.storageWords * (cpus + 1))
+    let meterHandles = UnsafeMutablePointer<SchedulerTargetMeter>.allocate(capacity: cpus + 1)
+    for cpu in 0...cpus {
+      let start = meterWords + cpu * SchedulerTargetMeter.storageWords
+      let storage = UnsafeMutableBufferPointer(
+        start: start, count: SchedulerTargetMeter.storageWords)
+      let meter = SchedulerTargetMeter(storage: storage)!
+      (meterHandles + cpu).initialize(to: meter)
+    }
+    FlatPlatform.state.targetMeterWords = meterWords
+    FlatPlatform.state.targetMeterHandles = meterHandles
     let clocks = UnsafeMutablePointer<SystemClocks>.allocate(capacity: 1)
     clocks.initialize(to: SystemClocks(frequency: 1_000_000_000, counter: 0)!)
     let memory = UnsafeMutableRawBufferPointer.allocate(
@@ -127,6 +148,8 @@ final class KernelSchedulerBenchmarks: XCTestCase {
   override func tearDown() {
     FlatPlatform.state.records?.deallocate()
     FlatPlatform.state.points?.deallocate()
+    FlatPlatform.state.targetMeterHandles?.deallocate()
+    FlatPlatform.state.targetMeterWords?.deallocate()
     FlatPlatform.state = FlatState()
     memory?.deallocate()
     clocks?.deallocate()
@@ -453,5 +476,53 @@ extension KernelSchedulerBenchmarks {
         XCTAssertEqual(scheduler.extendedVectorFirstUse(.sve, thread: 1), .refused)
       }
     }
+  }
+
+  /// The section 12.11 per-processor readout is a locked handle lookup and
+  /// fixed-distribution report. It must never enumerate resident threads,
+  /// even at the section 32 thread limit.
+  func testTargetReportBenchmarkAtThreadLimit() {
+    let scheduler = filled()
+    guard let handles = FlatPlatform.state.targetMeterHandles else {
+      XCTFail("target meters missing")
+      return
+    }
+    for cpu in 0..<cpus {
+      let meter = (handles + cpu).pointee
+      meter.recordWake(qos: SchedClass.interactive, nanoseconds: 100 + UInt64(cpu))
+      meter.recordSwitch(withinProcess: true, nanoseconds: 200 + UInt64(cpu))
+    }
+    var samples = UInt64(0)
+    measure {
+      for cpu in 0..<256 {
+        if let report = scheduler.targetReport(on: cpu % cpus) {
+          samples &+= report.interactiveWakeSamples
+        }
+      }
+    }
+    XCTAssertGreaterThan(samples, 0)
+  }
+
+  /// Whole-system measurement aggregation touches exactly the composed
+  /// processors' fixed distributions. The resident-thread population is
+  /// full here to catch an implementation that scans scheduler state instead.
+  func testTargetAggregationBenchmarkAtThreadLimit() {
+    let scheduler = filled()
+    guard let handles = FlatPlatform.state.targetMeterHandles else {
+      XCTFail("target meters missing")
+      return
+    }
+    for cpu in 0..<cpus {
+      (handles + cpu).pointee.recordSwitch(withinProcess: false, nanoseconds: 300 + UInt64(cpu))
+    }
+    let aggregate = (handles + cpus).pointee
+    var measured = 0
+    measure {
+      for _ in 0..<64 {
+        measured = scheduler.collectTargetMeasures(into: aggregate)
+      }
+    }
+    XCTAssertEqual(measured, cpus)
+    XCTAssertGreaterThan(aggregate.report().switchesBetweenProcesses, 0)
   }
 }
