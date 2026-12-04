@@ -354,7 +354,9 @@ their declaration references and the two default gateways in the owner's
 words, longest-prefix lookup through the keyed exact-prefix index, NET-090),
 `RxCompletionRetries` (the validated receive completions still awaiting
 synchronization retry, exact queue-and-identifier pairs in a bounded keyed
-set, NET-091), `TxPins` (`TxPinTable`: what every outstanding transmit
+set, NET-091), `RxDriver` (the statically partitioned receive frame pool,
+ring refill, completion synchronization retry and epoch-recovery reset over
+owner-supplied lane, retry and pool storage, NET-094), `TxPins` (`TxPinTable`: what every outstanding transmit
 bridge pin names, with exact token and caller-pin indexes and the offload
 request of both copy and referenced packets, NET-092),
 `NetBytes` (packet views, addresses), `TimerQueue` (`TimerHeap`
