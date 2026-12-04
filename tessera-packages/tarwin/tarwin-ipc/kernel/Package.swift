@@ -44,5 +44,6 @@ let package = Package(
         .product(name: "TarwinIPCRoundTrip", package: "TarwinIPC"),
         .product(name: "TarwinSyncCalls", package: "TarwinProviders"),
         .product(name: "TarwinSched", package: "tarwin-sched"),
+        .product(name: "TarwinSchedKernel", package: "TarwinSchedKernel"),
       ]),
   ])
