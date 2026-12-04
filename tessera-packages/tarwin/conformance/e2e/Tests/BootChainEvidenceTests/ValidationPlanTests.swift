@@ -56,7 +56,7 @@ import Testing
 
   /// The validator in a fixture tree at its production relative place, with
   /// just the owner-package files its boundary probes read.
-  private func fixture(x64BootTestKernel: Bool) throws -> (script: URL, output: URL, cleanup: () throws -> Void) {
+  private func fixture() throws -> (script: URL, output: URL, cleanup: () throws -> Void) {
     let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     let harness = root.appendingPathComponent("tessera-packages/tarwin/conformance/e2e")
     try FileManager.default.createDirectory(at: harness, withIntermediateDirectories: true)
@@ -80,16 +80,6 @@ import Testing
       "#!/bin/sh\n# tarwin-update mention in a comment is not a linked module\nmodules=\"\ntarwin-mm/Sources/TarwinMM\n\"\n",
       at: root.appendingPathComponent(
         "tessera-packages/tessera/build/tarwin-kernel/build-kernel.sh"))
-    let tarboot = root.appendingPathComponent("tessera-packages/tarwin/tarboot")
-    try write(
-      x64BootTestKernel ? "  aarch64|x64) triple=x86_64-none-none ;;\n" : "  rv64) triple=riscv64-none-none-eabi ;;\n",
-      at: tarboot.appendingPathComponent("soc/qemu/common.sh"))
-    try write(
-      x64BootTestKernel ? "#if defined(__x86_64__)\n" : "#if defined(__aarch64__)\n",
-      at: tarboot.appendingPathComponent("soc/qemu/kernel/Entry.S"))
-    try write(
-      "  aarch64) triple=aarch64-none-none-elf ;;\n  x64) triple=x86_64-unknown-none-elf ;;\n",
-      at: tarboot.appendingPathComponent("uefi/qemu/platform/build.sh"))
     try write(
       "  aarch64) target=aarch64-none-none-elf ;;\n  rv64) target=riscv64-none-none-eabi ;;\n",
       at: root.appendingPathComponent(
@@ -140,11 +130,11 @@ import Testing
   }
 
   @Test func aBoundaryOnlySelectionWritesItsReportWithoutBooting() throws {
-    let (script, output, cleanup) = try fixture(x64BootTestKernel: false)
+    let (script, output, cleanup) = try fixture()
     defer { try? cleanup() }
     let result = try run(
       script: script,
-      arguments: ["--only=handoff", "x64"],
+      arguments: ["--only=recovery", "x64"],
       output: output,
       environment: ["TARWIN_E2E_LIVE_TREE": "1"])
     #expect(result.status == 0)
@@ -153,30 +143,37 @@ import Testing
     let rows = rows(report).filter { $0.first?.hasPrefix("#") != true }
     #expect(rows.count == 1)
     #expect(rows[0].count == 5)
-    #expect(rows[0][0] == "handoff" && rows[0][1] == "uefi" && rows[0][2] == "x64")
+    #expect(rows[0][0] == "recovery" && rows[0][1] == "uefi" && rows[0][2] == "x64")
     #expect(rows[0][3] == "implementation-boundary")
+    #expect(rows[0][4].contains("recovery-boot-set-probe-has-no-complete-x64-chain"))
   }
 
-  @Test func evidenceThatABoundaryMovedFailsTheStaleMatrixRow() throws {
-    let (script, output, cleanup) = try fixture(x64BootTestKernel: true)
+  @Test func handoffRowsRunTheirOwnerForTheRv64UefiChain() throws {
+    let (script, output, cleanup) = try fixture()
     defer { try? cleanup() }
     let result = try run(
       script: script,
-      arguments: ["--only=handoff", "x64"],
+      arguments: ["--only=handoff", "rv64"],
       output: output,
       environment: ["TARWIN_E2E_LIVE_TREE": "1"])
-    #expect(result.status == 1)
+    #expect(result.status == 0)
     let report = try String(
       contentsOf: output.appendingPathComponent("section6-validation.tsv"), encoding: .utf8)
-    let rows = rows(report).filter { $0.first?.hasPrefix("#") != true }
-    #expect(rows.count == 1)
-    #expect(rows[0].count == 5)
-    #expect(rows[0][3] == "failed")
-    #expect(rows[0][4].contains("boundary-no-longer-exact"))
+    let reportRows = rows(report).filter { $0.first?.hasPrefix("#") != true }
+    #expect(reportRows.count == 2)
+    #expect(reportRows.allSatisfy { $0[0] == "handoff" && $0[2] == "rv64" && $0[3] == "passed" })
+    let soc = try String(
+      contentsOf: output.appendingPathComponent(
+        "steps/handoff-soc-rv64/work/invocation"), encoding: .utf8)
+    let uefi = try String(
+      contentsOf: output.appendingPathComponent(
+        "steps/handoff-uefi-rv64/work/invocation"), encoding: .utf8)
+    #expect(soc.trimmingCharacters(in: .whitespacesAndNewlines) == "soc:rv64")
+    #expect(uefi.trimmingCharacters(in: .whitespacesAndNewlines) == "uefi:rv64")
   }
 
   @Test func aRecoveryRunIsPassedByItsOwnerAndTheUefiBoundaryIsRecorded() throws {
-    let (script, output, cleanup) = try fixture(x64BootTestKernel: false)
+    let (script, output, cleanup) = try fixture()
     defer { try? cleanup() }
     let result = try run(
       script: script,
@@ -216,8 +213,8 @@ import Testing
     #expect(movedRows[1][4].contains("boundary-no-longer-exact"))
   }
 
-  @Test func theRecoveryBoundaryIsReportedAndRechecked() throws {
-    let (script, output, cleanup) = try fixture(x64BootTestKernel: false)
+  @Test func theX64RecoveryBoundaryMovesOnlyWhenItsWholeChainExists() throws {
+    let (script, output, cleanup) = try fixture()
     defer { try? cleanup() }
     let result = try run(
       script: script,
@@ -231,11 +228,30 @@ import Testing
     #expect(reportRows.count == 1)
     #expect(reportRows[0][0] == "recovery" && reportRows[0][1] == "uefi")
     #expect(reportRows[0][3] == "implementation-boundary")
+    #expect(reportRows[0][4].contains("recovery-boot-set-probe-has-no-complete-x64-chain"))
 
+    // An x64 kernel entry alone does not complete a UEFI recovery chain.
     try write(
       "  aarch64|x64) target=x86_64-none-none ;;\n",
       at: script.deletingLastPathComponent()
         .appendingPathComponent("../../tarwin-panic/recovery/RecoveryBootSet/build.sh"))
+    let kernelOnly = try run(
+      script: script,
+      arguments: ["--only=recovery", "x64"],
+      output: output,
+      environment: ["TARWIN_E2E_LIVE_TREE": "1"])
+    #expect(kernelOnly.status == 0)
+    report = try String(
+      contentsOf: output.appendingPathComponent("section6-validation.tsv"), encoding: .utf8)
+    reportRows = rows(report).filter { $0.first?.hasPrefix("#") != true }
+    #expect(reportRows.count == 1)
+    #expect(reportRows[0][3] == "implementation-boundary")
+
+    // With the probe's UEFI chain present as well, the recorded boundary is stale.
+    try write(
+      "uefi) chain=uefi ;;\n",
+      at: script.deletingLastPathComponent()
+        .appendingPathComponent("../../tarwin-panic/recovery/RecoveryBootSet/run.sh"))
     let moved = try run(
       script: script,
       arguments: ["--only=recovery", "x64"],
@@ -251,7 +267,7 @@ import Testing
   }
 
   @Test func theSoftRebootProbeBoundaryTracksProductionKernelIntegration() throws {
-    let (script, output, cleanup) = try fixture(x64BootTestKernel: false)
+    let (script, output, cleanup) = try fixture()
     defer { try? cleanup() }
     let result = try run(
       script: script,
@@ -288,40 +304,4 @@ import Testing
     #expect(reportRows[0][4].contains("boundary-no-longer-exact"))
   }
 
-  @Test func theRv64UefiBoundaryTracksThePlatformStandInTargetList() throws {
-    let (script, output, cleanup) = try fixture(x64BootTestKernel: false)
-    defer { try? cleanup() }
-    let result = try run(
-      script: script,
-      arguments: ["--only=handoff", "rv64"],
-      output: output,
-      environment: ["TARWIN_E2E_LIVE_TREE": "1"])
-    #expect(result.status == 0)
-    var report = try String(
-      contentsOf: output.appendingPathComponent("section6-validation.tsv"), encoding: .utf8)
-    var reportRows = rows(report).filter { $0.first?.hasPrefix("#") != true }
-    #expect(reportRows.count == 2)
-    #expect(reportRows[0][0] == "handoff" && reportRows[0][1] == "soc")
-    #expect(reportRows[0][3] == "passed")
-    #expect(reportRows[1][0] == "handoff" && reportRows[1][1] == "uefi")
-    #expect(reportRows[1][3] == "implementation-boundary")
-    #expect(reportRows[1][4].contains("tarboot-platform-stand-in-has-no-rv64-target"))
-
-    try write(
-      "  aarch64|x64|rv64) triple=riscv64-unknown-elf ;;\n",
-      at: script.deletingLastPathComponent()
-        .appendingPathComponent("../../tarboot/uefi/qemu/platform/build.sh"))
-    let moved = try run(
-      script: script,
-      arguments: ["--only=handoff", "rv64"],
-      output: output,
-      environment: ["TARWIN_E2E_LIVE_TREE": "1"])
-    #expect(moved.status == 1)
-    report = try String(
-      contentsOf: output.appendingPathComponent("section6-validation.tsv"), encoding: .utf8)
-    reportRows = rows(report).filter { $0.first?.hasPrefix("#") != true }
-    #expect(reportRows.count == 2)
-    #expect(reportRows[1][3] == "failed")
-    #expect(reportRows[1][4].contains("boundary-no-longer-exact"))
-  }
 }
