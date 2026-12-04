@@ -40,6 +40,9 @@ enum LZ4Encoder {
         let blockLimit = 0x10000
         var encoder = LZ4SequenceEncoder()
         var frame = [UInt8]()
+        var payload = [UInt8]()
+        let blockCount = (source.count + blockLimit - 1) / blockLimit
+        frame.reserveCapacity(min(output.count, source.count + 8 * blockCount + 4))
         var room = output.count
         var base = 0
         var start = 0
@@ -49,7 +52,7 @@ enum LZ4Encoder {
         while start < source.count {
             guard room >= 12 else { return 0 }
             let count = min(source.count - start, blockLimit)
-            var payload = [UInt8]()
+            payload.removeAll(keepingCapacity: true)
             let consumed = encoder.encode(
                 source, base: base, start: start, count: count, appendingTo: &payload,
                 capacity: room - 12, emitsFinalLiterals: true)
@@ -101,14 +104,18 @@ enum LZ4Encoder {
 struct LZ4SequenceEncoder {
     private static let margin = 128
     private static let unset: UInt32 = 0x8000_0000
-    private var positions = [UInt32](repeating: LZ4SequenceEncoder.unset, count: 4096)
-    private var words = [UInt32](repeating: 0, count: 4096)
+    private static let unsetEntry = UInt64(unset) << 32
+    /// Hash entries: a position in the high word and the input bytes that placed it in the low word.
+    private var entries = [UInt64](repeating: LZ4SequenceEncoder.unsetEntry, count: 4096)
 
     /// Moves every recorded position down by `amount` (positions that would
     /// fall below zero become unset).
     mutating func rebase(by amount: UInt32) {
-        for index in positions.indices where positions[index] != Self.unset {
-            positions[index] = positions[index] >> 30 == 0 ? Self.unset : positions[index] &- amount
+        for index in entries.indices {
+            let position = UInt32(truncatingIfNeeded: entries[index] >> 32)
+            guard position != Self.unset else { continue }
+            let shifted = position >> 30 == 0 ? Self.unset : position &- amount
+            entries[index] = entries[index] & 0xffff_ffff | UInt64(shifted) << 32
         }
     }
 
@@ -116,7 +123,10 @@ struct LZ4SequenceEncoder {
     /// wrapping arithmetic: the stream encoder's per-block shift, after which
     /// positions count from the previous block's start.
     mutating func shiftPositions(down amount: UInt32) {
-        for index in positions.indices { positions[index] &-= amount }
+        for index in entries.indices {
+            let position = UInt32(truncatingIfNeeded: entries[index] >> 32)
+            entries[index] = entries[index] & 0xffff_ffff | UInt64(position &- amount) << 32
+        }
     }
 
     /// Encodes `count` bytes of `source` from `start`, with positions counted
@@ -138,6 +148,7 @@ struct LZ4SequenceEncoder {
         let blockEnd = start + count
         let searchEnd = blockEnd - Self.margin
         guard sequenceEnd >= outputStart else { return 0 }
+        output.reserveCapacity(outputStart + min(capacity, count + count / 255 + 16))
         var literalStart = start
 
         func appendLength(_ value: Int) {
@@ -151,78 +162,173 @@ struct LZ4SequenceEncoder {
 
         if searchEnd >= literalStart {
             var position = literalStart
-            var previousPositions = SIMD8<UInt32>()
-            var previousWords = SIMD8<UInt32>()
-            sequences: while true {
-                var match: (start: Int, distance: Int)?
-                search: repeat {
-                    let quad = load64(position)
-                    let offset = UInt32(truncatingIfNeeded: position - base)
-                    func record(_ step: Int) {
-                        let word = UInt32(truncatingIfNeeded: quad >> UInt64(8 * step))
-                        let slot = Int((word &* 0x9e37_79b1) >> 20)
-                        previousPositions[step] = positions[slot]
-                        previousWords[step] = words[slot]
-                        positions[slot] = offset &+ UInt32(step)
-                        words[slot] = word
-                    }
-                    func check(_ step: Int) -> Int? {
-                        let word = UInt32(truncatingIfNeeded: quad >> UInt64(8 * step))
-                        let distance = (offset &+ UInt32(step)) &- previousPositions[step]
-                        guard word == previousWords[step], distance > 0, distance < 0x10000 else { return nil }
-                        return Int(distance)
-                    }
-                    record(0)
-                    for step in 0..<5 {
-                        if step < 4 { record(step + 1) }
-                        if let distance = check(step) {
-                            match = (position + step, distance)
-                            break search
-                        }
-                    }
-                    position += 5
-                } while position < searchEnd
-                guard let match else { break sequences }
-                var matchStart = match.0
-                let distance = match.1
+            var outputRanOut = false
+            entries.withUnsafeMutableBufferPointer { entryBuffer in
+                guard let table = entryBuffer.baseAddress else {
+                    preconditionFailure("the fixed-size LZ4 hash table is never empty")
+                }
+                sequences: while true {
+                    var match: (start: Int, distance: Int)?
+                    search: repeat {
+                        let quad = load64(position)
+                        let offset = UInt32(truncatingIfNeeded: position - base)
 
-                var matchEnd = matchStart + 4
-                repeat {
-                    let difference = load64(matchEnd) ^ load64(matchEnd - distance)
-                    if difference != 0 {
-                        matchEnd += difference.trailingZeroBitCount / 8
+                        // The five positions of one load enter the table in a fixed order, with
+                        // each position checked only after its successor has been recorded.
+                        // Keeping the replaced entries in scalars preserves collisions exactly;
+                        // using the table storage directly avoids redundant bounds checks.
+                        let word0 = UInt32(truncatingIfNeeded: quad)
+                        let slot0 = Int((word0 &* 0x9e37_79b1) >> 20)
+                        let entry0 = table[slot0]
+                        let previousPosition0 = UInt32(truncatingIfNeeded: entry0 >> 32)
+                        let previousWord0 = UInt32(truncatingIfNeeded: entry0)
+                        table[slot0] = UInt64(offset) << 32 | UInt64(word0)
+
+                        let word1 = UInt32(truncatingIfNeeded: quad >> 8)
+                        let slot1 = Int((word1 &* 0x9e37_79b1) >> 20)
+                        let entry1 = table[slot1]
+                        let previousPosition1 = UInt32(truncatingIfNeeded: entry1 >> 32)
+                        let previousWord1 = UInt32(truncatingIfNeeded: entry1)
+                        table[slot1] = UInt64(offset &+ 1) << 32 | UInt64(word1)
+
+                        if word0 == previousWord0 {
+                            let distance = offset &- previousPosition0
+                            if distance > 0, distance < 0x10000 {
+                                match = (position, Int(distance))
+                                break search
+                            }
+                        }
+
+                        let word2 = UInt32(truncatingIfNeeded: quad >> 16)
+                        let slot2 = Int((word2 &* 0x9e37_79b1) >> 20)
+                        let entry2 = table[slot2]
+                        let previousPosition2 = UInt32(truncatingIfNeeded: entry2 >> 32)
+                        let previousWord2 = UInt32(truncatingIfNeeded: entry2)
+                        table[slot2] = UInt64(offset &+ 2) << 32 | UInt64(word2)
+
+                        if word1 == previousWord1 {
+                            let distance = (offset &+ 1) &- previousPosition1
+                            if distance > 0, distance < 0x10000 {
+                                match = (position + 1, Int(distance))
+                                break search
+                            }
+                        }
+
+                        let word3 = UInt32(truncatingIfNeeded: quad >> 24)
+                        let slot3 = Int((word3 &* 0x9e37_79b1) >> 20)
+                        let entry3 = table[slot3]
+                        let previousPosition3 = UInt32(truncatingIfNeeded: entry3 >> 32)
+                        let previousWord3 = UInt32(truncatingIfNeeded: entry3)
+                        table[slot3] = UInt64(offset &+ 3) << 32 | UInt64(word3)
+
+                        if word2 == previousWord2 {
+                            let distance = (offset &+ 2) &- previousPosition2
+                            if distance > 0, distance < 0x10000 {
+                                match = (position + 2, Int(distance))
+                                break search
+                            }
+                        }
+
+                        let word4 = UInt32(truncatingIfNeeded: quad >> 32)
+                        let slot4 = Int((word4 &* 0x9e37_79b1) >> 20)
+                        let entry4 = table[slot4]
+                        let previousPosition4 = UInt32(truncatingIfNeeded: entry4 >> 32)
+                        let previousWord4 = UInt32(truncatingIfNeeded: entry4)
+                        table[slot4] = UInt64(offset &+ 4) << 32 | UInt64(word4)
+
+                        if word3 == previousWord3 {
+                            let distance = (offset &+ 3) &- previousPosition3
+                            if distance > 0, distance < 0x10000 {
+                                match = (position + 3, Int(distance))
+                                break search
+                            }
+                        }
+
+                        if word4 == previousWord4 {
+                            let distance = (offset &+ 4) &- previousPosition4
+                            if distance > 0, distance < 0x10000 {
+                                match = (position + 4, Int(distance))
+                                break search
+                            }
+                        }
+                        position += 5
+                    } while position < searchEnd
+                    guard let match else { break sequences }
+                    var matchStart = match.0
+                    let distance = match.1
+
+                    var matchEnd = matchStart + 4
+                    var foundDifference = false
+                    while matchEnd + 32 <= searchEnd {
+                        let difference0 = load64(matchEnd) ^ load64(matchEnd - distance)
+                        let difference1 = load64(matchEnd + 8) ^ load64(matchEnd + 8 - distance)
+                        let difference2 = load64(matchEnd + 16) ^ load64(matchEnd + 16 - distance)
+                        let difference3 = load64(matchEnd + 24) ^ load64(matchEnd + 24 - distance)
+                        guard difference0 | difference1 | difference2 | difference3 != 0 else {
+                            matchEnd += 32
+                            continue
+                        }
+                        if difference0 != 0 {
+                            matchEnd += difference0.trailingZeroBitCount / 8
+                        } else if difference1 != 0 {
+                            matchEnd += 8 + difference1.trailingZeroBitCount / 8
+                        } else if difference2 != 0 {
+                            matchEnd += 16 + difference2.trailingZeroBitCount / 8
+                        } else {
+                            matchEnd += 24 + difference3.trailingZeroBitCount / 8
+                        }
+                        foundDifference = true
                         break
                     }
-                    matchEnd += 8
-                } while matchEnd < searchEnd
-                while matchStart > literalStart, matchStart - distance > base,
-                      source[matchStart - 1] == source[matchStart - distance - 1]
-                {
-                    matchStart -= 1
-                }
+                    if !foundDifference {
+                        repeat {
+                            let difference = load64(matchEnd) ^ load64(matchEnd - distance)
+                            if difference != 0 {
+                                matchEnd += difference.trailingZeroBitCount / 8
+                                break
+                            }
+                            matchEnd += 8
+                        } while matchEnd < searchEnd
+                    }
+                    while matchStart > literalStart, matchStart - distance > base,
+                          source[matchStart - 1] == source[matchStart - distance - 1]
+                    {
+                        matchStart -= 1
+                    }
 
-                let literalCount = matchStart - literalStart
-                let matchCode = matchEnd - matchStart - 4
-                var room = sequenceEnd - output.count - (literalCount + 3)
-                guard room >= 0 else { return literalStart - start }
-                if literalCount >= 15 {
-                    room -= 1 + (literalCount - 15) / 255
-                    guard room >= 0 else { return literalStart - start }
+                    let literalCount = matchStart - literalStart
+                    let matchCode = matchEnd - matchStart - 4
+                    var room = sequenceEnd - output.count - (literalCount + 3)
+                    guard room >= 0 else {
+                        outputRanOut = true
+                        break sequences
+                    }
+                    if literalCount >= 15 {
+                        room -= 1 + (literalCount - 15) / 255
+                        guard room >= 0 else {
+                            outputRanOut = true
+                            break sequences
+                        }
+                    }
+                    if matchCode >= 15 {
+                        room -= 1 + (matchCode - 15) / 255
+                        guard room >= 0 else {
+                            outputRanOut = true
+                            break sequences
+                        }
+                    }
+                    output.append(UInt8(min(literalCount, 15) << 4 | min(matchCode, 15)))
+                    if literalCount >= 15 { appendLength(literalCount - 15) }
+                    output += source[literalStart..<matchStart]
+                    output.append(UInt8(truncatingIfNeeded: distance))
+                    output.append(UInt8(truncatingIfNeeded: distance >> 8))
+                    if matchCode >= 15 { appendLength(matchCode - 15) }
+                    literalStart = matchEnd
+                    position = matchEnd
+                    guard matchEnd < searchEnd, output.count < sequenceEnd else { break sequences }
                 }
-                if matchCode >= 15 {
-                    room -= 1 + (matchCode - 15) / 255
-                    guard room >= 0 else { return literalStart - start }
-                }
-                output.append(UInt8(min(literalCount, 15) << 4 | min(matchCode, 15)))
-                if literalCount >= 15 { appendLength(literalCount - 15) }
-                output += source[literalStart..<matchStart]
-                output.append(UInt8(truncatingIfNeeded: distance))
-                output.append(UInt8(truncatingIfNeeded: distance >> 8))
-                if matchCode >= 15 { appendLength(matchCode - 15) }
-                literalStart = matchEnd
-                position = matchEnd
-                guard matchEnd < searchEnd, output.count < sequenceEnd else { break sequences }
             }
+            if outputRanOut { return literalStart - start }
         }
 
         guard emitsFinalLiterals else { return literalStart - start }
