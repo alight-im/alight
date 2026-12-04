@@ -8,6 +8,7 @@ import TarwinObject
 /// Not owning a second reference is what lets an endpoint's exactly-once
 /// consumption release the kernel's reference without a hidden directory
 /// reference keeping the end alive.
+@safe
 public struct BootStartupObjectSlot {
   var active = false
   var koid: UInt64 = 0
@@ -60,7 +61,7 @@ public struct BootStartupObjectDirectory {
     unsafe self.buckets = buckets
     for index in buckets.indices { unsafe buckets[index] = -1 }
     for index in storage.indices {
-      storage[index].nextFree = index + 1 < storage.count ? Int32(index + 1) : -1
+      unsafe storage[index].nextFree = index + 1 < storage.count ? Int32(index + 1) : -1
     }
     freeHead = 0
   }
@@ -257,7 +258,7 @@ public struct BootStartupChannelWrite<Owner: StartupChannelWriteOwner>: StartupW
   /// capability, dropping each object reference through the owner's ordinary
   /// retirement continuation.
   public mutating func withdraw(_ reservation: BootStartupReservation) {
-    var names = reservation.names
+    let names = reservation.names
     _ = unsafe owner.withStartupWrite { _, table, _, retire, _ in
       var index = reservation.staged
       while index > 0 {
