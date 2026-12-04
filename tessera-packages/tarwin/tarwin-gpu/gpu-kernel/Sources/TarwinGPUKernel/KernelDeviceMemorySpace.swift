@@ -296,6 +296,7 @@ public struct KernelDeviceMemorySpace: ~Copyable, @unchecked Sendable {
   // MARK: The tree of described memory, by physical address. Caller holds
   // the gate. Every index is a described record or -1.
 
+  // Invariant: `at` is -1 or a tree node; the caller holds the gate.
   @_semantics("tarwin.context.any")
   private func heightOf(_ at: Int) -> Int { at == -1 ? 0 : unsafe records[at].height }
 
@@ -369,6 +370,8 @@ public struct KernelDeviceMemorySpace: ~Copyable, @unchecked Sendable {
   /// bytes`. Spans do not overlap each other, so only the span that starts
   /// last at or below `physical` and the one that starts first above it
   /// can.
+  // Invariant: The caller holds the gate, so every index the descent reads
+  // is a stable tree node or -1.
   @_semantics("tarwin.context.any")
   private func overlaps(physical: UInt64, bytes: UInt64) -> Bool {
     var at = root.load(ordering: .relaxed)
@@ -809,8 +812,7 @@ public struct KernelDeviceMemorySpace: ~Copyable, @unchecked Sendable {
   // Invariant: The address is compared, never followed.
   @_semantics("tarwin.context.any")
   public func withdraw<M: DeviceMemoryCallMachine>(client: UnsafePointer<ObjectHeader>, machine: M)
-    -> Bool
-  {
+    -> Bool {
     let key = UInt(bitPattern: client)
     let unmapped = unmapAll(chain: 1, head: bucket(1, UInt64(key)), machine: machine) {
       unsafe UInt(bitPattern: $0.client) == key

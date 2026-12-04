@@ -258,6 +258,8 @@ public struct KernelGpuFootprints: ~Copyable, @unchecked Sendable {
 
   /// The GPU memory charged to `client`: the GPU component of
   /// `UserAddressSpace.processFootprint`.
+  // Invariant: `client` is only compared by `terms`; the tuple it returns
+  // copies integers out of the locked record.
   @_semantics("tarwin.context.any")
   public func gpuBytes(of client: UnsafePointer<ObjectHeader>) -> UInt64 {
     unsafe terms(of: client).gpuBytes

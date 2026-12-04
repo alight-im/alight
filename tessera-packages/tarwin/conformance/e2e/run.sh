@@ -533,7 +533,12 @@ tarboot_uefi() {  # <architecture> <configuration>
     # with 16 GiB below and above its 32-bit hole, which ends at 4 GiB.
     case "$arch" in
         aarch64) code=edk2-aarch64-code.fd vars=edk2-arm-vars.fd base=0x40000000 bytes=0x400000000;;
-        x64) code=edk2-x86_64-secure-code.fd vars=edk2-i386-vars.fd base=0 bytes=0x500000000;;
+        x64)
+            code=edk2-x86_64-code.fd
+            # The stock-firmware control and the Secure Boot chain are
+            # different firmware builds.
+            if [[ $configuration == secure-uefi ]]; then code=edk2-x86_64-secure-code.fd; fi
+            vars=edk2-i386-vars.fd base=0 bytes=0x500000000;;
         # `virt` with 16 GiB of memory at 2 GiB, entered in HS-mode by OpenSBI.
         rv64) code=edk2-riscv-code.fd vars=edk2-riscv-vars.fd base=0x80000000 bytes=0x400000000;;
     esac

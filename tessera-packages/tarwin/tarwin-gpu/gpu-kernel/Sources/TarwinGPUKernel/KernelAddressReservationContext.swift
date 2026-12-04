@@ -43,9 +43,7 @@ public struct KernelGpuAddressContext<M: AddressReservationCallMachine> {
   /// `name` names, when the caller's process holds it.
   // Invariant: `space` is the pinned storage the initializer was promised;
   // the slot's header is referenced for the body.
-  private mutating func withLease(_ name: UInt64, _ body: (GroupLease) -> CallResult)
-    -> CallResult
-  {
+  private mutating func withLease(_ name: UInt64, _ body: (GroupLease) -> CallResult) -> CallResult {
     let space = unsafe self.space
     let owner = unsafe calls.process.pointee.koid
     return unsafe calls.resolve(

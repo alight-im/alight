@@ -284,6 +284,8 @@ public struct KernelFenceSpace: ~Copyable, @unchecked Sendable {
   /// no more fences. Finding the slot is one index chain; the rest is one
   /// step per fence of that slot. It may run under the device space's lock
   /// (a hot-unplug commits there); it takes no handle-table lock.
+  // Invariant: The gate makes every index chain stable; pool indices are
+  // used only while their records belong to the pool.
   public func revoke<M: FenceCallMachine>(group: UInt64, machine: M) {
     while true {
       gate.lock()
@@ -305,8 +307,7 @@ public struct KernelFenceSpace: ~Copyable, @unchecked Sendable {
   // Invariant: The address is located in the pool, never followed here.
   @_semantics("tarwin.context.any")
   public func destroy<M: FenceCallMachine>(_ header: UnsafePointer<ObjectHeader>, machine: M)
-    -> Bool
-  {
+    -> Bool {
     guard let index = unsafe fences.index(of: header) else { return false }
     guard
       unsafe fences.destroyed(header, machine: KernelFenceMachine(space: self, machine: machine))
@@ -366,6 +367,7 @@ public struct KernelFenceSpace: ~Copyable, @unchecked Sendable {
   // Invariant: `slot` is a thread slot of the pool.
   @_semantics("tarwin.context.any")
   func setTicket(_ ticket: SleepTicket?, thread slot: Int) { unsafe tickets[slot] = ticket }
+  // Invariant: `slot` is a thread slot of the pool.
   @_semantics("tarwin.context.any")
   func ticket(thread slot: Int) -> SleepTicket? { unsafe tickets[slot] }
 }

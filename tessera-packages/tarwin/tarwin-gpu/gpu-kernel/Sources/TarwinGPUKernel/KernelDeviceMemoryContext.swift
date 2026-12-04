@@ -94,12 +94,13 @@ public struct KernelGpuMemoryContext<M: DeviceMemoryCallMachine> {
   /// client is exiting; 4 also when the aperture is one of registers, not
   /// of memory; 22 the span shares bytes with memory already described; 30
   /// no record is free or the client's footprint limit refuses the bytes.
+  // Invariant: `space` is the pinned storage the initializer was promised;
+  // the range and client headers are referenced for their bodies.
   public mutating func describeMemory(range: UInt64, client: UInt64, offset: UInt64, bytes: UInt64)
-    -> CallResult
-  {
+    -> CallResult {
     let space = unsafe self.space
     let machine = calls.machine
-    return withClient(client) { context, client in
+    return unsafe withClient(client) { context, client in
       var released: UnsafePointer<ObjectHeader>? = nil
       let result = unsafe context.withRange(range) { header, lease, aperture in
         // Registers are never shared with another process (§19.3).
@@ -120,7 +121,7 @@ public struct KernelGpuMemoryContext<M: DeviceMemoryCallMachine> {
           let settled = unsafe space.pointee.settleMemory(at, charged: charge == .charged)
           unsafe released = settled.released
           switch charge {
-          case .charged: return CallResult(first: settled.name)
+          case .charged: return unsafe CallResult(first: settled.name)
           case .overLimit: return failure(30)
           case .clientExiting: return failure(1)
           }
@@ -159,12 +160,13 @@ public struct KernelGpuMemoryContext<M: DeviceMemoryCallMachine> {
   /// or the client or the process the memory is charged to is exiting; 10
   /// the platform cannot map device memory never-executable; 30 no record
   /// or address space memory is free.
+  // Invariant: `space` is the pinned storage the initializer was promised;
+  // the range and client headers are referenced for their bodies.
   public mutating func mapMemory(range: UInt64, memory: UInt64, client: UInt64, writable: Bool)
-    -> CallResult
-  {
+    -> CallResult {
     let space = unsafe self.space
     let machine = calls.machine
-    return withClient(client) { context, client in
+    return unsafe withClient(client) { context, client in
       var released: UnsafePointer<ObjectHeader>? = nil
       // Under the device lock: a revocation of the group is either before
       // this, and the range has no binding, or after it, and finds the
