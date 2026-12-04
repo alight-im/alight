@@ -143,7 +143,12 @@ public enum BootDeviceMappingFailure: Error, Equatable {
 /// Places boot-time device-register mappings downward from the end of the
 /// allocator range. One unmapped page is reserved beneath every mapping
 /// before the next lower mapping is considered; no mapping may cross the end
-/// of the heap extent. The planner owns no memory and performs no mapping:
+/// of the heap extent, and the lowest mapping must still keep its unmapped
+/// page beneath it, so a mapping can never sit its base on the heap end.
+/// That lowest guard page is also the heap extent's only upward separation:
+/// the layout carries a guard immediately before the heap extent and none
+/// after it, because the space above belongs to descending device mappings
+/// and their guards. The planner owns no memory and performs no mapping:
 /// it is the allocation-order evidence consumed by architecture code.
 public struct BootDeviceMappingPlanner {
   public let layout: KernelHeapLayout
@@ -161,7 +166,13 @@ public struct BootDeviceMappingPlanner {
     guard alignedTo(length, alignment: layout.pageSize) else {
       return .failure(.misalignedMappingLength(length: length, pageSize: layout.pageSize))
     }
-    let available = nextEnd > heapEnd ? nextEnd - heapEnd : 0
+    // The unmapped page beneath every mapping is unconditional, so the space
+    // above the heap end is not all placeable: one page of it is the lowest
+    // mapping's guard. A mapping whose base would land on the heap end has
+    // no unmapped page beneath it at all, which adjacency evidence can never
+    // repair because the heap extent has no guard of its own above it.
+    let spaceAboveHeap = nextEnd > heapEnd ? nextEnd - heapEnd : 0
+    let available = spaceAboveHeap > layout.pageSize ? spaceAboveHeap - layout.pageSize : 0
     guard length <= available else {
       return .failure(.allocatorRangeExhausted(requiredBytes: length, availableBytes: available))
     }

@@ -96,13 +96,39 @@ private func orderOutcome(
   #expect(
     first.end == layout.allocatorRange.end
       && second.end + page == first.base
-      && second.base >= layout.heapExtent.end)
+      && second.base >= layout.heapExtent.end + page)
+}
+
+@Test func deviceMappingKeepsOneUnmappedPageBeneathTheLowestMapping() throws {
+  let layout = try #require(plannedLayout(usableBytes: UInt64(64) << 20, rangeBytes: UInt64(8) << 20))
+  var planner = BootDeviceMappingPlanner(layout: layout)
+  let page = layout.pageSize
+  let spaceAboveHeap = layout.allocatorRange.end - layout.heapExtent.end
+
+  // A mapping of exactly the space above the heap would sit its base on the
+  // heap end: no unmapped page beneath it, and none above the heap either.
+  let adjacent: BootDeviceMappingFailure? = if case .failure(let failure) = planner.place(
+    length: spaceAboveHeap)
+  {
+    failure
+  } else {
+    nil
+  }
+  #expect(adjacent == .allocatorRangeExhausted(
+    requiredBytes: spaceAboveHeap, availableBytes: spaceAboveHeap - page))
+
+  // The largest admissible mapping leaves exactly one unmapped page between
+  // its base and the heap end.
+  var secondPlanner = BootDeviceMappingPlanner(layout: layout)
+  let placed = try #require(try? secondPlanner.place(length: spaceAboveHeap - page).get())
+  #expect(placed.base == layout.heapExtent.end + page)
 }
 
 @Test func deviceMappingExhaustionNamesRemainingAllocatorSpace() throws {
   let layout = try #require(plannedLayout(usableBytes: UInt64(64) << 20, rangeBytes: UInt64(8) << 20))
   var planner = BootDeviceMappingPlanner(layout: layout)
-  let available = layout.allocatorRange.end - layout.heapExtent.end
+  let spaceAboveHeap = layout.allocatorRange.end - layout.heapExtent.end
+  let available = spaceAboveHeap - layout.pageSize
   let failure: BootDeviceMappingFailure? = if case .failure(let failure) = planner.place(
     length: available + layout.pageSize)
   {
