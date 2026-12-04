@@ -2581,9 +2581,11 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     `soc/qemu/boot.sh` boots a `debug` set on a chain in developer mode
     and the test kernel finds state 7 and the measurement;
     `uefi/qemu/boot.sh` sets the object's byte and requires state 5,
-    the measurement, and the byte still set after the boot. **Gap:**
-    the user-platform class (bit 3) is covered by host tests only; no
-    QEMU run enrols a platform root.
+    the measurement, and the byte still set after the boot. Both
+    scripts end with a boot whose machine holds the set's root as the
+    root its owner enrolled and no release root (`TARBOOT_ROOT=platform`
+    of the two `run.sh`: `tarwin,platform-root` from the chain, the
+    platform root built into the application) and require state 9.
     - bit 4 (soft reboot): `tarwin-update/Sources/TarwinUpdate/SoftReboot.swift:171`.
     §25.5 rule 3 ("Developer mode and debug images are measured and
     appear in attestations") and §4.2 ("early console (UART or firmware
@@ -2610,10 +2612,12 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     on QEMU `soc/qemu/boot.sh` has the test kernel commit a record and
     reset, and requires the next boot to be handed it intact, and
     `uefi/qemu/boot.sh` requires the same region on a boot that
-    continues with the previous one's variables. **Gap:** no QEMU run
-    carries a committed record across a reset on UEFI, and the
-    firmware's persistent error store of §28.4 rule 2 is not
-    `tarboot`'s to fill.
+    continues with the previous one's variables, then has the test
+    kernel commit a record and reset through PSCI (asked for by a file
+    in QEMU's firmware configuration, there being no tree to say it
+    in) and requires the boot firmware starts next to be handed the
+    record intact in the same pages. **Gap:** the firmware's
+    persistent error store of §28.4 rule 2 is not `tarboot`'s to fill.
   - §6.6, who reads the block. The linked kernel reads the train, the
     eight entropy words, the two kernel bases, the memory map, the
     device tree and the boot set's extent

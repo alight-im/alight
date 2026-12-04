@@ -1596,7 +1596,10 @@ public struct TcpConnection: ~Copyable {
   }
 
   /// Session-mode Data ACKs require validation by the session send plane.
-  mutating func drainMultipathDataAckCandidates() -> [UInt64] { mpEvents.drainDataAcks() }
+  /// The oldest Data ACK not yet taken; nil when there is none. Like every
+  /// `take` below it hands the session one event and holds it no longer
+  /// (decision NET-075).
+  mutating func takeMultipathDataAckCandidate() -> UInt64? { mpEvents.takeDataAck() }
   mutating func acceptMultipathDataAck(_ value: UInt64) {
     mpSendAcked = value
     multipathDssValidated = true
@@ -1618,17 +1621,18 @@ public struct TcpConnection: ~Copyable {
   /// The peer supplied or omitted a DSS checksum contrary to negotiation.
   /// No subsequent data may be accepted before the required RST is sent.
   private(set) var multipathProtocolResetPending = false
-  /// Drain checksum failure positions for the session integrity machine.
-  mutating func drainMultipathChecksumFailures() -> [UInt64] {
-    mpEvents.drainChecksumFailures()
-  }
-  /// Drain acknowledgment facts for the fallback integrity machine.
-  mutating func drainMultipathAckFacts() -> [(hasDataAck: Bool, forData: Bool)] {
-    mpEvents.drainAcknowledgments().map { (hasDataAck: $0.hasDataAck, forData: $0.forData) }
-  }
-  /// Drain inbound MP_TCPRST events.
-  mutating func drainTcpRst() -> [(transient: Bool, reason: UInt8)] {
-    mpEvents.drainResets().map { (transient: $0.transient, reason: $0.reason) }
+  /// The oldest checksum failure position, for the session integrity
+  /// machine.
+  mutating func takeMultipathChecksumFailure() -> UInt64? { mpEvents.takeChecksumFailure() }
+  /// The oldest acknowledgment fact, for the fallback integrity machine.
+  mutating func takeMultipathAckFact() -> MpAcknowledgmentFact? { mpEvents.takeAcknowledgment() }
+  /// The oldest inbound MP_TCPRST.
+  mutating func takeTcpRst() -> MpSubflowReset? { mpEvents.takeReset() }
+  /// Drop every event not yet taken and every acknowledged mapping: what a
+  /// session does with a subflow whose reports no longer matter.
+  mutating func discardMultipathEvents() {
+    mpEvents.removeAll()
+    mpMappings.removeAcknowledged(through: una) { _ in }
   }
   /// Emit one MP_TCPRST on this subflow, carrying the DSS data ack along
   /// when capable. Reason codes per RFC 8684 §3.6. The subflow itself
@@ -1785,28 +1789,32 @@ public struct TcpConnection: ~Copyable {
     return true
   }
 
-  /// Drain inbound control options (subtypes 3–7) in wire order.
-  mutating func drainMultipathControl() -> [(subtype: UInt8, body: [UInt8])] {
-    mpEvents.drainControl()
+  /// The oldest inbound control option (subtypes 3–7), in wire order: its
+  /// subtype, with its body written at `body`'s cursor. Nil, taking
+  /// nothing, when there is none or `body` has less room than
+  /// `MpSubflowEvents.controlBodyLimit`.
+  mutating func takeMultipathControl(into body: inout PacketWriter) -> UInt8? {
+    guard body.remaining >= MpSubflowEvents.controlBodyLimit else { return nil }
+    return mpEvents.takeControl(into: &body)
   }
-  /// Drain inbound mapping events (session mode only). Composition feeds
-  /// these — with the payload bytes the segment carried — into the
+  /// The oldest inbound mapping event (session mode only). Composition
+  /// feeds these — with the payload bytes the segment carried — into the
   /// session's receive plane.
-  mutating func drainMultipathInbound() -> [(dsn: UInt64, ssn: UInt32, length: UInt16, fin: Bool)] {
-    mpEvents.drainInbound().map { (dsn: $0.dsn, ssn: $0.ssn, length: $0.length, fin: $0.fin) }
-  }
+  mutating func takeMultipathInbound() -> MpInboundMapping? { mpEvents.takeInbound() }
   /// Mappings whose subflow sequence span the peer's TCP acknowledgment
   /// now fully covers, reported once each. The pipe feeds these to the
   /// scheduler's per-chunk subflow acknowledgment — the send plane's
   /// both-levels freeing rule depends on them. A standalone DATA_FIN
   /// rides a TCP FIN, which does consume one subflow sequence position;
   /// a DATA_FIN attached to payload consumes no additional TCP position.
-  mutating func drainMultipathSubflowAcked() -> [UInt64] {
+  /// `each` is given the data sequence number of every such mapping, in
+  /// order of subflow sequence.
+  mutating func removeMultipathSubflowAcked(_ each: (UInt64) -> Void) {
     // Fully acknowledged entries never retransmit — the subflow owes
     // nothing more for those positions, so the table entry is dead
     // weight. Dropping it here is what bounds the table across a long
     // session.
-    mpMappings.removeAcknowledged(through: una)
+    mpMappings.removeAcknowledged(through: una, each: each)
   }
   /// Override the data acknowledgment emitted in DSS: the session plane's
   /// reassembly position. Session mode only.

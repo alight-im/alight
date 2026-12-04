@@ -9,7 +9,8 @@
 # The set given is slot A's. TARBOOT_SET_B and TARBOOT_SIG_B name slot B's
 # archive and signature, TARBOOT_SET_RECOVERY and TARBOOT_SIG_RECOVERY the
 # recovery set's; a slot without a set has none on the machine. The enrolled
-# root is the one that anchors slot A's signature.
+# root is the one that anchors slot A's signature: the Tessera release root
+# of the device, or with TARBOOT_ROOT=platform the root its owner enrolled.
 #
 # Each run manufactures a new TPM with slot A active, unless TARBOOT_TPM=keep
 # continues with the TPM the last run left in <work directory> (its slot
@@ -58,6 +59,10 @@ case $arch in
     board="-machine virt,aia=aplic-imsic,iommu-sys=on -cpu max,svadu=off,svade=on
       ${TARBOOT_SBI:+-bios $TARBOOT_SBI}" ;;
   *) echo "run.sh: no raw payload for $arch" >&2; exit 2 ;;
+esac
+case ${TARBOOT_ROOT:-release} in
+  release | platform) enrolled=${TARBOOT_ROOT:-release} ;;
+  *) echo "run.sh: TARBOOT_ROOT is release or platform" >&2; exit 2 ;;
 esac
 chain="python3 $here/soc_chain.py"
 . "$here/tpm.sh"
@@ -121,7 +126,7 @@ $chain tree "$work/virt.dtb" "$work/soc.dtb" "$arch" \
   tarwin,devicetree-specification=cells:0,4 \
   tarwin,boot-storage=cells:1,1,4,64,0 \
   tarwin,utc=u64:"$utc" \
-  tarwin,release-root=u64:$root_base,"$(size "$work/root.der")" \
+  tarwin,$enrolled-root=u64:$root_base,"$(size "$work/root.der")" \
   tarwin,revocations=u64:$revocations_base,"$(size "$work/revocations")" \
   $sets
 serve_tpm

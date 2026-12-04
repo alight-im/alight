@@ -23,6 +23,10 @@
 #    the boot after it to be told of that record and to find it intact; and
 #    boots on a chain that keeps no panic record region (decision BO-081).
 #
+# 8. boots on a chain that enrolled the set's root as the root the device's
+#    owner enrolled, and requires the security state to report a standard
+#    installation (decision BO-077).
+#
 # Exit status 0 only then. Needs what run.sh needs, plus an OpenSSL with
 # ML-DSA (3.5 or later) as `openssl` on PATH or named by OPENSSL.
 set -eu
@@ -122,3 +126,15 @@ grep -q '^BOOT-TEST PASS' "$work/console.noframebuffer" &&
   [ -z "$(word framebuffer "$work/console.noframebuffer")" ] || {
   echo "boot.sh: a framebuffer in usable memory was described to the kernel" >&2; exit 1; }
 echo "boot.sh: the chain's framebuffer described to the kernel"
+
+# Section 6.6, the standard-installation bit (decision BO-077): the same set
+# on a chain that holds the set's root as the root the device's owner
+# enrolled, and no release root.
+TARBOOT_PREBUILT=1 TARBOOT_ROOT=platform "$here/run.sh" "$set/BOOT.TIR" "$set/BOOT.SIG" \
+  "$utc" "$work" "$seconds" > "$work/console.platform"
+cat "$work/console.platform"
+grep -q '^BOOT-TEST PASS' "$work/console.platform" || {
+  echo "boot.sh: the set under the owner's root did not reach the kernel's PASS" >&2; exit 1; }
+[ "$(state "$work/console.platform")" = 9 ] || {
+  echo "boot.sh: the set under the owner's root reported another security state" >&2; exit 1; }
+echo "boot.sh: a set under the owner's root reported as a standard installation"
