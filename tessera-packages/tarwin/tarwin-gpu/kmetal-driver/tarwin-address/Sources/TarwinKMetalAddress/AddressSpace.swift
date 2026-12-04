@@ -3,7 +3,7 @@ import LibTesseraNative
 import LibTesseraTarwin
 
 /// One driver-managed GPU address space of a client process on Tarwin
-/// (Tarwin.md sections 13.9 and 22.1 rule 3; Ember.md sections 8 and 29.3).
+/// (Tarwin.md sections 13.9 and 22.1 rule 3; Tarwin.md section 22).
 ///
 /// Where the space sits is the kernel's draw, not the driver's or the
 /// client's: making one asks `DeviceSlot.reserveAddresses` for a range of

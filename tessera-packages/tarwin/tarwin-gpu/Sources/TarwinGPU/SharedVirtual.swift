@@ -1,8 +1,7 @@
 import TarwinObject
 
 /// The steps that follow stopping new requests when a shared-virtual GPU
-/// address space retires, in the only order allowed (Ember.md sections 8.1
-/// and 29.3, Tarwin.md sections 13.12 and 19.4).
+/// address space retires, in the only order allowed (Tarwin.md sections 13.12, 19.4 and 22.7).
 public enum GpuSvaRetireStep: UInt8, Equatable {
   /// Detach the PASID from the device, so it issues no further translation
   /// or page request under it.

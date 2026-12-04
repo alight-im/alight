@@ -1,6 +1,6 @@
 import TarwinObject
 
-/// Explicit usage capabilities named by Ember.md section 9. A use absent
+/// Explicit usage capabilities named by Tarwin.md section 22. A use absent
 /// from an object's mask is denied even when the client knows its object ID.
 public enum GpuResourceUsage {
   public static let scanout: UInt64 = 1 << 0

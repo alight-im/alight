@@ -1,8 +1,7 @@
 // swift-tools-version: 6.2
 import PackageDescription
 
-// The driver contract's shared events on Tarwin (Ember.md sections 11 and
-// 12, read for KMetal by decision GP-062): the fence an exported event is,
+// The driver contract's shared events on Tarwin (Tarwin.md section 22.9, decision GP-062): the fence an exported event is,
 // made, signaled and exported through LibTessera's native backend. A package
 // of its own so that the contract's core stays free of the kernel's call
 // surface.

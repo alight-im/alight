@@ -3,7 +3,7 @@ import TvGpuGuest
 
 /// The `tessera.tvgpu` family backend for presentation: MosaicDisplay
 /// version 1 commands over the paravirtual GPU's user-mode queue pair
-/// (Ember.md section 29.4). It encodes into private scratch, publishes to
+/// (Tarwin.md section 22). It encodes into private scratch, publishes to
 /// the command ring, rings the granted doorbell only after publication, and
 /// reads copied completion slots.
 public struct KMetalTvGpuPresentation<Doorbell: TvGpuDoorbellHook & ~Copyable>:

@@ -7,13 +7,17 @@ import TarwinTrace
 #if arch(riscv64)
   import TarwinArchRv64
 #endif
+#if arch(x86_64)
+  import TarwinArchX64
+#endif
 
 // Remote function calls (Tarwin §18.3): a thread asks every processor to
 // run a routine and returns when each has.
 //
 //   queue     every processor owns one `KernelRemoteCallQueue` (kcore) in
 //             its scheduling state, and drains it in its remote-call
-//             interrupt: GIC SGI 1 on aarch64, IMSIC identity 2 on rv64.
+//             interrupt: GIC SGI 1 on aarch64, an x2APIC fixed vector on
+//             x64, IMSIC identity 2 on rv64.
 //   sender    one request is in flight at a time. The sender posts one
 //             call to every other processor that takes the interrupt,
 //             interrupts those whose queue was empty, runs the routine
@@ -25,13 +29,15 @@ import TarwinTrace
 //
 // What uses it: on rv64 a fence acts on the hart that executes it, so the
 // heap's large range removes a withdrawn page's translations from every
-// hart through here (`KernelRangeCarrier`, MM-219). aarch64 invalidates
-// with broadcast instructions and needs no call for it.
+// hart through here (`KernelRangeCarrier`, MM-219). x64 uses INVLPGB and
+// TLBSYNC where the machine has them and these calls otherwise; aarch64
+// invalidates with broadcast instructions and needs no call for it.
 
-#if arch(arm64) || arch(riscv64)
+#if arch(arm64) || arch(x86_64) || arch(riscv64)
   /// What a processor can be asked to run.
   enum RemoteRoutine: UInt64 {
-    /// rv64: the `RvShootdown` at the argument, on this hart.
+    /// rv64: the `RvShootdown` at the argument, on this hart; x64: the
+    /// kernel-half `X64Shootdown` there, on this CPU.
     case invalidateTranslations = 1
     /// Shootdown-probe build: have this processor's first thread read the
     /// byte at the argument.
@@ -51,6 +57,9 @@ import TarwinTrace
         // Invariant: the argument is the address of the sender's request,
         // which stays where it is until this call is idle again.
         guard unsafe rv64ServeShootdown(argument: argument) != nil else { schedulerFault(30) }
+    #elseif arch(x86_64)
+      case .invalidateTranslations:
+        guard archServeTranslationShootdown(argument) else { schedulerFault(30) }
     #endif
     #if TARWIN_KERNEL_SHOOTDOWN_PROBE
       case .probeRead:

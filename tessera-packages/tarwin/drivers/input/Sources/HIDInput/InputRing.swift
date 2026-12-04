@@ -41,7 +41,7 @@ public enum InputDelivery: Equatable, Sendable {
   /// The ring had no room for the whole report. Nothing was written; the
   /// next delivered report carries the dropped mark.
   case dropped
-  /// The consumer corrupted the ring or it is exhausted; the stream is dead.
+  /// The consumer corrupted the ring; the stream is dead.
   case failed
 }
 
@@ -114,7 +114,12 @@ public struct InputReportWriter: ~Copyable {
         lost = true
         sequence &+= 1
         return .dropped
-      case .exhausted, .invalidPeer, .wrongSide:
+      case .invalidPeer, .wrongSide:
+        failed = true
+        return .failed
+      default:
+        // Rings have no terminal state (A.4); treat any future terminal
+        // step as fatal to this stream rather than inventing a recovery.
         failed = true
         return .failed
       }

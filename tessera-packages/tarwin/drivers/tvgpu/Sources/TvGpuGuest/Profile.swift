@@ -13,7 +13,7 @@ public enum TvGpuParavirtualFeature {
   /// fails loads and instruction fetches to the accessing processor
   /// (`TvGpuDoorbellPage`). A guest kernel cannot make a page store-only
   /// with its own translation, so this is what lets it grant the page as
-  /// write-only (Tarwin.md section 22.3, Ember.md section 29.4).
+  /// write-only (Tarwin.md section 22.3, Tarwin.md section 22).
   public static let trappedDoorbell: UInt64 = 1 << 3
   public static let validMask: UInt64 = (1 << 4) - 1
   /// The transport implemented by this package is a user-mode ring transport
