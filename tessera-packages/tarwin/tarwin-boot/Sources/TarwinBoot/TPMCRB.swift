@@ -140,8 +140,11 @@ public struct TPMCRB<R: TPMCRBRegisters, C: ByteBuffer, P: ByteBuffer>: TpmPort 
     polls = pollLimit
   }
 
+  @_semantics("tarwin.context.any")
   public func byteCount() -> UInt64 { UInt64(bytes.count) }
+  @_semantics("tarwin.context.any")
   public func byteAt(_ offset: UInt64) -> UInt8 { bytes[Int(offset)] }
+  @_semantics("tarwin.context.any")
   public mutating func putByte(_ offset: UInt64, value: UInt8) { bytes[Int(offset)] = value }
 
   private func declaredLength() -> Int {

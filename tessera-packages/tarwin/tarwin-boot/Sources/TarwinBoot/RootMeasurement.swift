@@ -15,14 +15,19 @@ public enum RootMeasurement {
 
 private struct MeasurementBytes: ByteSource {
   let bytes: UnsafeRawBufferPointer
+  @_semantics("tarwin.context.any")
   func byteCount() -> UInt64 { UInt64(bytes.count) }
+  @_semantics("tarwin.context.any")
   func byteAt(_ offset: UInt64) -> UInt8 { bytes[Int(offset)] }
 }
 
 private struct MeasurementBuffer: ByteBuffer {
   let bytes: UnsafeMutableRawBufferPointer
+  @_semantics("tarwin.context.any")
   func byteCount() -> UInt64 { UInt64(bytes.count) }
+  @_semantics("tarwin.context.any")
   func byteAt(_ offset: UInt64) -> UInt8 { bytes[Int(offset)] }
+  @_semantics("tarwin.context.any")
   mutating func putByte(_ offset: UInt64, value: UInt8) { bytes[Int(offset)] = value }
 }
 
