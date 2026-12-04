@@ -69,6 +69,31 @@ final class VirtFaultDirectorTests: XCTestCase {
     return share
   }
 
+
+  private func codeMapping() -> VirtMappingLookup {
+    .mapping(
+      VirtMappingSnapshot(
+        base: 0x1000, size: 4096, readable: true, writable: false, executable: true,
+        backing: VirtBackingSnapshot(
+          identity: backingID, kind: .code, exclusive: false), mappingEpoch: 1))
+  }
+
+  private func admitExecute(
+    _ director: borrowing VirtFaultDirector, kind: VirtBackingKind = .code,
+    consumer: VirtConsumer? = nil, virtualAddress: UInt64
+  ) -> VirtShareHandle {
+    let admitted = consumer ?? self.consumer
+    guard let handoff = director.handoffs.openForPublication(backingID, kind: kind, lease: nil),
+      director.handoffs.publish(handoff, write: false, execute: true),
+      let share = director.shares.insert(
+        backingID, consumer: admitted, virtualAddress: virtualAddress,
+        write: false, execute: true)
+    else {
+      fatalError("failed to admit execute translation")
+    }
+    return share
+  }
+
   func testCopyOnWriteFaultRevokesEveryConsumerBeforeCopyAndPublishesPrivateFrame() {
     withDirector { director in
       let device = VirtConsumer.deviceTranslatedAccess(device: 3, pasid: 7, addressSpace: 9)
@@ -544,6 +569,147 @@ final class VirtFaultDirectorTests: XCTestCase {
       XCTAssertEqual(director.cancelFaults(consumer: consumer), 1)
       XCTAssertEqual(director.activeTransactions(), 0)
       XCTAssertNil(director.handoffs.snapshot(of: backingID))
+    }
+  }
+
+  func testExecuteUpgradeOfReadOnlyCodeRelationMovesTheExecuteCountExactly() {
+    withDirector { director in
+      // The read fault of a code page publishes read-only.
+      guard case .transaction(let readFault, .restoreBacking(.none, backingID)) = director.begin(
+        request(access: .read), lookup: codeMapping())
+      else { return XCTFail("code read must reach backing") }
+      XCTAssertTrue(director.backingOperationStarted(readFault))
+      _ = director.finishBacking(readFault, completion: .resolvedUnchanged, mappingEpoch: 1)
+      XCTAssertEqual(director.finishPublication(readFault, published: true), .completed)
+      XCTAssertEqual(director.handoffs.snapshot(of: backingID)?.executeConsumers, 0)
+
+      // Executing the same page re-faults because the published translation
+      // lacked the execute bit. The upgrade must move the ledger's execute
+      // count with the translation bits rather than adding a consumer or
+      // leaving the count read-only while the translation executes.
+      guard case .transaction(let executeFault, .restoreBacking(.none, backingID)) = director.begin(
+        request(access: .execute), lookup: codeMapping())
+      else { return XCTFail("code execute must reach backing") }
+      XCTAssertTrue(director.backingOperationStarted(executeFault))
+      _ = director.finishBacking(executeFault, completion: .resolvedUnchanged, mappingEpoch: 1)
+      XCTAssertEqual(director.finishPublication(executeFault, published: true), .completed)
+
+      let snapshot = director.handoffs.snapshot(of: backingID)
+      XCTAssertEqual(snapshot?.consumers, 1)
+      XCTAssertEqual(snapshot?.executeConsumers, 1)
+      XCTAssertEqual(
+        director.shares.lookup(
+          backingID, consumer: consumer, virtualAddress: 0x1000)?.executePublished,
+        true)
+    }
+  }
+
+  func testRepeatPublicationNeverDowngradesExecuteInPlace() {
+    withDirector { director in
+      _ = admitExecute(director, virtualAddress: 0x1000)
+      // An executable translation never faults for read, so a read
+      // publication finding this relation means the protection change that
+      // withdrew execute authority skipped its revocation. Recounting the
+      // relation as read-only would conceal that; the refusal is terminal.
+      guard case .transaction(let readFault, _) = director.begin(
+        request(access: .read), lookup: codeMapping())
+      else { return XCTFail("code read must reach backing") }
+      XCTAssertTrue(director.backingOperationStarted(readFault))
+      _ = director.finishBacking(readFault, completion: .resolvedUnchanged, mappingEpoch: 1)
+      XCTAssertEqual(
+        director.finishPublication(readFault, published: true), .terminal(.tablesRefused))
+      let snapshot = director.handoffs.snapshot(of: backingID)
+      XCTAssertEqual(snapshot?.consumers, 1)
+      XCTAssertEqual(snapshot?.executeConsumers, 1)
+      XCTAssertEqual(
+        director.shares.lookup(
+          backingID, consumer: consumer, virtualAddress: 0x1000)?.executePublished,
+        true)
+    }
+  }
+
+  func testProtectionToReadWriteRevokesExecuteConsumersButKeepsReaders() {
+    withDirector { director in
+      let executor = admitExecute(director, kind: .resident, virtualAddress: 0x1000)
+      _ = admit(director, kind: .resident, virtualAddress: 0x2000, write: false)
+
+      guard case .revokeRequired(1) = director.beginBackingTransfer(
+        backingID, kind: .resident, lease: nil, mutation: .protectToReadWrite)
+      else {
+        return XCTFail("read-write protection withdraws exactly the execute consumers")
+      }
+      var targets: [VirtShareEntry] = []
+      XCTAssertEqual(
+        director.forEachRevocationTarget(
+          backingID, scope: virtBackingMutationRevocationScope(.protectToReadWrite)
+        ) { targets.append($0) }, 1)
+      XCTAssertEqual(targets.first?.handle, executor)
+      XCTAssertEqual(director.completeRevokedTranslation(executor), .ready)
+
+      // Authority-only completion reopens the same epoch: the backing frame
+      // and its surviving readers were never handed off.
+      let release = director.completeBackingTransfer(backingID, mutation: .protectToReadWrite)
+      XCTAssertNotNil(release)
+      XCTAssertNil(release?.lease)
+      let snapshot = director.handoffs.snapshot(of: backingID)
+      XCTAssertEqual(snapshot?.state, .open)
+      XCTAssertEqual(snapshot?.consumers, 1)
+      XCTAssertEqual(snapshot?.executeConsumers, 0)
+    }
+  }
+
+  func testProtectionToReadRevokesWritableAndExecuteButNeverPureReaders() {
+    withDirector { director in
+      let writer = admit(director, kind: .resident, virtualAddress: 0x3000, write: true)
+      let executor = admitExecute(director, kind: .resident, virtualAddress: 0x1000)
+      let reader = admit(director, kind: .resident, virtualAddress: 0x2000, write: false)
+
+      guard case .revokeRequired(2) = director.beginBackingTransfer(
+        backingID, kind: .resident, lease: nil, mutation: .protectToRead)
+      else {
+        return XCTFail("read protection withdraws write and execute together, never readers")
+      }
+      XCTAssertEqual(director.completeRevokedTranslation(writer), .revokeRequired(1))
+      XCTAssertEqual(director.completeRevokedTranslation(executor), .ready)
+
+      let release = director.completeBackingTransfer(backingID, mutation: .protectToRead)
+      XCTAssertNotNil(release)
+      let snapshot = director.handoffs.snapshot(of: backingID)
+      XCTAssertEqual(snapshot?.consumers, 1)
+      XCTAssertEqual(snapshot?.writeConsumers, 0)
+      XCTAssertEqual(snapshot?.executeConsumers, 0)
+      XCTAssertNotNil(
+        director.shares.lookup(backingID, consumer: consumer, virtualAddress: 0x2000))
+      _ = reader
+    }
+  }
+
+  func testProtectionToNoneWaitsForEveryConsumerIncludingReaders() {
+    withDirector { director in
+      let writer = admit(director, kind: .resident, virtualAddress: 0x3000, write: true)
+      let reader = admit(director, kind: .resident, virtualAddress: 0x2000, write: false)
+
+      guard case .revokeRequired(2) = director.beginBackingTransfer(
+        backingID, kind: .resident, lease: nil, mutation: .protectToNone)
+      else { return XCTFail("no access withdraws every translation authority") }
+      XCTAssertEqual(director.completeRevokedTranslation(writer), .revokeRequired(1))
+      XCTAssertEqual(director.completeRevokedTranslation(reader), .ready)
+      XCTAssertNotNil(director.completeBackingTransfer(backingID, mutation: .protectToNone))
+      XCTAssertEqual(director.handoffs.snapshot(of: backingID)?.state, .open)
+      XCTAssertEqual(director.handoffs.snapshot(of: backingID)?.consumers, 0)
+    }
+  }
+
+  func testWriteAndExecuteNeverShareOneRelation() {
+    withDirector { director in
+      guard let handoff = director.handoffs.openForPublication(
+        backingID, kind: .resident, lease: nil)
+      else { return XCTFail("expected admission") }
+      XCTAssertFalse(director.handoffs.publish(handoff, write: true, execute: true))
+      _ = director.handoffs.withdrawAdmission(handoff)
+      XCTAssertNil(
+        director.shares.insert(
+          backingID, consumer: consumer, virtualAddress: 0x1000, write: true, execute: true))
     }
   }
 }
