@@ -10,6 +10,13 @@ public enum RemovalStep: Equatable, Sendable {
   /// Stop the driver with `StopReason.removed`. Surprise removal reaches this
   /// step directly; orderly removal reaches it after every prepare phase.
   case stopRemoved(node: UInt64)
+
+  /// The registry node whose exact driver binding receives this operation.
+  public var node: UInt64 {
+    switch self {
+    case .prepareForRemoval(let node), .stopRemoved(let node): return node
+    }
+  }
 }
 
 extension DeviceKitRegistry {
@@ -47,11 +54,7 @@ public struct RemovalDriverCall: Equatable, Sendable {
     self.step = step
   }
 
-  public var node: UInt64 {
-    switch step {
-    case .prepareForRemoval(let node), .stopRemoved(let node): return node
-    }
-  }
+  public var node: UInt64 { step.node }
 }
 
 /// A driver answer that did not complete its removal step. Removal has no
@@ -176,5 +179,183 @@ public struct HardwareRemovalExecution: Equatable, Sendable {
     current = nil
     guard let next = issue() else { return .finished }
     return .issued(next)
+  }
+}
+
+/// One exact asynchronous driver call issued by a removal batch. Unlike the
+/// per-subtree token, its generation is unique across every independent
+/// subtree in the batch, so the shell never has to namespace answers itself.
+public struct HardwareRemovalBatchCall: Equatable, Sendable {
+  public let generation: UInt64
+  /// Highest provider-plane root of the independent subtree being removed.
+  public let root: UInt64
+  public let step: RemovalStep
+
+  public init(generation: UInt64, root: UInt64, step: RemovalStep) {
+    self.generation = generation
+    self.root = root
+    self.step = step
+  }
+
+  public var node: UInt64 { step.node }
+}
+
+/// A driver-visible removal failure attributed to its independent subtree.
+/// Batch order is answer order: concurrent preparations and stops of
+/// independent trees complete in the order their drivers answer, while order
+/// inside each tree remains the section 8.7 script's.
+public struct HardwareRemovalBatchFailure: Equatable, Sendable {
+  public let root: UInt64
+  public let step: RemovalStep
+  public let error: DriverError
+
+  public init(root: UInt64, step: RemovalStep, error: DriverError) {
+    self.root = root
+    self.step = step
+    self.error = error
+  }
+}
+
+public enum HardwareRemovalBatchAdvance: Equatable, Sendable {
+  case rejected(RemovalCompletionRejection)
+  /// The completed subtree had another serialized step to issue.
+  case issued(HardwareRemovalBatchCall)
+  /// One independent subtree finished while at least one other remains live.
+  case subtreeFinished(root: UInt64)
+  /// Every removal script in the batch finished. Only now may the shell apply
+  /// the reconciliation plan's registry mutation and additions.
+  case finished
+}
+
+/// Concurrent exact execution of the independent removals of one
+/// reconciliation batch. Every subtree keeps `HardwareRemovalExecution`'s
+/// one-call serialization, while different provider-plane trees proceed
+/// together because no section 8.7 edge orders them. The batch mints one
+/// nonzero generation space, routes completions through dictionaries rather
+/// than rescanning the batch, and counts unfinished subtrees so completing
+/// one does not inspect unrelated removal work.
+public struct HardwareRemovalBatchExecution: Equatable, Sendable {
+  public private(set) var executions: [HardwareRemovalExecution]
+  private var started = false
+  private var unfinishedCount: Int
+  private var nextGeneration: UInt64 = 0
+  private var indexOfGeneration: [UInt64: Int] = [:]
+  private var outstandingByIndex: [Int: HardwareRemovalBatchCall] = [:]
+  private var indexOfRoot: [UInt64: Int] = [:]
+  public private(set) var completedCount = 0
+  public private(set) var failures: [HardwareRemovalBatchFailure] = []
+
+  /// Nil when the same root or node appears twice. Independent removals
+  /// must be independent; accepting overlap could serialize the same driver
+  /// call differently depending on answer order.
+  public init?(removals: [HardwareRemovalPlan]) {
+    var executions: [HardwareRemovalExecution] = []
+    var roots: Set<UInt64> = []
+    var nodes: Set<UInt64> = []
+    for plan in removals {
+      guard roots.insert(plan.root).inserted else { return nil }
+      var localNodes: Set<UInt64> = []
+      for step in plan.script { localNodes.insert(step.node) }
+      guard nodes.isDisjoint(with: localNodes) else { return nil }
+      nodes.formUnion(localNodes)
+      executions.append(HardwareRemovalExecution(plan: plan))
+    }
+    self.executions = executions
+    unfinishedCount = executions.reduce(0) { $0 + ($1.finished ? 0 : 1) }
+  }
+
+  /// All scripts have completed. The shell's barrier for registry mutation
+  /// is exact even when a plan contains only empty scripts.
+  public var finished: Bool { unfinishedCount == 0 }
+
+  /// Live calls in the deterministic order their plans were supplied.
+  public var outstandingCalls: [HardwareRemovalBatchCall] {
+    executions.indices.compactMap { outstandingByIndex[$0] }
+  }
+
+  private mutating func mint(
+    for index: Int, step: RemovalStep
+  ) -> HardwareRemovalBatchCall {
+    nextGeneration &+= 1
+    if nextGeneration == 0 { nextGeneration = 1 }
+    let call = HardwareRemovalBatchCall(
+      generation: nextGeneration, root: executions[index].root, step: step)
+    indexOfGeneration[nextGeneration] = index
+    outstandingByIndex[index] = call
+    indexOfRoot[call.root] = index
+    return call
+  }
+
+  /// Start every independent subtree, or answer the calls already
+  /// outstanding. The first call issues at most one driver operation per
+  /// subtree in plan order; later calls are an inventory, never duplicated
+  /// work. Empty scripts mint nothing and are already finished.
+  @discardableResult
+  public mutating func start() -> [HardwareRemovalBatchCall] {
+    if !started {
+      started = true
+      for index in executions.indices where !executions[index].finished {
+        if let inner = executions[index].start() {
+          _ = mint(for: index, step: inner.step)
+        }
+      }
+    }
+    return outstandingCalls
+  }
+
+  /// Retry one exact outstanding call whose transport was lost before any
+  /// answer could have been generated. The fresh batch generation makes the
+  /// lost answer stale across the whole batch, not merely inside its subtree.
+  public mutating func retry(_ call: HardwareRemovalBatchCall) -> HardwareRemovalBatchCall? {
+    guard let index = indexOfGeneration[call.generation],
+      outstandingByIndex[index] == call,
+      executions[index].retryCurrent() != nil
+    else { return nil }
+    indexOfGeneration[call.generation] = nil
+    return mint(for: index, step: call.step)
+  }
+
+  /// Complete the exact outstanding batch call. A driver-visible failure is
+  /// recorded with its root and never vetoes the removal, exactly as in the
+  /// per-subtree machine. A stale or foreign answer is inert. When one
+  /// subtree finishes early its independent peers remain live; `.finished`
+  /// is reserved for the batch-wide barrier after which the shell may mutate
+  /// the registry and publish additions.
+  public mutating func complete(
+    _ call: HardwareRemovalBatchCall, result: Result<Void, DriverError>
+  ) -> HardwareRemovalBatchAdvance {
+    guard let index = indexOfGeneration[call.generation],
+      let outstanding = outstandingByIndex[index], outstanding == call
+    else {
+      if let index = indexOfRoot[call.root], let live = outstandingByIndex[index],
+        live.step == call.step, call.generation < live.generation
+      {
+        return .rejected(.staleCall)
+      }
+      return .rejected(.unknownCall)
+    }
+    guard let inner = executions[index].current else { return .rejected(.unknownCall) }
+    let advance = executions[index].complete(inner, result: result)
+    if case .rejected = advance { return .rejected(.unknownCall) }
+
+    indexOfGeneration[call.generation] = nil
+    outstandingByIndex[index] = nil
+    completedCount += 1
+    if case .failure = result, let failure = executions[index].failures.last {
+      failures.append(
+        HardwareRemovalBatchFailure(
+          root: executions[index].root, step: failure.step, error: failure.error))
+    }
+
+    switch advance {
+    case .issued(let next):
+      return .issued(mint(for: index, step: next.step))
+    case .finished:
+      unfinishedCount -= 1
+      if unfinishedCount == 0 { return .finished }
+      return .subtreeFinished(root: executions[index].root)
+    case .rejected:
+      return .rejected(.unknownCall)
+    }
   }
 }
