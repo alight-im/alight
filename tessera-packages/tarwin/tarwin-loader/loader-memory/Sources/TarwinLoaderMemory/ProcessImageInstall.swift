@@ -88,6 +88,9 @@ public enum ProcessImageFound<Machine: ImageDataMachine> {
   /// admission (section 7.2 steps 1 and 2) made of it. The resources are the
   /// installer's until it gives them back, also when admission refused.
   case found(LoaderExecutionAdmission, ProcessImageResources<Machine>)
+  /// The framework of that name is refused (section 7.2 steps 1 and 2);
+  /// nothing was pinned for it.
+  case refused(LoaderAdmissionRefusal)
   /// No framework of that name is installed for this process to load.
   case missing
   /// The kernel has nothing left to pin another image with.
@@ -324,6 +327,7 @@ public struct ProcessImageMemoryInstaller<Port: ProtectedMemoryPort, Provider: P
     switch provider.find(module: module) {
     case .missing: return .missing
     case .exhausted: return .exhausted
+    case .refused(let refusal): return .refused(refusal)
     case .found(let admission, let resources):
       return adopt(admission, resources, owner: nil)
     }

@@ -15,6 +15,7 @@ public struct UsageError: Error, Sendable {
 ///            [--ip <addr>] [--volume <img>]... [--rootfs <img>]
 ///            [--net nat|none|tap] [--cpu-features <group>,...|none]
 ///            [--snapshots <dir>] [--restore <id>] [--sockets <dir>]
+///            [--share <tag>=<dir>]... [--share-ro <tag>=<dir>]...
 public struct RunSpec: Equatable, Sendable {
   /// Host attachment for the guest's virtio-net device. `nat` gives the
   /// guest outbound connectivity through the host's address; `none` leaves
@@ -54,6 +55,19 @@ public struct RunSpec: Equatable, Sendable {
   /// The directory of the guest's sockets with its host (§24.3
   /// virtio-vsock): with it the machine has a socket device.
   public var sockets: URL?
+  /// A host folder the guest was granted (§24.3 virtio-fs): the guest
+  /// mounts it by its tag.
+  public struct Share: Equatable, Sendable {
+    public var tag: String
+    public var directory: URL
+    public var writable: Bool
+    public init(tag: String, directory: URL, writable: Bool) {
+      self.tag = tag
+      self.directory = directory
+      self.writable = writable
+    }
+  }
+  public var shares: [Share] = []
 
   public init(instance: String, vcpus: Int, memoryMiB: UInt64, directory: URL) {
     self.instance = instance
@@ -82,6 +96,7 @@ public let usage = """
              [--ip <addr>] [--volume <img>]... [--rootfs <img>]
              [--net nat|none|tap] [--cpu-features <group>,...|none]
              [--snapshots <dir>] [--restore <id>] [--sockets <dir>]
+             [--share <tag>=<dir>]... [--share-ro <tag>=<dir>]...
     tvmm --version
 
   --kernel is a Linux kernel image. With --boot-set it is a Tarwin kernel
@@ -97,6 +112,13 @@ public let usage = """
   arguments must be those of the machine it was taken from. A snapshot
   holds the machine's writable volumes too, and --restore puts each
   back as it was then, discarding what it holds now.
+
+  --share gives the guest the host folder <dir> as a virtio-fs device it
+  mounts by <tag> (mount -t virtiofs <tag> <where>): the guest reads and
+  changes what is beneath the folder and nothing else of the host, and
+  sees every file as root's. --share-ro gives a folder the guest can
+  only read. A tag is 1 to 36 bytes and names one folder. A machine
+  with a folder takes no snapshots.
 
   --sockets gives the guest a socket device (virtio-vsock, guest address
   3) whose host end is that directory (KVM backend). A guest connecting
@@ -174,6 +196,25 @@ public func parseCommandLine(_ arguments: [String]) throws -> CommandLine {
   }
   spec.snapshots = value(args, "--snapshots").map { URL(fileURLWithPath: $0) }
   spec.sockets = value(args, "--sockets").map { URL(fileURLWithPath: $0) }
+  for i in args.indices where args[i] == "--share" || args[i] == "--share-ro" {
+    guard i + 1 < args.count, let equals = args[i + 1].firstIndex(of: "=") else {
+      throw UsageError("\(args[i]) needs <tag>=<dir>")
+    }
+    let tag = String(args[i + 1][..<equals])
+    let directory = String(args[i + 1][args[i + 1].index(after: equals)...])
+    guard !tag.isEmpty, tag.utf8.count <= 36, !directory.isEmpty else {
+      throw UsageError("\(args[i]): a tag is 1 to 36 bytes, and the folder has a path")
+    }
+    guard !spec.shares.contains(where: { $0.tag == tag }) else {
+      throw UsageError("\(args[i]): the tag '\(tag)' names two folders")
+    }
+    spec.shares.append(
+      RunSpec.Share(
+        tag: tag, directory: URL(fileURLWithPath: directory), writable: args[i] == "--share"))
+  }
+  guard spec.shares.isEmpty || spec.snapshots == nil else {
+    throw UsageError("a machine with --share takes no snapshots: drop --snapshots")
+  }
   if let restore = value(args, "--restore") {
     guard let identifier = UInt64(restore), identifier != 0 else {
       throw UsageError("--restore must be a snapshot number")

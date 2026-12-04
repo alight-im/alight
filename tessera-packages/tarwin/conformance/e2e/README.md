@@ -221,22 +221,6 @@ composition stops (`kernel-bootstrap`, before `kernel-core`) and never
 further. What it adds is the reason. `preempt-probe` reports `chain-ends`
 only when the kernel published its `preempted` stage (two kernel threads that
 never yield, each preempted by the timer repeatedly) with no exception;
-otherwise `preemption-unobserved` beside the stage it stopped at.
-`panic-probe` reports `chain-ends` only when the kernel took the fault it is
-built to take and, entered again over the same memory, recovered its own
-panic record; otherwise `probe-fault-not-taken` or
-`panic-record-unrecovered`. On aarch64 both probes pass (`chain-ends`,
-`kernel-composition-partial`): the timer preempts both threads, and the
-kernel faults, is reset and finds its panic record. `boundaries.tsv` holds
-what each other boot reached.
-
-**The kernel's conformance compositions (`preempt-probe`, `panic-probe`):**
-each is the composed kernel built in one of its two probe variants and
-entered directly, as `staged-kernel` is, so it is placed where the
-composition stops (`kernel-bootstrap`, before `kernel-core`) and never
-further. What it adds is the reason. `preempt-probe` reports `chain-ends`
-only when the kernel published its `preempted` stage (two kernel threads that
-never yield, each preempted by the timer repeatedly) with no exception;
 `preemption-unobserved` when it got as far as the scheduler and no further.
 `panic-probe` reports `chain-ends` only when the kernel took the fault it is
 built to take and, entered again over the same memory, recovered its own

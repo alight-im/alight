@@ -142,3 +142,39 @@ func imagePlacementReservationMatches(
   }
   return order.seen
 }
+
+/// What an image's reservation has to be: its size, the page-rounded end of
+/// its last loadable segment, and the alignment its base is drawn with, the
+/// largest alignment of a loadable segment.
+public struct ImageReservationRequirement: Equatable, Sendable {
+  public let bytes: UInt64
+  public let alignment: UInt64
+}
+
+/// The reservation `image` needs in a process (section 13.9), or nil for an
+/// image whose loadable segments are not the profile's or do not fit the
+/// image window. `ImagePlacementSpace` takes both numbers.
+public func imageReservationRequirement(
+  _ image: InspectedImage, file: UnsafeRawBufferPointer, machine: UInt16
+) -> ImageReservationRequirement? {
+  let page = imagePage(machine)
+  let headers = image.programHeaders
+  guard page != 0, file.count >= 64, headers.lowerBound >= 64, headers.upperBound <= file.count,
+    headers.count > 0, headers.count % 56 == 0
+  else { return nil }
+  let limit = imageWindow.upperBound - imageWindow.lowerBound
+  let reader = ELFReader(bytes: file)
+  var order = LoadOrder(afterLastPage: 0, seen: false)
+  var alignment = page
+  for at in stride(from: headers.lowerBound, to: headers.upperBound, by: 56)
+  where reader.u32(at) == 1 {
+    let segment = LoadSegment(
+      fileOffset: reader.u64(at + 8), fileBytes: reader.u64(at + 32),
+      virtualAddress: reader.u64(at + 16), memoryBytes: reader.u64(at + 40),
+      alignment: reader.u64(at + 48), flags: reader.u32(at + 4))
+    guard order.append(segment, machine, UInt64(file.count), limit) else { return nil }
+    if segment.alignment > alignment { alignment = segment.alignment }
+  }
+  guard order.seen, order.afterLastPage > 0 else { return nil }
+  return ImageReservationRequirement(bytes: order.afterLastPage, alignment: alignment)
+}

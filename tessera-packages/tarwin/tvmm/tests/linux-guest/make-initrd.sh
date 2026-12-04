@@ -5,7 +5,8 @@
 # module (virtio-rng.ko) found under the modules directory given, which is
 # that of the kernel the test boots; the socket test needs its virtio
 # socket transport the same way (vsock.ko, vmw_vsock_virtio_transport_common.ko,
-# vmw_vsock_virtio_transport.ko). The disk test and the socket test need a C
+# vmw_vsock_virtio_transport.ko), and the folder test its virtio-fs driver
+# (virtiofs.ko, with FUSE built in). The disk test and the socket test need a C
 # compiler that links statically, for zero-range.c and vsock.c.
 # Then run the test with TVMM_LINUX_KERNEL (an x86-64 bzImage with built-in
 # virtio-pci, virtio-console, virtio-blk and virtio-net) and TVMM_LINUX_INITRD set.
@@ -24,7 +25,7 @@ cp "$here/init" "$work/init"
 cp "$here/lease" "$work/lease"
 chmod +x "$work/init" "$work/lease"
 if [ $# -ge 2 ]; then
-  for name in virtio-rng vsock vmw_vsock_virtio_transport_common vmw_vsock_virtio_transport; do
+  for name in virtio-rng vsock vmw_vsock_virtio_transport_common vmw_vsock_virtio_transport virtiofs; do
     module=$(find "$2" -name "$name.ko" | head -n 1)
     if [ -n "$module" ]; then
       mkdir -p "$work/modules"

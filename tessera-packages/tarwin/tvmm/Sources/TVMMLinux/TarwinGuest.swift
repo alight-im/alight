@@ -18,6 +18,8 @@ public struct TarwinGuestConfiguration: Sendable {
   /// The processor feature groups the guest has (nil: all the host has).
   public var cpuFeatures: TvmmX64Features?
   public var disks: [String] = []
+  /// The host folders the guest was granted, each mounted by its tag.
+  public var folders: [HostMachineFolder] = []
   /// The guest's network attachment (nil: no network device).
   public var network: HostMachineNetwork?
   /// The guest's sockets with its host (nil: no socket device).
@@ -76,6 +78,7 @@ public enum TarwinGuest {
     machine.cpus = configuration.cpus
     machine.cpuFeatures = configuration.cpuFeatures
     machine.disks = configuration.disks
+    machine.folders = configuration.folders
     machine.network = configuration.network
     machine.sockets = configuration.sockets
     machine.consoleOutput = configuration.consoleOutput

@@ -37,6 +37,9 @@ public func runLinuxGuest(_ spec: RunSpec) throws -> Int32 {
     features = named
   }
   let sockets = spec.sockets.map { HostMachineSockets(directory: $0.path) }
+  let folders = spec.shares.map {
+    HostMachineFolder(tag: $0.tag, path: $0.directory.path, writable: $0.writable)
+  }
   var snapshots: SnapshotService?
   if let directory = spec.snapshots {
     guard let service = SnapshotService(directory: directory, note: note) else {
@@ -56,6 +59,7 @@ public func runLinuxGuest(_ spec: RunSpec) throws -> Int32 {
     configuration.cpus = spec.vcpus
     configuration.cpuFeatures = features
     configuration.disks = spec.volumes.map(\.path)
+    configuration.folders = folders
     configuration.network = network
     configuration.sockets = sockets
     configuration.consoleInput = 0
@@ -65,6 +69,7 @@ public func runLinuxGuest(_ spec: RunSpec) throws -> Int32 {
   } else {
     result = try runLinux(
       spec, kernel: kernel, features: features, network: network, sockets: sockets,
+      folders: folders,
       control: snapshots?.control, restore: restore)
   }
   switch result {
@@ -147,7 +152,7 @@ private final class SnapshotService: @unchecked Sendable {
 
 private func runLinux(
   _ spec: RunSpec, kernel: URL, features: TvmmX64Features?, network: HostMachineNetwork?,
-  sockets: HostMachineSockets?,
+  sockets: HostMachineSockets?, folders: [HostMachineFolder],
   control: HostMachineControl?, restore: HostMachineRestore?
 ) throws -> Result<TvmmMachineEnd, LinuxGuestError> {
   var configuration = LinuxGuestConfiguration(
@@ -159,6 +164,7 @@ private func runLinux(
   configuration.cpus = spec.vcpus
   configuration.cpuFeatures = features
   configuration.disks = spec.volumes.map(\.path)
+  configuration.folders = folders
   configuration.network = network
   configuration.sockets = sockets
   configuration.consoleInput = 0
