@@ -55,20 +55,25 @@ public func deepPublishThreadCPUAccounting(
   lane: inout DeepTimerLane, source: DeepDeadlineKey,
   queue: borrowing OneShotTimers, consumedCPUTime: UInt64?, at now: SystemTime
 ) -> Bool {
-  lane.publishDeadlineSource(
+  guard lane.deadlineSourceDomain(source) == .monotonic else { return false }
+  return lane.publishDeadlineSource(
     source,
     publication: deepThreadCPUAccountingPublication(
       queue: queue, consumedCPUTime: consumedCPUTime, at: now))
 }
 
 /// Publish a ProcessCpu accounting transition directly into a lane's center.
+/// The registration must be Monotonic for the same reason as the ThreadCpu
+/// helper: the conversion produces a real-time retest on the clock that
+/// advances exactly while the CPU executes.
 @_semantics("tarwin.context.any")
 @discardableResult
 public func deepPublishProcessCPUAccounting(
   lane: inout DeepTimerLane, source: DeepDeadlineKey,
   queue: borrowing OneShotTimers, sample: ProcessCPUAccountingSample?, at now: SystemTime
 ) -> Bool {
-  lane.publishDeadlineSource(
+  guard lane.deadlineSourceDomain(source) == .monotonic else { return false }
+  return lane.publishDeadlineSource(
     source,
     publication: deepProcessCPUAccountingPublication(
       queue: queue, sample: sample, at: now))

@@ -298,6 +298,71 @@ final class DeepTimerLaneTests: XCTestCase {
     }
   }
 
+  func testMutationAndReplanFormsProgramBeforeReturning() throws {
+    try withLane { lane in
+      let clock = try XCTUnwrap(SystemClocks(frequency: 1_000_000_000, counter: 0))
+      var hardware = LaneFakeHardware()
+
+      let first = lane.armAndReplan(
+        on: .boot, deadline: 100, clock: clock, counter: 0, hardware: &hardware,
+        tolerance: .strict, cookie: 1)
+      XCTAssertNotNil(first.mutation)
+      XCTAssertEqual(first.comparator, .armed(counter: 100, changed: true, uncertain: false))
+      XCTAssertEqual(hardware.programmed, 100)
+
+      let second = lane.armAndReplan(
+        on: .monotonic, deadline: 80, clock: clock, counter: 0, hardware: &hardware,
+        tolerance: .strict, cookie: 2)
+      XCTAssertNotNil(second.mutation)
+      XCTAssertEqual(second.comparator, .armed(counter: 80, changed: true, uncertain: false))
+      XCTAssertEqual(hardware.programmed, 80)
+
+      let cancelled = lane.cancelAndReplan(
+        try XCTUnwrap(second.mutation), clock: clock, counter: 0, hardware: &hardware)
+      XCTAssertTrue(cancelled.mutation)
+      XCTAssertEqual(cancelled.comparator, .armed(counter: 100, changed: true, uncertain: false))
+      XCTAssertEqual(hardware.programmed, 100)
+
+      let rearmed = lane.rearmAndReplan(
+        try XCTUnwrap(first.mutation), deadline: 60, clock: clock, counter: 0,
+        hardware: &hardware, tolerance: .strict)
+      XCTAssertTrue(rearmed.mutation)
+      XCTAssertEqual(rearmed.comparator, .armed(counter: 60, changed: true, uncertain: false))
+      XCTAssertEqual(hardware.programmed, 60)
+    }
+  }
+
+  func testPeriodicAndExternalSourceMutationFormsReplanTheComparator() throws {
+    try withLane { lane in
+      let clock = try XCTUnwrap(SystemClocks(frequency: 1_000_000_000, counter: 0))
+      var hardware = LaneFakeHardware()
+      let periodic = lane.armPeriodicAndReplan(
+        on: .monotonic, first: 100, period: 25, clock: clock, counter: 0,
+        hardware: &hardware, tolerance: .strict, cookie: 7)
+      XCTAssertNotNil(periodic.mutation)
+      XCTAssertEqual(periodic.comparator, .armed(counter: 100, changed: true, uncertain: false))
+
+      let rearmed = lane.rearmPeriodicAndReplan(
+        try XCTUnwrap(periodic.mutation), first: 90, period: 30,
+        clock: clock, counter: 0, hardware: &hardware, tolerance: .strict)
+      XCTAssertTrue(rearmed.mutation)
+      XCTAssertEqual(rearmed.comparator, .armed(counter: 90, changed: true, uncertain: false))
+
+      let source = try XCTUnwrap(lane.registerDeadlineSource(token: 70, domain: .boot))
+      let published = lane.publishDeadlineSourceAndReplan(
+        source, publication: .windowEnd(70), clock: clock, hardware: &hardware)
+      XCTAssertTrue(published.mutation)
+      XCTAssertEqual(published.comparator, .armed(counter: 70, changed: true, uncertain: false))
+      XCTAssertEqual(hardware.programmed, 70)
+
+      let withdrawn = lane.unregisterDeadlineSourceAndReplan(
+        source, clock: clock, hardware: &hardware)
+      XCTAssertTrue(withdrawn.mutation)
+      XCTAssertEqual(withdrawn.comparator, .armed(counter: 90, changed: true, uncertain: false))
+      XCTAssertEqual(hardware.programmed, 90)
+    }
+  }
+
   /// Re-arming is the timer hot path after a caller changes a deadline. At
   /// full lane scale it must remain heap repair plus one source publication,
   /// never a scan of unrelated timer storage.

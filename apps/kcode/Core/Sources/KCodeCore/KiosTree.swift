@@ -217,6 +217,9 @@ public struct KiosTree: Sendable {
     // The umbrella is generated pipeline state, not a read-only checkout;
     // its first build has no pins file unless SwiftPM resolves it there.
     request.automaticallyResolveDependencies = true
+    // Framework-set objects are SDK input, not editor workspace output;
+    // match the harness and keep SwiftPM's large index store out of them.
+    request.indexStoreDisabled = true
     request.destination = destination
     request.toolchain = toolchain
     request.buildSystem = buildSystem
