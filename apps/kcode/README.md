@@ -108,9 +108,12 @@ import `Foundation` without declaring that replacement in their manifests,
 so this first pass makes the vendored `Foundation.swiftmodule` available
 before any framework sibling can bind the import to the platform SDK.
 
-The build also assembles `libKiosOpenSourceFoundation.a` and
-`libKiosFrameworkSet.a` from the objects it just produced, including Core
-Foundation's Apple key aliases when the target uses Mach-O.
+Framework targets always compile with `-enable-library-evolution`: the
+module set is an ABI-carrying Apple-framework replacement, so this is part
+of the build rather than an option. The build also assembles
+`libKiosOpenSourceFoundation.a` and `libKiosFrameworkSet.a` from the
+objects it just produced, including Core Foundation's Apple key aliases
+when the target uses Mach-O.
 
 ```sh
 kcode kios path                      # where the tree resolves from here

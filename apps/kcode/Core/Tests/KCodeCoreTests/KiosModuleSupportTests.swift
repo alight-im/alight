@@ -29,6 +29,13 @@ struct KiosModuleSupportTests {
     }
   }
 
+  @Test func frameworkBuildsAlwaysEnableLibraryEvolutionBeforeCallerFlags() {
+    #expect(KiosTree.frameworkBuildSwiftFlags(["-Xswiftc", "-O"]) == [
+      "-Xswiftc", "-enable-library-evolution", "-Xswiftc", "-O",
+    ])
+    #expect(KiosTree.frameworkBuildSwiftFlags([]) == ["-Xswiftc", "-enable-library-evolution"])
+  }
+
   @Test func compilerToolNamesDecodeTheirMacroModule() {
     #expect(KiosTree.compilerToolModuleName("KSwiftUICoreMacros-tool") == "KSwiftUICoreMacros")
     #expect(KiosTree.compilerToolModuleName("KSwiftUICoreMacros-tool.exe") == "KSwiftUICoreMacros")
