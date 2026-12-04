@@ -127,16 +127,22 @@ public struct VirtBackingSnapshot: Equatable, Sendable {
   public let exclusive: Bool
   public let lease: VirtPagerLease?
   public let cachePolicy: MemoryCachePolicy
+  /// Whether this logical page carries memory tags. Compression and swap
+  /// preserve them with the page; private copies and zero initialization must
+  /// produce the same logical tag state rather than regenerating or dropping it.
+  public let tagged: Bool
 
   public init(
     identity: VirtBackingIdentity, kind: VirtBackingKind, exclusive: Bool,
-    lease: VirtPagerLease? = nil, cachePolicy: MemoryCachePolicy = .writeBack
+    lease: VirtPagerLease? = nil, cachePolicy: MemoryCachePolicy = .writeBack,
+    tagged: Bool = false
   ) {
     self.identity = identity
     self.kind = kind
     self.exclusive = exclusive
     self.lease = lease
     self.cachePolicy = cachePolicy
+    self.tagged = tagged
   }
 }
 

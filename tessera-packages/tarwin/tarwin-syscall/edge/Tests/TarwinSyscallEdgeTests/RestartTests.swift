@@ -77,7 +77,7 @@ final class RestartTests: XCTestCase {
     XCTAssertEqual(
       syscallRestartDisposition(shape: .blocking, event: .terminateProcess), .terminateNoResult)
     XCTAssertEqual(
-      syscallRestartDisposition(shape: .blocking, event: .explicitCancel), .finishCancelled)
+      syscallRestartDisposition(shape: .blocking, event: .explicitCancel), .notApplicable)
     XCTAssertEqual(
       syscallRestartDisposition(shape: .blocking, event: .deadline), .finishTimeout)
     XCTAssertEqual(

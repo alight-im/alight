@@ -39,14 +39,24 @@ public struct PolledSerial16550<Registers: DebugSerialRegisters> {
     registers.load(5) & 0x01 != 0 ? registers.load(0) : nil
   }
 
+  /// Whether the transmitter holding register can take one byte now.
+  public var transmitterReady: Bool { registers.load(5) & 0x20 != 0 }
+
+  /// Sends one byte without waiting, or returns false when the transmitter
+  /// holding register is still occupied.
+  public func sendNow(_ byte: UInt8) -> Bool {
+    guard transmitterReady else { return false }
+    registers.store(0, byte)
+    return true
+  }
+
   /// Sends one byte. `wait` is one bounded step of waiting for the
   /// transmitter and returns false when the composition will wait no longer;
   /// false then, and the byte was not sent.
   public func send(_ byte: UInt8, wait: () -> Bool) -> Bool {
-    while registers.load(5) & 0x20 == 0 {
+    while !sendNow(byte) {
       if !wait() { return false }
     }
-    registers.store(0, byte)
     return true
   }
 }

@@ -5,57 +5,6 @@
 // forms the endpoint did not negotiate. The network stack of the stopped
 // kernel is never touched.
 
-/// Scratch holding debugger output between the byte pump and the TCP sender.
-/// It is a ring only so consumed bytes can be zeroed before reuse; TCP still
-/// consumes it strictly in order. The capacity covers the largest memory-read
-/// reply the stub can make (about twice its 1,024-byte packet snapshot) plus
-/// protocol framing and a second small reply.
-public struct DebugNetworkStreamBuffer: ~Copyable {
-  public static let capacity: UInt64 = 8192
-
-  private var bytes = InlineArray<8192, UInt8>(repeating: 0)
-  private var first: UInt64 = 0
-  public private(set) var count: UInt64 = 0
-  /// A producer tried to write past the fixed capacity. The endpoint resets
-  /// the connection rather than emitting a truncated debugger reply.
-  public private(set) var overflowed = false
-
-  public init() {}
-
-  public mutating func write(_ byte: UInt8) {
-    guard count < Self.capacity else {
-      overflowed = true
-      return
-    }
-    bytes[Int((first + count) % Self.capacity)] = byte
-    count += 1
-  }
-
-  public func byte(_ index: UInt64) -> UInt8 {
-    index < count ? bytes[Int((first + index) % Self.capacity)] : 0
-  }
-
-  /// Drop `dropped` bytes from the front, erasing them before their slots can
-  /// be reused. Debugger output can be kernel memory, so a later packet must
-  /// never inherit bytes of an earlier reply.
-  public mutating func dropFirst(_ dropped: UInt64) {
-    let amount = min(dropped, count)
-    var index: UInt64 = 0
-    while index < amount {
-      bytes[Int((first + index) % Self.capacity)] = 0
-      index += 1
-    }
-    first = count == amount ? 0 : (first + amount) % Self.capacity
-    count -= amount
-  }
-
-  public mutating func removeAll() {
-    dropFirst(count)
-    first = 0
-    overflowed = false
-  }
-}
-
 public struct DebugNetworkConfiguration: Sendable, Equatable {
   public let localMAC: DebugMacAddress
   public let localIPv4: UInt32
@@ -141,10 +90,10 @@ public struct DebugNetworkEndpoint: ~Copyable {
     length: UInt64,
     byte: (UInt64) -> UInt8,
     now: UInt64,
-    stream: inout DebugNetworkStreamBuffer,
+    stream: inout DebugOutputBuffer,
     connect: () -> Bool,
     disconnect: () -> Void,
-    receiveByte: (UInt8, inout DebugNetworkStreamBuffer) -> Void,
+    receiveByte: (UInt8, inout DebugOutputBuffer) -> Void,
     emitFrame: (UInt64, (UInt64) -> UInt8) -> Void
   ) {
     guard length <= Self.maximumFrameBytes,
@@ -170,7 +119,7 @@ public struct DebugNetworkEndpoint: ~Copyable {
   /// connection; silence must never leave a half-usable debugger stream.
   public mutating func poll(
     now: UInt64,
-    stream: inout DebugNetworkStreamBuffer,
+    stream: inout DebugOutputBuffer,
     disconnect: () -> Void,
     emitFrame: (UInt64, (UInt64) -> UInt8) -> Void
   ) {
@@ -201,7 +150,7 @@ public struct DebugNetworkEndpoint: ~Copyable {
   /// those bytes are in flight and acknowledged as TCP requires.
   public mutating func close(
     now: UInt64,
-    stream: inout DebugNetworkStreamBuffer,
+    stream: inout DebugOutputBuffer,
     emitFrame: (UInt64, (UInt64) -> UInt8) -> Void
   ) {
     switch phase {
@@ -274,10 +223,10 @@ public struct DebugNetworkEndpoint: ~Copyable {
     ethernet: DebugEthernetFrame,
     byte: (UInt64) -> UInt8,
     now: UInt64,
-    stream: inout DebugNetworkStreamBuffer,
+    stream: inout DebugOutputBuffer,
     connect: () -> Bool,
     disconnect: () -> Void,
-    receiveByte: (UInt8, inout DebugNetworkStreamBuffer) -> Void,
+    receiveByte: (UInt8, inout DebugOutputBuffer) -> Void,
     emitFrame: (UInt64, (UInt64) -> UInt8) -> Void
   ) {
     guard ethernet.destination == configuration.localMAC,
@@ -389,10 +338,10 @@ public struct DebugNetworkEndpoint: ~Copyable {
     ethernet: DebugEthernetFrame,
     ipv4: DebugIPv4Packet,
     now: UInt64,
-    stream: inout DebugNetworkStreamBuffer,
+    stream: inout DebugOutputBuffer,
     connect: () -> Bool,
     disconnect: () -> Void,
-    receiveByte: (UInt8, inout DebugNetworkStreamBuffer) -> Void,
+    receiveByte: (UInt8, inout DebugOutputBuffer) -> Void,
     emitFrame: (UInt64, (UInt64) -> UInt8) -> Void
   ) {
     guard ethernet.source == peerMAC, ipv4.source == peerIPv4,
@@ -430,9 +379,9 @@ public struct DebugNetworkEndpoint: ~Copyable {
     frameByte: (UInt64) -> UInt8,
     tcpBase: UInt64,
     now: UInt64,
-    stream: inout DebugNetworkStreamBuffer,
+    stream: inout DebugOutputBuffer,
     disconnect: () -> Void,
-    receiveByte: (UInt8, inout DebugNetworkStreamBuffer) -> Void,
+    receiveByte: (UInt8, inout DebugOutputBuffer) -> Void,
     emitFrame: (UInt64, (UInt64) -> UInt8) -> Void
   ) {
     guard tcp.sourcePort == peerPort else { return }
@@ -529,7 +478,7 @@ public struct DebugNetworkEndpoint: ~Copyable {
 
   private mutating func drainOutput(
     now: UInt64,
-    stream: inout DebugNetworkStreamBuffer,
+    stream: inout DebugOutputBuffer,
     emitFrame: (UInt64, (UInt64) -> UInt8) -> Void
   ) {
     guard !hasInFlight else {
@@ -566,7 +515,7 @@ public struct DebugNetworkEndpoint: ~Copyable {
 
   private mutating func sendData(
     bytes amount: UInt64,
-    stream: borrowing DebugNetworkStreamBuffer,
+    stream: borrowing DebugOutputBuffer,
     now: UInt64,
     emitFrame: (UInt64, (UInt64) -> UInt8) -> Void
   ) {

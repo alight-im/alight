@@ -3,10 +3,10 @@
 // scratch and output scratch remain separate pinned composition values; these
 // free functions wire them without capturing machine state or allocating.
 
-/// Fixed packet scratch for one network-debug connection. The remote protocol
-/// reader is itself bounded to 4,096 bytes, so the composition never sizes or
-/// allocates a receive buffer per packet.
-public struct DebugNetworkPacketScratch: ~Copyable {
+/// Fixed packet scratch for one serial or network debug connection. The
+/// remote protocol reader is itself bounded to 4,096 bytes, so the
+/// composition never sizes or allocates a receive buffer per packet.
+public struct DebugPacketScratch: ~Copyable {
   public static let capacity: UInt64 = 4096
   private var bytes = InlineArray<4096, UInt8>(repeating: 0)
 
@@ -39,8 +39,8 @@ public func receiveDebugNetworkTransportFrame(
   now: UInt64,
   endpoint: inout DebugNetworkEndpoint,
   transport: inout DebugTransport,
-  stream: inout DebugNetworkStreamBuffer,
-  scratch: inout DebugNetworkPacketScratch,
+  stream: inout DebugOutputBuffer,
+  scratch: inout DebugPacketScratch,
   verifiedDebug: Bool,
   exclusiveTransport: Bool,
   stopAll: () -> Bool,
@@ -115,7 +115,7 @@ public func pollDebugNetworkTransport(
   now: UInt64,
   endpoint: inout DebugNetworkEndpoint,
   transport: inout DebugTransport,
-  stream: inout DebugNetworkStreamBuffer,
+  stream: inout DebugOutputBuffer,
   resumeAll: () -> Void,
   emitFrame: (UInt64, (UInt64) -> UInt8) -> Void
 ) {
@@ -133,7 +133,7 @@ public func machineStoppedDebugNetworkTransport(
   now: UInt64,
   endpoint: inout DebugNetworkEndpoint,
   transport: inout DebugTransport,
-  stream: inout DebugNetworkStreamBuffer,
+  stream: inout DebugOutputBuffer,
   resumeAll: () -> Void,
   emitFrame: (UInt64, (UInt64) -> UInt8) -> Void
 ) -> Bool {
