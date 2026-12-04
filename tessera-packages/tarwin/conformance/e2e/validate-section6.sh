@@ -1,6 +1,6 @@
 #!/bin/bash
 # Run the section 6 end-to-end validations as one matrix on one snapshot of
-# the tree: the bootless direct-kernel artifact check, the boot-boundary
+# the tree: the bootless kernel and signed-W0 artifact checks, the boot-boundary
 # boots of run.sh, tarboot's section 6.2/6.6 handoff scenarios, the section
 # 6.3/6.5 slot scenarios, the soft-reboot probe of section 6.4 rule 3, and
 # the recovery boot-set probe of section 6.5 rule 4.
@@ -59,6 +59,9 @@ plan() {
 composition	kernel	aarch64	run	direct-kernel-artifacts
 composition	kernel	x64	run	direct-kernel-artifacts
 composition	kernel	rv64	run	direct-kernel-artifacts
+composition	signed-w0	aarch64	run	signed-w0-artifacts
+composition	signed-w0	x64	run	signed-w0-artifacts
+composition	signed-w0	rv64	run	signed-w0-artifacts
 boot-chain	qemu	aarch64	run	boundary-boots
 boot-chain	qemu	x64	run	boundary-boots
 boot-chain	qemu	rv64	run	boundary-boots
@@ -225,6 +228,13 @@ run_row() {  # <area> <chain> <architecture> <detail>
         composition/kernel)
             script=check-composition-boundaries.sh
             echo "== composition kernel $arch"
+            code=0
+            run env "TARWIN_E2E_TOOLS=$tools" \
+                bash "$here/$script" "$step/work" "$arch" >"$log" 2>&1 || code=$?
+            ;;
+        composition/signed-w0)
+            script=check-w0-boundaries.sh
+            echo "== composition signed-w0 $arch"
             code=0
             run env "TARWIN_E2E_TOOLS=$tools" \
                 bash "$here/$script" "$step/work" "$arch" >"$log" 2>&1 || code=$?

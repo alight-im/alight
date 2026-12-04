@@ -9,6 +9,7 @@ import Foundation
 //   tarwin-boot-e2e tarboot-state <console capture>
 //   tarwin-boot-e2e ledger-check <ledger> <architecture>:<configuration>...
 //   tarwin-boot-e2e composition-check <ledger> <architecture>:<configuration>:<build outcome>...
+//   tarwin-boot-e2e w0-check <ledger> <architecture>:signed-w0:<builds|unbuildable>...
 //   tarwin-boot-e2e staged-kernel <architecture> <configuration> <build outcome> <kernel stage> <exceptions> [<ledger>] [--record]
 //   tarwin-boot-e2e kernel-probe <architecture> <configuration> <build outcome> <preempt|panic|observe|guard|shootdown> <kernel stage> <previous panic word> <panic tails word> <exceptions> [<ledger>] [--record]
 //   tarwin-boot-e2e kernel-stage <monitor socket> <scratch file> <ram base> <ram bytes> [--quit]
@@ -164,6 +165,49 @@ func compositionCheck(_ arguments: [String]) -> Never {
       failures += 1
     case .partialMarkerStale(let recorded):
       print(name + ": INCONSISTENT: a complete composition is recorded with the partial marker in " + describe(recorded))
+      failures += 1
+    }
+  }
+  exit(failures == 0 ? 0 : 1)
+}
+
+/// Check signed W0 artifact facts established without a machine against the
+/// ledger. A newly assembling image makes only the exact unbuildable boundary
+/// stale; boundaries past it already imply that the image assembled.
+func w0Check(_ arguments: [String]) -> Never {
+  guard arguments.count >= 2, let bytes = FileManager.default.contents(atPath: arguments[0])
+  else { fail("usage: w0-check <ledger> <architecture>:signed-w0:<builds|unbuildable>...") }
+  let ledger: BoundaryLedger
+  do { ledger = try BoundaryLedger(text: String(decoding: bytes, as: UTF8.self)) } catch {
+    fail("malformed ledger " + arguments[0] + ": \(error)")
+  }
+  var failures = 0
+  for argument in arguments.dropFirst() {
+    let parts = argument.split(separator: ":", omittingEmptySubsequences: false)
+    guard parts.count == 3, let architecture = Architecture(rawValue: String(parts[0])),
+      parts[2] == "builds" || parts[2] == "unbuildable"
+    else { fail("usage: w0-check <ledger> <architecture>:signed-w0:<builds|unbuildable>...") }
+    let key = BoundaryLedger.Key(architecture: architecture, configuration: String(parts[1]))
+    let consistency: W0Consistency
+    do {
+      consistency = try ledger.w0Consistency(for: key, imageBuildable: parts[2] == "builds")
+    } catch {
+      fail("w0-check: \(key.configuration) is not the signed W0 configuration")
+    }
+    let name = key.architecture.rawValue + " " + key.configuration
+    switch consistency {
+    case .agrees:
+      print(name + ": W0 artifact evidence agrees with the recorded boundary")
+    case .unrecorded:
+      print(name + ": UNRECORDED: the ledger has no entry for this boot")
+      failures += 1
+    case .imageRegressed(let recorded):
+      print(name + ": REGRESSED: the signed W0 artifact no longer assembles; the ledger records " + describe(recorded))
+      failures += 1
+    case .imageBoundaryStale(let recorded):
+      print(
+        name + ": STALE: the signed W0 artifact assembles; the ledger still records "
+          + describe(recorded) + ". Boot it under QEMU and record the new boundary")
       failures += 1
     }
   }
@@ -417,11 +461,12 @@ case "tarboot": tarboot(Array(arguments.dropFirst()))
 case "tarboot-state": tarbootState(Array(arguments.dropFirst()))
 case "ledger-check": ledgerCheck(Array(arguments.dropFirst()))
 case "composition-check": compositionCheck(Array(arguments.dropFirst()))
+case "w0-check": w0Check(Array(arguments.dropFirst()))
 case "staged-kernel": stagedKernel(Array(arguments.dropFirst()))
 case "kernel-probe": kernelProbe(Array(arguments.dropFirst()))
 case "kernel-stage": kernelStage(Array(arguments.dropFirst()))
 case "counter": programCounter(Array(arguments.dropFirst()))
 case "end-machine": endMachine(Array(arguments.dropFirst()))
 case "benchmark": benchmark(Array(arguments.dropFirst()))
-default: fail("usage: tarwin-boot-e2e evaluate|kernel-entry|tarboot|tarboot-state|ledger-check|composition-check|staged-kernel|kernel-probe|kernel-stage|counter|end-machine|benchmark …")
+default: fail("usage: tarwin-boot-e2e evaluate|kernel-entry|tarboot|tarboot-state|ledger-check|composition-check|w0-check|staged-kernel|kernel-probe|kernel-stage|counter|end-machine|benchmark …")
 }

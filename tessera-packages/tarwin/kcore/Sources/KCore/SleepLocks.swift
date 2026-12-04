@@ -44,8 +44,14 @@ public protocol KernelSleepLockBackend {
 /// The lock adaptively spins only while scheduler evidence says the owner can
 /// run. It then commits the waiters bit before calling the atomic sleep
 /// boundary, so an unlock cannot pass between publishing demand and queueing
-/// without making the expected word stale. All operations are fixed-storage
-/// and allocate nothing.
+/// without making the expected word stale. The separate waiter count is
+/// incremented before every queue attempt and decremented when that attempt
+/// returns. An acquisition that finds the demand bit set clears it only when
+/// that count is zero; otherwise the bit survives ownership, so the next
+/// unlock wakes one of the waiters still sleeping. This wake chain is what a
+/// single bit cannot represent by itself: a woken waiter that wins the race
+/// must not erase the demand of the waiters that lost it. All operations are
+/// fixed-storage and allocate nothing.
 public struct KernelMutex<Backend: KernelSleepLockBackend>: ~Copyable {
   @_semantics("tarwin.context.any")
   private static var waitersBit: UInt32 { 0x8000_0000 }
@@ -56,6 +62,7 @@ public struct KernelMutex<Backend: KernelSleepLockBackend>: ~Copyable {
 
   private let backend: Backend
   private let state = KernelAtomicUInt32(0)
+  private let waiterCount = KernelAtomicUInt64(0)
 
   @_semantics("tarwin.context.any")
   public init(backend: Backend) {
@@ -74,6 +81,18 @@ public struct KernelMutex<Backend: KernelSleepLockBackend>: ~Copyable {
     return token
   }
 
+  /// Demand still represented in the state word. The count is consulted only
+  /// once the bit is set, keeping an uncontended acquire to the state word
+  /// itself. A count of zero means every thread that published the bit is
+  /// awake again; a thread incrementing it concurrently has not slept yet and
+  /// will publish demand again before it can sleep.
+  @_semantics("tarwin.context.any")
+  private borrowing func demandBits(in observed: UInt32) -> UInt32 {
+    let published = observed & Self.waitersBit
+    guard published != 0 else { return 0 }
+    return waiterCount.loadSeqCst() == 0 ? 0 : published
+  }
+
   /// Try to acquire without spinning or sleeping.
   @_semantics("tarwin.context.any")
   public borrowing func tryLock() -> Bool {
@@ -81,7 +100,7 @@ public struct KernelMutex<Backend: KernelSleepLockBackend>: ~Copyable {
     let observed = state.loadAcquire()
     guard observed & Self.ownerMask == 0 else { return false }
     return state.compareExchangeAcqRel(
-      expected: observed, desired: token | (observed & Self.waitersBit)).exchanged
+      expected: observed, desired: token | demandBits(in: observed)).exchanged
   }
 
   /// Whether the calling thread owns the mutex. Ownership has one source of
@@ -108,7 +127,7 @@ public struct KernelMutex<Backend: KernelSleepLockBackend>: ~Copyable {
       let owner = observed & Self.ownerMask
       if owner == 0 {
         if state.compareExchangeAcqRel(
-          expected: observed, desired: token | (observed & Self.waitersBit)
+          expected: observed, desired: token | demandBits(in: observed)
         ).exchanged {
           return true
         }
@@ -124,7 +143,7 @@ public struct KernelMutex<Backend: KernelSleepLockBackend>: ~Copyable {
       let owner = observed & Self.ownerMask
       if owner == 0 {
         if state.compareExchangeAcqRel(
-          expected: observed, desired: token | (observed & Self.waitersBit)
+          expected: observed, desired: token | demandBits(in: observed)
         ).exchanged {
           return true
         }
@@ -140,14 +159,19 @@ public struct KernelMutex<Backend: KernelSleepLockBackend>: ~Copyable {
         expected = observed | Self.waitersBit
       }
 
+      _ = waiterCount.wrappingAddSeqCst(1)
       _ = unsafe backend.wait32(
         wordAddress: state.waitQueueAddress, expected: expected, ownerToken: owner)
+      _ = waiterCount.wrappingSubAcqRel(1)
     }
   }
 
-  /// Release the mutex. Bit 31 records demand only until unlock; woken waiters
-  /// publish it again if they lose the ownership race, so no separate handoff
-  /// owner exists and no waiter's identity is forged by the unlocking thread.
+  /// Release the mutex. Bit 31 remains set in the free word while it represents
+  /// demand: it is a chain token, not ownership. A woken waiter clears it when
+  /// the exact count says every waiter is awake, and preserves it while other
+  /// waiters can still be asleep, so one wake is chained through each ownership
+  /// transfer. No separate handoff owner exists and no waiter's identity is
+  /// forged by the unlocking thread.
   // Invariant: The word address handed to the backend is that of this lock's
   // own atomic word, which lives as long as the borrow of `self` this call
   // holds; the backend uses it only as a wait-queue key and for the compare it
@@ -162,7 +186,9 @@ public struct KernelMutex<Backend: KernelSleepLockBackend>: ~Copyable {
       precondition(
         observed & Self.ownerMask == token,
         "KernelMutex unlocked by a non-owner")
-      if state.compareExchangeAcqRel(expected: observed, desired: 0).exchanged {
+      if state.compareExchangeAcqRel(
+        expected: observed, desired: observed & Self.waitersBit
+      ).exchanged {
         if observed & Self.waitersBit != 0 {
           _ = unsafe backend.wake(wordAddress: state.waitQueueAddress, count: 1)
         }

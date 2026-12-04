@@ -455,6 +455,9 @@ and `TcpHalfOpens` (`TcpHalfOpen`: one half-open handshake as an inline
 value; `TcpHalfOpenTable`: the handshakes a listener has answered, in
 words of the owner's, found by peer through a keyed index and chained by
 expiry and by retry time, with the MPTCP tokens they reserve, NET-072),
+`ConnectionTable` (`TcpTuple` as inline addresses and the
+`TcpFlow` conversions the demultiplexing index uses; the hosted
+connection-slot owner moved to `LegacyArrayForms.swift`, NET-097) and
 `TcpJoinResets` (`TcpJoinReset`, one unsent join rejection that writes
 its own reset; `TcpJoinResetTable`, a listener's unsent rejections found
 by tuple and chained by admission, NET-073) and `NetRxLanes` (the
