@@ -78,11 +78,9 @@ swift-packages/alight-keys since 16315
 # MeshScale logs through it.
 swift-packages/kwift-log since 1654
 
-# Infrastructure: Cairn (version control and review), MeshScale (the mesh
-# VPN) and kcode (the build tool). The cloud services stay private. Cairn is
-# source-published ahead of a complete public dependency split; do not add
-# its private implementation dependencies merely to make the mirror build it.
-infrastructure/cairn-swift since 1654
+# Infrastructure: the Cairn client, MeshScale (the mesh VPN) and kcode
+# (the build tool). The Cairn client has its own buildable package root.
+infrastructure/cairn-external
 infrastructure/meshscale since 1654
 apps/kcode since 1654
 # Cairn's LZFSE codec on Linux and Windows (the only Kios package listed).

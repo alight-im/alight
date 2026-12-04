@@ -1,0 +1,349 @@
+import Foundation
+
+#if canImport(Darwin)
+  import Darwin
+#elseif canImport(Glibc)
+  import Glibc
+#endif
+
+/// Everything the client keeps lives under `~/.cairn`:
+///
+/// - `config.json`: the server and the token (from `cairn login`)
+/// - `daemon.json`: where the running daemon listens, and its secret
+/// - `workspaces/<id>.json`: one file per mounted workspace
+/// - `blobs/`: downloaded file contents, shared by every workspace
+public struct ClientConfig: Codable, Sendable, Equatable {
+  /// The server address(es) — a comma-separated group is allowed.
+  public var server: String
+  /// The bearer token from `cairn login`.
+  public var token: String
+
+  public init(server: String = "", token: String = "") {
+    self.server = server
+    self.token = token
+  }
+
+  /// The `~/.cairn` directory — `CAIRN_HOME` when set, else the shared
+  /// App Group home on macOS, else `.cairn` under the user directory.
+  /// Rust `config::home`.
+  public static func home(
+    environment: [String: String] = ProcessInfo.processInfo.environment
+  ) -> URL {
+    if let directory = environment["CAIRN_HOME"] {
+      return URL(fileURLWithPath: directory)
+    }
+    let user = environment["USERPROFILE"] ?? environment["HOME"] ?? "."
+    #if os(macOS)
+      if let groupHome = appGroupHome(at: URL(fileURLWithPath: user)) {
+        return groupHome
+      }
+    #endif
+    return URL(fileURLWithPath: user).appendingPathComponent(".cairn", isDirectory: true)
+  }
+
+  #if os(macOS)
+    /// Cairn's File Provider extension runs in a separate sandboxed
+    /// process. The signed app, CLI, daemon and extension therefore share
+    /// state through the existing Cairn App Group. An unsigned
+    /// development build falls back to the traditional home directory.
+    /// Rust `config::app_group_home`.
+    public static func appGroupHome(
+      environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> URL? {
+      let user = environment["USERPROFILE"] ?? environment["HOME"] ?? "."
+      return appGroupHome(at: URL(fileURLWithPath: user))
+    }
+
+    /// The migration into the App Group container, Rust
+    /// `app_group_home_at`.
+    private static func appGroupHome(at user: URL) -> URL? {
+      let groupIdentifier = "F3U5976KWH.com.sundaycloud.cairn"
+      guard
+        let container = FileManager.default.containerURL(
+          forSecurityApplicationGroupIdentifier: groupIdentifier),
+        let rootPath = nonEmpty(container.path)
+      else { return nil }
+      let root = URL(fileURLWithPath: rootPath)
+      // macOS returns a plausible URL even when the process lacks the
+      // app-group entitlement. Require the container to exist so ad-hoc
+      // CLI builds do not silently create an inaccessible parallel home.
+      guard isDirectory(root.path) else { return nil }
+      // The CLI and daemon can both initialize this directory during the
+      // first mount. Serialize migration so one process cannot move
+      // ~/.cairn while the other falls back to it and creates a second
+      // state tree.
+      let lockPath = root.appendingPathComponent(".cairn-home-migration.lock").path
+      guard let lockDescriptor = openAndLock(lockPath) else { return nil }
+      defer { close(lockDescriptor) }
+      let groupHome = root.appendingPathComponent(
+        "Library/Application Support/Cairn", isDirectory: true)
+      let legacy = user.appendingPathComponent(".cairn", isDirectory: true)
+      if isSymbolicLink(legacy.path) {
+        guard let legacyTarget = canonicalPath(legacy.path),
+          let groupTarget = canonicalPath(groupHome.path)
+        else { return nil }
+        return legacyTarget == groupTarget ? groupHome : nil
+      }
+      if !exists(groupHome.path) {
+        if isDirectory(legacy.path) {
+          createDirectories(groupHome.deletingLastPathComponent())
+          // Moving the directory on the same APFS volume preserves a
+          // large blob cache without copying it. If the move fails,
+          // keep using the old home and let the signed bundle surface
+          // the migration error through its normal config access path.
+          guard rename(legacy.path, groupHome.path) == 0 else { return nil }
+        } else {
+          createDirectories(groupHome.deletingLastPathComponent())
+          createDirectories(groupHome)
+        }
+      }
+      guard isDirectory(groupHome.path) else { return nil }
+
+      // The app group may have been initialized by a previous signed
+      // build while the old home still contains config or workspaces.
+      // Move missing entries over without overwriting newer group data;
+      // preserve collisions in a named legacy folder so no local state
+      // is discarded.
+      if isDirectory(legacy.path) {
+        do {
+          try mergeMissing(from: legacy, into: groupHome)
+        } catch {
+          return nil
+        }
+        if directoryIsEmpty(legacy.path) {
+          _ = rmdir(legacy.path)
+        } else {
+          let archive = user.appendingPathComponent(
+            ".cairn-legacy-\(paddedHex(UInt64(UInt32.random(in: .min ... .max)), width: 8))",
+            isDirectory: true)
+          guard rename(legacy.path, archive.path) == 0 else { return nil }
+          fputs(
+            "cairn: preserved conflicting old state at \(archive.path)\n", stderr)
+        }
+      }
+
+      // The desktop app still reads ~/.cairn. Keep that path resolving
+      // to the shared store after the first signed Cairn helper starts.
+      if !exists(legacy.path) {
+        _ = symlink(groupHome.path, legacy.path)
+      }
+      return groupHome
+    }
+  #endif
+
+  /// The saved config, with `CAIRN_SERVER` / `CAIRN_TOKEN` taking
+  /// precedence — Rust `Config::load`.
+  public static func load(
+    environment: [String: String] = ProcessInfo.processInfo.environment
+  ) -> ClientConfig {
+    let file = home(environment: environment).appendingPathComponent("config.json")
+    var config: ClientConfig
+    do {
+      // A missing or corrupt config is the default config — Rust
+      // `read(...).ok().and_then(|b| from_slice(&b).ok())`.
+      config = try JSONDecoder().decode(ClientConfig.self, from: Data(contentsOf: file))
+    } catch {
+      config = ClientConfig()
+    }
+    if let server = environment["CAIRN_SERVER"] {
+      config.server = server
+    }
+    if let token = environment["CAIRN_TOKEN"] {
+      config.token = token
+    }
+    if config.server.isEmpty {
+      config.server = "http://127.0.0.1:8787"
+    }
+    while config.server.hasSuffix("/") {
+      config.server.removeLast()
+    }
+    return config
+  }
+
+  /// Rust `Config::save` — `config.json` under `home`, written like a
+  /// secret.
+  public func save(
+    homeDirectory: URL = ClientConfig.home()
+  ) throws {
+    try FileManager.default.createDirectory(
+      at: homeDirectory, withIntermediateDirectories: true)
+    let encoder = JSONEncoder()
+    encoder.outputFormatting = [.prettyPrinted]
+    try writePrivateFile(
+      at: homeDirectory.appendingPathComponent("config.json"),
+      contents: encoder.encode(self))
+  }
+}
+
+/// Where the daemon listens. Written by the daemon when it starts — Rust
+/// `DaemonInfo`.
+public struct DaemonInfo: Codable, Sendable, Equatable {
+  public var port: UInt16
+  public var secret: String
+  public var pid: UInt32
+
+  public init(port: UInt16, secret: String, pid: UInt32) {
+    self.port = port
+    self.secret = secret
+    self.pid = pid
+  }
+
+  public static func path(
+    homeDirectory: URL = ClientConfig.home()
+  ) -> URL {
+    homeDirectory.appendingPathComponent("daemon.json")
+  }
+
+  public static func load(
+    homeDirectory: URL = ClientConfig.home()
+  ) -> DaemonInfo? {
+    do {
+      return try JSONDecoder().decode(
+        DaemonInfo.self, from: Data(contentsOf: path(homeDirectory: homeDirectory)))
+    } catch {
+      return nil
+    }
+  }
+
+  public func save(
+    homeDirectory: URL = ClientConfig.home()
+  ) throws {
+    try FileManager.default.createDirectory(
+      at: homeDirectory, withIntermediateDirectories: true)
+    let encoder = JSONEncoder()
+    encoder.outputFormatting = [.prettyPrinted]
+    try writePrivateFile(
+      at: Self.path(homeDirectory: homeDirectory),
+      contents: encoder.encode(self))
+  }
+}
+
+/// Writes a file the way a secret should be written: whole, or not at
+/// all — Rust `config::write_private`.
+public func writePrivateFile(at path: URL, contents: Data) throws {
+  let filename = path.lastPathComponent
+  guard !filename.isEmpty, filename != "/" else {
+    throw ClientError("missing secret filename")
+  }
+  // An exclusive, randomized temp file in the destination directory
+  // prevents following pre-planted symlinks and concurrent writers
+  // clobbering each other.
+  let temporary = path.deletingLastPathComponent().appendingPathComponent(
+    ".\(filename).tmp-\(paddedHex(UInt64.random(in: .min ... .max), width: 16))")
+  let descriptor = open(temporary.path, O_WRONLY | O_CREAT | O_EXCL, 0o600)
+  guard descriptor >= 0 else {
+    throw posixFailure("create", path: temporary)
+  }
+  var closed = false
+  do {
+    try contents.withUnsafeBytes { buffer in
+      var written = 0
+      while written < buffer.count, let base = buffer.baseAddress {
+        let result = write(
+          descriptor, base.advanced(by: written),
+          buffer.count - written)
+        guard result > 0 else {
+          throw posixFailure("write", path: temporary)
+        }
+        written += result
+      }
+    }
+    guard fsync(descriptor) == 0 else {
+      throw posixFailure("sync", path: temporary)
+    }
+    close(descriptor)
+    closed = true
+    guard rename(temporary.path, path.path) == 0 else {
+      throw posixFailure("replace", path: path)
+    }
+  } catch {
+    if !closed { close(descriptor) }
+    unlink(temporary.path)
+    throw error
+  }
+}
+
+// MARK: - file-system helpers
+
+private func nonEmpty(_ path: String?) -> String? {
+  guard let path, !path.isEmpty else { return nil }
+  return path
+}
+
+private func exists(_ path: String) -> Bool {
+  var status = stat()
+  return stat(path, &status) == 0
+}
+
+private func isDirectory(_ path: String) -> Bool {
+  var status = stat()
+  return stat(path, &status) == 0 && (status.st_mode & S_IFMT) == S_IFDIR
+}
+
+private func isSymbolicLink(_ path: String) -> Bool {
+  var status = stat()
+  return lstat(path, &status) == 0 && (status.st_mode & S_IFMT) == S_IFLNK
+}
+
+private func canonicalPath(_ path: String) -> String? {
+  guard let resolved = realpath(path, nil) else { return nil }
+  defer { free(resolved) }
+  return String(cString: resolved)
+}
+
+private func directoryIsEmpty(_ path: String) -> Bool {
+  do {
+    return try FileManager.default.contentsOfDirectory(atPath: path).isEmpty
+  } catch {
+    return false
+  }
+}
+
+private func createDirectories(_ url: URL) {
+  do {
+    try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+  } catch {
+    // Best effort — the caller checks the result path again.
+  }
+}
+
+#if os(macOS)
+  /// `open(2)` + `flock(LOCK_EX)`, Rust `OpenOptions` +
+  /// `File::lock`. Returns the held descriptor.
+  private func openAndLock(_ path: String) -> Int32? {
+    let descriptor = open(path, O_RDWR | O_CREAT, 0o600)
+    guard descriptor >= 0 else { return nil }
+    guard flock(descriptor, LOCK_EX) == 0 else {
+      close(descriptor)
+      return nil
+    }
+    return descriptor
+  }
+
+  /// Moves every entry of `source` that `destination` lacks — Rust
+  /// `merge_missing`. Entries present on both sides keep the
+  /// destination's copy; two folders merge recursively.
+  private func mergeMissing(from source: URL, into destination: URL) throws {
+    for name in try FileManager.default.contentsOfDirectory(atPath: source.path) {
+      let from = source.appendingPathComponent(name)
+      let to = destination.appendingPathComponent(name)
+      var status = stat()
+      if lstat(to.path, &status) != 0 {
+        guard errno == ENOENT else {
+          throw posixFailure("stat", path: to)
+        }
+        guard rename(from.path, to.path) == 0 else {
+          throw posixFailure("move", path: from)
+        }
+        continue
+      }
+      if (status.st_mode & S_IFMT) == S_IFDIR, isDirectory(from.path) {
+        try mergeMissing(from: from, into: to)
+        if directoryIsEmpty(from.path) {
+          _ = rmdir(from.path)
+        }
+      }
+      // Keep the older collision in the legacy folder.
+    }
+  }
+#endif

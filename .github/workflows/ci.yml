@@ -1555,7 +1555,7 @@ jobs:
                 tessera-packages/tarwin/tarwin-image \
                 tessera-packages/tarwin/packaging \
                 infrastructure/meshscale \
-                infrastructure/cairn-swift; do
+                infrastructure/cairn-external; do
                 if [ -f "$candidate/Package.swift" ]; then
                   smoke=$candidate
                   break
@@ -2108,6 +2108,7 @@ jobs:
           var broken: [String: [String]] = [:]
           var completeByMatrix: [String: [[String: Any]]] = [:]
           let allowList = mirrorAllowList()
+          var incompleteExternal: Set<String> = []
           for input in inputs {
               validateMatrix(input.name, input.entries,
                              requiresProduct: input.name == "binaries-linux")
@@ -2127,10 +2128,12 @@ jobs:
                       let mirrored = missing.filter {
                           $0 == path || insideMirror($0, allowList: allowList)
                       }
-                      if mirrored.isEmpty {
-                          omitted[path] = missing
-                      } else {
+                      if !mirrored.isEmpty {
                           broken[path] = mirrored
+                      } else if (path as NSString).lastPathComponent.hasSuffix("-external") {
+                          incompleteExternal.insert(path)
+                      } else {
+                          omitted[path] = missing
                       }
                   }
               }
@@ -2140,7 +2143,7 @@ jobs:
                               ? groupedReleaseProducts(complete) : complete)
           }
 
-          if !broken.isEmpty {
+          if !broken.isEmpty || !incompleteExternal.isEmpty {
               var lines = [
                   "## Broken local dependencies inside the mirror",
                   "",
@@ -2157,6 +2160,9 @@ jobs:
               for package in broken.keys.sorted() {
                   let missing = broken[package]?.joined(separator: "`, `") ?? ""
                   lines.append("- `\(package)`: missing `\(missing)`")
+              }
+              for package in incompleteExternal.sorted() {
+                  lines.append("- `\(package)`: an external package requires dependencies absent from the mirror.")
               }
               let report = lines.joined(separator: "\n") + "\n"
               FileHandle.standardError.write(Data(report.utf8))
@@ -2250,6 +2256,11 @@ jobs:
         run: sleep 15
       - if: steps.checkout-first.outcome == 'failure'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install Cairn FUSE headers
+        if: matrix.pkg.path == 'infrastructure/cairn-external'
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends libfuse3-dev
       - id: toolchain
         name: Fingerprint the toolchain cache input
         run: |
@@ -2402,7 +2413,11 @@ jobs:
         run: |
           set -o pipefail
           log="$RUNNER_TEMP/swift-build.log"
-          if swift build 2>&1 | tee "$log"; then
+          build_args=()
+          if [[ ${PWD##*/} == *-external ]]; then
+            build_args+=(--explicit-target-dependency-import-check=error)
+          fi
+          if swift build "${build_args[@]}" 2>&1 | tee "$log"; then
             exit 0
           fi
           # A restored incremental cache can hand the compiler a corrupted
@@ -2416,7 +2431,7 @@ jobs:
               "rebuilding once from a clean tree" >&2
             touch "$RUNNER_TEMP/cache-rebuild"
             rm -rf .build
-            swift build
+            swift build "${build_args[@]}"
           elif grep -qiE 'could not resolve host|failed to connect to|connection timed out|operation timed out|the request timed out|network connection was lost|temporary failure in name resolution|rpc failed|failed to clone|unable to access|curl: \(' "$log"; then
             # A network outage while SwiftPM resolves or fetches is not a
             # verdict on the code. Retry once after a short backoff: a
@@ -2425,7 +2440,7 @@ jobs:
             echo "failure matches a transient network outage;" \
               "retrying once after a backoff" >&2
             sleep 20
-            swift build
+            swift build "${build_args[@]}"
           else
             exit 1
           fi
@@ -2435,7 +2450,11 @@ jobs:
         run: |
           set -o pipefail
           log="$RUNNER_TEMP/swift-test.log"
-          if swift test 2>&1 | tee "$log"; then
+          test_args=()
+          if [[ ${PWD##*/} == *-external ]]; then
+            test_args+=(--explicit-target-dependency-import-check=error)
+          fi
+          if swift test "${test_args[@]}" 2>&1 | tee "$log"; then
             exit 0
           fi
           # Same corrupted-cache isolation as the build step: test target
@@ -2445,12 +2464,12 @@ jobs:
               "retesting once from a clean tree" >&2
             touch "$RUNNER_TEMP/cache-rebuild"
             rm -rf .build
-            swift test
+            swift test "${test_args[@]}"
           elif grep -qiE 'could not resolve host|failed to connect to|connection timed out|operation timed out|the request timed out|network connection was lost|temporary failure in name resolution|rpc failed|failed to clone|unable to access|curl: \(' "$log"; then
             echo "failure matches a transient network outage;" \
               "retrying once after a backoff" >&2
             sleep 20
-            swift test
+            swift test "${test_args[@]}"
           else
             exit 1
           fi
@@ -2503,6 +2522,11 @@ jobs:
         run: sleep 15
       - if: steps.checkout-first.outcome == 'failure'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install Cairn FUSE headers
+        if: matrix.bin.path == 'infrastructure/cairn-external'
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends libfuse3-dev
       - id: toolchain
         name: Fingerprint the toolchain cache input
         run: |

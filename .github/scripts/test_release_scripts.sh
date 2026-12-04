@@ -731,6 +731,10 @@ check "all-green release passes the gate" 0 \
     gate success success success success '["bin"]' success '["bin"]'
 expect_in "green gate says so" "completed as planned"
 
+check "Linux-only GitHub release passes without macOS jobs" 0 \
+    env PLAN=success VALIDATE_LINUX=success LINUX=success LINUX_MATRIX='["bin"]' \
+    bash "$scripts/gate_release_results.sh"
+
 check "empty matrices may skip both build legs" 0 \
     gate success success success skipped '[]' skipped '[]'
 
@@ -1345,11 +1349,10 @@ EOF
     expect_in "unclassified product refusal explains the missing decision" \
         "no release classification"
 
-    # The exclusion side of that total classification is explicit too:
-    # cairn-server-bench is internal benchmark tooling, while every user-facing
-    # cairn executable remains in its release matrix.
-    mkdir -p "$mirror/infrastructure/cairn-swift"
-    cat > "$mirror/infrastructure/cairn-swift/Package.swift" <<'EOF'
+    # The client release must plan from its independent public package
+    # and publish only Linux binaries.
+    mkdir -p "$mirror/infrastructure/cairn-external"
+    cat > "$mirror/infrastructure/cairn-external/Package.swift" <<'EOF'
 // swift-tools-version: 6.0
 import PackageDescription
 let package = Package(
@@ -1358,8 +1361,6 @@ let package = Package(
         .executable(name: "cairnd", targets: ["cairnd"]),
         .executable(name: "cairn", targets: ["cairn"]),
         .executable(name: "cairn-bench", targets: ["bench"]),
-        .executable(name: "cairn-server-bench", targets: ["serverbench"]),
-        .executable(name: "CairnFileSystem", targets: ["fs"]),
     ],
     targets: []
 )
@@ -1367,20 +1368,30 @@ EOF
     output_file="$work/github-output-cairn"
     set +e
     (cd "$mirror" && GITHUB_OUTPUT="$output_file" \
-        "${detect_dirty_runner[@]}" --release-info infrastructure/cairn-swift \
-        --tag cairn-26.11.4) >"$work/last-out" 2>&1
+        "${detect_dirty_runner[@]}" --release-info infrastructure/cairn-external \
+        --tag cairn-26.11.4 --linux-only) >"$work/last-out" 2>&1
     status=$?
     set -e
     if [ "$status" -eq 0 ]; then
         passes=$((passes + 1))
-        echo "ok   explicit internal-product exclusion accepted"
+        echo "ok   public Cairn client release accepted"
     else
         failures=$((failures + 1))
-        echo "FAIL explicit internal-product exclusion accepted (status $status)"
+        echo "FAIL public Cairn client release accepted (status $status)"
         sed 's/^/     | /' "$work/last-out" | head -5
     fi
-    check "excluded internal product stays out of the release matrices" 1 \
-        grep -Fq 'cairn-server-bench' "$output_file"
+    check "Cairn's GitHub release has no macOS build" 0 \
+        grep -Fxq 'macos=[]' "$output_file"
+    check "Cairn's GitHub release includes its Linux daemon" 0 \
+        grep -Fq 'cairnd-linux-x86_64' "$output_file"
+
+    github_plan="$work/github-output-meshscale-linux"
+    check "GitHub plans a project with local macOS products on Linux alone" 0 \
+        bash -c 'cd "$1"; shift; exec "$@"' _ "$mirror" env GITHUB_OUTPUT="$github_plan" \
+        "${detect_dirty_runner[@]}" --release-info infrastructure/meshscale \
+        --tag meshscale-26.11.4 --linux-only
+    check "GitHub planning excludes the locally built MeshScale macOS artifacts" 0 \
+        grep -Fxq 'macos=[]' "$github_plan"
 
     set +e
     (cd "$mirror" && GITHUB_OUTPUT="$work/out2" \
@@ -2928,20 +2939,20 @@ while IFS=$'\001' read -r job_name has_timeout condition contents continue_error
         structural_error "job $job_name carries job-level continue-on-error"
     fi
     case "$job_name" in
-        build-macos|build-linux)
+        build-linux)
             if [ "$fail_fast" != false ]; then
                 structural_error "matrix job $job_name does not disable fail-fast cancellation"
             fi
             ;;
     esac
     case "$job_name" in
-        plan|validate-linux|validate-macos|build-macos|build-linux|release)
+        plan|validate-linux|build-linux|release)
             case "$condition" in
                 *"github.event_name == 'workflow_dispatch'"*) ;;
                 *) structural_error "release job $job_name is not limited to manual dispatch" ;;
             esac
             ;;
-        automation-test|automation-test-macos)
+        automation-test)
             if [ "$condition" != "github.event_name != 'workflow_dispatch'" ]; then
                 structural_error "$job_name does not run only for push/pull validation"
             fi
@@ -2956,8 +2967,7 @@ while IFS=$'\001' read -r job_name has_timeout condition contents continue_error
     fi
 done < "$job_table"
 
-for required in automation-test automation-test-macos plan \
-        validate-linux validate-macos build-macos build-linux release; do
+for required in automation-test plan validate-linux build-linux release; do
     if ! awk -F '\001' -v want="$required" \
             '$1 == want { found = 1 } END { exit !found }' "$job_table"; then
         structural_error "release.yml declares no $required job"
@@ -3004,9 +3014,8 @@ if [ -s "$machine_path_hits" ]; then
     sed 's/^/     | /' "$machine_path_hits" | head -10
     structural_error "release automation carries a hard-coded machine or toolchain path"
 fi
-if [ "$(grep -Fc 'bash .github/scripts/check_macos_toolchain.sh' \
-        "$release_workflow")" -ne 3 ]; then
-    structural_error "macOS automation, validation and build legs do not all validate the active Xcode 27 toolchain"
+if grep -Eq '^    runs-on: (macos|xcode)' "$release_workflow"; then
+    structural_error "GitHub releases schedule a macOS runner"
 fi
 if [ "$(grep -Fc 'bash .github/scripts/check_linux_toolchain.sh' \
         "$release_workflow")" -ne 4 ]; then
@@ -3062,12 +3071,11 @@ regression_counts=$(awk '
         count[job]++
     }
     END {
-        printf "%d %d %d", count["automation-test"], \
-            count["automation-test-macos"], count["plan"]
+        printf "%d %d", count["automation-test"], count["plan"]
     }
 ' "$release_workflow")
-if [ "$regression_counts" != "1 1 1" ]; then
-    structural_error "automation-test, automation-test-macos and plan do not each regression-test the automation"
+if [ "$regression_counts" != "1 1" ]; then
+    structural_error "automation-test and plan do not each regression-test the automation"
 fi
 
 # The verdict gate and the exact artifact-set validation decide what may be
@@ -3078,8 +3086,8 @@ grep -Fq 'bash .github/scripts/gate_release_results.sh' "$release_workflow" || \
 grep -Fq 'bash .github/scripts/check_release_artifacts.sh' "$release_workflow" || \
     structural_error "release job does not validate through check_release_artifacts.sh"
 if [ "$(grep -Fc 'bash .github/scripts/validate_runtime_dependencies.sh' \
-        "$release_workflow")" -ne 2 ]; then
-    structural_error "macOS and Linux build legs do not both inspect runtime dependencies"
+        "$release_workflow")" -ne 1 ]; then
+    structural_error "the Linux build leg does not inspect runtime dependencies"
 fi
 grep -Fq 'RELEASE_RUN_ID: ${{ github.run_id }}' "$release_workflow" || \
     structural_error "publication is not scoped to the workflow run id"

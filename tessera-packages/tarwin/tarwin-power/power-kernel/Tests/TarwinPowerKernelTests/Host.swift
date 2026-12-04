@@ -102,8 +102,12 @@ final class Host: @unchecked Sendable {
   enum ThermalStep: Equatable {
     case program(UInt32)
     case enforce(UInt32)
+    case observed
   }
   private(set) var thermalSteps: [ThermalStep] = []
+  private(set) var thermalObservations: [
+    (evaluation: ThermalZoneEvaluation, at: UInt64, infoPublications: Int)
+  ] = []
   private(set) var thermalEnforcements: [UInt32: ThermalPressureDecision] = [:]
   var firmwareTemperatures: [UInt64: Int] = [:]
   var firmwareTemperature: Int?
@@ -115,6 +119,8 @@ final class Host: @unchecked Sendable {
   private(set) var resumed: [(process: UInt64, deadline: UInt64)] = []
   private(set) var announced: [UInt64] = []
   private(set) var thermalPollDeadlines: [UInt64] = []
+  var powerDeadlineHandler: ((UInt64) -> Void)?
+  var thermalPollDeadlineHandler: ((UInt64) -> Void)?
   private(set) var infoPublications = 0
   private(set) var signalChanges = 0
   private(set) var destroyedElsewhere = 0
@@ -380,11 +386,13 @@ final class Host: @unchecked Sendable {
     energyKoids.initialize(repeating: 0)
     let energyState = UnsafeMutablePointer<KernelEnergyState>.allocate(capacity: 1)
     storage.append(UnsafeMutableRawPointer(energyState))
-    energyState.initialize(
-      to: KernelEnergyState(
+    guard
+      let exactEnergyState = KernelEnergyState(
         ledger: EnergyLedger(
           id: 7, accounts: accountSlots, cpus: cpuSlots, counters: counterSlots)!,
-        koids: energyKoids))
+        koids: energyKoids)
+    else { preconditionFailure("exactly sized energy attribution storage was rejected") }
+    energyState.initialize(to: exactEnergyState)
     energy.initialize(to: KernelEnergySpace(state: energyState))
 
     let shutdownEdges = slab(PowerEdge.self, 2)
@@ -699,6 +707,7 @@ final class Host: @unchecked Sendable {
     }
     func powerDeadlineChanged(_ deadline: UInt64) {
       host.record { if $0.recording { $0.announced.append(deadline) } }
+      host.powerDeadlineHandler?(deadline)
     }
     func powerInfoPublished() {
       host.record { if $0.recording { $0.infoPublications += 1 } }
@@ -777,6 +786,15 @@ final class Host: @unchecked Sendable {
       }
       return throttle
     }
+    func powerThermalEvaluationApplied(_ evaluation: ThermalZoneEvaluation, at now: UInt64) {
+      host.record {
+        if $0.recording {
+          $0.thermalSteps.append(.observed)
+          $0.thermalObservations.append(
+            (evaluation: evaluation, at: now, infoPublications: $0.infoPublications))
+        }
+      }
+    }
     func powerReadThermalSensor(zone: UInt64, owner: UInt64) -> Int? {
       host.record {
         if $0.recording { $0.firmwareSensorReads.append((zone: zone, owner: owner)) }
@@ -785,6 +803,7 @@ final class Host: @unchecked Sendable {
     }
     func powerThermalPollDeadlineChanged(_ deadline: UInt64) {
       host.record { if $0.recording { $0.thermalPollDeadlines.append(deadline) } }
+      host.thermalPollDeadlineHandler?(deadline)
     }
 
     /// The test plane: device 0 depends on 1 depends on 2, so a shutdown

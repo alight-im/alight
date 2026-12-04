@@ -1,0 +1,419 @@
+import CairnCompression
+import Foundation
+import Testing
+
+#if canImport(FoundationNetworking)
+  import FoundationNetworking
+#endif
+
+@testable import CairnAPIExternalFramework
+@testable import CairnExternalFramework
+
+/// Answers `ClientApi` requests without a server: each `Step` is one
+/// round-trip, and every request is recorded for pinning.
+private actor FakeTransport: ClientTransport {
+  enum Step {
+    case respond(status: Int, body: Data)
+    case fail(URLError)
+  }
+
+  private var steps: [Step]
+  private(set) var requests: [URLRequest] = []
+
+  init(_ steps: [Step]) {
+    self.steps = steps
+  }
+
+  static func response(url: URL, status: Int) throws -> HTTPURLResponse {
+    guard
+      let response = HTTPURLResponse(
+        url: url, statusCode: status, httpVersion: nil, headerFields: nil)
+    else {
+      throw ClientError("could not build a test response")
+    }
+    return response
+  }
+
+  func data(for request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+    requests.append(request)
+    guard !steps.isEmpty else {
+      throw ClientError("a test request had no canned answer")
+    }
+    switch steps.removeFirst() {
+    case .respond(let status, let body):
+      return (body, try Self.response(url: request.url ?? URL(filePath: "/"), status: status))
+    case .fail(let error):
+      throw error
+    }
+  }
+}
+
+private func testApi(
+  _ transport: FakeTransport, server: String = "http://one"
+) throws -> ClientApi {
+  try ClientApi(
+    config: ClientConfig(server: server, token: "tok"), transport: transport)
+}
+
+private func jsonBody(_ request: URLRequest) throws -> JSONValue {
+  try JSONDecoder().decode(JSONValue.self, from: #require(request.httpBody))
+}
+
+// MARK: - request shapes
+
+@Test func testGetSendsBearerAndVcsPath() async throws {
+  let transport = FakeTransport([.respond(status: 200, body: Data("{}".utf8))])
+  let api = try testApi(transport)
+  _ = try await api.get("/repos/mono/tree?path=&at=4")
+  let request = try #require(await transport.requests.first)
+  #expect(request.httpMethod == "GET")
+  #expect(request.url?.absoluteString == "http://one/api/vcs/repos/mono/tree?path=&at=4")
+  #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer tok")
+}
+
+@Test func testGetApiLeavesTheRootAlone() async throws {
+  let transport = FakeTransport([.respond(status: 200, body: Data("{}".utf8))])
+  let api = try testApi(transport)
+  _ = try await api.getApi("/cluster/status")
+  let request = try #require(await transport.requests.first)
+  #expect(request.url?.absoluteString == "http://one/api/cluster/status")
+}
+
+@Test func testPostWritesJsonBody() async throws {
+  let transport = FakeTransport([.respond(status: 200, body: Data("{}".utf8))])
+  let api = try testApi(transport)
+  _ = try await api.post("/merge", body: json(["base": .number(1)]))
+  let request = try #require(await transport.requests.first)
+  #expect(request.httpMethod == "POST")
+  #expect(request.url?.absoluteString == "http://one/api/vcs/merge")
+  #expect(request.value(forHTTPHeaderField: "Content-Type") == "application/json")
+  #expect(try jsonBody(request) == .object(["base": .number(1)]))
+}
+
+@Test func testPostBytesSendsLzfseContentType() async throws {
+  let transport = FakeTransport([.respond(status: 200, body: Data("{}".utf8))])
+  let api = try testApi(transport)
+  _ = try await api.postBytes("/whatever", Data([1, 2, 3]))
+  let request = try #require(await transport.requests.first)
+  #expect(request.value(forHTTPHeaderField: "Content-Type") == "application/x-lzfse")
+  #expect(request.httpBody == Data([1, 2, 3]))
+}
+
+@Test func testDeleteApiUsesDeleteMethod() async throws {
+  let transport = FakeTransport([.respond(status: 200, body: Data("{}".utf8))])
+  let api = try testApi(transport)
+  _ = try await api.deleteApi("/cluster/members/7")
+  let request = try #require(await transport.requests.first)
+  #expect(request.httpMethod == "DELETE")
+  #expect(request.url?.absoluteString == "http://one/api/cluster/members/7")
+}
+
+// MARK: - failover
+
+@Test func testFailoverToNextServerAndSticks() async throws {
+  let transport = FakeTransport([
+    .fail(URLError(.cannotConnectToHost)),
+    .respond(status: 200, body: Data("{}".utf8)),
+    .respond(status: 200, body: Data("{}".utf8)),
+  ])
+  let api = try testApi(transport, server: "http://down, http://up")
+  _ = try await api.get("/repos")
+  _ = try await api.get("/repos")
+  let requests = await transport.requests
+  #expect(requests.count == 3)
+  #expect(requests[0].url?.absoluteString == "http://down/api/vcs/repos")
+  // The server that answered is tried first next time.
+  #expect(requests[1].url?.absoluteString == "http://up/api/vcs/repos")
+  #expect(requests[2].url?.absoluteString == "http://up/api/vcs/repos")
+}
+
+@Test func testUnavailableMovesToNextServer() async throws {
+  let transport = FakeTransport([
+    .respond(status: 503, body: Data()),
+    .respond(status: 200, body: Data("{}".utf8)),
+  ])
+  let api = try testApi(transport, server: "http://a,http://b")
+  _ = try await api.get("/repos")
+  let requests = await transport.requests
+  #expect(requests.count == 2)
+  #expect(requests[1].url?.host() == "b")
+}
+
+@Test func testEveryServerDownFailsWithLastError() async throws {
+  let transport = FakeTransport([
+    .fail(URLError(.cannotConnectToHost)),
+    .fail(URLError(.timedOut)),
+  ])
+  let api = try testApi(transport, server: "http://a,http://b")
+  await #expect(throws: URLError.self) {
+    _ = try await api.get("/repos")
+  }
+}
+
+// MARK: - error mapping
+
+@Test func testErrorMapsServerMessageAndStatus() async throws {
+  let body = Data(#"{"error":{"status":404,"message":"folder `docs` not found"}}"#.utf8)
+  let transport = FakeTransport([.respond(status: 404, body: body)])
+  let api = try testApi(transport)
+  do {
+    _ = try await api.get("/repos/mono/tree?path=docs&at=1")
+    Issue.record("the request should have failed")
+  } catch let error as ClientError {
+    #expect(
+      error.description == "folder `docs` not found (404 Not Found)")
+  }
+}
+
+@Test func testErrorFallsBackToRequestFailed() async throws {
+  // A body that is not the `{"error":{"message":…}}` shape still fails.
+  let transport = FakeTransport([.respond(status: 500, body: Data("oops".utf8))])
+  let api = try testApi(transport)
+  do {
+    _ = try await api.get("/repos")
+    Issue.record("the request should have failed")
+  } catch let error as ClientError {
+    #expect(error.description == "request failed (500 Internal Server Error)")
+  }
+}
+
+// MARK: - blobs
+
+@Test func testBlobReadsBlobPath() async throws {
+  let transport = FakeTransport([.respond(status: 200, body: Data([9, 9]))])
+  let api = try testApi(transport)
+  let bytes = try await api.blob("ab12")
+  #expect(bytes == Data([9, 9]))
+  let request = try #require(await transport.requests.first)
+  #expect(request.url?.absoluteString == "http://one/api/vcs/blobs/ab12")
+}
+
+@Test func testBlobsPackDecodesFramesInOrder() async throws {
+  var raw = Data()
+  for blob in [Data("first".utf8), Data("second".utf8)] {
+    var head = UInt64(blob.count).littleEndian
+    raw.append(Data(bytes: &head, count: 8))
+    raw.append(blob)
+  }
+  let packed = try Lzfse.compress(raw)
+  let transport = FakeTransport([.respond(status: 200, body: packed)])
+  let api = try testApi(transport)
+  let blobs = try #require(try await api.blobsPack(["aa", "bb"]))
+  #expect(blobs == [Data("first".utf8), Data("second".utf8)])
+  let request = try #require(await transport.requests.first)
+  #expect(request.url?.absoluteString == "http://one/api/vcs/blobs/pack")
+  #expect(try jsonBody(request) == .object(["ids": .array([.string("aa"), .string("bb")])]))
+}
+
+@Test func testBlobsPackMissingRouteReturnsNil() async throws {
+  let transport = FakeTransport([.respond(status: 404, body: Data("{}".utf8))])
+  let api = try testApi(transport)
+  #expect(try await api.blobsPack(["aa"]) == nil)
+}
+
+@Test func testBlobsPackShortFrameFails() async throws {
+  let raw = Data([4, 0, 0, 0, 0, 0, 0, 0, 65])
+  let transport = FakeTransport([.respond(status: 200, body: try Lzfse.compress(raw))])
+  let api = try testApi(transport)
+  do {
+    _ = try await api.blobsPack(["aa"])
+    Issue.record("the pack should have failed")
+  } catch let error as ClientError {
+    #expect(error.description == "a pack frame is cut short")
+  }
+}
+
+@Test func testBlobsPackTrailingGarbageFails() async throws {
+  var raw = Data()
+  var head = UInt64(1).littleEndian
+  raw.append(Data(bytes: &head, count: 8))
+  raw.append(65)
+  raw.append(0)  // half a second frame header: never silently ignored
+  let transport = FakeTransport([.respond(status: 200, body: try Lzfse.compress(raw))])
+  let api = try testApi(transport)
+  do {
+    _ = try await api.blobsPack(["aa"])
+    Issue.record("trailing pack garbage should have failed")
+  } catch let error as ClientError {
+    #expect(error.description == "a pack frame is cut short")
+  }
+}
+
+@Test func testBlobsPackFrameCountMismatchFails() async throws {
+  var raw = Data()
+  var head = UInt64(1).littleEndian
+  raw.append(Data(bytes: &head, count: 8))
+  raw.append(65)
+  let transport = FakeTransport([.respond(status: 200, body: try Lzfse.compress(raw))])
+  let api = try testApi(transport)
+  do {
+    _ = try await api.blobsPack(["aa", "bb"])
+    Issue.record("a short pack answer should have failed")
+  } catch let error as ClientError {
+    #expect(error.description == "the pack came back with 1 blobs, asked for 2")
+  }
+}
+
+@Test func testBlobsPackOversizedLengthPrefixFails() async throws {
+  var raw = Data()
+  var head = UInt64.max.littleEndian
+  raw.append(Data(bytes: &head, count: 8))
+  raw.append(65)
+  let transport = FakeTransport([.respond(status: 200, body: try Lzfse.compress(raw))])
+  let api = try testApi(transport)
+  do {
+    _ = try await api.blobsPack(["aa"])
+    Issue.record("an oversized frame should have failed")
+  } catch let error as ClientError {
+    #expect(error.description == "a pack frame is cut short")
+  }
+}
+
+@Test func testBlobsPackGarbageCompressionFails() async throws {
+  let transport = FakeTransport([.respond(status: 200, body: Data("not lzfse".utf8))])
+  let api = try testApi(transport)
+  do {
+    _ = try await api.blobsPack(["aa"])
+    Issue.record("garbage compression should have failed")
+  } catch {
+    #expect(String(describing: error).contains("LZFSE") || String(describing: error).contains("frame"))
+  }
+}
+
+@Test func testUploadReturnsBlobId() async throws {
+  let transport = FakeTransport([.respond(status: 200, body: Data(#"{"id":"beef"}"#.utf8))])
+  let api = try testApi(transport)
+  #expect(try await api.upload(Data("data".utf8)) == "beef")
+  let request = try #require(await transport.requests.first)
+  #expect(request.url?.absoluteString == "http://one/api/vcs/blobs")
+}
+
+@Test func testMainReadsRepoMain() async throws {
+  let transport = FakeTransport([
+    .respond(status: 200, body: Data(#"{"repo":{"main":42}}"#.utf8))
+  ])
+  let api = try testApi(transport)
+  #expect(try await api.main(repo: "mono") == 42)
+  let request = try #require(await transport.requests.first)
+  #expect(request.url?.absoluteString == "http://one/api/vcs/repos/mono")
+}
+
+@Test func testUploadMissingSendsOnlyMissing() async throws {
+  let root = FileManager.default.temporaryDirectory
+    .appendingPathComponent("cairn-test-upload-\(UUID().uuidString)")
+  try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+  let first = root.appendingPathComponent("first.txt")
+  let second = root.appendingPathComponent("second.txt")
+  try Data("first".utf8).write(to: first)
+  try Data("second".utf8).write(to: second)
+  let transport = FakeTransport([
+    // `/blobs/missing`: only "two" is missing.
+    .respond(status: 200, body: Data(#"{"missing":["two"]}"#.utf8)),
+    // `/blobs/chunk`: echo the ids it was given.
+    .respond(status: 200, body: Data(#"{"ids":["two"]}"#.utf8)),
+  ])
+  let api = try testApi(transport)
+  let sent = try await api.uploadMissing([
+    (blobId: "one", path: first), (blobId: "two", path: second),
+  ])
+  #expect(sent == 1)
+  let requests = await transport.requests
+  #expect(requests.count == 2)
+  #expect(requests[0].url?.absoluteString == "http://one/api/vcs/blobs/missing")
+  #expect(try jsonBody(requests[0]) == .object(["ids": .array([.string("one"), .string("two")])]))
+  #expect(requests[1].url?.absoluteString == "http://one/api/vcs/blobs/chunk")
+  // The chunk body decompresses to one len-framed blob: "second".
+  let chunk = try Lzfse.decompress(try #require(requests[1].httpBody), upTo: Int.max)
+  #expect(chunk.count == 8 + 6)
+  #expect(chunk.suffix(6) == Data("second".utf8))
+  try FileManager.default.removeItem(at: root)
+}
+
+@Test func testUploadMissingRetriesAConnectionDrop() async throws {
+  let root = FileManager.default.temporaryDirectory
+    .appendingPathComponent("cairn-test-upload-\(UUID().uuidString)")
+  try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+  defer { try? FileManager.default.removeItem(at: root) }
+  let file = root.appendingPathComponent("file.txt")
+  try Data("payload".utf8).write(to: file)
+  let transport = FakeTransport([
+    .respond(status: 200, body: Data(#"{"missing":["one"]}"#.utf8)),
+    .fail(URLError(.networkConnectionLost)),
+    .respond(status: 200, body: Data(#"{"ids":["one"]}"#.utf8)),
+  ])
+  let api = try testApi(transport)
+  #expect(try await api.uploadMissing([(blobId: "one", path: file)]) == 1)
+  #expect(await transport.requests.count == 3)
+}
+
+@Test func testUploadMissingRejectsAnInterleavedChunkEcho() async throws {
+  let root = FileManager.default.temporaryDirectory
+    .appendingPathComponent("cairn-test-upload-\(UUID().uuidString)")
+  try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+  defer { try? FileManager.default.removeItem(at: root) }
+  let file = root.appendingPathComponent("file.txt")
+  try Data("payload".utf8).write(to: file)
+  let transport = FakeTransport([
+    .respond(status: 200, body: Data(#"{"missing":["one"]}"#.utf8)),
+    // A duplicated/replayed answer for another chunk must not be accepted as
+    // this chunk's acknowledgement.
+    .respond(status: 200, body: Data(#"{"ids":["two"]}"#.utf8)),
+  ])
+  let api = try testApi(transport)
+  do {
+    _ = try await api.uploadMissing([(blobId: "one", path: file)])
+    Issue.record("a mismatched chunk echo should have failed")
+  } catch let error as ClientError {
+    #expect(error.description.contains("changed while uploading"))
+  }
+}
+
+// MARK: - init failures
+
+@Test func testNotSignedInWithoutToken() async throws {
+  #expect(throws: ClientError.self) {
+    _ = try ClientApi(config: ClientConfig(server: "http://one", token: ""))
+  }
+  do {
+    _ = try ClientApi(config: ClientConfig(server: "http://one", token: ""))
+    Issue.record("init should have failed")
+  } catch let error as ClientError {
+    #expect(
+      error.description
+        == "not signed in: run `cairn login <server> <token>` or set CAIRN_TOKEN")
+  }
+}
+
+@Test func testNoServerConfigured() async throws {
+  do {
+    _ = try ClientApi(config: ClientConfig(server: " , ", token: "t"))
+    Issue.record("init should have failed")
+  } catch let error as ClientError {
+    #expect(error.description == "no server configured")
+  }
+}
+
+// MARK: - helpers
+
+@Test func testPercentEncode() {
+  #expect(percentEncode("a/b c") == "a/b%20c")
+  #expect(percentEncode("plain/path") == "plain/path")
+  #expect(percentEncode("a?b&c") == "a%3Fb%26c")
+  // UTF-8 bytes are escaped per byte — Rust `s.bytes()`.
+  #expect(percentEncode("é") == "%C3%A9")
+  #expect(percentEncode("") == "")
+}
+
+@Test func testScopeFollowsThePrefix() {
+  let view = View(repo: "mono", prefix: "infrastructure/cairn")
+  #expect(view.scope(of: "") == .only("infrastructure"))
+  #expect(view.scope(of: "infrastructure") == .only("cairn"))
+  #expect(view.scope(of: "infrastructure/cairn") == .all)
+  #expect(view.scope(of: "infrastructure/cairn/docs") == .all)
+  #expect(view.scope(of: "apps") == .nothing)
+  #expect(view.scope(of: "infrastructure/cairnish") == .nothing)
+  #expect(view.covers("infrastructure"))
+  #expect(view.covers("infrastructure/cairn/x"))
+  #expect(!view.covers("apps/x"))
+  #expect(View(repo: "mono", prefix: "").scope(of: "anything") == .all)
+}

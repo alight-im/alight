@@ -45,8 +45,10 @@ check_matrix_leg() {
 
 require_success plan "${PLAN:-}"
 require_success validate-linux "${VALIDATE_LINUX:-}"
-require_success validate-macos "${VALIDATE_MACOS:-}"
-check_matrix_leg build-macos "${MACOS:-}" "${MACOS_MATRIX:-}"
+if [ "${VALIDATE_MACOS+x}${MACOS+x}${MACOS_MATRIX+x}" != '' ]; then
+    require_success validate-macos "${VALIDATE_MACOS:-}"
+    check_matrix_leg build-macos "${MACOS:-}" "${MACOS_MATRIX:-}"
+fi
 check_matrix_leg build-linux "${LINUX:-}" "${LINUX_MATRIX:-}"
 
 if [ "$failed" -ne 0 ]; then

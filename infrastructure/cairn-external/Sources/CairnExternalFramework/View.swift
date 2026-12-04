@@ -1,0 +1,716 @@
+import CairnAPIExternalFramework
+import Foundation
+
+/// A repository's folders at a sequence, as one workspace sees them. A
+/// workspace may cover only one path of the monorepo: folders above that
+/// path show just the way down to it, folders beside it do not appear —
+/// Rust `view.rs`.
+
+/// One folder member, Rust `view::Entry`.
+public struct ViewEntry: Sendable, Equatable {
+  public var name: String
+  /// `file`, `dir` or `link` (a symbolic link; `id` is its target's blob).
+  public var kind: String
+  /// Blob id for files, tree id for folders.
+  public var id: String
+  public var executable: Bool
+  public var size: UInt64?
+  /// A link's target, verbatim, once the workspace has fetched it (see
+  /// `Workspace.withLinkTargets`); never sent anywhere.
+  public var linkTarget: Data?
+
+  public init(
+    name: String, kind: String, id: String,
+    executable: Bool = false, size: UInt64? = nil
+  ) {
+    self.name = name
+    self.kind = kind
+    self.id = id
+    self.executable = executable
+    self.size = size
+  }
+
+  /// Rust `Entry::is_dir`.
+  public var isDirectory: Bool {
+    kind == "dir"
+  }
+
+  /// A symbolic link.
+  public var isLink: Bool {
+    kind == "link"
+  }
+}
+
+extension ViewEntry: Codable {
+  private enum CodingKeys: String, CodingKey {
+    case name, kind, id, executable, size
+  }
+
+  public init(from decoder: any Decoder) throws {
+    let container = try decoder.container(keyedBy: CodingKeys.self)
+    name = try container.decode(String.self, forKey: .name)
+    kind = try container.decode(String.self, forKey: .kind)
+    id = try container.decode(String.self, forKey: .id)
+    // serde `#[serde(default)]`: absent means false.
+    executable = try container.decodeIfPresent(Bool.self, forKey: .executable) ?? false
+    size = try container.decodeIfPresent(UInt64.self, forKey: .size)
+  }
+
+  public func encode(to encoder: any Encoder) throws {
+    var container = encoder.container(keyedBy: CodingKeys.self)
+    try container.encode(name, forKey: .name)
+    try container.encode(kind, forKey: .kind)
+    try container.encode(id, forKey: .id)
+    try container.encode(executable, forKey: .executable)
+    // serde writes `Option<u64>` as an explicit `null`, never absent.
+    if let size {
+      try container.encode(size, forKey: .size)
+    } else {
+      try container.encodeNil(forKey: .size)
+    }
+  }
+}
+
+/// The entries of one folder at one sequence — Rust `view::Listing`
+/// (`Arc<Vec<Entry>>`; the value type is already immutable and shared).
+public typealias Listing = [ViewEntry]
+
+/// Every folder of a repository at one sequence, by folder path — Rust
+/// `view::Snapshot`.
+///
+/// The compact form keeps the server's file rows once and indexes their parent
+/// folders numerically. Materializing one folder's `ViewEntry` array happens
+/// only when that folder is inspected. The old representation built those
+/// arrays for every folder up front, doubling large monorepo snapshots and
+/// keeping hundreds of megabytes alive after a scan.
+public struct Snapshot: Sequence, Sendable {
+  /// A direct child of a folder. Exactly one index is nonnegative: file rows
+  /// point at `items`, folders at `directoryPaths`.
+  private struct ChildReference: Sendable {
+    var itemIndex: Int
+    var directoryIndex: Int
+  }
+
+  /// File rows at this sequence. Their path and blob strings are the single
+  /// retained copy; entries materialized from them share those strings.
+  private var items: [SnapshotFile]
+  /// Every directory path, index `0` always the root (`""`).
+  private var directoryPaths: [String]
+  /// Reverse index of `directoryPaths`.
+  private var directoryIds: [String: Int]
+  /// Direct children of the directory with the same index.
+  private var children: [[ChildReference]]
+
+  public typealias Element = (key: String, value: [ViewEntry])
+
+  /// Build the folder index from file rows. Rows are normally already sorted
+  /// by the server; only an unsorted answer pays for a sort.
+  public init(items unorderedItems: [SnapshotFile]) {
+    var ordered = unorderedItems
+    if unorderedItems.count > 1 {
+      var sortedAlready = true
+      var previous = unorderedItems[0].path
+      for item in unorderedItems.dropFirst() {
+        if item.path < previous {
+          sortedAlready = false
+          break
+        }
+        previous = item.path
+      }
+      if !sortedAlready {
+        ordered = unorderedItems.sorted { $0.path < $1.path }
+      }
+    }
+
+    var paths = [""]
+    var ids: [String: Int] = ["": 0]
+    var childLists: [[ChildReference]] = [[]]
+
+    func ensureDirectory(_ directory: String) -> Int {
+      if let existing = ids[directory] { return existing }
+      let parentId = ensureDirectory(parent(directory))
+      let id = paths.count
+      paths.append(directory)
+      ids[directory] = id
+      childLists.append([])
+      childLists[parentId].append(ChildReference(itemIndex: -1, directoryIndex: id))
+      return id
+    }
+
+    for (index, item) in ordered.enumerated() {
+      let directoryId = ensureDirectory(parent(item.path))
+      childLists[directoryId].append(ChildReference(itemIndex: index, directoryIndex: -1))
+    }
+
+    items = ordered
+    directoryPaths = paths
+    directoryIds = ids
+    children = childLists
+  }
+
+  /// The direct entries of `directory`, materialized on demand. `nil` means
+  /// the sequence has no such folder, matching dictionary lookup in the old
+  /// representation.
+  public subscript(directory: String) -> [ViewEntry]? {
+    guard let directoryId = directoryIds[directory] else { return nil }
+    return children[directoryId].map { child in
+      if child.itemIndex >= 0 {
+        let item = items[child.itemIndex]
+        return ViewEntry(
+          name: Self.name(of: item.path), kind: item.link ? "link" : "file", id: item.blob,
+          executable: item.executable, size: item.size)
+      }
+      return ViewEntry(
+        name: Self.name(of: directoryPaths[child.directoryIndex]), kind: "dir", id: "")
+    }
+  }
+
+  /// Number of folder listings in the snapshot. This matches the count of
+  /// the dictionary representation it replaces.
+  public var count: Int { directoryPaths.count }
+
+  /// The last path component. Paths entering Cairn use `/` on every system.
+  private static func name(of path: String) -> String {
+    guard let slash = path.lastIndex(of: "/") else { return path }
+    return String(path[path.index(after: slash)...])
+  }
+
+  public struct Iterator: IteratorProtocol, Sendable {
+    fileprivate var snapshot: Snapshot
+    fileprivate var nextDirectory = 0
+
+    public mutating func next() -> Element? {
+      guard nextDirectory < snapshot.directoryPaths.count else { return nil }
+      let directory = snapshot.directoryPaths[nextDirectory]
+      nextDirectory += 1
+      return (key: directory, value: snapshot[directory] ?? [])
+    }
+  }
+
+  public func makeIterator() -> Iterator {
+    Iterator(snapshot: self)
+  }
+}
+
+/// A repository's folders at a sequence — Rust `view::View`.
+public actor View {
+  /// The repository name, Rust `View::repo`.
+  public let repo: String
+  /// The workspace's path within it, Rust `View::prefix`.
+  public let prefix: String
+  /// Where the per-sequence file lists are kept on disk.
+  public let store: LocalStore
+  /// Listings are immutable per sequence, so they are cached for good.
+  private var listings: [ListingKey: Listing] = [:]
+  /// Every folder at a sequence from one request (see `snapshot`).
+  private var snapshots: [UInt64: Snapshot] = [:]
+  /// Partial snapshots by the normalized repository roots they fetched.
+  private var partialSnapshots: [PartialSnapshotKey: Snapshot] = [:]
+
+  private struct PartialSnapshotKey: Hashable {
+    var sequence: UInt64
+    var roots: [String]
+  }
+
+  private struct ListingKey: Hashable {
+    var sequence: UInt64
+    var directory: String
+  }
+
+  /// How a folder relates to the workspace's path — Rust `Scope`.
+  enum Scope: Equatable {
+    /// Inside the path (or the path is the whole repository):
+    /// everything.
+    case all
+    /// Above the path: only the next folder on the way down.
+    case only(String)
+    /// Beside the path: nothing.
+    case nothing
+  }
+
+  /// `View::new(repo, prefix)` — `prefix` is the workspace's path within
+  /// the repository.
+  public init(repo: String, prefix: String, store: LocalStore = LocalStore()) {
+    self.repo = repo
+    self.prefix = prefix.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+    self.store = store
+  }
+
+  nonisolated func scope(of directory: String) -> Scope {
+    let prefix = self.prefix
+    if prefix.isEmpty || directory == prefix
+      || directory.hasPrefix("\(prefix)/")
+    {
+      return .all
+    }
+    let rest =
+      directory.isEmpty
+      ? prefix
+      : prefix.hasPrefix("\(directory)/")
+        ? String(prefix.dropFirst(directory.count + 1))
+        : nil
+    guard let rest else { return .nothing }
+    return .only(rest.split(separator: "/").first.map(String.init) ?? rest)
+  }
+
+  /// Whether `path` (a file or folder) is part of this workspace — Rust
+  /// `View::covers`.
+  public nonisolated func covers(_ path: String) -> Bool {
+    let prefix = self.prefix
+    return prefix.isEmpty || path == prefix || path.hasPrefix("\(prefix)/")
+      || prefix.hasPrefix("\(path)/")
+  }
+
+  /// The entries of folder `directory` at `sequence`; empty when it does
+  /// not exist — Rust `View::list`.
+  public func list(
+    api: any WorkspaceApi, at sequence: UInt64, directory: String
+  ) async throws -> Listing {
+    let only: String?
+    switch scope(of: directory) {
+    case .nothing: return []
+    case .all: only = nil
+    case .only(let name): only = name
+    }
+    let all = try await raw(api: api, at: sequence, directory: directory)
+    guard let only else { return all }
+    return all.filter { $0.name == only && $0.isDirectory }
+  }
+
+  /// The uncached-then-cached listing fetch — Rust `View::raw`.
+  ///
+  /// A folder is fetched by its tree id where the server allows it: a tree
+  /// id names content, so a folder that did not change between two
+  /// sequences is never fetched again, and the cost of moving to a new
+  /// sequence follows the folders that changed, not the repository's size.
+  private func raw(
+    api: any WorkspaceApi, at sequence: UInt64, directory: String
+  ) async throws -> Listing {
+    let key = ListingKey(sequence: sequence, directory: directory)
+    if let hit = listings[key] {
+      return hit
+    }
+    if treesById, !directory.isEmpty,
+      let treeId = try await treeId(api: api, at: sequence, directory: directory)
+    {
+      if let entries = try await listing(api: api, treeId: treeId) {
+        listings[key] = entries
+        return entries
+      }
+    }
+    let entries: Listing
+    do {
+      let answer = try await api.get(
+        "/repos/\(percentEncode(repo))/tree?path=\(percentEncode(directory))&at=\(sequence)"
+      )
+      entries = try (answer["entries"] ?? .null).decoded(Listing.self)
+      if case .string(let treeId)? = answer["id"], !treeId.isEmpty {
+        remember(entries, treeId: treeId)
+      }
+    } catch {
+      // A folder that does not exist at this sequence lists empty.
+      guard String(describing: error).contains("not found") else { throw error }
+      entries = []
+    }
+    listings[key] = entries
+    return entries
+  }
+
+  // -- folders by tree id --------------------------------------------------------
+
+  /// Folder listings by tree id. A tree id names content, so a listing is
+  /// good for every sequence that has that folder.
+  private var listingsById: [String: Listing] = [:]
+  /// Off once the server refuses folders by id (an older server, or an
+  /// account that may not read the whole repository): listings go by path.
+  private var treesById = true
+
+  /// The tree id of `directory` at `sequence`, from its parent's listing
+  /// (itself found by tree id); nil when the folder has none to give.
+  private func treeId(api: any WorkspaceApi, at sequence: UInt64, directory: String) async throws
+    -> String?
+  {
+    let parts = directory.split(separator: "/")
+    guard let name = parts.last else { return nil }
+    let parentPath = parts.dropLast().joined(separator: "/")
+    let parentListing = try await raw(api: api, at: sequence, directory: parentPath)
+    guard let entry = parentListing.first(where: { $0.name == String(name) && $0.isDirectory }),
+      !entry.id.isEmpty
+    else { return nil }
+    return entry.id
+  }
+
+  /// The listing of tree `treeId` from memory, disk or the server; nil when
+  /// the server will not answer by id, so the caller lists by path.
+  private func listing(api: any WorkspaceApi, treeId: String) async throws -> Listing? {
+    if let known = listingsById[treeId] {
+      return known
+    }
+    if let stored = storedListing(treeId) {
+      listingsById[treeId] = stored
+      return stored
+    }
+    do {
+      let answer = try await api.get("/repos/\(percentEncode(repo))/trees/\(percentEncode(treeId))")
+      let entries = try (answer["entries"] ?? .null).decoded(Listing.self)
+      remember(entries, treeId: treeId)
+      return entries
+    } catch {
+      let text = String(describing: error)
+      if text.contains("forbidden") || text.contains("403") || text.contains("404")
+        || text.contains("not found")
+      {
+        // The route is unknown here, or this account lists by path.
+        treesById = false
+      }
+      return nil
+    }
+  }
+
+  /// Keeps `entries` as tree `treeId`'s listing, in memory and on disk.
+  private func remember(_ entries: Listing, treeId: String) {
+    listingsById[treeId] = entries
+    let file = treeFile(treeId)
+    do {
+      try FileManager.default.createDirectory(
+        at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+      try store.writePrivateFile(try JSONEncoder().encode(entries), to: file)
+    } catch {
+      noteFailure("keep folder \(treeId)", error)
+    }
+  }
+
+  /// Tree `treeId`'s listing from disk, when an earlier run kept it.
+  private func storedListing(_ treeId: String) -> Listing? {
+    let file = treeFile(treeId)
+    guard FileManager.default.fileExists(atPath: file.path(percentEncoded: false)) else {
+      return nil
+    }
+    do {
+      let entries = try JSONDecoder().decode(Listing.self, from: Data(contentsOf: file))
+      BlobCache.noteUse(file)
+      return entries
+    } catch {
+      noteFailure("read kept folder \(treeId)", error)
+      return nil
+    }
+  }
+
+  /// Where tree `treeId`'s listing is kept: under the snapshots, two
+  /// levels of id prefix so no folder holds too many files.
+  private func treeFile(_ treeId: String) -> URL {
+    let safe = treeId.filter { $0.isLetter || $0.isNumber }
+    let first = String(safe.prefix(2))
+    let second = String(safe.dropFirst(2).prefix(2))
+    return store.snapshotsDirectory
+      .appendingPathComponent("trees", isDirectory: true)
+      .appendingPathComponent(first, isDirectory: true)
+      .appendingPathComponent(second, isDirectory: true)
+      .appendingPathComponent("\(safe).json", isDirectory: false)
+  }
+
+  /// Every folder this workspace shows at `sequence`, by path, from a
+  /// single request for the file list: for looking at many folders at
+  /// once (a status over thousands of filled folders). Entries carry
+  /// names, kinds and blob ids; folders have no tree id here and files
+  /// no size — Rust `View::snapshot`.
+  public func snapshot(api: any WorkspaceApi, at sequence: UInt64) async throws
+    -> Snapshot
+  {
+    if let hit = snapshots[sequence] {
+      return hit
+    }
+    let items = try await snapshotItems(api: api, at: sequence, path: prefix)
+    let folders = Self.makeSnapshot(items)
+    snapshots[sequence] = folders
+    return folders
+  }
+
+  /// A snapshot limited to the repository roots pathspecs can touch. The
+  /// answer has exactly the same shape as the full snapshot; directories
+  /// outside those roots are simply absent, which is what the scan's own
+  /// pathspec pruning already treats as irrelevant. Each root's immutable
+  /// file list is kept under that root, so restarting the daemon does not
+  /// turn a scoped status back into a whole-monorepo read.
+  public func snapshot(
+    api: any WorkspaceApi, at sequence: UInt64, only rawSpecs: [String]
+  ) async throws -> Snapshot {
+    let roots = scanRoots(for: rawSpecs)
+    if roots.isEmpty {
+      return Snapshot(items: [])
+    }
+    if roots.count == 1, roots[0] == prefix {
+      return try await snapshot(api: api, at: sequence)
+    }
+    // A full immutable snapshot already in memory is a superset of every
+    // partial answer. Dirty-path scans use it directly instead of turning
+    // one inotify invalidation back into a disk decode or server request.
+    if let full = snapshots[sequence] {
+      return full
+    }
+    let key = PartialSnapshotKey(sequence: sequence, roots: roots)
+    if let hit = partialSnapshots[key] {
+      return hit
+    }
+    var items: [SnapshotFile] = []
+    var seen: Set<String> = []
+    for root in roots {
+      var fetched: [SnapshotFile]
+      do {
+        fetched = try await snapshotItems(api: api, at: sequence, path: root)
+      } catch {
+        // A whole-prefix snapshot written before partial snapshots existed
+        // is the same immutable answer superset. Use it when the server is
+        // unreachable, then keep the filtered rows under the partial root so
+        // later restarts do not pay the whole-repository decode again.
+        guard let cached = store.loadSnapshot(repo: repo, sequence: sequence, prefix: prefix)
+        else { throw error }
+        fetched = cached.items.filter { item in
+          root.isEmpty || item.path == root || item.path.hasPrefix(root + "/")
+        }
+        do {
+          try store.saveSnapshot(
+            SnapshotDocument(sequence: sequence, items: fetched),
+            repo: repo, sequence: sequence, prefix: root)
+        } catch {
+          noteFailure("save partial snapshot \(root) of \(repo) at \(sequence)", error)
+        }
+      }
+      // `/files` walks directories. A pathspec can name one file; in that
+      // case fetch its parent and let the scan's pathspec filter siblings
+      // away. Empty directories take the same harmless fallback.
+      if fetched.isEmpty, !root.isEmpty {
+        fetched = try await snapshotItems(api: api, at: sequence, path: parentPath(root))
+      }
+      for item in fetched where seen.insert(item.path).inserted {
+        items.append(item)
+      }
+    }
+    let folders = Self.makeSnapshot(items)
+    partialSnapshots[key] = folders
+    return folders
+  }
+
+  /// The normalized, non-overlapping repository directories a scan limited
+  /// to `rawSpecs` needs, intersected with this workspace's prefix. An
+  /// ancestor of the prefix means the whole workspace prefix; a sibling
+  /// contributes nothing. The workspace prefix itself is the full snapshot.
+  private func scanRoots(for rawSpecs: [String]) -> [String] {
+    let specs = rawSpecs.map {
+      $0.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+    }.filter { !$0.isEmpty }
+    if specs.isEmpty { return [prefix] }
+    var roots: [String] = []
+    for spec in specs {
+      let root: String?
+      if prefix.isEmpty {
+        root = spec
+      } else if spec == prefix || spec.hasPrefix(prefix + "/") {
+        root = spec
+      } else if prefix.hasPrefix(spec + "/") {
+        root = prefix
+      } else {
+        root = nil
+      }
+      guard let root else { continue }
+      if roots.contains(where: { $0 == root || root.hasPrefix($0 + "/") }) {
+        continue
+      }
+      roots.removeAll { existing in
+        existing.hasPrefix(root + "/")
+      }
+      if !roots.contains(root) { roots.append(root) }
+    }
+    return roots.sorted()
+  }
+
+  /// One immutable `/files` answer, from disk when this daemon or an
+  /// earlier one has already fetched it.
+  private func snapshotItems(
+    api: any WorkspaceApi, at sequence: UInt64, path: String
+  ) async throws -> [SnapshotFile] {
+    if let cached = store.loadSnapshot(
+      repo: repo, sequence: sequence, prefix: path)
+    {
+      return cached.items
+    }
+    let fetched: [SnapshotFile]
+    if let older = store.newestSnapshot(repo: repo, before: sequence, prefix: path) {
+      // A sync moves the base a few landings ahead: what changed in between
+      // is small, the whole list is not.
+      fetched = try await carriedForward(older, to: sequence, path: path, api: api)
+    } else {
+      fetched = try await listedFiles(api: api, at: sequence, path: path)
+    }
+    do {
+      try store.saveSnapshot(
+        SnapshotDocument(sequence: sequence, items: fetched),
+        repo: repo, sequence: sequence, prefix: path)
+    } catch {
+      // The cache is a shortcut only; a failed write just means the
+      // next daemon asks the server again — Rust ignores the same
+      // write errors.
+    }
+    return fetched
+  }
+
+  /// Every file under `path` at `sequence`, in pages of `/files`.
+  private func listedFiles(
+    api: any WorkspaceApi, at sequence: UInt64, path: String
+  ) async throws -> [SnapshotFile] {
+    var fetched: [SnapshotFile] = []
+    var after: String? = nil
+    repeat {
+      var request =
+        "/repos/\(percentEncode(repo))/files?at=\(sequence)&path=\(percentEncode(path))"
+        + "&limit=\(Self.filesPageSize)"
+      if let after { request += "&after=\(percentEncode(after))" }
+      let answer = try await api.get(request)
+      guard let rows = answer["items"]?.array else {
+        throw ClientError("the files answer is malformed")
+      }
+      fetched.reserveCapacity(fetched.count + rows.count)
+      for row in rows {
+        guard let item = SnapshotFile(json: row), isBlobId(item.blob), !item.path.isEmpty else {
+          throw ClientError("a files row is malformed")
+        }
+        fetched.append(item)
+      }
+      after = answer["next"]?.string
+    } while after != nil
+    return fetched
+  }
+
+  /// Files per `/files` page: large enough that a monorepo lists in a few
+  /// dozen requests, small enough that no single answer is heavy.
+  static let filesPageSize = 20_000
+
+  /// `older`'s files moved to `sequence` by the `/changes` between them.
+  private func carriedForward(
+    _ older: SnapshotDocument, to sequence: UInt64, path: String, api: any WorkspaceApi
+  ) async throws -> [SnapshotFile] {
+    let answer = try await api.get(
+      "/repos/\(percentEncode(repo))/changes?from=\(older.sequence)&to=\(sequence)"
+        + "&path=\(percentEncode(path))")
+    guard let rows = answer["items"]?.array else {
+      throw ClientError("the changes answer is malformed")
+    }
+    var byPath = Dictionary(
+      older.items.map { ($0.path, $0) }, uniquingKeysWith: { _, last in last })
+    for row in rows {
+      guard let changed = row["path"]?.string, !changed.isEmpty else {
+        throw ClientError("a changes row is malformed")
+      }
+      guard let blob = row["after"]?.string else {
+        byPath.removeValue(forKey: changed)
+        continue
+      }
+      guard isBlobId(blob) else { throw ClientError("a changes row is malformed") }
+      byPath[changed] = SnapshotFile(
+        path: changed, blob: blob, executable: row["executable"]?.boolean ?? false,
+        size: row["size"]?.unsignedInteger, link: row["link"]?.boolean ?? false)
+    }
+    return byPath.values.sorted { $0.path < $1.path }
+  }
+
+  /// Build the by-directory snapshot shape from flat `/files` rows.
+  private nonisolated static func makeSnapshot(_ items: [SnapshotFile]) -> Snapshot {
+    Snapshot(items: items)
+  }
+
+  /// The parent of a repository path; root's parent is root.
+  private nonisolated func parentPath(_ path: String) -> String {
+    guard let slash = path.lastIndex(of: "/") else { return "" }
+    return String(path[..<slash])
+  }
+
+  /// The entry at `path`, if this workspace shows one there — Rust
+  /// `View::entry`.
+  ///
+  /// One parent listing answers it. Listings are cached by folder, so even
+  /// a push touching many files pays for the folders it touches rather than
+  /// reading the whole repository into a snapshot first.
+  public func entry(
+    api: any WorkspaceApi, at sequence: UInt64, path: String
+  ) async throws -> ViewEntry? {
+    let (directory, name) = Self.split(path)
+    return try await list(api: api, at: sequence, directory: directory)
+      .first(where: { $0.name == name })
+  }
+
+  /// `entry(api:at:path:)` under the label the daemon port assumed.
+  public func entry(
+    api: any WorkspaceApi, base sequence: UInt64, path: String
+  ) async throws -> ViewEntry? {
+    try await entry(api: api, at: sequence, path: path)
+  }
+
+  /// Whether this workspace shows a file or folder at `path` at
+  /// `sequence` — Rust `View::exists`.
+  public func exists(
+    api: any WorkspaceApi, at sequence: UInt64, path: String
+  ) async throws -> Bool {
+    let (directory, name) = Self.split(path)
+    return try await list(api: api, at: sequence, directory: directory)
+      .contains(where: { $0.name == name })
+  }
+
+  /// Every file under `directory` at `sequence` that this workspace
+  /// shows, from the snapshot of that folder alone: one request however
+  /// deep the folder is, and never the whole repository's file list for one
+  /// folder of it — Rust `View::files_under`.
+  public func filesUnder(
+    api: any WorkspaceApi, at sequence: UInt64, directory: String
+  ) async throws -> [(path: String, entry: ViewEntry)] {
+    let start = directory.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+    // A pathspec may name one file rather than a folder: it is the only
+    // file under itself. One cached parent listing answers that.
+    if !start.isEmpty, let file = try await entry(api: api, at: sequence, path: start),
+      !file.isDirectory
+    {
+      return [(start, file)]
+    }
+    let folders = try await snapshot(api: api, at: sequence, only: [start])
+    var files: [(path: String, entry: ViewEntry)] = []
+    var stack = [start]
+    while let current = stack.popLast() {
+      for entry in folders[current] ?? [] {
+        let path = join(current, entry.name)
+        if entry.isDirectory {
+          stack.append(path)
+        } else {
+          files.append((path, entry))
+        }
+      }
+    }
+    files.sort { $0.path < $1.path }
+    return files
+  }
+
+  /// A path's folder and name; a top-level path is in the folder `""` —
+  /// Rust `split`.
+  static func split(_ path: String) -> (directory: String, name: String) {
+    guard let slash = path.lastIndex(of: "/") else { return ("", path) }
+    return (String(path[..<slash]), String(path[path.index(after: slash)...]))
+  }
+}
+
+/// `SnapshotFile` from the server's `/files` item.
+extension SnapshotFile {
+  init?(json: JSONValue) {
+    guard let path = json["path"]?.string,
+      let blob = json["blob"]?.string,
+      let executable = json["executable"]?.boolean
+    else { return nil }
+    let sizeValue = json["size"]
+    guard sizeValue == nil || sizeValue == .null || sizeValue?.unsignedInteger != nil else {
+      return nil
+    }
+    self.init(
+      path: path,
+      blob: blob,
+      executable: executable,
+      size: sizeValue?.unsignedInteger,
+      link: json["link"]?.boolean ?? false)
+  }
+}

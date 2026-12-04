@@ -74,6 +74,28 @@ so the same source binds to K frameworks under the KiOS toolchain and to
 Apple's frameworks under plain SwiftPM — builds go through `kcode`
 (`apps/kcode`), never around it.
 
+## Internal and external targets
+
+For packages outside `kios/` that will be open source, use
+`ExternalFramework`, `ExternalUI`, and `ExternalApp` as applicable.
+Use `InternalFramework`, `InternalUI`, and `InternalApp` for the
+internal equivalents. Keep the project name before the role in globally
+named Swift modules.
+
+Give the external variant its own `<project>-external` package root.
+Include its build manifests, sources, tests, and resources there. Publish
+only that root and the approved public dependencies it needs. Internal
+targets can import internal and external modules. External targets can
+import platform modules, approved open-source dependencies, and external
+modules. Validate that build from a checkout containing only the public
+source and dependencies.
+
+For apps with both variants, use separate app targets and entry points.
+Put shared implementation that can be published in the external framework
+or UI target. Keep private resources and configuration in the internal
+target. GitHub builds the Cairn client on Linux; build its macOS extension
+locally.
+
 ## Building and testing through the queue
 
 On a shared build machine every compile and test run goes through the

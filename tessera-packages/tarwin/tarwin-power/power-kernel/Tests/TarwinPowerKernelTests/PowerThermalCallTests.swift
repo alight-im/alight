@@ -147,9 +147,13 @@ final class PowerThermalCallTests: XCTestCase {
       XCTAssertEqual(enforcement?.frequencyEnforced, true)
     }
     XCTAssertEqual(
-      Array(host.read { $0.thermalSteps }.suffix(4)),
-      [.program(0), .program(1), .enforce(0), .enforce(1)],
-      "frequency is programmed everywhere before class enforcement begins")
+      Array(host.read { $0.thermalSteps }.suffix(5)),
+      [.program(0), .program(1), .enforce(0), .enforce(1), .observed],
+      "frequency is programmed everywhere before enforcement, and observation follows both")
+    let observation = host.read { $0.thermalObservations.last }
+    XCTAssertEqual(observation?.evaluation.band, .serious)
+    XCTAssertEqual(observation?.at, host.read { $0.boot })
+    XCTAssertEqual(observation?.infoPublications, host.read { $0.infoPublications })
 
     host.refuseFrequencyActuator = true
     XCTAssertEqual(sample(&service, zone, 95_000), 0)
@@ -358,6 +362,9 @@ final class PowerThermalCallTests: XCTestCase {
     XCTAssertEqual(host.read { $0.firmwareSensorReads.first?.zone }, zone)
     XCTAssertEqual(host.read { $0.firmwareSensorReads.first?.owner }, registered.owner)
     XCTAssertEqual(host.read { $0.programmedMaximums[0] }, 2_000_000_000)
+    let firstObservation = host.read { $0.thermalObservations.last }
+    XCTAssertEqual(firstObservation?.evaluation, first.evaluation)
+    XCTAssertEqual(firstObservation?.at, start)
 
     let secondTime = start + 100_000_000
     host.read { $0.boot = secondTime }
@@ -383,6 +390,9 @@ final class PowerThermalCallTests: XCTestCase {
     XCTAssertEqual(stale.evaluation.band, .critical)
     XCTAssertFalse(stale.evaluation.complete)
     XCTAssertEqual(host.read { $0.programmedMaximums[0] }, 500_000_000)
+    XCTAssertEqual(host.read { $0.thermalObservations.count }, 4)
+    XCTAssertEqual(host.read { $0.thermalObservations.last?.evaluation }, stale.evaluation)
+    XCTAssertEqual(host.read { $0.thermalObservations.last?.at }, staleTime)
 
     XCTAssertEqual(
       host.thermal.pointee.remove(owner: registered.owner - 1, zone: zone, machine: host.machine),

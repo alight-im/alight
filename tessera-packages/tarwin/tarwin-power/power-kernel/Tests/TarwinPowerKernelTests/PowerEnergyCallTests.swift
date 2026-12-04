@@ -159,6 +159,38 @@ final class PowerEnergyCallTests: XCTestCase {
     XCTAssertEqual(remaining?.count, 19)
   }
 
+  func testAttributionStorageOfTheWrongCapacityIsRefused() {
+    func rejected(accountCount: Int, koidCount: Int) -> Bool {
+      let accounts = UnsafeMutableBufferPointer<EnergyAccountSlot>.allocate(
+        capacity: accountCount)
+      let cpus = UnsafeMutableBufferPointer<EnergyCPUSlot>.allocate(capacity: 1)
+      let counters = UnsafeMutableBufferPointer<EnergyCounterSlot>.allocate(capacity: 1)
+      let koids = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: koidCount)
+      accounts.initialize(repeating: EnergyAccountSlot())
+      cpus.initialize(repeating: EnergyCPUSlot())
+      counters.initialize(repeating: EnergyCounterSlot())
+      koids.initialize(repeating: 0)
+      defer {
+        accounts.deallocate()
+        cpus.deallocate()
+        counters.deallocate()
+        koids.deallocate()
+      }
+      guard
+        let ledger = EnergyLedger(
+          id: 9, accounts: accounts, cpus: cpus, counters: counters)
+      else {
+        XCTFail("fresh energy slots were rejected")
+        return false
+      }
+      return KernelEnergyState(ledger: ledger, koids: koids) == nil
+    }
+
+    XCTAssertEqual(
+      [rejected(accountCount: 2, koidCount: 1), rejected(accountCount: 2, koidCount: 3)],
+      [true, true])
+  }
+
   func testAClosedAccountAnswersItsFinalSummaryExactlyOnce() {
     let host = Host(userWords: 512)
     var service = fixture(host)
