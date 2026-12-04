@@ -5438,6 +5438,39 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
 
 ### §13 Virtual memory — Mechanism
 
+- Since MM-221 a native composition exists for Memory objects and the
+  Memory calls: `TarwinMemoryKernel` (`tarwin-mm/memory-kernel`).
+  `KernelMemoryContext` conforms to `MemoryCallContext` over
+  `KernelCallContext`, `KernelMemoryCalls` is the `CallProvider` a kernel
+  registers, and `KernelMemorySpace` holds the object headers, the table
+  of address spaces and the index of which address spaces map an object,
+  behind one sleeping memory lock. Tests
+  `tarwin-mm/memory-kernel/Tests/TarwinMemoryKernelTests/MemorySpaceTests.swift`
+  (objects through handles of two processes, last close, a mapping
+  outliving its handle, resize refused under another process's mapping,
+  an ended process's address space, stale address-space names, the
+  entitlement and entropy boundaries, four threads against the lock) and
+  `MemorySpaceBenchmarkTests.swift`; `check-embedded.sh` compiles it
+  without allocations for the three targets. **Gaps:** no image links it
+  (`tessera/build/tarwin-kernel` has no `MemoryCallMachine`); no machine
+  supplies file backing, the pressure thread or reclamation waits
+  through it; one lock serializes every Memory call and every fault.
+- Since MM-222 that composition publishes, settles and revokes user
+  translations: `KernelMemorySpace.pageFault` resolves a fault under the
+  memory lock and publishes through `KernelAddressTranslations`
+  (`KernelTranslationSpace` over `UserTranslations`, one table memory
+  per address-space slot); unmap, protect, decommit, snapshots, a
+  copy-on-write frame replacement (write fault, `Memory.write`, device
+  pin), reclamation and teardown revoke
+  through it, in every address space that maps the object. Tests
+  `tarwin-mm/memory-kernel/Tests/TarwinMemoryKernelTests/TranslationTests.swift`
+  and two benchmarks in `MemorySpaceBenchmarkTests.swift`. **Gaps:** no
+  machine entry calls `pageFault` (no image links the composition); no driver
+  package pins through `KernelMemorySpace.pinObject` yet (they pin
+  through `MemoryComposition.pinObject`, which revokes nothing);
+  large-page publication
+  through this composition has no test; the pressure thread does not
+  yet call `KernelMemorySpace.reclaimStep`.
 - Corrected at 2524 (TW-032): §13.3 and §25.4 now state that creating a
   `Contiguous` object and setting a cache policy require `tessera.driver`
   and fail with `NotEntitled` without it. That is what
@@ -5578,8 +5611,9 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   default `hint` reaches the kernel's handlers and is placed).
   `HostedMemoryCallContext`
   (`tessera/build/tarwin-hosted/Sources/TarwindKernel/MemoryObjects.swift:131`)
-  does not implement `drawPlacementEntropy`, and the bare-metal kernel has
-  no `MemoryCallContext` conformer; against the hosted kernel LibTessera's
+  does not implement `drawPlacementEntropy`; the native conformer
+  (`KernelMemoryContext`, MM-221) takes the draw from its
+  `MemoryCallMachine`, which no image implements yet; against the hosted kernel LibTessera's
   default `hint` 0 and `Thread.spawn` still fail.
   Images have their own draw (`ImagePlacementSpace`, Appendix A). The GPU
   row (24 bits) is drawn by `GpuAddressReservations.reserve`
@@ -9706,8 +9740,9 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     file. Tests `trfs/kernel/Tests/TRFSKernelTests/FileMemoryTests.swift`
     (File calls and faults over one mounted volume),
     `FileMemoryBenchmarkTests.swift` (16 against 65,536 mapped versions).
-    **Gaps:** no image composes it: no `MemoryCallContext` conformer
-    calls `acquireFileMemory`, and no machine implements
+    **Gaps:** no image composes it: the native `MemoryCallContext`
+    conformer (MM-221) forwards file backing to its `MemoryCallMachine`,
+    and no machine answers it with `acquireFileMemory`, and no machine implements
     `flushFileMemory` (write-protect, then `TrfsFilePager.flush`) or
     `FileFrames` outside the tests. A write mapping and File calls that
     change the same file are not page-coherent: the mapping keeps the
@@ -17501,7 +17536,7 @@ packages, `tvmm`, `libtessera` and `tarboot` are left out.
 | `tarwin-image` | 1 (1 in the linked kernel) | — | — | — |
 | `tarwin-ipc` | 17 | `PortCallMachine`, `PortWaitUserOutput`, `SignalCaller`, `SignalPorts` | `TimerCaller` | `ChannelCallCaller`, `PortRingAsyncCallBackend`, `RingChannelCallLookup`, `RingChannelCallWake`, `RingChannelEvents`, `RingChannelLookup`, `RingChannelResponseLookup`, `RingChannelResponsePorts`, `RingChannelResponseTarget`, `RingPollMachine`, `RingSubmissionMemory`, `ServiceCallMachine` |
 | `tarwin-loader` | 1 | — | — | `CPUFeatureByteProvider`, `ConfirmedW0Store`, `ImageInstanceMemory` |
-| `tarwin-mm` | 2 | `MemoryPressureMachine` | `MemoryCallContext` | `ReclamationWaitMachine` |
+| `tarwin-mm` | 3 (`MemoryCallContext` by `KernelMemoryContext` in `tarwin-mm/memory-kernel`, MM-221, translations MM-222) | `MemoryPressureMachine` | — | `MemoryCallMachine`, `ReclamationWaitMachine` |
 | `tarwin-net` | — | — | `EndpointCallContext` | `StreamShutdownContext` |
 | `tarwin-panic` | 4 | `WatchdogRegisterIO` | — | `DiagnosticSink`, `DiagnosticSource`, `EraseDevice` |
 | `tarwin-power` | 1 | — | — | `DeviceManagerLink`, `PowerCallHost`, `PowerCallUserMemory` |

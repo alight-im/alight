@@ -351,6 +351,17 @@ extension MemoryComposition {
   public func reclaimStep(
     device: SwapDeviceClass, coldThreshold: UInt8
   ) -> ReclaimMechanism? {
+    reclaimStep(device: device, coldThreshold: coldThreshold, revokeTranslations: { _, _ in true })
+  }
+
+  /// The step of a kernel whose pages are published in translation tables:
+  /// `revokeTranslations` takes the translations of a page, in every address
+  /// space, before its frame is taken (section 13.6). A page it refuses is
+  /// passed over.
+  // Invariant: as for the step above.
+  public func reclaimStep(
+    device: SwapDeviceClass, coldThreshold: UInt8, revokeTranslations: PageTranslationRevoke
+  ) -> ReclaimMechanism? {
     guard let providers = backingProviders else { return nil }
     return unsafe objects.reclaimStep(
       compressedPool: &providers.compressedPool.pointee,
@@ -361,6 +372,6 @@ extension MemoryComposition {
       swapOutput: providers.swapOutput,
       nonceScratch: providers.nonceScratch,
       table: &providers.matchTable.pointee,
-      unpinFilePage: providers.unpinFilePage)
+      unpinFilePage: providers.unpinFilePage, revokeTranslations: revokeTranslations)
   }
 }

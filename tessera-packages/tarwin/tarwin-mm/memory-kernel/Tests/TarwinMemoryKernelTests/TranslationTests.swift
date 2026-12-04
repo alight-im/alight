@@ -1,0 +1,335 @@
+import Foundation
+import TarwinABI
+import TarwinMM
+import TarwinMemoryKernel
+import TarwinSyscall
+import XCTest
+
+/// Page faults and the translations they publish (Tarwin sections 13.5 and
+/// 13.6), through the tables of each process: what a processor would load
+/// through a translation is read from the frame the translation names.
+final class TranslationTests: XCTestCase {
+  private let base: UInt64 = 0x800_0040_0000
+  private let page: UInt64 = 4096
+
+  private func slice(_ client: inout Client, _ object: UInt64, pages: UInt64, snapshot: Bool)
+    -> UInt64
+  {
+    let made = client.memory.call(
+      TarwinCall.memorySlice, [object, 0, pages * page, snapshot ? 1 : 0])
+    XCTAssertEqual(made.status, 0)
+    return made.first
+  }
+
+  /// Store a word the way a processor that holds a writable translation
+  /// does: straight into the frame.
+  private func store(_ host: Host, _ leaf: TranslationLeaf, _ value: UInt64) {
+    XCTAssertTrue(leaf.writable)
+    host.frameBytes.storeBytes(
+      of: value, toByteOffset: Int(leaf.physical - Host.frameBase), as: UInt64.self)
+  }
+
+  func testAFaultPublishesThePageTheObjectHolds() {
+    let host = Host()
+    var client = Client(host)
+    let object = client.create(pages: 2).first
+    XCTAssertEqual(client.write(object, offset: page, [7]), 0)
+    XCTAssertEqual(client.map(object, pages: 2, at: base).status, 0)
+    // Nothing is published before the page is touched.
+    XCTAssertNil(host.translation(client.process, base + page))
+    XCTAssertEqual(host.fault(client.process, base + page + 24), .resume)
+    guard let leaf = host.translation(client.process, base + page) else {
+      return XCTFail("the fault published nothing")
+    }
+    XCTAssertEqual(host.load(leaf), 7)
+    // Only the page that faulted.
+    XCTAssertNil(host.translation(client.process, base))
+  }
+
+  func testAStoreThroughATranslationIsReadThroughTheHandle() {
+    let host = Host()
+    var client = Client(host)
+    let object = client.create(pages: 1).first
+    XCTAssertEqual(client.map(object, pages: 1, at: base).status, 0)
+    XCTAssertEqual(host.fault(client.process, base, .write), .resume)
+    guard let leaf = host.translation(client.process, base) else {
+      return XCTFail("the fault published nothing")
+    }
+    store(host, leaf, 31)
+    XCTAssertEqual(client.read(object, count: 1), [31])
+  }
+
+  func testAFaultNoMappingCoversIsNotResolved() {
+    let host = Host()
+    let client = Client(host)
+    guard case .exception(let exception) = host.fault(client.process, base) else {
+      return XCTFail("a fault outside every mapping was resolved")
+    }
+    XCTAssertEqual(exception.kind, .pageNotMapped)
+    XCTAssertEqual(exception.address, base)
+    // A user copy resumes at its fixup; nothing is delivered.
+    guard case .copyFault = host.fault(client.process, base, origin: .kernelUserCopy) else {
+      return XCTFail("a copy's fault was not returned to the copy")
+    }
+    // Kernel code outside a copy routine never touches user memory.
+    XCTAssertEqual(
+      host.fault(client.process, base, origin: .kernel),
+      .kernelPanic(.userAddressOutsideCopy))
+    XCTAssertNil(host.translation(client.process, base))
+  }
+
+  func testAProcessWithoutAnAddressSpaceFaults() {
+    let host = Host()
+    let client = Client(host, addressSpace: false)
+    guard case .exception = host.fault(client.process, base) else {
+      return XCTFail("a fault without an address space was resolved")
+    }
+  }
+
+  func testAReadOnlyMappingIsNeverPublishedWritable() {
+    let host = Host()
+    var client = Client(host)
+    let object = client.create(pages: 1).first
+    XCTAssertEqual(client.map(object, pages: 1, protection: Client.read, at: base).status, 0)
+    guard case .exception(let exception) = host.fault(client.process, base, .write) else {
+      return XCTFail("a write to a read-only mapping was resolved")
+    }
+    XCTAssertEqual(exception.kind, .permission)
+    XCTAssertEqual(host.fault(client.process, base), .resume)
+    XCTAssertEqual(host.translation(client.process, base)?.writable, false)
+  }
+
+  func testUnmappingTakesTheTranslationFromTheTablesAndTheProcessors() {
+    let host = Host()
+    var client = Client(host)
+    let object = client.create(pages: 2).first
+    XCTAssertEqual(client.map(object, pages: 2, at: base).status, 0)
+    XCTAssertEqual(host.fault(client.process, base), .resume)
+    XCTAssertEqual(host.fault(client.process, base + page), .resume)
+    host.tableFrames.forgetInvalidations()
+    XCTAssertEqual(client.unmap(base, pages: 1), 0)
+    XCTAssertNil(host.translation(client.process, base))
+    // The page beside it is still mapped and still published.
+    XCTAssertNotNil(host.translation(client.process, base + page))
+    // Every processor was told about the page that went.
+    XCTAssertTrue(
+      host.tableFrames.invalidations.contains {
+        $0.base <= base && base + page <= $0.base + $0.size
+      })
+    // A later access faults, and is not resolved.
+    guard case .exception = host.fault(client.process, base) else {
+      return XCTFail("an unmapped page was published again")
+    }
+  }
+
+  func testASnapshotIsNotChangedThroughATranslationPublishedBeforeIt() {
+    let host = Host()
+    var client = Client(host)
+    let object = client.create(pages: 1).first
+    XCTAssertEqual(client.write(object, [5]), 0)
+    XCTAssertEqual(client.map(object, pages: 1, at: base).status, 0)
+    XCTAssertEqual(host.fault(client.process, base, .write), .resume)
+    XCTAssertEqual(host.translation(client.process, base)?.writable, true)
+    let snapshot = slice(&client, object, pages: 1, snapshot: true)
+    // The frame is shared now: no translation may write it.
+    XCTAssertNotEqual(host.translation(client.process, base)?.writable, true)
+    // The next store faults and gets a frame of its own.
+    XCTAssertEqual(host.fault(client.process, base, .write, cause: .permission), .resume)
+    guard let leaf = host.translation(client.process, base) else {
+      return XCTFail("the write fault published nothing")
+    }
+    XCTAssertEqual(host.load(leaf), 5)
+    store(host, leaf, 99)
+    XCTAssertEqual(client.read(snapshot, count: 1), [5])
+    XCTAssertEqual(client.read(object, count: 1), [99])
+  }
+
+  func testAPrivateMappingIsNotChangedThroughATranslationPublishedBeforeIt() {
+    let host = Host()
+    var first = Client(host)
+    var second = Client(host)
+    let object = first.create(pages: 1).first
+    let shared = second.receive(object, from: &first)
+    XCTAssertEqual(first.write(object, [5]), 0)
+    XCTAssertEqual(first.map(object, pages: 1, at: base).status, 0)
+    XCTAssertEqual(host.fault(first.process, base, .write), .resume)
+    // Another process maps the object privately: it holds what the object
+    // held then, whatever the first process stores afterwards.
+    XCTAssertEqual(
+      second.map(shared, pages: 1, at: base, options: MemoryCallConstants.mapPrivate).status, 0)
+    XCTAssertNotEqual(host.translation(first.process, base)?.writable, true)
+    XCTAssertEqual(host.fault(first.process, base, .write, cause: .permission), .resume)
+    guard let leaf = host.translation(first.process, base) else {
+      return XCTFail("the write fault published nothing")
+    }
+    store(host, leaf, 99)
+    XCTAssertEqual(host.fault(second.process, base), .resume)
+    XCTAssertEqual(host.translation(second.process, base).map(host.load), 5)
+  }
+
+  func testEveryMappingOfAnObjectSeesAWriteThatCopiedAFrame() {
+    let host = Host()
+    var first = Client(host)
+    var second = Client(host)
+    let object = first.create(pages: 1).first
+    let shared = second.receive(object, from: &first)
+    XCTAssertEqual(first.write(object, [5]), 0)
+    XCTAssertEqual(first.map(object, pages: 1, at: base).status, 0)
+    XCTAssertEqual(second.map(shared, pages: 1, at: base + 16 * page).status, 0)
+    _ = slice(&first, object, pages: 1, snapshot: true)
+    // Both read the frame the object shares with its snapshot.
+    XCTAssertEqual(host.fault(first.process, base), .resume)
+    XCTAssertEqual(host.fault(second.process, base + 16 * page), .resume)
+    // The first process writes: the object's page moves to a new frame.
+    XCTAssertEqual(host.fault(first.process, base, .write, cause: .permission), .resume)
+    guard let leaf = host.translation(first.process, base) else {
+      return XCTFail("the write fault published nothing")
+    }
+    store(host, leaf, 99)
+    // The second process may not go on reading the old one.
+    if let stale = host.translation(second.process, base + 16 * page) {
+      XCTAssertEqual(host.load(stale), 99)
+    }
+    XCTAssertEqual(host.fault(second.process, base + 16 * page), .resume)
+    XCTAssertEqual(host.translation(second.process, base + 16 * page).map(host.load), 99)
+  }
+
+  func testAWriteThroughTheHandleIsSeenThroughEveryTranslation() {
+    let host = Host()
+    var client = Client(host)
+    let object = client.create(pages: 1).first
+    XCTAssertEqual(client.write(object, [5]), 0)
+    XCTAssertEqual(client.map(object, pages: 1, at: base).status, 0)
+    let snapshot = slice(&client, object, pages: 1, snapshot: true)
+    XCTAssertEqual(host.fault(client.process, base), .resume)
+    XCTAssertEqual(client.write(object, [77]), 0)
+    if let stale = host.translation(client.process, base) {
+      XCTAssertEqual(host.load(stale), 77)
+    }
+    XCTAssertEqual(host.fault(client.process, base), .resume)
+    XCTAssertEqual(host.translation(client.process, base).map(host.load), 77)
+    XCTAssertEqual(client.read(snapshot, count: 1), [5])
+  }
+
+  func testADeviceWritesTheFrameTheTranslationNamesAfterAPin() {
+    let host = Host()
+    var client = Client(host)
+    let object = client.create(pages: 1).first
+    XCTAssertEqual(client.write(object, [5]), 0)
+    XCTAssertEqual(client.map(object, pages: 1, at: base).status, 0)
+    let snapshot = slice(&client, object, pages: 1, snapshot: true)
+    XCTAssertEqual(host.fault(client.process, base), .resume)
+    guard let map = client.process.pointee.initialMap,
+      let mapped = host.memory.pointee.mappedPage(at: base, in: map)
+    else { return XCTFail("the mapping was not found") }
+    // The pin gives the page a frame of its own, which the device writes.
+    XCTAssertTrue(
+      host.memory.pointee.pinObject(
+        mapped.object, pageRange: mapped.page..<mapped.page + 1, translations: host.translations))
+    XCTAssertNil(host.translation(client.process, base))
+    XCTAssertEqual(host.fault(client.process, base, .write), .resume)
+    guard let leaf = host.translation(client.process, base) else {
+      return XCTFail("the fault published nothing")
+    }
+    store(host, leaf, 99)
+    XCTAssertEqual(client.read(object, count: 1), [99])
+    XCTAssertEqual(client.read(snapshot, count: 1), [5])
+    XCTAssertNil(host.memory.pointee.mappedPage(at: base + page, in: map))
+  }
+
+  func testDecommittingTakesThePageFromEveryAddressSpace() {
+    let host = Host()
+    var first = Client(host)
+    var second = Client(host)
+    let object = first.create(pages: 1).first
+    let shared = second.receive(object, from: &first)
+    XCTAssertEqual(first.write(object, [5]), 0)
+    XCTAssertEqual(first.map(object, pages: 1, at: base).status, 0)
+    XCTAssertEqual(second.map(shared, pages: 1, at: base).status, 0)
+    XCTAssertEqual(host.fault(first.process, base), .resume)
+    XCTAssertEqual(host.fault(second.process, base), .resume)
+    XCTAssertEqual(first.memory.call(TarwinCall.memoryDecommit, [base, page]).status, 0)
+    XCTAssertNil(host.translation(first.process, base))
+    XCTAssertNil(host.translation(second.process, base))
+    // The page reads as zero from then on, in both.
+    XCTAssertEqual(host.fault(second.process, base), .resume)
+    XCTAssertEqual(host.translation(second.process, base).map(host.load), 0)
+  }
+
+  func testReclaimingAPageTakesItsTranslationsFirst() {
+    let host = Host()
+    var client = Client(host)
+    let object = client.create(pages: 1).first
+    XCTAssertEqual(client.write(object, [5]), 0)
+    XCTAssertEqual(client.map(object, pages: 1, at: base).status, 0)
+    XCTAssertEqual(host.fault(client.process, base), .resume)
+    // Under pressure every page is a candidate, however recently used.
+    var reclaimed = false
+    for _ in 0..<8 where host.translation(client.process, base) != nil {
+      guard
+        let step = host.memory.pointee.reclaimStep(
+          device: .laptop, coldThreshold: .max, translations: host.translations)
+      else { return XCTFail("the composition owns no backing") }
+      if step == .exhausted { break }
+      reclaimed = true
+    }
+    guard reclaimed else { return XCTFail("nothing was reclaimed") }
+    // The frame was taken, so nothing may still translate to it.
+    XCTAssertNil(host.translation(client.process, base))
+    // The page comes back with what it held.
+    XCTAssertEqual(host.fault(client.process, base), .resume)
+    XCTAssertEqual(host.translation(client.process, base).map(host.load), 5)
+  }
+
+  func testAnEndedProcesssTablesGoBack() {
+    let host = Host()
+    let before = host.tableFrames.outstanding
+    var client = Client(host)
+    let object = client.create(pages: 2).first
+    XCTAssertEqual(client.map(object, pages: 2, at: base).status, 0)
+    XCTAssertEqual(host.fault(client.process, base), .resume)
+    XCTAssertGreaterThan(host.tableFrames.outstanding, before)
+    host.tableFrames.forgetInvalidations()
+    client.exit()
+    host.tick()
+    XCTAssertEqual(host.tableFrames.outstanding, before)
+    XCTAssertEqual(host.detachedTables, 1)
+    // No processor keeps anything of the address space, tables included.
+    XCTAssertTrue(host.tableFrames.invalidations.contains { $0.tables && $0.base <= base })
+    // The slot serves the next process, with tables of its own.
+    var next = Client(host)
+    let other = next.create(pages: 1).first
+    XCTAssertEqual(next.map(other, pages: 1, at: base).status, 0)
+    XCTAssertNil(host.translation(next.process, base))
+    XCTAssertEqual(host.fault(next.process, base), .resume)
+    XCTAssertNotNil(host.translation(next.process, base))
+  }
+
+  func testTablesThatRefuseEndTheFaultAndKeepTheMapping() {
+    let host = Host()
+    var client = Client(host)
+    let object = client.create(pages: 1).first
+    XCTAssertEqual(client.map(object, pages: 1, at: base).status, 0)
+    XCTAssertEqual(host.fault(client.process, base), .resume)
+    host.tableFrames.refuseStores = true
+    XCTAssertEqual(host.fault(client.process, base + 0, .write, cause: .permission), .tablesRefused)
+    // A translation that cannot be taken out keeps its mapping: nothing
+    // is released while a processor may still reach it.
+    XCTAssertNotEqual(client.unmap(base, pages: 1), 0)
+    host.tableFrames.refuseStores = false
+    XCTAssertEqual(client.unmap(base, pages: 1), 0)
+    XCTAssertNil(host.translation(client.process, base))
+  }
+
+  func testAKernelThatPublishesNothingResolvesNoFault() {
+    let host = Host(publishes: false)
+    var client = Client(host)
+    let object = client.create(pages: 1).first
+    XCTAssertEqual(client.map(object, pages: 1, at: base).status, 0)
+    XCTAssertEqual(host.fault(client.process, base), .tablesRefused)
+    // Its calls work as before.
+    XCTAssertEqual(client.write(object, [3]), 0)
+    XCTAssertEqual(client.read(object, count: 1), [3])
+    XCTAssertEqual(client.unmap(base, pages: 1), 0)
+  }
+}

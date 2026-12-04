@@ -1,0 +1,225 @@
+import KCore
+import TarwinMM
+
+/// The published translations of a kernel's user address spaces, as the
+/// memory space needs them (Tarwin sections 13.2, 13.5 and 13.6; decision
+/// MM-222). `slot` is the index of a live address space
+/// (`KernelMemorySpace.slot(ofAddressSpace:)`). Every requirement is called
+/// inside `KernelMemorySpace.serialized`; a conformer is a value of pointers
+/// to pinned storage.
+public protocol KernelAddressTranslations {
+  /// Remove every translation of `[base, base + size)` of the address
+  /// space and return when no processor holds one. False: the tables
+  /// refused and nothing may be assumed removed.
+  @_semantics("tarwin.context.any")
+  func remove(slot: Int, base: UInt64, size: UInt64) -> Bool
+  /// Take the write permission off every translation of the range.
+  @_semantics("tarwin.context.any")
+  func revokeWrite(slot: Int, base: UInt64, size: UInt64) -> Bool
+  /// Carry out what the fault entry decided for a fault of the address
+  /// space.
+  @_semantics("tarwin.context.any")
+  func settle(
+    slot: Int, _ outcome: PageFaultOutcome, objects: borrowing MemoryObjectSpace
+  ) -> PageFaultDisposition
+  /// The address space has no mapping left and none of its threads will
+  /// run again: invalidate its whole context and release its tables.
+  @_semantics("tarwin.context.any")
+  func addressSpaceEnded(slot: Int)
+}
+
+/// The translations of a kernel that publishes none: its memory is reached
+/// through `Memory.read` and `Memory.write` only, as on the hosted machine,
+/// where no processor walks a table. Nothing is ever cached, so every
+/// revocation is complete at once; a fault that asks for a page to be
+/// published cannot be satisfied and ends the address space.
+public struct NoAddressTranslations: KernelAddressTranslations {
+  @_semantics("tarwin.context.any")
+  public init() {}
+  @_semantics("tarwin.context.any")
+  public func remove(slot: Int, base: UInt64, size: UInt64) -> Bool { true }
+  @_semantics("tarwin.context.any")
+  public func revokeWrite(slot: Int, base: UInt64, size: UInt64) -> Bool { true }
+  @_semantics("tarwin.context.any")
+  public func settle(
+    slot: Int, _ outcome: PageFaultOutcome, objects: borrowing MemoryObjectSpace
+  ) -> PageFaultDisposition {
+    switch outcome {
+    case .exception(let exception): return .exception(exception)
+    case .copyFault(let exception): return .copyFault(exception)
+    case .waitForMemory: return .waitForMemory
+    case .kernelPanic(let panic): return .kernelPanic(panic)
+    case .publish: return .tablesRefused
+    }
+  }
+  @_semantics("tarwin.context.any")
+  public func addressSpaceEnded(slot: Int) {}
+}
+
+/// One address space's place in a `KernelTranslationSpace`.
+public struct AddressTranslationRecord {
+  static var none: UInt8 { 0 }
+  /// Tables and table memory are in the slot.
+  static var attached: UInt8 { 1 }
+  /// The tables are gone; the table memory waits for `detach`.
+  static var ended: UInt8 { 2 }
+  var state: UInt8 = 0
+  @_semantics("tarwin.context.any")
+  public init() {}
+}
+
+/// The translation tables of every user address space of a kernel: for each
+/// address-space slot of the memory space a `UserTranslations` and the table
+/// memory it edits, which carries that address space's invalidation (its
+/// ASID, PCID or hart set). The composing kernel attaches both when it makes
+/// a process and takes the table memory back when the address space has been
+/// taken down.
+///
+/// Every method is called inside `KernelMemorySpace.serialized`, which makes
+/// the accesses exclusive. Storage is the caller's, pinned for the life of
+/// the kernel. Nothing here allocates.
+@safe
+public struct KernelTranslationSpace<
+  Format: TranslationFormat, Tables: TranslationTableMemory & ~Copyable
+>: @unchecked Sendable {
+  public let format: Format
+  /// Physical address of position 0 of the object space's frame memory.
+  public let frameBase: UInt64
+  private let records: MemorySlab<AddressTranslationRecord>
+  private let translations: MemorySlab<UserTranslations<Format>>
+  private let tables: MemorySlab<Tables>
+
+  /// One element of each buffer for each address-space slot of the memory
+  /// space; `translations` and `tables` are uninitialized.
+  // Invariant: The caller's promise above, taken once.
+  @_semantics("tarwin.context.any")
+  public init?(
+    format: Format, frameBase: UInt64,
+    records: UnsafeMutableBufferPointer<AddressTranslationRecord>,
+    translations: UnsafeMutableBufferPointer<UserTranslations<Format>>,
+    tables: UnsafeMutableBufferPointer<Tables>
+  ) {
+    guard let records = unsafe MemorySlab(records),
+      let translations = unsafe MemorySlab(translations), let tables = unsafe MemorySlab(tables),
+      records.count == translations.count, records.count == tables.count
+    else { return nil }
+    self.format = format
+    self.frameBase = frameBase
+    self.records = records
+    self.translations = translations
+    self.tables = tables
+    for slot in 0..<records.count { records.initialize(slot, to: AddressTranslationRecord()) }
+  }
+
+  private func attached(_ slot: Int) -> Bool {
+    slot >= 0 && slot < records.count && records[slot].state == AddressTranslationRecord.attached
+  }
+
+  /// Give the address space in `slot` its tables, over `tables`; the root
+  /// the processor's root register is given, or nil when the slot already
+  /// has tables or no root table could be had. After a nil for want of a
+  /// root, `detach` returns the table memory. `largePages` is one record
+  /// for each large translation the address space may hold at once.
+  // Invariant: `largePages` is the caller's promise, handed on to the
+  // tables; the slot is uninitialized while its record says `none`.
+  @_semantics("tarwin.context.any")
+  public func attach(
+    slot: Int, tables memory: consuming Tables,
+    largePages: UnsafeMutableBufferPointer<LargePageTranslationSlot>, memoryTagging: Bool
+  ) -> UInt64? {
+    guard slot >= 0, slot < records.count, records[slot].state == AddressTranslationRecord.none
+    else { return nil }
+    tables.initialize(slot, to: memory)
+    guard
+      let made = unsafe UserTranslations(
+        format: format, largePages: largePages, frameBase: frameBase,
+        memoryTagging: memoryTagging, memory: &tables[slot])
+    else {
+      records[slot].state = AddressTranslationRecord.ended
+      return nil
+    }
+    let root = made.root
+    translations.initialize(slot, to: made)
+    records[slot].state = AddressTranslationRecord.attached
+    return root
+  }
+
+  /// Give the root of the address space the kernel's half before the root
+  /// is installed (`UserPageTable.adoptKernelHalf`).
+  @_semantics("tarwin.context.any")
+  public func adoptKernelHalf(slot: Int, entry: (Int) -> UInt64) -> Bool {
+    guard attached(slot) else { return false }
+    return translations[slot].adoptKernelHalf(memory: &tables[slot], entry: entry)
+  }
+
+  /// The root table of the address space, while it has tables.
+  @_semantics("tarwin.context.any")
+  public func root(slot: Int) -> UInt64? { attached(slot) ? translations[slot].root : nil }
+
+  /// Kernel memory the address space's tables take, charged to its process
+  /// (section 13.13).
+  @_semantics("tarwin.context.any")
+  public func tableBytes(slot: Int) -> UInt64 { attached(slot) ? translations[slot].tableBytes : 0 }
+
+  /// What the tables of the address space translate `address` to.
+  @_semantics("tarwin.context.any")
+  public func lookup(slot: Int, _ address: UInt64) -> TranslationLookup? {
+    guard attached(slot) else { return nil }
+    return translations[slot].lookup(address, memory: &tables[slot])
+  }
+
+  /// Borrow the table memory of the address space: its counters, and what
+  /// its invalidator recorded.
+  @_semantics("tarwin.context.any")
+  public func withTables<R>(slot: Int, _ body: (borrowing Tables) -> R) -> R? {
+    guard slot >= 0, slot < records.count, records[slot].state != AddressTranslationRecord.none
+    else { return nil }
+    return body(tables[slot])
+  }
+
+  /// Take back the table memory of an address space whose tables are gone.
+  @_semantics("tarwin.context.any")
+  public func detach(slot: Int) -> Tables? {
+    guard slot >= 0, slot < records.count, records[slot].state == AddressTranslationRecord.ended
+    else { return nil }
+    records[slot].state = AddressTranslationRecord.none
+    return tables.take(slot)
+  }
+}
+
+extension KernelTranslationSpace: KernelAddressTranslations where Tables: ~Copyable {
+  // An address space without tables has published nothing.
+  @_semantics("tarwin.context.any")
+  public func remove(slot: Int, base: UInt64, size: UInt64) -> Bool {
+    guard attached(slot) else { return true }
+    let result = translations[slot].remove(base: base, size: size, memory: &tables[slot])
+    return result == .done || result == .unchanged
+  }
+
+  @_semantics("tarwin.context.any")
+  public func revokeWrite(slot: Int, base: UInt64, size: UInt64) -> Bool {
+    guard attached(slot) else { return true }
+    let result = translations[slot].revokeWrite(base: base, size: size, memory: &tables[slot])
+    return result == .done || result == .unchanged
+  }
+
+  @_semantics("tarwin.context.any")
+  public func settle(
+    slot: Int, _ outcome: PageFaultOutcome, objects: borrowing MemoryObjectSpace
+  ) -> PageFaultDisposition {
+    guard attached(slot) else {
+      return NoAddressTranslations().settle(slot: slot, outcome, objects: objects)
+    }
+    return translations[slot].settle(outcome, objects: objects, memory: &tables[slot])
+  }
+
+  @_semantics("tarwin.context.any")
+  public func addressSpaceEnded(slot: Int) {
+    guard attached(slot) else { return }
+    records[slot].state = AddressTranslationRecord.ended
+    tables[slot].invalidate(base: 0, size: UInt64(1) << UInt64(format.userBits), tables: true)
+    // A table the writer would not unlink stays allocated: it is lost to
+    // the frame source, never handed out while an entry may still name it.
+    _ = translations.take(slot).destroy(memory: &tables[slot])
+  }
+}
