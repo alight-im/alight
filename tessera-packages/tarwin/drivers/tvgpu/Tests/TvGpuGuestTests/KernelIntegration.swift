@@ -118,8 +118,8 @@ final class TvGpuKernelIntegrationTests: XCTestCase {
   /// violation. This is not a booted-guest, physical-scanout or deadline
   /// latency measurement result.
   func testKernelValidatedParavirtualPresentationEndToEnd() {
-    let render = TarwinEntitlement.ember(0)!
-    let performance = TarwinEntitlement.ember(6)!
+    let render = TarwinEntitlement.kmetal(0)!
+    let performance = TarwinEntitlement.kmetal(6)!
     integrationAccounting(
       entitlements: render | performance,
       executableEntitlements: render | performance

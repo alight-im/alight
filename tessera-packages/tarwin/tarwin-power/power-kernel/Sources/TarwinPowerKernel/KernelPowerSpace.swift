@@ -148,6 +148,17 @@ public protocol PowerCallMachine: CallMachine {
       -> ShutdownResult
   ) -> ShutdownResult
 
+  /// Continue the rollback of a refused shutdown. The implementation yields
+  /// the same pinned controller and device-resume closure as
+  /// `powerShutdown`; `run` is the policy's recovery operation, executed with
+  /// the power-policy lock held. The platform primitive is never part of
+  /// recovery: it ran only in the transition whose refusal is being undone.
+  /// A machine that cannot reach its controller answers `.recovering`, the
+  /// truthful degraded state, never a pretense that rollback completed.
+  func powerShutdownRecovery(
+    run: (inout SystemShutdown, (Int) -> Bool) -> ShutdownResult
+  ) -> ShutdownResult
+
   /// Visit the composition's pinned sleep controller, or answer nil when the
   /// machine has no sleep composition. Called with the power-policy lock and
   /// the power lock held; the body is the whole synchronous cycle and never
@@ -227,6 +238,15 @@ extension PowerCallMachine {
       -> ShutdownResult
   ) -> ShutdownResult {
     .finished(.platformRefused)
+  }
+
+  /// Fail closed as still degraded until a composition can reach its pinned
+  /// shutdown controller. Recovery is retried; it is never answered as done
+  /// while the device prefix may still be suspended.
+  public func powerShutdownRecovery(
+    run: (inout SystemShutdown, (Int) -> Bool) -> ShutdownResult
+  ) -> ShutdownResult {
+    .recovering
   }
 }
 

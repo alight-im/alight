@@ -1883,6 +1883,49 @@ Appendix B format is three cells; see section 38. No status word changed
 and no text of the specification was changed. Changes 13195 and later
 remain for the next round.
 
+Audited at main sequence 13327 (round 88). The round folds the Tarwin
+changes of 13195 to 13327 after round 87, excluding this audit's own
+change at 13325. Every landed entry of the interval was listed; entries
+outside the kernel tree were checked by path and title. Folded: 13202
+(LT-056, the LibTessera-native WorkInterval surface; sections 12 and 31),
+13206, 13284 and 13306 (selective end-to-end snapshots and documented QEMU
+minimums; section 34), 13234 and 13286 (late fused service-reply and
+control-page message-area test evidence; section 16), 13243 (SE-066,
+detailed protected boot-resource creation; sections 9 and 25), 13247
+(AR-068, the rv64 Zkr entropy fill; section 5), 13253 (kernel-profile TCP
+state snapshots; section 21), 13262 (DV-131, validated virtio-net checksum
+seeds; section 21), 13267 (TS-153, SMP probe composition of the section
+12.11 meters; sections 12 and 34), 13270 (invariant comments on two unsafe
+handle-table reads; section 8), 13273 (ST-078, server-originated file watch
+events; section 20), 13285 (LT-057, the LibTessera-native `Power.sleep`
+surface; sections 26 and 31), 13294 (PW-118, wake-source arming through the
+kernel space; section 26) and 13314 (restoration of central rows IM-037 to
+IM-042; section 38). The entries written into this file by 13202 and 13285
+were read against their sources and stand as section-31 evidence, with the
+cross-section gaps recorded here. No file of the roadmap folder appears in
+any landed path of the interval, so the specification is unchanged.
+Run here: `nice -n 10 sh tarwin-sched/tests/X64SMPSchedulingProbe/run.sh`
+(the path relative to `tessera-packages/tarwin`), which exited 0 with
+`X64-SMP-SCHEDULING` after running the production SMP scheduler on four KVM CPUs. Its meter output was
+58 interactive wake samples with p99 3,012,709 ns, 33 deadline release
+samples with p999 23,789 ns, 473 within-process switches with mean 109 ns,
+and no between-process sample; the run also printed 1,576 preemption-off
+windows, 183 over 20 µs, longest 1,657,517 ns, and
+`host.stolen.ns=813512533`. Because the host took that much time from the
+emulated CPUs, these figures neither pass nor convict the implementation of
+the section 12.11 reference-device targets; they prove the on-target meter
+composition and readout path. No other test, probe, kernel image,
+conformance guest or QEMU script was run. Central `docs/decisions.md` has
+2,409 rows and 2,405 distinct identifiers at 13327, against 2,396 and 2,392
+at 13194: AR-068, DV-131, IM-037 to IM-042, LT-056, LT-057, SE-066,
+ST-078 and TS-153 were added and none removed; IM-037 to IM-042 are the
+restored composition rows. The four duplicated identifiers and the count
+of 184 rows not in Appendix B's three-cell shape are unchanged. NET-085 is
+cited by the TCP implementation and audit but has no decision row in the
+central record or a package decision file; PW-118 is package-only. No
+status word changed and no text of the specification was changed. Changes
+13328 and later remain for the next round.
+
 Line numbers
 are those of the sequence at which an entry was written. Method: every section of the specification
 was read, then each clause was searched for, ignoring letter case, in the
@@ -2937,6 +2980,22 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   or constructs `X64ProcessorEntropy` (searched at 13194), so the x64
   kernel's boot and mapping randomness still have no
   composed hardware entropy fill. Status unchanged.
+
+- Folded at 13247 (AR-068, the change of 13247; read, tests and probe not
+  run), §5.2's hardware entropy source on rv64. `rv64FillEntropy`
+  (`tarwin-arch-rv64/Sources/TarwinArchRv64/HardwareEntropy.swift:95` to
+  `:146`) packs four ES16 samples of the Zkr `seed` CSR into each word in a
+  fixed order within a bounded draw count, treats BIST and WAIT as temporary
+  starvation, latches DEAD or malformed evidence as failure, zeroes every
+  output word unless the fill completed, and applies the SP 800-90B
+  repetition-count test across assembled words. `Rv64ProcessorEntropy`
+  (`:164` to `:173`) is constructible only with evidence of Zkr on every
+  CPU and supervisor access delegated. `tests/EntropyProbe/run.sh` is the
+  registered QEMU boundary for the raw CSR primitive. **Gap:** searched at
+  13327, no production caller uses `rv64FillEntropy` or constructs
+  `Rv64ProcessorEntropy`; the package tests exercise the fill and the probe
+  the raw CSR boundary. rv64 boot and mapping randomness still have no
+  composed entropy fill. Status unchanged.
 
 ### §6 Boot — Partial
 
@@ -5111,6 +5170,16 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   aarch64 GCS remains uncomposed, and the x64 user-entry PL0 token
   publication expressly remains undone. The build-time and target evidence
   gaps of §8 stand.
+
+- Folded at 13270 (the change of 13270; read), §8.1 rule 1 hygiene only.
+  The two `unsafe names[i]` reads of `moveForLauncher` in
+  `tarwin-object/Sources/TarwinObject/HandleTable.swift:575` and `:590`
+  now state the invariant that `names` is the caller's kernel-private copy
+  read inside its bounds. This is the exact form of evidence rule 1 asks
+  every unsafe construct to carry; it changes no behavior and does not
+  prove the rest of the object package or kernel image clean. The central
+  `kernel-profile.pending` still names many files, and no kernel build was
+  run here. Status unchanged.
 
 ### §9 Objects, handles and rights — Mechanism
 
@@ -7470,6 +7539,39 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   the §12.11 targets remain unmeasured on reference devices. Status
   unchanged.
 
+- Folded at 13202 (LT-056, the change of 13202; read, tests not run),
+  §12.4's owner interface to work intervals. `LibTesseraNative` now has
+  thin typed methods for create, join, leave, begin and complete
+  (`libtessera/Sources/LibTesseraNative/WorkIntervals.swift:15` to `:54`),
+  and `ObjectKernelTests.workIntervalCallsReachTheKernelObjectOwner`
+  (`Tests/LibTesseraNativeTests/ObjectKernelTests.swift:860` to `:898`)
+  drives them through the production `WorkIntervalCalls` decoder and
+  `KernelWorkIntervalSpace` on the three argument-passing ports. This
+  supersedes the implementation-absence half of the older entries and open
+  question 26 that said no call could create or use a work interval.
+  **Gaps:** no production train service or application calls these methods
+  (searched at 13327), no linked kernel constructs
+  `KernelWorkIntervalSpace`, and the relative-priority/requested-slice half
+  of open question 26 remains without a call. The methods are train-private
+  implementation surface; `LibTessera.md` was not amended in this interval.
+- Folded at 13267 (TS-153, the change of 13267; read and the x64 probe run
+  here), §12.11's first on-target measurement composition. The shared SMP
+  probe now pins one `SchedulerTargetMeter` per processor plus an aggregate
+  (`tarwin-sched/tests/SMPSchedulingProbe/Scenario.swift:267` to `:302`),
+  wraps its run-queue machine in `SchedulerTargetMachine`, and folds the
+  meters through `collectTargetMeasuresLocked` at the end (`:847` to
+  `:875`). The x64 run in this workspace exited 0 on four KVM CPUs and
+  printed meter samples, proving the machine wrapper, platform hook and
+  locked aggregation under the production scheduler. It is not target
+  conformance: the run's time is host time, it printed
+  `host.stolen.ns=813512533`, and the figures are reported rather than
+  enforced. In that disturbed run interactive wake p99 was 3,012,709 ns,
+  deadline release p999 23,789 ns and within-process switch mean 109 ns;
+  the first two cannot be read as implementation misses because host
+  preemption inflates them, but they are equally not evidence of the
+  section's ≤50 µs and ≤20 µs targets. No reference-device run and no
+  production kernel composition exists. Status unchanged.
+
 ### §13 Virtual memory — Mechanism
 
 - Since MM-221 a native composition exists for Memory objects and the
@@ -9702,6 +9804,22 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   service path, no production server loop is driven by it, and peer-death
   or deadline cancellation under a target kernel is still untested.
   Status unchanged.
+
+- Folded at 13234 and 13286 (both read, neither run), test evidence for
+  §16.4 rules 2 and 3 and §16.5. The first adds a regression test that a
+  fused reply-and-wait exactly at the caller's deadline is rejected before
+  a scheduler transition: the server is not parked, the receiver is not
+  adopted, the caller's output stays empty and the later deadline expiry
+  still revokes the donation exactly once
+  (`tarwin-ipc/tests/TarwinIPCTests/ServiceWaiterTests.swift:932` to
+  `:982`). The second makes the kernel-service test rig retain its pinned
+  control-page window and asserts that a small direct request arrives in
+  the server thread's control-page message area and the reply in the
+  client thread's, at the layout offset, rather than through a compact
+  kernel-copy area (`kernel/Tests/TarwinIPCKernelTests/ServiceContextTests.swift:269`
+  to `:279`). Neither changes production code; they pin behavior already
+  claimed by the direct-switch mechanism. The linked-kernel composition and
+  reference-device latency gaps stand. Status unchanged.
 
 ### §17 Time and timers — Partial
 
@@ -12957,6 +13075,27 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   the writer's move-rule invariant, not a running kernel file service;
   the format-reference conformance row and linked-kernel TRFS gaps stand.
 
+- Folded at 13273 (ST-078, the change of 13273; read, tests not run),
+  §20.4/§20.5's `Watch` objects over user-space file-system servers. The
+  A.5 `watch` operation is now implemented as an optional volume-wide
+  long-poll subscription: minting the first kernel watch arms it lazily
+  through `ServerNamespace.watch`
+  (`trfs/Sources/TRFS/ServerNamespace.swift:344` to `:374`),
+  `ServerVolume` keeps one dedicated writable stage that must not overlap
+  the operation stages (`ServerVolume.swift:75` to `:126`), publishes at
+  most one root subscription and re-arms it after a batch (`:144` to
+  `:185`). `WatchEvent.swift` defines the packed server-event record;
+  malformed bytes end the volume, an overflow record asks watches to
+  rescan, and an unsupported or empty answer merely ends the optional
+  service (`ServerVolume.swift:187` to `:217`). This is a real protocol
+  mechanism, not only a parser. **Gaps:** at 13327 only the package's own
+  `ServerWatch` fixture passes a watch stage; the kernel-server test mount
+  and the other hosted mounts construct `ServerVolume` without one, and no
+  non-test `FsServerLink` overrides `watchEvent`/`watchOverflow` to route
+  events into kernel Watch queues. No linked kernel or real file-system
+  server exercised the subscription. Recursive server-watch ancestry still
+  rescans, as ST-078 records. Status unchanged.
+
 ### §21 Networking — Partial
 
 - §21.1: SACK, RACK, AccECN, congestion controls, neighbor discovery and
@@ -13790,6 +13929,36 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   placement. **Gaps:** pacing composition inside the linked kernel, NIC
   hardware evidence and end-to-end network conformance remain absent; the
   checksum parser is host/package evidence only. §21 stays Partial.
+
+- Folded at 13253 (the change of 13253; read, tests not run), the kernel
+  profile and scale shape of §21.1's TCP implementation. `TcpStateTable`
+  (`tarwin-net/Sources/TarwinNet/TcpStates.swift:59` to `:116`) keeps the
+  pump's last rendered state of each live connection in owner-supplied
+  fixed storage keyed through `WordMap`; replacing or reading one snapshot
+  is a keyed probe rather than a scan of unrelated connections. The pump
+  now uses the exact-capacity hosted wrapper instead of a dictionary
+  (`NetPump.swift:89`, `:354` to `:364`, `:450` to `:456`), and
+  `TcpStateTableBenchmarkTests` compares 64 with 131,072 held connections.
+  `TcpStates.swift` joins the `-no-allocations` kernel-profile compile
+  list. **Gaps:** `tarwin-net/AUDIT.md` still says the pump, worker,
+  listener, MPTCP pipe, link and endpoint mailboxes are not converted, so
+  §21.1 remains far from a kernel-profile TCP stack; and NET-085, cited by
+  the implementation and audit, has no central or package decision row at
+  13327 (section 38). Status unchanged.
+- Folded at 13262 (DV-131, the change of 13262; read, tests not run),
+  §21.4's checksum-offload truthfulness for virtio-net. Before publishing
+  virtio `NEEDS_CSUM`, the service now requires fixed-header evidence that
+  the frame ends exactly at the IP packet, IPv4 header checksum and length
+  evidence verify, UDP length is exact, and the checksum field is the
+  folded but uncomplemented pseudo-header seed
+  (`drivers/virtio/Sources/VirtioGuest/Net.swift:83` to `:258`; used in
+  `VirtioNetService/Service.swift:201` to `:211`). Validation is bounded
+  in header size and never scans payload. This prevents an offload bit
+  being invented for padded or inconsistent frames, at the cost of falling
+  back when evidence is absent. **Gaps:** host tests only; no kernel
+  network interface composition or real virtio device run proves the
+  transmit path, and the §21.6 performance targets remain unmeasured.
+  Status unchanged.
 
 ### §22 GPU and accelerator support — Partial
 
@@ -16331,6 +16500,22 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   it was not run here, it exercises package state machines rather than a
   target kernel, and it does not close the signed-code composition gaps.
 
+- Folded at 13243 (SE-066, the change of 13243; read, tests not run),
+  §9.4's boot resources and §25.2's protected data. Resource creation now
+  distinguishes `created`, invalid input, sealed, duplicate kind/object,
+  corrupt directory and the exact gate-store failure
+  (`tarwin-security/Sources/TarwinSecurity/ProtectedRecordTables.swift:375`
+  to `:494`); `KernelProtectedData.createResourceDetailed` performs that
+  detailed decision under the same protected-data store lock whose ordering
+  the validating write re-checks inside the gate
+  (`security-kernel/Sources/TarwinSecurityKernel/ProtectedData.swift:397`
+  to `:404`). `resourceObject` resolves a kind fail-closed to zero for an
+  empty or corrupt record (`:406` to `:410`). The duplicate scan is over
+  the fixed kind directory, not a scan that grows with unrelated kernel
+  state. **Gap:** searched at 13327, only tests call either API; no boot
+  composition creates resources through it and no consumer resolves a
+  resource object before handles exist. Status unchanged.
+
 ### §26 Power and thermal management — Mechanism
 
 - §26.1: `tarwin-power/Sources/TarwinPower/SystemSleep.swift:3`; the state
@@ -17099,6 +17284,26 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   platform enters either sleep state, and no real drain/wake measurement
   exists. PW-117 is a package-only decision row at 13194 and its row has
   four cells rather than Appendix B's three (section 38). Status unchanged.
+
+- Folded at 13285 (LT-057, the change of 13285; read, tests not run) and
+  13294 (PW-118, the change of 13294; read, tests not run), §26.1–3. The
+  power service now has a thin typed user-side `powerSleep(_:mode:)`
+  (`libtessera/Sources/LibTesseraNative/PowerService.swift:512` to `:527`)
+  whose outcome enum carries the kernel's four wake causes, three refusals,
+  platform-returned evidence and recovering state; its test drives both
+  modes through the production decoder on all three argument-passing ports
+  (`PowerServiceKernelTests.swift:338` to `:360`). Inside the kernel,
+  `KernelWakeSourceSpace.armForSleep` and `disarmForSleep`
+  (`tarwin-power/power-kernel/Sources/TarwinPowerKernel/KernelWakeSourceSpace.swift:98`
+  to `:126`) now supply the pinned rollback scratch and invoke the board's
+  per-source callbacks under the wake-source lock, with the lock order
+  PW-118 states. This connects the registry mechanism to the shape of the
+  sleep path. **Gaps:** searched at 13327, the only composition that wires
+  those callbacks is the package test host; the default machine hooks still
+  fail closed, no production board implementation arms a real interrupt,
+  timer or network pattern, no power-service process consumes
+  `powerSleep`, and no linked kernel or target enters either state. PW-118
+  is a package-only decision row (section 38). Status unchanged.
 
 ### §27 Probes — Partial
 
@@ -20563,6 +20768,17 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   evidence only; no power service process consumes the surface, and the
   kernel-composition gaps of PW-117 stand.
 
+- Read at 13327: the LT-056 and LT-057 entries immediately above, written
+  into this file by the implementation changes of 13202 and 13285, are
+  accurate as far as they go. Both are thin native marshals with host
+  decoder evidence, not public LibTessera.md contract amendments and not
+  proof of a consumer. For work intervals the implementation-absence part
+  of open question 26 is now superseded; for power sleep the kernel-path
+  and machine-composition gaps of PW-117/PW-118 stand. Neither change makes
+  §1.2's native-object coverage target conformant, because no production
+  train service, application or linked kernel exercises either surface.
+  Status unchanged.
+
 ### §32 Limits — Partial
 
 - Enforced in source: handles (`tarwin-object/Sources/TarwinObject/Handle.swift:2`),
@@ -21760,6 +21976,30 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   Section 34 remains Gap: no section's conformance suite passes on
   aarch64, x64 and rv64.
 
+- Folded at 13206, 13284 and 13306 (all read, none run), end-to-end
+  harness reliability evidence for §34.1. `snapshot-tree.sh` can now copy
+  a caller-named file or directory seed plus its package dependency closure
+  rather than the whole boot tree; the soft-reboot, handoff and slot
+  scenarios use those narrower seeds, including the non-package files their
+  generators read. The QEMU version check is parameterized: guest-image
+  boots still require 8.1, the composed-kernel machine requires 10.1,
+  tarboot's raw aarch64 machine requires 8.2, and rv64 requires 10.1 for
+  the documented processor features. These are harness correctness changes
+  only; no end-to-end scenario was run here and no conformance row changes.
+- Run here for the change of 13267: `nice -n 10 sh
+  tarwin-sched/tests/X64SMPSchedulingProbe/run.sh` (run from
+  `tessera-packages/tarwin`) exited 0 and printed
+  `X64-SMP-SCHEDULING`. It therefore passed the probe's own host-disturbance
+  protocol on four KVM CPUs, but the printed `host.stolen.ns=813512533`
+  makes the timing numbers unsuitable as reference-device evidence. The
+  target meter pipeline did produce samples (interactive wake p99
+  3,012,709 ns over 58 samples, deadline release p999 23,789 ns over 33,
+  within-process switch mean 109 ns over 473, no between-process sample).
+  The same run printed 183 of 1,576 preemption-off windows over 20 µs and
+  a longest window of 1,657,517 ns; because the host stole over 813 ms,
+  these are diagnostic signals rather than proof or refutation of §12.9.
+  Section 34 remains Gap: no section suite passes on aarch64, x64 and rv64.
+
 ### §35 Diagnostics — Partial
 
 - Every code is catalogued with its response
@@ -22261,6 +22501,21 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   does not edit `docs/decisions.md` or package decision files. IM-037 to
   IM-042 remain absent centrally and GP-067 remains ambiguous as recorded
   above.
+
+- **Recounted by script at 13327.** `docs/decisions.md` has 2,409 rows
+  and 2,405 distinct row-start identifiers, against 2,396 rows and 2,392
+  distinct identifiers at 13194. Added exactly AR-068, DV-131, IM-037 to
+  IM-042, LT-056, LT-057, SE-066, ST-078 and TS-153; no row was removed.
+  The restoration of IM-037 to IM-042 closes that specific absence recorded
+  above; their later amendments IM-043 to IM-048 were already present. The
+  four duplicated identifiers remain AR-045, EX-106, SY-001 and SY-005,
+  and 184 rows still have other than Appendix B's three pipe-separated
+  cells. **New/continuing record gaps:** NET-085 is cited by the TCP
+  implementation and `tarwin-net/AUDIT.md` but has no row in the central
+  record or any package `decisions.md`; PW-118 exists only in
+  `tarwin-power/decisions.md`; JT-004 and PW-117 remain package-only as
+  recorded in round 87. This audit does not edit `docs/decisions.md` or
+  package decision files.
 
 ## Boundary protocols and what conforms to them
 
@@ -22793,6 +23048,16 @@ is the later reading.
    3778). Not changed in the specification: the calls, their rights
    and who may raise a priority are an interface to design with
    LibTessera.md, not a correction of wording.
+   **Update at 13202/13327:** the work-interval half no longer stands as
+   an implementation absence. `tarwin-syscall/extensions.txt` names
+   `WorkInterval.create`, `.join`, `.leave`, `.begin` and `.complete`, and
+   `LibTesseraNative` exposes thin train-private methods for them
+   (LT-056). What remains of the question is narrower: no production
+   composition constructs the kernel object space or uses those methods,
+   LibTessera.md still does not state their normative owner/rights shape,
+   and there is still no call for a thread's relative priority or
+   requested slice.
+
 27. How a thread, a process or a job gets an exception channel, and
    what an exception message and its answer are. §11.4 rule 1 has
    "delivered as exception messages to the thread's exception channel,

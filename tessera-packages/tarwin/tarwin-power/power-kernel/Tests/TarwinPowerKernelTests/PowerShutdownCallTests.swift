@@ -94,6 +94,32 @@ final class PowerShutdownCallTests: XCTestCase {
     XCTAssertEqual(result.first, 3, "refused, rollback unfinished")
   }
 
+  /// A degraded shutdown is finished by the serialized recovery operation:
+  /// the retry restores only what is still suspended, never re-invokes the
+  /// platform primitive, and leaves the policy running again.
+  func testShutdownRecoveryCompletesTheRollbackWithoutReinvokingThePlatform() {
+    let host = Host(userWords: 512)
+    let resources = Resources(host)
+    var service = Service(host, resources)
+    host.refuseShutdownDevice = 1
+    host.unresumableDevice = 0
+
+    let degraded = shutdown(&service, kind: 0)
+    XCTAssertEqual(degraded.status, 0)
+    XCTAssertEqual(degraded.first, 3, "refused, rollback unfinished")
+
+    host.refuseShutdownDevice = -1
+    host.unresumableDevice = -1
+    let recovery = host.powerPolicy.pointee.recoverShutdown(machine: host.machine)
+    XCTAssertEqual(recovery, .finished(.deviceRefused))
+    XCTAssertEqual(host.read { $0.shutdownLog }, [0, 1, 100, 100])
+    XCTAssertEqual(host.read { $0.platformShutdowns }, [], "the platform never ran")
+
+    let retry = shutdown(&service, kind: 0)
+    XCTAssertEqual(retry.status, 0)
+    XCTAssertEqual(retry.first, 0, "recovery returned the policy to running")
+  }
+
   /// §26.4's exclusion: once a shutdown is accepted nothing else — not even
   /// another shutdown — is a transition of the running machine any more.
   func testAfterAnAcceptedShutdownTheMachineAnswersNoFurtherTransition() {

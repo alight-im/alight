@@ -20,6 +20,10 @@
 # EDK2_CODE and EDK2_VARS name the firmware code image and a variable store
 # template for q35. Needs qemu-system-x86_64 (QEMU names another binary),
 # mtools, openssl and python3 on PATH, and the toolchain build.sh uses.
+# TARBOOT_X64_ACCEL names the accelerator; without it the machine runs on
+# the host processor through KVM where the host offers it, as the rest of
+# the tree's x64 machines do: under TCG the firmware of QEMU 6.2 does not
+# answer the section 5.1 survey of every processor.
 set -eu
 usage='usage: run.sh <work directory> [<processors>] [<cpu model>]'
 work=${1:?$usage}
@@ -30,6 +34,11 @@ vars=${EDK2_VARS:?set EDK2_VARS to an EDK II variable store template}
 here=$(cd "$(dirname "$0")" && pwd)
 tarboot=$(cd "$here/../.." && pwd)
 qemu=${QEMU:-qemu-system-x86_64}
+accel=${TARBOOT_X64_ACCEL:-}
+if [ -z "$accel" ]; then
+  accel=tcg
+  if [ -w /dev/kvm ]; then accel=kvm; fi
+fi
 swiftc=${EMBEDDED_SWIFTC:-$(command -v swiftc)}
 mkdir -p "$work"
 out=$work/build
@@ -73,7 +82,7 @@ mcopy -i "$work/esp.img" "$image" ::/EFI/BOOT/BOOTX64.EFI
 
 cp "$vars" "$work/vars.fd"
 rm -f "$work/console" "$work/monitor" && : > "$work/console"
-"$qemu" -machine q35,smm=on -global driver=cfi.pflash01,property=secure,value=on \
+"$qemu" -accel "$accel" -machine q35,smm=on -global driver=cfi.pflash01,property=secure,value=on \
   -cpu "$cpu" -smp "$processors" -m "${GUEST_MEMORY:-6G}" \
   -display none -monitor unix:"$work/monitor",server,nowait -serial file:"$work/console" \
   -drive if=pflash,format=raw,readonly=on,file="$code" \

@@ -1829,7 +1829,7 @@ final class HostedMachineBenchmarks: XCTestCase {
   /// Section 5.1: reading a CPU's units, offering the common set and a use
   /// of an offered unit cost the same on a machine of any size.
   func testProcessorUnitsDoNotGrowWithCPUCount() throws {
-    func measure(cpus: Int) throws -> (Double, Double) {
+    func measure(cpus: Int) throws -> (Double, Double, Double) {
       let machine = try XCTUnwrap(HostedMachine(cpuCount: cpus))
       let little = try XCTUnwrap(HostedProcessorUnits(units: [.sve], sveBits: 128))
       XCTAssertTrue(machine.installProcessorUnits(little, cpus: 0..<(cpus + 1) / 2))
@@ -1842,14 +1842,19 @@ final class HostedMachineBenchmarks: XCTestCase {
         }
         scheduler.restore(thread: 1)
         let use = nanosPerOperation(200_000) { machine.useExtendedUnit(.sve) { $0[0] &+= 1 } }
+        let bracket = nanosPerOperation(200_000) {
+          machine.saveExtendedUnits(forThread: 1, mask: HostedExtendedUnit.sve.bit)
+          machine.restoreExtendedUnits(forThread: 1, mask: HostedExtendedUnit.sve.bit)
+        }
         scheduler.save(thread: 1)
-        return (offer, use)
+        return (offer, use, bracket)
       }!
     }
     let small = try measure(cpus: 1)
     let large = try measure(cpus: HostedMachine.maximumCPUCount)
     assertFlat("read units+offer", small: small.0, large: large.0)
     assertFlat("use of an offered unit", small: small.1, large: large.1)
+    assertFlat("save+restore of a unit at the kernel bracket", small: small.2, large: large.2)
   }
 
   /// Section 17.1: a read of the second reference, of a CPU's counter and

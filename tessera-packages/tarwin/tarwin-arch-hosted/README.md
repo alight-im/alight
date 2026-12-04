@@ -842,6 +842,16 @@ runs against the hosted model (decision AH-074):
 - `TarwinArchHostedBoot`: `HostedTPMWindow` as tarwin-boot's
   `TPMFIFORegisters`, so `TPMFIFO<HostedTPMWindow>` runs measured-boot and
   update transports against the hosted TPM (section 5.2).
+- `TarwinArchHostedSched`: `HostedSchedulerMachine` as tarwin-sched's
+  `SchedulerMachine` and `HostedCounterSource` as its `SchedulerCounterSource`
+  (sections 11.3, 12.10 and 17.1), so the scheduler's own heart runs over the
+  machine in hosted tests. A switch moves a lazy unit's state inside
+  `save(thread:)` and `restore(thread:)`; the split-out extended-vector calls
+  do their real work at the kernel floating-point bracket, where
+  `saveExtendedUnits` clears the user's units from the live registers and
+  `restoreExtendedUnits` makes them exact again, and the first-use trap's
+  `enableExtendedVector` confirms the enablement the machine modelled when
+  the trap was taken.
 - `TarwinArchHostedDevice`: `HostedPCIConfigurationAccess` as tarwin-device's
   `PciEnumerationAccess`, `HostedPCIEnumeration`, which runs tarwin-device's
   own ECAM walk, function probe and isolation-group input over the hosted PCI

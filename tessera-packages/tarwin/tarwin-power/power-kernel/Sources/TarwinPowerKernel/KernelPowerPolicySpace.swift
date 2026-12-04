@@ -184,6 +184,43 @@ public struct KernelPowerPolicySpace: ~Copyable, @unchecked Sendable {
     return result
   }
 
+  /// Finish the rollback or wake-source drain of a sleep cycle the service
+  /// call already answered as `.recovering` (Tarwin §26.1–3, decision
+  /// PW-119). This is a continuation of that authorized transition, not a
+  /// new one, so it carries no authority of its own. The same two locks are
+  /// held as in the cycle: the power-policy lock excludes a new transition,
+  /// and the power lock keeps wake-lock expiry and close serialization from
+  /// reordering around the resume. Only a finished cycle produces the
+  /// composition's `powerSleepFinished` state-machine and trace point.
+  // Invariant: As for `sleep`. The machine visits its pinned controller at
+  // most once and its board operations do not reenter either space.
+  public func recoverSleep<M: PowerCallMachine>(
+    machine: M, power: UnsafePointer<KernelPowerSpace>
+  ) -> PowerSleepTransition {
+    lock.lock()
+    let result = machine.withPowerSleepController { controller -> PowerSleepTransition in
+      unsafe power.pointee.locked(machine) { _, _, _ in
+        var platform = MachineSleepPlatform(machine: machine)
+        let outcome = unsafe state.pointee.policy.recoverSleep(sleep: &controller, on: &platform)
+        switch outcome {
+        case .busy: return .busy
+        case .recovering: return .recovering
+        case .finished(let exit):
+          machine.powerSleepFinished(exit, at: machine.bootTime())
+          switch exit {
+          case .wake(let cause): return .wake(cause)
+          case .armingFailed: return .armingFailed
+          case .deviceRefused: return .deviceRefused
+          case .platformRefused: return .platformRefused
+          case .platformReturned: return .platformReturned
+          }
+        }
+      }
+    } ?? .unsupported
+    lock.unlock()
+    return result
+  }
+
   /// `Power.shutdown` once authority is proven (Tarwin §26.4, decision
   /// PW-116). The machine owns where the shutdown controller lives and what
   /// the device plane's closures are; the policy operation itself runs
@@ -202,6 +239,23 @@ public struct KernelPowerPolicySpace: ~Copyable, @unchecked Sendable {
     let result = machine.powerShutdown(kind: kind) { controller, sleep, platform, resume in
       unsafe state.pointee.policy.shutdown(
         authority, kind, using: &controller, sleep: sleep, platform: platform, resume: resume)
+    }
+    lock.unlock()
+    return result
+  }
+
+  /// Finish the rollback of a refused shutdown the service call already
+  /// answered as `.recovering` (Tarwin §26.4, decision PW-119). This is a
+  /// continuation of that authorized transition, not a new one, so it carries
+  /// no authority of its own. The power-policy lock is held across the retry,
+  /// so recovery finishes before sleep or another shutdown can be admitted;
+  /// the platform primitive is never re-invoked.
+  // Invariant: As for `shutdown`. The machine calls its `run` closure at
+  // most once and does not reenter this space.
+  public func recoverShutdown<M: PowerCallMachine>(machine: M) -> ShutdownResult {
+    lock.lock()
+    let result = machine.powerShutdownRecovery { controller, resume in
+      unsafe state.pointee.policy.recoverShutdown(using: &controller, resume: resume)
     }
     lock.unlock()
     return result

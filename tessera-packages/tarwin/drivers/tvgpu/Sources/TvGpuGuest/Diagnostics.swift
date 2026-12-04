@@ -246,7 +246,7 @@ public struct TvGpuAdapterCounters: Equatable, Sendable {
   }
 
   /// Adapter-wide state may reveal other clients' activity. The boolean must
-  /// be the recorded result of Tarwin's live `tessera.ember.performance`
+  /// be the recorded result of Tarwin's live `tessera.kmetal.performance`
   /// entitlement query for the reader; it is not authority by itself.
   public func read(performanceEntitled: Bool) -> TvGpuAdapterCounters? {
     performanceEntitled ? self : nil
