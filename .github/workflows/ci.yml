@@ -2197,28 +2197,46 @@ jobs:
       - if: steps.checkout-first.outcome == 'failure'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - id: toolchain
+        name: Fingerprint the toolchain cache input
         run: |
-          set -euo pipefail
+          # GitHub invokes run steps with errexit already enabled. This probe
+          # is explicitly non-normative, so disable that inheritance here:
+          # discovery or hashing trouble must select the cold-cache path,
+          # never terminate the leg before compilation. Pipe failure status
+          # still propagates inside the fingerprint command itself.
+          set +e
+          set -o pipefail
           # Mutable `swift:` tags can move to a new build while reporting the
           # same version string, so the cache namespace fingerprints the
           # compiler, linker, Swift runtime modules and clang resources that
           # actually shaped the objects. Hashing this toolchain slice once per
           # leg is small beside the compile it protects, and it keeps a mutable
           # image update from handing an old object tree to a new toolchain.
-          swift_bin=$(type -P swift)
-          swift_real=$(readlink -f "$swift_bin")
-          toolchain_bin=$(dirname "$swift_real")
-          toolchain_root=$(dirname "$toolchain_bin")
+          # The probe itself runs in one explicitly guarded subshell: any
+          # discovery or hashing failure abandons the fingerprint instead of
+          # letting a partially enumerated toolchain become a cache key. The
+          # guards matter because Bash ignores errexit inside a command
+          # substitution whose result an `if` condition tests. Only the hash
+          # reaches stdout; diagnostics stay on stderr.
+          cacheable=0
+          fingerprint=unavailable
+          if fingerprint=$(
+            (
+              set -euo pipefail
+              swift_bin=$(type -P swift) || exit 1
+          swift_real=$(readlink -f "$swift_bin") || exit 1
+          toolchain_bin=$(dirname "$swift_real") || exit 1
+          toolchain_root=$(dirname "$toolchain_bin") || exit 1
           temp_base=${RUNNER_TEMP:-${TMPDIR:-/tmp}}
           regular_files="$temp_base/toolchain-regular-files"
           link_files="$temp_base/toolchain-link-files"
-          : > "$regular_files"
-          : > "$link_files"
+          : > "$regular_files" || exit 1
+          : > "$link_files" || exit 1
           add_toolchain_file() {
             if [ -L "$1" ]; then
-              printf '%s\0' "$1" >> "$link_files"
+              printf '%s\0' "$1" >> "$link_files" || return 1
             else
-              printf '%s\0' "$1" >> "$regular_files"
+              printf '%s\0' "$1" >> "$regular_files" || return 1
             fi
           }
           for tool in \
@@ -2226,7 +2244,7 @@ jobs:
             clang clang++ ld.lld; do
             if [ -f "$toolchain_bin/$tool" ] ||
                [ -L "$toolchain_bin/$tool" ]; then
-              add_toolchain_file "$toolchain_bin/$tool"
+              add_toolchain_file "$toolchain_bin/$tool" || exit 1
             fi
           done
           # SwiftPM can also use the image's linker and archiver rather than
@@ -2234,8 +2252,8 @@ jobs:
           # instead of assuming either layout.
           for tool in ld ar ranlib; do
             if tool_path=$(type -P "$tool"); then
-              tool_real=$(readlink -f "$tool_path")
-              add_toolchain_file "$tool_real"
+              tool_real=$(readlink -f "$tool_path") || exit 1
+              add_toolchain_file "$tool_real" || exit 1
             fi
           done
           for dir in \
@@ -2243,8 +2261,8 @@ jobs:
             "$toolchain_root/lib/clang" \
             "$toolchain_root/libexec"; do
             if [ -d "$dir" ]; then
-              find "$dir" -type f -print0 >> "$regular_files"
-              find "$dir" -type l -print0 >> "$link_files"
+              find "$dir" -type f -print0 >> "$regular_files" || exit 1
+              find "$dir" -type l -print0 >> "$link_files" || exit 1
             fi
           done
           # Hash regular files in batches. A symlink's target text and a live
@@ -2254,7 +2272,7 @@ jobs:
           # If the probe cannot prove this environment's fingerprint, caching
           # is disabled for the leg rather than turning an optimisation into
           # the revision's verdict.
-          if fingerprint=$(
+              probe_fingerprint=$(
             {
               swift --version 2>&1 || exit 1
               uname -m || exit 1
@@ -2285,15 +2303,20 @@ jobs:
                   fi
                 done || exit 1
             } | sha256sum | cut -d' ' -f1
+              ) || exit 1
+              [ -n "$probe_fingerprint" ] || exit 1
+              printf '%s\n' "$probe_fingerprint" || exit 1
+            )
           ); then
             cacheable=1
           else
-            cacheable=0
-            fingerprint=unavailable
             echo "toolchain cache fingerprint failed; compiling without cache" \
               "rather than treating the optimisation as the verdict" >&2
           fi
-          [ "$cacheable" = 0 ] || [ -n "$fingerprint" ]
+          if [ "$cacheable" != 1 ] || [ -z "$fingerprint" ]; then
+            cacheable=0
+            fingerprint=unavailable
+          fi
           echo "fingerprint=$fingerprint" >> "$GITHUB_OUTPUT"
           echo "cacheable=$cacheable" >> "$GITHUB_OUTPUT"
       - id: cache-restore
@@ -2427,28 +2450,46 @@ jobs:
       - if: steps.checkout-first.outcome == 'failure'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - id: toolchain
+        name: Fingerprint the toolchain cache input
         run: |
-          set -euo pipefail
+          # GitHub invokes run steps with errexit already enabled. This probe
+          # is explicitly non-normative, so disable that inheritance here:
+          # discovery or hashing trouble must select the cold-cache path,
+          # never terminate the leg before compilation. Pipe failure status
+          # still propagates inside the fingerprint command itself.
+          set +e
+          set -o pipefail
           # Mutable `swift:` tags can move to a new build while reporting the
           # same version string, so the cache namespace fingerprints the
           # compiler, linker, Swift runtime modules and clang resources that
           # actually shaped the objects. Hashing this toolchain slice once per
           # leg is small beside the compile it protects, and it keeps a mutable
           # image update from handing an old object tree to a new toolchain.
-          swift_bin=$(type -P swift)
-          swift_real=$(readlink -f "$swift_bin")
-          toolchain_bin=$(dirname "$swift_real")
-          toolchain_root=$(dirname "$toolchain_bin")
+          # The probe itself runs in one explicitly guarded subshell: any
+          # discovery or hashing failure abandons the fingerprint instead of
+          # letting a partially enumerated toolchain become a cache key. The
+          # guards matter because Bash ignores errexit inside a command
+          # substitution whose result an `if` condition tests. Only the hash
+          # reaches stdout; diagnostics stay on stderr.
+          cacheable=0
+          fingerprint=unavailable
+          if fingerprint=$(
+            (
+              set -euo pipefail
+              swift_bin=$(type -P swift) || exit 1
+          swift_real=$(readlink -f "$swift_bin") || exit 1
+          toolchain_bin=$(dirname "$swift_real") || exit 1
+          toolchain_root=$(dirname "$toolchain_bin") || exit 1
           temp_base=${RUNNER_TEMP:-${TMPDIR:-/tmp}}
           regular_files="$temp_base/toolchain-regular-files"
           link_files="$temp_base/toolchain-link-files"
-          : > "$regular_files"
-          : > "$link_files"
+          : > "$regular_files" || exit 1
+          : > "$link_files" || exit 1
           add_toolchain_file() {
             if [ -L "$1" ]; then
-              printf '%s\0' "$1" >> "$link_files"
+              printf '%s\0' "$1" >> "$link_files" || return 1
             else
-              printf '%s\0' "$1" >> "$regular_files"
+              printf '%s\0' "$1" >> "$regular_files" || return 1
             fi
           }
           for tool in \
@@ -2456,7 +2497,7 @@ jobs:
             clang clang++ ld.lld; do
             if [ -f "$toolchain_bin/$tool" ] ||
                [ -L "$toolchain_bin/$tool" ]; then
-              add_toolchain_file "$toolchain_bin/$tool"
+              add_toolchain_file "$toolchain_bin/$tool" || exit 1
             fi
           done
           # SwiftPM can also use the image's linker and archiver rather than
@@ -2464,8 +2505,8 @@ jobs:
           # instead of assuming either layout.
           for tool in ld ar ranlib; do
             if tool_path=$(type -P "$tool"); then
-              tool_real=$(readlink -f "$tool_path")
-              add_toolchain_file "$tool_real"
+              tool_real=$(readlink -f "$tool_path") || exit 1
+              add_toolchain_file "$tool_real" || exit 1
             fi
           done
           for dir in \
@@ -2473,8 +2514,8 @@ jobs:
             "$toolchain_root/lib/clang" \
             "$toolchain_root/libexec"; do
             if [ -d "$dir" ]; then
-              find "$dir" -type f -print0 >> "$regular_files"
-              find "$dir" -type l -print0 >> "$link_files"
+              find "$dir" -type f -print0 >> "$regular_files" || exit 1
+              find "$dir" -type l -print0 >> "$link_files" || exit 1
             fi
           done
           # Hash regular files in batches. A symlink's target text and a live
@@ -2484,7 +2525,7 @@ jobs:
           # If the probe cannot prove this environment's fingerprint, caching
           # is disabled for the leg rather than turning an optimisation into
           # the revision's verdict.
-          if fingerprint=$(
+              probe_fingerprint=$(
             {
               swift --version 2>&1 || exit 1
               uname -m || exit 1
@@ -2515,15 +2556,20 @@ jobs:
                   fi
                 done || exit 1
             } | sha256sum | cut -d' ' -f1
+              ) || exit 1
+              [ -n "$probe_fingerprint" ] || exit 1
+              printf '%s\n' "$probe_fingerprint" || exit 1
+            )
           ); then
             cacheable=1
           else
-            cacheable=0
-            fingerprint=unavailable
             echo "toolchain cache fingerprint failed; compiling without cache" \
               "rather than treating the optimisation as the verdict" >&2
           fi
-          [ "$cacheable" = 0 ] || [ -n "$fingerprint" ]
+          if [ "$cacheable" != 1 ] || [ -z "$fingerprint" ]; then
+            cacheable=0
+            fingerprint=unavailable
+          fi
           echo "fingerprint=$fingerprint" >> "$GITHUB_OUTPUT"
           echo "cacheable=$cacheable" >> "$GITHUB_OUTPUT"
       - id: cache-restore
