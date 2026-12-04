@@ -714,6 +714,13 @@ and refuses any other address.
 | `storage.encryption` | The cipher reproduces the whole-block NIST CAVP XTS-AES-256 vectors in both directions, portable and on the CPU's AES instructions where the processor has them (the two write identical media). With the kernel's cipher the driver is handed ciphertext only, is granted neither key bytes, schedules nor the plaintext page, and the media show neither a private name nor private contents; the same volume in the clear shows both. The volume mounts after a reboot, not under another key, and a binding for another partition, key object or geometry is refused. With a hardware-held key the controller is programmed with the key's object reference and writes the same media; a controller that does not take the wrapped key is not used. |
 | `storage.qos` | Queued UserInteractive and UserInitiated requests are issued before earlier Utility and Background requests, without reordering overlapping commands. Over one to four hardware queues, depths 1 to 32 and random lower-class backlogs, a UserInteractive 4 KiB read waits for at most one in-flight lower-class request on its queue. Background work is unthrottled on an idle device, held over its share while foreground work is pending and issued when the device is idle; Utility is not throttled. Requests reach the driver carrying the class of the work they serve. |
 
+Each Storage case buffers those raw observations and prefixes them with the
+controller's `tarwin-storage-health` capture: the binding rows and one
+`storage-behavior` row before the terminator, then the raw observations.
+`completed-passed` means the finite power-cut, encryption or QoS sequence
+reached its end and every observation held; an early exit is `incomplete`,
+or `failed-incomplete` once a failure has been observed.
+
 `check-storage-suite-guest.sh` gives the rv64 machine the scalar AES
 extensions (`TARWIN_QEMU_RV64_CPU`) when the installed QEMU models them; the
 guest reads them from the device tree's `riscv,isa`. On a QEMU without them

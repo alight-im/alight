@@ -853,7 +853,7 @@ public struct ArmKernelTranslation: ~Copyable {
   }
 
   /// One independently identified page of device registers, never normal
-  /// RAM: Device-nGnRnE through MAIR index 1, privileged only, never
+  /// RAM: Device-nGnRE through MAIR index 1, privileged only, never
   /// executable, with no cacheable or user alias.
   @_semantics("tarwin.context.any")
   public mutating func insertDevice(virtual: UInt64, physical: UInt64, write: Bool) -> Bool {

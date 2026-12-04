@@ -29,6 +29,11 @@ struct DrillTcpOptions {
   /// rewrites the encoded blocks into the fixture's absolute sequence space.
   let sacks: [SackBlock]
   let sackWireOffset: Int?
+  /// RFC 7413 Fast Open assertions. The cookie is nil both when the script
+  /// named none and when it named a wire length the RFC does not accept;
+  /// outbound assertions use only the valid semantic form.
+  let fastOpenCookieRequest: Bool?
+  let fastOpenCookie: [UInt8]?
   /// `<...>` is packetdrill's wildcard annotation, not an omission.
   let wildcard: Bool
 }
@@ -110,6 +115,19 @@ enum DrillParse {
     return out
   }
 
+  private static func hexBytes(_ text: String) -> [UInt8]? {
+    guard !text.isEmpty, text.count % 2 == 0 else { return nil }
+    var out: [UInt8] = []
+    var index = text.startIndex
+    while index < text.endIndex {
+      let next = text.index(index, offsetBy: 2)
+      guard let byte = UInt8(text[index..<next], radix: 16) else { return nil }
+      out.append(byte)
+      index = next
+    }
+    return out
+  }
+
   private static func options(_ token: String) -> DrillTcpOptions? {
     guard token.hasPrefix("<"), token.hasSuffix(">") else { return nil }
     let inner = token.dropFirst().dropLast().trimmingCharacters(in: .whitespaces)
@@ -117,13 +135,15 @@ enum DrillParse {
       return DrillTcpOptions(
         bytes: [], mss: nil, sackPermitted: nil, windowScale: nil,
         timestampValue: nil, timestampEcho: nil, sacks: [], sackWireOffset: nil,
-        wildcard: true)
+        fastOpenCookieRequest: nil, fastOpenCookie: nil, wildcard: true)
     }
     var bytes: [UInt8] = []
     var mss: UInt16?, sack = false, scale: UInt8?
     var timestampValue: UInt32?, timestampEcho: UInt32?
     var sacks: [SackBlock] = []
     var sackWireOffset: Int?
+    var fastOpenCookieRequest: Bool?
+    var fastOpenCookie: [UInt8]?
     for rawPart in inner.split(separator: ",") {
       let part = rawPart.trimmingCharacters(in: .whitespaces)
       if part == "nop" {
@@ -161,6 +181,17 @@ enum DrillParse {
           }
         }
         sacks = parsed
+      } else if part == "FO" {
+        bytes += [34, 2]
+        fastOpenCookieRequest = true
+      } else if part.hasPrefix("FO "), let cookie = hexBytes(String(part.dropFirst(3))),
+        cookie.count <= 18
+      {
+        bytes += [34, UInt8(2 + cookie.count)] + cookie
+        fastOpenCookieRequest = false
+        if cookie.count >= 4, cookie.count <= 16, cookie.count % 2 == 0 {
+          fastOpenCookie = cookie
+        }
       } else if part.hasPrefix("TS val ") || part.hasPrefix("ts val ") {
         let words = part.split(whereSeparator: { $0 == " " || $0 == "\t" }).map(String.init)
         guard words.count == 5, words[1] == "val", words[3] == "ecr",
@@ -183,7 +214,8 @@ enum DrillParse {
     return DrillTcpOptions(
       bytes: bytes, mss: mss, sackPermitted: sack,
       windowScale: scale, timestampValue: timestampValue, timestampEcho: timestampEcho,
-      sacks: sacks, sackWireOffset: sackWireOffset, wildcard: false)
+      sacks: sacks, sackWireOffset: sackWireOffset,
+      fastOpenCookieRequest: fastOpenCookieRequest, fastOpenCookie: fastOpenCookie, wildcard: false)
   }
 
   private static func time(_ text: String, previous: Double) -> Double? {
@@ -269,6 +301,11 @@ enum DrillParse {
 /// maps to ISS 1000. Every outbound packet is matched in emission order —
 /// silent extra or missing packets are conformance failures, not noise.
 final class DrillHarness {
+  static let fastOpenKey = (1...32).map(UInt8.init)
+  static func fastOpenAuthority() -> TcpFastOpenCookieAuthority {
+    TcpFastOpenCookieAuthority(lifetime: 60_000_000_000) { (fastOpenKey, nil) }!
+  }
+
   private var connection: TcpConnection?
   private var listener: TcpListener?
   private var emitted: [TcpSegment] = []
@@ -314,7 +351,7 @@ final class DrillHarness {
     if text.hasPrefix("listen(") {
       listener = TcpListener(
         serverEntitled: true, local: [192, 0, 2, 2], port: 0x8144, interface: 1, epoch: 1,
-        backlog: 4, receiveBytes: 4096, control: control)
+        backlog: 4, receiveBytes: 4096, control: control, fastOpen: Self.fastOpenAuthority())
       if listener == nil { failure = failure ?? "listen fixture was rejected" }
       return
     }
@@ -473,6 +510,16 @@ final class DrillHarness {
         failure = failure ?? "outbound timestamp echo \(actual.options.timestampEcho ?? 0), expected \(echo)"
         return
       }
+      if let request = expected.fastOpenCookieRequest,
+        actual.options.fastOpenCookieRequest != request
+      {
+        failure = failure ?? "outbound Fast Open request \(actual.options.fastOpenCookieRequest), expected \(request)"
+        return
+      }
+      if let cookie = expected.fastOpenCookie, actual.options.fastOpenCookie != cookie {
+        failure = failure ?? "outbound Fast Open cookie did not match the script"
+        return
+      }
       if !expected.sacks.isEmpty {
         guard actual.options.sacks.count == expected.sacks.count else {
           failure = failure ?? "outbound sack blocks \(actual.options.sacks.count), expected \(expected.sacks.count)"
@@ -528,6 +575,36 @@ final class PacketdrillTests: XCTestCase {
     }
     let failure = DrillHarness().run(script)
     XCTAssertNil(failure)
+  }
+
+  func testPacketdrillFastOpenCookieRequestAndAnswer() {
+    let issued = DrillHarness.fastOpenAuthority().issue(client: [192, 0, 2, 1], at: 3_000_000)!
+    let hex = issued.map { String(format: "%02x", $0) }.joined()
+    let scriptText = """
+      0 socket(2, 1, 6) = 3
+      +0.001 bind(3, 16) = 0
+      +0.001 listen(3, 4) = 0
+      +0.001 < S 0:0(0) win 60000 <FO,nop,nop>
+      +0.001 > S. 0:0(0) ack 1 win 4096 <mss 1460,FO \(hex),nop,nop>
+      """
+    guard let script = DrillParse.script(scriptText) else {
+      return XCTFail("packetdrill Fast Open script did not parse")
+    }
+    XCTAssertNil(DrillHarness().run(script))
+  }
+
+  func testPacketdrillParserCarriesFastOpenWireLengths() {
+    let scriptText = """
+      0 socket(2, 1, 6) = 3
+      +0.001 listen(3, 4) = 0
+      +0.001 < S 0:0(0) win 60000 <FO 112233,nop,nop,nop>
+      """
+    guard let script = DrillParse.script(scriptText),
+      case .packet(let packet) = script.events[2].action,
+      let options = packet.options
+    else { return XCTFail("packetdrill invalid-length Fast Open wire form did not parse") }
+    XCTAssertEqual(Array(options.bytes.prefix(5)), [34, 5, 0x11, 0x22, 0x33])
+    XCTAssertNil(options.fastOpenCookie)
   }
 
   func testPacketdrillCorePassiveOpenAcceptAndWrite() {

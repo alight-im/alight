@@ -630,7 +630,9 @@ public struct SwiftPMDriver: Sendable {
 
   /// The `swift run` command for `request`: a build's flags (minus
   /// `--product`/`--target`, which `run` takes as a positional executable
-  /// after every SwiftPM option), plus `--` and the program's own arguments.
+  /// after every SwiftPM option), followed directly by the program's own
+  /// arguments. SwiftPM forwards everything after the executable name; an
+  /// explicit separator would itself reach the program.
   /// Pass the result of `runRequest(for:)` so library app-entry targets
   /// resolve to their executable before this command is formed.
   public func runCommand(
@@ -669,15 +671,14 @@ public struct SwiftPMDriver: Sendable {
     }
     arguments += request.extraSwiftFlags
     // `swift run`'s positional executable begins the program invocation:
-    // options after it are handed to the program, not parsed as SwiftPM
-    // build options. It therefore comes after every build flag and before
-    // the explicit program-argument separator.
+    // arguments after it are handed to the program, not parsed as SwiftPM
+    // build options. It therefore comes after every build flag. Unlike in
+    // kcode's own command line, no separator is added here: SwiftPM passes
+    // a literal `--` through as the program's first argument.
     if let executable = request.product ?? request.target {
       arguments.append(executable)
     }
-    if !programArguments.isEmpty {
-      arguments += ["--"] + programArguments
-    }
+    arguments += programArguments
     // The program gets the terminal: stdin works and output is not
     // captured.
     return try commandWithCompilerProxy(
