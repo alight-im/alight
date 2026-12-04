@@ -118,6 +118,36 @@ struct KiosModuleSupportTests {
     #expect(KiosTree.openSourceFoundationBootstrapRequest(for: request, packages: ["KPhotosUI"]) == nil)
   }
 
+  @Test func umbrellaManifestsUseTheRequestedToolchain() async throws {
+    let root = FileManager.default.temporaryDirectory
+      .appending(path: "kcode-kios-toolchain-\(UUID().uuidString)", directoryHint: .isDirectory)
+    let package = root.appending(path: "KToolchainProbe", directoryHint: .isDirectory)
+    try FileManager.default.createDirectory(at: package, withIntermediateDirectories: true)
+    try Data("""
+      // swift-tools-version: 6.4
+      import PackageDescription
+      let package = Package(name: "KToolchainProbe")
+
+      """.utf8).write(to: package.appending(path: "Package.swift"))
+
+    let toolchain = root.appending(path: "Manifest.xctoolchain", directoryHint: .isDirectory)
+    let bin = toolchain.appending(path: "usr/bin", directoryHint: .isDirectory)
+    try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: true)
+    let swift = bin.appending(path: "swift")
+    try Data(#"""
+      #!/bin/sh
+      printf '%s\n' '{"name":"KToolchainProbe","products":[{"name":"ToolchainSelectedProduct","targets":["ToolchainSelectedProduct"]}],"targets":[{"name":"ToolchainSelectedProduct","type":"regular"}],"dependencies":[]}'
+
+      """#.utf8).write(to: swift)
+    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: swift.path)
+
+    let tree = try #require(KiosTree(at: root))
+    let umbrella = try await tree.umbrellaPackage(
+      using: SwiftPMDriver(console: .quiet), toolchain: toolchain.path)
+    let manifest = try String(contentsOf: umbrella.directory.appending(path: "Package.swift"), encoding: .utf8)
+    #expect(manifest.contains(".product(name: \"ToolchainSelectedProduct\", package: \"KToolchainProbe\")"))
+  }
+
   @Test func umbrellaPackageSelectionIncludesTheKiosDependencyClosure() async throws {
     let root = FileManager.default.temporaryDirectory
       .appending(path: "kcode-kios-selection-\(UUID().uuidString)", directoryHint: .isDirectory)

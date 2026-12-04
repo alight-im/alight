@@ -398,6 +398,8 @@ public final class SimulatedHub: SimulatedUsbDevice {
   public let ports: [SimulatedHubPort]
   /// TT think time code (hub descriptor wHubCharacteristics bits 5 and 6).
   public var thinkTime: UInt8 = 1
+  /// bHubContrCurrent: the hub controller electronics' own draw in milliamps.
+  public var controllerCurrent: UInt8 = 0
   /// SET_HUB_DEPTH's value, once told.
   public private(set) var depth: UInt16?
   /// Exit latencies the hub declares (BOS), for ports that hold timeouts.
@@ -542,10 +544,10 @@ public final class SimulatedHub: SimulatedUsbDevice {
       let characteristics = UInt8(thinkTime << 5 | 1)
       if isSuperSpeed {
         guard setup.value >> 8 == 0x2a else { return .stall }
-        return .data([12, 0x2a, UInt8(ports.count), 1, 0, 10, 0, 2, 0, 0, 0, 0])
+        return .data([12, 0x2a, UInt8(ports.count), 1, 0, 10, controllerCurrent, 2, 0, 0, 0, 0])
       }
       guard setup.value >> 8 == 0x29 else { return .stall }
-      return .data([9, 0x29, UInt8(ports.count), characteristics, 0, 10, 0, 0, 0xff])
+      return .data([9, 0x29, UInt8(ports.count), characteristics, 0, 10, controllerCurrent, 0, 0xff])
     case (0xa0, 0): return .data([0, 0, 0, 0])
     case (0x20, 12):
       guard isSuperSpeed, setup.value <= 4 else { return .stall }

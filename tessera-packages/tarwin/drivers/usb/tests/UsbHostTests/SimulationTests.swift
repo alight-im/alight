@@ -173,6 +173,121 @@ final class SimulationTests: XCTestCase {
     XCTAssertEqual(bus.model.findings, [])
   }
 
+  /// A high-speed device drawing nothing but its configuration's declared
+  /// bus power, for power-budget tests.
+  private func powerDevice(maxPower: UInt8, configuration value: UInt8 = 1) -> SimulatedUsbDevice {
+    SimulatedUsbDevice(
+      speed: .high,
+      configurations: [
+        SimulatedConfiguration(
+          value: value, attributes: 0x80, maxPower: maxPower,
+          interfaces: [SimulatedInterface(number: 0, classCode: 255, endpoints: [])])
+      ])
+  }
+
+  func testABusPoweredHubBudgetsThePowerBelowIt() throws {
+    let hub = SimulatedHub(speed: .high, ports: 3, selfPowered: false)
+    // The hub configuration's own draw is 350 mA (the hub controller and
+    // non-removable circuitry; external ports are not included in bMaxPower).
+    // Its root-port budget is 500 mA, leaving 150 mA downstream.
+    hub.configurations[0].maxPower = 175
+    hub.controllerCurrent = 100
+    let first = powerDevice(maxPower: 50)  // 100 mA
+    // A 100 mA configuration numbered 1 and a 20 mA one numbered 2: the
+    // lower-numbered one is preferred whenever it fits.
+    let second = SimulatedUsbDevice(
+      speed: .high,
+      configurations: [
+        SimulatedConfiguration(
+          value: 1, attributes: 0x80, maxPower: 50,
+          interfaces: [SimulatedInterface(number: 0, classCode: 255, endpoints: [])]),
+        SimulatedConfiguration(
+          value: 2, attributes: 0x80, maxPower: 10,
+          interfaces: [SimulatedInterface(number: 0, classCode: 255, endpoints: [])]),
+      ])
+    let third = powerDevice(maxPower: 50)
+    hub.attach(first, port: 1)
+    hub.attach(second, port: 2)
+    hub.attach(third, port: 3)
+    var bus = try Bus { $0.attach(hub, port: 1) }
+
+    XCTAssertNotNil(bus.device(at: [1, 1]))
+    let secondInfo = try XCTUnwrap(bus.device(at: [1, 2]))
+    XCTAssertEqual(second.configuration, 2, "the lower-power configuration was not chosen")
+    XCTAssertEqual(secondInfo.configuration.configurationValue, 2)
+    XCTAssertNil(bus.device(at: [1, 3]))
+    XCTAssertEqual(bus.refused.map(\.path), [[1, 3]])
+    XCTAssertEqual(
+      bus.refused.first?.error, .unsupported("no configuration fits the port's power budget"))
+
+    // Power is a live budget, not a one-time admission count: removing the
+    // 100 mA device and plugging the refused one back in admits it now.
+    hub.detach(port: 1)
+    try bus.settle()
+    XCTAssertNil(bus.device(at: [1, 1]))
+    hub.detach(port: 3)
+    try bus.settle()
+    hub.attach(third, port: 3)
+    try bus.settle()
+    let thirdInfo = try XCTUnwrap(bus.device(at: [1, 3]))
+    XCTAssertEqual(third.configuration, 1)
+    XCTAssertEqual(thirdInfo.configuration.encodedMaxPower, 50)
+    XCTAssertEqual(bus.model.findings, [])
+  }
+
+  func testPowerBelowNestedBusPoweredHubsIsChargedThroughEachOne() throws {
+    let outer = SimulatedHub(speed: .high, ports: 4, selfPowered: false)
+    // 198 mA for the hub itself leaves 302 mA of its root-port budget below it.
+    outer.configurations[0].maxPower = 99
+    let inner = SimulatedHub(speed: .high, ports: 1, selfPowered: false)
+    // 2 mA for the inner hub leaves 98 mA of its one-unit upstream budget.
+    inner.configurations[0].maxPower = 1
+    let far = powerDevice(maxPower: 39)  // 78 mA
+    inner.attach(far, port: 1)
+    outer.attach(inner, port: 1)
+    var bus = try Bus { $0.attach(outer, port: 1) }
+    XCTAssertNotNil(bus.device(at: [1, 1, 1]))
+
+    // The outer hub has 222 mA left once the inner hub and the device below
+    // it are charged through it. Two further 100 mA devices fit; the third
+    // would fit only if the grandchild's power were not charged through both hubs.
+    let first = powerDevice(maxPower: 50)
+    let second = powerDevice(maxPower: 50)
+    let third = powerDevice(maxPower: 50)
+    outer.attach(first, port: 2)
+    outer.attach(second, port: 3)
+    outer.attach(third, port: 4)
+    try bus.settle()
+    XCTAssertNotNil(bus.device(at: [1, 2]))
+    XCTAssertNotNil(bus.device(at: [1, 3]))
+    XCTAssertNil(bus.device(at: [1, 4]))
+    XCTAssertEqual(bus.refused.map(\.path), [[1, 4]])
+    XCTAssertEqual(bus.model.findings, [])
+  }
+
+  func testPowerBelowASelfPoweredHubDoesNotPassThroughItsBusPoweredParent() throws {
+    let outer = SimulatedHub(speed: .high, ports: 4, selfPowered: false)
+    // 200 mA for the outer hub itself leaves exactly 300 mA below it.
+    outer.configurations[0].maxPower = 100
+    let inner = SimulatedHub(speed: .high, ports: 1, selfPowered: true)
+    let independent = powerDevice(maxPower: 125)  // 250 mA, supplied by the inner hub
+    inner.attach(independent, port: 1)
+    outer.attach(inner, port: 1)
+    var bus = try Bus { $0.attach(outer, port: 1) }
+    XCTAssertNotNil(bus.device(at: [1, 1, 1]))
+
+    // All three remaining outer ports may take their unit load: the 250 mA
+    // device below the self-powered hub is not part of the outer hub's budget.
+    let devices = (0..<3).map { _ in powerDevice(maxPower: 50) }
+    for (index, device) in devices.enumerated() { outer.attach(device, port: index + 2) }
+    try bus.settle()
+    XCTAssertNotNil(bus.device(at: [1, 2]))
+    XCTAssertNotNil(bus.device(at: [1, 3]))
+    XCTAssertNotNil(bus.device(at: [1, 4]))
+    XCTAssertEqual(bus.refused.map(\.path), [])
+    XCTAssertEqual(bus.model.findings, [])
+  }
+
   func testUnpluggingAHubRetractsEverythingBelowIt() throws {
     let hub = SimulatedHub(speed: .high, ports: 4)
     let keyboard = SimulatedKeyboard()
@@ -454,14 +569,17 @@ final class SimulationTests: XCTestCase {
   }
 
   func testAControllerThatLosesPowerInSleepFindsHubsAndDevicesAgain() throws {
-    let hub = SimulatedHub(speed: .high, ports: 2)
-    let keyboard = SimulatedKeyboard()
-    hub.attach(keyboard, port: 1)
+    let hub = SimulatedHub(speed: .high, ports: 2, selfPowered: false)
+    // 200 mA for the hub itself leaves 300 mA below it. The two 100 mA
+    // devices fit only when a controller restart does not charge them twice.
+    hub.configurations[0].maxPower = 100
+    hub.attach(powerDevice(maxPower: 50), port: 1)
+    hub.attach(powerDevice(maxPower: 50), port: 2)
     var bus = try Bus {
       $0.attach(hub, port: 1)
       $0.attach(SimulatedLoopback(speed: .superSpeed), port: 3)
     }
-    XCTAssertEqual(bus.devices.count, 3)
+    XCTAssertEqual(bus.devices.count, 4)
     try bus.controller.suspendController(wake: UsbWakePolicy(remoteWakeup: true, connection: false)).get()
     bus.model.losePower()
     for event in try bus.controller.resumeController().get() {
@@ -469,7 +587,7 @@ final class SimulationTests: XCTestCase {
     }
     XCTAssertTrue(bus.devices.isEmpty)
     try bus.settle()
-    XCTAssertEqual(Set(bus.devices.values.map(\.portPath.bytes)), [[1], [1, 1], [3]])
+    XCTAssertEqual(Set(bus.devices.values.map(\.portPath.bytes)), [[1], [1, 1], [1, 2], [3]])
     let data = try XCTUnwrap(bus.device(at: [3]))
     XCTAssertEqual(try echo(bus, data.slot, pattern(33, seed: 3)), pattern(33, seed: 3))
     XCTAssertEqual(bus.model.findings, [])

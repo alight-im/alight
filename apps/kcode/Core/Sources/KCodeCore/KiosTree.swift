@@ -210,7 +210,8 @@ public struct KiosTree: Sendable {
   ) async throws -> [String] {
     let modules = Self.kiosModuleDirectory(in: sdk, for: destination)
     try FileManager.default.createDirectory(at: modules, withIntermediateDirectories: true)
-    let umbrella = try await umbrellaPackage(using: driver, excluding: excluding, including: including)
+    let umbrella = try await umbrellaPackage(
+      using: driver, excluding: excluding, including: including, toolchain: toolchain)
     var request = BuildRequest(package: umbrella.directory, configuration: configuration)
     request.kiosAliasing = false
     // The umbrella is generated pipeline state, not a read-only checkout;
@@ -355,12 +356,13 @@ public struct KiosTree: Sendable {
   func umbrellaPackage(
     using driver: SwiftPMDriver,
     excluding: Set<String> = [],
-    including: Set<String>? = nil
+    including: Set<String>? = nil,
+    toolchain: String? = nil
   ) async throws
     -> (directory: URL, packages: [String])
   {
     let selection = try await selectedPackages(
-      excluding: excluding, including: including, using: driver)
+      excluding: excluding, including: including, using: driver, toolchain: toolchain)
     let umbrellaName: String
     if let including {
       // A narrow selection needs a distinct package identity and therefore a
@@ -384,7 +386,7 @@ public struct KiosTree: Sendable {
     var conditionsByPackage: [String: String] = [:]
     let names = selection.covered.map(\.lastPathComponent)
     for package in selection.roots {
-      let libraries = try await libraryProducts(of: package, using: driver)
+      let libraries = try await libraryProducts(of: package, using: driver, toolchain: toolchain)
       guard !libraries.isEmpty else { continue }
       let identity = package.lastPathComponent
       packageLines.append("    .package(path: \"../../\(identity)\"),")
@@ -503,7 +505,8 @@ public struct KiosTree: Sendable {
   func selectedPackages(
     excluding: Set<String>,
     including: Set<String>?,
-    using driver: SwiftPMDriver
+    using driver: SwiftPMDriver,
+    toolchain: String? = nil
   ) async throws -> (roots: [URL], covered: [URL]) {
     let roots = packages.filter { package in
       if excluding.contains(package.lastPathComponent) { return false }
@@ -518,7 +521,7 @@ public struct KiosTree: Sendable {
     while index < queue.count {
       let package = queue[index]
       index += 1
-      for dependency in try await localKiosPackageNames(of: package, using: driver)
+      for dependency in try await localKiosPackageNames(of: package, using: driver, toolchain: toolchain)
       where selected.insert(dependency).inserted {
         if let dependencyPackage = packages.first(where: { $0.lastPathComponent == dependency }) {
           queue.append(dependencyPackage)
@@ -532,7 +535,9 @@ public struct KiosTree: Sendable {
   /// manifest and cached beside the product cache. Only file-system package
   /// dependencies inside this tree count; remote support dependencies are
   /// not KiOS framework packages.
-  func localKiosPackageNames(of package: URL, using driver: SwiftPMDriver) async throws -> [String] {
+  func localKiosPackageNames(
+    of package: URL, using driver: SwiftPMDriver, toolchain: String? = nil
+  ) async throws -> [String] {
     let manifestFile = package.appending(path: "Package.swift")
     let attributes = try FileManager.default.attributesOfItem(atPath: manifestFile.path)
     let modified = (attributes[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
@@ -548,7 +553,9 @@ public struct KiosTree: Sendable {
       }
     }
 
-    let manifest = try await driver.manifest(for: package)
+    var request = BuildRequest(package: package)
+    request.toolchain = toolchain
+    let manifest = try await driver.manifest(for: package, using: request)
     let packagesByPath = Dictionary(
       packages.map { ($0.standardizedFileURL.path, $0.lastPathComponent) },
       uniquingKeysWith: { first, _ in first })
@@ -572,7 +579,9 @@ public struct KiosTree: Sendable {
   /// by `Package.swift`'s size and modification time: SwiftPM takes about a
   /// second per manifest, so reading 86 of them on every build cost a
   /// minute before compiling started.
-  func libraryProducts(of package: URL, using driver: SwiftPMDriver) async throws -> [String] {
+  func libraryProducts(
+    of package: URL, using driver: SwiftPMDriver, toolchain: String? = nil
+  ) async throws -> [String] {
     let manifestFile = package.appending(path: "Package.swift")
     let attributes = try FileManager.default.attributesOfItem(atPath: manifestFile.path)
     let modified = (attributes[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
@@ -587,7 +596,9 @@ public struct KiosTree: Sendable {
         return lines.filter { !$0.isEmpty }
       }
     }
-    let manifest = try await driver.manifest(for: package)
+    var request = BuildRequest(package: package)
+    request.toolchain = toolchain
+    let manifest = try await driver.manifest(for: package, using: request)
     let executables = Set(manifest.targets.filter { $0.type == "executable" || $0.type == "test" }.map(\.name))
     let libraries = manifest.products
       .filter { !($0.targets ?? []).contains(where: executables.contains) }
