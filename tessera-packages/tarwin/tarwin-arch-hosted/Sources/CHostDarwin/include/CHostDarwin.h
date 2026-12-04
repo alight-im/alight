@@ -5,6 +5,7 @@
 #include <mach/notify.h>
 #include <pthread.h>
 #include <pthread/qos.h>
+#include <spawn.h>
 #include <sys/event.h>
 
 typedef struct {
@@ -109,5 +110,7 @@ int th_apply_policy(pthread_t, th_scheduling_state *, int, uint64_t, uint64_t, u
 int th_read_time_constraint(pthread_t, uint64_t *, uint64_t *, uint64_t *);
 void th_release_policy(th_scheduling_state *);
 void th_deliberate_fault(void);
+int th_posix_spawnattr_set_task_launch(posix_spawnattr_t *, int);
+int th_signal_state_is_clean(void);
 int th_kevent(int, const struct kevent *, int, struct kevent *, int, const struct timespec *);
 #endif

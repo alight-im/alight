@@ -25,6 +25,45 @@ static int th_terminate_task(mach_port_t task) {
   return kill(pid, SIGKILL) == 0 ? KERN_SUCCESS : errno;
 }
 
+/// A hosted task must not inherit the spawning worker's signal state: an
+/// inherited mask could keep even SIGCONT from resuming the suspended launch,
+/// and an ignored disposition survives exec. Every resettable signal returns
+/// to its default while SIGKILL and SIGSTOP already retain theirs.
+int th_posix_spawnattr_set_task_launch(posix_spawnattr_t *attributes,
+    int start_suspended) {
+  sigset_t empty;
+  sigset_t defaults;
+  sigemptyset(&empty);
+  sigemptyset(&defaults);
+  for (int signal = 1; signal < NSIG; signal++) {
+    if (signal == SIGKILL || signal == SIGSTOP) continue;
+    if (sigaddset(&defaults, signal) != 0) return errno;
+  }
+  int status = posix_spawnattr_setsigmask(attributes, &empty);
+  if (status != 0) return status;
+  status = posix_spawnattr_setsigdefault(attributes, &defaults);
+  if (status != 0) return status;
+  short flags = POSIX_SPAWN_CLOEXEC_DEFAULT | POSIX_SPAWN_SETSIGMASK |
+    POSIX_SPAWN_SETSIGDEF;
+  if (start_suspended) flags |= POSIX_SPAWN_START_SUSPENDED;
+  return posix_spawnattr_setflags(attributes, flags);
+}
+
+int th_signal_state_is_clean(void) {
+  sigset_t mask;
+  sigemptyset(&mask);
+  if (sigprocmask(SIG_BLOCK, NULL, &mask) != 0) return 0;
+  for (int signal = 1; signal < NSIG; signal++) {
+    if (sigismember(&mask, signal)) return 0;
+    if (signal == SIGKILL || signal == SIGSTOP) continue;
+    struct sigaction action;
+    memset(&action, 0, sizeof(action));
+    if (sigaction(signal, NULL, &action) != 0) continue;
+    if (action.sa_handler != SIG_DFL) return 0;
+  }
+  return 1;
+}
+
 int th_kevent(int fd, const struct kevent *changes, int nchanges,
     struct kevent *events, int nevents, const struct timespec *timeout) {
   return kevent(fd, changes, nchanges, events, nevents, timeout);

@@ -46,13 +46,15 @@ callers. Mach requires each message's total size to use its four-byte user
 wire granularity and does not carry a separate inline payload length. Sends
 whose size the user ABI cannot represent therefore fail locally rather than
 being padded or truncated; representable payloads are copied exactly.
-Receiving copies only the payload arrived with and reads audit trailers at
-Mach's rounded message boundary, including after payloads whose size is not
-a multiple of the larger audit-trailer alignment. An audit trailer becomes
-`HostAuditIdentity` through the host audit-system extraction routines: its
-process number and version together identify one execution even after the
-number is recycled, while the user, group and session fields remain visible
-for authorization decisions. `HostAuditIdentity(task:)` reads the same
+Receiving reserves Mach's complete format-zero security trailer even when no
+audit is requested, so an empty message fits exactly rather than reporting
+`MACH_RCV_TOO_LARGE`. It copies only the payload arrived with and reads audit
+trailers at Mach's rounded message boundary, including after payloads whose
+size is not a multiple of the larger audit-trailer alignment. An audit
+trailer becomes `HostAuditIdentity` through the host audit-system extraction
+routines: its process number and version together identify one execution even
+after the number is recycled, while the user, group and session fields remain
+visible for authorization decisions. `HostAuditIdentity(task:)` reads the same
 identity independently through a task send right. Linux has no Mach ports,
 so the same interface fails closed there rather than imitating kernel
 rights with file descriptors.
@@ -182,6 +184,20 @@ object reference is released. Linux has no kernel work interval object, so
 construction fails closed there rather than pretending a thread attribute is
 one.
 
+`HostProcess` is the exact child-process launch beneath hosted tasks. It uses
+`posix_spawn` with no inherited file descriptors, an empty environment, and a
+clean signal mask and dispositions (so the spawning worker's signal state
+cannot make the launch unresumable), starts the child suspended by default,
+and requires a borrowed send right to install as the child's
+bootstrap special port; omitting that right would silently expose the parent's
+ambient bootstrap namespace. That ordering lets the owner register the
+process-exit edge before user code resumes; the edge does not reap the child.
+`reap` is nonblocking, caches the exact wait status once, decodes either an
+exit code or terminating signal, and refuses external reaping rather than
+accepting a recycled process number. `terminate` sends SIGKILL without hiding
+the later exit status, and destroying an unreaped owner kills and reaps its
+child so neither a running task nor a zombie escapes Tarwin process ownership.
+
 Exceptions use `EXCEPTION_DEFAULT | MACH_EXCEPTION_CODES`, retrieving
 `ARM_THREAD_STATE64` from the supplied faulting thread right. This avoids
 depending on protected-identity exception APIs for this stage. Sinks run on
@@ -225,6 +241,9 @@ evidence for the gate budget of TarwinHosted.md section 6 beside unrelated
 queued traffic. `HostWorkIntervalBenchmarks` prints start, update and finish
 progress reporting beside unrelated live workgroups, the evidence that XNU's
 work interval path does not scan the process's other workgroups.
+`HostProcessBenchmarks` prints exact child launch cost beside unrelated live
+processes, the evidence that process supervision does not scan the tasks
+already launched.
 
 ## The hosted architecture port
 
