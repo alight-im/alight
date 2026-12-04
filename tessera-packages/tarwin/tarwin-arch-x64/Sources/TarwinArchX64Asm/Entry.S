@@ -21,6 +21,8 @@
 .equ TARWIN_X64_CONTEXT_SIZE, 1152
 .equ TARWIN_X64_CONTEXT_ALIGN, 64
 .equ TARWIN_X64_XSAVE_EAGER_AVX512_MASK, 0xe7
+.equ TARWIN_X64_XSAVE_EAGER_APX_MASK, 0x80007
+.equ TARWIN_X64_XSAVE_EAGER_AVX512_APX_MASK, 0x800e7
 
 .equ TARWIN_X64_FRAME_RAX, 0
 .equ TARWIN_X64_FRAME_RBX, 8
@@ -839,7 +841,12 @@ tarwin_x64_context_switch_xsave:
     test $63, %rcx
     jne 8f
     cmp $TARWIN_X64_XSAVE_EAGER_AVX512_MASK, %r8
-    jne 8f                    /* exact eager baseline|AVX512, never AMX */
+    je 6f                     /* exact eager baseline|AVX512, never AMX */
+    cmp $TARWIN_X64_XSAVE_EAGER_APX_MASK, %r8
+    je 6f                     /* baseline and R16...R31 */
+    cmp $TARWIN_X64_XSAVE_EAGER_AVX512_APX_MASK, %r8
+    jne 8f                    /* no other set is an eager image */
+6:
 
     mov %rdx, %r9             /* outgoing XSAVE storage */
     mov %rcx, %r10            /* incoming XSAVE storage */

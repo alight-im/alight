@@ -57,6 +57,7 @@ for symbol in \
   tarwin_aarch64_write_cnthp_tval \
   tarwin_aarch64_rndr_checked \
   tarwin_aarch64_rndrrs_checked \
+  tarwin_aarch64_smccc_call \
   tarwin_aarch64_cache_clean_poc \
   tarwin_aarch64_read_cpacr \
   tarwin_aarch64_write_cpacr \

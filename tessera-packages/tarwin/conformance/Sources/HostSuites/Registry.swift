@@ -1005,6 +1005,12 @@ let hostSuiteEntries: [HostSuiteEntry] = [
     additionalSuites: ["platform"],
     requirements: [.qemu]),
   HostSuiteEntry(
+    script: "probe.aarch64.entropy", suite: "security",
+    path: "tarwin-arch-aarch64/tests/EntropyProbe/run.sh",
+    relatedCases: ["security.random"],
+    additionalSuites: ["platform"],
+    requirements: [.qemu]),
+  HostSuiteEntry(
     script: "probe.aarch64.kernel-floating-point", suite: "scheduling",
     path: "tarwin-arch-aarch64/tests/KernelFloatingPointProbe/run.sh",
     relatedCases: ["sched.kernel-floating-point", "train.kernel-profile"],

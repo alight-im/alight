@@ -99,6 +99,7 @@ void tarwin_aarch64_populate_user_copy_faults(uint64_t *out14);
 
 /* PSCI and validated translation-root transitions. */
 uint64_t tarwin_psci_smc(uint64_t fid, uint64_t a, uint64_t b, uint64_t c);
+void tarwin_aarch64_smccc_call(uint64_t fid, uint64_t a, uint64_t b, uint64_t c, uint64_t *results4);
 uint32_t tarwin_w1_switch_user_root(uint64_t user, uint64_t host);
 uint32_t tarwin_w1_switch_user_root_tagged(uint64_t user, uint64_t host);
 uint32_t tarwin_w1_switch_guarded_root(uint64_t user, uint64_t host);

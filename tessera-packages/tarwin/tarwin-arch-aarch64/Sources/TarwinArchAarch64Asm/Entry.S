@@ -1797,6 +1797,31 @@ tarwin_psci_smc:
     isb
     ret
 
+/* void tarwin_aarch64_smccc_call(fid, a, b, c, uint64_t results[4]): one
+ * call of the SMC calling convention whose four result registers the caller
+ * reads (the TRNG firmware interface returns entropy in x1-x3).  The result
+ * pointer is kept in x19 across the call: the convention preserves x4-x17
+ * only from version 1.1, and firmware older than that must not be able to
+ * redirect the store.  x4-x7 are passed as zero so no stale kernel value
+ * reaches firmware as an argument. */
+.balign 16
+.globl tarwin_aarch64_smccc_call
+tarwin_aarch64_smccc_call:
+    bti c
+    str x19, [sp, #-16]!
+    mov x19, x4
+    mov x4, xzr
+    mov x5, xzr
+    mov x6, xzr
+    mov x7, xzr
+    dsb sy
+    smc #0
+    isb
+    stp x0, x1, [x19]
+    stp x2, x3, [x19, #16]
+    ldr x19, [sp], #16
+    ret
+
 /* Fully witnessed translation-root replacement.  In addition to the two root
  * values, the caller supplies the exact machine-wide TCR, TCR2 (or all ones
  * when TCR2 is absent), PIR/PIRE0 and MAIR values constructed by
