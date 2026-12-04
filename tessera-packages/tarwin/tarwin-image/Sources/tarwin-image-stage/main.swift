@@ -596,7 +596,7 @@ guard fileManager.createFile(atPath: temporaryOutput, contents: nil),
   let output = FileHandle(forWritingAtPath: temporaryOutput)
 else { fail("cannot write \(outputPath)") }
 var outputInstalled = false
-func outputFailure(_ message: String) -> Never {
+@MainActor func outputFailure(_ message: String) -> Never {
   try? output.close()
   if !outputInstalled { try? fileManager.removeItem(atPath: temporaryOutput) }
   fail(message)
