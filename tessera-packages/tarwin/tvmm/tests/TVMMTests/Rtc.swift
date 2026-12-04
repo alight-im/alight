@@ -317,6 +317,19 @@ private func transfer(
   #expect(host.load16Acquire(770) == 1)
   #expect(vword(host.bytes, 776, 4) == 16)
   #expect(host.line)
+
+  // The stopped record carries the enabled alarm itself. A restore recreates
+  // exactly one host generation for it and reproduces the same device record.
+  let stopped = try #require(device.function.stoppedState())
+  let restoredHost = ClockPort()
+  restoredHost.readings[0] = 0
+  let restored = try #require(VirtioRTC(queueSize: 4, vectors: 3, clocks: clocks(), host: restoredHost))
+  #expect(restored.function.restoreStoppedState(stopped))
+  #expect(restoredHost.alarmWrites.count == 1)
+  #expect(restoredHost.alarmWrites[0].0 == 0)
+  #expect(restoredHost.alarmWrites[0].1 == 50)
+  #expect(restoredHost.alarmWrites[0].2)
+  #expect(restored.function.stoppedState() == stopped)
 }
 
 
@@ -357,7 +370,7 @@ private func alarmFreeClocks() throws -> [VirtioRTCClock] {
   #expect(restored.function.stoppedState() == state)
 
   let alarmed = try #require(VirtioRTC(queueSize: 4, vectors: 3, clocks: clocks(), host: ClockPort()))
-  #expect(alarmed.function.stoppedState() == nil)
+  #expect(alarmed.function.stoppedState() != nil)
 }
 
 #if os(Linux) && arch(x86_64)

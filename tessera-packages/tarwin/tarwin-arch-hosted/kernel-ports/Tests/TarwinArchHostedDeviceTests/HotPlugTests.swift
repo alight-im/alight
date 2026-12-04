@@ -142,6 +142,25 @@ final class HostedPCIHotPlugTests: XCTestCase {
       0x1AF4)
   }
 
+  func testTarwinDeviceHotPlugReportsSurpriseRemovalAndReinserts() throws {
+    let harness = try makeHostedHotPlugHarness()
+    var slot = PciHotPlugSlot(bus: harness.bus, facts: harness.facts)
+    _ = try arriveHostedCard(harness: harness, slot: &slot)
+
+    XCTAssertEqual(harness.bridge.remove(below: harness.port), 1)
+    XCTAssertEqual(
+      serviceHostedHotPlug(&slot, machine: harness.machine, milliseconds: 40),
+      [.removed(.surprise)])
+    XCTAssertEqual(slot.phase, .empty)
+
+    let description = HostedPCIFunctionDescription(
+      vendor: 0x1AF4, device: 0x1007, classCode: 0x01_0802)
+    XCTAssertNotNil(harness.bridge.insert(description, below: harness.port))
+    XCTAssertEqual(
+      serviceHostedHotPlug(&slot, machine: harness.machine, milliseconds: 1_250), [.arrived])
+    XCTAssertEqual(slot.phase, .on)
+  }
+
   func testTarwinDeviceHotPlugReportsAPowerFaultAndLeavesTheSlotOff() throws {
     let harness = try makeHostedHotPlugHarness()
     var slot = PciHotPlugSlot(bus: harness.bus, facts: harness.facts)

@@ -428,10 +428,24 @@ final class KernelSchedulerTests: XCTestCase {
       repeating: KernelSchedulerCPU(
         cluster: 0, features: .max, capacity: 1_000, energy: 1, efficiency: false,
         isolatedSiblings: false), count: 2)
+    let meterWords = UnsafeMutableBufferPointer<UInt64>.allocate(
+      capacity: 2 * SchedulerTargetMeter.storageWords)
+    defer { meterWords.deallocate() }
+    var meters: [SchedulerTargetMeter] = []
+    for cpu in 0..<2 {
+      let start = meterWords.baseAddress! + cpu * SchedulerTargetMeter.storageWords
+      meters.append(
+        SchedulerTargetMeter(
+          storage: UnsafeMutableBufferPointer(
+            start: start, count: SchedulerTargetMeter.storageWords))!)
+    }
     let composed = cpus.withUnsafeBufferPointer { cpus in
       Scheduler.compose(
         in: memory, cpus: cpus, clocks: &clocks, threadsPerCPU: 64, timerSlots: 16, now: 0,
-        machine: { _ in HostMachine() })
+        machine: { cpu in
+          SchedulerTargetMachine(
+            machine: HostMachine(), clock: HostTargetClock(), meter: meters[cpu])
+        })
     }
     XCTAssertNil(composed)
   }

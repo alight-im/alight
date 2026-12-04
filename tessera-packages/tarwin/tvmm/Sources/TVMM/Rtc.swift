@@ -536,29 +536,102 @@ private final class RTCBackend: VirtioPCIBackend {
   func readConfig(offset: Int, width: Int) -> UInt64? { nil }
   func writeConfig(offset: Int, width: Int, value: UInt64) -> Bool { false }
 
-  // What a guest can observe of an alarm-free clock device is only where its
-  // request queue stands. Alarm state is deliberately not half-carried: a
-  // clock with alarm support cannot be snapshotted until the host alarm
-  // generation itself is part of the record.
+  private var hasAlarmClocks: Bool { state.clocks.contains { $0.alarm } }
+
+  /// What a guest can observe: where the device's queues stand and, for an
+  /// alarm-capable device, each clock's alarm time, enablement and pending
+  /// expiration. Host timer ownership is recreated from those exact facts on
+  /// restore; it is not a second, divergent copy of the alarm state.
   func stoppedState() -> [UInt8]? {
-    guard !state.clocks.contains(where: { $0.alarm }) else { return nil }
-    return encodeQueues([pumps[0]], master: master)
+    guard hasAlarmClocks else { return encodeQueues([pumps[0]], master: master) }
+    var out = StateWriter()
+    out.put(counted: encodeQueues([pumps[0], pumps[1]], master: master))
+    out.put(UInt64(state.clocks.count), 1)
+    for alarm in state.alarms {
+      out.put(alarm.time, 8)
+      out.put(alarm.enabled)
+      out.put(alarm.expirationPending)
+    }
+    return out.bytes
   }
 
   func restoreStoppedState(_ bytes: [UInt8], queues: [SplitQueueLayout]) -> Bool {
-    guard !state.clocks.contains(where: { $0.alarm }), pumps.isEmpty,
-      let decoded = decodeQueues(bytes, count: 1, layouts: queues)
-    else { return false }
-    transportStateDidChange()
-    if let position = decoded.queues[0] {
-      guard pin(queue: 0, layout: queues[0]) else {
+    guard pumps.isEmpty else { return false }
+    if !hasAlarmClocks {
+      guard let decoded = decodeQueues(bytes, count: 1, layouts: queues) else { return false }
+      transportStateDidChange()
+      if let position = decoded.queues[0] {
+        guard pin(queue: 0, layout: queues[0]) else {
+          _ = reset()
+          return false
+        }
+        pumps[0]?.nextAvail = position.nextAvail
+        pumps[0]?.nextUsed = position.nextUsed
+        pumps[0]?.broken = position.broken
+      }
+      guard setBusMaster(decoded.master) else {
         _ = reset()
         return false
       }
-      pumps[0]?.nextAvail = position.nextAvail
-      pumps[0]?.nextUsed = position.nextUsed
-      pumps[0]?.broken = position.broken
+      return true
     }
-    return setBusMaster(decoded.master)
+
+    var input = StateReader(bytes)
+    let positions = input.counted()
+    let clockCount = Int(input.take(1))
+    var recorded: [VirtioRTCAlarmState] = []
+    for _ in 0..<clockCount {
+      let time = input.take(8)
+      let enabled = input.flag()
+      let pending = input.flag()
+      recorded.append(VirtioRTCAlarmState(time: time, enabled: enabled, expirationPending: pending))
+    }
+    guard input.finished, clockCount == state.clocks.count,
+      let decoded = decodeQueues(positions, count: 2, layouts: queues)
+    else { return false }
+    for index in state.clocks.indices {
+      if !state.clocks[index].alarm {
+        guard !recorded[index].enabled, !recorded[index].expirationPending,
+          recorded[index].time == 0
+        else { return false }
+      } else if !recorded[index].enabled {
+        guard !recorded[index].expirationPending else { return false }
+      }
+    }
+
+    transportStateDidChange()
+    for (queue, position) in decoded.queues.enumerated() {
+      guard let position else { continue }
+      guard pin(queue: queue, layout: queues[queue]) else {
+        _ = reset()
+        return false
+      }
+      pumps[queue]?.nextAvail = position.nextAvail
+      pumps[queue]?.nextUsed = position.nextUsed
+      pumps[queue]?.broken = position.broken
+    }
+
+    var restored = recorded
+    for index in state.clocks.indices where state.clocks[index].alarm && recorded[index].enabled {
+      let answer = host.setAlarm(
+        clockID: UInt16(index), clock: state.clocks[index], time: recorded[index].time,
+        enabled: true)
+      switch answer {
+      case .armed:
+        break
+      case .expired:
+        restored[index].expirationPending = true
+        host.schedule(queue: 1, waiting: false)
+      case .disabled, .failure:
+        _ = reset()
+        return false
+      }
+    }
+    state.alarms = restored
+    guard setBusMaster(decoded.master) else {
+      _ = reset()
+      return false
+    }
+    return true
   }
 }

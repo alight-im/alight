@@ -60,6 +60,10 @@ private func packageFolder(filePath: String = #filePath) -> URL {
   #expect(manifest.hook == ProbeHook.packet && manifest.hookIdentifier == 443)
   #expect(manifest.worstCaseCost == signed.worstCaseCost)
   #expect(layout.entry == 0x1000 + signed.entryOffset)
+  #expect(layout.executableBytes == UInt64(signed.text.count))
+  let textStart = 0x1000
+  let embeddedText = Array(signed.image[textStart ..< textStart + signed.text.count])
+  #expect(embeddedText == signed.text)
 }
 
 @Test func failedPrivateKeyOperationProducesNoSignedBuild() {
