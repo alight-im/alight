@@ -59,7 +59,12 @@ name: Release
 #   workflow or its scripts also run that suite on pushes and pull requests,
 #   so a regression is caught where it lands instead of at the next tag. The
 #   Linux validation compiles the release planner once and exercises the
-#   resulting binary against its manifest fixtures inside the job timeout;
+#   resulting binary against its manifest fixtures inside the job timeout.
+#   Package-manifest, validation-source, mirror-boundary and vetted-plugin
+#   input changes also run a lighter registered-release smoke: every currently
+#   source-containable Linux registration is planned against the real
+#   checkout, so product, dependency or validation-registry drift is caught
+#   with the change that caused it rather than at the next manual release dispatch;
 # - only a manual dispatch can enter the release path: the push and
 #   pull-request triggers above are automation validation only, while write
 #   permission is confined to the final publication job rather than being
@@ -208,10 +213,24 @@ on:
     paths:
       - .github/workflows/release.yml
       - .github/scripts/**
+      - GITHUB_MIRROR_ALLOW_LIST.txt
+      - '**/Package.swift'
+      - tessera-packages/tarwin/TARWIN-CHANGES.md
+      - tessera-packages/tarwin/tarwin-syscall/Sources/TarwinSyscall/CallNumbers.swift
+      - tessera-packages/tarwin/tarwin-image/tests/**/*.swift
+      - tessera-packages/tarwin/tarboot/tests/**/*.swift
+      - tessera-packages/tarwin/packaging/tests/**/*.swift
   pull_request:
     paths:
       - .github/workflows/release.yml
       - .github/scripts/**
+      - GITHUB_MIRROR_ALLOW_LIST.txt
+      - '**/Package.swift'
+      - tessera-packages/tarwin/TARWIN-CHANGES.md
+      - tessera-packages/tarwin/tarwin-syscall/Sources/TarwinSyscall/CallNumbers.swift
+      - tessera-packages/tarwin/tarwin-image/tests/**/*.swift
+      - tessera-packages/tarwin/tarboot/tests/**/*.swift
+      - tessera-packages/tarwin/packaging/tests/**/*.swift
 
 # Publication itself elevates its own job to contents: write. Every other
 # job only checks out source and uses the artifact service, so the default
@@ -241,6 +260,27 @@ jobs:
         run: bash .github/scripts/check_linux_toolchain.sh
       - name: Regression-test the release automation
         run: bash .github/scripts/test_release_scripts.sh
+
+  release-plan-smoke:
+    name: Source-containable release plan smoke (Linux)
+    if: github.event_name != 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    container: swift:6.4.2-noble@sha256:97b9d09f1e922ee794067ea8eec4874083c97d2d5027a6a409e398d82ebca016
+    timeout-minutes: 10
+    steps:
+      # The smoke is release evidence about this exact checkout, so it uses
+      # the same transient-checkout isolation as the publication path.
+      - id: checkout-first
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        continue-on-error: true
+      - if: steps.checkout-first.outcome == 'failure'
+        run: sleep 15
+      - if: steps.checkout-first.outcome == 'failure'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Require the Swift 6.4.2 Linux toolchain
+        run: bash .github/scripts/check_linux_toolchain.sh
+      - name: Plan every source-containable registered Linux release
+        run: swift .github/scripts/detect_dirty.swift --release-smoke
 
   plan:
     name: Release plan
