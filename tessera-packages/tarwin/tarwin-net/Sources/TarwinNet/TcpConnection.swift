@@ -19,11 +19,6 @@ public enum TcpControlLaw: Equatable {
   case bbr
 }
 
-public enum TcpState: Equatable {
-  case idle, synSent, synReceived, established, closeWait, finWait1, finWait2, closing, lastAck,
-    timeWait,
-    closed, reset, timedOut
-}
 private typealias Flight = TcpFlight
 private enum DeferredSend {
   case byte(UInt8)

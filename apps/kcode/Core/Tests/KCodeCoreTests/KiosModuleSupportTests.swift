@@ -1,0 +1,127 @@
+import Foundation
+import Testing
+@testable import KCodeCore
+
+@Suite("KiOS module support artifacts")
+struct KiosModuleSupportTests {
+  struct Fixture {
+    let root: URL
+    let modules: URL
+
+    init() throws {
+      root = FileManager.default.temporaryDirectory
+        .appending(path: "kcode-kios-support-\(UUID().uuidString)", directoryHint: .isDirectory)
+      modules = root.appending(path: "modules", directoryHint: .isDirectory)
+      try FileManager.default.createDirectory(at: modules, withIntermediateDirectories: true)
+    }
+
+    func addTool(_ name: String) throws -> URL {
+      let tool = modules.appending(path: name)
+      FileManager.default.createFile(atPath: tool.path, contents: Data("#!/bin/sh\n".utf8))
+      try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: tool.path)
+      return tool
+    }
+
+    func addFile(_ name: String) -> URL {
+      let file = modules.appending(path: name)
+      FileManager.default.createFile(atPath: file.path, contents: Data())
+      return file
+    }
+  }
+
+  @Test func compilerToolNamesDecodeTheirMacroModule() {
+    #expect(KiosTree.compilerToolModuleName("KSwiftUICoreMacros-tool") == "KSwiftUICoreMacros")
+    #expect(KiosTree.compilerToolModuleName("KSwiftUICoreMacros-tool.exe") == "KSwiftUICoreMacros")
+    #expect(KiosTree.compilerToolModuleName("KwiftUI.swiftmodule") == nil)
+    #expect(KiosTree.compilerToolModuleName("-tool") == nil)
+  }
+
+  @Test func macroToolsJoinTheCompileCommand() throws {
+    let fixture = try Fixture()
+    let tool = try fixture.addTool("KSwiftUICoreMacros-tool")
+    let driver = SwiftPMDriver(console: .quiet)
+    let plugins = driver.macroPlugins(in: [fixture.modules])
+    #expect(plugins == ["KSwiftUICoreMacros": tool])
+
+    let modules = KiosModuleSet(
+      directories: [fixture.modules], modules: ["KwiftUI"], macroPlugins: plugins)
+    let command = try driver.buildCommand(
+      for: BuildRequest(package: fixture.root), kiosModules: modules)
+    guard let flag = command.arguments.firstIndex(of: "-load-plugin-executable") else {
+      Issue.record("missing -load-plugin-executable in \(command.arguments)")
+      return
+    }
+    #expect(command.arguments[flag + 1] == "-Xswiftc")
+    #expect(command.arguments[flag + 2] == "\(tool.path)#KSwiftUICoreMacros")
+  }
+
+  @Test func openSourceFoundationAddsItsDefineAndImplicitModules() throws {
+    let driver = SwiftPMDriver(console: .quiet)
+    let modules = KiosModuleSet(
+      directories: [], modules: ["Foundation", "FoundationNetworking", "FoundationXML"])
+    let command = try driver.buildCommand(
+      for: BuildRequest(package: URL(fileURLWithPath: "/tmp/p")), kiosModules: modules)
+
+    #expect(command.arguments.contains("-DKIOS_OPEN_SOURCE_FOUNDATION"))
+    #expect(command.arguments.contains("FoundationNetworking"))
+    #expect(command.arguments.contains("FoundationXML"))
+    #if canImport(Darwin)
+    #expect(command.arguments.contains("Darwin"))
+    #else
+    #expect(!command.arguments.contains("Darwin"))
+    #endif
+    for module in ["FoundationNetworking", "FoundationXML"] {
+      guard let index = command.arguments.firstIndex(of: module) else {
+        Issue.record("missing implicit import of \(module)")
+        continue
+      }
+      #expect(command.arguments[index - 4] == "-import-module")
+      #expect(command.arguments[index - 1] == "-Xswiftc")
+    }
+  }
+
+  @Test func aggregateArchivesLinkInDependencyOrder() throws {
+    let fixture = try Fixture()
+    let foundation = fixture.addFile("libKiosOpenSourceFoundation.a")
+    let frameworks = fixture.addFile("libKiosFrameworkSet.a")
+    let driver = SwiftPMDriver(console: .quiet)
+
+    let archives = driver.linkerArchives(in: [fixture.modules])
+    #expect(archives == [frameworks, foundation])
+
+    let modules = KiosModuleSet(
+      directories: [fixture.modules], modules: [], linkerArchives: archives)
+    let command = try driver.buildCommand(
+      for: BuildRequest(package: fixture.root), kiosModules: modules)
+    let frameworkIndex = command.arguments.firstIndex(of: frameworks.path)
+    let foundationIndex = command.arguments.firstIndex(of: foundation.path)
+    #expect(frameworkIndex != nil)
+    #expect(foundationIndex != nil)
+    if let frameworkIndex, let foundationIndex {
+      #expect(frameworkIndex < foundationIndex)
+      #expect(command.arguments[frameworkIndex - 1] == "-Xlinker")
+      #expect(command.arguments[foundationIndex - 1] == "-Xlinker")
+    }
+  }
+
+  @Test func supportArtifactsStayOutWhenKiosAliasingIsOff() throws {
+    let fixture = try Fixture()
+    _ = try fixture.addTool("KSwiftUICoreMacros-tool")
+    _ = fixture.addFile("libKiosOpenSourceFoundation.a")
+    let driver = SwiftPMDriver(console: .quiet)
+    let archives = driver.linkerArchives(in: [fixture.modules])
+    let plugins = driver.macroPlugins(in: [fixture.modules])
+    let modules = KiosModuleSet(
+      directories: [fixture.modules],
+      modules: ["Foundation", "FoundationXML"],
+      macroPlugins: plugins,
+      linkerArchives: archives)
+    var request = BuildRequest(package: fixture.root)
+    request.kiosAliasing = false
+
+    let command = try driver.buildCommand(for: request, kiosModules: modules)
+    #expect(!command.arguments.contains("-load-plugin-executable"))
+    #expect(!command.arguments.contains("-DKIOS_OPEN_SOURCE_FOUNDATION"))
+    #expect(!command.arguments.contains(fixture.modules.appending(path: "libKiosOpenSourceFoundation.a").path))
+  }
+}

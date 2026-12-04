@@ -7,14 +7,25 @@ public struct KiosModuleSet: Sendable {
   public var directories: [URL]
   /// KiOS module names available to the build.
   public var modules: Set<String>
+  /// Compiler-plugin executables available to the build, keyed by the
+  /// macro module they implement.
+  public var macroPlugins: [String: URL]
+  /// Static archives of KiOS objects the executable link needs, in link
+  /// order.
+  public var linkerArchives: [URL]
 
-  /// An empty set: no directories, no modules.
+  /// An empty set: no directories, no modules and no support artifacts.
   public static let none = KiosModuleSet(directories: [], modules: [])
 
   /// Creates a set.
-  public init(directories: [URL], modules: Set<String>) {
+  public init(
+    directories: [URL], modules: Set<String>,
+    macroPlugins: [String: URL] = [:], linkerArchives: [URL] = []
+  ) {
     self.directories = directories
     self.modules = modules
+    self.macroPlugins = macroPlugins
+    self.linkerArchives = linkerArchives
   }
 }
 
@@ -199,8 +210,98 @@ public struct SwiftPMDriver: Sendable {
       directories: directories,
       modules: manifest.dependencyClosure(
         product: request.product, target: request.target)
-        .union(modules(in: directories))
+        .union(modules(in: directories)),
+      macroPlugins: macroPlugins(in: directories),
+      linkerArchives: linkerArchives(in: directories)
     )
+  }
+
+  /// Compiler-plugin executables in `directories`, keyed by macro module
+  /// name. SwiftPM writes a macro target's host tool as `<module>-tool`
+  /// beside the products; `kcode kios build` copies it beside the modules
+  /// so a downstream compile can load the macro implementation.
+  public func macroPlugins(in directories: [URL]) -> [String: URL] {
+    var plugins: [String: URL] = [:]
+    for directory in directories {
+      do {
+        for entry in try FileManager.default.contentsOfDirectory(atPath: directory.path) {
+          guard let module = KiosTree.compilerToolModuleName(entry) else { continue }
+          let executable = directory.appending(path: entry)
+          guard FileManager.default.isExecutableFile(atPath: executable.path) else { continue }
+          plugins[module] = executable
+        }
+      } catch {
+        console("note: could not list KiOS compiler plugins at \(directory.path): \(error)")
+      }
+    }
+    return plugins
+  }
+
+  /// The aggregate KiOS archives in `directories`, in link order. The
+  /// framework-set archive comes first so references from framework objects
+  /// resolve against the Foundation archive after it.
+  public func linkerArchives(in directories: [URL]) -> [URL] {
+    var archives: [URL] = []
+    for directory in directories {
+      for name in ["libKiosFrameworkSet.a", "libKiosOpenSourceFoundation.a"] {
+        let archive = directory.appending(path: name)
+        if FileManager.default.fileExists(atPath: archive.path) {
+          archives.append(archive)
+        }
+      }
+    }
+    return archives
+  }
+
+  /// Compiler flags for a module set that carries the open-source
+  /// Foundation. `KIOS_OPEN_SOURCE_FOUNDATION` selects the matching source
+  /// branches, while the networking and XML modules are imported into every
+  /// file because Apple's Foundation includes that API in one module.
+  static func openSourceFoundationFlags(modules: Set<String>, destination: Destination?) -> [String] {
+    guard modules.contains("Foundation") else { return [] }
+    var flags = ["-Xswiftc", "-DKIOS_OPEN_SOURCE_FOUNDATION"]
+    var implicitModules = ["FoundationNetworking", "FoundationXML"].filter { modules.contains($0) }
+    // A host build is an Apple one when KCode itself runs on an Apple
+    // platform; Linux, Windows, Android and web hosts do not have a Darwin
+    // module to import. An explicit triple decides for itself, so a macOS
+    // destination without an architecture still follows the host while a
+    // non-Apple target never receives the import. Apple's Foundation
+    // carries Darwin's POSIX and math surface in the same module, so those
+    // targets see it just as they do there.
+    #if canImport(Darwin)
+    let hostIsApple = true
+    #else
+    let hostIsApple = false
+    #endif
+    let targetIsApple = destination?.targetTriple?.contains("-apple-") ?? hostIsApple
+    if targetIsApple {
+      implicitModules.append("Darwin")
+    }
+    for module in implicitModules {
+      flags += [
+        "-Xswiftc", "-Xfrontend", "-Xswiftc", "-import-module",
+        "-Xswiftc", "-Xfrontend", "-Xswiftc", module,
+      ]
+    }
+    return flags
+  }
+
+  /// `-load-plugin-executable` flags for macro plugins, in module-name
+  /// order so the command is reproducible.
+  static func macroPluginFlags(_ plugins: [String: URL]) -> [String] {
+    plugins.sorted { $0.key < $1.key }.flatMap { module, executable in
+      ["-Xswiftc", "-load-plugin-executable", "-Xswiftc", "\(executable.path)#\(module)"]
+    }
+  }
+
+  /// KiOS compile and link support flags shared by build, test and run.
+  static func kiosSupportFlags(kiosModules: KiosModuleSet, destination: Destination?) -> [String] {
+    var flags = macroPluginFlags(kiosModules.macroPlugins)
+    flags += openSourceFoundationFlags(modules: kiosModules.modules, destination: destination)
+    for archive in kiosModules.linkerArchives {
+      flags += ["-Xlinker", archive.path]
+    }
+    return flags
   }
 
   /// The `swift build` command for `request`, before execution.
@@ -244,6 +345,7 @@ public struct SwiftPMDriver: Sendable {
                       "-Xlinker", "-L", "-Xlinker", directory.path]
       }
       arguments += try KiosClangModules.flags(for: kiosModules.directories)
+      arguments += Self.kiosSupportFlags(kiosModules: kiosModules, destination: request.destination)
     }
     arguments += request.extraSwiftFlags
     return Command(executable: try swiftExecutable(for: request), arguments: arguments)
@@ -305,6 +407,7 @@ public struct SwiftPMDriver: Sendable {
                       "-Xlinker", "-L", "-Xlinker", directory.path]
       }
       arguments += try KiosClangModules.flags(for: kiosModules.directories)
+      arguments += Self.kiosSupportFlags(kiosModules: kiosModules, destination: request.destination)
     }
     arguments += request.extraSwiftFlags
     return Command(executable: try swiftExecutable(for: request), arguments: arguments)
@@ -347,6 +450,7 @@ public struct SwiftPMDriver: Sendable {
                       "-Xlinker", "-L", "-Xlinker", directory.path]
       }
       arguments += try KiosClangModules.flags(for: kiosModules.directories)
+      arguments += Self.kiosSupportFlags(kiosModules: kiosModules, destination: request.destination)
     }
     arguments += request.extraSwiftFlags
     if !programArguments.isEmpty {
@@ -388,6 +492,9 @@ public struct SwiftPMDriver: Sendable {
     if let destination = request.destination {
       arguments += destination.swiftPMFlags
       arguments += destination.iOSFamilySwiftPMFlags
+      if request.buildSystem == .native {
+        arguments += destination.nativeBuildSystemSwiftPMFlags
+      }
     }
     let lines = try await ProcessRunner.output(
       of: Command(

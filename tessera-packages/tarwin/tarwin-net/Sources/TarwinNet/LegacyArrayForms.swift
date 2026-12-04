@@ -133,6 +133,40 @@ struct FlowPacerMap {
   mutating func contains(_ key: UInt64) -> Bool { withTable { $0.contains(key) } }
 }
 
+/// The hosted owner of connection-state snapshot storage (decision
+/// NET-085). A pump's connection table has a fixed capacity, so this map is
+/// sized exactly once; overflow is a connection-accounting bug, never a
+/// growth event.
+struct TcpStateMap {
+  private var words: [UInt64]
+
+  init(capacity: Int) {
+    guard let needed = TcpStateTable.storageWords(capacity: capacity)
+    else { preconditionFailure("connection-state capacity out of range") }
+    words = [UInt64](repeating: 0, count: needed)
+    words.withUnsafeMutableBufferPointer { _ = TcpStateTable(formatting: $0, capacity: capacity)! }
+  }
+
+  private mutating func withTable<R>(_ body: (TcpStateTable) -> R) -> R {
+    words.withUnsafeMutableBufferPointer { body(TcpStateTable(attaching: $0)!) }
+  }
+
+  mutating func upsert(_ key: UInt64, _ state: TcpState) {
+    precondition(
+      withTable({ $0.upsert(key, state) }),
+      "connection states fit the connection table they mirror")
+  }
+
+  mutating func state(of key: UInt64) -> TcpState? {
+    withTable { $0.state(of: key) }
+  }
+
+  @discardableResult
+  mutating func remove(_ key: UInt64) -> Bool { withTable { $0.remove(key) } }
+
+  mutating func contains(_ key: UInt64) -> Bool { withTable { $0.contains(key) } }
+}
+
 /// Array form of the §15.2 peer record writer.
 func storePeer(
   _ address: [UInt8], port: UInt16, interface: UInt32, to b: UnsafeMutableRawBufferPointer

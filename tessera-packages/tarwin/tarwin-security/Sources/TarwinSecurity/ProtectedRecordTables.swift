@@ -372,6 +372,20 @@ public struct ProtectedEntitlementTable: ~Copyable {
 
 // MARK: Rights of resources
 
+/// Why recording a boot resource did or did not happen. `duplicate` covers
+/// both a second object of the same kind and the same object offered under
+/// another kind: either would make one authority answer as two. A store that
+/// reaches the gate but does not land keeps the gate's exact outcome in
+/// `storeFailed`.
+public enum ProtectedResourceCreation: Equatable, Sendable {
+  case created
+  case invalidInput
+  case sealed
+  case duplicate
+  case corruptDirectory
+  case storeFailed(GatedWriteOutcome)
+}
+
 /// The directory of `Resource` authorities (section 9.4): one record per
 /// resource kind, in the slot numbered by the kind, holding the kernel object
 /// identifier of that kind's resource object and the most rights any handle
@@ -427,6 +441,18 @@ public struct ProtectedResourceDirectory: Sendable {
     pages.load(0) != 0
   }
 
+  /// The object recorded as the resource of `kind`, or zero when there is
+  /// none or the slot cannot be trusted. Since zero is never a kernel object
+  /// identifier, a corrupt slot fails closed as absent.
+  public func object<Pages: ProtectedRecordPages>(kind: UInt32, pages: Pages) -> UInt64 {
+    guard kind < layout.kindCount,
+      let first = layout.firstWord(ofSlot: Int(kind)),
+      let record = ResourceRightsRecord(first: first, load: { pages.load($0) }),
+      record.kind == kind
+    else { return 0 }
+    return record.object
+  }
+
   /// Record the resource object of `kind`, made at boot. Refused once the
   /// directory is sealed, for a second resource of a kind, and for rights
   /// beyond the layout's maximum.
@@ -437,6 +463,34 @@ public struct ProtectedResourceDirectory: Sendable {
       let record = ResourceRightsRecord(object: object, kind: kind, rights: rights)
     else { return .invalid }
     return store(record, kind: kind, writer: &writer, pages: pages)
+  }
+
+  /// `create`, with the policy refusal distinguished from a gate failure.
+  /// The scan is only the directory's fixed kind table; when the caller runs
+  /// it under the protected-data store lock, as `KernelProtectedData` does,
+  /// it is the same atomic decision the validating write re-checks inside
+  /// the gate.
+  public func createDetailed<Pages: ProtectedRecordPages>(
+    kind: UInt32, object: UInt64, rights: UInt64, writer: inout GatedWriter, pages: Pages
+  ) -> ProtectedResourceCreation {
+    guard kind < layout.kindCount, object != 0, rights & ~layout.maximumRights == 0 else {
+      return .invalidInput
+    }
+    guard pages.load(0) == 0 else { return .sealed }
+    var slot = 0
+    while slot < layout.slotCount {
+      guard let first = layout.firstWord(ofSlot: slot),
+        let existing = ResourceRightsRecord(first: first, load: { pages.load($0) })
+      else { return .corruptDirectory }
+      if existing.object != 0 && (existing.kind == kind || existing.object == object) {
+        return .duplicate
+      }
+      slot += 1
+    }
+    switch create(kind: kind, object: object, rights: rights, writer: &writer, pages: pages) {
+    case .written: return .created
+    case let outcome: return .storeFailed(outcome)
+    }
   }
 
   /// End of kernel boot: no resource is made after this.

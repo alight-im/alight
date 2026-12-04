@@ -201,12 +201,14 @@ public func prepareNetFrame(
         byteCount: f.bytes, storage: .scatter(vectors: vectors))
     }
     guard var bytes = logicalBytes else { return nil }
-    guard let checksum = netTransportChecksumOffsets(byteCount: Int(f.bytes), byteAt: {
+    guard let layout = netTransportLayout(byteCount: Int(f.bytes), byteAt: {
+      bytes.byte(at: $0, read: read)
+    }), netTransportChecksumSeedValid(layout, byteCount: Int(f.bytes), byteAt: {
       bytes.byte(at: $0, read: read)
     })
     else { return nil }
-    checksumStart = checksum.start
-    checksumOffset = checksum.offset
+    checksumStart = layout.checksumStart
+    checksumOffset = layout.checksumOffset
   }
 
   return PendingNetFrame(

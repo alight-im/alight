@@ -109,6 +109,15 @@ for a cross build, a per-triple child such as
 one. KCode reads its settings — and toolchain `Info.klist` files —
 with its own `.klist` decoder.
 
+The module directory carries more than Swift interfaces: host
+compiler-plugin tools copied as `<module>-tool` are passed to `swiftc`
+with `-load-plugin-executable`, an open-source `Foundation` module makes
+the compile define `KIOS_OPEN_SOURCE_FOUNDATION` and implicitly import
+`FoundationNetworking`, `FoundationXML` and (for Apple targets) `Darwin`,
+and the aggregate `libKiosFrameworkSet.a` /
+`libKiosOpenSourceFoundation.a` archives join executable links when they
+are present.
+
 Apple framework imports are aliased to KiOS by default
 (`-module-alias SwiftUI=KwiftUI`, `UIKit=KUIKit`, …). An alias is emitted
 only when its K module is resolvable: declared in the package's

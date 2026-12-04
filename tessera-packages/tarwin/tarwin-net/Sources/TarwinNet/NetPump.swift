@@ -89,7 +89,7 @@ public final class NetPump {
   /// Last-reported state per connection, for transition notification.
   /// Endpoint completions (§15 connect/accept) and waitAsync signals are
   /// composition's rendering of these transitions.
-  private var states: [UInt64: TcpState] = [:]
+  private var states: TcpStateMap
   private var transitions: [(id: UInt64, from: TcpState, to: TcpState)] = []
   /// Conservative endpoint-readiness invalidations since composition last
   /// drained them. A set is enough: duplicate input events do not change the
@@ -354,6 +354,7 @@ public final class NetPump {
   /// one probe run.
   public init(capacity: Int, demuxKey: (UInt64, UInt64) = (0, 0)) {
     table = ConnectionTable(capacity: capacity, key: demuxKey)
+    states = TcpStateMap(capacity: capacity)
     reassembler = IpReassembler(key: demuxKey)!
   }
 
@@ -363,7 +364,7 @@ public final class NetPump {
     guard let id = table.insert(consume connection) else { return nil }
     pacers.ensure(id)
     if background { self.background.insert(id) }
-    states[id] = table.withConnection(id) { $0.state }
+    if let state = table.withConnection(id, { $0.state }) { states.upsert(id, state) }
     rearm(id)
     return id
   }
@@ -396,7 +397,7 @@ public final class NetPump {
     egressRetry.remove(id)
     pacers.remove(id)
     background.remove(id)
-    states[id] = nil
+    states.remove(id)
     timers.disarm(id)
   }
 
@@ -450,9 +451,9 @@ public final class NetPump {
     }
     if let state { _ = pacers.setRate(id, bytesPerSecond: state.rate) }
     if state?.outputRetry == true { egressRetry.insert(id) } else { egressRetry.remove(id) }
-    if let current = state?.tcpState, let previous = states[id], previous != current {
+    if let current = state?.tcpState, let previous = states.state(of: id), previous != current {
       transitions.append((id, previous, current))
-      states[id] = current
+      states.upsert(id, current)
       if current == .established, automaticSessions { adoptMultipath(connectionId: id) }
     } else if state?.tcpState == .established, automaticSessions,
       table.withConnection(id, { !$0.multipathIsPassive && $0.multipathJoinSessionKeys != nil }) == true
@@ -1488,7 +1489,9 @@ public final class NetPump {
           signalObjects.insert(.connection(connectionId))
           pacers.ensure(connectionId)
           if background.contains(id) { background.insert(connectionId) }
-          states[connectionId] = table.withConnection(connectionId) { $0.state }
+          if let state = table.withConnection(connectionId, { $0.state }) {
+            states.upsert(connectionId, state)
+          }
           if automaticSessions { adoptMultipath(connectionId: connectionId) }
           let joined = table.withConnection(connectionId) {
             $0.multipathIsPassive && $0.multipathJoinSessionKeys != nil

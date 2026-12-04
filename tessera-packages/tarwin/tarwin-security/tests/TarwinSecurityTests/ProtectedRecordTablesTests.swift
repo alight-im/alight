@@ -383,6 +383,64 @@ final class ProtectedRecordTablesTests: XCTestCase {
     XCTAssertFalse(page.open)
   }
 
+  /// Boot-time resource creation reports why it did not happen: a policy
+  /// refusal is never confused with a gate that could not store, and the
+  /// object lookup a resource consumer uses fails closed on corrupt words.
+  func testDetailedResourceCreationDistinguishesPolicyFromGateFailure() throws {
+    let (directory, page) = try directory()
+    var writer = GatedWriter()
+    XCTAssertEqual(directory.object(kind: 0, pages: page), 0)
+    XCTAssertEqual(
+      directory.createDetailed(kind: 0, object: 100, rights: 0b001, writer: &writer, pages: page),
+      .created)
+    XCTAssertEqual(directory.object(kind: 0, pages: page), 100)
+    XCTAssertEqual(
+      directory.createDetailed(kind: 0, object: 102, rights: 0b001, writer: &writer, pages: page),
+      .duplicate)
+    XCTAssertEqual(
+      directory.createDetailed(kind: 1, object: 100, rights: 0b001, writer: &writer, pages: page),
+      .duplicate)
+    XCTAssertEqual(
+      directory.createDetailed(kind: 4, object: 103, rights: 0b001, writer: &writer, pages: page),
+      .invalidInput)
+    XCTAssertEqual(
+      directory.createDetailed(kind: 1, object: 0, rights: 0b001, writer: &writer, pages: page),
+      .invalidInput)
+    XCTAssertEqual(
+      directory.createDetailed(kind: 1, object: 103, rights: 0b1000, writer: &writer, pages: page),
+      .invalidInput)
+
+    page.gateFails = true
+    XCTAssertEqual(
+      directory.createDetailed(kind: 1, object: 103, rights: 0b001, writer: &writer, pages: page),
+      .storeFailed(.aliasOpenFailed))
+    XCTAssertEqual(directory.object(kind: 1, pages: page), 0)
+    page.gateFails = false
+
+    XCTAssertEqual(directory.seal(writer: &writer, pages: page), .written)
+    XCTAssertEqual(
+      directory.createDetailed(kind: 1, object: 103, rights: 0b001, writer: &writer, pages: page),
+      .sealed)
+
+    // Corruption in any slot, even one this creation would not use, hides a
+    // possible duplicate; corruption in a resource's own slot hides its
+    // object. Both fail closed.
+    let (damagedDirectory, damagedPage) = try self.directory()
+    let unusedFirst = try XCTUnwrap(damagedDirectory.layout.firstWord(ofSlot: 3))
+    damagedPage.words[unusedFirst + 3] = 1
+    XCTAssertEqual(
+      damagedDirectory.createDetailed(
+        kind: 1, object: 103, rights: 0b001, writer: &writer, pages: damagedPage),
+      .corruptDirectory)
+    XCTAssertEqual(
+      damagedDirectory.create(kind: 1, object: 103, rights: 0b001, writer: &writer, pages: damagedPage),
+      .invalid)
+
+    let first = try XCTUnwrap(directory.layout.firstWord(ofSlot: 0))
+    page.words[first + 3] = 1
+    XCTAssertEqual(directory.object(kind: 0, pages: page), 0)
+  }
+
   /// A handle authorizes what it carries only when the directory grants all
   /// of it to exactly that object under that kind.
   func testAHandleAuthorizesOnlyWhatTheDirectoryGrantsItsObject() throws {
