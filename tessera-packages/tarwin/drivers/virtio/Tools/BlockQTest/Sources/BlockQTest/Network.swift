@@ -70,7 +70,7 @@ func testNetwork(_ q: QTest, _ machine: Machine, paddedIPv6: Bool = false) throw
   let macRight = try activeTestMAC(right)
   try q.require(macLeft != macRight, "Missing independent MACs")
   let receiveSegmentation = NetReceiveSegmentationCapabilities(features: right.features)
-  let rxMaximum: UInt32 = receiveSegmentation.tcp4 || receiveSegmentation.tcp6 ? 65_550 : 1_514
+  let rxMaximum: UInt32 = receiveSegmentation.receivesLargeFrames ? 65_550 : 1_514
 
   let payload = (0..<127).map { UInt8($0) }
   let prefix: [UInt8] = [0x20, 1, 0x0d, 0xb8] + Array(repeating: 0, count: 11)
@@ -180,7 +180,8 @@ func testNetwork(_ q: QTest, _ machine: Machine, paddedIPv6: Bool = false) throw
   guard
     let receiveHeader = NetReceiveHeader(bytes: headerBytes),
     let rxDone = read.complete(
-      cookie: received.cookie, written: received.written, receiveHeader: receiveHeader),
+      cookie: received.cookie, written: received.written, receiveHeader: receiveHeader,
+      receiveFrameByteAt: { offset in UInt8(q.read("b", rxFrame + UInt64(offset))) }),
     rxDone.bytes == count, case .transferred = rxChannel.replies.push(rxDone.record()),
     case .transferred = rxChannel.client.pop(into: &record),
     let id = inbound.receive(record)

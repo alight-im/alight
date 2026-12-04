@@ -623,22 +623,23 @@ public struct SwiftPMDriver: Sendable {
     guard let last = lines.last?.trimmingCharacters(in: .whitespaces), !last.isEmpty else {
       throw KCodeError.invalidArgument("swift gave no binary path for \(request.package.path)")
     }
-    // `--show-bin-path` answers a Mac Catalyst build's products folder
-    // without its `-maccatalyst` suffix (`…/Debug` where the build put
-    // them in `…/Debug-maccatalyst`); a simulator triple's suffix it gets
-    // right. When the suffixed folder is there, it is the answer.
-    if let destination = request.destination,
-       let triple = destination.targetTriple,
-       triple.hasSuffix("-macabi") {
-      let bare = URL(fileURLWithPath: last)
-      let variant = bare.deletingLastPathComponent()
-        .appending(path: bare.lastPathComponent + "-maccatalyst", directoryHint: .isDirectory)
-      if !bare.lastPathComponent.hasSuffix("-maccatalyst"),
-         FileManager.default.fileExists(atPath: variant.path) {
-        return variant
-      }
-    }
-    return URL(fileURLWithPath: last)
+    return Self.correctedProductsPath(URL(fileURLWithPath: last), for: request)
+  }
+
+  /// The products directory meant by SwiftPM's `--show-bin-path` answer.
+  /// Swift Build writes Mac Catalyst products in `<Configuration>-maccatalyst`
+  /// but the query answers the unvarianted `<Configuration>` even before that
+  /// directory exists. Restricting the correction to Swift Build's
+  /// `Products/<Configuration>` shape leaves the native engine's
+  /// `<triple>/<configuration>` answer untouched.
+  static func correctedProductsPath(_ reported: URL, for request: BuildRequest) -> URL {
+    guard let triple = request.destination?.targetTriple,
+          triple.hasSuffix("-macabi"),
+          reported.lastPathComponent == request.configuration.rawValue,
+          reported.deletingLastPathComponent().lastPathComponent == "Products"
+    else { return reported }
+    return reported.deletingLastPathComponent()
+      .appending(path: reported.lastPathComponent + "-maccatalyst", directoryHint: .isDirectory)
   }
 
   /// `swift package resolve` for the package.
@@ -672,13 +673,17 @@ public struct SwiftPMDriver: Sendable {
   /// `Tools/KiosHostBridge`. That bridge presently wraps Apple's windowing
   /// and GPU surface; non-Apple runs have no bridge to build yet and keep
   /// their existing headless behavior rather than failing on Apple-only
-  /// windowing sources.
+  /// windowing sources. Its present implementations are the macOS,
+  /// Mac Catalyst and iOS-simulator windowing surfaces.
   static func hostBridgeIsAvailable(for destination: Destination?) -> Bool {
     #if canImport(Darwin)
-    if let triple = destination?.targetTriple {
-      return triple.contains("-apple-")
+    guard let platform = destination?.platform else { return true }
+    switch platform {
+    case .macOS, .macCatalyst, .iOSSimulator:
+      return true
+    case .iOS, .tvOS, .tvOSSimulator, .watchOS, .watchOSSimulator, .visionOS, .visionOSSimulator:
+      return false
     }
-    return true
     #else
     return false
     #endif
@@ -701,7 +706,9 @@ public struct SwiftPMDriver: Sendable {
     if let derivedData = request.derivedData {
       bridge.derivedData = derivedData.appending(path: "KiosHostBridge", directoryHint: .isDirectory)
     }
-    bridge.automaticallyResolveDependencies = request.automaticallyResolveDependencies
+    // The bridge's dependencies are local to the KiOS tree; like every
+    // source-package build, it may not rewrite a pins file implicitly.
+    bridge.automaticallyResolveDependencies = false
     bridge.kiosAliasing = false
     return bridge
   }
@@ -717,13 +724,18 @@ public struct SwiftPMDriver: Sendable {
     guard Self.hostBridgeIsAvailable(for: request.destination),
           let bridgeRequest = Self.hostBridgeRequest(for: request, in: tree)
     else { return nil }
-    let products = try await binPath(for: bridgeRequest)
-    let library = KiosRuntimeEnvironment.libraryCandidate(in: products)
-    if FileManager.default.fileExists(atPath: library.path) {
-      return library
+    let existingProducts = try await binPath(for: bridgeRequest)
+    let existing = KiosRuntimeEnvironment.libraryCandidate(in: existingProducts)
+    if FileManager.default.fileExists(atPath: existing.path) {
+      return existing
     }
     console("Building KiosHostBridge")
     try await build(bridgeRequest)
+    // Products queries for a Catalyst build can only be corrected once the
+    // build system's layout is known, so ask again rather than assuming the
+    // pre-build answer.
+    let products = try await binPath(for: bridgeRequest)
+    let library = KiosRuntimeEnvironment.libraryCandidate(in: products)
     guard FileManager.default.fileExists(atPath: library.path) else {
       throw KCodeError.artifactMissing(library.path)
     }

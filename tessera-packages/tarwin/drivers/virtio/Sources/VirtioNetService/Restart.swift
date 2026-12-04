@@ -63,7 +63,8 @@ public struct VirtioNetRestartQueue: ~Copyable {
   @discardableResult
   public mutating func poll(
     acquire: () -> UInt16, head: (Int) -> UInt32, written: (Int) -> UInt32,
-    readHeader: (UInt64) -> NetReceiveHeader?
+    readHeader: (UInt64) -> NetReceiveHeader?,
+    readFrameByte: ((UInt64) -> UInt8?)? = nil
   ) -> NetFrameDone? {
     guard !broken else { return nil }
     switch queue.consume(acquire, head, written) {
@@ -83,8 +84,15 @@ public struct VirtioNetRestartQueue: ~Copyable {
           broken = true
           return nil
         }
+        let frameByteAt: ((Int) -> UInt8?)? = readFrameByte.map { read in
+          { offset in
+            guard offset >= 0, UInt64(offset) <= UInt64.max - frame.packet.frame else { return nil }
+            return read(frame.packet.frame + UInt64(offset))
+          }
+        }
         completion = frame.complete(
-          cookie: used.cookie, written: used.written, receiveHeader: header)
+          cookie: used.cookie, written: used.written, receiveHeader: header,
+          receiveFrameByteAt: frameByteAt)
       } else {
         completion = frame.complete(cookie: used.cookie, written: used.written, flags: 0, gso: 0)
       }
@@ -105,10 +113,12 @@ public struct VirtioNetRestartQueue: ~Copyable {
   /// driver epoch.
   @discardableResult
   public mutating func complete(
-    cookie: UInt64, written: UInt32, flags: UInt8 = 0, gso: UInt8 = 0
+    cookie: UInt64, written: UInt32, flags: UInt8 = 0, gso: UInt8 = 0,
+    receiveFrameByteAt: ((Int) -> UInt8?)? = nil
   ) -> NetFrameDone? {
     guard !broken, let frame = live[cookie], let completion = frame.complete(
-      cookie: cookie, written: written, flags: flags, gso: gso)
+      cookie: cookie, written: written, flags: flags, gso: gso,
+      receiveFrameByteAt: receiveFrameByteAt)
     else { return nil }
     live.removeValue(forKey: cookie)
     return completion

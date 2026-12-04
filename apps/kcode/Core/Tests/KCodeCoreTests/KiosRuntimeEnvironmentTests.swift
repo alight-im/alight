@@ -199,6 +199,101 @@ struct KiosRuntimeEnvironmentTests {
     #expect(environment["KIOS_HOST_BRIDGE"] == bridge.path)
   }
 
+  @Test func hostBridgeDiscoveryMatchesTheRunDestination() throws {
+    let root = FileManager.default.temporaryDirectory
+      .appending(path: "kcode-host-bridge-variants-\(UUID().uuidString)", directoryHint: .isDirectory)
+    defer {
+      do {
+        try FileManager.default.removeItem(at: root)
+      } catch {
+        Issue.record("could not remove \(root.path): \(error)")
+      }
+    }
+    let scratch = root.appending(path: "Tools/KiosHostBridge/.build", directoryHint: .isDirectory)
+    let host = scratch.appending(path: "debug/\(testLibraryName)")
+    let catalyst = scratch.appending(path: "out/Products/Debug-maccatalyst/\(testLibraryName)")
+    let simulator = scratch.appending(path: "out/Products/Debug-iphonesimulator/\(testLibraryName)")
+    for bridge in [host, catalyst, simulator] {
+      try FileManager.default.createDirectory(
+        at: bridge.deletingLastPathComponent(), withIntermediateDirectories: true)
+      try Data("library".utf8).write(to: bridge)
+    }
+
+    let catalystDestination = try Destination(specifier: "platform=macOS,variant=Mac Catalyst")
+    let simulatorDestination = try Destination(specifier: "platform=iOS Simulator")
+    #expect(try KiosRuntimeEnvironment.hostBridge(in: root)?.path == host.path)
+    #expect(try KiosRuntimeEnvironment.hostBridge(in: root, destination: catalystDestination)?.path == catalyst.path)
+    #expect(try KiosRuntimeEnvironment.hostBridge(in: root, destination: simulatorDestination)?.path == simulator.path)
+  }
+
+  @Test func hostBridgeBuildIsSeparateButTargetsTheRun() throws {
+    let root = FileManager.default.temporaryDirectory
+      .appending(path: "kcode-host-bridge-request-\(UUID().uuidString)", directoryHint: .isDirectory)
+    defer {
+      do {
+        try FileManager.default.removeItem(at: root)
+      } catch {
+        Issue.record("could not remove \(root.path): \(error)")
+      }
+    }
+    let framework = root.appending(path: "kios/KFixture", directoryHint: .isDirectory)
+    let bridgePackage = root.appending(path: "kios/Tools/KiosHostBridge", directoryHint: .isDirectory)
+    try FileManager.default.createDirectory(at: framework, withIntermediateDirectories: true)
+    try FileManager.default.createDirectory(at: bridgePackage, withIntermediateDirectories: true)
+    try Data("// swift-tools-version: 6.4\nimport PackageDescription\nlet package = Package(name: \"KFixture\")\n".utf8)
+      .write(to: framework.appending(path: "Package.swift"))
+    try Data("// swift-tools-version: 6.4\nimport PackageDescription\nlet package = Package(name: \"KiosHostBridge\")\n".utf8)
+      .write(to: bridgePackage.appending(path: "Package.swift"))
+    let tree = try #require(KiosTree(at: root.appending(path: "kios", directoryHint: .isDirectory)))
+    var request = BuildRequest(
+      package: root.appending(path: "apps/App", directoryHint: .isDirectory),
+      configuration: .release)
+    request.buildSystem = .native
+    request.destination = try Destination(specifier: "platform=macOS,variant=Mac Catalyst")
+    request.sdk = "kios"
+    request.product = "Harmony"
+    request.target = "HarmonyAppMain"
+    request.kiosAliasing = true
+    request.kiosModules = root.appending(path: "modules", directoryHint: .isDirectory)
+    request.extraSwiftFlags = ["-Xswiftc", "-DAPP_ONLY"]
+    request.derivedData = root.appending(path: "app-scratch", directoryHint: .isDirectory)
+    request.automaticallyResolveDependencies = true
+    request.toolchain = "target-toolchain"
+    request.customAliases = ["SwiftUI": "KwiftUI"]
+
+    let bridge = try #require(SwiftPMDriver.hostBridgeRequest(for: request, in: tree))
+
+    #expect(bridge.package == tree.url.appending(path: "Tools/KiosHostBridge", directoryHint: .isDirectory))
+    #expect(bridge.configuration == .release)
+    #expect(bridge.buildSystem == .native)
+    #expect(bridge.destination == request.destination)
+    #expect(bridge.sdk == nil)
+    #expect(bridge.product == "KiosHostBridge")
+    #expect(bridge.target == nil)
+    #expect(bridge.toolchain == request.toolchain)
+    #expect(!bridge.kiosAliasing)
+    #expect(bridge.kiosModules == nil)
+    #expect(bridge.extraSwiftFlags.isEmpty)
+    #expect(
+      bridge.derivedData
+        == request.derivedData?.appending(path: "KiosHostBridge", directoryHint: .isDirectory))
+    #expect(!bridge.automaticallyResolveDependencies)
+    #expect(bridge.customAliases.isEmpty)
+  }
+
+  @Test func catalystProductsCorrectionDoesNotNeedExistingProducts() throws {
+    var request = BuildRequest(package: URL(fileURLWithPath: "/tmp/package"), configuration: .release)
+    request.destination = try Destination(specifier: "platform=macOS,variant=Mac Catalyst")
+    let root = FileManager.default.temporaryDirectory
+    let swiftBuildAnswer = root.appending(path: "out/Products/Release", directoryHint: .isDirectory)
+    let nativeAnswer = root.appending(path: "arm64-apple-ios-macabi/debug", directoryHint: .isDirectory)
+
+    #expect(
+      SwiftPMDriver.correctedProductsPath(swiftBuildAnswer, for: request)
+        == root.appending(path: "out/Products/Release-maccatalyst", directoryHint: .isDirectory))
+    #expect(SwiftPMDriver.correctedProductsPath(nativeAnswer, for: request) == nativeAnswer)
+  }
+
   /// The library spelling the platform of the test process uses.
   private var testLibraryName: String {
     #if os(Windows)

@@ -134,6 +134,35 @@ final class NetRestartTests: XCTestCase {
     XCTAssertEqual(owner.liveCount, 0)
   }
 
+  func testReceiveGuestUsoCompletionProvesFamilyFromFrameBytes() {
+    var owner = VirtioNetRestartQueue(count: 4, direction: .receive, epoch: 9)!
+    var published: [UInt64] = []
+    let capabilities = NetReceiveSegmentationCapabilities(udp4: true)
+    let posted = frame(
+      id: 13, direction: .receive, maximum: 65_550, segmentation: capabilities)!
+    XCTAssertTrue(submit(posted, &owner, published: &published, maximumFrame: 65_550))
+
+    var frameBytes = [UInt8](repeating: 0, count: 1_200)
+    frameBytes[12] = 8
+    frameBytes[14] = 0x45
+    frameBytes[23] = 17
+    let base = posted.packet.frame
+    let completion = owner.poll(
+      acquire: { 1 }, head: { _ in 0 }, written: { _ in 1_212 },
+      readHeader: { _ in
+        NetReceiveHeader(flags: 1, gsoType: 5, segmentBytes: 1_000, bufferCount: 1)
+      },
+      readFrameByte: { address in
+        guard address >= base, address < base + UInt64(frameBytes.count) else { return nil }
+        return frameBytes[Int(address - base)]
+      })
+    XCTAssertEqual(completion?.id, 13)
+    XCTAssertEqual(completion?.bytes, 1_200)
+    XCTAssertEqual(completion?.offloads, 1 | 4)
+    XCTAssertEqual(completion?.segmentSize, 1_000)
+    XCTAssertEqual(owner.liveCount, 0)
+  }
+
   func testDirectionEpochAndMalformedCompletionFailClosed() {
     var owner = VirtioNetRestartQueue(count: 4, direction: .transmit, epoch: 9)!
     var published: [UInt64] = []

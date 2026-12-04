@@ -1,6 +1,6 @@
-// Modern single-buffer virtio-net. Receive checksum validation and TCP
+// Modern single-buffer virtio-net. Receive checksum validation and TCP/UDP
 // receive segmentation, transmit checksum completion and host TCP/UDP
-// segmentation are negotiated; merge, UDP receive segmentation and HASH_REPORT
+// segmentation are negotiated; mergeable receive buffers and HASH_REPORT
 // remain absent. The virtio 1.x base header is twelve bytes.
 public let virtioNetChecksumFeature: UInt64 = 1
 public let virtioNetGuestChecksumFeature: UInt64 = 1 << 1
@@ -10,21 +10,24 @@ public let virtioNetGuestEcnFeature: UInt64 = 1 << 9
 public let virtioNetHostTso4Feature: UInt64 = 1 << 11
 public let virtioNetHostTso6Feature: UInt64 = 1 << 12
 public let virtioNetHostEcnFeature: UInt64 = 1 << 13
+public let virtioNetGuestUso4Feature: UInt64 = 1 << 54
+public let virtioNetGuestUso6Feature: UInt64 = 1 << 55
 public let virtioNetHostUsoFeature: UInt64 = 1 << 56
 public let virtioNetGuestHdrLenFeature: UInt64 = 1 << 59
 
 public struct NetConfiguration: Equatable {
   public static let deviceBits: UInt64 = virtioNetGuestHdrLenFeature | virtioNetHostUsoFeature
+    | virtioNetGuestUso6Feature | virtioNetGuestUso4Feature
     | virtioNetHostEcnFeature | virtioNetHostTso6Feature | virtioNetHostTso4Feature | virtioNetGuestEcnFeature
     | virtioNetGuestTso6Feature | virtioNetGuestTso4Feature | (1 << 16) | (1 << 5) | (1 << 3)
     | virtioNetGuestChecksumFeature | virtioNetChecksumFeature
-  // STATUS, MAC, MTU, checksums, TCP segmentation in both directions, UDP transmit segmentation, exact header lengths
+  // STATUS, MAC, MTU, checksums, TCP and UDP segmentation in both directions, exact header lengths
   public let mac: [UInt8], linkUp: Bool?, mtu: UInt16?
 
   /// The net feature mask against one concrete offer. Virtio forbids taking
   /// host TCP/UDP segmentation without CSUM, ECN segmentation without a
-  /// matching TSO feature, or guest TCP segmentation without GUEST_CSUM, even
-  /// when a malformed device offers the dependent bit alone.
+  /// matching TSO feature, or guest TCP/UDP segmentation without GUEST_CSUM,
+  /// even when a malformed device offers the dependent bit alone.
   public static func deviceBits(offered: UInt64) -> UInt64 {
     var bits = deviceBits
     if offered & virtioNetChecksumFeature == 0 {
@@ -35,7 +38,8 @@ public struct NetConfiguration: Equatable {
       bits &= ~virtioNetHostEcnFeature
     }
     if offered & virtioNetGuestChecksumFeature == 0 {
-      bits &= ~(virtioNetGuestTso4Feature | virtioNetGuestTso6Feature | virtioNetGuestEcnFeature)
+      bits &= ~(virtioNetGuestTso4Feature | virtioNetGuestTso6Feature | virtioNetGuestEcnFeature
+        | virtioNetGuestUso4Feature | virtioNetGuestUso6Feature)
     }
     if offered & (virtioNetGuestTso4Feature | virtioNetGuestTso6Feature) == 0 {
       bits &= ~virtioNetGuestEcnFeature
@@ -108,18 +112,27 @@ public struct NetSegmentation: Equatable, Sendable {
 }
 
 
-/// TCP receive-segmentation features this driver can accept. They are the
-/// input-direction counterpart of `NetSegmentationCapabilities`: both guest
-/// TSO features require GUEST_CSUM, and guest ECN requires a guest TSO bit.
+/// TCP and UDP receive-segmentation features this driver can accept. They are
+/// the input-direction counterpart of `NetSegmentationCapabilities`: guest
+/// TSO and USO features require GUEST_CSUM, and guest ECN requires a guest
+/// TSO bit. USO has one virtio GSO type, so its IP family is proved from the
+/// completed frame rather than from the metadata byte.
 public struct NetReceiveSegmentationCapabilities: Equatable, Sendable {
   public let tcp4: Bool
   public let tcp6: Bool
   public let ecn: Bool
+  public let udp4: Bool
+  public let udp6: Bool
 
-  public init(tcp4: Bool = false, tcp6: Bool = false, ecn: Bool = false) {
+  public init(
+    tcp4: Bool = false, tcp6: Bool = false, ecn: Bool = false, udp4: Bool = false,
+    udp6: Bool = false
+  ) {
     self.tcp4 = tcp4
     self.tcp6 = tcp6
     self.ecn = ecn
+    self.udp4 = udp4
+    self.udp6 = udp6
   }
 
   public init(features: UInt64) {
@@ -127,7 +140,13 @@ public struct NetReceiveSegmentationCapabilities: Equatable, Sendable {
     tcp4 = checksum && features & virtioNetGuestTso4Feature != 0
     tcp6 = checksum && features & virtioNetGuestTso6Feature != 0
     ecn = (tcp4 || tcp6) && features & virtioNetGuestEcnFeature != 0
+    udp4 = checksum && features & virtioNetGuestUso4Feature != 0
+    udp6 = checksum && features & virtioNetGuestUso6Feature != 0
   }
+
+  /// Whether any negotiated large-receive feature requires the virtio maximum
+  /// posting rather than an MTU-sized posting.
+  public var receivesLargeFrames: Bool { tcp4 || tcp6 || udp4 || udp6 }
 }
 
 /// The fields of a modern twelve-byte virtio-net receive header that decide
@@ -493,7 +512,8 @@ public func frameResult(
   _ receive: Bool, _ capacity: UInt32, _ written: UInt32, _ flags: UInt8, _ gso: UInt8,
   checksumOffload: Bool = false,
   receiveSegmentation: NetReceiveSegmentationCapabilities = NetReceiveSegmentationCapabilities(),
-  segmentBytes: UInt16 = 0, bufferCount: UInt16 = 1
+  segmentBytes: UInt16 = 0, bufferCount: UInt16 = 1,
+  receiveFrameByteAt: ((Int) -> UInt8?)? = nil
 ) -> FrameResult {
   if !receive { return written == 0 ? FrameResult.sent : FrameResult.invalid }
   if written < 26 || written - 12 > capacity { return .invalid }
@@ -518,9 +538,28 @@ public func frameResult(
   // A guest-TSO completion is a coalesced TCP train in Tarwin's network
   // wire format. Virtio requires NEEDS_CSUM and a nonzero MSS with GSO; the
   // base type must be one of the negotiated IP families and the ECN bit only
-  // appears when GUEST_ECN was negotiated. Other GSO types (UFO/USO) are not
-  // claimed by this driver and are protocol errors here.
+  // appears when GUEST_ECN was negotiated.
   let base = gso & 0x7f
+  if base == 5 {
+    // UDP_L4 is one GSO type for both IP families. The metadata alone cannot
+    // prove which of GUEST_USO4 or GUEST_USO6 authorizes this packet, so the
+    // completion path must supply frame bytes. The network stack still
+    // validates and re-heads the train; this parse proves only the transport
+    // and family authority needed at the device boundary. Tarwin's train
+    // expansion has no option or extension-header re-heading step, so only
+    // the fixed IPv4/IPv6 header shape may enter it.
+    guard checksumOffload, segmentBytes != 0, flags & 1 != 0, gso & 0x80 == 0,
+      let receiveFrameByteAt,
+      let layout = netTransportLayout(byteCount: Int(written - 12), byteAt: receiveFrameByteAt),
+      layout.transportProtocol == 17,
+      Int(layout.checksumStart) - Int(layout.networkStart)
+        == (layout.ipVersion == 4 ? 20 : 40),
+      (layout.ipVersion == 4 && receiveSegmentation.udp4)
+        || (layout.ipVersion == 6 && receiveSegmentation.udp6)
+    else { return .invalid }
+    return .received(
+      written - 12, offloads: offloads | 4, segmentSize: UInt32(segmentBytes))
+  }
   let familyAccepted = (base == 1 && receiveSegmentation.tcp4)
     || (base == 4 && receiveSegmentation.tcp6)
   guard checksumOffload, familyAccepted, segmentBytes != 0, flags & 1 != 0,
