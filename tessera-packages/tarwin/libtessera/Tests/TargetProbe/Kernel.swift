@@ -19,6 +19,7 @@ import TarwinIPCObservers
 import TarwinKernelCalls
 import TarwinObject
 import TarwinObjectCalls
+import Synchronization
 import TarwinSync
 import TarwinSyncCalls
 import TarwinSyscall
@@ -476,6 +477,27 @@ func startClocks() -> SystemClocks {
       to: imageBase() + Published.timePageOffset, from: UnsafeRawBufferPointer(page),
       range: rangeBegin()..<rangeEnd(), primitive: unprivileged())
   else { fail("LIBTESSERA-PROBE-FAILED time page\n") }
+
+  // The generation page follows the time page. Publish it with the same
+  // even/odd sequence contract LibTessera reads, independently of the
+  // library's own constants, so a wrong reader is caught here.
+  let generationStart = clockPage().advanced(by: Published.timePageBytes)
+  let generation = UnsafeMutableRawBufferPointer(
+    start: generationStart, count: Published.generationPageBytes)
+  generation.initializeMemory(as: UInt8.self, repeating: 0)
+  guard MemoryLayout<Atomic<UInt64>>.stride == 8,
+    UInt(bitPattern: generationStart) % 4096 == 0
+  else { fail("LIBTESSERA-PROBE-FAILED generation page\n") }
+  let words = generationStart.bindMemory(to: Atomic<UInt64>.self, capacity: 4)
+  words[0].store(1, ordering: .sequentiallyConsistent)
+  words[1].store(Published.generationHeader, ordering: .sequentiallyConsistent)
+  words[2].store(Published.generationLow, ordering: .sequentiallyConsistent)
+  words[3].store(Published.generationHigh, ordering: .sequentiallyConsistent)
+  words[0].store(2, ordering: .sequentiallyConsistent)
+  guard copyBytesToUser(
+    to: imageBase() + Published.generationPageOffset, from: UnsafeRawBufferPointer(generation),
+    range: rangeBegin()..<rangeEnd(), primitive: unprivileged())
+  else { fail("LIBTESSERA-PROBE-FAILED generation page\n") }
   return clocks
 }
 

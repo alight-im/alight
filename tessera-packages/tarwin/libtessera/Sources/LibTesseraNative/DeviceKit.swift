@@ -100,6 +100,38 @@ public enum DeviceRootLocation: Equatable, Sendable {
   case firmware(UInt64)
 }
 
+/// The MMIO apertures of one DeviceRoot node. The wire carries at most
+/// `DeviceWire.mmioRanges`, so the list is fixed storage in the node: reading
+/// the hardware registry never allocates, including in an Embedded Swift
+/// driver image.
+public struct DeviceRootApertures: Equatable, Sendable {
+  public private(set) var count: Int
+  private var entries: InlineArray<16, DeviceRootAperture>
+
+  init(count: Int) {
+    precondition(count >= 0 && count <= 16)
+    self.count = count
+    entries = InlineArray<16, DeviceRootAperture>(
+      repeating: DeviceRootAperture(base: 0, length: 0, frameBuffer: false))
+  }
+
+  public subscript(index: Int) -> DeviceRootAperture {
+    precondition(index >= 0 && index < count)
+    return entries[index]
+  }
+
+  mutating func set(_ index: Int, _ aperture: DeviceRootAperture) {
+    precondition(index >= 0 && index < count)
+    entries[index] = aperture
+  }
+
+  public static func == (a: DeviceRootApertures, b: DeviceRootApertures) -> Bool {
+    guard a.count == b.count else { return false }
+    for index in 0..<a.count where a.entries[index] != b.entries[index] { return false }
+    return true
+  }
+}
+
 /// One hardware-registry node as decoded from the fixed record of DV-123.
 public struct DeviceRootNode: Equatable, Sendable {
   public var id: UInt64
@@ -110,7 +142,7 @@ public struct DeviceRootNode: Equatable, Sendable {
   public var identity: UInt64
   public var deviceClass: UInt32
   public var group: UInt64?
-  public var mmio: [DeviceRootAperture]
+  public var mmio: DeviceRootApertures
   public var wiredInterrupts: Int
   public var powerStates: UInt32
   public var wakeCapable: Bool
@@ -137,35 +169,40 @@ public struct DeviceRootChange: Equatable, Sendable {
   public var count: Int
 }
 
-/// Decode one node record at `base` of `words`. The kernel owns the wire;
-/// a malformed kind or count is kernel state corruption, not user input.
+/// Decode one node record at word `base` of `bytes`. The kernel owns the
+/// wire; a malformed kind or count is kernel state corruption, not user
+/// input.
 @inline(__always)
-private func deviceRootNode(_ words: [UInt64], at base: Int) throws(TesseraError) -> DeviceRootNode {
-  guard words[base] == 1, words[base + 11] <= 16 else { throw TesseraError(.badState) }
+private func deviceRootNode(
+  _ bytes: UnsafeRawBufferPointer, at base: Int
+) throws(TesseraError) -> DeviceRootNode {
+  @inline(__always)
+  func word(_ index: Int) -> UInt64 { Wire.u64(bytes, (base + index) * 8) }
+  guard word(0) == 1, word(11) <= 16 else { throw TesseraError(.badState) }
   let location: DeviceRootLocation
-  switch words[base + 3] {
+  switch word(3) {
   case 1:
-    location = .pci(segment: UInt16(words[base + 4]), requester: UInt16(words[base + 5]))
+    location = .pci(segment: UInt16(word(4)), requester: UInt16(word(5)))
   case 2:
-    location = .firmware(words[base + 4])
+    location = .firmware(word(4))
   default:
     throw TesseraError(.badState)
   }
-  let count = Int(words[base + 11])
-  var mmio: [DeviceRootAperture] = []
-  mmio.reserveCapacity(count)
+  let count = Int(word(11))
+  var mmio = DeviceRootApertures(count: count)
   for index in 0..<count {
-    let at = base + 16 + index * 3
-    mmio.append(
+    let at = 16 + index * 3
+    mmio.set(
+      index,
       DeviceRootAperture(
-        base: words[at], length: words[at + 1], frameBuffer: words[at + 2] & 1 != 0))
+        base: word(at), length: word(at + 1), frameBuffer: word(at + 2) & 1 != 0))
   }
   return DeviceRootNode(
-    id: words[base + 1], parent: words[base + 2], location: location,
-    stableHigh: words[base + 6], stableLow: words[base + 7], identity: words[base + 8],
-    deviceClass: UInt32(words[base + 9]), group: words[base + 10] == 0 ? nil : words[base + 10],
-    mmio: mmio, wiredInterrupts: Int(words[base + 12]), powerStates: UInt32(words[base + 13]),
-    wakeCapable: words[base + 14] & 1 != 0)
+    id: word(1), parent: word(2), location: location,
+    stableHigh: word(6), stableLow: word(7), identity: word(8),
+    deviceClass: UInt32(word(9)), group: word(10) == 0 ? nil : word(10),
+    mmio: mmio, wiredInterrupts: Int(word(12)), powerStates: UInt32(word(13)),
+    wakeCapable: word(14) & 1 != 0)
 }
 
 /// Bounds of the device bank's wire, as the kernel enforces them.
@@ -211,20 +248,13 @@ extension LibTessera {
     _ root: Handle, revision: UInt64, index: Int
   ) throws(TesseraError) -> DeviceRootNode {
     guard index >= 0 else { throw TesseraError(.invalidArgument) }
-    var words = [UInt64](repeating: 0, count: 64)
-    var outcome: Result<CallResult, TesseraError>!
-    words.withUnsafeMutableBufferPointer { output in
-      do {
-        outcome = .success(
-          try call(
-            TarwinCall.deviceRootSnapshotNode, root.raw, revision, UInt64(index),
-            address(output.baseAddress)))
-      } catch {
-        outcome = .failure(error as! TesseraError)
-      }
+    var words = InlineArray<64, UInt64>(repeating: 0)
+    return try withScratch(&words, 64 * 8) { record throws(TesseraError) in
+      _ = try call(
+        TarwinCall.deviceRootSnapshotNode, root.raw, revision, UInt64(index),
+        address(record.baseAddress))
+      return try deviceRootNode(UnsafeRawBufferPointer(record), at: 0)
     }
-    _ = try outcome.get()
-    return try deviceRootNode(words, at: 0)
   }
 
   /// `DeviceRoot.changeEvent`: read and decode one event record of exactly
@@ -233,24 +263,18 @@ extension LibTessera {
     _ root: Handle, revision: UInt64, index: Int
   ) throws(TesseraError) -> DeviceRootEvent {
     guard index >= 0 else { throw TesseraError(.invalidArgument) }
-    var words = [UInt64](repeating: 0, count: 66)
-    var outcome: Result<CallResult, TesseraError>!
-    words.withUnsafeMutableBufferPointer { output in
-      do {
-        outcome = .success(
-          try call(
-            TarwinCall.deviceRootChangeEvent, root.raw, revision, UInt64(index),
-            address(output.baseAddress)))
-      } catch {
-        outcome = .failure(error as! TesseraError)
+    var words = InlineArray<66, UInt64>(repeating: 0)
+    return try withScratch(&words, 66 * 8) { record throws(TesseraError) in
+      _ = try call(
+        TarwinCall.deviceRootChangeEvent, root.raw, revision, UInt64(index),
+        address(record.baseAddress))
+      let raw = UnsafeRawBufferPointer(record)
+      switch Wire.u64(raw, 0) {
+      case 1: return .orderlyRemoval(node: Wire.u64(raw, 8))
+      case 2: return .surpriseRemoval(node: Wire.u64(raw, 8))
+      case 3: return try .addition(deviceRootNode(raw, at: 2))
+      default: throw TesseraError(.badState)
       }
-    }
-    _ = try outcome.get()
-    switch words[0] {
-    case 1: return .orderlyRemoval(node: words[1])
-    case 2: return .surpriseRemoval(node: words[1])
-    case 3: return try .addition(deviceRootNode(words, at: 2))
-    default: throw TesseraError(.badState)
     }
   }
 

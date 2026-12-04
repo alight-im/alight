@@ -14,6 +14,15 @@ enum Published {
   /// own and only its content and the counter under it are the kernel's.
   static let timePageOffset: UInt64 = 0x10_0000
   static let timePageBytes = 4096
+  /// The generation page follows the time page in the process image, as
+  /// section 10.4 places it after the time page in the shared region.
+  static let generationPageOffset: UInt64 = 0x10_1000
+  static let generationPageBytes = 4096
+  /// The generation page's fixed header (LT-031), and the virtual machine
+  /// generation the kernel half publishes for the process.
+  static let generationHeader: UInt64 = 0x314e_4547_0000_0000
+  static let generationLow: UInt64 = 0x9e37_79b9_7f4a_7c15
+  static let generationHigh: UInt64 = 0xd1b5_4a32_d192_ed03
 }
 
 enum Script {

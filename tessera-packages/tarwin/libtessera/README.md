@@ -275,8 +275,11 @@ Monotonic and Boottime two thousand times through the time page (section
 unprivileged mode read and calibrated the page at (LT-039): the readings
 never go back, they advance, the kernel is not entered for any of them, and
 what the kernel answers for the same clock lies between the page readings
-taken around the call. Realtime, which nobody set, and a CPU clock fall
-through to the kernel. It
+taken around the call. Realtime, which nobody set, is the page's
+unavailable state answered without a trap; a CPU clock is not on the page
+and falls through to the kernel. The process then reads the virtual-machine
+generation a thousand times from the generation page that follows the time
+page, with no kernel entry. It
 then creates an event and an event pair, signals and waits on them, waits
 through a wait-only duplicate that may not signal, names the event and
 reads the name back with `Object.info`, sees a peer close, and runs
@@ -343,5 +346,5 @@ and with 64, a probe ring record read from a ring of 64 slots and of
 65,536, and a trace event of a disabled category and one written to a ring
 of 64 slots and of 65,536).
 
-Choices made where the specification is silent are LT-001 to LT-049 in
+Choices made where the specification is silent are LT-001 to LT-052 in
 `../docs/decisions.md`.
