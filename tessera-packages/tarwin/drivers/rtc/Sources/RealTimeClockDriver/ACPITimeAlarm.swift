@@ -137,14 +137,18 @@ public struct ACPITimeAlarmClock: RealTimeClock {
   }
 
   private func read() throws(DriverError) -> WallClockTime {
-    guard case .buffer(let bytes)? = try firmware.evaluate("_GRT", []).get(), bytes.count >= 16
+    guard case .buffer(let bytes)? = try firmware.evaluate("_GRT", []).get(), bytes.count == 16
     else { throw ACPITimeAlarmClock.shape("_GRT") }
     guard bytes[7] == 1 else { throw DriverError.hardware(0, "firmware has no valid time") }
     let year = Int(bytes[0]) | Int(bytes[1]) << 8
     let milliseconds = UInt32(bytes[8]) | UInt32(bytes[9]) << 8
     let zone = Int16(bitPattern: UInt16(bytes[10]) | UInt16(bytes[11]) << 8)
+    // The daylight field is the bitmask of the two flags ACPI defines,
+    // and the three reserved bytes are zero. Firmware is not trusted with
+    // either: noise there is not part of a time.
     guard year >= 1900, milliseconds <= 1000,
       zone == ACPITimeAlarmClock.unspecifiedZone || (-1440...1440).contains(zone),
+      bytes[12] <= 3, bytes[13] == 0, bytes[14] == 0, bytes[15] == 0,
       let civil = CivilTime(
         year: year, month: Int(bytes[2]), day: Int(bytes[3]), hour: Int(bytes[4]),
         minute: Int(bytes[5]), second: Int(bytes[6]))
