@@ -626,6 +626,9 @@ let hostSuiteEntries: [HostSuiteEntry] = [
     "fuzz.ring-peer", suite: "objects-ipc", package: "conformance/fuzz",
     filter: "RingPeerFuzzTests", relatedCases: ["ipc.ring", "ring.continuous-fuzz"]),
   HostSuiteEntry(
+    "fuzz.object-handles", suite: "objects-ipc", package: "conformance/fuzz",
+    filter: "ObjectFuzzTests", relatedCases: objectCases),
+  HostSuiteEntry(
     "drivers.usb", suite: "devices", package: "drivers/usb", filter: "UsbHostTests",
     relatedCases: ["device.hotplug-removal", "device.restart-under-load"]),
   HostSuiteEntry(

@@ -153,10 +153,13 @@ struct ObjectBuilder {
     return file
   }
 
-  /// `mov eax, value; ret`
+  /// endbr64, the landing pad every x64 function of a probe begins with.
+  static let endbr: [UInt8] = [0xf3, 0x0f, 0x1e, 0xfa]
+  /// `endbr64; mov eax, value; ret`
   static func returning(_ value: UInt32) -> [UInt8] {
-    [0xb8] + (0..<4).map { UInt8((value >> ($0 * 8)) & 255) } + [0xc3]
+    endbr + [0xb8] + (0..<4).map { UInt8((value >> ($0 * 8)) & 255) } + [0xc3]
   }
-  /// `jmp rel32` with the displacement left for a relocation at offset 1.
-  static let jump: [UInt8] = [0xe9, 0, 0, 0, 0]
+  /// `endbr64; jmp rel32` with the displacement left for a relocation at
+  /// offset 5.
+  static let jump: [UInt8] = endbr + [0xe9, 0, 0, 0, 0]
 }

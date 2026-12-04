@@ -221,8 +221,37 @@ import Testing
   #expect(rich.reportsRVPEID)
   #expect(rich.cpuNumber == 0x1234)
   #expect(rich.commonLPIAffinity == 2)
-  #expect(rich.privatePeripheralInterruptCount == 64)
+  #expect(rich.privatePeripheralInterruptCount == 80)
   #expect(ArmGICRedistributorTyper(rawValue: 3 << 27).privatePeripheralInterruptCount == nil)
+
+  // The PPInum encoding bounds which architectural extended-PPI INTIDs have
+  // register state. Encoding 1 adds the first thirty-two extended PPIs and
+  // encoding 2 the whole sixty-four-ID range; reserved evidence fails closed.
+  let noExtended = ArmGICRedistributorTyper(rawValue: 0)
+  let halfExtended = ArmGICRedistributorTyper(rawValue: 1 << 27)
+  let allExtended = ArmGICRedistributorTyper(rawValue: 2 << 27)
+  let reservedExtended = ArmGICRedistributorTyper(rawValue: 3 << 27)
+  #expect(armGICPrivateInterruptImplemented(0, typer: noExtended))
+  #expect(armGICPrivateInterruptImplemented(31, typer: noExtended))
+  #expect(!armGICPrivateInterruptImplemented(1056, typer: noExtended))
+  #expect(armGICPrivateInterruptImplemented(1087, typer: halfExtended))
+  #expect(!armGICPrivateInterruptImplemented(1088, typer: halfExtended))
+  #expect(armGICPrivateInterruptImplemented(1119, typer: allExtended))
+  #expect(!armGICPrivateInterruptImplemented(16, typer: reservedExtended))
+  #expect(!armGICPrivateInterruptImplemented(32, typer: allExtended))
+  #expect(!armGICPrivateInterruptImplemented(8192, typer: allExtended))
+
+  // Private register files are contiguous across SGIs, ordinary PPIs and
+  // extended PPIs: the first extended PPI is bit 0 of word 1 and the last is
+  // bit 31 of word 2. IDs that are not private have no such bit.
+  #expect(armGICPrivateRegisterBit(0)?.word == 0)
+  #expect(armGICPrivateRegisterBit(31)?.mask == 0x8000_0000)
+  #expect(armGICPrivateRegisterBit(1056)?.word == 1)
+  #expect(armGICPrivateRegisterBit(1056)?.mask == 1)
+  #expect(armGICPrivateRegisterBit(1119)?.word == 2)
+  #expect(armGICPrivateRegisterBit(1119)?.mask == 0x8000_0000)
+  #expect(armGICPrivateRegisterBit(32) == nil)
+  #expect(armGICPrivateRegisterBit(4096) == nil)
 
   #expect(armGICSupportsDirectLPIInvalidation(typer: rich, control: 0))
   let irOnly = ArmGICRedistributorTyper(rawValue: 0)

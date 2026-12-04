@@ -95,6 +95,19 @@ public func checkSchedulerInstance(
   if scheduler.setOnline(0, true) { seen += 1 }
   if scheduler.setThermalHeadroom(0, true) { seen += 1 }
   if scheduler.balance(cluster: 0) { seen += 1 }
+  var member: UInt64 = 0
+  withUnsafeMutablePointer(to: &member) { start in
+    let members = unsafe UnsafeMutableBufferPointer(start: start, count: 1)
+    if var interval = unsafe WorkInterval(owner: 1, referenceCapacity: 1, members: members) {
+      if interval.join(1, by: 1) { seen += 1 }
+      let mask = scheduler.enter()
+      if scheduler.applyWorkIntervalBoostsLocked(interval, now: 0) { seen += 1 }
+      if scheduler.clearWorkIntervalBoostLocked(1, now: 0) { seen += 1 }
+      scheduler.leave(mask)
+      if scheduler.applyWorkIntervalBoosts(interval, now: 0) { seen += 1 }
+      if scheduler.clearWorkIntervalBoost(1, now: 0) { seen += 1 }
+    }
+  }
   if case .removed = scheduler.remove(1) { seen += 1 }
   if scheduler.reviewFrequency(clusterOf: 0) { seen += 1 }
   seen += scheduler.clusterCounts(of: 0)?.passes ?? 0

@@ -217,6 +217,9 @@ extension KernelScheduler {
       leave(mask)
       return outcome
     }
+    // The thread cannot leave a work interval later: the object space takes
+    // it out now, under the same scheduler lock (section 12.4).
+    Platform.workIntervalThreadExited(thread)
     if let armed = unsafe record.pointee.sleepTimer {
       unsafe record.pointee.sleepTimer = nil
       _ = unsafe timers(record.pointee.sleepCPU).pointee.cancel(armed)

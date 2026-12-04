@@ -31,6 +31,10 @@ public enum ProbeLinkRefusal: Equatable, Sendable {
   /// A relocation's place or target is outside its section, misaligned or out
   /// of the instruction's reach.
   case reach(section: String, offset: UInt64)
+  /// A function of the text does not begin with the target's landing pad:
+  /// the object was not compiled under the kernel target's forward-edge
+  /// hardening (PR-053), whatever its source or the compile flags said.
+  case hardening(section: String, offset: UInt64)
   /// The linked text is larger than a probe may be.
   case tooLarge
 }
@@ -283,9 +287,12 @@ private struct Linker {
   }
 
   /// Relocations that only permit an optimisation the linker does not make.
+  /// R_RISCV_ALIGN (43) names padding the assembler already emitted for the
+  /// aligner a relaxing linker may move; nothing here relaxes, so the bytes
+  /// are already exactly where the code model wants them.
   func ignored(_ kind: UInt32) -> Bool {
     switch architecture {
-    case .rv64: return kind == 51 || kind == 0  // R_RISCV_RELAX, R_RISCV_NONE
+    case .rv64: return kind == 51 || kind == 0 || kind == 43
     case .aarch64: return kind == 0 || kind == 256  // R_AARCH64_NONE
     case .x64: return kind == 0  // R_X86_64_NONE
     }
@@ -520,6 +527,70 @@ private struct Linker {
     }
   }
 
+  // MARK: Hardening audit (PR-053)
+
+  /// Whether the four bytes at `at` in the linked text are the architecture's
+  /// call-compatible landing pad. These are the same first instructions the
+  /// image emitter accepts at the probe entry (`probeEntryLandingPadValid`):
+  /// the pad is a property of the machine code, proven here for every
+  /// function the object names rather than asserted from the compile flags.
+  func landingPad(at: UInt64) -> Bool {
+    guard at <= UInt64(text.count), UInt64(4) <= UInt64(text.count) - at else { return false }
+    let at = Int(at)
+    switch architecture {
+    case .x64:
+      // endbr64
+      return text[at] == 0xf3 && text[at + 1] == 0x0f
+        && text[at + 2] == 0x1e && text[at + 3] == 0xfa
+    case .aarch64:
+      guard at & 3 == 0 else { return false }
+      var word: UInt64 = 0
+      var index = 0
+      while index < 4 {
+        word |= UInt64(text[at + index]) << (index * 8)
+        index += 1
+      }
+      // bti c; paciasp and pacibsp are architecturally compatible pads.
+      return word == 0xd503_245f || word == 0xd503_233f || word == 0xd503_237f
+    case .rv64:
+      // The code model has the C extension: every instruction, the LPAD
+      // included, needs only even alignment, and the compiler places the pad
+      // at the function's entry wherever that entry lies.
+      guard at & 1 == 0 else { return false }
+      var word: UInt64 = 0
+      var index = 0
+      while index < 4 {
+        word |= UInt64(text[at + index]) << (index * 8)
+        index += 1
+      }
+      // Zicfilp LPAD with label zero.
+      return word == 0x17
+    }
+  }
+
+  /// Every function symbol the entry reaches — the complete callable surface
+  /// of the text, because sections nothing reaches are dropped before this
+  /// point — must begin with the target's landing pad. Indirect control
+  /// transfers inside probe code can land only at a padded entry or they
+  /// fault under the tracking the kernel runs with; jump tables are
+  /// suppressed by the code model, so there is no indirect target this audit
+  /// cannot see. A function the compiler left unpadded is proof the object
+  /// was not compiled under the kernel target's forward-edge hardening, and
+  /// the link refuses it no matter what its manifest would go on to declare.
+  mutating func auditHardening() throws(Refused) {
+    for symbol in symbols
+    where symbol.info & 0xf == 2 && symbol.section != 0 && symbol.section < 0xff00
+    {
+      guard let base = placed[Int(symbol.section)] else { continue }
+      let at = base + symbol.value
+      guard landingPad(at: at) else {
+        throw Refused(
+          refusal: .hardening(
+            section: sections[Int(symbol.section)].name, offset: symbol.value))
+      }
+    }
+  }
+
   // MARK: The whole link
 
   mutating func link() throws(Refused) -> UInt64 {
@@ -543,6 +614,7 @@ private struct Linker {
     try header(entry: target)
     text.append(contentsOf: body[Int(ProbeLinkLayout.headerBytes)...])
     try relocate()
+    try auditHardening()
     // The image emitter and the kernel both want whole instructions.
     pad(to: (UInt64(text.count) + 15) & ~15)
     return 0
