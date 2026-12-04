@@ -19,6 +19,47 @@ private func installed(_ result: HandleMutation) -> UInt64 {
 }
 
 final class HandleTableTests: XCTestCase {
+  /// A pinned reference minted into a capability is a handle of its own:
+  /// it keeps the object open after the handle it came from is closed, in
+  /// whichever table it is installed.
+  func testAPinnedReferenceBecomesAHandleForAnotherTable() {
+    let storage = UnsafeMutableBufferPointer<HandleCell>.allocate(capacity: 2)
+    let other = UnsafeMutableBufferPointer<HandleCell>.allocate(capacity: 2)
+    var table = HandleTable(storage: storage, salt: 0x11)!
+    var receiver = HandleTable(storage: other, salt: 0x22)!
+    let port = object(KoidSource(), kind: TarwinKind.port, rights: 7)
+    defer {
+      port.deinitialize(count: 1)
+      port.deallocate()
+      storage.deinitialize()
+      storage.deallocate()
+      other.deinitialize()
+      other.deallocate()
+    }
+    let name = installed(table.install(port, rights: 6))
+    XCTAssertEqual(port.pointee.release(), .stillLive)
+    guard case .found(let pin) = table.reader.pinWithinEpoch(name, kind: 0, need: 0) else {
+      return XCTFail("pin")
+    }
+    guard let minted = pin.mintingHandle(retire: { _ in XCTFail("retired") }) else {
+      return XCTFail("mint")
+    }
+    XCTAssertEqual(minted.rights, 6)
+    guard case .installed(let carried) = receiver.installMoved(minted) else {
+      return XCTFail("install")
+    }
+    // The first handle goes; the object stays, open, for the second.
+    XCTAssertTrue(table.close(name) { _ in XCTFail("the carried handle holds it") })
+    guard case .found(let seen) = receiver.reader.pinWithinEpoch(carried, kind: TarwinKind.port, need: 6)
+    else { return XCTFail("carried") }
+    seen.drop { _ in XCTFail("still held") }
+    var retired = 0
+    let closed = receiver.closeDetailed(carried, invalidate: { _ in }, retire: { _ in retired += 1 })
+    XCTAssertTrue(closed.closed)
+    XCTAssertTrue(closed.lastHandle)
+    XCTAssertEqual(retired, 1)
+  }
+
   func testFullTableReplacementAndReferenceLifetime() {
     let storage = UnsafeMutableBufferPointer<HandleCell>.allocate(capacity: 2)
     var table = HandleTable(storage: storage, salt: 0xd3)!

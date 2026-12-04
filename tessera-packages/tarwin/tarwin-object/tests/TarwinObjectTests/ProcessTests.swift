@@ -106,6 +106,75 @@ final class ProcessTests: XCTestCase {
       XCTAssertTrue(process.finishCleanup(tree: tree, notify: { _ in }))
     }
   }
+  /// A launch's startup handles move together or not at all: a repeated
+  /// name, a dead name or one without Transfer leaves every handle in place.
+  func testLaunchMoveIsAllOrNothing() {
+    fixture { process, tree, _, _ in
+      let headers = UnsafeMutableBufferPointer<ObjectHeader>.allocate(capacity: 2)
+      defer { headers.deallocate() }
+      let ids = KoidSource()
+      for index in headers.indices {
+        headers.initializeElement(
+          at: index,
+          to: ObjectHeader(
+            source: ids, ownerJob: 1, kind: TarwinKind.memory, maximumRights: 0x7ff)!)
+      }
+      let object = UnsafePointer(headers.baseAddress!)
+      process.withHandles(tree: tree) { table in
+        guard case .installed(let first) = table.install(object, rights: 0x302),
+          case .installed(let second) = table.install(object + 1, rights: 0x102),
+          case .installed(let fixed) = table.install(object, rights: 0x100)
+        else { return XCTFail() }
+        let before = table.count
+        for (batch, expected): ([UInt64], HandleCheck) in [
+          ([first, second, first], .invalidHandle), ([first, 0], .invalidHandle),
+          ([first, second ^ 1 << 40], .invalidHandle), ([first, fixed], .accessDenied),
+        ] {
+          let check = batch.withUnsafeBufferPointer {
+            table.moveForLaunch($0) { _, grant in
+              XCTFail("moved")
+              grant.drop { _ in }
+            }
+          }
+          XCTAssertEqual(check, expected)
+          XCTAssertEqual(table.count, before)
+        }
+        // A refusal at the last step, when every name is proved, moves
+        // nothing either.
+        var asked = 0
+        let refused = [second, first].withUnsafeBufferPointer {
+          table.moveForLaunch(
+            $0,
+            admit: {
+              asked += 1
+              return false
+            }
+          ) { _, grant in
+            XCTFail("moved")
+            grant.drop { _ in }
+          }
+        }
+        XCTAssertEqual(refused, .accessDenied)
+        XCTAssertEqual(asked, 1)
+        XCTAssertEqual(table.count, before)
+        var rights: [UInt64] = [0, 0]
+        var gone: [UInt64] = []
+        let check = [second, first].withUnsafeBufferPointer {
+          table.moveForLaunch($0, invalidate: { gone.append($0) }) { index, grant in
+            let narrowed = grant.narrowed(to: 0x202)
+            rights[index] = narrowed.rights
+            narrowed.drop { _ in XCTFail() }
+          }
+        }
+        XCTAssertEqual(check, .allowed)
+        XCTAssertEqual(rights, [0x2, 0x202])
+        XCTAssertEqual(gone, [second, first])
+        XCTAssertEqual(table.count, before - 2)
+        XCTAssertEqual(object.pointee.handleReferenceCount, 1)
+        XCTAssertTrue(table.close(fixed) { _ in XCTFail() })
+      }
+    }
+  }
   /// A kernel move of one handle takes it only while the name still names
   /// the object the kernel resolved, with the rights the move needs.
   func testKernelTakeMovesOnlyTheResolvedHandle() {

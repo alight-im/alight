@@ -70,3 +70,8 @@ MmioRange.describeMemory
 MmioRange.releaseMemory
 MmioRange.mapMemory
 MmioRange.unmapMemory
+# LibTessera §11.3: the Launcher takes the Process.launch requests of
+# applications and answers them, authorized by its Launch resource
+@0x10600
+Launch.next
+Launch.complete

@@ -1,6 +1,7 @@
 import TarwinABI
 import TarwinObject
 import TarwinObjectCalls
+import TarwinSync
 import TarwinSyscall
 
 /// What the scheduler and the memory package hold about one process, as

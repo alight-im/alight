@@ -190,7 +190,9 @@ public enum TarwinCall {
     public static let mmioRangeMapMemory: UInt64 = 66819
     public static let mmioRangeReleaseMemory: UInt64 = 66820
     public static let mmioRangeUnmapMemory: UInt64 = 66821
+    public static let launchComplete: UInt64 = 67072
+    public static let launchNext: UInt64 = 67073
     public static func isAssigned(_ number: UInt64) -> Bool {
-        (number >= 1 && number <= 135) || (number >= 65536 && number <= 65559) || (number >= 65792 && number <= 65806) || (number >= 66048 && number <= 66049) || (number >= 66304 && number <= 66308) || (number >= 66560 && number <= 66562) || (number >= 66816 && number <= 66821)
+        (number >= 1 && number <= 135) || (number >= 65536 && number <= 65559) || (number >= 65792 && number <= 65806) || (number >= 66048 && number <= 66049) || (number >= 66304 && number <= 66308) || (number >= 66560 && number <= 66562) || (number >= 66816 && number <= 66821) || (number >= 67072 && number <= 67073)
     }
 }

@@ -1,0 +1,307 @@
+import Synchronization
+
+// LibTessera section 20.1: `Log.write` entries are "ring-buffered by the
+// system logger". The kernel's end is one region of whole pages that the
+// logger service maps: a directory page, then one ring per CPU. All fields
+// are little-endian.
+//
+// Directory page:
+//   0     u32 magic 54 55 4C 47 ("TULG"), u16 version 1, u16 ring count
+//   8     u64 bytes of records each ring holds (a power of two)
+//   64    u64 waiting: the logger stores 1 before it sleeps; the kernel
+//         clears it and wakes the logger when it publishes a record
+//
+// Each ring, `pageBytes + capacity` bytes, ring `n` at
+// `pageBytes + n * (pageBytes + capacity)`:
+//   64    u64 head: bytes of records published since the ring was made
+//   128   u64 oldest: position of the oldest record still whole
+//   4096  `capacity` bytes of records; position `p` is byte `p % capacity`
+//
+// A record is a multiple of 8 bytes and may wrap around the end of the ring:
+//   0     u32 record bytes, padding included
+//   4     u8 level (0 Trace to 6 Fault), u8 subsystem bytes, u8 category
+//         bytes, u8 zero
+//   8     u64 sequence: records written to this ring before this one
+//   16    u64 Monotonic nanoseconds at the write
+//   24    u64 koid of the writing process
+//   32    u64 koid of the writing thread
+//   40    u32 message bytes, u32 zero
+//   48    subsystem, category, message, then zeros to a multiple of 8
+//
+// A full ring drops its oldest records (EX-017): the kernel moves `oldest`
+// past them before it overwrites their bytes, and publishes `head` after the
+// new record's bytes. A reader that copied a record checks `oldest` again:
+// when it moved past the record, the copy may be torn and is thrown away.
+// The gap in `sequence` tells the reader how many records it lost.
+public enum UserLogLayout {
+  public static let magic: UInt32 = 0x474C_5554
+  public static let version: UInt16 = 1
+  public static let pageBytes = 4096
+  public static let waitingOffset = 64
+  public static let headOffset = 64
+  public static let oldestOffset = 128
+  public static let recordsOffset = 4096
+  public static let recordHeaderBytes = 48
+  public static let maximumSubsystem = 64
+  public static let maximumCategory = 64
+  public static let maximumMessage = 4096
+  /// The longest record: the header and three full fields.
+  public static let maximumRecordBytes = 48 + 64 + 64 + 4096
+  public static let maximumRings = 4096
+
+  /// A ring holds at least four of the longest records.
+  public static func validCapacity(_ capacity: Int) -> Bool {
+    capacity >= 32_768 && capacity <= 1 << 30 && capacity & (capacity - 1) == 0
+  }
+
+  /// Whole pages the region of `rings` rings of `capacity` bytes occupies.
+  public static func regionBytes(rings: Int, capacity: Int) -> Int? {
+    guard rings >= 1, rings <= maximumRings, validCapacity(capacity) else { return nil }
+    return pageBytes + rings * (pageBytes + capacity)
+  }
+
+  static func recordBytes(subsystem: Int, category: Int, message: Int) -> Int {
+    (recordHeaderBytes + subsystem + category + message + 7) & ~7
+  }
+}
+
+@inline(__always)
+func sharedWord(_ base: UnsafeMutableRawPointer, _ offset: Int) -> UnsafeMutablePointer<Atomic<UInt64>> {
+  unsafe (base + offset).assumingMemoryBound(to: Atomic<UInt64>.self)
+}
+
+/// What the kernel keeps about one CPU's log ring outside the shared region:
+/// nothing the logger can write decides where the kernel writes.
+public struct UserLogCursor: ~Copyable {
+  var head: UInt64 = 0
+  var oldest: UInt64 = 0
+  var sequence: UInt64 = 0
+  public init() {}
+}
+
+/// One CPU's log ring, the kernel's end. Its only writer is code running on
+/// that CPU with preemption and interrupt re-entry disabled.
+@safe
+struct UserLogRing {
+  // Invariant: `base` is the ring's header page, followed by `capacity`
+  // bytes of records, inside the region the space was made over; `cursor`
+  // is this ring's record in the pinned slab.
+  let base: UnsafeMutableRawPointer
+  let cursor: UnsafeMutablePointer<UserLogCursor>
+  let capacity: Int
+
+  // Invariant: Positions are reduced by the capacity, a power of two, so
+  // every access is inside the ring's `capacity` bytes.
+  @inline(__always)
+  private func copyIn(_ source: UnsafeRawBufferPointer, at position: UInt64) {
+    guard source.count != 0, let from = source.baseAddress else { return }
+    let records = unsafe base + UserLogLayout.recordsOffset
+    let at = Int(position & UInt64(capacity - 1))
+    let leading = min(source.count, capacity - at)
+    unsafe (records + at).copyMemory(from: from, byteCount: leading)
+    if leading < source.count {
+      unsafe records.copyMemory(from: from + leading, byteCount: source.count - leading)
+    }
+  }
+
+  /// Append one record, dropping the oldest ones until it fits.
+  // Invariant: As `copyIn`; the length of a record to drop is read from the
+  // ring and believed only when it is a record length inside the published
+  // bytes, so a region the logger could write to cannot move `oldest` out
+  // of `oldest...head`.
+  func append(
+    level: UInt8, monotonic: UInt64, process: UInt64, thread: UInt64,
+    subsystem: UnsafeRawBufferPointer, category: UnsafeRawBufferPointer,
+    message: UnsafeRawBufferPointer
+  ) {
+    guard subsystem.count <= UserLogLayout.maximumSubsystem,
+      category.count <= UserLogLayout.maximumCategory,
+      message.count <= UserLogLayout.maximumMessage
+    else { return }
+    let need = UserLogLayout.recordBytes(
+      subsystem: subsystem.count, category: category.count, message: message.count)
+    let records = unsafe base + UserLogLayout.recordsOffset
+    var head = unsafe cursor.pointee.head
+    var oldest = unsafe cursor.pointee.oldest
+    if head &- oldest &+ UInt64(need) > UInt64(capacity) {
+      repeat {
+        let at = Int(oldest & UInt64(capacity - 1))
+        let length = unsafe UInt64(UInt32(littleEndian: records.load(fromByteOffset: at, as: UInt32.self)))
+        if length & 7 != 0 || length < UInt64(UserLogLayout.recordHeaderBytes)
+          || length > UInt64(UserLogLayout.maximumRecordBytes) || length > head &- oldest
+        {
+          oldest = head
+        } else {
+          oldest &+= length
+        }
+      } while head &- oldest &+ UInt64(need) > UInt64(capacity)
+      unsafe cursor.pointee.oldest = oldest
+      unsafe sharedWord(base, UserLogLayout.oldestOffset).pointee.store(oldest, ordering: .sequentiallyConsistent)
+    }
+    var header = InlineArray<48, UInt8>(repeating: 0)
+    let sequence = unsafe cursor.pointee.sequence
+    withUnsafeMutableBytes(of: &header) { raw in
+      unsafe raw.storeBytes(of: UInt32(need).littleEndian, toByteOffset: 0, as: UInt32.self)
+      unsafe raw.storeBytes(of: level, toByteOffset: 4, as: UInt8.self)
+      unsafe raw.storeBytes(of: UInt8(subsystem.count), toByteOffset: 5, as: UInt8.self)
+      unsafe raw.storeBytes(of: UInt8(category.count), toByteOffset: 6, as: UInt8.self)
+      unsafe raw.storeBytes(of: sequence.littleEndian, toByteOffset: 8, as: UInt64.self)
+      unsafe raw.storeBytes(of: monotonic.littleEndian, toByteOffset: 16, as: UInt64.self)
+      unsafe raw.storeBytes(of: process.littleEndian, toByteOffset: 24, as: UInt64.self)
+      unsafe raw.storeBytes(of: thread.littleEndian, toByteOffset: 32, as: UInt64.self)
+      unsafe raw.storeBytes(of: UInt32(message.count).littleEndian, toByteOffset: 40, as: UInt32.self)
+      unsafe copyIn(UnsafeRawBufferPointer(raw), at: head)
+    }
+    var at = head &+ UInt64(UserLogLayout.recordHeaderBytes)
+    unsafe copyIn(subsystem, at: at)
+    at &+= UInt64(subsystem.count)
+    unsafe copyIn(category, at: at)
+    at &+= UInt64(category.count)
+    unsafe copyIn(message, at: at)
+    at &+= UInt64(message.count)
+    // The padding is written too: a reused ring holds older records' bytes.
+    var zeros: UInt64 = 0
+    withUnsafeBytes(of: &zeros) { raw in
+      unsafe copyIn(UnsafeRawBufferPointer(rebasing: raw[0..<Int(head &+ UInt64(need) &- at)]), at: at)
+    }
+    head &+= UInt64(need)
+    unsafe cursor.pointee.head = head
+    unsafe cursor.pointee.sequence = sequence &+ 1
+    unsafe sharedWord(base, UserLogLayout.headOffset).pointee.store(head, ordering: .sequentiallyConsistent)
+  }
+}
+
+/// One record as the reader copied it out. The three fields are ranges of
+/// the buffer the record was copied into.
+public struct UserLogRecord: Equatable, Sendable {
+  public let level: UInt8
+  public let sequence: UInt64
+  public let monotonicNanos: UInt64
+  public let process: UInt64
+  public let thread: UInt64
+  public let subsystem: Range<Int>
+  public let category: Range<Int>
+  public let message: Range<Int>
+}
+
+/// The logger service's end of the mapped log region: one position per ring,
+/// kept by the reader. Nothing in the region is trusted beyond what `init`
+/// checked; every record is validated after it is copied.
+@safe
+public struct UserLogReader {
+  // Invariant: `base` is the start of a mapping at least
+  // `regionBytes(rings:capacity:)` long, checked in `init`.
+  private let base: UnsafeMutableRawPointer
+  public let rings: Int
+  public let capacity: Int
+
+  /// Nil unless `mapping` starts with a version-1 log directory whose
+  /// geometry fits inside the mapping.
+  // Invariant: Reads the first sixteen bytes after the length check.
+  public init?(mapping: UnsafeMutableRawBufferPointer) {
+    guard let base = mapping.baseAddress, mapping.count >= UserLogLayout.pageBytes,
+      UInt(bitPattern: base) & 7 == 0
+    else { return nil }
+    let first = unsafe UInt64(littleEndian: base.load(as: UInt64.self))
+    let second = unsafe UInt64(littleEndian: base.load(fromByteOffset: 8, as: UInt64.self))
+    guard first & 0xffff_ffff == UInt64(UserLogLayout.magic),
+      (first >> 32) & 0xffff == UInt64(UserLogLayout.version),
+      second <= UInt64(1 << 30),
+      let bytes = UserLogLayout.regionBytes(rings: Int(first >> 48), capacity: Int(second)),
+      mapping.count >= bytes
+    else { return nil }
+    unsafe self.base = base
+    rings = Int(first >> 48)
+    capacity = Int(second)
+  }
+
+  // Invariant: `ring < rings`, checked by the callers.
+  private func ringBase(_ ring: Int) -> UnsafeMutableRawPointer {
+    unsafe base + (UserLogLayout.pageBytes + ring * (UserLogLayout.pageBytes + capacity))
+  }
+
+  /// Bytes the kernel has published on `ring`: where a reader that wants
+  /// only new records starts.
+  public func head(ofRing ring: Int) -> UInt64 {
+    guard ring >= 0, ring < rings else { return 0 }
+    return unsafe sharedWord(ringBase(ring), UserLogLayout.headOffset).pointee.load(
+      ordering: .sequentiallyConsistent)
+  }
+
+  /// Say that the reader is about to sleep. It then looks at every ring
+  /// once more and sleeps only when all are empty: a record published after
+  /// this store wakes it.
+  public func announceWaiting() {
+    unsafe sharedWord(base, UserLogLayout.waitingOffset).pointee.store(1, ordering: .sequentiallyConsistent)
+  }
+
+  /// Copy the record at `position` of `ring` into `buffer`, which must hold
+  /// `UserLogLayout.maximumRecordBytes`, and move `position` past it. Nil
+  /// when the ring holds nothing newer. A position the kernel has already
+  /// overwritten moves to the oldest record still whole.
+  // Invariant: Ring positions are reduced by the capacity; `buffer` is
+  // written only below the validated record length, which it can hold.
+  public func next(
+    ring: Int, position: inout UInt64, into buffer: UnsafeMutableRawBufferPointer
+  ) -> UserLogRecord? {
+    guard ring >= 0, ring < rings, buffer.count >= UserLogLayout.maximumRecordBytes,
+      let out = buffer.baseAddress
+    else { return nil }
+    let ringBase = unsafe ringBase(ring)
+    let records = unsafe ringBase + UserLogLayout.recordsOffset
+    let oldestWord = unsafe sharedWord(ringBase, UserLogLayout.oldestOffset)
+    while true {
+      let head = unsafe sharedWord(ringBase, UserLogLayout.headOffset).pointee.load(
+        ordering: .sequentiallyConsistent)
+      let oldest = unsafe oldestWord.pointee.load(ordering: .sequentiallyConsistent)
+      guard oldest <= head, head &- oldest <= UInt64(capacity) else { return nil }
+      if position < oldest || position > head || position & 7 != 0 { position = oldest }
+      if position == head { return nil }
+      let at = Int(position & UInt64(capacity - 1))
+      let length = unsafe Int(UInt32(littleEndian: records.load(fromByteOffset: at, as: UInt32.self)))
+      if length & 7 == 0, length >= UserLogLayout.recordHeaderBytes,
+        length <= UserLogLayout.maximumRecordBytes, UInt64(length) <= head &- position
+      {
+        let leading = min(length, capacity - at)
+        unsafe out.copyMemory(from: records + at, byteCount: leading)
+        if leading < length {
+          unsafe (out + leading).copyMemory(from: records, byteCount: length - leading)
+        }
+      }
+      // The kernel moves `oldest` before it overwrites: a copy made while
+      // `oldest` stayed at or before the record is whole.
+      let after = unsafe oldestWord.pointee.load(ordering: .sequentiallyConsistent)
+      if after > position {
+        position = after
+        continue
+      }
+      let subsystem = unsafe Int(out.loadUnaligned(fromByteOffset: 5, as: UInt8.self))
+      let category = unsafe Int(out.loadUnaligned(fromByteOffset: 6, as: UInt8.self))
+      let message = unsafe Int(UInt32(littleEndian: out.loadUnaligned(fromByteOffset: 40, as: UInt32.self)))
+      let level = unsafe out.loadUnaligned(fromByteOffset: 4, as: UInt8.self)
+      guard length & 7 == 0, length >= UserLogLayout.recordHeaderBytes,
+        length <= UserLogLayout.maximumRecordBytes, UInt64(length) <= head &- position,
+        level <= 6, subsystem <= UserLogLayout.maximumSubsystem,
+        category <= UserLogLayout.maximumCategory, message <= UserLogLayout.maximumMessage,
+        UserLogLayout.recordBytes(subsystem: subsystem, category: category, message: message)
+          == length
+      else {
+        // Not a record: the ring is not one the kernel wrote. Skip what is
+        // published rather than read it as records.
+        position = head
+        return nil
+      }
+      position &+= UInt64(length)
+      let start = UserLogLayout.recordHeaderBytes
+      return unsafe UserLogRecord(
+        level: level,
+        sequence: UInt64(littleEndian: out.loadUnaligned(fromByteOffset: 8, as: UInt64.self)),
+        monotonicNanos: UInt64(littleEndian: out.loadUnaligned(fromByteOffset: 16, as: UInt64.self)),
+        process: UInt64(littleEndian: out.loadUnaligned(fromByteOffset: 24, as: UInt64.self)),
+        thread: UInt64(littleEndian: out.loadUnaligned(fromByteOffset: 32, as: UInt64.self)),
+        subsystem: start..<start + subsystem,
+        category: start + subsystem..<start + subsystem + category,
+        message: start + subsystem + category..<start + subsystem + category + message)
+    }
+  }
+}
