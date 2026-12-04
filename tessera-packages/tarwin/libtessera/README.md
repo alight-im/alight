@@ -207,6 +207,14 @@ refused. Every topic of `System.info` is read back from the page the kernel
 published at boot, the session topic is the calling process's own, and a
 short buffer is answered with the size it needs. The test stands in for the
 memory manager's reservation and for the writer of the crash report.
+`Debug.isAttached` and `Debug.break` run there too, through `DebugCalls`
+(LT-045): a debugger is the handler of the calling thread's exception lane or
+of its process's, never its job's handler or its crash reporter; a break is
+a breakpoint carrying the caller's saved state, offered to the thread's
+debugger and then the process's and to nothing outside the process, so a
+break no debugger takes does nothing; and a debugger that answers
+"terminate" ends that thread alone. The test binds the lanes and answers as
+the debugger.
 
 `SubmissionRingTests` writes operations with `SubmissionRing` and has the
 kernel's reader (`TarwinIPC.PortSubmissions`) and interpreter
@@ -322,5 +330,5 @@ and with 64, a probe ring record read from a ring of 64 slots and of
 65,536, and a trace event of a disabled category and one written to a ring
 of 64 slots and of 65,536).
 
-Choices made where the specification is silent are LT-001 to LT-044 in
+Choices made where the specification is silent are LT-001 to LT-045 in
 `../docs/decisions.md`.

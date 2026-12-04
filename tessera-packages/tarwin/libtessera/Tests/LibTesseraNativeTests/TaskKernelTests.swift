@@ -342,9 +342,9 @@ final class TaskKernel: @unchecked Sendable {
 }
 
 /// The trap of one thread: the entry dispatcher in front of the job,
-/// process, thread, handle, object-wait, thread-spawn, crash-reporter and
-/// system-information providers over the kernel's contexts for this call,
-/// then the switch path.
+/// process, thread, handle, object-wait, thread-spawn, crash-reporter,
+/// system-information and debug providers over the kernel's contexts for
+/// this call, then the switch path.
 struct TaskGate: NativeGate {
   typealias Tasks = KernelTaskContext<TaskKernel.Machine>
   typealias Objects = KernelCallContext<TaskKernel.Machine>
@@ -389,7 +389,9 @@ struct TaskGate: NativeGate {
                             first: ThreadSpawnCalls(context: tasks),
                             second: CallProviderRouter(
                               first: CrashReporterCalls(context: tasks),
-                              second: SystemInfoCalls(context: tasks)))))))))))))))
+                              second: CallProviderRouter(
+                                first: SystemInfoCalls(context: tasks),
+                                second: DebugCalls(context: tasks))))))))))))))))
     var scratch = [UInt64](repeating: 0, count: 16)
     let outcome = scratch.withUnsafeMutableBufferPointer { scratch in
       dispatchCall(
@@ -731,7 +733,7 @@ private var taskISAs: [CallISA] { [.aarch64, .x64, .rv64] }
 @Test func theLastThreadsExitEndsTheProcess() throws {
   let kernel = TaskKernel(rootLimits: TaskKernel.wide)
   let launcher = try #require(kernel.launch())
-  var watcher = kernel.tessera(launcher)
+  let watcher = kernel.tessera(launcher)
   let process = try #require(kernel.launch())
   let handle = kernel.handle(to: process, in: launcher)
   var boot = kernel.tessera(process)
@@ -762,7 +764,7 @@ private var taskISAs: [CallISA] { [.aarch64, .x64, .rv64] }
 @Test func processExitStopsEveryThreadOfTheProcess() throws {
   let kernel = TaskKernel(rootLimits: TaskKernel.wide)
   let launcher = try #require(kernel.launch())
-  var watcher = kernel.tessera(launcher)
+  let watcher = kernel.tessera(launcher)
   let process = try #require(kernel.launch())
   let handle = kernel.handle(to: process, in: launcher)
   let bystander = try #require(kernel.launch())
