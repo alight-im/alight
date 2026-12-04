@@ -785,7 +785,7 @@
     return decodeBootHandoffBlock(block, capacity: record.pointee.handoff)
   }
 
-  /// Draw one nonzero seed for every processor's allocation-tag generator,
+  /// Draw one nonzero, distinct seed for every processor's allocation-tag generator,
   /// from a stream separated from every other consumer of the boot entropy.
   private func drawHeapTagSeeds(
     _ record: UnsafeMutablePointer<BootRecord>, memory: UnsafeMutablePointer<KernelMemory>,
@@ -796,13 +796,19 @@
     else { return false }
     for index in 0..<count {
       var seed: UInt16 = 0
+      var accepted = false
       var attempts = 0
-      while seed == 0 && attempts < 4 {
+      while !accepted && attempts < 8 {
         let word = bootEntropyWord(&stream)
         seed = UInt16(truncatingIfNeeded: word ^ (word >> 16) ^ (word >> 32) ^ (word >> 48))
         attempts += 1
+        guard seed != 0 else { continue }
+        accepted = true
+        for prior in 0..<index {
+          if memory.pointee.armHeapTagSeeds[prior] == UInt64(seed) { accepted = false }
+        }
       }
-      guard seed != 0 else {
+      guard accepted else {
         stream.erase()
         return false
       }
@@ -882,6 +888,10 @@
     else { schedulerFault(40) }
     armWriteEL2MemoryAttributes(configuration.memoryAttributes)
     armWriteEL2TranslationControl(configuration.translationControl)
+    if let control2 = configuration.translationControl2 {
+      armWriteEL2TranslationControl2(control2)
+      guard armReadEL2TranslationControl2() == control2 else { schedulerFault(42) }
+    }
     guard armReadEL2TranslationControl() == configuration.translationControl,
       armMTETranslationControlMatches(armReadEL2TranslationControl()),
       armInvalidateStage1(

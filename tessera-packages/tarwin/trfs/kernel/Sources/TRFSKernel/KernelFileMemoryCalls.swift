@@ -1,4 +1,5 @@
 import TRFS
+import TarwinFsWire
 import TarwinABI
 import TarwinCallKernel
 import TarwinObject
