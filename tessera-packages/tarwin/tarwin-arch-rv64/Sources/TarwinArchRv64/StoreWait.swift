@@ -47,6 +47,68 @@ public func rv64StoreWaitBlockValid(_ address: UInt64, sv57: Bool) -> Bool {
     && rvCanonicalKernelAddress(address + 63, sv57: sv57)
 }
 
+/// One hart's wake word, alone in the complete architectural reservation
+/// block. The value object carries the validated address and translation
+/// mode so an idle caller cannot accidentally pass an unaligned doubleword,
+/// a user address or a block of the other address mode to the primitives.
+/// The backing remains caller-owned pinned kernel memory: the object is a
+/// proof of layout, never ownership of the bytes.
+@safe public struct Rv64IdleWakeWord: Equatable, @unchecked Sendable {
+  /// Virtual address of the generation word; the remaining 56 bytes of its
+  /// reservation block stay unused.
+  public let address: UInt64
+  /// Whether the kernel half is Sv57. This is part of the proof because an
+  /// address canonical in one mode is not necessarily kernel memory in the
+  /// other.
+  public let sv57: Bool
+
+  /// Bytes of the reserved block. Za64rs is mandatory in rv64.base, so this
+  /// is not implementation discovery: it is the architectural upper bound
+  /// the wake-word layout is required to keep exclusive.
+  public static let blockBytes = 64
+
+  /// Validate and zero one caller-owned block. Nil unless its first 64
+  /// bytes are a complete naturally aligned canonical kernel reservation
+  /// block and `bytes` covers them. The caller keeps every byte after those
+  /// 64 unused as well when the allocation is larger; ordinary neighboring
+  /// writes inside a reservation set may end waits early and degrade idle
+  /// wake quality. Initialization happens once for a wake word; additional
+  /// harts use `init(existing:bytes:sv57:)`, which proves the same layout
+  /// without resetting the generation they are waiting on.
+  // Invariant: The caller of this `@unsafe` initializer vouches that
+  // `storage` names `bytes` writable pinned kernel bytes for as long as the
+  // value exists and that no unrelated object shares the first reservation
+  // block. The guard proved the 64 bytes written here are inside it.
+  @_semantics("tarwin.context.any")
+  @unsafe public init?(storage: UnsafeMutableRawPointer, bytes: Int, sv57: Bool = false) {
+    guard let word = unsafe Self(existing: storage, bytes: bytes, sv57: sv57)
+    else { return nil }
+    var offset = 0
+    while offset < Self.blockBytes {
+      unsafe storage.storeBytes(of: 0, toByteOffset: offset, as: UInt8.self)
+      offset += 1
+    }
+    self = word
+  }
+
+  /// Adopt the layout proof of an already initialized wake word without
+  /// writing it. This is the form other harts use: rezeroing the line while
+  /// one hart is waiting could erase the very generation evidence the wait
+  /// protocol is meant to preserve. It does not transfer ownership of the
+  /// backing, which remains the composition's pinned kernel allocation.
+  // Invariant: The caller of this `@unsafe` initializer vouches for the
+  // backing exactly as the zeroing initializer does. This initializer reads
+  // only the validated pointer value and writes nothing.
+  @_semantics("tarwin.context.any")
+  @unsafe public init?(existing storage: UnsafeMutableRawPointer, bytes: Int, sv57: Bool = false) {
+    let address = UInt64(UInt(bitPattern: storage))
+    guard bytes >= Self.blockBytes, rv64StoreWaitBlockValid(address, sv57: sv57)
+    else { return nil }
+    self.address = address
+    self.sv57 = sv57
+  }
+}
+
 #if arch(riscv64) && os(none) && hasFeature(Embedded) && hasFeature(Extern)
   @_semantics("tarwin.context.any")
   @_extern(c, "tarwin_rv64_store_wait_load") private func storeWaitLoadAssembly(_ address: UInt64) -> UInt64
@@ -99,6 +161,40 @@ public func rv64StoreWaitBlockValid(_ address: UInt64, sv57: Bool) -> Bool {
     switch storeWaitAssembly(address, expected, timeout.rawValue) {
     case 1: return .signalled
     default: return .woke
+    }
+  }
+
+  extension Rv64IdleWakeWord {
+    /// Read the generation with the acquire ordering of the reservation-
+    /// establishing primitive. The initializer's proof makes the primitive's
+    /// nil refusal unreachable, so the optional stays inside this wrapper.
+    @_semantics("tarwin.context.any")
+    public func load() -> UInt64 {
+      guard let value = rv64LoadStoreWaitWord(address, sv57: sv57) else {
+        preconditionFailure("validated rv64 wake word refused by its primitive")
+      }
+      return value
+    }
+
+    /// Atomically advance the generation, publishing the producer's prior
+    /// work before the reservation-invalidation store and returning the new
+    /// generation.
+    @_semantics("tarwin.context.any")
+    public func signal() -> UInt64 {
+      guard let value = rv64SignalStoreWait(address, sv57: sv57) else {
+        preconditionFailure("validated rv64 wake word refused by its primitive")
+      }
+      return value
+    }
+
+    /// Wait until this word no longer holds `expected`, an interrupt is
+    /// pending, or the chosen architectural wait ends early. Interrupt entry
+    /// discipline is exactly `rv64WaitForStore`'s.
+    @_semantics("tarwin.context.any")
+    public func wait(
+      expected: UInt64, timeout: Rv64StoreWaitTimeout = .shortTimeout
+    ) -> Rv64StoreWaitOutcome {
+      rv64WaitForStore(address: address, expected: expected, timeout: timeout, sv57: sv57)
     }
   }
 #endif
