@@ -8,6 +8,7 @@ public struct VirtHandoffRecord {
   fileprivate var lease: VirtPagerLease? = nil
   fileprivate var consumers = 0
   fileprivate var writeConsumers = 0
+  fileprivate var executeConsumers = 0
   /// In-flight fault admissions: faults that classified this backing and
   /// hold the record's generation as their epoch proof but have not yet
   /// published or withdrawn. An admission is never a consumer and never
@@ -39,6 +40,7 @@ public struct VirtHandoffSnapshot: Equatable, Sendable {
   public let lease: VirtPagerLease?
   public let consumers: Int
   public let writeConsumers: Int
+  public let executeConsumers: Int
   public let admissions: Int
   public let mutation: VirtBackingMutation?
 }
@@ -212,6 +214,7 @@ public struct VirtHandoffLedger: ~Copyable {
     records[slot].lease = lease
     records[slot].consumers = 0
     records[slot].writeConsumers = 0
+    records[slot].executeConsumers = 0
     records[slot].admissions = 0
     records[slot].mutation = nil
     link(slot)
@@ -263,10 +266,22 @@ public struct VirtHandoffLedger: ~Copyable {
 
   private func requiredConsumers(_ slot: Int) -> Int {
     // A shared-file write upgrade changes write authority, not the frame.
-    // Read-only consumers may keep valid read translations through it; every
-    // mutation that replaces, takes or releases backing needs all consumers.
-    if records[slot].mutation == .fileWriteUpgrade { return records[slot].writeConsumers }
-    return records[slot].consumers
+    // Protection changes are likewise scoped to exactly the authority they
+    // withdraw. Because Tarwin never publishes write and execute together,
+    // their counts may be summed for the read-only target without
+    // double-counting a consumer. Every mutation that replaces, takes or
+    // releases backing needs all consumers.
+    switch records[slot].mutation {
+    case .fileWriteUpgrade, .protectToReadExecute:
+      return records[slot].writeConsumers
+    case .protectToReadWrite:
+      return records[slot].executeConsumers
+    case .protectToRead:
+      return records[slot].writeConsumers + records[slot].executeConsumers
+    case .copyOnWrite, .privateFileCopy, .compression, .swapOut, .decommit,
+      .objectDestruction, .purge, .cachePolicyChange, .protectToNone, nil:
+      return records[slot].consumers
+    }
   }
 
   private func becomeReadyIfDrained(_ slot: Int) {
@@ -279,8 +294,14 @@ public struct VirtHandoffLedger: ~Copyable {
   /// lease conservatively: even if the faulting instruction is interrupted
   /// after publication, lease release can never drop writeback ownership.
   /// During a shared-file write upgrade read-only publication remains legal;
-  /// no new writable consumer is admitted until the upgrade finishes.
-  public borrowing func publish(_ handle: VirtHandoffHandle, write: Bool) -> Bool {
+  /// no new writable consumer is admitted until the upgrade finishes. Write
+  /// and execute are mutually exclusive publication authorities (section
+  /// 13.4); admitting both would make protection revocation counts ambiguous
+  /// even before considering the architecture's W^X rule.
+  public borrowing func publish(
+    _ handle: VirtHandoffHandle, write: Bool, execute: Bool = false
+  ) -> Bool {
+    guard !(write && execute) else { return false }
     guard valid(handle), records[handle.slot].consumers < Int.max,
       records[handle.slot].admissions > 0
     else { return false }
@@ -301,6 +322,7 @@ public struct VirtHandoffLedger: ~Copyable {
     records[slot].admissions -= 1
     records[slot].consumers += 1
     if write { records[slot].writeConsumers += 1 }
+    if execute { records[slot].executeConsumers += 1 }
     return true
   }
 
@@ -321,16 +343,35 @@ public struct VirtHandoffLedger: ~Copyable {
     return true
   }
 
+  /// Promote an already admitted read-only consumer to executable after the
+  /// translation upgrade has succeeded. Execute authority never dirties a
+  /// pager lease, but protection changes must count it exactly until the
+  /// translation is revoked.
+  public borrowing func markExecutePublished(_ handle: VirtHandoffHandle) -> Bool {
+    guard valid(handle), records[handle.slot].state == .open,
+      records[handle.slot].executeConsumers < records[handle.slot].consumers
+    else { return false }
+    records[handle.slot].executeConsumers += 1
+    return true
+  }
+
   /// Remove one consumer after its translation invalidation is complete. The
   /// count is exact rather than consumer-shaped because the share index is
   /// the exact consumer list; both are updated in one serialized operation.
-  public borrowing func unpublish(_ handle: VirtHandoffHandle, write: Bool) -> Bool {
-    guard valid(handle), records[handle.slot].consumers > 0 else { return false }
+  public borrowing func unpublish(
+    _ handle: VirtHandoffHandle, write: Bool, execute: Bool = false
+  ) -> Bool {
+    guard valid(handle), records[handle.slot].consumers > 0, !(write && execute)
+    else { return false }
     let slot = handle.slot
     if write {
       guard records[slot].writeConsumers > 0 else { return false }
-      records[slot].writeConsumers -= 1
     }
+    if execute {
+      guard records[slot].executeConsumers > 0 else { return false }
+    }
+    if write { records[slot].writeConsumers -= 1 }
+    if execute { records[slot].executeConsumers -= 1 }
     records[slot].consumers -= 1
     becomeReadyIfDrained(slot)
     return true
@@ -339,10 +380,12 @@ public struct VirtHandoffLedger: ~Copyable {
   /// Remove one consumer by backing identity. The share entry supplies
   /// whether that consumer held write authority; one invalidated translation
   /// is exactly one call here.
-  public borrowing func unpublishOne(_ identity: VirtBackingIdentity, write: Bool) -> Bool {
+  public borrowing func unpublishOne(
+    _ identity: VirtBackingIdentity, write: Bool, execute: Bool = false
+  ) -> Bool {
     var probes = 0
     guard let found = slot(for: identity, probes: &probes) else { return false }
-    return unpublish(handle(found), write: write)
+    return unpublish(handle(found), write: write, execute: execute)
   }
 
   public borrowing func snapshot(_ handle: VirtHandoffHandle) -> VirtHandoffSnapshot? {
@@ -351,6 +394,7 @@ public struct VirtHandoffLedger: ~Copyable {
     return VirtHandoffSnapshot(
       identity: record.identity, kind: record.kind, state: record.state,
       lease: record.lease, consumers: record.consumers, writeConsumers: record.writeConsumers,
+      executeConsumers: record.executeConsumers,
       admissions: record.admissions, mutation: record.mutation)
   }
 

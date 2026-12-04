@@ -167,6 +167,8 @@ public enum VirtRevocationScope: UInt8, Equatable, Sendable {
   case none = 0
   case writableConsumers = 1
   case allConsumers = 2
+  case executeConsumers = 3
+  case writableOrExecuteConsumers = 4
 }
 
 public enum VirtPublicationPermission: UInt8, Equatable, Sendable {

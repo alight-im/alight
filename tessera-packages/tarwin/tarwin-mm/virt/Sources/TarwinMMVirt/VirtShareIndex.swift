@@ -225,7 +225,11 @@ public struct VirtShareIndex: ~Copyable {
     _ identity: VirtBackingIdentity, consumer: VirtConsumer, virtualAddress: UInt64,
     write: Bool, execute: Bool
   ) -> VirtShareHandle? {
-    guard identity.valid, consumer.valid else { return nil }
+    // Section 13.4 has no write-execute translation. The reverse index is
+    // not a place to admit a shape the fault planner can never legally
+    // publish; apart from being invalid, such a shape would make scoped
+    // write/execute revocation unable to count the consumer exactly once.
+    guard identity.valid, consumer.valid, !(write && execute) else { return nil }
     var probes = 0
     guard exactSlot(
       identity, consumer: consumer, virtualAddress: virtualAddress, probes: &probes) == nil
@@ -336,7 +340,8 @@ public struct VirtShareIndex: ~Copyable {
     _ handle: VirtShareHandle, write: Bool, execute: Bool
   ) -> Bool {
     guard records.indices.contains(handle.slot), records[handle.slot].active,
-      records[handle.slot].live, records[handle.slot].generation == handle.generation
+      records[handle.slot].live, records[handle.slot].generation == handle.generation,
+      !(write && execute)
     else { return false }
     records[handle.slot].writePublished = write
     records[handle.slot].executePublished = execute
@@ -371,7 +376,15 @@ public struct VirtShareIndex: ~Copyable {
     guard scope != .none else { return 0 }
     var count = 0
     _ = forEachBacking(identity) { entry in
-      if scope == .allConsumers || entry.writePublished {
+      let selected =
+        switch scope {
+        case .none: false
+        case .allConsumers: true
+        case .writableConsumers: entry.writePublished
+        case .executeConsumers: entry.executePublished
+        case .writableOrExecuteConsumers: entry.writePublished || entry.executePublished
+        }
+      if selected {
         count += 1
         visit(entry)
       }
@@ -421,13 +434,23 @@ public struct VirtShareIndex: ~Copyable {
     return nil
   }
 
-  /// Remove every relation of a consumer whose translations have already
-  /// been invalidated wholesale. Returns the entries removed; callers that
-  /// need per-entry backing handoff use `removeFirst` instead. Removal
-  /// follows the exact consumer chain and stores the next link before
-  /// unlinking.
-  public borrowing func removeAll(consumer: VirtConsumer) -> Int {
-    guard let bucket = consumerBucket(consumer) else { return 0 }
+  /// Remove every matching relation of one consumer inside one virtual
+  /// page-base interval. Relations are page-granular, so interval membership
+  /// is exact even when the translation owner later merges them into a large
+  /// page. Removal follows the consumer's hash chain once; the next link is
+  /// captured before unlinking, and the visitor runs after the relation is
+  /// out of both indexes but before this serialized removal operation has
+  /// returned. The visitor must not mutate this index; the fault director
+  /// uses it to unpublish the matching backing-consumer count.
+  public borrowing func removeAll(
+    consumer: VirtConsumer, virtualBase: UInt64, virtualSize: UInt64,
+    scope: VirtRevocationScope, _ visit: (VirtShareEntry) -> Void
+  ) -> Int {
+    guard scope != .none, virtualSize != 0,
+      virtualBase <= UInt64.max - virtualSize,
+      let bucket = consumerBucket(consumer)
+    else { return 0 }
+    let end = virtualBase + virtualSize
     var count = 0
     var slot = records[bucket].consumerBucketHead
     var seen = 0
@@ -435,13 +458,40 @@ public struct VirtShareIndex: ~Copyable {
       seen += 1
       let next = records[slot].consumerNext
       if records[slot].active && records[slot].live && records[slot].consumer == consumer {
-        unlinkIndexes(slot)
-        releaseSlot(slot)
-        count += 1
+        let address = records[slot].virtualAddress
+        let inRange = address >= virtualBase && address < end
+        let selected =
+          switch scope {
+          case .none: false
+          case .allConsumers: true
+          case .writableConsumers: records[slot].writePublished
+          case .executeConsumers: records[slot].executePublished
+          case .writableOrExecuteConsumers:
+            records[slot].writePublished || records[slot].executePublished
+          }
+        if inRange && selected {
+          let removed = entry(slot)
+          unlinkIndexes(slot)
+          releaseSlot(slot)
+          count += 1
+          visit(removed)
+        }
       }
       slot = next
     }
     return count
+  }
+
+  /// Remove every relation of a consumer whose translations have already
+  /// been invalidated wholesale. Returns the entries removed; callers that
+  /// need per-entry backing handoff use `removeFirst` or the visiting form
+  /// instead. Removal follows the exact consumer chain and stores the next
+  /// link before unlinking.
+  public borrowing func removeAll(consumer: VirtConsumer) -> Int {
+    removeAll(
+      consumer: consumer, virtualBase: 0, virtualSize: UInt64.max,
+      scope: .allConsumers
+    ) { _ in }
   }
 
   public borrowing func activeCount() -> Int { state.pointee.activeCount }
