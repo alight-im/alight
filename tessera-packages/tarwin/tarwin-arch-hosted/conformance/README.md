@@ -40,7 +40,7 @@ Implemented suites so far:
 | `ipc.call` | Service-wire routing, transaction matching, service-call state, direct switch and caller-context accounting |
 | `ipc.cancel` | Asynchronous Channel.call cancellation and deadline completion ownership exactly once, including response matching |
 | `ipc.peer-death` | Peer close consumes every outstanding asynchronous channel call exactly once as PeerClosed and leaves no transaction reusable |
-| `objects.channel-message-semantics` | Bounded channel FIFO, byte quota, exact handle transfer, admission validation, peer-close draining, signals and copy-on-write snapshots |
+| `ipc.channel` | Bounded channel FIFO, byte quota, exact handle transfer, admission validation, peer-close draining, signals and copy-on-write snapshots |
 | `syscalls.dispatch-origin-arguments` | LibTessera origin enforcement, assigned-number and signature refusals, x64 argument tails, observer pairing, process-exit handoff and ISA result discipline |
 | `syscalls.user-copy-fault-isolation` | Byte-granular copies, argument-word alignment and endianness, range preflight, failed-input zeroing and primitive-backed dispatcher composition |
 | `sched.precedence-starvation` | Class precedence both directions, idle class last, no lockout of ready work |

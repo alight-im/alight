@@ -172,7 +172,7 @@ public func selectEnergyPlacementClass(
       choice: choice,
       preferred: qos == SchedClass.utility && candidate.offer.efficiency,
       staticEnergy: candidate.offer.energy, load: 0)
-    if let oldIndex = best, let old = bestRank {
+    if best != nil, let old = bestRank {
       if rank.before(old) { best = index; bestRank = rank }
     } else {
       best = index

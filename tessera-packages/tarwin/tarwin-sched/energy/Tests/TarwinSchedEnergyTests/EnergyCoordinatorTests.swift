@@ -26,6 +26,14 @@ private struct RecordingHardware: SchedulerFrequencyHardware {
   }
 }
 
+private struct RefusingHardware: SchedulerFrequencyHardware {
+  var requests: [(cluster: UInt32, hz: UInt64)] = []
+  mutating func requestFrequency(cluster: UInt32, hz: UInt64, now: UInt64) -> UInt64? {
+    requests.append((cluster, hz))
+    return nil
+  }
+}
+
 private final class CoordinatorFixture {
   let cpuCount = 2
   let hearts: UnsafeMutablePointer<SchedulerHeart<CoordinatorMachine>>
@@ -135,17 +143,35 @@ final class EnergyCoordinatorTests: XCTestCase {
       background: 0, utility: 0, normal: 0, initiated: 0, interactive: 0, deadline: 0))
   }
 
-  func testNominalStartHasFullCeilingAndHeadroom() throws {
+  func testNominalStartWaitsForFrequencyEvidenceBeforeHeadroom() throws {
     let harness = try XCTUnwrap(CoordinatorHarness())
-    try harness.withCoordinator { energy, _ in
+    var hardware = RecordingHardware()
+    try harness.withCoordinator { energy, smp in
       let reaction = try XCTUnwrap(energy.reaction(cluster: 0))
       XCTAssertNil(reaction.throttlePolicy)
-      XCTAssertTrue(reaction.placementHeadroom)
-      XCTAssertEqual(reaction.frequencyCeilingHz, UInt64.max)
-      XCTAssertTrue(energy.thermalHeadroom(cluster: 0))
+      XCTAssertFalse(reaction.frequencyEnforced)
+      XCTAssertFalse(reaction.placementHeadroom)
+      XCTAssertEqual(reaction.frequencyCeilingHz, 2_000_000_000)
+      XCTAssertFalse(energy.thermalHeadroom(cluster: 0))
       // Unknown clusters fail closed.
       XCTAssertNil(energy.reaction(cluster: 7))
       XCTAssertFalse(energy.thermalHeadroom(cluster: 7))
+
+      // Once the first frequency pass is accepted and in effect, the
+      // unconstrained nominal reaction has the positive enforcement evidence
+      // placement requires.
+      var samples = [SchedulerCPUUtilizationSample?](repeating: nil, count: 2)
+      let policy = try noBoost()
+      let step = samples.withUnsafeMutableBufferPointer { samples in
+        energy.runFrequencyPass(
+          scheduler: smp, cluster: 0, now: 1_000, utilizationSamples: samples,
+          workIntervalPpb: 0, boostPolicy: policy, hardware: &hardware)
+      }
+      XCTAssertNotNil(step)
+      let after = try XCTUnwrap(energy.reaction(cluster: 0))
+      XCTAssertTrue(after.frequencyEnforced)
+      XCTAssertTrue(after.placementHeadroom)
+      XCTAssertTrue(energy.thermalHeadroom(cluster: 0))
     }
   }
 
@@ -177,6 +203,39 @@ final class EnergyCoordinatorTests: XCTestCase {
       // The throttle step installed the class caps of the serious rung.
       XCTAssertNotNil(result.throttleStep)
       XCTAssertFalse(reaction.placementHeadroom)
+    }
+  }
+
+  func testRefusedFrequencyEvidenceEscalatesEnforcementWithoutChangingMeasurement() throws {
+    let harness = try XCTUnwrap(CoordinatorHarness())
+    var hardware = RefusingHardware()
+    // Make the governor want a fast point so the thermal passes make real
+    // frequency requests rather than holding an already-efficient idle point.
+    XCTAssertTrue(harness.fixture.hearts.advanced(by: 0).pointee.create(id: 1, qos: SchedClass.normal))
+    XCTAssertTrue(harness.fixture.hearts.advanced(by: 1).pointee.create(id: 2, qos: SchedClass.normal))
+    XCTAssertEqual(harness.fixture.hearts.advanced(by: 0).pointee.wake(1, now: 0), .leftIdle(to: 1))
+    XCTAssertEqual(harness.fixture.hearts.advanced(by: 1).pointee.wake(2, now: 0), .leftIdle(to: 2))
+    try harness.withCoordinator { energy, smp in
+      var samples = [SchedulerCPUUtilizationSample?](repeating: nil, count: 2)
+      let policy = try noBoost()
+      let outcome = samples.withUnsafeMutableBufferPointer { samples in
+        energy.applyThermalPressure(
+          scheduler: smp, cluster: 0, pressure: .fair, now: 1_000,
+          utilizationSamples: samples, workIntervalPpb: 0, boostPolicy: policy,
+          hardware: &hardware, reschedule: { _ in })
+      }
+      let result = try XCTUnwrap(outcome)
+      XCTAssertEqual(result.reaction.measuredLevel, .fair)
+      XCTAssertEqual(result.reaction.level, .critical)
+      XCTAssertTrue(result.reaction.escalated)
+      XCTAssertFalse(result.reaction.frequencyEnforced)
+      // Critical is the first rung whose policy caps UserInitiated; observing
+      // that cap proves enforcement reached the final compensating step while
+      // the measured band remained Fair.
+      XCTAssertNotNil(result.reaction.throttlePolicy?.initiatedCapPpb)
+      // Fair, Serious and Critical each receive one bounded frequency pass.
+      XCTAssertEqual(hardware.requests.count, 3)
+      XCTAssertTrue(hardware.requests.allSatisfy { $0.cluster == 0 })
     }
   }
 
@@ -217,11 +276,17 @@ final class EnergyCoordinatorTests: XCTestCase {
     let harness = try XCTUnwrap(CoordinatorHarness())
     var hardware = RecordingHardware()
     try harness.withCoordinator { energy, smp in
-      // Before pressure the environment offers headroom.
-      let before = energy.placementEnvironment(cluster: 0, online: true, runningSiblingJob: 0)
-      XCTAssertTrue(before.thermalHeadroom)
       var samples = [SchedulerCPUUtilizationSample?](repeating: nil, count: 2)
       let policy = try noBoost()
+      // Establish positive nominal frequency evidence first; before that
+      // even a cool cluster has no placement headroom.
+      _ = samples.withUnsafeMutableBufferPointer { samples in
+        energy.runFrequencyPass(
+          scheduler: smp, cluster: 0, now: 100, utilizationSamples: samples,
+          workIntervalPpb: 0, boostPolicy: policy, hardware: &hardware)
+      }
+      let before = energy.placementEnvironment(cluster: 0, online: true, runningSiblingJob: 0)
+      XCTAssertTrue(before.thermalHeadroom)
       _ = samples.withUnsafeMutableBufferPointer { samples in
         energy.applyThermalPressure(
           scheduler: smp, cluster: 0, pressure: .fair, now: 1_000,
