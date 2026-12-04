@@ -66,6 +66,9 @@ public func hostedSuites() -> [HostedSuite] {
       name: HostedSuiteName.devices,
       cases: deviceCases()),
     HostedSuite(
+      name: HostedSuiteName.probes,
+      cases: probeConformanceCases()),
+    HostedSuite(
       name: HostedSuiteName.limits,
       cases: [
         makeRingEntryLimitCase(), makeChannelByteLimitCase(), makeChannelHandleLimitCase(),

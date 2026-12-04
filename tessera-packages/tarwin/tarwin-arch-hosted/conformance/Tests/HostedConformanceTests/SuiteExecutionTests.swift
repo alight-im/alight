@@ -168,6 +168,36 @@ final class SuiteExecutionTests: XCTestCase {
       })
   }
 
+  func testProbeVerifierPositiveHolds() {
+    let result = run("probes.verifier-positive")
+    XCTAssertEqual(
+      result.outcome.status, .pass, "probe verifier positive wrong: \(result.outcome.summary)")
+    XCTAssertTrue(
+      result.outcome.rows.contains {
+        $0 == "probe-behavior\tverifier-positive-cases\tcompleted-passed"
+      })
+  }
+
+  func testProbeVerifierNegativeHolds() {
+    let result = run("probes.verifier-negative")
+    XCTAssertEqual(
+      result.outcome.status, .pass, "probe verifier negative wrong: \(result.outcome.summary)")
+    XCTAssertTrue(
+      result.outcome.rows.contains {
+        $0 == "probe-behavior\tverifier-negative-cases\tcompleted-passed"
+      })
+  }
+
+  func testProbeHookSemanticsHold() {
+    let result = run("probes.hooks")
+    XCTAssertEqual(
+      result.outcome.status, .pass, "probe hook semantics wrong: \(result.outcome.summary)")
+    XCTAssertTrue(
+      result.outcome.rows.contains {
+        $0 == "probe-behavior\thook-semantics\tcompleted-passed"
+      })
+  }
+
   func testMeasuredFirmwareHolds() {
     let result = run("security.measured-firmware")
     XCTAssertEqual(
