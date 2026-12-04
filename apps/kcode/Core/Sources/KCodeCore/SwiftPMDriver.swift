@@ -40,17 +40,22 @@ public struct SwiftPMDriver: Sendable {
   public var sdkStore: SDKStore
   /// Where progress is reported.
   public var console: Console
+  /// The per-package build-product directories builds use when a request
+  /// does not name one explicitly.
+  public var derivedDataStore: DerivedDataStore
 
   /// Creates a driver. `store` and `sdkStore` default to the ambient
   /// directories (`KCODE_TOOLCHAINS`/`KCODE_HOME`/`~/.kcode/…`).
   public init(
     store: ToolchainStore? = nil,
     sdkStore: SDKStore? = nil,
+    derivedDataStore: DerivedDataStore? = nil,
     console: Console = .standard
   ) {
     self.console = console
     self.store = store ?? ToolchainStore(console: console)
     self.sdkStore = sdkStore ?? SDKStore(console: console)
+    self.derivedDataStore = derivedDataStore ?? DerivedDataStore()
   }
 
   /// The toolchain a request builds with, when the resolved `swift` lives
@@ -107,6 +112,14 @@ public struct SwiftPMDriver: Sendable {
       )
     }
     return sdk
+  }
+
+  /// The build-products directory `request` uses: its explicit
+  /// `derivedData`, or its package's stable directory under the driver's
+  /// store. Keeping this decision in one place makes build, test, run,
+  /// products queries and clean agree.
+  public func derivedData(for request: BuildRequest) -> URL {
+    request.derivedData ?? derivedDataStore.directory(for: request.package)
   }
 
   /// The `kcode.klist` of `request`'s package, or nil when absent.
@@ -323,9 +336,7 @@ public struct SwiftPMDriver: Sendable {
     } else if let target = request.target {
       arguments += ["--target", target]
     }
-    if let derivedData = request.derivedData {
-      arguments += ["--scratch-path", derivedData.path]
-    }
+    arguments += ["--scratch-path", derivedData(for: request).path]
     if let sdk = try sdk(for: request) {
       arguments += Self.sdkFlags(sdk)
     }
@@ -385,9 +396,7 @@ public struct SwiftPMDriver: Sendable {
     if request.codeCoverage {
       arguments += ["--enable-code-coverage"]
     }
-    if let derivedData = request.derivedData {
-      arguments += ["--scratch-path", derivedData.path]
-    }
+    arguments += ["--scratch-path", derivedData(for: request).path]
     if let sdk = try sdk(for: request) {
       arguments += Self.sdkFlags(sdk)
     }
@@ -428,9 +437,7 @@ public struct SwiftPMDriver: Sendable {
     if let executable = request.product ?? request.target {
       arguments.append(executable)
     }
-    if let derivedData = request.derivedData {
-      arguments += ["--scratch-path", derivedData.path]
-    }
+    arguments += ["--scratch-path", derivedData(for: request).path]
     if let sdk = try sdk(for: request) {
       arguments += Self.sdkFlags(sdk)
     }
@@ -470,7 +477,10 @@ public struct SwiftPMDriver: Sendable {
   ) throws -> Command {
     Command(
       executable: try swiftExecutable(for: request),
-      arguments: ["package"] + arguments + ["--package-path", request.package.path]
+      arguments: ["package"] + arguments + [
+        "--package-path", request.package.path,
+        "--scratch-path", derivedData(for: request).path,
+      ]
     )
   }
 
@@ -485,9 +495,7 @@ public struct SwiftPMDriver: Sendable {
     if let buildSystem = request.buildSystem {
       arguments += ["--build-system", buildSystem.rawValue]
     }
-    if let derivedData = request.derivedData {
-      arguments += ["--scratch-path", derivedData.path]
-    }
+    arguments += ["--scratch-path", derivedData(for: request).path]
     if let destination = request.destination {
       arguments += destination.swiftPMFlags
       arguments += destination.iOSFamilySwiftPMFlags
@@ -551,7 +559,7 @@ public struct SwiftPMDriver: Sendable {
   ) throws -> [(String, String)] {
     var lines: [(String, String)] = [
       ("ACTION", "build"),
-      ("BUILD_DIR", request.package.appending(path: ".build").path),
+      ("BUILD_DIR", derivedData(for: request).path),
       ("CONFIGURATION", request.configuration.rawValue),
       ("KIOS_ALIASING", request.kiosAliasing ? "YES" : "NO"),
       ("PACKAGE_NAME", manifest.name),
@@ -592,7 +600,11 @@ public struct SwiftPMDriver: Sendable {
   public func cleanCommand(for request: BuildRequest) throws -> Command {
     Command(
       executable: try swiftExecutable(for: request),
-      arguments: ["package", "--package-path", request.package.path, "clean"]
+      arguments: [
+        "package", "--package-path", request.package.path,
+        "--scratch-path", derivedData(for: request).path,
+        "clean",
+      ]
     )
   }
 
@@ -639,9 +651,13 @@ public struct SwiftPMDriver: Sendable {
   /// should answer; the ambient resolution applies when it is nil.
   public func manifest(for package: URL, using request: BuildRequest? = nil) async throws -> PackageManifest {
     try Self.requirePackage(at: package)
+    let scratch = request?.derivedData ?? derivedDataStore.directory(for: package)
     let command = Command(
       executable: try swiftExecutable(for: request),
-      arguments: ["package", "dump-package", "--package-path", package.path]
+      arguments: [
+        "package", "dump-package", "--package-path", package.path,
+        "--scratch-path", scratch.path,
+      ]
     )
     let lines = try await ProcessRunner.output(of: command)
     let data = Data(lines.joined(separator: "\n").utf8)

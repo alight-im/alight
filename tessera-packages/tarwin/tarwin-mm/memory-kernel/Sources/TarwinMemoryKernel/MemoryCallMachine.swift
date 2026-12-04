@@ -53,6 +53,23 @@ public protocol MemoryCallMachine: CallMachine {
   /// fault, a reclamation step): it stores a number and does not wait.
   @_semantics("tarwin.context.any")
   func memoryFootprintChanged(slot: Int, addressSpace: UInt64, bytes: UInt64)
+
+  /// Invalidate every translation the device `device`'s context for
+  /// `pasid` cached of `[base, base + size)` (Tarwin section 13.12): the
+  /// device layer's ATS invalidation, complete at return, so that a device
+  /// access after it raises a new page request exactly as a processor's
+  /// access after a shootdown raises a new fault. Memory revocations ask
+  /// for it beside the processors' own, under the memory lock: it never
+  /// sleeps and never waits on the device driver's own locks in a way the
+  /// memory lock could invert. False is a refusal like a table refusal:
+  /// the revocation fails and the page keeps its backing and its owner.
+  /// In a kernel whose devices never share process addressing the hook is
+  /// never called, because no binding exists; such a machine answers
+  /// false. Where the invalidation itself cannot be completed at all, the
+  /// machine treats it as the integrity failure it is rather than letting
+  /// a device keep a translation memory has reused.
+  @_semantics("tarwin.context.any")
+  func invalidateDeviceTranslations(device: UInt64, pasid: UInt32, base: UInt64, size: UInt64) -> Bool
 }
 
 extension MemoryCallMachine {

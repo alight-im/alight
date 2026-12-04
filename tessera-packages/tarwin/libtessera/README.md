@@ -207,10 +207,8 @@ node and a bootstrap channel with `processCreate`, starts it once with
 `processStart`, and is refused without the `Launch` resource, a job held
 with `Manage`, an executable node or a transferable channel, through the
 kernel's `ProcessCreationCalls`; the test stands in for the scheduler and
-for the memory manager's and loader's half of process creation. That a killed
-job which was already empty signals TERMINATED is marked as a known issue:
-`JobControlCalls` kills through `JobTree.kill(_:)`, which spends the job's
-one publication with no observer (`../docs/spec-audit.md` section 31).
+for the memory manager's and loader's half of process creation. A job that
+is killed while already empty signals TERMINATED at once.
 `TaskServicesKernelTests` runs `Thread.spawn` in its kernel-stack form,
 `Crash.setReporter` and `System.info` on the same kernel task context
 (`ThreadSpawnCalls`, `CrashReporterCalls` and `SystemInfoCalls`; LT-044). A

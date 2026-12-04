@@ -688,7 +688,10 @@ public struct KernelMemoryPressure<Lock: KernelSleepLockBackend>: ~Copyable, @un
   fileprivate func reclaim<Host: MemoryPressureHost>(host: Host) -> ReclaimMechanism?
   where Host.MemoryLock == Lock {
     let step = unsafe memory.pointee.reclaimStep(
-      device: device, coldThreshold: coldThreshold, translations: host.translations)
+      device: device, coldThreshold: coldThreshold, translations: host.translations
+    ) { device, pasid, base, size in
+      host.invalidateDeviceTranslations(device: device, pasid: pasid, base: base, size: size)
+    }
     // A page that was compressed, swapped or purged changed the footprint
     // of the processes that map it.
     unsafe memory.pointee.takeFootprintChanges { slot, map, bytes in

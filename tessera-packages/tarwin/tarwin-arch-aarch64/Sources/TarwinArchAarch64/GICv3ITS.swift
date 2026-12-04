@@ -345,6 +345,110 @@ extension ArmITSCommand {
   }
 }
 
+// MARK: - Width-validated GICv4.1 direct-injection commands
+
+extension ArmITSCommand {
+  /// VMAPP validated against the machine's implemented vPE identifier width.
+  /// The table width and doorbell are validated architecturally by the raw
+  /// encoder; sizing and pinning the tables remain composition invariants.
+  @_semantics("tarwin.context.any")
+  public static func validatedMapVirtualPE(
+    vpe: UInt16, target: ArmGICITSTarget, pendingTable: UInt64,
+    configurationTable: UInt64, tableBits: UInt8, doorbell: UInt32,
+    allocate: Bool, pendingTableZeroed: Bool,
+    itsCapabilities: ArmGICITSCapabilities,
+    capabilities: ArmGICv41DirectInjectionCapabilities
+  ) -> ArmITSCommand? {
+    guard capabilities.vpeIdentifierFits(vpe),
+      armGICITSTargetMatches(target, capabilities: itsCapabilities)
+    else { return nil }
+    return armGICv41MapVPECommand(
+      vpe: vpe, target: target, pendingTable: pendingTable,
+      configurationTable: configurationTable, tableBits: tableBits, doorbell: doorbell,
+      allocate: allocate, pendingTableZeroed: pendingTableZeroed)
+  }
+
+  /// Final or shared VMAPP-unmap validated against the vPE identifier width.
+  @_semantics("tarwin.context.any")
+  public static func validatedUnmapVirtualPE(
+    vpe: UInt16, deallocate: Bool,
+    capabilities: ArmGICv41DirectInjectionCapabilities
+  ) -> ArmITSCommand? {
+    guard capabilities.vpeIdentifierFits(vpe) else { return nil }
+    return armGICv41UnmapVPECommand(vpe: vpe, deallocate: deallocate)
+  }
+
+  /// VMAPTI validated against the physical ITS's device/event widths, the
+  /// machine's vPE width and the vPE table width chosen at VMAPP. An event
+  /// cannot be routed to a vLPI the tables cannot name.
+  @_semantics("tarwin.context.any")
+  public static func validatedMapVirtualInterrupt(
+    device: UInt32, event: UInt32, vpe: UInt16, virtualInterrupt: UInt32,
+    tableBits: UInt8,
+    itsCapabilities: ArmGICITSCapabilities,
+    directCapabilities: ArmGICv41DirectInjectionCapabilities
+  ) -> ArmITSCommand? {
+    guard itsCapabilities.deviceIDFits(device), itsCapabilities.eventIDFits(event),
+      directCapabilities.vpeIdentifierFits(vpe),
+      tableBits >= 14, tableBits <= 32,
+      armGICInterruptClass(virtualInterrupt) == .lpi,
+      UInt64(virtualInterrupt) < UInt64(1) << UInt64(tableBits)
+    else { return nil }
+    return armGICv41MapVirtualInterruptCommand(
+      device: device, event: event, vpe: vpe, virtualInterrupt: virtualInterrupt)
+  }
+
+  /// VMOVI validated against the same machine facts. The virtual interrupt
+  /// number is unchanged by the move and therefore is not re-interpreted here.
+  @_semantics("tarwin.context.any")
+  public static func validatedMoveVirtualInterrupt(
+    device: UInt32, event: UInt32, vpe: UInt16,
+    itsCapabilities: ArmGICITSCapabilities,
+    directCapabilities: ArmGICv41DirectInjectionCapabilities
+  ) -> ArmITSCommand? {
+    guard itsCapabilities.deviceIDFits(device), itsCapabilities.eventIDFits(event),
+      directCapabilities.vpeIdentifierFits(vpe)
+    else { return nil }
+    return armGICv41MoveVirtualInterruptCommand(device: device, event: event, vpe: vpe)
+  }
+
+  /// VMOVP validated against the machine's vPE width. `itsList` is carried
+  /// exactly because VMOVP serialization differs between GICv4.1
+  /// implementations; choosing it is composition policy.
+  @_semantics("tarwin.context.any")
+  public static func validatedMoveVirtualPE(
+    vpe: UInt16, target: ArmGICITSTarget, sequence: UInt16, itsList: UInt16,
+    doorbell: UInt32,
+    itsCapabilities: ArmGICITSCapabilities,
+    capabilities: ArmGICv41DirectInjectionCapabilities
+  ) -> ArmITSCommand? {
+    guard capabilities.vpeIdentifierFits(vpe),
+      armGICITSTargetMatches(target, capabilities: itsCapabilities)
+    else { return nil }
+    return armGICv41MoveVPECommand(
+      vpe: vpe, target: target, sequence: sequence, itsList: itsList,
+      doorbell: doorbell)
+  }
+
+  /// VSYNC validated against the machine's vPE width.
+  @_semantics("tarwin.context.any")
+  public static func validatedVirtualSynchronize(
+    vpe: UInt16, capabilities: ArmGICv41DirectInjectionCapabilities
+  ) -> ArmITSCommand? {
+    guard capabilities.vpeIdentifierFits(vpe) else { return nil }
+    return armGICv41SynchronizeCommand(vpe: vpe)
+  }
+
+  /// VINVALL validated against the machine's vPE width.
+  @_semantics("tarwin.context.any")
+  public static func validatedInvalidateVirtualAll(
+    vpe: UInt16, capabilities: ArmGICv41DirectInjectionCapabilities
+  ) -> ArmITSCommand? {
+    guard capabilities.vpeIdentifierFits(vpe) else { return nil }
+    return armGICv41InvalidateAllCommand(vpe: vpe)
+  }
+}
+
 // MARK: - Command queue offsets
 
 /// Encode a GITS_CWRITER write placing the tail at a whole-command byte

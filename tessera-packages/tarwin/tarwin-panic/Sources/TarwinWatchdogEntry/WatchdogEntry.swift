@@ -20,6 +20,8 @@ import TarwinPanicEntry
 // MARK: What the composition links in
 
 /// The longest timeout the platform watchdog can count, in nanoseconds.
+/// Zero means the platform has no watchdog hardware: lockup detection is
+/// still installed, and no entry ever calls the other hardware symbols.
 @_extern(c, "tarwin_watchdog_platform_maximum_timeout")
 @_semantics("tarwin.context.any")
 func platformMaximumTimeout() -> UInt64
@@ -59,18 +61,29 @@ struct LinkedWatchdogHardware: PlatformWatchdog {
 
 /// What `installWatchdogEntry` builds at the head of the storage it is
 /// given. The detector's slots and bitmap follow the installation in the
-/// same storage.
-struct WatchdogInstallation: ~Copyable {
+/// same storage. The servicer is absent when the platform has no watchdog
+/// hardware or none that can count the policy's timeout: lockup detection
+/// is section 30.2 item 2 and stands on its own, so a machine the hardware
+/// watchdog cannot protect still panics on a lockup instead of running on
+/// unguarded (PN-065).
+@safe struct WatchdogInstallation: ~Copyable {
   let detector: LockupDetector
-  var servicer: WatchdogServicer<LinkedWatchdogHardware>
+  /// The servicer, in its own region of the same storage, or nil when the
+  /// platform has no watchdog hardware that can count the policy's timeout.
+  /// A noncopyable servicer cannot sit in the installation behind an
+  /// Optional, so the storage keeps it beside the header instead (PN-065).
+  let servicer: UnsafeMutablePointer<WatchdogServicer<LinkedWatchdogHardware>>?
 
-  /// Nil when the platform watchdog cannot count the policy's timeout.
+  // Invariant: the servicer pointer is the region of the installation's own
+  // pinned storage `installWatchdogEntry` initialized, or nil; it is never
+  // dereferenced when nil and never outlives the storage.
   @_semantics("tarwin.context.any")
-  init?(detector: consuming LockupDetector, policy: WatchdogPolicy) {
-    guard let servicer = WatchdogServicer(hardware: LinkedWatchdogHardware(), policy: policy)
-    else { return nil }
+  init(
+    detector: consuming LockupDetector,
+    servicer: UnsafeMutablePointer<WatchdogServicer<LinkedWatchdogHardware>>?
+  ) {
     self.detector = detector
-    self.servicer = servicer
+    unsafe self.servicer = servicer
   }
 }
 
@@ -85,16 +98,23 @@ private func aligned(_ value: Int, to alignment: Int) -> Int {
   return remainder == 0 ? value : value + alignment - remainder
 }
 
-/// The placement of the detector's storage after the installation.
+/// The placement of the servicer region, the detector's slots and its
+/// bitmap after the installation header.
 @_semantics("tarwin.context.any")
-private func watchdogLayout(cpuCount: UInt32) -> (slots: Int, bitmap: Int, total: Int)? {
+private func watchdogLayout(cpuCount: UInt32) -> (
+  servicer: Int, slots: Int, bitmap: Int, total: Int
+)? {
   guard cpuCount > 0, cpuCount <= 4096 else { return nil }
-  let slotOffset = aligned(MemoryLayout<WatchdogInstallation>.stride, to: 64)
+  let servicerOffset = aligned(
+    MemoryLayout<WatchdogInstallation>.stride,
+    to: MemoryLayout<WatchdogServicer<LinkedWatchdogHardware>>.alignment)
+  let slotOffset = aligned(
+    servicerOffset + MemoryLayout<WatchdogServicer<LinkedWatchdogHardware>>.stride, to: 64)
   let slotBytes = MemoryLayout<LockupSlot>.stride * Int(cpuCount)
   let bitmapOffset = aligned(slotOffset + slotBytes, to: MemoryLayout<KernelAtomicUInt64>.alignment)
   let bitmapBytes =
     MemoryLayout<KernelAtomicUInt64>.stride * LockupDetector.bitmapWords(cpuCount: cpuCount)
-  return (slotOffset, bitmapOffset, bitmapOffset + bitmapBytes)
+  return (servicerOffset, slotOffset, bitmapOffset, bitmapOffset + bitmapBytes)
 }
 
 /// Bytes of pinned storage `installWatchdogEntry` needs for `cpuCount`.
@@ -103,14 +123,16 @@ public func watchdogEntryBytesRequired(cpuCount: UInt32) -> Int? {
   watchdogLayout(cpuCount: cpuCount)?.total
 }
 
-/// Give the watchdog entries their state: one lockup detector and one
+/// Give the watchdog entries their state: one lockup detector and, when the
+/// platform's watchdog hardware can count the policy's timeout, one
 /// hardware-watchdog servicer, built in `storage`. Call once from the boot
 /// CPU before any other CPU starts. `storage` must be 64-byte aligned, at
 /// least `watchdogEntryBytesRequired(cpuCount:)` long, used by nothing else,
 /// and stay mapped and pinned for the life of the kernel. False, with the
-/// entries not installed, when the storage does not fit, the entries are
-/// already installed, or the platform watchdog cannot count the policy's
-/// timeout.
+/// entries not installed, when the storage does not fit or the entries are
+/// already installed. A platform without usable watchdog hardware does not
+/// fail the installation: the lockup detectors stand on their own and
+/// `tarwin_watchdog_hardware_present` says the servicer is absent (PN-065).
 ///
 /// The detector's and servicer's concurrent rules are the mechanisms' own:
 /// heartbeats and checks may run on every CPU at once; watchdog arming,
@@ -138,9 +160,19 @@ public func watchdogEntryBytesRequired(cpuCount: UInt32) -> Int? {
     start: bitmapBase, count: LockupDetector.bitmapWords(cpuCount: cpuCount))
   guard
     let detector = unsafe LockupDetector(
-      slots: slots, bitmap: bitmap, cpuCount: cpuCount, thresholds: thresholds, image: image),
-    let installation = WatchdogInstallation(detector: detector, policy: watchdogPolicy)
+      slots: slots, bitmap: bitmap, cpuCount: cpuCount, thresholds: thresholds, image: image)
   else { return false }
+  // The servicer is built in its own region only when the platform's
+  // watchdog hardware can count the policy's timeout; the region is never
+  // read otherwise, and no hardware symbol is ever called without it.
+  let servicerBase = unsafe (base + layout.servicer).bindMemory(
+    to: WatchdogServicer<LinkedWatchdogHardware>.self, capacity: 1)
+  var servicer: UnsafeMutablePointer<WatchdogServicer<LinkedWatchdogHardware>>?
+  if let built = WatchdogServicer(hardware: LinkedWatchdogHardware(), policy: watchdogPolicy) {
+    unsafe servicerBase.initialize(to: built)
+    unsafe servicer = servicerBase
+  }
+  let installation = unsafe WatchdogInstallation(detector: detector, servicer: servicer)
   let installed = unsafe base.bindMemory(to: WatchdogInstallation.self, capacity: 1)
   unsafe installed.initialize(to: installation)
   unsafe watchdogInstallation = installed
@@ -203,7 +235,9 @@ private func act(on verdict: LockupVerdict, context: UnsafeRawPointer) {
     platformLockupReport(
       report.kind.rawValue, report.cpu, report.observer, report.stalledNanoseconds)
   case .panic(let report):
-    tarwinPanic(report.cause, context: context)
+    // Invariant: the context is the interrupted frame the interrupt entries
+    // were given, handed to the panic capture untouched.
+    unsafe tarwinPanic(report.cause, context: context)
   }
 }
 
@@ -219,7 +253,9 @@ private func act(on verdict: LockupVerdict, context: UnsafeRawPointer) {
 public func tarwinWatchdogTimerInterrupt(_ cpu: UInt32, _ now: UInt64, _ context: UnsafeRawPointer) {
   guard let installation = unsafe watchdogInstallation else { return }
   let verdict = unsafe installation.pointee.detector.timerInterrupt(cpu: cpu, now: now)
-  act(on: verdict, context: context)
+  // Invariant: the context is the interrupted frame this entry was given,
+  // handed to the panic capture untouched.
+  unsafe act(on: verdict, context: context)
 }
 
 /// Hard-lockup check of `cpu` from its own NMI or pseudo-NMI source.
@@ -231,7 +267,9 @@ public func tarwinWatchdogTimerInterrupt(_ cpu: UInt32, _ now: UInt64, _ context
 public func tarwinWatchdogHardInterrupt(_ cpu: UInt32, _ now: UInt64, _ context: UnsafeRawPointer) {
   guard let installation = unsafe watchdogInstallation else { return }
   let verdict = unsafe installation.pointee.detector.checkHard(cpu: cpu, now: now)
-  act(on: verdict, context: context)
+  // Invariant: the context is the interrupted frame this entry was given,
+  // handed to the panic capture untouched.
+  unsafe act(on: verdict, context: context)
 }
 
 /// Stop lockup detection while the system is suspended or the kernel
@@ -256,15 +294,38 @@ public func tarwinWatchdogResumeDetection(_ now: UInt64) {
 
 // MARK: Hardware-watchdog entries
 
+/// Whether the installation has a hardware watchdog to service: the
+/// platform has one and it can count the policy's timeout. When this is
+/// false the arming, service, suspend and resume entries are vacuous and
+/// `tarwin_watchdog_extend` never touches the hardware symbols.
+@_cdecl("tarwin_watchdog_hardware_present")
+@_semantics("tarwin.context.any")
+// Invariant: the installation, once published, is never moved or freed.
+public func tarwinWatchdogHardwarePresent() -> Bool {
+  guard let installation = unsafe watchdogInstallation else { return false }
+  return unsafe installation.pointee.servicer != nil
+}
+
+/// The installed servicer, or nil when the entries are not installed or the
+/// platform has no usable watchdog hardware.
+@_semantics("tarwin.context.any")
+// Invariant: the installation, once published, is never moved or freed, and
+// its servicer pointer is the pinned region the installation initialized.
+private func installedServicer() -> UnsafeMutablePointer<WatchdogServicer<LinkedWatchdogHardware>>? {
+  guard let installation = unsafe watchdogInstallation else { return nil }
+  return unsafe installation.pointee.servicer
+}
+
 /// Arm the platform watchdog. `dispatches` is the machine-wide count of
 /// completed scheduling decisions that later calls to
-/// `tarwin_watchdog_service` pass unchanged.
+/// `tarwin_watchdog_service` pass unchanged. False when the platform has no
+/// usable watchdog hardware, besides the refusals of the mechanism itself.
 @_cdecl("tarwin_watchdog_arm")
 @_semantics("tarwin.context.any")
 // Invariant: the installation, once published, is never moved or freed.
 public func tarwinWatchdogArm(_ now: UInt64, _ dispatches: UInt64) -> Bool {
-  guard let installation = unsafe watchdogInstallation else { return false }
-  return unsafe installation.pointee.servicer.arm(now: now, dispatches: dispatches)
+  guard let servicer = unsafe installedServicer() else { return false }
+  return unsafe servicer.pointee.arm(now: now, dispatches: dispatches)
 }
 
 /// Service the hardware watchdog when due. The answer is 1 serviced,
@@ -275,11 +336,14 @@ public func tarwinWatchdogArm(_ now: UInt64, _ dispatches: UInt64) -> Bool {
 @_semantics("tarwin.context.any")
 // Invariant: the installation, once published, is never moved or freed.
 public func tarwinWatchdogService(_ now: UInt64, _ dispatches: UInt64) -> UInt8 {
-  guard let installation = unsafe watchdogInstallation else { return 0 }
+  guard unsafe watchdogInstallation != nil else { return 0 }
+  // A platform without watchdog hardware answers as inactive: nothing is
+  // armed, nothing resets the machine.
+  guard let servicer = unsafe installedServicer() else { return 4 }
   // The servicer asks whether a panic is in progress so that it never feeds
   // the watchdog on a failed kernel. The panic entry answers that even while
   // its own storage is still in early boot.
-  switch unsafe installation.pointee.servicer.service(
+  switch unsafe servicer.pointee.service(
     now: now, dispatches: dispatches, panicActive: tarwinPanicInProgress())
   {
   case .serviced: return 1
@@ -296,20 +360,23 @@ public func tarwinWatchdogService(_ now: UInt64, _ dispatches: UInt64) -> UInt8 
 @_semantics("tarwin.context.any")
 // Invariant: the installation, once published, is never moved or freed.
 public func tarwinWatchdogNextServiceTime() -> UInt64 {
-  guard let installation = unsafe watchdogInstallation,
-    let time = unsafe installation.pointee.servicer.nextServiceTime
+  guard let servicer = unsafe installedServicer(),
+    let time = unsafe servicer.pointee.nextServiceTime
   else { return .max }
   return time
 }
 
 /// Stop the hardware watchdog for suspend. False when it cannot be stopped;
-/// the system then must not suspend past its timeout.
+/// the system then must not suspend past its timeout. A platform without
+/// watchdog hardware has no countdown to outlast: the answer is vacuously
+/// true, as it is for the resume that follows (PN-065).
 @_cdecl("tarwin_watchdog_suspend")
 @_semantics("tarwin.context.any")
 // Invariant: the installation, once published, is never moved or freed.
 public func tarwinWatchdogSuspend() -> Bool {
-  guard let installation = unsafe watchdogInstallation else { return false }
-  return unsafe installation.pointee.servicer.suspend()
+  guard unsafe watchdogInstallation != nil else { return false }
+  guard let servicer = unsafe installedServicer() else { return true }
+  return unsafe servicer.pointee.suspend()
 }
 
 /// Restart the hardware watchdog after suspend.
@@ -317,8 +384,9 @@ public func tarwinWatchdogSuspend() -> Bool {
 @_semantics("tarwin.context.any")
 // Invariant: the installation, once published, is never moved or freed.
 public func tarwinWatchdogResume(_ now: UInt64, _ dispatches: UInt64) -> Bool {
-  guard let installation = unsafe watchdogInstallation else { return false }
-  return unsafe installation.pointee.servicer.resume(now: now, dispatches: dispatches)
+  guard unsafe watchdogInstallation != nil else { return false }
+  guard let servicer = unsafe installedServicer() else { return true }
+  return unsafe servicer.pointee.resume(now: now, dispatches: dispatches)
 }
 
 /// Give the hardware watchdog the one last service of the panic path. The
@@ -329,8 +397,8 @@ public func tarwinWatchdogResume(_ now: UInt64, _ dispatches: UInt64) -> Bool {
 @_semantics("tarwin.context.any")
 // Invariant: the installation, once published, is never moved or freed.
 public func tarwinWatchdogExtend() -> Bool {
-  guard let installation = unsafe watchdogInstallation,
-    unsafe installation.pointee.servicer.isArmed
+  guard let servicer = unsafe installedServicer(),
+    unsafe servicer.pointee.isArmed
   else { return false }
   return platformService()
 }

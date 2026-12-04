@@ -150,6 +150,15 @@ public struct KernelMemorySpace<Lock: KernelSleepLockBackend>: ~Copyable, @unche
   private let footprintStamp = Atomic<UInt64>(0)
   private let footprintChangedHead = Atomic<Int>(-1)
 
+  /// The shared-virtual-addressing binding storage (section 13.12): one
+  /// record for each (device, PASID) pair bound to a process's page tables
+  /// at once. Every byte of the table's state is this storage; the table
+  /// veneer is constructed where it is used. An empty buffer is a kernel
+  /// without devices that share process addressing: binding fails and
+  /// revocation enumerates nothing.
+  private let deviceBindingStorage: UnsafeMutableBufferPointer<SharedVirtualBinding>
+  private let deviceBindingIndex: UnsafeMutablePointer<SharedVirtualAddressingIndex>
+
   /// `objects` and `koids` are the kernel's pinned object space and koid
   /// source. `composition` is the pinned, initialized composition every
   /// Memory object of this kernel lives in; from here on it is reached only
@@ -171,7 +180,9 @@ public struct KernelMemorySpace<Lock: KernelSleepLockBackend>: ~Copyable, @unche
     spaces: UnsafeMutableBufferPointer<UserAddressSpace>,
     shares: UnsafeMutableBufferPointer<ObjectMappingRecord>,
     pairHeads: UnsafeMutableBufferPointer<Int>,
-    objectHeads: UnsafeMutableBufferPointer<Int>
+    objectHeads: UnsafeMutableBufferPointer<Int>,
+    deviceBindings: UnsafeMutableBufferPointer<SharedVirtualBinding>,
+    deviceBindingIndex: UnsafeMutablePointer<SharedVirtualAddressingIndex>
   ) {
     guard let records = unsafe MemorySlab(records), let headers = unsafe MemorySlab(headers),
       let spaceRecords = unsafe MemorySlab(spaceRecords), let spaces = unsafe MemorySlab(spaces),
@@ -194,6 +205,11 @@ public struct KernelMemorySpace<Lock: KernelSleepLockBackend>: ~Copyable, @unche
     self.shares = shares
     self.pairHeads = pairHeads
     self.objectHeads = objectHeads
+    unsafe self.deviceBindingStorage = deviceBindings
+    unsafe self.deviceBindingIndex = deviceBindingIndex
+    // Initializing the veneer once initializes the storage; the table is
+    // a stateless veneer over it from then on (`init(continuing:)`).
+    _ = unsafe SharedVirtualAddressingTable(bindings: deviceBindings, index: deviceBindingIndex)
     var slot = records.count - 1
     while slot >= 0 {
       records.initialize(slot, to: MemoryHeaderRecord())
@@ -680,18 +696,69 @@ public struct KernelMemorySpace<Lock: KernelSleepLockBackend>: ~Copyable, @unche
 
   // MARK: Translations
 
+  /// Invalidate the device translation caches of every binding of the
+  /// process whose address space is in `slot`, for `[base, base + size)`.
+  /// Section 13.12's "with the same permissions": a device bound to the
+  /// process's page tables must not keep an access the processor no longer
+  /// has, and a frame being reclaimed must not be written through a stale
+  /// device translation while it serves another owner. The work is the
+  /// process's own bindings. False when one invalidation was refused, which
+  /// fails the revocation exactly as a table refusal does. Inside
+  /// `serialized`; the enumeration is empty, and costs nothing, in a kernel
+  /// without shared-virtual storage.
+  // Invariant: the memory lock makes the binding storage exclusive.
+  @_semantics("tarwin.context.any")
+  public func revokeDeviceTranslations(
+    slot: Int, base: UInt64, size: UInt64,
+    invalidate: (UInt64, UInt32, UInt64, UInt64) -> Bool
+  ) -> Bool {
+    let deviceBindingCount = unsafe deviceBindingStorage.count
+    guard slot >= 0, slot < spaceRecords.count, deviceBindingCount != 0 else { return true }
+    gate.lock()
+    let generation = spaceRecords[slot].generation
+    gate.unlock()
+    let process = UInt64(generation) << 32 | UInt64(slot + 1)
+    var complete = true
+    let table = unsafe SharedVirtualAddressingTable(
+      continuing: deviceBindingStorage, index: deviceBindingIndex)
+    _ = table.forEachActiveBinding(process: process) { device, pasid in
+      if !invalidate(device, pasid, base, size) { complete = false }
+    }
+    return complete
+  }
+
+  /// Take translations of `[base, base + size)` of the address space in
+  /// `slot` off the processors and off every device bound to its tables.
+  /// Inside `serialized`.
+  @_semantics("tarwin.context.any")
+  public func revokeRangeTranslations<T: KernelAddressTranslations>(
+    slot: Int, base: UInt64, size: UInt64, revocation: TranslationRevocation, translations: T,
+    invalidateDevice: (UInt64, UInt32, UInt64, UInt64) -> Bool
+  ) -> Bool {
+    let cpu =
+      revocation == .all
+      ? translations.remove(slot: slot, base: base, size: size)
+      : translations.revokeWrite(slot: slot, base: base, size: size)
+    let device = revokeDeviceTranslations(
+      slot: slot, base: base, size: size, invalidate: invalidateDevice)
+    return cpu && device
+  }
+
   /// Take translations of the frames behind `pageRange` of `object` out of
   /// every address space, through every object that shares those frames
-  /// (section 13.6). The work is the address spaces that map those objects
-  /// and, in each, the mappings of the object: never every address space.
-  /// False when some table refused; translations already revoked stay
-  /// revoked, which only costs their owners a fault. Inside `serialized`.
+  /// (section 13.6), and out of every device bound to such an address
+  /// space's tables (section 13.12). The work is the address spaces that
+  /// map those objects and, in each, the mappings of the object: never
+  /// every address space. False when some table or device invalidation
+  /// refused; translations already revoked stay revoked, which only costs
+  /// their owners a fault. Inside `serialized`.
   // Invariant: `composition` is the pinned composition the initializer was
   // promised, under the memory lock.
   @_semantics("tarwin.context.any")
   public func revokeTranslations<T: KernelAddressTranslations>(
     _ revocation: TranslationRevocation, of object: MemoryObjectHandle, pageRange: Range<Int>,
-    translations: T
+    translations: T,
+    invalidateDevice: (UInt64, UInt32, UInt64, UInt64) -> Bool
   ) -> Bool {
     var complete = true
     let page = UInt64(unsafe composition.pointee.objects.pageSize)
@@ -704,10 +771,9 @@ public struct KernelMemorySpace<Lock: KernelSleepLockBackend>: ~Copyable, @unche
           spaces[slot].forEachMapping(
             of: sharer, offset: UInt64(pages.lowerBound) * page, length: UInt64(pages.count) * page
           ) { base, size in
-            let done =
-              revocation == .all
-              ? translations.remove(slot: slot, base: base, size: size)
-              : translations.revokeWrite(slot: slot, base: base, size: size)
+            let done = revokeRangeTranslations(
+              slot: slot, base: base, size: size, revocation: revocation,
+              translations: translations, invalidateDevice: invalidateDevice)
             if !done { complete = false }
           }
         }
@@ -727,7 +793,8 @@ public struct KernelMemorySpace<Lock: KernelSleepLockBackend>: ~Copyable, @unche
   // makes the accesses exclusive.
   @_semantics("tarwin.context.sleepable")
   public func pageFault<T: KernelAddressTranslations>(
-    _ fault: PageFault, in map: UInt64, translations: T
+    _ fault: PageFault, in map: UInt64, translations: T,
+    invalidateDevice: (UInt64, UInt32, UInt64, UInt64) -> Bool
   ) -> PageFaultDisposition {
     // Kernel memory is wired and kernel code reaches user memory through
     // the copy routines only: nothing to resolve, and no lock to take
@@ -756,7 +823,8 @@ public struct KernelMemorySpace<Lock: KernelSleepLockBackend>: ~Copyable, @unche
         let page = Int((fault.address - info.base + info.objectOffset) / size)
         if unsafe composition.pointee.objects.faultBacking(info.object, page: page) == .copyOnWrite,
           !revokeTranslations(
-            .all, of: info.object, pageRange: page..<page + 1, translations: translations)
+            .all, of: info.object, pageRange: page..<page + 1, translations: translations,
+            invalidateDevice: invalidateDevice)
         {
           return .tablesRefused
         }
@@ -784,12 +852,15 @@ public struct KernelMemorySpace<Lock: KernelSleepLockBackend>: ~Copyable, @unche
   // promised, under the memory lock.
   @_semantics("tarwin.context.sleepable")
   public func reclaimStep<T: KernelAddressTranslations>(
-    device: SwapDeviceClass, coldThreshold: UInt8, translations: T
+    device: SwapDeviceClass, coldThreshold: UInt8, translations: T,
+    invalidateDevice: (UInt64, UInt32, UInt64, UInt64) -> Bool
   ) -> ReclaimMechanism? {
     let step: ReclaimMechanism?? = serialized {
       unsafe composition.pointee.reclaimStep(device: device, coldThreshold: coldThreshold) {
         object, pages in
-        revokeTranslations(.all, of: object, pageRange: pages, translations: translations)
+        revokeTranslations(
+          .all, of: object, pageRange: pages, translations: translations,
+          invalidateDevice: invalidateDevice)
       }
     }
     return step ?? nil
@@ -824,13 +895,16 @@ public struct KernelMemorySpace<Lock: KernelSleepLockBackend>: ~Copyable, @unche
   // promised, under the memory lock.
   @_semantics("tarwin.context.sleepable")
   public func pinObject<T: KernelAddressTranslations>(
-    _ object: MemoryObjectHandle, pageRange: Range<Int>, translations: T
+    _ object: MemoryObjectHandle, pageRange: Range<Int>, translations: T,
+    invalidateDevice: (UInt64, UInt32, UInt64, UInt64) -> Bool
   ) -> Bool {
     let pinned: Bool? = serialized {
       var page = pageRange.lowerBound
       while page < pageRange.upperBound {
         if unsafe composition.pointee.objects.faultBacking(object, page: page) == .copyOnWrite,
-          !revokeTranslations(.all, of: object, pageRange: page..<page + 1, translations: translations)
+          !revokeTranslations(
+            .all, of: object, pageRange: page..<page + 1, translations: translations,
+            invalidateDevice: invalidateDevice)
         {
           return false
         }
@@ -839,6 +913,103 @@ public struct KernelMemorySpace<Lock: KernelSleepLockBackend>: ~Copyable, @unche
       return unsafe composition.pointee.pinObject(object, pageRange: pageRange)
     }
     return pinned ?? false
+  }
+
+  // MARK: Shared virtual addressing (section 13.12)
+
+  /// Bind the page tables of the process over address space `map` to
+  /// `pasid` of `device` (decision MM-232). The binding's process identity
+  /// is the address-space name itself: the boot-local, generation-checked
+  /// value the memory space gave `adoptAddressSpace`, so a stale binding
+  /// can never resolve to a later tenant of the same slot. nil when `map`
+  /// names no live address space, the tuple or process is already bound,
+  /// the kernel carries no shared-virtual storage, or the caller is not a
+  /// thread that may sleep. The device layer publishes the binding to the
+  /// IOMMU only after this returns: before it, no device request can be
+  /// serviced for the tuple.
+  // Invariant: the memory lock makes the binding storage exclusive.
+  @_semantics("tarwin.context.sleepable")
+  public func bindDeviceMemory(device: UInt64, pasid: UInt32, ofAddressSpace map: UInt64)
+    -> SharedVirtualBindingHandle? {
+    let deviceBindingCount = unsafe deviceBindingStorage.count
+    guard slot(ofAddressSpace: map) != nil, deviceBindingCount != 0 else { return nil }
+    return serialized {
+      let table = unsafe SharedVirtualAddressingTable(
+        continuing: deviceBindingStorage, index: deviceBindingIndex)
+      return table.bind(device: device, pasid: pasid, process: map)
+    } ?? nil
+  }
+
+  /// Release one binding. `invalidate` is the device layer's detach and
+  /// invalidation of section 22.1 rule 7 — stop new device page requests,
+  /// detach the PASID, invalidate IOMMU and device translations, drain
+  /// writes — for the binding's device, PASID and process; the binding
+  /// stays usable when it answers false, and nothing is torn down then.
+  /// Under the memory lock, so no fault of the binding is being serviced
+  /// while it runs.
+  @_semantics("tarwin.context.sleepable")
+  public func unbindDeviceMemory(
+    _ handle: SharedVirtualBindingHandle,
+    invalidate: (UInt64, UInt32, UInt64) -> Bool
+  ) -> Bool {
+    let deviceBindingCount = unsafe deviceBindingStorage.count
+    guard deviceBindingCount != 0 else { return false }
+    return serialized {
+      let table = unsafe SharedVirtualAddressingTable(
+        continuing: deviceBindingStorage, index: deviceBindingIndex)
+      return table.unbind(handle, invalidateDevice: invalidate)
+    } ?? false
+  }
+
+  /// Service a device page request (PRI or ATS) exactly as a CPU fault of
+  /// the bound process: the backing is restored — decompressed, swapped
+  /// in, copied on write — and the answer is the translation permission
+  /// the device context may publish, never more than the process's own
+  /// mapping allows. `.exception` for a tuple bound to nothing, a process
+  /// the binding does not name, an unmapped address or backing that
+  /// cannot be restored; nil when the caller is not a thread that may
+  /// sleep. The address space named in the binding must still be live: a
+  /// stale binding of a dead process is never serviced.
+  // Invariant: `composition` is the pinned composition the initializer was
+  // promised, under the memory lock.
+  @_semantics("tarwin.context.sleepable")
+  public func serviceDeviceFault<T: KernelAddressTranslations>(
+    _ request: DevicePageRequest, translations: T,
+    invalidateDevice: (UInt64, UInt32, UInt64, UInt64) -> Bool
+  ) -> ObjectFaultResolution? {
+    serialized {
+      guard let slot = slot(ofAddressSpace: request.process),
+        let providers = unsafe composition.pointee.backingProviders
+      else { return ObjectFaultResolution.exception }
+      // A device write that copies a shared frame gives the object page a
+      // new frame exactly as a processor's write fault does, so every other
+      // translation of the page — a processor's or a device's, in this
+      // address space and the others — still names the old one and goes
+      // first. Refusal publishes nothing.
+      if request.write, !request.execute,
+        let info = spaces[slot].queryMapping(request.address)
+      {
+        let size = UInt64(unsafe composition.pointee.objects.pageSize)
+        let page = Int((request.address - info.base + info.objectOffset) / size)
+        if unsafe composition.pointee.objects.faultBacking(info.object, page: page) == .copyOnWrite,
+          !revokeTranslations(
+            .all, of: info.object, pageRange: page..<page + 1, translations: translations,
+            invalidateDevice: invalidateDevice)
+        {
+          return ObjectFaultResolution.exception
+        }
+      }
+      let table = unsafe SharedVirtualAddressingTable(
+        continuing: deviceBindingStorage, index: deviceBindingIndex)
+      return unsafe table.serviceFault(
+        request, userSpace: spaces[slot], space: composition.pointee.objects,
+        frameScratch: providers.frameScratch,
+        compressedPool: &providers.compressedPool.pointee,
+        ledger: &providers.swapLedger.pointee, key: providers.swapKey.pointee,
+        swapInput: providers.swapInput, compressedScratch: providers.compressedScratch,
+        nonceScratch: providers.nonceScratch, pinFilePage: providers.pinFilePage,
+        unpinFilePage: providers.unpinFilePage, upgradeFilePage: providers.upgradeFilePage)
+    }
   }
 
   // MARK: Teardown
@@ -904,8 +1075,27 @@ public struct KernelMemorySpace<Lock: KernelSleepLockBackend>: ~Copyable, @unche
       gate.unlock()
       guard slot != -1 else { return }
       // No thread of the process runs again: its translations go at once,
-      // so the unmapping below revokes nothing table by table.
+      // so the unmapping below revokes nothing table by table. Devices
+      // bound to the process's tables get the same wholesale invalidation:
+      // a binding still here outlived the orderly retirement of section
+      // 22.1 rule 7, and the frames below are being freed either way, so
+      // no device translation of them may survive. The binding record is
+      // memory's own and goes with them; detaching the PASID itself stays
+      // the device layer's.
       machine.translations.addressSpaceEnded(slot: slot)
+      let deviceBindingCount = unsafe deviceBindingStorage.count
+      if deviceBindingCount != 0 {
+        gate.lock()
+        let generation = spaceRecords[slot].generation
+        gate.unlock()
+        let process = UInt64(generation) << 32 | UInt64(slot + 1)
+        let table = unsafe SharedVirtualAddressingTable(
+          continuing: deviceBindingStorage, index: deviceBindingIndex)
+        _ = table.dropAll(process: process) { device, pasid, _ in
+          machine.invalidateDeviceTranslations(
+            device: device, pasid: pasid, base: 0, size: UInt64(1) << UInt64(userBits))
+        }
+      }
       let page = spaces[slot].pageSize
       let teardown = unsafe MemorySyncCalls(AddressSpaceTeardown(space: pointer, slot: slot, machine: machine))
       guard teardown.unmapEverything(base: page, length: (UInt64(1) << UInt64(userBits)) - page)

@@ -141,9 +141,11 @@ only ever given a node number and one name.
 `ServerNamespace.swift` gives the volume the Node and File operations with
 the rights rules of `TrfsNamespace` itself, checked before the server is
 asked, so a handle allows on a server volume exactly what it allows on a
-TRFS volume. What the A.5 wire cannot express answers unsupported: a
-recursive delete of a non-empty directory, an exchange rename, attribute
-changes, allocation and cloning.
+TRFS volume. A recursive delete walks the subtree bottom up through the
+wire's one-name removals; it is truthful rather than atomic when the server
+or an outside writer changes the tree during the walk. What the A.5 wire
+cannot express answers unsupported: an exchange rename, attribute changes,
+allocation and cloning.
 
 A `File` carries the Map right: the kernel caches a server file's data in
 memory objects as it caches a TRFS file's (ST-067). `acquireFileMemory`

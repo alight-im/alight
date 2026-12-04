@@ -20,6 +20,7 @@ is a generic protocol.
 | `Sources/TarwinUpdate/UpdateRound.swift` | §29.1, §33.3: the update service's round (UP-053). `continueTrainUpdate` advances a download an interval at a time, stores what the interval staged and then the record through a `TrainDownloadStore`, installs the completed train and activates it when it changes no kernel, fetches a damaged artifact again alone, and keeps the staged train when the device, not the train, failed the installation. `storedTrainDownload` resumes from the stored record. The download refuses a train a built-in device's driver blocks on its signed manifest, before the boot set and image are fetched. |
 | `Sources/TarwinUpdate/DownloadStore.swift` | §29.1: `JournaledTrainDownloadStore`, a power-cut-safe `TrainDownloadStore` over byte storage (UP-054). Staged bytes are copied to the backing and flushed before the record; the record alternates between two block-separated generationed, digested slots, and removal is a generationed tombstone, so a torn newest write leaves the previous record usable. |
 | `Sources/TarwinUpdate/HttpTrainSource.swift` | §29.1: a train published by an HTTP/1.1 server as a `TrainTransport`: one range request for each read over a `TrainConnection` the update service supplies, on a kept connection, resumable at any offset (UP-040); the delta from the root the slot holds is under `FROM-<root>/` (UP-043). |
+| `Sources/TarwinUpdateNet` | §29.1: `EndpointTrainConnection`, the update service's `TrainConnection` over a LibTessera TCP endpoint and a private completion port, blocking exactly until each asynchronous endpoint operation completes so caller memory is never copied or released early (UP-056). |
 | `Sources/TarwinUpdate/UpdatePath.swift` | Choice between live activation, soft reboot and full reboot. |
 | `Sources/TarwinUpdateDigest` | SHA-256 and the 256-bit digest value (`Digest.swift`), and §29.2's digest of a system-call table (`CallTable.swift`). `TarwinUpdate` re-exports the module. |
 | `Plugins/CallTableDigest` | §29.2: the build step that generates `runningSystemCallTable`, the digest of this train's table, in every build of `TarwinUpdate` (UP-037). |
@@ -51,8 +52,9 @@ is a generic protocol.
 
 Integration points with other kernel packages are the protocols in
 `TrainInstall.swift`, `LiveActivation.swift`, `SoftReboot.swift`,
-`UpdateService.swift` (`TrainTransport`), `HttpTrainSource.swift`
-(`TrainConnection`) and `TarwinUpdateLive` (`SystemServiceManager`).
+`UpdateService.swift` (`TrainTransport`) and `TarwinUpdateLive`
+(`SystemServiceManager`). `TarwinUpdateNet` implements `TrainConnection` over
+LibTessera stream endpoints.
 `UpdateMeasurements` satisfies `SoftRebootPlatform.extendPCR12` and the measure
 step of `LiveActivationPlatform.mountMeasured` (TRFS's system mount) over
 TarwinBoot's `TpmPort`; slot state uses TarwinBoot's `ProtectedSlotStore`.

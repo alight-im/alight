@@ -33,6 +33,13 @@ private let governed: [(name: String, object: UInt64)] = [
   ("tessera.driver", TarwinEntitlement.driver),
   ("tessera.power.wake", TarwinEntitlement.powerWake),
   ("tessera.power.wakelock", TarwinEntitlement.powerWakeLock),
+  ("tessera.kmetal.render", TarwinEntitlement.kmetal(0)!),
+  ("tessera.kmetal.compute", TarwinEntitlement.kmetal(1)!),
+  ("tessera.kmetal.video-decode", TarwinEntitlement.kmetal(2)!),
+  ("tessera.kmetal.video-encode", TarwinEntitlement.kmetal(3)!),
+  ("tessera.kmetal.protected", TarwinEntitlement.kmetal(4)!),
+  ("tessera.kmetal.low-latency-present", TarwinEntitlement.kmetal(5)!),
+  ("tessera.kmetal.performance", TarwinEntitlement.kmetal(6)!),
 ]
 
 @Test func signedEntitlementNamesGrantExactlyTheObjectLayerAuthority() {

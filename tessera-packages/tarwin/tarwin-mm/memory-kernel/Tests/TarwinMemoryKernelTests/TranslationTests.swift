@@ -225,7 +225,10 @@ final class TranslationTests: XCTestCase {
     // The pin gives the page a frame of its own, which the device writes.
     XCTAssertTrue(
       host.memory.pointee.pinObject(
-        mapped.object, pageRange: mapped.page..<mapped.page + 1, translations: host.translations))
+        mapped.object, pageRange: mapped.page..<mapped.page + 1, translations: host.translations,
+    invalidateDevice: { device, pasid, base, size in
+      host.machine().invalidateDeviceTranslations(device: device, pasid: pasid, base: base, size: size)
+    }))
     XCTAssertNil(host.translation(client.process, base))
     XCTAssertEqual(host.fault(client.process, base, .write), .resume)
     guard let leaf = host.translation(client.process, base) else {
@@ -268,7 +271,10 @@ final class TranslationTests: XCTestCase {
     for _ in 0..<8 where host.translation(client.process, base) != nil {
       guard
         let step = host.memory.pointee.reclaimStep(
-          device: .laptop, coldThreshold: .max, translations: host.translations)
+          device: .laptop, coldThreshold: .max, translations: host.translations,
+    invalidateDevice: { device, pasid, base, size in
+      host.machine().invalidateDeviceTranslations(device: device, pasid: pasid, base: base, size: size)
+    })
       else { return XCTFail("the composition owns no backing") }
       if step == .exhausted { break }
       reclaimed = true

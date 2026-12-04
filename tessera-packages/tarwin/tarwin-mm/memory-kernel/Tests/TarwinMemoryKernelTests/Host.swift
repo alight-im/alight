@@ -261,6 +261,16 @@ final class Host: @unchecked Sendable {
   private(set) var destroyedElsewhere = 0
   private(set) var detachedTables = 0
   private(set) var releasedStorage: [AddressSpaceStorage] = []
+  /// Every device translation invalidation the machine was asked for.
+  private(set) var deviceInvalidations: [(device: UInt64, pasid: UInt32, base: UInt64, size: UInt64)] = []
+  /// Whether the machine refuses device translation invalidations.
+  var deviceInvalidationFails = false
+  var deviceBindingCapacity = 8
+  func deviceInvalidationCount() -> Int {
+    condition.lock()
+    defer { condition.unlock() }
+    return deviceInvalidations.count
+  }
   /// What the machine was last told each address space's footprint is.
   fileprivate(set) var reportedFootprints: [UInt64: UInt64] = [:]
   func reportedFootprint(_ process: UnsafeMutablePointer<ProcessCallState>) -> UInt64? {
@@ -369,7 +379,14 @@ final class Host: @unchecked Sendable {
         spaceRecords: slab(AddressSpaceRecord.self, processes),
         spaces: slab(UserAddressSpace.self, processes),
         shares: slab(ObjectMappingRecord.self, shares), pairHeads: slab(Int.self, shares),
-        objectHeads: slab(Int.self, shares))!)
+        objectHeads: slab(Int.self, shares),
+        deviceBindings: slab(SharedVirtualBinding.self, deviceBindingCapacity),
+        deviceBindingIndex: {
+          let index = UnsafeMutablePointer<SharedVirtualAddressingIndex>.allocate(capacity: 1)
+          index.initialize(to: SharedVirtualAddressingIndex())
+          storage.append(UnsafeMutableRawPointer(index))
+          return index
+        }())!)
   }
 
   deinit {
@@ -440,7 +457,10 @@ final class Host: @unchecked Sendable {
   ) -> PageFaultDisposition {
     memory.pointee.pageFault(
       PageFault(address: address, access: access, origin: origin, cause: cause),
-      in: process.pointee.initialMap ?? 0, translations: translations)
+      in: process.pointee.initialMap ?? 0, translations: translations
+    ) { device, pasid, base, size in
+      machine().invalidateDeviceTranslations(device: device, pasid: pasid, base: base, size: size)
+    }
   }
 
   /// What the tables of `process` translate `address` to.
@@ -529,6 +549,11 @@ final class Host: @unchecked Sendable {
   fileprivate func record(_ body: (Host) -> Void) {
     condition.lock()
     body(self)
+    condition.unlock()
+  }
+  func noteDeviceInvalidation(device: UInt64, pasid: UInt32, base: UInt64, size: UInt64) {
+    condition.lock()
+    deviceInvalidations.append((device: device, pasid: pasid, base: base, size: size))
     condition.unlock()
   }
   fileprivate func entropy() -> UInt64? {
@@ -664,6 +689,11 @@ final class Host: @unchecked Sendable {
     func memoryFootprintChanged(slot: Int, addressSpace: UInt64, bytes: UInt64) {
       host.record { $0.reportedFootprints[addressSpace] = bytes }
       host.pressureLog.footprintChanged?(addressSpace, bytes)
+    }
+    func invalidateDeviceTranslations(device: UInt64, pasid: UInt32, base: UInt64, size: UInt64)
+      -> Bool {
+      host.noteDeviceInvalidation(device: device, pasid: pasid, base: base, size: size)
+      return !host.deviceInvalidationFails
     }
     func addressSpaceReleased(_ storage: AddressSpaceStorage, slot: Int) {
       host.record {
