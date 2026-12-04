@@ -88,10 +88,11 @@ private func value(
 
 private func writeNegotiation(
   _ interface: inout TvGpuDeviceInterface, _ machine: inout Rig,
-  client: UInt64 = 7, context: UInt64 = 11
+  client: UInt64 = 7, context: UInt64 = 11,
+  commandRing: UInt64? = nil, receiptRing: UInt64? = nil
 ) {
-  let commandRing = machine.ramBase + 0x1000
-  let receiptRing = machine.ramBase + 0x8000
+  let commandRing = commandRing ?? machine.ramBase + 0x1000
+  let receiptRing = receiptRing ?? machine.ramBase + 0x8000
   store(&interface, &machine, TvGpuDeviceInterface.reqFeaturesOffset, 0, bytes: 8)
   store(&interface, &machine, TvGpuDeviceInterface.reqCommandCapacityOffset, 64)
   store(&interface, &machine, TvGpuDeviceInterface.reqReceiptCapacityOffset, 64)
@@ -104,9 +105,12 @@ private func writeNegotiation(
 @discardableResult
 private func negotiate(
   _ interface: inout TvGpuDeviceInterface, _ machine: inout Rig,
-  client: UInt64 = 7, context: UInt64 = 11
+  client: UInt64 = 7, context: UInt64 = 11,
+  commandRing: UInt64? = nil, receiptRing: UInt64? = nil
 ) -> UInt64? {
-  writeNegotiation(&interface, &machine, client: client, context: context)
+  writeNegotiation(
+    &interface, &machine, client: client, context: context,
+    commandRing: commandRing, receiptRing: receiptRing)
   store(&interface, &machine, TvGpuDeviceInterface.negotiateOffset, 1)
   return value(&interface, &machine, TvGpuDeviceInterface.negotiateResultOffset)
 }
@@ -357,6 +361,58 @@ final class TvGpuDeviceInterfaceTests: XCTestCase {
       XCTAssertEqual(value(&interface, &machine, TvGpuDeviceInterface.regResultOffset), 2)
 
       XCTAssertNil(interface.resolveImage(lane: 1, id: 5))
+    }
+  }
+
+  func testTransportMemoryOwnershipIsExactAcrossLanes() throws {
+    withInterface { interface, machine in
+      XCTAssertEqual(negotiate(&interface, &machine), 1)
+      let backing = machine.ramBase + 0x20_0000
+      writeImage(&interface, &machine, id: 5, base: backing, bytes: 64 * 64 * 4, width: 64, height: 64)
+      store(&interface, &machine, TvGpuDeviceInterface.regSubmitOffset, 1)
+      XCTAssertEqual(value(&interface, &machine, TvGpuDeviceInterface.regResultOffset), 1)
+
+      // A second lane cannot take either ring memory or registered backing
+      // of the first. In particular the refusal happens before ring zeroing.
+      store(&interface, &machine, TvGpuDeviceInterface.laneSelectOffset, 1)
+      let zeroedBeforeRefusal = machine.zeroed.count
+      XCTAssertEqual(
+        negotiate(
+          &interface, &machine, client: 8, context: 12,
+          commandRing: backing, receiptRing: machine.ramBase + 0x108000),
+        2)
+      XCTAssertEqual(machine.zeroed.count, zeroedBeforeRefusal)
+      XCTAssertEqual(interface.laneStatus(1), .idle)
+
+      let lane1Command = machine.ramBase + 0x100000
+      let lane1Receipt = machine.ramBase + 0x108000
+      XCTAssertEqual(
+        negotiate(
+          &interface, &machine, client: 8, context: 12,
+          commandRing: lane1Command, receiptRing: lane1Receipt),
+        1)
+      XCTAssertEqual(interface.laneStatus(1), .live)
+
+      writeImage(&interface, &machine, id: 8, base: backing + 0x1000, bytes: 64 * 64 * 4, width: 64, height: 64)
+      store(&interface, &machine, TvGpuDeviceInterface.regSubmitOffset, 1)
+      XCTAssertEqual(
+        value(&interface, &machine, TvGpuDeviceInterface.regResultOffset), 2,
+        "backing overlapping another lane refuses")
+      writeImage(&interface, &machine, id: 8, base: lane1Command, bytes: 64 * 64 * 4, width: 64, height: 64)
+      store(&interface, &machine, TvGpuDeviceInterface.regSubmitOffset, 1)
+      XCTAssertEqual(
+        value(&interface, &machine, TvGpuDeviceInterface.regResultOffset), 2,
+        "backing overlapping the lane's own command ring refuses")
+      writeImage(&interface, &machine, id: 8, base: machine.ramBase + 0x300000, bytes: 64 * 64 * 4, width: 64, height: 64)
+      store(&interface, &machine, TvGpuDeviceInterface.regSubmitOffset, 1)
+      XCTAssertEqual(value(&interface, &machine, TvGpuDeviceInterface.regResultOffset), 1)
+
+      // Same-context aliases remain registrations of that context; execution
+      // still rejects their use as overlapping source and destination.
+      store(&interface, &machine, TvGpuDeviceInterface.laneSelectOffset, 0)
+      writeImage(&interface, &machine, id: 6, base: backing, bytes: 64 * 64 * 4, width: 64, height: 64)
+      store(&interface, &machine, TvGpuDeviceInterface.regSubmitOffset, 1)
+      XCTAssertEqual(value(&interface, &machine, TvGpuDeviceInterface.regResultOffset), 1)
     }
   }
 

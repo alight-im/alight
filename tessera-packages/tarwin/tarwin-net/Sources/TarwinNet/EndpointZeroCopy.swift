@@ -25,26 +25,12 @@ public struct TransmitScatterPin {
 func concatenatedSpanChecksum(
   spans: [(address: UInt64, length: Int)], copyIn: (UInt64, Int) -> [UInt8]?
 ) -> UInt32? {
-  var sum: UInt32 = 0
-  var carriedHigh: UInt8?
+  var checksum = ConcatenatedChecksum()
   for span in spans where span.length > 0 {
     guard let bytes = copyIn(span.address, span.length) else { return nil }
-    var index = 0
-    if let high = carriedHigh, !bytes.isEmpty {
-      sum += UInt32(high) << 8 | UInt32(bytes[0])
-      sum = (sum & 0xffff) + (sum >> 16)
-      carriedHigh = nil
-      index = 1
-    }
-    while index + 1 < bytes.count {
-      sum += UInt32(bytes[index]) << 8 | UInt32(bytes[index + 1])
-      sum = (sum & 0xffff) + (sum >> 16)
-      index += 2
-    }
-    if index < bytes.count { carriedHigh = bytes[index] }
+    bytes.withUnsafeBytes { checksum.add(PacketBytes($0)) }
   }
-  if let high = carriedHigh { sum += UInt32(high) << 8 }
-  return (sum & 0xffff) + (sum >> 16)
+  return checksum.folded
 }
 
 extension EndpointCallContext {

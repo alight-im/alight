@@ -28,6 +28,13 @@ struct MacCatalystRunBundleTests {
         == bundle?.appending(path: "Contents/MacOS/Harmony").path)
     #expect(plan.runCommand.arguments == ["--inspect"])
     #expect(plan.runCommand.inheritsTerminal)
+    let dryRunLines = plan.dryRunDescription
+      .split(separator: "\n", omittingEmptySubsequences: false)
+      .map(String.init)
+    #expect(dryRunLines.count == 3)
+    #expect(dryRunLines[0] == plan.buildCommand.display)
+    #expect(dryRunLines[1] == "# stage Harmony as \(plan.bundle.path)")
+    #expect(dryRunLines[2] == plan.runCommand.invocation)
     #expect(SwiftPMDriver.usesMacCatalystRunBundle(for: request))
 
     var host = request
@@ -109,5 +116,15 @@ struct MacCatalystRunBundleTests {
     #expect(throws: KCodeError.self) {
       try driver.macCatalystRunPlan(for: request)
     }
+  }
+
+  @Test func exactInvocationKeepsPathsAndQuotesShellWords() {
+    let command = Command(
+      executable: "/tmp/space dir/Run'ner",
+      arguments: ["plain", "two words", "it's"])
+
+    #expect(
+      command.invocation
+        == "'/tmp/space dir/Run'\\''ner' plain 'two words' 'it'\\''s'")
   }
 }

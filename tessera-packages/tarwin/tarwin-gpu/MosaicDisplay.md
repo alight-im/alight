@@ -219,8 +219,10 @@ The evaluation is the negotiation of transport profile 1 done atomically:
 version 1 exactly, requested bits present in the device's features, unknown
 bits refused, capacities inside the advertised maxima, nonzero identities,
 each ring base aligned to 128 and holding exactly the ring byte count of
-its capacity, the two rings disjoint, and every ring byte inside memory the
-machine gives the device. Failure of any rule is refusal, never a weaker
+its capacity, the two rings disjoint, neither ring overlapping another
+lane's ring or registered backing, and every ring byte inside memory the
+machine gives the device. The overlap refusal is evaluated before any ring
+byte is written. Failure of any rule is refusal, never a weaker
 lane; refusal leaves the lane idle and the request registers untouched, and
 a refused client may rewrite them and evaluate again. Acceptance zeroes the
 ring bytes before the lane is published, makes the lane live with a fresh
@@ -259,7 +261,11 @@ tearing-down lane faults and changes nothing. A registration is exact: linear
 BGRA8, width and height in 1…16384, `width * height * 4` within the byte
 count, and the whole backing inside memory the machine gives the device.
 Duplicate live identities, another lane's memory, unaligned bases and
-short backing refuse. One lane presents exactly one surface: a store of 3
+short backing refuse. Backing also refuses when it overlaps any live lane's
+ring memory or another lane's registered backing. Aliases inside the owning
+lane may register, are charged once, and still cannot serve as overlapping
+source and destination of one blit. One lane presents exactly one surface:
+a store of 3
 registers the image as the lane's presentation surface, a second live
 surface registration on the lane refuses, and a surface is also a
 registered image for blit-source resolution. A lane whose negotiation has
