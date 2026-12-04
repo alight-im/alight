@@ -2609,31 +2609,58 @@ tarwin_aarch64_tlbi:
     bti c
     dsb ishst
     cmp x0, #1
-    b.eq 1f
+    b.eq .Ltlbi_vae1is
     cmp x0, #2
-    b.eq 2f
+    b.eq .Ltlbi_vale1is
     cmp x0, #3
-    b.eq 3f
+    b.eq .Ltlbi_aside1is
     cmp x0, #4
-    b.eq 4f
+    b.eq .Ltlbi_vmalle1is
     cmp x0, #5
-    b.eq 6f
+    b.eq .Ltlbi_rvae1is
     cmp x0, #6
-    b.eq 7f
+    b.eq .Ltlbi_rvale1is
+    cmp x0, #7
+    b.eq .Ltlbi_vaae1is
+    cmp x0, #8
+    b.eq .Ltlbi_vaale1is
+    cmp x0, #9
+    b.eq .Ltlbi_rvaae1is
+    cmp x0, #10
+    b.eq .Ltlbi_rvaale1is
     mov w0, #0
     ret
-1:  tlbi vae1is, x1
-    b 5f
-2:  tlbi vale1is, x1
-    b 5f
-3:  tlbi aside1is, x1
-    b 5f
-4:  tlbi vmalle1is
-    b 5f
-6:  tlbi rvae1is, x1
-    b 5f
-7:  tlbi rvale1is, x1
-5:  dsb ish
+.Ltlbi_vae1is:
+    tlbi vae1is, x1
+    b .Ltlbi_complete
+.Ltlbi_vale1is:
+    tlbi vale1is, x1
+    b .Ltlbi_complete
+.Ltlbi_aside1is:
+    tlbi aside1is, x1
+    b .Ltlbi_complete
+.Ltlbi_vmalle1is:
+    tlbi vmalle1is
+    b .Ltlbi_complete
+.Ltlbi_rvae1is:
+    tlbi rvae1is, x1
+    b .Ltlbi_complete
+.Ltlbi_rvale1is:
+    tlbi rvale1is, x1
+    b .Ltlbi_complete
+.Ltlbi_vaae1is:
+    tlbi vaae1is, x1
+    b .Ltlbi_complete
+.Ltlbi_vaale1is:
+    tlbi vaale1is, x1
+    b .Ltlbi_complete
+.Ltlbi_rvaae1is:
+    tlbi rvaae1is, x1
+    b .Ltlbi_complete
+.Ltlbi_rvaale1is:
+    tlbi rvaale1is, x1
+.Ltlbi_complete:
+    dsb ish
     isb
     mov w0, #1
     ret

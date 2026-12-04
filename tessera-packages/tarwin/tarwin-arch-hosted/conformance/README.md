@@ -35,6 +35,8 @@ Implemented suites so far:
 | --- | --- |
 | `objects.types-rights-signals` | The sealed object type, generic right and signal population through production allocation, enforcement and observer paths |
 | `objects.handle-lifetime` | Install, duplicate-right enforcement, attenuation, close invalidation, double-close refusal |
+| `objects.ring-semantics` | Shared-ring ordering, payload integrity, capacity, idle-notification edges, wrong-side refusal, geometry capture and hostile-peer failure |
+| `objects.channel-completion-cancel-close` | Asynchronous Channel.call completion ownership across cancellation, deadline order, response matching and peer death |
 | `sched.precedence-starvation` | Class precedence both directions, idle class last, no lockout of ready work |
 | `sched.fairness` | Within-class fairness over a hundred yielded dispatches, cross-checked against machine accounting |
 | `sched.kernel-floating-point` | Bracket nesting, no switch inside a bracket, exact user-state restoration, bounded depth |

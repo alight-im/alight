@@ -74,6 +74,9 @@ import Testing
       "#!/bin/bash\nmkdir -p \"$3\"\nprintf '%s\\n' \"$1:$2\" >\"$3/invocation\"\n",
       at: harness.appendingPathComponent("handoff-scenarios.sh"))
     try write(
+      "#!/bin/bash\nmkdir -p \"$3\"\nprintf '%s\\n' \"$1:$2\" >\"$3/invocation\"\n",
+      at: harness.appendingPathComponent("boot-config-scenarios.sh"))
+    try write(
       "#!/bin/bash\nmkdir -p \"$1\"\nprintf '%s\\n' \"${2:-all}\" >\"$1/architecture\"\n",
       at: harness.appendingPathComponent("soft-reboot.sh"))
     try write(
@@ -186,6 +189,27 @@ import Testing
     #expect(rows[0][0] == "recovery" && rows[0][1] == "uefi" && rows[0][2] == "x64")
     #expect(rows[0][3] == "implementation-boundary")
     #expect(rows[0][4].contains("recovery-boot-set-probe-has-no-complete-x64-chain"))
+  }
+
+  @Test func bootConfigurationRowsRunTheirOwnerForTheSocChains() throws {
+    let (script, output, cleanup) = try fixture()
+    defer { try? cleanup() }
+    let result = try run(
+      script: script,
+      arguments: ["--only=boot-config", "rv64"],
+      output: output,
+      environment: ["TARWIN_E2E_LIVE_TREE": "1"])
+    #expect(result.status == 0)
+    let report = try String(
+      contentsOf: output.appendingPathComponent("section6-validation.tsv"), encoding: .utf8)
+    let reportRows = rows(report).filter { $0.first?.hasPrefix("#") != true }
+    #expect(reportRows.count == 1)
+    #expect(reportRows[0][0] == "boot-config" && reportRows[0][1] == "soc")
+    #expect(reportRows[0][2] == "rv64" && reportRows[0][3] == "passed")
+    let invocation = try String(
+      contentsOf: output.appendingPathComponent(
+        "steps/boot-config-soc-rv64/work/invocation"), encoding: .utf8)
+    #expect(invocation.trimmingCharacters(in: .whitespacesAndNewlines) == "soc:rv64")
   }
 
   @Test func handoffRowsRunTheirOwnerForTheRv64UefiChain() throws {

@@ -21,6 +21,27 @@ public struct KiosTree: Sendable {
   /// The framework packages in the tree, sorted by name.
   public var packages: [URL] { Self.packages(in: url) }
 
+  /// The umbrella target whose dependency closure is the open-source
+  /// Foundation stack. Framework packages import `Foundation` without
+  /// declaring it in their manifests, so the umbrella builds this target
+  /// before the full graph: otherwise a sibling framework can compile before
+  /// `Foundation.swiftmodule` exists and silently bind to the platform's
+  /// Foundation instead.
+  static let openSourceFoundationBootstrapTarget = "KiosFoundationBootstrap"
+
+  /// The bootstrap build for one umbrella request, inheriting the build's
+  /// platform, configuration, toolchain, build system and compiler flags.
+  static func openSourceFoundationBootstrapRequest(
+    for request: BuildRequest,
+    packages: [String]
+  ) -> BuildRequest? {
+    guard packages.contains("KFoundation") else { return nil }
+    var bootstrap = request
+    bootstrap.product = nil
+    bootstrap.target = openSourceFoundationBootstrapTarget
+    return bootstrap
+  }
+
   /// An Apple underscore-prefixed SwiftUI integration module. Apple ships
   /// this API as a module separate from its framework, while the KiOS
   /// framework module carries the implementation; the SDK umbrella can build
@@ -158,7 +179,11 @@ public struct KiosTree: Sendable {
   /// (`umbrellaPackage(in:)`) depends on every framework's library
   /// products, so each module — and shared dependencies like swift-syntax —
   /// compiles once. Building each package on its own recompiled every
-  /// dependency per package, which for a tree this size never finished.
+  /// dependency per package, which for a tree this size never finished. When
+  /// the graph carries KFoundation, its bootstrap target is built first:
+  /// framework packages import `Foundation` without a manifest edge, and the
+  /// first pass makes the vendored module available before any sibling can
+  /// bind that import to the platform SDK.
   ///
   /// `configuration`, `buildSystem`, `toolchain` and `extraSwiftFlags`
   /// (raw `swift build` arguments, such as `-Xswiftc -O`) apply to the
@@ -200,6 +225,10 @@ public struct KiosTree: Sendable {
       extraSwiftFlags += ["-Xcc", "-fmodule-map-file=\(sqliteMap.path)"]
     }
     request.extraSwiftFlags = extraSwiftFlags
+    if let bootstrap = Self.openSourceFoundationBootstrapRequest(for: request, packages: umbrella.packages) {
+      driver.console("Building the open-source Foundation before the framework set")
+      try await driver.build(bootstrap)
+    }
     driver.console("Building \(umbrella.packages.count) packages as one graph")
     try await driver.build(request)
     let bin = try await driver.binPath(for: request)
@@ -314,8 +343,9 @@ public struct KiosTree: Sendable {
 
   /// Writes `<tree>/.kcode/sdk-umbrella/Package.swift`: one executable-free
   /// package whose umbrella target depends on every library product of every
-  /// framework package, plus any missing SwiftUI integration re-export
-  /// targets. Answers its directory and the packages it covers.
+  /// framework package, plus the open-source-Foundation bootstrap target and
+  /// any missing SwiftUI integration re-export targets. Answers its
+  /// directory and the packages it covers.
   func umbrellaPackage(using driver: SwiftPMDriver, excluding: Set<String> = []) async throws
     -> (directory: URL, packages: [String])
   {
@@ -347,7 +377,21 @@ public struct KiosTree: Sendable {
 
     let integrationModules = Self.missingAppleSwiftUIIntegrationModules(productsByPackage: productsByPackage)
     let targetDependencyLines = productLines + integrationModules.map { "        \"\($0.module)\"," }
-    var targetBlocks = [
+    var targetBlocks: [String] = []
+    if names.contains("KFoundation") {
+      let condition = conditionsByPackage["KFoundation"] ?? ""
+      targetBlocks.append(
+        """
+            .target(
+              name: "\(Self.openSourceFoundationBootstrapTarget)",
+              dependencies: [
+                .product(name: "KFoundation", package: "KFoundation"\(condition))
+              ],
+              path: "Sources/\(Self.openSourceFoundationBootstrapTarget)"
+            )
+        """)
+    }
+    targetBlocks.append(
       """
           .target(
             name: "KiOSSDK",
@@ -356,7 +400,7 @@ public struct KiosTree: Sendable {
             ]
           )
       """
-    ]
+    )
     for integration in integrationModules {
       let condition = conditionsByPackage[integration.frameworkPackage] ?? ""
       targetBlocks.append(
@@ -392,6 +436,18 @@ public struct KiosTree: Sendable {
     try Data(manifest.utf8).write(to: directory.appending(path: "Package.swift"))
     try Data("// Generated: the umbrella's only source; the SDK is its dependencies.\n".utf8)
       .write(to: sources.appending(path: "KiOSSDK.swift"))
+    let bootstrapSources = directory.appending(
+      path: "Sources/\(Self.openSourceFoundationBootstrapTarget)", directoryHint: .isDirectory)
+    if names.contains("KFoundation") {
+      try FileManager.default.createDirectory(at: bootstrapSources, withIntermediateDirectories: true)
+      try Data("""
+        // Generated: building this target first makes the vendored Foundation
+        // module available before framework siblings compile their Foundation imports.
+
+        """.utf8).write(to: bootstrapSources.appending(path: "Bootstrap.swift"))
+    } else if FileManager.default.fileExists(atPath: bootstrapSources.path) {
+      try FileManager.default.removeItem(at: bootstrapSources)
+    }
     for integration in Self.appleSwiftUIIntegrationModules {
       let integrationSources = directory.appending(
         path: "Sources/\(integration.module)", directoryHint: .isDirectory)

@@ -79,6 +79,14 @@ struct KernelProcessorTable {
     /// start; a started processor whose own differs never comes online.
     var x64BootFeatures = InlineArray<36, UInt64>(repeating: 0)
   #endif
+  #if arch(riscv64)
+    /// The hart's own validated discovery evidence, written by that hart
+    /// before it publishes `featureEvidence`: the raw optional-feature set
+    /// and architectural vector-register byte count. Machine-wide answers
+    /// are intersections and uniformity checks of these words.
+    var rvOptionalFeatures = InlineArray<64, UInt64>(repeating: 0)
+    var rvVectorLengths = InlineArray<64, UInt64>(repeating: 0)
+  #endif
   #if arch(arm64)
     /// The processor's own decoded evidence, written by that processor before
     /// it publishes `featureEvidence` in its scheduling state. Optional

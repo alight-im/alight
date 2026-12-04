@@ -51,7 +51,9 @@ import Testing
   #expect(value32.compareExchangeAcqRel(expected: 0xffff_ffff, desired: 3) == (true, 0xffff_ffff))
   #expect(value32.compareExchangeSeqCst(expected: 4, desired: 5) == (false, 3))
   #expect(value32.compareExchangeSeqCst(expected: 3, desired: 5) == (true, 3))
-  #expect(value32.loadRelaxed() == 5)
+  #expect(value32.exchangeSeqCst(UInt32.max) == 5)
+  #expect(value32.wrappingAddSeqCst(2) == (UInt32.max, 1))
+  #expect(value32.loadRelaxed() == 1)
 
   let value64 = KernelAtomicUInt64(0xf0f0_ff00_0000_0000)
   #expect(value64.bitwiseOrAcqRel(0x0000_00ff_ffff_ffff) == (0xf0f0_ff00_0000_0000, 0xf0f0_ffff_ffff_ffff))

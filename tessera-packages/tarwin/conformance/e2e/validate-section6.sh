@@ -7,7 +7,7 @@
 #
 #   validate-section6.sh <work directory> [--print-plan] [--only=<area>[,<area>...]] [aarch64|x64|rv64]...
 #
-# Areas are `composition`, `boot-chain`, `handoff`, `slots`, `soft-reboot` and `recovery`.
+# Areas are `composition`, `boot-chain`, `boot-config`, `handoff`, `slots`, `soft-reboot` and `recovery`.
 # With no architecture or area, everything the matrix names runs. The report is
 # <work directory>/section6-validation.tsv: one row per matrix entry, with
 # `passed`, `failed`, `no-verdict` or `implementation-boundary` as its
@@ -30,7 +30,7 @@ arguments=("$@")
 print_plan=0
 architectures=()
 only=()
-areas=(composition boot-chain handoff slots soft-reboot recovery)
+areas=(composition boot-chain boot-config handoff slots soft-reboot recovery)
 for argument in "${arguments[@]}"; do
     case "$argument" in
         --print-plan) print_plan=1;;
@@ -65,6 +65,8 @@ composition	signed-w0	rv64	run	signed-w0-artifacts
 boot-chain	qemu	aarch64	run	boundary-boots
 boot-chain	qemu	x64	run	boundary-boots
 boot-chain	qemu	rv64	run	boundary-boots
+boot-config	soc	aarch64	run	tarboot-boot-path-test-kernel
+boot-config	soc	rv64	run	tarboot-boot-path-test-kernel
 handoff	soc	aarch64	run	tarboot-boot-path-test-kernel
 handoff	soc	rv64	run	tarboot-boot-path-test-kernel
 handoff	uefi	aarch64	run	tarboot-boot-path-test-kernel
@@ -245,6 +247,13 @@ run_row() {  # <area> <chain> <architecture> <detail>
             code=0
             run env "TARWIN_E2E_TOOLS=$tools" "TARWIN_E2E_WORK=$step/work" \
                 bash "$here/$script" --keep "$arch" >"$log" 2>&1 || code=$?
+            ;;
+        boot-config/*)
+            script=boot-config-scenarios.sh
+            echo "== boot-config $chain $arch"
+            code=0
+            run env "TARWIN_E2E_TOOLS=$tools" \
+                bash "$here/$script" "$chain" "$arch" "$step/work" >"$log" 2>&1 || code=$?
             ;;
         handoff/*)
             script=handoff-scenarios.sh

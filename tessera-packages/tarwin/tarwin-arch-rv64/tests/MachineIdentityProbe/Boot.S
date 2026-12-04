@@ -71,6 +71,18 @@ _start:
     ld t1, 16(s0)
     print_hex64 t1
 
+    /* The same execution probe covers the SBI specification-version
+       transport: the primitive publishes the value half as its result, and
+       an independent BASE call must return that same value. */
+    call tarwin_sbi_spec_version
+    mv s1, a0
+    li a7, 16
+    li a6, 0
+    ecall
+    bnez a0, fail_transport
+    bne a1, s1, fail_mismatch
+    print_hex64 s1
+
     la a0, pass_message
     call write_uart
     j shutdown

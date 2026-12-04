@@ -22,6 +22,8 @@ public func hostedSuites() -> [HostedSuite] {
       cases: [
         makeObjectPopulationCase(),
         makeHandleLifetimeCase(),
+        makeRingSemanticsCase(),
+        makeChannelCompletionCase(),
       ]),
     HostedSuite(
       name: HostedSuiteName.scheduling,

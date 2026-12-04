@@ -312,3 +312,19 @@ public struct RvProcessorSetFeatures: Sendable {
     supportsTarwin && !feature.isEmpty && commonOptionalFeatures.isSuperset(of: feature)
   }
 }
+
+
+#if arch(riscv64) && os(none) && hasFeature(Embedded) && hasFeature(Extern)
+  @_extern(c, "tarwin_sbi_spec_version")
+  @_semantics("tarwin.context.any")
+  private func sbiSpecVersion() -> UInt64
+
+  /// The executing firmware's exact `sbi_get_spec_version` value, or nil
+  /// when the BASE call fails. Discovery never guesses a version: SBI 2.0
+  /// is part of Tarwin's mandatory rv64 platform closure (§5.1).
+  @_semantics("tarwin.context.any")
+  public func rvReadSBISpecVersion() -> UInt64? {
+    let version = sbiSpecVersion()
+    return version == 0 ? nil : version
+  }
+#endif

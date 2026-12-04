@@ -97,6 +97,12 @@ to a child named by its target triple, so one SDK can carry every platform's mod
 at once. The output is an SDK `--sdk`/`-sdk` compiles against
 immediately, modules and aliases included.
 
+When the graph carries KFoundation, `kcode kios build` first builds the
+umbrella's small `KiosFoundationBootstrap` target. Framework packages
+import `Foundation` without declaring that replacement in their manifests,
+so this first pass makes the vendored `Foundation.swiftmodule` available
+before any framework sibling can bind the import to the platform SDK.
+
 The build also assembles `libKiosOpenSourceFoundation.a` and
 `libKiosFrameworkSet.a` from the objects it just produced, including Core
 Foundation's Apple key aliases when the target uses Mach-O.
