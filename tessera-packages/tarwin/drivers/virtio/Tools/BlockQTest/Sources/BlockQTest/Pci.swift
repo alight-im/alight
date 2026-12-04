@@ -115,6 +115,7 @@ private func startVirtio(
   return DeviceTransport(
     features: features, configBytes: windows.config.length, generation: { read(21, 1) },
     config: { UInt8(q.read("b", cfgBase + UInt64($0))) },
+    writeConfig: { q.write("b", cfgBase + UInt64($0), $1) },
     notify: { q.write("w", notifications[$0], UInt16($0)) },
     acknowledge: { _ = q.read("b", isr) })
 }

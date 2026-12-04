@@ -510,7 +510,10 @@ public struct InputQueueOwner: ~Copyable {
   /// Observe one used-ring entry. A completion is recorded but its buffer is
   /// not retired here: retirement is the exact-cookie release, after the
   /// drain, because the device may still hold the translated address in its
-  /// model or in a not-yet-invalidated IOTLB entry. Used entries may complete
+  /// model or in a not-yet-invalidated IOTLB entry. A status buffer grants no
+  /// writable bytes, so its used length is discarded: QEMU's input model
+  /// reports bytes consumed there even though the count cannot describe input.
+  /// Used entries may complete
   /// live buffers in any order; a cookie that is not live means the device
   /// completed memory outside the driver's current grant set and breaks the
   /// queue. Call poll repeatedly until it returns nil to drain every
@@ -524,7 +527,10 @@ public struct InputQueueOwner: ~Copyable {
     // grant set must poison the queue at its interrupt-time position rather
     // than being left to collide with a later submission.
     guard !stopped, !broken else { return nil }
-    switch ring.consume(acquire, head, written) {
+    switch ring.consume(
+      acquire, head, written,
+      readOnlyLengthPolicy: kind == .status ? .discard : .reject
+    ) {
     case .empty:
       return nil
     case .broken:

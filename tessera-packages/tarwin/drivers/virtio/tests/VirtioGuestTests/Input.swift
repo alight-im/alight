@@ -309,6 +309,22 @@ final class InputQueueTests: XCTestCase {
     XCTAssertEqual(owner.release(cookie: 1) { true }, 0)
   }
 
+  func testStatusConsumedByteClaimIsDiscarded() {
+    var owner = makeOwner(.status)
+    var head: UInt16 = 0
+    var index: UInt16 = 0
+    XCTAssertTrue(post(&owner, cookie: 1, iova: 0x8000, bytes: 8, head: &head, index: &index))
+    // QEMU's virtio-input model reports the bytes it consumed rather than
+    // the zero bytes it wrote into this read-only span. The count is not
+    // input evidence and must retire as zero rather than poisoning a real
+    // device model or becoming a fabricated write.
+    XCTAssertEqual(
+      owner.poll(acquire: { index }, head: { _ in UInt32(head) }, written: { _ in 8 }),
+      InputQueueOwner.Completion(cookie: 1, written: 0))
+    XCTAssertFalse(owner.broken)
+    XCTAssertEqual(owner.release(cookie: 1) { true }, 0)
+  }
+
   func testStopMakesOutstandingBufferReleasable() {
     var owner = makeOwner(.events)
     var head: UInt16 = 0
