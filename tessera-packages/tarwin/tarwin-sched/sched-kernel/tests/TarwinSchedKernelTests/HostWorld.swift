@@ -21,6 +21,14 @@ struct HostMachine: SchedulerMachine {
   mutating func beginCPUAccounting(executing: UInt64, charging: UInt64) {}
 }
 
+/// The target meter's clock in the host world. The world's scheduler threads
+/// are one to a process here: no two share an address space, which is the
+/// answer a composition with no multi-threaded process gives.
+struct HostTargetClock: SchedulerTargetClock {
+  mutating func monotonicNow() -> UInt64 { HostContext.current.world.ticks() }
+  mutating func sharesProcess(_ from: UInt64, _ to: UInt64) -> Bool { false }
+}
+
 /// One context: a thread, or a processor's idle context.
 final class HostContext: @unchecked Sendable {
   let world: HostWorld
@@ -72,6 +80,9 @@ final class HostWorld: @unchecked Sendable {
   let idleStates: UnsafeMutableBufferPointer<IdleState>
   let idleLatency: IdleLatencyPolicy
   let frequencyPoints: UnsafeMutableBufferPointer<FrequencyPoint>
+  /// Storage and handles of the section 12.11 meter of each processor.
+  let targetStorage: UnsafeMutableBufferPointer<UInt64>
+  let targetMeters: [SchedulerTargetMeter]
   private var plans: [(cpu: Int, plan: IdleGovernorPlan)] = []
   private var requests: [(cluster: UInt32, hz: UInt64)] = []
   private var ceiling = UInt64.max
@@ -139,6 +150,15 @@ final class HostWorld: @unchecked Sendable {
     self.idleLatency = idleLatency
     self.frequencyPoints = .allocate(capacity: frequencyPoints.count)
     _ = unsafe self.frequencyPoints.initialize(from: frequencyPoints)
+    targetStorage = .allocate(capacity: cpus * SchedulerTargetMeter.storageWords)
+    var meters: [SchedulerTargetMeter] = []
+    for cpu in 0..<cpus {
+      let start = unsafe targetStorage.baseAddress! + cpu * SchedulerTargetMeter.storageWords
+      let storage = unsafe UnsafeMutableBufferPointer(
+        start: start, count: SchedulerTargetMeter.storageWords)
+      meters.append(SchedulerTargetMeter(storage: storage)!)
+    }
+    targetMeters = meters
     processors = (0..<cpus).map { _ in HostProcessor() }
     records = .allocate(capacity: threadLimit + 1)
     unsafe records.initialize(repeating: KernelSchedulerThread(), count: threadLimit + 1)
@@ -156,7 +176,10 @@ final class HostWorld: @unchecked Sendable {
       unsafe Scheduler.compose(
         in: memory, cpus: described, clocks: UnsafePointer(clocks),
         threadsPerCPU: threadLimit, timerSlots: timerSlots, now: 0, policy: policy,
-        machine: { _ in HostMachine() })
+        machine: { cpu in
+          SchedulerTargetMachine(
+            machine: HostMachine(), clock: HostTargetClock(), meter: meters[cpu])
+        })
     }!
     idle = (0..<cpus).map { HostContext(world: self, cpu: $0) }
   }
@@ -313,7 +336,7 @@ final class HostWorld: @unchecked Sendable {
 }
 
 enum HostPlatform: KernelSchedulerPlatform {
-  typealias Machine = HostMachine
+  typealias Machine = SchedulerTargetMachine<HostMachine, HostTargetClock>
 
   static func counterTicks() -> UInt64 { HostContext.current.world.ticks() }
 
@@ -444,6 +467,12 @@ enum HostPlatform: KernelSchedulerPlatform {
 
   static func preemptionWindowClosed(_ window: PreemptionWindow, on cpu: Int) {
     HostContext.current.world.noteWindow(window)
+  }
+
+  static func targetMeter(on cpu: Int) -> SchedulerTargetMeter? {
+    let world = HostContext.current.world
+    guard cpu >= 0, cpu < world.cpus else { return nil }
+    return world.targetMeters[cpu]
   }
 
   static func fault(_ fault: KernelSchedulerFault) -> Never {

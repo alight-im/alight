@@ -26,6 +26,9 @@ public struct ProbeSignedBuild: Sendable {
   public let artifact: [UInt8]
   public let image: [UInt8]
   public let signature: [UInt8]
+  /// The linked text embedded in `image`, for hosts and target fixtures that
+  /// map probe text directly rather than loading the canonical ELF first.
+  public let text: [UInt8]
   public let entryOffset: UInt64
   public let worstCaseCost: UInt64
   public let stackBytes: UInt64
@@ -231,7 +234,7 @@ public func buildAndSignProbe(
       else { return .failure(.evidence) }
       return .success(
         ProbeSignedBuild(
-          artifact: artifact, image: image, signature: signature,
+          artifact: artifact, image: image, signature: signature, text: build.text,
           entryOffset: build.entryOffset, worstCaseCost: cost, stackBytes: build.stackBytes))
     case .analysisFailed, .artifactInvalid, .bindingMismatch, .manifestInvalid, .imageInvalid,
       .signingFailed, .writeFailed:
