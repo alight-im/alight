@@ -3,7 +3,7 @@ import PackageDescription
 
 /// Release version. CI releases the package when it names the current
 /// release week (RELEASES.md).
-let version: String = "26.10.4"
+let version: String = "26.12.1"
 
 let languageSettings: [SwiftSetting] = [
   .enableUpcomingFeature("ExistentialAny"),

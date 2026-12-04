@@ -1,7 +1,7 @@
-# 26.11.2
+# 26.12.1
 
 **Project:** ModelBoard  
-**Release week:** 2026-11-09 – 2026-11-15
+**Release week:** 2026-12-01 – 2026-12-07
 
 ## Highlights
 
@@ -9,7 +9,7 @@
 
 ## Added
 
-- CI builds on macOS 27, the iOS 27 simulator and Linux (x86_64 and aarch64), and the weekly source release. ModelBoard has no tests of its own; the AI SDK's tests exercise it.
+- CI tests the model catalog on macOS 27, the iOS 27 simulator and Linux (x86_64 and aarch64), and the weekly source release.
 
 ## Validation
 

@@ -3,7 +3,7 @@ import PackageDescription
 
 /// KwiftDB's release version. CI releases it when it names the current
 /// release week (RELEASES.md).
-let version: String = "26.10.4"
+let version: String = "26.12.1"
 
 /// Settings SwiftNIO QUIC's public API needs from code that uses it.
 /// Swift 6.4 language settings every target uses: approachable concurrency
