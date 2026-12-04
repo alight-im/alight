@@ -441,14 +441,28 @@ class Writer:
                     return parent
         return 0
 
-    def move(self, parent, source, destination_parent, destination):
+    def move(self, parent, source, destination_parent, destination, mode="noReplace"):
         self._require_directory(self.state, parent)
         self._require_directory(self.state, destination_parent)
-        post = self.state.copy()
-        source_table = post.dirents.setdefault(parent, {})
-        child = dirent_take(source_table, source)
-        kind = post.inodes[child]["subtype"]
+        if mode not in ("noReplace", "replace", "exchange"):
+            raise WriteError("unknown rename mode")
+        outcome, _, source_entry = dirent_find(self.state.dirents.get(parent, {}), source)
+        if outcome != "found":
+            raise WriteError("source name is absent")
+        child = source_entry["child"]
+        kind = self.state.inodes[child]["subtype"]
+
+        if parent == destination_parent and source == destination:
+            if kind == 2 or mode == "noReplace":
+                raise WriteError("destination name exists")
+            # Replacing or exchanging a file or link with itself is already in
+            # its only possible final state, so it publishes no transaction.
+            return
+
+        replacement = 0
         if kind == 2:
+            if mode != "noReplace":
+                raise WriteError("directories use no-replace moves")
             # A directory is a tree node.  Walk the destination's live parent
             # lineage before publishing so a move cannot make the moved
             # directory its own ancestor.
@@ -462,9 +476,42 @@ class Writer:
                 if above == current:
                     raise WriteError("directory parent chain cycles")
                 current = above
+        else:
+            outcome, _, destination_entry = dirent_find(
+                self.state.dirents.get(destination_parent, {}), destination)
+            found_kind = None
+            if outcome == "found":
+                found_kind = self.state.inodes[destination_entry["child"]]["subtype"]
+            if mode == "noReplace":
+                if outcome == "found":
+                    raise WriteError("destination name exists")
+            elif mode == "replace":
+                if found_kind == 2:
+                    raise WriteError("a file or link cannot replace a directory")
+            else:
+                if outcome != "found" or found_kind == 2:
+                    raise WriteError("exchange needs a file or link destination")
+                replacement = destination_entry["child"]
+                if replacement == child:
+                    raise WriteError("exchange needs two objects")
+
+        post = self.state.copy()
+        source_table = post.dirents.setdefault(parent, {})
+        if replacement == 0:
+            dirent_take(source_table, source)
+        else:
+            outcome, _, changing = dirent_find(source_table, source)
+            if outcome != "found":
+                raise WriteError("source name is absent")
+            changing["child"] = replacement
+
         destination_table = post.dirents.setdefault(destination_parent, {})
-        dirent_insert(destination_table, destination, child)
-        pre = [("record", record_spec(parent, 0, 0, 1, name=source))]
+        outcome, _, existing = dirent_find(destination_table, destination)
+        if outcome == "found":
+            existing["child"] = child
+        else:
+            dirent_insert(destination_table, destination, child)
+        pre = [("record", record_spec(parent, 0, replacement, 1, name=source))]
         final = record_spec(destination_parent, 0, child, 1, name=destination)
         self.commit(pre, post, final)
 
@@ -557,6 +604,16 @@ def scenario_namespace():
     obsolete = writer.create(1, b"obsolete", "file")
     writer.write_page(obsolete, 0, bytes((i * 3 + 1) & 0xff for i in range(4096)))
     writer.unlink(1, b"obsolete")
+    replacement = writer.create(1, b"replacement.bin", "file")
+    writer.write_page(replacement, 0, bytes((i * 3 + 7) & 0xff for i in range(4096)))
+    victim = writer.create(1, b"victim.bin", "file")
+    writer.write_page(victim, 0, bytes((i * 5 + 1) & 0xff for i in range(4096)))
+    writer.move(1, b"replacement.bin", 1, b"victim.bin", mode="replace")
+    left = writer.create(1, b"left.bin", "file")
+    writer.write_page(left, 0, bytes((i * 7 + 2) & 0xff for i in range(4096)))
+    right = writer.create(1, b"right.bin", "file")
+    writer.write_page(right, 0, bytes((i * 11 + 4) & 0xff for i in range(4096)))
+    writer.move(1, b"left.bin", 1, b"right.bin", mode="exchange")
     writer.reserve_extent(clone, 2)
     archive = writer.create(1, b"archive", "directory")
     writer.move(1, b"docs", archive, b"documents")

@@ -2,6 +2,7 @@ import TarwinABI
 import TarwinIPC
 import TarwinIPCObservers
 import TarwinObject
+import TarwinSched
 import TarwinSyscall
 import XCTest
 
@@ -420,6 +421,79 @@ final class TimerClockTests: XCTestCase {
     }
   }
 
+  /// §17.2 rule 1: the calling thread's class caps the slack its timers may
+  /// carry. A UserInteractive thread that states 10 ms of slack arms a
+  /// coalescing window of at most 1 ms.
+  func testTheCallerClassCapsStatedSlack() {
+    let f = CallFixture()!
+    var calls = TimerCalls(context: f)
+    let timer = f.invoke(&calls, TarwinCall.timerCreate, [0]).first
+    let port = f.installPort()
+    f.schedulingClass = SchedClass.interactive
+    let deadline: UInt64 = 1_000_000_000
+    XCTAssertEqual(
+      f.invoke(&calls, TarwinCall.timerSet, [timer, deadline, 10_000_000, 0, port, 1]).status, 0)
+    XCTAssertEqual(f.timers.nextDeadline, deadline + 1_000_000)
+    // Without a class the stated slack stands as it is.
+    f.schedulingClass = nil
+    XCTAssertEqual(
+      f.invoke(&calls, TarwinCall.timerSet, [timer, deadline, 10_000_000, 0, port, 1]).status, 0)
+    XCTAssertEqual(f.timers.nextDeadline, deadline + 10_000_000)
+    // Slack below the cap is never widened.
+    f.schedulingClass = SchedClass.interactive
+    XCTAssertEqual(
+      f.invoke(&calls, TarwinCall.timerSet, [timer, deadline, 500_000, 0, port, 1]).status, 0)
+    XCTAssertEqual(f.timers.nextDeadline, deadline + 500_000)
+  }
+
+  /// §17.2 rule 1: a Deadline thread's timers are precise whatever slack is
+  /// stated, and precise slack (0) stays precise in every class.
+  func testDeadlineClassTimersArePreciseAndStatedPrecisionStands() {
+    let f = CallFixture()!
+    var calls = TimerCalls(context: f)
+    let timer = f.invoke(&calls, TarwinCall.timerCreate, [0]).first
+    let port = f.installPort()
+    let deadline: UInt64 = 1_000_000_000
+    f.schedulingClass = SchedClass.deadline
+    XCTAssertEqual(
+      f.invoke(&calls, TarwinCall.timerSet, [timer, deadline, 10_000_000, 0, port, 1]).status, 0)
+    XCTAssertEqual(f.timers.nextDeadline, deadline)
+    f.schedulingClass = SchedClass.background
+    XCTAssertEqual(
+      f.invoke(&calls, TarwinCall.timerSet, [timer, deadline, 0, 0, port, 1]).status, 0)
+    XCTAssertEqual(f.timers.nextDeadline, deadline)
+  }
+
+  /// §17.2 rule 1: the Background band is ten percent of the interval, at
+  /// most one second — the period for a periodic timer, the span from
+  /// arming to the deadline for a one-shot.
+  func testTheBackgroundBandFollowsTheInterval() {
+    let f = CallFixture()!
+    var calls = TimerCalls(context: f)
+    let timer = f.invoke(&calls, TarwinCall.timerCreate, [0]).first
+    let port = f.installPort()
+    f.schedulingClass = SchedClass.background
+    // Periodic, period 200 ms: the cap is 20 ms, not the stated second.
+    XCTAssertEqual(
+      f.invoke(
+        &calls, TarwinCall.timerSetPeriodic, [timer, 100_000_000, 200_000_000, 1_000_000_000, 0, port, 1]
+      ).status, 0)
+    XCTAssertEqual(f.timers.nextDeadline, 120_000_000)
+    // Periodic, period 30 s: the cap is the one-second ceiling, not 3 s.
+    XCTAssertEqual(
+      f.invoke(
+        &calls, TarwinCall.timerSetPeriodic,
+        [timer, 100_000_000, 30_000_000_000, 60_000_000_000, 0, port, 1]
+      ).status, 0)
+    XCTAssertEqual(f.timers.nextDeadline, 100_000_000 + 1_000_000_000)
+    // One-shot 100 ms ahead: the cap is 10 ms. The fixture arms at instant 0.
+    let oneShot = f.invoke(&calls, TarwinCall.timerCreate, [0]).first
+    XCTAssertEqual(
+      f.invoke(&calls, TarwinCall.timerSet, [oneShot, 100_000_000, 500_000_000, 0, port, 2]).status,
+      0)
+    XCTAssertEqual(f.timers.nextDeadline, 100_000_000 + 10_000_000)
+  }
+
   /// Arming and cancelling a wake source that becomes the earliest, and
   /// reading the wake instant, go through the heaps: the cost follows the
   /// logarithm of the armed timers, never their number. Sixteen times as
@@ -471,6 +545,8 @@ private final class CallFixture: TimerCaller, SignalPorts {
   var queue: CompletionPort
   var minted = 0
   var wakeEntitled = false
+  var schedulingClass: UInt8?
+  var callerSchedulingClass: UInt8? { schedulingClass }
   let portKoid: UInt64
 
   init?() {

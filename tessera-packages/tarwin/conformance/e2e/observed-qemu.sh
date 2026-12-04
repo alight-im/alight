@@ -9,4 +9,8 @@ qemu=${TARWIN_E2E_QEMU:?set TARWIN_E2E_QEMU to the QEMU binary}
 for argument in "$@"; do
     [[ $argument == *dumpdtb=* ]] && exec "$qemu" "$@"
 done
-exec "$qemu" "$@" -monitor "unix:${TARWIN_E2E_MONITOR:?set TARWIN_E2E_MONITOR},server=on,wait=off"
+acceleration=()
+if [[ -n ${TARWIN_E2E_ACCEL:-} ]]; then
+    acceleration=(-accel "$TARWIN_E2E_ACCEL")
+fi
+exec "$qemu" "${acceleration[@]}" "$@" -monitor "unix:${TARWIN_E2E_MONITOR:?set TARWIN_E2E_MONITOR},server=on,wait=off"

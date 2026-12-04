@@ -17,11 +17,12 @@ public struct X64ProcessorAdmission: Equatable, Sendable {
   public let mandatory: Bool
 
   /// Optional feature evidence. Bit 0 is the complete AVX-512 closure the
-  /// `x64.v4` publication target adds to `x64.v3` (decision BO-088); the
-  /// other positions are zero. LA57, AVX10, APX, AMX, confidential-computing
-  /// and other optional acceleration require separate architecture-owned
-  /// proof before use; they are never inferred from the smaller mandatory
-  /// CPUID/MSR evidence fixed by BO-021.
+  /// `x64.v4` publication target adds to `x64.v3` (decision BO-088); bit 1
+  /// is the complete AMX closure of the `amx` modifier (decision BO-089).
+  /// LA57, AVX10, APX, confidential-computing and other optional
+  /// acceleration require separate architecture-owned proof before use;
+  /// they are never inferred from the smaller mandatory CPUID/MSR evidence
+  /// fixed by BO-021.
   public let optionalFeatures: UInt64
 
   // Individual mandatory evidence, retained for diagnostics and for the
@@ -121,15 +122,24 @@ public func admitX64ProcessorEvidence(
   // User code can run it only where the XSAVE state components of the wide
   // vectors exist beside the instructions: leaf 0xd:0 EAX bits 5, 6 and 7
   // (opmask, ZMM_Hi256 and Hi16_ZMM). Bit 0 of the optional word is this
-  // complete closure and nothing less. AVX10, APX and AMX are not decoded:
-  // their evidence lives in leaves the fixed snapshot does not capture
-  // (decision BO-088).
+  // complete closure and nothing less.
   let avx512Closure = haveLeaf7 && haveLeafD
     && has(raw, 13, (1 << 16) | (1 << 17) | (1 << 28) | (1 << 30) | (1 << 31))
     && has(raw, 24, 7 << 5)
 
+  // The `amx` target modifier adds the tile, int8 and bf16 instruction
+  // subsets (leaf 7:0 EDX bits 24, 25 and 22). As with the wide vectors,
+  // user code has the feature only when the XSAVE tile-configuration and
+  // tile-data components (leaf 0xd:0 EAX bits 17 and 18) exist beside the
+  // instructions. AVX10 and APX remain undecoded because their evidence
+  // lives in leaves the fixed snapshot does not capture (7:1 and 0x24).
+  let amxClosure = haveLeaf7 && haveLeafD
+    && has(raw, 15, (1 << 22) | (1 << 24) | (1 << 25))
+    && has(raw, 24, (1 << 17) | (1 << 18))
+
   var optionalFeatures: UInt64 = 0
   if avx512Closure { optionalFeatures |= 1 << 0 }
+  if amxClosure { optionalFeatures |= 1 << 1 }
 
   let mandatory = namedBaseline && invariantCounter && deadlineTimer && x2APICAndTSC
     && supervisorMemoryProtections && virtualization

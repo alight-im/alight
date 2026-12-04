@@ -722,6 +722,8 @@
 
 #else
 
+  import GuestSuite
+
   func deviceHotPlugCases() -> [GuestCase] { [] }
 
 #endif

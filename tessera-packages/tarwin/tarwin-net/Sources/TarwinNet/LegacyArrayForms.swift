@@ -12,6 +12,71 @@ extension Array where Element == UInt8 {
   }
 }
 
+/// The hosted owner of a `NetScatter`'s span storage (decision NET-081):
+/// the words are one fixed heap allocation, because a submission's vector
+/// count never grows. A kernel composition sizes the storage once and uses
+/// the scatter directly.
+public final class NetScatterStore {
+  /// The scatter over this store's words. Copying it is an independent
+  /// cursor over the same spans, exactly as copying the array form was.
+  public let scatter: NetScatter
+  private let words: UnsafeMutableBufferPointer<UInt64>
+
+  /// Total byte capacity of the spans.
+  public var capacity: Int { scatter.capacity }
+
+  /// A validated kernel snapshot of the iovecs, never pointers from the
+  /// call frame; nil when the list is empty, over `limit`, or invalid.
+  public init?(_ buffers: [UnsafeMutableRawBufferPointer], limit: Int) {
+    guard !buffers.isEmpty, buffers.count <= limit,
+      let needed = NetScatter.storageWords(spans: buffers.count)
+    else { return nil }
+    let words = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: needed)
+    guard let scatter = NetScatter(formatting: words, spans: buffers.count) else {
+      words.deallocate()
+      return nil
+    }
+    for buffer in buffers {
+      guard scatter.add(buffer) else {
+        words.deallocate()
+        return nil
+      }
+    }
+    self.words = words
+    self.scatter = scatter
+  }
+
+  deinit { words.deallocate() }
+}
+
+/// The IPv4 bytes of an IPv4-mapped IPv6 address (::ffff/96), nil for any
+/// other spelling. RFC 4291's mapped form is endpoint-surface evidence only:
+/// the wire transport remains IPv4.
+func ipv4MappedBytes(_ address: [UInt8]) -> [UInt8]? {
+  NetAddress(address)?.mappedV4?.bytes
+}
+
+/// IPv4-mapped IPv6 surface spelling of one IPv4 wire address.
+func ipv4MappedAddress(_ ipv4: [UInt8]) -> [UInt8] {
+  precondition(ipv4.count == 4)
+  return NetAddress(ipv4)!.v4Mapped!.bytes
+}
+
+/// Array form of the §15.2 peer record writer.
+func storePeer(
+  _ address: [UInt8], port: UInt16, interface: UInt32, to b: UnsafeMutableRawBufferPointer
+) {
+  precondition(address.count == 4 || address.count == 16)
+  storePeer(NetAddress(address)!, port: port, interface: interface, to: b)
+}
+
+extension NetScatter {
+  /// Array-slice form of the scatter copy.
+  mutating func copy(_ bytes: ArraySlice<UInt8>) {
+    bytes.withUnsafeBytes { copy(PacketBytes($0)) }
+  }
+}
+
 func word(_ bytes: [UInt8], _ at: Int) -> UInt32 {
   return (UInt32(bytes[at]) << 8) | UInt32(bytes[at + 1])
 }

@@ -94,6 +94,10 @@ final class IndependentWriterTests: XCTestCase {
     (0..<4096).map { UInt8(truncatingIfNeeded: $0 &* 11 &+ seed &* 17 &+ $0 / 23) }
   }
 
+  func renamePage(multiply: Int, add: Int) -> [UInt8] {
+    (0..<4096).map { UInt8(truncatingIfNeeded: $0 &* multiply &+ add) }
+  }
+
   func testIndependentNamespaceImageMountsAndReadsInSwift() throws {
     let directory = tmp.appendingPathComponent("corpus")
     let images = try corpus(directory)
@@ -105,6 +109,9 @@ final class IndependentWriterTests: XCTestCase {
         case .directory(let docs) = lookup(volume, archive, "documents", root),
         case .file(let paper) = lookup(volume, docs, "paper.bin", root),
         case .file(let copy) = lookup(volume, 1, "copy.bin", root),
+        case .file(let victim) = lookup(volume, 1, "victim.bin", root),
+        case .file(let left) = lookup(volume, 1, "left.bin", root),
+        case .file(let right) = lookup(volume, 1, "right.bin", root),
         case .symlink(let latest) = lookup(volume, 1, "latest", root)
       else {
         XCTFail("the corpus namespace does not have the independently written objects")
@@ -114,7 +121,12 @@ final class IndependentWriterTests: XCTestCase {
       XCTAssertEqual(volume.parent(ofDirectory: docs, in: root), archive)
       XCTAssertEqual(lookup(volume, docs, "report.bin", root), .absent)
       XCTAssertEqual(lookup(volume, 1, "obsolete", root), .absent)
+      XCTAssertEqual(lookup(volume, 1, "replacement.bin", root), .absent)
       XCTAssertEqual(volume.readLink(latest, in: root), Array("docs/paper.bin".utf8))
+
+      XCTAssertEqual(try readPage(volume, victim, 0, root), renamePage(multiply: 3, add: 7))
+      XCTAssertEqual(try readPage(volume, left, 0, root), renamePage(multiply: 11, add: 4))
+      XCTAssertEqual(try readPage(volume, right, 0, root), renamePage(multiply: 7, add: 2))
 
       XCTAssertEqual(volume.length(paper, in: root), 9192)
       XCTAssertEqual(try readPage(volume, paper, 0, root), namespacePage())

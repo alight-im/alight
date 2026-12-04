@@ -159,3 +159,33 @@ private func capableX64(vmx: Bool = true) -> [UInt64] {
   noLeafD[0] = 7
   #expect((admission(noLeafD)?.optionalFeatures ?? 0) & 1 == 0)
 }
+
+@Test func x64BootAdmissionDecodesTheAMXClosureOnlyComplete() {
+  var words = capableX64()
+  #expect((admission(words)?.optionalFeatures ?? 0) & 2 == 0)
+
+  words[15] |= (1 << 22) | (1 << 24) | (1 << 25)
+  words[24] |= (1 << 17) | (1 << 18)
+  #expect((admission(words)?.optionalFeatures ?? 0) & 2 == 2)
+
+  // Every tile instruction subset and both tile XSAVE state components are
+  // needed: the closure is complete or absent.
+  for bit in [22, 24, 25] {
+    var missing = words
+    missing[15] &= ~(1 << UInt64(bit))
+    #expect((admission(missing)?.optionalFeatures ?? 0) & 2 == 0)
+  }
+  for bit in [17, 18] {
+    var missing = words
+    missing[24] &= ~(1 << UInt64(bit))
+    #expect((admission(missing)?.optionalFeatures ?? 0) & 2 == 0)
+  }
+
+  // Rows past the CPU-reported leaf maximum are never evidence.
+  var noLeaf7 = words
+  noLeaf7[0] = 1
+  #expect((admission(noLeaf7)?.optionalFeatures ?? 0) & 2 == 0)
+  var noLeafD = words
+  noLeafD[0] = 7
+  #expect((admission(noLeafD)?.optionalFeatures ?? 0) & 2 == 0)
+}

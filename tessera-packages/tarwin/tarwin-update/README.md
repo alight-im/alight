@@ -68,15 +68,17 @@ nice -n 10 swift run -j 2 tarwin-changes-check 26.11.1
 nice -n 10 swift run -j 2 tarwin-call-table-digest --print
 nice -n 10 swift run -j 2 tarwin-train-window --print
 nice -n 10 swift run -j 2 tarwin-train-publish --output <directory> --system <image> ...
+nice -n 10 sh ./check-embedded.sh
 ```
 
-The library also compiles freestanding for the three reference ISAs with the
-flags of `../conformance/check-embedded.sh` (Embedded Swift, `-no-allocations`),
-after `KCore`, `TarwinBoot`, `TarwinUpdateDigest` and `TarwinUpdateVersion`,
-with the sources `tarwin-call-table-digest` and `tarwin-train-window` write
-added to it; `TarwinUpdateAuthority` does
-too, after `TarwinSecurity`, `Tarboot` and `TarwinUpdate`
-(`tests/SoftRebootProbe/build.sh` compiles them this way).
+The kernel modules also compile freestanding for the three reference ISAs as
+Embedded Swift with `-no-allocations` and the ISA code-model flags of the
+soft-reboot probe: `check-embedded.sh` compiles `TarwinUpdate`,
+`TarwinUpdateAuthority`, `TarwinUpdateDevices`, `TarwinUpdateProcesses` and
+`TarwinUpdateLive` in dependency order, with `TarwinUpdate` compiling the
+same generated system-call table digest and train-window sources as a
+SwiftPM build. `tests/SoftRebootProbe/build.sh` compiles the soft-reboot
+half this way into a linked kernel on each ISA.
 
 `tests/SoftRebootProbe/run.sh [aarch64] [x64] [rv64]` builds both kernels as
 kernel code and runs the soft reboot under QEMU (needs `clang`, `ld.lld`
