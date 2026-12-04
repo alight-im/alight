@@ -78,7 +78,7 @@ public enum PumpSignalObject: Hashable {
 public final class NetPump {
   public let table: ConnectionTable
   private var timers = TimerQueue()
-  private var pacers: [UInt64: FlowPacer] = [:]
+  private var pacers = FlowPacerMap()
   private var background: Set<UInt64> = []
   /// Class-boxed because TcpListener is noncopyable (same constraint as
   /// ConnectionTable's slots).
@@ -131,7 +131,7 @@ public final class NetPump {
   private var nextRawMailboxOrdinal: UInt64 = 0
   /// UDP pacing state by flow hash: datagrams have no connection object,
   /// but the fair queue still needs per-flow departure spacing.
-  private var udpPacers: [UInt64: FlowPacer] = [:]
+  private var udpPacers = FlowPacerMap()
   /// Interface checksum-offload consumption: composition sets this once
   /// when the worker's interface completes UDP checksums in hardware.
   /// Loopback-kind interfaces never set it — their frames are validated
@@ -361,7 +361,7 @@ public final class NetPump {
   /// attribution of the thread that created the endpoint.
   public func add(_ connection: consuming TcpConnection, background: Bool = false) -> UInt64? {
     guard let id = table.insert(consume connection) else { return nil }
-    pacers[id] = FlowPacer()
+    pacers.ensure(id)
     if background { self.background.insert(id) }
     states[id] = table.withConnection(id) { $0.state }
     rearm(id)
@@ -394,7 +394,7 @@ public final class NetPump {
     }
     pendingJoinSessions.removeValue(forKey: id)
     egressRetry.remove(id)
-    pacers[id] = nil
+    pacers.remove(id)
     background.remove(id)
     states[id] = nil
     timers.disarm(id)
@@ -402,7 +402,7 @@ public final class NetPump {
 
   /// Set the pacing rate the control law computed (bytes per second).
   public func setRate(_ id: UInt64, bytesPerSecond: UInt64) {
-    pacers[id]?.setRate(bytesPerSecond)
+    _ = pacers.setRate(id, bytesPerSecond: bytesPerSecond)
   }
 
   /// Keep the connection side of the token multiset exact. A key reserves
@@ -448,7 +448,7 @@ public final class NetPump {
     } else {
       syncConnectionMultipathToken(id, state: nil, key: nil)
     }
-    if let state { pacers[id]?.setRate(state.rate) }
+    if let state { _ = pacers.setRate(id, bytesPerSecond: state.rate) }
     if state?.outputRetry == true { egressRetry.insert(id) } else { egressRetry.remove(id) }
     if let current = state?.tcpState, let previous = states[id], previous != current {
       transitions.append((id, previous, current))
@@ -598,7 +598,7 @@ public final class NetPump {
       requestedSegmentSize > 0 && frameBytes <= 65_535 && wireBytes != nil
       ? requestedSegmentSize : 0
     let pacingBytes = UInt32(min(wireBytes ?? frameBytes, Int(UInt32.max)))
-    let notBefore = pacers[id]?.schedule(bytes: pacingBytes, now: now) ?? now
+    let notBefore = pacers.scheduleIfPresent(id, bytes: pacingBytes, now: now) ?? now
     return publish(
       NetEgress(
         connection: id, bytes: bytes, notBefore: notBefore, flow: flow,
@@ -1347,7 +1347,7 @@ public final class NetPump {
       listenerHead[port] = id
     }
     listenerTail[port] = id
-    pacers[id] = FlowPacer()
+    pacers.ensure(id)
     rearmListener(id)
     return id
   }
@@ -1381,7 +1381,7 @@ public final class NetPump {
     listenerNext.removeValue(forKey: id)
     listenerPrevious.removeValue(forKey: id)
     listeners[id] = nil
-    pacers[id] = nil
+    pacers.remove(id)
     background.remove(id)
     timers.disarm(id)
   }
@@ -1486,7 +1486,7 @@ public final class NetPump {
         signalObjects.insert(.listener(id))
         if let connectionId = table.insert(consume connection) {
           signalObjects.insert(.connection(connectionId))
-          pacers[connectionId] = FlowPacer()
+          pacers.ensure(connectionId)
           if background.contains(id) { background.insert(connectionId) }
           states[connectionId] = table.withConnection(connectionId) { $0.state }
           if automaticSessions { adoptMultipath(connectionId: connectionId) }
@@ -1817,9 +1817,7 @@ public final class NetPump {
       family: route.family, source: route.source, destination: route.destination,
       sourcePort: route.sourcePort, destinationPort: route.destinationPort,
       transportProtocol: 17)
-    var pacer = udpPacers[flow] ?? FlowPacer()
-    let notBefore = pacer.schedule(bytes: UInt32(bytes), now: now)
-    udpPacers[flow] = pacer
+    let notBefore = udpPacers.schedule(flow, bytes: UInt32(bytes), now: now)
     return (flow, notBefore)
   }
 
@@ -1831,9 +1829,7 @@ public final class NetPump {
       family: route.family, source: route.source, destination: route.destination,
       sourcePort: route.sourcePort, destinationPort: route.destinationPort,
       transportProtocol: 17)
-    var pacer = udpPacers[flow] ?? FlowPacer()
-    let notBefore = pacer.schedule(bytes: UInt32(bytes.count), now: now)
-    udpPacers[flow] = pacer
+    let notBefore = udpPacers.schedule(flow, bytes: UInt32(bytes.count), now: now)
     // A refused publication drops the datagram — legitimate UDP semantics:
     // datagrams are unreliable by contract and the caller cannot act on the
     // loss, so the encoded packet stands as the result either way.
@@ -1858,15 +1854,13 @@ public final class NetPump {
       family: route.family, source: route.source, destination: route.destination,
       sourcePort: route.sourcePort, destinationPort: route.destinationPort,
       transportProtocol: 17)
-    var pacer = udpPacers[flow] ?? FlowPacer()
     for bytes in packets {
-      let notBefore = pacer.schedule(bytes: UInt32(bytes.count), now: now)
+      let notBefore = udpPacers.schedule(flow, bytes: UInt32(bytes.count), now: now)
       // Same drop semantics as singletons: publication refusal loses the
       // segment, the train is not atomic — UDP reliability is the client's.
       _ = publish(
         NetEgress(connection: 0, bytes: bytes, notBefore: notBefore, flow: flow, background: background))
     }
-    udpPacers[flow] = pacer
     return .packets(packets)
   }
 
@@ -1939,9 +1933,7 @@ public final class NetPump {
     let flow = flowKey(
       family: source.count == 4 ? .v4 : .v6, source: source, destination: destination,
       sourcePort: sourcePort, destinationPort: destinationPort, transportProtocol: 17)
-    var pacer = udpPacers[flow] ?? FlowPacer()
-    pacer.setRate(bytesPerSecond)
-    udpPacers[flow] = pacer
+    udpPacers.setRateEnsured(flow, bytesPerSecond: bytesPerSecond)
   }
 
   // MARK: - Wire-level input pipeline
@@ -2124,9 +2116,7 @@ public final class NetPump {
       let flow = flowKey(
         family: family, source: [], destination: group, sourcePort: 0, destinationPort: 0,
         transportProtocol: family == .v4 ? 2 : 58)
-      var pacer = udpPacers[flow] ?? FlowPacer()
-      let notBefore = pacer.schedule(bytes: UInt32(packet.count), now: now)
-      udpPacers[flow] = pacer
+      let notBefore = udpPacers.schedule(flow, bytes: UInt32(packet.count), now: now)
       _ = publish(NetEgress(connection: 0, bytes: packet, notBefore: notBefore, flow: flow, background: false))
     }
   }
@@ -2181,9 +2171,7 @@ public final class NetPump {
     let flow = flowKey(
       family: v6 ? .v6 : .v4, source: source, destination: destination,
       sourcePort: 0, destinationPort: 0, transportProtocol: v6 ? 58 : 1)
-    var pacer = udpPacers[flow] ?? FlowPacer()
-    let notBefore = pacer.schedule(bytes: UInt32(bytes.count), now: now)
-    udpPacers[flow] = pacer
+    let notBefore = udpPacers.schedule(flow, bytes: UInt32(bytes.count), now: now)
     guard publish(
       NetEgress(connection: 0, bytes: bytes, notBefore: notBefore, flow: flow, background: false))
     else { return nil }
@@ -2312,9 +2300,7 @@ public final class NetPump {
       family: .v6,
       source: Array(reply[8..<24]), destination: Array(reply[24..<40]),
       sourcePort: 0, destinationPort: 0, transportProtocol: 58)
-    var pacer = udpPacers[flow] ?? FlowPacer()
-    let notBefore = pacer.schedule(bytes: UInt32(reply.count), now: now)
-    udpPacers[flow] = pacer
+    let notBefore = udpPacers.schedule(flow, bytes: UInt32(reply.count), now: now)
     _ = publish(NetEgress(connection: 0, bytes: reply, notBefore: notBefore, flow: flow, background: false))
   }
 
@@ -2385,9 +2371,7 @@ public final class NetPump {
       source: Array(reply[a0..<a0 + width]),
       destination: Array(reply[a0 + width..<a0 + width * 2]),
       sourcePort: 0, destinationPort: 0, transportProtocol: v6 ? 58 : 1)
-    var pacer = udpPacers[flow] ?? FlowPacer()
-    let notBefore = pacer.schedule(bytes: UInt32(reply.count), now: now)
-    udpPacers[flow] = pacer
+    let notBefore = udpPacers.schedule(flow, bytes: UInt32(reply.count), now: now)
     _ = publish(NetEgress(connection: 0, bytes: reply, notBefore: notBefore, flow: flow, background: false))
     return .undeliverable
   }
@@ -2599,9 +2583,7 @@ public final class NetPump {
     let flow = flowKey(
       family: family, source: source, destination: destination,
       sourcePort: 0, destinationPort: 0, transportProtocol: transportProtocol)
-    var pacer = udpPacers[flow] ?? FlowPacer()
-    let notBefore = pacer.schedule(bytes: UInt32(bytes), now: now)
-    udpPacers[flow] = pacer
+    let notBefore = udpPacers.schedule(flow, bytes: UInt32(bytes), now: now)
     return (flow, notBefore)
   }
 
@@ -2776,9 +2758,7 @@ public final class NetPump {
           family: segment.family, source: segment.destination, destination: segment.source,
           sourcePort: segment.destinationPort, destinationPort: segment.sourcePort,
           transportProtocol: 6)
-        var pacer = udpPacers[flow] ?? FlowPacer()
-        let notBefore = pacer.schedule(bytes: UInt32(reply.count), now: now)
-        udpPacers[flow] = pacer
+        let notBefore = udpPacers.schedule(flow, bytes: UInt32(reply.count), now: now)
         _ = publish(
           NetEgress(connection: 0, bytes: reply, notBefore: notBefore, flow: flow, background: false))
       }
@@ -2841,9 +2821,7 @@ public final class NetPump {
           source: Array(packet[a0 + width..<a0 + width * 2]),
           destination: Array(packet[a0..<a0 + width]),
           sourcePort: 0, destinationPort: 0, transportProtocol: proto)
-        var pacer = udpPacers[flow] ?? FlowPacer()
-        let notBefore = pacer.schedule(bytes: UInt32(reply.count), now: now)
-        udpPacers[flow] = pacer
+        let notBefore = udpPacers.schedule(flow, bytes: UInt32(reply.count), now: now)
         _ = publish(
           NetEgress(connection: 0, bytes: reply, notBefore: notBefore, flow: flow, background: false))
         return .undeliverable

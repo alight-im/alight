@@ -149,4 +149,91 @@ final class NetTests: XCTestCase {
     v6Tcp[20] = 0
     XCTAssertNil(netTransportChecksumOffsets(v6Tcp))
   }
+
+  func testTransportChecksumOffsetsCrossVlanTags() {
+    var taggedUdp = [UInt8](repeating: 0, count: 58)
+    taggedUdp[12] = 0x81
+    taggedUdp[13] = 0x00
+    taggedUdp[16] = 0x08
+    taggedUdp[17] = 0x00
+    taggedUdp[18] = 0x45
+    taggedUdp[27] = 17
+    var checksum = netTransportChecksumOffsets(taggedUdp)
+    XCTAssertEqual(checksum?.start, 38)
+    XCTAssertEqual(checksum?.offset, 6)
+
+    var doubleTagged = [UInt8](repeating: 0, count: 62)
+    doubleTagged[12] = 0x81
+    doubleTagged[13] = 0x00
+    doubleTagged[16] = 0x88
+    doubleTagged[17] = 0xa8
+    doubleTagged[20] = 0x08
+    doubleTagged[21] = 0x00
+    doubleTagged[22] = 0x45
+    doubleTagged[31] = 6
+    checksum = netTransportChecksumOffsets(doubleTagged)
+    XCTAssertEqual(checksum?.start, 42)
+    XCTAssertEqual(checksum?.offset, 16)
+
+    // A tag whose encapsulated EtherType is truncated is not an untagged
+    // Ethernet frame at the same bytes.
+    XCTAssertNil(netTransportChecksumOffsets(Array(taggedUdp.prefix(17))))
+  }
+
+  func testTransportChecksumOffsetsWalkIpv6ExtensionHeadersExactly() {
+    var hopTcp = [UInt8](repeating: 0, count: 82)
+    hopTcp[12] = 0x86
+    hopTcp[13] = 0xdd
+    hopTcp[14] = 0x60
+    hopTcp[20] = 0  // hop-by-hop options
+    hopTcp[54] = 6  // then TCP
+    hopTcp[55] = 0  // eight bytes total
+    var checksum = netTransportChecksumOffsets(hopTcp)
+    XCTAssertEqual(checksum?.start, 62)
+    XCTAssertEqual(checksum?.offset, 16)
+
+    var chainedUdp = [UInt8](repeating: 0, count: 98)
+    chainedUdp[12] = 0x86
+    chainedUdp[13] = 0xdd
+    chainedUdp[14] = 0x60
+    chainedUdp[20] = 0
+    chainedUdp[54] = 60  // destination options after hop-by-hop
+    chainedUdp[55] = 0
+    chainedUdp[62] = 17  // then UDP
+    chainedUdp[63] = 1  // sixteen bytes total
+    checksum = netTransportChecksumOffsets(chainedUdp)
+    XCTAssertEqual(checksum?.start, 78)
+    XCTAssertEqual(checksum?.offset, 6)
+
+    var ahTcp = chainedUdp
+    ahTcp[20] = 51
+    ahTcp[54] = 6
+    ahTcp[55] = 4  // AH payload length: (4 + 2) * 4 bytes
+    checksum = netTransportChecksumOffsets(ahTcp)
+    XCTAssertEqual(checksum?.start, 78)
+    XCTAssertEqual(checksum?.offset, 16)
+  }
+
+  func testTransportChecksumOffsetsRefuseIndeterminateIpv6Chains() {
+    var frame = [UInt8](repeating: 0, count: 82)
+    frame[12] = 0x86
+    frame[13] = 0xdd
+    frame[14] = 0x60
+
+    frame[20] = 44  // fragmentation hides whole-datagram checksum placement
+    XCTAssertNil(netTransportChecksumOffsets(frame))
+
+    frame[20] = 50  // ESP encrypts the following header
+    XCTAssertNil(netTransportChecksumOffsets(frame))
+
+    frame[20] = 99  // an unknown extension cannot be skipped safely
+    XCTAssertNil(netTransportChecksumOffsets(frame))
+
+    frame[20] = 0
+    XCTAssertNil(netTransportChecksumOffsets(Array(frame.prefix(55))))
+
+    frame[54] = 6
+    frame[55] = 1
+    XCTAssertNil(netTransportChecksumOffsets(Array(frame.prefix(62))))
+  }
 }

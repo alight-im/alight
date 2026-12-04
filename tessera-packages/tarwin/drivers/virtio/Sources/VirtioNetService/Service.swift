@@ -32,6 +32,101 @@ private func netAreasOverlap(_ a: UInt64, _ aBytes: UInt64, _ b: UInt64, _ bByte
   return a - b < bBytes
 }
 
+/// Logical frame bytes for checksum parsing. Reads are cached in 64-byte
+/// header chunks; scatter chunks translate their logical offsets through the
+/// vector cursor without materializing the packet. The cursor moves forward
+/// with the parser, so a long extension-header chain costs in proportion to
+/// its own bytes plus the vectors it crosses, never the payload behind them.
+private struct LogicalFrameBytes {
+  enum Storage {
+    case contiguous(base: UInt64)
+    case scatter(vectors: [NetDmaVector])
+  }
+
+  let byteCount: UInt32
+  let storage: Storage
+  private var cacheValid = false
+  private var cacheBase: UInt32 = 0
+  private var cache: [UInt8] = []
+  private var scatterVectorIndex = 0
+  private var scatterVectorStart: UInt64 = 0
+
+  init?(byteCount: UInt32, storage: Storage) {
+    if case .contiguous(let base) = storage, byteCount != 0 {
+      guard UInt64(byteCount) - 1 <= UInt64.max - base else { return nil }
+    }
+    self.byteCount = byteCount
+    self.storage = storage
+  }
+
+  mutating func byte(at offset: Int, read: (UInt64, UInt32) -> [UInt8]?) -> UInt8? {
+    guard offset >= 0, offset < Int(byteCount) else { return nil }
+    let logical = UInt32(offset)
+    if cacheValid, logical >= cacheBase {
+      let index = Int(logical - cacheBase)
+      if index < cache.count { return cache[index] }
+    }
+    let base = logical & ~UInt32(63)
+    let count = min(UInt32(64), byteCount - base)
+    guard let bytes = chunk(at: base, count: count, read: read), bytes.count == Int(count) else {
+      cacheValid = false
+      return nil
+    }
+    cacheValid = true
+    cacheBase = base
+    cache = bytes
+    return cache[Int(logical - base)]
+  }
+
+  private mutating func chunk(
+    at start: UInt32, count: UInt32, read: (UInt64, UInt32) -> [UInt8]?
+  ) -> [UInt8]? {
+    switch storage {
+    case .contiguous(let base):
+      return read(base + UInt64(start), count)
+    case .scatter(let vectors):
+      var output: [UInt8] = []
+      output.reserveCapacity(Int(count))
+      var position = UInt64(start)
+      let end = position + UInt64(count)
+      while position < end {
+        guard let located = locateVector(at: position, vectors: vectors) else { return nil }
+        let inside = position - located.logicalStart
+        let available = UInt64(located.vector.bytes) - inside
+        let take = min(available, end - position)
+        guard take <= UInt32.max, take != 0 else { return nil }
+        let length = UInt32(take)
+        guard let bytes = read(located.vector.address + inside, length), bytes.count == Int(length)
+        else { return nil }
+        output.append(contentsOf: bytes)
+        position += take
+      }
+      return output
+    }
+  }
+
+  /// Locate a logical offset in the ordered vector list. Offsets in the
+  /// checksum parser are monotonic after chunk alignment, so the retained
+  /// cursor makes repeated lookup amortized constant; a rare backward probe
+  /// resets once rather than inventing a random-access list format.
+  private mutating func locateVector(
+    at logical: UInt64, vectors: [NetDmaVector]
+  ) -> (vector: NetDmaVector, logicalStart: UInt64)? {
+    if logical < scatterVectorStart {
+      scatterVectorIndex = 0
+      scatterVectorStart = 0
+    }
+    while scatterVectorIndex < vectors.count {
+      let vector = vectors[scatterVectorIndex]
+      let end = scatterVectorStart + UInt64(vector.bytes)
+      if logical < end { return (vector, scatterVectorStart) }
+      scatterVectorStart = end
+      scatterVectorIndex += 1
+    }
+    return nil
+  }
+}
+
 /// header belongs to the driver, not to the sending process. Accept only
 /// the current interface grant and the expected direction of this queue.
 /// Scatter/gather transmit records carry the pinned vector list in
@@ -97,27 +192,19 @@ public func prepareNetFrame(
   var checksumOffset: UInt16?
   if direction == .transmit && f.offloads & 1 != 0 {
     guard transmitChecksum else { return nil }
-    let prefixBytes = min(f.bytes, 94)
-    let prefix: [UInt8]
+    var logicalBytes: LogicalFrameBytes?
     if payloadSegments == nil {
-      guard let contiguous = read(f.iova, prefixBytes), contiguous.count == prefixBytes
-      else { return nil }
-      prefix = contiguous
+      logicalBytes = LogicalFrameBytes(
+        byteCount: f.bytes, storage: .contiguous(base: f.iova))
     } else {
-      var gathered: [UInt8] = []
-      gathered.reserveCapacity(Int(prefixBytes))
-      var remaining = prefixBytes
-      for vector in vectors {
-        guard remaining != 0 else { break }
-        let take = min(remaining, vector.bytes)
-        guard let part = read(vector.address, take), part.count == take else { return nil }
-        gathered.append(contentsOf: part)
-        remaining -= take
-      }
-      guard remaining == 0 else { return nil }
-      prefix = gathered
+      logicalBytes = LogicalFrameBytes(
+        byteCount: f.bytes, storage: .scatter(vectors: vectors))
     }
-    guard let checksum = netTransportChecksumOffsets(prefix) else { return nil }
+    guard var bytes = logicalBytes else { return nil }
+    guard let checksum = netTransportChecksumOffsets(byteCount: Int(f.bytes), byteAt: {
+      bytes.byte(at: $0, read: read)
+    })
+    else { return nil }
     checksumStart = checksum.start
     checksumOffset = checksum.offset
   }
