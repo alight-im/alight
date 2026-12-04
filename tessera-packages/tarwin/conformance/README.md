@@ -156,7 +156,11 @@ the dump its guest says it wrote. `sh conformance/check-stop-guest.sh` runs `tra
 machines with LLDB attached from the host to the debug image's debugger stub
 over a PCI serial port, and holds what LLDB saw to what the guest stopped. `sh conformance/check-devices-guest.sh` runs `device.dma-isolation` and `device.interrupts` on the
 aarch64 machine with an SMMUv3 and two bus-mastering test devices (QEMU 8.0 or
-later). `sh conformance/check-gpu-guest.sh` does the same for the
+later). `sh conformance/check-device-restart-guest.sh` runs `device.restart-under-load` on the
+aarch64 machine with a virtio block function below a PCI Express root port
+and behind the SMMUv3: the driver instance is failed ten times under load
+and the kernel's teardown, function-level reset and replay keep the client
+from seeing any of it. `sh conformance/check-gpu-guest.sh` does the same for the
 §22 GPU cases and Ember on the paravirtual GPU, and `sh
 conformance/check-power-guest.sh` for the Power suite: `power.10000-cycles`,
 10,000 suspend-to-idle cycles through `TarwinPower`'s suspend path on each

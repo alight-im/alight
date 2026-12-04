@@ -177,7 +177,7 @@ public extension SplitQueue {
     for index in live.indices.dropFirst() where live[index - 1].sequence == live[index].sequence {
       return nil
     }
-    return live.map(\.cookie)
+    return live.map { $0.cookie }
   }
 
   /// Abandon the descriptor memory owned by a reset device while preserving

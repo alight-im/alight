@@ -20,6 +20,7 @@ public func guestCases() -> [GuestCase] {
   cases.append(contentsOf: gpuDoorbellCases())
   cases.append(contentsOf: powerCases())
   cases.append(contentsOf: deviceCases())
+  cases.append(contentsOf: deviceRestartCases())
   cases.append(contentsOf: bootAndUpdateCases())
   cases.append(contentsOf: systemCallCases())
   return cases

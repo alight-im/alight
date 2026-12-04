@@ -28,7 +28,7 @@ import TarwinSyscall
 
   /// Both register pages of the SMMUv3 unit. A wait is bounded by the
   /// machine's monotonic clock, counted from the write that started it.
-  private struct UnitRegisters: Smmuv3Registers {
+  struct UnitRegisters: Smmuv3Registers {
     let base: UInt64
     private var deadline: UInt64 = 0
     init(base: UInt64) { self.base = base }
@@ -50,7 +50,7 @@ import TarwinSyscall
   /// stays the unit's until the machine powers off (a running unit's tables
   /// are never handed back). The image runs with physical addresses, so an
   /// arena address is what the unit dereferences.
-  private struct StructureMemory: Smmuv3Memory {
+  struct StructureMemory: Smmuv3Memory {
     private let base: UInt64, end: UInt64
     private var next: UInt64
     private(set) var storesOutside = 0
@@ -86,7 +86,7 @@ import TarwinSyscall
   }
 
   /// One device's translation state: its domain and its stream's binding.
-  private final class Isolation {
+  final class Isolation {
     var domain: Smmuv3Domain
     var binding: Smmuv3Binding
     init(domain: consuming Smmuv3Domain, binding: consuming Smmuv3Binding) {
@@ -96,7 +96,7 @@ import TarwinSyscall
   }
 
   /// The machine's translation unit, driven through the kernel's backend.
-  private final class Translation {
+  final class Translation {
     var registers: UnitRegisters
     var memory: StructureMemory
     let unit: Smmuv3Unit

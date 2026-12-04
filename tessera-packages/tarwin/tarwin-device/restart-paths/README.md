@@ -73,8 +73,15 @@ rv64. Of `TarwinNet` it compiles the files that package's
 ## Limits
 
 - No linked kernel composes this yet; the tests drive the restart table
-  and real queues on the host.
+  and real queues on the host. On the aarch64 QEMU machine the conformance
+  guest composes the block path with the registry, an SMMUv3 domain, the
+  PCI function-level reset and the virtio block driver against QEMU's
+  virtio-blk function (`device.restart-under-load`,
+  `conformance/check-device-restart-guest.sh`); the driver instance there
+  is an object of the image, not a process. The network path has no
+  on-target run.
 - The 500 ms and 1 s budgets are checked against the machine's clock by
-  the restart table; no restart has been timed on hardware.
+  the restart table; restarts have been timed on the QEMU machine only,
+  not on hardware.
 - Display, audio and input restart (budgets in `DeviceRestartBudget`) have
   no path kind here; their gap is the stream signal of step 4.
