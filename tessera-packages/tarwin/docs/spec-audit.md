@@ -1738,6 +1738,43 @@ and 12928 that touches `tessera-packages/tarwin/`; the changes of
 no text of the specification was changed. Main stood at 12928 in this
 workspace when the round was written.
 
+Audited at main sequence 12990 (round 83). The round folds the Tarwin
+changes of 12929 to 12990 and audits the central decision record by
+row identifier. Folded: 12947 (the DeviceRoot inventory reconciled
+into DeviceKit, `DeviceRootMirror.swift`; section 19), 12948 (the
+whole-link register checks run on x64 and rv64 in the kernel build —
+section 8.1 rule 2's general-purpose-registers-only rule proven from
+the linked image), 12950 and 12962 (the loader's late TLS
+initialization scaled; section 7 — the same change landed twice, see
+the defect below), 12956 (the probe landing-pad audit proves the
+exact indirectly callable surface, PR-053; section 27.4 rule 1), 12969
+(watchdog entries exercised in the live panic probe; sections 30 and
+34), 12980 (the update HTTP train source fuzzed for fragmentation,
+truncation and faults, UP-040; sections 29 and 34), 12983 (encrypted
+swap frames authenticated, `swapAuthenticationTag` in `Swap.swift` —
+section 13.7 requires encryption with a per-boot ephemeral key and
+the implementation adds authentication of the ciphertext; section
+13) and 12986 (work-interval execution slices observed,
+`WorkIntervalAccountingMachine.swift`; section 12.4). The
+specification is unchanged by hash against 12853. The central
+decision-record audit, run by row identifier over the file at this
+sequence, found five duplicated identifiers, a defect class this
+file's rounds have so far recorded only as dropped rows: AR-045 and
+SY-001 each head two different decisions (AR-045: the aarch64 memory
+routines and the rv64 entry clearing sstatus.SUM; SY-001: lock-order
+release in reverse nesting order and reader-writer-lock owner
+inheritance — in each pair one decision has lost its distinct
+identity), and SY-005, EX-106 and LD-148 are byte-identical rows
+present twice. SY-001, SY-005, EX-106 and the AR-045 collision were
+already in the file at 12853; the LD-148 duplication is new this
+round and its timing matches the double landing of one changeset as
+12950 (resolved) and 12962 (merged). The rows LD-148, added once in
+themselves, are not lost; the count check of round 82 did not see the
+duplications because it compared sorted lists with their duplicates.
+No status word changed and no text of the specification was changed.
+No test was run; this round is a record audit by script. Main stood
+at 12990 in this workspace when the round was written.
+
 Line numbers
 are those of the sequence at which an entry was written. Method: every section of the specification
 was read, then each clause was searched for, ignoring letter case, in the

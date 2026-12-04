@@ -660,6 +660,167 @@ final class PersistentMemory: DeviceHost, PersistentMemoryHost, @unchecked Senda
 
   func finishFlush() -> PmemFlushCompletion? { flushes.finish() }
 
+  // A snapshot's copy of the memory (§24.4, VM-069). Capture and revert
+  // are called with the machine stopped or before it first runs: the guest
+  // is not writing the shared pages during either one.
+
+  private static let chunk = 1 << 20
+
+  private func readBacking(offset: UInt64, count: Int) -> [UInt8]? {
+    var bytes = [UInt8](repeating: 0, count: count)
+    let whole = bytes.withUnsafeMutableBytes { raw in
+      var done = 0
+      while done < raw.count {
+        let got = pread(
+          descriptor, raw.baseAddress! + done, raw.count - done, off_t(offset) + off_t(done))
+        if got < 0 && errno == EINTR { continue }
+        guard got > 0 else { return false }
+        done += got
+      }
+      return true
+    }
+    return whole ? bytes : nil
+  }
+
+  private func writeBacking(offset: UInt64, bytes: [UInt8]) -> Bool {
+    bytes.withUnsafeBytes { raw in
+      var done = 0
+      while done < raw.count {
+        let written = pwrite(
+          descriptor, raw.baseAddress! + done, raw.count - done, off_t(offset) + off_t(done))
+        if written < 0 && errno == EINTR { continue }
+        guard written > 0 else { return false }
+        done += written
+      }
+      return true
+    }
+  }
+
+  private func writeZeroes(offset: UInt64, count: UInt64) -> Bool {
+    var position = offset
+    while position < offset + count {
+      let length = Int(min(UInt64(Self.chunk), offset + count - position))
+      guard writeBacking(offset: position, bytes: [UInt8](repeating: 0, count: length))
+      else { return false }
+      position += UInt64(length)
+    }
+    return true
+  }
+
+  /// Zero one data extent, by the file system where it can and by writing
+  /// zeroes where it cannot.
+  private func zeroData(offset: UInt64, count: UInt64) -> Bool {
+    var zeroed = false
+    while true {
+      if punchHole(descriptor, 0x11, off_t(offset), off_t(count)) == 0 {
+        zeroed = true
+        break
+      }
+      if errno != EINTR { break }
+    }
+    return zeroed || writeZeroes(offset: offset, count: count)
+  }
+
+  /// Make a range of the backing read as zero while leaving every page of
+  /// the file safe for the shared memory mapping to touch. Only its data
+  /// extents are zeroed: holes already read as the zeroes the range needs,
+  /// so reverting a sparse memory never costs the backing's whole size.
+  private func zeroBacking(offset: UInt64, count: UInt64) -> Bool {
+    guard count != 0 else { return true }
+    let end = offset + count
+    var position = offset
+    while position < end {
+      let data = lseek(descriptor, off_t(position), 3)  // SEEK_DATA
+      if data < 0 {
+        if errno == ENXIO { return true }
+        // A file system that cannot say what is data gets the conservative
+        // answer: all of the rest may have to be made zero.
+        return zeroData(offset: position, count: end - position)
+      }
+      let start = UInt64(data)
+      if start >= end { return true }
+      let hole = lseek(descriptor, data, 4)  // SEEK_HOLE
+      let dataEnd = hole > data ? min(end, UInt64(hole)) : end
+      guard zeroData(offset: start, count: dataEnd - start) else { return false }
+      position = dataEnd
+    }
+    return true
+  }
+
+  /// Put what the memory holds into `volume` as the new file `name`: the
+  /// file system's clone where it has one, and otherwise a copy of the
+  /// backing's data, its holes left holes.
+  func capture(into volume: any TvmmSnapshotVolume, as name: String) -> Bool {
+    let length = persistentMemory.length
+    if let directory = volume as? LinuxSnapshotDirectory,
+      directory.clone(descriptor: descriptor, as: name)
+    {
+      return volume.size(name) == length
+    }
+    guard volume.create(name), volume.resize(name, bytes: length) else { return false }
+    var position: UInt64 = 0
+    while position < length {
+      var end = length
+      let data = lseek(descriptor, off_t(position), 3)  // SEEK_DATA
+      if data >= 0 {
+        position = UInt64(data)
+        let hole = lseek(descriptor, data, 4)  // SEEK_HOLE
+        if hole > data { end = min(length, UInt64(hole)) }
+      } else if errno == ENXIO {
+        break
+      }
+      while position < end {
+        let count = Int(min(UInt64(Self.chunk), end - position))
+        guard let bytes = readBacking(offset: position, count: count) else { return false }
+        if bytes.contains(where: { $0 != 0 }) {
+          guard volume.write(name, offset: position, bytes) else { return false }
+        }
+        position += UInt64(count)
+      }
+    }
+    return true
+  }
+
+  /// Make the memory hold what `volume`'s file `name` holds, which is a
+  /// capture of a memory of this size. False for any other file, with the
+  /// memory untouched, and when the memory cannot be written, with its
+  /// content then undefined.
+  func revert(from volume: any TvmmSnapshotVolume, name: String) -> Bool {
+    let length = persistentMemory.length
+    guard volume.size(name) == length else { return false }
+    if let directory = volume as? LinuxSnapshotDirectory,
+      directory.clone(name, onto: descriptor)
+    {
+      return true
+    }
+    let directory = volume as? LinuxSnapshotDirectory
+    var position: UInt64 = 0
+    while position < length {
+      var end = length
+      if let directory {
+        guard let run = directory.data(in: name, from: position) else {
+          return zeroBacking(offset: position, count: length - position)
+        }
+        if run.start > position {
+          guard zeroBacking(offset: position, count: run.start - position) else { return false }
+          position = run.start
+        }
+        end = min(length, run.end)
+      }
+      while position < end {
+        let count = Int(min(UInt64(Self.chunk), end - position))
+        guard let bytes = volume.read(name, offset: position, count: count) else { return false }
+        if bytes.contains(where: { $0 != 0 }) {
+          guard writeBacking(offset: position, bytes: bytes) else { return false }
+        } else {
+          guard zeroBacking(offset: position, count: UInt64(count)) else { return false }
+        }
+        position += UInt64(count)
+      }
+    }
+    return true
+  }
+
   func schedule() {
     lane.later { [weak self] in _ = self?.device?.resume() }
   }

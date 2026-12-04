@@ -188,6 +188,20 @@
     return true
   }
 
+  /// The context of the thread already running on this CPU. These boot
+  /// paths activate no CET-style token over the thread's own dynamic shadow
+  /// storage before initialization, so the ordinary first-context form is
+  /// exact here; the first switch away still replaces the shadow field with
+  /// the live suspended state.
+  func archInitializeRunningContext(
+    _ context: UInt64, stackTop: UInt64, entry: UInt64, argument: UInt64, shadowBase: UInt64,
+    shadowEnd: UInt64
+  ) -> Bool {
+    archInitializeContext(
+      context, stackTop: stackTop, entry: entry, argument: argument,
+      shadowBase: shadowBase, shadowEnd: shadowEnd)
+  }
+
   func archPublishThreadStackTop(_ stackTop: UInt64) -> Bool {
     rv64PublishThreadStackTop(stackTop)
   }

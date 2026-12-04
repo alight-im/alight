@@ -269,6 +269,14 @@ public func payloadMain(
     info.height = UInt32(framebuffer.mode.height)
     info.stride = UInt32(framebuffer.mode.stride)
     info.format = framebuffer.mode.format
+    if let pixels = UnsafeMutableRawPointer(bitPattern: UInt(framebuffer.base)) {
+      // Section 6.6, decision BO-091: the static splash is already on the
+      // panel while the boot set is verified and measured.
+      _ = drawBootSplash(
+        mapped: UnsafeMutableRawBufferPointer(
+          start: pixels, count: framebuffer.mode.byteCount),
+        mode: framebuffer.mode)
+    }
   }
   // The kernel receives a copy of the chain's tree in loader memory, with
   // room behind it for the boot set's device-tree overlays (section 6.3).

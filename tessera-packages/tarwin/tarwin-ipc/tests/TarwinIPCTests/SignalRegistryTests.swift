@@ -228,6 +228,7 @@ final class SignalRegistryTests: XCTestCase {
       XCTAssertNotNil(packet)
       XCTAssertEqual(packet?.result0, 1)
       XCTAssertEqual(packet?.key, 5)
+      XCTAssertNil(op)
     }
   }
 
@@ -294,7 +295,7 @@ final class SignalRegistryTests: XCTestCase {
       XCTAssertNil(registry.lookup(f.headers[0].koid))
       XCTAssertNotNil(registry.lookup(f.headers[2].koid))
       var sawCancel = false
-      while let packet = f.ports.port.take { _ in } {
+      while let packet = f.ports.port.take(rearm: { _ in }) {
         if packet.error == 26 { sawCancel = true }
       }
       XCTAssertTrue(sawCancel)

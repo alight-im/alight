@@ -146,10 +146,16 @@ func runTakesASnapshotDirectoryAndASnapshotToStartFrom() throws {
   for extra in [
     ["--pmem"], ["--pmem", "/p"], ["--pmem", "=32"], ["--pmem", "/p=0"],
     ["--pmem", "/p=x"], ["--pmem", "/p=1048577"],
-    ["--pmem", "/p=32", "--snapshots", "/s"],
   ] {
     #expect(throws: UsageError.self) { try parseCommandLine(base + extra) }
   }
+  guard case .run(let persistentSnapshots) = try parseCommandLine(
+    base + ["--pmem", "/p=32", "--snapshots", "/s"])
+  else {
+    Issue.record("not a run")
+    return
+  }
+  #expect(persistentSnapshots.snapshots?.path == "/s" && persistentSnapshots.persistentMemory != nil)
   // A snapshot to start from needs the directory it is in, and a number.
   for extra in [["--restore", "7"], ["--snapshots", "/s", "--restore", "0"],
     ["--snapshots", "/s", "--restore", "x"]]

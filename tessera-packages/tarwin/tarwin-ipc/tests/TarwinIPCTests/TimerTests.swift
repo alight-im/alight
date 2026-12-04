@@ -425,7 +425,7 @@ final class TimerTests: XCTestCase {
     // Fill the slab: four user packets plus two repeating reservations of two
     // slots each. The next arming must fail with a limit error and leave no
     // partial state behind.
-    var user = PortPacket()
+    let user = PortPacket()
     for _ in 0..<4 { XCTAssertTrue(f.queue.post(user)) }
     XCTAssertEqual(f.invoke(&calls, TarwinCall.timerSetPeriodic, [timer, 1100, 10, 0, 0, port, 1]).status, 0)
     XCTAssertEqual(f.invoke(&calls, TarwinCall.timerSetPeriodic, [second, 1100, 10, 0, 0, port, 2]).status, 0)

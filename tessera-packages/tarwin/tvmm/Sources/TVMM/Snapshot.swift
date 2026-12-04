@@ -4,7 +4,9 @@
 // CPU and device state as a canonical state-frame stream, and a manifest
 // written last, whose atomic rename is the commit. A machine with disks the
 // guest can write has one more file for each: the disk's content at the
-// same stopped instant (VM-047). An incremental snapshot
+// same stopped instant (VM-047). A machine with virtio-pmem has one more
+// file for that memory, which is machine memory rather than a disk (VM-069).
+// An incremental snapshot
 // starts as a TRFS clone of its parent's memory image and rewrites only the
 // pages dirtied since; the clone shares every other extent, so no snapshot
 // depends on another one continuing to exist.
@@ -141,16 +143,21 @@ public struct TvmmSnapshotSource {
   public var deviceState: (Int) -> [UInt8]?
   /// Put what disk `index` holds into the volume as the new file `name`.
   public var captureDisk: (_ index: Int, _ name: String) -> Bool
+  /// Put the persistent memory's bytes into the volume as the new file
+  /// `name`. Called only for a machine whose shape has the pmem device.
+  public var capturePersistentMemory: (_ name: String) -> Bool
 
   public init(
     readMemory: @escaping (UInt64, Int) -> [UInt8]?, cpuState: @escaping (Int) -> [UInt8]?,
     deviceState: @escaping (Int) -> [UInt8]?,
-    captureDisk: @escaping (Int, String) -> Bool = { _, _ in false }
+    captureDisk: @escaping (Int, String) -> Bool = { _, _ in false },
+    capturePersistentMemory: @escaping (String) -> Bool = { _ in false }
   ) {
     self.readMemory = readMemory
     self.cpuState = cpuState
     self.deviceState = deviceState
     self.captureDisk = captureDisk
+    self.capturePersistentMemory = capturePersistentMemory
   }
 }
 
@@ -162,16 +169,21 @@ public struct TvmmSnapshotTarget {
   public var applyDevice: (_ index: Int, _ state: [UInt8]) -> Bool
   /// Make disk `index` hold what the volume's file `name` holds.
   public var applyDisk: (_ index: Int, _ name: String) -> Bool
+  /// Make the persistent memory hold what the volume's file `name` holds.
+  /// Called only for a machine whose shape has the pmem device.
+  public var applyPersistentMemory: (_ name: String) -> Bool
 
   public init(
     writeMemory: @escaping (UInt64, [UInt8]) -> Bool,
     applyCpu: @escaping (Int, [UInt8]) -> Bool, applyDevice: @escaping (Int, [UInt8]) -> Bool,
-    applyDisk: @escaping (Int, String) -> Bool = { _, _ in false }
+    applyDisk: @escaping (Int, String) -> Bool = { _, _ in false },
+    applyPersistentMemory: @escaping (String) -> Bool = { _ in false }
   ) {
     self.writeMemory = writeMemory
     self.applyCpu = applyCpu
     self.applyDevice = applyDevice
     self.applyDisk = applyDisk
+    self.applyPersistentMemory = applyPersistentMemory
   }
 }
 
@@ -193,6 +205,13 @@ public struct TvmmSnapshotStore {
   static func diskName(_ identifier: UInt64, _ index: Int) -> String {
     stem(identifier) + ".disk" + String(index)
   }
+  static func persistentMemoryName(_ identifier: UInt64) -> String {
+    stem(identifier) + ".pmem"
+  }
+  /// The fixed PCI slot of the virtio-pmem flush device in tvmm's machine
+  /// shape (VM-068). Its presence in `requiredDevices` is what makes the
+  /// memory file part of the snapshot format.
+  private static let persistentMemoryBit = UInt64(1) << UInt64(VirtioPmem.fixedPCISlot)
   /// The set bits of a disk mask, lowest first.
   private static func each(_ disks: UInt64, _ body: (Int) -> Bool) -> Bool {
     var bits = disks
@@ -234,6 +253,7 @@ public struct TvmmSnapshotStore {
   private func abandon(_ identifier: UInt64, disks: UInt64) {
     _ = volume.remove(Self.pendingName(identifier))
     _ = Self.each(disks) { volume.remove(Self.diskName(identifier, $0)) }
+    _ = volume.remove(Self.persistentMemoryName(identifier))
     _ = volume.remove(Self.stateName(identifier))
     _ = volume.remove(Self.memoryName(identifier))
   }
@@ -378,6 +398,14 @@ public struct TvmmSnapshotStore {
     }
     guard disksTaken else { return .failure(diskFailure ?? .volume) }
 
+    // Persistent memory is memory, not a disk, but it is outside the RAM
+    // image and has the same stopped-instant capture boundary (VM-069).
+    if shape.requiredDevices & Self.persistentMemoryBit != 0 {
+      let name = Self.persistentMemoryName(identifier)
+      guard source.capturePersistentMemory(name) else { return .failure(.machine) }
+      guard volume.size(name) != nil, volume.synchronize(name) else { return .failure(.volume) }
+    }
+
     let manifest = TvmmSnapshotManifest(
       identifier: identifier, parent: parent, shape: shape, stateBytes: offset,
       stateDigest: digest.finish())
@@ -448,6 +476,10 @@ public struct TvmmSnapshotStore {
     guard volume.size(memory) == shape.memoryBytes else { return .failure(.corrupt) }
     guard Self.each(found.shape.disks, { volume.size(Self.diskName(identifier, $0)) != nil })
     else { return .failure(.corrupt) }
+    let hasPersistentMemory = found.shape.requiredDevices & Self.persistentMemoryBit != 0
+    if hasPersistentMemory {
+      guard volume.size(Self.persistentMemoryName(identifier)) != nil else { return .failure(.corrupt) }
+    }
     if let error = state(found, apply: nil) { return .failure(error) }
 
     let chunk = UInt64(max(shape.pageBytes, Int(MigrationWireLimit.bytes)))
@@ -461,6 +493,13 @@ public struct TvmmSnapshotStore {
         return .failure(.machine)
       }
       offset += UInt64(count)
+    }
+    // The memory is in place before any restored device state can make
+    // its flush queue live again.
+    if hasPersistentMemory {
+      guard target.applyPersistentMemory(Self.persistentMemoryName(identifier)) else {
+        return .failure(.machine)
+      }
     }
     let error = state(found) { content in
       switch content {

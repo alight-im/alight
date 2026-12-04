@@ -74,7 +74,7 @@ final class OperationScaleBenchmarkTests: XCTestCase {
     let batch = 500
     var batchTimes: [UInt64] = []
     var failures = 0
-    var message = [UInt8](repeating: 0x33, count: 64)
+    let message = [UInt8](repeating: 0x33, count: 64)
     var output = [UInt8](repeating: 0, count: 64)
     message.withUnsafeBytes { messageBytes in
       output.withUnsafeMutableBytes { outputBytes in

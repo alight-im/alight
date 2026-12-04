@@ -281,13 +281,14 @@ enum HostMachine {
   static var pciMemory: GuestAperture { .init(base: 0xe010_0000, length: 0x0ff0_0000) }
   static let queueSize: UInt16 = 256
   /// The clock has slot 0; the console slot 1. Disks, then folders, then
-  /// input devices take slots 2…27; the socket device, the balloon, the
-  /// entropy device and the network device have the last four.
+  /// input devices take slots 2…26; slot 27 is persistent memory's whether
+  /// one is present or not, and the socket device, the balloon, the entropy
+  /// device and the network device have the last four.
   static let clockSlot = 0
   /// The directly addressed persistent memory starts above every other
   /// machine aperture, at 1 TiB; slot 27 is its flush device's.
   static let persistentMemoryBase: UInt64 = 1 << 40
-  static let persistentMemorySlot = 27
+  static let persistentMemorySlot = VirtioPmem.fixedPCISlot
   static let socketSlot = 28
   static let balloonSlot = 29
   static let entropySlot = 30
@@ -317,8 +318,10 @@ enum HostMachine {
     guard Set(kinds).count == kinds.count else {
       return .failure(.configuration("an input device of each kind at most"))
     }
-    let lastDynamicSlot = configuration.persistentMemory == nil
-      ? socketSlot : persistentMemorySlot
+    // Slot 27 stays persistent memory's even in a machine without one, so
+    // that bit of a snapshot shape's required devices never names an ordinary
+    // dynamic device (VM-069).
+    let lastDynamicSlot = persistentMemorySlot
     guard
       configuration.disks.count + configuration.folders.count + kinds.count <= lastDynamicSlot - 2
     else {
@@ -328,10 +331,9 @@ enum HostMachine {
     if let backing = configuration.persistentMemory {
       // The direct aperture begins at 1 TiB and, with the machine's
       // 48-bit guest physical addresses, may be as large as 1 TiB.
-      guard backing.bytes != 0, backing.bytes % 4096 == 0, backing.bytes <= 1 << 40,
-        configuration.restore == nil
+      guard backing.bytes != 0, backing.bytes % 4096 == 0, backing.bytes <= 1 << 40
       else {
-        return .failure(.configuration("persistent memory is 4 KiB-aligned, at most 1 TiB, and not restored"))
+        return .failure(.configuration("persistent memory is 4 KiB-aligned and at most 1 TiB"))
       }
     }
     for (index, folder) in configuration.folders.enumerated() {
@@ -747,6 +749,9 @@ enum HostMachine {
         },
         applyDisk: { index, name in
           index < disks.count && disks[index].revert(from: restore.volume, name: name)
+        },
+        applyPersistentMemory: { name in
+          persistent?.revert(from: restore.volume, name: name) ?? false
         })
       let store = TvmmSnapshotStore(volume: restore.volume)
       if case .failure(let error) = store.restore(
@@ -922,11 +927,7 @@ enum HostMachine {
         ) { () -> Result<TvmmSnapshotManifest, TvmmSnapshotError> in
           // Stopped: every vCPU is out of the guest and settled, the
           // devices complete their requests inside the calls that made
-          // them, and nothing else is on the lane. A persistent-memory
-          // file is machine memory outside the RAM image; until the
-          // snapshot format carries it, the machine truthfully refuses
-          // capture rather than writing an incomplete state (VM-068).
-          guard persistent == nil else { return .failure(.machine) }
+          // them, and nothing else is on the lane.
           let cpus = added.present
           guard let shape = shapeOf(cpus: cpus) else { return .failure(.machine) }
           var checkpoint = Checkpoint(
@@ -976,6 +977,9 @@ enum HostMachine {
             },
             captureDisk: { index, name in
               index < disks.count && disks[index].capture(into: volume, as: name)
+            },
+            capturePersistentMemory: { name in
+              persistent?.capture(into: volume, as: name) ?? false
             })
           let taken = TvmmSnapshotStore(volume: volume).capture(
             identifier: identifier, shape: shape, parent: parent,

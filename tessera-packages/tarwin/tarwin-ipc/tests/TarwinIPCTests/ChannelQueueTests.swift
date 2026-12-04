@@ -133,7 +133,6 @@ final class ChannelQueueTests: XCTestCase {
       XCTAssertEqual(cpu.select(now: 0), 2)
 
       var pending: DirectServiceCall<BootstrapCPU>?
-      let noNames = UnsafeBufferPointer<UInt64>(start: nil, count: 0)
       pending = q.directCall(
         service: service, from: .a, waiting: wait, transaction: 7, deadline: 20, now: 1, cpu: &cpu,
         message: wireRequestMessage(7, byteCount: 64, fill: 29), replyTo: area(0, pair.src),
@@ -439,8 +438,6 @@ final class ChannelQueueTests: XCTestCase {
       XCTAssertNil(q.peek(at: .a))
       XCTAssertEqual(cpu.running, 2)
       XCTAssertFalse(call.cancel(peerClosed: true, now: 10, cpu: &cpu))
-      let empty = ServiceMessage(
-        bytes: .init(start: nil, count: 0), names: .init(start: nil, count: 0))
       for (n, terminal) in [ServiceState.timedOut, .cancelled, .peerClosed].enumerated() {
         let now = UInt64(20 + 4 * n)
         XCTAssertTrue(cpu.sleepRunning(now: now))
@@ -528,9 +525,6 @@ final class ChannelQueueTests: XCTestCase {
       XCTAssertEqual(cpu.waitedService, service.service)
       XCTAssertTrue(cpu.wake(2, now: 0))
       XCTAssertEqual(cpu.select(now: 0), 2)
-      let emptyBytes = UnsafeRawBufferPointer(start: nil, count: 0)
-      let emptyNames = UnsafeBufferPointer<UInt64>(start: nil, count: 0)
-      let empty = ServiceMessage(bytes: emptyBytes, names: emptyNames)
       XCTAssertTrue(
         q.directCall(
           service: service, from: .b, waiting: wait, transaction: 1, deadline: .max, now: 1,

@@ -47,11 +47,13 @@ line can still override: `Toolchain`, `SDK`, `Scheme`, `Configuration`,
 config's `KiOSTree`, or a `kios/` beside the package or any ancestor —
 and `kcode kios build --out <path>` builds every `K*` package and
 collects its `.swiftmodule`s into `<sdk>/usr/lib/kios` (writing an
-`SDKSettings.klist` when the SDK has none). A `--destination` cross
-build writes its module set to a child named by its target triple, so
-one SDK can carry every platform's modules at once. The output is an
-SDK `--sdk`/`-sdk` compiles against immediately, modules and aliases
-included.
+`SDKSettings.klist` when the SDK has none). C targets' public header
+trees and module maps go into the module set's `ClangModules` directory,
+so a later compile can resolve the Clang modules the Swift modules
+import. A `--destination` cross build writes its module set to a child
+named by its target triple, so one SDK can carry every platform's modules
+at once. The output is an SDK `--sdk`/`-sdk` compiles against
+immediately, modules and aliases included.
 
 ```sh
 kcode kios path                      # where the tree resolves from here

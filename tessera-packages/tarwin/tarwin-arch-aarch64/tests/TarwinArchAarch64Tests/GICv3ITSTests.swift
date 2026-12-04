@@ -47,6 +47,61 @@ private func itsTyper(
   #expect(!narrowCaps.collectionFits(16))
 }
 
+@Test func gicv41DirectInjectionEvidenceIsMachineWideAndFailClosed() {
+  // VIL clear means the architectural full sixteen-bit vPE identifier space.
+  let full = ArmGICDistributorTyper2(rawValue: 0)
+  #expect(!full.vpeIdentifierWidthLimited)
+  #expect(full.vpeIdentifierBits == 16)
+  // VIL set makes VID (bits [4:0], already in place) width−1.
+  let narrow = ArmGICDistributorTyper2(rawValue: 1 << 7 | 7)
+  #expect(narrow.vpeIdentifierWidthLimited)
+  #expect(narrow.vpeIdentifierBits == 8)
+  #expect(ArmGICDistributorTyper2(rawValue: 1 << 7 | 15).vpeIdentifierBits == 16)
+  // The vPE command field is sixteen bits; evidence claiming more is malformed,
+  // not a wider identifier space.
+  #expect(ArmGICDistributorTyper2(rawValue: 1 << 7 | 16).vpeIdentifierBits == nil)
+  #expect(ArmGICDistributorTyper2(rawValue: 1 << 7 | 31).vpeIdentifierBits == nil)
+
+  func evidence(
+    its: UInt64, redistributor: UInt64, distributor: UInt32
+  ) -> ArmGICv41DirectInjectionCapabilities? {
+    ArmGICv41DirectInjectionCapabilities(
+      itsTyper: ArmGICITSTyper(rawValue: its),
+      distributorTyper2: ArmGICDistributorTyper2(rawValue: distributor),
+      redistributorTyperIntersection: ArmGICRedistributorTyper(rawValue: redistributor))
+  }
+  let virtualITS = UInt64(1) << 1
+  let vmovp = UInt64(1) << 37
+  let vmapp = UInt64(1) << 40
+  let virtualRD = UInt64(1) << 1
+  let rvpeid = UInt64(1) << 7
+
+  let singleMove = evidence(
+    its: virtualITS | vmovp | vmapp, redistributor: virtualRD | rvpeid,
+    distributor: narrow.rawValue)
+  #expect(singleMove != nil)
+  #expect(singleMove?.vpeIdentifierBits == 8)
+  #expect(singleMove?.vpeIdentifierLimit == 256)
+  #expect(singleMove?.vpeIdentifierFits(255) == true)
+  #expect(singleMove?.vpeIdentifierFits(256) == false)
+  #expect(singleMove?.hasSingleVMOVPCommand == true)
+
+  // Without VMOVP the architecture still has direct injection; movement uses
+  // the multi-ITS list serialization rather than one command.
+  let listMove = evidence(
+    its: virtualITS | vmapp, redistributor: virtualRD | rvpeid,
+    distributor: narrow.rawValue)
+  #expect(listMove?.hasSingleVMOVPCommand == false)
+
+  // Every architectural leg is mandatory evidence: virtual LPIs and VMAPP at
+  // the ITS, virtual LPIs and RVPEID at every redistributor, and a valid width.
+  #expect(evidence(its: vmovp | vmapp, redistributor: virtualRD | rvpeid, distributor: narrow.rawValue) == nil)
+  #expect(evidence(its: virtualITS | vmovp, redistributor: virtualRD | rvpeid, distributor: narrow.rawValue) == nil)
+  #expect(evidence(its: virtualITS | vmovp | vmapp, redistributor: rvpeid, distributor: narrow.rawValue) == nil)
+  #expect(evidence(its: virtualITS | vmovp | vmapp, redistributor: virtualRD, distributor: narrow.rawValue) == nil)
+  #expect(evidence(its: virtualITS | vmovp | vmapp, redistributor: virtualRD | rvpeid, distributor: 1 << 7 | 16) == nil)
+}
+
 @Test func itsMapCollectionEncodesExactPhysicalTarget() {
   let caps = ArmGICITSCapabilities(typer: itsTyper())!
   let command = ArmITSCommand.validatedMapCollection(

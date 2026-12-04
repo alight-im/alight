@@ -73,6 +73,51 @@ public struct ArmGICITSCapabilities: Equatable, Sendable {
   }
 }
 
+/// Machine evidence for GICv4.1 direct injection of assigned-device MSIs.
+/// This is only the architecture package's fail-closed capability boundary:
+/// vPE allocation, command serialization, table placement and vCPU residency
+/// remain hypervisor-composition policy. `redistributorTyperIntersection`
+/// must be the AND-reduction of the capability bits over every redistributor
+/// that can run a vCPU; one CPU without virtual-LPI or RVPEID support makes
+/// direct injection unavailable machine-wide.
+public struct ArmGICv41DirectInjectionCapabilities: Equatable, Sendable {
+  /// Implemented vPE identifier width in bits, bounded by the architectural
+  /// sixteen-bit command field.
+  public let vpeIdentifierBits: UInt8
+  /// GITS_TYPER.VMOVP. When absent the architecture's multi-ITS list form is
+  /// the movement discipline; this bit is evidence about serialization, not a
+  /// separate direct-injection feature.
+  public let hasSingleVMOVPCommand: Bool
+
+  @_semantics("tarwin.context.any")
+  public init?(
+    itsTyper: ArmGICITSTyper,
+    distributorTyper2: ArmGICDistributorTyper2,
+    redistributorTyperIntersection: ArmGICRedistributorTyper
+  ) {
+    guard itsTyper.supportsVirtualLPIs,
+      itsTyper.supportsVMAPP,
+      redistributorTyperIntersection.supportsVirtualLPIs,
+      redistributorTyperIntersection.reportsRVPEID,
+      let bits = distributorTyper2.vpeIdentifierBits
+    else { return nil }
+    vpeIdentifierBits = bits
+    hasSingleVMOVPCommand = itsTyper.supportsVMOVP
+  }
+
+  /// One past the largest representable vPE identifier. The width is at most
+  /// sixteen bits, so this never overflows a 32-bit word.
+  @_semantics("tarwin.context.any")
+  public var vpeIdentifierLimit: UInt32 {
+    UInt32(1) << UInt32(vpeIdentifierBits)
+  }
+
+  @_semantics("tarwin.context.any")
+  public func vpeIdentifierFits(_ identifier: UInt16) -> Bool {
+    UInt32(identifier) < vpeIdentifierLimit
+  }
+}
+
 // MARK: - Target forms
 
 /// A MAPC/SYNC/MOVALL target redistributor. The two forms are architecturally
