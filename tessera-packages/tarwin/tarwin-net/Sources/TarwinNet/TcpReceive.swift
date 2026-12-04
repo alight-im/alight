@@ -276,6 +276,20 @@ public struct TcpReassembly {
     return n
   }
 
+  /// Run `body` over up to `upTo` in-order bytes where they lie, without
+  /// taking them: the second piece is empty unless they cross the ring's end.
+  public func withReadable<R>(
+    upTo: Int, ring: UnsafeRawBufferPointer, _ body: (PacketBytes, PacketBytes) -> R
+  ) -> R {
+    precondition(ring.count >= capacity, "receive storage shorter than the stream's")
+    let n = max(0, min(upTo, ready))
+    let first = min(n, capacity - head)
+    // Invariant: `head < capacity <= ring.count`; both pieces lie in the ring.
+    return body(
+      PacketBytes(UnsafeRawBufferPointer(rebasing: ring[head..<head + first])),
+      PacketBytes(UnsafeRawBufferPointer(rebasing: ring[0..<n - first])))
+  }
+
   /// Hand up to `upTo` in-order bytes to `copy`, in at most two pieces, and
   /// take each piece it accepts. The advertised right edge advances only by
   /// bytes actually accepted: if the second piece is refused the first

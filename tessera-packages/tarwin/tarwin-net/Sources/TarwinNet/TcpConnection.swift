@@ -477,7 +477,7 @@ public struct TcpConnection: ~Copyable {
     lastInput = now
     cubic = CubicControl(initialSegments: 2)!
     if peer.fastOpenAcceptedBytes > 0 {
-      rx.acceptInitialContiguous(Array(peer.payload.prefix(peer.fastOpenAcceptedBytes)))
+      rx.acceptInitialContiguous(peer.payload, count: peer.fastOpenAcceptedBytes)
       fastOpenReceiveRemaining = peer.fastOpenAcceptedBytes
     }
     lastAckSent = rx.acknowledgement.next
@@ -496,9 +496,12 @@ public struct TcpConnection: ~Copyable {
   public var endOfInput: Bool { readShut || rx.atEnd }
   var inputFinished: Bool { readShut || rx.finished }
   var inputLimit: Int { rx.capacity }
-  func peek(upTo: Int, copy: (ArraySlice<UInt8>) -> Void) -> Int {
+  /// Show up to `upTo` in-order bytes to `copy` where they lie, in at most
+  /// two pieces, without taking them.
+  @_disfavoredOverload
+  func peek(upTo: Int, copy: (PacketBytes) -> Void) -> Int {
     guard state != .reset, state != .timedOut else { return 0 }
-    return rx.peek(upTo: upTo, copy: copy)
+    return rx.peek(upTo: upTo, view: copy)
   }
   public var unacknowledged: UInt32 { next &- una }
   /// Last serialized transport event time, for session control retries.
@@ -1129,14 +1132,17 @@ public struct TcpConnection: ~Copyable {
     guard payloadLength > 0, delta(span.startSsn, rx.firstSequence) == 0,
       rx.readable >= payloadLength
     else { return }
-    var bytes: [UInt8] = []
-    _ = rx.peek(upTo: payloadLength) { bytes.append(contentsOf: $0) }
-    guard bytes.count == payloadLength else { return }
     var intact = true
     if mpChecksum, let wired = span.checksum {
-      intact = wired == mpDssChecksum(
-        dsn: span.dsn, subflowSequence: span.ssn,
-        dataLevelLength: span.length, payload: bytes)
+      // Summed where the bytes lie, in two pieces when they cross the
+      // ring's end.
+      intact = rx.withReadable(upTo: payloadLength) { first, second in
+        first.count + second.count == payloadLength
+          && wired
+            == mpDssChecksum(
+              dsn: span.dsn, subflowSequence: span.ssn, dataLevelLength: span.length,
+              payload: first, second)
+      }
     }
     if intact {
       mpEvents.append(
@@ -1148,23 +1154,26 @@ public struct TcpConnection: ~Copyable {
     }
     mpSpanInbound = nil
   }
-  private mutating func inputDss(_ p: TcpSegment) {
+  private mutating func inputDss(_ p: TcpArrival) {
     guard mpSendIdsn != 0 else { return }
-    if let rst = p.options.multipath.first(where: { $0.subtype == 8 }),
-      let decoded = MpTcpRst.decode(rst.body)
-    {
+    if let rst = p.multipath(8), let decoded = MpTcpRst.decode(rst) {
       mpEvents.append(MpSubflowReset(transient: decoded.transient, reason: decoded.reason))
     }
-    for opt in p.options.multipath where [3, 4, 5, 6, 7].contains(opt.subtype) {
-      mpEvents.appendControl(subtype: opt.subtype, body: opt.body)
+    var index = 0
+    while index < p.options.multipathCount {
+      let subtype = p.options.multipathOption(index).subtype
+      if subtype >= 3, subtype <= 7 {
+        mpEvents.appendControl(subtype: subtype, body: p.multipathBody(index))
+      }
+      index += 1
     }
     if mpSpanInbound != nil {
       // A new finite mapping cannot begin before the prior span completes:
       // the wire's sequence-space binding would be ambiguous. ACK-only DSS
       // remains ordinary reverse-direction signaling, and the reserved
       // infinite mapping is the fallback escape that may supersede the span.
-      if let option = p.options.multipath.first(where: { $0.subtype == 2 }) {
-        guard let dss = DssOption.decode(option.body, checksumNegotiated: mpChecksum)
+      if let option = p.multipath(2) {
+        guard let dss = DssOption.decode(option, checksumNegotiated: mpChecksum)
         else {
           mpSegmentRejected = true
           mpSpanInbound = nil
@@ -1177,7 +1186,7 @@ public struct TcpConnection: ~Copyable {
           // while the span is still incomplete. That repeat is the same wire
           // fact, not a competing mapping; TCP reassembly owns the duplicate
           // payload bytes. Any different finite mapping remains ambiguous.
-          let flags = option.body.count > 1 ? option.body[option.body.index(option.body.startIndex, offsetBy: 1)] : 0
+          let flags = option.count > 1 ? option[1] : 0
           let fullDsn = flags & DssOption.flagDsn64 != 0
             ? dsn : expandDss32(dsn, reference: mpDataAckOverride ?? mpRecvTip)
           let payloadLength = max(0, Int(length) - (dss.dataFin ? 1 : 0))
@@ -1216,9 +1225,9 @@ public struct TcpConnection: ~Copyable {
     let dss: DssOption
     let flags: UInt8
     let initialCapable: Bool
-    if let mp = p.options.multipath.first(where: { $0.subtype == 2 }) {
-      guard let decoded = DssOption.decode(mp.body, checksumNegotiated: mpChecksum) else {
-        if let wrong = DssOption.decode(mp.body, checksumNegotiated: !mpChecksum),
+    if let mp = p.multipath(2) {
+      guard let decoded = DssOption.decode(mp, checksumNegotiated: mpChecksum) else {
+        if let wrong = DssOption.decode(mp, checksumNegotiated: !mpChecksum),
           wrong.dataSequence != nil
         {
           multipathProtocolResetPending = true
@@ -1226,12 +1235,10 @@ public struct TcpConnection: ~Copyable {
         return
       }
       dss = decoded
-      flags = mp.body.count > 1 ? mp.body[mp.body.index(mp.body.startIndex, offsetBy: 1)] : 0
+      flags = mp.count > 1 ? mp[1] : 0
       initialCapable = false
-    } else if let option = p.options.multipath.first(where: { $0.subtype == 0 }),
-      !p.payload.isEmpty
-    {
-      guard let capable = MpCapable.decode(option.body),
+    } else if let option = p.multipath(0), !p.payload.isEmpty {
+      guard let capable = MpCapable.decode(option),
         mpPassive?.verifiesRepeatedAck(capable) == true,
         let length = capable.dataLevelLength
       else {
@@ -1275,13 +1282,12 @@ public struct TcpConnection: ~Copyable {
       let payloadLength = max(0, Int(length) - (dss.dataFin ? 1 : 0))
       // A spanning mapping cannot be validated yet. Its accumulator below
       // performs exactly this check once the final contiguous byte arrives.
-      if payloadLength <= p.payload.count {
+      if let covered = p.payload.slice(0, payloadLength) {
         let fullDsn =
           flags & DssOption.flagDsn64 != 0
           ? dsn : expandDss32(dsn, reference: mpDataAckOverride ?? mpRecvTip)
         let expect = mpDssChecksum(
-          dsn: fullDsn, subflowSequence: ssn, dataLevelLength: length,
-          payload: Array(p.payload.prefix(payloadLength)))
+          dsn: fullDsn, subflowSequence: ssn, dataLevelLength: length, payload: covered)
         if wired != expect {
           mpEvents.appendChecksumFailure(fullDsn)
           mpChecksumFailed = true
@@ -1390,8 +1396,7 @@ public struct TcpConnection: ~Copyable {
     // endpoint, and multi-subflow reordering is the session layer's input
     // path, not this one.
     if mpPlane?.receive(
-      dsn: fullDsn, payload: p.payload, dataFin: dss.dataFin, capacity: capacity,
-      emit: { _ in }) == true
+      dsn: fullDsn, payload: p.payload, dataFin: dss.dataFin, capacity: capacity) == true
     {
       mpPeerFin = true
     }
@@ -2128,12 +2133,15 @@ public struct TcpConnection: ~Copyable {
     }
   }
   private mutating func discardShutInput() {
-    if rx.read(upTo: rx.readable, copy: { _ in true }) > 0 { acknowledgeImmediately() }
+    if rx.read(upTo: rx.readable, view: { _ in true }) > 0 { acknowledgeImmediately() }
     fastOpenReceiveRemaining = 0
   }
-  public mutating func read(upTo: Int, copy: (ArraySlice<UInt8>) -> Bool) -> Int {
+  /// Hand up to `upTo` in-order bytes to `copy` where they lie, in at most
+  /// two pieces, and take each piece it accepts.
+  @_disfavoredOverload
+  public mutating func read(upTo: Int, copy: (PacketBytes) -> Bool) -> Int {
     guard state != .reset, state != .timedOut else { return 0 }
-    let n = rx.read(upTo: upTo, copy: copy)
+    let n = rx.read(upTo: upTo, view: copy)
     fastOpenReceiveRemaining = max(0, fastOpenReceiveRemaining - n)
     if n > 0 && !rx.acknowledgement.finished { acknowledgeImmediately() }
     bytesReceived += UInt64(n)
@@ -2166,7 +2174,7 @@ public struct TcpConnection: ~Copyable {
     }
   }
   private mutating func establish(
-    _ p: TcpSegment, una acknowledged: UInt32? = nil,
+    _ p: TcpArrival, una acknowledged: UInt32? = nil,
     retainedFlight: (flight: Flight, data: [UInt8])? = nil,
     fastOpenDelivered: Int = 0, preserveFlightsForAcknowledgment: Bool = false
   ) {
@@ -2196,8 +2204,9 @@ public struct TcpConnection: ~Copyable {
   }
   /// Process one already checksum-validated segment. ACK output is scheduled
   /// through pump; a full transmit ring never loses the obligation to ACK.
-  public mutating func input(_ p: TcpSegment, at now: UInt64, admit: (TcpSegment) -> Bool) -> Bool {
-    guard path.matches(p), state != .idle, state != .closed, state != .timedOut, state != .reset,
+  @_disfavoredOverload
+  public mutating func input(_ p: TcpArrival, at now: UInt64, admit: (TcpArrival) -> Bool) -> Bool {
+    guard path.matches(p.segment), state != .idle, state != .closed, state != .timedOut, state != .reset,
       admit(p), stamp(now)
     else { return false }
     if state == .synSent {
@@ -2235,13 +2244,11 @@ public struct TcpConnection: ~Copyable {
       lastAckSent = p.sequence
       if ack {
         if multipath != nil {
-          let body = p.options.multipath.first(where: { $0.subtype == 0 })?.body
-          multipath?.receiveSynAck(body)
+          multipath?.receiveSynAck(option: p.multipath(0))
           if multipath?.ackOptionBody() != nil { mpAckOwed = true }
         }
         if mpJoin != nil {
-          let body = p.options.multipath.first(where: { $0.subtype == 1 })?.body
-          mpJoin?.receiveSynAck(body)
+          mpJoin?.receiveSynAck(option: p.multipath(1))
           if mpJoin?.ackOptionBody() != nil { joinConfirmation = .proofOwed }
           if mpJoin?.outcome == .failed { mpJoinRejectPending = true }
         }
@@ -2265,7 +2272,7 @@ public struct TcpConnection: ~Copyable {
             retained = (g, flights.data(0, from: fastOpenDelivered))
           }
         }
-        fastOpenCookieReceived = p.options.fastOpenCookie
+        fastOpenCookieReceived = p.fastOpenCookie.map { packetCopy($0) }
         // RFC 9768 Table 2: the SYN/ACK's three flags decide the feedback
         // mode for both half-connections. CE on the SYN/ACK itself counts
         // once; the pure ACK of it owes the Table 3 handshake encoding.
@@ -2325,10 +2332,10 @@ public struct TcpConnection: ~Copyable {
         p.payload.count + (p.flags & 1 != 0 ? 1 : 0) <= min(capacity, 65535)
       else { return false }
       if mpPassive != nil {
-        mpPassive?.receiveAck(p.options.multipath.first(where: { $0.subtype == 0 })?.body)
+        mpPassive?.receiveAck(option: p.multipath(0))
       }
       if mpJoinPassive != nil {
-        mpJoinPassive?.receiveAck(p.options.multipath.first(where: { $0.subtype == 1 })?.body)
+        mpJoinPassive?.receiveAck(option: p.multipath(1))
         if mpJoinPassive?.outcome == .failed {
           abort()
           return true
@@ -2377,14 +2384,18 @@ public struct TcpConnection: ~Copyable {
     if p.flags & 4 != 0 {
       if offset == 0 {
         if mpSendIdsn != 0 {
-          for option in p.options.multipath {
-            if option.subtype == 6, MpFail.decode(option.body) != nil {
-              mpEvents.appendControl(subtype: 6, body: option.body)
-            } else if option.subtype == 7, MpFastClose.decode(option.body) != nil {
-              mpEvents.appendControl(subtype: 7, body: option.body)
-            } else if option.subtype == 8, let rst = MpTcpRst.decode(option.body) {
+          var index = 0
+          while index < p.options.multipathCount {
+            let subtype = p.options.multipathOption(index).subtype
+            let body = p.multipathBody(index)
+            if subtype == 6, MpFail.decode(body) != nil {
+              mpEvents.appendControl(subtype: 6, body: body)
+            } else if subtype == 7, MpFastClose.decode(body) != nil {
+              mpEvents.appendControl(subtype: 7, body: body)
+            } else if subtype == 8, let rst = MpTcpRst.decode(body) {
               mpEvents.append(MpSubflowReset(transient: rst.transient, reason: rst.reason))
             }
+            index += 1
           }
         }
         abort()
@@ -2445,7 +2456,7 @@ public struct TcpConnection: ~Copyable {
       }
     }
     if let responder = mpJoinPassive, responder.outcome == .joined,
-      responder.verifiesAck(p.options.multipath.first(where: { $0.subtype == 1 })?.body)
+      responder.verifiesAck(option: p.multipath(1))
     {
       joinReplyPending = true
       acknowledgeImmediately()
@@ -2475,9 +2486,14 @@ public struct TcpConnection: ~Copyable {
     // options — but only the session composition can judge, so the facts
     // surface raw.
     if mpSendIdsn != 0, advance > 0 {
-      let hasDataAck = p.options.multipath.contains {
-        $0.subtype == 2
-          && DssOption.decode($0.body, checksumNegotiated: mpChecksum)?.dataAck != nil
+      var hasDataAck = false
+      var index = 0
+      while index < p.options.multipathCount, !hasDataAck {
+        hasDataAck =
+          p.options.multipathOption(index).subtype == 2
+          && DssOption.decode(p.multipathBody(index), checksumNegotiated: mpChecksum)?.dataAck
+            != nil
+        index += 1
       }
       mpEvents.append(MpAcknowledgmentFact(hasDataAck: hasDataAck, forData: true))
     }
@@ -2505,7 +2521,7 @@ public struct TcpConnection: ~Copyable {
     if accurate, expectHandshakeAce {
       expectHandshakeAce = false
       validateInitialAccEcnOption(p.options.accEcn)
-      if len == 0, p.options.sacks.isEmpty {
+      if len == 0, p.options.sackCount == 0 {
         let ace = aceValue(ae: p.ae, cwr: p.flags & 0x80 != 0, ece: p.flags & 0x40 != 0)
         if case .some(.ce) = ecnTx.serverHandshake(ace: ace) {
           pendingCeBytes = Int64(max(1, effectiveMss))
@@ -2625,7 +2641,7 @@ public struct TcpConnection: ~Copyable {
         }
       }
     }
-    if !p.options.sacks.isEmpty, !flights.isEmpty {
+    if p.options.sackCount > 0, !flights.isEmpty {
       // RFC 8985 step 1: SACK blocks are deliveries. First block is the
       // most recent; all of them mark sequence space proven received.
       // Strict interior overlap: a block marks the flights it covers some
@@ -2635,12 +2651,15 @@ public struct TcpConnection: ~Copyable {
       var deliveredEnd = rackDelivered
       var advanced = rackAdvanced
       var newest: Flight?
-      for block in p.options.sacks {
+      var index = 0
+      while index < p.options.sackCount {
+        let block = p.options.sack(index)
         flights.acknowledgeSelectively(left: block.left, right: block.right) { f in
           delivered &+= UInt64(f.length)
           Self.rackDeliver(f, delivered: &deliveredEnd, advanced: &advanced)
           newest = f
         }
+        index += 1
       }
       deliveredTotal &+= delivered
       rackDelivered = deliveredEnd
@@ -2663,7 +2682,7 @@ public struct TcpConnection: ~Copyable {
     if len > 0 {
       let receiveNextBefore = rx.acknowledgement.next
       if !mpChecksumFailed {
-        _ = rx.receive(p) { _ in true }
+        _ = rx.receive(sequence: p.sequence, flags: p.flags, payload: p.payload)
         completeSpanningInbound()
         appendInfiniteInboundContiguous(
           before: infiniteReceiveBefore, finishedBefore: infiniteFinishedBefore)

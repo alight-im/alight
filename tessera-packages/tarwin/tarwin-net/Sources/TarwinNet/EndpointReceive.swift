@@ -73,9 +73,9 @@ public struct EndpointReceive: ~Copyable {
       } else {
         let n =
           peek
-          ? s.connection.peek(upTo: limit) { dest.copy($0) }
-          : s.connection.read(upTo: limit) {
-            dest.copy($0)
+          ? s.connection.peek(upTo: limit) { (piece: PacketBytes) in dest.copy(piece) }
+          : s.connection.read(upTo: limit) { (piece: PacketBytes) in
+            dest.copy(piece)
             return true
           }
         p.result0 = UInt64(n)

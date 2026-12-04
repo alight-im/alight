@@ -200,6 +200,16 @@ public struct TcpSegment {
   /// receive-coalesced train (§21.4), which is acknowledged as the run of
   /// segments the peer sent.
   public var coalescedSegments: Int = 1
+  /// The parsed segment and the packet it came from, for the view form.
+  let wire: TcpWireSegment, packet: [UInt8]
+
+  /// Run `body` over the view form of this segment.
+  func withArrival<R>(_ body: (TcpArrival) -> R) -> R {
+    packet.withPacketBytes {
+      // Invariant: `wire` was parsed from `packet`, so its ranges lie inside.
+      body(TcpArrival(wire, of: $0, coalescedSegments: coalescedSegments)!)
+    }
+  }
 }
 
 extension TcpSegment {
@@ -227,7 +237,7 @@ extension TcpSegment {
       sourcePort: wire.sourcePort, destinationPort: wire.destinationPort,
       sequence: wire.sequence, ack: wire.ack, flags: wire.flags, window: wire.window,
       options: options, payload: b[wire.payload.offset..<wire.payload.offset + wire.payload.count],
-      ecn: wire.ecn, ae: wire.ae)
+      ecn: wire.ecn, ae: wire.ae, wire: wire, packet: b)
   }
 }
 
@@ -968,6 +978,25 @@ public struct TcpReceiveWindow: ~Copyable {
     }
   }
 
+  /// The pieces of `peek(upTo:)` at once: the second is empty unless the
+  /// bytes cross the ring's end.
+  func withReadable<R>(upTo: Int, _ body: (PacketBytes, PacketBytes) -> R) -> R {
+    bytes.withUnsafeBytes { core.withReadable(upTo: upTo, ring: $0, body) }
+  }
+
+  @_disfavoredOverload func peek(upTo: Int, view: (PacketBytes) -> Void) -> Int {
+    bytes.withUnsafeBytes { core.peek(upTo: upTo, ring: $0, copy: view) }
+  }
+
+  /// The first `count` bytes of `initial` (all of it when shorter).
+  mutating func acceptInitialContiguous(_ initial: [UInt8], count: Int) {
+    initial.withPacketBytes { initial in
+      // Invariant: the length is bounded by the view's.
+      let taken = initial.slice(0, max(0, min(count, initial.count)))!
+      bytes.withUnsafeMutableBytes { core.acceptInitialContiguous(taken, ring: $0) }
+    }
+  }
+
   mutating func acceptInitialContiguous(_ initial: [UInt8]) {
     initial.withPacketBytes { initial in
       bytes.withUnsafeMutableBytes { core.acceptInitialContiguous(initial, ring: $0) }
@@ -989,6 +1018,29 @@ public struct TcpReceiveWindow: ~Copyable {
         }
       }
     }
+  }
+
+  /// Take one segment's payload; false, changing nothing, for flags
+  /// `TcpReassembly.takes(flags:)` refuses.
+  @discardableResult mutating func receive(sequence: UInt32, flags: UInt8, payload: PacketBytes)
+    -> Bool
+  {
+    bytes.withUnsafeMutableBytes { ring in
+      runs.withUnsafeMutableBufferPointer {
+        core.receive(sequence: sequence, flags: flags, payload: payload, ring: ring, runs: $0)
+      }
+    }
+  }
+
+  @_disfavoredOverload mutating func read(upTo: Int, view: (PacketBytes) -> Bool) -> Int {
+    var core = self.core
+    let done = bytes.withUnsafeBytes { ring in
+      runs.withUnsafeMutableBufferPointer {
+        core.read(upTo: upTo, ring: ring, runs: $0, copy: view)
+      }
+    }
+    self.core = core
+    return done
   }
 
   /// Advances the advertised right edge only by bytes actually accepted.
@@ -2457,12 +2509,16 @@ public struct MpReceivePlane {
   mutating func discardHeld(from position: UInt64) {
     withStorage { core, _, runs in core.discardHeld(from: position, runs: runs) }
   }
-  /// Ingest one mapping; true when this call completes the DATA_FIN.
+  /// Ingest one mapping whose bytes the caller delivers itself; true when
+  /// this call completes the DATA_FIN.
   @discardableResult
-  public mutating func receive(
-    dsn: UInt64, payload: ArraySlice<UInt8>, dataFin: Bool, capacity: Int,
-    emit: (ArraySlice<UInt8>) -> Void
-  ) -> Bool {
+  mutating func receive(dsn: UInt64, payload: PacketBytes, dataFin: Bool, capacity: Int) -> Bool {
+    grow(to: capacity, for: dsn)
+    return withStorage { core, ring, runs in
+      core.receive(dsn: dsn, payload: payload, dataFin: dataFin, ring: ring, runs: runs) { _ in }
+    }
+  }
+  private mutating func grow(to capacity: Int, for dsn: UInt64) {
     if capacity > core.capacity, Int64(bitPattern: dsn &- core.tip) > 0 {
       var newRing = [UInt8](repeating: 0, count: capacity)
       let moved = withStorage { core, ring, runs in
@@ -2472,6 +2528,14 @@ public struct MpReceivePlane {
       }
       if moved { ring = newRing }
     }
+  }
+  /// Ingest one mapping; true when this call completes the DATA_FIN.
+  @discardableResult
+  public mutating func receive(
+    dsn: UInt64, payload: ArraySlice<UInt8>, dataFin: Bool, capacity: Int,
+    emit: (ArraySlice<UInt8>) -> Void
+  ) -> Bool {
+    grow(to: capacity, for: dsn)
     return withStorage { core, ring, runs in
       payload.withUnsafeBytes {
         core.receive(
@@ -3904,6 +3968,10 @@ struct MpSubflowEventQueue {
   }
   /// A body longer than a TCP option can carry is not an option: nothing
   /// is held for it.
+  mutating func appendControl(subtype: UInt8, body: PacketBytes) {
+    guard body.count <= MpSubflowEvents.controlBodyLimit else { return }
+    appending(.control) { $0.appendControl(subtype: subtype, body: body) }
+  }
   mutating func appendControl(subtype: UInt8, body: ArraySlice<UInt8>) {
     guard body.count <= MpSubflowEvents.controlBodyLimit else { return }
     appending(.control) { events in
@@ -3993,7 +4061,7 @@ struct TcpSegmentScratch {
 }
 
 /// A copy of a view's bytes.
-private func packetCopy(_ bytes: PacketBytes) -> [UInt8] {
+func packetCopy(_ bytes: PacketBytes) -> [UInt8] {
   packetArray(room: bytes.count) { $0.append(bytes) } ?? []
 }
 
@@ -4001,6 +4069,20 @@ private func packetCopy(_ bytes: PacketBytes) -> [UInt8] {
 /// views the array for the form in `TcpConnection.swift`, and hands on a
 /// copy of each segment.
 extension TcpConnection {
+  /// Process one already checksum-validated segment in its array form.
+  public mutating func input(_ p: TcpSegment, at now: UInt64, admit: (TcpSegment) -> Bool) -> Bool {
+    p.withArrival { arrival in
+      input(arrival, at: now, admit: { (_: TcpArrival) in admit(p) })
+    }
+  }
+  /// `peek` with each piece copied to an array slice.
+  func peek(upTo: Int, copy: (ArraySlice<UInt8>) -> Void) -> Int {
+    peek(upTo: upTo, copy: { (piece: PacketBytes) in copy(packetCopy(piece)[...]) })
+  }
+  /// `read` with each piece copied to an array slice.
+  public mutating func read(upTo: Int, copy: (ArraySlice<UInt8>) -> Bool) -> Int {
+    read(upTo: upTo, copy: { (piece: PacketBytes) in copy(packetCopy(piece)[...]) })
+  }
   @discardableResult
   public mutating func reset(at now: UInt64, emit: ([UInt8]) -> Bool) -> Bool {
     reset(at: now, emit: { (wire: PacketBytes) in emit(packetCopy(wire)) })
