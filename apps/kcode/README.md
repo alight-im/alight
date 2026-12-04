@@ -45,16 +45,20 @@ line can still override: `Toolchain`, `SDK`, `Scheme`, `Configuration`,
 
 `kcode kios` locates the `kios/` framework tree — `KCODE_KIOS`, the
 config's `KiOSTree`, or a `kios/` beside the package or any ancestor —
-and `kcode kios build --sdk <path-or-name>` builds every `K*` package and
+and `kcode kios build --out <path>` builds every `K*` package and
 collects its `.swiftmodule`s into `<sdk>/usr/lib/kios` (writing an
-`SDKSettings.klist` when the SDK has none). The output is an SDK
-`--sdk`/`-sdk` compiles against immediately, modules and aliases
+`SDKSettings.klist` when the SDK has none). A `--destination` cross
+build writes its module set to a child named by its target triple, so
+one SDK can carry every platform's modules at once. The output is an
+SDK `--sdk`/`-sdk` compiles against immediately, modules and aliases
 included.
 
 ```sh
 kcode kios path                      # where the tree resolves from here
 kcode kios list                      # its framework packages
-kcode kios build --sdk KiOS.sdk      # build it into an SDK
+kcode kios build --out KiOS.sdk      # build it into an SDK
+kcode kios build --out KiOS.sdk --destination 'platform=macOS,variant=Mac Catalyst'
+                                     # add the Catalyst module set
 ```
 
 ## Toolchains
@@ -97,9 +101,11 @@ kcode build --sdk <name-or-path>     # compile against it
 A build picks its SDK from `--sdk` (`-sdk` in compat mode) or
 `KCODE_SDK`: a canonical name matched against the resolved toolchain's
 SDKs first, then installed, then bundled; or a path to a `.sdk`
-directory. The SDK's `usr/lib/kios` joins the K-module search paths.
-KCode reads its settings — and toolchain `Info.klist` files — with its
-own `.klist` decoder.
+directory. The SDK's `usr/lib/kios` joins the K-module search paths;
+for a cross build, a per-triple child such as
+`usr/lib/kios/arm64-apple-ios27.0-macabi` is used when the SDK carries
+one. KCode reads its settings — and toolchain `Info.klist` files —
+with its own `.klist` decoder.
 
 Apple framework imports are aliased to KiOS by default
 (`-module-alias SwiftUI=KwiftUI`, `UIKit=KUIKit`, …). An alias is emitted

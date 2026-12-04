@@ -229,6 +229,10 @@ public struct ClusterFrequencyGovernor: Equatable, Sendable {
 /// owns only their enforcement. A nil cap is unrestricted. Caps apply to
 /// Background, Utility and UserInitiated because section 26.4 protects
 /// UserInteractive and Deadline work for as long as hardware limits allow.
+/// Default shares the UserInitiated cap: section 26.4 does not name the
+/// unclassified class, and leaving it uncapped at the step that caps
+/// UserInitiated would invert the precedence order and let work escape the
+/// cap by not classifying itself (TS-148).
 public struct ThermalThrottlePolicy: Equatable, Sendable {
   public let windowNS: UInt64
   public let backgroundCapPpb: UInt32?
@@ -258,7 +262,7 @@ public struct ThermalThrottlePolicy: Equatable, Sendable {
     switch qos {
     case SchedClass.background: backgroundCapPpb
     case SchedClass.utility: utilityCapPpb
-    case SchedClass.initiated: initiatedCapPpb
+    case SchedClass.normal, SchedClass.initiated: initiatedCapPpb
     default: nil
     }
   }

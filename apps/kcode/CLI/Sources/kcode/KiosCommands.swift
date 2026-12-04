@@ -131,8 +131,8 @@ struct KiosBuild: AsyncParsableCommand {
       throw ValidationError("not packages of the tree: \(unknown.joined(separator: ", "))")
     }
     let built = try await tree.build(
-      into: sdk, using: driver, configuration: configuration, extraSwiftFlags: flags,
-      excluding: Set(excluded), destination: target)
+      into: sdk, using: driver, configuration: configuration, toolchain: toolchain,
+      extraSwiftFlags: flags, excluding: Set(excluded), destination: target)
     print("Built \(built.count) packages; SDK at \(sdk.path)")
   }
 }
