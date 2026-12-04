@@ -158,6 +158,46 @@ final class LockOrderDepthTests: XCTestCase {
       .insufficientStorage)
   }
 
+  func testLiveDepthAuditReportsHeldDistributionAndCopiesDepths() {
+    let rig = ValidatorRig(classes: 4, contexts: 4, depth: 3)
+    XCTAssertEqual(rig.validator.enter(context: 0, class: 1), .entered)
+    XCTAssertEqual(rig.validator.enter(context: 1, class: 1), .entered)
+    XCTAssertEqual(rig.validator.enter(context: 1, class: 2), .entered)
+    XCTAssertEqual(rig.validator.enter(context: 2, class: 1), .entered)
+    XCTAssertEqual(rig.validator.enter(context: 2, class: 2), .entered)
+    XCTAssertEqual(rig.validator.enter(context: 2, class: 3), .entered)
+
+    let depths = word16(4)
+    defer { depths.deallocate() }
+    guard case .report(let report) = LockOrderDepth.auditHeldDepths(
+      validator: rig.validator, depths: depths)
+    else { return XCTFail("live depth audit failed") }
+    XCTAssertEqual(report.contextCount, 4)
+    XCTAssertEqual(report.depthLimit, 3)
+    XCTAssertEqual(report.maxDepth, 3)
+    XCTAssertEqual(report.deepestContext, 2)
+    XCTAssertEqual(report.contextsAtLimit, 1)
+    XCTAssertEqual(report.totalHeld, 6)
+    XCTAssertEqual(Array(depths.prefix(4)), [1, 2, 3, 0])
+  }
+
+  func testLiveDepthAuditOfEmptyValidatorAndStorageValidation() {
+    let rig = ValidatorRig(classes: 3, contexts: 3, depth: 2)
+    guard case .report(let empty) = LockOrderDepth.auditHeldDepths(
+      validator: rig.validator, depths: nil)
+    else { return XCTFail("empty audit failed") }
+    XCTAssertEqual(empty.maxDepth, 0)
+    XCTAssertEqual(empty.deepestContext, -1)
+    XCTAssertEqual(empty.contextsAtLimit, 0)
+    XCTAssertEqual(empty.totalHeld, 0)
+
+    let short = word16(1)
+    defer { short.deallocate() }
+    XCTAssertEqual(
+      LockOrderDepth.auditHeldDepths(validator: rig.validator, depths: short),
+      .insufficientStorage)
+  }
+
   /// Depth analysis is iterative matrix work, quadratic in classes rather
   /// than exponential in nesting depth. This benchmark covers the chain form
   /// that is worst for both topological ordering and path reconstruction.
@@ -175,6 +215,24 @@ final class LockOrderDepthTests: XCTestCase {
         validator: rig.validator, scratch: scratch, path: path)
       else { return XCTFail("analysis failed") }
       XCTAssertEqual(report.chainNodes, classes - 1)
+    }
+  }
+
+  /// A stopped-image depth audit is linear in validator contexts and writes
+  /// only the caller-requested depth words; it does not scan the class matrix.
+  func testLiveDepthAuditBenchmark() {
+    let contexts = 8192
+    let rig = ValidatorRig(classes: 2, contexts: contexts, depth: 2)
+    for context in 0..<contexts {
+      XCTAssertEqual(rig.validator.enter(context: context, class: 1), .entered)
+    }
+    let depths = word16(contexts)
+    defer { depths.deallocate() }
+    measure {
+      guard case .report(let report) = LockOrderDepth.auditHeldDepths(
+        validator: rig.validator, depths: depths)
+      else { return XCTFail("audit failed") }
+      XCTAssertEqual(report.totalHeld, UInt64(contexts))
     }
   }
 }

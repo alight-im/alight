@@ -423,6 +423,17 @@ public struct SwiftPMDriver: Sendable {
     return flags
   }
 
+  /// SwiftPM's job-count flags for a request. A non-positive count is
+  /// rejected here rather than passed through as a build setting SwiftPM
+  /// may interpret differently between versions.
+  static func jobCountFlags(_ jobs: Int?) throws -> [String] {
+    guard let jobs else { return [] }
+    guard jobs > 0 else {
+      throw KCodeError.invalidArgument("the build job count must be positive, not \(jobs)")
+    }
+    return ["--jobs", String(jobs)]
+  }
+
   /// The `swift build` command for `request`, before execution.
   /// `kiosModules` is the set from `resolvableKiosModules(for:)`; pass
   /// `.none` to emit no aliases.
@@ -438,6 +449,7 @@ public struct SwiftPMDriver: Sendable {
     if let buildSystem = request.buildSystem {
       arguments += ["--build-system", buildSystem.rawValue]
     }
+    arguments += try Self.jobCountFlags(request.jobs)
     if let product = request.product {
       arguments += ["--product", product]
     } else if let target = request.target {
@@ -499,6 +511,7 @@ public struct SwiftPMDriver: Sendable {
     if let buildSystem = request.buildSystem {
       arguments += ["--build-system", buildSystem.rawValue]
     }
+    arguments += try Self.jobCountFlags(request.jobs)
     if let filter {
       arguments += ["--filter", filter]
     }
@@ -645,6 +658,7 @@ public struct SwiftPMDriver: Sendable {
     if let buildSystem = request.buildSystem {
       arguments += ["--build-system", buildSystem.rawValue]
     }
+    arguments += try Self.jobCountFlags(request.jobs)
     arguments += ["--scratch-path", derivedData(for: request).path]
     if !request.automaticallyResolveDependencies {
       arguments += Self.resolutionPinningFlags

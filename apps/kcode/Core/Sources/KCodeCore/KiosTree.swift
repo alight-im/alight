@@ -185,7 +185,7 @@ public struct KiosTree: Sendable {
   /// first pass makes the vendored module available before any sibling can
   /// bind that import to the platform SDK.
   ///
-  /// `configuration`, `buildSystem`, `toolchain` and `extraSwiftFlags`
+  /// `configuration`, `buildSystem`, `toolchain`, `jobs` and `extraSwiftFlags`
   /// (raw `swift build` arguments, such as `-Xswiftc -O`) apply to the
   /// whole graph. Packages named in
   /// `excluding` stay out of it: one graph resolves every dependency once,
@@ -206,7 +206,7 @@ public struct KiosTree: Sendable {
     buildSystem: BuildSystem? = nil, toolchain: String? = nil,
     extraSwiftFlags: [String] = [], excluding: Set<String> = [],
     including: Set<String>? = nil,
-    destination: Destination? = nil
+    jobs: Int? = nil, destination: Destination? = nil
   ) async throws -> [String] {
     let modules = Self.kiosModuleDirectory(in: sdk, for: destination)
     try FileManager.default.createDirectory(at: modules, withIntermediateDirectories: true)
@@ -219,6 +219,7 @@ public struct KiosTree: Sendable {
     request.destination = destination
     request.toolchain = toolchain
     request.buildSystem = buildSystem
+    request.jobs = jobs
     let scratch = driver.derivedData(for: request)
     var extraSwiftFlags = extraSwiftFlags
     if KiosClangModules.sqliteNeedsModuleShim(for: destination) {

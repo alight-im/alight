@@ -76,11 +76,14 @@ public enum BootWiring {
     _ services: UnsafeBufferPointer<BootWiringService>
   ) -> BootWiringVerdict {
     guard services.count > 0 else { return .invalidName }
+    // The service count is bounded by the same ceiling the table and the
+    // cycle proof use; a larger wiring is malformed as a whole.
+    guard services.count <= 64 else { return .invalidEntries }
     for index in services.indices {
       let service = unsafe services[index]
-      guard BootServiceName.valid(service.name) else { return .invalidName }
+      guard unsafe BootServiceName.valid(service.name) else { return .invalidName }
       for other in 0..<index {
-        if BootServiceName.same(unsafe service.name, services[other].name) {
+        if unsafe BootServiceName.same(service.name, services[other].name) {
           return .invalidName
         }
       }
@@ -110,28 +113,81 @@ public enum BootWiring {
       }
       if references > 1 { return .sharedPeer }
     }
-    // No cycles: a reference from a service to itself is one at once.
-    for index in services.indices {
-      let service = unsafe services[index]
-      for entry in service.entries.indices {
-        let wire = unsafe service.entries[entry]
-        if wire.kind == .servicePeer, Int(wire.operand) == index { return .cyclic }
-      }
+    // No cycles, of any length: a wiring whose references cannot be
+    // ordered is no wiring, and the validator is where the boot chain
+    // refuses it — `startOrder` below then never fails on a validated
+    // wiring. The proof is the same repeated selection the start order
+    // uses, over the reference bitmask: a service is placeable when
+    // everything it references is already placed, and a cycle — a
+    // self-reference included, whose own bit never leaves the unplaced
+    // set — strands its members forever.
+    let masks = referenceMasks(services)
+    if selectOrder(services.count, masks: masks, into: nil) == nil {
+      return .cyclic
     }
     return .valid
   }
 
-  /// Whether service `a`'s entries reference service `b`.
+  /// The reference graph of a validated-shape wiring as one bitmask per
+  /// service: bit `b` of word `a` is set when service `a`'s entries
+  /// reference service `b`, a self-reference included. At most 64 services
+  /// make one word per service exact. Built once per ordering question;
+  /// every placement scan after that is bitmask arithmetic rather than a
+  /// walk through the entries.
+  // Invariant: only services below `services.count` set bits, so no entry
+  // of the wiring can name a bit outside the graph.
   @inline(__always)
-  private static func references(
-    _ services: UnsafeBufferPointer<BootWiringService>, _ a: Int, _ b: Int
-  ) -> Bool {
-    let entries = unsafe services[a].entries
-    for entry in entries.indices {
-      let wire = unsafe entries[entry]
-      if wire.kind == .servicePeer, Int(wire.operand) == b { return true }
+  private static func referenceMasks(
+    _ services: UnsafeBufferPointer<BootWiringService>
+  ) -> InlineArray<64, UInt64> {
+    var masks = InlineArray<64, UInt64>(repeating: 0)
+    for index in services.indices {
+      let entries = unsafe services[index].entries
+      var mask: UInt64 = 0
+      for entry in entries.indices {
+        let wire = unsafe entries[entry]
+        if wire.kind == .servicePeer, Int(wire.operand) < 64 {
+          mask |= 1 &<< UInt64(wire.operand)
+        }
+      }
+      unsafe masks[index] = mask
     }
-    return false
+    return masks
+  }
+
+  /// One pass of the repeated selection both the validator's cycle proof
+  /// and `startOrder` share: at most 64 rounds, each placing every service
+  /// whose references are all placed, answering the placement count — the
+  /// service count when the graph ordered, less when a cycle stranded its
+  /// members. When `order` is non-nil it must hold exactly the service
+  /// count, and receives the indices in placement order. The selection is
+  /// deterministic: within one round the lowest unplaced index goes first,
+  /// so the answer never depends on iteration accidents.
+  // Invariant: bit operations only below the service count, which the
+  // callers bound to 64 — one word per service is exact.
+  @inline(__always)
+  private static func selectOrder(
+    _ count: Int, masks: InlineArray<64, UInt64>, into order: UnsafeMutableBufferPointer<Int>?
+  ) -> Int? {
+    var placed: UInt64 = 0
+    var placedCount = 0
+    while placedCount < count {
+      var roundPicked = false
+      for candidate in 0..<count {
+        let bit: UInt64 = 1 &<< UInt64(candidate)
+        if placed & bit != 0 { continue }
+        if unsafe masks[candidate] & ~placed == 0 {
+          placed |= bit
+          if let order {
+            unsafe order[placedCount] = candidate
+          }
+          placedCount += 1
+          roundPicked = true
+        }
+      }
+      if !roundPicked { return nil }
+    }
+    return placedCount
   }
 
   /// The order the kernel starts the services in: a referenced service
@@ -154,33 +210,9 @@ public enum BootWiring {
     guard order.count == services.count, !services.isEmpty, services.count <= 64 else {
       return false
     }
-    var placed = InlineArray<64, UInt8>(repeating: 0)
-    var done = 0
-    while done < services.count {
-      var picked = -1
-      for candidate in services.indices {
-        if unsafe placed[candidate] != 0 { continue }
-        // A service may start when everything it references is placed.
-        var ready = true
-        for dependency in services.indices {
-          if unsafe dependency != candidate && placed[dependency] == 0
-            && references(services, candidate, dependency)
-          {
-            ready = false
-            break
-          }
-        }
-        if ready {
-          picked = candidate
-          break
-        }
-      }
-      if picked < 0 { return false }
-      unsafe placed[picked] = 1
-      unsafe order[done] = picked
-      done += 1
-    }
-    return true
+    // The same selection the validator's cycle proof runs: a validated
+    // wiring always orders, an unvalidated one answers false here.
+    return selectOrder(services.count, masks: referenceMasks(services), into: order) != nil
   }
 }
 

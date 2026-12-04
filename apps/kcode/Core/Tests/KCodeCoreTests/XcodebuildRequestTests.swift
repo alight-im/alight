@@ -58,9 +58,11 @@ struct XcodebuildRequestTests {
   }
 
   @Test func unknownFlagsAreRecordedNotFatal() throws {
-    let request = try XcodebuildRequest(arguments: ["-futureFlag", "-jobs", "8", "build"])
+    let request = try XcodebuildRequest(arguments: [
+      "-futureFlag", "-parallel-testing-worker-count", "8", "build",
+    ])
     #expect(request.settings["-futureFlag"] == "YES")
-    #expect(request.settings["-jobs"] == "8")
+    #expect(request.settings["-parallel-testing-worker-count"] == "8")
   }
 
   @Test func kiosAliasingDefaultsOnAndSettingsCanDisable() throws {

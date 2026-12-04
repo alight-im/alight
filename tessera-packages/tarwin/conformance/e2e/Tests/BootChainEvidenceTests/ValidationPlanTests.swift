@@ -191,7 +191,7 @@ import Testing
     #expect(rows[0][4].contains("recovery-boot-set-probe-has-no-complete-x64-chain"))
   }
 
-  @Test func bootConfigurationRowsRunTheirOwnerForTheSocChains() throws {
+  @Test func bootConfigurationRowsRunTheirOwnerForEveryChain() throws {
     let (script, output, cleanup) = try fixture()
     defer { try? cleanup() }
     let result = try run(
@@ -203,13 +203,26 @@ import Testing
     let report = try String(
       contentsOf: output.appendingPathComponent("section6-validation.tsv"), encoding: .utf8)
     let reportRows = rows(report).filter { $0.first?.hasPrefix("#") != true }
-    #expect(reportRows.count == 1)
-    #expect(reportRows[0][0] == "boot-config" && reportRows[0][1] == "soc")
-    #expect(reportRows[0][2] == "rv64" && reportRows[0][3] == "passed")
-    let invocation = try String(
+    #expect(reportRows.count == 2)
+    #expect(reportRows.allSatisfy { $0[0] == "boot-config" && $0[2] == "rv64" && $0[3] == "passed" })
+    let soc = try String(
       contentsOf: output.appendingPathComponent(
         "steps/boot-config-soc-rv64/work/invocation"), encoding: .utf8)
-    #expect(invocation.trimmingCharacters(in: .whitespacesAndNewlines) == "soc:rv64")
+    let uefi = try String(
+      contentsOf: output.appendingPathComponent(
+        "steps/boot-config-uefi-rv64/work/invocation"), encoding: .utf8)
+    #expect(soc.trimmingCharacters(in: .whitespacesAndNewlines) == "soc:rv64")
+    #expect(uefi.trimmingCharacters(in: .whitespacesAndNewlines) == "uefi:rv64")
+
+    let x64 = try run(
+      script: script,
+      arguments: ["--print-plan", "--only=boot-config", "x64"],
+      output: output,
+      environment: ["TARWIN_E2E_LIVE_TREE": "1"])
+    #expect(x64.status == 0)
+    let x64Rows = rows(x64.output)
+    #expect(x64Rows.count == 1)
+    #expect(x64Rows[0][0] == "boot-config" && x64Rows[0][1] == "uefi" && x64Rows[0][2] == "x64")
   }
 
   @Test func handoffRowsRunTheirOwnerForTheRv64UefiChain() throws {

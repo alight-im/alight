@@ -137,7 +137,11 @@ public enum EarlyServiceBoot {
     case .invalidName, .duplicate, .noSpace:
       // The wiring was validated and the order respected, so a registration
       // failure here means the composition's table is smaller than its
-      // wiring; exact, boot-fatal, and impossible to hide.
+      // wiring; exact, boot-fatal, and impossible to hide. The peer end is
+      // still the kernel's — the write published into it, but no consumer
+      // was ever wired for it — so it closes like every other end the boot
+      // never handed out.
+      machine.closeKernelEnd(pair.peer)
       return .unwired
     }
   }

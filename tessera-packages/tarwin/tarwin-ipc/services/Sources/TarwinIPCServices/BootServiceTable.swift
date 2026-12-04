@@ -99,8 +99,8 @@ public struct BootServiceTable {
     unsafe self.processBuckets = processBuckets
     for index in nameBuckets.indices {
       unsafe nameBuckets[index] = -1
-      endpointBuckets[index] = -1
-      processBuckets[index] = -1
+      unsafe endpointBuckets[index] = -1
+      unsafe processBuckets[index] = -1
     }
     for index in storage.indices {
       unsafe storage[index].nextFree = index + 1 < storage.count ? index + 1 : -1
@@ -147,25 +147,28 @@ public struct BootServiceTable {
   }
 
   /// Register `name` for a service whose process object is `process` and
-  /// whose bootstrap peer end is `endpoint`. Once per name: a duplicate is
-  /// refused even if the first registration was meanwhile withdrawn,
-  /// because a boot service is wired once and a restarted one is wired by
-  /// init through channels it already holds, never through this table.
+  /// whose bootstrap peer end is `endpoint`. Once per name among the live
+  /// registrations: a duplicate of an active registration is refused. A
+  /// withdrawn name may register again — withdrawal happens only on a
+  /// boot-fatal death attribution, so a correct boot never re-registers,
+  /// and fixed storage cannot hold a tombstone per name forever; the
+  /// generation-checked token is what keeps a stale token of the first
+  /// registration from ever matching the second (decision IP-098).
   // Invariant: every index written into a chain or the free chain is a slot
   // of the slab: it came from this table's own free chain or buckets.
   @_semantics("tarwin.context.any")
   public mutating func register(
     name: UnsafeRawBufferPointer, process: UInt64, endpoint: UInt64
   ) -> BootServiceRegisterOutcome {
-    guard BootServiceName.valid(name), process != 0, endpoint != 0 else {
+    guard unsafe BootServiceName.valid(name), process != 0, endpoint != 0 else {
       return .invalidName
     }
-    let hash = BootServiceName.hash(name)
+    let hash = unsafe BootServiceName.hash(name)
     let nameBucket = bucket(ofHash: hash)
     var cursor = unsafe Int(nameBuckets[nameBucket])
     while cursor >= 0 {
       let slot = slots[cursor]
-      if slot.active, nameMatches(cursor, name) {
+      if slot.active, unsafe nameMatches(cursor, name) {
         return .duplicate
       }
       cursor = slot.nameNext
@@ -219,11 +222,11 @@ public struct BootServiceTable {
   /// names that share its bucket, byte comparison only inside it.
   @_semantics("tarwin.context.any")
   public func lookup(name: UnsafeRawBufferPointer) -> BootServiceRegistration? {
-    guard BootServiceName.valid(name) else { return nil }
+    guard unsafe BootServiceName.valid(name) else { return nil }
     var cursor = unsafe Int(nameBuckets[bucket(ofHash: BootServiceName.hash(name))])
     while cursor >= 0 {
       let slot = slots[cursor]
-      if slot.active, nameMatches(cursor, name) {
+      if slot.active, unsafe nameMatches(cursor, name) {
         return BootServiceRegistration(
           token: token(of: cursor), process: slot.process, endpoint: slot.endpoint)
       }
@@ -262,6 +265,27 @@ public struct BootServiceTable {
       cursor = slot.processNext
     }
     return nil
+  }
+
+  /// Copy the registered name of the slot `token` names into `out`,
+  /// answering the name's full length — at most 64 — or nil when the
+  /// token is stale or dead. The copy is at most `out.count` bytes; the
+  /// full length lets a short buffer report the truncation exactly. This
+  /// is how a death or close attribution names its service without the
+  /// table ever sharing its inline storage.
+  @_semantics("tarwin.context.any")
+  public func copyName(of token: UInt64, into out: UnsafeMutableBufferPointer<UInt8>) -> Int? {
+    let low = token & 0xffff_ffff
+    guard low >= 1, low <= UInt64(slots.count) else { return nil }
+    let index = Int(low - 1)
+    let slot = slots[index]
+    guard slot.active, slot.generation == UInt32(token >> 32) else { return nil }
+    var written = 0
+    while written < out.count, written < slot.nameLength {
+      unsafe out[written] = slots[index].name[written]
+      written += 1
+    }
+    return slot.nameLength
   }
 
   /// Mark the registration `token` names as consumed: its bootstrap peer
