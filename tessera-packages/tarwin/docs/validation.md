@@ -139,6 +139,17 @@ covers aarch64, x64 and rv64. x64 uses a host processor through KVM where the
 host offers it, and rv64 needs Secure-Boot-enforcing firmware rather than the
 stock firmware QEMU ships.
 
+The section 28.3 counter probes have different wiring states. The aarch64 and
+rv64 probes are wired into the root gate and the host-suite registry. The x64
+probe at `tarwin-trace/counters/tests/X64CounterProbe/run.sh` exists and can
+be run directly on a host whose QEMU exposes a CPU model with architectural
+performance monitoring; its `NOT RUN` output means that equipment is absent,
+never that the contract passed. It is not currently wired into
+`platform-tests.sh` or the host-suite registry, so a root-gate run is silent
+about it and must not be cited as x64 counter evidence. When the probe is
+wired, the gate or registry change and this guide must move in the same
+request.
+
 `tarwin-arch-rv64/tests/check-conformance.sh` is intentionally not invoked by
 the root gate: it is the package-local parallel aggregate of the rv64 compile,
 assembly-link, kernel-profile, stack-depth and bare-metal probes already wired
