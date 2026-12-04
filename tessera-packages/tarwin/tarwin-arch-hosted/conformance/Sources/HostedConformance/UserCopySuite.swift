@@ -199,11 +199,11 @@ private func userCopyEvidence(
   if !passed { failures.append(behavior) }
 }
 
-/// `syscalls.user-copy-fault-isolation`: byte and word copies, user-range
-/// preflight, input-fault zeroing and production dispatcher composition.
+/// Supplemental `hosted.syscall.user-copy-fault-isolation`: byte and word
+/// copies, user-range preflight, input-fault zeroing and production dispatcher composition.
 func makeUserCopyCase() -> HostedCase {
   HostedCase(
-    key: "syscalls.user-copy-fault-isolation", suite: HostedSuiteName.systemCalls,
+    key: "hosted.syscall.user-copy-fault-isolation", suite: HostedSuiteName.systemCalls,
     title: "fault-recoverable user copies and dispatcher composition"
   ) { context in
     guard let outcome = context.onCPU(0, {

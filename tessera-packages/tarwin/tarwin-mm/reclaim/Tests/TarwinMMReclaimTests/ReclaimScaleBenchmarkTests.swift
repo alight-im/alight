@@ -98,6 +98,243 @@ final class ReclaimScaleBenchmarkTests: XCTestCase {
     XCTAssertLessThan(large, small * 6)
   }
 
+  /// Populate object memory with independently owned compressed pages and
+  /// measure one owner-aware batch of exactly 32 complete conversions. Object
+  /// creation, compression and aging are outside the timed region. Physical
+  /// backing is deliberately small because compression releases each resident
+  /// frame before the next object is populated.
+  private func measureObjectSwapBatch(population: Int, shards: Int) -> Double {
+    var best = UInt64.max
+    for _ in 0..<3 {
+      var objectSlots = [MemoryObjectRecord](repeating: MemoryObjectRecord(), count: population)
+      var entrySlots = [MemoryObjectPage](repeating: MemoryObjectPage(), count: population)
+      var pageSlots = [MemoryPageSlot](repeating: MemoryPageSlot(), count: 4)
+      var memoryIndex = MemoryObjectSpaceIndex()
+      let backingMemory = UnsafeMutableRawPointer.allocate(byteCount: 4 * 4096, alignment: 4096)
+      defer { backingMemory.deallocate() }
+      var elapsed: UInt64?
+      var swapped: UInt32 = 0
+      objectSlots.withUnsafeMutableBufferPointer { objects in
+        entrySlots.withUnsafeMutableBufferPointer { entries in
+          pageSlots.withUnsafeMutableBufferPointer { pages in
+            let bytes = UnsafeMutableRawBufferPointer(start: backingMemory, count: 4 * 4096)
+            guard let space = MemoryObjectSpace(
+              objects: objects, entries: entries, pages: pages, bytes: bytes,
+              index: &memoryIndex, pageCapacity: 1, pageSize: 4096)
+            else {
+              XCTFail("object space")
+              return
+            }
+            var storage = [UInt8](repeating: 0, count: shards * 4096)
+            var slots = [CompressedSlot](repeating: CompressedSlot(), count: shards * 64)
+            var shardRecords = [CompressedSegmentShard](
+              repeating: CompressedSegmentShard(), count: shards)
+            var positions = [Int](repeating: 0, count: shards)
+            storage.withUnsafeMutableBufferPointer { storageBuffer in
+              slots.withUnsafeMutableBufferPointer { slotBuffer in
+                shardRecords.withUnsafeMutableBufferPointer { shardBuffer in
+                  positions.withUnsafeMutableBufferPointer { positionBuffer in
+                    guard
+                      var pool = CompressedSegment(
+                        identity: 10100 + UInt64(shards), storage: storageBuffer,
+                        slots: slotBuffer, shards: shardBuffer,
+                        shardPositions: positionBuffer)
+                    else {
+                      XCTFail("compressed pool")
+                              return
+                    }
+                    var table = ReclaimTestTable()
+                    var scratchArray = [UInt8](repeating: 0, count: 4096)
+                    let populated = scratchArray.withUnsafeMutableBufferPointer { scratch -> Bool in
+                      for index in 0..<population {
+                        guard let object = space.create(kind: .anonymous, pages: 1)
+                        else {
+                          XCTFail("object creation")
+                          return false
+                        }
+                        var byte = UInt8(index & 0xff)
+                        let written = withUnsafeBytes(of: &byte) { space.write(object, offset: 0, from: $0) }
+                        guard written else {
+                          XCTFail("object write")
+                          return false
+                        }
+                        guard space.compressPage(
+                          object, page: 0, tagged: false, scratch: scratch,
+                          pool: &pool, table: &table)
+                        else {
+                          XCTFail("object compression")
+                          return false
+                        }
+                      }
+                      return true
+                    }
+                    guard populated else {
+                              return
+                    }
+                    for _ in 0..<6 { pool.ageCompressedBlocks() }
+
+                    let batchSlots = Int(swapBatchExecutionLimit())
+                    var ledgerSlots = [SwapSlot](repeating: SwapSlot(), count: batchSlots)
+                    ledgerSlots.withUnsafeMutableBufferPointer { ledgerBuffer in
+                      var ledger = SwapLedger(slots: ledgerBuffer)
+                      var keyBytes = [UInt8](repeating: 0, count: 32)
+                      for i in keyBytes.indices { keyBytes[i] = UInt8(i * 5 + 1) }
+                      keyBytes.withUnsafeMutableBufferPointer { keyBuffer in
+                        guard let key = BootSwapKey(key: keyBuffer) else {
+                          XCTFail("key")
+                                      return
+                        }
+                        guard let geometry = SwapFileGeometry(
+                          stride: 4096, slots: UInt64(batchSlots), ceiling: UInt64(batchSlots))
+                        else {
+                          XCTFail("geometry")
+                                      return
+                        }
+                        var image = [UInt8](repeating: 0, count: batchSlots * 4096)
+                        var nonceBytes = [UInt8](repeating: 0, count: 24)
+                        let report = scratchArray.withUnsafeMutableBufferPointer { scratch in
+                          nonceBytes.withUnsafeMutableBufferPointer { nonce in
+                            image.withUnsafeMutableBufferPointer { imageBuffer in
+                              let start = Self.nanoseconds()
+                              let report = executeObjectSwapBatch(
+                                space: space, pool: &pool,
+                                coldThreshold: machineColdnessThresholds().coldest,
+                                blocks: swapBatchExecutionLimit(), ledger: &ledger,
+                                key: key, compressedScratch: scratch,
+                                swapOutput: { slot in
+                                  swapSlotWriteWindow(
+                                    backing: imageBuffer, geometry: geometry, slot: UInt64(slot))
+                                }, nonceScratch: nonce)
+                              elapsed = Self.nanoseconds() - start
+                              return report
+                            }
+                          }
+                        }
+                        swapped = report.swapped
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+      guard let elapsed, swapped == swapBatchExecutionLimit() else { return .infinity }
+      best = min(best, elapsed)
+    }
+    return Double(best)
+  }
+
+  func testOwnerAwareSwapBatchCostDoesNotGrowWithUnrelatedCompressedMemory() {
+    _ = measureObjectSwapBatch(population: 100, shards: 4)
+    let small = measureObjectSwapBatch(population: 100, shards: 4)
+    let large = measureObjectSwapBatch(population: 400, shards: 16)
+    print(
+      "owner-aware swap batch of 32: \(small) ns beside 100 compressed pages, "
+        + "\(large) ns beside 400")
+    XCTAssertLessThan(large, small * 6)
+  }
+
+  /// Fill a multi-shard compressed pool, age every block cold, and measure
+  /// one bounded swap batch. Setup is outside the timed region; the batch
+  /// publishes exactly 32 blocks in both populations, so growth in unrelated
+  /// cold compressed memory must not appear in selection cost.
+  private func measureSwapBatch(population: Int, shards: Int) -> Double {
+    var best = UInt64.max
+    for _ in 0..<3 {
+      var storage = [UInt8](repeating: 0, count: shards * 4096)
+      var slots = [CompressedSlot](repeating: CompressedSlot(), count: shards * 64)
+      var shardRecords = [CompressedSegmentShard](
+        repeating: CompressedSegmentShard(), count: shards)
+      var positions = [Int](repeating: 0, count: shards)
+      var elapsed: UInt64?
+      var published: UInt32 = 0
+      storage.withUnsafeMutableBufferPointer { storageBuffer in
+        slots.withUnsafeMutableBufferPointer { slotBuffer in
+          shardRecords.withUnsafeMutableBufferPointer { shardBuffer in
+            positions.withUnsafeMutableBufferPointer { positionBuffer in
+              guard
+                var segment = CompressedSegment(
+                  identity: 9900 + UInt64(shards), storage: storageBuffer,
+                  slots: slotBuffer, shards: shardBuffer,
+                  shardPositions: positionBuffer)
+              else {
+                XCTFail("multi-shard pool refused fixed storage")
+                return
+              }
+              var table = ReclaimTestTable()
+              let frame = compressibleFrame(0x70)
+              for _ in 0..<population {
+                guard segment.store(frame, tagged: false, table: &table) != nil else {
+                  XCTFail("benchmark pool capacity is too small for its population")
+                  return
+                }
+              }
+              for _ in 0..<6 { segment.ageCompressedBlocks() }
+
+              let batchSlots = Int(swapBatchExecutionLimit())
+              var ledgerSlots = [SwapSlot](repeating: SwapSlot(), count: batchSlots)
+              ledgerSlots.withUnsafeMutableBufferPointer { ledgerBuffer in
+                var ledger = SwapLedger(slots: ledgerBuffer)
+                var keyBytes = [UInt8](repeating: 0, count: 32)
+                for i in keyBytes.indices { keyBytes[i] = UInt8(truncatingIfNeeded: i * 11 + 1) }
+                keyBytes.withUnsafeMutableBufferPointer { keyBuffer in
+                  guard let key = BootSwapKey(key: keyBuffer) else {
+                    XCTFail("key")
+                    return
+                  }
+                  guard let geometry = SwapFileGeometry(
+                    stride: 4096, slots: UInt64(batchSlots), ceiling: UInt64(batchSlots))
+                  else {
+                    XCTFail("geometry")
+                    return
+                  }
+                  var image = [UInt8](repeating: 0, count: batchSlots * 4096)
+                  var scratch = [UInt8](repeating: 0, count: 4096)
+                  var nonceBytes = [UInt8](repeating: 0, count: 24)
+                  let report = nonceBytes.withUnsafeMutableBufferPointer { nonce in
+                    scratch.withUnsafeMutableBufferPointer { scratchBuffer in
+                      image.withUnsafeMutableBufferPointer { imageBuffer in
+                        let start = Self.nanoseconds()
+                        let report = executeSwapBatch(
+                          segment: segment,
+                          coldThreshold: machineColdnessThresholds().coldest,
+                          blocks: swapBatchExecutionLimit(),
+                          metadata: { _ in SwapFrameMetadata(logicalBytes: 4096, tagged: false) },
+                          ledger: &ledger, key: key, scratch: scratchBuffer,
+                          swapOutput: { slot in
+                            swapSlotWriteWindow(
+                              backing: imageBuffer, geometry: geometry, slot: UInt64(slot))
+                          }, nonceScratch: nonce)
+                        elapsed = Self.nanoseconds() - start
+                        return report
+                      }
+                    }
+                  }
+                  published = report.published
+                }
+              }
+            }
+          }
+        }
+      }
+      guard let elapsed, published == swapBatchExecutionLimit() else { return .infinity }
+      best = min(best, elapsed)
+    }
+    return Double(best)
+  }
+
+  func testSwapBatchCostDoesNotGrowWithUnrelatedCompressedMemory() {
+    _ = measureSwapBatch(population: 100, shards: 4)
+    let small = measureSwapBatch(population: 100, shards: 4)
+    let large = measureSwapBatch(population: 800, shards: 32)
+    print(
+      "swap batch of 32: \(small) ns beside 100 cold blocks, "
+        + "\(large) ns beside 800")
+    XCTAssertLessThan(large, small * 6)
+  }
+
   /// Publish and release the same compressed frame while a chosen number of
   /// unrelated slots remains active. The timed operation is the public
   /// high-level transfer: copy from compressed storage, encrypt, publish,
