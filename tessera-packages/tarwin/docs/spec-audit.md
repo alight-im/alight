@@ -20298,6 +20298,15 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   consumes this surface, the sleep operation still has no number, and the
   composition gaps of PW-110 through PW-116 stand.
 
+- LT-056 adds the user side of the train-private WorkInterval calls of
+  section 12.4/EX-188: create, join, leave, begin and complete in
+  `libtessera/Sources/LibTesseraNative/WorkIntervals.swift`.
+  `ObjectKernelTests.workIntervalCallsReachTheKernelObjectOwner` runs every
+  method through the production `WorkIntervalCalls` decoder and
+  `KernelWorkIntervalSpace` on aarch64, x64 and rv64 argument passing.
+  **Gaps:** host evidence only; no train composition yet wires the provider
+  into the scheduler's production kernel composition.
+
 ### §32 Limits — Partial
 
 - Enforced in source: handles (`tarwin-object/Sources/TarwinObject/Handle.swift:2`),

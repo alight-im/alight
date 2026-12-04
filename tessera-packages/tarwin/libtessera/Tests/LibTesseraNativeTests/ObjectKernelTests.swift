@@ -13,6 +13,8 @@ import TarwinObjectCalls
 import TarwinSync
 import TarwinSyncCalls
 import TarwinSyscall
+import TarwinSched
+import TarwinWorkIntervalKernel
 import Testing
 
 // Section 31 rows "Objects and handles", "Events" and "Threads and
@@ -32,6 +34,8 @@ final class ObjectKernel: @unchecked Sendable {
   let ports: UnsafeMutablePointer<KernelPortSpace>
   /// The kernel's timer pool (`TarwinIPCKernel`), over the same object space.
   let timers: UnsafeMutablePointer<KernelTimerSpace>
+  /// The kernel's WorkInterval object owner, over the same object space.
+  let intervals: UnsafeMutablePointer<KernelWorkIntervalSpace>
   /// The Monotonic clock while it is nonzero; the host's own otherwise.
   let manualClock = Atomic<UInt64>(0)
   /// Whether the process holds `tessera.power.wake`.
@@ -52,6 +56,10 @@ final class ObjectKernel: @unchecked Sendable {
   private var memories: [UInt64: UnsafeMutableRawBufferPointer] = [:]
   private var ringPins: [UInt64: (memory: UInt64, range: Range<UInt64>)] = [:]
   private var nextRingPin: UInt64 = 1
+  private let schedulerLock = NSLock()
+  private var scheduledThreads: Set<UInt64> = []
+  private var intervalChangeCount = 0
+  private var intervalDepartures: [UInt64] = []
 
   private func slab<T: ~Copyable>(_ type: T.Type, _ count: Int) -> UnsafeMutableBufferPointer<T> {
     let buffer = UnsafeMutableBufferPointer<T>.allocate(capacity: count)
@@ -73,6 +81,7 @@ final class ObjectKernel: @unchecked Sendable {
     tasks = .allocate(capacity: 1)
     ports = .allocate(capacity: 1)
     timers = .allocate(capacity: 1)
+    intervals = .allocate(capacity: 1)
     func queue() -> UnsafePointer<AddressQueue> {
       let buckets = slab(AddressBucket.self, 64)
       for index in buckets.indices { buckets.initializeElement(at: index, to: AddressBucket()) }
@@ -129,6 +138,12 @@ final class ObjectKernel: @unchecked Sendable {
         timerShards: slab(TimerShard.self, timerShards),
         timerTables: slab(TimerTable.self, timerShards), perShard: timerPool,
         timerSlots: slab(TimerSlot.self, timerShards * timerPool))!)
+    intervals.initialize(
+      to: KernelWorkIntervalSpace(
+        objects: UnsafePointer(space), koids: UnsafePointer(koids),
+        records: slab(WorkIntervalRecord.self, 4), headers: slab(ObjectHeader.self, 4),
+        members: slab(UInt64.self, 16), indexKeys: slab(UInt64.self, 32),
+        indexSlots: slab(Int32.self, 32), membersPerInterval: 4, referenceCapacity: 1_000)!)
     let slots = slab(ThreadSlot.self, threads)
     slots.initialize(repeating: ThreadSlot())
     process = tasks.pointee.createProcess(
@@ -142,6 +157,7 @@ final class ObjectKernel: @unchecked Sendable {
     tasks.deallocate()
     ports.deallocate()
     timers.deallocate()
+    intervals.deallocate()
     koids.deallocate()
   }
 
@@ -239,6 +255,56 @@ final class ObjectKernel: @unchecked Sendable {
     return space.pointee.eventCount
   }
 
+  /// A thread object named in the process with the rights a created thread
+  /// handle carries. The test's scheduler boundary knows its koid when
+  /// `scheduled` is true.
+  func workIntervalThread(scheduled: Bool = true) -> (handle: Handle, koid: UInt64) {
+    let header = slab(ObjectHeader.self, 1)
+    header.initializeElement(
+      at: 0,
+      to: ObjectHeader(
+        source: koids.pointee, ownerJob: process.pointee.job, kind: TarwinKind.thread,
+        maximumRights: TarwinRights.defaultCreated)!)
+    let koid = header[0].koid
+    var calls = KernelCallContext(
+      space: UnsafePointer(space), process: process,
+      machine: Machine(kernel: self, threadSlot: 0, objectWait: false))
+    let name = calls.withWriter { table, lifecycle -> UInt64 in
+      guard
+        case .installed(let name) = table.install(
+          UnsafePointer(header.baseAddress!), rights: TarwinRights.defaultCreated)
+      else { return 0 }
+      if header[0].release() == .destroy { lifecycle.retire(UnsafePointer(header.baseAddress!)) }
+      return name
+    }
+    if scheduled {
+      schedulerLock.lock()
+      scheduledThreads.insert(koid)
+      schedulerLock.unlock()
+    }
+    return (Handle(raw: name), koid)
+  }
+
+  func settleWorkIntervals() {
+    intervals.pointee.settle(machine: Machine(kernel: self, threadSlot: 0, objectWait: false))
+    intervals.pointee.reclaim()
+  }
+
+  var workIntervalChangeCount: Int {
+    schedulerLock.lock()
+    defer { schedulerLock.unlock() }
+    return intervalChangeCount
+  }
+  var workIntervalDepartures: [UInt64] {
+    schedulerLock.lock()
+    defer { schedulerLock.unlock() }
+    return intervalDepartures
+  }
+  fileprivate func noteWorkIntervalChanged() { intervalChangeCount += 1 }
+  fileprivate func noteWorkIntervalDeparture(_ thread: UInt64) {
+    intervalDepartures.append(thread)
+  }
+
   fileprivate func owner(of word: UInt32) -> UInt64 {
     condition.lock()
     defer { condition.unlock() }
@@ -323,7 +389,7 @@ final class ObjectKernel: @unchecked Sendable {
     }
   }
 
-  struct Machine: CallMachine {
+  struct Machine: WorkIntervalMachine {
     let kernel: ObjectKernel
     let threadSlot: Int
     /// Which wait table the dispatched call sleeps in.
@@ -376,6 +442,7 @@ final class ObjectKernel: @unchecked Sendable {
     // as in the kernel's own machine.
     func destroy(_ header: UnsafePointer<ObjectHeader>) {
       if kernel.ports.pointee.destroy(header) { return }
+      if kernel.intervals.pointee.destroy(header) { return }
       _ = kernel.timers.pointee.destroy(header)
     }
     func lastHandleClosed(koid: UInt64, kind: UInt32) {
@@ -399,6 +466,20 @@ final class ObjectKernel: @unchecked Sendable {
       _ policy: ThreadPolicy, toThread thread: UInt64,
       of process: UnsafeMutablePointer<ProcessCallState>
     ) -> ThreadApplyResult { .unsupported }
+
+    // The scheduler boundary the work-interval object owner needs. The test
+    // names the threads the scheduler knows and records that a membership,
+    // window or history change reached it.
+    func withScheduler<R>(_ body: () -> R) -> R {
+      kernel.schedulerLock.lock()
+      defer { kernel.schedulerLock.unlock() }
+      return body()
+    }
+    func isScheduled(thread: UInt64) -> Bool { kernel.scheduledThreads.contains(thread) }
+    func intervalChanged(_ interval: borrowing WorkInterval, now: UInt64) {
+      kernel.noteWorkIntervalChanged()
+    }
+    func memberLeft(thread: UInt64, now: UInt64) { kernel.noteWorkIntervalDeparture(thread) }
   }
 }
 
@@ -425,7 +506,12 @@ struct ObjectGate: NativeGate {
         second: CallProviderRouter(
           first: ObjectWaitCalls(context: context),
           second: CallProviderRouter(
-            first: ObjectPropertyCalls(context: context), second: WaitCalls(context: context)))))
+            first: ObjectPropertyCalls(context: context),
+          second: CallProviderRouter(
+            first: WaitCalls(context: context),
+            second: WorkIntervalCalls(
+              context: KernelWorkIntervalContext(
+                calls: context, space: UnsafePointer(kernel.intervals))))))))
     var scratch = [UInt64](repeating: 0, count: 16)
     let outcome = scratch.withUnsafeMutableBufferPointer { scratch in
       dispatchCall(
@@ -769,4 +855,45 @@ private var everyISA: [CallISA] { [.aarch64, .x64, .rv64] }
   for worker in workers { #expect(worker.result() == .some(nil)) }
   #expect(counter.pointee == 1 + 3 * rounds)
   #expect(word.pointee.load(ordering: .sequentiallyConsistent) == 0)
+}
+
+@Test func workIntervalCallsReachTheKernelObjectOwner() throws {
+  for isa in everyISA {
+    let kernel = ObjectKernel()
+    var tessera = kernel.tessera(thread: 0, isa: isa)
+    let interval = try tessera.workIntervalCreate()
+    #expect(try tessera.handleInfo(interval).type == .workInterval)
+    #expect(try tessera.handleInfo(interval).rights.isSuperset(of: [.write, .manage]))
+
+    let thread = kernel.workIntervalThread()
+    try tessera.workIntervalJoin(interval, thread: thread.handle)
+    #expect(kernel.workIntervalChangeCount == 1)
+    #expect(refusal { try tessera.workIntervalJoin(interval, thread: thread.handle) } == .badState)
+
+    let writeOnly = try tessera.handleDuplicate(interval, rights: [.write])
+    #expect(refusal { try tessera.workIntervalJoin(writeOnly, thread: thread.handle) }
+      == .accessDenied)
+    try tessera.handleClose(writeOnly)
+
+    kernel.manualClock.store(100, ordering: .relaxed)
+    #expect(refusal { _ = try tessera.workIntervalBegin(interval, start: 200, deadline: 200) }
+      == .invalidArgument)
+    let epoch = try tessera.workIntervalBegin(interval, start: 110, deadline: 240)
+    #expect(epoch != 0)
+    #expect(refusal { _ = try tessera.workIntervalBegin(interval, start: 120, deadline: 240) }
+      == .badState)
+    #expect(refusal { try tessera.workIntervalComplete(interval, epoch: epoch + 1) }
+      == .invalidArgument)
+
+    kernel.manualClock.store(180, ordering: .relaxed)
+    try tessera.workIntervalComplete(interval, epoch: epoch)
+    try tessera.workIntervalLeave(interval, thread: thread.handle)
+    #expect(kernel.workIntervalDepartures == [thread.koid])
+    #expect(refusal { try tessera.workIntervalLeave(interval, thread: thread.handle) } == .notFound)
+
+    try tessera.handleClose(thread.handle)
+    try tessera.handleClose(interval)
+    kernel.settleWorkIntervals()
+    #expect(kernel.intervals.pointee.intervalCount == 0)
+  }
 }

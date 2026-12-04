@@ -174,6 +174,15 @@ the fixed 288-byte wire record, source selection and enablement, unregistration,
 process-energy accounts and shutdown outcomes. The test context writes exactly
 one kernel wire record into each caller-owned buffer and records the words the
 production decoder understood.
+`ObjectKernelTests.workIntervalCallsReachTheKernelObjectOwner` runs the five
+work-interval calls (section 12.4, EX-188, LT-056) through the kernel's own
+`WorkIntervalCalls` provider and `KernelWorkIntervalSpace` on all three ISAs:
+a WorkInterval object is created with the expected type and rights, membership
+is Manage-checked and duplicate membership refuses, an invalid deadline is
+refused before a window begins, the returned epoch and the active state gate
+completion and re-begin, a departing member reaches the test's scheduler
+boundary, and closing the last name retires the interval through the object
+owner's settle/reclaim path.
 `ClockKernelTests` runs the Time row over the kernel's clocks
 (`TarwinTimeKernel`: `KernelClockSpace`, `KernelTimeContext`) and its
 `TimeCalls`, `TimeDetailsCalls` and `ClockCalls`, with the `Clock` resource
@@ -361,5 +370,5 @@ and with 64, a probe ring record read from a ring of 64 slots and of
 65,536, and a trace event of a disabled category and one written to a ring
 of 64 slots and of 65,536).
 
-Choices made where the specification is silent are LT-001 to LT-055 in
+Choices made where the specification is silent are LT-001 to LT-056 in
 `../docs/decisions.md`.

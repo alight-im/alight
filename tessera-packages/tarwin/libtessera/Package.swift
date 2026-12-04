@@ -36,6 +36,9 @@ let package = Package(
     // Tests only: the power service bank is run against the kernel's own
     // provider for the section 26 service calls.
     .package(name: "TarwinPowerKernel", path: "../tarwin-power/power-kernel"),
+    // Tests only: the work-interval bank is run against the kernel's own
+    // object owner and call provider.
+    .package(name: "TarwinWorkIntervalKernel", path: "../tarwin-syscall/work-intervals"),
     // Tests only: the device bank is run against the kernel's providers for
     // the section 19 and section 22 calls.
     .package(name: "TarwinDevice", path: "../tarwin-device"),
@@ -99,6 +102,7 @@ let package = Package(
         .product(name: "TarwinProbeEntries", package: "tarwin-probe"),
         .product(name: "TarwinProbeKernel", package: "TarwinProbeKernel"),
         .product(name: "TarwinPowerKernel", package: "TarwinPowerKernel"),
+        .product(name: "TarwinWorkIntervalKernel", package: "TarwinWorkIntervalKernel"),
         .product(name: "TarwinDevice", package: "TarwinDevice"),
         .product(name: "TarwinGPU", package: "TarwinGPU"),
         .product(name: "TarwinIoCompletion", package: "TarwinDevice"),
