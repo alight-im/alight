@@ -24,7 +24,10 @@ public struct StackBounds: Sendable, Equatable {
   }
   @_semantics("tarwin.context.any")
   func holdsRecord(at address: UInt64) -> Bool {
-    address >= low && address <= high - 16 && address & 7 == 0
+    // A stack smaller than one record is valid input to `init` (it is only
+    // required to be a non-empty aligned range), so the end test must not
+    // subtract below zero.
+    address >= low && address <= high && high - address >= 16 && address & 7 == 0
   }
 }
 
