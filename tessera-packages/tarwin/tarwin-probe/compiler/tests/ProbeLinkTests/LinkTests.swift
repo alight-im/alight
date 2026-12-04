@@ -60,7 +60,7 @@ private let architectures: [ProbeArchitecture] = [.aarch64, .x64, .rv64]
 private func chain(_ length: Int, unreached: Int = 0) -> ObjectBuilder {
   var builder = ObjectBuilder()
   builder.parts.append(
-    .init(name: ".text.entry", bytes: ObjectBuilder.jump, relocations: [(1, 4, 1, -4)]))
+    .init(name: ".text.entry", bytes: ObjectBuilder.jump, relocations: [(5, 4, 1, -4)]))
   builder.names.append(.init(name: "tarwin_probe_entry", part: 0))
   for index in 1...length {
     let last = index == length
@@ -68,7 +68,7 @@ private func chain(_ length: Int, unreached: Int = 0) -> ObjectBuilder {
       .init(
         name: ".text.f\(index)",
         bytes: last ? ObjectBuilder.returning(4 | UInt32(index) << 8) : ObjectBuilder.jump,
-        relocations: last ? [] : [(1, 4, index + 1, -4)]))
+        relocations: last ? [] : [(5, 4, index + 1, -4)]))
     builder.names.append(.init(name: "f\(index)", part: index))
   }
   for index in 0..<unreached {
@@ -91,14 +91,14 @@ private func chain(_ length: Int, unreached: Int = 0) -> ObjectBuilder {
   // An undefined symbol that is no helper.
   var builder = chain(1)
   builder.names.append(.init(name: "memset", part: nil))
-  builder.parts[0].relocations = [(1, 4, 2, -4)]
+  builder.parts[0].relocations = [(5, 4, 2, -4)]
   #expect(
     refusal(linkProbeObject(builder.build(), architecture: .x64)) == .unresolved("memset"))
 
   // The same symbol, referenced only from code the entry does not reach.
   builder = chain(1, unreached: 1)
   builder.names.append(.init(name: "memset", part: nil))
-  builder.parts[2].relocations = [(1, 4, 2, -4)]
+  builder.parts[2].relocations = [(5, 4, 2, -4)]
   #expect(linked(linkProbeObject(builder.build(), architecture: .x64)) != nil)
 
   // Writable data, and data without file bytes.
@@ -106,8 +106,8 @@ private func chain(_ length: Int, unreached: Int = 0) -> ObjectBuilder {
     builder = chain(1)
     builder.parts.append(.init(name: ".data", bytes: [0, 0, 0, 0], flags: flags, type: type))
     builder.names.append(.init(name: "state", part: 2, info: 0x11))
-    builder.parts[1].bytes = [0x8b, 0x05, 0, 0, 0, 0, 0xc3]
-    builder.parts[1].relocations = [(2, 2, 2, -4)]
+    builder.parts[1].bytes = ObjectBuilder.endbr + [0x8b, 0x05, 0, 0, 0, 0, 0xc3]
+    builder.parts[1].relocations = [(6, 2, 2, -4)]
     #expect(refusal(linkProbeObject(builder.build(), architecture: .x64)) == .section(".data"))
   }
 
@@ -115,15 +115,15 @@ private func chain(_ length: Int, unreached: Int = 0) -> ObjectBuilder {
   builder = chain(1)
   builder.parts.append(.init(name: ".rodata", bytes: [1, 2, 3, 4], flags: 2))
   builder.names.append(.init(name: "table", part: 2, info: 0x11))
-  builder.parts[1].bytes = [0x8b, 0x05, 0, 0, 0, 0, 0xc3]
-  builder.parts[1].relocations = [(2, 2, 2, -4)]
+  builder.parts[1].bytes = ObjectBuilder.endbr + [0x8b, 0x05, 0, 0, 0, 0, 0xc3]
+  builder.parts[1].relocations = [(6, 2, 2, -4)]
   #expect(linked(linkProbeObject(builder.build(), architecture: .x64)) != nil)
 
   // Relocations that need the load address or a table: absolute 64-bit,
   // GOT-relative, absolute 32-bit.
   for kind: UInt32 in [1, 9, 10, 11, 41, 42] {
     builder = chain(2)
-    builder.parts[0].relocations = [(1, kind, 1, -4)]
+    builder.parts[0].relocations = [(5, kind, 1, -4)]
     #expect(
       refusal(linkProbeObject(builder.build(), architecture: .x64))
         == .relocation(section: ".text.entry", kind: kind))
@@ -131,10 +131,10 @@ private func chain(_ length: Int, unreached: Int = 0) -> ObjectBuilder {
 
   // A relocation whose place is not inside its section.
   builder = chain(2)
-  builder.parts[0].relocations = [(3, 4, 1, -4)]
+  builder.parts[0].relocations = [(7, 4, 1, -4)]
   #expect(
     refusal(linkProbeObject(builder.build(), architecture: .x64))
-      == .reach(section: ".text.entry", offset: 3))
+      == .reach(section: ".text.entry", offset: 7))
 
   // No entry, a local entry, an entry that is data.
   builder = chain(1)

@@ -25,6 +25,7 @@ let package = Package(
     .library(name: "TvmmFuzz", targets: ["TvmmFuzz"]),
     .library(name: "GpuFuzz", targets: ["GpuFuzz"]),
     .library(name: "PowerFuzz", targets: ["PowerFuzz"]),
+    .library(name: "ObjectFuzz", targets: ["ObjectFuzz"]),
     .library(name: "FuzzTargets", targets: ["FuzzTargets"]),
     .executable(name: "tarwin-fuzz", targets: ["tarwin-fuzz"]),
   ],
@@ -136,9 +137,11 @@ let package = Package(
         .product(name: "TvGpuGuest", package: "tvgpu")]),
     .target(name: "PowerFuzz",
       dependencies: ["FuzzCore", .product(name: "TarwinPower", package: "tarwin-power")]),
+    .target(name: "ObjectFuzz",
+      dependencies: ["FuzzCore", .product(name: "TarwinObject", package: "tarwin-object")]),
     .target(name: "FuzzTargets",
       dependencies: ["FuzzCore", "ImageFuzz", "SyscallEntryFuzz", "MemoryFuzz", "NetFuzz", "FileSystemFuzz",
-        "HypervisorFuzz", "RingPeerFuzz", "HardeningFuzz", "PanicFuzz", "ProbeFuzz", "BootFuzz", "UpdateFuzz", "FirmwareFuzz", "InputFuzz", "VirtioFuzz", "UsbFuzz", "NvmeFuzz", "TvmmFuzz", "GpuFuzz", "PowerFuzz"]),
+        "HypervisorFuzz", "RingPeerFuzz", "HardeningFuzz", "PanicFuzz", "ProbeFuzz", "BootFuzz", "UpdateFuzz", "FirmwareFuzz", "InputFuzz", "VirtioFuzz", "UsbFuzz", "NvmeFuzz", "TvmmFuzz", "GpuFuzz", "PowerFuzz", "ObjectFuzz"]),
     .executableTarget(name: "tarwin-fuzz", dependencies: ["FuzzCore", "FuzzTargets"]),
     .testTarget(name: "FuzzCoreTests", dependencies: ["FuzzCore"], path: "tests/FuzzCoreTests"),
     .testTarget(
@@ -185,4 +188,6 @@ let package = Package(
       path: "tests/UpdateFuzzTests"),
     .testTarget(name: "PowerFuzzTests", dependencies: ["FuzzCore", "PowerFuzz"],
       path: "tests/PowerFuzzTests"),
+    .testTarget(name: "ObjectFuzzTests", dependencies: ["FuzzCore", "ObjectFuzz"],
+      path: "tests/ObjectFuzzTests"),
   ])

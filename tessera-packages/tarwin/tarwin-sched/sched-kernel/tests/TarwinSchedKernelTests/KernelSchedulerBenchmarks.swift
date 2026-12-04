@@ -313,6 +313,33 @@ final class KernelSchedulerBenchmarks: XCTestCase {
     XCTAssertGreaterThan(FlatPlatform.state.frequencyRequests, 0)
   }
 
+  /// Applying and clearing one interval's boost beside the thread limit's
+  /// worth of residents. The operation visits the interval's one member,
+  /// never the unrelated residents or processors.
+  func testWorkIntervalBoostBenchmarkAtThreadLimit() {
+    let scheduler = filled()
+    let members = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: 1)
+    members.initialize(repeating: 0)
+    defer { members.deallocate() }
+    guard var interval = WorkInterval(owner: 1, referenceCapacity: 100, members: members)
+    else { return XCTFail() }
+    XCTAssertTrue(interval.join(1, by: 1))
+    let base = scheduler.monotonic()
+    guard let first = interval.begin(by: 1, start: base, deadline: base + 100),
+      interval.charge(1, epoch: first, from: base, to: base + 40, capacity: 100),
+      interval.complete(by: 1, epoch: first, now: base + 40),
+      interval.begin(by: 1, start: base + 100, deadline: base + 101) != nil
+    else { return XCTFail() }
+    while scheduler.monotonic() <= base + 101 { FlatPlatform.state.now += 1 }
+    measure {
+      for _ in 0..<1_024 {
+        let now = scheduler.monotonic()
+        XCTAssertTrue(scheduler.applyWorkIntervalBoosts(interval, now: now))
+        XCTAssertTrue(scheduler.clearWorkIntervalBoost(1, now: scheduler.monotonic()))
+      }
+    }
+  }
+
   /// A synchronous call's thread states beside the thread limit's worth of
   /// residents: a server parks as a receiver, a caller lends it its
   /// scheduling context, the server gives it back with the reply.

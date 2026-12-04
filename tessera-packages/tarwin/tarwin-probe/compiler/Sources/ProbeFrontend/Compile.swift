@@ -24,16 +24,43 @@ public func probeCompilerTarget(_ architecture: ProbeArchitecture) -> String {
 }
 
 /// The code model a probe is compiled under beyond the kernel profile's
-/// language (PR-044). A hit runs on the kernel stack of whatever the hook
-/// interrupted, with interrupts possibly enabled and no floating-point or
+/// language (PR-044, PR-053). A hit runs on the kernel stack of whatever the
+/// hook interrupted, with interrupts possibly enabled and no floating-point or
 /// vector state saved: the text may use neither a red zone below the stack
-/// pointer nor a floating-point or vector register.
+/// pointer nor a floating-point or vector register. The target's forward-edge
+/// hardening is emitted, not asserted: landing pads at every function entry,
+/// exactly as the kernel image's own compile (the kernel the probe runs in is
+/// mapped with indirect-branch tracking on). No switch may become a jump
+/// table — its dispatch would be an untracked indirect jump whose targets no
+/// audit can enumerate — and a call that does not return is followed by a
+/// trap, so no reading of the image runs on into the function placed after
+/// it.
 public func probeCodeModelArguments(_ architecture: ProbeArchitecture) -> [String] {
   switch architecture {
-  case .aarch64: return ["-Xcc", "-mgeneral-regs-only"]
-  case .x64: return ["-Xcc", "-mno-red-zone", "-Xcc", "-mno-sse", "-Xcc", "-mno-mmx"]
+  case .aarch64:
+    // BTI landing pads at every function entry, exactly as the kernel's own
+    // compile: probe text executes with the kernel's guarded pages.
+    return [
+      "-Xcc", "-mgeneral-regs-only", "-Xcc", "-mbranch-protection=bti",
+      "-Xllvm", "-min-jump-table-entries=2147483647", "-Xllvm", "-trap-unreachable",
+    ]
+  case .x64:
+    return [
+      "-Xcc", "-mno-red-zone", "-Xcc", "-mno-sse", "-Xcc", "-mno-mmx",
+      "-Xcc", "-fcf-protection=branch",
+      "-Xllvm", "-min-jump-table-entries=2147483647", "-Xllvm", "-trap-unreachable",
+    ]
   // The embedded RV64 target has no F, D or V extension to begin with.
-  case .rv64: return []
+  // Zicfilp landing pads at every function entry; the RISC-V back end's own
+  // jump-table option joins the suppression because a function optimized for
+  // size ignores the minimum-entry count alone.
+  case .rv64:
+    return [
+      "-Xcc", "-fcf-protection=branch", "-Xcc", "-march=rv64imac_zicfilp1p0",
+      "-Xcc", "-mabi=lp64", "-Xcc", "-menable-experimental-extensions",
+      "-Xllvm", "-riscv-min-jump-table-entries=2147483647",
+      "-Xllvm", "-max-jump-table-size=0", "-Xllvm", "-trap-unreachable",
+    ]
   }
 }
 

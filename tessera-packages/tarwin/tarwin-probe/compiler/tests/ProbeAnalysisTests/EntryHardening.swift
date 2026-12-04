@@ -63,11 +63,18 @@ import Testing
     !probeEntryLandingPadValid(
       architecture: .rv64, codeBytes: UInt64(rv64NonzeroLabel.count), entryOffset: 0,
       byte: { rv64NonzeroLabel[Int($0)] }))
-  let rv64UnalignedLanding: [UInt8] = [0, 0, 0x17, 0, 0, 0, 0, 0]
+  // Under the compressed-instruction code model even alignment is enough
+  // (PR-053): the same pad at an odd offset is not an instruction at all.
+  let rv64EvenLanding: [UInt8] = [0, 0, 0x17, 0, 0, 0, 0, 0]
+  #expect(
+    probeEntryLandingPadValid(
+      architecture: .rv64, codeBytes: UInt64(rv64EvenLanding.count), entryOffset: 2,
+      byte: { rv64EvenLanding[Int($0)] }))
+  let rv64OddLanding: [UInt8] = [0, 0, 0, 0x17, 0, 0, 0, 0]
   #expect(
     !probeEntryLandingPadValid(
-      architecture: .rv64, codeBytes: UInt64(rv64UnalignedLanding.count), entryOffset: 2,
-      byte: { rv64UnalignedLanding[Int($0)] }))
+      architecture: .rv64, codeBytes: UInt64(rv64OddLanding.count), entryOffset: 3,
+      byte: { rv64OddLanding[Int($0)] }))
 }
 
 @Test func verifiedImageEmissionRejectsACodeEntryWithoutItsLandingPadBeforeWriting() {
