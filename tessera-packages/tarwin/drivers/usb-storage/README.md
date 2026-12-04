@@ -111,9 +111,9 @@ without rounding or replay; it does not promise that reads return zero.
 interface's node (class 8, subclass 6, Bulk-Only protocol 0x50 or UAS
 protocol 0x62). It connects the node's `UsbDevice` endpoint, opens the
 ring session over memory the driver runtime grants, scans the interface's
-logical units — every unit of a Bulk-Only interface, the first of a UAS
-one, since multi-unit UAS discovery (REPORT LUNS) and per-unit channels
-over one session are not written yet — and registers each served unit
+logical units — every unit of a Bulk-Only interface, and every unit a UAS
+target reports through REPORT LUNS, addressed over logical-unit channels
+sharing the one open session — and registers each served unit
 with the kernel block layer through `USBMassStorageEnvironment`, the seam
 the driver runtime implements: session memory, the session pump (the
 clock, and the wait that tells the USB host the ring has news and parks

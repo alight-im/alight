@@ -1,3 +1,4 @@
+import Synchronization
 import UsbDeviceRing
 import TarwinIPC
 import UsbHost
@@ -21,6 +22,10 @@ public final class UsbRingUASTransport: SCSICommandTransport {
   private var client: UsbDeviceRingClient
   private let region: UsbTransferRegion
   private let pump: any UsbRingStoragePump
+  /// One wire command at a time across every logical-unit channel sharing
+  /// this session. The wait inside a command is the pump's synchronous park,
+  /// so holding the gate is what serializes the SCSI contract itself.
+  private let commandGate = Mutex(())
   private let timeoutMicroseconds: UInt64
   public let interface: UASInterface
   public let lun: UInt8
@@ -220,14 +225,14 @@ public final class UsbRingUASTransport: SCSICommandTransport {
     [UInt8(value >> 8), UInt8(value & 0xff)]
   }
 
-  private var lunBytes: [UInt8] {
+  private func lunBytes(_ lun: UInt8) -> [UInt8] {
     [0, lun, 0, 0, 0, 0, 0, 0]
   }
 
-  private func commandBytes(_ cdb: [UInt8], tag: UInt16) -> [UInt8] {
+  private func commandBytes(_ cdb: [UInt8], tag: UInt16, lun: UInt8) -> [UInt8] {
     // The fixed CDB field is sixteen bytes; every command USBDisk issues
     // fits it, so the extension length is zero.
-    [1, 0] + big16(tag) + [0, 0, 0, 0] + lunBytes + cdb
+    [1, 0] + big16(tag) + [0, 0, 0, 0] + lunBytes(lun) + cdb
       + [UInt8](repeating: 0, count: 16 - cdb.count)
   }
 
@@ -384,6 +389,19 @@ public final class UsbRingUASTransport: SCSICommandTransport {
   }
 
   func run(_ cdb: [UInt8], _ transfer: Transfer) throws -> [UInt8] {
+    try run(lun: lun, cdb, transfer)
+  }
+
+  /// Run one serialized command addressed to `lun`. This is the shared
+  /// channel operation below the per-unit transports; callers outside the
+  /// package still see the transport's own logical unit through `run`.
+  func run(lun: UInt8, _ cdb: [UInt8], _ transfer: Transfer) throws -> [UInt8] {
+    try commandGate.withLock { _ in
+      try runLocked(lun: lun, cdb: cdb, transfer: transfer)
+    }
+  }
+
+  private func runLocked(lun: UInt8, cdb: [UInt8], transfer: Transfer) throws -> [UInt8] {
     guard !stopped else { throw StorageError.detached }
     let expectedBytes: Int
     switch transfer {
@@ -398,7 +416,7 @@ public final class UsbRingUASTransport: SCSICommandTransport {
     automaticSense = nil
     do {
       let state = CommandState()
-      let command = commandBytes(cdb, tag: tag)
+      let command = commandBytes(cdb, tag: tag, lun: lun)
       state.commandLength = command.count
       try submitStatus(tag)
       if usesStreams {
@@ -428,7 +446,7 @@ public final class UsbRingUASTransport: SCSICommandTransport {
     } catch StorageError.shortTransfer {
       throw StorageError.shortTransfer
     } catch {
-      guard recoverAfterFailure() else { throw StorageError.detached }
+      guard recoverAfterFailure(lun: lun) else { throw StorageError.detached }
       throw error
     }
   }
@@ -437,7 +455,7 @@ public final class UsbRingUASTransport: SCSICommandTransport {
   /// region, then resets the logical unit. Cancellation of a transfer is
   /// not finished when the cancel operation is answered: the transfer's
   /// own completion is what proves that the host has made its last write.
-  private func recoverAfterFailure() -> Bool {
+  private func recoverAfterFailure(lun: UInt8) -> Bool {
     do {
       for endpoint in [interface.status, interface.input, interface.output, interface.command] {
         try postCancel(endpoint)
@@ -450,7 +468,7 @@ public final class UsbRingUASTransport: SCSICommandTransport {
         guard answer.status == .completed else { throw StorageError.transport }
       }
       haltedEndpoints.removeAll()
-      try logicalUnitReset()
+      try logicalUnitReset(lun: lun)
       return true
     } catch {
       stopped = true
@@ -471,10 +489,10 @@ public final class UsbRingUASTransport: SCSICommandTransport {
     return true
   }
 
-  private func logicalUnitReset() throws {
+  private func logicalUnitReset(lun: UInt8) throws {
     beginOperation()
     let tag = takeTag()
-    let task = [5, 0] + big16(tag) + [0x08, 0, 0, 0] + lunBytes
+    let task = [5, 0] + big16(tag) + [0x08, 0, 0, 0] + lunBytes(lun)
     try submitStatus(tag)
     try submitCommand(task, tag: tag)
     var response: UInt8?
@@ -509,5 +527,32 @@ public final class UsbRingUASTransport: SCSICommandTransport {
     }
     // A logical-unit reset has completed only when the target says it succeeded.
     guard response == 8 else { throw StorageError.transport }
+  }
+
+  /// A logical-unit view of this session. All such views share the session's
+  /// fixed transfer lanes and are serialized by the transport's command gate.
+  func logicalUnit(_ lun: UInt8) -> UsbRingUASLogicalUnit {
+    UsbRingUASLogicalUnit(transport: self, lun: lun)
+  }
+}
+
+/// One logical unit addressed over a shared UAS ring session. The channel
+/// owns no wire state of its own: tags, readiness, data lanes and recovery
+/// remain the shared transport's, while the channel supplies only the unit
+/// number every command and logical-unit reset carries.
+final class UsbRingUASLogicalUnit: SCSICommandTransport {
+  private let transport: UsbRingUASTransport
+  let lun: UInt8
+
+  init(transport: UsbRingUASTransport, lun: UInt8) {
+    self.transport = transport
+    self.lun = lun
+  }
+
+  var transferLimit: Int { transport.transferLimit }
+  var automaticSense: [UInt8]? { transport.automaticSense }
+
+  func run(_ cdb: [UInt8], _ transfer: Transfer) throws -> [UInt8] {
+    try transport.run(lun: lun, cdb, transfer)
   }
 }
