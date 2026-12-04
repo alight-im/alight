@@ -17,10 +17,9 @@ import TarwinMM
 //                 `hart_start` on rv64). The processor installs its security
 //                 features and the machine's translation regime before it
 //                 runs any other kernel code, takes its traps and interrupt
-//                 controller state, reports itself online and waits for
-//                 interrupts. The run queue is still the boot processor's:
-//                 a started processor runs no thread until the scheduler is
-//                 composed per processor.
+//                 controller state, reports itself online and becomes the
+//                 idle thread of its own run queue; its first thread wakes
+//                 the startup thread across processors (IM-041).
 //
 // An architecture whose start is not composed enumerates the boot processor
 // alone, and the stage is then reached with one processor online.
@@ -70,12 +69,13 @@ struct ProcessorPlacement {
 
 /// The index of the processor running this code: its control block's slot
 /// in the per-CPU range. Zero before the processor has a block there.
+@_semantics("tarwin.context.any")
 func currentProcessorIndex() -> Int {
   #if arch(arm64) || arch(riscv64)
     guard let record = bootRecord(), let layout = record.pointee.layout else { return 0 }
     let block = archControlBlock()
-    let base = layout.base(.perCPU)
-    guard block >= base, block - base < layout.bytes(.perCPU) else { return 0 }
+    let base = layout.perCPUBase
+    guard block >= base, block - base < layout.perCPUBytes else { return 0 }
     let index = Int((block - base) / perCPUSlotBytes)
     return index < composedProcessorLimit ? index : 0
   #else

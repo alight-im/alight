@@ -1,7 +1,7 @@
 #!/bin/sh
 # Boot a composed kernel image under QEMU and report the stage it reached.
 #
-#   boot-check.sh <aarch64|x64|rv64> <directory holding tarwin-kernel-<arch>.img/.elf> [seed|-] [panic|preempt|observe]
+#   boot-check.sh <aarch64|x64|rv64> <directory holding tarwin-kernel-<arch>.img/.elf> [seed|-] [panic|preempt|observe|guard|shootdown]
 #
 # The image is staged by tarwin-image-stage exactly as tarboot hands a kernel
 # over (Tarwin §6.6, §7.6): relocated for a drawn virtual base, placed at a
@@ -36,6 +36,18 @@
 # §14.4). The check passes like `panic`: only a fault at that write leaves
 # the record the boot after the reset finds.
 #
+# With `shootdown` the image is the shootdown-probe variant (build-kernel.sh
+# with TARWIN_KERNEL_SHOOTDOWN_PROBE=1; aarch64 and rv64), staged like
+# `panic`. An allocation above 64 KiB is written on the boot processor and
+# read on every other one, each sent to it by a remote call (Tarwin §18.3);
+# the kernel then publishes the `crossProcessor` stage. On the first boot
+# the allocation is then freed and, once the quarantine has moved on, the
+# other processors are sent to read it again. The check passes when the
+# boot after the reset reached the `crossProcessor` stage and found a panic
+# record: the freed page was gone from the kernel's tables and from the
+# translations each processor had cached, so the read faulted. A kernel on
+# which a processor still reads the freed memory leaves no record.
+#
 # With `preempt` the image is the preemption-probe variant (build-kernel.sh
 # with TARWIN_KERNEL_PREEMPT_PROBE=1): two kernel threads that never yield,
 # each waiting to see the other make progress. The check passes when the
@@ -63,7 +75,7 @@
 # BOOT_X64_CPU names the accelerator and processor to use instead
 # (for example "-accel kvm -cpu host").
 set -eu
-[ $# -ge 2 ] || { echo "usage: boot-check.sh <aarch64|x64|rv64> <directory> [seed|-] [panic|preempt|observe|guard]" >&2; exit 2; }
+[ $# -ge 2 ] || { echo "usage: boot-check.sh <aarch64|x64|rv64> <directory> [seed|-] [panic|preempt|observe|guard|shootdown]" >&2; exit 2; }
 arch=$1; out=$2; seed=${3:-}; mode=${4:-boot}
 [ "$seed" = - ] && seed=
 variant=; reboot=-no-reboot
@@ -73,6 +85,7 @@ case $mode in
     preempt) variant=-preempt ;;
     observe) variant=-observe; reboot= ;;
     guard) variant=-guard; reboot= ;;
+    shootdown) variant=-shootdown; reboot= ;;
     *) echo "boot-check: unknown mode $mode" >&2; exit 2 ;;
 esac
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
@@ -120,7 +133,7 @@ if [ "$arch" != x64 ]; then
     [ -s "$tree" ] || { echo "boot-check: $qemu did not write its device tree" >&2; exit 1; }
     extra="$extra --device-tree $tree"
 fi
-if [ "$mode" = panic ] || [ "$mode" = observe ] || [ "$mode" = guard ]; then
+if [ "$mode" = panic ] || [ "$mode" = observe ] || [ "$mode" = guard ] || [ "$mode" = shootdown ]; then
     extra="$extra --panic-record 0x100000"
     # QEMU's virt machine has a SiFive test finisher there; the staging code
     # stands in for the SBI firmware's system reset with it.
@@ -168,6 +181,13 @@ if [ "$mode" = observe ]; then
         [ $((0x${woken:-0})) -ge 1 ] || {
         echo "boot-check: $arch did not find its log and trace in the panic record" >&2; exit 1; }
     echo "boot-check: $arch panicked and found its log and trace tails in the panic record"
+    exit 0
+fi
+if [ "$mode" = shootdown ]; then
+    [ "$processors" -ge 2 ] || { echo "boot-check: shootdown needs more than one processor" >&2; exit 2; }
+    [ "$value" = 54415257494e0009 ] && [ "$code" = 502d4e4957524154 ] && [ "$faults" != 0 ] || {
+        echo "boot-check: $arch did not fault where another processor read freed memory and find its panic record" >&2; exit 1; }
+    echo "boot-check: $arch read shared memory on every processor, faulted on it once freed and found its panic record"
     exit 0
 fi
 if [ "$mode" = panic ] || [ "$mode" = guard ]; then

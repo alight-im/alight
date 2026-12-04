@@ -45,13 +45,26 @@ import TarwinTrace
 let kernelThreadLimit = 8
 
 /// The machine's scheduling state, in memory the memory stage carved.
-struct KernelScheduler {
+struct KernelScheduler: ~Copyable {
   var clock: SystemClocks
   /// The counter's rate, for the run queues started after the first.
   let frequency: UInt64
   /// One per enumerated processor, by processor index.
   let processors: UnsafeMutablePointer<ProcessorScheduler>
   let count: Int
+  /// Nonzero while a thread is asking every processor to run a routine
+  /// (RemoteCalls.swift): one such request is in flight at a time.
+  let remoteSender = KernelAtomicUInt32(0)
+
+  init(
+    clock: SystemClocks, frequency: UInt64, processors: UnsafeMutablePointer<ProcessorScheduler>,
+    count: Int
+  ) {
+    self.clock = clock
+    self.frequency = frequency
+    self.processors = processors
+    self.count = count
+  }
 }
 
 /// One processor's scheduling state.
@@ -82,6 +95,18 @@ struct ProcessorScheduler: ~Copyable {
   /// with the preemption probe, 2 once its probe has finished. Written by
   /// this processor, read by the boot processor.
   let reported = KernelAtomicUInt64(0)
+  /// The routines other processors asked this one to run (§18.3), drained
+  /// by its remote-call interrupt.
+  let remoteCalls = KernelRemoteCallQueue()
+  /// The request the one sender in flight posts to this processor.
+  var outgoing = KernelRemoteCall()
+  /// Nonzero once this processor takes the remote-call interrupt. Written
+  /// by this processor, once, with its interrupts masked.
+  let answersRemoteCalls = KernelAtomicUInt32(0)
+  /// Shootdown-probe build only: the address the processor's first thread
+  /// is to read, and what it read there with bit 8 set.
+  let probeAddress = KernelAtomicUInt64(0)
+  let probeSeen = KernelAtomicUInt64(0)
 
   init(queue: UnsafeMutablePointer<BootCPU>) { self.queue = queue }
 }
@@ -115,17 +140,20 @@ func schedulerStorageBytes(processors: Int) -> UInt64 {
         + MemoryLayout<BootCPU>.alignment)
 }
 
+@_semantics("tarwin.context.any")
 func bootRecord() -> UnsafeMutablePointer<BootRecord>? {
   UnsafeMutablePointer<BootRecord>(bitPattern: UInt(bootStorage().record))
 }
 
-private func kernelScheduler() -> UnsafeMutablePointer<KernelScheduler>? {
+@_semantics("tarwin.context.any")
+func kernelScheduler() -> UnsafeMutablePointer<KernelScheduler>? {
   guard let record = bootRecord() else { return nil }
   return UnsafeMutablePointer<KernelScheduler>(bitPattern: UInt(record.pointee.scheduler))
 }
 
 /// Monotonic now, for the log and trace sites (§28.1, §28.2); zero before
 /// the scheduler stage has its clock.
+@_semantics("tarwin.context.any")
 func schedulerMonotonicNow() -> UInt64 {
   guard let scheduler = kernelScheduler() else { return 0 }
   return scheduler.pointee.clock.read(counter: archCounter())?.monotonic ?? 0
@@ -134,7 +162,8 @@ func schedulerMonotonicNow() -> UInt64 {
 /// The scheduling state of the processor running this code. Called with
 /// interrupts masked, so the thread is still on that processor when the
 /// state is used.
-private func processorScheduler() -> UnsafeMutablePointer<ProcessorScheduler>? {
+@_semantics("tarwin.context.any")
+func processorScheduler() -> UnsafeMutablePointer<ProcessorScheduler>? {
   guard let scheduler = kernelScheduler() else { return nil }
   let index = currentProcessorIndex()
   guard index < scheduler.pointee.count else { return nil }
@@ -142,6 +171,7 @@ private func processorScheduler() -> UnsafeMutablePointer<ProcessorScheduler>? {
 }
 
 /// A scheduling decision that cannot be carried out is a kernel fault.
+@_semantics("tarwin.context.any")
 @inline(never)
 func schedulerFault(_ site: UInt64) -> Never {
   tarwinPanic(.assertion(cpu: UInt32(currentProcessorIndex()), pc: 0, site: site))
@@ -416,8 +446,8 @@ private func address(_ entry: ThreadEntry) -> UInt64 {
 /// Run-queue identifiers of the threads this stage creates. Thread 1 is
 /// the startup thread on the boot processor and the processor thread on
 /// every other; the quarantine's thread is the boot processor's.
-private let startupThreadID = 1
-private let processorThreadID = 1
+let startupThreadID = 1
+let processorThreadID = 1
 let heapQuarantineThreadID = 2
 private let probeThreadID = 3
 
@@ -440,7 +470,7 @@ private let threadEntry: ThreadEntry = { thread in
 }
 
 /// A thread with nothing left to do leaves the run queue's ready set.
-private func sleepForever() -> Never {
+func sleepForever() -> Never {
   while true {
     let token = archMaskInterrupts()
     guard reschedule(.sleepRunning) else { schedulerFault(6) }
@@ -509,6 +539,9 @@ func startScheduler(_ record: UnsafeMutablePointer<BootRecord>) {
     queue.pointee.start(
       counter: started, frequency: frequency, initialContext: UInt64(startupThreadID))
   else { return }
+  // The interrupt interface is ready and nothing of the heap's large range
+  // exists yet for this processor to have cached.
+  scheduler.pointee.answersRemoteCalls.storeRelease(1)
   guard reschedule(.poll) else { return }
   kernelLog(.sched, .info, "boot processor idle thread")
   // The idle thread (§12.7): every wake-up is an interrupt, and an
@@ -557,7 +590,14 @@ func prepareProcessorScheduler(
 func runProcessorScheduler() {
   guard let machine = kernelScheduler(), let scheduler = processorScheduler(),
     currentProcessorIndex() != 0, scheduler.pointee.contexts[0] != 0,
-    scheduler.pointee.contexts[processorThreadID] != 0,
+    scheduler.pointee.contexts[processorThreadID] != 0
+  else { return }
+  // From here every change of the kernel's tables that needs this
+  // processor reaches it (RemoteCalls.swift). It has touched nothing of
+  // the heap's large range, so it holds no translation an earlier change
+  // would have had to remove.
+  scheduler.pointee.answersRemoteCalls.storeRelease(1)
+  guard
     scheduler.pointee.queue.pointee.start(
       counter: archCounter(), frequency: machine.pointee.frequency,
       initialContext: UInt64(processorThreadID)),
@@ -616,6 +656,9 @@ private func processorThread() -> Never {
     wakeKernelThread(processor: 0, startupThreadID)
     archRestoreInterrupts(token)
   #endif
+  #if TARWIN_KERNEL_SHOOTDOWN_PROBE
+    shootdownProbeReader(scheduler)
+  #endif
   sleepForever()
 }
 
@@ -650,6 +693,12 @@ private func kernelStartupThread() -> Never {
   publishBootStage(record, .heap)
   guard startSecondaryProcessors(record) else { schedulerFault(22) }
   publishBootStage(record, .processors)
+  #if TARWIN_KERNEL_SHOOTDOWN_PROBE
+    // Conformance build only (boot-check.sh shootdown): memory of the
+    // heap's large range read on every processor, then freed, then read
+    // again where it must no longer be reachable.
+    guard shootdownProbe(record) else { schedulerFault(29) }
+  #endif
   #if TARWIN_KERNEL_PREEMPT_PROBE
     // Conformance build only (boot-check.sh preempt): two threads that
     // never yield. Each can observe the other's progress only if the timer

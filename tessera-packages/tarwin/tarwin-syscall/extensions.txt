@@ -100,3 +100,9 @@ Power.registerThermalZone
 Power.recordThermalSample
 Power.removeThermalZone
 Power.thermalState
+# §10.5 rule 2: the power service's dedicated-polling grants for system
+# services, a bank of their own so the wake-lock and thermal numbers never
+# move (PW-112)
+@0x10920
+Power.allowPolling
+Power.withdrawPolling

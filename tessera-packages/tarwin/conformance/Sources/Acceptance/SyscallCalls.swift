@@ -212,4 +212,6 @@ let syscallCallDefinitions: [SyscallCallDefinition] = [
   SyscallCallDefinition(symbol: "powerRegisterThermalZone", number: 67857),
   SyscallCallDefinition(symbol: "powerRemoveThermalZone", number: 67858),
   SyscallCallDefinition(symbol: "powerThermalState", number: 67859),
+  SyscallCallDefinition(symbol: "powerAllowPolling", number: 67872),
+  SyscallCallDefinition(symbol: "powerWithdrawPolling", number: 67873),
 ]

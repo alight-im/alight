@@ -56,7 +56,8 @@ struct Service {
     calls = PowerServiceCalls(
       context: KernelPowerServiceContext(
         calls: client.calls, space: UnsafePointer(host.power),
-        thermal: UnsafePointer(host.thermal), resources: resources.directory))
+        thermal: UnsafePointer(host.thermal), policy: UnsafePointer(host.powerPolicy),
+        resources: resources.directory))
     power = client.install(resources.power, rights: ResourceDirectory.maximumRights)
   }
 
