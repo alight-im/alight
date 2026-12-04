@@ -213,6 +213,13 @@ func bootstrapAtVirtualBase() -> Never {
     mappedEnd = to
   }
 
+  // The debug image's early console needs no firmware after this point: its
+  // framebuffer is reached through the direct map. It is established while
+  // the memory map is still reachable through the transition window.
+  guard establishEarlyConsole(info: info, map: map, layout: layout, record: record, page: page)
+  else { archHalt() }
+  earlyConsoleWriteLine("tarwin kernel")
+
   // The global offset table goes back to virtual addresses, written through
   // the direct map because the image maps it read-only.
   guard

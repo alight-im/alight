@@ -32,6 +32,9 @@ struct BootRecord {
   /// Address of the kernel's log and trace rings (`KernelObservation`), zero
   /// until the scheduler stage establishes them.
   var observation: UInt64 = 0
+  /// Address of the early framebuffer console (`KernelEarlyConsole`) in this
+  /// record page, zero on a release image or a machine with no usable display.
+  var earlyConsole: UInt64 = 0
 }
 
 enum BootStage: UInt8 {

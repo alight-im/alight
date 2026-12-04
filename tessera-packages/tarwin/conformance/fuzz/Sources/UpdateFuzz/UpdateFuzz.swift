@@ -14,9 +14,10 @@ import TarwinUpdate
 ///   3  a train installation with one artifact tampered and stores that fail
 ///   4  a download from a transport that stalls, lies and corrupts
 ///   5  slot volumes and boot-set partitions on tampered and interrupted media
+///   6  the download record journal and its staging on tearing, faulting storage
 public enum UpdateFuzz: FuzzTarget {
   public static let name = "update"
-  public static let surface = "train-manifest-delta-install-download-volumes"
+  public static let surface = "train-manifest-delta-install-download-volumes-journal"
   public static let maximumInputBytes = 160
   public static let failureVocabulary = [
     "manifest-accepted-malformed", "sound-manifest-refused", "manifest-fields-differ",
@@ -46,17 +47,20 @@ public enum UpdateFuzz: FuzzTarget {
     "bystander-file-changed", "volume-walk-unbounded", "running-slot-media-written", "volume-neither-old-nor-new",
     "published-snapshot-incomplete", "boot-set-partition-mixed", "armed-before-durable",
     "sound-install-refused", "interrupted-install-not-retryable",
+    "journal-staged-not-durable", "journal-generation-went-back", "journal-write-differs",
+    "journal-load-differs", "journal-record-invented", "journal-backing-misused",
   ]
 
   public static func evaluate(_ input: [UInt8]) -> FuzzEvaluation {
     var bytes = FuzzBytes(input)
-    switch bytes.u8() % 6 {
+    switch bytes.u8() % 7 {
     case 0: return manifestCase(&bytes)
     case 1: return deltaCase(&bytes)
     case 2: return writerCase(&bytes)
     case 3: return installCase(&bytes)
     case 4: return downloadCase(&bytes)
-    default: return volumeCase(&bytes)
+    case 5: return volumeCase(&bytes)
+    default: return journalCase(&bytes)
     }
   }
 
@@ -440,6 +444,33 @@ public enum UpdateFuzz: FuzzTarget {
     out.append([2, 0xa8, 2, 0, 0, 0])
     out.append([2, 4, 0xa8, 0, 0, 0])
     out.append([2, 4, 0xa3, 0, 0, 0])
+    // The record journal: step count, then operations. Operation bytes are
+    // 0,1 staged (start, length, fill follow), 2-5 a record, 6 a discard,
+    // 7 a load (a cut choice follows), 8 a power cut, 9 a restart, anything
+    // else a fault injection (a kind byte follows; a count byte for reads).
+    // A record, then a load that answers it.
+    out.append([6, 20, 2, 7, 0, 9])
+    // A load of an empty journal.
+    out.append([6, 20, 7, 0, 9])
+    // A record, a discard, a load that finds the tombstone.
+    out.append([6, 20, 2, 6, 7, 0, 9])
+    // Staged bytes, then a record naming them.
+    out.append([6, 20, 0, 4, 8, 0x55, 2, 9])
+    // A failed write refuses the record.
+    out.append([6, 20, 10, 1, 2, 9])
+    // A failed flush leaves the write unflushed; the cut tears it byte by byte.
+    out.append([6, 20, 10, 2, 2, 8, 4, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 9])
+    // The same tear at a byte boundary and at sector granularity.
+    out.append([6, 20, 10, 2, 2, 8, 2, 40, 9])
+    out.append([6, 20, 10, 2, 2, 8, 3, 0, 9])
+    // A cut between two generations: the older one answers the load.
+    out.append([6, 20, 2, 2, 8, 1, 7, 0, 9])
+    // A restart continues the generations.
+    out.append([6, 20, 2, 9, 2, 7, 0, 9])
+    // A faulted slot read skips the slot in the load.
+    out.append([6, 20, 2, 10, 0, 0, 7, 0, 9])
+    // Power cut between the operations of a download's life.
+    out.append([6, 31, 0, 2, 12, 0x31, 8, 0, 2, 8, 2, 200, 9, 7, 0, 6, 7, 0, 9])
     out += installSeeds() + downloadSeeds() + volumeSeeds()
     return out
   }

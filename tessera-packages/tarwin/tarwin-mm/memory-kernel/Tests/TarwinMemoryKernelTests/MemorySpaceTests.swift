@@ -230,6 +230,28 @@ final class MemorySpaceTests: XCTestCase {
     XCTAssertEqual(client.create(pages: 1).status, 0)
   }
 
+  func testFreezingAProcessMarksExactlyItsMappedResidentFramesAtTheKernelBoundary() {
+    let host = Host()
+    var client = Client(host)
+    let made = client.create(pages: 2).first
+    XCTAssertEqual(client.write(made, [0x11]), 0)
+    XCTAssertEqual(client.write(made, offset: Host.pageSize, [0x22]), 0)
+    let map = client.process.pointee.initialMap!
+    XCTAssertEqual(client.map(made, pages: 2, at: 0x800_0040_0000).status, 0)
+
+    XCTAssertEqual(host.memory.pointee.setFrozen(true, ofAddressSpace: map), 2)
+    XCTAssertEqual(host.memory.pointee.setFrozen(true, ofAddressSpace: map), 0)
+    XCTAssertEqual(host.memory.pointee.setFrozen(false, ofAddressSpace: map), 2)
+    XCTAssertEqual(host.memory.pointee.setFrozen(false, ofAddressSpace: map), 0)
+    XCTAssertNil(host.memory.pointee.setFrozen(true, ofAddressSpace: 0))
+    XCTAssertNil(host.memory.pointee.setFrozen(true, ofAddressSpace: map ^ (UInt64(1) << 32)))
+
+    XCTAssertEqual(host.memory.pointee.setFrozen(true, ofAddressSpace: map), 2)
+    client.exit()
+    XCTAssertNil(host.memory.pointee.setFrozen(false, ofAddressSpace: map))
+    host.tick()
+  }
+
   func testCallsOfManyThreadsAreSerialized() {
     let host = Host(objects: 64, pages: 64, pagesPerObject: 1, processes: 4, threads: 8)
     let threads = 4

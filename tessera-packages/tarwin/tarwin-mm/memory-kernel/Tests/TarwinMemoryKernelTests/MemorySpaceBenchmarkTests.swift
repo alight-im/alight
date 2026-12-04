@@ -228,6 +228,47 @@ final class MemorySpaceBenchmarkTests: XCTestCase {
     XCTAssertLessThan(many.revoke, few.revoke * 4 + 2000)
   }
 
+  /// Nanoseconds for one freeze/thaw pair of a process with four resident
+  /// mapped pages while `population` other address spaces exist.
+  private func measureFreeze(population: Int) -> Double {
+    let host = Host(
+      objects: 12, pages: 32, pagesPerObject: 4, processes: population + 4,
+      shares: population * 2 + 16, mappingsPerSpace: 4)
+    var owner = Client(host)
+    let shared = owner.create(pages: 1).first
+    let object = owner.create(pages: 4).first
+    for page in 0..<4 {
+      guard owner.write(object, offset: UInt64(page) * Host.pageSize, [1]) == 0 else { return .infinity }
+    }
+    let base: UInt64 = 0x800_0040_0000
+    guard owner.map(object, pages: 4, at: base).status == 0 else { return .infinity }
+    for _ in 0..<population {
+      var other = Client(host, handles: 4)
+      let name = other.receive(shared, from: &owner)
+      guard other.map(name, pages: 1, at: base).status == 0 else { return .infinity }
+    }
+    let map = owner.process.pointee.initialMap!
+    var best = UInt64.max
+    let rounds = 200
+    for _ in 0..<10 {
+      let start = Self.nanoseconds()
+      for _ in 0..<rounds {
+        guard host.memory.pointee.setFrozen(true, ofAddressSpace: map) == 4,
+          host.memory.pointee.setFrozen(false, ofAddressSpace: map) == 4
+        else { return .infinity }
+      }
+      best = min(best, Self.nanoseconds() - start)
+    }
+    print("address spaces \(population): freeze and thaw \(Double(best) / Double(rounds)) ns")
+    return Double(best) / Double(rounds)
+  }
+
+  func testFreezingCostsTheProcessOwnMappingsNotOtherAddressSpaces() {
+    let few = measureFreeze(population: 8)
+    let many = measureFreeze(population: 1024)
+    XCTAssertLessThan(many, few * 4 + 2000)
+  }
+
   /// Nanoseconds for each address space a revocation has to reach: one
   /// snapshot of an object `sharers` address spaces map and have published.
   private func measureRevocation(sharers: Int) -> Double {
