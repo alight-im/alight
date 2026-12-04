@@ -30,11 +30,11 @@
 # released.
 #
 # Usage: verify_reproducible_build.sh <package-path> <product> [output-file]
-# RELEASE_PATHS must carry the package and its local dependency closure, one
-# checkout-relative path per line. The verified binary is copied to output-file
-# when one is given, beside a `<output-file>.sha256` builder digest binding the
-# exact staged bytes to their artifact name for validation after the artifact
-# round-trip.
+# RELEASE_PATHS must carry the package, its local dependency closure and any
+# vetted build-plugin input files, one checkout-relative path per line.
+# The verified binary is copied to output-file when one is given, beside a
+# `<output-file>.sha256` builder digest binding the exact staged bytes to
+# their artifact name for validation after the artifact round-trip.
 set -euo pipefail
 
 if [ "$#" -lt 2 ] || [ "$#" -gt 3 ]; then
