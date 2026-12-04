@@ -20,6 +20,7 @@ struct DeviceKernel {
   let host: Host
   let process: UnsafeMutablePointer<ProcessCallState>
   var devices: Devices
+  var deviceRoot: DeviceRootCalls<Devices>
   var config: DeviceConfigCalls<Devices>
   var power: DevicePowerCall<Devices>
   var reset: DeviceResetCall<Devices>
@@ -42,6 +43,7 @@ struct DeviceKernel {
     self.process = process
     let context = host.context(process, thread: thread)
     devices = Devices(calls: context, devices: UnsafePointer(host.devices))
+    deviceRoot = DeviceRootCalls(devices)
     config = DeviceConfigCalls(devices)
     power = DevicePowerCall(devices)
     reset = DeviceResetCall(devices)
@@ -68,6 +70,8 @@ struct DeviceKernel {
 
   mutating func call(_ number: UInt64, _ arguments: [UInt64]) -> CallResult {
     switch number {
+    case TarwinCall.deviceRootCreateSlot:
+      return deviceRoot.call(number, arguments)
     case TarwinCall.deviceSlotConfigRead, TarwinCall.deviceSlotConfigWrite:
       return config.call(number, arguments)
     case TarwinCall.deviceSlotSetPowerState: return power.call(number, arguments)
@@ -219,6 +223,22 @@ final class DeviceSpaceTests: XCTestCase {
     XCTAssertEqual(host.board.recorded.count, 3)
     XCTAssertTrue(host.board.recorded.allSatisfy { $0.node == a && $0.group == 7 })
     XCTAssertEqual(host.board.isolated.map(\.group), [7])
+  }
+
+  func testDeviceRootCreateSlotCallUsesTheKernelAuthorityPath() {
+    let host = Host(slots: 2)
+    XCTAssertTrue(host.plug([function(1, group: 7)]))
+    var manager = DeviceKernel(host, host.process(handles: 16))
+    let node = host.node(1)
+    XCTAssertEqual(manager.deviceRoot.argumentCount(for: TarwinCall.deviceRootCreateSlot), 3)
+    let made = manager.call(TarwinCall.deviceRootCreateSlot, [manager.root, node, manager.me])
+    XCTAssertEqual(made.status, 0)
+    XCTAssertNotEqual(made.first, 0)
+    XCTAssertEqual(manager.read(made.first, 0).status, 0)
+    XCTAssertEqual(host.board.isolated.map(\.group), [7])
+    XCTAssertEqual(
+      manager.call(TarwinCall.deviceRootCreateSlot, [manager.other, node, manager.me]).status,
+      status(4))
   }
 
   func testOnlyDeviceRootCreatesSlotsAndOnlyOnAssignableNodes() {

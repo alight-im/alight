@@ -48,6 +48,38 @@ public struct NativeDeviceSlot: Equatable {
   }
 }
 
+/// The DeviceKit manager's DeviceRoot resource handle. Slot creation is a
+/// kernel operation: the manager proves the resource, the target registry
+/// node and the driver process, and receives the slot handle it then moves
+/// to that driver. The handle's transfer is the ordinary channel/handle
+/// mechanism, never a second device authority.
+public struct NativeDeviceRoot: Equatable {
+  public let handle: UInt64
+
+  public init?(handle: UInt64) {
+    guard handle != 0 else { return nil }
+    self.handle = handle
+  }
+
+  /// DeviceRoot.createSlot(root, node, driver). `node` is the kernel
+  /// registry's boot-local node identifier and `driver` a Process handle in
+  /// the manager's table with Manage; the kernel remains authoritative for
+  /// both and for the node's assignability.
+  public func createSlot<G: NativeGate>(
+    node: UInt64, driver: UInt64, gate: inout G
+  ) throws(NativeDeviceError) -> NativeDeviceSlot {
+    guard node != 0, driver != 0 else { throw .invalidArgument }
+    let result = gate.enter(
+      number: TarwinCall.deviceRootCreateSlot,
+      registers: CallRegisters(handle, node, driver))
+    try requireSuccess(result)
+    guard result.first != 0, let slot = NativeDeviceSlot(handle: result.first) else {
+      throw .malformedReply
+    }
+    return slot
+  }
+}
+
 /// A kernel-issued MmioRange handle. Mapping it is the only operation here;
 /// the kernel's mapping is non-executable, confined to the owning driver
 /// process and revoked with the slot epoch.

@@ -40,6 +40,18 @@ private struct RecordingGate: NativeGate {
 }
 
 final class NativeDeviceAccessTests: XCTestCase {
+  func testDeviceRootCreateSlotCarriesRootNodeAndDriver() throws {
+    var gate = RecordingGate(results: [CallResult(first: 77)])
+    let root = try XCTUnwrap(NativeDeviceRoot(handle: 9))
+    let slot = try root.createSlot(node: 44, driver: 55, gate: &gate)
+    XCTAssertEqual(slot.handle, 77)
+    XCTAssertEqual(gate.calls.map(\.number), [TarwinCall.deviceRootCreateSlot])
+    XCTAssertEqual(Array(gate.calls[0].words.prefix(3)), [9, 44, 55])
+    XCTAssertThrowsError(try root.createSlot(node: 0, driver: 55, gate: &gate)) {
+      XCTAssertEqual($0 as? NativeDeviceError, .invalidArgument)
+    }
+  }
+
   func testMmioRangesAreCountedThenFetchedExactly() throws {
     var gate = RecordingGate(results: [
       CallResult(first: 2),

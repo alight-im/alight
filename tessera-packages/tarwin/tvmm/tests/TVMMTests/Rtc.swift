@@ -5,6 +5,9 @@ import Testing
 #elseif canImport(Darwin)
   import Darwin
 #endif
+#if os(Linux) && arch(x86_64)
+  @testable import TVMMLinux
+#endif
 
 @testable import TVMM
 
@@ -316,6 +319,71 @@ private func transfer(
   #expect(host.line)
 }
 
+
+private func alarmFreeClocks() throws -> [VirtioRTCClock] {
+  [
+    try #require(VirtioRTCClock(kind: .utc, alarm: false, crossCounters: [])),
+    try #require(VirtioRTCClock(kind: .monotonic, alarm: false, crossCounters: [])),
+  ]
+}
+
+@Test func rtcAlarmFreeDeviceStoppedStateRestoresItsRequestQueue() throws {
+  let host = ClockPort()
+  host.readings[0] = 100
+  let device = try #require(VirtioRTC(queueSize: 4, vectors: 2, clocks: alarmFreeClocks(), host: host))
+  let base: UInt64 = 0xc000_0000
+  let bridge = try #require(VirtioPCIBridge(aperture: .init(base: base, length: 1 << 20)))
+  try #require(bridge.install(device.function, slot: 0))
+  func put(_ at: UInt64, _ width: Int, _ value: UInt64) -> Bool {
+    bridge.write(address: base + at, width: width, value: value)
+  }
+  try #require(bridge.configWrite(offset: 16, width: 4, value: base))
+  try #require(bridge.configWrite(offset: 4, width: 2, value: 6))
+  try #require(put(20, 1, 1) && put(20, 1, 3))
+  try #require(put(8, 4, 0) && put(12, 4, 0))
+  try #require(put(8, 4, 1) && put(12, 4, 1))
+  try #require(put(20, 1, 11))
+  try #require(put(22, 2, 0) && put(32, 8, 0) && put(40, 8, 128) && put(48, 8, 256))
+  try #require(put(28, 2, 1))
+  try #require(put(20, 1, 15))
+  #expect(host.pinCount == 1)
+
+  let state = try #require(device.function.stoppedState())
+  let restoredHost = ClockPort()
+  let restored = try #require(
+    VirtioRTC(queueSize: 4, vectors: 2, clocks: alarmFreeClocks(), host: restoredHost))
+  #expect(restored.function.restoreStoppedState(state))
+  #expect(restoredHost.pinCount == 1)
+  #expect(restored.function.stoppedState() == state)
+
+  let alarmed = try #require(VirtioRTC(queueSize: 4, vectors: 3, clocks: clocks(), host: ClockPort()))
+  #expect(alarmed.function.stoppedState() == nil)
+}
+
+#if os(Linux) && arch(x86_64)
+  @Test func linuxPrecisionClockReadsTheHostsUtcAndMonotonicClocks() throws {
+    let bytes = UnsafeMutableRawPointer.allocate(byteCount: 4096, alignment: 4096)
+    defer { bytes.deallocate() }
+    let ram = GuestRam(aperture: GuestAperture(base: 0, length: 4096), base: bytes)
+    let lane = Lane()
+    let port = PrecisionClock(memory: ram, lane: lane, deliver: { _, _ in true })
+    let utc = try #require(VirtioRTCClock(kind: .utc, alarm: false, crossCounters: []))
+    let monotonic = try #require(
+      VirtioRTCClock(kind: .monotonic, alarm: false, crossCounters: []))
+
+    let utcReading = try #require(port.clockReading(clockID: 0, clock: utc))
+    let firstMonotonic = try #require(port.clockReading(clockID: 1, clock: monotonic))
+    let secondMonotonic = try #require(port.clockReading(clockID: 1, clock: monotonic))
+    #expect(utcReading != 0)
+    #expect(secondMonotonic >= firstMonotonic)
+    #expect(
+      port.crossTimestamp(clockID: 0, clock: utc, counter: .x86Tsc) == nil)
+    let answer = port.setAlarm(clockID: 0, clock: utc, time: 1, enabled: true)
+    var definiteFailure = false
+    if case .failure = answer { definiteFailure = true }
+    #expect(definiteFailure)
+  }
+#endif
 
 @Test func rtcRequestCostDoesNotGrowWithRequestHistory() throws {
   let host = ClockPort()
