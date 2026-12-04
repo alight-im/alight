@@ -40,11 +40,18 @@ public struct SharedVirtualBinding {
   fileprivate var tuplePrevious = -1
   fileprivate var processNext = -1
   fileprivate var processPrevious = -1
+  /// Doubly linked exact-match chain for the process-wide index, which
+  /// lists every active binding of one process across all devices. Memory
+  /// revocation walks it to invalidate every device translation of the
+  /// process beside the processor's own (section 13.12).
+  fileprivate var processWideNext = -1
+  fileprivate var processWidePrevious = -1
   /// Bucket-head storage for the two fixed hash indexes. Every slot carries
   /// one bucket of each table whether or not its binding payload is active;
   /// these fields therefore survive payload teardown and reuse.
   fileprivate var tupleBucketHead = -1
   fileprivate var processBucketHead = -1
+  fileprivate var processWideBucketHead = -1
   /// Intrusive free-list link while inactive.
   fileprivate var freeNext = -1
   public init() {}
@@ -87,6 +94,7 @@ public struct SharedVirtualAddressingTable: ~Copyable {
       unsafe bindings[i].generation = generation
       unsafe bindings[i].tupleBucketHead = -1
       unsafe bindings[i].processBucketHead = -1
+      unsafe bindings[i].processWideBucketHead = -1
       unsafe bindings[i].freeNext = i + 1 == bindings.count ? -1 : i + 1
     }
     unsafe index.pointee.freeHead = bindings.isEmpty ? -1 : 0
@@ -118,6 +126,10 @@ public struct SharedVirtualAddressingTable: ~Copyable {
 
   private func processBucket(device: UInt64, process: UInt64) -> Int {
     bucket(Self.avalanche(device ^ (process &* 0x9e37_79b9_7f4a_7c15)))
+  }
+
+  private func processWideBucket(process: UInt64) -> Int {
+    bucket(Self.avalanche(process &* 0x2545_f491_4f6c_dd1d))
   }
 
   private func linkTuple(_ slot: Int) {
@@ -166,14 +178,39 @@ public struct SharedVirtualAddressingTable: ~Copyable {
     bindings[slot].processNext = -1
   }
 
+  private func linkProcessWide(_ slot: Int) {
+    let head = processWideBucket(process: bindings[slot].process)
+    let old = bindings[head].processWideBucketHead
+    bindings[slot].processWidePrevious = -1
+    bindings[slot].processWideNext = old
+    if old >= 0 { bindings[old].processWidePrevious = slot }
+    bindings[head].processWideBucketHead = slot
+  }
+
+  private func unlinkProcessWide(_ slot: Int) {
+    let head = processWideBucket(process: bindings[slot].process)
+    let previous = bindings[slot].processWidePrevious
+    let next = bindings[slot].processWideNext
+    if previous == -1 {
+      bindings[head].processWideBucketHead = next
+    } else {
+      bindings[previous].processWideNext = next
+    }
+    if next >= 0 { bindings[next].processWidePrevious = previous }
+    bindings[slot].processWidePrevious = -1
+    bindings[slot].processWideNext = -1
+  }
+
   private func linkIndexes(_ slot: Int) {
     linkTuple(slot)
     linkProcess(slot)
+    linkProcessWide(slot)
   }
 
   private func unlinkIndexes(_ slot: Int) {
     unlinkTuple(slot)
     unlinkProcess(slot)
+    unlinkProcessWide(slot)
   }
 
   private func index(
@@ -335,5 +372,45 @@ public struct SharedVirtualAddressingTable: ~Copyable {
       bindings[slot].process == request.process
     else { return nil }
     return space.lookup(request.address, write: request.write, execute: request.execute)
+  }
+
+  /// Every active binding of one process, across every device, as
+  /// `(device, pasid)` pairs. Memory revocation of a process's translations
+  /// — unmap, protect, copy-on-write, compression, swap and teardown — walks
+  /// this index so the device translation caches bound to the process are
+  /// invalidated beside the processors' own: without it a device would keep
+  /// an access the processor no longer has, against "with the same
+  /// permissions" of section 13.12, and a reclaimed frame could be written
+  /// through a stale device translation while it serves another owner. The
+  /// walk costs the process's own bindings and its bucket chain, never the
+  /// table. The visitor runs under the caller's exclusion and must not bind
+  /// or unbind.
+  public borrowing func forEachActiveBinding(
+    process: UInt64, _ visit: (UInt64, UInt32) -> Void
+  ) -> Int {
+    guard !bindings.isEmpty else { return 0 }
+    var count = 0
+    var slot = bindings[processWideBucket(process: process)].processWideBucketHead
+    while slot >= 0 {
+      if bindings[slot].active && bindings[slot].process == process {
+        count += 1
+        visit(bindings[slot].device, bindings[slot].pasid)
+      }
+      slot = bindings[slot].processWideNext
+    }
+    return count
+  }
+
+  /// Diagnostic chain length of one process-wide enumeration, for scale
+  /// tests. Production revocation does not expose or depend on it.
+  borrowing func processWideChainProbeCount(process: UInt64) -> Int {
+    guard !bindings.isEmpty else { return 0 }
+    var probes = 0
+    var slot = bindings[processWideBucket(process: process)].processWideBucketHead
+    while slot >= 0 {
+      probes += 1
+      slot = bindings[slot].processWideNext
+    }
+    return probes
   }
 }

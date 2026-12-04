@@ -69,6 +69,40 @@ struct DestinationTests {
     #expect(!command.arguments.contains("-target"))
   }
 
+  @Test func nativeBuildSystemRaisesMacOSCompilesToTheDestinationTriple() throws {
+    var request = BuildRequest(package: URL(fileURLWithPath: "/tmp/p"))
+    request.buildSystem = .native
+    request.destination = try Destination(specifier: "platform=macOS,arch=arm64")
+    let driver = SwiftPMDriver(console: .quiet)
+
+    for command in [
+      try driver.buildCommand(for: request),
+      try driver.testCommand(for: request),
+      try driver.runCommand(for: request),
+    ] {
+      guard let option = command.arguments.firstIndex(of: "-target") else {
+        Issue.record("missing -target in \(command.arguments)")
+        continue
+      }
+      #expect(command.arguments.indices.contains(option + 2))
+      #expect(command.arguments[option + 1] == "-Xswiftc")
+      #expect(command.arguments[option + 2] == "arm64-apple-macosx27.0")
+    }
+
+    // Swift Build already plans every compile for the destination triple;
+    // adding the compiler flag there would be redundant.
+    request.buildSystem = .swiftbuild
+    let swiftBuildArguments = try driver.buildCommand(for: request).arguments
+    #expect(!swiftBuildArguments.contains("-target"))
+
+    // A cross build also compiles host tools, so the target platform's
+    // triple cannot be applied globally under the native engine.
+    request.buildSystem = .native
+    request.destination = try Destination(specifier: "platform=macOS,variant=Mac Catalyst")
+    let catalystArguments = try driver.buildCommand(for: request).arguments
+    #expect(!catalystArguments.contains("-target"))
+  }
+
   @Test func buildSettingsTripleIncludesTheExplicitArchitecture() throws {
     var request = BuildRequest(package: URL(fileURLWithPath: "/tmp/p"))
     request.destination = try Destination(specifier: "platform=macOS,arch=x86_64")

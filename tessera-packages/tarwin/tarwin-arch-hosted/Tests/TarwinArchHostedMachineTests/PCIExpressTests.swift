@@ -761,6 +761,50 @@ final class PCIExpressTests: XCTestCase {
     }
   }
 
+  func testASlotPowerFaultKeepsPowerOffUntilTheFaultClears() throws {
+    let kernel = try PCIKernel()
+    let bridge = kernel.bridge
+    let port = try XCTUnwrap(bridge.addRootPort(device: 2, powerController: true))
+    let model = PCICard()
+    let endpoint = try XCTUnwrap(bridge.insert(pciCard(model), below: port))
+    kernel.settle()
+    kernel.machine.run(cpu: 0) {
+      _ = kernel.enumerate()
+      let p = port.address!
+      let a = endpoint.address!
+      XCTAssertEqual(kernel.read(a, 0), 0x1000_1AF4)
+
+      XCTAssertTrue(bridge.injectSlotPowerFault(on: port))
+      XCTAssertFalse(bridge.injectSlotPowerFault(on: port), "the fault is already present")
+      XCTAssertEqual(model.resets, [.cold])
+      XCTAssertEqual(kernel.read(p, 0x9A, width: 2) & 0x02, 0x02, "the fault is latched")
+      XCTAssertEqual(kernel.read(p, 0x92, width: 2) & 0x2000, 0, "the link is down")
+      XCTAssertEqual(kernel.read(a, 0), 0xFFFF_FFFF, "power is gone")
+
+      // Software is still asking for power, but the faulting hardware does
+      // not let the slot come back while the outside condition remains.
+      kernel.machine.advanceCounter(by: PCIKernel.recovery + bridge.timing.linkTrainingTicks)
+      XCTAssertEqual(kernel.read(p, 0x92, width: 2) & 0x2000, 0)
+      XCTAssertEqual(kernel.read(a, 0), 0xFFFF_FFFF)
+
+      XCTAssertTrue(bridge.clearSlotPowerFault(on: port))
+      XCTAssertFalse(bridge.clearSlotPowerFault(on: port), "there is no second fault to clear")
+      kernel.machine.advanceCounter(by: bridge.timing.linkTrainingTicks - 1)
+      XCTAssertEqual(kernel.read(p, 0x92, width: 2) & 0x2000, 0)
+      kernel.machine.advanceCounter(by: 1)
+      XCTAssertNotEqual(kernel.read(p, 0x92, width: 2) & 0x2000, 0)
+      XCTAssertEqual(kernel.read(a, 0), 0xFFFF_FFFF, "the card is still recovering")
+      kernel.settle()
+      XCTAssertEqual(kernel.read(a, 0), 0x1000_1AF4)
+
+      // Clearing the hardware condition is not software acknowledging the
+      // latched power-fault event.
+      XCTAssertEqual(kernel.read(p, 0x9A, width: 2) & 0x02, 0x02)
+      kernel.write(p, 0x9A, 0x02, width: 2)
+      XCTAssertEqual(kernel.read(p, 0x9A, width: 2) & 0x02, 0)
+    }
+  }
+
   func testWhatDoesNotMakeSenseIsRefused() throws {
     let kernel = try PCIKernel()
     let bridge = kernel.bridge

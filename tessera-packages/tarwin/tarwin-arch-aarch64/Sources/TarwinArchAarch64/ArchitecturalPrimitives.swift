@@ -423,10 +423,11 @@ import KCore
   /// trailing barriers in assembly and reports an unknown operation as false.
   @_semantics("tarwin.context.any")
   public func armInvalidateStage1(
-    _ operation: ArmTlbiOp, va: UInt64, asid: UInt16, asidBits: UInt8
+    _ operation: ArmTlbiOp, va: UInt64, asid: UInt16, asidBits: UInt8,
+    format: ArmDescriptorFormat = .bits48
   ) -> Bool {
     guard let operand = armTlbiOperandForASIDWidth(
-      operation, va: va, asid: asid, asidBits: asidBits)
+      operation, va: va, asid: asid, asidBits: asidBits, format: format)
     else { return false }
     return tlbi(UInt64(operation.rawValue), operand) == 1
   }
@@ -439,10 +440,11 @@ import KCore
   @_semantics("tarwin.context.any")
   public func armInvalidateStage1Range(
     _ operation: ArmTlbiRangeOp, va: UInt64, asid: UInt16, asidBits: UInt8,
-    scale: UInt8, num: UInt8
+    scale: UInt8, num: UInt8, format: ArmDescriptorFormat = .bits48
   ) -> Bool {
     guard let operand = armTlbiRangeOperand(
-      operation, va: va, asid: asid, asidBits: asidBits, scale: scale, num: num)
+      operation, va: va, asid: asid, asidBits: asidBits, scale: scale, num: num,
+      format: format)
     else { return false }
     return tlbi(UInt64(operation.rawValue), operand) == 1
   }

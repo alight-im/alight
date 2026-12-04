@@ -232,6 +232,9 @@ public struct SwiftPMDriver: Sendable {
     if let destination = request.destination {
       arguments += destination.swiftPMFlags
       arguments += destination.iOSFamilySwiftPMFlags
+      if request.buildSystem == .native {
+        arguments += destination.nativeBuildSystemSwiftPMFlags
+      }
     }
     if request.kiosAliasing {
       arguments += FrameworkAliases.swiftPMFlags(
@@ -290,6 +293,9 @@ public struct SwiftPMDriver: Sendable {
     if let destination = request.destination {
       arguments += destination.swiftPMFlags
       arguments += destination.iOSFamilySwiftPMFlags
+      if request.buildSystem == .native {
+        arguments += destination.nativeBuildSystemSwiftPMFlags
+      }
     }
     if request.kiosAliasing {
       arguments += FrameworkAliases.swiftPMFlags(
@@ -329,6 +335,9 @@ public struct SwiftPMDriver: Sendable {
     if let destination = request.destination {
       arguments += destination.swiftPMFlags
       arguments += destination.iOSFamilySwiftPMFlags
+      if request.buildSystem == .native {
+        arguments += destination.nativeBuildSystemSwiftPMFlags
+      }
     }
     if request.kiosAliasing {
       arguments += FrameworkAliases.swiftPMFlags(

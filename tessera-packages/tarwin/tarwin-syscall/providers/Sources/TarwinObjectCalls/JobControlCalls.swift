@@ -155,21 +155,23 @@ public struct JobControlCalls<C: JobControlContext>: CallProvider {
     }
     if number == TarwinCall.jobKill || number == TarwinCall.jobFreeze || number == TarwinCall.jobThaw {
       switch unsafe context.withJob(named: words[0], need: TarwinRights.manage, { key, tree, _, kick in
-        let changed: Bool
+        let transition: JobStateTransition
         switch number {
         case TarwinCall.jobKill:
-          changed = tree.kill(key)
+          transition = tree.killTransition(key)
         case TarwinCall.jobFreeze:
-          changed = tree.setFrozen(true, job: key)
+          transition = tree.frozenTransition(true, job: key)
         default:
-          changed = tree.setFrozen(false, job: key)
+          transition = tree.frozenTransition(false, job: key)
         }
-        guard changed else { return false }
+        guard transition != .refused else { return false }
         // Members recheck the inherited gate at their next user return. The
         // scheduler kick is needed in both directions: freeze must reach a
         // running thread without a voluntary blocking point, and thaw must
-        // wake threads already held at that gate.
-        tree.visitMembers(of: key) { kick($0) }
+        // wake threads already held at that gate. A repeated idempotent call
+        // changes no standing and therefore neither walks nor kicks the
+        // subtree again.
+        if transition == .changed { tree.visitMembers(of: key) { kick($0) } }
         return true
       }) {
       case .value(let ok): return ok ? CallResult() : jobError(23)

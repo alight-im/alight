@@ -1811,6 +1811,23 @@ round is a source and record audit. No status word changed and no text of
 the specification was changed. Main stood at 13072 in this workspace when
 the round was written.
 
+Audited at main sequence 13079 (round 85). The round folds the Tarwin
+changes of 13076 to 13079. Folded: 13076 (per-flow pacing state moved into
+owner-formatted storage, NET-084; section 21), 13077 (virtio-net checksum
+placement streamed through VLAN tags and length-determined IPv6 extension
+headers, DV-130; sections 19 and 21), 13078 (the image-paging fuzz target,
+FZ-038; sections 7, 25.3 rule 2 and 34) and 13079 (minimal hosted PCI
+hot-plug slots exercised through the real state machine; sections 19 and
+34). The specification file remains absent from every landed path since
+12853, so it is unchanged in this interval. The central decision record now
+has 2,389 rows and 2,385 distinct row-start identifiers at this workspace's
+later sync, with the same four long-standing duplicated identifiers
+(AR-045, EX-106, SY-001 and SY-005); that count includes decisions of
+changes after 13079 and is evidence for section 38's continuing ledger,
+not a claim that round 85 folded those changes. No test was run; this round
+is a source audit. No status word changed and no text of the specification
+was changed. Changes 13099 and later remain for the next round.
+
 Line numbers
 are those of the sequence at which an entry was written. Method: every section of the specification
 was read, then each clause was searched for, ignoring letter case, in the
@@ -4054,6 +4071,21 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   to `:175`). **Scope:** this is the host staging harness, not a second
   production placement rule; tarboot's own sampler was already recorded
   above. No kernel image was rebuilt or booted here.
+
+- Folded at 13079 (FZ-038, the change of 13078; read, the target not run),
+  §7.4's page-proof verification and §34.1's tampered-pages evidence. The
+  `image-paging` fuzz target
+  (`conformance/fuzz/Sources/ImageFuzz/ImagePagingFuzz.swift:5` to `:31`)
+  drives `PageIntegrity` with hostile geometry, root, chunk-order,
+  proof-shape and content mutations, using BLAKE3 reference input and
+  published test-vector roots rather than roots reported by the
+  implementation. Its oracle is an independent state machine: exactly the
+  next chunk's complete untampered proof may be accepted, every other proof
+  poisons the page, and a poisoned or complete page never accepts again.
+  **Gaps:** this is malformed-input harness evidence, not a recorded fuzz
+  result and not proof that the target loader performs the same verification
+  in the kernel composition; the loader's target-execution evidence gaps
+  stand.
 
 ### §8 The Swift kernel profile — Partial
 
@@ -12182,6 +12214,20 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   central rows DV-127 and AH-079 were dropped again by the later change
   of 12716 (section 38). The composition and driver-lifecycle gaps stand.
 
+- Folded at 13079 (AH-080's test completion of 13079; read, not run), the
+  §19 hot-plug boundary. `HostedPCIHotPlugTests`
+  (`tarwin-arch-hosted/kernel-ports/Tests/TarwinArchHostedDeviceTests/HotPlugTests.swift:85`
+  to `:171`) now discovers slot facts and drives the real
+  `PciHotPlugSlot` state machine over the hosted hierarchy for card
+  arrival, attention-button orderly removal, a slot with no command or
+  link-change events, and power-fault surprise removal. The servicing loop
+  advances the manual machine while calling `slot.service()`, so the
+  behavior tested is register-level hosted-machine behavior rather than a
+  scripted sequence. **Gaps:** these are host tests over the hosted machine
+  model; they do not prove DeviceKit composition, interrupt delivery in the
+  linked kernel, or any real PCI Express hot-plug hardware. §19's hardware
+  and composition gaps stand.
+
 ### §20 Storage — Partial
 
 - §20.1: operations `tarwin-block/Sources/TarwinBlockWire/Records.swift:7`.
@@ -13455,6 +13501,29 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   hygiene on top of the inline-flow table recorded at 12609, not a new
   semantic rule. **Gaps:** no benchmark or network test was run here;
   endpoint composition and target networking evidence stand.
+
+- Folded at 13079 (NET-084 and DV-130, the changes of 13076 and 13077;
+  read, not run), §21.5's transmit pacing and the network driver's packet
+  handling. `FlowPacerTable`
+  (`tarwin-net/Sources/TarwinNet/Pacing.swift:92` to `:165`) formats
+  owner-supplied words as a keyed table whose two value words are rate and
+  next departure. It preserves the pacing law exactly (no credit banking),
+  refuses admission of a full table without changing it, inserts an
+  admitted key idempotently, uses backward-shift removal and can move all
+  state into larger owner storage. `NetPump` now uses the hosted
+  `FlowPacerMap` owner for connection, listener and datagram pacing
+  (`tarwin-net/Sources/TarwinNet/NetPump.swift:81`, `:134`, `:601`); the
+  hosted owner still doubles array storage when full, while a kernel
+  composition is expected to size and format the table once. DV-130's
+  `netTransportChecksumOffsets`
+  (`drivers/virtio/Sources/VirtioGuest/Net.swift:62` to `:144`) streams
+  logical frame bytes through stacked VLAN/provider tags and the
+  length-determined IPv6 extension-header chain without first copying a
+  scatter/gather packet; fragmented packets, ESP, unknown extension types
+  and truncated chains return nil rather than guessing the virtio checksum
+  placement. **Gaps:** pacing composition inside the linked kernel, NIC
+  hardware evidence and end-to-end network conformance remain absent; the
+  checksum parser is host/package evidence only. §21 stays Partial.
 
 ### §22 GPU and accelerator support — Partial
 
@@ -15928,6 +15997,19 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   either function, so no memory manager writes page tables through the
   gate and no target or kernel composition evidence exists. The earlier
   protected-data composition gaps stand; the status stays Partial.
+
+- Folded at 13079 (FZ-038, the change of 13078; read, not run), §25.3
+  rule 2's requirement that a sealed code page verify against the build
+  identifier at page-in. The sealed-code half of `ImagePagingFuzz`
+  (`conformance/fuzz/Sources/ImageFuzz/ImagePagingFuzz.swift`, especially
+  the `sealedCodePageIn` driver around `:500`) plays correct, reordered,
+  incomplete, corrupted and forged page proofs into sealed compile-service
+  objects, including out-of-range pages and attempts after invalidation.
+  The independent oracle knows the valid geometry and next-chunk state;
+  defects that cannot alter the proof actually offered are sound rather
+  than falsely negative. **Gaps:** this is registered fuzz evidence only;
+  it was not run here, it exercises package state machines rather than a
+  target kernel, and it does not close the signed-code composition gaps.
 
 ### §26 Power and thermal management — Mechanism
 
@@ -21236,6 +21318,21 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   a real chain yet, and a boundary row is coverage evidence rather than
   a passing section suite. The generated-script-count regression and
   missing target composition evidence above stand.
+
+- Folded at 13079 (the changes of 13078 and 13079; files read, neither
+  test nor fuzz target run), §34.1's negative-evidence inventory. FZ-038
+  registers `image-paging` as a fuzz target with a named failure vocabulary
+  for integrity geometry, acceptance and lifecycle disagreements, proof
+  construction, sealed-object state and non-terminal object outcomes
+  (`conformance/fuzz/Sources/ImageFuzz/ImagePagingFuzz.swift:22` to `:31`).
+  The hosted PCI hot-plug tests now exercise discovery, ordinary arrival,
+  attention-button release, no-command/no-link slots and power-fault
+  surprise removal through `PciHotPlugSlot` and the hosted machine model
+  (`tarwin-arch-hosted/kernel-ports/Tests/TarwinArchHostedDeviceTests/HotPlugTests.swift:85`
+  to `:171`). **Gaps:** inventory entries and host tests are not target
+  conformance passes; the reference-hardware suites and linked-kernel
+  composition evidence remain absent, and nothing in this round changes
+  the section's Gap status.
 
 ### §35 Diagnostics — Partial
 

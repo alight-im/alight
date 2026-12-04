@@ -50,6 +50,12 @@ struct KernelPowerHost<M: PowerCallMachine>: PowerCallHost {
     self.machine = calls.machine
     self.calls = calls
   }
+  // Invariant: `space` is the kernel's pinned power space.
+  init(pinnedSpace space: UnsafePointer<KernelPowerSpace>, machine: M) {
+    unsafe self.space = space
+    self.machine = machine
+    self.calls = nil
+  }
 
   mutating func bootNow() -> UInt64 { machine.bootTime() }
 
