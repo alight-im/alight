@@ -154,7 +154,9 @@ private func walk(_ ram: UnsafeMutableRawBufferPointer, root: UInt64, _ address:
     #expect(r1 == .done)
     // The frames came dirty; every entry but the four on the path is invalid.
     let v1 = table.root
-    #expect(walk(ram, root: v1, address) == 0x1_2345_6000 | 1 | 4)
+    // Publication is itself the first access, so the architecture's access
+    // evidence bit (0x200 in this format) is present from the beginning.
+    #expect(walk(ram, root: v1, address) == 0x1_2345_6000 | 1 | 4 | 0x200)
     let v2 = table.root
     #expect(walk(ram, root: v2, address + 4096) == nil)
     let v3 = table.root
@@ -168,7 +170,7 @@ private func walk(_ ram: UnsafeMutableRawBufferPointer, root: UInt64, _ address:
     let r2 = table.revokeWrite(base: address, size: 4096, memory: &memory)
     #expect(r2 == .done)
     let v6 = table.root
-    #expect(walk(ram, root: v6, address) == 0x1_2345_6000 | 1)
+    #expect(walk(ram, root: v6, address) == 0x1_2345_6000 | 1 | 0x200)
     #expect(log.calls.last == Recorded(base: address, size: 4096, tables: false))
 
     let r3 = table.remove(base: address, size: 4096, memory: &memory)
