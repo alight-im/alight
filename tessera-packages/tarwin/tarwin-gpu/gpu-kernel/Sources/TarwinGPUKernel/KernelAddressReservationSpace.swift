@@ -377,8 +377,7 @@ public struct KernelAddressReservationSpace: ~Copyable, @unchecked Sendable {
   // Invariant: The client's address is compared, never followed.
   @_semantics("tarwin.context.any")
   func release(lease: GroupLease, client: UnsafePointer<ObjectHeader>, base: UInt64)
-    -> (found: Bool, released: UnsafePointer<ObjectHeader>?)
-  {
+    -> (found: Bool, released: UnsafePointer<ObjectHeader>?) {
     gate.lock()
     defer { gate.unlock() }
     let table = table(of: UInt(bitPattern: client))

@@ -84,6 +84,8 @@ public struct DoorbellGrantRecord {
   @_semantics("tarwin.context.any")
   public init() {}
 
+  // Invariant: `client` is nil or a referenced process header of the grant;
+  // it is dereferenced only after the nil check.
   @_semantics("tarwin.context.any")
   fileprivate var mapping: KernelDoorbellMapping? {
     guard let client = unsafe client else { return nil }
@@ -383,8 +385,7 @@ public struct KernelDoorbellSpace: ~Copyable, @unchecked Sendable {
   // Invariant: The address is compared, never followed.
   @_semantics("tarwin.context.any")
   public func withdraw<M: DoorbellCallMachine>(client: UnsafePointer<ObjectHeader>, machine: M)
-    -> Bool
-  {
+    -> Bool {
     let key = UInt(bitPattern: client)
     return withdraw(chain: 2, head: bucket(2, UInt64(key)), machine: machine) {
       unsafe UInt(bitPattern: $0.client) == key

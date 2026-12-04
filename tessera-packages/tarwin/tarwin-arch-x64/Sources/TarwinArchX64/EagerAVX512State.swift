@@ -49,27 +49,32 @@ public struct X64AVX512MachineEvidence: Equatable, Sendable {
   public let vectorLength: Bool
   /// CPUID.D.0:XCR0-valid bits contain every eager component.
   public let xsaveComponents: Bool
+  /// CPUID.7.1:EDX[19] with coherent leaf-24 evidence: AVX10 instructions
+  /// use the same ZMM/opmask state even when AVX-512F itself is absent.
+  public let avx10Foundation: Bool
   /// The complete x64.v4 AVX-512 instruction subset.
   @_semantics("tarwin.context.any")
   public var tesseraV4Instructions: Bool {
     foundation && doubleQuadword && conflictDetection && byteWord && vectorLength
   }
-  /// Whether exposing any AVX-512/AVX10 ZMM arithmetic requires this switch
-  /// image. Instruction subsets beyond the foundation do not change the state.
+  /// Whether exposing any AVX-512/AVX10 vector arithmetic requires this
+  /// switch image. Instruction subsets beyond either foundation do not change
+  /// the state.
   @_semantics("tarwin.context.any")
-  public var requiresEagerState: Bool { foundation }
+  public var requiresEagerState: Bool { foundation || avx10Foundation }
   /// Whether both instructions and the complete machine-state controls exist.
   @_semantics("tarwin.context.any")
-  public var usableEagerState: Bool { foundation && xsaveComponents }
+  public var usableEagerState: Bool { requiresEagerState && xsaveComponents }
 
   @_semantics("tarwin.context.any")
-  public init(cpuid7EBX: UInt64, xcr0ValidLow32: UInt64) {
+  public init(cpuid7EBX: UInt64, xcr0ValidLow32: UInt64, avx10Foundation: Bool = false) {
     foundation = cpuid7EBX & (UInt64(1) << 16) != 0
     doubleQuadword = cpuid7EBX & (UInt64(1) << 17) != 0
     conflictDetection = cpuid7EBX & (UInt64(1) << 28) != 0
     byteWord = cpuid7EBX & (UInt64(1) << 30) != 0
     vectorLength = cpuid7EBX & (UInt64(1) << 31) != 0
     xsaveComponents = xcr0ValidLow32 & x64XSaveEagerAVX512Mask == x64XSaveEagerAVX512Mask
+    self.avx10Foundation = avx10Foundation
   }
 }
 

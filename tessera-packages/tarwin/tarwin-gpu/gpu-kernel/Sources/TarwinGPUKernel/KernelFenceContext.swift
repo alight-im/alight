@@ -127,6 +127,8 @@ public struct KernelGpuFenceContext<M: FenceCallMachine> {
     unsafe self.space = space
   }
 
+  // Invariant: `space` is the pinned storage the initializer was promised,
+  // and the adapter does not outlive this call.
   @_semantics("tarwin.context.any")
   private func adapter() -> KernelFenceMachine<M> {
     unsafe KernelFenceMachine(space: space, machine: calls.machine, calls: calls)
@@ -147,8 +149,7 @@ public struct KernelGpuFenceContext<M: FenceCallMachine> {
   // initializers were promised. Each pinned header is referenced for its
   // body; a fresh fence is the caller's alone until its handle is installed.
   public mutating func createFence(slot: UInt64, memory: UInt64, offset: UInt64, initial: UInt64)
-    -> CallResult
-  {
+    -> CallResult {
     guard offset & 7 == 0 else { return failure(1) }
     let space = unsafe self.space
     let machine = calls.machine
