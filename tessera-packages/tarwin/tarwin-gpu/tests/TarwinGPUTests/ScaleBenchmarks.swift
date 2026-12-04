@@ -367,8 +367,8 @@ final class GpuScaleBenchmarkTests: XCTestCase {
 
   func testUserQueueValidationCostDoesNotGrowAtScale() {
     accounting(
-      entitlements: TarwinEntitlement.ember(0)!,
-      executableEntitlements: TarwinEntitlement.ember(0)!) { client, driver, tree, _, _, _ in
+      entitlements: TarwinEntitlement.kmetal(0)!,
+      executableEntitlements: TarwinEntitlement.kmetal(0)!) { client, driver, tree, _, _, _ in
       guard case .installed(let name) = driver.install(client.header, rights: 0x200) else {
         return XCTFail()
       }
@@ -505,8 +505,8 @@ final class GpuScaleBenchmarkTests: XCTestCase {
 
   func testSparseBindingLifecycleCostDoesNotGrowAtScale() {
     accounting(
-      entitlements: TarwinEntitlement.ember(0)!,
-      executableEntitlements: TarwinEntitlement.ember(0)!) { client, driver, tree, _, _, _ in
+      entitlements: TarwinEntitlement.kmetal(0)!,
+      executableEntitlements: TarwinEntitlement.kmetal(0)!) { client, driver, tree, _, _, _ in
       guard case .installed(let name) = driver.install(client.header, rights: 0x200) else {
         return XCTFail()
       }
@@ -651,7 +651,7 @@ final class GpuScaleBenchmarkTests: XCTestCase {
   }
 
   func testPresentationAdmissionCompletionCostDoesNotGrowWithHistory() {
-    guard let render = TarwinEntitlement.ember(0) else {
+    guard let render = TarwinEntitlement.kmetal(0) else {
       XCTFail("render entitlement missing")
       return
     }

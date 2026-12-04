@@ -64,7 +64,12 @@ command -v "${OPENSSL:-openssl}" >/dev/null \
 # These scenarios build and boot for long enough that a workspace sync or a
 # remount underneath them would mix two trees. As in run.sh, execute the
 # copy snapshot-tree.sh made; the copy's own script is the one that reads
-# tarboot and its package dependencies.
+# tarboot and its package dependencies. Their owner harness also builds the
+# kernel-image tools, which are not one of tarboot's package dependencies.
+snapshot_paths=(
+    tessera-packages/tarwin/tarboot
+    tessera-packages/tarwin/tarwin-image
+)
 snapshot_scenario_exec slot-scenarios.sh "$output" "$mode" "$arch" "$output" "$seconds"
 
 # tarboot's owner scripts start their build scripts by path, and a Cairn

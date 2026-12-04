@@ -2,8 +2,8 @@ import TarwinGPU
 import TarwinObject
 import XCTest
 
-private func ember(_ index: UInt32) -> UInt64 {
-  guard let bit = TarwinEntitlement.ember(index) else {
+private func kmetal(_ index: UInt32) -> UInt64 {
+  guard let bit = TarwinEntitlement.kmetal(index) else {
     fatalError("invalid test entitlement index")
   }
   return bit
@@ -34,8 +34,8 @@ final class GpuContextTests: XCTestCase {
   }
 
   func testContextCreationUsesExecutableJobEntitlementIntersection() {
-    let render = ember(0)
-    let compute = ember(1)
+    let render = kmetal(0)
+    let compute = kmetal(1)
     accounting(entitlements: render | compute, executableEntitlements: render | compute) {
       client, _, tree, _, _, _ in
       storage(4) { slots in
@@ -86,8 +86,8 @@ final class GpuContextTests: XCTestCase {
   }
 
   func testMissingEitherSideOfEntitlementIntersectionDeniesCreation() {
-    let render = ember(0)
-    let compute = ember(1)
+    let render = kmetal(0)
+    let compute = kmetal(1)
     accounting(entitlements: render | compute, executableEntitlements: render) {
       client, _, tree, _, _, _ in
       storage(2) { slots in
@@ -124,7 +124,7 @@ final class GpuContextTests: XCTestCase {
   }
 
   func testAdapterSupportReplacementFeatureAndRemovalAreExact() {
-    let render = ember(0)
+    let render = kmetal(0)
     accounting(entitlements: render, executableEntitlements: render) {
       client, _, tree, _, _, _ in
       storage(1) { slots in
@@ -181,7 +181,7 @@ final class GpuContextTests: XCTestCase {
   }
 
   func testTightenedJobCeilingDeniesUseEvenWithAnExistingContext() {
-    let render = ember(0)
+    let render = kmetal(0)
     accounting(entitlements: render, executableEntitlements: render) {
       client, _, tree, child, _, _ in
       storage(1) { slots in
@@ -208,7 +208,7 @@ final class GpuContextTests: XCTestCase {
   }
 
   func testDeadProcessAndMalformedRequestsCannotCreateOrResolve() {
-    let render = ember(0)
+    let render = kmetal(0)
     accounting(entitlements: render, executableEntitlements: render) {
       client, _, tree, child, _, _ in
       storage(1) { slots in

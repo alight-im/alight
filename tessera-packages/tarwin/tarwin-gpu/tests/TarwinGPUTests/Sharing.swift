@@ -83,13 +83,13 @@ private func twoGpuClients(
 }
 
 final class GpuShareTests: XCTestCase {
-  private func emberBit(_ index: UInt32) -> UInt64 {
-    guard let bit = TarwinEntitlement.ember(index) else { fatalError("bad entitlement") }
+  private func kmetalBit(_ index: UInt32) -> UInt64 {
+    guard let bit = TarwinEntitlement.kmetal(index) else { fatalError("bad entitlement") }
     return bit
   }
 
   func testCrossProcessExportImportSharesOneChargeAndNarrowsRights() {
-    let render = emberBit(0)
+    let render = kmetalBit(0)
     twoGpuClients(entitlements: render, executableEntitlements: render) {
       source, recipient, driver, tree, _, _ in
       guard case .installed(let manage) = driver.install(source.header, rights: 0x200) else {
@@ -268,7 +268,7 @@ final class GpuShareTests: XCTestCase {
   }
 
   func testImportedAliasRechecksLiveRecipientEntitlementsAndBacking() {
-    let render = emberBit(0)
+    let render = kmetalBit(0)
     twoGpuClients(entitlements: render, executableEntitlements: render) {
       source, recipient, driver, tree, _, recipientJob in
       guard case .installed(let manage) = driver.install(source.header, rights: 0x200) else {
@@ -374,13 +374,13 @@ final class GpuShareScaleBenchmarkTests: XCTestCase {
     return UInt64(ts.tv_sec) &* 1_000_000_000 &+ UInt64(ts.tv_nsec)
   }
 
-  private func emberBit(_ index: UInt32) -> UInt64 {
-    guard let bit = TarwinEntitlement.ember(index) else { fatalError("bad entitlement") }
+  private func kmetalBit(_ index: UInt32) -> UInt64 {
+    guard let bit = TarwinEntitlement.kmetal(index) else { fatalError("bad entitlement") }
     return bit
   }
 
   func testImportProofRemoveCostDoesNotGrowWithHistory() {
-    let render = emberBit(0)
+    let render = kmetalBit(0)
     twoGpuClients(entitlements: render, executableEntitlements: render) {
       source, recipient, driver, tree, _, _ in
       guard case .installed(let manage) = driver.install(source.header, rights: 0x200) else {

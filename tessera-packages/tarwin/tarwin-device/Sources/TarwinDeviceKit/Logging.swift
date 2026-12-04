@@ -1,5 +1,5 @@
 // Structured logging boundary of DeviceKit.md section 21. The manager shell
-// owns Ember's log transport and log-list filtering; these values make every
+// owns KMetal's log transport and log-list filtering; these values make every
 // normative manager event typed, categorized and testable before that
 // transport. No event carries a free-form message template: the fields are
 // the event.

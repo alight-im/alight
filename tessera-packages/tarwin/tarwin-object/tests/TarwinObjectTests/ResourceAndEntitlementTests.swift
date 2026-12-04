@@ -87,9 +87,9 @@ final class ResourceAndEntitlementTests: XCTestCase {
       TarwinEntitlement.validMask)
     XCTAssertTrue(
       TarwinEntitlement.permits(
-        required: TarwinEntitlement.ember(31)!, executable: .max, jobCeiling: .max))
-    XCTAssertEqual(TarwinEntitlement.ember(0), UInt64(1) << 32)
-    XCTAssertEqual(TarwinEntitlement.ember(31), UInt64(1) << 63)
-    XCTAssertNil(TarwinEntitlement.ember(32))
+        required: TarwinEntitlement.kmetal(31)!, executable: .max, jobCeiling: .max))
+    XCTAssertEqual(TarwinEntitlement.kmetal(0), UInt64(1) << 32)
+    XCTAssertEqual(TarwinEntitlement.kmetal(31), UInt64(1) << 63)
+    XCTAssertNil(TarwinEntitlement.kmetal(32))
   }
 }

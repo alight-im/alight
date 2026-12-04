@@ -156,13 +156,13 @@ private let platformCases = [
 ]
 private let tvmmCases = [
   "tvmm.snapshot-restore", "tvmm.migration", "tvmm.hotplug", "tvmm.job-limits",
-  "tvmm.venus", "tvmm.tvgpu-ember", "tvmm.console", "tvmm.pci-msi-msix",
+  "tvmm.venus", "tvmm.tvgpu-kmetal", "tvmm.console", "tvmm.pci-msi-msix",
   "tvmm.cpu-topology", "tvmm.direct-boot-tbib", "tvmm.secure-uefi-vtpm",
   "tvmm.block-multiqueue", "tvmm.net-nat-bridge", "tvmm.rng", "tvmm.vsock",
   "tvmm.input", "tvmm.audio", "tvmm.fs-grant-dax", "tvmm.iommu", "tvmm.balloon",
   "tvmm.pmem", "tvmm.ptp", "tvmm.scanout-surfaces", "tvmm.snapshot-incremental",
-  "tvmm.cpu-hotplug", "tvmm.ember-context-grants", "tvmm.ember-clear-blit",
-  "tvmm.ember-ordered-release", "tvmm.ember-quarantine", "tvmm.mosaic-present-deadline",
+  "tvmm.cpu-hotplug", "tvmm.kmetal-context-grants", "tvmm.kmetal-clear-blit",
+  "tvmm.kmetal-ordered-release", "tvmm.kmetal-quarantine", "tvmm.mosaic-present-deadline",
 ]
 private let androidCases = [
   "android.per-window-surfaces", "android.grant-isolation", "android.input",
@@ -761,7 +761,7 @@ let hostSuiteEntries: [HostSuiteEntry] = [
   HostSuiteEntry(
     script: "integration.qemu-metal-guest", suite: "gpu",
     path: "conformance/check-metal-guest.sh",
-    relatedCases: ["device.kmetal-paravirtual-gpu", "tvmm.tvgpu-ember", "tvmm.mosaic-present-deadline"],
+    relatedCases: ["device.kmetal-paravirtual-gpu", "tvmm.tvgpu-kmetal", "tvmm.mosaic-present-deadline"],
     additionalSuites: ["hypervisor"], requirements: [.metal, .qemu]),
   HostSuiteEntry(
     "trace.panic-record", suite: "probes", package: "tarwin-panic/record",

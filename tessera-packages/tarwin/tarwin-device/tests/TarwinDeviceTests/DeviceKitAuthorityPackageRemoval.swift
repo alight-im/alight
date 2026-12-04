@@ -115,13 +115,13 @@ final class FamilyAuthorityTests: XCTestCase {
     }
   }
 
-  func testEmberFamiliesRequireEmbersEntitlementDecision() {
+  func testKMetalFamiliesRequireKMetalsEntitlementDecision() {
     let n = node()
     XCTAssertEqual(
-      FamilyAuthority.evaluate(family: "Gpu", node: n, principal: .ember(entitlementSatisfied: true)),
+      FamilyAuthority.evaluate(family: "Gpu", node: n, principal: .kmetal(entitlementSatisfied: true)),
       .allow)
     XCTAssertEqual(
-      FamilyAuthority.evaluate(family: "Gpu", node: n, principal: .ember(entitlementSatisfied: false)),
+      FamilyAuthority.evaluate(family: "Gpu", node: n, principal: .kmetal(entitlementSatisfied: false)),
       .refuse(.clientRefusedNotAuthorized))
     XCTAssertEqual(
       FamilyAuthority.evaluate(family: "VideoEngine", node: n, principal: .kernel),

@@ -129,7 +129,7 @@ private func withAccounting(
   destroy(&context, sibling)
 }
 
-private func kmetalEntitlement() -> UInt64 { TarwinEntitlement.ember(0) ?? 0 }
+private func kmetalEntitlement() -> UInt64 { TarwinEntitlement.kmetal(0) ?? 0 }
 
 /// One Memory, DmaBuffer and IommuDomain object: what a system-memory GPU
 /// allocation is composed from.

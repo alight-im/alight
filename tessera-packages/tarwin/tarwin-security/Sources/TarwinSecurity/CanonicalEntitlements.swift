@@ -266,7 +266,7 @@ public struct CanonicalEntitlementIndex {
   }
 
   /// Exact decoded-name membership. There is no wildcard expansion in the
-  /// kernel: `tessera.ember.*` in the specification names a family of
+  /// kernel: `tessera.kmetal.*` in the specification names a family of
   /// individual entitlements, each of which must itself be granted.
   public func contains(utf8Name name: UnsafeBufferPointer<UInt8>) -> Bool {
     var low = 0
@@ -332,28 +332,37 @@ public enum KernelEntitlementTranslation: Equatable, Sendable {
   case notPermittedForProfile
 }
 
-/// The one table of section 25.4 names the kernel itself enforces, with the
-/// bit each sets, in canonical (byte) order. Names outside it (Ember's, a
-/// service's) set no bit: they stay string-granted authority answered by
-/// exact-name queries. It is a switch rather than an array because this is
-/// admission code and may not allocate to describe its own constants.
+/// The one table of section 25.4 names, with the bit each sets, in canonical
+/// (byte) order. KMetal's classes are translated here as well as the gates the
+/// kernel itself interprets: a GPU driver's kernel entitlement query reads the
+/// same effective process word. Names outside the table (a service's) set no
+/// bit. It is a switch rather than an array because this is admission code and
+/// may not allocate to describe its own constants.
 private func governedEntitlement(_ position: Int) -> (StaticString, KernelEntitlement)? {
   switch position {
   case 0: return ("tessera.driver", .driver)
   case 1: return ("tessera.hypervisor", .hypervisor)
-  case 2: return ("tessera.memory.extended-limit", .extendedMemoryLimit)
-  case 3: return ("tessera.network.client", .networkClient)
-  case 4: return ("tessera.network.local", .networkLocal)
-  case 5: return ("tessera.network.raw", .networkRaw)
-  case 6: return ("tessera.network.server", .networkServer)
-  case 7: return ("tessera.network.vpn", .networkVPN)
+  // GP-073: KMetal's seven operation classes, in canonical byte order.
+  case 2: return ("tessera.kmetal.compute", .kmetalCompute)
+  case 3: return ("tessera.kmetal.low-latency-present", .kmetalLowLatencyPresent)
+  case 4: return ("tessera.kmetal.performance", .kmetalPerformance)
+  case 5: return ("tessera.kmetal.protected", .kmetalProtected)
+  case 6: return ("tessera.kmetal.render", .kmetalRender)
+  case 7: return ("tessera.kmetal.video-decode", .kmetalVideoDecode)
+  case 8: return ("tessera.kmetal.video-encode", .kmetalVideoEncode)
+  case 9: return ("tessera.memory.extended-limit", .extendedMemoryLimit)
+  case 10: return ("tessera.network.client", .networkClient)
+  case 11: return ("tessera.network.local", .networkLocal)
+  case 12: return ("tessera.network.raw", .networkRaw)
+  case 13: return ("tessera.network.server", .networkServer)
+  case 14: return ("tessera.network.vpn", .networkVPN)
   // TW-038: the timer and power calls' two entitlements.
-  case 8: return ("tessera.power.wake", .powerWake)
-  case 9: return ("tessera.power.wakelock", .powerWakeLock)
+  case 15: return ("tessera.power.wake", .powerWake)
+  case 16: return ("tessera.power.wakelock", .powerWakeLock)
   // TW-025: section 25.4's name and LibTessera's name are one entitlement.
-  case 10: return ("tessera.scheduling.realtime", .realtimeScheduling)
-  case 11: return ("tessera.thread.realtime", .realtimeScheduling)
-  case 12: return ("tessera.tir.dynamic", .dynamicTIR)
+  case 17: return ("tessera.scheduling.realtime", .realtimeScheduling)
+  case 18: return ("tessera.thread.realtime", .realtimeScheduling)
+  case 19: return ("tessera.tir.dynamic", .dynamicTIR)
   default: return nil
   }
 }
@@ -442,22 +451,33 @@ extension CanonicalEntitlementIndex {
   }
 }
 
-private let emberEntitlementPrefix: StaticString = "tessera.ember."
+private func utf8Name(_ name: UnsafeBufferPointer<UInt8>, is literal: StaticString) -> Bool {
+  guard name.count == literal.utf8CodeUnitCount else { return false }
+  for index in name.indices where name[index] != literal.utf8Start[index] { return false }
+  return true
+}
 
-/// The kernel entitlement query used by GPU drivers for Ember policy. The
-/// queried bytes are one complete, exact entitlement name in the
-/// `tessera.ember.` namespace. Both the signed image grants and the job's
-/// ceiling must contain that same name; a prefix or wildcard grant never
-/// satisfies it.
-public func emberEntitlementGranted(
+/// Whether `name` is one of section 25.4's seven KMetal entitlement names.
+/// Unknown names in the namespace are not authority a driver may query.
+public func kmetalEntitlementNameIsGoverned(_ name: UnsafeBufferPointer<UInt8>) -> Bool {
+  utf8Name(name, is: "tessera.kmetal.compute")
+    || utf8Name(name, is: "tessera.kmetal.low-latency-present")
+    || utf8Name(name, is: "tessera.kmetal.performance")
+    || utf8Name(name, is: "tessera.kmetal.protected")
+    || utf8Name(name, is: "tessera.kmetal.render")
+    || utf8Name(name, is: "tessera.kmetal.video-decode")
+    || utf8Name(name, is: "tessera.kmetal.video-encode")
+}
+
+/// The kernel entitlement query used by GPU drivers for KMetal policy. The
+/// queried bytes are one complete, exact entitlement name of section 25.4.
+/// Both the signed image grants and the job's ceiling must contain that same
+/// name; a prefix, wildcard or unknown KMetal name never satisfies it.
+public func kmetalEntitlementGranted(
   exactUtf8Name name: UnsafeBufferPointer<UInt8>,
   signed: CanonicalEntitlementIndex,
   jobCeiling: CanonicalEntitlementIndex
 ) -> Bool {
-  guard name.count > emberEntitlementPrefix.utf8CodeUnitCount else { return false }
-  for index in 0..<emberEntitlementPrefix.utf8CodeUnitCount
-  where name[index] != emberEntitlementPrefix.utf8Start[index] {
-    return false
-  }
+  guard kmetalEntitlementNameIsGoverned(name) else { return false }
   return signed.contains(utf8Name: name) && jobCeiling.contains(utf8Name: name)
 }
