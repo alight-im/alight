@@ -409,6 +409,11 @@ admitted, and a malformed request, missing or unresolved capability, rights
 escape, wrong object family or missing right is refused. This is evidence for
 the kernel's capability-only admission predicate, not for page-table or
 control-flow enforcement.
+ Its capture carries the controller's `tarwin-security-health` prefix: the
+binding rows and one `security-behavior` row before the terminator, then the
+raw observations. `completed-passed` means the finite admission sequence
+reached its end and every observation held; an early exit is `incomplete`,
+or `failed-incomplete` once a failure has been observed.
 
 The Trace cases run `TarwinTrace` (§28) on the machine. Every ring lies
 between two guard pages the kernel is never told about, is written through

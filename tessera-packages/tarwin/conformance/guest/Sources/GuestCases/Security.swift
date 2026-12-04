@@ -125,7 +125,7 @@ private func capabilityOnly(_ checks: inout Observations) -> Bool {
 func securityCases() -> [GuestCase] {
   [
     GuestCase("security.capability-only") { context in
-      measuredSecurityBehavior(context, behavior: "capability-only") { checks in
+      measuredSecurityBehavior(&context, behavior: "capability-only") { checks in
         capabilityOnly(&checks)
       }
     }

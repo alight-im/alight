@@ -169,11 +169,14 @@ same-platform versioned triples to the destination triple, strips the target
 module directories, their search paths and archives, the framework aliases,
 `KIOS_OPEN_SOURCE_FOUNDATION` and the target `FoundationNetworking`/
 `FoundationXML` imports from host macro/build-plugin compiles, and invokes
-the selected toolchain's real `swiftc`. That compiler is resolved through the
-selected `swift`'s own target information, so a launcher or queued `swift`
-cannot accidentally pair the build with an older `swiftc` elsewhere on
-`PATH`. The proxy also applies the small amount of module-specific dependency
-behavior Harmony's graph needs without rewriting dependency checkouts:
+the selected toolchain's real `swiftc`. The forced `Darwin` import stays for
+host compiles on Apple hosts and is stripped on Linux, Windows, Android and
+web hosts, whose toolchains have no Darwin module. That compiler is resolved
+through the selected `swift`'s own target information, so a launcher or
+queued `swift` cannot accidentally pair the build with an older `swiftc`
+elsewhere on `PATH`. The proxy also applies the small amount of
+module-specific dependency behavior Harmony's graph needs without rewriting
+dependency checkouts:
 `Atomics` does not receive the forced Foundation compatibility imports,
 `HarmonyApp` can still name the K geometry modules it imports directly,
 `Crypto` never aliases `CryptoKit` to itself, and Clerk targets receive the

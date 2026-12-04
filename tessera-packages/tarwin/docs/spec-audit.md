@@ -2188,6 +2188,17 @@ this round neither re-tested nor duplicated it. The rest of the
 remain for later rounds. No specification text changed and no status word
 changed.
 
+Round 102, at 14781: fold AA-083 (the change of 14724, corrected aarch64
+memory-type encoding) into sections 13 and 19 and retire the audit's stale
+Device-nGnRnE/uncached-as-device defect. Run here, filtered with
+`nice -n 10 swift test -j 2 --filter
+'cachePolicyAttributes|translationCompositionSelectsTaggedMAIRAndTCROnlyForMTE'`
+in `tarwin-arch-aarch64`: 2 passed. Not run: a kernel image, the
+conformance guest, a device-mapping machine and every end-to-end matrix.
+The rest of the 14594-to-14781 interval, the 14097-to-14524 backlog and
+the older backlog remain for later rounds. No specification text changed
+and no status word changed.
+
 Line numbers
 are those of the sequence at which an entry was written. Method: every section of the specification
 was read, then each clause was searched for, ignoring letter case, in the
@@ -5700,9 +5711,15 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   (`tarwin-net/Sources/TarwinNet/ApplicationPolicy.swift:10`), `probe`
   (`tarwin-probe/Sources/TarwinProbe/ObjectAuthority.swift:44`) and
   `debug` (`tarwin-trace/Sources/TarwinTrace/ObjectAuthority.swift:22`);
-  no source constructs a `ResourceDirectory` outside tests, so no
-  resource is "created by the kernel at boot and given to `tessera.init`",
-  and no call checks `Launch`, `DeviceRoot`, `Namespace`, `Power`,
+  `KernelResourceSpace`
+  (`tarwin-syscall/providers/Sources/TarwinCallKernel/ResourceSpace.swift:23`)
+  now creates fixed-storage Resource objects, registers them before sealing
+  and unregisters one on final destruction through a bound
+  `KernelObjectSpace`. **Remaining gap:** no linked boot composition
+  constructs and binds that space, records the protected rights of section
+  25.2, or gives the handles to `tessera.init`, so no resource is yet
+  "created by the kernel at boot and given to `tessera.init`" in the kernel
+  image, and no call checks `Launch`, `DeviceRoot`, `Namespace`, `Power`,
   `Clock`, `Security` or `Hypervisor` through it.
   §9.5: see §25 (the entitlement functions are not called outside tests).
   §9.6: `SignalObserverSet` (`SignalObservers.swift:85`), one-shot and
@@ -8084,6 +8101,21 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   production kernel composition exists. Status unchanged.
 
 ### §13 Virtual memory — Mechanism
+
+- Folded at 14781 (the change of 14724, AA-083; filtered host tests run
+  here, 2 passed), §13.3's cache-policy operation with §19.3. The aarch64
+  MAIR encoding now distinguishes the four object policies by AttrIndx
+  while giving uncached ordinary RAM normal non-cacheable memory rather
+  than device memory; write-combining uses the same architected type
+  because AArch64 has no weaker merger-tolerant normal type
+  (`tarwin-arch-aarch64/Sources/TarwinArchAarch64/StageOne.swift:3` to
+  `:29`). The object fault resolution carries the live policy rather than
+  a mapping-time snapshot (`tarwin-mm/Sources/TarwinMM/MemoryObject.swift:3400`
+  to `:3403`), and publication passes it to the architecture leaf
+  (`UserTranslations.swift:125` to `:128`). This is package mechanism, not
+  target evidence: no linked kernel/memory composition boots it here, and
+  the aarch64 kernel composition defect of section 6 remains independently
+  open. Section 19 has the device-register half. No status change.
 
 - Folded at 13568 (the change of 13392, MM-232; `SharedVirtualTests` run
   here, 7 passed), §13.12. `KernelMemorySpace` now owns the memory
@@ -12321,24 +12353,31 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     would refuse a driver every configuration write, the command
     register's among them; DV-037 calls it the "trusted-enumeration
     write filter" and no decision records who classifies registers.
-  - **Gap, §19.3 ("Device-nGnRE on aarch64"):** the aarch64 encoding of
-    the `device` cache policy is MAIR index 1, attribute byte `0x00`,
-    Device-nGnRnE, and index 3, byte `0x04`, Device-nGnRE, is what the
-    `uncached` policy selects
+  - §19.3 ("Device-nGnRE on aarch64"), corrected at 14781 by AA-083
+    (the change of 14724; `cachePolicyAttributes` and
+    `translationCompositionSelectsTaggedMAIRAndTCROnlyForMTE` run here, 2
+    passed): MAIR index 1 is now Device-nGnRE (`0x04`) for device memory,
+    index 2 normal non-cacheable (`0x44`) for write-combining, and index 3
+    normal non-cacheable for uncached ordinary RAM
     (`tarwin-arch-aarch64/Sources/TarwinArchAarch64/StageOne.swift:3` to
-    `:8`, `armCacheAttrIndex` `:20`, `:23`, `:25`; decision MM-050). No
-    source outside the tests implements `DeviceCallMachine.mapRegisters`,
-    so nothing yet turns `DeviceCache.register` into a policy; the one
-    device page mapped into a user table on a target, the conformance
-    guest's doorbell, is mapped with `.device`
-    (`conformance/guest/Sources/GuestCases/GpuDoorbell.swift:296`), that
-    is as Device-nGnRnE. A register mapping made with the policy named
-    for devices therefore has an attribute other than the one the clause
-    names, and an `uncached` Memory object of ordinary RAM (§13.3) is
-    mapped as device memory on aarch64, where x64 and rv64 map it as
-    uncached RAM (`tarwin-arch-x64/.../StageOne.swift:15`,
-    `tarwin-arch-rv64/.../StageOne.swift:9`). The x64 (UC) and rv64
-    (PBMT IO) encodings agree with the clause.
+    `:29`). Write-combining and uncached share the weakest ordinary-memory
+    type because AArch64 has no write-combining type, while distinct
+    AttrIndx values keep exact policy evidence; `armUserPageCached`
+    selects the index in leaf bits [4:2] (`:85` to `:96`) and
+    `armUserLeafMatchesCachePolicy` compares it exactly (`:225` to `:230`).
+    The live object policy still reaches the leaf through the fault
+    resolution (`tarwin-mm/Sources/TarwinMM/MemoryObject.swift:3400` to
+    `:3403`; `UserTranslations.swift:125` to `:128`;
+    `tarwin-arch-aarch64/Sources/TarwinArchAarch64/UserTranslation.swift:451`
+    to `:464`). The former defect is therefore retired as an encoding
+    rule: device memory is no longer Device-nGnRnE and uncached ordinary
+    RAM is no longer device memory. **Remaining composition gaps:** the
+    default `DeviceCallMachine.mapRegisters` still refuses and no target
+    machine outside tests implements it (searched here), the conformance
+    doorbell evidence predates this correction and was not rerun, and no
+    linked kernel boots a memory/device composition exercising these
+    policies. The x64 (UC) and rv64 (PBMT IO) encodings already agreed
+    with the clause.
   - §19.3 ("never executable and never shared with another process"):
     `SlotMmioMapQuery.map` answers only the process of the slot's lease
     (`Sources/TarwinDevice/MmioCalls.swift:259`) and refuses
