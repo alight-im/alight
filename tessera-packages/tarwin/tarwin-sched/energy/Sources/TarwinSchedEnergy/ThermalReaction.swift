@@ -141,29 +141,70 @@ public struct ThermalResponseLadder: Equatable, Sendable {
   }
 }
 
-/// What one pressure level means for one cluster now. The frequency ceiling
-/// is absolute hertz for the cluster's strongest coordinated frequency.
-/// `placementHeadroom` is true only while thermal policy is imposing no
-/// constraint at all; a cluster already under thermal pressure is not a
-/// destination for additional discretionary Utility work on a performance
-/// core.
+/// The next enforcement step when the frequency step of the present pressure
+/// cannot be proven to be in force. This is an enforcement escalation, not a
+/// change to the thermal state processes observe: Fair becomes Serious,
+/// Serious becomes Critical, and Critical is already the final restriction.
+/// Nominal has no lower frequency step whose failure could be compensated by
+/// class restriction.
+@_semantics("tarwin.context.any")
+public func thermalNextEnforcementPressure(after level: ThermalPressureLevel) -> ThermalPressureLevel {
+  switch level {
+  case .nominal: .nominal
+  case .fair: .serious
+  case .serious, .critical: .critical
+  }
+}
+
+/// What one pressure level means for one cluster now. `measuredLevel` is the
+/// pressure the thermal composer reported; `level` is the possibly escalated
+/// enforcement level after the frequency half of the reaction. The frequency
+/// ceiling is absolute hertz for the cluster's strongest coordinated
+/// frequency. `frequencyEnforced` is positive evidence that the last accepted
+/// operating point is at or below that ceiling — never the mere fact that a
+/// request was attempted. Placement headroom exists only for an unconstrained
+/// nominal reaction with that evidence: a cluster already under thermal
+/// pressure, or one whose ceiling is uncertain, is not a destination for
+/// additional discretionary Utility work on a performance core.
 public struct ClusterThermalReaction: Equatable, Sendable {
   public let level: ThermalPressureLevel
+  public let measuredLevel: ThermalPressureLevel
   public let frequencyCeilingPpb: UInt32
   public let frequencyCeilingHz: UInt64
   public let throttlePolicy: ThermalThrottlePolicy?
-  public let placementHeadroom: Bool
+  public let frequencyEnforced: Bool
 
   @_semantics("tarwin.context.any")
   public init(
-    level: ThermalPressureLevel, frequencyCeilingPpb: UInt32, frequencyCeilingHz: UInt64,
-    throttlePolicy: ThermalThrottlePolicy?, placementHeadroom: Bool
+    level: ThermalPressureLevel, measuredLevel: ThermalPressureLevel,
+    frequencyCeilingPpb: UInt32, frequencyCeilingHz: UInt64,
+    throttlePolicy: ThermalThrottlePolicy?, frequencyEnforced: Bool
   ) {
     self.level = level
+    self.measuredLevel = measuredLevel
     self.frequencyCeilingPpb = frequencyCeilingPpb
     self.frequencyCeilingHz = frequencyCeilingHz
     self.throttlePolicy = throttlePolicy
-    self.placementHeadroom = placementHeadroom
+    self.frequencyEnforced = frequencyEnforced
+  }
+
+  @_semantics("tarwin.context.any")
+  public var escalated: Bool { level != measuredLevel }
+
+  @_semantics("tarwin.context.any")
+  public var placementHeadroom: Bool {
+    frequencyEnforced && frequencyCeilingPpb == 1_000_000_000 && throttlePolicy == nil
+  }
+
+  /// Republish this policy with new frequency-enforcement evidence. The
+  /// measured and enforced levels, ceiling and class caps are unchanged;
+  /// only placement headroom is recomputed through the derived property.
+  @_semantics("tarwin.context.any")
+  public func withFrequencyEnforcement(_ enforced: Bool) -> ClusterThermalReaction {
+    ClusterThermalReaction(
+      level: level, measuredLevel: measuredLevel,
+      frequencyCeilingPpb: frequencyCeilingPpb, frequencyCeilingHz: frequencyCeilingHz,
+      throttlePolicy: throttlePolicy, frequencyEnforced: enforced)
   }
 }
 
@@ -185,15 +226,21 @@ public func thermalFrequencyCeilingHz(
   return overflow ? nil : sum
 }
 
-/// Compose one cluster's frequency ceiling, runtime caps and placement
-/// headroom from a validated ladder. A window of zero is refused because a
-/// runtime cap without an enforcement window cannot be honest. Full-capacity
-/// caps are normalized away: they have no enforcement event and must not make
-/// placement believe thermal pressure exists.
+/// Compose one cluster's frequency ceiling and runtime caps from a validated
+/// ladder. A window of zero is refused because a runtime cap without an
+/// enforcement window cannot be honest. Full-capacity caps are normalized
+/// away: they have no enforcement event and must not make placement believe
+/// thermal pressure exists. `measuredLevel` is the sensor-derived pressure
+/// when `level` is an enforcement escalation rather than the measurement.
+///
+/// The pure policy composition does not know whether frequency hardware kept
+/// the ceiling, so enforcement evidence defaults to false. A composition
+/// with positive evidence passes it explicitly; nothing here invents it.
 @_semantics("tarwin.context.any")
 public func clusterThermalReaction(
   level: ThermalPressureLevel, ladder: ThermalResponseLadder,
-  maximumFrequencyHz: UInt64, windowNS: UInt64
+  maximumFrequencyHz: UInt64, windowNS: UInt64,
+  measuredLevel: ThermalPressureLevel? = nil, frequencyEnforced: Bool = false
 ) -> ClusterThermalReaction? {
   guard windowNS != 0, let ceiling = thermalFrequencyCeilingHz(
     maximumFrequencyHz: maximumFrequencyHz,
@@ -203,15 +250,14 @@ public func clusterThermalReaction(
   let background = normalizedThermalCap(step.backgroundCapPpb)
   let utility = normalizedThermalCap(step.utilityCapPpb)
   let initiated = normalizedThermalCap(step.initiatedCapPpb)
-  let constrained = step.frequencyCeilingPpb != 1_000_000_000
-    || background != nil || utility != nil || initiated != nil
   let throttle = background == nil && utility == nil && initiated == nil
     ? nil
     : ThermalThrottlePolicy(
       windowNS: windowNS, backgroundCapPpb: background,
       utilityCapPpb: utility, initiatedCapPpb: initiated)
   return ClusterThermalReaction(
-    level: level, frequencyCeilingPpb: step.frequencyCeilingPpb,
+    level: level, measuredLevel: measuredLevel ?? level,
+    frequencyCeilingPpb: step.frequencyCeilingPpb,
     frequencyCeilingHz: ceiling, throttlePolicy: throttle,
-    placementHeadroom: !constrained)
+    frequencyEnforced: frequencyEnforced)
 }

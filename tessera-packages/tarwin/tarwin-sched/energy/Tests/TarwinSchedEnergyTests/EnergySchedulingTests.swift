@@ -117,11 +117,23 @@ private func validLadder() -> ThermalResponseLadder? {
 @Test func nominalReactionImposesNoThrottleAndKeepsHeadroom() {
   guard let ladder = validLadder() else { Issue.record("ladder must build"); return }
   guard let reaction = clusterThermalReaction(
-    level: .nominal, ladder: ladder, maximumFrequencyHz: 2_000_000_000, windowNS: 100_000_000)
+    level: .nominal, ladder: ladder, maximumFrequencyHz: 2_000_000_000,
+    windowNS: 100_000_000, frequencyEnforced: true)
   else { Issue.record("nominal reaction must compose"); return }
   #expect(reaction.throttlePolicy == nil)
   #expect(reaction.placementHeadroom)
   #expect(reaction.frequencyCeilingHz == 2_000_000_000)
+}
+
+@Test func nominalReactionWithoutFrequencyEvidenceHasNoPlacementHeadroom() {
+  guard let ladder = validLadder() else { Issue.record("ladder must build"); return }
+  guard let reaction = clusterThermalReaction(
+    level: .nominal, ladder: ladder, maximumFrequencyHz: 2_000_000_000,
+    windowNS: 100_000_000)
+  else { Issue.record("nominal reaction must compose"); return }
+  #expect(reaction.throttlePolicy == nil)
+  #expect(!reaction.frequencyEnforced)
+  #expect(!reaction.placementHeadroom)
 }
 
 @Test func pressuredReactionOrdersClassCapsAndDropsHeadroom() {
