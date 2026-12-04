@@ -1,6 +1,7 @@
 import Darwin
 import Foundation
 import TRFS
+import TRFSHosted
 import TarwindKernel
 import TarwinTaskTransport
 
@@ -56,7 +57,7 @@ private final class PreflightHost: TarwindSystemVolumeVerifier, @unchecked Senda
 
 private enum RunnerError: Error {
   case didNotBoot, terminateRejected, abnormalExit, timeout, dataWriteFailed, dataDidNotPersist
-  case damagedDataBooted, damagedDataOverwritten, concurrentBootAccepted
+  case damagedDataBooted, damagedDataOverwritten, concurrentBootAccepted, independentBootRefused
 }
 
 private func boot(data: String, system: String, task: String, panic: String) throws -> (Tarwind, PreflightHost) {
@@ -115,17 +116,31 @@ private func preflight(task: String, system: String) throws {
 
   // While the first kernel holds the data image, a concurrent boot of the
   // same image must be refused: two writers of one TRFS volume would corrupt
-  // its commit ordering. The refusal is the exclusive media lock doing its
-  // work rather than an environment failure exactly because the identical
-  // boot below succeeds once this kernel has shut down and released it.
+  // its commit ordering. Only the media-lock refusal satisfies this check;
+  // any other boot error propagates as a harness failure. The identical boot
+  // below succeeds once this kernel has shut down and released the lock.
   var concurrentRefused = false
   do {
     let concurrent = try boot(data: data, system: system, task: task, panic: panic)
     concurrent.0.shutdown()
-  } catch {
+  } catch HostedTrfsError.disk(.locked) {
     concurrentRefused = true
   }
   guard concurrentRefused else { throw RunnerError.concurrentBootAccepted }
+
+  // The refusal above is media exclusion only if it is scoped to the held
+  // image: a boot of a different data image while the first kernel still runs
+  // must succeed. Without this control a global one-kernel-per-process limit
+  // would produce the same refusal and the same-image evidence would prove
+  // nothing about the media lock.
+  let independentData = dir.appending(path: "independent.trfs").path
+  let independentPanic = dir.appending(path: "independent-panic").path
+  do {
+    let independent = try boot(data: independentData, system: system, task: task, panic: independentPanic)
+    independent.0.shutdown()
+  } catch {
+    throw RunnerError.independentBootRefused
+  }
 
   let markerName = Array("preflight-warm-boot".utf8)
   var generator = SystemRandomNumberGenerator()
@@ -196,7 +211,7 @@ guard args.count == 3 && args[0] == "preflight" else {
 }
 do {
   try preflight(task: args[1], system: args[2])
-  print("Preflight: ordered kernel boot witnessed; concurrent boot of the held data image refused; data persisted across warm remount; damaged data volume refused without reformatting; task checked in and exited. No guest application was launched.")
+  print("Preflight: ordered kernel boot witnessed; concurrent boot of the held data image refused while an independent image booted; data persisted across warm remount; damaged data volume refused without reformatting; task checked in and exited. No guest application was launched.")
 } catch {
   FileHandle.standardError.write(Data("preflight failed: \(error)\n".utf8))
   exit(1)
