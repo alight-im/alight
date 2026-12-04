@@ -385,6 +385,15 @@ for count in [16, 128, 1024] {
         print("entitlement page of \(count) did not parse")
         return
       }
+      var parsed = 0
+      measure(
+        "entitlement page parse, \(count)", iterations: count == 16 ? 200_000 : 2_000
+      ) { _ in
+        if let again = try? EntitlementSet(bytes: body, offsets: offsets) {
+          parsed &+= again.count
+        }
+      }
+      precondition(parsed != 0)
       var found = 0
       measure("entitlement lookup among \(count)", iterations: 1_000_000) { i in
         names[i % count].withUnsafeBytes { if set.contains($0) { found += 1 } }

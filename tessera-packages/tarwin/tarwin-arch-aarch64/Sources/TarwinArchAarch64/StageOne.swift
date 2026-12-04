@@ -1,11 +1,15 @@
 import KCore
 
 // MAIR index assignment for object cache policies: 0 = normal WB (0xff),
-// 1 = Device-nGnRnE (0x00), 2 = normal non-cacheable (0x44) for write
-// combining, 3 = Device-nGnRE (0x04) for uncached. Write combining has no
-// architected arm64 memory type; non-cacheable normal memory is the weakest
-// normal type and the only merger-tolerant encoding short of device memory.
-public let armCacheMair: UInt64 = 0x0000_0000_0444_00ff
+// 1 = Device-nGnRE (0x04) for device memory, 2 = normal non-cacheable (0x44)
+// for write combining, 3 = normal non-cacheable (0x44) for uncached ordinary
+// RAM. Write combining has no architected arm64 memory type; non-cacheable
+// normal memory is the weakest normal type and the only merger-tolerant
+// encoding short of device memory. Write-combining and uncached therefore
+// share a memory type but keep separate indices, so exact encoding comparison
+// still sees the object-policy mutation even though the hardware type is the
+// same.
+public let armCacheMair: UInt64 = 0x0000_0000_4444_04ff
 
 // MAIR index 4 is the architected normal tagged write-back memory type
 // (0xf0). It is programmed only by a composition that has proved FEAT_MTE2
@@ -13,7 +17,7 @@ public let armCacheMair: UInt64 = 0x0000_0000_0444_00ff
 // Tag-capable user heap and kernel-heap leaves select this index rather than
 // inventing a second cache policy: tagging is memory-type evidence on aarch64,
 // not an ordering or cacheability policy shared with x64/rv64.
-public let armTaggedCacheMair: UInt64 = 0x0000_00f0_0444_00ff
+public let armTaggedCacheMair: UInt64 = 0x0000_00f0_4444_04ff
 public let armTaggedMemoryAttrIndex: UInt64 = 4
 
 @_semantics("tarwin.context.any")
@@ -330,7 +334,7 @@ public func armKernelBlock64GiB(
     | armKernelLeafPermissions(access, layout: layout)
 }
 
-/// A kernel-half page of device registers: Device-nGnRnE (MAIR index 1 of
+/// A kernel-half page of device registers: Device-nGnRE (MAIR index 1 of
 /// `armCacheMair`), privileged only, never executable at either level, read
 /// only unless `write`. Device memory has no shareability of its own; the
 /// field holds the outer-shareable encoding. There is no block form and no

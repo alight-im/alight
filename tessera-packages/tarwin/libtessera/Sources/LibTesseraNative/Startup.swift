@@ -279,6 +279,9 @@ public struct EntitlementSet {
     for i in 0..<count {
       offsets[i] = UInt32(d.offset)
       let name = try d.blob()
+      // Names are the wire format's String type; opaque bytes belong only
+      // in the optional value.
+      guard wireValidUTF8(name) else { throw TesseraError(.invalidArgument) }
       if try d.presence() { _ = try d.blob() }
       // Strictly ascending names: the order lookups rely on, and no
       // duplicate may shadow another.

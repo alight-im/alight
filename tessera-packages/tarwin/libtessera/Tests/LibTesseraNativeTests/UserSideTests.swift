@@ -326,6 +326,17 @@ import Testing
       #expect(bytes("tessera.debug.attach").withUnsafeBytes { set.value($0) } == nil)
     }
   }
+  // A Unicode name is valid UTF-8 and binary-searches by its bytes.
+  var unicodePage = [UInt8](repeating: 0, count: 512)
+  let unicodeLength = try encode(["tessera.ünïcode"], into: &unicodePage)
+  try unicodePage.withUnsafeBytes { raw in
+    try offsets.withUnsafeMutableBufferPointer { offsets in
+      let set = try EntitlementSet(
+        bytes: UnsafeRawBufferPointer(rebasing: raw[..<unicodeLength]), offsets: offsets)
+      #expect(bytes("tessera.ünïcode").withUnsafeBytes { set.contains($0) })
+    }
+  }
+
   // An unsorted page would make lookups miss: it is refused whole.
   var unsorted = [UInt8](repeating: 0, count: 512)
   let unsortedLength = try encode(names.reversed(), into: &unsorted)
@@ -334,6 +345,31 @@ import Testing
       refused {
         _ = try EntitlementSet(
           bytes: UnsafeRawBufferPointer(rebasing: raw[..<unsortedLength]), offsets: offsets)
+      }
+    }
+  }
+
+  // A name is the wire format's String type, never arbitrary bytes. The
+  // opaque value may carry those bytes; the surrogate sequence here is not
+  // UTF-8 and the page is refused whole.
+  var malformed = [UInt8](repeating: 0, count: 128)
+  let malformedLength = try malformed.withUnsafeMutableBytes { raw -> Int in
+    var scratch = [UInt8](repeating: 0, count: raw.count + MessageHeader.byteCount)
+    let length = try scratch.withUnsafeMutableBytes { scratch -> Int in
+      var e = MessageEncoder(bytes: scratch, header: MessageHeader(ordinal: 0, version: 0))
+      e.beginVector(count: 1)
+      [UInt8]([0xED, 0xA0, 0x80]).withUnsafeBytes { e.put(bytes: $0) }
+      e.putPresence(false)
+      return try e.finish()
+    }
+    raw.copyBytes(from: scratch[MessageHeader.byteCount..<length])
+    return length - MessageHeader.byteCount
+  }
+  malformed.withUnsafeBytes { raw in
+    offsets.withUnsafeMutableBufferPointer { offsets in
+      refused {
+        _ = try EntitlementSet(
+          bytes: UnsafeRawBufferPointer(rebasing: raw[..<malformedLength]), offsets: offsets)
       }
     }
   }

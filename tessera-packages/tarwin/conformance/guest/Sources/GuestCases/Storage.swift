@@ -524,6 +524,41 @@ private func portable(_ kernel: Kernel) -> TrfsAes256XtsCipher? {
   TrfsAes256XtsCipher(keyObject: keyObject, tweakKey: kernel.tweakKey, dataKey: kernel.dataKey)
 }
 
+/// Runs one Storage case with its raw observations buffered, then prefixes
+/// them with the strict storage health capture. The body returns true only
+/// when its finite sequence reached its end; an early exit is incomplete,
+/// or failed-incomplete once a failure has been observed.
+private func measuredStorageBehavior(
+  _ context: inout CaseContext, behavior: StaticString,
+  _ body: (inout CaseContext) -> Bool
+) {
+  let outer = context.capture
+  context.capture = Capture()
+  let completed = body(&context)
+  let failed = context.failed
+  let raw = context.capture
+  context.capture = outer
+  context.capture.text("tarwin-storage-health\tv1\t26.11.1\n")
+  context.capture.row("collection", context.collection)
+  context.capture.row("key", context.key)
+  context.capture.row("arch", context.architecture)
+  context.capture.row("build", context.build)
+  let outcome: StaticString
+  if completed {
+    outcome = failed ? "completed-failed" : "completed-passed"
+  } else {
+    outcome = failed ? "failed-incomplete" : "incomplete"
+  }
+  context.capture.text("storage-behavior")
+  context.capture.byte(9)
+  context.capture.text(behavior)
+  context.capture.byte(9)
+  context.capture.text(outcome)
+  context.capture.byte(10)
+  context.capture.text("end\ttarwin-storage-health\n")
+  context.capture.text(raw.bytes)
+}
+
 // MARK: storage.power-cut
 
 private let ledger: StaticString = "ledger-private"
@@ -713,9 +748,9 @@ private func powerCuts(_ limits: BlockLimits, _ cut: Cut, _ checks: inout Observ
   return tally
 }
 
-private func powerCut(_ context: inout CaseContext) {
+private func powerCut(_ context: inout CaseContext) -> Bool {
   var plain = CutTally(), durable = CutTally(), tornPlain = CutTally(), tornDurable = CutTally()
-  measured(&context) { checks in
+  let observations = measured(&context) { checks in
     guard
       let cached = BlockLimits(
         capacity: UInt64(deviceBlocks), blockBytes: UInt32(blockBytes), maxVectors: 4, flush: true,
@@ -756,12 +791,14 @@ private func powerCut(_ context: inout CaseContext) {
     checks.expect(confined, "no cut made the driver reach outside its grants or into kernel secrets")
     checks.expect(
       durable.writes <= plain.writes, "forced-unit-access anchors do not add device writes")
+    checks.completeSegment(0)
   }
   context.capture.note("device writes, cached anchors", UInt64(plain.writes))
   context.capture.note("device writes, forced-unit-access anchors", UInt64(durable.writes))
   context.capture.note("cuts after which the publication in flight was found, cache lost", UInt64(plain.landed &+ durable.landed))
   context.capture.note("cuts after which the publication in flight was found, torn", UInt64(tornPlain.landed &+ tornDurable.landed))
   context.capture.note("cuts that left no volume", UInt64(plain.blank &+ durable.blank &+ tornPlain.blank &+ tornDurable.blank))
+  return observations.completedSegments == 1
 }
 
 // MARK: storage.encryption
@@ -948,10 +985,10 @@ private func cpuAesPresent() -> Bool {
   #endif
 }
 
-private func encryption(_ context: inout CaseContext) {
+private func encryption(_ context: inout CaseContext) -> Bool {
   var vectors = 0
   var instructions = false
-  measured(&context) { checks in
+  let observations = measured(&context) { checks in
     guard
       let limits = BlockLimits(
         capacity: UInt64(deviceBlocks), blockBytes: UInt32(blockBytes), maxVectors: 4, flush: true,
@@ -1128,9 +1165,11 @@ private func encryption(_ context: inout CaseContext) {
     } else {
       checks.fail("the inline path is set up")
     }
+    checks.completeSegment(0)
   }
   context.capture.note("NIST whole-block vectors reproduced", UInt64(vectors))
   context.capture.note(instructions ? "cpu-aes present" : "cpu-aes absent")
+  return observations.completedSegments == 1
 }
 
 // MARK: storage.qos
@@ -1215,9 +1254,9 @@ private func interactiveWait(queues: UInt32, depth: UInt32, backlog: Int, seed: 
   return worst
 }
 
-private func qos(_ context: inout CaseContext) {
+private func qos(_ context: inout CaseContext) -> Bool {
   var worst = 0, configurations = 0, held = 0
-  measured(&context) { checks in
+  let observations = measured(&context) { checks in
     guard
       let limits = BlockLimits(
         capacity: 1 << 20, blockBytes: 512, maxVectors: 64, flush: true, fua: true, discard: true,
@@ -1370,16 +1409,24 @@ private func qos(_ context: inout CaseContext) {
     } else {
       checks.fail("the kernel's block path is set up")
     }
+    checks.completeSegment(0)
   }
   context.capture.note("scheduler configurations measured", UInt64(configurations))
   context.capture.note("most lower-class completions a UserInteractive read waited for", UInt64(worst))
   context.capture.note("foreground blocks completed before held Background work was issued", UInt64(held))
+  return observations.completedSegments == 1
 }
 
 func storageCases() -> [GuestCase] {
   [
-    GuestCase("storage.power-cut") { context in powerCut(&context) },
-    GuestCase("storage.encryption") { context in encryption(&context) },
-    GuestCase("storage.qos") { context in qos(&context) },
+    GuestCase("storage.power-cut") { context in
+      measuredStorageBehavior(&context, behavior: "crash-consistency-power-cut", powerCut)
+    },
+    GuestCase("storage.encryption") { context in
+      measuredStorageBehavior(&context, behavior: "encryption-paths", encryption)
+    },
+    GuestCase("storage.qos") { context in
+      measuredStorageBehavior(&context, behavior: "io-qos", qos)
+    },
   ]
 }
