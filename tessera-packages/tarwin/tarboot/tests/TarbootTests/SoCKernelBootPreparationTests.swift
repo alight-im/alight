@@ -1,5 +1,5 @@
 import KCore
-import Tarboot
+@testable import Tarboot
 import TarwinBoot
 
 import Testing
@@ -698,4 +698,97 @@ private func soCSecurityState(
   }
   #expect(word == 0x1f)
   #expect(word == bootCommandOptionAssignmentMask)
+}
+
+private struct WeakenedTransferPhysicalMemory: ByteSource {
+  func byteCount() -> UInt64 { 0 }
+  func byteAt(_ offset: UInt64) -> UInt8 { 0 }
+}
+
+@Test func measuredKernelTransferRefusesAHandoffWithoutMachineEvidence() {
+  // The nonzero boot-entropy seed and the nonempty measured-boot event-log
+  // extent are a construction invariant of the handoff proof token: the
+  // kernel's early composition cannot admit a block without them. The last
+  // gate before control transfer therefore refuses such a token however it
+  // was produced, without reaching the transfer boundary.
+  func preparedHandoff(
+    machine: UInt16, events: inout [String], memory: inout [UInt8]
+  ) -> PreparedSoCKernelBoot? {
+    let fixture = SoCPreparationFixture(machine: machine)
+    var prepared: PreparedSoCKernelBoot?
+    withSoCKernelBootResult(fixture, machine: machine, events: &events, memory: &memory) {
+      result in
+      if case .prepared(let value) = result { prepared = value }
+    }
+    return prepared
+  }
+  func weakened(
+    _ handoff: PreparedMeasuredKernelHandoff, _ mutate: (inout BootInfo) -> Void
+  ) -> PreparedMeasuredKernelHandoff {
+    var info = handoff.bootInfo
+    mutate(&info)
+    return PreparedMeasuredKernelHandoff(
+      installed: handoff.installed, bootInfo: info,
+      bootInformation: handoff.bootInformation, memoryMapCount: handoff.memoryMapCount)
+  }
+  func noEntropy(_ info: inout BootInfo) {
+    info.entropy0 = 0
+    info.entropy1 = 0
+    info.entropy2 = 0
+    info.entropy3 = 0
+    info.entropy4 = 0
+    info.entropy5 = 0
+    info.entropy6 = 0
+    info.entropy7 = 0
+  }
+  func noLog(_ info: inout BootInfo) {
+    info.logAddress = 0
+    info.logSize = 0
+  }
+
+  var events: [String] = []
+  var memory: [UInt8] = []
+  guard let x64Prepared = preparedHandoff(machine: ElfMachine.x64, events: &events, memory: &memory)
+  else {
+    Issue.record("expected prepared raw-SoC x64 kernel boot")
+    return
+  }
+  let x64Handoff = x64Prepared.handoff
+  let x64Tbib = x64Prepared.bootInformation.base
+  var reached = false
+  for candidate in [weakened(x64Handoff, noEntropy), weakened(x64Handoff, noLog)] {
+    // The weakened blocks still pass the cross-train structural reader:
+    // validBootInfo accepts an absent log and never judges entropy. The
+    // refusal below is therefore the transfer gate's own evidence check.
+    #expect(validBootInfo(candidate.bootInfo))
+    #expect(
+      transferX64MeasuredKernel(
+        handoff: candidate, processorHold: soCSingleX64ProcessorHold(),
+        evidence: X64KernelEntryEvidence(
+          cr0: 1 | (1 << 31), cr3: 0x1000, cr4: 0,
+          efer: (1 << 8) | (1 << 10), rflags: 2,
+          rdi: x64Tbib, tbibPhysical: x64Tbib, codeSegmentIs64Bit: true),
+        physicalMemory: WeakenedTransferPhysicalMemory()
+      ) { _, _ in reached = true; return true } == .refused)
+  }
+
+  guard
+    let rv64Prepared = preparedHandoff(machine: ElfMachine.rv64, events: &events, memory: &memory)
+  else {
+    Issue.record("expected prepared raw-SoC rv64 kernel boot")
+    return
+  }
+  let rv64Handoff = rv64Prepared.handoff
+  let rv64Tbib = rv64Prepared.bootInformation.base
+  for candidate in [weakened(rv64Handoff, noEntropy), weakened(rv64Handoff, noLog)] {
+    #expect(validBootInfo(candidate.bootInfo))
+    #expect(
+      transferRV64MeasuredKernel(
+        handoff: candidate, processorHold: soCSingleRV64ProcessorHold(),
+        evidence: RV64KernelEntryEvidence(
+          privilege: .hypervisorSupervisor, satp: 0, sstatus: 0,
+          a0: 0, a1: rv64Tbib, bootHartID: 0, tbibPhysical: rv64Tbib)
+      ) { _, _ in reached = true; return true } == .refused)
+  }
+  #expect(!reached)
 }
