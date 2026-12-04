@@ -935,6 +935,24 @@ tarwin_x64_fp_restore:
     ret
 9:  ud2
 
+/* void tarwin_x64_fp_kernel_defaults(void): the control state kernel
+ * floating-point code starts from inside a @KernelFloatingPoint bracket,
+ * after the bracket has saved the interrupted state: FNINIT (control word
+ * 0x37f, status and tags empty) and MXCSR 0x1f80 (every exception masked,
+ * round to nearest, no flag, no flush or denormals-are-zero mode).  No vector
+ * register changes.
+ */
+.balign 16
+.globl tarwin_x64_fp_kernel_defaults
+.type tarwin_x64_fp_kernel_defaults, @function
+tarwin_x64_fp_kernel_defaults:
+    endbr64
+    fninit
+    push $0x1f80
+    ldmxcsr (%rsp)
+    add $8, %rsp
+    ret
+
 /* Mask-exact XSAVE/XRSTOR primitives for lazy optional components.  The
  * composition supplies a validated standard-format area and a mask already
  * admitted through XCR0; the primitive deliberately performs no feature
