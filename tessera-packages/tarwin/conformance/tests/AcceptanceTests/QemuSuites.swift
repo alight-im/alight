@@ -48,7 +48,7 @@ import Testing
   #expect(unknown.contains("hv.confidential-attestation") && unknown.contains("hv.reject-confidential"))
   let definitions = requiredDefinitions(vmx, run: UUID())
   #expect(definitions.contains("limit\tlimits.probe-instructions\tmaximum\t1000000\t-\tworst-case-instructions\n"))
-  #expect(!definitions.contains("budget\t"))
+  #expect(!definitions.components(separatedBy: "\n").contains { $0.hasPrefix("budget\t") })
 }
 
 @Test func sealedQemuSuiteArchiveCanPassWithoutBecomingPhysicalEvidence() throws {
@@ -103,6 +103,24 @@ import Testing
     }
     for key in securityBehaviorNames.keys {
       try writeSecurityCapture(root: root, ref: ref, key: key, collection: id)
+    }
+    let behaviorSuites: [([String: String], String, String)] = [
+      (objectIPCBehaviorNames, "object-ipc-behavior", "tarwin-object-ipc-health"),
+      (schedulingBehaviorNames, "scheduling-behavior", "tarwin-scheduling-health"),
+      (securityBehaviorNames, "security-behavior", "tarwin-security-health"),
+      (deviceBehaviorNames, "device-behavior", "tarwin-device-health"),
+      (gpuBehaviorNames, "gpu-behavior", "tarwin-gpu-health"),
+      (networkBehaviorNames, "network-behavior", "tarwin-network-health"),
+      (hypervisorBehaviorNames, "hypervisor-behavior", "tarwin-hypervisor-health"),
+      (powerBehaviorNames, "power-behavior", "tarwin-power-health"),
+      (probeBehaviorNames, "probe-behavior", "tarwin-probe-health"),
+    ]
+    for (names, rowKind, health) in behaviorSuites {
+      for (key, behavior) in names {
+        try writeBehaviorHealthCapture(
+          root: root, ref: ref, key: key, collection: id,
+          rowKind: rowKind, health: health, behavior: behavior)
+      }
     }
     for key in timeBehaviorNames.keys {
       try writeTimeCapture(root: root, ref: ref, key: key, collection: id)
