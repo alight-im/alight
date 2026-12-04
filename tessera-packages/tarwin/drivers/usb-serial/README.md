@@ -3,8 +3,11 @@
 The generic class driver for USB serial functions (DeviceKit.md 10.2, 11.2
 `Serial`): the Abstract Control Model of the USB communication class (CDC
 PSTN 1.2), which is what development boards, modems, debug probes and
-USB-to-serial adapters present when they need no vendor driver. Decisions
-PD-073 to PD-077 record what the specifications leave open.
+USB-to-serial adapters present when they need no vendor driver, and the
+bridge chips most adapters and boards are built on, which speak their
+makers' requests instead: Silicon Labs CP210x, FTDI's single-port chips
+(FT232B, FT232R, FT232H, FT-X) and WCH CH340/CH341. Decisions PD-073 to
+PD-077 and PD-114 to PD-117 record what the specifications leave open.
 
 - `SerialPort` (its own target) is the `Serial` family as a driver registers
   it: `SerialPortDescription`, `SerialPortState` with its counters, the
@@ -17,6 +20,17 @@ PD-073 to PD-077 record what the specifications leave open.
   (or Call Management) descriptor names with the setting that has the bulk
   pair, the notification endpoint and the ACM capabilities. Descriptors that
   leave out what the class requires describe no function.
+- `UsbSerialBridge` is the list of bridge chips by vendor and product, and
+  `UsbSerialDialect` what a function is spoken to in. A bridge's function
+  is its vendor-specific interface with a bulk pair. Line coding, control
+  lines and bring-up are one list of control requests per dialect
+  (`codingRequests`, `lineRequests`, `bringUp`), so the driver below is the
+  same for all of them. A rate is set only when the chip's divisor comes
+  within 3% of it, and a framing only when the chip has it; anything else
+  is answered `unsupported` and the line stays. An FTDI chip's two status
+  bytes at the head of every packet are taken out of the bytes and turned
+  into modem signals and line errors; a CH34x tells its input lines on its
+  interrupt endpoint.
 - `UsbSerialDriver` is the driver of one function. It holds the client end
   of a `UsbDevice` ring session (`drivers/usb`, `UsbDeviceRing`) scoped to
   the function's interfaces and serves the driver end of the port's ring
@@ -30,7 +44,10 @@ PD-073 to PD-077 record what the specifications leave open.
   `failed` when the USB host's time limit takes it back, and the port goes
   on. `suspend` takes the transfers off the bus and
   `resume` puts them back, bytes that were under way first.
-- `UsbSerialNodeDriver` is the DeviceKit driver of the function's node:
+- `UsbSerialNodeDriver` is the DeviceKit driver of the function's node
+  (the communication interface of an ACM function, the interface of a
+  CP210x port, the device of an FTDI or CH34x chip, whose requests go to
+  the device):
   probe, start within a bring-up budget, the registered `Serial` endpoint,
   stop, suspend, resume and removal.
 - `UsbSerialSimulation` is a Swift model of such an adapter for
@@ -38,11 +55,18 @@ PD-073 to PD-077 record what the specifications leave open.
   class's rules, journals line requests with how many bytes had arrived
   before each, and can stall, hold its output, burst input and raise
   SERIAL_STATE notifications split over packets.
+  `SimulatedCP210x` (one or two ports), `SimulatedFTDI` (full and high
+  speed) and `SimulatedCH340` model the bridge chips from their makers'
+  documents: each works out the line from the divisors and registers it is
+  given, refuses bytes before it is brought up, and journals line changes
+  the same way.
 
 ## Tests
 
 `tests/UsbSerialTests`: the wire, descriptor parsing, the driver against the
 simulated adapter on a simulated xHCI controller, the node driver, and
+`BridgeTests` (every bridge chip through the driver and the node driver, with
+its own benchmark of line changes and framed bytes), and
 `ScaleTests`, the benchmarks: bytes each way and line requests cost the same
 after millions of bytes and thousands of requests as at the start.
 
@@ -52,7 +76,11 @@ after millions of bytes and thousands of requests as at the start.
 
 - Remote wake on ring indicate or received bytes: the function is suspended
   with no wake armed.
-- Vendor serial bridges that are not CDC ACM (FTDI, CP210x, CH34x, PL2303)
-  and the other PSTN models.
+- PL2303, FTDI's multi-port chips (FT2232, FT4232) and the FT8U232AM,
+  bridges sold under another vendor and product than the chip maker's, and
+  the other PSTN models.
+- Break on a bridge chip (it is a level the driver would have to time, and
+  the port has no timer), and a CP210x's input lines (it has to be asked;
+  it does not tell).
 - RS-485 direction control and hardware flow control settings, which ACM
   has no request for.

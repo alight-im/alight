@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 import TarwinSched
 import TarwinSchedKernel
 import TarwinTime
@@ -108,6 +109,10 @@ final class HostWorld: @unchecked Sendable {
     }
   }
 
+  /// What the kernel does when the deadline of a direct operation passes.
+  /// Set before the threads that use it run.
+  var directExpired: (@Sendable (UInt64, inout KernelDirectCPU<HostPlatform>) -> Void)?
+
   init(
     cpus: Int, clusters: [UInt32]? = nil, threadLimit: Int = 64, timerSlots: Int = 64,
     policy: KernelSchedulerPolicy = KernelSchedulerPolicy(), idleStates: [IdleState] = [],
@@ -144,7 +149,36 @@ final class HostWorld: @unchecked Sendable {
     idle = (0..<cpus).map { HostContext(world: self, cpu: $0) }
   }
 
-  func ticks() -> UInt64 { DispatchTime.now().uptimeNanoseconds - origin }
+  func ticks() -> UInt64 {
+    DispatchTime.now().uptimeNanoseconds - origin + lateness.load(ordering: .relaxed)
+  }
+
+  /// Time the machine loses inside the scheduler: the next lookup of a
+  /// thread's record takes this long, as a processor stolen by a hypervisor
+  /// or stopped by firmware would make it.
+  let stall = Atomic<UInt64>(0)
+  private let lateness = Atomic<UInt64>(0)
+  func takeStall() {
+    let lost = stall.exchange(0, ordering: .relaxed)
+    if lost != 0 { lateness.add(lost, ordering: .relaxed) }
+  }
+
+  /// The windows the scheduler reported as over the bound of section 12.9.
+  private var overBudget: [PreemptionWindow] = []
+  var windowsOverBudget: [PreemptionWindow] {
+    power.lock()
+    defer { power.unlock() }
+    return overBudget
+  }
+  func noteWindow(_ window: PreemptionWindow) {
+    guard window.status == .exceeded else { return }
+    power.lock()
+    overBudget.append(window)
+    power.unlock()
+  }
+  var countedOverBudget: UInt64 {
+    (0..<cpus).reduce(0) { $0 + scheduler.processorCounts($1)!.disabledWindowsOverBudget }
+  }
 
   func context(of thread: UInt64, on cpu: Int) -> HostContext {
     if thread == 0 { return idle[cpu] }
@@ -306,6 +340,10 @@ enum HostPlatform: KernelSchedulerPlatform {
     return true
   }
 
+  static func directWaitExpired(_ thread: UInt64, on queue: inout KernelDirectCPU<HostPlatform>) {
+    HostContext.current.world.directExpired?(thread, &queue)
+  }
+
   static func spinHint() { sched_yield() }
 
   static func waitForInterrupt() {
@@ -361,6 +399,7 @@ enum HostPlatform: KernelSchedulerPlatform {
 
   static func record(of thread: UInt64) -> UnsafeMutablePointer<KernelSchedulerThread>? {
     let world = HostContext.current.world
+    world.takeStall()
     guard thread >= 1, thread <= UInt64(world.threadLimit) else { return nil }
     return unsafe world.records + Int(thread)
   }
@@ -369,6 +408,10 @@ enum HostPlatform: KernelSchedulerPlatform {
     SchedulerThreadPlacement(
       job: 1, requiredFeatures: 0, demand: 0, jobUsedPpb: 0,
       jobLimitPpb: UInt64(HostContext.current.world.cpus) * 1_000_000_000, entitled: true)
+  }
+
+  static func preemptionWindowClosed(_ window: PreemptionWindow, on cpu: Int) {
+    HostContext.current.world.noteWindow(window)
   }
 
   static func fault(_ fault: KernelSchedulerFault) -> Never {

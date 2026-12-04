@@ -5,8 +5,9 @@
 #
 # The kernel image is linked, signed and packed into `BOOT-RECOVERY` with
 # `tarboot`'s own tools and a disposable identity, beside a slot A set of
-# `tarboot`'s test kernel. The machine is QEMU's `virt` for aarch64 with a
-# TPM, entered as `tarboot`'s SoC harness enters it: `tarboot` at EL2, the
+# `tarboot`'s test kernel. The machine is QEMU's `virt` for aarch64 or rv64
+# with a TPM, entered as `tarboot`'s SoC harness enters it: `tarboot` at EL2
+# (aarch64) or in HS-mode after the machine's SBI firmware (rv64), the
 # sets, the enrolled root and the revocation list in memory, the chain's
 # statements in the device tree. With the chain stating the recovery key
 # held, `tarboot` verifies the recovery set, measures it and enters its
@@ -22,9 +23,14 @@
 # is read out of the machine's memory through QEMU's monitor and checked on
 # the host; nothing is judged by what the tool prints.
 #
-#   run.sh [aarch64]
+#   run.sh [aarch64|rv64]
 #
-# Needs qemu-system-aarch64 8.2 or later (QEMU names another binary), an
+# Needs qemu-system-aarch64 8.2 or later, or qemu-system-riscv64 10.1 or
+# later with SBI firmware that grants supervisor mode landing pads and shadow
+# stacks, without which `tarboot` refuses the machine (QEMU names another
+# binary, TARBOOT_SBI another firmware image than the emulator's own;
+# TARBOOT_INTEGRITY=in-force has the chain enter `tarboot`, and `tarboot` the
+# kernel, with landing pads enforced in supervisor mode), an
 # OpenSSL that signs ML-DSA-65 (OPENSSL names another binary), swtpm and
 # python3 on PATH, and the Embedded Swift toolchain. RECOVERY_SET_WORK names
 # a directory to build in and keep; RECOVERY_PROBE_SCRATCH the host tools'
@@ -37,7 +43,10 @@ arch=${1:-aarch64}
 case $arch in
   aarch64) qemu_binary=${QEMU:-qemu-system-aarch64} ram=0x40000000
     board="-machine virt,virtualization=on,gic-version=3,iommu=smmuv3 -cpu max" ;;
-  *) echo "usage: run.sh [aarch64]" >&2; exit 2 ;;
+  rv64) qemu_binary=${QEMU:-qemu-system-riscv64} ram=0x80000000
+    board="-machine virt,aia=aplic-imsic,iommu-sys=on -cpu max,svadu=off,svade=on
+      ${TARBOOT_SBI:+-bios $TARBOOT_SBI}" ;;
+  *) echo "usage: run.sh [aarch64|rv64]" >&2; exit 2 ;;
 esac
 
 kept=${RECOVERY_SET_WORK:-}
@@ -140,13 +149,30 @@ boot() { # slot A's set, the chain's statement about the recovery key or nothing
     $sets
   python3 "$mine/reserve.py" "$work/chain.dtb" "$work/soc.dtb" "$reserved"
   serve_tpm
+  # What firmware enters: `tarboot`, or the stage of `tarboot`'s harness that
+  # has firmware switch landing pads and shadow stacks on for supervisor mode
+  # and then enters `tarboot`.
+  entered="-kernel $work/build/tarboot.img"
+  case ${TARBOOT_INTEGRITY:-} in
+    '') ;;
+    in-force)
+      [ "$arch" = rv64 ] || { echo "run.sh: TARBOOT_INTEGRITY is for rv64" >&2; exit 2; }
+      tarboot_base=$(at 0x1000000)
+      clang -target riscv64-unknown-elf -march=rv64gc -mabi=lp64d -mno-relax \
+        -DTARBOOT_BASE="$tarboot_base" -c "$here/integrity-stage.S" -o "$work/integrity-stage.o"
+      ld.lld --image-base 0 -Ttext 0 --oformat binary -o "$work/integrity-stage.img" \
+        "$work/integrity-stage.o"
+      entered="-kernel $work/integrity-stage.img
+        -device loader,file=$work/build/tarboot.img,addr=$tarboot_base,force-raw=on" ;;
+    *) echo "run.sh: TARBOOT_INTEGRITY takes in-force" >&2; exit 2 ;;
+  esac
   rm -f "$work/monitor" "$work/line" "$work/console"
   mkfifo "$work/monitor"
   # shellcheck disable=SC2086
   timeout 3600s "$qemu_binary" $machine \
     -chardev socket,id=line,path="$work/line",server=on,wait=off,logfile="$work/console" \
     -serial chardev:line -monitor stdio \
-    -kernel "$work/build/tarboot.img" -dtb "$work/soc.dtb" $loads \
+    $entered -dtb "$work/soc.dtb" $loads \
     -device loader,file="$work/root.der",addr=$root_base,force-raw=on \
     -device loader,file="$work/revocations",addr=$revocations_base,force-raw=on \
     -device loader,file="$dir/slot-a.img",addr="$slot_a",force-raw=on \

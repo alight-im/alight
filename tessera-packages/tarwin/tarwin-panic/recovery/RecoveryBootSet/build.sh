@@ -6,7 +6,7 @@
 # position-independent image `recovery-kernel.pie` in the shape
 # `tarwin-image-link` converts into a kernel image.
 #
-#   build.sh <aarch64> <directory>
+#   build.sh <aarch64|rv64> <directory>
 set -eu
 
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
@@ -17,13 +17,21 @@ arch=${1:-}
 out=${2:-}
 
 case $arch in
-  aarch64) target=aarch64-none-none-elf; asmtarget=aarch64-none-elf; asmflags=; page=16384 ;;
-  *) echo "usage: build.sh <aarch64> <directory>" >&2; exit 2 ;;
+  aarch64) target=aarch64-none-none-elf; asmtarget=aarch64-none-elf; asmflags=; page=16384
+    archflags= ;;
+  rv64)
+    # Compiled as `tarboot`'s own rv64 code is: every function begins with a
+    # landing pad and no switch becomes a jump table, so the image also runs
+    # where a chain has landing pads enforced in supervisor mode.
+    target=riscv64-none-none-eabi; asmtarget=riscv64-unknown-elf
+    asmflags="-march=rv64gc -mabi=lp64d -mno-relax"; page=16384
+    archflags="-Xcc -march=rv64gc_zicfilp1p0 -Xcc -menable-experimental-extensions -Xcc -fcf-protection=branch -Xcc -mabi=lp64d -Xcc -mcmodel=medany -Xcc -mno-relax -Xllvm -max-jump-table-size=0" ;;
+  *) echo "usage: build.sh <aarch64|rv64> <directory>" >&2; exit 2 ;;
 esac
-[ -d "$out" ] || { echo "usage: build.sh <aarch64> <directory>" >&2; exit 2; }
+[ -d "$out" ] || { echo "usage: build.sh <aarch64|rv64> <directory>" >&2; exit 2; }
 
 # The kernel supplies no stack guard.
-EMBEDDED_SWIFTFLAGS="-Xfrontend -disable-stack-protector"
+EMBEDDED_SWIFTFLAGS="$archflags -Xfrontend -disable-stack-protector"
 . "$here/../embedded-modules.sh"
 dir=$out
 compile_recovery_modules

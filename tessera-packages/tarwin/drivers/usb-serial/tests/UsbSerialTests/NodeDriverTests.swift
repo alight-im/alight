@@ -35,7 +35,8 @@ final class NodeDriverTests: XCTestCase {
 
   /// The simulated bus and the USB host driver's side of it.
   final class Bus: @unchecked Sendable {
-    let adapter: SimulatedSerialAdapter
+    let device: SimulatedUsbDevice
+    var adapter: SimulatedSerialAdapter { device as! SimulatedSerialAdapter }
     let model = SimulatedXHCI()
     let controller: XHCIController
     let host: UsbDeviceRingHost
@@ -47,9 +48,12 @@ final class NodeDriverTests: XCTestCase {
     /// The device answers nothing while set.
     var frozen = false
 
-    init(_ options: SimulatedSerialAdapter.Options) throws {
-      adapter = SimulatedSerialAdapter(options)
-      model.attach(adapter, port: 1)
+    convenience init(_ options: SimulatedSerialAdapter.Options) throws {
+      try self.init(device: SimulatedSerialAdapter(options))
+    }
+    init(device: SimulatedUsbDevice) throws {
+      self.device = device
+      model.attach(device, port: 1)
       controller = try XCTUnwrap(
         try? XHCIController(registers: model, memory: model, delay: model))
       var found: UsbDeviceInfo?
@@ -223,6 +227,34 @@ final class NodeDriverTests: XCTestCase {
       driver = UsbSerialNodeDriver(environment: environment)
     }
 
+    /// A bridge chip, and the driver on its device's node or on the node
+    /// of one of its interfaces.
+    init(chip: SimulatedSerialBridge, interface: UInt8? = nil, scope: UsbRingScope? = nil) throws {
+      bus = try Bus(device: chip)
+      let bridge = try XCTUnwrap(
+        UsbSerialBridge.known(
+          vendor: bus.info.descriptor.vendor, product: bus.info.descriptor.product))
+      function = try XCTUnwrap(
+        UsbSerialFunction(
+          bridge: bridge, device: bus.info.descriptor, configuration: bus.info.configuration,
+          interface: interface ?? 0))
+      let properties: [String: PropertyValue]
+      if let interface {
+        properties = try XCTUnwrap(
+          bus.info.interfaces.first {
+            $0.properties["usb.interfaceNumber"]?.numeric == UInt64(interface)
+          }
+        ).properties
+        link = Link(bus: bus, scope: scope ?? .interfaces([interface]))
+      } else {
+        properties = usbDeviceProperties(device: bus.info.descriptor, speed: bus.info.speed)
+        link = Link(bus: bus, scope: scope ?? .device)
+      }
+      environment = Environment(bus: bus)
+      manager = Manager(properties: properties, link: link)
+      driver = UsbSerialNodeDriver(environment: environment)
+    }
+
     func start() async -> Result<Void, DriverError> {
       await driver.start(context: DriverContext(backend: manager), restart: nil)
     }
@@ -246,7 +278,7 @@ final class NodeDriverTests: XCTestCase {
 
     func assertClean(file: StaticString = #filePath, line: UInt = #line) {
       XCTAssertEqual(bus.model.findings, [], file: file, line: line)
-      XCTAssertEqual(bus.adapter.protocolErrors, [], file: file, line: line)
+      XCTAssertEqual(bus.device.protocolErrors, [], file: file, line: line)
     }
   }
 

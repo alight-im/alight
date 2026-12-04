@@ -137,13 +137,13 @@ extension KernelMemoryContext: MemoryCallContext {
   }
 
   // Invariant: As for `withCallerSpace`.
-  public func mappingAdded(_ object: MemoryObjectHandle, bytes: UInt64) -> Bool {
-    unsafe space.pointee.noteMapping(object, space: map, bytes: bytes)
+  public func mappingAdded(_ object: MemoryObjectHandle, offset: UInt64, bytes: UInt64) -> Bool {
+    unsafe space.pointee.noteMapping(object, space: map, offset: offset, bytes: bytes)
   }
 
   // Invariant: As for `withCallerSpace`.
-  public func mappingRemoved(_ object: MemoryObjectHandle, bytes: UInt64) {
-    unsafe space.pointee.noteUnmapping(object, space: map, bytes: bytes)
+  public func mappingRemoved(_ object: MemoryObjectHandle, offset: UInt64, bytes: UInt64) {
+    unsafe space.pointee.noteUnmapping(object, space: map, offset: offset, bytes: bytes)
   }
 
   // Section 13.6: the tables lose the range and every processor's cached
@@ -258,12 +258,12 @@ struct AddressSpaceTeardown<M: MemoryCallMachine>: MemoryCallContext {
     unsafe space.pointee.objectRangeIsMapped(object, offset: offset, length: length)
   }
   // Invariant: As for `withCallerSpace`.
-  func mappingAdded(_ object: MemoryObjectHandle, bytes: UInt64) -> Bool {
-    unsafe space.pointee.noteMapping(object, space: slot, bytes: bytes)
+  func mappingAdded(_ object: MemoryObjectHandle, offset: UInt64, bytes: UInt64) -> Bool {
+    unsafe space.pointee.noteMapping(object, space: slot, offset: offset, bytes: bytes)
   }
   // Invariant: As for `withCallerSpace`.
-  func mappingRemoved(_ object: MemoryObjectHandle, bytes: UInt64) {
-    unsafe space.pointee.noteUnmapping(object, space: slot, bytes: bytes)
+  func mappingRemoved(_ object: MemoryObjectHandle, offset: UInt64, bytes: UInt64) {
+    unsafe space.pointee.noteUnmapping(object, space: slot, offset: offset, bytes: bytes)
   }
 }
 
@@ -314,6 +314,9 @@ public struct KernelMemoryCalls<M: MemoryCallMachine>: CallProvider {
     }
     // A call that dropped the last reference to an object queued it.
     unsafe KernelMemorySpace.settle(space, machine: machine)
+    unsafe space.pointee.takeFootprintChanges { slot, map, bytes in
+      machine.memoryFootprintChanged(slot: slot, addressSpace: map, bytes: bytes)
+    }
     return result ?? CallResult(status: syscallStatus(90, 1))
   }
 }

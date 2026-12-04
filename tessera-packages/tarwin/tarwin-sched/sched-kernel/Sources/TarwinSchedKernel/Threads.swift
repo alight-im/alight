@@ -195,8 +195,11 @@ extension KernelScheduler {
   }
 
   /// Take a thread out of the scheduler for good, releasing its reservation
-  /// and its sleep timer, and wait until its processor has let go of it. A
-  /// thread that removes itself does not return.
+  /// and its sleep timer, ending the wait it was in on another thread's
+  /// work, and wait until its processor has let go of it. A thread that
+  /// removes itself does not return. Waits other threads have on the
+  /// removed thread's work stay with their owners (the channel, the mutex),
+  /// which name the next thread doing that work or end them.
   // Invariant: The storage, the processor indices and the thread's record
   // are as this file's header states, used under the scheduler lock.
   @_semantics("tarwin.context.any")
@@ -217,6 +220,11 @@ extension KernelScheduler {
     if let armed = unsafe record.pointee.sleepTimer {
       unsafe record.pointee.sleepTimer = nil
       _ = unsafe timers(record.pointee.sleepCPU).pointee.cancel(armed)
+    }
+    // A wait the thread was still in lends nothing from now on (section
+    // 12.2 rule 3: the class is lent while the wait lasts).
+    if let owner = unsafe propagation.pointee.end(waiter: thread) {
+      waitsChanged(from: owner, here: cpu)
     }
     let own = unsafe processor(cpu).pointee.onProcessor == thread
     notify(from, from: cpu)
@@ -257,7 +265,10 @@ extension KernelScheduler {
     let outcome = unsafe coordinator.pointee.reclassify(
       thread: thread, resident: record.pointee.resident, qos: qos, now: monotonic(),
       ledger: &ledger.pointee)
-    if case .reclassified(let at, _) = outcome { notify(at, from: cpu) }
+    if case .reclassified(let at, _) = outcome {
+      notify(at, from: cpu)
+      classChanged(thread, here: cpu)
+    }
     settle(cpu)
     leave(mask)
     return outcome
@@ -282,7 +293,10 @@ extension KernelScheduler {
       thread: thread, resident: record.pointee.resident, budget: budget, period: period,
       deadline: deadline, now: monotonic(), jobUsedPpb: facts.jobUsedPpb,
       jobLimitPpb: facts.jobLimitPpb, entitled: facts.entitled, ledger: &ledger.pointee)
-    if case .reclassified(let at, _) = outcome { notify(at, from: cpu) }
+    if case .reclassified(let at, _) = outcome {
+      notify(at, from: cpu)
+      classChanged(thread, here: cpu)
+    }
     settle(cpu)
     leave(mask)
     return outcome

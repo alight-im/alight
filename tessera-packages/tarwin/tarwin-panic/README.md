@@ -22,7 +22,7 @@ context and every `unsafe` states its invariant. Choices the spec leaves open ar
 | Recovery rules (§30.3) | `Recovery.swift` | What a kernel booted from the recovery boot set may do and in what order: repair, reinstall, erase after credential confirmation, diagnostics export |
 | Recovery operations (§30.3) | `recovery/Sources/TarwinPanicRecovery/` (package `recovery/`) | Those rules joined to what they govern: `repairSlot` verifies a slot's boot set and reads its whole system image before making it bootable, `reinstallSlot` runs `tarwin-update`'s reinstallation under the session, `restoreSlot` fetches a slot's train and writes back what the slot has lost, `recoverSlots` recovers both slots in one operation (repair in place, restore from the slot's train when repair refuses), `eraseDevice` performs the erase, `exportDiagnostics` streams the permitted artifacts, and `RecoveryProgram` performs each of these when a host asks over a `RecoveryLink` |
 | Recovery link over a serial port (§30.3) | `recovery/Sources/TarwinPanicRecovery/SerialLink.swift`, `recovery/LiveRecoveryProbe/` | `SerialRecoveryLink`, a polled `RecoveryLink` over a PL011 or a 16550 (PN-056), and the probe that runs `RecoveryProgram` over it on emulated aarch64 and rv64 machines against `tarwin-recover` (PN-057). |
-| Recovery boot set (§6.5 rule 4, §30.3) | `recovery/RecoveryBootSet/` | The recovery program as the kernel image of a signed recovery boot set: the §6.6 entry for aarch64, the boot information decoded and the recovery slot required, and the run that has `tarboot` verify the set and enter it on an emulated machine (PN-059). |
+| Recovery boot set (§6.5 rule 4, §30.3) | `recovery/RecoveryBootSet/` | The recovery program as the kernel image of a signed recovery boot set: the §6.6 entries for aarch64 and rv64, the boot information decoded and the recovery slot required, and the run that has `tarboot` verify the set and enter it on an emulated machine (PN-059, PN-060). |
 | Recovery host (§30.3) | `recovery/Sources/TarwinRecoveryHost/`, `recovery/Sources/tarwin-recover/` | The other end of the `RecoveryLink`, for the machine a device in recovery is cabled to: `RecoveryHost` makes each request and serves the device's train reads and artifact frames, `TrainDirectories` and `ExportDirectory` are trains and exports as files, `tarwin-recover` is the command-line tool |
 
 ## Boundaries
@@ -358,9 +358,11 @@ time is the emulator's and says nothing of a device's line.
 recovery boot set (§6.5 rule 4), started the way a device starts it.
 `build.sh` links it as a kernel image; `run.sh` has `tarboot`'s tools sign
 it, pack it as the kernel of `BOOT-RECOVERY` and sign the set, then starts
-`tarboot`'s SoC payload on QEMU's `virt` (aarch64) with a TPM and the chain
-stating the recovery key held. `tarboot` verifies and measures the set and
-enters the kernel under §6.6: `aarch64/Entry.S` maps the image at the
+`tarboot`'s SoC payload on QEMU's `virt` (aarch64 or rv64) with a TPM and
+the chain stating the recovery key held. `tarboot` verifies and measures the
+set and enters the kernel under §6.6: `aarch64/Entry.S` and `rv64/Entry.S`
+(PN-060: HS-mode, Sv48, landing pads where a chain enforces them, reset
+through SBI) map the image at the
 virtual base `tarboot` drew before any compiled code runs, and `Kernel.swift`
 decodes the boot information block and serves only when it says the
 recovery slot was booted. From there the run is the probe's (status,
@@ -370,8 +372,12 @@ the measurement log exported is the TCG event log `tarboot` wrote, and no
 panic record is exported, because `tarboot` states none in the block.
 Before that boot the run packs the same kernel image as slot A's kernel and
 boots it with no recovery decision: it must answer no request and write
-nothing to the line. On 2026-12-03 the run passed, the restore of slot B
-taking 208 s on a loaded host.
+nothing to the line. On 2026-12-03 the run passed on aarch64, the restore of
+slot B taking 208 s on a loaded host; on 2026-12-04 it passed on rv64 (QEMU
+10.1 with OpenSBI 1.7; the emulator's own OpenSBI 1.5.1 is firmware `tarboot`
+refuses), the restore taking 528 s, and with
+`TARBOOT_INTEGRITY=in-force`, where firmware has landing pads enforced in
+supervisor mode before `tarboot` and the kernel run, taking 723 s.
 
 ## Not established here
 
@@ -383,8 +389,9 @@ boot-set and slot-state stores, a model secure
 element and, on the host, model diagnostic sources. In the probe the slots
 are ranges of the machine's RAM, not a storage device. The recovery boot
 set (`recovery/RecoveryBootSet`, PN-059) has been verified and entered by
-`tarboot` on emulated aarch64 only, from memory the harness loaded it into,
-not from a recovery partition; there is no rv64 or x64 entry for it, and its
+`tarboot` on emulated aarch64 and rv64 only, from memory the harness loaded
+it into, not from a recovery partition; there is no x64 entry for it (x64
+boots through UEFI, and `tarboot`'s SoC payload has no x64 build), and its
 device parts are the probe's models. `tarboot` hands over no panic record
 address (boot information offset 208 is zero and no map entry has the
 panic-record type), so on that path the previous kernel's record is found
@@ -468,6 +475,8 @@ and links the recovery program as a kernel would for the three targets, and
 machines against `tarwin-recover` (`RECOVERY_PROBE_SCRATCH` names a build
 directory for the host tools other than the package's own).
 `recovery/RecoveryBootSet/run.sh` builds a recovery boot set and boots it
-through `tarboot` (it needs `qemu-system-aarch64` 8.2 or later, `swtpm`,
+through `tarboot` on `aarch64` (the default) or `rv64` (it needs
+`qemu-system-aarch64` 8.2 or later, or `qemu-system-riscv64` 10.1 or later
+with SBI firmware `tarboot` accepts, `TARBOOT_SBI` naming another; `swtpm`,
 `python3` and an OpenSSL that signs ML-DSA-65; `QEMU` and `OPENSSL` name
 other binaries, `RECOVERY_SET_WORK` a directory to build in and keep).

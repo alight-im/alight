@@ -42,4 +42,22 @@ public protocol MemoryCallMachine: CallMachine {
   /// lock held: it returns storage to a pool and does not wait.
   @_semantics("tarwin.context.any")
   func addressSpaceReleased(_ storage: AddressSpaceStorage, slot: Int)
+
+  /// The memory footprint of the address space `addressSpace` names, in
+  /// `slot`, is now `bytes`: its resident private memory and its compressed
+  /// memory at compressed size (Tarwin section 13.13). The machine adds
+  /// the terms that are not tarwin-mm's (GPU memory, the kernel memory
+  /// charged to the process) and states the sum where jetsam and the job
+  /// ledger read it. Called with the memory lock held, after a Memory call
+  /// and wherever the kernel calls `takeFootprintChanges` (after a page
+  /// fault, a reclamation step): it stores a number and does not wait.
+  @_semantics("tarwin.context.any")
+  func memoryFootprintChanged(slot: Int, addressSpace: UInt64, bytes: UInt64)
+}
+
+extension MemoryCallMachine {
+  /// A machine with no footprint ledger keeps none; the memory space still
+  /// answers `footprintBytes(ofAddressSpace:)`.
+  @_semantics("tarwin.context.any")
+  public func memoryFootprintChanged(slot: Int, addressSpace: UInt64, bytes: UInt64) {}
 }
