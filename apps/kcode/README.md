@@ -39,7 +39,10 @@ gets a stable `<package-folder>-<path fingerprint>` directory under
 `$KCODE_DERIVED_DATA`, `$KCODE_HOME/DerivedData` or
 `~/.kcode/DerivedData`; build, test, run, dependency resolution and clean
 all use that same scratch directory. `--derived-data` (or xcodebuild's
-`-derivedDataPath`) chooses the scratch directory explicitly.
+`-derivedDataPath`) chooses the scratch directory explicitly. Build, test
+and run pass SwiftPM's `--disable-automatic-resolution`: they never rewrite
+`Package.resolved` inside the checkout; `kcode resolve` or `kcode update`
+is the explicit dependency-resolution step.
 
 ## Project config — kcode.klist
 

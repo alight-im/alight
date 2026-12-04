@@ -32,6 +32,12 @@ public struct BuildRequest: Sendable {
   /// `-derivedDataPath`, kept for compatibility; SwiftPM's `--scratch-path`
   /// receives it.
   public var derivedData: URL?
+  /// Whether SwiftPM may resolve missing dependencies implicitly during a
+  /// build-like command. False keeps `Package.resolved` read-only; resolving
+  /// is then the explicit `kcode resolve`/`update` step. Generated,
+  /// pipeline-owned packages can opt in when they have no meaningful pins
+  /// file to protect.
+  public var automaticallyResolveDependencies: Bool
   /// The toolchain to build with: a name or identifier in the toolchains
   /// directory, a path to a toolchain bundle, `default`/`latest`, or nil
   /// for the ambient resolution (`KCODE_TOOLCHAIN` → `KCODE_SWIFT` →
@@ -65,6 +71,7 @@ public struct BuildRequest: Sendable {
     kiosModules = nil
     extraSwiftFlags = []
     derivedData = nil
+    automaticallyResolveDependencies = false
     toolchain = nil
     customAliases = [:]
     codeCoverage = false

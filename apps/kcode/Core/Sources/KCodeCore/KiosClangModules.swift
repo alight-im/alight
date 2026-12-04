@@ -112,6 +112,74 @@ enum KiosClangModules {
     }
   }
 
+  /// Adds open-source Foundation's generated ICU Clang module.
+  ///
+  /// `_FoundationICU` is a dependency checkout rather than one of the tree's
+  /// framework packages, and SwiftPM generates its map over the whole public
+  /// umbrella directory. The generated file names that checkout absolutely;
+  /// copying the umbrella headers into the SDK and rewriting the umbrella as
+  /// the copied directory itself makes the module as portable as the source
+  /// interface trees. When Foundation was not part of the umbrella graph there
+  /// is no generated map and nothing to install.
+  static func installFoundationICU(
+    scratchDirectory: URL,
+    productsDirectory: URL,
+    buildSystem: BuildSystem?,
+    configuration: BuildConfiguration,
+    destination: Destination?,
+    into moduleDirectory: URL
+  ) throws {
+    let generated = try generatedModuleMaps(
+      scratchDirectory: scratchDirectory,
+      productsDirectory: productsDirectory,
+      buildSystem: buildSystem,
+      configuration: configuration,
+      destination: destination)
+    guard let generatedMap = generated.first(where: { $0.target == "_FoundationICU" })
+    else { return }
+
+    let text = try String(contentsOf: generatedMap.moduleMap, encoding: .utf8)
+    guard let umbrellaPath = quotedStrings(in: text).first(where: {
+      $0.hasPrefix("/") && isDirectory(atPath: $0)
+    }) else {
+      throw KCodeError.invalidArgument(
+        "generated Clang module map \(generatedMap.moduleMap.path) does not name the _FoundationICU umbrella directory"
+      )
+    }
+    let umbrella = URL(fileURLWithPath: umbrellaPath)
+    try validateCopyableTree(at: umbrella)
+
+    let root = moduleDirectory.appending(path: directoryName, directoryHint: .isDirectory)
+    let destination = root
+      .appending(path: "_FoundationICU", directoryHint: .isDirectory)
+      .appending(path: "include", directoryHint: .isDirectory)
+    try FileManager.default.createDirectory(
+      at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
+    if FileManager.default.fileExists(atPath: destination.path) {
+      try FileManager.default.removeItem(at: destination)
+    }
+    try FileManager.default.copyItem(at: umbrella, to: destination)
+
+    var rewritten = text.replacingOccurrences(
+      of: "\"\(umbrellaPath)\"", with: "\".\"")
+    let resolvedPath = umbrella.resolvingSymlinksInPath().path
+    if resolvedPath != umbrellaPath {
+      rewritten = rewritten.replacingOccurrences(
+        of: "\"\(resolvedPath)\"", with: "\".\"")
+    }
+    if let absolute = quotedStrings(in: rewritten).first(where: { $0.hasPrefix("/") }) {
+      throw KCodeError.invalidArgument(
+        "generated Clang module map \(generatedMap.moduleMap.path) still names absolute path \(absolute)"
+      )
+    }
+    guard rewritten != text else {
+      throw KCodeError.invalidArgument(
+        "generated Clang module map \(generatedMap.moduleMap.path) could not be made relative to its copied headers"
+      )
+    }
+    try Data(rewritten.utf8).write(to: destination.appending(path: "module.modulemap"))
+  }
+
   /// The Clang modules visible in KiOS module directories, in search order.
   /// The first copy of a name wins, matching the module directories' search
   /// order; duplicates would make Clang report one module defined twice.
@@ -148,6 +216,14 @@ enum KiosClangModules {
       ]
     }
     return flags
+  }
+
+  /// Whether `path` is an existing directory.
+  private static func isDirectory(atPath path: String) -> Bool {
+    guard let attributes = try? FileManager.default.attributesOfItem(atPath: path),
+          let type = attributes[.type] as? FileAttributeType
+    else { return false }
+    return type == .typeDirectory
   }
 
   /// The generated module maps of the build layout `buildSystem` produces.
