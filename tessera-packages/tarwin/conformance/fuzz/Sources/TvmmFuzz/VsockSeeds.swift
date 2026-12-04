@@ -199,6 +199,9 @@ extension TvmmVsockFuzz {
         S.packet(S.request, guest: 1, host: 1, mods: S.seqpacket), S.take(), S.host(3, 6),
         S.packet(S.data, guest: 1, host: 1, length: 1, mods: S.seqpacket | 1), S.take(),
       ]),
+      // The host offers messages to a guest that accepted only streams of
+      // bytes: nothing is opened, and a stream of bytes still is.
+      script(0, [S.open(messages: true), S.take(), S.open(), S.take()]),
     ]
   }
 }

@@ -4,7 +4,7 @@ import TvmmFuzz
 
 /// Failures the package under test is known to have; see "Open findings"
 /// in the README. Everything else must hold.
-private let knownNat: Set<String> = ["frame-longer-than-asked", "frame-from-guest-address"]
+private let knownNat: Set<String> = []
 
 @Test func seedGuestsAndHostsAreJudgedOnBothSidesOfTheNat() {
   let engine = FuzzEngine<TvmmNatFuzz>(seed: 1)
@@ -19,7 +19,7 @@ private let knownNat: Set<String> = ["frame-longer-than-asked", "frame-from-gues
     "receive:end", "host:full", "connect:routed", "datagram:sound", "datagram:udp:routed",
     "frame:datagram:viewed", "frame:datagram:direct", "frame:fragment", "host-datagram:sound",
     "echo:sound:local", "echo:sound:host", "frame:echo:host", "resolution:sound",
-    "lease:sound:offer", "lease:sound:acknowledged", "frame:lease:6", "close:datagram", "reset",
+    "lease:sound:offer", "lease:sound:acknowledged", "frame:lease:6", "close:datagram", "reset", "take:1",
   ] {
     #expect(engine.knownEdges.contains(edge), "\(edge)")
   }
@@ -37,7 +37,4 @@ private let knownNat: Set<String> = ["frame-longer-than-asked", "frame-from-gues
       "counterexample \(fuzzHex(input)) -> \(TvmmNatFuzz.evaluate(input).failures.sorted())")
   }
   #expect(engine.corpusEntryCount > seeded)
-  withKnownIssue("open findings in tvmm") {
-    #expect(engine.failures.isDisjoint(with: knownNat))
-  }
 }

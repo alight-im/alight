@@ -144,8 +144,9 @@ conformance/check-scheduling-guest.sh`, `sh
 conformance/check-allocator-guest.sh`, `sh
 conformance/check-memory-guest.sh`, `sh
 conformance/check-probes-guest.sh`, `sh
-conformance/check-loader-guest.sh` and `sh
-conformance/check-trace-guest.sh` build it, boot it on all three QEMU machines and score every capture with the
+conformance/check-loader-guest.sh`, `sh
+conformance/check-trace-guest.sh` and `sh
+conformance/check-storage-suite-guest.sh` build it, boot it on all three QEMU machines and score every capture with the
 adapter's parser and the controller's checker for each key. The cases drive
 the kernel packages on the machine directly; no kernel image with a
 system-call boundary boots yet, so none of this is acceptance evidence for

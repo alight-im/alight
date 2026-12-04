@@ -530,7 +530,7 @@ final class NatSession {
 
   private func take(_ bytes: inout FuzzBytes) {
     let n = bytes.u8()
-    let maximum = [linkBytes, linkBytes, 65_550, 590, 120, 74, 60, 55][Int(n >> 3 & 7)]
+    let maximum = [linkBytes, 54, 65_550, 590, 120, 74, 60, 55][Int(n >> 3 & 7)]
     if maximum < linkBytes { lossy = true }
     edge("take:\(n >> 3 & 7)")
     for _ in 0...(n & 7) where !receive(maximum: maximum) { break }
@@ -666,8 +666,13 @@ final class NatSession {
   func receive(maximum: Int) -> Bool {
     world.closing = []
     guard let frame = engine.receiveFrame(maximumBytes: maximum) else {
-      idle = true
-      world.notified = false
+      // Nothing for a buffer that holds any frame of the link is nothing
+      // at all; a smaller one may have left a connection's segment due
+      // (VM-057), which a later reader is given without being told again.
+      if maximum >= linkBytes {
+        idle = true
+        world.notified = false
+      }
       return false
     }
     // After it said it had nothing, the engine says when it has something.

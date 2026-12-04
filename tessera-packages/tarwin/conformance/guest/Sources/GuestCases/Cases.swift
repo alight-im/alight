@@ -23,5 +23,6 @@ public func guestCases() -> [GuestCase] {
   cases.append(contentsOf: deviceRestartCases())
   cases.append(contentsOf: bootAndUpdateCases())
   cases.append(contentsOf: systemCallCases())
+  cases.append(contentsOf: storageCases())
   return cases
 }

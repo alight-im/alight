@@ -147,6 +147,69 @@ final class GpuAddressReservationTests: XCTestCase {
     }
   }
 
+  /// Where the placement rule puts a request, worked out from a sorted list
+  /// of the held ranges: the free range the drawn position falls in, then
+  /// the next free range above it, then the first free range of the region.
+  private func expectedBase(
+    held: [GpuAddressReservation], bytes: UInt64, start: UInt64
+  ) -> UInt64? {
+    let sorted = held.sorted { $0.base < $1.base }
+    var first = start
+    for range in sorted where range.base <= start && start < range.base + range.bytes {
+      first = range.base + range.bytes
+    }
+    let limit = sorted.first { $0.base > start }?.base ?? region.upperBound
+    if first <= limit, bytes <= limit - first { return first }
+    var free: [(start: UInt64, bytes: UInt64)] = []
+    var cursor = region.lowerBound
+    for range in sorted {
+      free.append((cursor, range.base - cursor))
+      cursor = range.base + range.bytes
+    }
+    free.append((cursor, region.upperBound - cursor))
+    if let later = free.first(where: { $0.start > first && $0.bytes >= bytes }) {
+      return later.start
+    }
+    return free.first { $0.bytes >= bytes }?.start
+  }
+
+  func testPlacementAgreesWithASortedListUnderChurn() {
+    let granule = UInt64(1) << 21
+    withReservations(capacity: 1_024, granuleBytes: granule) { table, _ in
+      var generator = Generator(state: 11)
+      var held: [GpuAddressReservation] = []
+      let size = self.region.upperBound - self.region.lowerBound
+      for round in 0..<6_000 {
+        // Mostly small ranges, so hundreds are held at once and the tree is
+        // deep; now and then one wide enough that draws land on held ranges.
+        let wide = generator.next() % 8 == 0
+        let bytes =
+          wide ? (generator.next() % 64 + 1) << 36 : (generator.next() % 512 + 1) * granule
+        let word = generator.next()
+        let step = ((size - bytes) / (self.positions - 1)) & ~(granule - 1)
+        let start = self.region.lowerBound + (word & (self.positions - 1)) * step
+        let expected =
+          held.count < 1_024 ? self.expectedBase(held: held, bytes: bytes, start: start) : nil
+        let reservation = table.reserve(bytes: bytes, randomWord: word)
+        XCTAssertEqual(reservation?.base, expected, "round \(round)")
+        if let reservation { held.append(reservation) }
+        // Grow to several hundred, then give back about as many as are taken.
+        let shrinking = held.count > 700 || (round > 1_500 && round % 2 == 0)
+        if shrinking, !held.isEmpty {
+          let victim = held.remove(at: Int(generator.next() % UInt64(held.count)))
+          XCTAssertTrue(table.release(victim))
+          XCTAssertFalse(table.release(victim))
+        }
+        XCTAssertEqual(table.count, held.count)
+      }
+      for reservation in held { XCTAssertTrue(table.holds(reservation)) }
+      // Everything given back, the whole region is one free range again.
+      for reservation in held { XCTAssertTrue(table.release(reservation)) }
+      XCTAssertEqual(table.count, 0)
+      XCTAssertEqual(table.reserve(bytes: granule, randomWord: 0)?.base, self.region.lowerBound)
+    }
+  }
+
   func testATakenPositionGivesTheNextFreeRangeAndWrapsAtTheEnd() {
     withReservations(capacity: 8, granuleBytes: 16384) { table, _ in
       let bytes = UInt64(1) << 40

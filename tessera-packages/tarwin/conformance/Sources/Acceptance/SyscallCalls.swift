@@ -199,4 +199,6 @@ let syscallCallDefinitions: [SyscallCallDefinition] = [
   SyscallCallDefinition(symbol: "mmioRangeUnmapMemory", number: 66821),
   SyscallCallDefinition(symbol: "launchComplete", number: 67072),
   SyscallCallDefinition(symbol: "launchNext", number: 67073),
+  SyscallCallDefinition(symbol: "deviceSlotReleaseAddresses", number: 67328),
+  SyscallCallDefinition(symbol: "deviceSlotReserveAddresses", number: 67329),
 ]

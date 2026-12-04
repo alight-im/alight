@@ -102,6 +102,15 @@ extension TvmmFsFuzz {
           S.bringUp(), S.initialize(version: 2), S.initialize(version: 3), S.initialize(version: 5),
           S.initialize(d: 1), S.bringUp(), S.initialize(d: 2), S.bringUp(), S.request(0),
         ]))
+    // INIT as a driver past 7.35 sends it, sixty-four bytes of which the
+    // device reads sixteen, and one cut short of its four fields.
+    out.append(
+      script(
+        plain,
+        [
+          S.bringUp(), S.initialize(version: 1, d: 8), S.request(0), S.initialize(d: 1),
+          S.request(0), S.initialize(d: 4), S.bringUp(), S.request(0),
+        ]))
     for variant in [1, 2, 4, 8, 12, 16, 32, 64] as [UInt8] {
       out.append(
         script(

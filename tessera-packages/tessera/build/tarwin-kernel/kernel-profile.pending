@@ -23,7 +23,6 @@ tarwin/tarwin-device/Sources/TarwinDevice/InterruptCall.swift
 tarwin/tarwin-device/Sources/TarwinDevice/Interrupts.swift
 tarwin/tarwin-device/Sources/TarwinDevice/MmioCalls.swift
 tarwin/tarwin-device/Sources/TarwinDevice/PowerReset.swift
-tarwin/tarwin-gpu/Sources/TarwinGPU/AddressReservation.swift
 tarwin/tarwin-hv/Sources/TarwinHVCalls/IntegerCalls.swift
 tarwin/tarwin-hv/Sources/TarwinHVCalls/MachineCalls.swift
 tarwin/tarwin-ipc/Sources/TarwinIPCChannels/ChannelPair.swift

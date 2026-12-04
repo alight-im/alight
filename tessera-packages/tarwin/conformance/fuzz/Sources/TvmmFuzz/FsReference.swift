@@ -6,8 +6,9 @@ import FuzzCore
 /// device-readable part of a chain and its reply the device-writable part),
 /// FUSE 7.34 (`fuse_in_header`, `fuse_out_header`, `fuse_init_in`,
 /// `fuse_init_out`, `fuse_setupmapping_in`, `fuse_removemapping_in`) and
-/// tvmm decisions VM-015 and VM-020 (7.34 exactly, every INIT states its
-/// own byte order, the mapping operations belong to the device). Nothing
+/// tvmm decisions VM-015, VM-020 and VM-058 (7.34 exactly, every INIT
+/// states its own byte order, a longer INIT is read for its first sixteen
+/// bytes, the mapping operations belong to the device). Nothing
 /// here is taken from the package under test.
 
 /// Integers of one byte order.
@@ -165,8 +166,10 @@ func judgeFuseFrame(
   // `fuse_out_header` is sixteen bytes.
   guard writable >= 16 else { return judged(.malformed("no-reply-room")) }
   if opcode == FsOpcode.initialize {
-    // `fuse_init_in` since 7.6: major, minor, max_readahead, flags.
-    guard payload.count == 16 else { return judged(.malformed("init-shape")) }
+    // `fuse_init_in` since 7.6: major, minor, max_readahead, flags. Later
+    // minors made it longer (7.36: sixty-four bytes); a 7.34 device reads
+    // the sixteen bytes it knows of what such a driver sends (VM-058).
+    guard payload.count >= 16 else { return judged(.malformed("init-shape")) }
     let major = wire.u32(payload, 0)
     let minor = wire.u32(payload, 4)
     guard major == 7, minor >= 34 else { return judged(.version) }

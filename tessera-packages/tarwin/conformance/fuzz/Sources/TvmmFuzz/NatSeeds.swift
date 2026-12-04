@@ -131,6 +131,10 @@ extension TvmmNatFuzz {
         + S.segment(flags: S.ack | S.fin) + S.host(0, 2, amount: 3, ready: 0x40) + S.take()
         + S.host(0, 6) + S.segment(flags: S.ack, length: 4) + S.take(),
       [0x02] + established + S.host(0, 6) + S.segment(flags: S.ack, length: 4) + S.take(),
+      // A reader with no room for a connection's segment gets nothing and
+      // loses nothing: the segment is the next reader's.
+      [0x02] + established + S.host(0, 3, amount: 3) + S.take(3, buffer: 1) + S.take()
+        + S.segment(flags: S.ack) + S.take(1, buffer: 1) + S.take(),
       flood,
       // Datagrams: answered, too long for the link, more flows than the
       // table holds, lengths that lie, a host that refuses them.
