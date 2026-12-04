@@ -1,0 +1,125 @@
+import TarwinMM
+import TarwinMMVirt
+import TarwinMemoryKernel
+import XCTest
+
+/// Composition of the section 13.5 reverse translation index with the real
+/// kernel translation owner: publication, permission revocation, removal and
+/// capacity failure must leave the index and the tables describing the same
+/// CPU consumer relations.
+final class VirtTranslationReverseIndexTests: XCTestCase {
+  private typealias IndexedTranslations = VirtTranslationReverseIndex<HostTranslations, HostLock>
+
+  private let base: UInt64 = 0x800_0040_0000
+  private let page: UInt64 = 4096
+
+  private func withIndexedTranslations<R>(
+    _ host: Host, records count: Int = 16,
+    _ body: (IndexedTranslations) -> R
+  ) -> R? {
+    var records = [VirtShareRecord](repeating: VirtShareRecord(), count: count)
+    var state = VirtShareIndexState()
+    let indexStorage = UnsafeMutableBufferPointer<VirtShareIndex>.allocate(capacity: 1)
+    defer { indexStorage.deallocate() }
+    return records.withUnsafeMutableBufferPointer { recordBuffer in
+      guard let indexed = VirtTranslationReverseIndex(
+        wrapping: host.translations,
+        memory: UnsafePointer(host.memory),
+        records: recordBuffer,
+        state: &state,
+        indexStorage: indexStorage)
+      else { return nil }
+      return body(indexed)
+    }
+  }
+
+  private func entries(
+    _ host: Host, _ indexed: IndexedTranslations, slot: Int
+  ) -> [VirtShareEntry] {
+    var found: [VirtShareEntry] = []
+    guard let name = host.memory.pointee.addressSpaceName(slot: slot) else { return found }
+    indexed.withShareIndex { index in
+      _ = index.forEachConsumer(.cpu(addressSpace: name)) { entry in
+        found.append(entry)
+      }
+    }
+    return found
+  }
+
+  private func faultThroughIndexedTranslations(
+    _ host: Host, _ client: Client, _ indexed: IndexedTranslations,
+    address: UInt64, access: PageFaultAccess
+  ) -> PageFaultDisposition {
+    host.memory.pointee.pageFault(
+      PageFault(address: address, access: access, origin: .user, cause: .translation),
+      in: client.process.pointee.initialMap ?? 0,
+      translations: indexed
+    ) { device, pasid, base, size in
+      host.machine().invalidateDeviceTranslations(device: device, pasid: pasid, base: base, size: size)
+    }
+  }
+
+  func testFaultPublicationAndScopedRevocationMaintainTheReverseIndex() {
+    let host = Host()
+    var client = Client(host)
+    let object = client.create(pages: 2).first
+    XCTAssertEqual(client.write(object, [41]), 0)
+    XCTAssertEqual(client.map(object, pages: 2, at: base).status, 0)
+    guard let map = client.process.pointee.initialMap,
+      let slot = host.memory.pointee.slot(ofAddressSpace: map)
+    else { return XCTFail("the process has no live address space") }
+
+    let completed: Bool? = withIndexedTranslations(host) { indexed in
+      XCTAssertEqual(
+        faultThroughIndexedTranslations(host, client, indexed, address: base, access: .write),
+        .resume)
+      var relations = entries(host, indexed, slot: slot)
+      guard relations.count == 1 else {
+        XCTFail("publication did not insert exactly one relation")
+        return false
+      }
+      XCTAssertEqual(relations[0].virtualAddress, base)
+      XCTAssertEqual(relations[0].consumer, .cpu(addressSpace: map))
+      XCTAssertTrue(relations[0].writePublished)
+      XCTAssertFalse(relations[0].executePublished)
+      XCTAssertTrue(relations[0].identity.valid)
+
+      XCTAssertTrue(
+        host.memory.pointee.serialized {
+          indexed.revokeWrite(slot: slot, base: base, size: page)
+        } == true)
+      relations = entries(host, indexed, slot: slot)
+      guard relations.count == 1 else {
+        XCTFail("write revocation must not erase the backing relation")
+        return false
+      }
+      XCTAssertFalse(relations[0].writePublished)
+      XCTAssertEqual(relations[0].virtualAddress, base)
+
+      XCTAssertTrue(
+        host.memory.pointee.serialized {
+          indexed.remove(slot: slot, base: base, size: page)
+        } == true)
+      XCTAssertTrue(entries(host, indexed, slot: slot).isEmpty)
+      return true
+    }
+    XCTAssertEqual(completed, true)
+  }
+
+  func testPublicationIsRefusedWhenNoReverseIndexCapacityExists() {
+    let host = Host()
+    var client = Client(host)
+    let object = client.create(pages: 1).first
+    XCTAssertEqual(client.write(object, [7]), 0)
+    XCTAssertEqual(client.map(object, pages: 1, at: base).status, 0)
+
+    let completed: Bool? = withIndexedTranslations(host, records: 0) { indexed in
+      XCTAssertEqual(
+        faultThroughIndexedTranslations(host, client, indexed, address: base, access: .read),
+        .tablesRefused)
+      XCTAssertNil(host.translation(client.process, base))
+      return true
+    }
+    XCTAssertEqual(completed, true)
+  }
+}

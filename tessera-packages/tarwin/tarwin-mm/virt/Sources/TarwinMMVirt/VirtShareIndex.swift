@@ -573,6 +573,61 @@ public struct VirtShareIndex: ~Copyable {
     return count
   }
 
+  /// Withdraw the authority `scope` names from every matching live relation
+  /// of one consumer inside one virtual page-base interval, leaving the
+  /// translation's backing relation indexed. This is the reverse-index half
+  /// of a scoped permission revocation: the translation owner has already
+  /// changed the table entry, so the consumer remains a reader (or remains
+  /// indexed with no write or execute authority for a full write-or-execute
+  /// withdrawal) rather than becoming invisible to backing-handoff counting.
+  /// The scan follows the consumer chain once and never removes capacity.
+  public borrowing func revokePermissionsAll(
+    consumer: VirtConsumer, virtualBase: UInt64, virtualSize: UInt64,
+    scope: VirtRevocationScope
+  ) -> Int {
+    state.pointee.lastConsumerRemovalProbeCount = 0
+    guard scope == .writableConsumers || scope == .executeConsumers
+      || scope == .writableOrExecuteConsumers,
+      virtualSize != 0, virtualBase <= UInt64.max - virtualSize,
+      let bucket = consumerBucket(consumer)
+    else { return 0 }
+    let end = virtualBase + virtualSize
+    var count = 0
+    var slot = records[bucket].consumerBucketHead
+    var seen = 0
+    while slot >= 0, seen < records.count {
+      seen += 1
+      if records[slot].active && records[slot].live && records[slot].consumer == consumer {
+        let address = records[slot].virtualAddress
+        let selected =
+          switch scope {
+          case .none, .allConsumers: false
+          case .writableConsumers: records[slot].writePublished
+          case .executeConsumers: records[slot].executePublished
+          case .writableOrExecuteConsumers:
+            records[slot].writePublished || records[slot].executePublished
+          }
+        if address >= virtualBase && address < end && selected {
+          switch scope {
+          case .writableConsumers:
+            records[slot].writePublished = false
+          case .executeConsumers:
+            records[slot].executePublished = false
+          case .writableOrExecuteConsumers:
+            records[slot].writePublished = false
+            records[slot].executePublished = false
+          case .none, .allConsumers:
+            break
+          }
+          count += 1
+        }
+      }
+      slot = records[slot].consumerNext
+    }
+    state.pointee.lastConsumerRemovalProbeCount = seen
+    return count
+  }
+
   /// Consumer-chain nodes inspected by the most recent scoped removal. A
   /// wholesale teardown is asymptotically exact when this is one chain pass:
   /// target removals plus at most the bucket's collision fan-out, never that
