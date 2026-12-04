@@ -1,14 +1,16 @@
 # TRFS external-reference tests
 
-## No independent format reference was found in the sources searched
+## No third-party format reference was found in the sources searched
 
 TRFS v1 (`../TRFS.md`) is a new native format of this repository ("not an
 interpretation of btrfs, FAT or an earlier TRFS format"). The search below
-identified no independent specification, implementation or corpus. No test here
-claims external conformance of the on-disk layout, records, anchors or
-snapshots. What is missing for that: a second TRFS v1 implementation or an
-independently produced image corpus, written by someone working only from a
-published, versioned specification, with its own provenance.
+identified no third-party specification, implementation or corpus. No test here
+claims third-party conformance of the on-disk layout, records, anchors or
+snapshots. `tools/trfs_write.py` is a dependency-free second writer written
+from `TRFS.md`: it shares no code with the Swift writer and emits a fixed
+corpus of plaintext images. That is implementation diversity inside this
+repository, not an external authority; a third-party implementation or corpus
+with its own provenance remains missing.
 
 Searched (Cairn `tessera`, snapshots 3816-3831):
 
@@ -75,8 +77,19 @@ marker state, truncate barriers and reserved extents, refuses cross-role
 reuse of a committed sector or authenticated reuse inside a reserved
 extent or a directory parent cycle (while allowing cloned pages and shared
 index nodes), and requires the index to answer exactly what the chain
-answers. It is a second reading of our own spec, not an external reference;
-a second writer or independently produced image corpus remains missing.
+answers.
+
+`tools/xts_ref.py write-corpus` runs `tools/trfs_write.py`, the second write
+side. It emits two deterministic plaintext images and validates them with the
+reader before printing their root digests: a namespace image with a symlink,
+sparse EOF, rename, clone, truncation, unlink and reserved extent, and a wide
+image whose live page entries require an internal index node after a history of
+140 page publications and a range-removing truncation. `IndependentWriterTests`
+mounts both images through the Swift implementation at their pinned digests and
+checks the namespace, shared clone pages, holes, EOF bytes, selected wide-file
+pages and deterministic regeneration. This is a second writer and corpus inside
+the repository, not the third-party reference whose absence the first section
+records.
 
 ## Running
 

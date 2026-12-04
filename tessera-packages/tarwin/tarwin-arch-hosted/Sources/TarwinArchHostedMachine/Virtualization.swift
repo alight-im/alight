@@ -192,6 +192,12 @@ public enum HostedGuestInstruction: Equatable, Sendable {
   /// Where the predictor would send a guest branch that something else
   /// trained, or zero.
   case samplePredictor(register: Int)
+  /// Reads `width` bytes (1, 2 or 4) from an x64 I/O port into the low
+  /// bytes of the register. Not an instruction on a unit without port I/O.
+  case readPort(port: UInt16, register: Int, width: Int)
+  /// Writes the low `width` bytes (1, 2 or 4) of the register to an x64
+  /// I/O port. Not an instruction on a unit without port I/O.
+  case writePort(port: UInt16, register: Int, width: Int)
   /// A confidential guest asks the hardware for an attestation report
   /// (section 23.6 item 2, `ConfidentialGuests.swift`): the challenge is
   /// the `HostedAttestationReport.challengeByteCount` bytes at the address
@@ -240,6 +246,10 @@ public enum HostedGuestInstruction: Equatable, Sendable {
     case .samplePredictor(let register): return (word(22, register), 0)
     case .attest(let challenge, let report): return (word(23, challenge, report), 0)
     case .enterGuest: return (word(24), 0)
+    case .readPort(let port, let register, let width):
+      return (word(25, register), UInt64(port) | UInt64(width) << 16)
+    case .writePort(let port, let register, let width):
+      return (word(26, register), UInt64(port) | UInt64(width) << 16)
     }
   }
 
@@ -287,6 +297,13 @@ public enum HostedGuestInstruction: Equatable, Sendable {
     case 22: self = .samplePredictor(register: a)
     case 23: self = .attest(challenge: a, report: b)
     case 24: self = .enterGuest
+    case 25, 26:
+      let width = Int((second >> 16) & 0xFF)
+      guard second >> 24 == 0, width == 1 || width == 2 || width == 4 else { return nil }
+      self =
+        opcode == 25
+        ? .readPort(port: UInt16(truncatingIfNeeded: second), register: a, width: width)
+        : .writePort(port: UInt16(truncatingIfNeeded: second), register: a, width: width)
     default: return nil
     }
   }
@@ -324,6 +341,17 @@ public struct HostedStageTwoFault: Equatable, Sendable {
   public let value: UInt64
 }
 
+/// An x64 port-I/O access the guest made. A read's value is zero: the
+/// kernel's port emulation supplies it in `register` and skips the
+/// instruction. A write's value is the low `width` bytes of the register.
+public struct HostedPortIOAccess: Equatable, Sendable {
+  public let port: UInt16
+  public let isWrite: Bool
+  public let width: Int
+  public let register: Int
+  public let value: UInt64
+}
+
 public enum HostedGuestException: Equatable, Sendable {
   /// The bytes at the program counter are no instruction.
   case undefinedInstruction
@@ -342,6 +370,10 @@ public enum HostedGuestExit: Equatable, Sendable {
   case stageTwoFault(HostedStageTwoFault)
   case hypercall(UInt16)
   case systemRegister(id: UInt32, isWrite: Bool, register: Int)
+  /// Port I/O (x64, section 23.3). The program counter is left at the
+  /// instruction; the kernel emulates the port, supplies a read's
+  /// register, and skips the instruction.
+  case portIO(HostedPortIOAccess)
   /// The guest waits and neither a list register nor its interrupt file
   /// holds a pending interrupt. Entered again, the instruction completes
   /// once one does.
@@ -608,6 +640,8 @@ public final class HostedVirtualizationUnit: @unchecked Sendable {
   public let hasConfidentialGuests: Bool
   /// Whether guest counters can be scaled (`setCounterScaling`, section 23.4).
   public let hasCounterScaling: Bool
+  /// Whether port I/O exists for guests to trap (x64, section 23.3).
+  public let hasPortIO: Bool
   /// The fixed-point multiplier at which a guest counter runs at the
   /// machine counter's rate. The fractional bits are the low 32, so one
   /// and a half is `0x1_8000_0000`.
@@ -678,7 +712,8 @@ public final class HostedVirtualizationUnit: @unchecked Sendable {
   public init?(
     machine: HostedMachine, guestAddressBits: Int = 40, identifierBits: Int = 16,
     cacheEntries: Int = 256, broadcast: Bool = true, directInjection: Bool = true,
-    nested: Bool = true, confidential: Bool = true, counterScaling: Bool = true
+    nested: Bool = true, confidential: Bool = true, counterScaling: Bool = true,
+    portIO: Bool = false
   ) {
     let page = hostPageBytes()
     guard
@@ -695,6 +730,7 @@ public final class HostedVirtualizationUnit: @unchecked Sendable {
     hasDirectInjection = directInjection
     hasNestedVirtualization = nested
     hasCounterScaling = counterScaling
+    hasPortIO = portIO
     var key = [UInt8](repeating: 0, count: 32)
     // Without host entropy there is no key to vouch with, so no
     // confidential guests either.
@@ -1133,6 +1169,23 @@ public final class HostedVirtualizationUnit: @unchecked Sendable {
         return .systemRegister(id: id, isWrite: isWrite, register: register)
       }
     case .waitForInterrupt: if !guest.hasPending { return .waitForInterrupt }
+    case .readPort(let port, let register, let width):
+      guard hasPortIO else { return .exception(.undefinedInstruction) }
+      if guest.owner != nil {
+        guest.completable = true
+        guest.accepted = UInt32(1) << UInt32(register)
+      }
+      return .portIO(
+        HostedPortIOAccess(port: port, isWrite: false, width: width, register: register, value: 0))
+    case .writePort(let port, let register, let width):
+      guard hasPortIO else { return .exception(.undefinedInstruction) }
+      let value = guest.registers[register] & ((UInt64(1) << UInt64(width * 8)) - 1)
+      if guest.owner != nil {
+        guest.completable = true
+        guest.disclosed = UInt32(1) << UInt32(register)
+      }
+      return .portIO(
+        HostedPortIOAccess(port: port, isWrite: true, width: width, register: register, value: value))
     case .readCounter(let register): guest.registers[register] = guestCounter(guest)
     case .maskInterrupts: guest.masked = true
     case .unmaskInterrupts: guest.masked = false

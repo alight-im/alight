@@ -1221,6 +1221,40 @@ final class HostedMachineBenchmarks: XCTestCase {
     assertFlat("guest counter scaling write", small: small.1, large: large.1)
   }
 
+  /// Section 23.3: a port-I/O exit round trip, on one CPU and on the
+  /// largest machine.
+  func testGuestPortIOExitDoesNotGrowWithMachineSize() throws {
+    func measure(cpus: Int) throws -> Double {
+      let machine = try XCTUnwrap(HostedMachine(cpuCount: cpus))
+      let unit = try XCTUnwrap(HostedVirtualizationUnit(machine: machine, portIO: true))
+      let memory = GuestPages(1)
+      let code: UInt64 = 0x10_0000
+      HostedGuestInstruction.assemble(
+        [.writePort(port: 0x3F8, register: 1, width: 2), .branch(to: code)],
+        into: memory.page(0))
+      let space = unit.makeSpace()
+      XCTAssertTrue(space.map(code, host: memory.page(0), pageCount: 1, access: [.read, .execute]))
+      let guest = HostedGuestCPU()
+      return machine.run(cpu: cpus - 1) {
+        guest.setProgramCounter(code)
+        var exits = 0
+        var operations = 0
+        let roundTrip = nanosPerOperation(20_000) {
+          operations += 1
+          if let exit = unit.enter(guest, space: space, identifier: 1), case .portIO = exit {
+            exits += 1
+          }
+          _ = guest.skipInstruction()
+        }
+        XCTAssertEqual(exits, operations)
+        return roundTrip
+      }!
+    }
+    assertFlat(
+      "guest port-I/O exit round trip", small: try measure(cpus: 1),
+      large: try measure(cpus: HostedMachine.maximumCPUCount))
+  }
+
   /// Section 23.6: a confidential guest's instructions, page repair and
   /// attestation, and a guest hypervisor's register accesses, at one
   /// private page on one CPU and at thousands on the largest machine.

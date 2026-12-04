@@ -1283,6 +1283,12 @@ let hostSuiteEntries: [HostSuiteEntry] = [
     additionalSuites: ["platform"],
     requirements: [.qemu]),
   HostSuiteEntry(
+    script: "probe.rv64.entropy", suite: "security",
+    path: "tarwin-arch-rv64/tests/EntropyProbe/run.sh",
+    relatedCases: ["security.key-isolation"],
+    additionalSuites: ["platform"],
+    requirements: [.qemu]),
+  HostSuiteEntry(
     script: "probe.trace.aarch64-counters", suite: "probes",
     path: "tarwin-trace/counters/tests/Aarch64CounterProbe/run.sh",
     relatedCases: ["trace.counters-ownership", "trace.counter-callchains"],
