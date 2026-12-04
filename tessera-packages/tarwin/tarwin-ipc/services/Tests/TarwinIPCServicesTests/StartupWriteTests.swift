@@ -135,7 +135,7 @@ final class StartupWriteTests: XCTestCase {
     final class FullWriter: StartupWriteTransport {
       struct Reservation {}
       var published = false
-      func reserve(byteCount: Int, handleCount: Int) -> Reservation? { nil }
+      func reserve(byteCount: Int, handles: UnsafeBufferPointer<UInt64>) -> Reservation? { nil }
       func withdraw(_ reservation: Reservation) {}
       func publish(
         _ reservation: Reservation, bytes: UnsafeRawBufferPointer,
