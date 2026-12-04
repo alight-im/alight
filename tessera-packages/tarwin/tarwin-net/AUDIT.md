@@ -642,6 +642,16 @@ scheduling backpressure rather than loss, and pending first-transmission
 assignments hold stable ring views instead of copying payload slices. TFO
 adoption failure rewinds its never-observed tail because value copies of
 the scheduler share the fixed memory and are no longer transactional.
+NET-125 removes the pipe's use of the growing receive-plane wrapper. Its
+`MpReceiveStream` now runs over fixed hosted memory: one creation-sized
+out-of-order byte ring and 32 run words, with first-subflow adoption
+narrowing the position-indexed window inside that memory before input
+rather than growing it lazily. Ordered output and held reassembly bytes
+are both fixed-memory occupancy under the session ReceiveBuffer; a mapping
+outside the adopted window is dropped whole for retransmission exactly as
+the lazy form's capacity made it. Neither pipe data plane now reaches a
+growing array wrapper; `MpSendPlane`, `MpReceivePlane` and `MpScheduler`
+remain hosted test bridges.
 
 Not converted: every other file of `Sources/TarwinNet`. The heaviest are
 the pump and the worker (classes holding dictionaries and arrays of
