@@ -540,6 +540,18 @@ public struct ServerVolume<Link: FsServerLink>: ~Copyable {
     return nil
   }
 
+  /// Make the contents of the file `destination` the contents of the file
+  /// `source` (Appendix A.5, decision ST-085): a copy the two files may
+  /// share beneath the server. The server answers unsupported when its
+  /// backing file system cannot clone, and the caller copies.
+  public mutating func clone(into destination: UInt64, from source: UInt64) -> ServerVolumeError? {
+    guard destination != 0, source != 0, destination != source else { return .invalid }
+    if case .failure(let error) = call(.clone, node: destination, other: source) {
+      return error
+    }
+    return nil
+  }
+
   /// Have the server put what it holds of `node` on stable storage.
   public mutating func sync(_ node: UInt64) -> ServerVolumeError? {
     if case .failure(let error) = call(.sync, node: node) { return error }

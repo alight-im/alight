@@ -111,6 +111,12 @@ if [ "${TARWIN_KERNEL_OBSERVE_PROBE:-0}" = 1 ]; then
     variant=-observe
     defines="-D TARWIN_KERNEL_PREEMPT_PROBE -D TARWIN_KERNEL_OBSERVE_PROBE"
 fi
+# TARWIN_KERNEL_LOCKUP_PROBE=1 builds the conformance variant that wedges
+# one processor with its interrupts masked.
+if [ "${TARWIN_KERNEL_LOCKUP_PROBE:-0}" = 1 ]; then
+    variant=-lockup
+    defines="-D TARWIN_KERNEL_LOCKUP_PROBE"
+fi
 # TARWIN_KERNEL_GUARD_PROBE=1 builds the conformance variant that writes
 # one byte past an allocation above 64 KiB (see boot-check.sh guard). Its
 # names end in -guard.
@@ -146,6 +152,7 @@ tarwin-syscall/Sources/TarwinSyscall
 kcore/Sources/KCore
 tarwin-panic/Sources/TarwinPanic
 tarwin-panic/Sources/TarwinPanicEntry
+tarwin-panic/Sources/TarwinWatchdogEntry
 $archdir/Sources/$archmodule
 tarwin-time/Sources/TarwinTime
 tarwin-sched/Sources/TarwinSched

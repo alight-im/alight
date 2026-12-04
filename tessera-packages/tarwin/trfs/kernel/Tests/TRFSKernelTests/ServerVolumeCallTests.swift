@@ -417,6 +417,44 @@ final class ServerVolumeCallTests: XCTestCase {
     XCTAssertNotEqual(refusal(&c, TarwinCall.fileAllocate, [reader, 0, 1, 0]), 0)
   }
 
+  func testCloneOnAServerVolume() throws {
+    let host = CallHost()
+    let server = host.serve()
+    server.add(1, "original", bytes: "the quick brown fox")
+    server.add(1, "copy", bytes: "x")
+    var c = Caller(host)
+    let root = c.serverRoot()
+    let mode = TrfsOpenMode.read | TrfsOpenMode.write
+    let copyNode = lookup(&c, root, "copy")
+    XCTAssertEqual(copyNode.error, 0)
+    let destinationCompletion = open(&c, copyNode.result0, mode: mode)
+    XCTAssertEqual(destinationCompletion.error, 0)
+    let destination = destinationCompletion.result0
+    let originalNode = lookup(&c, root, "original")
+    XCTAssertEqual(originalNode.error, 0)
+    let sourceCompletion = open(&c, originalNode.result0, mode: TrfsOpenMode.read)
+    XCTAssertEqual(sourceCompletion.error, 0)
+    let source = sourceCompletion.result0
+
+    // The clone replaces the destination's contents with the source's.
+    XCTAssertEqual(c.submit(TarwinCall.fileClone, [destination, source]).error, 0)
+    XCTAssertEqual(
+      read(&c, destination, 32, at: 0).1, Array("the quick brown fox".utf8))
+    // The clone is its own file from then on.
+    XCTAssertEqual(
+      write(&c, destination, Array("THE".utf8), at: 0).error, 0)
+    XCTAssertEqual(server.text("original"), "the quick brown fox")
+    XCTAssertEqual(server.text("copy"), "THE quick brown fox")
+    // The server saw one clone request, not a read and a write of the bytes.
+    XCTAssertEqual(server.seen.filter { $0.op == .clone }.count, 1)
+    // A write-only source or a read-only destination is refused before
+    // anything is submitted.
+    let writeOnly = open(&c, lookup(&c, root, "original").result0, mode: TrfsOpenMode.write).result0
+    XCTAssertNotEqual(refusal(&c, TarwinCall.fileClone, [destination, writeOnly]), 0)
+    let readOnly = open(&c, lookup(&c, root, "copy").result0, mode: TrfsOpenMode.read).result0
+    XCTAssertNotEqual(refusal(&c, TarwinCall.fileClone, [readOnly, source]), 0)
+  }
+
   func testTheTwoKindsOfVolumeDoNotMix() throws {
     let host = CallHost()
     let server = host.serve()

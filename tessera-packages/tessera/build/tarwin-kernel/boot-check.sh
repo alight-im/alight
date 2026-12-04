@@ -21,6 +21,14 @@
 # On aarch64 and rv64 the kernel is handed the emulated machine's own device
 # tree (QEMU's `dumpdtb`), the way tarboot hands over the firmware's.
 #
+# With `lockup` the image is the lockup-probe variant (build-kernel.sh
+# with TARWIN_KERNEL_LOCKUP_PROBE=1), staged like `panic`. Its first boot
+# wedges processor 1 with interrupts masked once the machine is up; a
+# healthy neighbour's timer interrupt finds the hard lockup inside 20 s
+# and panics with TARWIN-P0006 (Tarwin §30.2 item 2), the record is
+# written and the machine resets. The boot after the reset wedges nothing
+# and finds the record. x64 boots one processor in this composition, so a
+# hard lockup has no observer there and the mode is refused.
 # With `panic` the image is the fault-probe variant (build-kernel.sh with
 # TARWIN_KERNEL_FAULT_PROBE=1), staged with a panic-record extent. Its first
 # boot faults in kernel mode after the bootstrap; the kernel panics, writes
@@ -75,7 +83,7 @@
 # BOOT_X64_CPU names the accelerator and processor to use instead
 # (for example "-accel kvm -cpu host").
 set -eu
-[ $# -ge 2 ] || { echo "usage: boot-check.sh <aarch64|x64|rv64> <directory> [seed|-] [panic|preempt|observe|guard|shootdown]" >&2; exit 2; }
+[ $# -ge 2 ] || { echo "usage: boot-check.sh <aarch64|x64|rv64> <directory> [seed|-] [panic|preempt|observe|guard|shootdown|lockup]" >&2; exit 2; }
 arch=$1; out=$2; seed=${3:-}; mode=${4:-boot}
 [ "$seed" = - ] && seed=
 variant=; reboot=-no-reboot
@@ -86,8 +94,12 @@ case $mode in
     observe) variant=-observe; reboot= ;;
     guard) variant=-guard; reboot= ;;
     shootdown) variant=-shootdown; reboot= ;;
+    lockup) variant=-lockup; reboot= ;;
     *) echo "boot-check: unknown mode $mode" >&2; exit 2 ;;
 esac
+# A hard lockup is found only after its 20 s interval; everything faster
+# is long over in the default five.
+if [ "$mode" = lockup ]; then BOOT_SECONDS=${BOOT_SECONDS:-40}; fi
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 tarwin=$(CDPATH= cd -- "$here/../../../tarwin" && pwd)
 tool() {
@@ -133,7 +145,7 @@ if [ "$arch" != x64 ]; then
     [ -s "$tree" ] || { echo "boot-check: $qemu did not write its device tree" >&2; exit 1; }
     extra="$extra --device-tree $tree"
 fi
-if [ "$mode" = panic ] || [ "$mode" = observe ] || [ "$mode" = guard ] || [ "$mode" = shootdown ]; then
+if [ "$mode" = panic ] || [ "$mode" = observe ] || [ "$mode" = guard ] || [ "$mode" = shootdown ] || [ "$mode" = lockup ]; then
     extra="$extra --panic-record 0x100000"
     # QEMU's virt machine has a SiFive test finisher there; the staging code
     # stands in for the SBI firmware's system reset with it.
@@ -142,7 +154,7 @@ fi
 extra="$extra --debug-console"
 ram_start=${memory%%:*}; ram_size=${memory#*:}
 panic_bytes=0
-if [ "$mode" = panic ] || [ "$mode" = observe ] || [ "$mode" = guard ] || [ "$mode" = shootdown ]; then
+if [ "$mode" = panic ] || [ "$mode" = observe ] || [ "$mode" = guard ] || [ "$mode" = shootdown ] || [ "$mode" = lockup ]; then
     panic_bytes=0x100000
 fi
 # tarwin-image-stage's --debug-console mode is 640x480x32 immediately before
@@ -161,7 +173,9 @@ tails=$(printf '0x%x' $((0x$physical + 0x$record + 4064)))
 wakes=$(printf '0x%x' $((0x$physical + 0x$record + 4056)))
 
 # shellcheck disable=SC2086
-(sleep "${BOOT_SECONDS:-5}"; echo "xp /1gx $word"; echo "xp /1gx $previous"; echo "xp /1gx $tails"; echo "xp /1gx $wakes"; echo "xp /1wx $framebuffer"; sleep 1; echo quit) |
+digits_at=$(printf '0x%x' $((0x$physical + 0x$record + 4080)))
+# shellcheck disable=SC2086
+(sleep "${BOOT_SECONDS:-5}"; echo "xp /1gx $word"; echo "xp /1gx $previous"; echo "xp /1gx $tails"; echo "xp /1gx $wakes"; echo "xp /1wx $framebuffer"; echo "xp /1wx $digits_at"; sleep 1; echo quit) |
     "$qemu" $machine -m 128M -smp "$processors" -display none -serial null -monitor stdio \
         -d int -D "$log" > "$monitor" 2>&1 || true
 value=$(sed -n 's/^[0-9a-f]*: 0x\([0-9a-f]*\).*/\1/p' "$monitor" | tr -d '\r' | sed -n 1p)
@@ -202,6 +216,17 @@ if [ "$mode" = shootdown ]; then
     [ "$value" = 54415257494e0009 ] && [ "$code" = 502d4e4957524154 ] && [ "$faults" != 0 ] || {
         echo "boot-check: $arch did not fault where another processor read freed memory and find its panic record" >&2; exit 1; }
     echo "boot-check: $arch read shared memory on every processor, faulted on it once freed and found its panic record"
+    exit 0
+fi
+if [ "$mode" = lockup ]; then
+    [ "$arch" != x64 ] || { echo "boot-check: lockup needs more than the one processor x64 composes" >&2; exit 2; }
+    # Bytes 8 to 11 of the previous panic's code, one 32-bit word: "0006",
+    # the lockup diagnostic's number — not a fault's or an assertion's.
+    digits=$(sed -n 's/^[0-9a-f]*: 0x\([0-9a-f]*\).*/\1/p' "$monitor" | tr -d '\r' | sed -n 6p)
+    echo "previous panic code digits ${digits:-unreadable}"
+    [ "$value" = 54415257494e0007 ] && [ "$code" = 502d4e4957524154 ] && [ "$digits" = 36303030 ] || {
+        echo "boot-check: $arch did not panic with TARWIN-P0006, reset and find its record" >&2; exit 1; }
+    echo "boot-check: $arch wedged a processor, panicked with TARWIN-P0006 on the hard lockup and found its record"
     exit 0
 fi
 if [ "$mode" = panic ] || [ "$mode" = guard ]; then

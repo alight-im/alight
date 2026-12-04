@@ -667,6 +667,7 @@
     case .copyFixup(let resume):
       frame.storeWord(Rv64TrapLayout.sepc, resume)
     case .interrupt where frame.cause == RvTrapCause.supervisorTimerInterrupt:
+      watchdogTimerDuty(frame: UnsafeRawPointer(bitPattern: UInt(frameBase))!)
       timerInterrupt(number: frame.cause.code)
     case .interrupt where frame.cause == RvTrapCause.supervisorExternalInterrupt:
       // Everything the interrupt file delivers is claimed before the trap

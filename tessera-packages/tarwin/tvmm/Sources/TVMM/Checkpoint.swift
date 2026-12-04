@@ -1,9 +1,9 @@
 // Live migration is a single-owner handoff. Transport callbacks must be authenticated,
 // bound to this transfer's epoch, and durable before commit. A lost ACK is not an abort.
-public enum TransferPhase {
+public enum TransferPhase: Sendable {
   case running, precopy, stopped, captured, prepared, committed, retired, aborted
 }
-public struct Checkpoint {
+public struct Checkpoint: Sendable {
   public let epoch: UInt64
   public let requiredDevices: UInt64
   public let requiredCpus: UInt64

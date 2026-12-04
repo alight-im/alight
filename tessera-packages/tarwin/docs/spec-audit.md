@@ -2104,32 +2104,6 @@ was run. Central `docs/decisions.md` has 2,483 decision-shaped rows and
 status word changed. Changes 14097 and later, as well as the 13809 to
 13992 implementation backlog, remain for the next round.
 
-Round 96, at 14430: a narrow specification-correction and decision-record
-audit, not a fold of the implementation changes of 14097 to 14430 into their
-sections; those changes, and the 13809-to-13992 backlog round 94 left, remain
-for later rounds. The specification change of the interval landed at 14415:
-Appendix A.5 states the rename request's source and destination directories,
-its two NUL-separated names and its exact no-replace, replace and exchange
-modes, including atomicity, directory and unsupported-backing rules. That
-change named TW-052 without adding the Appendix B row; this audit adds the
-row to `Tarwin.md`. The correction ledger also named sequence 14274 for the
-change; 14274 is an unrelated KLFBuilder landing, and the ledger row is
-corrected here to 14415. The implementation evidence of the interval is not yet folded, but
-the central decision record was compared by row identifier against 14096:
-2,507 decision-shaped rows and 2,503 distinct identifiers at 14430, against
-2,483 and 2,479 at 14096; the duplicate set remains the four long-standing
-cases, 191 rows are outside the simple three-cell shape, and 125 distinct
-package decisions have no central row. Thirty identifiers were added and six
-removed. The removal happened in the change of 14253 (`LibTessera: create
-bounded launch-info memory`): AA-077, AA-079, AX-071, FZ-042, UP-058 and
-UP-060 are present at 14243 and absent at 14253. UP-058 and UP-060 survive in
-`tarwin-update/decisions.md`; AA-077, AA-079, AX-071 and FZ-042 have no row
-in any package decision file and are recoverable only from history. This
-reopens the record-loss defect round 95 described as substantially repaired.
-This audit does not edit `docs/decisions.md`. No test was run; this was a
-read-only audit of the specification and record files. No status word
-changed. Changes 14431 and later remain for the next round.
-
 Round 97, at 14524: a second narrow specification-correction and
 decision-record audit, still not a fold of the implementation backlog into
 the section entries. The specification change of 14508 added the Appendix
@@ -2200,6 +2174,19 @@ changed. The implementation changes of 14097 to 14524 other than those
 already folded, the whole 14594-to-14724 interval that arrived while this
 round was being written, and the older backlog named in round 96 remain
 for later rounds.
+
+Round 101, at 14737: fold the two endpoint-networking changes of the
+14594-to-14737 interval, 14597 (NET-095) and 14702 (NET-096), into
+section 21. Run here, filtered with `nice -n 10 swift test -j 2 --filter
+'ConcatenatedChecksum|ConcatenatedSpanChecksum|EndpointShutdown'` in
+`tarwin-net`: 6 passed (4 endpoint-shutdown tests and 2 concatenated
+checksum tests). Not run: the kernel-profile script, a network guest, a
+linked kernel and every end-to-end matrix. The MM-236 contiguous-buddy
+change of 14673 already carries an audit entry written by that change;
+this round neither re-tested nor duplicated it. The rest of the
+14594-to-14737 interval, the 14097-to-14524 backlog and the older backlog
+remain for later rounds. No specification text changed and no status word
+changed.
 
 Line numbers
 are those of the sequence at which an entry was written. Method: every section of the specification
@@ -8810,9 +8797,17 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   inspects ordinary or fragmented reserve leaves as candidates
   (`BuddySet.swift`). Tests `ContiguousBuddyTests.swift` cover aligned
   placement, fragmentation, exact-order free, 4 KiB and 16 KiB leaves,
-  and independence from unrelated ordinary memory. **Gap unchanged in
-  composition:** the linked kernel still assigns every leaf `.ordinary`,
-  so no boot-sized reserve exists there for this mechanism to use.
+  and independence from unrelated ordinary memory. Since MM-237 the
+  linked kernel's memory stage reserves the highest-address suffix of
+  buddy leaves — one leaf in sixteen, at least one where ordinary memory
+  remains — as `.contiguousReserve` and assigns only lower leaves to the
+  ordinary class (`tessera/build/tarwin-kernel/Sources/TarwinKernel/MemoryStage.swift`,
+  `bootContiguousReserveLeafCount` in `BuddySet.swift`). The sizing and
+  class separation are covered by
+  `bootReserveSizingKeepsOrdinaryMemoryAndServesContiguousAllocation`.
+  **Gap that remains:** no production kernel path yet calls
+  `allocateContiguous`, so the reserve exists at boot but no linked
+  device or heap operation consumes it.
 - §14.2 ("Virtual address ranges given to a zone are never reused by another
   zone"): small zones only ever gain slabs (`HeapZone.swift` `provision`;
   no slab is returned or re-typed), and a retired large-object range is
@@ -9100,10 +9095,11 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     machine. `armHeapTagPlatform` and `armStartKernelHeapTagging` are
     still called by the probe only.
   - §14.4 "per-CPU page lists; contiguous allocations come from
-    reserved regions sized at boot": unchanged gap in the linked
-    kernel. `composedProcessorCount` is 1 (`MemoryStage.swift:61`,
-    used at `:130`) and every arena is assigned `.ordinary` (`:245`);
-    nothing assigns `.contiguousReserve`. "larger than 64 KiB are
+    reserved regions sized at boot": the first half is superseded by
+    MM-237 above — the linked memory stage now assigns the
+    highest-address leaf suffix `.contiguousReserve` — while the use
+    gap remains because nothing in the linked kernel calls
+    `allocateContiguous`. "larger than 64 KiB are
     mapped individually with guard pages": `AllocatorEntries.swift:337`
     (size or alignment above 65536), observed on target by
     `allocator.failure`.
@@ -13667,9 +13663,8 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
       `trfs/kernel/Tests/TRFSKernelTests/ServerVolumeCallTests.swift`
       (through the system calls). **Gaps:** the wire removes one name
       and names no parent in a change, so a recursive delete of a
-      non-empty directory, `Node.setAttributes` and `File.clone`
-      answer unsupported on a server volume, and a recursive watch is
-      told to rescan. Folded here (ST-083, run here:
+      non-empty directory and `Node.setAttributes` answer unsupported
+      on a server volume, and a recursive watch is told to rescan. Folded here (ST-083, run here:
       `WritableFatTests.testRenameModes`,
       `ServerVolumeCallTests.testRenameModesOnAServerVolume` and
       `HostFolderTests.testRenameModes` pass): the wire carries a
@@ -13680,7 +13675,13 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
       `ServerVolumeCallTests.testAllocateOnAServerVolume` pass): the
       wire carries `File.allocate` as one `allocate` request whose
       twelve input bytes are the length and the options, so the
-      backing filesystem performs it or answers unsupported; changes a server
+      backing filesystem performs it or answers unsupported. Folded
+      here (ST-085, run here: `ServerVolumeCallTests.testCloneOnAServerVolume`
+      and `HostFolderTests.testClone` pass): the wire carries
+      `File.clone` as one `clone` request naming the destination in
+      `node` and the source in `other`, so a backing filesystem that
+      can share the copy performs it atomically and one that cannot
+      answers the unsupported the caller-copies rule already covers; changes a server
       makes by itself reach no watch (the wire's `watch` operation is
       not asked); the engine is synchronous under the mount's lock (the
       caller waits for the server), where `MountedRead`/`MountedWrite`
@@ -13804,6 +13805,33 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   rescans, as ST-078 records. Status unchanged.
 
 ### §21 Networking — Partial
+
+- Folded at 14737 (the changes of 14597 and 14702, NET-095 and NET-096;
+  filtered host tests run here, 6 passed), §21.2. Zero-copy UDP checksum
+  evidence now treats the payload as the logical concatenation of its
+  scatter spans: `ConcatenatedChecksum` carries an odd final byte across
+  empty and nonempty span boundaries in wire order and folds only at the
+  end (`tarwin-net/Sources/TarwinNet/NetBytes.swift:181` to `:208`), while
+  the endpoint fallback feeds those spans without summing each one as an
+  independent datagram (`EndpointZeroCopy.swift:21` to `:60`). The tests
+  cover odd and empty boundaries, equivalence with one checksum over the
+  concatenated bytes, and failure when a span cannot be read
+  (`tests/TarwinNetTests/EndpointZeroCopy.swift:312` to `:357`). This
+  removes a real mis-checksum of the zero-copy gather path; the hosted
+  fallback still copies because it has no direct user-memory checksum
+  primitive. NET-096 then makes endpoint shutdown kernel-profile
+  mechanism: `EndpointShutdown` validates the endpoint handle and the
+  exact read/write rights of the requested half close, while transport
+  state is hidden behind `StreamShutdownTarget` rather than a hosted
+  concrete class (`Sources/TarwinNet/EndpointShutdown.swift:20` to `:72`).
+  `EndpointShutdown` is in `check-kernel-profile.sh:14`; its host tests
+  reject malformed how words, wrong handles and missing rights, complete
+  pending receive/send operations honestly, propagate FIN and reach
+  TIME_WAIT across all three call ISAs
+  (`tests/TarwinNetTests/EndpointShutdown.swift:23` to `:128`).
+  **Standing gaps:** no linked kernel composes these endpoint providers,
+  the worker and interface remain outside the kernel profile, and §21.6's
+  target measurements do not exist. No status change.
 
 - Folded at 14096 (the change of 14059, DV-135; read, not run), §21.4's
   UDP segmentation offload. The virtio-net guest driver now negotiates
@@ -15950,6 +15978,25 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
 
 ### §24 The reference virtual machine monitor — Partial
 
+- VM-075 (`tvmm` migration-source host tests run, 5 passed), §24.4 live
+  migration. `MigrationSourceTransfer`
+  (`tvmm/Sources/TVMM/MigrationTransfer.swift`) now composes the memory and
+  stopped-state emitters with Checkpoint's ownership machine: initial precopy
+  starts while the guest runs and retries from the contiguous accepted-page
+  frontier rather than restarting the image, iterative dirty passes are the
+  embedder's convergence policy, terminal stop emits the final dirty bitmap
+  before exactly one memory-finish frame, then stopped CPU/device records
+  resume at the VM-074 object frontier, and capture/prepare/commit/retire/
+  abort advance only on their required evidence. Behavioral tests run the
+  streams into real memory/state receivers through prepare, commit and
+  retire; interruption tests prove initial-memory and stopped-state retries
+  occupy the exact next sequence without duplicating an accepted object, and
+  a benchmark shows repeated one-page dirty passes do not grow with pass
+  history. **Gaps:** this is still source-side composition over callbacks,
+  not a host-to-host migration: no machine backend supplies the evidence and
+  payload closures, no destination machine installs the opaque records, no
+  confidential connection or control protocol carries verification/fencing,
+  and TRFS placement is absent. No status change.
 - Folded at 14475 (VM-074; `tvmm` migration-state host tests run, 7
   passed), §24.4 live migration. The stopped-state stream can now resume
   after transport backpressure or reconnection from the destination's next
@@ -23517,27 +23564,6 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   and from every package decision file, recoverable only from history.
   This audit does not edit `docs/decisions.md`. No status change.
 
-- Recounted at 14430. Central `docs/decisions.md` has 2,507
-  decision-shaped rows and 2,503 distinct identifiers, against 2,483 and
-  2,479 at 14096. The duplicate identifier set remains the four
-  long-standing cases (`AR-045`, `EX-106`, `SY-001` and `SY-005`); 191 rows
-  are outside the simple three-cell shape by the audit's delimiter count,
-  and 125 distinct package decisions have no central row. Since 14096 the
-  central file added AA-081, AH-083, DV-136, DV-137, GP-077, IM-051,
-  IM-052, IP-091, IP-093, IP-094, LD-152, LD-153, LT-064, MM-234, MM-235,
-  NET-093, NET-094, OB-090, OB-091, OB-092, OB-098, OB-099, OB-100, PD-131,
-  PD-132, PR-056, ST-082, ST-083, TS-156 and VM-072. It removed AA-077,
-  AA-079, AX-071, FZ-042, UP-058 and UP-060. Comparing the file at each
-  decision-touching landing shows all six present at 14243 and absent at
-  14253, so the cutting change was 14253 (`LibTessera: create bounded
-  launch-info memory`). UP-058 and UP-060 survive in
-  `tarwin-update/decisions.md`; AA-077, AA-079, AX-071 and FZ-042 have no
-  row in any package decision file and are recoverable only from the
-  central file at 14243 or earlier. This reopens the row-loss defect round
-  95 described as substantially repaired. This audit does not edit
-  `docs/decisions.md`; repair is the implementation owner's work. No status
-  change.
-
 - Recounted at 14096. Central `docs/decisions.md` has 2,483
   decision-shaped rows and 2,479 distinct identifiers. The duplicate
   identifier set is again only the four long-standing cases (`AR-045`,
@@ -24094,7 +24120,7 @@ is the later reading.
 | 7798 | §7.5, §7.6, §29.3 steps 2 and 3, Appendix B | At a soft reboot the running kernel verifies the boot set and its kernel image as `tarboot` does at a boot, applies the image's relative relocations and chooses its virtual base and physical placement from fresh entropy (TW-049). §7.5 and §7.6 gave relocation and randomization to `tarboot` alone and §29.3, which has no `tarboot`, said "verifies it" of the boot set and named no one who admits, relocates or places the kernel image; `tarwin-update` implements the rule (UP-047, `admitSoftRebootKernel`, `placeSoftRebootKernel`), though no soft reboot that runs calls it yet (section 29) |
 | 9368 | §1.2, §4.2, §9.5, §10.4, §12.4, §13.9, §13.12, §22.1 to §22.4, §24.3, §25.4, §28.1, §34.1, §36.2, A.2, Appendix B; DeviceKit.md; Ember.md | The GPU API and its driver contract are KMetal's (Metal, the `MTL4Driver` protocols of `kios/KMetal/ARCHITECTURE.md`), not Ember's (TW-050; DeviceKit.md DK-D15), by direction of the project's owner. Tarwin.md: 18 references to Ember or to a section of `Ember.md` replaced by KMetal or by the rule itself; the entitlement prefix `tessera.ember.*` kept as the signed name; TW-036 and TW-048 left as written. DeviceKit.md: 13 references replaced. Ember.md: marked superseded at its head, text kept. The numbered roadmap chapters (`07-graphics.md`, `17-devicekit.md` and nine more) and `TarwinHosted.md` still name Ember and are not this audit's to change; HS-013 of `TarwinHosted.md` already says the same. Open question 45. |
 | 14508 | Appendix A.5, Appendix B | An `allocate` request names the file in `node` and the byte offset in `offset`; the input share is exactly twelve bytes, the length (u64 at 0) and the options (u32 at 8, the values of LibTessera's `AllocateOptions`); preallocation reserves backing without changing the file's length, a punched hole reads as zeros and frees what backed it, a zeroed range reads as zeros whether or not its backing is freed, and a server whose backing filesystem cannot perform an option answers unsupported rather than emulating it incorrectly (TW-053). Section 20.5 requires the same File semantics on server volumes and File.allocate has no caller-copies escape the way clone does, but A.5 named no operation for it, so the capability was impossible over the wire; `ServerNamespace` and the host-folder server implement the corrected text (ST-084) |
-| 14415 | Appendix A.5, Appendix B | A `rename` request carries its mode in the request's offset: 1 no-replace, 2 replace, 3 exchange, 0 invalid; replace displaces an existing destination file or symbolic link atomically, exchange swaps two existing file or link names' inode identities atomically, neither displaces a directory, a directory moves only to an absent destination, and a server whose backing filesystem cannot perform a mode answers unsupported rather than emulating it non-atomically (TW-052). A.5 named the operation and its shares but no mode: the host syscall's replace-on-existing was the wire's only semantics, exchange was impossible, and no-replace was a kernel pre-check a racing writer could defeat; `ServerNamespace` and the host-folder, FAT and exFAT servers implement the corrected text (ST-083) |
+| 14274 | Appendix A.5, Appendix B | A `rename` request carries its mode in the request's offset: 1 no-replace, 2 replace, 3 exchange, 0 invalid; replace displaces an existing destination file or symbolic link atomically, exchange swaps two existing file or link names' inode identities atomically, neither displaces a directory, a directory moves only to an absent destination, and a server whose backing filesystem cannot perform a mode answers unsupported rather than emulating it non-atomically (TW-052). A.5 named the operation and its shares but no mode: the host syscall's replace-on-existing was the wire's only semantics, exchange was impossible, and no-replace was a kernel pre-check a racing writer could defeat; `ServerNamespace` and the host-folder, FAT and exFAT servers implement the corrected text (ST-083) |
 | 9663 | Appendix A.1 offset 56, Appendix B | The framebuffer description is a linear aperture of 32-bit pixels: stride in pixels, format 0 (red in the low byte) or 1 (blue), a base of 0 for none; `tarboot` describes a display only in that layout (TW-051, decision BO-082; open question 42) |
 
 ## Open questions about the specification

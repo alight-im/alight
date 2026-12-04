@@ -11,6 +11,7 @@ records the exact stage each boot stops at.
     bash ./run.sh --only=shootdown-probe aarch64   # one configuration, with its prerequisites
     bash ./validate-section6.sh <work>             # the whole section 6 validation matrix
     bash ./validate-section6.sh <work> --print-plan --only=handoff x64
+    bash ./check-composition-boundaries.sh <work>  # bootless kernel-artifact boundary check
 
 `--only` may be repeated or take a comma-separated list. A selected boot
 still builds what it depends on (the signed W0 set for the guest boots, the
@@ -29,6 +30,17 @@ meet section 5.1.
 `run.sh` fails when a boot stops anywhere other than its recorded boundary:
 earlier is a regression, later means the record is out of date and is
 rewritten with `--record` in the same request as the change that moved it.
+
+`check-composition-boundaries.sh` is the bootless artifact half of that
+freshness check. It composes the base kernel and every probe variant for the
+selected architectures and compares only the direct-kernel ledger entries
+whose artifact fact that composition decides. It does not infer a new boot
+boundary: when a kernel that was unbuildable now composes, the check fails
+until the QEMU boot is run and the new boundary recorded. Chains through
+tarboot are outside this check because their boundaries also depend on the
+boot set and tarboot image. Its composition objects and evaluator live in
+`TARWIN_E2E_TOOLS` when a containing validation run sets one, so the run does
+not compile the same kernel twice.
 
 `validate-section6.sh` is the one-command matrix for the whole boot section.
 It snapshots the tree once, then runs the boundary boots above, the handoff

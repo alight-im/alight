@@ -143,3 +143,31 @@ private func withBuddy<R>(
   }
   #expect(outcome == true)
 }
+
+@Test func bootReserveSizingKeepsOrdinaryMemoryAndServesContiguousAllocation() {
+  #expect(bootContiguousReserveLeafCount(arenaCount: 0) == 0)
+  #expect(bootContiguousReserveLeafCount(arenaCount: 1) == 0)
+  var arenaStorage = (0..<32).map { index in
+    makeArena(0x100000 + UInt64(index) * 0x40000, pageSize: 4096, usable: .max)
+  }
+  let arenaCount = arenaStorage.count
+  let outcome: Bool? = withBuddy(arenas: &arenaStorage, cpuCount: 2) { buddy in
+    let reserveCount = bootContiguousReserveLeafCount(arenaCount: arenaCount)
+    guard reserveCount > 0, reserveCount < arenaCount else { return false }
+    let firstReserve = arenaCount - reserveCount
+    for arena in 0..<arenaCount {
+      let use: ArenaUse = arena >= firstReserve ? .contiguousReserve : .ordinary
+      guard buddy.assign(arena, cpu: arena % 2, use: use) else { return false }
+    }
+    let ordinary = buddy.allocate(cpu: 0, order: 6)
+    let contiguous = buddy.allocateContiguous(cpu: 0, order: 6)
+    guard ordinary.ok, contiguous.ok else { return false }
+    let reserveBase = UInt64(firstReserve) * 0x40000 + 0x100000
+    guard ordinary.address < reserveBase, contiguous.address >= reserveBase else { return false }
+    guard buddy.free(address: ordinary.address, order: 6),
+      buddy.free(address: contiguous.address, order: 6)
+    else { return false }
+    return true
+  }
+  #expect(outcome == true)
+}

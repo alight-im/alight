@@ -178,6 +178,14 @@ final class MemoryServer {
         for index in start..<end { node.bytes[index] = 0 }
       }
       return (.ok, [], nil)
+    case .clone:
+      // Destination in `node`, source in `other`: the exact bytes, shared
+      // or not being invisible inside memory.
+      guard node.type == .file, let source = nodes[r.other], source.type == .file,
+        r.input == 0, r.output == 0
+      else { return (.invalid, [], nil) }
+      node.bytes = source.bytes
+      return (.ok, [], nil)
     case .flush, .sync:
       syncs += 1
       return (.ok, [], nil)

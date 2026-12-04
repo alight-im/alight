@@ -91,6 +91,35 @@ final class KernelProtectedDataBenchmarks: XCTestCase {
     return cost
   }
 
+  /// Nanoseconds for `operations` whole-page clears in a protected
+  /// translation-table region of `pages` pages. Each clear uses the last
+  /// page: reaching it must be index arithmetic, never a scan of the region.
+  private func pageTableClearCost(pages: Int, operations: Int) throws -> UInt64 {
+    let fixture = try XCTUnwrap(Fixture(pageTablePages: pages))
+    let data = fixture.data
+    var cost: UInt64 = 0
+    fixture.port.run(cpu: 0) {
+      cost = best(5) {
+        for _ in 0..<operations {
+          guard data.clearProtectedPageTablePage(pages - 1) == .written
+          else { return XCTFail("page-table clear refused") }
+        }
+      }
+    }
+    return cost
+  }
+
+  func testPageTableClearCostDoesNotGrowWithTheRegion() throws {
+    let operations = 200
+    _ = try pageTableClearCost(pages: 2, operations: operations)
+    let small = try pageTableClearCost(pages: 2, operations: operations)
+    let large = try pageTableClearCost(pages: 256, operations: operations)
+    print(
+      "kernel protected page-table clears, \(operations) pages:",
+      "\(small) ns in 2 pages, \(large) ns in 256")
+    XCTAssertLessThan(large, small * 6 + 1_000_000)
+  }
+
   func testPageTableWriteCostDoesNotGrowWithTheRegion() throws {
     let operations = 1_000
     _ = try pageTableWriteCost(pages: 2, operations: operations)

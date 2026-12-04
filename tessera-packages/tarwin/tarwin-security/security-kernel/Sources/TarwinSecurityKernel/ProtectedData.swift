@@ -380,6 +380,52 @@ public struct KernelProtectedData<Port: ProtectedMemoryPort>: @unchecked Sendabl
     return outcome
   }
 
+  /// Clear one protected translation-table page. `page` counts pages from
+  /// the first page of the protected page-table region. The whole page is
+  /// zeroed through one open of its per-CPU writable alias; doing the same
+  /// initialization as hundreds of independent entry writes would serialize
+  /// table creation on the gate without adding validation, since zero is a
+  /// non-present entry on every Tarwin architecture.
+  ///
+  /// The memory manager calls this only before it publishes a table page to
+  /// hardware. Clearing a linked table is not atomic at entry granularity;
+  /// ownership and publication ordering belong to memory management, while
+  /// this gate guarantees that every store reaches only the named protected
+  /// page. Invalid page indexes and gate failures write nothing or report
+  /// the gate's failure; a store failure can leave part of a not-yet-linked
+  /// page cleared, which its owner then must not publish.
+  public func clearProtectedPageTablePage(_ page: Int) -> GatedWriteOutcome {
+    guard port.pageWordCount > 0, layout.pageTableWordCount % port.pageWordCount == 0
+    else { return .invalid }
+    let pageCount = layout.pageTableWordCount / port.pageWordCount
+    guard page >= 0, page < pageCount else { return .invalid }
+    let safePage = speculationSafeIndex(page, bound: pageCount)
+    let firstWord = safePage * port.pageWordCount
+    let interrupts = port.maskInterrupts()
+    guard let cpu = port.currentCPU(), cpu >= 0, cpu < writers.count else {
+      port.restoreInterrupts(interrupts)
+      return .aliasOpenFailed
+    }
+    guard !aliasLeftOpen else {
+      port.restoreInterrupts(interrupts)
+      return .aliasCloseFailed
+    }
+    let outcome = writers[cpu].write(
+      validate: { true },
+      maskInterrupts: { pageTablePages.maskInterrupts() },
+      openAlias: { pageTablePages.openAlias(forWord: firstWord) },
+      writeBytes: {
+        for word in firstWord..<(firstWord + port.pageWordCount) {
+          if !pageTablePages.store(word, 0) { return false }
+        }
+        return true
+      },
+      closeAlias: { pageTablePages.closeAlias() },
+      unmaskInterrupts: { pageTablePages.unmaskInterrupts($0) })
+    if !aliasLeftOpen { port.restoreInterrupts(interrupts) }
+    return outcome
+  }
+
   // MARK: Rights of resources
 
   public var resourcesSealed: Bool { resources.isSealed(pages: resourcePages) }

@@ -381,6 +381,21 @@ extension ServerVolume {
     return allocate(file.object, at: offset, length: length, options: options).map { error($0) }
   }
 
+  /// `File.clone` on a server volume (decision ST-085): the wire's clone,
+  /// after the TRFS rule — the destination may be written, the source may
+  /// be read, and the two are never one node.
+  public mutating func cloneFile(
+    destination: TrfsFileCapability, source: TrfsFileCapability, limit: UInt64
+  ) -> TrfsNamespaceError? {
+    if let error = rules.valid(file: destination) { return error }
+    if let error = rules.valid(file: source) { return error }
+    guard destination.rights & TrfsRights.write != 0,
+      source.rights & TrfsRights.read != 0
+    else { return .accessDenied }
+    guard destination.object != source.object else { return .invalidArgument }
+    return clone(into: destination.object, from: source.object).map { error($0) }
+  }
+
   public mutating func fileInfo(file: TrfsFileCapability)
     -> Result<TrfsFileInfo, TrfsNamespaceError>
   {

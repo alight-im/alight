@@ -310,7 +310,7 @@ extension KernelFileContext: FileIoContext {
       return FileAnswer()
     }
     if let reservation = reservation.take() {
-      let answer = unsafe ran ?? context.serverControl(number, words, found)
+      let answer = unsafe ran ?? context.serverControl(number, words, found, source: source)
       complete(reservation, answer ?? .failed(FileCode.invalidHandle))
     }
     return .submitted
