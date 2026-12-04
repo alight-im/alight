@@ -85,12 +85,14 @@ private func hz(_ value: UInt64) -> TreeNode.Value {
 
 private func point(
   _ frequency: UInt64, microvolts: [UInt32]? = nil, microwatts: [UInt32]? = nil,
-  latency: UInt32? = nil, turbo: Bool = false, suspend: Bool = false, status: String? = nil
+  latency: UInt32? = nil, level: UInt32? = nil, turbo: Bool = false, suspend: Bool = false,
+  status: String? = nil
 ) -> TreeNode {
   var properties: [(String, TreeNode.Value)] = [("opp-hz", hz(frequency))]
   if let microvolts { properties.append(("opp-microvolt", .cells(microvolts))) }
   if let microwatts { properties.append(("opp-microwatt", .cells(microwatts))) }
   if let latency { properties.append(("clock-latency-ns", .cells([latency]))) }
+  if let level { properties.append(("opp-level", .cells([level]))) }
   if turbo { properties.append(("turbo-mode", .empty)) }
   if suspend { properties.append(("opp-suspend", .empty)) }
   if let status { properties.append(("status", .text(status))) }
@@ -155,14 +157,17 @@ final class DeviceTreeOperatingPointTests: XCTestCase {
         + (0..<4).map { cpu(0x100 + UInt64($0), table: [11], coefficient: 450, capacity: 1_024) },
       before: [
         table("opp-table-little", handle: 10, [2, 0, 1].map {
-          point(littleHz[$0], microvolts: [littleVolts[$0]], latency: 50_000)
+          point(
+            littleHz[$0], microvolts: [littleVolts[$0]], latency: 50_000,
+            level: UInt32($0 + 1))
         })
       ],
       after: [
         TreeNode("soc", [("compatible", .text("simple-bus"))], [
           table("opp-table-big", handle: 11, (0..<4).map {
-            point(bigHz[$0], microvolts: [900_000, 850_000, 950_000], microwatts: [bigWatts[$0]],
-              turbo: $0 == 3, suspend: $0 == 0)
+            point(
+              bigHz[$0], microvolts: [900_000, 850_000, 950_000], microwatts: [bigWatts[$0]],
+              level: UInt32(0x20 + $0), turbo: $0 == 3, suspend: $0 == 0)
           })
         ])
       ])
@@ -198,6 +203,8 @@ final class DeviceTreeOperatingPointTests: XCTestCase {
     let little = decoded.points(cpu: 0)
     XCTAssertEqual(little.map(\.transitionLatencyNS), [50_000, 50_000, 50_000])
     XCTAssertEqual(little.map(\.statedMicrowatts), [0, 0, 0])
+    XCTAssertEqual(little.map(\.performanceLevel), [1, 2, 3])
+    XCTAssertEqual(big.map(\.performanceLevel), [0x20, 0x21, 0x22, 0x23])
   }
 
   /// Parity with the scheduler's exact form of the binding's dynamic power:
@@ -349,6 +356,14 @@ final class DeviceTreeOperatingPointTests: XCTestCase {
     refused([point(0, microwatts: [5])], .malformedTable)
     // A node with no rate (a performance-level table).
     refused([TreeNode("opp-1", [("opp-level", .cells([3]))])], .malformedTable)
+    // A performance level is exactly one cell, stated once.
+    refused(
+      [TreeNode("opp-1", [("opp-hz", hz(1_000_000)), ("opp-level", .cells([1, 2]))])],
+      .malformedTable)
+    refused(
+      [TreeNode("opp-1", [
+        ("opp-hz", hz(1_000_000)), ("opp-level", .cells([1])), ("opp-level", .cells([1])),
+      ])], .malformedTable)
     // Zero or ragged electrical values.
     refused([point(1_000_000, microwatts: [0])], .malformedTable)
     refused([point(1_000_000, microvolts: [0])], .malformedTable)
@@ -393,6 +408,74 @@ final class DeviceTreeOperatingPointTests: XCTestCase {
     XCTAssertNil(
       decode(blob, hardwareIDs: phoneIDs, tableCapacity: 2, pointCapacity: 7, energyCapacity: 7)
         .failure)
+  }
+
+  func testOperatingLevelsBecomeActuatorControlPoints() throws {
+    let decoded = try decode(phone(), hardwareIDs: phoneIDs).get()
+    let operating = decoded.points(cpu: 0)
+    let built = UnsafeMutableBufferPointer<FrequencyControlPoint>.allocate(
+      capacity: operating.count)
+    defer { built.deallocate() }
+    let written = operating.withUnsafeBufferPointer {
+      deviceTreeFrequencyControlPoints($0, into: built)
+    }
+    XCTAssertEqual(
+      (0..<(written ?? 0)).map { built[$0] },
+      operating.enumerated().map { index, point in
+        FrequencyControlPoint(
+          hz: point.frequencyHz, control: UInt64(index + 1),
+          transitionNanoseconds: UInt64(point.transitionLatencyNS))
+      })
+  }
+
+  func testFrequencyControlPointsRefuseAMissingLevelBeforeWriting() throws {
+    let decoded = try decode(phone(), hardwareIDs: phoneIDs).get()
+    var operating = decoded.points(cpu: 0)
+    operating[1].performanceLevel = nil
+    let built = UnsafeMutableBufferPointer<FrequencyControlPoint>.allocate(
+      capacity: operating.count)
+    built.initialize(
+      repeating: FrequencyControlPoint(hz: .max, control: .max, transitionNanoseconds: .max))
+    defer {
+      built.deinitialize(count: operating.count)
+      built.deallocate()
+    }
+    let written = operating.withUnsafeBufferPointer {
+      deviceTreeFrequencyControlPoints($0, into: built)
+    }
+    XCTAssertEqual(
+      [written == nil, built[0].hz == .max, built[operating.count - 1].hz == .max],
+      [true, true, true])
+  }
+
+  func testFrequencyControlPointConversionCostIsLinear() throws {
+    func nanosecondsPerPoint(_ count: Int) -> Double {
+      var operating = [DeviceTreeOperatingPoint](repeating: DeviceTreeOperatingPoint(), count: count)
+      for index in operating.indices {
+        operating[index].frequencyHz = UInt64(index + 1) * 1_000_000
+        operating[index].performanceLevel = UInt32(index + 1)
+      }
+      let built = UnsafeMutableBufferPointer<FrequencyControlPoint>.allocate(capacity: count)
+      defer { built.deallocate() }
+      var best = Double.infinity
+      for _ in 0..<8 {
+        var start = timespec()
+        var end = timespec()
+        clock_gettime(CLOCK_MONOTONIC, &start)
+        let written = operating.withUnsafeBufferPointer {
+          deviceTreeFrequencyControlPoints($0, into: built)
+        }
+        clock_gettime(CLOCK_MONOTONIC, &end)
+        guard written == count else { return .infinity }
+        let elapsed = Double(end.tv_sec - start.tv_sec) * 1e9 + Double(end.tv_nsec - start.tv_nsec)
+        best = min(best, elapsed / Double(count))
+      }
+      return best
+    }
+    let small = nanosecondsPerPoint(256)
+    let large = nanosecondsPerPoint(4_096)
+    print("devicetree frequency control conversion: \(small) ns/point at 256, \(large) at 4,096")
+    XCTAssertLessThan(large, max(small, 1) * 4)
   }
 
   /// The decoded tables are what the scheduler's firmware model takes: the

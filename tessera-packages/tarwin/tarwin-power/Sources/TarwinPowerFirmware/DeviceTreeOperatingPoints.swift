@@ -36,6 +36,9 @@ public struct DeviceTreeOperatingPoint: Equatable, Sendable {
   public var turbo = false
   /// `opp-suspend`: the point firmware wants in force across a suspend.
   public var suspend = false
+  /// `opp-level`: the performance level that asks firmware-controlled
+  /// frequency hardware for this point; nil when the node does not state one.
+  public var performanceLevel: UInt32?
 
   public init() {}
 }
@@ -292,6 +295,35 @@ public func deviceTreeSchedulerPowerStates(
   return energy.count
 }
 
+/// One CPU's operating points as the actuator's control points, using each
+/// node's `opp-level` as the value that requests it. The level is the control
+/// a firmware performance interface takes; the frequency remains the value the
+/// scheduler and thermal policy know. Returns how many leading elements of
+/// `points` were initialized, or nil when `points` is too small, the input is
+/// not strictly ascending in frequency, or a point states no level. Nothing is
+/// written on failure.
+public func deviceTreeFrequencyControlPoints(
+  _ operating: UnsafeBufferPointer<DeviceTreeOperatingPoint>,
+  into points: UnsafeMutableBufferPointer<FrequencyControlPoint>
+) -> Int? {
+  guard operating.count <= points.count else { return nil }
+  var previousFrequency: UInt64 = 0
+  for point in operating {
+    guard point.frequencyHz > previousFrequency, point.performanceLevel != nil else { return nil }
+    previousFrequency = point.frequencyHz
+  }
+  for index in operating.indices {
+    let point = operating[index]
+    guard let level = point.performanceLevel else { return nil }
+    points.initializeElement(
+      at: index,
+      to: FrequencyControlPoint(
+        hz: point.frequencyHz, control: UInt64(level),
+        transitionNanoseconds: UInt64(point.transitionLatencyNS)))
+  }
+  return operating.count
+}
+
 /// The energy slice of a table for one coefficient: the slice last written
 /// for it when the coefficient is the same or plays no part, otherwise a new
 /// one after the points already written. Nil when `energyPoints` is full.
@@ -336,6 +368,7 @@ private struct PendingOperatingPoint {
   var sawVoltage = false
   var sawPower = false
   var sawLatency = false
+  var sawLevel = false
   var sawStatus = false
   var enabled = true
 }
@@ -447,6 +480,12 @@ private func readOperatingTables<Tree: ByteSource>(
         }
         node.sawLatency = true
         node.point.transitionLatencyNS = value
+      } else if named("opp-level") {
+        guard !node.sawLevel, item.valueLength == 4 else {
+          return .failure(.malformedTable)
+        }
+        node.sawLevel = true
+        node.point.performanceLevel = treeCell(tree, at: item.valueAt)
       } else if named("turbo-mode") {
         good = !node.point.turbo && item.valueLength == 0
         node.point.turbo = true
