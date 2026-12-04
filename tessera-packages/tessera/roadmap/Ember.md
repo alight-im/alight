@@ -4,7 +4,8 @@
 > (`kios/KMetal`), and the GPU driver contract is KMetal's `MTL4Driver`
 > protocols (`kios/KMetal/ARCHITECTURE.md`), not this document
 > (Tarwin.md TW-050, DeviceKit.md DK-D15, TarwinHosted.md HS-013).
-> Nothing below is normative for Tarwin or DeviceKit any longer; the
+> Tarwin.md section 22 states the Tarwin-side driver contract those
+> protocols compose. Nothing below is normative for Tarwin or DeviceKit any longer; the
 > text is kept as the record of what the packages written against it
 > implemented.
 

@@ -24,7 +24,7 @@ private func withBuffers(
   }
 }
 
-/// Buffers of a driver-managed GPU address space (Ember.md sections 3, 5,
+/// Buffers of a driver-managed GPU address space (Tarwin.md section 22,
 /// 7, 8 and 9; Tarwin.md section 22.1 rule 3).
 final class KMetalBufferTests: XCTestCase {
   func testEveryBufferHasItsOwnAddressesInTheSpace() {

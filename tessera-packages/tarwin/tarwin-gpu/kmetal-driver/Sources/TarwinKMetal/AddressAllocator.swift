@@ -33,7 +33,7 @@ public struct KMetalAddressHolder: Equatable {
 
 /// The driver's allocator of one driver-managed GPU address space (Tarwin.md
 /// section 22.1 rule 3: "a KMetal allocation's GPU address comes from the
-/// driver's allocator"; Ember.md sections 8 and 29.3).
+/// driver's allocator"; Tarwin.md section 22).
 ///
 /// The space is the range the kernel reserved for it in the client's GPU
 /// region (`DeviceSlot.reserveAddresses`), or any range the driver's device
@@ -45,7 +45,7 @@ public struct KMetalAddressHolder: Equatable {
 ///
 /// An address is reused only after the translation that stood there is
 /// gone: `free` asks the driver, and keeps the range when the device or its
-/// IOMMU may still hold the old translation (Ember.md section 8: "hardware
+/// IOMMU may still hold the old translation (Tarwin.md section 22.7: "hardware
 /// invalidation is complete before that translation leaves the table").
 ///
 /// Allocated ranges form an AVL tree keyed by address over the caller's
@@ -164,8 +164,8 @@ public struct KMetalAddressAllocator: ~Copyable {
   /// The base of the one live allocation that holds all of
   /// `address ..< address + bytes`; nil when the range is empty, wraps,
   /// leaves its allocation or touches a free address. A driver validates
-  /// every GPU address a command names with it before execution (Ember.md
-  /// section 8).
+  /// every GPU address a command names with it before execution (Tarwin.md
+  /// section 22.7).
   public func allocation(holding address: UInt64, bytes length: UInt64) -> UInt64? {
     holder(of: address, bytes: length)?.base
   }

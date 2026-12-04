@@ -7,24 +7,23 @@ through its `Kernel/Tarwin/` adapter, and these modules are what such an
 adapter is written against. Nothing here imports a Kios framework: the
 dependency runs from KMetal to this package, never back.
 
-The rules of the contract are still stated in `tessera/roadmap/Ember.md`,
-under the name this package had before GP-062 (`ember`, types `Ember…`); the
-section numbers below are that document's.
+The Tarwin-side rules of the contract are stated in Tarwin.md section 22;
+KMetal's API and `MTL4Driver` protocols are stated in `kios/KMetal`.
 
 ## What is here
 
-- `TarwinKMetal`: contexts and epochs (section 4), textures with drain-gated
-  destruction (sections 3 and 9), shared events as timelines that advance
-  only on exact completion or failure (sections 11 and 12), and serial
-  presentation queues with work-interval deadlines and separate GPU
-  completion and compositor release (sections 13, 14 and 21). API-visible
-  state is validated before anything is encoded (section 5). The target has
-  no dependencies, allocates nothing after setup and compiles for Embedded
-  Swift. It also holds the driver's allocator of a GPU address space and
-  the buffers placed in one (section 8 and 9; see below).
+- `TarwinKMetal`: contexts and epochs (Tarwin.md section 22.6), textures
+  with drain-gated destruction (sections 22.6 and 22.7), shared events as
+  timelines that advance only on exact completion or failure (section
+  22.9), and serial presentation queues with work-interval deadlines and
+  separate GPU completion and compositor release (sections 22.8 and 22.9).
+  API-visible state is validated before anything is encoded (section 22.5).
+  The target has no dependencies, allocates nothing after setup and compiles
+  for Embedded Swift. It also holds the driver's allocator of a GPU address
+  space and the buffers placed in one (section 22.7; see below).
 - `TarwinKMetalTvGpu`: the `tessera.tvgpu` family backend. It encodes
-  MosaicDisplay version 1 commands over the user-mode queue pair of section
-  29.4 through the guest driver's transport in `tarwin/drivers/tvgpu`.
+  MosaicDisplay version 1 commands over the user-mode queue pair of Tarwin.md
+  section 22.8 through the guest driver's transport in `tarwin/drivers/tvgpu`.
 
 Command buffers, pipelines, compute, video sessions and capture are not
 implemented here; buffers exist (below) but no encoder names them yet, and no KMetal family in `kios/KMetal` uses these
@@ -49,7 +48,7 @@ sh check-embedded.sh
 
 ## Exported shared events
 
-A queue's shared event can be exported as a Tarwin fence (Ember.md sections 11 and 12, decision GP-061). Wrap the family backend in `KMetalExportedPresentation(base:fence:value:)` and make the queue with `KMetalPresentationQueue(context:exporting:)`: the event starts at the value the fence holds, and each time it advances, for the completion or the failure of exactly the work that was given that point, the queue calls the backend's `eventAdvanced(to:)` and the wrapper signals the fence. Submitting, a full ring, an empty poll and the compositor's release do not. A fence that refuses a signal is not signaled again (`fenceLost`).
+A queue's shared event can be exported as a Tarwin fence (Tarwin.md section 22.9, decision GP-061). Wrap the family backend in `KMetalExportedPresentation(base:fence:value:)` and make the queue with `KMetalPresentationQueue(context:exporting:)`: the event starts at the value the fence holds, and each time it advances, for the completion or the failure of exactly the work that was given that point, the queue calls the backend's `eventAdvanced(to:)` and the wrapper signals the fence. Submitting, a full ring, an empty poll and the compositor's release do not. A fence that refuses a signal is not signaled again (`fenceLost`).
 
 `tarwin-fence/` is the package `TarwinKMetalFence`: `KMetalTarwinFence` makes the fence with `Fence.create` over a word of memory the driver shares with its device, signals it with `Fence.signal`, and exports it with reduced rights through `Handle.duplicate`. Run `nice -n 10 swift test -j 2 --filter KMetalExportedEventTests` here, `--filter KMetalTarwinFenceTests` in `tarwin-fence/`, and `--filter ExportedEventTests` in `tarwin/tarwin-gpu/gpu-kernel/` for the same queue against the kernel's fence space.
 
@@ -57,6 +56,6 @@ A queue's shared event can be exported as a Tarwin fence (Ember.md sections 11 a
 
 `KMetalAddressAllocator` is the driver's allocator of one driver-managed GPU address space (Tarwin.md section 22.1 rule 3, decision GP-065): lowest fit over a fixed range and granule, an address reused only after the driver says the old translation is gone, and `holder(of:bytes:)` to find the one live allocation, and the owner it was made for, that holds a whole range. `tarwin-address/` (`TarwinKMetalAddress`) runs it over the range the kernel reserved for the space with `DeviceSlot.reserveAddresses`.
 
-`KMetalBufferTable` is the buffers of one such space (Ember.md sections 3, 5, 7, 8 and 9; decision GP-066). A buffer is a linear byte range with the device's access to it (read, write, execute; never write and execute together) and a GPU address from the allocator. A command's range is validated as buffer, offset and length (`range(of:…)`) or as GPU address and length (`range(at:…)`): only a nonempty range inside one open buffer of the asking context's epoch, with access the buffer has, resolves. `close` ends the reference at once and answers `draining` until submitted work that names the buffer completed (`beginUse`/`endUse`), its CPU and DMA mappings drained and its translation left the device and the IOMMU; then the addresses return to the space. On Tarwin, hand the table the allocator with `KMetalTarwinAddressSpace.withAllocator`.
+`KMetalBufferTable` is the buffers of one such space (Tarwin.md sections 22.5, 22.6 and 22.7; decision GP-066). A buffer is a linear byte range with the device's access to it (read, write, execute; never write and execute together) and a GPU address from the allocator. A command's range is validated as buffer, offset and length (`range(of:…)`) or as GPU address and length (`range(at:…)`): only a nonempty range inside one open buffer of the asking context's epoch, with access the buffer has, resolves. `close` ends the reference at once and answers `draining` until submitted work that names the buffer completed (`beginUse`/`endUse`), its CPU and DMA mappings drained and its translation left the device and the IOMMU; then the addresses return to the space. On Tarwin, hand the table the allocator with `KMetalTarwinAddressSpace.withAllocator`.
 
 Run `nice -n 10 swift test -j 2 --filter "KMetalBuffer|KMetalAddressAllocator"` here and `--filter KMetalTarwinAddressSpaceTests` in `tarwin-address/`.

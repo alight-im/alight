@@ -5,7 +5,7 @@ public enum KMetalTimelineOutcome: Equatable {
   case failed
 }
 
-/// The client's view of one shared event (Ember.md sections 11 and 12): a
+/// The client's view of one shared event (Tarwin.md section 22): a
 /// 64-bit value that only advances. Work is given the next point when it is
 /// submitted; the value reaches that point only when exactly that work
 /// completed or failed. Submitting, encoding and ringing a doorbell never
@@ -46,7 +46,7 @@ public struct KMetalSharedEvent {
   }
 
   /// A failed point still advances the value: no waiter is left
-  /// indeterminate (Ember.md section 11).
+  /// indeterminate (Tarwin.md section 22).
   internal mutating func fail(_ point: UInt64) -> Bool {
     guard point > value, point <= reserved else { return false }
     value = point
@@ -60,8 +60,7 @@ public struct KMetalSharedEvent {
   }
 }
 
-/// The Tarwin fence an exported shared event is (Ember.md sections 11 and
-/// 12; Tarwin section 22.2). Its timeline is the event's: the driver's
+/// The Tarwin fence an exported shared event is (Tarwin.md sections 22.2 and 22.9). Its timeline is the event's: the driver's
 /// completion handling signals it with the event's value, the kernel writes
 /// that value where CPUs and devices read it and then wakes the waiters it
 /// satisfies.

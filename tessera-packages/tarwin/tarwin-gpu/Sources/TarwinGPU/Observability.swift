@@ -1,6 +1,6 @@
 import TarwinObject
 
-/// Whose activity a counter session can observe (Ember.md section 17).
+/// Whose activity a counter session can observe (Tarwin.md section 22).
 public enum GpuCounterScope: Equatable {
   /// Only the session's own context, where the hardware attributes the
   /// counters to that context in isolation.
@@ -56,8 +56,8 @@ public struct GpuCounterProof: Equatable {
   public let sets: UInt64
 }
 
-/// Admission of performance-counter and profiling-stream access (Ember.md
-/// sections 17, 29.6 and 32). Counters are device resources: a session exists
+/// Admission of performance-counter and profiling-stream access (Tarwin.md
+/// sections 22.6 and 22.10). Counters are device resources: a session exists
 /// only for a live context whose process currently holds the performance
 /// entitlement, and is scoped to that context only for sets the hardware
 /// attributes in isolation. A request the hardware cannot isolate is refused,
@@ -208,7 +208,7 @@ public enum GpuBuildKind: Equatable {
   case development
 }
 
-/// One thing a frame capture can record (Ember.md section 18).
+/// One thing a frame capture can record (Tarwin.md section 22).
 public enum GpuCaptureItem: Equatable {
   /// An API command of `context`.
   case command(process: ProcessKey, context: UInt64)
@@ -226,7 +226,7 @@ public enum GpuInspector: Equatable {
   case tool(target: ProcessKey, rights: UInt64)
 }
 
-/// The capture and debugging rules of Ember.md section 18.
+/// The capture and debugging rules of Tarwin.md section 22.
 public enum GpuInspection {
   /// A frame capture of `context` records that context's own API commands
   /// and object metadata. It records an object's bytes only when the object

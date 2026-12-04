@@ -4,6 +4,23 @@ import TarwinProcessKeys
 import TarwinRandomCore
 import XCTest
 
+private func signerTestPrimitive(
+  _ keys: UnsafePointer<UInt64>, _ target: UInt64, _ modifier: UInt64
+) -> UInt64 {
+  return (UInt64(UInt(bitPattern: keys)) ^ target ^ modifier) | 1
+}
+
+private func signerTestEpoch(
+  _ state: UnsafeRawPointer, _ tag: UnsafeMutablePointer<UInt64>,
+  _ low: UnsafeMutablePointer<UInt64>, _ high: UnsafeMutablePointer<UInt64>
+) -> UInt8 {
+  let wire = state.assumingMemoryBound(to: ArmProcessEpochWire.self).pointee
+  tag.pointee = wire.tag
+  low.pointee = wire.low
+  high.pointee = wire.high
+  return 1
+}
+
 private func withChild(
   _ ids: borrowing KoidSource, _ tree: borrowing JobTree, _ root: UInt64,
   _ body: (inout ProcessExecution) -> Void
@@ -240,4 +257,82 @@ final class ProcessKeyTests: XCTestCase {
       }
     }
   }
+
+  func testProcessKeySignerUsesOnlyTheOwningLiveBank() {
+    let ids = KoidSource()
+    let job = ObjectHeader(source: ids, ownerJob: 0, kind: TarwinKind.job, maximumRights: 0)!
+    var nodes = [JobNode()]
+    var members = [JobMember()]
+    let limits = JobLimits(
+      processes: 1, threadsPerProcess: 2, handlesPerProcess: 4, footprint: 4096, cpuShare: 1,
+      maxQos: 1, jetsamBand: 1, ioRank: 1, entitlements: 0, denials: 0, killOnClose: false)
+    nodes.withUnsafeMutableBufferPointer { jobs in
+      members.withUnsafeMutableBufferPointer { slots in
+        let tree = JobTree(jobs: jobs, members: slots, root: job, limits: limits)!
+        let root: UInt64 = 0x4000
+        withUnsafePointer(to: tree) { treePointer in
+          withChild(ids, tree, root) { child in
+            var storage = [UInt64](repeating: 0, count: 10)
+            storage.withUnsafeMutableBufferPointer { bank in
+              [UInt8](0..<96).withUnsafeBytes { seed in
+                let sample = UnsafeRawBufferPointer(rebasing: seed[64...])
+                var rng = KernelRandom(
+                  policy: .certified, bootSeed: .init(rebasing: seed[..<64]), hardware: sample,
+                  source: .physicalHardware, generation: .physical)!
+                guard
+                  let keys = ArmProcessKeys(
+                    child: &child, root: root, tree: tree, storage: bank, random: &rng,
+                    generation: .physical)
+                else { return XCTFail() }
+                withUnsafePointer(to: child) { childPointer in
+                  withUnsafePointer(to: keys) { keysPointer in
+                    var wire = ArmProcessEpochWire(tag: 1)
+                    withUnsafeMutablePointer(to: &wire) { wirePointer in
+                      var signerContext = ArmProcessSignerContext(
+                        keys: UnsafeRawPointer(keysPointer),
+                        child: UnsafeRawPointer(childPointer),
+                        tree: UnsafeRawPointer(treePointer), root: root,
+                        epochState: UnsafeRawPointer(wirePointer),
+                        epochReader: signerTestEpoch,
+                        signPrimitive: signerTestPrimitive)
+                      var wrongRootContext = ArmProcessSignerContext(
+                        keys: UnsafeRawPointer(keysPointer),
+                        child: UnsafeRawPointer(childPointer),
+                        tree: UnsafeRawPointer(treePointer), root: root + 1,
+                        epochState: UnsafeRawPointer(wirePointer),
+                        epochReader: signerTestEpoch,
+                        signPrimitive: signerTestPrimitive)
+                      withUnsafePointer(to: &wrongRootContext) { wrongRootPointer in
+                        var wrongRootSigner = ArmProcessKeySigner(context: wrongRootPointer)
+                        XCTAssertNil(wrongRootSigner.sign(target: 0x1_0000_1000, modifier: 0x2200))
+                      }
+                      withUnsafePointer(to: &signerContext) { contextPointer in
+                        var signer = ArmProcessKeySigner(context: contextPointer)
+                        let target: UInt64 = 0x1_0000_1000
+                        let modifier: UInt64 = 0x2200
+                        XCTAssertEqual(
+                          signer.sign(target: target, modifier: modifier),
+                          (UInt64(UInt(bitPattern: bank.baseAddress!)) ^ target ^ modifier) | 1)
+                        XCTAssertNil(signer.sign(target: 0, modifier: modifier))
+                        wirePointer.pointee.tag = 0
+                        XCTAssertNil(signer.sign(target: target, modifier: modifier))
+                        wirePointer.pointee.tag = 1
+                        // A mismatched machine epoch is restore evidence: it retires
+                        // the bank rather than letting a later matching answer reuse it.
+                        XCTAssertNil(signer.sign(target: target, modifier: modifier))
+                        XCTAssertEqual(signer.signatures, 4)
+                        keys.retire()
+                        XCTAssertNil(signer.sign(target: target, modifier: modifier))
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
 }

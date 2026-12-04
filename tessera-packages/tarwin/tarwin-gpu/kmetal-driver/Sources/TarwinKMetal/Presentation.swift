@@ -32,7 +32,7 @@ public enum KMetalBackendEvent: Equatable {
   case fault
 }
 
-/// The family backend beneath one presentation queue (Ember.md section 2).
+/// The family backend beneath one presentation queue (Tarwin.md section 22).
 /// It encodes for one device family's contract and moves bytes; every rule
 /// of the API is enforced above it and every device-visible rule again by
 /// the driver beneath it.
@@ -46,7 +46,7 @@ public protocol KMetalPresentationBackend: ~Copyable {
   /// Stop using the queue. Outstanding resources stay owned until drained.
   mutating func revoke()
   /// The queue's shared event reached `value`: exactly the work that was
-  /// given that point completed or failed (Ember.md section 11). A backend
+  /// given that point completed or failed (Tarwin.md section 22). A backend
   /// whose event is exported signals its fence here; the default does
   /// nothing. Called once for each value, in rising order.
   mutating func eventAdvanced(to value: UInt64)
@@ -103,8 +103,7 @@ public enum KMetalPresentationEvent: Equatable {
   case queueLost
 }
 
-/// A serial presentation queue for one drawable (Ember.md sections 13, 14
-/// and 21). One frame is in flight at a time: it is the client's until
+/// A serial presentation queue for one drawable (Tarwin.md sections 22.8 and 22.9). One frame is in flight at a time: it is the client's until
 /// submitted, the GPU's until it completes, the compositor's until it is
 /// released, and only then the client's again.
 ///
@@ -218,7 +217,7 @@ public struct KMetalPresentationQueue<Backend: KMetalPresentationBackend & ~Copy
   }
 
   /// The point failed: it still advances the event and its fence, so no
-  /// waiter is left indeterminate (Ember.md section 11).
+  /// waiter is left indeterminate (Tarwin.md section 22).
   private mutating func fail(_ point: UInt64) {
     if event.fail(point) { backend.eventAdvanced(to: point) }
   }

@@ -32,7 +32,7 @@ public struct KMetalTextureSlot {
 
 public struct KMetalTextureDescription: Equatable {
   /// The local object binding the driver established for this context
-  /// (Ember.md section 5). Commands carry it; it is not a handle, pointer or
+  /// (Tarwin.md section 22). Commands carry it; it is not a handle, pointer or
   /// address.
   public let binding: UInt64
   public let width: UInt32
@@ -40,7 +40,7 @@ public struct KMetalTextureDescription: Equatable {
   public let usage: UInt64
 }
 
-/// The textures of one process's contexts (Ember.md sections 3 and 9).
+/// The textures of one process's contexts (Tarwin.md section 22).
 /// Create, resolve and destroy are a direct index plus a generation, so their
 /// cost does not depend on how many textures exist or existed.
 public struct KMetalTextureTable: ~Copyable {
@@ -128,7 +128,7 @@ public struct KMetalTextureTable: ~Copyable {
 
   /// Destroy a texture. It is refused while a presentation that copies from
   /// it has not completed on the GPU, and until the caller's evidence that
-  /// CPU mappings and compositor sampling drained (Ember.md section 3).
+  /// CPU mappings and compositor sampling drained (Tarwin.md section 22).
   public mutating func destroy(_ texture: KMetalTexture, drained: () -> Bool) -> Bool {
     guard let index = unpack(texture), slots[index].uses == 0, drained() else { return false }
     let generation = slots[index].generation

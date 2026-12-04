@@ -1,8 +1,8 @@
 // The trusted slot supplies the aperture, designated offsets and client
 // process. A doorbell mapping is write-only, uncached and never executable
 // (Tarwin.md section 22.3); a platform unable to enforce all three refuses
-// the grant instead of substituting a readable mapping (Ember.md section
-// 29.4). `DoorbellEnforcement` is that decision; `grantDoorbell` reaches the
+// the grant instead of substituting a readable mapping (Tarwin.md sections
+// 22.3 and 22.8). `DoorbellEnforcement` is that decision; `grantDoorbell` reaches the
 // platform's mapping hook only with a positive one.
 
 /// What the client's own user translation can enforce for one device page

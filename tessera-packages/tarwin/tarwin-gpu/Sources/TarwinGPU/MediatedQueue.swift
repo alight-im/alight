@@ -138,7 +138,7 @@ public struct GpuMediatedQueue: ~Copyable {
   /// intersection are repeated here rather than treating queue creation as
   /// continuing authority. The validation closure receives only the private
   /// slot bytes; it must perform the family opcode, object, memory, timeline
-  /// and deadline validation required by Ember.md section 29.2.
+  /// and deadline validation required by Tarwin.md section 22.
   public mutating func submit(
     client: borrowing ProcessExecution,
     tree: borrowing JobTree,

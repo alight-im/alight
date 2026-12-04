@@ -828,6 +828,10 @@ runs against the hosted model (decision AH-074):
 - `TarwinArchHostedBoot`: `HostedTPMWindow` as tarwin-boot's
   `TPMFIFORegisters`, so `TPMFIFO<HostedTPMWindow>` runs measured-boot and
   update transports against the hosted TPM (section 5.2).
+- `TarwinArchHostedDevice`: `HostedPCIConfigurationAccess` as tarwin-device's
+  `PciEnumerationAccess`, and `HostedPCIEnumeration`, which runs tarwin-device's
+  own ECAM walk, function probe and isolation-group input over the hosted PCI
+  Express hierarchy (section 19.1).
 
 Build and test it from `kernel-ports/` with the same capped commands, for
 example `nice -n 10 swift test -j 2 --filter PanicStoresTests`.

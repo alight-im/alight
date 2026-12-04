@@ -1,7 +1,7 @@
 import TarwinObject
 
-/// Link state of one display connector as the driver reports it (Ember.md
-/// section 24). A protection level is family-neutral and ordered: a higher
+/// Link state of one display connector as the driver reports it (Tarwin.md
+/// section 22.10). A protection level is family-neutral and ordered: a higher
 /// number is a stronger negotiated protection. Level zero does not exist;
 /// an unprotected link is `.unprotected`.
 public enum GpuLinkState: Equatable {

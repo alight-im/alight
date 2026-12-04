@@ -19,6 +19,7 @@ let package = Package(
       name: "TarwinProcessKeys",
       dependencies: [
         "TarwinKernelRandom", "TarwinRandomCore",
+        .product(name: "TarwinLoader", package: "tarwin-loader"),
         .product(name: "TarwinObject", package: "tarwin-object"),
       ], swiftSettings: [.enableExperimentalFeature("Volatile")]),
     .target(

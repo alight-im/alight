@@ -20,6 +20,9 @@ import PackageDescription
 //   fault-recoverable `UserCopyPrimitive` (section 10.3).
 // - `TarwinArchHostedBoot`: the hosted root of trust's register window as
 //   tarwin-boot's `TPMFIFORegisters` (section 5.2).
+// - `TarwinArchHostedDevice`: the hosted PCI Express hierarchy as
+//   tarwin-device's enumeration access, with the bus walk and function probe
+//   of section 19.1 running over it.
 let package = Package(
   name: "TarwinArchHostedKernelPorts",
   platforms: [.macOS(.v26)],
@@ -29,6 +32,7 @@ let package = Package(
     .library(name: "TarwinArchHostedSecurity", targets: ["TarwinArchHostedSecurity"]),
     .library(name: "TarwinArchHostedSyscall", targets: ["TarwinArchHostedSyscall"]),
     .library(name: "TarwinArchHostedBoot", targets: ["TarwinArchHostedBoot"]),
+    .library(name: "TarwinArchHostedDevice", targets: ["TarwinArchHostedDevice"]),
   ],
   dependencies: [
     .package(path: ".."),
@@ -38,6 +42,7 @@ let package = Package(
     .package(name: "TarwinSecurityKernel", path: "../../tarwin-security/security-kernel"),
     .package(path: "../../tarwin-syscall"),
     .package(path: "../../tarwin-boot"),
+    .package(path: "../../tarwin-device"),
   ],
   targets: [
     .target(
@@ -82,5 +87,20 @@ let package = Package(
         .product(name: "TarwinBoot", package: "tarwin-boot"),
       ]),
     .testTarget(name: "TarwinArchHostedBootTests", dependencies: ["TarwinArchHostedBoot"]),
+    .target(
+      name: "TarwinArchHostedDevice",
+      dependencies: [
+        .product(name: "TarwinArchHostedMachine", package: "tarwin-arch-hosted"),
+        .product(name: "TarwinDevice", package: "tarwin-device"),
+        .product(name: "TarwinFirmware", package: "tarwin-device"),
+      ]),
+    .testTarget(
+      name: "TarwinArchHostedDeviceTests",
+      dependencies: [
+        "TarwinArchHostedDevice",
+        .product(name: "TarwinArchHostedMachine", package: "tarwin-arch-hosted"),
+        .product(name: "TarwinDevice", package: "tarwin-device"),
+        .product(name: "TarwinFirmware", package: "tarwin-device"),
+      ]),
   ],
   swiftLanguageModes: [.v6])

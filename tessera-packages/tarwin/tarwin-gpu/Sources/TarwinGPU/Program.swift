@@ -1,7 +1,7 @@
 import TarwinObject
 
-/// What a client offered for execution on a device engine (Ember.md
-/// sections 2, 23 and 25). Only a binary in the device's verified format is
+/// What a client offered for execution on a device engine (Tarwin.md
+/// sections 22.5 and 22.11). Only a binary in the device's verified format is
 /// ever admitted; the other forms exist so a refusal is exact.
 public enum GpuProgramForm: Equatable {
   case verifiedBinary
@@ -45,8 +45,8 @@ public struct GpuProgramEvidence: Equatable {
   public let engine: UInt64
   public let digest: GpuProgramDigest
   public let bytes: UInt64
-  /// Whether the verified binary was built with debug information (Ember.md
-  /// section 18). Shader debugging is offered for no other binary.
+  /// Whether the verified binary was built with debug information (Tarwin.md
+  /// section 22.10). Shader debugging is offered for no other binary.
   public let debugInformation: Bool
 
   public init(

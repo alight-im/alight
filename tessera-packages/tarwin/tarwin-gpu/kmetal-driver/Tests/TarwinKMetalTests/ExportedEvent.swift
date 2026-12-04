@@ -45,7 +45,7 @@ private func exported(
   }
 }
 
-/// A shared event exported as a fence (Ember.md sections 11 and 12).
+/// A shared event exported as a fence (Tarwin.md section 22).
 final class KMetalExportedEventTests: XCTestCase {
   func testOnlyTheExactCompletionAdvancesTheFence() {
     var backend = ScriptedBackend()

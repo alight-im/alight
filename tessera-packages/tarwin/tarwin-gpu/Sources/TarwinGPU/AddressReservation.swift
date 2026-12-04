@@ -55,7 +55,7 @@ public struct GpuAddressReservationRecord: Equatable {
 }
 
 /// The GPU address-space reservations of one process (Tarwin.md section 13.9
-/// and Appendix A.2, Ember.md section 29.3).
+/// and Appendix A.2, Tarwin.md section 22).
 ///
 /// The kernel draws where a GPU address space sits: `reserve` takes one word
 /// of the kernel's generator and uses its low 24 bits to pick one of 2^24

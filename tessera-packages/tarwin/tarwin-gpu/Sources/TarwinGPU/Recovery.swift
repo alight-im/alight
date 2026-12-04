@@ -1,4 +1,4 @@
-/// How much of an adapter one recovery replaces (Ember.md section 15).
+/// How much of an adapter one recovery replaces (Tarwin.md section 22).
 /// Recovery starts at the narrowest scope the hardware can isolate and only
 /// ever widens.
 public enum GpuRecoveryScope: UInt8, Equatable {
@@ -43,7 +43,7 @@ public struct GpuRecoveryMember {
   public init() {}
 }
 
-/// Epoch ownership and recovery order for one adapter (Ember.md sections 4,
+/// Epoch ownership and recovery order for one adapter (Tarwin.md section 22,
 /// 15 and 27). While it is live, `epoch` is the value context, queue and
 /// memory composition compare against. A recovery stops acceptance for what
 /// it covers, runs quarantine, timeline failure and the three drains in

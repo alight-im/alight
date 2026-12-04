@@ -3,7 +3,7 @@
 MosaicDisplay is the user-space compositor. It alone configures displays and
 the seat's input routing. Tarwin §22 supplies memory attribution, revocable
 doorbells, timeline fences and work intervals. DeviceKit supplies an isolated
-driver slot. KMetal is the graphics API and Tarwin's GPU driver contract (decision GP-062; "Ember" is the superseded name); the host's Metal is only a hosted rendering backend, not the device contract. The contract's rules above this document's limited paravirtual presentation profile are still stated in [Ember.md](../../tessera/roadmap/Ember.md), and are cited from there.
+driver slot. KMetal is the graphics API and its `MTL4Driver` protocols are the GPU driver contract (Tarwin.md section 22); the host's Metal is only a hosted rendering backend, not the device contract. The rules above this document's limited paravirtual presentation profile are stated by Tarwin.md section 22.
 
 ## Objects and ownership
 
@@ -106,7 +106,7 @@ cache-coherence policy. A ring is byte layout:
 |128|`capacity` fixed slots|
 
 The capacity is a power of two from 64 through 65,536, as required by
-Ember.md section 29.4. Command slots are 64 bytes and completion slots are
+Tarwin.md section 22. Command slots are 64 bytes and completion slots are
 64 bytes (a 32-byte completion record plus 32 reserved-zero bytes). Positions
 never wrap; a slot index is
 its position modulo capacity. The producer copies the complete slot before a
@@ -151,7 +151,7 @@ bit, which profile 1 requires. It is what makes the guest's mapping of the
 page write-only: no supported instruction set has a store-only user leaf the
 kernel controls, so a Tarwin guest grants a doorbell page only when the
 device's enumerated contract says loads and fetches fault beneath it (Tarwin
-section 22.3, Ember.md section 29.4; decisions GP-044 and GP-045). The guest's
+section 22.3, Tarwin.md section 22; decisions GP-044 and GP-045). The guest's
 own leaf for the page is still uncached and never executable.
 
 ## Compositing and acceptance
