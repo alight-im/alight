@@ -33,6 +33,9 @@ let package = Package(
     // Tests only: the kernel's provider, context and object space for
     // `Probe.attach`.
     .package(name: "TarwinProbeKernel", path: "../tarwin-probe/probe-kernel"),
+    // Tests only: the power service bank is run against the kernel's own
+    // provider for the section 26 service calls.
+    .package(name: "TarwinPowerKernel", path: "../tarwin-power/power-kernel"),
     // Tests only: the device bank is run against the kernel's providers for
     // the section 19 and section 22 calls.
     .package(name: "TarwinDevice", path: "../tarwin-device"),
@@ -95,6 +98,7 @@ let package = Package(
         .product(name: "TarwinProbe", package: "tarwin-probe"),
         .product(name: "TarwinProbeEntries", package: "tarwin-probe"),
         .product(name: "TarwinProbeKernel", package: "TarwinProbeKernel"),
+        .product(name: "TarwinPowerKernel", package: "TarwinPowerKernel"),
         .product(name: "TarwinDevice", package: "TarwinDevice"),
         .product(name: "TarwinGPU", package: "TarwinGPU"),
         .product(name: "TarwinIoCompletion", package: "TarwinDevice"),
