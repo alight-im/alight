@@ -24,6 +24,7 @@ import TarwinTaskCore
 import TarwinUpdateProcesses
 import TarwinUpdateLive
 import TarwinUpdateNet
+import TarwinUpdateFiles
 import TRFS
 
 // Benchmarks for the update path. Each measurement prints the cost per unit
@@ -2037,5 +2038,110 @@ do {
       connection.close()
     }
     return total
+  }
+}
+
+// The file-backed download store (§29.1 over LibTessera.md section 14): the
+// adapter's cost per asynchronous file operation. The gate copies the bytes
+// and completes synchronously, so the measurement is the backing's own call,
+// buffer-list and completion handling rather than a disk or a scheduler.
+final class BenchFileGate: NativeGate {
+  let isa: CallISA = .x64
+  private var nextHandle: UInt64 = 100
+  private var completions: [Completion] = []
+  private var bytes = [UInt8](repeating: 0, count: 1 << 20)
+
+  private func complete(key: UInt64, result0: UInt64 = 0) {
+    var completion = Completion(key: key)
+    completion.result0 = result0
+    completion.words.3 = UInt64(CompletionKind.io.rawValue).littleEndian
+    completions.append(completion)
+  }
+
+  private func buffer(_ word: UInt64) -> Buffer? {
+    guard let pointer = UnsafePointer<Buffer>(bitPattern: UInt(word)) else { return nil }
+    return pointer.pointee
+  }
+
+  func enter(number: UInt64, registers r: CallRegisters) -> CallResult {
+    switch number {
+    case TarwinSyscall.TarwinCall.portCreate:
+      nextHandle += 1
+      return CallResult(first: nextHandle)
+    case TarwinSyscall.TarwinCall.fileRead:
+      guard r.a0 == 77, r.a3 == 1, let first = buffer(r.a2), first.length != 0,
+        let output = UnsafeMutableRawPointer(bitPattern: UInt(first.address))
+      else { return CallResult(status: TesseraError(.invalidArgument).status) }
+      let offset = Int(r.a1)
+      let count = Int(first.length)
+      guard offset >= 0, offset + count <= bytes.count else {
+        return CallResult(status: TesseraError(.outOfRange).status)
+      }
+      bytes.withUnsafeBytes { input in
+        output.copyMemory(from: input.baseAddress!.advanced(by: offset), byteCount: count)
+      }
+      complete(key: r.a5, result0: first.length)
+      return CallResult()
+    case TarwinSyscall.TarwinCall.fileWrite:
+      guard r.a0 == 77, r.a3 == 1, let first = buffer(r.a2), first.length != 0,
+        let input = UnsafeRawPointer(bitPattern: UInt(first.address))
+      else { return CallResult(status: TesseraError(.invalidArgument).status) }
+      let offset = Int(r.a1)
+      let count = Int(first.length)
+      guard offset >= 0, offset + count <= bytes.count else {
+        return CallResult(status: TesseraError(.outOfRange).status)
+      }
+      for i in 0..<count { bytes[offset + i] = input.load(fromByteOffset: i, as: UInt8.self) }
+      complete(key: r.a5, result0: first.length)
+      return CallResult()
+    case TarwinSyscall.TarwinCall.fileSync:
+      complete(key: r.a3)
+      return CallResult()
+    case TarwinSyscall.TarwinCall.portWait:
+      guard !completions.isEmpty, r.a1 != 0 else {
+        return CallResult(status: TesseraError(.timeout).status)
+      }
+      var completion = completions.removeFirst()
+      withUnsafeBytes(of: &completion) { record in
+        UnsafeMutableRawPointer(bitPattern: UInt(r.a1))!.copyMemory(
+          from: record.baseAddress!, byteCount: record.count)
+      }
+      return CallResult(first: 1)
+    case TarwinSyscall.TarwinCall.handleClose:
+      return CallResult()
+    default:
+      return CallResult(status: TesseraError(.unsupported).status)
+    }
+  }
+}
+
+do {
+  for byteCount in [64, 16_384] {
+    let gate = BenchFileGate()
+    guard let backing = FileTrainDownloadBacking(
+      tessera: LibTessera(gate: gate), file: Handle(raw: 77))
+    else { preconditionFailure() }
+    let outgoing = [UInt8](repeating: 0x62, count: byteCount)
+    var incoming = [UInt8](repeating: 0, count: byteCount)
+    let operations = 200
+    measure(
+      "file train download backing write, read and flush, \(byteCount)-byte operations",
+      units: operations * 3, unit: "file operation"
+    ) {
+      var total: UInt64 = 0
+      outgoing.withUnsafeBytes { out in
+        incoming.withUnsafeMutableBytes { input in
+          for i in 0..<operations {
+            let offset = (i & 15) * byteCount
+            precondition(backing.write(at: offset, from: out))
+            precondition(backing.read(at: offset, into: input))
+            precondition(backing.flush())
+            total &+= UInt64(input[0])
+          }
+        }
+      }
+      return total
+    }
+    backing.close()
   }
 }

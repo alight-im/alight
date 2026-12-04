@@ -9,9 +9,14 @@ let package = Package(
     .library(name: "UsbDeviceRing", targets: ["UsbDeviceRing"]),
     .library(name: "UsbHostDriver", targets: ["UsbHostDriver"]),
     .library(name: "UsbSimulation", targets: ["UsbSimulation"]),
+    .library(name: "NativeUsbHost", targets: ["NativeUsbHost"]),
   ],
   dependencies: [
     .package(path: "../../tarwin-device"), .package(path: "../../tarwin-ipc"),
+    .package(path: "../../tarwin-object"), .package(path: "../../tarwin-syscall"),
+    .package(path: "../../libtessera"),
+    .package(name: "LibTesseraTarwin", path: "../../../libtessera/app/Backend/Tarwin"),
+    .package(name: "NativeDriverKit", path: "../../../devicekit"),
     .package(path: "../input"), .package(path: "../hid-sensors"),
   ],
   targets: [
@@ -43,6 +48,19 @@ let package = Package(
     .target(
       name: "UsbSimulation",
       dependencies: ["UsbHost", .product(name: "TarwinDeviceKit", package: "tarwin-device")]),
+    .target(
+      name: "NativeUsbHost",
+      dependencies: [
+        "UsbHost", "UsbHostDriver",
+        .product(name: "HIDInput", package: "input"),
+        .product(name: "HIDSensors", package: "hid-sensors"),
+        .product(name: "TarwinDeviceKit", package: "tarwin-device"),
+        .product(name: "TarwinObject", package: "tarwin-object"),
+        .product(name: "TarwinABI", package: "tarwin-syscall"),
+        .product(name: "LibTesseraNative", package: "libtessera"),
+        .product(name: "LibTesseraTarwin", package: "LibTesseraTarwin"),
+        .product(name: "NativeDriverKit", package: "NativeDriverKit"),
+      ]),
     .testTarget(
       name: "UsbHostTests",
       dependencies: [
@@ -53,4 +71,15 @@ let package = Package(
         .product(name: "TarwinDeviceKit", package: "tarwin-device"),
         .product(name: "TarwinIPC", package: "tarwin-ipc"),
       ], path: "tests/UsbHostTests"),
+    .testTarget(
+      name: "NativeUsbHostTests",
+      dependencies: [
+        "NativeUsbHost", "UsbHost", "UsbHostDriver",
+        .product(name: "HIDInput", package: "input"),
+        .product(name: "HIDSensors", package: "hid-sensors"),
+        .product(name: "TarwinDeviceKit", package: "tarwin-device"),
+        .product(name: "TarwinABI", package: "tarwin-syscall"),
+        .product(name: "LibTesseraTarwin", package: "LibTesseraTarwin"),
+        .product(name: "NativeDriverKit", package: "NativeDriverKit"),
+      ], path: "tests/NativeUsbHostTests"),
   ])

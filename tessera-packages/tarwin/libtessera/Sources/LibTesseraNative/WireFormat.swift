@@ -225,6 +225,14 @@ public struct MessageDecoder {
     return UnsafeRawBufferPointer(rebasing: bytes[at..<at + length])
   }
 
+  /// A String field as a borrowing view. Unlike Bytes, it must be
+  /// well-formed UTF-8 before the caller may treat it as text.
+  public mutating func getString() throws(TesseraError) -> UnsafeRawBufferPointer {
+    let field = try getBytes()
+    guard wireValidUTF8(field) else { throw TesseraError(.invalidArgument) }
+    return field
+  }
+
   /// The element count of a Vector<T>. `minimumElementSize` bounds the count
   /// by what the message could possibly hold, so a hostile count cannot
   /// drive a long loop.

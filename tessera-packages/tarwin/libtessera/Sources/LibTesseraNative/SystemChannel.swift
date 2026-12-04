@@ -39,7 +39,7 @@ public enum SystemProtocol {
   public static func encodeConnectService(
     name: UnsafeRawBufferPointer, into bytes: UnsafeMutableRawBufferPointer
   ) throws(TesseraError) -> Int {
-    guard !name.isEmpty else { throw TesseraError(.invalidArgument) }
+    guard !name.isEmpty, wireValidUTF8(name) else { throw TesseraError(.invalidArgument) }
     var e = request(connectService, into: bytes)
     e.put(bytes: name)
     return try e.finish()
@@ -99,8 +99,8 @@ public enum SystemProtocol {
     // A ServiceInfo is at least a name count and a presence word.
     let count = try d.beginVector(minimumElementSize: 16)
     for _ in 0..<count {
-      let name = try d.getBytes()
-      let entitlement = try d.getPresence() ? try d.getBytes() : nil
+      let name = try d.getString()
+      let entitlement = try d.getPresence() ? try d.getString() : nil
       body(name, entitlement)
     }
   }
@@ -203,9 +203,9 @@ public enum SystemEvent {
       self = .deviceChanged(deviceClass: deviceClass, deviceId: device, added: try d.getBool())
     case SystemProtocol.volumeChanged:
       let mounted = try d.getBool()
-      self = .volumeChanged(mounted: mounted, path: try d.getBytes())
+      self = .volumeChanged(mounted: mounted, path: try d.getString())
     case SystemProtocol.localeChanged:
-      self = .localeChanged(locale: try d.getBytes())
+      self = .localeChanged(locale: try d.getString())
     case SystemProtocol.timeChanged:
       self = .timeChanged(RealtimeDetails(wire: try record(&d, RealtimeDetails.byteCount)))
     default:
