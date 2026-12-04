@@ -11,6 +11,7 @@ import NvmeFuzz
 import RingPeerFuzz
 import HardeningFuzz
 import PanicFuzz
+import PowerFuzz
 import BootFuzz
 import ProbeFuzz
 import SyscallEntryFuzz
@@ -32,5 +33,6 @@ public func fuzzDrivers() -> [FuzzDriver] {
     FuzzDriver(TvmmFsFuzz.self), FuzzDriver(TvmmVsockFuzz.self), FuzzDriver(TvmmIommuFuzz.self),
     FuzzDriver(TvmmTpmFuzz.self),
     FuzzDriver(GpuMemoryFuzz.self), FuzzDriver(GpuFenceFuzz.self), FuzzDriver(GpuDoorbellFuzz.self),
+    FuzzDriver(PowerWakeFuzz.self),
   ]
 }

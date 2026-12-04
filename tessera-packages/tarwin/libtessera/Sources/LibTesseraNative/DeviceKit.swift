@@ -141,6 +141,7 @@ public struct DeviceRootNode: Equatable, Sendable {
   public var stableLow: UInt64
   public var identity: UInt64
   public var deviceClass: UInt32
+  public var revision: UInt8
   public var group: UInt64?
   public var mmio: DeviceRootApertures
   public var wiredInterrupts: Int
@@ -200,8 +201,9 @@ private func deviceRootNode(
   return DeviceRootNode(
     id: word(1), parent: word(2), location: location,
     stableHigh: word(6), stableLow: word(7), identity: word(8),
-    deviceClass: UInt32(word(9)), group: word(10) == 0 ? nil : word(10),
-    mmio: mmio, wiredInterrupts: Int(word(12)), powerStates: UInt32(word(13)),
+    deviceClass: UInt32(word(9)), revision: UInt8(word(15)),
+    group: word(10) == 0 ? nil : word(10), mmio: mmio,
+    wiredInterrupts: Int(word(12)), powerStates: UInt32(word(13)),
     wakeCapable: word(14) & 1 != 0)
 }
 

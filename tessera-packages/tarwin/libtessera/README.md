@@ -279,7 +279,10 @@ taken around the call. Realtime, which nobody set, is the page's
 unavailable state answered without a trap; a CPU clock is not on the page
 and falls through to the kernel. The process then reads the virtual-machine
 generation a thousand times from the generation page that follows the time
-page, with no kernel entry. It
+page, with no kernel entry. It then draws twice from one `ThreadRandom` and
+once from another: each generator is seeded through the kernel exactly once,
+the second draw of a seeded generator enters nothing, and the kernel's final
+account names exactly the two generators. It
 then creates an event and an event pair, signals and waits on them, waits
 through a wait-only duplicate that may not signal, names the event and
 reads the name back with `Object.info`, sees a peer close, and runs
@@ -346,5 +349,5 @@ and with 64, a probe ring record read from a ring of 64 slots and of
 65,536, and a trace event of a disabled category and one written to a ring
 of 64 slots and of 65,536).
 
-Choices made where the specification is silent are LT-001 to LT-052 in
+Choices made where the specification is silent are LT-001 to LT-053 in
 `../docs/decisions.md`.

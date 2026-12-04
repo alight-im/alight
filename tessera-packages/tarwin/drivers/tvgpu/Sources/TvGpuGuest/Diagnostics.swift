@@ -29,6 +29,9 @@ public enum TvGpuFaultKind: UInt8, Sendable {
   case executionFailure = 4
   case reset = 5
   case removal = 6
+  /// Terminal loss of lane execution state because the adapter power domain
+  /// went down. Recovery is a new lane epoch, never reuse of the old one.
+  case powerLoss = 7
 }
 
 /// Terminal lane revocation causes. Keeping this separate from the general
@@ -38,12 +41,14 @@ public enum TvGpuFaultKind: UInt8, Sendable {
 public enum TvGpuRevocationCause: Equatable, Sendable {
   case reset
   case removal
+  case powerDown
   case protocolViolation
 
   public var faultKind: TvGpuFaultKind {
     switch self {
     case .reset: return .reset
     case .removal: return .removal
+    case .powerDown: return .powerLoss
     case .protocolViolation: return .transportCorruption
     }
   }

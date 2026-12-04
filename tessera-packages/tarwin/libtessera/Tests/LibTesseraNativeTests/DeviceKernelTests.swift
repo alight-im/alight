@@ -211,6 +211,7 @@ private final class DeviceRootKernel: DeviceRootCallContext {
     words[base + 12] = 6
     words[base + 13] = 9
     words[base + 14] = DeviceRootRecord.deviceWakeCapable
+    words[base + 15] = 0x42
     words[base + 16] = 0x1000
     words[base + 17] = 0x2000
     words[base + 18] = DeviceRootRecord.apertureFrameBuffer
@@ -268,7 +269,7 @@ private final class DeviceRootKernel: DeviceRootCallContext {
     #expect(node.id == 7 && node.parent == 3)
     #expect(node.location == .firmware(41))
     #expect(node.stableHigh == 11 && node.stableLow == 12 && node.identity == 13)
-    #expect(node.deviceClass == 2 && node.group == 4)
+    #expect(node.deviceClass == 2 && node.revision == 0x42 && node.group == 4)
     #expect(node.mmio.count == 2)
     #expect(node.mmio[0] == DeviceRootAperture(base: 0x1000, length: 0x2000, frameBuffer: true))
     #expect(node.mmio[1] == DeviceRootAperture(base: 0x4000, length: 0x5000, frameBuffer: false))

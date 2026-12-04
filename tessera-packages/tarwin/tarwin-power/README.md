@@ -530,10 +530,11 @@ The power service reaches the same space through its `Power` resource
     PowerServiceCalls(
       context: KernelPowerServiceContext(
         calls: calls, space: power, thermal: thermal, policy: policy,
-        resources: resources))
+        wakeSources: wakeSources, energy: energy, resources: resources))
 
-for `TarwinCall.powerWakeLocks`, `TarwinCall.powerRevokeWakeLock`, the
-four thermal calls below and the two polling calls after them.
+for `TarwinCall.powerWakeLocks`, `TarwinCall.powerRevokeWakeLock` and the
+thermal, polling, frequency-ceiling, wake-source and energy calls of the
+banks at `0x10910` to `0x10950` below.
 `Power.wakeLocks(power, version, cursor, address, bytes)` writes the locks
 holding power, oldest first, as 112-byte version-1 records (identifier,
 process, kind, scope, device, deadline, reason), at most 16 a call, and
@@ -665,5 +666,37 @@ selection, authority refusals, fail-closed admission and process teardown
 through the real handle tables and resource directory. Its benchmark holds
 every call level from 24 to 4,096 registry slots. Nothing composes the space into a kernel yet.
 
-The other operations the service has no call for yet (sleep and shutdown
-and energy accounts) are the rest of spec-audit open question 9.
+The energy call (§26.5, bank `0x10950`, PW-115) is over
+`KernelEnergySpace`, the kernel's owner of the pinned `EnergyLedger` and
+of the parallel fixed table that fixes each open account's attribution to
+the koid it was opened with. The composition opens an account for a
+created process with its process-table slot (`openProcess`; a slot of 2^24
+or more is refused because the paging cursor packs a slot in 24 bits),
+closes it when the process's threads have left the CPUs (`closeProcess`,
+whose final summary it archives before recycling the slot), and charges
+run time through `EnergyAccountingMachine` and driver counter reports
+through `withLedger` — the only writers, so nothing a wire client says can
+move energy between processes.
+
+- `Power.energyAccounts(power, version, cursor, address, bytes)`: one page
+  of the open accounts, oldest first, as 72-byte version-1 records (the
+  process's koid, run time and unmodelled run time in nanoseconds, CPU,
+  GPU, display and radio microjoules, lost driver reports, and flags — bit
+  0 marks a row whose CPU accounting could not be settled to the scan
+  instant, exported with the usage the account last held rather than
+  dropped or republished as exact). Every row of a page is settled to one
+  Boot-clock instant. Cursor zero starts the list; a cursor whose account
+  has since closed or been recycled is `BadState` and the reader starts
+  again. At most 16 records a call.
+
+`swift test --filter PowerEnergyCallTests` runs the export through the
+real handle tables, resource directory and ledger: attribution to the
+opening koid across a recycled slot, CPU energy and driver-reported GPU
+energy in the rows, paging that visits each account once, the stale-cursor
+restart, the final close exported exactly once, authority and malformed-call
+refusals, and the flagged unsettleable row. Its benchmark holds a page's
+cost level from 16 to 4,096 open accounts. Nothing composes the space into
+a kernel yet.
+
+The operations the service has no call for yet (sleep and shutdown) are
+the rest of spec-audit open question 9.

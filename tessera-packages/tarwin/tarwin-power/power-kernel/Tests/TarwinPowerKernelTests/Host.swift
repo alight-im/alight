@@ -31,6 +31,7 @@ final class Host: @unchecked Sendable {
   let thermal: UnsafeMutablePointer<KernelThermalSpace>
   let powerPolicy: UnsafeMutablePointer<KernelPowerPolicySpace>
   let wakeSources: UnsafeMutablePointer<KernelWakeSourceSpace>
+  let energy: UnsafeMutablePointer<KernelEnergySpace>
   /// Two real cluster governors standing where a composition keeps them:
   /// serialized with their dispatches and programmed through the machine.
   let frequencyClusters: UnsafeMutableBufferPointer<ClusterGovernor>
@@ -131,6 +132,7 @@ final class Host: @unchecked Sendable {
     thermal = .allocate(capacity: 1)
     powerPolicy = .allocate(capacity: 1)
     wakeSources = .allocate(capacity: 1)
+    energy = .allocate(capacity: 1)
     let clusters: UnsafeMutableBufferPointer<ClusterGovernor> = .allocate(capacity: clusterCount)
     for index in 0..<clusters.count {
       var governor = ClusterGovernor(limits: Host.frequencyLimits, now: 1_000)
@@ -244,6 +246,23 @@ final class Host: @unchecked Sendable {
         registry: WakeSourceRegistry(
           slots: sourceSlots, ownerBuckets: sourceOwners, deviceBuckets: sourceDevices)!))
     wakeSources.initialize(to: KernelWakeSourceSpace(state: sourceState))
+
+    let accountSlots = slab(EnergyAccountSlot.self, processes)
+    accountSlots.initialize(repeating: EnergyAccountSlot())
+    let cpuSlots = slab(EnergyCPUSlot.self, cpus)
+    cpuSlots.initialize(repeating: EnergyCPUSlot())
+    let counterSlots = slab(EnergyCounterSlot.self, 8)
+    counterSlots.initialize(repeating: EnergyCounterSlot())
+    let energyKoids = slab(UInt64.self, processes)
+    energyKoids.initialize(repeating: 0)
+    let energyState = UnsafeMutablePointer<KernelEnergyState>.allocate(capacity: 1)
+    storage.append(UnsafeMutableRawPointer(energyState))
+    energyState.initialize(
+      to: KernelEnergyState(
+        ledger: EnergyLedger(
+          id: 7, accounts: accountSlots, cpus: cpuSlots, counters: counterSlots)!,
+        koids: energyKoids))
+    energy.initialize(to: KernelEnergySpace(state: energyState))
   }
 
   deinit {

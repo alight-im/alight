@@ -24,6 +24,7 @@ let package = Package(
     .library(name: "NvmeFuzz", targets: ["NvmeFuzz"]),
     .library(name: "TvmmFuzz", targets: ["TvmmFuzz"]),
     .library(name: "GpuFuzz", targets: ["GpuFuzz"]),
+    .library(name: "PowerFuzz", targets: ["PowerFuzz"]),
     .library(name: "FuzzTargets", targets: ["FuzzTargets"]),
     .executable(name: "tarwin-fuzz", targets: ["tarwin-fuzz"]),
   ],
@@ -54,6 +55,7 @@ let package = Package(
     .package(path: "../../tarwin-probe"),
     .package(path: "../../tarwin-gpu"),
     .package(path: "../../tarwin-probe/compiler"),
+    .package(path: "../../tarwin-power"),
   ],
   targets: [
     .target(name: "FuzzCore"),
@@ -130,9 +132,11 @@ let package = Package(
     .target(name: "GpuFuzz",
       dependencies: ["FuzzCore", .product(name: "TarwinGPU", package: "tarwin-gpu"),
         .product(name: "TarwinObject", package: "tarwin-object")]),
+    .target(name: "PowerFuzz",
+      dependencies: ["FuzzCore", .product(name: "TarwinPower", package: "tarwin-power")]),
     .target(name: "FuzzTargets",
       dependencies: ["FuzzCore", "ImageFuzz", "SyscallEntryFuzz", "MemoryFuzz", "NetFuzz", "FileSystemFuzz",
-        "HypervisorFuzz", "RingPeerFuzz", "HardeningFuzz", "PanicFuzz", "ProbeFuzz", "BootFuzz", "UpdateFuzz", "FirmwareFuzz", "InputFuzz", "VirtioFuzz", "UsbFuzz", "NvmeFuzz", "TvmmFuzz", "GpuFuzz"]),
+        "HypervisorFuzz", "RingPeerFuzz", "HardeningFuzz", "PanicFuzz", "ProbeFuzz", "BootFuzz", "UpdateFuzz", "FirmwareFuzz", "InputFuzz", "VirtioFuzz", "UsbFuzz", "NvmeFuzz", "TvmmFuzz", "GpuFuzz", "PowerFuzz"]),
     .executableTarget(name: "tarwin-fuzz", dependencies: ["FuzzCore", "FuzzTargets"]),
     .testTarget(name: "FuzzCoreTests", dependencies: ["FuzzCore"], path: "tests/FuzzCoreTests"),
     .testTarget(
@@ -177,4 +181,6 @@ let package = Package(
       path: "tests/GpuFuzzTests"),
     .testTarget(name: "UpdateFuzzTests", dependencies: ["FuzzCore", "UpdateFuzz"],
       path: "tests/UpdateFuzzTests"),
+    .testTarget(name: "PowerFuzzTests", dependencies: ["FuzzCore", "PowerFuzz"],
+      path: "tests/PowerFuzzTests"),
   ])

@@ -19,6 +19,8 @@ import TarwinIPCObservers
 import TarwinKernelCalls
 import TarwinObject
 import TarwinObjectCalls
+import TarwinRandomCalls
+import TarwinRandomCore
 import Synchronization
 import TarwinSync
 import TarwinSyncCalls
@@ -103,6 +105,8 @@ struct KernelState {
   /// and how often the process asked the kernel to read one.
   var clocks: SystemClocks
   var clockReads: UInt64 = 0
+  /// Seeds the deterministic generator of this probe machine has supplied.
+  var randomSeeds: UInt64 = 0
   var logRecords = 0
   /// FNV-1a over the level, subsystem, category and message of every
   /// record, each text followed by its length.
@@ -545,11 +549,47 @@ struct ServiceContext: LogCallContext, TimeCallClock, SystemInfoContext {
   }
 }
 
+/// The probe machine's random seed service. A real machine's entropy is a
+/// checked hardware sample mixed by `KernelRandom`; this one-program machine
+/// has no entropy source, so the test's boot entropy is fixed and each seed
+/// is a block of the kernel's ChaCha20 primitive under a counter-varied key.
+/// The cryptographic reseed policy itself is the host-side RandomKernelTests'
+/// evidence; here the target boundary and LibTessera's per-thread fast path
+/// are what run.
+struct ProbeRandomContext: KernelRandomCallContext {
+  let state: UnsafeMutablePointer<KernelState>
+  var userRange: Range<UInt64> { rangeBegin()..<rangeEnd() }
+
+  mutating func freshSeed(into output: UnsafeMutableRawBufferPointer) -> RandomEpoch? {
+    guard output.count == 32 else { return nil }
+    state.pointee.randomSeeds += 1
+    let seedNumber = state.pointee.randomSeeds
+    var key = InlineArray<8, UInt32>(repeating: 0)
+    key[0] = 0x243f_6a88 ^ UInt32(truncatingIfNeeded: seedNumber)
+    key[1] = 0x85a3_08d3 ^ UInt32(truncatingIfNeeded: seedNumber >> 32)
+    key[2] = 0x1319_8a2e
+    key[3] = 0x0370_7344
+    key[4] = UInt32(truncatingIfNeeded: Published.generationLow)
+    key[5] = UInt32(truncatingIfNeeded: Published.generationLow >> 32)
+    key[6] = UInt32(truncatingIfNeeded: Published.generationHigh)
+    key[7] = UInt32(truncatingIfNeeded: Published.generationHigh >> 32)
+    var stream = ChaChaStream(keyWords: key)
+    stream.fill(output)
+    stream.erase()
+    return .virtualMachine(low: Published.generationLow, high: Published.generationHigh)
+  }
+
+  mutating func copyOut(to address: UInt64, from bytes: UnsafeRawBufferPointer) -> Bool {
+    copyBytesToUser(to: address, from: bytes, range: userRange, primitive: unprivileged())
+  }
+}
+
 /// The composition: each provider owns its own call numbers, and the one
 /// adapter around them copies an argument block that did not fit in
 /// registers through the unprivileged accessors.
 typealias Router = CallProviderRouter
 typealias TaskContext = KernelTaskContext<ProbeMachine>
+typealias SystemAndRandom = Router<SystemInfoCalls<ServiceContext>, RandomCalls<ProbeRandomContext>>
 typealias Composition = UserCopyProvider<
   Router<
     HandleCalls<ChannelContext>,
@@ -582,7 +622,7 @@ typealias Composition = UserCopyProvider<
             WaitCalls<ObjectContext>,
             Router<
               LogCalls<ServiceContext>,
-              Router<TimeCalls<ServiceContext>, SystemInfoCalls<ServiceContext>>
+              Router<TimeCalls<ServiceContext>, SystemAndRandom>
             >
           >
         >
@@ -614,6 +654,9 @@ func composition() -> Composition {
   // for.
   let tasks = TaskContext(
     tasks: state.pointee.tasks, process: state.pointee.process, thread: 0, machine: ProbeMachine())
+  let systemAndRandom = SystemAndRandom(
+    first: SystemInfoCalls(context: ServiceContext()),
+    second: RandomCalls(context: ProbeRandomContext(state: state)))
   return UserCopyProvider(
     domain: Router(
       first: HandleCalls(context: channels),
@@ -647,7 +690,7 @@ func composition() -> Composition {
                 first: LogCalls(context: ServiceContext()),
                 second: Router(
                   first: TimeCalls(clock: ServiceContext()),
-                  second: SystemInfoCalls(context: ServiceContext())))))))))))))))),
+                  second: systemAndRandom))))))))))))))),
     primitive: unprivileged(), userRange: rangeBegin()..<rangeEnd())
 }
 
@@ -896,6 +939,9 @@ func processTerminatedForOrigin() -> Never {
   else { fail("LIBTESSERA-PROBE-FAILED log records differ\n") }
   guard state.pointee.clockReads == Script.clockReads else {
     fail("LIBTESSERA-PROBE-FAILED clock reads differ\n")
+  }
+  guard state.pointee.randomSeeds == Script.randomSeeds else {
+    fail("LIBTESSERA-PROBE-FAILED random seeds differ\n")
   }
   finish(passLine.utf8Start, 0)
 }

@@ -17,7 +17,7 @@ trap 'rm -rf "$out"' EXIT HUP INT TERM
 sh "$here/build.sh" "$out"
 
 set +e
-timeout 120s qemu-system-aarch64 \
+timeout 120s "${QEMU:-qemu-system-aarch64}" \
   -machine virt,gic-version=3,secure=off,virtualization=on,memory-backend=ram \
   -object memory-backend-ram,id=ram,size=65G,reserve=off \
   -cpu max -accel tcg -smp 1 -m 65G -nodefaults -nographic \
