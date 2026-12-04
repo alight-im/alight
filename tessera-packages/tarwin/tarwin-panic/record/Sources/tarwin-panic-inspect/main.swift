@@ -27,7 +27,8 @@ do {
 guard !data.isEmpty, UInt64(data.count) <= PanicLayout.maxBytes else {
   fail("the input is empty or larger than a panic record", 2)
 }
-guard let rendered = renderPanicEvidence(capacity: UInt64(data.count)) { data[Int($0)] } else {
+let evidence = renderPanicEvidence(capacity: UInt64(data.count)) { data[Int($0)] }
+guard let rendered = evidence else {
   fail("not exact panic evidence", 1)
 }
 print(rendered, terminator: "")
