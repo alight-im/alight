@@ -223,12 +223,13 @@ final class WritableMount<V: WritableVolume> {
   func remove(_ parent: UInt64, _ name: String) -> ServerVolumeError? {
     Array(name.utf8).withUnsafeBytes { volume.remove(from: parent, name: $0) }
   }
-  func rename(_ parent: UInt64, _ name: String, _ destination: UInt64, _ newName: String)
-    -> ServerVolumeError?
-  {
+  func rename(
+    _ parent: UInt64, _ name: String, _ destination: UInt64, _ newName: String,
+    mode: TrfsRenameMode = .replace
+  ) -> ServerVolumeError? {
     Array(name.utf8).withUnsafeBytes { old in
       Array(newName.utf8).withUnsafeBytes { new in
-        volume.rename(from: parent, name: old, to: destination, newName: new)
+        volume.rename(from: parent, name: old, to: destination, newName: new, mode: mode)
       }
     }
   }
@@ -335,7 +336,7 @@ func changeScript<V: WritableVolume>(
   }
   let moved = "Photos 2026/Notes moved here.txt"
   try step(["notes.txt", moved]) {
-    try fs.rename(parent: 1, name: name("notes.txt"), to: album, newName: name("Notes moved here.txt"))
+    try fs.rename(parent: 1, name: name("notes.txt"), to: album, newName: name("Notes moved here.txt"), mode: .replace)
   } _: {
     $0[moved] = $0["notes.txt"]!
     $0["notes.txt"] = nil
@@ -344,7 +345,7 @@ func changeScript<V: WritableVolume>(
   try step([three, four]) {
     try fs.rename(
       parent: album, name: name("entry number 3.dat"), to: album,
-      newName: name("entry number 4.dat"))
+      newName: name("entry number 4.dat"), mode: .replace)
   } _: {
     $0[four] = pattern(600, 3)
     $0[three] = nil
@@ -359,7 +360,7 @@ func changeScript<V: WritableVolume>(
     $0[sub] = .some(nil)
   }
   try step([sub, out]) {
-    try fs.rename(parent: album, name: name("sub folder"), to: 1, newName: name(out))
+    try fs.rename(parent: album, name: name("sub folder"), to: 1, newName: name(out), mode: .replace)
   } _: {
     $0[sub] = nil
     $0[out] = .some(nil)

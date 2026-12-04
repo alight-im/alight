@@ -687,6 +687,80 @@ public struct SwiftPMDriver: Sendable {
       for: request, kiosModules: kiosModules)
   }
 
+  /// Whether running `request` needs the Mac Catalyst application-bundle
+  /// arrangement. UIKit serves scenes only to a Catalyst process launched
+  /// from a bundle path, so `swift run`'s bare products-directory executable
+  /// is not sufficient there.
+  public static func usesMacCatalystRunBundle(for request: BuildRequest) -> Bool {
+    request.destination?.platform == .macCatalyst
+  }
+
+  /// The executable a Mac Catalyst run builds and copies into its bundle.
+  /// `request` must already be the result of `runRequest(for:manifest:)`,
+  /// so a library app-entry target has been mapped to its executable here.
+  func macCatalystExecutableName(for request: BuildRequest) throws -> String {
+    guard let selected = request.product ?? request.target else {
+      throw KCodeError.invalidArgument("the resolved Mac Catalyst run request names no executable")
+    }
+    guard !selected.isEmpty, !selected.contains("/"), !selected.contains("\\"),
+          selected != ".", selected != ".."
+    else {
+      throw KCodeError.invalidArgument("malformed executable name `\(selected)`")
+    }
+    return selected
+  }
+
+  /// The exact build-and-run invocation for a Mac Catalyst executable. The
+  /// build uses the same destination, module aliases and linker surface as a
+  /// plain run; the run command is the copied executable inside the
+  /// temporary `.app` KCode assembles after the build. Pass the result of
+  /// `runRequest(for:manifest:)` as `request`.
+  public func macCatalystRunPlan(
+    for request: BuildRequest,
+    arguments programArguments: [String] = [],
+    kiosModules: KiosModuleSet = .none
+  ) throws -> MacCatalystRunPlan {
+    let executableName = try macCatalystExecutableName(for: request)
+    let buildCommand = try buildCommand(for: request, kiosModules: kiosModules)
+    let bundleDescription = MacCatalystRunBundle(
+      executableName: executableName, destination: request.destination)
+    let applications = derivedData(for: request)
+      .appending(path: "Applications", directoryHint: .isDirectory)
+    let bundle = bundleDescription.bundleURL(in: applications)
+    let runCommand = Command(
+      executable: bundleDescription.executableURL(in: bundle).path,
+      arguments: programArguments,
+      inheritsTerminal: true)
+    return MacCatalystRunPlan(
+      buildCommand: buildCommand,
+      runCommand: runCommand,
+      executableName: executableName,
+      bundle: bundle)
+  }
+
+  /// Adds KiOS resource and host-bridge variables to an executable command.
+  /// This is shared by plain `swift run` and the direct bundled executable
+  /// used for Mac Catalyst.
+  func addKiosRuntimeEnvironment(
+    to command: inout Command,
+    for request: BuildRequest,
+    products: URL
+  ) async throws {
+    guard let tree = kiosTree(for: request) else { return }
+    let environment = ProcessInfo.processInfo.environment
+    var runtime = try KiosRuntimeEnvironment(
+      kiosTree: tree.url, products: products, destination: request.destination,
+      environment: environment).variables
+    if runtime["KIOS_HOST_BRIDGE"] == nil,
+       environment["KIOS_HOST_BRIDGE"]?.isEmpty != false,
+       let bridge = try await hostBridge(for: request, in: tree) {
+      runtime["KIOS_HOST_BRIDGE"] = bridge.path
+    }
+    for (name, value) in runtime {
+      command.environment[name] = value
+    }
+  }
+
   /// A `swift package <verb>` command for `request`'s package — the
   /// dependency-management passthroughs (`resolve`, `update`,
   /// `show-dependencies`, `init`).
@@ -851,28 +925,52 @@ public struct SwiftPMDriver: Sendable {
   }
 
   /// Builds and runs the package's executable, streaming output to
-  /// `console`. The program inherits the terminal.
+  /// `console`. The program inherits the terminal. Mac Catalyst runs build
+  /// first and start the copied executable from an application bundle,
+  /// because UIKit's scene service does not recognize the bare
+  /// products-directory executable as an application.
   public func run(_ request: BuildRequest, arguments programArguments: [String] = []) async throws {
     try Self.requirePackage(at: request.package)
     let manifest = try await manifest(for: request.package, using: request)
     let runRequest = try runRequest(for: request, manifest: manifest)
+    let kiosModules = try await resolvableKiosModules(for: runRequest, manifest: manifest)
+
+    if Self.usesMacCatalystRunBundle(for: runRequest) {
+      let plan = try macCatalystRunPlan(
+        for: runRequest, arguments: programArguments, kiosModules: kiosModules)
+      console(plan.buildCommand.display)
+      let buildStatus = try await ProcessRunner.run(plan.buildCommand) { console($0) }
+      guard buildStatus == 0 else {
+        throw KCodeError.commandFailed(command: plan.buildCommand.display, status: buildStatus)
+      }
+
+      let products = try await binPath(for: runRequest)
+      let builtExecutable = products.appending(path: plan.executableName)
+      guard FileManager.default.isExecutableFile(atPath: builtExecutable.path) else {
+        throw KCodeError.artifactMissing("the executable `\(plan.executableName)` at \(builtExecutable.path)")
+      }
+      let bundleDescription = MacCatalystRunBundle(
+        executableName: plan.executableName, destination: runRequest.destination)
+      let applications = derivedData(for: runRequest)
+        .appending(path: "Applications", directoryHint: .isDirectory)
+      try bundleDescription.install(executable: builtExecutable, in: applications)
+
+      var command = plan.runCommand
+      try await addKiosRuntimeEnvironment(to: &command, for: runRequest, products: products)
+      console(command.display)
+      let status = try await ProcessRunner.run(command)
+      guard status == 0 else {
+        throw KCodeError.commandFailed(command: command.display, status: status)
+      }
+      return
+    }
+
     var command = try runCommand(
       for: runRequest, arguments: programArguments,
-      kiosModules: try await resolvableKiosModules(for: runRequest, manifest: manifest))
-    if let tree = kiosTree(for: runRequest) {
+      kiosModules: kiosModules)
+    if kiosTree(for: runRequest) != nil {
       let products = try await binPath(for: runRequest)
-      let environment = ProcessInfo.processInfo.environment
-      var runtime = try KiosRuntimeEnvironment(
-        kiosTree: tree.url, products: products, destination: runRequest.destination,
-        environment: environment).variables
-      if runtime["KIOS_HOST_BRIDGE"] == nil,
-         environment["KIOS_HOST_BRIDGE"]?.isEmpty != false,
-         let bridge = try await hostBridge(for: runRequest, in: tree) {
-        runtime["KIOS_HOST_BRIDGE"] = bridge.path
-      }
-      for (name, value) in runtime {
-        command.environment[name] = value
-      }
+      try await addKiosRuntimeEnvironment(to: &command, for: runRequest, products: products)
     }
     console(command.display)
     let status = try await ProcessRunner.run(command)

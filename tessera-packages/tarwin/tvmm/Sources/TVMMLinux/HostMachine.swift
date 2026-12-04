@@ -439,20 +439,22 @@ enum HostMachine {
     }
 
     // Devices. Every machine has the precise-time clock (§24.3 "PTP
-    // clock", VM-065): UTC and monotonic physical time, without alarms or
-    // counter cross-timestamps in this composition.
+    // clock"): UTC and monotonic physical time, each with host-generated
+    // alarms. Counter cross-timestamps remain unsupported in this
+    // composition.
     guard
-      let utc = VirtioRTCClock(kind: .utc, alarm: false, crossCounters: []),
-      let monotonic = VirtioRTCClock(kind: .monotonic, alarm: false, crossCounters: [])
+      let utc = VirtioRTCClock(kind: .utc, alarm: true, crossCounters: []),
+      let monotonic = VirtioRTCClock(kind: .monotonic, alarm: true, crossCounters: [])
     else { return .failure(.host) }
     let clock = PrecisionClock(memory: ram, lane: lane, deliver: deliver(slot: clockSlot))
     guard
       let clockDevice = VirtioRTC(
-        queueSize: queueSize, vectors: 2, clocks: [utc, monotonic], host: clock),
+        queueSize: queueSize, vectors: 3, clocks: [utc, monotonic], host: clock),
       bridge.install(clockDevice.function, slot: clockSlot)
     else { return .failure(.host) }
     clock.device = clockDevice
     defer { lane.serialized { clock.device = nil } }
+    defer { clock.stopAlarms() }
 
     let console = ConsolePort(
       memory: ram, lane: lane, output: configuration.consoleOutput, deliver: deliver(slot: 1))

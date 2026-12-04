@@ -986,14 +986,20 @@ public final class ExFatFileSystem<M: MutableVolumeMedia> {
     forget(id)
   }
 
-  /// Moves the name `name` of `parent` to `newName` of `destination`. A
-  /// file or an empty directory that holds the new name is replaced: its
+  /// Moves the name `name` of `parent` to `newName` of `destination` under
+  /// the A.5 `mode`. Replace displaces a file that holds the new name: its
   /// set is made to name the moved data in one write, so the name never
-  /// stops naming something.
-  public func rename(parent: UInt64, name: [UInt8], to destination: UInt64, newName: [UInt8])
-    throws
-  {
+  /// stops naming something. Replace never displaces a directory and a
+  /// directory moves only to an absent destination; no-replace fails when
+  /// the destination exists.
+  public func rename(
+    parent: UInt64, name: [UInt8], to destination: UInt64, newName: [UInt8],
+    mode: FsRenameMode = .replace
+  ) throws {
     try changeable()
+    // The format cannot swap two names without a partial-change window on
+    // a power cut, so an exchange is never emulated.
+    guard mode != .exchange else { throw FsFailure(.unsupported) }
     guard exNewName(newName) != nil else { throw FsFailure(.invalid) }
     guard let source = try held(parent, name) else { throw FsFailure(.notFound) }
     let id = try node(in: parent, source)
@@ -1003,6 +1009,10 @@ public final class ExFatFileSystem<M: MutableVolumeMedia> {
       if source.name == newName { return }
       // The same set under another spelling: it is written anew.
       target = nil
+    }
+    if let target {
+      if mode == .noReplace { throw FsFailure(.exists) }
+      if target.isDirectory || record.isDirectory { throw FsFailure(.unsupported) }
     }
     if record.isDirectory {
       var ancestor = destination

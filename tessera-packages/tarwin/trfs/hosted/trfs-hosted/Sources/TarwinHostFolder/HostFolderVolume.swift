@@ -18,6 +18,22 @@ private func linuxFSetXattr(_ fd: Int32, _ name: UnsafePointer<CChar>, _ value: 
 private func linuxFListXattr(_ fd: Int32, _ list: UnsafeMutablePointer<CChar>?, _ size: Int) -> Int
 @_silgen_name("fremovexattr")
 private func linuxFRemoveXattr(_ fd: Int32, _ name: UnsafePointer<CChar>) -> Int32
+// glibc 2.28; Swift's Glibc module does not import it. RENAME_NOREPLACE is
+// 1 and RENAME_EXCHANGE 2 on every Linux architecture.
+@_silgen_name("renameat2")
+private func linuxRenameat2(
+  _ oldfd: Int32, _ old: UnsafePointer<CChar>, _ newfd: Int32, _ new: UnsafePointer<CChar>,
+  _ flags: UInt32
+) -> Int32
+#endif
+#if os(macOS)
+// renameatxnp with RENAME_EXCL (4) or RENAME_SWAP (2): the exchange and
+// no-replace modes of the A.5 rename on the Mac's file system.
+@_silgen_name("renameatxnp")
+private func macRenameatxnp(
+  _ oldfd: Int32, _ old: UnsafePointer<CChar>, _ newfd: Int32, _ new: UnsafePointer<CChar>,
+  _ flags: UInt32
+) -> Int32
 #endif
 
 /// A Mac folder the user granted through the picker, served to Tarwin as an
@@ -91,6 +107,27 @@ public final class HostFolderVolume: @unchecked Sendable {
       for (id, p) in t.paths where p.starts(with: from) {
         let moved = to + p.dropFirst(from.count)
         t.ids[p] = nil
+        t.paths[id] = moved
+        t.ids[moved] = id
+      }
+    }
+  }
+  /// The node-table half of an exchange rename: the two prefixes trade
+  /// places, so every node beneath either keeps its identity.
+  private func exchangePaths(_ x: [[UInt8]], _ y: [[UInt8]]) {
+    table.withLock { t in
+      var updates: [(UInt64, [[UInt8]])] = []
+      for (id, p) in t.paths {
+        if p.starts(with: x) {
+          updates.append((id, y + p.dropFirst(x.count)))
+        } else if p.starts(with: y) {
+          updates.append((id, x + p.dropFirst(y.count)))
+        }
+      }
+      for (id, _) in updates {
+        if let p = t.paths[id] { t.ids[p] = nil }
+      }
+      for (id, moved) in updates {
         t.paths[id] = moved
         t.ids[moved] = id
       }
@@ -485,7 +522,12 @@ public final class HostFolderVolume: @unchecked Sendable {
       return (.ok, 0)
 
     case .rename:
-      guard r.output == 0, r.offset == 0, let to = self.path(r.other) else {
+      // The offset is the A.5 mode: 1 no-replace, 2 replace, 3 exchange.
+      // The kernel's checks authorize the call; the atomic rename here is
+      // the truth of the change, so a mode the host cannot perform
+      // atomically is unsupported rather than emulated.
+      guard r.output == 0, let mode = FsRenameMode(rawValue: r.offset), let to = self.path(r.other)
+      else {
         return (.invalid, 0)
       }
       guard let both = name(), let sep = both.firstIndex(of: 0) else { return (.invalid, 0) }
@@ -493,15 +535,44 @@ public final class HostFolderVolume: @unchecked Sendable {
       guard Self.validName(old), Self.validName(new) else { return (.invalid, 0) }
       let from = path + [old], dest = to + [new]
       guard !dest.starts(with: from) || dest == from else { return (.invalid, 0) }
+      guard let sourceState = lstat(from) else { return (.notFound, 0) }
+      let targetState = lstat(dest)
+      // A directory moves only to an absent destination, and replace and
+      // exchange never displace a directory.
+      if Self.kind(sourceState).dir, targetState != nil { return (.unsupported, 0) }
+      if let targetState, Self.kind(targetState).dir, mode != .noReplace {
+        return (.unsupported, 0)
+      }
+      if mode == .exchange {
+        guard targetState != nil else { return (.notFound, 0) }
+        guard let targetState, !Self.kind(targetState).dir, !Self.kind(sourceState).dir
+        else { return (.unsupported, 0) }
+      }
       let a = openDir(path[...]), b = openDir(to[...])
       defer {
         if a >= 0 { close(a) }
         if b >= 0 { close(b) }
       }
       guard a >= 0, b >= 0 else { return (.notFound, 0) }
-      let rc = Self.cstr(old) { o in Self.cstr(new) { renameat(a, o, b, $0) } }
-      guard rc == 0 else { return (Self.status(errno), 0) }
-      move(from, dest)
+      let rc: Int32
+      switch mode {
+      case .replace:
+        rc = Self.cstr(old) { o in Self.cstr(new) { renameat(a, o, b, $0) } }
+      case .noReplace, .exchange:
+        #if os(macOS)
+        let flags: UInt32 = mode == .exchange ? 2 : 4
+        rc = Self.cstr(old) { o in Self.cstr(new) { macRenameatxnp(a, o, b, $0, flags) } }
+        #else
+        let flags: UInt32 = mode == .exchange ? 2 : 1
+        rc = Self.cstr(old) { o in Self.cstr(new) { linuxRenameat2(a, o, b, $0, flags) } }
+        #endif
+      }
+      guard rc == 0 else {
+        if errno == ENOSYS || errno == EINVAL { return (.unsupported, 0) }
+        if errno == EEXIST { return (.exists, 0) }
+        return (Self.status(errno), 0)
+      }
+      if mode == .exchange { exchangePaths(from, dest) } else { move(from, dest) }
       return (.ok, 0)
 
     case .flush, .sync:

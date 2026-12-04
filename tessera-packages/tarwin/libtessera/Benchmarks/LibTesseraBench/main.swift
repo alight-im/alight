@@ -156,6 +156,18 @@ for count in [0, 64, LaunchInfo.maximumArguments] {
     }
   }
 }
+do {
+  let empty = UnsafeRawBufferPointer(start: nil, count: 0)
+  let list = [UnsafeRawBufferPointer](repeating: empty, count: 64)
+  let url = Array("tessera://documents/example".utf8)
+  url.withUnsafeBytes { address in
+    measure("launch info create URL, 64 arguments", iterations: 2_000) { _ in
+      list.withUnsafeBufferPointer {
+        _ = try? tessera.launchInfoCreateURL(address: address, arguments: $0)
+      }
+    }
+  }
+}
 
 // The Launcher's Process.create marshals a fixed 64-byte record: constant
 // work, whatever the process is made from.

@@ -35,13 +35,15 @@ fi
 
 # The generated sources every build of TarwinUpdate compiles: the digest of
 # the system-call table and the train window of TARWIN-CHANGES.md.
-if ! "$nicecmd" -n 10 swift run -j 2 --package-path "$package" tarwin-call-table-digest \
+if ! "$nicecmd" -n 10 swift run -j 2 --package-path "$package" \
+  --scratch-path "$out/swiftpm" tarwin-call-table-digest \
   "$tarwin/tarwin-syscall/Sources/TarwinSyscall/CallNumbers.swift" \
   "$out/RunningCallTable.swift" >"$out/table.log" 2>&1; then
   cat "$out/table.log" >&2
   exit 1
 fi
-if ! "$nicecmd" -n 10 swift run -j 2 --package-path "$package" tarwin-train-window \
+if ! "$nicecmd" -n 10 swift run -j 2 --package-path "$package" \
+  --scratch-path "$out/swiftpm" tarwin-train-window \
   "$tarwin/TARWIN-CHANGES.md" "$out/RunningTrainWindow.swift" \
   >"$out/window.log" 2>&1; then
   cat "$out/window.log" >&2

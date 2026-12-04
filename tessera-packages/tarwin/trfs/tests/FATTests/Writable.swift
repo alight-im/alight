@@ -154,6 +154,38 @@ final class WritableFatTests: XCTestCase {
     XCTAssertNil(m.node("a"))
   }
 
+  /// The A.5 rename modes over the wire: no-replace fails only where the
+  /// destination exists, replace displaces a file, and an exchange is
+  /// unsupported rather than emulated on a format that cannot swap two
+  /// names without a partial-change window.
+  func testRenameModes() throws {
+    let image = try tools.format("modes", ["-F", "32"], kibibytes: 34000)
+    let m = try FatMount(image)
+    let root = m.volume.root
+    let first = try m.make(root, "first.txt").get()
+    XCTAssertEqual(try m.put(first, 0, pattern(100, 3)).get(), 100)
+    let second = try m.make(root, "second.txt").get()
+    XCTAssertEqual(try m.put(second, 0, pattern(200, 5)).get(), 200)
+
+    // No-replace onto an existing name fails and changes nothing.
+    XCTAssertEqual(
+      m.rename(root, "first.txt", root, "second.txt", mode: .noReplace), .status(.exists))
+    XCTAssertEqual(m.get(m.node("first.txt")!), pattern(100, 3))
+    XCTAssertEqual(m.get(m.node("second.txt")!), pattern(200, 5))
+    // No-replace onto an absent name moves.
+    XCTAssertNil(m.rename(root, "first.txt", root, "moved.txt", mode: .noReplace))
+    XCTAssertNil(m.node("first.txt"))
+    XCTAssertEqual(m.get(m.node("moved.txt")!), pattern(100, 3))
+    // Replace onto an existing file still displaces it.
+    XCTAssertNil(m.rename(root, "moved.txt", root, "second.txt"))
+    XCTAssertEqual(m.get(m.node("second.txt")!), pattern(100, 3))
+    // Exchange is unsupported, never emulated.
+    XCTAssertEqual(
+      m.rename(root, "second.txt", root, "second.txt", mode: .exchange), .status(.unsupported))
+    XCTAssertNil(m.volume.sync(root))
+    XCTAssertEqual(try tools.run("fsck.fat", ["-n", image]).0, 0)
+  }
+
   /// A full volume takes what fits and says so; nothing is lost and space
   /// comes back when files go.
   func testFullVolume() throws {

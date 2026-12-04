@@ -127,6 +127,30 @@ extension LibTessera {
   public mutating func launchInfoCreate(
     reason: LaunchInfo.Reason, arguments: UnsafeBufferPointer<UnsafeRawBufferPointer>
   ) throws(TesseraError) -> Handle {
+    try launchInfoCreate(reason: reason, arguments: arguments, url: nil)
+  }
+
+  /// Makes the `LaunchInfo` Memory of a typed URL launch: reason `url`, with
+  /// the address in the record's URL field rather than added to the argument
+  /// vector. The address is UTF-8, nonempty, at most 4,096 bytes and carries
+  /// no ASCII control or space byte, the shape every backend's reader accepts.
+  public mutating func launchInfoCreateURL(
+    address: UnsafeRawBufferPointer,
+    arguments: UnsafeBufferPointer<UnsafeRawBufferPointer>
+  ) throws(TesseraError) -> Handle {
+    guard !address.isEmpty, address.count <= LaunchInfo.maximumArgumentBytes,
+      isUTF8(address)
+    else { throw TesseraError(.invalidArgument) }
+    for byte in address where byte <= 32 || byte == 127 {
+      throw TesseraError(.invalidArgument)
+    }
+    return try launchInfoCreate(reason: .url, arguments: arguments, url: address)
+  }
+
+  private mutating func launchInfoCreate(
+    reason: LaunchInfo.Reason, arguments: UnsafeBufferPointer<UnsafeRawBufferPointer>,
+    url: UnsafeRawBufferPointer?
+  ) throws(TesseraError) -> Handle {
     guard arguments.count <= LaunchInfo.maximumArguments,
       arguments.isEmpty || arguments.baseAddress != nil
     else { throw TesseraError(.invalidArgument) }
@@ -135,9 +159,17 @@ extension LibTessera {
     var size: UInt64 = 48
     for argument in arguments {
       guard argument.count <= LaunchInfo.maximumArgumentBytes,
-        argument.isEmpty || argument.baseAddress != nil
+        argument.isEmpty || argument.baseAddress != nil, isUTF8(argument)
       else { throw TesseraError(.invalidArgument) }
       let padded = (UInt64(argument.count) + 7) & ~UInt64(7)
+      let (next, overflow) = size.addingReportingOverflow(8 + padded)
+      guard !overflow, next <= LaunchInfo.maximumEncodedBytes else {
+        throw TesseraError(.invalidArgument)
+      }
+      size = next
+    }
+    if let url {
+      let padded = (UInt64(url.count) + 7) & ~UInt64(7)
       let (next, overflow) = size.addingReportingOverflow(8 + padded)
       guard !overflow, next <= LaunchInfo.maximumEncodedBytes else {
         throw TesseraError(.invalidArgument)
@@ -165,12 +197,63 @@ extension LibTessera {
         }
         offset += 8 + ((UInt64(argument.count) + 7) & ~UInt64(7))
       }
+      if let url {
+        try withRecord(16) { (record) throws(TesseraError) in
+          Wire.put(UInt64(1), record, 0)
+          Wire.put(UInt64(url.count), record, 8)
+          try memoryWrite(memory, offset: offset, in: UnsafeRawBufferPointer(record))
+        }
+        try memoryWrite(memory, offset: offset + 16, in: url)
+      }
       return memory
     } catch {
       try? handleClose(memory)
       throw error
     }
   }
+}
+
+/// Whether `bytes` is well-formed UTF-8: shortest forms only, no surrogates
+/// and no scalar above U+10FFFF. Strings in the wire format are UTF-8, so a
+/// launch record carrying anything else is malformed before it reaches the
+/// kernel.
+private func isUTF8(_ bytes: UnsafeRawBufferPointer) -> Bool {
+  var i = 0
+  while i < bytes.count {
+    let first = bytes[i]
+    if first < 0x80 {
+      i += 1
+      continue
+    }
+    let length: Int
+    var scalar: UInt32
+    var minimum: UInt32
+    if first & 0xE0 == 0xC0 {
+      length = 2
+      scalar = UInt32(first & 0x1F)
+      minimum = 0x80
+    } else if first & 0xF0 == 0xE0 {
+      length = 3
+      scalar = UInt32(first & 0x0F)
+      minimum = 0x800
+    } else if first & 0xF8 == 0xF0 {
+      length = 4
+      scalar = UInt32(first & 0x07)
+      minimum = 0x1_0000
+    } else {
+      return false
+    }
+    guard i + length <= bytes.count else { return false }
+    for j in 1..<length {
+      let continuation = bytes[i + j]
+      guard continuation & 0xC0 == 0x80 else { return false }
+      scalar = scalar << 6 | UInt32(continuation & 0x3F)
+    }
+    guard scalar >= minimum, scalar <= 0x10_FFFF, !(0xD800...0xDFFF).contains(scalar)
+    else { return false }
+    i += length
+  }
+  return true
 }
 
 /// The process's entitlements (LibTessera.md section 11.5): name/value

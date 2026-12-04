@@ -22,8 +22,14 @@ struct Run: AsyncParsableCommand {
       let manifest = try await driver.manifest(for: request.package, using: request)
       let runRequest = try driver.runRequest(for: request, manifest: manifest)
       let modules = try await driver.resolvableKiosModules(for: runRequest, manifest: manifest)
-      print(try driver.runCommand(
-        for: runRequest, arguments: programArguments, kiosModules: modules).display)
+      if SwiftPMDriver.usesMacCatalystRunBundle(for: runRequest) {
+        let plan = try driver.macCatalystRunPlan(
+          for: runRequest, arguments: programArguments, kiosModules: modules)
+        print(plan.buildCommand.display + " && " + plan.runCommand.display)
+      } else {
+        print(try driver.runCommand(
+          for: runRequest, arguments: programArguments, kiosModules: modules).display)
+      }
       return
     }
     try await driver.run(request, arguments: programArguments)

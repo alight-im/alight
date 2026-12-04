@@ -1,0 +1,143 @@
+import Foundation
+
+/// The two-step invocation a Mac Catalyst run needs: SwiftPM builds the
+/// executable, then the copied executable starts from its application
+/// bundle. `runCommand` is a direct process invocation rather than another
+/// `swift run`, whose own child process would not carry the bundle path.
+public struct MacCatalystRunPlan: Sendable, Equatable {
+  /// The SwiftPM build invocation.
+  public var buildCommand: Command
+  /// The bundled executable invocation.
+  public var runCommand: Command
+  /// The executable product or target name.
+  public var executableName: String
+  /// The application bundle KCode assembles.
+  public var bundle: URL
+
+  /// Creates a run plan.
+  public init(buildCommand: Command, runCommand: Command, executableName: String, bundle: URL) {
+    self.buildCommand = buildCommand
+    self.runCommand = runCommand
+    self.executableName = executableName
+    self.bundle = bundle
+  }
+}
+
+/// The temporary application bundle a Mac Catalyst executable runs from.
+/// UIKit's window system recognizes a Catalyst process as an application by
+/// its bundle path and `Info.plist`; the executable itself remains the
+/// SwiftPM build product, copied into the bundle rather than linked again.
+struct MacCatalystRunBundle: Sendable, Equatable {
+  /// The executable's file name and the bundle's base name.
+  var executableName: String
+  /// The minimum system version written into the bundle.
+  var minimumSystemVersion: String
+
+  /// Creates the bundle description for an executable and destination.
+  init(executableName: String, destination: Destination?) {
+    self.executableName = executableName
+    minimumSystemVersion = destination?.osVersion ?? Platform.macCatalyst.defaultOSVersion
+  }
+
+  /// The bundle directory inside `applicationsDirectory`.
+  func bundleURL(in applicationsDirectory: URL) -> URL {
+    applicationsDirectory.appending(path: "\(executableName).app", directoryHint: .isDirectory)
+  }
+
+  /// Where the executable runs inside `bundle`.
+  func executableURL(in bundle: URL) -> URL {
+    bundle.appending(path: "Contents/MacOS/\(executableName)")
+  }
+
+  /// Copies `executable` into a freshly assembled bundle in
+  /// `applicationsDirectory` and returns the bundle. Replacing the whole
+  /// bundle keeps a previous run's executable or property list from being
+  /// reused after the target or destination changed.
+  @discardableResult
+  func install(executable: URL, in applicationsDirectory: URL) throws -> URL {
+    let bundle = bundleURL(in: applicationsDirectory)
+    if FileManager.default.fileExists(atPath: bundle.path) {
+      try FileManager.default.removeItem(at: bundle)
+    }
+    let contents = bundle.appending(path: "Contents", directoryHint: .isDirectory)
+    let macOS = contents.appending(path: "MacOS", directoryHint: .isDirectory)
+    try FileManager.default.createDirectory(at: macOS, withIntermediateDirectories: true)
+    try FileManager.default.copyItem(at: executable, to: macOS.appending(path: executableName))
+    try Data(infoPlist.utf8).write(to: contents.appending(path: "Info.plist"))
+    return bundle
+  }
+
+  /// The property list UIKit reads when deciding whether the process is a
+  /// scene-capable Catalyst application. SwiftPM resource bundles do not
+  /// move into this directory: they remain in the products directory named
+  /// by `PACKAGE_RESOURCE_BUNDLE_PATH`.
+  var infoPlist: String {
+    """
+    <?xml version="1.0" encoding="UTF-8"?>
+    <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+    <plist version="1.0">
+    <dict>
+        <key>CFBundleExecutable</key>
+        <string>\(Self.xmlEscaped(executableName))</string>
+        <key>CFBundleIdentifier</key>
+        <string>\(Self.xmlEscaped(bundleIdentifier))</string>
+        <key>CFBundleName</key>
+        <string>\(Self.xmlEscaped(executableName))</string>
+        <key>CFBundlePackageType</key>
+        <string>APPL</string>
+        <key>CFBundleShortVersionString</key>
+        <string>1.0</string>
+        <key>CFBundleVersion</key>
+        <string>1</string>
+        <key>CFBundleSupportedPlatforms</key>
+        <array>
+            <string>MacOSX</string>
+        </array>
+        <key>LSMinimumSystemVersion</key>
+        <string>\(Self.xmlEscaped(minimumSystemVersion))</string>
+        <key>UIDeviceFamily</key>
+        <array>
+            <integer>2</integer>
+            <integer>6</integer>
+        </array>
+        <key>UIApplicationSupportsIndirectInputEvents</key>
+        <true/>
+        <key>UIApplicationSceneManifest</key>
+        <dict>
+            <key>UIApplicationSupportsMultipleScenes</key>
+            <true/>
+        </dict>
+    </dict>
+    </plist>
+    """
+  }
+
+  /// A stable local-run bundle identifier. This is not a distribution
+  /// identity; it only has to be well formed and unique enough for the
+  /// executable being started.
+  var bundleIdentifier: String {
+    var characters = ""
+    for character in executableName.lowercased() {
+      if character.isASCII, character.isLetter || character.isNumber {
+        characters.append(character)
+      } else if character == "-" || character == "_" {
+        characters.append("-")
+      } else if character == "." {
+        characters.append(character)
+      }
+    }
+    let leaf = characters.isEmpty ? "executable" : characters
+    return "kcode.\(leaf)"
+  }
+
+  /// Escapes the five XML property-list metacharacters. Ampersand is
+  /// replaced first so later replacements are not escaped again.
+  static func xmlEscaped(_ string: String) -> String {
+    string
+      .replacingOccurrences(of: "&", with: "&amp;")
+      .replacingOccurrences(of: "<", with: "&lt;")
+      .replacingOccurrences(of: ">", with: "&gt;")
+      .replacingOccurrences(of: "\"", with: "&quot;")
+      .replacingOccurrences(of: "'", with: "&apos;")
+  }
+}

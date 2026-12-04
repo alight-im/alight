@@ -161,7 +161,7 @@ final class HostFolderTests: XCTestCase {
     XCTAssertEqual(
       call(.symbolicLink, roDocs, input: payload, out: 8, on: ro).0, .readOnly)
     XCTAssertEqual(
-      call(.rename, docs, other: 1, input: Array("created".utf8) + [0] + Array("moved".utf8)).0,
+      call(.rename, docs, other: 1, offset: 2, input: Array("created".utf8) + [0] + Array("moved".utf8)).0,
       .ok)
     XCTAssertEqual(call(.readLink, created, out: 4096).1, target, "the node follows rename")
     XCTAssertEqual(call(.remove, 1, input: Array("moved".utf8)).0, .ok)
@@ -220,7 +220,7 @@ final class HostFolderTests: XCTestCase {
     XCTAssertEqual(readFile(dir + "/new/f"), "hello")
     let docs = try XCTUnwrap(lookup(1, "docs"))
     XCTAssertEqual(
-      call(.rename, newDir, other: docs, input: Array("f".utf8) + [0] + Array("g".utf8)).0, .ok)
+      call(.rename, newDir, other: docs, offset: 2, input: Array("f".utf8) + [0] + Array("g".utf8)).0, .ok)
     XCTAssertEqual(readFile(dir + "/docs/g"), "hello")
     XCTAssertEqual(call(.read, f, out: 16).1, Array("hello".utf8), "node follows rename")
     XCTAssertEqual(call(.remove, 1, input: Array("docs".utf8)).0, .notEmpty)
@@ -235,6 +235,74 @@ final class HostFolderTests: XCTestCase {
     XCTAssertEqual(statistics.maxNameBytes, 255)
     XCTAssertEqual(statistics.flags & FsVolumeStatistics.readOnly, 0)
     XCTAssertEqual(call(.statFileSystem, 1, out: 16).0, .invalid)
+  }
+
+  /// The A.5 rename modes against a real file system: no-replace is atomic
+  /// (renameat2 or renameatxnp, never a check-then-act emulation), exchange
+  /// swaps the inode identities of two files, mode 0 is invalid, and
+  /// directories are never displaced.
+  func testRenameModes() throws {
+    let first = id(call(.create, 1, offset: 1, input: Array("first".utf8), out: 8).1)
+    shares.input = Array("one".utf8)
+    var record = FsRecord(
+      op: .write, id: nextID, node: first, other: 0, offset: 0, input: 1, output: 0,
+      inputBytes: 3, outputBytes: 0)
+    nextID += 1
+    XCTAssertEqual(v.handle(record, shares: &shares).0, .ok)
+    let second = id(call(.create, 1, offset: 1, input: Array("second".utf8), out: 8).1)
+    shares.input = Array("two".utf8)
+    record = FsRecord(
+      op: .write, id: nextID, node: second, other: 0, offset: 0, input: 1, output: 0,
+      inputBytes: 3, outputBytes: 0)
+    nextID += 1
+    XCTAssertEqual(v.handle(record, shares: &shares).0, .ok)
+    shares.input = []
+
+    // Mode 0 is invalid.
+    XCTAssertEqual(
+      call(.rename, 1, other: 1, offset: 0, input: Array("first".utf8) + [0] + Array("x".utf8)).0,
+      .invalid)
+    // No-replace onto an existing name fails; nothing changes.
+    XCTAssertEqual(
+      call(.rename, 1, other: 1, offset: 1, input: Array("first".utf8) + [0] + Array("second".utf8)).0,
+      .exists)
+    XCTAssertEqual(readFile(dir + "/first"), "one")
+    XCTAssertEqual(readFile(dir + "/second"), "two")
+    // No-replace onto an absent name moves.
+    XCTAssertEqual(
+      call(.rename, 1, other: 1, offset: 1, input: Array("first".utf8) + [0] + Array("moved".utf8)).0,
+      .ok)
+    XCTAssertEqual(readFile(dir + "/moved"), "one")
+    // Exchange swaps the two files: each name keeps its own node identity
+    // in the table, and the contents trade places.
+    XCTAssertEqual(
+      call(.rename, 1, other: 1, offset: 3, input: Array("moved".utf8) + [0] + Array("second".utf8)).0,
+      .ok)
+    XCTAssertEqual(readFile(dir + "/moved"), "two")
+    XCTAssertEqual(readFile(dir + "/second"), "one")
+    // Exchange needs both names.
+    XCTAssertEqual(
+      call(.rename, 1, other: 1, offset: 3, input: Array("moved".utf8) + [0] + Array("absent".utf8)).0,
+      .notFound)
+    // A directory is never displaced.
+    let sub = id(call(.create, 1, offset: 2, input: Array("sub".utf8), out: 8).1)
+    XCTAssertEqual(
+      call(.rename, 1, other: 1, offset: 2, input: Array("moved".utf8) + [0] + Array("sub".utf8)).0,
+      .unsupported)
+    XCTAssertEqual(
+      call(.rename, 1, other: 1, offset: 3, input: Array("sub".utf8) + [0] + Array("second".utf8)).0,
+      .unsupported)
+    XCTAssertEqual(
+      call(.rename, 1, other: 1, offset: 2, input: Array("sub".utf8) + [0] + Array("second".utf8)).0,
+      .unsupported)
+    // A directory moves to an absent destination.
+    XCTAssertEqual(
+      call(.rename, 1, other: 1, offset: 1, input: Array("sub".utf8) + [0] + Array("moved-dir".utf8)).0,
+      .ok)
+    XCTAssertEqual(call(.remove, 1, input: Array("moved-dir".utf8)).0, .ok)
+    XCTAssertEqual(call(.remove, 1, input: Array("moved".utf8)).0, .ok)
+    XCTAssertEqual(call(.remove, 1, input: Array("second".utf8)).0, .ok)
+    _ = sub
   }
 
   func testHardLinkCreatesASecondNameInsideTheGrant() throws {

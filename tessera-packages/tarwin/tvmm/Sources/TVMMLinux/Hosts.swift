@@ -826,14 +826,253 @@ final class PersistentMemory: DeviceHost, PersistentMemoryHost, @unchecked Senda
   }
 }
 
-/// The machine's precise-time clock (§24.3 "PTP clock", VM-065): UTC and
-/// monotonic physical time read from the hosting kernel. This composition
-/// offers no alarm clocks and no counter cross-timestamps; a request of one
-/// the device does not offer never reaches these methods.
+@_silgen_name("ppoll")
+private func hostPPoll(
+  _ descriptors: UnsafeMutablePointer<pollfd>?, _ count: UInt,
+  _ timeout: UnsafePointer<timespec>?, _ mask: UnsafeRawPointer?
+) -> Int32
+
+/// The host alarm generation behind the precise-time clock. One worker owns
+/// the timing of every clock: arming only replaces shared worker state and
+/// pokes a pipe, while the worker re-reads the hosting clock and sleeps with
+/// `ppoll` until the nearest deadline. A callback carries the generation it
+/// was armed with; the device lane decides whether that generation is still
+/// current, so replacement never has to wait for a sleeping worker.
+final class PrecisionClockAlarmWorker: @unchecked Sendable {
+  struct Alarm: Equatable {
+    let kind: VirtioRTCClockKind
+    let time: UInt64
+    let generation: UInt64
+  }
+
+  private var mutex = pthread_mutex_t()
+  private var alarms: [UInt16: Alarm] = [:]
+  private var stopping = false
+  private let wakeRead: Int32
+  private let wakeWrite: Int32
+  private let expired: (UInt16, UInt64, Alarm) -> Void
+  private var thread: HostThread?
+
+  init?(expired: @escaping (UInt16, UInt64, Alarm) -> Void) {
+    var descriptors = [Int32](repeating: 0, count: 2)
+    guard pipe(&descriptors) == 0 else { return nil }
+    wakeRead = descriptors[0]
+    wakeWrite = descriptors[1]
+    self.expired = expired
+    pthread_mutex_init(&mutex, nil)
+    let readFlags = fcntl(wakeRead, F_GETFL)
+    let writeFlags = fcntl(wakeWrite, F_GETFL)
+    guard readFlags >= 0, writeFlags >= 0,
+      fcntl(wakeRead, F_SETFD, FD_CLOEXEC) == 0,
+      fcntl(wakeWrite, F_SETFD, FD_CLOEXEC) == 0,
+      fcntl(wakeRead, F_SETFL, readFlags | O_NONBLOCK) == 0,
+      fcntl(wakeWrite, F_SETFL, writeFlags | O_NONBLOCK) == 0,
+      start()
+    else {
+      close(wakeRead)
+      close(wakeWrite)
+      pthread_mutex_destroy(&mutex)
+      return nil
+    }
+  }
+
+  deinit {
+    stop()
+    close(wakeRead)
+    close(wakeWrite)
+    pthread_mutex_destroy(&mutex)
+  }
+
+  private func start() -> Bool {
+    guard let made = HostThread({ [unowned self] in self.run() }) else { return false }
+    thread = made
+    return true
+  }
+
+  private func wake() {
+    var byte: UInt8 = 1
+    _ = withUnsafePointer(to: &byte) { write(wakeWrite, $0, 1) }
+  }
+
+  func arm(clockID: UInt16, alarm: Alarm) {
+    pthread_mutex_lock(&mutex)
+    alarms[clockID] = alarm
+    pthread_mutex_unlock(&mutex)
+    wake()
+  }
+
+  func cancel(clockID: UInt16) {
+    pthread_mutex_lock(&mutex)
+    alarms.removeValue(forKey: clockID)
+    pthread_mutex_unlock(&mutex)
+    wake()
+  }
+
+  func cancelAll() {
+    pthread_mutex_lock(&mutex)
+    alarms.removeAll()
+    pthread_mutex_unlock(&mutex)
+    wake()
+  }
+
+  func stop() {
+    pthread_mutex_lock(&mutex)
+    let alreadyStopped = stopping
+    stopping = true
+    pthread_mutex_unlock(&mutex)
+    guard !alreadyStopped else { return }
+    wake()
+    thread?.join()
+    thread = nil
+  }
+
+  private static func reading(_ clock: VirtioRTCClockKind) -> UInt64? {
+    let source: clockid_t
+    switch clock {
+    case .utc: source = CLOCK_REALTIME
+    case .monotonic: source = CLOCK_MONOTONIC
+    }
+    var time = timespec()
+    guard clock_gettime(source, &time) == 0, time.tv_sec >= 0,
+      time.tv_nsec >= 0, time.tv_nsec < 1_000_000_000
+    else { return nil }
+    return UInt64(time.tv_sec) &* 1_000_000_000 &+ UInt64(time.tv_nsec)
+  }
+
+  private func takeExpired(_ alarm: Alarm, clockID: UInt16) {
+    pthread_mutex_lock(&mutex)
+    if alarms[clockID] == alarm { alarms.removeValue(forKey: clockID) }
+    pthread_mutex_unlock(&mutex)
+  }
+
+  private func drainWakePipe() {
+    var bytes = [UInt8](repeating: 0, count: 64)
+    while true {
+      let count = bytes.withUnsafeMutableBytes { read(wakeRead, $0.baseAddress, $0.count) }
+      if count <= 0 { break }
+    }
+  }
+
+  private func run() {
+    var descriptor = pollfd(fd: wakeRead, events: Int16(POLLIN), revents: 0)
+    while true {
+      pthread_mutex_lock(&mutex)
+      let stop = stopping
+      let snapshot = alarms
+      pthread_mutex_unlock(&mutex)
+      if stop { return }
+
+      var expiredNow: [(UInt16, Alarm)] = []
+      var nearestDelay: UInt64?
+      var clockFailure = false
+      for (clockID, alarm) in snapshot {
+        guard let now = Self.reading(alarm.kind) else {
+          clockFailure = true
+          continue
+        }
+        if now >= alarm.time {
+          expiredNow.append((clockID, alarm))
+        } else {
+          let delay = alarm.time - now
+          nearestDelay = min(nearestDelay ?? delay, delay)
+        }
+      }
+
+      if !expiredNow.isEmpty {
+        for (clockID, alarm) in expiredNow {
+          // Removal is internal worker bookkeeping only. The lane generation
+          // remains the authority, so a replacement made while the callback
+          // waits for the lane cannot be fired by this older expiration.
+          takeExpired(alarm, clockID: clockID)
+          expired(clockID, alarm.generation, alarm)
+        }
+        continue
+      }
+
+      descriptor.revents = 0
+      let ready: Int32
+      if clockFailure {
+        var retry = timespec(tv_sec: 1, tv_nsec: 0)
+        ready = hostPPoll(&descriptor, 1, &retry, nil)
+      } else if let delay = nearestDelay {
+        // A far deadline is reevaluated at least hourly; the pipe still wakes
+        // the worker immediately for replacement or teardown. Clamping keeps
+        // the conversion into the host timespec representation bounded.
+        let bounded = min(delay, 3_600_000_000_000)
+        var timeout = timespec(
+          tv_sec: Int(bounded / 1_000_000_000), tv_nsec: Int(bounded % 1_000_000_000))
+        ready = hostPPoll(&descriptor, 1, &timeout, nil)
+      } else {
+        ready = hostPPoll(&descriptor, 1, nil, nil)
+      }
+      if ready > 0, descriptor.revents & Int16(POLLIN) != 0 { drainWakePipe() }
+    }
+  }
+}
+
+/// The machine's precise-time clock (§24.3 "PTP clock"): UTC and monotonic
+/// physical time read from the hosting kernel, with alarms generated by its
+/// worker. Cross-timestamps are still not offered; a request of one the
+/// device does not offer never reaches these methods.
 final class PrecisionClock: DeviceHost, VirtioRTCHost, @unchecked Sendable {
   var device: VirtioRTC?
+  private var alarms: PrecisionClockAlarmWorker?
+  /// Lane-owned generation state. `next` never moves backwards across reset,
+  /// while `current` is the only generation a worker callback may fire.
+  private var nextGeneration: [UInt16: UInt64] = [:]
+  private var currentGeneration: [UInt16: UInt64] = [:]
 
-  func reset() -> Bool { true }
+  private func generation(for clockID: UInt16) -> UInt64? {
+    let last = nextGeneration[clockID] ?? 0
+    guard last != UInt64.max else { return nil }
+    let generation = last + 1
+    nextGeneration[clockID] = generation
+    currentGeneration[clockID] = generation
+    return generation
+  }
+
+  private func invalidate(clockID: UInt16) {
+    currentGeneration[clockID] = 0
+  }
+
+  func reset() -> Bool {
+    for clockID in Array(currentGeneration.keys) { invalidate(clockID: clockID) }
+    alarms?.cancelAll()
+    return true
+  }
+
+  private func makeAlarms() -> PrecisionClockAlarmWorker? {
+    if let alarms { return alarms }
+    let worker = PrecisionClockAlarmWorker { [weak self] clockID, generation, alarm in
+      guard let self else { return }
+      self.lane.serialized {
+        guard self.currentGeneration[clockID] == generation else { return }
+        guard let device = self.device else {
+          self.invalidate(clockID: clockID)
+          return
+        }
+        if device.alarmFired(clockID: clockID) {
+          // Virtio alarms are one expiration, not a repeating timer. The
+          // guest-visible enabled bit remains what it was; only the host
+          // generation is consumed.
+          self.invalidate(clockID: clockID)
+        } else if self.currentGeneration[clockID] == generation {
+          // UTC can be stepped backwards between the worker's observation
+          // and the lane's validation. Rearming the same generation preserves
+          // exactly-once expiry without giving a stale replacement life.
+          self.alarms?.arm(clockID: clockID, alarm: alarm)
+        }
+        self.lane.wakeAll()
+      }
+    }
+    guard let worker else { return nil }
+    alarms = worker
+    return worker
+  }
+
+  func stopAlarms() {
+    alarms?.stop()
+  }
 
   func clockReading(clockID: UInt16, clock: VirtioRTCClock) -> UInt64? {
     let source: clockid_t
@@ -857,7 +1096,28 @@ final class PrecisionClock: DeviceHost, VirtioRTCHost, @unchecked Sendable {
   func setAlarm(
     clockID: UInt16, clock: VirtioRTCClock, time: UInt64, enabled: Bool
   ) -> VirtioRTCAlarmHostAnswer {
-    .failure
+    guard enabled else {
+      alarms?.cancel(clockID: clockID)
+      invalidate(clockID: clockID)
+      return .disabled
+    }
+    guard clock.alarm, let now = clockReading(clockID: clockID, clock: clock) else {
+      return .failure
+    }
+    if time <= now {
+      alarms?.cancel(clockID: clockID)
+      invalidate(clockID: clockID)
+      return .expired
+    }
+    // Worker or generation exhaustion is definite pre-commit failure: the
+    // previous host alarm, if any, remains exactly as it was.
+    guard let worker = makeAlarms(), let generation = generation(for: clockID) else {
+      return .failure
+    }
+    worker.arm(
+      clockID: clockID,
+      alarm: PrecisionClockAlarmWorker.Alarm(kind: clock.kind, time: time, generation: generation))
+    return .armed
   }
 
   func schedule(queue: Int, waiting: Bool) {
