@@ -297,7 +297,11 @@ and its handles closed at that thread's next call. A kernel calls
 closes handles it never ran to take. The kernel supplies `ServiceCallMachine`:
 the thread's identity, `onCPU` (run a step on the caller's CPU, switch,
 come back when the thread runs again), the scheduler's propagation lock
-and the service notification.
+and the service notification. `KernelDirectSchedulerBridge` states that the
+production scheduler's `KernelDirectCPU` is the IPC boundary's
+`DirectSwitchCPU`; its fused reply-and-wait outcome is converted at that one
+composition edge, so a kernel uses the audited direct switch rather than a
+parallel implementation (IP-088).
 
 ```sh
 cd kernel
