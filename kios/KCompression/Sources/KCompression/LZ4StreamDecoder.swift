@@ -1,5 +1,5 @@
-/// The platform's incremental LZ4 frame decoder (`lz4_stream_process`, decode side), reproduced
-/// from libcompression so each call consumes, produces and reports what the platform does.
+/// An incremental LZ4 frame decoder in which each call consumes, produces and reports what the
+/// platform's stream API does.
 ///
 /// Blocks are staged whole: a block header (`bv41` compressed, `bv4-` raw, `bv4$` end) is read into
 /// a 12-byte buffer, the block body into a staging buffer, and the block is decoded into a 64 KiB

@@ -1,7 +1,7 @@
-/// A byte-exact reimplementation of libcompression's buffer decoder for the
+/// The platform's buffer decoder for the
 /// undocumented "LZBITMAP fast" format, `COMPRESSION_ALGORITHM` values `0x600`,
 /// `0x601` and `0x602` (the three values differ only in encoder effort; the
-/// decoder is the same function, `_lzbitmap_fast_decode_buffer`).
+/// decoder is the same for all three).
 ///
 /// ## Stream format
 ///

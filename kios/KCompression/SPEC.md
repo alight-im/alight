@@ -48,23 +48,23 @@ are scratch: the platform's wide copies and failed decodes leave unspecified dat
 damaged inputs make the platform read memory the input does not determine; they are listed with
 their family and excluded from the comparison.
 
-| Values | Platform decoder | KCompression |
+| Values | Format the platform decodes | KCompression |
 | --- | --- | --- |
-| 0x100 | `lz4_decode_buffer` | `LZ4FrameBufferDecoder` |
-| 0x101 | `lz4raw_decode_buffer` | `KCompressionLZ4.decodeBlock` |
-| 0x200-0x209 (raw), 0x500-0x509 (zlib-wrapped) | `zlib_decode_buffer` | `ZlibStreamDecoder.decodeBuffer` |
-| 0x306 | `lzma_xz_buffer_decode`, then liblzma's `lzma_stream_buffer_decode` when it returns 0 | `XZBufferDecoder`, then `XZStreamDecoder` |
-| 0x407 | `lzx_decode_buffer` (decode only) | `LZXBufferDecoder` |
-| 0x600-0x602 | `lzbitmap_fast_decode_buffer` | `LZBitmapFastBufferDecoder` |
-| 0x700-0x702 | `lzbitmap_decode_buffer` | `LZBitmapBufferDecoder` |
-| 0x801, 0x802, 0x891 | `lzfse_decode_buffer` | `LZFSEStreamDecoder.decodeBuffer` |
-| 0x8A1 | `lzfse_decode_buffer_iboot` | `LZFSEIBootBufferDecoder` |
-| 0x900, 0x901 | `lzvn_decode_buffer` | `LZVNBufferDecoder` |
-| 0xA00-0xAFF | `lz24_decode_buffer` | `LZ24BufferDecoder` |
+| 0x100 | LZ4 frame | `LZ4FrameBufferDecoder` |
+| 0x101 | raw LZ4 block | `KCompressionLZ4.decodeBlock` |
+| 0x200-0x209 (raw), 0x500-0x509 (zlib-wrapped) | DEFLATE, raw or zlib-wrapped | `ZlibStreamDecoder.decodeBuffer` |
+| 0x306 | a narrow single-stream `.xz` decoder, then liblzma's `lzma_stream_buffer_decode` when that returns 0 | `XZBufferDecoder`, then `XZStreamDecoder` |
+| 0x407 | LZX (decode only) | `LZXBufferDecoder` |
+| 0x600-0x602 | LZBITMAP fast | `LZBitmapFastBufferDecoder` |
+| 0x700-0x702 | LZBITMAP | `LZBitmapBufferDecoder` |
+| 0x801, 0x802, 0x891 | LZFSE | `LZFSEStreamDecoder.decodeBuffer` |
+| 0x8A1 | LZFSE, iBoot variant | `LZFSEIBootBufferDecoder` |
+| 0x900, 0x901 | LZVN | `LZVNBufferDecoder` |
+| 0xA00-0xAFF | LZ24 | `LZ24BufferDecoder` |
 | 0xB00-0xB09 | `BrotliDecoderDecompress` | `BrotliStreamDecoder.decompress` |
-| 0xC00 / 0xC10 / 0xC20 | `smb_lznt1` / `smb_lz77` / `smb_lz77h_decode_buffer` | `LZNT1BufferDecoder` / `PlainLZ77BufferDecoder` / `LZ77HuffmanBufferDecoder` |
-| 0xD00-0xDFF | `rav_decode_buffer` | `LZRavenCodec` |
-| 0xE00, 0xE01, 0xE05, 0xE09 | `msh_decode_buffer` | `LZMeshCodec` |
+| 0xC00 / 0xC10 / 0xC20 | LZNT1 / Plain LZ77 / LZ77+Huffman ([MS-XCA]) | `LZNT1BufferDecoder` / `PlainLZ77BufferDecoder` / `LZ77HuffmanBufferDecoder` |
+| 0xD00-0xDFF | LZRAVEN | `LZRavenCodec` |
+| 0xE00, 0xE01, 0xE05, 0xE09 | LZMESH | `LZMeshCodec` |
 
 Every other value, including 0xC01-0xC0F, 0xC11-0xC1F, 0xC21-0xC2F, 0x400-0x406 and 0x408-0x40F,
 returns 0. The decoders' rules:
@@ -407,7 +407,7 @@ Encoder (byte-exact with the platform for 0x100 and 0x101):
   base moves up 0x40000000 and every table position below it becomes 0x80000000 (others drop by
   0x40000000). `bv4$` ends the frame (needs 4 bytes); empty input is just `bv4$`.
 
-Stream decoding (0x100 only; 0x101 has no stream API) follows the platform's `lz4_stream_process`
+Stream decoding (0x100 only; 0x101 has no stream API) follows the platform's stream decoder
 (`LZ4StreamDecoder`), whose state memory starts zeroed. A block header is gathered in pieces: four
 bytes, then up to 8 (`bv4-`) or 12 (`bv41`) once the magic is known; `bv4$` returns END at once,
 consuming only its four bytes, and every later call returns END. Any other magic, a raw block over
@@ -445,7 +445,7 @@ fits with at least one byte of capacity to spare.
   its run-length coding of code lengths.
 
 Stream decoding is not zlib's `inflate` but the platform's own raw-DEFLATE decoder
-(`zlib_stream_process` with `zlibDecodeBuffer` / `zlibDecodeBufferSafe`, `ZlibStreamDecoder`). Each
+(a fast pass, `zlibDecodeBuffer`, and a careful one, `zlibDecodeBufferSafe`, in `ZlibStreamDecoder`). Each
 loop of a call copies input into a 64 KiB staging buffer and lets the decoders write at most the
 caller's remaining output space (and what the 128 KiB window has free). A fast decoder runs when 9
 or more bytes are staged, limited to all but the last 64 bits (it may finish an element using bits
@@ -498,8 +498,7 @@ last symbol's byte shift is still pending at the chunk-size check), and applies 
 probability updates only after the symbol, so a length price table refreshed while coding a length
 (every 63 lengths per position state) is computed from the probabilities before that length.
 Distance prices refresh at the start of a parse after 128 new-distance matches, align prices after
-16 matches with distance slots 14 and up. Reference model: probes/pydec/lzmaenc.py (with the
-token-recording decoder lzmadec.py).
+16 matches with distance slots 14 and up.
 
 LZMA streams are supported by the stream API in both directions. Encoding buffers its input and
 encodes when the stream is finalized. LZMA is not accepted by `compression_stream_reinit` (returns
@@ -600,7 +599,7 @@ when the ring buffer fills, and at the end of the stream; a corrupted stream rep
 call that reaches the damage, after whatever earlier flushes produced. Every call therefore matches
 the platform for any input and output chunking (`StreamDecodingChunkingParityTests`).
 
-Encoder structure (brotli 1.0.9 `encode.c`, with the parameters libcompression uses):
+Encoder structure (brotli 1.0.9, with the parameters the platform uses):
 
 - Window bits 22 (stream header bits `1011`); `lgblock` is 22 for qualities 0-1, 14 for 2-3,
   16 for 4-8 and 18 for 9. Distance parameters NPOSTFIX = NDIRECT = 0 (64 distance symbols,
@@ -608,12 +607,12 @@ Encoder structure (brotli 1.0.9 `encode.c`, with the parameters libcompression u
 - Qualities 0 and 1 compress the input directly in fragments of at most 4 MiB
   (`BrotliEncoderCompressStreamFast`) with a zeroed `int` hash table of 256 up to 2^15 (quality 0,
   odd bit counts only) or 2^17 (quality 1) entries, the smallest power of two at least the
-  fragment size. Quality 0 (`compress_fragment.c`) emits meta-blocks of 96 KiB that may grow by
+  fragment size. Quality 0 emits meta-blocks of 96 KiB that may grow by
   64 KiB blocks up to 1 MiB when `ShouldMergeBlock` accepts them, with a literal code from a
   sampled histogram and a 64+64-symbol command/distance code adapted from the previous block's
   command histogram (seeded with `kCmdHistoSeed`; the first block uses the built-in default code).
   A symbol absent from a block's histogram keeps its previous code length. Quality 1
-  (`compress_fragment_two_pass.c`) collects commands per 128 KiB block, hashing 4 bytes (table
+  collects commands per 128 KiB block, hashing 4 bytes (table
   bits up to 15) or 6 bytes, and reproduces brotli's rehash quirk: after the first copy of a match
   the position before the end is hashed at byte offset 0 rather than 2. A fragment whose output
   exceeds `31 + 8 * size` bits is replaced by an uncompressed meta-block.
@@ -718,8 +717,8 @@ Each loop of a call copies as much input as fits into a 256 KiB input buffer, sl
 output buffer down (keeping 64 KiB before the decode position) once 128 KiB of it have been copied
 out, decodes, copies decoded bytes out, and slides the input buffer down once 128 KiB of it are
 consumed; it repeats while input was taken or output given. Input is taken even after the end of
-stream (and while returning END). Decoding is `lzvnDecode`, the open-source `lzvn_decode` with
-results: it records its position at the start of every opcode except end-of-stream (so a truncated
+stream (and while returning END). Decoding is `lzvnDecode`, an LZVN opcode decoder with
+result codes: it records its position at the start of every opcode except end-of-stream (so a truncated
 end-of-stream opcode backs up to the opcode before it), needs each opcode with its literal plus one
 byte of the next opcode (`nop`: two bytes, end-of-stream: all eight), splits a literal or match at
 the end of the output buffer and resumes it on the next decode (a resumed literal that is not
@@ -786,8 +785,8 @@ before the decode position) once 384 KiB of it have been copied out, decodes, co
 out, and slides the input buffer down once 384 KiB of it are consumed; it repeats while input was
 taken or output given. A decode that needs more input fails the call when the call finalizes with no
 input left; a decode error fails the call at once, before that loop copies anything out. END comes
-once the end-of-stream block is decoded and all output copied out. Decoding is the open-source
-`lzfse_decode`: block headers and, for `bvx1`/`bvx2` blocks, the header plus both payloads are needed
+once the end-of-stream block is decoded and all output copied out. Decoding is the LZFSE block
+state machine (`lzfseDecode`): block headers and, for `bvx1`/`bvx2` blocks, the header plus both payloads are needed
 whole before a block starts; literals are decoded up front; L/M/D symbols then run until the output
 buffer is full, saving a split literal or match to resume. Checks: frequency-table sums, state
 ranges, at most 10000 matches and at most the variant's literal limit per block (40000, or 15000
@@ -1335,8 +1334,7 @@ are omitted entirely when no lane holds bits.
 
 Interop status: decode and encode are byte-exact against the platform at every level, on text,
 binary, random and LZ-structured input, multi-segment streams and tight capacities
-(LZMeshParityTests, EncoderByteExactnessParityTests; reference implementations
-probes/pydec/meshdec.py and meshenc.py, oracle harness probes/meshoracle.c + probes/meshlab.py).
+(LZMeshParityTests, EncoderByteExactnessParityTests).
 
 ### LZRAVEN (buffer API, decode-complete, encode byte-exact)
 
@@ -1506,8 +1504,7 @@ Encoder (byte-exact with the platform):
 Interop status: decode byte-exact against the platform on text, multi-block, LZ-structured data
 and executables with both filters, capacity behavior and damaged streams; encode byte-exact on the
 same inputs and at tight capacities (LZRavenParityTests); the filter trial uses the byte-exact LZ4
-frame encoder. Reference models:
-probes/pydec/ravdec.py, ravenc.py and ravparse.py.
+frame encoder.
 
 ### cosl / cosmix families (complete: training, codec files, encode, decode)
 
@@ -1584,6 +1581,4 @@ its check and the context's check agree, 8 otherwise, with T = 0 1 2 3 4 4 5 5 5
 (mixing slots keep check 0). model_save_codec writes each slot as T-nibble << 4 | (check & 15) and
 each final slot as max(((ones << 16) / total) >> 8, 1).
 
-Trained codec files are byte-identical to the platform's (ContextModelCodecParityTests; reference
-implementations probes/pydec/cosldec.py, cosmixdec.py, ctxenc.py, cosltrain.py, cosmixtrain.py;
-harness probes/cosloracle.c; notes probes/cosl_notes.txt).
+Trained codec files are byte-identical to the platform's (ContextModelCodecParityTests).

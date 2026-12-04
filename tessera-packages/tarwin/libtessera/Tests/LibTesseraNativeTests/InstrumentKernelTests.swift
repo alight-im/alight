@@ -4,139 +4,234 @@ import Synchronization
 import TarwinABI
 import Testing
 
-// Probe attachment (Tarwin.md section 27.4) against the kernel's attachment
-// authority, image parser and manifest matching, on each instruction set's
-// calling convention. See InstrumentKernel.swift for what is the kernel's
-// and what stands in for hardware.
+// Probe attachment (Tarwin.md section 27.4) through the kernel's own
+// provider for the call, its Probe objects, hook points, image parser and
+// manifest matching, on each instruction set's calling convention. See
+// ProbeKernel.swift for what is the kernel's and what stands in for a
+// machine.
 
 private func onEveryISA(
-  _ body: (inout LibTessera<InstrumentGate>, InstrumentWorld) throws -> Void
+  _ body: (inout LibTessera<ProbeGate>, ProbeKernel) throws -> Void
 ) rethrows {
   for (isa, architecture) in [(CallISA.aarch64, 1), (.x64, 2), (.rv64, 3)] {
-    let world = InstrumentWorld(architecture: .init(rawValue: UInt8(architecture))!)
-    var tessera = LibTessera(gate: InstrumentGate(isa: isa, world: world))
-    try body(&tessera, world)
+    let kernel = ProbeKernel(architecture: UInt8(architecture))
+    var tessera = LibTessera(gate: ProbeGate(isa: isa, kernel: kernel))
+    try body(&tessera, kernel)
   }
 }
 
-private func refused<T>(_ body: () throws -> T) -> Bool {
-  do {
-    _ = try body()
-    return false
-  } catch { return true }
+/// The error an attach is refused with; nil when it attaches.
+private func refusal(
+  _ tessera: inout LibTessera<ProbeGate>, _ image: [UInt8], resource: UInt64,
+  hook: ProbeHook = .tracepoint, point: UInt64, maps: [UInt64]
+) -> ErrorCode? {
+  let handles = maps.map { Handle(raw: $0) }
+  return image.withUnsafeBytes { bytes -> ErrorCode? in
+    handles.withUnsafeBufferPointer { maps -> ErrorCode? in
+      do {
+        _ = try tessera.probeAttach(
+          probe: Handle(raw: resource), image: bytes, hook: hook, point: point, maps: maps)
+        return nil
+      } catch let error as TesseraError {
+        return error.code
+      } catch {
+        Issue.record("an error the library does not throw: \(error)")
+        return ErrorCode(rawValue: .max)
+      }
+    }
+  }
 }
 
-private let ringMap: (kind: UInt8, capacity: UInt64, elementSize: UInt64) = (4, 64, 32)
-private let arrayMap: (kind: UInt8, capacity: UInt64, elementSize: UInt64) = (1, 16, 8)
+private let tracepoint: UInt8 = 1
+private let ringMap: ProbeKernel.MapShape = (4, 64, 32)
+private let arrayMap: ProbeKernel.MapShape = (1, 16, 8)
 
 @Suite struct ProbeKernelTests {
-  @Test func aSignedProbeAttachesToItsDeclaredHookWithItsDeclaredMaps() throws {
-    try onEveryISA { tessera, world in
-      let probe = Handle(raw: world.resource(.probe))
-      let maps = [
-        Handle(raw: world.map(kind: ringMap.kind, capacity: ringMap.capacity, elementSize: ringMap.elementSize)),
-        Handle(raw: world.map(kind: arrayMap.kind, capacity: arrayMap.capacity, elementSize: arrayMap.elementSize)),
-      ]
-      let image = world.image(hook: 4, point: 44, maps: [ringMap, arrayMap])
+  @Test func aSignedProbeAttachesAndItsServiceReadsItsMaps() throws {
+    try onEveryISA { tessera, kernel in
+      let point = kernel.point(hook: tracepoint)
+      let probe = Handle(raw: kernel.probeResource())
+      let ringBytes = try #require(
+        ProbeRingLayout.memoryBytes(
+          capacity: ringMap.capacity, recordBytes: Int(ringMap.elementSize)))
+      let ring = kernel.memory(bytes: ringBytes)
+      let array = kernel.memory(bytes: 4096)
+      let maps = [Handle(raw: ring.handle), Handle(raw: array.handle)]
+      let image = kernel.image(hook: tracepoint, point: point, maps: [ringMap, arrayMap])
+      #expect(!kernel.entered(point))
       let attached = try image.withUnsafeBytes { bytes in
         try maps.withUnsafeBufferPointer { maps in
-          try tessera.probeAttach(probe: probe, image: bytes, hook: .scheduler, point: 44, maps: maps)
+          try tessera.probeAttach(
+            probe: probe, image: bytes, hook: .tracepoint, point: point, maps: maps)
         }
       }
-      #expect(world.attachedImage(at: 44) && world.pinnedMaps.count == 2)
-      #expect(world.isProbe(attached.raw))
+      #expect(kernel.attachedCount == 1 && kernel.pinnedMaps == 2 && kernel.sealedImages == 1)
+      #expect(kernel.entered(point))
+
+      // What the probe emits to its ring, the service reads from the
+      // Memory object it passed, in order, without entering the kernel.
+      guard
+        var reader = ProbeRingReader(
+          memory: ring.mapping, capacity: ringMap.capacity, recordBytes: Int(ringMap.elementSize))
+      else {
+        Issue.record("no reader")
+        return
+      }
+      var out = [UInt8](repeating: 0, count: Int(ringMap.elementSize))
+      #expect(reader.unread == 0)
+      let entries = kernel.entries
+      for lap in 0..<3 {
+        for seed in 0..<Int(ringMap.capacity) {
+          let record = (0..<out.count).map { UInt8(truncatingIfNeeded: lap &* 131 &+ seed &* 7 &+ $0) }
+          #expect(kernel.emit(record, at: point, map: 0))
+        }
+        // The ring is full until the reader releases a slot.
+        #expect(!kernel.emit(out, at: point, map: 0))
+        for seed in 0..<Int(ringMap.capacity) {
+          #expect(out.withUnsafeMutableBytes { reader.next(into: $0) } == .record)
+          #expect(out == (0..<out.count).map { UInt8(truncatingIfNeeded: lap &* 131 &+ seed &* 7 &+ $0) })
+        }
+        #expect(out.withUnsafeMutableBytes { reader.next(into: $0) } == .empty)
+      }
+      #expect(reader.isValid && kernel.entries == entries)
+      // An array map begins at the first byte of its Memory object.
+      #expect(kernel.store(0x1122_3344_5566_7788, at: point, map: 1, index: 3))
+      #expect(array.mapping.loadUnaligned(fromByteOffset: 24, as: UInt64.self) == 0x1122_3344_5566_7788)
 
       // It stays attached until the last handle is closed.
-      let second = Handle(raw: world.duplicate(attached.raw))
+      let second = try tessera.handleDuplicate(attached, rights: .same)
       try tessera.handleClose(attached)
-      #expect(world.attachedImage(at: 44))
+      kernel.tick()
+      #expect(kernel.entered(point))
       try tessera.handleClose(second)
-      #expect(world.attachedCount == 0 && world.pinnedMaps.isEmpty && world.pinnedImages.isEmpty)
+      kernel.tick()
+      #expect(!kernel.entered(point))
+      #expect(kernel.attachedCount == 0 && kernel.pinnedMaps == 0 && kernel.sealedImages == 0)
     }
   }
 
   @Test func aProbeWithNoMapsAttaches() throws {
-    try onEveryISA { tessera, world in
-      let probe = Handle(raw: world.resource(.probe))
-      let image = world.image(hook: 1, point: 9, maps: [])
-      _ = try image.withUnsafeBytes { bytes in
-        try tessera.probeAttach(
-          probe: probe, image: bytes, hook: .tracepoint, point: 9,
-          maps: UnsafeBufferPointer(start: nil, count: 0))
-      }
-      #expect(world.attachedImage(at: 9))
+    try onEveryISA { tessera, kernel in
+      let point = kernel.point(hook: tracepoint)
+      #expect(
+        refusal(
+          &tessera, kernel.image(hook: tracepoint, point: point, maps: []),
+          resource: kernel.probeResource(), point: point, maps: []) == nil)
+      #expect(kernel.entered(point))
     }
   }
 
   @Test func anAttachmentThatDiffersFromTheSignedDeclarationIsRefused() throws {
-    try onEveryISA { tessera, world in
-      let probe = Handle(raw: world.resource(.probe))
-      let ring = Handle(raw: world.map(kind: ringMap.kind, capacity: ringMap.capacity, elementSize: ringMap.elementSize))
-      let array = Handle(raw: world.map(kind: arrayMap.kind, capacity: arrayMap.capacity, elementSize: arrayMap.elementSize))
-      let image = world.image(hook: 4, point: 44, maps: [ringMap, arrayMap])
-      func attach(
-        _ tessera: inout LibTessera<InstrumentGate>, _ image: [UInt8], resource: Handle,
-        hook: ProbeHook = .scheduler, point: UInt64 = 44, maps: [Handle]
-      ) -> Bool {
-        image.withUnsafeBytes { bytes in
-          maps.withUnsafeBufferPointer { maps in
-            (try? tessera.probeAttach(
-              probe: resource, image: bytes, hook: hook, point: point, maps: maps)) != nil
-          }
+    try onEveryISA { tessera, kernel in
+      let point = kernel.point(hook: tracepoint)
+      let other = kernel.point(hook: tracepoint)
+      let scheduler = kernel.point(hook: 4)
+      let probe = kernel.probeResource()
+      let ring = kernel.memory(bytes: 128 + 64 * 32).handle
+      let array = kernel.memory(bytes: 16 * 8).handle
+      let image = kernel.image(hook: tracepoint, point: point, maps: [ringMap, arrayMap])
+
+      // A point of another family, the family of another point, another
+      // point of the same family, a point that does not exist.
+      #expect(refusal(&tessera, image, resource: probe, point: scheduler, maps: [ring, array]) == .invalidArgument)
+      #expect(
+        refusal(&tessera, image, resource: probe, hook: .scheduler, point: point, maps: [ring, array])
+          == .invalidArgument)
+      #expect(refusal(&tessera, image, resource: probe, point: other, maps: [ring, array]) == .invalidArgument)
+      #expect(refusal(&tessera, image, resource: probe, point: 99, maps: [ring, array]) == .invalidArgument)
+      // A map too few, and a Memory object too small for the map declared
+      // at its position.
+      #expect(refusal(&tessera, image, resource: probe, point: point, maps: [ring]) == .invalidArgument)
+      #expect(refusal(&tessera, image, resource: probe, point: point, maps: [array, ring]) == .invalidArgument)
+      // A handle that is no Memory, and one the caller may not write.
+      #expect(refusal(&tessera, image, resource: probe, point: point, maps: [ring, kernel.event()]) == .wrongType)
+      let readOnly = kernel.memory(bytes: 4096, writable: false).handle
+      #expect(refusal(&tessera, image, resource: probe, point: point, maps: [ring, readOnly]) == .accessDenied)
+      // A resource that is not `Probe`, one boot never registered, the
+      // resource without `Inspect`, and a handle that is no resource.
+      #expect(
+        refusal(&tessera, image, resource: kernel.debugResource(), point: point, maps: [ring, array])
+          == .accessDenied)
+      #expect(
+        refusal(&tessera, image, resource: kernel.counterfeitResource(), point: point, maps: [ring, array])
+          == .accessDenied)
+      #expect(
+        refusal(&tessera, image, resource: kernel.probeResource(inspect: false), point: point, maps: [ring, array])
+          == .accessDenied)
+      #expect(refusal(&tessera, image, resource: kernel.event(), point: point, maps: [ring, array]) == .wrongType)
+      // An image the device key did not sign, and a signed image changed
+      // afterwards.
+      let unsigned = kernel.image(hook: tracepoint, point: point, maps: [ringMap, arrayMap], sign: false)
+      #expect(refusal(&tessera, unsigned, resource: probe, point: point, maps: [ring, array]) == .accessDenied)
+      #expect(
+        refusal(&tessera, kernel.tampered(image), resource: probe, point: point, maps: [ring, array])
+          == .accessDenied)
+      // An image without its signature is some other bytes with the last
+      // of them taken for one.
+      let bare = Array(image.dropLast(ProbeLimits.signatureBytes))
+      #expect(refusal(&tessera, bare, resource: probe, point: point, maps: [ring, array]) != nil)
+      // Another attach holds the signature workspace: nothing is decided.
+      kernel.signatureWorkspaceBusy = true
+      #expect(refusal(&tessera, image, resource: probe, point: point, maps: [ring, array]) == .busy)
+      kernel.signatureWorkspaceBusy = false
+      #expect(kernel.attachedCount == 0 && kernel.pinnedMaps == 0 && kernel.sealedImages == 0)
+      #expect(!kernel.entered(point))
+
+      #expect(refusal(&tessera, image, resource: probe, point: point, maps: [ring, array]) == nil)
+      #expect(kernel.attachedCount == 1 && kernel.entered(point))
+    }
+  }
+
+  @Test func aHookPointHoldsOneProbeAndThePoolIsBounded() throws {
+    try onEveryISA { tessera, kernel in
+      let probe = Handle(raw: kernel.probeResource())
+      let points = (0...ProbeKernel.probePool).map { _ in kernel.point(hook: tracepoint) }
+      func attach(_ tessera: inout LibTessera<ProbeGate>, _ point: UInt64) throws -> Handle {
+        let image = kernel.image(hook: tracepoint, point: point, maps: [])
+        return try image.withUnsafeBytes { bytes in
+          try tessera.probeAttach(
+            probe: probe, image: bytes, hook: .tracepoint, point: point,
+            maps: UnsafeBufferPointer(start: nil, count: 0))
         }
       }
-      // Another hook family, another point, maps in another order, a map
-      // too few, a map of another shape.
-      #expect(!attach(&tessera, image, resource: probe, hook: .block, maps: [ring, array]))
-      #expect(!attach(&tessera, image, resource: probe, point: 45, maps: [ring, array]))
-      #expect(!attach(&tessera, image, resource: probe, maps: [array, ring]))
-      #expect(!attach(&tessera, image, resource: probe, maps: [ring]))
-      let wider = Handle(raw: world.map(kind: 1, capacity: 32, elementSize: 8))
-      #expect(!attach(&tessera, image, resource: probe, maps: [ring, wider]))
-      // A handle that is no map, and a resource that is not `Probe`.
-      #expect(!attach(&tessera, image, resource: probe, maps: [ring, Handle(raw: world.event())]))
-      #expect(!attach(&tessera, image, resource: Handle(raw: world.resource(.debug)), maps: [ring, array]))
-      #expect(!attach(&tessera, image, resource: Handle(raw: world.counterfeitResource()), maps: [ring, array]))
-      // An image nobody signed, and a signed image changed afterwards.
-      let unsigned = world.image(hook: 4, point: 44, maps: [ringMap], sign: false)
-      #expect(!attach(&tessera, unsigned, resource: probe, maps: [ring]))
-      var changed = image
-      changed[0x1004] ^= 1
-      #expect(!attach(&tessera, changed, resource: probe, maps: [ring, array]))
-      #expect(world.attachedCount == 0 && world.pinnedMaps.isEmpty && world.pinnedImages.isEmpty)
-
-      #expect(attach(&tessera, image, resource: probe, maps: [ring, array]))
-      #expect(world.attachedCount == 1)
+      var held: [Handle] = []
+      for point in points.dropLast() { held.append(try attach(&tessera, point)) }
+      // The point already has a probe.
+      #expect(throws: TesseraError(.alreadyExists, subsystem: .kernel)) {
+        _ = try attach(&tessera, points[0])
+      }
+      // Every Probe object is in use.
+      #expect(throws: TesseraError(.tooManyHandles, subsystem: .kernel)) {
+        _ = try attach(&tessera, points[ProbeKernel.probePool])
+      }
+      // A closed probe's object returns to the pool after the read epoch.
+      try tessera.handleClose(held[0])
+      kernel.tick()
+      kernel.tick()
+      _ = try attach(&tessera, points[ProbeKernel.probePool])
+      #expect(kernel.attachedCount == ProbeKernel.probePool)
     }
   }
 
   @Test func anAttachmentThatCanNeverMatchIsRefusedBeforeTheKernel() throws {
-    try onEveryISA { tessera, world in
-      let probe = Handle(raw: world.resource(.probe))
-      let ring = Handle(raw: world.map(kind: ringMap.kind, capacity: ringMap.capacity, elementSize: ringMap.elementSize))
-      let image = world.image(hook: 1, point: 5, maps: [ringMap, ringMap])
-      let before = world.entries
-      image.withUnsafeBytes { bytes in
-        let empty = UnsafeBufferPointer<Handle>(start: nil, count: 0)
-        #expect(refused { try tessera.probeAttach(probe: probe, image: bytes, hook: .tracepoint, point: 0, maps: empty) })
-        #expect(
-          refused {
-            try tessera.probeAttach(
-              probe: probe, image: UnsafeRawBufferPointer(rebasing: bytes[0..<0]),
-              hook: .tracepoint, point: 5, maps: empty)
-          })
-        [ring, ring].withUnsafeBufferPointer { twice in
-          #expect(refused { try tessera.probeAttach(probe: probe, image: bytes, hook: .tracepoint, point: 5, maps: twice) })
-        }
-        [ring, Handle(raw: 0)].withUnsafeBufferPointer { maps in
-          #expect(refused { try tessera.probeAttach(probe: probe, image: bytes, hook: .tracepoint, point: 5, maps: maps) })
-        }
-        let many = (0..<(ProbeLimits.maps + 1)).map { Handle(raw: UInt64($0) + 1) }
-        many.withUnsafeBufferPointer { maps in
-          #expect(refused { try tessera.probeAttach(probe: probe, image: bytes, hook: .tracepoint, point: 5, maps: maps) })
-        }
-      }
-      #expect(world.entries == before && world.attachedCount == 0)
+    try onEveryISA { tessera, kernel in
+      let point = kernel.point(hook: tracepoint)
+      let probe = kernel.probeResource()
+      let ring = kernel.memory(bytes: 4096).handle
+      let image = kernel.image(hook: tracepoint, point: point, maps: [ringMap, ringMap])
+      let before = kernel.entries
+      #expect(refusal(&tessera, image, resource: probe, point: 0, maps: []) == .invalidArgument)
+      #expect(refusal(&tessera, [], resource: probe, point: point, maps: []) == .invalidArgument)
+      // A buffer with room for a signature and no image.
+      #expect(
+        refusal(
+          &tessera, Array(image.suffix(ProbeLimits.signatureBytes)), resource: probe, point: point,
+          maps: []) == .invalidArgument)
+      #expect(refusal(&tessera, image, resource: probe, point: point, maps: [ring, ring]) == .invalidArgument)
+      #expect(refusal(&tessera, image, resource: probe, point: point, maps: [ring, 0]) == .invalidHandle)
+      let many = (0..<(ProbeLimits.maps + 1)).map { UInt64($0) + 1 }
+      #expect(refusal(&tessera, image, resource: probe, point: point, maps: many) == .invalidArgument)
+      #expect(kernel.entries == before && kernel.attachedCount == 0)
     }
   }
 }

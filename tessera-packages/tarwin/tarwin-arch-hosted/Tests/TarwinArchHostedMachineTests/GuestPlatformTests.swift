@@ -94,7 +94,7 @@ final class GuestPlatformTests: XCTestCase {
     let seen = Recorder<HostedInterrupt>()
     machine.setInterruptHandler { interrupt in
       seen.append(interrupt)
-      if case .line(let line) = interrupt.source { machine.completeLine(line, sequence: interrupt.sequence) }
+      if case .line(let line) = interrupt.source { _ = machine.completeLine(line, sequence: interrupt.sequence) }
     }
     XCTAssertTrue(machine.enableLine(0, target: 1, lineClass: .nonMaskable))
     let work = Flag()

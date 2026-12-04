@@ -86,7 +86,7 @@ struct LZMADictionary {
     }
 }
 
-/// liblzma's LZ decoder layer (`lz_decoder.c`): the dictionary is decoded into, then copied out.
+/// The LZ decoder layer, behaving as liblzma's: the dictionary is decoded into, then copied out.
 final class LZMADictionaryDecoder: LZMAChainDecoder {
     /// The largest dictionary allocation that may succeed, or `nil` for no limit beyond the system's.
     /// Tests bind it to stand in for an allocator that refuses a large request.

@@ -1,4 +1,4 @@
-/// The brotli 1.0.9 encoder Apple's libcompression embeds (`encode.c`), for qualities 0-9 in the
+/// An encoder that writes what brotli 1.0.9, the version the platform uses, writes for qualities 0-9 in the
 /// generic mode without large windows: `BrotliEncoderCompressStream` driving the fast fragment
 /// compressors (qualities 0 and 1) or the ring buffer, hasher and meta-block writers (2-9).
 final class BrotliStreamEncoder {

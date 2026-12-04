@@ -1,4 +1,4 @@
-/// Huffman code construction of the brotli 1.0.9 encoder (`entropy_encode.c`): length-limited
+/// Huffman code construction of the brotli 1.0.9 encoder: length-limited
 /// code lengths, canonical bit patterns, RLE-friendly count smoothing and the run-length coding
 /// of code lengths.
 enum BrotliHuffmanCodeConstruction {

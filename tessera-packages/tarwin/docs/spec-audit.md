@@ -945,6 +945,54 @@ project's owner: the GPU API and its driver contract are KMetal's,
 not Ember's (TW-050 in Tarwin.md, DK-D15 in DeviceKit.md, `Ember.md`
 marked superseded; section 22 entry, the corrections table and open
 question 45). The changes of 9248 to 9368 are otherwise still unread.
+At 9418 the changes under `tessera-packages/tarwin/` that landed
+between 9248 and 9418 were taken up, each read against its sources
+(entries headed "Folded at 9418" and "Read at 9418"). Twelve had no
+entry here and were folded: 9268 (LT-041, sections 17 and 31), 9276
+(EX-171, section 31), 9294 (AA-064, section 18), 9295 (AC-044,
+sections 17 and 34), 9320 (FZ-029, section 24), 9323 (AX-059, section
+18), 9338 (UP-051, section 29), 9344 (AH-069, section 10), 9346
+(EX-172, EX-173, section 11), 9356 (PD-095 to PD-097, section 19),
+9396 (NET-069, section 21) and 9414 (IP-083, sections 10 and 34);
+9365 changes a README's wording only. Six had written their own
+entries (9302, 9305, 9333, 9340, 9350, 9355); they were read against
+the symbols they cite and stand, with one sentence of 9305's corrected
+in section 14 (the linked kernel does start a heap; it names the
+kernel's job itself and passes no `kernelJob`). What changes in
+substance: x64 has the live machine-check path of section 18.5
+(enable, read, acknowledge, classify, outcome) with a QEMU injection
+probe; aarch64 can read its interrupt controller, timers and watchdog
+from ACPI as well as from a device tree; a port's rings have the
+memory manager's side of their pin (section 10.5 rule 1); the clock
+calls run on the target in the conformance guest and LibTessera has
+them as methods; a download continues from a stored record; the
+hosted machine can hold an entry path to section 10.2 rule 3;
+`System.info`, `Debug.break` and `Debug.isAttached` have kernel
+conformers; a USB Type-C family and UCSI driver exist. No section
+changes status: every one of these is named by its own package, its
+tests, a probe or the conformance guest only, and the linked kernel
+calls none of them (it still halts on a machine check, walks the
+device tree itself for its GIC, and composes no port rings or clock
+calls). One finding is another owner's to fix: tvmm's virtio-iommu
+writes a host fault into the driver's buffer before DRIVER_OK
+(section 24, found by the fuzz target of 9320). No text of the
+specification was changed this round, and no open question was added.
+Run here on the workspace at 9418, each filtered with `nice -n 10
+swift test -j 2`, all passing: `tarwin-syscall/providers`
+`SystemInfoTests|DebugBreakTests` (12 tests), `tarwin-arch-hosted`
+`SystemCallEntryTests` (8), `tarwin-update` `DownloadCheckpointTests`
+(8), `tarwin-arch-aarch64` `FirmwareInterruptsTests` (12),
+`tarwin-arch-x64` `MachineCheckTests` (14), `tarwin-ipc/ring-memory`
+`PortRingPinTests` (15), `drivers/usb-typec`
+`ControllerTests|FirmwareTests` (22). Not run: the kernel image, the
+conformance guest, the x64 machine-check probe and `soc/qemu/boot.sh`
+(QEMU on this machine is 6.2), the fuzz target of 9320, `tarwin-net`'s
+`TcpSendViews`, LibTessera's `ClockKernelTests`, the scheduler's and
+the loader's suites, and every `check-embedded.sh`.
+`decisions.md` has 2,054 distinct identifiers at 9418: twenty added,
+none of the 2,034 of 9247 lost (compared by script; section 38).
+Main stood at 9441 when this was written; the changes of 9419 to
+9441 are not read yet, and every statement of this round is of 9418.
 Line numbers
 are those of the sequence at which an entry was written. Method: every section of the specification
 was read, then each clause was searched for, ignoring letter case, in the
@@ -2467,6 +2515,11 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     no rv64 or x64 entry (`RecoveryBootSet/` has an `aarch64` folder
     only, and `run.sh:40` accepts no other architecture); `tarboot`
     hands over no panic record address on that path.
+- Read at 9418: the entry above on the panic record region and TBIB
+  offset 208 (BO-081; written by the change of 9340) was compared with
+  its sources (`socPanicRecordRegion`, `reservePanicRecord` and the
+  four host tests it names exist as cited) and stands. `soc/qemu/boot.sh`
+  was not run here.
 
 ### §7 Images and the loader — Mechanism
 
@@ -2871,6 +2924,12 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     rules of §7.5 and §7.6 run on the three targets at each boot; the
     five steps of §7.2 run in a kernel only in the hosted one, with its
     own admission and its own loader.
+- Read at 9418: the entry above on `CatalogImageProvider` (LD-145;
+  written by the change of 9350) was compared with its sources and
+  stands: `ImageLoadKernel` is declared in
+  `tarwin-loader/loader-memory/Sources/TarwinLoaderMemory/CatalogImageProvider.swift`
+  and conformed to only by `CatalogImageProviderTests` (searched the
+  sources of `tessera-packages/tarwin` and `tessera/build`).
 
 ### §8 The Swift kernel profile — Partial
 
@@ -4247,6 +4306,64 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   open questions 9, 14 and 20 record. The provider is `ClockCalls`
   (`providers/Sources/TarwinKernelCalls/ClockCalls.swift:40`); what
   it does is in section 17.
+- Folded at 9418 (AH-069, the change of 9344; read), §10.2 (the table
+  of instruction, call number, arguments and results; rule 3, "Every
+  register not used for results is preserved, including floating-point
+  and vector registers"), §10.1 (the call instruction's address) and
+  §11.3 rule 4 ("The thread pointer register is set to the TCB address
+  at creation and preserved per thread"). The hosted machine has a row
+  of its own, which the specification's table of three architectures
+  does not: `HostedSystemCallConvention`
+  (`tarwin-arch-hosted/Sources/TarwinArchHostedMachine/SystemCallEntry.swift`)
+  is aarch64's row over the 31 general registers of `HostedTrapFrame`,
+  and `HostedMachine.executeSystemCall` (`:103`) stands for user code
+  executing the instruction: it refuses a frame of kernel origin and
+  reports, after the kernel returns, every register outside the four
+  result registers that differs from before the instruction, so a
+  hosted kernel's entry code can be held to rule 3. The thread pointer
+  is a register of each CPU (`userThreadPointer`), kept in the thread's
+  frame while the thread is off a CPU.
+  - Not in the specification, chosen by AH-069: that the hosted
+    machine uses aarch64's row. No text was changed; the hosted machine
+    is not one of §5's architectures, and the choice is recorded where
+    Appendix B asks.
+  - **Gap that stands.** No source outside `tarwin-arch-hosted` names
+    `executeSystemCall`, `HostedSystemCallConvention` or the hosted
+    `userThreadPointer`, and inside the package only
+    `SystemCallEntryTests` calls them: no hosted kernel's entry path
+    (`tessera/build/tarwin-hosted`) is exercised through it, so rule 3
+    is checked for the machine model's own bookkeeping and for no
+    kernel. The status stays Mechanism.
+- Folded at 9418 (IP-083, the change of 9414; read), §10.5 rule 1 ("in
+  a Memory object shared between the process and the kernel"). The
+  memory manager's side of `PortCallMachine.pinPortRing` and
+  `unpinPortRing` (`tarwin-ipc/kernel/Sources/TarwinIPCKernel/KernelPortContext.swift:45`,
+  `:51`) now exists: `PortRingPins` and `MemoryPortRings`
+  (`tarwin-ipc/ring-memory/Sources/TarwinIPCMemory/PortRingPins.swift`,
+  `MemoryPortRings.swift`) commit and pin every page of the range over
+  `MemoryComposition.pinObject`, map the frames at consecutive pages
+  of a window of kernel addresses given out by a buddy allocator,
+  refuse a range that touches a page already holding a port's rings,
+  and release from any context by marking the pin and leaving the
+  unmapping, its settling on every processor and the unpinning to the
+  memory worker's `drain`. Scale evidence is in the same change
+  (`PortRingPinBenchmarkTests`: 16 against 8,192 standing pins).
+  - Not in the specification, chosen by IP-083: how the kernel holds
+    the rings; the refusals (InvalidArgument, OutOfRange, BadState,
+    AlreadyExists, OutOfMemory); that a page that is still a file's
+    cache page is refused. The last narrows rule 1, which says "a
+    Memory object" without excluding one backed by a file; the row
+    gives the reason (completions are written with no thread of the
+    process running, where a pager cannot be waited for). No text was
+    changed.
+  - **Gap that stands.** `PortRingMapping` and `PortRingMemoryGate`
+    have no conformer or constructor outside the package's test
+    harness (`Tests/TarwinIPCMemoryTests/Harness.swift:78`, `:188`),
+    and no source outside `tarwin-ipc/ring-memory` imports
+    `TarwinIPCMemory`: the conformance guest's machine answers
+    `pinPortRing` itself (`conformance/guest/Sources/GuestCases/Syscalls.swift:481`),
+    and no linked kernel composes port rings. Host evidence only; the
+    package's `check-embedded.sh` was not run here.
 
 ### §11 Processes, jobs and threads — Mechanism
 
@@ -4572,6 +4689,33 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
 - Read at 9247: the entry above on the fused `Thread.spawn` (EX-167,
   EX-168; written by the change of 9074) was compared with its
   sources and stands.
+- Folded at 9418 (EX-172 and EX-173, the change of 9346; read), §11.4
+  rule 1 (the thread's and the process's exception lanes) and
+  LibTessera.md section 20.2. `Debug.isAttached` and `Debug.break`
+  have a kernel conformer: `KernelTaskContext` conforms to
+  `DebugCallContext` over a `DebugBreakMachine`
+  (`tarwin-syscall/providers/Sources/TarwinCallKernel/DebugBreak.swift:5`,
+  `:19`). A debugger is attached when the calling thread's lane or its
+  process's has a handler (`KernelExceptionSpace.isBound`,
+  `ExceptionSpace.swift:368`: one load when no lane is bound in the
+  kernel, else a hashed lookup under the space's lock for each of the
+  two lanes). `Debug.break` then offers a `breakpoint` message built
+  from the caller's user state to those two lanes only
+  (`deliver(_:toOwnLanesOnly:)`) and never records a crash or ends the
+  process.
+  - Not in the specification, chosen by EX-172 and EX-173: what "an
+    attached debugger" is on Tarwin (§11.4 has no debugger object, and
+    §28.5's debugger is the kernel's own stub), that a job's handler
+    and the system crash handler do not count, and that the break
+    stops after the process's lane. Tarwin.md does not name either
+    call; both are LibTessera's. No text was changed.
+  - **Gaps that stand.** `DebugBreakMachine` (`withCallerState`) has no
+    conformer outside the package's test host
+    (`Tests/TarwinCallKernelTests/Host.swift:745`), as for the other
+    exception providers (the EX-169 entry above). EX-172 and EX-173 are
+    rows of `tarwin-syscall/decisions.md` only; §1.4 rule 1 names
+    `docs/decisions.md`. Host evidence only (`DebugBreakTests`, run
+    here with `SystemInfoTests`: 12 tests, passed).
 
 ### §12 Scheduling — Mechanism
 
@@ -5113,6 +5257,16 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   - Status stays Mechanism: the status word's "no linked kernel runs
     them on a target" is now false for the one-processor queue and
     preemption and true for every other rule of the section.
+- Read at 9418: the three items above closed by TS-139 to TS-142
+  (written by the change of 9302) were compared with their sources and
+  stand: `runClusterPassIfDue` and the call of
+  `runClusterFrequencyPass` are in
+  `tarwin-sched/sched-kernel/Sources/TarwinSchedKernel/Clusters.swift`
+  (`:155` for the latter), `waitForInterrupt(plan:)` and `timerBatch`
+  in `Platform.swift` and `KernelScheduler.swift`, and the five tests
+  named exist. `KernelSchedulerPlatform` is still named by no source
+  outside `tarwin-sched/sched-kernel`, so "no platform in the tree
+  supplies real ones" holds. Not run here.
 
 ### §13 Virtual memory — Mechanism
 
@@ -5998,6 +6152,21 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     (4) One processor, and every entry runs with its interrupts
     masked; no per-CPU cache serves a second processor and no
     contiguous reserve is assigned. The status stays Partial.
+- Read at 9418: the sentences above on MM-220 (written by the change
+  of 9305) were compared with their sources. The mechanism is as
+  written (`kernelJob`, `KernelAllocator.swift:74`; `chargedJob`,
+  `:120`). **One sentence is corrected:** "no composition starts a
+  heap (IM-017), so none passes a `kernelJob`" was already out of date
+  when it landed, since the linked kernel starts a heap (the entry of
+  9032 below it). What holds at 9418: the linked kernel constructs its
+  `KernelAllocatorEnvironment` without a `kernelJob`
+  (`tessera/build/tarwin-kernel/Sources/TarwinKernel/HeapStage.swift:207`),
+  and its job provider never answers zero (it answers `kernelOwnJob`
+  for every allocation, `:86`; IM-035). So MM-220's rule is exercised
+  by `tarwin-mm`'s tests only, and the linked kernel reaches the same
+  outcome by a second, separate choice; the two agree on the job (the
+  kernel's own) and differ in where it is said. Open question 39 stays
+  resolved.
 
 ### §15 Synchronization — Mechanism
 
@@ -7306,6 +7475,41 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     and the linked kernel still reads no second reference (the entry
     above on its calibration). Host evidence only
     (`EventTimerTests.swift`, 9 tests). The status stays Partial.
+- Folded at 9418 (LT-041 and AC-044, the changes of 9268 and 9295;
+  read), §17.1 ("`UTC` | Wall-clock time, set only by the time service
+  through the `Clock` resource; leap seconds are smeared over 24
+  hours"; "The time service slews UTC at most 500 ppm and steps it
+  only at boot or by explicit administrative action") with §9.4 and
+  §10.1.
+  - LibTessera has the three calls as typed methods (`clockStep`,
+    `clockSlew`, `clockLeap`,
+    `libtessera/Sources/LibTesseraNative/ClockService.swift`), the
+    only way a time service could make them, since §10.1 ends a
+    process whose call instruction is outside LibTessera.
+    `ClockKernelTests` (8 tests) runs them through `dispatchCall` into
+    `ClockCalls` over `KernelTimeContext` and `KernelClockSpace`.
+  - The conformance guest's System calls suite composes `TimeCalls`,
+    `TimeDetailsCalls` and `ClockCalls` over the same context and
+    space and runs `Time.read`, `Time.resolution`,
+    `Time.realtimeDetails`, `Clock.step`, `Clock.slew` and `Clock.leap`
+    on the target (`conformance/guest/Sources/GuestCases/Syscalls.swift:2627`
+    and after; `syscall-boundary.tsv`). This supersedes, for the guest
+    image, "No system call reaches them" in the gap above: the calls
+    reach `stepUTC`, `slewUTC` and `scheduleLeap` there.
+  - Not in the specification, chosen by AC-044: a scenario's process
+    receives the `Clock` or `Power` resource handle by direct
+    installation in its handle table, "because no call creates a
+    resource handle"; suspend and resume are the clock space's own
+    updates, "since the power path's calls are not composed". Both
+    are stand-ins the row names as such.
+  - **Gaps that stand.** No time service exists: no source outside
+    tests and the conformance guest calls `clockStep`, `clockSlew` or
+    `clockLeap`, so UTC is still set on no kernel that boots a system.
+    The linked kernel (`tessera/build/tarwin-kernel`) composes none of
+    the three providers. Nothing tells the clock space of a sleep
+    except a test. The 500 ppm bound and "only at boot or by explicit
+    administrative action" are therefore checked at the provider and
+    by no caller. The guest image was not built or run here.
 
 ### §18 Interrupts, exceptions and traps — Partial
 
@@ -7808,6 +8012,68 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   entry through one, so on x64 the "mandatory" of §18.1 is a mechanism
   with host evidence only. No table is exercised against an emulated or
   real IOMMU.
+- Folded at 9418 (AA-064, the change of 9294; read), §18.1 ("aarch64
+  | GICv3 or GICv4.1 with ITS") with §5.2 ("ACPI 6.4 or later on UEFI
+  systems; device tree (specification 0.4 or later) otherwise").
+  `ArmFirmwareInterrupts`
+  (`tarwin-arch-aarch64/Sources/TarwinArchAarch64/FirmwareInterrupts.swift`)
+  is one description read from either source,
+  `armFirmwareInterrupts(madt:gtdt:)` or
+  `armFirmwareInterrupts(deviceTree:)`: the distributor, up to 16
+  redistributor regions and 16 translation services, the five generic
+  timers' interrupts and the first non-secure watchdog. What it cannot
+  read it refuses; it maps and writes nothing.
+  - Not in the specification: where the kernel learns the
+    controller's addresses and the timer interrupts (AA-064 chooses
+    the MADT and GTDT or the tree), and the fixed capacities. Left out
+    by the row: lookups by interrupt-parent phandle, GICv2m frames and
+    memory-mapped timer blocks.
+  - **Gap that stands, stated by the row itself.** No source outside
+    the file and `FirmwareInterruptsTests` names the type or either
+    function. The linked kernel still walks the tree itself for an
+    `arm,gic-v3` node and takes INTID 26 for its timer
+    (`tessera/build/tarwin-kernel/Sources/TarwinKernel/ArchAarch64.swift:235`,
+    `:200`), so an aarch64 machine described by ACPI alone still takes
+    no interrupt in it, which §5.2 requires of UEFI systems.
+- Folded at 9418 (AX-059, the change of 9323; read, the probe not
+  run), §18.5 ("Correctable memory errors are counted per page; a
+  page whose count crosses a threshold is retired. An uncorrectable
+  error in a user page terminates the processes mapping it and
+  retires the page; in kernel memory it panics"). x64 now has the
+  live side that the entries above lacked
+  (`tarwin-arch-x64/Sources/TarwinArchX64/MachineCheck.swift`):
+  `x64EnableMachineChecks` (`:138`) enables the banks, the corrected
+  error interrupts and CR4.MCE; `x64ReadMachineCheckBank` (`:229`) and
+  `x64AcknowledgeMachineCheck` (`:262`) read and clear a record;
+  `x64MachineCheckDisposition` (`:393`) classifies it;
+  `X64MachineCheckEvent.outcome` (`:484`) says whether the interrupted
+  program resumes, its thread ends, the kernel continues at a
+  user-copy fixup (§10.3) or panics. The dispositions carry the
+  section's three outcomes: a corrected memory error is counted and
+  retired at the threshold, an uncorrected one in a page only user
+  mappings hold gives `retirePage` with `terminateUserMappings`, and
+  anything else in kernel memory is fatal.
+  `tests/MachineCheckProbe/run.sh` injects four errors through QEMU's
+  monitor and takes three of them on vector 18; `platform-tests.sh:35`
+  runs it.
+  - Not in the specification, chosen by AX-059: the registers, the
+    shared-bank test, Intel's recovery classes, that AMD's signaled
+    uncorrected errors are always fatal, and that a kernel-mode machine
+    check is survived only at a user-copy fixup. The last is narrower
+    than "in kernel memory it panics" only in that an error in a
+    *user* page the kernel was copying fails the copy instead of
+    ending the kernel, which §10.3 and §18.4 already allow. No text
+    was changed.
+  - **Gaps that stand.** No source outside the file, its tests and
+    its probe calls any of the functions: the linked kernel's x64
+    dispatch still answers `.machineCheck` with the halt of gap (c)
+    above (`tessera/build/tarwin-kernel/Sources/TarwinKernel/ArchX64.swift:345`),
+    enables no bank, and nothing reads the actions
+    (`X64MemoryErrorAction`) into `MonitoredPageArena` or a process
+    termination. So "no page of a running kernel is counted or
+    retired" holds, and the crash-report gap (TW-027) is untouched.
+    The change adds nothing for aarch64 or rv64. `MachineCheckTests`
+    was run here (see the header); the QEMU probe was not.
 
 ### §19 Device access and the kernel side of DeviceKit — Partial
 
@@ -9049,6 +9315,29 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     composition attaches a controller to it. Both rows have two cells
     of content and a reason; the form is Appendix B's.
   It changes no status.
+- Folded at 9418 (PD-095 to PD-097, the change of 9356; read), §19
+  (the kernel side is unchanged) and DeviceKit.md section 14.1
+  ("`UsbTypeC` | Port controller and Power Delivery: data and power
+  roles, contracts, alternate modes (DisplayPort, USB4), accessory
+  detection, cable identity"). A new package, `drivers/usb-typec`,
+  holds the family (`UsbTypeCFamily`, `UsbTypeCEndpoint`,
+  `Sources/UsbTypeC/Family.swift`) and its first driver, `UCSIDriver`
+  for the UCSI controller ACPI describes as `PNP0CA0`
+  (`Driver.swift`, `Controller.swift`, `UCSI.swift`), with the mailbox
+  over the device's `_DSM` on `drivers/platform`'s AML interpreter
+  (`Sources/UsbTypeCFirmware/Platform.swift`). The driver never waits:
+  it advances on firmware's notification and on a deadline.
+  - What the package says of its own evidence (`README.md`,
+    "Evidence"): nothing has run against hardware, no UCSI document is
+    in the repository, and the wire layout is checked only against the
+    package's own simulated policy manager, "so an error shared by both
+    would not show".
+  - **Gaps that stand.** No source outside `drivers/usb-typec` imports
+    the module (the family's name was already in `tarwin-device`'s
+    catalog, `DriverAPICatalog.swift:36`), so nothing holds the
+    endpoint the README gives to the power service, and no driver
+    process delivers `notified` or `deadlinePassed`. Host evidence
+    only (run here, see the header).
 
 ### §20 Storage — Partial
 
@@ -10122,6 +10411,22 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     storage from its owner". The connection is therefore still outside
     the kernel profile, as the entries above record. The status stays
     Partial.
+- Folded at 9418 (NET-069, the change of 9396; read, not run), §21
+  with §8.1 (no array in the kernel profile; NET-036). A connection
+  sends from views: what it is given is a `PacketBytes`, a segment's
+  payload is a `TcpPayload` of one or two pieces where the bytes
+  already lie (`tarwin-net/Sources/TarwinNet/TcpPath.swift`), and a
+  segment is written into room the connection keeps
+  (`TcpSegmentScratch`) or into an inline `TcpHeaderSpace`. The array
+  forms remain as an extension in `LegacyArrayForms.swift`, and the
+  view forms that share a name are `@_disfavoredOverload`, so every
+  existing caller still binds to the array form.
+  - **What stands**, by the row's own words: `TcpSegmentScratch` is
+    "the growing form in `LegacyArrayForms.swift` until the connection
+    takes that room from its owner", and "The answer to a crossed SYN
+    is still the listener's array". So the connection's send path is
+    not yet free of arrays. No protocol behavior of §21 changes;
+    `TcpSendViews` (5 tests) holds the two forms to the same bytes.
 
 ### §22 GPU and accelerator support — Partial
 
@@ -10507,6 +10812,14 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   - The entitlement names `tessera.ember.*` are unchanged in the text
     and in `tarwin-security` (open question 45).
   The status stays Partial.
+- Read at 9418: the sentences above on GP-061 (written by the change
+  of 9333) were compared with their sources and stand:
+  `EmberExportedPresentation` (`ember/Sources/Ember/SharedEvent.swift`),
+  `EmberTarwinFence` (`ember/ember-tarwin/Sources/EmberTarwin/EventFence.swift`)
+  and `ExportedEventTests` (`tarwin-gpu/gpu-kernel`) exist as cited.
+  The change landed before TW-050 (9406): what it adds is on the Ember
+  side, which that correction supersedes, and the kernel's fence it
+  runs against is unaffected.
 
 ### §23 The hypervisor — Partial
 
@@ -11472,6 +11785,30 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   guard whose loss had stalled the queue-pair test, and
   `make-initrd.sh:22` refuses an `init` that does not parse. No rule
   of §24 changes; the guest tests were not run here.
+- Read at 9418: the entry above headed "At 9111 (VM-058)" (written by
+  the change of 9355) was compared with its sources and stands
+  (`FolderService.swift`, `FolderGrant.swift`, `--share` and
+  `--share-ro` in `TVMMHost/RunSpec.swift`, `linuxGuestMountsHostFolders`
+  and `virtioFsTakesTheLargestRequestsItAdvertises` exist; the machine
+  still constructs the device without a DAX window). Its heading gives
+  9111, the sequence it was authored on; the change landed as 9355.
+- Folded at 9418 (FZ-029, the change of 9320; read, not run), §24.3
+  (the IOMMU a passed-through device sits behind) with §25.2. A fuzz
+  target, `tvmm-iommu` (`conformance/fuzz/Sources/TvmmFuzz/IommuGuestFuzz.swift`,
+  `IommuHostModel.swift`, `IommuReference.swift`), plays a hostile
+  guest of `VirtioIOMMU` and is itself the host IOMMU, which judges
+  every installed snapshot against the machine's composition; a
+  reference written from Virtio 1.3 section 5.13 says what each
+  request is owed.
+  - **Finding the target lists as known** (`conformance/fuzz/README.md:87`,
+    `dma-before-driver-ok`, with two replay inputs):
+    `IommuBackend.drainEvents` (`tvmm/Sources/TVMM/Iommu.swift:758`)
+    checks bus mastering and the event queue and not
+    `transport.ready()`, so a host fault that arrives before the
+    driver wrote DRIVER_OK, or after it set FAILED, is written into
+    the driver's buffer, which Virtio 1.3 section 3.1.1 forbids. Read
+    here: the function has no such check at 9418, where the request
+    path has (`:533`). It is `tvmm`'s owner's to fix.
 
 ### §25 Security — Partial
 
@@ -14121,6 +14458,36 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     and of `tessera/build`): nothing that installs a train on a
     target acts on the outcome. Host evidence only
     (`TrainSwitchTests.swift`, 11 tests). The status stays Mechanism.
+- Folded at 9418 (UP-051, the change of 9338; read), §29.1 ("The
+  update service downloads a train's boot set and system image
+  delta, verifies them"). A download now survives the service's
+  restart and a reboot: `TrainDownload.checkpoint(into:)`
+  (`tarwin-update/Sources/TarwinUpdate/UpdateService.swift:178`)
+  writes a 224-byte record of the progress with the running SHA-256
+  of the artifact under way, `advance(…budget:)` ends a step with
+  `.interrupted` after a chosen number of bytes, and
+  `TrainDownload(staging:resuming:authority:)` continues from a
+  record after authenticating the staged manifest again. Neither the
+  record nor the staged bytes are trusted: each artifact is held to
+  its signed digest, and `stagedBytesRefused` (`:279`) has only what
+  `installTrain` refused fetched again. The cost of a continuation
+  does not grow with what was downloaded (measured in
+  `tarwin-update-bench`).
+  - Not in the specification, chosen by UP-051: the record, and that
+    a continuation is re-judged against the system that runs now (a
+    train no longer newer, a slot that changed, a base the inactive
+    slot no longer holds). §29.1 says only "downloads". No text was
+    changed.
+  - **Gaps that stand.** No source outside the tests and the
+    benchmark constructs a download from a record or stores
+    one: "The service stores it beside the staging memory, which it
+    backs with a file of the data volume" describes a service that
+    does not exist as a process (the gaps above). The recovery
+    program's download (`tarwin-panic/recovery/Sources/TarwinPanicRecovery/Program.swift:86`)
+    starts from nothing each time. UP-051 is a row of
+    `tarwin-update/decisions.md` only; §1.4 rule 1 names
+    `docs/decisions.md`. `DownloadCheckpointTests` was run here (see
+    the header).
 
 ### §30 Panics, watchdogs and recovery — Partial
 
@@ -15259,6 +15626,30 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   and LT-035 were compared with `docs/decisions.md` and stand; the
   statement "LT-034 and LT-035 are still not rows" in section 38's
   counts is of before 9167.
+- Folded at 9418 (EX-171, the change of 9276; read), LibTessera.md
+  section 20.3 with §9.2 (rights are kernel-enforced). `System.info`
+  has a kernel conformer: `KernelTaskContext` conforms to
+  `SystemInfoContext` over a `SystemInfoMachine`
+  (`tarwin-syscall/providers/Sources/TarwinCallKernel/SystemInfo.swift:216`,
+  `:234`). Five topics are written once into one pinned page by
+  `PublishedSystemInfo.init` (`:103`) and copied with no lock; Session
+  is the calling process's identity, koid and job.
+  - Not in the specification, chosen by EX-171: the page's layout and
+    who fills it, and that Session is not in it. LibTessera 20.3's
+    "shared read-only page mapped at init" is not met yet: the page
+    is copied from by the call, and no source maps it into a process.
+  - **Gaps that stand.** `SystemInfoMachine` has no conformer outside
+    the package's test host
+    (`Tests/TarwinCallKernelTests/Host.swift:703`), and nothing outside
+    tests constructs a `PublishedSystemInfo`. The hosted kernel
+    conforms its own context to `SystemInfoContext` separately
+    (`tessera/build/tarwin-hosted/Sources/TarwindKernel/DiagnosticsIntegration.swift:43`),
+    so two implementations of the call exist. EX-171 is a row of
+    `tarwin-syscall/decisions.md` only.
+- Folded at 9418 (LT-041, the change of 9268; read): the time
+  service's three train-private calls as LibTessera methods; see the
+  section 17 entry of the same date. They are outside LibTessera's
+  public index, as §9.4 keeps them to the holder of `Clock`.
 
 ### §32 Limits — Partial
 
@@ -16072,6 +16463,14 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     `ExFatFileServer` is named by a source outside its own package
     and tests (searched every package and `tessera/build`), which
     those entries' own gap sentences say.
+- Folded at 9418 (AC-044, the change of 9295; IP-083, 9414; the
+  change of 9365; read, none run). §34.1: the on-target System calls
+  suite gained the time and clock calls (the section 17 entry of the
+  same date), and the host suite registry gained `TarwinIPCMemoryTests`
+  under the case `ipc.ring` (`conformance/Sources/HostSuites/Registry.swift:567`).
+  The change of 9365 edits the wording of `conformance/e2e/README.md`
+  only. No row of §34.1 or §34.2 changes status: the guest image and
+  the end-to-end boots were not built or run here.
 
 ### §35 Diagnostics — Partial
 
@@ -16421,6 +16820,14 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   (`tarwin-probe/decisions.md`). EX-170's reason quotes words as
   §11.4 rule 3's that Tarwin.md does not have (section 11's entry of
   this sequence).
+- **Recounted by script at 9418.** `docs/decisions.md` has 2,054
+  distinct identifiers: none of the 2,034 of 9247 was lost and twenty
+  were added: AA-064, AC-044, AH-069, AX-059, BO-081, FZ-029, GP-061,
+  IP-083, LD-145, LT-041, MM-220, NET-069, PD-095 to PD-097, TS-139
+  to TS-142 and VM-058. EX-171 to EX-173 (9276, 9346) are rows of
+  `tarwin-syscall/decisions.md` only and UP-051 (9338) of
+  `tarwin-update/decisions.md` only; §1.4 rule 1 names
+  `docs/decisions.md`.
 
 ## Boundary protocols and what conforms to them
 

@@ -1,4 +1,4 @@
-/// Writing whole meta-blocks (brotli 1.0.9 `brotli_bit_stream.c`): the full block-split format of
+/// Writing whole meta-blocks as brotli 1.0.9 does: the full block-split format of
 /// qualities 4-9, the single-code formats of qualities 2 and 3, and uncompressed meta-blocks.
 enum BrotliMetaBlockStorage {
     typealias Storage = BrotliEncoderBitStorage

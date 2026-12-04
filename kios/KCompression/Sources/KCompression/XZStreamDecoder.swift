@@ -1,5 +1,5 @@
-/// liblzma 5.4.3's .xz stream decoder (`stream_decoder.c` with `block_decoder.c`,
-/// `block_header_decoder.c`, `filter_flags_decoder.c` and `index_hash.c`), configured the way
+/// A .xz stream decoder (stream, block header, filter flags, block and index) that behaves as
+/// liblzma 5.4.3's, configured the way
 /// `lzma_auto_decoder(strm, UINT64_MAX, 0)` configures it. It reads a single stream with no
 /// memory limit, verifies the supported checks, and ignores anything after the stream footer.
 final class XZStreamDecoder: LZMAChainDecoder {
@@ -240,7 +240,7 @@ struct XZBlockHeader {
     }
 }
 
-/// liblzma's block decoder (`block_decoder.c`): runs the filter chain within the block's
+/// The block decoder, behaving as liblzma's: runs the filter chain within the block's
 /// declared sizes, then reads the block padding and the check.
 final class XZBlockDecoder {
     private enum Sequence {
@@ -343,7 +343,7 @@ final class XZBlockDecoder {
     }
 }
 
-/// liblzma's index hash (`index_hash.c`): checks the index against the blocks decoded.
+/// The index hash, behaving as liblzma's: checks the index against the blocks decoded.
 ///
 /// liblzma compares SHA-256 hashes of the two record lists; this compares the lists themselves.
 struct XZIndexHash {

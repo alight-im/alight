@@ -1,11 +1,10 @@
-/// A byte-exact port of libcompression's in-house `.xz` decoder
-/// (`_lzma_xz_buffer_decode`, macOS 27), the fast path that
+/// The platform's narrow `.xz` buffer decoder, the fast path that
 /// `compression_decode_buffer` tries first for `COMPRESSION_LZMA` (0x306).
 ///
 /// Apple's dispatcher calls this decoder first and, only when it returns 0,
 /// decodes the same input again with liblzma (`lzma_stream_buffer_decode`).
 /// `decode` returns 0 in exactly the cases where Apple's function does, so a
-/// caller reproduces `compression_decode_buffer` by running its liblzma port
+/// caller reproduces `compression_decode_buffer` by running the general decoder
 /// (`XZStreamDecoder`) whenever this returns 0.
 ///
 /// ## Format accepted
@@ -146,7 +145,7 @@ private struct StreamDecoder {
         return total
     }
 
-    /// `_xz_read_multi_byte`: a little-endian base-128 integer of at most nine
+    /// Reads a little-endian base-128 integer of at most nine
     /// bytes that ends before `limit`; a 0x00 continuation byte fails.
     /// Advances `cursor` only on success.
     func readVarint(_ cursor: inout Int, limit: Int) -> UInt64? {
@@ -197,7 +196,7 @@ private struct StreamDecoder {
 
 // MARK: - LZMA2
 
-/// `_lzma2_block_decode`: the chunk loop of one block. The dictionary is the
+/// The chunk loop of one block. The dictionary is the
 /// block's own output, so matches never reach into earlier blocks.
 private struct LZMA2BlockDecoder {
     let input: UnsafeBufferPointer<UInt8>
@@ -311,7 +310,7 @@ private struct LZMAModel {
         hasModel = true
     }
 
-    /// `_lzma1_chunk_decode`: decodes exactly `output[start..<end]`, with the
+    /// Decodes exactly `output[start..<end]`, with the
     /// block output before `start` as dictionary. Returns false on failure.
     mutating func decodeChunk(output: UnsafeMutableBufferPointer<UInt8>, from start: Int, to end: Int,
                               input: UnsafeBufferPointer<UInt8>) -> Bool {

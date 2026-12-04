@@ -649,6 +649,8 @@ private final class IommuBackend: VirtioPCIBackend {
   var requestPump: QueuePump?
   var eventPump: QueuePump?
   var pendingFaults: [VirtioIommuFault] = []
+  /// The driver had written DRIVER_OK at the last transport change.
+  private var driverReady = false
   var master = false
   var mapUnmapNegotiated = false
   var probeNegotiated = false
@@ -701,6 +703,13 @@ private final class IommuBackend: VirtioPCIBackend {
     mapUnmapNegotiated = accepted & 4 != 0
     probeNegotiated = accepted & 16 != 0
     mmioNegotiated = accepted & 32 != 0
+    // A fault that arrived before DRIVER_OK was kept: the driver's event
+    // buffers are the device's to use from now.
+    let ready = function?.common.transport.ready() ?? false
+    if ready, !driverReady, master, !pendingFaults.isEmpty {
+      host.schedule(waitingForHost: false)
+    }
+    driverReady = ready
   }
 
   func kick(queue: Int, layout: SplitQueueLayout) -> Bool {
@@ -757,9 +766,12 @@ private final class IommuBackend: VirtioPCIBackend {
 
   func drainEvents() -> Bool {
     guard master else { return true }
+    // No buffer is consumed before DRIVER_OK or after FAILED; the fault
+    // stays in the bounded queue.
+    guard let function, function.common.transport.ready() else { return true }
     // Use the transport's current enabled layout, not the pre-enable copy
     // passed to the pin callback; pin only proves ownership of its spans.
-    guard let function, function.common.queues.indices.contains(1), var pump = eventPump
+    guard function.common.queues.indices.contains(1), var pump = eventPump
     else { return true }
     let layout = function.common.queues[1]
     var delivered = true

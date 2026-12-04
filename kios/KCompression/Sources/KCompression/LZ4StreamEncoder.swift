@@ -1,5 +1,5 @@
 /// The platform's LZ4 frame stream encoder (`compression_stream` with
-/// `COMPRESSION_LZ4`, `_lz4_stream_process`), call for call.
+/// `COMPRESSION_LZ4`), call for call.
 ///
 /// Input is gathered into 64 KiB blocks. A block is encoded when it is full,
 /// or when a call carries FINALIZE (then whatever is gathered, even

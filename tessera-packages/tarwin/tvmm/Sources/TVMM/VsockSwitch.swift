@@ -95,6 +95,12 @@ public final class TvmmVsockSwitch {
   public var onTransmittable: () -> Void = {}
   public var onEvent: () -> Void = {}
 
+  /// The guest accepted connections of messages (the seqpacket feature).
+  /// The device model's host says so (`VsockHost.guestAccepted`); until it
+  /// does, the guest is one that takes streams of bytes only, and `open`
+  /// refuses it a connection of messages.
+  public var guestTakesMessages = false
+
   private struct Key: Hashable {
     var guestPort: UInt32
     var hostPort: UInt32
@@ -386,9 +392,13 @@ public final class TvmmVsockSwitch {
   /// Connect `stream`, which the caller holds, to the guest's `guestPort`.
   /// The guest answers: `established` when something listens there,
   /// otherwise the stream is closed. False, with the stream left to the
-  /// caller, when the switch has no room for it. `messages`: the stream
-  /// is one of messages, and so is the guest's socket.
+  /// caller, when the switch has no room for it or the guest does not
+  /// take connections of this kind. `messages`: the stream is one of
+  /// messages, and so is the guest's socket.
   public func open(guestPort: UInt32, stream: UInt64, messages: Bool = false) -> Bool {
+    // A request of a kind the guest did not accept is one its device must
+    // not be handed.
+    guard !messages || guestTakesMessages else { return false }
     guard connections.count < configuration.connectionLimit, byStream[stream] == nil,
       resets.count - resetsHead < configuration.strayLimit
     else { return false }

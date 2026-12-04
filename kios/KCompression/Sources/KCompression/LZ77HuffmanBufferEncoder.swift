@@ -1,9 +1,8 @@
-/// Byte-exact port of Apple libcompression's Microsoft LZ77+Huffman buffer encoder
-/// (`compression_encode_buffer` with algorithm `0xC20`, [MS-XCA] 2.1/2.2), reached through
-/// `_smb_encode_buffer` → `_smb_lz77h_encode_buffer`.
+/// The platform's Microsoft LZ77+Huffman buffer encoder (`compression_encode_buffer` with
+/// algorithm `0xC20`, [MS-XCA] 2.1/2.2).
 ///
 /// For every input and every destination capacity it returns the same count and the same
-/// bytes as Apple's encoder on macOS 27 arm64e.
+/// bytes as the platform's encoder.
 ///
 /// Format summary: the input is cut into 64 KiB blocks. Each block is a 256-byte table of
 /// 512 four-bit code lengths, then a stream of little-endian 16-bit words read MSB first,
@@ -23,7 +22,7 @@ enum LZ77HuffmanBufferEncoder {
         into destination: UnsafeMutablePointer<UInt8>,
         capacity: Int
     ) -> Int {
-        // `_smb_encode_buffer` narrows both sizes to 32 bits after clamping.
+        // The platform narrows both sizes to 32 bits after clamping.
         guard count > 0, capacity >= 0 else { return 0 }
         let limit = 0xFFFF_FFFF_FF00_0000 as UInt64
         guard UInt64(count) <= limit else { return 0 }

@@ -1,4 +1,4 @@
-/// The static literal context maps qualities 5-9 choose between (brotli 1.0.9 `encode.c`:
+/// The static literal context maps qualities 5-9 choose between (brotli 1.0.9's
 /// `DecideOverLiteralContextModeling`, `ChooseContextMap`, `ShouldUseComplexStaticContextMap`).
 enum BrotliLiteralContextModeling {
     static let continuationMap: [UInt32] = [1, 1, 2, 2] + [UInt32](repeating: 0, count: 60)

@@ -1,5 +1,4 @@
-// Exact port of libcompression's iBoot LZFSE buffer decoder (`_lzfse_decode_buffer_iboot`,
-// algorithm value 0x8A1) as shipped on macOS 27 arm64e.
+// The platform's iBoot LZFSE buffer decoder (algorithm value 0x8A1).
 
 /// Decodes an LZFSE stream exactly as `compression_decode_buffer(dst, capacity, src, count, NULL, 0x8A1)`.
 ///

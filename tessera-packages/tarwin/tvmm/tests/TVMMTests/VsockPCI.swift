@@ -46,6 +46,8 @@ private final class VsockPort: QueueTestRAM, VsockHost {
     #expect(pinned)
     bytes[Int(address)] = value
   }
+  var messagesAccepted: [Bool] = []
+  func guestAccepted(seqpacket: Bool) { messagesAccepted.append(seqpacket) }
   func receivePacket(maximumBytes: Int) -> VsockPacketAnswer {
     guard !rxPackets.isEmpty else { return .wait }
     return .packet(rxPackets.removeFirst())
@@ -253,6 +255,8 @@ private func writeVsockBytes(_ host: VsockPort, _ address: UInt64, _ contents: [
   try #require(put(22, 2, 2) && put(32, 8, 1024) && put(40, 8, 1152) && put(48, 8, 1280))
   try #require(put(28, 2, 1) && put(20, 1, 15))
   #expect(host.pinCount == 3)
+  // The switch behind the device heard what the guest accepted, once.
+  #expect(host.messagesAccepted == [true])
 
   // One writable RX descriptor at guest byte 2048, one available head.
   host.put(0, 2048, 8)
@@ -317,4 +321,31 @@ private func vsockScaleBatchesAreConstant(_ times: [UInt64], floor: UInt64) -> B
   #expect(completed == 6_000)
   print("virtio-vsock transport batch times (ns per 500): \(times)")
   #expect(vsockScaleBatchesAreConstant(times, floor: 500_000))
+}
+
+@Test func virtioVsockTellsItsHostWhichKindsOfConnectionTheGuestAccepted() throws {
+  let host = VsockPort()
+  let device = try #require(
+    VirtioVsock(queueSize: 4, vectors: 5, guestCid: 3, seqpacket: true, host: host))
+  let base: UInt64 = 0xc000_0000
+  let bridge = try #require(VirtioPCIBridge(aperture: .init(base: base, length: 1 << 20)))
+  try #require(bridge.install(device.function, slot: 0))
+  func put(_ at: UInt64, _ width: Int, _ value: UInt64) -> Bool {
+    bridge.write(address: base + at, width: width, value: value)
+  }
+  try #require(bridge.configWrite(offset: 16, width: 4, value: base))
+  try #require(bridge.configWrite(offset: 4, width: 2, value: 6))
+  // A driver that takes streams of bytes only: the host hears of nothing.
+  try #require(
+    put(20, 1, 1) && put(20, 1, 3) && put(8, 4, 0) && put(12, 4, 0) && put(8, 4, 1)
+      && put(12, 4, 1) && put(20, 1, 11))
+  #expect(host.messagesAccepted.isEmpty)
+  // After a reset another driver accepts messages, and a reset ends that.
+  try #require(put(20, 1, 0))
+  try #require(
+    put(20, 1, 1) && put(20, 1, 3) && put(8, 4, 0) && put(12, 4, 2) && put(8, 4, 1)
+      && put(12, 4, 1) && put(20, 1, 11))
+  #expect(host.messagesAccepted == [true])
+  try #require(put(20, 1, 0))
+  #expect(host.messagesAccepted == [true, false])
 }

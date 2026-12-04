@@ -1,8 +1,8 @@
-/// A byte-exact reimplementation of libcompression's buffer encoder for the
+/// The platform's buffer encoder for the
 /// undocumented "LZBITMAP fast" format, `COMPRESSION_ALGORITHM` values `0x600`,
-/// `0x601` and `0x602` (`_lzbitmap_fast_encode_buffer`, levels 0, 1 and 2).
+/// `0x601` and `0x602` (levels 0, 1 and 2).
 ///
-/// The output is identical to `compression_encode_buffer` on macOS 27 for
+/// The output is identical to `compression_encode_buffer` for
 /// every input and destination capacity, including the zero results of tight
 /// capacities. See `LZBitmapFastBufferDecoder` for the stream format.
 ///

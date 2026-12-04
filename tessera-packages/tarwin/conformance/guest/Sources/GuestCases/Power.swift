@@ -213,12 +213,16 @@ private func machineIdleStates(processors: Int) -> (states: [CPUIdleState], rang
 /// Runs `cycles` suspend-to-idle cycles through the kernel's suspend path on
 /// this machine and leaves the counter record the controller reads.
 private func suspendCycles(_ context: inout CaseContext, cycles: UInt64) {
-  // The lab plan for an emulated machine on a shared host: a short idle so
-  // the run fits the suite, and a resume bound wide enough that the host
-  // descheduling the emulator is not counted against the kernel.
+  // The lab plan for an emulated machine on a shared host: an idle short
+  // enough that the run fits the suite and long enough that the machine
+  // usually gets from planning a cycle to its sleep before the wake is due
+  // (a clock read is an exit to the emulator, which a busy host deschedules;
+  // a cycle that still misses is planned again, PW-107), and a resume bound
+  // wide enough that the same descheduling is not counted against the
+  // kernel.
   guard
     let plan = SuspendCyclePlan(
-      mode: .suspendToIdle, cycles: cycles, sleepInterval: 200_000, tolerance: 50_000,
+      mode: .suspendToIdle, cycles: cycles, sleepInterval: 2_000_000, tolerance: 500_000,
       resumeBound: 2_000_000_000, recoveryAttempts: 3),
     let collection = identifierBytes(context.collection),
     guestLowPowerPrepare()
@@ -391,6 +395,7 @@ private func suspendCycles(_ context: inout CaseContext, cycles: UInt64) {
   context.capture.note("refused-processor-parks", UInt64(guestParkRefusals()))
   context.capture.note("trace-sleep-entries", entries)
   context.capture.note("trace-timer-wakes", timerWakes)
+  context.capture.note("replanned-cycles", tally.replanned)
   if let failure = tally.firstFailure {
     context.capture.note("first-failure", UInt64(failure.rawValue))
     context.capture.note("first-failed-cycle", tally.firstFailedCycle)

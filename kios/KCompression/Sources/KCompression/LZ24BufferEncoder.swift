@@ -1,5 +1,5 @@
-/// A byte-exact port of libcompression's LZ24 buffer encoder (`compression_encode_buffer` with algorithm
-/// values `0xA00...0xAFF`, macOS 27).
+/// The LZ24 buffer encoder: writes the bytes `compression_encode_buffer` writes for algorithm
+/// values `0xA00...0xAFF`.
 ///
 /// The stream is `decodedSize: UInt32 (little endian)` followed by blocks of up to 4096 source bytes.
 /// Each block is either stored (`00 00` and the raw bytes) or a run of 3-byte tokens

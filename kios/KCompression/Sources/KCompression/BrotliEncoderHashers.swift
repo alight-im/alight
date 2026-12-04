@@ -37,7 +37,7 @@ func brotliMatchLength(_ s1: UnsafePointer<UInt8>, _ s2: UnsafePointer<UInt8>, l
     return matched
 }
 
-/// Backward-reference scoring and the static dictionary search shared by the hashers (`hash.h`).
+/// Backward-reference scoring and the static dictionary search shared by the hashers.
 enum BrotliMatchScoring {
     static let literalByteScore = 135
     static let distanceBitPenalty = 30
@@ -142,7 +142,7 @@ struct BrotliStaticDictionarySearch {
     }
 }
 
-/// A match finder of the brotli encoder (the `H*` hashers of `hash.h`).
+/// A match finder of the brotli encoder (one of its `H*` hashers).
 protocol BrotliHasher: AnyObject {
     /// Bytes the hash reads, and so the minimum lookahead before the end (`HashTypeLength`).
     var hashTypeLength: Int { get }
@@ -175,8 +175,7 @@ extension BrotliHasher {
     }
 }
 
-/// The single-probe and few-slot hashers of qualities 2-4 (`hash_longest_match_quickly_inc.h`:
-/// H2, H3, H4 and H54).
+/// The single-probe and few-slot hashers of qualities 2-4 (H2, H3, H4 and H54).
 final class BrotliQuickHasher: BrotliHasher {
     let bucketBits: Int
     let bucketSweep: Int
@@ -331,8 +330,7 @@ final class BrotliQuickHasher: BrotliHasher {
     }
 }
 
-/// The bucket-chain hashers of qualities 5-9 (`hash_longest_match_inc.h` H5 with a 4-byte hash,
-/// `hash_longest_match64_inc.h` H6 with a 5-byte hash).
+/// The bucket-chain hashers of qualities 5-9 (H5 with a 4-byte hash, H6 with a 5-byte hash).
 final class BrotliChainHasher: BrotliHasher {
     let usesLongHash: Bool
     let bucketBits: Int

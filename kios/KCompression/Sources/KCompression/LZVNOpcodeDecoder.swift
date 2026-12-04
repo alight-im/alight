@@ -1,5 +1,4 @@
-/// The platform's resumable LZVN opcode decoder (`lzvnDecode`): the open-source `lzvn_decode`
-/// with result codes, working on offsets into one buffer that holds the input region below the
+/// A resumable LZVN opcode decoder with result codes, working on offsets into one buffer that holds the input region below the
 /// output region, as the platform's stream states do. A match-only opcode reuses the previous
 /// distance unchecked, so on damaged input a match may read below the output region; with this
 /// layout it reads the input region there, exactly like the platform.

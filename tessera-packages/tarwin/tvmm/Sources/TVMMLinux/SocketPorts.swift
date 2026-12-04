@@ -449,6 +449,7 @@ final class SocketLink: DeviceHost, VsockHost {
     engine.reset()
     return true
   }
+  func guestAccepted(seqpacket: Bool) { engine.guestTakesMessages = seqpacket }
   func receivePacket(maximumBytes: Int) -> VsockPacketAnswer {
     engine.receivePacket(maximumBytes: maximumBytes)
   }

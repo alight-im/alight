@@ -195,43 +195,9 @@ extension HostedMachine {
   /// architectural wait and for a position the CPU has no state at. Equal
   /// states of different CPUs have one power state.
   func firmwarePowerStates() -> [[UInt32?]] {
-    struct Key: Hashable {
-      let entry: UInt64
-      let wake: UInt64
-      let residency: UInt64
-      let timerStops: Bool
-      let losesContext: Bool
+    cpus.map { cpu in
+      cpu.monitor.withLock { cpu.idle.powerStates.map { $0 == 0 ? nil : $0 } }
     }
-    var known: [Key: UInt32] = [:]
-    var result: [[UInt32?]] = []
-    result.reserveCapacity(cpuCount)
-    for cpu in cpus {
-      let states = cpu.monitor.withLock { cpu.idle.states }
-      var row: [UInt32?] = []
-      for (position, state) in states.enumerated() {
-        if position == 0, state == .architectural {
-          row.append(nil)
-          continue
-        }
-        // The tree's node is the state in microseconds; states that differ
-        // only below that are one node there and one power state here.
-        let key = Key(
-          entry: UInt64(microseconds(state.entryLatency) ?? .max),
-          wake: UInt64(microseconds(state.wakeLatency) ?? .max),
-          residency: UInt64(microseconds(state.minResidency) ?? .max),
-          timerStops: state.localTimerStops, losesContext: state.losesContext)
-        let index: UInt32
-        if let found = known[key] {
-          index = found
-        } else {
-          index = UInt32(known.count)
-          known[key] = index
-        }
-        row.append((index + 1) | (state.losesContext ? 1 << 16 : 0))
-      }
-      result.append(row)
-    }
-    return result
   }
 
   /// The machine's firmware tables as UEFI firmware gives them: the root

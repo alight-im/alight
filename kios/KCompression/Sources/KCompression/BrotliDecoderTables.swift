@@ -1,4 +1,4 @@
-/// Constant tables of the brotli 1.0.9 decoder (`dec/prefix.h`, `common/context.c`), transcribed verbatim.
+/// Constant tables of the brotli 1.0.9 format's decoder: prefix-code ranges and context lookups.
 enum BrotliDecoderTables {
     /// One insert-and-copy command symbol: extra-bit counts, implicit distance code (0) or -1,
     /// distance context, and the insert and copy length offsets (`CmdLutElement`).
