@@ -7,7 +7,10 @@ import XCTest
 /// that keeps local time with a zone, and two wake timers that count down
 /// from when they were programmed and wake only on their own power source.
 final class TimeAlarmFirmware: ClockFirmware, @unchecked Sendable {
-  enum Fault { case invalidTime, shortTime, integerTime, month13, zone3000, dcTimerFails, setFails }
+  enum Fault {
+    case invalidTime, shortTime, longTime, integerTime, month13, zone3000, badDaylight
+    case dirtyPadding, dcTimerFails, setFails
+  }
 
   var capabilities: UInt64 = 0x0f
   /// UTC, in milliseconds.
@@ -65,7 +68,8 @@ final class TimeAlarmFirmware: ClockFirmware, @unchecked Sendable {
       fault == .month13 ? 13 : UInt8(civil.month), UInt8(civil.day), UInt8(civil.hour),
       UInt8(civil.minute), UInt8(civil.second), fault == .invalidTime ? 0 : 1,
       UInt8(fraction & 0xff), UInt8(fraction >> 8), UInt8(zoneBits & 0xff), UInt8(zoneBits >> 8),
-      daylight, 0, 0, 0,
+      fault == .badDaylight ? 4 : daylight,
+      fault == .dirtyPadding ? 1 : 0, 0, 0,
     ]
   }
 
@@ -82,7 +86,9 @@ final class TimeAlarmFirmware: ClockFirmware, @unchecked Sendable {
       guard capabilities & 4 != 0 else { return .failure(.unsupported(method)) }
       if fault == .integerTime { return .success(.integer(0)) }
       let buffer = timeBuffer()
-      return .success(.buffer(fault == .shortTime ? Array(buffer.prefix(8)) : buffer))
+      if fault == .shortTime { return .success(.buffer(Array(buffer.prefix(8)))) }
+      if fault == .longTime { return .success(.buffer(buffer + [0])) }
+      return .success(.buffer(buffer))
     case "_SRT":
       guard case .buffer(let bytes)? = arguments.first, bytes.count == 16,
         let civil = CivilTime(
@@ -314,8 +320,10 @@ final class TimeAlarmTests: XCTestCase {
   }
 
   func testWhatFirmwareGetsWrongIsAnErrorNeverATime() throws {
-    for fault in [.invalidTime, .shortTime, .integerTime, .month13, .zone3000]
-      as [TimeAlarmFirmware.Fault]
+    for fault in [
+      .invalidTime, .shortTime, .longTime, .integerTime, .month13, .zone3000, .badDaylight,
+      .dirtyPadding,
+    ] as [TimeAlarmFirmware.Fault]
     {
       let firmware = TimeAlarmFirmware(seconds: start)
       var clock = try ACPITimeAlarmClock(firmware: firmware)

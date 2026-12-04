@@ -119,6 +119,21 @@ private final class CallWorld {
   var regionsReleased = 0
   var launches: [(thread: UInt64, launch: ThreadLaunch)] = []
 
+  /// The kernel's exception lanes and the exchanges in flight (§11.4),
+  /// bound into the task space; what the machine was asked to do for the
+  /// exception paths, and the answers it gives.
+  var exceptions: UnsafeMutablePointer<KernelExceptionSpace>
+  /// Whether the calling process's signed note grants `tessera.debug.crash`.
+  var crashEntitled = false
+  var offerAccepts = true
+  var reporterAccepts = true
+  var offers = 0
+  var crashes = 0
+  var reports = 0
+  /// The pinned storage `withCallerState` lends the kernel for the calling
+  /// thread's registers and backtrace: eight registers, four frames.
+  var callerState: UnsafeMutableBufferPointer<UInt64>!
+
   /// The user block. Its first `dataBytes` are the process's data mapping;
   /// the rest is the part of the address space the machine reserves thread
   /// regions from. A region's stack and control block are charged to
@@ -190,6 +205,8 @@ private final class CallWorld {
     timers = .allocate(capacity: 1)
     channels = .allocate(capacity: 1)
     diagnostics = .allocate(capacity: 1)
+    exceptions = .allocate(capacity: 1)
+    storage.append(UnsafeMutableRawPointer(exceptions))
     storage.append(UnsafeMutableRawPointer(diagnostics))
     storage.append(UnsafeMutableRawPointer(channels))
     storage.append(UnsafeMutableRawPointer(ports))
@@ -260,6 +277,19 @@ private final class CallWorld {
     else { return nil }
     threadSpace.initialize(to: threadObjects)
     tasks.pointee.bind(threads: threadSpace)
+    let exceptionLanes = 4
+    var laneBuckets = 1
+    while laneBuckets < exceptionLanes * 2 { laneBuckets *= 2 }
+    guard
+      let exceptionSpace = KernelExceptionSpace(
+        space: UnsafePointer(space), lanes: slab(ExceptionLaneSlot.self, exceptionLanes),
+        laneIndex: slab(Int.self, laneBuckets),
+        exchanges: slab(ExceptionExchangeSlot.self, CallWorld.threads),
+        threadIndex: slab(Int.self, 16), handlerIndex: slab(Int.self, 16))
+    else { return nil }
+    exceptions.initialize(to: exceptionSpace)
+    tasks.pointee.bind(exceptions: UnsafePointer(exceptions))
+    callerState = slab(UInt64.self, 16)
     let source = UnsafePointer(koids.baseAddress!)
     let portCount = CallWorld.portObjects
     let capacity = CallWorld.portCapacity
@@ -765,6 +795,54 @@ private struct CallGuestMachine: ThreadControlMachine, TaskUsageMachine, TimerCa
   }
 }
 
+/// The machine's side of the exception paths (§11.4): what it is asked to
+/// carry for a faulting thread is recorded, and its answers are the world's,
+/// so a scenario decides which offers and reports the channels take.
+extension CallGuestMachine: ExceptionMachine {
+  func offerException(
+    _ message: borrowing ExceptionMessage, exchange: UInt64, lane: ExceptionDestination,
+    to handler: UnsafePointer<ObjectHeader>
+  ) -> Bool {
+    world.offers &+= 1
+    return world.offerAccepts
+  }
+  func recordCrash(_ message: borrowing ExceptionMessage) {
+    world.crashes &+= 1
+  }
+  func sendCrashReport(
+    _ message: borrowing ExceptionMessage, to reporter: UnsafePointer<ObjectHeader>
+  ) -> Bool {
+    world.reports &+= 1
+    return world.reporterAccepts
+  }
+}
+
+extension CallGuestMachine: CrashReporterMachine {
+  /// The signed-note grant is the image's: the world answers for the
+  /// process the scenario launched.
+  func permitsCrashReporter(of process: UnsafeMutablePointer<ProcessCallState>) -> Bool {
+    world.crashEntitled
+  }
+}
+
+extension CallGuestMachine: DebugBreakMachine {
+  /// The calling thread's user state as it entered the kernel: the pinned
+  /// words of the world stand in for the register snapshot and the frame
+  /// backtrace the architecture would have collected.
+  func withCallerState(
+    _ body: (
+      _ address: UInt64, _ registers: UnsafeBufferPointer<UInt64>,
+      _ backtrace: UnsafeBufferPointer<UInt64>
+    ) -> Void
+  ) {
+    let state = world.callerState!
+    state[0] = world.userBase + 64
+    let registers = UnsafeBufferPointer(start: state.baseAddress!, count: 8)
+    let backtrace = UnsafeBufferPointer(start: state.baseAddress! + 8, count: 4)
+    body(world.userBase + 64, registers, backtrace)
+  }
+}
+
 /// The owners of what a port's submission ring carries: signal waits and
 /// timers go to the kernel's observer and timer spaces. No channel and no
 /// asynchronous call of another package is composed, so those are refused
@@ -956,7 +1034,10 @@ private typealias ThreadProviders = Pair<
 /// The composition: each provider owns its call numbers, and the adapter
 /// around them copies an argument block that did not fit in registers.
 /// `System.info` and the fused `Thread.spawn`, over the task space.
-private typealias SystemProviders = Pair<SystemInfoCalls<TaskContext>, ThreadSpawnCalls<TaskContext>>
+private typealias SystemProviders = Pair<
+  Pair<SystemInfoCalls<TaskContext>, ThreadSpawnCalls<TaskContext>>,
+  Pair<CrashReporterCalls<TaskContext>, DebugCalls<TaskContext>>
+>
 
 /// `Log.write` and the six trace calls, over the kernel's diagnostics space.
 private typealias DiagnosticsProviders = Pair<
@@ -1089,7 +1170,10 @@ private struct Calls {
       first: TimeCalls(clock: time),
       second: Pair(first: TimeDetailsCalls(context: time), second: ClockCalls(context: time)))
     let system: SystemProviders = Pair(
-      first: SystemInfoCalls(context: tasks), second: ThreadSpawnCalls(context: tasks))
+      first: Pair(
+        first: SystemInfoCalls(context: tasks), second: ThreadSpawnCalls(context: tasks)),
+      second: Pair(
+        first: CrashReporterCalls(context: tasks), second: DebugCalls(context: tasks)))
     let diagnosticsContext = KernelDiagnosticsContext(
       diagnostics: UnsafePointer(world.diagnostics), process: process.pointee.koid,
       thread: running(slot), machine: machine)
@@ -1986,6 +2070,34 @@ private func taskCallExecuted(_ shared: Calls, _ number: UInt64) -> Bool? {
       else { return false }
       return k.close([made.first])
     }
+  case TarwinCall.crashSetReporter:
+    // The channel the process names, held with Write, is registered as its
+    // crash reporter; registering again replaces the registration instead
+    // of adding a second lane.
+    return scene { k in
+      guard let ends = k.channel() else { return false }
+      k.world.crashEntitled = true
+      guard k.world.exceptions.pointee.laneCount == 0,
+        k.ok(k.call(number, ends.a)), k.world.exceptions.pointee.laneCount == 1,
+        k.ok(k.call(number, ends.b)), k.world.exceptions.pointee.laneCount == 1
+      else { return false }
+      return k.close([ends.a, ends.b]) && k.world.offers == 0 && k.world.crashes == 0
+        && k.world.reports == 0
+    }
+  case TarwinCall.debugIsAttached:
+    // No lane is bound for the thread or its process: nothing debugs it.
+    return scene { k in
+      let asked = k.call(number)
+      return k.ok(asked) && asked.first == 0
+    }
+  case TarwinCall.debugBreak:
+    // With no debugger attached the call does nothing: nothing is offered,
+    // recorded or reported, and the thread runs on.
+    return scene { k in
+      guard k.ok(k.call(number)) else { return false }
+      return k.world.offers == 0 && k.world.crashes == 0 && k.world.reports == 0
+        && k.world.exits.isEmpty && k.world.stops.isEmpty
+    }
   case TarwinCall.threadCreate:
     // The thread exists, with its stacks made, and does not run.
     return scene { k in
@@ -2296,6 +2408,34 @@ private func taskCallRejected(_ shared: Calls, _ number: UInt64) -> Bool? {
       return k.handles == before + 1 && k.world.regions.count == 2
         && k.world.regionsReleased == released + 1
         && k.world.threadSpace.pointee.threadCount == 2 && k.world.started.count == 2
+    }
+  case TarwinCall.crashSetReporter:
+    return scene { k in
+      guard let ends = k.channel(), let event = k.event(), let narrow = k.narrowed(ends.a)
+      else { return false }
+      // The handle is resolved before the entitlement is asked: a process
+      // without the grant is still told what its handle is, and only a
+      // channel held with Write can register at all.
+      k.world.crashEntitled = false
+      guard k.refused(k.call(number, noName), 2), k.refused(k.call(number, 0), 2),
+        k.refused(k.call(number, event), 3), k.refused(k.call(number, narrow), 4),
+        k.refused(k.call(number, ends.a), 5), k.world.exceptions.pointee.laneCount == 0
+      else { return false }
+      // The entitled process is refused the same ways, and nothing
+      // registers either way.
+      k.world.crashEntitled = true
+      guard k.refused(k.call(number, noName), 2), k.refused(k.call(number, event), 3),
+        k.refused(k.call(number, narrow), 4), k.world.exceptions.pointee.laneCount == 0
+      else { return false }
+      return k.close([ends.a, ends.b, event, narrow]) && k.world.offers == 0
+        && k.world.crashes == 0 && k.world.reports == 0
+    }
+  case TarwinCall.debugIsAttached, TarwinCall.debugBreak:
+    // Neither call takes an argument to refuse; entered from outside the
+    // system library it is not the call, and runs nothing.
+    return scene { k in
+      k.refusedOrigin(number) && k.world.offers == 0 && k.world.crashes == 0
+        && k.world.reports == 0
     }
   case TarwinCall.threadCreate:
     return scene { k in

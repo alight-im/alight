@@ -133,7 +133,7 @@ public struct KernelServiceAreas: @unchecked Sendable {
   // its first `size.handles` places while a message with handles is there.
   @_semantics("tarwin.context.any")
   func grants(_ slot: Int) -> UnsafeMutableBufferPointer<ObjectGrant> {
-    precondition(UInt(bitPattern: slot) < UInt(bitPattern: threads.count))
+    unsafe precondition(UInt(bitPattern: slot) < UInt(bitPattern: threads.count))
     return unsafe UnsafeMutableBufferPointer(start: grants.baseAddress! + slot * 4, count: 4)
   }
 
@@ -171,19 +171,19 @@ public struct KernelServiceAreas: @unchecked Sendable {
   // for; the regions formed are inside the buffers checked at `init`.
   @_semantics("tarwin.context.any")
   func bytes(_ slot: Int) -> UnsafeMutableRawBufferPointer {
-    precondition(UInt(bitPattern: slot) < UInt(bitPattern: threads.count))
+    unsafe precondition(UInt(bitPattern: slot) < UInt(bitPattern: threads.count))
     return unsafe UnsafeMutableRawBufferPointer(rebasing: bytes[(slot * 128)..<(slot * 128 + 128)])
   }
 
   @_semantics("tarwin.context.any")
   func names(_ slot: Int) -> UnsafeMutableBufferPointer<UInt64> {
-    precondition(UInt(bitPattern: slot) < UInt(bitPattern: threads.count))
+    unsafe precondition(UInt(bitPattern: slot) < UInt(bitPattern: threads.count))
     return unsafe UnsafeMutableBufferPointer(rebasing: names[(slot * 4)..<(slot * 4 + 4)])
   }
 
   @_semantics("tarwin.context.any")
   func thread(_ slot: Int) -> UnsafeMutablePointer<KernelServiceThread> {
-    precondition(UInt(bitPattern: slot) < UInt(bitPattern: threads.count))
+    unsafe precondition(UInt(bitPattern: slot) < UInt(bitPattern: threads.count))
     return unsafe threads.baseAddress! + slot
   }
 }
@@ -446,10 +446,10 @@ extension KernelServiceContext: BlockingChannelCallCaller {
       withUnsafeBytes(of: &head) { headerBytes in
         let messageBytes: UnsafeRawBufferPointer
         if copyOnWrite {
-          messageBytes = headerBytes
+          unsafe messageBytes = headerBytes
         } else {
           guard let capturedBytes = unsafe bytes else { return done() }
-          messageBytes = capturedBytes
+          unsafe messageBytes = capturedBytes
         }
         let message = unsafe ServiceMessage(
           bytes: messageBytes, names: names,
@@ -646,7 +646,7 @@ extension KernelServiceContext: BlockingChannelCallCaller {
     let areas = self.areas
     let slot = calls.threadSlot
     calls.withWriter { _, lifecycle in
-      areas.discard(slot: slot, retire: { unsafe lifecycle.retire($0) })
+      unsafe areas.discard(slot: slot, retire: { unsafe lifecycle.retire($0) })
     }
     unsafe state.pointee = KernelServiceThread()
     calls.withWriter { _, lifecycle in unsafe Self.release(header, &lifecycle) }
@@ -702,9 +702,9 @@ extension KernelServiceContext: ServiceReceiveContext {
     let slot = calls.threadSlot
     let areas = self.areas
     let state = unsafe areas.thread(slot)
-    let areaBytes = areas.bytes(slot)
-    let areaNames = areas.names(slot)
-    let areaTransit = areas.grants(slot)
+    let areaBytes = unsafe areas.bytes(slot)
+    let areaNames = unsafe areas.names(slot)
+    let areaTransit = unsafe areas.grants(slot)
     var calls = self.calls
     let routing = self.routing
     let buffers = self.buffers
@@ -742,10 +742,10 @@ extension KernelServiceContext: ServiceReceiveContext {
           withUnsafeBytes(of: &head) { headerBytes in
             let messageBytes: UnsafeRawBufferPointer
             if copyOnWrite {
-              messageBytes = headerBytes
+              unsafe messageBytes = headerBytes
             } else {
               guard let capturedBytes = unsafe replyBytes else { return done() }
-              messageBytes = capturedBytes
+              unsafe messageBytes = capturedBytes
             }
             let message = unsafe ServiceMessage(
               bytes: messageBytes, names: replyNames,
@@ -971,7 +971,7 @@ extension KernelServiceContext: ServiceReceiveContext {
         endpoint: header, pair: pair, transaction: transaction, on: index)
     }
     if case .some(.some) = caller { return true }
-    areas.discard(slot: slot, retire: { unsafe lifecycle.retire($0) })
+    unsafe areas.discard(slot: slot, retire: { unsafe lifecycle.retire($0) })
     return false
   }
 }
@@ -1037,10 +1037,10 @@ extension KernelServiceContext: ServiceReplyContext {
       withUnsafeBytes(of: &head) { headerBytes in
         let messageBytes: UnsafeRawBufferPointer
         if copyOnWrite {
-          messageBytes = headerBytes
+          unsafe messageBytes = headerBytes
         } else {
           guard let capturedBytes = unsafe bytes else { return done() }
-          messageBytes = capturedBytes
+          unsafe messageBytes = capturedBytes
         }
         let message = unsafe ServiceMessage(
           bytes: messageBytes, names: names,
@@ -1132,7 +1132,7 @@ extension KernelServiceContext: ChannelCreateContext {
       CallResult
   ) -> CallResult {
     var plain = self.plain
-    let result = plain.withNewChannel(body)
+    let result = unsafe plain.withNewChannel(body)
     settle()
     return result
   }
@@ -1145,7 +1145,7 @@ extension KernelServiceContext: ChannelNamespace {
       CallResult
   ) -> CallResult {
     var plain = self.plain
-    let result = plain.withPair(named: name, body)
+    let result = unsafe plain.withPair(named: name, body)
     settle()
     return result
   }

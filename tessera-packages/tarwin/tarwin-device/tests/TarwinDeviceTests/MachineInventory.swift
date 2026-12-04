@@ -505,6 +505,7 @@ final class MachineInventoryTests: XCTestCase {
     XCTAssertEqual(nic.identity & 0xffff_ffff, 0x1041_1af4)
     XCTAssertEqual(nic.identity >> 32, 0x0001_1af4)
     XCTAssertEqual(nic.deviceClass, 0x020000)
+    XCTAssertEqual(nic.revision, 1)
     XCTAssertEqual(Array(nic.mmio).map(\.range), [DeviceRange(base: 0x8_0000_0000, length: 0x4000)])
     // Only a display controller's prefetchable aperture is a frame buffer.
     let display = try XCTUnwrap(inventory.device(pci(0, 2)))

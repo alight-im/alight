@@ -358,6 +358,7 @@ private struct Draft {
   var stable: StableDeviceID
   var identity: UInt64
   var deviceClass: UInt32
+  var revision: UInt8
   var group: UInt64?
   var apertures: [MmioAperture]
   var interrupts: [MachineWiredInterrupt]
@@ -550,7 +551,7 @@ public func enumerateMachine<A: PciEnumerationAccess>(
     drafts.append(
       Draft(
         location: .firmware(device.id), parent: firmwareParentLocation(device), stable: stable,
-        identity: device.identity, deviceClass: 0, group: group,
+        identity: device.identity, deviceClass: 0, revision: 0, group: group,
         apertures: usable
           ? device.memory.map { MmioAperture(range: $0, frameBuffer: false) } : [],
         interrupts: usable ? device.interrupts : [],
@@ -644,6 +645,7 @@ public func enumerateMachine<A: PciEnumerationAccess>(
         location: location, parent: parent, stable: stable,
         identity: UInt64(evidence.subsystem) << 32 | UInt64(evidence.function.identity),
         deviceClass: evidence.function.classRevision >> 8,
+        revision: UInt8(evidence.function.classRevision & 0xff),
         group: groupPci | UInt64(leader.segment) << 16 | UInt64(leader.requester),
         apertures: apertures, interrupts: interrupts, powerStates: powerStates,
         wakeCapable: wake))
@@ -733,7 +735,8 @@ public func enumerateMachine<A: PciEnumerationAccess>(
     devices.append(
       HardwareDevice(
         location: draft.location, parent: draft.parent, stable: draft.stable,
-        identity: draft.identity, deviceClass: draft.deviceClass, group: draft.group, mmio: list,
+        identity: draft.identity, deviceClass: draft.deviceClass, revision: draft.revision,
+        group: draft.group, mmio: list,
         wiredInterrupts: UInt16(min(draft.interrupts.count, Int(UInt16.max))),
         powerStates: draft.powerStates, wakeCapable: draft.wakeCapable))
     interrupts.append(draft.interrupts)
