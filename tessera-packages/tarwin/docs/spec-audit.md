@@ -1027,6 +1027,49 @@ this machine is 6.2), `GpuFuzzTests` and every
 none of the 2,054 of 9418 lost (compared by script; section 38).
 Main stood at 9860 when this was written; the changes of 9599 to
 9860 are not read yet, and every statement of this round is of 9598.
+At 9959 the changes under `tessera-packages/tarwin/` that landed
+between 9599 and 9959 were taken up. Cairn's server answered `cairn
+log`, `cairn entry` and `cairn cat --at` with 502 throughout this
+round, so the changes were found from the files the syncs of 9598 to
+9959 rewrote in this workspace and from the rows `decisions.md`
+gained, and no entry of this round names the sequence a change
+landed at. Folded: the x64 source of the hard-lockup NMI (AX-060,
+section 30), APX registers as thread state on x64 (AX-061, section 5,
+which closes the "loader target name only" finding of 5363 in the
+package and leaves it open in the kernel), the on-target case
+`device.restart-under-load` (DV-116, sections 19 and 34) and the
+renaming of the Ember package to `tarwin-gpu/kmetal-driver` (GP-062,
+sections 22 and 34, open question 45). One had written its own entry
+(AA-065, section 5); it was read against its sources and stands. No
+status word changed and no text of the specification was changed.
+Two findings are other owners': the row GP-062 says the
+specification "still says Ember in all of those places", which
+has not been so since TW-050 (9368), and `kmetal-driver` cites
+`Ember.md` for the rules of its contract although that document is
+no longer normative (section 22); and nine packages with a test
+target, `kmetal-driver` and its `tarwin-fence` among them, are in no
+entry of the host-suite registry (section 34). Run here on the
+workspace at 9959, each filtered with `nice -n 10 swift test -j 2`,
+all passing: `tarwin-arch-x64`
+`HardLockupSourceTests|EagerAPXStateTests` (11 tests),
+`tarwin-gpu/kmetal-driver` `TarwinKMetalTests` (20),
+`kmetal-driver/tarwin-fence` `KMetalTarwinFenceTests` (1),
+`tarwin-arch-aarch64` `HardwareEntropyTests` (17). Not run: the
+kernel image, the conformance guest with `check-device-restart-guest.sh`
+and `check-gpu-guest.sh` (QEMU on this machine is 6.2; the first asks
+for 8.0), `tests/EntropyProbe/run.sh`, `ExportedEventTests` of
+`tarwin-gpu/gpu-kernel` and every `check-embedded.sh`.
+`decisions.md` has 2,065 distinct identifiers at 9959: five added
+(section 38).
+One change that landed between 9960 and 10008 was folded at 10008:
+the hosted PCI hierarchy's access control services (AH-071, section
+19; `PCIExpressIsolationTests` of `tarwin-arch-hosted` run here, 9
+passed), which made `decisions.md` 2,066 identifiers. One that
+landed between 10009 and 10047 was folded at 10047: the hosted
+board's power domains and reset lines (AH-072, section 19;
+`PlatformPowerTests` run here, 12 passed), which made it 2,067. Every
+other statement of this round is of 9959. Main stood at 10061 when
+this was written; the changes of 10048 to 10061 are not read yet.
 Line numbers
 are those of the sequence at which an entry was written. Method: every section of the specification
 was read, then each clause was searched for, ignoring letter case, in the
@@ -1929,6 +1972,46 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     (`tarboot/soc/Boot.swift:198`, "no TPM 2.0 root of trust"). What
     changed is that a part a hosted kernel would speak to now exists.
     It changes no status.
+
+- Folded at 9959 (AX-061; read; `EagerAPXStateTests` run here, 5
+  passed), §5.1's x64 row ("Used when present": APX). The finding of
+  5363 above, "APX is a loader target name only ... no source decodes
+  it from CPUID or saves the extended general registers", no longer
+  holds of the package: `X64APXMachineEvidence`
+  (`tarwin-arch-x64/Sources/TarwinArchX64/EagerAPXState.swift:22`)
+  judges the two CPUID facts, `x64XCR0APXMachineValue` (`:52`) adds
+  XCR0 bit 19 and refuses a value with an MPX component,
+  `X64APXStorageLayout` (`:67`) sizes the XSAVE image with component
+  19 (and the AVX-512 components where the machine has them), and
+  `switchX64MachineContextAPX` and its between-jobs form (`:231`,
+  `:251`) move R16 to R31 with the vector state at a context switch;
+  the assembly accepts exactly the two masks with APX beside the
+  AVX-512 one (`Sources/TarwinArchX64Asm/Entry.S:845` to `:847`,
+  checked by `tests/check-entry-assembly.sh:224`). A stopped thread's
+  registers are read and set through `register(_:in:)` and
+  `setRegister(_:to:in:)` (`:147`, `:162`). **Gaps that stand:** the
+  evidence takes its two words from its caller and no source reads
+  them from a processor (`X64OptionalProcessorFeatures` still has
+  three members and APX is not one); no source outside the file and
+  its tests names any of these symbols, so no kernel enables APX, and
+  the debugger and the crash report do not reach R16 to R31; nothing
+  has run on a processor or an emulator that has APX (AX-061: "No
+  emulator available to the package's probes implements APX").
+  Section 12.10 rule 3 names SVE, SME and AMX as the state that is
+  lazy, and APX is not among them, which the eager image answers;
+  the trap frame holds none of the sixteen registers,
+  which is sound only while every kernel image is built without APX
+  (AX-061 point 2), and nothing checks that of an image.
+- Read at 9959 (AA-065; `HardwareEntropyTests` run here, 17
+  passed; the probe not run): the entry "Worked on for aarch64"
+  above, written by the change itself, was compared with its sources
+  and stands. `armFillEntropy`, `ArmProcessorEntropy`,
+  `ArmFirmwareEntropy` and `armEntropySourceKind` are in
+  `tarwin-arch-aarch64/Sources/TarwinArchAarch64/HardwareEntropy.swift`,
+  `tarwin_aarch64_smccc_call` in the package's `Entry.S`, and the
+  probe is registered (`conformance/Sources/HostSuites/Registry.swift:1009`,
+  `platform-tests.sh:18`). Its gap is as it says: no source outside
+  the package's tests and probe calls the fill.
 
 ### §6 Boot — Partial
 
@@ -9406,6 +9489,98 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     process delivers `notified` or `deadlinePassed`. Host evidence
     only (run here, see the header).
 
+- Folded at 9959 (DV-116; read, not run: QEMU here is 6.2 and the
+  script asks for 8.0), §19.6 on a target. The conformance guest has
+  the case `device.restart-under-load`
+  (`conformance/guest/Sources/GuestCases/DeviceRestart.swift`, run on
+  the aarch64 QEMU machine by `conformance/check-device-restart-guest.sh`):
+  QEMU's virtio-blk function, modern interface only, below a PCI
+  Express root port and behind the SMMUv3; a client keeps
+  `PortBlockQueue` at its depth while the instance of the virtio
+  block driver library serving it is made to fail ten times in five
+  ways (requests published and not taken, in the device, finished
+  and not reported, a hung instance, a descriptor outside its
+  domain). Each time the kernel-side path of the packages runs:
+  `HardwareRegistry.revoke` through `RestartTeardown`,
+  `KernelDeviceRestarts` with `DeviceDataPaths` keeping the requests,
+  the function reset with `PciFunctionReset` (DV-115), a new lease,
+  domain and ring pair, and the kept requests handed over under a new
+  epoch. This is the first evidence of §19.6 against a device that is
+  really reset and an IOMMU that really withdraws DMA, and the first
+  composition of the restart paths with `tarwin-block` outside a host
+  test, which the entry of 5363 above did not have (it quotes the package's
+  README: "nothing composes it with `tarwin-block` or `tarwin-net`
+  yet"). **What it does
+  not show**, by its own account
+  (`conformance/guest/README.md:464` to `:467`, DV-116): "The driver
+  instance is an object of the image, not a process: no address
+  space, thread or handle table dies with it, the interrupt is
+  polled, and the manager's part of step 2 (launching the
+  replacement) is the case's." So step 2's relaunch by a DeviceKit
+  manager, the death of a driver process and the network and stream
+  halves of the rule are still shown by nothing on a target, the
+  case exists for aarch64 only, and the composition is the guest
+  image's: `TarwinDeviceKernel` is still not in the linked kernel's
+  module list. The status stays Partial.
+
+- Folded at 10008 (AH-071; read; `PCIExpressIsolationTests` run
+  here, 9 passed), §19.2 (the filter refuses configuration writes
+  that alter ACS) and §19.4 item 4 ("the platform's ACS and IOMMU
+  configuration keep the transfer isolated"), on the hosted machine.
+  Hosted PCI functions have extended configuration space
+  (`tarwin-arch-hosted/Sources/TarwinArchHostedMachine/PCIExpressIsolation.swift`):
+  a port states the access control services it implements
+  (`HostedPCIAccessControl`, `:23`, all five by default) and holds
+  only the bits it implements, cleared by a reset; an endpoint can
+  state ATS, page request and PASID capabilities; and
+  `HostedPCIFunction.request` (`:201`) routes a function's own memory
+  request hop by hop, so that a control left off has the consequence
+  it has on hardware: a peer is reached without the request passing
+  the root complex and its IOMMU (`directPeerRequestCount`, `:225`).
+  This is a machine to test a kernel against, not a rule of the
+  kernel. **Gap:** nothing yet uses it for that. No source outside
+  `tarwin-arch-hosted` names `HostedPCIAccessControl`,
+  `enabledAccessControl` or the request path (searched here), so no
+  test runs `tarwin-device`'s enumeration, its isolation groups or
+  `PciConfigWriteFilter` over a hosted hierarchy built with and
+  without the controls, which AH-071 gives as the reason for the
+  change ("building one without it is how a test proves the kernel
+  then groups the functions together"). By AH-071's own account
+  completion redirect is a held bit with no data path, and egress
+  control and direct translated peer-to-peer are not offered. It
+  changes no status.
+
+- Folded at 10047 (AH-072; read; `PlatformPowerTests` run here, 12
+  passed), §19.2's `DeviceSlot.setPowerState(state)` row ("D0 to
+  D3cold through PCI power management and ACPI or device-tree power
+  domains"), on the hosted machine. A hosted board may have one
+  `HostedPowerController`
+  (`tarwin-arch-hosted/Sources/TarwinArchHostedMachine/PlatformPower.swift:63`):
+  per domain a request, a state, a reset line, a parent and a rise
+  time on the machine's counter. A device behind a domain (`gate`,
+  `:186`; `HostedGatedDevice`, `:298`) answers only while the domain
+  is up and its line is not held (loads read all ones, stores are
+  dropped, both counted), and loses its state on a power cycle or a
+  reset. The device tree states it (`tessera,hosted-power-controller`,
+  `power-domains`, `resets`) and the ACPI namespace gives each such
+  device `_PS0`, `_PS3`, `_PSC` and `_RST`. Like AH-071 this is a
+  machine to test a kernel against. **Gap:** no source outside
+  `tarwin-arch-hosted` names it (searched here), so nothing runs
+  `tarwin-device`'s power sequencing or `tarwin-power`'s suspend
+  (§26.3) against a board on which a wrong order shows. AH-072 cites
+  section 19.2 as listing "power domains and reset lines among what
+  the kernel assigns a driver"; the section's text is the
+  `setPowerState` row quoted above and the `DeviceSlot.reset(kind)`
+  row ("Function-level, bus or platform reset"), operations of a slot
+  and not resources assigned, and it leaves "clocks, resets,
+  regulators and pin control that are not firmware-managed" to
+  platform drivers in user space: the hosted controller is the
+  firmware-managed kind only through its ACPI methods, and through
+  the device tree it is hardware a platform driver would own (the
+  hosted package owner's to state).
+  ACPI tables are refused for a board where two devices share a
+  domain; the device tree has no such limit. It changes no status.
+
 ### §20 Storage — Partial
 
 - §20.1: operations `tarwin-block/Sources/TarwinBlockWire/Records.swift:7`.
@@ -10914,6 +11089,81 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   `tests/GpuFuzzTests/GpuMemoryFuzzTests.swift` (three). Host evidence
   only; the target's README row lists no open finding for it
   (`conformance/fuzz/README.md:38`). It changes no status.
+
+- Folded at 9959 (GP-062; read; `TarwinKMetalTests` run here, 20
+  passed, and `KMetalTarwinFenceTests`, 1 passed), the
+  correction of 9368 followed by the packages. The package
+  `tessera-packages/ember` is gone; its sources are
+  `tarwin-gpu/kmetal-driver` (modules `TarwinKMetal` and
+  `TarwinKMetalTvGpu`; types `KMetalContext`, `KMetalTextureTable`,
+  `KMetalSharedEvent`, `KMetalPresentationQueue`,
+  `KMetalPresentationBackend`, `KMetalExportedPresentation`,
+  `KMetalEventFence`, `KMetalTvGpuPresentation`) and
+  `ember/ember-tarwin` is `kmetal-driver/tarwin-fence` (module
+  `TarwinKMetalFence`, type `KMetalTarwinFence`). Every path and type
+  the entries above give under `ember/` and `Ember…` is now there
+  under the new name: `EmberExportedPresentation` is
+  `KMetalExportedPresentation`
+  (`tarwin-gpu/kmetal-driver/Sources/TarwinKMetal/SharedEvent.swift`),
+  `EmberTarwinFence` is `KMetalTarwinFence`
+  (`kmetal-driver/tarwin-fence/Sources/TarwinKMetalFence/EventFence.swift`),
+  and the paravirtual presentation test is
+  `kmetal-driver/Tests/TarwinKMetalTests/ParavirtualPresentation.swift`.
+  The behavior is the row's to call unchanged; the tests that ran
+  here are the ones the Ember package had. The kernel side
+  (`tarwin-gpu`, `drivers/tvgpu`, `MosaicDisplay.md`, the guest case
+  and `check-gpu-guest.sh`) changed in comments and prose only, as
+  far as this read found.
+  - **What this does and does not change of the gap of 9368.** The
+    rows of §34.1 and §36.2, "KMetal presentation on the paravirtual
+    GPU" and "KMetal on the paravirtual GPU", again have the
+    presentation test and the guest case behind them, under a KMetal
+    name. They do not have KMetal behind them: the modules are "the
+    Tarwin side of the contract, what a KMetal family's
+    `Kernel/Tarwin/` adapter is written against" (GP-062), and "no
+    KMetal family in `kios/KMetal` uses these modules yet: KMetal has
+    no `tessera.tvgpu` family, so nothing here has run beneath
+    KMetal's `MTL4Driver`" (`tarwin-gpu/kmetal-driver/README.md`).
+    No source under `kios/KMetal` names `TarwinKMetal` or
+    `kmetal-driver` (searched here), and `kios/KMetal/Drivers/README.md:39`
+    still has the adapter "unassigned until staffed". The gap of
+    9368, KMetal does not use §22, stands as written.
+  - **Finding, the GPU package's owner's: the row misstates the
+    specification.** GP-062 says "The spec text still says Ember in
+    all of those places and is not edited here; the spec-audit ledger
+    follows." The text has not said Ember in any of them since TW-050
+    (9368): the word stands in `Tarwin.md` only in the §1.2 row
+    ("KMetal supersedes Ember (TW-050)"), in the entitlement prefix
+    `tessera.ember.*` of §25.4, which TW-050 keeps on purpose, and
+    in three decision rows (TW-036, TW-048 and TW-050).
+    The row also takes its authority from "the user's direction of
+    2026-12-04" where the specification's own decision is the thing
+    to cite.
+  - **Finding, the same owner's: the rules are cited from a document
+    that is no longer normative.** GP-062 keeps `Ember.md section N`
+    "wherever a rule is taken from that document, because the rule's
+    text exists nowhere else yet", and `tarwin-gpu/README.md`,
+    `kmetal-driver/README.md` and the sources do so (user-mode queues
+    29.4, address spaces 8 and 29.3, shared events 11 and 12,
+    presentation 13, 14 and 21, entitlements 32). `Ember.md` opens
+    with "Nothing below is normative for Tarwin or DeviceKit any
+    longer". Where TW-050 restated a rule in `Tarwin.md` (§10.4,
+    §13.12, §22.1 to §22.4, §25.4, §28.1), that sentence is the one
+    to cite; for the rest of what the package's README lists (textures
+    with drain-gated destruction, serial presentation queues with
+    separate GPU completion and compositor release, contexts and
+    epochs), the packages implement rules whose only statement is
+    that document. This is part (c) of open question 45, which GP-062
+    answers for the code (the Tarwin side lives in
+    `tarwin-gpu/kmetal-driver`) and not for the text.
+  - The names GP-062 leaves alone are as it says: the entitlement
+    family `tessera.ember.*` (`TarwinEntitlement.ember`), DeviceKit's
+    `ember` client class and the case identifiers
+    `device.ember-paravirtual-gpu`, `tvmm.tvgpu-ember` and
+    `tvmm.ember-*`
+    (`conformance/Sources/HostSuites/Registry.swift:124`, `:159`,
+    `:164`).
+  The status stays Partial.
 
 ### §23 The hypervisor — Partial
 
@@ -15277,6 +15527,47 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     `qemu-system-aarch64` 8.2 or later; this machine's is 6.2, so it
     was not run here. The status stays Partial.
 
+- Folded at 9959 (AX-060; read; `HardLockupSourceTests` run here, 6
+  passed), §30.2 rule 2 ("a hard-lockup detector using NMIs or
+  pseudo-NMIs flags one that has not taken interrupts for 20 s"). x64
+  has a source for the NMI: `X64LockupCounter`
+  (`tarwin-arch-x64/Sources/TarwinArchX64/HardLockupSource.swift:55`)
+  chooses a performance counter from CPUID (Intel fixed counter 2,
+  else 1; AMD counter 0), and `X64HardLockupSource` (`:152`) arms it
+  with the local APIC's performance entry set to NMI (`arm`, `:224`,
+  which reads every register back and answers false where a write
+  did not take), answers in the NMI handler whether the NMI may be
+  the counter's and rearms it (`claim`, `:295`), and stops it
+  (`disarm`, `:271`). The tests model Intel, AMD and PerfMonV2
+  counters and a processor that drops the writes, with a benchmark of
+  the claim. **Gaps that stand:**
+  - No source outside the file and its tests names either type: no
+    NMI handler calls `claim`, and `LockupDetector.checkHard` still
+    has no caller outside `tarwin-panic`'s tests and probe. The
+    linked kernel arms nothing.
+  - It has run on no processor, real or emulated: "no emulator
+    available to the package's probes implements performance
+    counters ... so there is no live probe yet" (AX-060).
+  - Where a processor has no usable counter (`X64LockupCounter` is
+    nil, or `arm` answers false) the CPU "has no NMI source and only
+    its neighbour's timer checks it" (`TARWIN-CHANGES.md`), which is
+    not a detector "using NMIs": under a hypervisor without a
+    virtual PMU, x64 meets the rule no better than rv64 does.
+  - rv64, as the entry on this rule above found and AX-060 point 6 now
+    says in the decisions: "the supervisor ISA has no non-maskable
+    interrupt", so a hart is checked by its neighbour's timer only.
+    The specification's "NMIs or pseudo-NMIs" names no third means,
+    and nothing records this as a deviation for rv64; it is a gap
+    until the text allows it or the port has a forced interrupt
+    (the resumable-NMI extension or an SBI call).
+  - AX-060 point 5 gives the counter to the watchdog and takes it
+    from the profiler of §28.3 ("while a source is armed every
+    performance-counter interrupt of that CPU is an NMI"); no source
+    of `tarwin-trace/counters` knows of the reservation, so the two
+    would both program Intel fixed counter 2 or AMD counter 0 if both
+    were composed.
+  The status stays Partial.
+
 ### §31 LibTessera on Tarwin — Partial
 
 - Kernel side present for objects, ports, memory, threads, time, events,
@@ -16714,6 +17005,44 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     `dma-before-driver-ok` (`:88`) as open.
   - No row of §34.1 or §34.2 changes status.
 
+- Folded at 9959 (DV-116 and GP-062; read, none of the guest runs
+  made here), §34.1.
+  - Devices row ("driver restart under load with fault injection"):
+    the on-target case `device.restart-under-load` now exists
+    (`conformance/check-device-restart-guest.sh`, registered at
+    `conformance/Sources/HostSuites/Registry.swift:710`; the section
+    19 entry of the same date says what it shows). It runs on aarch64
+    only, on QEMU 8.0 or later, with the driver as an object of the
+    guest image. The row's "DMA isolation (devices cannot reach
+    unmapped memory)" has the case's fifth way (a descriptor outside
+    the domain, reported by the SMMUv3) as new evidence beside
+    `device.dma-isolation`.
+  - GPU row: the case and script names are unchanged
+    (`device.ember-paravirtual-gpu`, `check-gpu-guest.sh`); what they
+    build is now `tarwin-gpu/kmetal-driver`
+    (`conformance/guest/build.sh:102`, `:103`).
+  - The host-suite registry has 275 entries, 101 of them scripts
+    (counted by script at 9959). **Finding, the conformance
+    package's owner's:** nine packages under `tessera-packages/tarwin`
+    that have a test target are the `package:` of no entry:
+    `drivers/usb-bluetooth`, `drivers/usb-typec`, `drivers/usb-video`,
+    `libtessera/namespace-tests`, `tarboot/tests/SecureElement`,
+    `tarwin-gpu/kmetal-driver`, `tarwin-gpu/kmetal-driver/tarwin-fence`,
+    `tarwin-probe/probe-kernel` and `tarwin-trace/counters/session-kernel`.
+    The two of `kmetal-driver` are the tests behind the GPU row's
+    "KMetal presentation on the paravirtual GPU" on a host; they were
+    outside `tarwin/` and outside the registry as `tessera-packages/ember`,
+    and the move brought them under the tree the registry is meant to
+    cover. Eight probe scripts are in no entry either:
+    `tarwin-arch-aarch64/tests/KernelShadowStackProbe/run.sh`,
+    `tarwin-arch-x64/tests/MachineCheckProbe/run.sh` (which
+    `platform-tests.sh:36` does run), `tarwin-hv/tests/StageTwoHarness/run.sh`,
+    the three `LargeRangeProbe` scripts of `tarwin-mm/ports/tests`
+    and `UserTranslationsProbeRv64` and `UserTranslationsProbeX64`
+    there. The x64 suites of AX-060 and AX-061 are covered by the
+    package's entry (`platform.x64`, `:250`).
+  - No row of §34.1 or §34.2 changes status.
+
 ### §35 Diagnostics — Partial
 
 - Every code is catalogued with its response
@@ -17075,6 +17404,17 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   were added: AH-070, FZ-030, HV-031, LT-042, NET-070 and VM-059.
   OB-078 to OB-082 are rows of `tarwin-trace/decisions.md` only;
   §1.4 rule 1 names `docs/decisions.md`.
+
+- **Recounted by script at 9959.** `docs/decisions.md` has 2,065
+  distinct identifiers, five more than the 2,060 of 9598: AA-065,
+  AX-060, AX-061, DV-116 and GP-062. Cairn could not serve the file
+  as it was at 9598 (`cairn cat --at` answered 502), so the
+  comparison is by count and against two other workspaces' copies,
+  at 9527 and 9552, which lack exactly these five and the rows the
+  recount of 9598 names: on that evidence none was lost. At 10008
+  the file has 2,066: AH-071 was added and none of the 2,065 lost
+  (compared by script with this workspace's copy at 9959). At 10047
+  it has 2,067: AH-072 was added and none lost.
 
 ## Boundary protocols and what conforms to them
 
@@ -17936,5 +18276,14 @@ is the later reading.
    sections 29.3 and 29.4 are not normative: KMetal's
    `Drivers/README.md` calls its `Kernel/Tarwin/` adapter
    "unassigned until staffed".
+   At 9959 GP-062 answers (c) for the code and not for the text:
+   the Tarwin side is the package `tarwin-gpu/kmetal-driver`, which
+   still cites `Ember.md` by section "because the rule's text exists
+   nowhere else yet" (section 22's entry of that date). A rule a
+   package implements needs a normative statement: either KMetal's
+   documents gain the Tarwin side of the contract, or `Tarwin.md`
+   section 22 states the rules still cited from `Ember.md` (context
+   epochs, drain-gated destruction, the presentation queue's
+   completion and release).
 
 End of the audit.
