@@ -26,9 +26,8 @@ struct BenchmarkResult {
     static let csvHeader = "group,algorithm,operation,input,bytes,platform_MBps,ours_MBps,ratio,exact,note"
 
     var csvLine: String {
-        String(
-            format: "%@,%@,%@,%@,%d,%.3f,%.3f,%.3f,%@,%@", group, algorithm, operation, input, bytes,
-            platformThroughput, ourThroughput, ratio, exact, note)
+        let rates = String(format: "%.3f,%.3f,%.3f", platformThroughput, ourThroughput, ratio)
+        return "\(group),\(algorithm),\(operation),\(input),\(bytes),\(rates),\(exact),\(note)"
     }
 
     init(

@@ -15,7 +15,11 @@ import KCompression
 // --reference system|kcompression picks the reference side.
 // Build with `swift build -c release`.
 
-setvbuf(stdout, nil, _IOLBF, 0)
+/// Writes one line to standard output at once, so each cell shows as soon as it completes whether
+/// the output is a terminal, a pipe or a file.
+func emit(_ line: String) {
+    FileHandle.standardOutput.write(Data((line + "\n").utf8))
+}
 
 func usage() -> Never {
     FileHandle.standardError.write(Data("usage: KCompressionBenchmark run|report|list [options]\n".utf8))
@@ -38,7 +42,7 @@ if command == "report" {
         }
         results += text.split(separator: "\n").compactMap { BenchmarkResult(csv: String($0)) }
     }
-    print(BenchmarkReport.markdown(results), terminator: "")
+    FileHandle.standardOutput.write(Data(BenchmarkReport.markdown(results).utf8))
     exit(0)
 }
 
@@ -103,13 +107,13 @@ let stream = StreamBenchmarks(platform: platform, measurement: measurement)
 }
 
 if command == "list" {
-    for value in buffer.acceptedValues() { print("buffer", value.label) }
-    for value in stream.acceptedValues() { print("stream", String(format: "0x%03X", value)) }
+    for value in buffer.acceptedValues() { emit("buffer \(value.label)") }
+    for value in stream.acceptedValues() { emit("stream " + String(format: "0x%03X", value)) }
     exit(0)
 }
 guard command == "run" else { usage() }
 
-print(BenchmarkResult.csvHeader)
+emit(BenchmarkResult.csvHeader)
 let sizes = BenchmarkCorpus.sizes.filter(selection.includes(size:))
 let kinds = BenchmarkCorpus.Kind.allCases.filter { selection.includes(kind: $0.rawValue) }
 let wantsBuffer = selection.includes(group: "buffer")
@@ -129,44 +133,42 @@ for size in sizes {
     for kind in kinds {
         let input = BenchmarkCorpus.input(kind, size: size)
         for value in bufferValues {
-            for result in buffer.run(value, input: input, selection: selection) { print(result.csvLine) }
+            for result in buffer.run(value, input: input, selection: selection) { emit(result.csvLine) }
         }
         for value in streamValues {
             for chunk in streamGroups {
-                for result in stream.run(algorithm: value, chunk: chunk, input: input, selection: selection) { print(result.csvLine) }
+                for result in stream.run(algorithm: value, chunk: chunk, input: input, selection: selection) { emit(result.csvLine) }
             }
         }
         if selection.includes(group: "codec") {
             let benchmarks = CodecBenchmarks(platform: platform, measurement: measurement)
             for value in CodecBenchmarks.algorithms where selection.includes(algorithm: String(format: "0x%03x", value)) {
-                for result in benchmarks.run(algorithm: value, input: input, selection: selection) { print(result.csvLine) }
+                for result in benchmarks.run(algorithm: value, input: input, selection: selection) { emit(result.csvLine) }
             }
         }
-        #if canImport(Compression)
         if selection.includes(group: "filter") {
-            let benchmarks = FilterBenchmarks(measurement: measurement)
+            let benchmarks = FilterBenchmarks(measurement: measurement, referenceIsSystem: platform.isSystemLibrary)
             for value in FilterBenchmarks.algorithms where selection.includes(algorithm: String(format: "0x%03x", value)) {
-                for result in benchmarks.run(algorithm: value, input: input, selection: selection) { print(result.csvLine) }
+                for result in benchmarks.run(algorithm: value, input: input, selection: selection) { emit(result.csvLine) }
             }
         }
-        #endif
         for family in contextFamilies {
             for level in ContextModelBenchmarks.levels where selection.includes(algorithm: "\(family)-level\(level)") {
                 let benchmarks = ContextModelBenchmarks(platform: platform, measurement: measurement)
-                for result in benchmarks.run(family: family, level: level, input: input, selection: selection) { print(result.csvLine) }
+                for result in benchmarks.run(family: family, level: level, input: input, selection: selection) { emit(result.csvLine) }
             }
         }
     }
     if selection.includes(group: "yzip") {
         let benchmarks = YZipBenchmarks(platform: platform, measurement: measurement)
         for configuration in YZipBenchmarks.configurations where selection.includes(kind: configuration.name) || selection.kinds == nil {
-            for result in benchmarks.run(configuration, size: size, selection: selection) { print(result.csvLine) }
+            for result in benchmarks.run(configuration, size: size, selection: selection) { emit(result.csvLine) }
         }
     }
     if selection.includes(group: "touchpad") {
         let benchmarks = TouchpadBenchmarks(platform: platform, measurement: measurement)
         for pattern in TouchpadBenchmarks.Pattern.allCases where selection.includes(kind: pattern.rawValue) || selection.kinds == nil {
-            for result in benchmarks.run(pattern: pattern, size: size, selection: selection) { print(result.csvLine) }
+            for result in benchmarks.run(pattern: pattern, size: size, selection: selection) { emit(result.csvLine) }
         }
     }
 }

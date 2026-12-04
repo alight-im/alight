@@ -3,11 +3,18 @@ import KCompression
 
 #if canImport(Compression)
 import Compression
+#endif
 
-/// Times the Swift overlay filters against the platform's: an `OutputFilter` written the whole input
+/// Times the Swift overlay filters against a reference: an `OutputFilter` written the whole input
 /// in one call and an `InputFilter` read to its end, both with the default 64 KiB buffer.
+///
+/// The reference is the system's filters where the system has them and its library is the
+/// benchmark's reference; otherwise it is KCompression's own filters, so both columns of a cell
+/// time the same code and the cell reports absolute speed.
 struct FilterBenchmarks {
     let measurement: BenchmarkMeasurement
+    /// Whether the benchmark's reference side is the system's compression library.
+    let referenceIsSystem: Bool
 
     /// The algorithms with a stream coder: LZFSE, ZLIB, LZ4, LZMA and Brotli.
     static let algorithms: [UInt32] = [0x801, 0x205, 0x100, 0x306, 0xB02]
@@ -18,27 +25,27 @@ struct FilterBenchmarks {
         let description: String
     }
 
+    private func referenceOutput(_ input: Data, compress: Bool, algorithm: UInt32) throws -> Data {
+        #if canImport(Compression)
+        if referenceIsSystem { return try Self.platformOutput(input, compress: compress, algorithm: algorithm) }
+        #endif
+        return try Self.ourOutput(input, compress: compress, algorithm: algorithm)
+    }
+
+    private func referenceInput(_ input: Data, compress: Bool, algorithm: UInt32) throws -> Data {
+        #if canImport(Compression)
+        if referenceIsSystem { return try Self.platformInput(input, compress: compress, algorithm: algorithm) }
+        #endif
+        return try Self.ourInput(input, compress: compress, algorithm: algorithm)
+    }
+
+    #if canImport(Compression)
     private static func platformOutput(_ input: Data, compress: Bool, algorithm: UInt32) throws -> Data {
         guard let algorithm = Compression.Algorithm(rawValue: Compression.compression_algorithm(algorithm)) else {
             throw Failure(description: "no such platform algorithm")
         }
         var output = Data()
         let filter = try Compression.OutputFilter(
-            compress ? .compress : .decompress, using: algorithm, bufferCapacity: bufferCapacity
-        ) { piece in
-            if let piece { output.append(piece) }
-        }
-        try filter.write(input)
-        try filter.finalize()
-        return output
-    }
-
-    private static func ourOutput(_ input: Data, compress: Bool, algorithm: UInt32) throws -> Data {
-        guard let algorithm = KCompression.Algorithm(rawValue: KCompression.compression_algorithm(algorithm)) else {
-            throw Failure(description: "no such algorithm")
-        }
-        var output = Data()
-        let filter = try KCompression.OutputFilter(
             compress ? .compress : .decompress, using: algorithm, bufferCapacity: bufferCapacity
         ) { piece in
             if let piece { output.append(piece) }
@@ -64,6 +71,22 @@ struct FilterBenchmarks {
         while let piece = try filter.readData(ofLength: bufferCapacity) { output.append(piece) }
         return output
     }
+    #endif
+
+    private static func ourOutput(_ input: Data, compress: Bool, algorithm: UInt32) throws -> Data {
+        guard let algorithm = KCompression.Algorithm(rawValue: KCompression.compression_algorithm(algorithm)) else {
+            throw Failure(description: "no such algorithm")
+        }
+        var output = Data()
+        let filter = try KCompression.OutputFilter(
+            compress ? .compress : .decompress, using: algorithm, bufferCapacity: bufferCapacity
+        ) { piece in
+            if let piece { output.append(piece) }
+        }
+        try filter.write(input)
+        try filter.finalize()
+        return output
+    }
 
     private static func ourInput(_ input: Data, compress: Bool, algorithm: UInt32) throws -> Data {
         guard let algorithm = KCompression.Algorithm(rawValue: KCompression.compression_algorithm(algorithm)) else {
@@ -82,12 +105,12 @@ struct FilterBenchmarks {
         return output
     }
 
-    /// One cell: the platform's result is the reference, ours must equal it, then both are timed.
+    /// One cell: the reference's result is the expected one, ours must equal it, then both are timed.
     private func cell(
         filter: String, algorithm: UInt32, operation: String, input: BenchmarkCorpus.Input, source: Data,
         platform: (Data) throws -> Data, ours: (Data) throws -> Data
     ) -> BenchmarkResult {
-        let label = String(format: "%@-0x%03X", filter, algorithm)
+        let label = filter + String(format: "-0x%03X", algorithm)
         func failed(_ side: String, _ error: any Error) -> BenchmarkResult {
             BenchmarkResult(
                 group: "filter", algorithm: label, operation: operation, input: input.name, bytes: input.bytes.count,
@@ -127,7 +150,7 @@ struct FilterBenchmarks {
         let plain = Data(input.bytes)
         let encoded: Data
         do {
-            encoded = try Self.platformOutput(plain, compress: true, algorithm: algorithm)
+            encoded = try referenceOutput(plain, compress: true, algorithm: algorithm)
         } catch {
             return [
                 BenchmarkResult(
@@ -141,14 +164,13 @@ struct FilterBenchmarks {
         where selection.includes(operation: operation) {
             results.append(cell(
                 filter: "output", algorithm: algorithm, operation: operation, input: input, source: source,
-                platform: { try Self.platformOutput($0, compress: compress, algorithm: algorithm) },
+                platform: { try referenceOutput($0, compress: compress, algorithm: algorithm) },
                 ours: { try Self.ourOutput($0, compress: compress, algorithm: algorithm) }))
             results.append(cell(
                 filter: "input", algorithm: algorithm, operation: operation, input: input, source: source,
-                platform: { try Self.platformInput($0, compress: compress, algorithm: algorithm) },
+                platform: { try referenceInput($0, compress: compress, algorithm: algorithm) },
                 ours: { try Self.ourInput($0, compress: compress, algorithm: algorithm) }))
         }
         return results
     }
 }
-#endif
