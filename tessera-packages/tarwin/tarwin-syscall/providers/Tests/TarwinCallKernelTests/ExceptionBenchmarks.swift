@@ -1,6 +1,7 @@
 import Foundation
 import TarwinABI
 import TarwinCallKernel
+import TarwinKernelCalls
 import TarwinObject
 import TarwinObjectCalls
 import TarwinSyscall
@@ -128,5 +129,40 @@ final class CrashReporterBenchmarks: XCTestCase {
       print("CrashReporterBenchmarks beside \(live) reporters: register \(registrations.last!) ns")
     }
     XCTAssertLessThan(registrations[1], registrations[0] * 4)
+  }
+}
+
+/// `Debug.isAttached` at scale: the answer must not cost more as the number
+/// of handlers other threads and processes have grows.
+final class DebugBreakBenchmarks: XCTestCase {
+  func testIsAttachedBesideManyLanesBenchmark() {
+    var costs: [Double] = []
+    for live in [100, 20_000] {
+      let host = Host(events: 4, threads: 2, processes: live + 16, lanes: live + 16)
+      let exceptions = host.exceptions!
+      let machine = host.machine(0)
+      for _ in 0..<live {
+        let other = host.process(handles: 1, threads: 1)
+        let channel = host.handlerObject()
+        XCTAssertEqual(
+          exceptions.pointee.bind(
+            .process(other.pointee.header), to: UnsafePointer(channel), machine: machine), .bound)
+        _ = channel.pointee.release()
+      }
+      let process = host.process(handles: 4, threads: 1)
+      let thread = host.thread(in: process)
+      var calls = DebugCalls(context: host.taskContext(process, thread: thread))
+      XCTAssertEqual(calls.call(TarwinCall.debugIsAttached, []).first, 0)
+      let rounds = 20_000
+      costs.append(
+        perOperation(rounds * 2) {
+          for _ in 0..<rounds {
+            _ = calls.call(TarwinCall.debugIsAttached, [])
+            _ = calls.call(TarwinCall.debugBreak, [])
+          }
+        })
+      print("DebugBreakBenchmarks beside \(live) lanes: \(costs.last!) ns")
+    }
+    XCTAssertLessThan(costs[1], costs[0] * 4)
   }
 }

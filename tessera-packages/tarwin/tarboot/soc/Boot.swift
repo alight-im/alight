@@ -4,7 +4,7 @@ import TarwinBoot
 import TarwinSecurity
 
 // tarboot as a raw payload for SoC boot chains (Tarwin.md sections 5.2 and
-// 6.2; decisions BO-051, BO-053, BO-054, BO-055, BO-068, BO-080).
+// 6.2; decisions BO-051, BO-053, BO-054, BO-055, BO-068, BO-080, BO-081).
 //
 // Order: console; chain declarations; memory; root of trust and entropy;
 // every CPU; platform admission; protected slot selection; signature;
@@ -185,6 +185,23 @@ public func payloadMain(
       deviceTree: tree, pageSize: 4096, banks: banks,
       reservations: UnsafeMutableBufferPointer(rebasing: reservations[..<64]))
   else { refuseMachine(console, "the device tree describes no usable memory") }
+  // Sections 6.6 and 28.4, decision BO-081: the memory the chain keeps
+  // across a warm reset for the kernel's panic record, if it keeps any.
+  var panicRecord: SoCMemorySpan?
+  switch socPanicRecordRegion(tree) {
+  case .none: break
+  case .region(let region): panicRecord = region
+  case .malformed: halt(console, "the panic record region is malformed")
+  }
+  if let region = panicRecord {
+    var inMemory = false
+    for index in 0..<inventory.bankCount
+    where region.base >= banks[index].base
+      && region.base - banks[index].base <= banks[index].length
+      && region.length <= banks[index].length - (region.base - banks[index].base)
+    { inMemory = true }
+    if !inMemory { halt(console, "the panic record region is not memory") }
+  }
   var memoryBytes: UInt64 = 0
   for index in 0..<inventory.bankCount { memoryBytes += banks[index].length }
 
@@ -230,6 +247,11 @@ public func payloadMain(
   info.year = payloadTrain.year
   info.month = payloadTrain.month
   info.week = payloadTrain.week
+  if let panicRecord {
+    info.panicRecord = previousPanicRecordAddress(
+      region: panicRecord.base,
+      firstByte: PhysicalBytes(base: panicRecord.base, count: 1).byteAt(0))
+  }
   // The kernel receives a copy of the chain's tree in loader memory, with
   // room behind it for the boot set's device-tree overlays (section 6.3).
   let treeCapacity = (Int(treeBytes) + deviceTreeOverlayRoom + 4095) & ~4095
@@ -312,7 +334,8 @@ public func payloadMain(
     bootInformation: SoCMemorySpan(
       base: UInt64(UInt(bitPattern: bootInformation.baseAddress)), length: 16384),
     pageSize: 4096,
-    positions: kernelPositions)
+    positions: kernelPositions,
+    panicRecord: panicRecord)
   // The boot driver this platform needs is the one for the storage the
   // chain read the boot set from.
   let nvmeName: StaticString = "drivers/nvme"

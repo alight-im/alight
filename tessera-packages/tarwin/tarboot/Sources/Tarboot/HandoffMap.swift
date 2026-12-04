@@ -31,39 +31,41 @@ private func disjointHandoffRegions(
 // Only exact, held EFI reservations become typed boot information or boot-set
 // entries, and only the exact measured kernel reservation becomes reserved
 // memory. Adjacent, unrelated LoaderData pages never inherit any of those
-// types.
+// types. The panic record region, when the machine has one, is the fourth
+// such reservation (decision BO-081).
 private func handoffMapPass(
   _ regions: UnsafeBufferPointer<FirmwareRegion>, archive: LoaderExtent,
-  handoff: LoaderExtent, kernel: LoaderExtent,
+  handoff: LoaderExtent, kernel: LoaderExtent, panicRecord: LoaderExtent?,
   into output: UnsafeMutableRawBufferPointer, write: Bool
 ) -> Int? {
   guard archive.valid, handoff.valid, kernel.valid,
     archive.kind == 7, handoff.kind == 8, kernel.kind == 1,
     archive.base != 0, handoff.base != 0,
+    panicRecord == nil
+      || (panicRecord!.valid && panicRecord!.kind == 9 && panicRecord!.base != 0),
     disjointHandoffRegions(regions, output)
   else { return nil }
 
-  var first = archive
-  var second = handoff
-  var third = kernel
-  if beforeLoaderExtent(second, first) {
-    let value = first
-    first = second
-    second = value
+  var pins = InlineArray<4, LoaderExtent>(repeating: archive)
+  pins[1] = handoff
+  pins[2] = kernel
+  var pinCount = 3
+  if let panicRecord {
+    pins[3] = panicRecord
+    pinCount = 4
   }
-  if beforeLoaderExtent(third, second) {
-    let value = second
-    second = third
-    third = value
-    if beforeLoaderExtent(second, first) {
-      let inner = first
-      first = second
-      second = inner
+  for i in 1..<pinCount {
+    var j = i
+    while j > 0, beforeLoaderExtent(pins[j], pins[j - 1]) {
+      let value = pins[j]
+      pins[j] = pins[j - 1]
+      pins[j - 1] = value
+      j -= 1
     }
   }
-  guard first.base + first.length <= second.base,
-    second.base + second.length <= third.base
-  else { return nil }
+  for i in 1..<pinCount {
+    guard pins[i - 1].base + pins[i - 1].length <= pins[i].base else { return nil }
+  }
 
   var pinIndex = 0
   var count = 0
@@ -88,8 +90,8 @@ private func handoffMapPass(
     // Do not release firmware boot services, stack, FDT or loader storage
     // while they are still being used in the handoff identity mapping.
     let kind = r.bootMapKind(afterExit: false)
-    while pinIndex < 3 {
-      let pin = pinIndex == 0 ? first : pinIndex == 1 ? second : third
+    while pinIndex < pinCount {
+      let pin = pins[pinIndex]
       if pin.base >= end { break }
       guard pin.base >= start, pin.length <= end - pin.base, r.type == 2, r.ordinaryWritableRAM,
         emit(start, pin.base, kind, r.attributes, &count),
@@ -100,19 +102,19 @@ private func handoffMapPass(
     }
     guard emit(start, end, kind, r.attributes, &count) else { return nil }
   }
-  return pinIndex == 3 ? count : nil
+  return pinIndex == pinCount ? count : nil
 }
 
 func writeHandoffMap(
   _ regions: UnsafeBufferPointer<FirmwareRegion>, archive: LoaderExtent,
-  handoff: LoaderExtent, kernel: LoaderExtent,
+  handoff: LoaderExtent, kernel: LoaderExtent, panicRecord: LoaderExtent? = nil,
   into output: UnsafeMutableRawBufferPointer
 ) -> Int? {
   guard let count = handoffMapPass(
-    regions, archive: archive, handoff: handoff, kernel: kernel,
+    regions, archive: archive, handoff: handoff, kernel: kernel, panicRecord: panicRecord,
     into: output, write: false),
     handoffMapPass(
-      regions, archive: archive, handoff: handoff, kernel: kernel,
+      regions, archive: archive, handoff: handoff, kernel: kernel, panicRecord: panicRecord,
       into: output, write: true) == count
   else { return nil }
   return count
@@ -127,7 +129,9 @@ struct WrittenHandoff {
 /// serialized memory map. `handoffMemory` is the exact writable identity-mapped
 /// bytes beginning at `handoffPhysicalBase`. The first pass proves capacity,
 /// ownership and extents before any output byte changes; the magic byte of the
-/// TBIB is written last.
+/// TBIB is written last. `panicRecord` is the panic record region the map
+/// names, when the machine has one; offset 208 of `initial` is then either
+/// zero or that region's address (decision BO-081).
 func writeCompleteHandoff(
   _ initial: BootInfo,
   regions: UnsafeBufferPointer<FirmwareRegion>,
@@ -136,6 +140,7 @@ func writeCompleteHandoff(
   archive: LoaderExtent,
   archiveBytes: UInt64,
   kernel: LoaderExtent,
+  panicRecord: LoaderExtent? = nil,
   debugFixedGeneration: DebugQEMUFixedGeneration? = nil,
   mapCapacity: Int? = nil
 ) -> WrittenHandoff? {
@@ -145,6 +150,7 @@ func writeCompleteHandoff(
     archiveBytes > 0, archiveBytes <= archive.length,
     archive.valid, handoff.valid, kernel.valid,
     initial.kernelPhysical == kernel.base,
+    initial.panicRecord == 0 || initial.panicRecord == panicRecord?.base,
     let destination = handoffMemory.baseAddress,
     disjointHandoffRegions(regions, handoffMemory)
   else { return nil }
@@ -155,7 +161,7 @@ func writeCompleteHandoff(
     start: destination.advanced(by: 4096), count: capacity)
   guard
     let count = handoffMapPass(
-      regions, archive: archive, handoff: handoff, kernel: kernel,
+      regions, archive: archive, handoff: handoff, kernel: kernel, panicRecord: panicRecord,
       into: map, write: false)
   else { return nil }
 
@@ -170,7 +176,9 @@ func writeCompleteHandoff(
     let end = info.logAddress + info.logSize
     guard (end <= handoff.base || handoff.base + handoff.length <= info.logAddress),
       (end <= archive.base || archive.base + archive.length <= info.logAddress),
-      (end <= kernel.base || kernel.base + kernel.length <= info.logAddress)
+      (end <= kernel.base || kernel.base + kernel.length <= info.logAddress),
+      panicRecord == nil || end <= panicRecord!.base
+        || panicRecord!.base + panicRecord!.length <= info.logAddress
     else { return nil }
     var covered = false
     for region in regions {
@@ -185,7 +193,7 @@ func writeCompleteHandoff(
 
   guard
     handoffMapPass(
-      regions, archive: archive, handoff: handoff, kernel: kernel,
+      regions, archive: archive, handoff: handoff, kernel: kernel, panicRecord: panicRecord,
       into: map, write: true) == count
   else { return nil }
   let block = UnsafeMutableRawBufferPointer(start: destination, count: 4096)

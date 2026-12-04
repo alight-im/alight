@@ -361,6 +361,19 @@ public struct KernelExceptionSpace: ~Copyable, @unchecked Sendable {
     return unsafe handler(tag: tag, subject: subject)
   }
 
+  /// Whether the lane has a handler. Takes no reference: the answer is of
+  /// the moment it was read. One load when no lane is bound anywhere, else
+  /// one hashed lookup under the lock.
+  @_semantics("tarwin.context.any")
+  func isBound(_ destination: ExceptionDestination) -> Bool {
+    guard boundLanes.load(ordering: .acquiring) != 0 else { return false }
+    let (tag, subject) = Self.key(destination)
+    lock.lock()
+    defer { lock.unlock() }
+    let slot = findLane(tag, subject)
+    return unsafe slot != -1 && lanes[slot].handler != nil
+  }
+
   // Invariant: As `handler(for:)`.
   @_semantics("tarwin.context.any")
   private func handler(tag: UInt8, subject: UInt64) -> UnsafePointer<ObjectHeader>? {

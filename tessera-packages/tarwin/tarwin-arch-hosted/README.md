@@ -221,6 +221,25 @@ the code it would run on hardware in its host tests:
   cause saves the interrupted mask, masks, runs the kernel's handler with
   the disposition (system call, user fault, machine check, kernel panic)
   and restores on return; nesting is bounded per stack.
+- The thread pointer (section 11.3 rule 4): `createThreadFrame` takes the
+  address of the thread control block, which `userThreadPointer` (the
+  register user code reads and writes) holds when the thread first runs.
+  A switch saves it with the outgoing thread and loads the incoming one's;
+  an exception puts it in the frame, and a value the handler stores there
+  is the register of the interrupted thread when it resumes, even when
+  the handler took that thread off the CPU.
+- The system-call instruction (sections 10.1 and 10.2,
+  `SystemCallEntry.swift`): `HostedSystemCallConvention` is the hosted row
+  of section 10.2's table (call number in register 16, arguments in 0 to
+  7, status, detail and two values in 0 to 3) and gives the address of
+  the instruction a frame was entered from, which section 10.1 compares
+  with LibTessera's range. `executeSystemCall` is user code executing the
+  instruction: it takes the exception and, when the kernel returns,
+  reports the results and every piece of state rule 3 has preserved that
+  came back different: general registers, stack pointer, flags, thread
+  pointer, floating-point and vector registers (on the CPU the thread
+  resumed on, when the call slept), and whether the thread continues
+  after the instruction.
 - Memory errors (section 18.5): `injectMemoryError` is the hardware
   reporting a corrected or uncorrected error in a host page (error
   interrupt or non-maskable machine check, records in a fixed bank). An

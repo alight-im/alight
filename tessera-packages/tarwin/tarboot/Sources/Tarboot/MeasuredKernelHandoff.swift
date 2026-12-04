@@ -81,7 +81,11 @@ func validUEFIHandoffFirmwareTables(_ info: BootInfo) -> Bool {
 /// All three extents must be covered by ordinary writable firmware-RAM
 /// descriptors so they can be retyped in the published map. As with the
 /// lower-level writer, the kernel extent is emitted as reserved memory because
-/// Appendix A.1 revision 1 has no kernel-specific type.
+/// Appendix A.1 revision 1 has no kernel-specific type. `panicRecord` is the
+/// panic record region, when the machine has one (decision BO-081): a fourth
+/// such extent, published with the type "panic record"; offset 208 of
+/// `initialBootInfo` is then zero or that region's address, and is zero
+/// without a region.
 ///
 /// `processorHold` must be fresh architecture evidence for the same machine
 /// as the measured kernel: aarch64 requires a PSCI 1.1 proof that the boot CPU
@@ -106,6 +110,7 @@ func validUEFIHandoffFirmwareTables(_ info: BootInfo) -> Bool {
   handoffPhysicalBase: UInt64,
   archive: KernelPhysicalAllocation,
   kernel: KernelPhysicalAllocation,
+  panicRecord: KernelPhysicalAllocation? = nil,
   debugFixedGeneration: DebugQEMUFixedGeneration? = nil,
   mapCapacity: Int? = nil
 ) -> PreparedMeasuredKernelHandoff? {
@@ -129,6 +134,7 @@ func validUEFIHandoffFirmwareTables(_ info: BootInfo) -> Bool {
       archive: LoaderExtent(base: archive.base, length: archive.length, kind: 7),
       archiveBytes: installed.measured.archiveBytes,
       kernel: LoaderExtent(base: kernel.base, length: kernel.length, kind: 1),
+      panicRecord: panicRecord.map { LoaderExtent(base: $0.base, length: $0.length, kind: 9) },
       debugFixedGeneration: debugFixedGeneration,
       mapCapacity: mapCapacity),
     written.info.kernelVirtual == installed.virtualBase,
@@ -157,6 +163,7 @@ func validUEFIHandoffFirmwareTables(_ info: BootInfo) -> Bool {
     storage: borrowing FirmwareBootServices.LoaderPages,
     archive: borrowing FirmwareBootServices.LoaderPages,
     kernel: borrowing FirmwareBootServices.LoaderPages,
+    panicRecord: KernelPhysicalAllocation? = nil,
     debugFixedGeneration: DebugQEMUFixedGeneration? = nil,
     mapCapacity: Int? = nil
   ) -> PreparedMeasuredKernelHandoff? {
@@ -172,6 +179,7 @@ func validUEFIHandoffFirmwareTables(_ info: BootInfo) -> Bool {
       handoffPhysicalBase: storage.base,
       archive: KernelPhysicalAllocation(base: archive.base, length: archive.length),
       kernel: KernelPhysicalAllocation(base: kernel.base, length: kernel.length),
+      panicRecord: panicRecord,
       debugFixedGeneration: debugFixedGeneration,
       mapCapacity: mapCapacity)
   }

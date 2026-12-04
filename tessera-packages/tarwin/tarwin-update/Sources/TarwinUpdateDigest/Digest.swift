@@ -123,6 +123,34 @@ public struct SHA256 {
     return Digest256(w0: words[0], w1: words[1], w2: words[2], w3: words[3])
   }
 
+  /// How many bytes have been taken.
+  public var count: UInt64 { length }
+
+  /// Write, in 104 bytes, the hash of the bytes taken so far as it stands,
+  /// so that hashing continues from a copy of it later (`init(restoring:)`): the eight
+  /// working words, the count of bytes taken and the bytes of the block
+  /// that is not full yet. The caller has bounded the extent.
+  public func save(into bytes: UnsafeMutableRawBufferPointer, at offset: Int) {
+    for i in 0..<8 {
+      putLittle(bytes, at: offset + i * 4, count: 4, value: UInt64(state[i]))
+    }
+    putLittle(bytes, at: offset + 32, count: 8, value: length)
+    for i in 0..<64 { bytes[offset + 40 + i] = i < filled ? block[i] : 0 }
+  }
+
+  /// The hash `save(into:)` wrote at `offset`. What comes of continuing it
+  /// is as good as the bytes read here: the caller compares the result with
+  /// a digest it trusts. The caller has bounded the extent.
+  public init(restoring bytes: UnsafeRawBufferPointer, at offset: Int) {
+    self.init()
+    for i in 0..<8 {
+      state[i] = UInt32(truncatingIfNeeded: littleWord(bytes, at: offset + i * 4, count: 4))
+    }
+    length = littleWord(bytes, at: offset + 32, count: 8)
+    filled = Int(length & 63)
+    for i in 0..<filled { block[i] = bytes[offset + 40 + i] }
+  }
+
   public static func hash(_ bytes: UnsafeRawBufferPointer) -> Digest256 {
     var hasher = SHA256()
     hasher.update(bytes)

@@ -253,9 +253,12 @@ private func addClippedCuts(
 ///
 /// Usable fragments are rounded inward; reservations are rounded outward.
 /// Bytes in a partial page at a bank edge are omitted rather than released.
+/// `panicRecord`, when present, is the panic record region (decision
+/// BO-081): whole pages inside the static reservations and disjoint from
+/// every extent above, published with the type "panic record".
 /// `cuts` is caller-owned scratch with capacity at least
 /// `2 * (reservations.count + 3) + 2` for each memory bank, plus two when a
-/// kernel extent is present. The output is written only after a complete
+/// kernel extent is present and two when a panic record region is. The output is written only after a complete
 /// counting pass proves that it fits.
 public func writeSoCMemoryMap(
   memoryBanks: UnsafeBufferPointer<SoCMemorySpan>,
@@ -265,9 +268,21 @@ public func writeSoCMemoryMap(
   bootInformation: SoCMemorySpan,
   pageSize: UInt64,
   kernel: SoCMemorySpan? = nil,
+  panicRecord: SoCMemorySpan? = nil,
   cuts: UnsafeMutableBufferPointer<UInt64>,
   output: UnsafeMutableRawBufferPointer
 ) -> Int? {
+  if let panicRecord {
+    guard validSpan(panicRecord), alignedTo(panicRecord.base, alignment: pageSize),
+      alignedTo(panicRecord.length, alignment: pageSize),
+      !spansIntersect(panicRecord, bootSet), !spansIntersect(panicRecord, bootInformation),
+      kernel == nil || !spansIntersect(panicRecord, kernel!),
+      validateNormalized(reservations)
+    else { return nil }
+    var reserved = false
+    for reservation in reservations where spanContains(reservation, panicRecord) { reserved = true }
+    guard reserved else { return nil }
+  }
   guard !memoryBanks.isEmpty, validSpan(deviceTree), validSpan(bootSet), validSpan(bootInformation),
     alignedTo(deviceTree.base, alignment: 8), isPowerOfTwo(pageSize), pageSize >= 4096,
     !spansIntersect(deviceTree, bootSet), !spansIntersect(deviceTree, bootInformation),
@@ -302,6 +317,7 @@ public func writeSoCMemoryMap(
     !spansIntersect(treeReservation, bootInformation)
   else { return nil }
   if let kernel, spansIntersect(kernel, treeReservation) { return nil }
+  if let panicRecord, spansIntersect(panicRecord, treeReservation) { return nil }
 
   // Validate containment against inward-rounded usable memory. The loop also
   // rejects a bank whose own rounding wraps or becomes empty in its entirety;
@@ -346,7 +362,8 @@ public func writeSoCMemoryMap(
   }
   guard usableBankContaining(deviceTree), usableBankContaining(bootSet),
     usableBankContaining(bootInformation),
-    kernel == nil || usableBankContaining(kernel!)
+    kernel == nil || usableBankContaining(kernel!),
+    panicRecord == nil || usableBankContaining(panicRecord!)
   else { return nil }
 
   func pass(write: Bool) -> Int? {
@@ -364,7 +381,10 @@ public func writeSoCMemoryMap(
         addClippedCuts(
           cuts, count: &cutCount, span: bootInformation, bankStart: bankStart, bankEnd: bankEnd),
         kernel == nil
-          || addClippedCuts(cuts, count: &cutCount, span: kernel!, bankStart: bankStart, bankEnd: bankEnd)
+          || addClippedCuts(cuts, count: &cutCount, span: kernel!, bankStart: bankStart, bankEnd: bankEnd),
+        panicRecord == nil
+          || addClippedCuts(
+            cuts, count: &cutCount, span: panicRecord!, bankStart: bankStart, bankEnd: bankEnd)
       else { return nil }
       var reservationIndex = firstReservationIntersecting(reservations, start: bankStart)
       while reservationIndex < reservations.count && reservations[reservationIndex].base < bankEnd {
@@ -389,6 +409,8 @@ public func writeSoCMemoryMap(
             kind = 7
           } else if spanContains(bootInformation, segment) {
             kind = 8
+          } else if panicRecord != nil && spanContains(panicRecord!, segment) {
+            kind = 9
           } else if spanContains(treeReservation, segment)
             || (kernel != nil && spanContains(kernel!, segment))
             || reservationIntersects(reservations, start: start, end: end)
@@ -445,6 +467,7 @@ public func writeSoCMemoryMap<S: ByteSource>(
   bootInformation: SoCMemorySpan,
   pageSize: UInt64,
   kernel: SoCMemorySpan? = nil,
+  panicRecord: SoCMemorySpan? = nil,
   banks: UnsafeMutableBufferPointer<SoCMemorySpan>,
   reservations: UnsafeMutableBufferPointer<SoCMemorySpan>,
   cuts: UnsafeMutableBufferPointer<UInt64>,
@@ -478,6 +501,7 @@ public func writeSoCMemoryMap<S: ByteSource>(
     bootInformation: bootInformation,
     pageSize: pageSize,
     kernel: kernel,
+    panicRecord: panicRecord,
     cuts: cuts,
     output: output)
 }

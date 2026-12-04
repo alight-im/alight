@@ -97,6 +97,10 @@ public struct HostedTrapFrame: Sendable {
   public var programCounter: UInt64 = 0
   public var stackPointer: UInt64 = 0
   public var flags: UInt64 = 0
+  /// The thread pointer register of the interrupted thread (section 11.3
+  /// rule 4). Exception entry fills it in; a value the handler stores
+  /// here is the thread's register when it resumes.
+  public var threadPointer: UInt64 = 0
   public var origin: HostedExceptionOrigin
   /// Whether ordinary interrupts were masked in the interrupted context.
   /// Exception entry fills it in; the return restores the mask from it.
@@ -185,6 +189,9 @@ extension HostedMachine {
     }
     let disposition = hostedExceptionDisposition(origin: frame.origin, cause: cause)
     frame.interruptsMasked = cpu.mask != 0
+    let interrupted = cpu.frames.loaded
+    let threadPointer = cpu.frames.liveThreadPointer
+    frame.threadPointer = threadPointer
     cpu.mask = 1
     record.exceptionDepth += 1
     cpu.exceptions.taken &+= 1
@@ -195,6 +202,17 @@ extension HostedMachine {
     // The handler may have blocked and resumed on another CPU; the return
     // restores the mask of the CPU the thread runs on now.
     guard let resumed = record.cpu else { return disposition }
+    if frame.threadPointer != threadPointer {
+      // The frame is the interrupted thread's: the handler's value goes to
+      // that thread, wherever it is by now.
+      if resumed.frames.loaded === interrupted {
+        resumed.frames.liveThreadPointer = frame.threadPointer
+      } else if let interrupted {
+        frameTable.monitor.withLock {
+          if interrupted.loadedOn < 0 { interrupted.threadPointer = frame.threadPointer }
+        }
+      }
+    }
     resumed.mask = frame.interruptsMasked ? 1 : 0
     if resumed.mask == 0 { pollInterrupts() }
     return disposition

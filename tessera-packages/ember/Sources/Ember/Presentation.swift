@@ -45,6 +45,15 @@ public protocol EmberPresentationBackend: ~Copyable {
   mutating func poll() -> EmberBackendEvent
   /// Stop using the queue. Outstanding resources stay owned until drained.
   mutating func revoke()
+  /// The queue's shared event reached `value`: exactly the work that was
+  /// given that point completed or failed (Ember.md section 11). A backend
+  /// whose event is exported signals its fence here; the default does
+  /// nothing. Called once for each value, in rising order.
+  mutating func eventAdvanced(to value: UInt64)
+}
+
+extension EmberPresentationBackend where Self: ~Copyable {
+  public mutating func eventAdvanced(to value: UInt64) {}
 }
 
 /// One submitted frame.
@@ -194,11 +203,24 @@ public struct EmberPresentationQueue<Backend: EmberPresentationBackend & ~Copyab
       // nothing waits on it, and the source stays referenced until retire.
       frame = EmberFrame(serial: 0, signalValue: point, deadline: deadline)
       source = texture
-      _ = event.fail(point)
+      fail(point)
       flight = .failed
       lost = true
       return .refused(.queueLost)
     }
+  }
+
+  /// The point completed: the event advances, then its fence.
+  private mutating func complete(_ point: UInt64) -> Bool {
+    guard event.complete(point) else { return false }
+    backend.eventAdvanced(to: point)
+    return true
+  }
+
+  /// The point failed: it still advances the event and its fence, so no
+  /// waiter is left indeterminate (Ember.md section 11).
+  private mutating func fail(_ point: UInt64) {
+    if event.fail(point) { backend.eventAdvanced(to: point) }
   }
 
   private mutating func lose(_ textures: inout EmberTextureTable) -> EmberPresentationEvent {
@@ -208,7 +230,7 @@ public struct EmberPresentationQueue<Backend: EmberPresentationBackend & ~Copyab
       if flight == .withCompositor { flight = .failed }
       return .queueLost
     }
-    _ = event.fail(current.signalValue)
+    fail(current.signalValue)
     flight = .failed
     return .failed(current)
   }
@@ -223,7 +245,7 @@ public struct EmberPresentationQueue<Backend: EmberPresentationBackend & ~Copyab
     case .none: return .none
     case .rendered(let serial):
       guard let current = frame, flight == .onGpu, serial == current.serial,
-        event.complete(current.signalValue)
+        complete(current.signalValue)
       else { return lose(&textures) }
       // The copy from the source finished on the GPU with this completion.
       if let texture = source { textures.release(texture) }
@@ -241,7 +263,7 @@ public struct EmberPresentationQueue<Backend: EmberPresentationBackend & ~Copyab
       else { return lose(&textures) }
       lost = true
       backend.revoke()
-      if flight == .onGpu { _ = event.fail(current.signalValue) }
+      if flight == .onGpu { fail(current.signalValue) }
       flight = .failed
       return .failed(current)
     case .fault: return lose(&textures)
@@ -267,5 +289,21 @@ public struct EmberPresentationQueue<Backend: EmberPresentationBackend & ~Copyab
     frame = nil
     flight = .failed
     return true
+  }
+
+  /// The family backend, for a caller that owns state inside it: a doorbell
+  /// hook, or the fence of an exported event.
+  public mutating func withBackend<R>(_ body: (inout Backend) -> R) -> R { body(&backend) }
+}
+
+extension EmberPresentationQueue where Backend: ~Copyable {
+  /// A queue whose shared event is exported: the event starts at the value
+  /// the fence holds, so the two are one timeline from the first frame.
+  public init?<Base: EmberPresentationBackend & ~Copyable, Fence: EmberEventFence & ~Copyable>(
+    context: borrowing EmberContext, exporting backend: consuming Backend,
+    lowLatency: Bool = false
+  ) where Backend == EmberExportedPresentation<Base, Fence> {
+    let event = EmberSharedEvent(initialValue: backend.fenceValue)
+    self.init(context: context, backend: backend, lowLatency: lowLatency, event: event)
   }
 }

@@ -190,9 +190,12 @@ func uefiWholePageCount(bytes: UInt64) -> UInt? {
   /// hold and memory-map evidence publish one proof-bound TBIB; and only then
   /// is the caller's architecture entry boundary invoked.
   ///
-  /// `initialBootInfo` supplies the producing train, the soft-reboot bit,
-  /// panic-record provenance and any platform fields the composition cannot
-  /// discover. The other security bits are the composition's: Secure Boot
+  /// `initialBootInfo` supplies the producing train, the soft-reboot bit
+  /// and any platform fields the composition cannot discover. The panic
+  /// record region is the composition's (decision BO-081): claimed before
+  /// any other allocation of this boot, named in the memory map, and stated
+  /// at offset 208 when the previous kernel left a record in it; a machine
+  /// that cannot keep one boots without. The other security bits are the composition's: Secure Boot
   /// from firmware, developer mode from the protected slot object, debug
   /// image from the signed boot configuration and standard installation from
   /// `standardInstallation`, asked once after the boot set was admitted. This composition itself supplies or
@@ -275,6 +278,8 @@ func uefiWholePageCount(bytes: UInt64) -> UInt? {
     else { return .firmwareUnsupported }
 
     var info = initialBootInfo
+    let panicRecord = firmware.reservePanicRecord(map: map, into: &regions)
+    info.panicRecord = panicRecord?.previousRecord ?? 0
     info.uefiTable = firmware.systemTablePhysicalAddress()
     info.security = (info.security & ~UInt8(1)) | 1
     if let display = firmware.display() {
@@ -456,7 +461,8 @@ func uefiWholePageCount(bytes: UInt64) -> UInt? {
         regions: finalRegions,
         storage: handoffPages,
         archive: bootPair.archivePages,
-        kernel: kernelPages)
+        kernel: kernelPages,
+        panicRecord: panicRecord?.region)
     else { return .handoffPublicationRefused }
 
     return enterKernel(handoff) ? .entered : .kernelEntryFailed

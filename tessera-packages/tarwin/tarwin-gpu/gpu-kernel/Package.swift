@@ -19,6 +19,8 @@ let package = Package(
     .package(name: "TarwinProviders", path: "../../tarwin-syscall/providers"),
     .package(path: "../../tarwin-object"),
     .package(path: "../../tarwin-sync"),
+    // Tests only: Ember's exported shared event against the kernel's fences.
+    .package(path: "../../../ember"),
   ],
   targets: [
     .target(
@@ -45,5 +47,6 @@ let package = Package(
         .product(name: "TarwinKernelCalls", package: "TarwinProviders"),
         .product(name: "TarwinCallKernel", package: "TarwinProviders"),
         .product(name: "TarwinSyncCalls", package: "TarwinProviders"),
+        .product(name: "Ember", package: "ember"),
       ]),
   ])

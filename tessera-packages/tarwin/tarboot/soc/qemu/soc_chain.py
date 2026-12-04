@@ -169,7 +169,22 @@ def tree(source, destination, arch, assignments):
     for assignment in assignments:
         name, _, value = assignment.partition("=")
         kind, _, numbers = value.partition(":")
-        if kind == "flag":
+        if name == "panic-record":
+            # The memory this chain keeps across a warm reset for the
+            # kernel's panic record (BO-081): a static reservation.
+            base, size = (int(n, 0) for n in numbers.split(","))
+            parent = root.child("reserved-memory")
+            if parent is None:
+                parent = Node("reserved-memory")
+                parent.set("#address-cells", struct.pack(">I", 2))
+                parent.set("#size-cells", struct.pack(">I", 2))
+                parent.set("ranges", b"")
+                root.children.append(parent)
+            region = Node("panic-record@%x" % base)
+            region.set("compatible", b"tarwin,panic-record\0")
+            region.set("reg", struct.pack(">QQ", base, size))
+            parent.children.append(region)
+        elif kind == "flag":
             chosen.set(name, b"")
         elif kind == "cells":
             chosen.set(name, b"".join(struct.pack(">I", int(n, 0)) for n in numbers.split(",")))

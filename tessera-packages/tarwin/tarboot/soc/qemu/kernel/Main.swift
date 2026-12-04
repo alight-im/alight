@@ -26,6 +26,13 @@ import TarwinBoot
 //     PCR 8 and PCR 9 hold what that log replays to;
 //   - the security state (printed), and that the log holds the developer-mode
 //     measurement exactly when the state reports developer mode;
+//   - sections 6.6 and 28.4: the memory map names at most one panic record
+//     region, and the block states a previous record exactly when that
+//     region holds a committed one. Where the chain asks for it
+//     (`tarboot-test,panic-reset` in /chosen) the kernel then does what a
+//     panicking kernel does: it writes a record into the region, commits it
+//     and resets the machine warm; entered again, it requires the block to
+//     name that record and the record to be intact, and clears it;
 //   - every other CPU is held off by PSCI, or stopped through SBI HSM.
 // then "BOOT-TEST PASS" or "BOOT-TEST FAIL", and powers the machine off.
 
@@ -40,6 +47,11 @@ func ownHardwareID() -> UInt64
 
 func powerOff() -> Never {
   _ = secureMonitorCall(0x8400_0008, 0, 0, 0)  // PSCI SYSTEM_OFF
+  stopProcessor()
+}
+
+func warmReset() -> Never {
+  _ = secureMonitorCall(0x8400_0009, 0, 0, 0)  // PSCI SYSTEM_RESET
   stopProcessor()
 }
 
@@ -92,6 +104,11 @@ func supervisorIntegrityInForce() -> UInt64 {
 
 func powerOff() -> Never {
   _ = sbiCall(0x5352_5354, 0, 0, 0)  // SBI SRST: shutdown
+  stopProcessor()
+}
+
+func warmReset() -> Never {
+  _ = sbiCall(0x5352_5354, 0, 2, 0)  // SBI SRST: warm reboot
   stopProcessor()
 }
 
@@ -266,6 +283,9 @@ public func bootTestMain(
   console.line("boot-test kernel: entered")
 
   var failures = 0
+  var panicRegion: UInt64 = 0
+  var panicRegionBytes: UInt64 = 0
+  var previousRecord: UInt64 = 0
   func check(_ holds: Bool, _ what: StaticString) {
     console.text(holds ? "  ok   " : "  FAIL ")
     console.line(what)
@@ -340,6 +360,31 @@ public func bootTestMain(
     check(
       eventLogDeveloperMode(bytes(info.logAddress, info.logSize)) == (info.security & 4 != 0),
       "the event log measures developer mode exactly when the security state reports it")
+    // Sections 6.6 and 28.4 (decision BO-081).
+    let map = bytes(info.mapAddress, info.mapCount * 32)
+    var regions = 0
+    for index in 0..<Int(info.mapCount)
+    where UInt32(littleEndian: map.loadUnaligned(fromByteOffset: index * 32 + 16, as: UInt32.self))
+      == 9
+    {
+      regions += 1
+      panicRegion = UInt64(
+        littleEndian: map.loadUnaligned(fromByteOffset: index * 32, as: UInt64.self))
+      panicRegionBytes = UInt64(
+        littleEndian: map.loadUnaligned(fromByteOffset: index * 32 + 8, as: UInt64.self))
+    }
+    value("panic-region", panicRegion)
+    value("panic-record", info.panicRecord)
+    previousRecord = info.panicRecord
+    check(regions <= 1, "the memory map names at most one panic record region")
+    if regions == 1 {
+      let committed = bytes(panicRegion, 1)[0] == 0xa5
+      check(
+        info.panicRecord == (committed ? panicRegion : 0),
+        "the block states a previous panic record exactly when the region holds a committed one")
+    } else {
+      check(info.panicRecord == 0, "no previous panic record is stated without a region")
+    }
     console.text("  slot=")
     console.put(info.slot == 0 ? 0x41 : info.slot == 1 ? 0x42 : info.slot == 2 ? 0x52 : 0x3f)
     console.line("")
@@ -368,6 +413,41 @@ public func bootTestMain(
   let others = otherProcessors(entry2)
   value("held-cpus", others.held)
   check(others.running == 0, otherProcessorsHeld)
+
+  // A panic and the boot after it, when the chain asks for one.
+  if claimed.deviceTree != 0, panicRegion != 0, panicRegionBytes >= 4096, failures == 0,
+    let region = UnsafeMutableRawPointer(bitPattern: UInt(panicRegion))
+  {
+    let header = PhysicalBytes(base: claimed.deviceTree, count: 8)
+    let treeBytes =
+      UInt64(header.byteAt(4)) << 24 | UInt64(header.byteAt(5)) << 16
+      | UInt64(header.byteAt(6)) << 8 | UInt64(header.byteAt(7))
+    let asked =
+      deviceTreeProperty(
+        bytes(claimed.deviceTree, treeBytes), path: "/chosen", name: "tarboot-test,panic-reset")
+      != nil
+    if asked, previousRecord == 0 {
+      // The record's body first, the commit byte last, as section 28.4's
+      // writer does.
+      for index in 1..<4096 {
+        region.storeBytes(
+          of: UInt8(truncatingIfNeeded: index &* 31 &+ 7), toByteOffset: index, as: UInt8.self)
+      }
+      region.storeBytes(of: 0xa5, as: UInt8.self)
+      console.line("boot-test kernel: panic record committed, resetting")
+      warmReset()
+    }
+    if asked {
+      var intact = true
+      for index in 1..<4096
+      where region.load(fromByteOffset: index, as: UInt8.self)
+        != UInt8(truncatingIfNeeded: index &* 31 &+ 7)
+      { intact = false }
+      check(intact, "the previous kernel's panic record survived the reset")
+      region.storeBytes(of: 0, as: UInt8.self)
+      console.line("boot-test kernel: previous panic record collected")
+    }
+  }
 
   console.line(failures == 0 ? "BOOT-TEST PASS" : "BOOT-TEST FAIL")
   powerOff()

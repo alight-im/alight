@@ -571,3 +571,171 @@ private func transferIdentityMemory() -> TransferPhysicalMemory {
       }
     })
 }
+
+// Decision BO-081: the panic record region on a UEFI machine.
+@Test func measuredKernelHandoffNamesThePanicRecordRegionAndThePreviousRecord() {
+  let fixture = PreparationFixture()
+  let page: UInt64 = 4096
+  let kernelBase = 4 * page
+  let archiveLength = (UInt64(fixture.archive.data.count) + page - 1) & ~(page - 1)
+  let regionBase = 8 * page + archiveLength + page
+  let region = KernelPhysicalAllocation(base: regionBase, length: 4 * page)
+  let memoryEnd = regionBase + 16 * page
+  var events: [String] = []
+  var memory: [UInt8] = []
+
+  withPreparedKernelResult(
+    fixture, physicalBase: kernelBase, events: &events, memory: &memory,
+    body: { result in
+      func publish(
+        stated: UInt64, region: KernelPhysicalAllocation?,
+        regions: [FirmwareRegion]? = nil
+      ) -> (kinds: [(UInt64, UInt64)], stated: UInt64)? {
+        var initial = emptyBootInfo()
+        initial.year = 26
+        initial.month = 11
+        initial.week = 1
+        initial.rsdp = page
+        initial.uefiTable = 5 * page
+        initial.security = 2
+        initial.panicRecord = stated
+        var handoff = [UInt8](repeating: 0xaa, count: 8192)
+        return handoff.withUnsafeMutableBytes { handoffMemory in
+          (regions ?? [handoffTestRegion(page, memoryEnd - page)]).withUnsafeBufferPointer {
+            regionBuffer -> (kinds: [(UInt64, UInt64)], stated: UInt64)? in
+            guard
+              publishMeasuredKernelHandoffAfterFirmwareExit(
+                preparation: result,
+                processorHold: singleX64ProcessorHold(),
+                initialBootInfo: initial,
+                regions: regionBuffer,
+                handoffMemory: handoffMemory,
+                handoffPhysicalBase: 2 * page,
+                archive: KernelPhysicalAllocation(base: 8 * page, length: archiveLength),
+                kernel: KernelPhysicalAllocation(base: kernelBase, length: 0x3000),
+                panicRecord: region) != nil
+            else {
+              #expect(handoffMemory.allSatisfy { $0 == 0xaa })
+              return nil
+            }
+            let block = UnsafeRawBufferPointer(rebasing: handoffMemory[..<4096])
+            let map = UnsafeRawBufferPointer(rebasing: handoffMemory[4096..<8192])
+            return [TarwinTrainVersion.current].withUnsafeBufferPointer { history in
+              // The kernel's reader accepts the block, and the map it walks
+              // holds the region as its own extent.
+              guard
+                let decoded = TarwinBoot.readHandoff(
+                  block: block, at: 2 * page, map: map, at: 3 * page,
+                  currentTrain: .current, trainHistory: history)
+              else { return nil }
+              var found: [(UInt64, UInt64)] = []
+              for index in 0..<Int(decoded.mapCount) {
+                let at = index * 32
+                if map.loadUnaligned(fromByteOffset: at + 16, as: UInt32.self) == 9 {
+                  found.append(
+                    (
+                      map.loadUnaligned(fromByteOffset: at, as: UInt64.self),
+                      map.loadUnaligned(fromByteOffset: at + 8, as: UInt64.self)
+                    ))
+                }
+              }
+              return (found, decoded.panicRecord)
+            }
+          }
+        }
+      }
+
+      // A region with a record: the map names the region, offset 208 the
+      // record.
+      let withRecord = publish(stated: region.base, region: region)
+      #expect(withRecord?.kinds.count == 1)
+      #expect(withRecord?.kinds.first?.0 == region.base)
+      #expect(withRecord?.kinds.first?.1 == region.length)
+      #expect(withRecord?.stated == region.base)
+      // A region without one.
+      let empty = publish(stated: 0, region: region)
+      #expect(empty?.kinds.count == 1)
+      #expect(empty?.stated == 0)
+      // No region: nothing of that type, nothing stated.
+      let none = publish(stated: 0, region: nil)
+      #expect(none != nil)
+      #expect(none?.kinds.isEmpty == true)
+
+      // A record stated without its region, or somewhere else, a region
+      // over the kernel, and a region firmware does not hold as loader
+      // memory are refused with nothing written.
+      #expect(publish(stated: region.base, region: nil) == nil)
+      #expect(publish(stated: region.base + page, region: region) == nil)
+      #expect(
+        publish(stated: 0, region: KernelPhysicalAllocation(base: kernelBase, length: page))
+          == nil)
+      #expect(
+        publish(
+          stated: 0, region: region,
+          regions: [
+            handoffTestRegion(page, regionBase - page),
+            handoffTestRegion(regionBase, 4 * page, type: 7),
+            handoffTestRegion(regionBase + 4 * page, 12 * page),
+          ]) == nil)
+    })
+}
+
+@Test func uefiPanicRecordRegionIsRememberedOrPlacedInTheLargestFreeExtent() {
+  let mib: UInt64 = 1 << 20
+  // Only an exact boot-services-only, non-volatile, page-aligned address is
+  // a remembered region.
+  let remembered = rememberedPanicRecordBase(status: 0, attributes: 3, size: 8, value: 64 * mib)
+  #expect(remembered == 64 * mib)
+  #expect(
+    rememberedPanicRecordBase(
+      status: 0x8000_0000_0000_000e, attributes: 3, size: 8, value: 64 * mib) == nil)
+  // Runtime-reachable: an operating system could have rewritten it.
+  #expect(rememberedPanicRecordBase(status: 0, attributes: 7, size: 8, value: 64 * mib) == nil)
+  #expect(rememberedPanicRecordBase(status: 0, attributes: 2, size: 8, value: 64 * mib) == nil)
+  #expect(rememberedPanicRecordBase(status: 0, attributes: 3, size: 4, value: 64 * mib) == nil)
+  #expect(rememberedPanicRecordBase(status: 0, attributes: 3, size: 8, value: 64 * mib + 1) == nil)
+  #expect(rememberedPanicRecordBase(status: 0, attributes: 3, size: 8, value: 0) == nil)
+  #expect(
+    rememberedPanicRecordBase(status: 0, attributes: 3, size: 8, value: UInt64.max - 4095) == nil)
+
+  func place(_ regions: [FirmwareRegion]) -> UInt64? {
+    regions.withUnsafeBufferPointer { freshPanicRecordBase($0) }
+  }
+  let free: UInt32 = 7
+  // The largest free extent of ordinary RAM wins, wherever it lies, and the
+  // region starts at its bottom; loader, persistent and too-small extents
+  // are never chosen.
+  let chosen = place([
+    handoffTestRegion(0, mib / 2, type: free),
+    handoffTestRegion(2 * mib, 8 * mib, type: free),
+    handoffTestRegion(16 * mib, 64 * mib, type: 2),
+    handoffTestRegion(128 * mib, 32 * mib, type: free),
+    handoffTestRegion(256 * mib, 512 * mib, type: free, attrs: 0x8008),
+    handoffTestRegion(1024 * mib, 16 * mib, type: free),
+  ])
+  #expect(chosen == 128 * mib)
+  // The first MiB is never used, even inside the largest extent.
+  #expect(place([handoffTestRegion(0, 64 * mib, type: free)]) == mib)
+  // What it returns always holds the whole region inside one free extent.
+  #expect(place([handoffTestRegion(0, 2 * mib - 4096, type: free)]) == nil)
+  #expect(place([handoffTestRegion(4 * mib, mib, type: free)]) == 4 * mib)
+  #expect(place([handoffTestRegion(4 * mib, mib - 4096, type: free)]) == nil)
+  #expect(place([]) == nil)
+}
+
+@Test func freshPanicRecordPlacementScalesWithTheFirmwareMap() {
+  // A firmware map of a large machine: thousands of descriptors.
+  var regions: [FirmwareRegion] = []
+  for index in 0..<16384 {
+    regions.append(
+      handoffTestRegion(
+        UInt64(index) << 24, UInt64(1 + index % 7) << 20, type: index % 3 == 0 ? 7 : 2))
+  }
+  let clock = ContinuousClock()
+  var found: UInt64?
+  let elapsed = clock.measure {
+    for _ in 0..<64 { found = regions.withUnsafeBufferPointer { freshPanicRecordBase($0) } }
+  }
+  #expect(found != nil)
+  #expect(elapsed < .seconds(2))
+}
