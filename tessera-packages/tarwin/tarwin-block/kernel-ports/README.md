@@ -65,9 +65,11 @@ host compositions over the native objects; they do not boot a Tarwin
 kernel.
 
 `check-embedded.sh` compiles this module together with
-`TarwinBlockQosKernel` and the kernel modules they join as allocation-free
-freestanding Embedded Swift objects for the three kernel targets. It is an
-object-only profile check; it does not link or boot a kernel.
+`TarwinBlockQosKernel`, the lifecycle-worker fanout `TarwinBlockQosLifecycle`
+and the kernel modules they join as allocation-free freestanding Embedded Swift
+objects for the three kernel targets. Every compiler invocation is admitted
+through `swiftq`, and `TARGETS` can narrow the target list for a focused check.
+It is an object-only profile check; it does not link or boot a kernel.
 
 ## Boundary
 
