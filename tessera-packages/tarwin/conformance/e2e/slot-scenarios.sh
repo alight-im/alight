@@ -54,6 +54,14 @@ command -v swtpm >/dev/null \
     || { echo "slot-scenarios.sh: no swtpm on PATH" >&2; exit 2; }
 command -v python3 >/dev/null \
     || { echo "slot-scenarios.sh: no python3 on PATH" >&2; exit 2; }
+command -v "${OPENSSL:-openssl}" >/dev/null \
+    || { echo "slot-scenarios.sh: no ${OPENSSL:-openssl} on PATH" >&2; exit 2; }
+
+# These scenarios build and boot for long enough that a workspace sync or a
+# remount underneath them would mix two trees. As in run.sh, execute the
+# copy snapshot-tree.sh made; the copy's own script is the one that reads
+# tarboot and its package dependencies.
+snapshot_scenario_exec slot-scenarios.sh "$output" "$mode" "$arch" "$output" "$seconds"
 
 # tarboot's owner scripts start their build scripts by path, and a Cairn
 # workspace does not carry the executable bit. Run them from a copy that has

@@ -20,6 +20,11 @@ public struct RwWaiter {
   /// The waiter slot at the heap position numbered by this entry's own index,
   /// so the fixed array carries both nodes and heap storage without allocation.
   fileprivate var heapSlot = -1
+  #if TARWIN_LOCK_ORDER
+    /// Lock-order context in which this thread's acquisition was recorded
+    /// while it queued. Cancellation uses it after proving no handoff happened.
+    fileprivate var orderContext = -1
+  #endif
   @_semantics("tarwin.context.any")
   public init() {}
 }
@@ -117,6 +122,9 @@ public struct KernelRwLock: ~Copyable {
   private let state: PinnedCell<RwLockState>
   private let readers: PinnedSlab<RwReader>
   private let waiters: PinnedSlab<RwWaiter>
+  #if TARWIN_LOCK_ORDER
+    private let lockClass: UInt16
+  #endif
 
   // Invariant: The caller's promise, taken once (see the type's comment):
   // the storage is initialized, pinned and reached only through this value
@@ -125,7 +133,8 @@ public struct KernelRwLock: ~Copyable {
   public init?(
     state: UnsafeMutablePointer<RwLockState>,
     readers: UnsafeMutableBufferPointer<RwReader>,
-    waiters: UnsafeMutableBufferPointer<RwWaiter>
+    waiters: UnsafeMutableBufferPointer<RwWaiter>,
+    class lockClass: LockClass = .none
   ) {
     guard let readers = unsafe PinnedSlab(readers), let waiters = unsafe PinnedSlab(waiters) else {
       return nil
@@ -145,6 +154,9 @@ public struct KernelRwLock: ~Copyable {
     self.state = state
     self.readers = readers
     self.waiters = waiters
+    #if TARWIN_LOCK_ORDER
+      self.lockClass = lockClass.raw
+    #endif
   }
 
   @_semantics("tarwin.context.any")
@@ -503,8 +515,17 @@ public struct KernelRwLock: ~Copyable {
     donate: (RwDonation) -> Void = { _ in }
   ) -> RwAcquireResult {
     guard valid(thread: thread, context: context) else { return .invalid }
+    #if TARWIN_LOCK_ORDER
+      let orderContext = LockOrderDebug.acquire(lockClass)
+      var releaseAcquisition = true
+    #endif
     gate.lock()
-    defer { gate.unlock() }
+    defer {
+      gate.unlock()
+      #if TARWIN_LOCK_ORDER
+        if releaseAcquisition { LockOrderDebug.release(lockClass, context: orderContext) }
+      #endif
+    }
     if state.pointee.writerThread == thread || readerIndex(thread) != nil { return .invalid }
     if state.pointee.writerThread == 0 && !writerQueued() && state.pointee.readHead == -1,
       let slot = takeFreeReaderSlot()
@@ -512,10 +533,19 @@ public struct KernelRwLock: ~Copyable {
       activateReader(
         slot, thread: thread, context: context, precedence: precedence,
         inheritedContext: context, inheritedPrecedence: precedence)
+      #if TARWIN_LOCK_ORDER
+        releaseAcquisition = false
+      #endif
       return .acquired
     }
     let result = enqueue(.read, thread: thread, context: context, precedence: precedence)
-    if case .queued = result { donateToOwners(precedence: precedence, context: context, donate: donate) }
+    if case .queued(let ticket) = result {
+      #if TARWIN_LOCK_ORDER
+        waiters[ticket.slot].orderContext = orderContext
+        releaseAcquisition = false
+      #endif
+      donateToOwners(precedence: precedence, context: context, donate: donate)
+    }
     return result
   }
 
@@ -525,8 +555,17 @@ public struct KernelRwLock: ~Copyable {
     donate: (RwDonation) -> Void = { _ in }
   ) -> RwAcquireResult {
     guard valid(thread: thread, context: context) else { return .invalid }
+    #if TARWIN_LOCK_ORDER
+      let orderContext = LockOrderDebug.acquire(lockClass)
+      var releaseAcquisition = true
+    #endif
     gate.lock()
-    defer { gate.unlock() }
+    defer {
+      gate.unlock()
+      #if TARWIN_LOCK_ORDER
+        if releaseAcquisition { LockOrderDebug.release(lockClass, context: orderContext) }
+      #endif
+    }
     if state.pointee.writerThread == thread || readerIndex(thread) != nil { return .invalid }
     if state.pointee.writerThread == 0 && state.pointee.activeReaders == 0 {
       state.pointee.writerThread = thread
@@ -534,10 +573,19 @@ public struct KernelRwLock: ~Copyable {
       state.pointee.writerPrecedence = precedence
       state.pointee.writerInheritedContext = context
       state.pointee.writerInheritedPrecedence = precedence
+      #if TARWIN_LOCK_ORDER
+        releaseAcquisition = false
+      #endif
       return .acquired
     }
     let result = enqueue(.write, thread: thread, context: context, precedence: precedence)
-    if case .queued = result { donateToOwners(precedence: precedence, context: context, donate: donate) }
+    if case .queued(let ticket) = result {
+      #if TARWIN_LOCK_ORDER
+        waiters[ticket.slot].orderContext = orderContext
+        releaseAcquisition = false
+      #endif
+      donateToOwners(precedence: precedence, context: context, donate: donate)
+    }
     return result
   }
 
@@ -615,6 +663,9 @@ public struct KernelRwLock: ~Copyable {
     state.pointee.writerPrecedence = 0
     state.pointee.writerInheritedContext = 0
     state.pointee.writerInheritedPrecedence = 0
+    #if TARWIN_LOCK_ORDER
+      LockOrderDebug.release(lockClass)
+    #endif
     return grantAfterUnlock(wake: wake)
   }
 
@@ -624,6 +675,9 @@ public struct KernelRwLock: ~Copyable {
     defer { gate.unlock() }
     guard let slot = readerIndex(thread) else { return .invalid }
     deactivateReader(slot)
+    #if TARWIN_LOCK_ORDER
+      LockOrderDebug.release(lockClass)
+    #endif
     if state.pointee.activeReaders == 0 { return grantAfterUnlock(wake: wake) }
     // Owner-slot capacity is not a semantic reader limit. Once a slot frees,
     // admit queued readers immediately while no writer is waiting instead of
@@ -670,7 +724,15 @@ public struct KernelRwLock: ~Copyable {
       return false
     }
     let kind = waiters[ticket.slot].kind
+    #if TARWIN_LOCK_ORDER
+      let orderContext = waiters[ticket.slot].orderContext
+    #endif
     _ = unlinkWaiter(ticket.slot)
+    #if TARWIN_LOCK_ORDER
+      // The gate proved ownership was not handed to this waiter; remove its
+      // acquisition before cancellation can make the sleeping thread run.
+      LockOrderDebug.release(lockClass, context: orderContext)
+    #endif
     refreshInheritanceLocked()
     // Readers behind a cancelled writer were waiting only because writer
     // preference made them queue. With no writer left they are ordinary shared

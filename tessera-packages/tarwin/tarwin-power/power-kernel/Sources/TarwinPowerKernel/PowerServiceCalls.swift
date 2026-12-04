@@ -111,6 +111,14 @@ public protocol PowerServiceContext {
   /// version-1 records (§26.5; decision PW-115).
   mutating func energyAccounts(resource: UInt64, cursor: UInt64, address: UInt64, bytes: UInt64)
     -> PowerServiceOutcome
+  /// Power off (`kind` 0) or restart (`kind` 1) the machine (§26.4; decision
+  /// PW-116). The answer's first word is the outcome: 0 accepted (the point
+  /// of no return), 1 a device refused, 2 the platform refused before any
+  /// effect, 3 the shutdown was refused and its rollback has not finished —
+  /// the machine is degraded and the composition's machinery completes the
+  /// rollback outside the call. A transition already in flight is the
+  /// `BadState` error.
+  mutating func shutdown(resource: UInt64, kind: ShutdownKind) -> PowerServiceOutcome
 }
 
 /// The first result word of `Power.thermalState`: bits 0 to 7 the state (0
@@ -195,6 +203,17 @@ public enum WakeSourceKindWire {
   }
 }
 
+/// The wire numbering of `ShutdownKind` (§26.4).
+public enum ShutdownKindWire {
+  public static func kind(_ word: UInt64) -> ShutdownKind? {
+    switch word {
+    case 0: .powerOff
+    case 1: .restart
+    default: nil
+    }
+  }
+}
+
 /// The version-1 record of `Power.energyAccounts`, 72 little-endian bytes
 /// (§26.5, decision PW-115): the process's koid, its run time and
 /// unmodelled run time in nanoseconds, the CPU, GPU, display and radio
@@ -251,6 +270,7 @@ public struct PowerServiceCalls<C: PowerServiceContext>: CallProvider {
     case TarwinCall.powerSelectWakeSource: 3
     case TarwinCall.powerReadWakeSourcePattern: 3
     case TarwinCall.powerEnergyAccounts: 5
+    case TarwinCall.powerShutdown: 2
     default: nil
     }
   }
@@ -387,6 +407,9 @@ public struct PowerServiceCalls<C: PowerServiceContext>: CallProvider {
       return unsafe Self.map(
         context.energyAccounts(
           resource: words[0], cursor: words[2], address: words[3], bytes: words[4]))
+    case TarwinCall.powerShutdown:
+      guard let kind = unsafe ShutdownKindWire.kind(words[1]) else { return Self.error(1) }
+      return unsafe Self.map(context.shutdown(resource: words[0], kind: kind))
     default: return Self.error(10)
     }
   }
@@ -402,7 +425,7 @@ public struct PowerServiceCalls<C: PowerServiceContext>: CallProvider {
 ///         wakeSources: wakeSources, energy: energy, resources: resources))
 ///
 /// for the call numbers of the banks at 0x10900, 0x10910, 0x10920,
-/// 0x10930, 0x10940 and 0x10950.
+/// 0x10930, 0x10940, 0x10950 and 0x10960.
 @safe
 public struct KernelPowerServiceContext<M: PowerCallMachine>: PowerServiceContext {
   public var calls: KernelCallContext<M>
@@ -660,6 +683,28 @@ public struct KernelPowerServiceContext<M: PowerCallMachine>: PowerServiceContex
     case .applied: return .done(first: 0, second: 0)
     case .noSuchCluster, .unsatisfiable: return .invalidArgument
     case .actuatorRefused: return .badState
+    }
+  }
+
+  /// §26.4: the service drives power-off and restart through the machine's
+  /// controller and device plane, with the policy's exclusion deciding
+  /// whether the transition may start at all. The call is synchronous
+  /// through the quiesce: the system it interrupts is already drained when
+  /// the service asks, and a rollback is bounded work. A `.recovering`
+  /// result means a provider could not be restored; the composition owns
+  /// the retries, and the answer says the machine is degraded rather than
+  /// hiding it.
+  // Invariant: `policy` is the pinned policy space.
+  public mutating func shutdown(resource: UInt64, kind: ShutdownKind) -> PowerServiceOutcome {
+    let (authority, refused) = provenAuthority(resource)
+    if let refused { return refused }
+    guard let authority else { return .accessDenied }
+    switch unsafe policy.pointee.shutdown(authority, machine: calls.machine, kind: kind) {
+    case .finished(.accepted): return .done(first: 0, second: 0)
+    case .finished(.deviceRefused): return .done(first: 1, second: 0)
+    case .finished(.platformRefused): return .done(first: 2, second: 0)
+    case .recovering: return .done(first: 3, second: 0)
+    case .busy: return .badState
     }
   }
 

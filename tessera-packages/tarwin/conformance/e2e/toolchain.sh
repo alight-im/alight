@@ -30,6 +30,20 @@ require_qemu() {  # <qemu binary>
         exit 2
     fi
 }
+# Execute one long-running scenario script from the snapshot of the tree it
+# validates. The caller passes the script's file name, its canonical output
+# directory and the arguments the copy is to run with. A copy re-entered with
+# TARWIN_E2E_ORIGIN falls through; TARWIN_E2E_LIVE_TREE=1 is the operator's
+# explicit escape for a tree already known to be stable.
+snapshot_scenario_exec() {  # <script name> <output directory> <arguments for the copy>...
+    local script=$1 output=$2 tools copy
+    shift 2
+    [[ ${TARWIN_E2E_LIVE_TREE:-0} != 1 && -z ${TARWIN_E2E_ORIGIN:-} ]] || return 0
+    tools=${TARWIN_E2E_TOOLS:-$output/tools}
+    mkdir -p "$tools"
+    copy=$(bash "$here/snapshot-tree.sh" "$tools/tree") || exit 2
+    TARWIN_E2E_ORIGIN=$here exec bash "$copy/$script" "$@"
+}
 # Run the compiler. One that a signal ended (a crash, or the source's file
 # system going away under it) has said nothing about the source: it is run
 # once more, and its second ending stands.

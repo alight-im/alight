@@ -126,6 +126,10 @@ Power.readWakeSourcePattern
 # move (PW-115)
 @0x10950
 Power.energyAccounts
+# §26.4: power-off and restart through the Power resource, driven by the
+# power service (decision PW-116).
+@0x10960
+Power.shutdown
 # §9.4, §19.1–2: the DeviceKit manager's DeviceRoot resource. A bank of its
 # own so every existing private number stays where it is (decision DV-122).
 @0x10a00

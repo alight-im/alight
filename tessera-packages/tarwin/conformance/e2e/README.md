@@ -387,8 +387,9 @@ tree when the run ends; if the tree is away at that moment the record is
 left in the work directory, its path is printed and `run.sh` exits 2. A tree
 that goes away while it is being copied, or whose copy holds a file the
 workspace has not downloaded (it reads as zero bytes), ends the run with no
-verdict (exit 2). `handoff-scenarios.sh` uses the same snapshot before it
-starts its owner suite. `TARWIN_E2E_LIVE_TREE=1` runs on the tree itself.
+verdict (exit 2). `handoff-scenarios.sh` and `slot-scenarios.sh` use the
+same snapshot before they start their owner suites. `TARWIN_E2E_LIVE_TREE=1`
+runs on the tree itself.
 
 ## Requirements
 

@@ -28,8 +28,11 @@ public enum LockOrderEntry: Equatable, Sendable {
 /// of length one and is refused like any other.
 ///
 /// A context is whatever can hold locks on its own: a thread, or a CPU's
-/// interrupt level. Only the code running in a context enters and exits for
-/// it, so each context's held stack is private memory and needs no lock.
+/// interrupt level. The code running in a context enters and exits for it, so
+/// its held stack needs no lock. The one exception is a sleeping lock's
+/// ungranted acquisition: the lock's queue gate proves the waiter was not
+/// handed ownership and cannot be running, and cancellation removes that
+/// entry before the waiter can be made runnable again.
 ///
 /// An acquisition whose order is already recorded reads one matrix cell and
 /// touches the context's own stack; it takes no lock and its cost does not

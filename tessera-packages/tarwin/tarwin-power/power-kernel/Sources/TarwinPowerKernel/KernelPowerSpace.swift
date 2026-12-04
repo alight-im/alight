@@ -112,6 +112,26 @@ public protocol PowerCallMachine: CallMachine {
     owner: UInt64, device: UInt64, kind: WakeSourceKind,
     register: () -> PowerWakeSourceRegistration
   ) -> PowerWakeSourceRegistration
+  /// Drive a power-off or restart (Tarwin §26.4). The implementation owns
+  /// the composition's pinned `SystemShutdown` controller and the device
+  /// plane's closures — `sleep` quiesces the device at a validated order
+  /// index, `platform` is the power-off or restart primitive invoked only
+  /// after every device is down, and `resume` restores one — and calls
+  /// `run` once with them. `run` is the power policy's authority-bearing
+  /// shutdown operation, executed with the power-policy lock held; the
+  /// implementation's own serialization (the controller's owner lock, the
+  /// device plane's) is taken inside that lock, never the other way round,
+  /// and never reenters the power-policy space. When the result is
+  /// `.recovering` a provider could not be restored: the composition's
+  /// machinery retries `recover` outside the call until the rollback is
+  /// complete, and the machine is degraded until then. An accepted result
+  /// is the point of no return; the answer the call already made is the
+  /// last the old kernel instance says.
+  func powerShutdown(
+    kind: ShutdownKind,
+    run: (inout SystemShutdown, (Int) -> Bool, (ShutdownKind) -> Bool, (Int) -> Bool)
+      -> ShutdownResult
+  ) -> ShutdownResult
 }
 
 extension PowerCallMachine {
@@ -122,6 +142,18 @@ extension PowerCallMachine {
     register: () -> PowerWakeSourceRegistration
   ) -> PowerWakeSourceRegistration {
     .inadmissible
+  }
+
+  /// Fail closed until a composition pins a `SystemShutdown` controller
+  /// over its validated device power plane: the machine stays up, exactly
+  /// as a platform's pre-effect refusal leaves it, and nothing is quiesced,
+  /// so no rollback is owed and the policy never leaves `.running`.
+  public func powerShutdown(
+    kind: ShutdownKind,
+    run: (inout SystemShutdown, (Int) -> Bool, (ShutdownKind) -> Bool, (Int) -> Bool)
+      -> ShutdownResult
+  ) -> ShutdownResult {
+    .finished(.platformRefused)
   }
 }
 

@@ -142,6 +142,7 @@ public struct KiosTree: Sendable {
             <string key="DisplayName">\(name)</string>
             <string key="ProductVersion">1.0</string>
             <string key="PlatformName">kios</string>
+            <true key="KiosModuleOverlay"/>
         </dict>
         </klist>
         """.utf8).write(to: settings)

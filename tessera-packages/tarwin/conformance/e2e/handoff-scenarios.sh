@@ -64,14 +64,8 @@ command -v "${OPENSSL:-openssl}" >/dev/null \
 # These scenarios build and boot for long enough that a workspace sync or a
 # remount underneath them would mix two trees. As in run.sh, execute the
 # copy snapshot-tree.sh made; the copy's own script is the one that reads
-# tarboot and its package dependencies. TARWIN_E2E_LIVE_TREE=1 is the
-# operator's explicit escape for a tree already known to be stable.
-if [[ ${TARWIN_E2E_LIVE_TREE:-0} != 1 && -z ${TARWIN_E2E_ORIGIN:-} ]]; then
-    tools=${TARWIN_E2E_TOOLS:-$output/tools}
-    mkdir -p "$tools"
-    copy=$(bash "$here/snapshot-tree.sh" "$tools/tree") || exit 2
-    TARWIN_E2E_ORIGIN=$here exec bash "$copy/handoff-scenarios.sh" "$@"
-fi
+# tarboot and its package dependencies.
+snapshot_scenario_exec handoff-scenarios.sh "$output" "$mode" "$arch" "$output" "$seconds"
 
 # tarboot's owner scripts start their build scripts and runners by path, and
 # a Cairn workspace does not carry the executable bit. Run them from a copy

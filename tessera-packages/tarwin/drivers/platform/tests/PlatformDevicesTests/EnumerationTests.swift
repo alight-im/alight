@@ -150,6 +150,95 @@ final class EnumerationTests: XCTestCase {
     XCTAssertEqual(inventory.nodes(answeringTo: "ns16550a").map(\.path), [serial.path])
   }
 
+  func testDeviceTreeInterruptMapsTranslateThroughNexusNodes() throws {
+    func mappedTree(trailingMapCell: Bool = false) -> TreeNode {
+      var outerMap: [UInt32] = [
+        // child address, child specifier, middle, middle unit, middle specifier
+        0x8800, 1, 9, 4, 1,
+        // child address, child specifier, gic, gic specifier (the gic has no unit address)
+        0x8800, 2, 7, 0, 34, 4,
+      ]
+      if trailingMapCell { outerMap.append(0) }
+      return TreeNode(
+        name: "",
+        properties: [
+          ("compatible", TreeNode.strings(["acme,board"])), ("interrupt-parent", TreeNode.cells([7])),
+          ("#address-cells", TreeNode.cells([1])), ("#size-cells", TreeNode.cells([1])),
+        ],
+        children: [
+          TreeNode(
+            name: "gic",
+            properties: [
+              ("compatible", TreeNode.strings(["acme,gic"])), ("phandle", TreeNode.cells([7])),
+              ("interrupt-controller", []), ("#address-cells", TreeNode.cells([0])),
+              ("#interrupt-cells", TreeNode.cells([3])),
+            ]),
+          TreeNode(
+            name: "middle",
+            properties: [
+              ("compatible", TreeNode.strings(["acme,middle"])), ("phandle", TreeNode.cells([9])),
+              ("#address-cells", TreeNode.cells([1])), ("#interrupt-cells", TreeNode.cells([1])),
+              ("interrupt-map", TreeNode.cells([4, 1, 7, 0, 33, 4])),
+            ]),
+          TreeNode(
+            name: "outer@0",
+            properties: [
+              ("compatible", TreeNode.strings(["acme,outer"])), ("phandle", TreeNode.cells([8])),
+              ("#address-cells", TreeNode.cells([1])), ("#size-cells", TreeNode.cells([1])),
+              ("#interrupt-cells", TreeNode.cells([1])), ("ranges", []),
+              ("interrupt-map-mask", TreeNode.cells([0xff00, 0x7])),
+              ("interrupt-map", TreeNode.cells(outerMap)),
+            ],
+            children: [
+              TreeNode(
+                name: "device@8823",
+                properties: [
+                  ("compatible", TreeNode.strings(["acme,mapped-device"])),
+                  ("reg", TreeNode.cells([0x8823, 0x100])),
+                  // 9 and 1 are the same pin under the mask's low three
+                  // specifier bits; 3 has no row and is not routed anywhere.
+                  ("interrupts-extended", TreeNode.cells([8, 9, 8, 2, 8, 3])),
+                ]),
+              TreeNode(
+                name: "plain@8824",
+                properties: [
+                  ("compatible", TreeNode.strings(["acme,plain-mapped-device"])),
+                  ("reg", TreeNode.cells([0x8824, 0x100])),
+                  // No explicit parent: the bus nexus is the interrupt
+                  // parent even though the root names the controller.
+                  ("interrupts", TreeNode.cells([9])),
+                ])
+            ]),
+        ])
+    }
+
+    let inventory = try platformInventory(.deviceTree(mappedTree().flattened())).get()
+    let device = try XCTUnwrap(inventory.node(at: "/outer@0/device@8823"))
+    XCTAssertEqual(
+      device.resources.filter {
+        if case .interruptCells = $0 { return true }
+        return false
+      },
+      [
+        .interruptCells(parent: 7, cells: [0, 33, 4]),
+        .interruptCells(parent: 7, cells: [0, 34, 4]),
+      ])
+    let plain = try XCTUnwrap(inventory.node(at: "/outer@0/plain@8824"))
+    XCTAssertEqual(
+      plain.resources.filter {
+        if case .interruptCells = $0 { return true }
+        return false
+      }, [.interruptCells(parent: 7, cells: [0, 33, 4])])
+
+    let malformed = try platformInventory(.deviceTree(mappedTree(trailingMapCell: true).flattened())).get()
+    let unrouted = try XCTUnwrap(malformed.node(at: "/outer@0/device@8823"))
+    XCTAssertFalse(
+      unrouted.resources.contains {
+        if case .interruptCells = $0 { return true }
+        return false
+      })
+  }
+
   func testDeviceTreePowerDependenciesAreDecodedByTheirControllers() throws {
     let powerTree = TreeNode(
       name: "",
@@ -572,6 +661,70 @@ final class EnumerationTests: XCTestCase {
     }
     // The mutations were mild enough that the walk really ran on many.
     XCTAssertGreaterThan(loadedSomething, 100)
+  }
+
+  /// Interrupt-map lookup is indexed: whether firmware puts the useful rows
+  /// first or after hundreds of unrelated rows does not change the cost of
+  /// resolving the machine's devices. The map itself is read once either way.
+  func testInterruptMapLookupDoesNotScanUnrelatedRows() throws {
+    func machine(deviceRowsFirst: Bool) -> TreeNode {
+      let devices = 128, fillers = 512
+      func row(_ address: UInt32) -> [UInt32] { [address, 1, 7, 0, UInt32(address & 0xff), 4] }
+      var rows: [[UInt32]] = []
+      if deviceRowsFirst {
+        rows += (0..<devices).map { row(0x2000 + UInt32($0)) }
+        rows += (0..<fillers).map { row(0x1000 + UInt32($0)) }
+      } else {
+        rows += (0..<fillers).map { row(0x1000 + UInt32($0)) }
+        rows += (0..<devices).map { row(0x2000 + UInt32($0)) }
+      }
+      return TreeNode(
+        name: "",
+        properties: [
+          ("compatible", TreeNode.strings(["acme,board"])),
+          ("#address-cells", TreeNode.cells([1])), ("#size-cells", TreeNode.cells([1])),
+        ],
+        children: [
+          TreeNode(
+            name: "gic",
+            properties: [
+              ("compatible", TreeNode.strings(["acme,gic"])), ("phandle", TreeNode.cells([7])),
+              ("interrupt-controller", []), ("#address-cells", TreeNode.cells([0])),
+              ("#interrupt-cells", TreeNode.cells([3])),
+            ]),
+          TreeNode(
+            name: "outer@0",
+            properties: [
+              ("compatible", TreeNode.strings(["acme,outer"])), ("phandle", TreeNode.cells([8])),
+              ("#address-cells", TreeNode.cells([1])), ("#size-cells", TreeNode.cells([1])),
+              ("#interrupt-cells", TreeNode.cells([1])), ("ranges", []),
+              ("interrupt-map", TreeNode.cells(rows.flatMap { $0 })),
+            ],
+            children: (0..<devices).map { index in
+              TreeNode(
+                name: "device@\(String(0x2000 + index, radix: 16))",
+                properties: [
+                  ("compatible", TreeNode.strings(["acme,mapped-device"])),
+                  ("reg", TreeNode.cells([UInt32(0x2000 + index), 0x100])),
+                  ("interrupts-extended", TreeNode.cells([8, 1])),
+                ])
+            }),
+        ])
+    }
+    func seconds(_ tree: TreeNode) throws -> Double {
+      var best = Double.infinity
+      for _ in 0..<5 {
+        let start = DispatchTime.now().uptimeNanoseconds
+        let inventory = try platformInventory(.deviceTree(tree.flattened())).get()
+        XCTAssertEqual(inventory.nodes(answeringTo: "acme,mapped-device").count, 128)
+        best = min(best, Double(DispatchTime.now().uptimeNanoseconds - start) / 1e9)
+      }
+      return best
+    }
+    let first = try seconds(machine(deviceRowsFirst: true))
+    let last = try seconds(machine(deviceRowsFirst: false))
+    print("interrupt-map rows first \(Int(first * 1e6)) us, last \(Int(last * 1e6)) us")
+    XCTAssertLessThan(last, first * 2 + 0.02)
   }
 
   func testEnumerationCostPerDeviceDoesNotGrowWithTheMachine() throws {

@@ -698,5 +698,28 @@ refusals, and the flagged unsettleable row. Its benchmark holds a page's
 cost level from 16 to 4,096 open accounts. Nothing composes the space into
 a kernel yet.
 
-The operations the service has no call for yet (sleep and shutdown) are
-the rest of spec-audit open question 9.
+- `Power.shutdown(power, kind)`: power off (`kind` 0) or restart (`kind` 1)
+  the machine (§26.4, decision PW-116). The call is synchronous through the
+  quiesce and answers the outcome in its first word: 0 accepted (the point
+  of no return), 1 a device refused, 2 the platform refused before any
+  effect, 3 refused with the rollback unfinished — the machine is degraded
+  and the composition's machinery completes it outside the call. The kernel
+  side is one operation of `KernelPowerPolicySpace`: the machine requirement
+  `powerShutdown` yields the composition's pinned `SystemShutdown` controller
+  and the device plane's closures, and the authority-bearing
+  `PowerResourcePolicy.shutdown` runs inside it under the power-policy lock,
+  so the exclusion of sleep, power-off and restart is the decision the
+  controller sees. The fail-closed default refuses as a platform pre-effect
+  refusal: nothing is quiesced and the machine runs on.
+
+`swift test --filter PowerShutdownCallTests` runs the transition through
+the real handle tables, resource directory, policy and a three-device chain
+plane: dependents quiesce before providers with the platform primitive last,
+a device refusal resumes exactly the quiesced prefix in reverse order and
+never reaches the platform, a platform refusal resumes all three in reverse,
+an unfinishable rollback is the degraded answer, an accepted shutdown is
+terminal to later calls, and only the Power resource holder reaches the
+plane.
+
+The operation the service has no call for yet (sleep) is the rest of
+spec-audit open question 9.
