@@ -322,10 +322,18 @@ unfinished. Limits: a page whose client exited stays `Busy` until the lease
 ends, and the grants of a device that left the machine are removed only when
 its driver closes the slot or exits.
 
+`DeviceRoot.change`, `DeviceRoot.snapshotNode` and `DeviceRoot.changeEvent`
+(DV-123) are the manager's registry readout. The first answers whether the
+caller is current, owes a snapshot or owes the retained delta, with the
+revision and record count; the other two write one exact fixed-size node or
+event record of that revision. A reconciliation before a record read is
+`BadState`, so a reader never mixes revisions. Slot granting remains
+`createSlot` plus the manager's ordinary channel transfer of the one handle:
+there is no second authority path.
+
 No linked
 kernel composes the space or supplies its hardware, and no kernel implements
-`Object.waitAsync`. DeviceRoot enumeration, change-reading and slot-grant
-calls beyond `createSlot` are still unassigned.
+`Object.waitAsync`.
 
 ```sh
 cd kernel

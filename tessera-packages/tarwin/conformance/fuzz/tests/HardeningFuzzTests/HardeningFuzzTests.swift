@@ -39,6 +39,15 @@ import Testing
   #expect(engine.knownEdges.contains("policy:spec:index:false"))
   #expect(engine.knownEdges.contains { $0.hasPrefix("policy:guard:attempts:") && $0.contains("success:true") })
   #expect(engine.knownEdges.contains { $0.hasPrefix("policy:guard:attempts:") && $0.contains("success:false") })
+  // Mitigation tables match exact and wildcard rows in every architecture,
+  // use the first row, bind the train, and close at their fixed capacity.
+  #expect(engine.knownEdges.contains("mitigation:rows:1:cpu:1:match:0"))
+  #expect(engine.knownEdges.contains("mitigation:rows:2:cpu:1:match:1"))
+  #expect(engine.knownEdges.contains("mitigation:rows:1:cpu:0:match:0"))
+  #expect(engine.knownEdges.contains("mitigation:rows:1:cpu:2:match:0"))
+  #expect(engine.knownEdges.contains("mitigation:rows:0:cpu:0:match:-1"))
+  #expect(engine.knownEdges.contains("mitigation:train:false:bound:false"))
+  #expect(engine.knownEdges.contains("mitigation:capacity:64"))
 }
 
 @Test func noMutatedEntryRangeOrEvidenceGetsPastAGate() {

@@ -59,6 +59,24 @@ public enum KernelStartupDraw: Equatable, Sendable {
   case unfit
 }
 
+public enum KernelUniformDraw: Equatable, Sendable {
+  /// The chosen zero-based rank among `count` positions.
+  case index(UInt64)
+  /// The word fell in the biased tail; draw a fresh word and retry. A
+  /// rejected word must never be reused.
+  case redraw
+}
+
+/// Choose one rank uniformly among `count` positions from one fresh word.
+/// The reduction rejects the `2^64 mod count` smallest words, so folding
+/// the tail into the low ranks cannot make them more likely (§7.6's uniform
+/// placement requirement). Nil means there are no positions to choose.
+public func chooseKernelUniformIndex(count: UInt64, word: UInt64) -> KernelUniformDraw? {
+  guard count != 0 else { return nil }
+  guard word >= (0 &- count) % count else { return .redraw }
+  return .index(word % count)
+}
+
 /// Number of bases at which `bytes` fits in the range's window.
 public func kernelStartupPositionCount(
   _ architecture: KernelImageArchitecture, _ range: KernelStartupRange, bytes: UInt64
@@ -78,12 +96,14 @@ public func chooseKernelStartupBase(
 ) -> KernelStartupDraw {
   let count = kernelStartupPositionCount(architecture, range, bytes: bytes)
   guard count != 0 else { return .unfit }
-  // Reject the 2^64 mod count smallest words so every rank is equally
-  // likely; the acceptance probability is above one half.
-  guard word >= (0 &- count) % count else { return .redraw }
-  return .base(
-    kernelStartupWindow(range).lowerBound
-      + (word % count) * kernelStartupGranule(architecture, range))
+  switch chooseKernelUniformIndex(count: count, word: word) {
+  case .index(let index):
+    return .base(
+      kernelStartupWindow(range).lowerBound
+        + index * kernelStartupGranule(architecture, range))
+  case .redraw: return .redraw
+  case nil: return .unfit
+  }
 }
 
 /// The four separately randomized kernel ranges of one boot.
