@@ -125,4 +125,11 @@ grep -E '^stack depth [0-9]+ of 24576 bytes' "$out/log" >/dev/null
 llvm-nm "$out/idle-wait-probe.elf" | grep -E ' T tarwin_x64_halt_wait$' >/dev/null
 llvm-nm "$out/idle-wait-probe.elf" | grep -E ' T tarwin_x64_port_wait$' >/dev/null
 
+# The machine-check probe links the machine-check path under vector 18.
+sh "$here/MachineCheckProbe/build.sh" "$out"
+cat "$root/Sources/TarwinArchX64Asm/stack-depth.annotations" >"$out/check.annotations"
+cat "$here/MachineCheckProbe/stack-depth.annotations" >>"$out/check.annotations"
+"$tool" "$out/machine-check-probe.elf" --annotations "$out/check.annotations" | tee "$out/log"
+grep -E '^stack depth [0-9]+ of 24576 bytes' "$out/log" >/dev/null
+
 echo "x64 stack depth: exact fixture depth, 80% boundary and every refusal passed"
