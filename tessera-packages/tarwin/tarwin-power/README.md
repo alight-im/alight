@@ -382,9 +382,15 @@ self-refresh and idle the calling CPU until the wake alarm, a wake line or
 `HostedWakeSources.signal` ends it. It is a host target (threads, an array of
 lines), not part of the Embedded kernel build.
 
+The machine's interrupt handler offers every interrupt to `interrupt(_:)`, so
+its cost while the machine runs — all but a sliver of its life — is one atomic
+load of the armed token; a line is scanned against the wake lines only while a
+suspend is armed (PW-128).
+
 `swift test --filter TarwinPowerHostedTests` runs the §34.1 cycle runner over
 a four-CPU machine, wakes by line and by a non-interrupt producer, a CPU that
-never parks, and measures a cycle's cost beyond its sleep on 2 and 8 CPUs.
+never parks, and measures a cycle's cost beyond its sleep on 2 and 8 CPUs and
+one interrupt's cost while running at 8 and 512 wake lines.
 
 ### The hosted suspend platform on the kernel's clocks
 

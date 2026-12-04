@@ -127,3 +127,52 @@ private func withCompressedSegment(
   report.exhaustedCandidates = true
   #expect(recompressionWorkRemains(report, budget: recompressionExecutionLimit()) == false)
 }
+
+@Test func compactionPassEmitsBoundedVictimMovesWithoutIdentityRetargeting() {
+  let shardCount = 3
+  var backing = [UInt8](repeating: 0, count: shardCount * 4096)
+  var slots = [CompressedSlot](repeating: CompressedSlot(), count: shardCount * 64)
+  var shardRecords = [CompressedSegmentShard](repeating: CompressedSegmentShard(), count: shardCount)
+  var positions = [Int](repeating: 0, count: shardCount)
+  backing.withUnsafeMutableBufferPointer { storage in
+    slots.withUnsafeMutableBufferPointer { slotBuffer in
+      shardRecords.withUnsafeMutableBufferPointer { shardBuffer in
+        positions.withUnsafeMutableBufferPointer { positionBuffer in
+          guard var segment = CompressedSegment(
+            identity: 77, storage: storage, slots: slotBuffer,
+            shards: shardBuffer, shardPositions: positionBuffer)
+          else { Issue.record("segment"); return }
+          var table = ReclaimTestTable()
+          var references: [CompressedPage] = []
+          for index in 0..<48 {
+            var frame = reclaimTestBuffer(4096)
+            frame.data[0] = UInt8(index)
+            guard let stored = segment.store(frame, tagged: false, table: &table)
+            else { Issue.record("store"); return }
+            references.append(stored)
+          }
+          let victimOccupants = references.filter { segment.storageShard(of: $0) == 0 }
+          #expect(!victimOccupants.isEmpty)
+
+          let report = executeCompactionPass(
+            segment: &segment, victim: 0, target: 1, blocks: compactorPassBudget())
+
+          #expect(report.attempted == UInt32(victimOccupants.count))
+          #expect(report.moved == victimOccupants.count)
+          #expect(report.failed == 0)
+          #expect(report.exhaustedVictim)
+          #expect(!compactionWorkRemains(report))
+          #expect(segment.shardUsedBytes(0) == 0)
+          #expect(segment.firstOccupant(ofShard: 0) == nil)
+          for reference in victimOccupants {
+            #expect(segment.references(reference) != nil)
+            #expect(segment.storageShard(of: reference) == 1)
+          }
+          var output = reclaimTestBuffer(4096)
+          #expect(segment.restore(victimOccupants[0], into: &output, tagged: false))
+        }
+      }
+    }
+  }
+}
+

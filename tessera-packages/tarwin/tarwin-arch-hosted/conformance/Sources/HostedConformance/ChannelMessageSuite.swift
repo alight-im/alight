@@ -452,12 +452,10 @@ func makeChannelMessageCase() -> HostedCase {
     guard let outcome = context.onCPU(0, {
       () -> HostedCaseOutcome in
       var failures: [String] = []
-      if !channelFIFOByteQuotaAndSignalsHold() { failures.append("fifo-byte-quota-wrap-and-signals") }
-      if !channelHandlesMoveExactlyOnceAndAtomicallyHold() {
-        failures.append("handles-move-exactly-once-atomically")
-      }
-      if !channelValidationAndPeerCloseDrainHold() { failures.append("validation-and-peer-close-drain") }
-      if !channelCopyOnWriteOwnershipHold() { failures.append("copy-on-write-snapshot-exactly-once") }
+      if !channelFIFOByteQuotaAndSignalsHold() { failures.append("fifo-byte-quota-wrap-signals") }
+      if !channelHandlesMoveExactlyOnceAndAtomicallyHold() { failures.append("handle-transfer") }
+      if !channelValidationAndPeerCloseDrainHold() { failures.append("validation-peer-close") }
+      if !channelCopyOnWriteOwnershipHold() { failures.append("copy-on-write-ownership") }
       let passed = failures.isEmpty && context.machine.frameFaultCount == 0
       let rows = [
         "object-ipc-behavior\tchannel-semantics\t\(passed ? "completed-passed" : "completed-failed")"

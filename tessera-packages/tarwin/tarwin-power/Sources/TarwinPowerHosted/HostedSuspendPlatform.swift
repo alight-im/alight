@@ -47,8 +47,16 @@ public final class HostedWakeSources: Sendable {
   /// always does. An interrupt that is no wake source, arrives when nothing
   /// is armed, or comes after another wake already ended the suspend,
   /// changes nothing.
+  ///
+  /// The machine is running for all but a sliver of its life, so the one
+  /// load of the armed token comes first: an interrupt of a running machine
+  /// is never scanned against the wake lines. Line matching happens only
+  /// while a suspend is armed, when an interrupt is the rare event the
+  /// machine is waiting for.
   @discardableResult
   public func interrupt(_ interrupt: HostedInterrupt) -> Bool {
+    let armed = token.load(ordering: .acquiring)
+    guard armed != 0 else { return false }
     let cause: WakeCause
     switch interrupt.source {
     case .wakeAlarm: cause = .timer
@@ -57,7 +65,7 @@ public final class HostedWakeSources: Sendable {
       cause = .interrupt
     default: return false
     }
-    return signal(cause)
+    return signal(cause, armed: armed)
   }
 
   /// A wake that is not an interrupt of this machine (a policy change, a
@@ -68,7 +76,14 @@ public final class HostedWakeSources: Sendable {
   public func signal(_ cause: WakeCause) -> Bool {
     let armed = token.load(ordering: .acquiring)
     guard armed != 0 else { return false }
-    return gate.pointee.signal(armed, cause: cause) {
+    return signal(cause, armed: armed)
+  }
+
+  /// Signal the gate with a token already read. A disarm that lands between
+  /// the load and here is safe: the gate itself validates the token against
+  /// the cycle it holds, so a stale one signals nothing.
+  private func signal(_ cause: WakeCause, armed: UInt64) -> Bool {
+    gate.pointee.signal(armed, cause: cause) {
       let cpu = sleeper.load(ordering: .acquiring)
       if cpu >= 0 { machine.kickWake(cpu) }
     }

@@ -140,3 +140,86 @@ public func recompressionWorkRemains(_ report: RecompressionPassReport, budget: 
   let effective = budget < recompressionExecutionLimit() ? budget : recompressionExecutionLimit()
   return report.attempted == effective && !report.exhaustedCandidates
 }
+
+/// The most block moves one compaction pass can attempt. The budget is the
+/// same fixed compactor quantum as recompression: every move copies at most
+/// one architecture base page of compressed bytes plus one bounded shard
+/// repacking pass.
+public func compactionExecutionLimit() -> UInt32 { 32 }
+
+/// What one bounded victim-emptying pass did. `bytesMoved` is compressed
+/// storage bytes, not logical page bytes; it is the exact occupancy the victim
+/// no longer carries. Failed candidates were attempted exactly once in this
+/// pass and remain in the victim.
+public struct CompactionPassReport: Equatable {
+  public var attempted: UInt32 = 0
+  public var moved: UInt32 = 0
+  public var failed: UInt32 = 0
+  public var bytesMoved: UInt64 = 0
+  public var exhaustedVictim = false
+  public init() {}
+}
+
+/// Execute one bounded compaction pass from `victim` into `target`. The pass
+/// never scans the whole pool: every candidate comes from the victim byte
+/// shard's intrusive occupant list, and each of the at-most-32 attempts is
+/// recorded in fixed inline storage so a block that refuses movement is never
+/// retried inside the same pass. Movement preserves the compressed identity,
+/// so object-memory owners need no retargeting even when the bytes cross a
+/// shard boundary.
+public func executeCompactionPass(
+  segment: inout CompressedSegment,
+  victim: Int,
+  target: Int,
+  blocks: UInt32
+) -> CompactionPassReport {
+  var report = CompactionPassReport()
+  guard victim != target else {
+    report.exhaustedVictim = true
+    return report
+  }
+  var attemptedRefs = InlineArray<32, CompressedPage?>(repeating: nil)
+  let limit = blocks < compactionExecutionLimit() ? blocks : compactionExecutionLimit()
+
+  while report.attempted < limit {
+    var scan = segment.firstOccupant(ofShard: victim)
+    var candidate: CompressedPage? = nil
+    while let occupant = scan {
+      var alreadyAttempted = false
+      for index in 0..<Int(report.attempted) {
+        if attemptedRefs[index] == occupant {
+          alreadyAttempted = true
+          break
+        }
+      }
+      if !alreadyAttempted {
+        candidate = occupant
+        break
+      }
+      scan = segment.nextOccupant(after: occupant)
+    }
+    guard let candidate else {
+      report.exhaustedVictim = true
+      break
+    }
+
+    attemptedRefs[Int(report.attempted)] = candidate
+    report.attempted += 1
+    if segment.moveCompressedBlock(candidate, toShard: target) {
+      report.moved += 1
+      report.bytesMoved += candidate.storedBytes
+    } else {
+      report.failed += 1
+    }
+  }
+  return report
+}
+
+/// True when victim-emptying work remains after a pass. A pass that spent its
+/// budget may simply have more occupants; a pass whose every additional
+/// candidate failed against this target also has work remains, but the
+/// composition must choose another target rather than repeating the same one
+/// in a loop.
+public func compactionWorkRemains(_ report: CompactionPassReport) -> Bool {
+  return !report.exhaustedVictim || report.failed != 0
+}

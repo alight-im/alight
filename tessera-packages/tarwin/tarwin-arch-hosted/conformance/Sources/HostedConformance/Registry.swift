@@ -22,12 +22,12 @@ public func hostedSuites() -> [HostedSuite] {
       cases: [
         makeObjectPopulationCase(),
         makeHandleLifetimeCase(),
+        makeChannelMessageCase(),
         makePortCompletionCase(),
         makeRingSemanticsCase(),
-        makeChannelMessageCase(),
+        makeSynchronousCallCase(),
         makeChannelCompletionCase(),
         makeChannelPeerDeathCase(),
-        makeSynchronousCallCase(),
       ]),
     HostedSuite(
       name: HostedSuiteName.systemCalls,

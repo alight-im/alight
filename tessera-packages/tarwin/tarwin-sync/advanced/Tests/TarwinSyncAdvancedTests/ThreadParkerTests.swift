@@ -71,8 +71,17 @@ final class ThreadParkerTests: XCTestCase {
     XCTAssertEqual(wakes[0].ticket.slot, ticket.slot)
     XCTAssertEqual(wakes[0].thread, 7)
     XCTAssertEqual(wakes[0].context, 8)
-    XCTAssertTrue(rig.parker.pointee.completeWake())
+    let consumption = rig.parker.pointee.consumeWake(ticket)
+    XCTAssertEqual(consumption.edge, .consumed(wakes[0].snapshot))
+    XCTAssertTrue(consumption.tokenConsumed)
     XCTAssertFalse(rig.parker.pointee.hasToken())
+
+    // Consuming the completion makes the one-slot parker reusable; the old
+    // ticket cannot consume or kill the successor wait.
+    let successor = try XCTUnwrap(queuedTicket(rig.parker.pointee.park(thread: 7, context: 8)))
+    XCTAssertEqual(rig.parker.pointee.consumeWake(successor).edge, .notWoken)
+    XCTAssertEqual(rig.parker.pointee.finish(successor, as: .cancelled), .ended(tokenLeft: false))
+    XCTAssertEqual(rig.parker.pointee.finish(ticket, as: .timeout), .stale)
   }
 
   func testTimeoutWinningBeforeUnparkLeavesNoToken() throws {
@@ -102,6 +111,9 @@ final class ThreadParkerTests: XCTestCase {
     XCTAssertEqual(rig.parker.pointee.unpark { wakes.append($0) }.woken, 1)
     XCTAssertEqual(rig.parker.pointee.finish(ticket, as: .timeout), .notified(tokenConsumed: true))
     XCTAssertFalse(rig.parker.pointee.hasToken())
+    let consumption = rig.parker.pointee.consumeWake(ticket)
+    XCTAssertEqual(consumption.edge, .consumed(wakes[0].snapshot))
+    XCTAssertFalse(consumption.tokenConsumed)
   }
 
   func testParkTimedOutBeforeInsertionHasNoTicket() {

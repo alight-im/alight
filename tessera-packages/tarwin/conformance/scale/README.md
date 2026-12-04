@@ -8,6 +8,7 @@ populations live at once:
 
 | Case | Population |
 | --- | --- |
+| Objects | Hundreds of thousands of live object headers with unique koids, exact reference/handle counting, per-object signals and churn; every allocated object kind at 2,048 instances per kind (61,440 live objects) behind handles in one table, exact kind lookup, wrong-type refusal, narrowed-right denial and exact teardown |
 | Handles | A default 65,536-slot table and a maximum 1,048,576-slot table filled to their exact populations, pinned through the epoch reader, closed and refilled with generation reuse exact, churned over tens of thousands of close/install cycles |
 | Channels | The maximum 65,536-message queue filled to the message count and 4 MiB payload bounds at once and drained in exact FIFO order; 64 maximum-size 65,536-byte messages exactly filling the payload budget with one-byte-over refusal moving nothing; the default 1,024-message queue filled and drained exactly; circular-buffer wraparound over 200,000 messages; varied-size framing at 8,192 messages |
 | Rings | Every power-of-two ring population from 64 through 65,536 filled and drained exactly; the maximum ring sustained full; index wraparound exact over 400,000 transfers |
