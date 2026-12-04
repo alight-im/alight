@@ -79,8 +79,8 @@ public func sealedStorageByteCount(payloadBytes: Int, contextBytes: Int) -> Int?
 /// string, the canonical digest of the boot measurements the data belongs
 /// to, or both. False when the key is not a usable sealing key, the nonce
 /// or output is the wrong length, the lengths do not fit the format or any
-/// input byte interval overlaps the output or the output overlaps the
-/// keyring's pinned backing. Every refusal writes nothing: the keyring's
+/// input byte interval overlaps the output or any input or output byte interval
+/// overlaps the keyring's pinned backing. Every refusal writes nothing: the keyring's
 /// write-nothing cryptographic body is produced first, after which the
 /// header and context copies are infallible.
 public func sealStorage(
@@ -123,7 +123,7 @@ public func sealStorage(
 ///
 /// Every refusal — a truncated or overlong blob, wrong magic, nonzero
 /// flags, length arithmetic that does not close, a context mismatch, an
-/// unusable key, overlapping input and output, output overlapping the
+/// unusable key, overlapping input and output, input or output overlapping the
 /// keyring's pinned backing or a tag that does not prove — writes no
 /// plaintext byte and answers false.
 public func unsealStorage(
