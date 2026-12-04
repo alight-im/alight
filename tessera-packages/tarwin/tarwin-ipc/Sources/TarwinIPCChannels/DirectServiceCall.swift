@@ -7,9 +7,16 @@ import TarwinObject
 public struct ServiceMessage {
   public let bytes: UnsafeRawBufferPointer
   public let names: UnsafeBufferPointer<UInt64>
-  public init(bytes: UnsafeRawBufferPointer, names: UnsafeBufferPointer<UInt64>) {
+  /// The user address of `bytes` when it is eligible for the §16.1
+  /// copy-on-write channel transfer. Nil means the channel path copies it.
+  public let copyOnWriteAddress: UInt64?
+  public init(
+    bytes: UnsafeRawBufferPointer, names: UnsafeBufferPointer<UInt64>,
+    copyOnWriteAddress: UInt64? = nil
+  ) {
     self.bytes = bytes
     self.names = names
+    self.copyOnWriteAddress = copyOnWriteAddress
   }
 
   func deliver(
@@ -252,17 +259,87 @@ public struct DirectServiceCall<CPU: DirectSwitchCPU & ~Copyable>: ~Copyable {
     retire: (UnsafePointer<ObjectHeader>) -> Void = { _ in },
     notify: (UnsafePointer<ObjectHeader>) -> Void = { _ in }
   ) -> Bool {
+    var transfers = NoServicePageTransfers()
     var parked: CPU.Receiver? = nil
     return reply(
       transaction: transaction, channel: &channel, now: now, cpu: &cpu, message: message,
-      sender: &sender, peer: peer, wait: false, parked: &parked, invalidate: invalidate,
-      retire: retire, notify: notify)
+      sender: &sender, peer: peer, transfers: &transfers, wait: false, parked: &parked,
+      invalidate: invalidate, retire: retire, notify: notify)
+  }
+
+  /// Transfer-aware `reply`: a large aligned reply that cannot use the
+  /// register path is committed through the channel's copy-on-write snapshot.
+  public mutating func reply<Transfers: ChannelPageTransfers & ~Copyable>(
+    transaction: UInt64, channel: inout ChannelPair, now: UInt64, cpu: inout CPU,
+    message: ServiceMessage, sender: inout HandleTable,
+    peer: UnsafeMutablePointer<HandleTable>?, transfers: inout Transfers,
+    invalidate: (UInt64) -> Void,
+    retire: (UnsafePointer<ObjectHeader>) -> Void = { _ in },
+    notify: (UnsafePointer<ObjectHeader>) -> Void = { _ in }
+  ) -> Bool {
+    var parked: CPU.Receiver? = nil
+    return reply(
+      transaction: transaction, channel: &channel, now: now, cpu: &cpu, message: message,
+      sender: &sender, peer: peer, transfers: &transfers, wait: false, parked: &parked,
+      invalidate: invalidate, retire: retire, notify: notify)
   }
 
   /// `reply`; with `wait` the server asks to be left waiting for its next
   /// request (IP-082). `parked` is then the receiver the scheduler parked
   /// it as, for the caller to publish under the service lock it holds, nil
   /// when the scheduler left the server schedulable.
+  /// Transfer-aware `reply` with `wait`.
+  public mutating func reply<Transfers: ChannelPageTransfers & ~Copyable>(
+    transaction: UInt64, channel: inout ChannelPair, now: UInt64, cpu: inout CPU,
+    message: ServiceMessage, sender: inout HandleTable,
+    peer: UnsafeMutablePointer<HandleTable>?, transfers: inout Transfers,
+    wait: Bool, parked: inout CPU.Receiver?,
+    invalidate: (UInt64) -> Void,
+    retire: (UnsafePointer<ObjectHeader>) -> Void = { _ in },
+    notify: (UnsafePointer<ObjectHeader>) -> Void = { _ in }
+  ) -> Bool {
+    parked = nil
+    guard let open = channel.serviceOpen(openService), open else { return false }
+    guard deadline == .max || now < deadline else { return false }
+    let areaMatches = peer.map { $0.pointee.owns(replyArea.table) } ?? !sender.owns(replyArea.table)
+    let free = peer.map { $0.pointee.freeCount } ?? replyArea.transitCapacity
+    let inline = areaMatches && message.bytes.count <= 128 && message.names.count <= 4
+      && message.bytes.count <= replyArea.bytes.count && message.names.count <= replyArea.names.count
+      && free >= message.names.count
+    var next = call
+    guard serviceReplyTransactionValid(message.bytes, transaction: transaction),
+      sender.owns(serverTable), next.reply(transaction, cpu.running, now)
+    else { return false }
+    if wait {
+      let ended = cpu.replyAndWaitResult(
+        loan, now: now,
+        deliver: {
+          publish(
+            message, inline: inline, areaMatches: areaMatches, channel: &channel,
+            sender: &sender, peer: peer, transfers: &transfers,
+            invalidate: invalidate, retire: retire, notify: notify)
+        })
+      switch ended {
+      case .failed: return false
+      case .replied: break
+      case .parked(let receiver): parked = receiver
+      }
+    } else {
+      guard
+        cpu.reply(
+          loan, now: now,
+          deliver: {
+            publish(
+              message, inline: inline, areaMatches: areaMatches, channel: &channel,
+              sender: &sender, peer: peer, transfers: &transfers,
+              invalidate: invalidate, retire: retire, notify: notify)
+          })
+      else { return false }
+    }
+    call = next
+    return true
+  }
+
   public mutating func reply(
     transaction: UInt64, channel: inout ChannelPair, now: UInt64, cpu: inout CPU,
     message: ServiceMessage, sender: inout HandleTable,
@@ -271,6 +348,7 @@ public struct DirectServiceCall<CPU: DirectSwitchCPU & ~Copyable>: ~Copyable {
     retire: (UnsafePointer<ObjectHeader>) -> Void = { _ in },
     notify: (UnsafePointer<ObjectHeader>) -> Void = { _ in }
   ) -> Bool {
+    var transfers = NoServicePageTransfers()
     parked = nil
     guard let open = channel.serviceOpen(openService), open else { return false }
     // Deadline and peer death have their own exactly-once owners. If either
@@ -293,7 +371,8 @@ public struct DirectServiceCall<CPU: DirectSwitchCPU & ~Copyable>: ~Copyable {
         deliver: {
           publish(
             message, inline: inline, areaMatches: areaMatches, channel: &channel,
-            sender: &sender, peer: peer, invalidate: invalidate, retire: retire, notify: notify)
+            sender: &sender, peer: peer, transfers: &transfers,
+            invalidate: invalidate, retire: retire, notify: notify)
         })
       switch ended {
       case .failed: return false
@@ -307,7 +386,8 @@ public struct DirectServiceCall<CPU: DirectSwitchCPU & ~Copyable>: ~Copyable {
           deliver: {
             publish(
               message, inline: inline, areaMatches: areaMatches, channel: &channel,
-              sender: &sender, peer: peer, invalidate: invalidate, retire: retire, notify: notify)
+              sender: &sender, peer: peer, transfers: &transfers,
+            invalidate: invalidate, retire: retire, notify: notify)
           })
       else { return false }
     }
@@ -317,9 +397,9 @@ public struct DirectServiceCall<CPU: DirectSwitchCPU & ~Copyable>: ~Copyable {
 
   /// Put the reply where its caller takes it: its message area, or its end
   /// of the channel.
-  private func publish(
+  private func publish<Transfers: ChannelPageTransfers & ~Copyable>(
     _ message: ServiceMessage, inline: Bool, areaMatches: Bool, channel: inout ChannelPair,
-    sender: inout HandleTable, peer: UnsafeMutablePointer<HandleTable>?,
+    sender: inout HandleTable, peer: UnsafeMutablePointer<HandleTable>?, transfers: inout Transfers,
     invalidate: (UInt64) -> Void, retire: (UnsafePointer<ObjectHeader>) -> Void,
     notify: (UnsafePointer<ObjectHeader>) -> Void
   ) -> Bool {
@@ -330,8 +410,8 @@ public struct DirectServiceCall<CPU: DirectSwitchCPU & ~Copyable>: ~Copyable {
       channel.canSend(
         from: serverEnd, byteCount: message.bytes.count, handleCount: message.names.count)
     else { return false }
-    return channel.send(
-      from: serverEnd, message.bytes, names: message.names, table: &sender,
+    return channel.sendServiceMessage(
+      from: serverEnd, message: message, transfers: &transfers, table: &sender,
       invalidate: invalidate, retire: retire, notify: notify) == .ok
   }
 

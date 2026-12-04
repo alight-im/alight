@@ -375,16 +375,36 @@ public struct ActiveServiceCalls<CPU: DirectSwitchCPU & ~Copyable>: ~Copyable {
     invalidate: (UInt64) -> Void, retire: (UnsafePointer<ObjectHeader>) -> Void,
     notify: (UnsafePointer<ObjectHeader>) -> Void
   ) -> TrackedServiceSubmission {
+    var transfers = NoServicePageTransfers()
+    return submitTracked(
+      service: service, pair: &pair, from: end, transaction: transaction, deadline: deadline,
+      now: now, cpu: &cpu, waiters: &waiters, message: message, replyTo: area,
+      sender: &sender, receiver: &receiver, transfers: &transfers,
+      invalidate: invalidate, retire: retire, notify: notify)
+  }
+
+  /// Transfer-aware `submitTracked`; its queued fallback is the §16.1
+  /// copy-on-write channel write when the message is eligible.
+  public mutating func submitTracked<Transfers: ChannelPageTransfers & ~Copyable>(
+    service: ServiceEnd, pair: inout ChannelPair, from end: ChannelEnd,
+    transaction: UInt64, deadline: UInt64, now: UInt64, cpu: inout CPU,
+    waiters: inout ServiceWaiters<CPU>, message: ServiceMessage, replyTo area: ServiceArea,
+    sender: inout HandleTable, receiver: inout HandleTable, transfers: inout Transfers,
+    invalidate: (UInt64) -> Void, retire: (UnsafePointer<ObjectHeader>) -> Void,
+    notify: (UnsafePointer<ObjectHeader>) -> Void
+  ) -> TrackedServiceSubmission {
     switch reserve(service: service, transaction: transaction) {
     case .invalid: return .invalid
     case .duplicate: return .duplicate
     case .noSpace: return .noSpace
     case .reserved(let reservation):
-      let submission = waiters.submitCall(
-        service: service, pair: &pair, from: end,
-        transaction: transaction, deadline: deadline, now: now, cpu: &cpu,
-        message: message, replyTo: area, sender: &sender, receiver: &receiver,
-        invalidate: invalidate, retire: retire, notify: notify)
+      let submission = withUnsafeMutablePointer(to: &receiver) { peer in
+        waiters.submitCall(
+          service: service, pair: &pair, from: end,
+          transaction: transaction, deadline: deadline, now: now, cpu: &cpu,
+          message: message, replyTo: area, sender: &sender, peer: peer,
+          transfers: &transfers, invalidate: invalidate, retire: retire, notify: notify)
+      }
       switch consume submission {
       case .direct(let call):
         install(call, reservation: reservation)
@@ -423,6 +443,23 @@ public struct ActiveServiceCalls<CPU: DirectSwitchCPU & ~Copyable>: ~Copyable {
     }
   }
 
+  /// Transfer-aware `reply` with the caller's table locked.
+  public mutating func reply<Transfers: ChannelPageTransfers & ~Copyable>(
+    service: ServiceEnd, transaction: UInt64, channel: inout ChannelPair,
+    now: UInt64, cpu: inout CPU, message: ServiceMessage,
+    sender: inout HandleTable, receiver: inout HandleTable, transfers: inout Transfers,
+    invalidate: (UInt64) -> Void,
+    retire: (UnsafePointer<ObjectHeader>) -> Void = { _ in },
+    notify: (UnsafePointer<ObjectHeader>) -> Void = { _ in }
+  ) -> ActiveServiceReply {
+    withUnsafeMutablePointer(to: &receiver) {
+      reply(
+        service: service, transaction: transaction, channel: &channel, now: now, cpu: &cpu,
+        message: message, sender: &sender, peer: $0, transfers: &transfers,
+        invalidate: invalidate, retire: retire, notify: notify)
+    }
+  }
+
   /// `reply` with the caller's table as `peer`, nil when its lock is not
   /// held (IP-065).
   public mutating func reply(
@@ -437,6 +474,64 @@ public struct ActiveServiceCalls<CPU: DirectSwitchCPU & ~Copyable>: ~Copyable {
       service: service, transaction: transaction, channel: &channel, now: now, cpu: &cpu,
       message: message, sender: &sender, peer: peer, wait: false, parked: &parked,
       invalidate: invalidate, retire: retire, notify: notify)
+  }
+
+  /// Transfer-aware `reply` with the caller's table as `peer`, nil when its
+  /// lock is not held.
+  public mutating func reply<Transfers: ChannelPageTransfers & ~Copyable>(
+    service: ServiceEnd, transaction: UInt64, channel: inout ChannelPair,
+    now: UInt64, cpu: inout CPU, message: ServiceMessage,
+    sender: inout HandleTable, peer: UnsafeMutablePointer<HandleTable>?, transfers: inout Transfers,
+    invalidate: (UInt64) -> Void,
+    retire: (UnsafePointer<ObjectHeader>) -> Void = { _ in },
+    notify: (UnsafePointer<ObjectHeader>) -> Void = { _ in }
+  ) -> ActiveServiceReply {
+    var parked: CPU.Receiver? = nil
+    return reply(
+      service: service, transaction: transaction, channel: &channel, now: now, cpu: &cpu,
+      message: message, sender: &sender, peer: peer, transfers: &transfers,
+      wait: false, parked: &parked, invalidate: invalidate, retire: retire, notify: notify)
+  }
+
+  /// Transfer-aware `reply` with `wait`; a large aligned reply that takes
+  /// the channel path uses the §16.1 copy-on-write snapshot.
+  public mutating func reply<Transfers: ChannelPageTransfers & ~Copyable>(
+    service: ServiceEnd, transaction: UInt64, channel: inout ChannelPair,
+    now: UInt64, cpu: inout CPU, message: ServiceMessage,
+    sender: inout HandleTable, peer: UnsafeMutablePointer<HandleTable>?, transfers: inout Transfers,
+    wait: Bool, parked: inout CPU.Receiver?, invalidate: (UInt64) -> Void,
+    retire: (UnsafePointer<ObjectHeader>) -> Void = { _ in },
+    notify: (UnsafePointer<ObjectHeader>) -> Void = { _ in }
+  ) -> ActiveServiceReply {
+    parked = nil
+    guard service.bound(to: channel), transaction != 0,
+      let index = indexOf(service: service.service, transaction: transaction),
+      slots[index].call != nil
+    else { return .notFound }
+    let blocked =
+      if let peer {
+        slots[index].call!.replyWouldBlock(
+          transaction: transaction, channel: channel, now: now, cpu: &cpu,
+          message: message, sender: sender, receiver: peer.pointee)
+      } else {
+        slots[index].call!.replyWouldBlock(
+          transaction: transaction, channel: channel, now: now, cpu: &cpu,
+          message: message, sender: sender)
+      }
+    if blocked { return .wouldBlock }
+    let delivered = slots[index].call!.reply(
+      transaction: transaction, channel: &channel, now: now, cpu: &cpu,
+      message: message, sender: &sender, peer: peer, transfers: &transfers,
+      wait: wait, parked: &parked, invalidate: invalidate, retire: retire, notify: notify)
+    guard let state = slots[index].call?.state else { return .inconsistent }
+    if delivered {
+      clear(index)
+      return .replied
+    }
+    if !Self.live(state) {
+      clear(index)
+    }
+    return state == .serving ? .rejected : .notFound
   }
 
   /// `reply`; with `wait` the server asks to be left waiting for its next

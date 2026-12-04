@@ -5,6 +5,21 @@ import TarwinObject
 import TarwinSched
 import TarwinSync
 
+/// Copy-only transfer owner for the compatibility forms of the service-call
+/// operations. Its zero page size makes every payload ineligible for §16.1
+/// copy-on-write transfer, exactly as before the production composition wired
+/// the memory manager through.
+private struct KernelNoServicePageTransfers: ChannelPageTransfers {
+  var pageSize: UInt64 { 0 }
+  mutating func captureCopyOnWrite(address: UInt64, byteCount: Int) -> ChannelCaptureResult {
+    .internalFailure
+  }
+  mutating func readCopyOnWrite(
+    _ token: UInt64, byteCount: Int, into output: UnsafeMutableRawBufferPointer
+  ) -> Bool { false }
+  mutating func releaseCopyOnWrite(_ token: UInt64) {}
+}
+
 /// What one binding still owes other CPUs: a receiver to wake for a queued
 /// request, or its teardown after an end of its channel closed. A binding's
 /// work is addressed to one CPU at a time and passed on when that CPU has
@@ -352,6 +367,29 @@ public struct KernelServiceSpace<CPU: DirectSwitchCPU & ~Copyable>: ~Copyable, @
     graph: inout WaitPropagation, baseClass: (UInt64) -> UInt8?,
     apply: (UInt64, UInt8) -> Bool, notify: (UnsafePointer<ObjectHeader>) -> Void
   ) -> KernelServiceReceive {
+    var transfers = KernelNoServicePageTransfers()
+    return receive(
+      endpoint: endpoint, pair: &pair, server: server, bytes: bytes, names: names,
+      size: size, table: &table, areaBytes: areaBytes, areaNames: areaNames,
+      areaTransit: areaTransit, transfers: &transfers, cpu: &cpu, on: index, now: now,
+      graph: &graph, baseClass: baseClass, apply: apply, notify: notify)
+  }
+
+  /// Transfer-aware `receive`, able to dequeue service requests committed as
+  /// §16.1 copy-on-write snapshots.
+  @_semantics("tarwin.context.any")
+  public func receive<Transfers: ChannelPageTransfers & ~Copyable>(
+    endpoint: UnsafePointer<ObjectHeader>, pair: inout ChannelPair, server: UInt64,
+    bytes: UnsafeMutableRawBufferPointer, names: UnsafeMutableBufferPointer<UInt64>,
+    size: UnsafeMutablePointer<ChannelSize>, table: inout HandleTable,
+    areaBytes: UnsafeMutableRawBufferPointer? = nil,
+    areaNames: UnsafeMutableBufferPointer<UInt64>? = nil,
+    areaTransit: UnsafeMutableBufferPointer<ObjectGrant>? = nil,
+    transfers: inout Transfers,
+    cpu: inout CPU, on index: UInt32, now: UInt64,
+    graph: inout WaitPropagation, baseClass: (UInt64) -> UInt8?,
+    apply: (UInt64, UInt8) -> Bool, notify: (UnsafePointer<ObjectHeader>) -> Void
+  ) -> KernelServiceReceive {
     guard let end = unsafe pair.end(of: endpoint) else { return .failed(.invalidArgument) }
     lock.lock()
     defer { lock.unlock() }
@@ -362,7 +400,7 @@ public struct KernelServiceSpace<CPU: DirectSwitchCPU & ~Copyable>: ~Copyable, @
     if pair.peek(at: end) != nil {
       let result = unsafe ServiceQueuedReceiver.receive(
         service: service, pair: &pair, into: bytes, names: names, table: &table,
-        size: &size.pointee, notify: notify)
+        size: &size.pointee, transfers: &transfers, notify: notify)
       switch result {
       case .received(let transaction):
         // Not waiting: the request came from an asynchronous call.
@@ -447,6 +485,25 @@ public struct KernelServiceSpace<CPU: DirectSwitchCPU & ~Copyable>: ~Copyable, @
     invalidate: (UInt64) -> Void, retire: (UnsafePointer<ObjectHeader>) -> Void,
     notify: (UnsafePointer<ObjectHeader>) -> Void
   ) -> KernelServiceStart {
+    var transfers = KernelNoServicePageTransfers()
+    return startCall(
+      pair: &pair, from: end, caller: caller, deadline: deadline, message: message,
+      output: output, sender: &sender, peer: peer, transfers: &transfers, direct: direct,
+      cpu: &cpu, on: index, now: now, invalidate: invalidate, retire: retire, notify: notify)
+  }
+
+  /// Transfer-aware `startCall`; a queued request whose large payload is
+  /// page-aligned uses the channel's §16.1 copy-on-write snapshot.
+  @_semantics("tarwin.context.any")
+  public func startCall<Transfers: ChannelPageTransfers & ~Copyable>(
+    pair: inout ChannelPair, from end: ChannelEnd, caller: UInt64, deadline: UInt64,
+    message: ServiceMessage, output: BlockingCallOutput,
+    sender: inout HandleTable, peer: UnsafeMutablePointer<HandleTable>?,
+    transfers: inout Transfers, direct: Bool = true,
+    cpu: inout CPU, on index: UInt32, now: UInt64,
+    invalidate: (UInt64) -> Void, retire: (UnsafePointer<ObjectHeader>) -> Void,
+    notify: (UnsafePointer<ObjectHeader>) -> Void
+  ) -> KernelServiceStart {
     let serverEnd: ChannelEnd = end == .a ? .b : .a
     let endpoint = unsafe pair.header(of: serverEnd)
     lock.lock()
@@ -464,8 +521,8 @@ public struct KernelServiceSpace<CPU: DirectSwitchCPU & ~Copyable>: ~Copyable, @
       cpu: &cpu, on: index, waiters: &locals[Int(index)].waiters,
       active: &locals[Int(index)].active, parking: &tables.pointee.parking,
       queued: &tables.pointee.queued, message: message, output: output,
-      sender: &sender, peer: peer, invalidate: invalidate, retire: retire,
-      notify: notify, direct: switchable)
+      sender: &sender, peer: peer, transfers: &transfers, invalidate: invalidate,
+      retire: retire, notify: notify, direct: switchable)
     switch start {
     case .switched:
       guard unsafe tables.pointee.serving.park(service: service.service, cpu: index) else {
@@ -565,6 +622,25 @@ public struct KernelServiceSpace<CPU: DirectSwitchCPU & ~Copyable>: ~Copyable, @
     invalidate: (UInt64) -> Void, retire: (UnsafePointer<ObjectHeader>) -> Void,
     notify: (UnsafePointer<ObjectHeader>) -> Void
   ) -> KernelServiceReply {
+    var transfers = KernelNoServicePageTransfers()
+    return reply(
+      endpoint: endpoint, pair: &pair, transaction: transaction, message: message,
+      sender: &sender, receiver: receiver, transfers: &transfers, wait: wait,
+      cpu: &cpu, on: index, now: now, invalidate: invalidate, retire: retire, notify: notify)
+  }
+
+  /// Transfer-aware `reply`; a queued reply whose large payload is
+  /// page-aligned uses the channel's §16.1 copy-on-write snapshot.
+  @_semantics("tarwin.context.any")
+  public func reply<Transfers: ChannelPageTransfers & ~Copyable>(
+    endpoint: UnsafePointer<ObjectHeader>, pair: inout ChannelPair, transaction: UInt64,
+    message: ServiceMessage, sender: inout HandleTable,
+    receiver: UnsafeMutablePointer<HandleTable>?, transfers: inout Transfers,
+    wait: KernelServiceWait? = nil,
+    cpu: inout CPU, on index: UInt32, now: UInt64,
+    invalidate: (UInt64) -> Void, retire: (UnsafePointer<ObjectHeader>) -> Void,
+    notify: (UnsafePointer<ObjectHeader>) -> Void
+  ) -> KernelServiceReply {
     guard let end = unsafe pair.end(of: endpoint) else { return .failed(.invalidArgument) }
     lock.lock()
     defer { lock.unlock() }
@@ -591,7 +667,8 @@ public struct KernelServiceSpace<CPU: DirectSwitchCPU & ~Copyable>: ~Copyable, @
       var parked: CPU.Receiver? = nil
       let result = unsafe locals[Int(index)].active.reply(
         service: service, transaction: transaction, channel: &pair, now: now, cpu: &cpu,
-        message: message, sender: &sender, peer: receiver, wait: area != nil, parked: &parked,
+        message: message, sender: &sender, peer: receiver, transfers: &transfers,
+        wait: area != nil, parked: &parked,
         invalidate: invalidate, retire: retire, notify: notify)
       switch result {
       case .replied:
@@ -610,7 +687,8 @@ public struct KernelServiceSpace<CPU: DirectSwitchCPU & ~Copyable>: ~Copyable, @
     }
     let result = unsafe BlockingChannelCall<CPU>.replyQueued(
       service: service, transaction: transaction, pair: &pair, queued: tables.pointee.queued,
-      message: message, sender: &sender, invalidate: invalidate, retire: retire, notify: notify)
+      message: message, sender: &sender, transfers: &transfers,
+      invalidate: invalidate, retire: retire, notify: notify)
     switch result {
     case .delivered(let caller): return .queued(caller: caller)
     case .notWaiting: return .notFound

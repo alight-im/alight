@@ -329,11 +329,29 @@ extension ServiceWaiters where CPU: ~Copyable {
     retire: (UnsafePointer<ObjectHeader>) -> Void, notify: (UnsafePointer<ObjectHeader>) -> Void,
     parking: inout ServiceParking, on cpuIndex: UInt32, direct: Bool = true
   ) -> ServiceRoutedSubmission<CPU> {
+    var transfers = NoServicePageTransfers()
+    return submitCall(
+      service: service, pair: &pair, from: end, transaction: transaction, deadline: deadline,
+      now: now, cpu: &cpu, message: message, replyTo: area, sender: &sender, peer: peer,
+      transfers: &transfers, invalidate: invalidate, retire: retire, notify: notify,
+      parking: &parking, on: cpuIndex, direct: direct)
+  }
+
+  /// Transfer-aware multiprocessor `submitCall`.
+  public mutating func submitCall<Transfers: ChannelPageTransfers & ~Copyable>(
+    service: ServiceEnd, pair: inout ChannelPair, from end: ChannelEnd,
+    transaction: UInt64, deadline: UInt64, now: UInt64, cpu: inout CPU,
+    message: ServiceMessage, replyTo area: ServiceArea, sender: inout HandleTable,
+    peer: UnsafeMutablePointer<HandleTable>?, transfers: inout Transfers,
+    invalidate: (UInt64) -> Void,
+    retire: (UnsafePointer<ObjectHeader>) -> Void, notify: (UnsafePointer<ObjectHeader>) -> Void,
+    parking: inout ServiceParking, on cpuIndex: UInt32, direct: Bool = true
+  ) -> ServiceRoutedSubmission<CPU> {
     let before = count
     let submission = submitCall(
       service: service, pair: &pair, from: end, transaction: transaction, deadline: deadline,
       now: now, cpu: &cpu, message: message, replyTo: area, sender: &sender,
-      peer: peer, invalidate: invalidate, retire: retire, notify: notify,
+      peer: peer, transfers: &transfers, invalidate: invalidate, retire: retire, notify: notify,
       direct: direct)
     switch consume submission {
     case .direct(let call):
@@ -410,6 +428,25 @@ extension ActiveServiceCalls where CPU: ~Copyable {
     notify: (UnsafePointer<ObjectHeader>) -> Void,
     parking: inout ServiceParking, on cpuIndex: UInt32, direct: Bool = true
   ) -> (TrackedServiceSubmission, ServiceQueuedWake) {
+    var transfers = NoServicePageTransfers()
+    return submitTracked(
+      service: service, pair: &pair, from: end, transaction: transaction, deadline: deadline,
+      now: now, cpu: &cpu, waiters: &waiters, message: message, replyTo: area,
+      sender: &sender, peer: peer, transfers: &transfers,
+      invalidate: invalidate, retire: retire, notify: notify,
+      parking: &parking, on: cpuIndex, direct: direct)
+  }
+
+  /// Transfer-aware multiprocessor `submitTracked`.
+  public mutating func submitTracked<Transfers: ChannelPageTransfers & ~Copyable>(
+    service: ServiceEnd, pair: inout ChannelPair, from end: ChannelEnd,
+    transaction: UInt64, deadline: UInt64, now: UInt64, cpu: inout CPU,
+    waiters: inout ServiceWaiters<CPU>, message: ServiceMessage, replyTo area: ServiceArea,
+    sender: inout HandleTable, peer: UnsafeMutablePointer<HandleTable>?, transfers: inout Transfers,
+    invalidate: (UInt64) -> Void, retire: (UnsafePointer<ObjectHeader>) -> Void,
+    notify: (UnsafePointer<ObjectHeader>) -> Void,
+    parking: inout ServiceParking, on cpuIndex: UInt32, direct: Bool = true
+  ) -> (TrackedServiceSubmission, ServiceQueuedWake) {
     switch reserve(service: service, transaction: transaction) {
     case .invalid: return (.invalid, .none)
     case .duplicate: return (.duplicate, .none)
@@ -419,7 +456,7 @@ extension ActiveServiceCalls where CPU: ~Copyable {
         service: service, pair: &pair, from: end,
         transaction: transaction, deadline: deadline, now: now, cpu: &cpu,
         message: message, replyTo: area, sender: &sender, peer: peer,
-        invalidate: invalidate, retire: retire, notify: notify,
+        transfers: &transfers, invalidate: invalidate, retire: retire, notify: notify,
         parking: &parking, on: cpuIndex, direct: direct)
       switch consume submission {
       case .direct(let call):

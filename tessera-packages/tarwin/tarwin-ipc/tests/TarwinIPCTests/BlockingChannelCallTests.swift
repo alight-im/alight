@@ -16,6 +16,40 @@ import XCTest
 private let serverThread: UInt64 = 1
 private let clientThread: UInt64 = 2
 
+/// Snapshot owner used to observe whether a service message took the §16.1
+/// copy-on-write path. It copies the host allocation once at capture, as a
+/// memory manager snapshot would keep the pages stable.
+private struct ServiceSnapshotTransfers: ChannelPageTransfers {
+  var pageSize: UInt64 = 4096
+  var next: UInt64 = 1
+  var snapshots: [UInt64: [UInt8]] = [:]
+  var released: [UInt64] = []
+  var captured: [(address: UInt64, byteCount: Int)] = []
+
+  mutating func captureCopyOnWrite(address: UInt64, byteCount: Int) -> ChannelCaptureResult {
+    guard let base = UnsafeRawPointer(bitPattern: UInt(address)) else { return .invalidUser }
+    let token = next
+    next += 1
+    snapshots[token] = Array(UnsafeRawBufferPointer(start: base, count: byteCount))
+    captured.append((address: address, byteCount: byteCount))
+    return .captured(token)
+  }
+
+  mutating func readCopyOnWrite(
+    _ token: UInt64, byteCount: Int, into output: UnsafeMutableRawBufferPointer
+  ) -> Bool {
+    guard let snapshot = snapshots[token], snapshot.count == byteCount, output.count >= byteCount
+    else { return false }
+    for index in 0..<byteCount { output[index] = snapshot[index] }
+    return true
+  }
+
+  mutating func releaseCopyOnWrite(_ token: UInt64) {
+    snapshots.removeValue(forKey: token)
+    released.append(token)
+  }
+}
+
 /// A one-CPU kernel around the real tables: a client process holding end A,
 /// a server process holding end B with a Service bound to it, and the
 /// scheduler harness. It is the `BlockingChannelCallCaller` a kernel
@@ -26,13 +60,14 @@ private final class Kernel: BlockingChannelCallCaller {
   let clientCells = UnsafeMutableBufferPointer<HandleCell>.allocate(capacity: 8)
   let serverCells = UnsafeMutableBufferPointer<HandleCell>.allocate(capacity: 8)
   let lengths = UnsafeMutableBufferPointer<ChannelSize>.allocate(capacity: 8)
-  let payload = UnsafeMutableRawBufferPointer.allocate(byteCount: 4096, alignment: 8)
+  let payload = UnsafeMutableRawBufferPointer.allocate(byteCount: 32 * 1024, alignment: 8)
   let grants = UnsafeMutableBufferPointer<ObjectGrant>.allocate(capacity: 8 * 64)
-  let serverBytes = UnsafeMutableRawBufferPointer.allocate(byteCount: 1024, alignment: 8)
+  let serverBytes = UnsafeMutableRawBufferPointer.allocate(byteCount: 17 * 1024, alignment: 8)
   let serverNames = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: 8)
   let sizes = UnsafeMutableBufferPointer<ChannelSize>.allocate(capacity: 2)
-  let response = UnsafeMutableRawBufferPointer.allocate(byteCount: 1024, alignment: 8)
+  let response = UnsafeMutableRawBufferPointer.allocate(byteCount: 17 * 1024, alignment: 8)
   let responseNames = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: 8)
+  let transferSlots = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: 8)
   let waiterSlots = UnsafeMutableBufferPointer<ServiceWaiterSlot<DirectSwitchHarness>>.allocate(
     capacity: 2)
   let activeSlots = UnsafeMutableBufferPointer<ActiveServiceCallSlot<DirectSwitchHarness>>
@@ -52,6 +87,8 @@ private final class Kernel: BlockingChannelCallCaller {
   var parking: ServiceParking
   var queued: QueuedServiceWaits
   var graph: WaitPropagation
+  var transfers = ServiceSnapshotTransfers()
+  let largeChannels: Bool
 
   var now: UInt64 = 10
   var denied: UInt32 = 0
@@ -66,7 +103,8 @@ private final class Kernel: BlockingChannelCallCaller {
   /// meanwhile, and why the caller runs again.
   var script: [(Kernel) -> BlockingCallWake] = []
 
-  init(queuedCapacity: Int = 4) {
+  init(queuedCapacity: Int = 4, largeChannels: Bool = false) {
+    self.largeChannels = largeChannels
     for index in 0..<2 {
       (heads + index).initialize(
         to: ObjectHeader(
@@ -76,6 +114,7 @@ private final class Kernel: BlockingChannelCallCaller {
       to: ObjectHeader(
         source: KoidSource(), ownerJob: 1, kind: TarwinKind.service, maximumRights: 0)!)
     lengths.initialize(repeating: ChannelSize())
+    transferSlots.initialize(repeating: 0)
     serverNames.initialize(repeating: 0)
     responseNames.initialize(repeating: 0)
     sizes.initialize(repeating: ChannelSize())
@@ -86,11 +125,16 @@ private final class Kernel: BlockingChannelCallCaller {
     let lengths = self.lengths
     let payload = self.payload
     let grants = self.grants
+    let transferSlots = self.transferSlots
+    let large = largeChannels
     func queue(_ index: Int) -> ChannelQueue {
-      ChannelQueue(
+      let quantum = large ? 16 * 1024 : 2048
+      return ChannelQueue(
         lengths: .init(start: lengths.baseAddress! + index * 4, count: 4),
-        bytes: .init(start: payload.baseAddress! + index * 2048, count: 2048),
-        grants: .init(start: grants.baseAddress! + index * 256, count: 256))!
+        bytes: .init(start: payload.baseAddress! + index * quantum, count: quantum),
+        grants: .init(start: grants.baseAddress! + index * 256, count: 256),
+        transfers: large
+          ? .init(start: transferSlots.baseAddress! + index * 4, count: 4) : nil)!
     }
     pair = ChannelPair(a: .init(heads), b: .init(heads + 1), toA: queue(0), toB: queue(1))!
     waiterSlots.initialize(repeating: ServiceWaiterSlot())
@@ -113,8 +157,10 @@ private final class Kernel: BlockingChannelCallCaller {
   }
 
   deinit {
-    pair.close(.a, retire: { _ in XCTFail() }, notify: { _ in })
-    if !serverClosed { pair.close(.b, retire: { _ in XCTFail() }, notify: { _ in }) }
+    pair.close(.a, transfers: &transfers, retire: { _ in XCTFail() }, notify: { _ in })
+    if !serverClosed {
+      pair.close(.b, transfers: &transfers, retire: { _ in XCTFail() }, notify: { _ in })
+    }
     client.drain { _ in XCTFail() }
     server.drain { _ in XCTFail() }
     for index in 0..<3 { XCTAssertEqual((heads + index).pointee.release(), .destroy) }
@@ -125,6 +171,8 @@ private final class Kernel: BlockingChannelCallCaller {
     serverCells.deinitialize()
     serverCells.deallocate()
     lengths.deallocate()
+    transferSlots.deinitialize()
+    transferSlots.deallocate()
     payload.deallocate()
     grants.deallocate()
     serverBytes.deallocate()
@@ -169,10 +217,14 @@ private final class Kernel: BlockingChannelCallCaller {
   }
 
   func replyDirect(_ transaction: UInt64, byteCount: Int = 64, fill: UInt8 = 7) -> ActiveServiceReply {
+    replyDirectMessage(wireReplyMessage(transaction, byteCount: byteCount, fill: fill), transaction)
+  }
+
+  func replyDirectMessage(_ message: ServiceMessage, _ transaction: UInt64) -> ActiveServiceReply {
     active.reply(
       service: service, transaction: transaction, channel: &pair, now: now, cpu: &cpu,
-      message: wireReplyMessage(transaction, byteCount: byteCount, fill: fill),
-      sender: &server, receiver: &client, invalidate: { _ in XCTFail() })
+      message: message, sender: &server, receiver: &client, transfers: &transfers,
+      invalidate: { _ in XCTFail() })
   }
 
   /// Service.receive finding a request in the queue; the server thread now
@@ -182,7 +234,7 @@ private final class Kernel: BlockingChannelCallCaller {
     guard
       case .received(let transaction) = ServiceQueuedReceiver.receive(
         service: service, pair: &pair, into: serverBytes, names: serverNames, table: &server,
-        size: &size, notify: { _ in })
+        size: &size, transfers: &transfers, notify: { _ in })
     else { return nil }
     _ = queued.serve(
       service: service.service, transaction: transaction, server: serverThread, graph: &graph,
@@ -198,8 +250,8 @@ private final class Kernel: BlockingChannelCallCaller {
     BlockingChannelCall<DirectSwitchHarness>.replyQueued(
       service: service, transaction: transaction, pair: &pair, queued: queued,
       message: wireReplyMessage(transaction, byteCount: byteCount, fill: fill),
-      sender: &server, invalidate: { _ in XCTFail() }, retire: { _ in XCTFail() },
-      notify: { _ in })
+      sender: &server, transfers: &transfers, invalidate: { _ in XCTFail() },
+      retire: { _ in XCTFail() }, notify: { _ in })
   }
 
   /// An ordinary channel write from the server end: an event.
@@ -245,16 +297,21 @@ private final class Kernel: BlockingChannelCallCaller {
     channel: UInt64, parameters: ChannelCallParameters, deadline: UInt64
   ) -> BlockingCallStart {
     touchedMemory = true
+    let requestByteCount = parameters.requestByteCount <= UInt64(Int.max)
+      ? Int(parameters.requestByteCount) : 0
+    let copyOnWriteAddress = channelCopyOnWriteEligible(
+      address: parameters.requestAddress, byteCount: requestByteCount,
+      pageSize: transfers.pageSize) ? parameters.requestAddress : nil
     let message = ServiceMessage(
       bytes: .init(
         start: UnsafeRawPointer(bitPattern: UInt(parameters.requestAddress)),
         count: Int(parameters.requestByteCount)),
-      names: .init(start: nil, count: 0))
+      names: .init(start: nil, count: 0), copyOnWriteAddress: copyOnWriteAddress)
     return BlockingChannelCall.start(
       service: service, pair: &pair, from: .a, caller: clientThread, deadline: deadline,
       now: now, cpu: &cpu, on: 0, waiters: &waiters, active: &active, parking: &parking,
       queued: &queued, message: message, output: output(parameters),
-      sender: &client, receiver: &server,
+      sender: &client, receiver: &server, transfers: &transfers,
       invalidate: { _ in XCTFail() }, retire: { _ in XCTFail() }, notify: { _ in })
   }
 
@@ -269,7 +326,8 @@ private final class Kernel: BlockingChannelCallCaller {
   func collectCall(_ wait: BlockingCallWait) -> BlockingCallCollect {
     BlockingChannelCall<DirectSwitchHarness>.collect(
       pair: &pair, at: .a, transaction: wait.transaction, deadline: wait.deadline, now: now,
-      donated: wait.donated, output: output(wait.parameters), table: &client, notify: { _ in })
+      donated: wait.donated, output: output(wait.parameters), table: &client,
+      transfers: &transfers, notify: { _ in })
   }
 
   func endCall(_ wait: BlockingCallWait) {
@@ -360,6 +418,58 @@ final class BlockingChannelCallTests: XCTestCase {
     XCTAssertEqual(kernel.ended, 1)
   }
 
+  func testQueuedLargeAlignedCallAndReplyUseCopyOnWriteSnapshots() {
+    let kernel = Kernel(largeChannels: true)
+    kernel.runClient()
+    let requestPage = UnsafeMutableRawBufferPointer.allocate(byteCount: 16 * 1024, alignment: 4096)
+    let replyPage = UnsafeMutableRawBufferPointer.allocate(byteCount: 16 * 1024, alignment: 4096)
+    defer {
+      requestPage.deallocate()
+      replyPage.deallocate()
+    }
+    requestPage.copyMemory(from: wireRequestMessage(61, byteCount: 16 * 1024, fill: 3).bytes)
+    replyPage.copyMemory(from: wireReplyMessage(61, byteCount: 16 * 1024, fill: 9).bytes)
+    let emptyNames = UnsafeBufferPointer<UInt64>(start: nil, count: 0)
+    let requestAddress = UInt64(UInt(bitPattern: requestPage.baseAddress!))
+    let replyAddress = UInt64(UInt(bitPattern: replyPage.baseAddress!))
+    let request = ServiceMessage(
+      bytes: UnsafeRawBufferPointer(requestPage), names: emptyNames,
+      copyOnWriteAddress: requestAddress)
+    let reply = ServiceMessage(
+      bytes: UnsafeRawBufferPointer(replyPage), names: emptyNames,
+      copyOnWriteAddress: replyAddress)
+    kernel.script = [
+      { kernel in
+        XCTAssertEqual(kernel.transfers.captured.count, 1)
+        XCTAssertEqual(kernel.transfers.captured[0].address, requestAddress)
+        XCTAssertEqual(kernel.pair.peek(at: .b)?.bytes, 16 * 1024)
+        XCTAssertEqual(kernel.receiveQueued(), 61)
+        XCTAssertEqual(kernel.transfers.released.count, 1)
+        XCTAssertEqual(Array(kernel.serverBytes[24..<64]), Array(request.bytes[24..<64]))
+        XCTAssertEqual(
+          BlockingChannelCall<DirectSwitchHarness>.replyQueued(
+            service: kernel.service, transaction: 61, pair: &kernel.pair,
+            queued: kernel.queued, message: reply, sender: &kernel.server,
+            transfers: &kernel.transfers,
+            invalidate: { _ in XCTFail() }, retire: { _ in XCTFail() }, notify: { _ in }),
+          .delivered(caller: clientThread))
+        XCTAssertEqual(kernel.transfers.captured.count, 2)
+        XCTAssertEqual(kernel.transfers.captured[1].address, replyAddress)
+        return .resumed
+      }
+    ]
+    let result = kernel.call(request, responseCapacity: 17 * 1024)
+    XCTAssertEqual(result.status, 0)
+    XCTAssertEqual(result.first, 16 * 1024)
+    XCTAssertEqual(kernel.responseBytes(16 * 1024), Array(reply.bytes))
+    XCTAssertEqual(kernel.transfers.captured.count, 2)
+    XCTAssertEqual(kernel.transfers.released.count, 2)
+    XCTAssertTrue(kernel.transfers.snapshots.isEmpty)
+    XCTAssertNil(kernel.pair.peek(at: .a))
+    XCTAssertEqual(kernel.queued.count, 0)
+    XCTAssertEqual(kernel.ended, 1)
+  }
+
   func testRequestTooLargeForTheRegisterPathUsesTheChannelEvenWithAServerParked() {
     let kernel = Kernel()
     kernel.parkServer()
@@ -393,6 +503,37 @@ final class BlockingChannelCallTests: XCTestCase {
     XCTAssertEqual(result.first, 200)
     XCTAssertEqual(
       kernel.responseBytes(200), bytes(of: wireReplyMessage(44, byteCount: 200, fill: 7)))
+    XCTAssertNil(kernel.pair.peek(at: .a))
+    XCTAssertEqual(kernel.active.count, 0)
+  }
+
+  func testLargeAlignedReplyToADirectCallUsesCopyOnWriteSnapshot() {
+    let kernel = Kernel(largeChannels: true)
+    kernel.parkServer()
+    let replyPage = UnsafeMutableRawBufferPointer.allocate(byteCount: 16 * 1024, alignment: 4096)
+    defer { replyPage.deallocate() }
+    replyPage.copyMemory(from: wireReplyMessage(60, byteCount: 16 * 1024, fill: 7).bytes)
+    let replyAddress = UInt64(UInt(bitPattern: replyPage.baseAddress!))
+    let reply = ServiceMessage(
+      bytes: UnsafeRawBufferPointer(replyPage),
+      names: UnsafeBufferPointer<UInt64>(start: nil, count: 0),
+      copyOnWriteAddress: replyAddress)
+    kernel.script = [
+      { kernel in
+        XCTAssertEqual(kernel.cpu.running, serverThread)
+        XCTAssertEqual(kernel.replyDirectMessage(reply, 60), .replied)
+        XCTAssertEqual(kernel.cpu.running, clientThread)
+        XCTAssertEqual(kernel.transfers.captured.count, 1)
+        XCTAssertEqual(kernel.transfers.captured[0].address, replyAddress)
+        return .resumed
+      }
+    ]
+    let result = kernel.call(wireRequestMessage(60, byteCount: 64), responseCapacity: 17 * 1024)
+    XCTAssertEqual(result.status, 0)
+    XCTAssertEqual(result.first, 16 * 1024)
+    XCTAssertEqual(kernel.responseBytes(16 * 1024), Array(reply.bytes))
+    XCTAssertEqual(kernel.transfers.released.count, 1)
+    XCTAssertTrue(kernel.transfers.snapshots.isEmpty)
     XCTAssertNil(kernel.pair.peek(at: .a))
     XCTAssertEqual(kernel.active.count, 0)
   }
