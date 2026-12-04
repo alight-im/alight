@@ -122,6 +122,19 @@ final class ModuleDependencyPlanTests: XCTestCase {
     XCTAssertEqual(planned.edges[0], LoaderDependencyEdge(dependent: 0, dependency: 1))
   }
 
+  func testRepetitionSuppressionDoesNotCrossDependents() {
+    let planned = planGraph([
+      ("", [("A", "object"), ("B", "first"), ("B", "second")], false),
+      ("A", [("B", "object")], false),
+      ("B", [], false),
+    ], edgeCapacity: 3)
+    XCTAssertEqual(planned.result, .planned(edgeCount: 3))
+    XCTAssertEqual(planned.order.map(\.image), [2, 1, 0])
+    XCTAssertEqual(planned.edges[0], LoaderDependencyEdge(dependent: 0, dependency: 1))
+    XCTAssertEqual(planned.edges[1], LoaderDependencyEdge(dependent: 0, dependency: 2))
+    XCTAssertEqual(planned.edges[2], LoaderDependencyEdge(dependent: 1, dependency: 2))
+  }
+
   func testSelfImportIsADependencyCycle() {
     let planned = planGraph([
       ("A", [("A", "object")], false)
@@ -245,5 +258,104 @@ final class ModuleDependencyPlanTests: XCTestCase {
         XCTAssertLessThan(late, early * 4 + .milliseconds(50))
       }
     }
+  }
+
+  func testDependencyExtractionCostPerImageDoesNotGrowWithClosureSize() {
+    // Import extraction may use the planner's indegree scratch to suppress
+    // repeated dependency edges, but it may not re-zero a closure-sized bitset
+    // for every image: that would make even an edgeless closure cost images²/32.
+    // Measure the same edgeless shape at two sizes and normalize by image. The
+    // exact result is checked in every round; a plan that drops an image is a
+    // failure of the evidence, not a fast measurement.
+    func measurement(imageCount: Int, repetitions: Int) -> Double? {
+      var sections: [[UInt8]] = []
+      var names: [[UInt8]] = []
+      for image in 0..<imageCount {
+        names.append(Array(String(format: "%08x", image).utf8))
+        sections.append(tld1(imports: []))
+      }
+      var sectionBytes: [UInt8] = []
+      var sectionRanges: [Range<Int>] = []
+      for section in sections {
+        let start = sectionBytes.count
+        sectionBytes += section
+        sectionRanges.append(start..<sectionBytes.count)
+      }
+      var nameBytes: [UInt8] = []
+      var nameRanges: [Range<Int>] = []
+      for name in names {
+        let start = nameBytes.count
+        nameBytes += name
+        nameRanges.append(start..<nameBytes.count)
+      }
+      var perImageNanos: Double?
+      sectionBytes.withUnsafeBytes { sectionStorage in
+        nameBytes.withUnsafeBytes { nameStorage in
+          var images: [LinkModuleImage] = []
+          for image in 0..<imageCount {
+            let section = UnsafeRawBufferPointer(rebasing: sectionStorage[sectionRanges[image]])
+            images.append(LinkModuleImage(
+              name: UnsafeRawBufferPointer(rebasing: nameStorage[nameRanges[image]]),
+              directory: inspectLoaderRecords(section, addressLimit: 0x2000)!,
+              section: section, alreadyLoaded: false))
+          }
+          var edges = [LoaderDependencyEdge](
+            repeating: LoaderDependencyEdge(dependent: 0, dependency: 0), count: 1)
+          var nodes = [LoaderDependencyNode](repeating: LoaderDependencyNode(alreadyLoaded: false), count: imageCount)
+          var order = [LoaderImageLoadStep](
+            repeating: LoaderImageLoadStep(image: 0, reuseExisting: false), count: imageCount)
+          var indegree = [UInt32](repeating: 0, count: imageCount)
+          var queue = [UInt32](repeating: 0, count: imageCount)
+          var starts = [UInt32](repeating: 0, count: imageCount + 1)
+          func planOnce() -> Bool {
+            images.withUnsafeBufferPointer { imageBuffer in
+              edges.withUnsafeMutableBufferPointer { edgeBuffer in
+                nodes.withUnsafeMutableBufferPointer { nodeBuffer in
+                  order.withUnsafeMutableBufferPointer { orderBuffer in
+                    indegree.withUnsafeMutableBufferPointer { indegreeBuffer in
+                      queue.withUnsafeMutableBufferPointer { queueBuffer in
+                        starts.withUnsafeMutableBufferPointer { startBuffer in
+                          planModuleDependencyOrder(
+                            images: imageBuffer, edgeStorage: edgeBuffer,
+                            nodeStorage: nodeBuffer, order: orderBuffer,
+                            indegree: indegreeBuffer, queue: queueBuffer,
+                            edgeStarts: startBuffer) == .planned(edgeCount: 0)
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+          guard planOnce(), planOnce() else {
+            XCTFail("an edgeless closure did not plan exactly")
+            return
+          }
+          var exact = true
+          let elapsed = ContinuousClock().measure {
+            for _ in 0..<repetitions {
+              if !planOnce() {
+                exact = false
+                break
+              }
+            }
+          }
+          guard exact else {
+            XCTFail("an edgeless closure did not plan exactly")
+            return
+          }
+          let nanos = Double(elapsed.components.seconds) * 1_000_000_000
+            + Double(elapsed.components.attoseconds) / 1_000_000_000
+          perImageNanos = nanos / Double(repetitions * imageCount)
+        }
+      }
+      return perImageNanos
+    }
+
+    guard let small = measurement(imageCount: 256, repetitions: 160),
+      let large = measurement(imageCount: 4_096, repetitions: 12)
+    else { return }
+    XCTAssertLessThan(large, small * 4 + 500)
   }
 }

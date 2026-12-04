@@ -215,15 +215,18 @@ public func planModuleDependencyOrder(
   // import is a dependency edge; recording every repetition before the
   // canonical sort would let duplicate imports exhaust edge storage even when
   // every distinct edge fits. `indegree` is planner scratch and is fully
-  // initialized by `planEagerImageLoadOrder`, so extraction can use its first
-  // ceil(n/32) entries as the per-dependent dependency bitset. That is n
-  // bits, enough because the images themselves are the dependency namespace.
-  let bitWords = (count + 31) / 32
+  // initialized by `planEagerImageLoadOrder`, so extraction can use it as one
+  // generation-tagged mark a dependency: the dependent's number is unique for
+  // the whole extraction, so a stale mark of an earlier dependent can never
+  // suppress this dependent's first edge. Zeroing the marks once keeps the
+  // scan proportional to the closure; a bitset rezeroed for every dependent
+  // would cost images²/32 even when the graph has no repeated imports.
+  for index in 0..<count { indegree[index] = 0 }
   for imageIndex in 0..<count {
     let image = images[imageIndex]
     guard var cursor = LoaderImportCursor(image.directory, section: image.section)
     else { return .invalid }
-    for word in 0..<bitWords { indegree[word] = 0 }
+    let dependentMark = UInt32(imageIndex + 1)
     while let record = cursor.next() {
       guard record.module.lowerBound >= 0, record.module.upperBound <= image.section.count
       else { return .invalid }
@@ -234,10 +237,8 @@ public func planModuleDependencyOrder(
       // not malformed edge ordering: the edge never reaches the core planner.
       if dependency == UInt32(imageIndex) { return .cyclic }
       let dependencyIndex = Int(dependency)
-      let word = dependencyIndex / 32
-      let bit = UInt32(1) << UInt32(dependencyIndex % 32)
-      if indegree[word] & bit != 0 { continue }
-      indegree[word] |= bit
+      if indegree[dependencyIndex] == dependentMark { continue }
+      indegree[dependencyIndex] = dependentMark
       guard edgeCount < edgeStorage.count else { return .edgeStorageFull }
       edgeStorage[edgeCount] = LoaderDependencyEdge(
         dependent: UInt32(imageIndex), dependency: dependency)
