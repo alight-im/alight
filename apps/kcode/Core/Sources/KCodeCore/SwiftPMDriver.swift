@@ -328,13 +328,20 @@ public struct SwiftPMDriver: Sendable {
 
   /// The directory `swift build` puts products in (`--show-bin-path`).
   public func binPath(for request: BuildRequest) async throws -> URL {
+    var arguments = [
+      "build", "--show-bin-path", "-c", request.configuration.swiftPMValue,
+      "--package-path", request.package.path,
+    ]
+    if let derivedData = request.derivedData {
+      arguments += ["--scratch-path", derivedData.path]
+    }
+    if let destination = request.destination {
+      arguments += destination.swiftPMFlags
+    }
     let lines = try await ProcessRunner.output(
       of: Command(
         executable: try swiftExecutable(for: request),
-        arguments: [
-          "build", "--show-bin-path", "-c", request.configuration.swiftPMValue,
-          "--package-path", request.package.path,
-        ]))
+        arguments: arguments))
     guard let last = lines.last?.trimmingCharacters(in: .whitespaces), !last.isEmpty else {
       throw KCodeError.invalidArgument("swift gave no binary path for \(request.package.path)")
     }

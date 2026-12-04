@@ -103,9 +103,17 @@ public struct KernelMemoryPressureStep: Equatable, Sendable {
   /// 13.10 rule 4).
   public let overLimit: Int
   public let pressure: MemoryPressureStepReport
+  /// Whether this step consumed one aging epoch notice and advanced the
+  /// compressed-memory coldness clock (section 13.6).
+  public let aged: Bool
+  /// The bounded background-compaction step taken after aging, if any.
+  public let compaction: BackgroundCompactionOutcome?
+  /// Aging-epoch notices still waiting after this step.
+  public let maintenancePending: Bool
 
-  /// Whether the thread has nothing to do until it is woken.
-  public var rests: Bool { pressure.rests && settled == 0 }
+  /// Whether the thread has nothing to do until it is woken. A step that only
+  /// aged or compacted rests; one that left aging epochs pending does not.
+  public var rests: Bool { pressure.rests && settled == 0 && !maintenancePending }
 }
 
 /// The kernel's memory-pressure thread over `KernelMemorySpace` (Tarwin
@@ -148,6 +156,9 @@ public struct KernelMemoryPressure<Lock: KernelSleepLockBackend>: ~Copyable, @un
   private let limit = Atomic<UInt64>(.max)
   private let wakes = KernelAtomicUInt64(0)
   private let answers = KernelAtomicUInt64(0)
+  /// Aging-epoch notices not yet consumed. The composition's timer adds one;
+  /// the pressure thread consumes at most one in a step.
+  private let agingEpochs = KernelAtomicUInt64(0)
 
   /// `memory` and `state` are pinned and outlive this value; `state` and
   /// `records` are reached through nothing else. `state` was made with one
@@ -327,6 +338,19 @@ public struct KernelMemoryPressure<Lock: KernelSleepLockBackend>: ~Copyable, @un
   public func kick() {
     _ = wakes.wrappingAddSeqCst(1)
     _ = unsafe backend.wake(wordAddress: wakes.waitQueueAddress, count: UInt32.max)
+  }
+
+  /// Wake the pressure thread for one compressed-memory aging epoch. The
+  /// composition's periodic timer uses this entry rather than `kick`; other
+  /// threshold, reclamation and process notices use `kick` and do not age
+  /// memory merely because they happened. Callable from any context.
+  // Invariant: The addresses are those of this value's own words; the value
+  // is pinned (the type's contract), and the backend uses them as wait-queue
+  // keys.
+  @_semantics("tarwin.context.any")
+  public func kickAgingEpoch() {
+    _ = agingEpochs.wrappingAddSeqCst(1)
+    kick()
   }
 
   // MARK: Waiting allocations (section 14.5)
@@ -589,7 +613,38 @@ public struct KernelMemoryPressure<Lock: KernelSleepLockBackend>: ~Copyable, @un
       // waiting allocations try again.
       answerReclamation(through: 0, freed: true)
     }
-    return KernelMemoryPressureStep(settled: settled, overLimit: overLimit, pressure: report)
+
+    var aged = false
+    var compaction: BackgroundCompactionOutcome? = nil
+    var takeEpoch = false
+    while !takeEpoch {
+      let pending = agingEpochs.loadSeqCst()
+      guard pending != 0 else { break }
+      takeEpoch = agingEpochs.compareExchangeSeqCst(expected: pending, desired: pending - 1).exchanged
+    }
+    if takeEpoch {
+      let maintenance: (Bool, BackgroundCompactionOutcome)? = unsafe memory.pointee.serialized {
+        let didAge = unsafe memory.pointee.memory.ageMemoryColdness()
+        return (
+          didAge,
+          didAge
+            ? unsafe memory.pointee.memory.backgroundCompactionStep(coldThreshold: coldThreshold)
+            : .noComposition
+        )
+      }
+      if let maintenance {
+        aged = maintenance.0
+        compaction = maintenance.0 ? maintenance.1 : nil
+        // Recompression changes the compressed-size term of the footprint of
+        // every process that maps the page (section 13.13).
+        unsafe memory.pointee.takeFootprintChanges { slot, map, bytes in
+          host.memoryFootprintChanged(slot: slot, addressSpace: map, bytes: bytes)
+        }
+      }
+    }
+    return KernelMemoryPressureStep(
+      settled: settled, overLimit: overLimit, pressure: report,
+      aged: aged, compaction: compaction, maintenancePending: agingEpochs.loadSeqCst() != 0)
   }
 
   /// The body of the pressure thread (Tarwin section 14.5: jetsam "runs in
