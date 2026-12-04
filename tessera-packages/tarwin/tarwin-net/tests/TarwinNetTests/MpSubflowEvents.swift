@@ -313,8 +313,23 @@ final class MpSubflowEventsTests: XCTestCase {
   /// arrive between drains, and gives each kind back in order.
   func testTheGrowingQueueHoldsWhatArrivesBetweenDrains() {
     var queue = MpSubflowEventQueue()
-    XCTAssertTrue(queue.drainInbound().isEmpty)
-    XCTAssertTrue(queue.drainControl().isEmpty)
+    func all<Event>(_ take: (inout MpSubflowEventQueue) -> Event?) -> [Event] {
+      var out: [Event] = []
+      while let event = take(&queue) { out.append(event) }
+      return out
+    }
+    func control() -> [(subtype: UInt8, body: [UInt8])] {
+      all { queue in
+        var body = [UInt8](repeating: 0, count: MpSubflowEvents.controlBodyLimit)
+        let taken: (UInt8, Int)? = body.withUnsafeMutableBytes { room in
+          var writer = PacketWriter(room)
+          return queue.takeControl(into: &writer).map { ($0, writer.count) }
+        }
+        return taken.map { (subtype: $0.0, body: Array(body[..<$0.1])) }
+      }
+    }
+    XCTAssertNil(queue.takeInbound())
+    XCTAssertTrue(control().isEmpty)
     for i in 0..<300 {
       queue.append(MpInboundMapping(dsn: UInt64(i), ssn: UInt32(i), length: 2, fin: false))
       queue.appendDataAck(UInt64(i) << 40)
@@ -325,17 +340,25 @@ final class MpSubflowEventsTests: XCTestCase {
         queue.append(MpSubflowReset(transient: false, reason: UInt8(i / 50)))
       }
     }
-    XCTAssertEqual(queue.drainInbound().map(\.dsn), (0..<300).map { UInt64($0) })
-    XCTAssertEqual(queue.drainDataAcks(), (0..<300).map { UInt64($0) << 40 })
-    let control = queue.drainControl()
-    XCTAssertEqual(control.map(\.subtype), (0..<300).map { UInt8($0 % 5 + 3) })
-    XCTAssertEqual(control.map(\.body), (0..<300).map { [UInt8($0 & 0xff), 1, 2] })
-    XCTAssertEqual(queue.drainAcknowledgments().map(\.hasDataAck), (0..<300).map { $0 % 2 == 0 })
-    XCTAssertEqual(queue.drainChecksumFailures(), [0, 50, 100, 150, 200, 250])
-    XCTAssertEqual(queue.drainResets().map(\.reason), [0, 1, 2, 3, 4, 5])
-    XCTAssertTrue(queue.drainInbound().isEmpty)
+    XCTAssertEqual(all { $0.takeInbound() }.map(\.dsn), (0..<300).map { UInt64($0) })
+    XCTAssertEqual(all { $0.takeDataAck() }, (0..<300).map { UInt64($0) << 40 })
+    let taken = control()
+    XCTAssertEqual(taken.map(\.subtype), (0..<300).map { UInt8($0 % 5 + 3) })
+    XCTAssertEqual(taken.map(\.body), (0..<300).map { [UInt8($0 & 0xff), 1, 2] })
+    XCTAssertEqual(
+      all { $0.takeAcknowledgment() }.map(\.hasDataAck), (0..<300).map { $0 % 2 == 0 })
+    XCTAssertEqual(all { $0.takeChecksumFailure() }, [0, 50, 100, 150, 200, 250])
+    XCTAssertEqual(all { $0.takeReset() }.map(\.reason), [0, 1, 2, 3, 4, 5])
+    XCTAssertNil(queue.takeInbound())
     queue.appendDataAck(5)
-    XCTAssertEqual(queue.drainDataAcks(), [5])
+    XCTAssertEqual(all { $0.takeDataAck() }, [5])
+    queue.appendDataAck(6)
+    queue.append(MpSubflowReset(transient: true, reason: 2))
+    queue.removeAll()
+    XCTAssertNil(queue.takeDataAck())
+    XCTAssertNil(queue.takeReset())
+    queue.appendDataAck(7)
+    XCTAssertEqual(all { $0.takeDataAck() }, [7])
   }
 
   /// Reporting and taking an event cost the same however many are held

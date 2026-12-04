@@ -30,8 +30,9 @@ import TarwinBoot
 //     measurement exactly when the state reports developer mode;
 //   - sections 6.6 and 28.4: the memory map names at most one panic record
 //     region, and the block states a previous record exactly when that
-//     region holds a committed one. Where the chain asks for it
-//     (`tarboot-test,panic-reset` in /chosen) the kernel then does what a
+//     region holds a committed one. Where the harness asks for it
+//     (`tarboot-test,panic-reset` in /chosen, or under UEFI a file of that
+//     name in QEMU's firmware configuration) the kernel then does what a
 //     panicking kernel does: it writes a record into the region, commits it
 //     and resets the machine warm; entered again, it requires the block to
 //     name that record and the record to be intact, and clears it;
@@ -211,6 +212,12 @@ func tpmWindowBase(deviceTree: UInt64, rsdp: UInt64) -> UInt64? {
     return socDeviceWindow(
       PhysicalBytes(base: deviceTree, count: treeBytes), compatible: "tcg,tpm-tis-mmio")?.base
   }
+  return tableDeviceWindow(rsdp: rsdp, hardwareID: "MSFT0101")
+}
+
+/// The first fixed 32-bit memory range of the DSDT's device with this
+/// eight-character hardware ID.
+func tableDeviceWindow(rsdp: UInt64, hardwareID name: StaticString) -> UInt64? {
   // "FACP": the fixed table, whose 64-bit field names the DSDT.
   guard let fixed = firmwareTable(rsdp: rsdp, signature: 0x5043_4146, least: 148) else {
     return nil
@@ -220,7 +227,6 @@ func tpmWindowBase(deviceTree: UInt64, rsdp: UInt64) -> UInt64? {
   let length = little(PhysicalBytes(base: address, count: 8), at: 4, bytes: 4)
   guard length >= 36, length < 1 << 24 else { return nil }
   let code = PhysicalBytes(base: address, count: length)
-  let name: StaticString = "MSFT0101"
   var at: UInt64 = 36
   while at + 8 <= length {
     var named = true
@@ -245,6 +251,46 @@ func tpmWindowBase(deviceTree: UInt64, rsdp: UInt64) -> UInt64? {
     at += 1
   }
   return nil
+}
+
+@_silgen_name("boottest_write16") func mmioWrite16(_ address: UInt64, _ value: UInt16)
+
+/// Whether the harness asks this boot for a panic and a reset. A raw
+/// payload's chain says so in the tree (`tarboot-test,panic-reset` in
+/// /chosen). A UEFI machine hands over no tree; there the harness names a
+/// file `opt/tarboot-test/panic-reset` in QEMU's firmware configuration
+/// device, which the DSDT describes as "QEMU0002": a selector register
+/// (16 bits, big-endian, at offset 8) and a data register read a byte at a
+/// time (offset 0). Item 0x19 is the directory: a big-endian count, then
+/// 64-byte entries whose last 56 bytes are the file's name.
+func panicResetAsked(deviceTree: UInt64, rsdp: UInt64) -> Bool {
+  if deviceTree != 0 {
+    let header = PhysicalBytes(base: deviceTree, count: 8)
+    let treeBytes =
+      UInt64(header.byteAt(4)) << 24 | UInt64(header.byteAt(5)) << 16
+      | UInt64(header.byteAt(6)) << 8 | UInt64(header.byteAt(7))
+    return deviceTreeProperty(
+      bytes(deviceTree, treeBytes), path: "/chosen", name: "tarboot-test,panic-reset") != nil
+  }
+  guard let base = tableDeviceWindow(rsdp: rsdp, hardwareID: "QEMU0002") else { return false }
+  func next() -> UInt8 { mmioRead8(base) }
+  // The selector takes one 16-bit write and nothing narrower.
+  mmioWrite16(base + 8, UInt16(0x19).bigEndian)
+  var files: UInt32 = 0
+  for _ in 0..<4 { files = files << 8 | UInt32(next()) }
+  guard files <= 4096 else { return false }
+  let wanted: StaticString = "opt/tarboot-test/panic-reset"
+  var found = false
+  for _ in 0..<files {
+    for _ in 0..<8 { _ = next() }
+    var same = true
+    for index in 0..<56 {
+      let expected = index < wanted.utf8CodeUnitCount ? wanted.utf8Start[index] : 0
+      if next() != expected { same = false }
+    }
+    if same { found = true }
+  }
+  return found
 }
 
 /// Section 6.4 on the machine: whether the TPM's SHA-256 PCR 8 and PCR 9
@@ -454,17 +500,10 @@ public func bootTestMain(
   check(others.running == 0, otherProcessorsHeld)
 
   // A panic and the boot after it, when the chain asks for one.
-  if claimed.deviceTree != 0, panicRegion != 0, panicRegionBytes >= 4096, failures == 0,
+  if panicRegion != 0, panicRegionBytes >= 4096, failures == 0,
     let region = UnsafeMutableRawPointer(bitPattern: UInt(panicRegion))
   {
-    let header = PhysicalBytes(base: claimed.deviceTree, count: 8)
-    let treeBytes =
-      UInt64(header.byteAt(4)) << 24 | UInt64(header.byteAt(5)) << 16
-      | UInt64(header.byteAt(6)) << 8 | UInt64(header.byteAt(7))
-    let asked =
-      deviceTreeProperty(
-        bytes(claimed.deviceTree, treeBytes), path: "/chosen", name: "tarboot-test,panic-reset")
-      != nil
+    let asked = panicResetAsked(deviceTree: claimed.deviceTree, rsdp: claimed.rsdp)
     if asked, previousRecord == 0 {
       // The record's body first, the commit byte last, as section 28.4's
       // writer does.

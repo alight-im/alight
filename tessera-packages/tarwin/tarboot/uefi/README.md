@@ -63,6 +63,12 @@ logic is the `Tarboot` library; this folder holds what makes it a program.
   `../soc/qemu/kernel`. Passes when two boots reach `BOOT-TEST PASS` at
   different placements and a third, with developer mode set in the protected
   slot object, reports and measures it and leaves it set (decision BO-077).
+  Then the test kernel commits a panic record and resets the machine
+  (`TARBOOT_PANIC_RESET=1` of `run.sh`, which names a file in QEMU's firmware
+  configuration for the kernel to find), and the boot firmware starts next
+  has to be handed that record intact (decision BO-081); and a boot of a
+  tarboot built with the set's root as the root the machine's owner enrolled
+  (`TARBOOT_ROOT=platform`) has to report a standard installation.
   Needs `EDK2_CODE`, an `EDK2_VARS` that enforces
   Secure Boot, `SECURE_BOOT_KEY` and `SECURE_BOOT_CERT` for a key in its
   `db`, and an OpenSSL with ML-DSA (`OPENSSL`).

@@ -226,6 +226,74 @@ final class MpSchedulerTests: XCTestCase {
     XCTAssertTrue(c.drainTcpRst().isEmpty)
   }
 
+  /// A session takes a subflow's reports one at a time, oldest first, and a
+  /// session that no longer wants them drops them all at once (NET-075).
+  func testEventsAreTakenOneAtATimeAndDiscardedTogether() {
+    guard var c = openExternal() else { return XCTFail("no connection") }
+    func deliver(_ reason: UInt8) {
+      let body = MpTcpRst(transient: true, reason: reason).encode()
+      var options: [UInt8] = [30, UInt8(2 + body.count)] + body
+      while options.count % 4 != 0 { options.append(1) }
+      let segment = tcpSegment(wire(71, [], flags: 16, options: options, ack: 1001, window: 60000))!
+      XCTAssertTrue(c.input(segment, at: 5) { _ in true })
+    }
+    let reasons = (0..<40).map { UInt8($0 % 7) }
+    for reason in reasons { deliver(reason) }
+    var taken: [UInt8] = []
+    while let reset = c.takeTcpRst() {
+      XCTAssertTrue(reset.transient)
+      taken.append(reset.reason)
+    }
+    XCTAssertEqual(taken, reasons)
+    XCTAssertNil(c.takeTcpRst())
+    for reason in reasons { deliver(reason) }
+    c.discardMultipathEvents()
+    XCTAssertNil(c.takeTcpRst())
+    XCTAssertNil(c.takeMultipathAckFact())
+    XCTAssertNil(c.takeMultipathInbound())
+    XCTAssertNil(c.takeMultipathDataAckCandidate())
+    deliver(3)
+    XCTAssertEqual(c.takeTcpRst()?.reason, 3)
+  }
+
+  /// A report costs the same to receive and take however many reports the
+  /// subflow already holds for its session.
+  func testTakingAnEventCostDoesNotGrowWithEventsHeld() {
+    func nanoseconds() -> UInt64 {
+      var t = timespec()
+      clock_gettime(CLOCK_MONOTONIC, &t)
+      return UInt64(t.tv_sec) * 1_000_000_000 + UInt64(t.tv_nsec)
+    }
+    let body = MpTcpRst(transient: true, reason: 1).encode()
+    var options: [UInt8] = [30, UInt8(2 + body.count)] + body
+    while options.count % 4 != 0 { options.append(1) }
+    let segment = tcpSegment(wire(71, [], flags: 16, options: options, ack: 1001, window: 60000))!
+    func cost(_ held: Int) -> Double {
+      guard var c = openExternal() else { return .infinity }
+      for _ in 0..<held { precondition(c.input(segment, at: 5) { _ in true }) }
+      let rounds = 20_000
+      var best = Double.infinity
+      for _ in 0..<5 {
+        var taken = 0
+        let start = nanoseconds()
+        for _ in 0..<rounds {
+          _ = c.input(segment, at: 5) { _ in true }
+          if c.takeTcpRst() != nil { taken += 1 }
+        }
+        best = min(best, Double(nanoseconds() - start) / Double(rounds))
+        precondition(taken == rounds)
+      }
+      var left = 0
+      while c.takeTcpRst() != nil { left += 1 }
+      precondition(left == held)
+      return best
+    }
+    let small = cost(16)
+    let large = cost(20_000)
+    print("subflow event receive and take: \(small) ns at 16 held, \(large) ns at 20000")
+    XCTAssertLessThan(large, small * 8)
+  }
+
   func testAddAddrRoundTrips() {
     guard var c = openExternal() else { return XCTFail("no connection") }
     // emit an ADD_ADDR for a secondary v4 address with HMAC proof

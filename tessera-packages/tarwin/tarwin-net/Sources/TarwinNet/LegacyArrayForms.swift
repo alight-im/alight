@@ -3921,10 +3921,8 @@ struct MpMappingQueue {
   mutating func shorten(_ index: Int, to length: Int) -> Bool {
     withRing { $0.shorten(index, to: length) }
   }
-  mutating func removeAcknowledged(through acknowledged: UInt32) -> [UInt64] {
-    var dropped: [UInt64] = []
-    withRing { ring in _ = ring.removeAcknowledged(through: acknowledged) { dropped.append($0) } }
-    return dropped
+  mutating func removeAcknowledged(through acknowledged: UInt32, each: (UInt64) -> Void) {
+    withRing { ring in _ = ring.removeAcknowledged(through: acknowledged, each: each) }
   }
 }
 
@@ -3961,13 +3959,10 @@ struct MpSubflowEventQueue {
     precondition(appended, "an event fits a queue that is not full")
   }
 
-  private mutating func drain<Event>(_ take: (MpSubflowEvents) -> Event?) -> [Event] {
-    guard !words.isEmpty else { return [] }
-    var out: [Event] = []
-    withEvents { events in
-      while let event = take(events) { out.append(event) }
-    }
-    return out
+  /// One event out of storage that exists; a queue that never held one
+  /// has none.
+  private mutating func take<Event>(_ take: (MpSubflowEvents) -> Event?) -> Event? {
+    words.isEmpty ? nil : withEvents(take)
   }
 
   mutating func append(_ mapping: MpInboundMapping) { appending(.inbound) { $0.append(mapping) } }
@@ -3992,26 +3987,17 @@ struct MpSubflowEventQueue {
     }
   }
 
-  mutating func drainInbound() -> [MpInboundMapping] { drain { $0.takeInbound() } }
-  mutating func drainResets() -> [MpSubflowReset] { drain { $0.takeReset() } }
-  mutating func drainAcknowledgments() -> [MpAcknowledgmentFact] {
-    drain { $0.takeAcknowledgment() }
+  mutating func takeInbound() -> MpInboundMapping? { take { $0.takeInbound() } }
+  mutating func takeReset() -> MpSubflowReset? { take { $0.takeReset() } }
+  mutating func takeAcknowledgment() -> MpAcknowledgmentFact? { take { $0.takeAcknowledgment() } }
+  mutating func takeDataAck() -> UInt64? { take { $0.takeDataAck() } }
+  mutating func takeChecksumFailure() -> UInt64? { take { $0.takeChecksumFailure() } }
+  mutating func takeControl(into body: inout PacketWriter) -> UInt8? {
+    guard !words.isEmpty else { return nil }
+    return withEvents { $0.takeControl(into: &body) }
   }
-  mutating func drainDataAcks() -> [UInt64] { drain { $0.takeDataAck() } }
-  mutating func drainChecksumFailures() -> [UInt64] { drain { $0.takeChecksumFailure() } }
-  mutating func drainControl() -> [(subtype: UInt8, body: [UInt8])] {
-    drain { events in
-      var body = [UInt8](repeating: 0, count: MpSubflowEvents.controlBodyLimit)
-      let taken: (UInt8, Int)? = body.withUnsafeMutableBytes { room in
-        var writer = PacketWriter(room)
-        guard let subtype = events.takeControl(into: &writer) else { return nil }
-        return (subtype, writer.count)
-      }
-      guard let taken else { return nil }
-      body.removeLast(body.count - taken.1)
-      return (subtype: taken.0, body: body)
-    }
-  }
+  /// Drop every event; the queue holds no storage afterwards.
+  mutating func removeAll() { words = [] }
 }
 
 /// A stream's held sources over a `TcpReferenceHolds` whose storage this
@@ -4440,5 +4426,50 @@ extension TcpListener {
     pump(
       at: now, emit: { (path: TcpPath, wire: PacketBytes) in emit(path, packetCopy(wire)) },
       multipathTokenChange: { multipathTokenChange?($0, $1) })
+  }
+}
+
+/// The array forms of what a connection reports to its MPTCP session
+/// (decision NET-075): each takes every event of its kind into an array.
+extension TcpConnection {
+  private mutating func drain<Event>(_ take: (inout TcpConnection) -> Event?) -> [Event] {
+    var out: [Event] = []
+    while let event = take(&self) { out.append(event) }
+    return out
+  }
+  mutating func drainMultipathDataAckCandidates() -> [UInt64] {
+    drain { $0.takeMultipathDataAckCandidate() }
+  }
+  mutating func drainMultipathChecksumFailures() -> [UInt64] {
+    drain { $0.takeMultipathChecksumFailure() }
+  }
+  mutating func drainMultipathAckFacts() -> [(hasDataAck: Bool, forData: Bool)] {
+    drain { $0.takeMultipathAckFact().map { (hasDataAck: $0.hasDataAck, forData: $0.forData) } }
+  }
+  mutating func drainTcpRst() -> [(transient: Bool, reason: UInt8)] {
+    drain { $0.takeTcpRst().map { (transient: $0.transient, reason: $0.reason) } }
+  }
+  mutating func drainMultipathInbound() -> [(dsn: UInt64, ssn: UInt32, length: UInt16, fin: Bool)] {
+    drain {
+      $0.takeMultipathInbound().map { (dsn: $0.dsn, ssn: $0.ssn, length: $0.length, fin: $0.fin) }
+    }
+  }
+  mutating func drainMultipathControl() -> [(subtype: UInt8, body: [UInt8])] {
+    drain { connection in
+      var body = [UInt8](repeating: 0, count: MpSubflowEvents.controlBodyLimit)
+      let taken: (UInt8, Int)? = body.withUnsafeMutableBytes { room in
+        var writer = PacketWriter(room)
+        guard let subtype = connection.takeMultipathControl(into: &writer) else { return nil }
+        return (subtype, writer.count)
+      }
+      guard let taken else { return nil }
+      body.removeLast(body.count - taken.1)
+      return (subtype: taken.0, body: body)
+    }
+  }
+  mutating func drainMultipathSubflowAcked() -> [UInt64] {
+    var dropped: [UInt64] = []
+    removeMultipathSubflowAcked { dropped.append($0) }
+    return dropped
   }
 }
