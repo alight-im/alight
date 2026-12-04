@@ -144,6 +144,54 @@ final class KMetalTarwinAddressSpaceTests: XCTestCase {
     }
   }
 
+  func testBuffersStandInTheKernelsRangeWhichGoesBackOnlyAfterTheirTranslations() throws {
+    let region = Region()
+    region.words = [12]
+    var bufferSlots = [KMetalBufferSlot](repeating: KMetalBufferSlot(), count: 4)
+    try bufferSlots.withUnsafeMutableBufferPointer { bufferSlots in
+      try withSlots(4) { slots in
+        var space = try KMetalTarwinAddressSpace(
+          tessera: tessera(region, .rv64), slot: slot, client: client, bytes: 1 << 20,
+          granuleBytes: 1 << 16, slots: slots)
+        guard var buffers = KMetalBufferTable(slots: bufferSlots),
+          let context = KMetalContext(
+            process: 0x30, adapter: 2, id: 8, epoch: 1, operations: KMetalOperation.render),
+          let made = space.withAllocator({
+            buffers.create(
+              context: context, space: &$0, binding: 6, bytes: 0x2_8000,
+              access: KMetalBufferAccess.deviceRead)
+          }), let buffer = made,
+          let address = buffers.resolve(buffer, context: context)?.address
+        else { return XCTFail() }
+        // The buffer's addresses are inside the one range the kernel holds
+        // for this client.
+        let range = region.held[client.raw]?.first
+        XCTAssertEqual(range?.base, space.base)
+        XCTAssertTrue(address >= space.base && address + 0x2_8000 <= space.base + space.bytes)
+        XCTAssertEqual(space.allocation(holding: address + 0x2_0000, bytes: 0x8000), address)
+
+        // While the device may still translate the buffer, the range stays
+        // the client's in the kernel.
+        XCTAssertEqual(
+          space.withAllocator {
+            buffers.close(buffer, space: &$0, drained: { true }, invalidated: { false })
+          }, .draining)
+        XCTAssertThrowsError(try space.release())
+        XCTAssertEqual(region.held[client.raw]?.count, 1)
+        XCTAssertEqual(
+          space.withAllocator {
+            buffers.close(buffer, space: &$0, drained: { true }, invalidated: { true })
+          }, .released)
+        try space.release()
+        XCTAssertEqual(region.held[client.raw]?.count, 0)
+        // A released space places nothing.
+        var asked = false
+        XCTAssertNil(space.withAllocator { _ in asked = true })
+        XCTAssertFalse(asked)
+      }
+    }
+  }
+
   func testNothingIsReservedForASpaceThatCannotStandOrWhenTheKernelRefuses() throws {
     let region = Region()
     region.words = [1, 2, 3]

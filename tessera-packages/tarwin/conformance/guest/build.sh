@@ -177,9 +177,12 @@ for arch in "$@"; do
             # uses the architecture port's own leaf encodings for them.
             # The restart case (check-device-restart-guest.sh) runs the block
             # layer, the restart composition and the virtio block driver
-            # against the machine's virtio function.
+            # against the machine's virtio function. The hot-plug case
+            # (check-device-hotplug-guest.sh) adds firmware's placement of a
+            # hot-plugged card's BARs.
             archmodules="tarwin-arch-aarch64/Sources/TarwinArchAarch64
 tarwin-device/kernel/Sources/TarwinDeviceKernel
+tarwin-device/Sources/TarwinFirmware
 tarwin-block/Sources/TarwinBlockWire
 tarwin-block/Sources/TarwinBlock
 tarwin-net/Sources/TarwinNetWire

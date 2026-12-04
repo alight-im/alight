@@ -376,6 +376,7 @@ certificate as their only trust anchor.
 | `loader.page-integrity` | Every page of the executable segment verifies at page-in against the signed page index and is refused as `CodeSignatureInvalid` with one changed bit. A page under another page's proof, a truncated proof and changed padding are refused; bytes past the file extent are zeroed; after one invalid page the image stays invalid. |
 | `loader.expiry-revocation` | The image is refused past its delivery unit's expiry train, outside its certificates' validity, and when its build identifier is on the revocation list; a revocation of another identifier does not refuse it. |
 | `loader.train-target` | The image is refused on an earlier train than it was built for, on a CPU missing one or all of its target's features, and as an image of another instruction set; a tampered image is refused for its signature whatever else is wrong. |
+| `loader.trust-state` | The kernel's trust state (`KernelImageTrust`) judges the image: refused with no root enrolled, by the class its root is enrolled as and developer mode, admitted under a release root, and refused once a revocation list naming its build identifier is installed; a list that forgets a revocation is not installed and a certified installation enrolls no user platform key. Loads through the image catalog judge the image once per epoch: enrolling or withdrawing a root, developer mode, a revocation list and another day each make the next load judge again, and a change that changes nothing does not. A judgement takes its workspace in one block and returns it, and without memory says nothing of the image. |
 
 The fixture is an aarch64 image. On x64 and rv64 the same loader code judges
 that aarch64 image, so those machines prove the admission logic on their
@@ -430,8 +431,31 @@ translating before the close of its DmaBuffer returns; and that a retired
 stream is aborted again while the other keeps working. It needs QEMU 8.0 or
 later (the unit's global bypass register). The Memory objects are the case's
 own pages, no driver process runs, and the x64 (VT-d, AMD-Vi) and rv64
-backends have no case: `device.virtio`, `device.network-ring`,
-`device.block-ring` and `device.hotplug-removal` are not run on target.
+backends have no case: `device.virtio`, `device.network-ring` and
+`device.block-ring` are not run on target.
+
+`device.hotplug-removal` (aarch64 only, `check-device-hotplug-guest.sh`) runs
+§19.1's hot-plug and §19.6 step 5 against QEMU's PCI Express root port, an
+empty hot-plug slot behind the SMMUv3. A virtio-blk card is put in, asked out
+by the slot's attention button, put back, torn out while a client holds it at
+queue depth, put back again and ejected by software. The slot is driven by
+the kernel's controller (`PciHotPlugSlot`), polled; an arrived card's BARs
+are placed by `assignHotPluggedBars`; arrival and departure go through
+`HardwareRegistry`'s staged reconciliation with `RestartTeardown`,
+`KernelDeviceRestarts` and `DeviceDataPaths`, in the order
+`KernelDeviceSpace.commit(restarts:teardown:hardware:)` gives them. The case
+shows that each arrival is a new node with the slot's stable identity and a
+lease under a new epoch; that a requested removal waits for the driver and
+fails no operation; that at a removal the lease, the DMA domain and the
+register mappings go, the data path ends with no replacement awaited, every
+pending operation completes with an error exactly once and the queue takes
+nothing more; and that every acknowledged write is on the disk when the card
+returns. The script is the machine's operator on QEMU's monitor: the image
+asks it for a card or for the button through the root port's Interrupt Line
+register. QEMU cannot tear a powered card out, so the surprise is the slot's
+power cut by a register write the controller knows nothing of; presence and
+the link then drop unasked, as they do when a card is pulled. The driver
+instance is an object of the image, as in the restart case.
 
 `device.restart-under-load` (aarch64 only, `check-device-restart-guest.sh`)
 runs §19.6 against a real block device: QEMU's virtio-blk function, modern

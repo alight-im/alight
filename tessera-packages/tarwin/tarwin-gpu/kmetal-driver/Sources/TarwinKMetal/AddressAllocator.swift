@@ -2,6 +2,8 @@
 public struct KMetalAddressSlot {
   internal var base: UInt64 = 0
   internal var bytes: UInt64 = 0
+  /// What the driver said the range belongs to; 0 when it said nothing.
+  internal var owner: UInt64 = 0
   /// Free bytes between the range below (or the start of the space) and
   /// this one.
   internal var gapBefore: UInt64 = 0
@@ -16,9 +18,17 @@ public struct KMetalAddressSlot {
   public init() {}
 
   internal var pristine: Bool {
-    base == 0 && bytes == 0 && gapBefore == 0 && maxGap == 0 && left == -1 && right == -1
+    base == 0 && bytes == 0 && owner == 0 && gapBefore == 0 && maxGap == 0 && left == -1 && right == -1
       && parent == -1 && height == 0 && nextFree == -1
   }
+}
+
+/// One live allocation of a GPU address space, as a lookup answers it.
+public struct KMetalAddressHolder: Equatable {
+  public let base: UInt64
+  public let bytes: UInt64
+  /// The owner the allocation was made for; 0 when none was named.
+  public let owner: UInt64
 }
 
 /// The driver's allocator of one driver-managed GPU address space (Tarwin.md
@@ -92,8 +102,11 @@ public struct KMetalAddressAllocator: ~Copyable {
 
   /// The GPU address of a new allocation of `bytes`, rounded up to the
   /// granule. nil when the size is zero, no slot is left or no free range
-  /// of the space is long enough.
-  public mutating func allocate(bytes requested: UInt64) -> UInt64? {
+  /// of the space is long enough. `owner` is the driver's name for what the
+  /// range backs (a buffer of one of its tables, say); `holder` answers it
+  /// for any address of the range, so a GPU address leads to its object
+  /// without a second index.
+  public mutating func allocate(bytes requested: UInt64, owner: UInt64 = 0) -> UInt64? {
     guard requested != 0, requested <= bytes, freeHead >= 0 else { return nil }
     let size = (requested + (granuleBytes - 1)) & ~(granuleBytes - 1)
     guard size <= bytes else { return nil }
@@ -110,6 +123,7 @@ public struct KMetalAddressAllocator: ~Copyable {
     slots[Int(index)] = KMetalAddressSlot()
     slots[Int(index)].base = address
     slots[Int(index)].bytes = size
+    slots[Int(index)].owner = owner
     slots[Int(index)].height = 1
     // The range begins where the one below ends, so no gap lies below it,
     // and it hangs directly before `above` in address order.
@@ -153,6 +167,13 @@ public struct KMetalAddressAllocator: ~Copyable {
   /// every GPU address a command names with it before execution (Ember.md
   /// section 8).
   public func allocation(holding address: UInt64, bytes length: UInt64) -> UInt64? {
+    holder(of: address, bytes: length)?.base
+  }
+
+  /// The live allocation that holds all of `address ..< address + bytes`,
+  /// with the owner it was allocated for; nil exactly when
+  /// `allocation(holding:bytes:)` is.
+  public func holder(of address: UInt64, bytes length: UInt64) -> KMetalAddressHolder? {
     guard length != 0, length <= UInt64.max - address else { return nil }
     // The highest allocation that begins at or below the address.
     var node = root
@@ -167,7 +188,8 @@ public struct KMetalAddressAllocator: ~Copyable {
     }
     guard below >= 0 else { return nil }
     let record = slots[Int(below)]
-    return address + length <= record.base + record.bytes ? record.base : nil
+    guard address + length <= record.base + record.bytes else { return nil }
+    return KMetalAddressHolder(base: record.base, bytes: record.bytes, owner: record.owner)
   }
 
   /// End the allocation that begins at `address`. `invalidated` is asked
@@ -186,6 +208,7 @@ public struct KMetalAddressAllocator: ~Copyable {
       while slots[Int(leaving)].left >= 0 { leaving = slots[Int(leaving)].left }
       slots[Int(index)].base = slots[Int(leaving)].base
       slots[Int(index)].bytes = slots[Int(leaving)].bytes
+      slots[Int(index)].owner = slots[Int(leaving)].owner
       slots[Int(index)].gapBefore = slots[Int(leaving)].gapBefore + merged
       unlink(leaving)
     } else {

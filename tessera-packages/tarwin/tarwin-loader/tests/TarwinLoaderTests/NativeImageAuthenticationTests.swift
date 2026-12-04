@@ -3,7 +3,7 @@ import TarwinLoader
 import TarwinSecurity
 import XCTest
 
-private func authenticationRevocationWire(identifiers: [[UInt8]] = []) -> [UInt8] {
+func authenticationRevocationWire(identifiers: [[UInt8]] = []) -> [UInt8] {
   let train = loaderRevocationTrain()
   var bytes: [UInt8] = [0x54, 0x52, 0x56, 0x31, train.year, train.month, train.week, 0]
   for value in [UInt32(identifiers.count), 0, 0] {
@@ -39,15 +39,15 @@ private func signedKernelImage() throws -> Data {
   return Data(remainder[..<end])
 }
 
-private enum AdmissionFixtureError: Error { case invalid }
+enum AdmissionFixtureError: Error { case invalid }
 
-private func archiveLittle(_ bytes: [UInt8], _ at: Int, _ width: Int) -> UInt64 {
+func archiveLittle(_ bytes: [UInt8], _ at: Int, _ width: Int) -> UInt64 {
   var value: UInt64 = 0
   for i in 0..<width { value |= UInt64(bytes[at + i]) << UInt64(i * 8) }
   return value
 }
 
-private func admissionFixtureImage() throws -> [UInt8] {
+func admissionFixtureImage() throws -> [UInt8] {
   let root = URL(fileURLWithPath: #filePath)
     .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
   let archive = try Array(Data(contentsOf: root.appendingPathComponent(
@@ -76,7 +76,7 @@ private func admissionFixtureImage() throws -> [UInt8] {
   throw AdmissionFixtureError.invalid
 }
 
-private func authenticationFeatureSet(_ features: [String]) -> [UInt8] {
+func authenticationFeatureSet(_ features: [String]) -> [UInt8] {
   var bytes = [UInt8(truncatingIfNeeded: features.count), UInt8(truncatingIfNeeded: features.count >> 8)]
   for feature in features {
     bytes += [UInt8(truncatingIfNeeded: feature.utf8.count), UInt8(truncatingIfNeeded: feature.utf8.count >> 8)] + Array(feature.utf8)
@@ -178,7 +178,7 @@ private enum AdmissionOutcome: Equatable {
   }
 }
 
-private let admissionArmFeatures =
+let admissionArmFeatures =
   "bti crc dotprod fcma flagm flagm2 fp16 frintts jscvt lse lse2 pauth rcpc rcpc2 rdm sb ssbs"
   .split(separator: " ").map(String.init).sorted()
 

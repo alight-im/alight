@@ -27,7 +27,7 @@ import TarwinSecurity
 // own image reservations, which its slot count bounds.
 
 /// What a kernel gives the loads of its processes.
-public protocol ImageLoadKernel {
+public protocol ImageLoadKernel: ImageJudgementMemory {
   associatedtype Machine: ImageDataMachine
   associatedtype Binder: ImageProcessBinder
 
@@ -41,9 +41,11 @@ public protocol ImageLoadKernel {
 
   /// Section 7.2 steps 1 and 2 for every process: `nativeImageSharedAdmission`
   /// of `file` against the kernel's trust store, revocation list, train
-  /// and clock. Called with no lock held.
+  /// and clock (`KernelImageTrust.judgeShared`). Called with no lock held.
+  /// Nil when the kernel had no memory to judge with: nothing is recorded
+  /// against the image and the load is out of resources.
   mutating func judge(_ file: UnsafeRawBufferPointer, name: UnsafeRawBufferPointer)
-    -> LoaderExecutionAdmission
+    -> LoaderExecutionAdmission?
 
   /// Another thread is judging the image this one needs: let it run. False
   /// gives the load up as out of resources.
@@ -283,6 +285,7 @@ public struct CatalogImageProvider<Kernel: ImageLoadKernel>: ProcessImageProvide
     var verdict: ImageCatalogVerdict? = nil
     var made: ImageCatalogBuilt? = nil
     switch kernel.judge(work.file, name: work.name) {
+    case nil: lastShortage = .memory
     case .refused(let refusal): verdict = .refused(refusal)
     case .admitted(let image, let entitlements):
       if let built = work.built {

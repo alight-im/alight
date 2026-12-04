@@ -335,6 +335,10 @@ public struct ImageCatalog: ~Copyable {
     case .unjudged, .admitted, .refused:
       leaveIdle(slot)
       records[slot].state = .judging
+      // The judgement is of the epoch it began in: a change of the trust
+      // state while it runs leaves its answer stale, for the next load to
+      // judge again.
+      records[slot].epoch = epoch
       records[slot].opens += 1
       return .judge(
         ImageCatalogHold(slot: slot, serial: records[slot].serial),
@@ -349,7 +353,6 @@ public struct ImageCatalog: ~Copyable {
   {
     guard held(hold), records[hold.slot].state == .judging else { return .invalid }
     let slot = hold.slot
-    records[slot].epoch = epoch
     switch verdict {
     case .admitted(let image, let entitlements, let built):
       records[slot].state = .admitted

@@ -137,6 +137,27 @@ final class ImageCatalogTests: XCTestCase {
     XCTAssertTrue(catalog.validate())
   }
 
+  func testAJudgementOvertakenByANewEpochIsNotTheNewEpochsAnswer() throws {
+    let fixture = try CatalogFixture(capacity: 2, buckets: 2)
+    var catalog = try fixture.catalog()
+    _ = catalog.insert(name: fixture.name("Kit"), file: UnsafeRawBufferPointer(fixture.file))
+    guard case .judge(let hold, _) = open(&catalog, "Kit") else { return XCTFail() }
+    // The revocation list changes while the image is being judged against
+    // the old one.
+    catalog.advanceEpoch()
+    guard case .ready(let stale, _) = catalog.settle(hold, fixture.admitted(1)) else {
+      return XCTFail()
+    }
+    guard case .judge(let again, _) = open(&catalog, "Kit") else {
+      return XCTFail("an answer made under the old list stood for the new one")
+    }
+    guard case .refused(.signatureInvalid, discard: nil) = catalog.settle(again, .refused(.signatureInvalid))
+    else { return XCTFail() }
+    guard case .refused(.signatureInvalid) = open(&catalog, "Kit") else { return XCTFail() }
+    _ = catalog.close(stale)
+    XCTAssertTrue(catalog.validate())
+  }
+
   func testRevocationStopsNewLoadsAndFreesTheImageWhenItsLastProcessLeaves() throws {
     let fixture = try CatalogFixture(capacity: 2, buckets: 2)
     var catalog = try fixture.catalog()

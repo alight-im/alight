@@ -395,6 +395,275 @@ private func expiryAndRevocation(_ context: inout Observations, _ judge: inout J
     judge.admit(judge.pristine) == nil, "with no revocation the image is admitted again")
 }
 
+// MARK: loader.trust-state
+
+/// The case's heap as a judgement's workspace; it can run dry.
+private struct JudgementBlocks: ImageJudgementMemory {
+  var live = 0
+  var served = 0
+  var dry = false
+
+  mutating func allocate(byteCount: Int) -> UnsafeMutableRawBufferPointer? {
+    guard !dry else { return nil }
+    live &+= 1
+    served &+= 1
+    return .allocate(byteCount: byteCount > 0 ? byteCount : 1, alignment: 16)
+  }
+
+  mutating func free(_ memory: UnsafeMutableRawBufferPointer) {
+    live &-= 1
+    memory.deallocate()
+  }
+}
+
+private enum TrustAnswer { case admitted, refused, unknown }
+
+/// The kernel's judgement of `file` as a process's executable.
+private func executableAnswer(
+  _ trust: borrowing KernelImageTrust, _ file: UnsafeRawBufferPointer,
+  _ memory: inout JudgementBlocks
+) -> TrustAnswer {
+  switch trust.judgeExecutable(file, processVScale: 1, finalization: nil, memory: &memory) {
+  case .none: return .unknown
+  case .some(.admitted): return .admitted
+  case .some(.refused): return .refused
+  }
+}
+
+/// One load of the catalog's image `name`, the way a process's load asks
+/// for a framework: the image is judged against the trust state only when
+/// the catalog has no answer of the current epoch, and `judged` counts
+/// those judgements.
+private func catalogLoad(
+  _ catalog: inout ImageCatalog, _ trust: borrowing KernelImageTrust,
+  name: UnsafeRawBufferPointer, nodes: UnsafeMutableBufferPointer<BlakeCv>,
+  memory: inout JudgementBlocks, judged: inout Int
+) -> TrustAnswer {
+  switch catalog.open(module: name) {
+  case .ready(let hold, _):
+    _ = catalog.close(hold)
+    return .admitted
+  case .refused:
+    return .refused
+  case .judge(let hold, let work):
+    judged &+= 1
+    switch trust.judgeShared(work.file, finalization: nil, memory: &memory) {
+    case .none:
+      _ = catalog.abandon(hold)
+      return .unknown
+    case .some(.refused(let cause)):
+      if case .refused = catalog.settle(hold, .refused(cause)) { return .refused }
+      return .unknown
+    case .some(.admitted(let image, let entitlements)):
+      guard
+        let built = work.built
+          ?? buildCatalogImage(
+            image, file: work.file, machine: ElfMachine.aarch64,
+            storage: ImageCatalogStorage(pageNodes: nodes, exports: nil), token: 1)
+      else {
+        _ = catalog.abandon(hold)
+        return .unknown
+      }
+      guard case .ready(let held, _) = catalog.settle(hold, .admitted(image, entitlements, built))
+      else { return .unknown }
+      _ = catalog.close(held)
+      return .admitted
+    }
+  case .judging, .absent:
+    return .unknown
+  }
+}
+
+private func trustState(_ context: inout Observations, _ judge: inout Judge) {
+  let roots = judge.storage.values(ImageTrustRoot.self, 4)
+  roots.initialize(repeating: ImageTrustRoot())
+  let otherRoots = judge.storage.values(ImageTrustRoot.self, 4)
+  otherRoots.initialize(repeating: ImageTrustRoot())
+  let records = judge.storage.values(ImageCatalogRecord.self, 2)
+  records.initialize(repeating: ImageCatalogRecord())
+  guard let train = LoaderTrainVersion(year: 26, month: 11, week: 1),
+    let need = imageCatalogRequirement(judge.inspected, file: judge.pristine, framework: false)
+  else {
+    context.expect(false, "the fixture has a train and one executable segment")
+    return
+  }
+  let nodes = judge.storage.values(BlakeCv.self, need.pageNodes)
+  guard
+    let store = ImageTrustStore(roots: roots, buckets: judge.storage.values(Int32.self, 4)),
+    let otherStore = ImageTrustStore(
+      roots: otherRoots, buckets: judge.storage.values(Int32.self, 4))
+  else {
+    context.expect(false, "a trust store is made over pinned storage")
+    return
+  }
+  guard var catalog = ImageCatalog(records: records, buckets: judge.storage.values(Int32.self, 2))
+  else {
+    context.expect(false, "a catalog is made over pinned storage")
+    return
+  }
+  guard
+    var trust = KernelImageTrust(
+      machine: ElfMachine.aarch64, addressLimit: UInt64.max, trustedFeatures: judge.features,
+      architectureBaselineSupported: true, authorizedEntitlements: judge.policy,
+      installationKind: .standard, train: train, revocations: judge.noRevocations,
+      developerMode: false, now: fixtureInstant, store: store)
+  else {
+    context.expect(false, "the trust state takes a canonical empty revocation list")
+    return
+  }
+  guard
+    var certified = KernelImageTrust(
+      machine: ElfMachine.aarch64, addressLimit: UInt64.max, trustedFeatures: judge.features,
+      architectureBaselineSupported: true, authorizedEntitlements: judge.policy,
+      installationKind: .certified, train: train, revocations: judge.noRevocations,
+      developerMode: false, now: fixtureInstant, store: otherStore)
+  else {
+    context.expect(false, "the trust state takes a canonical empty revocation list")
+    return
+  }
+  var memory = JudgementBlocks()
+  let image = judge.pristine
+  let root = judge.root
+
+  // The trust store decides, by the class a root was enrolled as.
+  context.expect(
+    executableAnswer(trust, image, &memory) == .refused,
+    "with no root enrolled the signed image is refused")
+  var epoch = catalog.epoch
+  context.expect(
+    trust.enroll(root: root, as: .developer, advancing: &catalog) == .enrolled
+      && catalog.epoch != epoch,
+    "enrolling a root advances the catalog's epoch")
+  context.expect(
+    executableAnswer(trust, image, &memory) == .refused,
+    "an image under a developer root is refused outside developer mode")
+  epoch = catalog.epoch
+  context.expect(
+    trust.setDeveloperMode(true, advancing: &catalog) == .changed && catalog.epoch != epoch,
+    "entering developer mode advances the epoch")
+  context.expect(
+    executableAnswer(trust, image, &memory) == .admitted,
+    "in developer mode the image under a developer root is admitted")
+  epoch = catalog.epoch
+  context.expect(
+    trust.setDeveloperMode(true, advancing: &catalog) == .unchanged && catalog.epoch == epoch,
+    "a change that changes nothing leaves the epoch")
+  context.expect(
+    trust.setDeveloperMode(false, advancing: &catalog) == .changed
+      && executableAnswer(trust, image, &memory) == .refused,
+    "leaving developer mode refuses the image again")
+  context.expect(
+    trust.withdraw(root: root, advancing: &catalog) == .changed
+      && trust.enroll(root: root, as: .tesseraRelease, advancing: &catalog) == .enrolled,
+    "the root is withdrawn and enrolled as a release root")
+  epoch = catalog.epoch
+  context.expect(
+    trust.enroll(root: root, as: .device, advancing: &catalog) == .duplicate
+      && catalog.epoch == epoch,
+    "a root enrolled already is not enrolled as another class")
+  let before = memory.served
+  context.expect(
+    executableAnswer(trust, image, &memory) == .admitted,
+    "under the release root the image is admitted")
+  context.expect(
+    memory.served == before &+ 1 && memory.live == 0,
+    "a judgement takes its workspace in one block and returns it")
+  context.expect(
+    certified.enroll(root: root, as: .userPlatform, advancing: &catalog) == .invalid
+      && executableAnswer(certified, image, &memory) == .refused,
+    "a certified installation enrolls no user platform key")
+
+  // Without memory nothing is said of the image.
+  memory.dry = true
+  context.expect(
+    executableAnswer(trust, image, &memory) == .unknown,
+    "a judgement without memory neither admits nor refuses")
+  memory.dry = false
+
+  // An answer stands for its epoch: loads through the catalog judge the
+  // image once, and again only after a change that can change the answer.
+  let nameBytes = judge.storage.bytes(3)
+  nameBytes[0] = 0x4b
+  nameBytes[1] = 0x69
+  nameBytes[2] = 0x74
+  let name = UnsafeRawBufferPointer(nameBytes)
+  var judged = 0
+  if case .inserted = catalog.insert(name: name, file: image) {
+  } else {
+    context.expect(false, "the image is installed in the catalog under a name")
+  }
+  context.expect(
+    catalogLoad(&catalog, trust, name: name, nodes: nodes, memory: &memory, judged: &judged)
+      == .admitted && judged == 1,
+    "the first load judges the image and admits it")
+  context.expect(
+    catalogLoad(&catalog, trust, name: name, nodes: nodes, memory: &memory, judged: &judged)
+      == .admitted && judged == 1,
+    "a second load uses the answer and judges nothing")
+  context.expect(
+    trust.setTime(fixtureInstant &+ 1, advancing: &catalog) == .unchanged
+      && catalogLoad(&catalog, trust, name: name, nodes: nodes, memory: &memory, judged: &judged)
+        == .admitted && judged == 1,
+    "a later time of the same day leaves the answer standing")
+  memory.dry = true
+  catalog.advanceEpoch()
+  context.expect(
+    catalogLoad(&catalog, trust, name: name, nodes: nodes, memory: &memory, judged: &judged)
+      == .unknown && judged == 2,
+    "a judgement the kernel has no memory for records nothing against the image")
+  memory.dry = false
+  context.expect(
+    catalogLoad(&catalog, trust, name: name, nodes: nodes, memory: &memory, judged: &judged)
+      == .admitted && judged == 3,
+    "with memory again the image is judged and admitted")
+
+  // The revocation list (section 25.3 rule 4).
+  let identifier = UnsafeRawBufferPointer(rebasing: image[judge.identifier])
+  let revoking = judge.storage.bytes(20 &+ identifier.count)
+  let revokingBytes = revocationList(revoking: identifier, into: revoking)
+  epoch = catalog.epoch
+  context.expect(
+    trust.install(
+      revocations: UnsafeRawBufferPointer(rebasing: revoking[0..<revokingBytes]),
+      advancing: &catalog) == .changed && catalog.epoch != epoch,
+    "installing a revocation list advances the epoch")
+  context.expect(
+    catalogLoad(&catalog, trust, name: name, nodes: nodes, memory: &memory, judged: &judged)
+      == .refused && judged == 4,
+    "the next load judges the image against the new list and refuses it")
+  context.expect(
+    catalogLoad(&catalog, trust, name: name, nodes: nodes, memory: &memory, judged: &judged)
+      == .refused && judged == 4,
+    "the refusal stands without another judgement")
+  context.expect(
+    executableAnswer(trust, image, &memory) == .refused,
+    "the revoked image is refused as an executable too")
+  epoch = catalog.epoch
+  context.expect(
+    trust.install(revocations: judge.noRevocations, advancing: &catalog) == .refused
+      && trust.install(
+        revocations: UnsafeRawBufferPointer(rebasing: revoking[0..<3]), advancing: &catalog)
+        == .refused && catalog.epoch == epoch,
+    "a list that forgets a revocation, or is no list, is not installed")
+  context.expect(
+    catalogLoad(&catalog, trust, name: name, nodes: nodes, memory: &memory, judged: &judged)
+      == .refused && judged == 4,
+    "a refused list changes no answer")
+
+  // The clock.
+  epoch = catalog.epoch
+  context.expect(
+    trust.setTime(fixtureInstant &+ 86_400, advancing: &catalog) == .changed
+      && catalog.epoch != epoch,
+    "another day advances the epoch")
+  context.expect(
+    catalogLoad(&catalog, trust, name: name, nodes: nodes, memory: &memory, judged: &judged)
+      == .refused && judged == 5,
+    "the image is judged again on the new day")
+  context.expect(catalog.validate(), "the catalog's records are consistent")
+  context.expect(memory.live == 0, "every judgement returned its workspace")
+}
+
 // MARK: loader.train-target
 
 private func trainAndTarget(_ context: inout Observations, _ judge: inout Judge) {
@@ -790,5 +1059,6 @@ func loaderCases() -> [GuestCase] {
     GuestCase("loader.page-integrity") { context in withJudge(&context, pageIntegrity) },
     GuestCase("loader.expiry-revocation") { context in withJudge(&context, expiryAndRevocation) },
     GuestCase("loader.train-target") { context in withJudge(&context, trainAndTarget) },
+    GuestCase("loader.trust-state") { context in withJudge(&context, trustState) },
   ]
 }

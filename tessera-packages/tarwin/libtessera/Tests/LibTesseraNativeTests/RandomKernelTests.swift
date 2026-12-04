@@ -47,6 +47,14 @@ private final class RandomKernel: KernelRandomCallContext {
 
   var remainingBlocks: Int { random.remainingBlocks }
 
+  /// Spend output inside the kernel, so a boundary test does not have to
+  /// enter it once for every block a sample covers.
+  func drainBlocks(_ blocks: Int) -> Bool {
+    guard blocks > 0, blocks <= remainingBlocks else { return false }
+    var output = [UInt8](repeating: 0, count: blocks * 32)
+    return output.withUnsafeMutableBytes { random.fill($0, generation: generation) }
+  }
+
   private func publish() {
     let (low, high) = generation.wireWords
     publisher.publish(low: low, high: high)
@@ -283,23 +291,23 @@ private func draw(
 
   @Test func theKernelSeedsNoMoreThreadsThanItsEntropyCovers() throws {
     try onEveryISA { tessera, kernel, page in
-      // Each seed spends part of what one entropy sample covers.
-      var spent = 0
-      while kernel.remainingBlocks > 0 {
-        var generator = ThreadRandom()
-        let left = kernel.remainingBlocks
-        #expect(draw(&generator, &tessera, page, count: 8) != nil)
-        #expect(kernel.remainingBlocks < left)
-        spent += 1
-      }
-      #expect(kernel.seeds.count == spent)
+      // Spend all but one block inside the kernel. The last one is spent by
+      // a thread's seed, which is the boundary the call enforces.
+      #expect(kernel.remainingBlocks > 1)
+      #expect(kernel.drainBlocks(kernel.remainingBlocks - 1))
+      #expect(kernel.remainingBlocks == 1)
+      var generator = ThreadRandom()
+      #expect(draw(&generator, &tessera, page, count: 8) != nil)
+      #expect(kernel.remainingBlocks == 0)
+      #expect(kernel.seeds.count == 1)
+
       // A new thread is refused until the next sample arrives.
       var late = ThreadRandom()
       #expect(draw(&late, &tessera, page) == nil)
-      #expect(kernel.seeds.count == spent)
+      #expect(kernel.seeds.count == 1)
       #expect(kernel.reseed(with: 0x77))
       #expect(draw(&late, &tessera, page) != nil)
-      #expect(kernel.seeds.count == spent + 1)
+      #expect(kernel.seeds.count == 2)
     }
   }
 
