@@ -101,6 +101,9 @@ struct KiosBuild: AsyncParsableCommand {
   @Option(help: "SwiftPM build system: native, swiftbuild or xcode (default: SwiftPM's default).")
   var buildSystem: String?
 
+  @Option(help: "Maximum number of concurrent build jobs (SwiftPM's --jobs).")
+  var jobs: String?
+
   @Option(
     name: .customLong("Xswiftc"), parsing: .unconditionalSingleValue,
     help: "A flag for the Swift compiler, for every package (repeat for more).")
@@ -133,6 +136,13 @@ struct KiosBuild: AsyncParsableCommand {
     let configuration = try BuildConfiguration(argument: configuration ?? "Debug")
     let parsedBuildSystem = try buildSystem.map(BuildSystem.init(argument:))
     let buildDestination = try destination.map(Destination.init(specifier:))
+    var jobCount: Int?
+    if let jobs {
+      guard let parsed = Int(jobs), parsed > 0 else {
+        throw KCodeError.invalidArgument("--jobs must be a positive integer, not `\(jobs)`")
+      }
+      jobCount = parsed
+    }
     let flags = swiftFlags.flatMap { ["-Xswiftc", $0] } + cFlags.flatMap { ["-Xcc", $0] }
     let target = buildDestination?.targetTriple ?? "the host"
     let selection = included.isEmpty ? "\(tree.packages.count) packages" : "\(Set(included).count) requested packages"
@@ -148,7 +158,7 @@ struct KiosBuild: AsyncParsableCommand {
     let built = try await tree.build(
       into: sdk, using: driver, configuration: configuration, buildSystem: parsedBuildSystem,
       toolchain: toolchain, extraSwiftFlags: flags, excluding: Set(excluded),
-      including: included.isEmpty ? nil : Set(included), destination: buildDestination)
+      including: included.isEmpty ? nil : Set(included), jobs: jobCount, destination: buildDestination)
     print("Built \(built.count) packages; SDK at \(sdk.path)")
   }
 }

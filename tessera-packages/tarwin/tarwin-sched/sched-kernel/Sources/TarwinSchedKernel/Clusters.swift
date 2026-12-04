@@ -35,6 +35,24 @@ struct PlatformFrequencyHardware<Platform: KernelSchedulerPlatform>: SchedulerFr
   }
 }
 
+/// What one thermal-pressure reaction did in the kernel scheduler. The
+/// frequency pass is first because section 26.4 caps a cluster's frequency
+/// before restricting its work; `frequency` is nil only when the platform
+/// publishes no operating points for the cluster. The runtime caps are then
+/// installed on every CPU of the cluster in the same scheduler-lock
+/// serialization, so no thread can observe the looser class policy beside
+/// the newer thermal ceiling.
+public struct KernelThermalReactionStep: Equatable, Sendable {
+  public let frequency: ClusterFrequencyStep?
+  public let throttle: SchedulerClusterThrottleStep
+
+  @_semantics("tarwin.context.any")
+  public init(frequency: ClusterFrequencyStep?, throttle: SchedulerClusterThrottleStep) {
+    self.frequency = frequency
+    self.throttle = throttle
+  }
+}
+
 extension KernelScheduler {
   // Invariant: The storage and the indices are as this file's header
   // states, used under the scheduler lock.
@@ -194,6 +212,67 @@ extension KernelScheduler {
       unsafe cluster.pointee.nextPassAt =
         overflow ? KernelSchedulerCluster.never - 1 : min(next, KernelSchedulerCluster.never - 1)
     }
+  }
+
+  /// Apply one thermal-pressure reaction to a whole cluster. The platform
+  /// must already have moved its thermal ceiling before calling this: the
+  /// frequency pass below reads that ceiling and asks the hardware first,
+  /// exactly as section 26.4 orders the protection, and the class runtime
+  /// caps are installed second. Both halves are inside one scheduler-lock
+  /// serialization. A hardware refusal arms the cluster's ordinary periodic
+  /// pass for another attempt; it never suppresses the class restrictions.
+  ///
+  /// Nil means no such compact cluster or an invalid policy, with nothing
+  /// changed. A nil frequency step in the result means the platform does not
+  /// publish operating points for the cluster; the class caps are still the
+  /// enforceable half of the reaction.
+  // Invariant: as this file's header; the compact cluster identifier is
+  // checked before the cluster record is indexed. The reschedule closure
+  // only names CPUs the coordinator's validated cluster lists supplied.
+  @_semantics("tarwin.context.any")
+  public func applyThermalReaction(
+    cluster: UInt32, policy: ThermalThrottlePolicy?
+  ) -> KernelThermalReactionStep? {
+    guard cluster < UInt32(clusterCount), policy?.isValid ?? true else { return nil }
+    let mask = enter()
+    let cpu = Platform.currentCPU()
+    let now = monotonic()
+    let record = unsafe clusters + Int(cluster)
+    guard unsafe record.pointee.id == cluster else {
+      leave(mask)
+      return nil
+    }
+
+    var frequencyStep: ClusterFrequencyStep?
+    if let domain = Platform.frequencyDomain(cluster: cluster) {
+      unsafe record.pointee.governed = true
+      let ceiling = Platform.thermalCeilingHz(cluster: cluster)
+      let intervals = Platform.workIntervalDemandPpb(cluster: cluster, at: now)
+      var hardware = PlatformFrequencyHardware<Platform>()
+      let step = unsafe coordinator.pointee.runClusterFrequencyPass(
+        cluster: cluster, now: now,
+        utilizationSamples: UnsafeMutableBufferPointer(start: utilizationSamples, count: cpuCount),
+        workIntervalPpb: intervals, points: domain.points, thermalCeilingHz: ceiling,
+        boostPolicy: domain.boost, control: &record.pointee.frequency, hardware: &hardware)
+      frequencyStep = step
+      unsafe record.pointee.frequencyPasses &+= 1
+      if step.outcome == .refused {
+        unsafe record.pointee.frequencyDue = true
+        unsafe armClusterPass(record, now: now, from: cpu)
+      }
+    }
+
+    guard
+      let throttleStep = unsafe coordinator.pointee.applyThermalThrottle(
+        cluster: cluster, policy: policy, now: now,
+        reschedule: { target in notify(target, from: cpu) })
+    else {
+      leave(mask)
+      return nil
+    }
+    settle(cpu)
+    leave(mask)
+    return KernelThermalReactionStep(frequency: frequencyStep, throttle: throttleStep)
   }
 
   /// The platform says that what the frequency of a processor's cluster

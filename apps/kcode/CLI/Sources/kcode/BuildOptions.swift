@@ -38,6 +38,9 @@ struct BuildOptions: ParsableArguments {
   @Option(name: .customLong("Xswiftc"), parsing: .upToNextOption, help: "Extra flags for the Swift compiler.")
   var extraSwiftFlags: [String] = []
 
+  @Option(help: "Maximum number of concurrent build jobs (SwiftPM's --jobs).")
+  var jobs: String?
+
   @Option(help: "Where build products go (SwiftPM's --scratch-path).")
   var derivedData: String?
 
@@ -62,6 +65,12 @@ struct BuildOptions: ParsableArguments {
     request.kiosAliasing = kios
     request.kiosModules = kiosModules.map(URL.init(fileURLWithPath:))
     request.extraSwiftFlags = extraSwiftFlags
+    if let jobs {
+      guard let count = Int(jobs), count > 0 else {
+        throw KCodeError.invalidArgument("--jobs must be a positive integer, not `\(jobs)`")
+      }
+      request.jobs = count
+    }
     request.derivedData = derivedData.map(URL.init(fileURLWithPath:))
     request.toolchain = toolchain
     return request

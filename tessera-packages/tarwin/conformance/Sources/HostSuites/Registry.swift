@@ -1628,6 +1628,102 @@ let hostSuiteEntries: [HostSuiteEntry] = [
     filter: "TarwinCounterKernelTests",
     relatedCases: ["trace.counters-ownership", "trace.counter-callchains"] + syscallCases,
     additionalSuites: ["system-calls"]),
+  HostSuiteEntry(
+    "arch-hosted.conformance", suite: "objects-ipc", package: "tarwin-arch-hosted/conformance",
+    filter: "HostedConformanceTests", relatedCases: objectCases + ipcCases + schedulerCases,
+    additionalSuites: ["scheduling"]),
+  HostSuiteEntry(
+    "fuzz.ipc", suite: "objects-ipc", package: "conformance/fuzz",
+    filter: "IpcFuzzTests", relatedCases: ipcCases + ["ring.continuous-fuzz"]),
+  HostSuiteEntry(
+    "fuzz.sync", suite: "scheduling", package: "conformance/fuzz",
+    filter: "SyncFuzzTests",
+    relatedCases: ["sched.inheritance-donation", "sched.precedence-starvation", "ipc.cancel"],
+    additionalSuites: ["objects-ipc"]),
+  HostSuiteEntry(
+    "scale.conformance", suite: "limits", package: "conformance/scale",
+    filter: "ScaleConformanceTests",
+    relatedCases: objectCases + ipcCases + schedulerCases + memoryCases + limitCases,
+    additionalSuites: ["objects-ipc", "scheduling", "memory"]),
+  HostSuiteEntry(
+    "block.qos", suite: "storage", package: "tarwin-block/qos",
+    filter: "TarwinBlockQosTests", relatedCases: ["storage.qos"]),
+  HostSuiteEntry(
+    "device.restart-manager", suite: "devices", package: "tarwin-device/restart",
+    filter: "TarwinDeviceRestartTests", relatedCases: ["device.restart-under-load"]),
+  HostSuiteEntry(
+    "ipc.large", suite: "objects-ipc", package: "tarwin-ipc/large",
+    filter: "TarwinIPCLargeTests",
+    relatedCases: ["ipc.channel", "limits.channel-bytes", "limits.channel-handles"],
+    additionalSuites: ["limits"]),
+  HostSuiteEntry(
+    "ipc.services", suite: "objects-ipc", package: "tarwin-ipc/services",
+    filter: "TarwinIPCServicesTests",
+    relatedCases: ["ipc.channel", "ipc.call", "ipc.peer-death"]),
+  HostSuiteEntry(
+    "loader.linking", suite: "loader-signing", package: "tarwin-loader/linking",
+    filter: "TarwinLoaderLinkingTests",
+    relatedCases: ["loader.relocations", "loader.image-integrity", "loader.train-target"]),
+  HostSuiteEntry(
+    "memory.reclaim", suite: "memory", package: "tarwin-mm/reclaim",
+    filter: "TarwinMMReclaimTests",
+    relatedCases: ["memory.compression-swap", "memory.purge-jetsam"]),
+  HostSuiteEntry(
+    "memory.virt", suite: "memory", package: "tarwin-mm/virt",
+    filter: "TarwinMMVirtTests",
+    relatedCases: ["memory.cow", "memory.file", "memory.sva", "memory.tags"]),
+  HostSuiteEntry(
+    "network.ipv6", suite: "network", package: "tarwin-net/ipv6",
+    filter: "TarwinNetIPv6Tests", relatedCases: ["net.ipv6"]),
+  HostSuiteEntry(
+    "power.thermal-propagation", suite: "power", package: "tarwin-power/thermal",
+    filter: "TarwinThermalTests", relatedCases: ["power.thermal"]),
+  HostSuiteEntry(
+    "probes.verified", suite: "probes", package: "tarwin-probe/verified",
+    filter: "TarwinProbeVerifiedTests",
+    relatedCases: [
+      "probes.verifier-positive", "probes.verifier-negative", "probes.signed-native",
+      "probes.resource", "probes.maps-and-rings", "probes.helper-isolation",
+    ]),
+  HostSuiteEntry(
+    "scheduling.energy", suite: "scheduling", package: "tarwin-sched/energy",
+    filter: "TarwinSchedEnergyTests",
+    relatedCases: ["sched.heterogeneous-placement", "power.thermal"],
+    additionalSuites: ["power"]),
+  HostSuiteEntry(
+    "security.attestation", suite: "security", package: "tarwin-security/attest",
+    filter: "TarwinAttestTests",
+    relatedCases: ["security.measured-firmware", "security.attestation-challenge"]),
+  HostSuiteEntry(
+    "sync.advanced", suite: "scheduling", package: "tarwin-sync/advanced",
+    filter: "TarwinSyncAdvancedTests",
+    relatedCases: ["sched.inheritance-donation", "sched.precedence-starvation", "ipc.cancel"],
+    additionalSuites: ["objects-ipc"]),
+  HostSuiteEntry(
+    "syscall.edge", suite: "system-calls", package: "tarwin-syscall/edge",
+    filter: "TarwinSyscallEdgeTests", relatedCases: syscallCases),
+  HostSuiteEntry(
+    "task.lifecycle", suite: "objects-ipc", package: "tarwin-task/lifecycle",
+    filter: "TarwinTaskLifecycleTests",
+    relatedCases: [
+      "objects.handle-lifetime", "memory.purge-jetsam",
+    ],
+    additionalSuites: ["memory"]),
+  HostSuiteEntry(
+    "time.deep", suite: "scheduling", package: "tarwin-time/deep",
+    filter: "TarwinTimeDeepTests",
+    relatedCases: ["time.clock-page", "time.timer-deadlines", "sched.deadline-admission-budget"]),
+  HostSuiteEntry(
+    "trfs.journal", suite: "storage", package: "trfs/journal",
+    filter: "TRFSJournalTests",
+    relatedCases: ["storage.power-cut", "storage.trfs-format-reference"]),
+  HostSuiteEntry(
+    "tvmm.devices", suite: "hypervisor", package: "tvmm/devices",
+    filter: "TVMMDevicesTests",
+    relatedCases: [
+      "tvmm.console", "tvmm.block-multiqueue", "tvmm.net-nat-bridge", "tvmm.rng",
+      "tvmm.balloon", "tvmm.pmem",
+    ]),
 ]
 
 func hostSuiteEntrySuites(_ entry: HostSuiteEntry) -> [String] {

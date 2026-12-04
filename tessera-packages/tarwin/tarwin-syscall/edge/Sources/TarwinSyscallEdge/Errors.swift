@@ -119,6 +119,24 @@ public enum ErrorExactnessIssue: Equatable, Sendable {
   case missingAuditReference
   case missingRequiredSize
   case forbiddenDetail
+  case missingErrorFlags(UInt16)
+  case unexpectedErrorFlags(UInt16)
+}
+
+/// The flag bits LibTessera's structured Error carries by definition for a
+/// code: policy failures have an audit reference, Internal a backend code,
+/// and the two transient states that clear by waiting are retryable.
+public func impliedSyscallErrorFlags(_ error: SyscallErrorCode) -> UInt16 {
+  switch error {
+  case .notEntitled, .protectedNode, .grantExpired, .grantRevoked, .userDenied:
+    1 << 0
+  case .internal:
+    1 << 1
+  case .shouldWait, .busy:
+    1 << 2
+  default:
+    0
+  }
 }
 
 private func detailIssue(of error: SyscallErrorCode, detail: UInt64) -> ErrorExactnessIssue? {
@@ -157,6 +175,39 @@ public func errorExactnessIssue(of result: CallResult) -> ErrorExactnessIssue? {
     return .unknownErrorCode(code)
   }
   return detailIssue(of: error, detail: result.detail)
+}
+
+/// Assess the packed first word and detail word of the 16-byte structured
+/// Error used inside completions and service replies. Unlike the syscall
+/// status word, bits 48...63 are meaningful flags here; they must be exactly
+/// the flags the error code implies, neither missing nor invented.
+public func errorWireExactnessIssue(packed: UInt64, detail: UInt64) -> ErrorExactnessIssue? {
+  if packed == 0 {
+    return detail == 0 ? nil : .successDetailNonzero
+  }
+  let code = UInt32(truncatingIfNeeded: packed)
+  if code == 0 { return .zeroCodeWithSubsystem }
+  let subsystemWord = UInt16(truncatingIfNeeded: packed >> 32)
+  guard let subsystem = SyscallSubsystem(rawValue: subsystemWord) else {
+    return .unknownSubsystem(subsystemWord)
+  }
+  if SyscallErrorCode.isDeviceKitReserved(code) {
+    guard subsystem == .deviceKit else { return .deviceKitCodeOutsideDeviceKit }
+    // DeviceKit owns the meaning of its reserved errors, including their
+    // detail and backend flags. Only their ownership is kernel-ABI exactness.
+    return nil
+  }
+  guard let error = SyscallErrorCode(rawValue: code) else {
+    return .unknownErrorCode(code)
+  }
+  if let issue = detailIssue(of: error, detail: detail) { return issue }
+  let flags = UInt16(truncatingIfNeeded: packed >> 48)
+  let implied = impliedSyscallErrorFlags(error)
+  let missing = implied & ~flags
+  if missing != 0 { return .missingErrorFlags(missing) }
+  let unexpected = flags & ~implied
+  if unexpected != 0 { return .unexpectedErrorFlags(unexpected) }
+  return nil
 }
 
 /// Assess a result produced by the kernel itself. Besides the wire shape, the

@@ -229,23 +229,30 @@ kernel continues. The x64 chain uses the same test kernel and the same host
 processor rule as the x64 slot scenarios.
 
 `boot-config-scenarios.sh` validates section 6.3's configuration admission on
-the raw-payload chain (aarch64 and rv64):
+the raw-payload chain (aarch64 and rv64) and on the Secure Boot UEFI chain
+(aarch64, x64 and rv64):
 
     bash ./boot-config-scenarios.sh soc aarch64 <work>
     bash ./boot-config-scenarios.sh soc rv64 <work>
+    bash ./boot-config-scenarios.sh uefi x64 <work>
 
-It uses tarboot's owner preparation to build the payload, test kernel and
-signed members once, then packs several archives under the same disposable
-identity. Canonical empty and debug-flag configurations must enter the kernel
-(the debug boot is the positive control proving the signature's flag allowance
-is not simply a refusal of every flag). A configuration naming a kernel option
-(this train's signatures allow none), a noncanonical member order, an unknown
-flag or a repeated flag must be refused
-as malformed configuration on each of the slot's three tries, with no kernel
-entry and no signature or rollback diagnostic. Because every archive is
-validly signed by the same identity, those refusals cannot be mistaken for
-signature or anti-rollback failures. The UEFI form of this scenario is not
-yet implemented; x64 has no raw-payload chain.
+It uses tarboot's owner preparation to build the payload or application, the
+boot-path test kernel and signed members once, then packs several archives
+under the same disposable identity. Canonical empty and debug-flag
+configurations must enter the kernel from slot A (the debug boot is the
+positive control proving the signature's flag allowance is not simply a
+refusal of every flag). A configuration naming a kernel option (this train's
+signatures allow none), a noncanonical member order, an unknown flag or a
+repeated flag must be refused on each of slot A's three tries. The correctly
+signed slot-B control then boots exactly once, and the protected state must
+be the spent-A/fallback-B state; a signature or anti-rollback diagnostic
+fails the scenario. Because every archive is validly signed by the same
+identity, those refusals cannot be mistaken for signature or anti-rollback
+failures. The raw chain names the malformed configuration on its console;
+the UEFI application has only its generic authenticated-set refusal there,
+so the positive controls, exact try count, fallback and protected state are
+what make the refusal specific. x64 has no raw-payload chain and is covered
+by the UEFI chain.
 
 `soft-reboot.sh` runs the tree's QEMU soft-reboot probe for section 6.4
 rule 3 (and the section 29.3 sequence it depends on) on one, several or all

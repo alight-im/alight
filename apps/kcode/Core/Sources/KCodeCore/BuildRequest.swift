@@ -29,6 +29,9 @@ public struct BuildRequest: Sendable {
   public var kiosModules: URL?
   /// Extra `-Xswiftc` arguments passed through verbatim.
   public var extraSwiftFlags: [String]
+  /// The maximum number of concurrent SwiftPM build jobs; nil uses
+  /// SwiftPM's default.
+  public var jobs: Int?
   /// `-derivedDataPath`, kept for compatibility; SwiftPM's `--scratch-path`
   /// receives it.
   public var derivedData: URL?
@@ -70,6 +73,7 @@ public struct BuildRequest: Sendable {
     kiosAliasing = ProcessInfo.processInfo.environment["KCODE_NO_KIOS"] != "1"
     kiosModules = nil
     extraSwiftFlags = []
+    jobs = nil
     derivedData = nil
     automaticallyResolveDependencies = false
     toolchain = nil

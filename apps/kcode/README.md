@@ -42,7 +42,9 @@ all use that same scratch directory. `--derived-data` (or xcodebuild's
 `-derivedDataPath`) chooses the scratch directory explicitly. Build, test
 and run pass SwiftPM's `--disable-automatic-resolution`: they never rewrite
 `Package.resolved` inside the checkout; `kcode resolve` or `kcode update`
-is the explicit dependency-resolution step.
+is the explicit dependency-resolution step. `--jobs <count>` caps SwiftPM's
+concurrent build work for build, test, run and `kcode kios build` (the
+xcodebuild-compatible `-jobs` does the same).
 
 For a package inside a KiOS tree, `kcode run` also starts the program with
 `PACKAGE_RESOURCE_BUNDLE_PATH` naming the products directory and, on targets
