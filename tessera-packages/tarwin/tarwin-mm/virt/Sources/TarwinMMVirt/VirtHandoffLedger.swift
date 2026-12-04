@@ -293,7 +293,7 @@ public struct VirtHandoffLedger: ~Copyable {
       return records[slot].writeConsumers + records[slot].executeConsumers
     case .copyOnWrite, .privateFileCopy, .compression, .swapOut, .decommit,
       .objectDestruction, .purge, .cachePolicyChange, .protectToNone, .fileEviction,
-      .recompression, nil:
+      .recompression, .decompressionRestore, .swapInRestore, nil:
       return records[slot].consumers
     }
   }
@@ -422,18 +422,24 @@ public struct VirtHandoffLedger: ~Copyable {
 
   /// Ask for ownership transfer. If no record exists one is opened with zero
   /// consumers, because lease release still needs an auditable handoff even
-  /// when no fault ever published the page. Repeated requests for the same
-  /// mutation are idempotent; a different mutation is a conflict rather than
-  /// a queued silent rewrite of ownership.
+  /// when no fault ever published the page. Repeated pressure-work requests
+  /// for the same mutation are idempotent; fault restoration is deliberately
+  /// not, because one completion retires storage another concurrent reader
+  /// could still be consuming. A different mutation or a second restoration
+  /// is a conflict rather than a queued silent rewrite of ownership.
   public borrowing func requestTransfer(
     _ identity: VirtBackingIdentity, kind: VirtBackingKind, lease: VirtPagerLease?,
     mutation: VirtBackingMutation
   ) -> VirtTransferStatus {
     guard let opened = openRecord(identity, kind: kind, lease: lease)
-      ?? existingTransferSlot(identity, mutation: mutation)
+      ?? existingTransferSlot(identity, kind: kind, lease: lease)
     else { return .invalid }
     let slot = opened
-    if records[slot].state != .open, records[slot].mutation != mutation { return .conflict }
+    if records[slot].state != .open {
+      guard records[slot].mutation == mutation,
+        !virtBackingMutationIsFaultRestoration(mutation)
+      else { return .conflict }
+    }
     if records[slot].state == .open {
       records[slot].mutation = mutation
       records[slot].transferSerial &+= 1
@@ -445,11 +451,12 @@ public struct VirtHandoffLedger: ~Copyable {
   }
 
   private func existingTransferSlot(
-    _ identity: VirtBackingIdentity, mutation: VirtBackingMutation
+    _ identity: VirtBackingIdentity, kind: VirtBackingKind, lease: VirtPagerLease?
   ) -> Int? {
     var probes = 0
     guard let found = slot(for: identity, probes: &probes),
-      records[found].mutation == mutation
+      records[found].kind == kind,
+      leaseCompatible(records[found].lease, lease)
     else { return nil }
     return found
   }
@@ -475,7 +482,11 @@ public struct VirtHandoffLedger: ~Copyable {
   /// Cancel a transfer after revocation but before mutation. Consumers that
   /// were already revoked will fault again and republish; those still present
   /// remain exact. This is the correct failure path for a copy that could not
-  /// allocate a frame: the old backing was never replaced.
+  /// allocate a frame: the old backing was never replaced. When neither a
+  /// consumer, an admission nor lease ownership remains, the record itself
+  /// closes as well: it carries no authority, and keeping one empty record per
+  /// failed backing operation would eventually exhaust fixed coordination
+  /// storage under pressure.
   public borrowing func cancelTransfer(
     _ identity: VirtBackingIdentity, mutation: VirtBackingMutation
   ) -> Bool {
@@ -487,6 +498,12 @@ public struct VirtHandoffLedger: ~Copyable {
     records[found].state = .open
     records[found].mutation = nil
     records[found].transferSerial &+= 1
+    if records[found].consumers == 0 && records[found].admissions == 0
+      && records[found].lease == nil
+    {
+      unlink(found)
+      releaseSlot(found)
+    }
     return true
   }
 

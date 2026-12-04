@@ -363,6 +363,85 @@ final class VirtFaultDirectorTests: XCTestCase {
     }
   }
 
+  func testCompressedRestorationExcludesConcurrentStorageConsumersUntilCompletion() {
+    withDirector { director in
+      guard case .transaction(let transaction, .restoreBacking(.decompress, backingID)) = director.begin(
+        request(access: .read), lookup: mapping(kind: .compressed))
+      else { return XCTFail("compressed memory must decompress") }
+      let inFlight = director.handoffs.snapshot(of: backingID)
+      XCTAssertEqual(inFlight?.mutation, .decompressionRestore)
+      XCTAssertEqual(inFlight?.state, .readyForMutation)
+      XCTAssertEqual(
+        director.beginBackingTransfer(
+          backingID, kind: .compressed, lease: nil, mutation: .swapOut),
+        .conflict)
+
+      let competingReader = VirtConsumer.cpu(addressSpace: 10)
+      XCTAssertEqual(
+        director.begin(
+          request(access: .read, consumer: competingReader), lookup: mapping(kind: .compressed)),
+        .terminal(.retry))
+      XCTAssertEqual(director.activeTransactions(), 1)
+
+      let restoredID = VirtBackingIdentity(object: 71, page: 2, backing: 82003)
+      XCTAssertTrue(director.backingOperationStarted(transaction))
+      let advanced = director.finishBacking(
+        transaction, completion: .resolvedWithoutLease(restoredID, tags: false), mappingEpoch: 1)
+      XCTAssertEqual(advanced.handoff?.identity, backingID)
+      guard case .publish(restoredID, _) = advanced.step else {
+        return XCTFail("completed decompression must publish resident replacement backing")
+      }
+      XCTAssertNil(director.handoffs.snapshot(of: backingID))
+    }
+  }
+
+  func testSwapInRestorationOwnsTheSwapGenerationWhileReadIsInFlight() {
+    withDirector { director in
+      guard case .transaction(_, .restoreBacking(.swapIn, backingID)) = director.begin(
+        request(access: .write), lookup: mapping(kind: .swapped))
+      else { return XCTFail("swapped memory must be restored") }
+      XCTAssertEqual(director.handoffs.snapshot(of: backingID)?.mutation, .swapInRestore)
+      let competingReader = VirtConsumer.cpu(addressSpace: 10)
+      XCTAssertEqual(
+        director.begin(
+          request(access: .read, consumer: competingReader), lookup: mapping(kind: .swapped)),
+        .terminal(.retry))
+    }
+  }
+
+  func testFailedRestorationReopensSourceBackingForAFreshFault() {
+    withDirector { director in
+      guard case .transaction(let transaction, _) = director.begin(
+        request(access: .read), lookup: mapping(kind: .compressed))
+      else { return XCTFail("compressed memory must decompress") }
+      XCTAssertTrue(director.backingOperationStarted(transaction))
+      let failed = director.finishBacking(transaction, completion: .failed, mappingEpoch: 1)
+      guard case .terminal(.exception(let exception)) = failed.step else {
+        return XCTFail("failed decompression must be a backing failure")
+      }
+      XCTAssertEqual(exception.kind, .backingFailure)
+      XCTAssertNil(director.handoffs.snapshot(of: backingID))
+      XCTAssertEqual(director.handoffs.activeCount(), 0)
+
+      guard case .transaction(_, .restoreBacking(.decompress, backingID)) = director.begin(
+        request(access: .read), lookup: mapping(kind: .compressed))
+      else { return XCTFail("a failed restoration must not strand its source backing") }
+    }
+  }
+
+  func testCancellingUnstartedRestorationReleasesItsBackingTransferStorage() {
+    withDirector { director in
+      guard case .transaction(_, .restoreBacking(.decompress, backingID)) = director.begin(
+        request(access: .read), lookup: mapping(kind: .compressed))
+      else { return XCTFail("compressed memory must decompress") }
+      XCTAssertEqual(director.handoffs.activeCount(), 1)
+      XCTAssertEqual(director.cancelFaults(consumer: consumer), 1)
+      XCTAssertEqual(director.activeTransactions(), 0)
+      XCTAssertNil(director.handoffs.snapshot(of: backingID))
+      XCTAssertEqual(director.handoffs.activeCount(), 0)
+    }
+  }
+
   func testFailedPublicationCancelsOnlyTheReservationAndAdmitsNoConsumer() {
     withDirector { director in
       guard case .transaction(let transaction, .restoreBacking(.none, backingID)) = director.begin(
