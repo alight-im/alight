@@ -57,6 +57,8 @@ public struct KernelScheduler<Platform: KernelSchedulerPlatform>: @unchecked Sen
   public let clusterCount: Int
   /// Each processor's last utilization sample, for the frequency passes.
   let utilizationSamples: UnsafeMutablePointer<SchedulerCPUUtilizationSample?>
+  /// Who waits on whose work (section 12.2 rule 3).
+  let propagation: UnsafeMutablePointer<WaitPropagation>
   public let policy: KernelSchedulerPolicy
 
   // MARK: Composition
@@ -74,14 +76,32 @@ public struct KernelScheduler<Platform: KernelSchedulerPlatform>: @unchecked Sen
   @_semantics("tarwin.context.any")
   static var inlineThreads: Int { 64 }
 
-  /// Bytes `compose` needs for `cpus` processors that each may host
-  /// `threadsPerCPU` threads and `timerSlots` sleeping threads, or nil for a
-  /// count the scheduler does not take.
+  /// Waits the propagation graph holds at once, and the buckets of each of
+  /// its two indexes: a thread is in one wait at a time, so by default as
+  /// many as there may be threads.
   @_semantics("tarwin.context.any")
-  public static func storageBytes(cpus: Int, threadsPerCPU: Int, timerSlots: Int) -> Int? {
+  static func waitGraph(cpus: Int, threadsPerCPU: Int, waitEdges: Int) -> (edges: Int, buckets: Int)? {
+    guard waitEdges >= 0, waitEdges <= 1 << 24, cpus > 0, threadsPerCPU > 0 else { return nil }
+    let (product, overflow) = cpus.multipliedReportingOverflow(by: threadsPerCPU)
+    guard !overflow else { return nil }
+    let edges = waitEdges > 0 ? waitEdges : min(product, 1 << 24)
+    var buckets = 1
+    while buckets < edges { buckets <<= 1 }
+    return (edges, buckets)
+  }
+
+  /// Bytes `compose` needs for `cpus` processors that each may host
+  /// `threadsPerCPU` threads and `timerSlots` sleeping threads, with
+  /// `waitEdges` threads waiting on another's work at once (zero: as many as
+  /// there may be threads), or nil for a count the scheduler does not take.
+  @_semantics("tarwin.context.any")
+  public static func storageBytes(
+    cpus: Int, threadsPerCPU: Int, timerSlots: Int, waitEdges: Int = 0
+  ) -> Int? {
     guard cpus > 0, cpus <= Coordinator.maximumCPUs, timerSlots > 0, timerSlots <= 1 << 20,
       let cells = SchedulerPlacementBoard.cellCount(cpus: cpus),
-      let extra = extensionSlots(threads: threadsPerCPU)
+      let extra = extensionSlots(threads: threadsPerCPU),
+      let graph = waitGraph(cpus: cpus, threadsPerCPU: threadsPerCPU, waitEdges: waitEdges)
     else { return nil }
     var bytes = 0
     @_semantics("tarwin.context.any")
@@ -108,6 +128,9 @@ public struct KernelScheduler<Platform: KernelSchedulerPlatform>: @unchecked Sen
     add(
       MemoryLayout<SchedulerCPUUtilizationSample?>.stride,
       MemoryLayout<SchedulerCPUUtilizationSample?>.alignment, cpus)
+    add(MemoryLayout<WaitPropagationSlot>.stride, MemoryLayout<WaitPropagationSlot>.alignment, graph.edges)
+    add(MemoryLayout<Int>.stride, MemoryLayout<Int>.alignment, 2 * graph.buckets)
+    add(MemoryLayout<WaitPropagation>.stride, MemoryLayout<WaitPropagation>.alignment, 1)
     // The memory given need not be aligned for the first reservation.
     return bytes + 64
   }
@@ -129,15 +152,18 @@ public struct KernelScheduler<Platform: KernelSchedulerPlatform>: @unchecked Sen
   @_semantics("tarwin.context.any")
   public static func compose(
     in memory: UnsafeMutableRawBufferPointer, cpus: UnsafeBufferPointer<KernelSchedulerCPU>,
-    clocks: UnsafePointer<SystemClocks>, threadsPerCPU: Int, timerSlots: Int, now: UInt64,
-    policy: KernelSchedulerPolicy = KernelSchedulerPolicy(), machine: (Int) -> Machine
+    clocks: UnsafePointer<SystemClocks>, threadsPerCPU: Int, timerSlots: Int, waitEdges: Int = 0,
+    now: UInt64, policy: KernelSchedulerPolicy = KernelSchedulerPolicy(),
+    machine: (Int) -> Machine
   ) -> KernelScheduler? {
     let count = cpus.count
     guard policy.clusterPeriodNS > 0, policy.timerBatch > 0,
-      let needed = storageBytes(cpus: count, threadsPerCPU: threadsPerCPU, timerSlots: timerSlots),
+      let needed = storageBytes(
+        cpus: count, threadsPerCPU: threadsPerCPU, timerSlots: timerSlots, waitEdges: waitEdges),
       memory.count >= needed, let base = memory.baseAddress,
       let cellCount = SchedulerPlacementBoard.cellCount(cpus: count),
-      let extra = extensionSlots(threads: threadsPerCPU)
+      let extra = extensionSlots(threads: threadsPerCPU),
+      let graph = waitGraph(cpus: count, threadsPerCPU: threadsPerCPU, waitEdges: waitEdges)
     else { return nil }
     var used = UInt(bitPattern: base)
     @_semantics("tarwin.context.any")
@@ -165,10 +191,12 @@ public struct KernelScheduler<Platform: KernelSchedulerPlatform>: @unchecked Sen
     else { return nil }
     for cpu in 0..<count {
       unsafe (processors + cpu).initialize(to: KernelSchedulerProcessor())
-      // Built in place: a run queue is too large for a kernel stack.
+      // Built in place: a run queue is too large for a kernel stack. Its
+      // identity is the index plus one: zero names no processor, and a run
+      // queue without an identity parks no receiver (section 16.4).
       unsafe (hearts + cpu).initialize(
         to: Heart(
-          now: now, identity: UInt64(cpu), machine: machine(cpu),
+          now: now, identity: UInt64(cpu) + 1, machine: machine(cpu),
           extending: UnsafeMutableBufferPointer(start: queueSlots + cpu * extra, count: extra)))
       unsafe (hearts + cpu).pointee.attachPlacementBoard(board, slot: cpu)
       guard
@@ -199,6 +227,10 @@ public struct KernelScheduler<Platform: KernelSchedulerPlatform>: @unchecked Sen
         storage: UnsafeMutableBufferPointer(start: ledgerSlots, count: count)))
     let clusters = unsafe reserve(KernelSchedulerCluster.self, count)
     let samples = unsafe reserve(SchedulerCPUUtilizationSample?.self, count)
+    let edges = unsafe reserve(WaitPropagationSlot.self, graph.edges)
+    let waiterIndex = unsafe reserve(Int.self, graph.buckets)
+    let ownerIndex = unsafe reserve(Int.self, graph.buckets)
+    let propagation = unsafe reserve(WaitPropagation.self, 1)
     guard used <= UInt(bitPattern: base) + UInt(memory.count) else { return nil }
     // A cluster's capacity is its processors' (section 12.3). Each cluster
     // is added where its first processor stands, with the members after it
@@ -227,11 +259,16 @@ public struct KernelScheduler<Platform: KernelSchedulerPlatform>: @unchecked Sen
         clusterCount += 1
       }
     }
+    unsafe propagation.initialize(
+      to: WaitPropagation(
+        storage: UnsafeMutableBufferPointer(start: edges, count: graph.edges),
+        waiterIndex: UnsafeMutableBufferPointer(start: waiterIndex, count: graph.buckets),
+        ownerIndex: UnsafeMutableBufferPointer(start: ownerIndex, count: graph.buckets)))
     return unsafe KernelScheduler(
       cpuCount: count, clocks: clocks, lockStorage: lock, processors: processors, hearts: hearts,
       timerQueues: queues, environments: environments, coordinator: coordinator, ledger: ledger,
       counterStorage: counters, clusters: clusters, clusterCount: clusterCount,
-      utilizationSamples: samples, policy: policy)
+      utilizationSamples: samples, propagation: propagation, policy: policy)
   }
 
   // MARK: What the scheduler holds
@@ -258,6 +295,15 @@ public struct KernelScheduler<Platform: KernelSchedulerPlatform>: @unchecked Sen
   @_semantics("tarwin.context.any")
   var environmentBuffer: UnsafeBufferPointer<SchedulerCPUEnvironment> {
     unsafe UnsafeBufferPointer(start: environments, count: cpuCount)
+  }
+
+  /// The index of the processor a scheduler event or measure names: a run
+  /// queue's identity is its processor's index plus one, since zero names
+  /// no processor in a receiver token. Nil for zero.
+  @_semantics("tarwin.context.any")
+  public static func processorIndex(ofEventCPU identity: UInt64) -> Int? {
+    guard identity != 0, identity - 1 <= UInt64(Int.max) else { return nil }
+    return Int(identity - 1)
   }
 
   /// A processor's counts. Exact for the caller's own processor with
@@ -523,15 +569,29 @@ public struct KernelScheduler<Platform: KernelSchedulerPlatform>: @unchecked Sen
     let counter = Platform.counterTicks()
     _ = lock()
     let cpu = Platform.currentCPU()
-    let now = time(at: Platform.counterTicks())
+    var now = time(at: Platform.counterTicks())
     var woken = 0
     while woken < policy.timerBatch, let due = unsafe timers(cpu).pointee.takeExpiration(at: now) {
-      // The timer is gone from the queue: the thread has none to take back.
-      if let record = unsafe Platform.record(of: due.cookie) {
-        unsafe record.pointee.sleepTimer = nil
-      }
-      wakeLocked(due.cookie, now: now.monotonic, from: cpu)
       woken += 1
+      // The timer is gone from the queue: the thread has none to take back.
+      guard let record = unsafe Platform.record(of: due.cookie) else { continue }
+      unsafe record.pointee.sleepTimer = nil
+      guard unsafe record.pointee.directWait else {
+        wakeLocked(due.cookie, now: now.monotonic, from: cpu)
+        continue
+      }
+      // The deadline of a direct operation: the owner of the wait ends it,
+      // under its own locks, so without the scheduler's (section 16.4).
+      unsafe record.pointee.directWait = false
+      unlock()
+      // What it makes runnable is selected below, as at the end of `direct`.
+      unsafe processor(cpu).pointee.inDirect = true
+      var queue = KernelDirectCPU(scheduler: self, cpu: cpu)
+      Platform.directWaitExpired(due.cookie, on: &queue)
+      _ = lock()
+      unsafe processor(cpu).pointee.inDirect = false
+      // The run queues were used at later instants meanwhile.
+      now = time(at: Platform.counterTicks())
     }
     Platform.fireTimerObjects(on: cpu, at: now)
     runClusterPassIfDue(cpu, now: now.monotonic)

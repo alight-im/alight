@@ -102,22 +102,25 @@ public protocol MemoryCallContext {
   /// the composition in place through this property; the value itself is
   /// noncopyable fixed-composition state, never a copied snapshot.
   var memory: MemoryComposition { get nonmutating set }
-  /// `bytes` of `object` are about to be mapped into the caller's address
-  /// space: a Memory object mapped shared, or the object a private or file
-  /// mapping owns. A composition with more than one address space records
-  /// here which spaces map an object, so `objectRangeIsMapped` and the
-  /// revocation of an object's translations ask those spaces only. False
-  /// refuses the mapping (the record is full).
-  func mappingAdded(_ object: MemoryObjectHandle, bytes: UInt64) -> Bool
-  /// `bytes` of a mapping of `object` left the caller's address space, or
-  /// a mapping announced with `mappingAdded` was not placed.
-  func mappingRemoved(_ object: MemoryObjectHandle, bytes: UInt64)
+  /// `bytes` of `object` from byte `offset` are about to be mapped into
+  /// the caller's address space: a Memory object mapped shared, or the
+  /// object a private or file mapping owns. A composition with more than
+  /// one address space records here which spaces map an object, so
+  /// `objectRangeIsMapped` and the revocation of an object's translations
+  /// ask those spaces only, and what the range adds to the caller's
+  /// footprint (section 13.13). The mapping is not in the address space
+  /// yet. False refuses the mapping (the record is full).
+  func mappingAdded(_ object: MemoryObjectHandle, offset: UInt64, bytes: UInt64) -> Bool
+  /// `bytes` of a mapping of `object` from byte `offset` left the caller's
+  /// address space, or a mapping announced with `mappingAdded` was not
+  /// placed. The mapping is no longer in the address space.
+  func mappingRemoved(_ object: MemoryObjectHandle, offset: UInt64, bytes: UInt64)
 }
 
 extension MemoryCallContext {
   public func drawPlacementEntropy() -> UInt64? { nil }
-  public func mappingAdded(_ object: MemoryObjectHandle, bytes: UInt64) -> Bool { true }
-  public func mappingRemoved(_ object: MemoryObjectHandle, bytes: UInt64) {}
+  public func mappingAdded(_ object: MemoryObjectHandle, offset: UInt64, bytes: UInt64) -> Bool { true }
+  public func mappingRemoved(_ object: MemoryObjectHandle, offset: UInt64, bytes: UInt64) {}
 
   public func revokeWritableTranslations(
     of object: MemoryObjectHandle, offset: UInt64, length: UInt64
@@ -641,7 +644,7 @@ public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
       discardNewMapObject(object, backing: backing, queryKoid: queryKoid)
       return memoryCallError(4)
     }
-    guard context.mappingAdded(object, bytes: length) else {
+    guard context.mappingAdded(object, offset: objectOffset, bytes: length) else {
       discardNewMapObject(object, backing: backing, queryKoid: queryKoid)
       return memoryCallError(32)
     }
@@ -650,7 +653,7 @@ public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
       writeRight: writeRight, executeRight: executeRight, fixed: fixed,
       dynamicBase: dynamicBase, guardBelow: guardBelow, guardAbove: guardAbove, options: options)
     else {
-      context.mappingRemoved(object, bytes: length)
+      context.mappingRemoved(object, offset: objectOffset, bytes: length)
       discardNewMapObject(object, backing: backing, queryKoid: queryKoid)
       return memoryCallError(fixed != nil ? 21 : 30)
     }
@@ -658,7 +661,7 @@ public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
       object, backing: backing, queryKoid: queryKoid, mappedBytes: length, noCommit: noCommit)
     else {
       rollbackMapping(base: base, length: length)
-      context.mappingRemoved(object, bytes: length)
+      context.mappingRemoved(object, offset: objectOffset, bytes: length)
       discardNewMapObject(object, backing: backing, queryKoid: queryKoid)
       return memoryCallError(90)
     }
@@ -717,14 +720,14 @@ public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
         fixed: fixed, hint: hint, length: length, guardBelow: guardBelow, guardAbove: guardAbove)
       else { return memoryCallError(30) }
       if !isPrivate {
-        guard context.mappingAdded(object, bytes: length) else { return memoryCallError(32) }
+        guard context.mappingAdded(object, offset: offset, bytes: length) else { return memoryCallError(32) }
         guard let base = placeMapping(
           object: object, objectOffset: offset, length: length, protection: protection, readRight: readRight,
           writeRight: writeRight, executeRight: executeRight, fixed: fixed,
           dynamicBase: dynamicBase,
           guardBelow: guardBelow, guardAbove: guardAbove, options: UInt32(options))
         else {
-          context.mappingRemoved(object, bytes: length)
+          context.mappingRemoved(object, offset: offset, bytes: length)
           return memoryCallError(fixed != nil ? 21 : 30)
         }
         context.memory.noteMapped(koid, bytes: length)
@@ -843,8 +846,8 @@ public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
       return memoryCallError(30)
     }
     let unmapped = context.withCallerSpace {
-      $0.unmapAndReleaseRange(base: base, size: length) { object, removed in
-        self.context.mappingRemoved(object, bytes: removed)
+      $0.unmapAndReleaseRange(base: base, size: length) { object, offset, removed in
+        self.context.mappingRemoved(object, offset: offset, bytes: removed)
         if self.context.memory.isInternalObject(object) {
           self.context.memory.noteInternalUnmapped(object, bytes: removed)
         } else {

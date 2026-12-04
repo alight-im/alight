@@ -298,7 +298,9 @@ final class KernelSchedulerBenchmarks: XCTestCase {
     let before = scheduler.clusterCounts(of: 0)!
     var rounds: UInt64 = 0
     measure {
-      for _ in 0..<1_024 {
+      // Few enough passes that a loaded machine's variation between runs
+      // stays under what XCTest accepts in absolute terms.
+      for _ in 0..<256 {
         FlatPlatform.state.now += scheduler.policy.clusterPeriodNS
         _ = interruptWork(scheduler)
         rounds += 1
@@ -309,5 +311,103 @@ final class KernelSchedulerBenchmarks: XCTestCase {
     XCTAssertEqual(after.passes - before.passes, rounds)
     XCTAssertEqual(after.frequencyPasses - before.frequencyPasses, rounds)
     XCTAssertGreaterThan(FlatPlatform.state.frequencyRequests, 0)
+  }
+
+  /// A synchronous call's thread states beside the thread limit's worth of
+  /// residents: a server parks as a receiver, a caller lends it its
+  /// scheduling context, the server gives it back with the reply.
+  func testDonationRoundTripBenchmarkAtThreadLimit() {
+    let scheduler = filled()
+    // One processor, so the caller wakes where the server parked.
+    for cpu in 1..<cpus { XCTAssertTrue(scheduler.setOnline(cpu, false)) }
+    let server: UInt64 = 1
+    let caller: UInt64 = 2
+    XCTAssertTrue(scheduler.wake(server))
+    FlatPlatform.drain()
+    measure {
+      for _ in 0..<1_024 {
+        var parked: BootstrapCPU.Receiver?
+        XCTAssertNotNil(scheduler.direct { parked = $0.waitForService(9, now: 0) })
+        XCTAssertTrue(scheduler.wake(caller))
+        FlatPlatform.drain()
+        guard let parked,
+          let (lent, _) = scheduler.direct({ $0.call(9, waiting: parked, now: 0) { true } }),
+          let lent
+        else { return XCTFail() }
+        XCTAssertEqual(scheduler.processor(0).pointee.onProcessor, server)
+        guard let (replied, _) = scheduler.direct({ $0.reply(lent, now: 0) { true } }), replied
+        else { return XCTFail() }
+        XCTAssertEqual(scheduler.processor(0).pointee.onProcessor, caller)
+        XCTAssertTrue(scheduler.block(caller))
+        FlatPlatform.drain()
+      }
+    }
+  }
+
+  /// The steady state of a server that replies and waits in one operation,
+  /// beside the thread limit's worth of residents: each call lends the
+  /// caller's scheduling context to the parked server, and each reply gives
+  /// it back and leaves the server parked for the next.
+  func testReplyAndWaitRoundTripBenchmarkAtThreadLimit() {
+    let scheduler = filled()
+    for cpu in 1..<cpus { XCTAssertTrue(scheduler.setOnline(cpu, false)) }
+    let server: UInt64 = 1
+    let caller: UInt64 = 2
+    XCTAssertTrue(scheduler.wake(server))
+    FlatPlatform.drain()
+    var parked: BootstrapCPU.Receiver?
+    XCTAssertNotNil(scheduler.direct { parked = $0.waitForService(9, now: 0) })
+    XCTAssertTrue(scheduler.wake(caller))
+    FlatPlatform.drain()
+    measure {
+      for _ in 0..<1_024 {
+        guard let waiting = parked,
+          let (lent, _) = scheduler.direct({ $0.call(9, waiting: waiting, now: 0) { true } }),
+          let lent
+        else { return XCTFail() }
+        XCTAssertEqual(scheduler.processor(0).pointee.onProcessor, server)
+        guard
+          let (ended, _) = scheduler.direct({ $0.replyAndWait(lent, now: 0) { true } }),
+          case .parked(let again) = ended
+        else { return XCTFail() }
+        parked = again
+        XCTAssertEqual(scheduler.processor(0).pointee.onProcessor, caller)
+      }
+    }
+  }
+
+  /// A wait begins and ends beside tens of thousands of other waits, with
+  /// the class it lends applied to its owner each time.
+  func testWaitPropagationBenchmarkBesideOtherWaits() {
+    let scheduler = filled()
+    let waits = residents / 2 - 1024
+    scheduler.withPropagation { graph, own, _ in
+      for waiter in 1...UInt64(waits) {
+        XCTAssertNotNil(
+          graph.begin(
+            .mutex, waiter: waiter, owner: waiter + UInt64(residents / 2),
+            waiterClass: own(waiter)!, ownerClass: own(waiter + UInt64(residents / 2))!))
+      }
+    }
+    guard case .reclassified = scheduler.reclassify(UInt64(waits) + 1, qos: SchedClass.interactive)
+    else { return XCTFail() }
+    let waiter = UInt64(waits) + 1
+    var owner = UInt64(residents) - 1023
+    measure {
+      for _ in 0..<1_024 {
+        scheduler.withPropagation { graph, own, inherit in
+          XCTAssertEqual(
+            graph.begin(
+              .mutex, waiter: waiter, owner: owner, waiterClass: own(waiter)!,
+              ownerClass: own(owner)!), SchedClass.interactive)
+          XCTAssertTrue(graph.forEachPropagationUpdate(from: owner, baseClass: own, body: inherit))
+        }
+        scheduler.withPropagation { graph, own, inherit in
+          XCTAssertTrue(graph.end(.mutex, waiter: waiter, owner: owner))
+          XCTAssertTrue(graph.forEachPropagationUpdate(from: owner, baseClass: own, body: inherit))
+        }
+        owner = owner == UInt64(residents) ? UInt64(residents) - 1023 : owner + 1
+      }
+    }
   }
 }

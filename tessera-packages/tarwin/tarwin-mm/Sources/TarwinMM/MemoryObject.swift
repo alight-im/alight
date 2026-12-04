@@ -99,6 +99,12 @@ public struct MemoryObjectRecord {
   fileprivate var cachePolicySharedPrevious = -1
   fileprivate var cachePolicySharedNext = -1
   fileprivate var cachePolicySharedOwner = -1
+  /// Entries of this slot the footprint summary currently charges (section
+  /// 13.13, MM-223): what lets a mapping of an object nothing is charged
+  /// for be counted without reading its pages. Slot state, like the entries
+  /// it counts: it outlives the object and is brought to zero by the drain
+  /// that follows the object's destruction.
+  fileprivate var footprintEntries = 0
   public init() {}
 }
 
@@ -166,6 +172,16 @@ public struct MemoryObjectPage {
   /// state: a pass clears every mark it can set before returning, so no
   /// allocation or per-pass generation is needed.
   fileprivate var footprintMarked = false
+  /// What the footprint summary last charged for this entry (MM-223): a
+  /// resident frame nothing else owns, and the stored size of its
+  /// compressed block. They change only in `drainFootprintChanges`, so a
+  /// reader between two drains sees one consistent charge.
+  fileprivate var footprintResident = false
+  fileprivate var footprintCompressedBytes: UInt32 = 0
+  /// Membership in the list of entries whose backing state no longer
+  /// matches that charge.
+  fileprivate var footprintPending = false
+  fileprivate var footprintPendingNext = -1
   public init() {}
 }
 
@@ -367,6 +383,10 @@ public struct MemoryObjectSpaceIndex {
   /// Frames inspected by the most recent aging epoch. This is conformance
   /// evidence, not backing state.
   public fileprivate(set) var lastResidentAgeVisits = 0
+  /// Entries whose backing state differs from what the footprint summary
+  /// charges for them, and how many: the whole work of the next drain.
+  public fileprivate(set) var footprintPendingHead = -1
+  public fileprivate(set) var footprintPendingCount = 0
   public init() {}
 }
 
@@ -853,6 +873,9 @@ public struct MemoryObjectSpace: ~Copyable {
     guard pages.indices.contains(frame) else { return }
     let head = pages[frame].frameShareHead
     guard head >= 0 else { return }
+    // The owner count decides whether the frame is private: the one entry
+    // that can gain or lose the charge is the head.
+    noteFootprint(head)
     if pages[frame].references == 1 && entries[head].frameShareNext < 0 {
       linkCompressionCandidate(head)
     } else {
@@ -909,6 +932,115 @@ public struct MemoryObjectSpace: ~Copyable {
     unlinkFrameShare(index)
     entries[index].page = frame
     if frame >= 0 { linkFrameShare(index) }
+    noteFootprint(index)
+  }
+
+  /// What section 13.13 charges for one backing entry now: whether it holds
+  /// a resident frame no other entry owns (the test of
+  /// `claimPrivateResidentPageForFootprint`), and the stored size of its
+  /// compressed block. A shared-slice window entry holds neither; its
+  /// backing entry does.
+  private func footprintState(_ index: Int) -> (resident: Bool, compressedBytes: UInt32) {
+    let entry = entries[index]
+    guard entry.aliasObject < 0 else { return (false, 0) }
+    if let compressed = entry.compressed {
+      return (false, UInt32(min(compressed.storedBytes, UInt64(UInt32.max))))
+    }
+    return (
+      entry.fileLease == 0 && entry.swapSlot < 0 && entry.page >= 0
+        && pages[entry.page].references == 1, 0
+    )
+  }
+
+  /// Queue one entry for the footprint drain when its backing state has
+  /// left what the summary charges for it. Every change of an entry's
+  /// frame, compressed block, swap slot or file lease, and every change of
+  /// a frame's owner count, ends here for the entries it can affect, so the
+  /// pending list is exactly the entries a drain has to look at.
+  private func noteFootprint(_ index: Int) {
+    guard !entries[index].footprintPending else { return }
+    let state = footprintState(index)
+    guard state.resident != entries[index].footprintResident
+      || state.compressedBytes != entries[index].footprintCompressedBytes
+    else { return }
+    entries[index].footprintPending = true
+    entries[index].footprintPendingNext = self.index.pointee.footprintPendingHead
+    self.index.pointee.footprintPendingHead = index
+    self.index.pointee.footprintPendingCount += 1
+  }
+
+  /// Whether a backing entry's state has left what the footprint summary
+  /// charges for it: whether `drainFootprintChanges` has anything to do.
+  public var footprintChangesPending: Bool { index.pointee.footprintPendingHead >= 0 }
+
+  /// Bring the footprint summary up to date with the backing state: each
+  /// entry whose charge changed since the last drain is visited once, with
+  /// the object and page that hold it (nil when that object is gone) and
+  /// the change in resident private pages and in compressed bytes. The
+  /// work is the entries that changed, never the objects or their sizes.
+  /// `visit` may read this space; it must not change backing state.
+  public borrowing func drainFootprintChanges(
+    _ visit: (
+      _ object: MemoryObjectHandle?, _ page: Int, _ residentPages: Int, _ compressedBytes: Int64
+    ) -> Void
+  ) {
+    while true {
+      let index = self.index.pointee.footprintPendingHead
+      guard index >= 0 else { return }
+      self.index.pointee.footprintPendingHead = entries[index].footprintPendingNext
+      self.index.pointee.footprintPendingCount -= 1
+      entries[index].footprintPending = false
+      entries[index].footprintPendingNext = -1
+      let state = footprintState(index)
+      let wasResident = entries[index].footprintResident
+      let wasBytes = entries[index].footprintCompressedBytes
+      guard state.resident != wasResident || state.compressedBytes != wasBytes else { continue }
+      entries[index].footprintResident = state.resident
+      entries[index].footprintCompressedBytes = state.compressedBytes
+      let object = index / pageCapacity
+      let page = index % pageCapacity
+      let charged = state.resident || state.compressedBytes != 0
+      if charged != (wasResident || wasBytes != 0) {
+        objects[object].footprintEntries += charged ? 1 : -1
+      }
+      let live = objects[object].kind != .empty && page < objects[object].pages
+      visit(
+        live ? MemoryObjectHandle(slot: object, generation: objects[object].generation) : nil,
+        page, (state.resident ? 1 : 0) - (wasResident ? 1 : 0),
+        Int64(state.compressedBytes) - Int64(wasBytes))
+    }
+  }
+
+  /// Visit each page of `pageRange` of `handle` the footprint summary
+  /// charges, with the object and page whose entry holds the charge (the
+  /// owner, for a shared slice), whether it is a resident private frame,
+  /// and its compressed bytes. An object nothing is charged for costs
+  /// nothing; otherwise the work is the pages of the range.
+  public borrowing func forEachFootprintPage(
+    _ handle: MemoryObjectHandle, pageRange: Range<Int>,
+    _ visit: (
+      _ owner: MemoryObjectHandle, _ page: Int, _ resident: Bool, _ compressedBytes: UInt64
+    ) -> Void
+  ) {
+    guard let object = objectIndex(handle), pageRange.lowerBound >= 0 else { return }
+    let upper = min(pageRange.upperBound, objects[object].pages)
+    guard pageRange.lowerBound < upper else { return }
+    if objects[object].kind == .shared {
+      // A shared slice is a window of one owner's pages.
+      guard let first = backingLocation(object, page: pageRange.lowerBound),
+        objects[first.object].footprintEntries != 0
+      else { return }
+    } else if objects[object].footprintEntries == 0 {
+      return
+    }
+    for page in pageRange.lowerBound..<upper {
+      guard let location = backingLocation(object, page: page) else { continue }
+      let entry = entries[location.index]
+      guard entry.footprintResident || entry.footprintCompressedBytes != 0 else { continue }
+      visit(
+        MemoryObjectHandle(slot: location.object, generation: objects[location.object].generation),
+        location.page, entry.footprintResident, UInt64(entry.footprintCompressedBytes))
+    }
   }
 
   /// Replace backing state while preserving shape ownership. Shared-slice
@@ -938,10 +1070,17 @@ public struct MemoryObjectSpace: ~Copyable {
     entry.compressionCandidateAge = 0
     entry.compressionCandidatePrevious = -1
     entry.compressionCandidateNext = -1
+    // What the footprint summary charged for the slot is the summary's, not
+    // the payload's: it changes only when the drain has told its reader.
+    entry.footprintResident = entries[index].footprintResident
+    entry.footprintCompressedBytes = entries[index].footprintCompressedBytes
+    entry.footprintPending = entries[index].footprintPending
+    entry.footprintPendingNext = entries[index].footprintPendingNext
     entries[index] = entry
     entries[index].compressedBucketHead = compressedBucketHead
     if entry.page >= 0 { linkFrameShare(index) }
     if entry.compressed != nil { linkCompressedEntry(index) }
+    noteFootprint(index)
   }
 
   /// Whether shrinking the object would cut off pages used by shared slices.
@@ -2418,6 +2557,7 @@ public struct MemoryObjectSpace: ~Copyable {
         entries[index].leaseWritable = false
         entries[index].filePins = 0
         entries[index].framePins = 0
+        noteFootprint(index)
       }
     }
   }
@@ -2478,6 +2618,7 @@ public struct MemoryObjectSpace: ~Copyable {
     entries[index].leasePhysical = lease.physical
     entries[index].leaseDirty = false
     entries[index].leaseWritable = write
+    noteFootprint(index)
     linkVolatileObject(object)
     return true
   }
@@ -2779,6 +2920,7 @@ public struct MemoryObjectSpace: ~Copyable {
     entries[entry].compressedTagged = tagged
     linkCompressedEntry(entry)
     setEntryFrame(entry, -1)
+    noteFootprint(entry)
     releasePage(resident)
     return true
   }
@@ -2820,6 +2962,7 @@ public struct MemoryObjectSpace: ~Copyable {
     unlinkCompressedEntry(entry)
     entries[entry].compressed = nil
     entries[entry].compressedTagged = false
+    noteFootprint(entry)
     refreshCompressionCandidatesForFrame(resident)
     linkVolatileObject(object)
     return true
@@ -2924,6 +3067,7 @@ public struct MemoryObjectSpace: ~Copyable {
         entries[cursor].compressedTagged = false
         entries[cursor].swapSlot = slot
         entries[cursor].swapNonce = nonce
+        noteFootprint(cursor)
         let discarded = pool.discard(compressed)
         precondition(discarded, "validated compressed owner reference must discard")
         migrated += 1
@@ -3003,6 +3147,7 @@ public struct MemoryObjectSpace: ~Copyable {
     setEntryFrame(entry, resident)
     entries[entry].swapSlot = -1
     entries[entry].swapNonce = 0
+    noteFootprint(entry)
     refreshCompressionCandidatesForFrame(resident)
     linkVolatileObject(object)
     _ = ledger.retire(slot)
@@ -3158,6 +3303,7 @@ public struct MemoryObjectSpace: ~Copyable {
     unlinkCompressedEntry(entry)
     entries[entry].compressed = replacement
     linkCompressedEntry(entry)
+    noteFootprint(entry)
     return true
   }
 

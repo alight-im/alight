@@ -2268,6 +2268,16 @@ public struct BootstrapCPU: ~Copyable {
     return slots[i].job
   }
 
+  /// The class a resident thread was given by its owner (section 12.1),
+  /// without what a wait, a work interval or an exhausted deadline budget
+  /// makes of it. Wait propagation needs it as the floor an inherited class
+  /// is compared with (section 12.2 rule 3).
+  @_semantics("tarwin.context.any")
+  public mutating func ownClass(of id: UInt64) -> UInt8? {
+    guard let i = find(id), slots[i].state != .free else { return nil }
+    return slots[i].qos
+  }
+
   /// Earliest instant a sibling's hold takes the core from running slot `i`.
   // Invariant: `isolatedCore` is nil or the core `attachIsolatedCore` stored,
   // which its caller vouched outlives this queue and is serialized with it;
@@ -2899,6 +2909,19 @@ extension BootstrapCPU {
     fileprivate let source: Int
   }
 
+  /// How `replyAndWait` ended.
+  public enum ReplyWait {
+    /// The loan is not outstanding on the running thread or the delivery
+    /// failed: nothing changed.
+    case failed
+    /// The reply is published and the caller runs; the server thread is
+    /// runnable and waits for nothing.
+    case replied
+    /// The reply is published, the caller runs and the server thread is
+    /// parked as a receiver of the loan's service.
+    case parked(Receiver)
+  }
+
   @_semantics("tarwin.context.any")
   public mutating func waitForService(_ service: UInt64, now: UInt64) -> Receiver? {
     guard identity != 0, service != 0, receiveEpoch != .max, let i = active,
@@ -2971,6 +2994,37 @@ extension BootstrapCPU {
     guard active == loan.source, outstanding(loan), account(now), deliver() else { return false }
     restore(loan, now: now)
     return true
+  }
+
+  /// `reply`, with the server thread left parked as a receiver of the
+  /// service it was serving instead of runnable: the next call for that
+  /// service on this run queue finds it waiting without it having run in
+  /// between. `.replied` when no further receive token can be made; the
+  /// server thread is then runnable, as after `reply`.
+  @_semantics("tarwin.context.any")
+  public mutating func replyAndWait(
+    _ loan: Donation, now: UInt64, deliver: () -> Bool
+  ) -> ReplyWait {
+    guard receiveEpoch != .max else {
+      return reply(loan, now: now, deliver: deliver) ? .replied : .failed
+    }
+    guard active == loan.source, outstanding(loan), account(now), deliver() else {
+      return .failed
+    }
+    // The caller's slot is the active one and goes on as the caller. The
+    // server thread was executing on it, so its own slot holds no run-queue
+    // position to give up: it goes from serving to receiving as it went
+    // from receiving to serving in `call`.
+    let slot = loan.receiver.slot
+    slots[loan.source].executor = .max
+    slots[slot].servingSource = .max
+    receiveEpoch += 1
+    slots[slot].receiveEpoch = receiveEpoch
+    slots[slot].state = .receiving
+    return .parked(
+      Receiver(
+        service: loan.receiver.service, thread: slots[slot].id, cpu: identity,
+        epoch: receiveEpoch, slot: slot))
   }
 
   /// Return the loan even if preempted. If active, switch from the worker to

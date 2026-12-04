@@ -244,18 +244,37 @@ public final class UsbSerialNodeDriver: Driver {
 
   public static var manifestEntry: DriverManifestEntry { UsbSerialDriver.manifestEntry }
 
-  /// The interface number of a node that is an ACM communication interface.
-  private static func interface(of node: NodeInfo) -> UInt8? {
+  /// What a node is to this driver.
+  private enum Subject {
+    /// An ACM function's communication interface.
+    case acm(interface: UInt8)
+    /// A bridge chip: its interface's node, or the device's when the
+    /// chip's requests go to the device, where its port is the first
+    /// interface.
+    case bridge(UsbSerialBridge, interface: UInt8)
+  }
+
+  private static func subject(of node: NodeInfo) -> Subject? {
+    let number = node.properties["usb.interfaceNumber"]?.numeric
+    if let number, number > 0xff { return nil }
+    if let vendor = node.properties["usb.vendor"]?.numeric, vendor <= 0xffff,
+      let product = node.properties["usb.product"]?.numeric, product <= 0xffff,
+      let bridge = UsbSerialBridge.known(vendor: UInt16(vendor), product: UInt16(product))
+    {
+      if bridge.ownsDevice { return number == nil ? .bridge(bridge, interface: 0) : nil }
+      guard let number, node.properties["usb.interfaceClass"]?.numeric == 0xff else { return nil }
+      return .bridge(bridge, interface: UInt8(number))
+    }
     guard node.properties["usb.interfaceClass"]?.numeric == 2,
-      node.properties["usb.interfaceSubclass"]?.numeric == 2,
-      let number = node.properties["usb.interfaceNumber"]?.numeric, number <= 0xff
+      node.properties["usb.interfaceSubclass"]?.numeric == 2, let number
     else { return nil }
-    return UInt8(number)
+    return .acm(interface: UInt8(number))
   }
 
   public func probe(node: NodeInfo) async -> ProbeResult {
-    Self.interface(of: node) == nil
-      ? .decline("node is not a CDC ACM communication interface") : .accept(0)
+    Self.subject(of: node) == nil
+      ? .decline("node is neither a CDC ACM communication interface nor a known serial bridge")
+      : .accept(0)
   }
 
   public func start(
@@ -265,8 +284,9 @@ public final class UsbSerialNodeDriver: Driver {
       return .failure(.invalidRequest("driver is already started"))
     }
     let node = context.node()
-    guard let number = Self.interface(of: node) else {
-      return .failure(.unsupported("node is not a CDC ACM communication interface"))
+    guard let subject = Self.subject(of: node) else {
+      return .failure(
+        .unsupported("node is neither a CDC ACM communication interface nor a known serial bridge"))
     }
     guard let own = NodeHandle(rawValue: node.id) else {
       return .failure(.invalidRequest("device node has no handle"))
@@ -276,14 +296,33 @@ public final class UsbSerialNodeDriver: Driver {
     case .failure(let error): return .failure(error)
     case .success(let endpoint): usb = endpoint
     }
-    // The function this interface leads, and only if the node reaches all
-    // of it: the data interface is the function's as much as this one.
-    guard
-      let function = UsbSerialFunction(
-        configuration: usb.device.configuration, bytes: usb.device.configurationBytes,
-        controlInterface: number)
-    else {
-      return .failure(.unsupported("the interface describes no ACM function"))
+    let function: UsbSerialFunction
+    switch subject {
+    case .acm(let number):
+      // The function this interface leads, and only if the node reaches
+      // all of it: the data interface is the function's as much as this
+      // one.
+      guard
+        let found = UsbSerialFunction(
+          configuration: usb.device.configuration, bytes: usb.device.configurationBytes,
+          controlInterface: number)
+      else {
+        return .failure(.unsupported("the interface describes no ACM function"))
+      }
+      function = found
+    case .bridge(let bridge, let number):
+      guard
+        let found = UsbSerialFunction(
+          bridge: bridge, device: usb.device.descriptor,
+          configuration: usb.device.configuration, interface: number)
+      else {
+        return .failure(.unsupported("the chip is not one this driver speaks to"))
+      }
+      // A chip whose requests go to the device needs the device's session.
+      if bridge.ownsDevice, case .interfaces = usb.scope {
+        return .failure(.unsupported("the node does not reach the chip's device requests"))
+      }
+      function = found
     }
     if case .interfaces(let reach) = usb.scope, !function.interfaces.isSubset(of: reach) {
       return .failure(.unsupported("the node does not reach the function's data interface"))

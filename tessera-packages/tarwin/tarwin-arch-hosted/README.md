@@ -795,3 +795,28 @@ the specification leaves open are rows `AH-001` onward in
 Tests and benchmarks: `swift test --filter TarwinArchHostedMachineTests`
 (`HostedMachineBenchmarks` prints the cost of each operation at a small
 and a large size).
+
+## Kernel packages' ports (`kernel-ports`)
+
+`TarwinArchHostedMachine` depends on kcore alone, so its firmware models
+have the members of other kernel packages' port protocols without
+conforming to them. The nested package `kernel-ports` holds those
+conformances, one target per kernel package, so that package's own code
+runs against the hosted model (decision AH-074):
+
+- `TarwinArchHostedTrace`: `HostedErrorStoreAccess` as tarwin-trace's
+  `ErstPlatform`, and `HostedPanicStores`, which captures a panic into the
+  reset domain's reserved region and the firmware error store and collects
+  it at the next boot (section 28.4 rule 2).
+- `TarwinArchHostedTime`: `HostedACPITables` as tarwin-time's
+  `FirmwareTableMemory`, `HostedPlatformTimerBus` as its `PlatformTimerBus`,
+  and `HostedMachine.calibrateBootCounter(tables:bus:policy:)`, the boot
+  calibration over the references firmware's tables name (section 17.1).
+- `TarwinArchHostedSecurity`: `HostedProtectionKey` as tarwin-security's
+  `ProtectionKeyHardware`, and `HostedKeyedProtectedData`, the kernel's
+  `KernelProtectedData` over pages mapped once under a protection key
+  (section 25.2). A store outside the gated writer is a protection-key
+  fault that changes nothing.
+
+Build and test it from `kernel-ports/` with the same capped commands, for
+example `nice -n 10 swift test -j 2 --filter PanicStoresTests`.

@@ -277,4 +277,79 @@ final class MemorySpaceBenchmarkTests: XCTestCase {
     // Linear in the sharers: each one costs what it cost among few.
     XCTAssertLessThan(many, few * 4 + 2000)
   }
+
+  /// Nanoseconds for one page of a process to lose its frame, get one
+  /// again, and for the process's footprint to be read after each, while
+  /// `resident` other pages of the same mapping hold frames and
+  /// `neighbours` other address spaces map the object.
+  private func measureFootprint(resident: Int, neighbours: Int) -> Double {
+    let host = Host(
+      objects: 4, pages: resident + 16, pagesPerObject: resident + 1, processes: neighbours + 2,
+      shares: neighbours * 2 + 8, mappingsPerSpace: 4, tableFrames: (resident / 256 + 8) * (neighbours + 2))
+    var client = Client(host)
+    let object = client.create(pages: UInt64(resident + 1)).first
+    let base: UInt64 = 0x800_0040_0000
+    guard client.map(object, pages: UInt64(resident + 1), at: base).status == 0 else {
+      XCTFail("the mapping failed")
+      return .infinity
+    }
+    for index in 1...resident {
+      guard host.fault(client.process, base + UInt64(index) * 4096, .write) == .resume else {
+        XCTFail("the standing population could not be built: \(index)")
+        return .infinity
+      }
+    }
+    for _ in 0..<neighbours {
+      var other = Client(host, handles: 4)
+      let name = other.receive(object, from: &client)
+      guard other.map(name, pages: 1, at: base).status == 0 else {
+        XCTFail("the neighbours could not be built")
+        return .infinity
+      }
+    }
+    let map = client.process.pointee.initialMap ?? 0
+    func footprint() -> UInt64 {
+      (host.memory.pointee.serialized { host.memory.pointee.footprintBytes(ofAddressSpace: map) }
+        ?? nil) ?? 0
+    }
+    let standing = footprint()
+    let rounds = 200
+    var best = UInt64.max
+    for _ in 0..<12 {
+      let start = Self.nanoseconds()
+      for _ in 0..<rounds {
+        guard host.fault(client.process, base, .write) == .resume,
+          footprint() == standing + 4096,
+          client.memory.call(TarwinCall.memoryDecommit, [base, 4096]).status == 0,
+          footprint() == standing
+        else {
+          XCTFail("the footprint did not follow the page")
+          return .infinity
+        }
+      }
+      best = min(best, Self.nanoseconds() - start)
+    }
+    print(
+      "resident pages \(resident), neighbours \(neighbours): fault + decommit + two footprints "
+        + "\(Double(best) / Double(rounds)) ns")
+    return Double(best) / Double(rounds)
+  }
+
+  func testAFootprintCostsTheSameHoweverMuchTheProcessHolds() {
+    // Both hold more than a large page around the faulting one, so the
+    // fault looks at as many neighbours for a promotion in either.
+    let few = measureFootprint(resident: 1024, neighbours: 0)
+    let many = measureFootprint(resident: 16_384, neighbours: 0)
+    // The footprint is kept, not counted: sixteen times the resident
+    // pages may cost cache misses, never a walk over them.
+    XCTAssertLessThan(many, few * 4 + 2000)
+  }
+
+  func testAPagesChangeReachesTheAddressSpacesThatMapItsObject() {
+    let alone = measureFootprint(resident: 16, neighbours: 0)
+    let shared = measureFootprint(resident: 16, neighbours: 1024)
+    // Each address space that maps the object is told, and no more than
+    // told: the change costs a small constant for each of them.
+    XCTAssertLessThan((shared - alone) / 1024, alone + 1000)
+  }
 }

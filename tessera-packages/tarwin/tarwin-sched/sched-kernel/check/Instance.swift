@@ -103,6 +103,34 @@ public func checkSchedulerInstance(
   seen += scheduler.processorCounts(0)?.pulls ?? 0
   seen += UInt64(scheduler.withRunQueue(0) { $0.capacity } ?? 0)
   seen += UInt64(scheduler.withCoordinator { coordinator, _ in coordinator.publishedLoad(cpu: 0) })
+  var parked: BootstrapCPU.Receiver?
+  if let (_, end) = scheduler.direct(deadline: 1, { queue in
+    parked = queue.waitForService(1, now: 0)
+    seen += queue.running
+  }), end == .deadline {
+    seen += 1
+  }
+  if let parked, let (loan, _) = scheduler.direct({ queue in
+    queue.call(1, waiting: parked, now: 0) { true }
+  }), let loan {
+    _ = scheduler.direct { queue in
+      if queue.reply(loan, now: 0, deliver: { true }) { seen += 1 }
+      if case .parked(let again) = queue.replyAndWait(loan, now: 0, deliver: { true }) {
+        seen += again.thread
+      }
+      if queue.revoke(loan, now: 0, end: .cancelled) { seen += 1 }
+      if queue.withdraw(parked, now: 0) { seen += 1 }
+    }
+  }
+  scheduler.withPropagation { graph, own, inherit in
+    if let waiter = own(1), let owner = own(2),
+      graph.begin(.ipc, waiter: 1, owner: 2, waiterClass: waiter, ownerClass: owner) != nil
+    {
+      seen += 1
+    }
+    if graph.forEachPropagationUpdate(from: 2, baseClass: own, body: inherit) { seen += 1 }
+    if graph.end(.ipc, waiter: 1, owner: 2) { seen += 1 }
+  }
   scheduler.timerInterrupt()
   scheduler.rescheduleInterrupt()
   scheduler.interruptThreadWork()

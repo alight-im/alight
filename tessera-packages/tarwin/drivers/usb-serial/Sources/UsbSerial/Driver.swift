@@ -72,7 +72,10 @@ public final class UsbSerialDriver {
 
   /// The driver's entry for its package manifest (DeviceKit.md A.1): a
   /// generic class driver matching the communication interface, which a
-  /// vendor's driver (a modem's, say) outranks. It declares no wake
+  /// vendor's driver (a modem's, say) outranks, and the bridge chips it
+  /// knows by vendor and product: the interface's node for a chip whose
+  /// requests go to the interface, the device's for the others (the
+  /// driver declines such a chip's interface nodes). It declares no wake
   /// event: nothing here arms the function's remote wakeup.
   public static let manifestEntry = DriverManifestEntry(
     name: "UsbSerial", executable: "UsbSerial.Main",
@@ -82,7 +85,15 @@ public final class UsbSerialDriver {
           ("usb.interfaceClass", .scalar(.u64(2))),
           ("usb.interfaceSubclass", .scalar(.u64(2))),
         ], score: 400)!
-    ],
+    ]
+      + UsbSerialBridge.known.map { bridge in
+        var forms: [(key: String, form: MatchForm)] = [
+          ("usb.vendor", .scalar(.u64(UInt64(bridge.vendor)))),
+          ("usb.product", .scalar(.u64(UInt64(bridge.product)))),
+        ]
+        if !bridge.ownsDevice { forms.append(("usb.interfaceClass", .scalar(.u64(0xff)))) }
+        return MatchDictionary(forms: forms, score: 400)!
+      },
     familiesOffered: [SerialFamily.familyName], familiesUsed: [UsbDeviceFamily.familyName],
     power: DriverPowerCapabilities(runtimeIdleMilliseconds: 0, wakeEvents: []))
 
@@ -123,12 +134,20 @@ public final class UsbSerialDriver {
 
   private enum Purpose: Equatable {
     case lowerLines, readCoding
+    /// A bridge chip's bring-up, which leaves it with this coding.
+    case bringUp(SerialLineCoding)
     case setCoding(SerialLineCoding, tag: UInt32)
     case setLines(SerialControlLines, tag: UInt32)
     case sendBreak(tag: UInt32)
   }
-  /// The one control request on the bus.
+  /// What the control requests on the bus are for: one at a time, the
+  /// next of `steps` when the one before completed.
   private var control: Purpose?
+  private var steps: [UsbSerialControl] = []
+  private var stepNext = 0
+  /// Whether the ring indicator was last seen up: a ring is reported when
+  /// it rises.
+  private var ringing = false
 
   // MARK: Bytes
 
@@ -200,8 +219,13 @@ public final class UsbSerialDriver {
     var result = UsbSerialService()
     guard state == .idle else { return result }
     state = .starting
-    // Both lines down: nothing is the port's client yet.
-    sendControl(.lowerLines, request: 0x22, value: 0)
+    // Both lines down: nothing is the port's client yet. A bridge chip is
+    // also given a line, having none to tell.
+    if let requests = function.bringUp(UsbSerialFunction.initialCoding) {
+      run(.bringUp(UsbSerialFunction.initialCoding), requests)
+    } else {
+      run(.lowerLines, function.lineRequests([]))
+    }
     flush(&result)
     return result
   }
@@ -285,19 +309,24 @@ public final class UsbSerialDriver {
     }
   }
 
-  /// Puts a class request to the communication interface on the bus.
-  /// `output` is its data; with `inputLength` the device answers instead.
-  private func sendControl(
-    _ purpose: Purpose, request: UInt8, value: UInt16, output: [UInt8] = [], inputLength: Int = 0
-  ) {
+  /// Puts the requests of one line change on the bus, one after another.
+  private func run(_ purpose: Purpose, _ requests: [UsbSerialControl]) {
     control = purpose
-    if !output.isEmpty { region.write(offset: UInt32(UsbSerialLayout.control), output) }
+    steps = requests
+    stepNext = 0
+    sendStep()
+  }
+
+  private func sendStep() {
+    let step = steps[stepNext]
+    stepNext += 1
+    if !step.output.isEmpty { region.write(offset: UInt32(UsbSerialLayout.control), step.output) }
     send(
       .control(
         UsbSetup(
-          requestType: inputLength > 0 ? 0xa1 : 0x21, request: request, value: value,
-          index: UInt16(function.controlInterface)),
-        length: UInt16(max(output.count, inputLength))))
+          requestType: step.requestType, request: step.request, value: step.value,
+          index: step.index),
+        length: UInt16(max(step.output.count, step.inputLength))))
   }
 
   private func fail(_ error: DriverError, _ result: inout UsbSerialService) {
@@ -382,8 +411,10 @@ public final class UsbSerialDriver {
 
   private func controlCompleted(_ completion: UsbRingCompletion, _ result: inout UsbSerialService) {
     guard let purpose = control else { return }
-    control = nil
     let ok = completion.status == .completed
+    // A change of several requests ends with its last, or its first failure.
+    if ok, stepNext < steps.count { return sendStep() }
+    control = nil
     // A request the function does not have is answered with a stall.
     let status: SerialStatus = ok ? .done : completion.status == .stalled ? .unsupported : .failed
     switch purpose {
@@ -392,7 +423,20 @@ public final class UsbSerialDriver {
       guard ok || completion.status == .stalled else {
         return fail(.hardware(0x22, "the function does not answer"), &result)
       }
-      sendControl(.readCoding, request: 0x21, value: 0, inputLength: 7)
+      run(
+        .readCoding,
+        [
+          UsbSerialControl(
+            requestType: 0xa1, request: 0x21, index: UInt16(function.controlInterface),
+            inputLength: 7)
+        ])
+    case .bringUp(let coding):
+      guard ok else {
+        return fail(
+          .hardware(UInt32(steps[stepNext - 1].request), "the chip refused its bring-up"), &result)
+      }
+      lineCoding = coding
+      ready(&result)
     case .readCoding:
       guard ok || completion.status == .stalled else {
         return fail(.hardware(0x21, "the function does not answer"), &result)
@@ -435,20 +479,12 @@ public final class UsbSerialDriver {
     return coding.isValid ? coding : nil
   }
 
-  static func bytes(of coding: SerialLineCoding) -> [UInt8] {
-    let rate = coding.bitsPerSecond
-    return [
-      UInt8(rate & 0xff), UInt8(rate >> 8 & 0xff), UInt8(rate >> 16 & 0xff), UInt8(rate >> 24),
-      coding.stopBits.rawValue, coding.parity.rawValue, coding.dataBits,
-    ]
-  }
-
   // MARK: Bring-up
 
   private func ready(_ result: inout UsbSerialService) {
     state = .running
     let registration = UsbSerialRegistration(
-      sendsBreak: function.sendsBreak, reportsSignals: function.notification != nil)
+      sendsBreak: function.sendsBreak, reportsSignals: function.reportsSignals)
     self.registration = registration
     result.events.append(.ready(registration))
     submitIdle()
@@ -497,6 +533,15 @@ public final class UsbSerialDriver {
       return
     }
     failures[endpoint.address] = nil
+    if function.dialect == .ch34x {
+      // Every packet is the chip's status, whole.
+      let packet =
+        region.read(
+          offset: UInt32(UsbSerialLayout.notification),
+          count: min(Int(completion.transferred), UsbSerialLayout.notificationBytes)) ?? []
+      if let report = function.ch34xStatus(packet) { told(report) }
+      return submitIdle()
+    }
     notificationBytes +=
       region.read(
         offset: UInt32(UsbSerialLayout.notification),
@@ -531,6 +576,18 @@ public final class UsbSerialDriver {
     submitIdle()
   }
 
+  /// What a bridge chip said of its input lines: reported when a level
+  /// moved, the ring indicator rose or something occurred.
+  private func told(_ report: UsbSerialFunction.LineReport) {
+    var reported = report.levels.union(report.occurred)
+    if report.ring, !ringing { reported.insert(.ringIndicator) }
+    ringing = report.ring
+    if report.levels != signals || !reported.isDisjoint(with: .occurrences) {
+      signals = report.levels
+      oweSignals(reported)
+    }
+  }
+
   private func owe(_ event: SerialEvent) { owed.append(.event(event)) }
 
   /// Signals not yet delivered are folded into one report: the newest
@@ -552,13 +609,18 @@ public final class UsbSerialDriver {
     guard lane < receiveBusy.count, receiveBusy[lane] else { return }
     let count = min(Int(completion.transferred), receiveBytes)
     // What arrived before a transfer ended badly arrived all the same.
-    if count > 0, let bytes = region.read(offset: receiveOffset(lane), count: count) {
+    var bytes = count > 0 ? region.read(offset: receiveOffset(lane), count: count) ?? [] : []
+    var report: UsbSerialFunction.LineReport?
+    if case .ftdi = function.dialect { (bytes, report) = function.ftdiReceived(bytes) }
+    if !bytes.isEmpty {
       // The lane stays off the bus until the client has these bytes: a
       // client that does not read holds the device off, and loses nothing.
       owed.append(.received(lane: lane, bytes: bytes, next: 0))
     } else {
       receiveBusy[lane] = false
     }
+    // What the chip said of the line with these bytes follows them.
+    if let report { told(report) }
     guard completion.status == .completed else {
       if completion.status != .cancelled { counters.receiveErrors += 1 }
       troubled(function.bulkIn.address, completion, &result)
@@ -639,13 +701,23 @@ public final class UsbSerialDriver {
     case .drain(let tag): answered(tag, .done)
     case .setLineCoding(let coding, let tag):
       guard coding.isValid else { return answered(tag, .invalid) }
-      sendControl(
-        .setCoding(coding, tag: tag), request: 0x20, value: 0, output: Self.bytes(of: coding))
+      // A line the chip cannot be set to: a rate it has no divisor for,
+      // a framing it does not have.
+      guard let requests = function.codingRequests(coding) else {
+        return answered(tag, .unsupported)
+      }
+      run(.setCoding(coding, tag: tag), requests)
     case .setControlLines(let lines, let tag):
-      sendControl(.setLines(lines, tag: tag), request: 0x22, value: UInt16(lines.rawValue))
+      run(.setLines(lines, tag: tag), function.lineRequests(lines))
     case .sendBreak(let milliseconds, let tag):
       guard function.sendsBreak else { return answered(tag, .unsupported) }
-      sendControl(.sendBreak(tag: tag), request: 0x23, value: milliseconds)
+      run(
+        .sendBreak(tag: tag),
+        [
+          UsbSerialControl(
+            requestType: 0x21, request: 0x23, value: milliseconds,
+            index: UInt16(function.controlInterface))
+        ])
     }
   }
 

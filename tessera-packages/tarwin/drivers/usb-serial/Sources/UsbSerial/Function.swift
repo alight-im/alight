@@ -8,6 +8,9 @@ import TarwinDeviceKit
 
 /// What a configuration descriptor says about one ACM function.
 public struct UsbSerialFunction: Equatable, Sendable {
+  /// Whose requests the function takes: the class's, or a bridge chip's
+  /// (`Bridge.swift`), whose one interface is both of the two below.
+  public let dialect: UsbSerialDialect
   public let controlInterface: UInt8
   public let dataInterface: UInt8
   /// The data interface's setting that has the bulk pair.
@@ -21,8 +24,34 @@ public struct UsbSerialFunction: Equatable, Sendable {
   /// The interfaces a session for this function has to hold.
   public var interfaces: Set<UInt8> { [controlInterface, dataInterface] }
 
-  /// The function has SEND_BREAK (PSTN 1.2, table 4).
-  public var sendsBreak: Bool { capabilities & 1 << 2 != 0 }
+  /// The function has SEND_BREAK (PSTN 1.2, table 4). A bridge chip holds
+  /// a break until told to end it, which nothing here times.
+  public var sendsBreak: Bool { dialect == .acm && capabilities & 1 << 2 != 0 }
+
+  /// Whether the function says what its input lines do: on its interrupt
+  /// endpoint, or, an FTDI chip, with every packet.
+  public var reportsSignals: Bool {
+    switch dialect {
+    case .acm, .ch34x: return notification != nil
+    case .ftdi: return true
+    case .cp210x: return false
+    }
+  }
+
+  init(
+    dialect: UsbSerialDialect, controlInterface: UInt8, dataInterface: UInt8, dataSetting: UInt8,
+    notification: UsbEndpointDescription?, bulkIn: UsbEndpointDescription,
+    bulkOut: UsbEndpointDescription, capabilities: UInt8
+  ) {
+    self.dialect = dialect
+    self.controlInterface = controlInterface
+    self.dataInterface = dataInterface
+    self.dataSetting = dataSetting
+    self.notification = notification
+    self.bulkIn = bulkIn
+    self.bulkOut = bulkOut
+    self.capabilities = capabilities
+  }
 
   /// The function whose communication interface is `controlInterface`.
   /// Nil when that interface is not one: not class 2 with the ACM
@@ -82,6 +111,7 @@ public struct UsbSerialFunction: Equatable, Sendable {
         $0.number == subordinate && $0.interfaceClass == 0x0a && pair($0) != nil
       }), let (input, output) = pair(data), input.maxPacketBytes > 0, output.maxPacketBytes > 0
     else { return nil }
+    dialect = .acm
     self.controlInterface = controlInterface
     dataInterface = subordinate
     dataSetting = data.alternateSetting

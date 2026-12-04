@@ -520,6 +520,23 @@ public struct WaitPropagation: ~Copyable {
     return true
   }
 
+  /// End whatever wait `waiter` is in, for a thread that is going away
+  /// without its wait's owner having ended it. Returns the thread it waited
+  /// on, from which the caller reruns the cascade, or nil when it was in no
+  /// wait.
+  // Invariant: `edges`, `waiterBuckets` and `ownerBuckets` are the storage
+  // the `@unsafe` initializer took. Every bucket head and every link field is
+  // -1 or an index of `edges` this type stored, and a bucket number is masked
+  // by the power-of-two bucket count that `indexesUsable` established.
+  // `index` is the live edge `waiterSlot` found.
+  @_semantics("tarwin.context.any")
+  public mutating func end(waiter: UInt64) -> UInt64? {
+    guard waiter != 0, let index = waiterSlot(waiter) else { return nil }
+    let owner = unsafe edges[index].owner
+    removeEdge(at: index)
+    return owner
+  }
+
   /// Highest class reaching `thread` through waits, including transitive
   /// chains. A lower-priority waiter never lowers the owner's base class.
   /// The walk is a reverse flood from the queried owner over the exact-match

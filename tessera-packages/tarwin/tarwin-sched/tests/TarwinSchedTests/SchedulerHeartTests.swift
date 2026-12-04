@@ -477,6 +477,70 @@ final class SchedulerHeartTests: XCTestCase {
     XCTAssertFalse(heart.reply(loan, now: 200) { true })
   }
 
+  /// A server that replies and waits in one operation is parked for its
+  /// service when the caller runs again: the next call switches straight to
+  /// it, it was never runnable in between, and the token it parked under
+  /// before is spent.
+  func testReplyAndWaitLeavesTheServerParkedForTheNextCall() throws {
+    let machine = Machine()
+    var heart = SchedulerHeart(now: 0, identity: 1, machine: machine)
+    XCTAssertTrue(heart.create(id: 1, qos: SchedClass.normal))
+    XCTAssertTrue(heart.create(id: 2, qos: SchedClass.interactive))
+    XCTAssertEqual(heart.wake(2, now: 0), .leftIdle(to: 2))
+    let waiting = try XCTUnwrap(heart.waitForService(10, now: 0))
+    XCTAssertEqual(heart.wake(1, now: 0), .leftIdle(to: 1))
+    let loan = try XCTUnwrap(heart.call(10, waiting: waiting.receiver, now: 100) { true })
+
+    machine.events.removeAll()
+    guard case .failed = heart.replyAndWait(loan, now: 200, deliver: { false }) else {
+      return XCTFail("a failed delivery changed the run queue")
+    }
+    XCTAssertEqual(heart.running, 2)
+    XCTAssertEqual(machine.events, [])
+    guard case .parked(let again) = heart.replyAndWait(loan, now: 200, deliver: { true }) else {
+      return XCTFail("the server was not parked")
+    }
+    XCTAssertEqual(again.service, 10)
+    XCTAssertEqual(again.thread, 2)
+    XCTAssertEqual(heart.running, 1)
+    XCTAssertEqual(machine.events, [.save(2), .restore(1)])
+    // The server has the higher class: had the reply made it runnable, a
+    // selection would run it. It is parked, so the caller stays.
+    XCTAssertEqual(heart.dispatch(now: 300), .unchanged(thread: 1))
+    XCTAssertFalse(heart.reply(loan, now: 300) { true })
+    XCTAssertFalse(heart.revoke(loan, now: 300))
+    XCTAssertNil(heart.call(10, waiting: waiting.receiver, now: 300) { true })
+
+    machine.events.removeAll()
+    let second = try XCTUnwrap(heart.call(10, waiting: again, now: 400) { true })
+    XCTAssertEqual(heart.running, 2)
+    XCTAssertEqual(machine.events, [.save(1), .restore(2)])
+    XCTAssertTrue(heart.reply(second, now: 500) { true })
+    // Runnable now, in its own higher class: it is the one selected.
+    XCTAssertEqual(heart.running, 1)
+    XCTAssertEqual(heart.dispatch(now: 500), .switched(from: 1, to: 2))
+    // The caller was charged for both services; the server for neither.
+    XCTAssertEqual(heart.serviceTime(2, now: 500), 0)
+  }
+
+  /// A parked-again server leaves its wait as any receiver does.
+  func testAServerParkedByReplyAndWaitCanBeWithdrawn() throws {
+    let machine = Machine()
+    var heart = SchedulerHeart(now: 0, identity: 1, machine: machine)
+    XCTAssertTrue(heart.create(id: 1, qos: SchedClass.normal))
+    XCTAssertTrue(heart.create(id: 2, qos: SchedClass.interactive))
+    XCTAssertEqual(heart.wake(2, now: 0), .leftIdle(to: 2))
+    let waiting = try XCTUnwrap(heart.waitForService(10, now: 0))
+    XCTAssertEqual(heart.wake(1, now: 0), .leftIdle(to: 1))
+    let loan = try XCTUnwrap(heart.call(10, waiting: waiting.receiver, now: 100) { true })
+    guard case .parked(let again) = heart.replyAndWait(loan, now: 200, deliver: { true }) else {
+      return XCTFail("the server was not parked")
+    }
+    XCTAssertNil(heart.withdraw(waiting.receiver, now: 300))
+    XCTAssertEqual(heart.withdraw(again, now: 300), .switched(from: 1, to: 2))
+    XCTAssertNil(heart.withdraw(again, now: 300))
+  }
+
   func testDirectReplySchedulesImmediateDeadlinePreemption() throws {
     let machine = Machine()
     var heart = SchedulerHeart(now: 0, identity: 1, machine: machine)
@@ -622,6 +686,39 @@ final class SchedulerHeartTests: XCTestCase {
     XCTAssertTrue(heart.propagateQoS(2, to: nil, now: 20))
     XCTAssertEqual(heart.running, 1)
     XCTAssertEqual(machine.events, [.save(2), .restore(1)])
+  }
+
+  /// An inherited class and a withdrawn receiver can be recorded without a
+  /// selection: the running thread stays until the next dispatch.
+  func testClassAndReceiverChangesCanWaitForTheNextDispatch() throws {
+    let machine = Machine()
+    var heart = SchedulerHeart(now: 0, identity: 1, machine: machine)
+    XCTAssertTrue(heart.create(id: 1, qos: SchedClass.normal))
+    XCTAssertTrue(heart.create(id: 2, qos: SchedClass.background))
+    XCTAssertTrue(heart.create(id: 3, qos: SchedClass.interactive))
+    XCTAssertEqual(heart.wake(2, now: 0), .leftIdle(to: 2))
+    XCTAssertEqual(heart.wake(1, now: 0), .switched(from: 2, to: 1))
+    machine.events.removeAll()
+    XCTAssertTrue(heart.inheritClass(2, SchedClass.interactive, now: 10))
+    XCTAssertEqual(heart.running, 1)
+    XCTAssertEqual(machine.events, [])
+    // What the owner was given is unchanged by what it is lent.
+    XCTAssertEqual(heart.ownClass(of: 2), SchedClass.background)
+    XCTAssertNil(heart.ownClass(of: 9))
+    XCTAssertEqual(heart.dispatch(now: 10), .switched(from: 1, to: 2))
+    XCTAssertTrue(heart.inheritClass(2, nil, now: 20))
+    XCTAssertEqual(heart.running, 2)
+    XCTAssertEqual(heart.dispatch(now: 20), .switched(from: 2, to: 1))
+
+    XCTAssertEqual(heart.wake(3, now: 20), .switched(from: 1, to: 3))
+    let waiting = try XCTUnwrap(heart.waitForService(9, now: 30))
+    XCTAssertEqual(heart.running, 1)
+    machine.events.removeAll()
+    XCTAssertTrue(heart.makeReceiverReady(waiting.receiver, now: 40))
+    XCTAssertEqual(heart.running, 1)
+    XCTAssertEqual(machine.events, [])
+    XCTAssertFalse(heart.makeReceiverReady(waiting.receiver, now: 40))
+    XCTAssertEqual(heart.dispatch(now: 40), .switched(from: 1, to: 3))
   }
 
   func testBlockedServiceResumesOnDonatedContext() throws {

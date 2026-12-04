@@ -52,6 +52,18 @@ public struct AddressSpaceRecord: ~Copyable {
   var generation: UInt32 = 1
   var next = -1
   var storage: AddressSpaceStorage?
+  /// The address space's memory footprint (section 13.13, MM-223): the
+  /// resident private pages and the compressed bytes its mappings cover.
+  /// Changed under the memory lock only.
+  var footprintPages = 0
+  var footprintCompressedBytes: UInt64 = 0
+  /// The drain step that last charged this address space for a page, so a
+  /// page mapped here through two objects is charged once.
+  var footprintStamp: UInt64 = 0
+  /// Membership in the chain of address spaces whose footprint changed
+  /// since it was last reported.
+  var footprintChanged = false
+  var footprintChangedNext = -1
   @_semantics("tarwin.context.any")
   public init() {}
 }
@@ -135,6 +147,10 @@ public struct KernelMemorySpace<Lock: KernelSleepLockBackend>: ~Copyable, @unche
   private let pairHeads: MemorySlab<Int>
   private let objectHeads: MemorySlab<Int>
   private let shareFreeHead = Atomic<Int>(-1)
+
+  // Both under the memory lock.
+  private let footprintStamp = Atomic<UInt64>(0)
+  private let footprintChangedHead = Atomic<Int>(-1)
 
   /// `objects` and `koids` are the kernel's pinned object space and koid
   /// source. `composition` is the pinned, initialized composition every
@@ -247,7 +263,11 @@ public struct KernelMemorySpace<Lock: KernelSleepLockBackend>: ~Copyable, @unche
       owner.store(0, ordering: .releasing)
       mutex.unlock()
     }
-    return body()
+    let result = body()
+    // Whatever the operation did to backing state reaches the footprint
+    // of the address spaces it concerns before another thread can read it.
+    settleFootprints()
+    return result
   }
 
   /// The composition, for code that runs inside `serialized`.
@@ -332,6 +352,8 @@ public struct KernelMemorySpace<Lock: KernelSleepLockBackend>: ~Copyable, @unche
     gate.unlock()
     spaces.initialize(slot, to: made)
     spaceRecords[slot].storage = storage
+    spaceRecords[slot].footprintPages = 0
+    spaceRecords[slot].footprintCompressedBytes = 0
     gate.lock()
     spaceRecords[slot].state = AddressSpaceRecord.live
     let generation = spaceRecords[slot].generation
@@ -394,10 +416,31 @@ public struct KernelMemorySpace<Lock: KernelSleepLockBackend>: ~Copyable, @unche
     return Int((mixed ^ mixed >> 31) % UInt64(objectHeads.count))
   }
 
-  /// Record `bytes` more of `object` mapped in address space
-  /// `space`; false when no record is free. Inside `serialized`.
+  /// Record `bytes` more of `object`, from byte `offset`, mapped in address
+  /// space `space`, and charge the address space for what the range adds
+  /// to its footprint; false when no record is free. The mapping is not in
+  /// the address space yet. Inside `serialized`.
   @_semantics("tarwin.context.any")
-  func noteMapping(_ object: MemoryObjectHandle, space: Int, bytes: UInt64) -> Bool {
+  func noteMapping(_ object: MemoryObjectHandle, space: Int, offset: UInt64, bytes: UInt64) -> Bool {
+    let added = footprint(of: object, offset: offset, bytes: bytes, uncoveredIn: space)
+    guard recordMapping(object, space: space, bytes: bytes) else { return false }
+    chargeFootprint(space, pages: added.pages, compressedBytes: Int64(added.compressedBytes))
+    return true
+  }
+
+  /// `bytes` of a mapping of `object`, from byte `offset`, left address
+  /// space `space`, which stops being charged for what only that range
+  /// covered. The mapping is no longer in the address space. Inside
+  /// `serialized`.
+  @_semantics("tarwin.context.any")
+  func noteUnmapping(_ object: MemoryObjectHandle, space: Int, offset: UInt64, bytes: UInt64) {
+    forgetMapping(object, space: space, bytes: bytes)
+    let removed = footprint(of: object, offset: offset, bytes: bytes, uncoveredIn: space)
+    chargeFootprint(space, pages: -removed.pages, compressedBytes: -Int64(removed.compressedBytes))
+  }
+
+  @_semantics("tarwin.context.any")
+  private func recordMapping(_ object: MemoryObjectHandle, space: Int, bytes: UInt64) -> Bool {
     let pair = pairBucket(object, space)
     var at = pairHeads[pair]
     while at != -1 {
@@ -425,10 +468,8 @@ public struct KernelMemorySpace<Lock: KernelSleepLockBackend>: ~Copyable, @unche
     return true
   }
 
-  /// `bytes` of a mapping of `object` left address space `space`.
-  /// Inside `serialized`.
   @_semantics("tarwin.context.any")
-  func noteUnmapping(_ object: MemoryObjectHandle, space: Int, bytes: UInt64) {
+  private func forgetMapping(_ object: MemoryObjectHandle, space: Int, bytes: UInt64) {
     let pair = pairBucket(object, space)
     var previous = -1
     var at = pairHeads[pair]
@@ -471,6 +512,164 @@ public struct KernelMemorySpace<Lock: KernelSleepLockBackend>: ~Copyable, @unche
       at = shares[at].objectNext
     }
     return false
+  }
+
+  // MARK: Footprint
+
+  // Section 13.13 and decision MM-223. An address space is charged for
+  // each page the object space charges (a resident frame with one owner,
+  // or a compressed block) that at least one of its mappings covers,
+  // through the object that holds the page or a shared slice over it. The
+  // charge is kept as mappings come and go and as pages change state, so
+  // reading a footprint reads two stored numbers.
+
+  /// Whether a mapping of address space `space` covers `page` of `owner`,
+  /// through `owner` or a shared slice over it. The work is the shared
+  /// slices of that object and, for each, the address space's mappings of
+  /// it.
+  // Invariant: `composition` is the pinned composition the initializer was
+  // promised, under the memory lock.
+  @_semantics("tarwin.context.any")
+  private func footprintCovered(_ owner: MemoryObjectHandle, page: Int, in space: Int) -> Bool {
+    var covered = false
+    let size = UInt64(unsafe composition.pointee.objects.pageSize)
+    unsafe composition.pointee.objects.forEachFrameSharer(of: owner, pageRange: page..<page + 1) {
+      sharer, pages in
+      if !covered,
+        spaces[space].objectRangeIsMapped(
+          sharer, offset: UInt64(pages.lowerBound) * size, length: size)
+      {
+        covered = true
+      }
+    }
+    return covered
+  }
+
+  /// What `bytes` of `object` from byte `offset` hold of charged pages no
+  /// mapping of address space `space` covers: what mapping the range adds
+  /// to the address space's footprint, and what unmapping it took away.
+  /// An object nothing is charged for costs nothing; otherwise the work is
+  /// the pages of the range.
+  // Invariant: As for `footprintCovered`.
+  @_semantics("tarwin.context.any")
+  private func footprint(
+    of object: MemoryObjectHandle, offset: UInt64, bytes: UInt64, uncoveredIn space: Int
+  ) -> (pages: Int, compressedBytes: UInt64) {
+    let size = UInt64(unsafe composition.pointee.objects.pageSize)
+    guard bytes != 0, offset <= UInt64.max - bytes,
+      (offset + bytes - 1) / size < UInt64(Int.max)
+    else { return (0, 0) }
+    let first = Int(offset / size)
+    let last = Int((offset + bytes - 1) / size)
+    var pages = 0
+    var compressedBytes: UInt64 = 0
+    unsafe composition.pointee.objects.forEachFootprintPage(object, pageRange: first..<last + 1) {
+      owner, page, resident, compressed in
+      guard !footprintCovered(owner, page: page, in: space) else { return }
+      if resident { pages += 1 }
+      compressedBytes += compressed
+    }
+    return (pages, compressedBytes)
+  }
+
+  /// Change what address space `space` is charged, and queue it for
+  /// `takeFootprintChanges`.
+  @_semantics("tarwin.context.any")
+  private func chargeFootprint(_ space: Int, pages: Int, compressedBytes: Int64) {
+    guard pages != 0 || compressedBytes != 0 else { return }
+    // Saturating: a mapping made without `noteMapping` and removed through
+    // `noteUnmapping` was never charged, and must not take the kernel down.
+    let held = spaceRecords[space].footprintCompressedBytes
+    spaceRecords[space].footprintPages = max(spaceRecords[space].footprintPages + pages, 0)
+    spaceRecords[space].footprintCompressedBytes =
+      compressedBytes < 0
+      ? held - min(held, compressedBytes.magnitude)
+      : held + min(UInt64.max - held, compressedBytes.magnitude)
+    guard !spaceRecords[space].footprintChanged else { return }
+    spaceRecords[space].footprintChanged = true
+    spaceRecords[space].footprintChangedNext = footprintChangedHead.load(ordering: .relaxed)
+    footprintChangedHead.store(space, ordering: .releasing)
+  }
+
+  /// Carry every change of backing state since the last call to the
+  /// address spaces that map the changed pages. The work is the pages that
+  /// changed and, for each, the address spaces that map its object: never
+  /// every page of a process, nor every process. Inside `serialized`.
+  // Invariant: As for `footprintCovered`.
+  @_semantics("tarwin.context.any")
+  private func settleFootprints() {
+    guard unsafe composition.pointee.objects.footprintChangesPending else { return }
+    let size = UInt64(unsafe composition.pointee.objects.pageSize)
+    unsafe composition.pointee.objects.drainFootprintChanges { owner, page, residentPages, compressedBytes in
+      // A page of an object that is gone is mapped nowhere.
+      guard let owner else { return }
+      let stamp = footprintStamp.load(ordering: .relaxed) &+ 1
+      footprintStamp.store(stamp, ordering: .relaxed)
+      unsafe composition.pointee.objects.forEachFrameSharer(of: owner, pageRange: page..<page + 1) {
+        sharer, pages in
+        var at = objectHeads[objectBucket(sharer)]
+        while at != -1 {
+          let space = shares[at].space
+          if shares[at].object == sharer, spaceRecords[space].footprintStamp != stamp,
+            spaces[space].objectRangeIsMapped(
+              sharer, offset: UInt64(pages.lowerBound) * size, length: size)
+          {
+            spaceRecords[space].footprintStamp = stamp
+            chargeFootprint(space, pages: residentPages, compressedBytes: compressedBytes)
+          }
+          at = shares[at].objectNext
+        }
+      }
+    }
+  }
+
+  /// The memory footprint of the address space `map` names, in bytes: its
+  /// resident private pages and its compressed memory at compressed size
+  /// (section 13.13). GPU memory and the kernel memory charged to the
+  /// process are other packages' terms. nil when `map` names no live
+  /// address space. Two stored numbers are read. Inside `serialized`.
+  // Invariant: As for `footprintCovered`.
+  @_semantics("tarwin.context.any")
+  public func footprintBytes(ofAddressSpace map: UInt64) -> UInt64? {
+    guard let slot = slot(ofAddressSpace: map) else { return nil }
+    return footprintBytes(slot)
+  }
+
+  // Invariant: As for `footprintCovered`.
+  @_semantics("tarwin.context.any")
+  private func footprintBytes(_ slot: Int) -> UInt64 {
+    let size = UInt64(unsafe composition.pointee.objects.pageSize)
+    let resident = UInt64(max(spaceRecords[slot].footprintPages, 0)).multipliedReportingOverflow(by: size)
+    let total = resident.partialValue.addingReportingOverflow(spaceRecords[slot].footprintCompressedBytes)
+    return resident.overflow || total.overflow ? UInt64.max : total.partialValue
+  }
+
+  /// Visit each address space whose footprint changed since it was last
+  /// visited, with its slot, its name and its footprint now; an address
+  /// space being torn down is visited too, as its mappings go. `visit`
+  /// runs with the memory lock held, so two reports of one address space
+  /// arrive in the order the footprint took those values; it must not
+  /// sleep. The work is the address spaces that changed. Does nothing when
+  /// the caller is not a thread that may sleep.
+  @_semantics("tarwin.context.sleepable")
+  public func takeFootprintChanges(_ visit: (_ slot: Int, _ map: UInt64, _ bytes: UInt64) -> Void) {
+    // Read without the lock: a change queued after this read is taken by
+    // the caller's next visit, as one queued after the lock was dropped is.
+    guard footprintChangedHead.load(ordering: .acquiring) != -1 else { return }
+    _ = serialized {
+      while true {
+        let slot = footprintChangedHead.load(ordering: .relaxed)
+        guard slot != -1 else { return }
+        footprintChangedHead.store(spaceRecords[slot].footprintChangedNext, ordering: .relaxed)
+        spaceRecords[slot].footprintChanged = false
+        spaceRecords[slot].footprintChangedNext = -1
+        gate.lock()
+        let known = spaceRecords[slot].state != AddressSpaceRecord.free
+        let generation = spaceRecords[slot].generation
+        gate.unlock()
+        if known { visit(slot, UInt64(generation) << 32 | UInt64(slot + 1), footprintBytes(slot)) }
+      }
+    }
   }
 
   // MARK: Translations

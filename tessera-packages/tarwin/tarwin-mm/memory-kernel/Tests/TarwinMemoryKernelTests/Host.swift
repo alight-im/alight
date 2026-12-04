@@ -18,13 +18,15 @@ import XCTest
 /// it is given the first time it asks, and sleeps on a condition.
 final class Sleepers: @unchecked Sendable {
   private let condition = NSCondition()
-  private let next = Atomic<UInt32>(1)
+  /// One sequence for every host: a thread keeps its number for life, so
+  /// a number handed out by one host must not be handed out by another.
+  private static let next = Atomic<UInt32>(1)
   private(set) var waits = 0
 
   func token() -> UInt32 {
     let key = "tarwin.memory.token"
     if let held = Thread.current.threadDictionary[key] as? UInt32 { return held }
-    let made = next.wrappingAdd(1, ordering: .relaxed).oldValue
+    let made = Sleepers.next.wrappingAdd(1, ordering: .relaxed).oldValue
     Thread.current.threadDictionary[key] = made
     return made
   }
@@ -202,6 +204,13 @@ final class Host: @unchecked Sendable {
   private(set) var destroyedElsewhere = 0
   private(set) var detachedTables = 0
   private(set) var releasedStorage: [AddressSpaceStorage] = []
+  /// What the machine was last told each address space's footprint is.
+  fileprivate(set) var reportedFootprints: [UInt64: UInt64] = [:]
+  func reportedFootprint(_ process: UnsafeMutablePointer<ProcessCallState>) -> UInt64? {
+    condition.lock()
+    defer { condition.unlock() }
+    return process.pointee.initialMap.flatMap { reportedFootprints[$0] }
+  }
   var entitlements: UInt64 = 0
   var entropySeeded = true
 
@@ -582,6 +591,9 @@ final class Host: @unchecked Sendable {
     func acquireFileBacking(_ header: UnsafePointer<ObjectHeader>) -> MemoryFileBacking? { nil }
     func releaseFileBacking(_ backing: MemoryFileBacking) {}
     var translations: HostTranslations { host.translations }
+    func memoryFootprintChanged(slot: Int, addressSpace: UInt64, bytes: UInt64) {
+      host.record { $0.reportedFootprints[addressSpace] = bytes }
+    }
     func addressSpaceReleased(_ storage: AddressSpaceStorage, slot: Int) {
       host.record {
         $0.releasedStorage.append(storage)

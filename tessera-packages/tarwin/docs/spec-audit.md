@@ -6029,13 +6029,21 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   `tarwin-arch-hosted/Tests/TarwinArchHostedMachineTests/MemoryTaggingTests.swift`.
   **Gap:** no source outside `tarwin-arch-hosted` uses it; tarwin-mm's tag
   policy, pagers and heap are not yet run against it.
-- **Gap, §13.13 and §13.10 rule 4:** `processFootprint`
-  (`AddressSpace.swift:1398`) takes the GPU and kernel-memory components as
-  arguments "supplied by their respective owners" and has no caller outside
-  the tests, so nothing sums a process's footprint; `enforceFootprintLimit`
-  (`Pressure.swift:276`) is called only by the conformance guest. The
-  per-device-class limit "set by system policy" has no source: the limit is
-  a parameter.
+- §13.13, the memory terms: `KernelMemorySpace` keeps each address
+  space's resident private and compressed bytes as a stored sum (MM-223;
+  `memory-kernel/Sources/TarwinMemoryKernel/KernelMemorySpace.swift`,
+  "Footprint"), read with `footprintBytes(ofAddressSpace:)` and reported
+  through `MemoryCallMachine.memoryFootprintChanged` and
+  `takeFootprintChanges`. Tested against the walk
+  (`UserAddressSpace.processFootprint`) by `FootprintTests`.
+  **Gap, §13.13 and §13.10 rule 4:** no machine implements
+  `memoryFootprintChanged` outside the tests, so the sum does not yet reach
+  `KernelGpuFootprints.setMemoryBytes` or the job tree, and the
+  kernel-memory term has no supplier; `tarwin-loader/loader-memory` unmaps
+  through `UserAddressSpace.unmapRange` directly, which the sum does not
+  see; `enforceFootprintLimit` (`Pressure.swift:279`) is called only by the
+  conformance guest. The per-device-class limit "set by system policy" has
+  no source: the limit is a parameter.
 - §13.14 ("maps its code read-execute with BTI or IBT landing pads"),
   landed at 2550 (IM-016). Every module of the linked kernel is compiled
   with the architecture's pads
