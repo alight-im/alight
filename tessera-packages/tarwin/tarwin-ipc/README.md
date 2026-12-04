@@ -543,3 +543,11 @@ but not the server's extra run, so a server that does not outrank its client
 is still found not waiting and that call takes the queued path. Closing this
 needs `BootstrapCPU.replyAndWait` in `tarwin-sched`; nothing else here
 changes when it arrives.
+
+## Rings over the memory manager
+
+`ring-memory/` (`TarwinIPCMemory`, decision IP-083) is the memory manager's
+side of `PortCallMachine.pinPortRing` and `unpinPortRing`: `PortRingPins`
+pins a range of a `TarwinMM` Memory object and maps its frames as one run of
+kernel bytes; `MemoryPortRings` is what a kernel's machine forwards the two
+functions to. See `ring-memory/README.md`.
