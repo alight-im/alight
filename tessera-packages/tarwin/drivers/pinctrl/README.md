@@ -29,9 +29,12 @@ gets them muxed through this family, by way of the manager.
   writes back those that changed; lighter states touch nothing.
   `PinctrlSingleEnvironment` is what it needs from the driver's process.
 - `pinctrlSingleDescription(deviceTree:path:)` reads the binding from a
-  flattened device tree in one pass: the controller's properties and every
-  node below it with `pinctrl-single,pins` or `pinctrl-single,bits`. A
-  damaged tree is refused.
+  flattened device tree in one pass: the controller's properties, its
+  `pinctrl-single,gpio-range` tuples and every node below it with
+  `pinctrl-single,pins` or `pinctrl-single,bits`. Each GPIO range keeps the
+  phandle and name of its range node, its first pin and count, and the
+  function value that muxes those pins as GPIO; malformed ranges refuse the
+  controller rather than being guessed. A damaged tree is refused.
 - `PinctrlSingleSimulation` is a register-level model with an oracle
   (`findings`: accesses of the wrong width or outside the block), power
   loss and removal, and a writer of flattened device trees.
@@ -49,7 +52,8 @@ is written from the binding and nothing holds it to real hardware.
 
 ## Not here
 
-- `pinctrl-single,gpio-range`, the binding's interrupt controller part,
+- The GPIO-request use of `pinctrl-single,gpio-range` (the GPIO manager and
+  driver runtime do not exist yet), the binding's interrupt controller part,
   and vendor compatibles with their quirks.
 - A conformer of `PinctrlSingleEnvironment`, and the manager code that
   maps a device's `pinctrl-N` properties onto states: the driver runtime
