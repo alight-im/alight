@@ -6,6 +6,8 @@ final class MemoryHost: AMLHost, @unchecked Sendable {
   var bytes: [UInt8: [UInt64: UInt8]] = [:]
   var writes = 0
   var interfaces: Set<String> = []
+  var waits: [UInt64] = []
+  var waitsSucceed = true
   func read(space: UInt8, region: String, address: UInt64, bytes count: Int) -> UInt64? {
     var value: UInt64 = 0
     for index in 0..<count {
@@ -23,6 +25,10 @@ final class MemoryHost: AMLHost, @unchecked Sendable {
   }
   func supportsInterface(_ name: [UInt8]) -> Bool {
     interfaces.contains(String(decoding: name, as: UTF8.self))
+  }
+  func wait(microseconds: UInt64) -> Bool {
+    waits.append(microseconds)
+    return waitsSucceed
   }
 }
 
@@ -285,6 +291,52 @@ final class InterpreterTests: XCTestCase {
     XCTAssertEqual(host.cells[0x33], 0x34)
     XCTAssertEqual(host.cells[0x34], 0x12)
     XCTAssertEqual(host.cells[0x32], 0x20)
+  }
+
+  func testStallAndSleepWaitTheirTimeBeforeFirmwareContinues() {
+    let host = MemoryHost()
+    let namespace = loaded(
+      [
+        AML.name("DONE", AML.integer(0)),
+        AML.method(
+          "WAIT",
+          [
+            AML.stall(25),
+            AML.sleep(2),
+            AML.store(AML.integer(7), AML.path("DONE")),
+            AML.stall(0),
+            AML.sleep(0),
+          ]),
+      ], host: host)
+    XCTAssertNotNil(try? namespace.evaluate("\\WAIT").get())
+    XCTAssertEqual(host.waits, [25, 2_000])
+    XCTAssertEqual(integer(namespace, "\\DONE"), 7)
+  }
+
+  func testAWaitTheHostCannotPerformStopsTheMethodBeforeItsEffects() {
+    let host = MemoryHost()
+    host.waitsSucceed = false
+    let namespace = loaded(
+      [
+        AML.name("DONE", AML.integer(0)),
+        AML.method(
+          "WAIT",
+          [AML.stall(25), AML.store(AML.integer(7), AML.path("DONE"))]),
+      ], host: host)
+    XCTAssertEqual(namespace.evaluate("\\WAIT"), .failure(.waitRefused))
+    XCTAssertEqual(integer(namespace, "\\DONE"), 0)
+  }
+
+  func testFirmwareCannotStretchOneEvaluationForeverThroughWaits() {
+    let host = MemoryHost()
+    let namespace = loaded(
+      [
+        AML.method(
+          "WAIT",
+          [AML.while(AML.ones, [AML.sleep(1)])]),
+      ], host: host)
+    XCTAssertEqual(namespace.evaluate("\\WAIT"), .failure(.limit))
+    XCTAssertEqual(integer(namespace, "\\WAIT"), nil)
   }
 
   func testTheHostAnswersInterfaceQueries() {

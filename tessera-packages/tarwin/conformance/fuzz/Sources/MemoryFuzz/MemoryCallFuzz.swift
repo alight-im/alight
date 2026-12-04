@@ -7,12 +7,14 @@ import TarwinSyscall
 
 /// Coverage-guided malformed-input exercise of the synchronous Memory calls
 /// (Tarwin sections 10.3, 13.3 and 13.4). The input decodes to a bounded
-/// sequence of object operations; the oracle is an independent byte model of
-/// the objects those operations create. Valid operations are normalized so
-/// the fixed harness always has the resources they need: a refusal, a lost
-/// byte, a nonzero extension or aliasing between a copy-on-write slice and
-/// its parent is then a kernel defect rather than an artifact of the input.
-/// Deliberately malformed arity and handles must never succeed.
+/// sequence of object and address-space operations; the oracle is an
+/// independent byte model of the objects plus the exact mapping inventory the
+/// operations create. Valid operations are normalized so the fixed harness
+/// always has the resources they need: a refusal, a lost byte, a nonzero
+/// extension, aliasing between a copy-on-write slice and its parent, or a
+/// mapping query that disagrees with the operation is then a kernel defect
+/// rather than an artifact of the input. Deliberately malformed arity and
+/// handles must never succeed.
 private final class MemoryFuzzFlatMemory {
   var bytes: [UInt64: UInt8] = [:]
 }
@@ -26,6 +28,7 @@ private final class MemoryFuzzContext: MemoryCallContext {
   var cellStorage: UnsafeMutableBufferPointer<HandleCell>?
   var tablePtr: UnsafeMutablePointer<HandleTable>?
   var objects: [UInt64: UnsafePointer<ObjectHeader>] = [:]
+  var koidByHandle: [UInt64: UInt64] = [:]
   var handlesReleased = false
 
   var memory: MemoryComposition {
@@ -78,12 +81,15 @@ private final class MemoryFuzzContext: MemoryCallContext {
     headers.append(header)
     objects[header.pointee.koid] = UnsafePointer(header)
     guard let name = installHandle(UnsafePointer(header), rights: rights) else { return nil }
+    koidByHandle[name] = header.pointee.koid
     return (header.pointee.koid, name)
   }
 
   func discardMintedMemory(_ handle: UInt64) -> Bool {
     guard let table = tablePtr else { return false }
-    return table.pointee.close(handle) { self.retire($0) }
+    let closed = table.pointee.close(handle) { self.retire($0) }
+    if closed { koidByHandle.removeValue(forKey: handle) }
+    return closed
   }
 
   func acquireFileBacking(_ header: UnsafePointer<ObjectHeader>) -> MemoryFileBacking? { nil }
@@ -217,6 +223,14 @@ private struct MemoryFuzzModelObject {
   var sliceConnected: Bool
 }
 
+private struct MemoryFuzzMapping {
+  var base: UInt64
+  var objectIndex: Int
+  var objectOffset: UInt64
+  var length: UInt64
+  var protection: UInt64
+}
+
 private struct MemoryFuzzOperation {
   var opcode: UInt8
   var selector: UInt8
@@ -269,7 +283,9 @@ public enum MemoryCallFuzz: FuzzTarget {
     "slice-initial-data-mismatch", "slice-write-changed-parent",
     "parent-write-changed-slice", "valid-resize-refused", "resized-data-mismatch",
     "nonresizable-resize-succeeded", "malformed-arity-succeeded",
-    "invalid-handle-succeeded",
+    "invalid-handle-succeeded", "valid-map-refused", "map-query-refused",
+    "map-query-mismatch", "valid-protect-refused", "valid-unmap-refused",
+    "unmapped-query-succeeded",
   ]
 
   private static func seedOperations(_ operations: [(UInt8, UInt8, UInt16, UInt16, UInt16, UInt8, UInt8)]) -> [UInt8] {
@@ -289,6 +305,11 @@ public enum MemoryCallFuzz: FuzzTarget {
       seedOperations([
         (0, 0, 1, 0, 0, 1, 0), (1, 0, 3, 91, 17, 0, 0), (2, 0, 3, 91, 17, 0, 0),
         (3, 0, 2, 0, 0, 0, 0), (2, 0, 3, 91, 17, 0, 0),
+      ]),
+      // Map shared memory, query it, change its protection and unmap it.
+      seedOperations([
+        (0, 0, 2, 0, 0, 1, 0), (1, 0, 0, 512, 31, 0, 0),
+        (5, 0, 0, 1, 0, 2, 1), (6, 0, 0, 0, 0, 0, 0),
       ]),
       // Snapshot copy-on-write, then write both sides alternately.
       seedOperations([
@@ -339,6 +360,38 @@ public enum MemoryCallFuzz: FuzzTarget {
     }
   }
 
+  private static func verifyMappingQuery(
+    provider: inout MemorySyncCalls<MemoryFuzzContext>, context: MemoryFuzzContext,
+    mapping: MemoryFuzzMapping, objects: [MemoryFuzzModelObject], operation: Int,
+    evaluation: inout FuzzEvaluation
+  ) {
+    let outputAddress = UInt64(0x5500_0000 + operation * 0x1_0000)
+    let result = invoke(
+      &provider, TarwinCall.memoryQuery, [mapping.base, outputAddress, 56])
+    guard result.status == 0 else {
+      evaluation.fail("map-query-refused")
+      return
+    }
+    func wire64(_ offset: UInt64) -> UInt64? {
+      var value: UInt64 = 0
+      for index in 0..<8 {
+        guard let byte = context.flat.bytes[outputAddress + offset + UInt64(index)] else { return nil }
+        value |= UInt64(byte) << UInt64(8 * index)
+      }
+      return value
+    }
+    guard let base = wire64(0), let size = wire64(8), let protection = wire64(16),
+      let koid = wire64(24), let objectOffset = wire64(32),
+      base == mapping.base, size == mapping.length,
+      protection & 0xffff_ffff == mapping.protection,
+      koid == context.koidByHandle[objects[mapping.objectIndex].handle],
+      objectOffset == mapping.objectOffset
+    else {
+      evaluation.fail("map-query-mismatch")
+      return
+    }
+  }
+
   public static func evaluate(_ input: [UInt8]) -> FuzzEvaluation {
     var evaluation = FuzzEvaluation(outcome: "completed")
     let fixture = MemoryFuzzFixture()
@@ -349,6 +402,7 @@ public enum MemoryCallFuzz: FuzzTarget {
     let context = fixture.context
     var provider = MemorySyncCalls(context)
     var objects: [MemoryFuzzModelObject] = []
+    var mappings: [MemoryFuzzMapping] = []
 
     var reader = FuzzBytes(input)
     let count = min(32, Int(reader.u8()) % 33)
@@ -432,7 +486,10 @@ public enum MemoryCallFuzz: FuzzTarget {
       case 3:
         evaluation.edge("resize")
         guard !objects.isEmpty else { evaluation.edge("resize:no-object"); continue }
-        let candidates = objects.indices.filter { !objects[$0].sliceConnected }
+        let candidates = objects.indices.filter { objectIndex in
+          !objects[objectIndex].sliceConnected
+            && !mappings.contains { mapping in mapping.objectIndex == objectIndex }
+        }
         guard !candidates.isEmpty else { evaluation.edge("resize:all-slice-connected"); continue }
         let objectIndex = candidates[Int(operation.selector) % candidates.count]
         var object = objects[objectIndex]
@@ -534,6 +591,66 @@ public enum MemoryCallFuzz: FuzzTarget {
             evaluation.fail("valid-write-refused")
           }
         }
+
+      case 5:
+        evaluation.edge("map")
+        guard !objects.isEmpty, mappings.count < 8 else {
+          evaluation.edge("map:unavailable")
+          continue
+        }
+        let objectIndex = Int(operation.selector) % objects.count
+        let object = objects[objectIndex]
+        let objectPages = object.bytes.count / MemoryFuzzFixture.pageSize
+        let offsetPages = Int(operation.a) % objectPages
+        let lengthPages = 1 + Int(operation.b) % (objectPages - offsetPages)
+        let objectOffset = UInt64(offsetPages * MemoryFuzzFixture.pageSize)
+        let length = UInt64(lengthPages * MemoryFuzzFixture.pageSize)
+        let protection: UInt64 = operation.mode & 1 == 0 ? 1 : 3
+        // A nonzero hint is the lowest address the caller accepts, so this
+        // valid operation does not depend on the composition's random draw.
+        let result = invoke(
+          &provider, TarwinCall.memoryMap,
+          [object.handle, objectOffset, length, protection, 0, 0x1_0000_0000])
+        guard result.status == 0 else {
+          evaluation.fail("valid-map-refused")
+          continue
+        }
+        var mapping = MemoryFuzzMapping(
+          base: result.first, objectIndex: objectIndex, objectOffset: objectOffset,
+          length: length, protection: protection)
+        if operation.flags & 2 != 0 {
+          let changedProtection: UInt64 = protection == 3 ? 1 : 3
+          let changed = invoke(
+            &provider, TarwinCall.memoryProtect,
+            [mapping.base, mapping.length, changedProtection])
+          guard changed.status == 0 else {
+            evaluation.fail("valid-protect-refused")
+            mappings.append(mapping)
+            continue
+          }
+          mapping.protection = changedProtection
+          evaluation.edge("protect")
+        }
+        mappings.append(mapping)
+        verifyMappingQuery(
+          provider: &provider, context: context, mapping: mapping, objects: objects,
+          operation: operationIndex, evaluation: &evaluation)
+
+      case 6:
+        evaluation.edge("unmap")
+        guard !mappings.isEmpty else { evaluation.edge("unmap:no-mapping"); continue }
+        let mappingIndex = Int(operation.selector) % mappings.count
+        let mapping = mappings[mappingIndex]
+        let result = invoke(&provider, TarwinCall.memoryUnmap, [mapping.base, mapping.length])
+        guard result.status == 0 else {
+          evaluation.fail("valid-unmap-refused")
+          continue
+        }
+        mappings.remove(at: mappingIndex)
+        let outputAddress = UInt64(0x6600_0000 + operationIndex * 0x1_0000)
+        let query = invoke(
+          &provider, TarwinCall.memoryQuery, [mapping.base, outputAddress, 56])
+        if query.status == 0 { evaluation.fail("unmapped-query-succeeded") }
 
       case 7:
         evaluation.edge("malformed")

@@ -11,7 +11,7 @@ let package = Package(
   ],
   dependencies: [
     .package(path: "../tarwin-object"), .package(path: "../tarwin-syscall"),
-    .package(path: "../tarwin-sched"),
+    .package(path: "../tarwin-sched"), .package(path: "../tarwin-time"),
   ],
   targets: [
     .target(name: "TarwinIPC"),
@@ -22,6 +22,7 @@ let package = Package(
       dependencies: [
         "TarwinIPC", "TarwinIPCChannels", .product(name: "TarwinObject", package: "tarwin-object"),
         .product(name: "TarwinSched", package: "tarwin-sched"),
+        .product(name: "TarwinTime", package: "tarwin-time"),
         .product(name: "TarwinABI", package: "tarwin-syscall"),
         .product(name: "TarwinSyscall", package: "tarwin-syscall"),
       ]),

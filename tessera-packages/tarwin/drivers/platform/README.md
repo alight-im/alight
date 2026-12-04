@@ -54,8 +54,11 @@ block's `DdbHandle`; `Unload` removes exactly the objects that block
 introduced, and a stale handle or any other value is a type error rather
 than a reference to another table. A data table region reads such a table
 and refuses writes; bank fields select their bank before every access;
-`Match` compares integers, strings and buffers as ACPICA does. `Sleep`,
-`Stall` and mutexes do not wait.
+`Match` compares integers, strings and buffers as ACPICA does. `Stall` and
+`Sleep` wait through the machine host (`AMLHost.wait`), never disappear as a
+zero-length pause, and together have a bounded budget in one evaluation so
+firmware cannot suspend enumeration forever. Mutexes do not wait: evaluation
+is single-threaded.
 
 Fields behind a `Connection` reach their hardware through the host (decision
 PD-092). A field of a `GeneralPurposeIo` region is pins: its bits are the

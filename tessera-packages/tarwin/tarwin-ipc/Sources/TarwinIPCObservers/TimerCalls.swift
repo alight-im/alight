@@ -2,6 +2,7 @@ import TarwinABI
 import TarwinObject
 import TarwinSched
 import TarwinSyscall
+import TarwinTime
 
 /// Kernel boundary for timer calls. The implementation owns timer object
 /// minting, the caller's process identity and table, the monotonic clock and
