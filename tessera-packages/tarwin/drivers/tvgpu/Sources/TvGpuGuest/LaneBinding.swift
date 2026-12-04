@@ -16,13 +16,20 @@ public enum TvGpuDeviceLaneBinding {
     TvGpuSoftwareImage.overlaps(first, second)
   }
 
-  private static func unusedPositions(_ memory: UnsafeMutableRawBufferPointer) -> Bool {
-    guard let base = memory.baseAddress else { return false }
+  private static func positions(
+    _ memory: UnsafeMutableRawBufferPointer
+  ) -> (produced: UInt64, consumed: UInt64)? {
+    guard let base = memory.baseAddress else { return nil }
     let produced = base.assumingMemoryBound(to: Atomic<UInt64>.self)
       .pointee.load(ordering: .acquiring)
     let consumed = base.advanced(by: 64).assumingMemoryBound(to: Atomic<UInt64>.self)
       .pointee.load(ordering: .acquiring)
-    return produced == 0 && consumed == 0
+    return (produced, consumed)
+  }
+
+  private static func unusedPositions(_ memory: UnsafeMutableRawBufferPointer) -> Bool {
+    guard let positions = positions(memory) else { return false }
+    return positions.produced == 0 && positions.consumed == 0
   }
 
   private static func separate(
@@ -155,6 +162,55 @@ public enum TvGpuDeviceLaneBinding {
       let doorbell = TvGpuDoorbellPage(negotiation: negotiation, pageBytes: pageBytes),
       let service = TvGpuDeviceServiceLane(
         doorbell: doorbell, lane: lane, interrupt: interrupt)
+    else { return nil }
+    return service
+  }
+
+  /// Open the terminal failure composition for a lane whose command ring
+  /// already contains unconsumed work while no surface registration exists.
+  /// Unlike `openServiceLane`, this resolver intentionally accepts nonzero
+  /// command positions: they are the evidence being drained. They must still
+  /// be canonical for a fresh device composition (`consumed == 0`, at least
+  /// one unpublished-to-device command, and no receipt history); anything
+  /// else is transport corruption the host convicts at lane scope rather than
+  /// an execution state. The returned lane consumes at most one wire-valid
+  /// command, publishes or retains its exact failure and never executes it.
+  public static func openPreSurfaceServiceLane<Interrupt: TvGpuCompletionInterruptHook & ~Copyable>(
+    negotiation: TvGpuQueueNegotiation,
+    commandRingBase: UInt64,
+    receiptRingBase: UInt64,
+    pageBytes: UInt64,
+    commandScratch: UnsafeMutableRawBufferPointer,
+    completionScratch: UnsafeMutableRawBufferPointer,
+    interrupt: consuming Interrupt,
+    memory: (UInt64, UInt64) -> UnsafeMutableRawBufferPointer?
+  ) -> TvGpuPreSurfaceServiceLane<Interrupt>? {
+    guard let commandBytes = TvGpuTransportLayout.commandBytes(capacity: negotiation.commandCapacity),
+      let receiptBytes = TvGpuTransportLayout.receiptBytes(capacity: negotiation.receiptCapacity),
+      commandRingBase % 128 == 0, receiptRingBase % 128 == 0,
+      let commandMemory = memory(commandRingBase, UInt64(commandBytes)),
+      commandMemory.count == commandBytes,
+      let commandPositions = positions(commandMemory),
+      commandPositions.consumed == 0,
+      commandPositions.produced > commandPositions.consumed,
+      commandPositions.produced - commandPositions.consumed <= UInt64(negotiation.commandCapacity),
+      let receiptMemory = memory(receiptRingBase, UInt64(receiptBytes)),
+      receiptMemory.count == receiptBytes,
+      unusedPositions(receiptMemory),
+      separate(commandMemory, completionScratch),
+      separate(receiptMemory, completionScratch),
+      separate(commandMemory, commandScratch),
+      separate(receiptMemory, commandScratch),
+      !overlaps(
+        UnsafeRawBufferPointer(commandMemory), UnsafeRawBufferPointer(receiptMemory)),
+      let endpoint = TvGpuDeviceEndpoint(
+        openingCommandMemory: commandMemory, receiptMemory: receiptMemory,
+        negotiation: negotiation),
+      let doorbell = TvGpuDoorbellPage(negotiation: negotiation, pageBytes: pageBytes),
+      let service = TvGpuPreSurfaceServiceLane(
+        doorbell: doorbell, endpoint: endpoint,
+        commandScratch: commandScratch, completionScratch: completionScratch,
+        interrupt: interrupt)
     else { return nil }
     return service
   }

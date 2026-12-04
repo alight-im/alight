@@ -24,13 +24,17 @@ final class LifecycleIndexTests: XCTestCase {
     let pressure = UnsafeMutablePointer<KernelMemoryPressure<LifecycleTestLock>>.allocate(capacity: 1)
     let records = UnsafeMutableBufferPointer<LifecycleProcessRecord>.allocate(capacity: capacity)
     records.initialize(repeating: LifecycleProcessRecord())
+    let addressNodes = UnsafeMutableBufferPointer<LifecycleAddressNode>.allocate(capacity: capacity)
+    addressNodes.initialize(repeating: LifecycleAddressNode())
     defer {
+      addressNodes.deallocate()
       records.deallocate()
       pressure.deallocate()
       memory.deallocate()
     }
     var registry = TaskLifecycleRegistry(
-      memory: memory, pressure: pressure, records: records, backend: LifecycleTestLock())!
+      memory: memory, pressure: pressure, records: records, addressNodes: addressNodes,
+      backend: LifecycleTestLock())!
     return try body(&registry)
   }
 
@@ -59,6 +63,73 @@ final class LifecycleIndexTests: XCTestCase {
       for slot in 0..<256 {
         let koid = UInt64(0x20_0000 + slot * 91)
         XCTAssertEqual(registry.index.find(koid), slot % 2 == 0 ? nil : slot)
+      }
+    }
+  }
+
+  func testAddressIndexFindsGenerationedMapsAndNoStranger() {
+    withRegistry(capacity: 512) { registry in
+      for slot in 0..<512 {
+        let map = (UInt64(slot + 1) << 32) | UInt64(slot % 61)
+        registry.addressNodes[slot].map = map
+        XCTAssertTrue(registry.addressIndex.insert(slot))
+      }
+      for slot in 0..<512 {
+        let map = (UInt64(slot + 1) << 32) | UInt64(slot % 61)
+        XCTAssertEqual(registry.addressIndex.find(map), slot)
+      }
+      XCTAssertNil(registry.addressIndex.find(0xdead_beef))
+      XCTAssertTrue(registry.addressIndex.remove(300))
+      XCTAssertNil(
+        registry.addressIndex.find((UInt64(301) << 32) | UInt64(300 % 61)))
+    }
+  }
+
+  func testRecyclingKeepsAnUndrainedStandingSlotEntryExactlyOnce() {
+    withRegistry(capacity: 4) { registry in
+      registry.records[2].state = LifecycleProcessRecord.live
+      registry.records[2].koid = 99
+      registry.records[2].generation = 7
+      registry.records[2].process = 1
+      registry.records[2].standingQueued = true
+      registry.records[2].nextStanding = -1
+      registry.standingHead = 2
+      XCTAssertTrue(registry.index.insert(2))
+
+      registry.recycleLocked(2)
+      XCTAssertTrue(registry.records[2].standingQueued)
+      XCTAssertEqual(registry.records[2].state, LifecycleProcessRecord.free)
+      XCTAssertEqual(registry.records[2].generation, 8)
+
+      // The preserved entry drains once even across recycling, then the bit
+      // clears so a later occupant can queue its own level-state kick.
+      registry.records[2].state = LifecycleProcessRecord.live
+      registry.records[2].koid = 100
+      registry.records[2].process = 1
+      let kick = registry.takeStandingKick()
+      XCTAssertEqual(kick?.token.slot, 2)
+      XCTAssertEqual(kick?.token.generation, 8)
+      XCTAssertFalse(registry.records[2].standingQueued)
+      XCTAssertNil(registry.takeStandingKick())
+    }
+  }
+
+  func testAddressLookupBenchmarkWithLargeUnrelatedPopulation() {
+    withRegistry(capacity: 16_384) { registry in
+      for slot in 0..<16_384 {
+        let map = (UInt64(slot + 1) << 32) | UInt64((slot * 37) % 251)
+        registry.addressNodes[slot].map = map
+        XCTAssertTrue(registry.addressIndex.insert(slot))
+      }
+      var keys: [UInt64] = []
+      for i in 0..<1_024 {
+        let slot = (i * 16 + 3) % 16_384
+        keys.append((UInt64(slot + 1) << 32) | UInt64((slot * 37) % 251))
+      }
+      measure {
+        var sum = 0
+        for key in keys { sum &+= registry.addressIndex.find(key) ?? -1 }
+        XCTAssertNotEqual(sum, Int.min)
       }
     }
   }

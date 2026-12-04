@@ -121,7 +121,11 @@ public func dispatchCall<P: CallProvider, O: CallObserver>(
   guard callOriginAllowed(isa: isa, savedPC: savedPC, libraryCode: libraryCode) else {
     return .terminateBadOrigin
   }
-  guard TarwinCall.isAssigned(number), let slots = provider.argumentCount(for: number) else {
+  guard TarwinCall.isAssigned(number) else {
+    return unsafe refuseCall(
+      number: number, code: 1, scratch: scratch, gathered: 0, observer: &observer)
+  }
+  guard let slots = provider.argumentCount(for: number) else {
     return unsafe refuseCall(
       number: number, code: 10, scratch: scratch, gathered: 0, observer: &observer)
   }
