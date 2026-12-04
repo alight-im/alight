@@ -212,6 +212,54 @@ import Testing
     #expect(!hypervisorInfoVersionServed(requested: 0, newest: 4))
     #expect(LibTesseraABIVersion(year: 2026, month: 13) == nil)
   }
+
+  @Test func deprecatedHypervisorDeclarationsResolveDirectlyForFourYearsThenThroughTheShim() {
+    func abi(_ y: UInt16, _ m: UInt8) -> LibTesseraABIVersion {
+      LibTesseraABIVersion(year: y, month: m)!
+    }
+    let declaration = HypervisorDeclaration(
+      introduced: abi(2026, 10), deprecated: abi(2029, 1), compatibilityShim: abi(2033, 1))!
+
+    #expect(declaration.resolution(in: abi(2026, 9)) == .unavailable)
+    #expect(declaration.resolution(in: abi(2026, 10)) == .current)
+    #expect(declaration.resolution(in: abi(2028, 12)) == .current)
+    #expect(declaration.resolution(in: abi(2029, 1)) == .deprecated)
+    // December 2032 is the last monthly version before four years have
+    // elapsed since January 2029; January 2033 is the shim.
+    #expect(declaration.resolution(in: abi(2032, 12)) == .deprecated)
+    #expect(declaration.resolution(in: abi(2033, 1)) == .compatibilityShim)
+    #expect(declaration.resolution(in: abi(2040, 6)) == .compatibilityShim)
+    #expect(!hypervisorDeclarationAvailable(declaration, kernel: abi(2026, 9)))
+    for kernel in [abi(2026, 10), abi(2029, 1), abi(2032, 12), abi(2033, 1)] {
+      #expect(hypervisorDeclarationAvailable(declaration, kernel: kernel))
+    }
+
+    // The four-year direct window may cross calendar years.
+    let crossing = HypervisorDeclaration(
+      introduced: abi(2027, 1), deprecated: abi(2029, 10), compatibilityShim: abi(2033, 10))!
+    #expect(crossing.resolution(in: abi(2033, 9)) == .deprecated)
+    #expect(crossing.resolution(in: abi(2033, 10)) == .compatibilityShim)
+
+    // A declaration never deprecated stays in the ABI. The impossible
+    // lifecycles are not representable.
+    let current = HypervisorDeclaration(
+      introduced: abi(2026, 10), deprecated: nil, compatibilityShim: nil)!
+    #expect(current.resolution(in: abi(2040, 6)) == .current)
+    #expect(
+      HypervisorDeclaration(
+        introduced: abi(2029, 1), deprecated: abi(2028, 12), compatibilityShim: abi(2032, 12))
+        == nil)
+    #expect(
+      HypervisorDeclaration(
+        introduced: abi(2026, 10), deprecated: nil, compatibilityShim: abi(2030, 10)) == nil)
+    #expect(
+      HypervisorDeclaration(
+        introduced: abi(2026, 10), deprecated: abi(2029, 1), compatibilityShim: nil) == nil)
+    #expect(
+      HypervisorDeclaration(
+        introduced: abi(2026, 10), deprecated: abi(2029, 1), compatibilityShim: abi(2032, 12))
+        == nil)
+  }
 }
 
 @Suite struct ChangeLogTests {

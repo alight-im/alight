@@ -25,6 +25,7 @@ let package = Package(
         .product(name: "TarwinSync", package: "tarwin-sync"),
         .product(name: "TarwinMM", package: "tarwin-mm"),
         .product(name: "TarwinCallKernel", package: "TarwinProviders"),
+        .product(name: "TarwinObjectCalls", package: "TarwinProviders"),
         .product(name: "TarwinMemoryKernel", package: "TarwinMemoryKernel"),
       ], swiftSettings: [.strictMemorySafety()]),
     .testTarget(name: "TarwinTaskLifecycleTests", dependencies: ["TarwinTaskLifecycle"]),

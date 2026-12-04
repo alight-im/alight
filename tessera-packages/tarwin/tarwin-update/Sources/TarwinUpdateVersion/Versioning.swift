@@ -331,6 +331,71 @@ public struct LibTesseraABIVersion: Equatable, Sendable {
   }
 
   var ordinal: Int { Int(year) * 12 + Int(month) - 1 }
+
+  /// Whether this version is earlier than `other`.
+  public func precedes(_ other: LibTesseraABIVersion) -> Bool { ordinal < other.ordinal }
+}
+
+/// One hypervisor-domain declaration's availability lifecycle (LibTessera
+/// §2.5, Tarwin §33.5). A deprecated declaration keeps resolving in the
+/// kernel's ABI for at least four years; `compatibilityShim` is the first
+/// ABI version in which it is instead resolved through the compatibility
+/// shim. Nil for `deprecated` is a declaration that has never been
+/// deprecated.
+public struct HypervisorDeclaration: Equatable, Sendable {
+  public let introduced: LibTesseraABIVersion
+  public let deprecated: LibTesseraABIVersion?
+  public let compatibilityShim: LibTesseraABIVersion?
+
+  /// Nil when the lifecycle cannot be one LibTessera permits: deprecation
+  /// before introduction, a shim with no deprecation, a deprecated
+  /// declaration with no shim version, or a shim less than four years after
+  /// the deprecation.
+  public init?(
+    introduced: LibTesseraABIVersion, deprecated: LibTesseraABIVersion?,
+    compatibilityShim: LibTesseraABIVersion?
+  ) {
+    if let deprecated {
+      guard !deprecated.precedes(introduced), let compatibilityShim,
+        compatibilityShim.ordinal - deprecated.ordinal >= 48
+      else { return nil }
+    } else if compatibilityShim != nil {
+      return nil
+    }
+    self.introduced = introduced
+    self.deprecated = deprecated
+    self.compatibilityShim = compatibilityShim
+  }
+}
+
+public enum HypervisorDeclarationResolution: Equatable, Sendable {
+  /// The kernel's ABI predates the declaration.
+  case unavailable
+  /// The declaration resolves in the kernel's ABI and is not deprecated.
+  case current
+  /// The declaration is deprecated but still inside its direct-support
+  /// window, so it resolves in the kernel's ABI.
+  case deprecated
+  /// The declaration's direct-support window has ended; it still resolves,
+  /// through the compatibility shim.
+  case compatibilityShim
+
+  /// Whether a client reference to the declaration resolves at all.
+  public var resolves: Bool { self != .unavailable }
+}
+
+extension HypervisorDeclaration {
+  /// How a reference to this declaration resolves in a kernel implementing
+  /// ABI version `kernel`.
+  public func resolution(in kernel: LibTesseraABIVersion) -> HypervisorDeclarationResolution {
+    guard !kernel.precedes(introduced) else { return .unavailable }
+    guard let deprecated else { return .current }
+    guard !kernel.precedes(deprecated) else { return .current }
+    guard let compatibilityShim, !kernel.precedes(compatibilityShim) else {
+      return .deprecated
+    }
+    return .compatibilityShim
+  }
 }
 
 /// Whether a hypervisor-domain declaration introduced at `introduced` exists
@@ -340,6 +405,14 @@ public func hypervisorDeclarationAvailable(
   introduced: LibTesseraABIVersion, kernel: LibTesseraABIVersion
 ) -> Bool {
   introduced.ordinal <= kernel.ordinal
+}
+
+/// Whether `declaration` resolves in a kernel implementing `kernel`, either
+/// in the ABI or through its compatibility shim.
+public func hypervisorDeclarationAvailable(
+  _ declaration: HypervisorDeclaration, kernel: LibTesseraABIVersion
+) -> Bool {
+  declaration.resolution(in: kernel).resolves
 }
 
 /// Whether a virtual machine monitor built against `client` runs on a kernel

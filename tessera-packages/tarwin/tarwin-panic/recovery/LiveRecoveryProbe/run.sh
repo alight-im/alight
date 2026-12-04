@@ -1,7 +1,8 @@
 #!/bin/sh
 # Run the recovery program on an emulated machine and drive it with
 # `tarwin-recover` over the machine's serial port (see Probe.swift): QEMU's
-# `virt` for aarch64 (a PL011) and for rv64 (a 16550A). The harness loads two
+# `virt` for aarch64 (a PL011) and for rv64 (a 16550A), and QEMU's q35
+# for x64 (a 16550A, with the probe as the machine's firmware). The harness loads two
 # slot images, one damaged, a device block and a panic record into the
 # machine's RAM, then asks for everything section 30.3 names: status, the
 # diagnostics, a repair that needs a train it is not given, the restore from
@@ -10,7 +11,7 @@
 # read out of the machine's memory through QEMU's monitor and checked on the
 # host; nothing is judged by what the tool prints.
 #
-#   run.sh [aarch64|rv64]...      (both when none is named)
+#   run.sh [aarch64|x64|rv64]...  (all three when none is named)
 set -eu
 
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
@@ -45,15 +46,16 @@ saved() { # file, bytes
   done
 }
 
-[ $# -gt 0 ] || set -- aarch64 rv64
+[ $# -gt 0 ] || set -- aarch64 x64 rv64
 for arch in "$@"; do
   dir=$out/$arch
   mkdir "$dir" "$dir/exported"
   sh "$here/build.sh" "$arch" "$dir"
   case $arch in
     aarch64) ram=40000000 ;;
+    x64) ram=1000000 ;;
     rv64) ram=80000000 ;;
-    *) echo "usage: run.sh [aarch64|rv64]..." >&2; exit 2 ;;
+    *) echo "usage: run.sh [aarch64|x64|rv64]..." >&2; exit 2 ;;
   esac
   "$bin/tarwin-recovery-bench" probe-media "$dir" "$ram"
   . "$dir/layout"
@@ -73,6 +75,18 @@ for arch in "$@"; do
       # shellcheck disable=SC2086
       timeout 3600s qemu-system-aarch64 -machine virt -cpu cortex-a57 $common $load \
         -kernel "$dir/live-recovery-probe.elf" -semihosting-config enable=on,target=native \
+        <"$dir/monitor" >"$dir/qemu.log" 2>&1 &
+      ;;
+    x64)
+      # The probe is the machine's firmware, a ROM. The serial port is an
+      # explicit ISA one (nodefaults makes none): the 16550 at 0x3f8. The
+      # chipset is strapped to let its reset control reset the machine,
+      # which QEMU's is not by default, and the debug exit device is how a
+      # failing probe ends the emulator with a status.
+      # shellcheck disable=SC2086
+      timeout 3600s qemu-system-x86_64 -machine q35 -cpu max $common $load \
+        -bios "$dir/live-recovery-probe.rom" -global ICH9-LPC.noreboot=false \
+        -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
         <"$dir/monitor" >"$dir/qemu.log" 2>&1 &
       ;;
     rv64)

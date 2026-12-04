@@ -39,15 +39,15 @@ public enum BlockQosEnforcement {
   }
 
   /// The same stamping for a client boundary that carries the submitting
-  /// thread's reports through `BlockQosThreading`. Nil where no thread
-  /// exists: a threadless kernel path is not a client boundary and stamps
-  /// nothing — its commands carry the volume link's class exactly as the
-  /// kernel client's own do.
-  public static func stampedClass<T: BlockQosThreading>(
-    requested: IoQos?, threading: T
+  /// thread's report through `BlockQosThreading`. Nil where no thread
+  /// exists: a threadless kernel path is not an authenticated client
+  /// boundary and stamps nothing. Only the kernel's own block client has a
+  /// volume-link fallback class.
+  public static func stampedClass<T: BlockQosThreading & ~Copyable>(
+    requested: IoQos?, threading: borrowing T
   ) -> IoQos? {
-    guard let effective = threading.effectiveClass() else { return nil }
+    guard let report = threading.threadReport() else { return nil }
     return stampedClass(
-      requested: requested, effectiveClass: effective, ioCeiling: threading.ioCeiling())
+      requested: requested, effectiveClass: report.effectiveClass, ioCeiling: report.ioCeiling)
   }
 }

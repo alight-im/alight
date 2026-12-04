@@ -114,6 +114,58 @@ final class LifecycleIndexTests: XCTestCase {
     }
   }
 
+  func testRecyclingCannotReattributeAFootprintViolation() {
+    withRegistry(capacity: 4) { registry in
+      registry.records[2].state = LifecycleProcessRecord.live
+      registry.records[2].koid = 99
+      registry.records[2].generation = 7
+      registry.records[2].process = 1
+      registry.records[2].footprint = 500
+      registry.records[2].footprintViolationQueued = true
+      registry.records[2].footprintViolationGeneration = 7
+      registry.records[2].nextFootprintViolation = -1
+      registry.footprintViolationHead = 2
+
+      registry.recycleLocked(2)
+      XCTAssertTrue(registry.records[2].footprintViolationQueued)
+      XCTAssertEqual(registry.records[2].generation, 8)
+
+      // A stale entry drains once and is discarded rather than reattributed.
+      XCTAssertNil(registry.takeFootprintViolation())
+      XCTAssertFalse(registry.records[2].footprintViolationQueued)
+
+      // Recreate the undrained-stale-edge state directly. Before it drains,
+      // the next occupant may itself violate a job ceiling. Queueing
+      // reattributes the one chain entry to the live generation: the dead
+      // process no longer needs enforcement and the live one must not be lost.
+      registry.records[2].footprintViolationQueued = true
+      registry.records[2].footprintViolationGeneration = 7
+      registry.records[2].nextFootprintViolation = -1
+      registry.footprintViolationHead = 2
+      registry.records[2].state = LifecycleProcessRecord.live
+      registry.records[2].generation = 8
+      registry.records[2].process = 1
+      registry.queueFootprintViolation(slot: 2, generation: 8)
+      let liveViolation = registry.takeFootprintViolation()
+      XCTAssertEqual(liveViolation?.token.generation, 8)
+      XCTAssertFalse(registry.records[2].footprintViolationQueued)
+      XCTAssertNil(registry.takeFootprintViolation())
+
+      registry.records[2].state = LifecycleProcessRecord.live
+      registry.records[2].koid = 100
+      registry.records[2].process = 1
+      registry.records[2].footprint = 600
+      registry.records[2].footprintViolationQueued = true
+      registry.records[2].footprintViolationGeneration = 8
+      registry.footprintViolationHead = 2
+      let violation = registry.takeFootprintViolation()
+      XCTAssertEqual(violation?.token.slot, 2)
+      XCTAssertEqual(violation?.token.generation, 8)
+      XCTAssertEqual(violation?.koid, 100)
+      XCTAssertEqual(violation?.footprint, 600)
+    }
+  }
+
   func testAddressLookupBenchmarkWithLargeUnrelatedPopulation() {
     withRegistry(capacity: 16_384) { registry in
       for slot in 0..<16_384 {
@@ -130,6 +182,24 @@ final class LifecycleIndexTests: XCTestCase {
         var sum = 0
         for key in keys { sum &+= registry.addressIndex.find(key) ?? -1 }
         XCTAssertNotEqual(sum, Int.min)
+      }
+    }
+  }
+
+  func testFootprintViolationQueueBenchmarkWithLargeUnrelatedPopulation() {
+    withRegistry(capacity: 16_384) { registry in
+      for slot in 0..<16_384 {
+        registry.records[slot].state = LifecycleProcessRecord.live
+        registry.records[slot].koid = UInt64(0x60_0000 + slot * 173)
+        registry.records[slot].process = 1
+        registry.records[slot].generation = 1
+        XCTAssertTrue(registry.index.insert(slot))
+      }
+      measure {
+        for _ in 0..<1_024 {
+          registry.queueFootprintViolation(slot: 3, generation: 1)
+          XCTAssertNotNil(registry.takeFootprintViolation())
+        }
       }
     }
   }

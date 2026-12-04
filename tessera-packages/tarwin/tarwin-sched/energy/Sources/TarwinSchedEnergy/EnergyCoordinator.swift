@@ -1,0 +1,218 @@
+import TarwinSched
+
+/// Mutable coordination state of one frequency cluster. It is stored in
+/// caller-pinned memory and serialized by the same scheduler composition lock
+/// as the run queues and frequency hardware it joins.
+public struct EnergyClusterState: Equatable, Sendable {
+  public var frequencyControl = ClusterFrequencyControl()
+  public private(set) var reaction: ClusterThermalReaction
+
+  @_semantics("tarwin.context.any")
+  public init() {
+    reaction = ClusterThermalReaction(
+      level: .nominal, frequencyCeilingPpb: 1_000_000_000,
+      frequencyCeilingHz: UInt64.max, throttlePolicy: nil, placementHeadroom: true)
+  }
+
+  @_semantics("tarwin.context.any")
+  mutating func apply(_ reaction: ClusterThermalReaction) {
+    self.reaction = reaction
+  }
+}
+
+/// The result of reacting to one thermal-pressure report. Frequency hardware
+/// is always asked first; the runtime caps are then installed on the cluster's
+/// run queues. A hardware refusal does not suppress the class restrictions:
+/// section 26.4's ordering is a monotonic protection order, not a transaction
+/// dependent on firmware accepting a frequency request.
+public struct ThermalPressureOutcome: Equatable, Sendable {
+  public let reaction: ClusterThermalReaction
+  public let frequencyStep: ClusterFrequencyStep
+  public let throttleStep: SchedulerClusterThrottleStep?
+
+  @_semantics("tarwin.context.any")
+  public init(
+    reaction: ClusterThermalReaction, frequencyStep: ClusterFrequencyStep,
+    throttleStep: SchedulerClusterThrottleStep?
+  ) {
+    self.reaction = reaction
+    self.frequencyStep = frequencyStep
+    self.throttleStep = throttleStep
+  }
+}
+
+/// The scheduling half of Tarwin's power/thermal policy. This coordinator
+/// joins three pieces that tarwin-sched correctly keeps independent: the
+/// coordinated performance-state table of each frequency cluster, the
+/// cluster's frequency governor and hardware control, and the thermal runtime
+/// caps of every run queue in the cluster.
+///
+/// It owns no memory and no sensor. The power/thermal composer reports a
+/// pressure level derived from firmware zones or sensor drivers; this object
+/// validates and applies the scheduling consequences in section 26.4's order.
+/// The same object answers placement headroom, so the Utility-to-performance
+/// core rule of section 12.6 reacts to the identical pressure report rather
+/// than to a second copy of thermal state.
+@safe
+public struct SchedulerEnergyCoordinator: ~Copyable, @unchecked Sendable {
+  private let states: UnsafeMutableBufferPointer<EnergyClusterState>
+  private let domains: UnsafeBufferPointer<ClusterFrequencyDomain>
+  private let points: UnsafeBufferPointer<FrequencyPoint>
+  private let ladder: ThermalResponseLadder
+  private let throttleWindowNS: UInt64
+
+  /// Compose over caller-pinned state, domain and point storage. `states` is
+  /// initialized to unconstrained nominal pressure on success. Domains must
+  /// be in compact cluster order and point exactly into `points`, as
+  /// `buildPerformanceStateCoordination` writes them.
+  // Invariant: The caller passes buffers valid for their counts and keeps
+  // them pinned and serialized under the scheduler composition lock for the
+  // coordinator's lifetime. Validation reads each domain and point only at
+  // indexes first checked against its buffer's count.
+  @_semantics("tarwin.context.any")
+  @unsafe public init?(
+    states: UnsafeMutableBufferPointer<EnergyClusterState>,
+    domains: UnsafeBufferPointer<ClusterFrequencyDomain>,
+    points: UnsafeBufferPointer<FrequencyPoint>,
+    ladder: ThermalResponseLadder,
+    throttleWindowNS: UInt64
+  ) {
+    guard !states.isEmpty, states.count <= 4_096, states.count == domains.count,
+      throttleWindowNS != 0
+    else { return nil }
+    for index in domains.indices {
+      let domain = unsafe domains[index]
+      guard domain.cluster == UInt32(index), domain.cpuCount != 0,
+        domain.pointCount != 0, domain.maximumFrequencyHz != 0,
+        domain.pointOffset <= UInt32(points.count),
+        UInt64(domain.pointOffset) + UInt64(domain.pointCount) <= UInt64(points.count)
+      else { return nil }
+      let start = Int(domain.pointOffset)
+      let end = start + Int(domain.pointCount)
+      for point in start..<end {
+        guard unsafe points[point].hz != 0, points[point].capacity != 0 else { return nil }
+        if point != start, unsafe points[point - 1].hz >= points[point].hz { return nil }
+      }
+      guard unsafe points[end - 1].hz == domain.maximumFrequencyHz else { return nil }
+    }
+    unsafe self.states = unsafe states
+    unsafe self.domains = unsafe domains
+    unsafe self.points = unsafe points
+    self.ladder = ladder
+    self.throttleWindowNS = throttleWindowNS
+    for index in states.indices { unsafe states[index] = EnergyClusterState() }
+  }
+
+  // Invariant: Reads only the count of the validated state buffer.
+  @_semantics("tarwin.context.any")
+  public var clusterCount: Int { unsafe states.count }
+
+  /// The reaction currently governing `cluster`, nil for a cluster outside
+  /// the coordinated machine.
+  // Invariant: `cluster` is checked against the validated state count before
+  // the buffer element is read.
+  @_semantics("tarwin.context.any")
+  public borrowing func reaction(cluster: UInt32) -> ClusterThermalReaction? {
+    guard cluster < UInt32(clusterCount) else { return nil }
+    return unsafe states[Int(cluster)].reaction
+  }
+
+  /// Whether placement may treat the cluster as having thermal headroom for
+  /// discretionary Utility work on a performance core.
+  // Invariant: as `reaction(cluster:)`.
+  @_semantics("tarwin.context.any")
+  public borrowing func thermalHeadroom(cluster: UInt32) -> Bool {
+    reaction(cluster: cluster)?.placementHeadroom ?? false
+  }
+
+  /// Compose the dynamic half of one CPU's placement environment. Core
+  /// sibling evidence remains the core topology's; this coordinator supplies
+  /// only the thermal pressure half. Unknown clusters fail closed with no
+  /// headroom.
+  @_semantics("tarwin.context.any")
+  public borrowing func placementEnvironment(
+    cluster: UInt32, online: Bool, runningSiblingJob: UInt64
+  ) -> SchedulerCPUEnvironment {
+    SchedulerCPUEnvironment(
+      online: online, thermalHeadroom: thermalHeadroom(cluster: cluster),
+      runningSiblingJob: runningSiblingJob)
+  }
+
+  /// Run one frequency pass under the cluster's current thermal ceiling.
+  /// Utilization measurement, QoS boost and work-interval demand remain
+  /// tarwin-sched's; this composition supplies the validated coordinated
+  /// operating-point slice and the per-cluster control state.
+  // Invariant: The state buffer was validated at initialization. Its base
+  // address is advanced only by a cluster index below its count, and the
+  // domain's point range was checked against `points` before either buffer
+  // is passed on. The caller keeps all three pinned and serialized.
+  @discardableResult
+  @_semantics("tarwin.context.any")
+  public borrowing func runFrequencyPass<Machine: SchedulerMachine, Hardware: SchedulerFrequencyHardware>(
+    scheduler: borrowing SchedulerSMPCoordinator<Machine>, cluster: UInt32, now: UInt64,
+    utilizationSamples: UnsafeMutableBufferPointer<SchedulerCPUUtilizationSample?>,
+    workIntervalPpb: UInt32, boostPolicy: FrequencyBoostPolicy,
+    hardware: inout Hardware
+  ) -> ClusterFrequencyStep? {
+    guard cluster < UInt32(clusterCount), let stateBase = unsafe states.baseAddress else {
+      return nil
+    }
+    let domain = unsafe domains[Int(cluster)]
+    guard let clusterPoints = unsafe coordinatedFrequencyPoints(domain, in: points) else {
+      return nil
+    }
+    let state = stateBase.advanced(by: Int(cluster))
+    return unsafe scheduler.runClusterFrequencyPass(
+      cluster: cluster, now: now, utilizationSamples: utilizationSamples,
+      workIntervalPpb: workIntervalPpb, points: clusterPoints,
+      thermalCeilingHz: state.pointee.reaction.frequencyCeilingHz,
+      boostPolicy: boostPolicy, control: &state.pointee.frequencyControl,
+      hardware: &hardware)
+  }
+
+  /// React to one pressure report for one cluster. The new ceiling is stored
+  /// before any frequency selection, the frequency hardware pass runs next,
+  /// and only after it are Background/Utility/UserInitiated runtime caps
+  /// installed in the cluster's run queues. The same ordering is used when
+  /// pressure recovers: raising frequency while the old class caps are still
+  /// enforced can never exceed the old thermal permissions, and removing the
+  /// caps then restores work without a second frequency request.
+  ///
+  /// `workIntervalPpb` is the maximum active work-interval frequency demand
+  /// the caller computed for this cluster. `reschedule` is the CPU interrupt
+  /// or local-redispatch action required by tarwin-sched's cluster throttle.
+  // Invariant: Combines the buffer use of `runFrequencyPass` with the
+  // scheduler's `applyThermalThrottle` contract. The state mutation happens
+  // only through the validated per-cluster slot.
+  @discardableResult
+  @_semantics("tarwin.context.any")
+  public borrowing func applyThermalPressure<Machine: SchedulerMachine, Hardware: SchedulerFrequencyHardware>(
+    scheduler: borrowing SchedulerSMPCoordinator<Machine>, cluster: UInt32,
+    pressure: ThermalPressureLevel, now: UInt64,
+    utilizationSamples: UnsafeMutableBufferPointer<SchedulerCPUUtilizationSample?>,
+    workIntervalPpb: UInt32, boostPolicy: FrequencyBoostPolicy,
+    hardware: inout Hardware,
+    reschedule: (_ cpu: Int) -> Void
+  ) -> ThermalPressureOutcome? {
+    guard cluster < UInt32(clusterCount), let stateBase = unsafe states.baseAddress else {
+      return nil
+    }
+    let domain = unsafe domains[Int(cluster)]
+    guard let reaction = clusterThermalReaction(
+      level: pressure, ladder: ladder, maximumFrequencyHz: domain.maximumFrequencyHz,
+      windowNS: throttleWindowNS)
+    else { return nil }
+    let state = stateBase.advanced(by: Int(cluster))
+    unsafe state.pointee.apply(reaction)
+    guard let frequencyStep = unsafe runFrequencyPass(
+      scheduler: scheduler, cluster: cluster, now: now,
+      utilizationSamples: utilizationSamples, workIntervalPpb: workIntervalPpb,
+      boostPolicy: boostPolicy, hardware: &hardware)
+    else { return nil }
+    let throttleStep = unsafe scheduler.applyThermalThrottle(
+      cluster: cluster, policy: reaction.throttlePolicy, now: now,
+      reschedule: reschedule)
+    return ThermalPressureOutcome(
+      reaction: reaction, frequencyStep: frequencyStep, throttleStep: throttleStep)
+  }
+}
