@@ -14,6 +14,13 @@ public struct MutexWaiter {
   /// The waiter array therefore carries both nodes and heap storage without an
   /// allocation or a second fixed array at the composition boundary.
   fileprivate var heapSlot = -1
+  #if TARWIN_LOCK_ORDER
+    /// Lock-order context in which this thread's acquisition was recorded.
+    /// It remains there while the thread sleeps: ownership may be handed to
+    /// it, and an ungranted cancellation must remove the acquisition from
+    /// exactly this stack even when another thread drives the cancellation.
+    fileprivate var orderContext = -1
+  #endif
   @_semantics("tarwin.context.any")
   public init() {}
 }
@@ -72,6 +79,9 @@ public struct KernelMutex: ~Copyable {
   private let gate = KernelSpinLock(class: .mutexState)
   private let waiters: PinnedSlab<MutexWaiter>
   private let queue: PinnedCell<MutexQueueState>
+  #if TARWIN_LOCK_ORDER
+    private let lockClass: UInt16
+  #endif
 
   // Invariant: The caller's promise, taken once (see the type's comment):
   // the storage is initialized, pinned and reached only through this value
@@ -79,7 +89,8 @@ public struct KernelMutex: ~Copyable {
   @_semantics("tarwin.context.any")
   public init?(
     waiters: UnsafeMutableBufferPointer<MutexWaiter>,
-    state: UnsafeMutablePointer<MutexQueueState>
+    state: UnsafeMutablePointer<MutexQueueState>,
+    class lockClass: LockClass = .none
   ) {
     guard let waiters = unsafe PinnedSlab(waiters) else { return nil }
     let state = unsafe PinnedCell(state)
@@ -91,6 +102,9 @@ public struct KernelMutex: ~Copyable {
     }
     self.waiters = waiters
     self.queue = state
+    #if TARWIN_LOCK_ORDER
+      self.lockClass = lockClass.raw
+    #endif
   }
 
   @_semantics("tarwin.context.any")
@@ -142,6 +156,16 @@ public struct KernelMutex: ~Copyable {
   ) -> MutexAcquireResult {
     guard thread != 0, thread <= UInt64(UInt32.max), context != 0 else { return .invalid }
     if owner() == thread { return .invalid }
+    #if TARWIN_LOCK_ORDER
+      // A sleeping wait is an ordering edge too: the opposite order in
+      // another thread would be a deadlock even though this thread has not
+      // been handed ownership yet. The acquisition therefore enters the
+      // validator before the adaptive spin, stays in the sleeping thread's
+      // held stack while it is queued, and is removed by cancellation only
+      // after the queue gate proves no handoff happened.
+      let orderContext = LockOrderDebug.acquire(lockClass)
+      var releaseAcquisition = true
+    #endif
     // Ownership and inherited scheduling state are one linearizable state.
     // Spin while the lock is occupied, but serialize the acquisition attempt
     // with unlock, handoff and cancellation: a lock-word CAS alone cannot
@@ -153,10 +177,20 @@ public struct KernelMutex: ~Copyable {
     }
 
     gate.lock()
-    defer { gate.unlock() }
+    defer {
+      gate.unlock()
+      #if TARWIN_LOCK_ORDER
+        if releaseAcquisition { LockOrderDebug.release(lockClass, context: orderContext) }
+      #endif
+    }
     waitForPublication()
     if owner() == thread { return .invalid }
-    if tryAcquire(thread: thread, context: context, precedence: precedence) { return .acquired }
+    if tryAcquire(thread: thread, context: context, precedence: precedence) {
+      #if TARWIN_LOCK_ORDER
+        releaseAcquisition = false
+      #endif
+      return .acquired
+    }
     // A thread that receives .queued is owned by the scheduler until wake,
     // timeout or cancellation, so it cannot synchronously queue here again.
     // Policing that contract by scanning every waiter would make admission
@@ -168,6 +202,10 @@ public struct KernelMutex: ~Copyable {
     waiters[slot].context = context
     waiters[slot].precedence = precedence
     waiters[slot].queued = true
+    #if TARWIN_LOCK_ORDER
+      waiters[slot].orderContext = orderContext
+      releaseAcquisition = false
+    #endif
     append(slot)
     heapInsert(slot)
 
@@ -330,7 +368,16 @@ public struct KernelMutex: ~Copyable {
     guard waiters[ticket.slot].queued, waiters[ticket.slot].serial == ticket.serial else {
       return false
     }
+    #if TARWIN_LOCK_ORDER
+      let orderContext = waiters[ticket.slot].orderContext
+    #endif
     guard unlink(ticket.slot) != nil else { return false }
+    #if TARWIN_LOCK_ORDER
+      // The queue gate has proved this waiter was not handed ownership, and
+      // the sleeping thread cannot be using its validator stack. Remove the
+      // acquisition before the cancellation can make that thread run again.
+      LockOrderDebug.release(lockClass, context: orderContext)
+    #endif
     recomputeInheritedLocked()
     return true
   }
@@ -347,6 +394,9 @@ public struct KernelMutex: ~Copyable {
       inheritedContext.store(0, ordering: .releasing)
       inheritedPrecedence.store(0, ordering: .releasing)
       ownerWord.store(0, ordering: .releasing)
+      #if TARWIN_LOCK_ORDER
+        LockOrderDebug.release(lockClass)
+      #endif
       return .unlocked
     }
     let slot = queue.pointee.head
@@ -360,6 +410,9 @@ public struct KernelMutex: ~Copyable {
       inheritedContext: inheritedContext.load(ordering: .acquiring),
       inheritedPrecedence: inheritedPrecedence.load(ordering: .acquiring))
     ownerWord.store(Self.word(next.thread), ordering: .releasing)
+    #if TARWIN_LOCK_ORDER
+      LockOrderDebug.release(lockClass)
+    #endif
     return .handedOff(handoff)
   }
 

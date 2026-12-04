@@ -74,6 +74,43 @@ final class LockOrderDebugTests: XCTestCase {
   }
   override func tearDown() { becomeContext(nil) }
 
+  private func withClassedMutex(_ lockClass: LockClass, _ body: (borrowing KernelMutex) -> Void) {
+    let waiters = UnsafeMutableBufferPointer<MutexWaiter>.allocate(capacity: 2)
+    let state = UnsafeMutablePointer<MutexQueueState>.allocate(capacity: 1)
+    waiters.initialize(repeating: MutexWaiter())
+    state.initialize(to: MutexQueueState())
+    defer {
+      waiters.deinitialize()
+      waiters.deallocate()
+      state.deinitialize(count: 1)
+      state.deallocate()
+    }
+    guard let mutex = KernelMutex(waiters: waiters, state: state, class: lockClass) else {
+      return XCTFail("mutex setup")
+    }
+    body(mutex)
+  }
+
+  private func withClassedRwLock(_ lockClass: LockClass, _ body: (borrowing KernelRwLock) -> Void) {
+    let state = UnsafeMutablePointer<RwLockState>.allocate(capacity: 1)
+    let readers = UnsafeMutableBufferPointer<RwReader>.allocate(capacity: 2)
+    let waiters = UnsafeMutableBufferPointer<RwWaiter>.allocate(capacity: 2)
+    state.initialize(to: RwLockState())
+    readers.initialize(repeating: RwReader())
+    waiters.initialize(repeating: RwWaiter())
+    defer {
+      state.deinitialize(count: 1)
+      state.deallocate()
+      readers.deinitialize()
+      readers.deallocate()
+      waiters.deinitialize()
+      waiters.deallocate()
+    }
+    guard let lock = KernelRwLock(state: state, readers: readers, waiters: waiters, class: lockClass)
+    else { return XCTFail("reader-writer lock setup") }
+    body(lock)
+  }
+
   func testAClassedLockRecordsTheOrderItIsTakenIn() throws {
     try XCTSkipUnless(LockOrderDebug.compiled)
     let installed = Installed()
@@ -178,6 +215,99 @@ final class LockOrderDebugTests: XCTestCase {
         outer: Int(LockClass.waitBucket.raw), nested: Int(LockClass.waitBucket.raw)))
     for context in 1...4 { XCTAssertEqual(installed.validator.pointee.heldDepth(context: context), 0) }
     XCTAssertTrue(Reports.shared.take().isEmpty)
+  }
+
+  /// Tarwin §15.1: a mutex is itself a lock class. Its acquisition stays in
+  /// the sleeping thread's held stack while it waits, and cancellation driven
+  /// by another context removes only that ungranted acquisition.
+  func testSleepingMutexCarriesItsClassAcrossSleepAndCancellation() throws {
+    try XCTSkipUnless(LockOrderDebug.compiled)
+    let installed = Installed()
+    withClassedMutex(LockClass(41)) { outer in
+      withClassedMutex(LockClass(42)) { inner in
+        XCTAssertEqual(outer.lock(thread: 1, context: 101, precedence: 1, ownerRunning: false), .acquired)
+        becomeContext(1)
+        XCTAssertEqual(inner.lock(thread: 2, context: 202, precedence: 1, ownerRunning: false), .acquired)
+        var waiting: MutexTicket?
+        switch outer.lock(thread: 2, context: 202, precedence: 2, ownerRunning: false) {
+        case .queued(let ticket, _): waiting = ticket
+        default: XCTFail("mutex contender did not queue")
+        }
+        XCTAssertEqual(installed.validator.pointee.heldDepth(context: 1), 2)
+        XCTAssertTrue(installed.validator.pointee.hasEdge(outer: 42, nested: 41))
+        becomeContext(0)
+        guard let ticket = waiting else { return }
+        XCTAssertTrue(outer.cancel(ticket))
+        XCTAssertEqual(installed.validator.pointee.heldDepth(context: 1), 1)
+        XCTAssertEqual(outer.unlock(thread: 1), .unlocked)
+        XCTAssertEqual(installed.validator.pointee.heldDepth(context: 0), 0)
+        becomeContext(1)
+        XCTAssertEqual(inner.unlock(thread: 2), .unlocked)
+        XCTAssertEqual(installed.validator.pointee.heldDepth(context: 1), 0)
+        becomeContext(0)
+      }
+    }
+  }
+
+  /// Handoff transfers ownership to a waiter whose acquisition is already in
+  /// its own context. The old owner's release must not consume that entry;
+  /// the awakened owner's unlock does.
+  func testSleepingMutexHandoffLeavesOwnershipInTheWaitingContext() throws {
+    try XCTSkipUnless(LockOrderDebug.compiled)
+    let installed = Installed()
+    withClassedMutex(LockClass(43)) { mutex in
+      XCTAssertEqual(mutex.lock(thread: 1, context: 101, precedence: 1, ownerRunning: false), .acquired)
+      becomeContext(1)
+      guard case .queued = mutex.lock(thread: 2, context: 202, precedence: 1, ownerRunning: false)
+      else { return XCTFail("mutex contender did not queue") }
+      becomeContext(0)
+      guard case .handedOff(let handoff) = mutex.unlock(thread: 1)
+      else { return XCTFail("missing mutex handoff") }
+      XCTAssertEqual(handoff.thread, 2)
+      XCTAssertEqual(installed.validator.pointee.heldDepth(context: 0), 0)
+      XCTAssertEqual(installed.validator.pointee.heldDepth(context: 1), 1)
+      becomeContext(1)
+      XCTAssertEqual(mutex.unlock(thread: 2), .unlocked)
+      XCTAssertEqual(installed.validator.pointee.heldDepth(context: 1), 0)
+      becomeContext(0)
+    }
+  }
+
+  /// The reader-writer lock uses the same sleeping-waiter rule for both
+  /// kinds: cancellation removes an ungranted wait in the waiter's context,
+  /// while write handoff leaves the acquisition there to be released by the
+  /// writer that received it.
+  func testSleepingRwLockCancellationAndWriteHandoffUseTheWaitersContext() throws {
+    try XCTSkipUnless(LockOrderDebug.compiled)
+    let installed = Installed()
+    withClassedRwLock(LockClass(44)) { lock in
+      XCTAssertEqual(lock.writeLock(thread: 1, context: 101, precedence: 1), .acquired)
+      becomeContext(1)
+      var reading: RwTicket?
+      switch lock.readLock(thread: 2, context: 202, precedence: 1) {
+      case .queued(let ticket): reading = ticket
+      default: XCTFail("reader did not queue behind the writer")
+      }
+      becomeContext(0)
+      guard let ticket = reading else { return }
+      XCTAssertTrue(lock.cancel(ticket))
+      XCTAssertEqual(installed.validator.pointee.heldDepth(context: 1), 0)
+      XCTAssertEqual(lock.unlockWrite(thread: 1), .unlocked)
+      XCTAssertEqual(installed.validator.pointee.heldDepth(context: 0), 0)
+
+      XCTAssertEqual(lock.writeLock(thread: 1, context: 101, precedence: 1), .acquired)
+      becomeContext(1)
+      guard case .queued = lock.writeLock(thread: 2, context: 202, precedence: 1)
+      else { return XCTFail("writer did not queue") }
+      becomeContext(0)
+      XCTAssertEqual(lock.unlockWrite(thread: 1), .handedOff)
+      XCTAssertEqual(installed.validator.pointee.heldDepth(context: 0), 0)
+      XCTAssertEqual(installed.validator.pointee.heldDepth(context: 1), 1)
+      becomeContext(1)
+      XCTAssertEqual(lock.unlockWrite(thread: 2), .unlocked)
+      XCTAssertEqual(installed.validator.pointee.heldDepth(context: 1), 0)
+      becomeContext(0)
+    }
   }
 
   /// A thread that is no context, and a lock taken while nothing is

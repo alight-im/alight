@@ -1668,6 +1668,17 @@ two changes folded in this same round. No status word changed and no
 text of the specification was changed. Main stood at 12750 in this
 workspace when the round was written.
 
+Audited at main sequence 12853 (round 81). This narrow round checks the
+Appendix B decision-record defect left by round 80 and reads the repair
+that landed as 12755. Comparing central row sets at 12754 and 12755, the
+repair restored exactly nine rows — AH-077, AH-078, AH-079, DV-126,
+DV-127, LT-051, LT-052, PD-122 and QE-019 — and dropped none. No central
+row has been removed since 12750. `Tarwin.md` is unchanged by hash. The
+other implementation changes of 12751 to 12853 are not yet folded into
+their sections. No test was run; this round is a record audit by script.
+No status word changed and no text of the specification was changed. Main
+stood at 12853 in this workspace when the round was written.
+
 Line numbers
 are those of the sequence at which an entry was written. Method: every section of the specification
 was read, then each clause was searched for, ignoring letter case, in the
@@ -21377,6 +21388,22 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   all 3 of `tarwin-task`. These are implementation-owner record defects;
   this audit does not edit `docs/decisions.md`.
 
+- **Recounted by script at 12853 after the repair of 12755.**
+  `docs/decisions.md` has 2,294 distinct identifiers in 2,298 rows; the
+  same four duplicates remain. The repair landing of 12755 added exactly
+  AH-077, AH-078, AH-079, DV-126, DV-127, LT-051, LT-052, PD-122 and
+  QE-019 and removed nothing, so round 80's eight dropped rows and the
+  older unrecorded DV-126/QE-019 defect are closed. MM-229 entered at
+  12754; BO-090, FZ-036, IM-045, LD-146, LD-147, LT-047, LT-054, NET-083
+  and QE-021 entered after 12755. No central row has been removed since
+  12750. IM-037 to IM-042 are still absent centrally, GP-067 remains
+  ambiguous, and PW-115 remains package-only. Counted across package
+  decision files, 174 distinct decisions still have no central row: 19 of
+  `tarwin-object`, all 62 of `tarwin-panic`, PW-112/PW-113/PW-115 of
+  `tarwin-power`, 20 of `tarwin-sync`, 67 of `tarwin-syscall` and all 3
+  of `tarwin-task`. These remain implementation-owner record defects;
+  this audit does not edit `docs/decisions.md`.
+
 ## Boundary protocols and what conforms to them
 
 Read at main sequence 2449; the table was made again by script at 3717
@@ -21614,8 +21641,11 @@ is the later reading.
    (`Power.energyAccounts`) over `KernelEnergySpace`
    (`PowerEnergyCallTests`), attribution fixed to the koid an account was
    opened with and a paged export settled to one Boot-clock instant a
-   page. No composition opens accounts for real processes yet. Still
-   without a number: sleep, restart and shutdown.
+   page. No composition opens accounts for real processes yet. PW-116
+   adds bank `0x10960`: power-off and restart (`Power.shutdown`) through
+   the composition's pinned `SystemShutdown` controller and device plane,
+   the policy's exclusion decided under the power-policy lock
+   (`PowerShutdownCallTests`). Still without a number: sleep.
 10. Job policy that no call can set. §11.1 lists eight policies of a job.
    The `JobPolicy` of 16-libtessera.md (64 bytes: `maxProcesses`,
    `maxThreads`, `maxHandlesPerProcess`, `memoryLimit`, `cpuShare`,

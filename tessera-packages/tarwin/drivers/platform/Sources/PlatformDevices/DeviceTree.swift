@@ -29,6 +29,8 @@ private struct RawNode {
   var interruptsExtended: [UInt8] = []
   var interruptParent: UInt32?
   var interruptCells: UInt32?
+  var interruptMap: [UInt8]?
+  var interruptMapMask: [UInt8]?
   var phandle: UInt32?
   var wake = false
   var clockFrequency: UInt32?
@@ -231,6 +233,8 @@ public func deviceTreePlatformNodes(_ blob: [UInt8]) -> Result<[PlatformNode], D
       case "interrupts-extended": nodes[current].interruptsExtended = value
       case "interrupt-parent": nodes[current].interruptParent = cell()
       case "#interrupt-cells": nodes[current].interruptCells = cell()
+      case "interrupt-map": nodes[current].interruptMap = value
+      case "interrupt-map-mask": nodes[current].interruptMapMask = value
       case "phandle", "linux,phandle": nodes[current].phandle = cell()
       case "wakeup-source": nodes[current].wake = true
       case "clock-frequency": nodes[current].clockFrequency = cell()
@@ -324,6 +328,128 @@ public func deviceTreePlatformNodes(_ blob: [UInt8]) -> Result<[PlatformNode], D
     position < names.count ? names[position] : nil
   }
 
+  // Interrupt nexus nodes (DTSpec 0.4 section 2.4.3). A map entry has a
+  // child unit address and specifier, the parent's phandle, and a parent
+  // unit address and specifier; because the parent's two widths are its
+  // own, entries are walked rather than counted with one stride. Lookup is
+  // by the masked child pair. The first entry of a key wins, as the first
+  // matching row of firmware's table would.
+  struct InterruptMapEntry {
+    var parent: Int
+    var parentAddress: [UInt32]
+    var parentSpecifier: [UInt32]
+  }
+  struct InterruptNexus {
+    var childAddressCells: Int
+    var childInterruptCells: Int
+    var mask: [UInt32]
+    var entries: [[UInt32]: InterruptMapEntry]
+
+    func key(unitAddress: [UInt32], specifier: [UInt32]) -> [UInt32] {
+      (unitAddress + specifier).enumerated().map { position, value in value & mask[position] }
+    }
+
+    func lookup(unitAddress: [UInt32], specifier: [UInt32]) -> InterruptMapEntry? {
+      entries[key(unitAddress: unitAddress, specifier: specifier)]
+    }
+  }
+  var nexusByIndex: [Int: InterruptNexus] = [:]
+  for (index, node) in nodes.enumerated() where node.interruptMap != nil {
+    var nexus = InterruptNexus(
+      childAddressCells: node.addressCells,
+      childInterruptCells: Int(node.interruptCells ?? 0), mask: [], entries: [:])
+    defer { nexusByIndex[index] = nexus }
+    guard let raw = node.interruptMap, let words = cells(raw),
+      node.addressCells <= 4, nexus.childInterruptCells >= 1, nexus.childInterruptCells <= 16
+    else { continue }
+    let incomingCells = nexus.childAddressCells + nexus.childInterruptCells
+    var mask = [UInt32](repeating: .max, count: incomingCells)
+    if let rawMask = node.interruptMapMask {
+      guard let given = cells(rawMask), given.count == incomingCells else { continue }
+      mask = given
+    }
+    nexus.mask = mask
+    func masked(_ values: ArraySlice<UInt32>) -> [UInt32] {
+      (0..<incomingCells).map { values[values.startIndex + $0] & mask[$0] }
+    }
+    var at = 0
+    var rowCount = 0
+    var valid = true
+    while at < words.count {
+      guard rowCount < PlatformLimits.resources * 8,
+        at + incomingCells < words.count
+      else {
+        valid = false
+        break
+      }
+      let child = words[at..<at + incomingCells]
+      at += incomingCells
+      guard at < words.count, let parent = nodeByHandle[words[at]] else {
+        valid = false
+        break
+      }
+      at += 1
+      let parentNode = nodes[parent]
+      guard parentNode.addressCells <= 4, let parentInterruptCells = parentNode.interruptCells,
+        parentInterruptCells >= 1, parentInterruptCells <= 16
+      else {
+        valid = false
+        break
+      }
+      let parentCells = parentNode.addressCells + Int(parentInterruptCells)
+      guard at + parentCells <= words.count else {
+        valid = false
+        break
+      }
+      let parentAddress = Array(words[at..<at + parentNode.addressCells])
+      at += parentNode.addressCells
+      let parentSpecifier = Array(words[at..<at + Int(parentInterruptCells)])
+      at += Int(parentInterruptCells)
+      rowCount += 1
+      let key = masked(child)
+      if nexus.entries[key] == nil {
+        nexus.entries[key] = InterruptMapEntry(
+          parent: parent, parentAddress: parentAddress, parentSpecifier: parentSpecifier)
+      }
+    }
+    if !valid || at != words.count { nexus.entries = [:] }
+  }
+
+  /// The child unit address of `index` on its devicetree parent's bus.
+  func interruptUnitAddress(_ index: Int) -> [UInt32]? {
+    guard let parent = nodes[index].parent else { return nil }
+    let width = nodes[parent].addressCells
+    if width == 0 { return [] }
+    guard let register = cells(nodes[index].register), register.count >= width else { return nil }
+    return Array(register[..<width])
+  }
+
+  /// Follows interrupt nexus nodes from the parent firmware names to the
+  /// controller domain the interrupt reaches. An interrupt with no matching
+  /// row resolves to nothing rather than being given to the wrong parent.
+  func resolvedInterrupt(
+    child index: Int, parent handle: UInt32, specifier: [UInt32]
+  ) -> (parent: UInt32, cells: [UInt32])? {
+    guard var parent = nodeByHandle[handle] else { return nil }
+    var unitAddress = interruptUnitAddress(index)
+    var cells = specifier
+    var hops = 0
+    while nexusByIndex[parent] != nil {
+      hops += 1
+      guard hops <= PlatformLimits.depth, let nexus = nexusByIndex[parent],
+        let incomingAddress = unitAddress,
+        incomingAddress.count == nexus.childAddressCells,
+        cells.count == nexus.childInterruptCells,
+        let entry = nexus.lookup(unitAddress: incomingAddress, specifier: cells)
+      else { return nil }
+      parent = entry.parent
+      unitAddress = entry.parentAddress
+      cells = entry.parentSpecifier
+    }
+    guard let final = nodes[parent].phandle else { return nil }
+    return (final, cells)
+  }
+
   /// Carries a child-bus address of `bus`'s children up to the root.
   func translate(_ address: UInt64, length: UInt64, from bus: Int) -> UInt64? {
     var address = address
@@ -404,24 +530,39 @@ public func deviceTreePlatformNodes(_ blob: [UInt8]) -> Result<[PlatformNode], D
         guard let count = interruptCellsByHandle[extended[entry]],
           entry + 1 + Int(count) <= extended.count
         else { break }
-        resources.append(
-          .interruptCells(
-            parent: extended[entry], cells: Array(extended[entry + 1..<entry + 1 + Int(count)])))
+        let specifier = Array(extended[entry + 1..<entry + 1 + Int(count)])
+        if let resolved = resolvedInterrupt(child: index, parent: extended[entry], specifier: specifier) {
+          resources.append(.interruptCells(parent: resolved.parent, cells: resolved.cells))
+        }
         entry += 1 + Int(count)
       }
     } else if let specifiers = cells(node.interrupts), !specifiers.isEmpty {
-      // The interrupt parent is inherited from the nearest ancestor naming one.
+      // An explicit parent wins. Without one the devicetree parent is the
+      // interrupt parent when it is the root of an interrupt domain (a
+      // controller or nexus, marked by `#interrupt-cells`); otherwise the
+      // inherited parent of the nearest ancestor naming one applies. When
+      // that domain root has no phandle the resource cannot be named in this
+      // inventory at all, so inheritance must not bypass it.
       var handle = node.interruptParent
-      var up = node.parent
-      while handle == nil, let ancestor = up {
-        handle = nodes[ancestor].interruptParent
-        up = nodes[ancestor].parent
+      var directParentIsDomain = false
+      if handle == nil, let parent = node.parent, nodes[parent].interruptCells != nil {
+        directParentIsDomain = true
+        handle = nodes[parent].phandle
+      }
+      if !directParentIsDomain {
+        var up = node.parent
+        while handle == nil, let ancestor = up {
+          handle = nodes[ancestor].interruptParent
+          up = nodes[ancestor].parent
+        }
       }
       if let handle, let count = interruptCellsByHandle[handle], specifiers.count % Int(count) == 0 {
         var entry = 0
         while entry < specifiers.count, resources.count < PlatformLimits.resources {
-          resources.append(
-            .interruptCells(parent: handle, cells: Array(specifiers[entry..<entry + Int(count)])))
+          let specifier = Array(specifiers[entry..<entry + Int(count)])
+          if let resolved = resolvedInterrupt(child: index, parent: handle, specifier: specifier) {
+            resources.append(.interruptCells(parent: resolved.parent, cells: resolved.cells))
+          }
           entry += Int(count)
         }
       }

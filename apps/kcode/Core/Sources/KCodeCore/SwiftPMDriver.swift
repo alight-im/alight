@@ -245,11 +245,15 @@ public struct SwiftPMDriver: Sendable {
     return Command(executable: try swiftExecutable(for: request), arguments: arguments)
   }
 
-  /// The flags an SDK adds: `-sdk` for swiftc and `-isysroot` for Clang
-  /// modules it pulls in.
+  /// The flags an SDK adds when it is a sysroot: `-sdk` for swiftc and
+  /// `-isysroot` for Clang modules it pulls in. A K-module overlay is not
+  /// a sysroot: its `usr/lib/kios` already joins the module search paths
+  /// through `kiosModuleDirectories(for:)`, and the compile keeps the
+  /// toolchain's platform SDK.
   static func sdkFlags(_ sdk: SDK) -> [String] {
-    ["-Xswiftc", "-sdk", "-Xswiftc", sdk.url.path,
-     "-Xcc", "-isysroot", "-Xcc", sdk.url.path]
+    guard !sdk.isModuleOverlay else { return [] }
+    return ["-Xswiftc", "-sdk", "-Xswiftc", sdk.url.path,
+            "-Xcc", "-isysroot", "-Xcc", sdk.url.path]
   }
 
   /// The `swift test` command for `request`; `filter` narrows to matching
@@ -440,22 +444,22 @@ public struct SwiftPMDriver: Sendable {
       ("SWIFT_VERSION", "6.4"),
       ("TOOLCHAIN", "kcode"),
     ]
-    let sdk = try sdk(for: request)
-    if let sdk {
-      lines.append(("SDKROOT", sdk.url.path))
-      lines.append(("SDK_NAME", sdk.name))
-      if let version = sdk.version {
+    let sysroot = try sdk(for: request).flatMap { $0.isModuleOverlay ? nil : $0 }
+    if let sysroot {
+      lines.append(("SDKROOT", sysroot.url.path))
+      lines.append(("SDK_NAME", sysroot.name))
+      if let version = sysroot.version {
         lines.append(("SDK_VERSION", version))
       }
-      if let platform = sdk.platformName {
+      if let platform = sysroot.platformName {
         lines.append(("PLATFORM_NAME", platform))
       }
     }
     if let destination = request.destination {
-      if sdk?.platformName == nil {
+      if sysroot?.platformName == nil {
         lines.append(("PLATFORM_NAME", destination.platform.rawValue))
       }
-      if sdk?.version == nil {
+      if sysroot?.version == nil {
         lines.append(("SDK_VERSION", destination.osVersion))
       }
       lines.append(("TARGET_TRIPLE", destination.targetTriple ?? "host"))

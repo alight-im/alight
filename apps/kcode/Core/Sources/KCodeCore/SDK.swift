@@ -32,6 +32,11 @@ public struct SDK: Sendable, Equatable {
   /// `PlatformName` (top-level or `DefaultProperties.PLATFORM_NAME`),
   /// when declared.
   public var platformName: String?
+  /// Whether the SDK is a K-module overlay rather than a sysroot. An
+  /// overlay is added to the platform SDK's module search paths; passing
+  /// it as `-sdk` would cut the compile off from the platform's own
+  /// libraries.
+  public var isModuleOverlay: Bool
   /// The SDK directory.
   public var url: URL
   /// Toolchain-carried, bundled or installed.
@@ -88,7 +93,15 @@ public struct SDK: Sendable, Equatable {
     displayName = (declared["DisplayName"] as? String) ?? self.name
     version = declared["ProductVersion"] as? String
     deploymentTarget = declared["DefaultDeploymentTarget"] as? String
-    platformName = declared["PlatformName"] as? String
+    let declaredPlatformName = declared["PlatformName"] as? String
       ?? (declared["DefaultProperties"] as? [String: Any])?["PLATFORM_NAME"] as? String
+    platformName = declaredPlatformName
+    // `kcode kios build` marks new overlays explicitly. Overlay SDKs
+    // written before that key existed declare the `kios` platform and do
+    // not carry a platform `System` tree; treat exactly that shape as an
+    // overlay too.
+    isModuleOverlay = (declared["KiosModuleOverlay"] as? Bool)
+      ?? (declaredPlatformName == "kios" && !FileManager.default.fileExists(
+        atPath: url.appending(path: "System", directoryHint: .isDirectory).path))
   }
 }
