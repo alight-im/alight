@@ -586,6 +586,28 @@ thread over the job's limit, each leaving no thread, handle or region
 behind. `Process.create` and `Process.start` need an executable Node object
 and stay uncomposed.
 
+`Log.write` and the six trace calls (`LogCalls`, `TraceCalls`) are composed
+over the kernel's diagnostics space (`KernelDiagnosticsContext` on a
+`KernelDiagnosticsSpace` of `TarwinDiagnosticsKernel`): one log ring and one
+trace ring for the image's one processor, in pinned regions the scenarios
+read back through the kernel's own readers (`UserLogReader`,
+`UserTraceReader`), and the shared bitmap of the categories the trace
+service records, which a scenario sets by the rule of LT-037. The scenarios
+check what LibTessera 20.1 says through the calls: a log record carries the
+level, the Monotonic stamp and the calling process and thread the kernel
+gave it, none of which the caller chooses, with empty fields and the longest
+ones (64, 64 and 4096 bytes) as records too; a full ring drops its oldest
+records and never the newest; a reader that announced it was about to sleep
+is woken by what is published after, and one that did not is not. A trace
+event of a category the service records lies in the ring whole — the
+kernel's attribution, its kind, its stamp and every byte of its fields — one
+of a category nobody records or one a process without `tessera.trace` writes
+costs its copies and writes nothing, and one without a name is counted lost;
+`Trace.enabled` answers the bitmap and the entitlement, the counter carries
+its value's sign and the flow its three phases. Every refusal — a level
+there is none of, a field longer than its cap, a buffer outside the process,
+a flow phase above two — writes nothing.
+
 The channel scenarios check what §16.1 says through the calls alone: a write
 wakes a thread asleep on the other end and moves its handles (the sender's
 name is gone, the receiver's names the same object with the same rights),
