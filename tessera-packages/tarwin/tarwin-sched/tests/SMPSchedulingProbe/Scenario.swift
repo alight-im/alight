@@ -218,6 +218,13 @@ struct ProbeMachine: SchedulerMachine {
 }
 
 
+/// The target clock of this probe's one kernel process. The scheduler lock
+/// is already held when a metering machine asks the time.
+struct ProbeTargetClock: SchedulerTargetClock {
+  mutating func monotonicNow() -> UInt64 { monotonic() }
+  mutating func sharesProcess(_ from: UInt64, _ to: UInt64) -> Bool { true }
+}
+
 // Kernel state, carved out of the arena Boot.S reserves by the boot
 // processor before any other processor or thread exists. The addresses never
 // change afterwards.
@@ -226,6 +233,7 @@ nonisolated(unsafe) var clocksAddress: UInt = 0
 nonisolated(unsafe) var schedulerAddress: UInt = 0
 nonisolated(unsafe) var recordsAddress: UInt = 0
 nonisolated(unsafe) var readyAddress: UInt = 0
+nonisolated(unsafe) var targetMetersAddress: UInt = 0
 
 // Invariant: Boot.S reserves `probe_arena_bytes()` zeroed bytes at
 // `probe_arena_address()`. Each reservation is aligned for its type and
@@ -256,10 +264,17 @@ func readyAt(_ cpu: Int) -> UnsafeMutablePointer<UInt64> {
   unsafe UnsafeMutablePointer<UInt64>(bitPattern: readyAddress)! + cpu
 }
 
+// Invariant: `runProbe` reserves and initializes one meter for each
+// processor and one aggregate meter after them before the scheduler exists,
+// and nothing frees or moves them. `cpu` is checked against that count.
+func targetMeterAt(_ cpu: Int) -> UnsafeMutablePointer<SchedulerTargetMeter> {
+  unsafe UnsafeMutablePointer<SchedulerTargetMeter>(bitPattern: targetMetersAddress)! + cpu
+}
+
 /// What `KernelScheduler` stands on in this probe: the architecture's
 /// `platform…` functions and one record a thread.
 enum ProbePlatform: KernelSchedulerPlatform {
-  typealias Machine = ProbeMachine
+  typealias Machine = SchedulerTargetMachine<ProbeMachine, ProbeTargetClock>
 
   static func counterTicks() -> UInt64 { platformCounterTicks() }
   static func maskInterrupts() -> UInt64 { platformMaskInterrupts() }
@@ -274,8 +289,16 @@ enum ProbePlatform: KernelSchedulerPlatform {
   /// The scheduler switches registers only to the thread its run queue's
   /// machine boundary was last told to restore.
   static func switchThread(from: UInt64, to: UInt64, on cpu: Int) {
-    guard scheduler.withRunQueue(cpu, { $0.machine.live == to }) == true else { fail(0x1c) }
+    guard scheduler.withRunQueue(cpu, { $0.machine.machine.live == to }) == true else { fail(0x1c) }
     platformSwitch(from: from, to: to, on: cpu)
+  }
+
+  /// The per-processor meter the target machine writes, as section 12.11's
+  /// readout asks for it. The handle is a copy of the one the machine has:
+  /// both name the same pinned words.
+  static func targetMeter(on cpu: Int) -> SchedulerTargetMeter? {
+    guard cpu >= 0, cpu < cpuCount, targetMetersAddress != 0 else { return nil }
+    return unsafe targetMeterAt(cpu).pointee
   }
 
   // Invariant: `runProbe` reserves and initializes `recordLimit` records at
@@ -806,7 +829,9 @@ func controller() -> Never {
   var overBudget: UInt64 = 0
   let mask = scheduler.enter()
   for cpu in 0..<cpuCount {
-    guard let machine = scheduler.withRunQueue(cpu, { ($0.machine.consistent, $0.machine.switches) }),
+    guard let machine = scheduler.withRunQueue(cpu, {
+      ($0.machine.machine.consistent, $0.machine.machine.switches)
+    }),
       let counts = scheduler.processorCounts(cpu)
     else { fail(0x58) }
     if !machine.0 { consistent = false }
@@ -819,6 +844,14 @@ func controller() -> Never {
   let sent = scheduler.counters.reschedulesSent
   let refusals = scheduler.counters.liveFrameRefusals
   let workTicks = scheduler.counters.longestThreadWorkTicks
+  // Section 12.11's system readout, folded from the four per-processor
+  // meters under the same lock that writes them. This probe has one kernel
+  // process, so every measured thread switch is a within-process switch.
+  let aggregateTargets = unsafe targetMeterAt(cpuCount).pointee
+  guard scheduler.collectTargetMeasuresLocked(into: aggregateTargets) == cpuCount else {
+    fail(0x61)
+  }
+  let measuredTargets = aggregateTargets.report()
   scheduler.leave(mask)
   guard consistent else { fail(0x58) }
   // Every reschedule interrupt sent was taken, bar those still on their way.
@@ -827,6 +860,19 @@ func controller() -> Never {
   }
   let work = counterDuration(workTicks, frequency: frequency)
   guard work.valid else { fail(0x5a) }
+  guard let targetWake99 = measuredTargets.interactiveWake99,
+    let targetRelease999 = measuredTargets.deadlineRelease999,
+    let targetSwitchMean = measuredTargets.switchWithinProcessMean,
+    measuredTargets.switchesBetweenProcesses == 0
+  else { fail(0x62) }
+  note("meter.processors", UInt64(cpuCount))
+  note("meter.wake.interactive.samples", measuredTargets.interactiveWakeSamples)
+  note("meter.wake.interactive.p99.ns", targetWake99)
+  note("meter.release.deadline.samples", measuredTargets.deadlineReleaseSamples)
+  note("meter.release.deadline.p999.ns", targetRelease999)
+  note("meter.switch.within.samples", measuredTargets.switchesWithinProcess)
+  note("meter.switch.within.mean.ns", targetSwitchMean)
+  note("meter.switch.between.samples", measuredTargets.switchesBetweenProcesses)
   note("interrupt.thread-work.longest.ns", work.ns)
   note("preemption.disabled.longest.ns", longestDisabled)
   note("preemption.disabled.windows", windows)
@@ -876,6 +922,19 @@ func runProbe() -> UInt64 {
   let ready = reserve(UInt64.self, cpuCount)
   unsafe ready.initialize(repeating: 0, count: cpuCount)
   readyAddress = UInt(bitPattern: ready)
+  // One target meter per processor, plus one aggregate the controller reads
+  // at the end. The words are separate storage; the handles are the meter
+  // values the machines and the platform hand out.
+  let meterWords = reserve(UInt64.self, SchedulerTargetMeter.storageWords * (cpuCount + 1))
+  let meterHandles = reserve(SchedulerTargetMeter.self, cpuCount + 1)
+  targetMetersAddress = UInt(bitPattern: meterHandles)
+  for cpu in 0...cpuCount {
+    let start = unsafe meterWords + cpu * SchedulerTargetMeter.storageWords
+    let storage = unsafe UnsafeMutableBufferPointer(
+      start: start, count: SchedulerTargetMeter.storageWords)
+    guard let meter = unsafe SchedulerTargetMeter(storage: storage) else { return 0x0c }
+    unsafe (meterHandles + cpu).initialize(to: meter)
+  }
   // One cluster of equal processors.
   let described = reserve(KernelSchedulerCPU.self, cpuCount)
   unsafe described.initialize(
@@ -893,7 +952,12 @@ func runProbe() -> UInt64 {
       in: UnsafeMutableRawBufferPointer(start: memory, count: bytes),
       cpus: UnsafeBufferPointer(start: described, count: cpuCount),
       clocks: UnsafePointer(clockStorage), threadsPerCPU: Int(recordLimit),
-      timerSlots: timerSlots, now: 0, machine: { _ in ProbeMachine() })
+      timerSlots: timerSlots, now: 0,
+      machine: { cpu in
+        SchedulerTargetMachine(
+          machine: ProbeMachine(), clock: ProbeTargetClock(),
+          meter: unsafe targetMeterAt(cpu).pointee)
+      })
   else { return 0x0b }
   let schedulerStorage = reserve(KernelScheduler<ProbePlatform>.self, 1)
   unsafe schedulerStorage.initialize(to: composed)

@@ -314,7 +314,7 @@ staged_kernel() {
     image_stager
     qemu=$(command -v "qemu-system-$system") \
         || { echo "run.sh: no qemu-system-$system on PATH" >&2; exit 2; }
-    require_qemu "$qemu"
+    require_qemu "$qemu" 10 1
     echo "$arch staged-kernel: entering the composed kernel under $("$qemu" --version | head -n 1)"
     PATH=$bin:$PATH TARWIN_IMAGE_STAGE=$stager BOOT_SECONDS=${TARWIN_E2E_KERNEL_SECONDS:-20} \
         run sh "$here/../../../tessera/build/tarwin-kernel/boot-check.sh" "$arch" "$tools/kernel" \
@@ -360,7 +360,7 @@ kernel_probe() {  # <architecture> <preempt|panic|observe|guard|shootdown>
         image_stager
         qemu=$(command -v "qemu-system-$system") \
             || { echo "run.sh: no qemu-system-$system on PATH" >&2; exit 2; }
-        require_qemu "$qemu"
+        require_qemu "$qemu" 10 1
         echo "$arch $configuration: entering it under $("$qemu" --version | head -n 1)"
         PATH=$bin:$PATH TARWIN_IMAGE_STAGE=$stager BOOT_SECONDS=${TARWIN_E2E_KERNEL_SECONDS:-20} \
             run sh "$here/../../../tessera/build/tarwin-kernel/boot-check.sh" "$arch" "$tools/kernel" - "$mode" \
@@ -484,7 +484,7 @@ soc_chain() {
     esac
     qemu=$(command -v "qemu-system-$system") \
         || { echo "run.sh: no qemu-system-$system on PATH" >&2; exit 2; }
-    require_qemu "$qemu"
+    require_qemu "$qemu" 10 1
     mkdir -p "$directory"
     echo "$arch soc-chain: building tarboot's raw payload"
     if ! PATH=$bin:$PATH EMBEDDED_SWIFTC=$swiftc run sh "$here/../../tarboot/soc/build.sh" "$arch" \
@@ -558,7 +558,7 @@ tarboot_uefi() {  # <architecture> <configuration>
     fi
     qemu=$(command -v "qemu-system-$system") \
         || { echo "run.sh: no qemu-system-$system on PATH" >&2; exit 2; }
-    require_qemu "$qemu"
+    require_qemu "$qemu" 10 1
     firmware=$(firmware_directory "$qemu" "$code") \
         || { echo "run.sh: no $code for $qemu; set QEMU_FIRMWARE" >&2; exit 2; }
     code=$firmware/$code vars=$firmware/$vars

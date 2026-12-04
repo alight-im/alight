@@ -5,20 +5,33 @@ import TarwinSync
 /// kernel's life. Reached only through the space, under its lock.
 public struct KernelWakeSourceState: ~Copyable {
   var registry: WakeSourceRegistry
-  public init(registry: consuming WakeSourceRegistry) { self.registry = registry }
+  /// Pinned rollback storage for `armForSleep`. It is kernel scratch, not a
+  /// registration: while it has fewer words than the registry's live count
+  /// arming refuses before the first platform operation.
+  var scratch: UnsafeMutableBufferPointer<UInt64>
+  public init(
+    registry: consuming WakeSourceRegistry, scratch: UnsafeMutableBufferPointer<UInt64>
+  ) {
+    self.registry = registry
+    self.scratch = scratch
+  }
 }
 
 /// The kernel's owner of the wake-source registry (Tarwin §26.2). Drivers
 /// declare wake events to the power service (DeviceKit.md section 16.4);
 /// the service carries the declarations through its `Power` resource
-/// (decision PW-114), and the composition's sleep path arms the registry's
-/// selected sources through `withRegistry`. Process teardown calls
-/// `processExited` for every process, so a dead owner's declarations never
-/// arm a later sleep.
+/// (decision PW-114). `Power.sleep` arms and disarms the registry's selected
+/// sources here, invoking the composition's board operation for each one
+/// (decision PW-118). Process teardown calls `processExited` for every
+/// process, so a dead owner's declarations never arm a later sleep.
 ///
-/// One spin lock covers the registry. It is taken with nothing else held,
-/// and nothing is called under it: interrupt activation and packet matching
-/// are direct-index or device-chain operations of the same serialization.
+/// One spin lock covers the registry. Registration and interrupt/packet
+/// activation paths take it with nothing else held. The synchronous sleep
+/// path takes it inside the power lock (itself inside the power-policy lock),
+/// so no wake-source operation may acquire either outer lock. Sleep arming
+/// invokes the board's per-source operations under it, as
+/// `WakeSourceRegistry.armForSleep` and `disarmForSleep` define: those
+/// operations never reenter this space or acquire the outer power locks.
 @safe
 public struct KernelWakeSourceSpace: ~Copyable, @unchecked Sendable {
   private let state: UnsafeMutablePointer<KernelWakeSourceState>
@@ -80,6 +93,36 @@ public struct KernelWakeSourceSpace: ~Copyable, @unchecked Sendable {
     after cursor: UInt64, limit: Int, yield: (WakeSource) -> Void
   ) -> UInt64? {
     withRegistry { $0.sources(after: cursor, limit: limit, yield) }
+  }
+
+  /// Arm every enabled live registration for one admitted suspend token.
+  /// The board's per-source operations run under the registry lock because
+  /// that lock is the registry serialization `WakeSourceRegistry.armForSleep`
+  /// requires; they are bounded register/timer operations and must not sleep
+  /// or reenter this space. A refusal rolls the armed prefix back before the
+  /// first device of the power plane is touched.
+  // Invariant: `state` is the pinned state; the lock makes registry and
+  // scratch access exclusive. `scratch` is pinned with the state.
+  public func armForSleep(
+    token: UInt64,
+    arm: (WakeSource, UInt64) -> Bool, disarm: (WakeSource, UInt64) -> Void
+  ) -> Bool {
+    lock.lock()
+    let scratch = unsafe state.pointee.scratch
+    let result = unsafe state.pointee.registry.armForSleep(
+      token: token, scratch: scratch, arm: arm, disarm: disarm)
+    lock.unlock()
+    return result
+  }
+
+  /// Disarm exactly what this suspend token still has armed. A platform
+  /// refusal leaves that source marked so the serialized recovery path retries
+  /// it rather than losing track of armed hardware.
+  // Invariant: As for `withRegistry`.
+  public func disarmForSleep(
+    token: UInt64, disarm: (WakeSource, UInt64) -> Bool
+  ) -> Bool {
+    withRegistry { $0.disarmForSleep(token: token, disarm: disarm) }
   }
 
   /// The process exited: its declarations go. Registrations already armed

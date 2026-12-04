@@ -162,7 +162,12 @@ answers `Busy`.
 the handle's volume is one (`kernel/Sources/TRFSKernel/KernelServerCalls.swift`;
 the machine supplies it through `FileCallMachine.withServer`). Watches see
 changes made through the kernel; a recursive watch is told to rescan,
-because the wire names no parent.
+because the wire names no parent. `ServerVolume` also implements the
+server-originated half of watching (ST-078): minting a Watch lazily arms
+one volume-wide long-poll `watch` request over a dedicated stage when the
+composition supplies one, event batches are validated and reported to the
+mount's link, overflow is a rescan, an unsupported or empty answer ends
+the optional service, and malformed event bytes end the volume.
 
 Tests: `hosted/trfs-hosted/tests/TRFSHostedTests/ServerVolumeTests.swift`
 drives a real folder through the host-folder server;
@@ -170,8 +175,10 @@ drives a real folder through the host-folder server;
 calls against an in-memory server, and
 `kernel/Tests/TRFSKernelTests/ServerFileMemoryTests.swift` maps its files
 (a fault and its write-back cost three requests a page whatever the file's
-size or the volume's population). The first two end with a benchmark showing a
-call's cost and request count do not grow with the volume or its history.
+size or the volume's population), and `tests/TRFSTests/ServerWatch.swift`
+drives the long-poll event subscription over a real ring pair. The first
+two end with a benchmark showing a call's cost and request count do not
+grow with the volume or its history.
 
 ### Read-only removable FAT16 and FAT32 server
 
