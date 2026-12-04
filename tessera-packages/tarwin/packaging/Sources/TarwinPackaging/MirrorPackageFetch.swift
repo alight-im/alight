@@ -1,0 +1,381 @@
+import Foundation
+import TarwinBoot
+import TarwinUpdate
+
+// Train package reconstruction from a served mirror. Every downstream
+// artifact contract of this package - carried media, bootable recovery
+// images, release layouts and the macOS transports - begins from the
+// authenticated train package archive, but the archive itself is not an
+// object the mirror serves: a mirror publishes the object payload tree and
+// the discovery documents. An operator producing recovery media or a release
+// layout away from the release automation host therefore had no way to
+// obtain the artifact those contracts authenticate. `fetchTrainMirrorPackage`
+// closes that reproduction loop without changing the mirror namespace: TPK1
+// packing is canonical, so the archive is exactly reproducible from the
+// object tree the mirror already serves, and the served TRM1 metadata binds
+// the archive's size and whole-object SHA-256. The fetch assembles the
+// publication through the device's own HTTP/1.1 range transport, validates
+// it under installation trust exactly as `tarwin-package-check` validates a
+// served directory, reproduces the canonical archive and requires it to be
+// the exact package the served metadata binds - size and digest - before the
+// output appears. Because installation trust comes from the signed manifests
+// inside the fetched objects, a mirror serving a valid train it does not
+// describe fails the metadata cross-check, while a mirror serving bytes that
+// are no authentic train fails authentication itself.
+//
+// The reconstruction is exactly what the mirror serves: metadata is
+// discovery evidence rather than installation trust, so a mirror that
+// consistently drops a delta edition from both its metadata and its object
+// tree reproduces the smaller publication it describes. Release automation
+// holding the original artifact digest detects that substitution by
+// comparing it against the report's reproduced digest; the digest equality
+// this fetch proves is against the metadata the mirror itself served.
+
+/// The first way reconstructing a train package from a mirror fails past
+/// the discovery, transport and publication contracts themselves.
+public enum TrainMirrorFetchError: Error, Equatable, CustomStringConvertible {
+  /// The host, release prefix or output arguments cannot be used.
+  case invalidArguments(String)
+  /// The output path already exists; reconstruction never replaces output.
+  case outputConflict(String)
+  /// The fetched objects authenticate as a train, but not the train the
+  /// served metadata describes.
+  case metadataMismatch(String)
+  /// The canonical archive reproduced from the authenticated objects is not
+  /// the package the served metadata binds by size and SHA-256.
+  case packageMismatch(String)
+  /// A fetch was interrupted or refused; `HttpTrainFailure` says how.
+  case transport(String, HttpTrainFailure)
+
+  public var description: String {
+    switch self {
+    case .invalidArguments(let detail): return "invalid mirror fetch arguments: \(detail)"
+    case .outputConflict(let path): return "mirror fetch output exists: \(path)"
+    case .metadataMismatch(let detail):
+      return "fetched train disagrees with the served metadata: \(detail)"
+    case .packageMismatch(let detail):
+      return "reproduced archive is not the metadata's package: \(detail)"
+    case .transport(let object, let failure):
+      return "mirror fetch of \(object) failed: \(failure)"
+    }
+  }
+}
+
+/// What reconstructing a train package from a mirror established.
+public struct TrainMirrorFetchReport: Equatable {
+  /// The authenticated publication the mirror's objects validate as.
+  public var train: TrainPublicationReport
+  /// The served release metadata the reconstruction was checked against.
+  public var metadata: TrainReleaseMetadata
+  /// The publication objects fetched, both slots of every edition.
+  public var objects: Int
+  /// The bytes fetched across every object.
+  public var bytes: UInt64
+  /// The reproduced archive's whole-object SHA-256, equal to the metadata's
+  /// bound package digest.
+  public var packageDigest: Digest256
+  /// The reproduced archive's size in bytes.
+  public var packageBytes: UInt64
+  /// The TPK1 format version the reproduced archive carries.
+  public var formatVersion: UInt64
+
+  public init(
+    train: TrainPublicationReport, metadata: TrainReleaseMetadata,
+    objects: Int, bytes: UInt64, packageDigest: Digest256, packageBytes: UInt64,
+    formatVersion: UInt64
+  ) {
+    self.train = train
+    self.metadata = metadata
+    self.objects = objects
+    self.bytes = bytes
+    self.packageDigest = packageDigest
+    self.packageBytes = packageBytes
+    self.formatVersion = formatVersion
+  }
+}
+
+/// One ASCII printable byte string is a valid request target and release
+/// prefix shape: no controls, no spaces, no delimiters the request line
+/// cannot carry.
+private func validMirrorFetchPath(_ path: String) -> Bool {
+  for byte in path.utf8 where byte < 0x21 || byte > 0x7e { return false }
+  return !path.isEmpty
+}
+
+/// The objects of one slot the reconstruction fetches, in the contract
+/// order `validateTrainMirror` compares them: the boot-set pair the editions
+/// share, then the whole-image edition's manifest, signature and image,
+/// then each delta edition's in catalog order.
+private struct MirrorFetchObject {
+  var artifact: TrainArtifact
+  var edition: TrainEdition
+  var name: String
+}
+
+private func mirrorFetchObjects(slot: BootSlot, deltaBases: [Digest256]) -> [MirrorFetchObject] {
+  let letter = slot == .a ? "A" : "B"
+  var objects: [MirrorFetchObject] = [
+    MirrorFetchObject(
+      artifact: .bootSet, edition: .wholeImage, name: "BOOT-\(letter).TIR"),
+    MirrorFetchObject(
+      artifact: .bootSetSignature, edition: .wholeImage, name: "BOOT-\(letter).SIG"),
+  ]
+  func append(edition: TrainEdition, prefix: String) {
+    let members: [(TrainArtifact, String)] = [
+      (.manifest, "TRAIN-\(letter).MAN"),
+      (.signature, "TRAIN-\(letter).SIG"),
+      (.delta, "IMAGE-\(letter).TDL"),
+    ]
+    for (artifact, file) in members {
+      let name = prefix.isEmpty ? file : "\(prefix)/\(file)"
+      objects.append(MirrorFetchObject(artifact: artifact, edition: edition, name: name))
+    }
+  }
+  append(edition: .wholeImage, prefix: "")
+  for base in deltaBases {
+    append(edition: .delta(from: base), prefix: editionDirectoryName(base))
+  }
+  return objects
+}
+
+/// The `FROM-<base root>` edition directory name of one base root, spelled
+/// exactly as the publication layout names it.
+private func editionDirectoryName(_ base: Digest256) -> String {
+  var text = "FROM-"
+  for index in 0..<32 {
+    let byte = base.byte(index)
+    for nibble in [byte >> 4, byte & 15] {
+      text.unicodeScalars.append(Unicode.Scalar(nibble < 10 ? 0x30 + nibble : 0x57 + nibble))
+    }
+  }
+  return text
+}
+
+/// Fetch one publication object through the device's transport into its
+/// staging file, in one streaming pass. The object's end is the mirror's
+/// own end-of-object answer; everything the object authenticates as is
+/// proven by the publication validation and archive reproduction that
+/// follow, never by the channel.
+private func fetchMirrorObject<Connection: TrainConnection>(
+  _ object: MirrorFetchObject, source: inout HttpTrainSource<Connection>,
+  staging: URL, buffer: UnsafeMutableRawBufferPointer
+) throws -> UInt64 {
+  source.ask(for: object.edition)
+  let destination = staging.appendingPathComponent(object.name)
+  do {
+    try FileManager.default.createDirectory(
+      at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
+  } catch {
+    throw TrainMirrorFetchError.invalidArguments("staging is not writable")
+  }
+  guard FileManager.default.createFile(atPath: destination.path, contents: nil),
+    let handle = try? FileHandle(forWritingTo: destination)
+  else { throw TrainMirrorFetchError.invalidArguments("staging is not writable") }
+  var written: UInt64 = 0
+  do {
+    while true {
+      guard
+        let count = source.read(
+          object.artifact, at: written,
+          into: UnsafeMutableRawBufferPointer(rebasing: buffer[0..<buffer.count]))
+      else {
+        throw TrainMirrorFetchError.transport(
+          object.name, source.lastFailure ?? .connectionLost)
+      }
+      if count == 0 { break }
+      do {
+        try handle.write(contentsOf: Data(bytes: buffer.baseAddress!, count: count))
+      } catch {
+        throw TrainMirrorFetchError.invalidArguments("staging is not writable")
+      }
+      written += UInt64(count)
+    }
+    try handle.close()
+  } catch {
+    try? handle.close()
+    throw error
+  }
+  return written
+}
+
+/// Reconstruct the canonical train package archive of one release from the
+/// objects and metadata a mirror serves, validating the assembled
+/// publication with the caller's validation closure. Internal: tests drive
+/// fixture authorities through the authority form; production callers use
+/// the explicit-trust options form.
+func fetchTrainMirrorPackage(
+  host: String, port: UInt16, releasePrefix: String, output: String,
+  validate: (URL) throws -> TrainPublicationReport
+) throws -> TrainMirrorFetchReport {
+  guard validMirrorFetchPath(host), validMirrorFetchPath(releasePrefix),
+    releasePrefix.hasPrefix("/"), releasePrefix.hasSuffix("/")
+  else {
+    throw TrainMirrorFetchError.invalidArguments(
+      "host or release prefix cannot appear in a request")
+  }
+  guard !FileManager.default.fileExists(atPath: output) else {
+    throw TrainMirrorFetchError.outputConflict(output)
+  }
+
+  // The metadata document is discovery evidence: it names the editions the
+  // object tree carries and binds the package the reconstruction must
+  // reproduce. Installation trust is established from the signed objects
+  // themselves after they are fetched, never from this record.
+  let metadataBytes = try mirrorDocumentFetch(
+    host: host, port: port, path: releasePrefix + "train.trm")
+  let metadata = try decodeTrainReleaseMetadata(metadataBytes)
+  var deltaBases: [Digest256] = []
+  var seenBases = Set<String>()
+  for edition in metadata.editions where !edition.baseRoot.isZero {
+    guard seenBases.insert(editionDirectoryName(edition.baseRoot)).inserted else {
+      throw TrainMirrorFetchError.metadataMismatch("duplicate delta edition base root")
+    }
+    deltaBases.append(edition.baseRoot)
+  }
+  deltaBases.sort { one, other in
+    for index in 0..<32 {
+      if one.byte(index) != other.byte(index) { return one.byte(index) < other.byte(index) }
+    }
+    return false
+  }
+
+  let objectPrefix = releasePrefix + "objects/"
+  let staging = FileManager.default.temporaryDirectory
+    .appendingPathComponent(UUID().uuidString, isDirectory: true)
+  defer { try? FileManager.default.removeItem(at: staging) }
+  do {
+    try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: true)
+  } catch {
+    throw TrainMirrorFetchError.invalidArguments("staging is not writable")
+  }
+
+  var objectCount = 0
+  var byteCount: UInt64 = 0
+  guard let memory = MirrorSourceMemory(host: host, prefix: objectPrefix) else {
+    throw TrainMirrorFetchError.invalidArguments("empty host")
+  }
+  let buffer = UnsafeMutableRawBufferPointer.allocate(byteCount: 1 << 20, alignment: 16)
+  defer { buffer.deallocate() }
+  // The source borrows the memory's host, prefix and scratch as raw pointers
+  // for as long as it is used; the memory object must outlive the last
+  // fetch, not merely its last mention.
+  try withExtendedLifetime(memory) {
+    for slot in [BootSlot.a, BootSlot.b] {
+      guard
+        var source = HttpTrainSource(
+          connection: TrainMirrorConnection(host: host, port: port),
+          host: UnsafeRawBufferPointer(memory.host),
+          prefix: UnsafeRawBufferPointer(
+            start: memory.prefix.baseAddress, count: memory.prefixCount),
+          slot: slot, scratch: memory.scratch)
+      else {
+        throw TrainMirrorFetchError.invalidArguments(
+          "host or prefix cannot appear in a request")
+      }
+      for object in mirrorFetchObjects(slot: slot, deltaBases: deltaBases) {
+        byteCount += try fetchMirrorObject(
+          object, source: &source, staging: staging, buffer: buffer)
+        objectCount += 1
+      }
+      source.underlying.close()
+    }
+  }
+
+  // Installation trust: the assembled publication authenticates exactly as a
+  // served publication directory authenticates, against the caller's
+  // enrolled roots, trust policy, driver inventory, revocation state and
+  // security floor.
+  let report = try validate(staging)
+
+  // The discovery evidence must describe the train the objects authenticate
+  // as: a mirror serving a valid train it does not describe is a mismatch,
+  // never a reconstruction.
+  guard metadata.train == report.train else {
+    throw TrainMirrorFetchError.metadataMismatch("train")
+  }
+  guard metadata.securityVersion == report.securityVersion else {
+    throw TrainMirrorFetchError.metadataMismatch("security version")
+  }
+  guard metadata.systemRoot == report.systemRoot else {
+    throw TrainMirrorFetchError.metadataMismatch("system root")
+  }
+  guard metadata.kernelDigest == report.kernelDigest else {
+    throw TrainMirrorFetchError.metadataMismatch("kernel digest")
+  }
+  if let architecture = report.kernelArchitecture, architecture != metadata.kernelArchitecture {
+    throw TrainMirrorFetchError.metadataMismatch("kernel architecture")
+  }
+  guard deltaBases == report.deltaBases else {
+    throw TrainMirrorFetchError.metadataMismatch("delta editions")
+  }
+
+  // Reproduce the canonical archive. TPK1 packing is deterministic, so the
+  // authenticated tree packs to exactly the bytes release automation
+  // published; the metadata's bound size and SHA-256 are the proof. Format
+  // version 2 is the current canonical output; a train published before
+  // shared extents reproduces in format version 1 instead, because both
+  // canonical spellings remain implementable.
+  var reproduced: TrainPackageContents?
+  var formatVersion: UInt64 = 0
+  for version in [UInt64(2), UInt64(1)] {
+    let contents = try packTrainPublication(
+      directory: staging.path, output: output, formatVersion: version)
+    if contents.packageDigest == metadata.packageDigest,
+      contents.packageBytes == metadata.packageBytes
+    {
+      reproduced = contents
+      formatVersion = version
+      break
+    }
+    try? FileManager.default.removeItem(atPath: output)
+  }
+  guard let contents = reproduced else {
+    throw TrainMirrorFetchError.packageMismatch(
+      "neither canonical archive spelling reproduces the bound size and digest")
+  }
+  return TrainMirrorFetchReport(
+    train: report, metadata: metadata, objects: objectCount, bytes: byteCount,
+    packageDigest: contents.packageDigest, packageBytes: contents.packageBytes,
+    formatVersion: formatVersion)
+}
+
+/// Reconstruct a train package from a mirror with an already composed train
+/// authority. Internal: tests drive fixture authorities through it.
+@discardableResult
+func fetchTrainMirrorPackage(
+  host: String, port: UInt16, releasePrefix: String, output: String,
+  authority: TrainPackageAuthority, securityFloor: UInt64 = 0
+) throws -> TrainMirrorFetchReport {
+  try fetchTrainMirrorPackage(
+    host: host, port: port, releasePrefix: releasePrefix, output: output
+  ) { staging in
+    try validateTrainPublication(
+      directory: staging, authority: authority, securityFloor: securityFloor)
+  }
+}
+
+/// Reconstruct the canonical train package archive of one release from the
+/// mirror serving it, under explicit installation trust. The release
+/// prefix is the catalog layout prefix the release is published under,
+/// starting and ending with `/`: the metadata document is fetched from
+/// `<prefix>train.trm` and every object through the device's own HTTP/1.1
+/// range transport from `<prefix>objects/`, exactly as a device fetches
+/// them. The assembled publication authenticates exactly as
+/// `validateTrainPublication` authenticates a served directory before one
+/// output byte is written, the canonical archive is reproduced from those
+/// authenticated bytes, and the reproduction must be exactly the package
+/// the served metadata binds by size and SHA-256 - a mirror whose objects
+/// and metadata do not describe one train never produces output. The output
+/// must not already exist and is published atomically by the pack contract.
+@discardableResult
+public func fetchTrainMirrorPackage(
+  host: String, port: UInt16, releasePrefix: String, output: String,
+  options: TrainPublicationValidationOptions
+) throws -> TrainMirrorFetchReport {
+  try validatedOptions(options)
+  return try fetchTrainMirrorPackage(
+    host: host, port: port, releasePrefix: releasePrefix, output: output
+  ) { staging in
+    try validateTrainExtraction(extraction: staging, options: options)
+  }
+}

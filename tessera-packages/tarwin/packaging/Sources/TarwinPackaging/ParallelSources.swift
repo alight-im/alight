@@ -77,7 +77,7 @@ enum ParallelSourceEvaluationError: Error {
 /// more than one index throws, the error of the lowest throwing index is the
 /// one reported, exactly as sequential evaluation reports it.
 func parallelSourceMap<T>(
-  count: Int, work: @escaping (Int) throws -> T
+  count: Int, work: (Int) throws -> T
 ) throws -> [T] {
   guard count > 1, ProcessInfo.processInfo.activeProcessorCount > 1 else {
     var values: [T] = []
@@ -85,21 +85,30 @@ func parallelSourceMap<T>(
     for index in 0..<count { values.append(try work(index)) }
     return values
   }
-  let slots = ParallelSourceSlots(count: count, work: work)
-  slots.run()
-  return try slots.results()
+  // The evaluation is synchronous: `run` blocks until every worker has
+  // stored its slot, so the work closure never outlives this call even
+  // though the slot storage must hold it in escaping form. Baking that
+  // knowledge in here keeps every caller's non-escaping validation and
+  // authentication closures usable directly.
+  return try withoutActuallyEscaping(work) { escapingWork in
+    let slots = ParallelSourceSlots(count: count, work: escapingWork)
+    slots.run()
+    return try slots.results()
+  }
 }
 
 /// The non-throwing form of `parallelSourceMap`: every result in index order
 /// so the caller can release resources the successful values hold before it
 /// reports the lowest throwing index.
 func parallelSourceResults<T>(
-  count: Int, work: @escaping (Int) throws -> T
+  count: Int, work: (Int) throws -> T
 ) -> [Result<T, Error>] {
   guard count > 1, ProcessInfo.processInfo.activeProcessorCount > 1 else {
     return (0..<count).map { index in Result { try work(index) } }
   }
-  let slots = ParallelSourceSlots(count: count, work: work)
-  slots.run()
-  return slots.orderedResults()
+  return withoutActuallyEscaping(work) { escapingWork in
+    let slots = ParallelSourceSlots(count: count, work: escapingWork)
+    slots.run()
+    return slots.orderedResults()
+  }
 }

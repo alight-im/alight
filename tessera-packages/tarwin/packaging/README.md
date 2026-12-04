@@ -782,6 +782,52 @@ framing violations. Validation keeps each extraction private and removes it
 on every path; the discovery proof completes before any image object is
 fetched, so a broken catalog never costs an image transfer.
 
+## Train package reconstruction from a served mirror
+
+Every downstream artifact contract of this package - carried media, bootable
+recovery images, release layouts and the macOS transports - begins from the
+authenticated train package archive, but the archive itself is not an object
+the mirror serves: a mirror publishes the object payload tree and the
+discovery documents. `mirrorfetch` closes that reproduction loop without
+changing the mirror namespace. Because TPK1 packing is canonical, the archive
+is exactly reproducible from the object tree the mirror already serves, and
+the served TRM1 metadata binds the archive's size and whole-object SHA-256.
+
+```
+tarwin-package-pack mirrorfetch \
+  --host <host> [--port <port>] --release-prefix <path> --output <archive> \
+  (--release-root <root certificate DER> | --platform-root <der>)...
+  --boot-driver <archive member path>...
+  [--trust certified|standard] [--revocations <revocation member>]
+  [--now <unix seconds>] [--security-floor <version>]
+```
+
+`release-prefix` is the catalog layout prefix the release is published under,
+starting and ending with `/`. The metadata document is fetched whole from
+`<prefix>train.trm`, then every object of both slots and every edition the
+metadata names is fetched through the device's own HTTP/1.1 range transport
+from `<prefix>objects/`, exactly as a device fetches it. The assembled
+publication authenticates under installation trust exactly as
+`tarwin-package-check` validates a served directory before one output byte is
+written; a mirror serving bytes that are no authentic train fails there. The
+canonical archive is then reproduced from the authenticated tree and must be
+exactly the package the served metadata binds by size and SHA-256: a mirror
+whose objects authenticate as one train but whose metadata describes another,
+or whose objects do not reconstruct the bound package, never produces output.
+Archives published before shared object extents reproduce in canonical format
+version 1, because both spellings remain implementable; everything newer
+reproduces in format version 2. The output must not already exist and is
+published atomically by the pack contract; a failed reconstruction leaves no
+output behind.
+
+Installation trust comes from the signed manifests inside the fetched
+objects, never from the channel or the metadata. The reconstruction is
+exactly what the mirror serves: metadata is discovery evidence, so a mirror
+that consistently drops a delta edition from both its metadata and its object
+tree reproduces the smaller publication it describes. Release automation
+holding the original artifact digest detects that substitution by comparing
+it against the reproduced digest the report carries.
+
 ## Output durability
 
 Every operator-visible output of this package, whether a single artifact or a
@@ -812,6 +858,8 @@ served-mirror distribution gate,
 `catalog.trc` and per-release metadata,
 `validateTrainMirrorSite` for the complete served mirror channel across every
 release prefix, metadata document and object payload,
+`fetchTrainMirrorPackage` for reconstructing the canonical train package
+archive from a served mirror under installation trust,
 `stageTrainMirrorRelease` and `validateTrainMirrorRelease` for the complete
 mirror document tree carrying `catalog.trc`, per-release metadata and object
 payloads,
