@@ -143,9 +143,12 @@ the rights rules of `TrfsNamespace` itself, checked before the server is
 asked, so a handle allows on a server volume exactly what it allows on a
 TRFS volume. A recursive delete walks the subtree bottom up through the
 wire's one-name removals; it is truthful rather than atomic when the server
-or an outside writer changes the tree during the walk. What the A.5 wire
-cannot express answers unsupported: an exchange rename, attribute changes,
-allocation and cloning.
+or an outside writer changes the tree during the walk. The kernel client
+speaks the A.5 extended-attribute, allocation and clone operations as well
+as the namespace and data operations; a backing file system that cannot
+perform one truthfully answers unsupported rather than emulating it. FAT
+and exFAT therefore answer unsupported for links, extended attributes,
+allocation modes their formats cannot represent, cloning and exchange.
 
 A `File` carries the Map right: the kernel caches a server file's data in
 memory objects as it caches a TRFS file's (ST-067). `acquireFileMemory`
@@ -223,7 +226,7 @@ A mount checks both boot regions and reads the up-case table and the start of th
 
 The format has no journal. Clusters are marked in the bitmap before anything names them and cleared after nothing does; an entry set's first cluster, lengths, flags and checksum change in one write inside one sector; a stream gets its table chain before its entry says it has one. A cut leaves at worst marked clusters without an owner, a chain one link longer than the length that covers it, or, inside a rename, both names. The volume carries the format's dirty flag from its first change until `sync`; a volume found with it is mounted read-only and never repaired. Volumes with two allocation tables (TexFAT) are refused.
 
-With exfatprogs installed, `WritableExFatTests` formats volumes at three cluster sizes with `mkfs.exfat`, changes them through the kernel's `ServerVolume`, and requires `fsck.exfat` to find them consistent and the separately written eager reader `ExFatVolume` to read the same tree and bytes; a run of random changes is checked against a model the same way and must leave no cluster marked once every name is removed. `WritableExFatDamageTests` cuts power at every device write of a run of changes and requires every file outside the interrupted change to be whole, and changes metadata bytes at random. `WritableExFatScaleTests` measures a 64 GiB volume: about 1 media request per create, 2 per remove, 4 per appended mebibyte of a file in one run, 7 per 100 kB appended to files growing in turns, 1 per overwrite or read inside a file, none per lookup or listing step once the directory is read, the same at the end as at the start. Without exfatprogs these tests are skipped, not passed. Nothing on the test machines writes exFAT, so no test here reads files another implementation wrote with this file system.
+With exfatprogs installed, `WritableExFatTests` formats volumes at three cluster sizes with `mkfs.exfat`, changes them through the kernel's `ServerVolume`, and requires `fsck.exfat` to find them consistent and the separately written eager reader `ExFatVolume` to read the same tree and bytes; a run of random changes is checked against a model the same way and must leave no cluster marked once every name is removed. `WritableExFatDamageTests` cuts power at every device write of a run of changes and requires every file outside the interrupted change to be whole, and changes metadata bytes at random. `WritableExFatScaleTests` measures a 64 GiB volume: about 1 media request per create, 2 per remove, 4 per appended mebibyte of a file in one run, 7 per 100 kB appended to files growing in turns, 1 per overwrite or read inside a file, none per lookup or listing step once the directory is read, the same at the end as at the start. `WritableExFatInteropTests` also mounts images through exfat-fuse, an independent implementation that shares no code with this package or exfatprogs: what exfat-fuse writes the eager reader and server read, and what the server writes exfat-fuse reads. Without exfatprogs or a machine able to run the exfat-fuse loop mount these integration cases are skipped, not passed.
 
 ### Read-only archive views
 

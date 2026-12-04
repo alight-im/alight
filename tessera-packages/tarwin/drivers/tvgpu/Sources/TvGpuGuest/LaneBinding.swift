@@ -45,6 +45,40 @@ public enum TvGpuDeviceLaneBinding {
       && !overlaps(memory, UnsafeRawBufferPointer(third))
   }
 
+  private static func surfaceProof(
+    negotiation: TvGpuQueueNegotiation,
+    registration: TvGpuInterfaceImage,
+    compositor: UInt64,
+    commandScratch: UnsafeMutableRawBufferPointer,
+    completionScratch: UnsafeMutableRawBufferPointer,
+    memory: (UInt64, UInt64) -> UnsafeMutableRawBufferPointer?
+  ) -> (grant: MosaicGrant, image: TvGpuSoftwareImage, backing: UnsafeMutableRawBufferPointer)? {
+    guard registration.id != 0,
+      registration.width >= 1, registration.width <= 16_384,
+      registration.height >= 1, registration.height <= 16_384,
+      registration.base % 4096 == 0,
+      registration.bytes != 0,
+      registration.bytes <= UInt64(Int.max),
+      let pixelBytes = TvGpuSoftwareImage.byteCount(
+        width: registration.width, height: registration.height),
+      UInt64(pixelBytes) <= registration.bytes,
+      let backing = memory(registration.base, registration.bytes),
+      backing.count == Int(registration.bytes),
+      let backingBase = backing.baseAddress,
+      separate(backing, commandScratch),
+      separate(backing, completionScratch),
+      let image = TvGpuSoftwareImage(
+        bytes: UnsafeMutableRawBufferPointer(start: backingBase, count: pixelBytes),
+        width: registration.width, height: registration.height),
+      let grant = MosaicGrant(
+        client: negotiation.client, context: negotiation.context,
+        compositor: compositor, epoch: negotiation.slotEpoch,
+        surface: registration.id, width: registration.width,
+        height: registration.height, chargedBytes: registration.bytes)
+    else { return nil }
+    return (grant, image, backing)
+  }
+
   /// Open the device half of one negotiated lane whose surface registration
   /// is live. `commandRingBase`, `receiptRingBase` and `surface` are the
   /// accepted facts of the register file, never re-read request registers.
@@ -123,5 +157,31 @@ public enum TvGpuDeviceLaneBinding {
         doorbell: doorbell, lane: lane, interrupt: interrupt)
     else { return nil }
     return service
+  }
+
+  /// Rebind an open service lane to a fresh live surface registration after
+  /// the old registration retired cleanly. The register file's exact-span
+  /// ownership evaluation has already kept the backing disjoint from the
+  /// lane's rings; this resolver check still proves the whole backing is
+  /// device-visible memory and disjoint from driver scratch. Rebinding is
+  /// refused while the lane retains any completion or frame evidence of the
+  /// old registration, because the wire receipt has no registration
+  /// generation. The lane's rings, doorbell, interrupt and monotonic serial
+  /// ordering survive.
+  @discardableResult
+  public static func rebindServiceLane<Interrupt: TvGpuCompletionInterruptHook & ~Copyable>(
+    _ service: inout TvGpuDeviceServiceLane<Interrupt>,
+    surface registration: TvGpuInterfaceImage,
+    compositor: UInt64,
+    commandScratch: UnsafeMutableRawBufferPointer,
+    completionScratch: UnsafeMutableRawBufferPointer,
+    memory: (UInt64, UInt64) -> UnsafeMutableRawBufferPointer?
+  ) -> Bool {
+    guard let proof = surfaceProof(
+      negotiation: service.negotiation, registration: registration,
+      compositor: compositor, commandScratch: commandScratch,
+      completionScratch: completionScratch, memory: memory)
+    else { return false }
+    return service.rebindSurface(grant: proof.grant, target: proof.image)
   }
 }

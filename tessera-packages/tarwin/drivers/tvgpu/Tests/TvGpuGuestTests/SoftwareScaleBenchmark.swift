@@ -296,4 +296,49 @@ final class TvGpuSoftwareScaleBenchmarkTests: XCTestCase {
     scaleAssertion(
       times, iterations: iterations, batch: batch, label: "reset failure publication")
   }
+
+  func testSurfaceRebindCostDoesNotGrowWithHistory() {
+    let bytes = 2 * 2 * 4
+    let firstMemory = allocation(bytes)
+    let secondMemory = allocation(bytes)
+    defer { firstMemory.deallocate(); secondMemory.deallocate() }
+    guard let firstGrant = MosaicGrant(
+      client: 5, context: 44, compositor: 9, epoch: 7, surface: 19,
+      width: 2, height: 2, chargedBytes: UInt64(bytes)),
+      let secondGrant = MosaicGrant(
+        client: 5, context: 44, compositor: 9, epoch: 7, surface: 23,
+        width: 2, height: 2, chargedBytes: UInt64(bytes)),
+      let firstImage = TvGpuSoftwareImage(
+        bytes: UnsafeMutableRawBufferPointer(start: firstMemory, count: bytes),
+        width: 2, height: 2),
+      let secondImage = TvGpuSoftwareImage(
+        bytes: UnsafeMutableRawBufferPointer(start: secondMemory, count: bytes),
+        width: 2, height: 2),
+      var surface = TvGpuSoftwareSurface(grant: firstGrant, target: firstImage)
+    else {
+      XCTFail("valid software surface rejected")
+      return
+    }
+    let iterations = 4000
+    let batch = 500
+    var times: [UInt64] = []
+    var failures = 0
+    var start = Self.nanoseconds()
+    for iteration in 0..<iterations {
+      let even = iteration % 2 == 0
+      if !surface.rebind(
+        grant: even ? secondGrant : firstGrant,
+        target: even ? secondImage : firstImage)
+      {
+        failures &+= 1
+      }
+      if (iteration + 1) % batch == 0 {
+        let end = Self.nanoseconds()
+        times.append(end - start)
+        start = end
+      }
+    }
+    XCTAssertEqual(failures, 0)
+    scaleAssertion(times, iterations: iterations, batch: batch, label: "surface rebind")
+  }
 }

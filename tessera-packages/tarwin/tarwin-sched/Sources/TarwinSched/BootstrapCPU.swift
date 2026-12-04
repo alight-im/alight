@@ -106,10 +106,12 @@ public struct BootstrapCPU: ~Copyable {
     var frozenVirtualBehind: UInt64 = 0
     var frozenVirtualAhead: UInt64 = 0
     var hasFrozenVirtualPosition = false
-    // Numerator of the not-yet-integer part of 17 times consumed real
-    // service divided by this thread's fixed weight. It survives request
+    // Numerator of the not-yet-integer part of the thread's scaled virtual
+    // service, in units of 1 / lcm(1...32) of one virtual unit. The fixed
+    // denominator is exact for every legal weight, so a live priority change
+    // cannot discard or reinterpret fractional service. It survives request
     // boundaries so preemption does not discard fractional virtual service.
-    var virtualServiceRemainder: UInt64 = 0
+    var virtualServiceFraction: UInt64 = 0
     // Membership in the per-class runnable indexes. A thread is queued in
     // exactly one class while its state is ready or running; heapClass is
     // the effective class at insertion. A queued thread stopped at the
@@ -256,6 +258,12 @@ public struct BootstrapCPU: ~Copyable {
   private var thermalPolicy: ThermalThrottlePolicy?
   private var thermalWindowStart: UInt64 = 0
   private var thermalService = InlineArray<7, UInt64>(repeating: 0)
+
+  /// Least common multiple of every legal EEVDF weight (1...32). Fractional
+  /// virtual service uses it as a fixed denominator, which keeps priority
+  /// changes exact: 17 service units divided by any weight in the range has
+  /// an exact numerator in this scale.
+  private static var virtualServiceFractionScale: UInt64 { 144_403_552_893_600 }
 
   /// Supply the stable, unique nonzero CPU identity for direct service calls.
   @_semantics("tarwin.context.any")
@@ -816,16 +824,21 @@ public struct BootstrapCPU: ~Copyable {
 
   /// Exact integer part of this thread's scaled service for the segment just
   /// closed, carrying the fractional numerator across request boundaries.
+  /// `(17 * served) mod weight` is evaluated modulo the small weight before
+  /// multiplication, while the fixed lcm denominator carries the fractional
+  /// part losslessly across later weight changes.
   @_semantics("tarwin.context.any")
   private mutating func closeScaledService(_ i: Int) -> UInt64 {
     let weight = slots[i].weight
-    let whole = slots[i].served / weight
-    let remainder = slots[i].served % weight
-    let wholeScaled = whole.multipliedReportingOverflow(by: 17)
-    var service = wholeScaled.overflow ? .max : wholeScaled.partialValue
-    let numerator = slots[i].virtualServiceRemainder + remainder * 17
-    service = Self.sum(service, numerator / weight)
-    slots[i].virtualServiceRemainder = numerator % weight
+    var service = Self.scaled(slots[i].served, weight)
+    let remainderUnits = (slots[i].served % weight) * 17 % weight
+    let addedFraction = remainderUnits * (Self.virtualServiceFractionScale / weight)
+    var fraction = slots[i].virtualServiceFraction + addedFraction
+    if fraction >= Self.virtualServiceFractionScale {
+      fraction -= Self.virtualServiceFractionScale
+      service = Self.sum(service, 1)
+    }
+    slots[i].virtualServiceFraction = fraction
     return service
   }
 
@@ -1629,6 +1642,56 @@ public struct BootstrapCPU: ~Copyable {
     slots[i].inheritedQos = inherited ?? 0
     let new = effectiveClass(i)
     moveClass(i, from: old, to: new)
+    return true
+  }
+
+  /// Preflight under the same scheduler lock and timestamp as
+  /// `setPriorityAndSlice`.
+  @_semantics("tarwin.context.any")
+  public mutating func canSetPriorityAndSlice(
+    _ id: UInt64, priority: Int, slice: UInt64, now: UInt64
+  ) -> Bool {
+    now >= last && find(id) != nil && virtualSlice(slice, priority) != 0
+  }
+
+  /// Change a live thread's relative priority and requested slice. Service
+  /// already consumed is closed under the old weight first; the fixed
+  /// fractional scale carries any sub-unit remainder exactly into the new
+  /// weight. The closed position becomes the start of a fresh request whose
+  /// virtual deadline uses the newly requested slice. This is the only
+  /// transition that neither rewrites the past under the new weight nor
+  /// lets a parameter change discard fractional service.
+  @_semantics("tarwin.context.any")
+  public mutating func setPriorityAndSlice(
+    _ id: UInt64, priority: Int, slice: UInt64, now: UInt64
+  ) -> Bool {
+    guard account(now), let i = find(id), slots[i].state != .free,
+      virtualSlice(slice, priority) != 0
+    else { return false }
+    let newWeight = UInt64(priority + 17)
+    let oldWeight = slots[i].weight
+    guard newWeight != oldWeight || slice != slots[i].slice else { return true }
+    let runnable = slots[i].state == .ready || slots[i].state == .running
+    let qos = Int(effectiveClass(i))
+    if runnable { removeRunHeap(i) }
+    if slots[i].served != 0 {
+      let service = closeScaledService(i)
+      slots[i].virtualStart = Self.sum(slots[i].virtualStart, service)
+      slots[i].served = 0
+    }
+    if runnable {
+      weights[qos] -= oldWeight
+      weights[qos] += newWeight
+    }
+    slots[i].weight = newWeight
+    slots[i].slice = slice
+    if slots[i].hasFrozenVirtualPosition {
+      rebaseFrozenVirtualPosition(i, class: effectiveClass(i))
+    } else {
+      slots[i].virtualDeadline = Self.sum(
+        slots[i].virtualStart, virtualSlice(slice, priority))
+    }
+    if runnable { insertRunHeap(i, qos: qos) }
     return true
   }
 
@@ -2476,7 +2539,7 @@ extension BootstrapCPU {
     fileprivate let weight: UInt64
     fileprivate let slice: UInt64
     fileprivate let served: UInt64
-    fileprivate let virtualServiceRemainder: UInt64
+    fileprivate let virtualServiceFraction: UInt64
     fileprivate let totalService: UInt64
     fileprivate let readyAt: UInt64
     fileprivate let virtualBehind: UInt64
@@ -2556,7 +2619,7 @@ extension BootstrapCPU {
       (1...32).contains(migration.weight), migration.slice != 0,
       (migration.extendedVectorMask & ~UInt8(0b111)) == 0,
       migration.state != .ready || migration.virtualLength != 0,
-      migration.virtualServiceRemainder < migration.weight,
+      migration.virtualServiceFraction < Self.virtualServiceFractionScale,
       migration.virtualBehind == 0 || migration.virtualAhead == 0,
       migration.hasFrozenVirtualPosition == (migration.state == .sleeping)
     else { return false }
@@ -2719,7 +2782,7 @@ extension BootstrapCPU {
       weight: slots[i].weight,
       slice: slots[i].slice,
       served: slots[i].served,
-      virtualServiceRemainder: slots[i].virtualServiceRemainder,
+      virtualServiceFraction: slots[i].virtualServiceFraction,
       totalService: slots[i].totalService,
       readyAt: slots[i].readyAt,
       virtualBehind: frozen ? slots[i].frozenVirtualBehind : (start < clock ? clock - start : 0),
@@ -2752,7 +2815,7 @@ extension BootstrapCPU {
       && slots[i].workIntervalQos == migration.workIntervalQos
       && slots[i].weight == migration.weight && slots[i].slice == migration.slice
       && slots[i].served == migration.served
-      && slots[i].virtualServiceRemainder == migration.virtualServiceRemainder
+      && slots[i].virtualServiceFraction == migration.virtualServiceFraction
       && slots[i].totalService == migration.totalService
       && slots[i].readyAt == migration.readyAt
       && behind == migration.virtualBehind
@@ -2843,7 +2906,7 @@ extension BootstrapCPU {
       frozenVirtualBehind: migration.virtualBehind,
       frozenVirtualAhead: migration.virtualAhead,
       hasFrozenVirtualPosition: migration.hasFrozenVirtualPosition,
-      virtualServiceRemainder: migration.virtualServiceRemainder)
+      virtualServiceFraction: migration.virtualServiceFraction)
     slot.job = migration.job
     slot.wokenAt = migration.wokenAt
 

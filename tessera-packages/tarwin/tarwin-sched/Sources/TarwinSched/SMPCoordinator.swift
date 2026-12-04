@@ -805,6 +805,32 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine>: ~Copyable, @un
     return .reclassified(cpu: cpu, transition: transition)
   }
 
+  /// Change a live thread's relative priority and requested slice on the CPU
+  /// where it is resident, then redispatch that CPU. EEVDF service already
+  /// consumed is accounted under the old weight before the new one takes
+  /// effect; the exact fractional carry is part of the queue's migration
+  /// state, so the mutation survives later movement without drift.
+  // Invariant: `cpus` is the buffer the initializer validated; its caller
+  // keeps it and every heart it names alive and serialized under the
+  // scheduler composition lock for the coordinator's lifetime. `cpu` is the
+  // index `verifiedResident` accepted.
+  @_semantics("tarwin.context.any")
+  public borrowing func setPriorityAndSlice(
+    thread: UInt64, resident: Int, priority: Int, slice: UInt64, now: UInt64
+  ) -> SchedulerDeadlineMutationOutcome {
+    guard thread != 0 else { return deadlineRejection(.invalidRequest) }
+    guard let cpu = verifiedResident(thread, resident) else {
+      return deadlineRejection(.unknownThread)
+    }
+    guard unsafe cpus[cpu].heart.pointee.canSetPriorityAndSlice(
+      thread, priority: priority, slice: slice, now: now),
+      unsafe cpus[cpu].heart.pointee.setPriorityAndSlice(
+        thread, priority: priority, slice: slice, now: now)
+    else { return deadlineRejection(.queueRejected) }
+    let transition = unsafe cpus[cpu].heart.pointee.dispatch(now: now)
+    return .reclassified(cpu: cpu, transition: transition)
+  }
+
   /// Remove a thread and release its exact cluster reservation. Ledger
   /// release is preflighted before queue removal, so an inconsistent ledger
   /// cannot orphan the queue state; under the composition lock the release

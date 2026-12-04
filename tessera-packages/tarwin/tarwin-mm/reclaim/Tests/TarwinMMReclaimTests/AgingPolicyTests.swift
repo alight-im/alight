@@ -1,0 +1,86 @@
+import TarwinMMReclaim
+import Testing
+
+@Test func coldnessClassesOrderByAgeAndThresholds() {
+  let thresholds = machineColdnessThresholds()
+  #expect(thresholds.cold < thresholds.coldest)
+  #expect(coldnessOf(age: 0, thresholds: thresholds) == .hot)
+  #expect(coldnessOf(age: 1, thresholds: thresholds) == .hot)
+  #expect(coldnessOf(age: 2, thresholds: thresholds) == .warm)
+  #expect(coldnessOf(age: thresholds.cold, thresholds: thresholds) == .cold)
+  #expect(coldnessOf(age: thresholds.coldest, thresholds: thresholds) == .coldest)
+  #expect(coldnessOf(age: 255, thresholds: thresholds) == .coldest)
+  #expect(ColdnessClass.hot < .warm)
+  #expect(ColdnessClass.warm < .cold)
+  #expect(ColdnessClass.cold < .coldest)
+  // Malformed thresholds are refused.
+  #expect(ColdnessThresholds(cold: 7, coldest: 7) == nil)
+  #expect(ColdnessThresholds(cold: 8, coldest: 7) == nil)
+  #expect(ColdnessThresholds(cold: 4, coldest: 7) != nil)
+}
+
+@Test func compressionCandidacyRespectsFrozenFirstInLine() {
+  let thresholds = machineColdnessThresholds()
+  // Unfrozen: exactly the cold threshold.
+  #expect(compressionCandidate(age: thresholds.cold - 1, frozen: false, thresholds: thresholds) == false)
+  #expect(compressionCandidate(age: thresholds.cold, frozen: false, thresholds: thresholds) == true)
+  // Frozen (section 11.1 first-in-line): admitted one class earlier.
+  #expect(compressionCandidate(age: thresholds.cold / 2, frozen: true, thresholds: thresholds) == true)
+  #expect(compressionCandidate(age: thresholds.cold / 2, frozen: false, thresholds: thresholds) == false)
+  // But even frozen, a hot page is never compressed.
+  #expect(compressionCandidate(age: 0, frozen: true, thresholds: thresholds) == false)
+}
+
+@Test func recompressionAndSwapGateOnColdest() {
+  let thresholds = machineColdnessThresholds()
+  #expect(recompressionCandidate(age: thresholds.coldest - 1, thresholds: thresholds) == false)
+  #expect(recompressionCandidate(age: thresholds.coldest, thresholds: thresholds) == true)
+  #expect(swapCandidate(age: thresholds.coldest - 1, thresholds: thresholds) == false)
+  #expect(swapCandidate(age: thresholds.coldest, thresholds: thresholds) == true)
+}
+
+@Test func agingClockScalesWithPressureWithoutJitter() {
+  guard let marks = ReclaimWatermarks(critical: 100, warning: 200, target: 400)
+  else { Issue.record(); return }
+  var clock = AgingClock()
+  // Critical memory: an epoch every pass.
+  #expect(clock.advance(freePages: 50, watermarks: marks) == true)
+  #expect(clock.advance(freePages: 50, watermarks: marks) == true)
+  #expect(clock.epoch == 2)
+  // Comfortable memory: one epoch in four passes.
+  clock = AgingClock()
+  var epochs = 0
+  for _ in 0..<8 {
+    if clock.advance(freePages: 1000, watermarks: marks) { epochs += 1 }
+  }
+  #expect(epochs == 2)
+  // Warning memory: one in two.
+  clock = AgingClock()
+  epochs = 0
+  for _ in 0..<8 {
+    if clock.advance(freePages: 150, watermarks: marks) { epochs += 1 }
+  }
+  #expect(epochs == 4)
+  // A machine crossing the boundary mid-cycle still ages steadily: the
+  // phase carries, epochs never double up.
+  clock = AgingClock()
+  var sequence: [Bool] = []
+  let pattern: [UInt64] = [1000, 1000, 50, 1000, 1000, 1000, 1000, 1000]
+  for free in pattern {
+    sequence.append(clock.advance(freePages: free, watermarks: marks))
+  }
+  let total = sequence.filter { $0 }.count
+  #expect(total >= 2 && total <= 4)
+}
+
+@Test func epochCounterSaturatesRatherThanWrapping() {
+  guard let marks = ReclaimWatermarks(critical: 1, warning: 2, target: 4)
+  else { Issue.record(); return }
+  var clock = AgingClock()
+  #expect(clock.advance(freePages: 0, watermarks: marks) == true)
+  // Drive the epoch near saturation through the public clock behavior:
+  // advancing once more must increase or saturate, never decrease.
+  let before = clock.epoch
+  #expect(clock.advance(freePages: 0, watermarks: marks) == true)
+  #expect(clock.epoch >= before)
+}

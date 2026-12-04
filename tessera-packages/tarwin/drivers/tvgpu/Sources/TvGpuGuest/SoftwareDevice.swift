@@ -27,13 +27,15 @@ public enum TvGpuDeviceCompletionPoll: Equatable {
 /// copies completion records back before release publication. Doorbell and
 /// interrupt edges remain outside this portable type.
 ///
-/// This is deliberately one authenticated grant/lane. A device service can
-/// replicate the value for independently prebound queues without giving one
+/// This is deliberately one authenticated client/context/epoch lane. A clean
+/// surface replacement may rebind the lane's presentation target, but only
+/// after every old-registration frame and receipt has drained; a device
+/// service can replicate the value for independent queues without giving one
 /// surface's wire integer authority in another context.
 public struct TvGpuSoftwareDeviceLane: ~Copyable {
   private var surface: TvGpuSoftwareSurface
   private var endpoint: TvGpuDeviceEndpoint
-  private let grant: MosaicGrant
+  private var grant: MosaicGrant
   private let commandScratch: UnsafeMutableRawBufferPointer
   private let completionScratch: UnsafeMutableRawBufferPointer
   private var pending: MosaicReceipt?
@@ -99,6 +101,21 @@ public struct TvGpuSoftwareDeviceLane: ~Copyable {
     (pending == nil ? 0 : 1) + (followingPending == nil ? 0 : 1)
   }
   public var isQuarantined: Bool { transportFailed || surface.isRetired }
+
+  /// Bind execution to a fresh surface registration of this lane's client,
+  /// context, compositor and epoch. The old registration must have no frame, copy or
+  /// retained completion left in the lane: the wire's completion identity has
+  /// no registration generation, so rebinding earlier could make old and new
+  /// surface evidence indistinguishable. The transport endpoint and the
+  /// lane-wide serial ordering are unchanged.
+  @discardableResult
+  public mutating func rebindSurface(grant: MosaicGrant, target: TvGpuSoftwareImage) -> Bool {
+    guard !transportFailed, pending == nil, followingPending == nil, !resetFailureIssued
+    else { return false }
+    guard surface.rebind(grant: grant, target: target) else { return false }
+    self.grant = grant
+    return true
+  }
 
   /// Context-isolated counter state is visible to a client only when the
   /// caller has already evaluated Tarwin's live `tessera.kmetal.performance`

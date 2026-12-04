@@ -713,7 +713,8 @@ private final class NetworkTransportRig {
     emitted.append(frame)
   }
 
-  func receive(_ frame: [UInt8], now: UInt64 = 0, verifiedDebug: Bool = true) {
+  @discardableResult
+  func receive(_ frame: [UInt8], now: UInt64 = 0, verifiedDebug: Bool = true) -> Bool {
     receiveDebugNetworkTransportFrame(
       length: UInt64(frame.count), byte: { frame[Int($0)] }, now: now,
       endpoint: &endpoint, transport: &transport, stream: &stream, scratch: &scratch,
@@ -831,4 +832,58 @@ func networkTransportDetachInHandshakePayloadStillClosesAfterReply() {
   }
   #expect(fin.tcp.flags & DebugTCPFlag.fin != 0)
   #expect(fin.tcp.payloadBytes == 0)
+}
+
+@Test
+func networkTransportReportsProtocolInterruptAndPublishesTheMachineStop() {
+  let rig = NetworkTransportRig()
+  rig.handshake()
+
+  // Continue produces no immediate RSP reply; it moves the session to the
+  // running state whose interrupt byte is meaningful. The command consumes
+  // five peer stream bytes, so the interrupt byte follows at sequence 1006.
+  rig.receive(
+    peerTCPFrame(
+      sequence: 1001, acknowledgement: 5001, flags: DebugTCPFlag.psh | DebugTCPFlag.ack,
+      payload: endpointRSPPacket("c")))
+  #expect(rig.transport.stop.running)
+  // Even a reply-less continue is positively acknowledged at the remote-serial
+  // layer. Acknowledge that TCP byte so the later stop reply is not behind it.
+  guard let acknowledgementFrame = parseEndpointFrame(rig.emitted[rig.emitted.count - 1]) else {
+    Issue.record("continue acknowledgement did not parse")
+    return
+  }
+  let acknowledgementEnd = acknowledgementFrame.tcp.sequence
+    &+ UInt32(truncatingIfNeeded: acknowledgementFrame.tcp.payloadBytes)
+  rig.emitted.removeAll()
+
+  #expect(
+    rig.receive(
+      peerTCPFrame(
+        sequence: 1006, acknowledgement: acknowledgementEnd,
+        flags: DebugTCPFlag.psh | DebugTCPFlag.ack,
+        payload: [3])))
+  // The interrupt byte itself has no protocol reply. The architecture's later
+  // all-CPU stop event publishes the stop reply through the composition.
+  #expect(rig.stream.count == 0)
+  #expect(
+    machineStoppedDebugNetworkTransport(
+      thread: 0, now: 0, endpoint: &rig.endpoint, transport: &rig.transport,
+      stream: &rig.stream, resumeAll: { rig.resumes += 1 }, emitFrame: rig.emit))
+  #expect(!rig.emitted.isEmpty)
+  guard let stop = parseEndpointFrame(rig.emitted[rig.emitted.count - 1]) else {
+    Issue.record("network stop reply did not parse")
+    return
+  }
+  let payload = endpointPayload(rig.emitted[rig.emitted.count - 1], stop)
+  #expect(String(decoding: payload, as: UTF8.self) == "$S05#b8")
+
+  // Once the machine is stopped another interrupt byte is only TCP input;
+  // it is not a new machine-stop request.
+  #expect(
+    !rig.receive(
+      peerTCPFrame(
+        sequence: 1007, acknowledgement: acknowledgementEnd,
+        flags: DebugTCPFlag.psh | DebugTCPFlag.ack,
+        payload: [3])))
 }

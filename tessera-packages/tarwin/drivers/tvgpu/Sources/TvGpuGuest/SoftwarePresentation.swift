@@ -67,11 +67,13 @@ public struct TvGpuSoftwareSourceGrant {
 /// timeline. This type performs no allocation or shader execution and is the
 /// reference implementation against which accelerated backends are compared.
 public struct TvGpuSoftwareSurface: ~Copyable {
-  /// Immutable trusted registration to which this execution lane is bound.
+  /// Trusted registration to which this execution lane is currently bound.
   /// It is exposed so the transport owner can compose exactly the same grant;
-  /// the wire-local surface integer alone is never authority.
-  public let grant: MosaicGrant
-  private let target: TvGpuSoftwareImage
+  /// the wire-local surface integer alone is never authority. A clean surface
+  /// replacement rebinds this value, but only through `rebind` after all old
+  /// registration evidence has drained.
+  public private(set) var grant: MosaicGrant
+  private var target: TvGpuSoftwareImage
   private var issued: UInt64 = 0
   private var submitted: MetalSurfaceCommand?
   private var delivered = false
@@ -82,6 +84,26 @@ public struct TvGpuSoftwareSurface: ~Copyable {
     guard target.width == grant.width, target.height == grant.height else { return nil }
     self.grant = grant
     self.target = target
+  }
+
+  /// Bind the lane's execution target to a fresh surface registration of the
+  /// same client, context, compositor and lane epoch. Rebinding is valid only while no
+  /// frame, copy or completion of the old registration remains in the lane:
+  /// the wire receipt format carries no registration generation, so an older
+  /// outstanding receipt must never become ambiguous with a new registration.
+  /// The lane-wide monotonic serial state deliberately survives the rebind.
+  @discardableResult
+  public mutating func rebind(grant newGrant: MosaicGrant, target newTarget: TvGpuSoftwareImage)
+    -> Bool
+  {
+    guard !retired, submitted == nil, !delivered, !composing,
+      newGrant.client == grant.client, newGrant.context == grant.context,
+      newGrant.compositor == grant.compositor, newGrant.epoch == grant.epoch,
+      newTarget.width == newGrant.width, newTarget.height == newGrant.height
+    else { return false }
+    grant = newGrant
+    target = newTarget
+    return true
   }
 
   private static func exactSource(
