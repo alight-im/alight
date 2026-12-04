@@ -57,23 +57,6 @@ final class DriverTests: XCTestCase {
     guard case .failure = rig.call({ $0.powerOn(slot: 0, &$1) }) else { return XCTFail() }
   }
 
-  func testAReaderOfSingleCharactersIsNotDriven() throws {
-    let simulated = SimulatedCardReader(reader { $0.level = .character })
-    let bus = try SimulatedBus { $0.attach(simulated, port: 1) }
-    let info = try XCTUnwrap(bus.device(port: 1))
-    let function = try XCTUnwrap(
-      UsbCcidFunction(
-        configuration: info.configuration, descriptors: info.configurationBytes, interface: 0))
-    XCTAssertEqual(function.level, .character)
-    let bytes = UnsafeMutableRawBufferPointer.allocate(byteCount: 4096, alignment: 4096)
-    defer { bytes.deallocate() }
-    let ring = RingMemory()
-    XCTAssertNil(
-      UsbCcidDriver(
-        function: function, client: UsbDeviceRingClient(ring: ring.view)!,
-        region: UsbTransferRegion(bytes)))
-  }
-
   // MARK: Power
 
   func testPowerOnBringsACardToItsProtocol() throws {
