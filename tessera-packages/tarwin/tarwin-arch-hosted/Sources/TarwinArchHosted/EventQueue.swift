@@ -28,6 +28,10 @@ public final class HostEventQueue: @unchecked Sendable {
     let once: Bool
     let portSet: mach_port_t
   }
+  private struct RegistrationKey: Hashable {
+    let ident: UInt
+    let filter: Int16
+  }
   private struct RepeatingTimer {
     let interval: UInt64
     var deadline: UInt64
@@ -36,6 +40,9 @@ public final class HostEventQueue: @unchecked Sendable {
   private let lock = NSLock()
   private var next: UInt64 = 1
   private var registrations: [HostEventToken: Registration] = [:]
+  /// Reverse lookup for duplicate admission, so registering or cancelling a
+  /// registration never scans every registration in the queue.
+  private var registrationKeys: [RegistrationKey: HostEventToken] = [:]
 
   /// Creates an empty queue; descriptor exhaustion is reported to the caller.
   public init() throws {
@@ -161,18 +168,21 @@ public final class HostEventQueue: @unchecked Sendable {
     let token = HostEventToken(rawValue: next)
     next += 1
     let id = ident ?? UInt(token.rawValue)
-    guard !registrations.values.contains(where: { $0.ident == id && $0.filter == filter }) else {
+    let key = RegistrationKey(ident: id, filter: filter)
+    guard registrationKeys[key] == nil else {
       throw HostError("duplicate registration", code: EEXIST)
     }
     var change = KernelEvent(ident: id, filter: filter, flags: UInt16(EV_ADD | EV_ENABLE | (once ? EV_ONESHOT : EV_CLEAR)),
       fflags: flags, data: data, udata: UnsafeMutableRawPointer(bitPattern: UInt(token.rawValue)))
     guard th_kevent(descriptor, &change, 1, nil, 0, nil) == 0 else { throw HostError("kevent add", code: errno) }
     registrations[token] = Registration(ident: id, filter: filter, kind: kind, once: once, portSet: portSet)
+    registrationKeys[key] = token
     repeats[token] = repeating
     return token
   }
   private func remove(_ token: HostEventToken, _ entry: Registration) {
     registrations.removeValue(forKey: token)
+    registrationKeys.removeValue(forKey: RegistrationKey(ident: entry.ident, filter: entry.filter))
     repeats.removeValue(forKey: token)
     if entry.portSet != 0 { mach_port_mod_refs(mach_task_self_, entry.portSet, MACH_PORT_RIGHT_PORT_SET, -1) }
   }

@@ -5,6 +5,24 @@ import Glibc
 import TarwinArchHosted
 import XCTest
 
+private func nanosPerOperation(_ iterations: Int, _ body: () -> Void) -> Double {
+  let clock = HostClock()
+  var best = Double.infinity
+  for _ in 0..<5 {
+    let start = clock.absoluteNanos()
+    for _ in 0..<iterations { body() }
+    best = min(best, Double(clock.absoluteNanos() - start) / Double(iterations))
+  }
+  return best
+}
+
+/// Sizes differ by two orders of magnitude; an operation that scanned every
+/// registration would be many times slower at the large one.
+private func assertFlat(_ name: String, small: Double, large: Double) {
+  print("benchmark \(name): small \(Int(small)) ns/op, large \(Int(large)) ns/op")
+  XCTAssertLessThan(large, small * 8 + 2_000, "\(name) grows with registration count")
+}
+
 final class LinuxHostedTests: XCTestCase {
   func testClock() {
     let clock = HostClock()
@@ -60,6 +78,53 @@ final class LinuxHostedTests: XCTestCase {
     XCTAssertEqual(ready.first?.data, 1)
     XCTAssertEqual(read(fds[0], &byte, 1), 1)
     try queue.cancel(readToken)
+  }
+
+  /// Registration, cancellation and readiness dispatch are queue operations:
+  /// their cost is independent of how many other descriptors the queue holds.
+  func testDescriptorRegistrationCostDoesNotGrowWithRegistrationCount() throws {
+    func measure(count: Int) throws -> (registrationPair: Double, readyWait: Double) {
+      let queue = try HostEventQueue()
+      var pairs: [(read: Int32, write: Int32)] = []
+      var tokens: [HostEventToken] = []
+      defer {
+        for (index, pair) in pairs.enumerated() {
+          if index < tokens.count { try? queue.cancel(tokens[index]) }
+          close(pair.read)
+          close(pair.write)
+        }
+      }
+      for _ in 0..<count {
+        var fds: [Int32] = [0, 0]
+        guard pipe(&fds) == 0 else { throw HostError("pipe", code: errno) }
+        pairs.append((read: fds[0], write: fds[1]))
+        tokens.append(try queue.registerFileDescriptor(fds[0]))
+      }
+      var spareFDs: [Int32] = [0, 0]
+      guard pipe(&spareFDs) == 0 else { throw HostError("pipe", code: errno) }
+      defer { close(spareFDs[0]); close(spareFDs[1]) }
+
+      let pairCost = nanosPerOperation(1_000) {
+        let token = try! queue.registerFileDescriptor(spareFDs[0])
+        try! queue.cancel(token)
+      }
+
+      var byte: UInt8 = 1
+      let last = pairs[count - 1]
+      XCTAssertEqual(write(last.write, &byte, 1), 1)
+      XCTAssertEqual(try queue.wait(timeoutNanos: 1_000_000_000).first?.token, tokens[count - 1])
+      let waitCost = nanosPerOperation(10_000) {
+        _ = try! queue.wait(timeoutNanos: 0)
+      }
+      return (pairCost, waitCost)
+    }
+
+    let small = try measure(count: 8)
+    let large = try measure(count: 2_048)
+    assertFlat(
+      "descriptor registration+cancellation",
+      small: small.registrationPair, large: large.registrationPair)
+    assertFlat("ready descriptor wait", small: small.readyWait, large: large.readyWait)
   }
 
   func testProcessExit() throws {

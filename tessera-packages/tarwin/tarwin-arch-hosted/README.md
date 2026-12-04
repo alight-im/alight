@@ -14,6 +14,9 @@ events between themselves. Timers take absolute nanoseconds in
 `HostClock.absoluteNanos()`'s epoch (not continuous time). Repeating timers
 remain anchored to the first deadline and are rearmed with absolute Mach
 deadlines on delivery. Missed intervals are counted in `data`, without drift.
+Registration, cancellation and readiness dispatch look up the registration
+(or the one descriptor's registrations) directly: their cost does not grow
+with the number of registrations the queue holds.
 
 Workers set a background pthread QoS baseline and use owned pthread QoS
 overrides for remote class changes, releasing overrides on change and exit.

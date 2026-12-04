@@ -556,13 +556,36 @@ public struct SwiftPMDriver: Sendable {
     }
   }
 
+  /// The KiOS source tree `request` runs against, when aliasing is on.
+  /// Finding it before asking SwiftPM for a products path keeps a plain
+  /// package outside a KiOS tree from paying for an extra `swift` process.
+  func kiosTree(for request: BuildRequest) -> KiosTree? {
+    guard request.kiosAliasing else { return nil }
+    return KiosTree.locate(from: request.package, config: projectConfig(for: request))
+  }
+
+  /// The environment a KiOS executable needs at run time: its products
+  /// directory for resource bundles and, when the tree has one built, the
+  /// host bridge's dynamic library. Ambient explicit settings win.
+  func kiosRuntimeEnvironment(for request: BuildRequest, products: URL) throws -> [String: String] {
+    guard let tree = kiosTree(for: request) else { return [:] }
+    return try KiosRuntimeEnvironment(kiosTree: tree.url, products: products).variables
+  }
+
   /// Builds and runs the package's executable, streaming output to
   /// `console`. The program inherits the terminal.
   public func run(_ request: BuildRequest, arguments programArguments: [String] = []) async throws {
     try Self.requirePackage(at: request.package)
-    let command = try runCommand(
+    var command = try runCommand(
       for: request, arguments: programArguments,
       kiosModules: try await resolvableKiosModules(for: request))
+    if let tree = kiosTree(for: request) {
+      let products = try await binPath(for: request)
+      let runtime = try KiosRuntimeEnvironment(kiosTree: tree.url, products: products)
+      for (name, value) in runtime.variables {
+        command.environment[name] = value
+      }
+    }
     console(command.display)
     let status = try await ProcessRunner.run(command)
     guard status == 0 else {

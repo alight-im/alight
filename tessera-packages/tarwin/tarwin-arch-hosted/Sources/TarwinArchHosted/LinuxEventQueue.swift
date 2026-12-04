@@ -30,6 +30,11 @@ public final class HostEventQueue: @unchecked Sendable {
   private let lock = NSLock()
   private var next: UInt64 = 1
   private var registrations: [HostEventToken: Registration] = [:]
+  /// The registrations of one descriptor, in registration order. A descriptor
+  /// has at most one read and one write public registration, so event
+  /// dispatch and cancellation inspect only those instead of every
+  /// registration in the queue.
+  private var tokensByFD: [Int32: [HostEventToken]] = [:]
   private var masks: [Int32: UInt32] = [:]
 
   /// Creates an empty queue; descriptor exhaustion is reported to the caller.
@@ -116,7 +121,8 @@ public final class HostEventQueue: @unchecked Sendable {
     var output: [HostEvent] = []
     for event in events.prefix(Int(count)) {
       let fd = Int32(event.user)
-      for (token, entry) in registrations where entry.fd == fd {
+      for token in tokensByFD[fd] ?? [] {
+        guard let entry = registrations[token] else { continue }
         let hangup = event.events & UInt32(THL_EPOLL_ERR | THL_EPOLL_HUP | THL_EPOLL_RDHUP) != 0
         guard event.events & entry.events != 0 || hangup else { continue }
         var data: Int64 = 0
@@ -147,7 +153,7 @@ public final class HostEventQueue: @unchecked Sendable {
   ) throws -> HostEventToken {
     lock.lock()
     defer { lock.unlock() }
-    guard !registrations.values.contains(where: { $0.fd == fd && $0.kind == kind }) else {
+    guard !(tokensByFD[fd] ?? []).contains(where: { registrations[$0]?.kind == kind }) else {
       throw HostError("duplicate registration", code: EEXIST)
     }
     let token = HostEventToken(rawValue: next)
@@ -166,34 +172,45 @@ public final class HostEventQueue: @unchecked Sendable {
       masks[fd] = events
     }
     registrations[token] = Registration(fd: fd, events: events, kind: kind, once: once, ownedFD: ownedFD)
+    tokensByFD[fd, default: []].append(token)
     return token
   }
 
   private func unregisterLocked(_ token: HostEventToken, _ entry: Registration) throws {
-    registrations.removeValue(forKey: token)
     guard masks[entry.fd] != nil else {
+      registrations.removeValue(forKey: token)
+      removeToken(token, fd: entry.fd)
       if entry.ownedFD { close(entry.fd) }
       return
     }
-    let remaining = registrations.values.reduce(UInt32(0)) { partial, other in
-      other.fd == entry.fd ? partial | other.events : partial
+    let remainingTokens = (tokensByFD[entry.fd] ?? []).filter { $0 != token }
+    let remaining = remainingTokens.reduce(UInt32(0)) { partial, other in
+      guard let events = registrations[other]?.events else { return partial }
+      return partial | events
     }
+    // Keep the registration tables unchanged unless the kernel interest was
+    // updated successfully; a failed cancellation may be retried.
     if remaining == 0 {
       if thl_epoll_delete(descriptor, entry.fd) < 0 && errno != ENOENT && errno != EBADF {
-        registrations[token] = entry
         throw HostError("epoll delete", code: errno)
       }
       masks.removeValue(forKey: entry.fd)
-      if entry.ownedFD { close(entry.fd) }
     } else {
       let key = UInt64(UInt(bitPattern: Int(entry.fd)))
       guard thl_epoll_modify(descriptor, entry.fd, remaining, key) == 0 else {
-        registrations[token] = entry
         throw HostError("epoll modify", code: errno)
       }
       masks[entry.fd] = remaining
-      if entry.ownedFD { close(entry.fd) }
     }
+    registrations.removeValue(forKey: token)
+    removeToken(token, fd: entry.fd)
+    if entry.ownedFD { close(entry.fd) }
+  }
+
+  private func removeToken(_ token: HostEventToken, fd: Int32) {
+    guard var tokens = tokensByFD[fd] else { return }
+    tokens.removeAll { $0 == token }
+    if tokens.isEmpty { tokensByFD.removeValue(forKey: fd) } else { tokensByFD[fd] = tokens }
   }
 }
 #endif
