@@ -38,6 +38,81 @@ public enum PlatformSource: Equatable, Sendable {
   case deviceTree, acpi
 }
 
+/// One pin-control state node firmware points at (`pinctrl-0` and the
+/// others). `handle` is the phandle the `PinControl` family resolves to a
+/// state number on its controller; `path` is where the state is described.
+public struct PlatformPinControlState: Equatable, Sendable {
+  public let handle: UInt32
+  public let path: String
+  public init(handle: UInt32, path: String) {
+    self.handle = handle
+    self.path = path
+  }
+}
+
+/// A power-plane or line dependency firmware names for a device. The
+/// controller is always named by its firmware path; the cells are exactly
+/// those firmware put after its phandle, because each controller binding
+/// decides what they mean. The manager resolves them through the platform
+/// service on that controller (DeviceKit.md sections 9.2 and 14.3).
+public enum PlatformDependency: Equatable, Sendable {
+  /// `clocks`; `name` is the entry of `clock-names` at the same position.
+  case clock(controller: String, cells: [UInt32], name: String?)
+  /// A `<supply>-supply` phandle. `supply` is the property's prefix.
+  case regulator(supply: String, node: String, handle: UInt32)
+  /// `resets`; `name` is the entry of `reset-names` at the same position.
+  case reset(controller: String, cells: [UInt32], name: String?)
+  /// `power-domains`.
+  case powerDomain(controller: String, cells: [UInt32])
+  /// `interconnects`; `name` is the entry of `interconnect-names` at the
+  /// same position.
+  case interconnect(controller: String, cells: [UInt32], name: String?)
+  /// A GPIO line (`gpios` or a `<purpose>-gpios` property). The cells carry
+  /// the controller's pin number and flags as its binding defines them.
+  case gpio(controller: String, cells: [UInt32], name: String?)
+  /// One `pinctrl-N` property: every state it lists, in firmware order.
+  case pinControl(position: UInt32, name: String?, states: [PlatformPinControlState])
+
+  private static func hexadecimal(_ value: UInt64, width: Int) -> String {
+    let digits = Array("0123456789abcdef".utf8)
+    var out: [UInt8] = []
+    for shift in stride(from: (width - 1) * 4, through: 0, by: -4) {
+      out.append(digits[Int((value >> UInt64(shift)) & 0xf)])
+    }
+    return String(decoding: out, as: UTF8.self)
+  }
+  private static func hexadecimal(_ word: UInt32) -> String {
+    hexadecimal(UInt64(word), width: 8)
+  }
+  private static func encoded(_ text: String) -> String {
+    text.utf8.map { hexadecimal(UInt64($0), width: 2) }.joined()
+  }
+  private static func encoded(_ cells: [UInt32]) -> String {
+    cells.map { hexadecimal($0) }.joined(separator: "-")
+  }
+
+  /// The exact opaque name a driver passes to `PowerControl` for this
+  /// resource. The controller path (and, for a supply, the regulator path
+  /// and phandle) is hex-encoded UTF-8 and the cells are
+  /// fixed-width hexadecimal joined by `-`, so differently spelled names
+  /// never mean the same resource. A supply's prefix is not part of the
+  /// spelling: it names the consumer's use of the regulator, not the
+  /// regulator. Nil for dependencies
+  /// `PowerControl` has no operation for (DeviceKit.md section 9.2).
+  public var powerControlName: String? {
+    switch self {
+    case .clock(let controller, let cells, _):
+      return "dt.clock.\(Self.encoded(controller)).\(Self.encoded(cells))"
+    case .regulator(_, let node, let handle):
+      return "dt.regulator.\(Self.encoded(node)).\(Self.hexadecimal(handle))"
+    case .reset(let controller, let cells, _):
+      return "dt.reset.\(Self.encoded(controller)).\(Self.encoded(cells))"
+    case .powerDomain, .interconnect, .gpio, .pinControl:
+      return nil
+    }
+  }
+}
+
 public struct PlatformNode: Equatable, Sendable {
   public let source: PlatformSource
   /// The node as it is published to the DeviceKit manager.
@@ -56,6 +131,10 @@ public struct PlatformNode: Equatable, Sendable {
   /// the device's `_DSM`, or `hid-descr-addr`). Nil for any other device,
   /// and for one whose firmware does not say.
   public var hidDescriptorRegister: UInt16? = nil
+  /// The power-plane services and lines firmware says the device uses.
+  /// Empty on ACPI: ACPI power resources are firmware-managed and evaluated
+  /// rather than named by a controller-and-cells reference.
+  public var dependencies: [PlatformDependency] = []
 
   /// The property sets a match dictionary is tried against, most specific
   /// first. A node's `dt.compatible` (or `acpi.cid`) is a list, and a match
@@ -90,6 +169,7 @@ public enum PlatformLimits {
   public static let nodes = 4096
   public static let identities = 32
   public static let resources = 128
+  public static let dependencies = 128
   public static let depth = 64
   public static let pathBytes = 512
   public static let stringBytes = 256

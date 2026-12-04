@@ -150,6 +150,182 @@ final class EnumerationTests: XCTestCase {
     XCTAssertEqual(inventory.nodes(answeringTo: "ns16550a").map(\.path), [serial.path])
   }
 
+  func testDeviceTreePowerDependenciesAreDecodedByTheirControllers() throws {
+    let powerTree = TreeNode(
+      name: "",
+      properties: [
+        ("compatible", TreeNode.strings(["acme,board"])),
+        ("#address-cells", TreeNode.cells([1])), ("#size-cells", TreeNode.cells([1])),
+      ],
+      children: [
+        TreeNode(
+          name: "soc",
+          properties: [
+            ("compatible", TreeNode.strings(["simple-bus"])),
+            ("#address-cells", TreeNode.cells([1])), ("#size-cells", TreeNode.cells([1])),
+          ],
+          children: [
+            TreeNode(
+              name: "clock-controller",
+              properties: [
+                ("compatible", TreeNode.strings(["acme,clock"])), ("phandle", TreeNode.cells([20])),
+                ("#clock-cells", TreeNode.cells([1])),
+              ]),
+            TreeNode(
+              name: "fixed-clock",
+              properties: [
+                ("compatible", TreeNode.strings(["fixed-clock"])), ("phandle", TreeNode.cells([29])),
+                ("#clock-cells", TreeNode.cells([0])),
+              ]),
+            TreeNode(
+              name: "reset-controller",
+              properties: [
+                ("compatible", TreeNode.strings(["acme,reset"])), ("phandle", TreeNode.cells([21])),
+                ("#reset-cells", TreeNode.cells([1])),
+              ]),
+            TreeNode(
+              name: "power-controller",
+              properties: [
+                ("compatible", TreeNode.strings(["acme,power"])), ("phandle", TreeNode.cells([22])),
+                ("#power-domain-cells", TreeNode.cells([1])),
+              ]),
+            TreeNode(
+              name: "interconnect-controller",
+              properties: [
+                ("compatible", TreeNode.strings(["acme,interconnect"])),
+                ("phandle", TreeNode.cells([23])), ("#interconnect-cells", TreeNode.cells([2])),
+              ]),
+            TreeNode(
+              name: "gpio-controller",
+              properties: [
+                ("compatible", TreeNode.strings(["acme,gpio"])), ("phandle", TreeNode.cells([24])),
+                ("#gpio-cells", TreeNode.cells([2])),
+              ]),
+            TreeNode(
+              name: "pin-controller",
+              properties: [
+                ("compatible", TreeNode.strings(["acme,pinctrl"])), ("phandle", TreeNode.cells([25])),
+              ],
+              children: [
+                TreeNode(name: "state-default", properties: [("phandle", TreeNode.cells([26]))]),
+                TreeNode(name: "state-sleep", properties: [("phandle", TreeNode.cells([27]))]),
+              ]),
+            TreeNode(
+              name: "regulator-vdd",
+              properties: [
+                ("compatible", TreeNode.strings(["acme,regulator"])), ("phandle", TreeNode.cells([28])),
+              ]),
+            TreeNode(
+              name: "device",
+              properties: [
+                ("compatible", TreeNode.strings(["acme,device"])),
+                ("clocks", TreeNode.cells([20, 3, 29])),
+                ("clock-names", TreeNode.strings(["core", "bus"])),
+                ("resets", TreeNode.cells([21, 2])), ("reset-names", TreeNode.strings(["main"])),
+                ("power-domains", TreeNode.cells([22, 1])),
+                ("interconnects", TreeNode.cells([23, 5, 100])),
+                ("interconnect-names", TreeNode.strings(["memory"])),
+                ("gpios", TreeNode.cells([24, 9, 1])), ("gpio-names", TreeNode.strings(["enable"])),
+                ("reset-gpios", TreeNode.cells([24, 10, 0])),
+                ("vdd-supply", TreeNode.cells([28])),
+                ("pinctrl-0", TreeNode.cells([26, 27])), ("pinctrl-1", TreeNode.cells([27])),
+                ("pinctrl-names", TreeNode.strings(["default", "sleep"])),
+              ]),
+          ])
+      ])
+    let inventory = try platformInventory(.deviceTree(powerTree.flattened())).get()
+    let device = try XCTUnwrap(inventory.node(at: "/soc/device"))
+    XCTAssertEqual(
+      device.dependencies,
+      [
+        .clock(controller: "/soc/clock-controller", cells: [3], name: "core"),
+        .clock(controller: "/soc/fixed-clock", cells: [], name: "bus"),
+        .reset(controller: "/soc/reset-controller", cells: [2], name: "main"),
+        .powerDomain(controller: "/soc/power-controller", cells: [1]),
+        .interconnect(controller: "/soc/interconnect-controller", cells: [5, 100], name: "memory"),
+        .gpio(controller: "/soc/gpio-controller", cells: [9, 1], name: "enable"),
+        .gpio(controller: "/soc/gpio-controller", cells: [10, 0], name: "reset"),
+        .regulator(supply: "vdd", node: "/soc/regulator-vdd", handle: 28),
+        .pinControl(
+          position: 0, name: "default",
+          states: [
+            PlatformPinControlState(handle: 26, path: "/soc/pin-controller/state-default"),
+            PlatformPinControlState(handle: 27, path: "/soc/pin-controller/state-sleep"),
+          ]),
+        .pinControl(
+          position: 1, name: "sleep",
+          states: [PlatformPinControlState(handle: 27, path: "/soc/pin-controller/state-sleep")]),
+      ])
+    // Clocks, resets and supplies have one exact `PowerControl` spelling;
+    // everything else is evidence for ordering, pins and lines rather than
+    // a `PowerControl` operation.
+    let powerNames = device.dependencies.compactMap(\.powerControlName)
+    XCTAssertEqual(powerNames.count, 4)
+    XCTAssertEqual(Set(powerNames).count, powerNames.count)
+    XCTAssertFalse(powerNames.contains(where: \.isEmpty))
+    XCTAssertEqual(
+      device.dependencies[0].powerControlName,
+      "dt.clock.2f736f632f636c6f636b2d636f6e74726f6c6c6572.00000003")
+    XCTAssertEqual(device.dependencies.compactMap(\.powerControlName), powerNames)
+    XCTAssertNotEqual(
+      PlatformDependency.clock(controller: "/soc/clock-controller", cells: [4], name: "core")
+        .powerControlName,
+      device.dependencies[0].powerControlName)
+    XCTAssertEqual(
+      PlatformDependency.regulator(supply: "vdd", node: "/soc/regulator-vdd", handle: 28)
+        .powerControlName,
+      PlatformDependency.regulator(supply: "vcc", node: "/soc/regulator-vdd", handle: 28)
+        .powerControlName)
+    XCTAssertEqual(inventory.node(at: "/soc/clock-controller")?.dependencies, [])
+  }
+
+  func testDeviceTreeDependencyReferencesDoNotFollowUnresolvedHandles() throws {
+    let tree = TreeNode(
+      name: "",
+      properties: [("#address-cells", TreeNode.cells([1])), ("#size-cells", TreeNode.cells([1]))],
+      children: [
+        TreeNode(
+          name: "soc",
+          properties: [("compatible", TreeNode.strings(["simple-bus"]))],
+          children: [
+            TreeNode(
+              name: "clock-controller",
+              properties: [
+                ("compatible", TreeNode.strings(["acme,clock"])), ("phandle", TreeNode.cells([20])),
+                ("#clock-cells", TreeNode.cells([1])),
+              ]),
+            TreeNode(
+              name: "first-duplicate",
+              properties: [
+                ("compatible", TreeNode.strings(["fixed-clock"])), ("phandle", TreeNode.cells([21])),
+                ("#clock-cells", TreeNode.cells([0])),
+              ]),
+            TreeNode(
+              name: "second-duplicate",
+              properties: [
+                ("compatible", TreeNode.strings(["fixed-clock"])), ("phandle", TreeNode.cells([21])),
+                ("#clock-cells", TreeNode.cells([0])),
+              ]),
+            TreeNode(
+              name: "device",
+              properties: [
+                ("compatible", TreeNode.strings(["acme,device"])),
+                ("clocks", TreeNode.cells([20, 3, 21, 20, 4])),
+                ("clock-names", TreeNode.strings(["core", "ambiguous", "after"])),
+                ("resets", TreeNode.cells([20, 1])), ("vdd-supply", TreeNode.cells([99])),
+              ]),
+          ])
+      ])
+    let inventory = try platformInventory(.deviceTree(tree.flattened())).get()
+    // The first entry is whole. The duplicate phandle after it singles out
+    // no controller, so the list ends there: the valid handle behind it is
+    // not trusted either, and reset or supply references without their
+    // targets decode to nothing.
+    XCTAssertEqual(
+      inventory.node(at: "/soc/device")?.dependencies,
+      [.clock(controller: "/soc/clock-controller", cells: [3], name: "core")])
+  }
+
   func testBrokenDeviceTreesAreRefusedWhole() {
     let good = tree().flattened()
     XCTAssertNotNil(try? deviceTreePlatformNodes(good).get())

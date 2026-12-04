@@ -970,6 +970,12 @@ let hostSuiteEntries: [HostSuiteEntry] = [
     additionalSuites: ["platform"],
     requirements: [.qemu]),
   HostSuiteEntry(
+    script: "probe.x64.five-level-paging", suite: "memory",
+    path: "tarwin-arch-x64/tests/FiveLevelPagingProbe/run.sh",
+    relatedCases: ["memory.large-pages"],
+    additionalSuites: ["platform"],
+    requirements: [.qemu]),
+  HostSuiteEntry(
     script: "probe.x64.memory-routines", suite: "platform",
     path: "tarwin-arch-x64/tests/MemoryRoutinesProbe/run.sh",
     relatedCases: ["train.kernel-profile"],
