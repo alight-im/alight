@@ -285,7 +285,9 @@ private func stageMediaTree(
     guard !FileManager.default.fileExists(atPath: finalRoot.path) else {
       throw TrainRecoveryMediaError.outputConflict(output)
     }
-    try FileManager.default.moveItem(at: staging, to: finalRoot)
+    guard moveAtomicTreeIntoPlace(staging: staging, final: finalRoot) else {
+      throw TrainRecoveryMediaError.unwritable(output)
+    }
     moved = true
   } catch let error as TrainRecoveryMediaError {
     throw error

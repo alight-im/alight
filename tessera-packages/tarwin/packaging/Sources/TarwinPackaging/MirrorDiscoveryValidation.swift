@@ -346,7 +346,7 @@ func validateTrainMirrorDiscovery(
   let extraction = FileManager.default.temporaryDirectory
     .appendingPathComponent(UUID().uuidString, isDirectory: true)
   defer { try? FileManager.default.removeItem(at: extraction) }
-  let contents = try extractTrainPackage(path: package, directory: extraction.path)
+  let contents = try extractTrainPackage(path: package, directory: extraction.path, durable: false)
   let report = try validateTrainPublication(
     directory: extraction, authority: authority, securityFloor: securityFloor)
   try checkArchiveHeader(contents: contents, report: report)
@@ -377,7 +377,7 @@ public func validateTrainMirrorDiscovery(
   let extraction = FileManager.default.temporaryDirectory
     .appendingPathComponent(UUID().uuidString, isDirectory: true)
   defer { try? FileManager.default.removeItem(at: extraction) }
-  let contents = try extractTrainPackage(path: package, directory: extraction.path)
+  let contents = try extractTrainPackage(path: package, directory: extraction.path, durable: false)
   let report = try validateTrainExtraction(extraction: extraction, options: options)
   try checkArchiveHeader(contents: contents, report: report)
   return try validateExtractedMirrorDiscovery(

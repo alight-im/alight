@@ -674,6 +674,17 @@ public func verifyTrainPackage(path: String) throws -> TrainPackageContents {
 /// every object is complete.
 @discardableResult
 public func extractTrainPackage(path: String, directory: String) throws -> TrainPackageContents {
+  try extractTrainPackage(path: path, directory: directory, durable: true)
+}
+
+/// Extract an archive, choosing whether the output boundary itself needs the
+/// package's power-cut durability barrier. Validation scratch extractions and
+/// objects inside a larger staging tree do not: the former never become an
+/// output and the latter are synchronized at their outer publication boundary.
+@discardableResult
+func extractTrainPackage(
+  path: String, directory: String, durable: Bool
+) throws -> TrainPackageContents {
   let contents = try verifyTrainPackage(path: path)
   let root = URL(fileURLWithPath: directory, isDirectory: true)
   guard !FileManager.default.fileExists(atPath: root.path) else {
@@ -734,8 +745,14 @@ public func extractTrainPackage(path: String, directory: String) throws -> Train
       throw TrainPackageArchiveError.unwritable(entry.path)
     }
   }
-  do { try FileManager.default.moveItem(at: stagingRoot, to: root) }
-  catch { throw TrainPackageArchiveError.unwritable(directory) }
+  if durable {
+    guard moveAtomicTreeIntoPlace(staging: stagingRoot, final: root) else {
+      throw TrainPackageArchiveError.unwritable(directory)
+    }
+  } else {
+    do { try FileManager.default.moveItem(at: stagingRoot, to: root) }
+    catch { throw TrainPackageArchiveError.unwritable(directory) }
+  }
   moved = true
   return contents
 }

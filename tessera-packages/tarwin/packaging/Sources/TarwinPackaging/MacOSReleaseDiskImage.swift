@@ -435,8 +435,9 @@ private func writeMacOSReleaseDiskImage(
   guard !FileManager.default.fileExists(atPath: finalImage.path) else {
     throw MacOSReleaseDiskImageError.outputConflict(output)
   }
-  do { try FileManager.default.moveItem(at: staging, to: finalImage) }
-  catch { throw MacOSReleaseDiskImageError.unwritable(output) }
+  guard moveAtomicOutputIntoPlace(staging: staging, final: finalImage) else {
+    throw MacOSReleaseDiskImageError.unwritable(output)
+  }
   moved = true
   return imageBytes
 }
