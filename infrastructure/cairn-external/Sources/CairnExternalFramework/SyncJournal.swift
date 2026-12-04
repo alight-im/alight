@@ -30,6 +30,7 @@ struct SyncJournal: Sendable {
   private let root: URL
   private let directory: URL
   private var entryCount = 0
+  var filledDirectories: Set<String> = []
 
   private static func location(_ state: WorkspaceState, store: LocalStore) -> URL {
     store.workspacesDirectory.appendingPathComponent("\(state.id).sync", isDirectory: true)

@@ -91,7 +91,7 @@ extension Workspace {
           continue
         }
         for file in files {
-          try journal.createDirectory(parent(file.path))
+          try await fillSyncDirectory(parent(file.path), state: st, at: main, journal: &journal)
           try journal.recordFile(file.path)
           try writeThrough(diskPath(st.filesRootURL, file.path), file.content)
         }
@@ -107,6 +107,32 @@ extension Workspace {
       }
     }
     return answers
+  }
+
+  /// Carrying into a previously unfilled tree must publish that directory
+  /// with its siblings. Otherwise status cannot discover the carried edit
+  /// below an ancestor's unfilled marker, even though its bytes are on disk.
+  private func fillSyncDirectory(
+    _ path: String, state: WorkspaceState, at sequence: UInt64, journal: inout SyncJournal
+  ) async throws {
+    let components = path.split(separator: "/")
+    for depth in 0...components.count {
+      let folder = components.prefix(depth).joined(separator: "/")
+      guard !state.populated.contains(folder), !journal.filledDirectories.contains(folder) else { continue }
+      let full = diskPath(state.filesRootURL, folder)
+      try journal.createDirectory(folder)
+      let entries = try await withLinkTargets(view.list(api: api, at: sequence, directory: folder))
+      var missing: [ViewEntry] = []
+      for entry in entries {
+        let relative = join(folder, entry.name)
+        if try FileStat.lookup(diskPath(state.filesRootURL, relative)) == nil {
+          try journal.recordFile(relative)
+          missing.append(entry)
+        }
+      }
+      try await platform.createPlaceholders(in: full, entries: missing)
+      journal.filledDirectories.insert(folder)
+    }
   }
 
   private enum MoveProposal: Sendable {

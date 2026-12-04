@@ -2997,6 +2997,7 @@ public actor Workspace {
     try Task.checkCancellation()
     try await update { state in
       state.base = main
+      state.populated.formUnion(journal.filledDirectories)
       for folder in gone {
         state.populated.remove(folder)
       }
