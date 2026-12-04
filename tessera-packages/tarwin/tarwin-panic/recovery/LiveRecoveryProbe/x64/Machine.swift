@@ -1,7 +1,7 @@
 import TarwinPanicRecovery
 
 // QEMU's q35 machine, x64: RAM from 0, the first serial port a 16550A at
-// the ports 0x3f8 to 0x3fd on an 1.8432 MHz clock, and the chipset's reset
+// the ports 0x3f8 to 0x3fd on a 1.8432 MHz clock, and the chipset's reset
 // control for the reset. The machine has one serial port and it is the
 // link, so the probe has no output of its own.
 
@@ -10,11 +10,11 @@ import TarwinPanicRecovery
 // pointer.
 var machineRAMBase: UInt { 0x100_0000 }
 
-/// The RAM the composition may read as physical memory: the gigabyte the
-/// machine has, low memory and the legacy hole included. Nothing the probe
-/// is asked for lies in either.
+/// The RAM the composition may read as physical memory. A q35 machine
+/// given 1 GiB has RAM from 0 to 1 GiB, so the range from the 16 MiB
+/// layout origin to the machine's end is 1 GiB less those 16 MiB.
 var machineMemoryBase: UInt { machineRAMBase }
-var machineMemoryBytes: UInt { 0x4000_0000 }
+var machineMemoryBytes: UInt { 0x3f00_0000 }
 
 @_extern(c, "probe_read8")
 func probeRead8(_ address: UInt) -> UInt8

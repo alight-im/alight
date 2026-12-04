@@ -36,7 +36,7 @@ final class VirtFaultDirectorTests: XCTestCase {
   ) -> VirtFaultRequest {
     VirtFaultRequest(
       consumer: consumer ?? self.consumer, address: address, access: access, origin: .user,
-      cause: .translation, userBits: 47, pageSize: 4096)
+      cause: .translation, userBits: 47, pageSize: 4096, architecture: .x64)
   }
 
   private func mapping(

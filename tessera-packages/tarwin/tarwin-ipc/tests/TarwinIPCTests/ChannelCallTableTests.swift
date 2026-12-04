@@ -206,7 +206,7 @@ final class ChannelCallTableTests: XCTestCase {
       transaction &+= 1
     }
     let iterations = 2000
-    let batch = 250
+    let batch = 100
     var times: [UInt64] = []
     var failures = 0
     var start = ChannelCallHarness.nanoseconds()

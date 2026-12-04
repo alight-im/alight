@@ -412,7 +412,7 @@ final class RingChannelResponseExecutorTests: XCTestCase {
     let endB = fixture.install(1)
     var executor = makeExecutor(fixture)
     let iterations = 1000
-    let batch = 250
+    let batch = 100
     var batchTimes: [UInt64] = []
     var failures = 0
     var start = nanoseconds()

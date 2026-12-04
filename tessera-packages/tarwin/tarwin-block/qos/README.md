@@ -47,10 +47,13 @@ the one place the class is chosen:
   hardware queue and zone action are rebuilt unchanged; enforcement touches
   only the class. Client stamping takes an explicit optional request: a
   boundary with a no-preference state never mistakes wire padding for a
-  request to lower the work. This keeps integrations from stamping one
-  command and accidentally submitting another, and makes the threadless
-  cases explicit: kernel work keeps the volume link's class, while an
-  unauthenticated threadless client boundary stamps no command at all.
+  request to lower the work.
+- `BlockQosSubmission.issued` and `.stamped` finish that chain at the
+  scheduler: resolving the class and enqueueing the resolved command are
+  one operation, so an integration cannot stamp one command and submit
+  another. The threadless cases are explicit at the same boundary: kernel
+  work keeps the volume link's class, while an unauthenticated threadless
+  client boundary enqueues no command at all.
 - `blockClassIsForeground`, `blockClassIsLow` and
   `blockClassIsBandwidthShared` are the section's class partitions in code:
   UserInitiated and above bypass, Utility and Background are the bypassed

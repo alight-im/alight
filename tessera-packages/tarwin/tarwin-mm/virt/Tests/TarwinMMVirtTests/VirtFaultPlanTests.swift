@@ -1,3 +1,4 @@
+import TarwinMM
 import TarwinMMVirt
 import XCTest
 
@@ -11,7 +12,7 @@ final class VirtFaultPlanTests: XCTestCase {
   ) -> VirtFaultRequest {
     VirtFaultRequest(
       consumer: consumer, address: address, access: access, origin: origin,
-      cause: cause, userBits: 47, pageSize: 4096)
+      cause: cause, userBits: 47, pageSize: 4096, architecture: .x64)
   }
 
   private func mapping(
@@ -180,12 +181,41 @@ final class VirtFaultPlanTests: XCTestCase {
     XCTAssertEqual(exception.kind, .permission)
   }
 
+  func testLargePageEvidenceMustBeAnArchitectureSize() {
+    func lookup(size: UInt64) -> VirtMappingLookup {
+      .mapping(
+        VirtMappingSnapshot(
+          base: 0x20_0000, size: 0x20_0000, readable: true, writable: true,
+          executable: false,
+          backing: VirtBackingSnapshot(identity: backingID, kind: .resident, exclusive: true),
+          largePage: VirtLargePageEvidence(size: size, aligned: true, fullyPopulated: true)))
+    }
+    func plan(
+      architecture: MemoryArchitecture, userBits: UInt8, pageSize: UInt64, size: UInt64
+    ) -> VirtFaultPlan {
+      planVirtFault(
+        VirtFaultRequest(
+          consumer: consumer, address: 0x20_1000, access: .read, origin: .user,
+          cause: .translation, userBits: userBits, pageSize: pageSize,
+          architecture: architecture),
+        lookup: lookup(size: size))
+    }
+    guard case .resolve(let rv64) = plan(
+      architecture: .rv64, userBits: 47, pageSize: 4096, size: 64 * 1024)
+    else { return XCTFail("rv64 Svnapot span expected") }
+    XCTAssertEqual(rv64.publication.largePageSize, 64 * 1024)
+    guard case .resolve(let aarch64) = plan(
+      architecture: .aarch64, userBits: 47, pageSize: 16384, size: 64 * 1024)
+    else { return XCTFail("aarch64 resolution expected") }
+    XCTAssertNil(aarch64.publication.largePageSize)
+  }
+
   func testDeviceRequestMustNameItsExactPageTableBinding() {
     let device = VirtConsumer.devicePageRequest(device: 4, pasid: 8, addressSpace: 9)
     func deviceRequest(binding: VirtDeviceBindingSnapshot?) -> VirtFaultRequest {
       VirtFaultRequest(
         consumer: device, address: 0x1000, access: .read, origin: .device,
-        cause: .translation, userBits: 47, pageSize: 4096, deviceBinding: binding)
+        cause: .translation, userBits: 47, pageSize: 4096, architecture: .x64, deviceBinding: binding)
     }
     XCTAssertFalse(deviceRequest(binding: nil).valid)
     XCTAssertFalse(
@@ -201,7 +231,7 @@ final class VirtFaultPlanTests: XCTestCase {
     let device = VirtConsumer.devicePageRequest(device: 4, pasid: 8, addressSpace: 9)
     let deviceRequest = VirtFaultRequest(
       consumer: device, address: 0x1000, access: .read, origin: .device,
-      cause: .translation, userBits: 47, pageSize: 4096,
+      cause: .translation, userBits: 47, pageSize: 4096, architecture: .x64,
       deviceBinding: VirtDeviceBindingSnapshot(consumer: device, pageTableEpoch: 3))
     let cpuPlan = planVirtFault(request(access: .read), lookup: mapping(kind: .compressed))
     let devicePlan = planVirtFault(deviceRequest, lookup: mapping(kind: .compressed))

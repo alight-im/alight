@@ -34,6 +34,11 @@ final class EdgeWaitQueueTests: XCTestCase {
     return nil
   }
 
+  private func timedTicket(_ result: EdgeWaitTimedPrepareResult) -> EdgeWaitTicket? {
+    if case .queued(let ticket) = result { return ticket }
+    return nil
+  }
+
   func testFalseTwiceQueuesAndWakeFreezesSnapshot() throws {
     let rig = EdgeQueueRig(capacity: 3)
     var samples = 0
@@ -146,6 +151,79 @@ final class EdgeWaitQueueTests: XCTestCase {
     XCTAssertEqual(rig.queue.pointee.prepare(thread: 2, context: 2) { nil }, .full)
   }
 
+  func testTimedAdmissionAlreadyExpiredNeverQueues() {
+    let rig = EdgeQueueRig(capacity: 1)
+    var samples = 0
+    var clocks = 0
+    let result = rig.queue.pointee.prepareTimed(
+      thread: 1, context: 2, deadline: 10,
+      now: {
+        clocks += 1
+        return 10
+      },
+      sample: {
+        samples += 1
+        return nil
+      })
+    XCTAssertEqual(result, .timeout)
+    XCTAssertEqual(samples, 1)
+    XCTAssertEqual(clocks, 1)
+    XCTAssertEqual(rig.queue.pointee.queuedCount(), 0)
+  }
+
+  func testTimedAdmissionDeadlineDuringArmingRetractsPrivately() throws {
+    let rig = EdgeQueueRig(capacity: 1)
+    var clock: UInt64 = 8
+    var clocks = 0
+    let result = rig.queue.pointee.prepareTimed(
+      thread: 1, context: 2, deadline: 10,
+      now: {
+        clocks += 1
+        defer { clock = 10 }
+        return clock
+      },
+      sample: { nil })
+    XCTAssertEqual(result, .timeout)
+    XCTAssertEqual(clocks, 2)
+    XCTAssertEqual(rig.queue.pointee.queuedCount(), 0)
+
+    // The private retraction did not consume the slot permanently or emit a
+    // wake/ready edge; the same storage accepts a later independent wait.
+    let ticket = try XCTUnwrap(timedTicket(rig.queue.pointee.prepareTimed(
+      thread: 1, context: 2, deadline: .max, now: { 10 }, sample: { nil })))
+    XCTAssertEqual(rig.queue.pointee.queuedCount(), 1)
+    XCTAssertEqual(rig.queue.pointee.finish(ticket, as: .cancelled), .ended)
+  }
+
+  func testTimedAdmissionQueuedBeforeDeadlineThenTimeoutIsExactlyOnce() throws {
+    let rig = EdgeQueueRig(capacity: 1)
+    let ticket = try XCTUnwrap(timedTicket(rig.queue.pointee.prepareTimed(
+      thread: 1, context: 2, deadline: 100, now: { 99 }, sample: { nil })))
+    XCTAssertEqual(rig.queue.pointee.queuedCount(), 1)
+    XCTAssertEqual(rig.queue.pointee.finish(ticket, as: .timeout), .ended)
+    XCTAssertEqual(rig.queue.pointee.finish(ticket, as: .cancelled), .stale)
+    XCTAssertEqual(rig.queue.pointee.wake(count: 1) { _ in XCTFail("timed-out waiter must not wake") }, 0)
+  }
+
+  func testSecondSatisfiedSampleWinsOverDeadlineInsideCommit() {
+    let rig = EdgeQueueRig(capacity: 1)
+    var samples = 0
+    var clock: UInt64 = 8
+    let result = rig.queue.pointee.prepareTimed(
+      thread: 1, context: 2, deadline: 10,
+      now: {
+        defer { clock = 10 }
+        return clock
+      },
+      sample: {
+        samples += 1
+        return samples == 1 ? nil : UInt64(0xC0)
+      })
+    XCTAssertEqual(result, .satisfied(0xC0))
+    XCTAssertEqual(samples, 2)
+    XCTAssertEqual(rig.queue.pointee.queuedCount(), 0)
+  }
+
   /// Prepare/wake turnover is a bounded linked-list operation at every
   /// capacity, not a scan of free or completed slots.
   func testPrepareWakeTurnoverBenchmark() {
@@ -159,6 +237,25 @@ final class EdgeWaitQueueTests: XCTestCase {
           { last = ticket }
         }
         XCTAssertNotNil(last)
+        XCTAssertEqual(rig.queue.pointee.wake(count: .max) { _ in }, 256)
+      }
+    }
+  }
+
+  /// Timed admission adds only the two bounded clock samples to the same
+  /// constant-time queue insertion path.
+  func testTimedPrepareWakeTurnoverBenchmark() {
+    let rig = EdgeQueueRig(capacity: 256)
+    measure {
+      for round in 0..<64 {
+        var queued = 0
+        for i in 0..<256 {
+          if case .queued = rig.queue.pointee.prepareTimed(
+            thread: UInt64(i + 1), context: UInt64(round + 1), deadline: .max,
+            now: { 0 }, sample: { nil })
+          { queued += 1 }
+        }
+        XCTAssertEqual(queued, 256)
         XCTAssertEqual(rig.queue.pointee.wake(count: .max) { _ in }, 256)
       }
     }

@@ -16,7 +16,7 @@ public struct VirtFaultTransactionRecord {
   fileprivate var generation: UInt64 = 0
   fileprivate var request = VirtFaultRequest(
     consumer: .cpu(addressSpace: 0), address: 0, access: .read, origin: .user,
-    cause: .translation, userBits: 0, pageSize: 0)
+    cause: .translation, userBits: 0, pageSize: 0, architecture: .x64)
   fileprivate var backing = VirtBackingSnapshot(
     identity: .inactive, kind: .hole, exclusive: false)
   fileprivate var revocation = VirtRevocationScope.none

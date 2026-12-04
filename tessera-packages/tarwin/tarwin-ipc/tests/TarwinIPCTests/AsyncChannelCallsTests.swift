@@ -314,7 +314,7 @@ final class AsyncChannelCallsTests: XCTestCase {
     caller.fixture.request(transaction: 90)
     var provider = AsyncChannelCalls(context: caller)
     let iterations = 20_000
-    let batch = 2_500
+    let batch = 1_000
     var batchTimes: [UInt64] = []
     var failures = 0
     var start = nanoseconds()

@@ -1,0 +1,410 @@
+/// virtio-net feature bits used by the reference model (virtio 1.3 §5.1.3).
+public enum VirtioNetworkFeature {
+  public static let checksum: UInt64 = 1 << 0
+  public static let guestChecksum: UInt64 = 1 << 1
+  public static let mtu: UInt64 = 1 << 3
+  public static let mac: UInt64 = 1 << 5
+  public static let status: UInt64 = 1 << 16
+  public static let controlQueue: UInt64 = 1 << 17
+  public static let controlReceive: UInt64 = 1 << 18
+  public static let controlVLAN: UInt64 = 1 << 19
+  public static let controlReceiveExtra: UInt64 = 1 << 20
+  public static let guestAnnounce: UInt64 = 1 << 21
+  public static let multiQueue: UInt64 = 1 << 22
+  public static let controlMACAddress: UInt64 = 1 << 23
+  public static let speedDuplex: UInt64 = 1 << 63
+}
+
+public enum VirtioNetworkError: Error, Equatable, Sendable {
+  case invalidQueuePair
+  case transmitContainsWritableBuffer
+  case transmitFrameMalformed
+  case transmitGsoUnsupported
+  case transmitChecksumOffsetInvalid
+  case receiveContainsReadableBuffer
+  case receiveBufferTooSmall
+  case receiveBufferNotSingleDescriptor
+  case controlContainsWritableData
+  case controlMissingAck
+  case controlMalformed
+  case lengthDoesNotFitHost
+}
+
+/// The host end of the virtual Ethernet link. Transmit completion means the
+/// frame was consumed by the device, never that an unreliable network delivered it.
+public protocol VirtioNetworkBackend: Sendable {
+  func transmitNetworkFrame(_ frame: [UInt8], queuePair: Int)
+  func networkLinkStatusDidChange(up: Bool)
+}
+
+extension VirtioNetworkBackend {
+  public func networkLinkStatusDidChange(up: Bool) {}
+}
+
+public struct VirtioNetworkRxPacket: Equatable, Sendable {
+  public var frame: [UInt8]
+  public var checksumValid: Bool
+
+  public init(frame: [UInt8], checksumValid: Bool = false) {
+    self.frame = frame
+    self.checksumValid = checksumValid
+  }
+}
+
+/// virtio-net device ID 1. This reference configuration implements modern
+/// 12-byte headers, transmit checksum completion, receive checksum validation
+/// signalling, multi-queue automatic steering, status/announce, MAC/RX/VLAN
+/// filtering and speed/duplex reporting. It deliberately does not offer GSO,
+/// mergeable receive buffers, RSS or notification coalescing; frames needing
+/// segmentation are segmented by the host link before entering this model.
+public struct VirtioNetworkDevice: Equatable, Sendable {
+  public static let deviceID: UInt16 = 1
+
+  public private(set) var state: VirtioDeviceState
+  public private(set) var receiveQueues: [SplitVirtqueue]
+  public private(set) var transmitQueues: [SplitVirtqueue]
+  public private(set) var controlQueue: SplitVirtqueue
+  public private(set) var mac: [UInt8]
+  public private(set) var linkUp: Bool
+  public private(set) var announceRequested: Bool
+  public private(set) var activeQueuePairs: Int
+  public let maximumQueuePairs: Int
+  public let mtu: UInt16
+  public let speed: UInt32
+  public let duplex: UInt8
+
+  public private(set) var promiscuous = false
+  public private(set) var allMulticast = false
+  public private(set) var allUnicast = false
+  public private(set) var noMulticast = false
+  public private(set) var noUnicast = false
+  public private(set) var noBroadcast = false
+  public private(set) var unicastFilter: [[UInt8]] = []
+  public private(set) var multicastFilter: [[UInt8]] = []
+  public private(set) var vlanFilter: Set<UInt16> = []
+  private var pendingReceive: [[VirtioNetworkRxPacket]]
+
+  public init(
+    mac: [UInt8], maximumQueuePairs: Int = 1, mtu: UInt16 = 1500,
+    speed: UInt32 = UInt32.max, duplex: UInt8 = 0xff,
+    commonFeatures: UInt64 = VirtioFeature.ringIndirectDescriptor | VirtioFeature.ringEventIndex
+  ) {
+    precondition(mac.count == 6)
+    precondition(maximumQueuePairs >= 1 && maximumQueuePairs <= 0x8000)
+    var features = commonFeatures | VirtioNetworkFeature.checksum
+      | VirtioNetworkFeature.guestChecksum | VirtioNetworkFeature.mtu
+      | VirtioNetworkFeature.mac | VirtioNetworkFeature.status
+      | VirtioNetworkFeature.controlQueue | VirtioNetworkFeature.controlReceive
+      | VirtioNetworkFeature.controlVLAN | VirtioNetworkFeature.controlReceiveExtra
+      | VirtioNetworkFeature.guestAnnounce | VirtioNetworkFeature.controlMACAddress
+      | VirtioNetworkFeature.speedDuplex
+    if maximumQueuePairs > 1 { features |= VirtioNetworkFeature.multiQueue }
+    state = VirtioDeviceState(offeredFeatures: features)
+    receiveQueues = [SplitVirtqueue](repeating: SplitVirtqueue(), count: maximumQueuePairs)
+    transmitQueues = [SplitVirtqueue](repeating: SplitVirtqueue(), count: maximumQueuePairs)
+    controlQueue = SplitVirtqueue()
+    self.mac = mac
+    linkUp = true
+    announceRequested = false
+    activeQueuePairs = 1
+    self.maximumQueuePairs = maximumQueuePairs
+    self.mtu = mtu
+    self.speed = speed
+    self.duplex = duplex
+    pendingReceive = [[VirtioNetworkRxPacket]](repeating: [], count: maximumQueuePairs)
+  }
+
+  public mutating func reset() {
+    state.reset()
+    for i in receiveQueues.indices { receiveQueues[i].reset() }
+    for i in transmitQueues.indices { transmitQueues[i].reset() }
+    controlQueue.reset()
+    activeQueuePairs = 1
+    promiscuous = false; allMulticast = false; allUnicast = false
+    noMulticast = false; noUnicast = false; noBroadcast = false
+    unicastFilter = []; multicastFilter = []; vlanFilter = []
+    announceRequested = false
+    for i in pendingReceive.indices { pendingReceive[i] = [] }
+  }
+
+  public mutating func writeStatus(_ value: UInt8) throws {
+    if value == 0 { reset() } else { try state.writeStatus(value) }
+  }
+
+  public mutating func selectFeatures(_ selection: UInt64) throws {
+    // Feature dependencies of the implemented control surface are explicit in
+    // virtio. Rejecting them here is more exact than operating a controlq
+    // whose dependent bits cannot be honored.
+    let pairs: [(UInt64, UInt64)] = [
+      (VirtioNetworkFeature.controlReceive, VirtioNetworkFeature.controlQueue),
+      (VirtioNetworkFeature.controlVLAN, VirtioNetworkFeature.controlQueue),
+      (VirtioNetworkFeature.guestAnnounce, VirtioNetworkFeature.controlQueue),
+      (VirtioNetworkFeature.multiQueue, VirtioNetworkFeature.controlQueue),
+      (VirtioNetworkFeature.controlMACAddress, VirtioNetworkFeature.controlQueue),
+    ]
+    for (dependent, required) in pairs where selection & dependent != 0 && selection & required == 0 {
+      throw VirtioDeviceStateError.unofferedFeature
+    }
+    try state.selectFeatures(selection)
+  }
+
+  private var statusBits: UInt16 {
+    (linkUp ? 1 : 0) | (announceRequested ? 2 : 0)
+  }
+
+  public func configurationBytes() -> [UInt8] {
+    var bytes = mac
+    bytes += bytesLE16(statusBits)
+    bytes += bytesLE16(UInt16(maximumQueuePairs))
+    bytes += bytesLE16(mtu)
+    bytes += bytesLE32(speed)
+    bytes.append(duplex)
+    bytes.append(0) // rss_max_key_size: RSS is not offered
+    bytes += bytesLE16(0) // rss_max_indirection_table_length
+    bytes += bytesLE32(0) // supported_hash_types
+    bytes += bytesLE32(0) // supported_tunnel_types
+    return bytes
+  }
+
+  public mutating func setLinkUp(_ up: Bool, backend: (any VirtioNetworkBackend)? = nil) {
+    if linkUp != up {
+      linkUp = up
+      state.configurationChanged()
+      backend?.networkLinkStatusDidChange(up: up)
+    }
+  }
+
+  public mutating func requestAnnounce() {
+    if state.acceptedFeatures & VirtioNetworkFeature.guestAnnounce != 0 {
+      announceRequested = true
+      state.configurationChanged()
+    }
+  }
+
+  private func frameLengthValid(_ count: Int) -> Bool {
+    count >= 14 && count <= Int(mtu) + 18
+  }
+
+  private static func checksumCompleted(_ frame: inout [UInt8], start: Int, offset: Int) -> Bool {
+    guard start >= 0, start <= frame.count, offset >= 0,
+      start + offset >= 0, start + offset + 2 <= frame.count
+    else { return false }
+    var sum: UInt32 = 0
+    var index = start
+    while index + 1 < frame.count {
+      sum += UInt32(frame[index]) << 8 | UInt32(frame[index + 1])
+      index += 2
+    }
+    if index < frame.count { sum += UInt32(frame[index]) << 8 }
+    while sum >> 16 != 0 { sum = (sum & 0xffff) + (sum >> 16) }
+    let value = (~sum) & 0xffff
+    frame[start + offset] = UInt8(value >> 8)
+    frame[start + offset + 1] = UInt8(value & 0xff)
+    return true
+  }
+
+  /// Consume one transmit buffer. The header is exactly the modern 12-byte
+  /// virtio_net_hdr; `num_buffers` is transmit-side reserved and must be zero.
+  @discardableResult
+  public mutating func processTransmit(
+    queuePair: Int, layout: SplitVirtqueueLayout, memory: any VirtioMemory,
+    backend: any VirtioNetworkBackend
+  ) throws -> Bool? {
+    guard queuePair >= 0 && queuePair < activeQueuePairs else {
+      throw VirtioNetworkError.invalidQueuePair
+    }
+    guard let chain = try transmitQueues[queuePair].pop(
+      layout: layout, memory: memory, features: state.acceptedFeatures)
+    else { return nil }
+    guard chain.writableBytes == 0 else {
+      throw VirtioNetworkError.transmitContainsWritableBuffer
+    }
+    let bytes = try gatherReadableBytes(chain, memory: memory)
+    guard bytes.count >= 12 + 14 else { throw VirtioNetworkError.transmitFrameMalformed }
+    let flags = bytes[0]
+    let gsoType = bytes[1]
+    let headerLength = le16(bytes[2..<4])
+    let gsoSize = le16(bytes[4..<6])
+    let checksumStart = le16(bytes[6..<8])
+    let checksumOffset = le16(bytes[8..<10])
+    let numBuffers = le16(bytes[10..<12])
+    guard numBuffers == 0 else { throw VirtioNetworkError.transmitFrameMalformed }
+    guard gsoType == 0 else { throw VirtioNetworkError.transmitGsoUnsupported }
+    var frame = Array(bytes.dropFirst(12))
+    guard frameLengthValid(frame.count) else { throw VirtioNetworkError.transmitFrameMalformed }
+    if flags & 1 != 0 {
+      guard state.acceptedFeatures & VirtioNetworkFeature.checksum != 0 else {
+        throw VirtioNetworkError.transmitFrameMalformed
+      }
+      guard Self.checksumCompleted(
+        &frame, start: Int(checksumStart), offset: Int(checksumOffset))
+      else { throw VirtioNetworkError.transmitChecksumOffsetInvalid }
+    }
+    _ = (headerLength, gsoSize) // Hint-only when no segmentation offload is offered.
+    backend.transmitNetworkFrame(frame, queuePair: queuePair)
+    return try transmitQueues[queuePair].complete(
+      chain, bytesWritten: 0, layout: layout, memory: memory,
+      features: state.acceptedFeatures)
+  }
+
+  private static func isBroadcast(_ mac: [UInt8]) -> Bool { mac.allSatisfy { $0 == 0xff } }
+  private static func isMulticast(_ mac: [UInt8]) -> Bool { !isBroadcast(mac) && mac[0] & 1 != 0 }
+
+  /// The control filtering rules are best-effort in virtio. This reference
+  /// device implements them exactly rather than flooding the guest.
+  public func acceptsForReceive(_ frame: [UInt8], vlan explicitVLAN: UInt16? = nil) -> Bool {
+    guard frame.count >= 14 else { return false }
+    var vlan = explicitVLAN
+    if vlan == nil, frame.count >= 18, frame[12] == 0x81, frame[13] == 0x00 {
+      vlan = UInt16(frame[14]) << 8 | UInt16(frame[15])
+    }
+    if let vlan {
+      if state.acceptedFeatures & VirtioNetworkFeature.controlVLAN != 0,
+        !vlanFilter.contains(vlan & 0x0fff)
+      { return false }
+    }
+    if promiscuous { return true }
+    let destination = Array(frame[0..<6])
+    let broadcast = Self.isBroadcast(destination)
+    let multicast = Self.isMulticast(destination)
+    if broadcast && noBroadcast { return false }
+    if multicast && noMulticast { return false }
+    if !multicast && !broadcast && noUnicast { return false }
+    if broadcast { return true }
+    if multicast {
+      return allMulticast || multicastFilter.contains(destination)
+    }
+    return allUnicast || destination == mac || unicastFilter.contains(destination)
+  }
+
+  /// Enqueue a host frame for an automatic-steering queue pair. Packets the
+  /// active filters reject are consumed by the virtual link and never become
+  /// device-visible receive work.
+  public mutating func enqueueReceive(_ packet: VirtioNetworkRxPacket, queuePair: Int, vlan: UInt16? = nil) {
+    guard queuePair >= 0 && queuePair < activeQueuePairs,
+      frameLengthValid(packet.frame.count), acceptsForReceive(packet.frame, vlan: vlan)
+    else { return }
+    pendingReceive[queuePair].append(packet)
+  }
+
+  /// Fill one receive buffer. Because mergeable receive buffers are not
+  /// offered, virtio requires the device to use exactly one descriptor and to
+  /// write num_buffers=1.
+  @discardableResult
+  public mutating func processReceive(
+    queuePair: Int, layout: SplitVirtqueueLayout, memory: any VirtioMemory
+  ) throws -> Bool? {
+    guard queuePair >= 0 && queuePair < activeQueuePairs else {
+      throw VirtioNetworkError.invalidQueuePair
+    }
+    guard !pendingReceive[queuePair].isEmpty else { return nil }
+    guard let chain = try receiveQueues[queuePair].pop(
+      layout: layout, memory: memory, features: state.acceptedFeatures)
+    else { return nil }
+    guard chain.readableBytes == 0 else {
+      throw VirtioNetworkError.receiveContainsReadableBuffer
+    }
+    guard chain.segments.count == 1 else {
+      throw VirtioNetworkError.receiveBufferNotSingleDescriptor
+    }
+    let packet = pendingReceive[queuePair].removeFirst()
+    let needed = 12 + packet.frame.count
+    guard UInt64(needed) <= chain.writableBytes else {
+      throw VirtioNetworkError.receiveBufferTooSmall
+    }
+    var header = [UInt8](repeating: 0, count: 12)
+    if packet.checksumValid,
+      state.acceptedFeatures & VirtioNetworkFeature.guestChecksum != 0
+    { header[0] = 0x02 } // VIRTIO_NET_HDR_F_DATA_VALID
+    header[10] = 1
+    try writeWritableBytes(header + packet.frame, at: 0, into: chain, memory: memory)
+    return try receiveQueues[queuePair].complete(
+      chain, bytesWritten: UInt64(needed), layout: layout, memory: memory,
+      features: state.acceptedFeatures)
+  }
+
+  private func controlBoolean(_ data: [UInt8]) -> Bool? {
+    data.count == 1 && data[0] <= 1 ? data[0] == 1 : nil
+  }
+
+  /// Consume one controlq command. The command-specific data is the readable
+  /// stream after class/command; the final writable byte is the ack.
+  @discardableResult
+  public mutating func processControl(
+    layout: SplitVirtqueueLayout, memory: any VirtioMemory
+  ) throws -> Bool? {
+    guard state.acceptedFeatures & VirtioNetworkFeature.controlQueue != 0 else { return nil }
+    guard let chain = try controlQueue.pop(
+      layout: layout, memory: memory, features: state.acceptedFeatures)
+    else { return nil }
+    guard chain.writableBytes >= 1 else { throw VirtioNetworkError.controlMissingAck }
+    let bytes = try gatherReadableBytes(chain, memory: memory)
+    guard bytes.count >= 2 else { throw VirtioNetworkError.controlMalformed }
+    let cls = bytes[0], command = bytes[1]
+    let data = Array(bytes.dropFirst(2))
+    var ack: UInt8 = 1
+
+    switch (cls, command) {
+    case (0, 0), (0, 1):
+      guard state.acceptedFeatures & VirtioNetworkFeature.controlReceive != 0,
+        let value = controlBoolean(data) else { break }
+      if command == 0 { promiscuous = value } else { allMulticast = value }
+      ack = 0
+    case (0, 2), (0, 3), (0, 4), (0, 5):
+      guard state.acceptedFeatures & VirtioNetworkFeature.controlReceiveExtra != 0,
+        let value = controlBoolean(data) else { break }
+      if command == 2 { allUnicast = value }
+      else if command == 3 { noMulticast = value }
+      else if command == 4 { noUnicast = value }
+      else { noBroadcast = value }
+      ack = 0
+    case (1, 0):
+      guard state.acceptedFeatures & VirtioNetworkFeature.controlReceive != 0,
+        data.count >= 4 else { break }
+      let unicastCount = Int(le32(data[0..<4]))
+      let unicastEnd = 4 + unicastCount * 6
+      guard unicastCount <= (data.count - 4) / 6, data.count >= unicastEnd + 4 else { break }
+      let multicastCount = Int(le32(data[unicastEnd..<(unicastEnd + 4)]))
+      guard multicastCount == (data.count - unicastEnd - 4) / 6,
+        data.count == unicastEnd + 4 + multicastCount * 6 else { break }
+      unicastFilter = (0..<unicastCount).map { Array(data[(4 + $0 * 6)..<(10 + $0 * 6)]) }
+      multicastFilter = (0..<multicastCount).map {
+        let base = unicastEnd + 4 + $0 * 6
+        return Array(data[base..<(base + 6)])
+      }
+      ack = 0
+    case (1, 1):
+      guard state.acceptedFeatures & VirtioNetworkFeature.controlMACAddress != 0,
+        data.count == 6 else { break }
+      mac = data
+      state.configurationChanged()
+      ack = 0
+    case (2, 0), (2, 1):
+      guard state.acceptedFeatures & VirtioNetworkFeature.controlVLAN != 0,
+        data.count == 2 else { break }
+      let vlan = le16(data[0..<2]) & 0x0fff
+      if command == 0 { vlanFilter.insert(vlan) } else { vlanFilter.remove(vlan) }
+      ack = 0
+    case (3, 0):
+      guard state.acceptedFeatures & VirtioNetworkFeature.guestAnnounce != 0,
+        data.isEmpty else { break }
+      announceRequested = false
+      state.configurationChanged()
+      ack = 0
+    case (4, 0):
+      guard state.acceptedFeatures & VirtioNetworkFeature.multiQueue != 0,
+        data.count == 2 else { break }
+      let pairs = Int(le16(data[0..<2]))
+      guard pairs >= 1 && pairs <= maximumQueuePairs else { break }
+      activeQueuePairs = pairs
+      ack = 0
+    default:
+      ack = 1
+    }
+
+    try writeWritableBytes([ack], at: 0, into: chain, memory: memory)
+    return try controlQueue.complete(
+      chain, bytesWritten: 1, layout: layout, memory: memory,
+      features: state.acceptedFeatures)
+  }
+}
