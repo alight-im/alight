@@ -145,7 +145,12 @@ anti-rollback refuses an older set, recovery is selected by request or key,
 and tarboot stops when nothing bootable remains. `slot-scenarios.sh` runs
 tarboot's own machine scenarios for those rules end to end and checks the
 console plus the protected slot variable and anti-rollback counter after
-each boot:
+each boot. It then runs the section 6.3 slot-binding machine scenario: the
+correctly signed slot-B set is presented as slot A (a valid signature and
+security version naming the wrong slot) while slot B keeps the same set.
+Slot A must spend all three tries on the mismatch, fall back once, enter
+the valid B set and leave the protected state spent exactly as the fallback
+rules require:
 
     bash ./slot-scenarios.sh soc aarch64 <work>     # raw payload chain
     bash ./slot-scenarios.sh soc rv64 <work>        # raw payload chain after SBI

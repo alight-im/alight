@@ -40,6 +40,16 @@ public struct ACPITimeAlarmClock: RealTimeClock {
     public static let wakeOnDC = Capabilities(rawValue: 1 << 1)
     public static let realTime = Capabilities(rawValue: 1 << 2)
     public static let milliseconds = Capabilities(rawValue: 1 << 3)
+    /// `_GWS` keeps meaningfully reporting an expiration while the machine
+    /// is in S4 or S5.
+    public static let expiredStatusValidInS4OrS5 = Capabilities(rawValue: 1 << 4)
+    public static let acWakeFromS4 = Capabilities(rawValue: 1 << 5)
+    public static let acWakeFromS5 = Capabilities(rawValue: 1 << 6)
+    public static let dcWakeFromS4 = Capabilities(rawValue: 1 << 7)
+    public static let dcWakeFromS5 = Capabilities(rawValue: 1 << 8)
+    /// Every capability ACPI 6.4 defines. Reserved bits are not hardware
+    /// facts this train understands and are never published.
+    public static let defined = Capabilities(rawValue: 0x1ff)
   }
 
   enum Timer: UInt64, CaseIterable {

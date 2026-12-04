@@ -26,9 +26,10 @@ final class ConnectionTableBenchmarkTests: XCTestCase {
     return TcpConnection(path: path, initialSequence: 1000, receiveBytes: 64, retries: 1)!
   }
 
-  private func tuple(port: UInt16) -> TcpTuple {
-    TcpTuple(
-      local: [192, 0, 2, 2], remote: [192, 0, 2, 1], localPort: 80, remotePort: port)
+  private func flow(port: UInt16) -> TcpFlow {
+    TcpFlow(
+      local: NetAddress([192, 0, 2, 2])!, remote: NetAddress([192, 0, 2, 1])!,
+      localPort: 80, remotePort: port)
   }
 
   private static func checkScale(
@@ -47,7 +48,7 @@ final class ConnectionTableBenchmarkTests: XCTestCase {
       file: file, line: line)
   }
 
-  func testTupleLookupCostDoesNotGrowWithConnectionCount() {
+  func testInlineFlowLookupCostDoesNotGrowWithConnectionCount() {
     let capacity = 512
     let table = ConnectionTable(capacity: capacity)
     let lookups = 20_000
@@ -60,11 +61,11 @@ final class ConnectionTableBenchmarkTests: XCTestCase {
       }
     }
     func measure() -> UInt64 {
-      let tuples = (0..<64).map { tuple(port: UInt16(20_000 + $0)) }
+      let flows = (0..<64).map { flow(port: UInt16(20_000 + $0)) }
       var checksum: UInt64 = 0
       let start = Self.nanoseconds()
       for iteration in 0..<lookups {
-        guard let id = table.find(tuples[iteration % tuples.count]) else {
+        guard let id = table.find(flows[iteration % flows.count]) else {
           failures += 1
           continue
         }
@@ -79,7 +80,7 @@ final class ConnectionTableBenchmarkTests: XCTestCase {
     populate(from: 128, to: 512)
     let dense = measure()
     XCTAssertEqual(failures, 0)
-    Self.checkScale(sparse, dense, operations: lookups, "connection tuple lookup")
+    Self.checkScale(sparse, dense, operations: lookups, "connection inline-flow lookup")
   }
 
   func testInsertRemoveRecyclingCostDoesNotGrowAtCapacity() {
@@ -90,7 +91,7 @@ final class ConnectionTableBenchmarkTests: XCTestCase {
       let port = UInt16(30_000 + index)
       if table.insert(connection(port: port)) == nil { failures += 1 }
     }
-    guard var current = table.find(tuple(port: UInt16(30_000 + capacity - 1))) else {
+    guard var current = table.find(flow(port: UInt16(30_000 + capacity - 1))) else {
       return XCTFail("benchmark connection was not indexed")
     }
 

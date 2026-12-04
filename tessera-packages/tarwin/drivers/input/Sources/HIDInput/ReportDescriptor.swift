@@ -155,6 +155,7 @@ public enum HIDDescriptorError: Error, Equatable, Sendable {
   case tooManyUsages
   case mainItemOutsideApplication
   case unbalancedDelimiter
+  case invalidDelimiter
   case noReports
 }
 
@@ -214,6 +215,7 @@ public struct HIDReportDescriptor: Equatable, Sendable {
     var maximum: HIDUsage?
     var range: (HIDUsage, HIDUsage)?
     var delimiterDepth = 0
+    var sawDelimiter = false
     var inFirstAlternative = false
     var alternativeSeen = false
   }
@@ -281,6 +283,11 @@ public struct HIDReportDescriptor: Equatable, Sendable {
           if bitLengths[key] == nil { order.append(key) }
           bitLengths[key] = offset + span
           if count != 0, bitSize != 0 {
+            // Delimiters name aliases of one variable control. The class
+            // definition forbids them on array items, whose usages already
+            // name independent controls.
+            guard !locals.sawDelimiter || flags.contains(.variable) || flags.contains(.constant)
+            else { throw .invalidDelimiter }
             let minimum = globals.logicalMinimum
             var maximum = globals.logicalMaximum
             if !flags.contains(.constant) {
@@ -323,10 +330,13 @@ public struct HIDReportDescriptor: Equatable, Sendable {
           let rawKind = UInt8(truncatingIfNeeded: raw)
           guard rawKind <= 0x06 || rawKind >= 0x80 else { throw .reservedItem }
           // Data lives inside an application collection; anything else at the
-          // top level is not a device the input service can name.
+          // top level is not a device the input service can name. Aliases are
+          // not defined for an application collection's usage.
           guard !open.isEmpty || rawKind == HIDCollection.Kind.application.rawValue else {
             throw .mainItemOutsideApplication
           }
+          guard rawKind != HIDCollection.Kind.application.rawValue || !locals.sawDelimiter
+          else { throw .invalidDelimiter }
           collections.append(
             HIDCollection(
               rawKind: rawKind,
@@ -408,6 +418,7 @@ public struct HIDReportDescriptor: Equatable, Sendable {
           case 1:
             guard locals.delimiterDepth == 0 else { throw .unbalancedDelimiter }
             locals.delimiterDepth = 1
+            locals.sawDelimiter = true
             locals.inFirstAlternative = !locals.alternativeSeen
             locals.alternativeSeen = true
           case 0:
@@ -426,6 +437,7 @@ public struct HIDReportDescriptor: Equatable, Sendable {
       }
     }
     guard open.isEmpty else { throw .unbalancedCollection }
+    guard locals.delimiterDepth == 0 else { throw .unbalancedDelimiter }
     guard !order.isEmpty else { throw .noReports }
     self.fields = fields
     self.collections = collections

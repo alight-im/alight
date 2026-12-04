@@ -162,6 +162,18 @@ final class ReportDescriptorTests: XCTestCase {
     XCTAssertEqual(
       refusal(open + [UInt8](repeating: 0, count: 0) + Array(repeating: [0xa1, 0x00], count: 64).flatMap { $0 }),
       .collectionTooDeep)
+    // Delimiters alias one variable control; they are not usages of an
+    // application collection or independent array elements.
+    XCTAssertEqual(
+      refusal([0x05, 0x01, 0xa9, 0x01, 0x09, 0x02, 0xa9, 0x00, 0xa1, 0x01] + field + [0xc0]),
+      .invalidDelimiter)
+    XCTAssertEqual(
+      refusal(
+        open + [0xa9, 0x01, 0x19, 0x01, 0x29, 0x03, 0xa9, 0x00]
+          + [0x15, 0x01, 0x25, 0x03, 0x75, 0x08, 0x95, 0x01, 0x81, 0x00, 0xc0]),
+      .invalidDelimiter)
+    // A set opened after the last main item still has to close.
+    XCTAssertEqual(refusal(open + field + [0xc0, 0xa9, 0x01]), .unbalancedDelimiter)
     XCTAssertEqual(refusal([UInt8](repeating: 0x05, count: 1 << 16)), .tooLarge)
   }
 

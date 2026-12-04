@@ -249,6 +249,7 @@ public final class RealTimeClockDeviceDriver: Driver {
     let clock: (any RealTimeClock)?
     // A clock firmware keeps has no interrupt: its alarm is a notification.
     var notifiedAlarm = false
+    var timeAlarmCapabilities: UInt64?
     switch kind {
     case .pl031, .goldfish:
       switch slot.registers(handle) {
@@ -271,6 +272,8 @@ public final class RealTimeClockDeviceDriver: Driver {
         do throws(DriverError) {
           let made = try ACPITimeAlarmClock(firmware: firmware)
           notifiedAlarm = made.hasAlarm
+          timeAlarmCapabilities = UInt64(
+            made.capabilities.intersection(.defined).rawValue)
           clock = made
         } catch { return .failure(error) }
       }
@@ -300,6 +303,12 @@ public final class RealTimeClockDeviceDriver: Driver {
       return .failure(error)
     }
     context.setProperty(key: "power.wakeCapable", value: .bool(alarmCapable))
+    if let timeAlarmCapabilities {
+      // The power service needs the timer's exact reach before it chooses
+      // an alarm for a sleep state. `_GCP` is ACPI evidence, so it stays
+      // under `acpi.*`; reserved bits are not facts and are not carried.
+      context.setProperty(key: "acpi.timeAlarmCapabilities", value: .u64(timeAlarmCapabilities))
+    }
     switch context.register(node: nodeHandle, implementation: endpoint, as: RealTimeClockFamily.self)
     {
     case .failure(let error):

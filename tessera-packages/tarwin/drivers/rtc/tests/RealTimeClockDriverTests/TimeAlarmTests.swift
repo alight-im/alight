@@ -420,6 +420,23 @@ final class TimeAlarmTests: XCTestCase {
     XCTAssertEqual(clock.alarmsFired, 1)
   }
 
+  func testTheDriverPublishesTheTimerSleepReachFirmwareDeclared() async throws {
+    let firmware = TimeAlarmFirmware(seconds: start)
+    // Both timers and the clock, expiration status in S4/S5, AC wake from
+    // S5 and DC wake from S4. Bits beyond what ACPI defines are noise, not
+    // facts a client may act on.
+    firmware.capabilities = 0x07 | (1 << 4) | (1 << 6) | (1 << 7) | (1 << 9)
+    let bench = Bench(firmware: firmware)
+    _ = try await bench.start()
+    XCTAssertEqual(bench.manager.properties["acpi.timeAlarmCapabilities"], .u64(0xd7))
+    let published = ACPITimeAlarmClock.Capabilities(rawValue: 0xd7)
+    XCTAssertTrue(published.contains(.expiredStatusValidInS4OrS5))
+    XCTAssertTrue(published.contains(.acWakeFromS5))
+    XCTAssertTrue(published.contains(.dcWakeFromS4))
+    XCTAssertFalse(published.contains(.acWakeFromS4))
+    XCTAssertFalse(published.contains(.dcWakeFromS5))
+  }
+
   func testAnAlarmThatWokeTheMachineIsSeenOnResumeEvenWithoutItsNotification() async throws {
     let bench = Bench(firmware: TimeAlarmFirmware(seconds: start))
     let clock = try await bench.start()

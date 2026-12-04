@@ -1583,6 +1583,31 @@ section 16's entry; no status word changed and no text of the
 specification was changed. Main stood at 12537 in this workspace when
 the round was written.
 
+Audited at main sequence 12584 (round 77). The round folds the Tarwin
+changes of 12538 to 12584: 12540 (AX-065, the bare-metal x64 CET
+execution probe; sections 5, 8 and 34), 12541, 12564, 12576 and 12581
+(host-suite wiring of remaining subsystem tests, probe/observability
+kernel suites and the x64 control-flow probe, then removal of duplicate
+registrations; section 34), 12544 (AH-077, hosted PCI reset and
+MSI/MSI-X programming ports; sections 18 and 19), 12550 (a map entry for
+the end-to-end harness, no implementation change), 12562 (LT-051 and
+LT-052, allocation-free DeviceRoot records and target evidence for the
+virtual-machine generation page; sections 19, 31 and 35), and 12582
+(GPU kernel/donation objects checked for floating-point or vector
+registers on every target; section 8). 12574 is this audit's round-76
+record. No specification text changed (`Tarwin.md` compared with 12537
+by hash). Central decisions: 2,271 distinct identifiers in 2,275 rows at
+12584; the duplicate identifiers remain AR-045, EX-106, SY-001 and
+SY-005. **Decision-record defects:** rows FZ-034 and TS-149 remain
+missing, and the rows DV-126 and QE-019 that were present at 12537 are
+absent again at 12584 even though their implementation and harness
+evidence remain; the missing rows are implementation-owner record
+defects, not specification changes. This audit does not edit
+`docs/decisions.md`. Not run: the added tests, probes, fuzz targets,
+host suites, kernel image, conformance guest and end-to-end harness. No
+status word changed and no text of the specification was changed. Main
+stood at 12584 in this workspace when the round was written.
+
 Line numbers
 are those of the sequence at which an entry was written. Method: every section of the specification
 was read, then each clause was searched for, ignoring letter case, in the
@@ -4652,6 +4677,24 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   the whole-link general-register check still runs only for aarch64
   (`tessera/build/tarwin-kernel/build-kernel.sh:412` to `:417`); the
   x64 and rv64 regression recorded above stands.
+
+- Folded at 12584 (AX-065 and the changes of 12540 and 12582; read,
+  nothing run), §8.1 rule 2 with §5.1. The x64 CET execution probe is
+  now real bare-metal evidence rather than only a host-suite promise:
+  `tarwin-arch-x64/tests/ControlFlowProbe/run.sh` boots the real kernel
+  entry and vector thunks through the PVH harness, activates supervisor
+  shadow-stack and indirect-branch tracking, and checks #CP/ENDBR, a
+  valid ENDBR64 target, #CP/NEAR-RET, a shadow-stack page fault for an
+  ordinary store and a successful WRSS access; missing CPU features print
+  NOT RUN. It is wired as `probe.x64.control-flow`. **Gap:** the probe
+  was not run here (QEMU 6.2 and no evidence of CET hardware/KVM), so it
+  is target evidence available, not target evidence observed. Separately,
+  the change of 12582 extends the GPU kernel/donation floating-point and
+  vector-register object checks from aarch64 to x64 and rv64
+  (`gpu-kernel/check-embedded.sh`, `gpu-donation/check-embedded.sh`).
+  This audit's earlier aarch64-only wording for those package-local
+  scripts is therefore out of date; the whole-kernel image check remains
+  aarch64-only as recorded above. No composition gap closes.
 
 ### §9 Objects, handles and rights — Mechanism
 
@@ -11749,6 +11792,26 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   group zero as no group and make malformed kind/version data `BadState`.
   **Gaps:** DeviceKit and a booted driver manager still do not consume
   them, and no kernel image composes the registry provider.
+
+- Folded at 12584 (AH-077 and the change of 12544; read, the filtered
+  tests not run), §19.6's PCI function-reset and MSI/MSI-X programming
+  sequencing. The hosted kernel port now adapts its ECAM and memory
+  windows to tarwin-device's sequencing protocols:
+  `HostedPCIResetBus` is a `PciResetBus`, `HostedPCIMsiConfig` an
+  `MsiConfigPlatform`, and `HostedPCIMsiXTable` an
+  `MsiXTablePlatform`
+  (`tarwin-arch-hosted/kernel-ports/Sources/TarwinArchHostedDevice/PortProgramming.swift:33`,
+  `:86`, `:89`, `:152`, `:253`, `:364`). The adapters deliberately do no
+  sequencing themselves; reset ordering, retries and verification remain
+  tarwin-device's tested state machines. Configuration reads with no
+  completer are nil rather than a forged all-ones register, and MSI-X
+  accesses reread the BAR base so reset cannot keep a stale host pointer.
+  **Gaps:** these are hosted adapters over emulated windows, not a driver
+  bound in a booted kernel or on-device evidence; no composition yet
+  programs a real function or vector. The central decision row DV-126
+  (peer-DMA reservation reference counting) is absent again at 12584
+  although `PeerDmaReservations.swift` remains; this is a decision-record
+  defect, not evidence that the implementation disappeared.
 
 ### §20 Storage — Partial
 
@@ -19545,6 +19608,24 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   yet supplies the time page or a DeviceRoot resource through the rows'
   owning services, so the section's status is unchanged.
 
+- Folded at 12584 (LT-051 and LT-052, the change of 12562; read, the
+  target probe not run), §31's rule that process generation reads observe
+  the machine without entering the kernel. LibTessera's target probe now
+  publishes a generation page immediately after the time page with
+  constants independent of the reader, and the unprivileged half builds
+  `GenerationPage` at that address, reads the virtual-machine generation
+  1,000 times and asserts the kernel gate was never entered
+  (`libtessera/Tests/TargetProbe/User.swift:655` to `:672`). LT-051 also
+  removes Swift arrays from the DeviceRoot record path: node/event
+  records decode in fixed stack scratch and the sixteen possible MMIO
+  apertures sit inline in `DeviceRootApertures`
+  (`libtessera/Sources/LibTesseraNative/DeviceKit.swift:107` to `:145`,
+  `:175` to `:192`), which is Embedded-profile evidence rather than a
+  semantic change. **Gaps:** the probe was not run here, it is a target
+  fixture rather than the product kernel's generation page, and no real
+  kernel composition publishes that page to processes. The section's
+  unknown-generation and attacker-model gaps stand.
+
 ### §32 Limits — Partial
 
 - Enforced in source: handles (`tarwin-object/Sources/TarwinObject/Handle.swift:2`),
@@ -20658,6 +20739,25 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   `:1023` to `:1043`), so generated schedule words can still silently
   drop every such probe. No count check or ordering validator exists.
   None of the added suites was run here.
+
+- Folded at 12584 (the changes of 12541, 12564, 12576 and 12581; registry
+  read, no suite run), the registry evidence. It now holds 317 entries
+  (116 script entries) with no duplicated first name, against 295/115 at
+  12537. The additions wire previously untracked subsystem test targets
+  (USB class drivers, LibTessera namespace tests, secure-element boot
+  tests, hosted kernel-port test targets, power/network wake,
+  diagnostics/launch/work-interval system-call kernels and probe/counter
+  kernels) into ordinary host suites, and 12564 adds the probe and
+  observability kernel suites. The x64 CET bare-metal probe is now wired
+  as `probe.x64.control-flow`. During the interval, 12541 and 12564
+  transiently registered `probes.build`, `probes.kernel` and
+  `trace.counter-kernel` twice; 12581 removed the duplicate entries, and
+  the direct check above finds no duplicated first name at 12584. **Gaps
+  unchanged:** duplicate-name hygiene is a registry fact, not target
+  evidence; nothing here ran; and the generated-script-count regression
+  recorded above still stands because the x86 memory-protection and
+  system-call-fixture script suites continue to share one native image
+  with `probe.x64.guarded-control-flow`.
 
 ### §35 Diagnostics — Partial
 

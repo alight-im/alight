@@ -29,6 +29,13 @@ public struct TcpTuple: Equatable, Hashable, Sendable {
 }
 
 extension TcpFlow {
+  /// The flow of a connection path, without passing through the array form.
+  init(path: TcpPath) {
+    self.init(
+      local: path.localAddress, remote: path.remoteAddress, localPort: path.localPort,
+      remotePort: path.remotePort)
+  }
+
   /// The inline form of a tuple; nil when an address is not 4 or 16 bytes.
   init?(_ tuple: TcpTuple) {
     guard let local = NetAddress(tuple.local), let remote = NetAddress(tuple.remote) else {
@@ -76,8 +83,7 @@ public final class ConnectionTable {
   /// Move a connection in. Nil means the table is full or the tuple is
   /// already registered — tuple collisions are never silently merged.
   public func insert(_ connection: consuming TcpConnection) -> UInt64? {
-    guard let flow = TcpFlow(TcpTuple(path: connection.path)),
-      let id = withFlows({ $0.insert(flow) })
+    guard let id = withFlows({ $0.insert(TcpFlow(path: connection.path)) })
     else { return nil }
     slots[Int(id & 0xffff_ffff)].connection = consume connection
     return id
@@ -89,11 +95,16 @@ public final class ConnectionTable {
     return slots[slot].connection.take()
   }
 
-  /// Tuple lookup for input demux. This is the receive fast path: one exact
+  /// Flow lookup for input demux. This is the receive fast path: one exact
   /// hash lookup, never a scan whose cost grows with unrelated connections.
+  public func find(_ flow: TcpFlow) -> UInt64? {
+    withFlows { $0.find(flow) }
+  }
+
+  /// Array-form tuple lookup, for the hosted callers not yet converted.
   public func find(_ tuple: TcpTuple) -> UInt64? {
     guard let flow = TcpFlow(tuple) else { return nil }
-    return withFlows { $0.find(flow) }
+    return find(flow)
   }
 
   /// Mutating access under the owner's serialization. The connection cannot
