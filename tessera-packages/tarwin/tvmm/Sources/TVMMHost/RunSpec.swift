@@ -14,7 +14,8 @@ public struct UsageError: Error, Sendable {
 ///            [--kernel <path>] [--initrd <path>] [--cmdline <s>]
 ///            [--boot-set <path>]
 ///            [--ip <addr>] [--volume <img>]... [--rootfs <img>]
-///            [--net nat|none|tap] [--cpu-features <group>,...|none]
+///            [--net nat|none|tap] [--tap <ifname>]
+///            [--cpu-features <group>,...|none]
 ///            [--snapshots <dir>] [--restore <id>] [--sockets <dir>]
 ///            [--share <tag>=<dir>]... [--share-ro <tag>=<dir>]...
 ///            [--share-window-mib <mib>] [--pmem <path>=<mib>]
@@ -22,10 +23,11 @@ public struct UsageError: Error, Sendable {
 public struct RunSpec: Equatable, Sendable {
   /// Host attachment for the guest's virtio-net device. `nat` gives the
   /// guest outbound connectivity through the host's address; `none` leaves
-  /// it isolated; `tap` is accepted for the native backend's contract but
-  /// no hosted backend can honour it yet. On the KVM backend `nat` is
-  /// tvmm's own NAT: the guest takes its address, router and name server
-  /// by DHCP.
+  /// it isolated; `tap` attaches the KVM backend's device to the named TAP
+  /// interface, whose bridge, routing and firewall policy belong to the
+  /// host's network administrator. No hosted backend can honour `tap`. On
+  /// the KVM backend `nat` is tvmm's own NAT: the guest takes its address,
+  /// router and name server by DHCP.
   public enum Network: String, Sendable { case nat, none, tap }
 
   public var instance: String
@@ -51,6 +53,9 @@ public struct RunSpec: Equatable, Sendable {
   /// Guest disks in attach order — boot first, as the runtime emits them.
   public var volumes: [URL]
   public var network: Network
+  /// TAP interface used with `--net tap` (KVM backend). Linux interface
+  /// names are at most 15 bytes and never empty.
+  public var tapInterface: String?
   /// The processor feature groups the guest has, by name; nil: all the
   /// host has, empty: the base instruction set alone.
   public var cpuFeatures: [String]?
@@ -124,7 +129,8 @@ public let usage = """
              [--kernel <path>] [--initrd <path>] [--cmdline <s>]
              [--boot-set <path>]
              [--ip <addr>] [--volume <img>]... [--rootfs <img>]
-             [--net nat|none|tap] [--cpu-features <group>,...|none]
+             [--net nat|none|tap] [--tap <ifname>]
+             [--cpu-features <group>,...|none]
              [--snapshots <dir>] [--restore <id>] [--sockets <dir>]
              [--share <tag>=<dir>]... [--share-ro <tag>=<dir>]...
              [--share-window-mib <mib>] [--pmem <path>=<mib>]
@@ -150,6 +156,13 @@ public let usage = """
   arguments must be those of the machine it was taken from. A snapshot
   holds the machine's writable volumes and persistent memory too, and
   --restore puts each back as it was then, discarding what it holds now.
+
+  --net tap attaches the guest's virtio-net device to the TAP interface
+  named by --tap (KVM backend): Ethernet frames cross that interface as
+  they are, while its bridge membership, addresses, routes and firewall
+  rules are the host network administrator's. The interface may already
+  exist or be created where tvmm's credentials permit it. TCP/IPv4 large
+  sends are divided into ordinary frames before they reach it.
 
   --share gives the guest the host folder <dir> as a virtio-fs device it
   mounts by <tag> (mount -t virtiofs <tag> <where>): the guest reads and
@@ -259,6 +272,16 @@ public func parseCommandLine(_ arguments: [String]) throws -> CommandLine {
       throw UsageError("--net must be nat, none or tap (got '\(net)')")
     }
     spec.network = mode
+  }
+  if let interface = value(args, "--tap") {
+    guard spec.network == .tap else { throw UsageError("--tap needs --net tap") }
+    guard !interface.isEmpty, interface.utf8.count < 16, !interface.utf8.contains(0) else {
+      throw UsageError("--tap names a Linux network interface: 1 to 15 bytes")
+    }
+    spec.tapInterface = interface
+  }
+  if spec.network == .tap, spec.tapInterface == nil {
+    throw UsageError("--net tap needs --tap <ifname>")
   }
   if let features = value(args, "--cpu-features") {
     spec.cpuFeatures = features == "none" ? [] : features.split(separator: ",").map(String.init)
