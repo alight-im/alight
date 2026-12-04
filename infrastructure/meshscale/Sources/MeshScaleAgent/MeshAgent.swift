@@ -188,6 +188,44 @@ public actor MeshAgent {
         backoff = min(backoff * 2, 30)
       }
     }
+    // Migration: an enrollment written before the key authority carries
+    // no ACS state — neither a completed acs-device.json nor a bootstrap
+    // in flight. One forced re-enrollment mints the device in the
+    // authority; the public key is stable, so the mesh keeps its identity
+    // and the control plane reuses the peer record. The attempt is marked
+    // so a control plane too old to mint costs one reshuffle, never a
+    // loop — and the mark expires in a day, so a device whose control
+    // plane gained the authority since tries again on a later boot.
+    if enrollment != nil, configuration.setupKey != nil || configuration.tcsToken != nil {
+      let manager = FileManager.default
+      let deviceJSON = configuration.stateDir.appending(path: "acs-device.json").path()
+      let bootstrapInFlight = configuration.stateDir.appending(path: "acs-bootstrap").path()
+      let mark = configuration.stateDir.appending(path: "acs-migration-attempted").path()
+      if !manager.fileExists(atPath: deviceJSON), !manager.fileExists(atPath: bootstrapInFlight) {
+        var attemptedRecently = false
+        do {
+          let attributes = try manager.attributesOfItem(atPath: mark)
+          if let modified = attributes[.modificationDate] as? Date {
+            attemptedRecently = Date().timeIntervalSince(modified) < 24 * 3600
+          }
+        } catch {
+          // No mark — or one that does not read — is the legitimate
+          // never-attempted answer, not a failure worth a log line.
+        }
+        if !attemptedRecently {
+          #log(.notice, "enrollment predates the key authority; re-enrolling once to mint the device", in: "meshscale.agent")
+          _ = manager.createFile(atPath: mark, contents: Data())
+          do {
+            try await enroll(
+              setupKey: configuration.setupKey, tcsToken: configuration.tcsToken, force: true)
+          } catch {
+            #log(.error, "migration re-enrollment failed; the mesh stays classical", in: "meshscale.agent") {
+              "error" => "\(error)"
+            }
+          }
+        }
+      }
+    }
     if enrollment != nil {
       do {
         try await bringUp()
