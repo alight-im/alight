@@ -396,7 +396,8 @@ public struct CompressedSegment: ~Copyable {
     let tailBase = unsafe storage.baseAddress! + shard.storageBase + shard.usedBytes
     var tail = unsafe SegmentBytes(bytes: .init(start: tailBase, count: capacity))
     let result = compressPage(frame, output: &tail, table: &table)
-    return finishStore(result, tagged: tagged, codec: .lz4Reclaim, shardIndex: shardIndex)
+    return finishStore(
+      result, tagged: tagged, codec: compressionCodec(.reclaimPath), shardIndex: shardIndex)
   }
 
   /// Background-compaction zstd level 1 form. It is selected only when the
@@ -419,7 +420,9 @@ public struct CompressedSegment: ~Copyable {
     var tail = unsafe SegmentBytes(bytes: .init(start: tailBase, count: capacity))
     let result = zstdLevel1Compress(
       frame, output: &tail, table: &table, workspace: &workspace)
-    return finishStore(result, tagged: tagged, codec: .zstdLevel1Background, shardIndex: shardIndex)
+    return finishStore(
+      result, tagged: tagged, codec: compressionCodec(.backgroundCompactor),
+      shardIndex: shardIndex)
   }
 
   public func codec(_ ref: CompressedPage) -> CompressedCodec? {

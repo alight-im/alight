@@ -315,13 +315,16 @@ public struct ChannelPair: ~Copyable {
   ) -> ChannelStatus {
     if let address = message.copyOnWriteAddress,
       channelCopyOnWriteEligible(
-        address: address, byteCount: message.bytes.count, pageSize: transfers.pageSize)
+        address: address, byteCount: message.byteCount, pageSize: transfers.pageSize)
     {
       return sendCopyOnWrite(
-        from: end, address: address, byteCount: message.bytes.count, names: message.names,
+        from: end, address: address, byteCount: message.byteCount, names: message.names,
         transfers: &transfers, table: &table,
         invalidate: invalidate, retire: retire, notify: notify)
     }
+    // A partial captured prefix has no copy fallback: the payload bytes are
+    // only in the user pages the copy-on-write capture was chosen for.
+    guard message.byteCount == message.bytes.count else { return .invalidArgument }
     return send(
       from: end, message.bytes, names: message.names, table: &table,
       invalidate: invalidate, retire: retire, notify: notify)

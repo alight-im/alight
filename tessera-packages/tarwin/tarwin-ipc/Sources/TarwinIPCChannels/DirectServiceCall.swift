@@ -5,17 +5,25 @@ import TarwinObject
 /// Handle names must already be captured in the thread's register-save area,
 /// not a writable user alias. Both table writers are held in process order.
 public struct ServiceMessage {
+  /// The immutable bytes the caller captured. For a message whose payload is
+  /// carried by the §16.1 copy-on-write snapshot this is at least the wire
+  /// header, not the whole payload; `byteCount` remains the message's size.
   public let bytes: UnsafeRawBufferPointer
   public let names: UnsafeBufferPointer<UInt64>
-  /// The user address of `bytes` when it is eligible for the §16.1
+  /// The message's logical byte count. It equals `bytes.count` everywhere
+  /// except a copy-on-write message, whose payload never enters capture
+  /// storage.
+  public let byteCount: Int
+  /// The user address of the payload when it is eligible for the §16.1
   /// copy-on-write channel transfer. Nil means the channel path copies it.
   public let copyOnWriteAddress: UInt64?
   public init(
     bytes: UnsafeRawBufferPointer, names: UnsafeBufferPointer<UInt64>,
-    copyOnWriteAddress: UInt64? = nil
+    copyOnWriteAddress: UInt64? = nil, byteCount: Int? = nil
   ) {
     self.bytes = bytes
     self.names = names
+    self.byteCount = byteCount ?? bytes.count
     self.copyOnWriteAddress = copyOnWriteAddress
   }
 
@@ -36,8 +44,8 @@ public struct ServiceMessage {
     to area: ServiceArea, sender: inout HandleTable, peer: UnsafeMutablePointer<HandleTable>?,
     invalidate: (UInt64) -> Void
   ) -> Bool {
-    guard bytes.count <= 128, names.count <= 4, bytes.count <= area.bytes.count,
-      names.count <= area.names.count
+    guard byteCount == bytes.count, byteCount <= 128, names.count <= 4,
+      byteCount <= area.bytes.count, names.count <= area.names.count
     else { return false }
     if let peer {
       guard peer.pointee.owns(area.table), peer.pointee.freeCount >= names.count else {
@@ -77,7 +85,7 @@ public struct ServiceMessage {
     if bytes.count != 0 {
       area.bytes.baseAddress!.copyMemory(from: bytes.baseAddress!, byteCount: bytes.count)
     }
-    area.size.pointee = ChannelSize(bytes: bytes.count, handles: names.count)
+    area.size.pointee = ChannelSize(bytes: byteCount, handles: names.count)
     return true
   }
 }
@@ -219,8 +227,8 @@ public struct DirectServiceCall<CPU: DirectSwitchCPU & ~Copyable>: ~Copyable {
     // space, whatever else is true of it. Deciding that first keeps the
     // common reply from validating its header and channel twice: `reply`
     // makes every other check itself.
-    let inline = message.bytes.count <= 128 && message.names.count <= 4
-      && message.bytes.count <= replyArea.bytes.count && message.names.count <= replyArea.names.count
+    let inline = message.byteCount <= 128 && message.names.count <= 4
+      && message.byteCount <= replyArea.bytes.count && message.names.count <= replyArea.names.count
       && receiverFree >= message.names.count
     guard !inline else { return false }
     guard let open = channel.serviceOpen(openService), open,
@@ -231,7 +239,7 @@ public struct DirectServiceCall<CPU: DirectSwitchCPU & ~Copyable>: ~Copyable {
     var next = call
     guard next.reply(transaction, cpu.running, now) else { return false }
     return !channel.canSend(
-      from: serverEnd, byteCount: message.bytes.count, handleCount: message.names.count)
+      from: serverEnd, byteCount: message.byteCount, handleCount: message.names.count)
   }
 
   public mutating func reply(
@@ -303,8 +311,8 @@ public struct DirectServiceCall<CPU: DirectSwitchCPU & ~Copyable>: ~Copyable {
     guard deadline == .max || now < deadline else { return false }
     let areaMatches = peer.map { $0.pointee.owns(replyArea.table) } ?? !sender.owns(replyArea.table)
     let free = peer.map { $0.pointee.freeCount } ?? replyArea.transitCapacity
-    let inline = areaMatches && message.bytes.count <= 128 && message.names.count <= 4
-      && message.bytes.count <= replyArea.bytes.count && message.names.count <= replyArea.names.count
+    let inline = areaMatches && message.byteCount <= 128 && message.names.count <= 4
+      && message.byteCount <= replyArea.bytes.count && message.names.count <= replyArea.names.count
       && free >= message.names.count
     var next = call
     guard serviceReplyTransactionValid(message.bytes, transaction: transaction),
@@ -358,8 +366,8 @@ public struct DirectServiceCall<CPU: DirectSwitchCPU & ~Copyable>: ~Copyable {
     guard deadline == .max || now < deadline else { return false }
     let areaMatches = peer.map { $0.pointee.owns(replyArea.table) } ?? !sender.owns(replyArea.table)
     let free = peer.map { $0.pointee.freeCount } ?? replyArea.transitCapacity
-    let inline = areaMatches && message.bytes.count <= 128 && message.names.count <= 4
-      && message.bytes.count <= replyArea.bytes.count && message.names.count <= replyArea.names.count
+    let inline = areaMatches && message.byteCount <= 128 && message.names.count <= 4
+      && message.byteCount <= replyArea.bytes.count && message.names.count <= replyArea.names.count
       && free >= message.names.count
     var next = call
     guard serviceReplyTransactionValid(message.bytes, transaction: transaction),
@@ -408,7 +416,7 @@ public struct DirectServiceCall<CPU: DirectSwitchCPU & ~Copyable>: ~Copyable {
     }
     guard areaMatches,
       channel.canSend(
-        from: serverEnd, byteCount: message.bytes.count, handleCount: message.names.count)
+        from: serverEnd, byteCount: message.byteCount, handleCount: message.names.count)
     else { return false }
     return channel.sendServiceMessage(
       from: serverEnd, message: message, transfers: &transfers, table: &sender,

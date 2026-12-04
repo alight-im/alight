@@ -40,7 +40,7 @@ private struct WorkloadThread: RoundTripKernel {
     let context = Services(
       calls: rig.host.context(process, thread: slot, objectWait: true),
       services: UnsafePointer(rig.services), areas: rig.areas, memory: Memory(host: rig.host),
-      transfers: ChannelWriteNoPageTransfers())
+      transfers: HostSnapshotTransfers(host: rig.host))
     calls = BlockingChannelCalls(context: context)
     receives = ServiceReceiveCalls(context: context)
     replies = ServiceReplyCalls(context: context)

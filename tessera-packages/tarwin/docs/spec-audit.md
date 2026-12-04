@@ -6957,10 +6957,11 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     by tests only. **Gap that stands:** no trap handler of any
     composition calls them; on the hosted kernel XNU resolves the
     task's faults, and the linked kernel has no user memory.
-    `compressionCodec` and `taggedFrameFaultValid`
-    (`FaultPolicy.swift:103`, `:110`) are referenced nowhere, tests
-    included; `readAheadPages` (`:66`) is called at
-    `MemoryObject.swift:2560`.
+    `compressionCodec` (`FaultPolicy.swift:103`) now selects the codec
+    of both `CompressedSegment` store paths; `taggedFrameFaultValid`
+    (`:110`) is part of the free `resolveFault` policy, but that free
+    resolver still has no production caller. `readAheadPages` (`:66`)
+    is called at `MemoryObject.swift:2560`.
   - §13.6, §13.7: the hosted kernel creates no compressed page and no
     swap (`tarwin-mm/hosted/README.md`: "Tarwin delegates hosted memory
     compression to XNU"; `MemoryObjects.swift`: "the hosted harness
