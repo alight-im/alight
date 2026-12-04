@@ -370,9 +370,11 @@ private func statusOverlay(path: String, status: String) -> [UInt8] {
     }
     var events: [String] = []
     var memory: [UInt8] = []
+    var evidenceRefused = false
     withSoCKernelBootResult(fixture, initialBootInfo: info, events: &events, memory: &memory) { result in
-      if case .handoffEvidenceUnavailable = result, events.isEmpty { refused += 1 }
+      if case .handoffEvidenceUnavailable = result { evidenceRefused = true }
     }
+    if evidenceRefused, events.isEmpty { refused += 1 }
   }
   #expect(refused == 3)
 }
@@ -750,7 +752,7 @@ private struct WeakenedTransferPhysicalMemory: ByteSource {
   var memory: [UInt8] = []
   guard let x64Prepared = preparedHandoff(machine: ElfMachine.x64, events: &events, memory: &memory)
   else {
-    Issue.record("expected prepared raw-SoC x64 kernel boot")
+    Issue.record("expected prepared raw-SoC x64 kernel boot; events=\(events)")
     return
   }
   let x64Handoff = x64Prepared.handoff
