@@ -629,10 +629,12 @@ clusters.
 
 The wake-source calls (§26.2, DeviceKit.md section 16.4, bank `0x10940`,
 PW-114) are over `KernelWakeSourceSpace`, the kernel's owner of the pinned
-`WakeSourceRegistry`. The composition makes one at boot, arms and disarms
-the registry for a sleep through `withRegistry`, activates interrupt sources
-and matches network packets under the same serialization, and calls
-`processExited` for every process that exits. The service calls are:
+`WakeSourceRegistry` together with its pinned rollback scratch. The
+composition makes one at boot, arms and disarms the registry for a sleep
+through `armForSleep` and `disarmForSleep` with its bounded per-source board
+operations, activates interrupt sources and matches network packets under the
+same serialization, and calls `processExited` for every process that exits.
+The service calls are:
 
 - `Power.wakeSources(power, version, cursor, address, bytes)`: one page of
   registrations, oldest first, as 48-byte version-1 records (source, owner,
@@ -710,7 +712,10 @@ a kernel yet.
   `PowerResourcePolicy.shutdown` runs inside it under the power-policy lock,
   so the exclusion of sleep, power-off and restart is the decision the
   controller sees. The fail-closed default refuses as a platform pre-effect
-  refusal: nothing is quiesced and the machine runs on.
+  refusal: nothing is quiesced and the machine runs on. A degraded rollback
+  is completed outside the call through `KernelPowerPolicySpace.recoverShutdown`;
+  the machine's `powerShutdownRecovery` yields the same controller and resume
+  closure, never the platform primitive again.
 
 `swift test --filter PowerShutdownCallTests` runs the transition through
 the real handle tables, resource directory, policy and a three-device chain
@@ -738,8 +743,9 @@ plane.
   connected standby must prove, and every board operation of
   `SuspendPlatform`. `powerSleepAdmitted` and `powerSleepFinished` are the
   composition's exact state-machine and trace points; a recovering cycle is
-  finished through `PowerResourcePolicy.recoverSleep` outside the service
-  call.
+  finished through `KernelPowerPolicySpace.recoverSleep` outside the service
+  call, with the same pinned controller, board-operation adapter and lock
+  order as the cycle.
 
 `swift test --filter PowerSleepCallTests` runs the transition through the
 real handle tables, resource directory, policy, wake-gate and a three-device

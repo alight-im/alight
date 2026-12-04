@@ -198,6 +198,9 @@ public final class TvmmMachineRuntime {
   public let pciMemory: GuestAperture
   public let bridge: VirtioPCIBridge
   public private(set) var psci: ArmPsciMachine?
+  /// rv64: the SBI 2.0 hart/system power-control plane the hypervisor's
+  /// VS-mode ECALL exits are dispatched to.
+  public private(set) var rvSbi: RvSbiMachine?
   /// x64: the ACPI power-control registers the firmware tables publish.
   /// Without them the machine has no port-I/O device at all.
   public let power: TvmmX64PowerControl?
@@ -270,8 +273,15 @@ public final class TvmmMachineRuntime {
       guard let control = ArmPsciMachine(topology: topology, executable: executable)
       else { return nil }
       psci = control
-    case .x64, .rv64:
+      rvSbi = nil
+    case .rv64:
+      guard let control = RvSbiMachine(topology: topology, executable: executable)
+      else { return nil }
       psci = nil
+      rvSbi = control
+    case .x64:
+      psci = nil
+      rvSbi = nil
     }
   }
 
@@ -284,10 +294,10 @@ public final class TvmmMachineRuntime {
   /// publication half; because the backing object is an input, no partial
   /// backing state can be published when visibility admission fails.
   public func installCpu(index: Int, backend: any TvmmCpuBackend) -> Bool {
-    // rv64 does not yet have a platform power/hot-plug control plane in
-    // tvmm, nor does an x64 machine without the event registers. Installing
-    // backing there would make a vCPU runnable without the firmware
-    // visibility the operation promises.
+    // rv64 has its SBI power-control plane but not yet a firmware-visible
+    // hot-plug publication path in tvmm, and an x64 machine without the
+    // event registers has none. Installing backing there would make a vCPU
+    // runnable without the firmware visibility the operation promises.
     guard index >= topology.bootCount, index >= 0, index < cpus.count, cpus[index] == nil
     else { return false }
     for existing in cpus {
@@ -349,10 +359,11 @@ public final class TvmmMachineRuntime {
 
   /// Reset only the CPU power control plane after the machine owner has
   /// completed the architectural reset of devices and memory. Until that call
-  /// a terminal PSCI transition remains latched, so an early re-entry cannot
+  /// a terminal transition remains latched, so an early re-entry cannot
   /// continue the pre-reset machine by mistake.
   public func controlPlaneDidReset() {
     psci?.machineDidReset()
+    rvSbi?.machineDidReset()
   }
 
   private func systemAction(_ event: ArmPsciSystemEvent) -> TvmmExitAction {
@@ -363,6 +374,15 @@ public final class TvmmMachineRuntime {
       return .reset(type: 0, cookie: 0)
     case .systemReset2(let type, let cookie):
       return .reset(type: type, cookie: cookie)
+    }
+  }
+
+  private func systemAction(_ event: RvSbiSystemEvent) -> TvmmExitAction {
+    switch event {
+    case .shutdown:
+      return .shutdown
+    case .reset(let type, let reason):
+      return .reset(type: type, cookie: UInt64(reason))
     }
   }
 
@@ -485,18 +505,12 @@ public final class TvmmMachineRuntime {
       cpu.completePortOutput(port: port.port, width: width, data: port.data))
   }
 
-  private func serviceHypercall(
-    _ exit: TvmmCpuExit, cpuIndex: Int, cpu: any TvmmCpuBackend
+  private func serviceArmHypercall(
+    cpuIndex: Int, cpu: any TvmmCpuBackend
   ) -> TvmmExitAction {
-    guard let hypercall = exit.hypercall else { return .fault(.unexpectedExit(exit.reason)) }
-    guard topology.architecture == .aarch64, hypercall.kind == .hvc else {
-      return .fault(.unsupportedHypercall(hypercall.kind))
-    }
     // SMCCC calls use HVC #0. A nonzero immediate is not one of tvmm's
     // architectural services and cannot be reinterpreted as PSCI.
-    guard hypercall.immediate == 0, var control = psci else {
-      return .fault(.unsupportedHypercall(hypercall.kind))
-    }
+    guard var control = psci else { return .fault(.unsupportedHypercall(.hvc)) }
     guard let x0 = cpu.integerRegister(0), let x1 = cpu.integerRegister(1),
       let x2 = cpu.integerRegister(2), let x3 = cpu.integerRegister(3)
     else { return .fault(.missingRegisterBank) }
@@ -530,6 +544,65 @@ public final class TvmmMachineRuntime {
     }
   }
 
+  private func serviceRvHypercall(
+    cpuIndex: Int, cpu: any TvmmCpuBackend
+  ) -> TvmmExitAction {
+    guard var control = rvSbi else { return .fault(.unsupportedHypercall(.sbiEcall)) }
+    var arguments = [UInt64](repeating: 0, count: 8)
+    for index in arguments.indices {
+      guard let value = cpu.integerRegister(10 + index) else {
+        return .fault(.missingRegisterBank)
+      }
+      arguments[index] = value
+    }
+
+    let reply = control.call(
+      extensionID: arguments[7], functionID: arguments[6], cpu: cpuIndex,
+      argument0: arguments[0], argument1: arguments[1], argument2: arguments[2],
+      argument3: arguments[3], argument4: arguments[4], argument5: arguments[5],
+      startHart: { [self] target, entry, context in
+        guard target >= 0, target < cpus.count, let targetCpu = cpus[target]
+        else { return false }
+        return targetCpu.start(entry: entry, context: context)
+      },
+      stopHart: { target in
+        // HART_STOP architecturally stops the calling hart. Accepting a
+        // backend transition for another index would desynchronize the plane.
+        guard target == cpuIndex else { return false }
+        return cpu.stop()
+      })
+    rvSbi = control
+
+    switch reply {
+    case .return(let error, let value):
+      // SBI returns a pair: error in a0, value in a1. Program a1 before
+      // completing the call so a failure cannot produce a resumed hart with
+      // half of the architectural pair.
+      guard cpu.writeIntegerRegister(11, value: value) else {
+        return .fault(.completionFailure)
+      }
+      return completion(cpu.completeHypercall(returnValue: error))
+    case .hartStopped(let index):
+      return .stoppedCpu(index)
+    case .terminal(let event):
+      return systemAction(event)
+    }
+  }
+
+  private func serviceHypercall(
+    _ exit: TvmmCpuExit, cpuIndex: Int, cpu: any TvmmCpuBackend
+  ) -> TvmmExitAction {
+    guard let hypercall = exit.hypercall else { return .fault(.unexpectedExit(exit.reason)) }
+    switch (topology.architecture, hypercall.kind) {
+    case (.aarch64, .hvc) where hypercall.immediate == 0:
+      return serviceArmHypercall(cpuIndex: cpuIndex, cpu: cpu)
+    case (.rv64, .sbiEcall):
+      return serviceRvHypercall(cpuIndex: cpuIndex, cpu: cpu)
+    default:
+      return .fault(.unsupportedHypercall(hypercall.kind))
+    }
+  }
+
   /// Service one exact stopped-vCPU exit on the serialized machine lane. A
   /// returned `.resume` means the architectural instruction/hypercall was
   /// completed; a fault never means “retry the same exit”.
@@ -538,6 +611,9 @@ public final class TvmmMachineRuntime {
     else { return .fault(.unknownCpu(cpuIndex)) }
 
     if let terminal = psci?.terminalEvent {
+      return systemAction(terminal)
+    }
+    if let terminal = rvSbi?.terminalEvent {
       return systemAction(terminal)
     }
 

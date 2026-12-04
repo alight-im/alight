@@ -101,7 +101,7 @@ public struct TvGpuSoftwareDeviceLane: ~Copyable {
   public var isQuarantined: Bool { transportFailed || surface.isRetired }
 
   /// Context-isolated counter state is visible to a client only when the
-  /// caller has already evaluated Tarwin's live `tessera.ember.performance`
+  /// caller has already evaluated Tarwin's live `tessera.kmetal.performance`
   /// entitlement query for that client. The boolean is not authority by
   /// itself; it is the driver boundary's recorded result of that query.
   public func performanceCounters(performanceEntitled: Bool) -> TvGpuLaneCounters? {

@@ -23,6 +23,9 @@ import PackageDescription
 // - `TarwinArchHostedDevice`: the hosted PCI Express hierarchy as
 //   tarwin-device's enumeration access, with the bus walk and function probe
 //   of section 19.1 running over it.
+// - `TarwinArchHostedSched`: the hosted machine boundary and machine counter
+//   as tarwin-sched's `SchedulerMachine` and `SchedulerCounterSource`
+//   (sections 11.3, 12.10 and 17.1).
 let package = Package(
   name: "TarwinArchHostedKernelPorts",
   platforms: [.macOS(.v26)],
@@ -33,6 +36,7 @@ let package = Package(
     .library(name: "TarwinArchHostedSyscall", targets: ["TarwinArchHostedSyscall"]),
     .library(name: "TarwinArchHostedBoot", targets: ["TarwinArchHostedBoot"]),
     .library(name: "TarwinArchHostedDevice", targets: ["TarwinArchHostedDevice"]),
+    .library(name: "TarwinArchHostedSched", targets: ["TarwinArchHostedSched"]),
   ],
   dependencies: [
     .package(path: ".."),
@@ -43,6 +47,7 @@ let package = Package(
     .package(path: "../../tarwin-syscall"),
     .package(path: "../../tarwin-boot"),
     .package(path: "../../tarwin-device"),
+    .package(path: "../../tarwin-sched"),
   ],
   targets: [
     .target(
@@ -101,6 +106,19 @@ let package = Package(
         .product(name: "TarwinArchHostedMachine", package: "tarwin-arch-hosted"),
         .product(name: "TarwinDevice", package: "tarwin-device"),
         .product(name: "TarwinFirmware", package: "tarwin-device"),
+      ]),
+    .target(
+      name: "TarwinArchHostedSched",
+      dependencies: [
+        .product(name: "TarwinArchHostedMachine", package: "tarwin-arch-hosted"),
+        .product(name: "TarwinSched", package: "tarwin-sched"),
+      ]),
+    .testTarget(
+      name: "TarwinArchHostedSchedTests",
+      dependencies: [
+        "TarwinArchHostedSched",
+        .product(name: "TarwinArchHostedMachine", package: "tarwin-arch-hosted"),
+        .product(name: "TarwinSched", package: "tarwin-sched"),
       ]),
   ],
   swiftLanguageModes: [.v6])

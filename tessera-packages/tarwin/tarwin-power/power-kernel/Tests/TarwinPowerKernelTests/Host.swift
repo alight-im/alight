@@ -678,6 +678,15 @@ final class Host: @unchecked Sendable {
         return host.read { $0.unresumableDevice != index }
       })
     }
+    func powerShutdownRecovery(
+      run: (inout SystemShutdown, (Int) -> Bool) -> ShutdownResult
+    ) -> ShutdownResult {
+      run(&host.shutdownController.pointee) { index in
+        host.record { $0.shutdownLog.append(100 + index) }
+        return host.read { $0.unresumableDevice != index }
+      }
+    }
+
     /// The test sleep plane uses the same dependency chain as shutdown. The
     /// log records arming as 200, suspending `index` as `index`, CPU/memory
     /// stages as 400...800 and resuming `index` as 100 + `index`, so a test
