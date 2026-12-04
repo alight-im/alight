@@ -155,7 +155,7 @@ func coreHoldTakes(
 // checked against `siblings.count` before its heart is dereferenced.
 @discardableResult
 @_semantics("tarwin.context.any")
-public func settleIsolatedCore<Machine: SchedulerMachine>(
+public func settleIsolatedCore<Machine: SchedulerMachine & ~Copyable>(
   _ core: UnsafeMutablePointer<SchedulerIsolatedCore>,
   siblings: UnsafeBufferPointer<UnsafeMutablePointer<SchedulerHeart<Machine>>>,
   now: UInt64

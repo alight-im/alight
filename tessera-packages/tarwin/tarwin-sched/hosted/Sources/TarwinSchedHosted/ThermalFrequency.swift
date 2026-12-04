@@ -76,7 +76,7 @@ public struct ClusterThermalFrequency: ~Copyable {
   /// them were last given, so a pass that changes nothing costs the
   /// frequency pass alone; a run queue that refused (its time is ahead of
   /// `now`) is asked again by the next pass.
-  public mutating func pass<Machine: SchedulerMachine, Hardware: SchedulerFrequencyHardware>(
+  public mutating func pass<Machine: SchedulerMachine & ~Copyable, Hardware: SchedulerFrequencyHardware>(
     coordinator: borrowing SchedulerSMPCoordinator<Machine>, cluster: UInt32, now: UInt64,
     evaluation: ThermalZoneEvaluation,
     utilizationSamples: UnsafeMutableBufferPointer<SchedulerCPUUtilizationSample?>,

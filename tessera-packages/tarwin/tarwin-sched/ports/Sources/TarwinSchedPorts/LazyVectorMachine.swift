@@ -72,12 +72,12 @@ public protocol LazyVectorPort {
 /// A scheduler machine with lazy units: every call goes to the machine
 /// inside except the three about lazy units, which go to the port. A
 /// kernel wraps its architecture's machine in this once per CPU.
-public struct LazyVectorMachine<Machine: SchedulerMachine, Port: LazyVectorPort>: SchedulerMachine {
+public struct LazyVectorMachine<Machine: SchedulerMachine & ~Copyable, Port: LazyVectorPort>: SchedulerMachine, ~Copyable {
   public var machine: Machine
   public var port: Port
 
   @_semantics("tarwin.context.any")
-  public init(machine: Machine, port: Port) {
+  public init(machine: consuming Machine, port: Port) {
     self.machine = machine
     self.port = port
   }

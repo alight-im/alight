@@ -302,11 +302,12 @@ public func userMain(_ first: UInt64, _ kernelAddress: UInt64, _ unmappedAddress
   let denied = call(TarwinCall.handleDuplicate, replaced.first, TarwinRights.same)
   guard dead.code == 2, denied.code == 4, dead.changed == 0, denied.changed == 0 else { stop(5) }
 
-  // 5. A number with no call behind it, and an assigned call this kernel's
-  // composition does not serve: both NotSupported, registers intact.
+  // 5. A number with no call behind it is InvalidArgument (decision EX-196:
+  // the number itself is outside the train ABI); an assigned call this
+  // kernel's composition does not serve is Unsupported. Registers intact.
   let unassigned = call(UInt64.max, first)
   let unserved = call(TarwinCall.processExit, 0)
-  guard unassigned.code == 10, unserved.code == 10, unassigned.changed == 0,
+  guard unassigned.code == 1, unserved.code == 10, unassigned.changed == 0,
     unserved.changed == 0
   else { stop(6) }
 

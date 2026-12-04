@@ -49,7 +49,7 @@ public enum SchedulerCoreTopologyFailure: Equatable, Sendable {
 }
 
 /// Outcome of composing the machine's core topology.
-public enum SchedulerCoreTopologyBuild<Machine: SchedulerMachine>: ~Copyable {
+public enum SchedulerCoreTopologyBuild<Machine: SchedulerMachine & ~Copyable>: ~Copyable {
   case built(SchedulerCoreTopology<Machine>)
   case refused(SchedulerCoreTopologyFailure)
 }
@@ -72,7 +72,7 @@ public enum SchedulerCoreTopologyBuild<Machine: SchedulerMachine>: ~Copyable {
 /// `settle` touch one core only: their cost is bounded by the hardware
 /// threads of a core, never by the machine's CPUs or threads.
 @safe
-public struct SchedulerCoreTopology<Machine: SchedulerMachine>: ~Copyable, @unchecked Sendable {
+public struct SchedulerCoreTopology<Machine: SchedulerMachine & ~Copyable>: ~Copyable, @unchecked Sendable {
   private let cores: UnsafeMutableBufferPointer<SchedulerCoreSlot>
   private let lanes: UnsafeMutableBufferPointer<SchedulerCPULane>
   private let siblings: UnsafeMutableBufferPointer<UnsafeMutablePointer<SchedulerHeart<Machine>>>

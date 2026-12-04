@@ -26,10 +26,10 @@ public protocol SchedulerWorkIntervalSink {
 /// failed rather than silently dropping or double-charging interval work;
 /// kernel startup treats a latched failure as fatal to accounting.
 public struct WorkIntervalAccountingMachine<
-  Machine: SchedulerMachine,
+  Machine: SchedulerMachine & ~Copyable,
   Counter: SchedulerCounterSource,
   Sink: SchedulerWorkIntervalSink
->: SchedulerMachine {
+>: SchedulerMachine, ~Copyable {
   public var machine: Machine
   public var counter: Counter
   public var sink: Sink
@@ -46,7 +46,7 @@ public struct WorkIntervalAccountingMachine<
 
   @_semantics("tarwin.context.any")
   public init(
-    machine: Machine, counter: Counter, sink: Sink, cpu: Int, capacity: UInt32
+    machine: consuming Machine, counter: Counter, sink: Sink, cpu: Int, capacity: UInt32
   ) {
     self.machine = machine
     self.counter = counter

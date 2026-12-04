@@ -75,6 +75,19 @@ private final class TcpScaleConnection {
     }
   }
 
+  func openPassive(_ bytes: [UInt8], now: UInt64) -> (opened: Bool, emitted: [CapturedTcpTransmit]) {
+    bytes.withUnsafeBufferPointer { raw in
+      guard let view = TcpSegmentView(bytes: raw) else {
+        fatalError("scale test constructed a malformed TCP SYN")
+      }
+      var opened = false
+      let emitted = capture { emit in
+        opened = core.openPassive(syn: view, ipMark: nil, now: now, emit: emit)
+      }
+      return (opened, emitted)
+    }
+  }
+
   func inputObserved(_ bytes: [UInt8], now: UInt64) -> (events: TcpConnectionEvents, emitted: [CapturedTcpTransmit]) {
     bytes.withUnsafeBufferPointer { raw in
       guard let view = TcpSegmentView(bytes: raw) else {
@@ -96,6 +109,13 @@ private final class TcpScaleConnection {
       }
       return (accepted, emitted)
     }
+  }
+
+  func receiveAvailable() -> [UInt8] {
+    var output = [UInt8](repeating: 0, count: 256)
+    let count = output.withUnsafeMutableBufferPointer { core.receive(into: $0) }
+    output.removeSubrange(count..<output.count)
+    return output
   }
 
   func close(now: UInt64) -> (closed: Bool, emitted: [CapturedTcpTransmit]) {
@@ -120,6 +140,24 @@ private func scaleTcpSegment(
           sequence: TcpSequenceNumber(sequence), acknowledgment: TcpSequenceNumber(acknowledgment),
           flags: flags, window: 256, options: options, payload: payloadBytes)
       else { fatalError("scale test segment does not fit") }
+      return Array(output[..<length])
+    }
+  }
+}
+
+private func wireFromTransmit(_ captured: CapturedTcpTransmit) -> [UInt8] {
+  var bytes = [UInt8](repeating: 0, count: 256)
+  return captured.payload.withUnsafeBufferPointer { payload in
+    bytes.withUnsafeMutableBufferPointer { output in
+      let transmit = captured.transmit
+      guard
+        let length = tcpWriteSegment(
+          into: output, sourcePort: 20_000, destinationPort: 10_000,
+          sequence: transmit.sequence, acknowledgment: transmit.acknowledgment,
+          flags: transmit.flags, window: transmit.window,
+          urgentPointer: transmit.urgentPointer, options: transmit.options,
+          payload: payload)
+      else { fatalError("captured scale transmit does not fit on the wire") }
       return Array(output[..<length])
     }
   }
@@ -234,6 +272,109 @@ private func scaleSynAck(localInitial: UInt32, peerInitial: UInt32) -> [UInt8] {
     if sent.accepted != survivorPayload.count || sent.emitted.isEmpty { closeFailures += 1 }
   }
   #expect(closeFailures == 0)
+}
+
+@Test func thousandsOfTcpConnectionPairsExchangeTrafficInBothDirectionsAtOnce() {
+  // Full two-endpoint connections: 1,024 client/server pairs, 2,048
+  // transport cores live at once. Every handshake completes before traffic,
+  // then both directions of every connection carry independent in-flight
+  // payload before either direction is delivered.
+  let pairCount = 1_024
+  var clients: [TcpScaleConnection] = []
+  var servers: [TcpScaleConnection] = []
+  clients.reserveCapacity(pairCount)
+  servers.reserveCapacity(pairCount)
+
+  var handshakeFailures = 0
+  for index in 0..<pairCount {
+    let clientInitial = UInt32(100_000 + index * 4_096)
+    let serverInitial = UInt32(10_000_000 + index * 4_096)
+    let client = TcpScaleConnection(initialSequence: clientInitial)
+    let server = TcpScaleConnection(initialSequence: serverInitial)
+
+    let syn = client.openActive(now: 10_000)
+    if syn.count != 1 || client.core.state != .synSent { handshakeFailures += 1 }
+    let passive = server.openPassive(wireFromTransmit(syn[0]), now: 10_100)
+    if !passive.opened || server.core.state != .synReceived || passive.emitted.count != 1 {
+      handshakeFailures += 1
+    }
+
+    let clientAnswer = client.inputObserved(
+      wireFromTransmit(passive.emitted[0]), now: 10_200)
+    if !clientAnswer.events.becameEstablished || client.core.state != .established
+      || clientAnswer.emitted.isEmpty
+    {
+      handshakeFailures += 1
+    }
+    let serverAnswer = server.inputObserved(
+      wireFromTransmit(clientAnswer.emitted[clientAnswer.emitted.count - 1]), now: 10_300)
+    if server.core.state != .established || serverAnswer.events.malformed {
+      handshakeFailures += 1
+    }
+
+    // Each endpoint's sequence state is its own: neither initial sequence nor
+    // acknowledgment edge may be borrowed from the other member of the pair.
+    if client.core.initialSendSequence != TcpSequenceNumber(clientInitial)
+      || server.core.initialSendSequence != TcpSequenceNumber(serverInitial)
+    {
+      handshakeFailures += 1
+    }
+    clients.append(client)
+    servers.append(server)
+  }
+  #expect(handshakeFailures == 0)
+  #expect(clients.allSatisfy { $0.core.state == .established })
+  #expect(servers.allSatisfy { $0.core.state == .established })
+
+  var clientWires: [[UInt8]] = []
+  var serverWires: [[UInt8]] = []
+  var clientPayloads: [[UInt8]] = []
+  var serverPayloads: [[UInt8]] = []
+  clientWires.reserveCapacity(pairCount)
+  serverWires.reserveCapacity(pairCount)
+  clientPayloads.reserveCapacity(pairCount)
+  serverPayloads.reserveCapacity(pairCount)
+
+  var sendFailures = 0
+  for index in 0..<pairCount {
+    let clientPayload = (0..<12).map { UInt8((index + $0 * 17) & 0xff) }
+    let serverPayload = (0..<12).map { UInt8((255 &- index &- $0 * 13) & 0xff) }
+    let clientSent = clients[index].send(clientPayload, now: UInt64(20_000 + index))
+    let serverSent = servers[index].send(serverPayload, now: UInt64(20_000 + index))
+    if clientSent.accepted != clientPayload.count || clientSent.emitted.count != 1
+      || serverSent.accepted != serverPayload.count || serverSent.emitted.count != 1
+    {
+      sendFailures += 1
+    } else {
+      if clientSent.emitted[0].payload != clientPayload
+        || serverSent.emitted[0].payload != serverPayload
+      {
+        sendFailures += 1
+      }
+      clientWires.append(wireFromTransmit(clientSent.emitted[0]))
+      serverWires.append(wireFromTransmit(serverSent.emitted[0]))
+      clientPayloads.append(clientPayload)
+      serverPayloads.append(serverPayload)
+    }
+  }
+  #expect(sendFailures == 0)
+  #expect(clients.allSatisfy { $0.core.bytesInFlight == 12 })
+  #expect(servers.allSatisfy { $0.core.bytesInFlight == 12 })
+
+  // Deliver both directions after the whole population has gone in flight.
+  // Receive order and byte identity must remain pair-local across all 2,048
+  // endpoints.
+  var deliveryFailures = 0
+  for index in 0..<pairCount {
+    let serverInput = servers[index].inputObserved(clientWires[index], now: UInt64(30_000 + index))
+    let clientInput = clients[index].inputObserved(serverWires[index], now: UInt64(30_000 + index))
+    if !serverInput.events.dataAvailable || !clientInput.events.dataAvailable {
+      deliveryFailures += 1
+    }
+    if servers[index].receiveAvailable() != clientPayloads[index] { deliveryFailures += 1 }
+    if clients[index].receiveAvailable() != serverPayloads[index] { deliveryFailures += 1 }
+  }
+  #expect(deliveryFailures == 0)
 }
 
 @Test func tcpConnectionPopulationRetransmitsIndependentlyAtScale() {

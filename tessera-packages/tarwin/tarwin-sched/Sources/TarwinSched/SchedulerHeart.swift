@@ -172,7 +172,7 @@ public enum SchedulerExtendedVectorTrap: Equatable, Sendable {
 /// side effects are impossible to reorder or omit. A dispatching operation
 /// accounts time in the queue first, then saves the old frame, then restores
 /// the new frame or enters idle. That is the only ordering exposed here.
-public struct SchedulerHeart<Machine: SchedulerMachine>: ~Copyable {
+public struct SchedulerHeart<Machine: SchedulerMachine & ~Copyable>: ~Copyable {
   public private(set) var cpu: BootstrapCPU
   public var machine: Machine
   private var pendingIdleState: Int?
@@ -190,7 +190,7 @@ public struct SchedulerHeart<Machine: SchedulerMachine>: ~Copyable {
   private var kernelFPUnitsInFlight = false
 
   @_semantics("tarwin.context.any")
-  public init(now: UInt64, identity: UInt64, machine: Machine) {
+  public init(now: UInt64, identity: UInt64, machine: consuming Machine) {
     cpu = BootstrapCPU(now: now, identity: identity)
     self.machine = machine
   }

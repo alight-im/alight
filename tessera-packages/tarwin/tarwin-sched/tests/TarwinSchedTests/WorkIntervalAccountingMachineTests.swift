@@ -68,18 +68,16 @@ final class WorkIntervalAccountingMachineTests: XCTestCase {
     WorkIntervalFrameMachine, WorkIntervalCounter, WorkIntervalSink
   >
 
-  private func make() -> (WorkIntervalRecorder, Adapted) {
-    let recorder = WorkIntervalRecorder()
-    let adapted = Adapted(
+  private func makeMachine(recorder: WorkIntervalRecorder) -> Adapted {
+    Adapted(
       machine: WorkIntervalFrameMachine(recorder: recorder),
       counter: WorkIntervalCounter(recorder: recorder),
       sink: WorkIntervalSink(recorder: recorder), cpu: 2, capacity: 800)
-    return (recorder, adapted)
   }
 
   func testSlicesCloseBeforeTheOutgoingFrameSaveAndOpenAfterRestore() {
-    let (recorder, adapted) = make()
-    var heart = SchedulerHeart(now: 0, identity: 1, machine: adapted)
+    let recorder = WorkIntervalRecorder()
+    var heart = SchedulerHeart(now: 0, identity: 1, machine: makeMachine(recorder: recorder))
     XCTAssertTrue(heart.create(id: 1, qos: SchedClass.normal))
     XCTAssertTrue(heart.create(id: 2, qos: SchedClass.interactive))
 
@@ -98,8 +96,8 @@ final class WorkIntervalAccountingMachineTests: XCTestCase {
   }
 
   func testDonatedExecutionChargesTheExecutingWorkerToTheInterval() {
-    let (recorder, adapted) = make()
-    var machine = adapted
+    let recorder = WorkIntervalRecorder()
+    var machine = makeMachine(recorder: recorder)
     machine.beginCPUAccounting(executing: 8, charging: 7)
     machine.endCPUAccounting(executing: 8, charging: 7)
     XCTAssertFalse(machine.accountingFailed)
@@ -111,8 +109,8 @@ final class WorkIntervalAccountingMachineTests: XCTestCase {
   }
 
   func testMismatchedOrNestedRunsLatchInsteadOfChargingTwice() {
-    let (recorder, adapted) = make()
-    var machine = adapted
+    let recorder = WorkIntervalRecorder()
+    var machine = makeMachine(recorder: recorder)
     machine.beginCPUAccounting(executing: 8, charging: 7)
     machine.endCPUAccounting(executing: 8, charging: 8)
     XCTAssertTrue(machine.accountingFailed)
@@ -122,15 +120,15 @@ final class WorkIntervalAccountingMachineTests: XCTestCase {
       return false
     }.count, 0)
 
-    machine = make().1
-    machine.beginCPUAccounting(executing: 8, charging: 7)
-    machine.beginCPUAccounting(executing: 8, charging: 7)
-    XCTAssertTrue(machine.accountingFailed)
+    var nested = makeMachine(recorder: recorder)
+    nested.beginCPUAccounting(executing: 8, charging: 7)
+    nested.beginCPUAccounting(executing: 8, charging: 7)
+    XCTAssertTrue(nested.accountingFailed)
   }
 
   func testCounterRegressionLatchesInsteadOfChargingBackwards() {
-    let (recorder, adapted) = make()
-    var machine = adapted
+    let recorder = WorkIntervalRecorder()
+    var machine = makeMachine(recorder: recorder)
     machine.beginCPUAccounting(executing: 8, charging: 7)
     recorder.nextCounter = 1
     machine.endCPUAccounting(executing: 8, charging: 7)
@@ -143,7 +141,7 @@ final class WorkIntervalAccountingMachineTests: XCTestCase {
   }
 
   func testWorkIntervalSliceAccountingBenchmark() {
-    var machine = make().1
+    var machine = makeMachine(recorder: WorkIntervalRecorder())
     machine.sink.recordEvents = false
     measure {
       for _ in 0..<1_024 {

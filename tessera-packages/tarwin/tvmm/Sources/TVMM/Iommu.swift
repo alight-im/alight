@@ -828,4 +828,218 @@ private final class IommuBackend: VirtioPCIBackend {
     configuration[36] = UInt8(value)
     return true
   }
+
+  // MARK: Stopped state (VM-046)
+
+  /// The control-plane state is part of the machine: translations are what
+  /// isolate every assigned endpoint, and a fault the device accepted but
+  /// has not yet put in an event buffer is exactly-once device state. Host
+  /// endpoint properties and MMIO apertures are not carried; they are
+  /// machine-composition facts and are re-derived and compared here, so a
+  /// record cannot smuggle a different authority set onto another machine.
+  func stoppedState() -> [UInt8]? {
+    var out = StateWriter()
+    out.put(counted: encodeQueues([requestPump, eventPump], master: master))
+    out.put(UInt64(machine.domains.count), 1)
+    for domain in machine.domains {
+      out.put(UInt64(domain.translations.id), 4)
+      out.put(domain.bypass)
+      out.put(UInt64(domain.endpoints.count), 2)
+      for endpoint in domain.endpoints { out.put(UInt64(endpoint), 4) }
+      let translations = domain.translations.maps.sorted {
+        ($0.start, $0.end, $0.physical, $0.flags) < ($1.start, $1.end, $1.physical, $1.flags)
+      }
+      out.put(UInt64(translations.count), 2)
+      for translation in translations {
+        out.put(translation.start, 8)
+        out.put(translation.end, 8)
+        out.put(translation.physical, 8)
+        out.put(translation.flags, 4)
+        out.put(0, 4)
+      }
+    }
+    out.put(UInt64(pendingFaults.count), 2)
+    for fault in pendingFaults {
+      out.put(UInt64(fault.reason), 1)
+      out.put(0, 3)
+      out.put(UInt64(fault.flags), 4)
+      out.put(UInt64(fault.endpoint), 4)
+      out.put(0, 4)
+      out.put(fault.address, 8)
+    }
+    return out.bytes
+  }
+
+  private func endpointFacts(
+    _ endpoint: UInt32
+  ) -> (reservations: [VirtioIommuReservedMemory], apertures: [VirtioIommuMemoryAperture])? {
+    guard host.endpointExists(endpoint),
+      let reservations = canonicalIommuReservedMemory(
+        host.reservedMemory(for: endpoint), probeSize: VirtioIommuMachine.probeSize),
+      let apertures = canonicalIommuMemoryApertures(host.mmioApertures(for: endpoint))
+    else { return nil }
+    for aperture in apertures {
+      guard aperture.start % machine.pageSize == 0,
+        aperture.end % machine.pageSize == machine.pageSize - 1,
+        !apertureOverlapsRam(aperture, machine.ram)
+      else { return nil }
+    }
+    return (reservations, apertures)
+  }
+
+  private func translationIsValid(
+    _ translation: GuestTranslation,
+    reservations: [VirtioIommuReservedMemory],
+    apertures: [VirtioIommuMemoryAperture],
+    mmioNegotiated: Bool
+  ) -> Bool {
+    guard translation.start >= machine.inputStart, translation.end <= machine.inputEnd,
+      translation.start <= translation.end,
+      translation.start % machine.pageSize == 0,
+      translation.end % machine.pageSize == machine.pageSize - 1,
+      translation.flags != 0, translation.flags & ~7 == 0,
+      translation.physical % machine.pageSize == 0,
+      translation.end - translation.start != UInt64.max
+    else { return false }
+    for region in reservations where translation.start <= region.end && region.start <= translation.end {
+      return false
+    }
+    let size = translation.end - translation.start + 1
+    if translation.flags & 4 != 0 {
+      return mmioNegotiated
+        && apertures.contains { apertureContains($0, translation.physical, size) }
+    }
+    return containsSpan(machine.ram, translation.physical, size)
+  }
+
+  /// Restore the control plane into a device that has not run. Everything
+  /// is decoded and validated before the host nested-translation snapshot is
+  /// replaced; if queue-pinning or bus-mastering then fails, the virtio reset
+  /// path withdraws that snapshot again, so no partial authority survives a
+  /// refused record.
+  func restoreStoppedState(_ bytes: [UInt8], queues: [SplitQueueLayout]) -> Bool {
+    guard machine.domains.isEmpty, pendingFaults.isEmpty,
+      requestPump == nil, eventPump == nil
+    else { return false }
+    // decodeTransport has already installed the transport record. Make its
+    // accepted feature bits visible here before validating model state, so a
+    // record cannot pair an MMIO mapping or bypass domain with a negotiation
+    // that could never have produced it.
+    transportStateDidChange()
+    var input = StateReader(bytes)
+    guard let queueState = decodeQueues(input.counted(), count: 2, layouts: queues)
+    else { return false }
+
+    let domainCount = Int(input.take(1))
+    guard domainCount <= 64, !input.failed else { return false }
+    var restoredDomains: [VirtioIommuDomainState] = []
+    var previousDomain: UInt64 = 0
+    var seenEndpoints = Set<UInt32>()
+    for _ in 0..<domainCount {
+      let domainID = input.take(4)
+      let bypass = input.flag()
+      let endpointCount = Int(input.take(2))
+      guard domainID >= UInt64(machine.domainStart), domainID <= UInt64(machine.domainEnd),
+        domainID > previousDomain, endpointCount > 0, endpointCount <= 256
+      else { return false }
+      previousDomain = domainID
+      var endpoints: [UInt32] = []
+      var endpointReservations: [UInt32: [VirtioIommuReservedMemory]] = [:]
+      var endpointApertures: [UInt32: [VirtioIommuMemoryAperture]] = [:]
+      var previousEndpoint: UInt32 = 0
+      for endpointIndex in 0..<endpointCount {
+        let endpoint = UInt32(input.take(4))
+        guard endpointIndex == 0 || endpoint > previousEndpoint,
+          seenEndpoints.insert(endpoint).inserted,
+          let facts = endpointFacts(endpoint)
+        else { return false }
+        previousEndpoint = endpoint
+        if let first = endpoints.first,
+          endpointReservations[first] != facts.reservations
+            || endpointApertures[first] != facts.apertures
+        { return false }
+        endpoints.append(endpoint)
+        endpointReservations[endpoint] = facts.reservations
+        endpointApertures[endpoint] = facts.apertures
+      }
+
+      let translationCount = Int(input.take(2))
+      guard translationCount <= machine.maxMappingsPerDomain,
+        translationCount == 0 || mapUnmapNegotiated,
+        !bypass || (bypassConfigNegotiated && translationCount == 0)
+      else { return false }
+      let first = endpoints[0]
+      let reservations = endpointReservations[first] ?? []
+      let apertures = endpointApertures[first] ?? []
+      var translations: [GuestTranslation] = []
+      var previousEnd: UInt64?
+      for _ in 0..<translationCount {
+        let start = input.take(8)
+        let end = input.take(8)
+        let physical = input.take(8)
+        let flags = input.take(4)
+        guard input.take(4) == 0, !input.failed else { return false }
+        let translation = GuestTranslation(start: start, end: end, physical: physical, flags: flags)
+        guard translationIsValid(
+          translation, reservations: reservations, apertures: apertures,
+          mmioNegotiated: mmioNegotiated),
+          previousEnd.map({ start > $0 }) ?? true
+        else { return false }
+        previousEnd = end
+        translations.append(translation)
+      }
+      var domain = VirtioIommuDomainState(
+        id: UInt32(domainID), pageSize: machine.pageSize,
+        maxMappings: machine.maxMappingsPerDomain, ram: machine.ram, bypass: bypass)
+      domain.endpoints = endpoints
+      domain.endpointReservations = endpointReservations
+      domain.endpointMmioApertures = endpointApertures
+      domain.translations.maps = translations
+      restoredDomains.append(domain)
+    }
+
+    let faultCount = Int(input.take(2))
+    guard faultCount <= 64, !input.failed else { return false }
+    var restoredFaults: [VirtioIommuFault] = []
+    for _ in 0..<faultCount {
+      let reason = UInt8(input.take(1))
+      guard input.take(3) == 0 else { return false }
+      let flags = UInt32(input.take(4))
+      let endpoint = UInt32(input.take(4))
+      guard input.take(4) == 0, !input.failed else { return false }
+      let address = input.take(8)
+      guard host.endpointExists(endpoint),
+        let fault = VirtioIommuFault(
+          reason: reason, flags: flags, endpoint: endpoint, address: address)
+      else { return false }
+      restoredFaults.append(fault)
+    }
+    guard input.finished, host.installTranslations(restoredDomains) else { return false }
+
+    machine.domains = restoredDomains
+    pendingFaults = restoredFaults
+    // Which queues exist depends on what the driver negotiated.
+    transportStateDidChange()
+    for (queue, position) in queueState.queues.enumerated() {
+      guard let position else { continue }
+      guard pin(queue: queue, layout: queues[queue]) else {
+        _ = reset()
+        return false
+      }
+      if queue == 0 {
+        requestPump?.nextAvail = position.nextAvail
+        requestPump?.nextUsed = position.nextUsed
+        requestPump?.broken = position.broken
+      } else {
+        eventPump?.nextAvail = position.nextAvail
+        eventPump?.nextUsed = position.nextUsed
+        eventPump?.broken = position.broken
+      }
+    }
+    guard setBusMaster(queueState.master) else {
+      _ = reset()
+      return false
+    }
+    return true
+  }
 }

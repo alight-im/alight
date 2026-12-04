@@ -54,7 +54,7 @@ public enum KernelSchedulerFault: UInt8, Equatable, Sendable {
 /// otherwise.
 public protocol KernelSchedulerPlatform {
   /// The run queue's machine boundary on this architecture.
-  associatedtype Machine: SchedulerMachine
+  associatedtype Machine: SchedulerMachine & ~Copyable
 
   /// The counter the clocks were made over.
   @_semantics("tarwin.context.any")

@@ -33,8 +33,8 @@ public protocol SchedulerCPUAccountingBinding: ~Copyable {
 /// than silently producing a partially ordered clock. Kernel startup code is
 /// responsible for treating a latched failure as fatal to accounting.
 public struct CPUAccountingMachine<
-  Machine: SchedulerMachine,
-  Binding: SchedulerCPUAccountingBinding,
+  Machine: SchedulerMachine & ~Copyable,
+  Binding: SchedulerCPUAccountingBinding & ~Copyable,
   Counter: SchedulerCounterSource
 >: SchedulerMachine, ~Copyable {
   public var machine: Machine
@@ -47,7 +47,7 @@ public struct CPUAccountingMachine<
   public private(set) var accountingFailed = false
 
   @_semantics("tarwin.context.any")
-  public init(machine: Machine, binding: Binding, counter: Counter, cpu: Int) {
+  public init(machine: consuming Machine, binding: consuming Binding, counter: Counter, cpu: Int) {
     self.machine = machine
     self.binding = binding
     self.counter = counter

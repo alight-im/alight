@@ -189,7 +189,7 @@ public struct SchedulerEnergyCoordinator: ~Copyable, @unchecked Sendable {
   // is passed on. The caller keeps all three pinned and serialized.
   @discardableResult
   @_semantics("tarwin.context.any")
-  public borrowing func runFrequencyPass<Machine: SchedulerMachine, Hardware: SchedulerFrequencyHardware>(
+  public borrowing func runFrequencyPass<Machine: SchedulerMachine & ~Copyable, Hardware: SchedulerFrequencyHardware>(
     scheduler: borrowing SchedulerSMPCoordinator<Machine>, cluster: UInt32, now: UInt64,
     utilizationSamples: UnsafeMutableBufferPointer<SchedulerCPUUtilizationSample?>,
     workIntervalPpb: UInt32, boostPolicy: FrequencyBoostPolicy,
@@ -238,7 +238,7 @@ public struct SchedulerEnergyCoordinator: ~Copyable, @unchecked Sendable {
   // buffer pinned and serialized under the scheduler composition lock.
   @discardableResult
   @_semantics("tarwin.context.any")
-  public borrowing func runCapacityWeightedFrequencyPass<Machine: SchedulerMachine, Hardware: SchedulerFrequencyHardware>(
+  public borrowing func runCapacityWeightedFrequencyPass<Machine: SchedulerMachine & ~Copyable, Hardware: SchedulerFrequencyHardware>(
     scheduler: borrowing SchedulerSMPCoordinator<Machine>,
     cpus: UnsafeBufferPointer<SchedulerCPUReference<Machine>>, cluster: UInt32, now: UInt64,
     utilizationSamples: UnsafeMutableBufferPointer<SchedulerCPUUtilizationSample?>,
@@ -304,7 +304,7 @@ public struct SchedulerEnergyCoordinator: ~Copyable, @unchecked Sendable {
   // four-value pressure enum, so the loop is constant-work.
   @discardableResult
   @_semantics("tarwin.context.any")
-  public borrowing func applyThermalPressure<Machine: SchedulerMachine, Hardware: SchedulerFrequencyHardware>(
+  public borrowing func applyThermalPressure<Machine: SchedulerMachine & ~Copyable, Hardware: SchedulerFrequencyHardware>(
     scheduler: borrowing SchedulerSMPCoordinator<Machine>, cluster: UInt32,
     pressure: ThermalPressureLevel, now: UInt64,
     utilizationSamples: UnsafeMutableBufferPointer<SchedulerCPUUtilizationSample?>,
@@ -360,7 +360,7 @@ public struct SchedulerEnergyCoordinator: ~Copyable, @unchecked Sendable {
   // same composition serialization.
   @discardableResult
   @_semantics("tarwin.context.any")
-  public borrowing func applyCapacityWeightedThermalPressure<Machine: SchedulerMachine, Hardware: SchedulerFrequencyHardware>(
+  public borrowing func applyCapacityWeightedThermalPressure<Machine: SchedulerMachine & ~Copyable, Hardware: SchedulerFrequencyHardware>(
     scheduler: borrowing SchedulerSMPCoordinator<Machine>,
     cpus: UnsafeBufferPointer<SchedulerCPUReference<Machine>>, cluster: UInt32,
     pressure: ThermalPressureLevel, now: UInt64,

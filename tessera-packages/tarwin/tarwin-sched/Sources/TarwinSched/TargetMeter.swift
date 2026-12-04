@@ -324,8 +324,8 @@ public protocol SchedulerTargetClock {
 /// read before the wrapped machine observes the event, so what the machine
 /// spends on a trace record of the switch is in its cost.
 @safe
-public struct SchedulerTargetMachine<Machine: SchedulerMachine, Clock: SchedulerTargetClock>:
-  SchedulerMachine
+public struct SchedulerTargetMachine<Machine: SchedulerMachine & ~Copyable, Clock: SchedulerTargetClock>:
+  SchedulerMachine, ~Copyable
 {
   public var machine: Machine
   public var clock: Clock
@@ -337,7 +337,7 @@ public struct SchedulerTargetMachine<Machine: SchedulerMachine, Clock: Scheduler
   // Invariant: The caller passes a composed meter that stays valid, and is
   // written by no one else, for as long as this machine schedules its CPU.
   @_semantics("tarwin.context.any")
-  public init(machine: Machine, clock: Clock, meter: SchedulerTargetMeter) {
+  public init(machine: consuming Machine, clock: Clock, meter: SchedulerTargetMeter) {
     self.machine = machine
     self.clock = clock
     self.meter = meter
