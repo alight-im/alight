@@ -190,12 +190,30 @@ public enum BootWiring {
     return placedCount
   }
 
+  /// The order of a wiring already proven valid. BootChain uses this after
+  /// its own validation; the public entry point below validates first rather
+  /// than silently ignoring an out-of-range reference while building the
+  /// dependency masks.
+  // Invariant: `order` is written only below the service count it was sized
+  // for; the caller's validation bounded the count and every reference.
+  @_semantics("tarwin.context.any")
+  static func startOrderOfValidated(
+    _ services: UnsafeBufferPointer<BootWiringService>,
+    into order: UnsafeMutableBufferPointer<Int>
+  ) -> Bool {
+    guard order.count == services.count, !services.isEmpty, services.count <= 64 else {
+      return false
+    }
+    return unsafe selectOrder(services.count, masks: referenceMasks(services), into: order) != nil
+  }
+
   /// The order the kernel starts the services in: a referenced service
   /// always before everyone who references it, so when a startup message
   /// is written every service it names is already registered and its peer
   /// end is still the kernel's to give. `order` is caller storage of
   /// exactly `services.count` slots, filled with service indices when the
-  /// answer is true; false means the graph cannot be ordered.
+  /// answer is true; false means the wiring is invalid or its graph cannot
+  /// be ordered.
   ///
   /// The sort is a bounded repeated selection over at most the table's
   /// fixed service capacity of 64; its cost never depends on anything
@@ -207,12 +225,8 @@ public enum BootWiring {
     _ services: UnsafeBufferPointer<BootWiringService>,
     into order: UnsafeMutableBufferPointer<Int>
   ) -> Bool {
-    guard order.count == services.count, !services.isEmpty, services.count <= 64 else {
-      return false
-    }
-    // The same selection the validator's cycle proof runs: a validated
-    // wiring always orders, an unvalidated one answers false here.
-    return unsafe selectOrder(services.count, masks: referenceMasks(services), into: order) != nil
+    guard unsafe validate(services) == .valid else { return false }
+    return unsafe startOrderOfValidated(services, into: order)
   }
 }
 
@@ -240,6 +254,40 @@ public enum BootResolutionOutcome: Equatable {
 
 public enum BootWiringResolution {
 
+  /// Restore the peer endpoints of the first `limit` entries of one
+  /// service's resolved wiring. This is the rollback half of the atomic
+  /// batch: usable only before the startup write has published, because a
+  /// published message owns the endpoints it carried. Entries that were
+  /// never consumed restore as false and are ignored — after a failed boot
+  /// step the caller needs the endpoints that were rolled back, not a
+  /// second failure cascading out of cleanup.
+  // Invariant: reads stay below both the wiring entry count and the handle
+  // count; the table validates every token and consumed state itself.
+  @_semantics("tarwin.context.any")
+  static func restoreConsumedEndpoints(
+    service: Int,
+    wiring services: UnsafeBufferPointer<BootWiringService>,
+    registry table: inout BootServiceTable,
+    handles: UnsafeBufferPointer<UInt64>,
+    entries limit: Int
+  ) {
+    guard service < services.count else { return }
+    let entries = unsafe services[service].entries
+    let upper = limit < entries.count ? limit : entries.count
+    guard upper > 0 else { return }
+    for index in 0..<upper {
+      guard index < handles.count else { return }
+      let entry = unsafe entries[index]
+      guard entry.kind == .servicePeer else { continue }
+      let target = Int(entry.operand)
+      guard target < services.count,
+        let registration = unsafe table.lookup(name: services[target].name)
+      else { continue }
+      _ = table.restoreConsumedEndpoint(
+        token: registration.token, endpoint: unsafe handles[index])
+    }
+  }
+
   /// Resolve one service's startup entries into the concrete tag/handle
   /// list the privileged startup write carries. This is the boot chain's
   /// service discovery: `kernelObject` entries ask the composition for the
@@ -252,7 +300,10 @@ public enum BootWiringResolution {
   /// first failure with its entry index. On any failure nothing is
   /// consumed: resolution is a dry run first and a consumption pass only
   /// when every entry resolved — a startup write that cannot be completed
-  /// leaves every other service's wiring intact.
+  /// leaves every other service's wiring intact. The object ordinal is
+  /// read exactly once, in the dry run, so a stateful or changing
+  /// composition cannot pass the proof and then answer differently to the
+  /// consumption pass.
   // Invariant: `tags`/`handles` are written only below the entry count the
   // caller sized them for; consumption happens only after the full dry run
   // resolved, keeping the exactly-once and all-or-nothing rules.
@@ -270,7 +321,8 @@ public enum BootWiringResolution {
     guard tags.count >= entries.count, handles.count >= entries.count else {
       return .failed(.outputTooSmall, 0)
     }
-    // Dry run: prove every entry before consuming anything.
+    // Dry run: prove every entry before consuming anything, capturing the
+    // concrete handle each entry will carry at the same time.
     for index in entries.indices {
       let entry = unsafe entries[index]
       switch entry.kind {
@@ -278,12 +330,13 @@ public enum BootWiringResolution {
         guard let token = object(entry.operand), token != 0 else {
           return .failed(.missingObject, index)
         }
+        unsafe handles[index] = token
       case .servicePeer:
         let target = Int(entry.operand)
         guard target < services.count else {
           return .failed(.unregisteredService, index)
         }
-        guard let registration = table.lookup(name: unsafe services[target].name) else {
+        guard let registration = unsafe table.lookup(name: services[target].name) else {
           return .failed(.unregisteredService, index)
         }
         // A registration whose endpoint is zero was already consumed; the
@@ -292,20 +345,26 @@ public enum BootWiringResolution {
         guard registration.endpoint != 0 else {
           return .failed(.consumedPeer, index)
         }
+        unsafe handles[index] = registration.endpoint
       }
     }
     // Consumption pass: every entry resolves, so now take the peer ends.
     for index in entries.indices {
       let entry = unsafe entries[index]
-      switch entry.kind {
-      case .kernelObject:
-        unsafe handles[index] = object(entry.operand) ?? 0
-      case .servicePeer:
+      if entry.kind == .servicePeer {
         let target = Int(entry.operand)
-        guard let registration = table.lookup(name: unsafe services[target].name) else {
+        guard let registration = unsafe table.lookup(name: services[target].name) else {
+          unsafe restoreConsumedEndpoints(
+            service: service, wiring: services, registry: &table,
+            handles: UnsafeBufferPointer(start: handles.baseAddress, count: handles.count),
+            entries: index)
           return .failed(.unregisteredService, index)
         }
         guard table.consumeEndpoint(token: registration.token) else {
+          unsafe restoreConsumedEndpoints(
+            service: service, wiring: services, registry: &table,
+            handles: UnsafeBufferPointer(start: handles.baseAddress, count: handles.count),
+            entries: index)
           return .failed(.consumedPeer, index)
         }
         unsafe handles[index] = registration.endpoint

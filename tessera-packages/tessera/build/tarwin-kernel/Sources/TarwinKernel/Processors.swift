@@ -135,10 +135,11 @@ func processorIsOnline(_ index: Int) -> Bool {
 }
 
 #if arch(arm64) || arch(riscv64) || arch(x86_64)
-  /// Stack-table owner of processor `index`'s idle stack: past every
-  /// run-queue thread's (Scheduler.swift).
+  /// Stack-table owner of processor `index`'s idle stack: owner 1 is the
+  /// bootstrap's first thread, owners 2 through 65 the idle stacks, and the
+  /// machine-wide kernel thread table's slots follow (Scheduler.swift).
   private func idleStackOwner(_ index: Int) -> KernelStackOwner {
-    .thread(UInt64(kernelThreadLimit) + 1 + UInt64(index))
+    .thread(2 + UInt64(index))
   }
 
   /// Stacks, control block and start page of processor `index`. Called with

@@ -413,6 +413,32 @@ final class SimulationTests: XCTestCase {
     XCTAssertEqual(bus.model.findings, [])
   }
 
+  func testEnumerationChoosesTheNextConfigurationWhenBandwidthWillNotAdmitTheFirst() throws {
+    var configuration = SimulatedXHCIConfiguration()
+    configuration.highSpeedPeriodicBytes = 20
+    // Configuration 1's isochronous endpoint needs 24 bytes each microframe
+    // once its interval is accounted for. Configuration 2's sparse interrupt
+    // endpoint fits in the controller's 20-byte periodic budget.
+    let wide = SimulatedEndpoint(address: 0x82, attributes: 0x05, maxPacket: 192, interval: 4)
+    let narrow = SimulatedEndpoint(address: 0x81, attributes: 0x03, maxPacket: 8, interval: 10)
+    let device = SimulatedUsbDevice(
+      speed: .high,
+      configurations: [
+        SimulatedConfiguration(
+          value: 1, attributes: 0x80, maxPower: 50,
+          interfaces: [SimulatedInterface(number: 0, classCode: 255, endpoints: [wide])]),
+        SimulatedConfiguration(
+          value: 2, attributes: 0x80, maxPower: 50,
+          interfaces: [SimulatedInterface(number: 0, classCode: 255, endpoints: [narrow])]),
+      ])
+    let bus = try Bus(configuration) { $0.attach(device, port: 1) }
+    let info = try XCTUnwrap(bus.device(at: [1]))
+    XCTAssertEqual(device.configuration, 2)
+    XCTAssertEqual(info.configuration.configurationValue, 2)
+    XCTAssertEqual(bus.refused.map(\.path), [])
+    XCTAssertEqual(bus.model.findings, [])
+  }
+
   func testAnInterfaceTheControllerHasNoBandwidthForStaysInItsSetting() throws {
     var configuration = SimulatedXHCIConfiguration()
     configuration.highSpeedPeriodicBytes = 20

@@ -152,35 +152,21 @@ import TarwinTrace
   private let probeSeenMark: UInt64 = 0x100
 
   /// The probe's routine on one processor (interrupts masked, on the
-  /// exception stack): leave the address for the processor's first thread
-  /// and make it ready. The boot processor's own threads run the probe.
+  /// exception stack): read the byte at the address and say what was
+  /// there. The read is this processor's, which is what the probe proves
+  /// of its cached translations; a byte the heap has withdrawn is a kernel
+  /// fault here, which is what the probe intends of the second round. The
+  /// startup thread re-checks the evidence at every timed wake, so the
+  /// record needs no wake of its own.
   @_semantics("tarwin.context.any")
   func shootdownProbeRequest(_ address: UInt64) {
-    guard currentProcessorIndex() != 0, let scheduler = processorScheduler() else { return }
-    scheduler.pointee.probeAddress.storeRelease(address)
-    _ = scheduler.pointee.pendingWake.bitwiseOrAcqRel(UInt64(1) << UInt64(processorThreadID))
-    archRequestThreadWork()
-  }
-
-  /// The first thread of a started processor, for the rest of its life:
-  /// read the byte at each address the probe sends and say what was there.
-  func shootdownProbeReader(_ scheduler: UnsafeMutablePointer<ProcessorScheduler>) -> Never {
-    while true {
-      let token = archMaskInterrupts()
-      let address = scheduler.pointee.probeAddress.exchangeSeqCst(0)
-      guard let byte = UnsafePointer<UInt8>(bitPattern: UInt(address)) else {
-        sleepRunningThread()
-        archRestoreInterrupts(token)
-        continue
-      }
-      archRestoreInterrupts(token)
-      // Reachable memory answers; anything else is a kernel fault here.
-      let seen = byte.pointee
-      let again = archMaskInterrupts()
-      scheduler.pointee.probeSeen.storeRelease(probeSeenMark | UInt64(seen))
-      wakeKernelThread(processor: 0, startupThreadID)
-      archRestoreInterrupts(again)
-    }
+    guard currentProcessorIndex() != 0, let scheduler = processorScheduler(),
+      let byte = UnsafePointer<UInt8>(bitPattern: UInt(address))
+    else { return }
+    // Invariant: the probe sends only memory of the heap's large range,
+    // which is either reachable or a kernel fault to read, never undefined.
+    let seen = byte.pointee
+    scheduler.pointee.probeSeen.storeRelease(probeSeenMark | UInt64(seen))
   }
 
   /// Whether every other processor that runs threads has read `expected`.

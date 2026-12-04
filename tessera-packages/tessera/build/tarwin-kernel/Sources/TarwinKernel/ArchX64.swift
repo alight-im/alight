@@ -384,6 +384,10 @@
   func archUnmaskInterrupts() { x64UnmaskInterrupts() }
   func archWaitForInterrupt() { x64WaitForInterrupt() }
 
+  /// The processor's pause in a spin loop.
+  @_semantics("tarwin.context.any")
+  func archSpinHint() { x64SpinPause() }
+
   /// The target processor's x2APIC identifier. `KernelProcessorTable` keeps
   /// architecture hardware identifiers in words; on x64 they are the local
   /// or x2APIC identifiers the MADT states.

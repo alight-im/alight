@@ -16,6 +16,7 @@ let package = Package(
     .package(path: "../../tarwin-syscall"),
     .package(name: "TarwinProviders", path: "../../tarwin-syscall/providers"),
     .package(name: "TarwinMemoryKernel", path: "../../tarwin-mm/memory-kernel"),
+    .package(name: "TarwinLaunchKernel", path: "../../tarwin-syscall/launch"),
   ],
   targets: [
     .target(
@@ -31,6 +32,7 @@ let package = Package(
         .product(name: "TarwinKernelCalls", package: "TarwinProviders"),
         .product(name: "TarwinObjectCalls", package: "TarwinProviders"),
         .product(name: "TarwinMemoryKernel", package: "TarwinMemoryKernel"),
+        .product(name: "TarwinLaunchKernel", package: "TarwinLaunchKernel"),
       ], swiftSettings: [.strictMemorySafety()]),
     .testTarget(name: "TarwinTaskLifecycleTests", dependencies: ["TarwinTaskLifecycle"]),
   ])

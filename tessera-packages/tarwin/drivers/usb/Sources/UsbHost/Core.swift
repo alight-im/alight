@@ -279,8 +279,33 @@ extension XHCIController {
       }
       guard let set = UsbConfigurationSet(parsed, expectedCount: descriptor.configurationCount)
       else { throw .hardware(0, "device's configurations are inconsistent") }
-      guard let configuration = set.select(speed: speed, availableMilliamps: budget) else {
+      let candidates = set.configurations.filter {
+        admitUsbConfigurationPower(
+          encodedMaxPower: $0.encodedMaxPower, speed: speed, availableMilliamps: budget) == .admit
+      }.sorted { $0.configurationValue < $1.configurationValue }
+      guard !candidates.isEmpty else {
         throw .unsupported("no configuration fits the port's power budget")
+      }
+
+      // Power admission is descriptor arithmetic; periodic bandwidth is the
+      // controller's admission decision. Ask for the lowest-valued powered
+      // configuration first, and fall back only when the controller answers
+      // that its bandwidth budget cannot take that configuration's endpoints.
+      var configuration: UsbConfigurationDescription?
+      var bandwidthError: DriverError?
+      for candidate in candidates {
+        do throws(DriverError) {
+          try configureInitialEndpoints(slot, configuration: candidate)
+          configuration = candidate
+          break
+        } catch {
+          guard case .hardware(let code, _) = error, code == Completion.bandwidth else { throw error }
+          bandwidthError = error
+        }
+      }
+      guard let configuration else {
+        if let bandwidthError { throw bandwidthError }
+        throw .hardware(0, "no configuration could be admitted")
       }
 
       slot.configuration = configuration
@@ -288,24 +313,6 @@ extension XHCIController {
         encodedMaxPower: configuration.encodedMaxPower, speed: speed)
       slot.functions = Self.functionInterfaces(
         raw[configuration.configurationValue]!, configuration)
-      // Tell the controller about the endpoints, then the device.
-      var contexts: [UInt8: [UInt32]] = [:]
-      var add: UInt32 = 1
-      var highest: UInt8 = 1
-      for interface in configuration.interfaces where interface.alternateSetting == 0 {
-        for endpoint in interface.endpoints {
-          let dci = Self.dci(endpoint.address)
-          let ring = try memory.allocate(bytes: ProducerRing.bytes).get()
-          slot.rings[dci] = ProducerRing(base: ring)
-          slot.endpoints[endpoint.address] = endpoint
-          contexts[dci] = endpointContext(endpoint, speed: speed, ring: ring)
-          add |= 1 << UInt32(dci)
-          highest = max(highest, dci)
-        }
-      }
-      slot.slotWords[0] = slot.slotWords[0] & 0x07ff_ffff | UInt32(highest) << 27
-      try writeInput(slot, add: add, endpoints: contexts)
-      try run(TRB(parameter: input, type: TRBType.configureEndpoint, flags: UInt32(id) << 24))
       try command(
         slot,
         UsbSetup(
@@ -334,6 +341,53 @@ extension XHCIController {
       if !dead { try? remove(slot) }
       throw error
     }
+  }
+
+  /// Admits the default alternate settings' endpoints of one configuration
+  /// during enumeration. Nothing is committed to the slot when the command
+  /// fails, so a bandwidth refusal can be followed by another configuration's
+  /// attempt without first deconfiguring endpoints the controller never added.
+  private func configureInitialEndpoints(
+    _ slot: Slot, configuration: UsbConfigurationDescription
+  ) throws(DriverError) {
+    var contexts: [UInt8: [UInt32]] = [:]
+    var rings: [UInt8: ProducerRing] = [:]
+    var endpoints: [UInt8: UsbEndpointDescription] = [:]
+    var add: UInt32 = 1
+    var highest: UInt8 = 1
+    func releaseRings() {
+      for ring in rings.values { memory.release(ring.base, bytes: ProducerRing.bytes) }
+    }
+    for interface in configuration.interfaces where interface.alternateSetting == 0 {
+      for endpoint in interface.endpoints {
+        let dci = Self.dci(endpoint.address)
+        let base: UInt64
+        switch memory.allocate(bytes: ProducerRing.bytes) {
+        case .success(let address): base = address
+        case .failure(let error):
+          releaseRings()
+          throw error
+        }
+        rings[dci] = ProducerRing(base: base)
+        endpoints[endpoint.address] = endpoint
+        contexts[dci] = endpointContext(endpoint, speed: slot.speed, ring: base)
+        add |= 1 << UInt32(dci)
+        highest = max(highest, dci)
+      }
+    }
+    let keptSlotWords = slot.slotWords
+    slot.slotWords[0] = slot.slotWords[0] & 0x07ff_ffff | UInt32(highest) << 27
+    do throws(DriverError) {
+      try writeInput(slot, add: add, endpoints: contexts)
+      try run(
+        TRB(parameter: slot.input, type: TRBType.configureEndpoint, flags: UInt32(slot.id) << 24))
+    } catch {
+      slot.slotWords = keptSlotWords
+      releaseRings()
+      throw error
+    }
+    for (dci, ring) in rings { slot.rings[dci] = ring }
+    for (address, endpoint) in endpoints { slot.endpoints[address] = endpoint }
   }
 
   func endpointContext(_ endpoint: UsbEndpointDescription, speed: UsbSpeed, ring: UInt64)

@@ -21,8 +21,9 @@ and from then on `service()` (called on the controller's interrupt) returns
 
 The USB core resets ports (USB 2 reset, USB 3 warm reset when a link did not
 train), addresses devices, reads and validates descriptors, picks the
-lowest-valued configuration that fits the port's power budget, configures
-endpoints and runs hubs: hub descriptor, port power, status-change endpoint,
+lowest-valued configuration that fits the port's power budget and whose
+endpoints the controller can schedule, configures endpoints and runs hubs:
+hub descriptor, port power, status-change endpoint,
 per-port reset, route strings, and transaction translators for low- and
 full-speed devices below high-speed hubs. A bus-powered hub's upstream
 budget is live aggregate state: the hub's own configuration draw and every

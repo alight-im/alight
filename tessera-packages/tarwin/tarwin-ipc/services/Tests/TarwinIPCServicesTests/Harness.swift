@@ -31,6 +31,7 @@ final class BootHarness {
   var nextEnd = 1
   var failInstall = false
   var failPairs = false
+  var failReserve = false
 
   /// Handles the harness's authority accepts; the boot path uses the
   /// trivially-true closure, so this set is for the write-plan tests.
@@ -53,6 +54,7 @@ struct HarnessWriter: StartupWriteTransport {
 
   func reserve(byteCount: Int, handleCount: Int) -> Reservation? {
     harness.events.append(.reserve(end: end, bytes: byteCount, handles: handleCount))
+    guard !harness.failReserve else { return nil }
     return Reservation(end: end, bytes: byteCount, handles: handleCount)
   }
 
