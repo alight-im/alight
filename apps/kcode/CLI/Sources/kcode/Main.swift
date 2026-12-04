@@ -12,6 +12,10 @@ import KCodeCore
 enum Main {
   static func main() async {
     var arguments = Array(ProcessInfo.processInfo.arguments.dropFirst())
+    if SwiftCompilerProxy.isActive() {
+      let status = SwiftCompilerProxy.main(arguments)
+      Foundation.exit(status)
+    }
     let invokedAs = URL(fileURLWithPath: ProcessInfo.processInfo.arguments[0]).lastPathComponent
     let compat: [(name: String, flag: String)] = [
       ("xcodebuild", "--xcodebuild"),

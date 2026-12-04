@@ -18,6 +18,7 @@ let package = Package(
   products: [
     .library(name: "TarwinObserve", targets: ["TarwinObserve"]),
     .library(name: "TarwinObserveEntries", targets: ["TarwinObserveEntries"]),
+    .library(name: "TarwinObserveHosted", targets: ["TarwinObserveHosted"]),
     .library(name: "TarwinObserveSites", targets: ["TarwinObserveSites"]),
     .library(name: "TarwinObserveNet", targets: ["TarwinObserveNet"]),
   ],
@@ -38,6 +39,8 @@ let package = Package(
     .package(path: "../../tarwin-gpu"),
     .package(path: "../../tarwin-object"),
     .package(path: "../../tarwin-boot"),
+    .package(path: "../../tarwin-arch-hosted"),
+    .package(name: "TarwinCountersHosted", path: "../counters/hosted"),
   ],
   targets: [
     .target(
@@ -50,6 +53,15 @@ let package = Package(
       name: "TarwinObserveEntries",
       dependencies: [
         "TarwinObserve",
+        .product(name: "TarwinProbe", package: "tarwin-probe"),
+        .product(name: "TarwinProbeEntries", package: "tarwin-probe"),
+      ]),
+    .target(
+      name: "TarwinObserveHosted",
+      dependencies: [
+        "TarwinObserve", "TarwinObserveEntries",
+        .product(name: "TarwinArchHostedMachine", package: "tarwin-arch-hosted"),
+        .product(name: "TarwinCountersHosted", package: "TarwinCountersHosted"),
         .product(name: "TarwinProbe", package: "tarwin-probe"),
         .product(name: "TarwinProbeEntries", package: "tarwin-probe"),
       ]),
@@ -97,7 +109,9 @@ let package = Package(
     .testTarget(
       name: "TarwinObserveTests",
       dependencies: [
-        "TarwinObserve", "TarwinObserveEntries",
+        "TarwinObserve", "TarwinObserveEntries", "TarwinObserveHosted",
+        .product(name: "TarwinArchHostedMachine", package: "tarwin-arch-hosted"),
+        .product(name: "TarwinCountersHosted", package: "TarwinCountersHosted"),
         .product(name: "TarwinTrace", package: "tarwin-trace"),
         .product(name: "TarwinProbe", package: "tarwin-probe"),
         .product(name: "TarwinProbeEntries", package: "tarwin-probe"),

@@ -143,6 +143,17 @@ and the aggregate `libKiosFrameworkSet.a` /
 `libKiosOpenSourceFoundation.a` archives join executable links when they
 are present.
 
+A destination build keeps host tools out of that target-only surface. KCode
+sets SwiftPM's `SWIFT_EXEC` to its own executable; the compiler proxy raises
+same-platform versioned triples to the destination triple, strips the target
+module directories, their search paths and archives, the framework aliases,
+`KIOS_OPEN_SOURCE_FOUNDATION` and the target `FoundationNetworking`/
+`FoundationXML` imports from host macro/build-plugin compiles, and invokes
+the selected toolchain's real `swiftc`. That compiler
+is resolved through the selected `swift`'s own target information, so a
+launcher or queued `swift` cannot accidentally pair the build with an older
+`swiftc` elsewhere on `PATH`.
+
 Apple framework imports are aliased to KiOS by default
 (`-module-alias SwiftUI=KwiftUI`, `UIKit=KUIKit`, …). An alias is emitted
 only when its K module is resolvable: declared in the package's

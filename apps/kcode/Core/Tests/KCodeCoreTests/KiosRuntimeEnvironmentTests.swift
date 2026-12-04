@@ -67,6 +67,69 @@ struct KiosRuntimeEnvironmentTests {
     #expect(try KiosRuntimeEnvironment.hostBridge(in: root)?.path == nativeBridge.path)
   }
 
+  @Test func catalystDiscoveryUsesCatalystProductsRatherThanTheFlatHostLibrary() throws {
+    let root = FileManager.default.temporaryDirectory
+      .appending(path: "kcode-host-bridge-catalyst-\(UUID().uuidString)", directoryHint: .isDirectory)
+    defer {
+      do {
+        try FileManager.default.removeItem(at: root)
+      } catch {
+        Issue.record("could not remove \(root.path): \(error)")
+      }
+    }
+    let scratch = root.appending(path: "Tools/KiosHostBridge/.build", directoryHint: .isDirectory)
+    let flatHost = scratch.appending(path: "debug/\(testLibraryName)")
+    let catalyst = scratch.appending(path: "arm64-apple-ios-macabi/debug/\(testLibraryName)")
+    for bridge in [flatHost, catalyst] {
+      try FileManager.default.createDirectory(
+        at: bridge.deletingLastPathComponent(), withIntermediateDirectories: true)
+      try Data("library".utf8).write(to: bridge)
+    }
+    try FileManager.default.setAttributes(
+      [.modificationDate: Date(timeIntervalSince1970: 300)], ofItemAtPath: flatHost.path)
+    try FileManager.default.setAttributes(
+      [.modificationDate: Date(timeIntervalSince1970: 100)], ofItemAtPath: catalyst.path)
+
+    let discovered = try KiosRuntimeEnvironment.hostBridge(
+      in: root, destination: Destination(platform: .macCatalyst))
+    #expect(discovered?.path == catalyst.path)
+    #expect(KiosRuntimeEnvironment.versionlessTriple("arm64-apple-ios27.0-macabi") == "arm64-apple-ios-macabi")
+  }
+
+  @Test func hostBridgeRequestsBuildTheBoundaryAgainstTheHostSDK() throws {
+    let root = FileManager.default.temporaryDirectory
+      .appending(path: "kcode-host-bridge-request-\(UUID().uuidString)", directoryHint: .isDirectory)
+    defer {
+      do {
+        try FileManager.default.removeItem(at: root)
+      } catch {
+        Issue.record("could not remove \(root.path): \(error)")
+      }
+    }
+    let framework = root.appending(path: "kios/KFixture", directoryHint: .isDirectory)
+    let bridgePackage = root.appending(path: "kios/Tools/KiosHostBridge", directoryHint: .isDirectory)
+    for package in [framework, bridgePackage] {
+      try FileManager.default.createDirectory(at: package, withIntermediateDirectories: true)
+      try Data("// swift-tools-version: 6.4\nimport PackageDescription\n".utf8)
+        .write(to: package.appending(path: "Package.swift"))
+    }
+    let tree = try #require(KiosTree(at: root.appending(path: "kios", directoryHint: .isDirectory)))
+    var request = BuildRequest(package: root.appending(path: "app", directoryHint: .isDirectory))
+    request.destination = Destination(platform: .macCatalyst)
+    request.buildSystem = .native
+    request.toolchain = "pinned"
+    request.derivedData = root.appending(path: "derived", directoryHint: .isDirectory)
+
+    let bridge = try #require(SwiftPMDriver.hostBridgeRequest(for: request, in: tree))
+    #expect(bridge.package.path == bridgePackage.path)
+    #expect(bridge.product == "KiosHostBridge")
+    #expect(bridge.destination == request.destination)
+    #expect(bridge.buildSystem == .native)
+    #expect(bridge.toolchain == "pinned")
+    #expect(bridge.derivedData?.path == root.appending(path: "derived/KiosHostBridge").path)
+    #expect(!bridge.kiosAliasing)
+  }
+
   @Test func driverComposesRuntimeEnvironmentFromThePackagesTree() throws {
     let root = FileManager.default.temporaryDirectory
       .appending(path: "kcode-runtime-tree-\(UUID().uuidString)", directoryHint: .isDirectory)

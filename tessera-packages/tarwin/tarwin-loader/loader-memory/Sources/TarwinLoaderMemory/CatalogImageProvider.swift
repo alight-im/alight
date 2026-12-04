@@ -14,10 +14,16 @@ import TarwinSecurity
 //            stored answer. The one check that is the process's own, its
 //            `svec` scale, is made on the shared answer. Then what this
 //            process alone needs of the image is pinned in one block.
+//   findExecutable
+//            process creation supplies the executable's file. It is judged
+//            for this process, `svec` scale included, and what it alone
+//            needs of the image is pinned in one block. An executable has
+//            no catalog entry or shared export index.
 //   place    the image's base is drawn uniformly among the positions free
 //            in the image window (section 13.9) with the kernel's random
 //            words, and reserved in the process's address space.
-//   giveBack the catalog hold and the block go back.
+//   giveBack the catalog hold when there is one, the executable's owned
+//            shared state, and the block go back.
 //
 // The kernel supplies its locks, pinned memory, random words, the
 // judgement against its trust state and the machine's binder through
@@ -46,6 +52,14 @@ public protocol ImageLoadKernel: ImageJudgementMemory {
   /// against the image and the load is out of resources.
   mutating func judge(_ file: UnsafeRawBufferPointer, name: UnsafeRawBufferPointer)
     -> LoaderExecutionAdmission?
+
+  /// Section 7.2 steps 1 and 2 of the process's executable
+  /// (`KernelImageTrust.judgeExecutable`), including the comparison of its
+  /// fixed `svec` scale with `processVScale`. Called with no lock held. Nil
+  /// when the kernel had no memory to judge with.
+  mutating func judgeExecutable(
+    _ file: UnsafeRawBufferPointer, processVScale: UInt8?
+  ) -> LoaderExecutionAdmission?
 
   /// Another thread is judging the image this one needs: let it run. False
   /// gives the load up as out of resources.
@@ -160,7 +174,18 @@ private func raw(_ block: UnsafeMutableRawBufferPointer, _ offset: Int, _ count:
   UnsafeMutableRawBufferPointer(start: block.baseAddress! + offset, count: count)
 }
 
-/// Why the last `find`, `pinExecutable` or `place` gave nothing.
+/// What executable admission and pinning made of a file process creation
+/// supplied. There is no `missing` case: the file itself is the input.
+public enum ProcessImageExecutable<Machine: ImageDataMachine> {
+  /// The executable admitted for this process, with what it needs pinned.
+  case found(LoaderExecutionAdmission, ProcessImageResources<Machine>)
+  /// Admission refused the image; nothing was pinned.
+  case refused(LoaderAdmissionRefusal)
+  /// The kernel has nothing left to judge or pin it with.
+  case exhausted
+}
+
+/// Why the last `find`, `findExecutable` or `place` gave nothing.
 public enum CatalogImageShortage: Equatable {
   /// The kernel had no memory to pin.
   case memory
@@ -387,13 +412,33 @@ public struct CatalogImageProvider<Kernel: ImageLoadKernel>: ProcessImageProvide
       .assumingMemoryBound(to: CatalogPinHeader.self)
   }
 
-  /// Pin the process's executable, which the kernel found and judged with
-  /// `nativeImageExecutionAdmission` (an executable is not installed under
-  /// a module name): `image` is the admitted image of `file`. The result
-  /// is what `ProcessImageMemoryInstaller.openExecutable` takes, and goes
-  /// back through `giveBack`. Nil pins nothing; `lastShortage` says
-  /// whether memory was short or the image cannot be loaded.
-  public mutating func pinExecutable(_ image: InspectedImage, file: UnsafeRawBufferPointer)
+  /// Judge and pin the process's executable. An executable is not installed
+  /// under a module name: the kernel that creates the process supplies its
+  /// file, and this is the one provider operation that asks the kernel for
+  /// executable admission (including the process's `svec` scale) before
+  /// pinning. The `.found` result is what `ProcessImageMemoryInstaller`
+  /// takes through `openExecutable`; its resources go back through `giveBack`.
+  public mutating func findExecutable(_ file: UnsafeRawBufferPointer)
+    -> ProcessImageExecutable<Machine>
+  {
+    lastShortage = nil
+    switch kernel.judgeExecutable(file, processVScale: processVScale) {
+    case nil:
+      lastShortage = .memory
+      return .exhausted
+    case .refused(let refusal): return .refused(refusal)
+    case .admitted(let image, let entitlements):
+      guard let resources = pinExecutable(image, file: file) else {
+        return lastShortage == nil ? .refused(.invalid) : .exhausted
+      }
+      return .found(.admitted(image, entitlements), resources)
+    }
+  }
+
+  /// Pin the already admitted executable `image` of `file` for this one
+  /// open. Nil pins nothing; `lastShortage` says whether memory was short
+  /// or the image cannot be loaded.
+  private mutating func pinExecutable(_ image: InspectedImage, file: UnsafeRawBufferPointer)
     -> ProcessImageResources<Machine>?
   {
     lastShortage = nil
