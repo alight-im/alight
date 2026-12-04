@@ -186,6 +186,25 @@ kernel continues. The x64 UEFI boundary is the same as for the slot
 scenarios: no x64 entry exists in tarboot's boot-path test kernel, and the
 harness does not substitute a kernel of its own.
 
+`soft-reboot.sh` runs the tree's QEMU soft-reboot probe for section 6.4
+rule 3 (and the section 29.3 sequence it depends on) on one, several or all
+three architectures:
+
+    bash ./soft-reboot.sh <work>                  # all three architectures
+    bash ./soft-reboot.sh <work> aarch64 x64      # a selection
+
+The probe is real end-to-end evidence of the mechanism as far as the tree
+implements it: the old kernel verifies the signed train and boot set,
+refuses damaged, unenrolled, rolled-back and processor-incompatible copies,
+measures the accepted boot set into PCR 12, parks and releases the second
+processor, enters the new kernel through the reserved trampoline, and the
+new kernel validates the handoff. Its exact boundary is that it is a probe
+composition: it is not linked into the composed kernel image, and no real
+services or applications take part in the save-and-stop phase. The work
+directory holds the one-state tree snapshot and reusable host-tool builds;
+the owner probe itself streams the consoles and removes its temporary boot
+artifacts.
+
 The guest decides nothing: every verdict is tarboot's (`firmwareBootMode`,
 `meetsFirmwareMinimum`, `locateTables`, `memoryMapSnapshot`,
 `firmwareACPIVersion`, `readSelectedUEFIBootSetPair`, `readBootSeed`). The

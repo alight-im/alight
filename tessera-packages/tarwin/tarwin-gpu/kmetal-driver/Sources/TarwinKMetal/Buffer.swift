@@ -8,10 +8,12 @@ public enum KMetalBufferAccess {
   public static let all: UInt64 = (1 << 3) - 1
 
   /// Whether a translation may carry `access`: something, nothing unknown,
-  /// and never both writable and executable.
+  /// never both writable and executable, and device-read access wherever the
+  /// device fetches executables (Tarwin.md section 22.7 rule 3).
   public static func permitted(_ access: UInt64) -> Bool {
     access != 0 && access & ~all == 0
       && (access & (deviceWrite | deviceExecute)) != (deviceWrite | deviceExecute)
+      && (access & deviceExecute == 0 || access & deviceRead != 0)
   }
 }
 
