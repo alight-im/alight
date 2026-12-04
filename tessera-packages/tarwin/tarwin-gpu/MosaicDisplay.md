@@ -247,7 +247,7 @@ Per-lane image registration, under the same selector:
 |160|8|`REG_BYTES`: backing byte count|
 |168|4|`REG_WIDTH`
 |172|4|`REG_HEIGHT`
-|176|4|`REG_SUBMIT`, write-only: a store of 1 registers, a store of 2 retires|
+|176|4|`REG_SUBMIT`, write-only: a store of 1 registers an image, a store of 2 retires, a store of 3 registers the lane's surface|
 |180|4|`REG_RESULT`, read-only: 0 unevaluated, 1 accepted, 2 refused|
 
 Registration is how wire commands that name a surface or a blit source
@@ -259,7 +259,13 @@ tearing-down lane faults and changes nothing. A registration is exact: linear
 BGRA8, width and height in 1…16384, `width * height * 4` within the byte
 count, and the whole backing inside memory the machine gives the device.
 Duplicate live identities, another lane's memory, unaligned bases and
-short backing refuse. Retirement refuses while a frame sampling or
+short backing refuse. One lane presents exactly one surface: a store of 3
+registers the image as the lane's presentation surface, a second live
+surface registration on the lane refuses, and a surface is also a
+registered image for blit-source resolution. A lane whose negotiation has
+no surface registered before its first command fails that command's
+submission as inadmissible rather than presenting to a guessed target.
+Retirement refuses while a frame sampling or
 presenting the image is outstanding; after it the identity resolves
 nothing, and re-registration is a new registration, never a continuation
 of the old one. A lane teardown or device epoch change retires every

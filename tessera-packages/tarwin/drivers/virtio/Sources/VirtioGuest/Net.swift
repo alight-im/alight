@@ -455,10 +455,10 @@ public func submitFrame(
   var bytes = [UInt8](repeating: 0, count: 12)
   if !receive, let start = packet.checksumStart, let offset = packet.checksumOffset {
     bytes[0] = 1  // VIRTIO_NET_HDR_F_NEEDS_CSUM
-    bytes[8] = UInt8(truncatingIfNeeded: start)
-    bytes[9] = UInt8(start >> 8)
-    bytes[10] = UInt8(truncatingIfNeeded: offset)
-    bytes[11] = UInt8(offset >> 8)
+    bytes[6] = UInt8(truncatingIfNeeded: start)
+    bytes[7] = UInt8(start >> 8)
+    bytes[8] = UInt8(truncatingIfNeeded: offset)
+    bytes[9] = UInt8(offset >> 8)
   }
   if !receive, let segmentation = packet.segmentation {
     bytes[1] = segmentation.gsoType

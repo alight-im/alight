@@ -387,6 +387,40 @@ final class TvGpuDeviceInterfaceTests: XCTestCase {
     }
   }
 
+  func testSurfaceRegistrationBindsExactlyOneSurface() throws {
+    withInterface { interface, machine in
+      XCTAssertEqual(negotiate(&interface, &machine), 1)
+      let backing = machine.ramBase + 0x20_0000
+      // No surface while nothing is registered.
+      XCTAssertNil(interface.surfaceImage(lane: 0))
+      writeImage(&interface, &machine, id: 5, base: backing, bytes: 64 * 64 * 4, width: 64, height: 64)
+      store(&interface, &machine, TvGpuDeviceInterface.regSubmitOffset, 3)
+      XCTAssertEqual(value(&interface, &machine, TvGpuDeviceInterface.regResultOffset), 1)
+      // The surface resolves both as the lane's surface and as an image.
+      XCTAssertEqual(interface.surfaceImage(lane: 0)?.id, 5)
+      XCTAssertNotNil(interface.resolveImage(lane: 0, id: 5))
+      // A second surface on the same lane refuses; a plain image registers.
+      writeImage(&interface, &machine, id: 6, base: backing + 0x10000, bytes: 64 * 64 * 4, width: 64, height: 64)
+      store(&interface, &machine, TvGpuDeviceInterface.regSubmitOffset, 3)
+      XCTAssertEqual(value(&interface, &machine, TvGpuDeviceInterface.regResultOffset), 2)
+      store(&interface, &machine, TvGpuDeviceInterface.regSubmitOffset, 1)
+      XCTAssertEqual(value(&interface, &machine, TvGpuDeviceInterface.regResultOffset), 1)
+      // Retiring the surface clears the role; a new surface can register.
+      store(&interface, &machine, TvGpuDeviceInterface.regIdOffset, 5, bytes: 8)
+      store(&interface, &machine, TvGpuDeviceInterface.regSubmitOffset, 2)
+      XCTAssertEqual(value(&interface, &machine, TvGpuDeviceInterface.regResultOffset), 1)
+      XCTAssertNil(interface.surfaceImage(lane: 0))
+      writeImage(&interface, &machine, id: 7, base: backing, bytes: 64 * 64 * 4, width: 64, height: 64)
+      store(&interface, &machine, TvGpuDeviceInterface.regSubmitOffset, 3)
+      XCTAssertEqual(value(&interface, &machine, TvGpuDeviceInterface.regResultOffset), 1)
+      XCTAssertEqual(interface.surfaceImage(lane: 0)?.id, 7)
+      // Teardown drops the surface with every other registration.
+      store(&interface, &machine, TvGpuDeviceInterface.laneResetOffset, 1)
+      interface.completeTeardown(0)
+      XCTAssertNil(interface.surfaceImage(lane: 0))
+    }
+  }
+
   func testLaneTeardownRetiresEveryRegistration() throws {
     withInterface { interface, machine in
       XCTAssertEqual(negotiate(&interface, &machine), 1)
