@@ -190,7 +190,7 @@ public struct PlatformTrainAuthority<Roots: EnrolledSigningRoots>: TrainAuthorit
     var memberScratch = BootBlake3Scratch()
     // What `tarboot` passes: no kernel options and no flags are allowed
     // before the kernel image's own signature says otherwise.
-    let result = unsafe authenticateBootSetWithBlake3(
+    let result = unsafe authenticateBootSetWithBlake3(  // Invariant: the archive, driver-name list, signature and disjoint aligned work memory all stay valid for the call, exactly as this type's initializer contract requires.
       archive: ArchiveBytes(bytes: bootSet.archive), driverNames: bootDrivers,
       scratch: slice(mldsaWorkBytes, configurationScratchBytes), digestScratch: &memberScratch,
       allowedKernelOptions: 0, flagBit: { _ in nil },

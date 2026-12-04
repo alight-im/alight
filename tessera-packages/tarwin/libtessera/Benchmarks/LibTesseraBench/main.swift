@@ -33,6 +33,14 @@ struct CountingGate: NativeGate {
         }
       }
     }
+    if number == TarwinCall.launchNext, let out = UnsafeMutableRawPointer(bitPattern: UInt(registers[1])) {
+      out.initializeMemory(as: UInt8.self, repeating: 0, count: 144)
+      out.storeBytes(of: UInt64(1), toByteOffset: 0, as: UInt64.self)
+      out.storeBytes(of: UInt64(1) << 32, toByteOffset: 24, as: UInt64.self)
+      out.storeBytes(of: UInt64(StartupTag.executable.rawValue), toByteOffset: 128, as: UInt64.self)
+      out.storeBytes(of: UInt64(3), toByteOffset: 136, as: UInt64.self)
+      return CallResult(first: 144)
+    }
     return CallResult(first: 1)
   }
 }
@@ -118,6 +126,25 @@ do {
   measure("process start", iterations: iterations) { i in
     try? tessera.processStart(Handle(raw: UInt64(i) | 1))
   }
+}
+
+// The Launcher's service half: `next` marshals three words and decodes the
+// request without copying it; `complete` is the five-word answer.
+do {
+  let out = UnsafeMutableRawBufferPointer.allocate(
+    byteCount: LaunchRequest.maximumByteCount, alignment: 8)
+  var decoded = 0
+  measure("launch next and decode one entry", iterations: 500_000) { _ in
+    if let request = try? tessera.launchNext(Handle(raw: 7), into: out) {
+      request.forEachEntry { decoded &+= Int($0.handle.raw) }
+    }
+  }
+  measure("launch complete", iterations: iterations) { i in
+    _ = try? tessera.launchComplete(
+      Handle(raw: 7), id: UInt64(i) | 1, process: Handle(raw: 3), channel: Handle(raw: 5))
+  }
+  precondition(decoded != 0)
+  out.deallocate()
 }
 
 // The time service's clock calls are register calls of three and four

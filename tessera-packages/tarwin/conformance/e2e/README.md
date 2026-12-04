@@ -41,15 +41,17 @@ starting a machine. Every row ends in `<work>/section6-validation.tsv` as
 boundary causes are exact implementation boundaries, not skips:
 the x64 UEFI handoff and slot scenarios cannot be built because tarboot's
 boot-path test kernel has no x64 entry, the rv64 UEFI scenarios cannot
-be built because tarboot's platform stand-in exists for aarch64 only, and
-the x64 recovery boot-set probe cannot be built because the recovery kernel
-has no x64 entry. The
+be built because tarboot's platform stand-in exists for aarch64 only, the
+aarch64 UEFI recovery boot-set probe cannot be built because the recovery
+probe has only the raw-payload chain, and the x64 recovery boot-set probe
+cannot be built because the recovery kernel has no x64 entry. The
 validator exits 1 when a runnable owner suite contradicts the implementation,
 2 when tools, firmware or the tree prevented a verdict, and 0 when every
 runnable validation passed with the boundaries recorded. A boundary is not a
 permanent skip: before recording one the validator checks the tree's own
 capability evidence (the boot-path test kernel's architecture entry and
-compile selection, or the platform stand-in's target list). Once that
+compile selection, the platform stand-in's target list, or the recovery
+probe's chains and kernel entries). Once that
 evidence appears, the row fails as `boundary-no-longer-exact` until the
 scenario is implemented and the matrix is updated in the same change.
 
@@ -243,9 +245,11 @@ slot A serves nobody, and the recovery kernel driven over the machine's
 serial line repairs a damaged slot, restores it from its train, erases only
 after the credential is confirmed, reinstalls both slots and restarts. What
 changed is checked in the machine's memory through QEMU's monitor, not by
-trusting the host tool's output. x64 is an exact implementation boundary:
-the recovery kernel has no x64 entry, so there is no recovery chain to boot.
-The matrix rechecks that capability evidence before recording the boundary.
+trusting the host tool's output. The UEFI chains are exact implementation
+boundaries: the probe has no UEFI chain on aarch64, rv64 still lacks
+tarboot's platform stand-in, and x64 also has no recovery-kernel entry, so
+there is no x64 recovery chain to boot. The matrix rechecks that capability
+evidence before recording the boundaries.
 
 The guest decides nothing: every verdict is tarboot's (`firmwareBootMode`,
 `meetsFirmwareMinimum`, `locateTables`, `memoryMapSnapshot`,

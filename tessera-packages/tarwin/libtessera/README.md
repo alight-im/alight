@@ -32,7 +32,7 @@ the A.3 argument block), enters once, and decodes the result.
 | `Counter.swift`, `Sources/LibTesseraCounter` | The machine's counter under the time page (section 17.1, LT-032): one ordered instruction in assembly, per instruction set |
 | `WireFormat.swift`, `Channels.swift` | Channel wire format v1, channel calls in both forms (completion on a port, or blocking with the direct switch of section 16.4), the request-reply transport, serving synchronous calls (`serviceReceive`, `serviceReply`, and `serviceReplyAndReceive`, the reply that waits for the next call in the same kernel entry, LT-043) |
 | `Processes.swift`, `Startup.swift` | Processes, jobs, the startup message, entitlements |
-| `Launcher.swift` | The Launcher's train-private `Process.create` and `Process.start` (section 11.2, LT-029) |
+| `Launcher.swift` | The Launcher's train-private `Process.create` and `Process.start` (section 11.2, LT-029), and its `Launch.next`/`Launch.complete` service calls with the strict zero-copy `LaunchRequest` view (section 11.3, LT-058) |
 | `SystemChannel.swift` | The `tessera.system` protocol: requests and events |
 | `Namespace.swift`, `Files.swift` | Nodes, watches, files |
 | `Grants.swift` | Grants, picker, authorization, settings |
@@ -165,6 +165,11 @@ arming, a firing timer wakes a thread asleep in `Port.wait`, and a timer
 written to a submission ring fires into the completion ring with no further
 entry. `Timer.setPeriodic`'s seven words reach the kernel through the
 argument block on x64.
+`LaunchKernelTests` runs the Launch resource's train-private calls through
+the kernel's own `LaunchServiceCalls` decoder on all three ISAs: a request's
+identity, parent, flags, stack, name, entry order, rights and handle transfer,
+successful completion into the parent's port, failure completion, fail-all,
+stale identifiers and malformed local requests that never enter the kernel.
 `PowerServiceKernelTests` runs the eighteen train-private power-service
 calls through the kernel's own `PowerServiceCalls` decoder on all three ISAs:
 wake-lock and wake-source listing records, thermal-zone registration, samples,
