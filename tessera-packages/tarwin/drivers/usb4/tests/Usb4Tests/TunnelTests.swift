@@ -80,6 +80,23 @@ final class TunnelTests: XCTestCase {
       network.plug((.host, 1), (middleRoute, 0))
       network.plug((middleRoute, 2), (leafRoute, 0))
     }
+
+    /// A host DP IN adapter and a device router's DP OUT adapter on one
+    /// lane. Adapter 4 of the host and 1 of the device carry display.
+    func displayPortFabric() {
+      let host = SimulatedRouter(route: .host, portCount: 5, depth: 0)
+      host.ports[1]?.type = .lane
+      host.ports[4]?.type = .dpIn
+      // HBR2, four lanes in the DP capability encoding.
+      host.ports[4]?.space[Usb4DisplayPortAdapter.localCapabilityRegister] = 2 << 8 | 2 << 12
+      network.add(host)
+      let device = SimulatedRouter(route: .host.down(1), portCount: 3, depth: 1, upstreamPort: 0)
+      device.ports[1]?.type = .dpOut
+      // HBR, two lanes in the DP capability encoding.
+      device.ports[1]?.space[Usb4DisplayPortAdapter.localCapabilityRegister] = 1 << 8 | 1 << 12
+      network.add(device)
+      network.plug((.host, 1), (.host.down(1), 0))
+    }
   }
 
   func testHopEntryCodingRoundTrips() {
@@ -313,5 +330,122 @@ final class TunnelTests: XCTestCase {
     for (_, dwords) in device.ports[0]?.hops ?? [:] {
       XCTAssertEqual(dwords[0] & 1 << 31, 0)
     }
+  }
+
+  func testDisplayPortTunnelProgramsVideoAndAuxAndExchangesCapabilities() throws {
+    let machine = try Machine()
+    machine.displayPortFabric()
+    var now: UInt64 = 0
+    let topology = machine.enumerator.enumerate(now: &now)
+    let route = Usb4Route.host.down(1)
+    let tunnel: Usb4DisplayPortTunnel
+    switch machine.tunneling.establishDisplayPortTunnel(to: route, topology: topology, now: &now) {
+    case let .success(established): tunnel = established
+    case let .failure(error): return XCTFail("DisplayPort tunnel failed: \(error)")
+    }
+    XCTAssertEqual(tunnel.hostAdapter, 4)
+    XCTAssertEqual(tunnel.deviceAdapter, 1)
+    let host = machine.network.routers[0]!
+    let device = machine.network.routers[route.raw]!
+
+    // Video enters the DP IN adapter on fixed HopID 9, crosses the lane on
+    // the first free intermediate HopID, and ends at the OUT adapter's 9.
+    // It is the highest-priority, unflowed isochronous path.
+    let videoIn = Usb4HopEntry(dwords: try XCTUnwrap(host.ports[4]?.hops[18]))
+    XCTAssertTrue(videoIn.enable)
+    XCTAssertEqual(videoIn.outPort, 1)
+    XCTAssertEqual(videoIn.nextHop, 8)
+    XCTAssertEqual(videoIn.initialCredits, 7)
+    XCTAssertEqual(videoIn.priority, 1)
+    XCTAssertEqual(videoIn.weight, 1)
+    XCTAssertFalse(videoIn.ingressFlowControl)
+    XCTAssertFalse(videoIn.egressFlowControl)
+    let videoLane = Usb4HopEntry(dwords: try XCTUnwrap(device.ports[0]?.hops[16]))
+    XCTAssertTrue(videoLane.enable)
+    XCTAssertEqual(videoLane.outPort, 1)
+    XCTAssertEqual(videoLane.nextHop, 9)
+    XCTAssertEqual(videoLane.initialCredits, 12)
+
+    // AUX TX shares the same downstream route on fixed protocol HopID 8;
+    // because video already has intermediate HopID 8, this path crosses on 9.
+    let auxIn = Usb4HopEntry(dwords: try XCTUnwrap(host.ports[4]?.hops[16]))
+    XCTAssertTrue(auxIn.enable)
+    XCTAssertEqual(auxIn.outPort, 1)
+    XCTAssertEqual(auxIn.nextHop, 9)
+    XCTAssertEqual(auxIn.initialCredits, 1)
+    XCTAssertEqual(auxIn.priority, 2)
+    XCTAssertTrue(auxIn.ingressFlowControl)
+    let auxLane = Usb4HopEntry(dwords: try XCTUnwrap(device.ports[0]?.hops[18]))
+    XCTAssertTrue(auxLane.enable)
+    XCTAssertEqual(auxLane.outPort, 1)
+    XCTAssertEqual(auxLane.nextHop, 8)
+
+    // AUX RX starts at the OUT adapter and ends at the host adapter, again
+    // with protocol HopID 8 at both ends.
+    let auxBack = Usb4HopEntry(dwords: try XCTUnwrap(device.ports[1]?.hops[16]))
+    XCTAssertTrue(auxBack.enable)
+    XCTAssertEqual(auxBack.outPort, 0)
+    XCTAssertEqual(auxBack.nextHop, 8)
+    let auxHostLane = Usb4HopEntry(dwords: try XCTUnwrap(host.ports[1]?.hops[16]))
+    XCTAssertTrue(auxHostLane.enable)
+    XCTAssertEqual(auxHostLane.outPort, 4)
+    XCTAssertEqual(auxHostLane.nextHop, 8)
+
+    // The capability exchange copied each end's local capability to the
+    // other's remote capability, and both video and AUX are enabled.
+    let hostAdapter = host.ports[4]!
+    let deviceAdapter = device.ports[1]!
+    XCTAssertEqual(
+      hostAdapter.space[Usb4DisplayPortAdapter.remoteCapabilityRegister],
+      deviceAdapter.space[Usb4DisplayPortAdapter.localCapabilityRegister])
+    XCTAssertEqual(
+      deviceAdapter.space[Usb4DisplayPortAdapter.remoteCapabilityRegister],
+      hostAdapter.space[Usb4DisplayPortAdapter.localCapabilityRegister])
+    let enables = Usb4DisplayPortAdapter.videoEnable | Usb4DisplayPortAdapter.auxEnable
+    XCTAssertEqual(hostAdapter.space[0] & enables, enables)
+    XCTAssertEqual(deviceAdapter.space[0] & enables, enables)
+    XCTAssertEqual(machine.tunneling.displayPortTunnels, [tunnel])
+  }
+
+  func testDisplayPortRemovalDisablesBothEndsAndReturnsEveryHopID() throws {
+    let machine = try Machine()
+    machine.displayPortFabric()
+    var now: UInt64 = 0
+    let topology = machine.enumerator.enumerate(now: &now)
+    let route = Usb4Route.host.down(1)
+    guard case let .success(tunnel) = machine.tunneling.establishDisplayPortTunnel(
+      to: route, topology: topology, now: &now)
+    else {
+      XCTFail("DisplayPort tunnel failed")
+      return
+    }
+    machine.tunneling.removeDisplayPortTunnel(tunnel, now: &now)
+    XCTAssertTrue(machine.tunneling.displayPortTunnels.isEmpty)
+    XCTAssertTrue(machine.tunneling.hopIDsInUse.isEmpty)
+    let enables = Usb4DisplayPortAdapter.videoEnable | Usb4DisplayPortAdapter.auxEnable
+    XCTAssertEqual(machine.network.routers[0]!.ports[4]!.space[0] & enables, 0)
+    XCTAssertEqual(machine.network.routers[route.raw]!.ports[1]!.space[0] & enables, 0)
+    for (_, dwords) in machine.network.routers[0]!.ports[4]?.hops ?? [:] {
+      XCTAssertEqual(dwords[0] & 1 << 31, 0)
+    }
+  }
+
+  func testDisplayPortUnplugRetractsTheTunnelWithoutTheDeadEnd() throws {
+    let machine = try Machine()
+    machine.displayPortFabric()
+    var now: UInt64 = 0
+    let topology = machine.enumerator.enumerate(now: &now)
+    let route = Usb4Route.host.down(1)
+    guard case .success = machine.tunneling.establishDisplayPortTunnel(
+      to: route, topology: topology, now: &now)
+    else {
+      XCTFail("DisplayPort tunnel failed")
+      return
+    }
+    machine.tunneling.removeUnpluggedTunnels(below: route, now: &now)
+    XCTAssertTrue(machine.tunneling.displayPortTunnels.isEmpty)
+    XCTAssertTrue(machine.tunneling.hopIDsInUse.isEmpty)
+    let enables = Usb4DisplayPortAdapter.videoEnable | Usb4DisplayPortAdapter.auxEnable
+    XCTAssertEqual(machine.network.routers[0]!.ports[4]!.space[0] & enables, 0)
   }
 }
