@@ -251,7 +251,7 @@ private func ringPort(_ kernel: ObjectKernel, _ tessera: inout LibTessera<PortGa
   for isa in everyISA {
     let kernel = ObjectKernel()
     var tessera = kernel.ports(thread: 0, isa: isa)
-    let port = try tessera.portCreate()
+    let port = try tessera.portCreate(options: .none)
     #expect(try tessera.handleInfo(port).type == .port)
     #expect(try take(&tessera, port, deadline: Deadline.poll).isEmpty)
 
