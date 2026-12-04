@@ -84,9 +84,11 @@ private func decodeAArch64(_ word: UInt64, _ depth: UInt8) -> DecodedPageTableEn
     guard isTableOrPage else { return nil }
     byteCount = 16_384
   case 1:
-    // A level 2 block spans 32 MiB. Bit 16 is the block-translation hint;
-    // the remaining low output-address bits are reserved and must be zero.
-    guard word & 0x0000_0000_01FE_C000 == 0 else { return nil }
+    // A level 2 block spans 32 MiB. Bit 16 can be FEAT_BBM's translation
+    // hint on hardware with that extension, but this decoder is given no
+    // feature evidence and the kernel does not produce the bit; it is
+    // rejected with the low output-address bits, which are all reserved here.
+    guard word & 0x0000_0000_01FF_C000 == 0 else { return nil }
     byteCount = 32 << 20
   default:
     // The 16 KiB granule has no block at levels 0 and 1 without 52-bit

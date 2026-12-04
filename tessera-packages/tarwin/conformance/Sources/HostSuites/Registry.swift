@@ -1037,7 +1037,7 @@ let hostSuiteEntries: [HostSuiteEntry] = [
   HostSuiteEntry(
     script: "probe.aarch64.entropy", suite: "security",
     path: "tarwin-arch-aarch64/tests/EntropyProbe/run.sh",
-    relatedCases: ["security.random"],
+    relatedCases: ["security.key-isolation"],
     additionalSuites: ["platform"],
     requirements: [.qemu]),
   HostSuiteEntry(
@@ -1107,6 +1107,71 @@ let hostSuiteEntries: [HostSuiteEntry] = [
     script: "probe.x64.speculation-entry", suite: "security",
     path: "tarwin-arch-x64/tests/SpeculationEntryProbe/run.sh",
     relatedCases: ["security.speculation-cpu-model"],
+    additionalSuites: ["platform"],
+    requirements: [.qemu]),
+  HostSuiteEntry(
+    script: "probe.aarch64.kernel-debug", suite: "probes",
+    path: "tarwin-arch-aarch64/tests/KernelDebugProbe/run.sh",
+    relatedCases: ["trace.stop-all"],
+    additionalSuites: ["platform"],
+    requirements: [.qemu]),
+  HostSuiteEntry(
+    script: "probe.aarch64.kernel-shadow-stack", suite: "security",
+    path: "tarwin-arch-aarch64/tests/KernelShadowStackProbe/run.sh",
+    relatedCases: ["security.shadow-stack"],
+    additionalSuites: ["platform"],
+    requirements: [.qemu]),
+  HostSuiteEntry(
+    script: "probe.aarch64.mte", suite: "memory",
+    path: "tarwin-arch-aarch64/tests/MTEProbe/run.sh",
+    relatedCases: ["memory.tags", "allocator.zero-tag-quarantine"],
+    additionalSuites: ["allocator", "platform"],
+    requirements: [.qemu]),
+  HostSuiteEntry(
+    script: "probe.rv64.kernel-floating-point", suite: "scheduling",
+    path: "tarwin-arch-rv64/tests/KernelFloatingPointProbe/run.sh",
+    relatedCases: ["sched.kernel-floating-point"],
+    additionalSuites: ["platform"],
+    requirements: [.qemu]),
+  HostSuiteEntry(
+    script: "probe.x64.kernel-floating-point", suite: "scheduling",
+    path: "tarwin-arch-x64/tests/KernelFloatingPointProbe/run.sh",
+    relatedCases: ["sched.kernel-floating-point"],
+    additionalSuites: ["platform"],
+    requirements: [.qemu]),
+  HostSuiteEntry(
+    script: "probe.x64.machine-check", suite: "platform",
+    path: "tarwin-arch-x64/tests/MachineCheckProbe/run.sh",
+    relatedCases: ["diagnostic.TARWIN-P0007", "train.diagnostics"],
+    requirements: [.qemu]),
+  HostSuiteEntry(
+    script: "probe.mm.large-range-aarch64", suite: "allocator",
+    path: "tarwin-mm/ports/tests/LargeRangeProbe/run.sh",
+    relatedCases: allocatorCases,
+    additionalSuites: ["memory", "platform"],
+    requirements: [.qemu]),
+  HostSuiteEntry(
+    script: "probe.mm.large-range-rv64", suite: "allocator",
+    path: "tarwin-mm/ports/tests/LargeRangeProbeRv64/run.sh",
+    relatedCases: allocatorCases,
+    additionalSuites: ["memory", "platform"],
+    requirements: [.qemu]),
+  HostSuiteEntry(
+    script: "probe.mm.large-range-x64", suite: "allocator",
+    path: "tarwin-mm/ports/tests/LargeRangeProbeX64/run.sh",
+    relatedCases: allocatorCases,
+    additionalSuites: ["memory", "platform"],
+    requirements: [.qemu]),
+  HostSuiteEntry(
+    script: "probe.mm.user-translations-rv64", suite: "memory",
+    path: "tarwin-mm/ports/tests/UserTranslationsProbeRv64/run.sh",
+    relatedCases: memoryCases,
+    additionalSuites: ["platform"],
+    requirements: [.qemu]),
+  HostSuiteEntry(
+    script: "probe.mm.user-translations-x64", suite: "memory",
+    path: "tarwin-mm/ports/tests/UserTranslationsProbeX64/run.sh",
+    relatedCases: memoryCases,
     additionalSuites: ["platform"],
     requirements: [.qemu]),
   HostSuiteEntry(

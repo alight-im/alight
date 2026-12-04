@@ -24,11 +24,11 @@ import TarwinRandomCore
 //                    a stack and a control block in the randomized ranges
 //                    (MemoryStage.swift).
 
-/// Decode the TBIB block at `physical` and accept only a producer of this
-/// kernel's train.
-private func decodeHandoff(_ physical: UInt64) -> BootInfo? {
-  guard physical != 0, let block = UnsafeRawPointer(bitPattern: UInt(physical)) else { return nil }
-  var decoder = beginBootInfo(physical, capacity: 4096)
+/// Decode one TBIB block's bytes and accept only a producer of this kernel's
+/// train. `capacity` is the block's own address space position, which the
+/// encoding carries; the bytes may be reached through any valid mapping.
+func decodeBootHandoffBlock(_ block: UnsafeRawPointer, capacity: UInt64) -> BootInfo? {
+  var decoder = beginBootInfo(capacity, capacity: 4096)
   for offset in 0..<4096 {
     guard acceptBootByte(&decoder, byte: block.load(fromByteOffset: offset, as: UInt8.self))
     else { return nil }
@@ -43,9 +43,15 @@ private func decodeHandoff(_ physical: UInt64) -> BootInfo? {
   return accepted ? info : nil
 }
 
+/// Decode the TBIB block at `physical`, before translation is on.
+private func decodeHandoff(_ physical: UInt64) -> BootInfo? {
+  guard physical != 0, let block = UnsafeRawPointer(bitPattern: UInt(physical)) else { return nil }
+  return decodeBootHandoffBlock(block, capacity: physical)
+}
+
 /// A generator keyed from the boot entropy for one purpose, so no consumer
 /// of the seed learns another's output.
-private func entropyStream(_ info: BootInfo, context: StaticString) -> ChaChaStream? {
+func bootEntropyStream(_ info: BootInfo, context: StaticString) -> ChaChaStream? {
   var seed = (
     info.entropy0, info.entropy1, info.entropy2, info.entropy3, info.entropy4, info.entropy5,
     info.entropy6, info.entropy7
@@ -62,7 +68,7 @@ private func entropyStream(_ info: BootInfo, context: StaticString) -> ChaChaStr
   return ChaChaStream(keyWords: [key.w0, key.w1, key.w2, key.w3, key.w4, key.w5, key.w6, key.w7])
 }
 
-private func nextWord(_ stream: inout ChaChaStream) -> UInt64 {
+func bootEntropyWord(_ stream: inout ChaChaStream) -> UInt64 {
   var word: UInt64 = 0
   withUnsafeMutableBytes(of: &word) { stream.fill($0) }
   return UInt64(littleEndian: word)
@@ -82,10 +88,10 @@ func bootstrapAtPhysicalPlacement(handoff: UInt64, bootProcessor: UInt64 = 0) ->
 
   // The stack protector's guard. No protected frame entered before this
   // point ever returns: this function and its callers do not.
-  guard var guardStream = entropyStream(info, context: "Tarwin 1.0 kernel stack guard"),
+  guard var guardStream = bootEntropyStream(info, context: "Tarwin 1.0 kernel stack guard"),
     let guardWord = UnsafeMutablePointer<UInt64>(bitPattern: UInt(storage.stackGuard &+ toPhysical))
   else { archHalt() }
-  guardWord.pointee = nextWord(&guardStream) & ~0xff
+  guardWord.pointee = bootEntropyWord(&guardStream) & ~0xff
   guardStream.erase()
 
   let poolBytes = Int(storage.tablesEnd - storage.tables)
@@ -179,13 +185,13 @@ func bootstrapAtVirtualBase() -> Never {
 
   // Separately randomized startup ranges (Tarwin §7.6), each from its own
   // draws of a generator keyed for this purpose alone.
-  guard var stream = entropyStream(info, context: "Tarwin 1.0 kernel startup ranges") else {
+  guard var stream = bootEntropyStream(info, context: "Tarwin 1.0 kernel startup ranges") else {
     archHalt()
   }
   let layout = KernelStartupLayout(
     architecture: architecture, directMapBytes: directBytes,
     allocatorBytes: startupAllocatorBytes(directBytes), perCPUBytes: startupPerCPUBytes,
-    kernelStacksBytes: startupKernelStacksBytes, nextWord: { nextWord(&stream) })
+    kernelStacksBytes: startupKernelStacksBytes, nextWord: { bootEntropyWord(&stream) })
   stream.erase()
   guard let layout else { archHalt() }
   record.pointee.layout = layout

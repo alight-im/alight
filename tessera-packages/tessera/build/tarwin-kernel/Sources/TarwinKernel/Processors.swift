@@ -9,9 +9,11 @@ import TarwinMM
 //                 processor: the architecture reads firmware's inventory
 //                 into `KernelProcessorTable`. Index 0 is the boot
 //                 processor.
-//   start         after the heap stage, one processor at a time: a guarded
-//                 idle stack and exception stack in the kernel-stacks
-//                 range, a control block in the processor's slot of the
+//   start         before the heap stage, one processor at a time, so every
+//                 online processor has published the machine-wide feature
+//                 evidence memory tagging needs: a guarded idle stack
+//                 and exception stack in the kernel-stacks range,
+//                 a control block in the processor's slot of the
 //                 per-CPU range and a start page, then the architecture's
 //                 firmware call (PSCI `CPU_ON` on aarch64, SBI HSM
 //                 `hart_start` on rv64). The processor installs its security
@@ -51,6 +53,16 @@ struct KernelProcessorTable {
   /// in a software-generated interrupt's target (GICD_TYPER.RSS).
   var rangeSelectors: UInt64 = 0
   var startPages = InlineArray<64, UInt64>(repeating: 0)
+  #if arch(arm64)
+    /// The processor's own decoded evidence, written by that processor before
+    /// it publishes `featureEvidence` in its scheduling state. Optional
+    /// features are the architecture package's raw bit set; the widths are
+    /// its decoded bit counts. Machine-wide answers are intersections and
+    /// minima of these words, never the boot processor's alone.
+    var armOptionalFeatures = InlineArray<64, UInt64>(repeating: 0)
+    var armASIDBits = InlineArray<64, UInt64>(repeating: 0)
+    var armPhysicalAddressBits = InlineArray<64, UInt64>(repeating: 0)
+  #endif
 }
 
 /// Where a started processor runs.

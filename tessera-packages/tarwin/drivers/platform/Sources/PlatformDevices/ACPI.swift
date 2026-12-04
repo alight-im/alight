@@ -373,6 +373,57 @@ func acpiScan(_ namespace: AMLNamespace, scope: String, parent: String?, only: S
     if case .integer(let address)? = value(path, "_ADR") { properties["acpi.adr"] = .u64(address) }
     var resources: [PlatformResource] = []
     var wake = exists(path, "_PRW")
+    if wake, let description = value(path, "_PRW") {
+      var gpe: UInt64?
+      var gpeBlock: String?
+      var powerResources: [String] = []
+      var valid: Bool
+      if case .package(let elements) = description, elements.count >= 2,
+        case .integer(let sleepState) = elements[1], sleepState <= 5
+      {
+        switch elements[0] {
+        case .integer(let number):
+          gpe = number
+          valid = true
+        case .package(let event) where event.count == 2:
+          if case .reference(.name(let block)) = event[0],
+            case .integer(let number) = event[1], namespace.kind(of: block) == .device
+          {
+            gpeBlock = block
+            gpe = number
+            valid = true
+          } else {
+            valid = false
+          }
+        default:
+          valid = false
+        }
+        if valid {
+          for element in elements.dropFirst(2) {
+            guard case .reference(.name(let resource)) = element,
+              namespace.kind(of: resource) == .powerResource
+            else {
+              powerResources = []
+              valid = false
+              break
+            }
+            powerResources.append(resource)
+          }
+        }
+        if valid {
+          properties["power.wakeSleepState"] = .u64(sleepState)
+          if let gpe { properties["acpi.wakeGpe"] = .u64(gpe) }
+          if let gpeBlock { properties["acpi.wakeGpeBlock"] = .string(gpeBlock) }
+          if !powerResources.isEmpty {
+            properties["acpi.wakePowerResources"] = .array(powerResources.map { .string($0) })
+          }
+        } else {
+          unevaluated.append((path, "_PRW", .type))
+        }
+      } else {
+        unevaluated.append((path, "_PRW", .type))
+      }
+    }
     if exists(path, "_CRS") {
       if case .buffer(let template)? = value(path, "_CRS"), let decoded = acpiResources(template) {
         resources = decoded.resources
