@@ -136,4 +136,32 @@ extension EdgeOracleBenchmarks {
     }
     XCTAssertEqual(clean, iterations * 5)
   }
+
+  func testThreadControlBlockEdgeBenchmark() {
+    let iterations = 300_000
+    var bytes = [UInt8](repeating: 0, count: 64)
+    bytes[0] = 0x00
+    bytes[1] = 0x14
+    var clean = 0
+    reportOracleBest("threadControlBlockEdges", iterations: iterations) {
+      for index in 0..<iterations {
+        let address: UInt64 = index & 1 == 0 ? 0x1400 : 0x1480
+        bytes[0] = UInt8(truncatingIfNeeded: address)
+        let facts = bytes.withUnsafeBytes { ThreadControlBlockFacts(wire: $0) }
+        let addressAssessment = assessThreadControlBlockAddress(
+          address: address, userRange: 0x1000..<0x2000, readable: true, writable: true,
+          stack: 0x1800..<0x1c00, guardRegion: 0x1000..<0x1400)
+        let contentValid = facts.map {
+          assessThreadControlBlockContents($0, address: address) == .valid
+        } ?? false
+        if addressAssessment == .valid && contentValid &&
+          threadPointerSwitchIssue(
+            destinationTCB: address, sourceTCB: 0x1000, publishedAfterSwitch: address) == nil
+        {
+          clean += 1
+        }
+      }
+    }
+    XCTAssertEqual(clean, iterations * 5)
+  }
 }

@@ -154,6 +154,9 @@ public final class XHCIController {
   var hubDownstreamPowerMilliamps: [UInt8: UInt32] = [:]
   var rootSlots: [UInt8: UInt8] = [:]
   var refusedRootPorts: Set<UInt8> = []
+  /// Root ports whose over-current condition is active. Recovery is the
+  /// condition's own change report, not unplugging the device.
+  var overcurrentRootPorts: Set<UInt8> = []
   var changedPorts: Set<UInt8> = []
   /// Slots whose control endpoint halted with other requests still queued.
   var controlRestarts: Set<UInt8> = []

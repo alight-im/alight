@@ -10,6 +10,7 @@ struct FrameworkAliasesTests {
     #expect(FrameworkAliases.alias(for: "UIKit")?.kiosModule == "KUIKit")
     #expect(FrameworkAliases.alias(for: "os")?.kiosModule == "Kos")
     #expect(FrameworkAliases.alias(for: "WebKit")?.kiosModule == "KWebKit")
+    #expect(FrameworkAliases.alias(for: "Speech")?.kiosModule == "KSpeech")
   }
 
   @Test func foundationIsNotAliased() {

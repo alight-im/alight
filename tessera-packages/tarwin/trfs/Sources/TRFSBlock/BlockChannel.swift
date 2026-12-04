@@ -66,12 +66,18 @@ public protocol TrfsBlockLink: ~Copyable {
   /// ioCeiling:)` of its effective class and its job's I/O ceiling. Nil
   /// where no thread exists yet (the boot path before the scheduler runs);
   /// the command then carries the class its volume link was made with.
-  func issuer() -> IoQos?
+  ///
+  /// Reporting is mutable for the same reason as
+  /// `BlockQosThreading.threadReport`: answering the current effective class
+  /// can first fold elapsed execution, inheritance or wake accounting into
+  /// the running thread's scheduler slot. A threadless or purely fielded
+  /// implementation simply does not mutate.
+  mutating func issuer() -> IoQos?
 }
 
 extension TrfsBlockLink where Self: ~Copyable {
   public mutating func observe(_ event: BlockEvent) {}
-  public func issuer() -> IoQos? { nil }
+  public mutating func issuer() -> IoQos? { nil }
 }
 
 /// One command a thread has submitted and not yet collected. The channel's

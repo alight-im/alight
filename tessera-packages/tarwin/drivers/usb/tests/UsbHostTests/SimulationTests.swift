@@ -14,6 +14,8 @@ final class SimulationTests: XCTestCase {
     var devices: [UInt8: UsbDeviceInfo] = [:]
     var completions: [UsbCompletion] = []
     var woke: [UInt8] = []
+    var detachedSlots: [UInt8] = []
+    var attachments = 0
     var refused: [(path: [UInt8], error: DriverError)] = []
 
     init(_ configuration: SimulatedXHCIConfiguration = SimulatedXHCIConfiguration(), _ plug: (SimulatedXHCI) -> Void = { _ in })
@@ -33,8 +35,12 @@ final class SimulationTests: XCTestCase {
         quiet = events.isEmpty && done.isEmpty ? quiet + 1 : 0
         for event in events {
           switch event {
-          case .attached(let info): devices[info.slot] = info
-          case .detached(let slot): devices[slot] = nil
+          case .attached(let info):
+            devices[info.slot] = info
+            attachments += 1
+          case .detached(let slot):
+            devices[slot] = nil
+            detachedSlots.append(slot)
           case .wokeUp(let slot): woke.append(slot)
           case .refused(let path, let error): refused.append((path, error))
           }
@@ -61,6 +67,50 @@ final class SimulationTests: XCTestCase {
     XCTAssertEqual(bus.take(tag: 7)?.data, [0, 0, 4, 0, 0, 0, 0, 0])
     XCTAssertEqual(bus.model.findings, [])
     XCTAssertEqual(keyboard.protocolErrors, [])
+  }
+
+  func testARootPortRecoversFromOvercurrentWithoutUnplugging() throws {
+    let keyboard = SimulatedKeyboard()
+    var bus = try Bus { $0.attach(keyboard, port: 1) }
+    XCTAssertNotNil(bus.device(at: [1]))
+
+    bus.model.setOvercurrent(port: 1, true)
+    try bus.settle()
+    XCTAssertNil(bus.device(at: [1]))
+    XCTAssertEqual(bus.refused.filter { $0.path == [1] }.count, 1)
+    let refusals = bus.refused.count
+    try bus.settle()
+    XCTAssertEqual(bus.refused.count, refusals)
+
+    bus.model.setOvercurrent(port: 1, false)
+    try bus.settle()
+    let restored = try XCTUnwrap(bus.device(at: [1]))
+    XCTAssertEqual(restored.speed, .low)
+    XCTAssertEqual(keyboard.configuration, 1)
+    keyboard.press(4)
+    try bus.controller.submit(slot: restored.slot, endpoint: 0x81, .input(length: 8), tag: 8).get()
+    try bus.settle()
+    XCTAssertEqual(bus.take(tag: 8)?.data, [0, 0, 4, 0, 0, 0, 0, 0])
+    XCTAssertEqual(bus.refused.count, refusals)
+    XCTAssertEqual(bus.model.findings, [])
+    XCTAssertEqual(keyboard.protocolErrors, [])
+  }
+
+  func testARootPortOvercurrentPulseStillReenumeratesTheDevice() throws {
+    let keyboard = SimulatedKeyboard()
+    var bus = try Bus { $0.attach(keyboard, port: 1) }
+    let original = try XCTUnwrap(bus.device(at: [1]))
+    let attachments = bus.attachments
+
+    bus.model.setOvercurrent(port: 1, true)
+    bus.model.setOvercurrent(port: 1, false)
+    try bus.settle()
+
+    XCTAssertTrue(bus.detachedSlots.contains(original.slot))
+    XCTAssertEqual(bus.attachments, attachments + 1)
+    XCTAssertNotNil(bus.device(at: [1]))
+    XCTAssertEqual(bus.refused.map(\.path), [])
+    XCTAssertEqual(bus.model.findings, [])
   }
 
   private func pattern(_ count: Int, seed: UInt8) -> [UInt8] {
@@ -109,6 +159,54 @@ final class SimulationTests: XCTestCase {
     let data = try XCTUnwrap(bus.device(at: [2, 1]))
     XCTAssertEqual(data.speed, .high)
     XCTAssertEqual(try echo(bus, data.slot, pattern(3000, seed: 1)), pattern(3000, seed: 1))
+    XCTAssertEqual(bus.model.findings, [])
+  }
+
+  func testAHubPortRecoversFromOvercurrentWithoutUnplugging() throws {
+    let hub = SimulatedHub(speed: .high, ports: 2)
+    let keyboard = SimulatedKeyboard()
+    hub.attach(keyboard, port: 1)
+    var bus = try Bus { $0.attach(hub, port: 1) }
+    XCTAssertNotNil(bus.device(at: [1, 1]))
+
+    hub.setOvercurrent(port: 1, true)
+    try bus.settle()
+    XCTAssertNil(bus.device(at: [1, 1]))
+    XCTAssertEqual(bus.refused.filter { $0.path == [1, 1] }.count, 1)
+    let refusals = bus.refused.count
+    try bus.settle()
+    XCTAssertEqual(bus.refused.count, refusals)
+
+    hub.setOvercurrent(port: 1, false)
+    try bus.settle()
+    let restored = try XCTUnwrap(bus.device(at: [1, 1]))
+    XCTAssertEqual(restored.speed, .low)
+    XCTAssertEqual(keyboard.configuration, 1)
+    keyboard.press(7)
+    try bus.controller.submit(slot: restored.slot, endpoint: 0x81, .input(length: 8), tag: 9).get()
+    try bus.settle()
+    XCTAssertEqual(bus.take(tag: 9)?.data, [0, 0, 7, 0, 0, 0, 0, 0])
+    XCTAssertEqual(bus.refused.count, refusals)
+    XCTAssertEqual(bus.model.findings, [])
+    XCTAssertEqual(hub.protocolErrors + keyboard.protocolErrors, [])
+  }
+
+  func testAHubPortOvercurrentPulseStillReenumeratesTheDevice() throws {
+    let hub = SimulatedHub(speed: .high, ports: 2)
+    let keyboard = SimulatedKeyboard()
+    hub.attach(keyboard, port: 1)
+    var bus = try Bus { $0.attach(hub, port: 1) }
+    let original = try XCTUnwrap(bus.device(at: [1, 1]))
+    let attachments = bus.attachments
+
+    hub.setOvercurrent(port: 1, true)
+    hub.setOvercurrent(port: 1, false)
+    try bus.settle()
+
+    XCTAssertTrue(bus.detachedSlots.contains(original.slot))
+    XCTAssertEqual(bus.attachments, attachments + 1)
+    XCTAssertNotNil(bus.device(at: [1, 1]))
+    XCTAssertEqual(bus.refused.map(\.path), [])
     XCTAssertEqual(bus.model.findings, [])
   }
 

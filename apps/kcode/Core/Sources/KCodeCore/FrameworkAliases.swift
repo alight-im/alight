@@ -115,6 +115,7 @@ public enum FrameworkAliases {
     FrameworkAlias("SafariServices"),
     FrameworkAlias("AVFAudio"),
     FrameworkAlias("AVFoundation"),
+    FrameworkAlias("Speech"),
     FrameworkAlias("AVKit"),
     FrameworkAlias("StoreKit"),
     FrameworkAlias("Photos"),

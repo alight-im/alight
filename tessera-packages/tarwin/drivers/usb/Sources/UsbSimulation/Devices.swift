@@ -381,6 +381,9 @@ open class SimulatedUsbDevice {
 public final class SimulatedHubPort {
   public internal(set) var device: SimulatedUsbDevice?
   var powered = false
+  /// The port power controller's over-current condition. It forces power
+  /// off and keeps SetFeature(PORT_POWER) from restoring it while active.
+  var overcurrent = false
   var enabled = false
   var suspended = false
   var resetDone: UInt64?
@@ -451,9 +454,9 @@ public final class SimulatedHub: SimulatedUsbDevice {
     port.enabled = false
     port.suspended = false
     if isSuperSpeed {
-      // A SuperSpeed link trains by itself.
+      // A SuperSpeed link trains by itself once the port has power.
       port.enabled = port.powered
-      port.link = 0
+      port.link = port.powered ? 0 : 4
     }
     device.wake = { [weak self, weak port] in
       guard let self, let port, port.suspended else { return }
@@ -480,6 +483,25 @@ public final class SimulatedHub: SimulatedUsbDevice {
     port.resetDone = nil
     port.link = 4
     port.change |= 1
+  }
+
+  /// Puts a downstream port into or out of over-current. As in xHCI's root
+  /// port model, attachment and the power fault are independent register
+  /// facts; whether a particular phy still sees the unpowered device is not
+  /// something the hub class status can represent beyond these bits.
+  public func setOvercurrent(port number: Int, _ active: Bool) {
+    let port = ports[number - 1]
+    guard port.overcurrent != active else { return }
+    port.overcurrent = active
+    if active {
+      port.powered = false
+      port.enabled = false
+      port.suspended = false
+      port.resetDone = nil
+      port.resumeDone = nil
+      port.link = 4
+    }
+    port.change |= 1 << 3
   }
 
   /// The device a transaction for downstream port `number` reaches.
@@ -519,6 +541,7 @@ public final class SimulatedHub: SimulatedUsbDevice {
     var status: UInt16 = 0
     if port.device != nil { status |= 1 }
     if port.enabled { status |= 1 << 1 }
+    if port.overcurrent { status |= 1 << 3 }
     if port.resetDone != nil { status |= 1 << 4 }
     if isSuperSpeed {
       let link: UInt16 = port.suspended ? 3 : port.device == nil ? 4 : port.link
@@ -562,8 +585,11 @@ public final class SimulatedHub: SimulatedUsbDevice {
       settle(port)
       switch setup.value {
       case 8:
-        port.powered = true
-        if isSuperSpeed, port.device != nil { port.enabled = true }
+        port.powered = !port.overcurrent
+        if isSuperSpeed, port.device != nil, port.powered {
+          port.enabled = true
+          port.link = 0
+        }
       case 4:
         guard port.powered else { return .stall }
         port.enabled = false

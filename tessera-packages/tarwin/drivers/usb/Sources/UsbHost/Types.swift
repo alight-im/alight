@@ -91,8 +91,10 @@ public enum UsbBusEvent: Sendable {
   /// A suspended device resumed itself by remote wakeup; it is running
   /// again and its transfers have to be submitted afresh.
   case wokeUp(slot: UInt8)
-  /// Something is connected at this path that could not be brought up; it
-  /// stays unpublished until it is unplugged.
+  /// Something is connected at this path that could not be brought up. An
+  /// enumeration refusal stays unpublished until the device is unplugged;
+  /// a port condition with its own recovery report, such as over-current,
+  /// is retried when that report arrives.
   case refused(path: [UInt8], DriverError)
 }
 

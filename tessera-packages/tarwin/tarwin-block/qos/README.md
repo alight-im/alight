@@ -68,11 +68,24 @@ the one place the class is chosen:
   low classes, and Background alone is the bandwidth-share class. The
   distinction matters: Utility is admission-limited for the interactive
   latency target but is not put under the Background bandwidth throttle.
+- `BlockQosProcessCeilings` is the production fixed-capacity projection of
+  live process I/O ceilings. Lifecycle publication writes the inherited job
+  ceiling by process object ID, updates it in place when policy narrows or
+  loosens, and removes exactly that generation at teardown; admission,
+  update, removal and lookup all work through fixed hash buckets in
+  caller-pinned storage rather than scanning jobs, processes or submission
+  history. `BlockQosProcessThreading` joins that projection to the
+  composition's atomic execution snapshot (`BlockQosExecutionContext`: the
+  running thread's effective class and process identity) and is the
+  production `BlockQosThreading` adapter. It reads both sides fresh at every
+  submission; a missing execution report or ceiling projection is no
+  authenticated thread report, never an invented default ceiling.
 
 Out-of-scale thread reports clamp to the top of the scale rather than
 wrapping into a low class or faulting submission; the ceiling then applies
-as always. The module allocates nothing and holds no state: every answer
-is a function of the machine's state at the moment of submission.
+as always. The enforcement path allocates nothing: every answer is a
+function of the machine's state at the moment of submission, and the only
+stateful projection is fixed caller-pinned process-ceiling storage.
 
 ## Boundary
 

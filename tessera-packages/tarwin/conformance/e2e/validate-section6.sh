@@ -3,11 +3,12 @@
 # the tree: the bootless kernel and signed-W0 artifact checks, the boot-boundary
 # boots of run.sh, tarboot's section 6.2/6.6 handoff scenarios, the section
 # 6.3 configuration admission and slot scenarios, the soft-reboot probe of
-# section 6.4 rule 3, and the recovery boot-set probe of section 6.5 rule 4.
+# section 6.4 rule 3, the recovery boot-set probe of section 6.5 rule 4, and
+# the architecture owners' CPU bring-up probes of section 6.7.
 #
 #   validate-section6.sh <work directory> [--print-plan] [--only=<area>[,<area>...]] [aarch64|x64|rv64]...
 #
-# Areas are `composition`, `boot-chain`, `boot-config`, `handoff`, `slots`, `soft-reboot` and `recovery`.
+# Areas are `composition`, `boot-chain`, `boot-config`, `handoff`, `slots`, `soft-reboot`, `recovery` and `cpu-bringup`.
 # With no architecture or area, everything the matrix names runs. The report is
 # <work directory>/section6-validation.tsv: one row per matrix entry, with
 # `passed`, `failed`, `no-verdict` or `implementation-boundary` as its
@@ -30,7 +31,7 @@ arguments=("$@")
 print_plan=0
 architectures=()
 only=()
-areas=(composition boot-chain boot-config handoff slots soft-reboot recovery)
+areas=(composition boot-chain boot-config handoff slots soft-reboot recovery cpu-bringup)
 for argument in "${arguments[@]}"; do
     case "$argument" in
         --print-plan) print_plan=1;;
@@ -88,6 +89,9 @@ recovery	soc	rv64	run	recovery-boot-set-probe
 recovery	uefi	aarch64	boundary	recovery-boot-set-probe-has-no-uefi-chain
 recovery	uefi	rv64	boundary	recovery-boot-set-probe-has-no-uefi-chain
 recovery	uefi	x64	boundary	recovery-boot-set-probe-has-no-complete-x64-chain
+cpu-bringup	probe	aarch64	run	secondary-entry-keys-controls-and-psci-stop
+cpu-bringup	probe	x64	run	init-sipi-control-plane-not-production-trampoline
+cpu-bringup	probe	rv64	run	hsm-secondary-entry-shadow-stack-and-stop
 MATRIX
 }
 
@@ -282,6 +286,13 @@ run_row() {  # <area> <chain> <architecture> <detail>
         recovery/soc)
             script=recovery-scenarios.sh
             echo "== recovery boot-set $arch"
+            code=0
+            run env "TARWIN_E2E_TOOLS=$tools" \
+                bash "$here/$script" "$step/work" "$arch" >"$log" 2>&1 || code=$?
+            ;;
+        cpu-bringup/probe)
+            script=cpu-scenarios.sh
+            echo "== CPU bring-up probe $arch"
             code=0
             run env "TARWIN_E2E_TOOLS=$tools" \
                 bash "$here/$script" "$step/work" "$arch" >"$log" 2>&1 || code=$?

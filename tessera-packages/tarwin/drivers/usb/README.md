@@ -31,7 +31,11 @@ configured descendant below it are charged through each bus-powered hub they
 pass, while each downstream port keeps its USB 2 or USB 3 unit-load cap. A
 self-powered hub supplies its own downstream ports, so power below it is not
 charged upstream. Removing a device releases its charge; removing a hub
-retracts everything below it first.
+retracts everything below it first. Over-current is a port condition rather
+than an enumeration refusal: while it lasts the device on that port is
+retracted and nothing is reset or enumerated there; when its own change
+reports recovery the port is powered again and what returns is enumerated
+as electrically new, without waiting for a physical unplug.
 
 Class drivers use the `UsbDevice` operations: `control`, `transfer` (waited
 for), `submit` and `submitControl` (completed through `service()`),
@@ -272,9 +276,10 @@ devices behind a high speed hub's transaction translator, SuperSpeed hubs
 (depth, route strings, port timeouts, suspend and resume through the hub),
 isochronous input with short packets and missed service intervals, USB 2
 hardware LPM (L1) and where it must stay off, U1/U2 on a root port, warm
-reset of a link that did not train, a bandwidth refusal, remote wake
-through a hub, sleep with and without controller state, wide contexts, and
-a controller that stops on its own. The benchmark is
+reset of a link that did not train, a bandwidth refusal, root and hub port
+over-current with recovery, remote wake through a hub, sleep with and
+without controller state, wide contexts, and a controller that stops on its
+own. The benchmark is
 `testTransferCostBelowHubsStaysFlat`. These tests need no QEMU and run
 everywhere.
 
