@@ -15,7 +15,7 @@ public enum SystemInfoPageLayout {
     case 0: return VersionInfo.byteCount
     case 1: return MachineInfo.byteCount
     case 2: return BackendInfo.byteCount
-    case 3: return DeviceInfo.byteCount
+    case 3: return DeviceInfoTopic.byteCount
     case 4: return LimitsInfo.byteCount
     case 5: return SessionInfo.byteCount
     default: return 0
@@ -117,9 +117,9 @@ public struct SystemInfoPage {
     }
   }
 
-  public func deviceInfo() throws(TesseraError) -> DeviceInfo {
-    try record(.device, DeviceInfo.byteCount) { b in
-      DeviceInfo(
+  public func deviceInfo() throws(TesseraError) -> DeviceInfoTopic {
+    try record(.device, DeviceInfoTopic.byteCount) { b in
+      DeviceInfoTopic(
         deviceClass: Wire.u32(b, 0), dynamicPlatform: Wire.u32(b, 4), formFactor: Wire.u32(b, 8),
         certified: Wire.u8(b, 12) != 0, attested: Wire.u8(b, 13) != 0)
     }
@@ -169,7 +169,7 @@ extension LibTessera {
   public func backendInfo(page: SystemInfoPage) throws(TesseraError) -> BackendInfo {
     try page.backendInfo()
   }
-  public func deviceInfo(page: SystemInfoPage) throws(TesseraError) -> DeviceInfo {
+  public func deviceInfo(page: SystemInfoPage) throws(TesseraError) -> DeviceInfoTopic {
     try page.deviceInfo()
   }
   public func limitsInfo(page: SystemInfoPage) throws(TesseraError) -> LimitsInfo {

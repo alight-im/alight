@@ -352,6 +352,9 @@ tag and payload offset of one frame, read in place, NET-089),
 `EthernetRoutes` (`EthernetRouteTable`: canonical on-link prefixes,
 their declaration references and the two default gateways in the owner's
 words, longest-prefix lookup through the keyed exact-prefix index, NET-090),
+`RxCompletionRetries` (the validated receive completions still awaiting
+synchronization retry, exact queue-and-identifier pairs in a bounded keyed
+set, NET-091),
 `NetBytes` (packet views, addresses), `TimerQueue` (`TimerHeap`
 in owner-supplied storage), `Sha256` (streaming digest and HMAC), `Ipv4`,
 `Ipv6Chain`, `Datagram` (UDP decode), `Rss`, `Pacing`, `AccEcn`,

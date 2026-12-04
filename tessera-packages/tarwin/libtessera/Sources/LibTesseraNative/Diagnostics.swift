@@ -38,7 +38,7 @@ public struct BackendInfo: Equatable, Sendable {
   public static let byteCount = 32
 }
 
-public struct DeviceInfo: Equatable, Sendable {
+public struct DeviceInfoTopic: Equatable, Sendable {
   public var deviceClass, dynamicPlatform, formFactor: UInt32
   public var certified, attested: Bool
   public static let byteCount = 32
@@ -199,9 +199,9 @@ extension LibTessera {
     }
   }
 
-  public mutating func deviceInfo() throws(TesseraError) -> DeviceInfo {
-    try info(.device, DeviceInfo.byteCount) { b in
-      DeviceInfo(
+  public mutating func deviceInfo() throws(TesseraError) -> DeviceInfoTopic {
+    try info(.device, DeviceInfoTopic.byteCount) { b in
+      DeviceInfoTopic(
         deviceClass: Wire.u32(b, 0), dynamicPlatform: Wire.u32(b, 4), formFactor: Wire.u32(b, 8),
         certified: Wire.u8(b, 12) != 0, attested: Wire.u8(b, 13) != 0)
     }

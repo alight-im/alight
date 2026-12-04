@@ -110,6 +110,14 @@ public func thermalThresholds(
   return ThermalThresholds(fair: fair, serious: serious, critical: critical)
 }
 
+/// The Boot-time nanosecond period of a firmware polling period in
+/// milliseconds (devicetree `polling-delay`, ACPI `_TZP` converted by the
+/// caller). Zero is the firmware's event-driven answer, not a poll period.
+/// The conversion cannot overflow: milliseconds arrive in 32 bits.
+public func thermalPollingPeriod(pollingMilliseconds: UInt32) -> UInt64 {
+  UInt64(pollingMilliseconds) * 1_000_000
+}
+
 /// The freshness window of a firmware zone from its polling period in
 /// milliseconds (devicetree `polling-delay`, ACPI `_TZP` converted by the
 /// caller). Zero means the zone reports by event, so a sample never goes
@@ -118,9 +126,9 @@ public func thermalFreshnessWindow(pollingMilliseconds: UInt32, missedPolls: UIn
   guard missedPolls != 0 else { return nil }
   if pollingMilliseconds == 0 { return .max }
   // 2^32 ms × 10^6 × 2^32 can exceed 64 bits; saturate rather than wrap.
-  let (period, o1) = UInt64(pollingMilliseconds).multipliedReportingOverflow(by: 1_000_000)
-  let (window, o2) = period.multipliedReportingOverflow(by: UInt64(missedPolls))
-  return o1 || o2 ? .max : window
+  let (window, overflow) = thermalPollingPeriod(pollingMilliseconds: pollingMilliseconds)
+    .multipliedReportingOverflow(by: UInt64(missedPolls))
+  return overflow ? .max : window
 }
 
 extension ThermalZones {
@@ -136,6 +144,48 @@ extension ThermalZones {
     return register(
       owner: owner, origin: .firmwareTable, role: role, fair: thresholds.fair,
       serious: thresholds.serious, critical: thresholds.critical, staleAfter: staleAfter)
+  }
+}
+
+extension ThermalPoll {
+  /// Register one firmware-table zone and the poll entry its firmware period
+  /// asks for. `pollingMilliseconds` zero is firmware's event-driven answer:
+  /// the zone is registered with no poll entry and its samples do not age
+  /// out. For a polled zone the freshness window is `missedPolls` periods.
+  ///
+  /// The pair is atomic to the caller: when the zone cannot be made, its
+  /// freshness window is invalid, or the fixed poll table is full, zero is
+  /// returned with neither registration left behind. A poll table full after
+  /// the zone was registered removes that zone again under the same owner.
+  /// `firstDue` is a Boot-time nanosecond instant, normally the boot path's
+  /// current time so the first sample does not wait a whole period.
+  public mutating func registerFirmwareZone(
+    zones: inout ThermalZones,
+    owner: UInt64,
+    role: ThermalZoneRole,
+    trips: UnsafeBufferPointer<ThermalTrip>,
+    margins: ThermalTripMargins,
+    pollingMilliseconds: UInt32,
+    missedPolls: UInt32,
+    firstDue: UInt64
+  ) -> UInt64 {
+    guard let thresholds = thermalThresholds(fromFirmwareTrips: trips, margins: margins),
+      let staleAfter = thermalFreshnessWindow(
+        pollingMilliseconds: pollingMilliseconds, missedPolls: missedPolls)
+    else { return 0 }
+    let zone = zones.register(
+      owner: owner, origin: .firmwareTable, role: role,
+      fair: thresholds.fair, serious: thresholds.serious, critical: thresholds.critical,
+      staleAfter: staleAfter)
+    guard zone != 0 else { return 0 }
+    if pollingMilliseconds != 0 {
+      let period = thermalPollingPeriod(pollingMilliseconds: pollingMilliseconds)
+      guard register(zone: zone, owner: owner, period: period, firstDue: firstDue) else {
+        _ = zones.remove(owner: owner, id: zone)
+        return 0
+      }
+    }
+    return zone
   }
 }
 

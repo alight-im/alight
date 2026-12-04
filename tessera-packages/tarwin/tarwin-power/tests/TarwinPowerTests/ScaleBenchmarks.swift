@@ -326,6 +326,64 @@ final class PowerScaleBenchmarkTests: XCTestCase {
       "thermal-poll cost grew from \(small) to \(large) ns per batch when capacity grew")
   }
 
+  /// Boot's atomic firmware-zone registration converts trips, milliseconds
+  /// and freshness once, then installs both fixed entries. Unrelated zones
+  /// and poll entries at the same load factor must stay out of the operation.
+  func testFirmwarePollRegistrationCostDoesNotGrowWithTableCapacity() {
+    let trips = [
+      ThermalTrip(kind: .passive, millidegrees: 70_000)!,
+      ThermalTrip(kind: .hot, millidegrees: 90_000)!,
+      ThermalTrip(kind: .critical, millidegrees: 105_000)!,
+    ]
+    let margins = ThermalTripMargins(seriousBelowCritical: 10_000, fairBelowSerious: 15_000)!
+    func measure(_ capacity: Int) -> UInt64 {
+      withThermalZones(capacity) { zones in
+        withThermalPoll(capacity) { poll in
+          let occupants = capacity * 3 / 4
+          for _ in 0..<occupants {
+            let standing = zones.register(
+              owner: 2, origin: .firmwareTable, role: .platform,
+              fair: 50_000, serious: 65_000, critical: 80_000, staleAfter: .max)
+            XCTAssertNotEqual(standing, 0)
+            XCTAssertTrue(
+              poll.register(
+                zone: standing, owner: 2, period: UInt64.max, firstDue: UInt64.max))
+          }
+          var failures = 0
+          let measured = Self.batches(iterations: 4_000, batch: 1_000) { iteration in
+            let now = UInt64(iteration + 1) * 1_000_000
+            let zone = trips.withUnsafeBufferPointer { table in
+              poll.registerFirmwareZone(
+                zones: &zones, owner: 1, role: .platform, trips: table, margins: margins,
+                pollingMilliseconds: 1, missedPolls: 2, firstDue: now)
+            }
+            guard zone != 0 else {
+              failures &+= 1
+              return
+            }
+            let batch = poll.sampleDue(zones: &zones, now: now, limit: 1) { _, _ in 42_000 }
+            if batch.expirations != 1 || batch.recorded != 1 || !poll.remove(zone: zone)
+              || !zones.remove(owner: 1, id: zone)
+            {
+              failures &+= 1
+            }
+          }
+          XCTAssertEqual(failures, 0)
+          XCTAssertEqual(zones.count, occupants)
+          XCTAssertEqual(poll.count, occupants)
+          return measured.min()!
+        }
+      }
+    }
+    let small = measure(64)
+    let large = measure(1_024)
+    print(
+      "firmware-poll registration quiet batches (ns per 1000): capacity64=\(small), capacity1024=\(large)")
+    XCTAssertLessThanOrEqual(
+      large, small * 3,
+      "firmware-poll registration cost grew from \(small) to \(large) ns per batch when capacity grew")
+  }
+
   /// PowerInfo publication and the trapless client readback are fixed 72-byte
   /// records; neither may inspect prior refreshes.
   func testPowerPagePublicationCostDoesNotGrowAtScale() throws {
