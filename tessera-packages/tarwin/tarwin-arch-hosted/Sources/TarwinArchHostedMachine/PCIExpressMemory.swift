@@ -313,7 +313,27 @@ public final class HostedPCIMemoryWindow: HostedDeviceRegisters, Sendable {
   }
 }
 
+/// How a function is configured to report interrupts at one instant.
+enum HostedPCIInterruptDelivery {
+  case pin
+  case messages
+  case messageTable
+}
+
 extension HostedPCIFunction {
+  /// The interrupt delivery mode the kernel's configuration writes have
+  /// selected, read under the bridge's lock. Device models need the mode
+  /// to apply the interrupt rules of their own specification; sending a
+  /// message or driving the pin itself remains synchronized by those
+  /// members.
+  func interruptDelivery() -> HostedPCIInterruptDelivery {
+    bridge.lock.withLock {
+      if tableEnabled { return .messageTable }
+      if messagesEnabled { return .messages }
+      return .pin
+    }
+  }
+
   /// The device model sends message `vector`. It leaves only if the
   /// kernel enabled a message capability with that vector in it and the
   /// function may master the bus; where it arrives is what the kernel

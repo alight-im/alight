@@ -176,26 +176,13 @@
 #endif
 
 #if arch(x86_64) && os(none) && hasFeature(Embedded) && hasFeature(Extern)
-  // Idle.S of TarwinPowerPortsX64Asm. Both are entered with RFLAGS.IF clear
-  // and return with it clear; bit 1 of `flags` overwrites the CPU's buffers
-  // (VERW) as the last thing before the wait.
-  @_extern(c, "tarwin_power_x64_halt") private func halt(_ flags: UInt64)
-  @_extern(c, "tarwin_power_x64_port_idle")
-  private func portIdle(_ flags: UInt64, _ port: UInt64, _ settle: UInt64)
-
-  private func bufferFlag(_ clearBuffers: Bool) -> UInt64 { clearBuffers ? 2 : 0 }
-
-  /// Read a processor-control port on the calling CPU, interrupts masked.
-  /// The chipset holds the processor in the state the port names until an
-  /// interrupt is pending, which it then leaves pending for the caller.
-  private func readProcessorControl(
-    _ port: UInt16, _ policy: X64PortReadIdle, clearBuffers: Bool
-  ) {
-    if let settle = policy.settlePort {
-      portIdle(bufferFlag(clearBuffers) | 4, UInt64(port), UInt64(settle))
-    } else {
-      portIdle(bufferFlag(clearBuffers), UInt64(port), 0)
-    }
+  /// The architecture package's port-read state for one table entry. Nil
+  /// where the state's own port or the board's settle port is not one the
+  /// read may use; such a firmware state is rejected, never entered partly.
+  private func processorControlState(
+    _ port: UInt16, _ policy: X64PortReadIdle
+  ) -> X64PortIdleState? {
+    X64PortIdleState(port: port, settlePort: policy.settlePort)
   }
 
   /// One x64 CPU's way into its idle states for one pass of its idle loop.
@@ -233,7 +220,14 @@
     }
 
     public func admits(_ entry: IdleEntry) -> Bool {
-      x64IdleAdmits(entry, capabilities: capabilities, portReads: portReads != nil)
+      var reads = false
+      if let portReads {
+        reads = true
+        if case .portRead(let port) = entry {
+          reads = processorControlState(port, portReads) != nil
+        }
+      }
+      return x64IdleAdmits(entry, capabilities: capabilities, portReads: reads)
     }
 
     public func enter(_ entry: IdleEntry) -> IdleStay {
@@ -247,11 +241,13 @@
         }
         hint = named
       case .portRead(let port):
-        guard let portReads, let wake, port != 0 else { return .rejected }
+        guard let portReads, let wake, port != 0,
+          let state = processorControlState(port, portReads)
+        else { return .rejected }
         guard !x64InterruptsUnmasked() else { return .refused }
         return x64InterruptWait(
           wake: wake, expected: expected, current: { word.load() },
-          wait: { readProcessorControl(port, portReads, clearBuffers: clearBuffers) })
+          wait: { _ = x64PortWait(state, clearBuffers: clearBuffers) })
       case .firmwareCall:
         return .rejected
       }
@@ -292,7 +288,14 @@
     }
 
     public func admits(_ entry: IdleEntry) -> Bool {
-      x64HaltIdleAdmits(entry, portReads: portReads != nil)
+      var reads = false
+      if let portReads {
+        reads = true
+        if case .portRead(let port) = entry {
+          reads = processorControlState(port, portReads) != nil
+        }
+      }
+      return x64HaltIdleAdmits(entry, portReads: reads)
     }
 
     public func enter(_ entry: IdleEntry) -> IdleStay {
@@ -303,13 +306,15 @@
         guard !x64InterruptsUnmasked() else { return .woken }
         return x64InterruptWait(
           wake: wake, expected: expected, current: { wake.load() },
-          wait: { halt(bufferFlag(clearBuffers)) })
+          wait: { _ = x64HaltWait(clearBuffers: clearBuffers) })
       case .portRead(let port):
-        guard let portReads, port != 0 else { return .rejected }
+        guard let portReads, port != 0,
+          let state = processorControlState(port, portReads)
+        else { return .rejected }
         guard !x64InterruptsUnmasked() else { return .refused }
         return x64InterruptWait(
           wake: wake, expected: expected, current: { wake.load() },
-          wait: { readProcessorControl(port, portReads, clearBuffers: clearBuffers) })
+          wait: { _ = x64PortWait(state, clearBuffers: clearBuffers) })
       case .monitorWait, .firmwareCall:
         return .rejected
       }

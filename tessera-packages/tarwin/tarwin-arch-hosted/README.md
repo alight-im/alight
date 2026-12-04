@@ -614,9 +614,14 @@ the code it would run on hardware in its host tests:
   and dataset management deallocate run against sparse backing stores of
   4 KiB blocks — an unwritten or deallocated block reads as zeros and
   costs nothing — and the optional commands the controller does not
-  implement answer invalid opcode or field. Interrupts are one message per
-  empty-to-non-empty completion-queue edge at the queue's own vector, the
-  pin driven at the disjunction. `CC.EN` falling, an NVM subsystem reset
+  implement answer invalid opcode or field. With MSI-X, interrupts are one
+  message per empty-to-non-empty completion-queue edge at the queue's own
+  vector, masked and held pending by the MSI-X table. Pin-based and MSI
+  operation keep NVMe's internal per-vector interrupt-status bits instead:
+  INTMS/INTMC mask them, a vector whose interrupt-enabled completion
+  queues still hold unacknowledged entries sets its bit when unmasked,
+  the pin is their level, and MSI messages go on rising, unmasking and
+  partial-acknowledgement edges. `CC.EN` falling, an NVM subsystem reset
   write or a reset of the function clears every queue and keeps the
   medium. `mediumByte` and `mediumBlocks` are the manufacturer's view a
   test checks against.

@@ -245,6 +245,128 @@ private func transportNanoseconds() -> UInt64 {
   #expect(secondRun.firstPage == 4 && secondRun.pageCount == 1)
 }
 
+@Test func authenticatedEnvelopeAssemblerReassemblesArbitraryChunkBoundaries() throws {
+  let key = transportKey()
+  let cpu = MigrationStateFrame(epoch: 9, sequence: 0, content: .cpu(index: 0, payload: [0xaa]))
+  let finish = MigrationStateFrame(epoch: 9, sequence: 1, content: .finish)
+  let envelopes = [
+    try #require(sealAuthenticatedMigrationStateFrame(key: key, frame: cpu)),
+    try #require(sealAuthenticatedMigrationStateFrame(key: key, frame: finish)),
+  ]
+  let stream = envelopes.reduce(into: [UInt8]()) { $0.append(contentsOf: $1) }
+  var assembler = MigrationAuthenticatedEnvelopeAssembler(stream: .stoppedState)
+  var framed: [[UInt8]] = []
+  var position = 0
+  var chunkSize = 1
+
+  while position < stream.count {
+    let end = min(stream.count, position + chunkSize)
+    switch assembler.append(Array(stream[position..<end])) {
+    case .success(let completed): framed.append(contentsOf: completed)
+    case .failure(let error):
+      Issue.record("valid stream was rejected while reassembling: \(error)")
+      return
+    }
+    position = end
+    // Uneven non-aligned sizes cross header, payload, tag and envelope
+    // boundaries without prescribing the host transport's write sizes.
+    chunkSize = chunkSize % 53 + 17
+  }
+
+  #expect(framed == envelopes)
+  #expect(assembler.bufferedBytes == 0)
+  #expect(assembler.completedEnvelopes == 2)
+  var finished = false
+  if case .success = assembler.finish() { finished = true }
+  #expect(finished)
+
+  var receiver = try #require(MigrationStateReceiver(epoch: 9, cpuCount: 1, requiredDevices: 0))
+  var applied: [MigrationStateFrameContent] = []
+  for envelope in framed {
+    switch acceptAuthenticatedMigrationStateEnvelope(
+      key: key, bytes: envelope, receiver: &receiver,
+      apply: { content in
+        applied.append(content)
+        return true
+      })
+    {
+    case .success(let consumed): #expect(consumed == envelope.count)
+    case .failure(let error):
+      Issue.record("reassembled envelope was rejected: \(error)")
+      return
+    }
+  }
+  #expect(receiver.finished)
+  #expect(applied == [.cpu(index: 0, payload: [0xaa]), .finish])
+}
+
+@Test func authenticatedEnvelopeAssemblerFailsClosedOnGrammarAndTruncation() throws {
+  let key = transportKey()
+  let frame = MigrationStateFrame(epoch: 4, sequence: 0, content: .finish)
+  let envelope = try #require(sealAuthenticatedMigrationStateFrame(key: key, frame: frame))
+
+  var wrongStream = envelope
+  wrongStream[6] = UInt8(MigrationAuthenticatedStream.memory.rawValue)
+  var assembler = MigrationAuthenticatedEnvelopeAssembler(stream: .stoppedState)
+  #expect(assembler.append(wrongStream) == .failure(.wrongStream))
+  // There is no resynchronization position in a byte stream after fixed
+  // grammar is violated; later bytes cannot reinterpret the failure.
+  #expect(assembler.append(envelope) == .failure(.wrongStream))
+
+  var oversized = envelope
+  let tooLarge = UInt64(MigrationAuthenticationLimit.frameBytes) + 1
+  for index in 0..<4 {
+    oversized[28 + index] = UInt8(truncatingIfNeeded: tooLarge >> UInt64(index * 8))
+  }
+  var bounded = MigrationAuthenticatedEnvelopeAssembler(stream: .stoppedState)
+  #expect(bounded.append(oversized) == .failure(.malformed))
+
+  var truncated = MigrationAuthenticatedEnvelopeAssembler(stream: .stoppedState)
+  #expect(truncated.append(Array(envelope[..<10])) == .success([]))
+  #expect(truncated.bufferedBytes == 10)
+  var truncationFailures = 0
+  if case .failure(.truncated) = truncated.finish() { truncationFailures += 1 }
+  if case .failure(.truncated) = truncated.finish() { truncationFailures += 1 }
+  #expect(truncationFailures == 2)
+}
+
+/// Framing one fixed-size envelope is constant work no matter how much
+/// migration traffic preceded it, including when each envelope arrives in two
+/// arbitrary transport chunks.
+@Test func authenticatedEnvelopeAssemblyCostDoesNotGrowWithStreamHistory() throws {
+  let key = transportKey()
+  let frame = MigrationStateFrame(
+    epoch: 22, sequence: 0, content: .cpu(index: 0, payload: [1, 2, 3]))
+  let envelope = try #require(sealAuthenticatedMigrationStateFrame(key: key, frame: frame))
+  let iterations = 2_000
+  let batch = 200
+  var batchTimes: [UInt64] = []
+  var completed = 0
+  var assembler = MigrationAuthenticatedEnvelopeAssembler(stream: .stoppedState)
+  var start = transportNanoseconds()
+
+  for iteration in 0..<iterations {
+    let split = envelope.count / 2
+    guard case .success(let first) = assembler.append(Array(envelope[..<split])),
+      case .success(let second) = assembler.append(Array(envelope[split...]))
+    else { continue }
+    completed += first.count + second.count
+    if (iteration + 1) % batch == 0 {
+      let end = transportNanoseconds()
+      batchTimes.append(end - start)
+      start = end
+    }
+  }
+
+  #expect(completed == iterations)
+  #expect(assembler.bufferedBytes == 0)
+  let halves = batchTimes.count / 2
+  let early = batchTimes[..<halves].min() ?? 0
+  let late = batchTimes[halves...].min() ?? 0
+  print("authenticated envelope assembly batch times (ns per \(batch)): \(batchTimes)")
+  #expect(late <= max(early * 2, 1_000_000))
+}
+
 /// The integrated seal/open/receiver path does fixed work for one fixed-size
 /// frame. Accepting more migration history must not make the next frame more
 /// expensive, even when a page is legitimately dirtied and redelivered.
