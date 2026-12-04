@@ -131,32 +131,88 @@ struct LZMeshLaneWriter {
         positions[lane] = position + advance
     }
 
+    /// Makes room in `lane` for `entries` more codes of at most 15 bits and the 8-byte window
+    /// of the last one.
+    private mutating func reserve(lane: Int, entries: Int) {
+        let needed = (positions[lane] + 15 * entries) >> 3 + 8
+        if needed > lanes[lane].count {
+            lanes[lane].append(contentsOf: [UInt8](repeating: 0, count: needed + 64 - lanes[lane].count))
+        }
+    }
+
+    /// One `write` of `entry`, (length << 12) | code, at `position` of the lane at `bytes`.
+    /// `carry` holds the bits of the byte at `position` that are below it, which is what `write`
+    /// reads back from the lane, so that consecutive writes do not wait on the stored bytes.
+    @inline(__always) private static func write(
+        _ entry: UInt32, to bytes: UnsafeMutableRawPointer, position: inout Int, carry: inout UInt64
+    ) {
+        let byte = position >> 3
+        let word = (UInt64(entry) << UInt64(position & 7)) &+ carry
+        bytes.storeBytes(of: word.littleEndian, toByteOffset: byte, as: UInt64.self)
+        position &+= Int(entry >> 12)
+        // A code moves the position by at most two bytes, so the new partial byte is in `word`.
+        let moved = UInt64((position >> 3) &- byte) &* 8
+        carry = (word >> moved) & ((1 << UInt64(position & 7)) &- 1)
+    }
+
     /// Writes the code of every byte of `data`, byte i to lane i mod 8, as `write` would one at a
     /// time. `codes` holds (length << 12) | code per byte value, lengths at most 15. Lanes do not
-    /// share bytes, so each lane is written in one pass.
+    /// share bytes, so four lanes are written side by side.
     private mutating func writeCodes(of data: [UInt8], with codes: [UInt32]) {
+        let groups = data.count >> 3
+        for lane in 0..<8 { reserve(lane: lane, entries: groups + 1) }
         data.withUnsafeBufferPointer { symbols in
             codes.withUnsafeBufferPointer { codes in
-                for lane in 0..<Swift.min(8, symbols.count) {
-                    var position = positions[lane]
-                    let entries = (symbols.count - lane + 7) >> 3
-                    let needed = (position + 15 * entries) >> 3 + 8
-                    if needed > lanes[lane].count {
-                        lanes[lane].append(contentsOf: [UInt8](repeating: 0, count: needed + 64 - lanes[lane].count))
-                    }
-                    lanes[lane].withUnsafeMutableBytes { bytes in
-                        var index = lane
-                        while index < symbols.count {
-                            let entry = codes[Int(symbols[index])]
-                            let byte = position >> 3
-                            let shift = UInt64(position & 7)
-                            let word = (UInt64(entry) << shift) &+ (UInt64(bytes[byte]) & ((1 << shift) - 1))
-                            bytes.storeBytes(of: word.littleEndian, toByteOffset: byte, as: UInt64.self)
-                            position += Int(entry >> 12)
-                            index += 8
+                for first in [0, 4] where groups > 0 {
+                    // The four lanes leave the writer while they are written, so each has one owner.
+                    var lane0 = lanes[first]
+                    var lane1 = lanes[first + 1]
+                    var lane2 = lanes[first + 2]
+                    var lane3 = lanes[first + 3]
+                    for lane in first..<(first + 4) { lanes[lane] = [] }
+                    var position0 = positions[first]
+                    var position1 = positions[first + 1]
+                    var position2 = positions[first + 2]
+                    var position3 = positions[first + 3]
+                    lane0.withUnsafeMutableBytes { bytes0 in
+                        lane1.withUnsafeMutableBytes { bytes1 in
+                            lane2.withUnsafeMutableBytes { bytes2 in
+                                lane3.withUnsafeMutableBytes { bytes3 in
+                                    guard let base0 = bytes0.baseAddress, let base1 = bytes1.baseAddress,
+                                        let base2 = bytes2.baseAddress, let base3 = bytes3.baseAddress
+                                    else { return }
+                                    var carry0 = UInt64(bytes0[position0 >> 3]) & ((1 << UInt64(position0 & 7)) - 1)
+                                    var carry1 = UInt64(bytes1[position1 >> 3]) & ((1 << UInt64(position1 & 7)) - 1)
+                                    var carry2 = UInt64(bytes2[position2 >> 3]) & ((1 << UInt64(position2 & 7)) - 1)
+                                    var carry3 = UInt64(bytes3[position3 >> 3]) & ((1 << UInt64(position3 & 7)) - 1)
+                                    var index = first
+                                    for _ in 0..<groups {
+                                        Self.write(codes[Int(symbols[index])], to: base0, position: &position0, carry: &carry0)
+                                        Self.write(
+                                            codes[Int(symbols[index &+ 1])], to: base1, position: &position1, carry: &carry1)
+                                        Self.write(
+                                            codes[Int(symbols[index &+ 2])], to: base2, position: &position2, carry: &carry2)
+                                        Self.write(
+                                            codes[Int(symbols[index &+ 3])], to: base3, position: &position3, carry: &carry3)
+                                        index &+= 8
+                                    }
+                                }
+                            }
                         }
                     }
-                    positions[lane] = position
+                    lanes[first] = lane0
+                    lanes[first + 1] = lane1
+                    lanes[first + 2] = lane2
+                    lanes[first + 3] = lane3
+                    positions[first] = position0
+                    positions[first + 1] = position1
+                    positions[first + 2] = position2
+                    positions[first + 3] = position3
+                }
+                // The bytes after the last whole group of eight.
+                for index in (groups << 3)..<symbols.count {
+                    let entry = codes[Int(symbols[index])]
+                    write(lane: index & 7, value: UInt64(entry), advance: Int(entry >> 12))
                 }
             }
         }
@@ -198,6 +254,29 @@ struct LZMeshLaneWriter {
         return bytes + table
     }
 
+    /// How often each byte value occurs in `data`. Four tables take the bytes in turn, so that a
+    /// run of one value does not wait on its own count.
+    private static func histogram(_ data: [UInt8]) -> [UInt32] {
+        var tables = [UInt32](repeating: 0, count: 4 * 256)
+        tables.withUnsafeMutableBufferPointer { tables in
+            data.withUnsafeBufferPointer { data in
+                var index = 0
+                while index + 4 <= data.count {
+                    tables[Int(data[index])] &+= 1
+                    tables[256 + Int(data[index + 1])] &+= 1
+                    tables[512 + Int(data[index + 2])] &+= 1
+                    tables[768 + Int(data[index + 3])] &+= 1
+                    index += 4
+                }
+                while index < data.count {
+                    tables[Int(data[index])] &+= 1
+                    index += 1
+                }
+            }
+        }
+        return (0..<256).map { tables[$0] &+ tables[256 + $0] &+ tables[512 + $0] &+ tables[768 + $0] }
+    }
+
     /// Writes `data` with the platform's sub-stream rules, returning its mode
     /// and any bytes stored outside the lanes: empty streams and streams of at
     /// most 10 bytes are raw (mode 0), one repeated byte is constant (mode 1),
@@ -205,8 +284,7 @@ struct LZMeshLaneWriter {
     /// fewer than eight per byte.
     mutating func append(_ data: [UInt8]) -> (mode: Int, stored: [UInt8]) {
         guard let first = data.first else { return (0, []) }
-        var counts = [UInt32](repeating: 0, count: 256)
-        for byte in data { counts[Int(byte)] += 1 }
+        let counts = Self.histogram(data)
         if counts[Int(first)] == UInt32(data.count) { return (1, [first]) }
         if data.count * 8 <= data.count + 73 { return (0, data) }
         let saved = positions
