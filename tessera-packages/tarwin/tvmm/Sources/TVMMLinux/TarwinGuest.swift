@@ -20,6 +20,8 @@ public struct TarwinGuestConfiguration: Sendable {
   /// The processor feature groups the guest has (nil: all the host has).
   public var cpuFeatures: TvmmX64Features?
   public var disks: [String] = []
+  /// The machine's persistent-memory backing (nil: no virtio-pmem device).
+  public var persistentMemory: HostMachinePersistentMemory?
   /// The host folders the guest was granted, each mounted by its tag.
   public var folders: [HostMachineFolder] = []
   /// The guest's input devices and their router's socket (nil: none).
@@ -83,6 +85,7 @@ public enum TarwinGuest {
     machine.maximumCpus = configuration.maximumCpus
     machine.cpuFeatures = configuration.cpuFeatures
     machine.disks = configuration.disks
+    machine.persistentMemory = configuration.persistentMemory
     machine.folders = configuration.folders
     machine.input = configuration.input
     machine.network = configuration.network

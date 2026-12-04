@@ -68,3 +68,26 @@ import Testing
   wrapping.framebuffer = UInt64.max & ~3 - UInt64(648 * 480 * 4) + 8
   #expect(describedFramebuffer(wrapping) == nil)
 }
+
+// BO-090: the console's largest operation is bounded by the display, not by
+// how much has been written before. Fill a 1284 by 800 screen once: every
+// cell is drawn, then the console refuses what would pass its bottom.
+@Test func fillingTheWholeDisplayBenchmark() throws {
+  let mode = try #require(DisplayMode(width: 1284, height: 800, stride: 1284, format: 0, capacity: 1284 * 800 * 4))
+  let sentinel: UInt32 = 0xdead_beef
+  var storage = [UInt32](repeating: sentinel, count: mode.byteCount / 4)
+  let clock = ContinuousClock()
+  storage.withUnsafeMutableBytes { raw in
+    guard var console = DebugConsole(mapped: raw, mode: mode, debugImage: true) else {
+      Issue.record("rejected display mode"); return
+    }
+    var filled = false
+    let elapsed = clock.measure {
+      while console.write("TARWIN KERNEL 0123456789 BOOT LOG PANIC WRITE CONSOLE TEXT EARLY FRAMEBUFFER DEBUG IMAGE LINE")
+      { filled = true }
+    }
+    #expect(filled)
+    print("debug console fills 1284x800 in \(elapsed)")
+  }
+  #expect(storage.allSatisfy { $0 != sentinel })
+}

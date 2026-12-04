@@ -137,9 +137,6 @@ func processorIsOnline(_ index: Int) -> Bool {
         memory, tables: &tables, root: root, layout: layout, virtual: thread.dataBase,
         bytes: thread.dataBytes)
         && mapFreshFrames(
-          memory, tables: &tables, root: root, layout: layout, virtual: thread.shadowBase,
-          bytes: thread.shadowBytes)
-        && mapFreshFrames(
           memory, tables: &tables, root: root, layout: layout, virtual: exception.dataBase,
           bytes: exception.dataBytes)
         && mapFreshFrames(
@@ -147,7 +144,11 @@ func processorIsOnline(_ index: Int) -> Bool {
           bytes: perCPUBlockPages * page)
     }
     let frame = memory.pointee.frames.allocate(cpu: 0, order: 0)
-    guard mapped == true, frame.ok, let alias = layout.directMapAddress(physical: frame.address),
+    guard mapped == true,
+      mapFreshShadowFrames(
+        record, memory: memory, layout: layout, virtual: thread.shadowBase,
+        bytes: thread.shadowBytes),
+      frame.ok, let alias = layout.directMapAddress(physical: frame.address),
       let zero = UnsafeMutableRawPointer(bitPattern: UInt(alias))
     else { return nil }
     zero.initializeMemory(as: UInt8.self, repeating: 0, count: Int(page))

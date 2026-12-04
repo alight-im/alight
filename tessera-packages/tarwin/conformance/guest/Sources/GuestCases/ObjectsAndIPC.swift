@@ -20,6 +20,8 @@ struct Observations {
   private var held = InlineArray<96, Bool>(repeating: false)
   private var count = 0
   private var overflowed = false
+  private(set) var failureCount = 0
+  var failed: Bool { failureCount != 0 }
 
   @discardableResult mutating func expect(_ holds: Bool, _ what: StaticString) -> Bool {
     if count < 96 {
@@ -29,6 +31,7 @@ struct Observations {
     } else {
       overflowed = true
     }
+    if !holds { failureCount &+= 1 }
     return holds
   }
 

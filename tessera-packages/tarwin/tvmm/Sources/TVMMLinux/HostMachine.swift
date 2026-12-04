@@ -14,7 +14,8 @@ import TarwinBoot
 // The machine: RAM from zero, the precise-time clock in slot 0, a virtio
 // console in slot 1, virtio disks from slot 2, the virtio-fs devices of its
 // folders after them and its virtio-input devices after those, a virtio
-// socket device in slot 28 when the guest has sockets with its host, a
+// socket device in slot 28 when the guest has sockets with its host,
+// virtio-pmem in slot 27 when the machine has persistent memory, a
 // virtio memory balloon in slot 29, a virtio entropy device in slot 30, a
 // virtio network device on tvmm's NAT in slot 31 when the guest has a
 // network, the ECAM segment and the PCI memory window below 4 GiB, the
@@ -34,6 +35,9 @@ public struct HostMachineConfiguration {
   public var cpuFeatures: TvmmX64Features?
   /// Disk image paths, in attach order.
   public var disks: [String] = []
+  /// The machine's persistent-memory backing (§24.3 virtio-pmem), or nil
+  /// for no such device.
+  public var persistentMemory: HostMachinePersistentMemory?
   /// The host folders the guest was granted (§24.3 virtio-fs), each a
   /// device the guest mounts by the folder's tag.
   public var folders: [HostMachineFolder] = []
@@ -55,6 +59,20 @@ public struct HostMachineConfiguration {
   public var restore: HostMachineRestore?
 
   public init(memoryBytes: UInt64) { self.memoryBytes = memoryBytes }
+}
+
+/// A host file backing the guest's virtio-pmem memory (§24.3). The file
+/// is the memory: a new or empty file is made `bytes` long, an existing
+/// file must already have exactly that length, and the guest writes it
+/// in place. Snapshots do not carry the memory yet and are refused while
+/// the machine has the device.
+public struct HostMachinePersistentMemory: Sendable {
+  public var path: String
+  public var bytes: UInt64
+  public init(path: String, bytes: UInt64) {
+    self.path = path
+    self.bytes = bytes
+  }
 }
 
 /// A virtio-net device whose link is a NAT in this process (§24.3,
@@ -266,6 +284,10 @@ enum HostMachine {
   /// input devices take slots 2…27; the socket device, the balloon, the
   /// entropy device and the network device have the last four.
   static let clockSlot = 0
+  /// The directly addressed persistent memory starts above every other
+  /// machine aperture, at 1 TiB; slot 27 is its flush device's.
+  static let persistentMemoryBase: UInt64 = 1 << 40
+  static let persistentMemorySlot = 27
   static let socketSlot = 28
   static let balloonSlot = 29
   static let entropySlot = 30
@@ -295,11 +317,22 @@ enum HostMachine {
     guard Set(kinds).count == kinds.count else {
       return .failure(.configuration("an input device of each kind at most"))
     }
+    let lastDynamicSlot = configuration.persistentMemory == nil
+      ? socketSlot : persistentMemorySlot
     guard
-      configuration.disks.count + configuration.folders.count + kinds.count <= socketSlot - 2
+      configuration.disks.count + configuration.folders.count + kinds.count <= lastDynamicSlot - 2
     else {
       return .failure(
-        .configuration("at most \(socketSlot - 2) disks, folders and input devices"))
+        .configuration("at most \(lastDynamicSlot - 2) disks, folders and input devices"))
+    }
+    if let backing = configuration.persistentMemory {
+      // The direct aperture begins at 1 TiB and, with the machine's
+      // 48-bit guest physical addresses, may be as large as 1 TiB.
+      guard backing.bytes != 0, backing.bytes % 4096 == 0, backing.bytes <= 1 << 40,
+        configuration.restore == nil
+      else {
+        return .failure(.configuration("persistent memory is 4 KiB-aligned, at most 1 TiB, and not restored"))
+      }
     }
     for (index, folder) in configuration.folders.enumerated() {
       // A tag is how the guest names the folder: one device has it.
@@ -528,6 +561,46 @@ enum HostMachine {
       inputRouter = router
     }
 
+    // The machine's persistent memory (§24.3 virtio-pmem, VM-068): one
+    // memory object whose whole extent is the backing file's shared pages,
+    // directly mapped at 1 TiB. The PCI device is only its flush control.
+    var persistent: PersistentMemory?
+    defer { lane.serialized { persistent?.device = nil } }
+    // A flush owns the backing file and its memory object's pages; it is
+    // finished before those are torn down.
+    defer { persistent?.stopFlushes() }
+    if let backing = configuration.persistentMemory {
+      let aperture = GuestAperture(base: Self.persistentMemoryBase, length: backing.bytes)
+      guard gate.showsFiles,
+        let object = gate.createMemory(length: backing.bytes),
+        let objectBytes = gate.bytes(ofMemory: object),
+        let objectBase = objectBytes.baseAddress
+      else { return .failure(.persistentMemory) }
+      handles.append(object)
+      guard
+        let port = PersistentMemory(
+          path: backing.path, bytes: backing.bytes, base: objectBase, aperture: aperture,
+          memory: ram, lane: lane, deliver: deliver(slot: persistentMemorySlot)),
+        gate.show(
+          file: port.fileDescriptor, fileOffset: 0, writable: true, inMemory: object,
+          offset: 0, length: backing.bytes)
+      else { return .failure(.persistentMemory) }
+      switch hypervisor.map(
+        machine: machineHandle, memory: object, offset: 0, length: backing.bytes,
+        guestAddress: aperture.base, permissions: [.read, .write])
+      {
+      case .failure(let error): return .failure(.hypervisor(error))
+      case .success: break
+      }
+      guard
+        let device = VirtioPmem(
+          queueSize: queueSize, vectors: 2, pageSize: 4096, host: port),
+        bridge.install(device.function, slot: persistentMemorySlot)
+      else { return .failure(.host) }
+      port.device = device
+      persistent = port
+    }
+
     // The guest's sockets with its host (§24.3 virtio-vsock, VM-054): the
     // switch's streams end in the configuration's directory.
     var socketLink: SocketLink?
@@ -608,6 +681,7 @@ enum HostMachine {
         functions.append((2 + disks.count + folders.count + index, device.function))
       }
     }
+    if let device = persistent?.device { functions.append((persistentMemorySlot, device.function)) }
     if let device = socketLink?.device { functions.append((socketSlot, device.function)) }
     functions.append((balloonSlot, balloonDevice.function))
     functions.append((entropySlot, entropyDevice.function))
@@ -848,7 +922,11 @@ enum HostMachine {
         ) { () -> Result<TvmmSnapshotManifest, TvmmSnapshotError> in
           // Stopped: every vCPU is out of the guest and settled, the
           // devices complete their requests inside the calls that made
-          // them, and nothing else is on the lane.
+          // them, and nothing else is on the lane. A persistent-memory
+          // file is machine memory outside the RAM image; until the
+          // snapshot format carries it, the machine truthfully refuses
+          // capture rather than writing an incomplete state (VM-068).
+          guard persistent == nil else { return .failure(.machine) }
           let cpus = added.present
           guard let shape = shapeOf(cpus: cpus) else { return .failure(.machine) }
           var checkpoint = Checkpoint(

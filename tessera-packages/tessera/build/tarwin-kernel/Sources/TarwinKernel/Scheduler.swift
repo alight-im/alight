@@ -195,21 +195,20 @@ private func stackOwner(processor: Int, _ id: Int) -> KernelStackOwner {
       + UInt64(processor) * UInt64(kernelThreadLimit) + UInt64(id))
 }
 
-/// The kernel's translation tables after the bootstrap: the image's pool as
-/// the bootstrap left it, continuing in frames from the page allocator.
-func withKernelTables<R>(
+/// The kernel's translation tables after the bootstrap, with a caller's
+/// leaf encoding: the image's pool as the bootstrap left it, continuing in
+/// frames from the page allocator. Different encodings may write through
+/// the same walk because table entries and the interpretation of a child
+/// are the architecture's ordinary ones; only the leaf a mapping installs
+/// differs (device registers, shadow-stack memory, tagged heap backing).
+func withKernelTableEncoding<Encoding: KernelTableEncoding, R>(
   _ record: UnsafeMutablePointer<BootRecord>, layout: KernelStartupLayout,
-  tagHeapData: Bool = false,
-  _ body: (inout KernelBootTables<ArchTables>) -> R
+  encoding: Encoding,
+  _ body: (inout KernelBootTables<Encoding>) -> R
 ) -> R? {
   let storage = bootStorage()
   let info = record.pointee.info
   let toPhysical = info.kernelPhysical &- info.kernelVirtual
-  #if arch(arm64)
-    let encoding = ArchTables(tagHeapData: tagHeapData)
-  #else
-    let encoding = ArchTables()
-  #endif
   guard let pool = UnsafeMutableRawPointer(bitPattern: UInt(storage.tables)),
     var tables = KernelBootTables(
       encoding: encoding,
@@ -222,6 +221,21 @@ func withKernelTables<R>(
   let result = body(&tables)
   record.pointee.usedTablePages = tables.usedPages
   return result
+}
+
+/// The kernel's translation tables after the bootstrap: the image's pool as
+/// the bootstrap left it, continuing in frames from the page allocator.
+func withKernelTables<R>(
+  _ record: UnsafeMutablePointer<BootRecord>, layout: KernelStartupLayout,
+  tagHeapData: Bool = false,
+  _ body: (inout KernelBootTables<ArchTables>) -> R
+) -> R? {
+  #if arch(arm64)
+    let encoding = ArchTables(tagHeapData: tagHeapData)
+  #else
+    let encoding = ArchTables()
+  #endif
+  return withKernelTableEncoding(record, layout: layout, encoding: encoding, body)
 }
 
 /// Zeroed, page-aligned storage for one machine context, through the direct
@@ -272,11 +286,12 @@ func createKernelThread(processor: Int = 0, id: Int, entry: UInt64, argument: UI
     mapFreshFrames(
       memory, tables: &tables, root: record.pointee.root, layout: layout,
       virtual: extent.dataBase, bytes: extent.dataBytes)
-      && mapFreshFrames(
-        memory, tables: &tables, root: record.pointee.root, layout: layout,
-        virtual: extent.shadowBase, bytes: extent.shadowBytes)
   }
-  guard mapped == true, let context = contextStorage(memory, layout: layout),
+  guard mapped == true,
+    mapFreshShadowFrames(
+      record, memory: memory, layout: layout, virtual: extent.shadowBase,
+      bytes: extent.shadowBytes),
+    let context = contextStorage(memory, layout: layout),
     archInitializeContext(
       context, stackTop: extent.shadowBase, entry: entry, argument: argument,
       shadowBase: extent.shadowBase, shadowEnd: extent.shadowBase + extent.shadowBytes)

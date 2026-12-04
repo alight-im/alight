@@ -213,6 +213,15 @@
     return physical | 1 | 1 << 1 | 1 << 3 | 1 << 4 | 1 << 63
   }
 
+  /// A supervisor shadow-stack page: CET's Write=0/Dirty=1 leaf, never
+  /// executable. Ordinary reads remain valid for capture and diagnostics;
+  /// ordinary stores fault (Tarwin §25.2).
+  func archShadowLeaf(_ physical: UInt64) -> UInt64 {
+    let tables = ArchTables()
+    guard tables.physicalBits != 0 else { return 0 }
+    return x64SupervisorShadowStackPage(physical, paBits: tables.physicalBits)
+  }
+
   // MARK: Scheduler stage (Scheduler.swift)
 
   func archContextBytes() -> UInt64? { UInt64(X64MachineContextLayout.size) }

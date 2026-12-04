@@ -10,7 +10,7 @@ let package = Package(
   dependencies: [
     .package(path: "../.."), .package(path: "../../../tarwin-ipc"),
     .package(path: "../../../tarwin-block/hosted/tarwin-block-hosted"),
-    .package(path: "../../../tarwin-device"),
+    .package(path: "../../../tarwin-device"), .package(path: "../../../tarwin-boot"),
   ],
   targets: [
     .target(
@@ -35,6 +35,7 @@ let package = Package(
         .product(name: "TarwinIPC", package: "tarwin-ipc"),
         .product(name: "TarwinBlockHosted", package: "tarwin-block-hosted"),
         .product(name: "TarwinDevice", package: "tarwin-device"),
+        .product(name: "TarwinBoot", package: "tarwin-boot"),
       ], path: "tests/TRFSHostedTests"),
   ]
 )

@@ -126,6 +126,13 @@
     rvKernelPage(physical, write: true, execute: false)
   }
 
+  /// A supervisor shadow-stack page: the Zicfiss write-only leaf encoding,
+  /// never executable. Ordinary stores fault; shadow-stack instructions own
+  /// the writes (Tarwin §25.2).
+  func archShadowLeaf(_ physical: UInt64) -> UInt64 {
+    return rvSupervisorShadowStackPage(physical)
+  }
+
   // MARK: Scheduler stage (Scheduler.swift)
 
   /// A machine context holds every vector register, so its size follows the

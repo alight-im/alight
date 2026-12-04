@@ -118,6 +118,13 @@ func requiredDefinitions(_ ref: Reference, run: UUID) -> String {
       "coverage\t\(diagnostic.key)\ttarwin-diagnostic-health\tv1\tdiagnostic:required-response")
     lines.append(diagnostic.row)
   }
+  if required.contains("boot.ab-fallback") {
+    lines.append(
+      "coverage\tboot.ab-fallback\ttarwin-boot-ab-fallback-health\tv1\tboot-ab-fallback:completed-passed")
+    for behavior in bootABFallbackBehaviors {
+      lines.append(["boot-ab-fallback", behavior, "required"].joined(separator: "\t"))
+    }
+  }
   for limit in limitRequirements where required.contains(limit.key) {
     lines.append("limit\t" + limit.row)
     lines.append(limitEvidenceRow(limit))
