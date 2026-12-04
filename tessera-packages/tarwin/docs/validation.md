@@ -151,6 +151,16 @@ behind it. Machine-local `not run` diagnostics are still missing evidence,
 not failures; the boot matrix's exit status 2 keeps that distinction rather
 than being folded into a boot contradiction.
 
+Two wiring rows are easy to misread. The lifecycle gate compiles
+`TarwinTaskLifecycle` with the launch, memory, security, scheduling, IPC and
+syscall kernel modules it joins as allocation-free Embedded Swift for all
+three kernel targets; it is compile evidence, not a linked kernel or boot.
+The rv64 compile-queue gate uses fake toolchain commands to prove the shared
+probe shims queue direct compile-pipeline admissions, reuse the selected
+tool in build children, avoid nested admission inside an already queued gate
+and fail closed when `swiftq` is absent. It runs no real compiler and is
+therefore queue-boundary evidence only.
+
 The gate wires several architecture boundaries individually rather than
 through a package-local aggregate. Its user-mode probe inventory includes the
 aarch64 virtual-counter grant, rv64 Zicbom cache-block maintenance and
@@ -177,14 +187,27 @@ change and this guide must move in the same request.
 
 The x64 ACPI system-reset probe at
 `tarwin-arch-x64/tests/SystemResetProbe/run.sh` is package-level evidence when
-run directly: its marker immediately before the terminal reset write plus
-QEMU's clean `-no-reboot` exit is the positive machine evidence, while its
-`NOT RUN` output is missing equipment evidence. Unlike the aarch64 and rv64
-system-reset probes, it is not currently wired into `platform-tests.sh` or
-the host-suite registry. A root-gate run therefore produces no x64
-system-reset verdict and its integration coverage audit reports the script as
-an unwired entry point, while a host-suite run does not name it at all;
-neither condition is x64 system-reset evidence.
+run directly: it discovers checksum-valid RSDP, root-table and FADT firmware
+evidence, proves wrong-space refusal before touching the machine, scans the
+linked probe for retained vector or x87 register use, prints its marker
+immediately before the validated terminal reset write and treats QEMU's
+clean `-no-reboot` exit after that marker as the positive machine evidence.
+Its `NOT RUN` output is missing equipment or firmware evidence. Unlike the
+aarch64 and rv64 system-reset probes, it is not currently wired into
+`platform-tests.sh` or the host-suite registry. A root-gate run therefore
+produces no x64 system-reset verdict and its integration coverage audit
+reports the script as an unwired entry point, while a host-suite run does not
+name it at all; neither condition is x64 system-reset evidence.
+
+The aarch64 instruction-meter probe at
+`tarwin-arch-aarch64/tests/InstructionMeterProbe/run.sh` is likewise
+package-level evidence rather than a root-gate verdict. It requires QEMU's
+precise icount mode because adaptive icount does not implement the
+architected instruction-retirement event; a CPU model without a spare
+architected counter is explicit missing evidence. Its pass means discovery,
+exact kernel-only programming, kernel counting, user-mode exclusion and the
+stopped-counter guarantee executed on QEMU, not physical-processor
+acceptance.
 
 `tarwin-arch-rv64/tests/check-conformance.sh` is intentionally not invoked by
 the root gate: it is the package-local parallel aggregate of the rv64 compile,
@@ -284,10 +307,11 @@ The hosted implementation is real, but its scope is exact:
   mapping cases. The hosted I/O preflight builds the real sandboxed
   `tarwin-task`, boots Tarwind over a fresh disposable data disk and a
   generated read-only TRFS fixture, checks ordered boot/measurement witnesses,
-  receives the task check-in, terminates and reaps the child, writes one
-  authenticated data file, shuts down, remounts and reads it back, then
-  damages both data-volume anchors and proves the next boot refuses the
-  volume without reformatting or rewriting it.
+  receives the task check-in, terminates and reaps the child, requires a
+  concurrent boot of the same data image to be refused while the first kernel
+  holds it, writes one authenticated data file, shuts down, remounts and
+  reads it back, then damages both data-volume anchors and proves the next
+  boot refuses the volume without reformatting or rewriting it.
 - macOS driver packages exercise host Metal, HID, audio, power and display
   services. Hosted Metal validation reads pixels back from the real Metal
   queue.
