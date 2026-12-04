@@ -6,7 +6,10 @@
 # messages to the hart's real supervisor interrupt file, arrive through the
 # package's production trap entry and are claimed through the production
 # stopei primitive, with exact genmsi synchronization, priority-order,
-# threshold and enable-bit behavior. See Firmware.S, Boot.S and Probe.swift.
+# threshold and enable-bit behavior. A contiguous multi-vector device MSI run
+# also writes the exact address/data pairs serialized by RvIMSICDeviceMSI into
+# that file and proves their architectural claim order. See Firmware.S,
+# Boot.S and Probe.swift.
 #
 # The hart must implement the AIA state-enables, which QEMU has when the
 # CPU is asked for them; the machine's interrupt controller and interrupt
@@ -62,4 +65,4 @@ if grep -Fq 'FAIL ' "$out/qemu.log"; then
   exit 1
 fi
 
-echo "rv64 wired interrupt: genmsi synchronization, edge injection, priority order, threshold, enable masking and the real-time-clock wire passed"
+echo "rv64 wired interrupt: genmsi synchronization, edge injection, priority order, threshold, enable masking, device MSI serialization and the real-time-clock wire passed"
