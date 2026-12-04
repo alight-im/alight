@@ -17,6 +17,9 @@ import Testing
   #expect(engine.knownEdges.contains("tcp:extension-chain"))
   #expect(engine.knownEdges.contains { $0.hasPrefix("icmp:v6:true") })
   #expect(engine.knownEdges.contains { $0.hasPrefix("reassembly:c") })
+  // Ordered-fragment differential reassembly runs in both address families.
+  #expect(engine.knownEdges.contains { $0.hasPrefix("shuffle:v6:false:") })
+  #expect(engine.knownEdges.contains { $0.hasPrefix("shuffle:v6:true:") })
 }
 
 @Test func mutatedPacketsAreNeverAcceptedAgainstTheirOwnBytes() {

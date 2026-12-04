@@ -64,8 +64,23 @@ public enum NetFuzz: FuzzTarget {
       script += [UInt8(packet.count & 0xff), UInt8(packet.count >> 8), 1] + packet
     }
     out.append([2, 0] + script)
+    // The same reassembly behavior over IPv6's fragment header.
+    let whole6 = repaired(ipv6(next: 17, datagram))
+    let payload6 = Array(whole6[40...])
+    var script6: [UInt8] = []
+    for packet in [
+      ipv6Fragment(next: 17, id: 3, offset: 0, more: true, Array(payload6[..<24])),
+      ipv6Fragment(next: 17, id: 3, offset: 24, more: false, Array(payload6[24...])),
+      ipv6Fragment(next: 17, id: 4, offset: 8, more: true, Array(payload6[8..<16])), whole6,
+    ] {
+      script6 += [UInt8(packet.count & 0xff), UInt8(packet.count >> 8), 1] + packet
+    }
+    out.append([2, 0] + script6)
     for unit in [1, 2, 5] as [UInt8] { out.append([6, 0, 40, unit, 1, 2, 3, 4, 5, 6, 7, 8, 9]) }
+    // High bit: the same ordered-fragment oracle over IPv6.
+    for unit in [0x81, 0x82, 0x85] as [UInt8] { out.append([6, 0, 40, unit, 1, 2, 3, 4, 5, 6, 7, 8, 9]) }
     out.append([6, 0, 200, 1] + (0..<64).map { UInt8(truncatingIfNeeded: $0 &* 37) })
+    out.append([6, 0, 200, 0x81] + (0..<64).map { UInt8(truncatingIfNeeded: $0 &* 37) })
     let original = repaired(ipv4(proto: 17, datagram))
     out.append([3, 0] + icmp(type: 3, code: 3, rest: [0, 0, 0, 0], body: original, v6: false))
     out.append([3, 0] + icmp(type: 3, code: 4, rest: [0, 0, 5, 0], body: original, v6: false))
@@ -299,29 +314,49 @@ public enum NetFuzz: FuzzTarget {
   static func wholeChecks(_ whole: [UInt8], _ result: inout FuzzEvaluation) {
     guard var fresh = IpReassembler(maxDatagrams: 1, maxBytes: 1, timeout: 1) else { return }
     result.require(fresh.input(whole, at: 0) == .notFragment, "reassembled-not-whole")
-    if let layout = plainLayout(whole), !layout.v6 {
-      result.require(
-        layout.end == whole.count && be16(whole, 6) & 0x3fff == 0
-          && onesSum(whole, 0..<layout.transport) == 0xffff, "reassembled-not-whole")
+    if let layout = plainLayout(whole) {
+      if layout.v6 {
+        result.require(
+          layout.end == whole.count && layout.proto != 44 && layout.transport == 40,
+          "reassembled-not-whole")
+      } else {
+        result.require(
+          layout.end == whole.count && be16(whole, 6) & 0x3fff == 0
+            && onesSum(whole, 0..<layout.transport) == 0xffff, "reassembled-not-whole")
+      }
     }
   }
 
   /// A known datagram cut into fragments and delivered in an order the
-  /// input chooses, with repeats: it must come back whole exactly once.
+  /// input chooses, with repeats: it must come back whole exactly once. The
+  /// high bit of the unit selector chooses IPv6; its low three bits choose
+  /// the fragment width in units of eight bytes.
   static func shuffled(_ body: [UInt8]) -> FuzzEvaluation {
     var reader = FuzzBytes(body)
     let size = 9 + Int(reader.u8())
-    let unit = 8 * (1 + Int(reader.u8() % 8))
+    let unitSelector = reader.u8()
+    let v6 = unitSelector & 0x80 != 0
+    let unit = 8 * (1 + Int(unitSelector & 7))
     let order = reader.rest()
     let payload = (0..<size).map { UInt8(truncatingIfNeeded: $0 &* 131 &+ size) }
-    let whole = repaired(ipv4(proto: 17, udpHeader(payload)))
-    let data = Array(whole[20...])
+    let whole = repaired(
+      v6 ? ipv6(next: 17, udpHeader(payload)) : ipv4(proto: 17, id: 77, udpHeader(payload)))
+    let headerBytes = v6 ? 40 : 20
+    let data = Array(whole[headerBytes...])
     var pieces: [[UInt8]] = []
     var at = 0
     while at < data.count {
       let end = min(at + unit, data.count)
-      let more: UInt16 = end < data.count ? 0x2000 : 0
-      pieces.append(ipv4(proto: 17, id: 77, fragment: more | UInt16(at / 8), Array(data[at..<end])))
+      let more = end < data.count
+      if v6 {
+        pieces.append(
+          ipv6Fragment(next: 17, id: 77, offset: at, more: more, Array(data[at..<end])))
+      } else {
+        pieces.append(
+          ipv4(
+            proto: 17, id: 77, fragment: (more ? 0x2000 : 0) | UInt16(at / 8),
+            Array(data[at..<end])))
+      }
       at = end
     }
     var result = FuzzEvaluation(outcome: "shuffle")
@@ -330,7 +365,7 @@ public enum NetFuzz: FuzzTarget {
       result.edge("outcome:shuffle-single")
       return result
     }
-    result.edge("shuffle:pieces:\(min(pieces.count, 6)):repeats:\(order.count > pieces.count)")
+    result.edge("shuffle:v6:\(v6):pieces:\(min(pieces.count, 6)):repeats:\(order.count > pieces.count)")
     var delivered = Set<Int>()
     var completed: [UInt8]?
     var sequence = order.map { Int($0) % pieces.count }
@@ -351,7 +386,7 @@ public enum NetFuzz: FuzzTarget {
     }
     wholeChecks(completed, &result)
     result.require(
-      completed.count == whole.count && completed[20...].elementsEqual(data),
+      completed == whole && completed[headerBytes...].elementsEqual(data),
       "reassembled-payload-differs")
     if case .accepted(let datagram) = decodeUdp(completed) {
       result.require(datagram.length == size, "reassembled-payload-differs")

@@ -98,7 +98,7 @@ public enum ProbeTerm {
   case heapAllocation, indirectCall
   case unprovenLoop, unsupported
 }
-public enum AnalysisFailure: Error {
+public enum AnalysisFailure: Error, Sendable {
   case empty, invalidGraph, bounds, hookEffect, forbidden, budget, mapAccess
 }
 
