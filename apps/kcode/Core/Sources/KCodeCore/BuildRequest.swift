@@ -8,6 +8,8 @@ public struct BuildRequest: Sendable {
   public var package: URL
   /// Debug or Release.
   public var configuration: BuildConfiguration
+  /// The SwiftPM build engine; nil uses SwiftPM's default.
+  public var buildSystem: BuildSystem?
   /// The platform to build for; nil means the host.
   public var destination: Destination?
   /// The SDK to compile against: a canonical name from `kcode sdk list`
@@ -54,6 +56,7 @@ public struct BuildRequest: Sendable {
   public init(package: URL, configuration: BuildConfiguration = .debug) {
     self.package = package
     self.configuration = configuration
+    buildSystem = nil
     destination = nil
     sdk = nil
     product = nil
