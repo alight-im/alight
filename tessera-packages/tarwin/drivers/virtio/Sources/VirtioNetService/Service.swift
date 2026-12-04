@@ -4,14 +4,20 @@ import VirtioGuest
 
 public struct PendingNetFrame {
   public let request: NetFrame, packet: NetPacket, receiveChecksum: Bool
-  public func complete(cookie: UInt64, written: UInt32, flags: UInt8, gso: UInt8) -> NetFrameDone? {
+  public let receiveSegmentation: NetReceiveSegmentationCapabilities
+
+  public func complete(
+    cookie: UInt64, written: UInt32, flags: UInt8, gso: UInt8,
+    segmentBytes: UInt16 = 0, bufferCount: UInt16 = 1
+  ) -> NetFrameDone? {
     guard cookie == request.id else { return nil }
     let count: UInt32
     var offloads: UInt32 = 0
     var segmentSize: UInt32 = 0
     switch frameResult(
       request.direction == .receive, request.bytes, written, flags, gso,
-      checksumOffload: receiveChecksum)
+      checksumOffload: receiveChecksum, receiveSegmentation: receiveSegmentation,
+      segmentBytes: segmentBytes, bufferCount: bufferCount)
     {
     case .sent: count = request.bytes
     case .received(let n, let reported, let segment):
@@ -23,6 +29,17 @@ public struct PendingNetFrame {
     return NetFrameDone(
       direction: request.direction, queue: request.queue, id: request.id, epoch: request.epoch,
       bytes: count, offloads: offloads, segmentSize: segmentSize)
+  }
+
+  /// Complete from the exact virtio receive header. Only the modern base
+  /// header exists in this negotiation: hash-report extension bytes are not
+  /// present because HASH_REPORT is not negotiated.
+  public func complete(
+    cookie: UInt64, written: UInt32, receiveHeader header: NetReceiveHeader
+  ) -> NetFrameDone? {
+    complete(
+      cookie: cookie, written: written, flags: header.flags, gso: header.gsoType,
+      segmentBytes: header.segmentBytes, bufferCount: header.bufferCount)
   }
 }
 private func netAreasOverlap(_ a: UInt64, _ aBytes: UInt64, _ b: UInt64, _ bBytes: UInt64)
@@ -136,6 +153,7 @@ private struct LogicalFrameBytes {
 public func prepareNetFrame(
   _ r: borrowing RingRecord, epoch: UInt64, queue: UInt32, direction: NetDirection,
   maximum: UInt32, header: UInt64, receiveChecksum: Bool = false,
+  receiveSegmentation: NetReceiveSegmentationCapabilities = NetReceiveSegmentationCapabilities(),
   transmitChecksum: Bool = false,
   transmitSegmentation: NetSegmentationCapabilities = NetSegmentationCapabilities(),
   read: (UInt64, UInt32) -> [UInt8]? = { _, _ in nil },
@@ -249,5 +267,6 @@ public func prepareNetFrame(
       header: header, frame: payloadSegments == nil ? f.iova : 0, bytes: f.bytes,
       checksumStart: checksumStart, checksumOffset: checksumOffset,
       segmentation: segmentation, payloadSegments: payloadSegments),
-    receiveChecksum: receiveChecksum && direction == .receive)
+    receiveChecksum: receiveChecksum && direction == .receive,
+    receiveSegmentation: direction == .receive ? receiveSegmentation : NetReceiveSegmentationCapabilities())
 }

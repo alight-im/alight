@@ -18,12 +18,12 @@ func activeTestMAC(_ nic: DeviceTransport) throws -> [UInt8] {
 
 func netSubmit(
   _ q: QTest, _ queue: inout SplitQueue, _ memory: QueueMemory, _ id: UInt64, _ packet: NetPacket,
-  _ receive: Bool
+  _ receive: Bool, maximum: UInt32 = 1514
 ) throws {
   if queue.size == 0 { try q.require(queue.initialize(Int(memory.count)), "Bad net queue size") }
   try q.require(
     submitFrame(
-      &queue, id, packet, receive, 1514,
+      &queue, id, packet, receive, maximum,
       { addr, bytes in
         for (offset, byte) in bytes.enumerated() { q.write("b", addr + UInt64(offset), byte) }
       },
@@ -69,6 +69,8 @@ func testNetwork(_ q: QTest, _ machine: Machine, paddedIPv6: Bool = false) throw
   let macLeft = try activeTestMAC(left)
   let macRight = try activeTestMAC(right)
   try q.require(macLeft != macRight, "Missing independent MACs")
+  let receiveSegmentation = NetReceiveSegmentationCapabilities(features: right.features)
+  let rxMaximum: UInt32 = receiveSegmentation.tcp4 || receiveSegmentation.tcp6 ? 65_550 : 1_514
 
   let payload = (0..<127).map { UInt8($0) }
   let prefix: [UInt8] = [0x20, 1, 0x0d, 0xb8] + Array(repeating: 0, count: 11)
@@ -90,7 +92,9 @@ func testNetwork(_ q: QTest, _ machine: Machine, paddedIPv6: Bool = false) throw
   let hex = "0x" + frame.map { String(format: "%02x", $0) }.joined()
   let base = machine.ram + 0x300000
   let rxFrame = base + 4096
-  let txFrame = base + 12288
+  // Large-receive postings need the virtio maximum when guest TSO is
+  // negotiated; keep the transmit frame beyond that whole posting.
+  let txFrame = base + 0x12000
   let count = UInt32(frame.count)
   let txChannel = try NetworkChannel()
   let rxChannel = try NetworkChannel()
@@ -108,7 +112,7 @@ func testNetwork(_ q: QTest, _ machine: Machine, paddedIPv6: Bool = false) throw
     flows.deinitialize()
     flows.deallocate()
   }
-  var inbound = InterfaceRxQueue(queue: 0, maximum: 1514, slots: rxSlots)!
+  var inbound = InterfaceRxQueue(queue: 0, maximum: rxMaximum, slots: rxSlots)!
   var outbound = InterfaceTxQueue(packets: txSlots, flows: flows)
   var endpoint = UdpEndpoint(
     process: 91, family: route.family, port: route.destinationPort, limit: 1)
@@ -120,17 +124,19 @@ func testNetwork(_ q: QTest, _ machine: Machine, paddedIPv6: Bool = false) throw
   try q.require(
     endpoint.post(dst) { $0 == 91 && $1 == 92 && $2 == 0 && $3 == 256 },
     "Client receive pin rejected")
-  _ = q.send("memset \(rxFrame) 1514 0xac")
+  _ = q.send("memset \(rxFrame) \(rxMaximum) 0xac")
   var record = RingRecord()
   guard case .transferred = inbound.post(pin: 71, iova: rxFrame, ring: &rxChannel.requests),
     case .transferred = rxChannel.service.pop(into: &record),
     let read = prepareNetFrame(
-      record, epoch: inbound.epoch, queue: 0, direction: .receive, maximum: 1514, header: base,
-      receiveChecksum: right.features & virtioNetGuestChecksumFeature != 0, grant: { $0 == rxFrame && $1 == 1514 && $2 })
+      record, epoch: inbound.epoch, queue: 0, direction: .receive, maximum: rxMaximum, header: base,
+      receiveChecksum: right.features & virtioNetGuestChecksumFeature != 0,
+      receiveSegmentation: receiveSegmentation,
+      grant: { $0 == rxFrame && $1 == rxMaximum && $2 })
   else { throw Failure("Receive credit did not reach driver") }
   var rx = SplitQueue()
   var tx = SplitQueue()
-  try netSubmit(q, &rx, ring(2), read.request.id, read.packet, true)
+  try netSubmit(q, &rx, ring(2), read.request.id, read.packet, true, maximum: rxMaximum)
   right.notify(0)
   _ = q.send("write \(txFrame) \(count) \(hex)")
   let packet = TxPacket(
@@ -170,10 +176,11 @@ func testNetwork(_ q: QTest, _ machine: Machine, paddedIPv6: Bool = false) throw
       queue: 1, record: record, retireMapping: { $0 == 84 },
       done: { sentToClient = $0 == key && $1 == 84 && $2 == .transmitted }) && sentToClient,
     "TX pin did not retire")
+  let headerBytes = (0..<12).map { UInt8(q.read("b", base + UInt64($0))) }
   guard
+    let receiveHeader = NetReceiveHeader(bytes: headerBytes),
     let rxDone = read.complete(
-      cookie: received.cookie, written: received.written, flags: UInt8(q.read("b", base)),
-      gso: UInt8(q.read("b", base + 1))),
+      cookie: received.cookie, written: received.written, receiveHeader: receiveHeader),
     rxDone.bytes == count, case .transferred = rxChannel.replies.push(rxDone.record()),
     case .transferred = rxChannel.client.pop(into: &record),
     let id = inbound.receive(record)

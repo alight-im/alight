@@ -58,12 +58,12 @@ public struct VirtioNetRestartQueue: ~Copyable {
   /// frame only after its virtio report is valid, so a protocol violation
   /// cannot make its DMA pin or restart inventory disappear. Receive flags
   /// and the GSO byte come from the exact pinned virtio header for that
-  /// completion. The callback returns those two bytes directly; the hot
+  /// completion. The callback returns the modern base header directly; the hot
   /// completion path does not allocate a header copy.
   @discardableResult
   public mutating func poll(
     acquire: () -> UInt16, head: (Int) -> UInt32, written: (Int) -> UInt32,
-    readHeader: (UInt64) -> (UInt8, UInt8)?
+    readHeader: (UInt64) -> NetReceiveHeader?
   ) -> NetFrameDone? {
     guard !broken else { return nil }
     switch queue.consume(acquire, head, written) {
@@ -77,18 +77,18 @@ public struct VirtioNetRestartQueue: ~Copyable {
         broken = true
         return nil
       }
-      var flags: UInt8 = 0
-      var gso: UInt8 = 0
+      let completion: NetFrameDone?
       if direction == .receive {
         guard let header = readHeader(frame.packet.header) else {
           broken = true
           return nil
         }
-        flags = header.0
-        gso = header.1
+        completion = frame.complete(
+          cookie: used.cookie, written: used.written, receiveHeader: header)
+      } else {
+        completion = frame.complete(cookie: used.cookie, written: used.written, flags: 0, gso: 0)
       }
-      guard let completion = frame.complete(
-        cookie: used.cookie, written: used.written, flags: flags, gso: gso)
+      guard let completion
       else {
         broken = true
         return nil

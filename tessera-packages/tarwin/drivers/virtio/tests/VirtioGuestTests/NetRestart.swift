@@ -5,15 +5,18 @@ import XCTest
 
 final class NetRestartTests: XCTestCase {
   private func frame(
-    id: UInt64, direction: NetDirection, epoch: UInt64 = 9, bytes: UInt32 = 60
+    id: UInt64, direction: NetDirection, epoch: UInt64 = 9, bytes: UInt32 = 60,
+    maximum: UInt32 = 1_514,
+    segmentation: NetReceiveSegmentationCapabilities = NetReceiveSegmentationCapabilities()
   ) -> PendingNetFrame? {
-    let wireBytes = direction == .receive ? 1_514 : bytes
+    let wireBytes = direction == .receive ? maximum : bytes
     let wire = NetFrame(
       direction: direction, queue: 0, id: id, epoch: epoch, iova: 0x20_000 + id * 0x1_000,
       bytes: wireBytes)!
     return prepareNetFrame(
-      wire.record(), epoch: epoch, queue: 0, direction: direction, maximum: 1_514,
+      wire.record(), epoch: epoch, queue: 0, direction: direction, maximum: maximum,
       header: 0x10_000 + id * 0x100, receiveChecksum: direction == .receive,
+      receiveSegmentation: segmentation,
       grant: { address, count, write in
         address == wire.iova && count == wireBytes && write == (direction == .receive)
       })
@@ -21,10 +24,10 @@ final class NetRestartTests: XCTestCase {
 
   private func submit(
     _ frame: PendingNetFrame, _ owner: inout VirtioNetRestartQueue,
-    published: inout [UInt64]
+    published: inout [UInt64], maximumFrame: UInt32 = 1_514
   ) -> Bool {
     owner.submit(
-      frame, maximumFrame: 1_514,
+      frame, maximumFrame: maximumFrame,
       writeHeader: { _, _ in }, descriptor: { _, _, _, _, _ in },
       putAvailable: { _, _ in }, releaseAvailable: { _ in published.append(frame.request.id) })
   }
@@ -98,11 +101,36 @@ final class NetRestartTests: XCTestCase {
       acquire: { 1 }, head: { _ in 0 }, written: { _ in 1_526 },
       readHeader: { address in
         XCTAssertEqual(address, 0x10_000 + 11 * 0x100)
-        return (2, 0)
+        return NetReceiveHeader(flags: 2, gsoType: 0)
       })
     XCTAssertEqual(completion?.id, 11)
     XCTAssertEqual(completion?.bytes, 1_514)
     XCTAssertEqual(completion?.offloads, 1)
+    XCTAssertEqual(owner.liveCount, 0)
+  }
+
+
+  func testReceiveGuestTsoCompletionReadsTheWholeVirtioHeader() {
+    var owner = VirtioNetRestartQueue(count: 4, direction: .receive, epoch: 9)!
+    var published: [UInt64] = []
+    let capabilities = NetReceiveSegmentationCapabilities(tcp4: true, tcp6: true, ecn: true)
+    XCTAssertTrue(
+      submit(
+        frame(
+          id: 12, direction: .receive, maximum: 65_550, segmentation: capabilities)!,
+        &owner, published: &published, maximumFrame: 65_550))
+
+    let completion = owner.poll(
+      acquire: { 1 }, head: { _ in 0 }, written: { _ in 3_012 },
+      readHeader: { address in
+        XCTAssertEqual(address, 0x10_000 + 12 * 0x100)
+        return NetReceiveHeader(
+          flags: 1, gsoType: 1, headerBytes: 54, segmentBytes: 1_400, bufferCount: 1)
+      })
+    XCTAssertEqual(completion?.id, 12)
+    XCTAssertEqual(completion?.bytes, 3_000)
+    XCTAssertEqual(completion?.offloads, 1 | 2 | 8)
+    XCTAssertEqual(completion?.segmentSize, 1_400)
     XCTAssertEqual(owner.liveCount, 0)
   }
 
@@ -134,7 +162,7 @@ final class NetRestartTests: XCTestCase {
     XCTAssertEqual(
       owner.poll(
         acquire: { 1 }, head: { _ in 0 }, written: { _ in 1_526 },
-        readHeader: { _ in (0, 0) })?.id,
+        readHeader: { _ in NetReceiveHeader(flags: 0, gsoType: 0) })?.id,
       31)
 
     owner.stopForRestart()
