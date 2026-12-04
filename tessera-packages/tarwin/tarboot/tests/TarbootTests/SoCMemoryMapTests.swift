@@ -539,3 +539,156 @@ private func composeFixture(
   }
   #expect(malformed == nil)
 }
+
+// Decision BO-081: the panic record region of a SoC boot chain.
+
+private func panicRecordTree(
+  nodes: [(name: String, compatible: String, reg: [UInt32], status: String?)],
+  cells: UInt32 = 2
+) -> TestBytes {
+  var tree = FdtBuilder()
+  tree.beginNode("")
+  tree.property32("#address-cells", values: [2])
+  tree.property32("#size-cells", values: [2])
+  tree.beginNode("memory@40000000")
+  tree.property("device_type", value: Array("memory\0".utf8))
+  tree.property32("reg", values: [0, 0x4000_0000, 0, 0x1000_0000])
+  tree.endNode()
+  tree.beginNode("reserved-memory")
+  tree.property32("#address-cells", values: [cells])
+  tree.property32("#size-cells", values: [cells])
+  tree.property("ranges", value: [])
+  for node in nodes {
+    tree.beginNode(node.name)
+    tree.property("compatible", value: Array((node.compatible + "\0").utf8))
+    tree.property32("reg", values: node.reg)
+    if let status = node.status { tree.property("status", value: Array((status + "\0").utf8)) }
+    tree.endNode()
+  }
+  tree.endNode()
+  tree.endNode()
+  return TestBytes(bytes: tree.finish())
+}
+
+@Test func soCPanicRecordRegionIsTheOneTheChainDeclares() {
+  let other = (name: "fw@40100000", compatible: "vendor,firmware", reg: [UInt32](
+    [0, 0x4010_0000, 0, 0x1_0000]), status: String?.none)
+  let record = (name: "panic@4f000000", compatible: "tarwin,panic-record", reg: [UInt32](
+    [0, 0x4f00_0000, 0, 0x10_0000]), status: String?.none)
+  #expect(socPanicRecordRegion(panicRecordTree(nodes: [other])) == .none)
+  #expect(
+    socPanicRecordRegion(panicRecordTree(nodes: [other, record]))
+      == .region(SoCMemorySpan(base: 0x4f00_0000, length: 0x10_0000)))
+  #expect(
+    socPanicRecordRegion(panicRecordTree(nodes: [record, other]))
+      == .region(SoCMemorySpan(base: 0x4f00_0000, length: 0x10_0000)))
+
+  // Nothing is guessed from a declaration that does not name one region of
+  // whole pages.
+  var second = record
+  second.name = "panic@4e000000"
+  second.reg = [0, 0x4e00_0000, 0, 0x10_0000]
+  #expect(socPanicRecordRegion(panicRecordTree(nodes: [record, second])) == .malformed)
+  var disabled = record
+  disabled.status = "disabled"
+  #expect(socPanicRecordRegion(panicRecordTree(nodes: [disabled])) == .malformed)
+  var partial = record
+  partial.reg = [0, 0x4f00_0000, 0, 0x10_0800]
+  #expect(socPanicRecordRegion(panicRecordTree(nodes: [partial])) == .malformed)
+  var empty = record
+  empty.reg = [0, 0x4f00_0000, 0, 0]
+  #expect(socPanicRecordRegion(panicRecordTree(nodes: [empty])) == .malformed)
+  var two = record
+  two.reg = [0, 0x4f00_0000, 0, 0x1000, 0, 0x4f10_0000, 0, 0x1000]
+  #expect(socPanicRecordRegion(panicRecordTree(nodes: [two])) == .malformed)
+  var narrow = record
+  narrow.reg = [0x4f00_0000, 0x10_0000]
+  #expect(socPanicRecordRegion(panicRecordTree(nodes: [narrow], cells: 1)) == .malformed)
+  var damaged = panicRecordTree(nodes: [record])
+  damaged.bytes[0] ^= 0xff
+  #expect(socPanicRecordRegion(damaged) == .malformed)
+}
+
+@Test func previousPanicRecordIsStatedOnlyForACommittedRegion() {
+  // What the kernel's writer does last is what tarboot goes by: a record in
+  // progress, a cleared one and a region never written state nothing.
+  var region = [UInt8](repeating: 0, count: 64)
+  #expect(previousPanicRecordAddress(region: 0x4f00_0000, firstByte: region[0]) == 0)
+  region[1] = 1
+  region[12] = 5
+  #expect(previousPanicRecordAddress(region: 0x4f00_0000, firstByte: region[0]) == 0)
+  region[0] = 0xa5
+  #expect(previousPanicRecordAddress(region: 0x4f00_0000, firstByte: region[0]) == 0x4f00_0000)
+  region[0] = 0
+  #expect(previousPanicRecordAddress(region: 0x4f00_0000, firstByte: region[0]) == 0)
+}
+
+@Test func soCMemoryMapGivesThePanicRecordRegionItsOwnType() {
+  let p: UInt64 = 4096
+  let base: UInt64 = 0x4000_0000
+  let banks = [SoCMemorySpan(base: base, length: 0x10_0000)]
+  // The region sits inside a larger merged reservation: only its own pages
+  // take the type.
+  let reservations = [SoCMemorySpan(base: base + 0x8_0000, length: 8 * p)]
+  let record = SoCMemorySpan(base: base + 0x8_2000, length: 4 * p)
+  func compose(
+    record: SoCMemorySpan?, kernel: SoCMemorySpan? = nil, output: inout [UInt8]
+  ) -> Int? {
+    var cuts = [UInt64](repeating: 0, count: 16)
+    return banks.withUnsafeBufferPointer { bankBuffer in
+      reservations.withUnsafeBufferPointer { reservationBuffer in
+        cuts.withUnsafeMutableBufferPointer { cutBuffer in
+          output.withUnsafeMutableBytes { outputBuffer in
+            writeSoCMemoryMap(
+              memoryBanks: bankBuffer, reservations: reservationBuffer,
+              deviceTree: SoCMemorySpan(base: base + 0x3_0000, length: 0x800),
+              bootSet: SoCMemorySpan(base: base + 0x1_0000, length: 2 * p),
+              bootInformation: SoCMemorySpan(base: base + 0x2_0000, length: 2 * p),
+              pageSize: p, kernel: kernel, panicRecord: record, cuts: cutBuffer,
+              output: outputBuffer)
+          }
+        }
+      }
+    }
+  }
+  var output = [UInt8](repeating: 0, count: 32 * 16)
+  guard let count = compose(record: record, output: &output) else {
+    Issue.record("no map")
+    return
+  }
+  var typed: [(UInt64, UInt64)] = []
+  var end = base
+  for index in 0..<count {
+    let got = entry(output, at: index)
+    #expect(got.base == end)
+    end = got.base + got.length
+    if got.kind == 9 { typed.append((got.base, got.length)) }
+    if got.kind == 0 {
+      #expect(got.base + got.length <= record.base || got.base >= record.base + record.length)
+    }
+  }
+  #expect(end == base + 0x10_0000)
+  #expect(typed.count == 1)
+  #expect(typed.first?.0 == record.base)
+  #expect(typed.first?.1 == record.length)
+
+  // Without the region the same pages are plain reserved memory.
+  var plain = [UInt8](repeating: 0, count: 32 * 16)
+  let plainCount = compose(record: nil, output: &plain) ?? 0
+  #expect(plainCount > 0)
+  #expect((0..<plainCount).allSatisfy { entry(plain, at: $0).kind != 9 })
+
+  // A region nothing reserved, one under the kernel, and a partial page are
+  // refused before a byte is written.
+  var untouched = [UInt8](repeating: 0xaa, count: 32 * 16)
+  #expect(
+    compose(record: SoCMemorySpan(base: base + 0xc_0000, length: p), output: &untouched) == nil)
+  #expect(
+    compose(
+      record: record, kernel: SoCMemorySpan(base: base + 0x8_3000, length: p),
+      output: &untouched) == nil)
+  #expect(
+    compose(record: SoCMemorySpan(base: base + 0x8_2000, length: 0x800), output: &untouched)
+      == nil)
+  #expect(untouched.allSatisfy { $0 == 0xaa })
+}

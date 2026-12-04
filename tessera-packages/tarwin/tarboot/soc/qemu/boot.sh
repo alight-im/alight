@@ -19,6 +19,10 @@
 #    and shadow stacks on for supervisor mode before tarboot runs, and
 #    requires the kernel to be entered with both in force (decision BO-079).
 #
+# 7. has the kernel commit a panic record and reset the machine, and requires
+#    the boot after it to be told of that record and to find it intact; and
+#    boots on a chain that keeps no panic record region (decision BO-081).
+#
 # Exit status 0 only then. Needs what run.sh needs, plus an OpenSSL with
 # ML-DSA (3.5 or later) as `openssl` on PATH or named by OPENSSL.
 set -eu
@@ -79,3 +83,26 @@ if [ "$arch" = rv64 ]; then
     exit 1; }
   echo "boot.sh: booted with landing pads and shadow stacks in force"
 fi
+
+# Sections 6.6 and 28.4: every boot above was told of the chain's panic
+# record region and of no previous record. A kernel that commits a record
+# there and resets is followed by a boot that is told where the record is; a
+# chain without a region boots a kernel that is told of neither.
+word() { sed -n "s/^ *$1=0*\\([0-9a-fA-F]*\\)[[:space:]]*\$/\\1/p" "$2" | tr -d '\r'; }
+[ -n "$(word panic-region "$work/console.1")" ] && [ -z "$(word panic-record "$work/console.1")" ] || {
+  echo "boot.sh: a first boot was not told of an empty panic record region" >&2; exit 1; }
+TARBOOT_PREBUILT=1 TARBOOT_PANIC_RESET=1 "$here/run.sh" "$set/BOOT.TIR" "$set/BOOT.SIG" \
+  "$utc" "$work" "$seconds" > "$work/console.panic"
+cat "$work/console.panic"
+grep -q '^boot-test kernel: panic record committed, resetting' "$work/console.panic" &&
+  grep -q '^boot-test kernel: previous panic record collected' "$work/console.panic" &&
+  [ "$(grep -c '^BOOT-TEST PASS' "$work/console.panic")" = 1 ] &&
+  ! grep -q '^BOOT-TEST FAIL' "$work/console.panic" || {
+  echo "boot.sh: the boot after a panic was not handed the panic record" >&2; exit 1; }
+TARBOOT_PREBUILT=1 TARBOOT_PANIC_RECORD=none "$here/run.sh" "$set/BOOT.TIR" "$set/BOOT.SIG" \
+  "$utc" "$work" "$seconds" > "$work/console.norecord"
+cat "$work/console.norecord"
+grep -q '^BOOT-TEST PASS' "$work/console.norecord" &&
+  [ -z "$(word panic-region "$work/console.norecord")" ] || {
+  echo "boot.sh: a chain without a panic record region did not boot without one" >&2; exit 1; }
+echo "boot.sh: panic record handed to the boot after a reset"

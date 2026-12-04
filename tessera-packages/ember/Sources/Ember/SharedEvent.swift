@@ -59,3 +59,56 @@ public struct EmberSharedEvent {
     return point == failedPoint && point != 0 ? .failed : .completed
   }
 }
+
+/// The Tarwin fence an exported shared event is (Ember.md sections 11 and
+/// 12; Tarwin section 22.2). Its timeline is the event's: the driver's
+/// completion handling signals it with the event's value, the kernel writes
+/// that value where CPUs and devices read it and then wakes the waiters it
+/// satisfies.
+public protocol EmberEventFence: ~Copyable {
+  /// Advance the fence to `value`. False when the fence took no signal: its
+  /// device is gone, and Tarwin has ended every wait on it with `DeviceLost`.
+  mutating func signal(_ value: UInt64) -> Bool
+}
+
+/// A presentation backend whose queue's shared event is exported as a
+/// fence. It passes everything to `Base` and signals the fence each time the
+/// event advances, so a waiter on the fence, in this process or the one it
+/// was exported to, wakes on exactly the completion or failure of the work
+/// its value names and on nothing else.
+public struct EmberExportedPresentation<
+  Base: EmberPresentationBackend & ~Copyable, Fence: EmberEventFence & ~Copyable
+>: EmberPresentationBackend, ~Copyable {
+  private var base: Base
+  private var fence: Fence
+  /// The value the fence holds: the highest it was signaled with.
+  public private(set) var fenceValue: UInt64
+  /// True once the fence refused a signal; nothing more is sent to it.
+  public private(set) var fenceLost = false
+
+  /// `fence` was made holding `value`, which is where the queue's event
+  /// starts (`EmberPresentationQueue.init(context:exporting:lowLatency:)`).
+  public init(base: consuming Base, fence: consuming Fence, value: UInt64) {
+    self.base = base
+    self.fence = fence
+    fenceValue = value
+  }
+
+  public var width: UInt32 { base.width }
+  public var height: UInt32 { base.height }
+  public mutating func submit(
+    process: UInt64, epoch: UInt64, now: UInt64, deadline: UInt64, source: EmberBackendSource
+  ) -> EmberBackendSubmission {
+    base.submit(process: process, epoch: epoch, now: now, deadline: deadline, source: source)
+  }
+  public mutating func poll() -> EmberBackendEvent { base.poll() }
+  public mutating func revoke() { base.revoke() }
+  public mutating func eventAdvanced(to value: UInt64) {
+    base.eventAdvanced(to: value)
+    guard !fenceLost, value > fenceValue else { return }
+    if fence.signal(value) { fenceValue = value } else { fenceLost = true }
+  }
+
+  public mutating func withBase<R>(_ body: (inout Base) -> R) -> R { body(&base) }
+  public mutating func withFence<R>(_ body: (inout Fence) -> R) -> R { body(&fence) }
+}

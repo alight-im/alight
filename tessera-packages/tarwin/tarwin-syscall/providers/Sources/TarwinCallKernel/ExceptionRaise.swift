@@ -55,6 +55,35 @@ extension KernelTaskContext where M: ExceptionMachine {
   // built over; a handler is followed only while the reference taken for it
   // is held.
   public mutating func raise(_ message: borrowing ExceptionMessage) -> ExceptionDeliveryOutcome {
+    if let ended = deliver(message, toOwnLanesOnly: false) { return ended }
+    let machine = self.machine
+    let tasks = unsafe self.tasks
+    let process = unsafe self.process
+    // The process's own reporter first: the system writes the report, the
+    // crashing process runs nothing more (LibTessera 20.2).
+    if let exceptions = unsafe tasks.pointee.exceptions,
+      let reporter = unsafe exceptions.pointee.reporter(ofProcess: process.pointee.koid)
+    {
+      _ = unsafe machine.sendCrashReport(message, to: reporter)
+      if unsafe reporter.pointee.release() == .destroy {
+        unsafe destroyObject(exceptions.pointee.space, machine, reporter)
+      }
+    }
+    machine.recordCrash(message)
+    unsafe tasks.pointee.terminate(
+      process, cause: TaskExit(.crashed, code: Int64(message.tirRuntimeCode ?? 0)),
+      machine: machine)
+    return .processTerminatedUnhandled
+  }
+
+  /// Offer `message` along the calling thread's route and sleep on each
+  /// offer. Nil when no lane ended it. With `toOwnLanesOnly` the route stops
+  /// after the thread's and the process's lanes: the job lanes and the
+  /// system crash handler are not asked.
+  // Invariant: As `raise`.
+  mutating func deliver(
+    _ message: borrowing ExceptionMessage, toOwnLanesOnly: Bool
+  ) -> ExceptionDeliveryOutcome? {
     let machine = self.machine
     let tasks = unsafe self.tasks
     let process = unsafe self.process
@@ -69,6 +98,12 @@ extension KernelTaskContext where M: ExceptionMachine {
         let step = unsafe cursor.next(tree: tasks.pointee.tree)
         unsafe tasks.pointee.treeLock.unlock()
         guard let lane = step else { break }
+        if toOwnLanesOnly {
+          switch lane {
+          case .thread, .process: break
+          case .job, .systemCrashHandler: return nil
+          }
+        }
         guard let handler = unsafe exceptions.pointee.handler(for: lane) else { continue }
         let opened = unsafe exceptions.pointee.open(
           slot: slot, thread: thread, handler: handler.pointee.koid)
@@ -96,20 +131,6 @@ extension KernelTaskContext where M: ExceptionMachine {
         }
       }
     }
-    // The process's own reporter first: the system writes the report, the
-    // crashing process runs nothing more (LibTessera 20.2).
-    if let exceptions = unsafe tasks.pointee.exceptions,
-      let reporter = unsafe exceptions.pointee.reporter(ofProcess: process.pointee.koid)
-    {
-      _ = unsafe machine.sendCrashReport(message, to: reporter)
-      if unsafe reporter.pointee.release() == .destroy {
-        unsafe destroyObject(exceptions.pointee.space, machine, reporter)
-      }
-    }
-    machine.recordCrash(message)
-    unsafe tasks.pointee.terminate(
-      process, cause: TaskExit(.crashed, code: Int64(message.tirRuntimeCode ?? 0)),
-      machine: machine)
-    return .processTerminatedUnhandled
+    return nil
   }
 }

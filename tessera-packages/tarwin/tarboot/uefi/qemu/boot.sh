@@ -13,6 +13,8 @@
 #    `BOOT-TEST PASS`, both times, at two different placements (section 7.6).
 # 4. sets developer mode in the protected slot object and requires the next
 #    boot to report and measure it and to leave it set (decision BO-077).
+#    That boot continues with the firmware variables of the one before, and
+#    has to be handed the same panic record region (decision BO-081).
 #
 # Exit status 0 only then. Needs what run.sh needs with Secure Boot: EDK2_CODE,
 # an EDK2_VARS that enforces Secure Boot, and SECURE_BOOT_KEY and
@@ -55,7 +57,7 @@ state() { sed -n 's/^ *security=0*\([0-9a-fA-F]\)[[:space:]]*$/\1/p' "$1" | tr -
   echo "boot.sh: a release set under Secure Boot reported another security state" >&2; exit 1; }
 . "$here/tpm.sh"
 tpm_offline "$work/uefi" update developer=1
-TARBOOT_TPM=keep TARBOOT_PLATFORM_STANDIN=1 TARBOOT_PREBUILT=1 "$uefi/run.sh" "$work/root.der" \
+TARBOOT_TPM=keep TARBOOT_VARS=keep TARBOOT_PLATFORM_STANDIN=1 TARBOOT_PREBUILT=1 "$uefi/run.sh" "$work/root.der" \
   "$work/uefi" "$set/BOOT-A.TIR" "$set/BOOT-A.SIG" -- "$seconds" > "$work/console.developer"
 cat "$work/console.developer"
 grep -q '^BOOT-TEST PASS' "$work/console.developer" || {
@@ -65,3 +67,17 @@ grep -q '^BOOT-TEST PASS' "$work/console.developer" || {
 tpm_offline "$work/uefi" state | grep -q ' developer=1$' || {
   echo "boot.sh: booting dropped developer mode from the protected slot object" >&2; exit 1; }
 echo "boot.sh: developer mode reported, measured and kept"
+
+# Sections 6.6 and 28.4, decision BO-081: the panic record region. Every
+# boot is handed one; the boot that continued with the variables of the one
+# before is handed the same pages, and none of them holds a record.
+word() { sed -n "s/^ *$1=\\([0-9a-fA-F]*\\)[[:space:]]*\$/\\1/p" "$2" | tr -d '\r'; }
+kept=$(word panic-region "$work/console.2")
+case $kept in '' | *[!0]*) ;; *) kept= ;; esac
+[ -n "$kept" ] || { echo "boot.sh: the kernel was handed no panic record region" >&2; exit 1; }
+[ "$(word panic-region "$work/console.developer")" = "$kept" ] || {
+  echo "boot.sh: the next boot was handed another panic record region" >&2; exit 1; }
+case $(word panic-record "$work/console.developer") in
+  *[!0]*) echo "boot.sh: a previous panic record was stated where none was written" >&2; exit 1 ;;
+esac
+echo "boot.sh: the panic record region is the same pages across boots"

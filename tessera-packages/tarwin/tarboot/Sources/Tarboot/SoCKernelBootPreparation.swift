@@ -14,6 +14,9 @@ import TarwinBoot
 /// into (the block names the base; the tree's header gives its length). The pinned inventory must cover those three
 /// objects (the tree may be covered by its outward-rounded page extent) and
 /// every other firmware or tarboot allocation before placement begins.
+/// `panicRecord` is the panic record region, when the platform has one
+/// (decision BO-081): whole pages inside `reservations`, which keeps the
+/// kernel's placement off it, published in the map with its own type.
 public struct SoCBootMemoryLayout {
   public let memoryBanks: UnsafeBufferPointer<SoCMemorySpan>
   public let reservations: UnsafeBufferPointer<SoCMemorySpan>
@@ -23,6 +26,7 @@ public struct SoCBootMemoryLayout {
   public let bootInformation: SoCMemorySpan
   public let pageSize: UInt64
   public let positions: KernelPositions
+  public let panicRecord: SoCMemorySpan?
 
   @unsafe public init(
     memoryBanks: UnsafeBufferPointer<SoCMemorySpan>,
@@ -32,7 +36,8 @@ public struct SoCBootMemoryLayout {
     bootSet: SoCMemorySpan,
     bootInformation: SoCMemorySpan,
     pageSize: UInt64,
-    positions: KernelPositions
+    positions: KernelPositions,
+    panicRecord: SoCMemorySpan? = nil
   ) {
     self.memoryBanks = memoryBanks
     self.reservations = reservations
@@ -42,6 +47,7 @@ public struct SoCBootMemoryLayout {
     self.bootInformation = bootInformation
     self.pageSize = pageSize
     self.positions = positions
+    self.panicRecord = panicRecord
   }
 }
 
@@ -186,6 +192,14 @@ private func validSoCBootLayout(
     exclusionCovers(layout.pinned, layout.bootSet),
     exclusionCovers(layout.pinned, layout.bootInformation)
   else { return false }
+  if let record = layout.panicRecord {
+    guard validSoCSpan(record), alignedTo(record.base, alignment: layout.pageSize),
+      alignedTo(record.length, alignment: layout.pageSize),
+      exclusionCovers(layout.reservations, record),
+      !spansIntersect(record, pinnedTree), !spansIntersect(record, layout.bootSet),
+      !spansIntersect(record, layout.bootInformation)
+    else { return false }
+  }
   return true
 }
 
@@ -322,6 +336,7 @@ private func validSoCBootLayout(
         bootInformation: layout.bootInformation,
         pageSize: layout.pageSize,
         kernel: kernel,
+        panicRecord: layout.panicRecord,
         cuts: cuts,
         output: map)
       else { return false }

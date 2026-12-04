@@ -142,7 +142,9 @@ swtpm socket --tpm2 --tpmstate dir="$work/tpm" --ctrl type=unixio,path="$work/tp
 while [ ! -S "$work/tpm.ctrl" ]; do sleep 0.1; done
 trap 'kill "$(cat "$work/tpm.pid" 2>/dev/null)" 2>/dev/null || true' EXIT
 
-cp "$vars" "$work/vars.fd"
+# Firmware's variables start from the template, unless TARBOOT_VARS=keep
+# continues with those the previous run left.
+if [ "${TARBOOT_VARS:-}" != keep ] || [ ! -f "$work/vars.fd" ]; then cp "$vars" "$work/vars.fd"; fi
 rm -f "$work/console" && : > "$work/console"
 # shellcheck disable=SC2086
 "$qemu" $machine -cpu "${GUEST_CPU:-max}" -smp "${GUEST_CPUS:-2}" -m "${GUEST_MEMORY:-16G}" \

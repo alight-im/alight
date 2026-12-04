@@ -76,6 +76,11 @@ The TPM's anti-rollback counter on a UEFI machine is written by its own
 index and write-locked by tarboot on every boot, because firmware closes the
 platform hierarchy before it starts tarboot (decision BO-067).
 
+The application keeps 1 MiB of memory for the kernel's panic record and
+claims the same pages at every boot, before anything else it allocates; the
+variable `TarwinPanicRecord` (boot-services access only) holds their address
+(decision BO-081).
+
 Decisions BO-057 (the application, its trust material, CPU probing),
 BO-058 (boot storage facts and the time signatures are checked at) and
 BO-073 (UFS boot storage: the host controller reads the device's Device and
