@@ -31,7 +31,7 @@ public enum CompositionConsistencyError: Error, Equatable {
 extension BoundaryLedger {
   /// Compare the outcome of composing the kernel for `key` with the boot
   /// boundary the ledger records. Only the direct entries are meaningful:
-  /// `staged-kernel` and the five probe configurations. A chain through
+  /// `staged-kernel` and the six probe configurations. A chain through
   /// tarboot also depends on the boot set and boot image, so an unbuildable
   /// result there need not be the composition outcome even when the kernel
   /// builds.
@@ -40,7 +40,7 @@ extension BoundaryLedger {
   ) throws -> CompositionConsistency {
     let direct = [
       "staged-kernel", "preempt-probe", "panic-probe", "observe-probe", "guard-probe",
-      "shootdown-probe",
+      "shootdown-probe", "lockup-probe",
     ]
     guard direct.contains(key.configuration) else {
       throw CompositionConsistencyError.notADirectKernelConfiguration

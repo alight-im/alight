@@ -24,12 +24,13 @@ populations live at once:
 | Channel handles | The maximum 64 handles per message sustained across the default 1,024-message queue — 65,536 transfers in flight at once — sender consumption exact, untransferable and oversized batches moving nothing, the default queue filled and drained in order |
 | Memory objects | 4,096 memory objects live in one object space, creation shapes exact, destruction and generationed slot reuse exact, resize churn at 2,048, rolling create/destroy over 20,000 cycles |
 | Wait queues | 8,192 armed waits across 2,048 distinct addresses woken in exact per-key FIFO order; requeue of 3,072 waiters preserving order; timeout/cancellation completing each ticket exactly once at 4,096; object-signal waits waking only matching masks |
-| Connections | 2,000 channel pairs open at once, every one carrying verified round-trip traffic in both directions while the whole population stays open |
+| Connections | 2,000 channel pairs open at once, every one carrying verified round-trip traffic in both directions while the whole population stays open; 2,048 TCP connections simultaneously established and carrying verified independent traffic, with independent SYN retransmission across 1,024 more |
 | Service calls | 8,192 blocked callers admitted across 1,024 services with exact per-transaction lookup, capacity and duplicate refusal, end exactly once each; priority donation propagating interactive class through a 2,048-deep chain of nested calls; server exit detaching exactly its lends at 2,048 |
 | Peer death | 1,024 pairs dying with handle-carrying traffic in flight: every in-flight grant retired exactly once (no leak, no double drop), the survivor's queued input drained exact, writes after death refused, mass death in both directions leaving no residue |
+| Probes | 4,096 attachments at exactly the 1,000,000-instruction worst-case budget admitted and detached, the first cost beyond it refused across the population; cost algebra bounded over 8,192 program shapes; the maximum 2^24-entry hash map filled, queried, refused beyond full and mutated in place exactly |
 
 These are host component evidence over the production kernel primitives
-(`TarwinObject`, `TarwinIPC`, `TarwinSched`, `TarwinTime`, `TarwinMM`, `TarwinSync`, `TarwinArchHostedMachine`, `TarwinHV`); the
+(`TarwinObject`, `TarwinIPC`, `TarwinSched`, `TarwinTime`, `TarwinMM`, `TarwinSync`, `TarwinArchHostedMachine`, `TarwinHV`, `TarwinTCP`, `TarwinProbe`); the
 on-target acceptance keys still require execution on Tarwin.
 
 Run with `swift test` in this directory, or one suite with

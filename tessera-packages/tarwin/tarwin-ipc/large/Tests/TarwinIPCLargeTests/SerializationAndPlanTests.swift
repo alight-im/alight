@@ -112,6 +112,19 @@ private struct ProbeChannelNamespace: ChannelNamespace {
   }
 }
 
+private final class CountingChannelNamespace: ChannelNamespace {
+  var uses = 0
+
+  func withPair(
+    named: UInt64,
+    _ body: (inout ChannelPair, inout HandleTable, (UnsafePointer<ObjectHeader>) -> Void)
+      -> CallResult
+  ) -> CallResult {
+    uses += 1
+    return CallResult(status: syscallStatus(2, 1))
+  }
+}
+
 private struct ProbeUserInput: ChannelUserInput {
   var userRange: Range<UInt64> { 4096..<8192 }
   mutating func withCaptured(
@@ -278,6 +291,44 @@ final class SerializationAndPlanTests: XCTestCase {
     XCTAssertEqual(provider.blocking.parks, 0)
     XCTAssertEqual(witness.entries, 1)
     XCTAssertEqual(witness.depth, 0)
+  }
+
+  func testMalformedWriteWordCountIsRefusedBeforeCaptureOrAuthorization() {
+    let witness = SerializationWitness()
+    let transfers = ProbeTransfers()
+    let write = ChannelWriteCalls(
+      space: ProbeChannelNamespace(), memory: ProbeUserInput(),
+      lifecycle: ProbeLifecycle(), transfers: transfers)
+    let receive = LargeChannelReceiveCalls(
+      space: ProbeChannelNamespace(), memory: ProbeUserOutput(), transfers: transfers)
+    var provider = LargeChannelCalls(write: write, receive: receive, serialization: witness)
+    let empty = UnsafeBufferPointer<UInt64>(start: nil, count: 0)
+
+    let result = provider.invoke(number: TarwinCall.channelWrite, words: empty)
+
+    XCTAssertNotEqual(result.status, 0)
+    XCTAssertEqual(witness.entries, 0)
+  }
+
+  func testWriteOperandRefusalPrecedesTheExtraAuthorizationPreflight() {
+    let witness = SerializationWitness()
+    let namespace = CountingChannelNamespace()
+    let transfers = ProbeTransfers()
+    let write = ChannelWriteCalls(
+      space: namespace, memory: ProbeUserInput(),
+      lifecycle: ProbeLifecycle(), transfers: transfers)
+    let receive = LargeChannelReceiveCalls(
+      space: namespace, memory: ProbeUserOutput(), transfers: transfers)
+    var provider = LargeChannelCalls(write: write, receive: receive, serialization: witness)
+    let words: [UInt64] = [1, 4096, 16 * 1024, 4096, 65]
+
+    let result = words.withUnsafeBufferPointer {
+      provider.invoke(number: TarwinCall.channelWrite, words: $0)
+    }
+
+    XCTAssertNotEqual(result.status, 0)
+    XCTAssertEqual(namespace.uses, 0)
+    XCTAssertEqual(witness.entries, 0)
   }
 
   func testPrecapturedTransferConsumesItsPreparedCaptureExactlyOnce() {

@@ -22,7 +22,10 @@ composed kernel for the tarboot chains); unselected boots do not run.
 `TARWIN_E2E_UEFI_SECONDS` a boot of tarboot's UEFI application (default 600)
 and
 `TARWIN_E2E_KERNEL_SECONDS` how long the composed kernel is given to publish
-its last stage (default 20). On an x64 machine that offers KVM, the x64
+its last stage (default 20). The hard-lockup probe needs the detector's
+20-second interval and reset after it: its bound is
+`TARWIN_E2E_LOCKUP_SECONDS` (default 40, or `TARWIN_E2E_KERNEL_SECONDS` when
+that is set). On an x64 machine that offers KVM, the x64
 kernel entries and tarboot's x64 UEFI chains default to the host processor
 through it (`BOOT_X64_CPU` overrides the first; `GUEST_CPU` or
 `TARWIN_E2E_ACCEL` the second), since QEMU's emulated x64 processors cannot
@@ -117,8 +120,8 @@ For each architecture `run.sh`:
    harness knows the stages by name, so a kernel that gains a stage and
    renumbers the later ones is still read correctly, and a stage the harness
    has no name for is reported as `kernel-stage-unknown`, never taken for
-   another. The composition's five conformance variants are composed and
-   entered the same way (`compose-kernel.sh <arch> … preempt|probe|observe|guard|shootdown`,
+   another. The composition's six conformance variants are composed and
+   entered the same way (`compose-kernel.sh <arch> … preempt|probe|observe|guard|shootdown|lockup`,
    the same kernel packages around another composition):
    - `preempt-probe`: two kernel threads that never yield, each waiting to
      see the other make progress. The kernel publishes the `preempted` stage
@@ -143,6 +146,11 @@ For each architecture `run.sh`:
      then has the other processors read it again. Only withdrawing the page
      from every processor's cached translations makes that read the fault
      whose record the boot after the reset finds (section 18.3).
+   - `lockup-probe`: processor 1 masks its interrupts and stops taking them
+     once the machine is up. Only a healthy neighbour's timer interrupt
+     finding the hard lockup, panicking the kernel and resetting it leaves
+     the TARWIN-P0006 record the boot after the reset publishes (section
+     30.2 item 2).
 7. **Boots the composed kernel through tarboot**, through each image tarboot
    has: the raw payload on aarch64 and rv64, the UEFI application on all
    three. `assemble-kernel-boot-set.sh` signs the composed kernel
@@ -421,8 +429,8 @@ not complete). One that stops earlier names the stage it stopped at
 `kernel-stopped-at-scheduled-stage`, `kernel-stopped-at-heap-stage`).
 
 **The kernel's conformance compositions (`preempt-probe`, `panic-probe`,
-`observe-probe`, `guard-probe`, `shootdown-probe`):**
-each is the composed kernel built in one of its five probe variants and
+`observe-probe`, `guard-probe`, `shootdown-probe`, `lockup-probe`):**
+each is the composed kernel built in one of its six probe variants and
 entered directly, as `staged-kernel` is, so it is placed where the
 composition stops (`kernel-bootstrap`, before `kernel-core`) and never
 further. What it adds is the reason. `preempt-probe` reports `chain-ends`
@@ -444,7 +452,12 @@ write past the allocation that did not fault is `probe-fault-not-taken`.
 `crossProcessor`, took the fault of a processor reading the freed memory
 and recovered its panic record; `cross-processor-unobserved` when the
 remote reads never completed, and the panic probe's reasons for the steps
-after them. A probe that stops before the composition's last stage names
+after them. `lockup-probe` reports `chain-ends` only when the boot after
+the reset reached the composition's processors stage and published a
+recovered panic record whose code is the hard-lockup diagnostic;
+`panic-record-unrecovered` when no record survived and
+`hard-lockup-unobserved` when the record or healthy boot does not show the
+lockup detector firing. A probe that stops before the composition's last stage names
 the stage it stopped at, as `staged-kernel` does. `boundaries.tsv` holds
 what each boot reached.
 

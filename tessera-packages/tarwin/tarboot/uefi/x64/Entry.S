@@ -18,11 +18,24 @@
         mov     %edx, 8*\slot+24(%rdi)
         .endm
 
-// void tarboot_processor_evidence(uint64_t words[36])
+// One CPUID leaf and subleaf into four zeroed 64-bit words at \slot:
+// eax, ebx, ecx, edx.
+        .macro  leafsub number, subleaf, slot
+        mov     $\number, %eax
+        mov     $\subleaf, %ecx
+        cpuid
+        mov     %eax, 8*\slot(%rdi)
+        mov     %ebx, 8*\slot+8(%rdi)
+        mov     %ecx, 8*\slot+16(%rdi)
+        mov     %edx, 8*\slot+24(%rdi)
+        .endm
+
+// void tarboot_processor_evidence(uint64_t words[44])
 // The snapshot admitX64ProcessorEvidence reads, in its word order: CPUID
-// leaves 0, 0x80000000, 1, 7.0, 0x80000001, 0x80000007, 0xd.0 and
-// 0x8000000a, then IA32_VMX_PINBASED_CTLS and IA32_VMX_PROCBASED_CTLS2
-// where the processor has them, zero where it does not.
+// leaves 0, 0x80000000, 1, 7.0, 0x80000001, 0x80000007, 0xd.0,
+// 0x8000000a, 7.1 and 0x24.0, then IA32_VMX_PINBASED_CTLS and
+// IA32_VMX_PROCBASED_CTLS2 where the processor has them, zero where it
+// does not. Words 42-43 are zero.
         .globl  tarboot_processor_evidence
 tarboot_processor_evidence:
         push    %rbx
@@ -30,9 +43,9 @@ tarboot_processor_evidence:
         mov     %rcx, %rdi
         cld
         xor     %eax, %eax
-        mov     $36, %ecx
+        mov     $44, %ecx
         rep stosq
-        sub     $288, %rdi
+        sub     $352, %rdi
         leaf    0, 0
         leaf    0x80000000, 4
         leaf    1, 8
@@ -41,6 +54,8 @@ tarboot_processor_evidence:
         leaf    0x80000007, 20
         leaf    0xd, 24
         leaf    0x8000000a, 28
+        leafsub 7, 1, 32
+        leaf    0x24, 36
         // The VMX capability registers exist only with CPUID.1:ECX.VMX, and
         // the secondary controls only when the primary ones may enable them
         // (IA32_VMX_PROCBASED_CTLS allowed-1 bit 31).
@@ -50,16 +65,16 @@ tarboot_processor_evidence:
         jz      1f
         mov     $0x481, %ecx
         rdmsr
-        mov     %eax, 8*32(%rdi)
-        mov     %edx, 8*32+4(%rdi)
+        mov     %eax, 8*40(%rdi)
+        mov     %edx, 8*40+4(%rdi)
         mov     $0x482, %ecx
         rdmsr
         test    %edx, %edx
         jns     1f
         mov     $0x48b, %ecx
         rdmsr
-        mov     %eax, 8*33(%rdi)
-        mov     %edx, 8*33+4(%rdi)
+        mov     %eax, 8*41(%rdi)
+        mov     %edx, 8*41+4(%rdi)
 1:      pop     %rdi
         pop     %rbx
         ret
@@ -90,9 +105,9 @@ tarboot_apic_id:
         pop     %rbx
         ret
 
-// void tarboot_processor_probe(uint64_t words[38])
+// void tarboot_processor_probe(uint64_t words[46])
 // What firmware runs on each application processor: that processor's own
-// evidence in words 0-35, its APIC identifier in word 36, and word 37 = 1
+// evidence in words 0-43, its APIC identifier in word 44, and word 45 = 1
 // once both are complete.
 tarboot_processor_probe:
         push    %rsi
@@ -100,8 +115,8 @@ tarboot_processor_probe:
         mov     %rcx, %rsi
         call    tarboot_processor_evidence
         call    tarboot_apic_id
-        mov     %rax, 8*36(%rsi)
-        movq    $1, 8*37(%rsi)
+        mov     %rax, 8*44(%rsi)
+        movq    $1, 8*45(%rsi)
         add     $32, %rsp
         pop     %rsi
         ret

@@ -105,6 +105,13 @@ public enum X64BootOptionalFeatureBit {
   /// tile, int8 and bf16 instruction subsets, with the XSAVE tile
   /// configuration and tile-data state components.
   public static let amxClosure: UInt64 = 1 << 1
+  /// Evidence for the complete AVX10.2 publication closure: the AVX10
+  /// architecture bit and version, every AVX-512 subset `x64.avx10_2`
+  /// names, and the wide-vector XSAVE state components.
+  public static let avx10Closure: UInt64 = 1 << 2
+  /// Evidence for the complete APX feature closure: the APX instruction
+  /// bit and the XSAVE extended-register state component.
+  public static let apxClosure: UInt64 = 1 << 3
 }
 
 /// rv64 optional-feature positions whose evidence the boot loader can encode
@@ -161,17 +168,39 @@ private func aarch64FeatureEncodingShape(_ bits: UInt64) -> (bytes: Int, count: 
 private func x64FeatureEncodingShape(_ bits: UInt64) -> (bytes: Int, count: Int) {
   var bytes = baselineCPUFeatureSetByteCount(ElfMachine.x64)
   var count = baselineFeatureCount(ElfMachine.x64)
+  // The AVX10 evidence bit denotes its complete publication closure,
+  // including the x64.v4 vector closure, even when a caller did not also
+  // pass the redundant bit-0 evidence.
+  let avx512Publication = featureBit(bits, X64BootOptionalFeatureBit.avx512Closure)
+    || featureBit(bits, X64BootOptionalFeatureBit.avx10Closure)
   if featureBit(bits, X64BootOptionalFeatureBit.amxClosure) {
     addFeatureToEncodingShape("amx_bf16", bytes: &bytes, count: &count)
     addFeatureToEncodingShape("amx_int8", bytes: &bytes, count: &count)
     addFeatureToEncodingShape("amx_tile", bytes: &bytes, count: &count)
   }
-  if featureBit(bits, X64BootOptionalFeatureBit.avx512Closure) {
+  if featureBit(bits, X64BootOptionalFeatureBit.apxClosure) {
+    addFeatureToEncodingShape("apx_f", bytes: &bytes, count: &count)
+  }
+  if featureBit(bits, X64BootOptionalFeatureBit.avx10Closure) {
+    addFeatureToEncodingShape("avx10_1", bytes: &bytes, count: &count)
+    addFeatureToEncodingShape("avx10_2", bytes: &bytes, count: &count)
+  }
+  if avx512Publication {
     addFeatureToEncodingShape("avx512bw", bytes: &bytes, count: &count)
     addFeatureToEncodingShape("avx512cd", bytes: &bytes, count: &count)
     addFeatureToEncodingShape("avx512dq", bytes: &bytes, count: &count)
     addFeatureToEncodingShape("avx512f", bytes: &bytes, count: &count)
     addFeatureToEncodingShape("avx512vl", bytes: &bytes, count: &count)
+  }
+  if featureBit(bits, X64BootOptionalFeatureBit.avx10Closure) {
+    addFeatureToEncodingShape("avx512bf16", bytes: &bytes, count: &count)
+    addFeatureToEncodingShape("avx512bitalg", bytes: &bytes, count: &count)
+    addFeatureToEncodingShape("avx512fp16", bytes: &bytes, count: &count)
+    addFeatureToEncodingShape("avx512ifma", bytes: &bytes, count: &count)
+    addFeatureToEncodingShape("avx512vbmi", bytes: &bytes, count: &count)
+    addFeatureToEncodingShape("avx512vbmi2", bytes: &bytes, count: &count)
+    addFeatureToEncodingShape("avx512vnni", bytes: &bytes, count: &count)
+    addFeatureToEncodingShape("avx512vpopcntdq", bytes: &bytes, count: &count)
   }
   return (bytes, count)
 }
@@ -316,9 +345,11 @@ private func writeX64FeatureSequence(
   output[0] = UInt8(truncatingIfNeeded: shape.count)
   output[1] = UInt8(truncatingIfNeeded: shape.count >> 8)
   var position = 2
-  // Canonical TVISA order: the x64.v3 names, with the AMX modifier and the
-  // AVX-512 closure of x64.v4 inserted exactly where the sorted wire format
-  // puts them.
+  let avx512Publication = featureBit(bits, X64BootOptionalFeatureBit.avx512Closure)
+    || featureBit(bits, X64BootOptionalFeatureBit.avx10Closure)
+  // Canonical TVISA order: the x64.v3 names, with the APX, AMX, AVX10
+  // and AVX-512 publication features inserted exactly where the sorted
+  // wire format puts them.
   guard writeFeatureName("aes", into: output, position: &position) else { return nil }
   if featureBit(bits, X64BootOptionalFeatureBit.amxClosure) {
     guard writeFeatureName("amx_bf16", into: output, position: &position) else { return nil }
@@ -329,22 +360,55 @@ private func writeX64FeatureSequence(
   if featureBit(bits, X64BootOptionalFeatureBit.amxClosure) {
     guard writeFeatureName("amx_tile", into: output, position: &position) else { return nil }
   }
+  if featureBit(bits, X64BootOptionalFeatureBit.apxClosure) {
+    guard writeFeatureName("apx_f", into: output, position: &position) else { return nil }
+  }
   guard writeFeatureName("avx", into: output, position: &position) else { return nil }
+  if featureBit(bits, X64BootOptionalFeatureBit.avx10Closure) {
+    guard writeFeatureName("avx10_1", into: output, position: &position) else { return nil }
+  }
+  if featureBit(bits, X64BootOptionalFeatureBit.avx10Closure) {
+    guard writeFeatureName("avx10_2", into: output, position: &position) else { return nil }
+  }
   guard writeFeatureName("avx2", into: output, position: &position) else { return nil }
-  if featureBit(bits, X64BootOptionalFeatureBit.avx512Closure) {
+  if featureBit(bits, X64BootOptionalFeatureBit.avx10Closure) {
+    guard writeFeatureName("avx512bf16", into: output, position: &position) else { return nil }
+  }
+  if featureBit(bits, X64BootOptionalFeatureBit.avx10Closure) {
+    guard writeFeatureName("avx512bitalg", into: output, position: &position) else { return nil }
+  }
+  if avx512Publication {
     guard writeFeatureName("avx512bw", into: output, position: &position) else { return nil }
   }
-  if featureBit(bits, X64BootOptionalFeatureBit.avx512Closure) {
+  if avx512Publication {
     guard writeFeatureName("avx512cd", into: output, position: &position) else { return nil }
   }
-  if featureBit(bits, X64BootOptionalFeatureBit.avx512Closure) {
+  if avx512Publication {
     guard writeFeatureName("avx512dq", into: output, position: &position) else { return nil }
   }
-  if featureBit(bits, X64BootOptionalFeatureBit.avx512Closure) {
+  if avx512Publication {
     guard writeFeatureName("avx512f", into: output, position: &position) else { return nil }
   }
-  if featureBit(bits, X64BootOptionalFeatureBit.avx512Closure) {
+  if featureBit(bits, X64BootOptionalFeatureBit.avx10Closure) {
+    guard writeFeatureName("avx512fp16", into: output, position: &position) else { return nil }
+  }
+  if featureBit(bits, X64BootOptionalFeatureBit.avx10Closure) {
+    guard writeFeatureName("avx512ifma", into: output, position: &position) else { return nil }
+  }
+  if featureBit(bits, X64BootOptionalFeatureBit.avx10Closure) {
+    guard writeFeatureName("avx512vbmi", into: output, position: &position) else { return nil }
+  }
+  if featureBit(bits, X64BootOptionalFeatureBit.avx10Closure) {
+    guard writeFeatureName("avx512vbmi2", into: output, position: &position) else { return nil }
+  }
+  if avx512Publication {
     guard writeFeatureName("avx512vl", into: output, position: &position) else { return nil }
+  }
+  if featureBit(bits, X64BootOptionalFeatureBit.avx10Closure) {
+    guard writeFeatureName("avx512vnni", into: output, position: &position) else { return nil }
+  }
+  if featureBit(bits, X64BootOptionalFeatureBit.avx10Closure) {
+    guard writeFeatureName("avx512vpopcntdq", into: output, position: &position) else { return nil }
   }
   guard writeFeatureName("bmi1", into: output, position: &position) else { return nil }
   guard writeFeatureName("bmi2", into: output, position: &position) else { return nil }
