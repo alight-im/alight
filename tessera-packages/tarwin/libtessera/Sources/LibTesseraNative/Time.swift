@@ -1,4 +1,5 @@
 import LibTesseraTarwin
+import Synchronization
 import TarwinABI
 import TarwinTime
 
@@ -45,11 +46,13 @@ public protocol CounterSource {
 public struct TimePage<C: CounterSource> {
   public let counter: C
   private let reader: TimePageReader
+  private let page: UnsafeRawBufferPointer
 
   /// `page` is the whole mapped time page, at its page-aligned address.
   public init?(page: UnsafeRawBufferPointer, counter: C) {
     guard let reader = TimePageReader(page: page) else { return nil }
     self.reader = reader
+    self.page = page
     self.counter = counter
   }
 
@@ -59,18 +62,63 @@ public struct TimePage<C: CounterSource> {
     TimePageReader.address(userRangeBits: userRangeBits)
   }
 
-  /// Nil when the page cannot answer: a CPU clock, a suspended or torn
-  /// page, or `Realtime` before the time service has set it.
+  /// The publication sequence is the first atomic word of the train-shared
+  /// time-page format. Reading it here does not replace the reader's whole
+  /// snapshot check; it only tells a writer in progress from a clock that is
+  /// unavailable, so the former can wait without entering the kernel while
+  /// the latter is answered immediately.
+  @inline(__always)
+  private func publicationSequence() -> UInt64 {
+    // Invariant: the initializer accepted exactly the page `TimePageReader`
+    // validated, whose writer bound its first word as an atomic publication
+    // sequence before the page was mapped.
+    unsafe page.baseAddress.unsafelyUnwrapped.assumingMemoryBound(to: Atomic<UInt64>.self)
+      .pointee.load(ordering: .sequentiallyConsistent)
+  }
+
+  /// Give a publisher time to finish one ordered-field update. Retrying in a
+  /// tight loop is not a fair test of a seqlock: the reader can exhaust every
+  /// attempt inside one store of the writer. The counter read is the pause:
+  /// on hardware it is an ordered architectural instruction, and on every
+  /// counter source the bounded number of calls gives the publisher CPU time
+  /// without entering the kernel. The counter is not asked to advance here;
+  /// a simulation's counter may move only when the test says so.
+  @inline(__always)
+  private func waitForPublisher(attempt: Int) {
+    let reads = 16 << min(attempt, 7)
+    for _ in 0..<reads { _ = counter.ticks() }
+  }
+
+  /// Nil when the page cannot answer: a CPU clock, a suspended page, or
+  /// `Realtime` before the time service has set it. A snapshot torn by one
+  /// publication is retried with a bounded backoff; persistent interference
+  /// still answers nil rather than spinning indefinitely.
   @inline(__always)
   public func read(_ clock: Clock) -> UInt64? {
     guard clock.rawValue <= Clock.realtime.rawValue else { return nil }
     let counter = self.counter
-    guard let time = reader.read(counter: { counter.ticks() }) else { return nil }
-    switch clock {
-    case .monotonic: return time.monotonic
-    case .boottime: return time.boot
-    default: return time.utc
+    var unavailable = 0
+    for attempt in 0..<128 {
+      if let time = reader.read(counter: { counter.ticks() }) {
+        switch clock {
+        case .monotonic: return time.monotonic
+        case .boottime: return time.boot
+        default: return time.utc
+        }
+      }
+      if publicationSequence() & 1 != 0 {
+        waitForPublisher(attempt: attempt)
+        unavailable = 0
+      } else {
+        // An even sequence after a failed snapshot means either that the
+        // writer completed after the snapshot began (one immediate retry
+        // answers) or that the page is genuinely unavailable. Do not turn
+        // suspend or an unset clock into a stall.
+        unavailable += 1
+        if unavailable == 4 { return nil }
+      }
     }
+    return nil
   }
 }
 

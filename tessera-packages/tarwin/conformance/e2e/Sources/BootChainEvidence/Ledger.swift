@@ -93,6 +93,11 @@ public struct BoundaryLedger: Equatable, Sendable {
     case unrecorded
   }
 
+  /// The keys in `keys` the ledger has no entry for, in the order given.
+  public func missing(_ keys: [Key]) -> [Key] {
+    keys.filter { entries[$0] == nil }
+  }
+
   public func compare(_ observed: ChainResult, for key: Key) -> Comparison {
     guard let recorded = entries[key] else { return .unrecorded }
     if recorded == observed { return .agrees }

@@ -19,9 +19,10 @@ public struct ProbeElementMap: ~Copyable {
   }
 
   private func byteOffset(
-    hook: ProbeHook, cpu: UInt64, index: UInt64, elementOffset: UInt64, width: UInt64
+    hook: ProbeHook, cpu: UInt64, index: UInt64, elementOffset: UInt64, width: UInt64,
+    writing: Bool
   ) -> UInt64? {
-    guard effectAllowed(hook, .mapAccess), width != 0,
+    guard effectAllowed(hook, writing ? .mapAccess : .mapRead), width != 0,
       elementOffset < shape.elementSize, width <= shape.elementSize - elementOffset
     else { return nil }
     let base = mapOffset(shape, cpu, cpus, index, 0xffff_ffff_ffff_ffff)
@@ -40,7 +41,8 @@ public struct ProbeElementMap: ~Copyable {
     write: (UInt64, UInt8) -> Void
   ) -> Bool {
     guard let start = byteOffset(
-      hook: hook, cpu: cpu, index: index, elementOffset: elementOffset, width: width)
+      hook: hook, cpu: cpu, index: index, elementOffset: elementOffset, width: width,
+      writing: false)
     else { return false }
     var offset: UInt64 = 0
     while offset < width {
@@ -58,7 +60,8 @@ public struct ProbeElementMap: ~Copyable {
     read: (UInt64) -> UInt8
   ) -> Bool {
     guard let start = byteOffset(
-      hook: hook, cpu: cpu, index: index, elementOffset: elementOffset, width: width)
+      hook: hook, cpu: cpu, index: index, elementOffset: elementOffset, width: width,
+      writing: true)
     else { return false }
     var offset: UInt64 = 0
     while offset < width {

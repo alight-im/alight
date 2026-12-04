@@ -60,7 +60,8 @@ func verifierRejectsProfileEscapesAndUnprovenMapAccess() {
   #expect(cost([.mapLoad(good)], .tracepoint) == ProbeLimit.invalid)
   #expect(failureName([.mapLoad(good)], .tracepoint, [array]) == "success")
   #expect(failureName([.mapStore(good)], .audit, [array]) == "success")
-  #expect(failureName([.mapLoad(good)], .packet, [array]) == "hookEffect")
+  #expect(failureName([.mapLoad(good)], .packet, [array]) == "success")
+  #expect(failureName([.mapStore(good)], .packet, [array]) == "hookEffect")
   #expect(failureName([.mapLoad(good)], .tracepoint, [hash]) == "mapAccess")
   #expect(
     failureName(
@@ -119,6 +120,10 @@ func verifierTypesHashAndRingHelpersToTheirExactMapObjects() {
   #expect(
     failureName(
       [.mapHelper(MapHelperAccess(map: 0, operation: .hashLookup))], .packet, [hash])
+      == "success")
+  #expect(
+    failureName(
+      [.mapHelper(MapHelperAccess(map: 0, operation: .hashInsert))], .packet, [hash])
       == "mapAccess")
   #expect(failureName([.helper(.mapAccess)], .audit, [hash]) == "mapAccess")
   #expect(failureName([.helper(.ringWrite)], .audit, [ring]) == "mapAccess")

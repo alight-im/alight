@@ -65,7 +65,7 @@ func cases() -> [String] {
     "trace.per-cpu-events", "trace.user-ring", "trace.monotonic", "trace.counter-callchains",
     "trace.crash-report", "trace.debug-dump", "trace.stop-all", "trace.release-no-debugger",
     "train.hv-version", "train.changelog", "train.decisions", "train.external-contracts",
-    "security.attestation-challenge", "security.key-isolation", "device.ember-paravirtual-gpu",
+    "security.attestation-challenge", "security.key-isolation", "device.kmetal-paravirtual-gpu",
     "tvmm.ember-context-grants", "tvmm.ember-clear-blit", "tvmm.ember-ordered-release",
     "tvmm.ember-quarantine", "tvmm.mosaic-present-deadline",
   ] + limitCases + diagnosticCases + probeHooks + decisionCases

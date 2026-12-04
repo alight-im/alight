@@ -4,11 +4,7 @@ import TvmmFuzz
 
 /// Defects of the virtual TPM and its window the harness has found and
 /// their owner has not fixed (README, open findings).
-private let knownTpmFindings: Set<String> = [
-  "startup-without-reset", "pcr-read-beyond-digest-list", "random-beyond-digest",
-  "unwritten-index-read", "nv-buffer-limit-exceeded", "fifo-command-bytes-lost",
-  "fifo-aborted-bytes-kept",
-]
+private let knownTpmFindings: Set<String> = []
 
 @Test func seedGuestsAreAnsweredAsTheTpmLibrarySays() {
   let engine = FuzzEngine<TvmmTpmFuzz>(seed: 1)
@@ -71,7 +67,5 @@ private let knownTpmFindings: Set<String> = [
     }
   }
   #expect(engine.corpusEntryCount > seeded)
-  withKnownIssue("a TPM restarted by its guest, answers beyond its stated limits, lost commands") {
-    #expect(engine.failures.isDisjoint(with: knownTpmFindings))
-  }
+  #expect(engine.failures.isEmpty, "\(engine.failures.sorted())")
 }

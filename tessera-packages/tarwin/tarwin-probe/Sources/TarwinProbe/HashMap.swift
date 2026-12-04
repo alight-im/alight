@@ -65,7 +65,12 @@ public struct ProbeHashMap: ~Copyable {
   public mutating func operate(
     hook: ProbeHook, key: UInt64, value: UInt64, hash: UInt64, operation: HashOp
   ) -> HashReply {
-    guard effectAllowed(hook, .mapAccess) else { return HashReply(status: .absent, value: 0) }
+    let effect: ProbeEffect
+    switch operation {
+    case .lookup: effect = .mapRead
+    case .insert, .erase: effect = .mapAccess
+    }
+    guard effectAllowed(hook, effect) else { return HashReply(status: .absent, value: 0) }
     return hashOperation(
       capacity, key, value, hash, operation,
       { index in entry(at: index) },

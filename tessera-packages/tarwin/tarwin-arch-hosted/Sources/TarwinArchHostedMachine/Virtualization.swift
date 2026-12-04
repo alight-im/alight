@@ -391,6 +391,11 @@ public enum HostedGuestExit: Equatable, Sendable {
   case reset
   /// The instruction budget given to `enter` ran out.
   case budget
+  /// `HostedGuestCPU.requestExit` ended the run. A request made while no
+  /// CPU is in the guest is latched and ends the next run before its first
+  /// instruction; one made during a run is reported instead of whatever
+  /// exit the run was taking, and is consumed once.
+  case canceled
   /// A guest hypervisor executed `enterGuest` on a guest CPU with nested
   /// virtualization on. The program counter is left at the instruction:
   /// the kernel runs the inner guest itself and, when that guest needs
@@ -432,6 +437,9 @@ public final class HostedGuestCPU: @unchecked Sendable {
 
   private let lock = HostMonitor()
   private var running = false
+  /// A cancellation request, atomic because any thread may make one while
+  /// the hardware owns the rest of the state.
+  let exitRequest = KernelAtomicUInt32(0)
   var registers = [UInt64](repeating: 0, count: HostedGuestCPU.registerCount)
   var pc: UInt64 = 0
   var masked = true
@@ -504,6 +512,14 @@ public final class HostedGuestCPU: @unchecked Sendable {
 
   /// True while a CPU is in the guest with this state.
   public var isInGuest: Bool { lock.withLock { running } }
+
+  /// Asks the run of this guest CPU to end (section 23.3's
+  /// `VirtualCpu.requestExit`). The request is a latch: made outside a run
+  /// it cancels the next one, and every run consumes it at most once. It is
+  /// safe to call from any thread, including the thread inside `enter`.
+  public func requestExit() {
+    exitRequest.storeSeqCst(1)
+  }
 
   public func register(_ index: Int) -> UInt64? {
     idle {
@@ -889,6 +905,14 @@ public final class HostedVirtualizationUnit: @unchecked Sendable {
     return .host(walked.host)
   }
 
+  /// Cancellation wins over the exit a run was taking, as the run state of
+  /// section 23.3 composes it: the caller is told the run was canceled,
+  /// never given an exit it may wrongly treat as one it asked for. A request
+  /// that arrives after this consumption is the next run's.
+  private func finish(_ guest: HostedGuestCPU, _ exit: HostedGuestExit) -> HostedGuestExit {
+    guest.exitRequest.exchangeRelease(0) != 0 ? .canceled : exit
+  }
+
   private struct AccessFault: Error {
     let address: UInt64
     let isPermission: Bool
@@ -1045,10 +1069,11 @@ public final class HostedVirtualizationUnit: @unchecked Sendable {
     let processor = processors[cpu.index]
     var remaining = instructionBudget
     while true {
-      if machine.physicalInterruptPending(on: cpu) { return .hostInterrupt }
-      if remaining == 0 { return .budget }
+      if machine.physicalInterruptPending(on: cpu) { return finish(guest, .hostInterrupt) }
+      if guest.exitRequest.loadRelaxed() != 0 { return finish(guest, .canceled) }
+      if remaining == 0 { return finish(guest, .budget) }
       // A confidential guest destroyed under a CPU stops there.
-      if let owner = guest.owner, !owner.isActive { return .shutdown }
+      if let owner = guest.owner, !owner.isActive { return finish(guest, .shutdown) }
       if !guest.masked, guest.hasPending {
         guest.link = guest.pc
         guest.linkMasked = false
@@ -1061,9 +1086,9 @@ public final class HostedVirtualizationUnit: @unchecked Sendable {
       if let exit {
         // Destroyed during the instruction: its memory was not missing.
         if case .stageTwoFault = exit, let owner = guest.owner, !owner.isActive {
-          return .shutdown
+          return finish(guest, .shutdown)
         }
-        return exit
+        return finish(guest, exit)
       }
       guest.executed &+= 1
       remaining &-= 1

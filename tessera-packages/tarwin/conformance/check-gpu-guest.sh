@@ -18,7 +18,7 @@ set -eu
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 nice -n 10 sh "$here/guest/run-plan.sh" "gpu guest" \
     gpu.memory-charging gpu.device-local-aperture gpu.fences gpu.address-spaces \
-    gpu.user-mode-queues gpu.presentation-deadline device.ember-paravirtual-gpu
+    gpu.user-mode-queues gpu.presentation-deadline device.kmetal-paravirtual-gpu
 TARWIN_GUEST_ARCHS=aarch64 nice -n 10 sh "$here/guest/run-plan.sh" "gpu doorbell guest" \
     gpu.doorbell-revocation
 # QEMU spells the hypervisor extension `x-h` through 6.x and `h` from 7.0.

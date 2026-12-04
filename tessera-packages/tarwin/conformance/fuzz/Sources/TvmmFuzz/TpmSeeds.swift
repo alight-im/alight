@@ -171,7 +171,7 @@ extension TvmmTpmFuzz {
         S.random(2), S.delivery(0), S.random(2), S.detach, S.random(2),
       ]),
     ]
-    // Findings (README, open findings).
+    // Regression scripts for findings the TPM's owner fixed.
     seeds += [
       // The guest stops the TPM and starts it again without a reset.
       script(0, [S.startup(), S.extend(8, fill: 3), S.shutdown(0), S.startup(), S.extend(8, fill: 5)]),

@@ -8,6 +8,7 @@ import Testing
   ]
   for hook in observers {
     #expect(effectAllowed(hook, .readContext))
+    #expect(effectAllowed(hook, .mapRead))
     #expect(effectAllowed(hook, .mapAccess))
     #expect(effectAllowed(hook, .ringWrite))
     for verdict: ProbeEffect in [.pass, .drop, .redirect, .mark] {
@@ -23,6 +24,7 @@ import Testing
   for action: ProbeEffect in [.pass, .drop, .redirect, .mark, .readContext] {
     #expect(effectAllowed(.packet, action))
   }
+  #expect(effectAllowed(.packet, .mapRead))
   #expect(!effectAllowed(.packet, .mapAccess))
   #expect(!effectAllowed(.packet, .ringWrite))
   #expect(verdictAllowed(.packet, .pass))
@@ -32,6 +34,7 @@ import Testing
   #expect(!verdictAllowed(.packet, .none))
 
   #expect(effectAllowed(.endpoint, .readContext))
+  #expect(effectAllowed(.endpoint, .mapRead))
   #expect(effectAllowed(.endpoint, .pass))
   #expect(effectAllowed(.endpoint, .drop))
   #expect(!effectAllowed(.endpoint, .redirect))

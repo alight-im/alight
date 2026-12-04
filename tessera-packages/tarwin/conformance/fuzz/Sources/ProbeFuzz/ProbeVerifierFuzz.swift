@@ -69,8 +69,8 @@ public enum ProbeVerifierFuzz: FuzzTarget {
       }
       return earlier[edge]
     }
-    func direct(_ access: MapAccess) {
-      if filter { return refuse("verified-effect-outside-hook") }
+    func direct(_ access: MapAccess, writing: Bool) {
+      if filter && writing { return refuse("verified-effect-outside-hook") }
       guard access.map >= 0, access.map < maps.count,
         maps[access.map].kind == .arrayMap || maps[access.map].kind == .perCpu,
         access.elementBound <= maps[access.map].capacity,
@@ -99,17 +99,18 @@ public enum ProbeVerifierFuzz: FuzzTarget {
       case .pass, .drop: if !filter { refuse("verified-effect-outside-hook") }
       case .redirect, .mark: if hook != .packet { refuse("verified-effect-outside-hook") }
       case .mapAccess, .ringWrite: refuse(filter ? "verified-effect-outside-hook" : nil)
-      case .readContext: refuse(nil)
+      case .mapRead, .readContext: refuse(nil)
       }
     case .mapHelper(let access):
-      if filter {
+      if filter && access.operation != .hashLookup {
         refuse("verified-effect-outside-hook")
       } else if access.map < 0 || access.map >= maps.count
         || maps[access.map].kind != (access.operation == .ringEmit ? .ring : .hashTable)
       {
         refuse("verified-map-access-outside-map")
       }
-    case .mapLoad(let access), .mapStore(let access): direct(access)
+    case .mapLoad(let access): direct(access, writing: false)
+    case .mapStore(let access): direct(access, writing: true)
     case .sequence(let edges):
       if let a = before(edges.a), let b = before(edges.b), let x = a.cost, let y = b.cost {
         out.cost = capped(x + y)
@@ -157,7 +158,9 @@ public enum ProbeVerifierFuzz: FuzzTarget {
         map: Int(bytes.u8() % 6) - 1, elementBound: Core.word(&bytes),
         elementOffset: Core.word(&bytes), width: Core.word(&bytes))
     }
-    let effects: [ProbeEffect] = [.readContext, .mapAccess, .ringWrite, .pass, .drop, .redirect, .mark]
+    let effects: [ProbeEffect] = [
+      .readContext, .mapRead, .mapAccess, .ringWrite, .pass, .drop, .redirect, .mark,
+    ]
     let operations: [ProbeMapHelperOperation] = [.hashLookup, .hashInsert, .hashErase, .ringEmit]
     let tag = bytes.u8()
     switch tag % 20 {

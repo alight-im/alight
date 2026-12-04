@@ -121,7 +121,7 @@ private let securityCases = [
 ]
 private let deviceCases = [
   "device.dma-isolation", "device.interrupts", "device.restart-under-load",
-  "device.hotplug-removal", "device.ember-paravirtual-gpu",
+  "device.hotplug-removal", "device.kmetal-paravirtual-gpu",
 ]
 private let gpuCases = [
   "gpu.memory-charging", "gpu.device-local-aperture", "gpu.fences",
@@ -354,22 +354,22 @@ let hostSuiteEntries: [HostSuiteEntry] = [
     filter: "TarwinDeviceTests", relatedCases: deviceCases),
   HostSuiteEntry(
     "device.gpu", suite: "gpu", package: "tarwin-gpu", filter: "TarwinGPUTests",
-    relatedCases: gpuCases + ["device.ember-paravirtual-gpu"],
+    relatedCases: gpuCases + ["device.kmetal-paravirtual-gpu"],
     additionalSuites: ["devices"]),
   HostSuiteEntry(
     "drivers.adreno-gpu", suite: "gpu", package: "drivers/adreno-gpu",
-    filter: "AdrenoGPUTests", relatedCases: ["device.ember-paravirtual-gpu"],
+    filter: "AdrenoGPUTests", relatedCases: ["device.kmetal-paravirtual-gpu"],
     additionalSuites: ["devices"]),
   HostSuiteEntry(
     "drivers.metal-gpu", suite: "gpu", package: "drivers/metal-gpu",
-    filter: "HostedMetalGPUTests", relatedCases: ["device.ember-paravirtual-gpu"],
+    filter: "HostedMetalGPUTests", relatedCases: ["device.kmetal-paravirtual-gpu"],
     additionalSuites: ["devices"], requirements: [.metal]),
   HostSuiteEntry(
     "drivers.mac-audio", suite: "devices", package: "drivers/mac-audio",
     filter: "MacAudioTests", relatedCases: deviceCases, requirements: [.apple]),
   HostSuiteEntry(
     "drivers.mac-display", suite: "gpu", package: "drivers/mac-display",
-    filter: "MacDisplayTests", relatedCases: ["device.ember-paravirtual-gpu"],
+    filter: "MacDisplayTests", relatedCases: ["device.kmetal-paravirtual-gpu"],
     additionalSuites: ["devices"], requirements: [.metal]),
   HostSuiteEntry(
     "drivers.mac-hid", suite: "devices", package: "drivers/mac-hid",
@@ -394,12 +394,12 @@ let hostSuiteEntries: [HostSuiteEntry] = [
     filter: "USBMassStorageTests", relatedCases: storageCases),
   HostSuiteEntry(
     "drivers.tvgpu", suite: "gpu", package: "drivers/tvgpu",
-    filter: "TvGpuGuestTests", relatedCases: ["device.ember-paravirtual-gpu"],
+    filter: "TvGpuGuestTests", relatedCases: ["device.kmetal-paravirtual-gpu"],
     additionalSuites: ["devices"]),
   HostSuiteEntry(
     "drivers.tvgpu-metal", suite: "gpu", package: "drivers/tvgpu",
     filter: "MosaicMetalTests",
-    relatedCases: ["device.ember-paravirtual-gpu", "tvmm.mosaic-present-deadline"],
+    relatedCases: ["device.kmetal-paravirtual-gpu", "tvmm.mosaic-present-deadline"],
     additionalSuites: ["devices"], requirements: [.metal]),
   HostSuiteEntry(
     "block.core", suite: "storage", package: "tarwin-block",
@@ -722,7 +722,7 @@ let hostSuiteEntries: [HostSuiteEntry] = [
     path: "conformance/check-gpu-guest.sh",
     relatedCases: [
       "gpu.memory-charging", "gpu.device-local-aperture", "gpu.fences", "gpu.address-spaces",
-      "gpu.user-mode-queues", "gpu.presentation-deadline", "device.ember-paravirtual-gpu",
+      "gpu.user-mode-queues", "gpu.presentation-deadline", "device.kmetal-paravirtual-gpu",
     ],
     requirements: [.qemu]),
   HostSuiteEntry(
@@ -745,7 +745,7 @@ let hostSuiteEntries: [HostSuiteEntry] = [
   HostSuiteEntry(
     script: "integration.qemu-metal-guest", suite: "gpu",
     path: "conformance/check-metal-guest.sh",
-    relatedCases: ["device.ember-paravirtual-gpu", "tvmm.tvgpu-ember", "tvmm.mosaic-present-deadline"],
+    relatedCases: ["device.kmetal-paravirtual-gpu", "tvmm.tvgpu-ember", "tvmm.mosaic-present-deadline"],
     additionalSuites: ["hypervisor"], requirements: [.metal, .qemu]),
   HostSuiteEntry(
     "trace.panic-record", suite: "probes", package: "tarwin-panic/record",

@@ -35,10 +35,15 @@ public enum ProbeHook: UInt8, Sendable {
   case endpoint = 10
   case audit = 11
 }
-public enum ProbeEffect: Sendable { case readContext, mapAccess, ringWrite, pass, drop, redirect, mark }
+// `mapRead` is no mutation of the map and is therefore available to every
+// hook, including filters. `mapAccess` is the mutating array/hash access;
+// the name is kept for the established verifier-artifact encoding.
+public enum ProbeEffect: Sendable {
+  case readContext, mapRead, mapAccess, ringWrite, pass, drop, redirect, mark
+}
 @inlinable @inline(__always)
 public func effectAllowed(_ hook: ProbeHook, _ action: ProbeEffect) -> Bool {
-  if action == .readContext { return true }
+  if action == .readContext || action == .mapRead { return true }
   if hook == .packet {
     return action == .pass || action == .drop || action == .redirect || action == .mark
   }

@@ -167,6 +167,18 @@ private let healthy = [
     }
   }
 
+  @Test func missingKeysAreReportedInTheOrderAsked() {
+    var ledger = BoundaryLedger()
+    ledger.record(atAdmission, for: key)
+    let absent: [BoundaryLedger.Key] = [
+      .init(architecture: .x64, configuration: "stock"),
+      .init(architecture: .aarch64, configuration: "stock"),
+      .init(architecture: .rv64, configuration: "stock"),
+    ]
+    #expect(ledger.missing(absent) == [absent[0], absent[2]])
+    #expect(ledger.missing([key]).isEmpty)
+  }
+
   @Test func comparisonTellsProgressFromRegression() {
     var ledger = BoundaryLedger()
     ledger.record(atAdmission, for: key)

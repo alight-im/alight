@@ -151,6 +151,21 @@ run swift build -j 2 -c release --package-path "$here" --scratch-path "$tools/ev
     || { cat "$work/host-build.log" >&2; exit 2; }
 evaluator=$(run swift build -j 2 -c release --package-path "$here" --scratch-path "$tools/evaluator" --show-bin-path)/tarwin-boot-e2e
 
+# Every boot the run is about to make must already have a boundary unless
+# this is the run that records it. Finding a missing one after the builds
+# and boots costs the whole run; finding it here costs nothing.
+if [[ ${#record[@]} == 0 ]]; then
+    expected=()
+    for arch in "${architectures[@]}"; do
+        for configuration in "${configurations[@]}"; do
+            if applicable "$configuration" "$arch" && selected "$configuration"; then
+                expected+=("$arch:$configuration")
+            fi
+        done
+    done
+    "$evaluator" ledger-check "$ledger" "${expected[@]}" || exit 1
+fi
+
 # boot <architecture> <configuration> <firmware code file> <firmware variables file> <machine arguments>...
 boot() {
     local arch=$1 configuration=$2 code=$3 vars=$4
