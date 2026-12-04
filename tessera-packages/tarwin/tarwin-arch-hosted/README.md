@@ -596,6 +596,30 @@ the code it would run on hardware in its host tests:
   stops them (`.blocked`, `accessControlViolationCount`). A kernel that
   did not program access control therefore sees devices reach each other
   behind the IOMMU's back, as on hardware.
+- NVMe storage (sections 5.2 and 20.1, `NVMe.swift`): a PCI NVM Express
+  1.4 controller, the boot device of a machine that is not a phone.
+  `HostedNVMeController` is the register block behind BAR0 of the endpoint
+  `functionDescription` describes (one MSI-X vector per completion queue,
+  the wired pin behind interrupt pin A when the board gives it a line);
+  `attach(to:)` tells it the function it sits behind. Its queues, identify
+  data, command data and PRP lists move by DMA through the machine's IOMMU
+  under the function's requester identity of the moment: what no domain
+  maps ends in a data-transfer-error completion and the unit's recorded
+  fault. The driver side is what hardware gives it: CAP, the enable and
+  ready transitions, doorbells 4 bytes apart after offset 0x1000,
+  completions with the lap's phase bit, the command identifier, the
+  submission head and NVMe's status field, in submission order,
+  `executionTicks` after the doorbell and never before the data has moved.
+  Read, write (forced unit access is the same write), flush, write zeroes
+  and dataset management deallocate run against sparse backing stores of
+  4 KiB blocks — an unwritten or deallocated block reads as zeros and
+  costs nothing — and the optional commands the controller does not
+  implement answer invalid opcode or field. Interrupts are one message per
+  empty-to-non-empty completion-queue edge at the queue's own vector, the
+  pin driven at the disjunction. `CC.EN` falling, an NVM subsystem reset
+  write or a reset of the function clears every queue and keeps the
+  medium. `mediumByte` and `mediumBlocks` are the manufacturer's view a
+  test checks against.
 - Serial port (sections 4, 6 and 28.5, `SerialPort.swift`): a 16550A
   behind eight byte-wide registers, mapped with `mapDeviceMemory` like any
   device: the UART behind a debug image's early console and behind the
