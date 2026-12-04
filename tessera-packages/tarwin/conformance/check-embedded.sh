@@ -94,10 +94,11 @@ for target in aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-ea
         fi
         # tarboot is a separate PE/SoC payload rather than a kernel-linkage
         # layer, but section 6.2 puts it under the same kernel-profile language
-        # rules. Compile it immediately after its TarwinBoot dependency. Its
-        # loader half lives in a subdirectory, so the generic one-directory
+        # rules. Compile it immediately after TarwinSecurity, the last of the
+        # modules it imports (KCore, TarwinBoot, TarwinSecurity). Its loader and
+        # signing halves live in subdirectories, so the generic one-directory
         # module loop cannot spell it.
-        if [ "$path" = tarwin-boot/Sources/TarwinBoot ]; then
+        if [ "$path" = tarwin-security/Sources/TarwinSecurity ]; then
             echo "COMPILE $target:Tarboot"
             # x64 UEFI uses the Microsoft PE/COFF calling convention even
             # though the bare-metal object target is not Windows. Match the
@@ -109,11 +110,13 @@ for target in aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-ea
                 compile_result=0
                 compile "$@" -D "$tarboot_x64_pe" -module-name Tarboot -I "$dir" -emit-module -emit-module-path "$dir/Tarboot.swiftmodule" \
                     -c "$root"/tarboot/Sources/Tarboot/*.swift "$root"/tarboot/Sources/Tarboot/BootLoader/*.swift \
+                    "$root"/tarboot/Sources/Tarboot/Signing/*.swift \
                     -o "$dir/Tarboot.o" || compile_result=1
             else
                 compile_result=0
                 compile "$@" -module-name Tarboot -I "$dir" -emit-module -emit-module-path "$dir/Tarboot.swiftmodule" \
                     -c "$root"/tarboot/Sources/Tarboot/*.swift "$root"/tarboot/Sources/Tarboot/BootLoader/*.swift \
+                    "$root"/tarboot/Sources/Tarboot/Signing/*.swift \
                     -o "$dir/Tarboot.o" || compile_result=1
             fi
             if [ "$compile_result" != 0 ]; then

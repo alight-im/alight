@@ -15,7 +15,9 @@ boundaries at most <image span> below it. The word is read through the
 processor's own translation, so finding it also shows the kernel running on
 its tables at its virtual base.
 
-Prints `stage <n>` and exits 0 when a stage word is found, 1 otherwise.
+Prints `stage <n>` and exits 0 when a stage word is found, 1 otherwise. The
+machine is stopped while it is read and runs on afterwards, so a caller may
+look again.
 Numbers are hexadecimal.
 """
 import re
@@ -49,6 +51,13 @@ class Monitor:
 def main(record, span, page, path):
     monitor = Monitor(path)
     monitor.command("stop")
+    try:
+        return find(monitor, record, span, page)
+    finally:
+        monitor.command("cont")
+
+
+def find(monitor, record, span, page):
     # One section per processor: "CPU#<n>", then aarch64's "PC=<hex>" or
     # rv64's " pc       <hex>". The boot processor is whichever one the
     # firmware chose; the others sit outside the kernel.
