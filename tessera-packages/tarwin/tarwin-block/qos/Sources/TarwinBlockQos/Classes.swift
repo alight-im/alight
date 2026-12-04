@@ -42,12 +42,28 @@ public func blockClassLower(_ a: IoQos, _ b: IoQos) -> IoQos {
   blockClassRank(a) <= blockClassRank(b) ? a : b
 }
 
-/// Section 20.2's foreground: the classes that bypass queued Utility and
-/// Background work, UserInitiated and above (ST-064). Utility is itself a
-/// bypassed class, not a bypassing one; Standard neither bypasses nor is
-/// throttled.
+/// Section 20.2's foreground: the classes the bypass rule protects,
+/// UserInitiated and above (ST-064). Utility is itself a bypassed class,
+/// not a protected one; Standard carries neither that guarantee nor the
+/// Background throttle, whatever ordinary priority ordering it receives.
 public func blockClassIsForeground(_ qos: IoQos) -> Bool {
   blockClassRank(qos) >= blockClassRank(.initiated)
+}
+
+/// The classes foreground bypasses: Utility and Background. These are also
+/// the classes whose admission is limited to one in-flight request per
+/// hardware queue for section 20.2's UserInteractive latency target. The
+/// Standard class is neither a bypassing nor a bypassed class.
+public func blockClassIsLow(_ qos: IoQos) -> Bool {
+  qos == .utility || qos == .background
+}
+
+/// The one bandwidth-throttled class of section 20.2. Utility is bypassed
+/// for latency but is not the Background share class; collapsing the two
+/// partitions would put ordinary utility throughput under a throttle the
+/// specification does not name.
+public func blockClassIsBandwidthShared(_ qos: IoQos) -> Bool {
+  qos == .background
 }
 
 extension IoQos {

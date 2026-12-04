@@ -39,6 +39,14 @@ public struct LifecycleProcessRecord: IntrusiveTreeNode {
   /// standing when it runs. The intrusive chain needs no allocation.
   var standingQueued = false
   var nextStanding = -1
+  /// A job-footprint refusal is also level-state work: one queued bit per
+  /// record collapses repeated refusals, and the worker retries accounting for
+  /// the current footprint before it terminates the process. The generation
+  /// is part of the queued state so a stale entry can never condemn the next
+  /// occupant of a recycled slot.
+  var footprintViolationQueued = false
+  var footprintViolationGeneration: UInt32 = 0
+  var nextFootprintViolation = -1
   var nextFree = -1
   public var treeLink = IntrusiveTreeLink()
   public var treeKey: UInt64 { koid }
@@ -111,6 +119,21 @@ public struct LifecycleStandingDrain: Equatable, Sendable {
   public init() {}
 }
 
+/// The bounded result of one job-footprint enforcement pass. `resolved` means
+/// current job accounting accepted the footprint when retried (another process
+/// may have exited or the footprint may have shrunk); `terminationRequested`
+/// means the process still could not be accounted and was terminated as a
+/// footprint-limit jetsam.
+public struct LifecycleFootprintViolationDrain: Equatable, Sendable {
+  public var popped: Int = 0
+  public var resolved: Int = 0
+  public var terminationRequested: Int = 0
+  public var missing: Int = 0
+  public var remaining = false
+
+  public init() {}
+}
+
 /// Tarwin §11's process-lifecycle bridge. The job tree stays in tarwin-object
 /// and cannot know memory management; this ledger is the composition point
 /// that turns a process standing into the memory-pressure victim index and
@@ -129,6 +152,7 @@ public struct TaskLifecycleRegistry<Lock: KernelSleepLockBackend>: ~Copyable, @u
   var addressIndex: IntrusiveTree<LifecycleAddressNode>
   private var freeHead = -1
   var standingHead = -1
+  var footprintViolationHead = -1
   private let liveCount = Atomic<Int>(0)
 
   /// `memory`, `pressure`, `records` and `addressNodes` are pinned for the
@@ -185,6 +209,9 @@ public struct TaskLifecycleRegistry<Lock: KernelSleepLockBackend>: ~Copyable, @u
     // keeps the chain free of duplicates without a removal scan.
     let standingQueued = unsafe records[slot].standingQueued
     let nextStanding = unsafe records[slot].nextStanding
+    let footprintViolationQueued = unsafe records[slot].footprintViolationQueued
+    let footprintViolationGeneration = unsafe records[slot].footprintViolationGeneration
+    let nextFootprintViolation = unsafe records[slot].nextFootprintViolation
     unsafe records[slot].state = LifecycleProcessRecord.free
     unsafe records[slot].koid = 0
     unsafe records[slot].process = 0
@@ -199,6 +226,9 @@ public struct TaskLifecycleRegistry<Lock: KernelSleepLockBackend>: ~Copyable, @u
     unsafe records[slot].standing = nil
     unsafe records[slot].standingQueued = standingQueued
     unsafe records[slot].nextStanding = nextStanding
+    unsafe records[slot].footprintViolationQueued = footprintViolationQueued
+    unsafe records[slot].footprintViolationGeneration = footprintViolationGeneration
+    unsafe records[slot].nextFootprintViolation = nextFootprintViolation
     let generation = unsafe records[slot].generation
     unsafe records[slot].generation = generation == .max ? 1 : generation + 1
     unsafe records[slot].nextFree = freeHead
@@ -348,9 +378,24 @@ public struct TaskLifecycleRegistry<Lock: KernelSleepLockBackend>: ~Copyable, @u
     guard let standing = unsafe tasks.pointee.standing(of: process) else {
       return .failure(.noStanding)
     }
+    let map = unsafe process.pointee.initialMap
+    var memoryFootprint = initialMemoryFootprint
+    if let map {
+      // Image loading happened before the process existed, so no footprint
+      // report could yet name a lifecycle record. Read the memory term under
+      // the memory lock at the creation edge; later reports then arrive as
+      // deltas of a live record rather than being reconstructed indirectly.
+      guard
+        let current = unsafe memory.pointee.serialized({
+          unsafe memory.pointee.footprintBytes(ofAddressSpace: map)
+        }),
+        let bytes = current
+      else { return .failure(.invalidAddressSpace) }
+      memoryFootprint = bytes
+    }
     return unsafe admit(
-      koid: process.pointee.koid, process: process, map: process.pointee.initialMap,
-      standing: standing, footprint: initialMemoryFootprint)
+      koid: process.pointee.koid, process: process, map: map,
+      standing: standing, footprint: memoryFootprint)
   }
 
   /// Resolve the live generation `koid` names. The result is a token, so a
@@ -442,6 +487,65 @@ public struct TaskLifecycleRegistry<Lock: KernelSleepLockBackend>: ~Copyable, @u
     return nil
   }
 
+  /// Queue a job-footprint refusal for the exact generation whose accounting
+  /// failed. The worker retries current accounting before terminating, so
+  /// collapsing repeated refusals cannot drop enforcement.
+  @_semantics("tarwin.context.any")
+  mutating func queueFootprintViolation(slot: Int, generation: UInt32) {
+    gate.lock()
+    defer { gate.unlock() }
+    guard unsafe records[slot].state == LifecycleProcessRecord.live,
+      unsafe records[slot].generation == generation
+    else { return }
+    // A preserved chain entry may still carry the prior occupant's generation.
+    // Reusing that entry for the live generation is exact: the dead occupant
+    // no longer needs enforcement, and either ordering with the pop retains
+    // precisely one queued current-generation violation.
+    if !(unsafe records[slot].footprintViolationQueued) {
+      unsafe records[slot].footprintViolationQueued = true
+      unsafe records[slot].nextFootprintViolation = footprintViolationHead
+      footprintViolationHead = slot
+    }
+    unsafe records[slot].footprintViolationGeneration = generation
+  }
+
+  /// Pop one queued job-footprint refusal. A stale entry whose generation no
+  /// longer matches is discarded in constant time; it can never terminate the
+  /// next occupant of the recycled slot.
+  @_semantics("tarwin.context.any")
+  mutating func takeFootprintViolation()
+    -> (token: LifecycleProcessToken, process: UnsafeMutablePointer<ProcessCallState>, koid: UInt64, footprint: UInt64)?
+  {
+    gate.lock()
+    while footprintViolationHead != -1 {
+      let slot = footprintViolationHead
+      footprintViolationHead = unsafe records[slot].nextFootprintViolation
+      let expected = unsafe records[slot].footprintViolationGeneration
+      unsafe records[slot].footprintViolationQueued = false
+      unsafe records[slot].footprintViolationGeneration = 0
+      unsafe records[slot].nextFootprintViolation = -1
+      let live = unsafe records[slot].state == LifecycleProcessRecord.live
+      let generation = unsafe records[slot].generation
+      let address = unsafe records[slot].process
+      guard live, generation == expected, address != 0 else { continue }
+      let koid = unsafe records[slot].koid
+      let footprint = unsafe records[slot].footprint
+      gate.unlock()
+      guard let process = unsafe UnsafeMutablePointer<ProcessCallState>(bitPattern: address)
+      else { return nil }
+      return unsafe (LifecycleProcessToken(slot: slot, generation: generation), process, koid, footprint)
+    }
+    gate.unlock()
+    return nil
+  }
+
+  @_semantics("tarwin.context.any")
+  func hasFootprintViolations() -> Bool {
+    gate.lock()
+    defer { gate.unlock() }
+    return footprintViolationHead != -1
+  }
+
   @_semantics("tarwin.context.any")
   func hasStandingKicks() -> Bool {
     gate.lock()
@@ -480,6 +584,7 @@ public struct TaskLifecycleRegistry<Lock: KernelSleepLockBackend>: ~Copyable, @u
     let koid = unsafe records[slot].koid
     let pressureToken = unsafe records[slot].pressure
     let processAddress = unsafe records[slot].process
+    let generation = unsafe records[slot].generation
     gate.unlock()
 
     var pressureApplied = false
@@ -493,6 +598,7 @@ public struct TaskLifecycleRegistry<Lock: KernelSleepLockBackend>: ~Copyable, @u
       {
         jobAccountingApplied = unsafe tasks.pointee.setFootprint(of: process, to: total)
       }
+      if !jobAccountingApplied { queueFootprintViolation(slot: slot, generation: generation) }
     }
     return LifecycleFootprintApplication(
       process: koid, memoryBytes: memoryBytes, externalBytes: externalBytes,
@@ -532,6 +638,9 @@ public struct TaskLifecycleRegistry<Lock: KernelSleepLockBackend>: ~Copyable, @u
       let process = unsafe UnsafeMutablePointer<ProcessCallState>(bitPattern: processAddress)
     {
       jobAccountingApplied = unsafe tasks.pointee.setFootprint(of: process, to: total)
+    }
+    if !jobAccountingApplied {
+      queueFootprintViolation(slot: slot, generation: token.generation)
     }
     return LifecycleFootprintApplication(
       process: koid, memoryBytes: memoryBytes, externalBytes: bytes, totalBytes: total,
@@ -675,6 +784,45 @@ public struct TaskLifecycleRegistry<Lock: KernelSleepLockBackend>: ~Copyable, @u
       }
     }
     result.remaining = hasStandingKicks()
+    return result
+  }
+
+  /// Drain at most `maximum` queued job-footprint refusals. The worker first
+  /// retries accounting for the process's current footprint: the refusal may
+  /// have been resolved by the footprint shrinking or by another process
+  /// leaving the job. If the exact current footprint still cannot enter job
+  /// accounting, the process is terminated as a footprint-limit jetsam (Tarwin
+  /// §§11.1, 13.10). A stale generation is only discarded; it can never kill a
+  /// recycled slot's next process.
+  // Invariant: `tasks` is the kernel's pinned task space.
+  @_semantics("tarwin.context.any")
+  @discardableResult
+  public mutating func drainFootprintViolations<M: CallMachine>(
+    tasks: UnsafeMutablePointer<KernelTaskSpace>, maximum: Int, machine: M
+  ) -> LifecycleFootprintViolationDrain {
+    var result = LifecycleFootprintViolationDrain()
+    while result.popped < maximum {
+      guard let violation = unsafe takeFootprintViolation() else { break }
+      result.popped += 1
+      gate.lock()
+      let live = unsafe isLive(violation.token)
+      let currentFootprint = live ? unsafe records[violation.token.slot].footprint : 0
+      gate.unlock()
+      guard live else {
+        result.missing += 1
+        continue
+      }
+      if unsafe tasks.pointee.setFootprint(of: violation.process, to: currentFootprint) {
+        result.resolved += 1
+      } else if unsafe terminateForMemory(
+        violation.koid, reason: .footprintLimit, tasks: tasks, machine: machine)
+      {
+        result.terminationRequested += 1
+      } else {
+        result.missing += 1
+      }
+    }
+    result.remaining = hasFootprintViolations()
     return result
   }
 }

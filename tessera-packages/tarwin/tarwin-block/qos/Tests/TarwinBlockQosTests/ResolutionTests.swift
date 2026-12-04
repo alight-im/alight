@@ -9,8 +9,10 @@ import XCTest
 struct ModelThreading: BlockQosThreading {
   var effective: UInt8?
   var ceiling: UInt8
-  func effectiveClass() -> UInt8? { effective }
-  func ioCeiling() -> UInt8 { ceiling }
+  func threadReport() -> BlockQosThreadReport? {
+    guard let effective else { return nil }
+    return BlockQosThreadReport(effectiveClass: effective, ioCeiling: ceiling)
+  }
 }
 
 final class IssuerResolutionTests: XCTestCase {
@@ -160,5 +162,33 @@ final class EnforcementTests: XCTestCase {
   func testThreadlessBoundaryStampsNothing() {
     let threading = ModelThreading(effective: nil, ceiling: BlockThreadClass.deadline)
     XCTAssertNil(BlockQosEnforcement.stampedClass(requested: .interactive, threading: threading))
+  }
+
+  func testStampingIsMonotoneAcrossTheWholeByteScale() {
+    // Enforcement is a total function of UInt8 reports. Raising either
+    // authenticated input — even through out-of-scale values — must never
+    // lower the stamp; wrapping a high byte into a low class would be a
+    // privilege inversion in the opposite direction.
+    let all: [IoQos] = [.background, .utility, .standard, .initiated, .interactive, .deadline]
+    for requested in all {
+      var byThread: IoQos?
+      var byCeiling: IoQos?
+      for byteValue in 0...255 {
+        let byte = UInt8(byteValue)
+        let threadStamp = BlockQosEnforcement.stampedClass(
+          requested: requested, effectiveClass: byte, ioCeiling: BlockThreadClass.deadline)
+        if let byThread {
+          XCTAssertGreaterThanOrEqual(blockClassRank(threadStamp), blockClassRank(byThread))
+        }
+        byThread = threadStamp
+
+        let ceilingStamp = BlockQosEnforcement.stampedClass(
+          requested: requested, effectiveClass: BlockThreadClass.interactive, ioCeiling: byte)
+        if let byCeiling {
+          XCTAssertGreaterThanOrEqual(blockClassRank(ceilingStamp), blockClassRank(byCeiling))
+        }
+        byCeiling = ceilingStamp
+      }
+    }
   }
 }

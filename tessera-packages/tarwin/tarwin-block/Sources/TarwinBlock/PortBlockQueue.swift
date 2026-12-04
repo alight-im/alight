@@ -168,11 +168,19 @@ public struct PortBlockQueue: ~Copyable {
   /// work is replayed; old-epoch rings and terminal/cancelled work are not.
   public mutating func recover(removed: Bool, drainOldBackend: () -> Bool) -> Bool {
     guard stopped, !requests.offline, drainOldBackend() else { return false }
-    for i in 0..<slots.count where slots[i].id != 0 {
+    // Visit scheduled operations through the acceptance-order index, never
+    // the whole slab: empty capacity and operations whose terminal slots are
+    // already waiting only for buffer retirement do not make restart cost
+    // grow with unrelated device state.
+    var at = requests.oldest
+    while at >= 0 {
+      let i = Int(at)
+      let following = slots[i].after
       if slots[i].terminal == nil && (removed || slots[i].cancelling) {
         slots[i].terminal = removed ? .removed : .ok
       }
       if slots[i].terminal != nil { requests.forget(slots[i].id) }
+      at = following
     }
     if removed {
       requests.removeDevice { _ in }

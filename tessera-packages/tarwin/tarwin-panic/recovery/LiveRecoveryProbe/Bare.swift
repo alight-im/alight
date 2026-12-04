@@ -1,4 +1,5 @@
 import TarwinBoot
+import TarwinPanic
 
 // The probe started bare (see Probe.swift): the harness wrote where the
 // memory map and the previous kernel's panic record are into the device

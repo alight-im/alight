@@ -198,6 +198,61 @@ final class PortBlockTests: XCTestCase {
   }
 
 
+  /// One pending operation is stopped and recovered repeatedly. The slab
+  /// around it is empty capacity, not scheduled work, so recovery must not
+  /// become slower as that capacity grows.
+  private func recoverCost(capacity: Int, cycles: Int) -> UInt64 {
+    let a = UnsafeMutableBufferPointer<PortSlot>.allocate(capacity: 1)
+    let b = UnsafeMutableBufferPointer<PortSlot>.allocate(capacity: 1)
+    a.initialize(repeating: PortSlot())
+    b.initialize(repeating: PortSlot())
+    let slots = UnsafeMutableBufferPointer<BlockPortSlot>.allocate(capacity: capacity)
+    for i in slots.indices { slots.baseAddress!.advanced(by: i).initialize(to: BlockPortSlot()) }
+    defer {
+      a.deinitialize()
+      a.deallocate()
+      b.deinitialize()
+      b.deallocate()
+      slots.deinitialize()
+      slots.deallocate()
+    }
+    var ports = Ports(a: CompletionPort(storage: a)!, b: CompletionPort(storage: b)!)
+    var q = PortBlockQueue(limits: limits(1 << 40), queueCount: 1, depth: 4, slots: slots)!
+    let id = q.submit(
+      BlockCommand(op: .read, lba: 0, blocks: 1, qos: .utility, queue: 0),
+      object: 9, key: 1, port: 7, ports: &ports)
+    XCTAssertNotEqual(id, 0)
+    var failures = 0
+    var best = UInt64.max
+    for _ in 0..<5 {
+      var time = timespec()
+      clock_gettime(CLOCK_MONOTONIC, &time)
+      let start = UInt64(time.tv_sec) &* 1_000_000_000 &+ UInt64(time.tv_nsec)
+      for _ in 0..<cycles {
+        q.stop()
+        if !q.recover(removed: false, drainOldBackend: { true }) { failures += 1 }
+      }
+      clock_gettime(CLOCK_MONOTONIC, &time)
+      best = min(best, UInt64(time.tv_sec) &* 1_000_000_000 &+ UInt64(time.tv_nsec) - start)
+    }
+    XCTAssertEqual(failures, 0)
+    q.stop()
+    XCTAssertTrue(q.recover(removed: true, drainOldBackend: { true }))
+    XCTAssertTrue(q.release(id: id, at: 1, ports: &ports, retireBuffers: { _ in true }))
+    XCTAssertEqual(ports.retained, 0)
+    return best
+  }
+
+  func testRecoveryCostDoesNotGrowWithEmptySlabCapacity() {
+    let cycles = 500
+    let small = recoverCost(capacity: 64, cycles: cycles)
+    let large = recoverCost(capacity: 32_768, cycles: cycles)
+    print(
+      "block recovery: \(Double(small) / Double(cycles)) ns in a 64-slot slab, "
+        + "\(Double(large) / Double(cycles)) ns in a 32,768-slot slab")
+    XCTAssertLessThanOrEqual(large, small * 6)
+  }
+
   /// One port and one queue with `standing` operations left pending, then
   /// `cycles` rounds of submit, cancel and release of one more.
   private func cancelCost(standing: Int, cycles: Int) -> UInt64 {

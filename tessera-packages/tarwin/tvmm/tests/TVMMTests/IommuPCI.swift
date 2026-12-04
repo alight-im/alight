@@ -883,6 +883,7 @@ private final class IommuQueuePort: QueueTestRAM, IommuHost {
   #expect(device.function.common.transport.offered & 7 == 7)
   #expect(device.function.common.transport.offered & 16 != 0)
   #expect(device.function.common.transport.offered & 32 != 0)
+  #expect(device.function.common.transport.offered & 64 != 0)
   #expect(device.function.common.transport.offered & (1 << 32) != 0)
   #expect(device.function.read(256, 8) == 1 << 14)
   #expect(device.function.read(264, 8) == 0x1000)
@@ -917,4 +918,50 @@ private final class IommuQueuePort: QueueTestRAM, IommuHost {
   }
   #expect(ContinuousClock.now - startTime < .milliseconds(20))
   #expect(checksum == 400)  // overlapping saturated mappings are INVAL (4), with no growth or mutation
+}
+
+@Test func virtioIommuBypassDomainsFollowTheNegotiatedWireContract() {
+  var machine = iommuMachine()
+  var snapshots: [[VirtioIommuDomainState]] = []
+  func install(_ domains: [VirtioIommuDomainState]) -> Bool {
+    snapshots.append(domains)
+    return true
+  }
+
+  // ATTACH_F_BYPASS is unknown before BYPASS_CONFIG is negotiated.
+  #expect(
+    machine.command(
+      attachRequest(domain: 1, endpoint: 8, flags: 1), mapUnmapNegotiated: true,
+      endpointExists: exists, install: install) == 4)
+  #expect(machine.domains.isEmpty && snapshots.isEmpty)
+
+  // Once negotiated it creates a bypass domain, and the exact snapshot the
+  // host receives names that authority rather than a fake identity MAP entry.
+  #expect(
+    machine.command(
+      attachRequest(domain: 1, endpoint: 8, flags: 1), mapUnmapNegotiated: true,
+      bypassConfigNegotiated: true, endpointExists: exists, install: install) == 0)
+  #expect(machine.domains.count == 1 && machine.domains[0].bypass)
+  #expect(machine.domains[0].translations.maps.isEmpty)
+  #expect(snapshots.count == 1 && snapshots[0].first?.bypass == true)
+
+  // MAP and UNMAP are invalid on a bypass domain; neither mutates its empty
+  // translation list nor causes another host installation.
+  #expect(
+    machine.command(
+      mapRequest(domain: 1), mapUnmapNegotiated: true,
+      bypassConfigNegotiated: true, endpointExists: exists, install: install) == 4)
+  #expect(
+    machine.command(
+      unmapRequest(domain: 1), mapUnmapNegotiated: true,
+      bypassConfigNegotiated: true, endpointExists: exists, install: install) == 4)
+  #expect(machine.domains[0].translations.maps.isEmpty && snapshots.count == 1)
+
+  // The bypass flag is part of the domain's identity: attaching the other
+  // endpoint without it does not silently downgrade the existing domain.
+  #expect(
+    machine.command(
+      attachRequest(domain: 1, endpoint: 9), mapUnmapNegotiated: true,
+      bypassConfigNegotiated: true, endpointExists: exists, install: install) == 4)
+  #expect(machine.domains.count == 1 && machine.domains[0].endpoints == [8])
 }

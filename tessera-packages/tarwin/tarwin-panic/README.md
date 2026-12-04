@@ -22,7 +22,7 @@ context and every `unsafe` states its invariant. Choices the spec leaves open ar
 | Kernel faults (§18.3, §30.1) | `faults/Sources/TarwinPanicFaults/` (package `faults/`) | A kernel fault as each architecture port's trap frame holds it: `cause` is the panic's cause (unexpected fault, tag-check corruption, trap site), `captureKernelFault` the faulting CPU's registers and backtrace |
 | Recovery rules (§30.3) | `Recovery.swift` | What a kernel booted from the recovery boot set may do and in what order: repair, reinstall, erase after credential confirmation, diagnostics export |
 | Recovery operations (§30.3) | `recovery/Sources/TarwinPanicRecovery/` (package `recovery/`) | Those rules joined to what they govern: `repairSlot` verifies a slot's boot set and reads its whole system image before making it bootable, `reinstallSlot` runs `tarwin-update`'s reinstallation under the session, `restoreSlot` fetches a slot's train and writes back what the slot has lost, `recoverSlots` recovers both slots in one operation (repair in place, restore from the slot's train when repair refuses), `eraseDevice` performs the erase, `exportDiagnostics` streams the permitted artifacts, and `RecoveryProgram` performs each of these when a host asks over a `RecoveryLink` |
-| Recovery link over a serial port (§30.3) | `recovery/Sources/TarwinPanicRecovery/SerialLink.swift`, `recovery/LiveRecoveryProbe/` | `SerialRecoveryLink`, a polled `RecoveryLink` over a PL011 or a 16550 (PN-056), and the probe that runs `RecoveryProgram` over it on emulated aarch64 and rv64 machines against `tarwin-recover` (PN-057). |
+| Recovery link over a serial port (§30.3) | `recovery/Sources/TarwinPanicRecovery/SerialLink.swift`, `recovery/LiveRecoveryProbe/` | `SerialRecoveryLink`, a polled `RecoveryLink` over a PL011 or a 16550 (PN-056), and the probe that runs `RecoveryProgram` over it on emulated aarch64, x64 and rv64 machines against `tarwin-recover` (PN-057, PN-066). |
 | Recovery boot set (§6.5 rule 4, §30.3) | `recovery/RecoveryBootSet/` | The recovery program as the kernel image of a signed recovery boot set: the §6.6 entries for aarch64 and rv64, the boot information decoded and the recovery slot required, and the run that has `tarboot` verify the set and enter it on an emulated machine (PN-059, PN-060). |
 | Recovery host (§30.3) | `recovery/Sources/TarwinRecoveryHost/`, `recovery/Sources/tarwin-recover/` | The other end of the `RecoveryLink`, for the machine a device in recovery is cabled to: `RecoveryHost` makes each request and serves the device's train reads and artifact frames, `TrainDirectories` and `ExportDirectory` are trains and exports as files, `tarwin-recover` is the command-line tool |
 
@@ -358,7 +358,8 @@ byte grow with the transfer.
 `recovery/LiveRecoveryProbe` (PN-057) runs the program where it is meant to
 run: `build.sh` compiles `RecoveryProgram` over the probe's machine as
 no-allocation Embedded Swift and links it for QEMU's `virt` machine
-(aarch64 over a PL011, rv64 over a 16550); `run.sh` loads two slots (B
+(aarch64 over a PL011, rv64 over a 16550) and as the firmware of QEMU's
+q35 machine (x64 over a 16550, PN-066); `run.sh` loads two slots (B
 with a damaged file), a device block and a preserved panic record into the
 machine's RAM, and drives the program with `tarwin-recover` through the
 machine's serial port: `status`; `export`, whose panic record must equal
@@ -403,7 +404,7 @@ supervisor mode before `tarboot` and the kernel run, taking 723 s.
 ## Not established here
 
 `TarwinPanicRecovery` has run on the host and, as Embedded Swift, on
-emulated aarch64 and rv64 machines (`recovery/LiveRecoveryProbe`, PN-057):
+emulated aarch64, x64 and rv64 machines (`recovery/LiveRecoveryProbe`, PN-057, PN-066):
 against real TRFS volumes and `tarwin-update`'s real reinstallation and
 restoration, but with a model train source, a model key chain, model
 boot-set and slot-state stores, a model secure
@@ -497,7 +498,7 @@ fails); `--filter RecoveryHostTests` there runs the host library and the
 runs them over a pseudoterminal, `--filter SerialLinkTests` runs the serial
 link against models of both UARTs, `recovery/check-embedded.sh` compiles
 and links the recovery program as a kernel would for the three targets, and
-`recovery/LiveRecoveryProbe/run.sh [aarch64|rv64]` runs it on the emulated
+`recovery/LiveRecoveryProbe/run.sh [aarch64|x64|rv64]` runs it on the emulated
 machines against `tarwin-recover` (`RECOVERY_PROBE_SCRATCH` names a build
 directory for the host tools other than the package's own).
 `recovery/RecoveryBootSet/run.sh` builds a recovery boot set and boots it

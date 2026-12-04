@@ -5,7 +5,8 @@ section the scheduler cannot do, because the scheduler takes a command's
 class as given. Who may put which class on a command is decided here, where
 the thread and its job are known.
 
-Run filtered package tests on the host. `sh tests/check-embedded.sh` is an
+Run filtered package tests on the host. `QosScaleBenchmarkTests` is the
+constant-time submission-path benchmark; `sh tests/check-embedded.sh` is an
 Embedded Swift object-only check of the module without heap allocation for
 the three kernel targets. Neither demonstrates a booted Tarwin kernel.
 
@@ -19,11 +20,13 @@ number the work's owner chose. Enforcement is answering that question at
 the one place the class is chosen:
 
 - `BlockQosThreading` is what a device owner needs from the kernel
-  composition: the running thread's effective class (boosts of inheritance
-  and donation included — the work is then the waiter's, ST-058) and the
-  I/O ceiling of its job (section 11.1). Both are read at submission,
-  never cached, because donation changes the effective class while the
-  thread runs.
+  composition: one atomic `BlockQosThreadReport` of the running thread's
+  effective class (boosts of inheritance and donation included — the work
+  is then the waiter's, ST-058) and the I/O ceiling of its job
+  (section 11.1). The pair is read at submission, never cached, because
+  donation changes the effective class while the thread runs; it is one
+  snapshot because a class and ceiling read at different moments need
+  never have coexisted.
 - `BlockQosIssuer.issuerClass` is the resolution `TrfsBlockLink.issuer()`
   reports for the kernel's own block client: the thread's effective class
   lowered to the job ceiling, nil where no thread exists (the boot path),
@@ -39,6 +42,21 @@ the one place the class is chosen:
   thread doing the I/O of many tenants, and per-request lowering is what
   keeps a background tenant's I/O inside the Background throttle without
   spending a thread per class (ST-087).
+- `BlockQosCommands.issued` and `.stamped` apply those decisions to the
+  whole command being submitted. The command's operation, address, length,
+  hardware queue and zone action are rebuilt unchanged; enforcement touches
+  only the class. Client stamping takes an explicit optional request: a
+  boundary with a no-preference state never mistakes wire padding for a
+  request to lower the work. This keeps integrations from stamping one
+  command and accidentally submitting another, and makes the threadless
+  cases explicit: kernel work keeps the volume link's class, while an
+  unauthenticated threadless client boundary stamps no command at all.
+- `blockClassIsForeground`, `blockClassIsLow` and
+  `blockClassIsBandwidthShared` are the section's class partitions in code:
+  UserInitiated and above bypass, Utility and Background are the bypassed
+  low classes, and Background alone is the bandwidth-share class. The
+  distinction matters: Utility is admission-limited for the interactive
+  latency target but is not put under the Background bandwidth throttle.
 
 Out-of-scale thread reports clamp to the top of the scale rather than
 wrapping into a low class or faulting submission; the ceiling then applies
@@ -49,6 +67,8 @@ is a function of the machine's state at the moment of submission.
 
 The package depends on `tarwin-block` for the class mapping and wire
 enums, and on nothing else. The kernel composition implements
-`BlockQosThreading` over its scheduler and job tree; the scheduler, the
-job objects and the port boundary are none of them dependencies of this
-package, exactly as the scheduler's events carry no probe dependency.
+`BlockQosThreading` over its scheduler and job tree; the protocol accepts
+move-only adapters because that implementation usually lives inside the
+machine's lock hierarchy. The scheduler, the job objects and the port
+boundary are none of them dependencies of this package, exactly as the
+scheduler's events carry no probe dependency.

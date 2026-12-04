@@ -295,6 +295,22 @@ measure("boot block admission", units: 2_000_000, unit: "block") {
   return accepted
 }
 
+// Hypervisor declaration resolution: calendar arithmetic and three bounds,
+// independent of how many declarations the domain carries.
+let abi = { (year: UInt16, month: UInt8) in LibTesseraABIVersion(year: year, month: month)! }
+let hypervisorDeclaration = HypervisorDeclaration(
+  introduced: abi(2026, 10), deprecated: abi(2029, 1), compatibilityShim: abi(2033, 1))!
+let hypervisorKernels = [abi(2026, 9), abi(2027, 1), abi(2030, 1), abi(2033, 1)]
+measure("hypervisor declaration resolution", units: 2_000_000, unit: "resolution") {
+  var resolved: UInt64 = 0
+  for round in 0..<2_000_000 {
+    if hypervisorDeclaration.resolution(in: hypervisorKernels[round & 3]).resolves {
+      resolved &+= 1
+    }
+  }
+  return resolved
+}
+
 let base = [UInt8]("base".utf8).withUnsafeBytes { SHA256.hash($0) }
 let target = [UInt8]("target".utf8).withUnsafeBytes { SHA256.hash($0) }
 
