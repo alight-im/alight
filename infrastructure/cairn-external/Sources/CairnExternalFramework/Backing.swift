@@ -1783,9 +1783,19 @@ public struct Backing: Sendable {
     let path = try await child(parentInode, name: name)
     let full = fullPath(path)
     let fullText = full.path(percentEncoded: false)
-    if mkfifo(fullText, mode_t(mode & 0o7777)) != 0 {
+    let permissions = mode_t(mode & 0o7777)
+    #if os(Linux)
+      // Linux supports socket nodes directly and rejects user xattrs on pipes.
+      let made = kind == .socket
+        ? Glibc.mknod(fullText, S_IFSOCK | permissions, 0)
+        : mkfifo(fullText, permissions)
+    #else
+      let made = mkfifo(fullText, permissions)
+    #endif
+    guard made == 0 else {
       throw FileSystemFailure.current("create", path: fullText)
     }
+    #if canImport(Darwin)
     if kind == .socket {
       do {
         try setXattr(full, Self.socketAttribute, Data())
@@ -1796,7 +1806,8 @@ public struct Backing: Sendable {
         throw FileSystemFailure(ENOTSUP, "mark \(fullText) a socket: \(error)")
       }
     }
-    if chmod(fullText, mode_t(mode & 0o7777)) != 0 {
+    #endif
+    if chmod(fullText, permissions) != 0 {
       throw FileSystemFailure.current("set mode of", path: fullText)
     }
     return path
