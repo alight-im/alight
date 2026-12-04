@@ -1145,36 +1145,6 @@ let hostSuiteEntries: [HostSuiteEntry] = [
     relatedCases: ["diagnostic.TARWIN-P0007", "train.diagnostics"],
     requirements: [.qemu]),
   HostSuiteEntry(
-    script: "probe.mm.large-range-aarch64", suite: "allocator",
-    path: "tarwin-mm/ports/tests/LargeRangeProbe/run.sh",
-    relatedCases: allocatorCases,
-    additionalSuites: ["memory", "platform"],
-    requirements: [.qemu]),
-  HostSuiteEntry(
-    script: "probe.mm.large-range-rv64", suite: "allocator",
-    path: "tarwin-mm/ports/tests/LargeRangeProbeRv64/run.sh",
-    relatedCases: allocatorCases,
-    additionalSuites: ["memory", "platform"],
-    requirements: [.qemu]),
-  HostSuiteEntry(
-    script: "probe.mm.large-range-x64", suite: "allocator",
-    path: "tarwin-mm/ports/tests/LargeRangeProbeX64/run.sh",
-    relatedCases: allocatorCases,
-    additionalSuites: ["memory", "platform"],
-    requirements: [.qemu]),
-  HostSuiteEntry(
-    script: "probe.mm.user-translations-rv64", suite: "memory",
-    path: "tarwin-mm/ports/tests/UserTranslationsProbeRv64/run.sh",
-    relatedCases: memoryCases,
-    additionalSuites: ["platform"],
-    requirements: [.qemu]),
-  HostSuiteEntry(
-    script: "probe.mm.user-translations-x64", suite: "memory",
-    path: "tarwin-mm/ports/tests/UserTranslationsProbeX64/run.sh",
-    relatedCases: memoryCases,
-    additionalSuites: ["platform"],
-    requirements: [.qemu]),
-  HostSuiteEntry(
     script: "probe.boot.firmware", suite: "boot-update",
     path: "tarboot/tests/FirmwareProbe/run.sh",
     relatedCases: ["boot.ab-fallback", "boot.rollback", "security.measured-firmware"],

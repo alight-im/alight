@@ -173,6 +173,7 @@ boot() {
     local qemu code_path vars_path directory code_status
     qemu=$(command -v "qemu-system-$system") \
         || { echo "run.sh: no qemu-system-$system on PATH" >&2; exit 2; }
+    require_qemu "$qemu"
     code_path=$(firmware_directory "$qemu" "$code")/$code \
         && vars_path=$(firmware_directory "$qemu" "$vars")/$vars \
         || { echo "run.sh: no $code and $vars for $qemu; set QEMU_FIRMWARE" >&2; exit 2; }
@@ -246,6 +247,7 @@ signed_w0() {
     local arch=$1 set=$work/$1-boot-set scratch=$work/$1-signed-w0 qemu firmware code=0
     qemu=$(command -v qemu-system-aarch64) \
         || { echo "run.sh: no qemu-system-aarch64 on PATH" >&2; exit 2; }
+    require_qemu "$qemu"
     firmware=$(firmware_directory "$qemu" edk2-aarch64-code.fd) \
         || { echo "run.sh: no edk2-aarch64-code.fd for $qemu; set QEMU_FIRMWARE" >&2; exit 2; }
     mkdir -p "$scratch"
@@ -303,14 +305,17 @@ image_stager() {
 # with the composition's own check; the stage the kernel published and the
 # exceptions it took are that check's observations.
 staged_kernel() {
-    local arch=$1 line stage=none exceptions=0
+    local arch=$1 line stage=none exceptions=0 qemu
     if [[ $composition == kernel-unbuildable ]]; then
         verdict staged-kernel "$arch" staged-kernel "$composition" none 0 \
             "$ledger" ${record[@]+"${record[@]}"}
         return
     fi
     image_stager
-    echo "$arch staged-kernel: entering the composed kernel under $("$(command -v "qemu-system-$system")" --version | head -n 1)"
+    qemu=$(command -v "qemu-system-$system") \
+        || { echo "run.sh: no qemu-system-$system on PATH" >&2; exit 2; }
+    require_qemu "$qemu"
+    echo "$arch staged-kernel: entering the composed kernel under $("$qemu" --version | head -n 1)"
     PATH=$bin:$PATH TARWIN_IMAGE_STAGE=$stager BOOT_SECONDS=${TARWIN_E2E_KERNEL_SECONDS:-20} \
         run sh "$here/../../../tessera/build/tarwin-kernel/boot-check.sh" "$arch" "$tools/kernel" \
         >"$work/$arch-staged-kernel.log" 2>&1 || true
@@ -343,7 +348,7 @@ staged_kernel() {
 # The variant is the same kernel packages around another composition,
 # composed here; the verdict on what the kernel published is the evaluator's.
 kernel_probe() {  # <architecture> <preempt|panic|observe|guard|shootdown>
-    local arch=$1 probe=$2 configuration=$2-probe variant=$2 mode=$2 built line stage=none previous=unreadable tails=unreadable exceptions=0
+    local arch=$1 probe=$2 configuration=$2-probe variant=$2 mode=$2 built line stage=none previous=unreadable tails=unreadable exceptions=0 qemu
     [[ $probe == panic ]] && variant=probe
     echo "$arch $configuration: composing the kernel's $probe probe"
     built=$(bash "$here/compose-kernel.sh" "$arch" "$tools/kernel" "$tools" "$variant" 2>"$work/$arch-$configuration-compose.log") \
@@ -353,7 +358,10 @@ kernel_probe() {  # <architecture> <preempt|panic|observe|guard|shootdown>
             | grep -av '^ *[0-9]* *|' | tail -n 6 || true
     else
         image_stager
-        echo "$arch $configuration: entering it under $("$(command -v "qemu-system-$system")" --version | head -n 1)"
+        qemu=$(command -v "qemu-system-$system") \
+            || { echo "run.sh: no qemu-system-$system on PATH" >&2; exit 2; }
+        require_qemu "$qemu"
+        echo "$arch $configuration: entering it under $("$qemu" --version | head -n 1)"
         PATH=$bin:$PATH TARWIN_IMAGE_STAGE=$stager BOOT_SECONDS=${TARWIN_E2E_KERNEL_SECONDS:-20} \
             run sh "$here/../../../tessera/build/tarwin-kernel/boot-check.sh" "$arch" "$tools/kernel" - "$mode" \
             >"$work/$arch-$configuration.log" 2>&1 || true
@@ -476,6 +484,7 @@ soc_chain() {
     esac
     qemu=$(command -v "qemu-system-$system") \
         || { echo "run.sh: no qemu-system-$system on PATH" >&2; exit 2; }
+    require_qemu "$qemu"
     mkdir -p "$directory"
     echo "$arch soc-chain: building tarboot's raw payload"
     if ! PATH=$bin:$PATH EMBEDDED_SWIFTC=$swiftc run sh "$here/../../tarboot/soc/build.sh" "$arch" \
@@ -549,6 +558,7 @@ tarboot_uefi() {  # <architecture> <configuration>
     fi
     qemu=$(command -v "qemu-system-$system") \
         || { echo "run.sh: no qemu-system-$system on PATH" >&2; exit 2; }
+    require_qemu "$qemu"
     firmware=$(firmware_directory "$qemu" "$code") \
         || { echo "run.sh: no $code for $qemu; set QEMU_FIRMWARE" >&2; exit 2; }
     code=$firmware/$code vars=$firmware/$vars

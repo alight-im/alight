@@ -89,6 +89,7 @@ tarwin-ipc/Sources/TarwinIPC
 tarwin-ipc/Sources/TarwinIPCChannels
 tarwin-ipc/Sources/TarwinIPCObservers
 tarwin-syscall/channel-calls/Sources/TarwinChannelCalls
+tarwin-sched/sched-kernel/Sources/TarwinSchedKernel
 tarwin-ipc/kernel/Sources/TarwinIPCKernel
 tarwin-mm/Sources/TarwinMM
 tarwin-task/Sources/TarwinTaskCore

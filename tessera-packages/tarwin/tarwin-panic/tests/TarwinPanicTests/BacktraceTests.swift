@@ -155,6 +155,14 @@ final class BacktraceTests: XCTestCase {
     XCTAssertNil(StackBounds(low: 0x2000, high: 0x3004))
   }
 
+  func testAStackTooSmallForAFrameRecordIsNeverDereferenced() {
+    let tiny = StackBounds(low: 0, high: 8)!
+    let (pcs, result) = walk(fp: 0, stack: tiny)
+    XCTAssertEqual(pcs, [0x100])
+    XCTAssertFalse(result.truncated)
+    XCTAssertTrue(reads.isEmpty)
+  }
+
   /// A deep chain: the walk reads two words per frame and nothing else.
   func testWalkBenchmarkAtFullStackDepth() {
     let deep = StackBounds(low: 0x10_0000, high: 0x10_0000 + 16 * 4096)!

@@ -15,6 +15,13 @@ private func tarwinRoot() -> URL {
 @Test func registryNamesAreUniqueAndUseKnownSuites() {
   let ids = hostSuiteEntries.map(\.id)
   #expect(Set(ids).count == ids.count)
+  let executions = hostSuiteEntries.map { entry in
+    switch entry.execution {
+    case .swiftTest(let packagePath, let filter): return "swift-test:\(packagePath):\(filter)"
+    case .script(let path): return "script:\(path)"
+    }
+  }
+  #expect(Set(executions).count == executions.count)
   #expect(Set(hostSuiteNames).count == hostSuiteNames.count)
   for entry in hostSuiteEntries {
     #expect(hostSuiteNames.contains(entry.suite))
