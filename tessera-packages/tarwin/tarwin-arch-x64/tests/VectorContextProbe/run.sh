@@ -7,6 +7,7 @@
 set -eu
 
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+. "$here/../compile-queue.sh"
 root=$(CDPATH= cd -- "$here/../.." && pwd)
 qemu=${X64_QEMU:-qemu-system-x86_64}
 accel=${TARWIN_X64_PROBE_ACCEL:-tcg}
@@ -24,11 +25,11 @@ fi
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT HUP INT TERM
 
-clang --target=x86_64-unknown-elf -ffreestanding -c \
+x64_swiftq_compile clang --target=x86_64-unknown-elf -ffreestanding -c \
   "$here/Boot.S" -o "$out/Boot.o"
-clang --target=x86_64-unknown-elf -ffreestanding -c \
+x64_swiftq_compile clang --target=x86_64-unknown-elf -ffreestanding -c \
   "$root/Sources/TarwinArchX64Asm/Entry.S" -o "$out/Entry.o"
-ld.lld -T "$here/probe.ld" "$out/Boot.o" "$out/Entry.o" -o "$out/vector-context-probe.elf"
+x64_swiftq_compile ld.lld -T "$here/probe.ld" "$out/Boot.o" "$out/Entry.o" -o "$out/vector-context-probe.elf"
 
 set +e
 timeout 15s "$qemu" \

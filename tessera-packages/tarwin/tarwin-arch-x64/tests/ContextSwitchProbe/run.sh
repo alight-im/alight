@@ -9,6 +9,7 @@
 set -eu
 
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+. "$here/../compile-queue.sh"
 root=$(CDPATH= cd -- "$here/../.." && pwd)
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT HUP INT TERM
@@ -24,11 +25,11 @@ if [ -z "$mode" ]; then
 fi
 
 if [ "$mode" = host ]; then
-  clang --target=x86_64-unknown-elf -ffreestanding -c \
+  x64_swiftq_compile clang --target=x86_64-unknown-elf -ffreestanding -c \
     "$here/Probe.S" -o "$out/Probe.o"
-  clang --target=x86_64-unknown-elf -ffreestanding -c \
+  x64_swiftq_compile clang --target=x86_64-unknown-elf -ffreestanding -c \
     "$root/Sources/TarwinArchX64Asm/Entry.S" -o "$out/Entry.o"
-  ld.lld "$out/Probe.o" "$out/Entry.o" -o "$out/context-switch-probe"
+  x64_swiftq_compile ld.lld "$out/Probe.o" "$out/Entry.o" -o "$out/context-switch-probe"
 
   set +e
   "$out/context-switch-probe" >"$out/probe.log" 2>&1
@@ -70,11 +71,11 @@ if ! command -v "$qemu" >/dev/null 2>&1; then
   exit 0
 fi
 
-clang --target=x86_64-unknown-elf -ffreestanding -c \
+x64_swiftq_compile clang --target=x86_64-unknown-elf -ffreestanding -c \
   "$here/Boot.S" -o "$out/Boot.o"
-clang --target=x86_64-unknown-elf -ffreestanding -c \
+x64_swiftq_compile clang --target=x86_64-unknown-elf -ffreestanding -c \
   "$root/Sources/TarwinArchX64Asm/Entry.S" -o "$out/Entry.o"
-ld.lld -T "$here/probe.ld" "$out/Boot.o" "$out/Entry.o" -o "$out/context-switch-probe.elf"
+x64_swiftq_compile ld.lld -T "$here/probe.ld" "$out/Boot.o" "$out/Entry.o" -o "$out/context-switch-probe.elf"
 
 set +e
 timeout 10s "$qemu" \
