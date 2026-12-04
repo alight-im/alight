@@ -268,6 +268,99 @@ public enum GpuUserQueue {
       doorbellPage: nil, liveEpoch: liveEpoch)
   }
 
+  private static func validateSharedVirtual(
+    _ use: GpuUserQueueUse, geometry: GpuUserQueueGeometry,
+    allocation: borrowing GpuAllocation,
+    memory: UnsafePointer<ObjectHeader>, memoryBytes: UInt64,
+    mapping: GpuProcessMappingFacts,
+    queueOffset: UInt64,
+    space: borrowing GpuAddressSpace,
+    process: ProcessKey, context: UInt64, device: UInt64,
+    doorbellPage: UInt64?, liveEpoch: UInt64
+  ) -> GpuUserQueueBinding? {
+    guard context != 0, device != 0, process.id != 0, liveEpoch != 0,
+      case .sharedVirtual = space.kind, !space.disconnected,
+      space.process == process, space.context == context,
+      space.device == device, space.slotEpoch == liveEpoch,
+      allocation.backing == .system, allocation.chargedProcess == process,
+      memory.pointee.kind == TarwinKind.memory,
+      mapping.process == process, mapping.memory == memory.pointee.koid,
+      mapping.read, mapping.write,
+      mapping.bytes == allocation.bytes,
+      mapping.offset < memoryBytes, mapping.bytes <= memoryBytes - mapping.offset,
+      range(geometry, queueOffset, mapping.bytes),
+      let access = GpuTranslationAccess(read: true, write: true, execute: false)
+    else { return nil }
+    // In a shared-virtual address space the GPU address of the ring is the
+    // client CPU address of the same bytes. Both endpoints update ring
+    // positions, so the admitted translation must prove device reads and
+    // writes regardless of which payload direction this ring carries.
+    let ringAddress = mapping.address + queueOffset
+    guard let translation = space.resolve(
+      gpuAddress: ringAddress, bytes: geometry.byteCount, access: access),
+      translation.allocation == allocation.id,
+      case .processMapping(let backingMemory, let backingAddress, let backingBytes) =
+        translation.backing,
+      backingMemory == mapping.memory, backingAddress == mapping.address,
+      backingBytes == mapping.bytes
+    else { return nil }
+    return GpuUserQueueBinding(
+      process: process.id, context: context, device: device, slotEpoch: liveEpoch,
+      use: use,
+      memory: .processMapping(
+        memory: mapping.memory, address: mapping.address, bytes: mapping.bytes),
+      queueOffset: queueOffset, queueBytes: geometry.byteCount, geometry: geometry,
+      doorbellPage: doorbellPage)
+  }
+
+  /// Validate a system-memory ring reached through the process's own page
+  /// tables by a shared-virtual GPU address space. The ring is not admitted
+  /// merely because the CPU can write it: the exact charged allocation,
+  /// Memory object, process mapping, context, PASID-backed space, device and
+  /// slot epoch must already compose, and the space must resolve the ring's
+  /// whole fixed byte range for both device reads and device writes.
+  public static func validateSharedVirtualSubmission(
+    geometry: GpuUserQueueGeometry,
+    allocation: borrowing GpuAllocation,
+    memory: UnsafePointer<ObjectHeader>, memoryBytes: UInt64,
+    mapping: GpuProcessMappingFacts,
+    queueOffset: UInt64,
+    space: borrowing GpuAddressSpace,
+    process: ProcessKey, context: UInt64, device: UInt64,
+    doorbell: DoorbellGrant, designated: borrowing DoorbellPageSet,
+    liveEpoch: UInt64
+  ) -> GpuUserQueueBinding? {
+    guard doorbellValid(
+      doorbell, process: process, liveEpoch: liveEpoch, designated: designated)
+    else { return nil }
+    return validateSharedVirtual(
+      .submission, geometry: geometry, allocation: allocation, memory: memory,
+      memoryBytes: memoryBytes, mapping: mapping, queueOffset: queueOffset,
+      space: space, process: process, context: context, device: device,
+      doorbellPage: doorbell.page, liveEpoch: liveEpoch)
+  }
+
+  /// Validate the completion ring of the same shared-virtual lane. It has
+  /// no client doorbell, but it needs the same bidirectional device access
+  /// because the device writes completion slots and reads the client's
+  /// consumer position.
+  public static func validateSharedVirtualCompletion(
+    geometry: GpuUserQueueGeometry,
+    allocation: borrowing GpuAllocation,
+    memory: UnsafePointer<ObjectHeader>, memoryBytes: UInt64,
+    mapping: GpuProcessMappingFacts,
+    queueOffset: UInt64,
+    space: borrowing GpuAddressSpace,
+    process: ProcessKey, context: UInt64, device: UInt64,
+    liveEpoch: UInt64
+  ) -> GpuUserQueueBinding? {
+    validateSharedVirtual(
+      .completion, geometry: geometry, allocation: allocation, memory: memory,
+      memoryBytes: memoryBytes, mapping: mapping, queueOffset: queueOffset,
+      space: space, process: process, context: context, device: device,
+      doorbellPage: nil, liveEpoch: liveEpoch)
+  }
+
   private static func validateDeviceLocal(
     _ use: GpuUserQueueUse, geometry: GpuUserQueueGeometry,
     allocation: borrowing GpuAllocation,

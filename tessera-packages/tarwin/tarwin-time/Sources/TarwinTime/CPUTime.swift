@@ -27,9 +27,13 @@ public struct CPUTimeLane {
   public init() {}
 }
 
+/// One open CPU-accounting run. The token is kernel-internal evidence: its
+/// subject and lane are public so fixed scheduler directories can resolve the
+/// matching caller-owned clocks, while `ProcessCPUTime.end` still validates
+/// the process, thread, lane and epoch before committing any time.
 public struct CPUTimeRun {
-  fileprivate let process, thread, epoch: UInt64
-  fileprivate let cpu: Int
+  public let process, thread, epoch: UInt64
+  public let cpu: Int
 }
 
 /// One consistent snapshot of a process CPU clock and the number of lanes
@@ -57,7 +61,8 @@ public struct ProcessCPUAccountingSample: Equatable, Sendable {
 @safe
 public struct ProcessCPUTime: ~Copyable {
   private let lanes: UnsafeMutableBufferPointer<CPUTimeLane>
-  private let id, frequency: UInt64
+  public let id: UInt64
+  private let frequency: UInt64
   private var completedTicks: UInt64 = 0
   private var activeHead = -1
   private var activeCount: UInt64 = 0

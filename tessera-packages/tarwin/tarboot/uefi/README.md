@@ -64,6 +64,11 @@ logic is the `Tarboot` library; this folder holds what makes it a program.
   uses the same flat PE32+ form as tarboot's rv64 application (decision
   BO-094), and the rv64 validation machines need a Secure Boot EDK II build
   QEMU does not ship.
+- Device-tree overlays: UEFI's required description is ACPI, but firmware
+  may also publish a flattened device tree. When it does and the measured
+  boot set carries overlays, the application merges them into a loader-owned
+  copy before kernel installation and hands that copy over; when firmware
+  publishes no tree, overlays remain inert signed payload (decision BO-095).
 - `qemu/boot.sh <work directory>`: packs and signs a complete section 6.3
   boot set and boots it through the unchanged application, behind the
   stand-in with Secure Boot enforcing, to the test kernel of

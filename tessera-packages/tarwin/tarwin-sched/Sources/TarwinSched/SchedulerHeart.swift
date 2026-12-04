@@ -5,7 +5,7 @@
 /// apply their lazy extended-unit mask inside save/restore, and provide the
 /// interrupt-excluded frame copies used by the scheduler-owned kernel-FP
 /// nesting bracket without letting kernel register use leak into user state.
-public protocol SchedulerMachine {
+public protocol SchedulerMachine: ~Copyable {
   /// Save the complete machine context of a thread that was dispatched on
   /// this CPU. The thread is never destroyed by this call.
   @_semantics("tarwin.context.any")

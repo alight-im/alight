@@ -43,6 +43,93 @@ func sample() -> Media {
   b.replaceSubrange((first + 1024)..<(first + 1030), with: [1, 2, 3, 4, 5, 6])
   return Media(data: b)
 }
+/// VFAT long-name entries for `text`, ordered as they are on disk and
+/// ending with a zeroed short-entry template whose first eleven bytes are
+/// `short`.
+private func vfatEntryBytes(_ text: String, short: [UInt8]) -> [UInt8] {
+  var units = Array(text.utf16)
+  let parts = (units.count + 12) / 13
+  if units.count % 13 != 0 {
+    units.append(0)
+    while units.count % 13 != 0 { units.append(0xffff) }
+  }
+  var sum: UInt8 = 0
+  for byte in short { sum = ((sum & 1) << 7) &+ (sum >> 1) &+ byte }
+  var out: [UInt8] = []
+  for part in stride(from: parts, through: 1, by: -1) {
+    var entry = [UInt8](repeating: 0, count: 32)
+    entry[0] = UInt8(part) | (part == parts ? 0x40 : 0)
+    entry[11] = 0x0f
+    entry[13] = sum
+    for (offset, at) in [1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30].enumerated() {
+      let unit = units[(part - 1) * 13 + offset]
+      entry[at] = UInt8(unit & 0xff)
+      entry[at + 1] = UInt8(unit >> 8)
+    }
+    out += entry
+  }
+  var entry = [UInt8](repeating: 0, count: 32)
+  for index in 0..<11 { entry[index] = short[index] }
+  return out + entry
+}
+
+/// The sample image with one Unicode long-named file in cluster 3.
+private func longNameSample() -> Media {
+  var m = sample()
+  let short = Array("ANGSTR~1TXT".utf8)
+  let entries = vfatEntryBytes("Ångström Notes.txt", short: short)
+  let at = root + 32
+  m.data.replaceSubrange(at..<(at + entries.count), with: entries)
+  let shortAt = at + entries.count - 32
+  m.data[shortAt + 11] = 0x20
+  for index in 0..<2 {
+    m.data[shortAt + 26 + index] = UInt8(truncatingIfNeeded: 3 >> (index * 8))
+    m.data[shortAt + 28 + index] = UInt8(truncatingIfNeeded: 5 >> (index * 8))
+  }
+  for table in [512, 18 * 512] {
+    m.data[table + 6] = 0xf8
+    m.data[table + 7] = 0xff
+  }
+  m.data.replaceSubrange((first + 512)..<(first + 517), with: [9, 8, 7, 6, 5])
+  return m
+}
+
+/// The sample image with a small directory whose long-named file's VFAT
+/// entry set crosses from the directory's first cluster into its second.
+private func boundaryLongNameSample() -> Media {
+  var m = sample()
+  func put(_ at: Int, _ value: Int, _ bytes: Int) {
+    for index in 0..<bytes {
+      m.data[at + index] = UInt8(truncatingIfNeeded: value >> (index * 8))
+    }
+  }
+  func fat(_ cluster: Int, _ value: Int) {
+    for table in [512, 18 * 512] { put(table + cluster * 2, value, 2) }
+  }
+  var directoryShort = [UInt8](repeating: 0x20, count: 11)
+  directoryShort[0] = 68
+  directoryShort[1] = 73
+  directoryShort[2] = 82
+  m.data.replaceSubrange((root + 32)..<(root + 43), with: directoryShort)
+  m.data[root + 43] = 0x10
+  put(root + 32 + 26, 3, 2)
+  fat(3, 5)
+  fat(5, 0xfff8)
+  fat(6, 0xfff8)
+  let firstDirectory = first + (3 - 2) * 512
+  let secondDirectory = first + (5 - 2) * 512
+  for slot in 0..<15 { m.data[firstDirectory + slot * 32] = 0xe5 }
+  let entries = vfatEntryBytes("Boundary Notes.txt", short: Array("BOUNDR~1TXT".utf8))
+  m.data.replaceSubrange((firstDirectory + 15 * 32)..<(firstDirectory + 16 * 32), with: entries[..<32])
+  m.data.replaceSubrange(secondDirectory..<(secondDirectory + 64), with: entries[32..<96])
+  let shortAt = secondDirectory + 32
+  m.data[shortAt + 11] = 0x20
+  put(shortAt + 26, 6, 2)
+  put(shortAt + 28, 5, 2)
+  m.data.replaceSubrange((first + (6 - 2) * 512)..<(first + (6 - 2) * 512 + 5), with: [2, 4, 6, 8, 10])
+  return m
+}
+
 final class VolumeTests: XCTestCase {
   func testFragmentedReadStopsAtEndAndRejectsPaths() throws {
     let v = try FatVolume(sample())
@@ -54,6 +141,40 @@ final class VolumeTests: XCTestCase {
     XCTAssertEqual(try v.bytes(node: file, offset: .max, count: 1), [])
     XCTAssertThrowsError(try v.bytes(node: file, offset: 0, count: 1 << 21))
   }
+  func testLongUnicodeNamesFoldAndShortAliasesStayReachable() throws {
+    let v = try FatVolume(longNameSample())
+    let exact = "Ångström Notes.txt"
+    let id = try v.lookup(parent: v.root, name: Array(exact.utf8))
+    XCTAssertEqual(
+      try v.lookup(parent: v.root, name: Array("åNGSTRÖM NOTES.TXT".utf8)), id)
+    XCTAssertEqual(try v.lookup(parent: v.root, name: Array("angstr~1.txt".utf8)), id)
+    XCTAssertEqual(try v.entry(parent: v.root, index: 1)?.name, exact)
+    XCTAssertEqual(try v.bytes(node: id, offset: 0, count: 8), [9, 8, 7, 6, 5])
+  }
+
+  func testABrokenLongNameFallsBackToItsShortAlias() throws {
+    var image = longNameSample()
+    image.data[root + 32 + 13] ^= 1
+    let v = try FatVolume(image)
+    let id = try v.lookup(parent: v.root, name: Array("angstr~1.txt".utf8))
+    XCTAssertEqual(try v.entry(parent: v.root, index: 1)?.name, "ANGSTR~1.TXT")
+    XCTAssertThrowsError(
+      try v.lookup(parent: v.root, name: Array("Ångström Notes.txt".utf8)))
+    XCTAssertEqual(try v.bytes(node: id, offset: 0, count: 5), [9, 8, 7, 6, 5])
+  }
+
+  func testALongNameEntrySetMayCrossAClusterBoundary() throws {
+    let v = try FatVolume(boundaryLongNameSample())
+    let directory = try v.lookup(parent: v.root, name: Array("dir".utf8))
+    let exact = "Boundary Notes.txt"
+    let id = try v.lookup(parent: directory, name: Array(exact.utf8))
+    XCTAssertEqual(
+      try v.lookup(parent: directory, name: Array("bOUNDARY nOTES.TXT".utf8)), id)
+    XCTAssertEqual(try v.lookup(parent: directory, name: Array("boundr~1.txt".utf8)), id)
+    XCTAssertEqual(try v.entry(parent: directory, index: 0)?.name, exact)
+    XCTAssertEqual(try v.bytes(node: id, offset: 0, count: 5), [2, 4, 6, 8, 10])
+  }
+
   func testBadChainsCopiesAndDirectoriesFailBeforeRootIsExposed() {
     for (at, value) in [
       (18 * sector + 4, 9), (root + 26, 0), (root + 28, 0), (510, 0), (22, 1), (13, 3),
