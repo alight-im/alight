@@ -56,6 +56,14 @@ public enum UsbRingOperation: UInt8, Sendable {
   case enableStreams = 10
   /// Switches the endpoint back to one transfer at a time.
   case disableStreams = 11
+  /// Resets the device's port and enumerates what answers there anew. The
+  /// request completes when the host has taken it; the reset follows at
+  /// once. The device then leaves the bus as if unplugged (every session
+  /// on it ends, its nodes go) and what answers after the reset arrives as
+  /// a new device, with whatever descriptors it now has. The device's own
+  /// session may, and the session of a device firmware upgrade interface,
+  /// whose class has the host reset the device to change its mode.
+  case reset = 12
 }
 
 public enum UsbRingStatus: UInt8, Sendable {

@@ -289,13 +289,25 @@ final class UsbHostCore: @unchecked Sendable {
     }
   }
 
-  /// Brings the bus up to date and moves what completed to its owners.
+  /// Brings the bus up to date and moves what completed to its owners. A
+  /// session may ask for bus work while it is pumped (a device reset),
+  /// which no interrupt announces: that is done before returning. Each
+  /// such round ends the sessions that asked, so the rounds end.
   private func turn(_ signals: inout Signals) {
+    var rounds = 0
+    repeat {
+      rounds += 1
+      guard serviceOnce(&signals) else { return }
+    } while controller.busWorkWaiting && rounds < 256
+  }
+
+  /// False when the controller could not be serviced.
+  private func serviceOnce(_ signals: inout Signals) -> Bool {
     let serviced: (events: [UsbBusEvent], completions: [UsbCompletion])
     switch controller.service() {
     case .failure(let error):
       log.write(level: .error, category: "interrupt", message: "controller not serviced: \(error)")
-      return
+      return false
     case .success(let result): serviced = result
     }
     _ = handle(serviced.events, &signals)
@@ -324,6 +336,7 @@ final class UsbHostCore: @unchecked Sendable {
       }
     }
     publish(&signals)
+    return true
   }
 
   /// Pumps the sessions that have news for their clients.
@@ -551,6 +564,8 @@ final class UsbHostCore: @unchecked Sendable {
       // A synchronous request finished inside the pump may have news for
       // other sessions of the device.
       publish(&signals)
+      // A reset the session asked for is done now; it ends the session.
+      if controller.busWorkWaiting { turn(&signals) }
       guard !pump.failed else {
         sessions[id] = nil
         host.close(open.session)

@@ -154,7 +154,7 @@ public struct FlowTable {
   }
 
   /// SipHash-1-3 state: one compression round per word, three to finish.
-  private struct Sip {
+  struct Sip {
     var v0: UInt64, v1: UInt64, v2: UInt64, v3: UInt64
 
     init(_ key0: UInt64, _ key1: UInt64) {

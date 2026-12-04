@@ -48,8 +48,12 @@ extension XHCIController {
   /// Port work issues commands, which take more events; loops until quiet.
   func settleBus(_ events: inout [UsbBusEvent]) throws(DriverError) {
     var rounds = 0
-    while !changedPorts.isEmpty || !hubsToScan.isEmpty, rounds < 64 {
+    while !changedPorts.isEmpty || !hubsToScan.isEmpty || !resetsWanted.isEmpty, rounds < 64 {
       rounds += 1
+      for id in resetsWanted.sorted() {
+        resetsWanted.remove(id)
+        try resetDevice(id, &events)
+      }
       for port in changedPorts.sorted() {
         changedPorts.remove(port)
         try serviceRootPort(port, &events)
@@ -97,8 +101,15 @@ extension XHCIController {
       }
     }
     guard connected, rootSlots[port] == nil, !refusedRootPorts.contains(port) else { return }
+    try enumerateRootPort(port, forceReset: false, &events)
+  }
+
+  /// Resets a connected root port and brings up what answers there.
+  private func enumerateRootPort(
+    _ port: UInt8, forceReset: Bool, _ events: inout [UsbBusEvent]
+  ) throws(DriverError) {
     do throws(DriverError) {
-      let speed = try resetRootPort(port)
+      let speed = try resetRootPort(port, force: forceReset)
       let budget =
         speed.usesSuperSpeedEndpointCompanions
         ? UsbHostLimits.usb3PortMilliamps : UsbHostLimits.usb2PortMilliamps
@@ -113,15 +124,18 @@ extension XHCIController {
     }
   }
 
-  private func resetRootPort(_ port: UInt8) throws(DriverError) -> UsbSpeed {
+  /// `force` resets a USB 3 port whose link is up as well (a hot reset):
+  /// the device is to start over, not only to be reached.
+  private func resetRootPort(_ port: UInt8, force: Bool) throws(DriverError) -> UsbSpeed {
     let register = portRegister(port)
     var value = try read32(register)
     let linkState = value >> 5 & 0xf
     let usb3 = portRevision[Int(port) - 1] == 3
-    if !(usb3 && value & 1 << 1 != 0 && linkState == 0) {
+    let trained = usb3 && value & 1 << 1 != 0 && linkState == 0
+    if force || !trained {
       // USB 2 ports are enabled only by a reset; a USB 3 port that did not
       // train gets a warm reset.
-      let reset: UInt32 = usb3 ? 1 << 31 : 1 << 4
+      let reset: UInt32 = usb3 && !trained ? 1 << 31 : 1 << 4
       try write32(register, value & Self.portPreserve | reset)
       try awaitRegister(register, mask: 1 << 4, equals: 0)
       try awaitRegister(register, mask: 1 << 21, equals: 1 << 21)
@@ -403,6 +417,51 @@ extension XHCIController {
     }
   }
 
+  // MARK: Reset
+
+  /// Asks for the device's port to be reset and what answers there to be
+  /// enumerated anew. The reset happens in the next `service()`, which
+  /// reports the device detached and what came back attached (or refused):
+  /// a device may answer a reset with other descriptors, so nothing of the
+  /// old one is kept.
+  public func requestReset(slot id: UInt8) -> Result<Void, DriverError> {
+    guard !asleep, !dead else { return .failure(.invalidRequest("host controller is not running")) }
+    guard slots[id] != nil else { return .failure(.deviceRemoved) }
+    resetsWanted.insert(id)
+    return .success(())
+  }
+
+  /// Whether `service()` has bus work to do that no interrupt announces.
+  public var busWorkWaiting: Bool { !resetsWanted.isEmpty }
+
+  private func resetDevice(_ id: UInt8, _ events: inout [UsbBusEvent]) throws(DriverError) {
+    guard let slot = slots[id], let port = slot.path.last else { return }
+    guard let parentID = slot.parent else {
+      try detach(id, &events)
+      rootSlots[port] = nil
+      refusedRootPorts.remove(port)
+      // A device that left meanwhile is its port's change to report.
+      guard try read32(portRegister(port)) & 1 != 0 else { return }
+      try enumerateRootPort(port, forceReset: true, &events)
+      return
+    }
+    guard let parent = slots[parentID], var hub = parent.hub else { return }
+    try detach(id, &events)
+    hub.children[port] = nil
+    hub.refused.remove(port)
+    parent.hub = hub
+    do throws(DriverError) {
+      guard try hubPortStatus(parent, port).status & 1 != 0 else { return }
+      let info = try enumerateHubPort(parent, hub, port, forceReset: true, &events)
+      hub.children[port] = info.slot
+    } catch {
+      guard !dead, slots[parentID] != nil else { throw error }
+      hub.refused.insert(port)
+      events.append(.refused(path: parent.path + [port], error))
+    }
+    parent.hub = hub
+  }
+
   // MARK: Removal
 
   func detach(_ id: UInt8, _ events: inout [UsbBusEvent]) throws(DriverError) {
@@ -416,6 +475,7 @@ extension XHCIController {
   func remove(_ slot: Slot) throws(DriverError) {
     slots[slot.id] = nil
     hubsToScan.remove(slot.id)
+    resetsWanted.remove(slot.id)
     forgetLinkPower(slot)
     for dci in slot.pending.keys.sorted() { try discard(slot, dci: dci, status: .deviceRemoved) }
     // The device may already be gone; the slot is disabled either way.
@@ -524,7 +584,7 @@ extension XHCIController {
         guard connected, hub.children[port] == nil, !hub.refused.contains(port) else { continue }
         slot.hub = hub
         do throws(DriverError) {
-          let info = try enumerateHubPort(slot, hub, port, &events)
+          let info = try enumerateHubPort(slot, hub, port, forceReset: false, &events)
           hub.children[port] = info.slot
         } catch {
           guard !dead, slots[id] != nil else { throw error }
@@ -549,13 +609,14 @@ extension XHCIController {
   }
 
   private func enumerateHubPort(
-    _ slot: Slot, _ hub: HubState, _ port: UInt8, _ events: inout [UsbBusEvent]
+    _ slot: Slot, _ hub: HubState, _ port: UInt8, forceReset: Bool,
+    _ events: inout [UsbBusEvent]
   ) throws(DriverError) -> UsbDeviceInfo {
     guard slot.path.count < 6 else {
       throw .unsupported("device is deeper than the USB topology allows")
     }
     var status: UInt16 = 0
-    if hub.superSpeed {
+    if hub.superSpeed, !forceReset {
       status = try hubPortStatus(slot, port).status
     } else {
       // Reset the port and wait for the hub to report the reset complete.

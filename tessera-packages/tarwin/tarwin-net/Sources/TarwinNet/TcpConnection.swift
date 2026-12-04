@@ -7,11 +7,6 @@ func tcpLater(_ now: UInt64, _ delay: UInt64) -> UInt64 {
 /// endpoint corking policy; the timer is a liveness backstop, not the normal
 /// emission path.
 private let tcpSenderSwsOverrideNanos: UInt64 = 200_000_000
-func tcpWindowShift(_ bytes: Int) -> UInt8 {
-  var shift: UInt8 = 0
-  while (65535 << shift) < bytes { shift += 1 }
-  return shift
-}
 /// Congestion control selection. Prague implies L4S: AccECN negotiation on
 /// the handshake, ECT(1) on data, and CE-driven window control. Cubic is
 /// the classic loss-driven default with no ECN.
@@ -56,7 +51,7 @@ private struct PersistTimer {
 /// request; `cookie` is a previously issued server cookie. The mechanism does
 /// not cache cookies itself — composition owns the cache keyed by peer.
 public enum TcpFastOpenStart: Equatable {
-  case disabled, requestCookie, cookie([UInt8])
+  case disabled, requestCookie, cookie(TcpOptionBytes)
 }
 
 /// Conservative active opener: one unacknowledged segment. Serialize on
@@ -128,7 +123,7 @@ public struct TcpConnection: ~Copyable {
   private var referenceSink: TcpReferenceSink?
   private var fastOpenStart: TcpFastOpenStart = .disabled
   /// Cookie learned from the SYN/ACK, for the composition-owned cache.
-  public private(set) var fastOpenCookieReceived: [UInt8]?
+  public private(set) var fastOpenCookieReceived: TcpOptionBytes?
   /// SYN payload bytes cumulatively acknowledged by the SYN/ACK.
   public private(set) var fastOpenAcceptedBytes = 0
   /// Accepted SYN payload not yet read by the application or session.
@@ -421,8 +416,11 @@ public struct TcpConnection: ~Copyable {
   }
   // Called only after the bounded listener validates the third handshake
   // segment. No full-sized receive buffer is allocated for the initial SYN.
+  // `payload` is the SYN's payload, of which the prefix the listener
+  // accepted with a Fast Open cookie becomes the first bytes received.
   init?(
-    accepted path: TcpPath, localNext: UInt32, peer: TcpPeerSyn, capacity: Int,
+    accepted path: TcpPath, localNext: UInt32, peer: TcpPeerSyn,
+    payload: PacketBytes = PacketBytes(UnsafeRawBufferPointer(start: nil, count: 0)), capacity: Int,
     timestampOffset: UInt32?, now: UInt64, control: TcpControlLaw = .bbr,
     multipathResponder: MpResponder? = nil,
     multipathJoinResponder: MpJoinResponder? = nil,
@@ -442,7 +440,7 @@ public struct TcpConnection: ~Copyable {
       accurate = true
       expectHandshakeAce = true
     }
-    guard
+    guard let accepted = payload.slice(0, peer.fastOpenAcceptedBytes),
       let window = TcpReceiveWindow(
         next: peer.sequence &+ 1,
         capacity: peer.scale == nil ? min(65535, capacity) : capacity, sackNegotiated: peer.sack,
@@ -477,7 +475,7 @@ public struct TcpConnection: ~Copyable {
     lastInput = now
     cubic = CubicControl(initialSegments: 2)!
     if peer.fastOpenAcceptedBytes > 0 {
-      rx.acceptInitialContiguous(peer.payload, count: peer.fastOpenAcceptedBytes)
+      rx.acceptInitialContiguous(accepted)
       fastOpenReceiveRemaining = peer.fastOpenAcceptedBytes
     }
     lastAckSent = rx.acknowledgement.next
@@ -712,7 +710,7 @@ public struct TcpConnection: ~Copyable {
     case .disabled: return true
     case .requestCookie: return writeTcpFastOpenOption(cookie: nil, to: &writer)
     case .cookie(let cookie):
-      return cookie.withPacketBytes { writeTcpFastOpenOption(cookie: $0, to: &writer) }
+      return cookie.with { writeTcpFastOpenOption(cookie: $0, to: &writer) }
     }
   }
   /// Whether the SYN's options, with the Fast Open option asked for, fit a
@@ -1855,13 +1853,16 @@ public struct TcpConnection: ~Copyable {
     }
     let emitted: Bool
     if flags == 18, let peer = crossed {
-      // The answer to a crossed SYN is the listener's, still an array.
-      emitted = peer.reply(
-        path: path, sequence: seq, capacity: capacity, stamp: localTimestamp,
-        accurate: accurate,
-        mpBody: mpPassive?.synAckOptionBody() ?? mpJoinPassive?.synAckOptionBody(),
-        omitFastOpen: true, omitAccEcn: true
-      ).withPacketBytes(hand)
+      // The answer to a crossed SYN is the one a listener gives.
+      var room = TcpHeaderSpace()
+      emitted = room.compose {
+        peer.writeReply(
+          path: path, sequence: seq, capacity: capacity, stamp: localTimestamp,
+          accurate: accurate, mpResponder: mpPassive, mpJoinResponder: mpJoinPassive,
+          omitFastOpen: true, omitAccEcn: true, to: &$0)
+      } then: {
+        hand($0)
+      }
     } else {
       emitted = withSegmentRoom(path.headerLength(optionBytes: tcpOptionLimit) + bytes.count) {
         connection, raw in
@@ -2272,7 +2273,7 @@ public struct TcpConnection: ~Copyable {
             retained = (g, flights.data(0, from: fastOpenDelivered))
           }
         }
-        fastOpenCookieReceived = p.fastOpenCookie.map { packetCopy($0) }
+        fastOpenCookieReceived = p.fastOpenCookie.flatMap { TcpOptionBytes($0) }
         // RFC 9768 Table 2: the SYN/ACK's three flags decide the feedback
         // mode for both half-connections. CE on the SYN/ACK itself counts
         // once; the pure ACK of it owes the Table 3 handshake encoding.

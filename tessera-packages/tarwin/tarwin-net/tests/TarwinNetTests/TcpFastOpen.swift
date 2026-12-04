@@ -347,7 +347,7 @@ final class TcpFastOpenActiveTests: XCTestCase {
 
     input(&c, synAck(101, cookie: cookie))
     XCTAssertEqual(c.state, .established)
-    XCTAssertEqual(c.fastOpenCookieReceived, cookie)
+    XCTAssertEqual(c.fastOpenCookieReceived?.bytes, cookie)
   }
 
   func testValidCookieSynDataFullyAcknowledged() {

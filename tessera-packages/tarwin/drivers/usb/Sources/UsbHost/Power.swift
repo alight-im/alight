@@ -423,6 +423,7 @@ extension XHCIController {
     rootSlots = [:]
     refusedRootPorts = []
     hubsToScan = []
+    resetsWanted = []
     controlRestarts = []
     changedPorts = []
     try start()

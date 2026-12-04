@@ -93,6 +93,12 @@ public struct UsbDeviceRingClient: ~Copyable {
   public mutating func resume(tag: UInt64) -> RingStep {
     send(.resume, endpoint: 0, tag: tag)
   }
+  /// Resets the device's port. Once this completes the device is leaving
+  /// the bus: the session ends, and what answers after the reset is a new
+  /// device.
+  public mutating func reset(tag: UInt64) -> RingStep {
+    send(.reset, endpoint: 0, tag: tag)
+  }
 
   /// The next completion. With none, `step` is the ring's reason: `.wait`
   /// when the host has published nothing more.

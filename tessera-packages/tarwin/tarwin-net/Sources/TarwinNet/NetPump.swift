@@ -1287,11 +1287,12 @@ public final class NetPump {
 
   // MARK: - Listener integration
 
-  private func applyMultipathTokenEvents(_ events: [(token: UInt32, delta: Int)]) {
-    for event in events {
-      if event.delta > 0 { multipathTokens.reserve(event.token) } else if event.delta < 0 {
-        multipathTokens.release(event.token)
-      }
+  /// A listener's half-open handshake reserved a token (+1) or stopped
+  /// reserving it (-1). The registry is an object of its own, so this is
+  /// safe to call while the listener is being changed.
+  private func applyMultipathTokenChange(_ token: UInt32, _ delta: Int) {
+    if delta > 0 { multipathTokens.reserve(token) } else if delta < 0 {
+      multipathTokens.release(token)
     }
   }
 
@@ -1319,8 +1320,7 @@ public final class NetPump {
     guard let box = listeners[id] else { return }
     // Retiring the listener retires every half-open token reservation with
     // it, even when the composition removes it without a separate close.
-    box.listener.close()
-    applyMultipathTokenEvents(box.listener.drainMultipathTokenEvents())
+    box.listener.close(multipathTokenChange: applyMultipathTokenChange)
     let port = box.listener.localPort
     let previous = listenerPrevious[id]
     let next = listenerNext[id]
@@ -1372,10 +1372,11 @@ public final class NetPump {
   @discardableResult
   public func pumpListener(_ id: UInt64, at now: UInt64, publish: (NetEgress) -> Bool) -> Bool {
     guard let box = listeners[id] else { return false }
-    box.listener.pump(at: now) { path, bytes in
-      self.emitPacket(id, now, self.flow(of: path), self.background.contains(id), bytes, publish)
-    }
-    applyMultipathTokenEvents(box.listener.drainMultipathTokenEvents())
+    box.listener.pump(
+      at: now,
+      emit: { path, bytes in
+        self.emitPacket(id, now, self.flow(of: path), self.background.contains(id), bytes, publish)
+      }, multipathTokenChange: applyMultipathTokenChange)
     rearmListener(id)
     return true
   }
@@ -1430,8 +1431,7 @@ public final class NetPump {
         },
         multipathTokenInUse: { token in
           multipathTokens.contains(token)
-        })
-      applyMultipathTokenEvents(box.listener.drainMultipathTokenEvents())
+        }, multipathTokenChange: applyMultipathTokenChange)
       rearmListener(id)
       switch consume result {
       case .ignored:

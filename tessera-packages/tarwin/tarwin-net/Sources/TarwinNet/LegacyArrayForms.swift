@@ -383,8 +383,26 @@ public struct TcpFastOpenCookieAuthority {
   }
 
   public func valid(_ cookie: [UInt8], client: [UInt8], at now: UInt64) -> Bool {
-    guard let client = NetAddress(client), let cookie = cookie.withPacketBytes({ TcpFastOpenCookie($0) })
-    else { return false }
+    guard let client = NetAddress(client) else { return false }
+    return cookie.withPacketBytes { valid($0, client: client, at: now) }
+  }
+
+  /// A cookie to grant `client`, held inline; nil as for the array form.
+  func issue(client: NetAddress, at now: UInt64) -> TcpOptionBytes? {
+    let cookie = keys().current.withPacketBytes {
+      TcpFastOpenCookie.issue(client: client, at: now, lifetime: lifetime, key: $0)
+    }
+    guard let cookie else { return nil }
+    var space = TcpOptionSpace()
+    return space.compose { cookie.write(to: &$0) ? $0.count : 0 } then: {
+      $0.count == 0 ? nil : TcpOptionBytes($0)
+    }
+  }
+
+  /// Whether `cookie`, read where it lies, is one this authority granted
+  /// `client` and has not expired.
+  func valid(_ cookie: PacketBytes, client: NetAddress, at now: UInt64) -> Bool {
+    guard let cookie = TcpFastOpenCookie(cookie) else { return false }
     let all = keys()
     return all.current.withPacketBytes { current in
       guard let previous = all.previous else {
@@ -988,13 +1006,8 @@ public struct TcpReceiveWindow: ~Copyable {
     bytes.withUnsafeBytes { core.peek(upTo: upTo, ring: $0, copy: view) }
   }
 
-  /// The first `count` bytes of `initial` (all of it when shorter).
-  mutating func acceptInitialContiguous(_ initial: [UInt8], count: Int) {
-    initial.withPacketBytes { initial in
-      // Invariant: the length is bounded by the view's.
-      let taken = initial.slice(0, max(0, min(count, initial.count)))!
-      bytes.withUnsafeMutableBytes { core.acceptInitialContiguous(taken, ring: $0) }
-    }
+  mutating func acceptInitialContiguous(_ initial: PacketBytes) {
+    bytes.withUnsafeMutableBytes { core.acceptInitialContiguous(initial, ring: $0) }
   }
 
   mutating func acceptInitialContiguous(_ initial: [UInt8]) {
@@ -4183,5 +4196,249 @@ extension TcpConnection {
   ) -> Bool {
     resetWithMultipathFastClose(
       receiverKey: receiverKey, emit: { (wire: PacketBytes) in emit(packetCopy(wire)) })
+  }
+}
+
+// MARK: - The peer's SYN (array forms of TcpPeerSyn.swift)
+
+extension TcpOptionBytes {
+  /// A copy of `bytes`; nil when they are more than forty.
+  public init?(_ bytes: [UInt8]) {
+    guard let held = bytes.withPacketBytes({ TcpOptionBytes($0) }) else { return nil }
+    self = held
+  }
+  public var bytes: [UInt8] { with { packetCopy($0) } }
+}
+
+extension TcpFastOpenStart {
+  /// A cookie longer than any option carries opens as the empty cookie
+  /// does: the open is refused.
+  public static func cookie(_ bytes: [UInt8]) -> TcpFastOpenStart {
+    // Invariant: no bytes are at most forty.
+    .cookie(TcpOptionBytes(bytes) ?? TcpOptionBytes([UInt8]())!)
+  }
+}
+
+extension TcpPeerSyn {
+  init(_ p: TcpSegment) { self = p.withArrival { TcpPeerSyn($0) } }
+
+  /// `writeReply` into a new array.
+  func reply(
+    path: TcpPath, sequence local: UInt32, capacity: Int, stamp: UInt32?, accurate: Bool = false,
+    mpResponder: MpResponder? = nil, mpJoinResponder: MpJoinResponder? = nil,
+    fastOpenCookie: [UInt8]? = nil, omitFastOpen: Bool = false, omitAccEcn: Bool = false
+  ) -> [UInt8] {
+    // A cookie too long to hold is one no option carries: it is not sent.
+    let reply = packetArray(room: path.headerLength(optionBytes: tcpOptionLimit)) {
+      writeReply(
+        path: path, sequence: local, capacity: capacity, stamp: stamp, accurate: accurate,
+        mpResponder: mpResponder, mpJoinResponder: mpJoinResponder,
+        fastOpenCookie: fastOpenCookie.flatMap { TcpOptionBytes($0) }, omitFastOpen: omitFastOpen,
+        omitAccEcn: omitAccEcn, to: &$0)
+    }
+    guard let reply else { preconditionFailure("a SYN/ACK exceeds what its path can carry") }
+    return reply
+  }
+}
+
+/// A listener's half-open handshakes over a `TcpHalfOpenTable` whose
+/// storage this owns and grows, for the listener until it takes storage
+/// and the hash key from its owner.
+struct TcpHalfOpens {
+  private var words: [UInt64]
+
+  init() {
+    words = [UInt64](repeating: 0, count: TcpHalfOpenTable.storageWords(capacity: 4)!)
+    let key = (UInt64.random(in: 0...UInt64.max), UInt64.random(in: 0...UInt64.max))
+    words.withUnsafeMutableBufferPointer {
+      _ = TcpHalfOpenTable(formatting: $0, capacity: 4, key: key)
+    }
+  }
+
+  private mutating func withTable<R>(_ body: (TcpHalfOpenTable) -> R) -> R {
+    words.withUnsafeMutableBufferPointer { body(TcpHalfOpenTable(attaching: $0)!) }
+  }
+
+  /// The table for reading only: nothing is written through it.
+  private func reading<R>(_ body: (TcpHalfOpenTable) -> R) -> R {
+    words.withUnsafeBufferPointer {
+      body(TcpHalfOpenTable(attaching: UnsafeMutableBufferPointer(mutating: $0))!)
+    }
+  }
+
+  var count: Int { Int(words[0]) }
+  private var capacity: Int { Int(words[1]) }
+  var oldest: Int? { words[2] == 0 ? nil : Int(words[2]) }
+
+  func find(_ address: NetAddress, _ port: UInt16) -> Int? { reading { $0.find(address, port) } }
+  func entry(_ name: Int) -> TcpHalfOpen? { reading { $0.entry(name) } }
+  func newer(than name: Int) -> Int? { reading { $0.newer(than: name) } }
+  func firstRetry(level: Int) -> Int? { reading { $0.firstRetry(level: level) } }
+  func laterRetry(than name: Int) -> Int? { reading { $0.laterRetry(than: name) } }
+  func level(of name: Int) -> Int? { reading { $0.level(of: name) } }
+  func reserves(_ token: UInt32) -> Bool { reading { $0.reserves(token) } }
+
+  mutating func update(_ name: Int, _ body: (inout TcpHalfOpen) -> Void) {
+    _ = withTable { $0.update(name, body) }
+  }
+
+  mutating func enterRetry(_ name: Int, level: Int) {
+    _ = withTable { $0.enterRetry(name, level: level) }
+  }
+
+  /// Admit a handshake of a peer that has none here, into larger storage
+  /// when this is full.
+  mutating func insert(_ entry: TcpHalfOpen) -> Int {
+    if count == capacity {
+      let larger = 2 * capacity
+      var largerWords = [UInt64](
+        repeating: 0, count: TcpHalfOpenTable.storageWords(capacity: larger)!)
+      let key = (words[6], words[7])
+      let moved = largerWords.withUnsafeMutableBufferPointer { room in
+        guard let table = TcpHalfOpenTable(formatting: room, capacity: larger, key: key) else {
+          return false
+        }
+        return withTable { $0.move(into: table) }
+      }
+      precondition(moved, "a larger table holds every handshake")
+      words = largerWords
+    }
+    guard let name = withTable({ $0.insert(entry) }) else {
+      preconditionFailure("the peer has a handshake here already")
+    }
+    return name
+  }
+
+  mutating func remove(_ name: Int) -> TcpHalfOpen? { withTable { $0.remove(name) } }
+}
+
+extension TcpJoinReset {
+  /// `write` into a new array.
+  func frame() -> [UInt8] {
+    let frame = packetArray(room: path.headerLength(optionBytes: tcpOptionLimit)) { write(to: &$0) }
+    guard let frame else { preconditionFailure("a reset exceeds what its path can carry") }
+    return frame
+  }
+}
+
+/// A listener's unsent join rejections over a `TcpJoinResetTable` whose
+/// storage this owns and grows, for the listener until it takes storage
+/// and the hash key from its owner.
+struct TcpJoinResets {
+  private var words: [UInt64]
+
+  init() {
+    words = [UInt64](repeating: 0, count: TcpJoinResetTable.storageWords(capacity: 4)!)
+    let key = (UInt64.random(in: 0...UInt64.max), UInt64.random(in: 0...UInt64.max))
+    words.withUnsafeMutableBufferPointer {
+      _ = TcpJoinResetTable(formatting: $0, capacity: 4, key: key)
+    }
+  }
+
+  private mutating func withTable<R>(_ body: (TcpJoinResetTable) -> R) -> R {
+    words.withUnsafeMutableBufferPointer { body(TcpJoinResetTable(attaching: $0)!) }
+  }
+
+  /// The table for reading only: nothing is written through it.
+  private func reading<R>(_ body: (TcpJoinResetTable) -> R) -> R {
+    words.withUnsafeBufferPointer {
+      body(TcpJoinResetTable(attaching: UnsafeMutableBufferPointer(mutating: $0))!)
+    }
+  }
+
+  var count: Int { Int(words[0]) }
+  private var capacity: Int { Int(words[1]) }
+  var oldest: Int? { words[2] == 0 ? nil : Int(words[2]) }
+
+  func find(_ path: TcpPath) -> Int? { count == 0 ? nil : reading { $0.find(path) } }
+  func entry(_ name: Int) -> TcpJoinReset? { reading { $0.entry(name) } }
+  func newer(than name: Int) -> Int? { reading { $0.newer(than: name) } }
+
+  /// Admit a rejection, in place of one held for the same tuple, into
+  /// larger storage when this is full.
+  mutating func insert(_ entry: TcpJoinReset) {
+    if count == capacity, find(entry.path) == nil {
+      let larger = 2 * capacity
+      var largerWords = [UInt64](
+        repeating: 0, count: TcpJoinResetTable.storageWords(capacity: larger)!)
+      let key = (words[6], words[7])
+      let moved = largerWords.withUnsafeMutableBufferPointer { room in
+        guard let table = TcpJoinResetTable(formatting: room, capacity: larger, key: key) else {
+          return false
+        }
+        return withTable { $0.move(into: table) }
+      }
+      precondition(moved, "a larger table holds every rejection")
+      words = largerWords
+    }
+    guard withTable({ $0.insert(entry) }) != nil else {
+      preconditionFailure("the table has room for the rejection")
+    }
+  }
+
+  mutating func remove(_ name: Int) { _ = withTable { $0.remove(name) } }
+}
+
+/// The array forms of a listener (decision NET-074): each views the array
+/// for the form in `TcpListener.swift` and hands on a copy of each answer.
+extension TcpListener {
+  /// Nil, besides the view form's reasons, when `local` is neither four
+  /// nor sixteen bytes.
+  public init?(
+    serverEntitled: Bool, local: [UInt8], port: UInt16, interface: UInt64, epoch: UInt64,
+    backlog: Int, receiveBytes: Int, control: TcpControlLaw = .bbr,
+    fastOpen: TcpFastOpenCookieAuthority? = nil,
+    multipathKeys: (() -> UInt64)? = nil,
+    multipathJoin: (
+      lookup: (UInt32) -> (localKey: UInt64, peerKey: UInt64)?, nonce: () -> UInt32, addressId: UInt8
+    )? = nil,
+    multipathJoinParameters: ((UInt32, [UInt8]) -> (nonce: UInt32, addressId: UInt8)?)? = nil
+  ) {
+    guard let address = NetAddress(local) else { return nil }
+    let parameters: ((UInt32, NetAddress) -> (nonce: UInt32, addressId: UInt8)?)? =
+      multipathJoinParameters.map { resolve in { token, local in resolve(token, local.bytes) } }
+    self.init(
+      serverEntitled: serverEntitled, local: address, port: port, interface: interface,
+      epoch: epoch, backlog: backlog, receiveBytes: receiveBytes, control: control,
+      fastOpen: fastOpen, multipathKeys: multipathKeys, multipathJoin: multipathJoin,
+      multipathJoinParameters: parameters)
+  }
+
+  /// Tokens reserved by half-open MP_CAPABLE negotiations.
+  func multipathTokens() -> Set<UInt32> {
+    var held = Set<UInt32>()
+    eachMultipathToken { held.insert($0) }
+    return held
+  }
+
+  /// `input` of a segment in its array form.
+  public mutating func input(
+    _ p: TcpSegment, path: TcpPath, interface: UInt64, epoch: UInt64,
+    at now: UInt64, permit: (TcpSegment) -> Bool, initial: () -> (UInt32, UInt32?),
+    canPromote: () -> Bool, emit: (TcpPath, [UInt8]) -> Bool,
+    multipathTokenInUse: ((UInt32) -> Bool)? = nil,
+    multipathTokenChange: ((UInt32, Int) -> Void)? = nil
+  ) -> TcpListenInput {
+    var result: TcpListenInput?
+    p.withArrival { arrival in
+      result = input(
+        arrival, path: path, interface: interface, epoch: epoch, at: now,
+        permit: { (_: TcpArrival) in permit(p) }, initial: initial, canPromote: canPromote,
+        emit: { (path: TcpPath, wire: PacketBytes) in emit(path, packetCopy(wire)) },
+        multipathTokenInUse: { multipathTokenInUse?($0) ?? false },
+        multipathTokenChange: { multipathTokenChange?($0, $1) })
+    }
+    // Invariant: `withArrival` ran its body, which assigned the result.
+    return result.take()!
+  }
+
+  /// `pump` with each answer copied to an array.
+  public mutating func pump(
+    at now: UInt64, emit: (TcpPath, [UInt8]) -> Bool,
+    multipathTokenChange: ((UInt32, Int) -> Void)? = nil
+  ) {
+    pump(
+      at: now, emit: { (path: TcpPath, wire: PacketBytes) in emit(path, packetCopy(wire)) },
+      multipathTokenChange: { multipathTokenChange?($0, $1) })
   }
 }

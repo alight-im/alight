@@ -222,6 +222,10 @@ public final class UsbDeviceRingSession {
     case .disableStreams:
       guard endpoints.contains(endpoint) else { return refuse(.notPermitted) }
       outcome = controller.disableStreams(slot: device.slot, endpoint: endpoint)
+    case .reset:
+      guard endpoint == 0 else { return refuse(.malformed) }
+      guard permitsReset else { return refuse(.notPermitted) }
+      outcome = controller.requestReset(slot: device.slot)
     case .wokeUp: return refuse(.malformed)
     }
 
@@ -281,9 +285,39 @@ public final class UsbDeviceRingSession {
     guard case .interfaces(let owned) = scope else { return true }
     switch recipient {
     case 0: return standard && setup.requestType & 0x80 != 0
-    case 1: return owned.contains(target)
+    case 1: return owned.contains(target) || permitsPrinterDeviceID(setup, owned: owned)
     case 2: return endpoints.contains(target)
     default: return false
+    }
+  }
+
+  /// The printer class's GET_DEVICE_ID (USB printer class 1.1, section
+  /// 4.2.1) names its interface in the high byte of the index and the
+  /// setting in the low byte, unlike every other interface request. It is
+  /// the owner's when the high byte is an owned printer interface: a
+  /// device with such an interface reads the request the printer class's
+  /// way, and the request only reads the device ID. The low byte is then a
+  /// setting, so it is not held against the interfaces the session lacks
+  /// (a printer behind a scanner's interface 0 is the common case).
+  private func permitsPrinterDeviceID(_ setup: UsbSetup, owned: Set<UInt8>) -> Bool {
+    guard setup.requestType == 0xa1, setup.request == 0 else { return false }
+    let interface = UInt8(truncatingIfNeeded: setup.index >> 8)
+    return owned.contains(interface)
+      && device.configuration.interfaces.contains {
+        $0.number == interface && $0.interfaceClass == 7
+      }
+  }
+
+  /// A reset takes the device from every session on it, so it is the
+  /// device's own session's to ask for. The one interface that may is a
+  /// device firmware upgrade interface (application specific class,
+  /// subclass 1): USB DFU 1.1 sections 5.1 and 7 have the host reset the
+  /// device after DFU_DETACH and after manifestation, and such a device
+  /// has announced that it leaves its other functions when asked.
+  private var permitsReset: Bool {
+    guard case .interfaces(let owned) = scope else { return true }
+    return device.configuration.interfaces.contains {
+      owned.contains($0.number) && $0.interfaceClass == 0xfe && $0.interfaceSubclass == 1
     }
   }
 

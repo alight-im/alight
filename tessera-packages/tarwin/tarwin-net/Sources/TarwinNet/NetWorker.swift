@@ -2151,7 +2151,7 @@ public final class NetWorker {
   public func harvestFastOpenCookie(_ connection: UInt64, at now: UInt64) {
     guard
       let learned = pump.withConnectionAccess(connection, {
-        (path: $0.path.remote, port: $0.path.remotePort, cookie: $0.fastOpenCookieReceived)
+        (path: $0.path.remote, port: $0.path.remotePort, cookie: $0.fastOpenCookieReceived?.bytes)
       }),
       let cookie = learned.cookie, tcpFastOpenOption(cookie: cookie) != nil
     else { return }
