@@ -13,7 +13,7 @@ private func serviceMessage(
 }
 
 private func errorBody(
-  code: UInt32 = 27, subsystem: UInt16 = 6, flags: UInt16 = 5, detail: UInt64 = 0x8877_6655_4433_2211
+  code: UInt32 = 24, subsystem: UInt16 = 6, flags: UInt16 = 4, detail: UInt64 = 0
 ) -> [UInt8] {
   var body = [UInt8](repeating: 0, count: 16)
   for index in 0..<4 { body[index] = UInt8(truncatingIfNeeded: code >> (index * 8)) }
@@ -31,7 +31,7 @@ final class ServiceErrorTests: XCTestCase {
       XCTAssertEqual(
         serviceResponseError(bytes),
         ServiceWireError(
-          code: 27, subsystem: 6, flags: 5, detail: 0x8877_6655_4433_2211))
+          code: 24, subsystem: 6, flags: 4, detail: 0))
     }
   }
 
@@ -43,6 +43,12 @@ final class ServiceErrorTests: XCTestCase {
     cases.append(serviceMessage(body: Array(errorBody().dropLast())))
     cases.append(serviceMessage(body: errorBody() + [0]))
     cases.append(serviceMessage(body: errorBody(code: 0)))
+    // ShouldWait is retryable by definition: omitting that implied flag or
+    // inventing another one makes the structured error ambiguous (EX-201).
+    cases.append(serviceMessage(body: errorBody(flags: 0)))
+    cases.append(serviceMessage(body: errorBody(flags: 4 | 8)))
+    // ShouldWait's contract has no detail word.
+    cases.append(serviceMessage(body: errorBody(detail: 1)))
     for message in cases {
       message.withUnsafeBytes { XCTAssertNil(serviceResponseError($0)) }
     }
@@ -51,10 +57,10 @@ final class ServiceErrorTests: XCTestCase {
   func testCompletionCopiesServiceErrorWithoutResultHandles() {
     serviceMessage(body: errorBody()).withUnsafeBytes { bytes in
       let packet = serviceCallCompletion(response: bytes, byteCount: 40, handleCount: 2)
-      XCTAssertEqual(packet.error, 27)
+      XCTAssertEqual(packet.error, 24)
       XCTAssertEqual(packet.subsystem, 6)
-      XCTAssertEqual(packet.errorFlags, 5)
-      XCTAssertEqual(packet.detail, 0x8877_6655_4433_2211)
+      XCTAssertEqual(packet.errorFlags, 4)
+      XCTAssertEqual(packet.detail, 0)
       XCTAssertEqual(packet.result0, 0)
       XCTAssertEqual(packet.result1, 0)
     }
