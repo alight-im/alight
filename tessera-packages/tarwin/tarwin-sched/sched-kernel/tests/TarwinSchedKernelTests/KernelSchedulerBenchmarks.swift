@@ -18,6 +18,8 @@ struct FlatState {
   var threadLimit = 0
   var scheduler: KernelScheduler<FlatPlatform>?
   var draining = false
+  var points: UnsafeMutableBufferPointer<FrequencyPoint>?
+  var frequencyRequests = 0
 }
 
 enum FlatPlatform: KernelSchedulerPlatform {
@@ -51,6 +53,17 @@ enum FlatPlatform: KernelSchedulerPlatform {
     SchedulerThreadPlacement(
       job: 1, requiredFeatures: 0, demand: 0, jobUsedPpb: 0, jobLimitPpb: 4_000_000_000,
       entitled: true)
+  }
+  static func frequencyDomain(cluster: UInt32) -> KernelFrequencyDomain? {
+    guard let points = state.points else { return nil }
+    return KernelFrequencyDomain(
+      points: UnsafeBufferPointer(points),
+      boost: FrequencyBoostPolicy(
+        background: 0, utility: 0, normal: 0, initiated: 0, interactive: 0, deadline: 0)!)
+  }
+  static func requestFrequency(cluster: UInt32, hz: UInt64, now: UInt64) -> UInt64? {
+    state.frequencyRequests += 1
+    return now
   }
   static func fault(_ fault: KernelSchedulerFault) -> Never { fatalError("scheduler fault \(fault)") }
 
@@ -113,6 +126,7 @@ final class KernelSchedulerBenchmarks: XCTestCase {
 
   override func tearDown() {
     FlatPlatform.state.records?.deallocate()
+    FlatPlatform.state.points?.deallocate()
     FlatPlatform.state = FlatState()
     memory?.deallocate()
     clocks?.deallocate()
@@ -198,5 +212,102 @@ final class KernelSchedulerBenchmarks: XCTestCase {
         scheduler.interruptThreadWork()
       }
     }
+  }
+
+  /// Arm a timer for each of `threads` on processor 0, all due at once, and
+  /// move the clock past them.
+  private func armDue(_ scheduler: KernelScheduler<FlatPlatform>, _ threads: ClosedRange<UInt64>) {
+    FlatPlatform.state.cpu = 0
+    let mask = scheduler.enter()
+    let now = scheduler.time(at: FlatPlatform.counterTicks())
+    for thread in threads {
+      XCTAssertNotNil(
+        scheduler.timers(0).pointee.arm(
+          deadline: now.monotonic + 1_000_000, at: now, tolerance: .strict, cookie: thread))
+    }
+    scheduler.settle(0)
+    scheduler.leave(mask)
+    FlatPlatform.state.now += 2_000_000
+  }
+
+  /// One interrupt of processor 0, and how far the counter moved in it:
+  /// the counter advances at each read, so this is the interrupt's work.
+  private func interruptWork(_ scheduler: KernelScheduler<FlatPlatform>) -> UInt64 {
+    FlatPlatform.state.cpu = 0
+    let before = FlatPlatform.state.now
+    scheduler.timerInterrupt()
+    scheduler.interruptThreadWork()
+    let work = FlatPlatform.state.now - before
+    FlatPlatform.drain()
+    return work
+  }
+
+  /// Section 12.9: an interrupt that finds tens of thousands of sleepers
+  /// due does no more than one that finds a batch of them, and the
+  /// interrupts that follow wake them all.
+  func testInterruptWorkDoesNotGrowWithTheSleepersDue() {
+    let scheduler = filled()
+    let batch = UInt64(scheduler.policy.timerBatch)
+    armDue(scheduler, 1...batch)
+    let few = interruptWork(scheduler)
+    XCTAssertGreaterThan(few, 0)
+    let due: UInt64 = 32_768
+    armDue(scheduler, (batch + 1)...(batch + due))
+    var most: UInt64 = 0
+    var interrupts: UInt64 = 0
+    while FlatPlatform.state.scheduler!.timers(0).pointee.count != 0 {
+      most = max(most, interruptWork(scheduler))
+      interrupts += 1
+      if interrupts > due { return XCTFail("the due sleepers are not being woken") }
+    }
+    XCTAssertGreaterThanOrEqual(interrupts, due / batch)
+    XCTAssertLessThanOrEqual(most, 2 * few)
+    // Each of them was woken: a second wake finds a runnable thread.
+    for thread in [batch + 1, batch + due / 2, batch + due] {
+      XCTAssertTrue(scheduler.block(thread))
+    }
+  }
+
+  /// A processor's interrupt with a batch of sleepers due, beside tens of
+  /// thousands more due behind them and the thread limit's worth resident.
+  func testInterruptThreadWorkBenchmarkWithSleepersDue() {
+    let scheduler = filled()
+    armDue(scheduler, 1...UInt64(residents))
+    let rounds = residents / (10 * scheduler.policy.timerBatch)
+    measure {
+      for _ in 0..<rounds { _ = interruptWork(scheduler) }
+    }
+  }
+
+  /// A cluster's periodic pass, balancing and frequency, with threads
+  /// waiting on its processors beside the thread limit's worth resident.
+  func testClusterPassBenchmarkAtThreadLimit() {
+    let scheduler = filled()
+    let points = UnsafeMutableBufferPointer<FrequencyPoint>.allocate(capacity: 4)
+    for i in 0..<4 {
+      points.initializeElement(
+        at: i,
+        to: FrequencyPoint(hz: UInt64(i + 1) * 600_000_000, capacity: UInt32(i + 1) * 250, energy: UInt32(i + 1)))
+    }
+    FlatPlatform.state.points = points
+    for thread in 1...64 as ClosedRange<UInt64> {
+      XCTAssertTrue(scheduler.wake(thread))
+      FlatPlatform.drain()
+    }
+    XCTAssertTrue(scheduler.reviewFrequency(clusterOf: 0))
+    let before = scheduler.clusterCounts(of: 0)!
+    var rounds: UInt64 = 0
+    measure {
+      for _ in 0..<1_024 {
+        FlatPlatform.state.now += scheduler.policy.clusterPeriodNS
+        _ = interruptWork(scheduler)
+        rounds += 1
+      }
+    }
+    let after = scheduler.clusterCounts(of: 0)!
+    // Threads wait on every processor: each period has its pass.
+    XCTAssertEqual(after.passes - before.passes, rounds)
+    XCTAssertEqual(after.frequencyPasses - before.frequencyPasses, rounds)
+    XCTAssertGreaterThan(FlatPlatform.state.frequencyRequests, 0)
   }
 }

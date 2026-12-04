@@ -1035,3 +1035,72 @@ func buddyAvailability(_ cpuCount: Int) -> UnsafeMutableBufferPointer<UInt64> {
     }
   }
 }
+
+/// Section 14.5, decision MM-220: the kernel's own job is charged whatever
+/// the other jobs do. A crowded table whose runs wrap is checked against a
+/// dictionary at every step; a charge for the kernel's job never fails for
+/// want of a slot, and its record is never the gap a removal closes.
+@Test func jobChargeLedgerKeepsTheKernelJobThroughCrowdingAndRemoval() {
+  var storage = [JobChargeSlot](repeating: JobChargeSlot(), count: 12)
+  storage.withUnsafeMutableBufferPointer { slots in
+    let kernel: UInt64 = 5
+    let ledger = JobMemoryLedger(slots: slots, kernelJob: kernel)
+    var model: [UInt64: UInt64] = [:]
+    var state: UInt64 = 0xD1B5_4A32_D192_ED03
+    func next() -> UInt64 {
+      state ^= state << 13
+      state ^= state >> 7
+      state ^= state << 17
+      return state
+    }
+    for _ in 0..<20_000 {
+      let job = next() % 24 + 1
+      let bytes = next() % 5 + 1
+      if next() % 2 == 0 {
+        let charged = ledger.charge(job: job, bytes: bytes)
+        let others = model.keys.filter { $0 != kernel }.count
+        #expect(charged == (job == kernel || model[job] != nil || others < 11))
+        if charged { model[job, default: 0] += bytes }
+      } else {
+        let held = model[job] ?? 0
+        let uncharged = ledger.uncharge(job: job, bytes: bytes)
+        #expect(uncharged == (held >= bytes))
+        if uncharged { model[job] = held == bytes ? nil : held - bytes }
+      }
+      for other in UInt64(1)...UInt64(24) {
+        #expect(ledger.charged(job: other) == (model[other] ?? 0))
+      }
+    }
+  }
+}
+
+/// The kernel job's charge and uncharge cost one record however many jobs
+/// hold charges: 100,000 jobs pass through a ledger kept nearly full while
+/// the kernel's job is charged and uncharged beside them.
+@Test func jobChargeLedgerKernelJobCostIgnoresOtherJobsAtScale() {
+  var storage = [JobChargeSlot](repeating: JobChargeSlot(), count: 4_097)
+  storage.withUnsafeMutableBufferPointer { slots in
+    let kernel: UInt64 = 1
+    let ledger = JobMemoryLedger(slots: slots, kernelJob: kernel)
+    let window: UInt64 = 2_000
+    var kernelBytes: UInt64 = 0
+    var worst = 0
+    for job in UInt64(2)...UInt64(100_000) {
+      var held = ledger.charge(job: job, bytes: job)
+      if job > window + 1 {
+        held = ledger.uncharge(job: job - window, bytes: job - window) && held
+      }
+      held = ledger.charge(job: kernel, bytes: 3) && held
+      kernelBytes += 3
+      if job % 2 == 0 {
+        held = ledger.uncharge(job: kernel, bytes: kernelBytes) && held
+        kernelBytes = 0
+      }
+      #expect(held)
+      worst = max(worst, ledger.lookupProbeCount(job: kernel))
+    }
+    #expect(worst == 1)
+    #expect(ledger.charged(job: kernel) == kernelBytes)
+    #expect(ledger.charged(job: 100_000) == 100_000)
+  }
+}

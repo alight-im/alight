@@ -96,6 +96,9 @@ public func checkSchedulerInstance(
   if scheduler.setThermalHeadroom(0, true) { seen += 1 }
   if scheduler.balance(cluster: 0) { seen += 1 }
   if case .removed = scheduler.remove(1) { seen += 1 }
+  if scheduler.reviewFrequency(clusterOf: 0) { seen += 1 }
+  seen += scheduler.clusterCounts(of: 0)?.passes ?? 0
+  seen += UInt64(scheduler.clusterCount)
   seen += scheduler.counters.reschedulesSent
   seen += scheduler.processorCounts(0)?.pulls ?? 0
   seen += UInt64(scheduler.withRunQueue(0) { $0.capacity } ?? 0)

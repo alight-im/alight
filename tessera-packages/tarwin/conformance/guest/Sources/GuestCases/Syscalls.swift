@@ -12,6 +12,8 @@ import TarwinObjectCalls
 import TarwinSync
 import TarwinSyncCalls
 import TarwinSyscall
+import TarwinTime
+import TarwinTimeKernel
 
 // The System calls suite (Tarwin §34.1): every call with valid and invalid
 // arguments. The image composes the kernel's own call layer the way a kernel
@@ -85,6 +87,17 @@ private final class CallWorld {
   /// The kernel's channels: the pairs `Channel.create` makes and the queues
   /// `Channel.write`, `read` and `peek` work on.
   var channels: UnsafeMutablePointer<KernelChannelSpace>
+  /// The kernel's clocks (§17.1) on the counter `clock`, which at this
+  /// frequency of one tick a nanosecond is also the Monotonic clock the
+  /// waits and timers read; and what the clocks told the timers each time
+  /// UTC changed: the UTC the time page showed by then.
+  var clockSpace: KernelClockSpace?
+  var clocks: KernelClockSpace { clockSpace! }
+  var clockChanges: [UInt64?] = []
+  /// The registered `Clock` and `Power` resources (§9.4). The boot path
+  /// hands a handle to the one service each belongs to.
+  var clockResource: UnsafePointer<ObjectHeader>?
+  var powerResource: UnsafePointer<ObjectHeader>?
   /// Whether the process holds `tessera.power.wake`.
   var wakeEntitled = false
   /// How often the timer space asked a processor to program its timer.
@@ -121,7 +134,7 @@ private final class CallWorld {
     return UnsafeMutableBufferPointer(start: raw.assumingMemoryBound(to: T.self), count: count)
   }
 
-  init?() {
+  init?(frequency: UInt64 = 1_000_000_000) {
     let user = UnsafeMutableRawPointer.allocate(byteCount: 8192, alignment: 4096)
     user.initializeMemory(as: UInt8.self, repeating: 0, count: 8192)
     userBase = UInt64(UInt(bitPattern: user))
@@ -251,6 +264,41 @@ private final class CallWorld {
         queueGrants: slab(ObjectGrant.self, pairs * 2 * messages * 64))
     else { return nil }
     channels.initialize(to: channelSpace)
+    // The resources of §9.4 this image has a service for, registered and
+    // sealed as at the end of a kernel's boot, and the clocks started at
+    // counter zero with no real-time clock to read UTC from.
+    let rootJob = tasks.pointee.rootJob.pointee.koid
+    let resourceHeaders = slab(ObjectHeader.self, 2)
+    for index in resourceHeaders.indices {
+      guard
+        let header = ObjectHeader(
+          source: koids[0], ownerJob: rootJob, kind: TarwinKind.resource,
+          maximumRights: ResourceDirectory.maximumRights)
+      else { return nil }
+      resourceHeaders.initializeElement(at: index, to: header)
+    }
+    let resourceSlots = slab(ResourceSlot.self, TarwinResourceKind.kindCount)
+    for index in resourceSlots.indices { resourceSlots.initializeElement(at: index, to: ResourceSlot()) }
+    guard let made = ResourceDirectory(slots: resourceSlots) else { return nil }
+    let directory = slab(ResourceDirectory.self, 1)
+    directory.initializeElement(at: 0, to: made)
+    guard directory[0].register(resourceHeaders[0], kind: .clock) == .created,
+      directory[0].register(resourceHeaders[1], kind: .power) == .created
+    else { return nil }
+    directory[0].seal()
+    tasks.pointee.bind(resources: UnsafePointer(directory.baseAddress!))
+    clockResource = UnsafePointer(resourceHeaders.baseAddress!)
+    powerResource = UnsafePointer(resourceHeaders.baseAddress! + 1)
+    let timePage = UnsafeMutableRawBufferPointer.allocate(byteCount: 16384, alignment: 16384)
+    timePage.initializeMemory(as: UInt8.self, repeating: 0)
+    storage.append(timePage.baseAddress!)
+    guard
+      let started = KernelClockSpace(
+        state: slab(KernelClockState.self, 1).baseAddress!, freshPage: timePage,
+        frequency: frequency, counter: 0, clockResource: resourceHeaders[0].koid,
+        powerResource: resourceHeaders[1].koid)
+    else { return nil }
+    clockSpace = started
     process = launch(in: tasks.pointee.rootJob, entitlements: 0)
     if process == nil { return nil }
   }
@@ -326,7 +374,9 @@ private struct GuestWaitWord: PinnedWaitWord {
   }
 }
 
-private struct CallGuestMachine: ThreadControlMachine, TaskUsageMachine, TimerCallMachine {
+private struct CallGuestMachine: ThreadControlMachine, TaskUsageMachine, TimerCallMachine,
+  TimeCallMachine
+{
   let world: CallWorld
   let threadSlot: Int
   /// The process of the thread that made the call, where there is one.
@@ -400,6 +450,14 @@ private struct CallGuestMachine: ThreadControlMachine, TaskUsageMachine, TimerCa
     ofThread thread: UnsafePointer<ObjectHeader>, of process: UnsafeMutablePointer<ProcessCallState>
   ) -> UInt64 { world.charged(thread.pointee.koid) }
   func cpuTime(ofJob job: UnsafePointer<ObjectHeader>) -> UInt64 { world.charged(job.pointee.koid) }
+  /// The clocks' side of the machine (§17.1): the counter, the scheduler's
+  /// account of the thread on this slot, and the replanning of timers on
+  /// UTC deadlines, of which this image has none to move.
+  func clockCounter() -> UInt64 { world.clock }
+  func cpuTimeOfCurrentThread() -> UInt64 { world.charged(world.runningThread[threadSlot]) }
+  func clocksChanged(_ clocks: SystemClocks, counter: UInt64) {
+    world.clockChanges.append(clocks.read(counter: counter)?.utc)
+  }
   /// An object's last reference went: its owning space takes it back.
   func destroy(_ header: UnsafePointer<ObjectHeader>) {
     if world.channels.pointee.destroy(header) { return }
@@ -656,6 +714,12 @@ private typealias IPCProviders = Pair<
   >
 >
 private typealias TaskContext = KernelTaskContext<CallGuestMachine>
+private typealias TimeContext = KernelTimeContext<CallGuestMachine>
+/// The time calls and the time service's clock calls over the kernel's
+/// clocks.
+private typealias TimeProviders = Pair<
+  TimeCalls<TimeContext>, Pair<TimeDetailsCalls<TimeContext>, ClockCalls<TimeContext>>
+>
 private typealias Pair<A: CallProvider, B: CallProvider> = CallProviderRouter<A, B>
 
 /// The providers over the object space, and the ones over the task space.
@@ -694,7 +758,10 @@ private typealias ThreadProviders = Pair<
 private typealias Composition = UserCopyProvider<
   Pair<
     ObjectProviders,
-    Pair<ProcessProviders, Pair<ThreadProviders, Pair<IPCProviders, ChannelProviders>>>
+    Pair<
+      ProcessProviders,
+      Pair<ThreadProviders, Pair<IPCProviders, Pair<ChannelProviders, TimeProviders>>>
+    >
   >, GuestUserCopy
 >
 
@@ -805,12 +872,18 @@ private struct Calls {
         second: Pair(
           first: TimerCalls(context: timerContext(slot)),
           second: WaitAsyncCalls(context: observerContext(slot)))))
+    let time = TimeContext(task: tasks, clocks: world.clocks)
+    let clocks: TimeProviders = Pair(
+      first: TimeCalls(clock: time),
+      second: Pair(first: TimeDetailsCalls(context: time), second: ClockCalls(context: time)))
     return UserCopyProvider(
       domain: Pair(
         first: objects,
         second: Pair(
           first: processes,
-          second: Pair(first: threads, second: Pair(first: ipc, second: channels)))),
+          second: Pair(
+            first: threads,
+            second: Pair(first: ipc, second: Pair(first: channels, second: clocks))))),
       primitive: machine.copy, userRange: machine.userRange)
   }
 
@@ -1503,8 +1576,10 @@ extension Calls {
 
 /// A kernel of its own for one scenario: what the scenario ends (a thread, a
 /// process, a job) is not there for the next one.
-private func scene(_ body: (Calls) -> Bool) -> Bool {
-  guard let world = CallWorld(), let process = world.process else { return false }
+private func scene(frequency: UInt64 = 1_000_000_000, _ body: (Calls) -> Bool) -> Bool {
+  guard let world = CallWorld(frequency: frequency), let process = world.process else {
+    return false
+  }
   let held = body(Calls(world: world, process: process))
   world.whileParked = nil
   let quiet = !world.stuck
@@ -2379,7 +2454,7 @@ private func channelCallExecuted(_ k: Calls, _ number: UInt64) -> Bool? {
       && k.delivered(k.read(ends.b), seed: 50, count: 33) && k.empty(ends.b)
       && k.close([moved, ends.a, ends.b])
   default:
-    return nil
+    return timeCallExecuted(k, number)
   }
 }
 
@@ -2473,6 +2548,331 @@ private func channelCallRejected(_ k: Calls, _ number: UInt64) -> Bool? {
       && k.ok(writeOnly) && k.refused(k.call(peek, writeOnly.first), 4)
       && k.delivered(k.read(ends.b), seed: 21, count: 6)
       && k.close([writeOnly.first, event, ends.a, ends.b])
+  default:
+    return timeCallRejected(k, number)
+  }
+}
+
+// MARK: Time and clocks
+
+// Each scenario has a kernel of its own, because it sets the kernel's UTC.
+// The time service is the process the boot path gave the `Clock` resource.
+
+private let detailsAt: UInt64 = 3072
+private let nanosecondsInSecond: UInt64 = 1_000_000_000
+/// A UTC to step to: some instant in 2027, in nanoseconds since 1970.
+private let someUTC: UInt64 = 1_800_000_000 * nanosecondsInSecond
+
+extension Calls {
+  /// A handle to a kernel resource, as the boot path installs it in the
+  /// service the resource belongs to.
+  func grant(
+    _ resource: UnsafePointer<ObjectHeader>?, rights: UInt64 = ResourceDirectory.maximumRights
+  ) -> UInt64? {
+    guard let resource else { return nil }
+    return process.pointee.withTable(space: UnsafePointer(world.space), machine: machine) {
+      table, _ in
+      if case .installed(let name) = table.install(resource, rights: rights) { return name }
+      return nil
+    }
+  }
+
+  /// `Time.read`, or nil when the clock is unavailable or refused.
+  func now(_ clock: UInt64, thread: Int = 0) -> UInt64? {
+    let read = call(TarwinCall.timeRead, clock, thread: thread)
+    return ok(read) ? read.first : nil
+  }
+
+  /// The counter runs on.
+  func pass(_ ticks: UInt64) { world.clock &+= ticks }
+
+  /// `Time.realtimeDetails` into the user block.
+  func details() -> (offset: UInt64, synchronised: UInt64, lastSet: UInt64, bound: UInt64)? {
+    for index in 0..<4 as Range<UInt64> { setWord(detailsAt + index * 8, 0x5a5a_5a5a_5a5a_5a5a) }
+    guard ok(call(TarwinCall.timeRealtimeDetails, user + detailsAt)) else { return nil }
+    return (word(detailsAt), word(detailsAt + 8), word(detailsAt + 16), word(detailsAt + 24))
+  }
+
+  /// The power path's side of a suspend: the clocks stop, the machine
+  /// sleeps for `slept` nanoseconds while its counter does what it likes,
+  /// and the clocks go on.
+  func sleepSystem(for slept: UInt64) -> Bool {
+    guard let power = world.powerResource?.pointee.koid,
+      world.clocks.update(.suspend, authorizedBy: power, machine: machine)
+    else { return false }
+    let stopped = now(0) == nil && now(1) == nil && now(2) == nil
+    world.clock &+= 12345
+    return world.clocks.update(.resume(sleptNS: slept), authorizedBy: power, machine: machine)
+      && stopped
+  }
+}
+
+private func timeCallExecuted(_ shared: Calls, _ number: UInt64) -> Bool? {
+  switch number {
+  case TarwinCall.timeRead:
+    return scene { k in
+      guard let clock = k.grant(k.world.clockResource), let thread = k.thread(on: 0),
+        let monotonic = k.now(0), let boot = k.now(1)
+      else { return false }
+      // Monotonic and Boottime follow the counter, and Monotonic is the
+      // clock a sleep's deadline is on.
+      k.pass(5000)
+      guard k.now(0) == monotonic + 5000, k.now(1) == boot + 5000 else { return false }
+      let deadline = monotonic + 9000
+      guard k.ok(k.call(TarwinCall.threadSleep, deadline)), let woke = k.now(0), woke >= deadline
+      else { return false }
+      // Realtime is unavailable, never zero, until the time service set it;
+      // then it runs with the counter.
+      guard k.refused(k.call(TarwinCall.timeRead, 2), 23),
+        k.ok(k.call(TarwinCall.clockStep, clock, someUTC, 0, 1)), k.now(2) == someUTC
+      else { return false }
+      k.pass(900)
+      guard k.now(2) == someUTC + 900 else { return false }
+      // Time asleep counts on Boottime and Realtime and not on Monotonic.
+      guard let awake = k.now(0), let before = k.now(1), k.sleepSystem(for: 3_000_000),
+        k.now(0) == awake, k.now(1) == before + 3_000_000,
+        k.now(2) == someUTC + 900 + 3_000_000
+      else { return false }
+      // The CPU clocks are the scheduler's accounts of the caller.
+      let process = k.process.pointee.koid
+      guard k.now(3) == 0, k.now(4) == 0 else { return false }
+      k.world.charges.append((process, 77))
+      k.world.charges.append((thread.koid, 33))
+      guard k.now(3) == 77, k.now(4) == 33, k.now(4, thread: 1) == 0 else { return false }
+      k.world.charges.append((thread.koid, 5))
+      return k.now(4) == 38 && k.now(3) == 77
+    }
+  case TarwinCall.timeResolution:
+    // A counter of 24 MHz: no clock moves in steps larger than the
+    // resolution it reports, and 24 ticks are one microsecond.
+    return scene(frequency: 24_000_000) { k in
+      var resolutions: [UInt64] = []
+      for clock in 0...4 as ClosedRange<UInt64> {
+        let asked = k.call(TarwinCall.timeResolution, clock)
+        guard k.ok(asked), asked.first != 0 else { return false }
+        resolutions.append(asked.first)
+      }
+      for clock in 0...1 as ClosedRange<UInt64> {
+        guard let start = k.now(clock) else { return false }
+        var last = start
+        var moved = false
+        for _ in 0..<24 {
+          k.pass(1)
+          guard let next = k.now(clock), next >= last, next - last <= resolutions[Int(clock)]
+          else { return false }
+          if next != last { moved = true }
+          last = next
+        }
+        guard moved, last - start == 1000 else { return false }
+      }
+      return true
+    }
+  case TarwinCall.timeRealtimeDetails:
+    return scene { k in
+      guard let clock = k.grant(k.world.clockResource) else { return false }
+      k.pass(4000)
+      guard let set = k.now(0), k.ok(k.call(TarwinCall.clockStep, clock, someUTC, 250, 1)) else {
+        return false
+      }
+      k.pass(6000)
+      // The offset is what turns Monotonic into Realtime; the rest is what
+      // the time service said of its source when it last set the clock.
+      guard let told = k.details(), let monotonic = k.now(0), let utc = k.now(2),
+        utc == someUTC + 6000, monotonic &+ told.offset == utc, told.synchronised & 0xff == 1,
+        told.lastSet == set, told.bound == 250
+      else { return false }
+      // A time set by hand is not synchronised.
+      k.pass(10)
+      guard let later = k.now(0), k.ok(k.call(TarwinCall.clockStep, clock, someUTC, 7, 0)),
+        let byHand = k.details()
+      else { return false }
+      return byHand.synchronised & 0xff == 0 && byHand.lastSet == later && byHand.bound == 7
+        && later &+ byHand.offset == someUTC
+    }
+  case TarwinCall.clockStep:
+    return scene { k in
+      guard let clock = k.grant(k.world.clockResource), k.now(2) == nil, k.details() == nil,
+        let monotonic = k.now(0)
+      else { return false }
+      guard k.ok(k.call(TarwinCall.clockStep, clock, someUTC, 0, 1)), k.now(2) == someUTC,
+        k.world.clockChanges.count == 1, k.world.clockChanges[0] == someUTC
+      else { return false }
+      // UTC is set at once, backwards too; the timers are told each time
+      // with the new UTC already published; Monotonic never moves for it.
+      k.pass(40)
+      let earlier = someUTC - 3600 * nanosecondsInSecond
+      return k.ok(k.call(TarwinCall.clockStep, clock, earlier, 0, 1)) && k.now(2) == earlier
+        && k.world.clockChanges.count == 2 && k.world.clockChanges[1] == earlier
+        && k.now(0) == monotonic + 40
+    }
+  case TarwinCall.clockSlew:
+    return scene { k in
+      guard let clock = k.grant(k.world.clockResource),
+        k.ok(k.call(TarwinCall.clockStep, clock, someUTC, 0, 0))
+      else { return false }
+      k.pass(100)
+      // UTC gains the correction without a jump: nothing at the instant of
+      // the call, all of it later, and never more.
+      guard let before = k.now(2), k.ok(k.call(TarwinCall.clockSlew, clock, 1000, 5, 1)),
+        k.now(2) == before
+      else { return false }
+      var last = before
+      var elapsed: UInt64 = 0
+      var gained: UInt64 = 0
+      for _ in 0..<64 {
+        k.pass(100_000)
+        elapsed += 100_000
+        guard let utc = k.now(2), utc > last, utc >= before + elapsed else { return false }
+        let gain = utc - before - elapsed
+        guard gain >= gained, gain <= 1000 else { return false }
+        gained = gain
+        last = utc
+      }
+      guard gained == 1000, let told = k.details(), told.synchronised & 0xff == 1, told.bound == 5
+      else { return false }
+      // A correction backwards slows UTC down and never turns it back.
+      guard let fast = k.now(2), k.ok(k.call(TarwinCall.clockSlew, clock, UInt64(bitPattern: -1000), 5, 1))
+      else { return false }
+      last = fast
+      elapsed = 0
+      var lost: UInt64 = 0
+      for _ in 0..<64 {
+        k.pass(100_000)
+        elapsed += 100_000
+        guard let utc = k.now(2), utc > last, utc <= fast + elapsed else { return false }
+        let loss = fast + elapsed - utc
+        guard loss >= lost, loss <= 1000 else { return false }
+        lost = loss
+        last = utc
+      }
+      return lost == 1000 && k.world.clockChanges.count == 3
+    }
+  case TarwinCall.clockLeap:
+    return scene { k in
+      guard let clock = k.grant(k.world.clockResource),
+        k.ok(k.call(TarwinCall.clockStep, clock, someUTC, 0, 1)), let boot = k.now(1)
+      else { return false }
+      let day: UInt64 = 86_400 * nanosecondsInSecond
+      let start = boot + 2_000_000
+      // An inserted second: UTC runs true until the smear starts, then
+      // loses one second over the next 24 hours, with no step, and no more.
+      guard k.ok(k.call(TarwinCall.clockLeap, clock, 0, start)) else { return false }
+      k.pass(2_000_000)
+      guard k.now(2) == someUTC + 2_000_000 else { return false }
+      k.pass(day / 2)
+      guard let half = k.now(2) else { return false }
+      let halfLost = someUTC + 2_000_000 + day / 2 - half
+      k.pass(day / 2)
+      guard halfLost > 0, halfLost < nanosecondsInSecond,
+        k.now(2) == someUTC + 2_000_000 + day - nanosecondsInSecond
+      else { return false }
+      k.pass(3600 * nanosecondsInSecond)
+      guard let after = k.now(2),
+        after == someUTC + 2_000_000 + day + 3600 * nanosecondsInSecond - nanosecondsInSecond,
+        let again = k.now(1)
+      else { return false }
+      // A deleted second gains it back the same way.
+      guard k.ok(k.call(TarwinCall.clockLeap, clock, 1, again)) else { return false }
+      k.pass(day)
+      return k.now(2) == after + day + nanosecondsInSecond
+    }
+  default:
+    return nil
+  }
+}
+
+private func timeCallRejected(_ shared: Calls, _ number: UInt64) -> Bool? {
+  let noName: UInt64 = 0x7fff_fff0
+  switch number {
+  case TarwinCall.timeRead, TarwinCall.timeResolution:
+    // There are five clocks; a selector is one of them and nothing wider.
+    return scene { k in
+      k.refused(k.call(number, 5), 1) && k.refused(k.call(number, .max), 1)
+        && k.refused(k.call(number, 1 << 32), 1) && k.refused(k.call(number, 1 << 32 | 2), 1)
+    }
+  case TarwinCall.timeRealtimeDetails:
+    return scene { k in
+      guard let clock = k.grant(k.world.clockResource) else { return false }
+      let call = TarwinCall.timeRealtimeDetails
+      // While UTC is unset there is nothing to report, and nothing is
+      // written.
+      k.setWord(detailsAt, 0x1111)
+      guard k.refused(k.call(call, k.user + detailsAt), 23), k.word(detailsAt) == 0x1111,
+        k.ok(k.call(TarwinCall.clockStep, clock, someUTC, 0, 1))
+      else { return false }
+      // The record must lie in the caller's memory, all of it.
+      let last = k.userEnd - 8
+      let kept = k.word(last - k.user)
+      return k.refused(k.call(call, 0), 1) && k.refused(k.call(call, k.userEnd), 1)
+        && k.refused(k.call(call, k.userEnd - 8), 1) && k.refused(k.call(call, k.user - 8), 1)
+        && k.refused(k.call(call, .max - 7), 1) && k.word(last - k.user) == kept
+        && k.word(detailsAt) == 0x1111 && k.details() != nil
+    }
+  case TarwinCall.clockStep, TarwinCall.clockSlew, TarwinCall.clockLeap:
+    return scene { k in
+      // Only the registered Clock resource, held with Inspect, sets the
+      // clock: no other object, no other resource, and not its bare name.
+      guard let clock = k.grant(k.world.clockResource),
+        let power = k.grant(k.world.powerResource),
+        let blind = k.grant(k.world.clockResource, rights: TarwinRights.transfer),
+        let event = k.event()
+      else { return false }
+      let leap = number == TarwinCall.clockLeap
+      // What a valid call would carry besides the handle.
+      func attempt(_ name: UInt64, _ second: UInt64? = nil, _ last: UInt64? = nil) -> CallResult {
+        leap
+          ? k.call(number, name, second ?? 0, last ?? (k.world.clock + 1_000_000))
+          : k.call(
+            number, name, second ?? (number == TarwinCall.clockStep ? someUTC : 1000), 0,
+            last ?? 1)
+      }
+      func unauthorized() -> Bool {
+        k.refused(attempt(noName), 2) && k.refused(attempt(event), 3)
+          && k.refused(attempt(power), 4) && k.refused(attempt(blind), 4)
+          && k.refused(attempt(k.world.clockResource!.pointee.koid), 2)
+      }
+      // The source of a time is by hand or trusted, a leap an insertion or
+      // a deletion; nothing else, and nothing wider.
+      func malformed() -> Bool {
+        leap
+          ? k.refused(attempt(clock, 2), 1) && k.refused(attempt(clock, 1 << 32), 1)
+          : k.refused(attempt(clock, nil, 2), 1) && k.refused(attempt(clock, nil, 1 << 32), 1)
+      }
+      guard unauthorized(), malformed(), k.now(2) == nil, k.world.clockChanges.isEmpty else {
+        return false
+      }
+      // There is no UTC to correct or to smear before it was set.
+      if number != TarwinCall.clockStep {
+        guard k.refused(attempt(clock), 23), k.now(2) == nil, k.world.clockChanges.isEmpty,
+          k.ok(k.call(TarwinCall.clockStep, clock, someUTC, 9, 0))
+        else { return false }
+      } else {
+        guard k.ok(attempt(clock)) else { return false }
+      }
+      k.pass(500)
+      // With UTC running, every refusal leaves it, what is reported of its
+      // source and the timers alone.
+      guard let told = k.details(), unauthorized(), malformed() else { return false }
+      if leap {
+        // A smear starts now or later, and one at a time.
+        guard let boot = k.now(1), k.refused(attempt(clock, 0, boot - 1), 23),
+          k.refused(attempt(clock, 0, .max - 5), 23)
+        else { return false }
+      }
+      guard k.now(2) == someUTC + 500, k.world.clockChanges.count == 1, let still = k.details(),
+        still.offset == told.offset, still.synchronised == told.synchronised,
+        still.lastSet == told.lastSet, still.bound == told.bound
+      else { return false }
+      if leap {
+        guard let boot = k.now(1), k.ok(attempt(clock, 0, boot + 1000)),
+          k.refused(attempt(clock, 1, boot + 2000), 23),
+          k.refused(attempt(clock, 0, boot + 86_400 * nanosecondsInSecond), 23)
+        else { return false }
+        k.pass(1000)
+        guard k.now(2) == someUTC + 1500 else { return false }
+      }
+      return true
+    }
   default:
     return nil
   }

@@ -89,9 +89,51 @@ public protocol KernelSchedulerPlatform {
   static func spinHint()
 
   /// Wait for an interrupt with interrupts masked; a pending interrupt ends
-  /// the wait without being taken. The idle governor's state goes here.
+  /// the wait without being taken. This is the processor's shallowest idle
+  /// state, the one a machine with no others has.
   @_semantics("tarwin.context.any")
   static func waitForInterrupt()
+
+  /// The idle states of a processor, as the firmware model describes them
+  /// (section 12.7 rule 2). Empty on a machine whose only idle state is
+  /// `waitForInterrupt()`.
+  @_semantics("tarwin.context.any")
+  static func idleStates(on cpu: Int) -> UnsafeBufferPointer<IdleState>
+
+  /// The wake-up latency each scheduling class tolerates of an idle
+  /// processor that holds one of its threads.
+  @_semantics("tarwin.context.any")
+  static var idleLatencyPolicy: IdleLatencyPolicy { get }
+
+  /// Wait for an interrupt, as `waitForInterrupt()` does, in the idle state
+  /// the governor chose: `plan.state` indexes `idleStates(on:)`, and is nil
+  /// when none of them fits the predicted idle time and the latency the
+  /// processor's threads tolerate, which leaves the shallowest wait. The
+  /// processor's timer is already programmed for `plan.wakeAt`.
+  @_semantics("tarwin.context.any")
+  static func waitForInterrupt(plan: IdleGovernorPlan)
+
+  /// A cluster's operating points and the boost each class adds to its
+  /// demand (section 12.7 rule 1), or nil for a cluster whose frequency the
+  /// kernel does not drive. Asked at a frequency pass, after
+  /// `KernelScheduler.reviewFrequency` said the cluster has them.
+  @_semantics("tarwin.context.any")
+  static func frequencyDomain(cluster: UInt32) -> KernelFrequencyDomain?
+
+  /// The frequency thermal policy allows the cluster now (section 26.4).
+  @_semantics("tarwin.context.any")
+  static func thermalCeilingHz(cluster: UInt32) -> UInt64
+
+  /// What the work intervals with threads on the cluster demand of it now,
+  /// in parts per billion of its capacity (sections 12.4 and 12.7 rule 1).
+  @_semantics("tarwin.context.any")
+  static func workIntervalDemandPpb(cluster: UInt32, at now: UInt64) -> UInt32
+
+  /// Ask the cluster's hardware for exactly `hz`, one of its operating
+  /// points. The Monotonic time from which it runs there, or nil when the
+  /// hardware refuses. Called under the scheduler lock.
+  @_semantics("tarwin.context.any")
+  static func requestFrequency(cluster: UInt32, hz: UInt64, now: UInt64) -> UInt64?
 
   /// The scheduler's record in a thread, or nil for a thread that does not
   /// exist. The record stays where it is while the run queues hold the
@@ -116,7 +158,10 @@ public protocol KernelSchedulerPlatform {
 
   /// Fire the timer objects of this processor that are due. Called under
   /// the scheduler lock on the interrupted thread's stack; what it wakes it
-  /// wakes with `KernelScheduler.wakeLocked`.
+  /// wakes with `KernelScheduler.wakeLocked`. It fires a bounded number in
+  /// one call, as the scheduler does with its own sleepers, and leaves the
+  /// rest due: `timerObjectsWake` then names the present and the processor
+  /// takes its timer again at once, in a new window (section 12.9).
   @_semantics("tarwin.context.any")
   static func fireTimerObjects(on cpu: Int, at now: SystemTime)
 
@@ -134,6 +179,102 @@ extension KernelSchedulerPlatform {
 
   @_semantics("tarwin.context.any")
   public static func fireTimerObjects(on cpu: Int, at now: SystemTime) {}
+
+  // Invariant: An empty buffer; nothing is read through it.
+  @_semantics("tarwin.context.any")
+  public static func idleStates(on cpu: Int) -> UnsafeBufferPointer<IdleState> {
+    unsafe UnsafeBufferPointer(start: nil, count: 0)
+  }
+
+  /// No class tolerates any latency: only a state that costs none is taken.
+  @_semantics("tarwin.context.any")
+  public static var idleLatencyPolicy: IdleLatencyPolicy {
+    IdleLatencyPolicy(
+      background: 0, utility: 0, normal: 0, initiated: 0, interactive: 0, deadline: 0)
+  }
+
+  @_semantics("tarwin.context.any")
+  public static func waitForInterrupt(plan: IdleGovernorPlan) { waitForInterrupt() }
+
+  @_semantics("tarwin.context.any")
+  public static func frequencyDomain(cluster: UInt32) -> KernelFrequencyDomain? { nil }
+
+  @_semantics("tarwin.context.any")
+  public static func thermalCeilingHz(cluster: UInt32) -> UInt64 { .max }
+
+  @_semantics("tarwin.context.any")
+  public static func workIntervalDemandPpb(cluster: UInt32, at now: UInt64) -> UInt32 { 0 }
+
+  @_semantics("tarwin.context.any")
+  public static func requestFrequency(cluster: UInt32, hz: UInt64, now: UInt64) -> UInt64? { nil }
+}
+
+/// A cluster's frequency description: the operating points its hardware
+/// takes, which outlive the scheduler, and the boost policy of the platform.
+@safe
+public struct KernelFrequencyDomain {
+  public let points: UnsafeBufferPointer<FrequencyPoint>
+  public let boost: FrequencyBoostPolicy
+
+  // Invariant: The caller's buffer is kept, not read here; its owner keeps
+  // it valid while the scheduler runs.
+  @_semantics("tarwin.context.any")
+  public init(points: UnsafeBufferPointer<FrequencyPoint>, boost: FrequencyBoostPolicy) {
+    unsafe self.points = points
+    self.boost = boost
+  }
+}
+
+/// What the composition is free to tune.
+public struct KernelSchedulerPolicy: Equatable, Sendable {
+  /// The least time between two passes over a cluster: a round of periodic
+  /// balancing (section 12.8) and a frequency pass (section 12.7 rule 1).
+  public var clusterPeriodNS: UInt64
+  /// Sleepers one interrupt wakes before it lets the processor be
+  /// preempted again (section 12.9).
+  public var timerBatch: Int
+
+  @_semantics("tarwin.context.any")
+  public init(clusterPeriodNS: UInt64 = 8_000_000, timerBatch: Int = 16) {
+    self.clusterPeriodNS = clusterPeriodNS
+    self.timerBatch = timerBatch
+  }
+}
+
+/// One cluster's periodic work. Read and written under the scheduler lock.
+public struct KernelSchedulerCluster {
+  /// The cluster as the processors' descriptions name it.
+  public let id: UInt32
+  /// The cluster's first processor; the others follow through
+  /// `KernelSchedulerProcessor.nextInCluster`.
+  let firstCPU: Int
+  /// When the next pass is due; `never` while the cluster needs none.
+  var nextPassAt: UInt64 = KernelSchedulerCluster.never
+  var lastPassAt: UInt64
+  /// The processor whose timer carries the pass, or -1. It is always one
+  /// that runs a thread: an idle processor's timer never carries it.
+  var carrier: Int = -1
+  /// Whether the platform said the cluster has operating points.
+  var governed = false
+  /// Whether something a frequency depends on changed since the last pass
+  /// that found nothing left to change.
+  var frequencyDue = false
+  /// The cluster's frequency governor and what its hardware last accepted.
+  public internal(set) var frequency = ClusterFrequencyControl()
+  /// Passes run, threads periodic balancing moved, and frequency passes.
+  public internal(set) var passes: UInt64 = 0
+  public internal(set) var balanceMoves: UInt64 = 0
+  public internal(set) var frequencyPasses: UInt64 = 0
+
+  @_semantics("tarwin.context.any")
+  static var never: UInt64 { .max }
+
+  @_semantics("tarwin.context.any")
+  init(id: UInt32, firstCPU: Int, now: UInt64) {
+    self.id = id
+    self.firstCPU = firstCPU
+    lastPassAt = now
+  }
 }
 
 /// One processor as the scheduler is told of it at boot.
@@ -169,6 +310,15 @@ public struct KernelSchedulerCPU: Equatable, Sendable {
 public struct KernelSchedulerProcessor {
   /// The thread whose stack the processor is on; zero is its idle context.
   public internal(set) var onProcessor: UInt64 = 0
+  /// The processor's cluster, as an index of the scheduler's clusters, and
+  /// the next processor of that cluster or -1. Written at composition.
+  var cluster: Int = 0
+  var nextInCluster: Int = -1
+  /// What the processor's timer was last programmed for; nil while off.
+  public internal(set) var programmedDeadline: UInt64?
+  /// Waits for an interrupt, and those the governor gave an idle state.
+  public internal(set) var idleWaits: UInt64 = 0
+  public internal(set) var governedIdleWaits: UInt64 = 0
   public internal(set) var timerInterrupts: UInt64 = 0
   public internal(set) var rescheduleInterrupts: UInt64 = 0
   /// Threads this processor pulled when it became idle.

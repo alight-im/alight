@@ -240,27 +240,45 @@ public struct JobChargeSlot {
 /// Fixed job-accounting table for kernel memory charged on a job's behalf.
 /// Charges are exact: arithmetic overflow fails the charge rather than
 /// saturating, because a saturated total can never be uncharged exactly.
+///
+/// The kernel's own job (decision MM-220) has a record of its own, the last
+/// of the storage, outside the hashed part: it is there from construction
+/// and never removed, so no number of other jobs can leave the kernel's own
+/// allocations without a place to be charged.
 public struct JobMemoryLedger: ~Copyable {
   private let slots: RecordTable<JobChargeSlot>
+  /// The job charged for what is allocated on no job's behalf; zero for none.
+  public let kernelJob: UInt64
+  /// Slots of the hashed part: all of them, or all but the kernel job's.
+  private let hashed: Int
 
   // Invariant: the storage passed in is the caller's: initialized for its
   // whole count, kept allocated and reached through nothing else while this
   // structure is used (the initializer's contract). It is kept as given, and
   // anything written to it here is at positions inside its own count.
-  public init(slots: UnsafeMutableBufferPointer<JobChargeSlot>) {
+  public init(slots: UnsafeMutableBufferPointer<JobChargeSlot>, kernelJob: UInt64 = 0) {
     for i in slots.indices { unsafe slots[i] = JobChargeSlot() }
     self.slots = unsafe RecordTable(slots)
+    if kernelJob != 0, !slots.isEmpty {
+      self.kernelJob = kernelJob
+      hashed = slots.count - 1
+      self.slots[hashed].job = kernelJob
+      self.slots[hashed].state = .occupied
+    } else {
+      self.kernelJob = 0
+      hashed = slots.count
+    }
   }
 
   private func hashIndex(_ job: UInt64) -> Int? {
-    guard !slots.isEmpty else { return nil }
+    guard hashed > 0 else { return nil }
     var x = job
     x ^= x >> 33
     x &*= 0xff51_afd7_ed55_8ccd
     x ^= x >> 33
     x &*= 0xc4ce_b9fe_1a85_ec53
     x ^= x >> 33
-    return Int(x % UInt64(slots.count))
+    return Int(x % UInt64(hashed))
   }
 
   /// Open-addressed lookup over the fixed charge table. The table holds no
@@ -277,8 +295,13 @@ public struct JobMemoryLedger: ~Copyable {
   private func slot(
     _ job: UInt64, create: Bool, probes: inout Int
   ) -> Int? {
-    guard job != 0, var probe = hashIndex(job) else { return nil }
-    for _ in 0..<slots.count {
+    guard job != 0 else { return nil }
+    if job == kernelJob {
+      probes += 1
+      return hashed
+    }
+    guard var probe = hashIndex(job) else { return nil }
+    for _ in 0..<hashed {
       probes += 1
       switch slots[probe].state {
       case .empty:
@@ -290,7 +313,7 @@ public struct JobMemoryLedger: ~Copyable {
       case .occupied:
         if slots[probe].job == job { return probe }
       }
-      probe = probe + 1 == slots.count ? 0 : probe + 1
+      probe = probe + 1 == hashed ? 0 : probe + 1
     }
     return nil
   }
@@ -301,8 +324,8 @@ public struct JobMemoryLedger: ~Copyable {
   private func remove(_ slot: Int) {
     var gap = slot
     var probe = slot
-    for _ in 1..<slots.count {
-      probe = probe + 1 == slots.count ? 0 : probe + 1
+    for _ in 1..<max(hashed, 1) {
+      probe = probe + 1 == hashed ? 0 : probe + 1
       guard slots[probe].state == .occupied, let home = hashIndex(slots[probe].job) else { break }
       // The entry at `probe` may stay only if its home lies cyclically after
       // the gap and at or before `probe`; otherwise its probe run crosses
@@ -338,7 +361,7 @@ public struct JobMemoryLedger: ~Copyable {
       return false
     }
     slots[slot].bytes -= bytes
-    if slots[slot].bytes == 0 { remove(slot) }
+    if slots[slot].bytes == 0, slot < hashed { remove(slot) }
     return true
   }
 
