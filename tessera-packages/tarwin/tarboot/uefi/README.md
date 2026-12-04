@@ -56,7 +56,9 @@ logic is the `Tarboot` library; this folder holds what makes it a program.
 - `qemu/platform`: a stand-in for firmware that meets section 5.2's version
   rows, for QEMU only and not part of tarboot. Firmware starts it; it reports
   UEFI 2.10 and ACPI 6.5 and has firmware load and start tarboot
-  (`TARBOOT_PLATFORM_STANDIN=1` for `run.sh`; decision BO-066).
+  (`TARBOOT_PLATFORM_STANDIN=1` for `run.sh`; decisions BO-066 and BO-092).
+  It builds for aarch64 and x64; on x64 it is for a host-processor machine,
+  since no QEMU-emulated x64 CPU meets section 5.1.
 - `qemu/boot.sh <work directory>`: packs and signs a complete section 6.3
   boot set and boots it through the unchanged application, behind the
   stand-in with Secure Boot enforcing, to the test kernel of

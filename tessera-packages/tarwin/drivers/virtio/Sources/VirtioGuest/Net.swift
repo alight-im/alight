@@ -1,9 +1,12 @@
-// Modern single-buffer virtio-net. Receive checksum validation, transmit
-// checksum completion and host TCP segmentation are negotiated; merge,
-// receive segmentation offload and HASH_REPORT remain absent. The virtio 1.x
-// base header is twelve bytes.
+// Modern single-buffer virtio-net. Receive checksum validation and TCP
+// receive segmentation, transmit checksum completion and host TCP segmentation
+// are negotiated; merge, UDP segmentation and HASH_REPORT remain absent. The
+// virtio 1.x base header is twelve bytes.
 public let virtioNetChecksumFeature: UInt64 = 1
 public let virtioNetGuestChecksumFeature: UInt64 = 1 << 1
+public let virtioNetGuestTso4Feature: UInt64 = 1 << 7
+public let virtioNetGuestTso6Feature: UInt64 = 1 << 8
+public let virtioNetGuestEcnFeature: UInt64 = 1 << 9
 public let virtioNetHostTso4Feature: UInt64 = 1 << 11
 public let virtioNetHostTso6Feature: UInt64 = 1 << 12
 public let virtioNetHostEcnFeature: UInt64 = 1 << 13
@@ -11,13 +14,16 @@ public let virtioNetGuestHdrLenFeature: UInt64 = 1 << 59
 
 public struct NetConfiguration: Equatable {
   public static let deviceBits: UInt64 = virtioNetGuestHdrLenFeature | virtioNetHostEcnFeature
-    | virtioNetHostTso6Feature | virtioNetHostTso4Feature | (1 << 16) | (1 << 5) | (1 << 3)
-    | virtioNetGuestChecksumFeature | virtioNetChecksumFeature  // STATUS, MAC, MTU, checksums, TCP segmentation, exact header lengths
+    | virtioNetHostTso6Feature | virtioNetHostTso4Feature | virtioNetGuestEcnFeature
+    | virtioNetGuestTso6Feature | virtioNetGuestTso4Feature | (1 << 16) | (1 << 5) | (1 << 3)
+    | virtioNetGuestChecksumFeature | virtioNetChecksumFeature
+  // STATUS, MAC, MTU, checksums, TCP segmentation in both directions, exact header lengths
   public let mac: [UInt8], linkUp: Bool?, mtu: UInt16?
 
   /// The net feature mask against one concrete offer. Virtio forbids taking
-  /// host TCP segmentation without CSUM, or ECN segmentation without a host
-  /// TSO feature, even when a malformed device offers the dependent bit alone.
+  /// host TCP segmentation without CSUM, ECN segmentation without a matching
+  /// TSO feature, or guest TCP segmentation without GUEST_CSUM, even when a
+  /// malformed device offers the dependent bit alone.
   public static func deviceBits(offered: UInt64) -> UInt64 {
     var bits = deviceBits
     if offered & virtioNetChecksumFeature == 0 {
@@ -25,6 +31,12 @@ public struct NetConfiguration: Equatable {
     }
     if offered & (virtioNetHostTso4Feature | virtioNetHostTso6Feature) == 0 {
       bits &= ~virtioNetHostEcnFeature
+    }
+    if offered & virtioNetGuestChecksumFeature == 0 {
+      bits &= ~(virtioNetGuestTso4Feature | virtioNetGuestTso6Feature | virtioNetGuestEcnFeature)
+    }
+    if offered & (virtioNetGuestTso4Feature | virtioNetGuestTso6Feature) == 0 {
+      bits &= ~virtioNetGuestEcnFeature
     }
     return bits
   }
@@ -86,6 +98,61 @@ public struct NetSegmentation: Equatable, Sendable {
     self.gsoType = gsoType
     self.headerBytes = headerBytes
     self.segmentBytes = segmentBytes
+  }
+}
+
+
+/// TCP receive-segmentation features this driver can accept. They are the
+/// input-direction counterpart of `NetSegmentationCapabilities`: both guest
+/// TSO features require GUEST_CSUM, and guest ECN requires a guest TSO bit.
+public struct NetReceiveSegmentationCapabilities: Equatable, Sendable {
+  public let tcp4: Bool
+  public let tcp6: Bool
+  public let ecn: Bool
+
+  public init(tcp4: Bool = false, tcp6: Bool = false, ecn: Bool = false) {
+    self.tcp4 = tcp4
+    self.tcp6 = tcp6
+    self.ecn = ecn
+  }
+
+  public init(features: UInt64) {
+    let checksum = features & virtioNetGuestChecksumFeature != 0
+    tcp4 = checksum && features & virtioNetGuestTso4Feature != 0
+    tcp6 = checksum && features & virtioNetGuestTso6Feature != 0
+    ecn = (tcp4 || tcp6) && features & virtioNetGuestEcnFeature != 0
+  }
+}
+
+/// The fields of a modern twelve-byte virtio-net receive header that decide
+/// buffer completion. `headerBytes` is carried as evidence but never trusted
+/// as layout: virtio explicitly forbids relying on it, so Tarwin's network
+/// stack parses the frame itself.
+public struct NetReceiveHeader: Equatable, Sendable {
+  public let flags: UInt8
+  public let gsoType: UInt8
+  public let headerBytes: UInt16
+  public let segmentBytes: UInt16
+  public let bufferCount: UInt16
+
+  public init(
+    flags: UInt8, gsoType: UInt8, headerBytes: UInt16 = 0, segmentBytes: UInt16 = 0,
+    bufferCount: UInt16 = 1
+  ) {
+    self.flags = flags
+    self.gsoType = gsoType
+    self.headerBytes = headerBytes
+    self.segmentBytes = segmentBytes
+    self.bufferCount = bufferCount
+  }
+
+  public init?(bytes: [UInt8]) {
+    guard bytes.count >= 12 else { return nil }
+    self.init(
+      flags: bytes[0], gsoType: bytes[1],
+      headerBytes: UInt16(bytes[2]) | UInt16(bytes[3]) << 8,
+      segmentBytes: UInt16(bytes[4]) | UInt16(bytes[5]) << 8,
+      bufferCount: UInt16(bytes[10]) | UInt16(bytes[11]) << 8)
   }
 }
 
@@ -411,21 +478,48 @@ public enum FrameResult: Equatable {
 }
 /// Validate a virtio-net used completion and translate its receive report
 /// into Tarwin ring offload bits. `checksumOffload` is true only when
-/// VIRTIO_NET_F_GUEST_CSUM was negotiated. Virtio requires drivers to ignore
-/// unrecognized or unnegotiated flag bits; NEEDS_CSUM and DATA_VALID both mean
-/// that the device validated a checksum. Segmentation remains invalid here
-/// because no receive-segmentation feature is negotiated.
+/// VIRTIO_NET_F_GUEST_CSUM was negotiated; NEEDS_CSUM and DATA_VALID are
+/// checksum evidence only under that negotiation. RSC_INFO is outside this
+/// driver's non-RSC feature set. TCP segmentation is accepted only under the
+/// exact negotiated GUEST_TSO/ECN capabilities, while undefined virtio flag
+/// bits remain ignored as the specification requires.
 public func frameResult(
   _ receive: Bool, _ capacity: UInt32, _ written: UInt32, _ flags: UInt8, _ gso: UInt8,
-  checksumOffload: Bool = false
+  checksumOffload: Bool = false,
+  receiveSegmentation: NetReceiveSegmentationCapabilities = NetReceiveSegmentationCapabilities(),
+  segmentBytes: UInt16 = 0, bufferCount: UInt16 = 1
 ) -> FrameResult {
   if !receive { return written == 0 ? FrameResult.sent : FrameResult.invalid }
-  if written < 26 || written - 12 > capacity || gso != 0 { return .invalid }
+  if written < 26 || written - 12 > capacity { return .invalid }
+
+  // Mergeable receive buffers are not negotiated, so every packet occupies
+  // exactly one buffer. RSC_INFO changes the meaning of the checksum fields
+  // and is valid only with RSC_EXT, which this single-buffer driver never
+  // negotiates; bits outside the virtio-defined flag set remain ignored.
+  guard bufferCount == 1, flags & 4 == 0 else { return .invalid }
+
   var offloads: UInt32 = 0
   if checksumOffload {
     if flags & 3 != 0 { offloads = 1 }
   } else if flags & 3 != 0 {
     return .invalid
   }
-  return .received(written - 12, offloads: offloads, segmentSize: 0)
+
+  if gso == 0 {
+    return .received(written - 12, offloads: offloads, segmentSize: 0)
+  }
+
+  // A guest-TSO completion is a coalesced TCP train in Tarwin's network
+  // wire format. Virtio requires NEEDS_CSUM and a nonzero MSS with GSO; the
+  // base type must be one of the negotiated IP families and the ECN bit only
+  // appears when GUEST_ECN was negotiated. Other GSO types (UFO/USO) are not
+  // claimed by this driver and are protocol errors here.
+  let base = gso & 0x7f
+  let familyAccepted = (base == 1 && receiveSegmentation.tcp4)
+    || (base == 4 && receiveSegmentation.tcp6)
+  guard checksumOffload, familyAccepted, segmentBytes != 0, flags & 1 != 0,
+    gso & 0x80 == 0 || receiveSegmentation.ecn
+  else { return .invalid }
+  return .received(
+    written - 12, offloads: offloads | 2 | 8, segmentSize: UInt32(segmentBytes))
 }

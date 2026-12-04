@@ -97,6 +97,47 @@ final class NetServiceTests: XCTestCase {
     XCTAssertEqual(reported.segmentSize, 0)
     XCTAssertNil(checksummed.complete(cookie: 5, written: 1526, flags: 2, gso: 1))
   }
+
+  func testGuestTsoCompletionUsesExactHeaderAndCapabilityBoundary() {
+    let record = NetFrame(
+      direction: .receive, queue: 0, id: 19, epoch: 4, iova: 0x20_000, bytes: 65_550)!
+      .record()
+    let capabilities = NetReceiveSegmentationCapabilities(tcp4: true, tcp6: true, ecn: true)
+    func prepare(
+      segmentation: NetReceiveSegmentationCapabilities = capabilities, checksum: Bool = true
+    ) -> PendingNetFrame? {
+      prepareNetFrame(
+        record, epoch: 4, queue: 0, direction: .receive, maximum: 65_550, header: 0x10_000,
+        receiveChecksum: checksum, receiveSegmentation: segmentation,
+        grant: { $0 == 0x20_000 && $1 == 65_550 && $2 })
+    }
+    let pending = prepare()!
+    let done = pending.complete(
+      cookie: 19, written: 3_012,
+      receiveHeader: NetReceiveHeader(
+        flags: 1, gsoType: 1, headerBytes: 54, segmentBytes: 1_400, bufferCount: 1))!
+    XCTAssertEqual(done.bytes, 3_000)
+    XCTAssertEqual(done.offloads, 1 | 2 | 8)
+    XCTAssertEqual(done.segmentSize, 1_400)
+
+    // The same device report is not translated when the capability or its
+    // checksum prerequisite was never negotiated, nor when mergeable-buffer
+    // evidence appears in this single-buffer negotiation.
+    XCTAssertNil(
+      prepare(checksum: false)?.complete(
+        cookie: 19, written: 3_012,
+        receiveHeader: NetReceiveHeader(flags: 1, gsoType: 1, segmentBytes: 1_400)))
+    XCTAssertNil(
+      prepare(segmentation: NetReceiveSegmentationCapabilities())?.complete(
+        cookie: 19, written: 3_012,
+        receiveHeader: NetReceiveHeader(flags: 1, gsoType: 1, segmentBytes: 1_400)))
+    XCTAssertNil(
+      pending.complete(
+        cookie: 19, written: 3_012,
+        receiveHeader: NetReceiveHeader(
+          flags: 1, gsoType: 1, segmentBytes: 1_400, bufferCount: 2)))
+  }
+
   func testTransmitChecksumRequestBecomesExactVirtioHeaderPlacement() {
     var frame = [UInt8](repeating: 0, count: 54)
     frame[12] = 8

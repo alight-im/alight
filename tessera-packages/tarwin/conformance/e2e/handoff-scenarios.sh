@@ -9,9 +9,9 @@
 #   handoff-scenarios.sh <soc|uefi> <aarch64|rv64> <output directory> [<seconds per boot>]
 #
 # `soc` is tarboot's raw payload chain (aarch64 and rv64). `uefi` is the
-# application chain under EDK II with Secure Boot enforcing; tarboot's
-# platform stand-in exists for aarch64 only, so that is the one UEFI
-# combination this harness starts. The output directory keeps the owner
+# application chain under EDK II with Secure Boot enforcing. aarch64 runs;
+# x64 is an implementation boundary of its own (below), and rv64 has no
+# platform stand-in. The output directory keeps the owner
 # suite's machines, consoles and boot artifacts; its disposable signing
 # identity is destroyed as the owner suite intends.
 #
@@ -42,8 +42,8 @@ case "$arch" in
         exit 3;;
     *) echo "$usage" >&2; exit 2;;
 esac
-if [[ $mode == uefi && $arch != aarch64 ]]; then
-    echo "handoff-scenarios.sh: tarboot's platform stand-in exists for aarch64 only" >&2
+if [[ $mode == uefi && $arch == rv64 ]]; then
+    echo "handoff-scenarios.sh: tarboot's platform stand-in has no rv64 target" >&2
     exit 3
 fi
 mkdir -p "$output"

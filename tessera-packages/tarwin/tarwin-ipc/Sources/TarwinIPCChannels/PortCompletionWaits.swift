@@ -103,9 +103,9 @@ public enum PortCompletionWaitResult: Equatable {
 /// call. Cost of every call follows the threads whose pairing changes, never
 /// the number of ports, operations or waiters recorded.
 public struct PortCompletionWaits: ~Copyable {
-  private let works: UnsafeMutableBufferPointer<PortCompletionWorkSlot>
-  private let waiters: UnsafeMutableBufferPointer<PortCompletionWaiterSlot>
-  private let ports: UnsafeMutableBufferPointer<PortCompletionPortSlot>
+  private let works: IPCPinnedSlab<PortCompletionWorkSlot>
+  private let waiters: IPCPinnedSlab<PortCompletionWaiterSlot>
+  private let ports: IPCPinnedSlab<PortCompletionPortSlot>
   private var freeWork = -1
   private var freeWaiter = -1
   private var freePort = -1
@@ -113,26 +113,34 @@ public struct PortCompletionWaits: ~Copyable {
   public private(set) var waiterCount = 0
   public private(set) var portCount = 0
 
+  // Invariant: the three buffers are pinned storage that outlive this table
+  // and are never touched outside it; each element is already initialized by
+  // the caller as the slot type of its buffer.
   public init?(
     works: UnsafeMutableBufferPointer<PortCompletionWorkSlot>,
     waiters: UnsafeMutableBufferPointer<PortCompletionWaiterSlot>,
     ports: UnsafeMutableBufferPointer<PortCompletionPortSlot>
   ) {
-    guard works.count != 0, waiters.count != 0, ports.count != 0 else { return nil }
-    self.works = works
-    self.waiters = waiters
-    self.ports = ports
-    for index in works.indices {
-      works[index] = PortCompletionWorkSlot()
-      works[index].nextFree = index + 1 == works.count ? -1 : index + 1
+    let worksBased = unsafe works.baseAddress != nil
+    let waitersBased = unsafe waiters.baseAddress != nil
+    let portsBased = unsafe ports.baseAddress != nil
+    guard works.count != 0, waiters.count != 0, ports.count != 0,
+      worksBased, waitersBased, portsBased
+    else { return nil }
+    unsafe self.works = IPCPinnedSlab(works)
+    unsafe self.waiters = IPCPinnedSlab(waiters)
+    unsafe self.ports = IPCPinnedSlab(ports)
+    for index in self.works.indices {
+      self.works[index] = PortCompletionWorkSlot()
+      self.works[index].nextFree = index + 1 == self.works.count ? -1 : index + 1
     }
-    for index in waiters.indices {
-      waiters[index] = PortCompletionWaiterSlot()
-      waiters[index].nextFree = index + 1 == waiters.count ? -1 : index + 1
+    for index in self.waiters.indices {
+      self.waiters[index] = PortCompletionWaiterSlot()
+      self.waiters[index].nextFree = index + 1 == self.waiters.count ? -1 : index + 1
     }
-    for index in ports.indices {
-      ports[index] = PortCompletionPortSlot()
-      ports[index].nextFree = index + 1 == ports.count ? -1 : index + 1
+    for index in self.ports.indices {
+      self.ports[index] = PortCompletionPortSlot()
+      self.ports[index].nextFree = index + 1 == self.ports.count ? -1 : index + 1
     }
     freeWork = 0
     freeWaiter = 0

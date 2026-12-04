@@ -594,14 +594,9 @@ tarboot_uefi() {  # <architecture> <configuration>
         "$directory/tree/tarboot/"
     find "$directory/tree/tarboot" -name '*.sh' -exec chmod +x {} +
     if [[ $arch == x64 && $configuration == secure-uefi ]]; then
-        # tarboot offers its QEMU platform stand-in for aarch64 only, since
-        # its emulated x64 processors never pass section 5.1. The end-to-end
-        # chain can run on the host processor through KVM, where one may. Add
-        # the x64 target to the copy of its own build script and admit that
-        # target in the copy of the runner. Both replacements are exact, so a
-        # changed owner script stops the harness rather than being patched in
-        # the wrong place; the stand-in source and compile line remain its own.
-        bash "$here/extend-x64-platform-standin.sh" "$directory/tree/tarboot"
+        # QEMU's emulated x64 processors never pass section 5.1, but the
+        # end-to-end chain can run on the host processor through KVM, where
+        # one may. tarboot's own unchanged stand-in builds for x64.
         secure+=(TARBOOT_PLATFORM_STANDIN=1)
     fi
     echo "$arch $configuration: building and booting tarboot's UEFI application"

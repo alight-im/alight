@@ -66,17 +66,21 @@ public enum QueuedServiceWaitServe: Equatable {
 /// thread leaves the scheduler. A thread blocks in at most one call, so it is
 /// the waiter of at most one entry.
 public struct QueuedServiceWaits: ~Copyable {
-  private let slots: UnsafeMutableBufferPointer<QueuedServiceWaitSlot>
+  private let slots: IPCPinnedSlab<QueuedServiceWaitSlot>
   private var freeHead = -1
   /// Blocked callers recorded, received or not.
   public private(set) var count = 0
 
+  // Invariant: `slots` is pinned storage that outlives this table and is
+  // never touched outside it; each element is already initialized by the
+  // caller as a `QueuedServiceWaitSlot`.
   public init?(slots: UnsafeMutableBufferPointer<QueuedServiceWaitSlot>) {
-    guard slots.count != 0, slots.baseAddress != nil else { return nil }
-    self.slots = slots
-    for index in slots.indices {
-      slots[index] = QueuedServiceWaitSlot()
-      slots[index].nextFree = index + 1 == slots.count ? -1 : index + 1
+    let hasBase = unsafe slots.baseAddress != nil
+    guard slots.count != 0, hasBase else { return nil }
+    unsafe self.slots = IPCPinnedSlab(slots)
+    for index in self.slots.indices {
+      self.slots[index] = QueuedServiceWaitSlot()
+      self.slots[index].nextFree = index + 1 == self.slots.count ? -1 : index + 1
     }
     freeHead = 0
   }
