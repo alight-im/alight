@@ -64,10 +64,12 @@ private func revocationList(serials: [(role: UInt8, serial: [UInt8])] = []) -> [
 /// requires, the storage driver of this device, and the system root.
 private func bootSetArchive(
   slot: String, securityVersion: UInt64, systemRoot: Digest256, driver: String = "drivers/nvme",
+  debugImage: Bool = false,
   kernel: [UInt8] = (0..<4000).map { UInt8(truncatingIfNeeded: $0 &* 7) }
 ) -> [UInt8] {
+  let flags = debugImage ? "\"debug\"" : ""
   let configuration =
-    "{\"flags\":[],\"kernelOptions\":[],\"securityVersion\":\(securityVersion),\"slot\":\"\(slot)\"}"
+    "{\"flags\":[\(flags)],\"kernelOptions\":[],\"securityVersion\":\(securityVersion),\"slot\":\"\(slot)\"}"
   return try! packBootSetArchive([
     BootSetMember(path: "kernel", bytes: kernel),
     BootSetMember(path: "boot.json", bytes: Array(configuration.utf8)),
@@ -221,6 +223,25 @@ struct Device {
           securityVersion: device.fixture.decoded.securityVersion,
           systemRoot: device.fixture.targetRoot, slot: .b,
           kernel: device.fixture.decoded.kernelDigest))
+  }
+
+  @Test func theAuthorityReportsTheSignedDebugImageFact() {
+    var device = Device()
+    device.fixture.bootSet = bootSetArchive(
+      slot: "B", securityVersion: device.fixture.decoded.securityVersion,
+      systemRoot: device.fixture.targetRoot, debugImage: true)
+    device.sign(with: release)
+
+    let claims = device.withAuthority { authority in
+      device.fixture.bootSet.withUnsafeBytes { archive in
+        device.fixture.bootSetSignature.withUnsafeBytes {
+          authority.authenticateBootSet(BootSetObjects(archive: archive, signature: $0))
+        }
+      }
+    }
+    #expect(claims?.debugImage == true)
+    // This train defines no kernel command options, so the signed word is empty.
+    #expect(claims?.kernelOptions == 0)
   }
 
   @Test func aManifestNamingAnotherKernelThanItsBootSetCarriesIsRefused() {

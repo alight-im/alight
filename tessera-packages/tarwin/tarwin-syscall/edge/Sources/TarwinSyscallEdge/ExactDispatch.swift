@@ -93,7 +93,9 @@ public func dispatchExactCall<P: CallProvider, O: CallObserver>(
     unsafe observer.callEntered(number: number, words: words)
     let result = unsafe provider.invoke(number: number, words: words)
     unsafe observer.callExited(number: number, words: words, result: result)
-    if number == TarwinCall.processExit && result.status == 0 { return .stopCaller }
+    if (number == TarwinCall.processExit || number == TarwinCall.threadExit)
+      && result.status == 0
+    { return .stopCaller }
     return .returned(result)
   }
 }

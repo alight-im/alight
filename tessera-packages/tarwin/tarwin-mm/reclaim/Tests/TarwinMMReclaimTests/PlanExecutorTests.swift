@@ -1,0 +1,98 @@
+import TarwinMMReclaim
+import Testing
+
+private func availability(
+  purge: UInt64 = 0, evict: UInt64 = 0, compress: UInt64 = 0, swap: UInt64 = 0,
+  swapEnabled: Bool = true
+) -> ReclaimAvailability {
+  return ReclaimAvailability(
+    purgeVolatile: RungState(candidates: purge),
+    evictCleanFile: RungState(candidates: evict),
+    compressAnonymous: RungState(candidates: compress),
+    swapCompressed: RungState(candidates: swap),
+    swapEnabled: swapEnabled)
+}
+
+@Test func executorWalksThePlanInLadderOrderAndStopsAtGoal() {
+  let plan = planReclaimPass(
+    goal: 8, availability: availability(purge: 4, evict: 4, compress: 10, swap: 10))
+  var calls: [(ReclaimRung, UInt64)] = []
+  let outcome = executePlan(plan: plan) { rung, pages in
+    calls.append((rung, pages))
+    return pages
+  }
+  // Purging and clean-file eviction cover the goal exactly; the higher-cost
+  // rungs are never invoked for memory the pass does not owe.
+  #expect(calls.count == 2)
+  #expect(calls[0].0 == .purgeVolatile)
+  #expect(calls[0].1 == 4)
+  #expect(calls[1].0 == .evictCleanFile)
+  #expect(calls[1].1 == 4)
+  #expect(outcome.purged == 4)
+  #expect(outcome.evicted == 4)
+  #expect(outcome.compressed == 0)
+  #expect(outcome.swapped == 0)
+  #expect(outcome.produced == 8)
+}
+
+@Test func executorDoesNotReplanInsideAPass() {
+  let plan = planReclaimPass(
+    goal: 10, availability: availability(purge: 6, evict: 6, compress: 6))
+  var calls: [(ReclaimRung, UInt64)] = []
+  let outcome = executePlan(plan: plan) { rung, pages in
+    calls.append((rung, pages))
+    // Purge underproduces because its pages are pinned. The pass still asks
+    // eviction only for the plan's assignment: inherited debt belongs to the
+    // next pass's fresh availability snapshot, not improvisation under lock.
+    return rung == .purgeVolatile ? 1 : pages
+  }
+  #expect(calls.count == 2)
+  #expect(calls[0].0 == .purgeVolatile)
+  #expect(calls[0].1 == 6)
+  #expect(calls[1].0 == .evictCleanFile)
+  #expect(calls[1].1 == 4)
+  #expect(outcome.produced == 5)
+}
+
+@Test func executorClampsAMechanismThatOverreports() {
+  let plan = planReclaimPass(goal: 3, availability: availability(compress: 3))
+  let outcome = executePlan(plan: plan) { _, _ in 100 }
+  // Overreporting is a mechanism defect; the pass's accounting never lets it
+  // overshoot the bounded assignment the rest of the pressure thread relies on.
+  #expect(outcome.compressed == 3)
+  #expect(outcome.produced == 3)
+}
+
+@Test func executorCostIsTheFixedPlanNotReclaimHistory() {
+  var plan = planReclaimPass(
+    goal: 4, availability: availability(purge: 1, evict: 1, compress: 1, swap: 1))
+  var probes = 0
+  _ = executePlan(plan: plan) { _, _ in
+    probes += 1
+    return 0
+  }
+  #expect(probes == 4)
+  // A fifth assignment cannot exist: fixed inline storage is part of the
+  // bounded-memory contract.
+  plan.assign(rung: .purgeVolatile, pages: 1)
+  #expect(plan.count == 4)
+}
+
+@Test func purgeSweepCoversOnlyExistingVolatilePages() {
+  #expect(purgeSweepPages(assigned: 10, volatileCandidates: 4) == 4)
+  #expect(purgeSweepPages(assigned: 3, volatileCandidates: 4) == 3)
+  #expect(purgeSweepPages(assigned: 0, volatileCandidates: 4) == 0)
+}
+
+@Test func compressionBatchOrdersColdestThenFrozen() {
+  let warmFrozen = CompressionOrder(age: 20, frozen: true)
+  let coldUnfrozen = CompressionOrder(age: 10, frozen: false)
+  let coldFrozen = CompressionOrder(age: 10, frozen: true)
+  // Colder memory compresses first even when the warmer page is frozen.
+  #expect(compressesBefore(coldUnfrozen, warmFrozen))
+  #expect(!compressesBefore(warmFrozen, coldUnfrozen))
+  // At equal coldness, section 11.1's frozen-first rule decides.
+  #expect(compressesBefore(coldFrozen, coldUnfrozen))
+  #expect(!compressesBefore(coldUnfrozen, coldFrozen))
+  #expect(!compressesBefore(coldFrozen, coldFrozen))
+}

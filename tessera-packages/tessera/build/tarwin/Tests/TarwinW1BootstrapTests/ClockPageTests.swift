@@ -24,8 +24,27 @@ import Testing
     other.insert(virtual: va, physical: 0x800000, write: true, execute: false),
     let wrong = other.finish(), let clock = SystemClocks(frequency: 1, counter: 0)
   else { Issue.record("wrong host"); return }
-  let refused = mapping.startMapped(in: wrong, clock: clock, bytes: buffer) == nil
+  let refused = mapping.startMapped(
+    in: wrong, clock: clock, clockResource: 77, powerResource: 88, bytes: buffer) == nil
   #expect(refused && buffer.allSatisfy { $0 == 0xa7 })
+}
+
+@Test func clockPageUpdatesOnlyThroughTheirResource() {
+  let page = 16384
+  let memory = UnsafeMutableRawBufferPointer.allocate(byteCount: 4 * page, alignment: page)
+  let buffer = UnsafeMutableRawBufferPointer.allocate(byteCount: page, alignment: page)
+  defer { memory.deallocate(); buffer.deallocate() }
+  guard var kernel = ArmKernelTranslation(backing: memory, physical: 0x100000, layout: .guarded),
+    let mapping = W1ClockReservation(
+      physical: 0x200000, kernelVA: 0xffff800000000000, host: &kernel),
+    let root = kernel.finish(), let clock = SystemClocks(frequency: 1, counter: 0),
+    var published = mapping.startMapped(
+      in: root, clock: clock, clockResource: 77, powerResource: 88, bytes: buffer)
+  else { Issue.record("clock publisher"); return }
+  #expect(!published.update(.stepUTC(10), counter: 0, authorizedBy: 88))
+  #expect(published.update(.stepUTC(10), counter: 0, authorizedBy: 77))
+  #expect(!published.update(.suspend, counter: 0, authorizedBy: 77))
+  #expect(published.update(.suspend, counter: 0, authorizedBy: 88))
 }
 
 @Test func matchingUninstalledHostCannotStartTheClockPublisher() {
@@ -35,6 +54,6 @@ import Testing
     let reservation = W1ClockReservation(physical: 0x200000, kernelVA: 0xffff800000000000, host: &kernel),
     let root = kernel.finish(), let clock = SystemClocks(frequency: 1, counter: 0)
   else { Issue.record("clock mapping"); return }
-  let refused = reservation.start(in: root, clock: clock) == nil
+  let refused = reservation.start(in: root, clock: clock, clockResource: 77, powerResource: 88) == nil
   #expect(refused)
 }

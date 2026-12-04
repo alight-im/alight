@@ -34,19 +34,25 @@ public struct W1ClockReservation: ~Copyable {
   /// Only under the matching active, pinned host root. Never publish
   /// through a temporary boot identity mapping which may later disappear.
   @unsafe public consuming func start(
-    in host: borrowing ArmFinishedKernelRoot, clock: SystemClocks
+    in host: borrowing ArmFinishedKernelRoot, clock: SystemClocks,
+    clockResource: UInt64, powerResource: UInt64
   ) -> W1ClockPage? {
     guard host.physical == hostRoot, host.layout == layout,
       host.permitsLocalWrite(virtual: kernelVA, physical: physical),
       let p = UnsafeMutableRawPointer(bitPattern: UInt(kernelVA)) else { return nil }
-    return startMapped(in: host, clock: clock, bytes: .init(start: p, count: 16384))
+    return startMapped(
+      in: host, clock: clock, clockResource: clockResource, powerResource: powerResource,
+      bytes: .init(start: p, count: 16384))
   }
 
   consuming func startMapped(
-    in host: borrowing ArmFinishedKernelRoot, clock: SystemClocks, bytes: UnsafeMutableRawBufferPointer
+    in host: borrowing ArmFinishedKernelRoot, clock: SystemClocks,
+    clockResource: UInt64, powerResource: UInt64, bytes: UnsafeMutableRawBufferPointer
   ) -> W1ClockPage? {
     guard host.physical == hostRoot, host.layout == layout, bytes.count == 16384,
-      let clocks = PublishedClocks(freshPage: bytes, clock: clock) else { return nil }
+      let clocks = PublishedClocks(
+        freshPage: bytes, clock: clock, clockResource: clockResource, powerResource: powerResource)
+    else { return nil }
     return W1ClockPage(mapping: consume self, clocks: consume clocks)
   }
 }
@@ -56,7 +62,7 @@ public struct W1ClockPage: ~Copyable {
   let mapping: W1ClockReservation
   fileprivate var clocks: PublishedClocks
   public var snapshot: SystemClocks? { clocks.snapshot }
-  public mutating func update(_ change: ClockUpdate, counter: UInt64) -> Bool {
-    clocks.update(change, counter: counter)
+  public mutating func update(_ change: ClockUpdate, counter: UInt64, authorizedBy resource: UInt64) -> Bool {
+    clocks.update(change, counter: counter, authorizedBy: resource)
   }
 }

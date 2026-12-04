@@ -1,0 +1,365 @@
+import TarwinIPC
+
+/// One slot of the boot service table. The kernel never shares it with
+/// users; all mutable fields change only inside `BootServiceTable`, whose
+/// caller serializes every operation. A slot can sit on three hash chains
+/// at once — by name, by endpoint and by process — so it carries one
+/// prev/next pair for each, plus the bucket index of every chain it is on,
+/// which makes withdrawal constant time with no scan.
+public struct BootServiceSlot {
+  /// Bumped each time the slot is reused, so a token of a withdrawn or
+  /// overwritten registration can never match a later one.
+  var generation: UInt32 = 1
+  var active = false
+  /// The kernel object identifiers of the service's process and of the
+  /// bootstrap channel end the kernel wrote its startup message through.
+  /// Both are nonzero while the registration is active.
+  var process: UInt64 = 0
+  var endpoint: UInt64 = 0
+  var nameLength = 0
+  var name = InlineArray<64, UInt8>(repeating: 0)
+  // Chain links, -1 ends a chain. The head of each chain lives in the
+  // matching bucket array the owner supplies at initialization.
+  var nameBucket = -1, namePrevious = -1, nameNext = -1
+  var endpointBucket = -1, endpointPrevious = -1, endpointNext = -1
+  var processBucket = -1, processPrevious = -1, processNext = -1
+  var nextFree = -1
+
+  public init() {}
+}
+
+/// What one active registration says, copied out under the caller's
+/// serialization. The token is how a later withdrawal proves it is removing
+/// the registration it means, never a reused slot.
+public struct BootServiceRegistration: Equatable {
+  public let token: UInt64
+  public let process: UInt64
+  public let endpoint: UInt64
+
+  public init(token: UInt64, process: UInt64, endpoint: UInt64) {
+    self.token = token
+    self.process = process
+    self.endpoint = endpoint
+  }
+}
+
+public enum BootServiceRegisterOutcome: Equatable {
+  case registered(BootServiceRegistration)
+  case invalidName
+  case duplicate
+  case noSpace
+}
+
+/// The kernel's registry of the services it starts itself (Tarwin section
+/// 6.1): a bounded table in fixed storage the composition pins at boot.
+/// Registration happens once per service as its process is created;
+/// discovery is a lookup by exact name when the kernel composes a startup
+/// message whose entries reference another early service, and a reverse
+/// lookup by endpoint or process when one of them dies before init took
+/// over — the boot chain treats either as a failed boot, but the table
+/// still comes back exact so a debug boot can report which service it was.
+///
+/// Every operation is constant time in the number of unrelated services:
+/// a slot comes from the free chain, a name or object identifier walks one
+/// hash chain, withdrawal unchains through the embedded prev/next pairs,
+/// and nothing scans the slots. The table has no lock of its own; the
+/// caller serializes it like the other IPC tables, in the channels' lock
+/// domain or the boot CPU's single-threaded composition.
+@safe
+public struct BootServiceTable {
+  private let slots: IPCPinnedSlab<BootServiceSlot>
+  /// Head-of-chain buckets, one per slot, for each of the three chains.
+  private let nameBuckets: UnsafeMutableBufferPointer<Int32>
+  private let endpointBuckets: UnsafeMutableBufferPointer<Int32>
+  private let processBuckets: UnsafeMutableBufferPointer<Int32>
+  private var freeHead = -1
+  /// Registrations live now; the table's ceiling is the slot count.
+  public private(set) var count = 0
+
+  /// The three bucket arrays are storage of exactly the slot count each,
+  /// pinned for the table's life. Nil when the sizes disagree or there is
+  /// no slot.
+  // Invariant: The caller's promise above, taken once; after initialization
+  // every bucket word belongs to the table.
+  @_semantics("tarwin.context.any")
+  public init?(
+    slots storage: UnsafeMutableBufferPointer<BootServiceSlot>,
+    nameBuckets: UnsafeMutableBufferPointer<Int32>,
+    endpointBuckets: UnsafeMutableBufferPointer<Int32>,
+    processBuckets: UnsafeMutableBufferPointer<Int32>
+  ) {
+    guard storage.count > 0, storage.count < 1 << 16,
+      nameBuckets.count == storage.count,
+      endpointBuckets.count == storage.count,
+      processBuckets.count == storage.count
+    else { return nil }
+    self.slots = unsafe IPCPinnedSlab(storage)
+    unsafe self.nameBuckets = nameBuckets
+    unsafe self.endpointBuckets = endpointBuckets
+    unsafe self.processBuckets = processBuckets
+    for index in nameBuckets.indices {
+      unsafe nameBuckets[index] = -1
+      endpointBuckets[index] = -1
+      processBuckets[index] = -1
+    }
+    for index in storage.indices {
+      unsafe storage[index].nextFree = index + 1 < storage.count ? index + 1 : -1
+    }
+    freeHead = 0
+  }
+
+  public var capacity: Int {
+    @_semantics("tarwin.context.any") get { slots.count }
+  }
+
+  // Invariant: the modulus is the nonzero slot count, so the reduction is
+  // a bucket of each array.
+  @inline(__always)
+  private func bucket(ofKoid koid: UInt64) -> Int {
+    var mix = koid &* 0x9e37_79b9_7f4a_7c15
+    mix ^= mix >> 29
+    mix = mix &* 0xbf58_476d_1ce4_e5b9
+    mix ^= mix >> 32
+    return Int(mix % UInt64(slots.count))
+  }
+
+  @inline(__always)
+  private func bucket(ofHash hash: UInt64) -> Int {
+    Int((hash ^ (hash >> 32)) % UInt64(slots.count))
+  }
+
+  /// Whether the registered name of slot `index` is exactly `query`,
+  /// compared in full. Reads go through the slab's own indexed accessor, so
+  /// no pointer into the inline storage ever escapes.
+  @inline(__always)
+  private func nameMatches(_ index: Int, _ query: UnsafeRawBufferPointer) -> Bool {
+    guard slots[index].nameLength == query.count else { return false }
+    var difference: UInt8 = 0
+    for byte in 0..<query.count {
+      difference |= unsafe slots[index].name[byte] ^ query[byte]
+    }
+    return difference == 0
+  }
+
+  @inline(__always)
+  private func token(of index: Int) -> UInt64 {
+    UInt64(slots[index].generation) << 32 | UInt64(index + 1)
+  }
+
+  /// Register `name` for a service whose process object is `process` and
+  /// whose bootstrap peer end is `endpoint`. Once per name: a duplicate is
+  /// refused even if the first registration was meanwhile withdrawn,
+  /// because a boot service is wired once and a restarted one is wired by
+  /// init through channels it already holds, never through this table.
+  // Invariant: every index written into a chain or the free chain is a slot
+  // of the slab: it came from this table's own free chain or buckets.
+  @_semantics("tarwin.context.any")
+  public mutating func register(
+    name: UnsafeRawBufferPointer, process: UInt64, endpoint: UInt64
+  ) -> BootServiceRegisterOutcome {
+    guard BootServiceName.valid(name), process != 0, endpoint != 0 else {
+      return .invalidName
+    }
+    let hash = BootServiceName.hash(name)
+    let nameBucket = bucket(ofHash: hash)
+    var cursor = unsafe Int(nameBuckets[nameBucket])
+    while cursor >= 0 {
+      let slot = slots[cursor]
+      if slot.active, nameMatches(cursor, name) {
+        return .duplicate
+      }
+      cursor = slot.nameNext
+    }
+    guard freeHead >= 0 else { return .noSpace }
+    let index = freeHead
+    freeHead = slots[index].nextFree
+
+    slots[index].generation &+= 1
+    if slots[index].generation == 0 { slots[index].generation = 1 }
+    slots[index].active = true
+    slots[index].process = process
+    slots[index].endpoint = endpoint
+    slots[index].nameLength = name.count
+    for byte in 0..<64 {
+      slots[index].name[byte] = unsafe byte < name.count ? name[byte] : 0
+    }
+    slots[index].nextFree = -1
+
+    // Head-insert into the three chains.
+    let nameHead = unsafe Int(nameBuckets[nameBucket])
+    slots[index].nameBucket = nameBucket
+    slots[index].namePrevious = -1
+    slots[index].nameNext = nameHead
+    if nameHead >= 0 { slots[nameHead].namePrevious = index }
+    unsafe nameBuckets[nameBucket] = Int32(index)
+
+    let endpointChain = bucket(ofKoid: endpoint)
+    let endpointHead = unsafe Int(endpointBuckets[endpointChain])
+    slots[index].endpointBucket = endpointChain
+    slots[index].endpointPrevious = -1
+    slots[index].endpointNext = endpointHead
+    if endpointHead >= 0 { slots[endpointHead].endpointPrevious = index }
+    unsafe endpointBuckets[endpointChain] = Int32(index)
+
+    let processChain = bucket(ofKoid: process)
+    let processHead = unsafe Int(processBuckets[processChain])
+    slots[index].processBucket = processChain
+    slots[index].processPrevious = -1
+    slots[index].processNext = processHead
+    if processHead >= 0 { slots[processHead].processPrevious = index }
+    unsafe processBuckets[processChain] = Int32(index)
+
+    count += 1
+    return .registered(
+      BootServiceRegistration(token: token(of: index), process: process, endpoint: endpoint))
+  }
+
+  /// The registration of exactly `name`, or nil. Constant time in the
+  /// number of unrelated services: one hash, one chain walk among the
+  /// names that share its bucket, byte comparison only inside it.
+  @_semantics("tarwin.context.any")
+  public func lookup(name: UnsafeRawBufferPointer) -> BootServiceRegistration? {
+    guard BootServiceName.valid(name) else { return nil }
+    var cursor = unsafe Int(nameBuckets[bucket(ofHash: BootServiceName.hash(name))])
+    while cursor >= 0 {
+      let slot = slots[cursor]
+      if slot.active, nameMatches(cursor, name) {
+        return BootServiceRegistration(
+          token: token(of: cursor), process: slot.process, endpoint: slot.endpoint)
+      }
+      cursor = slot.nameNext
+    }
+    return nil
+  }
+
+  /// The registration whose bootstrap peer end is `endpoint`, or nil.
+  @_semantics("tarwin.context.any")
+  public func lookupEndpoint(_ endpoint: UInt64) -> BootServiceRegistration? {
+    guard endpoint != 0 else { return nil }
+    var cursor = unsafe Int(endpointBuckets[bucket(ofKoid: endpoint)])
+    while cursor >= 0 {
+      let slot = slots[cursor]
+      if slot.active, slot.endpoint == endpoint {
+        return BootServiceRegistration(
+          token: token(of: cursor), process: slot.process, endpoint: slot.endpoint)
+      }
+      cursor = slot.endpointNext
+    }
+    return nil
+  }
+
+  /// The registration whose process is `process`, or nil.
+  @_semantics("tarwin.context.any")
+  public func lookupProcess(_ process: UInt64) -> BootServiceRegistration? {
+    guard process != 0 else { return nil }
+    var cursor = unsafe Int(processBuckets[bucket(ofKoid: process)])
+    while cursor >= 0 {
+      let slot = slots[cursor]
+      if slot.active, slot.process == process {
+        return BootServiceRegistration(
+          token: token(of: cursor), process: slot.process, endpoint: slot.endpoint)
+      }
+      cursor = slot.processNext
+    }
+    return nil
+  }
+
+  /// Mark the registration `token` names as consumed: its bootstrap peer
+  /// end has been handed to whoever the boot wiring named for it (init, in
+  /// the one wirings a boot chain uses), so the kernel no longer holds it
+  /// and the endpoint reverse lookup must never return it again. The
+  /// registration itself stays live — the service's process is still
+  /// registered — and the consumption is exactly once: a second consume of
+  /// the same registration, or of any registration whose endpoint was
+  /// consumed already, answers false. This is what keeps one bootstrap peer
+  /// end from ever being written into two startup messages.
+  @_semantics("tarwin.context.any")
+  @discardableResult
+  public mutating func consumeEndpoint(token: UInt64) -> Bool {
+    let low = token & 0xffff_ffff
+    guard low >= 1, low <= UInt64(slots.count) else { return false }
+    let index = Int(low - 1)
+    let generation = UInt32(token >> 32)
+    let slot = slots[index]
+    guard slot.active, slot.generation == generation, slot.endpoint != 0 else { return false }
+
+    if slot.endpointPrevious >= 0 {
+      slots[slot.endpointPrevious].endpointNext = slot.endpointNext
+    } else {
+      unsafe endpointBuckets[slot.endpointBucket] = Int32(slot.endpointNext)
+    }
+    if slot.endpointNext >= 0 {
+      slots[slot.endpointNext].endpointPrevious = slot.endpointPrevious
+    }
+    slots[index].endpointBucket = -1
+    slots[index].endpointPrevious = -1
+    slots[index].endpointNext = -1
+    slots[index].endpoint = 0
+    return true
+  }
+
+  /// Withdraw the registration `token` names; true when it was live. The
+  /// slot returns to the free chain, every chain drops it in constant time
+  /// through the embedded pairs, and no later lookup or withdrawal can
+  /// return it again.
+  @_semantics("tarwin.context.any")
+  @discardableResult
+  public mutating func withdraw(token: UInt64) -> Bool {
+    let low = token & 0xffff_ffff
+    guard low >= 1, low <= UInt64(slots.count) else { return false }
+    let index = Int(low - 1)
+    let generation = UInt32(token >> 32)
+    let slot = slots[index]
+    guard slot.active, slot.generation == generation else { return false }
+
+    // Unchain from each of the three buckets through the embedded pairs.
+    // Written out per chain: the kernel profile keeps this file free of key
+    // paths, and the three blocks are six lines each.
+    if slot.namePrevious >= 0 {
+      slots[slot.namePrevious].nameNext = slot.nameNext
+    } else {
+      unsafe nameBuckets[slot.nameBucket] = Int32(slot.nameNext)
+    }
+    if slot.nameNext >= 0 {
+      slots[slot.nameNext].namePrevious = slot.namePrevious
+    }
+    // The endpoint chain may already have been dropped by consumeEndpoint;
+    // its bucket is -1 then and there is nothing to unchain.
+    if slot.endpointBucket >= 0 {
+      if slot.endpointPrevious >= 0 {
+        slots[slot.endpointPrevious].endpointNext = slot.endpointNext
+      } else {
+        unsafe endpointBuckets[slot.endpointBucket] = Int32(slot.endpointNext)
+      }
+      if slot.endpointNext >= 0 {
+        slots[slot.endpointNext].endpointPrevious = slot.endpointPrevious
+      }
+    }
+    if slot.processPrevious >= 0 {
+      slots[slot.processPrevious].processNext = slot.processNext
+    } else {
+      unsafe processBuckets[slot.processBucket] = Int32(slot.processNext)
+    }
+    if slot.processNext >= 0 {
+      slots[slot.processNext].processPrevious = slot.processPrevious
+    }
+
+    slots[index].nameBucket = -1
+    slots[index].namePrevious = -1
+    slots[index].nameNext = -1
+    slots[index].endpointBucket = -1
+    slots[index].endpointPrevious = -1
+    slots[index].endpointNext = -1
+    slots[index].processBucket = -1
+    slots[index].processPrevious = -1
+    slots[index].processNext = -1
+    slots[index].active = false
+    slots[index].process = 0
+    slots[index].endpoint = 0
+    slots[index].nameLength = 0
+    slots[index].nextFree = freeHead
+    freeHead = index
+    count -= 1
+    return true
+  }
+}

@@ -158,7 +158,7 @@ struct SoftRebootMemoryTests {
     let info = try #require(
       softRebootBootInfo(
         carried: carried, producer: train(26, 11, 1), slot: .b, bootSetSize: 0x8123,
-        handoff: handoff))
+        handoff: handoff, debugImage: false))
     for offset in 0..<4096 { handoff.block[offset] = bootInfoByte(info, offset: UInt64(offset)) }
 
     let mapOffset = Int(layout.mapAddress - reservedRange.base)

@@ -170,7 +170,7 @@ final class I2CDescriptionTests: XCTestCase {
     let bus = Self.serialBus("\\_SB.I2C0", address: 0x48, hertz: 1_000_000, vendor: [9, 9, 9])
     let pins = Self.gpio("GPO1", pins: [7, 300], flags: 0x09, vendor: [1, 2])
     let decoded = acpiResources(
-      Self.serialBus("\\_SB.SPI0", address: 1, hertz: 1, type: 2) + bus
+      Self.serialBus("\\_SB.CSI0", address: 1, hertz: 1, type: 4) + bus
         + Self.gpio("\\_SB.GPO1", pins: [1], flags: 0, connection: 1) + pins + Self.end)
     XCTAssertEqual(
       decoded?.resources,

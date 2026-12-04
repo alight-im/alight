@@ -219,7 +219,7 @@ public struct HostedSoftRebootPlatform<
   public mutating func resumeProcesses() -> Bool { lifecycle.resumeProcesses() }
   public mutating func resumeDevices() -> Bool { devices.resumeDevices() }
 
-  public mutating func prepareHandoff(bootSet: UnsafeRawBufferPointer) -> SoftRebootHandoff? {
+  public mutating func prepareHandoff(bootSet: UnsafeRawBufferPointer, options: UInt64) -> SoftRebootHandoff? {
     guard let admitted, let whole = memory.bytes(reserved),
       let oldMap = memory.bytes(
         PhysicalExtent(base: carried.mapAddress, length: carried.mapCount * 32))
@@ -236,7 +236,7 @@ public struct HostedSoftRebootPlatform<
     return composeSoftRebootHandoff(
       reserved: whole, layout: layout, oldMap: UnsafeRawBufferPointer(oldMap),
       oldCount: carried.mapCount, kernel: placed.physical, released: ownImage,
-      kernelVirtual: placed.virtualBase, pageSize: pageSize, options: carried.options,
+      kernelVirtual: placed.virtualBase, pageSize: pageSize, options: options,
       logAddress: carried.logAddress, logSize: measurements.logUsed, entropy: entropy)
   }
 

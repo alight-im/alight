@@ -18,14 +18,23 @@ public struct BootSetClaims: Equatable, Sendable {
   /// the verifier reads the archive's members (`PlatformTrainAuthority` does). A train whose
   /// manifest names another kernel is refused.
   public let kernel: Digest256?
+  /// The kernel command options the boot set's authenticated configuration
+  /// requests and its signature allows (Appendix A.1 offset 200).
+  public let kernelOptions: UInt64
+  /// Whether the boot set's authenticated configuration marks a debug image
+  /// (Appendix A.1 security state bit 1).
+  public let debugImage: Bool
 
   public init(
-    securityVersion: UInt64, systemRoot: Digest256, slot: BootSlot, kernel: Digest256? = nil
+    securityVersion: UInt64, systemRoot: Digest256, slot: BootSlot, kernel: Digest256? = nil,
+    kernelOptions: UInt64 = 0, debugImage: Bool = false
   ) {
     self.securityVersion = securityVersion
     self.systemRoot = systemRoot
     self.slot = slot
     self.kernel = kernel
+    self.kernelOptions = kernelOptions
+    self.debugImage = debugImage
   }
 
   /// Whether these claims are the boot set `manifest` describes, for `slot`.

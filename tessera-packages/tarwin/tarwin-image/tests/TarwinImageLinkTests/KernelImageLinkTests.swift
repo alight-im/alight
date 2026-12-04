@@ -268,6 +268,21 @@ private func loaderAccepts(_ image: [UInt8], _ architecture: KernelImageArchitec
     }
   }
 
+  /// §8.1 rule 4: unwinding does not exist in the kernel, so a kernel image
+  /// carrying unwind tables is not a kernel image. The other boot-set roles
+  /// keep the TVISA unwind inventory.
+  @Test func kernelImagesCarryNoUnwindTables() throws {
+    for section in [".eh_frame", ".eh_frame_hdr"] {
+      var input = StaticLink(architecture: .x64)
+      input.extraSection = (section, 2)
+      input.extraSectionAddress = input.readOnlyAt + UInt64(input.readOnlyBytes)
+      #expect(throws: KernelLinkError.foreignSection(section)) { try link(input) }
+      var system = metadata(.x64)
+      system.role = .systemExecutable
+      _ = try linkKernelImage(input.bytes(), architecture: .x64, metadata: system)
+    }
+  }
+
   /// §13.14: with landing pads required, a code pointer in relocated data is
   /// admitted only where an indirect branch may land.
   @Test(arguments: architectures)

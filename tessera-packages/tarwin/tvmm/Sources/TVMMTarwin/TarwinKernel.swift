@@ -103,6 +103,10 @@ public enum TvmmTarwinX64Boot {
   public static var firmwareTables: GuestAperture { .init(base: 0xe_0000, length: 0x2_0000) }
   static var handoff: GuestAperture { .init(base: 0x10_0000, length: 0x2000) }
   static var entryTables: GuestAperture { .init(base: 0x10_2000, length: 0x4_0000) }
+  /// The TCG event log occupies the second half of the firmware extent.
+  public static var eventLog: GuestAperture {
+    .init(base: firmwareTables.base + firmwareTables.length / 2, length: firmwareTables.length / 2)
+  }
 
   /// The image `TvmmDirectBootInstaller` installs. `acpi` are tables
   /// composed for `firmwareTables.base`; `reserved` are machine extents
@@ -112,9 +116,15 @@ public enum TvmmTarwinX64Boot {
     kernel file: [UInt8], bootSet: [UInt8], acpi: [UInt8], ram: GuestAperture,
     reserved: [GuestAperture], train: TarwinTrainVersion = .current,
     entropy: TvmmTarwinBootEntropy
-  ) -> (image: TvmmDeviceTreeBootImage, kernel: TvmmTarwinKernel)? {
+  ) -> (
+    image: TvmmDeviceTreeBootImage, kernel: TvmmTarwinKernel, eventLog: [UInt8],
+    measurements: [TvmmBootMeasurement]
+  )? {
+    let measured = TvmmTarwinBootMeasurements.measured(bootSet: bootSet)
     guard ram.base == 0, !bootSet.isEmpty, !acpi.isEmpty,
-      UInt64(acpi.count) <= firmwareTables.length,
+      UInt64(acpi.count) <= firmwareTables.length / 2,
+      let logBytes = TvmmTcgEventLog.compose(measured.events),
+      UInt64(logBytes.count) <= eventLog.length,
       let bytes = TvmmTarwinKernelLoader.extent(file: file, architecture: .x64)
     else { return nil }
     let setBase = entryTables.base + entryTables.length
@@ -144,17 +154,27 @@ public enum TvmmTarwinX64Boot {
     template.entropy6 = entropy.seed[6]
     template.entropy7 = entropy.seed[7]
     template.kernelVirtual = kernel.virtualBase
+    template.logAddress = eventLog.base
+    template.logSize = UInt64(logBytes.count)
+    // The firmware extent's complete contents: ACPI in its first half and
+    // the log at the second half's base. Making the log part of the image
+    // keeps direct-boot installation atomic rather than adding a later write
+    // the handoff already names.
+    let logOffset = Int(eventLog.base - firmwareTables.base)
+    var firmwareBytes = [UInt8](repeating: 0, count: logOffset + logBytes.count)
+    firmwareBytes.replaceSubrange(0..<acpi.count, with: acpi)
+    firmwareBytes.replaceSubrange(logOffset..<logOffset + logBytes.count, with: logBytes)
     let image = TvmmDeviceTreeBootImage(
       architecture: .x64, ram: ram,
       kernel: GuestAperture(base: kernel.physicalBase, length: bytes),
       kernelBytes: kernel.bytes, kernelEntry: kernel.entry,
-      deviceTree: firmwareTables, deviceTreeBytes: acpi,
+      deviceTree: firmwareTables, deviceTreeBytes: firmwareBytes,
       bootSet: GuestAperture(base: setBase, length: setLength), bootSetBytes: bootSet,
       handoff: handoff, entryTables: entryTables,
       additionalReservations: reserved.map {
         PhysicalRegion(base: $0.base, length: $0.length, kind: 1, attributes: 0)
       },
       template: template, firmware: .acpi)
-    return (image, kernel)
+    return (image, kernel, logBytes, measured.measurements)
   }
 }

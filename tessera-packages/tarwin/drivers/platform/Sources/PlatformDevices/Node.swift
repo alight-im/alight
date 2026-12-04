@@ -10,6 +10,60 @@ public enum PlatformInterruptTrigger: Equatable, Sendable {
   case edge, level
 }
 
+public enum PlatformSpiWireMode: UInt8, Equatable, Sendable {
+  case fourWire = 0
+  case threeWire = 1
+}
+
+public enum PlatformSpiDevicePolarity: UInt8, Equatable, Sendable {
+  case activeLow = 0
+  case activeHigh = 1
+}
+
+public enum PlatformSpiClockPhase: UInt8, Equatable, Sendable {
+  case first = 0
+  case second = 1
+}
+
+public enum PlatformSpiClockPolarity: UInt8, Equatable, Sendable {
+  case startsLow = 0
+  case startsHigh = 1
+}
+
+public enum PlatformUartEndianness: UInt8, Equatable, Sendable {
+  case little = 0
+  case big = 1
+}
+
+public enum PlatformUartDataBits: UInt8, Equatable, Sendable {
+  case five = 0
+  case six = 1
+  case seven = 2
+  case eight = 3
+  case nine = 4
+}
+
+public enum PlatformUartStopBits: UInt8, Equatable, Sendable {
+  case none = 0
+  case one = 1
+  case oneAndOneHalf = 2
+  case two = 3
+}
+
+public enum PlatformUartFlowControl: UInt8, Equatable, Sendable {
+  case none = 0
+  case hardware = 1
+  case xonXoff = 2
+}
+
+public enum PlatformUartParity: UInt8, Equatable, Sendable {
+  case none = 0
+  case even = 1
+  case odd = 2
+  case mark = 3
+  case space = 4
+}
+
 /// A resource the firmware assigns to a platform device.
 public enum PlatformResource: Equatable, Sendable {
   /// A register block in physical address space.
@@ -26,6 +80,21 @@ public enum PlatformResource: Equatable, Sendable {
   /// (an ACPI namespace path or a device-tree path), the address the device
   /// answers at, and the fastest clock it accepts.
   case i2c(controller: String, address: UInt16, tenBit: Bool, hertz: UInt32)
+  /// The device's place on a SPI bus: the firmware path of the controller,
+  /// the chip select it answers on, and the wire mode, signaling and fastest
+  /// clock firmware describes.
+  case spi(
+    controller: String, chipSelect: UInt16, wireMode: PlatformSpiWireMode,
+    devicePolarity: PlatformSpiDevicePolarity, dataBits: UInt8,
+    clockPhase: PlatformSpiClockPhase, clockPolarity: PlatformSpiClockPolarity,
+    hertz: UInt32)
+  /// The device's place behind a UART controller: the controller's firmware
+  /// path and the line settings firmware says the device expects.
+  case uart(
+    controller: String, endianness: PlatformUartEndianness, dataBits: PlatformUartDataBits,
+    stopBits: PlatformUartStopBits, flowControl: PlatformUartFlowControl,
+    parity: PlatformUartParity, linesEnabled: UInt8, receiveFIFOBytes: UInt16,
+    transmitFIFOBytes: UInt16, baudRate: UInt32)
   /// An interrupt that arrives as a pin of a GPIO controller (ACPI `GpioInt`);
   /// `controller` is the controller's namespace path.
   case gpioInterrupt(

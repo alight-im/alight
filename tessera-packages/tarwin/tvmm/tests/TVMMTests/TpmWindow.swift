@@ -251,6 +251,17 @@ private func extend(_ window: TvmmTpmWindow, _ index: UInt8, _ digest: [UInt8]) 
   let noise = [UInt8](repeating: 0x5a, count: 5000)
   #expect(TvmmTarwinBootMeasurements.of(bootSet: noise) == [TvmmBootMeasurement(pcr: 8, measuring: noise)])
 
+  // The log entries use tarboot's event labels and the same digests, so a
+  // verifier replays exactly what the machine's TPM holds.
+  let tcg = TvmmTarwinBootMeasurements.tcgMeasurements(bootSet: first)
+  #expect(tcg.count == 2)
+  #expect(tcg[0].pcr == 8 && tcg[0].digest == measured[0].digest)
+  #expect(tcg[0].event == Array("Tarwin boot set".utf8))
+  #expect(tcg[1].pcr == 9 && tcg[1].digest == measured[1].digest)
+  #expect(tcg[1].event == Array("Tarwin boot configuration".utf8))
+  let composedLog = try #require(TvmmTcgEventLog.compose(tcg))
+  #expect(TvmmTarwinBootMeasurements.tcgEventLogByteCount(bootSet: first) == composedLog.count)
+
   // In a machine's TPM they are what tarboot's own measurements give.
   let tpm = try window()
   #expect(tpm.startAndMeasure(measured))

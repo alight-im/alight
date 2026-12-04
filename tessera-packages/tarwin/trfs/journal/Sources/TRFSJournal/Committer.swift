@@ -113,8 +113,16 @@ public struct TRFSJournalCommitter<M: TRFSJournalMedia> {
   /// sectors themselves are not written as contents; the metadata that names
   /// this lease is what makes them committed allocation.
   public mutating func reserveExtent(sectors count: UInt64) -> TRFSJournalExtentLease? {
-    guard !fenced, let lease = sectors.allocateExtent(sectors: count, mount: mount) else {
-      _ = fail(sectors.transactionActive ? .invalidInput : .transactionInactive)
+    guard !fenced else {
+      _ = fail(.fenced)
+      return nil
+    }
+    guard sectors.transactionActive else {
+      _ = fail(.transactionInactive)
+      return nil
+    }
+    guard let lease = sectors.allocateExtent(sectors: count, mount: mount) else {
+      _ = fail(count == 0 || count > media.sectors ? .invalidInput : .volumeFull)
       return nil
     }
     return lease

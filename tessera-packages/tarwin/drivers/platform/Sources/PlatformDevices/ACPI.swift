@@ -151,22 +151,65 @@ public func acpiResources(_ template: [UInt8]) -> (resources: [PlatformResource]
           }
         }
       case 0x8e:
-        // A serial bus connection; only I2C (type 1) is described.
+        // A serial bus connection. Vendor bytes, when present, count in the
+        // type-specific length and sit before the controller name; they are
+        // opaque to the driver and skipped.
         guard length >= 9 else { return nil }
         let specific = Int(little(body + 7, 2))
         guard 9 + specific <= length else { return nil }
-        if template[body + 2] == 1 {
+        let controller = source(body + 9 + specific, body + length)
+        let typeData = body + 9
+        switch template[body + 2] {
+        case 1:  // I2C
           guard specific >= 6 else { return nil }
           let tenBit = template[body + 4] & 1 != 0
-          let address = little(body + 13, 2)
-          if address <= (tenBit ? 0x3ff : 0x7f),
-            let controller = source(body + 9 + specific, body + length)
-          {
+          let address = little(typeData + 4, 2)
+          if address <= (tenBit ? 0x3ff : 0x7f), let controller {
             add(
               .i2c(
                 controller: controller, address: UInt16(address), tenBit: tenBit,
-                hertz: UInt32(little(body + 9, 4))))
+                hertz: UInt32(little(typeData, 4))))
           }
+        case 2:  // SPI
+          guard specific >= 9 else { return nil }
+          let flags = little(body + 4, 2)
+          let dataBits = template[typeData + 4]
+          let chipSelect = little(typeData + 7, 2)
+          let hertz = little(typeData, 4)
+          // A signaling value the bus cannot carry describes nothing, the
+          // way an out-of-range I2C address does.
+          if let wireMode = PlatformSpiWireMode(rawValue: UInt8(flags & 1)),
+            let devicePolarity = PlatformSpiDevicePolarity(rawValue: UInt8(flags >> 1 & 1)),
+            let clockPhase = PlatformSpiClockPhase(rawValue: template[typeData + 5]),
+            let clockPolarity = PlatformSpiClockPolarity(rawValue: template[typeData + 6]),
+            dataBits >= 4, dataBits <= 32, hertz != 0, let controller
+          {
+            add(
+              .spi(
+                controller: controller, chipSelect: UInt16(chipSelect), wireMode: wireMode,
+                devicePolarity: devicePolarity, dataBits: dataBits, clockPhase: clockPhase,
+                clockPolarity: clockPolarity, hertz: UInt32(hertz)))
+          }
+        case 3:  // UART
+          guard specific >= 10 else { return nil }
+          let flags = little(body + 4, 2)
+          if let flowControl = PlatformUartFlowControl(rawValue: UInt8(flags & 3)),
+            let stopBits = PlatformUartStopBits(rawValue: UInt8(flags >> 2 & 3)),
+            let dataBits = PlatformUartDataBits(rawValue: UInt8(flags >> 4 & 7)),
+            let endianness = PlatformUartEndianness(rawValue: UInt8(flags >> 7 & 1)),
+            let parity = PlatformUartParity(rawValue: template[typeData + 8]),
+            let controller
+          {
+            add(
+              .uart(
+                controller: controller, endianness: endianness, dataBits: dataBits,
+                stopBits: stopBits, flowControl: flowControl, parity: parity,
+                linesEnabled: template[typeData + 9],
+                receiveFIFOBytes: UInt16(little(typeData + 4, 2)),
+                transmitFIFOBytes: UInt16(little(typeData + 6, 2)),
+                baudRate: UInt32(little(typeData, 4))))
+          }
+        default: break
         }
       default: break
       }

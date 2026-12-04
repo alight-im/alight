@@ -1,0 +1,144 @@
+import TarwinABI
+
+public enum EarlyBootOutcome: Equatable {
+  /// The service's channel pair exists, its child end is the process's
+  /// initial handle, its startup message with every wired entry is the one
+  /// message the channel carries, and the service is registered. The
+  /// composition may now start the process's main thread.
+  case ready
+  /// The kernel's channel machinery could not make the pair.
+  case noSpace
+  /// The child end could not be installed as the process's initial handle.
+  case installFailed
+  /// The wiring did not validate, or this service's startup entries could
+  /// not be resolved: an object the composition does not have, a service
+  /// that was never registered or whose peer end was already consumed.
+  /// Nothing was written; consumed nothing.
+  case unwired
+  /// The startup message itself was refused by the write plan.
+  case writeFailed
+}
+
+/// The channel machinery one early process's startup needs, beyond what
+/// `StartupWriteTransport` already abstracts: making the pair, naming the
+/// ends for the registry and giving the child end to the suspended process.
+/// Every handle the write carries is minted by the kernel itself at boot —
+/// the resources of section 9.4, the root node, the jobs, the channel ends —
+/// so the authority question the write plan asks is trivially true here and
+/// the composition answers it with a closure that says so; the mechanism is
+/// shared with the Launcher's privileged write, where it is not trivial
+/// (decision IP-004).
+public protocol EarlyBootMachine {
+  /// One end of a kernel channel pair, opaque here.
+  associatedtype End
+  /// The write side of one peer end: a lightweight value binding the end,
+  /// through which the write plan orders the privileged startup write.
+  associatedtype Write: StartupWriteTransport
+  /// A fresh channel pair for one early process. Nil when the kernel's
+  /// fixed pools are out — at boot that is a panic-grade failure, reported
+  /// exactly rather than retried.
+  mutating func makePair() -> (child: End, peer: End)?
+  /// The kernel object identifier of an end, for the registry.
+  func koid(of end: End) -> UInt64
+  /// The transport that writes through `peer`.
+  func writer(for peer: End) -> Write
+  /// Give the suspended process its initial and only handle (Tarwin
+  /// section 11.2 step 1). False when the process's table cannot take it;
+  /// the composition then never starts the process and ends it instead,
+  /// which closes whatever it holds.
+  mutating func installInitial(_ child: End, of process: UInt64) -> Bool
+  /// Close a kernel-held end that was never consumed into a startup
+  /// message: the write side of a failed boot attempt, or the peer end of
+  /// a service no other service is wired to hold.
+  mutating func closeKernelEnd(_ end: End)
+}
+
+public enum EarlyServiceBoot {
+
+  /// Start one early service's bootstrap: make its channel pair, install
+  /// the child end as the process's only handle, resolve the wiring's
+  /// startup entries through the registry — the boot-time discovery — and
+  /// write the startup message through the peer end, then register the
+  /// service so the services started after it can wire to it.
+  ///
+  /// The ordering contract, enforced by `BootWiring.startOrder`: every
+  /// service this one's entries reference is already registered when this
+  /// runs. The process is suspended throughout: nothing of this sequence
+  /// is observable to user code until the composition starts the main
+  /// thread, at which point the process's world is exactly the spec's —
+  /// one handle, and on its bootstrap channel one message, the Startup
+  /// message (LibTessera section 11.4).
+  ///
+  /// `process` is the new process's kernel object identifier; `identity`
+  /// is its startup block; `objects` answers the kernel object token of a
+  /// wiring ordinal; `scratch` is encode space of at least
+  /// `48 + 8 * entries` bytes, clobbered only on a write attempt. A
+  /// failure of any step is exact and leaves nothing half-visible: at boot
+  /// it is fatal, but the outcome still names the step so the panic record
+  /// says which service and why.
+  // Invariant: the child end is installed before anything is written and
+  // the registration happens after the write published, so a lookup never
+  // returns a service whose bootstrap channel is not yet carrying its
+  // startup message.
+  @_semantics("tarwin.context.any")
+  public static func start<Machine: EarlyBootMachine>(
+    service: Int,
+    wiring services: UnsafeBufferPointer<BootWiringService>,
+    registry table: inout BootServiceTable,
+    machine: inout Machine,
+    process: UInt64,
+    identity: StartupIdentity,
+    objects: (UInt32) -> UInt64?,
+    scratch: UnsafeMutableRawBufferPointer,
+    tags: UnsafeMutableBufferPointer<UInt32>,
+    handles: UnsafeMutableBufferPointer<UInt64>
+  ) -> EarlyBootOutcome {
+    guard service < services.count, process != 0 else { return .unwired }
+    guard let pair = machine.makePair() else { return .noSpace }
+    guard machine.installInitial(pair.child, of: process) else {
+      machine.closeKernelEnd(pair.peer)
+      return .installFailed
+    }
+
+    let resolution = BootWiringResolution.resolve(
+      service: service, wiring: services, registry: &table, object: objects,
+      tags: tags, handles: handles)
+    let count: Int
+    switch resolution {
+    case .failed:
+      machine.closeKernelEnd(pair.peer)
+      return .unwired
+    case .resolved(let resolved):
+      count = resolved
+    }
+
+    // The startup write. The kernel minted every handle the entries carry,
+    // so the preflight authority answers true for each of them; the plan's
+    // ordering — shape, reserve, preflight, publish — is the same one the
+    // Launcher's privileged write obeys.
+    var writer = machine.writer(for: pair.peer)
+    let outcome = unsafe StartupWritePlan.write(
+      identity: identity,
+      tags: unsafe UnsafeBufferPointer(start: tags.baseAddress, count: count),
+      handles: unsafe UnsafeBufferPointer(start: handles.baseAddress, count: count),
+      scratch: scratch,
+      authority: { _ in true },
+      transport: &writer)
+    guard case .written = outcome else {
+      machine.closeKernelEnd(pair.peer)
+      return .writeFailed
+    }
+
+    switch unsafe table.register(
+      name: unsafe services[service].name, process: process, endpoint: machine.koid(of: pair.peer))
+    {
+    case .registered:
+      return .ready
+    case .invalidName, .duplicate, .noSpace:
+      // The wiring was validated and the order respected, so a registration
+      // failure here means the composition's table is smaller than its
+      // wiring; exact, boot-fatal, and impossible to hide.
+      return .unwired
+    }
+  }
+}

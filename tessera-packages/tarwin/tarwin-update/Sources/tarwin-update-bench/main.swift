@@ -1286,10 +1286,10 @@ for megabytes in [2, 24] {
       else { return false }
       platform.maskInterrupts()
       guard platform.parkSecondaryCPUs(),
-        let handoff = platform.prepareHandoff(bootSet: loaded.archive),
+        let handoff = platform.prepareHandoff(bootSet: loaded.archive, options: 0),
         let info = softRebootBootInfo(
           carried: carried, producer: producer[0], slot: .b, bootSetSize: UInt64(archive.count),
-          handoff: handoff)
+          handoff: handoff, debugImage: false)
       else { return false }
       for offset in 0..<4096 { handoff.block[offset] = bootInfoByte(info, offset: UInt64(offset)) }
       platform.enterKernel(blockAddress: handoff.blockAddress, quiesceStarted: started)
