@@ -259,6 +259,19 @@ measure("service reply (header check + call)", iterations: iterations) { _ in
     try? tessera.serviceReply(Handle(raw: 5), transaction: 77, response: $0)
   }
 }
+// A server loop's steady state: the reply and the next receive are one call.
+var loopBuffer = [UInt8](repeating: 0, count: 4096)
+loopBuffer.withUnsafeMutableBytes {
+  MessageHeader(transactionId: 77, ordinal: 9, flags: .response, version: 1).encode(into: $0)
+}
+measure("service reply and receive (4 KiB buffer, 8 handles)", iterations: iterations) { _ in
+  loopBuffer.withUnsafeMutableBytes { message in
+    requestHandles.withUnsafeMutableBufferPointer {
+      _ = try? tessera.serviceReplyAndReceive(
+        Handle(raw: 5), transaction: 77, message: message, responseBytes: 280, handles: $0)
+    }
+  }
+}
 
 /// Backs the Memory calls of a spawn with one real region, so the stack
 /// area LibTessera initialises exists. Every thread reports terminated.
