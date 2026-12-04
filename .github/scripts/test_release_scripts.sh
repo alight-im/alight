@@ -2990,7 +2990,7 @@ injobs && job != "" && $0 ~ /^      fail-fast:/ {
 END {
     for (i = 1; i <= count; i++) {
         job = jobs[i]
-        printf "%s\001%d\001%s\001%s\001%s\001%s\n", \
+        printf "%s\034%d\034%s\034%s\034%s\034%s\n", \
             job, timeout[job], condition[job], contents[job], \
             continue_error[job], failfast[job]
     }
@@ -3002,7 +3002,7 @@ if [ ! -s "$job_table" ]; then
 fi
 
 job_count=0
-while IFS=$'\001' read -r job_name has_timeout condition contents continue_error fail_fast; do
+while IFS=$'\034' read -r job_name has_timeout condition contents continue_error fail_fast; do
     [ -n "$job_name" ] || continue
     job_count=$((job_count + 1))
     if [ "$has_timeout" != 1 ]; then
@@ -3041,7 +3041,7 @@ while IFS=$'\001' read -r job_name has_timeout condition contents continue_error
 done < "$job_table"
 
 for required in automation-test plan validate-linux build-linux release; do
-    if ! awk -F '\001' -v want="$required" \
+    if ! awk -F '\034' -v want="$required" \
             '$1 == want { found = 1 } END { exit !found }' "$job_table"; then
         structural_error "release.yml declares no $required job"
     fi
