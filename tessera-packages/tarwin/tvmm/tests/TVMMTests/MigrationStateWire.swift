@@ -111,6 +111,11 @@ private func migrationStateNanoseconds() -> UInt64 {
   let cpu0Accepted = receiver.accept(cpu0, apply: apply)
   #expect(cpu0Accepted)
   #expect(applied.count == 1 && receiver.nextSequence == 1)
+  #expect(receiver.acceptedObjectCount == 1)
+  let earlyDeviceAccepted = receiver.accept(
+    stateFrame(3, 1, .device(index: 0, payload: [])), apply: apply)
+  #expect(!earlyDeviceAccepted)
+  #expect(applied.count == 1 && receiver.nextSequence == 1)
   let replayAccepted = receiver.accept(cpu0, apply: apply)
   #expect(!replayAccepted)
   #expect(applied.count == 1)
@@ -153,6 +158,7 @@ private func migrationStateNanoseconds() -> UInt64 {
   let finishAccepted = receiver.accept(stateFrame(3, 4, .finish), apply: apply)
   #expect(finishAccepted)
   #expect(receiver.finished)
+  #expect(receiver.acceptedObjectCount == 5)
   let postFinalAccepted = receiver.accept(stateFrame(3, 5, .finish), apply: apply)
   #expect(!postFinalAccepted)
   #expect(applied.count == 5)
@@ -260,6 +266,135 @@ private func migrationStateNanoseconds() -> UInt64 {
     })
   #expect(!invalidGeometry)
   #expect(emissions == 0)
+}
+
+@Test func migrationStateEmissionResumesAtTheExactUnacceptedObject() throws {
+  let devices: UInt64 = 0b1001
+  var firstEmission: [MigrationStateFrame] = []
+  let interrupted = emitMigrationStateFrames(
+    epoch: 9,
+    firstSequence: 0,
+    cpuCount: 2,
+    requiredDevices: devices,
+    cpuState: { index in [UInt8(index + 30)] },
+    deviceState: { index in index == 0 ? [] : [UInt8(index + 40)] },
+    emit: { frame, _ in
+      guard firstEmission.count < 3 else { return false }
+      firstEmission.append(frame)
+      return true
+    })
+  #expect(!interrupted)
+  #expect(firstEmission.map(\.sequence) == [0, 1, 2])
+  #expect(
+    firstEmission.map(\.content) == [
+      .cpu(index: 0, payload: [30]),
+      .cpu(index: 1, payload: [31]),
+      .device(index: 0, payload: []),
+    ])
+
+  var receiver = try #require(
+    MigrationStateReceiver(epoch: 9, cpuCount: 2, requiredDevices: devices))
+  for frame in firstEmission {
+    #expect(receiver.accept(frame) { _ in true })
+  }
+  #expect(receiver.nextSequence == 3 && !receiver.finished)
+
+  var stateReads: [MigrationStateFrameContent] = []
+  var resumedEmission: [MigrationStateFrame] = []
+  let resumed = emitMigrationStateFramesResuming(
+    epoch: 9,
+    firstSequence: receiver.nextSequence,
+    firstObject: receiver.acceptedObjectCount,
+    cpuCount: 2,
+    requiredDevices: devices,
+    cpuState: { index in
+      stateReads.append(.cpu(index: UInt16(index), payload: []))
+      return [UInt8(index + 30)]
+    },
+    deviceState: { index in
+      stateReads.append(.device(index: UInt16(index), payload: []))
+      return index == 0 ? [] : [UInt8(index + 40)]
+    },
+    emit: { frame, wire in
+      #expect(encodeMigrationStateFrame(frame) == wire)
+      resumedEmission.append(frame)
+      return true
+    })
+
+  #expect(resumed)
+  #expect(stateReads == [.device(index: 3, payload: [])])
+  #expect(resumedEmission.map(\.sequence) == [3, 4])
+  #expect(resumedEmission.map(\.content) == [.device(index: 3, payload: [43]), .finish])
+  for frame in resumedEmission {
+    #expect(receiver.accept(frame) { _ in true })
+  }
+  #expect(receiver.finished)
+
+  // When only the terminal owner remains, the suffix is exactly that frame;
+  // when it too was accepted there is nothing to retransmit.
+  var terminal: [MigrationStateFrame] = []
+  let finishOnly = emitMigrationStateFramesResuming(
+    epoch: 9,
+    firstSequence: 4,
+    firstObject: 4,
+    cpuCount: 2,
+    requiredDevices: devices,
+    cpuState: { _ in nil },
+    deviceState: { _ in nil },
+    emit: { frame, _ in
+      terminal.append(frame)
+      return true
+    })
+  #expect(finishOnly)
+  #expect(terminal.map(\.content) == [.finish])
+  let complete = emitMigrationStateFramesResuming(
+    epoch: 9,
+    firstSequence: 5,
+    firstObject: 5,
+    cpuCount: 2,
+    requiredDevices: devices,
+    cpuState: { _ in nil },
+    deviceState: { _ in nil },
+    emit: { _, _ in false })
+  #expect(complete)
+  let beyondEnd = emitMigrationStateFramesResuming(
+    epoch: 9,
+    firstSequence: 5,
+    firstObject: 6,
+    cpuCount: 2,
+    requiredDevices: devices,
+    cpuState: { _ in [0] },
+    deviceState: { _ in [] },
+    emit: { _, _ in true })
+  #expect(!beyondEnd)
+}
+
+@Test func migrationStateResumeSkipCostDoesNotGrowWithAcceptedPrefix() throws {
+  let devices: UInt64 = 0xffff_ffff_ffff_ffff
+  let positions = [0, 128, 256, 384, 511]
+  func measure(_ firstObject: Int) {
+    let emitted = emitMigrationStateFramesResuming(
+      epoch: 10,
+      firstSequence: UInt64(firstObject),
+      firstObject: firstObject,
+      cpuCount: 512,
+      requiredDevices: devices,
+      cpuState: { _ in [1] },
+      deviceState: { _ in [] },
+      emit: { _, _ in false })
+    #expect(!emitted)
+  }
+  for firstObject in positions { measure(firstObject) }
+  var times: [UInt64] = []
+  for firstObject in positions {
+    let start = migrationStateNanoseconds()
+    for _ in 0..<100 { measure(firstObject) }
+    times.append(migrationStateNanoseconds() - start)
+  }
+  print("migration state resume first-object times (ns per 100): \(times)")
+  let low = times.min() ?? 0
+  let high = times.max() ?? 0
+  #expect(high <= max(low * 3, 5_000_000))
 }
 
 @Test func migrationStateAcceptCostDoesNotGrowWithCoverageHistory() throws {

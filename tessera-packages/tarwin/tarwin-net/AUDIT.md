@@ -473,7 +473,9 @@ addresses and lengths in the owner's words with the fill cursor in the
 handle value, and the §15.2 peer-record writer over an inline address,
 NET-081) and `EndpointGrant` (the object-and-port-credit pair every
 asynchronous endpoint operation holds, generic over its payload with
-the hosted conformances beside their classes, NET-082) and `Pacing`
+the hosted conformances beside their classes, NET-082), `EndpointShutdown`
+(the synchronous stream-shutdown provider over the generic
+`StreamShutdownTarget` boundary, NET-096) and `Pacing`
 (`FlowPacerTable`: rate and next-departure words for the flows the pump
 paces, keyed in owner-supplied storage, NET-084) and `TcpStates`
 (`TcpStateTable`: the pump's last rendered state of each live connection,
