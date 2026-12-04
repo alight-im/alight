@@ -1565,6 +1565,17 @@ run_embedded_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/MonitorWaitPr
 run_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/ProcessorIdentityProbe/run.sh"
 run_embedded_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/ProcessorAdmissionProbe/run.sh" x86_64-unknown-none-elf
 run_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/SpeculationEntryProbe/run.sh"
+# The x64 ACPI system-reset probe completes the terminal-power matrix beside
+# the aarch64 PSCI probe above and the rv64 SBI probe below: checksum-valid
+# RSDP, root-table and FADT discovery, wrong-space refusal, scalar-image
+# inspection and the validated terminal system-I/O port write all execute on
+# QEMU's q35 machine. An accepted reset never returns, so the probe's pass
+# marker immediately before the write plus QEMU's clean -no-reboot exit is
+# the positive machine evidence; absent firmware reset-register evidence is
+# the probe's own bounded NOT RUN boundary. It compiles through its own
+# queue-aware pipeline, so the embedded probe wrapper supplies only the host
+# equipment and Embedded Swift capability verdicts.
+run_embedded_probe qemu-system-x86_64 "$root/tarwin-arch-x64/tests/SystemResetProbe/run.sh" x86_64-unknown-none-elf
 run_probe qemu-system-riscv64 "$root/tarwin-arch-rv64/tests/EntropyProbe/run.sh"
 run_embedded_probe qemu-system-riscv64 "$root/tarwin-arch-rv64/tests/FirmwareIdleProbe/run.sh" riscv64-none-none-eabi
 run_embedded_probe qemu-system-riscv64 "$root/tarwin-power/power-ports/tests/Rv64IdleProbe/run.sh" riscv64-none-none-eabi
