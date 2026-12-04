@@ -115,4 +115,40 @@ final class FunctionTests: XCTestCase {
         UsbAudioFunction.functions(configuration: rig.info.configuration, bytes: bytes).count, 1)
     }
   }
+
+  /// A selector unit in the playback path is walked through, and the
+  /// stream names the pin its terminal is on, with the control selector
+  /// of its revision.
+  func testASelectorInThePathIsNamedWithItsPin() throws {
+    for two in [false, true] {
+      var options = SimulatedHeadset.Options()
+      options.revisionTwo = two
+      options.selector = true
+      let (_, function) = try function(options)
+      let playback = function.streams[0]
+      XCTAssertEqual(playback.kind, .headphones, "\(two)")
+      XCTAssertEqual(playback.control?.unit, 2, "\(two)")
+      XCTAssertEqual(
+        playback.selections,
+        [UsbAudioSelection(unit: 7, pin: 2, control: two ? 1 : 0)], "\(two)")
+      XCTAssertEqual(function.streams[1].selections, [], "\(two)")
+    }
+  }
+
+  /// A clock selector between the terminals and the clock source is
+  /// walked through: the stream's clock is the source behind it, and
+  /// the pin that reaches it is the host's to take. Without the walk
+  /// the stream would have no clock and no rates at all.
+  func testAClockSelectorIsWalkedToTheClockBehindIt() throws {
+    var options = SimulatedHeadset.Options()
+    options.revisionTwo = true
+    options.clockSelector = true
+    let (_, function) = try function(options)
+    XCTAssertEqual(function.streams.count, 2)
+    for stream in function.streams {
+      XCTAssertEqual(stream.clock, 9)
+      XCTAssertTrue(stream.clockSettable)
+      XCTAssertEqual(stream.selections, [UsbAudioSelection(unit: 10, pin: 1, control: 1)])
+    }
+  }
 }

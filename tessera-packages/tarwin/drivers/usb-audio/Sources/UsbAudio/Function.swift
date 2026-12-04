@@ -46,6 +46,23 @@ public struct UsbAudioSetting: Equatable, Sendable {
   public var frameBytes: Int { sample.bytes * Int(channels) }
 }
 
+/// One input a selector unit or clock selector in a stream's path has to
+/// be switched to for the path to carry the stream: the unit and the pin,
+/// counting from one as the control's value does, with the control
+/// selector byte the request carries (none in revision 1, the first in
+/// revision 2). A stream that enters a selector over another pin is not
+/// heard until the host selects the pin its terminal is on.
+public struct UsbAudioSelection: Equatable, Sendable {
+  public let unit: UInt8
+  public let pin: UInt8
+  public let control: UInt8
+  public init(unit: UInt8, pin: UInt8, control: UInt8) {
+    self.unit = unit
+    self.pin = pin
+    self.control = control
+  }
+}
+
 /// The feature unit in a stream's path, and which of its channels have
 /// the controls: channel zero is the master.
 public struct UsbAudioControl: Equatable, Sendable {
@@ -73,6 +90,10 @@ public struct UsbAudioStream: Equatable, Sendable {
   public let connector: UInt8?
   public let settings: [UsbAudioSetting]
   public let control: UsbAudioControl?
+  /// The inputs the selector units and clock selectors on the stream's
+  /// path have to take for the path to carry the stream, in the order
+  /// the path meets them from the stream's end.
+  public let selections: [UsbAudioSelection]
 }
 
 private func le16(_ bytes: [UInt8], _ at: Int) -> UInt32 {
@@ -92,7 +113,9 @@ private enum Entity {
   /// `controls[0]` is the master's, then one per channel.
   case feature(source: UInt8, volume: [Bool], mute: [Bool])
   case unit(sources: [UInt8])
+  case selector(sources: [UInt8])
   case clockSource(settable: Bool)
+  case clockSelector(sources: [UInt8])
   case clockMultiplier(source: UInt8)
 }
 
@@ -292,7 +315,7 @@ public struct UsbAudioFunction: Equatable, Sendable {
             setsRate: !two && (found.classAttributes[data.address] ?? 0) & 1 != 0))
       }
       guard let terminal, let direction, !settings.isEmpty,
-        let path = Self.path(entities, terminal: terminal, direction: direction)
+        let path = Self.path(entities, terminal: terminal, direction: direction, two: two)
       else { continue }
       // Revision 1 says where the channels are at the terminal only.
       if !two, case .inputTerminal(_, let channels, let layout, _, _)? = entities[path.cluster] {
@@ -308,11 +331,13 @@ public struct UsbAudioFunction: Equatable, Sendable {
       var clock: UInt8?
       var settable = false
       var connector: UInt8?
+      var selections = path.selections
       if two {
         // A stream whose clock cannot be found cannot be given a rate.
-        guard let source = Self.clockSource(entities, terminal: terminal) else { continue }
-        clock = source
-        if case .clockSource(true)? = entities[source] { settable = true }
+        guard let clockPath = Self.clockSource(entities, terminal: terminal) else { continue }
+        clock = clockPath.clock
+        selections += clockPath.selections
+        if case .clockSource(true)? = entities[clockPath.clock] { settable = true }
         switch entities[path.far] {
         case .inputTerminal(_, _, _, _, true)?, .outputTerminal(_, _, _, true)?: connector = path.far
         default: break
@@ -322,7 +347,7 @@ public struct UsbAudioFunction: Equatable, Sendable {
         UsbAudioStream(
           interface: number, direction: direction, kind: path.kind, clock: clock,
           clockSettable: settable, connector: connector, settings: settings,
-          control: path.control))
+          control: path.control, selections: selections))
     }
     guard !streams.isEmpty else { return nil }
     self.controlInterface = controlInterface
@@ -380,9 +405,12 @@ public struct UsbAudioFunction: Equatable, Sendable {
       guard size >= 12 else { return nil }
       return (d[3], .outputTerminal(type: le16(d, 4), source: d[7], clock: d[8], connector: d[9] & 0x04 != 0)
       )
-    case (4, _), (5, _):
+    case (4, _):
       guard let sources = sources(count: 4) else { return nil }
       return (d[3], .unit(sources: sources))
+    case (5, _):
+      guard let sources = sources(count: 4) else { return nil }
+      return (d[3], .selector(sources: sources))
     case (6, false):
       guard size >= 7, d[5] >= 1, (size - 7) % Int(d[5]) == 0, size - 7 >= Int(d[5]) else {
         return nil
@@ -414,6 +442,9 @@ public struct UsbAudioFunction: Equatable, Sendable {
       guard size >= 8 else { return nil }
       // bmControls: both bits of the first pair, the frequency may be set.
       return (d[3], .clockSource(settable: d[5] & 3 == 3))
+    case (0x0b, true):
+      guard let sources = sources(count: 4) else { return nil }
+      return (d[3], .clockSelector(sources: sources))
     case (0x0c, true):
       guard size >= 7 else { return nil }
       return (d[3], .clockMultiplier(source: d[4]))
@@ -438,11 +469,15 @@ public struct UsbAudioFunction: Equatable, Sendable {
   }
 
   /// From the stream's USB terminal to the terminal at the other end of
-  /// its path: what kind that is, the feature unit passed on the way, and
-  /// the input terminal that says where the channels are.
-  private static func path(_ entities: [UInt8: Entity], terminal: UInt8, direction: AudioDirection)
-    -> (kind: AudioEndpointKind, control: UsbAudioControl?, cluster: UInt8, far: UInt8)?
-  {
+  /// its path: what kind that is, the feature unit passed on the way, the
+  /// input terminal that says where the channels are, and the inputs the
+  /// selector units on the way have to take.
+  private static func path(
+    _ entities: [UInt8: Entity], terminal: UInt8, direction: AudioDirection, two: Bool
+  ) -> (
+    kind: AudioEndpointKind, control: UsbAudioControl?, cluster: UInt8, far: UInt8,
+    selections: [UsbAudioSelection]
+  )? {
     func control(_ id: UInt8) -> UsbAudioControl? {
       guard case .feature(_, let volume, let mute)? = entities[id] else { return nil }
       func channels(_ has: [Bool]) -> [UInt8] {
@@ -454,21 +489,34 @@ public struct UsbAudioFunction: Equatable, Sendable {
       return found.volumeChannels.isEmpty && found.muteChannels.isEmpty ? nil : found
     }
     // Upstream from `id` to an input terminal `accepts` takes; the first
-    // feature unit met is the one nearest the start.
+    // feature unit met is the one nearest the start. A selector unit's
+    // pin counts from one, and its control selector is the first of
+    // revision 2, none of revision 1.
     var visited: Set<UInt8> = []
-    func upstream(_ id: UInt8, _ accepts: (UInt8, UInt32) -> Bool) -> (UInt8, UInt32, UsbAudioControl?)? {
+    func upstream(_ id: UInt8, _ accepts: (UInt8, UInt32) -> Bool) -> (
+      UInt8, UInt32, UsbAudioControl?, [UsbAudioSelection]
+    )? {
       guard visited.insert(id).inserted, let entity = entities[id] else { return nil }
       switch entity {
-      case .inputTerminal(let type, _, _, _, _): return accepts(id, type) ? (id, type, nil) : nil
+      case .inputTerminal(let type, _, _, _, _): return accepts(id, type) ? (id, type, nil, []) : nil
       case .feature(let source, _, _):
-        guard let (end, type, further) = upstream(source, accepts) else { return nil }
-        return (end, type, control(id) ?? further)
+        guard let (end, type, further, selections) = upstream(source, accepts) else { return nil }
+        return (end, type, control(id) ?? further, selections)
       case .unit(let sources):
         for source in sources {
           if let found = upstream(source, accepts) { return found }
         }
         return nil
-      case .outputTerminal, .clockSource, .clockMultiplier: return nil
+      case .selector(let sources):
+        for (pin, source) in sources.enumerated() {
+          if let (end, type, found, selections) = upstream(source, accepts) {
+            return (
+              end, type, found,
+              [UsbAudioSelection(unit: id, pin: UInt8(pin + 1), control: two ? 1 : 0)] + selections)
+          }
+        }
+        return nil
+      case .outputTerminal, .clockSource, .clockSelector, .clockMultiplier: return nil
       }
     }
     switch direction {
@@ -483,31 +531,59 @@ public struct UsbAudioFunction: Equatable, Sendable {
           continue
         }
         visited = []
-        if let (_, _, control) = upstream(source, { found, _ in found == terminal }) {
-          return (kind(type), control, terminal, id)
+        if let (_, _, control, selections) = upstream(source, { found, _ in found == terminal }) {
+          return (kind(type), control, terminal, id, selections)
         }
       }
       return nil
     case .capture:
       guard case .outputTerminal(let type, let source, _, _)? = entities[terminal], type >> 8 == 1
       else { return nil }
-      guard let (end, type, control) = upstream(source, { _, type in type >> 8 != 1 }) else {
-        return nil
-      }
-      return (kind(type), control, end, end)
+      guard let (end, type, control, selections) = upstream(source, { _, type in type >> 8 != 1 })
+      else { return nil }
+      return (kind(type), control, end, end, selections)
     }
   }
 
-  private static func clockSource(_ entities: [UInt8: Entity], terminal: UInt8) -> UInt8? {
+  /// The clock source the terminal runs on, through whatever multipliers
+  /// and selectors stand between, and the inputs the selectors have to
+  /// take for it to reach the terminal. A clock selector's sources are
+  /// tried in pin order: the first that reaches a clock source is the
+  /// stream's clock, and the host selects that pin.
+  private static func clockSource(_ entities: [UInt8: Entity], terminal: UInt8) -> (
+    clock: UInt8, selections: [UsbAudioSelection]
+  )? {
     var id: UInt8
     switch entities[terminal] {
     case .inputTerminal(_, _, _, let clock?, _)?, .outputTerminal(_, _, let clock?, _)?: id = clock
     default: return nil
     }
+    // The clock source at the end of a chain of multipliers, if there is
+    // one within the depth a loop cannot fit in.
+    func resolve(_ start: UInt8) -> UInt8? {
+      var candidate = start
+      for _ in 0..<8 {
+        switch entities[candidate] {
+        case .clockSource?: return candidate
+        case .clockMultiplier(let upstream)?: candidate = upstream
+        default: return nil
+        }
+      }
+      return nil
+    }
+    var selections: [UsbAudioSelection] = []
     for _ in 0..<8 {
       switch entities[id] {
-      case .clockSource?: return id
+      case .clockSource?: return (id, selections)
       case .clockMultiplier(let source)?: id = source
+      case .clockSelector(let sources)?:
+        // The selector takes the pin of the first source that reaches a
+        // clock; the others are for a clock this stream does not use.
+        guard let pin = sources.firstIndex(where: { resolve($0) != nil }),
+          let source = resolve(sources[pin])
+        else { return nil }
+        selections.append(UsbAudioSelection(unit: id, pin: UInt8(pin + 1), control: 1))
+        id = source
       default: return nil
       }
     }

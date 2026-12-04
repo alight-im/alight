@@ -52,6 +52,17 @@ public final class SimulatedHeadset: SimulatedUsbDevice {
     public var volumeStep: UInt16 = 0x0100
     /// Revision 1: the feature units stall a request for the greatest volume.
     public var hidesVolumeMaximum = false
+    /// The playback path runs through a selector unit (7) whose other
+    /// input is an analog line terminal (8); the USB terminal is its
+    /// second pin, and the device powers up on the first, so the host
+    /// that does not select is not heard.
+    public var selector = false
+    /// Revision 2: the clock reaches the terminals through a clock
+    /// selector (10) of one input, which the host has to take.
+    public var clockSelector = false
+    /// The selectors stall a host that switches their input, as a device
+    /// whose selection cannot be set does.
+    public var refusesSelection = false
     public init() {}
   }
 
@@ -68,6 +79,9 @@ public final class SimulatedHeadset: SimulatedUsbDevice {
   public private(set) var volumes: [UInt16: Int16] = [:]
   public private(set) var mutes: [UInt16: Bool] = [:]
   public private(set) var plugged = true
+  /// The pin each selector unit and clock selector is switched to,
+  /// counting from one; zero is power-up, nothing selected.
+  public private(set) var selections: [UInt8: UInt8] = [:]
   /// The microphone stops sending.
   public var captureSilent = false
 
@@ -122,20 +136,37 @@ public final class SimulatedHeadset: SimulatedUsbDevice {
       for _ in 0..<channels { d.append(each * 3) }
       return d + [0]
     }
+    // The clock entity the terminals name: the source itself, or the
+    // clock selector it stands behind.
+    let clock: UInt8 = options.clockSelector ? 10 : 9
+    // What feeds the playback feature unit: the USB terminal, or the
+    // selector the USB terminal is one input of.
+    let playbackSource: UInt8 = options.selector ? 7 : 1
     var entities: [UInt8] = []
     if two {
       entities += [8, 0x24, 0x0a, 9, 3, options.clockSettable ? 0x07 : 0x05, 0, 0]
-      entities += [17, 0x24, 2, 1, 0x01, 0x01, 0, 9, 2, 3, 0, 0, 0, 0, 0, 0, 0]
-      entities += feature(2, source: 1, channels: 2)
-      entities += [12, 0x24, 3, 3, 0x02, 0x03, 0, 2, 9, options.connector ? 0x04 : 0, 0, 0]
-      entities += [17, 0x24, 2, 4, 0x01, 0x02, 0, 9, 1, 0, 0, 0, 0, 0, 0, 0, 0]
+      if options.clockSelector {
+        entities += [8, 0x24, 0x0b, 10, 1, 9, 3, 0]
+      }
+      entities += [17, 0x24, 2, 1, 0x01, 0x01, 0, clock, 2, 3, 0, 0, 0, 0, 0, 0, 0]
+      if options.selector {
+        entities += [17, 0x24, 2, 8, 0x01, 0x06, 0, clock, 2, 3, 0, 0, 0, 0, 0, 0, 0]
+        entities += [9, 0x24, 5, 7, 2, 8, 1, 3, 0]
+      }
+      entities += feature(2, source: playbackSource, channels: 2)
+      entities += [12, 0x24, 3, 3, 0x02, 0x03, 0, 2, clock, options.connector ? 0x04 : 0, 0, 0]
+      entities += [17, 0x24, 2, 4, 0x01, 0x02, 0, clock, 1, 0, 0, 0, 0, 0, 0, 0, 0]
       entities += feature(5, source: 4, channels: 1)
-      entities += [12, 0x24, 3, 6, 0x01, 0x01, 0, 5, 9, 0, 0, 0]
+      entities += [12, 0x24, 3, 6, 0x01, 0x01, 0, 5, clock, 0, 0, 0]
       let total = 9 + entities.count
       entities = [9, 0x24, 1, 0x00, 0x02, 4, UInt8(total & 0xff), UInt8(total >> 8), 0] + entities
     } else {
       entities += [12, 0x24, 2, 1, 0x01, 0x01, 0, 2, 3, 0, 0, 0]
-      entities += feature(2, source: 1, channels: 2)
+      if options.selector {
+        entities += [12, 0x24, 2, 8, 0x01, 0x06, 0, 2, 3, 0, 0, 0]
+        entities += [8, 0x24, 5, 7, 2, 8, 1, 0]
+      }
+      entities += feature(2, source: playbackSource, channels: 2)
       entities += [9, 0x24, 3, 3, 0x02, 0x03, 0, 2, 0]
       entities += [12, 0x24, 2, 4, 0x01, 0x02, 0, 1, 0, 0, 0, 0]
       entities += feature(5, source: 4, channels: 1)
@@ -228,6 +259,10 @@ public final class SimulatedHeadset: SimulatedUsbDevice {
   private func resetControls() {
     volumes = [:]
     mutes = [:]
+    // Power-up: every selector stands on its first input.
+    selections = [:]
+    if options.selector { selections[7] = 1 }
+    if two, options.clockSelector { selections[10] = 1 }
     guard options.controls else { return }
     let channels: [UInt8: [UInt8]] =
       options.perChannelControls ? [2: [1, 2], 5: [1]] : [2: [0], 5: [0]]
@@ -329,6 +364,32 @@ public final class SimulatedHeadset: SimulatedUsbDevice {
     }
   }
 
+  /// A selector unit or clock selector's input control: one byte, the
+  /// pin counting from one. Revision 1's selector units carry no control
+  /// selector byte; revision 2's controls are the first.
+  private func select(_ setup: SimulatedSetup, _ data: [UInt8], entity: UInt8, pins: UInt8)
+    -> SimulatedResponse
+  {
+    let reads = setup.requestType & 0x80 != 0
+    let control: UInt8 = entity == 7 && !two ? 0 : 1
+    guard setup.value == UInt16(control) << 8 else { return .stall }
+    if reads {
+      guard setup.request == 0x01 else { return .stall }
+      return .data([selections[entity] ?? 1])
+    }
+    guard !options.refusesSelection else { return .stall }
+    guard setup.request == 0x01, data.count == 1 else {
+      noteProtocolError("an input selection that is not one byte")
+      return .stall
+    }
+    guard data[0] >= 1, data[0] <= pins else {
+      noteProtocolError("an input pin the selector does not have: \(data[0])")
+      return .stall
+    }
+    selections[entity] = data[0]
+    return .ack
+  }
+
   private func setRate(_ asked: UInt32) -> SimulatedResponse {
     guard options.rates.contains(asked) else {
       noteProtocolError("a sampling frequency the device does not have: \(asked)")
@@ -347,6 +408,8 @@ public final class SimulatedHeadset: SimulatedUsbDevice {
       let entity = UInt8(setup.index >> 8)
       switch entity {
       case 2, 5: return feature(setup, data)
+      case 7 where options.selector, 10 where two && options.clockSelector:
+        return select(setup, data, entity: entity, pins: entity == 7 ? 2 : 1)
       case 9 where two && setup.value == 0x0100:
         if reads {
           switch setup.request {
@@ -411,8 +474,11 @@ public final class SimulatedHeadset: SimulatedUsbDevice {
     }
     let frames = data.count / frameBytes
     playedFrames += frames
+    // What enters the headphones is the input the selector stands on:
+    // the USB terminal's samples only when it is the one selected.
+    let audible = !options.selector || selections[7] == 2
     if options.keepsSamples {
-      played += data
+      played += audible ? data : [UInt8](repeating: 0, count: data.count)
       packetFrames.append(frames)
     }
     // The device plays at its clock's rate; the host has to keep to it,
