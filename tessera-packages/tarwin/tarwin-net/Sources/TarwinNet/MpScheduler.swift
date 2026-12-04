@@ -232,6 +232,13 @@ public struct MpSendSchedule {
     return (mapping, payload)
   }
 
+  /// Reconstruct the payload view of an assignment this scheduler issued,
+  /// without copying it into pending-service storage. Nil when the chunk
+  /// or its unfreed bytes no longer exist exactly as the mapping says.
+  public func payloadView(for mapping: MpMapping, _ storage: MpScheduleStorage) -> PacketBytes? {
+    stream.payloadView(for: mapping, ring: storage.ring, words: storage.words)
+  }
+
   public func canShortenUnsent(_ mapping: MpMapping, to limit: Int, _ storage: MpScheduleStorage) -> Bool {
     stream.canShortenUnsent(mapping, to: limit, words: storage.words)
   }

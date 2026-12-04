@@ -1878,4 +1878,26 @@ final class MpPipeTests: XCTestCase {
     XCTAssertEqual(second.payload[second.payload.count - 1], replacement[replacement.count - 1])
   }
 
+  func testPipePendingPayloadReconstructsAcrossShortening() {
+    var scheduler = MpPipeScheduler(idsn: 1)
+    XCTAssertTrue(scheduler.addSubflow(1, mss: 1000))
+    let original: [UInt8] = [1, 2, 3, 4]
+    XCTAssertTrue(scheduler.write(original[...]))
+    guard let assigned = scheduler.assignment(subflow: 1, limit: original.count)
+    else { return XCTFail("nothing schedulable") }
+    guard let reconstructed = scheduler.payloadView(for: assigned.mapping)
+    else { return XCTFail("issued payload was not reconstructable") }
+    XCTAssertEqual(reconstructed.count, original.count)
+    for index in original.indices { XCTAssertEqual(reconstructed[index], original[index]) }
+
+    guard let shortened = scheduler.shortenUnsent(assigned.mapping, to: 2),
+      let shortenedPayload = scheduler.payloadView(for: shortened)
+    else { return XCTFail("shortened payload was not reconstructable") }
+    XCTAssertEqual(shortened.payloadBytes, 2)
+    XCTAssertEqual(shortenedPayload.count, 2)
+    XCTAssertEqual(shortenedPayload[0], 1)
+    XCTAssertEqual(shortenedPayload[1], 2)
+    XCTAssertNil(scheduler.payloadView(for: assigned.mapping))
+  }
+
 }

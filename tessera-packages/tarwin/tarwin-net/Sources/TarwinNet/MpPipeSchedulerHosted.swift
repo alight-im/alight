@@ -160,6 +160,13 @@ struct MpPipeScheduler {
       store.storage)
   }
 
+  /// Reconstruct the ring view of one assignment held by pipe service.
+  /// The pending table stores the mapping rather than a pointer; this is
+  /// the checked lending point back into the fixed send memory.
+  func payloadView(for mapping: MpMapping) -> PacketBytes? {
+    core.payloadView(for: mapping, store.storage)
+  }
+
   func canShortenUnsent(_ mapping: MpMapping, to limit: Int) -> Bool {
     core.canShortenUnsent(mapping, to: limit, store.storage)
   }

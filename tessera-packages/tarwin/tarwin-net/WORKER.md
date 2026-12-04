@@ -702,6 +702,32 @@ never leave the fixed storage. With this conversion neither data plane of
 `MpPipe` reaches a growing array wrapper; `MpSendPlane`, `MpReceivePlane`
 and `MpScheduler` remain hosted test bridges in `LegacyArrayForms.swift`.
 
+NET-126 continues the pipe conversion with pending first-transmission
+service state. The old dictionary held a tuple for every subflow whose
+assignment had been consumed from the scheduler but not yet written whole
+into TCP output. `MpPendingTable` replaces it with fixed owner-supplied
+words formatted at pipe creation: one entry per subflow the integrity
+registry can hold, carrying the subflow id, mapping data-sequence position,
+payload length, DATA_FIN bit and installation bit. The table cannot fill
+in correct pipe geometry because service holds at most one entry per live
+subflow and every removal path drops the entry before the id can be reused;
+that bound is now explicit memory rather than lazy dictionary growth.
+
+The entries deliberately do not store payload copies or raw pointers.
+`MpSendStream.payloadView` validates a mapping against the issued chunk
+words and the unfreed ring prefix, then lends the same bytes `schedule`
+originally returned. This is exact lifetime discipline rather than a
+semantic change: a pending assignment cannot already have completed its
+subflow acknowledgment, and even once acknowledged later the both-levels
+rule prevents reuse before data acknowledgment, so service-held bytes are
+stable while their entry exists. Shortening an unpublished assignment now
+rewrites the fixed mapping entry and re-lends the shortened ring view
+instead of slicing a retained pointer. Removal before scheduler failure
+reinjection remains the ordering invariant. `MpPendingStore` is the
+intermediate hosted owner exactly as in NET-122 through NET-125; when the
+pipe layout exists its words become composition owner supply. The checker
+compiles `MpPending` allocation-free for all three targets.
+
 ### Step 3: retire LegacyArrayForms
 
 When no converted consumer reaches it, the file shrinks to the hosted
