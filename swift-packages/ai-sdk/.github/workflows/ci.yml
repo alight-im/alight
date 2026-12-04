@@ -45,6 +45,46 @@ jobs:
       - name: Test
         working-directory: swift-packages/ai-sdk/${{ matrix.package }}
         run: swift test
+      - name: Verify packaged consumption
+        shell: bash
+        working-directory: swift-packages/ai-sdk/${{ matrix.package }}
+        run: |
+          set -euo pipefail
+          root="$PWD"
+          smoke="$(mktemp -d)"
+          trap 'rm -rf "$smoke"' EXIT
+          mkdir -p "$smoke/Sources/Consumer"
+          identity="$(basename "$root")"
+          case "$identity" in
+            ai-core) product=AI; module=AI ;;
+            ai-gateway) product=AIGateway; module=AIGateway ;;
+            anthropic) product=AIAnthropic; module=AIAnthropic ;;
+            openai) product=AIOpenAI; module=AIOpenAI ;;
+            openrouter) product=AIOpenRouter; module=AIOpenRouter ;;
+            *) echo "unknown AI SDK package $identity" >&2; exit 1 ;;
+          esac
+          cat >"$smoke/Package.swift" <<EOF
+          // swift-tools-version: 6.4
+          import PackageDescription
+
+          let package = Package(
+            name: "AISDKDependencySmoke",
+            dependencies: [.package(path: "$root")],
+            targets: [
+              .executableTarget(
+                name: "Consumer",
+                dependencies: [.product(name: "$product", package: "$identity")]
+              ),
+            ],
+            swiftLanguageModes: [.v6]
+          )
+          EOF
+          cat >"$smoke/Sources/Consumer/main.swift" <<EOF
+          import $module
+
+          print("$product dependency smoke passed")
+          EOF
+          swift build --package-path "$smoke"
 
   ios:
     name: iOS ${{ matrix.package }}
@@ -137,3 +177,43 @@ jobs:
       - name: Test
         working-directory: swift-packages/ai-sdk/${{ matrix.package }}
         run: swift test
+      - name: Verify packaged consumption
+        shell: bash
+        working-directory: swift-packages/ai-sdk/${{ matrix.package }}
+        run: |
+          set -euo pipefail
+          root="$PWD"
+          smoke="$(mktemp -d)"
+          trap 'rm -rf "$smoke"' EXIT
+          mkdir -p "$smoke/Sources/Consumer"
+          identity="$(basename "$root")"
+          case "$identity" in
+            ai-core) product=AI; module=AI ;;
+            ai-gateway) product=AIGateway; module=AIGateway ;;
+            anthropic) product=AIAnthropic; module=AIAnthropic ;;
+            openai) product=AIOpenAI; module=AIOpenAI ;;
+            openrouter) product=AIOpenRouter; module=AIOpenRouter ;;
+            *) echo "unknown AI SDK package $identity" >&2; exit 1 ;;
+          esac
+          cat >"$smoke/Package.swift" <<EOF
+          // swift-tools-version: 6.4
+          import PackageDescription
+
+          let package = Package(
+            name: "AISDKDependencySmoke",
+            dependencies: [.package(path: "$root")],
+            targets: [
+              .executableTarget(
+                name: "Consumer",
+                dependencies: [.product(name: "$product", package: "$identity")]
+              ),
+            ],
+            swiftLanguageModes: [.v6]
+          )
+          EOF
+          cat >"$smoke/Sources/Consumer/main.swift" <<EOF
+          import $module
+
+          print("$product dependency smoke passed")
+          EOF
+          swift build --package-path "$smoke"
