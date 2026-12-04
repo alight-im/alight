@@ -93,6 +93,16 @@ public enum AArch64BootOptionalFeatureBit {
   public static let i8mm: UInt64 = 1 << 25
 }
 
+/// x64 optional-feature positions whose evidence the boot loader can encode
+/// as TVISA feature names (decision BO-088).
+public enum X64BootOptionalFeatureBit {
+  /// Evidence for the complete feature set `x64.v4` adds to `x64.v3`: the
+  /// AVX-512 foundation, byte and word, conflict, doubleword and quadword
+  /// and vector-length subsets, with the XSAVE state components of the wide
+  /// vectors.
+  public static let avx512Closure: UInt64 = 1 << 0
+}
+
 /// rv64 optional-feature positions whose evidence the boot loader can encode
 /// as TVISA feature names. The other positions of
 /// `RV64ProcessorAdmission.optionalFeatures` are machine-control facts with no
@@ -144,6 +154,19 @@ private func aarch64FeatureEncodingShape(_ bits: UInt64) -> (bytes: Int, count: 
   return (bytes, count)
 }
 
+private func x64FeatureEncodingShape(_ bits: UInt64) -> (bytes: Int, count: Int) {
+  var bytes = baselineCPUFeatureSetByteCount(ElfMachine.x64)
+  var count = baselineFeatureCount(ElfMachine.x64)
+  if featureBit(bits, X64BootOptionalFeatureBit.avx512Closure) {
+    addFeatureToEncodingShape("avx512bw", bytes: &bytes, count: &count)
+    addFeatureToEncodingShape("avx512cd", bytes: &bytes, count: &count)
+    addFeatureToEncodingShape("avx512dq", bytes: &bytes, count: &count)
+    addFeatureToEncodingShape("avx512f", bytes: &bytes, count: &count)
+    addFeatureToEncodingShape("avx512vl", bytes: &bytes, count: &count)
+  }
+  return (bytes, count)
+}
+
 private func rv64FeatureEncodingShape(_ bits: UInt64) -> (bytes: Int, count: Int) {
   var bytes = baselineCPUFeatureSetByteCount(ElfMachine.rv64)
   var count = baselineFeatureCount(ElfMachine.rv64)
@@ -175,9 +198,7 @@ public func admittedCPUFeatureSetByteCount(
   case ElfMachine.rv64:
     return rv64FeatureEncodingShape(commonOptionalFeatures).bytes
   case ElfMachine.x64:
-    // BO-039: the x64 mandatory snapshot carries no optional-acceleration
-    // evidence, so the architecture baseline is all that can be trusted.
-    return baselineCPUFeatureSetByteCount(machine)
+    return x64FeatureEncodingShape(commonOptionalFeatures).bytes
   default:
     return 0
   }
@@ -279,6 +300,59 @@ private func writeAArch64FeatureSequence(
   return position
 }
 
+private func writeX64FeatureSequence(
+  bits: UInt64, shape: (bytes: Int, count: Int),
+  into output: UnsafeMutableRawBufferPointer
+) -> Int? {
+  output[0] = UInt8(truncatingIfNeeded: shape.count)
+  output[1] = UInt8(truncatingIfNeeded: shape.count >> 8)
+  var position = 2
+  // Canonical TVISA order: the x64.v3 names, with the AVX-512 closure of
+  // x64.v4 inserted exactly where the sorted wire format puts it.
+  guard writeFeatureName("aes", into: output, position: &position) else { return nil }
+  guard writeFeatureName("avx", into: output, position: &position) else { return nil }
+  guard writeFeatureName("avx2", into: output, position: &position) else { return nil }
+  if featureBit(bits, X64BootOptionalFeatureBit.avx512Closure) {
+    guard writeFeatureName("avx512bw", into: output, position: &position) else { return nil }
+  }
+  if featureBit(bits, X64BootOptionalFeatureBit.avx512Closure) {
+    guard writeFeatureName("avx512cd", into: output, position: &position) else { return nil }
+  }
+  if featureBit(bits, X64BootOptionalFeatureBit.avx512Closure) {
+    guard writeFeatureName("avx512dq", into: output, position: &position) else { return nil }
+  }
+  if featureBit(bits, X64BootOptionalFeatureBit.avx512Closure) {
+    guard writeFeatureName("avx512f", into: output, position: &position) else { return nil }
+  }
+  if featureBit(bits, X64BootOptionalFeatureBit.avx512Closure) {
+    guard writeFeatureName("avx512vl", into: output, position: &position) else { return nil }
+  }
+  guard writeFeatureName("bmi1", into: output, position: &position) else { return nil }
+  guard writeFeatureName("bmi2", into: output, position: &position) else { return nil }
+  guard writeFeatureName("cx16", into: output, position: &position) else { return nil }
+  guard writeFeatureName("erms", into: output, position: &position) else { return nil }
+  guard writeFeatureName("f16c", into: output, position: &position) else { return nil }
+  guard writeFeatureName("fma", into: output, position: &position) else { return nil }
+  guard writeFeatureName("ibt", into: output, position: &position) else { return nil }
+  guard writeFeatureName("lahf_sahf", into: output, position: &position) else { return nil }
+  guard writeFeatureName("lzcnt", into: output, position: &position) else { return nil }
+  guard writeFeatureName("movbe", into: output, position: &position) else { return nil }
+  guard writeFeatureName("pclmul", into: output, position: &position) else { return nil }
+  guard writeFeatureName("popcnt", into: output, position: &position) else { return nil }
+  guard writeFeatureName("rdrand", into: output, position: &position) else { return nil }
+  guard writeFeatureName("rdseed", into: output, position: &position) else { return nil }
+  guard writeFeatureName("shstk", into: output, position: &position) else { return nil }
+  guard writeFeatureName("sse3", into: output, position: &position) else { return nil }
+  guard writeFeatureName("sse4_1", into: output, position: &position) else { return nil }
+  guard writeFeatureName("sse4_2", into: output, position: &position) else { return nil }
+  guard writeFeatureName("ssse3", into: output, position: &position) else { return nil }
+  guard writeFeatureName("vaes", into: output, position: &position) else { return nil }
+  guard writeFeatureName("vpclmulqdq", into: output, position: &position) else { return nil }
+  guard writeFeatureName("xsave", into: output, position: &position) else { return nil }
+  guard position == shape.bytes else { return nil }
+  return position
+}
+
 private func writeRV64FeatureSequence(
   bits: UInt64, shape: (bytes: Int, count: Int),
   into output: UnsafeMutableRawBufferPointer
@@ -358,7 +432,7 @@ public func writeAdmittedCPUFeatureSet(
   case ElfMachine.rv64:
     shape = rv64FeatureEncodingShape(bits)
   case ElfMachine.x64:
-    return writeBaselineCPUFeatureSet(machine, into: output)
+    shape = x64FeatureEncodingShape(bits)
   default:
     return nil
   }
@@ -370,6 +444,8 @@ public func writeAdmittedCPUFeatureSet(
     return writeAArch64FeatureSequence(bits: bits, shape: shape, into: output)
   case ElfMachine.rv64:
     return writeRV64FeatureSequence(bits: bits, shape: shape, into: output)
+  case ElfMachine.x64:
+    return writeX64FeatureSequence(bits: bits, shape: shape, into: output)
   default:
     return nil
   }

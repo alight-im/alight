@@ -15,6 +15,7 @@ enum AMLFlow {
 
 final class AMLFrame {
   let id: Int
+  let table: Int
   let integerBytes: Int
   let isMethod: Bool
   var scope: String
@@ -23,8 +24,9 @@ final class AMLFrame {
   var flow = AMLFlow.normal
   var created: [String] = []
   var depth: Int
-  init(id: Int, integerBytes: Int, isMethod: Bool, scope: String, depth: Int) {
+  init(id: Int, table: Int, integerBytes: Int, isMethod: Bool, scope: String, depth: Int) {
     self.id = id
+    self.table = table
     self.integerBytes = integerBytes
     self.isMethod = isMethod
     self.scope = scope
@@ -38,6 +40,19 @@ public final class AMLNamespace {
   let host: any AMLHost
   var tables: [[UInt8]] = []
   var tableIntegerBytes: [Int] = []
+  /// Whether a table whose handle firmware may still hold is in the namespace.
+  var tableActive: [Bool] = []
+  /// Generations distinguish a reused table slot in the private
+  /// `DdbHandle`; pins keep the bytes of a table alive while one of its
+  /// methods is still running, even if that method unloaded the table.
+  var tableGenerations: [UInt64] = []
+  var tablePins: [Int] = []
+  var freeTableSlots: [Int] = []
+  /// The objects each definition block introduced, in the order it
+  /// introduced them. Only objects a block introduces while it is loaded
+  /// belong to it; names a method makes are method temporaries, as they
+  /// already were.
+  var tableObjects: [[String]] = []
   var objects: [String: AMLObject] = [:]
   var childNames: [String: [String]] = [:]
   var steps = 0
@@ -74,7 +89,7 @@ public final class AMLNamespace {
   public func load(table: [UInt8]) -> Result<Void, AMLError> {
     steps = 0
     do throws(AMLError) {
-      try loadBlock(table, scope: "\\", depth: 0, anySignature: false)
+      _ = try loadBlock(table, scope: "\\", depth: 0, anySignature: false)
       return .success(())
     } catch {
       return .failure(error)
@@ -83,7 +98,7 @@ public final class AMLNamespace {
 
   /// Checks a definition block and executes it with `scope` as its root.
   private func loadBlock(_ table: [UInt8], scope: String, depth: Int, anySignature: Bool)
-    throws(AMLError)
+    throws(AMLError) -> Int
   {
     guard table.count >= 36, tables.count < AMLLimits.tables else { throw .notADefinitionBlock }
     let length = Int(amlInteger(table[4..<8]))
@@ -92,27 +107,44 @@ public final class AMLNamespace {
       anySignature || signature == Array("DSDT".utf8) || signature == Array("SSDT".utf8),
       table[0..<length].reduce(UInt8(0), &+) == 0
     else { throw .notADefinitionBlock }
-    tables.append(Array(table[0..<length]))
-    tableIntegerBytes.append(table[8] >= 2 ? 8 : 4)
-    let frame = newFrame(table: tables.count - 1, isMethod: false, scope: scope, depth: depth)
-    var code = AMLCode(table: tables.count - 1, at: 36, end: length)
+    let index: Int
+    if let reused = freeTableSlots.popLast() {
+      index = reused
+      tables[index] = Array(table[0..<length])
+      tableIntegerBytes[index] = table[8] >= 2 ? 8 : 4
+      tableActive[index] = true
+      tableObjects[index] = []
+      tableGenerations[index] = tableGenerations[index] &+ 1
+      if tableGenerations[index] == 0 { tableGenerations[index] = 1 }
+    } else {
+      index = tables.count
+      tables.append(Array(table[0..<length]))
+      tableIntegerBytes.append(table[8] >= 2 ? 8 : 4)
+      tableActive.append(true)
+      tableGenerations.append(1)
+      tablePins.append(0)
+      tableObjects.append([])
+    }
+    let frame = newFrame(table: index, isMethod: false, scope: scope, depth: depth)
+    var code = AMLCode(table: index, at: 36, end: length)
     try run(&code, frame)
+    return index
   }
 
   /// A definition block loaded by firmware itself (`Load`, `LoadTable`),
-  /// charged to the evaluation that asked for it. Whether it loaded.
+  /// charged to the evaluation that asked for it. Its table number when it
+  /// loaded whole.
   private func loadNested(_ table: [UInt8], scope: String, _ frame: AMLFrame) throws(AMLError)
-    -> Bool
+    -> Int?
   {
     guard frame.depth < AMLLimits.callDepth else { throw .limit }
     do throws(AMLError) {
-      try loadBlock(table, scope: scope, depth: frame.depth + 1, anySignature: true)
-      return true
+      return try loadBlock(table, scope: scope, depth: frame.depth + 1, anySignature: true)
     } catch {
       // Running out of budget ends the evaluation; a table that is broken
       // or fails part way is reported to the firmware that loaded it.
       if error == .limit { throw error }
-      return false
+      return nil
     }
   }
 
@@ -171,7 +203,9 @@ public final class AMLNamespace {
   private func newFrame(table: Int, isMethod: Bool, scope: String, depth: Int) -> AMLFrame {
     frames += 1
     let bytes = table < tableIntegerBytes.count ? tableIntegerBytes[table] : 8
-    return AMLFrame(id: frames, integerBytes: bytes, isMethod: isMethod, scope: scope, depth: depth)
+    return AMLFrame(
+      id: frames, table: table, integerBytes: bytes, isMethod: isMethod, scope: scope,
+      depth: depth)
   }
 
   private func define(_ path: String, _ object: AMLObject) {
@@ -185,7 +219,11 @@ public final class AMLNamespace {
       throw .undefined(path)
     }
     guard objects.count < AMLLimits.objects else { throw .limit }
-    if objects[path] == nil, frame.isMethod { frame.created.append(path) }
+    let isNew = objects[path] == nil
+    if isNew, frame.isMethod { frame.created.append(path) }
+    if isNew, !frame.isMethod, tableObjects.indices.contains(frame.table) {
+      tableObjects[frame.table].append(path)
+    }
     define(path, object)
   }
 
@@ -194,6 +232,39 @@ public final class AMLNamespace {
     let segment = String(path.suffix(4))
     childNames[parent]?.removeAll { $0 == segment }
     childNames[path] = nil
+  }
+
+  private func removeTree(_ path: String) {
+    for child in childNames[path] ?? [] { removeTree(amlJoin(path, child)) }
+    remove(path)
+  }
+
+  /// The private value of a `DdbHandle`. Firmware cannot confuse it with
+  /// an integer because it is a distinct AML value, and the generation
+  /// keeps a copied handle stale when its table slot is reused.
+  private func definitionBlockHandle(_ index: Int) -> AMLValue {
+    .definitionBlock(AMLDefinitionBlockHandle(slot: index, generation: tableGenerations[index]))
+  }
+
+  private func releaseTable(_ index: Int) {
+    tables[index] = []
+    tableIntegerBytes[index] = 8
+    tableObjects[index] = []
+    freeTableSlots.append(index)
+  }
+
+  /// Removes every object a dynamically loaded block introduced, together
+  /// with anything later tables put below those objects: a namespace node
+  /// cannot outlive the node above it. The bytes are released at once unless
+  /// a method of the block is still running; its frame holds the last pin.
+  private func unloadDefinitionBlock(_ handle: AMLDefinitionBlockHandle) throws(AMLError) {
+    let index = handle.slot
+    guard tables.indices.contains(index), tableActive[index],
+      tableGenerations[index] == handle.generation
+    else { throw .type }
+    tableActive[index] = false
+    for path in tableObjects[index].reversed() { removeTree(path) }
+    if tablePins[index] == 0 { releaseTable(index) }
   }
 
   private func lookup(_ path: String) -> (path: String, object: AMLObject)? {
@@ -892,7 +963,17 @@ public final class AMLNamespace {
       let frame = newFrame(table: table, isMethod: true, scope: found.path, depth: depth)
       for (index, value) in arguments.prefix(7).enumerated() { frame.arguments[index] = value }
       var code = AMLCode(table: table, at: start, end: end)
-      defer { for name in frame.created.reversed() { remove(name) } }
+      let pinned = tablePins.indices.contains(table)
+      if pinned { tablePins[table] += 1 }
+      defer {
+        for name in frame.created.reversed() { remove(name) }
+        if pinned {
+          tablePins[table] -= 1
+          if tablePins[table] == 0, !tableActive[table], !tables[table].isEmpty {
+            releaseTable(table)
+          }
+        }
+      }
       try run(&code, frame)
       if case .returned(let value) = frame.flow { return value }
       return .uninitialized
@@ -1012,6 +1093,7 @@ public final class AMLNamespace {
     case .string: return 2
     case .buffer: return 3
     case .package: return 4
+    case .definitionBlock: return 15
     }
   }
 
@@ -1480,7 +1562,7 @@ public final class AMLNamespace {
         }
         root = path
       }
-      guard try loadNested(table, scope: root, frame) else { return .integer(0) }
+      guard try loadNested(table, scope: root, frame) != nil else { return .integer(0) }
       if !parameterText.isEmpty {
         guard let named = parseName(parameterText), let path = resolve(named, root) else {
           throw .undefined(String(decoding: parameterText, as: UTF8.self))
@@ -1493,7 +1575,9 @@ public final class AMLNamespace {
       guard let path = resolve(source, frame.scope) else { throw .undefined(text(source)) }
       let block = try blockBytes(path, frame)
       let loaded = try loadNested(block, scope: "\\", frame)
-      let result = loaded ? frame.ones : AMLValue.integer(0)
+      // Load stores a DdbHandle, not an integer success flag. Only failure
+      // is the integer zero ACPI specifies.
+      let result = loaded.map { definitionBlockHandle($0) } ?? .integer(0)
       try write(result, try place(&code, frame), frame, convert: true)
       return result
     case 0x21, 0x22:
@@ -1535,6 +1619,10 @@ public final class AMLNamespace {
     case 0x32:
       throw .fatal
     case 0x33: return .integer(UInt64(steps))
+    case 0x2a:
+      let handle = try term(&code, frame)
+      guard case .definitionBlock(let handle) = handle else { throw .type }
+      try unloadDefinitionBlock(handle)
     case 0x80:
       let path = declared(try name(&code), frame.scope)
       let space = try byte(&code)

@@ -6,6 +6,13 @@
 // bound and object-size bounds, and hardware is reached only through the
 // host, which may refuse any access (decision PD-013).
 
+/// The opaque value of an AML `DdbHandle`. Only the namespace that issued
+/// one can construct it; copying and comparing it is all firmware can do.
+public struct AMLDefinitionBlockHandle: Equatable, Sendable {
+  let slot: Int
+  let generation: UInt64
+}
+
 /// A value an AML object holds or an evaluation returns.
 public indirect enum AMLValue: Equatable, Sendable {
   case uninitialized
@@ -14,6 +21,8 @@ public indirect enum AMLValue: Equatable, Sendable {
   case buffer([UInt8])
   case package([AMLValue])
   case reference(AMLTarget)
+  /// The `DdbHandle` of a definition block firmware loaded with `Load`.
+  case definitionBlock(AMLDefinitionBlockHandle)
 }
 
 /// Something a value can be read from or stored to.
@@ -32,7 +41,7 @@ public enum AMLError: Error, Equatable, Sendable {
   case malformed(at: Int)
   /// A name that is not in the namespace.
   case undefined(String)
-  /// An opcode this interpreter does not carry out (`Unload`).
+  /// An opcode this interpreter does not carry out.
   case unsupported(opcode: UInt16)
   /// The step budget, call depth or an object-size bound was exceeded.
   case limit

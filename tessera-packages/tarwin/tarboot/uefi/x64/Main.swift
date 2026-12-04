@@ -162,8 +162,14 @@ func boot(_ image: UnsafeRawPointer?, _ system: UnsafeRawPointer?) -> UInt {
     let train = LoaderTrainVersion(
       year: applicationTrain.year, month: applicationTrain.month,
       week: applicationTrain.week),
-    let features = arena.bytes(max(baselineCPUFeatureSetByteCount(ElfMachine.x64), 1)),
-    let featureBytes = writeBaselineCPUFeatureSet(ElfMachine.x64, into: features),
+    let features = arena.bytes(max(
+      admittedCPUFeatureSetByteCount(
+        machine: ElfMachine.x64,
+        commonOptionalFeatures: platform.commonOptionalFeatures), 1)),
+    let featureBytes = writeAdmittedCPUFeatureSet(
+      machine: ElfMachine.x64,
+      commonOptionalFeatures: platform.commonOptionalFeatures,
+      into: features),
     let driverName = arena.array(UnsafeRawBufferPointer.self, 1)
   else { return efiUnsupported }
   // The boot driver this machine needs is the one for the storage the

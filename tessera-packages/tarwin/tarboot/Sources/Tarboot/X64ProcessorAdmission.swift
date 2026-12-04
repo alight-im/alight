@@ -16,10 +16,12 @@ public struct X64ProcessorAdmission: Equatable, Sendable {
   /// for the x64 target.
   public let mandatory: Bool
 
-  /// Optional x64 feature bits are zero in this mandatory-admission snapshot.
-  /// LA57, vector, confidential-computing and other optional acceleration
-  /// require separate architecture-owned proof before use; they are never
-  /// inferred from the smaller mandatory CPUID/MSR evidence fixed by BO-021.
+  /// Optional feature evidence. Bit 0 is the complete AVX-512 closure the
+  /// `x64.v4` publication target adds to `x64.v3` (decision BO-088); the
+  /// other positions are zero. LA57, AVX10, APX, AMX, confidential-computing
+  /// and other optional acceleration require separate architecture-owned
+  /// proof before use; they are never inferred from the smaller mandatory
+  /// CPUID/MSR evidence fixed by BO-021.
   public let optionalFeatures: UInt64
 
   // Individual mandatory evidence, retained for diagnostics and for the
@@ -114,10 +116,25 @@ public func admitX64ProcessorEvidence(
   let svmRequired = svm && haveExtendedA && has(raw, 31, (1 << 0) | (1 << 13))
   let virtualization = vmxRequired || svmRequired
 
+  // TVISA x64.v4 (section 30.2) adds the AVX-512 foundation, byte and word,
+  // conflict, doubleword and quadword, and vector-length subsets to x64.v3.
+  // User code can run it only where the XSAVE state components of the wide
+  // vectors exist beside the instructions: leaf 0xd:0 EAX bits 5, 6 and 7
+  // (opmask, ZMM_Hi256 and Hi16_ZMM). Bit 0 of the optional word is this
+  // complete closure and nothing less. AVX10, APX and AMX are not decoded:
+  // their evidence lives in leaves the fixed snapshot does not capture
+  // (decision BO-088).
+  let avx512Closure = haveLeaf7 && haveLeafD
+    && has(raw, 13, (1 << 16) | (1 << 17) | (1 << 28) | (1 << 30) | (1 << 31))
+    && has(raw, 24, 7 << 5)
+
+  var optionalFeatures: UInt64 = 0
+  if avx512Closure { optionalFeatures |= 1 << 0 }
+
   let mandatory = namedBaseline && invariantCounter && deadlineTimer && x2APICAndTSC
     && supervisorMemoryProtections && virtualization
   return X64ProcessorAdmission(
-    mandatory: mandatory, optionalFeatures: 0,
+    mandatory: mandatory, optionalFeatures: optionalFeatures,
     namedBaseline: namedBaseline, shadowStack: shadowStack,
     indirectBranchTracking: indirectBranchTracking,
     vectorCarrylessMultiply: vectorCarrylessMultiply,

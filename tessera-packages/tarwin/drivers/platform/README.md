@@ -49,12 +49,13 @@ instead of being guessed.
 
 `Load` and `LoadTable` add a definition block while firmware runs, from a
 buffer, a field, an operation region or a table the host holds
-(`AMLHost.table`), and tell firmware whether it loaded; a data table region
-reads such a table and refuses writes; bank fields select their bank before
-every access; `Match` compares integers, strings and buffers as ACPICA does.
-Not carried out by the interpreter: `Unload`. A table using it stops loading
-at that point and the failure is reported. `Sleep`, `Stall` and mutexes do
-not wait.
+(`AMLHost.table`), and tell firmware whether it loaded. `Load` stores the
+block's `DdbHandle`; `Unload` removes exactly the objects that block
+introduced, and a stale handle or any other value is a type error rather
+than a reference to another table. A data table region reads such a table
+and refuses writes; bank fields select their bank before every access;
+`Match` compares integers, strings and buffers as ACPICA does. `Sleep`,
+`Stall` and mutexes do not wait.
 
 Fields behind a `Connection` reach their hardware through the host (decision
 PD-092). A field of a `GeneralPurposeIo` region is pins: its bits are the
