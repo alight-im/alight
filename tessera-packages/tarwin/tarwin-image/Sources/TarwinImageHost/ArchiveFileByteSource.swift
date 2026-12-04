@@ -1,5 +1,6 @@
 import Foundation
 import KCore
+import TarwinImageLink
 
 /// A bounded buffered byte source over an immutable artifact file.
 ///
@@ -9,7 +10,7 @@ import KCore
 /// that state rather than reporting evidence over substitute bytes. The file
 /// is an artifact input and is expected to remain stable for the proof, as
 /// every `ByteSource` extent is.
-public final class ArchiveFileByteSource: ByteSource {
+public final class ArchiveFileByteSource: BulkByteSource {
   private static let windowBytes = 64 * 1024
 
   private let handle: FileHandle
@@ -47,6 +48,35 @@ public final class ArchiveFileByteSource: ByteSource {
   }
 
   public func byteCount() -> UInt64 { count }
+
+  /// Copy an authenticated member extent through bounded sequential reads.
+  /// The result is the contiguous storage native-image ELF inspection needs;
+  /// unlike the source itself it is not archive-sized unless that member is.
+  /// A short read is the same artifact failure `byteAt` records rather than
+  /// substitute evidence.
+  public func bytesAt(_ offset: UInt64, count requested: Int) -> [UInt8]? {
+    guard requested >= 0, offset <= count, UInt64(requested) <= count - offset else { return nil }
+    do {
+      try handle.seek(toOffset: offset)
+      position = offset
+      var bytes: [UInt8] = []
+      bytes.reserveCapacity(requested)
+      while bytes.count < requested {
+        let wanted = min(Self.windowBytes, requested - bytes.count)
+        let data = try handle.read(upToCount: wanted) ?? Data()
+        guard !data.isEmpty else {
+          failed = true
+          return nil
+        }
+        bytes.append(contentsOf: data)
+        position += UInt64(data.count)
+      }
+      return bytes
+    } catch {
+      failed = true
+      return nil
+    }
+  }
 
   public func byteAt(_ offset: UInt64) -> UInt8 {
     precondition(offset < count)

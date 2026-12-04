@@ -11,7 +11,7 @@ import TarwinImage
 // policy remain the release pipeline's separate decision, exactly as chain
 // enrollment does for one image.
 
-struct BootSetBytes: ByteSource {
+struct BootSetBytes: BulkByteSource {
   let bytes: UnsafeRawBufferPointer
 
   func byteCount() -> UInt64 { UInt64(bytes.count) }
@@ -20,12 +20,18 @@ struct BootSetBytes: ByteSource {
     precondition(offset < UInt64(bytes.count))
     return bytes[Int(offset)]
   }
+
+  func bytesAt(_ offset: UInt64, count: Int) -> [UInt8]? {
+    guard offset <= UInt64(bytes.count), count >= 0, UInt64(count) <= UInt64(bytes.count) - offset
+    else { return nil }
+    return Array(bytes[Int(offset)..<(Int(offset) + count)])
+  }
 }
 
 /// A value byte source retaining an archive array without copying its bytes.
 /// The in-memory convenience forms and the streamed forms run exactly the
 /// same generic proof over it.
-struct BootSetArrayBytes: ByteSource {
+struct BootSetArrayBytes: BulkByteSource {
   let bytes: [UInt8]
 
   func byteCount() -> UInt64 { UInt64(bytes.count) }
@@ -34,6 +40,26 @@ struct BootSetArrayBytes: ByteSource {
     precondition(offset < UInt64(bytes.count))
     return bytes[Int(offset)]
   }
+
+  func bytesAt(_ offset: UInt64, count: Int) -> [UInt8]? {
+    guard offset <= UInt64(bytes.count), count >= 0, UInt64(count) <= UInt64(bytes.count) - offset
+    else { return nil }
+    return Array(bytes[Int(offset)..<(Int(offset) + count)])
+  }
+}
+
+/// A hosted byte source that can copy a bounded extent in bulk.
+///
+/// `ByteSource` is intentionally byte-addressed so kernel consumers can pin
+/// and inspect storage without allocation. Hosted artifact verification has
+/// the opposite requirement when an already authenticated native-image member
+/// must become the contiguous storage ELF inspection uses: one bulk transfer
+/// avoids a host-call-per-byte pass over a large member while preserving the
+/// same exact bytes and failure evidence.
+public protocol BulkByteSource: ByteSource {
+  /// Copy `count` bytes beginning at `offset`, or return nil when the extent
+  /// is outside the source or cannot be read completely.
+  func bytesAt(_ offset: UInt64, count: Int) -> [UInt8]?
 }
 
 /// Why a boot-set archive cannot be reported as verified.
@@ -95,6 +121,9 @@ func bootSetSourceBytes<S: ByteSource>(
     size <= UInt64(Int.max)
   else { return nil }
   let count = Int(size)
+  if let bulk = source as? any BulkByteSource {
+    return bulk.bytesAt(offset, count: count)
+  }
   return [UInt8](unsafeUninitializedCapacity: count) { buffer, initializedCount in
     for index in 0..<count {
       buffer[index] = source.byteAt(offset + UInt64(index))
