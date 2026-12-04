@@ -24,7 +24,9 @@ KMetal's API and `MTL4Driver` protocols are stated in `kios/KMetal`.
   space and the buffers placed in one (section 22.7; see below).
 - `TarwinKMetalTvGpu`: the `tessera.tvgpu` family backend. It encodes
   MosaicDisplay version 1 commands over the user-mode queue pair of Tarwin.md
-  section 22.8 through the guest driver's transport in `tarwin/drivers/tvgpu`.
+  section 22.8 through the guest driver's transport in `tarwin/drivers/tvgpu`,
+  with the profile's exact uncompressed linear BGRA8 source texture admitted
+  before publication.
 
 Command buffers, pipelines, compute, video sessions and capture are not
 implemented here; buffers exist (below) but no encoder names them yet, and no KMetal family in `kios/KMetal` uses these

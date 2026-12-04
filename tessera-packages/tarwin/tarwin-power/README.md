@@ -721,5 +721,36 @@ an unfinishable rollback is the degraded answer, an accepted shutdown is
 terminal to later calls, and only the Power resource holder reaches the
 plane.
 
-The operation the service has no call for yet (sleep) is the rest of
-spec-audit open question 9.
+- `Power.sleep(power, mode)`: enter suspend-to-idle (`mode` 0) or connected
+  standby (`mode` 1) (§26.1–3, decision PW-117) through bank `0x10970`. The
+  call is synchronous through the deep-idle cycle and answers the outcome in
+  its first word: 0 a wake interrupt, 1 a wake timer, 2 a matching network
+  packet, 3 a power-policy wake, 4 wake-source arming failed, 5 a device
+  refused, 6 the platform refused before any effect, 7 deep idle returned
+  with no latched wake, 8 the rollback or wake-source drain has not
+  finished — the machine is degraded and the composition's machinery
+  completes it outside the call. A live wake lock or wake timer already owed
+  is `Busy`; another transition or the terminal state after shutdown is
+  `BadState`; an unsupported mode or composition is `Unsupported`, never a
+  silent fallback to another sleep mode. The machine requirements of
+  `PowerCallMachine` yield the composition's pinned `SystemSleep` controller,
+  the serialized timer evidence, the live periodic maintenance registration
+  connected standby must prove, and every board operation of
+  `SuspendPlatform`. `powerSleepAdmitted` and `powerSleepFinished` are the
+  composition's exact state-machine and trace points; a recovering cycle is
+  finished through `PowerResourcePolicy.recoverSleep` outside the service
+  call.
+
+`swift test --filter PowerSleepCallTests` runs the transition through the
+real handle tables, resource directory, policy, wake-gate and a three-device
+chain plane: wake sources arm first, devices suspend dependent before
+provider, secondary CPUs park before memory self-refresh preparation and
+boot-CPU deep idle, resume reverses the device order, interrupt and timer
+wakes cross the wire, connected standby proves its live periodic maintenance
+registration, unsupported connected standby touches nothing, a live system
+wake lock blocks admission, refusal rollback is exact and leaves the machine
+running, an unfinishable rollback is the degraded answer, and only the Power
+resource holder reaches the plane. The sleep benchmark in
+`PowerSpaceBenchmarkTests` holds the fixed-plane call level from 16 to 4,096
+table slots. No kernel composition wires its real timer tables, wake-source
+registry or board suspend primitive into the machine requirements yet.

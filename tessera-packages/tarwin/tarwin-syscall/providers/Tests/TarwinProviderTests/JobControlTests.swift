@@ -15,7 +15,7 @@ private final class JobFixture: JobControlContext {
   static let policyAddress: UInt64 = 0x4000
   let source = KoidSource()
   let jobs = UnsafeMutableBufferPointer<JobNode>.allocate(capacity: 6)
-  let members = UnsafeMutableBufferPointer<JobMember>.allocate(capacity: 4)
+  let members: UnsafeMutableBufferPointer<JobMember>
   let cells = UnsafeMutableBufferPointer<HandleCell>.allocate(capacity: 3)
   let slab = UnsafeMutableBufferPointer<UInt8>.allocate(capacity: 6)
   let minted = UnsafeMutablePointer<ObjectHeader>.allocate(capacity: 6)
@@ -30,7 +30,9 @@ private final class JobFixture: JobControlContext {
   var fault = false
   let userRange: Range<UInt64> = 0x4000..<0x4040
 
-  init?(denials: UInt32 = 0, limits: JobLimits = ceiling) {
+  init?(denials: UInt32 = 0, limits: JobLimits = ceiling, memberCapacity: Int = 4) {
+    let members = UnsafeMutableBufferPointer<JobMember>.allocate(capacity: memberCapacity)
+    self.members = members
     jobs.initialize(repeating: JobNode())
     members.initialize(repeating: JobMember())
     slab.initialize(repeating: 0)
@@ -326,7 +328,7 @@ final class JobControlTests: XCTestCase {
     XCTAssertEqual(created.status, 0)
     guard let key = f.childKey(of: created.first) else { return XCTFail() }
     let ids = KoidSource()
-    var member = ObjectHeader(
+    let member = ObjectHeader(
       source: ids, ownerJob: key.id, kind: TarwinKind.process, maximumRights: 0)!
     guard let process = f.tree.attach(member, to: key) else { return XCTFail() }
     XCTAssertEqual(f.tree.returnGate(process), .run)
@@ -335,12 +337,17 @@ final class JobControlTests: XCTestCase {
     XCTAssertEqual(f.tree.returnGate(process), .frozen)
     XCTAssertEqual(f.stops, [process])
     // Freezing is idempotent at the call surface but never turns into a kill.
+    // The repeated call changes no standing, so it must not walk the subtree
+    // or kick its members again.
     XCTAssertEqual(f.invoke(&calls, TarwinCall.jobFreeze, [created.first]).status, 0)
     XCTAssertEqual(f.tree.returnGate(process), .frozen)
+    XCTAssertEqual(f.stops, [process])
 
     XCTAssertEqual(f.invoke(&calls, TarwinCall.jobThaw, [created.first]).status, 0)
     XCTAssertEqual(f.tree.returnGate(process), .run)
-    XCTAssertEqual(f.stops, [process, process, process])
+    XCTAssertEqual(f.stops, [process, process])
+    XCTAssertEqual(f.invoke(&calls, TarwinCall.jobThaw, [created.first]).status, 0)
+    XCTAssertEqual(f.stops, [process, process])
     _ = consume member
   }
 
@@ -352,14 +359,50 @@ final class JobControlTests: XCTestCase {
     XCTAssertEqual(created.status, 0)
     guard let key = f.childKey(of: created.first) else { return XCTFail() }
     let ids = KoidSource()
-    var member = ObjectHeader(
+    let member = ObjectHeader(
       source: ids, ownerJob: key.id, kind: TarwinKind.process, maximumRights: 0)!
     guard let process = f.tree.attach(member, to: key) else { return XCTFail() }
     XCTAssertEqual(f.invoke(&calls, TarwinCall.jobKill, [created.first]).status, 0)
     XCTAssertEqual(f.stops, [process])
     XCTAssertEqual(f.tree.returnGate(process), .terminate)
-    // A second kill is idempotent at the syscall surface: still success.
+    // A second kill is idempotent at the syscall surface: still success, and
+    // because nothing changed it does not walk or kick the subtree again.
     XCTAssertEqual(f.invoke(&calls, TarwinCall.jobKill, [created.first]).status, 0)
+    XCTAssertEqual(f.stops, [process])
     _ = consume member
+  }
+
+  /// A repeated idempotent control call changes nothing, so its cost must not
+  /// grow with the victim job's process population. The first freeze below
+  /// does pay that population once; every repeated call must return without
+  /// adding a kick. This is the scale regression guard for decision JT-004.
+  func testRepeatedFreezeBenchmarkDoesNotWalkMemberPopulation() {
+    var wide = ceiling
+    wide.processes = 1024
+    let f = JobFixture(limits: wide, memberCapacity: 1024)!
+    var calls = JobControlCalls(context: f)
+    f.policy(processes: 1024)
+    let created = f.invoke(&calls, TarwinCall.jobCreate, [f.rootName, JobFixture.policyAddress])
+    XCTAssertEqual(created.status, 0)
+    guard let key = f.childKey(of: created.first) else { return XCTFail() }
+    let ids = KoidSource()
+    var attached = 0
+    for _ in 0..<512 {
+      let member = ObjectHeader(
+        source: ids, ownerJob: key.id, kind: TarwinKind.process, maximumRights: 0)!
+      if f.tree.attach(member, to: key) != nil { attached += 1 }
+      _ = consume member
+    }
+    XCTAssertEqual(attached, 512)
+    XCTAssertEqual(f.invoke(&calls, TarwinCall.jobFreeze, [created.first]).status, 0)
+    XCTAssertEqual(f.stops.count, attached)
+    var failures = 0
+    measure {
+      for _ in 0..<1024 {
+        if f.invoke(&calls, TarwinCall.jobFreeze, [created.first]).status != 0 { failures += 1 }
+      }
+    }
+    XCTAssertEqual(failures, 0)
+    XCTAssertEqual(f.stops.count, attached)
   }
 }

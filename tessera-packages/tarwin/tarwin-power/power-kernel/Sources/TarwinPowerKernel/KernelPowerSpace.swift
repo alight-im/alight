@@ -8,6 +8,7 @@ import TarwinObjectCalls
 import TarwinPower
 import TarwinSync
 import TarwinSyscall
+import TarwinTime
 
 /// How the machine answered a frequency-ceiling change. `applied` means
 /// the cluster governor accepted the ceiling and its actuator accepted the
@@ -28,6 +29,20 @@ public enum PowerWakeSourceRegistration: Equatable, Sendable {
   case registered(UInt64)
   case inadmissible
   case full
+}
+
+/// How the power service's synchronous sleep call ended. `blocked` is a
+/// temporary inhibitor found at admission (a wake lock, a wake timer already
+/// due or one that cannot be preserved); `busy` is another power transition
+/// or the terminal state after an accepted shutdown; `unsupported` is a mode
+/// or machine composition the kernel does not have. The remaining cases are
+/// the cycle's own exit, with `.recovering` the degraded answer when its
+/// rollback or wake-source drain has not finished.
+public enum PowerSleepTransition: Equatable, Sendable {
+  case blocked, busy, unsupported
+  case wake(WakeCause)
+  case armingFailed, deviceRefused, platformRefused, platformReturned
+  case recovering
 }
 
 /// What the power calls need from the kernel besides the call machine
@@ -132,6 +147,64 @@ public protocol PowerCallMachine: CallMachine {
     run: (inout SystemShutdown, (Int) -> Bool, (ShutdownKind) -> Bool, (Int) -> Bool)
       -> ShutdownResult
   ) -> ShutdownResult
+
+  /// Visit the composition's pinned sleep controller, or answer nil when the
+  /// machine has no sleep composition. Called with the power-policy lock and
+  /// the power lock held; the body is the whole synchronous cycle and never
+  /// reenters either space.
+  func withPowerSleepController<R>(_ body: (inout SystemSleep) -> R) -> R?
+  /// What the kernel's timer tables owe a sleep entered now, as
+  /// `SuspendPlatform.timersOwed` defines. Nil refuses admission fail-closed.
+  func powerSleepTimersOwed() -> SystemSleepTimers?
+  /// The live periodic maintenance registration connected standby must
+  /// prove, or nil when the composition has none. Ignored for suspend-to-idle.
+  func powerSleepMaintenanceWake(for mode: SleepMode) -> UInt64?
+  /// The board's wake-source arming for this cycle.
+  func powerSleepArmWakeSources(_ mode: SleepMode, token: UInt64) -> Bool
+  /// Suspend or resume one device of the validated power plane.
+  func powerSleepSuspendDevice(_ node: Int) -> Bool
+  func powerSleepResumeDevice(_ node: Int) -> Bool
+  /// Disarm the sources of the cycle and drain their latched wakes.
+  func powerSleepDisarmAndDrain(token: UInt64) -> Bool
+  /// Park every secondary CPU; false leaves all of them running. Before the
+  /// first CPU is parked the composition withdraws every dedicated polling
+  /// grant and waits for its ring handback, as `suspendRingPolling` defines.
+  func powerSleepParkSecondaryCPUs(_ mode: SleepMode, token: UInt64) -> Bool
+  /// Prepare memory for self-refresh; false is a refusal before any effect.
+  func powerSleepPrepareMemorySelfRefresh() -> Bool
+  /// Enter the boot CPU's deepest idle until a wake, programming `wake` as
+  /// its independent low-power alarm and checking the gate atomically.
+  func powerSleepParkBootCPU(_ mode: SleepMode, token: UInt64, wake: TimerWakePlan)
+  func powerSleepFinishMemorySelfRefresh()
+  func powerSleepResumeSecondaryCPUs()
+  /// A cycle was admitted at `now`, before its first device is touched. The
+  /// composition records its `SystemPowerStateMachine` transition and trace
+  /// event here.
+  func powerSleepAdmitted(_ mode: SleepMode, token: UInt64, at now: UInt64)
+  /// A cycle finished with `exit` at `now`. The composition records the
+  /// state-machine finish here and arranges for the follow-up it returns to
+  /// run after the power locks are released; it also restores the dedicated
+  /// polling grants once the policy is running again. A `.recovering` cycle
+  /// produces no call until its recovery finishes outside the service call.
+  func powerSleepFinished(_ exit: SleepExit, at now: UInt64)
+}
+
+extension PowerCallMachine {
+  /// Fail closed until a composition pins its sleep controller.
+  public func withPowerSleepController<R>(_ body: (inout SystemSleep) -> R) -> R? { nil }
+  /// Fail closed until the serialized timer tables are connected.
+  public func powerSleepTimersOwed() -> SystemSleepTimers? { nil }
+  /// No maintenance wake: connected standby is unsupported.
+  public func powerSleepMaintenanceWake(for mode: SleepMode) -> UInt64? { nil }
+  public func powerSleepArmWakeSources(_ mode: SleepMode, token: UInt64) -> Bool { false }
+  public func powerSleepSuspendDevice(_ node: Int) -> Bool { false }
+  public func powerSleepResumeDevice(_ node: Int) -> Bool { false }
+  public func powerSleepDisarmAndDrain(token: UInt64) -> Bool { false }
+  public func powerSleepParkSecondaryCPUs(_ mode: SleepMode, token: UInt64) -> Bool { false }
+  public func powerSleepPrepareMemorySelfRefresh() -> Bool { false }
+  public func powerSleepParkBootCPU(_ mode: SleepMode, token: UInt64, wake: TimerWakePlan) {}
+  public func powerSleepFinishMemorySelfRefresh() {}
+  public func powerSleepResumeSecondaryCPUs() {}
 }
 
 extension PowerCallMachine {

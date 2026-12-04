@@ -470,3 +470,100 @@ import Testing
     #expect(sharedIndex.activeCount == 159)
   }
 }
+
+@Test func processWideEnumerationListsEveryBindingOfOneProcessAcrossDevices() {
+  var bindingSlots = [SharedVirtualBinding](repeating: SharedVirtualBinding(), count: 16)
+  bindingSlots.withUnsafeMutableBufferPointer { bindingBuffer in
+    var sharedIndex = SharedVirtualAddressingIndex()
+    let table = SharedVirtualAddressingTable(bindings: bindingBuffer, index: &sharedIndex)
+    // One process bound to three devices, other processes interleaved.
+    var handles: [SharedVirtualBindingHandle] = []
+    for triple: (UInt64, UInt32, UInt64) in [
+      (9, 4, 77), (10, 1, 77), (11, 9, 77),
+      (9, 5, 78), (10, 2, 79), (12, 1, 80),
+    ] {
+      guard let handle = table.bind(device: triple.0, pasid: triple.1, process: triple.2) else {
+        Issue.record("bind")
+        return
+      }
+      handles.append(handle)
+    }
+    var seen: [(UInt64, UInt32)] = []
+    let count = table.forEachActiveBinding(process: 77) { device, pasid in
+      seen.append((device, pasid))
+    }
+    #expect(count == 3)
+    #expect(seen.count == 3)
+    #expect(seen.contains { $0 == (9, 4) })
+    #expect(seen.contains { $0 == (10, 1) })
+    #expect(seen.contains { $0 == (11, 9) })
+    // Another process sees only its own one binding, an unbound process none.
+    var other: [(UInt64, UInt32)] = []
+    let otherCount = table.forEachActiveBinding(process: 78) { device, pasid in
+      other.append((device, pasid))
+    }
+    #expect(otherCount == 1 && other.count == 1)
+    #expect(other.first?.0 == 9 && other.first?.1 == 5)
+    #expect(table.forEachActiveBinding(process: 999) { _, _ in } == 0)
+    // An unbound binding leaves the enumeration at once.
+    let unbound = table.unbind(handles[0]) { _, _, _ in true }
+    #expect(unbound)
+    var after: [(UInt64, UInt32)] = []
+    let afterCount = table.forEachActiveBinding(process: 77) { device, pasid in
+      after.append((device, pasid))
+    }
+    #expect(afterCount == 2)
+    #expect(!after.contains { $0 == (9, 4) })
+    // A rebound slot joins the enumeration of its new process only.
+    guard let rebound = table.bind(device: 9, pasid: 4, process: 81) else {
+      Issue.record("rebind")
+      return
+    }
+    _ = rebound
+    var final: [(UInt64, UInt32)] = []
+    _ = table.forEachActiveBinding(process: 77) { device, pasid in
+      final.append((device, pasid))
+    }
+    #expect(final.count == 2)
+    var newProcess: [(UInt64, UInt32)] = []
+    _ = table.forEachActiveBinding(process: 81) { device, pasid in
+      newProcess.append((device, pasid))
+    }
+    #expect(newProcess.count == 1)
+    #expect(newProcess.first?.0 == 9 && newProcess.first?.1 == 4)
+  }
+}
+
+@Test func processWideEnumerationCostsTheBucketChainNotTheTable() {
+  var bindingSlots = [SharedVirtualBinding](repeating: SharedVirtualBinding(), count: 256)
+  bindingSlots.withUnsafeMutableBufferPointer { bindingBuffer in
+    var sharedIndex = SharedVirtualAddressingIndex()
+    let table = SharedVirtualAddressingTable(bindings: bindingBuffer, index: &sharedIndex)
+    // Fill most of the table with bindings of distinct processes on one
+    // device; process 1005 holds exactly one of them.
+    var victim: SharedVirtualBindingHandle?
+    for value in 1..<240 {
+      let process = UInt64(1000 + value)
+      guard let handle = table.bind(device: 7, pasid: UInt32(value), process: process) else {
+        Issue.record("bind \(value)")
+        return
+      }
+      if value == 5 { victim = handle }
+    }
+    // The enumeration's chain walk is bounded even with 239 live bindings in
+    // a 256-slot table: the same loose bound the tuple and process indexes
+    // hold, far below a scan of the table.
+    let probes = table.processWideChainProbeCount(process: 1005)
+    #expect(probes > 0 && probes <= 12)
+    var count = 0
+    let enumerated = table.forEachActiveBinding(process: 1005) { _, _ in count += 1 }
+    #expect(enumerated == 1 && count == 1)
+    // Unbinding that one binding empties the process's enumeration while
+    // the table stays nearly full.
+    if let victim {
+      #expect(table.unbind(victim) { _, _, _ in true })
+    }
+    #expect(table.processWideChainProbeCount(process: 1005) <= 12)
+    #expect(table.forEachActiveBinding(process: 1005) { _, _ in } == 0)
+  }
+}

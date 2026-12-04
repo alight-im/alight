@@ -1,6 +1,31 @@
 import TarwinPower
 import TarwinPowerPolicy
 import TarwinSync
+import TarwinTime
+
+/// The board operations of one sleep cycle, bound to the call machine. This
+/// adapter is concrete in every specialized kernel build, so the suspend path
+/// has no existential or runtime type erasure in the Embedded profile.
+private struct MachineSleepPlatform<M: PowerCallMachine>: SuspendPlatform {
+  let machine: M
+  mutating func bootNow() -> UInt64 { machine.bootTime() }
+  mutating func armWakeSources(_ mode: SleepMode, token: UInt64) -> Bool {
+    machine.powerSleepArmWakeSources(mode, token: token)
+  }
+  mutating func suspendDevice(_ node: Int) -> Bool { machine.powerSleepSuspendDevice(node) }
+  mutating func resumeDevice(_ node: Int) -> Bool { machine.powerSleepResumeDevice(node) }
+  mutating func disarmAndDrain(token: UInt64) -> Bool { machine.powerSleepDisarmAndDrain(token: token) }
+  mutating func parkSecondaryCPUs(_ mode: SleepMode, token: UInt64) -> Bool {
+    machine.powerSleepParkSecondaryCPUs(mode, token: token)
+  }
+  mutating func prepareMemorySelfRefresh() -> Bool { machine.powerSleepPrepareMemorySelfRefresh() }
+  mutating func parkBootCPU(_ mode: SleepMode, token: UInt64, wake: TimerWakePlan) {
+    machine.powerSleepParkBootCPU(mode, token: token, wake: wake)
+  }
+  mutating func finishMemorySelfRefresh() { machine.powerSleepFinishMemorySelfRefresh() }
+  mutating func resumeSecondaryCPUs() { machine.powerSleepResumeSecondaryCPUs() }
+  mutating func timersOwed() -> SystemSleepTimers? { machine.powerSleepTimersOwed() }
+}
 
 /// The `Power` resource's policy in storage the composition pins for the
 /// kernel's life. Reached only through the space, under its lock.
@@ -97,6 +122,64 @@ public struct KernelPowerPolicySpace: ~Copyable, @unchecked Sendable {
       unsafe state.pointee.policy.setFrequencyCeiling(
         authority, of: &governor, hertz: effective, programMaximum: program)
     }
+    lock.unlock()
+    return result
+  }
+
+  /// `Power.sleep` once authority is proven (Tarwin §26.1–3, decision
+  /// PW-117). The machine owns the pinned sleep controller and every board
+  /// operation; the policy operation itself runs here, under the same lock
+  /// as every other transition decision, so sleep, power-off and restart
+  /// exclude one another. The power lock is then taken inside it for the
+  /// whole synchronous cycle: admission, the exact folded wake program and
+  /// the wake-lock expiries are one serialized decision, and no expiry or
+  /// close can reorder around deep idle. The machine never reenters either
+  /// space from its board operations; the cycle is bounded by the validated
+  /// device plane.
+  // Invariant: As for `withPolicy`. The machine visits its pinned controller
+  // at most once and its board operations do not reenter this space or the
+  // power space.
+  public func sleep<M: PowerCallMachine>(
+    _ authority: PowerAuthority, machine: M, mode: SleepMode,
+    power: UnsafePointer<KernelPowerSpace>
+  ) -> PowerSleepTransition {
+    lock.lock()
+    let result = machine.withPowerSleepController { controller -> PowerSleepTransition in
+      unsafe power.pointee.locked(machine) { locks, alarms, _ in
+        guard let timers = machine.powerSleepTimersOwed() else { return .blocked }
+        var host = unsafe KernelPowerHost(pinnedSpace: power, machine: machine)
+        let now = machine.bootTime()
+        let admission = unsafe state.pointee.policy.admitSleep(
+          authority, mode, sleep: &controller, locks: &locks, alarms: alarms,
+          timerWake: timers.wake, timerSleepAdmission: timers.admission,
+          maintenanceWake: machine.powerSleepMaintenanceWake(for: mode), now: now,
+          expired: { holder in host.wakeLockEnded(holder, state: .expired) })
+        guard case .admitted(let token) = admission else {
+          switch admission {
+          case .blocked: return .blocked
+          case .busy: return .busy
+          case .unsupported: return .unsupported
+          case .admitted: return .busy
+          }
+        }
+        machine.powerSleepAdmitted(mode, token: token, at: now)
+        var platform = MachineSleepPlatform(machine: machine)
+        let outcome = unsafe state.pointee.policy.suspend(token, sleep: &controller, on: &platform)
+        switch outcome {
+        case .busy: return .busy
+        case .recovering: return .recovering
+        case .finished(let exit):
+          machine.powerSleepFinished(exit, at: machine.bootTime())
+          switch exit {
+          case .wake(let cause): return .wake(cause)
+          case .armingFailed: return .armingFailed
+          case .deviceRefused: return .deviceRefused
+          case .platformRefused: return .platformRefused
+          case .platformReturned: return .platformReturned
+          }
+        }
+      }
+    } ?? .unsupported
     lock.unlock()
     return result
   }

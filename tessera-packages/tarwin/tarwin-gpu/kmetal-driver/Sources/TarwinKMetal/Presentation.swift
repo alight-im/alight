@@ -32,6 +32,52 @@ public enum KMetalBackendEvent: Equatable {
   case fault
 }
 
+/// The exact texture profile one family's presentation command can copy.
+/// Every nil fact is unconstrained by the family; a non-nil fact must equal
+/// the texture's admitted metadata. Compression is optional for the same
+/// reason: some profiles require exactly uncompressed (`0`) while others name
+/// one family compression token. The backend's width and height remain
+/// mandatory even when these optional fields are nil.
+public struct KMetalTextureRequirement: Equatable {
+  public let width: UInt32?
+  public let height: UInt32?
+  public let depth: UInt32?
+  public let layers: UInt32?
+  public let mipLevels: UInt32?
+  public let sampleCount: UInt32?
+  public let format: UInt32?
+  public let layout: UInt32?
+  public let compression: UInt32?
+
+  public init(
+    width: UInt32? = nil, height: UInt32? = nil, depth: UInt32? = nil,
+    layers: UInt32? = nil, mipLevels: UInt32? = nil, sampleCount: UInt32? = nil,
+    format: UInt32? = nil, layout: UInt32? = nil, compression: UInt32? = nil
+  ) {
+    self.width = width
+    self.height = height
+    self.depth = depth
+    self.layers = layers
+    self.mipLevels = mipLevels
+    self.sampleCount = sampleCount
+    self.format = format
+    self.layout = layout
+    self.compression = compression
+  }
+
+  public func admits(_ texture: KMetalTextureDescription) -> Bool {
+    (width == nil || width == texture.width)
+      && (height == nil || height == texture.height)
+      && (depth == nil || depth == texture.depth)
+      && (layers == nil || layers == texture.layers)
+      && (mipLevels == nil || mipLevels == texture.mipLevels)
+      && (sampleCount == nil || sampleCount == texture.sampleCount)
+      && (format == nil || format == texture.format)
+      && (layout == nil || layout == texture.layout)
+      && (compression == nil || compression == texture.compression)
+  }
+}
+
 /// The family backend beneath one presentation queue (Tarwin.md section 22).
 /// It encodes for one device family's contract and moves bytes; every rule
 /// of the API is enforced above it and every device-visible rule again by
@@ -39,6 +85,11 @@ public enum KMetalBackendEvent: Equatable {
 public protocol KMetalPresentationBackend: ~Copyable {
   var width: UInt32 { get }
   var height: UInt32 { get }
+  /// The exact source texture profile the family's copy command accepts, or
+  /// nil when the family constrains only the drawable dimensions here. A
+  /// family with a fixed profile must state it so a wrong format, layout,
+  /// compression or sample count never reaches encoding.
+  var sourceRequirement: KMetalTextureRequirement? { get }
   mutating func submit(
     process: UInt64, epoch: UInt64, now: UInt64, deadline: UInt64, source: KMetalBackendSource
   ) -> KMetalBackendSubmission
@@ -53,6 +104,7 @@ public protocol KMetalPresentationBackend: ~Copyable {
 }
 
 extension KMetalPresentationBackend where Self: ~Copyable {
+  public var sourceRequirement: KMetalTextureRequirement? { nil }
   public mutating func eventAdvanced(to value: UInt64) {}
 }
 
@@ -174,7 +226,8 @@ public struct KMetalPresentationQueue<Backend: KMetalPresentationBackend & ~Copy
     case .texture(let reference):
       guard let description = textures.resolve(reference, context: context),
         description.permitsUsage(KMetalTextureUsage.presentSource),
-        description.width == backend.width, description.height == backend.height
+        description.width == backend.width, description.height == backend.height,
+        backend.sourceRequirement?.admits(description) ?? true
       else { return .refused(.invalidSource) }
       backendSource = .binding(description.binding)
       texture = reference

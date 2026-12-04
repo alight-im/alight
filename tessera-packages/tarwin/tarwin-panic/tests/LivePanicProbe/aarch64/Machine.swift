@@ -113,6 +113,30 @@ func makeWatchdog() -> GenericWatchdog<Registers>? {
 }
 func extendWatchdog() { write32(watchdogRefresh, 0) }
 
+// The linked watchdog entries' hardware boundary. The driver is a value
+// over the same registers, so making it anew for one operation loses no
+// hardware state.
+@_cdecl("tarwin_watchdog_platform_maximum_timeout")
+func watchdogPlatformMaximumTimeout() -> UInt64 {
+  guard let hardware = makeWatchdog() else { return 0 }
+  return hardware.maximumTimeoutNanoseconds
+}
+@_cdecl("tarwin_watchdog_platform_start")
+func watchdogPlatformStart(_ timeout: UInt64) -> Bool {
+  guard var hardware = makeWatchdog() else { return false }
+  return hardware.start(timeoutNanoseconds: timeout)
+}
+@_cdecl("tarwin_watchdog_platform_service")
+func watchdogPlatformService() -> Bool {
+  guard var hardware = makeWatchdog() else { return false }
+  return hardware.service()
+}
+@_cdecl("tarwin_watchdog_platform_stop")
+func watchdogPlatformStop() -> Bool {
+  guard var hardware = makeWatchdog() else { return false }
+  return hardware.stop()
+}
+
 // MARK: Interrupts
 
 @_cdecl("probe_interrupt")

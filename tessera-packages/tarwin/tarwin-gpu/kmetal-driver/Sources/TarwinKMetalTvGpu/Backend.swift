@@ -1,6 +1,15 @@
 import TarwinKMetal
 import TvGpuGuest
 
+/// The exact texture tokens of MosaicDisplay profile 1. Format and layout
+/// values are the `tessera.tvgpu` family tokens KMetal texture objects carry;
+/// profile 1's only copy source is an uncompressed linear BGRA8 two-dimensional
+/// texture with one layer, one mip level and one sample.
+public enum KMetalTvGpuTextureProfile {
+  public static let bgra8Unorm: UInt32 = 1
+  public static let linear: UInt32 = 1
+}
+
 /// The `tessera.tvgpu` family backend for presentation: MosaicDisplay
 /// version 1 commands over the paravirtual GPU's user-mode queue pair
 /// (Tarwin.md section 22). It encodes into private scratch, publishes to
@@ -13,6 +22,13 @@ public struct KMetalTvGpuPresentation<Doorbell: TvGpuDoorbellHook & ~Copyable>:
   private var doorbell: Doorbell
   public let width: UInt32
   public let height: UInt32
+
+  public var sourceRequirement: KMetalTextureRequirement? {
+    KMetalTextureRequirement(
+      width: width, height: height, depth: 1, layers: 1, mipLevels: 1,
+      sampleCount: 1, format: KMetalTvGpuTextureProfile.bgra8Unorm,
+      layout: KMetalTvGpuTextureProfile.linear, compression: 0)
+  }
 
   /// `grant` is the surface registration the driver returned for this
   /// context; `endpoint` is the guest end of the queue pair negotiated for

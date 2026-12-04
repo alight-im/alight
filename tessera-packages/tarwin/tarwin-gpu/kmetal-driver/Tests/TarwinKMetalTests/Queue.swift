@@ -6,6 +6,7 @@ import XCTest
 struct ScriptedBackend: KMetalPresentationBackend {
   var width: UInt32 = 4
   var height: UInt32 = 4
+  var sourceRequirement: KMetalTextureRequirement?
   var submissions: [KMetalBackendSubmission] = []
   var events: [KMetalBackendEvent] = []
   var submitted: [KMetalBackendSource] = []
@@ -25,13 +26,14 @@ struct ScriptedBackend: KMetalPresentationBackend {
 }
 
 private func scripted(
-  _ backend: ScriptedBackend = ScriptedBackend(), operations: UInt64 = KMetalOperation.render,
+  _ backend: ScriptedBackend = ScriptedBackend(), textureCapacity: Int = 4,
+  operations: UInt64 = KMetalOperation.render,
   lowLatency: Bool = false,
   _ body: (
     inout KMetalPresentationQueue<ScriptedBackend>, inout KMetalContext, inout KMetalTextureTable
   ) -> Void
 ) {
-  var slots = [KMetalTextureSlot](repeating: KMetalTextureSlot(), count: 4)
+  var slots = [KMetalTextureSlot](repeating: KMetalTextureSlot(), count: textureCapacity)
   slots.withUnsafeMutableBufferPointer { slots in
     guard var textures = KMetalTextureTable(slots: slots),
       var context = KMetalContext(
@@ -142,6 +144,56 @@ final class KMetalPresentationQueueTests: XCTestCase {
           context: context, binding: 1, width: 1, height: 1, depth: 1, layers: 1,
           mipLevels: 1, sampleCount: 1, format: 1, layout: 1, compression: 0,
           usage: KMetalTextureUsage.protected))
+    }
+  }
+
+  func testAPresentationSourceMustMatchTheFamilyProfileExactly() {
+    var backend = ScriptedBackend()
+    backend.sourceRequirement = KMetalTextureRequirement(
+      width: 4, height: 4, depth: 1, layers: 1, mipLevels: 1,
+      sampleCount: 1, format: 7, layout: 9, compression: 0)
+    scripted(backend, textureCapacity: 16) { queue, context, textures in
+      func make(
+        binding: UInt64, depth: UInt32 = 1, layers: UInt32 = 1, mipLevels: UInt32 = 1,
+        sampleCount: UInt32 = 1, format: UInt32 = 7, layout: UInt32 = 9,
+        compression: UInt32 = 0
+      ) -> KMetalTexture? {
+        textures.create(
+          context: context, binding: binding, width: 4, height: 4, depth: depth,
+          layers: layers, mipLevels: mipLevels, sampleCount: sampleCount, format: format,
+          layout: layout, compression: compression, usage: KMetalTextureUsage.presentSource)
+      }
+      var wrong: [KMetalTexture] = []
+      let wrongFacts: [(UInt32, UInt32, UInt32, UInt32, UInt32, UInt32, UInt32)] = [
+        (2, 1, 1, 1, 7, 9, 0),
+        (1, 2, 1, 1, 7, 9, 0),
+        (1, 1, 2, 1, 7, 9, 0),
+        (1, 1, 1, 2, 7, 9, 0),
+        (1, 1, 1, 1, 8, 9, 0),
+        (1, 1, 1, 1, 7, 8, 0),
+        (1, 1, 1, 1, 7, 9, 1),
+      ]
+      for (index, facts) in wrongFacts.enumerated() {
+        guard
+          let texture = make(
+            binding: UInt64(20 + index), depth: facts.0, layers: facts.1,
+            mipLevels: facts.2, sampleCount: facts.3, format: facts.4,
+            layout: facts.5, compression: facts.6)
+        else { return XCTFail() }
+        wrong.append(texture)
+      }
+      for texture in wrong {
+        XCTAssertEqual(
+          queue.present(
+            .texture(texture), deadline: 9, now: 1, context: context, textures: &textures),
+          .refused(.invalidSource))
+      }
+      XCTAssertEqual(queue.withBackend { $0.submitted.count }, 0)
+      guard
+        let valid = make(binding: 30),
+        case .submitted = queue.present(
+          .texture(valid), deadline: 9, now: 1, context: context, textures: &textures)
+      else { return XCTFail("the exact family profile was refused") }
     }
   }
 

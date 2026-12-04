@@ -286,6 +286,30 @@ func makeWatchdog() -> ChipsetWatchdog<Registers>? {
 }
 func extendWatchdog() { out16(UInt32(watchdogPorts), 1) }
 
+// The linked watchdog entries' hardware boundary. Parsing the table again
+// for one operation changes no hardware state; the table itself is the
+// firmware description this probe wrote before the kernel booted.
+@_cdecl("tarwin_watchdog_platform_maximum_timeout")
+func watchdogPlatformMaximumTimeout() -> UInt64 {
+  guard let hardware = makeWatchdog() else { return 0 }
+  return hardware.maximumTimeoutNanoseconds
+}
+@_cdecl("tarwin_watchdog_platform_start")
+func watchdogPlatformStart(_ timeout: UInt64) -> Bool {
+  guard var hardware = makeWatchdog() else { return false }
+  return hardware.start(timeoutNanoseconds: timeout)
+}
+@_cdecl("tarwin_watchdog_platform_service")
+func watchdogPlatformService() -> Bool {
+  guard var hardware = makeWatchdog() else { return false }
+  return hardware.service()
+}
+@_cdecl("tarwin_watchdog_platform_stop")
+func watchdogPlatformStop() -> Bool {
+  guard var hardware = makeWatchdog() else { return false }
+  return hardware.stop()
+}
+
 // MARK: Interrupts
 
 /// `kind`: 0 the timer, 1 the stop interrupt, 2 the NMI.
