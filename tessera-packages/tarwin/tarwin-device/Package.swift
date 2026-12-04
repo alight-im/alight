@@ -37,6 +37,7 @@ let package = Package(
       ]),
     .target(
       name: "TarwinDeviceKit",
+      dependencies: ["TarwinDevice"],
       swiftSettings: [.enableExperimentalFeature("Volatile")]),
     .target(
       name: "TarwinDeviceSimulation",
