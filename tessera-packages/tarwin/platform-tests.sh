@@ -65,35 +65,118 @@ skip_gate() {
 # deselected gate is missing evidence of a third kind: neither executed nor
 # failed nor skipped for missing host equipment, but set aside by the
 # operator, which gate-deselected records so the closing summary's count
-# keeps a scoped run distinguishable from a full one. The test sits inside
-# the execution helpers rather than at each gate, so a gate whose host
-# lacks its equipment still reports that absence first: equipment probing
-# is what decides whether the selection even reaches an execution.
+# keeps a scoped run distinguishable from a full one. The test sits at the
+# entry of the execution helpers rather than after their equipment probes,
+# so a scoped run neither compiles nor probes machine-local harness
+# equipment for gates the operator set aside.
+# Normalize the operator's list once: scoped runs walk hundreds of gates,
+# so reparsing and lowercasing the same selectors in every test would make
+# the accounting costlier than the equipment probes the selection exists to
+# avoid. Commas are the only separator: gate names carry spaces (`W1
+# embedded composition (aarch64-none-none-elf)`), so a space inside one
+# selector is part of the substring rather than a split. Marginal whitespace
+# is the operator's list formatting, never part of the substring; internal
+# spaces of a gate name stay significant.
+gate_selection_normalized_state=
+gate_selection_normalized=
+normalize_gate_selection() {
+    [ -n "$gate_selection_normalized_state" ] && return 0
+    gate_selection_normalized_state=yes
+    gate_selection_normalized=$(printf '%s' "$TARWIN_GATE_SELECT" | awk '
+        BEGIN { RS = "," }
+        {
+            sub(/^[[:space:]]*/, "")
+            sub(/[[:space:]]*$/, "")
+            if ($0 != "") printf "%s,", tolower($0)
+        }
+    ')
+}
+
 gate_selected() {
     [ -z "${TARWIN_GATE_SELECT:-}" ] && return 0
-    gate_select_name=$(printf '%s' "$1" | tr 'A-Z' 'a-z')
+    normalize_gate_selection
+    gate_select_name=$1
+    case $gate_select_name in
+        *[A-Z]*) gate_select_name=$(printf '%s' "$gate_select_name" | tr 'A-Z' 'a-z') ;;
+    esac
     gate_select_verdict=1
     # Word splitting never enters the parse: each comma-separated selector
-    # is one substring exactly as written, spaces included. The trailing
-    # comma makes the last selector end the same way every earlier one does.
-    gate_select_rest=$(printf '%s' "$TARWIN_GATE_SELECT" | tr 'A-Z' 'a-z'),
+    # is one substring exactly as written, spaces included. The normalized
+    # form ends every selector in a comma, so the last one ends the same way
+    # every earlier one does.
+    gate_select_rest=$gate_selection_normalized
     while [ -n "$gate_select_rest" ]; do
         gate_select_word=${gate_select_rest%%,*}
         gate_select_rest=${gate_select_rest#*,}
-        # Marginal whitespace is the operator's list formatting, never part
-        # of the substring: internal spaces of a gate name stay significant.
-        gate_select_word=$(printf '%s' "$gate_select_word" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
-        if [ -n "$gate_select_word" ]; then
-            case $gate_select_name in
-                *"$gate_select_word"*) gate_select_verdict=0 ;;
-            esac
-        fi
+        case $gate_select_name in
+            *"$gate_select_word"*) gate_select_verdict=0 ;;
+        esac
     done
     return "$gate_select_verdict"
 }
 
 note_gate_deselected() {
     printf '%s\n' "$1" >> "$out/gate-deselected"
+}
+
+# Composite boot gates sometimes share one expensive equipment probe (a QEMU
+# machine shape, a firmware image layout or an embedded toolchain) across
+# several scripts. Decide the selection before that probe: when none of the
+# scripts is selected each is recorded as deselected and the probe never
+# runs; when at least one is selected the probe runs once and each script's
+# execution helper still applies its own verdict below.
+select_gate_group() {
+    select_group_verdict=1
+    for select_group_gate in "$@"; do
+        if gate_selected "$select_group_gate"; then
+            select_group_verdict=0
+        fi
+    done
+    if [ "$select_group_verdict" -ne 0 ]; then
+        for select_group_gate in "$@"; do
+            note_gate_deselected "$select_group_gate"
+        done
+    fi
+    return "$select_group_verdict"
+}
+
+# Compiler-capability and embedded-toolchain discovery are execution
+# preparation, not freestanding evidence. A selection naming only host
+# suites must not pay for those probes merely because the harness later
+# walks past embedded gates it will deselect on entry. The harness's script
+# references are the complete list of script gates it can reach, so one
+# conservative scan decides whether any script gate is selected at all; a
+# host-suite-only or impossible selection then makes the embedded discovery
+# report inability without invoking the compiler. The scan is conservative
+# because script gates include assembly-only probes: selecting one still
+# permits embedded discovery even when no Embedded Swift gate matches.
+script_gate_selection_state=
+any_script_gate_selected() {
+    [ -z "${TARWIN_GATE_SELECT:-}" ] && return 0
+    if [ -z "$script_gate_selection_state" ]; then
+        script_gate_selection_state=1
+        for script_gate_reference in $(grep -o '\$root/[A-Za-z0-9_./+-]*\.sh' "$0" | sort -u); do
+            script_gate_path=$root/${script_gate_reference#\$root/}
+            if gate_selected "$script_gate_path"; then
+                script_gate_selection_state=0
+                break
+            fi
+        done
+    fi
+    return "$script_gate_selection_state"
+}
+
+# Host-suite equipment probes sometimes stand between the selection and
+# run_swift_gate (a deployment-floor exclusion or an emulator inventory, for
+# example). This is the same verdict the gate itself applies, lifted for
+# those probes so a deselected suite is recorded before them rather than
+# misreported as missing equipment.
+swift_suite_selected() {
+    if gate_selected "swift suite $1"; then
+        return 0
+    fi
+    note_gate_deselected "swift suite $1"
+    return 1
 }
 
 # The host SwiftPM suites are gates exactly like the scripts below: a
@@ -110,8 +193,7 @@ run_swift_gate() {
         fi
         gate_previous=$gate_argument
     done
-    if ! gate_selected "swift suite $gate_package"; then
-        note_gate_deselected "swift suite $gate_package"
+    if ! swift_suite_selected "$gate_package"; then
         return 0
     fi
     printf '%s\n' "swift suite $gate_package" >> "$out/gate-executed"
@@ -126,15 +208,15 @@ run_swift_gate() {
 run_script() {
     script=$1
     shift
+    if ! gate_selected "$script"; then
+        note_gate_deselected "$script"
+        return 0
+    fi
     first=$(sed -n '1p' "$script")
     case $first in
         *bash*) interpreter=bash ;;
         *) interpreter=sh ;;
     esac
-    if ! gate_selected "$script"; then
-        note_gate_deselected "$script"
-        return 0
-    fi
     printf '%s\n' "$script" >> "$out/gate-executed"
     if [ "${TARWIN_SCRIPT_QUEUE:-}" = yes ]; then
         run_swiftq "$interpreter" "$script" "$@"
@@ -241,6 +323,10 @@ run_probe() {
     qemu=$1
     script=$2
     shift 2
+    if ! gate_selected "$script"; then
+        note_gate_deselected "$script"
+        return 0
+    fi
     if ! have "$qemu" || ! have timeout; then
         skip_gate "$script: not run on this host ($qemu or timeout is not on PATH)"
         return 0
@@ -266,6 +352,9 @@ embedded_capability_rv64=
 # need the same answer.
 embedded_swift_capable() {
     target=$1
+    if ! any_script_gate_selected; then
+        return 1
+    fi
     case $target in
         aarch64-none-none-elf) capability=$embedded_capability_aarch64 ;;
         x86_64-unknown-none-elf) capability=$embedded_capability_x64 ;;
@@ -321,6 +410,9 @@ embedded_toolchain_llvm_objcopy=
 embedded_toolchain_llvm_objdump=
 
 embedded_toolchain() {
+    if [ -z "$embedded_toolchain_state" ] && ! any_script_gate_selected; then
+        embedded_toolchain_state=no
+    fi
     if [ -z "$embedded_toolchain_state" ]; then
         embedded_toolchain_state=no
         compiler=${EMBEDDED_SWIFTC:-swiftc}
@@ -452,6 +544,10 @@ write_embedded_queue_shims() {
 run_script_embedded() {
     script=$1
     shift
+    if ! gate_selected "$script"; then
+        note_gate_deselected "$script"
+        return 0
+    fi
     compiler=${EMBEDDED_SWIFTC:-swiftc}
     compiler_path=$(command -v "$compiler" 2>/dev/null || true)
     host_swiftc=$(command -v swiftc 2>/dev/null || true)
@@ -503,6 +599,10 @@ run_embedded_probe() {
     qemu=$1
     script=$2
     target=$3
+    if ! gate_selected "$script"; then
+        note_gate_deselected "$script"
+        return 0
+    fi
     if ! have_swiftq; then
         skip_gate "$script: not run on this host (the swiftq compile queue is not available)"
         return 0
@@ -542,6 +642,10 @@ script_queues_compiles() {
 run_compile_script() {
     script=$1
     shift
+    if ! gate_selected "$script"; then
+        note_gate_deselected "$script"
+        return 0
+    fi
     if ! have_swiftq; then
         skip_gate "$script: not run on this host (the swiftq compile queue is not available)"
         return 0
@@ -556,6 +660,10 @@ run_compile_script() {
 run_embedded_script() {
     script=$1
     shift
+    if ! gate_selected "$script"; then
+        note_gate_deselected "$script"
+        return 0
+    fi
     if ! have_swiftq; then
         skip_gate "$script: not run on this host (the swiftq compile queue is not available)"
         return 0
@@ -588,6 +696,10 @@ guest_archs=${guest_archs# }
 
 run_multiarch_probe() {
     script=$1
+    if ! gate_selected "$script"; then
+        note_gate_deselected "$script"
+        return 0
+    fi
     if [ -z "$guest_archs" ] || ! have timeout; then
         skip_gate "$script: not run on this host (no QEMU system emulator or timeout is on PATH)"
         return 0
@@ -626,6 +738,10 @@ select_embedded_archs() {
 # the evidence it can, and the absent ISAs are reported as harness absence.
 run_embedded_multiarch_probe() {
     script=$1
+    if ! gate_selected "$script"; then
+        note_gate_deselected "$script"
+        return 0
+    fi
     if [ -z "$guest_archs" ] || ! have timeout; then
         skip_gate "$script: not run on this host (no QEMU system emulator or timeout is on PATH)"
         return 0
@@ -743,6 +859,12 @@ coverage_indirect_suites='
 conformance/hosted-e2e
 trfs/external-reference
 '
+coverage_audit_selected=yes
+if ! gate_selected "platform integration coverage audit"; then
+    coverage_audit_selected=
+    note_gate_deselected "platform integration coverage audit"
+fi
+if [ -n "$coverage_audit_selected" ]; then
 coverage_harness=$out/coverage-harness
 # Only the harness's own invocations wire an entry point, so the text the
 # scan matches against drops whole-line comments rather than letting a
@@ -897,6 +1019,7 @@ if [ -s "$coverage_unwired_scripts" ] || [ -s "$coverage_unwired_suites" ]; then
     done < "$coverage_unwired_suites"
     note_gate_failure "platform integration coverage audit"
 fi
+fi
 
 run_embedded_script "$root/kcore/tests/check-kernel-profile.sh" aarch64-none-none-elf
 run_embedded_script "$root/tarwin-arch-aarch64/tests/check-kernel-profile.sh" aarch64-none-none-elf
@@ -912,7 +1035,9 @@ run_embedded_script "$root/tarwin-syscall/tests/check-kernel-profile.sh" aarch64
 run_embedded_script "$root/tarwin-net/check-kernel-profile.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
 run_embedded_script "$root/tarwin-panic/tests/check-kernel-profile.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
 run_embedded_script "$root/tarwin-panic/faults/check-kernel-profile.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
-if embedded_toolchain && [ -n "$embedded_toolchain_llvm_nm" ]; then
+if ! select_gate_group "$root/tarwin-panic/recovery/check-embedded.sh"; then
+    :
+elif embedded_toolchain && [ -n "$embedded_toolchain_llvm_nm" ]; then
     run_embedded_script "$root/tarwin-panic/recovery/check-embedded.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
 else
     skip_gate "recovery embedded compile and link: not run on this host (no complete swift, swiftc, clang, ld.lld and llvm-nm toolchain)"
@@ -1073,7 +1198,9 @@ if have nice; then
     # stack protector's runtime with the ld.lld beside the compiler, so it
     # stands on the complete embedded toolchain exactly as the recovery
     # embedded compile and link gate above does.
-    if embedded_toolchain && [ -n "$embedded_toolchain_llvm_nm" ]; then
+    if ! select_gate_group "$root/tarwin-panic/check-embedded.sh"; then
+        :
+    elif embedded_toolchain && [ -n "$embedded_toolchain_llvm_nm" ]; then
         run_embedded_script "$root/tarwin-panic/check-embedded.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
     else
         skip_gate "panic subsystem embedded gate: not run on this host (no complete swiftc, ld.lld and llvm-nm toolchain)"
@@ -1129,7 +1256,9 @@ if [ -n "$security_object_tools" ]; then
 else
     skip_gate "speculation-index embedded gate: not run on this host (llvm-nm or llvm-objdump is not available)"
 fi
-if embedded_toolchain && [ -n "$embedded_toolchain_llvm_nm" ]; then
+if ! select_gate_group "$root/tarwin-security/check-stack-protector-embedded.sh"; then
+    :
+elif embedded_toolchain && [ -n "$embedded_toolchain_llvm_nm" ]; then
     run_embedded_script "$root/tarwin-security/check-stack-protector-embedded.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
 else
     skip_gate "stack-protector embedded gate: not run on this host (no complete swiftc, ld.lld and llvm-nm toolchain)"
@@ -1438,7 +1567,9 @@ run_embedded_multiarch_probe "$root/tarwin-panic/tests/LivePanicProbe/run.sh"
 # device state from the emulator's memory. It is boot evidence beside the
 # panic probe above and the section 6 recovery-chain matrix below, never
 # host-only wire evidence.
-if [ -z "$guest_archs" ] || ! have timeout || ! have nice; then
+if ! select_gate_group "$root/tarwin-panic/recovery/LiveRecoveryProbe/run.sh"; then
+    :
+elif [ -z "$guest_archs" ] || ! have timeout || ! have nice; then
     skip_gate "live recovery probe: not run on this host (no QEMU system emulator, timeout or nice is on PATH)"
 else
     # The architecture list is a deliberate word split: one argument per ISA.
@@ -1499,7 +1630,9 @@ recovery_set_openssl=$(command -v "${OPENSSL:-openssl}" 2>/dev/null || true)
 if [ -z "$recovery_set_openssl" ] || ! "$recovery_set_openssl" list -signature-algorithms 2>/dev/null | grep -q ML-DSA-65; then
     recovery_set_tools=
 fi
-if [ -z "$recovery_set_tools" ]; then
+if ! select_gate_group "$root/tarwin-panic/recovery/RecoveryBootSet/run.sh"; then
+    :
+elif [ -z "$recovery_set_tools" ]; then
     skip_gate "recovery boot set probe: not run on this host (swtpm, python3, timeout, nice or an ML-DSA-65 OpenSSL is not on PATH)"
 else
     recovery_set_archs=
@@ -1585,7 +1718,9 @@ if [ -z "$bochs_share" ] ||
     [ ! -f "$bochs_share/VGABIOS-lgpl-latest.bin" ]; then
     stage_two_entry_tools=
 fi
-if [ -z "$stage_two_entry_tools" ]; then
+if ! select_gate_group "$root/conformance/check-guest-entry.sh"; then
+    :
+elif [ -z "$stage_two_entry_tools" ]; then
     skip_gate "stage-two guest-entry matrix: not run on this host (all three QEMU system emulators, nice, bochs or the Bochs BIOS/VGA ROM images are not available)"
 else
     select_embedded_archs aarch64 x64 rv64
@@ -1710,7 +1845,9 @@ if have_swiftq; then
     # behind the same deployment-floor probe: while either foreign manifest
     # still declares a pre-macOS-26 floor the suite cannot compile on macOS,
     # and it enters automatically once that root cause is fixed.
-    if native_driverkit_suite_blocked ../devicekit; then
+    if ! swift_suite_selected "$root/../devicekit"; then
+        :
+    elif native_driverkit_suite_blocked ../devicekit; then
         skip_gate "NativeDriverKit host suite: not run on this macOS host (NativeDriverKit or LibTesseraTarwin still declares a pre-macOS-26 floor)"
     else
         run_swift_gate swift test --package-path "$root/../devicekit" \
@@ -1762,6 +1899,9 @@ if have_swiftq; then
         drivers/usb4 \
         drivers/virtio
     do
+        if ! swift_suite_selected "$root/$driver_package"; then
+            continue
+        fi
         if native_driverkit_suite_blocked "$driver_package"; then
             skip_gate "$driver_package host suite: not run on this macOS host (NativeDriverKit or LibTesseraTarwin still declares a pre-macOS-26 floor)"
             continue
@@ -1895,6 +2035,9 @@ if have_swiftq; then
         tvmm \
         tvmm/devices
     do
+        if ! swift_suite_selected "$root/$unit_package"; then
+            continue
+        fi
         if native_driverkit_suite_blocked "$unit_package"; then
             skip_gate "$unit_package host suite: not run on this macOS host (NativeDriverKit or LibTesseraTarwin still declares a pre-macOS-26 floor)"
             continue
@@ -1916,7 +2059,9 @@ if have_swiftq; then
     # reference it prepares. run.sh invokes `swift test` literally, so a
     # shim routes that compile through the machine-wide queue exactly as
     # the direct invocations above do.
-    if have python3 && have swift; then
+    if ! select_gate_group "$root/trfs/external-reference/run.sh"; then
+        :
+    elif have python3 && have swift; then
         xref_pin=$(sed -n "s/.*pip.*-q install '\(cryptography[^']*\)'.*/\1/p" \
             "$root/trfs/external-reference/run.sh" | head -n 1)
         xref_venv=$out/xref-venv
@@ -1947,8 +2092,12 @@ if have_swiftq; then
     # kernels are often readable only by root, so mirror the runner's kernel
     # discovery here and report missing harness evidence rather than turning
     # an unreadable host boot image into a VMM failure.
+    kvm_guest_deselected=
+    if ! select_gate_group "$root/tvmm/tests/linux-guest/run-kvm-tests.sh"; then
+        kvm_guest_deselected=yes
+    fi
     kvm_guest_ready=
-    if [ "$(uname -s)" = Linux ] && [ "$(uname -m)" = x86_64 ] &&
+    if [ -z "$kvm_guest_deselected" ] && [ "$(uname -s)" = Linux ] && [ "$(uname -m)" = x86_64 ] &&
         [ -r /dev/kvm ] && [ -w /dev/kvm ] && have swift && have nice; then
         kvm_guest_ready=yes
     fi
@@ -1984,7 +2133,9 @@ if have_swiftq; then
             done
         fi
     fi
-    if [ -n "$kvm_guest_ready" ] && [ -n "$kvm_guest_kernel" ]; then
+    if [ -n "$kvm_guest_deselected" ]; then
+        :
+    elif [ -n "$kvm_guest_ready" ] && [ -n "$kvm_guest_kernel" ]; then
         kvm_guest_shim=$out/kvm-guest-swift-shim
         write_swift_queue_shim "$kvm_guest_shim"
         kvm_guest_work=${TVMM_KVM_WORK:-$out/tvmm-kvm-tests}
@@ -2002,6 +2153,10 @@ fi
 # failed kernel assertion.
 run_guest_script() {
     script=$1
+    if ! gate_selected "$script"; then
+        note_gate_deselected "$script"
+        return 0
+    fi
     if [ -z "$guest_archs" ] || ! have timeout || ! have nice; then
         skip_gate "$script: not run on this host (no QEMU system emulator, timeout or nice is on PATH)"
         return 0
@@ -2084,7 +2239,9 @@ run_guest_script "$root/conformance/check-loader-guest.sh"
 # unconditionally, so it gates on the host covering every emulator and
 # embedded target. Its harness polls a bounded serial capture, so it needs
 # nice but not the timeout command the conformance guest plans use.
-if have qemu-system-aarch64 && have qemu-system-x86_64 && have qemu-system-riscv64 && have nice; then
+if ! select_gate_group "$root/conformance/check-storage-guest.sh"; then
+    :
+elif have qemu-system-aarch64 && have qemu-system-x86_64 && have qemu-system-riscv64 && have nice; then
     if embedded_toolchain; then
         select_embedded_archs aarch64 x64 rv64
         if [ -z "$embedded_missing_archs" ]; then
@@ -2138,7 +2295,9 @@ run_compile_script "$root/trfs/tests/GuestIO/check.sh"
 # the check itself, so the gate here is the whole harness: every emulator,
 # timeout, every embedded target and the complete swiftc, clang, ld.lld and
 # llvm-nm toolchain the scripts resolve as the compiler's siblings.
-if have qemu-system-aarch64 && have qemu-system-x86_64 && have qemu-system-riscv64 && have timeout; then
+if ! select_gate_group "$root/trfs/tests/BlockGuest/check.sh" "$root/trfs/tests/CpuAesGuest/check.sh"; then
+    :
+elif have qemu-system-aarch64 && have qemu-system-x86_64 && have qemu-system-riscv64 && have timeout; then
     select_embedded_archs aarch64 x64 rv64
     if [ -n "$embedded_missing_archs" ]; then
         skip_gate "TRFS guest boots: not run on this host (swiftc cannot compile Embedded Swift for $embedded_missing_archs)"
@@ -2176,7 +2335,9 @@ run_guest_script "$root/conformance/check-preemption-guest.sh"
 # paging) is configured on the emulated machine itself, so nothing here is
 # machine-local beyond QEMU. The doorbell phases name all three ISAs
 # unconditionally, so the plan gates on the host covering every one.
-if have qemu-system-aarch64 && have qemu-system-x86_64 && have qemu-system-riscv64 && have timeout && have nice; then
+if ! select_gate_group "$root/conformance/check-gpu-guest.sh"; then
+    :
+elif have qemu-system-aarch64 && have qemu-system-x86_64 && have qemu-system-riscv64 && have timeout && have nice; then
     # The architecture list is a deliberate word split: one argument per ISA.
     # shellcheck disable=SC2086
     select_embedded_archs $guest_archs
@@ -2201,7 +2362,9 @@ fi
 case $qemu_aarch64_major in
     ''|*[!0-9]*) qemu_aarch64_major=0 ;;
 esac
-if [ "$qemu_aarch64_major" -ge 8 ] && have timeout && have nice && embedded_swift_capable aarch64-none-none-elf; then
+if ! select_gate_group "$root/conformance/check-devices-guest.sh" "$root/conformance/check-device-restart-guest.sh" "$root/conformance/check-device-hotplug-guest.sh"; then
+    :
+elif [ "$qemu_aarch64_major" -ge 8 ] && have timeout && have nice && embedded_swift_capable aarch64-none-none-elf; then
     run_script_embedded "$root/conformance/check-devices-guest.sh"
     run_script_embedded "$root/conformance/check-device-restart-guest.sh"
     run_script_embedded "$root/conformance/check-device-hotplug-guest.sh"
@@ -2214,32 +2377,36 @@ fi
 # against the disk images. QEMU models UFS from 8.2 on, so the plan runs on
 # the subset of this host's emulated ISAs whose QEMU has the device; a host
 # with none reports it rather than failing it.
-dump_archs=""
-for dump_arch in $guest_archs; do
-    case $dump_arch in
-        aarch64) dump_qemu=qemu-system-aarch64 ;;
-        x64) dump_qemu=qemu-system-x86_64 ;;
-        rv64) dump_qemu=qemu-system-riscv64 ;;
-        *) continue ;;
-    esac
-    if "$dump_qemu" -device help 2>&1 | grep -q '^name "ufs-lu"'; then
-        dump_archs="$dump_archs $dump_arch"
-    fi
-done
-dump_archs=${dump_archs# }
-if [ -n "$dump_archs" ]; then
-    # The architecture list is a deliberate word split: one argument per ISA.
-    # shellcheck disable=SC2086
-    select_embedded_archs $dump_archs
-    dump_archs=$embedded_selected_archs
-    if [ -n "$embedded_missing_archs" ]; then
-        skip_gate "dump guest: not run for $embedded_missing_archs on this host (swiftc cannot compile that ISA's Embedded Swift target)"
-    fi
-fi
-if [ -n "$dump_archs" ] && have timeout && have nice; then
-    ( export TARWIN_GUEST_ARCHS="$dump_archs"; run_script_embedded "$root/conformance/check-dump-guest.sh" )
+if ! select_gate_group "$root/conformance/check-dump-guest.sh"; then
+    :
 else
-    skip_gate "dump guest: not run on this host (no QEMU with a UFS device and embedded Swift target, timeout or nice)"
+    dump_archs=""
+    for dump_arch in $guest_archs; do
+        case $dump_arch in
+            aarch64) dump_qemu=qemu-system-aarch64 ;;
+            x64) dump_qemu=qemu-system-x86_64 ;;
+            rv64) dump_qemu=qemu-system-riscv64 ;;
+            *) continue ;;
+        esac
+        if "$dump_qemu" -device help 2>&1 | grep -q '^name "ufs-lu"'; then
+            dump_archs="$dump_archs $dump_arch"
+        fi
+    done
+    dump_archs=${dump_archs# }
+    if [ -n "$dump_archs" ]; then
+        # The architecture list is a deliberate word split: one argument per ISA.
+        # shellcheck disable=SC2086
+        select_embedded_archs $dump_archs
+        dump_archs=$embedded_selected_archs
+        if [ -n "$embedded_missing_archs" ]; then
+            skip_gate "dump guest: not run for $embedded_missing_archs on this host (swiftc cannot compile that ISA's Embedded Swift target)"
+        fi
+    fi
+    if [ -n "$dump_archs" ] && have timeout && have nice; then
+        ( export TARWIN_GUEST_ARCHS="$dump_archs"; run_script_embedded "$root/conformance/check-dump-guest.sh" )
+    else
+        skip_gate "dump guest: not run on this host (no QEMU with a UFS device and embedded Swift target, timeout or nice)"
+    fi
 fi
 
 # The section 34.2 round-trip comparator measures the host Linux kernel's
@@ -2268,7 +2435,9 @@ fi
 # The deeper rows also need machine-local firmware, a TPM emulator and image
 # tools, so the matrix report is what distinguishes their missing harness
 # evidence from a contradiction of the boot contract.
-if [ -n "$guest_archs" ]; then
+if ! select_gate_group "$root/boot-tests.sh"; then
+    :
+elif [ -n "$guest_archs" ]; then
     select_embedded_archs aarch64 x64 rv64
     boot_embedded_archs=$embedded_selected_archs
     if [ -n "$embedded_missing_archs" ]; then
@@ -2507,6 +2676,9 @@ elif [ "$(uname -s)" = Darwin ]; then
     do
         package=${conformance_package%%:*}
         scratch=${conformance_package#*:}
+        if ! swift_suite_selected "$root/$package"; then
+            continue
+        fi
         if native_driverkit_suite_blocked "$package"; then
             skip_gate "$package hosted conformance suite: not run on this macOS host (NativeDriverKit or LibTesseraTarwin still declares a pre-macOS-26 floor)"
             continue
@@ -2655,7 +2827,10 @@ fi
 # without the firmware harness is reported rather than failed, exactly as a
 # missing emulator is.
 firmware_probe_archs=""
-if [ -n "${EMBEDDED_SWIFTC:-}" ] && [ -n "${QEMU_FIRMWARE:-}" ] &&
+firmware_probe_group_selected=yes
+if ! select_gate_group "$root/tarboot/tests/FirmwareProbe/run.sh" "$root/tarwin-syscall/tests/ExecutionProbe/run.sh" "$root/tarwin-device/tests/FirmwarePCI/run.sh" "$root/drivers/virtio/tests/GuestController/run.sh"; then
+    firmware_probe_group_selected=
+elif [ -n "${EMBEDDED_SWIFTC:-}" ] && [ -n "${QEMU_FIRMWARE:-}" ] &&
     have_swiftq && embedded_toolchain; then
     for fw_arch in aarch64 x86_64 riscv64; do
         case $fw_arch in
@@ -2677,7 +2852,9 @@ if [ -n "${EMBEDDED_SWIFTC:-}" ] && [ -n "${QEMU_FIRMWARE:-}" ] &&
     done
     firmware_probe_archs=${firmware_probe_archs# }
 fi
-if [ -n "$firmware_probe_archs" ]; then
+if [ -z "$firmware_probe_group_selected" ]; then
+    :
+elif [ -n "$firmware_probe_archs" ]; then
     # The architecture list is a deliberate word split: one argument per ISA.
     # shellcheck disable=SC2086
     ( export TARWIN_EMBEDDED_COMPILE_QUEUE=yes
@@ -2772,7 +2949,9 @@ for tool in mformat mcopy mmd openssl python3 truncate nice; do
         transfer_probe_tools=
     fi
 done
-if [ -n "$transfer_probe_tools" ] && have_swiftq && embedded_toolchain; then
+if ! select_gate_group "$root/tarboot/tests/AArch64TransferProbe/run.sh" "$root/tarboot/tests/X64TransferProbe/run.sh" "$root/tarboot/tests/RV64TransferProbe/run.sh"; then
+    :
+elif [ -n "$transfer_probe_tools" ] && have_swiftq && embedded_toolchain; then
     if have qemu-system-aarch64 && [ -n "$embedded_toolchain_lld_link" ] &&
         embedded_swift_capable aarch64-none-none-elf; then
         aarch64_code=
@@ -2868,30 +3047,34 @@ fi
 # equipment, so the gate reproduces the script's own discovery (TARWIN_LLDB,
 # the debugger beside the Swift toolchain, then PATH) and reports the plan
 # rather than failing it where no debugger exists.
-lldb_available=
-if [ -n "${TARWIN_LLDB:-}" ] && [ -x "${TARWIN_LLDB}" ]; then
-    lldb_available=yes
-elif have swiftc; then
-    lldb_resources=$(swiftc -print-target-info 2>/dev/null | sed -n 's/.*"runtimeResourcePath": "\(.*\)".*/\1/p')
-    if [ -n "$lldb_resources" ] && [ -x "$lldb_resources/../../bin/lldb" ]; then
+if ! select_gate_group "$root/conformance/check-stop-guest.sh"; then
+    :
+else
+    lldb_available=
+    if [ -n "${TARWIN_LLDB:-}" ] && [ -x "${TARWIN_LLDB}" ]; then
+        lldb_available=yes
+    elif have swiftc; then
+        lldb_resources=$(swiftc -print-target-info 2>/dev/null | sed -n 's/.*"runtimeResourcePath": "\(.*\)".*/\1/p')
+        if [ -n "$lldb_resources" ] && [ -x "$lldb_resources/../../bin/lldb" ]; then
+            lldb_available=yes
+        fi
+    fi
+    if [ -z "$lldb_available" ] && have lldb; then
         lldb_available=yes
     fi
-fi
-if [ -z "$lldb_available" ] && have lldb; then
-    lldb_available=yes
-fi
-if [ -n "$lldb_available" ] && [ -n "$guest_archs" ] && have timeout && have nice; then
-    # The architecture list is a deliberate word split: one argument per ISA.
-    # shellcheck disable=SC2086
-    select_embedded_archs $guest_archs
-    if [ -n "$embedded_missing_archs" ]; then
-        skip_gate "stop guest: not run for $embedded_missing_archs on this host (swiftc cannot compile that ISA's Embedded Swift target)"
+    if [ -n "$lldb_available" ] && [ -n "$guest_archs" ] && have timeout && have nice; then
+        # The architecture list is a deliberate word split: one argument per ISA.
+        # shellcheck disable=SC2086
+        select_embedded_archs $guest_archs
+        if [ -n "$embedded_missing_archs" ]; then
+            skip_gate "stop guest: not run for $embedded_missing_archs on this host (swiftc cannot compile that ISA's Embedded Swift target)"
+        fi
+        if [ -n "$embedded_selected_archs" ]; then
+            ( export TARWIN_GUEST_ARCHS="$embedded_selected_archs"; run_script_embedded "$root/conformance/check-stop-guest.sh" )
+        fi
+    else
+        skip_gate "stop guest: not run on this host (no LLDB, QEMU system emulator, timeout or nice)"
     fi
-    if [ -n "$embedded_selected_archs" ]; then
-        ( export TARWIN_GUEST_ARCHS="$embedded_selected_archs"; run_script_embedded "$root/conformance/check-stop-guest.sh" )
-    fi
-else
-    skip_gate "stop guest: not run on this host (no LLDB, QEMU system emulator, timeout or nice)"
 fi
 
 # The Metal presentation guest builds the metal-integration checker against
@@ -2899,7 +3082,9 @@ fi
 # It names all three ISAs unconditionally, so like the GPU guest it gates on
 # the host covering every emulator; the host Metal queue makes it a
 # macOS-only integration path.
-if [ "$(uname -s)" = Darwin ] && have qemu-system-aarch64 && have qemu-system-x86_64 && have qemu-system-riscv64 && have timeout && have nice; then
+if ! select_gate_group "$root/conformance/check-metal-guest.sh"; then
+    :
+elif [ "$(uname -s)" = Darwin ] && have qemu-system-aarch64 && have qemu-system-x86_64 && have qemu-system-riscv64 && have timeout && have nice; then
     select_embedded_archs aarch64 x64 rv64
     if [ -z "$embedded_missing_archs" ]; then
         run_script_embedded "$root/conformance/check-metal-guest.sh"
