@@ -65,6 +65,8 @@ syscall.valid-index	65537	jobThaw
 syscall.valid-index	65538	objectWait
 syscall.valid-index	65547	threadCreate
 syscall.valid-index	65548	threadStart
+syscall.valid-index	66048	processCreate
+syscall.valid-index	66049	processStart
 syscall.valid-index	66560	clockLeap
 syscall.valid-index	66561	clockSlew
 syscall.valid-index	66562	clockStep
@@ -133,6 +135,8 @@ syscall.invalid-index	65537	jobThaw
 syscall.invalid-index	65538	objectWait
 syscall.invalid-index	65547	threadCreate
 syscall.invalid-index	65548	threadStart
+syscall.invalid-index	66048	processCreate
+syscall.invalid-index	66049	processStart
 syscall.invalid-index	66560	clockLeap
 syscall.invalid-index	66561	clockSlew
 syscall.invalid-index	66562	clockStep

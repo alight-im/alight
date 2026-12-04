@@ -1,0 +1,194 @@
+import Foundation
+import TarwinSecurity
+import XCTest
+
+@testable import TarwinSecurityKernel
+
+private func x64Entry(
+  address: UInt64, writable: Bool = false, user: Bool = false, executable: Bool = false
+) -> UInt64 {
+  var word = address | 1
+  if writable { word |= 2 }
+  if user { word |= 4 }
+  if !executable { word |= UInt64(1) << 63 }
+  return word
+}
+
+/// Section 25.2.1 over a kernel composition's protected translation tables:
+/// the memory manager can store an entry only through the protected-data
+/// gate, and the store is judged from the entry's exact hardware encoding.
+final class KernelProtectedPageTableTests: XCTestCase {
+  func testLayoutPutsTranslationTablesAfterTheFixedProtectedRecords() throws {
+    let layout = try XCTUnwrap(
+      ProtectedDataLayout(
+        imageCapacity: 100, processCapacity: 300, pageWordCount: 512,
+        pageTablePageCount: 3))
+    XCTAssertEqual(layout.pageTableFirstWord % 512, 0)
+    XCTAssertEqual(layout.pageTableWordCount, 3 * 512)
+    XCTAssertGreaterThan(layout.pageTableFirstWord, layout.resourceFirstWord)
+    XCTAssertEqual(layout.wordCount, layout.pageTableFirstWord + layout.pageTableWordCount)
+    XCTAssertNil(
+      ProtectedDataLayout(
+        imageCapacity: 1, processCapacity: 1, pageWordCount: 512,
+        pageTablePageCount: Int.max))
+  }
+
+  func testAValidEntryIsStoredThroughTheGateAndARefusedOneWritesNothing() throws {
+    let fixture = try XCTUnwrap(Fixture(pageTablePages: 2))
+    let (port, data) = (fixture.port, fixture.data)
+    port.run(cpu: 0) {
+      let page: UInt64 = 0x4000_0000
+      let dataEntry = x64Entry(address: page, writable: true, user: true)
+      XCTAssertEqual(
+        data.writeProtectedPageTableEntry(
+          3, value: dataEntry, architecture: .x64, depthFromLeaf: 0, space: .user,
+          targetRole: { _, _ in .anonymous }),
+        .written)
+      XCTAssertEqual(data.readPageTableEntry(3), dataEntry)
+      XCTAssertEqual(port.load(data.layout.pageTableFirstWord + 3), dataEntry)
+
+      // W^X is judged from the hardware bits, not from the role the caller
+      // says the target has.
+      let executableData = x64Entry(address: page, writable: true, user: true, executable: true)
+      XCTAssertEqual(
+        data.writeProtectedPageTableEntry(
+          3, value: executableData, architecture: .x64, depthFromLeaf: 0, space: .user,
+          targetRole: { _, _ in .anonymous }),
+        .invalid)
+      XCTAssertEqual(data.readPageTableEntry(3), dataEntry)
+
+      // A signed-code page cannot become writable, and an unknown physical
+      // extent cannot be mapped at all.
+      XCTAssertEqual(
+        data.writeProtectedPageTableEntry(
+          4, value: dataEntry, architecture: .x64, depthFromLeaf: 0, space: .user,
+          targetRole: { _, _ in .signedImageCode }),
+        .invalid)
+      XCTAssertEqual(
+        data.writeProtectedPageTableEntry(
+          4, value: dataEntry, architecture: .x64, depthFromLeaf: 0, space: .user,
+          targetRole: { _, _ in nil }),
+        .invalid)
+      XCTAssertEqual(data.readPageTableEntry(4), 0)
+
+      // The second page of the region uses the same CPU's alias for that
+      // page; offsets outside the region never reach record memory.
+      XCTAssertEqual(
+        data.writeProtectedPageTableEntry(
+          513, value: dataEntry, architecture: .x64, depthFromLeaf: 0, space: .user,
+          targetRole: { _, _ in .anonymous }),
+        .written)
+      XCTAssertEqual(data.readPageTableEntry(513), dataEntry)
+      XCTAssertEqual(
+        data.writeProtectedPageTableEntry(
+          1024, value: dataEntry, architecture: .x64, depthFromLeaf: 0, space: .user,
+          targetRole: { _, _ in .anonymous }),
+        .invalid)
+      XCTAssertFalse(port.interruptsMasked)
+      XCTAssertFalse(port.aliasOpen)
+    }
+    XCTAssertEqual(port.refusedStores, 0)
+  }
+
+  func testProtectedDataWithoutAPageTableRegionRefusesEveryEntryWrite() throws {
+    let fixture = try XCTUnwrap(Fixture())
+    fixture.port.run(cpu: 0) {
+      XCTAssertEqual(
+        fixture.data.writeProtectedPageTableEntry(
+          0, value: x64Entry(address: 0x4000, writable: true, user: true),
+          architecture: .x64, depthFromLeaf: 0, space: .user,
+          targetRole: { _, _ in .anonymous }),
+        .invalid)
+      XCTAssertFalse(fixture.port.aliasOpen)
+    }
+  }
+
+  func testPageTableWriteOnNoCPUAndAliasCloseFailureStoreNothingFurther() throws {
+    let fixture = try XCTUnwrap(Fixture(pageTablePages: 1))
+    let (port, data) = (fixture.port, fixture.data)
+    let entry = x64Entry(address: 0x4000_0000, writable: true, user: true)
+    XCTAssertEqual(
+      data.writeProtectedPageTableEntry(
+        0, value: entry, architecture: .x64, depthFromLeaf: 0, space: .user,
+        targetRole: { _, _ in .anonymous }),
+      .aliasOpenFailed)
+    XCTAssertEqual(data.readPageTableEntry(0), 0)
+
+    port.run(cpu: 0) {
+      port.closeFails = true
+      XCTAssertEqual(
+        data.writeProtectedPageTableEntry(
+          0, value: entry, architecture: .x64, depthFromLeaf: 0, space: .user,
+          targetRole: { _, _ in .anonymous }),
+        .aliasCloseFailed)
+      XCTAssertTrue(data.aliasLeftOpen)
+      XCTAssertTrue(port.interruptsMasked)
+      XCTAssertEqual(
+        data.writeProtectedPageTableEntry(
+          1, value: entry, architecture: .x64, depthFromLeaf: 0, space: .user,
+          targetRole: { _, _ in .anonymous }),
+        .aliasCloseFailed)
+    }
+  }
+
+  func testIndependentEntriesOnDifferentCPUsProceedTogether() throws {
+    let fixture = try XCTUnwrap(Fixture(cpus: 2, pageTablePages: 2))
+    let (port, data) = (fixture.port, fixture.data)
+    let entry = x64Entry(address: 0x4000_0000, writable: true, user: true)
+    let ready = DispatchSemaphore(value: 0)
+    let start = DispatchSemaphore(value: 0)
+    let group = DispatchGroup()
+    let failures = Failures()
+    for cpu in 0..<2 {
+      group.enter()
+      DispatchQueue.global().async {
+        port.run(cpu: cpu) {
+          ready.signal()
+          start.wait()
+          let word = cpu * 512 + 7
+          for _ in 0..<500 {
+            if data.writeProtectedPageTableEntry(
+              word, value: entry, architecture: .x64, depthFromLeaf: 0, space: .user,
+              targetRole: { _, _ in .anonymous }) != .written
+            {
+              failures.add("cpu \(cpu)")
+              break
+            }
+          }
+        }
+        group.leave()
+      }
+    }
+    ready.wait()
+    ready.wait()
+    start.signal()
+    start.signal()
+    group.wait()
+    XCTAssertEqual(failures.all, [])
+    port.run(cpu: 0) {
+      XCTAssertEqual(data.readPageTableEntry(7), entry)
+      XCTAssertEqual(data.readPageTableEntry(519), entry)
+    }
+  }
+
+  func testANestedProtectedStoreFromTheRoleLookupIsRefusedBusy() throws {
+    let fixture = try XCTUnwrap(Fixture(pageTablePages: 1))
+    let (port, data) = (fixture.port, fixture.data)
+    port.run(cpu: 0) {
+      var nested: GatedWriteOutcome?
+      let entry = x64Entry(address: 0x4000_0000, writable: true, user: true)
+      let outcome = data.writeProtectedPageTableEntry(
+        0, value: entry, architecture: .x64, depthFromLeaf: 0, space: .user,
+        targetRole: { _, _ in
+          nested = data.createResource(kind: 1, object: 9, rights: 1)
+          return .anonymous
+        })
+      XCTAssertEqual(outcome, .written)
+      XCTAssertEqual(nested, .busy)
+      XCTAssertEqual(data.resourceRights(kind: 1, object: 9), 0)
+      XCTAssertEqual(data.readPageTableEntry(0), entry)
+      XCTAssertFalse(port.interruptsMasked)
+      XCTAssertFalse(port.aliasOpen)
+    }
+  }
+}

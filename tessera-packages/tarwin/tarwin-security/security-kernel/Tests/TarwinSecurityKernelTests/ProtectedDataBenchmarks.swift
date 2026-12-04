@@ -67,6 +67,41 @@ final class KernelProtectedDataBenchmarks: XCTestCase {
     return result
   }
 
+  /// Nanoseconds for `operations` gated page-table-entry writes in a
+  /// protected translation-table region of `pages` pages. Each write uses the
+  /// last page: reaching it must be index arithmetic, never a scan of the
+  /// region or of the entries already written.
+  private func pageTableWriteCost(pages: Int, operations: Int) throws -> UInt64 {
+    let fixture = try XCTUnwrap(Fixture(pageTablePages: pages))
+    let data = fixture.data
+    var cost: UInt64 = 0
+    fixture.port.run(cpu: 0) {
+      let entry = UInt64(0x4000_0000) | 1 | 2 | 4 | (UInt64(1) << 63)
+      let word = (pages - 1) * 512 + 3
+      cost = best(5) {
+        for _ in 0..<operations {
+          guard
+            data.writeProtectedPageTableEntry(
+              word, value: entry, architecture: .x64, depthFromLeaf: 0, space: .user,
+              targetRole: { _, _ in .anonymous }) == .written
+          else { return XCTFail("page-table write refused") }
+        }
+      }
+    }
+    return cost
+  }
+
+  func testPageTableWriteCostDoesNotGrowWithTheRegion() throws {
+    let operations = 1_000
+    _ = try pageTableWriteCost(pages: 2, operations: operations)
+    let small = try pageTableWriteCost(pages: 2, operations: operations)
+    let large = try pageTableWriteCost(pages: 256, operations: operations)
+    print(
+      "kernel protected page-table writes, \(operations) entries:",
+      "\(small) ns in 2 pages, \(large) ns in 256")
+    XCTAssertLessThan(large, small * 6 + 1_000_000)
+  }
+
   func testOperationCostDoesNotGrowWithTheTablesOrTheMachine() throws {
     let operations = 2_000
     _ = try cost(live: 16, cpus: 1, operations: operations)

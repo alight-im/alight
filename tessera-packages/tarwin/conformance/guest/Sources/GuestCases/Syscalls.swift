@@ -95,10 +95,14 @@ private final class CallWorld {
   var clockSpace: KernelClockSpace?
   var clocks: KernelClockSpace { clockSpace! }
   var clockChanges: [UInt64?] = []
-  /// The registered `Clock` and `Power` resources (§9.4). The boot path
-  /// hands a handle to the one service each belongs to.
+  /// The registered `Clock`, `Power` and `Launch` resources (§9.4). The
+  /// boot path hands a handle to the one service each belongs to.
   var clockResource: UnsafePointer<ObjectHeader>?
   var powerResource: UnsafePointer<ObjectHeader>?
+  var launchResource: UnsafePointer<ObjectHeader>?
+  /// The object identifier source the object space uses, for the fixture
+  /// objects (an executable's node) a scenario adds to a process's table.
+  var koidSource: UnsafeMutablePointer<KoidSource>?
   /// Whether the process holds `tessera.power.wake`.
   var wakeEntitled = false
   /// How often the timer space asked a processor to program its timer.
@@ -118,6 +122,12 @@ private final class CallWorld {
   var regions: [ThreadStackRegion] = []
   var regionsReleased = 0
   var launches: [(thread: UInt64, launch: ThreadLaunch)] = []
+  /// What the loader/memory machine made for `Process.create`, and what it
+  /// took back when no process came of it.
+  var imageEntitlements: UInt64 = .max
+  var imagesMade: [(executable: UInt64, map: UInt64, stack: UInt64)] = []
+  var imagesDiscarded: [UInt64] = []
+  var nextImageMap: UInt64 = 1
 
   /// The kernel's exception lanes and the exchanges in flight (§11.4),
   /// bound into the task space; what the machine was asked to do for the
@@ -220,6 +230,7 @@ private final class CallWorld {
 
     let koids = slab(KoidSource.self, 1)
     koids.initializeElement(at: 0, to: KoidSource())
+    koidSource = koids.baseAddress!
     func queue() -> UnsafePointer<AddressQueue>? {
       let buckets = slab(AddressBucket.self, 16)
       for index in buckets.indices { buckets.initializeElement(at: index, to: AddressBucket()) }
@@ -341,7 +352,7 @@ private final class CallWorld {
     // sealed as at the end of a kernel's boot, and the clocks started at
     // counter zero with no real-time clock to read UTC from.
     let rootJob = tasks.pointee.rootJob.pointee.koid
-    let resourceHeaders = slab(ObjectHeader.self, 2)
+    let resourceHeaders = slab(ObjectHeader.self, 3)
     for index in resourceHeaders.indices {
       guard
         let header = ObjectHeader(
@@ -356,12 +367,14 @@ private final class CallWorld {
     let directory = slab(ResourceDirectory.self, 1)
     directory.initializeElement(at: 0, to: made)
     guard directory[0].register(resourceHeaders[0], kind: .clock) == .created,
-      directory[0].register(resourceHeaders[1], kind: .power) == .created
+      directory[0].register(resourceHeaders[1], kind: .power) == .created,
+      directory[0].register(resourceHeaders[2], kind: .launch) == .created
     else { return nil }
     directory[0].seal()
     tasks.pointee.bind(resources: UnsafePointer(directory.baseAddress!))
     clockResource = UnsafePointer(resourceHeaders.baseAddress!)
     powerResource = UnsafePointer(resourceHeaders.baseAddress! + 1)
+    launchResource = UnsafePointer(resourceHeaders.baseAddress! + 2)
     let timePage = UnsafeMutableRawBufferPointer.allocate(byteCount: 16384, alignment: 16384)
     timePage.initializeMemory(as: UInt8.self, repeating: 0)
     storage.append(timePage.baseAddress!)
@@ -488,6 +501,17 @@ private final class CallWorld {
   /// and nothing uses its stacks.
   func releaseRegion(thread: UInt64) {
     guard let index = regions.firstIndex(where: { $0.thread == thread }) else { return }
+    regions.remove(at: index)
+    regionsReleased += 1
+  }
+  /// The anonymous reservation a process image no longer needs. Creation
+  /// reserves it before the process and its main thread have koids; once the
+  /// thread is prepared the region carries both.
+  func releaseImageRegion(_ launch: ThreadLaunch) {
+    let base = launch.stackBase - ThreadLaunch.minimumGuardBytes
+    guard let index = regions.firstIndex(where: { $0.thread == 0 && $0.base == base }) else {
+      return
+    }
     regions.remove(at: index)
     regionsReleased += 1
   }
@@ -752,7 +776,23 @@ private struct CallGuestMachine: ThreadControlMachine, TaskUsageMachine, TimerCa
     of process: UnsafeMutablePointer<ProcessCallState>
   ) -> ThreadPreparation {
     let koid = thread.pointee.koid
-    if let region = world.regions.first(where: { $0.thread == koid }) {
+    var regionIndex = world.regions.firstIndex(where: { $0.thread == koid })
+    if regionIndex == nil,
+      let anonymous = world.regions.firstIndex(where: {
+        $0.thread == 0 && $0.stack.lowerBound == launch.stackBase
+          && $0.stackBytes == launch.stackSize && $0.control.contains(launch.threadControlBlock)
+      })
+    {
+      // A process image is prepared before the process and its main thread
+      // exist. The first launch of that image adopts its reservation, so a
+      // failure from here is cleaned up with the process like any other
+      // thread's stack.
+      world.regions[anonymous].thread = koid
+      world.regions[anonymous].process = process.pointee.koid
+      regionIndex = anonymous
+    }
+    if let index = regionIndex {
+      let region = world.regions[index]
       guard launch.stackBase == region.stack.lowerBound, launch.stackSize == region.stackBytes,
         region.guardBytes >= ThreadLaunch.minimumGuardBytes,
         region.control.contains(launch.threadControlBlock)
@@ -840,6 +880,51 @@ extension CallGuestMachine: DebugBreakMachine {
     let registers = UnsafeBufferPointer(start: state.baseAddress!, count: 8)
     let backtrace = UnsafeBufferPointer(start: state.baseAddress! + 8, count: 4)
     body(world.userBase + 64, registers, backtrace)
+  }
+}
+
+/// The loader and memory manager's side of `Process.create` (§11.2): an
+/// executable image is an entry in the image's user block, a region for the
+/// main thread and the pinned per-process storage the task space is handed.
+extension CallGuestMachine: ProcessLaunchMachine {
+  func prepareProcess(
+    executable: UnsafePointer<ObjectHeader>, identity: ProcessIdentity, stackSize: UInt64
+  ) -> ProcessPreparation {
+    let page = CallWorld.pageBytes
+    let asked = stackSize == 0 ? CallWorld.defaultStackBytes : stackSize
+    guard asked <= UInt64.max - (page - 1) else { return .invalidArgument }
+    let stackBytes = (asked + page - 1) & ~(page - 1)
+    let reserved = world.reserve(
+      thread: 0, process: 0, guardBytes: ThreadLaunch.minimumGuardBytes,
+      stackBytes: stackBytes, controlBytes: page)
+    let base: UInt64
+    switch reserved {
+    case .reserved(let lowest): base = lowest
+    case .invalidArgument: return .invalidArgument
+    case .outOfMemory: return .outOfMemory
+    }
+    let stackBase = base + ThreadLaunch.minimumGuardBytes
+    guard
+      let launch = ThreadLaunch(
+        entry: world.userBase + 64, argument: 0, stackBase: stackBase, stackSize: stackBytes,
+        threadControlBlock: stackBase + stackBytes)
+    else { return .invalidArgument }
+    let threads = world.slab(ThreadSlot.self, CallWorld.threads)
+    for index in threads.indices { threads.initializeElement(at: index, to: ThreadSlot()) }
+    let storage = ProcessStorage(
+      threads: threads, cells: world.slab(HandleCell.self, CallWorld.cells))
+    let map = world.nextImageMap
+    world.nextImageMap &+= 1
+    world.imagesMade.append((executable.pointee.koid, map, stackBytes))
+    return .ready(
+      ProcessImage(
+        map: map, launch: launch, executableEntitlements: world.imageEntitlements,
+        salt: UInt8(truncatingIfNeeded: map), storage: storage))
+  }
+
+  func discardProcess(_ image: ProcessImage) {
+    world.imagesDiscarded.append(image.map)
+    world.releaseImageRegion(image.launch)
   }
 }
 
@@ -1017,7 +1102,10 @@ private typealias ProcessProviders = Pair<
   ProcessCurrentCalls<TaskContext>,
   Pair<
     ProcessExitCalls<TaskContext>,
-    Pair<ProcessControlCalls<TaskContext>, JobControlCalls<TaskContext>>
+    Pair<
+      ProcessControlCalls<TaskContext>,
+      Pair<JobControlCalls<TaskContext>, ProcessCreationCalls<TaskContext>>
+    >
   >
 >
 private typealias ThreadProviders = Pair<
@@ -1145,7 +1233,9 @@ private struct Calls {
       second: Pair(
         first: ProcessExitCalls(context: tasks),
         second: Pair(
-          first: ProcessControlCalls(context: tasks), second: JobControlCalls(context: tasks))))
+          first: ProcessControlCalls(context: tasks),
+          second: Pair(
+            first: JobControlCalls(context: tasks), second: ProcessCreationCalls(context: tasks)))))
     let threads: ThreadProviders = Pair(
       first: ThreadCurrentCalls(context: tasks),
       second: Pair(
@@ -1764,16 +1854,22 @@ private func invalidRejected(_ k: Calls, _ number: UInt64) -> Bool? {
 
 // MARK: The job, process and thread calls
 
+/// The handles and fixture object of one `Process.create` scenario.
+private struct ProcessFixture {
+  var launch, job, root, node, bootstrap, peer, options: UInt64
+  var nodeObject: UnsafePointer<ObjectHeader>
+}
+
 extension Calls {
   var machine: CallGuestMachine { CallGuestMachine(world: world, threadSlot: 0) }
 
   /// Give this process a handle to `object`, as a launch path installs the
   /// first handles of a process.
-  func install(_ object: UnsafePointer<ObjectHeader>) -> UInt64? {
+  func install(_ object: UnsafePointer<ObjectHeader>, rights: UInt64 = TarwinRights.defaultCreated)
+    -> UInt64?
+  {
     process.pointee.withTable(space: UnsafePointer(world.space), machine: machine) { table, _ in
-      if case .installed(let name) = table.install(object, rights: TarwinRights.defaultCreated) {
-        return name
-      }
+      if case .installed(let name) = table.install(object, rights: rights) { return name }
       return nil
     }
   }
@@ -1786,6 +1882,53 @@ extension Calls {
       return header
     }
     return nil
+  }
+
+  /// A fixture object the kernel did not make through one of the composed
+  /// calls: an executable's node in the process-creation scenarios.
+  func rawObject(_ kind: UInt32) -> UnsafePointer<ObjectHeader>? {
+    guard let source = world.koidSource else { return nil }
+    let buffer = world.slab(ObjectHeader.self, 1)
+    guard
+      let header = ObjectHeader(
+        source: source.pointee, ownerJob: world.tasks.pointee.rootJob.pointee.koid,
+        kind: kind, maximumRights: TarwinRights.genericMask)
+    else { return nil }
+    buffer.initializeElement(at: 0, to: header)
+    return UnsafePointer(buffer.baseAddress!)
+  }
+
+  /// The Launcher's fixture for `Process.create`: the registered resource,
+  /// a job, an executable node, the child end of a bootstrap channel and
+  /// the options record in user memory. `peer` stays the Launcher's end.
+  func processFixture(stack: UInt64 = 4096, entitlements: UInt64 = 0) -> ProcessFixture? {
+    guard let launchObject = world.launchResource, let launch = install(launchObject),
+      let job = job(processes: 2), let nodeObject = rawObject(TarwinKind.node),
+      let node = install(nodeObject, rights: TarwinRights.read | TarwinRights.execute),
+      let ends = channel()
+    else { return nil }
+    let at: UInt64 = 2048
+    setWord(at, node)
+    setWord(at + 8, ends.a)
+    setWord(at + 16, 0xA11)
+    setWord(at + 24, 0x7EA)
+    setWord(at + 32, entitlements)
+    setWord(at + 40, stack)
+    setWord(at + 48, UInt64(3) << 32 | 2)
+    setWord(at + 56, 0)
+    return ProcessFixture(
+      launch: launch, job: job.name, root: job.root, node: node, bootstrap: ends.a,
+      peer: ends.b, options: user + at, nodeObject: nodeObject)
+  }
+
+  /// Every handle of a process fixture that a refused creation left in the
+  /// Launcher's table. After a successful creation `bootstrap` is the
+  /// child's initial handle instead and is not the Launcher's to close.
+  func closeFixture(_ fixture: ProcessFixture, created: UInt64? = nil) -> Bool {
+    var names = [fixture.launch, fixture.job, fixture.root, fixture.node, fixture.peer]
+    if created == nil { names.append(fixture.bootstrap) }
+    if let created { names.append(created) }
+    return close(names)
   }
 
   /// Another process, in `job` or in the root job, and the calls it makes.
@@ -2069,6 +2212,37 @@ private func taskCallExecuted(_ shared: Calls, _ number: UInt64) -> Bool? {
         k.world.regionsReleased == 1
       else { return false }
       return k.close([made.first])
+    }
+  case TarwinCall.processCreate:
+    // The Launcher makes a process around its bootstrap channel: the image
+    // and the suspended main thread are prepared, the process handle and
+    // identifier come back, and the bootstrap name leaves the Launcher's
+    // table for the child's initial handle.
+    return scene { k in
+      guard let fixture = k.processFixture() else { return false }
+      let made = k.call(number, fixture.launch, fixture.job, fixture.options)
+      guard k.ok(made), made.first != 0, made.second != 0, let process = k.info(made.first),
+        process.kind == UInt64(TarwinKind.process), process.koid == made.second,
+        k.world.imagesMade.count == 1, k.world.imagesMade[0].executable == fixture.nodeObject.pointee.koid,
+        k.world.imagesMade[0].stack == 4096, k.world.imagesDiscarded.isEmpty,
+        k.world.prepared == 1, k.world.launches.count == 1, k.world.started.isEmpty,
+        k.info(fixture.bootstrap) == nil
+      else { return false }
+      return k.closeFixture(fixture, created: made.first)
+    }
+  case TarwinCall.processStart:
+    // The suspended main thread of a process the Launcher created runs;
+    // starting it again is not another start.
+    return scene { k in
+      guard let fixture = k.processFixture() else { return false }
+      let made = k.call(TarwinCall.processCreate, fixture.launch, fixture.job, fixture.options)
+      guard k.ok(made), let launch = k.world.launches.last, k.world.started.isEmpty else {
+        return false
+      }
+      guard k.ok(k.call(number, made.first)), k.world.started == [launch.thread],
+        k.refused(k.call(number, made.first), 23), k.world.started == [launch.thread]
+      else { return false }
+      return k.closeFixture(fixture, created: made.first)
     }
   case TarwinCall.crashSetReporter:
     // The channel the process names, held with Write, is registered as its
@@ -2408,6 +2582,61 @@ private func taskCallRejected(_ shared: Calls, _ number: UInt64) -> Bool? {
       return k.handles == before + 1 && k.world.regions.count == 2
         && k.world.regionsReleased == released + 1
         && k.world.threadSpace.pointee.threadCount == 2 && k.world.started.count == 2
+    }
+  case TarwinCall.processCreate:
+    return scene { k in
+      guard let fixture = k.processFixture(), let event = k.event(),
+        let wrongResourceObject = k.world.clockResource,
+        let wrongResource = k.install(wrongResourceObject),
+        let readOnlyNode = k.install(fixture.nodeObject, rights: TarwinRights.read),
+        let narrowJob = k.narrowed(fixture.job), let narrowBootstrap = k.narrowed(fixture.bootstrap)
+      else { return false }
+      // Resource, job, executable and bootstrap handles are resolved to
+      // exactly their types and rights; malformed options are refused before
+      // the loader is asked for an image.
+      guard k.refused(k.call(number, noName, fixture.job, fixture.options), 2),
+        k.refused(k.call(number, fixture.job, fixture.job, fixture.options), 3),
+        k.refused(k.call(number, wrongResource, fixture.job, fixture.options), 4),
+        k.refused(k.call(number, fixture.launch, noName, fixture.options), 2),
+        k.refused(k.call(number, fixture.launch, fixture.node, fixture.options), 3),
+        k.refused(k.call(number, fixture.launch, narrowJob, fixture.options), 4),
+        k.refused(k.call(number, fixture.launch, fixture.job, k.userEnd - 8), 1),
+        k.refused(k.call(number, fixture.launch, fixture.job, k.userEnd), 1)
+      else { return false }
+      k.setWord(2048, event)
+      let wrongExecutable = k.call(number, fixture.launch, fixture.job, fixture.options)
+      k.setWord(2048, readOnlyNode)
+      let unreadableExecutable = k.call(number, fixture.launch, fixture.job, fixture.options)
+      k.setWord(2048, fixture.node)
+      k.setWord(2056, event)
+      let wrongBootstrap = k.call(number, fixture.launch, fixture.job, fixture.options)
+      k.setWord(2056, narrowBootstrap)
+      let untransferableBootstrap = k.call(number, fixture.launch, fixture.job, fixture.options)
+      k.setWord(2056, fixture.bootstrap)
+      k.setWord(2104, 1)
+      let reserved = k.call(number, fixture.launch, fixture.job, fixture.options)
+      k.setWord(2104, 0)
+      k.setWord(2096, UInt64(4) << 32 | 2)
+      let flags = k.call(number, fixture.launch, fixture.job, fixture.options)
+      k.setWord(2096, UInt64(3) << 32 | 2)
+      guard k.refused(wrongExecutable, 3), k.refused(unreadableExecutable, 4),
+        k.refused(wrongBootstrap, 3), k.refused(untransferableBootstrap, 4),
+        k.refused(reserved, 1), k.refused(flags, 1), k.world.imagesMade.isEmpty,
+        k.world.imagesDiscarded.isEmpty, k.world.prepared == 0
+      else { return false }
+      return k.closeFixture(fixture)
+        && k.close([event, wrongResource, readOnlyNode, narrowJob, narrowBootstrap])
+    }
+  case TarwinCall.processStart:
+    return scene { k in
+      guard let fixture = k.processFixture(), let event = k.event() else { return false }
+      let made = k.call(TarwinCall.processCreate, fixture.launch, fixture.job, fixture.options)
+      guard k.ok(made), let narrow = k.narrowed(made.first) else { return false }
+      guard k.refused(k.call(number, noName), 2), k.refused(k.call(number, 0), 2),
+        k.refused(k.call(number, event), 3), k.refused(k.call(number, fixture.job), 3),
+        k.refused(k.call(number, narrow), 4), k.world.started.isEmpty
+      else { return false }
+      return k.closeFixture(fixture, created: made.first) && k.close([event, narrow])
     }
   case TarwinCall.crashSetReporter:
     return scene { k in
