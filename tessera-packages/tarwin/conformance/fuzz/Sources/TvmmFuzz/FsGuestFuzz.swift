@@ -419,7 +419,11 @@ final class FsSession {
       let flags: UInt32 = [0xffff_ffff, FsOpcode.mapAlignmentFlag, 0, 0x7ff][Int(c & 3)]
       payload = wire.put32(version.0) + wire.put32(version.1) + wire.put32(UInt32(b) << 12)
         + wire.put32(flags)
+      // A longer INIT, as later minors send; one of 7.36's sixty-four
+      // bytes; one cut short of the four fields.
       if d & 1 != 0 { payload += [UInt8](repeating: 0, count: 8) }
+      if d & 8 != 0 { payload += (0..<48).map { UInt8(truncatingIfNeeded: $0 &* 7 &+ 1) } }
+      if d & 4 != 0 { payload.removeLast(4) }
       room = d & 2 != 0 ? 79 : 80
     case 1:
       opcode = [1, 3, 15, 16, FsOpcode.destroy, 0, 0x1234_5678, 0x1a00_0000][Int(a & 7)]

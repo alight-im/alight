@@ -13,7 +13,7 @@ import TvmmFuzz
     "connect:connected", "connect:pending", "connect:nobody", "guest:request", "packet:2",
     "guest:5:sound", "send:all", "send:part", "send:none", "send:failed", "read:data",
     "read:end", "read:failed", "read:broken", "packet:5", "packet:4", "packet:6", "finish",
-    "open:true", "open:false", "open:again", "packet:1", "guest:2:sound", "established",
+    "open:true", "open:false", "open:again", "open:unaccepted", "packet:1", "guest:2:sound", "established",
     "guest:stray", "guest:stray-reset", "packet:3", "transmit:wait", "guest:filtered",
     "guest:1:refused", "guest:2:refused", "guest:5:refused", "guest:6:refused",
     "guest:5:early", "guest:guess", "guest:3:true", "reset", "transport-reset", "event",
@@ -34,7 +34,7 @@ import TvmmFuzz
 
 /// Defects of the switch the harness has found and its owner has not fixed
 /// (README, open findings).
-private let knownSocketSwitchFindings: Set<String> = ["unnegotiated-kind-sent"]
+private let knownSocketSwitchFindings: Set<String> = []
 
 @Test func hostileGuestsAndHostsNeverMoveTheSocketSwitchOffWhatWasSent() {
   var engine = FuzzEngine<TvmmVsockFuzz>(seed: 0x7673_6f63)
@@ -50,7 +50,4 @@ private let knownSocketSwitchFindings: Set<String> = ["unnegotiated-kind-sent"]
     }
   }
   #expect(engine.corpusEntryCount > seeded)
-  withKnownIssue("a stream of messages offered to a guest that did not negotiate them") {
-    #expect(engine.failures.isDisjoint(with: knownSocketSwitchFindings))
-  }
 }

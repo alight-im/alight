@@ -45,7 +45,7 @@ public enum TvmmIommuFuzz: FuzzTarget {
     "probe-differs-from-composition", "refused-probe-carries-properties",
     "event-without-buffer", "event-buffer-out-of-order", "sound-buffer-returned-unused",
     "fault-fabricated", "fault-differs-from-report", "fault-report-malformed",
-    "unmanaged-fault-accepted", "pending-fault-not-delivered",
+    "unmanaged-fault-accepted", "pending-fault-not-delivered", "held-fault-not-scheduled",
   ]
 
   static let ramBase: UInt64 = 0x8000
@@ -123,6 +123,9 @@ final class IommuSession {
   /// A sound driver brought the device up and nothing since was done to
   /// the transport that a sound driver would not do.
   var honest = false
+  /// A sound driver brought the device up to the step before DRIVER_OK and
+  /// has done nothing since that a sound driver would not.
+  var waiting = false
   /// Queues every chain so far was a sound one.
   var sound = [false, false]
   /// The event buffers the device owns are the ones the harness lists.
@@ -326,11 +329,15 @@ final class IommuSession {
       machine.mood.refusesReset = mood & 2 != 0
       machine.mood.refusesPin = mood & 4 != 0
       machine.mood.refusesInterrupt = mood & 8 != 0
-      if machine.mood.refuses { honest = false }
+      if machine.mood.refuses {
+        honest = false
+        waiting = false
+      }
       edge("mood:\(mood & 15)")
     case 10:
       let result = barWrite(20, 1, 0)
       honest = false
+      waiting = false
       edge("reset:\(result)")
     default:
       let sub = bytes.u8()
@@ -345,10 +352,32 @@ final class IommuSession {
         edge("resume:\(resumed)")
       case 2:
         honest = honest && value & 7 == 6
+        waiting = waiting && value & 7 == 6
         edge("command:\(configWrite(4, 2, UInt64(value & 7)))")
       default:
-        honest = false
-        edge("status:\(barWrite(20, 1, UInt64(value)))")
+        // The driver that stopped before DRIVER_OK says it now: from here
+        // it is the sound driver it was, and what the device kept for it
+        // is owed (VM-059).
+        let completes = waiting && !stale && value == 15
+        let asked = machine.scheduled
+        let result = barWrite(20, 1, UInt64(value))
+        honest = completes && result == .completed
+        waiting = false
+        edge("status:\(result)")
+        if honest {
+          edge("driver-ok:late:\(machine.pending.isEmpty ? "nothing" : "held")")
+          if !machine.pending.isEmpty, sound[1], tracked, let first = machine.posted.first,
+            first.size >= 24
+          {
+            // The device cannot use the buffers inside the driver's write;
+            // it asks the host to run it.
+            require(machine.scheduled > asked, "held-fault-not-scheduled")
+          }
+          prepare()
+          iommu.resume()
+          settle()
+          delivered()
+        }
       }
     }
     if machine.resets != resets { forget() }
@@ -444,6 +473,7 @@ final class IommuSession {
       write(28, 2, 1)
     }
     // Option 16: a driver that stops before DRIVER_OK.
+    let prepared = done
     if options & 16 == 0 { write(20, 1, 15) } else { done = false }
     if done {
       // Virtio 1.3 section 5.13.4: the page sizes, the input range, the
@@ -462,7 +492,8 @@ final class IommuSession {
     }
     if willing, options & 16 == 0 { require(done, "sound-driver-refused") }
     honest = willing && done
-    sound = [honest, honest]
+    waiting = willing && prepared && options & 16 != 0
+    sound = [honest || waiting, honest || waiting]
     edge("bring-up:\(done):\(byMessage):\(options >> 1 & 15)")
   }
 

@@ -50,7 +50,7 @@ public enum TvmmVsockFuzz: FuzzTarget {
     "credit-request-not-answered", "reset-never-sent", "connected-as-other-kind",
     "stream-used-as-other-kind", "stream-message-differs", "message-read-before-last-ended",
     "message-beyond-guest-buffer", "long-message-kept-connection", "message-end-misplaced",
-    "unnegotiated-kind-sent",
+    "unnegotiated-kind-sent", "unaccepted-kind-opened",
   ]
 
   public static func evaluate(_ input: [UInt8]) -> FuzzEvaluation {
@@ -116,6 +116,9 @@ final class VsockSession {
       return nil
     }
     self.engine = engine
+    // What the device model tells the switch of the features the guest
+    // accepted (`VsockHost.guestAccepted`, decision VM-059).
+    engine.guestTakesMessages = seqpacket
     world.live = { [unowned self] in self.links.count + self.unresolved.count }
     engine.onDeliverable = { [unowned world] in world.notified = true }
     engine.onTransmittable = { [unowned world] in world.transmittable = true }
@@ -226,15 +229,19 @@ final class VsockSession {
         stream.messages = how & 0x40 != 0
         let room = live < configuration.connectionLimit
         let resets = owed.count + optional.count
+        // A guest that did not accept connections of messages is offered
+        // none: the stream stays the caller's.
+        let accepted = !stream.messages || seqpacket
         if engine.open(guestPort: guestPort, stream: stream.id, messages: stream.messages) {
           world.evaluation.require(room, "connection-limit-exceeded")
+          world.evaluation.require(accepted, "unaccepted-kind-opened")
           unresolved.append(stream)
           world.evaluation.edge("open:true")
         } else {
           world.evaluation.require(
-            !room || resets >= configuration.strayLimit, "sound-open-refused")
+            !accepted || !room || resets >= configuration.strayLimit, "sound-open-refused")
           stream.ours = false
-          world.evaluation.edge("open:false")
+          world.evaluation.edge(accepted ? "open:false" : "open:unaccepted")
         }
       }
     case 5:

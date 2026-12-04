@@ -1187,6 +1187,85 @@ and 4), `tarwin-net` `TcpJoinResetTableTests|TcpListenerViewTests`
 machine is 6.2), the kernel image and the conformance guest. No
 status word changed and no text of the specification was changed.
 Main stood at 10557 when this was written.
+Audited at main sequence 10588 (round 66). The changes between 10558
+and 10588 were not listed: the server answered 502 Bad Gateway to
+`cairn log`, `cairn entry` and `cairn cat --at` throughout the round,
+so nothing of them is folded here and the next round has to read
+them. The round's substance is section 12 (Scheduling), last re-read
+at 3778, re-read clause by clause, caller by caller. `tarwin-sched`
+has no decision after TS-142 and the "No caller" list of 3778 stands
+whole: beyond the one-processor bootstrap queue of the linked kernel,
+no kernel composition runs a rule of the section. New in the linked
+kernel since the entry of 5274: timed and untimed sleep of kernel
+threads and the heap's quarantine thread. Out of date and corrected:
+the section's gap of §12.10 rule 1 (the kernel is compiled for
+general-purpose registers on three architectures). **New finding
+(section 8):** the kernel build runs the whole-link register check on
+aarch64 only, where AX-058 and AR-066 say it runs on x64 and rv64
+too. Run, each filtered with `nice -n 10 swift test -j 2`, all
+passing: seven suites of `tarwin-sched` (77 tests) and
+`tarwin-sched/sched-kernel` `KernelSchedulerTests` (14). Not run:
+every probe and script under QEMU, the kernel image, the hosted
+kernel and the conformance guest. No status word changed and no text
+of the specification was changed.
+Main stood at 10588 when this was written.
+Audited at main sequence 10962 (round 67). The changes between 10558
+and 10962 were again not listed: `cairn log`, `cairn review`,
+`cairn changesets` and `cairn approve` answered 502 Bad Gateway
+through the round (`cairn sync` and `cairn push` worked), so the
+round-66 text went out as a request of its own that could not be
+approved at once, and the changes of those 400 sequences are folded
+only where this round's section met them. The round's substance is
+section 11 (Processes, jobs and threads), last re-read at 4230,
+re-read clause by clause, caller by caller. The linked kernel still
+has no job tree, process or user thread. Corrected as out of date in
+the entry of 4230: that nothing outside tests constructs the task
+spaces (the conformance guest does), that `ExitReason.crashed` is
+passed by no source and that the route cursor is unused (`raise` uses
+both). Narrowed: one caller of `standing(of:)` (the GPU footprint
+ledger, the gate only), the loader's launch path and trap-code lookup
+(both without a caller in a kernel). Checked again at 10962: the
+round-66 finding on the whole-link register check stands
+(`tessera/build/tarwin-kernel/build-kernel.sh:405`, aarch64 only).
+Run, filtered with `nice -n 10 swift test -j 2`, all passing: three
+suites of `tarwin-object` (22 tests) and four of
+`tarwin-syscall/providers` (35 tests). Not run: every probe and script
+under QEMU, the kernel image, the hosted kernel and the conformance
+guest. No status word changed and no text of the specification was
+changed.
+Main stood at 10962 when this was written.
+Audited at main sequence 11150 (round 68). The server recovered: `cairn
+log`, `cairn review` and `cairn entry` answered again. The Tarwin-titled
+changes it lists over the previously unlisted interval 10558–11150
+include 10715 (the kernel
+composition's heap on tarwin-mm), 10848 and 10950 (LibTessera's native
+tests of `Thread.spawn`, `Crash.setReporter`, `System.info` and
+`Debug.break` over the kernel context), 10871 (the composed kernel booted
+through tarboot/UEFI), 10971 (`Log.write`, the Trace calls, the launch
+transport and the Presence forwarding of Tarwin §10), 11120 and 11122
+(panic/scheduler work outside this round's section), 11134 (hosted kernel
+ports) and 11144 (tarwin-mm memory footprints). The round's substance is
+section 10 (System calls), last fully re-read at 4254, re-read clause by
+clause and caller by caller. The result narrows but does not close the
+largest gap: many more call semantics now exist over `KernelTaskContext`
+or a package-native context, but nearly all are conditional on machine
+protocols that only test harnesses implement, and neither the linked
+kernel nor the conformance guest composes the providers. A second defect
+newly recorded here is the two incompatible providers for the same
+`Random.fill` number. Corrected as complete: the nested diagnostics and
+launch packages now exist and were read (they were placeholders or I/O
+errors in the previous round). Checked again at 11150: the whole-link
+register check remains aarch64-only
+(`tessera/build/tarwin-kernel/build-kernel.sh:405`). Run, filtered with
+`nice -n 10 swift test -j 2 --filter
+'PresenceForwardTests|SystemInfoTests|DebugBreakTests|CrashReporterTests|TimeKernelTests|TaskInfoTests'`
+from `tarwin-syscall/providers`: 48 tests, all passing; `TaskInfoTests`
+reports flat cost beside 100 and 10,000 jobs/processes (11,802 ns and
+10,638 ns per three records on this shared machine, a benchmark sample
+rather than a kernel requirement). Not run: every probe and script under
+QEMU, the kernel image, the hosted kernel and the conformance guest. No
+status word changed and no text of the specification was changed.
+Main stood at 11156 when this was written.
 Line numbers
 are those of the sequence at which an entry was written. Method: every section of the specification
 was read, then each clause was searched for, ignoring letter case, in the
@@ -4037,6 +4116,28 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     not the 32 KiB and 24 KiB of §8.3, so a depth that passes on the
     host says nothing of the target's stack. The status
     stays Partial.
+- Read at 10588 (round 66, with section 12.10), §8.1 rule 2
+  ("Everything else is compiled for general-purpose registers only").
+  **The whole-link check runs on aarch64 only.** The entry of 8396
+  above read `build-kernel.sh:294` as running each architecture's
+  `tests/check-image-general-registers.sh` "on every link, not on
+  aarch64 alone", and AX-058, AR-066 and `TARWIN-CHANGES.md:416` say
+  the same. Main at 10588 has
+  `if [ "$arch" = aarch64 ]; then … check-image-general-registers.sh`
+  (`tessera/build/tarwin-kernel/build-kernel.sh:395` to `:398`), and
+  no other line of the build names the script. The two scripts exist
+  (`tarwin-arch-x64/tests/check-image-general-registers.sh`,
+  `tarwin-arch-rv64/tests/check-image-general-registers.sh`) and each
+  package's `check-kernel-profile.sh` still tests them on fixtures;
+  the kernel build does not call them. **Gap** (regression of the
+  closure of 8396): an x64 or rv64 kernel image is no longer refused
+  when a compiled function names a floating-point or vector register;
+  the options of `:62` and `:77` are what holds the rule there, as
+  before AX-058. Which change narrowed the condition was not found:
+  the server answered 502 to every `cairn cat --at` and `cairn log`
+  of this round. The repair is the build's owner's: run
+  `$tarwin/$archdir/tests/check-image-general-registers.sh` for every
+  `$arch`, as the two decisions state.
 
 ### §9 Objects, handles and rights — Mechanism
 
@@ -4911,6 +5012,157 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     and no linked kernel composes port rings. Host evidence only; the
     package's `check-embedded.sh` was not run here.
 
+- Full re-read at 11150 (round 68), against Tarwin.md lines 413–453 and
+  the §34.1 system-call row at line 1335. Since 4254 the section has gained
+  real call semantics, but the section's composition question is sharper:
+  most new code is mechanism behind machine protocols, not a path a kernel
+  or the conformance guest can execute.
+- §10.2 rule 4: the generated call table is still exact on both sides.
+  `tarwin-syscall/Sources/TarwinSyscall/CallNumbers.swift` and
+  `libtessera/app/Backend/Tarwin/CallNumbers.swift` compare byte-identical
+  (`cmp` exit 0). The kernel copy has 192 `public static let` call
+  constants; its `isAssigned` covers public numbers 1–135 and the private
+  contiguous banks through `launchComplete`/`launchNext` at 67072/67073
+  (`CallNumbers.swift:193`-`:197`). The conformance guest derives its table
+  by sed-ing the kernel copy (`conformance/guest/build.sh`), so those three
+  users agree at this sequence.
+  - **Gap that stands, narrowed.** Rule 4 says "generated into both
+    LibTessera and the kernel by the build." The generator exists
+    (`tarwin-syscall/Sources/CallIndex`; `Package.swift:9` names the
+    `call-index` executable, and `Catalogue.swift:110` emits the generated
+    header), but `tarwin-syscall/decisions.md:17` still says to run
+    `swift run call-index` by hand after changing either input, and the
+    conformance host suite checks the result rather than the build
+    generating it (`conformance/Sources/HostSuites/Registry.swift:275`).
+    Agreement is therefore maintained by a manual tool plus a check, not
+    by the build the clause requires.
+- New or materially completed mechanisms since 4254:
+  - The Time providers are composed in the conformance guest:
+    `TimeProviders` is `TimeCalls`, `TimeDetailsCalls` and `ClockCalls`
+    over `KernelTimeContext` (`conformance/guest/Sources/GuestCases/Syscalls.swift:716`-`:722`),
+    and `CallGuestMachine` conforms to `TimeCallMachine` (`:377`-`:379`).
+    This is real guest coverage of the package semantics, but not evidence
+    of the §10.4 no-call time page in a linked kernel.
+  - `ThreadSpawnMachine` and `KernelTaskContext: ThreadSpawnContext` now
+    implement the fused spawn reservation/admission path
+    (`tarwin-syscall/providers/Sources/TarwinCallKernel/ThreadSpawn.swift:21`-`:42`,
+    `:74`-`:164`); its provider is `ThreadSpawnCalls`
+    (`TarwinKernelCalls/ThreadSpawnCalls.swift:37`-`:40`). The machine has
+    to reserve and release the guard/stack/control region.
+  - `SystemInfoMachine` publishes the five machine-wide topics once in a
+    wire-layout page and `KernelTaskContext: SystemInfoContext` answers
+    topics from it, with Session per process
+    (`SystemInfo.swift:98`-`:104`, `:215`-`:219`, `:231`-`:240`).
+  - `CrashReporterMachine` asks the machine for the exact signed-note
+    entitlement and `KernelTaskContext: CrashReporterContext` installs the
+    process crash reporter (`CrashReporter.swift:7`-`:16`, `:17`-`:32`).
+  - `DebugBreakMachine` supplies caller state and `KernelTaskContext:
+    DebugCallContext` implements `Debug.isAttached`/`break` over exception
+    lanes (`DebugBreak.swift:5`-`:19`, `:20`-`:32`); decisions EX-172/173
+    record that an unhandled break is a no-op rather than a crash.
+  - The eight Presence calls have provider argument tables in
+    `PresenceCalls` (`TarwinKernelCalls/PresenceCalls.swift:46`-`:58`) and
+    native-context forwarding/validation in `KernelTaskContext:
+    PresenceContext` (`PresenceForward.swift:50`-`:60`, `:144`-`:150`);
+    EX-183–187 record handle re-proof, job-tree brokering and copy-once
+    validation.
+  - `Log.write` and the six Trace calls now have concrete kernel ring
+    machinery in `tarwin-syscall/diagnostics`: the layouts are documented
+    in `UserLogRing.swift:3`-`:35` and implemented through
+    `KernelDiagnosticsContext: LogCallContext`/`TraceCallContext`
+    (`KernelDiagnosticsSpace.swift:168`-`:235`, `:260`-`:293`). Their call
+    providers are `LogCalls` and `TraceCalls` in `TarwinKernelCalls`.
+  - `Process.launch` has a kernel-side Launcher transport:
+    `KernelLaunchContext`/`KernelLaunchSpace` and the two private service
+    calls, with `LaunchServiceCalls.argumentCount` returning 3 for
+    `launchNext` and 5 for `launchComplete`
+    (`launch/Sources/TarwinLaunchKernel/KernelLaunchContext.swift:587`-`:620`);
+    EX-178–182 record the boot-sized pool, handle movement, completion and
+    restart semantics.
+  - The §10.5 port-ring memory mechanism folded at 9418 remains present:
+    `TarwinIPCMemory` pins and maps ring memory, but the caveat below it
+    remains exactly right — no non-test conformer or linked-kernel
+    composition (`spec-audit` lines just above this entry).
+- **Composition gap, narrowed but still decisive.** Every new native path
+  above is conditional:
+  `KernelTaskContext` conforms only `where M: ThreadSpawnMachine`,
+  `SystemInfoMachine`, `CrashReporterMachine`, `DebugBreakMachine` or
+  `PresenceCallMachine`. Source scans find conformers of those protocols in
+  package test harnesses, not in a kernel machine. `CallGuestMachine` in
+  the conformance guest declares only `ThreadControlMachine`,
+  `TaskUsageMachine`, `TimerCallMachine` and `TimeCallMachine`
+  (`Syscalls.swift:377`-`:379`). The guest composition at `:756`-`:766`
+  contains object/process/thread/IPC/channel/time providers only; it names
+  none of `SystemInfoCalls`, `PresenceCalls`, `DebugCalls`,
+  `CrashReporterCalls`, `ThreadSpawnCalls`, `RandomCalls`, `LogCalls`,
+  `TraceCalls`, `ProcessLaunchCalls`, `LaunchServiceCalls`, `FileIoCalls`,
+  `StreamCalls`, `EndpointIoCalls`, `NamespaceCalls` or `MemoryObjectCalls`.
+  The loop then treats every uncomposed generated number as `not-composed`
+  and marks the case failed (`Syscalls.swift:2912`-`:2920`, `:2978`). Thus
+  the suite is designed to fail until §10 is composed; it is not passing
+  evidence yet.
+- **Linked-kernel composition gap that stands.** The linked kernel's module
+  list still compiles `TarwinKernelCalls` and `TarwinRandomCalls`
+  (`tessera/build/tarwin-kernel/build-kernel.sh:134`-`:164`) but does not
+  compile or compose `TarwinCallKernel`, `TarwinUserCopy`, `TarwinMMCalls`,
+  `TarwinIPCKernel`, `TRFSKernel`, `TarwinDiagnosticsKernel` or
+  `TarwinLaunchKernel`. Provider source existing in `TarwinKernelCalls` is
+  therefore not evidence that a kernel can answer it: there is still no
+  non-test call machine/context/router composition. The earlier exception
+  fallback remains a panic in the examined kernel entry sources.
+- **New defect recorded: duplicate incompatible `Random.fill` providers.**
+  `TarwinKernelCalls/RandomCalls.swift` claims `randomFill` with **2**
+  register words `(address,count)` and arbitrary-length output
+  (`:15`-`:17`, `:30`-`:55`). `tarwin-security/random/Sources/TarwinRandomCalls/RandomCalls.swift`
+  claims the same number with **1** word, exactly 32 bytes of seed, and
+  returns epoch words (`:14`-`:20`, `:23`-`:43`). Both modules are in the
+  linked kernel module list (`build-kernel.sh:148`, `:158`). A binary router
+  hides duplicates as a composition error (EX-121), so composing both would
+  make the call unservable. Decision LT-005 (`tarwin/docs/decisions.md:1699`)
+  does resolve the ABI: the seed form, one word naming a 32-byte buffer
+  with the reseed epoch in the result. The `TarwinRandomCalls` provider
+  matches that choice; the `TarwinKernelCalls` arbitrary-length provider
+  contradicts it and cannot be composed beside it. This is a Section 10
+  contract conflict, not merely missing composition.
+- **§10.1 gap that stands, narrowed.** The dispatcher does implement the
+  origin comparison: `callOriginAllowed` checks the trapping instruction's
+  address against the supplied library-code range
+  (`tarwin-syscall/Sources/TarwinSyscall/Dispatch.swift:37`-`:41`), and
+  `dispatchCall` answers `terminateBadOrigin` outside it (`:121`-`:123`;
+  the enum names `TARWIN-S0001` at `:30`-`:32`). The missing path is the
+  process-specific range and termination integration: the loader stores
+  `ImageLoadRegistration.systemCallRange`
+  (`tarwin-loader/Sources/TarwinLoader/ImageLoadRegistration.swift:13`-`:22`)
+  and the launch contract carries `SyscallRange`
+  (`tarwin-task/Sources/TarwinTaskCore/LaunchContract.swift:42`, `:123`,
+  `:144`), but searches still find no kernel constructor/copy that carries
+  the loader's recorded range into a linked trap entry. The conformance
+  guest's `libraryCode` range is only its host-model constant
+  (`Syscalls.swift:768`), and no linked kernel composition acts on
+  `terminateBadOrigin` by terminating the process.
+- **§10.2 rule 3 evidence remains partial.** The architecture entry
+  routines save/restore what their dispatchers use, and hosted-machine
+  bookkeeping exists, but the whole-link register check is still gated by
+  `if [ "$arch" = aarch64 ]` (`build-kernel.sh:403`-`:409`). There is no
+  equivalent post-link check for x64 or rv64, and no probe under QEMU was
+  run in this audit.
+- **§10.3 evidence improved but incomplete.** The new implementations do
+  use the machine's fault-recoverable accessors (`SystemInfo.swift:221`-`:228`,
+  `ThreadSpawn.swift:75`-`:82`, `KernelDiagnosticsSpace.swift:192`-`:199`),
+  so provider code follows the required shape. The underlying machine copy
+  primitive is still not implemented by a linked kernel machine, so the
+  architectural `ldtr/sttr`, `stac/clac` or `sstatus.SUM` behavior of the
+  clause remains unproven outside tests.
+- **§34.1 consequence.** The "System calls" row requires every call with
+  valid and invalid arguments plus continuous coverage-guided fuzzing on
+  all three architectures. The guest intentionally fails uncomposed calls,
+  the linked kernel does not compose the native providers, duplicate
+  `Random.fill` providers conflict, and although `TarwinSyscallFuzz` and
+  `ring-fuzz` implement the strict health-record contract, no always-on
+  on-target health record for the current build was found. Host-unit
+  evidence is useful but does not satisfy the row.
+- Status stays **Mechanism**.
+
 ### §11 Processes, jobs and threads — Mechanism
 
 - Correction at 2430 to the first pass: `tarwin-task` is not kernel code.
@@ -5262,6 +5514,156 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     rows of `tarwin-syscall/decisions.md` only; §1.4 rule 1 names
     `docs/decisions.md`. Host evidence only (`DebugBreakTests`, run
     here with `SystemInfoTests`: 12 tests, passed).
+- Re-read clause by clause, caller by caller, at 10962 (round 67;
+  sources read, and three suites of `tarwin-object` run here with
+  `nice -n 10 swift test -j 2 --filter`: `JobTreeTests` (10),
+  `ExceptionDeliveryTests` (5), `ExceptionBacktraceTests` (7), and
+  four of `tarwin-syscall/providers`: `TaskTests`, `ExceptionTests`,
+  `ProcessCreationTests`, `ThreadSpawnTests` (35 tests together); all
+  passing). Line numbers are those of 10962. What changed since 4230
+  and what did not:
+  - **Where the section is composed.** The linked kernel
+    (`tessera/build/tarwin-kernel/Sources/TarwinKernel`, thirteen
+    files) imports neither `TarwinObject` nor `TarwinCallKernel`, so it
+    still has no job tree, no root job, no process and no user thread.
+    Out of date in the entry of 4230: "no source outside tests and
+    benchmarks constructs a `KernelTaskSpace`, a `KernelThreadSpace` or
+    a `KernelTaskContext`". The conformance guest now constructs all
+    three (`conformance/guest/Sources/GuestCases/Syscalls.swift:201`,
+    `:212`, `:828`), with a root job, and binds a resource directory
+    (`:289`); its `CallGuestMachine` (`:377`) is the one conformer of
+    `CallMachine`'s `kick`, `stop`, `exitCurrentThread`, `terminated`,
+    `prepareThread`, `discardThread`, `started` and `apply` that does
+    anything (`:500` to `:555`; the two probes' are empty,
+    `libtessera/Tests/TargetProbe/Kernel.swift:266`,
+    `tarwin-syscall/tests/UserTrapProbe/Kernel.swift:163`). The guest
+    is a test image with a world of its own (one user block, a scripted
+    clock), not a kernel composition: sections 10 and 34 hold what it
+    proves. The status stays Mechanism.
+  - §11.1, the tree and the table: unchanged in substance. `JobLimits`
+    (`tarwin-object/Sources/TarwinObject/JobTree.swift:3`) has gained
+    `denials` (`:13`; three bits, narrowing the entitlement ceiling
+    through `TarwinEntitlement.jobCeiling`,
+    `tarwin-object/Sources/TarwinObject/Entitlements.swift:37`, read at
+    `ProcessExecution.swift:268`; section 25 holds it). `cpuShare`
+    (`:8`) still has no window. The readers of each row are those of
+    2532, at `attach` (`:638`), `resizeFootprint` (`:667`),
+    `lastHandleClosed` (`:791`).
+  - §11.1, "Jetsam band", "CPU limit", "I/O ceiling". **Gap,
+    narrowed by one caller.** `KernelTaskSpace.standing(of:)`
+    (`tarwin-syscall/providers/Sources/TarwinCallKernel/TaskSpace.swift:629`)
+    now has a caller outside its package: the GPU footprint ledger
+    reads the gate before it charges a client
+    (`tarwin-gpu/gpu-kernel/Sources/TarwinGPUKernel/KernelGpuFootprints.swift:188`,
+    `:202`; section 22.1 rule 2). It reads `gate` only. `jetsamBand`,
+    `ioRank` and `cpuShare` of a standing are still read by no source
+    outside `JobTree.standing` (`JobTree.swift:815`, `:828`) and the
+    hosted kernel's own `JobPolicy`
+    (`tessera/build/tarwin-hosted/Sources/TarwindKernel/Pressure.swift:42`),
+    so no job's band reaches the victim index of §13.10, no I/O ceiling
+    a request queue of §20.2 and no CPU limit the scheduler (section
+    12, the entry of round 66). `Job.create` and `Job.setPolicy` still
+    copy the band, the I/O rank and kill on close from the parent
+    (`tarwin-syscall/providers/Sources/TarwinObjectCalls/JobControlCalls.swift:88`
+    to `:91`): open question 10 stands.
+  - §11.1, "frozen processes use no CPU and are first in line for
+    memory reclamation". **Gap, unchanged.** `Job.freeze` and
+    `Job.thaw` set the tree (`JobControlCalls.swift:163`, `:165`;
+    `JobTree.setFrozen`, `:755`; the gate, `:802`). The memory side,
+    `UserAddressSpace.setFrozen`
+    (`tarwin-mm/Sources/TarwinMM/AddressSpace.swift:1533`) over
+    `MemoryObjectSpace.setReclaimFirst`
+    (`tarwin-mm/Sources/TarwinMM/MemoryObject.swift:3430`), still has
+    no caller outside `tarwin-mm`'s tests.
+  - §11.2 rule 1. **Gap, narrowed in the loader.** The loading part
+    ("loads the executable and its dependencies (section 7.2)") now
+    exists as code a kernel can call: `launchExecutable`,
+    `loadBoundProcess` and `endLaunchedProcess` of
+    `KernelProtectedData`
+    (`tarwin-loader/loader-memory/Sources/TarwinLoaderMemory/ImageProcessLaunch.swift:214`,
+    `:272`, `:322`), called by the process image installer
+    (`ProcessImageInstall.swift:385`, `:401`, `:437`), and the main
+    thread's area (`MainThreadArea.swift`); section 7 holds them. They
+    are called by no source outside `tarwin-loader` and its tests.
+    `ProcessLaunchMachine.prepareProcess`
+    (`tarwin-syscall/providers/Sources/TarwinCallKernel/ProcessCreation.swift:61`,
+    called at `:177`) is still conformed to by test machines only
+    (`providers/Tests/TarwinCallKernelTests/Host.swift:719`,
+    `libtessera/Tests/LibTesseraNativeTests/TaskKernelTests.swift:816`);
+    the guest's machine does not conform, so not even the guest creates
+    a process through `Process.create`. Nothing joins the loader's
+    launch to the provider's `prepareProcess`, and nothing sets the
+    memory-tagging mode, `vscale` or the shadow-stack configuration of
+    a process. `KernelTaskSpace.bind(resources:)` (`TaskSpace.swift:221`)
+    is called by the guest only.
+  - §11.2 rule 2: unchanged; no Launcher service exists (the callers of
+    the private bank are LibTessera's wrapper,
+    `libtessera/Sources/LibTesseraNative/Launcher.swift`, and tests).
+  - §11.2 rule 3: unchanged. `issueArmKeys`
+    (`ProcessExecution.swift:474`) is called by
+    `tarwin-security/random/Sources/TarwinProcessKeys/ArmProcessKeys.swift:27`
+    only, which no kernel composition calls.
+  - §11.3 rules 1, 2 and 4: unchanged. `prepareThread`
+    (`CallMachine.swift:119`; called at `ThreadSpace.swift:232` and
+    `ProcessCreation.swift:210`) has the guest's conformer (`:529`)
+    and no kernel's. The shadow-stack size of rule 2
+    (`rvUserShadowStackBytes`,
+    `tarwin-arch-rv64/Sources/TarwinArchRv64/Security.swift:57`, and
+    its two siblings) is still called by nothing outside the
+    architecture packages and the hosted kernel's contract
+    (`tarwin-task/Sources/TarwinTaskCore/ThreadCreateContract.swift:33`).
+    Rule 3 is section 12.10's (round 66).
+  - §11.4 rule 1. **Out of date in the entry of 4230, item (b), and
+    corrected here.** "`deliverException`, `ExceptionRouteCursor`,
+    `ExceptionMessage` … are named by no source outside `tarwin-object`"
+    no longer holds for two of the four: `KernelTaskContext.raise`
+    walks an `ExceptionRouteCursor`
+    (`tarwin-syscall/providers/Sources/TarwinCallKernel/ExceptionRaise.swift:57`,
+    `:94`), as the EX-151 entry above already said, and `Debug.break`
+    builds an `ExceptionMessage` (`DebugBreak.swift:54`).
+    `deliverException` (`ExceptionDelivery.swift:172`) and
+    `collectFramePointerBacktrace` (`ExceptionBacktrace.swift:81`) are
+    still called by tests only, so no message outside a test carries
+    the backtrace of rule 2. Items (a) and (c) stand: the lanes are
+    records of `KernelExceptionSpace`, filled by no call of either
+    specification but `Crash.setReporter` (open question 27), and no
+    source turns an architecture's user-fault kind into an
+    `ExceptionCause`. **Gap, unchanged:** `raise` has no caller outside
+    tests (searched `.raise(` in every source of `tarwin` and
+    `tessera/build`: the other matches are interrupt lines of device
+    models), and `ExceptionMachine` has no conformer outside two test
+    machines (`Host.swift:664`,
+    `libtessera/Tests/LibTesseraNativeTests/TaskServicesKernelTests.swift:213`).
+  - §11.4 rule 2, "the code in the trap-site table for TIR traps".
+    **Gap, narrowed in the loader.** The lookup now exists:
+    `ProcessImageTables.trapCode(at:)`
+    (`tarwin-loader/Sources/TarwinLoader/ProcessImageTables.swift:197`),
+    kept by `ProcessImageSet` (`ProcessImageSet.swift:217`); the
+    section 7 entry holds it. It is called by tests only, and
+    `ExceptionCause.tirTrap(code:)` is still constructed by tests only.
+  - §11.4 rule 3. **Out of date in the entry of 4230 and corrected
+    here:** "`ExitReason.crashed` … is passed by no source". `raise`
+    ends the process with `TaskExit(.crashed, …)` whose code is the
+    message's runtime code (`ExceptionRaise.swift:73`, `:74`), after
+    the reporter's report and `recordCrash`. The gap that stands is the
+    one above: nothing calls `raise`.
+  - §11.4 rule 4: nothing to find, as before.
+  - §11.5, "or by jetsam". **Gap, unchanged.** `ExitReason.outOfMemory`
+    (`ProcessExecution.swift:3`) is passed by no source (every other
+    `.outOfMemory` in the tree is an error of another type). The two
+    callers of `KernelTaskSpace.terminate` (`TaskSpace.swift:676`)
+    outside tests are the crash (`ExceptionRaise.swift:73`) and a
+    creation that failed (`ProcessCreation.swift:201`);
+    `MemoryPressureMachine.terminate`
+    (`tarwin-mm/Sources/TarwinMM/PressureThread.swift:285`) is still
+    conformed to by a test and the guest
+    (`conformance/guest/Sources/GuestCases/MemoryFaultEntry.swift:789`).
+    "Its memory released" is `CallMachine.terminated(process:)`, which
+    in the guest counts (`Syscalls.swift:524`) and in no kernel
+    releases an address space. The other consequences are
+    `KernelTaskSpace.settle` (`TaskSpace.swift:699`), as recorded.
+  - No text of the specification was changed; open questions 10 and 27
+    stand.
 
 ### §12 Scheduling — Mechanism
 
@@ -5845,6 +6247,136 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   named exist. `KernelSchedulerPlatform` is still named by no source
   outside `tarwin-sched/sched-kernel`, so "no platform in the tree
   supplies real ones" holds. Not run here.
+- Re-read clause by clause, caller by caller, at 10588 (round 66; last
+  re-read at 3778). `tarwin-sched` itself has not changed since the
+  change of 9302: its newest decision is TS-142. Each symbol of the
+  3778 "No caller" list, and those added since, was searched for again
+  in the sources of every package and of `tessera/build`, outside
+  tests, fuzz targets, probes, the conformance guest and
+  `tarwin-sched`. Run here, filtered, all passing: `tarwin-sched`
+  `BootstrapTests|JobReservationTests|PreemptionAccountingTests|WorkIntervalTests|SMPWakePlacementTests|LazyExtendedVectorTests|TargetMeterTests`
+  (77 tests) and `tarwin-sched/sched-kernel` `KernelSchedulerTests`
+  (14 tests). Not run: the scheduling probes under QEMU,
+  `check-embedded.sh`, `bootstrap-stack.sh`, the kernel image and the
+  conformance guest. The status stays Mechanism.
+  - **The "No caller" list of 3778 stands whole.** No source outside
+    `tarwin-sched` names `SchedulerSMPCoordinator`,
+    `SchedulerPlacementBoard`, `SchedulerCoreTopology`, `selectWakeCPU`,
+    `cpuEligible`, `balanceCluster`, `pullIntoIdleCPU`, `canAdmit`,
+    `createDeadline`, `JobReservationLedger`, `DeadlineClusterLedger`,
+    `selectFrequency`, `selectIdleState`, `idleGovernorPlan`,
+    `ClusterFrequencyControl`, `runClusterFrequencyPass`,
+    `applyThermalThrottle`, the three `buildCPU…Model` functions,
+    `PreemptionAccountedMask`, `PreemptionBudgetMonitor`,
+    `SchedulerTargetMeter`, `enterKernelFloatingPoint`,
+    `leaveKernelFloatingPoint`, `LazyExtendedVectorState`,
+    `extendedVectorFirstUse`, `LazyVectorMachine`, the three
+    work-interval functions, `KernelSchedulerPlatform` or
+    `TarwinSchedKernel`. `reclassifyDeadline` still has the hosted
+    kernel's one caller with the constants
+    `jobUsedPpb: 0, jobLimitPpb: 1_000_000_000, entitled: true`
+    (`tessera/build/tarwin-hosted/Sources/TarwindKernel/Scheduling.swift:71`,
+    `:77`). So §12.3 to §12.8, the measurement of §12.9, §12.10 rules
+    2 and 3 and §12.11 are run by no kernel composition, as before.
+  - **`SchedulerMachine`.** Its conformers outside tests, probes and
+    the guest are the hosted machine's (`tarwin-sched/hosted`), the
+    hosted kernel's `HostedSchedulerMachine`
+    (`Scheduling.swift:154`) and two wrappers over another machine:
+    `CPUAccountingMachine` and, new since 3778, `EnergyAccountingMachine`
+    (`tarwin-power/Sources/TarwinPower/EnergyAccountingMachine.swift:35`,
+    section 26). No architecture package conforms a machine, although
+    AA-063, AX-062 and AR-067 each say what a `SchedulerMachine`
+    forwards to their kernel floating-point lane. The hosted kernel's
+    machine still has `save`, `restore` and `enterIdle` only, and the
+    protocol still requires `saveUserFPForKernel`,
+    `restoreUserFPForKernel`, `endCPUAccounting` and
+    `beginCPUAccounting` with no default
+    (`tarwin-sched/Sources/TarwinSched/SchedulerHeart.swift:24`, `:30`,
+    `:49`, `:54`; the extension at `:101` defaults six other
+    requirements), so the build failure of 3778 stands by reading. The
+    hosted kernel was not built here.
+  - **§12.1 and §12.3, the calls.** `Thread.setQos` and
+    `Thread.setRealtime` still end in `CallMachine.apply(_:toThread:of:)`
+    (`tarwin-syscall/providers/Sources/TarwinCallKernel/ThreadSpace.swift:382`,
+    `CallMachine.swift:138`). `CallMachine` now has many refinements
+    (`ThreadControlMachine`, which adds §12's `yield`, and one per
+    kernel space) and still no conformer outside tests, the two probes
+    and the conformance guest. Both probes answer `.unsupported`
+    (`libtessera/Tests/TargetProbe/Kernel.swift:278`,
+    `tarwin-syscall/tests/UserTrapProbe/Kernel.swift:175`); the guest's
+    machine records the policy and compares a realtime request with a
+    capacity of its own
+    (`conformance/guest/Sources/GuestCases/Syscalls.swift:555`), which
+    is not `canAdmit`. On no target does a call change a thread's
+    class in a run queue or admit a reservation.
+  - **§12.2 rule 3 and §12.5.** `DonationScheduler`
+    (`tarwin-syscall/wait-donation/Sources/TarwinWaitDonation/WaitDonation.swift:12`)
+    is the boundary the donation graph lends through; outside tests
+    and one probe its only conformer is `FenceLending`
+    (`tarwin-gpu/gpu-donation/Sources/TarwinGPUDonation/FenceDonation.swift:513`),
+    which wraps another one. `ActiveServiceCalls` and
+    `BlockingChannelCall` are now used by `tarwin-ipc/kernel`
+    (`KernelServiceSpace.swift`, `KernelServiceContext.swift`; section
+    16), which narrows "no caller outside their own packages" to "no
+    kernel composition": `SchedulerHeart.propagateQoS` is still named
+    only in the comment at `WaitDonation.swift:18`.
+  - **§12.3 rule 3.** `JobLimits`
+    (`tarwin-object/Sources/TarwinObject/JobTree.swift`) still has no
+    cap on reserved budget; the field stays
+    `JobPolicy.realtimeLimitPpb`
+    (`tarwin-task/Sources/TarwinTaskCore/JobContract.swift:21`). The
+    gap stands.
+  - **§12.4 and §12.2 rule 2.** The one `WorkInterval` outside the
+    scheduler is still the presentation queue's
+    (`tarwin-gpu/Sources/TarwinGPU/Presentation.swift`). LibTessera's
+    thread calls and `tarwin-syscall/extensions.txt` still have no
+    call for a work interval, a relative priority or a slice: open
+    question 26 stands.
+  - **§12.9.** No source outside `tarwin-sched` and the guest case
+    (`conformance/guest/Sources/GuestCases/PreemptionBound.swift`)
+    names `PreemptionWindow`, so no trace event carries one and "the
+    continuous-integration tracing checks this" still has no subject.
+  - **§12.10 rule 1** ("Kernel code outside `@KernelFloatingPoint` is
+    compiled without floating-point registers."): the **Gap** the 3778
+    re-read wrote here is out of date. The linked kernel's modules are
+    compiled for general-purpose registers on the three architectures
+    (`tessera/build/tarwin-kernel/build-kernel.sh:48`, `:62`, `:77`;
+    AA-061; section 8, the entries of 7069 and 8396). What this round
+    found instead: the check of the whole link runs on aarch64 only
+    (`build-kernel.sh:395`, `if [ "$arch" = aarch64 ]`), where AX-058
+    and AR-066 say the build runs it on x64 and rv64 too. Section 8
+    has the finding. On x64 and rv64 the sentence is held by the
+    compiler options alone.
+  - **The linked kernel** (`tessera/build/tarwin-kernel/Sources/TarwinKernel/Scheduler.swift`,
+    445 lines; read whole). The entry of 5274 stands with these
+    differences. Citations moved: `kernelThreadLimit` `:36`,
+    `reschedule` `:186`, `timerInterrupt` `:266`, `runThreadWork`
+    `:276`, `startScheduler` `:321`, the idle loop `:365`,
+    `preemptionProbe` `:423`; `composedProcessorCount` is
+    `MemoryStage.swift:68`; the README's statement is `README.md:112`
+    to `:115` ("the run queue is the single-processor bootstrap queue,
+    not the SMP scheduler"). New since 5274, none of it recorded in
+    this section before:
+    - Timed and untimed sleep of a kernel thread:
+      `sleepRunningThread(nanoseconds:)` (`:237`), `sleepRunningThread()`
+      (`:252`) and `wakeKernelThread` (`:258`). `reschedule` makes the
+      threads whose sleep ended ready and folds the earliest pending
+      one into the comparator through `TimerWakePlan` (`:193` to
+      `:216`), so the timer is armed for a slice end or a sleep and
+      for nothing else (§12.7 rule 2, "tickless when a CPU is idle").
+      The wake times are an array of eight scanned on a reschedule
+      that has a sleeper, not `tarwin-time`'s timer queue. Their one
+      user is the heap's quarantine thread (`HeapStage.swift:232`,
+      `:250`, `:269`, `:273`; IM-034; section 14).
+    - A second standing thread: the startup thread creates the
+      quarantine thread at `SchedClass.normal` (`:383`). With the
+      probe's thread that is three of eight slots besides the idle
+      thread, all of one class.
+    - Each switch is traced (`traceContextSwitch`, `:229`) and each
+      timer interrupt too (`:267`, `:271`; section 28).
+    The gaps of 5274 stand as written: one processor, one class, no
+    user thread, no idle state chosen, the plain interrupt mask, no
+    lazy vector state, and a thread that cannot end.
 
 ### §13 Virtual memory — Mechanism
 

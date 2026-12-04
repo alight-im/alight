@@ -254,7 +254,9 @@ final class IommuMachine: IommuHost {
     return true
   }
 
-  func schedule(waitingForHost: Bool) {}
+  /// Times the device asked the host to run it again.
+  var scheduled = 0
+  func schedule(waitingForHost: Bool) { scheduled += 1 }
 
   func inject(message: UInt64, data: UInt32) -> Bool {
     require(master, "interrupt-while-bus-master-off")

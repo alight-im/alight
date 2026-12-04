@@ -184,6 +184,56 @@ final class QueueTests: XCTestCase {
     XCTAssertEqual(q.dispatch(0), fg)
   }
 
+  func testTheFloorNeverCostsAForegroundRequestASecondLowerClassWait() {
+    // Lower-class requests that leave the device between a UserInteractive
+    // read's arrival and its issue, at most, over single-deep and deeper
+    // queues where Background is below its floor and foreground reads keep
+    // arriving behind lower-class work already in flight.
+    for depth: UInt32 in [1, 2, 3] {
+      let slab = BlockTestSlotSlab(count: 64)
+      var q = BlockQueue(
+        limits: queueLimits(1 << 20), queueCount: 1, pendingLimit: 64, depth: depth,
+        slots: slab.slots)!
+      var flight: [(id: UInt64, low: Bool)] = []
+      var arrivedAt: [UInt64: Int] = [:]
+      var lowDone = 0, worst = 0, backgroundIssued = 0
+      var next: UInt64 = 0
+      func add(_ qos: IoQos) -> UInt64 {
+        next += 8
+        return q.enqueue(cmd(.read, next, 1, qos, 0))
+      }
+      for round in 0..<400 {
+        // Two reads arrive, with Background and Utility work beside them.
+        // A full pending table refuses the arrival, which then never waits.
+        for _ in 0..<2 {
+          let id = add(.interactive)
+          if id != 0 { arrivedAt[id] = lowDone }
+        }
+        if round % 2 == 0 { _ = add(.background) }
+        if round % 5 == 0 { _ = add(.utility) }
+        while true {
+          let id = q.dispatch(0)
+          if id == 0 { break }
+          if let before = arrivedAt.removeValue(forKey: id) {
+            worst = max(worst, lowDone - before)
+            flight.append((id, false))
+          } else {
+            backgroundIssued += 1
+            flight.append((id, true))
+          }
+        }
+        // The oldest in flight completes.
+        if !flight.isEmpty {
+          let done = flight.removeFirst()
+          XCTAssertTrue(q.complete(0, 1, done.id))
+          if done.low { lowDone += 1 }
+        }
+      }
+      XCTAssertLessThanOrEqual(worst, 1, "depth \(depth)")
+      XCTAssertGreaterThan(backgroundIssued, 0, "depth \(depth): lower classes made progress")
+    }
+  }
+
   /// Foreground blocks a waiting Background write sits behind, on one queue
   /// where one-block UserInteractive reads keep arriving, after `prepare`
   /// has given the queue its history.

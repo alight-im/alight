@@ -3,19 +3,17 @@ import Testing
 import TvmmFuzz
 
 /// Open findings (README): defects of tvmm this target reports.
-private let known: Set<String> = ["dma-before-driver-ok"]
+private let known: Set<String> = []
 
 @Test func seedGuestsAreJudgedFromAttachToFault() {
   let engine = FuzzEngine<TvmmIommuFuzz>(seed: 1)
   #expect(engine.failures.subtracting(known).isEmpty, "\(engine.failures.sorted())")
-  withKnownIssue("tvmm delivers a fault report to a driver that is not ready") {
-    #expect(engine.failures.isDisjoint(with: known))
-  }
   for edge in [
     "attach:done:changed", "attach:done:same", "attach:refused:6", "attach:refused:4",
     "attach:unsound:0", "attach:unserved", "detach:done:changed", "map:done:changed",
     "unmap:done:changed", "unmap:done:same", "raw:unsound:0", "probe:0", "probe:6",
     "event:unused", "fault:true", "fault:false", "fault:malformed", "post:24:0", "post:24:2",
+    "driver-ok:late:held", "driver-ok:late:nothing",
   ] {
     #expect(engine.knownEdges.contains(edge), "\(edge)")
   }

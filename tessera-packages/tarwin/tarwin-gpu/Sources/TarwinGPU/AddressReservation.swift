@@ -89,9 +89,7 @@ public struct GpuAddressReservations: ~Copyable {
     process: ProcessKey, pageBytes: UInt64, granuleBytes: UInt64,
     storage: UnsafeMutableBufferPointer<GpuAddressReservationRecord>
   ) {
-    guard process.id != 0, pageBytes == 4096 || pageBytes == 16384,
-      granuleBytes >= pageBytes, granuleBytes & (granuleBytes - 1) == 0,
-      Self.step(bytes: granuleBytes, granule: granuleBytes) != nil,
+    guard process.id != 0, Self.accepts(pageBytes: pageBytes, granuleBytes: granuleBytes),
       !storage.isEmpty, storage.count <= Int(Int32.max)
     else { return nil }
     for record in storage where !record.pristine { return nil }
@@ -106,6 +104,15 @@ public struct GpuAddressReservations: ~Copyable {
     }
   }
 
+  /// Whether a table can be made with this page size and granule: the page is
+  /// one a process's CPU translation uses, and the granule a power-of-two
+  /// multiple of it that leaves 2^24 positions in the region.
+  public static func accepts(pageBytes: UInt64, granuleBytes: UInt64) -> Bool {
+    (pageBytes == 4096 || pageBytes == 16384) && granuleBytes >= pageBytes
+      && granuleBytes & (granuleBytes - 1) == 0
+      && step(bytes: granuleBytes, granule: granuleBytes) != nil
+  }
+
   /// Distance between neighbouring drawn positions for a reservation of
   /// `bytes`: the largest multiple of the granule that still puts all 2^24
   /// positions, each with room for `bytes`, inside the region. nil when even
@@ -118,6 +125,13 @@ public struct GpuAddressReservations: ~Copyable {
     let widest = (size - bytes) / (positions - 1)
     guard widest >= granule else { return nil }
     return widest & ~(granule - 1)
+  }
+
+  /// Whether a reservation of `bytes` can be drawn at all: a nonzero multiple
+  /// of the granule that leaves 2^24 positions. `reserve` of such a size
+  /// answers nil only when the table is full or no free range is long enough.
+  public func admits(bytes: UInt64) -> Bool {
+    bytes % granuleBytes == 0 && Self.step(bytes: bytes, granule: granuleBytes) != nil
   }
 
   /// Reserve `bytes` for one new GPU address space. `randomWord` is a fresh
@@ -145,7 +159,16 @@ public struct GpuAddressReservations: ~Copyable {
       ? records[Int(below)].base + records[Int(below)].bytes : region.lowerBound
     records[Int(index)].gapBefore = base - belowEnd
     records[Int(index)].maxGap = base - belowEnd
-    root = insert(root, index)
+    let grown = insert(root, index)
+    guard grown >= 0 else {
+      // The links are damaged (a path longer than any valid tree's): the
+      // slot goes back and nothing is reserved.
+      records[Int(index)] = GpuAddressReservationRecord()
+      records[Int(index)].nextFree = freeHead
+      freeHead = index
+      return nil
+    }
+    root = grown
     let above = ceiling(above: base)
     if above >= 0 {
       records[Int(above)].gapBefore = records[Int(above)].base - (base + bytes)
@@ -172,6 +195,7 @@ public struct GpuAddressReservations: ~Copyable {
     let region = gpuAddressReservationRegion
     var freed: Int32 = -1
     root = remove(root, key: reservation.base, freed: &freed)
+    guard freed >= 0 else { return false }
     records[Int(freed)] = GpuAddressReservationRecord()
     records[Int(freed)].nextFree = freeHead
     freeHead = freed
@@ -219,17 +243,26 @@ public struct GpuAddressReservations: ~Copyable {
   }
 
   /// Lowest record whose base exceeds `above` (any record when nil) and whose
-  /// gap below it holds `bytes`.
-  private func firstGap(_ node: Int32, atLeast bytes: UInt64, above: UInt64?) -> Int32 {
-    guard node >= 0, records[Int(node)].maxGap >= bytes else { return -1 }
-    let record = records[Int(node)]
-    if let above, record.base <= above {
-      return firstGap(record.right, atLeast: bytes, above: above)
+  /// gap below it holds `bytes`. An in-order walk that enters only subtrees
+  /// whose largest gap is long enough, over a fixed path: nothing recurses.
+  private func firstGap(_ start: Int32, atLeast bytes: UInt64, above: UInt64?) -> Int32 {
+    var path = TreePath()
+    var node = start
+    while true {
+      while node >= 0, records[Int(node)].maxGap >= bytes {
+        if let above, records[Int(node)].base <= above {
+          // This record and everything left of it lie at or below the bound.
+          node = records[Int(node)].right
+        } else {
+          guard path.push(node) else { return -1 }
+          node = records[Int(node)].left
+        }
+      }
+      let candidate = path.pop()
+      guard candidate >= 0 else { return -1 }
+      if records[Int(candidate)].gapBefore >= bytes { return candidate }
+      node = records[Int(candidate)].right
     }
-    let lower = firstGap(record.left, atLeast: bytes, above: above)
-    if lower >= 0 { return lower }
-    if record.gapBefore >= bytes { return node }
-    return firstGap(record.right, atLeast: bytes, above: nil)
   }
 
   // MARK: Tree
@@ -328,50 +361,126 @@ public struct GpuAddressReservations: ~Copyable {
     return node
   }
 
-  private func insert(_ node: Int32, _ new: Int32) -> Int32 {
-    guard node >= 0 else { return new }
-    if records[Int(new)].base < records[Int(node)].base {
-      records[Int(node)].left = insert(records[Int(node)].left, new)
-    } else {
-      records[Int(node)].right = insert(records[Int(node)].right, new)
+  /// The records from a subtree's root down to one record, in a fixed array
+  /// on the caller's stack. An AVL tree of `n` records is at most
+  /// `1.45 * log2(n + 2)` high and a table holds fewer than 2^31 records, so
+  /// no path is longer than 45; a longer one means the links are damaged, and
+  /// the walk stops instead of following them.
+  private struct TreePath: ~Copyable {
+    static let capacity = 48
+    private var nodes = InlineArray<48, Int32>(repeating: -1)
+    private(set) var count = 0
+
+    mutating func push(_ node: Int32) -> Bool {
+      guard count < Self.capacity else { return false }
+      nodes[count] = node
+      count += 1
+      return true
     }
-    return balance(node)
+
+    /// The deepest record, removed from the path; -1 when the path is empty.
+    mutating func pop() -> Int32 {
+      guard count > 0 else { return -1 }
+      count -= 1
+      return nodes[count]
+    }
+
+    subscript(_ index: Int) -> Int32 { nodes[index] }
+  }
+
+  /// Put `replacement` where `old` hung: below the last record of `path`, or
+  /// at the root (the returned value) when the path is empty.
+  private func relink(
+    _ path: borrowing TreePath, old: Int32, replacement: Int32, root: Int32
+  ) -> Int32 {
+    guard path.count > 0 else { return replacement }
+    let parent = Int(path[path.count - 1])
+    if records[parent].left == old {
+      records[parent].left = replacement
+    } else {
+      records[parent].right = replacement
+    }
+    return root
+  }
+
+  /// Balance every record of `path` from the deepest to the root of the
+  /// tree, which is returned.
+  private func rebalance(_ path: consuming TreePath, root: Int32) -> Int32 {
+    var root = root
+    while true {
+      let node = path.pop()
+      guard node >= 0 else { return root }
+      root = relink(path, old: node, replacement: balance(node), root: root)
+    }
+  }
+
+  /// The root of the tree with `new` in it; -1, with the tree as it was, when
+  /// the way down is longer than a path holds.
+  private func insert(_ root: Int32, _ new: Int32) -> Int32 {
+    guard root >= 0 else { return new }
+    var path = TreePath()
+    var node = root
+    while node >= 0 {
+      guard path.push(node) else { return -1 }
+      node =
+        records[Int(new)].base < records[Int(node)].base
+        ? records[Int(node)].left : records[Int(node)].right
+    }
+    let parent = Int(path[path.count - 1])
+    if records[Int(new)].base < records[parent].base {
+      records[parent].left = new
+    } else {
+      records[parent].right = new
+    }
+    return rebalance(path, root: root)
   }
 
   /// Recompute the summaries from the record with `key` up to the root after
   /// its gap changed.
-  private func refresh(_ node: Int32, key: UInt64) -> Int32 {
-    guard node >= 0 else { return node }
-    let base = records[Int(node)].base
-    if key < base {
-      _ = refresh(records[Int(node)].left, key: key)
-    } else if key > base {
-      _ = refresh(records[Int(node)].right, key: key)
+  private func refresh(_ root: Int32, key: UInt64) -> Int32 {
+    var path = TreePath()
+    var node = root
+    while node >= 0 {
+      guard path.push(node) else { break }
+      let base = records[Int(node)].base
+      if key == base { break }
+      node = key < base ? records[Int(node)].left : records[Int(node)].right
     }
-    update(node)
-    return node
+    while true {
+      let node = path.pop()
+      guard node >= 0 else { return root }
+      update(node)
+    }
   }
 
-  private func remove(_ node: Int32, key: UInt64, freed: inout Int32) -> Int32 {
-    guard node >= 0 else { return node }
-    let record = records[Int(node)]
-    if key < record.base {
-      records[Int(node)].left = remove(record.left, key: key, freed: &freed)
-    } else if key > record.base {
-      records[Int(node)].right = remove(record.right, key: key, freed: &freed)
-    } else if record.left < 0 || record.right < 0 {
-      freed = node
-      return record.left >= 0 ? record.left : record.right
-    } else {
-      // Two children: the next record up takes this place in the tree.
-      var next = record.right
-      while records[Int(next)].left >= 0 { next = records[Int(next)].left }
-      let moved = records[Int(next)]
-      records[Int(node)].right = remove(record.right, key: moved.base, freed: &freed)
-      records[Int(node)].base = moved.base
-      records[Int(node)].bytes = moved.bytes
-      records[Int(node)].gapBefore = moved.gapBefore
+  /// Take the record with `key` out of the tree. `freed` is the slot that
+  /// left it: the record itself, or, when it had two children, the next
+  /// record up, whose reservation moved into the record's slot.
+  private func remove(_ root: Int32, key: UInt64, freed: inout Int32) -> Int32 {
+    var path = TreePath()
+    var node = root
+    while node >= 0, records[Int(node)].base != key {
+      guard path.push(node) else { return root }
+      node = key < records[Int(node)].base ? records[Int(node)].left : records[Int(node)].right
     }
-    return balance(node)
+    guard node >= 0 else { return root }
+    var leaving = node
+    if records[Int(node)].left >= 0, records[Int(node)].right >= 0 {
+      // Two children: the next record up takes this place in the tree.
+      guard path.push(node) else { return root }
+      leaving = records[Int(node)].right
+      while records[Int(leaving)].left >= 0 {
+        guard path.push(leaving) else { return root }
+        leaving = records[Int(leaving)].left
+      }
+      records[Int(node)].base = records[Int(leaving)].base
+      records[Int(node)].bytes = records[Int(leaving)].bytes
+      records[Int(node)].gapBefore = records[Int(leaving)].gapBefore
+    }
+    let record = records[Int(leaving)]
+    let child = record.left >= 0 ? record.left : record.right
+    freed = leaving
+    let top = relink(path, old: leaving, replacement: child, root: root)
+    return rebalance(path, root: top)
   }
 }

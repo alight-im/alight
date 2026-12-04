@@ -18,6 +18,18 @@ private struct SchedulerModel {
 
   var entries: [Entry] = []
   let depth: UInt32
+  /// Per queue: the newest accepted id when a Utility or Background
+  /// operation last left the device there.
+  var lowMark: [UInt32: UInt64] = [:]
+
+  /// An issued operation leaves the device (completed or withdrawn).
+  mutating func left(_ entry: Entry, newest: UInt64) {
+    if entry.issued,
+      entry.command.qos == .utility || entry.command.qos == .background
+    {
+      lowMark[entry.command.queue] = newest
+    }
+  }
 
   func next(_ queue: UInt32, foregroundBlocks: UInt64, backgroundBlocks: UInt64) -> UInt64 {
     let foreground = entries.contains { priority($0.command.qos) >= priority(.initiated) }
@@ -32,7 +44,28 @@ private struct SchedulerModel {
       $0.command.qos == .utility || $0.command.qos == .background
     }
     let pendingBackground = mine.contains { !$0.issued && $0.command.qos == .background }
-    let deficit = pendingBackground && !lowInFlight && belowFloor
+    func blocked(_ entry: Entry) -> Bool {
+      entries.contains { earlier in
+        earlier.id < entry.id
+          && (conflicts(earlier.command, entry.command)
+            || (entry.replay && earlier.replay && !earlier.issued))
+      }
+    }
+    // No foreground operation waits behind a second lower-class one: the
+    // floor stands back while the oldest ready operation of a foreground
+    // class was accepted before the last lower-class one left this queue.
+    let mark = lowMark[queue] ?? 0
+    var hadItsWait = false
+    for qos in [IoQos.deadline, .interactive, .initiated] {
+      // Replays leave in their own order, outside QoS admission.
+      let ready = mine.filter {
+        !$0.issued && !$0.replay && $0.command.qos == qos && !blocked($0)
+      }
+      if let oldest = ready.min(by: { $0.id < $1.id }), oldest.id <= mark {
+        hadItsWait = true
+      }
+    }
+    let deficit = pendingBackground && !lowInFlight && belowFloor && !hadItsWait
     var best: UInt64 = 0
     var rank = -1
     for entry in mine where !entry.issued {
@@ -47,12 +80,7 @@ private struct SchedulerModel {
           continue
         }
       }
-      let blocked = entries.contains { earlier in
-        earlier.id < entry.id
-          && (conflicts(earlier.command, entry.command)
-            || (entry.replay && earlier.replay && !earlier.issued))
-      }
-      if blocked { continue }
+      if blocked(entry) { continue }
       var score = entry.replay ? 11 : priority(qos) * 2
       if deficit && depth == 1 && qos == .background && !entry.replay { score = 9 }
       if score > rank || (score == rank && entry.id < best) {
@@ -119,12 +147,14 @@ final class SchedulerModelTests: XCTestCase {
         let issued = model.entries.indices.filter { model.entries[$0].issued }
         guard !issued.isEmpty else { continue }
         let entry = model.entries.remove(at: issued[random.next(issued.count)])
+        model.left(entry, newest: queue.lastId)
         XCTAssertTrue(
           queue.complete(entry.command.queue, queue.epoch, entry.id), "seed \(seed) step \(step)")
       } else if choice < 98 {
         // A cancelled or retired operation leaves from either state.
         guard !model.entries.isEmpty else { continue }
         let entry = model.entries.remove(at: random.next(model.entries.count))
+        model.left(entry, newest: queue.lastId)
         queue.clearSchedulerIdentity(at: queue.index(of: entry.id)!)
       } else {
         XCTAssertTrue(queue.restart())
@@ -137,6 +167,7 @@ final class SchedulerModelTests: XCTestCase {
     }
     // Whatever is left drains completely, in the model's order.
     for entry in model.entries where entry.issued {
+      model.left(entry, newest: queue.lastId)
       XCTAssertTrue(queue.complete(entry.command.queue, queue.epoch, entry.id))
     }
     model.entries.removeAll(where: \.issued)
@@ -149,6 +180,10 @@ final class SchedulerModelTests: XCTestCase {
           backgroundBlocks: queue.bandwidthBackground)
         XCTAssertEqual(queue.dispatch(lane), expected, "seed \(seed) drain")
         if expected != 0 {
+          if var entry = model.entries.first(where: { $0.id == expected }) {
+            entry.issued = true
+            model.left(entry, newest: queue.lastId)
+          }
           XCTAssertTrue(queue.complete(lane, queue.epoch, expected))
           model.entries.removeAll { $0.id == expected }
           moved = true

@@ -6,7 +6,8 @@ import TarwinSyscall
 // and 22.4): making a fence, naming the thread that handles a device's
 // completions, and describing, mapping, unmapping and releasing device-local
 // memory. The six calls are bank 0x10500 of the private call index (decision
-// GP-060). Each provider decodes the registers and leaves every check of
+// GP-060); the two that place a process GPU address space are bank 0x10700
+// (decision GP-064). Each provider decodes the registers and leaves every check of
 // authority to its context; the kernel's contexts are
 // `KernelGpuFenceContext` and `KernelGpuMemoryContext` (TarwinGPUKernel).
 
@@ -32,6 +33,16 @@ public protocol DeviceMemoryCallContext {
     -> CallResult
   /// `MmioRange.unmapMemory`: a status.
   mutating func unmapMemory(range: UInt64, mapping: UInt64) -> CallResult
+}
+
+/// What a driver thread's GPU address-space placement calls need from the
+/// kernel (Tarwin section 13.9 and Appendix A.2, decision GP-064).
+public protocol AddressReservationCallContext {
+  /// `DeviceSlot.reserveAddresses`: the base of the reserved range in
+  /// `first`.
+  mutating func reserveAddresses(slot: UInt64, client: UInt64, bytes: UInt64) -> CallResult
+  /// `DeviceSlot.releaseAddresses`: a status.
+  mutating func releaseAddresses(slot: UInt64, client: UInt64, base: UInt64) -> CallResult
 }
 
 /// A register that carries a yes or a no holds 1 or 0; any other value is
@@ -99,5 +110,30 @@ public struct DeviceMemoryCalls<C: DeviceMemoryCallContext>: CallProvider {
     default:
       return context.unmapMemory(range: words[0], mapping: words[1])
     }
+  }
+}
+
+/// `DeviceSlot.reserveAddresses(slot, client, bytes)` and
+/// `DeviceSlot.releaseAddresses(slot, client, base)`, all words in registers:
+/// bank 0x10700 of the private call index (decision GP-064).
+public struct AddressReservationCalls<C: AddressReservationCallContext>: CallProvider {
+  public var context: C
+  public init(_ context: C) { self.context = context }
+  public func argumentCount(for number: UInt64) -> UInt32? {
+    switch number {
+    case TarwinCall.deviceSlotReserveAddresses, TarwinCall.deviceSlotReleaseAddresses: 3
+    default: nil
+    }
+  }
+  public mutating func copyUserWords(
+    from address: UInt64, into words: UnsafeMutableBufferPointer<UInt64>
+  ) -> Bool { false }
+  public mutating func invoke(number: UInt64, words: UnsafeBufferPointer<UInt64>) -> CallResult {
+    guard let count = argumentCount(for: number) else { return fenceStatus(10) }
+    guard words.count == Int(count) else { return fenceStatus(1) }
+    if number == TarwinCall.deviceSlotReserveAddresses {
+      return context.reserveAddresses(slot: words[0], client: words[1], bytes: words[2])
+    }
+    return context.releaseAddresses(slot: words[0], client: words[1], base: words[2])
   }
 }

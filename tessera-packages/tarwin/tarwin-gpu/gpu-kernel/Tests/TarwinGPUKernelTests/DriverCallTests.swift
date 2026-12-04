@@ -7,14 +7,19 @@ import TarwinObject
 import TarwinSyscall
 import XCTest
 
-/// The driver's calls of Tarwin §22 by their numbers (decision GP-060): what
+/// The driver's calls of Tarwin §22 by their numbers (decisions GP-060 and
+/// GP-064): what
 /// the register words mean, and that the providers stand beside each other
 /// in one composition. What each operation does is tested through the same
-/// numbers in `FenceSpaceTests` and `DeviceMemorySpaceTests`.
+/// numbers in `FenceSpaceTests`, `DeviceMemorySpaceTests` and
+/// `AddressReservationSpaceTests`.
 final class DriverCallTests: XCTestCase {
   typealias Router = CallProviderRouter<
-    CallProviderRouter<FenceCalls<Fences>, FenceDriverCalls<Fences>>,
-    DeviceMemoryCalls<DeviceMemory>
+    CallProviderRouter<
+      CallProviderRouter<FenceCalls<Fences>, FenceDriverCalls<Fences>>,
+      DeviceMemoryCalls<DeviceMemory>
+    >,
+    AddressReservationCalls<Addresses>
   >
 
   private func router(_ host: Host, _ process: UnsafeMutablePointer<ProcessCallState>, thread: Int)
@@ -23,15 +28,19 @@ final class DriverCallTests: XCTestCase {
     let context = host.context(process, thread: thread)
     let fences = Fences(calls: context, space: UnsafePointer(host.fences))
     let memory = DeviceMemory(calls: context, space: UnsafePointer(host.deviceMemory))
+    let addresses = Addresses(calls: context, space: UnsafePointer(host.addresses))
     return CallProviderRouter(
-      first: CallProviderRouter(first: FenceCalls(fences), second: FenceDriverCalls(fences)),
-      second: DeviceMemoryCalls(memory))
+      first: CallProviderRouter(
+        first: CallProviderRouter(first: FenceCalls(fences), second: FenceDriverCalls(fences)),
+        second: DeviceMemoryCalls(memory)),
+      second: AddressReservationCalls(addresses))
   }
 
   private static let driverCalls = [
     TarwinCall.fenceCreate, TarwinCall.deviceSlotSetCompletionThread,
     TarwinCall.mmioRangeDescribeMemory, TarwinCall.mmioRangeReleaseMemory,
     TarwinCall.mmioRangeMapMemory, TarwinCall.mmioRangeUnmapMemory,
+    TarwinCall.deviceSlotReserveAddresses, TarwinCall.deviceSlotReleaseAddresses,
   ]
 
   func testOneCompositionServesEveryCallOfTheSectionAndNoOther() {
@@ -124,5 +133,27 @@ final class DriverCallTests: XCTestCase {
     XCTAssertEqual(host.deviceMemory.pointee.memoryCount, 0)
     XCTAssertEqual(host.charged(client.header), 0)
     XCTAssertEqual(host.fences.pointee.fenceCount, 0)
+    XCTAssertEqual(host.addresses.pointee.reservationCount, 0)
+  }
+
+  func testAnAddressSpaceIsPlacedAndGivenBackByNumber() {
+    let host = Host(slots: 4)
+    XCTAssertTrue(host.plug([gpu(1, group: 7)]))
+    var driver = AddressKernel(host, host.process(handles: 64))
+    let slot = driver.base.slot(host.node(1))
+    let client = driver.client()
+    var calls = router(host, driver.base.process, thread: 1)
+    let bytes: UInt64 = 1 << 30
+    let made = calls.call(TarwinCall.deviceSlotReserveAddresses, [slot, client.name, bytes])
+    XCTAssertEqual(made.status, 0)
+    XCTAssertTrue(gpuAddressReservationRegion.contains(made.first))
+    // The slot is the first word and the client the second: swapped, each
+    // name is of the wrong type.
+    XCTAssertEqual(
+      calls.call(TarwinCall.deviceSlotReleaseAddresses, [client.name, slot, made.first]).status,
+      status(3))
+    XCTAssertEqual(
+      calls.call(TarwinCall.deviceSlotReleaseAddresses, [slot, client.name, made.first]).status, 0)
+    XCTAssertEqual(host.addresses.pointee.reservationCount, 0)
   }
 }
