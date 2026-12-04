@@ -8,6 +8,7 @@
 
 import KCore
 import TarwinArchHostedMachine
+import TarwinSchedKernel
 
 // Kernel CPU entry composition (Tarwin.md sections 6.7 and 8.4). A CPU of a
 // supported machine has entropy, pointer keys and the execution controls of
@@ -147,5 +148,41 @@ final class HostedKernelEntryKeySource: @unchecked Sendable {
     keys.dataA = HostedPointerKeyValue(low: words[4], high: words[5])
     keys.dataB = HostedPointerKeyValue(low: words[6], high: words[7])
     return keys
+  }
+}
+
+/// The non-generic CPU-entry operation a firmware-entry closure can carry.
+/// Keeping the operation behind this sendable object keeps the composition's
+/// owner metatype out of the CPU boundary while preserving the exact fault
+/// endpoint the caller passes for the entry.
+final class HostedKernelEntryRunner: @unchecked Sendable {
+  let blocks: HostedKernelPerCPUBlocks
+  let keys: HostedKernelEntryKeySource
+
+  init(blocks: HostedKernelPerCPUBlocks, keys: HostedKernelEntryKeySource) {
+    self.blocks = blocks
+    self.keys = keys
+  }
+
+  /// The kernel-entry sequence every CPU runs before it may execute any
+  /// other kernel code: fresh pointer keys from the machine's entropy
+  /// instruction, every execution control the hardware provides, then the
+  /// CPU's fixed per-CPU base. Any failure is a broken or unsupported
+  /// machine composition and is the kernel owner's fault, never a silently
+  /// weakened CPU.
+  func perform(
+    forCPU cpu: Int, machine: HostedMachine,
+    fault: (KernelSchedulerFault) -> Never
+  ) -> HostedKernelEntryRecord {
+    guard cpu >= 0, cpu < machine.cpuCount, machine.currentCPU == cpu,
+      let pointerKeys = keys.keys(),
+      machine.installPointerKeys(pointerKeys),
+      machine.setExecutionControls(.all),
+      let perCPUBase = blocks.base(forCPU: cpu),
+      machine.installPerCPUBase(perCPUBase)
+    else { fault(.machineCompositionInvalid) }
+    return HostedKernelEntryRecord(
+      cpu: cpu, perCPUBase: UInt64(perCPUBase), executionControls: .all,
+      pointerKeysInstalled: true)
   }
 }
