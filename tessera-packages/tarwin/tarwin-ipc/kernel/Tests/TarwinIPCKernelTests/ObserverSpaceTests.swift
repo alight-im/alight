@@ -161,6 +161,31 @@ final class ObserverSpaceTests: XCTestCase {
     XCTAssertEqual(kernel.take(other).map(\.key), [4])
   }
 
+  /// Tarwin §16.2 with §16.3: signals written on one end of an event pair
+  /// are observed on the other, and the last close of an end posts
+  /// PEER_CLOSED through the surviving end's observers.
+  func testAnEventPairSignalsAndClosesThroughPortObservers() {
+    let host = Host(channels: 1)
+    var kernel = ObserverKernel(host, host.process(handles: 16))
+    let port = kernel.port()
+    let made = kernel.call(TarwinCall.eventPairCreate, [])
+    XCTAssertEqual(made.status, 0)
+    let first = made.first
+    let second = made.second
+    XCTAssertNotEqual(first, second)
+
+    XCTAssertEqual(kernel.observe(second, a, .once, port: port, key: 19), 0)
+    XCTAssertEqual(
+      kernel.observe(second, TarwinSignal.peerClosed, .once, port: port, key: 20), 0)
+    kernel.signal(first, set: a)
+    XCTAssertEqual(kernel.take(port), [Taken(key: 19, error: 0, signals: UInt64(a))])
+
+    kernel.close(first)
+    XCTAssertEqual(
+      kernel.take(port), [Taken(key: 20, error: 0, signals: UInt64(TarwinSignal.peerClosed))])
+    kernel.close(second)
+  }
+
   /// A repeating observer reports again each time its completion has been
   /// taken while the signal stays asserted, and falls silent when the
   /// signal is cleared.

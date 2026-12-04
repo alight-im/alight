@@ -144,17 +144,31 @@ private func entryTrain(
     TarwinTrainVersion(text: UnsafeRawBufferPointer(rebasing: text[(start + 3)..<trimmed])))
 }
 
-/// The newest train a change log records: the train a build from this log
-/// is, unless the build names an older one. Nil when the log has no entry or
-/// a `## ` line that is not a train.
+/// The newest train a §33.6-ordered change log records: the train a build
+/// from this log is, unless the build names an older one. Nil when the log
+/// has no entry or a `## ` line read before the order is known is not a
+/// train. A newest-first log is read only through its second entry: in the
+/// conforming order the first is the newest. An oldest-first log is read to
+/// its end.
 public func newestChangeLogTrain(_ text: UnsafeRawBufferPointer) -> TarwinTrainVersion? {
   var newest: TarwinTrainVersion? = nil
+  var first: TarwinTrainVersion? = nil
+  var ascending = false
   var start = 0
   while start < text.count {
     var end = start
     while end < text.count && text[end] != 0x0a { end += 1 }
     if let entry = entryTrain(text, start: start, end: end) {
       guard let train = entry else { return nil }
+      if let initial = first {
+        // In a conforming newest-first log the second entry is older than
+        // the first, so nothing below it can be newer. Equal entries are
+        // not a conforming direction; keep reading rather than guessing.
+        if !ascending, train.precedes(initial) { return initial }
+        if !ascending, initial.precedes(train) { ascending = true }
+      } else {
+        first = train
+      }
       if newest.map({ $0.precedes(train) }) ?? true { newest = train }
     }
     start = end + 1

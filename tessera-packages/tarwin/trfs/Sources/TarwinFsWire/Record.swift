@@ -23,6 +23,7 @@ public enum FsOp: UInt16, Equatable {
   case setXattr = 18
   case listXattr = 19
   case removeXattr = 20
+  case allocate = 21
 }
 
 public enum FsShareRequirement: UInt8, Equatable {
@@ -81,7 +82,7 @@ public func fsOperationShape(_ op: FsOp) -> FsOperationShape {
     return .init(input: .optional, output: .optional, producesOutput: true)
   case .getXattr:
     return .init(input: .required, output: .required, producesOutput: true)
-  case .setXattr, .removeXattr:
+  case .setXattr, .removeXattr, .allocate:
     return .init(input: .required, output: .forbidden, producesOutput: false)
   case .listXattr:
     return .init(input: .forbidden, output: .required, producesOutput: true)

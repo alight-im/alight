@@ -25,6 +25,8 @@ private func linuxRenameat2(
   _ oldfd: Int32, _ old: UnsafePointer<CChar>, _ newfd: Int32, _ new: UnsafePointer<CChar>,
   _ flags: UInt32
 ) -> Int32
+@_silgen_name("fallocate")
+private func linuxFallocate(_ fd: Int32, _ mode: Int32, _ offset: Int, _ length: Int) -> Int32
 #endif
 #if os(macOS)
 // renameatxnp with RENAME_EXCL (4) or RENAME_SWAP (2): the exchange and
@@ -353,7 +355,7 @@ public final class HostFolderVolume: @unchecked Sendable {
       }
       return (.ok, UInt32(bytes.count))
     }
-    let mutating: Set<FsOp> = [.write, .setAttributes, .create, .remove, .rename, .link, .symbolicLink, .setXattr, .removeXattr]
+    let mutating: Set<FsOp> = [.write, .setAttributes, .create, .remove, .rename, .link, .symbolicLink, .setXattr, .removeXattr, .allocate]
     if readOnly && mutating.contains(r.op) { return (.readOnly, 0) }
 
     switch r.op {
@@ -426,6 +428,62 @@ public final class HostFolderVolume: @unchecked Sendable {
       } while n < 0 && errno == EINTR
       guard n >= 0 else { return (Self.status(errno), 0) }
       return (.ok, UInt32(n))
+
+    case .allocate:
+      // Input is exactly twelve bytes: length u64 at 0, options u32 at 8
+      // (the values of LibTessera's AllocateOptions; never both hole and
+      // zero). On Linux all three are the fallocate modes of the same
+      // meaning. On macOS zeroing is an ordinary write of zeros, which is
+      // exactly its semantics, and the other two are unsupported.
+      guard r.output == 0, r.inputBytes == 12, r.offset <= UInt64(Int64.max),
+        let payload = shares.load(request: r.id, share: r.input, length: 12), payload.count == 12
+      else { return (.invalid, 0) }
+      var length: UInt64 = 0
+      for index in 0..<8 { length |= UInt64(payload[index]) << (UInt64(index) * 8) }
+      var options: UInt32 = 0
+      for index in 0..<4 { options |= UInt32(payload[8 + index]) << (UInt32(index) * 8) }
+      guard length != 0, length <= UInt64(Int64.max), options & ~3 == 0, options & 3 != 3
+      else { return (.invalid, 0) }
+      let punch = options & 1 != 0, zero = options & 2 != 0
+      #if os(Linux)
+      let fd = openFile(path, O_WRONLY)
+      guard fd >= 0 else { return (Self.status(errno), 0) }
+      defer { close(fd) }
+      // FALLOC_FL_KEEP_SIZE 1, FALLOC_FL_PUNCH_HOLE 2, FALLOC_FL_ZERO_RANGE
+      // 16. Every mode keeps the size: the wire's preallocation reserves
+      // backing without changing the file's length.
+      let mode: Int32 = punch ? 1 | 2 : zero ? 1 | 16 : 1
+      let rc = linuxFallocate(fd, mode, off_t(r.offset), off_t(length))
+      guard rc == 0 else {
+        if errno == ENOSYS || errno == EOPNOTSUPP { return (.unsupported, 0) }
+        return (Self.status(errno), 0)
+      }
+      return (.ok, 0)
+      #else
+      if !zero { return (.unsupported, 0) }
+      let fd = openFile(path, O_WRONLY)
+      guard fd >= 0 else { return (Self.status(errno), 0) }
+      defer { close(fd) }
+      // Zeroing is an ordinary write of zeros, but only inside the file:
+      // like the Linux keep-size modes and TRFS itself, the range beyond
+      // EOF has no bytes to change and the length never grows.
+      var info = stat()
+      guard fstat(fd, &info) == 0, info.st_size > off_t(r.offset) else { return (.ok, 0) }
+      let inside = min(length, UInt64(info.st_size) - r.offset)
+      var zeros = [UInt8](repeating: 0, count: 1 << 16)
+      var at: UInt64 = 0
+      while at < inside {
+        let piece = min(UInt64(zeros.count), inside - at)
+        let n = zeros.withUnsafeBytes {
+          pwrite(fd, $0.baseAddress!, Int(piece), off_t(r.offset) + off_t(at))
+        }
+        if n < 0, errno == EINTR { continue }
+        guard n == Int(piece) else { return (Self.status(errno), 0) }
+        at += piece
+      }
+      zeros.removeAll()
+      return (.ok, 0)
+      #endif
 
     case .setAttributes:
       guard r.input == 0, r.output == 0, r.offset <= UInt64(Int64.max) else { return (.invalid, 0) }
