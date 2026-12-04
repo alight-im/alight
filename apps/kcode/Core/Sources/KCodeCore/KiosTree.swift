@@ -222,6 +222,10 @@ public struct KiosTree: Sendable {
     request.jobs = jobs
     let scratch = driver.derivedData(for: request)
     var extraSwiftFlags = extraSwiftFlags
+    if umbrella.packages.contains("KFoundation") {
+      extraSwiftFlags = SwiftPMDriver.curlIncludeFlags(
+        environment: ProcessInfo.processInfo.environment) + extraSwiftFlags
+    }
     if KiosClangModules.sqliteNeedsModuleShim(for: destination) {
       let sqliteMap = try KiosClangModules.prepareSQLiteShim(in: scratch)
       extraSwiftFlags += ["-Xcc", "-fmodule-map-file=\(sqliteMap.path)"]

@@ -251,6 +251,41 @@ struct KiosModuleSupportTests {
     #endif
   }
 
+  @Test func curlEnvironmentSuppliesFoundationCompileAndLinkSearchPaths() throws {
+    let curlPrefix = FileManager.default.temporaryDirectory
+      .appending(path: "kios-curl", directoryHint: .isDirectory)
+    let include = curlPrefix.appending(path: "include", directoryHint: .isDirectory).path
+    let library = curlPrefix.appending(path: "lib", directoryHint: .isDirectory).path
+    let environment = [
+      "CURL_INCLUDE_PATH": include,
+      "CURL_LIBRARY_PATH": library,
+    ]
+
+    #expect(SwiftPMDriver.curlIncludeFlags(environment: environment) == ["-Xcc", "-I\(include)"])
+    #expect(SwiftPMDriver.curlIncludeFlags(environment: [:]).isEmpty)
+    let search = SwiftPMDriver.curlLibrarySearchFlags(environment: environment)
+    #if os(Windows)
+    #expect(search == ["-Xlinker", "/LIBPATH:\(library)"])
+    #else
+    #expect(search == ["-Xlinker", "-L", "-Xlinker", library])
+    #endif
+    #expect(SwiftPMDriver.curlLibrarySearchFlags(environment: [:]).isEmpty)
+
+    let flags = SwiftPMDriver.openSourceFoundationLinkFlags(
+      modules: ["Foundation"], destination: Destination(platform: .iOSSimulator), environment: environment)
+    #expect(Array(flags.prefix(search.count)) == search)
+    guard flags.count > search.count + 1 else {
+      Issue.record("curl search path is not followed by -lcurl in \(flags)")
+      return
+    }
+    #expect(flags[search.count] == "-Xlinker")
+    #expect(flags[search.count + 1] == "-lcurl")
+
+    let withoutFoundation = SwiftPMDriver.openSourceFoundationLinkFlags(
+      modules: [], destination: Destination(platform: .iOSSimulator), environment: environment)
+    #expect(withoutFoundation.isEmpty)
+  }
+
   @Test func aggregateArchivesLinkBeforeFoundationSystemLibraries() throws {
     let fixture = try Fixture()
     let foundation = fixture.addFile("libKiosOpenSourceFoundation.a")

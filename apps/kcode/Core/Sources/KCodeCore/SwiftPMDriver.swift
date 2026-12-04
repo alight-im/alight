@@ -327,14 +327,40 @@ public struct SwiftPMDriver: Sendable {
     return flags
   }
 
+  /// Clang flags that make the curl headers named by `CURL_INCLUDE_PATH`
+  /// visible while the open-source Foundation itself compiles. Apple
+  /// platforms besides macOS do not ship curl in their SDKs; the path is
+  /// environment-provided precisely because its location is machine-local.
+  static func curlIncludeFlags(environment: [String: String]) -> [String] {
+    guard let path = environment["CURL_INCLUDE_PATH"], !path.isEmpty else { return [] }
+    return ["-Xcc", "-I\(path)"]
+  }
+
+  /// Linker search flags for the curl library named by
+  /// `CURL_LIBRARY_PATH`. The separated Unix `-L` spelling is the same one
+  /// the KiOS module directories use; Windows's linker uses its own
+  /// `/LIBPATH:` spelling.
+  static func curlLibrarySearchFlags(environment: [String: String]) -> [String] {
+    guard let path = environment["CURL_LIBRARY_PATH"], !path.isEmpty else { return [] }
+    #if os(Windows)
+    return ["-Xlinker", "/LIBPATH:\(path)"]
+    #else
+    return ["-Xlinker", "-L", "-Xlinker", path]
+    #endif
+  }
+
   /// Linker flags for the system libraries the open-source Foundation
   /// objects need. A downstream executable consumes those objects through
   /// the aggregate archive rather than through SwiftPM's package graph, so
   /// the linker settings declared by the vendored Foundation packages have
   /// to be restated here. The object archives come first; these libraries
   /// follow them in link order.
-  static func openSourceFoundationLinkFlags(modules: Set<String>, destination: Destination?) -> [String] {
+  static func openSourceFoundationLinkFlags(
+    modules: Set<String>, destination: Destination?,
+    environment: [String: String] = ProcessInfo.processInfo.environment
+  ) -> [String] {
     guard modules.contains("Foundation") else { return [] }
+    let curlLibrarySearch = curlLibrarySearchFlags(environment: environment)
     #if canImport(Darwin)
     let hostIsApple = true
     #else
@@ -342,7 +368,7 @@ public struct SwiftPMDriver: Sendable {
     #endif
     let targetIsApple = destination?.targetTriple?.contains("-apple-") ?? hostIsApple
     if targetIsApple {
-      return [
+      return curlLibrarySearch + [
         "-Xlinker", "-lcurl",
         "-Xlinker", "-lxml2",
         // ICU is C++; a Mac Catalyst link does not bring in the C++ runtime by itself.
@@ -352,7 +378,7 @@ public struct SwiftPMDriver: Sendable {
     }
 
     #if os(Linux)
-    return [
+    return curlLibrarySearch + [
       "-Xlinker", "-lcurl",
       "-Xlinker", "-lxml2",
       "-Xlinker", "-lstdc++",
@@ -360,7 +386,7 @@ public struct SwiftPMDriver: Sendable {
     #elseif os(Windows)
     // Windows linker inputs name their import/static libraries directly;
     // there is no -l spelling for the MSVC linker.
-    return [
+    return curlLibrarySearch + [
       "-Xlinker", "libcurl.lib",
       "-Xlinker", "zlibstatic.lib",
       "-Xlinker", "brotlicommon.lib",
@@ -368,7 +394,7 @@ public struct SwiftPMDriver: Sendable {
       "-Xlinker", "libxml2s.lib",
     ]
     #elseif os(Android)
-    return [
+    return curlLibrarySearch + [
       "-Xlinker", "-lcurl",
       "-Xlinker", "-lxml2",
       "-Xlinker", "-llog",
@@ -381,7 +407,7 @@ public struct SwiftPMDriver: Sendable {
       "-Xlinker", "-lwasi-emulated-mman",
     ]
     #else
-    return [
+    return curlLibrarySearch + [
       "-Xlinker", "-lcurl",
       "-Xlinker", "-lxml2",
     ]
@@ -425,13 +451,17 @@ public struct SwiftPMDriver: Sendable {
   }
 
   /// KiOS compile and link support flags shared by build, test and run.
-  static func kiosSupportFlags(kiosModules: KiosModuleSet, destination: Destination?) -> [String] {
+  static func kiosSupportFlags(
+    kiosModules: KiosModuleSet, destination: Destination?,
+    environment: [String: String] = ProcessInfo.processInfo.environment
+  ) -> [String] {
     var flags = macroPluginFlags(kiosModules.macroPlugins)
     flags += openSourceFoundationFlags(modules: kiosModules.modules, destination: destination)
     for archive in kiosModules.linkerArchives {
       flags += ["-Xlinker", archive.path]
     }
-    flags += openSourceFoundationLinkFlags(modules: kiosModules.modules, destination: destination)
+    flags += openSourceFoundationLinkFlags(
+      modules: kiosModules.modules, destination: destination, environment: environment)
     return flags
   }
 
