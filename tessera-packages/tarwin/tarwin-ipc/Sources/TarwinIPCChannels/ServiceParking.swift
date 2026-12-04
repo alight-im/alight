@@ -52,17 +52,23 @@ public enum ServiceQueuedWake: Equatable {
 /// spans CPUs; every per-CPU registry transition for a service is mirrored
 /// here inside the same critical section by the `parking:` operations below.
 public struct ServiceParking: ~Copyable {
-  private let slots: UnsafeMutableBufferPointer<ServiceParkSlot>
+  private let slots: IPCPinnedSlab<ServiceParkSlot>
   private var freeHead = -1
   /// Occupied (service, CPU) pairs.
   public private(set) var count = 0
 
+  // Invariant: `slots` is initialized, pinned storage that outlives this
+  // directory and is never touched outside it. Positions are initialized by
+  // the caller and afterward rewritten only by ordinary assignment here;
+  // none is dynamically initialized, manually overwritten as raw memory or
+  // deinitialized while the directory lives.
   public init?(slots: UnsafeMutableBufferPointer<ServiceParkSlot>) {
-    guard slots.count != 0, slots.baseAddress != nil else { return nil }
-    self.slots = slots
-    for index in slots.indices {
-      slots[index] = ServiceParkSlot()
-      slots[index].nextFree = index + 1 == slots.count ? -1 : index + 1
+    let hasBase = unsafe slots.baseAddress != nil
+    guard slots.count != 0, hasBase else { return nil }
+    unsafe self.slots = IPCPinnedSlab(slots)
+    for index in self.slots.indices {
+      self.slots[index] = ServiceParkSlot()
+      self.slots[index].nextFree = index + 1 == slots.count ? -1 : index + 1
     }
     freeHead = 0
   }

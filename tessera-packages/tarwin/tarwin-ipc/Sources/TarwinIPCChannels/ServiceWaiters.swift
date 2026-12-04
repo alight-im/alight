@@ -45,25 +45,22 @@ public enum ServiceSubmission<CPU: DirectSwitchCPU & ~Copyable>: ~Copyable {
 /// the request is instead queued on the channel, exactly one waiter is
 /// withdrawn so it can drain that older message before direct calls resume.
 public struct ServiceWaiters<CPU: DirectSwitchCPU & ~Copyable>: ~Copyable {
-  private let slots: UnsafeMutableBufferPointer<ServiceWaiterSlot<CPU>>
+  private let slots: IPCPinnedSlab<ServiceWaiterSlot<CPU>>
   private var freeHead = -1
   public private(set) var count = 0
 
+  // Invariant: `slots` is initialized, pinned storage that outlives this
+  // registry and is never touched outside it. Positions are initialized by
+  // the caller and afterward rewritten only by ordinary assignment here;
+  // none is dynamically initialized, manually overwritten as raw memory or
+  // deinitialized while the registry lives.
   public init?(slots: UnsafeMutableBufferPointer<ServiceWaiterSlot<CPU>>) {
-    guard slots.count != 0, slots.baseAddress != nil else { return nil }
-    self.slots = slots
-    for index in slots.indices {
-      slots[index].service = 0
-      slots[index].waiting = nil
-      slots[index].serviceHead = -1
-      slots[index].servicePrev = -1
-      slots[index].serviceNext = -1
-      slots[index].peerPrev = -1
-      slots[index].peerNext = -1
-      slots[index].threadHead = -1
-      slots[index].threadPrev = -1
-      slots[index].threadNext = -1
-      slots[index].nextFree = index + 1 == slots.count ? -1 : index + 1
+    let hasBase = unsafe slots.baseAddress != nil
+    guard slots.count != 0, hasBase else { return nil }
+    unsafe self.slots = IPCPinnedSlab(slots)
+    for index in self.slots.indices {
+      self.slots[index] = ServiceWaiterSlot()
+      self.slots[index].nextFree = index + 1 == slots.count ? -1 : index + 1
     }
     freeHead = 0
   }

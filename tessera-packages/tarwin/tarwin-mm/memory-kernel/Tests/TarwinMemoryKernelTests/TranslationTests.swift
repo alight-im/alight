@@ -47,7 +47,10 @@ final class TranslationTests: XCTestCase {
     var client = Client(host)
     let object = client.create(pages: 2).first
     XCTAssertEqual(client.map(object, pages: 2, at: base).status, 0)
-    XCTAssertEqual(host.fault(client.process, base, .write), .resume)
+    XCTAssertEqual(
+      host.fault(
+        client.process, base, .write,
+        fileReadAhead: FileReadAheadContext(qos: .userInteractive, reservePages: 0)), .resume)
     XCTAssertEqual(host.fault(client.process, base + page, .write), .resume)
 
     // Publication is itself an access. The first composition-wide scan
