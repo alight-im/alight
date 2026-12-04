@@ -337,7 +337,7 @@ func establishKernelMemory(
     let traceCarve = carver.take(UInt8.self, count: traceBytes + Int(page))?.baseAddress
   else { return nil }
   let traceStorage = (UInt64(UInt(bitPattern: traceCarve)) + page - 1) & ~(page - 1)
-  let schedulerAlignment = UInt64(MemoryLayout<KernelScheduler>.alignment)
+  let schedulerAlignment = UInt64(MemoryLayout<CompositionSchedulerState>.alignment)
   let schedulerState = (UInt64(UInt(bitPattern: schedulerCarve)) + schedulerAlignment - 1)
     & ~(schedulerAlignment - 1)
 

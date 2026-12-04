@@ -252,9 +252,11 @@ private func noteFreed() {
   defer { archRestoreInterrupts(token) }
   guard let home = kernelHeapHome() else { return }
   home.pointee.advancesOwed = 2
-  if home.pointee.quarantineIdle {
+  if home.pointee.quarantineIdle, let machine = kernelScheduler(),
+    machine.pointee.quarantineThread != 0
+  {
     home.pointee.quarantineIdle = false
-    wakeKernelThread(heapQuarantineThreadID)
+    wakeKernelThread(machine.pointee.quarantineThread)
   }
 }
 

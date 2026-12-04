@@ -110,6 +110,35 @@ final class BootServiceTableTests: XCTestCase {
     XCTAssertNil(table.lookupProcess(5))
   }
 
+  func testConsumedEndpointRestoresForAnUnpublishedWriteOnly() {
+    let storage = TableStorage(count: 4)
+    defer { storage.destroy() }
+    var table = storage.makeTable()
+    let name = nameBytes("devicekit.manager")
+    guard case .registered(let registration) = table.register(name: name, process: 5, endpoint: 50)
+    else { return XCTFail() }
+
+    // Before publication the end never left the kernel, so the atomic
+    // startup batch can put discovery back exactly as it was.
+    XCTAssertTrue(table.consumeEndpoint(token: registration.token))
+    XCTAssertNil(table.lookupEndpoint(50))
+    XCTAssertFalse(
+      table.restoreConsumedEndpoint(token: registration.token, endpoint: 51),
+      "rollback invented a different endpoint")
+    XCTAssertTrue(table.restoreConsumedEndpoint(token: registration.token, endpoint: 50))
+    XCTAssertEqual(table.lookupEndpoint(50)?.process, 5)
+    XCTAssertEqual(table.lookup(name: name)?.endpoint, 50)
+
+    // Restoration is stateful, not a second consumption primitive: a live
+    // endpoint cannot be restored over itself, and a stale token cannot
+    // restore after the registration was withdrawn.
+    XCTAssertFalse(table.restoreConsumedEndpoint(token: registration.token, endpoint: 50))
+    XCTAssertTrue(table.consumeEndpoint(token: registration.token))
+    XCTAssertTrue(table.withdraw(token: registration.token))
+    XCTAssertFalse(table.restoreConsumedEndpoint(token: registration.token, endpoint: 50))
+    XCTAssertNil(table.lookupEndpoint(50))
+  }
+
   func testManyCollidingNamesStayExact() {
     let storage = TableStorage(count: 32)
     defer { storage.destroy() }

@@ -69,6 +69,7 @@ enum TRBType {
 enum Completion {
   static let success: UInt32 = 1
   static let babble: UInt32 = 3
+  static let bandwidth: UInt32 = 8
   static let transaction: UInt32 = 4
   static let stall: UInt32 = 6
   static let shortPacket: UInt32 = 13
