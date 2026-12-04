@@ -52,7 +52,8 @@ final class ReferenceLayoutTests: XCTestCase {
   private func record(
     object: UInt64, key: UInt64, value: UInt64, tag: UInt8, subtype: UInt8,
     previous: (index: Int, digest: [UInt8])? = nil,
-    blob: (index: Int, digest: [UInt8])? = nil
+    blob: (index: Int, digest: [UInt8])? = nil,
+    name: [UInt8] = []
   ) -> [UInt8] {
     var sector = [UInt8](repeating: 0, count: 4096)
     sector.replaceSubrange(0..<8, with: [0x54, 0x52, 0x46, 0x4e, 0, 0, 1, 0])
@@ -63,6 +64,8 @@ final class ReferenceLayoutTests: XCTestCase {
     if let blob { putRef(index: blob.index, digest: blob.digest, into: &sector, at: 72) }
     sector[112] = tag
     sector[113] = subtype
+    sector[114] = UInt8(name.count)
+    sector.replaceSubrange(128..<(128 + name.count), with: name)
     return sector
   }
 
@@ -147,6 +150,32 @@ final class ReferenceLayoutTests: XCTestCase {
     sectors[7] = head
     let headDigest = TestSHA256.hash(head)
     sectors[1] = anchor(generation: 7, tail: 8, sectors: 8, head: (7, headDigest))
+    return (sectors.reduce(into: Data()) { $0.append(contentsOf: $1) }, headDigest)
+  }
+
+  /// Directories 2 and 3. The control puts 2 under the root and 3 under 2;
+  /// the malformed image instead puts 2 under 3, making a parent cycle.
+  private func syntheticDirectoryCycleImage(cyclic: Bool) -> (image: Data, root: [UInt8]) {
+    var sectors = [[UInt8]](repeating: [UInt8](repeating: 0, count: 4096), count: 6)
+    let firstInode = record(object: 2, key: 0, value: 0, tag: 2, subtype: 2)
+    sectors[2] = firstInode
+    let firstInodeDigest = TestSHA256.hash(firstInode)
+    let secondInode = record(
+      object: 3, key: 0, value: 0, tag: 2, subtype: 2,
+      previous: (2, firstInodeDigest))
+    sectors[3] = secondInode
+    let secondInodeDigest = TestSHA256.hash(secondInode)
+    let firstEntry = record(
+      object: 2, key: 0, value: 3, tag: 1, subtype: 0,
+      previous: (3, secondInodeDigest), name: Array("a".utf8))
+    sectors[4] = firstEntry
+    let firstEntryDigest = TestSHA256.hash(firstEntry)
+    let head = record(
+      object: cyclic ? 3 : 1, key: 0, value: 2, tag: 1, subtype: 0,
+      previous: (4, firstEntryDigest), name: Array("b".utf8))
+    sectors[5] = head
+    let headDigest = TestSHA256.hash(head)
+    sectors[1] = anchor(generation: 5, tail: 6, sectors: 6, head: (5, headDigest))
     return (sectors.reduce(into: Data()) { $0.append(contentsOf: $1) }, headDigest)
   }
 
@@ -321,5 +350,34 @@ final class ReferenceLayoutTests: XCTestCase {
     XCTAssertNotEqual(
       overlapResult.0, 0,
       "two files must not own rewriteable reservations over the same sector")
+  }
+
+  func testPythonFormatReferenceRejectsADirectoryParentCycle() throws {
+    let python = try XCTUnwrap(python(), "python3 is required for the independent format checker")
+    let temporary = FileManager.default.temporaryDirectory
+      .appendingPathComponent("trfs-layout-cycle-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: temporary, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: temporary) }
+    let expectURL = temporary.appendingPathComponent("expect.json")
+    try Data("[]".utf8).write(to: expectURL)
+    let package = URL(fileURLWithPath: #filePath)
+      .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+    let script = package.appendingPathComponent("external-reference/tools/xts_ref.py").path
+
+    let acyclic = syntheticDirectoryCycleImage(cyclic: false)
+    let acyclicURL = temporary.appendingPathComponent("acyclic.img")
+    try acyclic.image.write(to: acyclicURL)
+    let accepted = try runChecker(
+      python: python, script: script, image: acyclicURL, expect: expectURL, root: hex(acyclic.root))
+    XCTAssertEqual(accepted.0, 0, accepted.1)
+
+    let cyclic = syntheticDirectoryCycleImage(cyclic: true)
+    let cyclicURL = temporary.appendingPathComponent("cyclic.img")
+    try cyclic.image.write(to: cyclicURL)
+    let refused = try runChecker(
+      python: python, script: script, image: cyclicURL, expect: expectURL, root: hex(cyclic.root))
+    XCTAssertNotEqual(
+      refused.0, 0,
+      "a valid writer's move check can never publish a directory parent cycle")
   }
 }

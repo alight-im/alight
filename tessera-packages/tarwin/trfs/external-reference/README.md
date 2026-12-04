@@ -73,10 +73,10 @@ record and data references, parses the copy-on-write index tree with its
 levels, ordering and bounds, replays directory hash-key collision and gap
 marker state, truncate barriers and reserved extents, refuses cross-role
 reuse of a committed sector or authenticated reuse inside a reserved
-extent (while allowing cloned pages and shared index nodes), and requires
-the index to answer exactly what the chain answers. It is a second reading
-of our own spec, not an external reference; a second writer or independently
-produced image corpus remains missing.
+extent or a directory parent cycle (while allowing cloned pages and shared
+index nodes), and requires the index to answer exactly what the chain
+answers. It is a second reading of our own spec, not an external reference;
+a second writer or independently produced image corpus remains missing.
 
 ## Running
 
