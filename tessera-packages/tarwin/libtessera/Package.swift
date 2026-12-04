@@ -112,6 +112,8 @@ let package = Package(
         .product(name: "TarwinSyscall", package: "tarwin-syscall"),
         .product(name: "TarwinKernelCalls", package: "TarwinProviders"),
         .product(name: "TarwinRandomCore", package: "TarwinRandom"),
+        .product(name: "TarwinKernelRandom", package: "TarwinRandom"),
+        .product(name: "TarwinRandomCalls", package: "TarwinRandom"),
         .product(name: "TarwinABI", package: "tarwin-syscall"),
         .product(name: "LibTesseraTarwin", package: "LibTesseraTarwin"),
       ]),

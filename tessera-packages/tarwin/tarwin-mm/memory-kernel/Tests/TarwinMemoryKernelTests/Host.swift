@@ -63,6 +63,52 @@ struct HostLock: KernelSleepLockBackend {
   }
 }
 
+/// What the pressure thread asked of the machine, and what a test has the
+/// machine answer.
+final class PressureLog: @unchecked Sendable {
+  private let lock = NSLock()
+  private var deliveredEvents: [(koid: UInt64, state: MemoryPressureState)] = []
+  private var terminatedProcesses: [(koid: UInt64, reason: JetsamReason)] = []
+  /// Processes whose event queue takes no event.
+  var refusing: Set<UInt64> = []
+  /// Ends the process: returns false when it had already ended.
+  var terminate: (UInt64) -> Bool = { _ in true }
+  /// Whether a thread waiting for reclamation is being terminated.
+  var interrupted = false
+  /// The machine's footprint ledger.
+  var footprintChanged: ((_ addressSpace: UInt64, _ bytes: UInt64) -> Void)? = nil
+
+  var delivered: [(koid: UInt64, state: MemoryPressureState)] {
+    lock.withLock { deliveredEvents }
+  }
+  var terminated: [(koid: UInt64, reason: JetsamReason)] { lock.withLock { terminatedProcesses } }
+  fileprivate func deliver(_ state: MemoryPressureState, _ koid: UInt64) -> Bool {
+    lock.withLock {
+      guard !refusing.contains(koid) else { return false }
+      deliveredEvents.append((koid, state))
+      return true
+    }
+  }
+  fileprivate func noteTerminated(_ koid: UInt64, _ reason: JetsamReason) {
+    lock.withLock { terminatedProcesses.append((koid, reason)) }
+  }
+}
+
+extension Host.Machine: MemoryPressureHost {
+  func deliverMemoryPressure(_ state: MemoryPressureState, toProcess koid: UInt64) -> Bool {
+    host.pressureLog.deliver(state, koid)
+  }
+  func terminateForMemory(_ koid: UInt64, reason: JetsamReason) -> Bool {
+    guard host.pressureLog.terminate(koid) else { return false }
+    host.pressureLog.noteTerminated(koid, reason)
+    return true
+  }
+  func reclamationWaitInterrupted() -> Bool { host.pressureLog.interrupted }
+  func panicOnlySystemCriticalProcessesRemain() -> Never {
+    fatalError("only system-critical processes remain")
+  }
+}
+
 /// A four-level, 4 KiB table format with the bits a test reads back:
 /// present, table, writable, executable.
 struct PlainFormat: TranslationFormat {
@@ -211,6 +257,8 @@ final class Host: @unchecked Sendable {
     defer { condition.unlock() }
     return process.pointee.initialMap.flatMap { reportedFootprints[$0] }
   }
+  /// What the pressure thread asked of the machine.
+  let pressureLog = PressureLog()
   var entitlements: UInt64 = 0
   var entropySeeded = true
 
@@ -593,6 +641,7 @@ final class Host: @unchecked Sendable {
     var translations: HostTranslations { host.translations }
     func memoryFootprintChanged(slot: Int, addressSpace: UInt64, bytes: UInt64) {
       host.record { $0.reportedFootprints[addressSpace] = bytes }
+      host.pressureLog.footprintChanged?(addressSpace, bytes)
     }
     func addressSpaceReleased(_ storage: AddressSpaceStorage, slot: Int) {
       host.record {

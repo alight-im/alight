@@ -20,6 +20,18 @@ frame tarwin_x64_enter_translation 16
 # bytes below its return address.
 frame tarwin_x64_retire_transition_root 24
 jumps tarwin_x64_enter_translation
+# Starting the five-level paging switch holds its return address and one
+# pushed word, then jumps to the published switch page. The page's code runs
+# without a stack: its 32-bit part is not 64-bit instructions, and its last
+# part loads RSP with the continuation's stack top before its one indirect
+# jump. The continuation is the root of that new stack.
+frame tarwin_x64_enter_five_level 16
+jumps tarwin_x64_enter_five_level
+frame tarwin_x64_five_level_switch_entry 0
+jumps tarwin_x64_five_level_switch_long
+foreign tarwin_x64_five_level_switch_32
+frame tarwin_x64_five_level_switch_64 0
+jumps tarwin_x64_five_level_switch_64
 # A started processor's 64-bit entry loads RSP with the stack top published
 # for it and then makes its one indirect jump, to the entry published with
 # that stack. The entry is the root of the new stack, not a callee charged to
