@@ -43,6 +43,38 @@ _start:
     cmp x0, #1
     b.ne fail_range_leaf
 
+    /* Kernel-half translations are global. VAA/RVAA operations match every
+     * ASID and therefore carry ASID zero; these four selectors are the exact
+     * forms a live kernel-table edit uses.
+     */
+    adr x9, stage1_all_single_operand
+    ldr x1, [x9]
+    mov x0, #7
+    bl tarwin_aarch64_tlbi
+    cmp x0, #1
+    b.ne fail_all_single
+
+    adr x9, stage1_all_single_operand
+    ldr x1, [x9]
+    mov x0, #8
+    bl tarwin_aarch64_tlbi
+    cmp x0, #1
+    b.ne fail_all_leaf
+
+    adr x9, all_range_operand
+    ldr x1, [x9]
+    mov x0, #9
+    bl tarwin_aarch64_tlbi
+    cmp x0, #1
+    b.ne fail_all_range
+
+    adr x9, all_range_operand
+    ldr x1, [x9]
+    mov x0, #10
+    bl tarwin_aarch64_tlbi
+    cmp x0, #1
+    b.ne fail_all_range_leaf
+
     /* Stage-two selectors share the dispatcher's barrier contract.  IPA
      * 0x10000000 in a 16 KiB-granule regime has single operand IPA[55:12];
      * its six-page range operand carries no ASID.
@@ -95,6 +127,18 @@ fail_range_all:
 fail_range_leaf:
     adr x1, range_leaf_message
     b fail
+fail_all_single:
+    adr x1, all_single_message
+    b fail
+fail_all_leaf:
+    adr x1, all_leaf_message
+    b fail
+fail_all_range:
+    adr x1, all_range_message
+    b fail
+fail_all_range_leaf:
+    adr x1, all_range_leaf_message
+    b fail
 fail_stage2_leaf:
     adr x1, stage2_leaf_message
     b fail
@@ -142,6 +186,12 @@ tarwin_kernel_thread_exit:
 range_operand:
     /* (7 << 48) | (2 << 46) | (2 << 39) | (0x10000000 >> 14) */
     .quad 0x0007810000004000
+all_range_operand:
+    /* The same six-page range with ASID zero: (2 << 46) | (2 << 39) | page */
+    .quad 0x0000810000004000
+stage1_all_single_operand:
+    /* 0x10000000 >> 12, ASID zero */
+    .quad 0x0000000000010000
 stage2_single_operand:
     /* 0x10000000 >> 12 */
     .quad 0x0000000000010000
@@ -152,6 +202,10 @@ pass_message: .asciz "AARCH64-TLBI-RANGE-DISPATCH\n"
 feature_message: .asciz "AARCH64-TLBI-RANGE-FEATURE-MISSING\n"
 range_all_message: .asciz "AARCH64-TLBI-RVAE1IS-FAILED\n"
 range_leaf_message: .asciz "AARCH64-TLBI-RVALE1IS-FAILED\n"
+all_single_message: .asciz "AARCH64-TLBI-VAAE1IS-FAILED\n"
+all_leaf_message: .asciz "AARCH64-TLBI-VAALE1IS-FAILED\n"
+all_range_message: .asciz "AARCH64-TLBI-RVAAE1IS-FAILED\n"
+all_range_leaf_message: .asciz "AARCH64-TLBI-RVAALE1IS-FAILED\n"
 stage2_leaf_message: .asciz "AARCH64-TLBI-IPAS2LE1IS-FAILED\n"
 stage2_range_all_message: .asciz "AARCH64-TLBI-RIPAS2E1IS-FAILED\n"
 stage2_range_leaf_message: .asciz "AARCH64-TLBI-RIPAS2LE1IS-FAILED\n"

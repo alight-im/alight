@@ -55,7 +55,7 @@ QEMU boot establishes the new one.
 It snapshots the tree once, then runs the bootless kernel and signed-W0
 artifact checks, the boundary boots above, the handoff scenarios, the slot
 scenarios, the soft-reboot probe and the recovery boot-set probe for the selected
-architectures. Its `--only` areas are `composition`, `boot-chain`, `handoff`,
+architectures. Its `--only` areas are `composition`, `boot-chain`, `boot-config`, `handoff`,
 `slots`, `soft-reboot` and `recovery`;
 `--print-plan` prints the matrix rows selected without
 starting a machine. Every row ends in `<work>/section6-validation.tsv` as
@@ -227,6 +227,25 @@ composed kernel: they validate the handoff contract and the boot-set chain
 around it, while `boundaries.tsv` remains the record of how far the composed
 kernel continues. The x64 chain uses the same test kernel and the same host
 processor rule as the x64 slot scenarios.
+
+`boot-config-scenarios.sh` validates section 6.3's configuration admission on
+the raw-payload chain (aarch64 and rv64):
+
+    bash ./boot-config-scenarios.sh soc aarch64 <work>
+    bash ./boot-config-scenarios.sh soc rv64 <work>
+
+It uses tarboot's owner preparation to build the payload, test kernel and
+signed members once, then packs several archives under the same disposable
+identity. Canonical empty and debug-flag configurations must enter the kernel
+(the debug boot is the positive control proving the signature's flag allowance
+is not simply a refusal of every flag). A configuration naming a kernel option
+(this train's signatures allow none), a noncanonical member order, an unknown
+flag or a repeated flag must be refused
+as malformed configuration on each of the slot's three tries, with no kernel
+entry and no signature or rollback diagnostic. Because every archive is
+validly signed by the same identity, those refusals cannot be mistaken for
+signature or anti-rollback failures. The UEFI form of this scenario is not
+yet implemented; x64 has no raw-payload chain.
 
 `soft-reboot.sh` runs the tree's QEMU soft-reboot probe for section 6.4
 rule 3 (and the section 29.3 sequence it depends on) on one, several or all

@@ -20,6 +20,7 @@ let package = Package(
     .package(path: ".."),
     .package(path: "../kernel-ports"),
     .package(path: "../../kcore"),
+    .package(path: "../../tarwin-ipc"),
     .package(path: "../../tarwin-object"),
     .package(path: "../../tarwin-sched"),
   ],
@@ -29,6 +30,7 @@ let package = Package(
       dependencies: [
         .product(name: "TarwinArchHostedMachine", package: "tarwin-arch-hosted"),
         .product(name: "TarwinArchHostedSched", package: "kernel-ports"),
+        .product(name: "TarwinIPC", package: "tarwin-ipc"),
         .product(name: "TarwinObject", package: "tarwin-object"),
         .product(name: "TarwinSched", package: "tarwin-sched"),
         .product(name: "KCore", package: "kcore"),

@@ -57,6 +57,12 @@ public struct KernelAtomicUInt32: ~Copyable, @unchecked Sendable {
     UInt32(Builtin.atomicrmw_xchg_release_Int32(rawAddress(), desired._value))
   }
 
+  /// Exchange in the architecture's total seq-cst order.
+  @_semantics("tarwin.context.any")
+  public borrowing func exchangeSeqCst(_ desired: UInt32) -> UInt32 {
+    UInt32(Builtin.atomicrmw_xchg_seqcst_Int32(rawAddress(), desired._value))
+  }
+
   @_semantics("tarwin.context.any")
   public borrowing func compareExchangeAcquire(
     expected: UInt32, desired: UInt32
@@ -102,6 +108,16 @@ public struct KernelAtomicUInt32: ~Copyable, @unchecked Sendable {
     oldValue: UInt32, newValue: UInt32
   ) {
     let old = UInt32(Builtin.atomicrmw_add_release_Int32(rawAddress(), operand._value))
+    return (old, old &+ operand)
+  }
+
+  /// Add in the architecture's total seq-cst order. The 32-bit word has the
+  /// same total-order primitive as the 64-bit word so a state machine never
+  /// has to widen only to obtain that ordering.
+  @_semantics("tarwin.context.any")
+  public borrowing func wrappingAddSeqCst(_ operand: UInt32) -> (oldValue: UInt32, newValue: UInt32)
+  {
+    let old = UInt32(Builtin.atomicrmw_add_seqcst_Int32(rawAddress(), operand._value))
     return (old, old &+ operand)
   }
 

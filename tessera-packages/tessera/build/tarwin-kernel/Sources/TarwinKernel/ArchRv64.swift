@@ -608,6 +608,7 @@
         threadStackTop: words[StartWord.stackTop], shadowStack: words[StartWord.shadowStack],
         shadowStackTop: words[StartWord.shadowStackTop]),
       startHartInterrupts(),
+      archPublishProcessorEvidence(index),
       reportProcessorOnline(index)
     else { archHalt() }
     // This code becomes the idle thread of the hart's own run queue. A
@@ -814,10 +815,80 @@
     range.pointee.tables.isReachable(address)
   }
 
-  /// Memory tagging is aarch64's FEAT_MTE composition; these architectures
-  /// have no such optional processor feature to publish for it.
-  func archPublishProcessorEvidence(_ index: Int) -> Bool { index >= 0 }
+  /// Decode the calling hart's discovery snapshot from the verified boot
+  /// chain's device tree, the firmware's SBI version and the hart's own
+  /// architectural vector length, together with the platform evidence that
+  /// an IMSIC file and an APLIC wired domain deliver to that hart. The
+  /// extension facts are firmware evidence; the vector length is read on the
+  /// hart being admitted, never copied from another hart.
+  private func processorFeatures(
+    info: BootInfo, layout: KernelStartupLayout, hart: UInt64
+  ) -> RvProcessorFeatures? {
+    guard let tree = deviceTree(info: info, layout: layout),
+      let sbiVersion = rvReadSBISpecVersion()
+    else { return nil }
+    var words = InlineArray<7, UInt64>(repeating: 0)
+    return withUnsafeMutableBytes(of: &words) { bytes in
+      let buffer = bytes.bindMemory(to: UInt64.self)
+      guard treeRV64ProcessorEvidence(
+        tree, hardwareID: hart, sbiVersion: sbiVersion, vlenb: rv64VectorLengthBytes(),
+        into: buffer)
+      else { return nil }
+      let interrupts = treeRV64InterruptEvidence(tree, hardwareID: hart)
+      guard interrupts.interruptFile, interrupts.wiredDomain,
+        let features = RvProcessorFeatures(UnsafeBufferPointer(buffer))
+      else { return nil }
+      return features
+    }
+  }
 
-  func archPrepareMemoryTagging() -> Bool { true }
+  /// Publish this hart's own admission evidence. A hart below the RVA23S64,
+  /// Zicfiss/Zicfilp, Sv48, AIA and SBI 2.0 closure of §5.1 never publishes:
+  /// it does not come online, and the boot is refused rather than run on an
+  /// unsupported machine.
+  func archPublishProcessorEvidence(_ index: Int) -> Bool {
+    guard index >= 0, index < composedProcessorLimit,
+      let record = bootRecord(), let layout = record.pointee.layout,
+      let memory = UnsafeMutablePointer<KernelMemory>(bitPattern: UInt(record.pointee.memory)),
+      index < memory.pointee.processors.count,
+      let machine = kernelScheduler(), index < machine.pointee.count,
+      let features = processorFeatures(
+        info: record.pointee.info, layout: layout,
+        hart: memory.pointee.processors.hardwareIDs[index]),
+      features.mandatoryComplete
+    else { return false }
+    memory.pointee.processors.rvOptionalFeatures[index] = UInt64(features.optionalFeatures.rawValue)
+    memory.pointee.processors.rvVectorLengths[index] = features.vectorLengthBytes
+    (machine.pointee.processors + index).pointee.featureEvidence.storeRelease(1)
+    return true
+  }
+
+  /// rv64 has no memory tagging, but the same machine-wide point is where
+  /// optional hart features become usable: every online hart must have
+  /// published complete mandatory evidence, optional features are the
+  /// intersection, and RVV migration requires one valid uniform length.
+  func archPrepareMemoryTagging() -> Bool {
+    guard let record = bootRecord(),
+      let memory = UnsafeMutablePointer<KernelMemory>(bitPattern: UInt(record.pointee.memory)),
+      let machine = kernelScheduler()
+    else { return false }
+    let count = machine.pointee.count
+    var common: UInt8? = nil
+    var vectorLength: UInt64? = nil
+    for index in 0..<count {
+      guard (machine.pointee.processors + index).pointee.featureEvidence.loadAcquire() != 0
+      else { return false }
+      let optional = UInt8(truncatingIfNeeded: memory.pointee.processors.rvOptionalFeatures[index])
+      common = common.map { $0 & optional } ?? optional
+      let length = memory.pointee.processors.rvVectorLengths[index]
+      guard length != 0, length & (length - 1) == 0 else { return false }
+      if vectorLength == nil { vectorLength = length }
+      guard vectorLength == length else { return false }
+    }
+    guard let common, let vectorLength else { return false }
+    memory.pointee.rvMachineOptionalFeatures = UInt64(common)
+    memory.pointee.rvMachineVectorLengthBytes = vectorLength
+    return true
+  }
 
 #endif

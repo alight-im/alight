@@ -36,6 +36,35 @@ final class SuiteExecutionTests: XCTestCase {
       result.outcome.status, .pass, "handle lifetime wrong: \(result.outcome.summary)")
   }
 
+  func testRingSemanticsHold() {
+    let result = run("objects.ring-semantics")
+    XCTAssertEqual(
+      result.outcome.status, .pass, "ring semantics wrong: \(result.outcome.summary)")
+    XCTAssertTrue(
+      result.outcome.rows.contains {
+        $0.hasPrefix("ring-behavior\tstride-64-ordered-capacity-notifications\tcompleted-passed")
+      })
+    XCTAssertTrue(
+      result.outcome.rows.contains {
+        $0.hasPrefix("ring-behavior\thostile-cursor-fails-closed\tcompleted-passed")
+      })
+  }
+
+  func testChannelCompletionCancellationAndPeerDeathHold() {
+    let result = run("objects.channel-completion-cancel-close")
+    XCTAssertEqual(
+      result.outcome.status, .pass,
+      "channel completion ownership wrong: \(result.outcome.summary)")
+    XCTAssertTrue(
+      result.outcome.rows.contains {
+        $0.hasPrefix("channel-completion\tcancellation-completion-exactly-once\tcompleted-passed")
+      })
+    XCTAssertTrue(
+      result.outcome.rows.contains {
+        $0.hasPrefix("channel-completion\tpeer-close-completion-exactly-once\tcompleted-passed")
+      })
+  }
+
   func testSchedulingPrecedenceHolds() {
     let result = run("sched.precedence-starvation")
     XCTAssertEqual(

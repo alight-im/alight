@@ -52,7 +52,7 @@ struct KiosModuleSupportTests {
     #expect(KiosTree.missingAppleSwiftUIIntegrationModules(productsByPackage: [:]).isEmpty)
   }
 
-  @Test func umbrellaPackageGeneratesOnlyMissingIntegrationShims() async throws {
+  @Test func umbrellaPackageGeneratesFoundationBootstrapAndOnlyMissingIntegrationShims() async throws {
     let root = FileManager.default.temporaryDirectory
       .appending(path: "kcode-kios-umbrella-\(UUID().uuidString)", directoryHint: .isDirectory)
     let cache = root.appending(path: ".kcode/manifests", directoryHint: .isDirectory)
@@ -72,6 +72,7 @@ struct KiosModuleSupportTests {
     try seedPackage("KAuthenticationServices", products: [
       "KAuthenticationServices", "_AuthenticationServices_SwiftUI",
     ])
+    try seedPackage("KFoundation", products: ["KFoundation"])
     try seedPackage("KPhotosUI", products: ["KPhotosUI"])
 
     let tree = try #require(KiosTree(at: root))
@@ -80,14 +81,37 @@ struct KiosModuleSupportTests {
     let lines = manifest.split(separator: "\n").map {
       $0.trimmingCharacters(in: .whitespaces)
     }
+    #expect(lines.contains("name: \"\(KiosTree.openSourceFoundationBootstrapTarget)\","))
+    #expect(lines.contains(".product(name: \"KFoundation\", package: \"KFoundation\")"))
     #expect(lines.contains("name: \"_PhotosUI_SwiftUI\","))
     #expect(!lines.contains("name: \"_AuthenticationServices_SwiftUI\","))
     #expect(lines.contains("\"_PhotosUI_SwiftUI\","))
+    #expect(FileManager.default.fileExists(
+      atPath: umbrella.directory.appending(
+        path: "Sources/\(KiosTree.openSourceFoundationBootstrapTarget)/Bootstrap.swift").path))
     let photosSource = umbrella.directory.appending(
       path: "Sources/_PhotosUI_SwiftUI/Exports.swift")
     #expect(try String(contentsOf: photosSource, encoding: .utf8).contains("@_exported import KPhotosUI"))
     #expect(!FileManager.default.fileExists(
       atPath: umbrella.directory.appending(path: "Sources/_AuthenticationServices_SwiftUI").path))
+  }
+
+  @Test func foundationBootstrapRequestBuildsOnlyWhenKFoundationIsInTheGraph() {
+    var request = BuildRequest(package: FileManager.default.temporaryDirectory, configuration: .release)
+    request.buildSystem = .native
+    request.destination = Destination(platform: .macCatalyst)
+    request.extraSwiftFlags = ["-Xswiftc", "-O"]
+    request.product = "KiOSSDK"
+
+    let bootstrap = KiosTree.openSourceFoundationBootstrapRequest(
+      for: request, packages: ["KFoundation", "KPhotosUI"])
+    #expect(bootstrap?.target == KiosTree.openSourceFoundationBootstrapTarget)
+    #expect(bootstrap?.product == nil)
+    #expect(bootstrap?.configuration == .release)
+    #expect(bootstrap?.buildSystem == .native)
+    #expect(bootstrap?.destination == request.destination)
+    #expect(bootstrap?.extraSwiftFlags == request.extraSwiftFlags)
+    #expect(KiosTree.openSourceFoundationBootstrapRequest(for: request, packages: ["KPhotosUI"]) == nil)
   }
 
   @Test func clangModulePackagesIncludeVendoredFoundation() throws {

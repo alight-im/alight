@@ -1,7 +1,7 @@
 #!/bin/sh
 # Boot a composed kernel image under QEMU and report the stage it reached.
 #
-#   boot-check.sh <aarch64|x64|rv64> <directory holding tarwin-kernel-<arch>.img/.elf> [seed|-] [panic|preempt|observe|guard|shootdown]
+#   boot-check.sh <aarch64|x64|rv64> <directory holding tarwin-kernel-<arch>.img/.elf> [seed|-] [panic|preempt|observe|guard|shootdown|lockup]
 #
 # The image is staged by tarwin-image-stage exactly as tarboot hands a kernel
 # over (Tarwin §6.6, §7.6): relocated for a drawn virtual base, placed at a
@@ -27,8 +27,7 @@
 # healthy neighbour's timer interrupt finds the hard lockup inside 20 s
 # and panics with TARWIN-P0006 (Tarwin §30.2 item 2), the record is
 # written and the machine resets. The boot after the reset wedges nothing
-# and finds the record. x64 boots one processor in this composition, so a
-# hard lockup has no observer there and the mode is refused.
+# and finds the record.
 # With `panic` the image is the fault-probe variant (build-kernel.sh with
 # TARWIN_KERNEL_FAULT_PROBE=1), staged with a panic-record extent. Its first
 # boot faults in kernel mode after the bootstrap; the kernel panics, writes
@@ -125,7 +124,7 @@ case $arch in
         machine="-machine $board -cpu max -device loader,file=$ram,addr=$load,force-raw=on -device loader,addr=$load,cpu-num=0" ;;
     x64)
         qemu=$(tool qemu-system-x86_64); load=0x100000; memory=0x100000:0x7000000; extra=
-        processors=1
+        processors=${BOOT_PROCESSORS:-4}
         machine="-machine q35 ${BOOT_X64_CPU:--cpu max} $reboot -kernel $ram" ;;
     rv64)
         qemu=$(tool qemu-system-riscv64); load=0x80000000; memory=0x80000000:0x8000000
@@ -219,7 +218,7 @@ if [ "$mode" = shootdown ]; then
     exit 0
 fi
 if [ "$mode" = lockup ]; then
-    [ "$arch" != x64 ] || { echo "boot-check: lockup needs more than the one processor x64 composes" >&2; exit 2; }
+    [ "$processors" -ge 2 ] || { echo "boot-check: lockup needs more than one processor" >&2; exit 2; }
     # Bytes 8 to 11 of the previous panic's code, one 32-bit word: "0006",
     # the lockup diagnostic's number — not a fault's or an assertion's.
     digits=$(sed -n 's/^[0-9a-f]*: 0x\([0-9a-f]*\).*/\1/p' "$monitor" | tr -d '\r' | sed -n 6p)

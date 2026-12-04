@@ -346,8 +346,16 @@ printf '%s\n' "$secondary" | grep -Eq 'tst[[:space:]]+x22,[[:space:]]*#0x7'
 tlbi=$(llvm-objdump -d "$out/Entry.o" | sed -n '/<tarwin_aarch64_tlbi>:/,/^$/p')
 printf '%s\n' "$tlbi" | grep -Eq 'tlbi[[:space:]]+rvae1is,[[:space:]]*x1'
 printf '%s\n' "$tlbi" | grep -Eq 'tlbi[[:space:]]+rvale1is,[[:space:]]*x1'
+printf '%s\n' "$tlbi" | grep -Eq 'tlbi[[:space:]]+vaae1is,[[:space:]]*x1'
+printf '%s\n' "$tlbi" | grep -Eq 'tlbi[[:space:]]+vaale1is,[[:space:]]*x1'
+printf '%s\n' "$tlbi" | grep -Eq 'tlbi[[:space:]]+rvaae1is,[[:space:]]*x1'
+printf '%s\n' "$tlbi" | grep -Eq 'tlbi[[:space:]]+rvaale1is,[[:space:]]*x1'
 printf '%s\n' "$tlbi" | grep -Eq 'cmp[[:space:]]+x0,[[:space:]]*#0x5'
 printf '%s\n' "$tlbi" | grep -Eq 'cmp[[:space:]]+x0,[[:space:]]*#0x6'
+printf '%s\n' "$tlbi" | grep -Eq 'cmp[[:space:]]+x0,[[:space:]]*#0x7'
+printf '%s\n' "$tlbi" | grep -Eq 'cmp[[:space:]]+x0,[[:space:]]*#0x8'
+printf '%s\n' "$tlbi" | grep -Eq 'cmp[[:space:]]+x0,[[:space:]]*#0x9'
+printf '%s\n' "$tlbi" | grep -Eq 'cmp[[:space:]]+x0,[[:space:]]*#0xa'
 test "$(printf '%s\n' "$tlbi" | grep -cE 'dsb[[:space:]]+ishst')" -eq 1
 test "$(printf '%s\n' "$tlbi" | grep -cE 'dsb[[:space:]]+ish$')" -eq 1
 
