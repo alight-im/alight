@@ -7202,9 +7202,15 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     out: `serialized` itself, `KernelMutex`, or the host's sleep
     boundary (`Sleepers.wait`, `Host.swift:31`, reads the lock word
     with a plain load). The machine was shared with other builds
-    during the runs. It is for the owner of `tarwin-mm`; until it is
-    explained, the statement that one lock serializes every Memory
-    call is shown by a test that does not pass reliably.
+    during the runs. MM-227 removes the divergent second ownership
+    record: `serialized` now asks the mutex word itself through
+    `isHeldByCurrentThread`, and acquisition preserves the waiters bit
+    so a winning waiter cannot erase demand still held by another
+    queued thread. The exact interleaving that first produced the
+    corruption or divergence is still not proven, but the failure mode
+    it depended on no longer exists. `kernelMutexAcquisitionKeepsWaiterDemandVisibleToUnlock`
+    passes, and `MemorySpaceTests` (15 tests, including holder re-entry
+    and the four-thread serialization test) passes after the change.
     `MemorySpaceBenchmarkTests` and `check-embedded.sh` were not run.
 
 - Folded at 11326 (MM-225, the change of 11310; read, tests not run),

@@ -8,6 +8,11 @@ records the exact stage each boot stops at.
     bash ./run.sh aarch64         # one architecture
     bash ./run.sh --record        # rewrite boundaries.tsv from what the boots did
     bash ./run.sh --keep x64      # keep the work directory (console captures, logs)
+    bash ./run.sh --only=shootdown-probe aarch64   # one configuration, with its prerequisites
+
+`--only` may be repeated or take a comma-separated list. A selected boot
+still builds what it depends on (the signed W0 set for the guest boots, the
+composed kernel for the tarboot chains); unselected boots do not run.
 
 `TARWIN_E2E_SECONDS` bounds one boot (default 120),
 `TARWIN_E2E_UEFI_SECONDS` a boot of tarboot's UEFI application (default 600)

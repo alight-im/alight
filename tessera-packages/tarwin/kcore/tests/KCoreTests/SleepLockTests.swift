@@ -9,6 +9,7 @@ private final class FakeSleepLockBackend: KernelSleepLockBackend, @unchecked Sen
   var wakeCalls: [(address: UInt, count: UInt32)] = []
   var waitReturns = 0
   var clearOnWaitNumber = 1
+  var clearOnWaitPreservesWaiters = false
   var waits64: [(address: UInt, expected: UInt64)] = []
   var wait64Returns = 0
   var completeOnWait64Number = 0
@@ -23,7 +24,8 @@ private final class FakeSleepLockBackend: KernelSleepLockBackend, @unchecked Sen
     waits.append((wordAddress, expected, ownerToken))
     waitReturns += 1
     if waitReturns == clearOnWaitNumber {
-      UnsafeMutablePointer<UInt32>(bitPattern: wordAddress)?.pointee = 0
+      UnsafeMutablePointer<UInt32>(bitPattern: wordAddress)?.pointee =
+        clearOnWaitPreservesWaiters ? 0x8000_0000 : 0
       return false
     }
     return true
@@ -80,6 +82,24 @@ private final class FakeSleepLockBackend: KernelSleepLockBackend, @unchecked Sen
   #expect(backend.waits[0].address == backend.waits[1].address)
   #expect(backend.pauses == 0)
   mutex.unlock()
+}
+
+@Test func kernelMutexAcquisitionKeepsWaiterDemandVisibleToUnlock() {
+  let backend = FakeSleepLockBackend()
+  backend.clearOnWaitPreservesWaiters = true
+  let mutex = KernelMutex(backend: backend)
+  func lockMutex() -> Bool { mutex.lock() }
+  #expect(lockMutex())
+
+  backend.token = 9
+  #expect(lockMutex())
+  #expect(backend.waits.count == 1)
+  mutex.unlock()
+  // The first waiter acquired while another waiter could still be queued.
+  // Clearing the demand bit in the acquisition word would make this unlock
+  // wake nobody and strand that waiter.
+  #expect(backend.wakeCalls.count == 1)
+  #expect(backend.wakeCalls[0].count == 1)
 }
 
 @Test func kernelMutexAdaptiveSpinIsBoundedByOwnerRunnability() {

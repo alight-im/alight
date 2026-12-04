@@ -3,9 +3,10 @@
 # section 6): assemble a bootable EFI system partition, boot it under QEMU's
 # UEFI firmware and report how far the chain got.
 #
-#   run.sh [--record] [--keep] [aarch64|x64|rv64]...
+#   run.sh [--record] [--keep] [--only=<configuration>[,<configuration>...]] [aarch64|x64|rv64]...
 #
-# With no architecture, all three run. For each architecture:
+# With no architecture, all three run. `--only` may be repeated; without it
+# every configuration runs. For each architecture:
 #
 # - The signed W0 boot set is assembled from the tree's producers
 #   (`assemble-boot-set.sh`) and installed as slot A.
@@ -45,15 +46,52 @@ here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 record=()
 keep=0
 architectures=()
+only=()
+configurations=(stock secure-capable signed-w0 staged-kernel preempt-probe panic-probe observe-probe guard-probe shootdown-probe soc-chain tarboot-uefi secure-uefi)
 for argument in "$@"; do
     case "$argument" in
         --record) record=(--record);;
         --keep) keep=1;;
+        --only=*)
+            names=${argument#--only=}
+            [[ -n $names ]] || { echo "run.sh: --only names no configuration" >&2; exit 2; }
+            IFS=',' read -r -a named <<< "$names"
+            for name in "${named[@]}"; do
+                [[ " ${configurations[*]} " == *" $name "* ]] \
+                    || { echo "run.sh: unknown configuration $name" >&2; exit 2; }
+                only+=("$name")
+            done;;
         aarch64|x64|rv64) architectures+=("$argument");;
         *) echo "run.sh: unknown argument $argument" >&2; exit 2;;
     esac
 done
 [[ ${#architectures[@]} -gt 0 ]] || architectures=(aarch64 x64 rv64)
+
+applicable() {  # <configuration> <architecture>
+    case "$1" in
+        secure-capable) [[ $2 == x64 ]];;
+        soc-chain) [[ $2 != x64 ]];;
+        *) true;;
+    esac
+}
+for name in "${only[@]}"; do
+    applicable_anywhere=1
+    for arch in "${architectures[@]}"; do
+        if applicable "$name" "$arch"; then applicable_anywhere=0; break; fi
+    done
+    ((applicable_anywhere == 0)) || { echo "run.sh: $name does not exist on the selected architectures" >&2; exit 2; }
+done
+
+selected() {  # <configuration>
+    [[ ${#only[@]} == 0 ]] && return 0
+    local name
+    for name in "${only[@]}"; do [[ $name == "$1" ]] && return 0; done
+    return 1
+}
+
+any_chain_selected() {
+    selected soc-chain || selected tarboot-uefi || selected secure-uefi
+}
 
 work=${TARWIN_E2E_WORK:-$(mktemp -d "${TMPDIR:-/tmp}/tarwin-e2e.XXXXXX")}
 cleanup() { if [[ $keep == 1 ]]; then echo "work directory: $work"; else rm -rf "$work"; fi; }
@@ -235,21 +273,28 @@ compose() {
     fi
 }
 
-# Enter the composed kernel directly, staged as tarboot would hand it over,
-# with the composition's own check; the stage the kernel published and the
-# exceptions it took are that check's observations.
-staged_kernel() {
-    local arch=$1 line stage=none exceptions=0
+# Build the staging tool the first direct kernel entry needs, once.
+stager=
+image_stager() {
+    [[ -n $stager ]] && return 0
     run swift build -j 2 -c release --package-path "$here/../../tarwin-image" \
         --scratch-path "$tools/tarwin-image" --product tarwin-image-stage >"$work/stage-build.log" 2>&1 \
         || { cat "$work/stage-build.log" >&2; exit 2; }
     stager=$(run swift build -j 2 -c release --package-path "$here/../../tarwin-image" \
         --scratch-path "$tools/tarwin-image" --show-bin-path)/tarwin-image-stage
+}
+
+# Enter the composed kernel directly, staged as tarboot would hand it over,
+# with the composition's own check; the stage the kernel published and the
+# exceptions it took are that check's observations.
+staged_kernel() {
+    local arch=$1 line stage=none exceptions=0
     if [[ $composition == kernel-unbuildable ]]; then
         verdict staged-kernel "$arch" staged-kernel "$composition" none 0 \
             "$ledger" ${record[@]+"${record[@]}"}
         return
     fi
+    image_stager
     echo "$arch staged-kernel: entering the composed kernel under $("$(command -v "qemu-system-$system")" --version | head -n 1)"
     PATH=$bin:$PATH TARWIN_IMAGE_STAGE=$stager BOOT_SECONDS=${TARWIN_E2E_KERNEL_SECONDS:-20} \
         run sh "$here/../../../tessera/build/tarwin-kernel/boot-check.sh" "$arch" "$tools/kernel" \
@@ -292,6 +337,7 @@ kernel_probe() {  # <architecture> <preempt|panic|observe|guard|shootdown>
         grep -a 'build-kernel:\|^ld.lld: error\|rror:' "$tools/kernel/compose-$arch-$variant.log" \
             | grep -av '^ *[0-9]* *|' | tail -n 6 || true
     else
+        image_stager
         echo "$arch $configuration: entering it under $("$(command -v "qemu-system-$system")" --version | head -n 1)"
         PATH=$bin:$PATH TARWIN_IMAGE_STAGE=$stager BOOT_SECONDS=${TARWIN_E2E_KERNEL_SECONDS:-20} \
             run sh "$here/../../../tessera/build/tarwin-kernel/boot-check.sh" "$arch" "$tools/kernel" - "$mode" \
@@ -529,27 +575,46 @@ tarboot_uefi() {  # <architecture> <configuration>
         ${observation[@]+"${observation[@]}"}
 }
 
+run_probes() {  # <architecture>
+    local arch=$1 probe
+    for probe in preempt panic observe guard shootdown; do
+        if selected "$probe-probe"; then kernel_probe "$arch" "$probe"; fi
+    done
+}
+
+signed_w0_result() {  # <architecture>
+    local arch=$1
+    if [[ ! -d $work/$arch-boot-set ]]; then
+        kernel_entry "$arch" kernel-image-unbuildable
+    elif [[ $arch == aarch64 ]]; then
+        signed_w0 "$arch"
+    else
+        # tarboot's kernel-entering image exists for aarch64 only.
+        kernel_entry "$arch" no-entry-path
+    fi
+}
+
+run_tarboot_chains() {  # <architecture>
+    local arch=$1 configuration
+    local configurations=()
+    if [[ $arch != x64 ]] && selected soc-chain; then configurations+=(soc-chain); fi
+    if selected tarboot-uefi; then configurations+=(tarboot-uefi); fi
+    if selected secure-uefi; then configurations+=(secure-uefi); fi
+    ((${#configurations[@]} > 0)) || return 0
+    if kernel_boot_set "$arch" "${configurations[@]}"; then
+        for configuration in "${configurations[@]}"; do
+            case "$configuration" in
+                soc-chain) soc_chain "$arch";;
+                tarboot-uefi|secure-uefi) tarboot_uefi "$arch" "$configuration";;
+            esac
+        done
+    fi
+}
+
 status=0
 for arch in "${architectures[@]}"; do
     case "$arch" in
-        aarch64) system=aarch64
-            boot_set aarch64 || true
-            boot aarch64 stock edk2-aarch64-code.fd edk2-arm-vars.fd \
-                -machine virt,gic-version=3 -cpu cortex-a72 -device ramfb
-            if [[ -d $work/aarch64-boot-set ]]; then signed_w0 aarch64
-            else kernel_entry aarch64 kernel-image-unbuildable; fi
-            compose aarch64
-            staged_kernel aarch64
-            kernel_probe aarch64 preempt
-            kernel_probe aarch64 panic
-            kernel_probe aarch64 observe
-            kernel_probe aarch64 guard
-            kernel_probe aarch64 shootdown
-            if kernel_boot_set aarch64 soc-chain tarboot-uefi secure-uefi; then
-                soc_chain aarch64
-                tarboot_uefi aarch64 tarboot-uefi
-                tarboot_uefi aarch64 secure-uefi
-            fi;;
+        aarch64) system=aarch64;;
         x64) system=x86_64
             # QEMU's emulated x64 processors lack the speculation controls
             # section 5.1 mandates; on an x64 machine that offers KVM, boot
@@ -558,44 +623,40 @@ for arch in "${architectures[@]}"; do
             if [[ -z ${BOOT_X64_CPU:-} && $(uname -m) == x86_64 && -w /dev/kvm ]]; then
                 BOOT_X64_CPU="-accel kvm -cpu host"
                 export BOOT_X64_CPU
-            fi
-            boot_set x64 || true
-            boot x64 stock edk2-x86_64-code.fd edk2-i386-vars.fd -machine q35 -vga std
-            boot x64 secure-capable edk2-x86_64-secure-code.fd edk2-i386-vars.fd \
-                -machine q35,smm=on -global driver=cfi.pflash01,property=secure,value=on -vga std
-            # tarboot's kernel-entering image exists for aarch64 only.
-            if [[ -d $work/x64-boot-set ]]; then kernel_entry x64 no-entry-path
-            else kernel_entry x64 kernel-image-unbuildable; fi
-            compose x64
-            staged_kernel x64
-            kernel_probe x64 preempt
-            kernel_probe x64 panic
-            kernel_probe x64 observe
-            kernel_probe x64 guard
-            kernel_probe x64 shootdown
-            # tarboot has no raw payload for x64 (section 6.2's SoC chain is
-            # aarch64 and rv64); its UEFI application is the x64 chain.
-            if kernel_boot_set x64 tarboot-uefi secure-uefi; then
-                tarboot_uefi x64 tarboot-uefi
-                tarboot_uefi x64 secure-uefi
             fi;;
-        rv64) system=riscv64
-            if boot_set rv64; then kernel_entry rv64 no-entry-path
-            else kernel_entry rv64 kernel-image-unbuildable; fi
-            boot rv64 stock edk2-riscv-code.fd edk2-riscv-vars.fd -machine virt -device ramfb
-            compose rv64
-            staged_kernel rv64
-            kernel_probe rv64 preempt
-            kernel_probe rv64 panic
-            kernel_probe rv64 observe
-            kernel_probe rv64 guard
-            kernel_probe rv64 shootdown
-            if kernel_boot_set rv64 soc-chain tarboot-uefi secure-uefi; then
-                soc_chain rv64
-                tarboot_uefi rv64 tarboot-uefi
-                tarboot_uefi rv64 secure-uefi
+        rv64) system=riscv64;;
+    esac
+
+    # The guest configurations carry the signed W0 set when it assembles,
+    # exactly as they do in a full run.
+    if selected stock || selected signed-w0 || { [[ $arch == x64 ]] && selected secure-capable; }; then
+        boot_set "$arch" || true
+    fi
+    case "$arch" in
+        aarch64)
+            if selected stock; then
+                boot aarch64 stock edk2-aarch64-code.fd edk2-arm-vars.fd \
+                    -machine virt,gic-version=3 -cpu cortex-a72 -device ramfb
+            fi;;
+        x64)
+            if selected stock; then
+                boot x64 stock edk2-x86_64-code.fd edk2-i386-vars.fd -machine q35 -vga std
+            fi
+            if selected secure-capable; then
+                boot x64 secure-capable edk2-x86_64-secure-code.fd edk2-i386-vars.fd \
+                    -machine q35,smm=on -global driver=cfi.pflash01,property=secure,value=on -vga std
+            fi;;
+        rv64)
+            if selected stock; then
+                boot rv64 stock edk2-riscv-code.fd edk2-riscv-vars.fd -machine virt -device ramfb
             fi;;
     esac
+    if selected signed-w0; then signed_w0_result "$arch"; fi
+
+    if selected staged-kernel || any_chain_selected; then compose "$arch"; fi
+    if selected staged-kernel; then staged_kernel "$arch"; fi
+    run_probes "$arch"
+    run_tarboot_chains "$arch"
 done
 tree_held
 return_record

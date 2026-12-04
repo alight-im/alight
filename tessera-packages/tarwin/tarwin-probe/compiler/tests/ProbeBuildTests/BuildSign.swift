@@ -2,6 +2,7 @@ import Foundation
 import ProbeAnalysis
 import ProbeBuild
 import TarwinProbe
+import TarwinSecurity
 import Testing
 
 private func packageFolder(filePath: String = #filePath) -> URL {
@@ -77,4 +78,99 @@ private func packageFolder(filePath: String = #filePath) -> URL {
     Issue.record("a failed device-key operation still produced a build: \(result)")
     return
   }
+}
+
+
+@Test func keyringDeviceKeySignsAVerifiableProbeImage() {
+  let package = packageFolder()
+  let source = package.appendingPathComponent("tests/ProbeFrontendTests/Fixtures/filter.swift").path
+  let kit = package.appendingPathComponent("kit/ProbeKit.swift").path
+  let storage = UnsafeMutableBufferPointer<KeyringSlot>.allocate(capacity: 8)
+  defer { storage.deallocate() }
+  guard var keyring = KernelKeyring(storage: storage) else {
+    Issue.record("keyring storage refused")
+    return
+  }
+  var root = [UInt8](repeating: 0x51, count: 32)
+  guard let parent = root.withUnsafeMutableBytes({
+    keyring.install(material: $0, as: .derivation)
+  }) else {
+    Issue.record("root key not installed")
+    return
+  }
+  let context = Array("probe device".utf8)
+  guard let classical = context.withUnsafeBytes({
+    keyring.derive(from: parent, context: $0, as: .signing)
+  }), let postQuantum = context.withUnsafeBytes({
+    keyring.derive(from: parent, context: $0, as: .postQuantumSigning)
+  }) else {
+    Issue.record("device key halves not derived")
+    return
+  }
+
+  var edPublic = [UInt8](repeating: 0, count: 32)
+  var mlPublic = [UInt8](repeating: 0, count: 1952)
+  var keyWork = [Int32](repeating: 0, count: mldsa65SigningWorkCount)
+  let publicKeysCopied = edPublic.withUnsafeMutableBytes { edOut in
+    keyring.copyPublicKey(of: classical, into: edOut)
+  } && mlPublic.withUnsafeMutableBytes { mlOut in
+    keyWork.withUnsafeMutableBufferPointer { work in
+      keyring.copyPostQuantumPublicKey(of: postQuantum, into: mlOut, work: work)
+    }
+  }
+  guard publicKeysCopied else {
+    Issue.record("public key halves not copied")
+    return
+  }
+
+  let random = [UInt8](repeating: 0, count: 32)
+  var signWork = [Int32](repeating: 0, count: mldsa65SeedSigningWorkCount)
+  let result = random.withUnsafeBytes { randomBytes in
+    signWork.withUnsafeMutableBufferPointer { work in
+      buildAndSignProbeWithKeyring(
+        source: source, kit: kit, architecture: .x64, hook: .packet, hookIdentifier: 443,
+        train: ProbeTrainVersion(year: 26, month: 11, week: 1),
+        hardening: ProbeHardeningPolicy.minimumWord(for: .x64),
+        keyring: keyring, classicalKey: classical, postQuantumKey: postQuantum,
+        random: randomBytes, work: work)
+    }
+  }
+  guard case .success(let signed) = result else {
+    if case .failure(.compiler) = result { return }  // This host has no embedded x64 compiler.
+    Issue.record("keyring did not sign the verified probe: \(result)")
+    return
+  }
+
+  var message: [UInt8] = []
+  guard writeProbeSigningInput(
+    imageLength: UInt64(signed.image.count), imageByte: { signed.image[Int($0)] },
+    write: { index, byte in
+      guard index == UInt64(message.count) else { return false }
+      message.append(byte)
+      return true
+    })
+  else {
+    Issue.record("signing input not canonical")
+    return
+  }
+  let edSignature = Array(signed.signature.prefix(64))
+  let mlSignature = Array(signed.signature.dropFirst(64))
+  let classicalValid = edPublic.withUnsafeBytes { key in
+    edSignature.withUnsafeBytes { signature in
+      message.withUnsafeBytes { ed25519Verify(publicKey: key, signature: signature, message: $0) }
+    }
+  }
+  let postQuantumValid = mlPublic.withUnsafeBytes { key in
+    mlSignature.withUnsafeBytes { signature in
+      message.withUnsafeBytes { message in
+        signWork.withUnsafeMutableBufferPointer { work in
+          verifyMLDSA65(
+            key: key, message: message, context: UnsafeRawBufferPointer(start: nil, count: 0),
+            signature: signature, work: work)
+        }
+      }
+    }
+  }
+  #expect(classicalValid)
+  #expect(postQuantumValid)
 }

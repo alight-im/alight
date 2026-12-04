@@ -33,6 +33,7 @@ let package = Package(
       dependencies: [
         "ProbeAnalysis", "ProbeFrontend", "ProbeLink",
         .product(name: "TarwinProbe", package: "tarwin-probe"),
+        .product(name: "TarwinSecurity", package: "tarwin-security"),
       ]),
     .executableTarget(
       name: "tarwin-probe-build",
@@ -55,6 +56,7 @@ let package = Package(
       dependencies: [
         "ProbeAnalysis", "ProbeBuild",
         .product(name: "TarwinProbe", package: "tarwin-probe"),
+        .product(name: "TarwinSecurity", package: "tarwin-security"),
       ],
       path: "tests/ProbeBuildTests"),
   ]
