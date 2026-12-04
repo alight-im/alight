@@ -125,8 +125,10 @@ name: CI
 #   retry exactly as it failed the first attempt, so the retry can never
 #   turn a red verdict green; it only absorbs the outage.
 # - Checkout, cache and artifact upload use the current Node 24 action
-#   generation rather than deprecated node20 releases, so GitHub's node20
-#   retirement cannot fail a run before the first compile.
+#   generation, with every reference pinned to the immutable commit for its
+#   release rather than a mutable major-version tag. A retargeted tag cannot
+#   replace the action code underneath a run, and GitHub's node20 retirement
+#   cannot fail a run before the first compile.
 # - The environmental network boundary extends to the actions themselves:
 #   every checkout and the artifact upload are retried once after a short
 #   backoff when they fail, so a transient outage in the action's own fetch
@@ -295,7 +297,7 @@ jobs:
       # tested revision, and a second attempt either succeeds or fails exactly
       # as the first attempt would have.
       - id: checkout-first
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         continue-on-error: true
         with:
           # Depth two carries the tested commit and its parent. That parent is
@@ -305,7 +307,7 @@ jobs:
       - if: steps.checkout-first.outcome == 'failure'
         run: sleep 15
       - if: steps.checkout-first.outcome == 'failure'
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 2
       - name: Enforce the uncancelled workflow contract
@@ -397,6 +399,29 @@ jobs:
               "result to success before the aggregate reads it" >&2
             exit 1
           fi
+          # Actions are executable inputs to validation. A major-version tag
+          # is mutable, so it cannot be the reference whose checkout, cache
+          # or upload behaviour a verdict depends on: require every action
+          # use to resolve one immutable full-length commit. The exact
+          # commits may move forward as actions are deliberately updated;
+          # what may not regress is the immutability of the reference. YAML
+          # comments after the reference carry the human-readable action
+          # version and are not part of the machine-checked field.
+          action_refs=.ci-action-refs
+          awk '$1 == "uses:" { print $2 }' "$workflow" > "$action_refs"
+          if [ ! -s "$action_refs" ]; then
+            echo "ci.yml declares no action uses" >&2
+            exit 1
+          fi
+          while IFS= read -r action_ref; do
+            [ -n "$action_ref" ] || continue
+            if ! printf '%s\n' "$action_ref" | grep -Eq \
+                '^[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)+@[0-9a-f]{40}$'; then
+              echo "action reference '$action_ref' is not pinned to an immutable full-length commit" >&2
+              exit 1
+            fi
+          done < "$action_refs"
+          rm -f "$action_refs"
           # The aggregate is the verdict branch protection requires, so its
           # own wiring is part of the same contract. Without `if: always()` a
           # failed or cancelled leg skips the aggregate instead of reporting
@@ -1348,7 +1373,7 @@ jobs:
           } > full-validation-attempt
       - id: full-attempt-first
         if: (github.event_name == 'schedule' || ((github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == format('refs/heads/{0}', github.event.repository.default_branch))) && steps.validation-base.outputs.cold-cache == '1'
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         continue-on-error: true
         with:
           name: ci-full-validation-attempt
@@ -1358,7 +1383,7 @@ jobs:
       - if: steps.full-attempt-first.outcome == 'failure'
         run: sleep 15
       - if: steps.full-attempt-first.outcome == 'failure'
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         continue-on-error: true
         with:
           name: ci-full-validation-attempt
@@ -2162,12 +2187,12 @@ jobs:
     steps:
       # Same transient-outage isolation as detection's checkout.
       - id: checkout-first
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         continue-on-error: true
       - if: steps.checkout-first.outcome == 'failure'
         run: sleep 15
       - if: steps.checkout-first.outcome == 'failure'
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - id: toolchain
         run: |
           set -euo pipefail
@@ -2270,7 +2295,7 @@ jobs:
           echo "cacheable=$cacheable" >> "$GITHUB_OUTPUT"
       - id: cache-restore
         if: needs.detect.outputs.cold-cache != '1' && steps.toolchain.outputs.cacheable == '1'
-        uses: actions/cache/restore@v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         # Cache is only an optimisation: an outage in the cache service must
         # slow the leg, never decide whether the revision is sound.
         continue-on-error: true
@@ -2367,7 +2392,7 @@ jobs:
           echo "save=$save" >> "$GITHUB_OUTPUT"
       - name: Save the build cache
         if: success() && steps.toolchain.outputs.cacheable == '1' && steps.cache-generation.outputs.save == '1'
-        uses: actions/cache/save@v6
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         # A cache write after a green build is useful to later runs but is no
         # part of this run's verdict.
         continue-on-error: true
@@ -2392,12 +2417,12 @@ jobs:
     steps:
       # Same transient-outage isolation as detection's checkout.
       - id: checkout-first
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         continue-on-error: true
       - if: steps.checkout-first.outcome == 'failure'
         run: sleep 15
       - if: steps.checkout-first.outcome == 'failure'
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - id: toolchain
         run: |
           set -euo pipefail
@@ -2500,7 +2525,7 @@ jobs:
           echo "cacheable=$cacheable" >> "$GITHUB_OUTPUT"
       - id: cache-restore
         if: needs.detect.outputs.cold-cache != '1' && steps.toolchain.outputs.cacheable == '1'
-        uses: actions/cache/restore@v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         continue-on-error: true
         with:
           path: ${{ matrix.bin.path }}/.build
@@ -2617,7 +2642,7 @@ jobs:
           echo "save=$save" >> "$GITHUB_OUTPUT"
       - name: Save the release cache
         if: success() && steps.toolchain.outputs.cacheable == '1' && steps.cache-generation.outputs.save == '1'
-        uses: actions/cache/save@v6
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         continue-on-error: true
         with:
           path: ${{ matrix.bin.path }}/.build
@@ -2631,7 +2656,7 @@ jobs:
       # failed the first attempt.
       - id: upload-first-1
         if: matrix.bin.product1 != ''
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         continue-on-error: true
         with:
           name: ${{ matrix.bin.product1 }}-linux-${{ matrix.bin.arch }}
@@ -2639,7 +2664,7 @@ jobs:
           retention-days: 30
       - id: upload-first-2
         if: matrix.bin.product2 != ''
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         continue-on-error: true
         with:
           name: ${{ matrix.bin.product2 }}-linux-${{ matrix.bin.arch }}
@@ -2647,7 +2672,7 @@ jobs:
           retention-days: 30
       - id: upload-first-3
         if: matrix.bin.product3 != ''
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         continue-on-error: true
         with:
           name: ${{ matrix.bin.product3 }}-linux-${{ matrix.bin.arch }}
@@ -2655,7 +2680,7 @@ jobs:
           retention-days: 30
       - id: upload-first-4
         if: matrix.bin.product4 != ''
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         continue-on-error: true
         with:
           name: ${{ matrix.bin.product4 }}-linux-${{ matrix.bin.arch }}
@@ -2663,7 +2688,7 @@ jobs:
           retention-days: 30
       - id: upload-first-5
         if: matrix.bin.product5 != ''
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         continue-on-error: true
         with:
           name: ${{ matrix.bin.product5 }}-linux-${{ matrix.bin.arch }}
@@ -2671,7 +2696,7 @@ jobs:
           retention-days: 30
       - id: upload-first-6
         if: matrix.bin.product6 != ''
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         continue-on-error: true
         with:
           name: ${{ matrix.bin.product6 }}-linux-${{ matrix.bin.arch }}
@@ -2679,7 +2704,7 @@ jobs:
           retention-days: 30
       - id: upload-first-7
         if: matrix.bin.product7 != ''
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         continue-on-error: true
         with:
           name: ${{ matrix.bin.product7 }}-linux-${{ matrix.bin.arch }}
@@ -2687,7 +2712,7 @@ jobs:
           retention-days: 30
       - id: upload-first-8
         if: matrix.bin.product8 != ''
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         continue-on-error: true
         with:
           name: ${{ matrix.bin.product8 }}-linux-${{ matrix.bin.arch }}
@@ -2695,7 +2720,7 @@ jobs:
           retention-days: 30
       - id: upload-first-9
         if: matrix.bin.product9 != ''
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         continue-on-error: true
         with:
           name: ${{ matrix.bin.product9 }}-linux-${{ matrix.bin.arch }}
@@ -2703,7 +2728,7 @@ jobs:
           retention-days: 30
       - id: upload-first-10
         if: matrix.bin.product10 != ''
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         continue-on-error: true
         with:
           name: ${{ matrix.bin.product10 }}-linux-${{ matrix.bin.arch }}
@@ -2712,7 +2737,7 @@ jobs:
       - if: steps.upload-first-1.outcome == 'failure' || steps.upload-first-2.outcome == 'failure' || steps.upload-first-3.outcome == 'failure' || steps.upload-first-4.outcome == 'failure' || steps.upload-first-5.outcome == 'failure' || steps.upload-first-6.outcome == 'failure' || steps.upload-first-7.outcome == 'failure' || steps.upload-first-8.outcome == 'failure' || steps.upload-first-9.outcome == 'failure' || steps.upload-first-10.outcome == 'failure'
         run: sleep 15
       - if: steps.upload-first-1.outcome == 'failure'
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ matrix.bin.product1 }}-linux-${{ matrix.bin.arch }}
           path: out/${{ matrix.bin.product1 }}
@@ -2722,63 +2747,63 @@ jobs:
           # failing on the collision.
           overwrite: true
       - if: steps.upload-first-2.outcome == 'failure'
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ matrix.bin.product2 }}-linux-${{ matrix.bin.arch }}
           path: out/${{ matrix.bin.product2 }}
           retention-days: 30
           overwrite: true
       - if: steps.upload-first-3.outcome == 'failure'
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ matrix.bin.product3 }}-linux-${{ matrix.bin.arch }}
           path: out/${{ matrix.bin.product3 }}
           retention-days: 30
           overwrite: true
       - if: steps.upload-first-4.outcome == 'failure'
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ matrix.bin.product4 }}-linux-${{ matrix.bin.arch }}
           path: out/${{ matrix.bin.product4 }}
           retention-days: 30
           overwrite: true
       - if: steps.upload-first-5.outcome == 'failure'
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ matrix.bin.product5 }}-linux-${{ matrix.bin.arch }}
           path: out/${{ matrix.bin.product5 }}
           retention-days: 30
           overwrite: true
       - if: steps.upload-first-6.outcome == 'failure'
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ matrix.bin.product6 }}-linux-${{ matrix.bin.arch }}
           path: out/${{ matrix.bin.product6 }}
           retention-days: 30
           overwrite: true
       - if: steps.upload-first-7.outcome == 'failure'
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ matrix.bin.product7 }}-linux-${{ matrix.bin.arch }}
           path: out/${{ matrix.bin.product7 }}
           retention-days: 30
           overwrite: true
       - if: steps.upload-first-8.outcome == 'failure'
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ matrix.bin.product8 }}-linux-${{ matrix.bin.arch }}
           path: out/${{ matrix.bin.product8 }}
           retention-days: 30
           overwrite: true
       - if: steps.upload-first-9.outcome == 'failure'
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ matrix.bin.product9 }}-linux-${{ matrix.bin.arch }}
           path: out/${{ matrix.bin.product9 }}
           retention-days: 30
           overwrite: true
       - if: steps.upload-first-10.outcome == 'failure'
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ matrix.bin.product10 }}-linux-${{ matrix.bin.arch }}
           path: out/${{ matrix.bin.product10 }}
@@ -2887,7 +2912,7 @@ jobs:
           } > validation-checkpoint
       - id: validation-marker-first
         if: success() && needs.detect.outputs.checkpoint-eligible == '1' && (github.event_name == 'schedule' || ((github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)))
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         continue-on-error: true
         with:
           name: ci-validation-checkpoint
@@ -2905,7 +2930,7 @@ jobs:
       - if: steps.validation-marker-first.outcome == 'failure'
         run: sleep 15
       - if: steps.validation-marker-first.outcome == 'failure'
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         continue-on-error: true
         with:
           name: ci-validation-checkpoint
@@ -2923,7 +2948,7 @@ jobs:
           } > full-validation-checkpoint
       - id: full-marker-first
         if: success() && (github.event_name == 'schedule' || ((github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == format('refs/heads/{0}', github.event.repository.default_branch))) && needs.detect.outputs.cold-cache == '1'
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         # The checkpoint is an optimisation of later runner demand, not part
         # of this revision's verdict. Retry a transient upload outage once,
         # but never turn a green full matrix red because its marker could not
@@ -2938,7 +2963,7 @@ jobs:
       - if: steps.full-marker-first.outcome == 'failure'
         run: sleep 15
       - if: steps.full-marker-first.outcome == 'failure'
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         continue-on-error: true
         with:
           name: ci-full-validation-checkpoint
