@@ -640,6 +640,11 @@ let hostSuiteEntries: [HostSuiteEntry] = [
     "drivers.usb", suite: "devices", package: "drivers/usb", filter: "UsbHostTests",
     relatedCases: ["device.hotplug-removal", "device.restart-under-load"]),
   HostSuiteEntry(
+    "drivers.native-usb", suite: "devices", package: "drivers/usb",
+    filter: "NativeUsbHostTests",
+    relatedCases: ["platform.driver-boundary", "device.interrupts", "device.dma-isolation"],
+    additionalSuites: ["platform"]),
+  HostSuiteEntry(
     "drivers.usb4", suite: "devices", package: "drivers/usb4", filter: "Usb4Tests",
     relatedCases: ["device.hotplug-removal", "device.interrupts"]),
   HostSuiteEntry(
