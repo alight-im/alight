@@ -122,12 +122,15 @@ TARWIN_GATE_SELECT='tarwin-arch-rv64,packaging' sh platform-tests.sh
 ```
 
 Whitespace at the edges of a selector is list formatting; spaces inside the
-selector are significant because gate names themselves contain spaces. A
-deselected gate is neither executed nor treated as missing equipment: it is
-recorded separately in the closing count as deselected by the operator, so a
-green scoped run can never be mistaken for a green full run. Host-equipment
-probing still happens first where a gate performs it, and selection does not
-turn a failure, skip or deselection into a pass.
+selector are significant because gate names themselves contain spaces. The
+list is normalized once and the verdict is applied before expensive
+equipment, compiler or toolchain probes, including composite probe groups:
+a deselected gate is neither executed nor treated as missing equipment and
+is recorded separately in the closing count as deselected by the operator.
+A scoped green run therefore remains visibly scoped and never reads as a
+full run. A selection that reaches no gate at all is vacuous harness input,
+not success: the summary names it and the script exits nonzero. Selection
+does not turn a failure, skip or deselection into a pass.
 
 This is an integration gate, not the normal inner loop for a one-package
 change. While iterating, run the narrow test filter for the behavior changed;
@@ -199,7 +202,7 @@ Important harness variables are:
 | --- | --- |
 | `EMBEDDED_SWIFTC` | Compiler used for Embedded Swift freestanding targets when the default `swiftc` is not the intended one |
 | `TARWIN_SWIFTQ` | Queue command when it is not `swiftq` on `PATH` |
-| `TARWIN_GATE_SELECT` | Optional comma-separated case-insensitive substrings selecting root integration gates by recorded name; deselected gates are reported separately |
+| `TARWIN_GATE_SELECT` | Optional comma-separated case-insensitive substrings selecting root integration gates by recorded name; deselected gates are reported separately, and a selection reaching no gate fails as vacuous |
 | `QEMU_FIRMWARE` | QEMU firmware data directory; the harness derives per-ISA EDK II image paths from its layout |
 | `EDK2_CODE`, `EDK2_VARS` | Explicit EDK II code/variable-store images when `QEMU_FIRMWARE` does not supply the pair |
 | `SECURE_FIRMWARE_RV64`, `SECURE_FIRMWARE_RV64_VARS` | Secure-Boot-capable rv64 firmware and variable-store template, which QEMU's stock rv64 firmware does not provide |
@@ -282,7 +285,9 @@ The hosted implementation is real, but its scope is exact:
   `tarwin-task`, boots Tarwind over a fresh disposable data disk and a
   generated read-only TRFS fixture, checks ordered boot/measurement witnesses,
   receives the task check-in, terminates and reaps the child, writes one
-  authenticated data file, shuts down, remounts and reads it back.
+  authenticated data file, shuts down, remounts and reads it back, then
+  damages both data-volume anchors and proves the next boot refuses the
+  volume without reformatting or rewriting it.
 - macOS driver packages exercise host Metal, HID, audio, power and display
   services. Hosted Metal validation reads pixels back from the real Metal
   queue.
@@ -333,8 +338,9 @@ swiftq run swift test --package-path tarwin-task \
 ```
 
 `conformance/hosted-e2e/check.sh` queues its own Swift builds and tests. It
-must pass exactly as written; weakening its missing-system or damaged-anchor
-refusals is not a valid way to make it pass. Use the root
+must pass exactly as written; weakening its missing-system or damaged-system
+anchor refusals, or its damaged-data-volume no-reformat proof, is not a
+valid way to make it pass. Use the root
 `platform-tests.sh` Darwin gate for the complete hosted integration sweep,
 including the hosted package loop, kernel-ports/conformance suites, fuzz and
 scale host evidence, macOS driver packages and Metal validation.
@@ -438,10 +444,18 @@ and then applies the same installation validation as `releasecheck`. As a
 disk-image-specific check it also requires the authenticated inventory to imply
 the same deterministic FAT geometry, partition table and disk length. The image
 is a transport for the install contract, not a seventh inventoried release
-artifact. `macosimage` writes a temporary sibling and moves it into place only
-when complete, never replacing an existing output. Likewise, `.DS_Store` and
-`._*` names are tolerated only as macOS metadata in carried-media layouts;
-recovery never interprets them.
+artifact. `macosimage` never replaces an existing output. Likewise,
+`.DS_Store` and `._*` names are tolerated only as macOS metadata in
+carried-media layouts; recovery never interprets them.
+
+Every operator-visible packaging output, whether one artifact or a staged
+directory tree, is durability ordered. It is written below a private
+temporary sibling; complete bytes and, for a tree, directory entries are
+synchronized children before parents before the root rename; and the output
+directory chain is synchronized upward after the rename. macOS uses its full
+power-cut barrier where the volume provides one. A barrier failure fails the
+operation, so successful release automation means the output's bytes and
+names were ordered, not merely written.
 
 Newly packed TPK1 artifacts use canonical format version 2, which stores each
 distinct object size/digest extent once while extraction still writes every
