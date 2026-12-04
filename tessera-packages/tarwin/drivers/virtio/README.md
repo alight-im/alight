@@ -25,20 +25,25 @@ On the Arm and RISC-V models the harness reads QEMU's generated DTB for the conf
 ### Network configuration
 
 The network checks negotiate MAC, STATUS, MTU, CSUM, GUEST_CSUM, GUEST_TSO4,
-GUEST_TSO6, GUEST_ECN, HOST_TSO4, HOST_TSO6, HOST_ECN, HOST_USO and GUEST_HDRLEN, snapshot
-the configuration across the generation counter, and require a live link with
-the configured 1500-byte MTU. A short config, invalid MAC or continually
-changing generation is not used. Receive NEEDS_CSUM/DATA_VALID reports are
-translated into Tarwin ring checksum-validation metadata. When guest TSO is
-negotiated the driver posts 65,550-byte single receive buffers; the exact
-modern header's `num_buffers`, GSO type, ECN bit and nonzero `gso_size` are
-validated against the negotiated feature word, a single-buffer TCPv4/TCPv6
-completion becomes Tarwin's checksum+TCP-segmentation+receive-coalescing
-report with that MSS, and UFO/USO, mergeable buffers and RSC_EXT evidence
-remain protocol errors. `hdr_len` is carried but never trusted as layout:
-virtio permits it to be wrong, so Tarwin's network stack parses and validates
-the train bytes themselves. Unsupported undefined virtio flag bits are ignored
-as the specification requires. A
+GUEST_TSO6, GUEST_ECN, GUEST_USO4, GUEST_USO6, HOST_TSO4, HOST_TSO6, HOST_ECN,
+HOST_USO and GUEST_HDRLEN, snapshot the configuration across the generation
+counter, and require a live link with the configured 1500-byte MTU. A short
+config, invalid MAC or continually changing generation is not used. Receive
+NEEDS_CSUM/DATA_VALID reports are translated into Tarwin ring
+checksum-validation metadata. When any guest TSO or USO feature is negotiated
+the driver posts 65,550-byte single receive buffers; the exact modern header's
+`num_buffers`, GSO type, ECN bit and nonzero `gso_size` are validated against
+the negotiated feature word. A single-buffer TCPv4/TCPv6 completion becomes
+Tarwin's checksum+TCP-segmentation+receive-coalescing report with that MSS.
+UDP_L4 is one virtio type for both families, so the completion path parses the
+received frame's exact Ethernet/IP/UDP layout before accepting it: only the
+negotiated USO family in the fixed IPv4/IPv6 header shape Tarwin can re-head,
+NEEDS_CSUM, nonzero `gso_size`, no ECN bit and one buffer become Tarwin's UDP-segmentation report with that payload segment size.
+UFO, mergeable buffers and RSC_EXT evidence remain protocol errors. `hdr_len`
+is carried but never trusted as layout: virtio permits it to be wrong, so
+Tarwin's network stack parses and validates the train bytes themselves.
+Unsupported undefined virtio flag bits are ignored as the specification
+requires. A
 transmit checksum request is accepted only for an unfragmented IPv4 or
 IPv6 TCP/UDP frame whose transport checksum placement can be derived exactly;
 802.1Q/provider tags move that placement by their exact bytes, and IPv6
@@ -63,8 +68,7 @@ gso_size and TCPV4/TCPV6. The ECN bit follows TCP CWR and is emitted only when
 HOST_ECN was negotiated. A UDP-segmentation request is accepted under the same
 whole-superframe and seed evidence when HOST_USO was negotiated; it emits
 UDP_L4 with the exact header length through the UDP header, and the single
-virtio feature covers both IP families. UFO and UDP receive segmentation
-remain unimplemented. Unsupported transmit offload bits are rejected rather
+virtio feature covers both IP families. UFO remains unimplemented. Unsupported transmit offload bits are rejected rather
 than silently dropped. Feature negotiation preserves device-specific bits in
 0...23 and 50...63 while never acknowledging transport/reserved bits 24...49,
 and dependent net features are masked against the concrete offer. This is the
@@ -79,7 +83,7 @@ frame exactly, and the virtio descriptor chain preserves vector order behind
 the driver-owned header. Checksum placement is gathered across fragment
 boundaries. Receive postings remain contiguous because mergeable receive
 buffers are not negotiated. Validation is linear in the frame's vector count;
-the suite includes 512-vector maximum-frame scatter and maximum-frame TCP-segmentation benchmarks.
+the suite includes 512-vector maximum-frame scatter, maximum-frame TCP/UDP-segmentation and maximum-frame USO-completion benchmarks.
 
 ### Transparent restart ordering
 

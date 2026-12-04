@@ -313,6 +313,130 @@ final class NetTests: XCTestCase {
     XCTAssertEqual(checksum?.offset, 16)
   }
 
+  func testGuestUsoCompletionBecomesTarwinUdpTrainOnlyForExactIpFamily() {
+    var v4 = [UInt8](repeating: 0, count: 1_200)
+    v4[12] = 8
+    v4[14] = 0x45
+    v4[23] = 17
+    let v4Byte: (Int) -> UInt8? = { $0 >= 0 && $0 < v4.count ? v4[$0] : nil }
+    let udp4 = NetReceiveSegmentationCapabilities(udp4: true)
+    XCTAssertEqual(
+      frameResult(
+        true, 65_550, 1_212, 1, 5, checksumOffload: true, receiveSegmentation: udp4,
+        segmentBytes: 1_000, receiveFrameByteAt: v4Byte),
+      .received(1_200, offloads: 1 | 4, segmentSize: 1_000))
+
+    var v6 = [UInt8](repeating: 0, count: 1_220)
+    v6[12] = 0x86
+    v6[13] = 0xdd
+    v6[14] = 0x60
+    v6[20] = 17
+    let v6Byte: (Int) -> UInt8? = { $0 >= 0 && $0 < v6.count ? v6[$0] : nil }
+    let udp6 = NetReceiveSegmentationCapabilities(udp6: true)
+    XCTAssertEqual(
+      frameResult(
+        true, 65_550, 1_232, 1, 5, checksumOffload: true, receiveSegmentation: udp6,
+        segmentBytes: 1_000, receiveFrameByteAt: v6Byte),
+      .received(1_220, offloads: 1 | 4, segmentSize: 1_000))
+
+    // UDP_L4 has no IP-family bits in the virtio header. Without frame
+    // evidence, with the wrong family capability, with TCP bytes, with the
+    // TCP-only ECN bit, without NEEDS_CSUM, or with a zero segment size the
+    // completion is outside the device contract.
+    XCTAssertEqual(
+      frameResult(
+        true, 65_550, 1_212, 1, 5, checksumOffload: true, receiveSegmentation: udp4,
+        segmentBytes: 1_000),
+      .invalid)
+    XCTAssertEqual(
+      frameResult(
+        true, 65_550, 1_212, 1, 5, checksumOffload: true, receiveSegmentation: udp6,
+        segmentBytes: 1_000, receiveFrameByteAt: v4Byte),
+      .invalid)
+    var tcp = v4
+    tcp[23] = 6
+    tcp[46] = 0x50
+    let tcpByte: (Int) -> UInt8? = { $0 >= 0 && $0 < tcp.count ? tcp[$0] : nil }
+    XCTAssertEqual(
+      frameResult(
+        true, 65_550, 1_212, 1, 5, checksumOffload: true, receiveSegmentation: udp4,
+        segmentBytes: 1_000, receiveFrameByteAt: tcpByte),
+      .invalid)
+    XCTAssertEqual(
+      frameResult(
+        true, 65_550, 1_212, 1, 0x85, checksumOffload: true, receiveSegmentation: udp4,
+        segmentBytes: 1_000, receiveFrameByteAt: v4Byte),
+      .invalid)
+    XCTAssertEqual(
+      frameResult(
+        true, 65_550, 1_212, 0, 5, checksumOffload: true, receiveSegmentation: udp4,
+        segmentBytes: 1_000, receiveFrameByteAt: v4Byte),
+      .invalid)
+    XCTAssertEqual(
+      frameResult(
+        true, 65_550, 1_212, 1, 5, checksumOffload: true, receiveSegmentation: udp4,
+        segmentBytes: 0, receiveFrameByteAt: v4Byte),
+      .invalid)
+
+    // Options and extension headers are valid packet shapes but not the fixed
+    // single-header shape Tarwin's UDP train expansion can re-head safely.
+    var options = v4
+    options[14] = 0x46
+    let optionByte: (Int) -> UInt8? = { $0 >= 0 && $0 < options.count ? options[$0] : nil }
+    XCTAssertEqual(
+      frameResult(
+        true, 65_550, 1_212, 1, 5, checksumOffload: true, receiveSegmentation: udp4,
+        segmentBytes: 1_000, receiveFrameByteAt: optionByte),
+      .invalid)
+    var extensionFrame = v6
+    extensionFrame[20] = 0
+    extensionFrame[54] = 17
+    extensionFrame[55] = 0
+    let extensionByte: (Int) -> UInt8? = {
+      $0 >= 0 && $0 < extensionFrame.count ? extensionFrame[$0] : nil
+    }
+    XCTAssertEqual(
+      frameResult(
+        true, 65_550, 1_232, 1, 5, checksumOffload: true, receiveSegmentation: udp6,
+        segmentBytes: 1_000, receiveFrameByteAt: extensionByte),
+      .invalid)
+  }
+
+  func testGuestUsoCompletionBenchmarkAtMaximumFrameScale() {
+    let byteCount = 65_550
+    var frame = [UInt8](repeating: 0, count: byteCount)
+    frame[12] = 0x86
+    frame[13] = 0xdd
+    frame[14] = 0x60
+    frame[20] = 17
+    var highestRead = -1
+    let byteAt: (Int) -> UInt8? = {
+      highestRead = max(highestRead, $0)
+      return $0 >= 0 && $0 < frame.count ? frame[$0] : nil
+    }
+    let capabilities = NetReceiveSegmentationCapabilities(udp6: true)
+    let iterations = 512
+    var observed = 0
+    let start = Self.nanoseconds()
+    for _ in 0..<iterations {
+      guard case .received(let count, let offloads, let segment) = frameResult(
+        true, UInt32(byteCount), UInt32(byteCount + 12), 1, 5, checksumOffload: true,
+        receiveSegmentation: capabilities, segmentBytes: 1_400, receiveFrameByteAt: byteAt),
+        offloads == 5, segment == 1_400
+      else {
+        XCTFail("valid maximum-frame USO completion rejected")
+        return
+      }
+      observed += Int(count)
+    }
+    let elapsed = Self.nanoseconds() - start
+    print(
+      "virtio-net USO completion benchmark: \(elapsed) ns for \(iterations) maximum-frame validations")
+    XCTAssertEqual(observed, byteCount * iterations)
+    XCTAssertLessThan(highestRead, 100)
+    XCTAssertLessThan(elapsed, 1_000_000_000)
+  }
+
   func testTransportChecksumOffsetsRefuseIndeterminateIpv6Chains() {
     var frame = [UInt8](repeating: 0, count: 82)
     frame[12] = 0x86
@@ -335,4 +459,10 @@ final class NetTests: XCTestCase {
     frame[55] = 1
     XCTAssertNil(netTransportChecksumOffsets(Array(frame.prefix(62))))
   }
+  private static func nanoseconds() -> UInt64 {
+    var timespec = timespec()
+    clock_gettime(CLOCK_MONOTONIC, &timespec)
+    return UInt64(timespec.tv_sec) * 1_000_000_000 + UInt64(timespec.tv_nsec)
+  }
+
 }

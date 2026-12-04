@@ -64,11 +64,27 @@ struct KiosRuntimeEnvironment: Sendable, Equatable {
               .appending(path: triple, directoryHint: .isDirectory)
               .appending(path: "debug", directoryHint: .isDirectory)))
       }
-      if destinationTriple.hasSuffix("-macabi") {
-        candidates.append(
-          libraryCandidate(
-            in: scratch.appending(path: "out/Products/Debug-maccatalyst", directoryHint: .isDirectory)))
-      }
+    }
+
+    // Swift Build lays Apple cross-build products out by platform variant,
+    // not by triple. These are debug harness artifacts; release products are
+    // discovered through the destination triple's native layout above.
+    let swiftBuildProductDirectory: String?
+    switch destination?.platform {
+    case .macCatalyst:
+      swiftBuildProductDirectory = "Debug-maccatalyst"
+    case .iOS:
+      swiftBuildProductDirectory = "Debug-iphoneos"
+    case .iOSSimulator:
+      swiftBuildProductDirectory = "Debug-iphonesimulator"
+    case nil, .macOS, .tvOS, .tvOSSimulator, .watchOS, .watchOSSimulator, .visionOS, .visionOSSimulator:
+      swiftBuildProductDirectory = nil
+    }
+    if let swiftBuildProductDirectory {
+      candidates.append(
+        libraryCandidate(
+          in: scratch.appending(
+            path: "out/Products/\(swiftBuildProductDirectory)", directoryHint: .isDirectory)))
     }
 
     let nativeXcode = scratch.appending(path: "native-xcode", directoryHint: .isDirectory)
