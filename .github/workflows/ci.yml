@@ -117,7 +117,10 @@ name: CI
 #   object caches: exact incremental reuse can leave unchanged inputs
 #   uncompiled, so the whole-tree environmental backstop would otherwise only
 #   relink and test what a previous environment compiled. Those cold builds
-#   still save their green trees for later incremental ranges.
+#   still save their green trees for later incremental ranges. Cache inputs
+#   also include the workflow object itself because the workflow defines the
+#   compile and test invocations: objects built under earlier validation
+#   flags are not evidence for the current ones.
 # - Environmental failures are isolated from verdicts: the validation base
 #   commit is fetched with retries and its absence is verified before the
 #   everything-dirty fallback is accepted, so a transient network failure
@@ -766,6 +769,18 @@ jobs:
             "$workflow" || true)
           if [ "$checkpoint_gates" -lt 2 ]; then
             echo "validation checkpoint publishing is not gated on checkpoint eligibility" >&2
+            exit 1
+          fi
+          # Exact object-cache reuse is valid only while the compile and test
+          # invocations themselves are unchanged. Those invocations live in
+          # this workflow rather than in any package tree, so matrix filtering
+          # must fold the workflow object into every cache fingerprint;
+          # otherwise a later validation-flag change could silently reuse
+          # objects compiled under the previous semantics as same-input
+          # evidence.
+          if ! grep -qF 'inputs.append("ci-workflow=" + workflowFingerprint)' \
+              "$workflow"; then
+            echo "matrix cache keys do not include the workflow-defined build input" >&2
             exit 1
           fi
       - id: validation-base
@@ -1988,11 +2003,37 @@ jobs:
 
           var cacheKeys: [String: String] = [:]
           var treeHashes: [String: String] = [:]
+          var workflowCacheFingerprint: String?
 
           func cacheKey(for package: String) -> String {
               if let cached = cacheKeys[package] { return cached }
               let closure = dependencyClosure(package)
               var inputs: [String] = []
+              // The workflow is part of the compile input as well as the
+              // package trees: it chooses the build and test invocations,
+              // including validation flags such as the external target-import
+              // check. Without this object in the key, an incremental cache
+              // written before a workflow-flag change could be restored as
+              // exact same-input evidence although its objects were compiled
+              // under different validation semantics. The blob identifier is
+              // the checkout's own workflow revision, so unrelated workflow
+              // commentary still deliberately costs one cache generation —
+              // the safe direction for an input this broad.
+              let workflowFingerprint: String
+              if let cached = workflowCacheFingerprint {
+                  workflowFingerprint = cached
+              } else {
+                  guard let resolved = standardOutput([
+                      "git", "rev-parse", "HEAD:.github/workflows/ci.yml",
+                  ])?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !resolved.isEmpty
+                  else {
+                      fatalError("cannot fingerprint the CI workflow build input")
+                  }
+                  workflowFingerprint = resolved
+                  workflowCacheFingerprint = resolved
+              }
+              inputs.append("ci-workflow=" + workflowFingerprint)
               for path in closure {
                   let tree: String
                   if let cached = treeHashes[path] {
