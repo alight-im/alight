@@ -150,7 +150,9 @@ private enum VirtualTPMSessionParse {
 
 public struct VirtualTPM {
   public static let commandLimit = 4096
-  public static let randomDigestLimit = 1024
+  /// TPM2_GetRandom answers in a TPM2B_DIGEST; with one SHA-256 bank the
+  /// largest digest this TPM states and produces is 32 bytes.
+  public static let randomDigestLimit = 32
   public static let nvBufferLimit = 1024
   public static let pcrCount = 24
   public static let platformHandle: UInt32 = 0x4000_000c
@@ -321,11 +323,22 @@ public struct VirtualTPM {
         selected.append(byte * 8 + bit)
       }
     }
+    // TPML_DIGEST holds at most eight digests. Return the first eight
+    // selected PCRs and make pcrSelectionOut say exactly which those are;
+    // the caller asks again for the rest.
+    let returned = Array(selected.prefix(8))
+    var returnedSelection: [UInt8] = [0, 0, 0]
+    for pcr in returned {
+      returnedSelection[pcr / 8] |= UInt8(1 << (pcr % 8))
+    }
     var body: [UInt8] = []
     tpmAppendBE(&body, UInt64(pcrUpdateCounter), 4)
-    body.append(contentsOf: command[10..<20])
-    tpmAppendBE(&body, UInt64(selected.count), 4)
-    for pcr in selected {
+    tpmAppendBE(&body, 1, 4)
+    tpmAppendBE(&body, 0x000b, 2)
+    body.append(3)
+    body.append(contentsOf: returnedSelection)
+    tpmAppendBE(&body, UInt64(returned.count), 4)
+    for pcr in returned {
       tpmAppendBE(&body, 32, 2)
       body.append(contentsOf: pcrs[pcr])
     }
@@ -451,7 +464,6 @@ public struct VirtualTPM {
     guard let authHandle = tpmBE(command, 10, 4), let rawIndex = tpmBE(command, 14, 4),
       let index = nvIndex(rawIndex)
     else { return Self.failure(Self.parameterError(Self.rcHandle, 1)) }
-    if index.attributes & VirtualTPMNVIndex.readLocked != 0 { return Self.failure(Self.rcNVLocked) }
     let session: VirtualTPMPasswordSession
     switch Self.passwordSession(command, sizeAt: 18) {
     case .failure(let code): return Self.failure(code)
@@ -460,9 +472,18 @@ public struct VirtualTPM {
     guard nvAuthorized(index, authHandle: authHandle, password: session.password, write: false)
     else { return Self.failure(Self.rcNVAuthorization) }
     guard session.end + 4 == command.count, let size = tpmBE(command, session.end, 2),
-      let offset = tpmBE(command, session.end + 2, 2), size != 0,
-      size <= UInt64(index.data.count), offset <= UInt64(index.data.count) - size
+      let offset = tpmBE(command, session.end + 2, 2)
+    else { return Self.failure(Self.parameterError(Self.rcSize, 2)) }
+    if index.attributes & VirtualTPMNVIndex.readLocked != 0 { return Self.failure(Self.rcNVLocked) }
+    if index.attributes & VirtualTPMNVIndex.written == 0 {
+      return Self.failure(Self.rcNVUninitialized)
+    }
+    guard size != 0, size <= UInt64(index.data.count),
+      offset <= UInt64(index.data.count) - size
     else { return Self.failure(Self.parameterError(Self.rcNVRange, 2)) }
+    guard size <= UInt64(Self.nvBufferLimit) else {
+      return Self.failure(Self.parameterError(Self.rcValue, 1))
+    }
     var body: [UInt8] = []
     tpmAppendBE(&body, size, 2)
     body.append(contentsOf: index.data[Int(offset)..<Int(offset + size)])
@@ -525,7 +546,7 @@ public struct VirtualTPM {
 
   /// The state a stopped machine's record holds (§24.4): the PCRs, those a
   /// Shutdown(STATE) saved, the NV indexes' attributes and contents, and
-  /// where the TPM is between Startup and Shutdown. The inventory of
+  /// whether the TPM has had its post-reset Startup. The inventory of
   /// indexes and the platform authorization are the machine's configuration
   /// and are not in it.
   func encodeState(into out: inout StateWriter) {
@@ -612,8 +633,10 @@ public struct VirtualTPM {
       guard command.count == 12, let mode = tpmBE(command, 10, 2), mode == 0 || mode == 1 else {
         return Self.failure(Self.parameterError(Self.rcValue, 1))
       }
+      // Shutdown preserves or discards state; it is not the machine reset
+      // (_TPM_Init) that alone permits another Startup. The TPM remains
+      // initialized until the machine object itself is reset or recreated.
       savedPcrs = mode == 1 ? pcrs : nil
-      initialized = false
       return Self.success(tag: tag, body: [], sessions: false)
     case 0x143:  // TPM2_SelfTest; the fixed profile has no deferred test state.
       guard !sessions else { return Self.failure(Self.rcAuthContext) }

@@ -110,7 +110,8 @@ extension Host.Machine: MemoryPressureHost {
 }
 
 /// A four-level, 4 KiB table format with the bits a test reads back:
-/// present, table, writable, executable.
+/// present, table, writable, executable, and bit 4 marking a 2 MiB leaf at
+/// depth 1, as x64's large-page bit does.
 struct PlainFormat: TranslationFormat {
   var newEntryNeedsInvalidation: Bool { false }
   var architecture: MemoryArchitecture { .x64 }
@@ -119,17 +120,27 @@ struct PlainFormat: TranslationFormat {
   var levels: Int { 4 }
   var userBits: Int { 47 }
   func groupEntries(depth: Int) -> Int { 0 }
-  func largePage(_ kind: LargePageKind) -> (depth: Int, grouped: Bool)? { nil }
+  func largePage(_ kind: LargePageKind) -> (depth: Int, grouped: Bool)? {
+    kind == .x64Page2MiB ? (1, false) : nil
+  }
   func kind(_ entry: UInt64, depth: Int) -> TranslationEntryKind? {
     if entry & 1 == 0 { return entry == 0 ? .invalid : nil }
     if entry & 2 != 0 { return depth > 0 ? .table : nil }
+    if entry & 0x10 != 0 { return depth == 1 ? .leaf : nil }
     return depth == 0 ? .leaf : nil
   }
   func table(physical: UInt64) -> UInt64 { physical | 3 }
   func tablePhysical(_ entry: UInt64) -> UInt64 { entry & ~0xFFF }
   func leaf(_ leaf: TranslationLeaf, depth: Int, grouped: Bool) -> UInt64 {
-    guard depth == 0, !grouped, leaf.cachePolicy == .writeBack, !leaf.tagged else { return 0 }
-    return leaf.physical | 1 | (leaf.writable ? 4 : 0) | (leaf.executable ? 8 : 0)
+    guard !grouped, leaf.cachePolicy == .writeBack, !leaf.tagged else { return 0 }
+    switch depth {
+    case 0:
+      return leaf.physical | 1 | (leaf.writable ? 4 : 0) | (leaf.executable ? 8 : 0)
+    case 1:
+      guard leaf.physical & (2 * 1024 * 1024 - 1) == 0 else { return 0 }
+      return leaf.physical | 1 | 0x10 | (leaf.writable ? 4 : 0) | (leaf.executable ? 8 : 0)
+    default: return 0
+    }
   }
   func decode(_ entry: UInt64, depth: Int, index: Int) -> (leaf: TranslationLeaf, grouped: Bool)? {
     guard kind(entry, depth: depth) == .leaf else { return nil }
@@ -440,6 +451,17 @@ final class Host: @unchecked Sendable {
       let slot = memory.pointee.slot(ofAddressSpace: map)
     else { return nil }
     return translations.lookup(slot: slot, address)?.leaf
+  }
+
+  /// The whole lookup: the translation's size is what tells a large page
+  /// from a base page.
+  func translationLookup(_ process: UnsafeMutablePointer<ProcessCallState>, _ address: UInt64)
+    -> TranslationLookup?
+  {
+    guard let map = process.pointee.initialMap,
+      let slot = memory.pointee.slot(ofAddressSpace: map)
+    else { return nil }
+    return translations.lookup(slot: slot, address)
   }
 
   /// The first word of the frame a translation names: what a processor

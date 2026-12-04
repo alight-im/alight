@@ -39,6 +39,14 @@ private func tpmFixture(
 
 private func startupClear() -> [UInt8] { command(0x8001, 0x144, [0, 0]) }
 
+private func extendPcrCommand(_ index: UInt8, digest: [UInt8]) -> [UInt8] {
+  command(
+    0x8002, 0x182,
+    [0, 0, 0, index]
+      + [0, 0, 0, 9, 0x40, 0, 0, 0x09, 0, 0, 0, 0, 0]
+      + [0, 0, 0, 1, 0, 0x0b] + digest)
+}
+
 @Test func tpmSHA256MatchesStandardVectors() {
   #expect(TPM2SHA256.hash([]).map { String(format: "%02x", $0) }.joined() == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
   #expect(TPM2SHA256.hash(Array("abc".utf8)).map { String(format: "%02x", $0) }.joined() == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
@@ -303,4 +311,79 @@ private struct TPMFIFOAdapter: TPMFIFORegisters {
   #expect(commandCount == 11)
   let commands = Set((0..<commandCount).map { word(commandReply, 19 + $0 * 4, 4) & 0xffff })
   #expect(commands == [0x134, 0x137, 0x143, 0x144, 0x145, 0x14e, 0x169, 0x17a, 0x17b, 0x17e, 0x182])
+}
+
+/// TPM2_Shutdown is not the machine reset that permits TPM2_Startup again:
+/// a guest cannot clear PCRs and invent a different boot by command.
+@Test func tpmShutdownDoesNotLetTheGuestStartAgain() throws {
+  var tpm = try #require(tpmFixture())
+  _ = tpm.execute(startupClear())
+  let digest = [UInt8](repeating: 0x5a, count: 32)
+  #expect(word(tpm.execute(extendPcrCommand(8, digest: digest)), 6, 4) == 0)
+  let readCommand = command(0x8001, 0x17e, [0, 0, 0, 1, 0, 11, 3, 0, 1, 0])
+  let measured = tpm.execute(readCommand)
+  #expect(word(measured, 6, 4) == 0)
+  #expect(Array(measured[30..<62]) != [UInt8](repeating: 0, count: 32))
+
+  #expect(word(tpm.execute(command(0x8001, 0x145, [0, 1])), 6, 4) == 0)
+  #expect(word(tpm.execute(startupClear()), 6, 4) == 0x100)
+  #expect(word(tpm.execute(command(0x8001, 0x144, [0, 1])), 6, 4) == 0x100)
+  let after = tpm.execute(readCommand)
+  #expect(word(after, 6, 4) == 0)
+  #expect(Array(after[30..<62]) == Array(measured[30..<62]))
+}
+
+/// TPM2_PCR_Read's digest list holds at most eight digests; when more PCRs
+/// are selected the answer names the first eight it actually returned.
+@Test func tpmPcrReadReturnsOnlyTheDigestsItsListCanHold() throws {
+  var tpm = try #require(tpmFixture())
+  _ = tpm.execute(startupClear())
+  let read = tpm.execute(command(0x8001, 0x17e, [0, 0, 0, 1, 0, 11, 3, 0xff, 0x03, 0]))
+  #expect(word(read, 6, 4) == 0)
+  #expect(read.count == 28 + 34 * 8)
+  #expect(Array(read[14..<24]) == [0, 0, 0, 1, 0, 11, 3, 0xff, 0, 0])
+  #expect(word(read, 24, 4) == 8)
+  for index in 0..<8 {
+    #expect(word(read, 28 + index * 34, 2) == 32)
+  }
+}
+
+/// TPM2_GetRandom answers no more than the TPM's maximum digest even when
+/// asked for more, and asks the host only for the bytes it returns.
+@Test func tpmRandomIsBoundedByTheTpmDigestSize() throws {
+  let entropy = TPMEntropy((0..<80).map(UInt8.init))
+  var tpm = try #require(tpmFixture(entropy: entropy))
+  _ = tpm.execute(startupClear())
+  let response = tpm.execute(command(0x8001, 0x17b, [0, 64]))
+  #expect(word(response, 6, 4) == 0)
+  #expect(word(response, 10, 2) == 32)
+  #expect(response.count == 44)
+  #expect(Array(response[12..<44]) == (0..<32).map(UInt8.init))
+  #expect(entropy.calls == [32])
+}
+
+/// An NV index that was never written is uninitialized, and a read may not
+/// exceed the maximum NV buffer the TPM states, however large the index is.
+@Test func tpmNvReadHonoursWrittenStateAndTheStatedBufferLimit() throws {
+  func readCommand(_ index: UInt32, size: UInt16, offset: UInt16 = 0) -> [UInt8] {
+    command(
+      0x8002, 0x14e,
+      be(UInt64(index), 4) + be(UInt64(index), 4) + passwordArea([])
+        + be(UInt64(size), 2) + be(UInt64(offset), 2))
+  }
+  let unwritten = try #require(
+    VirtualTPMNVIndex(
+      index: 0x0100_0020, attributes: 0x0004_0000, data: [1, 2, 3, 4], authorization: []))
+  var tpm = try #require(tpmFixture(indexes: [unwritten]))
+  _ = tpm.execute(startupClear())
+  #expect(word(tpm.execute(readCommand(0x0100_0020, size: 4)), 6, 4) == 0x14a)
+
+  let large = try #require(
+    VirtualTPMNVIndex(
+      index: 0x0100_0021, attributes: 0x2004_0000,
+      data: [UInt8](repeating: 0xa5, count: 2048), authorization: []))
+  var largeTpm = try #require(tpmFixture(indexes: [large]))
+  _ = largeTpm.execute(startupClear())
+  #expect(word(largeTpm.execute(readCommand(0x0100_0021, size: 1024)), 6, 4) == 0)
+  #expect(word(largeTpm.execute(readCommand(0x0100_0021, size: 1025)), 6, 4) != 0)
 }

@@ -332,4 +332,63 @@ final class TranslationTests: XCTestCase {
     XCTAssertEqual(client.read(object, count: 1), [3])
     XCTAssertEqual(client.unmap(base, pages: 1), 0)
   }
+
+  /// §13.2 through the composition: the fault that completes an aligned,
+  /// fully populated extent merges it into one large translation, a
+  /// processor's loads and stores through it reach the frames the object
+  /// holds, and unmapping part of it splits it back into base pages.
+  func testACompletedExtentPublishesOneLargeTranslation() {
+    let large = UInt64(2 * 1024 * 1024)
+    let extentPages = Int(large / page)
+    let host = Host(objects: 2, pages: extentPages + 8, pagesPerObject: extentPages, processes: 1)
+    var client = Client(host)
+    let object = client.create(pages: UInt64(extentPages)).first
+    let hint = UInt64(0x800_0040_0000)
+    let mapped = client.map(object, pages: UInt64(extentPages), at: hint)
+    XCTAssertEqual(mapped.status, 0)
+    let baseAddress = mapped.first
+    XCTAssertEqual(baseAddress % large, 0, "the extent is not aligned for a large page")
+    // Until the extent is fully populated every translation is a base page.
+    for index in 0..<(extentPages - 1) {
+      XCTAssertEqual(
+        host.fault(client.process, baseAddress + UInt64(index) * page, .write), .resume,
+        "fault of page \(index)")
+    }
+    XCTAssertEqual(
+      host.translationLookup(client.process, baseAddress)?.size, page,
+      "a page merged before the extent was complete")
+    // The fault that populates the last page proves and merges the extent.
+    XCTAssertEqual(
+      host.fault(client.process, baseAddress + UInt64(extentPages - 1) * page, .write), .resume)
+    for index in [0, extentPages / 2, extentPages - 1] {
+      let found = host.translationLookup(client.process, baseAddress + UInt64(index) * page)
+      XCTAssertEqual(found?.size, large, "page \(index) is not in the large translation")
+    }
+    // A store through the large translation is what the handle reads, at
+    // either end of the extent.
+    guard let firstLeaf = host.translation(client.process, baseAddress),
+      let lastLeaf = host.translation(client.process, baseAddress + UInt64(extentPages - 1) * page)
+    else { return XCTFail("the large translation does not resolve") }
+    store(host, firstLeaf, 91)
+    store(host, lastLeaf, 92)
+    XCTAssertEqual(client.read(object, count: 1), [91])
+    XCTAssertEqual(client.read(object, offset: UInt64(extentPages - 1) * page, count: 1), [92])
+    // Unmapping one page of it splits it: the page is gone, its neighbour
+    // is a base page again and still holds what was written.
+    host.tableFrames.forgetInvalidations()
+    let middle = baseAddress + UInt64(extentPages / 2) * page
+    XCTAssertEqual(client.unmap(middle, pages: 1), 0)
+    XCTAssertNil(host.translation(client.process, middle))
+    guard let neighbour = host.translationLookup(client.process, middle - page) else {
+      return XCTFail("the page beside the unmapped one does not resolve")
+    }
+    XCTAssertEqual(neighbour.size, page, "the large translation was not split")
+    guard case .exception = host.fault(client.process, middle) else {
+      return XCTFail("the unmapped page still resolves faults")
+    }
+    XCTAssertTrue(
+      host.tableFrames.invalidations.contains {
+        $0.base <= middle && middle + page <= $0.base + $0.size
+      })
+  }
 }

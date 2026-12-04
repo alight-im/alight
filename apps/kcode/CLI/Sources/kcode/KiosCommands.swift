@@ -98,6 +98,9 @@ struct KiosBuild: AsyncParsableCommand {
   @Option(name: .shortAndLong, help: "Debug or Release (default: Debug).")
   var configuration: String?
 
+  @Option(help: "SwiftPM build system: native, swiftbuild or xcode (default: SwiftPM's default).")
+  var buildSystem: String?
+
   @Option(
     name: .customLong("Xswiftc"), parsing: .unconditionalSingleValue,
     help: "A flag for the Swift compiler, for every package (repeat for more).")
@@ -123,6 +126,7 @@ struct KiosBuild: AsyncParsableCommand {
       ?? SDKStore().directory.appending(path: "KiOS.sdk", directoryHint: .isDirectory)
     let driver = SwiftPMDriver()
     let configuration = try BuildConfiguration(argument: configuration ?? "Debug")
+    let parsedBuildSystem = try buildSystem.map(BuildSystem.init(argument:))
     let flags = swiftFlags.flatMap { ["-Xswiftc", $0] } + cFlags.flatMap { ["-Xcc", $0] }
     let target = try destination.map { try Destination(specifier: $0) }
     print("Building \(tree.packages.count) packages (\(configuration.rawValue)) from \(tree.url.path) into \(sdk.path)")
@@ -131,8 +135,8 @@ struct KiosBuild: AsyncParsableCommand {
       throw ValidationError("not packages of the tree: \(unknown.joined(separator: ", "))")
     }
     let built = try await tree.build(
-      into: sdk, using: driver, configuration: configuration, toolchain: toolchain,
-      extraSwiftFlags: flags, excluding: Set(excluded), destination: target)
+      into: sdk, using: driver, configuration: configuration, buildSystem: parsedBuildSystem,
+      toolchain: toolchain, extraSwiftFlags: flags, excluding: Set(excluded), destination: target)
     print("Built \(built.count) packages; SDK at \(sdk.path)")
   }
 }
