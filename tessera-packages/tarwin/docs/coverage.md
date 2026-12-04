@@ -22,6 +22,54 @@
 | §36 packaging / milestones | Reproducible TPK1 train package archives with end-to-end install-trust validation, canonical TRM1 metadata bound to both slots and all editions, carried FAT media and authenticated recovery-media staging/checking, deterministic raw FAT recovery volume images and protective-MBR/GPT one-ESP physical recovery disk images with exact byte validation, complete self-contained release layouts whose TRL1 format-version-2 inventory binds six artifacts including `recovery-disk.img` and whose validation byte-checks and reproduces both recovery image forms, canonical macOS ZIP64 transport archives and read-only uncompressed UDIF release disk images whose deterministic MBR-partitioned FAT payload carries exactly the six release artifacts followed by `release.trl`, with noncanonical transport, partition, filesystem and root-namespace bytes rejected before the extracted layout receives the same installation validation as `releasecheck`, and served-mirror validation through the device's HTTP range transport; packaging rules are portable library code, and the `tarwin-image-verify` command implementation is exercised directly against signed release fixtures for both single-image and boot-set authentication. The release command-line pipeline itself links and signs every boot-image role, composes the archive, attaches its detached proof and verifies archive and kernel authentication through the tool processes, with repeated archive composition and envelope attachment byte-identical and refusals on standard error with nonzero exit. No host build is a milestone exit. | W0 boot; W1–7 services; W8 guest boots; W9 three-ISA parity; W10 physical hardware; W11 Android windows; W12 performance. All exits unverified here. |
 | §38 App. B | TW-001–023 in [Tarwin 1.0](../../tessera/roadmap/Tarwin.md); train-specific choices in [decisions](decisions.md). | Check implementation and measurements against each decision, without weakening isolation. |
 
+### Landed evidence supplement: sequences 18472–18486
+
+The table above remains the milestone summary; this supplement records the
+Tarwin implementation and harness evidence landed after the previous
+supplement without changing the release-blocked status. Documentation-only
+folds in the same sequence range are not listed as implementation evidence.
+
+- Update evidence: train publication now treats the previous train's
+  kernel and system-call-table facts as release-signing authority rather
+  than unsigned release input (UP-074, copied centrally). `TrainRelease`
+  carries the previous train's manifest together with the detached
+  signature it was published with, and `publishTrain` authenticates that
+  pair exactly as a device does, within the same `trainSignatureCapacity`
+  bound, before decoding or using any fact of it; a missing, oversized,
+  malformed, substituted or differently signed pair refuses as
+  `previousTrain` before any output object is withdrawn or written, so a
+  corrupted or substituted release input cannot mark a kernel-changing
+  train as unchanged and send devices down the unsafe live-update path.
+- Device evidence: PCI message-signaled interrupt vector retirement
+  orders its failures exactly — every ordinal in a retired batch is proven
+  known before batch-exactness and MSI vector-identity consistency are
+  judged, so an unknown ordinal is reported as unknown rather than being
+  misreported as inconsistent vector ownership, and the consistency
+  refusal still precedes any state change.
+- Harness evidence: the platform gate's suite coverage audit is exact
+  rather than textual. Package-list loops count as suite wiring only while
+  their bodies still invoke `swift test`; the audit extracts exactly those
+  loop entries, so an embedded compile gate, a skip diagnostic or prose
+  mentioning a package never counts as executed evidence, and deleting the
+  invocation makes every entry in the loop unwired again. The hosted
+  conformance registry gains four exact limit rows proven through
+  production admission rather than inspection: the 2^46-byte memory-object
+  size ceiling through tarwin-mm's object-space capacity admission at both
+  architecture page sizes, the 1,048,576-mapping per-process maximum
+  through the production user address space with complete drain admitting
+  a later generation, the 1,000,000-instruction worst-case probe maximum
+  through tarwin-probe's cost algebra with one instruction beyond
+  poisoning the algebra before anything publishes, and the
+  16,777,216-entry probe map maximum through integer-exact byte-quota
+  division — each with exact boundary acceptance, whole refusal one
+  element beyond and simultaneous actors on separate hosted processors.
+- Scheduler evidence: hotplug evacuation scans make progress exactly.
+  Each scan continues where the last one stopped, and the resident scan
+  rotates past the window it copied, so an unmigratable resident at the
+  front of narrow storage cannot hide migratable residents behind it
+  forever; the scan reads at most the storage capacity in resident slots
+  of the one queue, however long evacuation takes.
+
 ### Landed evidence supplement: sequences 18365–18471
 
 The table above remains the milestone summary; this supplement records the
