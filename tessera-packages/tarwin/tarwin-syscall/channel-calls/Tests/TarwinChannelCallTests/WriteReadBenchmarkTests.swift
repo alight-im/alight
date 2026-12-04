@@ -138,11 +138,12 @@ private final class BenchOwner: ChannelNamespace {
   /// measured round trip runs with them already queued. Each is balanced
   /// by the measurement's reads: the occupancy stays exactly `count`.
   func fillQueue(_ count: Int, data: UnsafeRawBufferPointer) {
-    var table = self.table
     let empty = UnsafeBufferPointer<UInt64>(start: nil, count: 0)
     for _ in 0..<count {
+      // No measured message carries handles, so the write never installs in
+      // or moves from the table it is given.
       let written = pair.send(
-        from: .a, data, names: empty, table: &table,
+        from: .a, data, names: empty, table: &self.table,
         invalidate: { _ in }, retire: { _ in }, notify: { _ in })
       guard written == .ok else {
         XCTFail("the population writes filled the queue early")
