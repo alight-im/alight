@@ -11,12 +11,13 @@ import TarwinBoot
 // the machine, has the caller install its boot image in guest memory, and
 // runs it.
 //
-// The machine: RAM from zero, a virtio console in slot 1, virtio disks
-// from slot 2, the virtio-fs devices of its folders after them and its
-// virtio-input devices after those, a
-// virtio socket device in slot 28 when the guest has sockets
-// with its host, a virtio memory balloon in slot 29, a virtio entropy device in slot 30, a virtio network device
-// on tvmm's NAT in slot 31 when the guest has a network, the ECAM segment and the PCI memory window below 4 GiB, the
+// The machine: RAM from zero, the precise-time clock in slot 0, a virtio
+// console in slot 1, virtio disks from slot 2, the virtio-fs devices of its
+// folders after them and its virtio-input devices after those, a virtio
+// socket device in slot 28 when the guest has sockets with its host, a
+// virtio memory balloon in slot 29, a virtio entropy device in slot 30, a
+// virtio network device on tvmm's NAT in slot 31 when the guest has a
+// network, the ECAM segment and the PCI memory window below 4 GiB, the
 // in-kernel local APIC, and ACPI power control. Nothing else exists: no
 // legacy platform devices, no interrupt lines.
 
@@ -261,8 +262,10 @@ enum HostMachine {
   static var ecam: GuestAperture { .init(base: 0xe000_0000, length: 1 << 20) }
   static var pciMemory: GuestAperture { .init(base: 0xe010_0000, length: 0x0ff0_0000) }
   static let queueSize: UInt16 = 256
-  /// Disks, then folders, then input devices take slots 2…27; the socket device, the balloon, the entropy
-  /// device and the network device have the last four.
+  /// The clock has slot 0; the console slot 1. Disks, then folders, then
+  /// input devices take slots 2…27; the socket device, the balloon, the
+  /// entropy device and the network device have the last four.
+  static let clockSlot = 0
   static let socketSlot = 28
   static let balloonSlot = 29
   static let entropySlot = 30
@@ -400,7 +403,22 @@ enum HostMachine {
       }
     }
 
-    // Devices.
+    // Devices. Every machine has the precise-time clock (§24.3 "PTP
+    // clock", VM-065): UTC and monotonic physical time, without alarms or
+    // counter cross-timestamps in this composition.
+    guard
+      let utc = VirtioRTCClock(kind: .utc, alarm: false, crossCounters: []),
+      let monotonic = VirtioRTCClock(kind: .monotonic, alarm: false, crossCounters: [])
+    else { return .failure(.host) }
+    let clock = PrecisionClock(memory: ram, lane: lane, deliver: deliver(slot: clockSlot))
+    guard
+      let clockDevice = VirtioRTC(
+        queueSize: queueSize, vectors: 2, clocks: [utc, monotonic], host: clock),
+      bridge.install(clockDevice.function, slot: clockSlot)
+    else { return .failure(.host) }
+    clock.device = clockDevice
+    defer { lane.serialized { clock.device = nil } }
+
     let console = ConsolePort(
       memory: ram, lane: lane, output: configuration.consoleOutput, deliver: deliver(slot: 1))
     guard let consoleDevice = VirtioConsole(queueSize: queueSize, vectors: 3, host: console),
@@ -571,7 +589,9 @@ enum HostMachine {
 
     // What a snapshot holds of this machine: its RAM, every vCPU and the
     // function in each occupied slot.
-    var functions: [(slot: Int, function: VirtioPCIFunction)] = [(1, consoleDevice.function)]
+    var functions: [(slot: Int, function: VirtioPCIFunction)] = [
+      (clockSlot, clockDevice.function), (1, consoleDevice.function),
+    ]
     for (index, disk) in disks.enumerated() {
       if let device = disk.device { functions.append((2 + index, device.function)) }
     }

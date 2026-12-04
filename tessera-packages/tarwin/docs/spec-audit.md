@@ -20344,16 +20344,14 @@ is the later reading.
 14. Calls for the `DeviceRoot` resource. §9.4 says the resource lets the
    DeviceKit manager "enumerate hardware, create `DeviceSlot`s and grant
    them to drivers", and §19.1 has the manager read the registry and its
-   changes, but the system call table of §10 has no call that takes a
-   `DeviceRoot` handle: the extensions bank holds only `DeviceSlot.*`,
-   `MmioRange.*`, `DmaBuffer.create`, `Interrupt.complete` and
-   `Fence.*`. The kernel side exists as context operations
-   (`KernelDeviceContext.createSlot`, DV-096;
-   `HardwareRegistry.change(deviceRoot:after:)`), with no number to
-   dispatch them from. Open: the calls' names, bank and register shapes.
-   Not changed in the specification here: call numbers are generated
-   from the table and shared with LibTessera and the conformance
-   definitions, so adding them is one change across those packages.
+   changes. `DeviceRoot.createSlot` now has a number and provider
+   (DV-122), but enumeration/change-reading and slot-grant calls still
+   have none; `HardwareRegistry.change(deviceRoot:after:)` remains a
+   context operation with no number to dispatch it from. Open: those
+   calls' names, banks and register shapes. Not changed in the
+   specification here: call numbers are generated from the table and
+   shared with LibTessera and the conformance definitions, so adding them
+   is one change across those packages.
 
 15. Which resource attaches a packet filter. §9.4 gives `Probe` the
    authority "Attach probes", held by "Trace service and developer

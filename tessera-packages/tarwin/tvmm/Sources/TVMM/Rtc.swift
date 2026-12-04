@@ -535,4 +535,30 @@ private final class RTCBackend: VirtioPCIBackend {
   func setINTx(asserted: Bool) { host.setINTx(asserted: asserted) }
   func readConfig(offset: Int, width: Int) -> UInt64? { nil }
   func writeConfig(offset: Int, width: Int, value: UInt64) -> Bool { false }
+
+  // What a guest can observe of an alarm-free clock device is only where its
+  // request queue stands. Alarm state is deliberately not half-carried: a
+  // clock with alarm support cannot be snapshotted until the host alarm
+  // generation itself is part of the record.
+  func stoppedState() -> [UInt8]? {
+    guard !state.clocks.contains(where: { $0.alarm }) else { return nil }
+    return encodeQueues([pumps[0]], master: master)
+  }
+
+  func restoreStoppedState(_ bytes: [UInt8], queues: [SplitQueueLayout]) -> Bool {
+    guard !state.clocks.contains(where: { $0.alarm }), pumps.isEmpty,
+      let decoded = decodeQueues(bytes, count: 1, layouts: queues)
+    else { return false }
+    transportStateDidChange()
+    if let position = decoded.queues[0] {
+      guard pin(queue: 0, layout: queues[0]) else {
+        _ = reset()
+        return false
+      }
+      pumps[0]?.nextAvail = position.nextAvail
+      pumps[0]?.nextUsed = position.nextUsed
+      pumps[0]?.broken = position.broken
+    }
+    return setBusMaster(decoded.master)
+  }
 }

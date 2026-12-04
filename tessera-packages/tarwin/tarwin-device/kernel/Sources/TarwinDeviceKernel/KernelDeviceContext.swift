@@ -439,3 +439,5 @@ extension KernelDeviceContext: MmioCallContext {
     }
   }
 }
+
+extension KernelDeviceContext: DeviceRootCallContext {}

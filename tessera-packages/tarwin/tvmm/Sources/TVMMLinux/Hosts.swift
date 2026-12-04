@@ -413,6 +413,45 @@ final class MemoryBalloon: DeviceHost, BalloonHost, @unchecked Sendable {
   }
 }
 
+/// The machine's precise-time clock (§24.3 "PTP clock", VM-065): UTC and
+/// monotonic physical time read from the hosting kernel. This composition
+/// offers no alarm clocks and no counter cross-timestamps; a request of one
+/// the device does not offer never reaches these methods.
+final class PrecisionClock: DeviceHost, VirtioRTCHost, @unchecked Sendable {
+  var device: VirtioRTC?
+
+  func reset() -> Bool { true }
+
+  func clockReading(clockID: UInt16, clock: VirtioRTCClock) -> UInt64? {
+    let source: clockid_t
+    switch clock.kind {
+    case .utc: source = CLOCK_REALTIME
+    case .monotonic: source = CLOCK_MONOTONIC
+    }
+    var time = timespec()
+    guard clock_gettime(source, &time) == 0, time.tv_sec >= 0,
+      time.tv_nsec >= 0, time.tv_nsec < 1_000_000_000
+    else { return nil }
+    return UInt64(time.tv_sec) &* 1_000_000_000 &+ UInt64(time.tv_nsec)
+  }
+
+  func crossTimestamp(
+    clockID: UInt16, clock: VirtioRTCClock, counter: VirtioRTCCounter
+  ) -> VirtioRTCCrossTimestamp? {
+    nil
+  }
+
+  func setAlarm(
+    clockID: UInt16, clock: VirtioRTCClock, time: UInt64, enabled: Bool
+  ) -> VirtioRTCAlarmHostAnswer {
+    .failure
+  }
+
+  func schedule(queue: Int, waiting: Bool) {
+    lane.later { [weak self] in _ = self?.device?.resume(queue: queue) }
+  }
+}
+
 /// The console port: guest output goes to one descriptor, and a thread
 /// feeds guest input from another.
 final class ConsolePort: DeviceHost, ConsoleHost, @unchecked Sendable {

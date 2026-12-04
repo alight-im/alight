@@ -219,11 +219,13 @@ unassignable. The object's storage returns to the pool after the object
 space's read epoch.
 
 `KernelDeviceContext` is the context of one thread's device calls.
-`DeviceConfigCalls`, `DevicePowerCall`, `DeviceResetCall`, `MmioCalls`,
-`SlotDomainCall`, `DmaCreateCall`, `FirmwareCalls` and `DoorbellGrantCall` compose over it directly. `createSlot(root:node:driver:)` is the `DeviceRoot` operation that
-assigns a node's group to a driver process and installs the slot handle in the
-manager's table; the slot answers only that driver process, and its handle
-cannot be duplicated. A composition supplies the hardware through
+`DeviceRootCalls`, `DeviceConfigCalls`, `DevicePowerCall`, `DeviceResetCall`,
+`MmioCalls`, `SlotDomainCall`, `DmaCreateCall`, `FirmwareCalls` and
+`DoorbellGrantCall` compose over it directly.
+`DeviceRoot.createSlot(root, node, driver)` dispatches
+`createSlot(root:node:driver:)`: it assigns a node's group to a driver process
+and installs the slot handle in the manager's table; the slot answers only
+that driver process, and its handle cannot be duplicated. A composition supplies the hardware through
 `DeviceCallMachine` (configuration space, power and reset controls, register
 mapping, group isolation and teardown), routes `CallMachine.destroy` for
 `DeviceSlot`, `MmioRange`, `IommuDomain` and `DmaBuffer` and
@@ -254,8 +256,8 @@ built with the initializer that takes no DMA storage has no domains.
 
 `IommuDma` (DV-107) is the `DeviceDmaHardware` for a machine with a
 translation unit. It runs over any backend through `DmaTranslation`
-(`Smmuv3Translation`, `VtdScalableTranslation`, `AmdViTranslation`,
-`RiscvIommuTranslation`) and over `DmaMemoryPins`, which the memory manager
+(`Smmuv3Translation`, `VtdLegacyTranslation`, `VtdScalableTranslation`,
+`AmdViTranslation`, `RiscvIommuTranslation`) and over `DmaMemoryPins`, which the memory manager
 supplies. `IommuDomains` keeps one domain per group in storage the
 composition pins: `attach` from `DeviceCallMachine.isolate` binds the
 group's requester IDs to its domain, `IommuTeardown` around the
@@ -321,8 +323,9 @@ ends, and the grants of a device that left the machine are removed only when
 its driver closes the slot or exits.
 
 No linked
-kernel composes the space or supplies its hardware, no kernel implements
-`Object.waitAsync`, and no system call number reaches `createSlot`.
+kernel composes the space or supplies its hardware, and no kernel implements
+`Object.waitAsync`. DeviceRoot enumeration, change-reading and slot-grant
+calls beyond `createSlot` are still unassigned.
 
 ```sh
 cd kernel
