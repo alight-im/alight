@@ -304,6 +304,97 @@ final class KernelImageTrustTests: XCTestCase {
     XCTAssertEqual(catalog.epoch, epoch)
   }
 
+  func testABootRootIsCopiedIntoPinnedTrustStorage() throws {
+    let fixture = try TrustFixture()
+    var catalog = try fixture.catalog()
+    var trust = try fixture.trust(enrolled: nil)
+    var heap = JudgementHeap()
+    var handoff = Array(fixture.root)
+    let epoch = catalog.epoch
+    XCTAssertEqual(
+      handoff.withUnsafeBytes {
+        trust.enrollPinnedRoot(
+          root: $0, as: .tesseraRelease, copyingWith: &heap, advancing: &catalog)
+      }, .enrolled)
+    XCTAssertEqual(heap.live, 1, "the enrolled root is the trust state's pinned copy")
+    XCTAssertNotEqual(catalog.epoch, epoch)
+
+    // Reuse of the handoff bytes after enrolment cannot change the root the
+    // store means: judgement still finds the exact release root it copied.
+    handoff[handoff.count - 1] ^= 1
+    XCTAssertTrue(admitted(judge(trust, fixture)))
+  }
+
+  func testPinnedEnrolmentFailuresCopyNothingAndDoNotAdvanceTheEpoch() throws {
+    let fixture = try TrustFixture()
+    var catalog = try fixture.catalog()
+    var trust = try fixture.trust(enrolled: nil)
+    var heap = JudgementHeap()
+
+    var handoff = Array(fixture.root)
+    XCTAssertEqual(
+      handoff.withUnsafeBytes {
+        trust.enrollPinnedRoot(root: $0, as: .tesseraRelease, copyingWith: &heap, advancing: &catalog)
+      }, .enrolled)
+    XCTAssertEqual(heap.live, 1)
+    let enrolledEpoch = catalog.epoch
+
+    // A duplicate is answered from the store before anything is allocated.
+    XCTAssertEqual(
+      handoff.withUnsafeBytes {
+        trust.enrollPinnedRoot(root: $0, as: .developer, copyingWith: &heap, advancing: &catalog)
+      }, .duplicate)
+    XCTAssertEqual(heap.live, 1)
+    XCTAssertEqual(catalog.epoch, enrolledEpoch)
+
+    // An empty root and a user-platform root on a certified installation
+    // are invalid before anything is allocated.
+    XCTAssertEqual(
+      trust.enrollPinnedRoot(
+        root: UnsafeRawBufferPointer(start: nil, count: 0), as: .developer,
+        copyingWith: &heap, advancing: &catalog), .invalid)
+    let certifiedFixture = try TrustFixture()
+    var certified = try certifiedFixture.trust(enrolled: nil, kind: .certified)
+    XCTAssertEqual(
+      handoff.withUnsafeBytes {
+        certified.enrollPinnedRoot(
+          root: $0, as: .userPlatform, copyingWith: &heap, advancing: &catalog)
+      }, .invalid)
+    XCTAssertEqual(heap.live, 1)
+    XCTAssertEqual(catalog.epoch, enrolledEpoch)
+
+    heap.dry = true
+    handoff[handoff.count - 1] ^= 1
+    XCTAssertEqual(
+      handoff.withUnsafeBytes {
+        trust.enrollPinnedRoot(root: $0, as: .developer, copyingWith: &heap, advancing: &catalog)
+      }, .memory)
+    XCTAssertEqual(heap.live, 1)
+    XCTAssertEqual(catalog.epoch, enrolledEpoch)
+  }
+
+  func testPinnedEnrolmentOfAFullStoreCopiesNothing() throws {
+    let fixture = try TrustFixture(roots: 1, buckets: 2)
+    var catalog = try fixture.catalog()
+    var trust = try fixture.trust(enrolled: nil)
+    var heap = JudgementHeap()
+    let first = Array(fixture.root)
+    XCTAssertEqual(
+      first.withUnsafeBytes {
+        trust.enrollPinnedRoot(root: $0, as: .tesseraRelease, copyingWith: &heap, advancing: &catalog)
+      }, .enrolled)
+    XCTAssertEqual(heap.live, 1)
+    var other = first
+    other[other.count - 1] ^= 1
+    let epoch = catalog.epoch
+    XCTAssertEqual(
+      other.withUnsafeBytes {
+        trust.enrollPinnedRoot(root: $0, as: .developer, copyingWith: &heap, advancing: &catalog)
+      }, .full)
+    XCTAssertEqual(heap.live, 1)
+    XCTAssertEqual(catalog.epoch, epoch)
+  }
+
   func testACertifiedInstallationEnrollsNoUserPlatformKey() throws {
     let fixture = try TrustFixture()
     var catalog = try fixture.catalog()

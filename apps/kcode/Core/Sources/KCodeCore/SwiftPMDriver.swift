@@ -527,8 +527,8 @@ public struct SwiftPMDriver: Sendable {
   }
 
   /// The `swift run` command for `request`: a build's flags (minus
-  /// `--product`/`--target`, which `run` takes as a positional
-  /// executable), plus `--` and the program's own `arguments`.
+  /// `--product`/`--target`, which `run` takes as a positional executable
+  /// after every SwiftPM option), plus `--` and the program's own arguments.
   public func runCommand(
     for request: BuildRequest,
     arguments programArguments: [String] = [],
@@ -538,9 +538,6 @@ public struct SwiftPMDriver: Sendable {
                      "-c", request.configuration.swiftPMValue]
     if let buildSystem = request.buildSystem {
       arguments += ["--build-system", buildSystem.rawValue]
-    }
-    if let executable = request.product ?? request.target {
-      arguments.append(executable)
     }
     arguments += ["--scratch-path", derivedData(for: request).path]
     if !request.automaticallyResolveDependencies {
@@ -567,6 +564,13 @@ public struct SwiftPMDriver: Sendable {
       arguments += Self.kiosSupportFlags(kiosModules: kiosModules, destination: request.destination)
     }
     arguments += request.extraSwiftFlags
+    // `swift run`'s positional executable begins the program invocation:
+    // options after it are handed to the program, not parsed as SwiftPM
+    // build options. It therefore comes after every build flag and before
+    // the explicit program-argument separator.
+    if let executable = request.product ?? request.target {
+      arguments.append(executable)
+    }
     if !programArguments.isEmpty {
       arguments += ["--"] + programArguments
     }

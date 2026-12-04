@@ -39,11 +39,26 @@ public enum ImageTrustEnroll: Equatable {
   case invalid
 }
 
+/// What copying enrolment of a boot handoff's root did.
+public enum ImageTrustPinnedEnrollment: Equatable {
+  case enrolled
+  /// These bytes are enrolled already, as any class; nothing was copied.
+  case duplicate
+  /// The store has no slot for another root; nothing was copied.
+  case full
+  /// The root is empty, or the installation may not enroll it as this class.
+  case invalid
+  /// The kernel had no memory to pin the copy with; nothing was enrolled.
+  case memory
+}
+
 public struct ImageTrustStore: ~Copyable {
   private let roots: UnsafeMutableBufferPointer<ImageTrustRoot>
   private let buckets: UnsafeMutableBufferPointer<Int32>
   private var free = -1
   public private(set) var count = 0
+  /// The most roots the store can hold.
+  public var capacity: Int { roots.count }
 
   /// A store over storage pinned for its lifetime. `buckets` is a power of
   /// two of elements; `roots` bounds the roots enrolled.
@@ -263,6 +278,43 @@ public struct KernelImageTrust: ~Copyable {
     guard store.withdraw(certificate) else { return .unchanged }
     catalog.advanceEpoch()
     return .changed
+  }
+
+  /// Enroll a root whose bytes came from the boot handoff. The handoff's
+  /// memory is transport, not trust storage: the bytes are copied into one
+  /// pinned kernel block before enrolment, so later reuse or corruption of
+  /// the handoff cannot change the root the store means. On success the copy
+  /// is the trust state's for the kernel's life; every failure leaves no
+  /// copy and does not advance the catalog's epoch.
+  public mutating func enrollPinnedRoot<Memory: ImageJudgementMemory>(
+    root certificate: UnsafeRawBufferPointer, as signerClass: LoaderSignerClass,
+    copyingWith memory: inout Memory, advancing catalog: inout ImageCatalog
+  ) -> ImageTrustPinnedEnrollment {
+    guard !certificate.isEmpty, certificate.baseAddress != nil else { return .invalid }
+    guard signerClass != .userPlatform || installationKind == .standard else { return .invalid }
+    guard store.signerClass(ofRoot: certificate) == nil else { return .duplicate }
+    guard store.count < store.capacity else { return .full }
+    guard let block = memory.allocate(byteCount: certificate.count) else { return .memory }
+    guard block.count >= certificate.count, let start = block.baseAddress,
+      UInt(bitPattern: start) & 15 == 0
+    else {
+      memory.free(block)
+      return .memory
+    }
+    block.copyMemory(from: certificate)
+    let pinned = UnsafeRawBufferPointer(start: start, count: certificate.count)
+    switch enroll(root: pinned, as: signerClass, advancing: &catalog) {
+    case .enrolled: return .enrolled
+    case .duplicate:
+      memory.free(block)
+      return .duplicate
+    case .full:
+      memory.free(block)
+      return .full
+    case .invalid:
+      memory.free(block)
+      return .invalid
+    }
   }
 
   // MARK: Judgement
