@@ -169,6 +169,35 @@ do {
   }
 }
 
+
+// Reading the launch record back is zero-copy but strict: it bounds the
+// vector and validates every String byte before lending it to the process.
+for count in [0, 64, LaunchInfo.maximumArguments] {
+  var writer = BenchWireWriter()
+  writer.put(LaunchInfo.Reason.url.rawValue)
+  writer.put(UInt64(count))
+  let argument = Array("argument".utf8)
+  for _ in 0..<count { writer.field(argument) }
+  writer.put(UInt64(1))
+  writer.field(Array("tessera://documents/example".utf8))
+  writer.put(UInt64(0))
+  writer.field(Array("fr-CH".utf8))
+  writer.put(UInt64(0))
+  let body = writer.bytes
+  var decoded = 0
+  measure(
+    "launch info decode, \(count) arguments", iterations: count == 0 ? 500_000 : 20_000
+  ) { _ in
+    body.withUnsafeBytes { raw in
+      if let info = try? LaunchInfo(bytes: raw) {
+        decoded &+= Int(info.reason)
+        info.forEachArgument { decoded &+= $0.count }
+      }
+    }
+  }
+  precondition(decoded != 0)
+}
+
 // The Launcher's Process.create marshals a fixed 64-byte record: constant
 // work, whatever the process is made from.
 do {

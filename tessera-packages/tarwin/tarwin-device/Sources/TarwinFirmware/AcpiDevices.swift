@@ -38,6 +38,8 @@ public struct AcpiDevice: Equatable, Sendable {
   public let wakeCapable: Bool
   /// `_CCA`, nil when absent.
   public let dmaCoherent: Bool?
+  /// Device properties decoded from `_DSD`; empty when the device has none.
+  public let properties: [AcpiDeviceProperty]
   /// A method this entry needed failed: the fields that depend on it are
   /// absent and the device must not be handed to a driver.
   public let faulted: Bool
@@ -327,6 +329,7 @@ extension AcpiInterpreter {
     var resources: [AcpiResource]?
     var pciRoot: AcpiPciRoot?
     var coherent: Bool?
+    var properties: [AcpiDeviceProperty] = []
 
     func value(_ me: inout Self, _ name: StaticString) -> AcpiValue? {
       guard !failed, me.hasChild(node, acpiSegment(name)) else { return nil }
@@ -387,6 +390,13 @@ extension AcpiInterpreter {
     if let value = value(&self, "_CCA") {
       if case .integer(let number) = value { coherent = number != 0 } else { faulted = true }
     }
+    if let value = value(&self, "_DSD") {
+      if let decoded = acpiDeviceProperties(value) {
+        properties = decoded
+      } else {
+        faulted = true
+      }
+    }
     let rootIDs = [Array("PNP0A03".utf8), Array("PNP0A08".utf8)]
     if let hardwareID, rootIDs.contains(hardwareID) || compatible.contains(where: rootIDs.contains)
     {
@@ -425,7 +435,8 @@ extension AcpiInterpreter {
       node: id(node), parent: enclosing, path: path(of: id(node)) ?? [], hardwareID: hardwareID,
       compatibleIDs: compatible, uniqueID: uniqueID, address: address, status: status,
       resources: resources, pciRoot: pciRoot, powerStates: power,
-      wakeCapable: hasChild(node, acpiSegment("_PRW")), dmaCoherent: coherent, faulted: faulted)
+      wakeCapable: hasChild(node, acpiSegment("_PRW")), dmaCoherent: coherent,
+      properties: properties, faulted: faulted)
   }
 
   // MARK: Firmware services

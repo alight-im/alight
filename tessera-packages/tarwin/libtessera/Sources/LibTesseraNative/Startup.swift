@@ -94,18 +94,55 @@ public struct LaunchInfo {
   private let bytes: UnsafeRawBufferPointer
   private let argumentsOffset: Int
 
-  /// `bytes` is the encoded body, with no message header.
+  /// `bytes` is the encoded body, with no message header. The view is
+  /// strict because the Memory is untrusted input: it stays inside the
+  /// cross-backend 64 KiB bound, its vector is at most 512 arguments of at
+  /// most 4,096 bytes each, and every String field is well-formed UTF-8.
+  /// A present URL also has the nonempty, control-free shape the typed URL
+  /// reader of every backend accepts. Trailing bytes are ignored because the
+  /// object is page-sized rather than exactly the encoded length.
   public init(bytes: UnsafeRawBufferPointer) throws(TesseraError) {
+    guard UInt64(bytes.count) <= Self.maximumEncodedBytes else {
+      throw TesseraError(.invalidArgument)
+    }
     var d = BodyDecoder(bytes)
-    reason = try d.u32()
-    argumentCount = try d.count(minimumElementSize: 8)
-    argumentsOffset = d.offset
-    for _ in 0..<argumentCount { _ = try d.blob() }
-    url = try d.presence() ? try d.blob() : nil
-    intent = try d.presence() ? try d.blob() : nil
-    locale = try d.blob()
-    workingDirectoryHint = try d.presence() ? try d.blob() : nil
+    let decodedReason = try d.u32()
+    let decodedCount = try d.count(minimumElementSize: 8)
+    guard decodedCount <= Self.maximumArguments else { throw TesseraError(.invalidArgument) }
+    let decodedArgumentsOffset = d.offset
+    for _ in 0..<decodedCount {
+      let argument = try d.blob()
+      guard argument.count <= Self.maximumArgumentBytes, wireValidUTF8(argument) else {
+        throw TesseraError(.invalidArgument)
+      }
+    }
+    let decodedURL: UnsafeRawBufferPointer?
+    if try d.presence() {
+      let value = try d.blob()
+      guard isValidLaunchURL(value) else { throw TesseraError(.invalidArgument) }
+      decodedURL = value
+    } else {
+      decodedURL = nil
+    }
+    let decodedIntent = try d.presence() ? try d.blob() : nil
+    let decodedLocale = try d.blob()
+    guard wireValidUTF8(decodedLocale) else { throw TesseraError(.invalidArgument) }
+    let decodedWorkingDirectoryHint: UnsafeRawBufferPointer?
+    if try d.presence() {
+      let value = try d.blob()
+      guard wireValidUTF8(value) else { throw TesseraError(.invalidArgument) }
+      decodedWorkingDirectoryHint = value
+    } else {
+      decodedWorkingDirectoryHint = nil
+    }
+    reason = decodedReason
+    argumentCount = decodedCount
+    url = decodedURL
+    intent = decodedIntent
+    locale = decodedLocale
+    workingDirectoryHint = decodedWorkingDirectoryHint
     self.bytes = bytes
+    argumentsOffset = decodedArgumentsOffset
   }
 
   /// Calls `body` with each argument in order.
@@ -138,12 +175,7 @@ extension LibTessera {
     address: UnsafeRawBufferPointer,
     arguments: UnsafeBufferPointer<UnsafeRawBufferPointer>
   ) throws(TesseraError) -> Handle {
-    guard !address.isEmpty, address.count <= LaunchInfo.maximumArgumentBytes,
-      isUTF8(address)
-    else { throw TesseraError(.invalidArgument) }
-    for byte in address where byte <= 32 || byte == 127 {
-      throw TesseraError(.invalidArgument)
-    }
+    guard isValidLaunchURL(address) else { throw TesseraError(.invalidArgument) }
     return try launchInfoCreate(reason: .url, arguments: arguments, url: address)
   }
 
@@ -159,7 +191,7 @@ extension LibTessera {
     var size: UInt64 = 48
     for argument in arguments {
       guard argument.count <= LaunchInfo.maximumArgumentBytes,
-        argument.isEmpty || argument.baseAddress != nil, isUTF8(argument)
+        argument.isEmpty || argument.baseAddress != nil, wireValidUTF8(argument)
       else { throw TesseraError(.invalidArgument) }
       let padded = (UInt64(argument.count) + 7) & ~UInt64(7)
       let (next, overflow) = size.addingReportingOverflow(8 + padded)
@@ -213,46 +245,14 @@ extension LibTessera {
   }
 }
 
-/// Whether `bytes` is well-formed UTF-8: shortest forms only, no surrogates
-/// and no scalar above U+10FFFF. Strings in the wire format are UTF-8, so a
-/// launch record carrying anything else is malformed before it reaches the
-/// kernel.
-private func isUTF8(_ bytes: UnsafeRawBufferPointer) -> Bool {
-  var i = 0
-  while i < bytes.count {
-    let first = bytes[i]
-    if first < 0x80 {
-      i += 1
-      continue
-    }
-    let length: Int
-    var scalar: UInt32
-    var minimum: UInt32
-    if first & 0xE0 == 0xC0 {
-      length = 2
-      scalar = UInt32(first & 0x1F)
-      minimum = 0x80
-    } else if first & 0xF0 == 0xE0 {
-      length = 3
-      scalar = UInt32(first & 0x0F)
-      minimum = 0x800
-    } else if first & 0xF8 == 0xF0 {
-      length = 4
-      scalar = UInt32(first & 0x07)
-      minimum = 0x1_0000
-    } else {
-      return false
-    }
-    guard i + length <= bytes.count else { return false }
-    for j in 1..<length {
-      let continuation = bytes[i + j]
-      guard continuation & 0xC0 == 0x80 else { return false }
-      scalar = scalar << 6 | UInt32(continuation & 0x3F)
-    }
-    guard scalar >= minimum, scalar <= 0x10_FFFF, !(0xD800...0xDFFF).contains(scalar)
-    else { return false }
-    i += length
-  }
+/// The transport shape of a typed launch URL: nonempty, at most 4,096 bytes
+/// of well-formed UTF-8, with no ASCII control, space or delete byte. This is
+/// the shape the cross-backend URL-launch writer accepts and its reader
+/// demands back.
+private func isValidLaunchURL(_ bytes: UnsafeRawBufferPointer) -> Bool {
+  guard !bytes.isEmpty, bytes.count <= LaunchInfo.maximumArgumentBytes, wireValidUTF8(bytes)
+  else { return false }
+  for byte in bytes where byte <= 32 || byte == 127 { return false }
   return true
 }
 

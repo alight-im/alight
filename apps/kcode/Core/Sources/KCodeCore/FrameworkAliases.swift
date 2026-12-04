@@ -22,7 +22,9 @@ public struct FrameworkAlias: Sendable, Equatable {
 /// The table follows `kios/MAP.md`: every KiOS package whose module stands
 /// in for an Apple framework of the same or near name, so that sources
 /// written against `import SwiftUI`, `import UIKit`, `import WebKit` and so
-/// on compile against Kios with no edits. `Foundation` is deliberately
+/// on compile against Kios with no edits. The underscore-prefixed SwiftUI
+/// integration modules are included for the same reason: their Kios API is
+/// part of the framework module they integrate. `Foundation` is deliberately
 /// absent: `KFoundation` replaces the toolchain's Foundation rather than
 /// aliasing it, which is a workspace-level (`--kios-toolchain`) concern,
 /// not a module alias.
@@ -32,6 +34,10 @@ public enum FrameworkAliases {
     // The UI stack.
     FrameworkAlias("SwiftUI", as: "KwiftUI"),
     FrameworkAlias("SwiftUICore"),
+    // Apple's SwiftUI integration for these frameworks is a separate module;
+    // Kios keeps that API in the framework module itself.
+    FrameworkAlias("_AuthenticationServices_SwiftUI", as: "KAuthenticationServices"),
+    FrameworkAlias("_PhotosUI_SwiftUI", as: "KPhotosUI"),
     FrameworkAlias("UIKit"),
     FrameworkAlias("UIKitCore"),
     FrameworkAlias("UIKitServices"),
