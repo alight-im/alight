@@ -519,10 +519,9 @@ secure_boot_store() {  # <directory> <variable store template>
 # Boot under a fresh disposable identity, with the images signed for it. On
 # aarch64 (the image in SECURE_FIRMWARE_AARCH64) firmware starts tarboot's
 # platform stand-in, which reports the firmware versions section 5.2 asks for
-# and has firmware load the application. On x64 the harness compiles the same
-# stand-in, unmodified, and admits it in its executable copy of tarboot's
-# runner; tarboot itself offers it for aarch64 only because no CPU QEMU
-# emulates passes section 5.1, while this chain can use the host processor.
+# and has firmware load the application. On x64 the same unmodified stand-in
+# builds as a PE32+ application; no CPU QEMU invents passes section 5.1,
+# while this chain can use the host processor.
 # On rv64 there is no stand-in, and QEMU ships no EDK II with Secure Boot for its
 # RISC-V `virt`: SECURE_FIRMWARE_RV64 names one (its variable store template
 # in SECURE_FIRMWARE_RV64_VARS), and without it the chain is not started.

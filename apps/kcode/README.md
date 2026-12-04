@@ -45,10 +45,11 @@ and run pass SwiftPM's `--disable-automatic-resolution`: they never rewrite
 is the explicit dependency-resolution step.
 
 For a package inside a KiOS tree, `kcode run` also starts the program with
-`PACKAGE_RESOURCE_BUNDLE_PATH` naming the products directory and, when a
-KiosHostBridge library has already been built in the tree,
-`KIOS_HOST_BRIDGE` naming the newest library for the running host.
-Explicit environment variables with those names always win.
+`PACKAGE_RESOURCE_BUNDLE_PATH` naming the products directory and, on targets
+with a host-bridge implementation, builds `Tools/KiosHostBridge` for the
+same triple when no compatible library is already present. It starts the
+program with `KIOS_HOST_BRIDGE` naming that library. Explicit environment
+variables with those names always win.
 
 ## Project config — kcode.klist
 
