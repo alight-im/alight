@@ -106,14 +106,10 @@ private let heapDestroy: KernelAllocatorEnvironment.Destructor = { _, object, _,
   destroy(object)
 }
 
-// Memory tagging (§14.3). The allocator tags through two platform
-// operations. No architecture's startup turns tagging on yet
-// (`KernelMemory.heapTagging` stays false), so the heap runs the quarantine
-// policy and neither operation may be reached: one that is, is a kernel
-// that tags memory the processor does not check, and stops.
-private let heapTagDraw: MemoryTagPlatform.Draw = { _ in schedulerFault(23) }
-
-private let heapTagStore: MemoryTagPlatform.Store = { _, _, _, _ in schedulerFault(24) }
+// Memory tagging (§14.3). On aarch64 the composition turns MTE on before
+// the heap exists (`KernelMemory.heapTagging`); the heap then tags through
+// the architecture port's IRG/STG platform. Elsewhere the policy is the
+// quarantine and `tags` is nil.
 
 /// How the port writes a leaf of the large range: table frames are plain
 /// writable memory in the kernel's direct map.
@@ -185,8 +181,13 @@ func establishKernelHeap(_ record: UnsafeMutablePointer<BootRecord>) -> Bool {
   memory.pointee.heapEnd = end
 
   // One page leaf per page: the port changes the large range's leaves in
-  // place and refuses a range that has a block leaf.
-  let mapped = withKernelTables(record, layout: layout) { tables in
+  // place and refuses a range that has a block leaf. On aarch64 with MTE
+  // these are tagged-memory leaves. Their frames are zeroed through the
+  // ordinary direct map before the leaf exists; after it exists the heap
+  // alone uses the tagged mapping, so no access reuses the untagged alias
+  // under different memory attributes.
+  let tagging = memory.pointee.heapTagging
+  let mapped = withKernelTables(record, layout: layout, tagHeapData: tagging) { tables in
     mapFreshFrames(
       memory, tables: &tables, root: record.pointee.root, layout: layout, virtual: homeAddress,
       bytes: homeBytes)
@@ -203,7 +204,11 @@ func establishKernelHeap(_ record: UnsafeMutablePointer<BootRecord>) -> Bool {
   // The large range's leaves, found once in the kernel's tables. From here
   // nothing but the heap's lock holder changes them.
   let range = largeRange(home)
-  let tagging = memory.pointee.heapTagging
+  #if arch(arm64)
+    let tags: MemoryTagPlatform? = tagging ? armHeapTagPlatform() : nil
+  #else
+    let tags: MemoryTagPlatform? = nil
+  #endif
   guard
     let mapping = archEstablishLargeRange(
       range, root: record.pointee.root, layout: layout, base: largeBase,
@@ -212,7 +217,7 @@ func establishKernelHeap(_ record: UnsafeMutablePointer<BootRecord>) -> Bool {
       memory: UnsafeMutableRawBufferPointer(start: storage, count: Int(extentBytes)), shape: shape,
       mask: KernelInterrupts(),
       tagPolicy: kernelHeapTagPolicy(memoryTaggingOnEveryProcessor: tagging),
-      tags: tagging ? MemoryTagPlatform(draw: heapTagDraw, store: heapTagStore) : nil,
+      tags: tags,
       largeMapping: mapping,
       environment: KernelAllocatorEnvironment(
         cpuProvider: heapProcessor, jobProvider: heapJob, destructor: heapDestroy))

@@ -6,12 +6,18 @@
   import TarwinImage
   import TarwinPanic
   import TarwinPanicEntry
+  import TarwinRandomCore
 
   /// Stage-one descriptors of the EL2&0 host regime under the 16 KiB granule
   /// and the direct permission layout. Every descriptor is the architecture
   /// package's (AA-058): this type only maps the image builder's levels,
   /// counted from the leaf, and its protection classes onto them.
   struct ArchTables: KernelTableEncoding {
+    /// True only while the tagged heap's backing leaves are being installed.
+    /// This is construction state, not a load from boot memory: table entries
+    /// are encoded before the virtual boot record may safely be dereferenced.
+    var tagHeapData = false
+
     var format: KernelTableFormat {
       // 48-bit halves: 14 offset bits, three levels of eleven bits and one
       // bit at the root. Leaves are 16 KiB pages and 32 MiB blocks; a level-one
@@ -30,11 +36,19 @@
       // (Tarwin §13.14); the build compiles every module with them.
       let access: ArmKernelLeafAccess =
         protection.executable ? .code : (protection.writable ? .data : .readOnly)
+      let encoded: UInt64
       switch level {
-      case 0: return armKernelPage(physical, access: access)
-      case 1: return armKernelBlock32MiB(physical, access: access)
+      case 0: encoded = armKernelPage(physical, access: access)
+      case 1: encoded = armKernelBlock32MiB(physical, access: access)
       default: return 0
       }
+      // While the tagged heap's backing is being installed, writable data
+      // leaves select tagged normal memory (MAIR index 4). The permission
+      // bits are the ordinary kernel-data leaf's; only the memory type
+      // changes, exactly as the architecture package's tagged direct-map
+      // encodings state it.
+      guard encoded != 0, protection == .data, tagHeapData else { return encoded }
+      return (encoded & ~(UInt64(7) << 2)) | (armTaggedMemoryAttrIndex << 2)
     }
 
     func child(_ entry: UInt64, level: Int) -> UInt64? {
@@ -618,6 +632,7 @@
       startProcessorTimer(
         framesAt: words[StartWord.controllerFrames],
         bytes: words[StartWord.controllerFrameBytes]),
+      archPublishProcessorEvidence(Int(words[StartWord.index])),
       reportProcessorOnline(Int(words[StartWord.index]))
     else { archHalt() }
     // This code becomes the idle thread of the processor's own run queue.
@@ -736,6 +751,152 @@
   /// interface of a kernel that runs at EL2.
   func archReset() {
     _ = firmwareCall(UInt64(ArmPSCIFunctionID.systemReset.rawValue), 0, 0, 0)
+  }
+
+
+  /// Publish this processor's own feature evidence. The processor writes
+  /// only its own slots; the release store is what lets the boot processor
+  /// read them after the matching acquire.
+  func archPublishProcessorEvidence(_ index: Int) -> Bool {
+    guard index >= 0, index < composedProcessorLimit,
+      let (features, _) = processorFeatures(), armASIDWidthValid(features.asidBits),
+      features.physicalAddressBits != 0,
+      let record = bootRecord(),
+      let memory = UnsafeMutablePointer<KernelMemory>(bitPattern: UInt(record.pointee.memory)),
+      let machine = kernelScheduler(), index < machine.pointee.count
+    else { return false }
+    memory.pointee.processors.armOptionalFeatures[index] = UInt64(features.optionalFeatures.rawValue)
+    memory.pointee.processors.armASIDBits[index] = UInt64(features.asidBits)
+    memory.pointee.processors.armPhysicalAddressBits[index] = UInt64(features.physicalAddressBits)
+    (machine.pointee.processors + index).pointee.featureEvidence.storeRelease(1)
+    return true
+  }
+
+  /// The boot information block as tarboot wrote it, reached through the
+  /// direct map. The copy in the boot record has its entropy scrubbed; the
+  /// block itself remains the boot chain's entropy source for consumers that
+  /// derive an independent stream.
+  private func handoffBootInfo(
+    _ record: UnsafeMutablePointer<BootRecord>, layout: KernelStartupLayout
+  ) -> BootInfo? {
+    guard let virtual = layout.directMapAddress(physical: record.pointee.handoff),
+      let block = UnsafeRawPointer(bitPattern: UInt(virtual))
+    else { return nil }
+    return decodeBootHandoffBlock(block, capacity: record.pointee.handoff)
+  }
+
+  /// Draw one nonzero seed for every processor's allocation-tag generator,
+  /// from a stream separated from every other consumer of the boot entropy.
+  private func drawHeapTagSeeds(
+    _ record: UnsafeMutablePointer<BootRecord>, memory: UnsafeMutablePointer<KernelMemory>,
+    layout: KernelStartupLayout, count: Int
+  ) -> Bool {
+    guard let info = handoffBootInfo(record, layout: layout),
+      var stream = bootEntropyStream(info, context: "Tarwin 1.0 kernel heap tag seeds")
+    else { return false }
+    for index in 0..<count {
+      var seed: UInt16 = 0
+      var attempts = 0
+      while seed == 0 && attempts < 4 {
+        let word = bootEntropyWord(&stream)
+        seed = UInt16(truncatingIfNeeded: word ^ (word >> 16) ^ (word >> 32) ^ (word >> 48))
+        attempts += 1
+      }
+      guard seed != 0 else {
+        stream.erase()
+        return false
+      }
+      memory.pointee.armHeapTagSeeds[index] = UInt64(seed)
+    }
+    stream.erase()
+    return true
+  }
+
+  /// Intersect the evidence every online processor published and, when MTE
+  /// is machine-wide, activate it everywhere before the heap exists. False
+  /// refuses the boot: a processor that did not publish evidence is not one
+  /// whose optional features the kernel may assume.
+  func archPrepareMemoryTagging() -> Bool {
+    guard let record = bootRecord(), let layout = record.pointee.layout,
+      let memory = UnsafeMutablePointer<KernelMemory>(bitPattern: UInt(record.pointee.memory)),
+      let machine = kernelScheduler()
+    else { return false }
+    let count = machine.pointee.count
+    var common: UInt16? = nil
+    var asidBits: UInt64 = UInt64.max
+    var physicalBits: UInt64 = UInt64.max
+    for index in 0..<count {
+      guard (machine.pointee.processors + index).pointee.featureEvidence.loadAcquire() != 0
+      else { return false }
+      let optional = UInt16(truncatingIfNeeded: memory.pointee.processors.armOptionalFeatures[index])
+      common = common.map { $0 & optional } ?? optional
+      asidBits = min(asidBits, memory.pointee.processors.armASIDBits[index])
+      physicalBits = min(physicalBits, memory.pointee.processors.armPhysicalAddressBits[index])
+    }
+    guard let common, asidBits == 8 || asidBits == 16,
+      physicalBits >= 32 && physicalBits <= 52
+    else { return false }
+    memory.pointee.armMachineOptionalFeatures = UInt64(common)
+    memory.pointee.armMachineASIDBits = asidBits
+    memory.pointee.armMachinePhysicalAddressBits = physicalBits
+    let features = ArmOptionalProcessorFeatures(rawValue: common)
+    guard features.contains(.mte2) else { return true }
+    guard drawHeapTagSeeds(record, memory: memory, layout: layout, count: count) else { return false }
+    runOnEveryProcessor(.enableMemoryTagging, argument: 0)
+    for index in 0..<count {
+      guard (machine.pointee.processors + index).pointee.memoryTaggingEnabled.loadAcquire() != 0
+      else { return false }
+    }
+    memory.pointee.heapTagging = true
+    kernelLog(.boot, .info, "memory tagging enabled on every processor")
+    return true
+  }
+
+  /// Remote-call routine (interrupts masked, exception stack): program this
+  /// processor's exact tagged-memory controls and seed its tag generator.
+  /// Any refusal is a kernel integrity failure: machine-wide evidence said
+  /// the feature exists, so a control that does not take leaves the machine
+  /// outside the state the kernel is about to rely on.
+  @_semantics("tarwin.context.any")
+  func archServeMemoryTagging() {
+    guard let record = bootRecord(),
+      let memory = UnsafeMutablePointer<KernelMemory>(bitPattern: UInt(record.pointee.memory)),
+      let machine = kernelScheduler()
+    else { schedulerFault(37) }
+    let index = currentProcessorIndex()
+    guard index < machine.pointee.count, index < composedProcessorLimit else { schedulerFault(38) }
+    let rawFeatures = memory.pointee.armMachineOptionalFeatures
+    let asidBits = memory.pointee.armMachineASIDBits
+    let physicalBits = memory.pointee.armMachinePhysicalAddressBits
+    let seed = memory.pointee.armHeapTagSeeds[index]
+    guard rawFeatures <= UInt64(UInt16.max), seed != 0, seed <= 0xffff,
+      asidBits == 8 || asidBits == 16, physicalBits >= 32 && physicalBits <= 52
+    else { schedulerFault(39) }
+    let machineWide = ArmOptionalProcessorFeatures(rawValue: UInt16(truncatingIfNeeded: rawFeatures))
+    guard machineWide.contains(.mte2),
+      let configuration = ArmEL2TranslationConfiguration(
+        physicalAddressBits: UInt8(truncatingIfNeeded: physicalBits),
+        asidBits: UInt8(truncatingIfNeeded: asidBits), layout: .direct,
+        machineWideFeatures: machineWide),
+      armMTEWriteHypervisorControl(machineWideFeatures: machineWide)
+    else { schedulerFault(40) }
+    armWriteEL2MemoryAttributes(configuration.memoryAttributes)
+    armWriteEL2TranslationControl(configuration.translationControl)
+    guard armReadEL2TranslationControl() == configuration.translationControl,
+      armMTETranslationControlMatches(armReadEL2TranslationControl()),
+      armInvalidateStage1(
+        .vmalle1is, va: 0, asid: 0, asidBits: UInt8(truncatingIfNeeded: asidBits)),
+      armStartKernelHeapTagging(
+        machineWideFeatures: machineWide, seed: UInt16(truncatingIfNeeded: seed)),
+      let words = UnsafeMutablePointer<UInt64>(bitPattern: UInt(archControlBlock()))
+    else { schedulerFault(41) }
+    // Invariant: the per-CPU control block was validated and word three is
+    // its MTE publication gate. Bit zero states exactly what the two writes
+    // above established: machine-wide evidence and synchronous kernel
+    // checking. No user asynchronous mode exists yet, so bit one stays clear.
+    unsafe words[ArmPerCPUExceptionLayout.memoryTagging / 8] = armMTEExceptionControl(
+      kernelChecking: true, asynchronousUserChecking: false)
+    (machine.pointee.processors + index).pointee.memoryTaggingEnabled.storeRelease(1)
   }
 
   // MARK: The heap's large range (HeapStage.swift)

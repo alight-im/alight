@@ -95,6 +95,12 @@ struct ProcessorScheduler: ~Copyable {
   /// with the preemption probe, 2 once its probe has finished. Written by
   /// this processor, read by the boot processor.
   let reported = KernelAtomicUInt64(0)
+  /// Nonzero once this processor has published its own feature words in
+  /// `KernelProcessorTable`. The release/acquire pair orders those words.
+  let featureEvidence = KernelAtomicUInt64(0)
+  /// Nonzero once memory tagging is enabled on this processor. Written by
+  /// the processor itself in the remote activation call.
+  let memoryTaggingEnabled = KernelAtomicUInt64(0)
   /// The routines other processors asked this one to run (§18.3), drained
   /// by its remote-call interrupt.
   let remoteCalls = KernelRemoteCallQueue()
@@ -193,14 +199,20 @@ private func stackOwner(processor: Int, _ id: Int) -> KernelStackOwner {
 /// the bootstrap left it, continuing in frames from the page allocator.
 func withKernelTables<R>(
   _ record: UnsafeMutablePointer<BootRecord>, layout: KernelStartupLayout,
+  tagHeapData: Bool = false,
   _ body: (inout KernelBootTables<ArchTables>) -> R
 ) -> R? {
   let storage = bootStorage()
   let info = record.pointee.info
   let toPhysical = info.kernelPhysical &- info.kernelVirtual
+  #if arch(arm64)
+    let encoding = ArchTables(tagHeapData: tagHeapData)
+  #else
+    let encoding = ArchTables()
+  #endif
   guard let pool = UnsafeMutableRawPointer(bitPattern: UInt(storage.tables)),
     var tables = KernelBootTables(
-      encoding: ArchTables(),
+      encoding: encoding,
       adopting: UnsafeMutableRawBufferPointer(
         start: pool, count: Int(storage.tablesEnd - storage.tables)),
       physical: storage.tables &+ toPhysical, usedPages: record.pointee.usedTablePages),
@@ -662,14 +674,24 @@ private func processorThread() -> Never {
   sleepForever()
 }
 
-/// What the kernel starts once it can schedule: the kernel heap and the
-/// thread that owns its quarantine (HeapStage.swift). Nothing beyond the
-/// heap is composed yet, so the thread then publishes the stage and sleeps.
+/// What the kernel starts once it can schedule: the other processors, the
+/// machine-wide optional-feature evidence they bring, memory tagging where
+/// that evidence admits it, the kernel heap and the thread that owns its
+/// quarantine (HeapStage.swift). Nothing beyond the heap is composed yet,
+/// so the thread then publishes the stages and sleeps.
 private func kernelStartupThread() -> Never {
   archUnmaskInterrupts()
   guard let record = bootRecord() else { schedulerFault(7) }
   publishBootStage(record, .scheduled)
   kernelLog(.sched, .info, "startup thread scheduled")
+  // Machine-wide optional-feature evidence exists only once every online
+  // processor has decoded its own registers. The heap is established after
+  // that point so memory tagging, when every processor has it, is on before
+  // the first tagged allocation exists (§14.3).
+  guard archPublishProcessorEvidence(0),
+    startSecondaryProcessors(record),
+    archPrepareMemoryTagging()
+  else { schedulerFault(22) }
   // A kernel that cannot establish its heap, or whose heap does not behave
   // as section 14 states, does not go on.
   let token = archMaskInterrupts()
@@ -691,7 +713,6 @@ private func kernelStartupThread() -> Never {
     if !previousPanicRecorded() { writePastLargeAllocation() }
   #endif
   publishBootStage(record, .heap)
-  guard startSecondaryProcessors(record) else { schedulerFault(22) }
   publishBootStage(record, .processors)
   #if TARWIN_KERNEL_SHOOTDOWN_PROBE
     // Conformance build only (boot-check.sh shootdown): memory of the

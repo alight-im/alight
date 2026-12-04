@@ -147,8 +147,11 @@ What is not composed yet:
   them, fixed x2APIC vectors otherwise — but secondary processors start on
   aarch64 and rv64 alone: on x64 (INIT-SIPI-SIPI, the ACPI wakeup mailbox)
   the kernel still runs on the boot processor alone (IM-039, IM-043).
-- The heap is the quarantine policy on every processor: memory tagging
-  (MTE, §14.3) is not composed. A sleepable allocation
+- On aarch64 the heap is tagged when MTE is machine-wide: processors
+  publish their own feature evidence before the heap exists, every CPU
+  programs the tagged translation controls and synchronous checking, and
+  the allocator draws and stores tags through the architecture port
+  (§14.3). Elsewhere the heap is the quarantine policy. A sleepable allocation
   waits only for the quarantine: page reclamation and jetsam (§13.10) are
   not composed. Every allocation is charged to the kernel's own job: no
   other job exists yet.
@@ -164,4 +167,4 @@ What is not composed yet:
   package's `tarwin_x64_activate_shadow_stack` is not called on the
   kernel's tables yet.
 
-Decisions: IM-011 to IM-043 in `../../../tarwin/docs/decisions.md`.
+Decisions: IM-011 to IM-044 in `../../../tarwin/docs/decisions.md`.

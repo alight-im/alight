@@ -66,8 +66,18 @@ struct KernelMemory: ~Copyable {
   var heap: UInt64 = 0
   var heapEnd: UInt64 = 0
   /// The processor checks memory tags on kernel accesses (§14.3). Set by an
-  /// architecture's startup that enables tagging; none does yet.
+  /// architecture's startup once tagging is enabled on every processor.
   var heapTagging = false
+  #if arch(arm64)
+    /// Machine-wide aarch64 evidence: optional features every online
+    /// processor has, and the narrowest ASID and physical-address widths.
+    var armMachineOptionalFeatures: UInt64 = 0
+    var armMachineASIDBits: UInt64 = 0
+    var armMachinePhysicalAddressBits: UInt64 = 0
+    /// One nonzero 16-bit random-tag-generator seed per processor, drawn
+    /// from the boot entropy before the tagged heap is published.
+    var armHeapTagSeeds = InlineArray<64, UInt64>(repeating: 0)
+  #endif
 }
 
 /// Address space each processor owns in the per-CPU range and bytes of it

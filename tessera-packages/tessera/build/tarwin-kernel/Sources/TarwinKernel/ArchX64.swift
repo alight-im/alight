@@ -531,4 +531,11 @@
   {
     range.pointee.tables.isReachable(address)
   }
+
+  /// Memory tagging is aarch64's FEAT_MTE composition; these architectures
+  /// have no such optional processor feature to publish for it.
+  func archPublishProcessorEvidence(_ index: Int) -> Bool { index >= 0 }
+
+  func archPrepareMemoryTagging() -> Bool { true }
+
 #endif

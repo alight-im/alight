@@ -433,6 +433,8 @@ final class EnumerationTests: XCTestCase {
     XCTAssertEqual(clock.description.name, "RTC")
     XCTAssertEqual(clock.description.properties["acpi.hid"], .string("PNP0B00"))
     XCTAssertEqual(clock.description.properties["power.wakeCapable"], .bool(true))
+    XCTAssertEqual(clock.description.properties["power.wakeSleepState"], .u64(4))
+    XCTAssertEqual(clock.description.properties["acpi.wakeGpe"], .u64(8))
     XCTAssertEqual(clock.parentPath, "\\_SB_.PCI0")
     XCTAssertEqual(
       clock.resources,
@@ -465,6 +467,56 @@ final class EnumerationTests: XCTestCase {
     XCTAssertEqual(ranks("acpi.cid", "PNP0C02"), ["\\_SB_.BOX_.IN__": 2])
     XCTAssertEqual(ranks("acpi.hid", "PNP0A03"), [:])
     XCTAssertEqual(ranks("acpi.hid", "ACME0001"), [:])
+  }
+
+  func testACPIWakeDescriptionCarriesItsGpeSleepStateAndPowerResources() throws {
+    let table = AML.table([
+      AML.scope(
+        "\\_SB_",
+        [
+          AML.powerResource("PWRS", systemLevel: 0, order: 1),
+          AML.device("GPEB", [AML.name("_HID", AML.string("ACPI0006"))]),
+          AML.device(
+            "WAKE",
+            [
+              AML.name("_HID", AML.string("ACME0100")),
+              AML.name(
+                "_PRW",
+                AML.list([
+                  AML.list([AML.path("GPEB"), AML.integer(11)]),
+                  AML.integer(3),
+                  AML.path("PWRS"),
+                ])),
+            ]),
+        ])
+    ])
+    let inventory = try platformInventory(.acpi(definitionBlocks: [table])).get()
+    let device = try XCTUnwrap(inventory.node(at: "\\_SB_.WAKE"))
+    XCTAssertEqual(device.description.properties["power.wakeCapable"], .bool(true))
+    XCTAssertEqual(device.description.properties["power.wakeSleepState"], .u64(3))
+    XCTAssertEqual(device.description.properties["acpi.wakeGpe"], .u64(11))
+    XCTAssertEqual(device.description.properties["acpi.wakeGpeBlock"], .string("\\_SB_.GPEB"))
+    XCTAssertEqual(
+      device.description.properties["acpi.wakePowerResources"], .array([.string("\\_SB_.PWRS")]))
+    XCTAssertEqual(inventory.diagnostics, [])
+  }
+
+  func testAMalformedACPIWakeDescriptionIsReportedNotInterpreted() throws {
+    let table = AML.table([
+      AML.scope(
+        "\\_SB_",
+        [
+          AML.device(
+            "BADW",
+            [AML.name("_HID", AML.string("ACME0101")), AML.name("_PRW", AML.integer(1))])
+        ])
+    ])
+    let inventory = try platformInventory(.acpi(definitionBlocks: [table])).get()
+    let device = try XCTUnwrap(inventory.node(at: "\\_SB_.BADW"))
+    XCTAssertEqual(device.description.properties["power.wakeCapable"], .bool(true))
+    XCTAssertNil(device.description.properties["power.wakeSleepState"])
+    XCTAssertEqual(inventory.diagnostics.map(\.subject), ["\\_SB_.BADW._PRW"])
+    XCTAssertEqual(inventory.diagnostics.first?.error, .type)
   }
 
   func testResourceTemplatesAreDecodedOrRefused() {
@@ -547,6 +599,7 @@ final class EnumerationTests: XCTestCase {
               AML.name("_HID", AML.string("ACME\(1000 + index % 50)")),
               AML.name("_UID", AML.integer(UInt64(index))),
               AML.method("_STA", [AML.return(AML.integer(0x0f))]),
+              AML.name("_PRW", AML.list([AML.integer(UInt64(index % 32)), AML.integer(3)])),
               AML.name("_CRS", AML.buffer([0x86, 0x09, 0x00, 0x01, 0, 0, 0, 0xfe, 0, 0x10, 0, 0, 0x79, 0])),
             ]))
       }

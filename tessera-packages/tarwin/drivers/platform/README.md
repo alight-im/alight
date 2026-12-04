@@ -47,6 +47,15 @@ through the `AMLHost` it is given; `AMLIsolatedHost` refuses every access.
 What could not be evaluated is listed in `PlatformInventory.diagnostics`
 instead of being guessed.
 
+`power.wakeCapable` records that ACPI `_PRW` or a wake interrupt of `_CRS`,
+or a device-tree `wakeup-source`, says the device can wake. A well-formed
+`_PRW` also publishes the facts power management needs:
+`power.wakeSleepState` is the deepest system sleep the device says it wakes
+from, `acpi.wakeGpe` and `acpi.wakeGpeBlock` name the event, and
+`acpi.wakePowerResources` lists power resources by namespace path. A
+malformed `_PRW` is a diagnostic and none of those detail properties is
+invented.
+
 `Load` and `LoadTable` add a definition block while firmware runs, from a
 buffer, a field, an operation region or a table the host holds
 (`AMLHost.table`), and tell firmware whether it loaded. `Load` stores the
