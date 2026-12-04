@@ -188,10 +188,14 @@ final class TRFSJournalReservationBoundaryTests: XCTestCase {
       XCTAssertTrue(committer.commit(head: reference(to: sectorBytes(95), sector: 3)))
       XCTAssertEqual(committer.sectors.highWater, 4)
 
-      // Every data sector is now committed allocation. A further transaction
-      // is NoSpace rather than reuse of anything a snapshot can name.
-      XCTAssertFalse(committer.beginTransaction())
+      // Every data sector is now committed allocation. Opening state for a
+      // zero-append fork remains legal, but allocation itself is NoSpace —
+      // never reuse of anything a snapshot can name.
+      XCTAssertTrue(committer.beginTransaction())
+      sectorBytes(96).withUnsafeBytes { XCTAssertNil(committer.appendSector($0)) }
       XCTAssertEqual(committer.lastFailure, .volumeFull)
+      XCTAssertTrue(committer.commit(head: .empty))
+      XCTAssertEqual(committer.anchor?.firstUnused, 4)
     }
   }
 

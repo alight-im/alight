@@ -57,9 +57,10 @@ QEMU boot establishes the new one.
 `validate-section6.sh` is the one-command matrix for the whole boot section.
 It snapshots the tree once, then runs the bootless kernel and signed-W0
 artifact checks, the boundary boots above, the handoff scenarios, the slot
-scenarios, the soft-reboot probe and the recovery boot-set probe for the selected
-architectures. Its `--only` areas are `composition`, `boot-chain`, `boot-config`, `handoff`,
-`slots`, `soft-reboot` and `recovery`;
+scenarios, the soft-reboot probe, the recovery boot-set probe and the CPU
+bring-up probes for the selected architectures. Its `--only` areas are
+`composition`, `boot-chain`, `boot-config`, `handoff`, `slots`, `soft-reboot`,
+`recovery` and `cpu-bringup`;
 `--print-plan` prints the matrix rows selected without
 starting a machine. Every row ends in `<work>/section6-validation.tsv` as
 `passed`, `failed`, `no-verdict` or `implementation-boundary`. The current
@@ -263,6 +264,23 @@ configuration on its console; the UEFI application has only its generic
 authenticated-set refusal there, so the positive controls, exact try count,
 fallback and protected state are what make the refusal specific. x64 has no
 raw-payload chain and is covered by the UEFI chain.
+
+`cpu-scenarios.sh` runs the architecture owners' bare-metal CPU bring-up
+probes for section 6.7 on one, several or all three architectures:
+
+    bash ./cpu-scenarios.sh <work>                  # all three architectures
+    bash ./cpu-scenarios.sh <work> aarch64 rv64     # a selection
+
+On aarch64 the probe starts CPU 1 through the production PSCI conduit and
+secondary entry, then validates the handoff, MPIDR, stack, PAC keys, SCTLR
+controls and CPU_OFF transition. On rv64 it starts hart 1 through SBI HSM
+into the production secondary entry, exercises its per-hart control and
+shadow-stack state in the kernel IPI protocol, and stops it again. On x64 it
+starts CPU 1 with the package's INIT/SIPI commands and proves the two-CPU
+control plane; the owner probe deliberately uses a harness trampoline because
+the processors it runs on lack supervisor shadow stacks, so that row is
+control-plane evidence and not a claim that the production x64 trampoline
+itself was exercised. The matrix row names that exact limitation.
 
 `soft-reboot.sh` runs the tree's QEMU soft-reboot probe for section 6.4
 rule 3 (and the section 29.3 sequence it depends on) on one, several or all

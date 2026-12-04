@@ -151,4 +151,105 @@ final class QosScaleBenchmarkTests: XCTestCase {
     XCTAssertEqual(completions, iterations)
     checkBatches(batchTimes, batch: batch, "block QoS queue submission")
   }
+
+  /// The production process-ceiling resolution path: one execution report,
+  /// one fixed-table lookup and the enforcement mapping. Occupancy stays at
+  /// thousands of live process projections for the whole run. If resolution
+  /// scanned process history or table capacity, later batches would grow;
+  /// the assertions remain outside the timed loop.
+  func testProcessCeilingResolutionCostDoesNotGrowWithProjectedProcesses() {
+    let projectionCount = 4096
+    let storage = QosCeilingStorage(slotCount: projectionCount, bucketCount: projectionCount)
+    let ceilings = BlockQosProcessCeilings(slots: storage.slots, buckets: storage.buckets)!
+    let context = ModelExecutionContext(report: nil)
+    var threading = BlockQosProcessThreading(context: context, ceilings: ceilings)
+    var processIDs: [UInt64] = []
+    processIDs.reserveCapacity(projectionCount)
+    for index in 0..<projectionCount {
+      // Nonsequential IDs keep this from measuring one convenient bucket or
+      // insertion-order layout. The directory's mixer is part of the path.
+      let process = UInt64(index + 1) &* 1_000_003 &+ 17
+      processIDs.append(process)
+      XCTAssertTrue(
+        threading.apply(ioCeiling: UInt8(truncatingIfNeeded: index % 6), process: process))
+    }
+    XCTAssertEqual(threading.processCount, projectionCount)
+
+    let iterations = 160_000
+    let batch = 20_000
+    var batchTimes: [UInt64] = []
+    var missing = 0
+    var stampRanks = 0
+    var start = Self.nanoseconds()
+    for iteration in 0..<iterations {
+      let process = processIDs[iteration % projectionCount]
+      threading.context.report = BlockQosExecutionReport(
+        effectiveClass: UInt8(truncatingIfNeeded: iteration / 7), process: process)
+      if let report = threading.threadReport() {
+        stampRanks += blockClassRank(
+          IoQos(threadQos: report.effectiveClass, ioCeiling: report.ioCeiling))
+      } else {
+        missing += 1
+      }
+      if (iteration + 1) % batch == 0 {
+        let end = Self.nanoseconds()
+        batchTimes.append(end - start)
+        start = end
+      }
+    }
+    XCTAssertEqual(missing, 0)
+    XCTAssertGreaterThan(stampRanks, 0)
+    checkBatches(batchTimes, batch: batch, "block QoS process-ceiling resolution")
+  }
+
+  /// Lifecycle publication is rarer than submission, but it is still a
+  /// kernel hot path with no right to scan history. Existing projections are
+  /// updated at constant occupancy; removal plus re-admission exercises the
+  /// same fixed bucket links a process replacement takes.
+  func testCeilingPublicationCostDoesNotGrowWithProjectedProcesses() {
+    let projectionCount = 4096
+    let storage = QosCeilingStorage(slotCount: projectionCount, bucketCount: projectionCount)
+    let ceilings = BlockQosProcessCeilings(slots: storage.slots, buckets: storage.buckets)!
+    let context = ModelExecutionContext(report: nil)
+    var threading = BlockQosProcessThreading(context: context, ceilings: ceilings)
+    var processIDs: [UInt64] = []
+    processIDs.reserveCapacity(projectionCount)
+    for index in 0..<projectionCount {
+      let process = UInt64(index + 1) &* 1_000_003 &+ 17
+      processIDs.append(process)
+      XCTAssertTrue(threading.apply(ioCeiling: BlockThreadClass.standard, process: process))
+    }
+
+    let iterations = 160_000
+    let batch = 20_000
+    var batchTimes: [UInt64] = []
+    var failures = 0
+    var start = Self.nanoseconds()
+    for iteration in 0..<iterations {
+      let process = processIDs[iteration % projectionCount]
+      if !threading.apply(
+        ioCeiling: UInt8(truncatingIfNeeded: iteration / 11), process: process)
+      {
+        failures += 1
+      }
+      if iteration % 16 == 0 {
+        // Replace one projection in place at the same occupancy. The pair is
+        // inside the measured operation because exact teardown/admission is
+        // the lifecycle mutation this table exists for.
+        if !threading.remove(process: process)
+          || !threading.apply(ioCeiling: BlockThreadClass.utility, process: process)
+        {
+          failures += 1
+        }
+      }
+      if (iteration + 1) % batch == 0 {
+        let end = Self.nanoseconds()
+        batchTimes.append(end - start)
+        start = end
+      }
+    }
+    XCTAssertEqual(failures, 0)
+    XCTAssertEqual(threading.processCount, projectionCount)
+    checkBatches(batchTimes, batch: batch, "block QoS ceiling publication")
+  }
 }

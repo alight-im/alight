@@ -80,6 +80,9 @@ import Testing
       "#!/bin/bash\nmkdir -p \"$1\"\nprintf '%s\\n' \"${2:-all}\" >\"$1/architecture\"\n",
       at: harness.appendingPathComponent("soft-reboot.sh"))
     try write(
+      "#!/bin/bash\nmkdir -p \"$1\"\nprintf '%s\\n' \"${2:-all}\" >\"$1/architecture\"\n",
+      at: harness.appendingPathComponent("cpu-scenarios.sh"))
+    try write(
       "#!/bin/bash\nmkdir -p \"$1\"\nprintf '%s\\n' \"$2\" >\"$1/architecture\"\n",
       at: harness.appendingPathComponent("check-composition-boundaries.sh"))
     try write(
@@ -341,6 +344,38 @@ import Testing
     #expect(reportRows.count == 1)
     #expect(reportRows[0][3] == "failed")
     #expect(reportRows[0][4].contains("boundary-no-longer-exact"))
+  }
+
+  @Test func cpuBringUpRowsRunTheirArchitectureOwnerProbe() throws {
+    let (script, output, cleanup) = try fixture()
+    defer { try? cleanup() }
+    let result = try run(
+      script: script,
+      arguments: ["--only=cpu-bringup", "x64"],
+      output: output,
+      environment: ["TARWIN_E2E_LIVE_TREE": "1"])
+    #expect(result.status == 0)
+    let report = try String(
+      contentsOf: output.appendingPathComponent("section6-validation.tsv"), encoding: .utf8)
+    let reportRows = rows(report).filter { $0.first?.hasPrefix("#") != true }
+    #expect(reportRows.count == 1)
+    #expect(reportRows[0][0] == "cpu-bringup" && reportRows[0][1] == "probe")
+    #expect(reportRows[0][2] == "x64" && reportRows[0][3] == "passed")
+    #expect(reportRows[0][4].contains("init-sipi-control-plane-not-production-trampoline"))
+    let invocation = try String(
+      contentsOf: output.appendingPathComponent(
+        "steps/cpu-bringup-probe-x64/work/architecture"), encoding: .utf8)
+    #expect(invocation.trimmingCharacters(in: .whitespacesAndNewlines) == "x64")
+
+    let planResult = try run(
+      script: script,
+      arguments: ["--print-plan", "--only=cpu-bringup"],
+      output: output,
+      environment: ["TARWIN_E2E_LIVE_TREE": "1"])
+    #expect(planResult.status == 0)
+    let planned = rows(planResult.output)
+    #expect(planned.count == 3)
+    #expect(planned.allSatisfy { $0[0] == "cpu-bringup" && $0[3] == "run" })
   }
 
   @Test func theSoftRebootProbeBoundaryTracksProductionKernelIntegration() throws {

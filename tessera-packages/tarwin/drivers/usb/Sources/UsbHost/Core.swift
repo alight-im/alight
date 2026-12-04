@@ -18,6 +18,12 @@ struct HubState {
   let superSpeed: Bool
   var children: [UInt8: UInt8] = [:]
   var refused: Set<UInt8> = []
+  /// Downstream ports whose over-current condition is active. Unlike an
+  /// enumeration refusal, this is not latched until unplug: the condition's
+  /// own change bit is the port's recovery report.
+  var overcurrent: Set<UInt8> = []
+  /// How long the hub says one port takes to be good after power is set.
+  let powerOnMicroseconds: UInt64
 }
 
 extension XHCIController {
@@ -87,12 +93,36 @@ extension XHCIController {
       // whatever happens after this read sets a change bit again.
       value = try read32(register) | value & Self.portChanges
     }
-    let connected = value & 1 != 0
-    if let existing = rootSlots[port], !connected || value & 1 << 17 != 0 {
+    var connected = value & 1 != 0
+    let overcurrent = value & 1 << 3 != 0
+    let overcurrentChanged = value & 1 << 20 != 0
+    if let existing = rootSlots[port],
+      !connected || value & 1 << 17 != 0 || overcurrent || overcurrentChanged
+    {
       try detach(existing, &events)
       rootSlots[port] = nil
     }
     if !connected { refusedRootPorts.remove(port) }
+    if overcurrent {
+      // Port power is off while the condition lasts. Do not reset or even
+      // keep a configured device on it: the device that comes back when the
+      // condition clears is a new electrical attachment.
+      let first = !overcurrentRootPorts.contains(port)
+      overcurrentRootPorts.insert(port)
+      if connected, first || value & 1 << 17 != 0 {
+        events.append(.refused(path: [port], .hardware(value, "root port is over-current")))
+      }
+      return
+    }
+    let overcurrentWasActive = overcurrentRootPorts.remove(port) != nil
+    if (overcurrentWasActive || overcurrentChanged), value & 1 << 9 == 0 {
+      // Recovery is the over-current change itself, not a detach/attach
+      // pair. A pulse can be over before the driver services it, so the
+      // latched change bit is enough evidence that power has to be restored.
+      try write32(register, value & Self.portPreserve | 1 << 9)
+      value = try read32(register) | value & Self.portChanges
+      connected = value & 1 != 0
+    }
     if connected, let id = rootSlots[port], let slot = slots[id], slot.suspended {
       // A suspended device signalling resume (USB 2), or one whose link
       // came back on its own (USB 3), woke itself.
@@ -572,7 +602,7 @@ extension XHCIController {
     slot.hub = HubState(
       ports: ports, statusEndpoint: endpoint?.address, statusBytes: Int(ports) / 8 + 1,
       selfPowered: status[0] & 1 != 0, controllerMilliamps: UInt32(descriptor[6]),
-      superSpeed: superSpeed)
+      superSpeed: superSpeed, powerOnMicroseconds: UInt64(descriptor[5]) * 2000)
 
     // The controller routes through hubs by what the slot context says.
     let think = UInt32(descriptor[3] >> 5 & 3)
@@ -610,7 +640,7 @@ extension XHCIController {
     guard let slot = slots[id], var hub = slot.hub else { return }
     do throws(DriverError) {
       for port in 1...hub.ports {
-        let (status, change) = try hubPortStatus(slot, port)
+        var (status, change) = try hubPortStatus(slot, port)
         // Acknowledge every change the hub reports, or its status-change
         // endpoint keeps reporting it: change bits 0 to 4 are features 16
         // to 20; a USB 3 hub adds warm reset, link state and config error.
@@ -623,13 +653,41 @@ extension XHCIController {
             try clearHubFeature(slot, port, feature)
           }
         }
-        let connected = status & 1 != 0
-        if let child = hub.children[port], !connected || change & 1 != 0 {
+        var connected = status & 1 != 0
+        let overcurrent = status & 1 << 3 != 0
+        let overcurrentChanged = change & 1 << 3 != 0
+        if let child = hub.children[port],
+          !connected || change & 1 != 0 || overcurrent || overcurrentChanged
+        {
           slot.hub = hub
           try detach(child, &events)
           hub.children[port] = nil
         }
         if !connected { hub.refused.remove(port) }
+        if overcurrent {
+          // The hub has removed the port's power. As on a root port, the
+          // device returning after the condition clears is electrically new;
+          // the over-current change, not unplugging, is what lets us retry.
+          let first = !hub.overcurrent.contains(port)
+          hub.overcurrent.insert(port)
+          if connected, first || change & 1 != 0 {
+            events.append(
+              .refused(
+                path: slot.path + [port], .hardware(UInt32(status), "hub port is over-current")))
+          }
+          continue
+        }
+        let overcurrentWasActive = hub.overcurrent.remove(port) != nil
+        if overcurrentWasActive || overcurrentChanged {
+          let powerBit: UInt16 = hub.superSpeed ? 1 << 9 : 1 << 8
+          if status & powerBit == 0 {
+            try command(
+              slot, UsbSetup(requestType: 0x23, request: 3, value: 8, index: UInt16(port)))
+            delay.wait(microseconds: hub.powerOnMicroseconds)
+            status = try hubPortStatus(slot, port).status
+            connected = status & 1 != 0
+          }
+        }
         if connected, let id = hub.children[port], let child = slots[id], child.suspended {
           // The hub reports a resume it did not get from the host: the
           // device below signalled remote wakeup.

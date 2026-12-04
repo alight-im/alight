@@ -60,20 +60,20 @@ public struct SerializedLargeMessageProvider<
   public mutating func copyUserWords(
     from address: UInt64, into destination: UnsafeMutableBufferPointer<UInt64>
   ) -> Bool {
-    provider.copyUserWords(from: address, into: destination)
+    unsafe provider.copyUserWords(from: address, into: destination)
   }
 
   public mutating func copyUserWords(
     number: UInt64, from address: UInt64, into destination: UnsafeMutableBufferPointer<UInt64>
   ) -> Bool {
-    provider.copyUserWords(number: number, from: address, into: destination)
+    unsafe provider.copyUserWords(number: number, from: address, into: destination)
   }
 
   @_semantics("tarwin.context.sleepable")
   public mutating func invoke(number: UInt64, words: UnsafeBufferPointer<UInt64>) -> CallResult {
     guard
       let result = serialization.largeMessageSerialized({
-        provider.invoke(number: number, words: words)
+        unsafe provider.invoke(number: number, words: words)
       })
     else { return largeMessageSerializationFailure() }
     return result

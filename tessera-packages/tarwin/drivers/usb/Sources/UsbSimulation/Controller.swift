@@ -51,6 +51,9 @@ public final class SimulatedXHCI: MmioRegisterBackend, UsbDmaMemory, UsbDelay, @
     let usb3: Bool
     var device: SimulatedUsbDevice?
     var power = true, connected = false, enabled = false
+    /// The port power controller's over-current condition. While it is
+    /// active the power bit reads clear and writes cannot bring power back.
+    var overcurrent = false
     var link: UInt32 = 5
     var changes: UInt32 = 0
     var wake: UInt32 = 0
@@ -258,7 +261,7 @@ public final class SimulatedXHCI: MmioRegisterBackend, UsbDmaMemory, UsbDelay, @
     port.enabled = false
     port.link = 7
     if port.usb3 {
-      if port.failsTraining { port.link = 6 } else {
+      if port.overcurrent { port.link = 5 } else if port.failsTraining { port.link = 6 } else {
         port.enabled = true
         port.link = 0
       }
@@ -280,6 +283,22 @@ public final class SimulatedXHCI: MmioRegisterBackend, UsbDmaMemory, UsbDelay, @
   }
   /// Makes a USB 3 port come up with a link that did not train.
   public func setTrainingFails(port number: Int, _ fails: Bool) { ports[number - 1].failsTraining = fails }
+  /// Puts a root port into or out of over-current. The attachment itself is
+  /// not changed: a register model exposes the condition independently, as
+  /// xHCI's status bits do.
+  public func setOvercurrent(port number: Int, _ active: Bool) {
+    let port = ports[number - 1]
+    guard port.overcurrent != active else { return }
+    port.overcurrent = active
+    if active {
+      port.power = false
+      port.enabled = false
+      port.link = 5
+      port.resetDone = nil
+    }
+    change(port, 1 << 20)
+    if port.wake & 1 << 2 != 0, command & 1 == 0 { wakeAsserted = true }
+  }
   /// The timeouts and hardware LPM a root port holds.
   public func portManagement(port number: Int) -> UInt32 { ports[number - 1].management }
   /// The link state a root port reports.
@@ -323,8 +342,9 @@ public final class SimulatedXHCI: MmioRegisterBackend, UsbDmaMemory, UsbDelay, @
       }
     }
     var value: UInt32 = (port.connected ? 1 : 0) | (port.enabled ? 2 : 0) | link << 5
+    if port.overcurrent { value |= 1 << 3 }
     if port.resetDone != nil { value |= 1 << 4 }
-    if port.power { value |= 1 << 9 }
+    if port.power && !port.overcurrent { value |= 1 << 9 }
     if port.enabled, let device = port.device { value |= UInt32(device.speed.rawValue) << 10 }
     return value | port.indicator << 14 | port.changes | port.wake << 25
   }
@@ -336,10 +356,11 @@ public final class SimulatedXHCI: MmioRegisterBackend, UsbDmaMemory, UsbDelay, @
       port.enabled = false
       port.link = port.usb3 ? 4 : 7
     }
-    port.power = value & 1 << 9 != 0
+    port.power = value & 1 << 9 != 0 && !port.overcurrent
     port.indicator = value >> 14 & 3
     port.wake = value >> 25 & 7
     if value & 1 << 4 != 0 || (value & 1 << 31 != 0 && port.usb3) {
+      guard !port.overcurrent else { return }
       port.warm = value & 1 << 31 != 0
       port.enabled = false
       port.resetDone = clock.microseconds + (port.usb3 ? 20_000 : 50_000)
@@ -572,8 +593,8 @@ public final class SimulatedXHCI: MmioRegisterBackend, UsbDmaMemory, UsbDelay, @
   }
   private func connectQuietly(_ port: Port, _ device: SimulatedUsbDevice) {
     port.connected = true
-    port.enabled = port.usb3 && !port.failsTraining
-    port.link = port.usb3 ? (port.failsTraining ? 6 : 0) : 7
+    port.enabled = port.usb3 && !port.failsTraining && !port.overcurrent
+    port.link = port.overcurrent ? 5 : port.usb3 ? (port.failsTraining ? 6 : 0) : 7
     port.changes |= 1 << 17
   }
   /// The controller lost power while the system slept: nothing it held is

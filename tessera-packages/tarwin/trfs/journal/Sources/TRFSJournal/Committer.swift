@@ -81,7 +81,10 @@ public struct TRFSJournalCommitter<M: TRFSJournalMedia> {
   public mutating func beginTransaction() -> Bool {
     guard !fenced else { return fail(.fenced) }
     guard anchor != nil else { return fail(.noRecoveredAnchor) }
-    guard !sectors.full else { return fail(.volumeFull) }
+    // Capacity is an allocation failure, not a reason to forbid opening the
+    // transaction state itself. A fork or other zero-append publication keeps
+    // the high-water mark and remains legal even when no data sector is free;
+    // append and reservation allocation are where NoSpace is diagnosed.
     guard sectors.beginTransaction() else { return fail(.transactionInactive) }
     return true
   }
@@ -113,6 +116,31 @@ public struct TRFSJournalCommitter<M: TRFSJournalMedia> {
       return nil
     }
     return sector
+  }
+
+  /// Rewrite one sector that this same open transaction has already appended.
+  /// This exists for copy-on-write index nodes: a node written by the active
+  /// transaction is in no snapshot, so the transaction may revise it in place
+  /// before the publication flush. The admission proof is narrower than a
+  /// generic write — the sector must already be inside this transaction's
+  /// contiguous append run — which keeps committed sectors and holes outside
+  /// the rule. As with append, an uncertain write abandons the whole
+  /// transaction rather than letting a later anchor name doubtful bytes.
+  @discardableResult
+  public mutating func rewriteTransactionSector(
+    _ sector: UInt64, from bytes: UnsafeRawBufferPointer
+  ) -> Bool {
+    guard !fenced else { return fail(.fenced) }
+    guard bytes.count == TRFSJournalAnchors.sectorBytes, bytes.baseAddress != nil else {
+      return fail(.invalidInput)
+    }
+    guard sectors.transactionActive else { return fail(.transactionInactive) }
+    guard sectors.admitsTransactionWrite(sector) else { return fail(.invalidInput) }
+    guard media.writeSector(sector, from: bytes) else {
+      sectors.abandonTransaction()
+      return fail(.media)
+    }
+    return true
   }
 
   /// Reserve mutable extent sectors in the open transaction's append run. The

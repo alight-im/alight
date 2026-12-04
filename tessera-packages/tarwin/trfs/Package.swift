@@ -18,6 +18,7 @@ let package = Package(
     .package(path: "../tarwin-ipc"), .package(path: "../tarwin-mm"),
     .package(path: "../tarwin-device"), .package(path: "../tarwin-object"),
     .package(path: "../tarwin-syscall"), .package(path: "../tarwin-block"),
+    .package(name: "TarwinBlockQos", path: "../tarwin-block/qos"),
     .package(path: "../tarwin-security"),
   ],
   targets: [
@@ -68,6 +69,7 @@ let package = Package(
       dependencies: [
         "TRFS", .product(name: "TarwinBlock", package: "tarwin-block"),
         .product(name: "TarwinBlockWire", package: "tarwin-block"),
+        .product(name: "TarwinBlockQos", package: "TarwinBlockQos"),
         .product(name: "TarwinIPC", package: "tarwin-ipc"),
       ]),
     .testTarget(
@@ -75,6 +77,7 @@ let package = Package(
       dependencies: [
         "TRFSBlock", "TRFS", .product(name: "TarwinBlock", package: "tarwin-block"),
         .product(name: "TarwinBlockWire", package: "tarwin-block"),
+        .product(name: "TarwinBlockQos", package: "TarwinBlockQos"),
         .product(name: "TarwinIPC", package: "tarwin-ipc"),
       ], path: "tests/TRFSBlockTests"),
     .testTarget(
