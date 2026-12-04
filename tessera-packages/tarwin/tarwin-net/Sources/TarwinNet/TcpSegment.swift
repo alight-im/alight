@@ -222,3 +222,72 @@ public func parseTcpSegment(_ b: PacketBytes, checksumValidated: Bool = false) -
     flags: flags, window: UInt16(word(b, ip + 14)), options: opt,
     payload: PacketRange(offset: ip + header, count: end - ip - header), ecn: ecn, ae: ae)
 }
+
+/// A segment as a connection takes it: the parsed segment with the packet it
+/// was parsed from, so the payload and the bodies of its options are read
+/// where they arrived. A view like `PacketBytes`: whoever made it keeps the
+/// packet alive and unchanged while it is in use.
+public struct TcpArrival {
+  public let segment: TcpWireSegment
+  /// The payload, where it lies in the packet.
+  public let payload: PacketBytes
+  /// How many wire segments this one stands for: more than one only for a
+  /// receive-coalesced train (§21.4), which is acknowledged as the run of
+  /// segments the peer sent.
+  public var coalescedSegments: Int
+  private let packet: PacketBytes
+
+  /// Nil when `segment` names bytes outside `packet`, which a segment parsed
+  /// from another packet does.
+  public init?(_ segment: TcpWireSegment, of packet: PacketBytes, coalescedSegments: Int = 1) {
+    guard let payload = packet.slice(segment.payload.offset, segment.payload.count) else {
+      return nil
+    }
+    var index = 0
+    while index < segment.options.multipathCount {
+      let body = segment.options.multipathOption(index).body
+      guard packet.slice(body.offset, body.count) != nil else { return nil }
+      index += 1
+    }
+    if let cookie = segment.options.fastOpenCookie {
+      guard packet.slice(cookie.offset, cookie.count) != nil else { return nil }
+    }
+    self.segment = segment
+    self.packet = packet
+    self.payload = payload
+    self.coalescedSegments = coalescedSegments
+  }
+
+  public var sequence: UInt32 { segment.sequence }
+  public var ack: UInt32 { segment.ack }
+  public var flags: UInt8 { segment.flags }
+  public var window: UInt16 { segment.window }
+  public var options: TcpWireOptions { segment.options }
+  public var ecn: IpEcn { segment.ecn }
+  public var ae: Bool { segment.ae }
+
+  /// The body of multipath option `index`, from its subtype octet on.
+  public func multipathBody(_ index: Int) -> PacketBytes {
+    let body = segment.options.multipathOption(index).body
+    // Invariant: `init` proved every body lies inside the packet.
+    return packet.slice(body.offset, body.count)!
+  }
+
+  /// The body of the first multipath option of `subtype`; nil when the
+  /// segment carries none.
+  public func multipath(_ subtype: UInt8) -> PacketBytes? {
+    var index = 0
+    while index < segment.options.multipathCount {
+      if segment.options.multipathOption(index).subtype == subtype { return multipathBody(index) }
+      index += 1
+    }
+    return nil
+  }
+
+  /// The Fast Open cookie the segment carries, if any.
+  public var fastOpenCookie: PacketBytes? {
+    guard let cookie = segment.options.fastOpenCookie else { return nil }
+    // Invariant: `init` proved the cookie lies inside the packet.
+    return packet.slice(cookie.offset, cookie.count)!
+  }
+}

@@ -73,6 +73,7 @@ public let COMPRESSION_STREAM_FINALIZE = compression_stream_flags(rawValue: 1)
 
 /// Returns the scratch space needed to encode with `algorithm`: the platform's size for every value
 /// its encoder accepts (each zlib, LZ24 or LZRAVEN level shares its family's size), 0 otherwise.
+@discardableResult
 public func compression_encode_scratch_buffer_size(_ algorithm: compression_algorithm) -> Int {
     switch algorithm.rawValue {
     case 0x100, 0x101, 0xC00: return 32_768
@@ -98,6 +99,7 @@ public func compression_encode_scratch_buffer_size(_ algorithm: compression_algo
 /// Returns the scratch space needed to decode with `algorithm`: the platform's size for every value
 /// its decoder takes a scratch buffer for, 0 otherwise. KCompression's decoders allocate their own
 /// working memory and ignore the scratch buffer.
+@discardableResult
 public func compression_decode_scratch_buffer_size(_ algorithm: compression_algorithm) -> Int {
     switch algorithm.rawValue {
     case 0x200...0x209, 0x500...0x509: return 131_072
@@ -210,6 +212,7 @@ private func encodeWrappedZlib(
 }
 
 /// Compresses a complete source buffer into `dst_buffer`, returning the number of bytes written or zero on failure.
+@discardableResult
 public func compression_encode_buffer(
     _ dst_buffer: UnsafeMutablePointer<UInt8>, _ dst_size: Int,
     _ src_buffer: UnsafePointer<UInt8>, _ src_size: Int,
@@ -295,6 +298,7 @@ public func compression_encode_buffer(
 }
 
 /// Decompresses a complete source buffer into `dst_buffer`, returning the number of bytes written or zero on failure.
+@discardableResult
 public func compression_decode_buffer(
     _ dst_buffer: UnsafeMutablePointer<UInt8>, _ dst_size: Int,
     _ src_buffer: UnsafePointer<UInt8>, _ src_size: Int,
@@ -518,6 +522,7 @@ private func writeStreamStateHeaderPreservingSize(
 }
 
 /// Initializes a compression stream for encoding or decoding.
+@discardableResult
 public func compression_stream_init(
     _ stream: UnsafeMutablePointer<compression_stream>, _ operation: compression_stream_operation,
     _ algorithm: compression_algorithm
@@ -538,6 +543,7 @@ public func compression_stream_init(
 }
 
 /// Initializes a compression stream inside caller-provided state memory.
+@discardableResult
 public func compression_stream_init_with_state_buffer(
     _ stream: UnsafeMutablePointer<compression_stream>, _ operation: compression_stream_operation,
     _ algorithm: compression_algorithm, _ stateBuffer: UnsafeMutableRawPointer, _ stateSize: Int
@@ -555,6 +561,7 @@ public func compression_stream_init_with_state_buffer(
 }
 
 /// Reinitializes a compression stream so its state memory can be reused for a new operation.
+@discardableResult
 public func compression_stream_reinit(
     _ stream: UnsafeMutablePointer<compression_stream>, _ operation: compression_stream_operation,
     _ algorithm: compression_algorithm
@@ -584,6 +591,7 @@ public func compression_stream_reinit(
 }
 
 /// Returns the size of the state memory backing an initialized stream, or zero when the algorithm does not record one.
+@discardableResult
 public func compression_stream_get_state_size(_ stream: UnsafeMutablePointer<compression_stream>) -> Int {
     guard let state = stream.pointee.state else { return 0 }
     let algorithm = state.advanced(by: 4).load(as: UInt32.self)
@@ -596,6 +604,7 @@ public func compression_stream_get_state_size(_ stream: UnsafeMutablePointer<com
 }
 
 /// Returns the state memory size required to encode with `algorithm`, or zero when unsupported.
+@discardableResult
 public func compression_stream_get_encode_state_size(_ algorithm: compression_algorithm) -> Int {
     switch algorithm.rawValue {
     case 0x100: return 295_228
@@ -609,6 +618,7 @@ public func compression_stream_get_encode_state_size(_ algorithm: compression_al
 }
 
 /// Returns the state memory size required to decode with `algorithm`, or zero when unsupported.
+@discardableResult
 public func compression_stream_get_decode_state_size(_ algorithm: compression_algorithm) -> Int {
     switch algorithm.rawValue {
     case 0x100: return 295_228
@@ -620,6 +630,7 @@ public func compression_stream_get_decode_state_size(_ algorithm: compression_al
 }
 
 /// Reports whether the memory at `state` carries a valid stream state header.
+@discardableResult
 public func compression_stream_is_state_valid(_ state: UnsafeRawPointer?) -> Int32 {
     guard let state else { return 0 }
     let operation = state.load(as: UInt32.self)
@@ -629,6 +640,7 @@ public func compression_stream_is_state_valid(_ state: UnsafeRawPointer?) -> Int
 }
 
 /// Identifies the compression algorithm of a compressed stream from its leading bytes.
+@discardableResult
 public func compression_stream_identify_algorithm(_ data: UnsafePointer<UInt8>) -> compression_algorithm {
     let first = UnsafeRawPointer(data).load(as: UInt32.self)
     // LZFSE block magics: bvx$, bvx-, bvx1, bvx2, bvxn.
@@ -663,6 +675,7 @@ public func compression_stream_identify_algorithm(_ data: UnsafePointer<UInt8>) 
 /// Like the platform, a call that returns `COMPRESSION_STATUS_OK` without moving either the source
 /// or the destination pointer reports `COMPRESSION_STATUS_ERROR` instead when it carries
 /// `COMPRESSION_STREAM_FINALIZE`: the stream can make no further progress.
+@discardableResult
 public func compression_stream_process(_ stream: UnsafeMutablePointer<compression_stream>, _ flags: Int32) -> compression_status {
     let sourceBefore = stream.pointee.src_ptr
     let destinationBefore = stream.pointee.dst_ptr
@@ -931,6 +944,7 @@ func compressionStreamReadUndefinedPlatformMemory(_ stream: UnsafeMutablePointer
 }
 
 /// Releases a compression stream's state.
+@discardableResult
 public func compression_stream_destroy(_ stream: UnsafeMutablePointer<compression_stream>) -> compression_status {
     guard let opaque = stream.pointee.state else { return COMPRESSION_STATUS_ERROR }
     let address = UInt(bitPattern: opaque)

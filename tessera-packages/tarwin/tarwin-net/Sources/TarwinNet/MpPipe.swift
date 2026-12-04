@@ -608,8 +608,8 @@ public struct MpPipe {
       let payloadLength = max(0, Int(event.length) - (event.fin ? 1 : 0))
       var bytes: [UInt8] = []
       if payloadLength > 0 {
-        _ = connection.read(upTo: payloadLength) { slice in
-          bytes.append(contentsOf: slice)
+        _ = connection.read(upTo: payloadLength) { (piece: PacketBytes) in
+          bytes.append(contentsOf: piece.base)
           return true
         }
       }

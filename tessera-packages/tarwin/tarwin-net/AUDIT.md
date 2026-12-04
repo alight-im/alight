@@ -436,8 +436,10 @@ session and the sources it holds are converted structures it reaches
 through growing wrappers; it writes each segment, options and all,
 through the converted writers (NET-068), and its sending path takes
 payload and hands segments on as views, reading the rings in place
-(NET-069); what it receives, the Fast Open cookie, the answer to a crossed
-SYN and the events it drains for its session are still arrays), the MPTCP pipe, the Ethernet link and the endpoint
+(NET-069), and it takes each segment as a view of its packet and shows
+readers the receive ring in place (NET-070); the Fast Open cookie, the
+crossed SYN and its answer and the events it drains for its session are
+still arrays), the MPTCP pipe, the Ethernet link and the endpoint
 mailboxes (they hold received messages and packets to send through the
 converted rings; the mailbox classes themselves, which own and grow the
 rings' storage, are not converted).
