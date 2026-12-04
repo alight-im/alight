@@ -1,5 +1,6 @@
 import Synchronization
 import TRFS
+import TarwinFsWire
 import TarwinCallKernel
 import TarwinIPC
 import TarwinIoCompletion
