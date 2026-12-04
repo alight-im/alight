@@ -1,5 +1,6 @@
 import TarwinABI
 import TarwinObject
+import TarwinSched
 import TarwinSyscall
 
 /// Kernel boundary for timer calls. The implementation owns timer object
@@ -29,6 +30,14 @@ public protocol TimerCaller {
   ) -> R
   /// tessera.power.wake, intersected with the job ceiling.
   var wakeEntitled: Bool { get }
+  /// The calling thread's scheduling class (the numbering of `SchedClass`),
+  /// for the slack cap of section 17.2 rule 1; nil where no class is known,
+  /// which leaves a stated slack as it is.
+  var callerSchedulingClass: UInt8? { get }
+}
+
+extension TimerCaller {
+  public var callerSchedulingClass: UInt8? { nil }
 }
 
 private enum CancelOutcome { case invalidHandle, wrongType, denied, cancelled, idle }
@@ -115,10 +124,24 @@ public struct TimerCalls<C: TimerCaller>: CallProvider {
       // Only the Wake flag exists; period zero would fire unboundedly often.
       guard options & ~1 == 0, !periodic || slackOrPeriod != 0 else { return timerError(1) }
       let wakeEntitled = context.wakeEntitled
+      let schedulingClass = context.callerSchedulingClass
       let arm = context.withTimers(source: words[0]) { process, table, timers, ports, now in
-        timers.arm(
+        // Section 17.2 rule 1: the thread's class caps the slack a timer of
+        // its may carry ("up to 1 ms for UserInteractive" and so on). A
+        // stated slack is permission, so the cap never widens it, and a
+        // caller that states none of its own precision need (slack 0) keeps
+        // precise timing whatever its class. The interval a periodic timer
+        // measures is its period; a one-shot measures arming to deadline.
+        var effective = slack
+        if let schedulingClass {
+          let period = periodic ? slackOrPeriod : 0
+          let interval = periodic ? period : (first > now ? first - now : 0)
+          let cap = timerTolerance(forSchedulingClass: schedulingClass).limit(interval: interval)
+          effective = min(slack, cap)
+        }
+        return timers.arm(
           process: process, source: words[0], first: first,
-          period: periodic ? slackOrPeriod : 0, slack: slack,
+          period: periodic ? slackOrPeriod : 0, slack: effective,
           wake: options & 1 != 0, wakeEntitled: wakeEntitled,
           destination: destination, key: key,
           table: table, at: now, ports: &ports)

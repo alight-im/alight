@@ -188,6 +188,50 @@ final class BaselineFeatureSetTests: XCTestCase {
     XCTAssertEqual(short, [UInt8](repeating: 0xA5, count: capacity - 1))
   }
 
+  func testAdmittedX64FeatureSetCoversAMXOnlyWithCompleteClosureEvidence() {
+    let baselineCapacity = admittedCPUFeatureSetByteCount(
+      machine: ElfMachine.x64, commonOptionalFeatures: 0)
+    var baselineBytes = [UInt8](repeating: 0, count: baselineCapacity)
+    XCTAssertEqual(baselineBytes.withUnsafeMutableBytes {
+      writeAdmittedCPUFeatureSet(
+        machine: ElfMachine.x64, commonOptionalFeatures: 0, into: $0)
+    }, baselineCapacity)
+
+    let bits = X64BootOptionalFeatureBit.amxClosure
+    let capacity = admittedCPUFeatureSetByteCount(
+      machine: ElfMachine.x64, commonOptionalFeatures: bits)
+    XCTAssertGreaterThan(capacity, baselineCapacity)
+    var bytes = [UInt8](repeating: 0xA5, count: capacity)
+    let written = bytes.withUnsafeMutableBytes {
+      writeAdmittedCPUFeatureSet(
+        machine: ElfMachine.x64, commonOptionalFeatures: bits, into: $0)
+    }
+    XCTAssertEqual(written, capacity)
+    let amx = (x64Features
+      + "amx_bf16 amx_int8 amx_tile".split(separator: " ").map(String.init))
+      .sorted()
+    XCTAssertEqual(bytes, featureSetBytes(amx))
+
+    targetNote("x64.v3+amx", amx, 2).withUnsafeBytes { note in
+      bytes.withUnsafeBytes { trusted in
+        XCTAssertTrue(targetFeatureSetIsSupported(note, machine: ElfMachine.x64, trustedFeatures: trusted))
+      }
+      baselineBytes.withUnsafeBytes { trusted in
+        XCTAssertFalse(targetFeatureSetIsSupported(note, machine: ElfMachine.x64, trustedFeatures: trusted))
+      }
+    }
+
+    // AMX evidence does not manufacture the independent AVX-512 closure.
+    let v4 = (x64Features
+      + "avx512bw avx512cd avx512dq avx512f avx512vl".split(separator: " ").map(String.init))
+      .sorted()
+    targetNote("x64.v4", v4, 4).withUnsafeBytes { note in
+      bytes.withUnsafeBytes { trusted in
+        XCTAssertFalse(targetFeatureSetIsSupported(note, machine: ElfMachine.x64, trustedFeatures: trusted))
+      }
+    }
+  }
+
   func testWriterPreflightsOutputAndRejectsUnknownMachines() {
     XCTAssertEqual(baselineCPUFeatureSetByteCount(0), 0)
     var byte = [UInt8(0xA5)]

@@ -18,7 +18,11 @@ composed kernel for the tarboot chains); unselected boots do not run.
 `TARWIN_E2E_UEFI_SECONDS` a boot of tarboot's UEFI application (default 600)
 and
 `TARWIN_E2E_KERNEL_SECONDS` how long the composed kernel is given to publish
-its last stage (default 20).
+its last stage (default 20). On an x64 machine that offers KVM, the x64
+kernel entries and tarboot's x64 UEFI chains default to the host processor
+through it (`BOOT_X64_CPU` overrides the first; `GUEST_CPU` or
+`TARWIN_E2E_ACCEL` the second), since QEMU's emulated x64 processors cannot
+meet section 5.1.
 
 `run.sh` fails when a boot stops anywhere other than its recorded boundary:
 earlier is a regression, later means the record is out of date and is

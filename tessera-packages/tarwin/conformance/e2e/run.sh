@@ -520,7 +520,14 @@ tarboot_uefi() {  # <architecture> <configuration>
     # Firmware's own start and its reads of the boot set take most of a boot
     # here; the machine is ended as soon as the boot's outcome is known.
     local code vars base bytes seconds=${TARWIN_E2E_UEFI_SECONDS:-600}
-    local -a secure=()
+    local -a secure=() acceleration=()
+    # The same processor choice as the direct x64 kernel entries (below):
+    # where this machine is x64 and offers KVM, the chain runs on its host
+    # processor instead of a QEMU-invented one that cannot meet section 5.1.
+    # GUEST_CPU and TARWIN_E2E_ACCEL stay the operator's override.
+    if [[ $arch == x64 && ${x64_kvm:-0} == 1 && -z ${GUEST_CPU:-} && -z ${TARWIN_E2E_ACCEL:-} ]]; then
+        acceleration=("GUEST_CPU=host" "TARWIN_E2E_ACCEL=kvm")
+    fi
     # The runner's machine: `virt` with 16 GiB of memory at 1 GiB, or `q35`
     # with 16 GiB below and above its 32-bit hole, which ends at 4 GiB.
     case "$arch" in
@@ -574,7 +581,7 @@ tarboot_uefi() {  # <architecture> <configuration>
     run env PATH="$bin:$PATH" TARBOOT_ARCH="$arch" EMBEDDED_SWIFTC="$swiftc" \
         QEMU="$here/observed-qemu.sh" TARWIN_E2E_QEMU="$qemu" \
         TARWIN_E2E_MONITOR="$directory/monitor" EDK2_CODE="$code" EDK2_VARS="$vars" \
-        ${secure[@]+"${secure[@]}"} \
+        ${secure[@]+"${secure[@]}"} ${acceleration[@]+"${acceleration[@]}"} \
         sh "$directory/tree/tarboot/uefi/qemu/run.sh" "$directory/root.der" "$directory" \
         "$directory/esp/BOOT-A.TIR" "$directory/esp/BOOT-A.SIG" -- "$seconds" \
         >"$directory/runner.log" 2>&1 &
@@ -634,10 +641,13 @@ for arch in "${architectures[@]}"; do
             # QEMU's emulated x64 processors lack the speculation controls
             # section 5.1 mandates; on an x64 machine that offers KVM, boot
             # the host processor through it instead. BOOT_X64_CPU stays the
-            # operator's override.
+            # operator's override. The tarboot chains read x64_kvm rather than
+            # parsing BOOT_X64_CPU's command-line words back apart.
+            x64_kvm=0
             if [[ -z ${BOOT_X64_CPU:-} && $(uname -m) == x86_64 && -w /dev/kvm ]]; then
                 BOOT_X64_CPU="-accel kvm -cpu host"
                 export BOOT_X64_CPU
+                x64_kvm=1
             fi;;
         rv64) system=riscv64;;
     esac
