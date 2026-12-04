@@ -311,11 +311,11 @@ public struct MpPipe {
   /// Adopt TFO data outside DSS space and reserve any unacknowledged SYN
   /// suffix as the first mapping before session writes can be scheduled.
   mutating func adoptFastOpen(subflow id: UInt64, connection: inout TcpConnection) -> Bool {
-    if let flight = connection.fastOpenMappingCandidate {
+    if let unacknowledged = connection.fastOpenMappingPayload {
       var next = scheduler
-      guard next.write(flight.payload),
-        let (mapping, payload) = next.assignment(subflow: id, limit: flight.payload.count),
-        payload.count == flight.payload.count, connection.bindFastOpenMapping(dsn: mapping.dsn)
+      guard next.write(unacknowledged),
+        let (mapping, payload) = next.assignment(subflow: id, limit: unacknowledged.count),
+        payload.count == unacknowledged.count, connection.bindFastOpenMapping(dsn: mapping.dsn)
       else { return false }
       scheduler = next
     }
@@ -336,8 +336,9 @@ public struct MpPipe {
   /// Start option R if needed and attempt its reset on this subflow.
   /// Failure leaves the reset pending for the next service cycle.
   @discardableResult
+  @_disfavoredOverload
   public mutating func fastclose(
-    subflow id: UInt64, connection: inout TcpConnection, emit: ([UInt8]) -> Bool
+    subflow id: UInt64, connection: inout TcpConnection, emit: (TcpEmission) -> Bool
   ) -> Bool {
     guard hasSubflow(id) else { return false }
     if !fastClosed { _ = beginFastClose() }
@@ -371,9 +372,10 @@ public struct MpPipe {
   /// mapping first, then writes exactly the assigned slice — the contract
   /// the connection's external mode depends on. Returns bytes moved.
   @discardableResult
+  @_disfavoredOverload
   public mutating func service(
     subflow id: UInt64, connection: inout TcpConnection, at now: UInt64,
-    limit: Int, emit: ([UInt8]) -> Bool
+    limit: Int, emit: (TcpEmission) -> Bool
   ) -> Int {
     if outboundFastCloseResets.contains(id) {
       _ = fastclose(subflow: id, connection: &connection, emit: emit)
@@ -482,7 +484,10 @@ public struct MpPipe {
       }
     }
     if let echo = addressEchoes.first {
-      guard connection.sendMultipathControl(body: echo, at: now, emit: emit) else { return 0 }
+      let sent = echo.withPacketBytes {
+        connection.sendMultipathControl(body: $0, at: now, emit: emit)
+      }
+      guard sent else { return 0 }
       addressEchoes.removeFirst()
       return 0
     }
@@ -539,7 +544,7 @@ public struct MpPipe {
     guard connection.writableBytes >= chunk.payload.count
       || (chunk.payload.count == 1 && connection.canQueuePersistByte)
     else { return 0 }
-    let written = connection.write(chunk.payload[...], at: now, emit: emit)
+    let written = chunk.payload.withPacketBytes { connection.write($0, at: now, emit: emit) }
     if written == chunk.payload.count {
       pending.removeValue(forKey: id)
       if initialSubflow == id, !connection.needsInitialCapableData {

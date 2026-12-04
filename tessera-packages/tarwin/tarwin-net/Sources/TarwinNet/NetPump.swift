@@ -557,23 +557,30 @@ public final class NetPump {
   /// if ALL emission routes through the paced closures built on this —
   /// connect, write, finish and pump alike — so composition never hands a
   /// connection a bare emit closure.
-  private func egressContext(_ id: UInt64) -> (
-    flow: UInt64, background: Bool, tcpSegmentSize: TcpTransmitMetadata?
-  )? {
-    guard let facts = table.withConnection(id, { conn in
-      (tuple: TcpTuple(path: conn.path), metadata: conn.tcpTransmitMetadata)
-    }) else { return nil }
-    return (
-      flow(of: facts.tuple), background.contains(id), facts.metadata
-    )
+  private func egressContext(_ id: UInt64) -> (flow: UInt64, background: Bool)? {
+    guard let tuple = table.withConnection(id, { TcpTuple(path: $0.path) }) else { return nil }
+    return (flow(of: tuple), background.contains(id))
+  }
+
+  /// Publish one segment of a connection with what the connection said of
+  /// it: the train it is for the interface to cut and the source range
+  /// that follows its headers.
+  private func emitPacket(
+    _ id: UInt64, _ now: UInt64, _ flow: UInt64, _ isBackground: Bool, _ segment: TcpEmission,
+    _ publish: (NetEgress) -> Bool
+  ) -> Bool {
+    emitPacket(
+      id, now, flow, isBackground, packetCopy(segment.wire), publish,
+      segmentBytes: segment.segmentBytes, reference: segment.reference,
+      referenceChecksumPartial: segment.referenceChecksumPartial)
   }
 
   private func emitPacket(
     _ id: UInt64, _ now: UInt64, _ flow: UInt64, _ isBackground: Bool, _ bytes: [UInt8],
-    _ publish: (NetEgress) -> Bool, tcpSegmentSize: TcpTransmitMetadata? = nil
+    _ publish: (NetEgress) -> Bool, segmentBytes: Int = 0, reference: TcpReference? = nil,
+    referenceChecksumPartial: Bool = false
   ) -> Bool {
-    let requestedSegmentSize = UInt32(tcpSegmentSize?.segmentBytes ?? 0)
-    let reference = tcpSegmentSize?.reference
+    let requestedSegmentSize = UInt32(segmentBytes)
     let frameBytes = bytes.count + (reference?.count ?? 0)
     let wireBytes = tcpSegmentationWireBytes(
       bytes, segmentSize: Int(requestedSegmentSize), referencedBytes: reference?.count ?? 0)
@@ -587,7 +594,7 @@ public final class NetPump {
         connection: id, bytes: bytes, notBefore: notBefore, flow: flow,
         background: isBackground,
         tcpSegmentSize: segmentSize, payloadReference: reference,
-        referenceChecksumPartial: tcpSegmentSize?.referenceChecksumPartial ?? false))
+        referenceChecksumPartial: referenceChecksumPartial))
   }
 
   /// Pump one connection, tagging every emitted packet with departure-time
@@ -601,16 +608,16 @@ public final class NetPump {
       box.pipe.hasPendingControl(binding.subflow)
     {
       _ = table.withConnection(id) { conn in
-        box.pipe.service(subflow: binding.subflow, connection: &conn, at: now, limit: 0) { bytes in
-          self.emitPacket(id, now, ctx.flow, ctx.background, bytes, publish, tcpSegmentSize: ctx.tcpSegmentSize)
+        box.pipe.service(subflow: binding.subflow, connection: &conn, at: now, limit: 0) { (segment: TcpEmission) in
+          self.emitPacket(id, now, ctx.flow, ctx.background, segment, publish)
         }
       }
       rearm(id)
       return !box.pipe.hasPendingControl(binding.subflow)
     }
     let progressed = table.withConnection(id) { conn in
-      conn.pump(at: now) { bytes in
-        self.emitPacket(id, now, ctx.flow, ctx.background, bytes, publish, tcpSegmentSize: ctx.tcpSegmentSize)
+      conn.pump(at: now) { (segment: TcpEmission) in
+        self.emitPacket(id, now, ctx.flow, ctx.background, segment, publish)
       }
     } ?? false
     rearm(id)
@@ -642,8 +649,10 @@ public final class NetPump {
     }
     defer { rearm(id) }
     let connected = table.withConnection(id) { conn in
-      conn.connect(at: now, fastOpen: fastOpen, data: data) { bytes in
-        self.emitPacket(id, now, ctx.flow, ctx.background, bytes, publish, tcpSegmentSize: ctx.tcpSegmentSize)
+      data.withPacketBytes { held in
+        conn.connect(at: now, fastOpen: fastOpen, data: held) { (segment: TcpEmission) in
+          self.emitPacket(id, now, ctx.flow, ctx.background, segment, publish)
+        }
       }
     } ?? false
     if connected { pendingJoinSessions.removeValue(forKey: id) }
@@ -658,8 +667,10 @@ public final class NetPump {
     guard let ctx = egressContext(id) else { return 0 }
     defer { rearm(id) }
     return table.withConnection(id) { conn in
-      conn.writeBuffered(bytes, at: now, drain: drain) { wire in
-        self.emitPacket(id, now, ctx.flow, ctx.background, wire, publish, tcpSegmentSize: ctx.tcpSegmentSize)
+      bytes.withPacketBytes { held in
+        conn.writeBuffered(held, at: now, drain: drain) { (segment: TcpEmission) in
+          self.emitPacket(id, now, ctx.flow, ctx.background, segment, publish)
+        }
       }
     } ?? 0
   }
@@ -675,8 +686,8 @@ public final class NetPump {
     guard connectionSession[id] == nil, let ctx = egressContext(id) else { return false }
     defer { rearm(id) }
     return table.withConnection(id) { conn in
-      conn.writeReferenced(range, sink: sink, at: now) { wire in
-        self.emitPacket(id, now, ctx.flow, ctx.background, wire, publish, tcpSegmentSize: ctx.tcpSegmentSize)
+      conn.writeReferenced(range, sink: sink, at: now) { (segment: TcpEmission) in
+        self.emitPacket(id, now, ctx.flow, ctx.background, segment, publish)
       }
     } ?? false
   }
@@ -693,8 +704,8 @@ public final class NetPump {
     guard let ctx = egressContext(id) else { return false }
     defer { rearm(id) }
     return table.withConnection(id) { conn in
-      conn.finish(at: now) { bytes in
-        self.emitPacket(id, now, ctx.flow, ctx.background, bytes, publish, tcpSegmentSize: ctx.tcpSegmentSize)
+      conn.finish(at: now) { (segment: TcpEmission) in
+        self.emitPacket(id, now, ctx.flow, ctx.background, segment, publish)
       }
     } ?? false
   }
@@ -708,8 +719,8 @@ public final class NetPump {
     defer { rearm(id) }
     return table.withConnection(id) { conn in
       conn.shutdown(.write)
-      return conn.pump(at: now) { bytes in
-        self.emitPacket(id, now, ctx.flow, ctx.background, bytes, publish, tcpSegmentSize: ctx.tcpSegmentSize)
+      return conn.pump(at: now) { (segment: TcpEmission) in
+        self.emitPacket(id, now, ctx.flow, ctx.background, segment, publish)
       }
     } ?? false
   }
@@ -722,8 +733,8 @@ public final class NetPump {
     guard let ctx = egressContext(id) else { return false }
     defer { rearm(id) }
     return table.withConnection(id) { conn in
-      conn.pump(at: now) { bytes in
-        self.emitPacket(id, now, ctx.flow, ctx.background, bytes, publish, tcpSegmentSize: ctx.tcpSegmentSize)
+      conn.pump(at: now) { (segment: TcpEmission) in
+        self.emitPacket(id, now, ctx.flow, ctx.background, segment, publish)
       }
     } ?? false
   }
@@ -735,8 +746,8 @@ public final class NetPump {
     guard let ctx = egressContext(id) else { return false }
     defer { rearm(id) }
     return table.withConnection(id) { conn in
-      conn.reset(at: now) { bytes in
-        self.emitPacket(id, now, ctx.flow, ctx.background, bytes, publish, tcpSegmentSize: ctx.tcpSegmentSize)
+      conn.reset(at: now) { (segment: TcpEmission) in
+        self.emitPacket(id, now, ctx.flow, ctx.background, segment, publish)
       }
     } ?? false
   }
@@ -1010,8 +1021,8 @@ public final class NetPump {
       // loop. Zero means corked or finished — never spin.
       while true {
         let n = table.withConnection(entry.connection) { conn in
-          box.pipe.service(subflow: entry.subflow, connection: &conn, at: now, limit: 1 << 20) { wire in
-            self.emitPacket(entry.connection, now, ctx.flow, ctx.background, wire, publish, tcpSegmentSize: ctx.tcpSegmentSize)
+          box.pipe.service(subflow: entry.subflow, connection: &conn, at: now, limit: 1 << 20) { (segment: TcpEmission) in
+            self.emitPacket(entry.connection, now, ctx.flow, ctx.background, segment, publish)
           }
         } ?? 0
         if n == 0 { break }
@@ -1130,8 +1141,10 @@ public final class NetPump {
     for entry in box.subflows {
       guard let ctx = egressContext(entry.connection) else { continue }
       let sent = table.withConnection(entry.connection) { conn in
-        conn.sendMultipathControl(body: body, at: now) { wire in
-          self.emitPacket(entry.connection, now, ctx.flow, ctx.background, wire, publish, tcpSegmentSize: ctx.tcpSegmentSize)
+        body.withPacketBytes { held in
+          conn.sendMultipathControl(body: held, at: now) { (segment: TcpEmission) in
+            self.emitPacket(entry.connection, now, ctx.flow, ctx.background, segment, publish)
+          }
         }
       } ?? false
       if sent { any = true }
@@ -1175,8 +1188,10 @@ public final class NetPump {
     else { return false }
     let body = MpPrio(backup: backup).encode()
     let sent = table.withConnection(entry.connection) { conn in
-      conn.sendMultipathControl(body: body, at: now) { wire in
-        self.emitPacket(entry.connection, now, ctx.flow, ctx.background, wire, publish, tcpSegmentSize: ctx.tcpSegmentSize)
+      body.withPacketBytes { held in
+        conn.sendMultipathControl(body: held, at: now) { (segment: TcpEmission) in
+          self.emitPacket(entry.connection, now, ctx.flow, ctx.background, segment, publish)
+        }
       }
     } ?? false
     rearm(entry.connection)

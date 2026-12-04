@@ -181,7 +181,7 @@ final class TcpReceiveViewTests: XCTestCase {
         _ = c.input(arrival, at: now, admit: { (_: TcpArrival) in true })
       }
       taken += c.read(upTo: bytes) { (piece: PacketBytes) in piece.count > 0 }
-      _ = c.pump(at: now) { (_: PacketBytes) in true }
+      _ = c.pump(at: now) { (_: TcpEmission) in true }
       elapsed += Self.nanoseconds() - start
       sequence &+= UInt32(bytes)
     }

@@ -18,6 +18,10 @@ public struct DebugStep: Sendable {
   /// Where an rv64 step ends: the temporary break instruction, or a
   /// breakpoint of the debugger's already there.
   public internal(set) var target: UInt64 = 0
+
+  /// No arming: what `finishStep` takes for a step trap whose step this
+  /// stub did not arm, to clear the architecture's step state.
+  public init() {}
 }
 
 extension DebugTargetArchitecture {

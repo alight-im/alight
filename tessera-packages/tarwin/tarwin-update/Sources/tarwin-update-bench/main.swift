@@ -452,6 +452,61 @@ struct BenchTransport: TrainTransport {
   }
 }
 
+/// The file behind a download's staging memory and the record beside it.
+struct BenchDownloadStore: TrainDownloadStore {
+  let memory: UnsafeMutableRawBufferPointer
+  let file: UnsafeMutableRawBufferPointer
+  var stored = 0
+  var records = 0
+  var record = [UInt8](repeating: 0, count: trainDownloadCheckpointBytes)
+
+  init(memory: UnsafeMutableRawBufferPointer, file: UnsafeMutableRawBufferPointer) {
+    self.memory = memory
+    self.file = file
+  }
+
+  mutating func storeStaged(_ range: Range<Int>) -> Bool {
+    UnsafeMutableRawBufferPointer(rebasing: file[range]).copyMemory(
+      from: UnsafeRawBufferPointer(rebasing: memory[range]))
+    stored += range.count
+    return true
+  }
+  mutating func storeRecord(_ bytes: UnsafeRawBufferPointer) -> Bool {
+    record.withUnsafeMutableBytes { $0.copyMemory(from: bytes) }
+    records += 1
+    return true
+  }
+  mutating func loadRecord(into bytes: UnsafeMutableRawBufferPointer) -> Bool { false }
+  mutating func discardRecord() {}
+}
+
+/// Slot volumes that hold nothing: the round's train is asked for whole.
+struct BenchNoVolumes: SystemVolumeFormatter {
+  mutating func begin(slot: BootSlot, extent: SystemDeltaExtent) -> SystemSnapshotStart {
+    .unavailable
+  }
+  mutating func publishedRoot(of slot: BootSlot) -> Digest256? { nil }
+  mutating func write(sector: UInt64, _ bytes: UnsafeRawBufferPointer) -> Bool { false }
+  mutating func seal() -> Digest256? { nil }
+  mutating func publish() -> Bool { false }
+  mutating func discard() {}
+  mutating func format(slot: BootSlot) -> Bool { false }
+}
+
+struct BenchNoDrivers: RequiredDriverInventory {
+  var requiredDriverCount: Int { 0 }
+  func requiredDriver(at index: Int) -> RequiredDriver {
+    RequiredDriver(identifier: 0, api: .first)
+  }
+}
+
+struct BenchNoActivation: LiveActivationPlatform {
+  mutating func mountMeasured(_ root: Digest256) -> SnapshotMount { .absent }
+  mutating func unmountSnapshot(_ root: Digest256) {}
+  mutating func restartServices(_ snapshots: inout LiveSnapshots) -> Bool { false }
+  mutating func retireSnapshot(_ root: Digest256) {}
+}
+
 /// A server that answers each range request from a `BenchTransport`.
 final class BenchHttpServer: TrainConnection {
   var transport: BenchTransport
@@ -649,6 +704,44 @@ for megabytes in [8, 256] {
       return last
     }
     record.deallocate()
+  }
+  // The update service's round (UP-053): the same download taken 1 MiB at a
+  // time, with what each interval staged and a record of the progress stored
+  // after it, up to the installation's verdict (this train's boot set is
+  // not signed, so the verdict is a refusal after the manifest, the boot
+  // set's digest and its signature were checked). The cost per MiB is the
+  // download's plus one copy to the store, at either size, and the cost of
+  // an interval does not depend on how many came before it.
+  do {
+    let file = UnsafeMutableRawBufferPointer.allocate(byteCount: staging.count, alignment: 4096)
+    let record = UnsafeMutableRawBufferPointer.allocate(
+      byteCount: trainDownloadCheckpointBytes, alignment: 8)
+    measure(
+      "update round \(megabytes) MiB, stored and recorded each 1 MiB", units: megabytes,
+      unit: "MiB"
+    ) {
+      var transport = BenchTransport(
+        manifest: encoded, signature: [UInt8](repeating: 1, count: 64), payload: whole,
+        bootSetSize: half, bootSetSignature: detached)
+      var download = TrainDownload(staging: staging)!
+      var store = BenchDownloadStore(memory: staging, file: file)
+      var system = running
+      var volumes = BenchNoVolumes()
+      var bootSets = BenchBootSets(archive: [], signature: [])
+      var slots = BenchSwitchSlots()
+      var live = LiveSnapshots(bootRoot: any)
+      var platform = BenchNoActivation()
+      let end = continueTrainUpdate(
+        &download, transport: &transport, store: &store, record: record, running: &system,
+        authority: BenchDownloadAuthority(), drivers: BenchNoDrivers(), snapshots: &volumes,
+        bootSets: &bootSets, slots: &slots, live: &live, platform: &platform, chunk: 65536,
+        interval: 1 << 20, refetches: 0)
+      precondition(end == .finished(.refused(.bootSetSignature)))
+      precondition(store.records >= megabytes && store.stored >= 2 * half)
+      return UInt64(store.records)
+    }
+    record.deallocate()
+    file.deallocate()
   }
   // The same train published by an HTTP server (UP-040): one range request
   // for each read on one connection, so the cost per byte is the copy and

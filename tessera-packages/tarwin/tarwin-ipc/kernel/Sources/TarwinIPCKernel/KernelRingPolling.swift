@@ -1,0 +1,500 @@
+import TarwinABI
+import TarwinCallKernel
+import TarwinChannelCalls
+import TarwinIPC
+import TarwinIPCChannels
+import TarwinIPCObservers
+import TarwinObject
+import TarwinObjectCalls
+import TarwinSync
+import TarwinSyscall
+
+/// What the polling space keeps for one CPU: the process object whose rings
+/// the CPU polls, referenced for as long as the CPU is dedicated to it.
+@safe
+public struct RingPollHolder {
+  fileprivate var process: UnsafePointer<ObjectHeader>? = nil
+  fileprivate var koid: UInt64 = 0
+  @_semantics("tarwin.context.any")
+  public init() {}
+}
+
+/// The kernel's dedicated ring polling (Tarwin §10.5 rule 2): which CPU
+/// polls which system service's port rings, over the ports of
+/// `KernelPortSpace` and the processes of `KernelTaskSpace`.
+///
+/// Nothing is allocated: the directory's tables are the composition's, sized
+/// at boot. Every ring port is enrolled under its owner when
+/// `KernelPortContext.createRingPort` makes it and withdrawn when the port
+/// space shuts it, so a grant covers the rings that exist and no operation
+/// costs more as ports, processes or CPUs grow.
+///
+/// A grant holds one kernel reference to the process object (Tarwin §9.1),
+/// so the handle table a polling turn locks is never recycled under the
+/// CPU; the reference is dropped when the directory releases the CPU. A
+/// pass holds a reference of its own while it runs.
+///
+/// Locks: the lock here is a leaf. Nothing is called and no other lock is
+/// taken under it; `enroll` takes it under a handle table's lock and a
+/// port's, and a pass never holds it across a ring turn.
+@safe
+public struct KernelPollSpace: ~Copyable, @unchecked Sendable {
+  public let objects: UnsafePointer<KernelObjectSpace>
+  public let tasks: UnsafePointer<KernelTaskSpace>
+  public let ports: UnsafePointer<KernelPortSpace>
+  private let directory: ChannelSlab<RingPollDirectory>
+  private let holders: ChannelSlab<RingPollHolder>
+  private let lock = KernelSpinLock()
+
+  /// All storage is the caller's, pinned for the life of the space and
+  /// reached only through it, and may be uninitialized: `directory` holds
+  /// one element, `holders` one per CPU (as many as `cpus`), `processes` one
+  /// per process that owns a ring port or holds a CPU, and `portSlots` one
+  /// per ring port. The three spaces outlive this one.
+  // Invariant: The caller's promise above, taken once.
+  public init?(
+    objects: UnsafePointer<KernelObjectSpace>, tasks: UnsafePointer<KernelTaskSpace>,
+    ports: UnsafePointer<KernelPortSpace>,
+    directory: UnsafeMutableBufferPointer<RingPollDirectory>,
+    processes: UnsafeMutableBufferPointer<RingPollProcessSlot>,
+    portSlots: UnsafeMutableBufferPointer<RingPollPortSlot>,
+    cpus: UnsafeMutableBufferPointer<Int32>,
+    holders: UnsafeMutableBufferPointer<RingPollHolder>
+  ) {
+    guard let slab = unsafe ChannelSlab(directory), slab.count == 1,
+      let held = unsafe ChannelSlab(holders), held.count == cpus.count,
+      let made = unsafe RingPollDirectory(processes: processes, ports: portSlots, cpus: cpus)
+    else { return nil }
+    slab.initialize(0, to: made)
+    for cpu in 0..<held.count { held.initialize(cpu, to: RingPollHolder()) }
+    unsafe self.objects = objects
+    unsafe self.tasks = tasks
+    unsafe self.ports = ports
+    self.directory = slab
+    self.holders = held
+  }
+
+  /// Ring ports enrolled, and CPUs dedicated to polling.
+  public var portCount: Int {
+    lock.lock()
+    defer { lock.unlock() }
+    return directory[0].portCount
+  }
+  public var grantCount: Int {
+    lock.lock()
+    defer { lock.unlock() }
+    return directory[0].grantCount
+  }
+  /// The CPU that polls a process's rings, unless its grant is being revoked.
+  public func pollingCPU(of process: UInt64) -> UInt32? {
+    lock.lock()
+    defer { lock.unlock() }
+    return directory[0].pollingCPU(of: process)
+  }
+  /// Whether the port's rings are in the polled state.
+  public func isPolled(port: UInt64) -> Bool {
+    lock.lock()
+    defer { lock.unlock() }
+    return directory[0].isPolled(port: port)
+  }
+
+  // Caller holds the lock. The reference of a CPU the directory no longer
+  // gives to the process it was held for; the caller drops it unlocked.
+  // Invariant: The stored header is the one retained when the grant was made.
+  private func released(_ cpu: Int) -> UnsafePointer<ObjectHeader>? {
+    guard cpu < holders.count, holders[cpu].koid != 0,
+      directory[0].process(on: UInt32(cpu)) != holders[cpu].koid
+    else { return nil }
+    let held = unsafe holders[cpu].process
+    holders[cpu] = RingPollHolder()
+    return unsafe held
+  }
+
+  // Outside every lock: drop a reference the space held on a process.
+  // Invariant: `held` is a process header this space retained, alive until
+  // the release here; its call state is read before that release, and a
+  // header whose last reference this was goes to its owner inside the read
+  // epoch, which keeps its storage in place.
+  func drop<M: CallMachine>(_ held: UnsafePointer<ObjectHeader>?, machine: M) {
+    guard let held = unsafe held, let state = unsafe tasks.pointee.process(of: held) else { return }
+    var calls = unsafe KernelCallContext(space: objects, process: state, machine: machine)
+    calls.withRead { _, lifecycle in
+      if unsafe held.pointee.release() == .destroy { unsafe lifecycle.retire(held) }
+    }
+  }
+
+  /// Dedicate `cpu` to polling the rings of the process `header` is, when
+  /// the Power policy allows it (system services only). The caller holds a
+  /// reference to the header for the call.
+  // Invariant: The caller's reference keeps the header alive; the one taken
+  // here is stored with the grant.
+  public func grant<M: CallMachine, P: RingPollingPolicy>(
+    process header: UnsafePointer<ObjectHeader>, cpu: UInt32, policy: borrowing P, machine: M
+  ) -> RingPollAdmission {
+    guard unsafe tasks.pointee.process(of: header) != nil else { return .admitted(.invalid) }
+    let koid = unsafe header.pointee.koid
+    guard policy.allowsDedicatedPolling(process: koid, cpu: cpu) else { return .refused }
+    lock.lock()
+    var answer = directory[0].grant(process: koid, cpu: cpu)
+    if answer == .granted {
+      if unsafe header.pointee.retainIfLive() {
+        unsafe holders[Int(cpu)].process = header
+        holders[Int(cpu)].koid = koid
+      } else {
+        _ = directory[0].revoke(process: koid)
+        answer = .invalid
+      }
+    }
+    lock.unlock()
+    return .admitted(answer)
+  }
+
+  /// Withdraw a process's polling CPU: the Power policy changed, or the
+  /// process terminated (the kernel's `CallMachine.terminated`). While rings
+  /// are still polled the CPU keeps running passes until each has had the
+  /// turn that restores its notifications.
+  public func revoke<M: CallMachine>(process: UInt64, machine: M) -> RingPollRevocation {
+    lock.lock()
+    let answer = directory[0].revoke(process: process)
+    var held: UnsafePointer<ObjectHeader>? = nil
+    if case .released(let cpu) = answer { unsafe held = released(Int(cpu)) }
+    lock.unlock()
+    unsafe drop(held, machine: machine)
+    return answer
+  }
+
+  /// `cpu` is to stop polling (it is going offline, or its class of work
+  /// changed). As `revoke(process:)` for whichever process holds it.
+  public func revoke<M: CallMachine>(cpu: UInt32, machine: M) -> RingPollRevocation {
+    lock.lock()
+    let process = directory[0].process(on: cpu)
+    lock.unlock()
+    guard let process else { return .notGranted }
+    return revoke(process: process, machine: machine)
+  }
+
+  /// Record a ring port under its owner process. The caller may hold the
+  /// owner's handle-table lock and the port's.
+  public func enroll(port: UInt64, process: UInt64) -> RingPollEnrollment {
+    lock.lock()
+    defer { lock.unlock() }
+    return directory[0].enroll(port: port, process: process)
+  }
+
+  /// A ring port was shut: it leaves the directory. Called with no handle
+  /// table or port locked.
+  @discardableResult
+  public func withdraw<M: CallMachine>(port: UInt64, machine: M) -> RingPollWithdrawal {
+    lock.lock()
+    let answer = directory[0].withdraw(port: port)
+    var held: UnsafePointer<ObjectHeader>? = nil
+    if case .withdrawn(let cpu?) = answer { unsafe held = released(Int(cpu)) }
+    lock.unlock()
+    unsafe drop(held, machine: machine)
+    return answer
+  }
+
+  // The process a pass on `cpu` polls for, retained for the pass.
+  // Invariant: A stored header is referenced by its grant while the lock is
+  // held, so it can be retained here.
+  fileprivate func begin(cpu: Int) -> UnsafePointer<ObjectHeader>? {
+    guard cpu < holders.count else { return nil }
+    lock.lock()
+    defer { lock.unlock() }
+    guard let held = unsafe holders[cpu].process, unsafe held.pointee.retainIfLive() else {
+      return nil
+    }
+    return unsafe held
+  }
+
+  // One directory operation of a pass on `cpu`, and the grant's reference
+  // when the operation released the CPU.
+  fileprivate func step<R>(cpu: Int, _ body: (inout RingPollDirectory) -> R)
+    -> (R, UnsafePointer<ObjectHeader>?)
+  {
+    lock.lock()
+    let result = body(&directory[0])
+    let held = unsafe released(cpu)
+    lock.unlock()
+    return unsafe (result, held)
+  }
+}
+
+/// A dedicated CPU's polling loop in the kernel (Tarwin §10.5 rule 2). The
+/// CPU's kernel thread makes one of these and calls `pass` again and again
+/// between its interrupt and preemption points; `.unassigned` sends it back
+/// to the scheduler and `.quiet` lets it execute its relax hint first.
+///
+/// A turn runs as `Port.enter` runs one for a thread of the process: under
+/// the process's handle-table lock and then the port's, with the operations
+/// it consumes going to the machine's ring backend. The machine is the
+/// polling thread's, so a backend sees the submitting process only through
+/// the `process` every operation is handed. This poller is for a kernel
+/// whose rings carry no channel operations of its own (`KernelPortContext`);
+/// one with channels runs `KernelRingChannelPoller`.
+@safe
+public struct KernelRingPoller<M: PortCallMachine>: RingPollMachine {
+  public typealias Work = CorePortRingWork<M.RingBackend>
+  public let polling: UnsafePointer<KernelPollSpace>
+  public let machine: M
+  public let cpu: UInt32
+  /// The most pending port closes one pass carries out before it returns.
+  public let settleLimit: Int
+  private var process: UnsafePointer<ObjectHeader>? = nil
+
+  /// `polling` is pinned kernel storage that outlives the poller.
+  // Invariant: The caller's promise above, taken once.
+  public init(polling: UnsafePointer<KernelPollSpace>, cpu: UInt32, machine: M, settleLimit: Int = 64)
+  {
+    unsafe self.polling = polling
+    self.cpu = cpu
+    self.machine = machine
+    self.settleLimit = settleLimit
+  }
+
+  // Invariant: `polling` is the pinned space the initializer was promised.
+  public mutating func withDirectory<R>(_ body: (inout RingPollDirectory) -> R) -> R {
+    let (result, held) = unsafe polling.pointee.step(cpu: Int(cpu), body)
+    unsafe polling.pointee.drop(held, machine: machine)
+    return result
+  }
+
+  // Invariant: The process header is one this pass retained (`begin`), so
+  // its call state stays in place; the port's header is alive under the
+  // port's lock.
+  public mutating func withPolledPort(
+    _ port: UInt64, process: UInt64,
+    _ body: (inout PortObject, inout HandleTable, inout Work, UInt64) -> RingPollTurn
+  ) -> RingPollTurn? {
+    let machine = self.machine
+    let polling = unsafe self.polling
+    if let held = unsafe self.process, unsafe held.pointee.koid != process {
+      // The CPU was released and given to another service during this pass.
+      unsafe self.process = nil
+      unsafe polling.pointee.drop(held, machine: machine)
+      unsafe self.process = polling.pointee.begin(cpu: Int(cpu))
+    }
+    guard let header = unsafe self.process, unsafe header.pointee.koid == process,
+      let state = unsafe polling.pointee.tasks.pointee.process(of: header)
+    else {
+      // The grant this step was for is gone; the port is not. Nothing was
+      // consumed, and the next pass follows the directory as it is then.
+      return RingPollTurn(decision: .wouldSleep, consumed: 0)
+    }
+    return unsafe state.pointee.withTable(space: polling.pointee.objects, machine: machine) {
+      table, _ -> RingPollTurn? in
+      unsafe polling.pointee.ports.pointee.withPort(koid: port, cpu: machine.cpuSlot) {
+        entry, header in
+        var work = unsafe CorePortRingWork(
+          backend: machine.ringBackend(
+            KernelPortNotifications(
+              objects: polling.pointee.objects, machine: machine, header: header)))
+        return body(&entry, &table, &work, machine.monotonic())
+      }
+    }
+  }
+
+  /// One pass: up to `budget` ring turns, round robin over the rings of the
+  /// process that holds this CPU, then the port closes the turns left
+  /// pending. No lock is held between turns or on return.
+  // Invariant: `polling` is the pinned space the initializer was promised.
+  public mutating func pass(budget: UInt32) -> RingPollPass {
+    guard let held = unsafe polling.pointee.begin(cpu: Int(cpu)) else { return .unassigned }
+    unsafe process = held
+    let result = ringPollPass(cpu: cpu, budget: budget, machine: &self)
+    let last = unsafe process
+    unsafe process = nil
+    unsafe polling.pointee.drop(last, machine: machine)
+    unsafe settlePorts(
+      polling.pointee.ports, objects: polling.pointee.objects, machine: machine,
+      limit: settleLimit, polling: polling)
+    return result
+  }
+}
+
+/// What a kernel with channels gives its dedicated polling CPUs (Tarwin
+/// §10.5 rule 2, §16.1): the ring port context of a polled service, composed
+/// on the polling thread.
+public protocol RingPollChannels {
+  associatedtype M: PortCallMachine
+  associatedtype Space: ChannelNamespace
+  associatedtype Memory: ChannelUserInput & ChannelUserOutput
+  associatedtype Lifecycle: HandleRetirement
+  associatedtype Transfers: ChannelPageTransfers
+  /// The context `Port.enter` would have for a thread of the process
+  /// `ports.calls.process` is, with the polling thread's machine: the same
+  /// channel space, transfers and call routing the kernel gives that
+  /// process's threads, and user memory that reaches the process's address
+  /// space from the polling thread, which runs in none.
+  func ringPorts(_ ports: KernelPortContext<M>)
+    -> KernelRingPortContext<M, Space, Memory, Lifecycle, Transfers>
+}
+
+/// A dedicated CPU's polling loop in a kernel whose rings carry channel
+/// operations (Tarwin §10.5 rule 2, §16.1). As `KernelRingPoller`, and each
+/// turn parks the `Channel.write`, `Channel.read` and joined `Channel.call`
+/// records it consumes exactly as a `Port.enter` turn does
+/// (`KernelRingChannelWork`). After the turn, with no lock held, the poller
+/// carries out what is parked on the port (`KernelRingPortContext.drain`):
+/// the operations the turn consumed and the replies of earlier calls, which
+/// a service that never enters the kernel has no thread to carry out. Every
+/// ring of the service has a turn in each round, so parked work never waits
+/// longer than a round.
+@safe
+public struct KernelRingChannelPoller<C: RingPollChannels>: RingPollMachine {
+  public typealias M = C.M
+  public typealias Work = KernelRingChannelWork<M.RingBackend>
+  public typealias Context = KernelRingPortContext<
+    M, C.Space, C.Memory, C.Lifecycle, C.Transfers
+  >
+  public let polling: UnsafePointer<KernelPollSpace>
+  public let machine: M
+  public let channels: C
+  public let cpu: UInt32
+  /// The most pending port closes one pass carries out before it returns.
+  public let settleLimit: Int
+  private var process: UnsafePointer<ObjectHeader>? = nil
+  // The context of the process `process` is, for as long as it is held.
+  private var context: Context? = nil
+
+  /// `polling` is pinned kernel storage that outlives the poller.
+  // Invariant: The caller's promise above, taken once.
+  public init(
+    polling: UnsafePointer<KernelPollSpace>, cpu: UInt32, machine: M, channels: C,
+    settleLimit: Int = 64
+  ) {
+    unsafe self.polling = polling
+    self.cpu = cpu
+    self.machine = machine
+    self.channels = channels
+    self.settleLimit = settleLimit
+  }
+
+  // Invariant: `polling` is the pinned space the initializer was promised.
+  public mutating func withDirectory<R>(_ body: (inout RingPollDirectory) -> R) -> R {
+    let (result, held) = unsafe polling.pointee.step(cpu: Int(cpu), body)
+    unsafe polling.pointee.drop(held, machine: machine)
+    return result
+  }
+
+  // Take the process this CPU polls for, retained, with its context.
+  // Invariant: `polling` is the pinned space; a header `begin` returns is
+  // retained, so its call state stays in place while it is held here.
+  private mutating func hold() {
+    unsafe process = polling.pointee.begin(cpu: Int(cpu))
+    context = nil
+    guard let header = unsafe process,
+      let state = unsafe polling.pointee.tasks.pointee.process(of: header)
+    else { return }
+    context = unsafe channels.ringPorts(
+      KernelPortContext(
+        calls: KernelCallContext(space: polling.pointee.objects, process: state, machine: machine),
+        ports: polling.pointee.ports, settleLimit: settleLimit, polling: polling))
+  }
+
+  // Invariant: `polling` is the pinned space; `held` is the reference
+  // `hold` took.
+  private mutating func letGo() {
+    let held = unsafe process
+    unsafe process = nil
+    context = nil
+    unsafe polling.pointee.drop(held, machine: machine)
+  }
+
+  // Invariant: The process header is one this pass retained (`hold`), so
+  // its call state stays in place; the port's header is alive under the
+  // port's lock.
+  public mutating func withPolledPort(
+    _ port: UInt64, process: UInt64,
+    _ body: (inout PortObject, inout HandleTable, inout Work, UInt64) -> RingPollTurn
+  ) -> RingPollTurn? {
+    let machine = self.machine
+    let polling = unsafe self.polling
+    if let held = unsafe self.process, unsafe held.pointee.koid != process {
+      // The CPU was released and given to another service during this pass.
+      letGo()
+      hold()
+    }
+    guard let header = unsafe self.process, unsafe header.pointee.koid == process,
+      let state = unsafe polling.pointee.tasks.pointee.process(of: header),
+      var context = self.context
+    else {
+      // The grant this step was for is gone; the port is not. Nothing was
+      // consumed, and the next pass follows the directory as it is then.
+      return RingPollTurn(decision: .wouldSleep, consumed: 0)
+    }
+    let joinsCalls = context.routing != nil
+    var owed = false
+    let turn = unsafe state.pointee.withTable(space: polling.pointee.objects, machine: machine) {
+      table, _ -> RingPollTurn? in
+      unsafe polling.pointee.ports.pointee.withPort(koid: port, cpu: machine.cpuSlot) {
+        entry, header in
+        var work = unsafe KernelRingChannelWork(
+          core: CorePortRingWork(
+            backend: machine.ringBackend(
+              KernelPortNotifications(
+                objects: polling.pointee.objects, machine: machine, header: header))),
+          joinsCalls: joinsCalls)
+        let turn = body(&entry, &table, &work, machine.monotonic())
+        owed = entry.owesDeferredWork
+        return turn
+      }
+    }
+    if owed {
+      context.drain(port: port)
+      self.context = context
+    }
+    return turn
+  }
+
+  /// One pass: up to `budget` ring turns, round robin over the rings of the
+  /// process that holds this CPU, each followed by the work parked on its
+  /// port, then the port closes left pending. No lock is held between turns
+  /// or on return. Carrying out a channel operation pins the service's
+  /// memory, which may wait for a page.
+  // Invariant: `polling` is the pinned space the initializer was promised.
+  public mutating func pass(budget: UInt32) -> RingPollPass {
+    hold()
+    guard unsafe process != nil else { return .unassigned }
+    let result = ringPollPass(cpu: cpu, budget: budget, machine: &self)
+    letGo()
+    unsafe settlePorts(
+      polling.pointee.ports, objects: polling.pointee.objects, machine: machine,
+      limit: settleLimit, polling: polling)
+    return result
+  }
+}
+
+/// Carry out pending port closes and destructions and the cancellations owed
+/// for closed handle names, at most `limit` of them. A ring port that is
+/// shut leaves `polling`'s directory. The caller holds no handle-table or
+/// port lock.
+// Invariant: `ports`, `objects` and `polling` are pinned kernel storage. A
+// notified header is a live port whose lock is held.
+@_semantics("tarwin.context.any")
+@discardableResult
+func settlePorts<M: PortCallMachine>(
+  _ ports: UnsafePointer<KernelPortSpace>, objects: UnsafePointer<KernelObjectSpace>, machine: M,
+  limit: Int, polling: UnsafePointer<KernelPollSpace>?
+) -> Int {
+  guard unsafe ports.pointee.pendingCount != 0 else { return 0 }
+  return unsafe ports.pointee.settle(
+    limit: limit, cpu: machine.cpuSlot,
+    disarm: { machine.disarmOperation(port: $0, source: $1, operation: $2) },
+    notify: { header in
+      var work = unsafe KernelPortNotifications(objects: objects, machine: machine, header: header)
+      unsafe work.portEvent(.readiness(header.pointee.koid, header.pointee.signals))
+    },
+    unpin: { machine.unpinPortRing($0) },
+    cancel: {
+      machine.cancelOperation(port: $0, source: $1, operation: $2)
+      unsafe wakeForCancelledCall(objects, machine, port: $0, $2)
+    },
+    event: { header, event in
+      var work = unsafe KernelPortNotifications(objects: objects, machine: machine, header: header)
+      work.portEvent(event)
+    },
+    shut: { port in
+      if let polling = unsafe polling { unsafe polling.pointee.withdraw(port: port, machine: machine) }
+    })
+}

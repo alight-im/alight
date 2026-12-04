@@ -154,7 +154,8 @@ machines with a disk behind each of QEMU's NVMe, virtio block and UFS devices
 (QEMU 8.2 or later), then reads the disk images on the host and holds each to
 the dump its guest says it wrote. `sh conformance/check-stop-guest.sh` runs `trace.stop-all` on all three
 machines with LLDB attached from the host to the debug image's debugger stub
-over a PCI serial port, and holds what LLDB saw to what the guest stopped. `sh conformance/check-devices-guest.sh` runs `device.dma-isolation` and `device.interrupts` on the
+over a PCI serial port (a stop on connection, a breakpoint, a step, the
+interrupt byte, a detach), and holds what LLDB saw to what the guest stopped. `sh conformance/check-devices-guest.sh` runs `device.dma-isolation` and `device.interrupts` on the
 aarch64 machine with an SMMUv3 and two bus-mastering test devices (QEMU 8.0 or
 later). `sh conformance/check-device-restart-guest.sh` runs `device.restart-under-load` on the
 aarch64 machine with a virtio block function below a PCI Express root port
