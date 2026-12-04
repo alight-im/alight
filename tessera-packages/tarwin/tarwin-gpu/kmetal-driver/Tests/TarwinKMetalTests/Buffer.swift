@@ -60,9 +60,11 @@ final class KMetalBufferTests: XCTestCase {
       XCTAssertFalse(made(3, 0, read))
       XCTAssertFalse(made(3, 0x1000, 0))
       XCTAssertFalse(made(3, 0x1000, 1 << 9))
-      // Never both writable and executable.
+      // Never both writable and executable, and an executable fetch is
+      // device-read DMA access too (section 22.7 rule 3).
       XCTAssertFalse(made(3, 0x1000, write | execute))
       XCTAssertFalse(made(3, 0x1000, read | write | execute))
+      XCTAssertFalse(made(3, 0x1000, execute))
       // Larger than the space.
       XCTAssertFalse(made(3, 0x5000, read))
       // A refusal kept neither a slot nor an address.

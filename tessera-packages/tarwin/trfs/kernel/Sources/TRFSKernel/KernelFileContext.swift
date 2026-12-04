@@ -5,6 +5,7 @@ import TarwinIPC
 import TarwinIoCompletion
 import TarwinKernelCalls
 import TarwinObject
+import TarwinSync
 import TarwinSyscall
 
 /// A root the Namespace service's shared containers name (LibTessera
