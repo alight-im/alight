@@ -73,59 +73,35 @@ public struct MpPipe {
   private var initialMappingRequired: Bool
   /// At least one valid DSS was received on the initial path.
   private(set) var dssPathValidated = false
-  /// Multi-subflow checksum failures awaiting their mandatory MP_FAIL RST.
-  /// The emission needs the service cycle's wire closure, so input records
-  /// the exact failing DSN here and service performs the close first.
-  private var failResets: [UInt64: UInt64] = [:]
-  /// Single-subflow checksum-fallback MP_FAIL state. `owed` needs local
-  /// publication; `awaiting` has reached the wire and retransmits with
-  /// TCP-RTO backoff until a reverse MP_FAIL or subflow teardown ends the
-  /// fallback exchange.
-  private enum FailAck {
-    case owed(dsn: UInt64)
-    case awaiting(dsn: UInt64, deadline: UInt64, interval: UInt64)
-  }
-  private var failAcks: [UInt64: FailAck] = [:]
-  /// Reverse MP_FAIL responses owed after an unsolicited peer MP_FAIL.
-  /// Unlike the checksum-initiated signal, RFC 8684 requires one response
-  /// without a peer acknowledgment proof; wire backpressure alone retries it.
-  private var reverseFailAcks: Set<UInt64> = []
+  /// Every per-subflow fact the pipe carries: the retryable reset
+  /// obligations, the MP_FAIL fallback exchanges, the removal-probe
+  /// machines and the address-id associations, in owner memory fixed at
+  /// pipe creation (decision NET-127). One entry exists exactly while its
+  /// subflow is registered, so the facts of a session are memory geometry
+  /// like the integrity registry itself rather than lazily grown
+  /// dictionaries. The hosted event FIFOs below remain hosted: control
+  /// events and address echoes are typed wire-order data for the
+  /// composition, not per-subflow mechanism state.
+  private var facts: MpSubflowFacts
+  /// Hosted owner of the facts table's storage, exactly as
+  /// `integrityStore` owns the registry's.
+  private let factsStore: MpFactsStore
   /// The sole subflow carrying infinite-mapping fallback. The session-wide
   /// decision is separate and irreversible: even if that subflow later dies,
   /// RFC 8684 §3.7 forbids returning to MPTCP or joining replacement paths.
   private var infiniteFallbackSubflow: UInt64?
   private var infiniteFallbackSession = false
   public var fellBackToTcp: Bool { infiniteFallbackSession }
-  /// Joined subflows awaiting a middlebox-interference reset.
-  private var interferenceResets: Set<UInt64> = []
-  /// Subflows that violated the negotiated DSS checksum format.
-  private var protocolResets: Set<UInt64> = []
-  /// Live subflows still owing a TCP RST after a peer's MP_FASTCLOSE.
-  private var fastCloseResets: Set<UInt64> = []
-  /// Subflows still owing the locally initiated MP_FASTCLOSE RST.
-  private var outboundFastCloseResets: Set<UInt64> = []
+  /// The reset obligations a subflow can carry — middlebox interference,
+  /// DSS-format violation, peer and local fast-close, fallback and
+  /// withdrawal — the removal-probe machines and the address-id
+  /// associations all live in the facts table (NET-127). Removal probes
+  /// keep their RFC 8684 courtesy semantics there: an unanswered exchange
+  /// closes with its activity generation attached so a valid response
+  /// arriving before publication still cancels closure.
+  ///
   /// Valid peer advertisements awaiting their ADD_ADDR echo.
   private var addressEchoes: [[UInt8]] = []
-  /// Peer/local IDs associated with attached subflows, and paths awaiting probes.
-  private var subflowPeerIds: [UInt64: UInt8] = [:]
-  private var subflowLocalIds: [UInt64: UInt8] = [:]
-  /// Non-surviving subflows owed ordinary TCP resets after connection-wide
-  /// infinite fallback. RFC 8684 leaves only the carrying subflow alive;
-  /// the reset is deliberately plain because MPTCP signaling has ended.
-  private var fallbackResets: Set<UInt64> = []
-  /// Live subflows being closed because their local address was withdrawn.
-  /// They are removed from new scheduling immediately but drain any already
-  /// assigned chunk before the required ordinary TCP FIN.
-  private var withdrawalClosures: Set<UInt64> = []
-  private enum RemovalProbe {
-    case owed
-    case awaiting(deadline: UInt64, interval: UInt64, attempts: UInt8, activity: UInt64)
-    /// The probe exchange finished unanswered; the courtesy RST still owes
-    /// emission. The activity generation stays attached so a valid response
-    /// arriving before publication cancels closure as RFC 8684 requires.
-    case closing(activity: UInt64)
-  }
-  private var removalProbes: [UInt64: RemovalProbe] = [:]
   /// Typed control events drained from subflows, in wire order.
   public enum ControlEvent: Equatable {
     /// Peer advertises an address with a validated HMAC, or echoes one
@@ -162,6 +138,9 @@ public struct MpPipe {
     // The store uses the integrity capacity, a small valid constant, so
     // formatting cannot fail.
     pending = MpPendingTable(formatting: assignments.words, capacity: MpPendingStore.subflows)!
+    let factStore = MpFactsStore()
+    factsStore = factStore
+    facts = MpSubflowFacts(formatting: factStore.words, capacity: MpFactsStore.subflows)!
     self.session = session
     self.receiveBufferLimit = receiveBufferLimit
     scheduler = MpPipeScheduler(idsn: session.localIdsn &+ 1)
@@ -208,8 +187,9 @@ public struct MpPipe {
   }
   mutating func attachSessionSubflow(_ subflow: MpSession.Subflow, id: UInt64) -> Bool {
     guard session.attach(subflow) else { return false }
-    if let peerId = subflow.remoteAddressId { subflowPeerIds[id] = peerId }
-    if let localId = subflow.localAddressId { subflowLocalIds[id] = localId }
+    // Registration precedes attachment (the pump adds the subflow before
+    // the session adopts it), so the facts entry exists here.
+    _ = facts.setAddressIds(id, peer: subflow.remoteAddressId, local: subflow.localAddressId)
     return true
   }
   /// Begin local withdrawal of every subflow using one of the removed
@@ -218,9 +198,17 @@ public struct MpPipe {
   /// proves the close cannot complete.
   mutating func withdrawLocalAddresses(_ ids: Set<UInt8>) -> Set<UInt64> {
     var affected: Set<UInt64> = []
-    for (subflow, localId) in subflowLocalIds where ids.contains(localId) && hasSubflow(subflow) {
+    // Collect before mutating: the scan reads the facts table while the
+    // marks write it, so the two never overlap in one access.
+    var matched: [UInt64] = []
+    facts.forEach { subflow in
+      if let localId = facts.localId(of: subflow), ids.contains(localId), hasSubflow(subflow) {
+        matched.append(subflow)
+      }
+    }
+    for subflow in matched {
       affected.insert(subflow)
-      withdrawalClosures.insert(subflow)
+      _ = facts.mark(subflow, .withdrawalClosure)
       scheduler.removeSubflow(subflow)
     }
     return affected
@@ -242,7 +230,12 @@ public struct MpPipe {
   @discardableResult
   public mutating func addSubflow(_ id: UInt64, mss: UInt64, first: Bool = false) -> Bool {
     guard integrity.insert(id, role: first ? .initial : .joined) else { return false }
+    // The facts capacity matches the integrity registry's and entries die
+    // with their registration, so a live subflow always finds a free
+    // entry; failure here is owner-memory corruption, not wire pressure.
+    precondition(facts.insert(id))
     guard scheduler.addSubflow(id, mss: mss) else {
+      _ = facts.remove(id)
       integrity.remove(id)
       return false
     }
@@ -255,19 +248,10 @@ public struct MpPipe {
     // the peer knows the keys even though the initial path is gone.
     if initialSubflow == id { initialMappingRequired = false }
     _ = pending.remove(id)
-    failResets.removeValue(forKey: id)
-    failAcks.removeValue(forKey: id)
-    reverseFailAcks.remove(id)
+    // Every per-subflow fact dies with the registration, before the
+    // subflow id can be reused.
+    _ = facts.remove(id)
     if infiniteFallbackSubflow == id { infiniteFallbackSubflow = nil }
-    interferenceResets.remove(id)
-    protocolResets.remove(id)
-    fastCloseResets.remove(id)
-    outboundFastCloseResets.remove(id)
-    subflowPeerIds.removeValue(forKey: id)
-    subflowLocalIds.removeValue(forKey: id)
-    fallbackResets.remove(id)
-    withdrawalClosures.remove(id)
-    removalProbes.removeValue(forKey: id)
     scheduler.removeSubflow(id)
     scheduler.subflowFailed(id)
     integrity.remove(id)
@@ -278,35 +262,35 @@ public struct MpPipe {
   /// Test/introspection surface: the scheduler's current backup marking.
   public func isBackup(_ id: UInt64) -> Bool { scheduler.isBackup(id) }
   func hasPendingControl(_ id: UInt64) -> Bool {
-    failResets[id] != nil || isFailAckOwed(id) || reverseFailAcks.contains(id)
-      || interferenceResets.contains(id)
-      || protocolResets.contains(id)
-      || fastCloseResets.contains(id)
-      || outboundFastCloseResets.contains(id)
-      || fallbackResets.contains(id)
-      || withdrawalClosures.contains(id)
+    facts.failResetDsn(of: id) != nil || isFailAckOwed(id) || facts.marked(id, .reverseFailAck)
+      || facts.marked(id, .interferenceReset)
+      || facts.marked(id, .protocolReset)
+      || facts.marked(id, .fastCloseReset)
+      || facts.marked(id, .outboundFastCloseReset)
+      || facts.marked(id, .fallbackReset)
+      || facts.marked(id, .withdrawalClosure)
       || isRemovalProbeOwed(id)
       || isRemovalResetOwed(id)
       || !addressEchoes.isEmpty
   }
   private func isFailAckOwed(_ id: UInt64) -> Bool {
-    if case .owed = failAcks[id] { return true }
+    if case .owed = facts.failAck(of: id) { return true }
     return false
   }
   func failAckDeadline(_ id: UInt64) -> UInt64? {
-    if case .awaiting(_, let deadline, _) = failAcks[id] { return deadline }
+    if case .awaiting(_, let deadline, _) = facts.failAck(of: id) { return deadline }
     return nil
   }
   private func isRemovalProbeOwed(_ id: UInt64) -> Bool {
-    if case .owed = removalProbes[id] { return true }
+    if case .owed = facts.probe(of: id) { return true }
     return false
   }
   private func isRemovalResetOwed(_ id: UInt64) -> Bool {
-    if case .closing = removalProbes[id] { return true }
+    if case .closing = facts.probe(of: id) { return true }
     return false
   }
   private func removalProbeActivity(_ id: UInt64) -> UInt64? {
-    switch removalProbes[id] {
+    switch facts.probe(of: id) {
     case .awaiting(_, _, _, let activity), .closing(let activity):
       return activity
     default:
@@ -314,7 +298,7 @@ public struct MpPipe {
     }
   }
   func removalProbeDeadline(_ id: UInt64) -> UInt64? {
-    if case .awaiting(let deadline, _, _, _) = removalProbes[id] { return deadline }
+    if case .awaiting(let deadline, _, _, _) = facts.probe(of: id) { return deadline }
     return nil
   }
   /// One held assignment with its payload lent back out of the scheduler's
@@ -356,9 +340,9 @@ public struct MpPipe {
       _ = pending.remove(other)
       scheduler.removeSubflow(other)
       scheduler.subflowFailed(other)
-      fallbackResets.insert(other)
+      _ = facts.mark(other, .fallbackReset)
     }
-    if reverseFail { reverseFailAcks.insert(id) }
+    if reverseFail { _ = facts.mark(id, .reverseFailAck) }
   }
 
   private mutating func scheduleInterferenceReset(_ id: UInt64) {
@@ -366,7 +350,7 @@ public struct MpPipe {
     _ = pending.remove(id)
     scheduler.removeSubflow(id)
     scheduler.subflowFailed(id)
-    interferenceResets.insert(id)
+    _ = facts.mark(id, .interferenceReset)
   }
 
   // MARK: endpoint surface
@@ -444,7 +428,7 @@ public struct MpPipe {
     // writes pipe state, so the two never overlap in one access.
     var live: [UInt64] = []
     integrity.forEach { live.append($0) }
-    for subflow in live { outboundFastCloseResets.insert(subflow) }
+    for subflow in live { _ = facts.mark(subflow, .outboundFastCloseReset) }
     return true
   }
 
@@ -457,7 +441,7 @@ public struct MpPipe {
   ) -> Bool {
     guard hasSubflow(id) else { return false }
     if !fastClosed { _ = beginFastClose() }
-    guard outboundFastCloseResets.contains(id),
+    guard facts.marked(id, .outboundFastCloseReset),
       connection.resetWithMultipathFastClose(receiverKey: session.peerKey, emit: emit)
     else { return false }
     removeSubflow(id)
@@ -499,110 +483,117 @@ public struct MpPipe {
     subflow id: UInt64, connection: inout TcpConnection, at now: UInt64,
     limit: Int, emit: (TcpEmission) -> Bool
   ) -> Int {
-    if outboundFastCloseResets.contains(id) {
+    if facts.marked(id, .outboundFastCloseReset) {
       _ = fastclose(subflow: id, connection: &connection, emit: emit)
       return 0
     }
-    if fastCloseResets.contains(id) {
+    if facts.marked(id, .fastCloseReset) {
       guard connection.resetForSubflow(at: now, emit: emit) else { return 0 }
       removeSubflow(id)
       return 0
     }
-    if protocolResets.contains(id) {
+    if facts.marked(id, .protocolReset) {
       guard connection.resetForMultipathError(reason: 1, at: now, emit: emit) else { return 0 }
       removeSubflow(id)
       return 0
     }
-    if let failure = failResets[id] {
+    if let failure = facts.failResetDsn(of: id) {
       guard connection.resetWithMultipathFail(dataSequence: failure, at: now, emit: emit)
       else { return 0 }
-      failResets.removeValue(forKey: id)
+      _ = facts.clearFailReset(id)
       _ = pending.remove(id)
       removeSubflow(id)
       return 0
     }
-    if interferenceResets.contains(id) {
+    if facts.marked(id, .interferenceReset) {
       guard connection.resetForMultipathError(reason: 6, at: now, emit: emit) else { return 0 }
       removeSubflow(id)
       return 0
     }
-    if fallbackResets.contains(id) {
+    if facts.marked(id, .fallbackReset) {
       guard connection.resetForSubflow(at: now, emit: emit) else { return 0 }
       removeSubflow(id)
       return 0
     }
     guard !fastClosed else { return 0 }
     if infiniteFallbackSubflow == id, !connection.beginMultipathInfiniteFallback() { return 0 }
-    if reverseFailAcks.contains(id) {
+    if facts.marked(id, .reverseFailAck) {
       // The reverse option names this direction's current fallback boundary.
       // There was no reverse checksum failure, so the first unsent data
       // position is the exact point from which the infinite mapping speaks.
       guard connection.sendMultipathFail(
         dataSequence: scheduler.nextDataSequence, at: now, emit: emit)
       else { return 0 }
-      reverseFailAcks.remove(id)
+      _ = facts.unmark(id, .reverseFailAck)
       return 0
     }
-    if let failure = failAcks[id] {
-      var due = false
-      var dsn: UInt64 = 0
-      var nextInterval = connection.removalProbeInterval
-      switch failure {
-      case .owed(let failingDsn):
-        due = true
-        dsn = failingDsn
-      case .awaiting(let failingDsn, let deadline, let interval):
-        if now >= deadline {
-          due = true
-          dsn = failingDsn
-          nextInterval = min(60_000_000_000, interval * 2)
-        }
-      }
-      if due {
-        guard connection.sendMultipathFail(dataSequence: dsn, at: now, emit: emit) else {
-          // Wire backpressure is not network loss: return to the immediate
-          // publication state rather than consuming a retransmission slot.
-          if case .awaiting = failure { failAcks[id] = .owed(dsn: dsn) }
-          return 0
-        }
-        failAcks[id] = .awaiting(
-          dsn: dsn, deadline: tcpLater(now, nextInterval), interval: nextInterval)
-        return 0
+    var failAckDue = false
+    var failAckDsn: UInt64 = 0
+    var failAckNextInterval = connection.removalProbeInterval
+    var failAckWasAwaiting = false
+    switch facts.failAck(of: id) {
+    case .none:
+      break
+    case .owed(let failingDsn):
+      failAckDue = true
+      failAckDsn = failingDsn
+    case .awaiting(let failingDsn, let deadline, let interval):
+      failAckWasAwaiting = true
+      if now >= deadline {
+        failAckDue = true
+        failAckDsn = failingDsn
+        failAckNextInterval = min(60_000_000_000, interval * 2)
       }
     }
-    if let probe = removalProbes[id] {
-      if !connection.canProbeRemovalPath {
-        removalProbes.removeValue(forKey: id)
-      } else {
-        var nextProbe: (interval: UInt64, attempts: UInt8)?
-        var closeDeadPath = false
-        switch probe {
-        case .owed:
-          nextProbe = (connection.removalProbeInterval, 0)
-        case .awaiting(let deadline, let previous, let count, let activity):
-          if now < deadline { break }
+    if failAckDue {
+      guard connection.sendMultipathFail(dataSequence: failAckDsn, at: now, emit: emit) else {
+        // Wire backpressure is not network loss: return to the immediate
+        // publication state rather than consuming a retransmission slot.
+        if failAckWasAwaiting { _ = facts.setFailAck(id, .owed(dsn: failAckDsn)) }
+        return 0
+      }
+      _ = facts.setFailAck(id, .awaiting(
+        dsn: failAckDsn, deadline: tcpLater(now, failAckNextInterval),
+        interval: failAckNextInterval))
+      return 0
+    }
+    let probeState = facts.probe(of: id)
+    if case .none = probeState {
+      // No probe machine carries service work for this subflow.
+    } else if !connection.canProbeRemovalPath {
+      _ = facts.setProbe(id, .none)
+    } else {
+      var nextProbe: (interval: UInt64, attempts: UInt8)?
+      var closeDeadPath = false
+      switch probeState {
+      case .none:
+        break
+      case .owed:
+        nextProbe = (connection.removalProbeInterval, 0)
+      case .awaiting(let deadline, let previous, let count, let activity):
+        if now >= deadline {
           if count >= 3 {
-            removalProbes[id] = .closing(activity: activity)
+            _ = facts.setProbe(id, .closing(activity: activity))
             closeDeadPath = true
-            break
+          } else {
+            nextProbe = (min(60_000_000_000, previous * 2), count)
           }
-          nextProbe = (min(60_000_000_000, previous * 2), count)
-        case .closing:
-          closeDeadPath = true
         }
-        if closeDeadPath {
-          guard connection.resetForSubflow(at: now, emit: emit) else { return 0 }
-          removeSubflow(id)
-          return 0
-        }
-        if let nextProbe {
-          guard connection.sendRemovalProbe(at: now, emit: emit) else { return 0 }
-          removalProbes[id] = .awaiting(
-            deadline: tcpLater(now, nextProbe.interval), interval: nextProbe.interval,
-            attempts: nextProbe.attempts + 1,
-            activity: connection.peerActivityGeneration)
-          return 0
-        }
+      case .closing:
+        closeDeadPath = true
+      }
+      if closeDeadPath {
+        guard connection.resetForSubflow(at: now, emit: emit) else { return 0 }
+        removeSubflow(id)
+        return 0
+      }
+      if let nextProbe {
+        guard connection.sendRemovalProbe(at: now, emit: emit) else { return 0 }
+        _ = facts.setProbe(id, .awaiting(
+          deadline: tcpLater(now, nextProbe.interval), interval: nextProbe.interval,
+          attempts: nextProbe.attempts + 1,
+          activity: connection.peerActivityGeneration))
+        return 0
       }
     }
     if let echo = addressEchoes.first {
@@ -613,9 +604,9 @@ public struct MpPipe {
       addressEchoes.removeFirst()
       return 0
     }
-    if withdrawalClosures.contains(id), !pending.contains(id) {
+    if facts.marked(id, .withdrawalClosure), !pending.contains(id) {
       guard connection.finish(at: now, emit: emit) else { return 0 }
-      withdrawalClosures.remove(id)
+      _ = facts.unmark(id, .withdrawalClosure)
       return 0
     }
     if initialSubflow == id, !connection.needsInitialCapableData {
@@ -702,19 +693,20 @@ public struct MpPipe {
   /// Call after every `connection.input` on a session subflow.
   public mutating func input(subflow id: UInt64, connection: inout TcpConnection) {
     if let activity = removalProbeActivity(id), activity != connection.peerActivityGeneration {
-      removalProbes.removeValue(forKey: id)
+      _ = facts.setProbe(id, .none)
     }
     if fastClosed {
       connection.discardMultipathEvents()
       return
     }
     if connection.multipathProtocolResetPending {
-      if protocolResets.insert(id).inserted {
+      if !facts.marked(id, .protocolReset) {
+        _ = facts.mark(id, .protocolReset)
         controlEvents.append(.subflowReset(id: id, transient: false, reason: 1))
         _ = pending.remove(id)
-        failAcks.removeValue(forKey: id)
-        failResets.removeValue(forKey: id)
-        interferenceResets.remove(id)
+        _ = facts.setFailAck(id, .none)
+        _ = facts.clearFailReset(id)
+        _ = facts.unmark(id, .interferenceReset)
         scheduler.removeSubflow(id)
         scheduler.subflowFailed(id)
       }
@@ -797,9 +789,15 @@ public struct MpPipe {
           let removed = decoded.addressIds.filter { session.withdrawPeerAddress(id: $0) }
           if !removed.isEmpty {
             let ids = Set(removed)
-            for (subflow, peerId) in subflowPeerIds where ids.contains(peerId) {
-              removalProbes[subflow] = .owed
+            // Collect before mutating: the scan reads the facts table
+            // while arming the probes writes it.
+            var probeSubflows: [UInt64] = []
+            facts.forEach { subflow in
+              if let peerId = facts.peerId(of: subflow), ids.contains(peerId) {
+                probeSubflows.append(subflow)
+              }
             }
+            for subflow in probeSubflows { _ = facts.setProbe(subflow, .owed) }
             controlEvents.append(.addressRemoved(ids: removed))
           }
         }
@@ -819,8 +817,13 @@ public struct MpPipe {
           // exchange the same option is unsolicited proof of failure in the
           // other direction, and this host MUST answer MP_FAIL in reverse.
           // Either way the whole session falls back behind infinite mappings.
-          let expectingReverse = failAcks[id] != nil
-          failAcks.removeValue(forKey: id)
+          let expectingReverse: Bool
+          if case .none = facts.failAck(of: id) {
+            expectingReverse = false
+          } else {
+            expectingReverse = true
+          }
+          _ = facts.setFailAck(id, .none)
           // With multiple subflows an MP_FAIL is the affected subflow's
           // failure signal and its data reinjects elsewhere. The reverse-
           // MP_FAIL session fallback exchange exists for the contiguous
@@ -841,7 +844,7 @@ public struct MpPipe {
           readable.removeAll()
           var live: [UInt64] = []
           integrity.forEach { live.append($0) }
-          for subflow in live { fastCloseResets.insert(subflow) }
+          for subflow in live { _ = facts.mark(subflow, .fastCloseReset) }
           controlEvents.append(.fastClose)
         }
       default: break
@@ -858,10 +861,10 @@ public struct MpPipe {
           break
         case .infiniteMappingFallback:
           controlEvents.append(.fail)
-          failAcks[id] = .owed(dsn: failure)
+          _ = facts.setFailAck(id, .owed(dsn: failure))
         case .sendFail(let dataSequence):
           controlEvents.append(.fail)
-          failResets[id] = dataSequence
+          _ = facts.setFailReset(id, dsn: dataSequence)
         case .resetMiddleboxInterference:
           scheduleInterferenceReset(id)
         }
@@ -902,7 +905,7 @@ public struct MpPipe {
       // abort() advances SND.UNA to SND.NXT; do not mistake that local
       // cleanup for acknowledgments from the peer.
       _ = pending.remove(id)
-      failResets.removeValue(forKey: id)
+      _ = facts.clearFailReset(id)
       removeSubflow(id)
       connection.removeMultipathSubflowAcked { _ in }
       while connection.takeMultipathDataAckCandidate() != nil {}
@@ -973,6 +976,30 @@ final class MpPendingStore {
     // The capacity is a small compile-time constant, so the geometry is
     // always valid.
     let count = MpPendingTable.storageWords(capacity: Self.subflows)!
+    words = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: count)
+    words.initialize(repeating: 0)
+  }
+
+  deinit {
+    words.deinitialize()
+    words.deallocate()
+  }
+}
+
+/// Hosted owner of one pipe's facts-table storage (decision NET-127).
+/// Creation fixes the memory geometry at the same subflow count as the
+/// integrity registry: facts entries exist exactly for registered
+/// subflows, so correct pipe operation never reaches the full state.
+/// When the rest of the pipe converts, this memory becomes the
+/// composition owner's supply exactly as the integrity store's does.
+final class MpFactsStore {
+  static var subflows: Int { MpIntegrityStore.subflows }
+  let words: UnsafeMutableBufferPointer<UInt64>
+
+  init() {
+    // The capacity is a small compile-time constant, so the geometry is
+    // always valid.
+    let count = MpSubflowFacts.storageWords(capacity: Self.subflows)!
     words = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: count)
     words.initialize(repeating: 0)
   }
