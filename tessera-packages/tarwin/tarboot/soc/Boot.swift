@@ -307,8 +307,17 @@ public func payloadMain(
   }
   // The kernel receives a copy of the chain's tree in loader memory, with
   // room behind it for the boot set's device-tree overlays (section 6.3).
-  let treeCapacity = (Int(treeBytes) + deviceTreeOverlayRoom + 4095) & ~4095
-  guard treeBytes <= UInt64(Int.max - deviceTreeOverlayRoom - 4096),
+  // The chain's totalsize is hostile input until the whole tree validates.
+  // Bound it before conversion to Int or rounding: either operation on an
+  // unchecked value could trap or wrap before this halt path ran.
+  guard treeBytes <= UInt64(Int.max - deviceTreeOverlayRoom - 4095),
+    let treeCapacityExtent = soCMemorySpanRoundedOutward(
+      SoCMemorySpan(base: 0, length: treeBytes + UInt64(deviceTreeOverlayRoom)),
+      alignment: 4096),
+    treeCapacityExtent.length <= UInt64(Int.max)
+  else { halt(console, "the device tree cannot be copied") }
+  let treeCapacity = Int(treeCapacityExtent.length)
+  guard
     let handedTree = arenaState.pointee.bytes(treeCapacity, alignment: 4096),
     let overlayScratch = arenaState.pointee.bytes(
       deviceTreeOverlayRoom + deviceTreeOverlayPathBytes),
@@ -389,8 +398,8 @@ public func payloadMain(
       into: features),
     let driverName = arenaState.pointee.array(UnsafeRawBufferPointer.self, 1)
   else { halt(console, "boot inputs unavailable") }
-  let archivePages = SoCMemorySpan(
-    base: object.archive.base, length: (object.archive.length + 4095) & ~UInt64(4095))
+  guard let archivePages = soCMemorySpanRoundedOutward(object.archive, alignment: 4096)
+  else { halt(console, "the memory layout is unusable") }
   let layout = SoCBootMemoryLayout(
     memoryBanks: UnsafeBufferPointer(rebasing: banks[..<inventory.bankCount]),
     reservations: UnsafeBufferPointer(rebasing: reservations[..<reservationCount]),
