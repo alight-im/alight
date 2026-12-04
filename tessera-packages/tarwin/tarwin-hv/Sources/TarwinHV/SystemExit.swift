@@ -6,10 +6,18 @@ public func armSystemExit(
   allow: (UInt64, Bool) -> Bool, readGPR: (UInt64) -> UInt64
 ) -> ExitRecord? {
   if let hypercall = armHypercallExit(esr: esr) { return hypercall }
-  guard esr & (1 << 25) != 0 else { return nil }
+  guard esr >> 32 == 0, esr & (1 << 25) != 0 else { return nil }
   let ec = (esr >> 26) & 63
-  if ec == 1 && esr & 3 == 0 && !interruptPending { return idleExit() }
+  if ec == 1 {
+    // WFI's instruction-specific syndrome is zero. In particular bit zero
+    // is WFE, not WFI, and the rest of the low syndrome field is RES0.
+    guard esr & 0x1ff_ffff == 0 else { return nil }
+    return interruptPending ? nil : idleExit()
+  }
   guard ec == 0x18 else { return nil }
+  // MSR/MRS ISS bits 24...22 are RES0. Validate them before either the
+  // delegation policy or a guest register is consulted.
+  guard esr & 0x1c0_0000 == 0 else { return nil }
   let selector =
     (esr >> 20 & 3) << 14 | (esr >> 14 & 7) << 11
     | (esr >> 10 & 15) << 7 | (esr >> 1 & 15) << 3 | (esr >> 17 & 7)

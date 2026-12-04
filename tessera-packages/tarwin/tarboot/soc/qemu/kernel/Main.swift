@@ -317,9 +317,10 @@ func tableDeviceWindow(rsdp: UInt64, hardwareID name: StaticString) -> UInt64? {
 
 /// Whether the harness asks this boot for a panic and a reset. A raw
 /// payload's chain says so in the tree (`tarboot-test,panic-reset` in
-/// /chosen). A UEFI machine hands over no tree; there the harness names a
-/// file `opt/tarboot-test/panic-reset` in QEMU's firmware configuration
-/// device, which the DSDT describes as "QEMU0002": a selector register
+/// /chosen). A UEFI machine may now hand over a supplemental tree too; when
+/// that tree does not carry the harness property, the harness names the file
+/// `opt/tarboot-test/panic-reset` in QEMU's firmware configuration device,
+/// which the DSDT describes as "QEMU0002": a selector register
 /// (16 bits, big-endian, at offset 8) and a data register read a byte at a
 /// time (offset 0). Item 0x19 is the directory: a big-endian count, then
 /// 64-byte entries whose last 56 bytes are the file's name.
@@ -329,8 +330,11 @@ func panicResetAsked(deviceTree: UInt64, rsdp: UInt64) -> Bool {
     let treeBytes =
       UInt64(header.byteAt(4)) << 24 | UInt64(header.byteAt(5)) << 16
       | UInt64(header.byteAt(6)) << 8 | UInt64(header.byteAt(7))
-    return deviceTreeProperty(
+    if deviceTreeProperty(
       bytes(deviceTree, treeBytes), path: "/chosen", name: "tarboot-test,panic-reset") != nil
+    { return true }
+    // A UEFI machine may publish a supplemental device tree while the harness's
+    // reset control still travels through QEMU's firmware-configuration device.
   }
   #if arch(x86_64)
     // On x64 QEMU's firmware-configuration device is the architectural pair

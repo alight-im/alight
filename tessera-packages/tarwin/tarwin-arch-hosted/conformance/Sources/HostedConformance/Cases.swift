@@ -87,6 +87,7 @@ public struct HostedCase: Sendable {
 /// The section 34.1 suites the hosted execution knows, in catalog order.
 public enum HostedSuiteName {
   public static let objectsIPC = "objects-ipc"
+  public static let systemCalls = "system-calls"
   public static let scheduling = "scheduling"
   public static let memory = "memory"
   public static let allocator = "allocator"

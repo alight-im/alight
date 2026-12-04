@@ -33,6 +33,8 @@ final class Board: @unchecked Sendable {
   var refuseIsolation = false
   var power: [UInt64: DevicePowerState] = [:]
   var powerWrites = 0
+  /// How many retries a power write stays unfinished.
+  var powerPolls: [UInt64: Int] = [:]
   var resetsStarted: [UInt64: Int] = [:]
   /// How many polls a reset of a node stays unfinished.
   var resetPolls: [UInt64: Int] = [:]
@@ -297,6 +299,11 @@ struct BoardControl: DevicePowerHardware, DeviceResetHardware {
   mutating func writeBusPower(_ target: DevicePowerState) -> DeviceControlCompletion {
     board.note {
       $0.powerWrites += 1
+      let left = $0.powerPolls[node] ?? 0
+      guard left == 0 else {
+        $0.powerPolls[node] = left - 1
+        return .uncertain
+      }
       $0.power[node] = target
       return .complete
     }

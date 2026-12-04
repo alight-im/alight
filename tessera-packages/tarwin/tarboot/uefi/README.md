@@ -73,7 +73,9 @@ logic is the `Tarboot` library; this folder holds what makes it a program.
   boot set and boots it through the unchanged application, behind the
   stand-in with Secure Boot enforcing, to the test kernel of
   `../soc/qemu/kernel` (which builds for x64 as well; decision BO-093).
-  Passes when two boots reach `BOOT-TEST PASS` at different
+  The stand-in also publishes a minimal supplemental device tree, so the
+  kernel's overlay check is the UEFI merge of BO-095 rather than a raw-path
+  artifact. Passes when two boots reach `BOOT-TEST PASS` at different
   placements and a third, with developer mode set in the protected
   slot object, reports and measures it and leaves it set (decision BO-077).
   Then the test kernel commits a panic record and resets the machine

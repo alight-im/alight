@@ -196,6 +196,87 @@ public struct KernelTraceRingView: @unchecked Sendable {
   }
 }
 
+public enum KernelTraceDrainResult: Equatable {
+  case empty, progress, backpressure, invalid
+}
+
+/// The trace service's composed end of one mapped canonical per-CPU kernel
+/// trace ring. The value binds the untrusted shared view to the service
+/// cursor and always resumes that cursor from the ring's published tail, so a
+/// replacement service does not replay records its predecessor released. It
+/// owns no mapping; the service keeps the Memory object mapping alive for
+/// exactly the time it uses this value.
+public struct KernelTraceServiceRing: ~Copyable {
+  public let view: KernelTraceRingView
+  public private(set) var drain: KernelTraceDrain
+
+  /// Take `mapping` as one canonical kernel trace ring. Nil when its
+  /// self-describing header or geometry is not a version-1 kernel ring.
+  public init?(mapping: UnsafeMutableRawBufferPointer) {
+    guard let view = KernelTraceRingView(mapping: mapping),
+      let drain = KernelTraceDrain(capacity: view.capacity, consumed: view.tail())
+    else { return nil }
+    self.view = view
+    self.drain = drain
+  }
+
+  /// Take at most one record. Validation and sink backpressure are completed
+  /// before the shared tail moves, so malformed or undelivered evidence is
+  /// never skipped silently.
+  public mutating func step(sink: (TraceRecord) -> Bool) -> KernelTraceDrainResult {
+    drain.step(
+      head: view.head(), copyByte: { view.copyByte($0, $1) }, sink: sink,
+      releaseTail: { view.releaseTail($0) })
+  }
+}
+
+/// The trace-service cursor for one per-CPU kernel trace ring. Validation
+/// and output backpressure happen before the shared consumer tail moves:
+/// malformed or undelivered evidence can never be skipped silently. The fixed
+/// record is copied once after the head is acquired and the validated scalar
+/// record is what the sink receives.
+public struct KernelTraceDrain: ~Copyable {
+  public let capacity: UInt64
+  public private(set) var consumed: UInt64 = 0
+
+  public init?(capacity: UInt64, consumed: UInt64 = 0) {
+    guard KernelTraceRingLayout.validCapacity(capacity) else { return nil }
+    self.capacity = capacity
+    self.consumed = consumed
+  }
+
+  /// Take at most one record. A false sink result is service backpressure,
+  /// not evidence consumed.
+  public mutating func step(
+    head: UInt64,
+    copyByte: (UInt64, UInt64) -> UInt8?,
+    sink: (TraceRecord) -> Bool,
+    releaseTail: (UInt64) -> Void
+  ) -> KernelTraceDrainResult {
+    guard head >= consumed, head - consumed <= capacity else { return .invalid }
+    guard head != consumed else { return .empty }
+    let slot = consumed & (capacity - 1)
+    var bytes: InlineArray<32, UInt8> = .init(repeating: 0)
+    var missing = false
+    var index = 0
+    while index < Int(KernelTraceWireLayout.recordBytes) {
+      guard let byte = copyByte(slot, UInt64(index)) else {
+        missing = true
+        break
+      }
+      bytes[index] = byte
+      index += 1
+    }
+    guard !missing, let record = parseKernelTraceRecord({ bytes[Int($0)] }) else {
+      return .invalid
+    }
+    guard sink(record) else { return .backpressure }
+    consumed += 1
+    releaseTail(consumed)
+    return .progress
+  }
+}
+
 /// One CPU's ring and its producer, with the flag that keeps the ring
 /// single-writer.
 @usableFromInline

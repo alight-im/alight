@@ -64,6 +64,20 @@ final class SuiteExecutionTests: XCTestCase {
       })
   }
 
+  func testSystemCallDispatchSemanticsHold() {
+    let result = run("syscalls.dispatch-origin-arguments")
+    XCTAssertEqual(
+      result.outcome.status, .pass, "system-call dispatch wrong: \(result.outcome.summary)")
+    XCTAssertTrue(
+      result.outcome.rows.contains {
+        $0.hasPrefix("system-calls\tvalid-register-call-observer-pairing\tcompleted-passed")
+      })
+    XCTAssertTrue(
+      result.outcome.rows.contains {
+        $0.hasPrefix("system-calls\tx64-user-argument-tail\tcompleted-passed")
+      })
+  }
+
   func testChannelMessageSemanticsHold() {
     let result = run("objects.channel-message-semantics")
     XCTAssertEqual(

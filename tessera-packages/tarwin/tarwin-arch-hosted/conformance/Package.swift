@@ -23,6 +23,7 @@ let package = Package(
     .package(path: "../../tarwin-ipc"),
     .package(path: "../../tarwin-object"),
     .package(path: "../../tarwin-sched"),
+    .package(path: "../../tarwin-syscall"),
   ],
   targets: [
     .target(
@@ -34,6 +35,7 @@ let package = Package(
         .product(name: "TarwinIPCChannels", package: "tarwin-ipc"),
         .product(name: "TarwinObject", package: "tarwin-object"),
         .product(name: "TarwinSched", package: "tarwin-sched"),
+        .product(name: "TarwinSyscall", package: "tarwin-syscall"),
         .product(name: "KCore", package: "kcore"),
       ]),
     .executableTarget(

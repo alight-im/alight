@@ -6,7 +6,7 @@ import XCTest
 /// accepted at once, the old state remains visible for the mandatory transition
 /// time, and a D3hot-to-D0 transition with No_Soft_Reset clear can make
 /// configuration access retry while the function reinitializes.
-private final class PowerMachine {
+final class PowerMachine {
   var clock: UInt64 = 1_000
   var function = [UInt32](repeating: 0, count: 64)
   var powered = true
@@ -95,7 +95,7 @@ private final class PowerMachine {
   }
 }
 
-private struct PowerBus: PciPowerBus {
+struct PowerBus: PciPowerBus {
   let machine: PowerMachine
   func now() -> UInt64 { machine.clock }
   mutating func read32(_ offset: UInt32) -> UInt32? { machine.read32(offset) }
@@ -104,7 +104,7 @@ private struct PowerBus: PciPowerBus {
   }
 }
 
-private struct PowerDomain: PciPowerDomain {
+struct PowerDomain: PciPowerDomain {
   let machine: PowerMachine
   let separatesD3cold: Bool
   mutating func setPowered(_ powered: Bool) -> DeviceControlCompletion {
@@ -118,7 +118,7 @@ private struct PowerDomain: PciPowerDomain {
   }
 }
 
-private func makePower(
+func makePower(
   _ machine: PowerMachine, separatesD3cold: Bool = true
 ) -> PciFunctionPower<PowerBus, PowerDomain> {
   let facts = PciPowerFacts.discover { machine.read32($0) }!

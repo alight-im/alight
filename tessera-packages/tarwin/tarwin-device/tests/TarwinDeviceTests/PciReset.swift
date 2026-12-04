@@ -5,7 +5,7 @@ import XCTest
 /// A PCI function and the bridge above it, as configuration space behaves
 /// under the resets of PCI Express r6 §6.6: a reset clears the header, and
 /// the function is not to be touched for 100 ms afterwards.
-private final class ResetMachine {
+final class ResetMachine {
   var clock: UInt64 = 1_000
   var function = [UInt32](repeating: 0, count: 64)
   var bridge = [UInt32](repeating: 0, count: 64)
@@ -123,7 +123,7 @@ private final class ResetMachine {
   }
 }
 
-private struct ResetBus: PciResetBus {
+struct ResetBus: PciResetBus {
   let machine: ResetMachine
   func now() -> UInt64 { machine.clock }
   mutating func read32(_ target: PciResetTarget, _ offset: UInt32) -> UInt32? {

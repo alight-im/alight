@@ -268,10 +268,11 @@ public struct KernelLogDrain: ~Copyable {
   public let capacity: UInt64
   public private(set) var consumed: UInt64 = 0
 
-  public init?(capacity: UInt64) {
+  public init?(capacity: UInt64, consumed: UInt64 = 0) {
     guard capacity >= 64, capacity <= 65_536, (capacity & (capacity - 1)) == 0
     else { return nil }
     self.capacity = capacity
+    self.consumed = consumed
   }
 
   public mutating func step(

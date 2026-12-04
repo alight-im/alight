@@ -232,6 +232,26 @@ final class VirtFaultDirectorTests: XCTestCase {
     }
   }
 
+  func testCanceledFaultCompletesBackingHandoffButNeverPublishes() {
+    withDirector { director in
+      let share = admit(director, kind: .copyOnWrite, virtualAddress: 0x3000, write: false)
+      guard case .transaction(let transaction, _) = director.begin(
+        request(access: .write), lookup: mapping(kind: .copyOnWrite))
+      else { return XCTFail("expected transaction") }
+      XCTAssertEqual(director.completeRevokedTranslation(share), .ready)
+      _ = director.finishRevocation(transaction, complete: true)
+      XCTAssertEqual(director.cancelFaults(consumer: consumer), 1)
+      let copiedID = VirtBackingIdentity(object: 71, page: 2, backing: 84002)
+      let advanced = director.finishBacking(
+        transaction, completion: .resolvedWithoutLease(copiedID, tags: false), mappingEpoch: 1)
+      XCTAssertEqual(advanced.step, .terminal(.retry))
+      XCTAssertEqual(advanced.handoff?.identity, backingID)
+      XCTAssertNil(director.shares.lookup(copiedID, consumer: consumer, virtualAddress: 0x1000))
+      XCTAssertEqual(director.activeTransactions(), 0)
+      XCTAssertEqual(director.cancelFaults(consumer: consumer), 0)
+    }
+  }
+
   func testCompressedTaggedMemoryMustReturnWithItsTagsPreserved() {
     withDirector { director in
       guard case .transaction(let transaction, .restoreBacking(.decompress, backingID)) = director.begin(
@@ -290,6 +310,29 @@ final class VirtFaultDirectorTests: XCTestCase {
     }
   }
 
+  func testConsumerChainCostFollowsTheConsumerRatherThanBackingHistory() {
+    withDirector(shareCapacity: 1024, handoffCapacity: 1024) { director in
+      var consumers: [VirtConsumer] = []
+      for index in 0..<384 {
+        let consumer = VirtConsumer.cpu(addressSpace: UInt64(2000 + index))
+        let identity = VirtBackingIdentity(
+          object: UInt64(3000 + index), page: 0, backing: UInt64(700000 + index))
+        guard let handoff = director.handoffs.openForPublication(
+          identity, kind: .resident, lease: nil),
+          director.handoffs.publish(handoff, write: false),
+          director.shares.insert(
+            identity, consumer: consumer, virtualAddress: 0x1000,
+            write: false, execute: false) != nil
+        else { return XCTFail("failed to build consumer scale fixture") }
+        consumers.append(consumer)
+      }
+      guard let last = consumers.last else { return XCTFail("missing consumer fixture") }
+      let probes = director.shares.consumerChainProbeCount(last)
+      XCTAssertGreaterThan(probes, 0)
+      XCTAssertLessThan(probes, consumers.count)
+    }
+  }
+
   func testCachePolicyChangeRevokesEveryConsumerButReopensTheSameBackingLease() {
     let lease = VirtPagerLease(token: 92, physical: 0x9100, write: true)
     let other = VirtConsumer.cpu(addressSpace: 10)
@@ -340,9 +383,9 @@ final class VirtFaultDirectorTests: XCTestCase {
   }
 
   func testShareLookupCostFollowsItsBucketRatherThanActiveMappingHistory() {
-    withDirector(shareCapacity: 256, handoffCapacity: 256) { director in
+    withDirector(shareCapacity: 1024, handoffCapacity: 1024) { director in
       var inserted: [(VirtBackingIdentity, VirtShareHandle)] = []
-      for index in 0..<96 {
+      for index in 0..<768 {
         let identity = VirtBackingIdentity(object: UInt64(1000 + index), page: index, backing: UInt64(500000 + index))
         guard let handoff = director.handoffs.openForPublication(
           identity, kind: .resident, lease: nil),
@@ -355,7 +398,7 @@ final class VirtFaultDirectorTests: XCTestCase {
       }
       guard let last = inserted.last else { return XCTFail("missing scale fixture") }
       let probes = director.shares.lookupProbeCount(
-        last.0, consumer: consumer, virtualAddress: 96 * 4096)
+        last.0, consumer: consumer, virtualAddress: 768 * 4096)
       XCTAssertGreaterThan(probes, 0)
       XCTAssertLessThan(probes, inserted.count)
       XCTAssertNotNil(director.shares.entry(for: last.1))
