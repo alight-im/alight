@@ -22,6 +22,69 @@
 | §36 packaging / milestones | Reproducible TPK1 train package archives with end-to-end install-trust validation, canonical TRM1 metadata bound to both slots and all editions, carried FAT media and authenticated recovery-media staging/checking, deterministic raw FAT recovery volume images and protective-MBR/GPT one-ESP physical recovery disk images with exact byte validation, complete self-contained release layouts whose TRL1 format-version-2 inventory binds six artifacts including `recovery-disk.img` and whose validation byte-checks and reproduces both recovery image forms, canonical macOS ZIP64 transport archives and read-only uncompressed UDIF release disk images whose deterministic MBR-partitioned FAT payload carries exactly the six release artifacts followed by `release.trl`, with noncanonical transport, partition, filesystem and root-namespace bytes rejected before the extracted layout receives the same installation validation as `releasecheck`, served-mirror validation through the device's HTTP range transport, and canonical train-archive reconstruction from a served mirror under installation trust with exact metadata-bound size and SHA-256 evidence (`mirrorfetch`); packaging rules are portable library code, and the `tarwin-image-verify` command implementation is exercised directly against signed release fixtures for both single-image and boot-set authentication. The release command-line pipeline itself links and signs every boot-image role, composes the archive, attaches its detached proof and verifies archive authentication plus the embedded authentication of the kernel, init, DeviceKit manager, LibTessera and every policy-named driver through the tool processes, with only the kernel required to share the archive signer class; repeated archive composition and envelope attachment are byte-identical and refusals go to standard error with nonzero exit. No host build is a milestone exit. | W0 boot; W1–7 services; W8 guest boots; W9 three-ISA parity; W10 physical hardware; W11 Android windows; W12 performance. All exits unverified here. |
 | §38 App. B | TW-001–023 in [Tarwin 1.0](../../tessera/roadmap/Tarwin.md); train-specific choices in [decisions](decisions.md). | Check implementation and measurements against each decision, without weakening isolation. |
 
+### Landed evidence supplement: sequences 19022–19034
+
+The table above remains the milestone summary; this supplement records the
+Tarwin implementation and harness evidence landed after sequence 19021
+without changing the release-blocked status. Documentation-only folds,
+Tessera user-interface work, Apple-framework compatibility work under
+`kios/` and non-Tarwin framework or infrastructure work in the same
+sequence range are not listed as implementation evidence. Test-only
+corrections are folded only where they change what the evidence proves.
+
+- Boot, architecture, image and loader evidence: link-closure resolution
+  and installation now prove ownership of the module table's pinned record
+  backing as part of the closure memory contract. The caller supplies the
+  exact backing buffer with which `ImageModuleTable` was initialized because
+  the table keeps that storage private; resolution and withdrawal prove it
+  disjoint from the closure images, dependency order, import-start input,
+  flat import words, handles, order marks, immutable image file/section/name
+  bytes and install evidence before the first write or placement. Overlap
+  is malformed input rather than a partial resolution, rollback or module
+  write, and the loader-memory embedded probe carries the same ownership
+  boundary. rv64 live-translation probe evidence now measures ASID width at
+  the exact Bare-satp boot state before translation is first enabled,
+  records width-plus-one in direct-mapped RAM, restores zero and fences the
+  trial, then requires the same width after translation is live. Zero can
+  only mean the boot measurement never ran, so boot admission and later
+  scheduler setup cannot silently disagree about ASID discovery. These are
+  host, embedded-compile and QEMU probe facts, not physical-hardware
+  acceptance.
+- Memory evidence: measured reclamation and virt-joined background
+  LZ4-to-zstd recompression now compose as one serialized pressure-thread
+  maintenance turn. When the pass clock opens an epoch, the resident and
+  compressed aging join runs exactly once inside the measured reclamation
+  pass before availability is snapshotted, and victim-ordered recompression
+  consumes that same aging report after reclamation rather than halving
+  ages a second time. A clean full conversion quantum still continues on a
+  later turn, but continuation caused by spent conversion budget performs
+  victim work without inventing another aging epoch; the recompression
+  scheduler and clock mutation remain owned by the maintenance state. The
+  independent recompression entry point remains intact, every quantum is
+  bounded, scratch is reused only after the measured pass has returned, and
+  no step sleeps, allocates or re-enters the memory owner.
+- Hosted macOS power evidence: `MacPowerHost.assertions` centralizes the
+  process's proactive IOKit power assertions for the hosted machine. While
+  policy requires continuity, `.userIdleSystemSleep` prevents automatic
+  user-idle system sleep and `.userIdleDisplaySleep` prevents user-idle
+  display dimming while scanout is active; neither assertion prevents lid
+  close, explicit user sleep, low-battery sleep or thermal sleep. State
+  changes are idempotent rather than churning assertions, acquisition is
+  all-or-nothing, release failure keeps the exact assertion identifier
+  tracked for a later retry, `stop()` releases every owned assertion, and
+  transition cost is scale-tested without retained history. This is hosted
+  power-policy integration evidence, not physical battery or thermal
+  endurance evidence.
+- Harness and CI evidence: continuous-integration object-cache keys now
+  include the workflow object's own fingerprint because the workflow defines
+  the compile and test invocations. Objects built under earlier validation
+  flags therefore cannot be restored as exact same-input evidence after a
+  workflow-flag change, and the workflow-shape check refuses matrix cache
+  keys that omit this input. Unrelated workflow edits deliberately cost one
+  cache generation, which is the safe direction for an input this broad.
+  This strengthens CI evidence hygiene but does not itself add a boot,
+  conformance or performance verdict.
+
 ### Landed evidence supplement: sequences 18996–19021
 
 The table above remains the milestone summary; this supplement records the
