@@ -279,7 +279,7 @@ on:
         type: boolean
   schedule:
     # Seven minutes past each hour: frequent enough to keep the mirror current
-    # while batching the one-minute Cairn backports into one validation range.
+    # while batching the Cairn mirror pushes into one validation range.
     # The hour matters: starting a faster overlapping batch cannot reuse the
     # still-running batch as its green base, so it would redo the same range
     # rather than reduce runner demand.
