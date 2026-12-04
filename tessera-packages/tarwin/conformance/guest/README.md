@@ -50,7 +50,7 @@ packages' cases still run on target while the compile gate fails for it.
 | `Sources/GuestRuntime` | The heap and the C routines Embedded Swift expects. `Heap.swift` is also built for the host and tested in `GuestEvidenceTests`. |
 | `Sources/GuestPlatform` | Serial port, firmware configuration, power-off and processor start for the three QEMU machines. `Idle.swift` holds the Boot clock, the wake alarm, the low-power wait, processor parking and the wake-capable alarm device the power cases use. |
 | `Sources/GuestSuite` | The transcript writer, SHA-256 of the inputs, the case runner and trap reporting. |
-| `Sources/GuestCases` | The cases. `LimitEngine.swift` measures a limit; `Limits.swift` names the kernel mechanism behind each §32 limit; `ObjectsAndIPC.swift` holds the Objects and IPC cases `Scheduling.swift` the Scheduling cases, `Allocator.swift` the Allocator cases, `Memory.swift` the Memory cases, `Probes.swift` the Probes cases, `Loader.swift` the Loader and code signing cases and `Trace.swift` the Trace cases. `Gpu.swift` holds the §22 GPU cases and KMetal on the paravirtual GPU. `Power.swift` runs the suspend-resume cycles of the §34.1 Power suite. |
+| `Sources/GuestCases` | The cases. `LimitEngine.swift` measures a limit; `Limits.swift` names the kernel mechanism behind each §32 limit; `ObjectsAndIPC.swift` holds the Objects and IPC cases `Scheduling.swift` the Scheduling cases, `Allocator.swift` the Allocator cases, `Memory.swift` the Memory cases, `Probes.swift` the Probes cases, `Loader.swift` the Loader and code signing cases, `Security.swift` the Security cases and `Trace.swift` the Trace cases. `Gpu.swift` holds the §22 GPU cases and KMetal on the paravirtual GPU. `Power.swift` runs the suspend-resume cycles of the §34.1 Power suite. |
 | `run-plan.sh` | Builds the image, boots it on the three QEMU machines with a plan of the named cases and scores the serial logs; the `check-*-guest.sh` scripts call it. `TARWIN_GUEST_KEEP` names a directory to copy the serial logs to. |
 | `Sources/GuestMain` | Entry from the boot stub. |
 
@@ -400,6 +400,15 @@ process is created and no page table is written: a page-in is the loader's
 check of a frame the case owns. On aarch64 the instruction key is installed
 and enabled only around each PACIA or AUTIA, so the rest of the image runs
 unsigned.
+
+
+The Security cases run `TarwinSecurity` (§25) on the machine. The first is
+`security.capability-only`: every ambient-authority form is denied before the
+object check, a live handle of the required family with the required rights is
+admitted, and a malformed request, missing or unresolved capability, rights
+escape, wrong object family or missing right is refused. This is evidence for
+the kernel's capability-only admission predicate, not for page-table or
+control-flow enforcement.
 
 The Trace cases run `TarwinTrace` (§28) on the machine. Every ring lies
 between two guard pages the kernel is never told about, is written through

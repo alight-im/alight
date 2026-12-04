@@ -202,7 +202,7 @@ private func loaderAccepts(_ image: [UInt8], _ architecture: KernelImageArchitec
     #expect(throws: KernelLinkError.self) { try link(input) }
   }
 
-  @Test func relocationOfCodeOrReadOnlyDataIsRefused() {
+  @Test func relocationOfCodeOrReadOnlyDataIsRefused() throws {
     var input = StaticLink(architecture: .x64)
     input.relocations = [.init(offset: input.codeAt + 8, type: 8, addend: input.codeAt)]
     #expect(throws: KernelLinkError.self) { try link(input) }
@@ -220,6 +220,24 @@ private func loaderAccepts(_ image: [UInt8], _ architecture: KernelImageArchitec
     #expect(throws: KernelLinkError.self) { try link(input) }
     input.relocations = [.init(offset: input.dataAt, type: 8, addend: 1 << 40)]
     #expect(throws: KernelLinkError.self) { try link(input) }
+    // The header page is outside the mapped image; the image-end boundary
+    // is not. Both facts come through the relocation contract, not the
+    // layout of this fixture.
+    input.relocations = [.init(offset: input.dataAt, type: 8, addend: 0)]
+    #expect(throws: KernelLinkError.self) { try link(input) }
+    input.relocations = [.init(offset: input.dataAt, type: 8, addend: input.codeAt - 1)]
+    #expect(throws: KernelLinkError.self) { try link(input) }
+    // The fixture intentionally leaves an unmapped page between the
+    // relocated read-only load and writable data.
+    let relocatedEnd = input.relocatedAt + UInt64(input.relocatedSlots * 8)
+    let gap = (relocatedEnd + input.page - 1) / input.page * input.page
+    try #require(gap < input.dataAt)
+    input.relocations = [.init(offset: input.dataAt, type: 8, addend: gap)]
+    #expect(throws: KernelLinkError.self) { try link(input) }
+    input.relocations = [.init(offset: input.dataAt, type: 8, addend: input.codeAt)]
+    let end = try link(input).layout.extents.imageEnd
+    input.relocations = [.init(offset: input.dataAt, type: 8, addend: end)]
+    #expect(throws: Never.self) { try link(input) }
   }
 
   @Test func positionDependentOrForeignInputIsRefused() {

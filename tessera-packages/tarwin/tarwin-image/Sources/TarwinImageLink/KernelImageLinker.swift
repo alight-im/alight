@@ -365,7 +365,14 @@ public func linkKernelImage(
           "relative relocation slot is outside file-backed relocatable data (a text or read-only relocation)"
         )
       }
-      guard addend <= imageEnd else {
+      // The first page is ELF headers and deliberately unmapped; alignment
+      // gaps between protection classes are unmapped as well. A target must
+      // lie in one load's page-granularity memory extent, with the image-end
+      // boundary itself admitted for the linker's boundary symbols.
+      let targetInLoad = loads.values.contains { load in
+        addend >= load.start && addend < pageUp(load.memoryEnd)
+      }
+      guard targetInLoad || addend == imageEnd else {
         throw .relocation("relative relocation target is outside the image")
       }
       if requireLandingPads, addend >= code.start, addend < code.fileEnd,

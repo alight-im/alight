@@ -125,6 +125,31 @@ final class RingObjectTests: XCTestCase {
     XCTAssertEqual(host.observers.pointee.observedCount, 0)
   }
 
+  /// Tarwin §10.5 rule 2 with §16.2: signal waits for an event pair may be
+  /// submitted through a port ring. A user signal written on one end and
+  /// PEER_CLOSED from that end's close complete in the ring through the
+  /// other end, with no system call made to rearm either wait.
+  func testEventPairWaitsSubmittedThroughTheRingCompleteInTheRing() {
+    let host = Host(channels: 1)
+    var ring = RingProcess(host)
+    let made = ring.observers.call(TarwinCall.eventPairCreate, [])
+    XCTAssertEqual(made.status, 0)
+    let first = made.first
+    let second = made.second
+
+    ring.wait(second, mask: TarwinSignal.user0, .once, key: 42)
+    ring.wait(second, mask: TarwinSignal.peerClosed, .once, key: 43)
+    XCTAssertEqual(ring.completions(), [])
+
+    ring.observers.signal(first, set: TarwinSignal.user0)
+    XCTAssertEqual(
+      ring.completions(), [Done(key: 42, error: 0, result: UInt64(TarwinSignal.user0))])
+    ring.observers.close(first)
+    XCTAssertEqual(
+      ring.completions(), [Done(key: 43, error: 0, result: UInt64(TarwinSignal.peerClosed))])
+    ring.observers.close(second)
+  }
+
   /// A wait for a signal that is already asserted completes in the turn
   /// that carries it, and a repeating wait reports again after each report
   /// is read while the signal stays asserted, until it is cancelled.
