@@ -448,7 +448,9 @@ with a keyed source index, NET-080) and `NetBuffers`
 (`NetScatter`: a receive operation's snapshot of pinned spans, their
 addresses and lengths in the owner's words with the fill cursor in the
 handle value, and the §15.2 peer-record writer over an inline address,
-NET-081).
+NET-081) and `EndpointGrant` (the object-and-port-credit pair every
+asynchronous endpoint operation holds, generic over its payload with
+the hosted conformances beside their classes, NET-082).
 
 Not converted: every other file of `Sources/TarwinNet`. The heaviest are
 the pump and the worker (classes holding dictionaries and arrays of
