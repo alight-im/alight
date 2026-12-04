@@ -64,7 +64,8 @@ final class KMetalParavirtualPresentationTests: XCTestCase {
       }
       guard
         let texture = textures.create(
-          context: context, binding: sourceBinding, width: 4, height: 4,
+          context: context, binding: sourceBinding, width: 4, height: 4, depth: 1, layers: 1, mipLevels: 1,
+          sampleCount: 1, format: 1, layout: 1, compression: 0,
           usage: KMetalTextureUsage.presentSource),
         case .submitted(let second) = queue.present(
           .texture(texture), deadline: 40, now: 7, context: context, textures: &textures)
@@ -231,7 +232,8 @@ final class KMetalParavirtualPresentationTests: XCTestCase {
         XCTAssertTrue(recovery.enroll(context: 0, epoch: context.epoch))
         guard
           let texture = textures.create(
-            context: context, binding: sourceBinding, width: 4, height: 4,
+            context: context, binding: sourceBinding, width: 4, height: 4, depth: 1, layers: 1, mipLevels: 1,
+            sampleCount: 1, format: 1, layout: 1, compression: 0,
             usage: KMetalTextureUsage.presentSource),
           case .submitted(let frame) = queue.present(
             .clear(0xff11_2233), deadline: 20, now: 1, context: context, textures: &textures)
@@ -262,7 +264,8 @@ final class KMetalParavirtualPresentationTests: XCTestCase {
         XCTAssertNil(textures.resolve(texture, context: context))
         XCTAssertNil(
           textures.create(
-            context: context, binding: 5, width: 4, height: 4,
+            context: context, binding: 5, width: 4, height: 4, depth: 1, layers: 1, mipLevels: 1,
+            sampleCount: 1, format: 1, layout: 1, compression: 0,
             usage: KMetalTextureUsage.presentSource), "an ended epoch created an object")
         drained.deviceQuiet = true
         XCTAssertTrue(queue.retire(textures: &textures, drained: { drained.deviceQuiet }))

@@ -46,14 +46,16 @@ final class KMetalScaleBenchmarkTests: XCTestCase {
       for index in 0..<65_534 {
         guard
           let texture = textures.create(
-            context: context, binding: UInt64(1000 + index), width: 4, height: 4,
+            context: context, binding: UInt64(1000 + index), width: 4, height: 4, depth: 1, layers: 1, mipLevels: 1,
+            sampleCount: 1, format: 1, layout: 1, compression: 0,
             usage: KMetalTextureUsage.renderTarget)
         else { return XCTFail() }
         others.append(texture)
       }
       guard
         let source = textures.create(
-          context: context, binding: sourceBinding, width: 4, height: 4,
+          context: context, binding: sourceBinding, width: 4, height: 4, depth: 1, layers: 1, mipLevels: 1,
+          sampleCount: 1, format: 1, layout: 1, compression: 0,
           usage: KMetalTextureUsage.presentSource)
       else { return XCTFail() }
       let read = sourceGrant(memory, grant)
@@ -77,7 +79,8 @@ final class KMetalScaleBenchmarkTests: XCTestCase {
         let victim = iteration % others.count
         guard textures.destroy(others[victim], drained: { true }),
           let texture = textures.create(
-            context: context, binding: 7, width: 4, height: 4,
+            context: context, binding: 7, width: 4, height: 4, depth: 1, layers: 1, mipLevels: 1,
+            sampleCount: 1, format: 1, layout: 1, compression: 0,
             usage: KMetalTextureUsage.renderTarget),
           textures.resolve(texture, context: context) != nil
         else { return false }

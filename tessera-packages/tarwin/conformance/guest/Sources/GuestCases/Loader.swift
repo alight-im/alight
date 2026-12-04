@@ -287,24 +287,46 @@ private struct Judge {
   }
 }
 
-private func withJudge(_ context: inout CaseContext, _ body: (inout Observations, inout Judge) -> Void)
-{
+private func withJudge(
+  _ context: inout CaseContext, behavior: StaticString,
+  _ body: (inout Observations, inout Judge) -> Bool
+) {
   let heap = HeapMark()
-  guard var judge = Judge() else {
-    context.fail("the signed fixture image is a well-formed native image with its signing notes")
-    return
-  }
   // The capture grows on the same heap, so the case's own observations are
   // kept aside until its storage is returned and the heap compared.
   var checks = Observations()
-  let imageBytes = UInt64(judge.pristine.count)
-  if checks.expect(
-    judge.admit(judge.pristine) == nil, "the signed image is admitted under its pinned root")
-  {
-    body(&checks, &judge)
+  var imageBytes: UInt64 = 0
+  var completed = false
+  if var judge = Judge() {
+    imageBytes = UInt64(judge.pristine.count)
+    if checks.expect(
+      judge.admit(judge.pristine) == nil, "the signed image is admitted under its pinned root")
+    {
+      completed = body(&checks, &judge)
+    }
+    judge.release()
+  } else {
+    checks.fail("the signed fixture image is a well-formed native image with its signing notes")
   }
-  judge.release()
   let returned = heap.restored
+  context.capture.text("tarwin-loader-health\tv1\t26.11.1\n")
+  context.capture.row("collection", context.collection)
+  context.capture.row("key", context.key)
+  context.capture.row("arch", context.architecture)
+  context.capture.row("build", context.build)
+  let outcome: StaticString
+  if completed {
+    outcome = checks.failureCount == 0 ? "completed-passed" : "completed-failed"
+  } else {
+    outcome = checks.failureCount == 0 ? "incomplete" : "failed-incomplete"
+  }
+  context.capture.text("loader-behavior")
+  context.capture.byte(9)
+  context.capture.text(behavior)
+  context.capture.byte(9)
+  context.capture.text(outcome)
+  context.capture.byte(10)
+  context.capture.text("end\ttarwin-loader-health\n")
   context.capture.note("signed image bytes", imageBytes)
   checks.report(&context)
   context.expect(returned, "the case returned the heap to its starting state")
@@ -312,7 +334,7 @@ private func withJudge(_ context: inout CaseContext, _ body: (inout Observations
 
 // MARK: loader.image-integrity
 
-private func imageIntegrity(_ context: inout Observations, _ judge: inout Judge) {
+private func imageIntegrity(_ context: inout Observations, _ judge: inout Judge) -> Bool {
   let entry = judge.codeOffset &+ Int(judge.inspected.entry &- judge.codeAddress)
   let chainBytes = Int(load(judge.pristine, judge.signature.lowerBound &+ 4, 4))
   context.expect(
@@ -362,11 +384,12 @@ private func imageIntegrity(_ context: inout Observations, _ judge: inout Judge)
     "a signer class the image's profile does not accept is refused")
   context.expect(
     judge.admit(judge.pristine) == nil, "the unchanged image is still admitted afterwards")
+  return true
 }
 
 // MARK: loader.expiry-revocation
 
-private func expiryAndRevocation(_ context: inout Observations, _ judge: inout Judge) {
+private func expiryAndRevocation(_ context: inout Observations, _ judge: inout Judge) -> Bool {
   context.expect(
     judge.admit(judge.pristine, year: 40, month: 1, week: 1) == .deliveryUnitExpired,
     "after the delivery unit's expiry train the image is refused as expired")
@@ -393,6 +416,7 @@ private func expiryAndRevocation(_ context: inout Observations, _ judge: inout J
     "a revocation of another build identifier does not refuse this image")
   context.expect(
     judge.admit(judge.pristine) == nil, "with no revocation the image is admitted again")
+  return true
 }
 
 // MARK: loader.trust-state
@@ -474,7 +498,7 @@ private func catalogLoad(
   }
 }
 
-private func trustState(_ context: inout Observations, _ judge: inout Judge) {
+private func trustState(_ context: inout Observations, _ judge: inout Judge) -> Bool {
   let roots = judge.storage.values(ImageTrustRoot.self, 4)
   roots.initialize(repeating: ImageTrustRoot())
   let otherRoots = judge.storage.values(ImageTrustRoot.self, 4)
@@ -485,7 +509,7 @@ private func trustState(_ context: inout Observations, _ judge: inout Judge) {
     let need = imageCatalogRequirement(judge.inspected, file: judge.pristine, framework: false)
   else {
     context.expect(false, "the fixture has a train and one executable segment")
-    return
+    return false
   }
   let nodes = judge.storage.values(BlakeCv.self, need.pageNodes)
   guard
@@ -494,12 +518,12 @@ private func trustState(_ context: inout Observations, _ judge: inout Judge) {
       roots: otherRoots, buckets: judge.storage.values(Int32.self, 4))
   else {
     context.expect(false, "a trust store is made over pinned storage")
-    return
+    return false
   }
   guard var catalog = ImageCatalog(records: records, buckets: judge.storage.values(Int32.self, 2))
   else {
     context.expect(false, "a catalog is made over pinned storage")
-    return
+    return false
   }
   guard
     var trust = KernelImageTrust(
@@ -509,7 +533,7 @@ private func trustState(_ context: inout Observations, _ judge: inout Judge) {
       developerMode: false, now: fixtureInstant, store: store)
   else {
     context.expect(false, "the trust state takes a canonical empty revocation list")
-    return
+    return false
   }
   guard
     var certified = KernelImageTrust(
@@ -519,7 +543,7 @@ private func trustState(_ context: inout Observations, _ judge: inout Judge) {
       developerMode: false, now: fixtureInstant, store: otherStore)
   else {
     context.expect(false, "the trust state takes a canonical empty revocation list")
-    return
+    return false
   }
   var memory = JudgementBlocks()
   let image = judge.pristine
@@ -662,11 +686,12 @@ private func trustState(_ context: inout Observations, _ judge: inout Judge) {
     "the image is judged again on the new day")
   context.expect(catalog.validate(), "the catalog's records are consistent")
   context.expect(memory.live == 0, "every judgement returned its workspace")
+  return true
 }
 
 // MARK: loader.train-target
 
-private func trainAndTarget(_ context: inout Observations, _ judge: inout Judge) {
+private func trainAndTarget(_ context: inout Observations, _ judge: inout Judge) -> Bool {
   context.expect(
     judge.admit(judge.pristine, year: 26, month: 10, week: 1) == .builtForAnotherTrain,
     "an image built for a later train than the running one is refused")
@@ -695,14 +720,15 @@ private func trainAndTarget(_ context: inout Observations, _ judge: inout Judge)
     judge.admit(judge.flipped(judge.codeOffset), year: 26, month: 10, week: 1)
       == .signatureInvalid,
     "a tampered image on an earlier train is refused for its signature")
+  return true
 }
 
 // MARK: loader.page-integrity
 
-private func pageIntegrity(_ context: inout Observations, _ judge: inout Judge) {
+private func pageIntegrity(_ context: inout Observations, _ judge: inout Judge) -> Bool {
   guard let capacity = NativePageIndex.capacity(fileBytes: judge.pristine.count) else {
     context.fail("the image has a page index capacity")
-    return
+    return false
   }
   let nodes = judge.storage.values(BlakeCv.self, capacity)
   guard
@@ -711,7 +737,7 @@ private func pageIntegrity(_ context: inout Observations, _ judge: inout Judge) 
       file: judge.pristine, image: judge.inspected, programHeader: judge.codeHeader, index: index)
   else {
     context.fail("the page index of the admitted image matches its signed build identifier")
-    return
+    return false
   }
   let page = Int(segment.pageSize)
   let frame = judge.storage.values(UInt8.self, page)
@@ -785,7 +811,7 @@ private func pageIntegrity(_ context: inout Observations, _ judge: inout Judge) 
   let first = segment.rva
   guard fill(first), let firstProof = witnesses(first, proof) else {
     context.fail("the first page has a proof")
-    return
+    return false
   }
   // The stored bytes of one page under another page's proof.
   if pages > 1, let secondProof = witnesses(first &+ segment.pageSize, otherProof) {
@@ -832,6 +858,7 @@ private func pageIntegrity(_ context: inout Observations, _ judge: inout Judge) 
     state.prepare(segment: segment, pageRVA: first, frame: frame, witnesses: firstProof)
       == .alreadyInvalid && state.invalid,
     "after one invalid page the image stays invalid, even for a page as stored")
+  return true
 }
 
 // MARK: loader.relocations
@@ -1055,10 +1082,20 @@ private func relocations(_ context: inout CaseContext) {
 func loaderCases() -> [GuestCase] {
   [
     GuestCase("loader.relocations") { context in relocations(&context) },
-    GuestCase("loader.image-integrity") { context in withJudge(&context, imageIntegrity) },
-    GuestCase("loader.page-integrity") { context in withJudge(&context, pageIntegrity) },
-    GuestCase("loader.expiry-revocation") { context in withJudge(&context, expiryAndRevocation) },
-    GuestCase("loader.train-target") { context in withJudge(&context, trainAndTarget) },
-    GuestCase("loader.trust-state") { context in withJudge(&context, trustState) },
+    GuestCase("loader.image-integrity") { context in
+      withJudge(&context, behavior: "image-integrity", imageIntegrity)
+    },
+    GuestCase("loader.page-integrity") { context in
+      withJudge(&context, behavior: "page-integrity", pageIntegrity)
+    },
+    GuestCase("loader.expiry-revocation") { context in
+      withJudge(&context, behavior: "expiry-revocation", expiryAndRevocation)
+    },
+    GuestCase("loader.train-target") { context in
+      withJudge(&context, behavior: "train-target", trainAndTarget)
+    },
+    GuestCase("loader.trust-state") { context in
+      withJudge(&context, behavior: "trust-state", trustState)
+    },
   ]
 }

@@ -13,10 +13,11 @@ KMetal's API and `MTL4Driver` protocols are stated in `kios/KMetal`.
 ## What is here
 
 - `TarwinKMetal`: contexts and epochs (Tarwin.md section 22.6), textures
-  with drain-gated destruction (sections 22.6 and 22.7), shared events as
-  timelines that advance only on exact completion or failure (section
-  22.9), and serial presentation queues with work-interval deadlines and
-  separate GPU completion and compositor release (sections 22.8 and 22.9).
+  with exact format, layout, compression and usage metadata plus drain-gated
+  destruction (sections 22.6 and 22.7), shared events as timelines that
+  advance only on exact completion or failure (section 22.9), and serial
+  presentation queues with work-interval deadlines and separate GPU
+  completion and compositor release (sections 22.8 and 22.9).
   API-visible state is validated before anything is encoded (section 22.5).
   The target has no dependencies, allocates nothing after setup and compiles
   for Embedded Swift. It also holds the driver's allocator of a GPU address
