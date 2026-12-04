@@ -62,6 +62,54 @@ final class TRFSJournalReservationBoundaryTests: XCTestCase {
     }
   }
 
+  func testReservedSectorIOIsMountBoundAndSurvivesWriterFencing() {
+    withScratch { scratch in
+      let media = MemoryMedia(sectors: 8)
+      var committer = TRFSJournalCommitter(media: media, scratch: scratch, mount: 7)!
+      XCTAssertTrue(committer.formatBlank())
+      XCTAssertTrue(committer.beginTransaction())
+      let lease = committer.reserveExtent(sectors: 2)!
+      let first = sectorBytes(96)
+
+      // Until the reservation transaction publishes, its sectors are merely
+      // uncommitted tail space and are not yet mutable extent contents.
+      first.withUnsafeBytes { input in
+        XCTAssertFalse(committer.writeReservedSector(2, lease: lease, from: input))
+      }
+      XCTAssertTrue(committer.commit(head: .empty))
+
+      first.withUnsafeBytes { input in
+        XCTAssertTrue(committer.writeReservedSector(2, lease: lease, from: input))
+        XCTAssertFalse(committer.writeReservedSector(4, lease: lease, from: input))
+      }
+      var readback = Array(repeating: UInt8(0), count: 4096)
+      readback.withUnsafeMutableBytes { output in
+        XCTAssertTrue(committer.readReservedSector(2, lease: lease, into: output))
+      }
+      XCTAssertEqual(readback, first)
+
+      // A failed or uncertain publication fences transactions, not the already
+      // committed extent. The fence cannot make those sectors allocatable by
+      // another writer, so swap-style boot-scoped access remains safe.
+      media.durableWritesThenFails = true
+      XCTAssertTrue(committer.beginTransaction())
+      sectorBytes(97).withUnsafeBytes { XCTAssertEqual(committer.appendSector($0), 4) }
+      XCTAssertFalse(committer.commit(head: reference(to: sectorBytes(97), sector: 4)))
+      XCTAssertTrue(committer.fenced)
+      sectorBytes(98).withUnsafeBytes { input in
+        XCTAssertTrue(committer.writeReservedSector(3, lease: lease, from: input))
+      }
+
+      var remounted = TRFSJournalCommitter(media: media.reboot(), scratch: scratch, mount: 8)!
+      guard case .selected = remounted.recover() else {
+        return XCTFail("uncertain extent volume did not recover")
+      }
+      sectorBytes(99).withUnsafeBytes { input in
+        XCTAssertFalse(remounted.writeReservedSector(3, lease: lease, from: input))
+      }
+    }
+  }
+
   func testUncertainFlushCompletionFencesEvenThoughDataReachedStableStorage() {
     withScratch { scratch in
       let media = MemoryMedia(sectors: 8)

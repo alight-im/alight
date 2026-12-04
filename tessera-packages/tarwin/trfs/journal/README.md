@@ -19,22 +19,27 @@ Implemented pieces:
 - writer fencing after a failed or uncertain flush/anchor publication;
 - append-only committed-sector admission, including rewrite of only
   unreachable failed-transaction tail sectors and the bounded, mount-bound
-  mutability of committed reserved extents;
+  in-place I/O of committed reserved extents (which remains available to a
+  writer fenced by a later failed publication, as TRFS requires);
 - deterministic power-cut injection before or after numbered writes, flushes
   and durable writes, including lost completions after a device operation may
   have reached media.
 
 The package uses caller-owned storage and performs no heap allocation in its
 library target. It does not choose keys, encryption or a digest primitive for
-media; its fixed SHA-256 is the TRFS v1 anchor checksum. Data and metadata
-authentication remains the record layer's responsibility through the head
-verification callback.
+media; its fixed SHA-256 is the TRFS v1 anchor checksum and sector-reference
+digest. Data and metadata chain validation remains the record layer's
+responsibility through the head verification callback. A mount incarnation
+token is supplied by the caller, which must never reuse it for a later mount
+of the same volume; the journal compares tokens exactly and does not invent a
+random or machine-global namespace for them.
 
 Host tests cover power loss on both sides of every write/flush/anchor
 boundary, torn anchors without relying on 4 KiB atomicity, uncertain durable
 writes, rewrite of uncommitted tail sectors, backward high-water rejection,
 reserved-extent bindings and scale behavior. `TRFSJournalScaleBenchmarkTests`
-shows recovery reads exactly two sectors independent of volume size/history
-and committed-sector admission cost does not scan history.
+shows recovery reads exactly two sectors independent of volume size/history,
+committed-sector and reservation admission cost does not scan history, and
+reserved-slot I/O cost does not grow with extent length or history.
 `check-embedded.sh` compiles the library as allocation-free Embedded Swift for
 aarch64, x64 and rv64 without linking or booting a kernel.

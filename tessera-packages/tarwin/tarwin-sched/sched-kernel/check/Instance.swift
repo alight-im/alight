@@ -111,6 +111,11 @@ public func checkSchedulerInstance(
   }
   if case .removed = scheduler.remove(1) { seen += 1 }
   if scheduler.reviewFrequency(clusterOf: 0) { seen += 1 }
+  if scheduler.applyThermalReaction(
+    cluster: 0, policy: ThermalThrottlePolicy(windowNS: 1_000_000, backgroundCapPpb: 0)) != nil
+  {
+    seen += 1
+  }
   seen += scheduler.clusterCounts(of: 0)?.passes ?? 0
   seen += UInt64(scheduler.clusterCount)
   seen += scheduler.counters.reschedulesSent

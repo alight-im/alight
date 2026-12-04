@@ -228,7 +228,9 @@ extension KernelTaskContext: ProcessCreationContext where M: ProcessLaunchMachin
     unsafe child.pointee.lock.lock()
     unsafe tasks.pointee.treeLock.lock()
     unsafe child.pointee.identity = request.identity
-    unsafe child.pointee.systemCallRange = image.systemCallRange
+    if let range = image.systemCallRange {
+      unsafe child.pointee.recordSystemCallRange(range)
+    }
     var admitted: ProcessCreateOutcome? = nil
     var qos: UInt8 = 2
     if let policy = unsafe tasks.pointee.tree.policy(child.pointee.execution.job),

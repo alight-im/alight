@@ -175,6 +175,8 @@ public struct DeepDeadlineCenter: ~Copyable {
   @_semantics("tarwin.context.any")
   private func count(boot: Bool) -> Int { boot ? bootCount : monotonicCount }
 
+  // Invariant: as `at`. `index` is a live slot whose positions are maintained
+  // only by the heap operations serialized with this center.
   @_semantics("tarwin.context.any")
   private func position(of index: Int, boot: Bool) -> Int {
     unsafe boot ? slots[index].bootPosition : slots[index].monotonicPosition
@@ -290,6 +292,16 @@ public struct DeepDeadlineCenter: ~Copyable {
     } else {
       publish(key, publication: .none)
     }
+  }
+
+  /// The clock base of a live registration, or nil for a foreign/reused key.
+  /// Owners use this to fail closed when a projection helper requires a
+  /// particular center domain; the key remains kernel-private either way.
+  // Invariant: as `publish`.
+  @_semantics("tarwin.context.any")
+  public func domain(of key: DeepDeadlineKey) -> DeepDeadlineDomain? {
+    guard owns(key) else { return nil }
+    return unsafe slots[key.index].domain
   }
 
   /// Remove the registration and any publication it holds. Later use of the

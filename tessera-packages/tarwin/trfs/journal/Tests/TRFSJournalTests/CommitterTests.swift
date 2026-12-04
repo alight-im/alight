@@ -10,6 +10,30 @@ final class TRFSJournalCommitterTests: XCTestCase {
     return committer
   }
 
+  func testBlankRecoveryNeverAutoformatsOrWrites() {
+    withScratch { scratch in
+      let media = MemoryMedia(sectors: 8)
+      var committer = TRFSJournalCommitter(media: media, scratch: scratch, mount: 1)!
+      XCTAssertEqual(committer.recover(), .blank)
+      XCTAssertNil(committer.anchor)
+      XCTAssertEqual(media.events, [])
+      XCTAssertTrue(media.stable.allSatisfy { $0.allSatisfy { $0 == 0 } })
+    }
+  }
+
+  func testFormatterAcceptsOnlyTwoReadableAllZeroAnchors() {
+    withScratch { scratch in
+      let media = MemoryMedia(sectors: 8)
+      media.stable[0][100] = 1
+      var committer = TRFSJournalCommitter(media: media, scratch: scratch, mount: 1)!
+      XCTAssertFalse(committer.formatBlank())
+      XCTAssertEqual(committer.lastFailure, .invalidInput)
+      XCTAssertNil(committer.anchor)
+      XCTAssertEqual(media.events, [])
+      XCTAssertEqual(media.stable[0][100], 1)
+    }
+  }
+
   func testFormatAndCommitUseAppendFlushDurableAnchorOrder() {
     withScratch { scratch in
       let media = MemoryMedia(sectors: 8)
@@ -171,6 +195,75 @@ final class TRFSJournalCommitterTests: XCTestCase {
     }
   }
 
+  func testFailedAppendAbandonsTheWholeTransactionBeforeReuse() {
+    withScratch { scratch in
+      let media = MemoryMedia(sectors: 8)
+      var format = TRFSJournalCommitter(media: media, scratch: scratch, mount: 1)!
+      XCTAssertTrue(format.formatBlank())
+      let power = TRFSJournalPowerCutMedia(base: media)
+      var committer = TRFSJournalCommitter(media: power, scratch: scratch, mount: 1)!
+      XCTAssertEqual(committer.recover(), .selected(format.anchor!))
+      power.failAfterWrite = 1
+
+      let uncertain = sectorBytes(71)
+      let replacement = sectorBytes(72)
+      XCTAssertTrue(committer.beginTransaction())
+      uncertain.withUnsafeBytes { XCTAssertNil(committer.appendSector($0)) }
+      XCTAssertFalse(committer.sectors.transactionActive)
+      XCTAssertFalse(committer.commit(head: reference(to: uncertain, sector: 2)))
+      XCTAssertEqual(committer.lastFailure, .transactionInactive)
+
+      // The false write answer may have left the first bytes in the device
+      // cache, but they are in no anchor. A fresh transaction starts at the
+      // same tail and replaces them before any publication can name them.
+      XCTAssertTrue(committer.beginTransaction())
+      replacement.withUnsafeBytes { XCTAssertEqual(committer.appendSector($0), 2) }
+      XCTAssertTrue(committer.commit(head: reference(to: replacement, sector: 2)))
+      XCTAssertEqual(media.stable[2], replacement)
+      XCTAssertEqual(committer.anchor?.generation, 2)
+    }
+  }
+
+  func testPowerCutInsideWriteThenFlushAnchorRecoversExactlyOneSide() {
+    for cutAfterAnchorWrite in [true, false] {
+      withScratch { scratch in
+        let media = WriteFlushMemoryMedia(sectors: 8)
+        var format = TRFSJournalCommitter(media: media, scratch: scratch, mount: 1)!
+        XCTAssertTrue(format.formatBlank())
+        var committer = TRFSJournalCommitter(media: media, scratch: scratch, mount: 1)!
+        guard case .selected = committer.recover() else {
+          return XCTFail("formatted write+flush volume did not recover")
+        }
+
+        let publicationSlot = ((committer.anchor?.generation ?? 1) + 1) & 1
+        if cutAfterAnchorWrite {
+          media.cutAfterWriteSector = publicationSlot
+        } else {
+          media.cutAfterFlushIncludingSector = publicationSlot
+        }
+        let bytes = sectorBytes(83)
+        XCTAssertTrue(committer.beginTransaction())
+        bytes.withUnsafeBytes { XCTAssertEqual(committer.appendSector($0), 2) }
+        let committed = committer.commit(head: reference(to: bytes, sector: 2))
+
+        var recovered = TRFSJournalCommitter(media: media.reboot(), scratch: scratch, mount: 2)!
+        guard case .selected(let anchor) = recovered.recover() else {
+          return XCTFail("write+flush anchor cut made the volume unmountable")
+        }
+        if cutAfterAnchorWrite {
+          XCTAssertFalse(committed)
+          XCTAssertEqual(anchor.generation, 1)
+          XCTAssertEqual(anchor.firstUnused, 2)
+        } else {
+          XCTAssertTrue(committed)
+          XCTAssertEqual(anchor.generation, 2)
+          XCTAssertEqual(anchor.firstUnused, 3)
+          XCTAssertEqual(media.stable[2], bytes)
+        }
+      }
+    }
+  }
+
   func testEveryPublicationBoundaryRecoversEitherTheOldOrWholeNewGeneration() {
     enum Cut {
       case beforeWrite1, afterWrite1, beforeWrite2, afterWrite2
@@ -212,13 +305,19 @@ final class TRFSJournalCommitterTests: XCTestCase {
         guard case .selected(let anchor) = recovered.recover() else {
           return XCTFail("cut \(cut) made the volume unmountable")
         }
-        if anchor.generation == 1 {
-          XCTAssertEqual(anchor.firstUnused, 2, "cut \(cut) exposed part of the transaction")
-        } else {
-          XCTAssertEqual(anchor.generation, 2, "cut \(cut) recovered an impossible generation")
+        if cut == .afterDurable {
+          // A cut after the durable anchor operation is after the point of
+          // publication: the whole new generation is the only stable outcome.
+          XCTAssertEqual(anchor.generation, 2, "cut \(cut) lost a durable publication")
           XCTAssertEqual(anchor.firstUnused, 4, "cut \(cut) exposed a partial high-water mark")
           XCTAssertEqual(media.stable[2], one)
           XCTAssertEqual(media.stable[3], two)
+        } else {
+          // Every earlier cut is before the point of publication. Unreachable
+          // sectors may be in the device cache or even stable, but recovery
+          // must select the complete old generation and reuse their tail.
+          XCTAssertEqual(anchor.generation, 1, "cut \(cut) exposed part of the transaction")
+          XCTAssertEqual(anchor.firstUnused, 2, "cut \(cut) exposed a partial high-water mark")
         }
       }
     }
