@@ -155,6 +155,11 @@ name: Release
 #   Symbolic links, submodules and other non-regular objects are refused
 #   before either export is extracted, so the build cannot read runner state
 #   or source bytes the tagged commit does not carry;
+# - Linux planning, validation and build containers resolve one
+#   multi-architecture Swift image through its immutable digest, then
+#   validate the active compiler as a Linux Swift 6.4.2 toolchain before
+#   evidence runs. A mutable image tag cannot move the compiler underneath
+#   one release or turn a wrong image into matching two-pass evidence;
 # - macOS legs validate the runner's active Xcode 27 toolchain through
 #   xcodebuild rather than discovering a toolchain through machine-specific
 #   installation paths: the xcode-27 runner label is the environment
@@ -221,7 +226,7 @@ jobs:
     name: Release automation regression tests (Linux)
     if: github.event_name != 'workflow_dispatch'
     runs-on: ubuntu-24.04
-    container: swift:6.4.2-noble
+    container: swift:6.4.2-noble@sha256:97b9d09f1e922ee794067ea8eec4874083c97d2d5027a6a409e398d82ebca016
     timeout-minutes: 10
     steps:
       # Same transient-checkout isolation as the release path: the push or
@@ -234,6 +239,8 @@ jobs:
         run: sleep 15
       - if: steps.checkout-first.outcome == 'failure'
         uses: actions/checkout@v7
+      - name: Require the Swift 6.4.2 Linux toolchain
+        run: bash .github/scripts/check_linux_toolchain.sh
       - name: Regression-test the release automation
         run: bash .github/scripts/test_release_scripts.sh
 
@@ -263,7 +270,7 @@ jobs:
     name: Release plan
     if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
-    container: swift:6.4.2-noble
+    container: swift:6.4.2-noble@sha256:97b9d09f1e922ee794067ea8eec4874083c97d2d5027a6a409e398d82ebca016
     timeout-minutes: 10
     outputs:
       macos: ${{ steps.info.outputs.macos }}
@@ -284,6 +291,8 @@ jobs:
         run: sleep 15
       - if: steps.checkout-first.outcome == 'failure'
         uses: actions/checkout@v7
+      - name: Require the Swift 6.4.2 Linux toolchain
+        run: bash .github/scripts/check_linux_toolchain.sh
       - name: Regression-test the release automation
         run: bash .github/scripts/test_release_scripts.sh
       - id: info
@@ -322,7 +331,7 @@ jobs:
     if: github.event_name == 'workflow_dispatch'
     needs: plan
     runs-on: ubuntu-24.04
-    container: swift:6.4.2-noble
+    container: swift:6.4.2-noble@sha256:97b9d09f1e922ee794067ea8eec4874083c97d2d5027a6a409e398d82ebca016
     timeout-minutes: 90
     steps:
       # Checkout crosses the network before any release evidence can run.
@@ -336,6 +345,8 @@ jobs:
         run: sleep 15
       - if: steps.checkout-first.outcome == 'failure'
         uses: actions/checkout@v7
+      - name: Require the Swift 6.4.2 Linux toolchain
+        run: bash .github/scripts/check_linux_toolchain.sh
       - name: Run the registered validation suites
         env:
           PKG: ${{ inputs.package }}
@@ -461,7 +472,7 @@ jobs:
     needs: [plan, validate-linux, validate-macos]
     if: github.event_name == 'workflow_dispatch' && needs.plan.outputs.linux != '[]'
     runs-on: ${{ matrix.bin.runner }}
-    container: swift:6.4.2-noble
+    container: swift:6.4.2-noble@sha256:97b9d09f1e922ee794067ea8eec4874083c97d2d5027a6a409e398d82ebca016
     timeout-minutes: 90
     strategy:
       fail-fast: false
@@ -479,6 +490,8 @@ jobs:
         run: sleep 15
       - if: steps.checkout-first.outcome == 'failure'
         uses: actions/checkout@v7
+      - name: Require the Swift 6.4.2 Linux toolchain
+        run: bash .github/scripts/check_linux_toolchain.sh
       - name: Build ${{ matrix.bin.product }} reproducibly
         env:
           RELEASE_PATHS: ${{ needs.plan.outputs.release_paths }}
