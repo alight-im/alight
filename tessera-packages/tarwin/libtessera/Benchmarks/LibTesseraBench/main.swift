@@ -190,6 +190,20 @@ if let reader = PowerPage(page: UnsafeRawBufferPointer(powerPage)) {
 }
 powerPage.deallocate()
 
+// System.info is fixed-record copying from a read-only page: constant work
+// and no kernel entry, independent of the topic.
+do {
+  let page = UnsafeMutableRawBufferPointer.allocate(byteCount: 16_384, alignment: 16_384)
+  page.initializeMemory(as: UInt8.self, repeating: 0)
+  if let information = SystemInfoPage(page: UnsafeRawBufferPointer(page)) {
+    var sum: UInt64 = 0
+    measure("System.info Machine from the shared page", iterations: iterations) { _ in
+      sum &+= (try? tessera.machineInfo(page: information))?.memoryTotal ?? 0
+    }
+  }
+  page.deallocate()
+}
+
 // The machine's counter, and a clock read through the time page with it:
 // constant, with no kernel entry.
 do {

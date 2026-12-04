@@ -3,6 +3,7 @@ import LibTesseraNative
 import LibTesseraTarwin
 import Synchronization
 import TarwinABI
+import TarwinCallKernel
 import TarwinRandomCore
 import TarwinTime
 import Testing
@@ -214,4 +215,135 @@ final class GenerationPublisher: @unchecked Sendable {
     kernel.publish(low: 0, high: 0)
     #expect(draw(&generator, &tessera) != nil)
   }
+}
+
+/// Writes the system-information page as the kernel does: the machine-wide
+/// topics by `PublishedSystemInfo`, then this process's session where the
+/// per-process page continues.
+private func publishSystemInfoPage(
+  _ page: UnsafeMutableRawBufferPointer, app: UInt64, process: UInt64, job: UInt64, main: Bool
+) -> Bool {
+  let version = SystemVersionFacts(
+    osCalVer: 2027_03, libTesseraAbi: 7, buildId: 0xB01D_0000_1234, debugImage: true,
+    certified: false)
+  let machine = SystemMachineFacts(
+    arch: 2, pageSize: 16_384, cpuCount: 12, performanceCpuCount: 8,
+    memoryTotal: 48 << 30, cacheLineSize: 128, features: 0xFEA7, model: 0x0D0E)
+  let device = SystemDeviceFacts(
+    deviceClass: 3, dynamicPlatform: 1, formFactor: 4, certified: true, attested: false)
+  let limits = SystemLimitFacts(
+    maxHandles: 1001, maxChannelMessageBytes: 1002, maxChannelHandles: 1003,
+    maxChannelQueueMessages: 1004, maxChannelQueueBytes: 1005, maxPortUserPackets: 1006,
+    defaultStackSize: 40 * 16_384, maxPathBytes: 1008, maxNameBytes: 1009,
+    maxFileSize: 1010, maxMappingBytes: 1011, maxThreads: 1012, maxProcessesInJob: 1013,
+    maxStreamBuffers: 1014, maxLogMessageBytes: 1015)
+  guard PublishedSystemInfo(
+    page: page, version: version, machine: machine, kernelVersion: (9, 8, 7), device: device,
+    limits: limits) != nil
+  else { return false }
+  let session = SystemInfoPageLayout.offset(topic: InfoTopic.session.rawValue)
+  Wire.put(app, page, session)
+  Wire.put(process, page, session + 8)
+  Wire.put(job, page, session + 16)
+  Wire.put(UInt64(main ? 1 : 0), page, session + 24)
+  return true
+}
+
+@Test func systemInfoReadsItsSharedPageWithoutEnteringTheKernel() throws {
+  try onEveryISA { tessera, _ in
+    let storage = UnsafeMutableRawBufferPointer.allocate(byteCount: 16_384, alignment: 16_384)
+    defer { storage.deallocate() }
+    #expect(publishSystemInfoPage(storage, app: 0xA0, process: 0xB1, job: 0xC2, main: true))
+    let page = try #require(SystemInfoPage(page: UnsafeRawBufferPointer(storage)))
+    // The process page is the kernel's machine-wide publication plus the
+    // process's own session, and a page holds it many times over.
+    #expect(SystemInfoPageLayout.byteCount == PublishedSystemInfo.byteCount + SessionInfo.byteCount)
+    #expect(SystemInfoPageLayout.byteCount <= storage.count)
+
+    var raw = [UInt8](repeating: 0, count: MachineInfo.byteCount + 17)
+    let copied = try raw.withUnsafeMutableBytes {
+      try tessera.systemInfo(.machine, out: $0, page: page)
+    }
+    #expect(copied == MachineInfo.byteCount)
+
+    let version = try tessera.versionInfo(page: page)
+    #expect(version.osCalVer == 2027_03 && version.libTesseraAbi == 7)
+    #expect(version.buildId == 0xB01D_0000_1234 && version.isDebugImage && !version.isCertified)
+    let machine = try tessera.machineInfo(page: page)
+    #expect(machine.arch == 2 && machine.pageSize == 16_384 && machine.cpuCount == 12)
+    #expect(machine.performanceCpuCount == 8 && machine.memoryTotal == 48 << 30)
+    #expect(machine.cacheLineSize == 128 && machine.features == 0xFEA7 && machine.model == 0x0D0E)
+    let backend = try tessera.backendInfo(page: page)
+    #expect(backend.kind == BackendInfo.Kind.native.rawValue)
+    #expect(backend.major == 9 && backend.minor == 8 && backend.patch == 7 && backend.kernelRights)
+    let device = try tessera.deviceInfo(page: page)
+    #expect(device.deviceClass == 3 && device.dynamicPlatform == 1 && device.formFactor == 4)
+    #expect(device.certified && !device.attested)
+    let limits = try tessera.limitsInfo(page: page)
+    #expect(limits.maxHandles == 1001 && limits.maxChannelMessageBytes == 1002)
+    #expect(limits.maxChannelQueueBytes == 1005 && limits.defaultStackSize == 40 * 16_384)
+    #expect(limits.maxFileSize == 1010 && limits.maxThreads == 1012)
+    #expect(limits.maxStreamBuffers == 1014 && limits.maxLogMessageBytes == 1015)
+    let session = try tessera.sessionInfo(page: page)
+    #expect(session.appId == 0xA0 && session.processId == 0xB1 && session.jobId == 0xC2)
+    #expect(session.isMain)
+
+    // Every answer came from the page: no valid read entered the kernel.
+    #expect(tessera.gate.entries == 0)
+  }
+}
+
+@Test func theSystemInfoPageHasTheCallsRefusalsWithoutEnteringTheKernel() throws {
+  try onEveryISA { tessera, _ in
+    let storage = UnsafeMutableRawBufferPointer.allocate(byteCount: 16_384, alignment: 16_384)
+    defer { storage.deallocate() }
+    #expect(publishSystemInfoPage(storage, app: 1, process: 2, job: 3, main: false))
+    let page = try #require(SystemInfoPage(page: UnsafeRawBufferPointer(storage)))
+
+    var small = [UInt8](repeating: 0xEE, count: MachineInfo.byteCount - 1)
+    let short = small.withUnsafeMutableBytes { raw -> TesseraError? in
+      do {
+        _ = try tessera.systemInfo(.machine, out: raw, page: page)
+        return nil
+      } catch let error as TesseraError { return error } catch { return nil }
+    }
+    #expect(short?.code == .bufferTooSmall)
+    #expect(short?.detail == UInt64(MachineInfo.byteCount))
+    #expect(small.allSatisfy { $0 == 0xEE })
+
+    var enough = [UInt8](repeating: 0, count: VersionInfo.byteCount)
+    let wrongVersion = enough.withUnsafeMutableBytes { raw -> TesseraError? in
+      do {
+        _ = try tessera.systemInfo(.version, version: 2, out: raw, page: page)
+        return nil
+      } catch let error as TesseraError { return error } catch { return nil }
+    }
+    #expect(wrongVersion?.code == .invalidArgument)
+    #expect(enough.allSatisfy { $0 == 0 })
+    #expect(tessera.gate.entries == 0)
+  }
+}
+
+@Test func memoryThatIsNotASystemInfoPageIsNotRead() {
+  let storage = UnsafeMutableRawBufferPointer.allocate(byteCount: 16_384, alignment: 16_384)
+  defer { storage.deallocate() }
+  let whole = UnsafeRawBufferPointer(storage)
+  #expect(SystemInfoPage(page: UnsafeRawBufferPointer(rebasing: whole[8...])) == nil)
+  #expect(SystemInfoPage(page: UnsafeRawBufferPointer(rebasing: whole[..<128])) == nil)
+  #expect(SystemInfoPage(page: UnsafeRawBufferPointer(start: nil, count: 0)) == nil)
+}
+
+@Test func theSystemInfoPageFollowsTheGenerationPage() throws {
+  for bits: UInt64 in [47, 56] {
+    for size: UInt64 in [4096, 16_384] {
+      let generation = try #require(GenerationPage.address(userRangeBits: bits, pageSize: size))
+      let information = try #require(SystemInfoPage.address(userRangeBits: bits, pageSize: size))
+      // The next page of the shared region, inside the user range.
+      #expect(information == generation + size)
+      #expect(information % size == 0)
+      #expect(information + size <= UInt64(1) << bits)
+    }
+  }
+  #expect(SystemInfoPage.address(userRangeBits: 48, pageSize: 4096) == nil)
+  #expect(SystemInfoPage.address(userRangeBits: 47, pageSize: 8192) == nil)
 }

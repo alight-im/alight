@@ -47,7 +47,7 @@ the A.3 argument block), enters once, and decodes the result.
 | `Performance.swift` | Performance sessions (section 28.3, LT-034): create for a thread or process of the caller or, with the `Debug` resource, the whole machine; start with a `CounterSelection`, read, stop; `PerformanceSample`, the sample record read in place |
 | `Probes.swift` | `Probe.attach` (section 27.4, LT-035, LT-042) for the services holding the `Probe` resource: the image with its detached signature, and one Memory object per declared map; and `ProbeRingReader`, the no-trap reading end of a probe's ring map, over that Memory object |
 | `TraceRing.swift` | A thread's trace ring (section 28.2, LT-037): `ThreadTraceRing` writes the six `Trace` operations as records into the ring with no kernel entry, `TraceEnableMap` is the shared bitmap that says whether a category is recorded, `TraceCategory` a category with its bit |
-| `Diagnostics.swift` | Log, trace, crash reporter, debug, `System.info` |
+| `Diagnostics.swift`, `SystemInfoPage.swift` | Log, trace, crash reporter, debug, `System.info`; the shared read-only page `System.info` is read from with no kernel entry (LT-047) |
 
 ## Tests
 
@@ -245,8 +245,10 @@ no more threads than one sample covers, and a seed the kernel cannot write
 to the process seeds nothing. The test hands the kernel its boot seed and
 samples, reports the machine's generation and writes the page.
 `SharedPageTests` reads the host's own counter through `ArchitecturalCounter`
-under a time page the kernel's writer calibrated, and draws from per-thread
-generators against a generation page a second thread replaces.
+under a time page the kernel's writer calibrated, reads every `System.info`
+topic from the page the kernel's `PublishedSystemInfo` writes with no kernel
+entry, and draws from per-thread generators against a generation page a
+second thread replaces.
 
     nice -n 10 swift test -j 2 --filter LibTesseraNativeTests
 
@@ -328,8 +330,8 @@ Both need `swiftc`, `clang`, `ld.lld`, `llvm-objcopy`, `llvm-objdump` and
 
 prints the user-side cost per operation (marshalling, wire format, path
 check, entitlement lookup, uncontended lock, shared-page reads, the
-machine's counter and a clock read through the time page, a generation
-check and a random draw, serving a
+machine's counter and a clock read through the time page, a `System.info`
+record from its shared page, a generation check and a random draw, serving a
 call and a server loop round (reply and next receive in one call), TLS layout, a whole thread spawn with its reclaim, a virtual CPU's
 exit decode, a dirty log per page from 16 MiB to 64 GiB of guest memory,
 the device calls, with an interrupt inventory and a vector allocation
@@ -341,5 +343,5 @@ and with 64, a probe ring record read from a ring of 64 slots and of
 65,536, and a trace event of a disabled category and one written to a ring
 of 64 slots and of 65,536).
 
-Choices made where the specification is silent are LT-001 to LT-046 in
+Choices made where the specification is silent are LT-001 to LT-047 in
 `../docs/decisions.md`.

@@ -103,15 +103,7 @@ return_record() {
 
 # The firmware directory holding <file>: the one named, or one QEMU searches.
 firmware_directory() {
-    local qemu=$1 file=$2 directory
-    if [[ -n ${QEMU_FIRMWARE:-} ]]; then
-        [[ -f $QEMU_FIRMWARE/$file ]] && { echo "$QEMU_FIRMWARE"; return 0; }
-        return 1
-    fi
-    while IFS= read -r directory; do
-        [[ -f $directory/$file ]] && { echo "$directory"; return 0; }
-    done < <("$qemu" -L help)
-    return 1
+    bash "$here/qemu-firmware.sh" "$1" "$2"
 }
 
 echo "building the evaluator"
@@ -441,20 +433,7 @@ soc_chain() {
 # QEMU's variable store with that identity as platform key, key exchange key
 # and the one signer firmware accepts, Secure Boot enforcing.
 secure_boot_store() {  # <directory> <variable store template>
-    local directory=$1 template=$2 owner
-    command -v virt-fw-vars >/dev/null && command -v sbsign >/dev/null \
-        || { echo "run.sh: secure-uefi needs virt-fw-vars and sbsign on PATH" >&2; exit 2; }
-    "${OPENSSL:-openssl}" req -x509 -newkey rsa:2048 -nodes -days 2 \
-        -subj "/CN=Tarwin end-to-end boot, QEMU only" \
-        -keyout "$directory/secure-boot.key" -out "$directory/secure-boot.pem" \
-        >"$directory/secure-boot.log" 2>&1 \
-        || { cat "$directory/secure-boot.log" >&2; exit 2; }
-    owner=$(python3 -c 'import uuid; print(uuid.uuid4())')
-    virt-fw-vars --input "$template" --output "$directory/secure-vars.fd" \
-        --set-pk "$owner" "$directory/secure-boot.pem" --add-kek "$owner" "$directory/secure-boot.pem" \
-        --add-db "$owner" "$directory/secure-boot.pem" --secure-boot \
-        >>"$directory/secure-boot.log" 2>&1 \
-        || { cat "$directory/secure-boot.log" >&2; exit 2; }
+    bash "$here/secure-boot-store.sh" "$1" "$2"
 }
 
 # Boot the complete boot set through tarboot's UEFI application under EDK II,
