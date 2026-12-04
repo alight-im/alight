@@ -1,6 +1,6 @@
 import Foundation
 import TarwinArchHostedMachine
-import TarwinLoader
+@testable import TarwinLoader
 import TarwinLoaderKernel
 import TarwinLoaderMemory
 import TarwinLoaderProtected
@@ -136,6 +136,25 @@ final class ImageLaunchWorld {
     .admitted(
       code.inspected,
       KernelEntitlements(mask: entitlements.reduce(0) { $0 | 1 << UInt64($1.rawValue) }))
+  }
+
+  /// The fixture's admitted image with only its entry changed. `inspectELF`
+  /// itself refuses such an image; this constructs the inconsistent value
+  /// directly so the launch's last entry check and rollback are exercised
+  /// rather than mistaken for dead code.
+  func admissionWithEntry(
+    _ entry: UInt64, entitlements: [KernelEntitlement] = [.hypervisor]
+  ) throws -> (file: [UInt8], admission: LoaderExecutionAdmission) {
+    let inspected = InspectedImage(
+      entry: entry, notes: code.inspected.notes,
+      programHeaders: code.inspected.programHeaders,
+      loaderRecords: code.inspected.loaderRecords)
+    return (
+      code.file,
+      .admitted(
+        inspected,
+        KernelEntitlements(mask: entitlements.reduce(0) { $0 | 1 << UInt64($1.rawValue) }))
+    )
   }
 
   func bind(
@@ -391,6 +410,46 @@ final class ImageProcessLaunchTests: XCTestCase {
 
       // The failed load is not sticky: the same storage and process slot take
       // the correctly bound image afterwards.
+      _ = try launched(world.launch(owner: 7, target, in: protected, placement: placement))
+    }
+  }
+
+  /// Section 11.2 step 1: a process never starts at an address the image
+  /// did not make executable. The entry check is after binding, so the
+  /// refusal must undo the whole load and leave the instance reusable.
+  func testAnEntryOutsideExecutablePagesUndoesTheWholeLaunch() throws {
+    let world = try ImageLaunchWorld()
+    let protected = try protectedData()
+    try protected.machine.run(cpu: 0) {
+      let free = world.load.data.objects.pointee.freeOrdinaryPages()
+      let placement = try world.placement(1 << 20)
+      let base = placement.range.lowerBound
+      let space = try world.load.data.world.process(base: base, pages: 4)
+      let target = world.load.target(space, base: base)
+      let bad = try world.admissionWithEntry(UInt64(CodeImageFixture.writableDataRVA))
+      var machine = world.load.data.machine
+      let result = try bad.file.withUnsafeBytes { file in
+        try world.withBinder { binder, _ in
+          protected.kernel.launchExecutable(
+            owner: 7, admission: bad.admission, jobCeiling: ~0,
+            file: file, code: world.code.segment, train: 26, plan: world.plan,
+            protection: world.protection, objects: world.load.data.objects,
+            storage: world.load.storage, target: target, placement: placement,
+            staging: world.load.data.staging, frame: world.load.data.world.frame,
+            machine: &machine, binder: &binder)
+        }
+      }
+
+      guard case .noEntry = result else { return XCTFail("a data-page entry launched: \(result)") }
+      XCTAssertTrue(world.load.storage.isUnloaded)
+      XCTAssertEqual(protected.liveProcessCount, 0)
+      XCTAssertEqual(protected.liveImageCount, 0)
+      XCTAssertNil(space.pointee.queryMapping(base + 3 * page))
+      XCTAssertEqual(world.load.data.objects.pointee.freeOrdinaryPages(), free)
+      XCTAssertTrue(world.load.data.staging.allSatisfy { $0 == 0 })
+
+      // The refused entry is not sticky: the same storage and process slot
+      // take the correctly admitted image afterwards.
       _ = try launched(world.launch(owner: 7, target, in: protected, placement: placement))
     }
   }

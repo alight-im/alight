@@ -239,13 +239,19 @@ public struct UsbHIDDriver: ~Copyable {
   public mutating func resumed() -> Result<Void, DriverError> { pipe.listen() }
 
   /// Handles one completion carrying this driver's tag: delivers the report
-  /// and asks for the next. Returns whether the input service should be
-  /// signalled; `deviceRemoved` when the device is gone.
-  public mutating func completed(_ completion: UsbCompletion) -> Result<Bool, DriverError> {
-    let stamp = completion.microframe &* 125_000
+  /// and asks for the next. `timestampNanoseconds` is the monotonic time at
+  /// which the interrupt handler observed the completion; the Input ring's
+  /// records are on that clock, not on the controller's frame counter.
+  /// Returns whether the input service should be signalled; `deviceRemoved`
+  /// when the device is gone.
+  public mutating func completed(
+    _ completion: UsbCompletion, timestampNanoseconds: UInt64
+  ) -> Result<Bool, DriverError> {
     var notify = false
     return pipe.completed(completion) { report in
-      if case .success(let signal) = device.received(report, timestampNanoseconds: stamp) {
+      if case .success(let signal) = device.received(
+        report, timestampNanoseconds: timestampNanoseconds)
+      {
         notify = signal
       }
       return notify
@@ -280,13 +286,18 @@ public struct UsbHIDSensorDriver: ~Copyable {
   public mutating func resumed() -> Result<Void, DriverError> { pipe.listen() }
 
   /// Handles one completion carrying this driver's tag: one report is one
-  /// sample. Returns whether the sensor service should be signalled. A
-  /// report that is no sample of a sensor that was asked for is counted by
-  /// the hub and left out.
-  public mutating func completed(_ completion: UsbCompletion) -> Result<Bool, DriverError> {
-    let stamp = completion.microframe &* 125_000
+  /// sample. `timestampNanoseconds` is the monotonic time at which the
+  /// interrupt handler observed the completion; the sensor ring's records are
+  /// on that clock, not on the controller's frame counter. Returns whether
+  /// the sensor service should be signalled. A report that is no sample of a
+  /// sensor that was asked for is counted by the hub and left out.
+  public mutating func completed(
+    _ completion: UsbCompletion, timestampNanoseconds: UInt64
+  ) -> Result<Bool, DriverError> {
     return pipe.completed(completion) { report in
-      if case .success(let signal) = hub.received(report, timestampNanoseconds: stamp) {
+      if case .success(let signal) = hub.received(
+        report, timestampNanoseconds: timestampNanoseconds)
+      {
         return signal
       }
       return false

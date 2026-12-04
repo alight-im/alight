@@ -111,11 +111,7 @@ public struct KiosTree: Sendable {
     extraSwiftFlags: [String] = [], excluding: Set<String> = [],
     destination: Destination? = nil
   ) async throws -> [String] {
-    var modules = sdk.appending(path: "usr/lib/kios", directoryHint: .isDirectory)
-    if let destination,
-       let triple = destination.targetTriple {
-      modules = modules.appending(path: triple, directoryHint: .isDirectory)
-    }
+    let modules = Self.kiosModuleDirectory(in: sdk, for: destination)
     try FileManager.default.createDirectory(at: modules, withIntermediateDirectories: true)
     let umbrella = try await umbrellaPackage(using: driver, excluding: excluding)
     var request = BuildRequest(package: umbrella.directory, configuration: configuration)
@@ -197,6 +193,15 @@ public struct KiosTree: Sendable {
         """.utf8).write(to: settings)
     }
     return built
+  }
+
+  /// The SDK directory that receives modules for `destination`: the root
+  /// K-module directory for the host, or its target-triple child for a
+  /// cross-build.
+  static func kiosModuleDirectory(in sdk: URL, for destination: Destination?) -> URL {
+    let root = sdk.appending(path: "usr/lib/kios", directoryHint: .isDirectory)
+    guard let triple = destination?.targetTriple else { return root }
+    return root.appending(path: triple, directoryHint: .isDirectory)
   }
 
   /// Writes `<tree>/.kcode/sdk-umbrella/Package.swift`: one executable-free

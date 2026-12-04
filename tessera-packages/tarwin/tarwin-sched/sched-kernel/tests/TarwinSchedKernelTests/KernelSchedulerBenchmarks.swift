@@ -438,3 +438,20 @@ final class KernelSchedulerBenchmarks: XCTestCase {
     }
   }
 }
+
+extension KernelSchedulerBenchmarks {
+  /// A first-use trap beside the thread limit's worth of resident threads:
+  /// validation and the machine decision touch the running thread's own
+  /// queue entry, not the residency population.
+  func testExtendedVectorTrapBenchmarkAtThreadLimit() {
+    let scheduler = filled()
+    XCTAssertTrue(scheduler.wake(1))
+    FlatPlatform.drain()
+    FlatPlatform.state.cpu = scheduler.resident(of: 1)!
+    measure {
+      for _ in 0..<1_024 {
+        XCTAssertEqual(scheduler.extendedVectorFirstUse(.sve, thread: 1), .refused)
+      }
+    }
+  }
+}

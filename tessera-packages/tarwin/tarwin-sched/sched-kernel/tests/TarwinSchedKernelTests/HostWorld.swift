@@ -19,6 +19,14 @@ struct HostMachine: SchedulerMachine {
   mutating func enterIdle() {}
   mutating func endCPUAccounting(executing: UInt64, charging: UInt64) {}
   mutating func beginCPUAccounting(executing: UInt64, charging: UInt64) {}
+  mutating func enableExtendedVector(
+    _ unit: ExtendedVectorUnit, thread: UInt64, mask: UInt8
+  ) -> Bool {
+    guard let context = Thread.current.threadDictionary["context"] as? HostContext else {
+      return false
+    }
+    return context.world.noteVectorEnable(unit, thread: thread, mask: mask)
+  }
 }
 
 /// The target meter's clock in the host world. The world's scheduler threads
@@ -87,6 +95,32 @@ final class HostWorld: @unchecked Sendable {
   private var requests: [(cluster: UInt32, hz: UInt64)] = []
   private var ceiling = UInt64.max
   private var intervalExits: [UInt64] = []
+  private var vectorEnables: [(unit: ExtendedVectorUnit, thread: UInt64, mask: UInt8)] = []
+  private var enabledVectorUnits = UInt8.max
+
+  /// The first-use enable calls the machine model received.
+  var vectorEnableCalls: [(unit: ExtendedVectorUnit, thread: UInt64, mask: UInt8)] {
+    power.lock()
+    defer { power.unlock() }
+    return vectorEnables
+  }
+
+  /// Restrict the lazy units this machine model has, as a processor without
+  /// one does. Set before the threads that use it run.
+  func setEnabledVectorUnits(_ mask: UInt8) {
+    power.lock()
+    enabledVectorUnits = mask
+    power.unlock()
+  }
+
+  /// Record a first-use enable and answer as the machine model's units do.
+  func noteVectorEnable(_ unit: ExtendedVectorUnit, thread: UInt64, mask: UInt8) -> Bool {
+    power.lock()
+    vectorEnables.append((unit, thread, mask))
+    let enabled = enabledVectorUnits & unit.bit != 0
+    power.unlock()
+    return enabled
+  }
 
   var workIntervalExits: [UInt64] {
     power.lock()

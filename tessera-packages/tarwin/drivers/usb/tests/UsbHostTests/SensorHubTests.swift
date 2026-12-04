@@ -119,6 +119,10 @@ final class SensorHubTests: XCTestCase {
       .success(InterruptSource(interrupt: InterruptHandle(rawValue: 5)!, backend: line))
     }
     func delay() -> any UsbDelay { model }
+    func monotonicNanoseconds() -> UInt64 {
+      // The system clock need not share the controller frame counter's epoch.
+      5_000_000_000_000 + model.clock.microseconds * 1000
+    }
     func inputStream(device: UsbDeviceInfo, interface: UInt8) throws(DriverError)
       -> InputReportWriter
     {
@@ -216,6 +220,7 @@ final class SensorHubTests: XCTestCase {
     bench.settle()
     let samples = stream.take()
     XCTAssertEqual(samples.map(\.kind), [.accelerometer])
+    XCTAssertGreaterThanOrEqual(samples.first?.timestampNanoseconds ?? 0, 5_000_000_000_000)
     let values = samples.first?.values ?? []
     XCTAssertEqual(values.count, 3)
     if values.count == 3 {
@@ -224,8 +229,11 @@ final class SensorHubTests: XCTestCase {
     }
     XCTAssertEqual(stream.strays, 0)
     XCTAssertEqual(bench.environment.sensorSignals, 1)
-    // The key went to the other service, on the other ring.
-    XCTAssertEqual(bench.environment.inputs.first?.events().count, 2)
+    // The key went to the other service, on the other ring, stamped on the
+    // same monotonic clock rather than the controller's frame clock.
+    let keyEvents = bench.environment.inputs.first?.events() ?? []
+    XCTAssertEqual(keyEvents.count, 2)
+    XCTAssertTrue(keyEvents.allSatisfy { $0.timestampNanoseconds >= 5_000_000_000_000 })
     XCTAssertGreaterThan(bench.environment.inputSignals, 0)
     XCTAssertFalse(bench.model.interruptAsserted)
     XCTAssertEqual(bench.model.findings, [])

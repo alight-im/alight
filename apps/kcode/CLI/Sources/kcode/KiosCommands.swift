@@ -89,7 +89,7 @@ struct KiosBuild: AsyncParsableCommand {
   @Option(help: "An explicit tree location.")
   var tree: String?
 
-  @Option(help: "Where the SDK goes (default: ~/.kcode/SDKs/KiOS.sdk).")
+  @Option(name: [.long, .customLong("sdk")], help: "Where the SDK goes (default: ~/.kcode/SDKs/KiOS.sdk).")
   var out: String?
 
   @Option(help: "Toolchain to build with.")
@@ -127,16 +127,17 @@ struct KiosBuild: AsyncParsableCommand {
     let driver = SwiftPMDriver()
     let configuration = try BuildConfiguration(argument: configuration ?? "Debug")
     let parsedBuildSystem = try buildSystem.map(BuildSystem.init(argument:))
+    let buildDestination = try destination.map(Destination.init(specifier:))
     let flags = swiftFlags.flatMap { ["-Xswiftc", $0] } + cFlags.flatMap { ["-Xcc", $0] }
-    let target = try destination.map { try Destination(specifier: $0) }
-    print("Building \(tree.packages.count) packages (\(configuration.rawValue)) from \(tree.url.path) into \(sdk.path)")
+    let target = buildDestination?.targetTriple ?? "the host"
+    print("Building \(tree.packages.count) packages (\(configuration.rawValue), \(target)) from \(tree.url.path) into \(sdk.path)")
     let unknown = excluded.filter { name in !tree.packages.contains { $0.lastPathComponent == name } }
     guard unknown.isEmpty else {
       throw ValidationError("not packages of the tree: \(unknown.joined(separator: ", "))")
     }
     let built = try await tree.build(
       into: sdk, using: driver, configuration: configuration, buildSystem: parsedBuildSystem,
-      toolchain: toolchain, extraSwiftFlags: flags, excluding: Set(excluded), destination: target)
+      toolchain: toolchain, extraSwiftFlags: flags, excluding: Set(excluded), destination: buildDestination)
     print("Built \(built.count) packages; SDK at \(sdk.path)")
   }
 }

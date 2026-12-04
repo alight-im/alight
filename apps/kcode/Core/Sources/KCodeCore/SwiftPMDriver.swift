@@ -151,33 +151,32 @@ public struct SwiftPMDriver: Sendable {
       directories.append(directory)
     }
     if let sdk = try sdk(for: request),
-       FileManager.default.fileExists(atPath: sdk.kiosModules.path) {
-      directories.append(Self.moduleDirectory(sdk.kiosModules, for: request.destination))
+       let modules = Self.moduleDirectory(sdk.kiosModules, for: request.destination) {
+      directories.append(modules)
     }
     if let toolchain = try toolchain(for: request) {
       let kios = toolchain.usr.appending(path: "lib/kios", directoryHint: .isDirectory)
-      if FileManager.default.fileExists(atPath: kios.path) {
-        directories.append(Self.moduleDirectory(kios, for: request.destination))
+      if let modules = Self.moduleDirectory(kios, for: request.destination) {
+        directories.append(modules)
       }
     }
     return directories
   }
 
   /// The module directory inside `base` a build for `destination`
-  /// resolves: `base/<triple>` when the destination is a cross build and
-  /// that folder exists (an SDK or toolchain `kcode kios build` wrote for
-  /// one platform keeps each platform's modules apart, and the flat
-  /// folder's host modules cannot satisfy a cross compile), `base`
-  /// itself otherwise.
-  static func moduleDirectory(_ base: URL, for destination: Destination?) -> URL {
+  /// resolves. A host build uses `base`; a cross-build uses only
+  /// `base/<triple>`, and only when that folder exists. The flat folder's
+  /// host modules cannot satisfy a cross compile, so a missing destination
+  /// set means the SDK or toolchain contributes no modules rather than
+  /// substituting modules built for another target.
+  static func moduleDirectory(_ base: URL, for destination: Destination?) -> URL? {
     guard let destination,
           let triple = destination.targetTriple
-    else { return base }
-    let perPlatform = base.appending(path: triple, directoryHint: .isDirectory)
-    if FileManager.default.fileExists(atPath: perPlatform.path) {
-      return perPlatform
+    else {
+      return FileManager.default.fileExists(atPath: base.path) ? base : nil
     }
-    return base
+    let perPlatform = base.appending(path: triple, directoryHint: .isDirectory)
+    return FileManager.default.fileExists(atPath: perPlatform.path) ? perPlatform : nil
   }
 
   /// The `*.swiftmodule` module names in `directories`; unreadable

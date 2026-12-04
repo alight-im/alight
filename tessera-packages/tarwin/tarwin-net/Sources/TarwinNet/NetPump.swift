@@ -2603,39 +2603,43 @@ public final class NetPump {
     permit: (UInt64, UInt32, [UInt8]) -> Bool,
     endpointFilter: ((EndpointDelivery, [UInt8]) -> Bool)? = nil
   ) {
-    guard !rawDemuxIndex.isEmpty, let view = ipPayloadView(packet) else { return }
-    forEachRawCandidate(
-      family: view.family, protocolNumber: view.transportProtocol,
-      interface: interface, epoch: epoch, destination: view.destination
-    ) { koid in
-      guard let mailbox = rawMailboxes[koid], !mailbox.closed,
-        mailbox.interface == interface, mailbox.epoch == epoch, mailbox.family == view.family
-      else { return }
-      let protocolMatches: Bool
-      switch mailbox.kind {
-      case .raw:
-        protocolMatches = mailbox.protocolNumber == 0 || mailbox.protocolNumber == view.transportProtocol
-      case .icmp:
-        protocolMatches = view.transportProtocol == (view.family == .v4 ? 1 : 58)
-      }
-      guard protocolMatches else { return }
-      guard Self.wildcard(mailbox.local) || mailbox.local == view.destination else { return }
-      guard permit(mailbox.process, interface, packet) else { return }
-      if let endpointFilter, !endpointFilter(.raw(koid), packet) { return }
-      var payload = Array(packet[view.header..<view.end])
-      if mailbox.kind == .icmp {
-        guard icmpChecksumValid(payload[...], v6: view.family == .v6,
-          source: view.source, destination: view.destination)
+    guard !rawDemuxIndex.isEmpty else { return }
+    packet.withPacketBytes { wire in
+      guard let view = rawPacketView(wire), let payloadView = view.payload(in: wire) else { return }
+      forEachRawCandidate(
+        family: view.family, protocolNumber: view.transportProtocol,
+        interface: interface, epoch: epoch, destination: view.destination.bytes
+      ) { koid in
+        guard let mailbox = rawMailboxes[koid], !mailbox.closed,
+          mailbox.interface == interface, mailbox.epoch == epoch, mailbox.family == view.family
         else { return }
-        guard payload.count >= 4 else { return }
-        payload[2] = 0
-        payload[3] = 0
-      }
-      if mailbox.enqueue(
-        payload, source: view.source,
-        sourcePort: mailbox.kind == .raw ? UInt16(view.transportProtocol) : 0, at: now)
-      {
-        signalObjects.insert(.raw(koid))
+        let protocolMatches: Bool
+        switch mailbox.kind {
+        case .raw:
+          protocolMatches = mailbox.protocolNumber == 0 || mailbox.protocolNumber == view.transportProtocol
+        case .icmp:
+          protocolMatches = view.transportProtocol == (view.family == .v4 ? 1 : 58)
+        }
+        guard protocolMatches else { return }
+        guard Self.wildcard(mailbox.local) || NetAddress(mailbox.local) == view.destination else { return }
+        guard permit(mailbox.process, interface, packet) else { return }
+        if let endpointFilter, !endpointFilter(.raw(koid), packet) { return }
+        if mailbox.kind == .icmp {
+          guard icmpChecksumValid(
+            payloadView, source: view.source, destination: view.destination)
+          else { return }
+        }
+        var payload = packetCopy(payloadView)
+        if mailbox.kind == .icmp {
+          payload[2] = 0
+          payload[3] = 0
+        }
+        if mailbox.enqueue(
+          payload, source: view.source.bytes,
+          sourcePort: mailbox.kind == .raw ? UInt16(view.transportProtocol) : 0, at: now)
+        {
+          signalObjects.insert(.raw(koid))
+        }
       }
     }
   }

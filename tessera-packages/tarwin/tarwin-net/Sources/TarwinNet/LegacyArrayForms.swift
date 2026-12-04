@@ -217,6 +217,21 @@ func parseIpv4Packet(_ packet: [UInt8]) -> Ipv4Packet { packet.withPacketBytes {
 
 func parseIpv6Chain(_ packet: [UInt8]) -> Ipv6Chain { packet.withPacketBytes { parseIpv6Chain($0) } }
 
+/// Array form of raw/ICMP input parsing. The kernel form reads one
+/// `PacketBytes` view; this compatibility surface copies only the two
+/// addresses its unconverted callers still spell as arrays.
+func ipPayloadView(_ packet: [UInt8]) -> (
+  family: IpFamily, header: Int, end: Int, transportProtocol: UInt8,
+  source: [UInt8], destination: [UInt8]
+)? {
+  packet.withPacketBytes { bytes in
+    guard let view = rawPacketView(bytes) else { return nil }
+    return (
+      view.family, view.header, view.end, view.transportProtocol,
+      view.source.bytes, view.destination.bytes)
+  }
+}
+
 public func decodeUdp(_ bytes: [UInt8], checksumValidated: Bool = false) -> UdpDecode {
   bytes.withPacketBytes { decodeUdp($0, checksumValidated: checksumValidated) }
 }

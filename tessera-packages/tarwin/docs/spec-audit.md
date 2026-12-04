@@ -23193,7 +23193,13 @@ is the later reading.
    rule 1 and 22.7 rule 2, the presentation queue's completion and
    release in 22.9 rules 4 and 5 — and at 11919 no source or document
    under `tessera-packages/tarwin/` cites `Ember.md` outside the
-   historical records. (a) and (b) stand as written.
+   historical records. **(a) is resolved at 13330** (GP-073): the
+   signed entitlements are the seven exact `tessera.kmetal.*` operation
+   names of §25.4, canonical translation maps them to bits 32 through
+   38 of the process entitlement word in the GPU operation order, the
+   exact-name query admits no prefix, wildcard or unknown name, and
+   DeviceKit's client principal and the GPU conformance identifiers
+   are KMetal-named. (b) stands as written.
 
 46. Whether a filter probe may use maps and rings. §27.3's table
    gives the packet filter and the endpoint filter the effect

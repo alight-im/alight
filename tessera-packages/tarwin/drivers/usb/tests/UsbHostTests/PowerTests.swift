@@ -137,7 +137,9 @@ final class PowerTests: XCTestCase {
     func reports() throws -> [InputEvent] {
       var woke = false
       let (events, completions) = try controller.service().get()
-      for completion in completions { _ = try driver.completed(completion).get() }
+      for completion in completions {
+        _ = try driver.completed(completion, timestampNanoseconds: machine.waited * 1000).get()
+      }
       for case .wokeUp(let slot) in events where slot == keyboard.slot { woke = true }
       if woke { try driver.resumed().get() }
       var seen: [InputEvent] = []

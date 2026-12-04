@@ -44,10 +44,19 @@ public struct SDK: Sendable, Equatable {
 
   /// The `usr` directory inside the SDK.
   public var usr: URL { url.appending(path: "usr", directoryHint: .isDirectory) }
-  /// `usr/lib/kios`: the SDK's K-module set, added to a build's search
+  /// `usr/lib/kios`: the SDK's host K-module set, added to a build's search
   /// paths the same way `--kios-modules` is.
   public var kiosModules: URL {
     usr.appending(path: "lib/kios", directoryHint: .isDirectory)
+  }
+
+  /// The K-module set for `destination`. A destination with a target
+  /// triple lives in a child directory named for that triple, so one SDK
+  /// can carry a host build and any number of cross-builds without one
+  /// overwriting another. The host destination uses `kiosModules` itself.
+  public func kiosModules(for destination: Destination?) -> URL {
+    guard let triple = destination?.targetTriple else { return kiosModules }
+    return kiosModules.appending(path: triple, directoryHint: .isDirectory)
   }
 
   /// Whether `url` names an SDK: a `.sdk` directory, or a directory
