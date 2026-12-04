@@ -109,6 +109,8 @@ public enum UsbHostLimits {
   /// Root hub current per port, in milliamps (USB 2.0 and USB 3.x).
   public static let usb2PortMilliamps: UInt32 = 500
   public static let usb3PortMilliamps: UInt32 = 900
-  /// Current a bus-powered hub can give each downstream port.
+  /// Current a bus-powered USB 2 hub can give each downstream port.
   public static let busPoweredHubPortMilliamps: UInt32 = 100
+  /// Current a bus-powered USB 3 hub can give each downstream port.
+  public static let usb3BusPoweredHubPortMilliamps: UInt32 = 150
 }

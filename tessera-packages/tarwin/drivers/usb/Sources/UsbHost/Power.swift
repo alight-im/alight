@@ -421,6 +421,7 @@ extension XHCIController {
       if slot.published { events.append(.detached(slot: slot.id)) }
     }
     rootSlots = [:]
+    hubDownstreamPowerMilliamps = [:]
     refusedRootPorts = []
     hubsToScan = []
     resetsWanted = []

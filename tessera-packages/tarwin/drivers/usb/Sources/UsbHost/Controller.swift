@@ -82,10 +82,21 @@ final class Slot {
   var link = LinkState()
   /// Endpoints running bulk streams, by device context index (Streams.swift).
   var streams: [UInt8: StreamSet] = [:]
+  /// Most milliamps the upstream port may supply to this device. On a
+  /// bus-powered hub this is the unit-load cap; on a root or self-powered
+  /// hub port it is the port's full load.
+  let upstreamPowerMilliamps: UInt32
+  /// The selected configuration's declared greatest bus draw. For a hub this
+  /// covers the hub controller and any non-removable functions whose power the
+  /// hub reports, never removable devices on its downstream ports.
+  var powerMilliamps: UInt32 = 0
+  /// Whether `powerMilliamps` has been charged to the bus-powered hubs above.
+  var powerChargedUpstream = false
 
   init(
     id: UInt8, rootPort: UInt8, route: UInt32, path: [UInt8], speed: UsbSpeed,
-    translator: (slot: UInt8, port: UInt8)?, parent: UInt8?, context: UInt64, input: UInt64
+    translator: (slot: UInt8, port: UInt8)?, parent: UInt8?, context: UInt64, input: UInt64,
+    upstreamPowerMilliamps: UInt32
   ) {
     self.id = id
     self.rootPort = rootPort
@@ -96,6 +107,7 @@ final class Slot {
     self.parent = parent
     self.context = context
     self.input = input
+    self.upstreamPowerMilliamps = upstreamPowerMilliamps
   }
 }
 
@@ -135,6 +147,11 @@ public final class XHCIController {
   let eventTable: UInt64
 
   var slots: [UInt8: Slot] = [:]
+  /// Configured downstream bus draw passing through each bus-powered hub,
+  /// in milliamps. Every device's own configuration is charged to every
+  /// bus-powered hub it passes through; downstream devices of a self-powered
+  /// hub do not pass through it, so the charge stops there.
+  var hubDownstreamPowerMilliamps: [UInt8: UInt32] = [:]
   var rootSlots: [UInt8: UInt8] = [:]
   var refusedRootPorts: Set<UInt8> = []
   var changedPorts: Set<UInt8> = []
