@@ -302,14 +302,17 @@ func signedProbeImage(machine: UInt16, identity: ProbeIdentity) -> [UInt8]? {
 /// A minimal signed package framework exporting the function the executable
 /// probe image imports as `ProbeLib.entry`. The framework has one tagged
 /// entry in executable memory, a dynamic symbol table that names it, an empty
-/// relocation directory and one signed initializer, so the process loader can
-/// prove dependency ordering and main-thread initializer handoff with real
-/// authenticated records rather than synthetic module state.
+/// relocation directory, its own PT_TLS template of distinct file-backed
+/// bytes in a small writable data segment and one signed initializer, so the
+/// process loader can prove dependency ordering, main-thread initializer
+/// handoff and late-image TLS initialization with real authenticated records
+/// rather than synthetic module state or a reused template shape.
 func signedProbeLibrary(machine: UInt16, identity: ProbeIdentity) -> [UInt8]? {
   guard let code = entryCode(machine), let target = baselineTargetNote(machine)
   else { return nil }
   let codeAt = 0x4000
-  let metadataAt = 0x8000
+  let dataAt = 0x8000
+  let metadataAt = 0xc000
   let firstTag: UInt64 = 0xd441_5060
 
   // An empty TLD1 version-1 directory apart from the required zero GPU
@@ -364,6 +367,8 @@ func signedProbeLibrary(machine: UInt16, identity: ProbeIdentity) -> [UInt8]? {
   let dynsymName = sectionName(".dynsym")
   let dynstrName = sectionName(".dynstr")
   let noteName = sectionName(".note.tessera")
+  let tdataName = sectionName(".tdata")
+  let tbssName = sectionName(".tbss")
   let stringsName = sectionName(".shstrtab")
 
   var cursor = metadataAt
@@ -383,15 +388,15 @@ func signedProbeLibrary(machine: UInt16, identity: ProbeIdentity) -> [UInt8]? {
   cursor += names.count
   cursor = (cursor + 7) & ~7
   let sectionsAt = cursor
-  let sectionCount = 8
+  let sectionCount = 10
 
   var file = [UInt8](repeating: 0, count: sectionsAt + sectionCount * 64)
   func put(_ bytes: [UInt8], _ at: Int) { file.replaceSubrange(at..<at + bytes.count, with: bytes) }
   put([0x7f, 0x45, 0x4c, 0x46, 2, 1, 1], 0)
   put(little(3, 2) + little(UInt64(machine), 2) + little(1, 4) + little(0, 8)
     + little(64, 8) + little(UInt64(sectionsAt), 8) + little(0, 4) + little(64, 2)
-    + little(56, 2) + little(2, 2) + little(64, 2) + little(UInt64(sectionCount), 2)
-    + little(7, 2), 16)
+    + little(56, 2) + little(4, 2) + little(64, 2) + little(UInt64(sectionCount), 2)
+    + little(9, 2), 16)
   func program(
     _ index: Int, _ kind: UInt64, _ flags: UInt64, _ offset: Int, _ address: Int, _ bytes: Int,
     _ alignment: UInt64
@@ -401,8 +406,16 @@ func signedProbeLibrary(machine: UInt16, identity: ProbeIdentity) -> [UInt8]? {
       + little(UInt64(bytes), 8) + little(alignment, 8), 64 + index * 56)
   }
   program(0, 1, 5, codeAt, codeAt, code.count, imagePage(machine))
-  program(1, 4, 4, notesAt, 0, notes.count, 4)
+  program(1, 1, 6, dataAt, dataAt, 0x50, imagePage(machine))
+  // Eight file-backed initializer bytes in a sixteen-byte TLS template,
+  // deliberately not the executable's bytes: the late-image TLS evidence is
+  // this framework's own authenticated template, not a reused shape.
+  put(little(7, 4) + little(4, 4) + little(UInt64(dataAt + 0x40), 8)
+    + little(UInt64(dataAt + 0x40), 8) + little(UInt64(dataAt + 0x40), 8)
+    + little(8, 8) + little(0x10, 8) + little(8, 8), 64 + 2 * 56)
+  program(3, 4, 4, notesAt, 0, notes.count, 4)
   put(code, codeAt)
+  put(Array("FWTLS001".utf8), dataAt + 0x40)
   put(directory, directoryAt)
   put(initializerBytes, initializerAt)
   put(symbols, symbolsAt)
@@ -427,7 +440,9 @@ func signedProbeLibrary(machine: UInt16, identity: ProbeIdentity) -> [UInt8]? {
     alignment: 8, entryBytes: 24)
   section(5, dynstrName, 3, 0, 0, stringsAt, strings.count)
   section(6, noteName, 7, 0, 0, notesAt, notes.count, alignment: 4)
-  section(7, stringsName, 3, 0, 0, namesAt, names.count)
+  section(7, tdataName, 1, 0x403, dataAt + 0x40, dataAt + 0x40, 8, alignment: 8)
+  section(8, tbssName, 8, 0x403, dataAt + 0x48, dataAt + 0x48, 8, alignment: 8)
+  section(9, stringsName, 3, 0, 0, namesAt, names.count)
 
   guard finishSignedProbeImage(
     &file, machine: machine, identity: identity, requiresEntry: false, initializerCount: 1)
