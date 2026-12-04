@@ -9,6 +9,21 @@ extension TcpAcceptedStream: EndpointPayload {
     connection.state != .idle && connection.state != .synSent && connection.state != .synReceived
   }
 }
+
+extension TcpAcceptedStream: StreamShutdownTarget {
+  public var endpointShutdownReadiness: StreamShutdownReadiness {
+    switch connection.state {
+    case .idle, .synSent, .synReceived, .closed: return .wrongState
+    case .reset: return .reset
+    case .timedOut: return .timedOut
+    default: return .ready
+    }
+  }
+
+  public func applyEndpointShutdown(_ how: StreamShutdown) {
+    connection.shutdown(how)
+  }
+}
 typealias StreamGrant = EndpointGrant<TcpAcceptedStream>
 
 public enum TcpServiceInput { case ignored, pending, full, ready, delivered }

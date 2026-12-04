@@ -15858,6 +15858,22 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
 
 ### §24 The reference virtual machine monitor — Partial
 
+- Folded at 14475 (VM-074; `tvmm` migration-state host tests run, 7
+  passed), §24.4 live migration. The stopped-state stream can now resume
+  after transport backpressure or reconnection from the destination's next
+  sequence plus its accepted object frontier:
+  `emitMigrationStateFramesResuming` emits exactly the unaccepted CPU,
+  device and finish suffix without rereading or duplicating an accepted
+  owner (`tvmm/Sources/TVMM/MigrationStateWire.swift`). The receiver itself
+  now rejects reordered or duplicate objects, so that frontier is exact. The
+  behavioral test interrupts emission after two CPUs and one device, accepts
+  that prefix in the real receiver, resumes with only the remaining device
+  and finish, and
+  completes coverage; the scale test covers the 512-CPU/full-device-mask
+  boundary. **Gaps:** this is still wire composition, not a host-to-host
+  migration: no source machine drives precopy/stop/final-copy through
+  Checkpoint, no destination machine installs the opaque records, and no
+  confidential connection carries the streams. No status change.
 - Folded at 13568 (the change of 13441, VM-071; read, not run): tvmm's rv64
   machine now answers VS-mode `ecall` with the SBI 2.0 base, HSM and
   system-reset extensions (`tvmm/Sources/TVMM/RvSbi.swift`). HART_START
