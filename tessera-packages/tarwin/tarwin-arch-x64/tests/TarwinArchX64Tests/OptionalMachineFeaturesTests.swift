@@ -112,7 +112,6 @@ import TarwinArchX64
   #expect(!first.intersected(with: malformed).avx10.usableInstructions)
 }
 
-
 @Test func avx102PublicationClosureRequiresEverySubsetAndWideVectorState() {
   let v4EBX = (UInt64(1) << 16) | (UInt64(1) << 17) | (UInt64(1) << 28)
     | (UInt64(1) << 30) | (UInt64(1) << 31)
@@ -147,8 +146,16 @@ import TarwinArchX64
   #expect(complete.avx512.ifma && complete.avx512.vbmi && complete.avx512.vbmi2)
   #expect(complete.avx512.vnni && complete.avx512.bitalg && complete.avx512.vpopcntdq)
   #expect(complete.avx512.fp16 && complete.avx512.bf16)
+  #expect(complete.avx512.tesseraV4PublicationClosure)
   #expect(complete.avx512.tesseraAVX512PublicationClosure)
   #expect(complete.tesseraAVX102PublicationClosure)
+
+  // The v4 instruction bits without the corresponding switchable vector
+  // state are hardware evidence, not a publication closure user code can run.
+  let instructionsWithoutState = evidence(xsave: x64XSaveOrdinaryComponentMask)
+  #expect(instructionsWithoutState.avx512.tesseraV4Instructions)
+  #expect(!instructionsWithoutState.avx512.tesseraV4PublicationClosure)
+  #expect(!instructionsWithoutState.tesseraAVX102PublicationClosure)
 
   // Every independently enumerated subset is part of the publication
   // contract: losing any one downgrades the evidence rather than widening a
@@ -177,13 +184,20 @@ import TarwinArchX64
   let publicationECX = (UInt64(1) << 1) | (UInt64(1) << 6) | (UInt64(1) << 11)
     | (UInt64(1) << 12) | (UInt64(1) << 14)
   let widths = (UInt64(1) << 16) | (UInt64(1) << 17) | (UInt64(1) << 18)
-  func evidence(ecx: UInt64 = publicationECX, version: UInt64 = 3) -> X64OptionalMachineFeatureEvidence {
+  func evidence(
+    ebx: UInt64 = publicationEBX,
+    ecx: UInt64 = publicationECX,
+    edx: UInt64 = UInt64(1) << 23,
+    subleaf1EAX: UInt64 = UInt64(1) << 5,
+    xsave: UInt64 = x64XSaveEagerAVX512Mask,
+    version: UInt64 = 3
+  ) -> X64OptionalMachineFeatureEvidence {
     X64OptionalMachineFeatureEvidence(
-      cpuid7EBX: publicationEBX,
-      cpuid7EDX: UInt64(1) << 23,
-      cpuid7Subleaf1EAX: UInt64(1) << 5,
+      cpuid7EBX: ebx,
+      cpuid7EDX: edx,
+      cpuid7Subleaf1EAX: subleaf1EAX,
       cpuid7Subleaf1EDX: UInt64(1) << 19,
-      xsaveSubleaf0EAX: x64XSaveEagerAVX512Mask,
+      xsaveSubleaf0EAX: xsave,
       xsaveSubleaf1EAX: 0,
       avx10Subleaf0EBX: widths | version,
       cpuid7ECX: ecx)
@@ -191,6 +205,20 @@ import TarwinArchX64
 
   let complete = evidence()
   #expect(complete.intersected(with: evidence(version: 2)).tesseraAVX102PublicationClosure)
-  #expect(!complete.intersected(with: evidence(ecx: publicationECX & ~(UInt64(1) << 6))).tesseraAVX102PublicationClosure)
+  #expect(
+    !complete.intersected(
+      with: evidence(ebx: publicationEBX & ~(UInt64(1) << 21))
+    ).tesseraAVX102PublicationClosure)
+  #expect(
+    !complete.intersected(
+      with: evidence(ecx: publicationECX & ~(UInt64(1) << 6))
+    ).tesseraAVX102PublicationClosure)
+  #expect(!complete.intersected(with: evidence(edx: 0)).tesseraAVX102PublicationClosure)
+  #expect(
+    !complete.intersected(with: evidence(subleaf1EAX: 0)).tesseraAVX102PublicationClosure)
+  #expect(
+    !complete.intersected(
+      with: evidence(xsave: x64XSaveEagerAVX512Mask & ~(UInt64(1) << 6))
+    ).tesseraAVX102PublicationClosure)
   #expect(!complete.intersected(with: evidence(version: 1)).tesseraAVX102PublicationClosure)
 }
