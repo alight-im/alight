@@ -1,4 +1,5 @@
 import TarwinBoot
+import TarwinDebugImage
 import TarwinPanic
 import TarwinTrace
 
@@ -58,7 +59,10 @@ private func samePanicDiagnostic(_ code: PanicCode, _ diagnostic: TarwinDiagnost
 /// memory map's panic-record extent is read on the
 /// block's word. The record is validated once, when its size is first asked,
 /// which reads each of its bytes a bounded number of times; the map is
-/// searched once, when the source is made.
+/// searched once, when the source is made. A kernel dump is exported only when
+/// the canonical streaming validator proves its committed header, extent table
+/// and every payload byte whole, and then only through the exact committed
+/// image length rather than whatever unused blocks the dump partition holds.
 public struct BootDiagnosticSource<Memory: DiagnosticMemory, Log: DiagnosticBytes, Dump: DiagnosticBytes>:
   DiagnosticSource
 {
@@ -74,6 +78,8 @@ public struct BootDiagnosticSource<Memory: DiagnosticMemory, Log: DiagnosticByte
   private let recordCapacity: UInt64
   /// The committed record's length once validated; zero when there is none.
   private var recordBytes: UInt64?
+  /// The committed dump image's exact length once validated; zero when there is none.
+  private var dumpBytes: UInt64?
   private let logAddress: UInt64
   private let logBytes: UInt64
 
@@ -113,6 +119,7 @@ public struct BootDiagnosticSource<Memory: DiagnosticMemory, Log: DiagnosticByte
     self.memory = memory
     self.recoveryLog = recoveryLog
     self.kernelDump = kernelDump
+    dumpBytes = nil
   }
 
   /// One 32-byte memory map entry: base, length and type, little-endian.
@@ -181,6 +188,48 @@ public struct BootDiagnosticSource<Memory: DiagnosticMemory, Log: DiagnosticByte
     return bytes
   }
 
+  /// The committed dump image's exact length, validating it the first time.
+  /// Validation is streaming and uses the same bounded 128-byte window rule
+  /// as panic-record validation: a byte source that cannot be read, or one
+  /// whose committed bytes stop before the image ends, is absent evidence.
+  private mutating func validatedDumpBytes() -> UInt64 {
+    if let known = dumpBytes { return known }
+    guard let capacity = kernelDump.byteCount(), capacity != 0 else {
+      dumpBytes = 0
+      return 0
+    }
+    var readable = true
+    var window: (
+      UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64,
+      UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64
+    ) = (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+    var windowStart = UInt64.max
+    // Invariant: byte-source reads are bounds-checked before use, and the caller keeps every buffer valid for the call.
+    let size = withUnsafeMutableBytes(of: &window) { raw in
+      let dumpByte: (UInt64) -> UInt8? = { offset in
+        guard readable, offset < capacity else { return nil }
+        let start = offset & ~127
+        if start != windowStart {
+          let count = Int(min(128, capacity - start))
+          guard
+            unsafe kernelDump.read(
+              at: start,
+              into: UnsafeMutableRawBufferPointer(rebasing: raw[0..<count]))
+          else {
+            readable = false
+            return nil
+          }
+          windowStart = start
+        }
+        return unsafe raw[Int(offset - start)]
+      }
+      return validateKernelDumpEvidence(capacity: capacity, byte: dumpByte)?.bytes ?? 0
+    }
+    let bytes = readable ? size : 0
+    dumpBytes = bytes
+    return bytes
+  }
+
   public mutating func size(of artifact: DiagnosticArtifact) -> UInt64? {
     switch artifact {
     case .panicRecord:
@@ -188,7 +237,9 @@ public struct BootDiagnosticSource<Memory: DiagnosticMemory, Log: DiagnosticByte
       return bytes == 0 ? nil : bytes
     case .measurementLog: return logBytes == 0 ? nil : logBytes
     case .recoveryLog: return recoveryLog.byteCount()
-    case .kernelDump: return kernelDump.byteCount()
+    case .kernelDump:
+      let bytes = validatedDumpBytes()
+      return bytes == 0 ? nil : bytes
     // The export writes this one itself.
     case .slotState: return nil
     }
@@ -208,7 +259,10 @@ public struct BootDiagnosticSource<Memory: DiagnosticMemory, Log: DiagnosticByte
       guard offset <= logBytes, count <= logBytes - offset else { return false }
       return unsafe memory.read(physical: logAddress + offset, into: bytes)
     case .recoveryLog: return unsafe recoveryLog.read(at: offset, into: bytes)
-    case .kernelDump: return unsafe kernelDump.read(at: offset, into: bytes)
+    case .kernelDump:
+      let held = validatedDumpBytes()
+      guard held != 0, offset <= held, count <= held - offset else { return false }
+      return unsafe kernelDump.read(at: offset, into: bytes)
     case .slotState: return false
     }
   }
