@@ -289,13 +289,20 @@ public enum SwiftCompilerProxy {
   ///   `CryptoKit=KCryptoKit`, swift-crypto's `Crypto` module is the fallback
   ///   implementation, so that alias is injected only there rather than
   ///   rewriting every `Crypto` import in the graph.
+  /// - ClerkKit, SwiftTLS, X509, SwiftNetwork and NIOQUIC use CoreFoundation
+  ///   or Security names that Apple's module re-exports used to make visible.
+  ///   The proxy makes the same modules visible as compiler inputs where the
+  ///   KiOS compile surface provides them, instead of patching the dependency
+  ///   checkouts.
   static func applyingDependencyModuleTransforms(_ arguments: [String]) -> [String] {
     guard let moduleName = moduleName(in: arguments) else { return arguments }
     let transformsAtomics = moduleName == "Atomics"
     let transformsHarmonyApp = moduleName == "HarmonyApp"
     let transformsCrypto = moduleName == "Crypto"
+    let implicitImports = dependencyImplicitImports(for: moduleName)
 
     guard transformsAtomics || transformsHarmonyApp || transformsCrypto || moduleName.hasPrefix("Clerk")
+          || !implicitImports.isEmpty
     else { return arguments }
 
     var output: [String] = []
@@ -329,7 +336,70 @@ public enum SwiftCompilerProxy {
     if moduleName.hasPrefix("Clerk"), !aliasesCryptoKit(output) {
       output += ["-module-alias", "CryptoKit=Crypto"]
     }
+    return appendingDependencyImplicitImports(implicitImports, to: output)
+  }
+
+  /// The compatibility imports one dependency module needs when the Kios
+  /// open-source-Foundation surface replaces Apple's mutually re-exporting
+  /// module arrangement.
+  static func dependencyImplicitImports(for moduleName: String) -> [String] {
+    switch moduleName {
+    case "ClerkKit":
+      return ["CoreFoundation"]
+    case "SwiftTLS", "SwiftNetwork":
+      return ["Security"]
+    case "X509":
+      return ["CoreFoundation", "Security"]
+    case "NIOQUIC":
+      return ["CoreFoundation"]
+    default:
+      return []
+    }
+  }
+
+  /// Adds the dependency's compatibility imports unless the compile already
+  /// has them or the module surface does not provide the underlying module.
+  static func appendingDependencyImplicitImports(_ modules: [String], to arguments: [String]) -> [String] {
+    var output = arguments
+    for module in modules
+    where shouldInjectDependencyImplicitImport(module, in: output) && !hasImplicitImport(module, in: output) {
+      output += ["-Xfrontend", "-import-module", "-Xfrontend", module]
+    }
     return output
+  }
+
+  /// Whether a compatibility import can resolve in this compile. Core
+  /// Foundation comes from the open-source Foundation replacement; Security
+  /// comes from the KSecurity alias or, for an Apple destination, from the
+  /// platform SDK when the compile intentionally does not replace Security.
+  static func shouldInjectDependencyImplicitImport(_ module: String, in arguments: [String]) -> Bool {
+    switch module {
+    case "CoreFoundation":
+      return arguments.contains("-DKIOS_OPEN_SOURCE_FOUNDATION")
+    case "Security":
+      return aliasesSecurity(arguments) || hasAppleTarget(arguments)
+    default:
+      return false
+    }
+  }
+
+  /// Whether the compiler invocation already carries `-import-module` for
+  /// `module`, in either the driver's frontend-pair spelling or the direct
+  /// frontend spelling the harness emits.
+  static func hasImplicitImport(_ module: String, in arguments: [String]) -> Bool {
+    var index = 0
+    while index < arguments.count {
+      let next = index + 1 < arguments.count ? arguments[index + 1] : nil
+      let next2 = index + 2 < arguments.count ? arguments[index + 2] : nil
+      let next3 = index + 3 < arguments.count ? arguments[index + 3] : nil
+      if arguments[index] == "-import-module", next == module { return true }
+      if arguments[index] == "-Xfrontend", next == "-import-module",
+         next2 == "-Xfrontend", next3 == module {
+        return true
+      }
+      index += 1
+    }
+    return false
   }
 
   /// The `-module-name` of one compiler invocation.
@@ -358,6 +428,24 @@ public enum SwiftCompilerProxy {
   ) -> Bool {
     if implicitlyImportedFoundationModule(module) { return true }
     return module == "Darwin" && !hostSupportsDarwinModule
+  }
+
+  /// Whether the compiler invocation's final target is an Apple triple.
+  static func hasAppleTarget(_ arguments: [String]) -> Bool {
+    var finalTarget: String?
+    for index in arguments.indices.dropLast() where arguments[index] == "-target" {
+      finalTarget = arguments[index + 1]
+    }
+    return finalTarget?.contains("-apple-") == true
+  }
+
+  /// Whether the arguments already alias `Security` to another module.
+  static func aliasesSecurity(_ arguments: [String]) -> Bool {
+    for index in arguments.indices.dropLast()
+    where arguments[index] == "-module-alias" && arguments[index + 1].hasPrefix("Security=") {
+      return true
+    }
+    return false
   }
 
   /// Whether the arguments already alias `CryptoKit` to another module.

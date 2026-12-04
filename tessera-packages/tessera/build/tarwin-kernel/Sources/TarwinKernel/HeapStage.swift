@@ -89,9 +89,11 @@ private func heapExtentBytes(usable: UInt64, page: UInt64) -> UInt64 {
 }
 
 private let heapProcessor: KernelAllocatorEnvironment.CPUProvider = { _ in
-  // The boot processor: the only one that allocates until the scheduler
-  // runs threads on the others.
-  0
+  // The processor running the allocation. The heap lock serializes the
+  // allocator's metadata; this index chooses which per-CPU cache front the
+  // allocation uses (§14.4), so secondary processors must not all contend
+  // for the boot processor's lines once the scheduler runs threads on them.
+  currentProcessorIndex()
 }
 
 private let heapJob: KernelAllocatorEnvironment.JobProvider = { _ in kernelOwnJob }

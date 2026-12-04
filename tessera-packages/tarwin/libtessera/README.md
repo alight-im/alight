@@ -42,6 +42,8 @@ the A.3 argument block), enters once, and decodes the result.
 | `StreamDevice.swift` | The device end of a stream (LT-033): the five train-private calls the Devices service or a driver's runtime makes to create a stream, take its events, return slots, report a gap and answer a reconfiguration; `StreamInfo`; the slot and packet of a stream completion |
 | `DeviceKit.swift` | The kernel side of DeviceKit (sections 19 and 22, LT-030): the fifteen train-private device calls for slots, register ranges, DMA buffers, interrupt completion and fences |
 | `Power.swift` | Power record, the power page (`Power.read` from it never enters the kernel, LT-048), wake locks |
+| `PowerService.swift` | The power service's eighteen train-private calls (sections 9.4 and 26): wake-lock inspection, thermal zones, polling-CPU policy, frequency ceilings, wake sources, process-energy accounts and machine shutdown, through the `Power` resource |
+| `WorkIntervals.swift` | The five train-private work-interval calls (section 12.4): create, join, leave, begin and complete, by which the owner of a periodic production group tells the scheduler which threads work to one deadline |
 | `Random.swift` | `Random.fill` as `ThreadRandom.randomFill` (LT-060): per-thread generators with reseed on a generation change |
 | `GenerationPage.swift` | The generation page those generators are checked against before each draw (section 10.4, TW-042, LT-031) |
 | `Performance.swift` | Performance sessions (section 28.3, LT-034): create for a thread or process of the caller or, with the `Debug` resource, the whole machine; start with a `CounterSelection`, read, stop; `PerformanceSample`, the sample record read in place |
