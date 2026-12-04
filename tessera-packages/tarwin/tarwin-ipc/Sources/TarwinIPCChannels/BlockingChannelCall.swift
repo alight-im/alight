@@ -123,12 +123,36 @@ public enum BlockingChannelCall<CPU: DirectSwitchCPU & ~Copyable> {
     invalidate: (UInt64) -> Void, retire: (UnsafePointer<ObjectHeader>) -> Void,
     notify: (UnsafePointer<ObjectHeader>) -> Void, direct: Bool = true
   ) -> BlockingCallStart {
+    var transfers = NoServicePageTransfers()
+    return withUnsafeMutablePointer(to: &receiver) {
+      start(
+        service: service, pair: &pair, from: end, caller: caller, deadline: deadline, now: now,
+        cpu: &cpu, on: cpuIndex, waiters: &waiters, active: &active, parking: &parking,
+        queued: &queued, message: message, output: output, sender: &sender, peer: $0,
+        transfers: &transfers, invalidate: invalidate, retire: retire, notify: notify,
+        direct: direct)
+    }
+  }
+
+  /// Transfer-aware `start` with the receiver's table locked.
+  public static func start<Transfers: ChannelPageTransfers & ~Copyable>(
+    service: ServiceEnd, pair: inout ChannelPair, from end: ChannelEnd,
+    caller: UInt64, deadline: UInt64, now: UInt64,
+    cpu: inout CPU, on cpuIndex: UInt32, waiters: inout ServiceWaiters<CPU>,
+    active: inout ActiveServiceCalls<CPU>, parking: inout ServiceParking,
+    queued: inout QueuedServiceWaits,
+    message: ServiceMessage, output: BlockingCallOutput,
+    sender: inout HandleTable, receiver: inout HandleTable, transfers: inout Transfers,
+    invalidate: (UInt64) -> Void, retire: (UnsafePointer<ObjectHeader>) -> Void,
+    notify: (UnsafePointer<ObjectHeader>) -> Void, direct: Bool = true
+  ) -> BlockingCallStart {
     withUnsafeMutablePointer(to: &receiver) {
       start(
         service: service, pair: &pair, from: end, caller: caller, deadline: deadline, now: now,
         cpu: &cpu, on: cpuIndex, waiters: &waiters, active: &active, parking: &parking,
         queued: &queued, message: message, output: output, sender: &sender, peer: $0,
-        invalidate: invalidate, retire: retire, notify: notify, direct: direct)
+        transfers: &transfers, invalidate: invalidate, retire: retire, notify: notify,
+        direct: direct)
     }
   }
 
@@ -146,6 +170,29 @@ public enum BlockingChannelCall<CPU: DirectSwitchCPU & ~Copyable> {
     invalidate: (UInt64) -> Void, retire: (UnsafePointer<ObjectHeader>) -> Void,
     notify: (UnsafePointer<ObjectHeader>) -> Void, direct: Bool = true
   ) -> BlockingCallStart {
+    var transfers = NoServicePageTransfers()
+    return start(
+      service: service, pair: &pair, from: end, caller: caller, deadline: deadline, now: now,
+      cpu: &cpu, on: cpuIndex, waiters: &waiters, active: &active, parking: &parking,
+      queued: &queued, message: message, output: output, sender: &sender, peer: peer,
+      transfers: &transfers, invalidate: invalidate, retire: retire, notify: notify,
+      direct: direct)
+  }
+
+  /// Transfer-aware `start`: when the request is queued, a large aligned
+  /// payload uses the channel's copy-on-write snapshot rather than a second
+  /// kernel-buffer copy.
+  public static func start<Transfers: ChannelPageTransfers & ~Copyable>(
+    service: ServiceEnd, pair: inout ChannelPair, from end: ChannelEnd,
+    caller: UInt64, deadline: UInt64, now: UInt64,
+    cpu: inout CPU, on cpuIndex: UInt32, waiters: inout ServiceWaiters<CPU>,
+    active: inout ActiveServiceCalls<CPU>, parking: inout ServiceParking,
+    queued: inout QueuedServiceWaits,
+    message: ServiceMessage, output: BlockingCallOutput,
+    sender: inout HandleTable, peer: UnsafeMutablePointer<HandleTable>?, transfers: inout Transfers,
+    invalidate: (UInt64) -> Void, retire: (UnsafePointer<ObjectHeader>) -> Void,
+    notify: (UnsafePointer<ObjectHeader>) -> Void, direct: Bool = true
+  ) -> BlockingCallStart {
     guard caller != 0, message.bytes.count >= 24 else { return .failed(code: 1) }
     let transaction = blockingCallWord(message.bytes)
     guard serviceRequestTransactionValid(message.bytes, transaction: transaction),
@@ -158,7 +205,7 @@ public enum BlockingChannelCall<CPU: DirectSwitchCPU & ~Copyable> {
       service: service, pair: &pair, from: end, transaction: transaction,
       deadline: deadline, now: now, cpu: &cpu, waiters: &waiters, message: message,
       replyTo: output.area(table: sender), sender: &sender, peer: peer,
-      invalidate: invalidate, retire: retire, notify: notify,
+      transfers: &transfers, invalidate: invalidate, retire: retire, notify: notify,
       parking: &parking, on: cpuIndex, direct: direct)
     switch submission {
     case .direct:
@@ -270,14 +317,30 @@ public enum BlockingChannelCall<CPU: DirectSwitchCPU & ~Copyable> {
     retire: (UnsafePointer<ObjectHeader>) -> Void,
     notify: (UnsafePointer<ObjectHeader>) -> Void
   ) -> QueuedCallReply {
+    var transfers = NoServicePageTransfers()
+    return replyQueued(
+      service: service, transaction: transaction, pair: &pair, queued: queued,
+      message: message, sender: &sender, transfers: &transfers,
+      invalidate: invalidate, retire: retire, notify: notify)
+  }
+
+  /// Transfer-aware `replyQueued`; an eligible large reply is committed as
+  /// the channel's copy-on-write snapshot rather than copied into its buffer.
+  public static func replyQueued<Transfers: ChannelPageTransfers & ~Copyable>(
+    service: ServiceEnd, transaction: UInt64, pair: inout ChannelPair,
+    queued: borrowing QueuedServiceWaits, message: ServiceMessage,
+    sender: inout HandleTable, transfers: inout Transfers, invalidate: (UInt64) -> Void,
+    retire: (UnsafePointer<ObjectHeader>) -> Void,
+    notify: (UnsafePointer<ObjectHeader>) -> Void
+  ) -> QueuedCallReply {
     guard service.bound(to: pair),
       serviceReplyTransactionValid(message.bytes, transaction: transaction)
     else { return .failed(.invalidArgument) }
     guard let caller = queued.caller(service: service.service, transaction: transaction) else {
       return .notWaiting
     }
-    switch pair.send(
-      from: service.end, message.bytes, names: message.names, table: &sender,
+    switch pair.sendServiceMessage(
+      from: service.end, message: message, transfers: &transfers, table: &sender,
       invalidate: invalidate, retire: retire, notify: notify)
     {
     case .ok: return .delivered(caller: caller)

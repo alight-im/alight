@@ -301,6 +301,32 @@ public struct ChannelPair: ~Copyable {
     return result
   }
 
+  /// Send one service message through the channel path, using the §16.1
+  /// copy-on-write snapshot when the caller supplied an eligible user address
+  /// and copying otherwise. The decision is transport-local: service callers
+  /// pass the original user address with the immutable captured bytes and do
+  /// not need a second copy of the payload in the circular kernel buffer.
+  public mutating func sendServiceMessage<Transfers: ChannelPageTransfers & ~Copyable>(
+    from end: ChannelEnd, message: ServiceMessage, transfers: inout Transfers,
+    table: inout HandleTable,
+    invalidate: (UInt64) -> Void,
+    retire: (UnsafePointer<ObjectHeader>) -> Void,
+    notify: (UnsafePointer<ObjectHeader>) -> Void
+  ) -> ChannelStatus {
+    if let address = message.copyOnWriteAddress,
+      channelCopyOnWriteEligible(
+        address: address, byteCount: message.bytes.count, pageSize: transfers.pageSize)
+    {
+      return sendCopyOnWrite(
+        from: end, address: address, byteCount: message.bytes.count, names: message.names,
+        transfers: &transfers, table: &table,
+        invalidate: invalidate, retire: retire, notify: notify)
+    }
+    return send(
+      from: end, message.bytes, names: message.names, table: &table,
+      invalidate: invalidate, retire: retire, notify: notify)
+  }
+
   public mutating func receive(
     at end: ChannelEnd, into bytes: UnsafeMutableRawBufferPointer,
     names: UnsafeMutableBufferPointer<UInt64>, table: inout HandleTable, size: inout ChannelSize,
