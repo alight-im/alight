@@ -146,7 +146,7 @@ public struct MosaicReceipt: Equatable, Sendable {
     }
   #endif
   /// Encode the 32-byte completion record into the first half of one
-  /// transport slot. Ember's user-mode queue contract uses 64-byte slots for
+  /// transport slot. KMetal's user-mode queue contract uses 64-byte slots for
   /// this profile; the remaining bytes are reserved zero and are validated by
   /// the receiver before the record is interpreted.
   @discardableResult public func encodeSlot(into b: UnsafeMutableRawBufferPointer) -> Bool {

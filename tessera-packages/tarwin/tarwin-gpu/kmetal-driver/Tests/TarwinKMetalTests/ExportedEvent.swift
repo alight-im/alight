@@ -1,4 +1,4 @@
-import Ember
+import TarwinKMetal
 import XCTest
 
 /// What a fence was signaled with, kept outside the queue that owns the
@@ -12,7 +12,7 @@ final class FenceLog {
   var keep = true
 }
 
-struct LoggedFence: EmberEventFence {
+struct LoggedFence: KMetalEventFence {
   let log: FenceLog
   mutating func signal(_ value: UInt64) -> Bool {
     guard log.count < log.accepts else { return false }
@@ -23,21 +23,21 @@ struct LoggedFence: EmberEventFence {
   }
 }
 
-private typealias Exported = EmberExportedPresentation<ScriptedBackend, LoggedFence>
+private typealias Exported = KMetalExportedPresentation<ScriptedBackend, LoggedFence>
 
 private func exported(
   _ backend: ScriptedBackend = ScriptedBackend(), from value: UInt64 = 0,
   log: FenceLog = FenceLog(),
   _ body: (
-    inout EmberPresentationQueue<Exported>, inout EmberContext, inout EmberTextureTable, FenceLog
+    inout KMetalPresentationQueue<Exported>, inout KMetalContext, inout KMetalTextureTable, FenceLog
   ) -> Void
 ) {
-  var slots = [EmberTextureSlot](repeating: EmberTextureSlot(), count: 4)
+  var slots = [KMetalTextureSlot](repeating: KMetalTextureSlot(), count: 4)
   slots.withUnsafeMutableBufferPointer { slots in
-    guard var textures = EmberTextureTable(slots: slots),
-      var context = EmberContext(
-        process: 5, adapter: 31, id: 44, epoch: 7, operations: EmberOperation.render),
-      var queue = EmberPresentationQueue(
+    guard var textures = KMetalTextureTable(slots: slots),
+      var context = KMetalContext(
+        process: 5, adapter: 31, id: 44, epoch: 7, operations: KMetalOperation.render),
+      var queue = KMetalPresentationQueue(
         context: context,
         exporting: Exported(base: backend, fence: LoggedFence(log: log), value: value))
     else { return XCTFail("queue rejected") }
@@ -46,7 +46,7 @@ private func exported(
 }
 
 /// A shared event exported as a fence (Ember.md sections 11 and 12).
-final class EmberExportedEventTests: XCTestCase {
+final class KMetalExportedEventTests: XCTestCase {
   func testOnlyTheExactCompletionAdvancesTheFence() {
     var backend = ScriptedBackend()
     backend.submissions = [.full]
@@ -154,7 +154,7 @@ final class EmberExportedEventTests: XCTestCase {
     let log = FenceLog()
     log.accepts = 1
     exported(log: log) { queue, context, textures, log in
-      var frames: [EmberFrame] = []
+      var frames: [KMetalFrame] = []
       for round in 0..<3 {
         guard
           case .submitted(let frame) = queue.present(
@@ -183,7 +183,7 @@ final class EmberExportedEventTests: XCTestCase {
     log.keep = false
     exported(from: 7, log: log) { queue, context, textures, log in
       var now: UInt64 = 1
-      flat("ember exported present+complete+release", iterations: 200_000, batch: 20_000) { _ in
+      flat("kmetal driver exported present+complete+release", iterations: 200_000, batch: 20_000) { _ in
         now += 4
         guard
           case .submitted(let frame) = queue.present(

@@ -120,7 +120,7 @@ public struct GpuResourceProof: Equatable {
 }
 
 /// Fixed allocation-free registry for buffers and textures admitted to live
-/// Ember contexts. The registry composes the process charge, allocation
+/// KMetal contexts. The registry composes the process charge, allocation
 /// identity, device-local object identity where applicable, live context
 /// epoch, explicit usage mask and operation-class entitlement authority.
 /// Creation, lookup and exact removal are constant-time; no operation scans

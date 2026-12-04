@@ -79,7 +79,7 @@ public struct TvGpuSpscRing: ~Copyable {
 
   /// Bytes one ring needs for this geometry, excluding the backing page's
   /// own alignment and coherence padding. Geometry is the trusted, negotiated
-  /// Ember user-mode-queue shape: 64…65,536 power-of-two slots of exactly 64
+  /// KMetal user-mode-queue shape: 64…65,536 power-of-two slots of exactly 64
   /// or 128 bytes. It is never read from writable ring memory.
   public static func byteCount(capacity: Int, slotBytes: Int) -> Int? {
     guard MemoryLayout<Atomic<UInt64>>.size <= 64, MemoryLayout<Atomic<UInt64>>.stride <= 64,

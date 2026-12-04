@@ -101,7 +101,7 @@ final class TvGpuTransportTests: XCTestCase {
           "non-power-of-two command capacity negotiated")
         XCTAssertNil(
           tvGpuTestNegotiation(receiptCapacity: 32),
-          "undersized Ember receipt capacity negotiated")
+          "undersized KMetal receipt capacity negotiated")
         guard var device = TvGpuDeviceEndpoint.initialize(
           commandMemory: commandMemory, receiptMemory: receiptMemory,
           negotiation: tvGpuTestNegotiation()!),

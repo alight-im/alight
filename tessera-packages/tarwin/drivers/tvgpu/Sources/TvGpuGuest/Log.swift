@@ -1,4 +1,4 @@
-/// Ember log levels are exact members of a subsystem/category/level triple;
+/// KMetal log levels are exact members of a subsystem/category/level triple;
 /// they are not a verbosity ordering. A rule for one level never enables or
 /// disables another level.
 public enum TvGpuLogLevel: UInt8, Sendable {

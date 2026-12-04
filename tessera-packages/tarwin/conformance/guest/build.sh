@@ -99,8 +99,8 @@ tarwin-gpu/Sources/TarwinGPU
 tarwin-device/Sources/TarwinIoCompletion
 tarwin-device/Sources/TarwinDevice
 drivers/tvgpu/Sources/TvGpuGuest
-../ember/Sources/Ember
-../ember/Sources/EmberTvGpu
+tarwin-gpu/kmetal-driver/Sources/TarwinKMetal
+tarwin-gpu/kmetal-driver/Sources/TarwinKMetalTvGpu
 "
 
 # The image the Loader and code signing cases judge: the signed initial

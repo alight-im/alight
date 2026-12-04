@@ -1,5 +1,5 @@
-import Ember
-import EmberTvGpu
+import TarwinKMetal
+import TarwinKMetalTvGpu
 import TvGpuGuest
 import XCTest
 
@@ -13,7 +13,7 @@ struct CountingInterrupt: TvGpuCompletionInterruptHook {
   mutating func raise() { raises += 1 }
 }
 
-typealias ParavirtualQueue = EmberPresentationQueue<EmberTvGpuPresentation<CountingBell>>
+typealias ParavirtualQueue = KMetalPresentationQueue<KMetalTvGpuPresentation<CountingBell>>
 
 /// The memory of one guest and host pair: the queue pair, the surface the
 /// device renders into, one source image and the host compositor's output.
@@ -65,14 +65,14 @@ let testCompositor: UInt64 = 9
 let testSurface: UInt64 = 19
 let sourceBinding: UInt64 = 77
 
-/// One Ember client and the paravirtual GPU's device side for one epoch,
+/// One KMetal client and the paravirtual GPU's device side for one epoch,
 /// connected only by the shared queue pair.
 func withParavirtualGpu(
   context contextID: UInt64 = 44, epoch: UInt64 = 7, width: UInt32 = 4, height: UInt32 = 4,
-  operations: UInt64 = EmberOperation.render, textureCapacity: Int = 4,
+  operations: UInt64 = KMetalOperation.render, textureCapacity: Int = 4,
   _ body: (
-    inout ParavirtualQueue, inout TvGpuSoftwareDeviceLane, inout EmberContext,
-    inout EmberTextureTable, ParavirtualMemory, MosaicGrant
+    inout ParavirtualQueue, inout TvGpuSoftwareDeviceLane, inout KMetalContext,
+    inout KMetalTextureTable, ParavirtualMemory, MosaicGrant
   ) -> Void
 ) {
   let memory = ParavirtualMemory(width: width, height: height)
@@ -99,21 +99,21 @@ func withParavirtualGpu(
       surface: surface, endpoint: device,
       identity: TvGpuLaneIdentity(adapter: testAdapter, queue: 41)!,
       commandScratch: memory.scratch[2], completionScratch: memory.scratch[3]),
-    let backend = EmberTvGpuPresentation(
+    let backend = KMetalTvGpuPresentation(
       grant: grant, endpoint: guest, commandScratch: memory.scratch[0],
       receiptScratch: memory.scratch[1], doorbell: CountingBell()),
-    var context = EmberContext(
+    var context = KMetalContext(
       process: testProcess, adapter: testAdapter, id: contextID, epoch: epoch,
       operations: operations),
-    var queue = EmberPresentationQueue(context: context, backend: backend)
+    var queue = KMetalPresentationQueue(context: context, backend: backend)
   else { return XCTFail("paravirtual GPU setup rejected") }
-  let slots = UnsafeMutableBufferPointer<EmberTextureSlot>.allocate(capacity: textureCapacity)
-  slots.initialize(repeating: EmberTextureSlot())
+  let slots = UnsafeMutableBufferPointer<KMetalTextureSlot>.allocate(capacity: textureCapacity)
+  slots.initialize(repeating: KMetalTextureSlot())
   defer {
     slots.deinitialize()
     slots.deallocate()
   }
-  guard var textures = EmberTextureTable(slots: slots) else { return XCTFail() }
+  guard var textures = KMetalTextureTable(slots: slots) else { return XCTFail() }
   body(&queue, &lane, &context, &textures, memory, grant)
 }
 

@@ -3,7 +3,7 @@
 MosaicDisplay is the user-space compositor. It alone configures displays and
 the seat's input routing. Tarwin §22 supplies memory attribution, revocable
 doorbells, timeline fences and work intervals. DeviceKit supplies an isolated
-driver slot. Ember is Tarwin's graphics API; Metal is only a hosted rendering backend, not the device contract. [Ember.md](../../tessera/roadmap/Ember.md) defines the driver contract above this document's limited paravirtual presentation profile.
+driver slot. KMetal is the graphics API and Tarwin's GPU driver contract (decision GP-062; "Ember" is the superseded name); the host's Metal is only a hosted rendering backend, not the device contract. The contract's rules above this document's limited paravirtual presentation profile are still stated in [Ember.md](../../tessera/roadmap/Ember.md), and are cited from there.
 
 ## Objects and ownership
 
@@ -38,7 +38,7 @@ are independent and not encoded by this interface.
 ## Surface profile 1
 
 This first profile is a real, limited presentation contract, not a complete
-Ember API or any host GPU firmware ABI. Negotiate at context setup; no silent
+KMetal API or any host GPU firmware ABI. Negotiate at context setup; no silent
 fallback. It uses single-sample linear BGRA8 2D images, no scaling,
 1…16384 pixels on each axis, and a single outstanding frame per surface.
 A clear fills the destination with one pixel value; a blit copies
@@ -151,7 +151,7 @@ bit, which profile 1 requires. It is what makes the guest's mapping of the
 page write-only: no supported instruction set has a store-only user leaf the
 kernel controls, so a Tarwin guest grants a doorbell page only when the
 device's enumerated contract says loads and fetches fault beneath it (Tarwin
-section 22.3, Ember section 29.4; decisions GP-044 and GP-045). The guest's
+section 22.3, Ember.md section 29.4; decisions GP-044 and GP-045). The guest's
 own leaf for the page is still uncached and never executable.
 
 ## Compositing and acceptance

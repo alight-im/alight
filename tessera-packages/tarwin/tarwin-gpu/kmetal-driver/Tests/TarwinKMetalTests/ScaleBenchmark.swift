@@ -1,5 +1,5 @@
-import Ember
-import EmberTvGpu
+import TarwinKMetal
+import TarwinKMetalTvGpu
 import TvGpuGuest
 import XCTest
 
@@ -39,26 +39,26 @@ func flat(_ label: String, iterations: Int, batch: Int, _ step: (Int) -> Bool) {
 /// Presenting a frame and using a texture sit on every frame of every
 /// client. Neither may cost more with frame history or with the number of
 /// other textures.
-final class EmberScaleBenchmarkTests: XCTestCase {
+final class KMetalScaleBenchmarkTests: XCTestCase {
   func testFrameCostDoesNotGrowWithHistoryOrTextures() {
     withParavirtualGpu(textureCapacity: 65_536) { queue, lane, context, textures, memory, grant in
-      var others: [EmberTexture] = []
+      var others: [KMetalTexture] = []
       for index in 0..<65_534 {
         guard
           let texture = textures.create(
             context: context, binding: UInt64(1000 + index), width: 4, height: 4,
-            usage: EmberTextureUsage.renderTarget)
+            usage: KMetalTextureUsage.renderTarget)
         else { return XCTFail() }
         others.append(texture)
       }
       guard
         let source = textures.create(
           context: context, binding: sourceBinding, width: 4, height: 4,
-          usage: EmberTextureUsage.presentSource)
+          usage: KMetalTextureUsage.presentSource)
       else { return XCTFail() }
       let read = sourceGrant(memory, grant)
       var now: UInt64 = 1
-      flat("ember present+execute+complete+release", iterations: 40_000, batch: 4000) { iteration in
+      flat("kmetal driver present+execute+complete+release", iterations: 40_000, batch: 4000) { iteration in
         now += 4
         guard
           case .submitted(let frame) = queue.present(
@@ -73,12 +73,12 @@ final class EmberScaleBenchmarkTests: XCTestCase {
         else { return false }
         return true
       }
-      flat("ember texture create+resolve+destroy", iterations: 40_000, batch: 4000) { iteration in
+      flat("kmetal driver texture create+resolve+destroy", iterations: 40_000, batch: 4000) { iteration in
         let victim = iteration % others.count
         guard textures.destroy(others[victim], drained: { true }),
           let texture = textures.create(
             context: context, binding: 7, width: 4, height: 4,
-            usage: EmberTextureUsage.renderTarget),
+            usage: KMetalTextureUsage.renderTarget),
           textures.resolve(texture, context: context) != nil
         else { return false }
         others[victim] = texture

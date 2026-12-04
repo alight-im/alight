@@ -1,4 +1,4 @@
-import Ember
+import TarwinKMetal
 import TvGpuGuest
 
 /// The `tessera.tvgpu` family backend for presentation: MosaicDisplay
@@ -6,8 +6,8 @@ import TvGpuGuest
 /// (Ember.md section 29.4). It encodes into private scratch, publishes to
 /// the command ring, rings the granted doorbell only after publication, and
 /// reads copied completion slots.
-public struct EmberTvGpuPresentation<Doorbell: TvGpuDoorbellHook & ~Copyable>:
-  EmberPresentationBackend, ~Copyable
+public struct KMetalTvGpuPresentation<Doorbell: TvGpuDoorbellHook & ~Copyable>:
+  KMetalPresentationBackend, ~Copyable
 {
   private var channel: TvGpuPresentationChannel
   private var doorbell: Doorbell
@@ -34,8 +34,8 @@ public struct EmberTvGpuPresentation<Doorbell: TvGpuDoorbellHook & ~Copyable>:
   }
 
   public mutating func submit(
-    process: UInt64, epoch: UInt64, now: UInt64, deadline: UInt64, source: EmberBackendSource
-  ) -> EmberBackendSubmission {
+    process: UInt64, epoch: UInt64, now: UInt64, deadline: UInt64, source: KMetalBackendSource
+  ) -> KMetalBackendSubmission {
     let operation: MetalSurfaceOp
     var binding: UInt64 = 0
     switch source {
@@ -53,7 +53,7 @@ public struct EmberTvGpuPresentation<Doorbell: TvGpuDoorbellHook & ~Copyable>:
     return .accepted(serial: command.serial)
   }
 
-  public mutating func poll() -> EmberBackendEvent {
+  public mutating func poll() -> KMetalBackendEvent {
     switch channel.pollEvent() {
     case .empty: return .none
     case .rendered(let command): return .rendered(serial: command.serial)

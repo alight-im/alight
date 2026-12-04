@@ -62,7 +62,7 @@ public struct GpuResourceImportSlot {
   public init() {}
 }
 
-/// Allocation-free explicit-rights sharing registry for Ember resources.
+/// Allocation-free explicit-rights sharing registry for KMetal resources.
 /// Exporting copies the exact object shape and the exporting resource's
 /// operation ceiling after proving `sharing` usage. Importing into another
 /// context can only narrow those usage and operation rights; the recipient's

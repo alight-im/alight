@@ -1,5 +1,5 @@
 /// The outcome of one timeline point.
-public enum EmberTimelineOutcome: Equatable {
+public enum KMetalTimelineOutcome: Equatable {
   case pending
   case completed
   case failed
@@ -14,7 +14,7 @@ public enum EmberTimelineOutcome: Equatable {
 /// When the event is exported, the same timeline is a Tarwin fence that the
 /// driver's completion handling signals; this value is what a client that
 /// reads its own completion ring observes of it.
-public struct EmberSharedEvent {
+public struct KMetalSharedEvent {
   /// The highest point that completed or failed.
   public private(set) var value: UInt64
   /// The highest point handed to submitted work.
@@ -54,7 +54,7 @@ public struct EmberSharedEvent {
     return true
   }
 
-  public func outcome(of point: UInt64) -> EmberTimelineOutcome {
+  public func outcome(of point: UInt64) -> KMetalTimelineOutcome {
     if point > value { return .pending }
     return point == failedPoint && point != 0 ? .failed : .completed
   }
@@ -65,7 +65,7 @@ public struct EmberSharedEvent {
 /// completion handling signals it with the event's value, the kernel writes
 /// that value where CPUs and devices read it and then wakes the waiters it
 /// satisfies.
-public protocol EmberEventFence: ~Copyable {
+public protocol KMetalEventFence: ~Copyable {
   /// Advance the fence to `value`. False when the fence took no signal: its
   /// device is gone, and Tarwin has ended every wait on it with `DeviceLost`.
   mutating func signal(_ value: UInt64) -> Bool
@@ -76,9 +76,9 @@ public protocol EmberEventFence: ~Copyable {
 /// event advances, so a waiter on the fence, in this process or the one it
 /// was exported to, wakes on exactly the completion or failure of the work
 /// its value names and on nothing else.
-public struct EmberExportedPresentation<
-  Base: EmberPresentationBackend & ~Copyable, Fence: EmberEventFence & ~Copyable
->: EmberPresentationBackend, ~Copyable {
+public struct KMetalExportedPresentation<
+  Base: KMetalPresentationBackend & ~Copyable, Fence: KMetalEventFence & ~Copyable
+>: KMetalPresentationBackend, ~Copyable {
   private var base: Base
   private var fence: Fence
   /// The value the fence holds: the highest it was signaled with.
@@ -87,7 +87,7 @@ public struct EmberExportedPresentation<
   public private(set) var fenceLost = false
 
   /// `fence` was made holding `value`, which is where the queue's event
-  /// starts (`EmberPresentationQueue.init(context:exporting:lowLatency:)`).
+  /// starts (`KMetalPresentationQueue.init(context:exporting:lowLatency:)`).
   public init(base: consuming Base, fence: consuming Fence, value: UInt64) {
     self.base = base
     self.fence = fence
@@ -97,11 +97,11 @@ public struct EmberExportedPresentation<
   public var width: UInt32 { base.width }
   public var height: UInt32 { base.height }
   public mutating func submit(
-    process: UInt64, epoch: UInt64, now: UInt64, deadline: UInt64, source: EmberBackendSource
-  ) -> EmberBackendSubmission {
+    process: UInt64, epoch: UInt64, now: UInt64, deadline: UInt64, source: KMetalBackendSource
+  ) -> KMetalBackendSubmission {
     base.submit(process: process, epoch: epoch, now: now, deadline: deadline, source: source)
   }
-  public mutating func poll() -> EmberBackendEvent { base.poll() }
+  public mutating func poll() -> KMetalBackendEvent { base.poll() }
   public mutating func revoke() { base.revoke() }
   public mutating func eventAdvanced(to value: UInt64) {
     base.eventAdvanced(to: value)

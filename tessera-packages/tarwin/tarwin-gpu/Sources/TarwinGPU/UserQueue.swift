@@ -1,6 +1,6 @@
 import TarwinObject
 
-/// Geometry of one Ember user-mode queue ring. Geometry is registered by the
+/// Geometry of one KMetal user-mode queue ring. Geometry is registered by the
 /// trusted driver at context setup; it is never parsed from writable shared
 /// memory. Slot size is part of the negotiated family profile.
 public struct GpuUserQueueGeometry: Equatable {
@@ -97,7 +97,7 @@ public struct GpuUserQueuePair: Equatable {
   }
 }
 
-/// Kernel-side composition checks for Ember user-mode queues. The kernel does
+/// Kernel-side composition checks for KMetal user-mode queues. The kernel does
 /// not parse family commands and does not treat writable ring bytes as
 /// registration evidence. It proves only that the charged allocation, exact
 /// device access, registered geometry, process context and doorbell grant

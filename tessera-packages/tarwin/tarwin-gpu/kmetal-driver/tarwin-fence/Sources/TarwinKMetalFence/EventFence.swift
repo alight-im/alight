@@ -1,15 +1,15 @@
-import Ember
+import TarwinKMetal
 import LibTesseraNative
 import LibTesseraTarwin
 
-/// The Tarwin fence of an exported Ember shared event (Ember.md sections 11
+/// The Tarwin fence of an exported KMetal shared event (Ember.md sections 11
 /// and 12; Tarwin section 22.2), held by the driver whose completion
 /// handling signals it.
 ///
 /// The fence's value is one word of memory the driver shares with its
 /// device, so the device, the kernel and every CPU read one coherent value;
 /// `Fence.signal` writes it before it wakes a waiter.
-public struct EmberTarwinFence<G: NativeGate>: EmberEventFence {
+public struct KMetalTarwinFence<G: NativeGate>: KMetalEventFence {
   public var tessera: LibTessera<G>
   /// The driver's handle, with every right the kernel gave the creator.
   public let handle: Handle
@@ -54,11 +54,11 @@ public struct EmberTarwinFence<G: NativeGate>: EmberEventFence {
   }
 }
 
-extension EmberExportedPresentation where Base: ~Copyable {
+extension KMetalExportedPresentation where Base: ~Copyable {
   /// A backend whose event is the Tarwin fence `fence`, starting at the
   /// value the fence was made with.
-  public init<G: NativeGate>(base: consuming Base, fence: EmberTarwinFence<G>)
-  where Fence == EmberTarwinFence<G> {
+  public init<G: NativeGate>(base: consuming Base, fence: KMetalTarwinFence<G>)
+  where Fence == KMetalTarwinFence<G> {
     let value = fence.initialValue
     self.init(base: base, fence: fence, value: value)
   }
