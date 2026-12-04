@@ -36,3 +36,35 @@ import Testing
     }
   }
 }
+
+// Decision BO-082: what a kernel reads from the block's framebuffer fields.
+@Test func aBlockDescribesAFramebufferOnlyWithALinearMode() throws {
+  var info = emptyBootInfo()
+  #expect(describedFramebuffer(info) == nil)
+  info.framebuffer = 0x5000_0000
+  info.width = 640
+  info.height = 480
+  info.stride = 648
+  info.format = 1
+  let described = try #require(describedFramebuffer(info))
+  #expect(described.base == 0x5000_0000)
+  #expect(described.mode.width == 640 && described.mode.height == 480)
+  #expect(described.mode.stride == 648 && described.mode.format == 1)
+  #expect(described.mode.byteCount == 648 * 480 * 4)
+
+  var none = info
+  none.framebuffer = 0
+  #expect(describedFramebuffer(none) == nil)
+  var unaligned = info
+  unaligned.framebuffer += 2
+  #expect(describedFramebuffer(unaligned) == nil)
+  var narrow = info
+  narrow.stride = 639
+  #expect(describedFramebuffer(narrow) == nil)
+  var unknown = info
+  unknown.format = 2
+  #expect(describedFramebuffer(unknown) == nil)
+  var wrapping = info
+  wrapping.framebuffer = UInt64.max & ~3 - UInt64(648 * 480 * 4) + 8
+  #expect(describedFramebuffer(wrapping) == nil)
+}

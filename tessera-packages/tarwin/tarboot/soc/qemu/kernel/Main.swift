@@ -17,6 +17,8 @@ import TarwinBoot
 //     in supervisor mode (printed);
 //   - the block register (x0, a1): a boot information block the kernel-side reader accepts, with a
 //     memory map that covers the block, the map, the boot set and the kernel;
+//   - the framebuffer the block describes, if any: a linear mode outside
+//     usable memory that holds what is drawn to it;
 //   - placement: the block's physical base is where this code runs, and its
 //     virtual base is what tarboot slid the image's one relocated slot by;
 //   - the 512-bit entropy seed is present, the event log is present, and the
@@ -384,6 +386,43 @@ public func bootTestMain(
         "the block states a previous panic record exactly when the region holds a committed one")
     } else {
       check(info.panicRecord == 0, "no previous panic record is stated without a region")
+    }
+    // Section 6.6 (decision BO-082): a framebuffer the block describes is
+    // one a kernel can draw to, and no usable memory.
+    value("framebuffer", info.framebuffer)
+    if info.framebuffer != 0 {
+      value("framebuffer-width", UInt64(info.width))
+      value("framebuffer-height", UInt64(info.height))
+      value("framebuffer-stride", UInt64(info.stride))
+      value("framebuffer-format", UInt64(info.format))
+      if let display = describedFramebuffer(info) {
+        var usable = false
+        for index in 0..<Int(info.mapCount)
+        where UInt32(
+          littleEndian: map.loadUnaligned(fromByteOffset: index * 32 + 16, as: UInt32.self)) == 0
+        {
+          let base = UInt64(
+            littleEndian: map.loadUnaligned(fromByteOffset: index * 32, as: UInt64.self))
+          let length = UInt64(
+            littleEndian: map.loadUnaligned(fromByteOffset: index * 32 + 8, as: UInt64.self))
+          if base < display.base + UInt64(display.mode.byteCount), display.base < base + length {
+            usable = true
+          }
+        }
+        check(!usable, "the framebuffer is no usable memory of the map")
+        // The last visible pixel holds what is drawn to it.
+        let last = UnsafeMutablePointer<UInt32>(
+          bitPattern: UInt(
+            display.base
+              + UInt64(((display.mode.height - 1) * display.mode.stride + display.mode.width - 1) * 4)))
+        if let last {
+          let colour: UInt32 = display.mode.format == 0 ? 0x0000_80ff : 0x00ff_8000
+          last.pointee = colour
+          check(last.pointee == colour, "the framebuffer's last pixel holds what is drawn to it")
+        }
+      } else {
+        check(false, "the block's framebuffer fields describe a linear mode")
+      }
     }
     console.text("  slot=")
     console.put(info.slot == 0 ? 0x41 : info.slot == 1 ? 0x42 : info.slot == 2 ? 0x52 : 0x3f)

@@ -156,6 +156,17 @@ def name_profile(root):
             hart.set("riscv,isa-extensions", extensions + b"ss1p13\0")
 
 
+def reserved_memory(root):
+    parent = root.child("reserved-memory")
+    if parent is None:
+        parent = Node("reserved-memory")
+        parent.set("#address-cells", struct.pack(">I", 2))
+        parent.set("#size-cells", struct.pack(">I", 2))
+        parent.set("ranges", b"")
+        root.children.append(parent)
+    return parent
+
+
 def tree(source, destination, arch, assignments):
     root, reserved, cpu = parse_tree(open(source, "rb").read())
     lift_tpm(root)
@@ -173,17 +184,36 @@ def tree(source, destination, arch, assignments):
             # The memory this chain keeps across a warm reset for the
             # kernel's panic record (BO-081): a static reservation.
             base, size = (int(n, 0) for n in numbers.split(","))
-            parent = root.child("reserved-memory")
-            if parent is None:
-                parent = Node("reserved-memory")
-                parent.set("#address-cells", struct.pack(">I", 2))
-                parent.set("#size-cells", struct.pack(">I", 2))
-                parent.set("ranges", b"")
-                root.children.append(parent)
+            parent = reserved_memory(root)
             region = Node("panic-record@%x" % base)
             region.set("compatible", b"tarwin,panic-record\0")
             region.set("reg", struct.pack(">QQ", base, size))
             parent.children.append(region)
+        elif name == "framebuffer":
+            # The display this chain left configured (BO-082): a
+            # `simple-framebuffer` under /chosen, its memory reserved unless
+            # the kind is `unreserved`. Numbers: base, width, height, bytes
+            # per line; then the format name.
+            numbers, _, pixel = numbers.partition("/")
+            base, width, height, stride = (int(n, 0) for n in numbers.split(","))
+            size = (stride * height + 0xFFF) & ~0xFFF
+            if kind != "unreserved":
+                parent = reserved_memory(root)
+                region = Node("framebuffer@%x" % base)
+                region.set("reg", struct.pack(">QQ", base, size))
+                region.set("no-map", b"")
+                parent.children.append(region)
+            chosen.set("#address-cells", struct.pack(">I", 2))
+            chosen.set("#size-cells", struct.pack(">I", 2))
+            chosen.set("ranges", b"")
+            display = Node("framebuffer@%x" % base)
+            display.set("compatible", b"simple-framebuffer\0")
+            display.set("reg", struct.pack(">QQ", base, size))
+            display.set("width", struct.pack(">I", width))
+            display.set("height", struct.pack(">I", height))
+            display.set("stride", struct.pack(">I", stride))
+            display.set("format", pixel.encode() + b"\0")
+            chosen.children.append(display)
         elif kind == "flag":
             chosen.set(name, b"")
         elif kind == "cells":
