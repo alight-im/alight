@@ -17,6 +17,7 @@ import PanicFuzz
 import PowerFuzz
 import BootFuzz
 import ProbeFuzz
+import SyscallDispatchFuzz
 import SyscallEntryFuzz
 import SyncFuzz
 import TvmmFuzz
@@ -38,6 +39,6 @@ public func fuzzDrivers() -> [FuzzDriver] {
     FuzzDriver(TvmmTpmFuzz.self),
     FuzzDriver(GpuMemoryFuzz.self), FuzzDriver(GpuFenceFuzz.self), FuzzDriver(GpuDoorbellFuzz.self), FuzzDriver(GpuQueueFuzz.self),
     FuzzDriver(PowerWakeFuzz.self), FuzzDriver(ObjectHandleFuzz.self), FuzzDriver(ChannelWireFuzz.self), FuzzDriver(ServiceCallFuzz.self),
-    FuzzDriver(SyncWaitFuzz.self), FuzzDriver(JournalFuzz.self),
+    FuzzDriver(SyncWaitFuzz.self), FuzzDriver(JournalFuzz.self), FuzzDriver(SyscallDispatchFuzz.self),
   ]
 }

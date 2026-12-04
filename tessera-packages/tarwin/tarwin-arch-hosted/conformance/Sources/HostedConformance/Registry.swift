@@ -1,6 +1,7 @@
-// The registry: every case the hosted execution implements, keyed by its
-// acceptance-catalog key and grouped by the section 34.1 suite it belongs
-// to. `--list` emits this wiring machine-readably; the runner executes it.
+// The registry: every case the hosted execution implements. Acceptance cases
+// use their exact catalog keys; supplemental hosted development evidence uses
+// a `hosted.` key so it can never be mistaken for one. `--list` emits this
+// wiring machine-readably; the runner executes it.
 
 /// One suite's wiring row: the suite name, its cases in execution order.
 public struct HostedSuite: Sendable {

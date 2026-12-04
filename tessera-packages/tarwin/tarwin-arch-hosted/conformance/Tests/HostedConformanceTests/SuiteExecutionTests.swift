@@ -57,7 +57,7 @@ final class SuiteExecutionTests: XCTestCase {
   }
 
   func testSystemCallDispatchSemanticsHold() {
-    let result = run("syscalls.dispatch-origin-arguments")
+    let result = run("hosted.syscall.dispatch-origin-arguments")
     XCTAssertEqual(
       result.outcome.status, .pass, "system-call dispatch wrong: \(result.outcome.summary)")
     XCTAssertTrue(
@@ -71,7 +71,7 @@ final class SuiteExecutionTests: XCTestCase {
   }
 
   func testUserCopyFaultIsolationHolds() {
-    let result = run("syscalls.user-copy-fault-isolation")
+    let result = run("hosted.syscall.user-copy-fault-isolation")
     XCTAssertEqual(
       result.outcome.status, .pass, "user copies wrong: \(result.outcome.summary)")
     XCTAssertTrue(

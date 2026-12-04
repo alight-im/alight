@@ -330,12 +330,12 @@ private func syscallEvidence(
   if !passed { failures.append(behavior) }
 }
 
-/// `syscalls.dispatch-origin-arguments`: production dispatcher and trap-body
-/// behavior for valid calls, pre-handler refusals, user-memory tails,
+/// Supplemental `hosted.syscall.dispatch-origin-arguments`: production
+/// dispatcher and trap-body behavior for valid calls, pre-handler refusals, user-memory tails,
 /// process-exit handoff and cross-ISA register discipline.
 func makeSystemCallDispatchCase() -> HostedCase {
   HostedCase(
-    key: "syscalls.dispatch-origin-arguments", suite: HostedSuiteName.systemCalls,
+    key: "hosted.syscall.dispatch-origin-arguments", suite: HostedSuiteName.systemCalls,
     title: "system-call origin, argument and trap dispatch semantics"
   ) { context in
     guard let outcome = context.onCPU(0, {
