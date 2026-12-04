@@ -104,9 +104,11 @@ extension ProcessImageMemoryInstaller {
   /// records, flat import
   /// words, handles, order marks and install evidence — must be disjoint
   /// from one another and from the slot, order, start, file, record and
-  /// module-name input extents. Ownership is proved before the first
-  /// placement, so malformed storage cannot turn a refused batch into a
-  /// partial one.
+  /// module-name input extents. They must also be disjoint from the
+  /// installer's pinned slots, static-TLS layout and page frame: the batch
+  /// writes that state while reading these inputs and writes it again while
+  /// rolling back. Ownership is proved before the first placement, so
+  /// malformed storage cannot turn a refused batch into a partial one.
   ///
   /// On `.invalid` nothing was touched. On every other refusal the batch
   /// is rolled back completely: installed images removed newest first, the
@@ -131,6 +133,7 @@ extension ProcessImageMemoryInstaller {
     modules: inout ImageModuleTable,
     installed: UnsafeMutableBufferPointer<ProcessImageInstalled?>
   ) -> ProcessImageClosureInstall {
+    guard pinnedMemoryIsOwned else { return .invalid }
     let count = images.count
     guard count > 0, count <= Int(UInt32.max), slots.count == count, order.count == count,
       installed.count == count, handles.count == count, orderMarks.count == count,
@@ -180,10 +183,25 @@ extension ProcessImageMemoryInstaller {
       closureInstallSeparate(marksExtent, installedExtent)
     else { return .invalid }
 
+    // The batch may write the image bases, resolution outputs and install
+    // evidence while it reads the slot indexes, order and immutable image
+    // evidence. None of that caller storage may share memory with the
+    // installer's pinned slots, TLS layout or page frame: rollback writes
+    // those extents too, so aliasing would let rollback rewrite the input
+    // that directs it or the output it is producing.
+    guard separateFromPinnedMemory(imagesExtent), separateFromPinnedMemory(slotsExtent),
+      separateFromPinnedMemory(orderExtent), separateFromPinnedMemory(startsExtent),
+      separateFromPinnedMemory(wordsExtent), separateFromPinnedMemory(handlesExtent),
+      separateFromPinnedMemory(marksExtent), separateFromPinnedMemory(installedExtent)
+    else { return .invalid }
+
     for image in images {
       guard outputSeparate(from: closureInstallRawExtent(image.validated.file)),
         outputSeparate(from: closureInstallRawExtent(image.validated.section)),
-        outputSeparate(from: closureInstallRawExtent(image.name))
+        outputSeparate(from: closureInstallRawExtent(image.name)),
+        separateFromPinnedMemory(closureInstallRawExtent(image.validated.file)),
+        separateFromPinnedMemory(closureInstallRawExtent(image.validated.section)),
+        separateFromPinnedMemory(closureInstallRawExtent(image.name))
       else { return .invalid }
     }
 
