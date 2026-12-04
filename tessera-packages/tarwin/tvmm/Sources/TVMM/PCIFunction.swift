@@ -17,6 +17,12 @@ public protocol VirtioPCIBackend: AnyObject {
   /// Write the low little-endian `width` bytes of `value` to a shared-memory
   /// region. False means no partial write was committed.
   func writeSharedMemory(region: Int, offset: UInt64, width: Int, value: UInt64) -> Bool
+  /// Where the guest now has a shared-memory region: its guest-physical
+  /// address while the function decodes memory and the region's BAR is
+  /// placed, nil while it has no place. Told on every change, so that a
+  /// machine which maps the region's memory straight into the guest can
+  /// follow it; accesses that still arrive here are served as before.
+  func sharedMemoryPlaced(region: Int, at address: UInt64?)
   /// Called after the common transport write completes, outside PCICommon's
   /// mutating access. Backends that gate optional virtqueues on negotiated
   /// features snapshot them here rather than reentering `common` during pin.
@@ -32,6 +38,7 @@ public protocol VirtioPCIBackend: AnyObject {
 
 extension VirtioPCIBackend {
   public func readSharedMemory(region: Int, offset: UInt64, width: Int) -> UInt64? { nil }
+  public func sharedMemoryPlaced(region: Int, at address: UInt64?) {}
   public func writeSharedMemory(region: Int, offset: UInt64, width: Int, value: UInt64) -> Bool {
     false
   }
@@ -41,17 +48,25 @@ extension VirtioPCIBackend {
 }
 
 /// One virtio shared-memory region published by a PCI shared-memory capability.
-/// The machine places regions in BAR zero after the transport registers. Only
-/// region identity and length are device inputs; placement is owned here so a
-/// backend cannot overlap the control registers or another region.
+/// The machine places regions in BAR zero after the transport registers, or,
+/// for a region with `window`, in a BAR of their own: BAR two, a 64-bit
+/// prefetchable one the machine's bridge decodes in its window above 4 GiB.
+/// A window region starts on a 2 MiB boundary of guest memory when it is that
+/// long, and nothing else is in its BAR: a guest that takes the region as
+/// memory of its own (Linux does, for a file system's DAX window) needs both,
+/// since the transport's driver holds all of BAR zero. Only region identity,
+/// length and form are device inputs; placement is owned here so a backend
+/// cannot overlap the control registers or another region.
 public struct VirtioSharedMemoryRegion: Equatable, Sendable {
   public let id: Int
   public let length: UInt64
+  public let window: Bool
 
-  public init?(id: Int, length: UInt64) {
+  public init?(id: Int, length: UInt64, window: Bool = false) {
     guard (0...255).contains(id), length != 0 else { return nil }
     self.id = id
     self.length = length
+    self.window = window
   }
 }
 
@@ -59,6 +74,7 @@ private struct PlacedSharedMemoryRegion {
   let id: Int
   let offset: UInt64
   let length: UInt64
+  var window = false
 }
 
 private func mask(_ width: Int) -> UInt64 { .max >> (64 - width * 8) }
@@ -76,6 +92,13 @@ public final class VirtioPCIFunction {
   private let backend: any VirtioPCIBackend
   private let configLength, notifyLength, table, pending: Int
   private let sharedMemory: [PlacedSharedMemoryRegion]
+  /// The regions of BAR two, and the BAR's size (zero: the function has no
+  /// such BAR) and guest address.
+  private let windowMemory: [PlacedSharedMemoryRegion]
+  let windowSize: UInt64
+  private(set) var windowBase: UInt64 = 0
+  /// Where each region was last said to be.
+  private var told: [Int: UInt64] = [:]
 
   public init?(
     device: UInt16, classCode: UInt32, features: UInt64, queues: [UInt16],
@@ -97,8 +120,20 @@ public final class VirtioPCIFunction {
     var seenRegions = Set<Int>()
     var placed: [PlacedSharedMemoryRegion] = []
     var cursor = UInt64(pending + (msix.count + 63) / 64 * 8)
+    var inWindow: [PlacedSharedMemoryRegion] = []
+    var windowCursor: UInt64 = 0
     for region in requestedSharedMemory {
       guard seenRegions.insert(region.id).inserted else { return nil }
+      if region.window {
+        let boundary: UInt64 = region.length >= 2 << 20 ? 2 << 20 : 4096
+        guard region.length <= 1 << 46, windowCursor <= 1 << 46 else { return nil }
+        windowCursor = (windowCursor + boundary - 1) & ~(boundary - 1)
+        inWindow.append(
+          PlacedSharedMemoryRegion(
+            id: region.id, offset: windowCursor, length: region.length, window: true))
+        windowCursor += region.length
+        continue
+      }
       cursor = (cursor + 4095) & ~4095
       guard region.length <= UInt64(UInt32.max),
         cursor <= UInt64(UInt32.max) - region.length + 1
@@ -107,6 +142,13 @@ public final class VirtioPCIFunction {
       cursor += region.length
     }
     sharedMemory = placed
+    windowMemory = inWindow
+    var windowBar: UInt64 = 0
+    if !inWindow.isEmpty {
+      windowBar = 4096
+      while windowBar < windowCursor { windowBar *= 2 }
+    }
+    windowSize = windowBar
     var size: UInt64 = 4096
     while size < cursor {
       guard size <= UInt64(UInt32.max) / 2 else { return nil }
@@ -130,15 +172,17 @@ public final class VirtioPCIFunction {
     put(0x9c, 4, UInt32(table))
     put(0xa0, 4, UInt32(pending))
     put(0xa4, 4, 0x0080_0005)  // 64-bit, single-message MSI
-    if !placed.isEmpty {
+    if windowBar != 0 { put(0x18, 4, 0xc) }  // memory, 64-bit, prefetchable
+    let published = placed + inWindow
+    if !published.isEmpty {
       // The MSI capability is the end of the usual list. Shared-memory caps
       // are virtio capabilities too, so append them after it rather than
       // moving the architectural MSI/MSI-X layout used by existing machines.
       var capabilityAt = 0xb4
-      guard capabilityAt + placed.count * 24 <= 256 else { return nil }
+      guard capabilityAt + published.count * 24 <= 256 else { return nil }
       config[0xa5] = UInt8(capabilityAt)
-      for (index, region) in placed.enumerated() {
-        let next = index + 1 == placed.count ? 0 : capabilityAt + 24
+      for (index, region) in published.enumerated() {
+        let next = index + 1 == published.count ? 0 : capabilityAt + 24
         sharedCapability(capabilityAt, next: UInt8(next), region: region)
         capabilityAt += 24
       }
@@ -162,7 +206,7 @@ public final class VirtioPCIFunction {
     config[at + 1] = next
     config[at + 2] = 24
     config[at + 3] = 8
-    config[at + 4] = 0  // BAR zero
+    config[at + 4] = region.window ? 2 : 0  // the BAR it is in
     config[at + 5] = UInt8(region.id)
     put(at + 8, 4, UInt32(truncatingIfNeeded: region.offset))
     put(at + 12, 4, UInt32(truncatingIfNeeded: region.length))
@@ -208,6 +252,7 @@ public final class VirtioPCIFunction {
     command = 0
     isr = 0
     backend.setINTx(asserted: false)
+    placeSharedMemory()
     return true
   }
 
@@ -235,6 +280,7 @@ public final class VirtioPCIFunction {
     guard offset < 256 else { return true }
     var nextCommand = UInt32(command)
     var nextBase = base
+    var nextWindow = windowBase
     var ctrl = UInt32(vword(config, 0x9a, 2))
     for i in 0..<width {
       let at = offset + i
@@ -246,6 +292,9 @@ public final class VirtioPCIFunction {
       switch at {
       case 4...5: nextCommand = merge(nextCommand, 4) & 0x406
       case 16...19: nextBase = merge(nextBase, 16)
+      case 0x18...0x1f where windowSize != 0:
+        let shift = UInt64(8 * (at - 0x18))
+        nextWindow = nextWindow & ~(0xff << shift) | UInt64(byte) << shift
       case 0x3c, 0x88, 0x8c..<0x94, 0xa9...0xb1: config[at] = byte
       case 0xa8: config[at] = byte & 0xfc
       case 0xa6:
@@ -265,6 +314,12 @@ public final class VirtioPCIFunction {
     }
     base = nextBase & ~(barSize - 1)
     put(16, 4, base)
+    if windowSize != 0 {
+      windowBase = nextWindow & ~(windowSize - 1)
+      put(0x18, 4, UInt32(truncatingIfNeeded: windowBase) | 0xc)
+      put(0x1c, 4, UInt32(truncatingIfNeeded: windowBase >> 32))
+    }
+    placeSharedMemory()
     if offset <= 0x9b && offset + width > 0x9b {
       let enable = ctrl & 0x8000 != 0
       guard !enable || !msi else { return false }
@@ -287,6 +342,47 @@ public final class VirtioPCIFunction {
       }
     }
     return nil
+  }
+
+  /// A window BAR's region at `offset` of the BAR, for an access of `width`.
+  private func windowRegion(_ at: UInt64, _ width: Int) -> (PlacedSharedMemoryRegion, UInt64)? {
+    guard width > 0, width <= 8, width & (width - 1) == 0 else { return nil }
+    for region in windowMemory where at >= region.offset {
+      let offset = at - region.offset
+      if offset < region.length && UInt64(width) <= region.length - offset {
+        return (region, offset)
+      }
+    }
+    return nil
+  }
+
+  /// An access to BAR two that reached the machine: the part of the BAR
+  /// outside every region reads as zero and takes writes without effect.
+  func readWindow(_ at: UInt64, _ width: Int) -> UInt64? {
+    guard let (region, offset) = windowRegion(at, width) else { return 0 }
+    return backend.readSharedMemory(region: region.id, offset: offset, width: width)
+  }
+  func writeWindow(_ at: UInt64, _ width: Int, _ value: UInt64) -> Bool {
+    guard let (region, offset) = windowRegion(at, width) else { return true }
+    return backend.writeSharedMemory(region: region.id, offset: offset, width: width, value: value)
+  }
+
+  /// Tell the backend where its regions are, when that changed.
+  private func placeSharedMemory() {
+    for region in sharedMemory + windowMemory {
+      var address: UInt64?
+      if decodes {
+        if region.window {
+          if windowBase != 0 { address = windowBase + region.offset }
+        } else if base != 0 {
+          address = UInt64(base) + region.offset
+        }
+      }
+      if told[region.id] != address {
+        told[region.id] = address
+        backend.sharedMemoryPlaced(region: region.id, at: address)
+      }
+    }
   }
 
   func read(_ at: Int, _ width: Int) -> UInt64? {

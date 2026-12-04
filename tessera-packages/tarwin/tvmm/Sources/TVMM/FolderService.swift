@@ -237,6 +237,29 @@ public final class TvmmFolderService {
     named.removeAll()
   }
 
+  // MARK: Window files
+
+  /// Open the regular file a node is, for a device that shows files in a
+  /// DAX window: the guest names it by its node only, as it holds a mapping
+  /// longer than any open of the file. With `write` the file is opened for
+  /// writing too, which a read-only grant refuses. The handle is the
+  /// caller's, not the session's: it outlives a reset of the session and is
+  /// let go with `closeWindowFile`.
+  public func openWindowFile(node: UInt64, write: Bool)
+    -> Result<(identity: TvmmFolderIdentity, handle: UInt64), TvmmFolderError>
+  {
+    guard let held = nodes[node] else { return .failure(node == 1 ? .isDirectory : .noEntry) }
+    guard !write || grant.writable else { return .failure(.readOnly) }
+    return volume.open(held.object, access: .init(read: true, write: write, truncate: false))
+      .map { (held.identity, $0) }
+  }
+
+  public func closeWindowFile(_ handle: UInt64) { volume.close(handle) }
+
+  /// What file a node the guest holds is; nil for the root and for a node
+  /// it does not hold.
+  public func identity(ofNode node: UInt64) -> TvmmFolderIdentity? { nodes[node]?.identity }
+
   // MARK: Tables
 
   private func object(_ node: UInt64) -> UInt64? {

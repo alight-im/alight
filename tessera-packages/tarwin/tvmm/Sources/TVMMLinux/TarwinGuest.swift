@@ -15,11 +15,15 @@ public struct TarwinGuestConfiguration: Sendable {
   public var bootSet: [UInt8]
   public var memoryBytes: UInt64
   public var cpus = 1
+  /// The processors the machine can have (§24.4 CPU hot-plug); nil: `cpus`.
+  public var maximumCpus: Int?
   /// The processor feature groups the guest has (nil: all the host has).
   public var cpuFeatures: TvmmX64Features?
   public var disks: [String] = []
   /// The host folders the guest was granted, each mounted by its tag.
   public var folders: [HostMachineFolder] = []
+  /// The guest's input devices and their router's socket (nil: none).
+  public var input: HostMachineInput?
   /// The guest's network attachment (nil: no network device).
   public var network: HostMachineNetwork?
   /// The guest's sockets with its host (nil: no socket device).
@@ -76,9 +80,11 @@ public enum TarwinGuest {
 
     var machine = HostMachineConfiguration(memoryBytes: configuration.memoryBytes)
     machine.cpus = configuration.cpus
+    machine.maximumCpus = configuration.maximumCpus
     machine.cpuFeatures = configuration.cpuFeatures
     machine.disks = configuration.disks
     machine.folders = configuration.folders
+    machine.input = configuration.input
     machine.network = configuration.network
     machine.sockets = configuration.sockets
     machine.consoleOutput = configuration.consoleOutput
@@ -90,7 +96,8 @@ public enum TarwinGuest {
       guard
         let acpi = TvmmX64Acpi.compose(
           base: tables.base, capacity: tables.length, topology: parts.topology,
-          ecam: HostMachine.ecam, pciMemory: HostMachine.pciMemory, power: parts.power)
+          ecam: HostMachine.ecam, pciMemory: HostMachine.pciMemory,
+          pciWindow: parts.pciWindow, power: parts.power, tpm: TvmmTpmWindow.aperture, events: true)
       else { return .failure(.layout) }
       guard
         let boot = TvmmTarwinX64Boot.compose(
@@ -106,7 +113,8 @@ public enum TarwinGuest {
         configuration.placed?(boot.kernel.physicalBase, boot.kernel.virtualBase)
         return .success(
           HostMachineEntry(
-            entry: installed.kernelEntry, state: installed.entryState, system: installed.system))
+            entry: installed.kernelEntry, state: installed.entryState, system: installed.system,
+            measurements: TvmmTarwinBootMeasurements.of(bootSet: configuration.bootSet)))
       }
     }
   }

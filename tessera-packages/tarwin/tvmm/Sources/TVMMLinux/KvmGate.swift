@@ -122,8 +122,10 @@ private enum Object {
 }
 
 /// The signal that takes a vCPU thread out of the guest. Its handler does
-/// nothing: delivery alone ends `KVM_RUN`.
-private let kickSignal = SIGUSR1
+/// nothing: delivery alone ends `KVM_RUN`. A real-time signal, so that the
+/// two user signals are the operator's (`tvmm run` adds a processor on one
+/// and takes a snapshot on the other).
+private let kickSignal = __libc_current_sigrtmin() + 3
 
 public final class KvmCallGate: TvmmCallGate, @unchecked Sendable {
   private let kvm: Int32
@@ -198,6 +200,44 @@ public final class KvmCallGate: TvmmCallGate, @unchecked Sendable {
         length % page == 0, offset <= memory.length, length <= memory.length - offset
       else { return false }
       return madvise(memory.base + Int(offset), Int(length), MADV_DONTNEED) == 0
+    }
+  }
+
+  /// A memory object's range is the host's own mapping, which a file's
+  /// pages can take the place of: KVM follows the change through the
+  /// host's mapping, in every guest registration over the range.
+  public var showsFiles: Bool { true }
+
+  public func show(
+    file descriptor: Int32, fileOffset: UInt64, writable: Bool, inMemory handle: UInt64,
+    offset: UInt64, length: UInt64
+  ) -> Bool {
+    locked {
+      guard case .memory(let memory)? = objects[handle], length != 0, offset % page == 0,
+        length % page == 0, fileOffset % page == 0, offset <= memory.length,
+        length <= memory.length - offset, fileOffset <= UInt64(Int64.max),
+        length <= UInt64(Int64.max) - fileOffset
+      else { return false }
+      // A range the guest may not write through is a private one: what
+      // it writes there all the same stays its own and never reaches the
+      // file, and the run goes on.
+      let placed = mmap(
+        memory.base + Int(offset), Int(length), PROT_READ | PROT_WRITE,
+        MAP_FIXED | MAP_NORESERVE | (writable ? MAP_SHARED : MAP_PRIVATE), descriptor,
+        off_t(fileOffset))
+      return placed != nil && placed != MAP_FAILED
+    }
+  }
+
+  public func showNothing(inMemory handle: UInt64, offset: UInt64, length: UInt64) -> Bool {
+    locked {
+      guard case .memory(let memory)? = objects[handle], length != 0, offset % page == 0,
+        length % page == 0, offset <= memory.length, length <= memory.length - offset
+      else { return false }
+      let placed = mmap(
+        memory.base + Int(offset), Int(length), PROT_READ | PROT_WRITE,
+        MAP_FIXED | MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0)
+      return placed != nil && placed != MAP_FAILED
     }
   }
 
@@ -432,7 +472,8 @@ public final class KvmCallGate: TvmmCallGate, @unchecked Sendable {
     guard fd >= 0 else { return fail(errno == ENOMEM ? Status.outOfMemory : Status.limit) }
     let state = mmap(nil, runStateLength, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0)
     guard let state, state != MAP_FAILED,
-      identify(cpu: fd, index: UInt32(r.a1), features: machine.features)
+      identify(cpu: fd, index: UInt32(r.a1), features: machine.features),
+      publish(cpu: fd)
     else {
       Glibc.close(fd)
       return fail(Status.outOfMemory)
@@ -447,6 +488,18 @@ public final class KvmCallGate: TvmmCallGate, @unchecked Sendable {
     let cpu = Cpu(fd: fd, machine: machine, state: state, stateLength: runStateLength)
     machine.cpus[r.a1] = cpu
     return done(insert(.cpu(cpu)))
+  }
+
+  /// Make a vCPU reachable by the other vCPUs' interprocessor messages.
+  /// KVM builds the table it routes them by before the vCPU being created
+  /// is one of the machine's, and builds it again only when a local APIC's
+  /// identity or mode changes: a guest that set its processors' APIC modes
+  /// before this vCPU existed (one added to a running machine, VM-063)
+  /// would send its INIT and startup message nowhere. Writing the local
+  /// APIC's own state back makes KVM build the table with it in.
+  private func publish(cpu fd: Int32) -> Bool {
+    guard var page = structure(fd, KVM.getLapic, 1024) else { return false }
+    return page.withUnsafeMutableBytes { KVM.call(fd, KVM.setLapic, $0.baseAddress!) == 0 }
   }
 
   /// The host's processor identification as KVM gives it to guests: ten

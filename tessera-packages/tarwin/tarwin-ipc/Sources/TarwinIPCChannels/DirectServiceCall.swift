@@ -288,7 +288,7 @@ public struct DirectServiceCall<CPU: DirectSwitchCPU & ~Copyable>: ~Copyable {
       sender.owns(serverTable), next.reply(transaction, cpu.running, now)
     else { return false }
     if wait {
-      let ended = cpu.replyAndWait(
+      let ended = cpu.replyAndWaitResult(
         loan, now: now,
         deliver: {
           publish(

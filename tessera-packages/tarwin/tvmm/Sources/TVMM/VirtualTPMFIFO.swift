@@ -9,6 +9,9 @@
 public struct VirtualTPMFIFO {
   public static let windowBytes: UInt64 = 0x1000
   private static let burst: UInt32 = 64
+  /// The interface capability register: the TIS 1.3 interface of a TPM
+  /// 2.0, a burst count that does not change, and no interrupt.
+  private static let capability: UInt32 = 0x3000_0100
 
   private var tpm: VirtualTPM
   private var input: [UInt8] = []
@@ -56,6 +59,11 @@ public struct VirtualTPMFIFO {
       return accessByte
     case 0x0001...0x0003:
       return 0
+    case 0x0008...0x0013:
+      // Interrupt enable, vector and status: the TPM has no interrupt.
+      return 0
+    case 0x0014...0x0017:
+      return UInt8(truncatingIfNeeded: Self.capability >> (8 * UInt32(offset - 0x0014)))
     case 0x0018...0x001b:
       return UInt8(truncatingIfNeeded: status >> (8 * UInt32(offset - 0x0018)))
     case 0x0024:
@@ -100,11 +108,12 @@ public struct VirtualTPMFIFO {
         // CommandReady is both the initial arm and the post-response return to
         // idle. Completion is exact because input bytes are kept in a private
         // bounded array and response publication is one immutable buffer.
-        if inputComplete || responseAvailable {
-          input.removeAll(keepingCapacity: true)
-          output.removeAll(keepingCapacity: true)
-          outputAt = 0
-        }
+        // A response, read whole or in part, ends here, and so does a
+        // command being received: a driver that keeps its locality over
+        // many commands (Linux does) arms each one with this write alone.
+        input.removeAll(keepingCapacity: true)
+        output.removeAll(keepingCapacity: true)
+        outputAt = 0
         commandReady = true
       }
       if value & 0x20 != 0, commandReady, inputComplete, !responseAvailable {
@@ -133,5 +142,41 @@ public struct VirtualTPMFIFO {
     input.removeAll(keepingCapacity: true)
     output.removeAll(keepingCapacity: true)
     outputAt = 0
+  }
+
+  /// A command from the machine's monitor in the place of platform firmware
+  /// (the measurements of a direct boot): run whole, outside the guest's
+  /// transport, whose state it leaves alone.
+  public mutating func firmwareCommand(_ command: [UInt8]) -> [UInt8] { tpm.execute(command) }
+
+  /// The stopped state of the TPM and of its transport (§24.4): a command
+  /// half written or a response half read is carried over as it is.
+  func encodeState(into out: inout StateWriter) {
+    tpm.encodeState(into: &out)
+    out.put(active)
+    out.put(commandReady)
+    out.put(counted: input)
+    out.put(counted: output)
+    out.put(UInt64(outputAt), 4)
+  }
+
+  mutating func restoreState(from reader: inout StateReader) -> Bool {
+    var restored = tpm
+    guard restored.restoreState(from: &reader) else { return false }
+    let wasActive = reader.flag()
+    let wasReady = reader.flag()
+    let recordedInput = reader.counted()
+    let recordedOutput = reader.counted()
+    let at = Int(reader.take(4))
+    guard reader.finished, recordedInput.count <= VirtualTPM.commandLimit,
+      recordedOutput.count <= VirtualTPM.commandLimit, at <= recordedOutput.count
+    else { return false }
+    tpm = restored
+    active = wasActive
+    commandReady = wasReady
+    input = recordedInput
+    output = recordedOutput
+    outputAt = at
+    return true
   }
 }

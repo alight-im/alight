@@ -17,6 +17,7 @@ trap 'rm -rf "$out"' EXIT
 "$root/tarwin-arch-aarch64/tests/LPIProbe/run.sh"
 "$root/tarwin-arch-aarch64/tests/EntropyProbe/run.sh"
 "$root/tarwin-arch-aarch64/tests/FirmwareIdleProbe/run.sh"
+"$root/tarwin-arch-aarch64/tests/KernelDebugProbe/run.sh"
 "$root/tarwin-arch-rv64/tests/check-stack-depth.sh"
 "$root/tarwin-arch-x64/tests/check-stack-depth.sh"
 "$root/tarwin-arch-rv64/tests/MemoryRoutinesProbe/run.sh"

@@ -35,7 +35,8 @@ let package = Package(
     .target(
       name: "TVMMTarwin",
       dependencies: [
-        "TVMM", .product(name: "Tarboot", package: "tarboot"),
+        "TVMM", .product(name: "KCore", package: "kcore"),
+        .product(name: "Tarboot", package: "tarboot"),
         .product(name: "TarwinBoot", package: "tarwin-boot"),
         .product(name: "TarwinImage", package: "tarwin-image"),
       ]),
@@ -57,6 +58,7 @@ let package = Package(
       dependencies: [
         "TVMM", "AndroidAgent", "AndroidWire", "TVMMHost", "TVMMLinux", "TVMMTarwin",
         .product(name: "KCore", package: "kcore"),
+        .product(name: "TarbootSet", package: "tarboot"),
         .product(name: "TarwinBoot", package: "tarwin-boot"),
       ],
       path: "tests/TVMMTests"),

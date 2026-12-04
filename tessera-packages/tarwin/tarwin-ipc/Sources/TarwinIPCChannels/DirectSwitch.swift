@@ -26,7 +26,11 @@ public protocol DirectSwitchDonation {
   var caller: UInt64 { get }
 }
 
-/// How `DirectSwitchCPU.replyAndWait` ended.
+/// How `DirectSwitchCPU.replyAndWaitResult` ended.
+///
+/// This IPC-facing result is deliberately distinct from any scheduler's own
+/// reply-and-wait result type: the production scheduler cannot depend on IPC,
+/// so the composition edge converts its outcome into this enum.
 public enum DirectSwitchReplyWait<Receiver: DirectSwitchReceiver> {
   /// `deliver` failed or the loan is not outstanding: nothing changed.
   case failed
@@ -84,7 +88,12 @@ public protocol DirectSwitchCPU: ~Copyable {
   /// held until the returned token is published. A scheduler without the
   /// operation replies and returns `.replied`; the server then waits when
   /// it next runs.
-  mutating func replyAndWait(_ loan: Donation, now: UInt64, deliver: () -> Bool)
+  ///
+  /// The name ends in `Result` because a production scheduler may already
+  /// have its own `replyAndWait` returning its native outcome type. The IPC
+  /// boundary needs one conversion point, not a second scheduler operation
+  /// with a colliding signature.
+  mutating func replyAndWaitResult(_ loan: Donation, now: UInt64, deliver: () -> Bool)
     -> DirectSwitchReplyWait<Receiver>
 
   /// Revoke an outstanding donation without delivering a reply. This is the
@@ -94,7 +103,7 @@ public protocol DirectSwitchCPU: ~Copyable {
 }
 
 extension DirectSwitchCPU where Self: ~Copyable {
-  public mutating func replyAndWait(_ loan: Donation, now: UInt64, deliver: () -> Bool)
+  public mutating func replyAndWaitResult(_ loan: Donation, now: UInt64, deliver: () -> Bool)
     -> DirectSwitchReplyWait<Receiver>
   {
     reply(loan, now: now, deliver: deliver) ? .replied : .failed

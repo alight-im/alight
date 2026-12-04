@@ -205,6 +205,23 @@ uint64_t tarwin_aarch64_read_erxstatus(void);
 void tarwin_aarch64_write_erxstatus(uint64_t value);
 uint64_t tarwin_aarch64_read_erxaddr(void);
 
+/* Self-hosted debug registers.  Indexed accessors take a breakpoint or
+ * watchpoint number the caller has checked against ID_AA64DFR0_EL1; one of
+ * sixteen or more reads zero and writes nothing.  tarwin_aarch64_debug_unlock
+ * clears the OS lock and the OS double lock. */
+uint64_t tarwin_aarch64_read_id_aa64dfr0(void);
+uint64_t tarwin_aarch64_read_mdscr(void);
+void tarwin_aarch64_write_mdscr(uint64_t value);
+void tarwin_aarch64_debug_unlock(void);
+uint64_t tarwin_aarch64_read_dbgbvr(uint64_t index);
+void tarwin_aarch64_write_dbgbvr(uint64_t index, uint64_t value);
+uint64_t tarwin_aarch64_read_dbgbcr(uint64_t index);
+void tarwin_aarch64_write_dbgbcr(uint64_t index, uint64_t value);
+uint64_t tarwin_aarch64_read_dbgwvr(uint64_t index);
+void tarwin_aarch64_write_dbgwvr(uint64_t index, uint64_t value);
+uint64_t tarwin_aarch64_read_dbgwcr(uint64_t index);
+void tarwin_aarch64_write_dbgwcr(uint64_t index, uint64_t value);
+
 /* Cache maintenance for rare control-memory publication.  The primitive
  * cleans the line containing the kernel virtual address to the point of
  * coherency and completes with a system barrier. */

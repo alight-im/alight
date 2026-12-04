@@ -406,3 +406,64 @@ func expectLinuxGuestBoots(
   #expect(Array(after[4096..<8192]) == token)
 }
 #endif
+
+#if os(Linux) && arch(x86_64)
+/// A memory object shows a file's range in place of its own memory
+/// (VM-060): the bytes there are the file's, also past what the file held
+/// when it was shown; what is written through a writable showing is in
+/// the file, what is written through another is not; and a range shown
+/// nothing is zero-filled memory again, the ranges beside it untouched.
+@Test(.enabled(if: KvmCallGate() != nil))
+func kvmMemoryObjectShowsFileRanges() throws {
+  let gate = try #require(KvmCallGate())
+  #expect(gate.showsFiles)
+  let path = FileManager.default.temporaryDirectory.appendingPathComponent(
+    "tvmm-show-\(UInt32.random(in: 0...UInt32.max))")
+  defer { try? FileManager.default.removeItem(at: path) }
+  let contents = Data((0..<12_288).map { UInt8(truncatingIfNeeded: $0 / 7) })
+  try contents.write(to: path)
+  let descriptor = open(path.path, O_RDWR)
+  try #require(descriptor >= 0)
+  defer { close(descriptor) }
+
+  let memory = try #require(gate.createMemory(length: 8 * 4096))
+  defer { gate.close(handle: memory) }
+  let bytes = try #require(gate.bytes(ofMemory: memory))
+  bytes[4096] = 0x11
+  bytes[5 * 4096] = 0x77
+  // The file's second and third pages and one past its end, at the
+  // object's second page on.
+  #expect(
+    gate.show(
+      file: descriptor, fileOffset: 4096, writable: true, inMemory: memory, offset: 4096,
+      length: 3 * 4096))
+  #expect(Data(bytes[4096..<3 * 4096]) == contents[4096...])
+  #expect(bytes[5 * 4096] == 0x77 && bytes[0] == 0)
+  bytes[4096 + 5] = 0xee
+  var byte: UInt8 = 0
+  #expect(pread(descriptor, &byte, 1, 4096 + 5) == 1 && byte == 0xee)
+  // The file grows under the range shown.
+  byte = 0x42
+  #expect(pwrite(descriptor, &byte, 1, 3 * 4096 + 9) == 1)
+  #expect(bytes[3 * 4096 + 9] == 0x42)
+
+  // Not writable: what is written stays in the object.
+  #expect(
+    gate.show(
+      file: descriptor, fileOffset: 0, writable: false, inMemory: memory, offset: 6 * 4096,
+      length: 4096))
+  #expect(bytes[6 * 4096 + 70] == contents[70])
+  bytes[6 * 4096 + 70] = 0x99
+  #expect(pread(descriptor, &byte, 1, 70) == 1 && byte == contents[70])
+
+  #expect(gate.showNothing(inMemory: memory, offset: 4096, length: 4096))
+  #expect(bytes[4096 + 5] == 0 && bytes[2 * 4096] == contents[2 * 4096])
+  #expect(pread(descriptor, &byte, 1, 4096 + 5) == 1 && byte == 0xee)
+
+  // Ranges that are not whole pages inside the object are refused.
+  #expect(!gate.show(file: descriptor, fileOffset: 0, writable: true, inMemory: memory, offset: 7 * 4096, length: 2 * 4096))
+  #expect(!gate.show(file: descriptor, fileOffset: 100, writable: true, inMemory: memory, offset: 0, length: 4096))
+  #expect(!gate.showNothing(inMemory: memory, offset: 100, length: 4096))
+  #expect(!gate.show(file: descriptor, fileOffset: 0, writable: true, inMemory: memory + 1000, offset: 0, length: 4096))
+}
+#endif

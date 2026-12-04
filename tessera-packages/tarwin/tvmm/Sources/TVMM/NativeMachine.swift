@@ -94,10 +94,9 @@ public final class TvmmNativeMachine {
         cpu.poweredOn = { [unowned self] in
           if poweredOffSleepers > 0 { lane.wakeAll() }
         }
-        // An x64 CPU of the boot set other than the first is present and
-        // waits in the kernel for the guest's startup message.
-        if topology.architecture == .x64, index != 0, index < topology.bootCount,
-          !cpu.awaitStartup()
+        // An x64 CPU other than the first, of the boot set or added
+        // later, waits in the kernel for the guest's startup message.
+        if topology.architecture == .x64, index != 0, !cpu.awaitStartup()
         {
           return .failure(.badState)
         }
@@ -145,6 +144,13 @@ public final class TvmmNativeMachine {
 
   /// What ended the machine, nil while it runs.
   public var ended: TvmmMachineEnd? { lane.serialized { end } }
+
+  /// What ended the machine, read on the lane.
+  public var endedOnLane: TvmmMachineEnd? { end }
+
+  /// Whether every vCPU made has its thread in `runCpu`: what a stop of
+  /// the machine needs. Read on the lane.
+  public var everyCpuRuns: Bool { runners == cpus.reduce(0) { $0 + ($1 == nil ? 0 : 1) } }
 
   /// Record the first end and get every other vCPU out of the guest or out
   /// of its sleep. On the lane.
@@ -217,6 +223,8 @@ public final class TvmmNativeMachine {
     let ready: (TvmmNativeCpu, TvmmMachineRuntime)? = lane.serialized {
       guard index >= 0, index < cpus.count, let cpu = cpus[index], let runtime else { return nil }
       runners += 1
+      // Whoever waits for this vCPU to have its thread.
+      lane.wakeAll()
       return (cpu, runtime)
     }
     guard let (cpu, runtime) = ready else { return .notRunnable }

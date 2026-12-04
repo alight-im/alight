@@ -12,12 +12,16 @@ public struct LinuxGuestConfiguration {
   public var commandLine = ""
   public var memoryBytes: UInt64
   public var cpus = 1
+  /// The processors the machine can have (§24.4 CPU hot-plug); nil: `cpus`.
+  public var maximumCpus: Int?
   /// The processor feature groups the guest has (nil: all the host has).
   public var cpuFeatures: TvmmX64Features?
   /// Disk image paths, in attach order.
   public var disks: [String] = []
   /// The host folders the guest was granted, each mounted by its tag.
   public var folders: [HostMachineFolder] = []
+  /// The guest's input devices and their router's socket (nil: none).
+  public var input: HostMachineInput?
   /// The guest's network attachment (nil: no network device).
   public var network: HostMachineNetwork?
   /// The guest's sockets with its host (nil: no socket device).
@@ -51,6 +55,8 @@ public enum LinuxGuestError: Error, Equatable, Sendable {
   case network
   /// The socket directory is not one tvmm can listen in.
   case sockets
+  /// The input socket's path is not one tvmm can listen at.
+  case input
   /// The kernel, initrd and command line do not fit the guest's memory.
   case layout
   case host
@@ -78,9 +84,11 @@ public enum LinuxGuest {
     }
     var machine = HostMachineConfiguration(memoryBytes: configuration.memoryBytes)
     machine.cpus = configuration.cpus
+    machine.maximumCpus = configuration.maximumCpus
     machine.cpuFeatures = configuration.cpuFeatures
     machine.disks = configuration.disks
     machine.folders = configuration.folders
+    machine.input = configuration.input
     machine.network = configuration.network
     machine.sockets = configuration.sockets
     machine.consoleOutput = configuration.consoleOutput
@@ -94,7 +102,7 @@ public enum LinuxGuest {
         let acpi = TvmmX64Acpi.compose(
           base: TvmmLinuxBoot.firmwareTables.base, capacity: TvmmLinuxBoot.firmwareTables.length,
           topology: parts.topology, ecam: ecam, pciMemory: HostMachine.pciMemory,
-          power: parts.power),
+          pciWindow: parts.pciWindow, power: parts.power, tpm: TvmmTpmWindow.aperture, events: true),
         let boot = TvmmLinuxBoot.compose(
           image: image, initrd: configuration.initrd,
           commandLine: Array(configuration.commandLine.utf8), ram: parts.ram.aperture,
@@ -104,11 +112,21 @@ public enum LinuxGuest {
       for write in boot.writes {
         guard parts.ram.write(write.address, write.bytes[...]) else { return .failure(.layout) }
       }
+      // What a boot loader measures of a Linux boot, on the PCRs section
+      // 6.4 gives what is loaded and how it is configured: the kernel
+      // image, then the initial RAM disk when there is one, into PCR 8;
+      // the command line into PCR 9.
+      var measurements = [TvmmBootMeasurement(pcr: 8, measuring: configuration.kernel)]
+      if !configuration.initrd.isEmpty {
+        measurements.append(TvmmBootMeasurement(pcr: 8, measuring: configuration.initrd))
+      }
+      measurements.append(
+        TvmmBootMeasurement(pcr: 9, measuring: Array(configuration.commandLine.utf8)))
       // The Linux 64-bit entry takes the boot parameters in RSI.
       return .success(
         HostMachineEntry(
           entry: boot.entry, state: .x64(rdi: 0), system: boot.system,
-          registers: [(6, boot.bootParameters)]))
+          registers: [(6, boot.bootParameters)], measurements: measurements))
     }
   }
 }

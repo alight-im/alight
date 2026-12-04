@@ -36,6 +36,34 @@ public protocol TvmmHostGate: TvmmCallGate {
   /// processors has, as a create word (`TvmmX64Features`).
   var hostCpuCount: Int { get }
   var hostCpuFeatures: UInt64 { get }
+  /// Whether a memory object of this host can show files (`show`). Where
+  /// it cannot, a folder's device has no DAX window (VM-060).
+  var showsFiles: Bool { get }
+  /// Have `length` bytes at `offset` of the memory object be the open
+  /// file's from `fileOffset` on, both whole pages inside the object, in
+  /// this process and in the guests the object is mapped in. With
+  /// `writable` what is written there is written to the file; without, it
+  /// stays in the object and the file is as it was. The range may reach
+  /// past the file's end: the bytes there are the file's once it has them.
+  /// False when nothing changed.
+  func show(
+    file descriptor: Int32, fileOffset: UInt64, writable: Bool, inMemory handle: UInt64,
+    offset: UInt64, length: UInt64
+  ) -> Bool
+  /// Have a range of the memory object be zero-filled memory of its own
+  /// again, whatever it showed.
+  func showNothing(inMemory handle: UInt64, offset: UInt64, length: UInt64) -> Bool
+}
+
+extension TvmmHostGate {
+  public var showsFiles: Bool { false }
+  public func show(
+    file descriptor: Int32, fileOffset: UInt64, writable: Bool, inMemory handle: UInt64,
+    offset: UInt64, length: UInt64
+  ) -> Bool { false }
+  public func showNothing(inMemory handle: UInt64, offset: UInt64, length: UInt64) -> Bool {
+    false
+  }
 }
 
 extension KvmCallGate: TvmmHostGate {}

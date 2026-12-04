@@ -10,12 +10,15 @@ public struct UsageError: Error, Sendable {
 /// emits in `tessera-cloud-services/Sources/TCSAgent/Agent.swift`:
 ///
 ///   tvmm run --instance <id> --vcpus <n> --memory-mib <mib> --dir <path>
+///            [--max-vcpus <n>]
 ///            [--kernel <path>] [--initrd <path>] [--cmdline <s>]
 ///            [--boot-set <path>]
 ///            [--ip <addr>] [--volume <img>]... [--rootfs <img>]
 ///            [--net nat|none|tap] [--cpu-features <group>,...|none]
 ///            [--snapshots <dir>] [--restore <id>] [--sockets <dir>]
 ///            [--share <tag>=<dir>]... [--share-ro <tag>=<dir>]...
+///            [--share-window-mib <mib>]
+///            [--input <socket>] [--input-devices <kind>,...]
 public struct RunSpec: Equatable, Sendable {
   /// Host attachment for the guest's virtio-net device. `nat` gives the
   /// guest outbound connectivity through the host's address; `none` leaves
@@ -27,6 +30,10 @@ public struct RunSpec: Equatable, Sendable {
 
   public var instance: String
   public var vcpus: Int
+  /// The processors the machine can have (§24.4 CPU hot-plug): it starts
+  /// with `vcpus` and is given one more each time the process is sent
+  /// SIGUSR1, up to this many. Nil: `vcpus`.
+  public var maximumVcpus: Int?
   public var memoryMiB: UInt64
   /// The guest's working directory: cloud-init inputs, credentials,
   /// `security-groups.json`, `network.json`, the `spot-drain` marker.
@@ -68,6 +75,17 @@ public struct RunSpec: Equatable, Sendable {
     }
   }
   public var shares: [Share] = []
+  /// How large each folder's DAX window is, in MiB; nil for the backend's
+  /// own size, 0 for devices without a window.
+  public var shareWindowMiB: UInt64?
+  /// Where the machine's input router connects (§24.3 virtio-input): with
+  /// it the machine has input devices.
+  public var input: URL?
+  /// The kinds of input device the machine has, by name; nil: every kind.
+  public var inputDevices: [String]?
+
+  /// The kinds of input device a machine can have.
+  public static let inputKinds = ["keyboard", "pointer", "tablet", "touch"]
 
   public init(instance: String, vcpus: Int, memoryMiB: UInt64, directory: URL) {
     self.instance = instance
@@ -91,17 +109,26 @@ public let usage = """
   tvmm — Tessera virtual machine monitor (hosted backend)
 
     tvmm run --instance <id> --vcpus <n> --memory-mib <mib> --dir <path>
+             [--max-vcpus <n>]
              [--kernel <path>] [--initrd <path>] [--cmdline <s>]
              [--boot-set <path>]
              [--ip <addr>] [--volume <img>]... [--rootfs <img>]
              [--net nat|none|tap] [--cpu-features <group>,...|none]
              [--snapshots <dir>] [--restore <id>] [--sockets <dir>]
              [--share <tag>=<dir>]... [--share-ro <tag>=<dir>]...
+             [--share-window-mib <mib>]
+             [--input <socket>] [--input-devices <kind>,...]
     tvmm --version
 
   --kernel is a Linux kernel image. With --boot-set it is a Tarwin kernel
   image and the guest is a Tessera guest: the kernel is entered through
   the Tarwin boot protocol with that boot set (KVM backend).
+
+  --max-vcpus is how many processors the machine can have (KVM backend):
+  it starts with --vcpus of them, and each SIGUSR1 sent to the running
+  tvmm adds one, which the guest is told of and brings online, until it
+  has that many. A snapshot is restored with --vcpus set to the
+  processors the machine had when it was taken.
 
   --snapshots names the machine's snapshot directory (KVM backend). Each
   SIGUSR2 sent to the running tvmm takes a snapshot of the complete
@@ -118,7 +145,21 @@ public let usage = """
   changes what is beneath the folder and nothing else of the host, and
   sees every file as root's. --share-ro gives a folder the guest can
   only read. A tag is 1 to 36 bytes and names one folder. A machine
-  with a folder takes no snapshots.
+  with a folder takes no snapshots. Each folder's device has a DAX
+  window (KVM backend): a guest that mounts with -o dax reads and writes
+  the files in the host's memory instead of copies of its own.
+  --share-window-mib is how much of the guest's address space each
+  window takes, a multiple of 2; 0 gives the devices no window.
+
+  --input gives the guest input devices (KVM backend; virtio-input: a keyboard, a
+  pointer, an absolute tablet and a multi-touch surface, or those
+  --input-devices names). tvmm listens at <socket>, a Unix seqpacket
+  socket, for the machine's input router: each message it sends is one
+  update for one device, eight bytes naming the device (1 keyboard,
+  2 pointer, 3 tablet, 4 touch, then zeroes) and the update's events as
+  the guest reads them (type, code and value, little-endian), ended by
+  the report event. What the guest sets on a device (a keyboard's
+  lights) comes back the same way.
 
   --sockets gives the guest a socket device (virtio-vsock, guest address
   3) whose host end is that directory (KVM backend). A guest connecting
@@ -162,6 +203,12 @@ public func parseCommandLine(_ arguments: [String]) throws -> CommandLine {
     throw UsageError("--vcpus must be a positive integer")
   }
   spec.vcpus = vcpus
+  if let limit = value(args, "--max-vcpus") {
+    guard let limit = Int(limit), limit >= vcpus else {
+      throw UsageError("--max-vcpus must be an integer no less than --vcpus")
+    }
+    spec.maximumVcpus = limit
+  }
   guard let mib = UInt64(try required(args, "--memory-mib")), mib > 0 else {
     throw UsageError("--memory-mib must be a positive integer")
   }
@@ -211,6 +258,24 @@ public func parseCommandLine(_ arguments: [String]) throws -> CommandLine {
     spec.shares.append(
       RunSpec.Share(
         tag: tag, directory: URL(fileURLWithPath: directory), writable: args[i] == "--share"))
+  }
+  if let window = value(args, "--share-window-mib") {
+    guard let mib = UInt64(window), mib % 2 == 0, mib <= 1 << 20 else {
+      throw UsageError("--share-window-mib must be an even number of MiB, or 0")
+    }
+    spec.shareWindowMiB = mib
+  }
+  spec.input = value(args, "--input").map { URL(fileURLWithPath: $0) }
+  if let devices = value(args, "--input-devices") {
+    guard spec.input != nil else { throw UsageError("--input-devices needs --input") }
+    let names = devices.split(separator: ",", omittingEmptySubsequences: false).map(String.init)
+    guard !names.isEmpty, Set(names).count == names.count,
+      names.allSatisfy({ RunSpec.inputKinds.contains($0) })
+    else {
+      throw UsageError(
+        "--input-devices: each of \(RunSpec.inputKinds.joined(separator: ", ")) at most once")
+    }
+    spec.inputDevices = names
   }
   guard spec.shares.isEmpty || spec.snapshots == nil else {
     throw UsageError("a machine with --share takes no snapshots: drop --snapshots")

@@ -153,7 +153,7 @@ struct DirectSwitchHarness: DirectSwitchCPU {
   /// models one that only replies.
   var parksOnReply = true
 
-  mutating func replyAndWait(_ loan: Donation, now: UInt64, deliver: () -> Bool)
+  mutating func replyAndWaitResult(_ loan: Donation, now: UInt64, deliver: () -> Bool)
     -> DirectSwitchReplyWait<Receiver>
   {
     guard parksOnReply, epoch != .max else {
