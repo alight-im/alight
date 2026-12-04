@@ -84,7 +84,8 @@ public struct PCICommon {
   // in this VM atomically; reset drains I/O and releases all pins before reuse.
   public mutating func write(
     offset: Int, width: Int, value: UInt64, ram: GuestAperture,
-    pin: (Int, SplitQueueLayout) -> Bool, reset: () -> Bool
+    pin: (Int, SplitQueueLayout) -> Bool, reset: () -> Bool,
+    validateFeatures: (UInt64) -> Bool
   ) -> Bool {
     guard [1, 2, 4, 8].contains(width), width == 8 || value >> (width * 8) == 0 else {
       return false
@@ -100,7 +101,9 @@ public struct PCICommon {
       requested = (requested & ~(UInt64(0xffff_ffff) << shift)) | (value << shift)
     case (16, 2): configVector = value < vectors ? UInt16(value) : .max
     case (20, 1):
-      if transport.status == 3 && value & 8 != 0 && !transport.negotiate(requested) { return false }
+      if transport.status == 3 && value & 8 != 0
+        && (!validateFeatures(requested) || !transport.negotiate(requested))
+      { return false }
       guard transport.writeStatus(value, reset) else { return false }
       if value == 0 {
         requested = 0

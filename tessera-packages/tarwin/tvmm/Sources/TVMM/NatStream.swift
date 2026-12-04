@@ -435,7 +435,7 @@ extension TvmmNat {
       // A reader that takes large packets and whole segments takes many
       // segments as one packet, which it divides itself if it must.
       if offer.checksum, most == stream.segmentBytes {
-        most = max(most, min(offer.largeBytes, NetSegmenter.largeLimit) - 54)
+        most = max(most, min(offer.largeBytes, NetSegmenter.untaggedLargeLimit4) - 54)
       }
       let count = min(
         stream.outgoing.count - offset, max(0, stream.guestWindow - offset), most)
