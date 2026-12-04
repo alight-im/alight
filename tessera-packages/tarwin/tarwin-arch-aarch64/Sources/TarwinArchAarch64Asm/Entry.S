@@ -3113,6 +3113,58 @@ tarwin_aarch64_cache_clean_poc:
     dsb sy
     ret
 
+/* Synchronize instruction bytes in [x0, x0 + x1) for execution.  The caller
+ * has validated a nonzero non-overflowing range; the zero-count branch is
+ * only a defensive boundary for an assembly-only caller.  CTR_EL0's IminLine
+ * and DminLine fields are log2 counts of 32-bit words.  Use the smaller of
+ * the two cache-line strides: cleaning too few lines or invalidating only
+ * alternate instruction lines can leave stale execution.  Each operation
+ * starts at the aligned line base so an unaligned range that crosses a line
+ * boundary maintains every line it touches.  The count comes from the last
+ * byte, not from a byte count alone, for the same reason.
+ *
+ * The sequence is the architectural local publication order: clean data to
+ * the point of unification, complete that maintenance in the inner-shareable
+ * domain, invalidate instruction lines, complete the invalidation, then make
+ * the synchronized instructions visible to this processor's execution.  Other
+ * processors' stop/restart discipline remains composition work.
+ */
+.balign 16
+.globl tarwin_aarch64_instruction_cache_sync
+tarwin_aarch64_instruction_cache_sync:
+    bti c
+    cbz x1, 4f
+    mrs x2, ctr_el0
+    and x3, x2, #0xf             /* IminLine, log2 words */
+    ubfx x5, x2, #16, #4         /* DminLine, log2 words */
+    cmp x3, x5
+    csel x3, x3, x5, lo          /* smaller line means smaller shift */
+    add x3, x3, #2               /* words to bytes */
+    mov x5, #1
+    lsl x5, x5, x3               /* cache-maintenance stride */
+    sub x9, x5, #1
+    bic x4, x0, x9               /* first touched line */
+    sub x6, x1, #1
+    add x6, x0, x6               /* last byte; caller proved no overflow */
+    sub x6, x6, x4
+    lsr x6, x6, x3
+    add x7, x6, #1               /* touched line count */
+    mov x6, x7
+1:  dc cvau, x4
+    add x4, x4, x5
+    subs x6, x6, #1
+    b.ne 1b
+    dsb ish
+    bic x4, x0, x9
+    mov x6, x7
+2:  ic ivau, x4
+    add x4, x4, x5
+    subs x6, x6, #1
+    b.ne 2b
+    dsb ish
+    isb
+4:  ret
+
 /* Volatile memory-mapped I/O primitives.  Swift has no volatile memory
  * model: passing through an assembly boundary makes each access exactly one
  * architected load or store, and the page-table memory type plus these DMBs
