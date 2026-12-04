@@ -165,6 +165,11 @@ struct MachineHost: AMLHost {
     return (try? machine.command("\(verb) \(address) \(value)")) != nil
   }
   func supportsInterface(_ name: [UInt8]) -> Bool { false }
+  func wait(microseconds: UInt64) -> Bool {
+    let (nanoseconds, overflow) = microseconds.multipliedReportingOverflow(by: 1000)
+    guard !overflow else { return false }
+    return (try? machine.command("clock_step \(nanoseconds)")) != nil
+  }
 }
 
 final class MachineTests: XCTestCase {

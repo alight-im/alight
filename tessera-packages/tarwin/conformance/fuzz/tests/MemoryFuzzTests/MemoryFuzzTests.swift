@@ -6,8 +6,8 @@ import Testing
   let engine = FuzzEngine<MemoryCallFuzz>(seed: 1)
   #expect(engine.failures.isEmpty, "\(engine.failures.sorted())")
   for edge in [
-    "create", "write", "read", "resize", "slice", "malformed:arity",
-    "malformed:handle-zero", "resize:nonresizable-refused",
+    "create", "write", "read", "resize", "slice", "map", "protect", "unmap",
+    "malformed:arity", "malformed:handle-zero", "resize:nonresizable-refused",
   ] {
     #expect(engine.knownEdges.contains(edge), "\(edge)")
   }

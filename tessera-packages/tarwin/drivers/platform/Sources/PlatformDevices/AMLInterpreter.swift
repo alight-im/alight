@@ -56,6 +56,7 @@ public final class AMLNamespace {
   var objects: [String: AMLObject] = [:]
   var childNames: [String: [String]] = [:]
   var steps = 0
+  var waitedMicroseconds: UInt64 = 0
   var frames = 0
   /// How deep term evaluation and reference chasing currently are; both are
   /// native recursion and are bounded so hostile nesting cannot exhaust the
@@ -88,6 +89,7 @@ public final class AMLNamespace {
   /// before a failure stay in the namespace.
   public func load(table: [UInt8]) -> Result<Void, AMLError> {
     steps = 0
+    waitedMicroseconds = 0
     do throws(AMLError) {
       _ = try loadBlock(table, scope: "\\", depth: 0, anySignature: false)
       return .success(())
@@ -148,6 +150,16 @@ public final class AMLNamespace {
     }
   }
 
+  /// Performs one firmware wait and charges it to this evaluation's time
+  /// budget. A zero-length wait is exactly a no-op, so it needs no clock.
+  private func wait(microseconds: UInt64) throws(AMLError) {
+    guard microseconds != 0 else { return }
+    let (total, overflow) = waitedMicroseconds.addingReportingOverflow(microseconds)
+    guard !overflow, total <= AMLLimits.waitMicroseconds else { throw .limit }
+    guard host.wait(microseconds: microseconds) else { throw .waitRefused }
+    waitedMicroseconds = total
+  }
+
   /// The notifications firmware issued since they were last taken, oldest
   /// first, and whether more arrived than could be held.
   public func takeNotifications() -> (notifications: [AMLNotification], lost: Bool) {
@@ -162,6 +174,7 @@ public final class AMLNamespace {
   /// is run with `arguments`, anything else is read.
   public func evaluate(_ path: String, arguments: [AMLValue] = []) -> Result<AMLValue, AMLError> {
     steps = 0
+    waitedMicroseconds = 0
     do throws(AMLError) {
       guard let object = lookup(path) else { throw AMLError.undefined(path) }
       if case .method = object.object {
@@ -1580,9 +1593,13 @@ public final class AMLNamespace {
       let result = loaded.map { definitionBlockHandle($0) } ?? .integer(0)
       try write(result, try place(&code, frame), frame, convert: true)
       return result
-    case 0x21, 0x22:
-      // Stall and Sleep: nothing here waits on firmware's behalf.
-      _ = try integer(&code, frame)
+    case 0x21:
+      try wait(microseconds: integer(&code, frame))
+    case 0x22:
+      let milliseconds = try integer(&code, frame)
+      let (microseconds, overflow) = milliseconds.multipliedReportingOverflow(by: 1000)
+      guard !overflow else { throw .limit }
+      try wait(microseconds: microseconds)
     case 0x23:
       _ = try place(&code, frame)
       _ = try fixed(&code, 2)

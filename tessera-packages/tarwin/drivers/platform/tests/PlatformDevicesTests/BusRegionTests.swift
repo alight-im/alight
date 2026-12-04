@@ -314,6 +314,7 @@ final class BusRegionTests: XCTestCase {
     final class Behind: AMLHost, @unchecked Sendable {
       var transactions = 0
       var pins = 0
+      var waits: [UInt64] = []
       func read(space: UInt8, region: String, address: UInt64, bytes: Int) -> UInt64? { 7 }
       func write(space: UInt8, region: String, address: UInt64, bytes: Int, value: UInt64) -> Bool {
         true
@@ -326,6 +327,10 @@ final class BusRegionTests: XCTestCase {
       func transact(_ transaction: AMLTransaction, buffer: inout [UInt8]) -> Bool {
         transactions += 1
         buffer[2] = 0x77
+        return true
+      }
+      func wait(microseconds: UInt64) -> Bool {
+        waits.append(microseconds)
         return true
       }
     }
@@ -351,6 +356,7 @@ final class BusRegionTests: XCTestCase {
           AML.field(
             "PINR", flags: 0x01,
             elements: [.connection([0x8c, 0x02, 0x00, 0x01, 0x01]), .unit("ODDP", 1)]),
+          AML.method("WAIT", [AML.stall(3)]),
         ])
       ).get())
     XCTAssertEqual(try? namespace.evaluate("\\MEMF").get(), .integer(7))
@@ -361,6 +367,8 @@ final class BusRegionTests: XCTestCase {
     XCTAssertEqual(behind.transactions, 2)
     XCTAssertEqual(try? namespace.evaluate("\\ODDP").get(), .integer(1))
     XCTAssertEqual(behind.pins, 1)
+    XCTAssertNotNil(try? namespace.evaluate("\\WAIT").get())
+    XCTAssertEqual(behind.waits, [3])
   }
 
   /// A pin read and a bus transaction cost the same with one controller
