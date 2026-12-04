@@ -112,7 +112,7 @@ case ${TARBOOT_ROOT:-release} in
 esac
 [ "${TARBOOT_PREBUILT:-}" = 1 ] ||
   env "$enrolled=$root" TARBOOT_REVOCATIONS="$work/revocations" \
-    "$here/../build.sh" "$arch" "$work/build"
+    sh "$here/../build.sh" "$arch" "$work/build"
 
 # The EFI system partition, as a whole-disk FAT volume in a sparse file of
 # the size section 5.2 requires of boot storage (BOOT_DISK_SIZE overrides).
@@ -134,7 +134,7 @@ if [ "${TARBOOT_PLATFORM_STANDIN:-}" = 1 ] && [ "$arch" != aarch64 ] && [ "$arch
   exit 2
 fi
 if [ "${TARBOOT_PLATFORM_STANDIN:-}" = 1 ]; then
-  "$here/platform/build.sh" "$arch" "$work/platform"
+  sh "$here/platform/build.sh" "$arch" "$work/platform"
   install "$work/platform/platform.efi" platform "::/EFI/BOOT/$removable"
   install "$work/build/tarboot.efi" tarboot ::/EFI/TARWIN/TARBOOT.EFI
 else

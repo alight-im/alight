@@ -88,7 +88,7 @@ if [ -z "$pe" ]; then
     -T "$here/$arch/application.ld" -o "$out/tarboot.elf" \
     "$out/entry.o" "$out/application.o" "$out/runtime.o"
   llvm-objcopy -O binary "$out/tarboot.elf" "$out/tarboot.efi"
-  "$here/../soc/rv64/landing-pads.sh" "$out/tarboot.elf" "$out/tarboot.efi"
+  sh "$here/../soc/rv64/landing-pads.sh" "$out/tarboot.elf" "$out/tarboot.efi"
   exit 0
 fi
 # Embedded Swift modules carry their bodies: the application's one LLVM

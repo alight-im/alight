@@ -21,7 +21,16 @@ struct Observations {
   private var count = 0
   private var overflowed = false
   private(set) var failureCount = 0
+  /// Independent finite sequences of the case that reached their last
+  /// observation, as a bitset. An early return does not set a sequence's bit
+  /// by escaping the compiler's control-flow analysis; the sequence itself
+  /// has to say it ended, and one sequence cannot complete for another.
+  private(set) var completedSegments: UInt64 = 0
   var failed: Bool { failureCount != 0 }
+
+  mutating func completeSegment(_ number: UInt64) {
+    if number < 64 { completedSegments |= UInt64(1) << number }
+  }
 
   @discardableResult mutating func expect(_ holds: Bool, _ what: StaticString) -> Bool {
     if count < 96 {

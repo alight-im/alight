@@ -177,6 +177,11 @@ func suiteVerdict(root: String, ref: Reference, key: String, collection: UUID) -
       root: root, ref: ref, key: key, collection: collection,
       health: allocatorCoverageHealth(root: root, ref: ref, key: key, collection: collection))
   }
+  if memoryBehaviorNames[key] != nil {
+    return coverageVerdict(
+      root: root, ref: ref, key: key, collection: collection,
+      health: memoryCoverageHealth(root: root, ref: ref, key: key, collection: collection))
+  }
   if loaderBehaviorNames[key] != nil {
     return coverageVerdict(
       root: root, ref: ref, key: key, collection: collection,

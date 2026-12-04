@@ -42,7 +42,7 @@ pack_set BOOT-A A 1
 bases=
 prebuilt=
 for round in 1 2; do
-  TARBOOT_PLATFORM_STANDIN=1 TARBOOT_PREBUILT=$prebuilt "$uefi/run.sh" "$work/root.der" \
+  TARBOOT_PLATFORM_STANDIN=1 TARBOOT_PREBUILT=$prebuilt sh "$uefi/run.sh" "$work/root.der" \
     "$work/uefi" "$set/BOOT-A.TIR" "$set/BOOT-A.SIG" -- "$seconds" > "$work/console.$round"
   prebuilt=1
   cat "$work/console.$round"
@@ -64,7 +64,7 @@ state() { sed -n 's/^ *security=0*\([0-9a-fA-F]\)[[:space:]]*$/\1/p' "$1" | tr -
   echo "boot.sh: a release set under Secure Boot reported another security state" >&2; exit 1; }
 . "$here/tpm.sh"
 tpm_offline "$work/uefi" update developer=1
-TARBOOT_TPM=keep TARBOOT_VARS=keep TARBOOT_PLATFORM_STANDIN=1 TARBOOT_PREBUILT=1 "$uefi/run.sh" "$work/root.der" \
+TARBOOT_TPM=keep TARBOOT_VARS=keep TARBOOT_PLATFORM_STANDIN=1 TARBOOT_PREBUILT=1 sh "$uefi/run.sh" "$work/root.der" \
   "$work/uefi" "$set/BOOT-A.TIR" "$set/BOOT-A.SIG" -- "$seconds" > "$work/console.developer"
 cat "$work/console.developer"
 grep -q '^BOOT-TEST PASS' "$work/console.developer" || {
@@ -94,7 +94,7 @@ echo "boot.sh: the panic record region is the same pages across boots"
 # is and finds every byte of it: firmware kept the pages' contents and
 # tarboot claimed them before anything else was allocated. The TPM is a new
 # one, so the slot has the tries for two boots.
-TARBOOT_VARS=keep TARBOOT_PANIC_RESET=1 TARBOOT_PLATFORM_STANDIN=1 TARBOOT_PREBUILT=1 "$uefi/run.sh" \
+TARBOOT_VARS=keep TARBOOT_PANIC_RESET=1 TARBOOT_PLATFORM_STANDIN=1 TARBOOT_PREBUILT=1 sh "$uefi/run.sh" \
   "$work/root.der" "$work/uefi" "$set/BOOT-A.TIR" "$set/BOOT-A.SIG" -- "$((seconds * 2))" \
   > "$work/console.panic"
 cat "$work/console.panic"
@@ -126,7 +126,7 @@ fi
 # Section 6.6, the standard-installation bit (decision BO-077): the same set
 # on a machine whose tarboot holds the set's root as the root its owner
 # enrolled, and no release root. This rebuilds tarboot, so it comes last.
-TARBOOT_ROOT=platform TARBOOT_PLATFORM_STANDIN=1 "$uefi/run.sh" "$work/root.der" \
+TARBOOT_ROOT=platform TARBOOT_PLATFORM_STANDIN=1 sh "$uefi/run.sh" "$work/root.der" \
   "$work/uefi" "$set/BOOT-A.TIR" "$set/BOOT-A.SIG" -- "$seconds" > "$work/console.platform"
 cat "$work/console.platform"
 grep -q '^BOOT-TEST PASS' "$work/console.platform" || {

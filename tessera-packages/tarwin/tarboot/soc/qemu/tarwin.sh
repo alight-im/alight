@@ -43,7 +43,7 @@ utc=$(date +%s)
 bases=
 for round in 1 2; do
   TARBOOT_PREBUILT=1 TARBOOT_INSPECT="python3 $here/kernel_stage.py $record $span $page" \
-    "$here/run.sh" "$set/TARWIN.TIR" "$set/TARWIN.SIG" "$utc" "$work" 300 \
+    sh "$here/run.sh" "$set/TARWIN.TIR" "$set/TARWIN.SIG" "$utc" "$work" 300 \
     > "$work/console.$round" 2> "$work/stage.$round" || true
   cat "$work/console.$round" "$work/stage.$round"
   reached=$(sed -n 's/^stage \([0-9]*\)$/\1/p' "$work/stage.$round")

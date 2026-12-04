@@ -46,7 +46,7 @@ boot() { # scenario name, slot A's set, [B's set], [recovery set]; TARBOOT_TPM p
   scenario=$1
   echo "== $scenario"
   # shellcheck disable=SC2046
-  TARBOOT_PLATFORM_STANDIN=1 TARBOOT_PREBUILT=$prebuilt "$uefi/run.sh" "$work/root.der" \
+  TARBOOT_PLATFORM_STANDIN=1 TARBOOT_PREBUILT=$prebuilt sh "$uefi/run.sh" "$work/root.der" \
     "$machine" $(on_disk A "$2") $(on_disk B "${3:-}") $(on_disk RECOVERY "${4:-}") \
     -- "$seconds" > "$work/console.slots"
   prebuilt=1

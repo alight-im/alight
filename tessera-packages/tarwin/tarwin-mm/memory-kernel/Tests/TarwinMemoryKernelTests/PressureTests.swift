@@ -1,5 +1,6 @@
 import Foundation
 import KCore
+import TarwinCallKernel
 import TarwinMM
 import XCTest
 
@@ -435,6 +436,60 @@ final class PressureTests: XCTestCase {
     XCTAssertNil(outcome.value)
   }
 
+  /// Run a fault that needs a frame on another thread while this one is the
+  /// pressure thread.
+  private func faultWaiting(
+    _ pressure: Pressure, process: UnsafeMutablePointer<ProcessCallState>, address: UInt64
+  ) -> (disposition: PageFaultDisposition?, finished: Bool, waits: Int) {
+    let done = DispatchSemaphore(value: 0)
+    let result = FaultResult()
+    let host = pressure.host
+    let initialWaits = host.sleepers.waits
+    let map = process.pointee.initialMap ?? 0
+    Thread.detachNewThread {
+      result.value = host.memory.pointee.pageFaultWaitingForMemory(
+        PageFault(address: address, access: .write, origin: .user, cause: .translation),
+        in: map, translations: host.translations,
+        pressure: UnsafePointer(pressure.pointer), host: host.machine(cpu: 2)
+      ) { device, pasid, base, size in
+        host.machine().invalidateDeviceTranslations(device: device, pasid: pasid, base: base, size: size)
+      }
+      done.signal()
+    }
+    for _ in 0..<2000 {
+      if host.sleepers.waits > initialWaits { _ = pressure.step() }
+      if done.wait(timeout: .now() + .milliseconds(2)) == .success {
+        return (result.value, true, host.sleepers.waits - initialWaits)
+      }
+    }
+    return (nil, false, host.sleepers.waits - initialWaits)
+  }
+
+  func testAPageFaultThatNeedsAFrameWaitsForReclamationAndRetries() {
+    let host = Host(objects: 8, pages: 8, pagesPerObject: 8)
+    let pressure = Pressure(host)
+    var owner = Client(host)
+    var client = Client(host, cpu: 1)
+
+    // Every frame belongs to the owner's compressible pages.
+    let full = owner.create(pages: 8).first
+    for page in 0..<8 {
+      XCTAssertEqual(owner.write(full, offset: UInt64(page) * Host.pageSize, [UInt64(page) + 1]), 0)
+    }
+    XCTAssertEqual(pressure.freePages, 0)
+
+    let object = client.create(pages: 1).first
+    XCTAssertEqual(client.map(object, pages: 1, at: base).status, 0)
+    let outcome = faultWaiting(pressure, process: client.process, address: base)
+    XCTAssertTrue(outcome.finished, "the faulting thread never stopped waiting")
+    XCTAssertEqual(outcome.disposition, .resume)
+    XCTAssertGreaterThan(outcome.waits, 0)
+    XCTAssertNotNil(host.translation(client.process, base))
+
+    // Reclamation compressed the owner's pages rather than destroying them.
+    XCTAssertEqual(owner.read(full, offset: 0, count: 1), [1])
+  }
+
   // MARK: Scale
 
   /// Nanoseconds for each footprint change stated and applied, among
@@ -532,6 +587,10 @@ final class PressureTests: XCTestCase {
 
 private final class Result: @unchecked Sendable {
   var value: Int? = nil
+}
+
+private final class FaultResult: @unchecked Sendable {
+  var value: PageFaultDisposition? = nil
 }
 
 private final class Counter: @unchecked Sendable {

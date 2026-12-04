@@ -534,6 +534,7 @@ private func copyOnWrite(_ checks: inout Observations) {
       backing.destroy(memory, grandchild) && backing.destroy(memory, parent)
         && memory.freeOrdinaryPages() == total,
       "destroying every object returns every frame")
+    checks.completeSegment(1)
   }
   checks.expect(ran, "the memory objects and the address space are set up")
 }
@@ -634,6 +635,7 @@ private func fileMappings(_ checks: inout Observations) {
       pager.file[1] == 0xa5 && pager.file[0] == pattern(3)(0) && pager.file[2] == pattern(3)(2),
       "the shared write reached the file and the private write did not")
     checks.expect(memory.freeOrdinaryPages() == total, "every frame was returned")
+    checks.completeSegment(1)
   }
   checks.expect(ran, "the memory objects and the address space are set up")
 }
@@ -768,6 +770,7 @@ private func compressionAndSwap(_ checks: inout Observations) {
     checks.expect(
       backing.destroy(memory, cold) && memory.freeOrdinaryPages() == total,
       "every frame was returned")
+    checks.completeSegment(1)
   }
   checks.expect(ran, "the memory objects and the address space are set up")
 }
@@ -825,6 +828,7 @@ private struct PressureGuestMachine: MemoryPressureMachine {
 
 private func purgeAndJetsam(_ checks: inout Observations) {
   let world = MemoryWorld(frames: 8, objectCount: 4, pageCapacity: 2)
+  var objectSequenceCompleted = false
   let ran = world.run { memory, _, backing in
     let total = memory.freeOrdinaryPages()
     guard let cache = memory.create(kind: .anonymous, pages: 2),
@@ -869,6 +873,7 @@ private func purgeAndJetsam(_ checks: inout Observations) {
       backing.destroy(memory, cache) && backing.destroy(memory, kept)
         && memory.freeOrdinaryPages() == total,
       "every frame was returned")
+    objectSequenceCompleted = true
   }
   checks.expect(ran, "the memory objects are set up")
 
@@ -1024,6 +1029,7 @@ private func purgeAndJetsam(_ checks: inout Observations) {
   checks.expect(
     removed == 2 && empty == .panicMisconfigured,
     "critical pressure with no terminable process is the misconfiguration panic")
+  if objectSequenceCompleted { checks.completeSegment(1) }
 }
 
 // MARK: memory.large-pages
@@ -1124,6 +1130,7 @@ private func largePages(_ checks: inout Observations) {
       backing.destroy(memory, data) && backing.destroy(memory, other)
         && memory.freeOrdinaryPages() == total && memory.largePageReservations().count == 0,
       "destroying the objects returns every frame and every large-page reservation")
+    checks.completeSegment(1)
   }
   checks.expect(ran, "the memory objects and the address space are set up")
 }
@@ -1277,6 +1284,7 @@ private func memoryTags(_ checks: inout Observations) {
       round &+= 1
     }
     checks.expect(clean, "frames handed to a new object carry no tags from their last owner")
+    checks.completeSegment(1)
   }
   checks.expect(ran, "the memory objects and the address space are set up")
 }
@@ -1422,6 +1430,7 @@ private func sharedVirtualAddressing(_ checks: inout Observations) {
       backing.destroy(memory, data) && backing.destroy(memory, constants)
         && memory.freeOrdinaryPages() == total,
       "every frame was returned")
+    checks.completeSegment(1)
   }
   checks.expect(ran, "the memory objects and the address space are set up")
 }

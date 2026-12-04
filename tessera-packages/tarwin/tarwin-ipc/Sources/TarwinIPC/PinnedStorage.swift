@@ -29,6 +29,24 @@ public struct IPCPinnedSlab<Element: ~Copyable>: @unchecked Sendable {
     @_semantics("tarwin.context.any") get { 0..<count }
   }
 
+  // Invariant: derived storage stays inside the initialized slab and has the
+  // same owner, lifetime and single-accessor discipline as the whole slab.
+  private init(base: UnsafeMutablePointer<Element>?, count: Int) {
+    unsafe self.base = base
+    self.count = count
+  }
+
+  /// A fixed sub-slab of this slab. It is compiler-owned storage too: the
+  /// range is checked here once, the derived wrapper carries only its own
+  /// count, and every later access goes through the same indexed accessor.
+  @_semantics("tarwin.context.any")
+  public func slice(_ range: Range<Int>) -> IPCPinnedSlab<Element> {
+    precondition(range.lowerBound >= 0 && range.upperBound <= count)
+    guard !range.isEmpty else { return IPCPinnedSlab(base: nil, count: 0) }
+    return unsafe IPCPinnedSlab(
+      base: base.unsafelyUnwrapped + range.lowerBound, count: range.count)
+  }
+
   public subscript(index: Int) -> Element {
     // Invariant: `index` is a slot of this slab (the owning primitive's
     // obligation, stated on the type and asserted here), and the slab is

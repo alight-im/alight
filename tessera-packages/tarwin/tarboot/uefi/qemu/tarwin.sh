@@ -52,7 +52,7 @@ prebuilt=
 for round in 1 2; do
   TARBOOT_PLATFORM_STANDIN=1 TARBOOT_PREBUILT=$prebuilt \
     TARBOOT_INSPECT="python3 $here/kernel_stage.py $record $span 4000" \
-    "$uefi/run.sh" "$work/root.der" "$work/uefi" \
+    sh "$uefi/run.sh" "$work/root.der" "$work/uefi" \
     BOOT-A.TIR="$set/TARWIN.TIR" BOOT-A.SIG="$set/TARWIN.SIG" -- "$seconds" \
     > "$work/console.$round" 2> "$work/stage.$round" || true
   prebuilt=1

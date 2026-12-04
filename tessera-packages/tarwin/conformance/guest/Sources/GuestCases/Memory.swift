@@ -159,6 +159,43 @@ private func readsPattern(_ space: borrowing MemoryObjectSpace, _ object: Memory
 
 // MARK: memory.cow
 
+/// Runs one Memory case between two readings of the heap and prefixes its raw
+/// observations with the strict memory health capture. Each key has two
+/// independent finite segments: the object-level exercise in this file and
+/// its fault-entry exercise in MemoryFaultEntry.swift. A segment marks its own
+/// completion at its end, so an early return cannot be mistaken for the rest
+/// of the sequence having run.
+private func measuredMemoryBehavior(
+  _ context: inout CaseContext, behavior: StaticString,
+  _ body: (inout Observations) -> Void
+) {
+  let heap = HeapMark()
+  var checks = Observations()
+  body(&checks)
+  let restored = heap.restored
+  context.capture.text("tarwin-memory-health\tv1\t26.11.1\n")
+  context.capture.row("collection", context.collection)
+  context.capture.row("key", context.key)
+  context.capture.row("arch", context.architecture)
+  context.capture.row("build", context.build)
+  let completed = checks.completedSegments == 0b11
+  let outcome: StaticString
+  if completed {
+    outcome = checks.failureCount == 0 ? "completed-passed" : "completed-failed"
+  } else {
+    outcome = checks.failureCount == 0 ? "incomplete" : "failed-incomplete"
+  }
+  context.capture.text("memory-behavior")
+  context.capture.byte(9)
+  context.capture.text(behavior)
+  context.capture.byte(9)
+  context.capture.text(outcome)
+  context.capture.byte(10)
+  context.capture.text("end\ttarwin-memory-health\n")
+  checks.report(&context)
+  context.expect(restored, "the heap returned to its starting state")
+}
+
 private func copyOnWrite(_ checks: inout Observations) {
   let memory = SpaceMemory()
   defer { memory.release() }
@@ -212,6 +249,7 @@ private func copyOnWrite(_ checks: inout Observations) {
     "destroying the clone leaves the parent's pages intact")
   checks.expect(readByte(space, clone, 1) == nil, "a destroyed object's handle reads nothing")
   checks.expect(space.destroy(parent), "the parent is destroyed")
+  checks.completeSegment(0)
 }
 
 // MARK: memory.file
@@ -353,6 +391,7 @@ private func fileMappings(_ checks: inout Observations) {
     cache.pointee.references == 0 && !cache.pointee.writer,
     "destruction returned every lease to the pager")
   checks.expect(cache.pointee.dirtyReleases >= 1, "the written cache page was released as dirty")
+  checks.completeSegment(0)
 }
 
 // MARK: memory.compression-swap
@@ -365,7 +404,7 @@ private struct Bytes: ByteBuffer {
   mutating func putByte(_ offset: UInt64, value: UInt8) { memory[Int(offset)] = value }
 }
 
-private func codecsRoundTrip(_ checks: inout Observations) {
+private func codecsRoundTrip(_ checks: inout Observations) -> Bool {
   let unit = Int(frameBytes(4096, tagged: true))
   let input = Bytes(memory: buffer(unit, UInt8(0)))
   var packed = Bytes(memory: buffer(unit + 512, UInt8(0)))
@@ -390,7 +429,7 @@ private func codecsRoundTrip(_ checks: inout Observations) {
   }
   guard var table = PageMatchTable(matches) else {
     checks.fail("a match table is created")
-    return
+    return false
   }
   let fast = compressPage(input, output: &packed, table: &table)
   checks.expect(fast.ok && fast.count < UInt64(unit), "the reclaim codec shrinks a repetitive page")
@@ -428,9 +467,10 @@ private func codecsRoundTrip(_ checks: inout Observations) {
   checks.expect(
     !decompressPage(packed, stored: dense.count, output: &restored, logical: UInt64(unit)),
     "the reclaim decoder refuses the compactor's frame")
+  return true
 }
 
-private func swapCipher(_ checks: inout Observations) {
+private func swapCipher(_ checks: inout Observations) -> Bool {
   let key = buffer(32, UInt8(0))
   let other = buffer(32, UInt8(0))
   let nonce = buffer(24, UInt8(0))
@@ -468,7 +508,7 @@ private func swapCipher(_ checks: inout Observations) {
     let otherKey = BootSwapKey(key: other)
   else {
     checks.fail("a boot swap key and nonce are created")
-    return
+    return false
   }
   fill()
   checks.expect(
@@ -488,11 +528,12 @@ private func swapCipher(_ checks: inout Observations) {
       && swapNonceBytes(1, output: nonce) && swapKey.apply(bytes: bytes, nonce: nonce, counter: 1)
       && !isPlain(),
     "a different nonce gives a different keystream")
+  return true
 }
 
 private func compressionAndSwap(_ checks: inout Observations) {
-  codecsRoundTrip(&checks)
-  swapCipher(&checks)
+  let codecsCompleted = codecsRoundTrip(&checks)
+  let cipherCompleted = swapCipher(&checks)
   // §13.7: only device classes with a swap device ever swap, and swap never
   // stands in for compression where it is not allowed.
   checks.expect(
@@ -603,6 +644,7 @@ private func compressionAndSwap(_ checks: inout Observations) {
         nonceScratch: reclaim.nonce) && readsPattern(space, clone),
       "this boot's key then restores the other owner's page")
   }
+  if codecsCompleted && cipherCompleted { checks.completeSegment(0) }
 }
 
 /// Whether the swap image contains, at any offset, the block the reclaim
@@ -795,6 +837,7 @@ private func purgeAndJetsam(_ checks: inout Observations) {
   checks.expect(
     eventLedger.count() == 2 && eventLedger.event(firstSerial)?.koid == 7,
     "a full event record keeps its earlier events")
+  checks.completeSegment(0)
 }
 
 // MARK: memory.large-pages
@@ -871,6 +914,7 @@ private func largePages(_ checks: inout Observations) {
           largeBase: 0, populatedBytes: direct, uniformPermissions: true),
       "the direct-map block form is never a transparent promotion")
   #endif
+  checks.completeSegment(0)
 }
 
 // MARK: memory.tags
@@ -969,6 +1013,7 @@ private func tags(_ checks: inout Observations) {
       && space.memoryTag(clone, page: 0, granule: 0) == 9
       && space.memoryTag(object, page: 0, granule: 0) == 5,
     "retagging the clone's page leaves the original's tag alone")
+  checks.completeSegment(0)
 }
 
 // MARK: memory.sva
@@ -1085,48 +1130,49 @@ private func sharedVirtualAddressing(_ checks: inout Observations) {
   checks.expect(
     !table.unbind(binding, invalidateDevice: { _, _, _ in true }),
     "a stale binding handle unbinds nothing")
+  checks.completeSegment(0)
 }
 
 func memoryCases() -> [GuestCase] {
   [
     GuestCase("memory.cow") { context in
-      measured(&context) { checks in
+      measuredMemoryBehavior(&context, behavior: "copy-on-write") { checks in
         copyOnWrite(&checks)
         faultEntryCopyOnWrite(&checks)
       }
     },
     GuestCase("memory.file") { context in
-      measured(&context) { checks in
+      measuredMemoryBehavior(&context, behavior: "file-mappings") { checks in
         fileMappings(&checks)
         faultEntryFileMappings(&checks)
       }
     },
     GuestCase("memory.compression-swap") { context in
-      measured(&context) { checks in
+      measuredMemoryBehavior(&context, behavior: "compression-swap") { checks in
         compressionAndSwap(&checks)
         faultEntryCompressionAndSwap(&checks)
       }
     },
     GuestCase("memory.purge-jetsam") { context in
-      measured(&context) { checks in
+      measuredMemoryBehavior(&context, behavior: "purge-jetsam") { checks in
         purgeAndJetsam(&checks)
         faultEntryPurgeAndJetsam(&checks)
       }
     },
     GuestCase("memory.large-pages") { context in
-      measured(&context) { checks in
+      measuredMemoryBehavior(&context, behavior: "large-pages") { checks in
         largePages(&checks)
         faultEntryLargePages(&checks)
       }
     },
     GuestCase("memory.tags") { context in
-      measured(&context) { checks in
+      measuredMemoryBehavior(&context, behavior: "tags") { checks in
         tags(&checks)
         faultEntryTags(&checks)
       }
     },
     GuestCase("memory.sva") { context in
-      measured(&context) { checks in
+      measuredMemoryBehavior(&context, behavior: "shared-virtual-addressing") { checks in
         sharedVirtualAddressing(&checks)
         faultEntrySharedVirtualAddressing(&checks)
       }
