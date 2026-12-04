@@ -36,6 +36,9 @@ final class DriverTests: XCTestCase {
     let memory = RingMemory()
     var consumer: RingEndpoint
     var reader = InputReportReader(stride: 64)
+    /// Everything taken from the ring, for examining metadata after a test
+    /// has decoded the reports themselves.
+    var history: [InputEvent] = []
     init() { consumer = memory.consumer() }
     func events() -> [InputEvent] {
       var events: [InputEvent] = []
@@ -43,6 +46,7 @@ final class DriverTests: XCTestCase {
       while case .transferred = consumer.pop(into: &record) {
         if let event = reader.accept(record) { events.append(event) }
       }
+      history.append(contentsOf: events)
       return events
     }
   }
@@ -92,6 +96,10 @@ final class DriverTests: XCTestCase {
       .success(InterruptSource(interrupt: InterruptHandle(rawValue: 5)!, backend: line))
     }
     func delay() -> any UsbDelay { machine ?? Machine.Still() }
+    func monotonicNanoseconds() -> UInt64 {
+      // The system clock need not share the controller frame counter's epoch.
+      5_000_000_000_000 + (machine?.waited ?? 0) * 1000
+    }
     func inputStream(device: UsbDeviceInfo, interface: UInt8) throws(DriverError)
       -> InputReportWriter
     {
@@ -290,6 +298,11 @@ final class DriverTests: XCTestCase {
     try bench.machine.key("a", down: false)
     try bench.pump()
     XCTAssertEqual(try bench.keys(keyboard), [[0x04], []])
+    let stamps = bench.environment.streams.values.flatMap { $0.last?.history ?? [] }.map(
+      \.timestampNanoseconds)
+    guard stamps.count == 2 else { return XCTFail("the two key reports did not arrive") }
+    XCTAssertTrue(stamps.allSatisfy { $0 >= 5_000_000_000_000 })
+    XCTAssertLessThan(stamps[0], stamps[1])
     XCTAssertGreaterThan(bench.environment.inputSignals, 0)
     XCTAssertGreaterThan(bench.environment.line.completions, 0)
     // The controller was acknowledged before the line was unmasked.

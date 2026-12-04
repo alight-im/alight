@@ -75,9 +75,25 @@ public struct Destination: Sendable, Equatable {
     } else {
       osVersion = platform.defaultOSVersion
     }
+    let versionComponents = osVersion.split(separator: ".", omittingEmptySubsequences: false)
+    if versionComponents.isEmpty || versionComponents.contains(where: { component in
+      component.isEmpty || component.contains(where: { !$0.isASCII || !$0.isNumber })
+    }) {
+      throw KCodeError.invalidArgument(
+        "destination `\(specifier)` names malformed OS version `\(osVersion)`"
+      )
+    }
     name = keys["name"]
     id = keys["id"]
     arch = keys["arch"]
+    if let arch,
+       arch.isEmpty || arch.contains(where: { character in
+         !character.isASCII || !(character.isLetter || character.isNumber || character == "_")
+       }) {
+      throw KCodeError.invalidArgument(
+        "destination `\(specifier)` names malformed arch `\(arch)`"
+      )
+    }
   }
 
   /// The Swift target triple this destination builds for, or nil for a

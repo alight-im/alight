@@ -90,6 +90,7 @@ public func checkSchedulerInstance(
   {
     seen += 1
   }
+  if scheduler.extendedVectorFirstUse(.sve, thread: 1) == .enabled { seen += 1 }
   seen += scheduler.serviceTime(1) ?? 0
   seen += UInt64(scheduler.resident(of: 1) ?? 0)
   if scheduler.setOnline(0, true) { seen += 1 }

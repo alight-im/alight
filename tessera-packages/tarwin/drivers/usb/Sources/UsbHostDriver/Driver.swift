@@ -22,6 +22,10 @@ public protocol UsbHostEnvironment: Sendable {
   func memory(_ slot: DeviceSlotHandle) -> Result<any UsbDmaMemory, DriverError>
   func interrupt(_ slot: DeviceSlotHandle) -> Result<InterruptSource, DriverError>
   func delay() -> any UsbDelay
+  /// Nanoseconds on the system monotonic clock, read in the interrupt path.
+  /// Input and sensor ring records are stamped with this clock; a USB frame
+  /// number is bus time and is never written to those rings unchanged.
+  func monotonicNanoseconds() -> UInt64
   /// The producer side of a new ring to the input service for one HID
   /// interface of `device`.
   func inputStream(device: UsbDeviceInfo, interface: UInt8) throws(DriverError)
@@ -303,6 +307,10 @@ final class UsbHostCore: @unchecked Sendable {
 
   /// False when the controller could not be serviced.
   private func serviceOnce(_ signals: inout Signals) -> Bool {
+    // Stamp the interrupt before bus work: enumeration or recovery inside
+    // service can take milliseconds, and input must not look that much
+    // younger than the interrupt that carried it.
+    let observed = environment.monotonicNanoseconds()
     let serviced: (events: [UsbBusEvent], completions: [UsbCompletion])
     switch controller.service() {
     case .failure(let error):
@@ -317,11 +325,11 @@ final class UsbHostCore: @unchecked Sendable {
       let interface: UInt8
       if let hid = hids[completion.tag] {
         (slot, interface) = (hid.slot, hid.interface)
-        outcome = hid.driver.completed(completion)
+        outcome = hid.driver.completed(completion, timestampNanoseconds: observed)
         if case .success(true) = outcome { signals.input.append((slot, interface)) }
       } else if let hub = sensorHubs[completion.tag] {
         (slot, interface) = (hub.slot, hub.interface)
-        outcome = hub.driver.completed(completion)
+        outcome = hub.driver.completed(completion, timestampNanoseconds: observed)
         if case .success(true) = outcome { signals.sensors.append((slot, interface)) }
       } else {
         continue

@@ -165,11 +165,12 @@ struct SDKStoreTests {
     // The flat folder's host modules cannot satisfy a cross compile.
     #expect(try !driver.kiosModuleDirectories(for: cross)
       .map(\.path).contains(url.appending(path: "usr/lib/kios").path))
-    // A destination the SDK holds no modules for falls back to the flat
-    // folder, as a host build does.
+    // A destination the SDK holds no modules for does not substitute the
+    // host set: those modules record the host target and cannot satisfy
+    // the cross compile.
     var device = cross
     device.destination = try Destination(specifier: "platform=iOS")
-    #expect(try driver.kiosModuleDirectories(for: device)
+    #expect(try !driver.kiosModuleDirectories(for: device)
       .map(\.path).contains(url.appending(path: "usr/lib/kios").path))
   }
 

@@ -95,25 +95,3 @@ public final class RawMailbox: EndpointPayload {
   }
 }
 
-/// Payload bounds and addresses of one IP packet after reassembly. Only
-/// header-level structure is validated here; transport validity remains the
-/// protocol demux's business. v4 options are part of the header and the
-/// payload begins after them.
-func ipPayloadView(_ packet: [UInt8]) -> (
-  family: IpFamily, header: Int, end: Int, transportProtocol: UInt8, source: [UInt8], destination: [UInt8]
-)? {
-  guard packet.count >= 20 else { return nil }
-  if packet[0] >> 4 == 4 {
-    guard case .unfragmented(let header, let end) = parseIpv4Packet(packet) else { return nil }
-    return (
-      .v4, header, end, packet[9], Array(packet[12..<16]), Array(packet[16..<20])
-    )
-  }
-  guard packet[0] >> 4 == 6, packet.count >= 40 else { return nil }
-  // Raw units begin at the transport payload, not at the first extension
-  // header. Use the same validated chain transport demux uses; otherwise a
-  // padding-only Hop-by-Hop/Destination header would be misreported as both
-  // the protocol number and endpoint bytes.
-  guard case .transport(let upper, let offset, let end) = parseIpv6Chain(packet) else { return nil }
-  return (.v6, offset, end, upper, Array(packet[8..<24]), Array(packet[24..<40]))
-}

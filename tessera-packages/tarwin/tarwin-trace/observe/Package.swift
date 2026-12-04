@@ -8,8 +8,8 @@ import PackageDescription
 // scheduler, system-call, block, file-system and power packages already raise;
 // `TarwinObserveNet` puts armed packet and endpoint filter probes behind the
 // network worker's filter sites. `TarwinObserveSites` also turns the
-// diagnostics the device, system-call, panic, security, memory and hypervisor
-// packages raise into section 35 reports on the kernel log, and reports page
+// diagnostics the device, system-call, panic, security, memory, hypervisor
+// and boot packages raise into section 35 reports on the kernel log, and reports page
 // faults, fence signals and the security audit events from the memory, GPU,
 // object and security packages' values.
 let package = Package(
@@ -37,6 +37,7 @@ let package = Package(
     .package(path: "../../trfs"),
     .package(path: "../../tarwin-gpu"),
     .package(path: "../../tarwin-object"),
+    .package(path: "../../tarwin-boot"),
   ],
   targets: [
     .target(
@@ -74,6 +75,7 @@ let package = Package(
         .product(name: "TarwinFsWire", package: "trfs"),
         .product(name: "TarwinGPU", package: "tarwin-gpu"),
         .product(name: "TarwinObject", package: "tarwin-object"),
+        .product(name: "TarwinBoot", package: "tarwin-boot"),
       ]),
     .target(
       name: "TarwinObserveNet",
@@ -123,6 +125,7 @@ let package = Package(
         .product(name: "TarwinFsWire", package: "trfs"),
         .product(name: "TarwinGPU", package: "tarwin-gpu"),
         .product(name: "TarwinObject", package: "tarwin-object"),
+        .product(name: "TarwinBoot", package: "tarwin-boot"),
       ],
       path: "tests/TarwinObserveSitesTests"),
   ]

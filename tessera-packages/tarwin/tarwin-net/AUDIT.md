@@ -350,7 +350,9 @@ in owner-supplied storage), `Sha256` (streaming digest and HMAC), `Ipv4`,
 option parse into `TcpWireSegment`), `TcpReset`, `TcpReceiveCoalescing`
 (train restated in place), `TcpFastOpen` (option and cookies; the caller
 passes the keys), `IpHeader` (the one IP header writer and the checksum
-folding its transports share), `UdpOutput`, `RawOutput`, `Icmp`,
+folding its transports share), `UdpOutput`, `RawOutput`, `RawInput`
+(`RawPacketView`: the header bounds, protocol and inline addresses of a
+whole reassembled packet, read in place, NET-086), `Icmp`,
 `IcmpGeneration`, `TcpSegmentation` (one software segment per call),
 `WordMap` (the index every converted table shares: 64-bit key to value
 words in owner-supplied storage), `MultipathTokens`

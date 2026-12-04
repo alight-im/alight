@@ -167,12 +167,16 @@ server-originated half of watching (ST-078): minting a Watch lazily arms
 one volume-wide long-poll `watch` request over a dedicated stage when the
 composition supplies one, event batches are validated and reported to the
 mount's link, overflow is a rescan, an unsupported or empty answer ends
-the optional service, and malformed event bytes end the volume.
+the optional service, and malformed event bytes end the volume. The mount's
+link delivers those facts through `KernelFileContext.serverEvent` and
+`serverOverflow`: direct watches receive the event, recursive watches
+rescan, and a server overflow rescans every Watch of the mount.
 
 Tests: `hosted/trfs-hosted/tests/TRFSHostedTests/ServerVolumeTests.swift`
 drives a real folder through the host-folder server;
 `kernel/Tests/TRFSKernelTests/ServerVolumeCallTests.swift` drives the system
-calls against an in-memory server, and
+calls against an in-memory server, including server-originated events and
+overflows at the `Watch.read` surface, and
 `kernel/Tests/TRFSKernelTests/ServerFileMemoryTests.swift` maps its files
 (a fault and its write-back cost three requests a page whatever the file's
 size or the volume's population), and `tests/TRFSTests/ServerWatch.swift`

@@ -104,6 +104,42 @@ final class ServerVolumeCallTests: XCTestCase {
       c.host.user.loadUnaligned(fromByteOffset: 8200, as: UInt64.self)
     )
   }
+  /// Run one ordinary server operation. Server-originated watch completions
+  /// are served while that operation waits; there is no server thread.
+  private func pump(_ c: inout Caller, _ root: UInt64) {
+    XCTAssertEqual(c.submit(TarwinCall.nodeInfo, [root, c.address(8192), 128]).error, 0)
+  }
+  private func serverWatchEvent(
+    mask: UInt16, object: UInt64, node: UInt64, name: String
+  ) -> [UInt8] {
+    var bytes = [UInt8](repeating: 0, count: 280)
+    let produced = bytes.withUnsafeMutableBufferPointer { output in
+      Array(name.utf8).withUnsafeBufferPointer { name in
+        FsWatchEvent.encode(into: output, mask: mask, node: node, object: object, cookie: 0, name: name)
+      }
+    }
+    guard let produced else { return [] }
+    return Array(bytes[..<produced])
+  }
+  private func watchFacts(_ c: inout Caller, _ watch: UInt64)
+    -> [(mask: UInt16, name: String, node: UInt64)]
+  {
+    let done = c.call(TarwinCall.watchRead, [watch, c.address(8192), 2048])
+    guard done.status == 0 else { return [] }
+    var result: [(UInt16, String, UInt64)] = []
+    var at = 8192
+    while at < 8192 + Int(done.first) {
+      let count = Int(c.host.user.loadUnaligned(fromByteOffset: at + 4, as: UInt16.self))
+      result.append(
+        (
+          c.host.user.loadUnaligned(fromByteOffset: at + 2, as: UInt16.self),
+          String(decoding: c.bytes(at: at + 16, count), as: UTF8.self),
+          c.host.user.loadUnaligned(fromByteOffset: at + 8, as: UInt64.self)
+        ))
+      at += Int(c.host.user.loadUnaligned(fromByteOffset: at, as: UInt16.self))
+    }
+    return result
+  }
 
   func testAServerVolumeIsReachedByTheSameCalls() throws {
     let host = CallHost()
@@ -232,6 +268,83 @@ final class ServerVolumeCallTests: XCTestCase {
       event.indices.first { event[$0...].starts(with: Array("seen".utf8)) }, "the event names it")
   }
 
+  func testServerOriginatedEventsReachTheirWatches() throws {
+    let host = CallHost()
+    let server = host.serve()
+    let docs = server.add(1, "docs", .directory)
+    var c = Caller(host)
+    let root = c.serverRoot()
+    let folder = lookup(&c, root, "docs")
+    XCTAssertEqual(folder.error, 0)
+
+    let direct = c.call(TarwinCall.nodeWatch, [folder.result0, UInt64(TrfsWatchMask.created)])
+    XCTAssertEqual(direct.status, 0)
+    let recursive = c.call(
+      TarwinCall.nodeWatch,
+      [root, UInt64(TrfsWatchMask.created | TrfsWatchMask.recursive)])
+    XCTAssertEqual(recursive.status, 0)
+    pump(&c, root)
+    XCTAssertEqual(server.seen.filter { $0.op == .watch }.count, 1)
+    XCTAssertNotNil(server.pendingWatch, "the server holds the long poll")
+
+    server.eventPayloads.append(
+      serverWatchEvent(mask: FsWatchEventMask.created, object: docs, node: 99, name: "outside"))
+    pump(&c, root)
+
+    let facts = watchFacts(&c, direct.first)
+    XCTAssertEqual(facts.count, 1)
+    XCTAssertEqual(facts.first?.mask, UInt16(TrfsWatchMask.created))
+    XCTAssertEqual(facts.first?.name, "outside")
+    XCTAssertEqual(facts.first?.node, 99)
+    XCTAssertEqual(
+      c.call(TarwinCall.watchRead, [recursive.first, c.address(8192), 2048]).status,
+      syscallStatus(73, 1), "a recursive watch rescans: the wire names no parent chain")
+    XCTAssertEqual(
+      c.call(TarwinCall.watchRead, [recursive.first, c.address(8192), 2048]).status, 0,
+      "the overrun is reported once")
+
+    // An event of the watched directory itself is exact even for a recursive
+    // watch; only an event that may be below it causes a rescan.
+    server.eventPayloads.append(
+      serverWatchEvent(mask: FsWatchEventMask.created, object: 1, node: 101, name: "rooted"))
+    pump(&c, root)
+    let rootFacts = watchFacts(&c, recursive.first)
+    XCTAssertEqual(rootFacts.count, 1)
+    XCTAssertEqual(rootFacts.first?.name, "rooted")
+    XCTAssertEqual(rootFacts.first?.node, 101)
+
+    pump(&c, root)
+    XCTAssertEqual(server.seen.filter { $0.op == .watch }.count, 3, "the subscription is re-armed")
+    XCTAssertNotNil(server.pendingWatch)
+  }
+
+  func testAServerWatchOverflowMakesEveryWatchOfTheVolumeRescan() throws {
+    let host = CallHost()
+    let server = host.serve()
+    var c = Caller(host)
+    let root = c.serverRoot()
+    let direct = c.call(TarwinCall.nodeWatch, [root, UInt64(TrfsWatchMask.created)])
+    XCTAssertEqual(direct.status, 0)
+    let recursive = c.call(
+      TarwinCall.nodeWatch,
+      [root, UInt64(TrfsWatchMask.created | TrfsWatchMask.recursive)])
+    XCTAssertEqual(recursive.status, 0)
+    pump(&c, root)
+
+    var overflow = [UInt8](repeating: 0, count: 24)
+    XCTAssertEqual(
+      overflow.withUnsafeMutableBufferPointer { FsWatchEvent.encodeOverflow(into: $0) }, 24)
+    server.eventPayloads.append(overflow)
+    pump(&c, root)
+
+    for watch in [direct.first, recursive.first] {
+      XCTAssertEqual(
+        c.call(TarwinCall.watchRead, [watch, c.address(8192), 2048]).status,
+        syscallStatus(73, 1))
+      XCTAssertEqual(c.call(TarwinCall.watchRead, [watch, c.address(8192), 2048]).status, 0)
+    }
+  }
+
   func testTheTwoKindsOfVolumeDoNotMix() throws {
     let host = CallHost()
     let server = host.serve()
@@ -289,6 +402,12 @@ final class ServerVolumeCallTests: XCTestCase {
     let root = c.serverRoot()
     let note = lookup(&c, root, "docs/note")
     let file = open(&c, note.result0, mode: TrfsOpenMode.read | TrfsOpenMode.write)
+    // A server watch subscription is a long poll that stays outstanding;
+    // ordinary calls must neither answer it nor pay for it per operation.
+    XCTAssertEqual(
+      c.call(TarwinCall.nodeWatch, [root, UInt64(TrfsWatchMask.created)]).status, 0)
+    pump(&c, root)
+    XCTAssertNotNil(server.pendingWatch)
     func round(_ count: Int) -> (time: UInt64, requests: Int) {
       let before = server.seen.count
       let start = nanoseconds()
