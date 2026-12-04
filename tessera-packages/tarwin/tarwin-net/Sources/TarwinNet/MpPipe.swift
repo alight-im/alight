@@ -15,18 +15,18 @@
 /// - endpoint writes go to `write`, reads come from `read`.
 public struct MpPipe {
   public private(set) var session: MpSession
-  private var scheduler: MpScheduler
+  private var scheduler: MpPipeScheduler
   private var plane: MpReceivePlane
   /// Endpoint SendBuffer budget for this session's connection-level send
   /// plane. Shrinking never discards already accepted data; it only stops
   /// further admission until subflow/data acknowledgments drain the excess.
-  public private(set) var sendBufferLimit = 1 << 20
+  public private(set) var sendBufferLimit = MpPipeScheduler.byteCapacity
   /// Assignments consumed from the plane but not yet fully written into
   /// their subflow. TcpConnection.write has cork semantics — it refuses
   /// while output is pending — so a service cycle can meet a full pipe.
   /// The mapping stays installed at `next`. Before publication it may be
   /// shortened if the current window or MSS no longer fits the slice.
-  private var pending: [UInt64: (mapping: MpMapping, payload: [UInt8], installed: Bool)] = [:]
+  private var pending: [UInt64: (mapping: MpMapping, payload: PacketBytes, installed: Bool)] = [:]
   /// Endpoint ReceiveBuffer capacity for the session's reassembly surface.
   /// Ordered bytes waiting for the application plus bytes held out of order
   /// never exceed it. The first attached subflow replaces the standalone
@@ -152,7 +152,7 @@ public struct MpPipe {
     integrity = MpIntegrityTable(formatting: machines.words, capacity: MpIntegrityStore.subflows)!
     self.session = session
     self.receiveBufferLimit = receiveBufferLimit
-    scheduler = MpScheduler(idsn: session.localIdsn &+ 1)
+    scheduler = MpPipeScheduler(idsn: session.localIdsn &+ 1)
     plane = MpReceivePlane(idsn: session.peerIdsn &+ 1)
     switch session.role {
     case .initiator: initialMappingRequired = true
@@ -228,9 +228,12 @@ public struct MpPipe {
   @discardableResult
   public mutating func addSubflow(_ id: UInt64, mss: UInt64, first: Bool = false) -> Bool {
     guard integrity.insert(id, role: first ? .initial : .joined) else { return false }
+    guard scheduler.addSubflow(id, mss: mss) else {
+      integrity.remove(id)
+      return false
+    }
     if first { initialSubflow = id }
     else { joinedSubflowAdded = true }
-    scheduler.addSubflow(id, mss: mss)
     return true
   }
   public mutating func removeSubflow(_ id: UInt64) {
@@ -347,7 +350,7 @@ public struct MpPipe {
   /// enters the plane, while previously accepted bytes drain normally.
   @discardableResult
   public mutating func setSendBufferLimit(_ bytes: Int) -> Bool {
-    guard (0...16 * 1024 * 1024).contains(bytes) else { return false }
+    guard bytes >= 0, bytes <= MpPipeScheduler.byteCapacity else { return false }
     sendBufferLimit = bytes
     return true
   }
@@ -372,12 +375,27 @@ public struct MpPipe {
   /// suffix as the first mapping before session writes can be scheduled.
   mutating func adoptFastOpen(subflow id: UInt64, connection: inout TcpConnection) -> Bool {
     if let unacknowledged = connection.fastOpenMappingPayload {
-      var next = scheduler
-      guard next.write(unacknowledged),
-        let (mapping, payload) = next.assignment(subflow: id, limit: unacknowledged.count),
-        payload.count == unacknowledged.count, connection.bindFastOpenMapping(dsn: mapping.dsn)
+      // The scheduler's memory is shared by every value copy, so the old
+      // transaction shape cannot copy the value and discard it on failure.
+      // Adoption is valid only on a pristine plane; every failure before
+      // publication rewinds the exact tail it wrote.
+      guard scheduler.bufferedBytes == 0,
+        scheduler.nextDataSequence == session.localIdsn &+ 1,
+        scheduler.write(unacknowledged)
       else { return false }
-      scheduler = next
+      guard let (mapping, payload) = scheduler.assignment(
+        subflow: id, limit: unacknowledged.count)
+      else {
+        _ = scheduler.discardUnassignedTail(unacknowledged.count)
+        return false
+      }
+      guard payload.count == unacknowledged.count,
+        connection.bindFastOpenMapping(dsn: mapping.dsn)
+      else {
+        scheduler.subflowFailed(id)
+        _ = scheduler.discardUnassignedTail(unacknowledged.count)
+        return false
+      }
     }
     // The prefix is taken destructively, so prove the ring room first:
     // the bytes were admitted under the connection's own receive capacity,
@@ -588,7 +606,7 @@ public struct MpPipe {
       guard let (mapping, payload) = scheduler.assignment(
         subflow: id, limit: room, allowFinOnPayload: !connection.needsInitialCapableData)
       else { return 0 }
-      pending[id] = (mapping, Array(payload), false)
+      pending[id] = (mapping, payload, false)
     }
     guard var chunk = pending[id] else { return 0 }
     if chunk.payload.count > room, room > 0 {
@@ -597,7 +615,8 @@ public struct MpPipe {
       else { return 0 }
       if chunk.installed { connection.shortenUnsentMapping(chunk.mapping, to: room) }
       chunk.mapping = shortened
-      chunk.payload = Array(chunk.payload.prefix(room))
+      guard let shortenedPayload = chunk.payload.slice(0, room) else { return 0 }
+      chunk.payload = shortenedPayload
       pending[id] = chunk
     }
     if !chunk.installed {
@@ -623,7 +642,7 @@ public struct MpPipe {
     guard connection.writableBytes >= chunk.payload.count
       || (chunk.payload.count == 1 && connection.canQueuePersistByte)
     else { return 0 }
-    let written = chunk.payload.withPacketBytes { connection.write($0, at: now, emit: emit) }
+    let written = connection.write(chunk.payload, at: now, emit: emit)
     if written == chunk.payload.count {
       pending.removeValue(forKey: id)
       if initialSubflow == id, !connection.needsInitialCapableData {

@@ -250,6 +250,13 @@ public struct MpSendSchedule {
     return shorter
   }
 
+  /// Discard never-assigned tail bytes during initial transfer rollback.
+  /// Composition must already have returned every assignment covering them.
+  @discardableResult
+  public mutating func discardUnassignedTail(_ length: Int, _ storage: MpScheduleStorage) -> Bool {
+    stream.discardUnassignedTail(length, words: storage.words)
+  }
+
   /// The subflow's TCP acknowledged one of its chunks.
   public mutating func chunkAcknowledged(dsn: UInt64, subflow: UInt64, _ storage: MpScheduleStorage) {
     guard
