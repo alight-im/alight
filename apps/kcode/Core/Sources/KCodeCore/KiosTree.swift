@@ -542,31 +542,32 @@ public struct KiosTree: Sendable {
     return (roots, packages.filter { selected.contains($0.lastPathComponent) })
   }
 
-  /// The KiOS packages `package` directly depends on, read from its
-  /// manifest and cached beside the product cache. Only file-system package
-  /// dependencies inside this tree count; remote support dependencies are
-  /// not KiOS framework packages.
-  func localKiosPackageNames(
-    of package: URL, using driver: SwiftPMDriver, toolchain: String? = nil
-  ) async throws -> [String] {
+  /// The cache key and directory package-manifest facts share. A manifest
+  /// read is a queued SwiftPM invocation, so dependency and product facts
+  /// are always written together: asking for one warms the other.
+  func manifestCache(for package: URL) throws -> (stamp: String, directory: URL) {
     let manifestFile = package.appending(path: "Package.swift")
     let attributes = try FileManager.default.attributesOfItem(atPath: manifestFile.path)
     let modified = (attributes[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
     let stamp = "\(attributes[.size] as? Int ?? 0) \(modified)"
-    let cacheDirectory = url.appending(path: ".kcode/manifests", directoryHint: .isDirectory)
-    let cache = cacheDirectory.appending(path: "\(package.lastPathComponent).local-dependencies")
-    if FileManager.default.fileExists(atPath: cache.path) {
-      let cached = try String(contentsOf: cache, encoding: .utf8)
-      var lines = cached.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
-      if lines.first == stamp {
-        lines.removeFirst()
-        return lines.filter { !$0.isEmpty }
-      }
-    }
+    return (stamp, url.appending(path: ".kcode/manifests", directoryHint: .isDirectory))
+  }
 
-    var request = BuildRequest(package: package)
-    request.toolchain = toolchain
-    let manifest = try await driver.manifest(for: package, using: request)
+  /// Newline-delimited facts whose first line is `stamp`, or nil when the
+  /// cache is absent or describes another manifest contents.
+  func cachedManifestFacts(in cache: URL, stamp: String) throws -> [String]? {
+    guard FileManager.default.fileExists(atPath: cache.path) else { return nil }
+    let cached = try String(contentsOf: cache, encoding: .utf8)
+    var lines = cached.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+    guard lines.first == stamp else { return nil }
+    lines.removeFirst()
+    return lines.filter { !$0.isEmpty }
+  }
+
+  /// The KiOS packages `manifest` directly depends on. Only file-system
+  /// package dependencies inside this tree count; remote support
+  /// dependencies are not KiOS framework packages.
+  func localKiosPackageNames(in manifest: PackageManifest, for package: URL) -> [String] {
     let packagesByPath = Dictionary(
       packages.map { ($0.standardizedFileURL.path, $0.lastPathComponent) },
       uniquingKeysWith: { first, _ in first })
@@ -580,42 +581,70 @@ public struct KiosTree: Sendable {
         dependencies.append(name)
       }
     }
-    try FileManager.default.createDirectory(at: cacheDirectory, withIntermediateDirectories: true)
-    try Data(([stamp] + dependencies).joined(separator: "\n").utf8).write(to: cache, options: .atomic)
     return dependencies
+  }
+
+  /// A manifest's library products: every product that does not include an
+  /// executable or test target.
+  func libraryProductNames(in manifest: PackageManifest) -> [String] {
+    let executables = Set(manifest.targets.filter { $0.type == "executable" || $0.type == "test" }.map(\.name))
+    return manifest.products
+      .filter { !($0.targets ?? []).contains(where: executables.contains) }
+      .map(\.name)
+  }
+
+  /// Writes every fact derived from one manifest read atomically per fact
+  /// file. Either reader can therefore use a cold read's result without
+  /// invoking SwiftPM a second time for the same unchanged manifest.
+  func writeManifestCaches(
+    for package: URL, manifest: PackageManifest, stamp: String, cacheDirectory: URL
+  ) throws {
+    try FileManager.default.createDirectory(at: cacheDirectory, withIntermediateDirectories: true)
+    let dependencies = localKiosPackageNames(in: manifest, for: package)
+    let libraries = libraryProductNames(in: manifest)
+    try Data(([stamp] + dependencies).joined(separator: "\n").utf8)
+      .write(to: cacheDirectory.appending(path: "\(package.lastPathComponent).local-dependencies"), options: .atomic)
+    try Data(([stamp] + libraries).joined(separator: "\n").utf8)
+      .write(to: cacheDirectory.appending(path: "\(package.lastPathComponent).products"), options: .atomic)
+  }
+
+  /// Reads a package manifest through the requested toolchain.
+  func packageManifest(
+    of package: URL, using driver: SwiftPMDriver, toolchain: String?
+  ) async throws -> PackageManifest {
+    var request = BuildRequest(package: package)
+    request.toolchain = toolchain
+    return try await driver.manifest(for: package, using: request)
+  }
+
+  /// The KiOS packages `package` directly depends on, read from its
+  /// manifest and cached beside the product cache.
+  func localKiosPackageNames(
+    of package: URL, using driver: SwiftPMDriver, toolchain: String? = nil
+  ) async throws -> [String] {
+    let cache = try manifestCache(for: package)
+    let facts = cache.directory.appending(path: "\(package.lastPathComponent).local-dependencies")
+    if let cached = try cachedManifestFacts(in: facts, stamp: cache.stamp) { return cached }
+
+    let manifest = try await packageManifest(of: package, using: driver, toolchain: toolchain)
+    try writeManifestCaches(
+      for: package, manifest: manifest, stamp: cache.stamp, cacheDirectory: cache.directory)
+    return localKiosPackageNames(in: manifest, for: package)
   }
 
   /// A package's library products (no executable or test targets), read
   /// from its manifest once and then from `<tree>/.kcode/manifests/`, keyed
-  /// by `Package.swift`'s size and modification time: SwiftPM takes about a
-  /// second per manifest, so reading 86 of them on every build cost a
-  /// minute before compiling started.
+  /// by `Package.swift`'s size and modification time.
   func libraryProducts(
     of package: URL, using driver: SwiftPMDriver, toolchain: String? = nil
   ) async throws -> [String] {
-    let manifestFile = package.appending(path: "Package.swift")
-    let attributes = try FileManager.default.attributesOfItem(atPath: manifestFile.path)
-    let modified = (attributes[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
-    let stamp = "\(attributes[.size] as? Int ?? 0) \(modified)"
-    let cacheDirectory = url.appending(path: ".kcode/manifests", directoryHint: .isDirectory)
-    let cache = cacheDirectory.appending(path: "\(package.lastPathComponent).products")
-    if FileManager.default.fileExists(atPath: cache.path) {
-      let cached = try String(contentsOf: cache, encoding: .utf8)
-      var lines = cached.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
-      if lines.first == stamp {
-        lines.removeFirst()
-        return lines.filter { !$0.isEmpty }
-      }
-    }
-    var request = BuildRequest(package: package)
-    request.toolchain = toolchain
-    let manifest = try await driver.manifest(for: package, using: request)
-    let executables = Set(manifest.targets.filter { $0.type == "executable" || $0.type == "test" }.map(\.name))
-    let libraries = manifest.products
-      .filter { !($0.targets ?? []).contains(where: executables.contains) }
-      .map(\.name)
-    try FileManager.default.createDirectory(at: cacheDirectory, withIntermediateDirectories: true)
-    try Data(([stamp] + libraries).joined(separator: "\n").utf8).write(to: cache, options: .atomic)
-    return libraries
+    let cache = try manifestCache(for: package)
+    let facts = cache.directory.appending(path: "\(package.lastPathComponent).products")
+    if let cached = try cachedManifestFacts(in: facts, stamp: cache.stamp) { return cached }
+
+    let manifest = try await packageManifest(of: package, using: driver, toolchain: toolchain)
+    try writeManifestCaches(
+      for: package, manifest: manifest, stamp: cache.stamp, cacheDirectory: cache.directory)
+    return libraryProductNames(in: manifest)
   }
 }
