@@ -93,6 +93,9 @@ public protocol AMLHost {
   /// Waits `microseconds` for firmware's `Stall` or `Sleep`. False refuses:
   /// the interpreter must not continue as if time had passed when it has not.
   func wait(microseconds: UInt64) -> Bool
+  /// Monotonic time in 100 ns units for AML's `Timer`. Nil refuses: an
+  /// evaluation that reads time must never be given a substitute clock.
+  func timer() -> UInt64?
 }
 
 extension AMLHost {
@@ -105,6 +108,7 @@ extension AMLHost {
   ) -> Bool { false }
   public func transact(_ transaction: AMLTransaction, buffer: inout [UInt8]) -> Bool { false }
   public func wait(microseconds: UInt64) -> Bool { false }
+  public func timer() -> UInt64? { nil }
 }
 
 /// Operation-region address spaces whose fields are not plain storage.

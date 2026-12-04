@@ -39,18 +39,15 @@ boot-set probe for the selected architectures. Its `--only` areas are
 starting a machine. Every row ends in `<work>/section6-validation.tsv` as
 `passed`, `failed`, `no-verdict` or `implementation-boundary`. The current
 boundary causes are exact implementation boundaries, not skips:
-the rv64 UEFI scenarios cannot
-be built because tarboot's platform stand-in has no rv64 target, the
-aarch64 UEFI recovery boot-set probe cannot be built because the recovery
+the UEFI recovery boot-set probe cannot be built because the recovery
 probe has only the raw-payload chain, and the x64 recovery boot-set probe
 cannot be built because the recovery kernel has no x64 entry. The
 validator exits 1 when a runnable owner suite contradicts the implementation,
 2 when tools, firmware or the tree prevented a verdict, and 0 when every
 runnable validation passed with the boundaries recorded. A boundary is not a
 permanent skip: before recording one the validator checks the tree's own
-capability evidence (the platform stand-in's target list or the recovery
-probe's chains and kernel entries). Once that evidence appears, the row
-fails as `boundary-no-longer-exact` until the
+capability evidence (the recovery probe's chains and kernel entries). Once that
+evidence appears, the row fails as `boundary-no-longer-exact` until the
 scenario is implemented and the matrix is updated in the same change.
 
 ## What runs
@@ -184,10 +181,11 @@ The scenarios boot tarboot's boot-path test kernel, not the composed kernel:
 they validate slot selection, authentication refusal, rollback protection,
 recovery selection and kernel entry, while `boundaries.tsv` remains the
 record of how far the composed kernel continues the chain. The UEFI chain
-runs through tarboot's platform stand-in on aarch64 and x64; on x64 it needs
-the host processor through KVM, because QEMU's invented processors do not
-meet section 5.1. rv64 has the test kernel but the stand-in has no rv64
-target, and QEMU ships no Secure Boot EDK II for its RISC-V machine.
+runs through tarboot's platform stand-in on aarch64, x64 and rv64; on x64 it
+needs the host processor through KVM, because QEMU's invented processors do
+not meet section 5.1. rv64 needs a Secure Boot EDK II build in
+SECURE_FIRMWARE_RV64 and its variable-store template in
+SECURE_FIRMWARE_RV64_VARS: QEMU's stock RISC-V firmware is not one.
 
 `handoff-scenarios.sh` runs tarboot's own machine scenarios for the rest of
 the section 6.2/6.6 handoff: two entries of the same kernel at different

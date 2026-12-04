@@ -20,7 +20,7 @@ private struct ArmPrivateRoot: ~Copyable {
   let inputBits: UInt8
   /// Lowest address of the kernel half this root's regime has.
   @_semantics("tarwin.context.any")
-  var kernelBase: UInt64 { format == .bits52 ? 0xfff0_0000_0000_0000 : 0xffff_8000_0000_0000 }
+  var kernelBase: UInt64 { armKernelHalfBase(format: format) }
   private(set) var usedPages: Int
   // Invariant: Reads only the buffer's count.
   @_semantics("tarwin.context.any")
@@ -661,6 +661,8 @@ public struct ArmKernelTranslation: ~Copyable {
   public var usedPages: Int { root.usedPages }
   @_semantics("tarwin.context.any")
   public var layout: ArmPermissionLayout { root.layout }
+  @_semantics("tarwin.context.any")
+  public var format: ArmDescriptorFormat { root.format }
 
   @_semantics("tarwin.context.any")
   public func mapsPrivateDataPage(_ va: UInt64, physical: UInt64) -> Bool {

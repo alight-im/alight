@@ -79,6 +79,9 @@ long_entry:
     lea idt+16(%rip), %rdi
     lea debug_exception_handler(%rip), %rsi
     call write_idt_entry
+    lea idt+48(%rip), %rdi
+    lea break_instruction_handler(%rip), %rsi
+    call write_idt_entry
     lea idtr(%rip), %rax
     lidt (%rax)
 
@@ -167,6 +170,47 @@ long_entry:
     cmp %rax, watch_slot+8(%rip)
     jne fail
 
+    /* A placed break trap names the continuation after INT3. */
+    int3
+after_int3:
+    cmpq $1, break_events(%rip)
+    jne fail
+    lea after_int3(%rip), %rax
+    cmp %rax, break_rip(%rip)
+    jne fail
+
+    /* Single-step four ordinary instructions through TF. The first report
+       may architecturally be for the instruction boundary immediately after
+       POPFQ or for the first stepped instruction; either way four reports
+       cover this four-instruction sequence, and the fourth report clears TF
+       in the interrupted frame so execution continues normally. */
+    movq $0, step_events(%rip)
+    movq $0, step_instructions(%rip)
+    movq $-1, step_dr6s(%rip)
+    pushfq
+    orq $0x100, (%rsp)            /* RFLAGS.TF */
+    popfq
+stepped_one:
+    incq step_instructions(%rip)
+stepped_two:
+    incq step_instructions(%rip)
+stepped_three:
+    incq step_instructions(%rip)
+stepped_four:
+    incq step_instructions(%rip)
+after_steps:
+    cmpq $4, step_events(%rip)
+    jne fail
+    cmpq $4, step_instructions(%rip)
+    jne fail
+    mov step_dr6s(%rip), %rax
+    test $0x4000, %rax            /* DR6.BS in every step report */
+    jz fail
+    pushfq
+    pop %rax
+    test $0x100, %rax
+    jnz fail
+
     lea pass_string(%rip), %rsi
     call write_serial
     mov $0x10, %eax               /* isa-debug-exit, status 33 */
@@ -224,8 +268,25 @@ debug_exception_handler:
     and $~4, %rdx
     mov %rdx, %dr7
 2:
+    test $0x4000, %rax
+    jz 3f
+    incq step_events(%rip)
+    and %rax, step_dr6s(%rip)
+    cmpq $4, step_events(%rip)
+    jb 3f
+    andq $~0x100, 16(%rsp)        /* clear TF in the interrupted frame */
+3:
     xor %eax, %eax
     mov %rax, %dr6
+    iretq
+
+/* INT3 is a trap: its frame already names the instruction after the placed
+   break. Record that continuation and resume it unchanged. */
+.balign 16
+break_instruction_handler:
+    incq break_events(%rip)
+    mov 0(%rsp), %rax
+    mov %rax, break_rip(%rip)
     iretq
 
 .balign 16
@@ -268,7 +329,7 @@ tarwin_kernel_thread_exit:
     jmp fail
 
 .section .rodata,"a",@progbits
-pass_string: .asciz "X64-KERNEL-DEBUG-EXECUTION-AND-WRITE\n"
+pass_string: .asciz "X64-KERNEL-DEBUG-BREAK-STEP-AND-WATCH\n"
 fail_string: .asciz "X64-KERNEL-DEBUG-FAIL\n"
 
 .balign 8
@@ -315,6 +376,11 @@ execution_dr7:    .quad 0
 write_dr6:        .quad 0
 write_dr7:        .quad 0
 target_executed:  .quad 0
+break_events:     .quad 0
+break_rip:        .quad 0
+step_events:      .quad 0
+step_instructions:.quad 0
+step_dr6s:        .quad 0
 
 .balign 8
 watch_slot:       .quad 0

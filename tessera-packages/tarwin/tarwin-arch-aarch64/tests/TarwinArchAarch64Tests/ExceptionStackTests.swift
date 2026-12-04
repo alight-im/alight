@@ -102,3 +102,40 @@ import Testing
   shortWords.initialize(repeating: 0)
   #expect(!valid.initializeControlWords(shortWords, speculation: .none))
 }
+
+@Test func perCPUExceptionStackAdmitsLPA2KernelRangeAndWidePhysicalMemory() {
+  let page: UInt64 = 16384
+  let arena = UnsafeMutableRawBufferPointer.allocate(byteCount: 8 * Int(page), alignment: 16)
+  defer { arena.deallocate() }
+  guard var tables = ArmKernelTranslation(
+    backing: arena, physical: 0x80_000, format: .bits52)
+  else {
+    Issue.record("could not initialize a 52-bit private kernel root")
+    return
+  }
+
+  let high = armKernelHalfBase(format: .bits52)
+  let stackVA = high + page
+  let controlPageVA = high + 4 * page
+  let stackPA: UInt64 = 1 << 48
+  let controlPagePA: UInt64 = stackPA + 4 * page
+  let insertedStack0 = tables.insert(virtual: stackVA, physical: stackPA, write: true, execute: false)
+  let insertedStack1 = tables.insert(virtual: stackVA + page, physical: stackPA + page, write: true, execute: false)
+  let insertedControl = tables.insert(virtual: controlPageVA, physical: controlPagePA, write: true, execute: false)
+  #expect(insertedStack0 && insertedStack1 && insertedControl)
+
+  let valid = ArmPerCPUExceptionStack(
+    tables: tables,
+    controlVA: controlPageVA + 128, controlPA: controlPagePA + 128,
+    controlBytes: 64, stackVA: stackVA, stackPA: stackPA)
+  #expect(valid != nil)
+
+  // A byte count beyond the output-address regime is refused rather than
+  // overflowing the range arithmetic.
+  #expect(
+    ArmPerCPUExceptionStack(
+      tables: tables,
+      controlVA: controlPageVA + 128, controlPA: controlPagePA + 128,
+      controlBytes: tables.format.physicalLimit + 8,
+      stackVA: stackVA, stackPA: stackPA) == nil)
+}

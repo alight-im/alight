@@ -1647,7 +1647,12 @@ public final class AMLNamespace {
     case 0x31: return .uninitialized
     case 0x32:
       throw .fatal
-    case 0x33: return .integer(UInt64(steps))
+    case 0x33:
+      // Timer is the machine's monotonic 100 ns clock. The interpreter's
+      // step count is not time, and inventing one would make firmware time
+      // dependent on how much AML happened to run.
+      guard let time = host.timer() else { throw .unsupported(opcode: 0x5b33) }
+      return .integer(time)
     case 0x2a:
       let handle = try term(&code, frame)
       guard case .definitionBlock(let handle) = handle else { throw .type }

@@ -91,6 +91,31 @@ public final class HostedCounters: @unchecked Sendable {
     set.active = false
   }
 
+  /// Run `body` on the calling CPU's counters, exactly the
+  /// `CounterCallMachine.withCpuCounters` hook of the session call layer.
+  /// A performance-session call reaches here only while a hosted CPU runs
+  /// the calling thread; use outside that invariant, or re-entrantly from
+  /// work the counters already run, is a composition error.
+  public func withCpuCounters<R>(_ body: (inout CpuCounters<HostedCounterUnit>) -> R) -> R {
+    guard let result = onCurrent(body) else {
+      preconditionFailure("performance counters were used outside their owning hosted CPU")
+    }
+    return result
+  }
+
+  /// Make every other online CPU reap its counters, exactly the
+  /// `CounterCallMachine.reapCountersElsewhere` hook. Offline, stopped and
+  /// parked CPUs execute nothing the counters could hold, as the hosted
+  /// machine's remote-call rule already states.
+  public func reapCountersElsewhere() {
+    guard let current = machine.currentCPU else {
+      preconditionFailure("counter reaping was requested outside a hosted CPU")
+    }
+    machine.remoteCall(on: (0..<machine.cpuCount).filter { $0 != current }, wait: true) { [self] _ in
+      tick()
+    }
+  }
+
   /// Claim this CPU's probe instruction meter (§27.2 rule 2, OB-093).
   /// The composing kernel calls it once when the CPU's counters are started;
   /// false means the unit has no spare instructions counter and no probe may
@@ -126,10 +151,9 @@ public final class HostedCounters: @unchecked Sendable {
   /// or parked) still holds a counter: a later `stop` finishes it.
   public func stop(_ token: UInt64) -> UInt64? {
     guard machine.currentCPU != nil else { return nil }
-    if let total = onCurrent({ $0.stop(token, elsewhere: {}) }) ?? nil { return total }
-    guard sessions.isStopping(token) else { return nil }
-    machine.remoteCallAll(wait: true) { [self] _ in tick() }
-    return onCurrent { $0.stop(token, elsewhere: {}) } ?? nil
+    return withCpuCounters { cpu in
+      cpu.stop(token, elsewhere: { reapCountersElsewhere() })
+    }
   }
 
   /// Counters of the calling CPU holding a session now.

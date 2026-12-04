@@ -9,7 +9,6 @@
 public struct ArmPerCPUExceptionStack: Sendable {
   public static let pageBytes: UInt64 = 16384
   public static let stackBytes: UInt64 = 32768
-  public static let upperHalfBase: UInt64 = 0xffff_8000_0000_0000
 
   public let control: Range<UInt64>
   public let controlPhysical: Range<UInt64>
@@ -30,20 +29,23 @@ public struct ArmPerCPUExceptionStack: Sendable {
     stackVA: UInt64, stackPA: UInt64
   ) {
     let page = Self.pageBytes
+    let kernelBase = armKernelHalfBase(format: tables.format)
+    let physicalLimit = tables.format.physicalLimit
     guard controlBytes >= UInt64(ArmPerCPUExceptionLayout.minimumSize),
       controlBytes & 7 == 0,
-      controlVA >= Self.upperHalfBase,
+      controlBytes <= physicalLimit,
+      controlVA >= kernelBase,
       controlVA & 15 == 0, controlPA & 15 == 0,
-      controlPA != 0, controlPA < UInt64(1) << 48,
+      controlPA != 0, controlPA < physicalLimit,
       controlVA <= UInt64.max - controlBytes,
-      controlPA <= (UInt64(1) << 48) - controlBytes,
+      controlPA <= physicalLimit - controlBytes,
       // A contiguous physical control range represents the virtual range only
       // when both sides have the same offset inside their 16 KiB pages.
       (controlVA ^ controlPA) & (page - 1) == 0,
-      stackVA >= Self.upperHalfBase + page,
+      stackVA >= kernelBase + page,
       stackVA <= UInt64.max - Self.stackBytes,
-      stackPA != 0, stackPA < UInt64(1) << 48,
-      stackPA <= (UInt64(1) << 48) - Self.stackBytes,
+      stackPA != 0, stackPA < physicalLimit,
+      stackPA <= physicalLimit - Self.stackBytes,
       (stackVA | stackPA) & (page - 1) == 0
     else { return nil }
 
@@ -69,7 +71,7 @@ public struct ArmPerCPUExceptionStack: Sendable {
     while virtualPage <= lastByte {
       guard tables.mapsPrivateDataPage(virtualPage, physical: physicalPage),
         virtualPage <= UInt64.max - page,
-        physicalPage <= (UInt64(1) << 48) - page
+        physicalPage <= physicalLimit - page
       else { return nil }
       virtualPage += page
       physicalPage += page

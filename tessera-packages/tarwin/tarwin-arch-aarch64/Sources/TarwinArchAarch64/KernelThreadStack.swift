@@ -12,7 +12,6 @@
 public struct ArmKernelThreadStack: Sendable {
   public static let pageBytes: UInt64 = 16384
   public static let stackBytes: UInt64 = 32768
-  public static let upperHalfBase: UInt64 = 0xffff_8000_0000_0000
 
   public let stack: Range<UInt64>
   public let shadow: Range<UInt64>
@@ -35,16 +34,19 @@ public struct ArmKernelThreadStack: Sendable {
     shadowVA: UInt64, shadowPA: UInt64, shadowBytes: UInt64
   ) {
     let page = Self.pageBytes
-    guard stackVA >= Self.upperHalfBase,
+    let kernelBase = armKernelHalfBase(format: tables.format)
+    let physicalLimit = tables.format.physicalLimit
+    guard stackVA >= kernelBase,
       stackVA <= UInt64.max - Self.stackBytes,
-      shadowVA >= Self.upperHalfBase,
+      shadowVA >= kernelBase,
       shadowBytes != 0, shadowBytes & (page - 1) == 0,
+      shadowBytes <= physicalLimit,
       shadowVA <= UInt64.max - shadowBytes,
       (stackVA | stackPA | shadowVA | shadowPA) & (page - 1) == 0,
       stackPA != 0, shadowPA != 0,
-      stackPA < 1 << 48, shadowPA < 1 << 48,
-      stackPA <= (1 << 48) - Self.stackBytes,
-      shadowPA <= (1 << 48) - shadowBytes
+      stackPA < physicalLimit, shadowPA < physicalLimit,
+      stackPA <= physicalLimit - Self.stackBytes,
+      shadowPA <= physicalLimit - shadowBytes
     else { return nil }
 
     let stackRange = stackVA..<(stackVA + Self.stackBytes)
@@ -54,7 +56,7 @@ public struct ArmKernelThreadStack: Sendable {
 
     // The guard is part of the stack reservation even though it has no frame.
     // Neither stack-like range may overlap the other in either address space.
-    guard stackVA >= Self.upperHalfBase + page,
+    guard stackVA >= kernelBase + page,
       tables.isGuard(stackVA - page),
       !shadowRange.overlaps((stackVA - page)..<stackRange.upperBound),
       !shadowPhysical.overlaps(stackPhysical)

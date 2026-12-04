@@ -63,19 +63,19 @@ handoff	soc	aarch64	run	tarboot-boot-path-test-kernel
 handoff	soc	rv64	run	tarboot-boot-path-test-kernel
 handoff	uefi	aarch64	run	tarboot-boot-path-test-kernel
 handoff	uefi	x64	run	tarboot-boot-path-test-kernel
-handoff	uefi	rv64	boundary	tarboot-platform-stand-in-has-no-rv64-target
+handoff	uefi	rv64	run	tarboot-boot-path-test-kernel
 slots	soc	aarch64	run	tarboot-boot-path-test-kernel
 slots	soc	rv64	run	tarboot-boot-path-test-kernel
 slots	uefi	aarch64	run	tarboot-boot-path-test-kernel
 slots	uefi	x64	run	tarboot-boot-path-test-kernel
-slots	uefi	rv64	boundary	tarboot-platform-stand-in-has-no-rv64-target
+slots	uefi	rv64	run	tarboot-boot-path-test-kernel
 soft-reboot	probe	aarch64	run	probe-composition-not-production-chain
 soft-reboot	probe	x64	run	probe-composition-not-production-chain
 soft-reboot	probe	rv64	run	probe-composition-not-production-chain
 recovery	soc	aarch64	run	recovery-boot-set-probe
 recovery	soc	rv64	run	recovery-boot-set-probe
 recovery	uefi	aarch64	boundary	recovery-boot-set-probe-has-no-uefi-chain
-recovery	uefi	rv64	boundary	tarboot-platform-stand-in-has-no-rv64-target
+recovery	uefi	rv64	boundary	recovery-boot-set-probe-has-no-uefi-chain
 recovery	uefi	x64	boundary	recovery-boot-set-kernel-has-no-x64-entry
 MATRIX
 }
@@ -116,20 +116,13 @@ case_target_listed() {  # <file> <target>
 # capability probes only; they build nothing and never substitute harness
 # code for tarboot's test kernel or platform stand-in.
 boundary_current() {  # <detail>
-    local detail=$1 tarboot platform recovery_build recovery_x64 recovery_run recovery_dir candidate
+    local detail=$1 tarboot recovery_build recovery_x64 recovery_run recovery_dir candidate
     tarboot=$here/../../tarboot
-    platform=$tarboot/uefi/qemu/platform/build.sh
     recovery_build=$here/../../tarwin-panic/recovery/RecoveryBootSet/build.sh
     recovery_x64=$here/../../tarwin-panic/recovery/RecoveryBootSet/x64/Entry.S
     recovery_run=$here/../../tarwin-panic/recovery/RecoveryBootSet/run.sh
     recovery_dir=$here/../../tarwin-panic/recovery/RecoveryBootSet
     case "$detail" in
-        tarboot-platform-stand-in-has-no-rv64-target)
-            [[ -f $platform ]] || return 2
-            if case_target_listed "$platform" rv64; then
-                return 1
-            fi
-            ;;
         recovery-boot-set-kernel-has-no-x64-entry)
             [[ -f $recovery_build ]] || return 2
             if case_target_listed "$recovery_build" x64 || [[ -f $recovery_x64 ]]; then
