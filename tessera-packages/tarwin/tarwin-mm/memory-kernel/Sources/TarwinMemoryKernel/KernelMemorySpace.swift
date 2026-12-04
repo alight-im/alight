@@ -826,6 +826,7 @@ public struct KernelMemorySpace<Lock: KernelSleepLockBackend>: ~Copyable, @unche
   @_semantics("tarwin.context.sleepable")
   public func pageFault<T: KernelAddressTranslations>(
     _ fault: PageFault, in map: UInt64, translations: T,
+    fileReadAhead: FileReadAheadContext? = nil,
     invalidateDevice: (UInt64, UInt32, UInt64, UInt64) -> Bool
   ) -> PageFaultDisposition {
     // Kernel memory is wired and kernel code reaches user memory through
@@ -867,7 +868,8 @@ public struct KernelMemorySpace<Lock: KernelSleepLockBackend>: ~Copyable, @unche
         ledger: &providers.swapLedger.pointee, key: providers.swapKey.pointee,
         swapInput: providers.swapInput, compressedScratch: providers.compressedScratch,
         nonceScratch: providers.nonceScratch, pinFilePage: providers.pinFilePage,
-        unpinFilePage: providers.unpinFilePage, upgradeFilePage: providers.upgradeFilePage)
+        unpinFilePage: providers.unpinFilePage, upgradeFilePage: providers.upgradeFilePage,
+        fileReadAhead: fileReadAhead)
       return unsafe translations.settle(slot: slot, outcome, objects: composition.pointee.objects)
     }
     // A fault taken where the scheduler cannot put the thread to sleep
