@@ -144,11 +144,27 @@ public enum LinkClosureResolution: Equatable {
 /// dependencies they were resolved against. A final sweep keeps the operation
 /// exactly-once even if the caller hands back a malformed order: no handle is
 /// left behind, and a second withdrawal of one handle is never attempted.
+/// Malformed overlapping ownership storage makes safe withdrawal
+/// impossible, so the proof fails before any write instead.
+///
+/// `moduleRecords` must be the exact pinned backing storage with which
+/// `modules` was initialized. It is passed separately because the table keeps
+/// that storage private; the withdrawal writes records while reading handles
+/// and order, so their extents must be disjoint before the first record write.
 public func withdrawLinkClosureBindings(
   handles: UnsafeMutableBufferPointer<ImageModuleHandle?>,
   order: UnsafeBufferPointer<LoaderImageLoadStep>,
+  moduleRecords: UnsafeMutableBufferPointer<ImageModuleRecord>,
   modules: inout ImageModuleTable
 ) {
+  guard
+    let handlesExtent = resolutionMutableTypedExtent(handles),
+    let orderExtent = resolutionTypedExtent(order),
+    let recordsExtent = resolutionMutableTypedExtent(moduleRecords),
+    resolutionSeparate(recordsExtent, handlesExtent),
+    resolutionSeparate(recordsExtent, orderExtent),
+    resolutionSeparate(handlesExtent, orderExtent)
+  else { return }
   if order.count == handles.count {
     var at = order.count
     while at > 0 {
@@ -189,9 +205,16 @@ public func withdrawLinkClosureBindings(
 /// the word count; image `i` then has exactly the import count recorded in its
 /// directory. `handles` is parallel to `images` and `orderMarks` is pinned
 /// scratch parallel to `images`; mark contents are unspecified after the call.
+/// `moduleRecords` must be the exact pinned backing storage with which
+/// `modules` was initialized; it is an explicit ownership witness because the
+/// table keeps the storage private.
 /// All three output extents are proved disjoint from the image, order and
-/// start inputs, from each other, and from every immutable image file and
-/// module-name extent before anything is written. The flat representation is
+/// start inputs, from the module-table record backing, from each other, and
+/// from every immutable image file and module-name extent before anything is
+/// written. The record backing is likewise proved disjoint from every input
+/// and output: reserving, binding or rolling back a module must never rewrite
+/// closure memory, and clearing resolution output must never rewrite a record.
+/// The flat representation is
 /// deliberate: it gives exact memory ownership in linear time, where a table
 /// of independent nested buffers cannot prove pairwise overlap without a
 /// quadratic scan. Export indexes remain caller-pinned immutable objects and
@@ -213,6 +236,7 @@ public func resolveLinkClosure(
   addresses: LinkClosureImportAddresses,
   handles: UnsafeMutableBufferPointer<ImageModuleHandle?>,
   orderMarks: UnsafeMutableBufferPointer<UInt32>,
+  moduleRecords: UnsafeMutableBufferPointer<ImageModuleRecord>,
   modules: inout ImageModuleTable
 ) -> LinkClosureResolution {
   let count = images.count
@@ -231,7 +255,8 @@ public func resolveLinkClosure(
     let startsExtent = resolutionTypedExtent(addresses.starts),
     let wordsExtent = resolutionMutableTypedExtent(addresses.words),
     let handlesExtent = resolutionMutableTypedExtent(handles),
-    let marksExtent = resolutionMutableTypedExtent(orderMarks)
+    let marksExtent = resolutionMutableTypedExtent(orderMarks),
+    let recordsExtent = resolutionMutableTypedExtent(moduleRecords)
   else { return .invalid }
 
   func outputSeparate(from input: Range<UInt>?) -> Bool {
@@ -239,8 +264,21 @@ public func resolveLinkClosure(
       && resolutionSeparate(input, handlesExtent)
       && resolutionSeparate(input, marksExtent)
   }
+  // The module table's pinned records are mutable input/output state even
+  // though the table type keeps them private. Reserving, binding or rolling
+  // back records must never rewrite the closure inputs, the immutable image
+  // evidence, or the outputs resolution is producing; conversely, clearing
+  // those outputs must never rewrite a module record. The caller supplies
+  // the same backing buffer it used to initialize `modules` as ownership
+  // evidence because `ImageModuleTable` does not expose it.
+  func recordsSeparate(from input: Range<UInt>?) -> Bool {
+    resolutionSeparate(input, recordsExtent)
+  }
   guard outputSeparate(from: imageExtent), outputSeparate(from: orderExtent),
     outputSeparate(from: startsExtent),
+    recordsSeparate(from: imageExtent), recordsSeparate(from: orderExtent),
+    recordsSeparate(from: startsExtent), recordsSeparate(from: wordsExtent),
+    recordsSeparate(from: handlesExtent), recordsSeparate(from: marksExtent),
     resolutionSeparate(wordsExtent, handlesExtent),
     resolutionSeparate(wordsExtent, marksExtent),
     resolutionSeparate(handlesExtent, marksExtent)
@@ -250,7 +288,10 @@ public func resolveLinkClosure(
     let image = images[index]
     guard outputSeparate(from: resolutionRawExtent(image.validated.file)),
       outputSeparate(from: resolutionRawExtent(image.validated.section)),
-      outputSeparate(from: resolutionRawExtent(image.name))
+      outputSeparate(from: resolutionRawExtent(image.name)),
+      recordsSeparate(from: resolutionRawExtent(image.validated.file)),
+      recordsSeparate(from: resolutionRawExtent(image.validated.section)),
+      recordsSeparate(from: resolutionRawExtent(image.name))
     else { return .invalid }
     // A slice of the flat output is the image's import-address list by
     // contract. Prove that shape before the first scratch write rather than
@@ -270,7 +311,8 @@ public func resolveLinkClosure(
   }
 
   func withdrawBound() {
-    withdrawLinkClosureBindings(handles: handles, order: order, modules: &modules)
+    withdrawLinkClosureBindings(
+      handles: handles, order: order, moduleRecords: moduleRecords, modules: &modules)
   }
 
   for at in 0..<count { handles[at] = nil }
