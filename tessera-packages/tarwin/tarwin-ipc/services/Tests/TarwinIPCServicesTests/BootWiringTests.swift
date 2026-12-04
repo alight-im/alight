@@ -1,0 +1,212 @@
+import TarwinIPCServices
+import XCTest
+
+/// The boot wiring: validation verdicts, dependency ordering and the
+/// resolution that is the boot chain's service discovery.
+final class BootWiringTests: XCTestCase {
+
+  /// A wiring as backing storage: names and entries must outlive the test.
+  private struct WiringStorage {
+    var names: [UnsafeRawBufferPointer] = []
+    var entryBacking: [[BootWiringEntry]] = []
+
+    mutating func service(_ name: String, _ entries: [BootWiringEntry]) -> BootWiringService {
+      names.append(nameBytes(name))
+      entryBacking.append(entries)
+      let entriesCopy = UnsafeMutableBufferPointer<BootWiringEntry>.allocate(
+        capacity: max(entries.count, 1))
+      for (index, entry) in entries.enumerated() { entriesCopy[index] = entry }
+      return BootWiringService(
+        name: names.last!,
+        entries: UnsafeBufferPointer(start: entriesCopy.baseAddress, count: entries.count))
+    }
+  }
+
+  private func withServices(
+    _ build: (inout WiringStorage) -> [BootWiringService],
+    body: (UnsafeBufferPointer<BootWiringService>) -> Void
+  ) {
+    var storage = WiringStorage()
+    let services = build(&storage)
+    let array = UnsafeMutableBufferPointer<BootWiringService>.allocate(capacity: services.count)
+    for (index, service) in services.enumerated() { array[index] = service }
+    body(UnsafeBufferPointer(array))
+    array.deallocate()
+  }
+
+  func testValidWiringValidates() {
+    withServices { storage in
+      [
+        storage.service("tessera.init", [
+          BootWiringEntry(tag: 15, kind: .kernelObject, operand: 0),
+          BootWiringEntry(tag: 4096, kind: .servicePeer, operand: 1),
+        ]),
+        storage.service("devicekit.manager", [
+          BootWiringEntry(tag: 15, kind: .kernelObject, operand: 1)
+        ]),
+      ]
+    } body: { services in
+      XCTAssertEqual(BootWiring.validate(services), .valid)
+    }
+  }
+
+  func testInvalidWiringsGetExactVerdicts() {
+    withServices { storage in
+      [storage.service("tessera.init", []), storage.service("tessera.init", [])]
+    } body: { XCTAssertEqual(BootWiring.validate($0), .invalidName) }
+
+    withServices { storage in
+      [
+        storage.service("tessera.init", [
+          BootWiringEntry(tag: 15, kind: .kernelObject, operand: 0),
+          BootWiringEntry(tag: 15, kind: .kernelObject, operand: 1),
+        ])
+      ]
+    } body: { XCTAssertEqual(BootWiring.validate($0), .invalidEntries) }
+
+    withServices { storage in
+      [
+        storage.service("tessera.init", [
+          BootWiringEntry(tag: 4096, kind: .servicePeer, operand: 7)
+        ])
+      ]
+    } body: { XCTAssertEqual(BootWiring.validate($0), .unresolvedReference) }
+
+    withServices { storage in
+      [
+        storage.service("a.service", [
+          BootWiringEntry(tag: 4096, kind: .servicePeer, operand: 2)
+        ]),
+        storage.service("b.service", [
+          BootWiringEntry(tag: 4097, kind: .servicePeer, operand: 2)
+        ]),
+        storage.service("c.service", []),
+      ]
+    } body: { XCTAssertEqual(BootWiring.validate($0), .sharedPeer) }
+
+    withServices { storage in
+      [
+        storage.service("a.service", [
+          BootWiringEntry(tag: 4096, kind: .servicePeer, operand: 0)
+        ])
+      ]
+    } body: { XCTAssertEqual(BootWiring.validate($0), .cyclic) }
+  }
+
+  func testStartOrderPlacesReferencesFirst() {
+    withServices { storage in
+      // init references devicekit.manager and the storage driver; the
+      // manager references the storage driver. Whatever the listing order,
+      // the storage driver must start before both.
+      [
+        storage.service("tessera.init", [
+          BootWiringEntry(tag: 4096, kind: .servicePeer, operand: 1),
+          BootWiringEntry(tag: 4097, kind: .servicePeer, operand: 2),
+        ]),
+        storage.service("devicekit.manager", [
+          BootWiringEntry(tag: 4096, kind: .servicePeer, operand: 2)
+        ]),
+        storage.service("tessera.storage.boot", []),
+      ]
+    } body: { services in
+      let order = UnsafeMutableBufferPointer<Int>.allocate(capacity: services.count)
+      defer { order.deallocate() }
+      XCTAssertTrue(BootWiring.startOrder(services, into: order))
+      let positions = (0..<3).map { order[0...2].firstIndex(of: $0)! }
+      XCTAssertLessThan(positions[2], positions[1], "driver before manager")
+      XCTAssertLessThan(positions[2], positions[0], "driver before init")
+      XCTAssertLessThan(positions[1], positions[0], "manager before init")
+    }
+  }
+
+  func testResolutionDiscoversAndConsumesExactlyOnce() {
+    let storage = TableStorage(count: 8)
+    defer { storage.destroy() }
+    var table = storage.makeTable()
+    let driverName = nameBytes("tessera.storage.boot")
+    guard case .registered = table.register(name: driverName, process: 10, endpoint: 999) else {
+      return XCTFail()
+    }
+
+    withServices { storage in
+      [
+        storage.service("tessera.init", [
+          BootWiringEntry(tag: 15, kind: .kernelObject, operand: 3),
+          BootWiringEntry(tag: 4096, kind: .servicePeer, operand: 1),
+        ]),
+        storage.service("tessera.storage.boot", []),
+      ]
+    } body: { services in
+      let tags = UnsafeMutableBufferPointer<UInt32>.allocate(capacity: 4)
+      let handles = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: 4)
+      defer {
+        tags.deallocate()
+        handles.deallocate()
+      }
+      let result = BootWiringResolution.resolve(
+        service: 0, wiring: services, registry: &table,
+        object: { ordinal in ordinal == 3 ? 555 : nil },
+        tags: tags, handles: handles)
+      guard case .resolved(let count) = result else {
+        return XCTFail("resolution failed: \(result)")
+      }
+      XCTAssertEqual(count, 2)
+      // The kernel object comes from the composition's ordinals; the
+      // service peer is discovered in the registry by exact name.
+      XCTAssertEqual(tags[0], 15)
+      XCTAssertEqual(handles[0], 555)
+      XCTAssertEqual(tags[1], 4096)
+      XCTAssertEqual(handles[1], 999)
+      // Consumed exactly once: the endpoint is out of discovery, and a
+      // second resolution of the same wiring fails before consuming
+      // anything else.
+      XCTAssertNil(table.lookupEndpoint(999))
+      let again = BootWiringResolution.resolve(
+        service: 0, wiring: services, registry: &table,
+        object: { _ in 555 }, tags: tags, handles: handles)
+      guard case .failed(let failure, _) = again else {
+        return XCTFail("second resolution unexpectedly succeeded")
+      }
+      XCTAssertEqual(failure, .consumedPeer)
+    }
+  }
+
+  func testFailedResolutionConsumesNothing() {
+    let storage = TableStorage(count: 8)
+    defer { storage.destroy() }
+    var table = storage.makeTable()
+    let driverName = nameBytes("tessera.storage.boot")
+    guard case .registered(let registration) = table.register(
+      name: driverName, process: 10, endpoint: 999)
+    else { return XCTFail() }
+
+    withServices { storage in
+      [
+        // The service peer resolves, but the object ordinal after it does
+        // not exist: nothing may be consumed.
+        storage.service("tessera.init", [
+          BootWiringEntry(tag: 4096, kind: .servicePeer, operand: 1),
+          BootWiringEntry(tag: 15, kind: .kernelObject, operand: 99),
+        ]),
+        storage.service("tessera.storage.boot", []),
+      ]
+    } body: { services in
+      let tags = UnsafeMutableBufferPointer<UInt32>.allocate(capacity: 4)
+      let handles = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: 4)
+      defer {
+        tags.deallocate()
+        handles.deallocate()
+      }
+      let result = BootWiringResolution.resolve(
+        service: 0, wiring: services, registry: &table,
+        object: { _ in nil }, tags: tags, handles: handles)
+      guard case .failed(let failure, _) = result else {
+        return XCTFail("resolution unexpectedly succeeded")
+      }
+      XCTAssertEqual(failure, .missingObject)
+      // The peer end is still the kernel's: nothing was consumed.
+      XCTAssertEqual(table.lookupEndpoint(999)?.process, 10)
+      XCTAssertTrue(table.consumeEndpoint(token: registration.token))
+    }
+  }
+}

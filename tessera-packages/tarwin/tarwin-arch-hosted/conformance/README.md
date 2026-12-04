@@ -39,6 +39,10 @@ Implemented suites so far:
 | `sched.fairness` | Within-class fairness over a hundred yielded dispatches, cross-checked against machine accounting |
 | `sched.kernel-floating-point` | Bracket nesting, no switch inside a bracket, exact user-state restoration, bounded depth |
 | `sched.lazy-extended-vector` | One first-use trap per thread and unit, mask admission, state travelling across switches, no cross-thread leak |
+| `sched.inheritance-donation` | QoS donation through every wait channel, transitive propagation, exact ending, reclassification and malformed-edge refusal |
+| `sched.work-interval` | Owner-only interval control, membership capacity, epoch-bound charging and completion, deadline-risk boost and capacity-scaled accounting |
+| `sched.heterogeneous-placement` | Background/utility core confinement, ISA feature and sibling-isolation filters, energy-aware wake selection and thermal frequency ceilings |
+| `sched.preemption-critical-section` | Exact 20 µs preemption-off boundary, nested windows as one outermost section, invalid exits and permanent clock-failure closure |
 | `sched.deadline-admission-budget` | Feasible admission, overcommit refusal, unentitled refusal, deadline precedence |
 
 Build and test with the usual capped commands, for example

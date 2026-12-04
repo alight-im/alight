@@ -382,8 +382,12 @@ func schedulingCases() -> [HostedCase] {
   [
     makePrecedenceCase(),
     makeFairnessCase(),
+    makeInheritanceDonationCase(),
+    makeWorkIntervalCase(),
+    makeHeterogeneousPlacementCase(),
     makeKernelFloatingPointCase(),
     makeLazyExtendedVectorCase(),
+    makePreemptionCriticalSectionCase(),
     makeDeadlineAdmissionCase(),
   ]
 }

@@ -24,6 +24,12 @@ public final class TRFSJournalPowerCutMedia<M: TRFSJournalMedia>: TRFSJournalMed
   public var cutAfterFlush: UInt64?
   public var cutBeforeDurableWrite: UInt64?
   public var cutAfterDurableWrite: UInt64?
+  /// Uncertain completions: the operation is delivered to the device, but its
+  /// answer is reported as failure. These ordinals model a lost completion,
+  /// which is exactly why publication failure must fence the writer.
+  public var failAfterWrite: UInt64?
+  public var failAfterFlush: UInt64?
+  public var failAfterDurableWrite: UInt64?
   public var failReadsAfterCut = true
 
   public init(base: M) {
@@ -55,7 +61,8 @@ public final class TRFSJournalPowerCutMedia<M: TRFSJournalMedia>: TRFSJournalMed
     if ordinal == cutBeforeWrite { powerCut() }
     guard !unavailable() else { return false }
     writeCount = ordinal
-    let result = base.writeSector(sector, from: bytes)
+    var result = base.writeSector(sector, from: bytes)
+    if ordinal == failAfterWrite { result = false }
     if ordinal == cutAfterWrite { powerCut() }
     return result
   }
@@ -65,7 +72,8 @@ public final class TRFSJournalPowerCutMedia<M: TRFSJournalMedia>: TRFSJournalMed
     if ordinal == cutBeforeFlush { powerCut() }
     guard !unavailable() else { return false }
     flushCount = ordinal
-    let result = base.flush()
+    var result = base.flush()
+    if ordinal == failAfterFlush { result = false }
     if ordinal == cutAfterFlush { powerCut() }
     return result
   }
@@ -75,7 +83,8 @@ public final class TRFSJournalPowerCutMedia<M: TRFSJournalMedia>: TRFSJournalMed
     if ordinal == cutBeforeDurableWrite { powerCut() }
     guard !unavailable() else { return false }
     durableWriteCount = ordinal
-    let result = base.writeSectorDurable(sector, from: bytes)
+    var result = base.writeSectorDurable(sector, from: bytes)
+    if ordinal == failAfterDurableWrite { result = false }
     if ordinal == cutAfterDurableWrite { powerCut() }
     return result
   }

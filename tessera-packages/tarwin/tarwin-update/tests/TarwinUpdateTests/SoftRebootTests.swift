@@ -95,12 +95,12 @@ struct ModelRebootPlatform: SoftRebootPlatform {
     return !failPark
   }
 
-  mutating func prepareHandoff(bootSet: UnsafeRawBufferPointer) -> SoftRebootHandoff? {
+  mutating func prepareHandoff(bootSet: UnsafeRawBufferPointer, options: UInt64) -> SoftRebootHandoff? {
     events.append("place")
     guard !failPlacement else { return nil }
     return SoftRebootHandoff(
       mapAddress: 0x9000, mapCount: 12, bootSetAddress: 0x80_0000,
-      kernelVirtual: 0xffff_ffff_9120_0000, kernelPhysical: 0x120_0000, options: 4,
+      kernelVirtual: 0xffff_ffff_9120_0000, kernelPhysical: 0x120_0000, options: options,
       logAddress: 0x7000, logSize: 900,
       entropy: reuseEntropy ?? [11, 12, 13, 14, 15, 16, 17, 18],
       block: UnsafeMutableRawBufferPointer(rebasing: block[0..<blockCapacity]),
@@ -186,10 +186,10 @@ struct RebootWorld {
     platform.storedSignature = world.bootSets.signatures[BootSlot.b.rawValue]!
   }
 
-  mutating func reboot() -> SoftRebootOutcome {
+  mutating func reboot(carried: BootInfo? = nil) -> SoftRebootOutcome {
     softReboot(
       manifest: fixture.decoded, path: path, target: .b, running: fixture.running,
-      carried: carriedBootInfo(fixture.running.train), terminationBudget: budget,
+      carried: carried ?? carriedBootInfo(fixture.running.train), terminationBudget: budget,
       authority: authority, slots: &slots, platform: &platform)
   }
 
@@ -263,6 +263,36 @@ struct RebootWorld {
       bootInfoByte(cold, offset: UInt64($0)) != block[$0]
     }
     #expect(differing.count == 1)
+  }
+
+  @Test func theNewKernelReceivesTheBootSetsSignedOptionsAndDebugState() throws {
+    var world = RebootWorld(makeFixture(bootKernelOptions: 1 << 5, bootDebugImage: true))
+    #expect(world.reboot() == .entered)
+
+    var decoder = beginBootInfo(world.platform.blockAddress, capacity: 4096)
+    for byte in world.handedBlock() { #expect(acceptBootByte(&decoder, byte: byte)) }
+    let handed = try #require(decoder.decoded)
+    #expect(handed.options == 1 << 5)
+    // The signed debug bit is set even though the kernel that made the
+    // handoff was not a debug image; the machine's other security facts and
+    // the soft-reboot bit are kept.
+    #expect(handed.security & 0x02 != 0)
+    #expect(handed.security & 0x10 != 0)
+    #expect(handed.security & 0x01 == carriedBootInfo(world.fixture.running.train).security & 0x01)
+    #expect(handed.security & 0x0c == carriedBootInfo(world.fixture.running.train).security & 0x0c)
+  }
+
+  @Test func aReleaseImageDoesNotInheritTheOldKernelsDebugBit() throws {
+    var world = RebootWorld(makeFixture(bootDebugImage: false))
+    var carried = carriedBootInfo(world.fixture.running.train)
+    carried.security |= 0x02
+    #expect(world.reboot(carried: carried) == .entered)
+
+    var decoder = beginBootInfo(world.platform.blockAddress, capacity: 4096)
+    for byte in world.handedBlock() { #expect(acceptBootByte(&decoder, byte: byte)) }
+    let handed = try #require(decoder.decoded)
+    #expect(handed.security & 0x02 == 0)
+    #expect(handed.security & 0x10 != 0)
   }
 
   @Test func theSlotTryIsConsumedAsTarbootWould() {

@@ -87,9 +87,10 @@ public protocol SoftRebootPlatform: ~Copyable {
   mutating func parkSecondaryCPUs() -> Bool
   /// Install the kernel image `admitKernelImage` admitted from the reserved
   /// boot set, at a freshly randomized virtual base and physical placement
-  /// (§7.5, §7.6), and describe the machine for it; nil when the image
-  /// cannot be installed.
-  mutating func prepareHandoff(bootSet: UnsafeRawBufferPointer) -> SoftRebootHandoff?
+  /// (§7.5, §7.6), and describe the machine for it. `options` is the
+  /// authenticated boot configuration's kernel-option word, the one
+  /// `tarboot` would put in the block. Nil when the image cannot be installed.
+  mutating func prepareHandoff(bootSet: UnsafeRawBufferPointer, options: UInt64) -> SoftRebootHandoff?
   /// Jump through the reserved trampoline into the new kernel with the boot
   /// information block at `blockAddress`. On hardware this does not return.
   /// `quiesceStarted` is when step 3 began, for the services-running target.
@@ -203,7 +204,7 @@ public func softRebootWithinTarget(quiesceStarted: UInt64, servicesRunning: UInt
 /// reboot bit set. Nil when the result would not be a valid block.
 public func softRebootBootInfo(
   carried: BootInfo, producer: TarwinTrainVersion, slot: BootSlot, bootSetSize: UInt64,
-  handoff: SoftRebootHandoff
+  handoff: SoftRebootHandoff, debugImage: Bool
 ) -> BootInfo? {
   var info = carried
   info.year = producer.year
@@ -229,7 +230,12 @@ public func softRebootBootInfo(
   // This kernel did not panic; the new one must not report a stale record.
   info.panicRecord = 0
   info.slot = slot.rawValue
-  info.security = (carried.security & 0x0f) | 0x10
+  // Secure Boot, developer mode and installation kind are the machine's;
+  // whether this is a debug image is the new boot set's signed fact, exactly
+  // as `tarboot` reports it, and bit 4 says how the kernel was entered.
+  var security = (carried.security & 0x0f) & ~UInt8(0x02)
+  if debugImage { security |= 0x02 }
+  info.security = security | 0x10
 
   // The seed must be new: neither absent nor the one this kernel was given.
   var any: UInt64 = 0
@@ -324,14 +330,15 @@ public func softReboot<
   platform.stopProcesses()
   platform.maskInterrupts()
   guard platform.parkSecondaryCPUs() else { return undoStop(&platform, after: .parking) }
-  guard let handoff = platform.prepareHandoff(bootSet: bootSet) else {
+  guard let handoff = platform.prepareHandoff(bootSet: bootSet, options: claims.kernelOptions)
+  else {
     return undoStop(&platform, after: .placement)
   }
   guard handoff.block.count >= 4096,
     bootBlockFits(handoff.blockAddress, capacity: UInt64(handoff.block.count)),
     let info = softRebootBootInfo(
       carried: carried, producer: running.kernelTrain, slot: target,
-      bootSetSize: UInt64(bootSet.count), handoff: handoff)
+      bootSetSize: UInt64(bootSet.count), handoff: handoff, debugImage: claims.debugImage)
   else { return undoStop(&platform, after: .bootBlock) }
   for offset in 0..<4096 {
     handoff.block[offset] = bootInfoByte(info, offset: UInt64(offset))

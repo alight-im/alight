@@ -123,6 +123,15 @@ final class ExactDispatchTests: XCTestCase {
     XCTAssertEqual(returnedCode(returned), SyscallErrorCode.invalidArgument.rawValue)
   }
 
+  func testSuccessfulThreadExitStopsCallerLikeEveryNoReturnCall() {
+    var provider = EdgeProvider(arity: 1)
+    let outcome = dispatch(number: TarwinCall.threadExit, provider: &provider)
+    guard case .stopCaller = outcome else {
+      return XCTFail("successful Thread.exit resumed its caller")
+    }
+    XCTAssertEqual(provider.invoked, 1)
+  }
+
   func testBadOriginTerminatesWithoutProviderOrResult() {
     var provider = EdgeProvider(arity: 1)
     var scratch = [UInt64](repeating: 0, count: 2)

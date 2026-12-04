@@ -111,6 +111,9 @@ private func tables(_ acpi: TvmmX64Acpi) throws -> [String: (Int, Int)] {
   #expect(with.bytes[at..<at + length].reduce(0, &+) == 0)
   // No control area, and the start method of a memory-mapped TIS TPM.
   #expect(le(with.bytes, at + 40, 8) == 0 && le(with.bytes, at + 48, 4) == 6)
+  // Without a composed log the revision-4 location fields are zero, not a
+  // misleading address in the firmware extent.
+  #expect(le(with.bytes, at + 64, 4) == 0 && le(with.bytes, at + 68, 8) == 0)
   let (dsdtAt, dsdtLength) = try #require(found["DSDT"])
   let dsdt = Array(with.bytes[dsdtAt..<dsdtAt + dsdtLength])
   #expect(dsdt.reduce(0, &+) == 0)
@@ -338,10 +341,11 @@ private func linuxImage(
   let ram = GuestAperture(base: 0, length: 256 << 20)
   let initrd = [UInt8](repeating: 0x5a, count: 100_000)
   let acpi = [UInt8](repeating: 1, count: 512)
+  let eventLog = [UInt8](repeating: 0xa5, count: 173)
   let boot = try #require(
     TvmmLinuxBoot.compose(
       image: image, initrd: initrd, commandLine: Array("console=hvc0 quiet".utf8), ram: ram,
-      acpi: acpi, reserved: [ecam]))
+      acpi: acpi, reserved: [ecam], eventLogBytes: eventLog))
 
   // Every write is RAM, and no two writes share a byte.
   let spans = boot.writes.map { ($0.address, $0.address + UInt64($0.bytes.count)) }
@@ -369,6 +373,7 @@ private func linuxImage(
   #expect(try bytes(at: initrdAt, initrd.count) == initrd)
   #expect(initrdAt + UInt64(initrd.count) - 1 <= image.initrdAddressLimit)
   #expect(try bytes(at: le(zero, 0x070, 8), acpi.count) == acpi)
+  #expect(try bytes(at: TvmmLinuxBoot.eventLog.base, eventLog.count) == eventLog)
   // The kernel is at its preferred address, entered 0x200 in, and the
   // initrd is clear of the memory it initializes into.
   #expect(boot.entry == image.preferredAddress + 0x200)
@@ -469,4 +474,25 @@ private func linuxImage(
   #expect(compose(commandLine: [0x61, 0, 0x62]) == nil)
   // A reserved window that is RAM.
   #expect(compose(reserved: [GuestAperture(base: 1 << 20, length: 1 << 20)]) == nil)
+}
+
+/// The TPM2 table points the guest at the exact log the machine wrote
+/// (Tarwin.md §6.4 rule 1): both fields are the aperture the caller gave,
+/// and a log cannot be named for a machine that has no TPM.
+@Test func x64AcpiTpmNamesItsEventLog() throws {
+  let power = try #require(TvmmX64PowerControl(sleepControlPort: 0x600, resetPort: 0x604))
+  let tpm = GuestAperture(base: 0xfed4_0000, length: 0x5000)
+  let log = GuestAperture(base: 0xf0000, length: 257)
+  let acpi = try #require(
+    TvmmX64Acpi.compose(
+      base: tablesBase, capacity: 0x1_0000, topology: try x64Topology(cpus: 2, boot: 2),
+      ecam: ecam, pciMemory: window, power: power, tpm: tpm, tpmEventLog: log))
+  let (at, length) = try #require(try tables(acpi)["TPM2"])
+  #expect(acpi.bytes[at..<at + length].reduce(0, &+) == 0)
+  #expect(le(acpi.bytes, at + 64, 4) == log.length)
+  #expect(le(acpi.bytes, at + 68, 8) == log.base)
+  #expect(
+    TvmmX64Acpi.compose(
+      base: tablesBase, capacity: 0x1_0000, topology: try x64Topology(cpus: 2, boot: 2),
+      ecam: ecam, pciMemory: window, power: power, tpmEventLog: log) == nil)
 }

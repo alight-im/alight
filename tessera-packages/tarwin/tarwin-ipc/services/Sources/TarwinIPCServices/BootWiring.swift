@@ -1,0 +1,285 @@
+/// What one entry of one early service's startup message carries, as the
+/// boot wiring describes it before any object exists. The wiring is boot
+/// configuration, not policy invented here: the spec fixes the services
+/// (Tarwin section 6.1: `tessera.init`, `devicekit.manager`, the
+/// boot-device storage drivers) and what init is given (section 9.4: the
+/// resources); how the kernel-started services reach one another is the
+/// composition's wiring, expressed in these entries.
+public enum BootEntryKind: UInt8 {
+  /// A kernel object the composition mints for the service: a resource of
+  /// section 9.4 for init, the root node or the service's own job for the
+  /// system processes of LibTessera section 11.5. `operand` is the
+  /// composition's ordinal for it, opaque here.
+  case kernelObject = 0
+  /// The bootstrap peer end of another early service: the entry is how one
+  /// kernel-started service discovers and reaches another before any
+  /// broker exists — init's wiring names every other service this way, so
+  /// init holds a channel to each process it must watch and restart
+  /// (section 30.2 rule 3). `operand` is the service's index in the wiring.
+  case servicePeer = 1
+}
+
+public struct BootWiringEntry {
+  public var tag: UInt32 = 0
+  public var kind: BootEntryKind = .kernelObject
+  public var operand: UInt32 = 0
+
+  public init(tag: UInt32, kind: BootEntryKind, operand: UInt32) {
+    self.tag = tag
+    self.kind = kind
+    self.operand = operand
+  }
+}
+
+/// One service of the boot wiring: its boot-set program name and the
+/// startup entries the kernel writes into its bootstrap channel. `entries`
+/// is a slice of one backing array the whole wiring shares, so the wiring
+/// itself is fixed storage wherever the composition keeps it.
+@safe
+public struct BootWiringService {
+  public var name: UnsafeRawBufferPointer
+  public var entries: UnsafeBufferPointer<BootWiringEntry>
+
+  public init(name: UnsafeRawBufferPointer, entries: UnsafeBufferPointer<BootWiringEntry>) {
+    unsafe self.name = name
+    unsafe self.entries = entries
+  }
+}
+
+public enum BootWiringVerdict: Equatable {
+  case valid
+  /// A service name is empty, malformed or longer than the table's bound,
+  /// or two services carry the same name.
+  case invalidName
+  /// One service's entries exceed the startup message's 64, repeat a tag,
+  /// use a tag outside the valid ranges or carry a kind byte the wire does
+  /// not define.
+  case invalidEntries
+  /// A servicePeer entry names a service index outside the wiring.
+  case unresolvedReference
+  /// Two entries — anywhere in the wiring — would consume the same
+  /// service's bootstrap peer end. One end has exactly one consumer.
+  case sharedPeer
+  /// The reference graph has a cycle: no start order can write every
+  /// startup message after the services it references are registered.
+  case cyclic
+}
+
+public enum BootWiring {
+
+  /// Validate a whole wiring. Cheap, once, at boot; the service count is
+  /// bounded by the table the composition pins, so the quadratic name and
+  /// reference comparisons are constant-bounded — the wiring of section
+  /// 6.1 holds a handful of services, and the table's ceiling is fixed.
+  @_semantics("tarwin.context.any")
+  public static func validate(
+    _ services: UnsafeBufferPointer<BootWiringService>
+  ) -> BootWiringVerdict {
+    guard services.count > 0 else { return .invalidName }
+    for index in services.indices {
+      let service = unsafe services[index]
+      guard BootServiceName.valid(service.name) else { return .invalidName }
+      for other in 0..<index {
+        if BootServiceName.same(unsafe service.name, services[other].name) {
+          return .invalidName
+        }
+      }
+      guard service.entries.count <= 64 else { return .invalidEntries }
+      for entry in service.entries.indices {
+        let wire = unsafe service.entries[entry]
+        guard (1...16).contains(wire.tag) || wire.tag >= 4096 else { return .invalidEntries }
+        for earlier in 0..<entry where unsafe service.entries[earlier].tag == wire.tag {
+          return .invalidEntries
+        }
+        if wire.kind == .servicePeer, Int(wire.operand) >= services.count {
+          return .unresolvedReference
+        }
+      }
+    }
+    // One peer end, one consumer: count the references to each service.
+    for target in services.indices {
+      var references = 0
+      for index in services.indices {
+        let service = unsafe services[index]
+        for entry in service.entries.indices {
+          let wire = unsafe service.entries[entry]
+          if wire.kind == .servicePeer, Int(wire.operand) == target {
+            references += 1
+          }
+        }
+      }
+      if references > 1 { return .sharedPeer }
+    }
+    // No cycles: a reference from a service to itself is one at once.
+    for index in services.indices {
+      let service = unsafe services[index]
+      for entry in service.entries.indices {
+        let wire = unsafe service.entries[entry]
+        if wire.kind == .servicePeer, Int(wire.operand) == index { return .cyclic }
+      }
+    }
+    return .valid
+  }
+
+  /// Whether service `a`'s entries reference service `b`.
+  @inline(__always)
+  private static func references(
+    _ services: UnsafeBufferPointer<BootWiringService>, _ a: Int, _ b: Int
+  ) -> Bool {
+    let entries = unsafe services[a].entries
+    for entry in entries.indices {
+      let wire = unsafe entries[entry]
+      if wire.kind == .servicePeer, Int(wire.operand) == b { return true }
+    }
+    return false
+  }
+
+  /// The order the kernel starts the services in: a referenced service
+  /// always before everyone who references it, so when a startup message
+  /// is written every service it names is already registered and its peer
+  /// end is still the kernel's to give. `order` is caller storage of
+  /// exactly `services.count` slots, filled with service indices when the
+  /// answer is true; false means the graph cannot be ordered.
+  ///
+  /// The sort is a bounded repeated selection over at most the table's
+  /// fixed service capacity of 64; its cost never depends on anything
+  /// outside the wiring.
+  // Invariant: `placed` and `order` are written only below their count,
+  // which is the service count every index here is reduced to.
+  @_semantics("tarwin.context.any")
+  public static func startOrder(
+    _ services: UnsafeBufferPointer<BootWiringService>,
+    into order: UnsafeMutableBufferPointer<Int>
+  ) -> Bool {
+    guard order.count == services.count, !services.isEmpty, services.count <= 64 else {
+      return false
+    }
+    var placed = InlineArray<64, UInt8>(repeating: 0)
+    var done = 0
+    while done < services.count {
+      var picked = -1
+      for candidate in services.indices {
+        if unsafe placed[candidate] != 0 { continue }
+        // A service may start when everything it references is placed.
+        var ready = true
+        for dependency in services.indices {
+          if unsafe dependency != candidate && placed[dependency] == 0
+            && references(services, candidate, dependency)
+          {
+            ready = false
+            break
+          }
+        }
+        if ready {
+          picked = candidate
+          break
+        }
+      }
+      if picked < 0 { return false }
+      unsafe placed[picked] = 1
+      unsafe order[done] = picked
+      done += 1
+    }
+    return true
+  }
+}
+
+public enum BootEntryFailure: Equatable {
+  /// The kernel object the composition was asked for does not exist.
+  case missingObject
+  /// The referenced service is not registered — it was never started, or
+  /// its registration was withdrawn after a death.
+  case unregisteredService
+  /// The referenced service's peer end was already consumed by an earlier
+  /// startup write. The wiring validator refuses shared peers, so reaching
+  /// this means the boot ran out of order; either way the write must not
+  /// happen.
+  case consumedPeer
+  /// The caller's output storage does not hold the service's entries.
+  case outputTooSmall
+}
+
+/// The answer of resolving one service's startup entries: how many entries
+/// resolved, or the first failure with its entry index.
+public enum BootResolutionOutcome: Equatable {
+  case resolved(Int)
+  case failed(BootEntryFailure, Int)
+}
+
+public enum BootWiringResolution {
+
+  /// Resolve one service's startup entries into the concrete tag/handle
+  /// list the privileged startup write carries. This is the boot chain's
+  /// service discovery: `kernelObject` entries ask the composition for the
+  /// object of that ordinal (a resource, the root node, a job), and
+  /// `servicePeer` entries look the referenced service up in the registry
+  /// by exact name and consume its bootstrap peer end — exactly once, so
+  /// the consumer named by the wiring is the only process that ever holds
+  /// it. `tags` and `handles` are caller storage of at least the service's
+  /// entry count; the answer is how many entries were resolved, or the
+  /// first failure with its entry index. On any failure nothing is
+  /// consumed: resolution is a dry run first and a consumption pass only
+  /// when every entry resolved — a startup write that cannot be completed
+  /// leaves every other service's wiring intact.
+  // Invariant: `tags`/`handles` are written only below the entry count the
+  // caller sized them for; consumption happens only after the full dry run
+  // resolved, keeping the exactly-once and all-or-nothing rules.
+  @_semantics("tarwin.context.any")
+  public static func resolve(
+    service: Int,
+    wiring services: UnsafeBufferPointer<BootWiringService>,
+    registry table: inout BootServiceTable,
+    object: (UInt32) -> UInt64?,
+    tags: UnsafeMutableBufferPointer<UInt32>,
+    handles: UnsafeMutableBufferPointer<UInt64>
+  ) -> BootResolutionOutcome {
+    guard service < services.count else { return .failed(.unregisteredService, 0) }
+    let entries = unsafe services[service].entries
+    guard tags.count >= entries.count, handles.count >= entries.count else {
+      return .failed(.outputTooSmall, 0)
+    }
+    // Dry run: prove every entry before consuming anything.
+    for index in entries.indices {
+      let entry = unsafe entries[index]
+      switch entry.kind {
+      case .kernelObject:
+        guard let token = object(entry.operand), token != 0 else {
+          return .failed(.missingObject, index)
+        }
+      case .servicePeer:
+        let target = Int(entry.operand)
+        guard target < services.count else {
+          return .failed(.unregisteredService, index)
+        }
+        guard let registration = table.lookup(name: unsafe services[target].name) else {
+          return .failed(.unregisteredService, index)
+        }
+        // A registration whose endpoint is zero was already consumed; the
+        // dry run refuses it here so the consumption pass below cannot
+        // consume one service's peer and then fail on another's.
+        guard registration.endpoint != 0 else {
+          return .failed(.consumedPeer, index)
+        }
+      }
+    }
+    // Consumption pass: every entry resolves, so now take the peer ends.
+    for index in entries.indices {
+      let entry = unsafe entries[index]
+      switch entry.kind {
+      case .kernelObject:
+        unsafe handles[index] = object(entry.operand) ?? 0
+      case .servicePeer:
+        let target = Int(entry.operand)
+        guard let registration = table.lookup(name: unsafe services[target].name) else {
+          return .failed(.unregisteredService, index)
+        }
+        guard table.consumeEndpoint(token: registration.token) else {
+          return .failed(.consumedPeer, index)
+        }
+        unsafe handles[index] = registration.endpoint
+      }
+      unsafe tags[index] = entry.tag
+    }
+    return .resolved(entries.count)
+  }
+}

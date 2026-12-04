@@ -73,14 +73,19 @@ public struct TvmmX64Acpi {
   public static func compose(
     base: UInt64, capacity: UInt64, topology: MachineCpuTopology, ecam: GuestAperture,
     pciMemory: GuestAperture, pciWindow: GuestAperture? = nil, power: TvmmX64PowerControl,
-    tpm: GuestAperture? = nil, events: Bool = false
+    tpm: GuestAperture? = nil, tpmEventLog: GuestAperture? = nil, events: Bool = false
   ) -> TvmmX64Acpi? {
     guard topology.architecture == .x64, base & 15 == 0, base <= UInt64(UInt32.max),
       machineApertureValid(ecam), ecam.length == 1 << 20,
       machineApertureValid(pciMemory), pciMemory.base + pciMemory.length <= 1 << 32,
       !machineAperturesOverlap(ecam, pciMemory),
       pciWindow.map({ machineApertureValid($0) && $0.base >= 1 << 32 }) ?? true,
-      tpm.map({ machineApertureValid($0) && $0.base + $0.length <= 1 << 32 }) ?? true
+      tpm.map({ machineApertureValid($0) && $0.base + $0.length <= 1 << 32 }) ?? true,
+      tpmEventLog.map({
+        machineApertureValid($0, pageAligned: false) && $0.length <= UInt64(UInt32.max)
+          && $0.base + $0.length <= 1 << 32
+      }) ?? true,
+      tpmEventLog == nil || tpm != nil
     else { return nil }
 
     var processors: [(uid: UInt32, apic: UInt32)] = []
@@ -122,8 +127,17 @@ public struct TvmmX64Acpi {
     let mcfg = table("MCFG", revision: 1, body: mcfgBody)
 
     // A TPM 2.0 with the TIS interface (start method 6, memory mapped): no
-    // control area. No event log is named.
-    let tpm2 = tpm.map { _ in table("TPM2", revision: 4, body: le(0, 4) + le(0, 8) + le(6, 4)) }
+    // control area and no method parameters. The revision-4 tail names the
+    // firmware event log when the machine has one; zeroes mean none.
+    let tpm2 = tpm.map { _ in
+      var body = le(0, 4) + le(0, 8) + le(6, 4) + le(0, 12)
+      if let log = tpmEventLog {
+        body += le(log.length, 4) + le(log.base, 8)
+      } else {
+        body += le(0, 4) + le(0, 8)
+      }
+      return table("TPM2", revision: 4, body: body)
+    }
 
     // Layout: RSDP (36, padded to 64), XSDT, FADT, MADT, MCFG, TPM2 (when
     // the machine has a TPM), DSDT, each 16-byte aligned.

@@ -188,21 +188,26 @@ public struct PlatformTrainAuthority<Roots: EnrolledSigningRoots>: TrainAuthorit
     guard let workspace = workspace(for: bootSet.signature) else { return nil }
     let message = transcript
     var memberScratch = BootBlake3Scratch()
-    // What `tarboot` passes: no kernel options and no flags are allowed
-    // before the kernel image's own signature says otherwise.
+    // What `tarboot` passes: the archive signature is verified before any
+    // archive content is interpreted, and the signer it verified is the one
+    // whose class then decides which configuration flags the signature
+    // allows (§6.3). The kernel-option mask is the same for every class in
+    // this train, so it needs no verified signer.
+    var bootSigner: BootSignerClass? = nil
     let result = unsafe authenticateBootSetWithBlake3(  // Invariant: the archive, driver-name list, signature and disjoint aligned work memory all stay valid for the call, exactly as this type's initializer contract requires.
       archive: ArchiveBytes(bytes: bootSet.archive), driverNames: bootDrivers,
       scratch: slice(mldsaWorkBytes, configurationScratchBytes), digestScratch: &memberScratch,
-      allowedKernelOptions: 0, flagBit: { _ in nil },
+      allowedKernelOptions: allowedBootKernelOptions(signer: nil),
+      flagBit: { bootFlagBit($0, signer: bootSigner) },
       archiveSignature: { archive in
         var scratch = BootBlake3Scratch()
-        guard
-          let signer = verifyBootSetArchiveSignature(
-            archive: archive, envelope: bootSet.signature, revocations: revocations, at: now,
-            transcriptScratch: message, digestScratch: &scratch, workspace: workspace,
-            trustStore: { roots.signerClass(ofRoot: $0) })
-        else { return false }
-        return trainSignerAdmitted(signer, trust: trust)
+        let authenticatedSigner = verifyBootSetArchiveSignature(
+          archive: archive, envelope: bootSet.signature, revocations: revocations, at: now,
+          transcriptScratch: message, digestScratch: &scratch, workspace: workspace,
+          trustStore: { roots.signerClass(ofRoot: $0) })
+        bootSigner = authenticatedSigner
+        guard let authenticatedSigner else { return false }
+        return trainSignerAdmitted(authenticatedSigner, trust: trust)
       })
     guard case .authenticated(let set) = result,
       let slot = BootSlot(rawValue: set.configuration.slot),
@@ -213,7 +218,8 @@ public struct PlatformTrainAuthority<Roots: EnrolledSigningRoots>: TrainAuthorit
     return BootSetClaims(
       securityVersion: set.configuration.securityVersion,
       systemRoot: withUnsafeBytes(of: &root) { Digest256($0, at: 0) }, slot: slot,
-      kernel: kernel)
+      kernel: kernel, kernelOptions: set.configuration.kernelOptions,
+      debugImage: set.configuration.flags & debugImageBootFlag != 0)
   }
 
   /// Decision BO-052, for a soft reboot (§29.3 step 2): whether `kernel`, the

@@ -1,0 +1,329 @@
+import XCTest
+@testable import TarwinLoaderLinking
+import TarwinLoader
+
+// Whole-image linkage validation (Tarwin.md section 7.2 step 3; IMAGE-WIRE:
+// "Validate every destination, cross-table overlap, target, section count and
+// binding against the same immutable image before any write"). These tests
+// build real ELF64 images of the Tessera profile because `InspectedImage`
+// is the output of structural inspection, never a test-side construction.
+
+private func le(_ value: UInt64, _ n: Int) -> [UInt8] {
+  (0..<n).map { UInt8(truncatingIfNeeded: value >> ($0 * 8)) }
+}
+
+private func text(_ string: String) -> [UInt8] {
+  let bytes = Array(string.utf8)
+  return le(UInt64(bytes.count), 2) + bytes
+}
+
+/// A `.tirload` payload. Slot RVAs are in the image's p_vaddr space.
+struct LinkRecords {
+  var relativeSlots: [UInt64] = []
+  var authenticatedSlots: [(slot: UInt64, tag: UInt32)] = []
+  var imports: [(slot: UInt64, module: String, symbol: String)] = []
+
+  func serialized() -> [UInt8] {
+    var relative: [UInt8] = []
+    for slot in relativeSlots { relative += le(slot, 8) }
+    var authenticated: [UInt8] = []
+    for entry in authenticatedSlots { authenticated += le(entry.slot, 8) + le(UInt64(entry.tag), 4) }
+    var imports: [UInt8] = []
+    for entry in self.imports {
+      imports += le(entry.slot, 8) + [1, 1] + [UInt8](repeating: 0, count: 16) + le(0, 4)
+      imports += text(entry.module) + text(entry.symbol)
+    }
+    let tables: [[UInt8]] = [
+      relative, authenticated, imports, [], [], [], le(0, 4), [],
+    ]
+    let counts: [UInt32] = [
+      UInt32(relativeSlots.count), UInt32(authenticatedSlots.count),
+      UInt32(self.imports.count), 0, 0, 0, 1, 0,
+    ]
+    var position = 16 + 16 * tables.count
+    var bytes: [UInt8] = [84, 76, 68, 49, 1, 0, 8, 0]
+    let total = position + tables.reduce(0) { $0 + $1.count }
+    bytes += le(UInt64(total), 4) + [0, 0, 0, 0]
+    for (index, table) in tables.enumerated() {
+      bytes += le(UInt64(position), 4) + le(UInt64(table.count), 4)
+        + le(UInt64(counts[index]), 4) + [0, 0, 0, 0]
+      position += table.count
+    }
+    for table in tables { bytes += table }
+    return bytes
+  }
+}
+
+/// An x64 image of the Tessera profile: an RX segment, an RO segment holding
+/// `.tirload`, an RW segment the relocation slots land in, and the Tessera
+/// notes after the last loaded file page.
+struct LinkFixtureImage {
+  static let base: UInt64 = 0x10000
+  static let textAt = 256
+  static let textBytes = 16
+  static let roAt = 4096
+  static let rwAt = 8192
+  static let rwBytes = 256
+  static let notesAt = 12288
+
+  let bytes: [UInt8]
+
+  /// The virtual address of word `index` of the RW segment.
+  static func rwSlot(_ index: UInt64) -> UInt64 {
+    base + UInt64(rwAt) + index * 8
+  }
+
+  init(records: LinkRecords, mutateHeader: ((inout [UInt8]) -> Void)? = nil) {
+    let section = records.serialized()
+    var file = [UInt8](repeating: 0, count: Self.notesAt)
+    func put(_ value: UInt64, _ at: Int, _ n: Int) {
+      for i in 0..<n { file[at + i] = UInt8(truncatingIfNeeded: value >> (8 * i)) }
+    }
+    put(0x464c_457f, 0, 4)
+    file[4...6] = [2, 1, 1]
+    put(3, 16, 2)
+    put(UInt64(ElfMachine.x64), 18, 2)
+    put(1, 20, 4)
+    put(64, 32, 8)
+    put(64, 52, 2)
+    put(56, 54, 2)
+    put(4, 56, 2)
+    func program(_ index: Int, _ type: UInt64, _ flags: UInt64, _ offset: Int, _ size: Int) {
+      let at = 64 + index * 56
+      put(type, at, 4)
+      put(flags, at + 4, 4)
+      put(UInt64(offset), at + 8, 8)
+      put(type == 1 ? Self.base + UInt64(offset) : 0, at + 16, 8)
+      put(UInt64(size), at + 32, 8)
+      put(type == 1 ? UInt64(size) : 0, at + 40, 8)
+      put(type == 1 ? 4096 : 4, at + 48, 8)
+    }
+    program(0, 1, 5, 0, Self.textAt + Self.textBytes)
+    program(1, 1, 4, Self.roAt, section.count)
+    program(2, 1, 6, Self.rwAt, Self.rwBytes)
+    // `.tirload` is the whole RO segment, at its start.
+    for (index, byte) in section.enumerated() { file[Self.roAt + index] = byte }
+
+    func note(_ type: UInt64, _ desc: [UInt8]) {
+      file += le(8, 4) + le(UInt64(desc.count), 4) + le(type, 4) + Array("Tessera\0".utf8)
+      file += desc + [UInt8](repeating: 0, count: (4 - desc.count % 4) % 4)
+    }
+    note(1, [UInt8](repeating: 0, count: 32))
+    for type: UInt64 in 2...5 { note(type, [0]) }
+    note(7, [1, 1])
+    program(3, 4, 4, Self.notesAt, file.count - Self.notesAt)
+
+    func aligned() { file += [UInt8](repeating: 0, count: (8 - file.count % 8) % 8) }
+    aligned()
+    let names = Array("\0.shstrtab\0.text\0.data\0.tirload\0".utf8)
+    let shstrAt = file.count
+    file += names
+    aligned()
+    let tableAt = file.count
+    let sectionCount = 5
+    file += [UInt8](repeating: 0, count: 64 * sectionCount)
+    put(UInt64(tableAt), 40, 8)
+    put(64, 58, 2)
+    put(UInt64(sectionCount), 60, 2)
+    put(1, 62, 2)
+    func writeSection(
+      _ index: Int, _ name: Int, _ flags: UInt64, _ address: UInt64, _ offset: Int, _ size: Int
+    ) {
+      let at = tableAt + index * 64
+      put(UInt64(name), at, 4)
+      put(1, at + 4, 4)
+      put(flags, at + 8, 8)
+      put(address, at + 16, 8)
+      put(UInt64(offset), at + 24, 8)
+      put(UInt64(size), at + 32, 8)
+      put(1, at + 48, 8)
+    }
+    // shstrtab is type 3, not 1: fix its type field.
+    writeSection(1, 1, 0, 0, shstrAt, names.count)
+    put(3, tableAt + 64 + 4, 4)
+    writeSection(2, 11, 6, Self.base + UInt64(Self.textAt), Self.textAt, Self.textBytes)
+    writeSection(3, 17, 3, Self.base + UInt64(Self.rwAt), Self.rwAt, Self.rwBytes)
+    writeSection(4, 23, 2, Self.base + UInt64(Self.roAt), Self.roAt, section.count)
+    mutateHeader?(&file)
+    bytes = file
+  }
+
+  func inspect() -> InspectedImage? {
+    bytes.withUnsafeBytes {
+      inspectELF(
+        $0, target: ElfMachine.x64, addressLimit: 1 << 32, finalized: false,
+        requiresEntry: false, requiresLoaderRecords: true)
+    }
+  }
+}
+
+final class LinkageValidationTests: XCTestCase {
+  private let reservationBytes: UInt64 = 0x10000 + 16384
+
+  private func validate(
+    _ image: LinkFixtureImage, machine: UInt16 = ElfMachine.x64,
+    scratchCount: Int = 64
+  ) -> LinkValidatedImage?? {
+    guard let inspected = image.inspect() else { return nil }
+    var scratch = [LoaderWriteDestination](
+      repeating: LoaderWriteDestination(start: 0, bytes: 0), count: scratchCount)
+    return image.bytes.withUnsafeBytes { file in
+      scratch.withUnsafeMutableBufferPointer { buffer in
+        validateLinkImage(
+          inspected, file: file, machine: machine,
+          reservationBytes: reservationBytes, writeScratch: buffer)
+      }
+    }
+  }
+
+  func testWellFormedImageValidates() {
+    var records = LinkRecords()
+    records.relativeSlots = [LinkFixtureImage.rwSlot(0)]
+    records.authenticatedSlots = [(LinkFixtureImage.rwSlot(2), 0x1234)]
+    records.imports = [(LinkFixtureImage.rwSlot(4), "module", "symbol")]
+    let image = LinkFixtureImage(records: records)
+    guard let inspected = image.inspect() else {
+      XCTFail("fixture does not inspect")
+      return
+    }
+    guard case .some(.some(let validated)) = validate(image) else {
+      XCTFail("well-formed image refused")
+      return
+    }
+    XCTAssertEqual(validated.machine, UInt16(ElfMachine.x64))
+    XCTAssertEqual(validated.reservationBytes, reservationBytes)
+    XCTAssertEqual(inspected.loaderRecords?.count, validated.section.count)
+  }
+
+  func testMachineMismatchIsRefused() {
+    var records = LinkRecords()
+    records.relativeSlots = [LinkFixtureImage.rwSlot(0)]
+    let image = LinkFixtureImage(records: records)
+    guard validate(image) != nil else {
+      XCTFail("fixture does not inspect")
+      return
+    }
+    if case .some(.some) = validate(image, machine: ElfMachine.aarch64) {
+      XCTFail("a machine the file is not validated")
+    }
+  }
+
+  func testSlotInReadOnlySegmentIsRefused() {
+    var records = LinkRecords()
+    // Inside the RO segment (`.tirload` itself): file-backed, inside the
+    // reservation, never writable.
+    records.relativeSlots = [LinkFixtureImage.base + UInt64(LinkFixtureImage.roAt)]
+    let image = LinkFixtureImage(records: records)
+    if case .some(.some) = validate(image) {
+      XCTFail("a relocation into read-only data validated")
+    }
+  }
+
+  func testSlotInExecutableSegmentIsRefused() {
+    var records = LinkRecords()
+    records.relativeSlots = [LinkFixtureImage.base + UInt64(LinkFixtureImage.textAt)]
+    let image = LinkFixtureImage(records: records)
+    if case .some(.some) = validate(image) {
+      XCTFail("a relocation into executable code validated")
+    }
+  }
+
+  func testSlotInBssOnlyBytesIsRefused() {
+    var records = LinkRecords()
+    // Past the RW segment's end but inside the reservation: no file backing.
+    records.relativeSlots = [LinkFixtureImage.base + UInt64(LinkFixtureImage.rwAt)
+      + UInt64(LinkFixtureImage.rwBytes) + 4096]
+    let image = LinkFixtureImage(records: records)
+    if case .some(.some) = validate(image) {
+      XCTFail("a relocation into unbacked memory validated")
+    }
+  }
+
+  func testOverlappingWritesAcrossTablesAreRefused() {
+    var records = LinkRecords()
+    records.relativeSlots = [LinkFixtureImage.rwSlot(0)]
+    records.authenticatedSlots = [(LinkFixtureImage.rwSlot(0), 0x1234)]
+    let image = LinkFixtureImage(records: records)
+    if case .some(.some) = validate(image) {
+      XCTFail("two tables writing one slot validated")
+    }
+  }
+
+  func testInsufficientScratchIsRefused() {
+    var records = LinkRecords()
+    records.relativeSlots = [LinkFixtureImage.rwSlot(0), LinkFixtureImage.rwSlot(1)]
+    records.authenticatedSlots = [(LinkFixtureImage.rwSlot(2), 0x1234)]
+    let image = LinkFixtureImage(records: records)
+    if case .some(.some) = validate(image, scratchCount: 1) {
+      XCTFail("validation succeeded with scratch smaller than the write set")
+    }
+    guard case .some(.some) = validate(image, scratchCount: 3) else {
+      XCTFail("validation refused scratch exactly covering the write set")
+      return
+    }
+  }
+
+  func testResolveLinkedImageImportsReportsMissingModule() {
+    var records = LinkRecords()
+    records.imports = [(LinkFixtureImage.rwSlot(0), "module", "symbol")]
+    let image = LinkFixtureImage(records: records)
+    guard case .some(.some(let validated)) = validate(image) else {
+      XCTFail("well-formed image refused")
+      return
+    }
+    var storage = [ImageModuleRecord](repeating: ImageModuleRecord(), count: 2)
+    var addresses = [UInt64](repeating: 0, count: 1)
+    storage.withUnsafeMutableBufferPointer { records in
+      var table = ImageModuleTable(records: records)
+      addresses.withUnsafeMutableBufferPointer { buffer in
+        switch resolveLinkedImageImports(validated, modules: &table, addresses: buffer) {
+        case .linkFailure(let failure):
+          XCTAssertEqual(failure.cause, .moduleMissing)
+          XCTAssertEqual(failure.index, 0)
+        default:
+          XCTFail("an import against an empty module table resolved")
+        }
+      }
+    }
+  }
+
+  func testModuleImageViewCarriesTheSameSectionAndDirectory() {
+    var records = LinkRecords()
+    records.imports = [(LinkFixtureImage.rwSlot(0), "module", "symbol")]
+    let image = LinkFixtureImage(records: records)
+    guard case .some(.some(let validated)) = validate(image) else {
+      XCTFail("well-formed image refused")
+      return
+    }
+    Array("root".utf8).withUnsafeBytes { name in
+      let module = validated.moduleImage(named: name, alreadyLoaded: true)
+      XCTAssertEqual(module.section.count, validated.section.count)
+      XCTAssertTrue(module.alreadyLoaded)
+      XCTAssertNotNil(LoaderImportCursor(module.directory, section: module.section))
+    }
+  }
+
+  func testValidationCostDoesNotGrowWithEarlierLargeWriteSets() {
+    var records = LinkRecords()
+    for index: UInt64 in 0..<24 { records.relativeSlots.append(LinkFixtureImage.rwSlot(index)) }
+    let image = LinkFixtureImage(records: records)
+    guard case .some(.some) = validate(image) else {
+      XCTFail("well-formed image refused")
+      return
+    }
+    func round(_ repetitions: Int) -> Duration {
+      ContinuousClock().measure {
+        for _ in 0..<repetitions {
+          guard case .some(.some) = validate(image) else {
+            XCTFail("well-formed image refused")
+            return
+          }
+        }
+      }
+    }
+    let early = round(20)
+    for _ in 0..<5 { _ = round(20) }
+    let late = round(20)
+    XCTAssertLessThan(late, early * 4 + .milliseconds(50))
+  }
+}

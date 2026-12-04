@@ -65,4 +65,28 @@ final class SuiteExecutionTests: XCTestCase {
     XCTAssertEqual(
       result.outcome.status, .pass, "deadline admission wrong: \(result.outcome.summary)")
   }
+
+  func testInheritanceDonationHolds() {
+    let result = run("sched.inheritance-donation")
+    XCTAssertEqual(
+      result.outcome.status, .pass, "donation wrong: \(result.outcome.summary)")
+  }
+
+  func testWorkIntervalHolds() {
+    let result = run("sched.work-interval")
+    XCTAssertEqual(
+      result.outcome.status, .pass, "work interval wrong: \(result.outcome.summary)")
+  }
+
+  func testHeterogeneousPlacementHolds() {
+    let result = run("sched.heterogeneous-placement")
+    XCTAssertEqual(
+      result.outcome.status, .pass, "placement wrong: \(result.outcome.summary)")
+  }
+
+  func testPreemptionCriticalSectionHolds() {
+    let result = run("sched.preemption-critical-section")
+    XCTAssertEqual(
+      result.outcome.status, .pass, "preemption budget wrong: \(result.outcome.summary)")
+  }
 }

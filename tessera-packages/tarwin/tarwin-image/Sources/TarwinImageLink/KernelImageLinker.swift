@@ -59,7 +59,7 @@ private struct Reader {
 
 /// The retained section inventory of a kernel image and the protection
 /// class and ELF shape each name must have.
-private func segmentClass(name: String, type: UInt32, flags: UInt64) -> SegmentClass? {
+private func segmentClass(name: String, type: UInt32, flags: UInt64, role: ImageRole) -> SegmentClass? {
   let allocated: UInt64 = 2
   let writable: UInt64 = 1
   let executable: UInt64 = 4
@@ -68,7 +68,13 @@ private func segmentClass(name: String, type: UInt32, flags: UInt64) -> SegmentC
   switch name {
   case ".text.startup", ".text", ".text.cold":
     return type == 1 && protection == allocated | executable ? .code : nil
-  case ".rodata", ".eh_frame_hdr", ".eh_frame", ".tirtrap":
+  case ".eh_frame_hdr", ".eh_frame":
+    // Tarwin §8.1 rule 4: the kernel is built without unwind tables. They
+    // remain part of the inventory of the other boot-set images, whose
+    // runtimes report unwinding through them.
+    guard role != .kernel else { return nil }
+    return type == 1 && protection == allocated ? .readOnly : nil
+  case ".rodata", ".tirtrap":
     return type == 1 && protection == allocated ? .readOnly : nil
   case ".data.rel.ro":
     return type == 1 && protection & ~writable == allocated ? .relocated : nil
@@ -225,7 +231,9 @@ public func linkKernelImage(
     guard flags & 0x400 == 0, type != 7 else {
       throw .foreignSection(sectionName)
     }
-    guard let segment = segmentClass(name: sectionName, type: type, flags: flags) else {
+    guard
+      let segment = segmentClass(name: sectionName, type: type, flags: flags, role: metadata.role)
+    else {
       throw .foreignSection(sectionName)
     }
     if type != 8 {

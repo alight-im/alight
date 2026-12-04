@@ -90,6 +90,12 @@ func rehash(_ bytes: inout [UInt8]) {
   }
 }
 
+func putJournalWord(_ value: UInt64, into bytes: inout [UInt8], at: Int) {
+  bytes.withUnsafeMutableBytes { output in
+    output.journalPut(at, value)
+  }
+}
+
 func encodedAnchor(_ anchor: TRFSJournalAnchor) -> [UInt8] {
   var bytes = Array(repeating: UInt8(0), count: 4096)
   bytes.withUnsafeMutableBytes { output in

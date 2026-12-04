@@ -69,6 +69,12 @@ public struct TvmmLinuxBoot {
   public static let commandLineAddress: UInt64 = 0x2_0000
   public static var entryTables: GuestAperture { .init(base: 0x3_0000, length: 0x1_0000) }
   public static var firmwareTables: GuestAperture { .init(base: 0xe_0000, length: 0x2_0000) }
+  /// The measured-boot event log occupies the second half of the firmware
+  /// extent. The first half is the ACPI tables' own bound, so a table can
+  /// never grow over the log without composition failing.
+  public static var eventLog: GuestAperture {
+    .init(base: firmwareTables.base + firmwareTables.length / 2, length: firmwareTables.length / 2)
+  }
   static let lowMemoryEnd: UInt64 = 0xa_0000
   static let highMemoryStart: UInt64 = 0x10_0000
 
@@ -78,14 +84,15 @@ public struct TvmmLinuxBoot {
   /// when anything does not fit: nothing is partially composed.
   public static func compose(
     image: TvmmLinuxImage, initrd: [UInt8], commandLine: [UInt8], ram: GuestAperture,
-    acpi: [UInt8], reserved: [GuestAperture]
+    acpi: [UInt8], reserved: [GuestAperture], eventLogBytes: [UInt8] = []
   ) -> TvmmLinuxBoot? {
     let kernel = GuestAperture(base: image.preferredAddress, length: image.initSize)
     guard ram.base == 0, machineApertureValid(ram), ram.length <= 1 << 46,
       kernel.base >= highMemoryStart, containsSpan(ram, kernel.base, kernel.length),
       !commandLine.contains(0), commandLine.count < 0x1_0000,
       commandLine.count <= image.commandLineLimit,
-      !acpi.isEmpty, UInt64(acpi.count) <= firmwareTables.length
+      !acpi.isEmpty, UInt64(acpi.count) <= firmwareTables.length / 2,
+      UInt64(eventLogBytes.count) <= eventLog.length
     else { return nil }
     for window in reserved {
       guard machineApertureValid(window), !machineAperturesOverlap(window, ram) else { return nil }
@@ -151,6 +158,7 @@ public struct TvmmLinuxBoot {
       Write(address: kernel.base, bytes: Array(image.image[image.payloadOffset...])),
     ]
     if !initrd.isEmpty { writes.append(Write(address: initrdBase, bytes: initrd)) }
+    if !eventLogBytes.isEmpty { writes.append(Write(address: eventLog.base, bytes: eventLogBytes)) }
     return TvmmLinuxBoot(
       writes: writes, entry: kernel.base + 0x200, bootParameters: bootParametersAddress,
       system: environment.system)

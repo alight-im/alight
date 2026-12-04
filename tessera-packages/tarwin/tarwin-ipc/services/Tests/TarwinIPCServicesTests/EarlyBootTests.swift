@@ -1,0 +1,175 @@
+import TarwinABI
+import TarwinIPCServices
+import XCTest
+
+/// The early-service boot sequence: channel pair, initial handle, wiring
+/// resolution, startup write, registration — in the spec's order, with each
+/// failure named exactly.
+final class EarlyBootTests: XCTestCase {
+
+  private struct Fixture {
+    let storage = TableStorage(count: 8)
+    var table: BootServiceTable
+    let harness = BootHarness()
+    var names: [UnsafeRawBufferPointer] = []
+    var entryStorage: [UnsafeMutableBufferPointer<BootWiringEntry>] = []
+
+    init() {
+      table = storage.makeTable()
+    }
+
+    mutating func wiring() -> UnsafeMutableBufferPointer<BootWiringService> {
+      // devicekit.manager first, with no entries; tessera.init second,
+      // discovering the manager through the wiring.
+      let managerName = nameBytes("devicekit.manager")
+      let initName = nameBytes("tessera.init")
+      names = [managerName, initName]
+
+      let managerEntries = UnsafeMutableBufferPointer<BootWiringEntry>.allocate(capacity: 1)
+      managerEntries[0] = BootWiringEntry(tag: 15, kind: .kernelObject, operand: 1)
+      let initEntries = UnsafeMutableBufferPointer<BootWiringEntry>.allocate(capacity: 2)
+      initEntries[0] = BootWiringEntry(tag: 15, kind: .kernelObject, operand: 0)
+      initEntries[1] = BootWiringEntry(tag: 4096, kind: .servicePeer, operand: 0)
+      entryStorage = [managerEntries, initEntries]
+
+      let services = UnsafeMutableBufferPointer<BootWiringService>.allocate(capacity: 2)
+      services[0] = BootWiringService(
+        name: managerName, entries: UnsafeBufferPointer(start: managerEntries.baseAddress, count: 1))
+      services[1] = BootWiringService(
+        name: initName, entries: UnsafeBufferPointer(start: initEntries.baseAddress, count: 2))
+      return services
+    }
+
+    func scratchBuffers() -> (
+      UnsafeMutableRawBufferPointer, UnsafeMutableBufferPointer<UInt32>,
+      UnsafeMutableBufferPointer<UInt64>
+    ) {
+      (
+        UnsafeMutableRawBufferPointer.allocate(byteCount: 48 + 8 * 64, alignment: 8),
+        UnsafeMutableBufferPointer<UInt32>.allocate(capacity: 64),
+        UnsafeMutableBufferPointer<UInt64>.allocate(capacity: 64)
+      )
+    }
+  }
+
+  func testEarlyServiceStartsInSpecOrder() {
+    var fixture = Fixture()
+    defer { fixture.storage.destroy() }
+    let services = fixture.wiring()
+    defer { services.deallocate() }
+    let (scratch, tags, handles) = fixture.scratchBuffers()
+    defer {
+      scratch.deallocate()
+      tags.deallocate()
+      handles.deallocate()
+    }
+
+    // The manager starts first: pair, install, write, register.
+    var machine: BootHarness = fixture.harness
+    let identity = fixture.harness.makeIdentity()
+    let manager = EarlyServiceBoot.start(
+      service: 0, wiring: UnsafeBufferPointer(services), registry: &fixture.table,
+      machine: &machine, process: 100, identity: identity,
+      objects: { ordinal in ordinal == 1 ? 501 : nil },
+      scratch: scratch, tags: tags, handles: handles)
+    XCTAssertEqual(manager, .ready)
+
+    // The ordering the spec fixes: the child end is the process's initial
+    // handle before anything is written, and the startup write lands before
+    // the service is discoverable.
+    guard let pair = machine.pairs.first else { return XCTFail("no pair made") }
+    XCTAssertEqual(machine.installed[pair.child], 100)
+    guard let published = machine.published[pair.peer] else {
+      return XCTFail("no startup message published")
+    }
+    XCTAssertEqual(published.handles, [501])
+    guard let registration = fixture.table.lookup(name: fixture.names[0]) else {
+      return XCTFail("manager not registered")
+    }
+    XCTAssertEqual(registration.process, 100)
+    XCTAssertEqual(registration.endpoint, machine.koid(of: pair.peer))
+
+    // init starts second and discovers the manager's peer end: its second
+    // startup entry carries exactly the endpoint the registry held.
+    let initial = EarlyServiceBoot.start(
+      service: 1, wiring: UnsafeBufferPointer(services), registry: &fixture.table,
+      machine: &machine, process: 200, identity: identity,
+      objects: { ordinal in ordinal == 0 ? 500 : nil },
+      scratch: scratch, tags: tags, handles: handles)
+    XCTAssertEqual(initial, .ready)
+    guard machine.pairs.count == 2, let initPublished = machine.published[machine.pairs[1].peer]
+    else { return XCTFail("init's startup missing") }
+    XCTAssertEqual(initPublished.handles, [500, registration.endpoint])
+    // The manager's peer end is now init's: exactly-once consumption.
+    XCTAssertNil(fixture.table.lookupEndpoint(registration.endpoint))
+  }
+
+  func testInstallFailureClosesTheKernelEndAndRegistersNothing() {
+    var fixture = Fixture()
+    defer { fixture.storage.destroy() }
+    let services = fixture.wiring()
+    defer { services.deallocate() }
+    let (scratch, tags, handles) = fixture.scratchBuffers()
+    defer {
+      scratch.deallocate()
+      tags.deallocate()
+      handles.deallocate()
+    }
+    var machine = fixture.harness
+    machine.failInstall = true
+    let outcome = EarlyServiceBoot.start(
+      service: 0, wiring: UnsafeBufferPointer(services), registry: &fixture.table,
+      machine: &machine, process: 100, identity: machine.makeIdentity(),
+      objects: { _ in 501 }, scratch: scratch, tags: tags, handles: handles)
+    XCTAssertEqual(outcome, .installFailed)
+    XCTAssertNil(fixture.table.lookup(name: fixture.names[0]))
+    XCTAssertTrue(machine.published.isEmpty)
+    XCTAssertEqual(machine.closed.count, 1, "the peer end was leaked")
+  }
+
+  func testUnresolvableWiringWritesNothingAndConsumesNothing() {
+    var fixture = Fixture()
+    defer { fixture.storage.destroy() }
+    let services = fixture.wiring()
+    defer { services.deallocate() }
+    let (scratch, tags, handles) = fixture.scratchBuffers()
+    defer {
+      scratch.deallocate()
+      tags.deallocate()
+      handles.deallocate()
+    }
+    var machine = fixture.harness
+    // The manager's object ordinal does not exist: the write never happens,
+    // the peer end is closed, and nothing is registered.
+    let outcome = EarlyServiceBoot.start(
+      service: 0, wiring: UnsafeBufferPointer(services), registry: &fixture.table,
+      machine: &machine, process: 100, identity: machine.makeIdentity(),
+      objects: { _ in nil }, scratch: scratch, tags: tags, handles: handles)
+    XCTAssertEqual(outcome, .unwired)
+    XCTAssertNil(fixture.table.lookup(name: fixture.names[0]))
+    XCTAssertTrue(machine.published.isEmpty)
+    XCTAssertEqual(machine.closed.count, 1)
+  }
+
+  func testChannelExhaustionIsExact() {
+    var fixture = Fixture()
+    defer { fixture.storage.destroy() }
+    let services = fixture.wiring()
+    defer { services.deallocate() }
+    let (scratch, tags, handles) = fixture.scratchBuffers()
+    defer {
+      scratch.deallocate()
+      tags.deallocate()
+      handles.deallocate()
+    }
+    var machine = fixture.harness
+    machine.failPairs = true
+    let outcome = EarlyServiceBoot.start(
+      service: 0, wiring: UnsafeBufferPointer(services), registry: &fixture.table,
+      machine: &machine, process: 100, identity: machine.makeIdentity(),
+      objects: { _ in 501 }, scratch: scratch, tags: tags, handles: handles)
+    XCTAssertEqual(outcome, .noSpace)
+    XCTAssertTrue(machine.installed.isEmpty)
+    XCTAssertNil(fixture.table.lookup(name: fixture.names[0]))
+  }
+}
