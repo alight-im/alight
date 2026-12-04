@@ -4,6 +4,17 @@ import XCTest
 
 @testable import TarwinSchedEnergy
 
+private final class WeightedBenchmarkMachine: SchedulerMachine {
+  func save(thread: UInt64) {}
+  func restore(thread: UInt64) {}
+  func saveUserFPForKernel(thread: UInt64, depth: Int) {}
+  func restoreUserFPForKernel(thread: UInt64, depth: Int) {}
+  func enterIdle() {}
+  func endCPUAccounting(executing: UInt64, charging: UInt64) {}
+  func beginCPUAccounting(executing: UInt64, charging: UInt64) {}
+  func schedulerEvent(_ event: SchedulerEvent) {}
+}
+
 /// Energy-aware placement and performance-state coordination at machine
 /// scale. The spec's operations are per-wake and boot-time work; a wake must
 /// never cost more because the machine has more CPUs than the placement
@@ -200,6 +211,82 @@ final class EnergyScaleBenchmarkTests: XCTestCase {
     // Sixty-four times the CPUs and states: linear work, cache effects and
     // fixed overheads may cost a bounded factor on top, never a quadratic.
     XCTAssertLessThan(large, small * 64 * 8 + 10_000_000)
+  }
+
+  /// Measure one fixed-size cluster's capacity-weighted utilization in a
+  /// machine of `machineCPUs` CPUs. The chain is the compact membership left
+  /// by coordination; CPUs outside the chain must never be touched.
+  private func measureWeightedUtilization(machineCPUs: Int, clusterCPUs: Int) -> Double {
+    let hearts = UnsafeMutablePointer<SchedulerHeart<WeightedBenchmarkMachine>>.allocate(
+      capacity: machineCPUs)
+    let referenceMemory = UnsafeMutablePointer<SchedulerCPUReference<WeightedBenchmarkMachine>>.allocate(
+      capacity: machineCPUs)
+    let references = UnsafeMutableBufferPointer(start: referenceMemory, count: machineCPUs)
+    for cpu in 0..<machineCPUs {
+      hearts.advanced(by: cpu).initialize(
+        to: SchedulerHeart(now: 0, identity: UInt64(cpu + 1), machine: WeightedBenchmarkMachine()))
+      referenceMemory.advanced(by: cpu).initialize(
+        to: SchedulerCPUReference(
+          heart: hearts.advanced(by: cpu), cluster: cpu < clusterCPUs ? 0 : 1,
+          features: .max, capacity: cpu.isMultiple(of: 2) ? 250_000_000 : 1_000_000_000,
+          energy: 10, efficiency: cpu < clusterCPUs, isolatedSiblings: false))
+    }
+    defer {
+      for cpu in 0..<machineCPUs {
+        hearts.advanced(by: cpu).deinitialize(count: 1)
+        referenceMemory.advanced(by: cpu).deinitialize(count: 1)
+      }
+      hearts.deallocate()
+      referenceMemory.deallocate()
+    }
+    for cpu in 0..<clusterCPUs {
+      guard hearts.advanced(by: cpu).pointee.create(
+        id: UInt64(cpu + 1), qos: SchedClass.normal),
+        hearts.advanced(by: cpu).pointee.wake(UInt64(cpu + 1), now: 0) == .leftIdle(to: UInt64(cpu + 1))
+      else {
+        XCTFail("the measured CPUs must run")
+        return .infinity
+      }
+    }
+    var samples = [SchedulerCPUUtilizationSample?](repeating: nil, count: machineCPUs)
+    let heads: [UInt16] = [0]
+    var next = [UInt16](repeating: UInt16.max, count: machineCPUs)
+    for cpu in 0..<clusterCPUs - 1 { next[cpu] = UInt16(cpu + 1) }
+    let rounds = 1_000
+    var best = UInt64.max
+    var measured = 0
+    var now = UInt64(1_000)
+    for _ in 0..<5 {
+      let start = Self.nanoseconds()
+      for _ in 0..<rounds {
+        let value = samples.withUnsafeMutableBufferPointer { sampleBuffer in
+          heads.withUnsafeBufferPointer { headBuffer in
+            next.withUnsafeBufferPointer { nextBuffer in
+              measureCapacityWeightedClusterUtilizationPpb(
+                cpus: UnsafeBufferPointer(references), cluster: 0, now: now,
+                samples: sampleBuffer, clusterHeads: headBuffer, nextCPU: nextBuffer)
+            }
+          }
+        }
+        now += 1_000
+        if value != nil { measured += 1 }
+      }
+      best = min(best, Self.nanoseconds() - start)
+    }
+    guard measured == rounds * 5 else {
+      XCTFail("every measurement must succeed")
+      return .infinity
+    }
+    print("machine cpus \(machineCPUs): weighted utilization \(Double(best) / Double(rounds)) ns")
+    return Double(best) / Double(rounds)
+  }
+
+  func testCapacityWeightedUtilizationCostIsIndependentOfMachineSize() {
+    let few = measureWeightedUtilization(machineCPUs: 64, clusterCPUs: 64)
+    let many = measureWeightedUtilization(machineCPUs: 4_096, clusterCPUs: 64)
+    // Both measurements walk exactly the same 64-member cluster chain. The
+    // 4,032 additional unrelated CPUs may cause cache noise, never more work.
+    XCTAssertLessThan(many, few * 4 + 1000)
   }
 
   /// One cluster's thermal reaction composition: ceiling arithmetic, ladder

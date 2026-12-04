@@ -1,9 +1,14 @@
+import TarwinBoot
 import TarwinPanicRecovery
 
 // QEMU's `virt` machine, aarch64, as `tarboot` hands it over: RAM from
 // 1 GiB, a PL011 at 0x0900_0000 on a 24 MHz clock, PSCI through the secure
 // monitor call for the reset. Entry.S maps the devices and 8 GiB of RAM at
 // their physical addresses.
+
+/// On the SoC machines the device-tree overlay reserves the harness memory,
+/// so the base is a constant of the composition and configuration cannot fail.
+func configureMachine(info: BootInfo) -> Bool { true }
 
 /// Where the harness put the device's parts: 1 GiB into RAM, a range the
 /// device tree reserves, so `tarboot` places nothing there.

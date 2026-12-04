@@ -305,6 +305,21 @@ actuator: the temperatures are the case's, the actuator records what it was
 told and the scheduler runs on the case's clock, so the case shows the policy
 and nothing about a device's heat.
 
+`net.packetdrill` runs packetdrill-shaped TCP scripts against the kernel's
+Embedded Swift `TarwinTCP` transport. Abstract peer sequence zero maps to the
+fixture peer's initial sequence and local zero to the fixture's; inbound
+segments are written onto the wire byte for byte, including MSS, SACK and
+timestamp options, and the connection's own timer deadlines drive loss
+recovery. Active and passive opens complete their handshakes, data and FIN
+sequence space close in order, an out-of-order arrival produces the exact
+SACK block and reassembles byte-for-byte, a synchronized segment without ACK
+is dropped, an unacknowledged flight is retransmitted at the transport's own
+deadline, and negotiated timestamps echo exactly. Every outbound transmit
+request is consumed in emission order: a missing, extra, reordered or
+mis-shaped segment fails the case. This is the transport core of the
+packetdrill suite; the machines have no network device, so interface,
+offload, filter and tunnel cases remain outside this image.
+
 The Memory cases run the kernel's memory-object space, compressor, swap
 ledger, pressure policy, address space and shared-virtual-addressing table
 over frames the case fills with a non-zero pattern first:

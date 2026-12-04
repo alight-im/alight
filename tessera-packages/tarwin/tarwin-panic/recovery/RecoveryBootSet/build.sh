@@ -6,7 +6,7 @@
 # position-independent image `recovery-kernel.pie` in the shape
 # `tarwin-image-link` converts into a kernel image.
 #
-#   build.sh <aarch64|rv64> <directory>
+#   build.sh <aarch64|x64|rv64> <directory>
 set -eu
 
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
@@ -19,6 +19,12 @@ out=${2:-}
 case $arch in
   aarch64) target=aarch64-none-none-elf; asmtarget=aarch64-none-elf; asmflags=; page=16384
     archflags= ;;
+  x64)
+    # Kernel x64 codegen: ENDBR64 at indirect targets, no switch jump table,
+    # no x87/MMX/SSE in compiled code, and no red zone an exception on the
+    # same stack could overwrite.
+    target=x86_64-unknown-none-elf; asmtarget=x86_64-none-elf; asmflags=; page=4096
+    archflags="-Xcc -fcf-protection=branch -Xcc -mno-sse -Xcc -mno-sse2 -Xcc -mno-mmx -Xcc -mno-red-zone -Xllvm -min-jump-table-entries=2147483647 -Xllvm -trap-unreachable" ;;
   rv64)
     # Compiled as `tarboot`'s own rv64 code is: every function begins with a
     # landing pad and no switch becomes a jump table, so the image also runs
@@ -26,9 +32,9 @@ case $arch in
     target=riscv64-none-none-eabi; asmtarget=riscv64-unknown-elf
     asmflags="-march=rv64gc -mabi=lp64d -mno-relax"; page=16384
     archflags="-Xcc -march=rv64gc_zicfilp1p0 -Xcc -menable-experimental-extensions -Xcc -fcf-protection=branch -Xcc -mabi=lp64d -Xcc -mcmodel=medany -Xcc -mno-relax -Xllvm -max-jump-table-size=0" ;;
-  *) echo "usage: build.sh <aarch64|rv64> <directory>" >&2; exit 2 ;;
+  *) echo "usage: build.sh <aarch64|x64|rv64> <directory>" >&2; exit 2 ;;
 esac
-[ -d "$out" ] || { echo "usage: build.sh <aarch64|rv64> <directory>" >&2; exit 2; }
+[ -d "$out" ] || { echo "usage: build.sh <aarch64|x64|rv64> <directory>" >&2; exit 2; }
 
 # The kernel supplies no stack guard.
 EMBEDDED_SWIFTFLAGS="$archflags -Xfrontend -disable-stack-protector"

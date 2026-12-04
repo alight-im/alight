@@ -296,10 +296,15 @@ private func performanceStateIndex(
 /// no frequency is common the cluster cannot be controlled truthfully and the
 /// model is refused.
 ///
-/// `clusterHeads` and `nextCPU` are boot scratch, each caller-pinned; neither
-/// is read after return. `clusterPoints` need only be as long as the flattened
-/// input states: the first CPU of every cluster contributes the upper bound of
-/// that cluster's intersection and first CPUs are disjoint.
+/// `clusterHeads` and `nextCPU` are caller-pinned chain storage. They are
+/// scratch while the build runs; after a successful build they are also the
+/// machine's compact cluster membership chains (`clusterHeads[c]` the first
+/// CPU of cluster `c`, `nextCPU` the next member or `UInt16.max`) for as long
+/// as the caller keeps them pinned. Capacity-weighted frequency passes use
+/// those chains so their cost is proportional to the cluster they serve.
+/// `clusterPoints` need only be as long as the flattened input states: the
+/// first CPU of every cluster contributes the upper bound of that cluster's
+/// intersection and first CPUs are disjoint.
 // Invariant: Every flattened range is checked against its buffer before it is
 // used. CPU indexes used through `nextCPU` and `clusterHeads` come from the
 // input CPU count or validated compact cluster identifiers. Output writes are

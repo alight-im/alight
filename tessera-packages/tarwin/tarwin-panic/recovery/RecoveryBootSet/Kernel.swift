@@ -28,12 +28,14 @@ private func decodeHandoff(_ physical: UInt64) -> BootInfo? {
 
 /// Returns only when the kernel cannot serve, with why: 20 the boot
 /// information is unreadable or another train's, 21 the boot set was not
-/// started as the recovery set, and `serveRecovery`'s numbers.
+/// started as the recovery set, 22 the machine's recovery memory is absent,
+/// and `serveRecovery`'s numbers.
 @_cdecl("recovery_kernel_main")
 public func recoveryKernelMain(_ handoff: UInt64) -> UInt32 {
   guard let info = decodeHandoff(handoff) else { return 20 }
   // The recovery program erases and reinstalls: it runs from the recovery
   // set only, never as slot A's or slot B's kernel.
   guard let slot = TarwinPanic.BootSlot(rawValue: info.slot), slot == .recovery else { return 21 }
+  guard configureMachine(info: info) else { return 22 }
   return serveRecovery(info: info, bootSlot: slot)
 }

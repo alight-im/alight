@@ -8,7 +8,7 @@ import XCTest
 /// must accept exactly those adapters, not only host-test structs.
 private struct MoveOnlyThreading: BlockQosThreading, ~Copyable {
   var report: BlockQosThreadReport
-  func threadReport() -> BlockQosThreadReport? { report }
+  mutating func threadReport() -> BlockQosThreadReport? { report }
 }
 
 /// Command-level enforcement applies the class decision to exactly the
@@ -34,8 +34,8 @@ final class CommandEnforcementTests: XCTestCase {
   func testKernelCommandKeepsItsVolumeClassWhereNoThreadExists() {
     for fallback in [IoQos.background, .utility, .standard, .initiated, .interactive, .deadline] {
       let original = command(fallback)
-      let threading = ModelThreading(effective: nil, ceiling: BlockThreadClass.deadline)
-      let issued = BlockQosCommands.issued(original, threading: threading)
+      var threading = ModelThreading(effective: nil, ceiling: BlockThreadClass.deadline)
+      let issued = BlockQosCommands.issued(original, threading: &threading)
       XCTAssertEqual(issued.qos, fallback)
       assertSameShape(original, issued)
     }
@@ -43,27 +43,27 @@ final class CommandEnforcementTests: XCTestCase {
 
   func testKernelCommandCarriesTheRunningThreadRatherThanTheVolumeClass() {
     let original = command(.interactive)
-    let threading = ModelThreading(
+    var threading = ModelThreading(
       effective: BlockThreadClass.background, ceiling: BlockThreadClass.deadline)
-    let issued = BlockQosCommands.issued(original, threading: threading)
+    let issued = BlockQosCommands.issued(original, threading: &threading)
     XCTAssertEqual(issued.qos, .background)
     assertSameShape(original, issued)
   }
 
   func testKernelCommandThreadIsCappedByTheJobCeiling() {
     let original = command(.background)
-    let threading = ModelThreading(
+    var threading = ModelThreading(
       effective: BlockThreadClass.interactive, ceiling: BlockThreadClass.utility)
-    let issued = BlockQosCommands.issued(original, threading: threading)
+    let issued = BlockQosCommands.issued(original, threading: &threading)
     XCTAssertEqual(issued.qos, .utility)
     assertSameShape(original, issued)
   }
 
   func testClientCommandIsStampedAsAWhole() {
     let original = command(.background)
-    let threading = ModelThreading(
+    var threading = ModelThreading(
       effective: BlockThreadClass.interactive, ceiling: BlockThreadClass.deadline)
-    let stamped = BlockQosCommands.stamped(original, threading: threading)
+    let stamped = BlockQosCommands.stamped(original, threading: &threading)
     XCTAssertEqual(stamped?.qos, .background)
     XCTAssertNotNil(stamped)
     assertSameShape(original, stamped!)
@@ -74,9 +74,9 @@ final class CommandEnforcementTests: XCTestCase {
     // has an explicit no-preference state. It must not lower work the
     // client never asked to lower.
     let original = command(.background)
-    let threading = ModelThreading(
+    var threading = ModelThreading(
       effective: BlockThreadClass.interactive, ceiling: BlockThreadClass.deadline)
-    let stamped = BlockQosCommands.stamped(original, requested: nil, threading: threading)
+    let stamped = BlockQosCommands.stamped(original, requested: nil, threading: &threading)
     XCTAssertEqual(stamped?.qos, .interactive)
     XCTAssertNotNil(stamped)
     assertSameShape(original, stamped!)
@@ -84,33 +84,33 @@ final class CommandEnforcementTests: XCTestCase {
 
   func testClientCommandCannotBeRaisedThroughTheWireClass() {
     let original = command(.deadline)
-    let threading = ModelThreading(
+    var threading = ModelThreading(
       effective: BlockThreadClass.utility, ceiling: BlockThreadClass.initiated)
-    let stamped = BlockQosCommands.stamped(original, threading: threading)
+    let stamped = BlockQosCommands.stamped(original, threading: &threading)
     XCTAssertEqual(stamped?.qos, .utility)
   }
 
   func testThreadlessClientBoundaryProducesNoCommand() {
     let original = command(.interactive)
-    let threading = ModelThreading(effective: nil, ceiling: BlockThreadClass.deadline)
-    XCTAssertNil(BlockQosCommands.stamped(original, threading: threading))
+    var threading = ModelThreading(effective: nil, ceiling: BlockThreadClass.deadline)
+    XCTAssertNil(BlockQosCommands.stamped(original, threading: &threading))
   }
 
   func testMoveOnlyCompositionAdapterStampsCommands() {
     let original = command(.deadline)
-    let threading = MoveOnlyThreading(
+    var threading = MoveOnlyThreading(
       report: BlockQosThreadReport(
         effectiveClass: BlockThreadClass.utility, ioCeiling: BlockThreadClass.deadline))
-    let stamped = BlockQosCommands.stamped(original, threading: threading)
+    let stamped = BlockQosCommands.stamped(original, threading: &threading)
     XCTAssertEqual(stamped?.qos, .utility)
   }
 
   func testZoneActionIsPartOfTheShapeNotTheClassDecision() {
     let original = BlockCommand(
       op: .zone, lba: 44, blocks: 1, qos: .interactive, queue: 1, zone: .reset)
-    let threading = ModelThreading(
+    var threading = ModelThreading(
       effective: BlockThreadClass.utility, ceiling: BlockThreadClass.deadline)
-    let stamped = BlockQosCommands.stamped(original, threading: threading)
+    let stamped = BlockQosCommands.stamped(original, threading: &threading)
     XCTAssertEqual(stamped?.zone, .reset)
     XCTAssertEqual(stamped?.qos, .utility)
   }

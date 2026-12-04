@@ -77,7 +77,7 @@ final class QosScaleBenchmarkTests: XCTestCase {
         lba: UInt64(truncatingIfNeeded: iteration) * 8,
         blocks: UInt64(iteration % 31 + 1),
         qos: requests[iteration % requests.count], queue: UInt32(iteration % 4))
-      if let stamped = BlockQosCommands.stamped(command, threading: threading) {
+      if let stamped = BlockQosCommands.stamped(command, threading: &threading) {
         stampRanks += blockClassRank(stamped.qos)
       }
       if (iteration + 1) % batch == 0 {
@@ -115,7 +115,7 @@ final class QosScaleBenchmarkTests: XCTestCase {
     let iterations = 160_000
     let batch = 20_000
     var batchTimes: [UInt64] = []
-    let threading = ModelThreading(
+    var threading = ModelThreading(
       effective: BlockThreadClass.standard, ceiling: BlockThreadClass.deadline)
     var submitFailures = 0
     var dispatchFailures = 0
@@ -126,7 +126,7 @@ final class QosScaleBenchmarkTests: XCTestCase {
       let command = BlockCommand(
         op: .read, lba: UInt64((iteration % 512) * 8), blocks: 1, qos: .standard, queue: 0)
       if let id = BlockQosSubmission.stamped(
-        &q, command, requested: .standard, threading: threading), id != 0
+        &q, command, requested: .standard, threading: &threading), id != 0
       {
         let issued = q.dispatch(0)
         if issued == 0 {
