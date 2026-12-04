@@ -1,0 +1,658 @@
+import TarwinDebugImage
+import Testing
+
+#if canImport(Glibc)
+  import Glibc
+#elseif canImport(Darwin)
+  import Darwin
+#endif
+
+private func endpointNanoseconds() -> UInt64 {
+  var time = timespec()
+  clock_gettime(CLOCK_MONOTONIC, &time)
+  return UInt64(time.tv_sec) &* 1_000_000_000 &+ UInt64(time.tv_nsec)
+}
+
+private func endpointMac(_ b0: UInt64, _ b1: UInt64, _ b2: UInt64, _ b3: UInt64, _ b4: UInt64, _ b5: UInt64)
+  -> DebugMacAddress
+{
+  b0 << 40 | b1 << 32 | b2 << 24 | b3 << 16 | b4 << 8 | b5
+}
+
+private func endpointIP(_ a: UInt32, _ b: UInt32, _ c: UInt32, _ d: UInt32) -> UInt32 {
+  a << 24 | b << 16 | c << 8 | d
+}
+
+private let endpointLocalMAC = endpointMac(0x02, 0, 0, 0, 0, 1)
+private let endpointPeerMAC = endpointMac(0x02, 0, 0, 0, 0, 2)
+private let endpointLocalIP = endpointIP(10, 0, 2, 15)
+private let endpointPeerIP = endpointIP(10, 0, 2, 2)
+private let endpointPeerPort: UInt16 = 49_000
+private let endpointPort: UInt16 = 2159
+
+private func checksumBytes(_ sum: UInt64, _ bytes: [UInt8]) -> UInt64 {
+  var folded = sum
+  var index = 0
+  while index + 1 < bytes.count {
+    folded &+= UInt64(bytes[index]) << 8 | UInt64(bytes[index + 1])
+    index += 2
+  }
+  if index < bytes.count { folded &+= UInt64(bytes[index]) << 8 }
+  while folded >> 16 != 0 { folded = (folded & 0xffff) + (folded >> 16) }
+  return folded
+}
+
+private func tcpChecksum(source: UInt32, destination: UInt32, segment: [UInt8]) -> UInt16 {
+  var pseudo = [UInt8](repeating: 0, count: 12)
+  pseudo[0] = UInt8(source >> 24)
+  pseudo[1] = UInt8((source >> 16) & 0xff)
+  pseudo[2] = UInt8((source >> 8) & 0xff)
+  pseudo[3] = UInt8(source & 0xff)
+  pseudo[4] = UInt8(destination >> 24)
+  pseudo[5] = UInt8((destination >> 16) & 0xff)
+  pseudo[6] = UInt8((destination >> 8) & 0xff)
+  pseudo[7] = UInt8(destination & 0xff)
+  pseudo[9] = 6
+  pseudo[10] = UInt8(segment.count >> 8)
+  pseudo[11] = UInt8(segment.count & 0xff)
+  let sum = checksumBytes(checksumBytes(0, pseudo), segment)
+  let checksum = UInt16(~sum & 0xffff)
+  return checksum == 0 ? 0xffff : checksum
+}
+
+private func peerTCPFrame(
+  sequence: UInt32, acknowledgement: UInt32, flags: UInt8, payload: [UInt8] = [],
+  options: [UInt8] = []
+) -> [UInt8] {
+  var tcp = [UInt8](repeating: 0, count: 20 + options.count + payload.count)
+  tcp[0] = UInt8(endpointPeerPort >> 8)
+  tcp[1] = UInt8(endpointPeerPort & 0xff)
+  tcp[2] = UInt8(endpointPort >> 8)
+  tcp[3] = UInt8(endpointPort & 0xff)
+  tcp[4] = UInt8(sequence >> 24)
+  tcp[5] = UInt8((sequence >> 16) & 0xff)
+  tcp[6] = UInt8((sequence >> 8) & 0xff)
+  tcp[7] = UInt8(sequence & 0xff)
+  tcp[8] = UInt8(acknowledgement >> 24)
+  tcp[9] = UInt8((acknowledgement >> 16) & 0xff)
+  tcp[10] = UInt8((acknowledgement >> 8) & 0xff)
+  tcp[11] = UInt8(acknowledgement & 0xff)
+  tcp[12] = UInt8(((20 + options.count) / 4) << 4)
+  tcp[13] = flags
+  tcp[14] = 16
+  tcp[15] = 0
+  for index in 0..<options.count { tcp[20 + index] = options[index] }
+  for index in 0..<payload.count { tcp[20 + options.count + index] = payload[index] }
+  let sum = tcpChecksum(source: endpointPeerIP, destination: endpointLocalIP, segment: tcp)
+  tcp[16] = UInt8(sum >> 8)
+  tcp[17] = UInt8(sum & 0xff)
+
+  var frame = [UInt8](repeating: 0, count: 14 + 20 + tcp.count)
+  writeDebugEthernetHeader(
+    destination: endpointLocalMAC, source: endpointPeerMAC, etherType: DebugEtherType.ipv4
+  ) { frame[Int($0)] = $1 }
+  for index in 0..<tcp.count { frame[34 + index] = tcp[index] }
+  #expect(
+    writeDebugIPv4Header(
+      source: endpointPeerIP, destination: endpointLocalIP, proto: 6,
+      identification: 0x2000, timeToLive: 64, payloadBytes: UInt64(tcp.count)
+    ) { frame[Int($0) + 14] = $1 })
+  return frame
+}
+
+private func parseEndpointFrame(_ frame: [UInt8])
+  -> (ethernet: DebugEthernetFrame, ipv4: DebugIPv4Packet, tcp: DebugTCPSegment, payloadOffset: Int)?
+{
+  guard let ethernet = parseDebugEthernetFrame(length: UInt64(frame.count), byte: { frame[Int($0)] }),
+    ethernet.etherType == DebugEtherType.ipv4,
+    let ipv4 = parseDebugIPv4Packet(length: ethernet.payloadBytes, byte: {
+      frame[Int($0 + ethernet.payloadOffset)]
+    }),
+    let tcp = parseDebugTCPSegment(
+      length: ipv4.payloadBytes, source: ipv4.source, destination: ipv4.destination,
+      byte: { frame[Int($0 + ethernet.payloadOffset + ipv4.payloadOffset)] })
+  else { return nil }
+  return (ethernet, ipv4, tcp, Int(ethernet.payloadOffset + ipv4.payloadOffset + tcp.payloadOffset))
+}
+
+
+private func arpRequestFrame() -> [UInt8] {
+  var frame = [UInt8](repeating: 0, count: 60)
+  writeDebugEthernetHeader(
+    destination: 0xffff_ffff_ffff, source: endpointPeerMAC, etherType: DebugEtherType.arp
+  ) { frame[Int($0)] = $1 }
+  writeDebugArpPacket(
+    operation: .request, senderMAC: endpointPeerMAC, senderIPv4: endpointPeerIP,
+    targetMAC: 0, targetIPv4: endpointLocalIP
+  ) { frame[Int($0) + 14] = $1 }
+  return frame
+}
+
+
+private func endpointRSPPacket(_ text: String) -> [UInt8] {
+  let payload = Array(text.utf8)
+  var sum: UInt8 = 0
+  for byte in payload { sum = sum &+ byte }
+  let digits = Array("0123456789abcdef".utf8)
+  return [36] + payload + [35, digits[Int(sum >> 4)], digits[Int(sum & 15)]]
+}
+
+private final class EndpointTransportBox {
+  var transport = DebugTransport()
+  var scratch = [UInt8](repeating: 0, count: 4096)
+  var registers: [UInt8] = [0xab, 0xcd]
+  var stops = 0
+  var resumes = 0
+
+  func connect() -> Bool {
+    transport.connect(
+      verifiedDebug: true, exclusiveTransport: true,
+      stopAll: {
+        self.stops += 1
+        return true
+      })
+  }
+
+  func receive(_ byte: UInt8) -> [UInt8] {
+    var output: [UInt8] = []
+    _ = transport.receive(
+      byte,
+      savePacketByte: { index, value in self.scratch[Int(index)] = value },
+      packetByte: { self.scratch[Int($0)] },
+      registerBytes: UInt64(self.registers.count),
+      getRegisterByte: { self.registers[Int($0)] },
+      setRegisterByte: { index, value in
+        self.registers[Int(index)] = value
+        return true
+      },
+      readMemory: { _ in nil },
+      writeMemory: { _, _ in false },
+      continueAll: { true },
+      stepAll: { true },
+      resumeAll: { self.resumes += 1 },
+      send: { output.append($0) })
+    return output
+  }
+}
+
+private final class EndpointHarness {
+  var endpoint = DebugNetworkEndpoint(
+    configuration: DebugNetworkConfiguration(
+      localMAC: endpointLocalMAC, localIPv4: endpointLocalIP, port: endpointPort,
+      initialSequence: 5000, retransmitNanoseconds: 200))
+  var stream = DebugNetworkStreamBuffer()
+  var emitted: [[UInt8]] = []
+  var received: [UInt8] = []
+  var connects = 0
+  var disconnects = 0
+  var connectAllowed = true
+  var onConnect: (() -> Bool)?
+  var reply: (UInt8) -> [UInt8] = { _ in [] }
+
+  func emit(_ length: UInt64, _ byte: (UInt64) -> UInt8) {
+    var frame = [UInt8](repeating: 0, count: Int(length))
+    for index in 0..<Int(length) { frame[index] = byte(UInt64(index)) }
+    emitted.append(frame)
+  }
+
+  func receive(_ frame: [UInt8], now: UInt64 = 0) {
+    endpoint.receiveFrame(
+      length: UInt64(frame.count), byte: { frame[Int($0)] }, now: now, stream: &stream,
+      connect: {
+        self.connects += 1
+        return self.onConnect?() ?? self.connectAllowed
+      },
+      disconnect: { self.disconnects += 1 },
+      receiveByte: { byte, output in
+        self.received.append(byte)
+        for byte in self.reply(byte) { output.write(byte) }
+      },
+      emitFrame: emit)
+  }
+
+  func poll(now: UInt64) {
+    endpoint.poll(now: now, stream: &stream, disconnect: { self.disconnects += 1 }, emitFrame: emit)
+  }
+
+  func close(now: UInt64 = 0) {
+    endpoint.close(now: now, stream: &stream, emitFrame: emit)
+  }
+
+  func handshake() {
+    receive(peerTCPFrame(sequence: 1000, acknowledgement: 0, flags: DebugTCPFlag.syn))
+    receive(peerTCPFrame(sequence: 1001, acknowledgement: 5001, flags: DebugTCPFlag.ack))
+  }
+}
+
+@Test
+func networkEndpointHandshakeDeliversStreamAndStopsAtOutputAcknowledgement() {
+  let harness = EndpointHarness()
+  harness.receive(peerTCPFrame(sequence: 1000, acknowledgement: 0, flags: DebugTCPFlag.syn))
+  #expect(harness.endpoint.phase == .synReceived)
+  #expect(harness.emitted.count == 1)
+  guard let synack = parseEndpointFrame(harness.emitted[0]) else {
+    Issue.record("SYN+ACK did not parse")
+    return
+  }
+  #expect(synack.tcp.flags & (DebugTCPFlag.syn | DebugTCPFlag.ack) == DebugTCPFlag.syn | DebugTCPFlag.ack)
+  #expect(synack.tcp.sequence == 5000)
+  #expect(synack.tcp.acknowledgement == 1001)
+  #expect(harness.connects == 0)
+
+  harness.receive(peerTCPFrame(sequence: 1001, acknowledgement: 5001, flags: DebugTCPFlag.ack))
+  #expect(harness.endpoint.phase == .established)
+  #expect(harness.connects == 1)
+
+  harness.reply = { byte in byte == 97 ? [120, 121] : [] }
+  let emittedBeforeInput = harness.emitted.count
+  harness.receive(
+    peerTCPFrame(
+      sequence: 1001, acknowledgement: 5001, flags: DebugTCPFlag.psh | DebugTCPFlag.ack,
+      payload: [97, 98]))
+  #expect(harness.received == [97, 98])
+  #expect(harness.emitted.count == emittedBeforeInput + 1)
+  guard let data = parseEndpointFrame(harness.emitted.last ?? []) else {
+    Issue.record("data reply did not parse")
+    return
+  }
+  #expect(data.tcp.sequence == 5001)
+  #expect(data.tcp.acknowledgement == 1003)
+  #expect(data.tcp.payloadBytes == 2)
+  #expect(harness.emitted.last?[data.payloadOffset] == 120)
+  #expect(harness.emitted.last?[data.payloadOffset + 1] == 121)
+  let outputInFlight = harness.endpoint.outputInFlight
+  #expect(outputInFlight)
+
+  let framesBeforeAck = harness.emitted.count
+  harness.receive(peerTCPFrame(sequence: 1003, acknowledgement: 5003, flags: DebugTCPFlag.ack))
+  let outputAcknowledged = !harness.endpoint.outputInFlight
+  #expect(outputAcknowledged)
+  #expect(harness.emitted.count == framesBeforeAck)
+}
+
+@Test
+func networkEndpointAcknowledgesOnlyInOrderInputOnce() {
+  let harness = EndpointHarness()
+  harness.handshake()
+  harness.emitted.removeAll()
+
+  harness.receive(
+    peerTCPFrame(
+      sequence: 1002, acknowledgement: 5001, flags: DebugTCPFlag.psh | DebugTCPFlag.ack,
+      payload: [99]))
+  #expect(harness.received.isEmpty)
+  #expect(harness.emitted.count == 1)
+  guard let duplicateAck = parseEndpointFrame(harness.emitted[0]) else {
+    Issue.record("duplicate ACK did not parse")
+    return
+  }
+  #expect(duplicateAck.tcp.acknowledgement == 1001)
+  #expect(duplicateAck.tcp.payloadBytes == 0)
+
+  harness.receive(
+    peerTCPFrame(
+      sequence: 1001, acknowledgement: 5001, flags: DebugTCPFlag.psh | DebugTCPFlag.ack,
+      payload: [97]))
+  harness.receive(
+    peerTCPFrame(
+      sequence: 1001, acknowledgement: 5001, flags: DebugTCPFlag.psh | DebugTCPFlag.ack,
+      payload: [97]))
+  #expect(harness.received == [97])
+  guard let ack = parseEndpointFrame(harness.emitted.last ?? []) else {
+    Issue.record("in-order ACK did not parse")
+    return
+  }
+  #expect(ack.tcp.acknowledgement == 1002)
+}
+
+@Test
+func networkEndpointRetransmitsTheSameSegmentAndThenResetsSilence() {
+  let harness = EndpointHarness()
+  harness.handshake()
+  harness.emitted.removeAll()
+  harness.reply = { _ in [1, 2, 3, 4] }
+  harness.receive(
+    peerTCPFrame(
+      sequence: 1001, acknowledgement: 5001, flags: DebugTCPFlag.psh | DebugTCPFlag.ack,
+      payload: [65]))
+  #expect(harness.emitted.count == 1)
+  let original = harness.emitted.last ?? []
+
+  harness.poll(now: 199)
+  #expect(harness.emitted.count == 1)
+  harness.poll(now: 200)
+  #expect(harness.emitted.count == 2)
+  #expect(harness.emitted.last == original)
+
+  for retry in 1...8 {
+    harness.poll(now: 200 + UInt64(retry + 1) * 200)
+  }
+  #expect(harness.endpoint.phase == .listen)
+  #expect(harness.disconnects == 1)
+  // The data frame, exactly eight unchanged retransmissions, and the reset.
+  #expect(harness.emitted.count == 10)
+  for index in 0..<9 { #expect(harness.emitted[index] == original) }
+  if let reset = parseEndpointFrame(harness.emitted[9]) {
+    #expect(reset.tcp.flags & DebugTCPFlag.rst != 0)
+  } else {
+    Issue.record("retry-exhaustion reset did not parse")
+  }
+}
+
+@Test
+func networkEndpointFinDrainsOutputBeforeCloseAndReturnsToListen() {
+  let harness = EndpointHarness()
+  harness.handshake()
+  harness.emitted.removeAll()
+
+  harness.receive(
+    peerTCPFrame(
+      sequence: 1001, acknowledgement: 5001, flags: DebugTCPFlag.fin | DebugTCPFlag.ack))
+  #expect(harness.disconnects == 1)
+  #expect(harness.endpoint.phase == .lastAck)
+  #expect(harness.emitted.count == 1)
+  guard let fin = parseEndpointFrame(harness.emitted[0]) else {
+    Issue.record("FIN did not parse")
+    return
+  }
+  #expect(fin.tcp.flags & (DebugTCPFlag.fin | DebugTCPFlag.ack) == DebugTCPFlag.fin | DebugTCPFlag.ack)
+  #expect(fin.tcp.sequence == 5001)
+  #expect(fin.tcp.acknowledgement == 1002)
+
+  harness.receive(peerTCPFrame(sequence: 1002, acknowledgement: 5002, flags: DebugTCPFlag.ack))
+  #expect(harness.endpoint.phase == .listen)
+  #expect(harness.disconnects == 1)
+}
+
+@Test
+func networkEndpointHonoursNegotiatedSizeAndRefusesUnnegotiatedOptions() {
+  let harness = EndpointHarness()
+  // MSS 300, then NOP, window scale, timestamp and SACK offers. Offers are
+  // not agreements: only MSS constrains this endpoint's sender.
+  let synOptions: [UInt8] = [
+    2, 4, 1, 44,
+    1, 3, 3, 7,
+    8, 10, 0, 0, 0, 1, 0, 0, 0, 1,
+    4, 2, 0, 0, 0, 0,
+  ]
+  harness.receive(
+    peerTCPFrame(sequence: 1000, acknowledgement: 0, flags: DebugTCPFlag.syn, options: synOptions))
+  harness.receive(peerTCPFrame(sequence: 1001, acknowledgement: 5001, flags: DebugTCPFlag.ack))
+  #expect(harness.endpoint.phase == .established)
+
+  harness.reply = { _ in [UInt8](repeating: 77, count: 500) }
+  harness.receive(
+    peerTCPFrame(
+      sequence: 1001, acknowledgement: 5001, flags: DebugTCPFlag.psh | DebugTCPFlag.ack,
+      payload: [65]))
+  guard let data = parseEndpointFrame(harness.emitted.last ?? []) else {
+    Issue.record("MSS-limited reply did not parse")
+    return
+  }
+  #expect(data.tcp.payloadBytes == 300)
+
+  // Timestamp was not negotiated. A segment using it is refused before its
+  // payload reaches the debugger byte pump.
+  harness.emitted.removeAll()
+  let timestamped: [UInt8] = [8, 10, 0, 0, 0, 1, 0, 0, 0, 2, 1, 1]
+  harness.receive(
+    peerTCPFrame(
+      sequence: 1002, acknowledgement: 5001, flags: DebugTCPFlag.psh | DebugTCPFlag.ack,
+      payload: [66], options: timestamped))
+  #expect(harness.received == [65])
+  #expect(harness.emitted.isEmpty)
+}
+
+@Test
+func networkEndpointOutputOverflowResetsRatherThanTruncatesAReply() {
+  let harness = EndpointHarness()
+  harness.handshake()
+  harness.emitted.removeAll()
+  harness.reply = { _ in [UInt8](repeating: 88, count: 8193) }
+  harness.receive(
+    peerTCPFrame(
+      sequence: 1001, acknowledgement: 5001, flags: DebugTCPFlag.psh | DebugTCPFlag.ack,
+      payload: [65]))
+  #expect(harness.endpoint.phase == .listen)
+  #expect(harness.disconnects == 1)
+  #expect(harness.stream.count == 0)
+  guard let reset = parseEndpointFrame(harness.emitted.last ?? []) else {
+    Issue.record("reset did not parse")
+    return
+  }
+  #expect(reset.tcp.flags & DebugTCPFlag.rst != 0)
+}
+
+@Test
+func networkStreamBufferStaysLinearWhenFullAndErasesConsumedOutput() {
+  var buffer = DebugNetworkStreamBuffer()
+  for index in 0..<Int(DebugNetworkStreamBuffer.capacity) {
+    buffer.write(UInt8(index & 0xff))
+  }
+  #expect(buffer.count == DebugNetworkStreamBuffer.capacity)
+  buffer.write(99)
+  let overflowed = buffer.overflowed
+  #expect(overflowed)
+  buffer.dropFirst(DebugNetworkStreamBuffer.capacity - 16)
+  #expect(buffer.count == 16)
+  for index in 0..<16 {
+    #expect(buffer.byte(UInt64(index)) == UInt8((Int(DebugNetworkStreamBuffer.capacity) - 16 + index) & 0xff))
+  }
+  buffer.removeAll()
+  #expect(buffer.count == 0)
+  let clearedOverflow = !buffer.overflowed
+  #expect(clearedOverflow)
+  #expect(buffer.byte(0) == 0)
+}
+
+
+@Test
+func networkEndpointAnswersArpForItsAddressWithoutTouchingTcpState() {
+  let harness = EndpointHarness()
+  harness.receive(arpRequestFrame())
+  #expect(harness.endpoint.phase == .listen)
+  #expect(harness.emitted.count == 1)
+  let frame = harness.emitted[0]
+  #expect(frame.count == 60)
+  guard let ethernet = parseDebugEthernetFrame(length: UInt64(frame.count), byte: { frame[Int($0)] }),
+    ethernet.etherType == DebugEtherType.arp,
+    let arp = parseDebugArpPacket(length: ethernet.payloadBytes, byte: {
+      frame[Int($0 + ethernet.payloadOffset)]
+    })
+  else {
+    Issue.record("ARP reply did not parse")
+    return
+  }
+  #expect(ethernet.destination == endpointPeerMAC)
+  #expect(arp.operation == .reply)
+  #expect(arp.senderMAC == endpointLocalMAC)
+  #expect(arp.senderIPv4 == endpointLocalIP)
+  #expect(arp.targetMAC == endpointPeerMAC)
+  #expect(arp.targetIPv4 == endpointPeerIP)
+}
+
+@Test
+func networkEndpointRefusesMalformedMssAndResetDropsUndeliveredOutputSilently() {
+  let malformed = EndpointHarness()
+  malformed.receive(
+    peerTCPFrame(sequence: 1000, acknowledgement: 0, flags: DebugTCPFlag.syn, options: [2, 3, 1, 0]))
+  #expect(malformed.endpoint.phase == .listen)
+  #expect(malformed.emitted.isEmpty)
+
+  let harness = EndpointHarness()
+  harness.handshake()
+  harness.emitted.removeAll()
+  // The first 536 bytes go in flight; the rest remains queued behind the
+  // stop-and-wait window when the peer reset arrives.
+  harness.reply = { _ in [UInt8](repeating: 65, count: 1_000) }
+  harness.receive(
+    peerTCPFrame(
+      sequence: 1001, acknowledgement: 5001, flags: DebugTCPFlag.psh | DebugTCPFlag.ack,
+      payload: [66]))
+  #expect(harness.stream.count == 464)
+  let framesBeforeReset = harness.emitted.count
+  harness.receive(
+    peerTCPFrame(sequence: 1002, acknowledgement: 5001, flags: DebugTCPFlag.rst | DebugTCPFlag.ack))
+  #expect(harness.endpoint.phase == .listen)
+  #expect(harness.disconnects == 1)
+  #expect(harness.stream.count == 0)
+  #expect(harness.emitted.count == framesBeforeReset)
+}
+
+@Test
+func networkEndpointCostPerAcceptedByteDoesNotGrowWithStreamHistory() {
+  let harness = EndpointHarness()
+  harness.handshake()
+  harness.emitted.removeAll()
+  let payload = [UInt8](repeating: 97, count: 1_000)
+  let batchCount = 16
+  let batchSegments = 32
+  var frames: [[UInt8]] = []
+  var sequence: UInt32 = 1001
+  for _ in 0..<(batchCount * batchSegments) {
+    frames.append(
+      peerTCPFrame(
+        sequence: sequence, acknowledgement: 5001,
+        flags: DebugTCPFlag.psh | DebugTCPFlag.ack, payload: payload))
+    sequence &+= UInt32(payload.count)
+  }
+
+  var batches: [UInt64] = []
+  for batch in 0..<batchCount {
+    let start = endpointNanoseconds()
+    for index in 0..<batchSegments {
+      harness.receive(frames[batch * batchSegments + index], now: UInt64(batch * batchSegments + index))
+    }
+    batches.append(endpointNanoseconds() - start)
+  }
+  #expect(harness.received.count == batchCount * batchSegments * payload.count)
+  #expect(harness.emitted.count == batchCount * batchSegments)
+  let batchBytes = UInt64(batchSegments * payload.count)
+  let early = batches.prefix(4).reduce(0, +) / 4
+  let late = batches.suffix(4).reduce(0, +) / 4
+  print(
+    "network endpoint accepted-stream benchmark: early \(batchBytes * 1_000_000_000 / max(early, 1)) byte/s, "
+      + "late \(batchBytes * 1_000_000_000 / max(late, 1)) byte/s after "
+      + "\(batchCount * batchSegments * payload.count) bytes")
+  // Generous against a shared machine. A sequence-history scan or retransmit
+  // queue would make the late batches cost more per byte as history grows.
+  #expect(late < early * 4)
+}
+
+
+@Test
+func networkEndpointCarriesTheVerifiedDebugTransportByteStream() {
+  let box = EndpointTransportBox()
+  let harness = EndpointHarness()
+  harness.onConnect = { box.connect() }
+  harness.reply = { byte in box.receive(byte) }
+  harness.handshake()
+  #expect(box.stops == 1)
+  let transportConnected = box.transport.connected
+  #expect(transportConnected)
+  harness.emitted.removeAll()
+
+  harness.receive(
+    peerTCPFrame(
+      sequence: 1001, acknowledgement: 5001, flags: DebugTCPFlag.psh | DebugTCPFlag.ack,
+      payload: endpointRSPPacket("?")))
+  guard let frame = harness.emitted.last, let data = parseEndpointFrame(frame) else {
+    Issue.record("transport reply did not parse")
+    return
+  }
+  var reply: [UInt8] = []
+  for index in 0..<Int(data.tcp.payloadBytes) { reply.append(frame[data.payloadOffset + index]) }
+  #expect(reply.first == 43)
+  #expect(reply.count >= 5)
+  if reply.count >= 5 {
+    #expect(reply[1] == 36)
+    #expect(reply[reply.count - 3] == 35)
+    #expect(String(decoding: reply[2..<(reply.count - 3)], as: UTF8.self) == "S05")
+  }
+}
+
+
+@Test
+func networkEndpointCloseFinishesQueuedBytesBeforeFin() {
+  let harness = EndpointHarness()
+  harness.handshake()
+  harness.emitted.removeAll()
+  harness.reply = { _ in [UInt8](repeating: 90, count: 1_000) }
+  harness.receive(
+    peerTCPFrame(
+      sequence: 1001, acknowledgement: 5001, flags: DebugTCPFlag.psh | DebugTCPFlag.ack,
+      payload: [65]))
+  harness.receive(
+    peerTCPFrame(
+      sequence: 1002, acknowledgement: 5001, flags: DebugTCPFlag.fin | DebugTCPFlag.ack))
+  #expect(harness.disconnects == 1)
+  #expect(harness.endpoint.phase == .closeWait)
+  #expect(harness.emitted.count == 2)
+  guard let data1 = parseEndpointFrame(harness.emitted[0]),
+    let acknowledgement = parseEndpointFrame(harness.emitted[1])
+  else {
+    Issue.record("data or intermediate acknowledgement did not parse")
+    return
+  }
+  #expect(data1.tcp.payloadBytes == 536)
+  #expect(acknowledgement.tcp.payloadBytes == 0)
+  #expect(acknowledgement.tcp.flags & DebugTCPFlag.fin == 0)
+  #expect(acknowledgement.tcp.acknowledgement == 1003)
+
+  harness.receive(peerTCPFrame(sequence: 1003, acknowledgement: 5537, flags: DebugTCPFlag.ack))
+  #expect(harness.endpoint.phase == .closeWait)
+  #expect(harness.emitted.count == 3)
+  guard let data2 = parseEndpointFrame(harness.emitted[2]) else {
+    Issue.record("drained data did not parse")
+    return
+  }
+  #expect(data2.tcp.payloadBytes == 464)
+  #expect(data2.tcp.acknowledgement == 1003)
+
+  harness.receive(peerTCPFrame(sequence: 1003, acknowledgement: 6001, flags: DebugTCPFlag.ack))
+  #expect(harness.endpoint.phase == .lastAck)
+  #expect(harness.emitted.count == 4)
+  guard let fin = parseEndpointFrame(harness.emitted[3]) else {
+    Issue.record("closing FIN did not parse")
+    return
+  }
+  #expect(fin.tcp.flags & DebugTCPFlag.fin != 0)
+  #expect(fin.tcp.sequence == 6001)
+  #expect(fin.tcp.acknowledgement == 1003)
+
+  harness.receive(peerTCPFrame(sequence: 1003, acknowledgement: 6002, flags: DebugTCPFlag.ack))
+  #expect(harness.endpoint.phase == .listen)
+  #expect(harness.disconnects == 1)
+}
+
+@Test
+func networkEndpointActiveCloseUsesOneTrackedFin() {
+  let harness = EndpointHarness()
+  harness.handshake()
+  harness.emitted.removeAll()
+  harness.close()
+  #expect(harness.endpoint.phase == .lastAck)
+  #expect(harness.emitted.count == 1)
+  guard let fin = parseEndpointFrame(harness.emitted[0]) else {
+    Issue.record("active-close FIN did not parse")
+    return
+  }
+  #expect(fin.tcp.flags & (DebugTCPFlag.fin | DebugTCPFlag.ack) == DebugTCPFlag.fin | DebugTCPFlag.ack)
+  #expect(fin.tcp.sequence == 5001)
+  harness.receive(peerTCPFrame(sequence: 1001, acknowledgement: 5002, flags: DebugTCPFlag.ack))
+  #expect(harness.endpoint.phase == .listen)
+}
+
+@Test
+func networkEndpointReportsPeerCloseOnlyOnceWhenResetFollowsFin() {
+  let harness = EndpointHarness()
+  harness.handshake()
+  harness.receive(
+    peerTCPFrame(
+      sequence: 1001, acknowledgement: 5001, flags: DebugTCPFlag.fin | DebugTCPFlag.ack))
+  #expect(harness.disconnects == 1)
+  harness.receive(
+    peerTCPFrame(sequence: 1002, acknowledgement: 5001, flags: DebugTCPFlag.rst | DebugTCPFlag.ack))
+  #expect(harness.endpoint.phase == .listen)
+  #expect(harness.disconnects == 1)
+}

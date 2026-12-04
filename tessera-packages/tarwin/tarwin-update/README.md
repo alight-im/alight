@@ -21,6 +21,7 @@ is a generic protocol.
 | `Sources/TarwinUpdate/DownloadStore.swift` | §29.1: `JournaledTrainDownloadStore`, a power-cut-safe `TrainDownloadStore` over byte storage (UP-054). Staged bytes are copied to the backing and flushed before the record; the record alternates between two block-separated generationed, digested slots, and removal is a generationed tombstone, so a torn newest write leaves the previous record usable. |
 | `Sources/TarwinUpdate/HttpTrainSource.swift` | §29.1: a train published by an HTTP/1.1 server as a `TrainTransport`: one range request for each read over a `TrainConnection` the update service supplies, on a kept connection, resumable at any offset (UP-040); the delta from the root the slot holds is under `FROM-<root>/` (UP-043). |
 | `Sources/TarwinUpdateNet` | §29.1: `EndpointTrainConnection`, the update service's `TrainConnection` over a LibTessera TCP endpoint and a private completion port, blocking exactly until each asynchronous endpoint operation completes so caller memory is never copied or released early (UP-056). |
+| `Sources/TarwinUpdateFiles` | §29.1: `FileTrainDownloadBacking`, the byte storage of `JournaledTrainDownloadStore` over one LibTessera File handle and a private completion port: exact positional transfers, an `.all` durability flush, and no copying or early release of caller memory while the kernel operation runs (UP-062). |
 | `Sources/TarwinUpdate/UpdatePath.swift` | Choice between live activation, soft reboot and full reboot. |
 | `Sources/TarwinUpdateDigest` | SHA-256 and the 256-bit digest value (`Digest.swift`), and §29.2's digest of a system-call table (`CallTable.swift`). `TarwinUpdate` re-exports the module. |
 | `Plugins/CallTableDigest` | §29.2: the build step that generates `runningSystemCallTable`, the digest of this train's table, in every build of `TarwinUpdate` (UP-037). |
@@ -54,7 +55,8 @@ Integration points with other kernel packages are the protocols in
 `TrainInstall.swift`, `LiveActivation.swift`, `SoftReboot.swift`,
 `UpdateService.swift` (`TrainTransport`) and `TarwinUpdateLive`
 (`SystemServiceManager`). `TarwinUpdateNet` implements `TrainConnection` over
-LibTessera stream endpoints.
+LibTessera stream endpoints; `TarwinUpdateFiles` implements the download store's
+byte backing over a LibTessera file.
 `UpdateMeasurements` satisfies `SoftRebootPlatform.extendPCR12` and the measure
 step of `LiveActivationPlatform.mountMeasured` (TRFS's system mount) over
 TarwinBoot's `TpmPort`; slot state uses TarwinBoot's `ProtectedSlotStore`.

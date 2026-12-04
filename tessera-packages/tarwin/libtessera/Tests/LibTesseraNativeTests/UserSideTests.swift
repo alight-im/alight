@@ -165,6 +165,46 @@ import Testing
     }
   }
   #expect(listed == ["tessera.namespace", "tessera.debug needs tessera.debug.attach"])
+
+  // A service name is a wire String: Unicode is valid, malformed UTF-8 is
+  // refused before a request is written or a reply is lent to the caller.
+  let unicodeName = bytes("tessera.ünïcode")
+  let unicodeLength = try request.withUnsafeMutableBytes { raw in
+    try unicodeName.withUnsafeBytes {
+      try SystemProtocol.encodeConnectService(name: $0, into: raw)
+    }
+  }
+  try request.withUnsafeBytes { raw in
+    var d = try MessageDecoder(bytes: UnsafeRawBufferPointer(rebasing: raw[..<unicodeLength]))
+    #expect(string(try d.getString()) == "tessera.ünïcode")
+  }
+  let malformedName: [UInt8] = [0xED, 0xA0, 0x80]
+  refused {
+    try malformedName.withUnsafeBytes { name in
+      try request.withUnsafeMutableBytes { raw in
+        _ = try SystemProtocol.encodeConnectService(name: name, into: raw)
+      }
+    }
+  }
+  var malformedReply = [UInt8](repeating: 0, count: 128)
+  let malformedReplyLength = try malformedReply.withUnsafeMutableBytes { raw in
+    var e = MessageEncoder(
+      bytes: raw,
+      header: MessageHeader(
+        transactionId: 3, ordinal: SystemProtocol.listServices, flags: [.response],
+        version: SystemProtocol.version))
+    e.beginVector(count: 1)
+    malformedName.withUnsafeBytes { e.put(bytes: $0) }
+    e.putPresence(false)
+    return try e.finish()
+  }
+  refused {
+    try malformedReply.withUnsafeBytes { raw in
+      try SystemProtocol.listServicesReply(
+        bytes: UnsafeRawBufferPointer(rebasing: raw[..<malformedReplyLength]), transactionId: 3
+      ) { _, _ in }
+    }
+  }
 }
 
 @Test func systemEventsDecodeByOrdinal() throws {
@@ -227,6 +267,27 @@ import Testing
     }
     #expect(string(path) == "Volumes/Card")
   }
+  let locale = try event("localeChanged") { e in
+    bytes("français").withUnsafeBytes { e.put(bytes: $0) }
+  }
+  guard case .localeChanged(let localeName) = try decode(locale) else {
+    Issue.record("localeChanged decoded wrongly")
+    return
+  }
+  #expect(string(localeName) == "français")
+  // The same String rule applies to event text: the surrogate sequence is
+  // opaque Bytes, never a path or locale.
+  let malformedText: [UInt8] = [0xED, 0xA0, 0x80]
+  let badVolume = try event("volumeChanged") { e in
+    e.put(true)
+    malformedText.withUnsafeBytes { e.put(bytes: $0) }
+  }
+  refused { _ = try decode(badVolume) }
+  let badLocale = try event("localeChanged") { e in
+    malformedText.withUnsafeBytes { e.put(bytes: $0) }
+  }
+  refused { _ = try decode(badLocale) }
+
   // An event from a newer system is reported, not refused; a request
   // dressed as an event source is refused.
   let future = try event("somethingNew") { e in e.put(UInt64(1)) }

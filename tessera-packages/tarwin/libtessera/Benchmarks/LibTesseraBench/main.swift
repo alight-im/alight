@@ -362,6 +362,46 @@ for count in [16, 1024] {
   precondition(decodedGrants != 0)
 }
 
+// System service discovery is a wire-format vector of String fields. Its
+// strict text validation stays linear in the bytes the reply actually carries.
+for count in [16, 1024] {
+  var reply = [UInt8](repeating: 0, count: count * 64 + 128)
+  let length = reply.withUnsafeMutableBytes { raw -> Int in
+    var e = MessageEncoder(
+      bytes: raw,
+      header: MessageHeader(
+        transactionId: 7, ordinal: SystemProtocol.listServices, flags: [.response],
+        version: SystemProtocol.version))
+    e.beginVector(count: count)
+    for index in 0..<count {
+      let name = Array("tessera.service.\(index + 1_000_000)".utf8)
+      name.withUnsafeBytes { e.put(bytes: $0) }
+      if index % 4 == 0 {
+        e.putPresence(true)
+        let entitlement = Array("tessera.service.use".utf8)
+        entitlement.withUnsafeBytes { e.put(bytes: $0) }
+      } else {
+        e.putPresence(false)
+      }
+    }
+    return (try? e.finish()) ?? 0
+  }
+  precondition(length > MessageHeader.byteCount)
+  var decodedServices = 0
+  measure(
+    "System service list decode, \(count)", iterations: count == 16 ? 100_000 : 1_000
+  ) { _ in
+    try? reply.withUnsafeBytes { raw in
+      try SystemProtocol.listServicesReply(
+        bytes: UnsafeRawBufferPointer(rebasing: raw[..<length]), transactionId: 7
+      ) { name, entitlement in
+        decodedServices &+= name.count + (entitlement?.count ?? 0)
+      }
+    }
+  }
+  precondition(decodedServices != 0)
+}
+
 // Entitlement lookup up to the largest set one message-sized page holds: the cost grows
 // with the logarithm of the count.
 for count in [16, 128, 1024] {
