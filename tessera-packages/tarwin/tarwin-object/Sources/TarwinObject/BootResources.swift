@@ -38,7 +38,8 @@ public enum BootResources {
     case 6: return .probe
     case 7: return .security
     case 8: return .network
-    default: return .hypervisor
+    case 9: return .hypervisor
+    default: preconditionFailure("boot resource index outside the fixed population")
     }
   }
 
@@ -78,7 +79,7 @@ public enum BootResources {
   // kernel's one monotonic identity source.
   @_semantics("tarwin.context.any")
   @discardableResult
-  public static func create(
+  @unsafe public static func create(
     into storage: UnsafeMutableBufferPointer<ObjectHeader>,
     source: borrowing KoidSource,
     ownerJob: UInt64,
