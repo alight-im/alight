@@ -176,6 +176,10 @@ private struct PowerServiceTestContext: PowerServiceContext {
     model.record(TarwinCall.powerShutdown, [resource, kind == .powerOff ? 0 : 1])
     return .done(first: 3, second: 0)
   }
+  mutating func sleep(resource: UInt64, mode: SleepMode) -> PowerServiceOutcome {
+    model.record(TarwinCall.powerSleep, [resource, mode == .suspendToIdle ? 0 : 1])
+    return .done(first: 0, second: 0)
+  }
 
   mutating func energyAccounts(resource: UInt64, cursor: UInt64, address: UInt64, bytes: UInt64)
     -> PowerServiceOutcome
