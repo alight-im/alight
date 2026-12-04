@@ -19861,6 +19861,17 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   kernel composition publishes that page to processes. The section's
   unknown-generation and attacker-model gaps stand.
 
+- LT-055 adds the user side of the power service's train-private resource
+  calls (PW-110 through PW-116): wake-lock and wake-source pages, thermal-zone
+  registration/sample/removal/state, polling grants, frequency ceilings,
+  network wake patterns, process-energy accounts and synchronous shutdown
+  initiation, in `libtessera/Sources/LibTesseraNative/PowerService.swift`.
+  `PowerServiceKernelTests` runs every method through the production
+  `PowerServiceCalls` decoder on aarch64, x64 and rv64 argument passing.
+  **Gaps:** host evidence only; no power service process or kernel composition
+  consumes this surface, the sleep operation still has no number, and the
+  composition gaps of PW-110 through PW-116 stand.
+
 ### §32 Limits — Partial
 
 - Enforced in source: handles (`tarwin-object/Sources/TarwinObject/Handle.swift:2`),
