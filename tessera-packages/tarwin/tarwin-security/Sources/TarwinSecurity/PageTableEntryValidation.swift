@@ -101,7 +101,7 @@ private func decodeAArch64(_ word: UInt64, _ depth: UInt8) -> DecodedPageTableEn
     PageTableLeaf(
       physicalAddress: word & addressMask & ~(byteCount - 1), byteCount: byteCount,
       writable: !readOnly, userAccessible: userAccess,
-      userExecutable: !bit(word, 54), kernelExecutable: !bit(word, 53)))
+      userExecutable: userAccess && !bit(word, 54), kernelExecutable: !bit(word, 53)))
 }
 
 /// x64 four- and five-level paging entry. Depth 0 is the page table, 1 the

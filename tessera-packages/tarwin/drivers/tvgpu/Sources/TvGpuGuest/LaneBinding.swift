@@ -1,0 +1,127 @@
+import Synchronization
+
+/// Binding of one accepted `tessera.tvgpu` lane to the memory of its hosting
+/// machine (MosaicDisplay.md, "Device interface 1"). The register file has
+/// already validated the wire request atomically; this boundary resolves the
+/// resulting guest-physical spans into the exact bytes the portable device
+/// lane executes against. Nothing here trusts shared-memory bytes for
+/// geometry, identity or ownership.
+///
+/// The memory resolver is trusted machine composition: given a guest-physical
+/// base and byte count it either answers exactly that span as device-visible
+/// memory or nil. Returning a larger allocation is not accepted silently,
+/// since an exact span is part of the negotiation and registration contract.
+public enum TvGpuDeviceLaneBinding {
+  private static func overlaps(_ first: UnsafeRawBufferPointer, _ second: UnsafeRawBufferPointer) -> Bool {
+    TvGpuSoftwareImage.overlaps(first, second)
+  }
+
+  private static func unusedPositions(_ memory: UnsafeMutableRawBufferPointer) -> Bool {
+    guard let base = memory.baseAddress else { return false }
+    let produced = base.assumingMemoryBound(to: Atomic<UInt64>.self)
+      .pointee.load(ordering: .acquiring)
+    let consumed = base.advanced(by: 64).assumingMemoryBound(to: Atomic<UInt64>.self)
+      .pointee.load(ordering: .acquiring)
+    return produced == 0 && consumed == 0
+  }
+
+  private static func separate(
+    _ memory: UnsafeMutableRawBufferPointer, _ scratch: UnsafeMutableRawBufferPointer
+  ) -> Bool {
+    !overlaps(UnsafeRawBufferPointer(memory), UnsafeRawBufferPointer(scratch))
+  }
+
+  private static func countersSeparate(
+    _ counters: UnsafeMutablePointer<TvGpuAdapterCounters>?,
+    _ first: UnsafeMutableRawBufferPointer,
+    _ second: UnsafeMutableRawBufferPointer,
+    _ third: UnsafeMutableRawBufferPointer
+  ) -> Bool {
+    guard let counters else { return true }
+    let memory = UnsafeRawBufferPointer(
+      start: counters, count: MemoryLayout<TvGpuAdapterCounters>.stride)
+    return !overlaps(memory, UnsafeRawBufferPointer(first))
+      && !overlaps(memory, UnsafeRawBufferPointer(second))
+      && !overlaps(memory, UnsafeRawBufferPointer(third))
+  }
+
+  /// Open the device half of one negotiated lane whose surface registration
+  /// is live. `commandRingBase`, `receiptRingBase` and `surface` are the
+  /// accepted facts of the register file, never re-read request registers.
+  /// The returned service lane binds the same client, context, device and
+  /// lane epoch to its trapped doorbell page, ring endpoint, execution
+  /// surface, completion interrupt and fixed scratch storage.
+  ///
+  /// `memory` is evaluated only for the exact spans the lane needs. The
+  /// surface registration's backing may extend beyond the tightly packed
+  /// linear BGRA8 image; only its first `width * height * 4` bytes are the
+  /// image, while the whole registered span remains owned transport memory.
+  public static func openServiceLane<Interrupt: TvGpuCompletionInterruptHook & ~Copyable>(
+    negotiation: TvGpuQueueNegotiation,
+    commandRingBase: UInt64,
+    receiptRingBase: UInt64,
+    surface registration: TvGpuInterfaceImage,
+    compositor: UInt64,
+    identity: TvGpuLaneIdentity,
+    pageBytes: UInt64,
+    commandScratch: UnsafeMutableRawBufferPointer,
+    completionScratch: UnsafeMutableRawBufferPointer,
+    adapterCounters: UnsafeMutablePointer<TvGpuAdapterCounters>? = nil,
+    interrupt: consuming Interrupt,
+    memory: (UInt64, UInt64) -> UnsafeMutableRawBufferPointer?
+  ) -> TvGpuDeviceServiceLane<Interrupt>? {
+    guard registration.id != 0,
+      registration.width >= 1, registration.width <= 16_384,
+      registration.height >= 1, registration.height <= 16_384,
+      registration.base % 4096 == 0,
+      registration.bytes != 0,
+      registration.bytes <= UInt64(Int.max),
+      let commandBytes = TvGpuTransportLayout.commandBytes(capacity: negotiation.commandCapacity),
+      let receiptBytes = TvGpuTransportLayout.receiptBytes(capacity: negotiation.receiptCapacity),
+      commandRingBase % 128 == 0, receiptRingBase % 128 == 0,
+      let commandMemory = memory(commandRingBase, UInt64(commandBytes)),
+      commandMemory.count == commandBytes,
+      unusedPositions(commandMemory),
+      let receiptMemory = memory(receiptRingBase, UInt64(receiptBytes)),
+      receiptMemory.count == receiptBytes,
+      unusedPositions(receiptMemory),
+      separate(commandMemory, completionScratch),
+      separate(receiptMemory, completionScratch),
+      separate(commandMemory, commandScratch),
+      separate(receiptMemory, commandScratch),
+      !overlaps(
+        UnsafeRawBufferPointer(commandMemory), UnsafeRawBufferPointer(receiptMemory)),
+      let endpoint = TvGpuDeviceEndpoint(
+        openingCommandMemory: commandMemory, receiptMemory: receiptMemory,
+        negotiation: negotiation),
+      let pixelBytes = TvGpuSoftwareImage.byteCount(
+        width: registration.width, height: registration.height),
+      UInt64(pixelBytes) <= registration.bytes,
+      let backing = memory(registration.base, registration.bytes),
+      backing.count == Int(registration.bytes),
+      let backingBase = backing.baseAddress,
+      separate(backing, commandScratch),
+      separate(backing, completionScratch),
+      !overlaps(UnsafeRawBufferPointer(backing), UnsafeRawBufferPointer(commandMemory)),
+      !overlaps(UnsafeRawBufferPointer(backing), UnsafeRawBufferPointer(receiptMemory)),
+      countersSeparate(adapterCounters, commandMemory, receiptMemory, backing),
+      let image = TvGpuSoftwareImage(
+        bytes: UnsafeMutableRawBufferPointer(start: backingBase, count: pixelBytes),
+        width: registration.width, height: registration.height),
+      let grant = MosaicGrant(
+        client: negotiation.client, context: negotiation.context,
+        compositor: compositor, epoch: negotiation.slotEpoch,
+        surface: registration.id, width: registration.width,
+        height: registration.height, chargedBytes: registration.bytes),
+      let target = TvGpuSoftwareSurface(grant: grant, target: image),
+      let lane = TvGpuSoftwareDeviceLane(
+        surface: target, endpoint: endpoint, identity: identity,
+        commandScratch: commandScratch, completionScratch: completionScratch,
+        adapterCounters: adapterCounters),
+      let doorbell = TvGpuDoorbellPage(negotiation: negotiation, pageBytes: pageBytes),
+      let service = TvGpuDeviceServiceLane(
+        doorbell: doorbell, lane: lane, interrupt: interrupt)
+    else { return nil }
+    return service
+  }
+}

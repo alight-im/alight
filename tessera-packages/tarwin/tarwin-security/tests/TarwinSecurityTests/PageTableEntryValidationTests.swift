@@ -139,6 +139,11 @@ final class PageTableEntryValidationTests: XCTestCase {
     XCTAssertFalse(allowed(arm(address: page), .aarch64, space: .user, role: .kernelData))
     XCTAssertFalse(allowed(x64(address: page, writable: true), .x64, space: .user, role: .kernelData))
     XCTAssertFalse(allowed(rv(address: page, r: true), .rv64, space: .user, role: .kernelData))
+    // UXN never grants user access by itself: with AP user access clear the
+    // mapping is kernel-only whether or not the user execute-never bit is
+    // set. Such an entry is valid kernel data in the kernel half.
+    XCTAssertTrue(
+      allowed(arm(address: page, uxn: false), .aarch64, space: .kernel, role: .kernelData))
   }
 
   func testKernelExecutesOnlyKernelCodeAndNeverUserReachablePages() {
