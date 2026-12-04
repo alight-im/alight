@@ -66,9 +66,62 @@ final class HostWorld: @unchecked Sendable {
   /// Signalled by the test's threads when they have their result.
   let done = DispatchSemaphore(value: 0)
 
-  init(cpus: Int, clusters: [UInt32]? = nil, threadLimit: Int = 64, timerSlots: Int = 64) {
+  /// What the platform's power hooks answer and what they were given.
+  private let power = NSLock()
+  let idleStates: UnsafeMutableBufferPointer<IdleState>
+  let idleLatency: IdleLatencyPolicy
+  let frequencyPoints: UnsafeMutableBufferPointer<FrequencyPoint>
+  private var plans: [(cpu: Int, plan: IdleGovernorPlan)] = []
+  private var requests: [(cluster: UInt32, hz: UInt64)] = []
+  private var ceiling = UInt64.max
+
+  var idlePlans: [(cpu: Int, plan: IdleGovernorPlan)] {
+    power.lock()
+    defer { power.unlock() }
+    return plans
+  }
+  func noteIdle(_ plan: IdleGovernorPlan, on cpu: Int) {
+    power.lock()
+    plans.append((cpu, plan))
+    power.unlock()
+  }
+  var frequencyRequests: [(cluster: UInt32, hz: UInt64)] {
+    power.lock()
+    defer { power.unlock() }
+    return requests
+  }
+  func noteRequest(cluster: UInt32, hz: UInt64) {
+    power.lock()
+    requests.append((cluster, hz))
+    power.unlock()
+  }
+  var thermalCeilingHz: UInt64 {
+    get {
+      power.lock()
+      defer { power.unlock() }
+      return ceiling
+    }
+    set {
+      power.lock()
+      ceiling = newValue
+      power.unlock()
+    }
+  }
+
+  init(
+    cpus: Int, clusters: [UInt32]? = nil, threadLimit: Int = 64, timerSlots: Int = 64,
+    policy: KernelSchedulerPolicy = KernelSchedulerPolicy(), idleStates: [IdleState] = [],
+    idleLatency: IdleLatencyPolicy = IdleLatencyPolicy(
+      background: 0, utility: 0, normal: 0, initiated: 0, interactive: 0, deadline: 0),
+    frequencyPoints: [FrequencyPoint] = []
+  ) {
     self.cpus = cpus
     self.threadLimit = threadLimit
+    self.idleStates = .allocate(capacity: idleStates.count)
+    _ = unsafe self.idleStates.initialize(from: idleStates)
+    self.idleLatency = idleLatency
+    self.frequencyPoints = .allocate(capacity: frequencyPoints.count)
+    _ = unsafe self.frequencyPoints.initialize(from: frequencyPoints)
     processors = (0..<cpus).map { _ in HostProcessor() }
     records = .allocate(capacity: threadLimit + 1)
     unsafe records.initialize(repeating: KernelSchedulerThread(), count: threadLimit + 1)
@@ -85,7 +138,7 @@ final class HostWorld: @unchecked Sendable {
     scheduler = described.withUnsafeBufferPointer { described in
       unsafe Scheduler.compose(
         in: memory, cpus: described, clocks: UnsafePointer(clocks),
-        threadsPerCPU: threadLimit, timerSlots: timerSlots, now: 0,
+        threadsPerCPU: threadLimit, timerSlots: timerSlots, now: 0, policy: policy,
         machine: { _ in HostMachine() })
     }!
     idle = (0..<cpus).map { HostContext(world: self, cpu: $0) }
@@ -274,6 +327,36 @@ enum HostPlatform: KernelSchedulerPlatform {
       _ = processor.wake.wait(until: Date(timeIntervalSinceNow: Double(deadline - now) / 1e9))
     }
     processor.wake.unlock()
+  }
+
+  static func idleStates(on cpu: Int) -> UnsafeBufferPointer<IdleState> {
+    unsafe UnsafeBufferPointer(HostContext.current.world.idleStates)
+  }
+
+  static var idleLatencyPolicy: IdleLatencyPolicy { HostContext.current.world.idleLatency }
+
+  static func waitForInterrupt(plan: IdleGovernorPlan) {
+    let context = HostContext.current
+    context.world.noteIdle(plan, on: context.cpu)
+    waitForInterrupt()
+  }
+
+  static func frequencyDomain(cluster: UInt32) -> KernelFrequencyDomain? {
+    let points = unsafe HostContext.current.world.frequencyPoints
+    guard !points.isEmpty else { return nil }
+    return unsafe KernelFrequencyDomain(
+      points: UnsafeBufferPointer(points),
+      boost: FrequencyBoostPolicy(
+        background: 0, utility: 0, normal: 0, initiated: 0, interactive: 0, deadline: 0)!)
+  }
+
+  static func thermalCeilingHz(cluster: UInt32) -> UInt64 {
+    HostContext.current.world.thermalCeilingHz
+  }
+
+  static func requestFrequency(cluster: UInt32, hz: UInt64, now: UInt64) -> UInt64? {
+    HostContext.current.world.noteRequest(cluster: cluster, hz: hz)
+    return now
   }
 
   static func record(of thread: UInt64) -> UnsafeMutablePointer<KernelSchedulerThread>? {

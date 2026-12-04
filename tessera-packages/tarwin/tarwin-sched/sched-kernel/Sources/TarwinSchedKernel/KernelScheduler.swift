@@ -52,6 +52,12 @@ public struct KernelScheduler<Platform: KernelSchedulerPlatform>: @unchecked Sen
   let coordinator: UnsafeMutablePointer<Coordinator>
   let ledger: UnsafeMutablePointer<DeadlineClusterLedger>
   let counterStorage: UnsafeMutablePointer<KernelSchedulerCounters>
+  /// The clusters, in the order of their first processors, and how many.
+  let clusters: UnsafeMutablePointer<KernelSchedulerCluster>
+  public let clusterCount: Int
+  /// Each processor's last utilization sample, for the frequency passes.
+  let utilizationSamples: UnsafeMutablePointer<SchedulerCPUUtilizationSample?>
+  public let policy: KernelSchedulerPolicy
 
   // MARK: Composition
 
@@ -98,6 +104,10 @@ public struct KernelScheduler<Platform: KernelSchedulerPlatform>: @unchecked Sen
     add(MemoryLayout<Coordinator>.stride, MemoryLayout<Coordinator>.alignment, 1)
     add(MemoryLayout<DeadlineClusterSlot>.stride, MemoryLayout<DeadlineClusterSlot>.alignment, cpus)
     add(MemoryLayout<DeadlineClusterLedger>.stride, MemoryLayout<DeadlineClusterLedger>.alignment, 1)
+    add(MemoryLayout<KernelSchedulerCluster>.stride, MemoryLayout<KernelSchedulerCluster>.alignment, cpus)
+    add(
+      MemoryLayout<SchedulerCPUUtilizationSample?>.stride,
+      MemoryLayout<SchedulerCPUUtilizationSample?>.alignment, cpus)
     // The memory given need not be aligned for the first reservation.
     return bytes + 64
   }
@@ -120,10 +130,10 @@ public struct KernelScheduler<Platform: KernelSchedulerPlatform>: @unchecked Sen
   public static func compose(
     in memory: UnsafeMutableRawBufferPointer, cpus: UnsafeBufferPointer<KernelSchedulerCPU>,
     clocks: UnsafePointer<SystemClocks>, threadsPerCPU: Int, timerSlots: Int, now: UInt64,
-    machine: (Int) -> Machine
+    policy: KernelSchedulerPolicy = KernelSchedulerPolicy(), machine: (Int) -> Machine
   ) -> KernelScheduler? {
     let count = cpus.count
-    guard
+    guard policy.clusterPeriodNS > 0, policy.timerBatch > 0,
       let needed = storageBytes(cpus: count, threadsPerCPU: threadsPerCPU, timerSlots: timerSlots),
       memory.count >= needed, let base = memory.baseAddress,
       let cellCount = SchedulerPlacementBoard.cellCount(cpus: count),
@@ -187,26 +197,41 @@ public struct KernelScheduler<Platform: KernelSchedulerPlatform>: @unchecked Sen
     unsafe ledger.initialize(
       to: DeadlineClusterLedger(
         storage: UnsafeMutableBufferPointer(start: ledgerSlots, count: count)))
+    let clusters = unsafe reserve(KernelSchedulerCluster.self, count)
+    let samples = unsafe reserve(SchedulerCPUUtilizationSample?.self, count)
+    guard used <= UInt(bitPattern: base) + UInt(memory.count) else { return nil }
     // A cluster's capacity is its processors' (section 12.3). Each cluster
-    // is added where its first processor stands, with the members after it.
+    // is added where its first processor stands, with the members after it
+    // linked in order.
+    var clusterCount = 0
     for cpu in 0..<count {
+      unsafe (samples + cpu).initialize(to: nil)
       let cluster = unsafe cpus[cpu].cluster
       var first = true
       var members: UInt64 = 0
+      var last = -1
       for other in 0..<count where unsafe cpus[other].cluster == cluster {
         if other < cpu { first = false }
+        if first {
+          unsafe (processors + other).pointee.cluster = clusterCount
+          if last >= 0 { unsafe (processors + last).pointee.nextInCluster = other }
+          last = other
+        }
         members += 1
       }
       if first {
         guard unsafe ledger.pointee.addCluster(cluster, capacityPpb: members * processorPpb)
         else { return nil }
+        unsafe (clusters + clusterCount).initialize(
+          to: KernelSchedulerCluster(id: cluster, firstCPU: cpu, now: now))
+        clusterCount += 1
       }
     }
-    guard used <= UInt(bitPattern: base) + UInt(memory.count) else { return nil }
     return unsafe KernelScheduler(
       cpuCount: count, clocks: clocks, lockStorage: lock, processors: processors, hearts: hearts,
       timerQueues: queues, environments: environments, coordinator: coordinator, ledger: ledger,
-      counterStorage: counters)
+      counterStorage: counters, clusters: clusters, clusterCount: clusterCount,
+      utilizationSamples: samples, policy: policy)
   }
 
   // MARK: What the scheduler holds
@@ -365,8 +390,16 @@ public struct KernelScheduler<Platform: KernelSchedulerPlatform>: @unchecked Sen
   public func settle(_ cpu: Int, startedAt: UInt64? = nil) -> Bool {
     let counter = Platform.counterTicks()
     let now = time(at: counter)
+    let from = unsafe processor(cpu).pointee.onProcessor
+    let to = unsafe heart(cpu).pointee.running
+    // The run queue's next event, and the cluster's pass when this is the
+    // processor that carries it.
+    var event = unsafe heart(cpu).pointee.nextSliceEnd(now: now.monotonic)
+    if let pass = clusterPassDeadline(cpu, busy: to != 0, switched: from != to, now: now.monotonic) {
+      event = event.map { min($0, pass) } ?? pass
+    }
     let plan = unsafe combinedWakeProgramming(
-      schedulerSliceEnd: heart(cpu).pointee.nextSliceEnd(now: now.monotonic),
+      schedulerSliceEnd: event,
       timerWake: timers(cpu).pointee.nextWake(
         clock: clocks.pointee, counter: counter, preparingSleep: false
       ).including(Platform.timerObjectsWake(on: cpu, at: now)),
@@ -374,13 +407,13 @@ public struct KernelScheduler<Platform: KernelSchedulerPlatform>: @unchecked Sen
     switch plan {
     case .none:
       guard Platform.setDeadline(nil) else { Platform.fault(.timerRefused) }
+      unsafe processor(cpu).pointee.programmedDeadline = nil
     case .atMonotonic(let deadline):
       guard Platform.setDeadline(deadline) else { Platform.fault(.timerRefused) }
+      unsafe processor(cpu).pointee.programmedDeadline = deadline
     case .unavailable:
       Platform.fault(.timerUnrepresentable)
     }
-    let from = unsafe processor(cpu).pointee.onProcessor
-    let to = unsafe heart(cpu).pointee.running
     if let startedAt {
       let spent = Platform.counterTicks() &- startedAt
       if unsafe spent > counterStorage.pointee.longestThreadWorkTicks {
@@ -478,8 +511,11 @@ public struct KernelScheduler<Platform: KernelSchedulerPlatform>: @unchecked Sen
   }
 
   /// Runs on the interrupted thread's kernel stack with interrupts masked:
-  /// wake the threads whose timers are due, fire the timer objects, let the
-  /// scheduler choose, switch.
+  /// wake the threads whose timers are due, fire the timer objects, run the
+  /// cluster's pass when it is due, let the scheduler choose, switch. At
+  /// most `policy.timerBatch` sleepers are woken: the rest stay due, the
+  /// timer is programmed for the present, and the processor takes it again
+  /// as soon as this window has closed (section 12.9).
   // Invariant: as the accessors above and `setResident`; the processor is
   // the caller's.
   @_semantics("tarwin.context.any")
@@ -488,21 +524,26 @@ public struct KernelScheduler<Platform: KernelSchedulerPlatform>: @unchecked Sen
     _ = lock()
     let cpu = Platform.currentCPU()
     let now = time(at: Platform.counterTicks())
-    while let due = unsafe timers(cpu).pointee.takeExpiration(at: now) {
+    var woken = 0
+    while woken < policy.timerBatch, let due = unsafe timers(cpu).pointee.takeExpiration(at: now) {
       // The timer is gone from the queue: the thread has none to take back.
       if let record = unsafe Platform.record(of: due.cookie) {
         unsafe record.pointee.sleepTimer = nil
       }
       wakeLocked(due.cookie, now: now.monotonic, from: cpu)
+      woken += 1
     }
     Platform.fireTimerObjects(on: cpu, at: now)
+    runClusterPassIfDue(cpu, now: now.monotonic)
     _ = unsafe heart(cpu).pointee.dispatch(now: now.monotonic)
     settle(cpu, startedAt: counter)
     unlock()
   }
 
   /// What a processor does when it has no thread: pull one that waits on
-  /// another processor, and otherwise sleep until an interrupt. Every
+  /// another processor, and otherwise sleep until an interrupt, in the idle
+  /// state the governor chooses from how long the processor's timer leaves
+  /// it and the latency its threads tolerate (section 12.7 rule 2). Every
   /// processor ends its start here, with interrupts masked and no lock
   /// held; this context is the one the processor continues whenever it has
   /// nothing to run.
@@ -532,8 +573,16 @@ public struct KernelScheduler<Platform: KernelSchedulerPlatform>: @unchecked Sen
       }
       // Having run threads and become idle again, look for work again.
       if settle(cpu) { continue }
+      let plan = unsafe idleGovernorPlan(
+        heart: &heart(cpu).pointee, now: monotonic(),
+        nextWakeAt: processor(cpu).pointee.programmedDeadline,
+        states: Platform.idleStates(on: cpu), latencyPolicy: Platform.idleLatencyPolicy)
+      if !again {
+        unsafe processor(cpu).pointee.idleWaits &+= 1
+        if plan.state != nil { unsafe processor(cpu).pointee.governedIdleWaits &+= 1 }
+      }
       unlock()
-      if !again { Platform.waitForInterrupt() }
+      if !again { Platform.waitForInterrupt(plan: plan) }
       Platform.enableInterrupts()
       Platform.spinHint()
       _ = lock()

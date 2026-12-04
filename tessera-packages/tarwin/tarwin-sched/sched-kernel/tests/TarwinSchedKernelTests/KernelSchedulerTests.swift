@@ -279,4 +279,184 @@ final class KernelSchedulerTests: XCTestCase {
     }
     XCTAssertNil(composed)
   }
+
+  /// Section 12.7 rule 2: an idle processor waits in the state its next
+  /// timer and the latency its threads tolerate allow.
+  func testIdleProcessorWaitsInTheStateTheGovernorChooses() {
+    let shallow = IdleState(
+      power: 10, entryLatency: 1_000, exitLatency: 1_000, targetResidency: 0)
+    let deep = IdleState(
+      power: 1, entryLatency: millisecond, exitLatency: millisecond,
+      targetResidency: 80 * millisecond)
+    func run(interactiveTolerance: UInt64) -> [(cpu: Int, plan: IdleGovernorPlan)] {
+      let world = HostWorld(
+        cpus: 2, idleStates: [shallow, deep],
+        idleLatency: IdleLatencyPolicy(
+          background: .max, utility: .max, normal: .max, initiated: .max,
+          interactive: interactiveTolerance, deadline: 0))
+      world.boot { [millisecond] world in
+        let scheduler = world.scheduler!
+        _ = scheduler.sleep(until: scheduler.monotonic() + 400 * millisecond, tolerance: .strict)
+        _ = scheduler.sleep(until: scheduler.monotonic() + 20 * millisecond, tolerance: .strict)
+        world.done.signal()
+      }
+      XCTAssertTrue(world.finish())
+      return world.idlePlans
+    }
+
+    // A thread that tolerates the deep state's latency: its processor
+    // takes the deep state for the long sleep and not for the short one.
+    var plans = run(interactiveTolerance: 10 * millisecond).map(\.plan)
+    let long = plans.filter { $0.wakeAt != nil && $0.predictedIdleNS > 200 * millisecond }
+    let short = plans.filter { $0.wakeAt != nil && $0.predictedIdleNS < 40 * millisecond }
+    XCTAssertFalse(long.isEmpty)
+    XCTAssertTrue(long.allSatisfy { $0.state == 1 })
+    XCTAssertTrue(short.contains { $0.state == 0 })
+    XCTAssertFalse(short.contains { $0.state == 1 })
+    // The processor with no thread and no timer sleeps as deep as it can.
+    XCTAssertTrue(plans.contains { $0.wakeAt == nil && $0.state == 1 })
+
+    // A thread that does not: its processor stays shallow however long.
+    plans = run(interactiveTolerance: 100_000).map(\.plan)
+    let timed = plans.filter { $0.wakeAt != nil }
+    XCTAssertTrue(timed.contains { $0.predictedIdleNS > 200 * millisecond && $0.state == 0 })
+    XCTAssertFalse(timed.contains { $0.state == 1 })
+  }
+
+  /// Section 12.8: with every processor busy, threads waiting behind one
+  /// processor's thread are moved to a processor with fewer, by the
+  /// scheduler's own periodic pass.
+  func testPeriodicBalancingEvensBusyProcessors() {
+    let world = HostWorld(cpus: 2)
+    let stopped = Mutex<Set<UInt64>>([])
+    let ended = Mutex<Set<UInt64>>([])
+    let result = Mutex<(uneven: Bool, evened: Bool, moves: UInt64)>((false, false, 0))
+    world.boot { world in
+      let scheduler = world.scheduler!
+      for thread in 2...6 as ClosedRange<UInt64> {
+        world.spawn(thread, qos: SchedClass.interactive) { world in
+          _ = world.spin { stopped.withLock { $0.contains(thread) } }
+          ended.withLock { _ = $0.insert(thread) }
+        }
+      }
+      func residents(_ cpu: Int) -> [UInt64] {
+        let over = ended.withLock { $0 }
+        return (1...6).filter { !over.contains($0) && scheduler.resident(of: $0) == cpu }
+      }
+      // Six threads settle three to a processor.
+      _ = world.spin { residents(0).count == 3 && residents(1).count == 3 }
+      // Two of the other processor's threads end: it keeps one, this one
+      // has three, and no processor is idle.
+      let here = scheduler.resident(of: 1)!
+      let before = scheduler.clusterCounts(of: 0)!.balanceMoves
+      let leaving = residents(1 - here).prefix(2)
+      stopped.withLock { $0.formUnion(leaving) }
+      let gone = world.spin { ended.withLock { $0.isSuperset(of: leaving) } }
+      let evened = world.spin { residents(0).count == 2 && residents(1).count == 2 }
+      result.withLock {
+        $0 = (gone, evened, scheduler.clusterCounts(of: 0)!.balanceMoves - before)
+      }
+      stopped.withLock { $0.formUnion(1...6) }
+      world.done.signal()
+    }
+    XCTAssertTrue(world.finish())
+    let seen = result.withLock { $0 }
+    XCTAssertTrue(seen.uneven)
+    XCTAssertTrue(seen.evened)
+    XCTAssertGreaterThan(seen.moves, 0)
+  }
+
+  /// Section 12.7 rule 1: the cluster's hardware is asked for the point
+  /// its load needs, under the thermal ceiling, and a cluster whose
+  /// processors each run one thread is then left alone.
+  func testClusterFrequencyFollowsLoadAndCeilingThenRests() {
+    let low: UInt64 = 1_000_000_000
+    let high: UInt64 = 2_000_000_000
+    let world = HostWorld(
+      cpus: 2,
+      frequencyPoints: [
+        FrequencyPoint(hz: low, capacity: 600, energy: 1),
+        FrequencyPoint(hz: high, capacity: 1_000, energy: 3),
+      ])
+    let stop = Atomic<Bool>(false)
+    let result = Mutex<(raised: Bool, rested: Bool, capped: Bool, quietInterrupts: UInt64)>(
+      (false, false, false, .max))
+    world.boot { [millisecond] world in
+      let scheduler = world.scheduler!
+      world.spawn(2, qos: SchedClass.interactive) { world in
+        _ = world.spin { stop.load(ordering: .relaxed) }
+      }
+      XCTAssertTrue(scheduler.reviewFrequency(clusterOf: 0))
+      XCTAssertFalse(scheduler.reviewFrequency(clusterOf: 2))
+      // Two processors, two threads that never stop: the highest point.
+      let raised = world.spin { world.frequencyRequests.last?.hz == high }
+      // Then nothing changes, and the passes end.
+      var passes = scheduler.clusterCounts(of: 0)!.passes
+      var interrupts = world.timerInterrupts
+      var quiet: UInt64 = .max
+      let rested = world.spin {
+        let from = scheduler.monotonic()
+        while scheduler.monotonic() < from + 100 * millisecond { world.poll() }
+        let now = scheduler.clusterCounts(of: 0)!.passes
+        let taken = world.timerInterrupts
+        defer {
+          passes = now
+          interrupts = taken
+        }
+        quiet = taken - interrupts
+        return now == passes
+      }
+      // Thermal policy lowers the ceiling and says so.
+      world.thermalCeilingHz = low
+      scheduler.reviewFrequency(clusterOf: 1)
+      let capped = world.spin { world.frequencyRequests.last?.hz == low }
+      result.withLock { $0 = (raised, rested, capped, quiet) }
+      stop.store(true, ordering: .relaxed)
+      world.done.signal()
+    }
+    XCTAssertTrue(world.finish())
+    let seen = result.withLock { $0 }
+    XCTAssertTrue(seen.raised)
+    XCTAssertTrue(seen.rested)
+    XCTAssertTrue(seen.capped)
+    // Sections 12.7 rule 2 and 17.2 rule 3: no tick on a processor that
+    // runs a single thread.
+    XCTAssertEqual(seen.quietInterrupts, 0)
+    XCTAssertTrue(world.frequencyRequests.allSatisfy { $0.cluster == 0 })
+  }
+
+  /// Section 12.9: sleepers due together are woken a bounded number to an
+  /// interrupt, and all of them are woken.
+  func testSleepersDueTogetherAreAllWokenInBoundedInterrupts() {
+    let sleepers: UInt64 = 24
+    let batch = 4
+    let world = HostWorld(cpus: 1, policy: KernelSchedulerPolicy(timerBatch: batch))
+    let woken = Atomic<Int>(0)
+    let result = Mutex<(all: Bool, interrupts: UInt64)>((false, 0))
+    world.boot { [millisecond] world in
+      let scheduler = world.scheduler!
+      let deadline = scheduler.monotonic() + 200 * millisecond
+      for thread in 2...(sleepers + 1) {
+        world.spawn(thread, qos: SchedClass.normal) { world in
+          let end = world.scheduler.sleep(until: deadline, tolerance: .strict)
+          if end == .deadline, world.scheduler.monotonic() >= deadline {
+            woken.add(1, ordering: .relaxed)
+          }
+        }
+      }
+      // Every sleeper is asleep once this thread, of a class above theirs,
+      // has slept past their start; then it waits for them all.
+      _ = scheduler.sleep(until: scheduler.monotonic() + 50 * millisecond, tolerance: .strict)
+      let before = world.timerInterrupts
+      _ = scheduler.sleep(until: deadline + 100 * millisecond, tolerance: .strict)
+      let all = world.spin { woken.load(ordering: .relaxed) == Int(sleepers) }
+      result.withLock { $0 = (all, world.timerInterrupts - before) }
+      world.done.signal()
+    }
+    XCTAssertTrue(world.finish())
+    let seen = result.withLock { $0 }
+    XCTAssertTrue(seen.all)
+    // One interrupt wakes at most `batch` of them.
+    XCTAssertGreaterThanOrEqual(seen.interrupts, sleepers / UInt64(batch))
+  }
 }

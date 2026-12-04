@@ -27,7 +27,10 @@ private final class HeapFixture {
   let shape: KernelHeapShape
   let handle: Handle
 
-  init?(bytes: Int, cpuCount: Int = 1, pageSize: Int = 4_096, objectBytes: Int = 128) {
+  init?(
+    bytes: Int, cpuCount: Int = 1, pageSize: Int = 4_096, objectBytes: Int = 128,
+    kernelJob: UInt64 = 0
+  ) {
     guard let shape = KernelHeapShape(
       bytes: bytes, cpuCount: cpuCount, pageSize: pageSize, objectBytes: objectBytes)
     else { return nil }
@@ -40,6 +43,7 @@ private final class HeapFixture {
       jobProvider: { context in
         Unmanaged<HeapWorld>.fromOpaque(context!).takeUnretainedValue().job
       },
+      kernelJob: kernelJob,
       destructor: { context, pointer, type, _ in
         let world = Unmanaged<HeapWorld>.fromOpaque(context!).takeUnretainedValue()
         world.destroyed.append(UInt(bitPattern: pointer))
@@ -370,4 +374,57 @@ private struct WaitingKernel: ReclamationWaitMachine {
   }
   #expect(failures == 0)
   #expect(heap.charged(job: 7) == 0)
+}
+
+/// Section 14.5, decision MM-220: memory allocated on no job's behalf (the
+/// provider answers zero: boot, an interrupt handler, a kernel thread) is
+/// charged to the kernel's own job; memory allocated for a job is charged to
+/// that job, and each charge goes back to the job that carried it whoever
+/// frees the memory.
+@Test func kernelHeapChargesTheKernelsOwnJobWhenItActsForNone() throws {
+  let fixture = try #require(HeapFixture(bytes: 4 << 20, kernelJob: 1))
+  let heap = fixture.handle
+  fixture.world.job = 0
+  let own = try #require(heap.allocate(size: 4_000, alignment: 16, type: 21, flags: .anyContext))
+  let ownLarge = try #require(
+    heap.allocate(size: 100_000, alignment: 16, type: 22, flags: .anyContext))
+  let ownCounted = try #require(
+    heap.allocateCounted(size: 64, alignment: 16, descriptor: descriptor, type: 23, flags: .anyContext))
+  let kernelCharge = heap.charged(job: 1)
+  #expect(kernelCharge >= 104_064)
+  #expect(heap.charged(job: 7) == 0)
+
+  fixture.world.job = 7
+  let theirs = try #require(heap.allocate(size: 4_000, alignment: 16, type: 21, flags: .anyContext))
+  #expect(heap.charged(job: 1) == kernelCharge)
+  let jobCharge = heap.charged(job: 7)
+  #expect(jobCharge >= 4_000)
+  // Growing the kernel's memory while a job runs keeps it the kernel's.
+  let grown = try #require(heap.reallocate(own, size: 9_000, alignment: 16, flags: .anyContext))
+  #expect(heap.charged(job: 7) == jobCharge)
+  #expect(heap.charged(job: 1) > kernelCharge)
+  // The job's thread frees the kernel's memory; the kernel frees the job's.
+  heap.free(grown)
+  heap.free(ownLarge)
+  heap.release(ownCounted)
+  #expect(heap.charged(job: 1) == 0)
+  #expect(heap.charged(job: 7) == jobCharge)
+  fixture.world.job = 0
+  heap.free(theirs)
+  #expect(heap.charged(job: 7) == 0)
+  // The kernel's job is still there after its charge reached zero.
+  let again = try #require(heap.allocate(size: 32, alignment: 16, type: 21, flags: .anyContext))
+  #expect(heap.charged(job: 1) >= 32)
+  heap.free(again)
+}
+
+/// Without a kernel job named, an allocation for no job fails as before.
+@Test func kernelHeapWithoutAKernelJobRefusesAnAllocationForNoJob() throws {
+  let fixture = try #require(HeapFixture(bytes: 4 << 20))
+  fixture.world.job = 0
+  #expect(fixture.handle.allocate(size: 32, alignment: 16, type: 21, flags: .anyContext) == nil)
+  fixture.world.job = 7
+  let pointer = try #require(
+    fixture.handle.allocate(size: 32, alignment: 16, type: 21, flags: .anyContext))
+  fixture.handle.free(pointer)
 }

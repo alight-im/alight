@@ -89,7 +89,8 @@ final class SMPPeriodicBalanceTests: XCTestCase {
 
       // Donors busiest first, the lower CPU on a tie; for each, the CPU
       // section 12.6 ranks first among the others (energy, load, CPU), which
-      // is a useful destination only when it is lighter than the donor.
+      // is a useful destination only when the move narrows the difference:
+      // it is unloaded, or at least two lighter than the donor.
       var expected: (from: Int, to: Int)?
       let donors = members.filter { waiting(fixture, $0) }.sorted {
         load($0) != load($1) ? load($0) > load($1) : $0 < $1
@@ -101,7 +102,9 @@ final class SMPPeriodicBalanceTests: XCTestCase {
           }
           return load($0) != load($1) ? load($0) < load($1) : $0 < $1
         }
-        if let best, load(best) < load(donor) { expected = (donor, best) }
+        if let best, load(best) < load(donor), load(best) == 0 || load(donor) - load(best) >= 2 {
+          expected = (donor, best)
+        }
       }
 
       let outcome = withLedger(clusters: clusters) { ledger in
@@ -184,6 +187,12 @@ final class SMPPeriodicBalanceTests: XCTestCase {
     }
     let rounds = 20
     let far = cpuCount - 1
+    if donor {
+      // One thread always waits behind the far CPU's own, so that taking
+      // another from it still evens the cluster.
+      XCTAssertTrue(fixture.heart(far).pointee.create(id: 99_999, qos: SchedClass.normal))
+      XCTAssertNotNil(fixture.heart(far).pointee.wake(99_999, now: 1))
+    }
     let environments = fixture.environments()
     var best = Double.infinity
     var nextThread: UInt64 = 100_000

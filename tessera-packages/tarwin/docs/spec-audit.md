@@ -4388,36 +4388,49 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   `.swift` and `.sh` file of `tessera-packages`), so the only
   conformers of the platform are the two of its tests. What the module
   does not yet do of the sections it cites:
-  - **Gap, §12.8** ("and periodically within clusters"):
-    `balance(cluster:)` (`Threads.swift:353`) is one round, and nothing
-    in the module calls it; no period is armed on any timer queue, so
-    periodic balancing happens only if the linking kernel schedules it,
-    and the boundary does not say so.
-  - **Gap, §12.7 rule 2** ("The idle governor chooses CPU idle states
-    from predicted idle duration and the wake-up latency the current
-    QoS mix tolerates"): `idle()` (`KernelScheduler.swift:512`) ends in
-    `Platform.waitForInterrupt()`, which takes no argument
-    (`Platform.swift:94`, "The idle governor's state goes here"). The
-    module has just computed the processor's next wake in `settle` and
-    knows its run queue's classes, and passes neither on, and it does
-    not call `selectIdleState`; a platform has to find both again.
-  - **Gap, §12.7 rule 1** (frequency "chosen per cluster by the
-    scheduler"): the module runs no frequency pass
-    (`runClusterFrequencyPass` has no caller in it); `withCoordinator`
-    (`KernelScheduler.swift:267`) is left for the kernel to do so.
+  - §12.8 ("and periodically within clusters"), closed by TS-140: the
+    cluster pass of `Sources/TarwinSchedKernel/Clusters.swift`
+    (`runClusterPassIfDue`, called from `interruptThreadWork`) runs one
+    round of `balanceCluster` each period while a processor of the
+    cluster has a thread waiting, carried by the timer of one running
+    processor of the cluster. `testPeriodicBalancingEvensBusyProcessors`
+    leaves two busy processors with three threads and one and sees them
+    evened with no caller of `balance(cluster:)`.
+    A round moves a thread to a loaded processor only when that
+    narrows the difference between the two (TS-142).
+  - §12.7 rule 2 (idle governor), closed by TS-139: `idle()` computes
+    `idleGovernorPlan` from the deadline `settle` programmed and the
+    resident classes and waits through
+    `Platform.waitForInterrupt(plan:)`
+    (`testIdleProcessorWaitsInTheStateTheGovernorChooses`). The state
+    table and the latency each class tolerates are the platform's; no
+    platform in the tree supplies real ones yet (the probes and the
+    check instance take the defaults, an empty table).
+  - §12.7 rule 1 (frequency per cluster), closed by TS-140: the same
+    pass runs `runClusterFrequencyPass` for a cluster the platform
+    announced with `reviewFrequency(clusterOf:)`, through the platform
+    hooks `frequencyDomain`, `thermalCeilingHz`,
+    `workIntervalDemandPpb` and `requestFrequency`, and stops once the
+    frequency is at rest
+    (`testClusterFrequencyFollowsLoadAndCeilingThenRests`, which also
+    counts no timer interrupt on processors running one thread each).
+    What stands: no platform in the tree implements the hooks over a
+    real frequency driver, thermal zone or work-interval registry.
   - **§12.9** ("MUST NOT exceed 20 µs"): this is the first non-test
     source that puts a lock's hold through `PreemptionBudgetMonitor`
-    (`lock`, `unlock`, `KernelScheduler.swift:295`, `:313`), which
-    narrows the composition gap recorded below. An exceeded window is
-    counted (`disabledWindowsOverBudget`) and handed to
-    `Platform.preemptionWindowClosed`, whose default does nothing
-    (`Platform.swift:130`); no test reads the counter. Two things make
-    the window grow with load: it opens before the lock is taken, so
-    it includes the wait for a lock every processor shares; and
-    `interruptThreadWork` (`:486`) wakes every due sleeper of the
-    processor, each through wake placement, in one window with no
-    bound on their number. `testInterruptThreadWorkBenchmarkAtThreadLimit`
-    measures the interrupt with nothing due, so neither is measured.
+    (`lock`, `unlock` in `KernelScheduler.swift`), which narrows the
+    composition gap recorded below. An exceeded window is counted
+    (`disabledWindowsOverBudget`) and handed to
+    `Platform.preemptionWindowClosed`, whose default does nothing; no
+    test reads the counter. Since TS-141 `interruptThreadWork` wakes
+    at most `policy.timerBatch` due sleepers in one window and leaves
+    the rest for the next interrupt
+    (`testInterruptWorkDoesNotGrowWithTheSleepersDue`,
+    `testSleepersDueTogetherAreAllWokenInBoundedInterrupts`,
+    `testInterruptThreadWorkBenchmarkWithSleepersDue`). What stands:
+    the window opens before the lock is taken, so it includes the
+    wait for a lock every processor shares, and nothing measures the
+    window in time on reference hardware.
 - §12.2: fairness and starvation bound
   `tarwin-sched/Sources/TarwinSched/BootstrapCPU.swift:124`.
 - §12.3: 90% admission `Reservation.swift:8`. §12.4: `WorkInterval.swift:4`.
@@ -5702,6 +5715,19 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     before the root job exists), and no row of `decisions.md` chooses.
     With the implementation as it is, such an allocation fails. See
     open question 39.
+    Since MM-220 it is charged to the kernel's root job:
+    `KernelAllocatorEnvironment.kernelJob` and `chargedJob()`
+    (`tarwin-mm/Sources/TarwinMM/KernelAllocator.swift`) take the root
+    job's koid for an allocation whose job provider answers zero (boot,
+    an interrupt handler, a kernel thread serving no process), and
+    `JobMemoryLedger` (`AllocatorStructure.swift`) keeps that job's
+    record outside its hashed part, so the charge cannot fail for want
+    of a slot. Tests `kernelHeapChargesTheKernelsOwnJobWhenItActsForNone`
+    (`tarwin-mm/tests/TarwinMMTests/KernelHeapTests.swift`) and the two
+    `jobChargeLedger…KernelJob…` tests of `AllocatorIndexTests.swift`.
+    **Gap that remains:** no composition starts a heap (IM-017), so
+    none passes a `kernelJob` or a provider that answers zero in an
+    interrupt handler.
 
 - Folded at 9032 (IM-033 to IM-035, the change of 8870; read, the
   image neither built nor booted here; the header of this round says why). **The
@@ -16578,6 +16604,8 @@ is the later reading.
    limit (section 11; footprint, §13.13) means, and the choice is the memory manager
    owner's to record as a decision before the linked kernel starts a
    heap (IM-017).
+   Resolved by MM-220: the kernel's root job, through
+   `KernelAllocatorEnvironment.kernelJob` (section 14's entry).
 
    **At 9032:** the linked kernel starts a heap (8870) and IM-035
    records a choice for it: "Allocations are charged to job 1, the
