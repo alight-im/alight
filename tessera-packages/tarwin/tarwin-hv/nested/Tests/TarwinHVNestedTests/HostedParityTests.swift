@@ -574,5 +574,148 @@ final class HostedParityTests: XCTestCase {
       .hypercall(0),
     ])
   }
-}
+  /// With several list registers pending the architectural scan order decides
+  /// which interrupt an acknowledgement takes first, and a second pending
+  /// interrupt vectors again only after the handler returns.
+  func testMultiplePendingInterruptsVectorInOrderOnBothSides() throws {
+    let handler = codeAddress + UInt64(6 * TVISAInstruction.byteCount)
+    try compare(
+      [
+        .setInterruptVector(handler),
+        .unmaskInterrupts,
+        .move(register: 5, value: 1),
+        .hypercall(0),
+        .breakpoint,
+        .breakpoint,
+        // The handler: acknowledge, end and return. Entered once per
+        // pending interrupt; the first acknowledgement's register shows
+        // which one the architecture serves first.
+        .acknowledgeInterrupt(register: 8),
+        .endInterrupt(register: 8),
+        .returnFromInterrupt,
+      ],
+      configureHosted: { cpu in
+        XCTAssertTrue(cpu.setListRegister(0, .pending(42)))
+        XCTAssertTrue(cpu.setListRegister(2, .pending(17)))
+      },
+      configureNested: { state in
+        state.listRegisters[0] = .pending(42)
+        state.listRegisters[2] = .pending(17)
+      })
+  }
 
+  /// A pending interrupt makes the wait a no-op rather than an exit: the
+  /// instruction completes and the interrupt vectors before the next one.
+  func testWaitWithAPendingInterruptDoesNotStopOnEitherSide() throws {
+    let handler = codeAddress + UInt64(5 * TVISAInstruction.byteCount)
+    try compare(
+      [
+        .setInterruptVector(handler),
+        .unmaskInterrupts,
+        .waitForInterrupt,
+        .hypercall(0),
+        .breakpoint,
+        // The handler.
+        .acknowledgeInterrupt(register: 8),
+        .endInterrupt(register: 8),
+        .returnFromInterrupt,
+      ],
+      configureHosted: { cpu in
+        XCTAssertTrue(cpu.setListRegister(1, .pending(42)))
+      },
+      configureNested: { state in
+        state.listRegisters[1] = .pending(42)
+      })
+  }
+
+  /// Interrupt entry masks further interrupts: a second interrupt pending
+  /// while the handler runs cannot vector until the return restores the
+  /// outer mask state, even though the handler itself never re-enables them.
+  func testInterruptsDoNotNestInsideAHandlerOnEitherSide() throws {
+    let handler = codeAddress + UInt64(6 * TVISAInstruction.byteCount)
+    try compare(
+      [
+        .setInterruptVector(handler),
+        .unmaskInterrupts,
+        .move(register: 5, value: 1),
+        .hypercall(0),
+        .breakpoint,
+        .breakpoint,
+        // The handler. While it runs the second pending interrupt must not
+        // vector; after the return it does, and the second pass reads it.
+        .acknowledgeInterrupt(register: 8),
+        .endInterrupt(register: 8),
+        .returnFromInterrupt,
+      ],
+      configureHosted: { cpu in
+        XCTAssertTrue(cpu.setListRegister(0, .pending(42)))
+        XCTAssertTrue(cpu.setListRegister(1, .pending(9)))
+      },
+      configureNested: { state in
+        state.listRegisters[0] = .pending(42)
+        state.listRegisters[1] = .pending(9)
+      })
+  }
+
+  /// Maintenance is the empty-file event: ending one interrupt while a
+  /// second is still active or pending raises no maintenance exit.
+  func testNoMaintenanceWhileListRegistersRemainOnEitherSide() throws {
+    let handler = codeAddress + UInt64(5 * TVISAInstruction.byteCount)
+    try compare(
+      [
+        .setInterruptVector(handler),
+        .unmaskInterrupts,
+        .move(register: 5, value: 1),
+        .hypercall(3),
+        .breakpoint,
+        // The handler acknowledges both but ends only the first: the list
+        // registers are not empty, so no maintenance exit may form and the
+        // handler's own hypercall, not a maintenance exit, stops the run.
+        .acknowledgeInterrupt(register: 8),
+        .acknowledgeInterrupt(register: 9),
+        .endInterrupt(register: 8),
+        .hypercall(7),
+      ],
+      configureHosted: { cpu in
+        XCTAssertTrue(cpu.setListRegister(0, .pending(42)))
+        XCTAssertTrue(cpu.setListRegister(1, .pending(9)))
+        XCTAssertTrue(cpu.setMaintenanceExit(true))
+      },
+      configureNested: { state in
+        state.listRegisters[0] = .pending(42)
+        state.listRegisters[1] = .pending(9)
+        state.maintenanceRequested = true
+      })
+  }
+
+  /// A masked pending interrupt never vectors; the program runs straight
+  /// through and the machine state agrees in full.
+  func testMaskedInterruptNeverVectorsOnEitherSide() throws {
+    try compare(
+      [
+        .move(register: 5, value: 1),
+        .move(register: 6, value: 2),
+        .hypercall(0),
+      ],
+      configureHosted: { cpu in
+        XCTAssertTrue(cpu.setListRegister(0, .pending(42)))
+      },
+      configureNested: { state in
+        state.listRegisters[0] = .pending(42)
+      })
+  }
+
+  /// Neither side admits `enterGuest` on a machine without nested
+  /// virtualization: it is the undefined-instruction exception, not an entry.
+  func testEnterGuestIsUndefinedWithoutNestedSupport() throws {
+    try compare([.enterGuest])
+  }
+
+  /// A read system-register exit carries its direction and register in the
+  /// same shape as a write.
+  func testSystemRegisterReadExitAgrees() throws {
+    try compare([
+      .readSystemRegister(id: 500, register: 1)
+    ])
+  }
+}
