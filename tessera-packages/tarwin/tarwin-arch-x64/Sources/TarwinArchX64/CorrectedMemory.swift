@@ -119,7 +119,7 @@ private func x64MCAValidMemoryControllerRecord(
 /// coarser than a page (at most 12). Finer granularity is rounded down to the
 /// Tarwin page because section 18.5 owns retirement in 4 KiB pages on x64.
 @_semantics("tarwin.context.any")
-private func x64MCAPhysicalPage(
+func x64MCAPhysicalPage(
   status: X64MCAStatus, address: UInt64, misc: UInt64, physicalBits: UInt8
 ) -> UInt64? {
   guard status.addressValid, status.miscellaneousValid,
