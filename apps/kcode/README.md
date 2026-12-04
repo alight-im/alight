@@ -74,6 +74,10 @@ to a child named by its target triple, so one SDK can carry every platform's mod
 at once. The output is an SDK `--sdk`/`-sdk` compiles against
 immediately, modules and aliases included.
 
+The build also assembles `libKiosOpenSourceFoundation.a` and
+`libKiosFrameworkSet.a` from the objects it just produced, including Core
+Foundation's Apple key aliases when the target uses Mach-O.
+
 ```sh
 kcode kios path                      # where the tree resolves from here
 kcode kios list                      # its framework packages

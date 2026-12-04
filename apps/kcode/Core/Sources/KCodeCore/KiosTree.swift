@@ -103,8 +103,8 @@ public struct KiosTree: Sendable {
   }
 
   /// Builds every framework package in the tree and collects its
-  /// `.swiftmodule`s, libraries, C target header modules and host
-  /// compiler-plugin tools into `<sdk>/usr/lib/kios`, writing an
+  /// `.swiftmodule`s, libraries, aggregate object archives, C target header
+  /// modules and host compiler-plugin tools into `<sdk>/usr/lib/kios`, writing an
   /// `SDKSettings.klist` at `<sdk>` when
   /// it has none — the output is an SDK `kcode sdk list` and `--sdk` can
   /// use immediately.
@@ -231,6 +231,14 @@ public struct KiosTree: Sendable {
     if KiosClangModules.sqliteNeedsModuleShim(for: destination) {
       try KiosClangModules.installSQLiteShim(into: modules)
     }
+    try await KiosArchives.install(
+      productsDirectory: bin,
+      moduleDirectory: modules,
+      destination: destination,
+      coreFoundationAliasList: url.appending(
+        path: "ThirdParty/swift-corelibs-foundation/Sources/CoreFoundation/CFLocaleKeyAliases.txt"),
+      includesOpenSourceFoundation: built.contains("KFoundation"),
+      swiftExecutable: try driver.swiftExecutable(for: request))
     let settings = sdk.appending(path: "SDKSettings.klist")
     if !FileManager.default.fileExists(atPath: settings.path) {
       let name = sdk.deletingPathExtension().lastPathComponent
