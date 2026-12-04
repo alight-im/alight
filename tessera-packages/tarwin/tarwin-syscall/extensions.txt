@@ -80,3 +80,11 @@ Launch.complete
 @0x10700
 DeviceSlot.reserveAddresses
 DeviceSlot.releaseAddresses
+# §9.2, §12.4: WorkInterval objects, the groups of threads that work to a
+# periodic deadline (decision EX-188)
+@0x10800
+WorkInterval.create
+WorkInterval.join
+WorkInterval.leave
+WorkInterval.begin
+WorkInterval.complete

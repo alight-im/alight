@@ -96,6 +96,10 @@ public enum FuseSessionResetAnswer: Equatable {
 /// `file` is a service-local nonzero file identity, never a host path or file
 /// descriptor; `size` and `writable` are authoritative beneath the picker
 /// grant. The transport uses these facts only to construct the DAX extent.
+/// `size` is how far the file may be mapped: its length, for a service whose
+/// mappings end with the file, and more for one that can show a range the
+/// file does not reach yet (a Linux guest maps whole 2 MiB ranges whatever
+/// the file's length, and extends the file under them).
 public struct FuseDaxFile: Equatable {
   public let file: UInt64
   public let size: UInt64
@@ -142,6 +146,12 @@ public protocol FileSystemHost: AnyObject, PinnedQueueMemory {
   /// in the device model.
   func readDaxByte(file: UInt64, offset: UInt64) -> UInt8
   func writeDaxByte(file: UInt64, offset: UInt64, value: UInt8)
+  /// Where the guest now has the DAX window: its guest-physical address, or
+  /// nil while the window has no place (the function does not decode memory,
+  /// or its BAR is unset). A host that maps the window's memory straight into
+  /// the guest follows this; one that does not has every access arrive
+  /// through `readDaxByte` and `writeDaxByte`.
+  func daxWindowPlaced(at address: UInt64?)
   func pin(queue: Int, layout: SplitQueueLayout) -> Bool
   /// Reset queue, session and device-owned file-pin state atomically from the
   /// transport's perspective. For a DAX composition this includes releasing
@@ -171,6 +181,7 @@ extension FileSystemHost {
   public func installDaxExtents(_ extents: [DaxExtent]) -> Bool { false }
   public func readDaxByte(file: UInt64, offset: UInt64) -> UInt8 { 0 }
   public func writeDaxByte(file: UInt64, offset: UInt64, value: UInt8) {}
+  public func daxWindowPlaced(at address: UInt64?) {}
 
   public func writeBytes(_ address: UInt64, _ contents: ArraySlice<UInt8>) {
     for (index, byte) in contents.enumerated() { writeByte(address + UInt64(index), byte) }
@@ -239,7 +250,7 @@ public struct VirtioFS {
   public init?(
     queueSize: UInt16, requestQueues: Int, vectors: UInt16, tag: [UInt8],
     host: any FileSystemHost, daxWindowSize: UInt64 = 0, daxExtentLimit: Int = 256,
-    daxEpoch: UInt64 = 1
+    daxEpoch: UInt64 = 1, daxWindowBar: Bool = false
   ) {
     guard (1...Self.queueLimit).contains(requestQueues), queueSize >= 4,
       !tag.isEmpty, tag.count <= 36, Self.validUTF8Tag(tag),
@@ -249,7 +260,8 @@ public struct VirtioFS {
     var dax: VirtioFSDaxState? = nil
     if daxWindowSize != 0 {
       guard let alignmentBits = host.daxMapAlignment, alignmentBits < 63,
-        let region = VirtioSharedMemoryRegion(id: 0, length: daxWindowSize)
+        let region = VirtioSharedMemoryRegion(
+          id: 0, length: daxWindowSize, window: daxWindowBar)
       else { return nil }
       let align = UInt64(1) << UInt64(alignmentBits)
       guard align != 0, daxWindowSize % align == 0, daxWindowSize >= align else { return nil }
@@ -719,6 +731,10 @@ private final class FileSystemBackend: VirtioPCIBackend {
       host.schedule(queue: queue, waiting: result == .waiting)
     }
     return result != .broken && delivered
+  }
+
+  func sharedMemoryPlaced(region: Int, at address: UInt64?) {
+    if region == 0, dax != nil { host.daxWindowPlaced(at: address) }
   }
 
   func readSharedMemory(region: Int, offset: UInt64, width: Int) -> UInt64? {

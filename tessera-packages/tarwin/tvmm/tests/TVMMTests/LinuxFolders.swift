@@ -294,6 +294,104 @@ func linuxGuestMountsHostFolders() throws {
   #expect(try FileManager.default.contentsOfDirectory(atPath: scratch.secret.path) == ["secret"])
 }
 
+/// A Linux guest mounts its folders with DAX (§24.3 "with DAX windows",
+/// VM-060), which its kernel does only for a device with a window: what it
+/// then reads is what the host's files hold, what it writes in place,
+/// appends and writes through a mapping of its own is what the host finds
+/// in them, and a folder it may only read is unchanged. The window is
+/// smaller than the files read, so the guest takes ranges back and maps
+/// them again. Needs the kernel image and initramfs of `tests/linux-guest`.
+@Test(.enabled(if: kvmAvailable && linuxKernel != nil && linuxInitrd != nil))
+func linuxGuestReadsAndWritesFolderFilesThroughDaxWindows() throws {
+  let kernel = try Data(contentsOf: URL(fileURLWithPath: try #require(linuxKernel)))
+  let initrd = try Data(contentsOf: URL(fileURLWithPath: try #require(linuxInitrd)))
+  let scratch = try Scratch()
+  let kept = scratch.base.appendingPathComponent("kept")
+  try FileManager.default.createDirectory(at: kept, withIntermediateDirectories: true)
+  func pattern(_ count: Int, _ seed: Int) -> Data {
+    Data((0..<count).map { UInt8(truncatingIfNeeded: ($0 &+ seed) &* 31 &+ $0 >> 9) })
+  }
+  func sum(_ data: Data) throws -> String {
+    let file = scratch.base.appendingPathComponent("sum")
+    try data.write(to: file)
+    let process = Process()
+    process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+    process.arguments = ["md5sum", file.path]
+    let out = Pipe()
+    process.standardOutput = out
+    try process.run()
+    process.waitUntilExit()
+    return try #require(
+      String(decoding: out.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        .split(separator: " ").first.map(String.init))
+  }
+  var big = pattern(3_000_000, 0)
+  try big.write(to: URL(fileURLWithPath: scratch.path("big")))
+  try big.write(to: kept.appendingPathComponent("big"))
+  var more: [String: Data] = [:]
+  for index in 0..<6 {
+    more["more-\(index)"] = pattern(2_500_000 + index * 4096, index + 1)
+    try more["more-\(index)"]!.write(to: URL(fileURLWithPath: scratch.path("more-\(index)")))
+  }
+  var mapped = pattern(10_000, 9)
+  try mapped.write(to: URL(fileURLWithPath: scratch.path("mapped")))
+  try pattern(9_000, 3).write(to: URL(fileURLWithPath: scratch.path("cut")))
+
+  var pipes: [Int32] = [0, 0]
+  #expect(pipe(&pipes) == 0)
+  var configuration = LinuxGuestConfiguration(kernel: [UInt8](kernel), memoryBytes: 256 << 20)
+  configuration.cpus = 2
+  configuration.initrd = [UInt8](initrd)
+  configuration.commandLine = "console=hvc0 quiet panic=-1 tvmm.window"
+  // Four ranges of a Linux guest's, for seven files of two each.
+  configuration.folders = [
+    HostMachineFolder(tag: "shared", path: scratch.folder.path, windowBytes: 8 << 20),
+    HostMachineFolder(tag: "kept", path: kept.path, writable: false),
+  ]
+  configuration.consoleOutput = pipes[1]
+  let output = pipes[0]
+  final class Text: @unchecked Sendable { var value = "" }
+  let text = Text()
+  let reader = try #require(
+    HostThread {
+      var buffer = [UInt8](repeating: 0, count: 4096)
+      while true {
+        let count = read(output, &buffer, buffer.count)
+        guard count > 0 else { return }
+        text.value += String(decoding: buffer[..<count], as: UTF8.self)
+      }
+    })
+  let end = LinuxGuest.run(configuration)
+  close(pipes[1])
+  reader.join()
+  close(pipes[0])
+  #expect(end == .success(.shutdown))
+  let console = text.value
+
+  var expected = [
+    "tvmm-guest-mounted:", "tvmm-guest-mounted-kept:", "tvmm-guest-options:2:",
+    "tvmm-guest-sum:\(try sum(big)):", "tvmm-guest-kept:\(try sum(big)):",
+    "tvmm-guest-refused-write:", "tvmm-guest-cut:100:", "tvmm-guest-unmounted:",
+  ]
+  #expect(try Data(contentsOf: kept.appendingPathComponent("big")) == big)
+  big.replaceSubrange(2_097_145..<2_097_161, with: Data("written-in-place".utf8))
+  expected.append("tvmm-guest-patched:\(try sum(big)):")
+  big.append(Data("grown\n".utf8))
+  expected.append("tvmm-guest-grown:\(try sum(big)):")
+  expected.append("tvmm-guest-again:\(try sum(big)):")
+  for (name, data) in more { expected.append("tvmm-guest-more:\(name):\(try sum(data)):") }
+  mapped.replaceSubrange(5000..<5019, with: Data("through-the-mapping".utf8))
+  if console.contains("tvmm-guest-mapped:") {
+    expected.append("tvmm-guest-mapped:\(mapped.reduce(UInt64(0)) { $0 + UInt64($1) }):")
+    #expect(try Data(contentsOf: URL(fileURLWithPath: scratch.path("mapped"))) == mapped)
+  }
+  for line in expected { #expect(console.contains(line), "\(line) not in \(console)") }
+
+  // What the guest left.
+  #expect(try Data(contentsOf: URL(fileURLWithPath: scratch.path("big"))) == big)
+  #expect(try Data(contentsOf: URL(fileURLWithPath: scratch.path("cut"))) == pattern(9_000, 3).prefix(100))
+}
+
 /// A folder that is not there, and two folders of one tag, are not a
 /// machine.
 @Test(.enabled(if: kvmAvailable && linuxKernel != nil))
@@ -317,6 +415,23 @@ func machineRefusesFoldersItCannotServe() throws {
   ]
   guard case .failure(.configuration) = LinuxGuest.run(configuration) else {
     Issue.record("a tag too long was a machine")
+    return
+  }
+  // A window a guest could not take as memory, and windows that together
+  // exceed what the machine can place.
+  configuration.folders = [
+    HostMachineFolder(tag: "a", path: scratch.folder.path, windowBytes: (2 << 20) + 4096)
+  ]
+  guard case .failure(.configuration) = LinuxGuest.run(configuration) else {
+    Issue.record("a window of no whole mapping ranges was a machine")
+    return
+  }
+  configuration.folders = (0..<3).map {
+    HostMachineFolder(
+      tag: "t\($0)", path: scratch.folder.path, windowBytes: HostMachine.pciWindow.length / 2)
+  }
+  guard case .failure(.configuration) = LinuxGuest.run(configuration) else {
+    Issue.record("more window than the machine can place was a machine")
     return
   }
 }

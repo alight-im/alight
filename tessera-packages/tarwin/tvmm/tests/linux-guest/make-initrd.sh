@@ -6,8 +6,10 @@
 # that of the kernel the test boots; the socket test needs its virtio
 # socket transport the same way (vsock.ko, vmw_vsock_virtio_transport_common.ko,
 # vmw_vsock_virtio_transport.ko), and the folder test its virtio-fs driver
-# (virtiofs.ko, with FUSE built in). The disk test and the socket test need a C
-# compiler that links statically, for zero-range.c and vsock.c.
+# (virtiofs.ko, with FUSE built in), and the input test its virtio-input
+# driver (virtio_input.ko, with evdev built in). The disk test and the socket test need a C
+# compiler that links statically, for zero-range.c and vsock.c, the folder
+# window test one for map-file.c, and the input test one for input-watch.c.
 # Then run the test with TVMM_LINUX_KERNEL (an x86-64 bzImage with built-in
 # virtio-pci, virtio-console, virtio-blk and virtio-net) and TVMM_LINUX_INITRD set.
 set -eu
@@ -25,7 +27,7 @@ cp "$here/init" "$work/init"
 cp "$here/lease" "$work/lease"
 chmod +x "$work/init" "$work/lease"
 if [ $# -ge 2 ]; then
-  for name in virtio-rng vsock vmw_vsock_virtio_transport_common vmw_vsock_virtio_transport virtiofs; do
+  for name in virtio-rng vsock vmw_vsock_virtio_transport_common vmw_vsock_virtio_transport virtiofs virtio_input; do
     module=$(find "$2" -name "$name.ko" | head -n 1)
     if [ -n "$module" ]; then
       mkdir -p "$work/modules"
@@ -37,5 +39,7 @@ fi
 if command -v cc >/dev/null 2>&1; then
   cc -static -Os -o "$work/bin/zero-range" "$here/zero-range.c" || rm -f "$work/bin/zero-range"
   cc -static -Os -o "$work/bin/vsock" "$here/vsock.c" || rm -f "$work/bin/vsock"
+  cc -static -Os -o "$work/bin/map-file" "$here/map-file.c" || rm -f "$work/bin/map-file"
+  cc -static -Os -o "$work/bin/input-watch" "$here/input-watch.c" || rm -f "$work/bin/input-watch"
 fi
 (cd "$work" && find . | cpio -o -H newc 2>/dev/null | gzip) > "$out"

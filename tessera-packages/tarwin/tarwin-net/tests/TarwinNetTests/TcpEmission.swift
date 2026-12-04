@@ -34,7 +34,7 @@ final class TcpEmissionTests: XCTestCase {
     var named: [TcpReference?] = []
     var following: [Int] = []
     XCTAssertTrue(
-      c.writeReferenced(range, sink: sink, at: 2) { (segment: TcpEmission) in
+      c.writeReferenced(range, release: { sink.released.append(($0, $1)) }, at: 2) { (segment: TcpEmission) in
         named.append(segment.reference)
         // What the packet's own length field counts beyond the bytes handed over.
         let total = Int(segment.wire[2]) << 8 | Int(segment.wire[3])
@@ -61,7 +61,7 @@ final class TcpEmissionTests: XCTestCase {
     let sink = TcpReferenceSink()
     let range = TcpReference(source: 9, offset: 0, count: 300)
     var offered: [TcpReference?] = []
-    _ = c.writeReferenced(range, sink: sink, at: 2) { (segment: TcpEmission) in
+    _ = c.writeReferenced(range, release: { sink.released.append(($0, $1)) }, at: 2) { (segment: TcpEmission) in
       offered.append(segment.reference)
       return false
     }
@@ -76,7 +76,7 @@ final class TcpEmissionTests: XCTestCase {
     var c = opened(window: 8000)
     let sink = TcpReferenceSink()
     let range = TcpReference(source: 7, offset: 40, count: 300)
-    XCTAssertTrue(c.writeReferenced(range, sink: sink, at: 2) { (_: TcpEmission) in true })
+    XCTAssertTrue(c.writeReferenced(range, release: { sink.released.append(($0, $1)) }, at: 2) { (_: TcpEmission) in true })
     var reads: [(Int, Int)] = []
     XCTAssertTrue(
       c.adoptReferences(7) { (offset: Int, room: UnsafeMutableRawBufferPointer) in
@@ -103,7 +103,7 @@ final class TcpEmissionTests: XCTestCase {
     var c = opened(window: 8000)
     let sink = TcpReferenceSink()
     let range = TcpReference(source: 7, offset: 0, count: 300)
-    XCTAssertTrue(c.writeReferenced(range, sink: sink, at: 2) { (_: TcpEmission) in true })
+    XCTAssertTrue(c.writeReferenced(range, release: { sink.released.append(($0, $1)) }, at: 2) { (_: TcpEmission) in true })
     XCTAssertFalse(
       c.adoptReferences(7) { (_: Int, _: UnsafeMutableRawBufferPointer) in false })
     XCTAssertTrue(sink.released.isEmpty)
@@ -171,7 +171,7 @@ final class TcpEmissionTests: XCTestCase {
     var c = opened(window: 60_000)
     let sink = TcpReferenceSink()
     let range = TcpReference(source: 7, offset: 0, count: bytes)
-    XCTAssertTrue(c.writeReferenced(range, sink: sink, at: 2) { (_: TcpEmission) in true })
+    XCTAssertTrue(c.writeReferenced(range, release: { sink.released.append(($0, $1)) }, at: 2) { (_: TcpEmission) in true })
     var read = 0
     let start = Self.nanoseconds()
     let adopted = c.adoptReferences(7) { (offset: Int, room: UnsafeMutableRawBufferPointer) in

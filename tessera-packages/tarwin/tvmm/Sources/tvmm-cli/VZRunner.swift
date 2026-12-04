@@ -57,6 +57,9 @@ final class Runner: NSObject, VZVirtualMachineDelegate {
       config.bootLoader = loader
     }
 
+    // The machine's input router feeds tvmm's own input devices; this
+    // backend's machine is not tvmm's.
+    guard spec.input == nil else { throw UsageError("--input needs the KVM backend") }
     var storage: [VZStorageDeviceConfiguration] = []
     for volume in spec.volumes {
       guard FileManager.default.fileExists(atPath: volume.path) else {

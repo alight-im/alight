@@ -4569,6 +4569,23 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     creation of resources, two object types and two entitlement
     checks has package code with host tests, and no linked kernel
     runs any of it.
+  - Narrowed by EX-188 and EX-189: `workInterval` (30) now has a
+    maker and a checker in `tarwin-syscall/work-intervals`.
+    `KernelWorkIntervalSpace` creates the object behind a handle whose
+    maximum rights are duplicate, transfer, write, manage and inspect;
+    `KernelWorkIntervalContext` resolves the type before the rights
+    for create's callers, join, leave, begin and complete; destruction
+    empties the group before the slot waits out the handle-read epoch.
+    The scheduler side charges one accounting slice through the thread
+    index and reports the group's boost. The behavioral tests run the
+    native call context, the rights refusals, epoch/state refusals,
+    charging, destruction and pool exhaustion; the benchmark compares
+    the operations among 16 and 4,096 standing intervals. **Gaps that
+    stand:** `ring` (29) is still no object a handle of its own type
+    names; no kernel composition constructs `KernelWorkIntervalSpace`
+    or conforms to `WorkIntervalMachine`; and the scheduler's
+    frequency hook is not yet driven from the space outside tests, so
+    this is still Mechanism rather than a running kernel path.
 
 ### §10 System calls — Mechanism
 
@@ -8274,6 +8291,24 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   under `tessera-packages/libtessera` names it), and the other gap of
   9247 (only the tests' harness parks the server) is as it was. The
   status stays Mechanism.
+
+- Read at 11170 (IP-085; `ServiceWaiterTests` run here, 3 passed),
+  §16.4 rules 1 and 2. The scheduler half of the gap of 9247 is closed
+  at the IPC package boundary: `TarwinSched.BootstrapCPU` now has the
+  fused transition (`BootstrapCPU.replyAndWait`), while the IPC protocol
+  names its requirement `replyAndWaitResult` because the scheduler's
+  native result cannot be IPC's enum without making the lower layer
+  depend on this package. `SchedulerBridge`
+  (`tarwin-ipc/Sources/TarwinIPCChannels/SchedulerBridge.swift`) is the
+  one conversion point, and
+  `ServiceWaiterTests.testProductionSchedulerReplyAndWaitFeedsTheNextDirectCall`
+  proves that the converted receiver is immediately consumable by the
+  next direct call although the server never became runnable in between.
+  A scheduler without the operation still has the boundary's ordinary
+  reply fallback. **Gaps that stand:** the composition gaps above are
+  unchanged (`TarwinIPCKernel` is not linked into the kernel image), and
+  no production server loop outside the package tests and benchmark is
+  yet shown calling LibTessera's waiting reply form.
 
 ### §17 Time and timers — Partial
 
@@ -13344,6 +13379,128 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     the same folders to Virtualization.framework
     (`tvmm/Sources/tvmm-cli/VZRunner.swift`; not built here).
   The section stays Partial.
+
+- At 10340 (VM-062), §24.3 "virtio-input | Keyboard, pointer, absolute
+  tablet, multi-touch, from MosaicDisplay input routed to the VM's
+  surfaces": the entries above that list `VirtioInput` among the
+  devices no running machine constructs are closed for the KVM-hosted
+  machine. `HostMachine.run` gives a machine whose configuration has
+  `input` one virtio-input device per `TvmmInputKind`
+  (`tvmm/Sources/TVMM/InputDevices.swift`) in the slots after its
+  folders, each with an `InputPort`, and an `InputRouter` that listens
+  on the configuration's socket (`tvmm/Sources/TVMMLinux/InputPorts.swift`;
+  `tvmm run --input`, `--input-devices`). `InputBackend` has a stopped
+  state (`tvmm/Sources/TVMM/Input.swift`), so the devices are in
+  snapshots. Run on KVM with a 6.8 Linux guest
+  (`tests/TVMMTests/LinuxInput.swift`,
+  `linuxGuestTakesItsRoutersInputOnTheMachinesInputDevices`):
+  `virtio_input` binds the four devices and evdev reports each as what
+  it is (event types, the direct property, coordinate span, ten
+  slots); key, button, relative, wheel, absolute and multi-touch
+  updates sent by a test router arrive at a guest program on the right
+  device in order, including runs longer than the driver's 64 buffers;
+  the Caps Lock light the guest sets reaches the router; a second
+  router and a router that sends a key to the pointer are disconnected
+  and the guest sees nothing; the machine restored from a snapshot
+  tells its router the light is on and delivers input to the program
+  that was reading before. Unit tests and the benchmark are
+  `tests/TVMMTests/InputDevices.swift`.
+  - **Not verified:** MosaicDisplay as the router. No display server
+    connects here; the test plays the router. The machine has no
+    display device (virtio-gpu has no running-machine constructor), so
+    "the VM's surfaces" do not exist yet on this machine and the
+    mapping from a surface's coordinates onto 0 to 32767 is the
+    router's to do.
+  - **Not verified:** a Tessera guest. Nothing in the kernel image
+    available here drives virtio-input.
+  - **Limit:** the socket is the Linux-hosted form; on Tarwin
+    (`TVMMTarwin`) the same messages would arrive on a channel, and
+    nothing there constructs the devices.
+  - **Limit:** an update the reader thread holds while its device is
+    full, and updates still in the socket, are not part of a snapshot.
+  - **Gap that stands:** `VirtioSound`, `VirtioIOMMU`, `VirtioGPU`,
+    `VirtioPmem` and `VirtioRTC` still have no constructor in a machine
+    that runs.
+
+- At 10051 (VM-061), §24.2 "Firmware | Tessera guests boot directly
+  with the Tarwin boot protocol (section 6.6) and a virtual TPM": the
+  "Gap, §24.2 Firmware" entries below that say nothing constructs
+  `VirtualTPM` are closed for the TPM itself on the KVM-hosted machine.
+  Every machine `HostMachine.run` builds has a TPM 2.0
+  (`tvmm/Sources/TVMM/TpmWindow.swift`), reached through the runtime's
+  MMIO dispatch (`MachineRuntime.swift`, `serviceMmio`) at
+  0xFED4_0000 and named by `TvmmX64Acpi.compose(tpm:)`
+  (`X64Acpi.swift`: `TPM2` table, `MSFT0101` device). tvmm measures a
+  direct boot before the first vCPU runs (§6.4 rule 1):
+  `TvmmTarwinBootMeasurements.of(bootSet:)`
+  (`tvmm/Sources/TVMMTarwin/BootMeasurements.swift`) for a Tessera
+  guest, the kernel, initial RAM disk and command line for a Linux
+  guest (`TVMMLinux/LinuxGuest.swift`). The TPM's stopped state is in
+  every snapshot (`VirtualTPM.encodeState`,
+  `VirtualTPMFIFO.encodeState`). Run on KVM with a 6.8 Linux guest
+  (`tests/TVMMTests/LinuxTpm.swift`,
+  `linuxGuestFindsItsBootMeasuredInTheMachinesTpm`): `tpm_tis` binds,
+  `/sys/class/tpm/tpm0/pcr-sha256/{8,9}` hold the expected values, the
+  guest's own PCR_Extend through `/dev/tpm0` and reads of
+  `tpm-rng-0` work, and the machine restored from a snapshot has the
+  same PCRs. Unit tests and the benchmark are
+  `tests/TVMMTests/TpmWindow.swift`; the runtime and ACPI tests are in
+  `MachineRuntime.swift` and `X64Platform.swift`.
+  - **Fixed on the way:** `VirtualTPMFIFO` kept a fully read response
+    until the locality was released, so a driver that holds the
+    locality over several commands (Linux) had its next command's
+    bytes dropped and timed out; the interface-capability register
+    read as all ones.
+  - **Limit:** no TCG event log is published (§6.4 rule 3 asks for one
+    for attestation); the model has no endorsement or attestation key,
+    so quotes (§6.4 rule 3) cannot be produced by a guest; TPM state
+    outlives a machine only in a snapshot.
+  - **Not verified:** a Tessera guest reading the PCRs. The kernel
+    image available here was booted with the TPM present
+    (`tarwinGuest*` tests) but nothing in it reads the TPM.
+  - **Gap that stands:** "other guests boot UEFI firmware built through
+    KLF, with Secure Boot": there is no UEFI firmware; Linux guests are
+    booted directly. The section stays Partial.
+
+- At 9552 (VM-060), §24.3 "virtio-fs | Host folders the user granted
+  through the picker, with DAX windows": the "Gap, DAX windows" of the
+  entry just above is closed on the KVM-hosted machine. Each folder's
+  device has a window (256 MiB unless configured,
+  `HostMachineFolder.windowBytes`, `tvmm run --share-window-mib`) as
+  shared-memory region 0 in a 64-bit prefetchable BAR of its own
+  (`tvmm/Sources/TVMM/PCIFunction.swift`), which the bridge forwards
+  in a 64-bit window the ACPI tables name
+  (`tvmm/Sources/TVMM/PCIBridge.swift`, `X64Acpi.swift`). A host
+  memory object is mapped where the guest places the BAR, and
+  FUSE_SETUPMAPPING and FUSE_REMOVEMAPPING make tvmm show the files'
+  pages in it, range by changed range
+  (`tvmm/Sources/TVMMLinux/FolderGrant.swift`, `KvmGate.swift`,
+  `DaxWindow.changes` in `tvmm/Sources/TVMM/Dax.swift`).
+  Run here on KVM with the 6.8 kernel: a Linux guest mounts a writable
+  and a read-only folder with `-o dax`, reads 3 MB files, writes in
+  place across a range boundary, appends, reads six further files
+  through an 8 MiB window (so ranges are reclaimed and reused), writes
+  through `mmap`, truncates, and is refused a write to the read-only
+  folder; the host files hold what it wrote
+  (`linuxGuestReadsAndWritesFolderFilesThroughDaxWindows`,
+  `tests/TVMMTests/LinuxFolders.swift`). Unit tests:
+  `tests/TVMMTests/DaxWindows.swift` (the BAR, its placement, the
+  changes between extent sets and their benchmark),
+  `kvmMemoryObjectShowsFileRanges` (`KvmGate.swift`),
+  `x64AcpiBridgeNamesItsSixtyFourBitWindow` (`X64Platform.swift`).
+  - **Limit:** a guest that touches a mapped page beyond the host
+    file's end (the file was shortened on the host, or the guest reads
+    a mapping past the end outside its own file system's checks) is
+    not served: its run ends with a host error. It harms only itself.
+  - **Limit:** the VMX monitor gate cannot show files; a machine on it
+    has folders without windows. The arm64 device tree
+    (`PCIFirmware.swift`) names no 64-bit range; no arm64 machine
+    composes folders.
+  - **Not verified:** a Tessera guest with a folder is handed the
+    64-bit range in `_CRS`; no Tessera guest test mounts a folder.
+  - For the fuzz harness: its `tvmm-fs` target constructs the BAR-0
+    form, which is unchanged.
+  The snapshot and picker gaps above stand; the section stays Partial.
 
 - At 7912. The entry VM-055 wrote in "§24.2 Memory" above (the change
   of 7857) was read against its sources and stands:

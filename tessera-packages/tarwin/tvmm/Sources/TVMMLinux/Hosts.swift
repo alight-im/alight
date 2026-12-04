@@ -294,6 +294,23 @@ private let randomWithoutWaiting: UInt32 = 1
 /// random source, read without waiting. Before the host's source is
 /// seeded it has nothing to give, and the device waits for it rather
 /// than hand the guest anything else.
+/// The TPM's random numbers (TPM2_GetRandom): the host's, and none rather
+/// than fewer when its generator is not seeded yet.
+final class TpmEntropy: VirtualTPMEntropySource {
+  func randomBytes(_ count: Int) -> [UInt8]? {
+    var bytes = [UInt8](repeating: 0, count: count)
+    var filled = 0
+    while filled < count {
+      let got = bytes.withUnsafeMutableBytes {
+        hostRandom($0.baseAddress! + filled, count - filled, randomWithoutWaiting)
+      }
+      guard got > 0 else { return nil }
+      filled += got
+    }
+    return bytes
+  }
+}
+
 final class EntropySource: DeviceHost, EntropyHost, @unchecked Sendable {
   var device: VirtioRNG?
   /// The thread that waits for the host's source to be seeded, if one

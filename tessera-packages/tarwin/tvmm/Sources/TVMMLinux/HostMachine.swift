@@ -12,7 +12,8 @@ import TarwinBoot
 // runs it.
 //
 // The machine: RAM from zero, a virtio console in slot 1, virtio disks
-// from slot 2 and the virtio-fs devices of its folders after them, a
+// from slot 2, the virtio-fs devices of its folders after them and its
+// virtio-input devices after those, a
 // virtio socket device in slot 28 when the guest has sockets
 // with its host, a virtio memory balloon in slot 29, a virtio entropy device in slot 30, a virtio network device
 // on tvmm's NAT in slot 31 when the guest has a network, the ECAM segment and the PCI memory window below 4 GiB, the
@@ -23,6 +24,10 @@ import TarwinBoot
 public struct HostMachineConfiguration {
   public var memoryBytes: UInt64
   public var cpus = 1
+  /// The processors the machine can have (§24.4 CPU hot-plug, VM-063): the
+  /// guest starts with `cpus` of them and `HostMachineControl.addCpu` adds
+  /// the others. Nil: no more than it starts with.
+  public var maximumCpus: Int?
   /// The processor feature groups the guest has, of those the host has
   /// (§24.2, VM-052); nil: every group the host has.
   public var cpuFeatures: TvmmX64Features?
@@ -31,6 +36,9 @@ public struct HostMachineConfiguration {
   /// The host folders the guest was granted (§24.3 virtio-fs), each a
   /// device the guest mounts by the folder's tag.
   public var folders: [HostMachineFolder] = []
+  /// The guest's input devices and the socket of their router (§24.3
+  /// virtio-input; nil: no input device).
+  public var input: HostMachineInput?
   /// The guest's network attachment (nil: no network device).
   public var network: HostMachineNetwork?
   /// The guest's sockets with its host (nil: no socket device).
@@ -88,6 +96,7 @@ public final class HostMachineControl: Sendable {
     var snapshot: Snapshot?
     var lane: Lane?
     var balloon: MemoryBalloon?
+    var addCpu: (() -> Bool)?
   }
   private let attached = Mutex(Attached())
 
@@ -99,11 +108,23 @@ public final class HostMachineControl: Sendable {
 
   func attach(
     machine: TvmmNativeMachine, ram: GuestRam, lane: Lane, balloon: MemoryBalloon,
-    snapshot: @escaping Snapshot
+    addCpu: @escaping () -> Bool, snapshot: @escaping Snapshot
   ) {
     attached.withLock {
-      $0 = Attached(machine: machine, ram: ram, snapshot: snapshot, lane: lane, balloon: balloon)
+      $0 = Attached(
+        machine: machine, ram: ram, snapshot: snapshot, lane: lane, balloon: balloon,
+        addCpu: addCpu)
     }
+  }
+
+  /// Add a processor to the running machine (§24.4 CPU hot-plug, VM-063):
+  /// the next of those it can have and does not have yet. The guest is told
+  /// and brings it online when it chooses to. Called from a thread that
+  /// runs none of the machine's vCPUs. False when no machine is running,
+  /// it has every processor it can have, or the vCPU could not be made.
+  @discardableResult public func addCpu() -> Bool {
+    guard let add = attached.withLock({ $0.addCpu }) else { return false }
+    return add()
   }
 
   /// Ask the guest to give up `bytes` of its memory, a multiple of 4096
@@ -195,6 +216,9 @@ public struct HostMachineMemory: Sendable, Equatable {
 /// What the machine's builder gives the boot-image installer.
 struct HostMachineParts {
   let ram: GuestRam
+  /// Where the machine's functions have their 64-bit BARs, when it has a
+  /// device with one (a folder's DAX window, VM-060).
+  let pciWindow: GuestAperture?
   let topology: MachineCpuTopology
   let power: TvmmX64PowerControl
 }
@@ -206,6 +230,9 @@ struct HostMachineEntry {
   var system: TvmmX64SystemState?
   /// Integer registers the entry convention sets besides `state`.
   var registers: [(index: Int, value: UInt64)] = []
+  /// What the boot loader of this boot measures into the machine's TPM
+  /// before the guest runs (section 6.4 rule 1), in order.
+  var measurements: [TvmmBootMeasurement] = []
 }
 
 enum HostMachine {
@@ -216,7 +243,16 @@ enum HostMachine {
   static var deviceWindow: GuestAperture { .init(base: 0xe000_0000, length: 0x2000_0000) }
   /// As much RAM as a machine may have: with the window, 1 TiB of guest
   /// addresses, which every processor with nested paging can translate.
-  static let memoryLimit: UInt64 = (1 << 40) - deviceWindow.length
+  static let memoryLimit: UInt64 = (1 << 40) - deviceWindow.length - pciWindow.length
+  /// The last 32 GiB of those addresses are where the functions' 64-bit
+  /// BARs are placed: the folders' DAX windows (VM-060).
+  static var pciWindow: GuestAperture { .init(base: (1 << 40) - (32 << 30), length: 32 << 30) }
+  /// The 64-bit BAR a window of `bytes` is in.
+  static func windowBar(_ bytes: UInt64) -> UInt64 {
+    var size: UInt64 = 4096
+    while size < bytes { size *= 2 }
+    return size
+  }
   /// Where a machine with `bytes` of RAM has it.
   static func ramAperture(bytes: UInt64) -> GuestAperture? {
     guard bytes > deviceWindow.base else { return GuestAperture(base: 0, length: bytes) }
@@ -225,7 +261,7 @@ enum HostMachine {
   static var ecam: GuestAperture { .init(base: 0xe000_0000, length: 1 << 20) }
   static var pciMemory: GuestAperture { .init(base: 0xe010_0000, length: 0x0ff0_0000) }
   static let queueSize: UInt16 = 256
-  /// Disks and then folders take slots 2…27; the socket device, the balloon, the entropy
+  /// Disks, then folders, then input devices take slots 2…27; the socket device, the balloon, the entropy
   /// device and the network device have the last four.
   static let socketSlot = 28
   static let balloonSlot = 29
@@ -252,8 +288,15 @@ enum HostMachine {
     guard configuration.cpus >= 1, configuration.cpus <= 254 else {
       return .failure(.configuration("1 to 254 vCPUs"))
     }
-    guard configuration.disks.count + configuration.folders.count <= socketSlot - 2 else {
-      return .failure(.configuration("at most \(socketSlot - 2) disks and folders"))
+    let kinds = configuration.input?.devices ?? []
+    guard Set(kinds).count == kinds.count else {
+      return .failure(.configuration("an input device of each kind at most"))
+    }
+    guard
+      configuration.disks.count + configuration.folders.count + kinds.count <= socketSlot - 2
+    else {
+      return .failure(
+        .configuration("at most \(socketSlot - 2) disks, folders and input devices"))
     }
     for (index, folder) in configuration.folders.enumerated() {
       // A tag is how the guest names the folder: one device has it.
@@ -261,6 +304,21 @@ enum HostMachine {
         !configuration.folders[..<index].contains(where: { $0.tag == folder.tag })
       else {
         return .failure(.configuration("a folder's tag is 1 to 36 bytes and no other folder's"))
+      }
+      guard folder.windowBytes % (2 << 20) == 0, folder.windowBytes <= pciWindow.length else {
+        return .failure(.configuration("a folder's window is a multiple of 2 MiB"))
+      }
+    }
+    // Every window's BAR has a place in the 64-bit PCI window, whatever
+    // order the guest places them in.
+    let windowed = gate.showsFiles && configuration.folders.contains { $0.windowBytes != 0 }
+    if windowed {
+      let bars = configuration.folders.reduce(UInt64(0)) {
+        $0 + ($1.windowBytes == 0 ? 0 : windowBar($1.windowBytes))
+      }
+      guard bars <= pciWindow.length else {
+        return .failure(
+          .configuration("the folders' windows are at most \(pciWindow.length >> 30) GiB together"))
       }
     }
     if let sockets = configuration.sockets {
@@ -272,9 +330,12 @@ enum HostMachine {
     // those the configuration selects (§24.2, VM-052). Each vCPU is a core
     // of one socket, as the host's processors are taken to be.
     let count = configuration.cpus
+    let limit = configuration.maximumCpus ?? count
     let hostCount = gate.hostCpuCount
     let hostFeatures = TvmmX64Features(rawValue: gate.hostCpuFeatures)
-    guard count <= hostCount else {
+    guard count >= 1, limit >= count, limit <= hostCount,
+      limit <= Int(TvmmX64Events.ioApicIdentifier)
+    else {
       return .failure(.configuration("this host has \(hostCount) processors for vCPUs"))
     }
     let features = configuration.cpuFeatures ?? hostFeatures
@@ -285,7 +346,7 @@ enum HostMachine {
       return .failure(.configuration("a processor feature this host does not have"))
     }
     guard
-      let geometry = MachineCpuGeometry(sockets: 1, coresPerSocket: count, threadsPerCore: 1),
+      let geometry = MachineCpuGeometry(sockets: 1, coresPerSocket: limit, threadsPerCore: 1),
       let hostGeometry = MachineCpuGeometry(
         sockets: 1, coresPerSocket: hostCount, threadsPerCore: 1),
       let topology = MachineCpuTopology(
@@ -293,7 +354,7 @@ enum HostMachine {
         hostCommonFeatures: hostFeatures.rawValue, geometry: geometry, bootCount: count,
         selectedFeatures: features.rawValue),
       let power = TvmmX64PowerControl(sleepControlPort: 0x600, resetPort: 0x604),
-      let bridge = VirtioPCIBridge(aperture: pciMemory)
+      let bridge = VirtioPCIBridge(aperture: pciMemory, window: windowed ? pciWindow : nil)
     else { return .failure(.host) }
 
     let hypervisor = TvmmNativeHypervisor(gate: gate)
@@ -373,20 +434,80 @@ enum HostMachine {
     defer { for folder in folders { folder.stop() } }
     for (index, folder) in configuration.folders.enumerated() {
       let slot = 2 + disks.count + index
+      // The DAX window (VM-060): a memory object of the window's length
+      // that shows the files the guest maps, mapped in the guest where
+      // the guest places the window's BAR. A host whose memory objects
+      // cannot show files has the device without a window.
+      var window: FolderWindow?
+      let windowBytes = gate.showsFiles ? folder.windowBytes : 0
+      if windowBytes != 0 {
+        guard let object = gate.createMemory(length: windowBytes) else { return .failure(.host) }
+        handles.append(object)
+        var at: UInt64?
+        window = FolderWindow(
+          length: windowBytes,
+          show: { descriptor, fileOffset, writable, offset, length in
+            guard let descriptor else {
+              return gate.showNothing(inMemory: object, offset: offset, length: length)
+            }
+            return gate.show(
+              file: descriptor, fileOffset: fileOffset, writable: writable, inMemory: object,
+              offset: offset, length: length)
+          },
+          place: { address in
+            if let old = at {
+              _ = hypervisor.unmap(machine: machineHandle, guestAddress: old, length: windowBytes)
+              at = nil
+            }
+            // Only inside the bridge's window is the BAR decoded at all.
+            guard let address, address >= pciWindow.base,
+              windowBytes <= pciWindow.base + pciWindow.length - address,
+              case .success = hypervisor.map(
+                machine: machineHandle, memory: object, offset: 0, length: windowBytes,
+                guestAddress: address, permissions: [.read, .write])
+            else { return false }
+            at = address
+            return true
+          })
+      }
       guard
         let port = FolderPort(
-          folder: folder, memory: ram, lane: lane, deliver: deliver(slot: slot))
+          folder: folder, memory: ram, lane: lane, window: window, deliver: deliver(slot: slot))
       else { return .failure(.folder(folder.path)) }
       // One request queue: requests complete on the machine's lane, one
-      // at a time.
+      // at a time. The window holds as many ranges as it has 2 MiB pieces,
+      // up to what the device keeps.
       guard
         let device = VirtioFS(
           queueSize: queueSize, requestQueues: 1, vectors: 3, tag: Array(folder.tag.utf8),
-          host: port)
+          host: port, daxWindowSize: windowBytes,
+          daxExtentLimit: Int(min(4096, max(256, windowBytes >> 21))), daxWindowBar: true)
       else { return .failure(.configuration("a folder's tag is 1 to 36 bytes of UTF-8")) }
       guard bridge.install(device.function, slot: slot) else { return .failure(.host) }
       port.device = device
       folders.append(port)
+    }
+
+    // The guest's input devices (§24.3 virtio-input, VM-062), fed by the
+    // machine's input router through its socket.
+    var inputs: [InputPort] = []
+    var inputRouter: InputRouter?
+    defer { inputRouter?.stop() }
+    if let input = configuration.input {
+      for (index, kind) in kinds.enumerated() {
+        let slot = 2 + disks.count + folders.count + index
+        guard let port = InputPort(kind: kind, memory: ram, lane: lane, deliver: deliver(slot: slot)),
+          let device = VirtioInput(
+            queueSize: 64, vectors: 3, description: kind.description, host: port),
+          bridge.install(device.function, slot: slot)
+        else { return .failure(.host) }
+        port.device = device
+        inputs.append(port)
+      }
+      guard let router = InputRouter(path: input.path, lane: lane, ports: inputs) else {
+        return .failure(.input)
+      }
+      inputRouter = router
     }
 
     // The guest's sockets with its host (§24.3 virtio-vsock, VM-054): the
@@ -462,6 +583,11 @@ enum HostMachine {
         functions.append((2 + disks.count + index, device.function))
       }
     }
+    for (index, port) in inputs.enumerated() {
+      if let device = port.device {
+        functions.append((2 + disks.count + folders.count + index, device.function))
+      }
+    }
     if let device = socketLink?.device { functions.append((socketSlot, device.function)) }
     functions.append((balloonSlot, balloonDevice.function))
     functions.append((entropySlot, entropyDevice.function))
@@ -472,12 +598,38 @@ enum HostMachine {
     for (index, disk) in disks.enumerated() where !disk.features.readOnly {
       captured |= UInt64(1) << UInt64(index)
     }
-    guard
-      let shape = TvmmSnapshotShape(
-        memoryBytes: ramAperture.size, pageShift: 12, cpuCount: count,
-        requiredDevices: functions.reduce(0) { $0 | UInt64(1) << UInt64($1.slot) },
+    // The processors it has are part of its shape: a snapshot taken after
+    // processors were added is restored into a machine that starts with
+    // that many.
+    let fixedDevices =
+      UInt64(1) << UInt64(TvmmTpmWindow.snapshotDevice)
+      | UInt64(1) << UInt64(TvmmX64Events.snapshotDevice)
+    func shapeOf(cpus: Int) -> TvmmSnapshotShape? {
+      TvmmSnapshotShape(
+        memoryBytes: ramAperture.size, pageShift: 12, cpuCount: cpus,
+        requiredDevices: functions.reduce(fixedDevices) { $0 | UInt64(1) << UInt64($1.slot) },
         disks: captured, cpuFeatures: features.rawValue)
+    }
+    guard let shape = shapeOf(cpus: count) else { return .failure(.host) }
+
+    // The platform events (VM-063): the I/O APIC and the event registers.
+    // An interrupt of the I/O APIC is a message like any device's.
+    guard
+      let events = TvmmX64Events(
+        processorLimit: limit, bootProcessors: count,
+        deliver: { address, data in
+          let interrupt = TvmmInterrupt.message(first: address, second: UInt64(data), third: 0)
+          if case .success = hypervisor.inject(machine: machineHandle, interrupt) { return true }
+          return false
+        })
     else { return .failure(.host) }
+
+    // The machine's TPM (§24.2 Firmware, VM-061): its random numbers are the
+    // host's, and it has no NV indexes. Nothing reaches it but through the
+    // runtime and the snapshot paths, all on the lane.
+    guard let model = VirtualTPM(entropy: TpmEntropy(), platformAuthorization: [], indexes: [])
+    else { return .failure(.host) }
+    let tpm = TvmmTpmWindow(tpm: model)
 
     // The boot image, unless the machine starts from a snapshot.
     var boot: HostMachineEntry?
@@ -492,7 +644,11 @@ enum HostMachine {
         },
         applyDevice: { slot, state in
           lane.serialized {
-            functions.first { $0.slot == slot }?.function.restoreStoppedState(state) ?? false
+            if slot == TvmmTpmWindow.snapshotDevice { return tpm.restoreStoppedState(state) }
+            if slot == TvmmX64Events.snapshotDevice {
+              return events.restoreStoppedState(state, processors: count)
+            }
+            return functions.first { $0.slot == slot }?.function.restoreStoppedState(state) ?? false
           }
         },
         applyDisk: { index, name in
@@ -505,7 +661,8 @@ enum HostMachine {
         return .failure(.snapshot(error))
       }
     } else {
-      switch install(HostMachineParts(ram: ram, topology: topology, power: power)) {
+      switch install(HostMachineParts(
+        ram: ram, pciWindow: bridge.window, topology: topology, power: power)) {
       case .failure(let error): return .failure(error)
       case .success(let entry): boot = entry
       }
@@ -571,11 +728,12 @@ enum HostMachine {
     guard let bootCpus = machine.bootCpus(),
       let runtime = TvmmMachineRuntime(
         topology: topology, ram: ramAperture, ecam: ecam, pciMemory: pciMemory, executable: [],
-        bridge: bridge, bootCpus: bootCpus, power: power)
+        bridge: bridge, bootCpus: bootCpus, power: power, tpm: tpm, events: events)
     else { return .failure(.host) }
     if let boot {
       let prepared = lane.serialized {
-        runtime.prepareInitialBoot(entry: boot.entry, state: boot.state, system: boot.system)
+        tpm.startAndMeasure(boot.measurements)
+          && runtime.prepareInitialBoot(entry: boot.entry, state: boot.state, system: boot.system)
           && boot.registers.allSatisfy { cpu.writeIntegerRegister($0.index, value: $0.value) }
       }
       guard prepared else { return .failure(.host) }
@@ -605,15 +763,59 @@ enum HostMachine {
     if let input = configuration.consoleInput, !console.read(from: input) {
       return .failure(.host)
     }
+    // The router is heard once the devices have the state they start from.
+    if let inputRouter, !inputRouter.start() { return .failure(.host) }
+    // The processors added while the machine runs. Registered after the
+    // handles' release, so it runs before it: their threads have returned
+    // before any vCPU is closed.
+    let added = Added(present: count)
+    defer {
+      machine.stop()
+      lane.serialized { added.closed = true }
+      for thread in added.threads { thread.join() }
+      for handle in added.handles.reversed() { gate.close(handle: handle) }
+    }
     if let control = configuration.control {
       let hold = Shared(machine)
       // The snapshot the machine's dirty state is relative to.
       var last: UInt64 = 0
-      control.attach(machine: machine, ram: ram, lane: lane, balloon: balloon) { identifier, parent, stopping, volume in
+      let addCpu: () -> Bool = {
+        // One at a time: the lane is held from the choice of the processor
+        // until its thread has it running, and the new thread is on the
+        // lane only while this one sleeps on it.
+        lane.serialized {
+          guard !added.closed, hold.machine.endedOnLane == nil, added.present < limit else {
+            return false
+          }
+          let index = added.present
+          added.answer = nil
+          let thread = HostThread {
+            let machine = shared.machine
+            let made = machine.makeCpu(index: index)
+            lane.serialized {
+              if case .success(let cpu) = made {
+                added.handles.append(cpu.handle)
+                added.answer = true
+              } else {
+                added.answer = false
+              }
+              lane.wakeAll()
+            }
+            if case .success = made { _ = machine.runCpu(index: index) }
+          }
+          guard let thread else { return false }
+          added.threads.append(thread)
+          while added.answer == nil { lane.sleep() }
+          guard added.answer == true else { return false }
+          added.present += 1
+          // A stop of the machine needs the vCPU's thread to be running it.
+          while hold.machine.endedOnLane == nil, !hold.machine.everyCpuRuns { lane.sleep() }
+          return true
+        }
+      }
+      control.attach(machine: machine, ram: ram, lane: lane, balloon: balloon, addCpu: addCpu) { identifier, parent, stopping, volume in
         guard parent == 0 || parent == last else { return .failure(.mismatch) }
-        var states = [[UInt8]?](repeating: nil, count: count)
-        var checkpoint = Checkpoint(
-          epoch: identifier, requiredDevices: shape.requiredDevices, requiredCpus: UInt64(count))
+        var states = [[UInt8]?](repeating: nil, count: limit)
         let result = hold.machine.withStoppedCpus(
           perCpu: { cpu in
             states[cpu.index] = cpu.stoppedState()
@@ -627,6 +829,10 @@ enum HostMachine {
           // Stopped: every vCPU is out of the guest and settled, the
           // devices complete their requests inside the calls that made
           // them, and nothing else is on the lane.
+          let cpus = added.present
+          guard let shape = shapeOf(cpus: cpus) else { return .failure(.machine) }
+          var checkpoint = Checkpoint(
+            epoch: identifier, requiredDevices: shape.requiredDevices, requiredCpus: UInt64(cpus))
           guard checkpoint.start(identifier), checkpoint.stopped(true, true, true) else {
             return .failure(.machine)
           }
@@ -664,8 +870,12 @@ enum HostMachine {
             readMemory: { page, pages in
               ram.image(offset: UInt64(page) << 12, count: Int(pages) << 12)
             },
-            cpuState: { $0 < count ? states[$0] : nil },
-            deviceState: { slot in functions.first { $0.slot == slot }?.function.stoppedState() },
+            cpuState: { $0 < cpus ? states[$0] : nil },
+            deviceState: { slot in
+              if slot == TvmmTpmWindow.snapshotDevice { return tpm.stoppedState() }
+              if slot == TvmmX64Events.snapshotDevice { return events.stoppedState() }
+              return functions.first { $0.slot == slot }?.function.stoppedState()
+            },
             captureDisk: { index, name in
               index < disks.count && disks[index].capture(into: volume, as: name)
             })
@@ -690,6 +900,16 @@ enum HostMachine {
 private final class Shared: @unchecked Sendable {
   let machine: TvmmNativeMachine
   init(_ machine: TvmmNativeMachine) { self.machine = machine }
+}
+
+/// The processors added to the running machine; lane state.
+private final class Added: @unchecked Sendable {
+  var present: Int
+  var closed = false
+  var answer: Bool?
+  var threads: [HostThread] = []
+  var handles: [UInt64] = []
+  init(present: Int) { self.present = present }
 }
 
 /// What the first vCPU's thread and the others agree on, on the lane.

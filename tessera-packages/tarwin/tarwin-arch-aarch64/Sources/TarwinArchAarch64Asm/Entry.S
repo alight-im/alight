@@ -2936,6 +2936,127 @@ tarwin_aarch64_read_erxaddr:
     mrs x0, erxaddr_el1
     ret
 
+/* Self-hosted debug registers (Tarwin section 28.5; decision AA-066).
+ *
+ * MDSCR_EL1 holds the software-step and the breakpoint and watchpoint
+ * enables.  The OS lock and the OS double lock come out of reset in states
+ * that suppress debug exceptions other than BRK; writing zero to both lets
+ * the monitor's exceptions be generated.  Composition code calls these
+ * through the Swift debug unit, which checks every index against
+ * ID_AA64DFR0_EL1 first: a breakpoint or watchpoint register the CPU does
+ * not implement is UNDEFINED.
+ */
+.balign 16
+.globl tarwin_aarch64_read_id_aa64dfr0
+tarwin_aarch64_read_id_aa64dfr0:
+    bti c
+    mrs x0, id_aa64dfr0_el1
+    ret
+
+.balign 16
+.globl tarwin_aarch64_read_mdscr
+tarwin_aarch64_read_mdscr:
+    bti c
+    mrs x0, mdscr_el1
+    ret
+
+.balign 16
+.globl tarwin_aarch64_write_mdscr
+tarwin_aarch64_write_mdscr:
+    bti c
+    msr mdscr_el1, x0
+    isb
+    ret
+
+.balign 16
+.globl tarwin_aarch64_debug_unlock
+tarwin_aarch64_debug_unlock:
+    bti c
+    msr osdlr_el1, xzr
+    msr oslar_el1, xzr
+    isb
+    ret
+
+/* uint64_t read(index) and void write(index, value) for one of the four
+ * indexed debug register families.  The register number is part of the
+ * instruction encoding, so each routine is a chain of compares over the
+ * sixteen encodings; an index of sixteen or more reads zero and writes
+ * nothing.  No stack, no indirect branch.
+ */
+.macro TARWIN_DEBUG_READ_CASE reg, index
+    cmp x9, #\index
+    b.ne 1f
+    mrs x0, \reg\index\()_el1
+    ret
+1:
+.endm
+.macro TARWIN_DEBUG_WRITE_CASE reg, index
+    cmp x0, #\index
+    b.ne 1f
+    msr \reg\index\()_el1, x1
+    b 2f
+1:
+.endm
+.macro TARWIN_DEBUG_INDEXED reg
+.balign 16
+tarwin_aarch64_read_\reg:
+    bti c
+    mov x9, x0
+    mov x0, xzr
+    TARWIN_DEBUG_READ_CASE \reg, 0
+    TARWIN_DEBUG_READ_CASE \reg, 1
+    TARWIN_DEBUG_READ_CASE \reg, 2
+    TARWIN_DEBUG_READ_CASE \reg, 3
+    TARWIN_DEBUG_READ_CASE \reg, 4
+    TARWIN_DEBUG_READ_CASE \reg, 5
+    TARWIN_DEBUG_READ_CASE \reg, 6
+    TARWIN_DEBUG_READ_CASE \reg, 7
+    TARWIN_DEBUG_READ_CASE \reg, 8
+    TARWIN_DEBUG_READ_CASE \reg, 9
+    TARWIN_DEBUG_READ_CASE \reg, 10
+    TARWIN_DEBUG_READ_CASE \reg, 11
+    TARWIN_DEBUG_READ_CASE \reg, 12
+    TARWIN_DEBUG_READ_CASE \reg, 13
+    TARWIN_DEBUG_READ_CASE \reg, 14
+    TARWIN_DEBUG_READ_CASE \reg, 15
+    ret
+
+.balign 16
+tarwin_aarch64_write_\reg:
+    bti c
+    TARWIN_DEBUG_WRITE_CASE \reg, 0
+    TARWIN_DEBUG_WRITE_CASE \reg, 1
+    TARWIN_DEBUG_WRITE_CASE \reg, 2
+    TARWIN_DEBUG_WRITE_CASE \reg, 3
+    TARWIN_DEBUG_WRITE_CASE \reg, 4
+    TARWIN_DEBUG_WRITE_CASE \reg, 5
+    TARWIN_DEBUG_WRITE_CASE \reg, 6
+    TARWIN_DEBUG_WRITE_CASE \reg, 7
+    TARWIN_DEBUG_WRITE_CASE \reg, 8
+    TARWIN_DEBUG_WRITE_CASE \reg, 9
+    TARWIN_DEBUG_WRITE_CASE \reg, 10
+    TARWIN_DEBUG_WRITE_CASE \reg, 11
+    TARWIN_DEBUG_WRITE_CASE \reg, 12
+    TARWIN_DEBUG_WRITE_CASE \reg, 13
+    TARWIN_DEBUG_WRITE_CASE \reg, 14
+    TARWIN_DEBUG_WRITE_CASE \reg, 15
+2:  isb
+    ret
+.endm
+/* The exported names, written out: the link-contract check reads them here. */
+.globl tarwin_aarch64_read_dbgbvr
+.globl tarwin_aarch64_write_dbgbvr
+.globl tarwin_aarch64_read_dbgbcr
+.globl tarwin_aarch64_write_dbgbcr
+.globl tarwin_aarch64_read_dbgwvr
+.globl tarwin_aarch64_write_dbgwvr
+.globl tarwin_aarch64_read_dbgwcr
+.globl tarwin_aarch64_write_dbgwcr
+TARWIN_DEBUG_INDEXED dbgbvr
+TARWIN_DEBUG_INDEXED dbgbcr
+TARWIN_DEBUG_INDEXED dbgwvr
+TARWIN_DEBUG_INDEXED dbgwcr
+
 /* Clean the cache line containing kernel virtual address x0 to the point of
  * coherency and wait for completion.  The leading DSB closes the window in
  * which the property-table store could otherwise pass the cache maintenance

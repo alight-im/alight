@@ -201,6 +201,12 @@ public final class TvmmMachineRuntime {
   /// x64: the ACPI power-control registers the firmware tables publish.
   /// Without them the machine has no port-I/O device at all.
   public let power: TvmmX64PowerControl?
+  /// The machine's virtual TPM, at `TvmmTpmWindow.aperture`.
+  public let tpm: TvmmTpmWindow?
+  /// x64: the I/O APIC and the event registers (VM-063), at
+  /// `TvmmX64Events.ioApic` and `.registers`. A machine without them has
+  /// no processor hot-plug.
+  public let events: TvmmX64Events?
 
   private var cpus: [(any TvmmCpuBackend)?]
 
@@ -212,16 +218,35 @@ public final class TvmmMachineRuntime {
     executable: [GuestAperture],
     bridge: VirtioPCIBridge,
     bootCpus: [any TvmmCpuBackend],
-    power: TvmmX64PowerControl? = nil
+    power: TvmmX64PowerControl? = nil,
+    tpm: TvmmTpmWindow? = nil,
+    events: TvmmX64Events? = nil
   ) {
+    let tpmWindow = TvmmTpmWindow.aperture
+    let fixed = [TvmmX64Events.ioApic, TvmmX64Events.registers]
     guard power == nil || topology.architecture == .x64,
+      events == nil
+        || (topology.architecture == .x64 && events?.processorLimit == topology.maximumCount
+          && (0..<topology.maximumCount).allSatisfy {
+            events?.processorIsPresent($0) == ($0 < topology.bootCount)
+          }
+          && fixed.allSatisfy { window in
+            !machineAperturesOverlap(ram, window) && !machineAperturesOverlap(ecam, window)
+              && !machineAperturesOverlap(pciMemory, window)
+              && !(bridge.window.map { machineAperturesOverlap($0, window) } ?? false)
+          }),
+      tpm == nil
+        || (!machineAperturesOverlap(ram, tpmWindow) && !machineAperturesOverlap(ecam, tpmWindow)
+          && !machineAperturesOverlap(pciMemory, tpmWindow)
+          && !(bridge.window.map { machineAperturesOverlap($0, tpmWindow) } ?? false)),
       topology.identifiersAreUnique(), bootCpus.count == topology.bootCount,
       machineApertureValid(ram), machineApertureValid(ecam),
       machineApertureValid(pciMemory), ecam.length == 1 << 20,
       pciMemory.base == bridge.aperture.base,
       pciMemory.length == bridge.aperture.length,
       !machineAperturesOverlap(ram, ecam), !machineAperturesOverlap(ram, pciMemory),
-      !machineAperturesOverlap(ecam, pciMemory)
+      !machineAperturesOverlap(ecam, pciMemory),
+      bridge.window.map({ machineApertureValid($0) && !machineAperturesOverlap(ram, $0) }) ?? true
     else { return nil }
 
     var owners = Set<ObjectIdentifier>()
@@ -235,6 +260,8 @@ public final class TvmmMachineRuntime {
     self.pciMemory = pciMemory
     self.bridge = bridge
     self.power = power
+    self.tpm = tpm
+    self.events = events
     cpus = [(any TvmmCpuBackend)?](repeating: nil, count: topology.maximumCount)
     for (index, backend) in bootCpus.enumerated() { cpus[index] = backend }
 
@@ -257,15 +284,23 @@ public final class TvmmMachineRuntime {
   /// publication half; because the backing object is an input, no partial
   /// backing state can be published when visibility admission fails.
   public func installCpu(index: Int, backend: any TvmmCpuBackend) -> Bool {
-    // x64 and rv64 do not yet have platform power/hot-plug control planes in
-    // tvmm. Installing backing there would make a vCPU runnable without the
-    // firmware visibility and removal ownership the operation promises.
-    guard topology.architecture == .aarch64, index >= topology.bootCount,
-      index >= 0, index < cpus.count, cpus[index] == nil
+    // rv64 does not yet have a platform power/hot-plug control plane in
+    // tvmm, nor does an x64 machine without the event registers. Installing
+    // backing there would make a vCPU runnable without the firmware
+    // visibility the operation promises.
+    guard index >= topology.bootCount, index >= 0, index < cpus.count, cpus[index] == nil
     else { return false }
     for existing in cpus {
       if let existing, existing === backend { return false }
     }
+    if topology.architecture == .x64 {
+      // The guest finds the processor present in the event registers, is
+      // interrupted to look, and starts it with a startup message.
+      guard let events, events.addProcessor(index) else { return false }
+      cpus[index] = backend
+      return true
+    }
+    guard topology.architecture == .aarch64 else { return false }
 
     guard var control = psci, control.terminalEvent == nil,
       !control.cpuIsPresent(index)
@@ -353,7 +388,7 @@ public final class TvmmMachineRuntime {
         }
         committed = bridge.configWrite(
           offset: exit.address - ecam.base, width: width, value: exit.data)
-      } else if containsSpan(pciMemory, exit.address, byteCount) {
+      } else if bridge.decodes(address: exit.address, byteCount: byteCount) {
         switch bridge.writeDecoding(address: exit.address, width: width, value: exit.data) {
         case .hole, .completed:
           // A hot-removal or never-decoded BAR hole ignores writes, as the
@@ -366,6 +401,15 @@ public final class TvmmMachineRuntime {
         case .invalid:
           return .fault(.invalidMmioAccess(address: exit.address, width: exit.width))
         }
+      } else if let tpm, containsSpan(TvmmTpmWindow.aperture, exit.address, byteCount) {
+        tpm.write(
+          offset: exit.address - TvmmTpmWindow.aperture.base, width: width, value: exit.data)
+        committed = true
+      } else if let events,
+        let window = TvmmX64Events.window(address: exit.address, byteCount: byteCount)
+      {
+        events.write(window, offset: exit.address - window.base, width: width, value: exit.data)
+        committed = true
       } else {
         return .fault(.unmappedMmio(address: exit.address, width: exit.width, write: true))
       }
@@ -385,7 +429,7 @@ public final class TvmmMachineRuntime {
         return .fault(.deviceMmioFailure(address: exit.address, width: exit.width, write: false))
       }
       value = read & tvmmMask(width: width)
-    } else if containsSpan(pciMemory, exit.address, byteCount) {
+    } else if bridge.decodes(address: exit.address, byteCount: byteCount) {
       switch bridge.readDecoding(address: exit.address, width: width) {
       case .hole:
         value = tvmmMask(width: width)
@@ -398,6 +442,12 @@ public final class TvmmMachineRuntime {
       case .invalid:
         return .fault(.invalidMmioAccess(address: exit.address, width: exit.width))
       }
+    } else if let tpm, containsSpan(TvmmTpmWindow.aperture, exit.address, byteCount) {
+      value = tpm.read(offset: exit.address - TvmmTpmWindow.aperture.base, width: width)
+    } else if let events,
+      let window = TvmmX64Events.window(address: exit.address, byteCount: byteCount)
+    {
+      value = events.read(window, offset: exit.address - window.base, width: width)
     } else {
       return .fault(.unmappedMmio(address: exit.address, width: exit.width, write: false))
     }

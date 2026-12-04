@@ -62,7 +62,7 @@ public struct TcpConnection: ~Copyable {
   /// A connection discarded with sources still held reports them, so their
   /// pins never outlive it.
   deinit {
-    referenceHolds.each { referenceSink?.released.append(($0, false)) }
+    referenceHolds.each { referenceRelease?($0, false) }
   }
   public private(set) var state: TcpState = .idle
   public private(set) var path: TcpPath
@@ -98,11 +98,11 @@ public struct TcpConnection: ~Copyable {
   private var output = TcpOutputQueue(), corkUntil: UInt64?
   /// Where each segment is written before it is handed on.
   private var segmentRoom = TcpSegmentScratch()
-  /// Sources with bytes not yet acknowledged, oldest first, and where their
-  /// release is reported. Acknowledgment is cumulative, so sources finish in
-  /// the order they were written.
+  /// Sources with bytes not yet acknowledged, oldest first, and the
+  /// owner's report of their release (decision NET-077). Acknowledgment is
+  /// cumulative, so sources finish in the order they were written.
   private var referenceHolds = TcpReferenceHoldQueue()
-  private var referenceSink: TcpReferenceSink?
+  private var referenceRelease: ((UInt64, Bool) -> Void)?
   private var fastOpenStart: TcpFastOpenStart = .disabled
   /// Cookie learned from the SYN/ACK, for the composition-owned cache.
   public private(set) var fastOpenCookieReceived: TcpOptionBytes?
@@ -3025,10 +3025,10 @@ public struct TcpConnection: ~Copyable {
   }
   /// Queue a whole range of a pinned source behind the output already
   /// accepted. The stream holds the source until every byte is acknowledged
-  /// or given up, then reports it to `sink`. The send buffer budget admits
+  /// or given up, then reports it through `release`. The send buffer budget admits
   /// the range when it has any room: the memory is the sender's own.
   mutating func enqueueReferencedOutput(
-    _ range: TcpReference, sink: TcpReferenceSink, at now: UInt64
+    _ range: TcpReference, release: @escaping (UInt64, Bool) -> Void, at now: UInt64
   ) -> Bool {
     // A source is held once: a second range of a source still held is
     // refused, since its release could not be told from the first's.
@@ -3036,7 +3036,7 @@ public struct TcpConnection: ~Copyable {
       !referenceHolds.holds(range.source), stamp(now),
       referenceHolds.append(source: range.source, bytes: range.count)
     else { return false }
-    referenceSink = sink
+    referenceRelease = release
     output.append(range)
     bytesSent += UInt64(range.count)
     corkUntil = nil
@@ -3045,9 +3045,10 @@ public struct TcpConnection: ~Copyable {
   /// Queue a source range and drain what the windows admit.
   @_disfavoredOverload
   mutating func writeReferenced(
-    _ range: TcpReference, sink: TcpReferenceSink, at now: UInt64, emit: (TcpEmission) -> Bool
+    _ range: TcpReference, release: @escaping (UInt64, Bool) -> Void, at now: UInt64,
+    emit: (TcpEmission) -> Bool
   ) -> Bool {
-    guard enqueueReferencedOutput(range, sink: sink, at: now) else { return false }
+    guard enqueueReferencedOutput(range, release: release, at: now) else { return false }
     _ = drainOutput(at: now, emit: emit)
     return true
   }
@@ -3056,14 +3057,14 @@ public struct TcpConnection: ~Copyable {
   /// Bytes of the oldest held source were acknowledged.
   private mutating func referenceAcknowledged(_ source: UInt64, bytes: Int) {
     if referenceHolds.acknowledge(source: source, bytes: bytes) {
-      referenceSink?.released.append((source, true))
+      referenceRelease?(source, true)
     }
   }
   /// The connection gives up every source it holds. Flights keep their
   /// sequence space but no longer name released memory.
   private mutating func releaseAllReferences() {
     guard !referenceHolds.isEmpty else { return }
-    referenceHolds.each { referenceSink?.released.append(($0, false)) }
+    referenceHolds.each { referenceRelease?($0, false) }
     referenceHolds.removeAll()
   }
   /// Stop reading `source`: copy the bytes of it that are queued or not yet
@@ -3089,7 +3090,7 @@ public struct TcpConnection: ~Copyable {
     }
     guard readable, flights.adopt(source, read: read) else { return false }
     _ = referenceHolds.withdraw(source)
-    referenceSink?.released.append((source, false))
+    referenceRelease?(source, false)
     return true
   }
   /// Frame one retransmission within the current MTU and option budget. A

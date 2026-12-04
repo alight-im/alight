@@ -580,20 +580,24 @@ IP-082; `ServiceReplyWait` in `Sources/TarwinIPCObservers/ServiceCalls.swift`
 builds its words), which replies, then returns the next request in the buffers
 the reply left from.
 
-Below the call, `DirectSwitchCPU.replyAndWait`
+Below the call, `DirectSwitchCPU.replyAndWaitResult`
 (`Sources/TarwinIPCChannels/DirectSwitch.swift`) is the scheduler operation
 that publishes the reply, switches to the caller and leaves the server parked
 as a receiver in one step; `ServiceWaiters.adopt` then registers it, so the
 next call switches straight to a server that never ran in between (two
 switches a round trip, whatever the two threads' classes).
 `tests/TarwinIPCTests/ServiceWaiterTests.swift` shows that over the test
-scheduler. `TarwinSched.BootstrapCPU` does not have the operation yet and
-gets the default, which replies and leaves the server schedulable: there the
-one system call replies and then receives, saving a kernel entry per request
-but not the server's extra run, so a server that does not outrank its client
-is still found not waiting and that call takes the queued path. Closing this
-needs `BootstrapCPU.replyAndWait` in `tarwin-sched`; nothing else here
-changes when it arrives.
+scheduler and over `TarwinSched.BootstrapCPU`. The production scheduler's
+native fused operation is `BootstrapCPU.replyAndWait`, returning the
+scheduler's own result type because `tarwin-sched` does not depend on IPC.
+`SchedulerBridge` converts it into the IPC boundary's
+`DirectSwitchCPU.replyAndWaitResult`: a server that replies in the waiting
+form is parked again before its caller runs, the registry adopts that
+receiver, and the next call switches straight to it although the server never
+ran in between. A scheduler without the operation can still use the
+boundary's default, which replies and leaves the server schedulable; there
+the one system call saves a kernel entry per request but not the server's
+extra run.
 
 ## Rings over the memory manager
 
