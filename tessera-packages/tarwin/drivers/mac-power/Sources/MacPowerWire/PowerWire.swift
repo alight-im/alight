@@ -52,8 +52,30 @@ public struct PowerSourceSample: Equatable, Sendable {
 }
 public enum PowerKind {
   public static let sources: UInt16 = 1, environment: UInt16 = 2, sleep: UInt16 = 3, wake: UInt16 = 4
+  public static let sleepCancelled: UInt16 = 5, willPowerOn: UInt16 = 6
 }
-public enum PowerSystemEvent: Sendable { case sleep, wake }
+public enum PowerSystemEvent: Equatable, Sendable {
+  case sleep, wake, sleepCancelled, willPowerOn
+
+  public var kind: UInt16 {
+    switch self {
+    case .sleep: PowerKind.sleep
+    case .wake: PowerKind.wake
+    case .sleepCancelled: PowerKind.sleepCancelled
+    case .willPowerOn: PowerKind.willPowerOn
+    }
+  }
+
+  public init?(kind: UInt16) {
+    switch kind {
+    case PowerKind.sleep: self = .sleep
+    case PowerKind.wake: self = .wake
+    case PowerKind.sleepCancelled: self = .sleepCancelled
+    case PowerKind.willPowerOn: self = .willPowerOn
+    default: return nil
+    }
+  }
+}
 public enum PowerWire {
   public static let clock = HostClock()
   /// Largest payload a power frame can carry: a full 32-source snapshot.
