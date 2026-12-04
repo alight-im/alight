@@ -191,7 +191,27 @@ public struct SwiftPMDriver: Sendable {
         directories.append(modules)
       }
     }
-    return directories
+    var usable: [URL] = []
+    for directory in directories {
+      do {
+        if try Self.containsSwiftModule(in: directory) {
+          usable.append(directory)
+        } else {
+          console(
+            "note: KiOS module directory \(directory.path) contains no .swiftmodule entries; "
+              + "ignoring the incomplete module set")
+        }
+      } catch {
+        console("note: could not list KiOS modules at \(directory.path): \(error)")
+      }
+    }
+    return usable
+  }
+
+  /// Whether `directory` contains at least one Swift module interface.
+  static func containsSwiftModule(in directory: URL) throws -> Bool {
+    try FileManager.default.contentsOfDirectory(atPath: directory.path)
+      .contains { $0.hasSuffix(".swiftmodule") }
   }
 
   /// The module directory inside `base` a build for `destination`
