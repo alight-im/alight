@@ -14524,9 +14524,11 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     question 9). The order of the rule is PW-001 (Fair: frequency only;
     Serious: `Background` and `Utility`; Critical: `UserInitiated`), in
     `ClusterGovernor.reserve` (`Thermal.swift:165`) and in
-    `thermalThrottlePolicy` (`SchedulerPowerPolicy.swift:25`). `Default`
-    work is never restricted (`.standard`, `Thermal.swift:181`): the rule
-    names four of the six thread classes, see open question 18. On the
+    `thermalThrottlePolicy` (`SchedulerPowerPolicy.swift:25`). Since
+    TS-148 the scheduler enforces the `UserInitiated` cap for `Default`
+    work as well (`tarwin-sched/Sources/TarwinSched/PowerAndBalance.swift`),
+    so unclassified work cannot escape that step by staying unclassified;
+    the choice is recorded under question 18. On the
     hosted machine the zones reach the frequency pass since 2719
     (TS-123, section 12 above).
   - §26.4 rule 2, "Processes see the thermal state ... through
@@ -20031,15 +20033,13 @@ is the later reading.
    `Background` and `Utility` work, then caps `UserInitiated`, protecting
    `UserInteractive` and `Deadline` work". §12.1 has a sixth thread
    class, `Default`, between `UserInitiated` and `Utility`, which the
-   rule neither restricts nor protects. `tarwin-power` reads the silence
-   as "never restricted" (PW-001), so in the last step work the user is
-   waiting for is capped while unclassified work on the same cluster is
-   not, and a process escapes the cap on `UserInitiated` by not
-   classifying its threads. Reading `Default` with `UserInitiated` (the
-   last step caps every class below `UserInteractive`) or with `Utility`
-   would both keep the order of §12.2. Not changed in the specification:
-   which step takes `Default` is a choice of policy, and the text is not
-   contradicted by another section.
+   rule neither restricts nor protects. TS-148 resolves the implementation
+   choice by enforcing the `UserInitiated` cap for `Default` as well: the
+   alternative of leaving it unrestricted inverted the order of §12.2 and
+   let a process escape the cap by not classifying its threads, while
+   restricting it with `Utility` would have been stricter than the text
+   requires. The specification itself remains silent; this is an
+   implementation choice, not a claim that the text names `Default`.
 
 19. A timer's slack when the caller states none. §17.2 rule 1 gives a
    timer "a slack the caller states or the thread's QoS implies: up to

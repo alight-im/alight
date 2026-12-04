@@ -82,15 +82,17 @@ public struct KiosTree: Sendable {
   /// swift-collections) cannot build together.
   ///
   /// `destination` cross-builds the tree for one platform (Mac Catalyst
-  /// for Harmony). A cross build's modules go to
-  /// `usr/lib/kios/<triple>` so an SDK can hold every platform's modules
-  /// at once; a host build keeps the flat `usr/lib/kios` layout.
+  /// for Harmony), using `toolchain` when one is given. A cross build's
+  /// modules go to `usr/lib/kios/<triple>` so an SDK can hold every
+  /// platform's modules at once; a host build keeps the flat
+  /// `usr/lib/kios` layout.
   ///
   /// Returns the package names that built.
   @discardableResult
   public func build(
     into sdk: URL, using driver: SwiftPMDriver, configuration: BuildConfiguration = .debug,
-    extraSwiftFlags: [String] = [], excluding: Set<String> = [], destination: Destination? = nil
+    toolchain: String? = nil, extraSwiftFlags: [String] = [], excluding: Set<String> = [],
+    destination: Destination? = nil
   ) async throws -> [String] {
     var modules = sdk.appending(path: "usr/lib/kios", directoryHint: .isDirectory)
     if let destination,
@@ -102,6 +104,7 @@ public struct KiosTree: Sendable {
     var request = BuildRequest(package: umbrella.directory, configuration: configuration)
     request.kiosAliasing = false
     request.destination = destination
+    request.toolchain = toolchain
     request.extraSwiftFlags = extraSwiftFlags
     driver.console("Building \(umbrella.packages.count) packages as one graph")
     try await driver.build(request)

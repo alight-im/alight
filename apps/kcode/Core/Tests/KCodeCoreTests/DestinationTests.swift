@@ -69,6 +69,17 @@ struct DestinationTests {
     #expect(!command.arguments.contains("-target"))
   }
 
+  @Test func buildSettingsTripleIncludesTheExplicitArchitecture() throws {
+    var request = BuildRequest(package: URL(fileURLWithPath: "/tmp/p"))
+    request.destination = try Destination(specifier: "platform=macOS,arch=x86_64")
+    let settings = try SwiftPMDriver(console: .quiet).buildSettings(
+      for: request,
+      manifest: PackageManifest(name: "P", products: [], targets: [], dependencies: nil))
+    #expect(settings.contains { setting in
+      setting.0 == "TARGET_TRIPLE" && setting.1 == "x86_64-apple-macosx27.0"
+    })
+  }
+
   @Test func macOSVariantIsThePlainMac() throws {
     let destination = try Destination(specifier: "platform=macOS,variant=macOS")
     #expect(destination == (try Destination(specifier: "platform=macOS")))
