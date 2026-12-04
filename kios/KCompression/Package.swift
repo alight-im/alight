@@ -8,7 +8,7 @@ let package = Package(
         .library(name: "KCompression", targets: ["KCompression"]),
     ],
     targets: [
-        .target(name: "KCompression", path: "Sources/KCompression"),
+        .target(name: "KCompression", path: "Sources/KCompression", swiftSettings: [.unsafeFlags(["-enable-library-evolution"])]),
         .executableTarget(name: "KCompressionBenchmark", dependencies: ["KCompression"], path: "Sources/KCompressionBenchmark"),
         .testTarget(
             name: "KCompressionTests", dependencies: ["KCompression"], path: "Tests/KCompressionTests",
