@@ -20,7 +20,7 @@ jobs:
     name: macOS
     runs-on: xcode-27
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Require Xcode 27
         run: |
           version="$(xcodebuild -version)"
@@ -35,7 +35,7 @@ jobs:
     name: iOS simulator
     runs-on: xcode-27
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Require Xcode 27
         run: |
           version="$(xcodebuild -version)"
@@ -92,7 +92,7 @@ jobs:
       matrix:
         runner: [ubuntu-24.04, ubuntu-24.04-arm]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Build every product
         run: swift build
       - name: Test
