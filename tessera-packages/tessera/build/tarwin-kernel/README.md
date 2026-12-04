@@ -18,7 +18,7 @@ image per architecture (Tarwin §7.5), and the kernel's bootstrap from the
 | `Sources/TarwinKernel/DeviceMemory.swift` | The device tree read in place through the direct map, and device-register mappings (device attributes, never executable) taken downward from the end of the randomized allocator range. |
 | `Sources/TarwinKernel/Arch{Aarch64,X64,Rv64}.swift` | Table encodings, translation enabling, contexts, trap installation, exception and interrupt dispatch, and the local timer (GICv3 and the EL2 physical timer; x2APIC and the TSC deadline; the Sstc comparator), each through its architecture package. |
 | `Sources/TarwinKernel/ImageBoundaries.swift`, `BootRecord.swift` | Linker boundaries and offset-table rebasing; the record handed between stages. The memory primitives the compiler calls (`memcpy`, `memmove`, `memset`, `memcmp`, `bcmp`) are not here: the image links each architecture package's `Memory.S` (Tarwin §8.2). |
-| `Sources/TarwinKernel/Observation.swift` | The kernel log ring and per-CPU trace rings (§28.1, §28.2) in frames of the direct map, kept unattended (they hold their newest records, OB-073) while no service reads them; log lines of the stages, context-switch and interrupt trace events timed by the scheduler's Monotonic clock; their tails for the panic record (§28.4). |
+| `Sources/TarwinKernel/Observation.swift` | The kernel log ring and per-CPU trace rings (§28.1, §28.2) in frames of the direct map, kept unattended (they hold their newest records, OB-073) while no service reads them; log lines of the stages, context-switch, interrupt and wake-up trace events timed by the scheduler's Monotonic clock; their tails for the panic record (§28.4). |
 | `Sources/TarwinKernel/Panic.swift` | The panic path (§30.1, §28.4): the `tarwin_panic_platform_*` symbols `tarwin-panic`'s entries call. Registers and a frame-pointer backtrace of the panicking processor from its trap frame or from the processor as it runs; the record written by `tarwin-trace`'s capture into the memory map's panic-record extent through the direct map; the previous kernel's cause published at boot; reset through firmware (PSCI `SYSTEM_RESET` on aarch64, the reset control register on x64, SBI system reset on rv64). |
 | `Sources/TarwinKernelAsm/Platform.S` | The leaf routines that path needs and neither Swift nor the architecture packages provide: a snapshot of the caller's registers, interrupt masking, the wait and relax instructions, the firmware call, the x64 time-stamp counter and port write. |
 | `boot-check.sh` | Stages an image with `tarwin-image-stage` and boots it under QEMU; passes when the kernel publishes the processors stage without taking an exception (aarch64 and rv64 run with four processors, `BOOT_PROCESSORS` to change it; on rv64 the staging code is the SBI firmware that starts them and the machine has AIA with an interrupt file per hart); `panic`, `preempt`, `observe` and `guard` boot the probe variants. On aarch64 and rv64 the kernel is handed the emulated machine's own device tree. |
@@ -38,11 +38,13 @@ the startup thread when it is done; the stage is published when all have.
 
 `boot-check.sh … observe` boots the observation-probe variant
 (`TARWIN_KERNEL_OBSERVE_PROBE=1 ./build-kernel.sh …`): the preemption probe
-with the context-switch and interrupt trace classes on, ending in a kernel
-fault. It passes when the kernel that boots after the reset finds, in the
-panic record the first one left, a log tail whose newest entry is the
-diagnostic the record names and a trace tail holding the context switches
-and timer interrupts of the run (§28.4).
+with the context-switch, interrupt and wake-up trace classes on, ending in
+a kernel fault. It passes when the kernel that boots after the reset finds,
+in the panic record the first one left, a log tail whose newest entry is
+the diagnostic the record names and a trace tail holding the context
+switches, timer interrupts and wake-ups of the run (§28.4). The wake-ups
+are the probe's own: the startup thread's timed waits and the other
+processors waking it.
 
 `boot-check.sh … panic` boots the fault-probe variant
 (`TARWIN_KERNEL_FAULT_PROBE=1 ./build-kernel.sh …`, the same package objects

@@ -89,4 +89,15 @@ public struct Destination: Sendable, Equatable {
     guard let triple = platform.triple(osVersion: osVersion, architecture: arch) else { return [] }
     return ["--triple", triple]
   }
+
+  /// Compiler and linker flags every iOS-family build needs, independent of
+  /// how the destination was spelled: cross-import overlays are part of the
+  /// platform's module shape, and its products link the C++ runtime.
+  public var iOSFamilySwiftPMFlags: [String] {
+    guard platform.isIOSFamily else { return [] }
+    return [
+      "-Xswiftc", "-Xfrontend", "-Xswiftc", "-enable-cross-import-overlays",
+      "-Xlinker", "-lc++",
+    ]
+  }
 }

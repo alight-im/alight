@@ -96,9 +96,10 @@ func startObservation(
   else { return false }
   #if TARWIN_KERNEL_OBSERVE_PROBE
     // Conformance build only (boot-check.sh observe): what the trace
-    // service does when it starts a session of these two classes.
+    // service does when it starts a session of these classes.
     guard state.pointee.trace.gate.set(.contextSwitch, enabled: true),
-      state.pointee.trace.gate.set(.interrupt, enabled: true)
+      state.pointee.trace.gate.set(.interrupt, enabled: true),
+      state.pointee.trace.gate.set(.wake, enabled: true)
     else { return false }
   #endif
   record.pointee.observation = UInt64(UInt(bitPattern: state))
@@ -144,6 +145,18 @@ func traceInterrupt(number: UInt64, _ phase: KernelEventPhase) {
   }
 }
 
+/// Thread `thread` became runnable on this processor. `waker` is the thread
+/// that woke it, zero when none is identified: a timer or an interrupt did,
+/// or the waker ran on another processor and this one cannot name it.
+func traceWakeUp(thread: UInt64, waker: UInt64) {
+  guard let observation = kernelObservation() else { return }
+  _ = observation.pointee.trace.emit(
+    .wake, cpu: observingProcessor(), at: { schedulerMonotonicNow() }
+  ) {
+    .wakeUp(thread: thread, wakerThread: waker)
+  }
+}
+
 // MARK: The panic record's tails
 
 /// The log and trace tails of the stopped machine (§28.4), for the panic
@@ -175,6 +188,11 @@ struct ObservationTails {
 /// record names as its cause.
 let previousPanicTailsOffset = 4064
 
+/// Offset in the record page of the previous panic record's wake-up trace
+/// record count, a 64-bit word. It is a word of its own because the tails
+/// word's four 16-bit fields are full.
+let previousPanicWakesOffset = 4056
+
 /// Read the tails of the previous kernel's panic record and publish what
 /// they hold. Every entry is parsed: bytes that are not a record are not
 /// counted.
@@ -199,6 +217,7 @@ func publishPreviousPanicTails(
   }
   var switches: UInt64 = 0
   var interrupts: UInt64 = 0
+  var wakes: UInt64 = 0
   let itemCount = panicTraceTailItems(length: tails.traceBytes)
   index = 0
   while index < itemCount {
@@ -208,6 +227,7 @@ func publishPreviousPanicTails(
       switch item.record.kind {
       case .contextSwitch: switches += 1
       case .interrupt: interrupts += 1
+      case .wake: wakes += 1
       default: break
       }
     }
@@ -217,4 +237,6 @@ func publishPreviousPanicTails(
     | named << 48
   (UnsafeMutableRawPointer(record) + previousPanicTailsOffset)
     .storeBytes(of: word, as: UInt64.self)
+  (UnsafeMutableRawPointer(record) + previousPanicWakesOffset)
+    .storeBytes(of: wakes, as: UInt64.self)
 }

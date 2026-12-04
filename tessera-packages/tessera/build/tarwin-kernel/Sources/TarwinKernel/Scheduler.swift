@@ -257,6 +257,11 @@ func reschedule(_ event: BootCPU.Event) -> Bool {
   // now, which a wake below may replace in the run queue's own view.
   guard var decision = scheduler.pointee.queue.pointee.service(event, counter: counter)
   else { return false }
+  if case .wake(let wokenDirectly) = event {
+    // A wake the run queue accepted made the thread runnable; the waker is
+    // the running thread, the only caller a same-processor wake has.
+    traceWakeUp(thread: wokenDirectly, waker: UInt64(scheduler.pointee.current))
+  }
   // Threads another processor woke. One that is not asleep is refused by
   // the run queue and needs nothing: whoever wakes a thread first makes
   // true what the thread waits for, and the thread looks at it with
@@ -271,6 +276,9 @@ func reschedule(_ event: BootCPU.Event) -> Bool {
         .wake(context: UInt64(wokenID)), counter: counter)
     {
       decision = ready
+      // Another processor asked for this wake; which thread there did is
+      // not recorded, so the event names no waker.
+      traceWakeUp(thread: UInt64(wokenID), waker: 0)
       if scheduler.pointee.wakeAt[wokenID] != 0 {
         scheduler.pointee.wakeAt[wokenID] = 0
         scheduler.pointee.sleepers -= 1
@@ -296,6 +304,8 @@ func reschedule(_ event: BootCPU.Event) -> Bool {
           .wake(context: UInt64(id)), counter: counter)
       else { schedulerFault(11) }
       decision = woken
+      // A timer woke the thread; no thread is the waker.
+      traceWakeUp(thread: UInt64(id), waker: 0)
     }
   }
   guard

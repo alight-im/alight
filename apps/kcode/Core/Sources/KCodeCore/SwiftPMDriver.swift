@@ -211,6 +211,7 @@ public struct SwiftPMDriver: Sendable {
     }
     if let destination = request.destination {
       arguments += destination.swiftPMFlags
+      arguments += destination.iOSFamilySwiftPMFlags
     }
     if request.kiosAliasing {
       arguments += FrameworkAliases.swiftPMFlags(
@@ -260,6 +261,7 @@ public struct SwiftPMDriver: Sendable {
     }
     if let destination = request.destination {
       arguments += destination.swiftPMFlags
+      arguments += destination.iOSFamilySwiftPMFlags
     }
     if request.kiosAliasing {
       arguments += FrameworkAliases.swiftPMFlags(
@@ -294,6 +296,7 @@ public struct SwiftPMDriver: Sendable {
     }
     if let destination = request.destination {
       arguments += destination.swiftPMFlags
+      arguments += destination.iOSFamilySwiftPMFlags
     }
     if request.kiosAliasing {
       arguments += FrameworkAliases.swiftPMFlags(
@@ -337,6 +340,7 @@ public struct SwiftPMDriver: Sendable {
     }
     if let destination = request.destination {
       arguments += destination.swiftPMFlags
+      arguments += destination.iOSFamilySwiftPMFlags
     }
     let lines = try await ProcessRunner.output(
       of: Command(
