@@ -187,10 +187,14 @@ name: CI
 #   checkpoint is absent or older than the cadence slack. A separate attempt
 #   lease throttles full retries for a day: it is never green evidence, but
 #   it keeps overlapping uncancelled hourly batches or a red backstop from
-#   compounding into concurrent full matrices. Only scheduled runs publish
-#   either artifact because they alone are guaranteed to target the default
-#   branch; a manual full dispatch of another branch must not reset main's
-#   whole-tree clock.
+#   compounding into concurrent full matrices. Scheduled runs publish both
+#   artifacts unconditionally because they always target the default branch,
+#   while pushes and manual dispatches publish them only when the event's
+#   own ref test proves the default branch: a manual full dispatch of
+#   another branch must not reset main's whole-tree clock, but a green full
+#   dispatch of the default branch is the same whole-tree evidence a
+#   scheduled backstop is, so it refreshes the checkpoint rather than
+#   letting the cadence fire a redundant full matrix behind it.
 # - Mirror-boundary omissions are never a verdict, but a breakage inside the
 #   boundary is: a package whose local dependency closure is absent from the
 #   checkout is omitted only while the missing tree is one the mirror never
@@ -1261,7 +1265,7 @@ jobs:
       # of the revision verdict: a service outage merely loses the throttle,
       # which fails toward the safe but more expensive full-matrix direction.
       - name: Write the full-validation attempt lease
-        if: (github.event_name == 'schedule' || (github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch))) && steps.validation-base.outputs.cold-cache == '1'
+        if: (github.event_name == 'schedule' || ((github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == format('refs/heads/{0}', github.event.repository.default_branch))) && steps.validation-base.outputs.cold-cache == '1'
         continue-on-error: true
         run: |
           {
@@ -1270,7 +1274,7 @@ jobs:
             date -u '+started=%Y-%m-%dT%H:%M:%SZ\n'
           } > full-validation-attempt
       - id: full-attempt-first
-        if: (github.event_name == 'schedule' || (github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch))) && steps.validation-base.outputs.cold-cache == '1'
+        if: (github.event_name == 'schedule' || ((github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == format('refs/heads/{0}', github.event.repository.default_branch))) && steps.validation-base.outputs.cold-cache == '1'
         uses: actions/upload-artifact@v7
         continue-on-error: true
         with:
@@ -2835,7 +2839,7 @@ jobs:
           retention-days: 30
           overwrite: true
       - name: Write the full-validation checkpoint marker
-        if: success() && (github.event_name == 'schedule' || (github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch))) && needs.detect.outputs.cold-cache == '1'
+        if: success() && (github.event_name == 'schedule' || ((github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == format('refs/heads/{0}', github.event.repository.default_branch))) && needs.detect.outputs.cold-cache == '1'
         continue-on-error: true
         run: |
           {
@@ -2844,7 +2848,7 @@ jobs:
             date -u '+completed=%Y-%m-%dT%H:%M:%SZ\n'
           } > full-validation-checkpoint
       - id: full-marker-first
-        if: success() && (github.event_name == 'schedule' || (github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch))) && needs.detect.outputs.cold-cache == '1'
+        if: success() && (github.event_name == 'schedule' || ((github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == format('refs/heads/{0}', github.event.repository.default_branch))) && needs.detect.outputs.cold-cache == '1'
         uses: actions/upload-artifact@v7
         # The checkpoint is an optimisation of later runner demand, not part
         # of this revision's verdict. Retry a transient upload outage once,
