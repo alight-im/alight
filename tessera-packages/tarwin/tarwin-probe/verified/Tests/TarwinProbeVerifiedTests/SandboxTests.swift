@@ -27,6 +27,14 @@ func verifiedProbeTestCurrentFrame() -> UnsafeMutableRawPointer? { nil }
     #expect(word == probeHelperEntryAddress(helper))
   }
   #expect(vector[64...].allSatisfy { $0 == 0 })
+  #expect(installedProbeHelperVectorIsExact(belowText: text))
+
+  vector[8] ^= 1
+  #expect(!installedProbeHelperVectorIsExact(belowText: text))
+  #expect(installProbeHelperVector(belowText: text))
+  #expect(installedProbeHelperVectorIsExact(belowText: text))
+  vector[4095] = 1
+  #expect(!installedProbeHelperVectorIsExact(belowText: text))
 
   let unalignedText = UnsafeMutableRawBufferPointer(start: memory.baseAddress! + 4097, count: 16)
   #expect(probeHelperVectorPage(belowText: unalignedText) == nil)

@@ -73,6 +73,7 @@ public struct VerifiedProbeMachine<
 
   public func sealProbeText(_ text: UnsafeMutableRawBufferPointer) -> Bool {
     guard installProbeHelperVector(belowText: text),
+      installedProbeHelperVectorIsExact(belowText: text),
       let vector = probeHelperVectorPage(belowText: text)
     else { return false }
     guard unsafe backing.sealVerifiedProbeHelperVector(vector) else { return false }

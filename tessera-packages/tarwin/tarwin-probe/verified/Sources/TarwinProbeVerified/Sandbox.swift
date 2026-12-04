@@ -41,6 +41,50 @@ public func installProbeHelperVector(belowText text: UnsafeMutableRawBufferPoint
   return unsafe ProbeHelperVector.fill(page, entry: probeHelperEntryAddress)
 }
 
+/// Whether one helper-vector page is exactly the kernel-controlled vector:
+/// seven nonzero helper entries in slot order, little-endian, and zero in
+/// every other byte. The signed image never carries these addresses, so a
+/// nonzero byte outside the slots or a wrong/zero slot is evidence of memory
+/// corruption or incomplete installation, never a valid vector variation.
+@safe
+public func probeHelperVectorPageIsExact(
+  _ page: UnsafeRawBufferPointer, entry: (ProbeHelper) -> UInt64
+) -> Bool {
+  guard UInt64(page.count) == ProbeHelperVector.pageBytes else { return false }
+  var slot: UInt64 = 0
+  while slot < ProbeHelperVector.slots {
+    guard let helper = ProbeHelper(rawValue: slot) else { return false }
+    let expected = entry(helper)
+    guard expected != 0 else { return false }
+    var byte: UInt64 = 0
+    while byte < ProbeHelperVector.slotBytes {
+      let index = Int(slot * ProbeHelperVector.slotBytes + byte)
+      guard unsafe page[index] == UInt8((expected >> (byte * 8)) & 255) else { return false }
+      byte += 1
+    }
+    slot += 1
+  }
+  var index = Int(ProbeHelperVector.slots * ProbeHelperVector.slotBytes)
+  while index < page.count {
+    guard unsafe page[index] == 0 else { return false }
+    index += 1
+  }
+  return true
+}
+
+/// Whether the vector directly below canonical `text` is exactly the vector
+/// of this running kernel's helper entries. Loader compositions check this
+/// after installation and before making the page read-only; false means the
+/// image is not executable input and must not be sealed or published.
+@safe
+public func installedProbeHelperVectorIsExact(
+  belowText text: UnsafeMutableRawBufferPointer
+) -> Bool {
+  guard let page = probeHelperVectorPage(belowText: text) else { return false }
+  return probeHelperVectorPageIsExact(
+    UnsafeRawBufferPointer(page), entry: probeHelperEntryAddress)
+}
+
 /// The boot-time owner of native probe execution. Storage is fixed and
 /// per-CPU; entering a hit takes no lock and its cost is independent of how
 /// many probes are attached. `ProbeDispatcher` supplies exact trap recovery

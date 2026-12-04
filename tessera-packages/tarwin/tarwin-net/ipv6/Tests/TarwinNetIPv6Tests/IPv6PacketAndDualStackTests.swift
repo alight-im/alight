@@ -139,6 +139,115 @@ final class IPv6PacketAndDualStackTests: XCTestCase {
       stable)
   }
 
+  func testRFC6724ScopeLabelsAndLoopbackSourceSelection() throws {
+    let loopback = NetAddress(v6High: 0, low: 1)
+    let loopCandidate = try XCTUnwrap(
+      IPv6SourceCandidate(address: loopback, prefixLength: 128, interface: 0))
+    XCTAssertEqual(
+      IPv6SourceSelection.choose(destination: loopback, candidates: [loopCandidate]),
+      loopCandidate)
+
+    let linkDestination = NetAddress(v6High: 0xfe80_0000_0000_0000, low: 9)
+    let linkSource = try XCTUnwrap(
+      IPv6SourceCandidate(
+        address: NetAddress(v6High: 0xfe80_0000_0000_0000, low: 1), prefixLength: 64,
+        interface: 1))
+    let globalSource = try XCTUnwrap(
+      IPv6SourceCandidate(
+        address: NetAddress(v6High: 0x2001_0db8_0000_0000, low: 1), prefixLength: 64,
+        interface: 1))
+    XCTAssertEqual(
+      IPv6SourceSelection.choose(
+        destination: linkDestination, outgoingInterface: 1, candidates: [globalSource, linkSource]),
+      linkSource)
+
+    // ULA destinations and ULA sources share label 13 in the default RFC
+    // 6724 policy table; that rule precedes temporary preference and longest
+    // prefix matching.
+    let ulaDestination = NetAddress(v6High: 0xfd12_3456_0000_0000, low: 9)
+    let ulaSource = try XCTUnwrap(
+      IPv6SourceCandidate(
+        address: NetAddress(v6High: 0xfd12_3456_0000_0000, low: 1), prefixLength: 48,
+        interface: 1))
+    XCTAssertEqual(
+      IPv6SourceSelection.choose(
+        destination: ulaDestination, outgoingInterface: 1, candidates: [globalSource, ulaSource]),
+      ulaSource)
+    XCTAssertEqual(IPv6DefaultAddressPolicy.facts(for: NetAddress(v4: 0xc000_0202)).label, 4)
+  }
+
+  func testRFC6724TieBreakersUseCompositionFactsAndPrefixCaps() throws {
+    let destination = NetAddress(v6High: 0x2001_0db8_1234_5678, low: 9)
+    let broad = try XCTUnwrap(
+      IPv6SourceCandidate(
+        address: NetAddress(v6High: 0x2001_0db8_1234_5678, low: 1), prefixLength: 64,
+        interface: 1))
+    let exact = try XCTUnwrap(
+      IPv6SourceCandidate(
+        address: NetAddress(v6High: 0x2001_0db8_1234_5678, low: 2), prefixLength: 128,
+        interface: 1))
+    // The broad candidate shares every bit it has, but RFC 6724 caps common
+    // prefix length at its /64. The /128 candidate shares more than 64 bits
+    // with the destination and therefore wins rule 8.
+    XCTAssertEqual(
+      IPv6SourceSelection.choose(
+        destination: destination, outgoingInterface: 1, candidates: [broad, exact]),
+      exact)
+
+    let home = try XCTUnwrap(
+      IPv6SourceCandidate(
+        address: NetAddress(v6High: 0x2001_0db8_0000_0001, low: 1), prefixLength: 64,
+        interface: 1, home: true))
+    let careOf = try XCTUnwrap(
+      IPv6SourceCandidate(
+        address: NetAddress(v6High: 0x2001_0db8_0000_0001, low: 2), prefixLength: 64,
+        interface: 1, careOf: true))
+    let mobileDestination = NetAddress(v6High: 0x2001_0db8_0000_0001, low: 9)
+    XCTAssertEqual(
+      IPv6SourceSelection.choose(
+        destination: mobileDestination, outgoingInterface: 1, candidates: [careOf, home]),
+      home)
+    XCTAssertEqual(
+      IPv6SourceSelection.choose(
+        destination: mobileDestination, outgoingInterface: 1, preferHome: false,
+        candidates: [careOf, home]),
+      careOf)
+
+    let advertised = try XCTUnwrap(
+      IPv6SourceCandidate(
+        address: NetAddress(v6High: 0x2001_0db8_0000_0002, low: 1), prefixLength: 64,
+        interface: 1, advertisedByNextHop: true))
+    let otherRouter = try XCTUnwrap(
+      IPv6SourceCandidate(
+        address: NetAddress(v6High: 0x2001_0db8_0000_0002, low: 2), prefixLength: 64,
+        interface: 1, advertisedByNextHop: false))
+    let routedDestination = NetAddress(v6High: 0x2001_0db8_0000_0002, low: 9)
+    XCTAssertEqual(
+      IPv6SourceSelection.choose(
+        destination: routedDestination, outgoingInterface: 1,
+        candidates: [otherRouter, advertised]),
+      advertised)
+
+    let temporary = try XCTUnwrap(
+      IPv6SourceCandidate(
+        address: NetAddress(v6High: 0x2001_0db8_0000_0003, low: 1), prefixLength: 64,
+        temporary: true, interface: 1))
+    let stable = try XCTUnwrap(
+      IPv6SourceCandidate(
+        address: NetAddress(v6High: 0x2001_0db8_0000_0003, low: 2), prefixLength: 64,
+        interface: 1))
+    let privacyDestination = NetAddress(v6High: 0x2001_0db8_0000_0003, low: 9)
+    XCTAssertEqual(
+      IPv6SourceSelection.choose(
+        destination: privacyDestination, outgoingInterface: 1, candidates: [stable, temporary]),
+      temporary)
+    XCTAssertEqual(
+      IPv6SourceSelection.choose(
+        destination: privacyDestination, outgoingInterface: 1, preferTemporary: false,
+        candidates: [stable, temporary]),
+      stable)
+  }
+
   func testDualStackWireNormalizationIsExact() throws {
     let v4 = NetAddress(v4: 0xc000_0202)
     let mapped = try XCTUnwrap(v4.v4Mapped)

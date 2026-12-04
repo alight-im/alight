@@ -58,6 +58,40 @@ public protocol ProbeVerificationTrust {
   }
 }
 
+/// Exact byte-range disjointness for the immutable image and the fixed
+/// verification storage. The lower cryptographic composition cannot prove
+/// this for the image because it reaches image bytes through an accessor;
+/// this boundary has the contiguous resident image and therefore must prove
+/// it before the canonical signing input is written. Zero-length or
+/// unrepresentable ranges are not valid verification storage.
+@unsafe
+@inline(__always)
+private func probeVerificationStorageDisjoint(
+  _ firstBase: UnsafeRawPointer?, _ firstCount: UInt64,
+  _ secondBase: UnsafeRawPointer?, _ secondCount: UInt64
+) -> Bool {
+  guard let firstBase = unsafe firstBase, let secondBase = unsafe secondBase,
+    firstCount != 0, secondCount != 0
+  else {
+    return false
+  }
+  let firstStart = UInt64(UInt(bitPattern: firstBase))
+  let secondStart = UInt64(UInt(bitPattern: secondBase))
+  let firstEnd = firstStart.addingReportingOverflow(firstCount)
+  let secondEnd = secondStart.addingReportingOverflow(secondCount)
+  if firstEnd.overflow || secondEnd.overflow { return false }
+  return firstEnd.partialValue <= secondStart || secondEnd.partialValue <= firstStart
+}
+
+@unsafe
+@inline(__always)
+private func probeVerificationBufferDisjoint(
+  _ first: UnsafeRawBufferPointer, _ second: UnsafeRawBufferPointer
+) -> Bool {
+  unsafe probeVerificationStorageDisjoint(
+    first.baseAddress, UInt64(first.count), second.baseAddress, UInt64(second.count))
+}
+
 public enum ProbeImageVerification: Equatable, Sendable {
   case authentic(ProbeBuildIdentifier)
   /// The image or detached signature extent is malformed or larger than the
@@ -134,7 +168,7 @@ public struct ProbeSignatureVerifier<Trust: ProbeVerificationTrust>: ~Copyable {
   /// the canonical signing-input copy is built in the fixed scratch and never
   /// escapes. Revocation is evaluated against the image's BLAKE3-256 build
   /// identifier before either cryptographic primitive runs.
-  public func verify(
+  @unsafe public func verify(
     image: UnsafeRawBufferPointer, signature: UnsafeRawBufferPointer
   ) -> ProbeImageVerification {
     guard state.compareExchange(expected: 0, desired: 1, ordering: .sequentiallyConsistent)
@@ -142,10 +176,31 @@ public struct ProbeSignatureVerifier<Trust: ProbeVerificationTrust>: ~Copyable {
     else { return .busy }
     defer { state.store(0, ordering: .sequentiallyConsistent) }
 
-    guard UInt64(image.count) <= maximumImageBytes,
-      UInt64(signature.count) == ProbeDeviceSignatureLayout.bytes,
-      unsafe trust.probeEd25519PublicKey().count == 32,
-      unsafe trust.probeMLDSA65PublicKey().count == 1952
+    let ed25519Key = unsafe trust.probeEd25519PublicKey()
+    let mldsa65Key = unsafe trust.probeMLDSA65PublicKey()
+    let workElementCount = unsafe work.count
+    let workByteCount = UInt64(workElementCount).multipliedReportingOverflow(
+      by: UInt64(MemoryLayout<Int32>.stride))
+    var workBase: UnsafeRawPointer?
+    if let base = unsafe work.baseAddress {
+      unsafe workBase = UnsafeRawPointer(base)
+    }
+    let imageCount = image.count
+    let signatureCount = signature.count
+    let ed25519KeyCount = ed25519Key.count
+    let mldsa65KeyCount = mldsa65Key.count
+    guard imageCount != 0,
+      UInt64(imageCount) <= maximumImageBytes,
+      UInt64(signatureCount) == ProbeDeviceSignatureLayout.bytes,
+      ed25519KeyCount == 32,
+      mldsa65KeyCount == 1952,
+      !workByteCount.overflow,
+      unsafe probeVerificationBufferDisjoint(image, signature),
+      unsafe probeVerificationBufferDisjoint(image, ed25519Key),
+      unsafe probeVerificationBufferDisjoint(image, mldsa65Key),
+      unsafe probeVerificationBufferDisjoint(image, UnsafeRawBufferPointer(scratch)),
+      unsafe probeVerificationStorageDisjoint(
+        image.baseAddress, UInt64(imageCount), workBase, workByteCount.partialValue)
     else { return .malformedInput }
 
     var digestScratch = ProbeBlake3Scratch()
@@ -161,8 +216,8 @@ public struct ProbeSignatureVerifier<Trust: ProbeVerificationTrust>: ~Copyable {
       imageLength: UInt64(image.count),
       imageByte: { unsafe image[Int($0)] },
       signature: signature,
-      ed25519Key: trust.probeEd25519PublicKey(),
-      mldsa65Key: trust.probeMLDSA65PublicKey(),
+      ed25519Key: ed25519Key,
+      mldsa65Key: mldsa65Key,
       thisDevice: trust.probeDeviceKeyIsLocal(),
       revoked: false,
       scratch: scratch,

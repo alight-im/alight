@@ -9,6 +9,27 @@ extension NetAddress {
   /// IPv6 unique-local unicast, fc00::/7.
   public var isUniqueLocalV6: Bool { isV6 && high >> 57 == 0x7e }
 
+  /// Deprecated IPv6 site-local unicast, fec0::/10. RFC 6724 retains its
+  /// scope because existing deployments may still carry it.
+  public var isSiteLocalV6: Bool { isV6 && high >> 54 == 0x3fb }
+
+  /// RFC 6724's comparable scope. IPv6 multicast uses its scope field;
+  /// loopback and link-local unicast are link-local scope, deprecated
+  /// site-local unicast is site scope, and every other unicast (including
+  /// unique-local and transition forms) is global scope. IPv4 loopback and
+  /// auto-configuration addresses are link-local scope; other IPv4 addresses
+  /// are global scope.
+  public var rfc6724Scope: Int {
+    if isV6 {
+      if isMulticast { return Int(self[1] & 0x0f) }
+      if isLoopbackV6 || isLinkLocalV6 { return 2 }
+      if isSiteLocalV6 { return 5 }
+      return 14
+    }
+    if self[0] == 127 || (self[0] == 169 && self[1] == 254) { return 2 }
+    return 14
+  }
+
   /// IPv6 unicast that may be a source or destination of an ordinary
   /// packet. Documentation and reserved ranges are not special here: the
   /// network stack carries them exactly as routing policy says.
@@ -93,107 +114,242 @@ public struct IPv6Prefix: Equatable, Sendable {
   }
 }
 
+/// The two facts an RFC 6724 policy-table lookup supplies.
+public struct IPv6AddressPolicyFacts: Equatable, Sendable {
+  public let precedence: UInt8
+  public let label: UInt8
+
+  public init(precedence: UInt8, label: UInt8) {
+    self.precedence = precedence
+    self.label = label
+  }
+}
+
+/// RFC 6724's default policy table. Composition may override or extend it
+/// with a policy table object; these rows are the normative fallback every
+/// lookup starts from. The table lookup represents IPv4 as ::ffff/96 exactly
+/// as RFC 6724 requires.
+public enum IPv6DefaultAddressPolicy {
+  private static func mask(_ bits: Int) -> UInt64 {
+    bits == 64 ? UInt64.max : UInt64.max << UInt64(64 - bits)
+  }
+
+  private static func matches(
+    _ address: NetAddress, high baseHigh: UInt64, low baseLow: UInt64, length: Int
+  ) -> Bool {
+    if length == 0 { return true }
+    if length <= 64 {
+      return address.high & mask(length) == baseHigh & mask(length)
+    }
+    guard address.high == baseHigh else { return false }
+    let lowBits = length - 64
+    return lowBits == 0 || address.low & mask(lowBits) == baseLow & mask(lowBits)
+  }
+
+  /// The policy facts of an IPv4 or IPv6 address. IPv4 input is evaluated in
+  /// its IPv4-mapped IPv6 spelling; every address matches ::/0, so a lookup
+  /// always has an answer.
+  public static func facts(for address: NetAddress) -> IPv6AddressPolicyFacts {
+    let mapped = address.isV6 ? address : address.v4Mapped ?? address
+    if matches(mapped, high: 0, low: 1, length: 128) {
+      return IPv6AddressPolicyFacts(precedence: 50, label: 0)
+    }
+    if matches(mapped, high: 0, low: 0xffff_0000_0000, length: 96) {
+      return IPv6AddressPolicyFacts(precedence: 35, label: 4)
+    }
+    if matches(mapped, high: 0, low: 0, length: 96) {
+      return IPv6AddressPolicyFacts(precedence: 1, label: 3)
+    }
+    if matches(mapped, high: 0x2001_0000_0000_0000, low: 0, length: 32) {
+      return IPv6AddressPolicyFacts(precedence: 5, label: 5)
+    }
+    if matches(mapped, high: 0x2002_0000_0000_0000, low: 0, length: 16) {
+      return IPv6AddressPolicyFacts(precedence: 30, label: 2)
+    }
+    if matches(mapped, high: 0xfec0_0000_0000_0000, low: 0, length: 10) {
+      return IPv6AddressPolicyFacts(precedence: 1, label: 11)
+    }
+    if matches(mapped, high: 0x3ffe_0000_0000_0000, low: 0, length: 16) {
+      return IPv6AddressPolicyFacts(precedence: 1, label: 12)
+    }
+    if matches(mapped, high: 0xfc00_0000_0000_0000, low: 0, length: 7) {
+      return IPv6AddressPolicyFacts(precedence: 3, label: 13)
+    }
+    return IPv6AddressPolicyFacts(precedence: 40, label: 1)
+  }
+}
+
 /// One address the composition may choose as the source of an outgoing
 /// IPv6 packet. The candidate is already valid at the time of selection;
 /// lifetime expiry itself belongs to the address table.
 public struct IPv6SourceCandidate: Equatable, Sendable {
   public let address: NetAddress
   public let prefixLength: UInt8
-  /// False is RFC 4862's deprecated state.
+  /// False is RFC 4862's deprecated state. Loopback and transition forms
+  /// are always preferred by RFC 6724 when the composition models them.
   public let preferred: Bool
-  /// RFC 8981 temporary addresses are preferred by RFC 6724 rule 7.
+  /// RFC 8981 temporary addresses are preferred by RFC 6724 rule 7 unless
+  /// the invoking application reverses that preference.
   public let temporary: Bool
   /// The composition's interface index; source selection can prefer the
   /// interface the route uses without knowing what interfaces are.
   public let interface: UInt32
+  /// Mobile-IP home-address fact for RFC 6724 rule 4. An ordinary host
+  /// leaves both mobility facts false.
+  public let home: Bool
+  /// Mobile-IP care-of-address fact for RFC 6724 rule 4.
+  public let careOf: Bool
+  /// Whether the selected next-hop advertised this candidate's prefix. Nil
+  /// means the composition does not track RFC 6724 rule 5.5, in which case
+  /// that rule ties exactly as the RFC permits.
+  public let advertisedByNextHop: Bool?
 
   public init?(
     address: NetAddress, prefixLength: UInt8, preferred: Bool = true, temporary: Bool = false,
-    interface: UInt32 = 0
+    interface: UInt32 = 0, home: Bool = false, careOf: Bool = false,
+    advertisedByNextHop: Bool? = nil
   ) {
-    guard address.isUnicastV6, prefixLength <= 128 else { return nil }
+    // Loopback is not ordinary unicast, but it is the only valid candidate
+    // for a loopback destination and RFC 6724 explicitly treats it as a
+    // preferred address. Multicast and the unspecified address are the only
+    // forms RFC 6724 excludes from every candidate set.
+    guard address.isV6, !address.isUnspecified, !address.isMulticast, prefixLength <= 128
+    else { return nil }
     self.address = address
     self.prefixLength = prefixLength
     self.preferred = preferred
     self.temporary = temporary
     self.interface = interface
+    self.home = home
+    self.careOf = careOf
+    self.advertisedByNextHop = advertisedByNextHop
   }
 }
 
-/// RFC 6724 source-address selection for the facts Tarwin's IPv6 host stack
-/// has. Rules that need policy-table labels or care-of/home addresses are
-/// composition inputs rather than guessed here; the implemented ordering is
-/// exact for the remaining host facts: same address, scope, deprecated
-/// state, outgoing interface, temporary preference and longest matching
-/// prefix. The first candidate wins ties, making selection deterministic.
+/// RFC 6724 source-address selection. The pairwise rules are applied in
+/// their normative order: same address, appropriate scope, preferred over
+/// deprecated, home/care-of, outgoing interface, next-hop-advertised prefix,
+/// matching policy label, temporary preference and longest matching prefix
+/// capped by the source's own prefix length. The first candidate wins ties,
+/// which RFC 6724 leaves implementation-specific.
 public enum IPv6SourceSelection {
-  private static func scope(of address: NetAddress) -> Int {
-    if address.isLoopbackV6 { return 1 }
-    if address.isLinkLocalV6 { return 2 }
-    if address.isUniqueLocalV6 { return 3 }
-    return 4
+  private static func commonPrefix(_ candidate: IPv6SourceCandidate, _ destination: NetAddress)
+    -> Int
+  {
+    min(
+      candidate.address.commonV6PrefixLength(with: destination), Int(candidate.prefixLength))
   }
 
-  /// Zero means unusable for this destination; larger is closer. Link-local
-  /// and loopback destinations are strict. A multicast destination accepts a
-  /// unicast candidate whose scope is at least the multicast scope, with the
-  /// same link-local exception every multicast scope shares on one link.
-  private static func scopeScore(candidate: NetAddress, destination: NetAddress) -> Int {
-    if destination.isLoopbackV6 { return candidate.isLoopbackV6 ? 4 : 0 }
-    if destination.isLinkLocalV6 { return candidate.isLinkLocalV6 ? 4 : 0 }
-    if destination.isMulticast {
-      let required = Int(destination.multicastScopeV6 ?? 0)
-      let offered = scope(of: candidate)
-      if required <= 2 { return candidate.isLinkLocalV6 ? 4 : 0 }
-      return offered >= min(required, 4) ? 3 : 1
-    }
-    if destination.isUniqueLocalV6 {
-      if candidate.isUniqueLocalV6 { return 4 }
-      return candidate.isLinkLocalV6 || candidate.isLoopbackV6 ? 0 : 2
-    }
-    if candidate.isLinkLocalV6 || candidate.isLoopbackV6 { return 1 }
-    return candidate.isUniqueLocalV6 ? 3 : 4
+  /// RFC 6724 rule 4 as a three-way answer: positive prefers the left-hand
+  /// candidate, negative the right-hand candidate, zero a tie. The exact RFC
+  /// rule is partial for addresses with neither mobility fact; those cases
+  /// deliberately remain tied rather than inventing an ordering.
+  private static func mobilityOrder(
+    _ leftHome: Bool, _ leftCare: Bool, _ rightHome: Bool, _ rightCare: Bool
+  ) -> Int {
+    let leftBoth = leftHome && leftCare
+    let rightBoth = rightHome && rightCare
+    if leftBoth != rightBoth { return leftBoth ? 1 : -1 }
+    let leftOnlyHome = leftHome && !leftCare
+    let leftOnlyCare = !leftHome && leftCare
+    let rightOnlyHome = rightHome && !rightCare
+    let rightOnlyCare = !rightHome && rightCare
+    if leftOnlyHome && rightOnlyCare { return 1 }
+    if leftOnlyCare && rightOnlyHome { return -1 }
+    return 0
   }
 
   /// True when `candidate` is a better source for `destination` than
-  /// `current`. Both must already have passed `IPv6SourceCandidate.init`.
+  /// `current`. `preferTemporary` and `preferHome` are the invoking
+  /// application's RFC 5014-style reversals of rules 7 and 4.
   public static func better(
     candidate: IPv6SourceCandidate, than current: IPv6SourceCandidate,
-    destination: NetAddress, outgoingInterface: UInt32? = nil
+    destination: NetAddress, outgoingInterface: UInt32? = nil,
+    preferTemporary: Bool = true, preferHome: Bool = true
   ) -> Bool {
-    let candidateScope = scopeScore(candidate: candidate.address, destination: destination)
-    let currentScope = scopeScore(candidate: current.address, destination: destination)
-    if candidateScope != currentScope { return candidateScope > currentScope }
+    // Rule 1: prefer the same address.
+    if (candidate.address == destination) != (current.address == destination) {
+      return candidate.address == destination
+    }
+
+    // Rule 2: prefer appropriate scope. This is the RFC's pairwise rule,
+    // not a coarse reachability score: when both scopes are usable for the
+    // destination, the smaller sufficient scope wins.
+    let candidateScope = candidate.address.rfc6724Scope
+    let currentScope = current.address.rfc6724Scope
+    let destinationScope = destination.rfc6724Scope
+    if candidateScope < currentScope {
+      return candidateScope >= destinationScope
+    }
+    if currentScope < candidateScope {
+      return currentScope < destinationScope
+    }
+
+    // Rule 3: avoid deprecated addresses.
     if candidate.preferred != current.preferred { return candidate.preferred }
+
+    // Rule 4: prefer home addresses unless the invoking application asked
+    // for care-of addresses.
+    var mobility = mobilityOrder(
+      candidate.home, candidate.careOf, current.home, current.careOf)
+    if !preferHome { mobility = -mobility }
+    if mobility != 0 { return mobility > 0 }
+
+    // Rule 5: prefer the outgoing interface.
     if let outgoingInterface {
       let candidateInterface = candidate.interface == outgoingInterface
       let currentInterface = current.interface == outgoingInterface
       if candidateInterface != currentInterface { return candidateInterface }
     }
-    if candidate.temporary != current.temporary { return candidate.temporary }
-    let candidateMatch = candidate.address.commonV6PrefixLength(with: destination)
-    let currentMatch = current.address.commonV6PrefixLength(with: destination)
+
+    // Rule 5.5: prefer a prefix advertised by the selected next-hop when
+    // the composition tracks that fact for both candidates. Unknown facts
+    // tie; the RFC makes the rule conditional on tracking them.
+    if let candidateNextHop = candidate.advertisedByNextHop,
+      let currentNextHop = current.advertisedByNextHop,
+      candidateNextHop != currentNextHop
+    {
+      return candidateNextHop
+    }
+
+    // Rule 6: prefer matching policy labels. The default table is the
+    // normative fallback; richer composition tables layer over it.
+    let destinationLabel = IPv6DefaultAddressPolicy.facts(for: destination).label
+    let candidateLabel = IPv6DefaultAddressPolicy.facts(for: candidate.address).label
+    let currentLabel = IPv6DefaultAddressPolicy.facts(for: current.address).label
+    if (candidateLabel == destinationLabel) != (currentLabel == destinationLabel) {
+      return candidateLabel == destinationLabel
+    }
+
+    // Rule 7: prefer temporary addresses unless reversed by the caller.
+    if candidate.temporary != current.temporary {
+      return preferTemporary ? candidate.temporary : !candidate.temporary
+    }
+
+    // Rule 8: longest matching prefix, capped by each source address's own
+    // prefix length as RFC 6724 §2.2 defines CommonPrefixLen.
+    let candidateMatch = commonPrefix(candidate, destination)
+    let currentMatch = commonPrefix(current, destination)
     return candidateMatch > currentMatch
   }
 
-  /// Choose the best usable source. Nil means no candidate is usable for
-  /// the destination; callers fail closed rather than using peer evidence.
+  /// Choose the best source from the caller's candidate set. Candidate-set
+  /// construction (which interface and zone are eligible) belongs to the
+  /// composition; every candidate supplied here is ordered by the RFC rules.
+  /// Nil means the destination is not an IPv6 destination or the candidate
+  /// set is empty.
   public static func choose<C: Collection>(
-    destination: NetAddress, outgoingInterface: UInt32? = nil, candidates: C
+    destination: NetAddress, outgoingInterface: UInt32? = nil,
+    preferTemporary: Bool = true, preferHome: Bool = true, candidates: C
   ) -> IPv6SourceCandidate? where C.Element == IPv6SourceCandidate {
     guard destination.isV6, !destination.isUnspecified else { return nil }
     var best: IPv6SourceCandidate?
     for candidate in candidates {
-      if destination.isUnicastV6, candidate.address == destination {
-        return candidate
-      }
-      guard scopeScore(candidate: candidate.address, destination: destination) != 0 else {
-        continue
-      }
       if let current = best {
         if better(
           candidate: candidate, than: current, destination: destination,
-          outgoingInterface: outgoingInterface)
+          outgoingInterface: outgoingInterface, preferTemporary: preferTemporary,
+          preferHome: preferHome)
         { best = candidate }
       } else {
         best = candidate

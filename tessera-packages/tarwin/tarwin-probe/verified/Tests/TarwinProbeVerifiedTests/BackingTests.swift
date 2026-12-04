@@ -6,6 +6,12 @@ private final class BackingPort: ProbeVerifiedBackingPorts {
   var events: [String] = []
   var pinnedMemory: UnsafeMutableRawBufferPointer?
   var failText = false
+  var failSynchronization = false
+
+  func synchronizeVerifiedProbeInstructions(_ text: UnsafeMutableRawBufferPointer) -> Bool {
+    events.append("text-sync:\(text.count)")
+    return !failSynchronization
+  }
 
   func makeVerifiedProbeTextExecutable(_ text: UnsafeMutableRawBufferPointer) -> Bool {
     events.append("text-x:\(text.count)")
@@ -78,8 +84,33 @@ private func withBacking<R>(_ body: (borrowing ProbeVerifiedBackingStore<Backing
     #expect(finalRangeCount == 0)
     #expect(rangeFailures == 1)
     #expect(ports.events == [
-      "vector-r:4096", "text-x:100", "text-x:4",
+      "vector-r:4096", "text-sync:100", "text-x:100", "text-sync:4", "text-x:4",
       "text-w:100", "vector-w:4096", "text-w:4",
+    ])
+  }
+}
+
+@Test func instructionSynchronizationFailureLeavesTextUnsealed() {
+  withBacking { backing, ports in
+    let memory = UnsafeMutableRawBufferPointer.allocate(byteCount: 8192, alignment: 4096)
+    defer { memory.deallocate() }
+    let text = UnsafeMutableRawBufferPointer(start: memory.baseAddress! + 4096, count: 100)
+    ports.failSynchronization = true
+
+    let failedSeal = backing.sealVerifiedProbeText(text)
+    let rangesAfterFailure = backing.rangeCount
+    #expect(!failedSeal)
+    #expect(rangesAfterFailure == 0)
+    #expect(ports.events == ["text-sync:100"])
+
+    ports.failSynchronization = false
+    let coherentSeal = backing.sealVerifiedProbeText(text)
+    let rangesAfterSeal = backing.rangeCount
+    #expect(coherentSeal)
+    #expect(rangesAfterSeal == 1)
+    backing.unsealVerifiedProbeText(text)
+    #expect(ports.events == [
+      "text-sync:100", "text-sync:100", "text-x:100", "text-w:100",
     ])
   }
 }

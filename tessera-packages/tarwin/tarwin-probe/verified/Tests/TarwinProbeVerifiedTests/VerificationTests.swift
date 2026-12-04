@@ -99,6 +99,56 @@ private func withVerificationTrust<R>(
   #expect(admission(Array(goodWire.prefix(Int(ProbeDeviceSignatureLayout.bytes)))) == .malformedWire)
 }
 
+@Test func verificationStorageOverlappingImageIsMalformedBeforeCryptography() throws {
+  let keys = try #require(VerifiedDeviceKeyFixture())
+  let image = try #require(canonicalProbeImage())
+  let wire = try #require(keys.signedWire(image: image))
+  let maximumImageBytes: UInt64 = 8192
+  let scratchBytes = Int(ProbeSignatureVerifier<ProbeMemoryVerificationTrust>.scratchBytes(
+    imageBytes: maximumImageBytes)!)
+  let signatureBytes = Int(ProbeDeviceSignatureLayout.bytes)
+  let storage = UnsafeMutableRawBufferPointer.allocate(
+    byteCount: scratchBytes + image.count + signatureBytes + 64, alignment: 16)
+  let work = UnsafeMutableBufferPointer<Int32>.allocate(capacity: 2048)
+  defer {
+    storage.deallocate()
+    work.deallocate()
+  }
+
+  // The scratch extent deliberately overlaps the resident image by one byte.
+  // A verifier that canonicalized into it would rewrite the evidence being
+  // authenticated, so the boundary must refuse before either primitive runs.
+  let imageStart = storage.baseAddress! + scratchBytes - 1
+  image.withUnsafeBytes { source in
+    UnsafeMutableRawBufferPointer(start: imageStart, count: image.count).copyMemory(from: source)
+  }
+  let signatureStart = storage.baseAddress! + scratchBytes + image.count + 32
+  wire[image.count...].withUnsafeBytes { source in
+    UnsafeMutableRawBufferPointer(start: signatureStart, count: signatureBytes).copyMemory(
+      from: source)
+  }
+
+  keys.edPublic.withUnsafeBytes { ed in
+    keys.mlPublic.withUnsafeBytes { ml in
+      let trust = ProbeMemoryVerificationTrust(
+        ed25519Key: ed, mldsa65Key: ml, thisDevice: true,
+        keyRevoked: false, imageRevoked: { _ in false })
+      let scratch = UnsafeMutableRawBufferPointer(start: storage.baseAddress, count: scratchBytes)
+      guard let verifier = ProbeSignatureVerifier(
+        trust: trust, maximumImageBytes: maximumImageBytes,
+        scratch: scratch, work: work)
+      else {
+        Issue.record("verifier workspace refused")
+        return
+      }
+      let standing = unsafe verifier.verify(
+        image: UnsafeRawBufferPointer(start: imageStart, count: image.count),
+        signature: UnsafeRawBufferPointer(start: signatureStart, count: signatureBytes))
+      #expect(standing == .malformedInput)
+    }
+  }
+}
+
 @Test func admissionValidatesAttachmentMapsFromTheAuthenticatedImage() throws {
   let shape = ProbeMapShape(kind: .arrayMap, capacity: 16, elementSize: 8)
   let keys = try #require(VerifiedDeviceKeyFixture())
