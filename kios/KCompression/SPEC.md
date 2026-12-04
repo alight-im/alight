@@ -615,6 +615,19 @@ when the ring buffer fills, and at the end of the stream; a corrupted stream rep
 call that reaches the damage, after whatever earlier flushes produced. Every call therefore matches
 the platform for any input and output chunking (`StreamDecodingChunkingParityTests`).
 
+While commands are decoded, a step (one command prefix with its extra bits, one literal, one
+distance with its extra bits) that starts with at least 28 bytes of input left reads without
+checking for the end of the input: it fills the 64-bit accumulator with every whole byte it has room
+for, at most twice per step, so at least 57 bits are present before a symbol (15 bits at most) or a
+group of extra bits (48 at most for a command, 32 for a distance) is read. A step that starts with
+less input, a block switch, and a distance with more than 32 extra bits go through the checked
+reader, which can stop and report NEEDS_MORE_INPUT. Both readers take the same bits, and whole
+unread bytes go back to the input when a call ends, so the choice changes neither the output nor
+what a call consumes. A copy whose source and destination do not overlap and do not reach the end
+of the ring buffer is moved in 16-byte pieces when it is at most 32 bytes long; the bytes written
+past its end are within 16 bytes ahead of the new position, where no distance reaches (the largest
+distance is the window less 16), or in the 42 bytes of slack allocated past the ring buffer.
+
 Encoder structure (brotli 1.0.9, with the parameters the platform uses):
 
 - Window bits 22 (stream header bits `1011`); `lgblock` is 22 for qualities 0-1, 14 for 2-3,
