@@ -62,6 +62,25 @@ public enum HIDConsumerControl {
   }
 }
 
+/// One AppKit-independent snapshot of an indirect touch. The identity is the
+/// NSCopying object Apple supplies for the touch lifetime; tests can therefore
+/// exercise the same equality contract without constructing private NSTouch
+/// instances.
+struct HIDTouchSample {
+  let identity: any NSCopying & NSObjectProtocol
+  let x, y: Double
+  let phase: NSTouch.Phase
+  let resting: Bool
+}
+
+private struct HIDTouchContact {
+  var identity: (any NSCopying & NSObjectProtocol)?
+  var x: UInt16 = 0
+  var y: UInt16 = 0
+  var present = false
+  var confident = false
+}
+
 @MainActor public final class HIDEventTranslator {
   public var onLEDs: ((UInt8) -> Void)?
   public private(set) var focused = false
@@ -73,6 +92,7 @@ public enum HIDConsumerControl {
   private var tabletInRange = false
   private var tabletInverted = false
   private var consumer: UInt16 = 0
+  private var touchContacts: InlineArray<10, HIDTouchContact> = .init(repeating: HIDTouchContact())
   public init(channel: any HostedDeviceChannel) {
     self.channel = channel
   }
@@ -94,6 +114,8 @@ public enum HIDConsumerControl {
       tabletInRange = false
       tabletInverted = false
       emit(HIDKind.tablet, size: 13, time: timestampNs ?? Self.nowNs()) { _ in }
+      clearTouches()
+      emitTouch(time: timestampNs ?? Self.nowNs())
       emit(HIDKind.consumer, size: 2, time: timestampNs ?? Self.nowNs()) { _ in }
     }
     focused = value
@@ -114,6 +136,77 @@ public enum HIDConsumerControl {
       }
     }
   }
+  private func clearTouches() {
+    for index in 0..<10 { touchContacts[index] = HIDTouchContact() }
+  }
+
+  /// Encode the fixed ten-slot touchpad report. Bit zero of each slot's first
+  /// byte is Confidence, bit one is Tip Switch, and bits two through seven
+  /// carry the slot-stable contact identifier. Absent slots are zero. Scan time
+  /// wraps as a UInt16 in the descriptor's 100 microsecond units.
+  private func emitTouch(time: UInt64) {
+    emit(HIDKind.touch, size: 53, time: time) { p in
+      var active = 0
+      for slot in 0..<10 {
+        let contact = touchContacts[slot]
+        guard contact.identity != nil else { continue }
+        let base = slot * 5
+        p[base] = UInt8(slot + 1) << 2 | (contact.present ? 2 : 0) | (contact.confident ? 1 : 0)
+        Wire.write(UInt64(contact.x), to: p, at: base + 1, width: 2)
+        Wire.write(UInt64(contact.y), to: p, at: base + 3, width: 2)
+        if contact.present { active += 1 }
+      }
+      Wire.write((time / 100_000) & 0xffff, to: p, at: 50, width: 2)
+      p[52] = UInt8(active)
+    }
+  }
+
+  /// Apply the touch samples carried by one event. AppKit identities are stable
+  /// for a touch lifetime but may be copied, so slots are compared with `isEqual`.
+  /// The scan is bounded by the hardware/report maximum of ten contacts and
+  /// performs no allocation or growth with event history. Resting is a present
+  /// but unconfident contact state rather than a lifetime or tip end, so it
+  /// keeps its identity for a later active transition. Any end or cancellation
+  /// emits one final tip-up report before releasing the slot, regardless of the
+  /// last resting state.
+  func touchReport(_ samples: [HIDTouchSample], time: UInt64) {
+    var terminal: UInt16 = 0
+    for sample in samples {
+      var slot: Int?
+      for index in 0..<10 {
+        if touchContacts[index].identity?.isEqual(sample.identity) == true {
+          slot = index
+          break
+        }
+      }
+      if slot == nil {
+        for index in 0..<10 where touchContacts[index].identity == nil {
+          slot = index
+          break
+        }
+      }
+      guard let index = slot else { continue }
+      var contact = touchContacts[index]
+      contact.identity = sample.identity
+      contact.x = UInt16(normalized(sample.x))
+      // AppKit's indirect-surface origin is lower-left, while Tarwin's
+      // digitizer contract uses the same top-down Y direction as the native
+      // touchpad translators. Invert the normalized fraction before rounding
+      // so clamping still spans the complete u16 range symmetrically.
+      contact.y = UInt16(normalized(1 - sample.y))
+      let ended = sample.phase.contains(.ended)
+      let cancelled = sample.phase.contains(.cancelled)
+      contact.present = !ended && !cancelled
+      contact.confident = contact.present && !sample.resting
+      touchContacts[index] = contact
+      if cancelled || ended { terminal |= UInt16(1 << index) }
+    }
+    emitTouch(time: time)
+    for index in 0..<10 where terminal & UInt16(1 << index) != 0 {
+      touchContacts[index] = HIDTouchContact()
+    }
+  }
+
   private func consumerReport(_ time: UInt64) {
     emit(HIDKind.consumer, size: 2, time: time) { p in
       Wire.write(UInt64(consumer), to: p, at: 0, width: 2)
@@ -274,6 +367,20 @@ public enum HIDConsumerControl {
         Wire.write(fixed(Double(event.stageTransition)), to: p, at: 5, width: 4)
         Wire.write(UInt64(UInt32(clamping: event.stage)), to: p, at: 9, width: 4)
       }
+    case .gesture:
+      // Indirect trackpad contacts arrive as NSEventTypeGesture. Unlike the
+      // positional pointer frames above, these coordinates belong to the touch
+      // surface itself; converting them through the scanout window would invent
+      // a direct-touch relationship macOS does not report.
+      let samples = event.touches(matching: .any, in: nil).map {
+        HIDTouchSample(
+          identity: $0.identity, x: $0.normalizedPosition.x,
+          y: $0.normalizedPosition.y, phase: $0.phase, resting: $0.isResting)
+      }
+      // A type-29 event with no touches carries no lifecycle transition;
+      // emitting here would only repeat the current state as input noise.
+      guard !samples.isEmpty else { return }
+      touchReport(samples, time: time)
     case .systemDefined:
       guard event.subtype.rawValue == 8,
         let press = HIDConsumerControl.press(data1: event.data1),

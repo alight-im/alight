@@ -1,6 +1,8 @@
 import XCTest
 import HostedDeviceWire
 import MacHIDDriver
+@testable import MacHIDCapture
+import AppKit
 
 #if canImport(Glibc)
   import Glibc
@@ -137,6 +139,47 @@ final class HIDScaleBenchmarkTests: XCTestCase {
     let bytes = makeFrame(kind: HIDKind.consumer, payloadSize: 2)
     var popped = 0
     assertConstantCost("driver consumer translation", iterations: 100_000, batch: 5_000) {
+      bytes.withUnsafeBytes { driver.receive($0) }
+      while ring.pop() != nil { popped &+= 1 }
+    }
+    XCTAssertEqual(popped, 100_000)
+    withExtendedLifetime(host) {}
+  }
+
+  /// Ten simultaneous indirect contacts are the fixed upper edge of the
+  /// trackpad report. Host touch tracking, wire encoding, driver translation
+  /// and ring publication must remain fixed-cost across long event history.
+  @MainActor func testTouchTranslationCostDoesNotGrowAtScale() {
+    let (host, endpoint) = LoopbackChannel.pair()
+    let ring = InputRing(capacity: 64)!
+    let driver = MacHIDDriver(channel: endpoint, ring: ring)
+    let translator = HIDEventTranslator(channel: host)
+    translator.setFocused(true)
+    var samples: [HIDTouchSample] = []
+    for index in 0..<10 {
+      let identity: any NSCopying & NSObjectProtocol = NSString(string: "touch-\(index)")
+      samples.append(HIDTouchSample(
+        identity: identity, x: Double(index) / 10, y: Double(9 - index) / 10,
+        phase: .moved, resting: false))
+    }
+    translator.touchReport(samples, time: 1)
+    XCTAssertNotNil(ring.pop())
+    var popped = 0
+    assertConstantCost("end-to-end ten-contact touch translation", iterations: 20_000, batch: 2_000) {
+      translator.touchReport(samples, time: 1)
+      while ring.pop() != nil { popped &+= 1 }
+    }
+    XCTAssertEqual(popped, 20_000)
+    withExtendedLifetime((driver, host)) {}
+  }
+
+  /// Driver reception of one maximum-size touch frame is a fixed copy, never
+  /// a scan of prior contacts or report history.
+  func testTouchDriverTranslationCostDoesNotGrowAtScale() {
+    let (driver, ring, host) = translationDriver()
+    let bytes = makeFrame(kind: HIDKind.touch, payloadSize: 53)
+    var popped = 0
+    assertConstantCost("driver touch translation", iterations: 100_000, batch: 5_000) {
       bytes.withUnsafeBytes { driver.receive($0) }
       while ring.pop() != nil { popped &+= 1 }
     }
