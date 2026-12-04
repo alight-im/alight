@@ -581,6 +581,11 @@ let hostSuiteEntries: [HostSuiteEntry] = [
     filter: "TarwinPanicEntryTests",
     relatedCases: ["trace.panic-warm-reset", "trace.crash-report", "trace.stop-all"]),
   HostSuiteEntry(
+    "trace.watchdog-entry", suite: "probes", package: "tarwin-panic",
+    filter: "TarwinWatchdogEntryTests",
+    relatedCases: ["diagnostic.TARWIN-P0006", "trace.panic-warm-reset", "trace.crash-report"],
+    additionalSuites: ["platform"]),
+  HostSuiteEntry(
     "trace.panic-hosted", suite: "probes", package: "tarwin-panic/tests/HostedPanic",
     filter: "HostedPanicTests", relatedCases: ["trace.panic-warm-reset", "trace.crash-report"]),
   HostSuiteEntry(
@@ -1116,6 +1121,12 @@ let hostSuiteEntries: [HostSuiteEntry] = [
   HostSuiteEntry(
     script: "probe.aarch64.kernel-debug", suite: "probes",
     path: "tarwin-arch-aarch64/tests/KernelDebugProbe/run.sh",
+    relatedCases: ["trace.stop-all"],
+    additionalSuites: ["platform"],
+    requirements: [.qemu]),
+  HostSuiteEntry(
+    script: "probe.aarch64.kernel-debug-smp", suite: "probes",
+    path: "tarwin-arch-aarch64/tests/KernelDebugSMPProbe/run.sh",
     relatedCases: ["trace.stop-all"],
     additionalSuites: ["platform"],
     requirements: [.qemu]),

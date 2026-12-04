@@ -87,46 +87,82 @@ public struct KernelServiceThread {
   public init() { unsafe endpoint = nil }
 }
 
+/// Where a thread's synchronous message area lies in the page its thread
+/// control block starts. The fused `Thread.spawn` gives every thread one
+/// zeroed control page (EX-167), whose first 64 bytes are the control block.
+/// Bytes 64 through 223 are the §16.4 area: 128 payload bytes followed by
+/// four handle names. The rest of the page stays with the thread.
+///
+/// A kernel that pins each control page for its thread's lifetime and maps
+/// those pages consecutively in a kernel window passes the first page's
+/// payload address and a stride of one page to `KernelServiceAreas`. Direct
+/// delivery then writes the receiving process's own memory, with no copy
+/// through a kernel buffer (IP-090).
+public enum KernelServiceAreaLayout {
+  public static var threadControlBlockBytes: Int { 64 }
+  public static var messageBytesOffset: Int { 64 }
+  public static var messageNamesOffset: Int { 192 }
+  public static var endOffset: Int { 224 }
+}
+
 /// The per-thread message areas of Tarwin §16.4 rule 3: 128 bytes and four
-/// handles for each thread slot, in pinned kernel memory. A direct call or
-/// reply is written into the area of the thread it switches to, which
-/// copies it to its own user buffer when it runs: a switch never writes
-/// through the memory of a process that is not the one running.
+/// handle names for each thread slot. Their storage is pinned for as long as
+/// the areas exist. The strided form is the kernel window of the threads'
+/// control pages described by `KernelServiceAreaLayout`; the default compact
+/// form is kernel memory for kernels and tests that have not composed those
+/// pages yet. A direct call or reply is written into the area of the thread
+/// it switches to, which copies it to its own user buffer when it runs: a
+/// switch never writes through the memory of a process that is not the one
+/// running.
 ///
 /// The handles of such a message leave the sender's table at the switch and
-/// wait in the area in transit; the thread the area belongs to installs
-/// them in its own process's table when it runs (IP-080). A kernel calls
-/// `discard(slot:retire:)` when a thread ends, so handles it never ran to
-/// take are closed with it.
+/// wait in kernel transit slots, never in user memory; the thread the area
+/// belongs to installs them in its own process's table when it runs (IP-080).
+/// A kernel calls `discard(slot:retire:)` when a thread ends, so handles it
+/// never ran to take are closed with it.
 @safe
 public struct KernelServiceAreas: @unchecked Sendable {
   let bytes: UnsafeMutableRawBufferPointer
   let names: UnsafeMutableBufferPointer<UInt64>
   let grants: UnsafeMutableBufferPointer<ObjectGrant>
   let threads: UnsafeMutableBufferPointer<KernelServiceThread>
+  /// Bytes between one thread's 128-byte message area and the next.
+  let byteStride: Int
+  /// `UInt64` elements between one thread's four-name area and the next.
+  let nameStride: Int
 
   public static var areaBytes: Int { 128 }
   public static var areaNames: Int { 4 }
 
-  /// Pinned, uninitialized kernel memory that outlives the areas: one
+  /// Pinned, uninitialized memory that outlives the areas: one
   /// `KernelServiceThread` per thread slot, 128 bytes, four names and four
-  /// handles in transit each.
-  // Invariant: The caller's promise above; the counts are checked.
+  /// handles in transit each. `byteStride` is in bytes and `nameStride` in
+  /// `UInt64` elements; each must be at least one area. Their defaults are
+  /// the compact kernel-memory layout.
+  // Invariant: The caller's promise above; every slot's area is inside the
+  // buffer at its stride, which the counts are checked for.
   @_semantics("tarwin.context.any")
   public init?(
     threads: UnsafeMutableBufferPointer<KernelServiceThread>,
     bytes: UnsafeMutableRawBufferPointer, names: UnsafeMutableBufferPointer<UInt64>,
-    grants: UnsafeMutableBufferPointer<ObjectGrant>
+    grants: UnsafeMutableBufferPointer<ObjectGrant>, byteStride: Int = 128, nameStride: Int = 4
   ) {
-    guard threads.count > 0, bytes.count == threads.count * 128,
-      names.count == threads.count * 4, grants.count == threads.count * 4
+    guard threads.count > 0, byteStride >= 128, nameStride >= 4,
+      bytes.count >= 128, names.count >= 4, grants.count == threads.count * 4,
+      threads.count - 1 <= (bytes.count - 128) / byteStride,
+      threads.count - 1 <= (names.count - 4) / nameStride
     else { return nil }
     unsafe threads.initialize(repeating: KernelServiceThread())
-    unsafe names.initialize(repeating: 0)
+    for slot in 0..<threads.count {
+      let start = slot * nameStride
+      unsafe UnsafeMutableBufferPointer(rebasing: names[start..<(start + 4)]).initialize(repeating: 0)
+    }
     unsafe self.bytes = bytes
     unsafe self.names = names
     unsafe self.grants = grants
     unsafe self.threads = threads
+    self.byteStride = byteStride
+    self.nameStride = nameStride
   }
 
   // Invariant: As for `bytes(_:)`. A slot's storage is initialized only in
@@ -172,13 +208,15 @@ public struct KernelServiceAreas: @unchecked Sendable {
   @_semantics("tarwin.context.any")
   func bytes(_ slot: Int) -> UnsafeMutableRawBufferPointer {
     unsafe precondition(UInt(bitPattern: slot) < UInt(bitPattern: threads.count))
-    return unsafe UnsafeMutableRawBufferPointer(rebasing: bytes[(slot * 128)..<(slot * 128 + 128)])
+    let start = slot * byteStride
+    return unsafe UnsafeMutableRawBufferPointer(rebasing: bytes[start..<(start + 128)])
   }
 
   @_semantics("tarwin.context.any")
   func names(_ slot: Int) -> UnsafeMutableBufferPointer<UInt64> {
     unsafe precondition(UInt(bitPattern: slot) < UInt(bitPattern: threads.count))
-    return unsafe UnsafeMutableBufferPointer(rebasing: names[(slot * 4)..<(slot * 4 + 4)])
+    let start = slot * nameStride
+    return unsafe UnsafeMutableBufferPointer(rebasing: names[start..<(start + 4)])
   }
 
   @_semantics("tarwin.context.any")
