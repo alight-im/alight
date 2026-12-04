@@ -273,6 +273,10 @@ public struct KiosTree: Sendable {
       }
     }
     for toolBin in toolBins {
+      // A cross build of a graph without macro tools can have no host
+      // products directory at all; that is the normal empty case, while an
+      // existing but unreadable directory still deserves a note.
+      guard FileManager.default.fileExists(atPath: toolBin.path) else { continue }
       let entries: [String]
       do {
         entries = try FileManager.default.contentsOfDirectory(atPath: toolBin.path)
