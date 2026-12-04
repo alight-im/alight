@@ -30,6 +30,12 @@ calls $e11TarwinTrace17CrashReportWriterV4byte33_2A005CBC72AA30E1B78E2CB9DCB659B
 calls $e11TarwinTrace11PanicWriterV7sectionySbs5UInt8V_s6UInt64VAfHXEyAH_AFtXEtF $e11TarwinTrace12capturePanic__8capacity3put7persist15mirrorCommittedAA0D13CaptureResultOAA0A10DiagnosticO_xs6UInt64VyAL_s5UInt8VtXEyyXESbALXEtAA0D9SnapshotsRzlFAnLXEfU2_0A6Kernel18CapturedProcessors33_3D07C14E3D15CEA3791AEB1E228EC321LLV_TG5TA $e12TarwinKernel24panicPlatformWriteRecordys5UInt8VSPyADG_SitFys6UInt64V_ADtXEfU2_TA
 calls $e11TarwinTrace11PanicWriterV7sectionySbs5UInt8V_s6UInt64VAfHXEyAH_AFtXEtF04$e11a14Trace12capturec81__8capacity3put7persist15mirrorCommittedAA0D13CaptureResultOAA0A10DiagnosticO_xs6g7VyAL_s5f15VtXEyyXESbALXEtL23D9SnapshotsRzlFAnLXEfU_AA0aR0OTf1nncnn_n $e12TarwinKernel24panicPlatformWriteRecordys5UInt8VSPyADG_SitFys6UInt64V_ADtXEfU2_TA
 
+# A started processor's first upper-half fetch ends in its one indirect
+# jump, to the entry the composition publishes with the processor's stack
+# (Entry.S): that entry is the root of the new stack, not a callee charged
+# to this one.
+jumps tarwin_x64_secondary_high_half_entry
+
 # __stack_chk_fail (TarwinKernelAsm/Platform.S) loads RSP with the top of the
 # image's boot thread stack and enters tarwin_stack_check_failed by its one
 # indirect jump: the panic for a failed guard is the root of that stack, not
@@ -51,7 +57,9 @@ calls $e8TarwinMM0A15KernelAllocatorV15allocateCounted4size9alignment10descripto
 calls $e8TarwinMM16KernelHeapHandleV6finish33_C0157DC8AAB2D1AF4CA1E85907510242LLyySv_AA24AllocatorDestructionStepOtF0aC00C10InterruptsV_Tg5 $e12TarwinKernel11heapDestroy33_F4EFF96E2EFFE6CAEE425CC440B019DFLLyySVSg_Svs6UInt64VAFtXCvpfiyAD_SvA2FtcfU_To
 calls $e12TarwinKernel11heapDestroy33_F4EFF96E2EFFE6CAEE425CC440B019DFLLyySVSg_Svs6UInt64VAFtXCvpfiyAD_SvA2FtcfU_To $e12TarwinKernel15checkDescriptor33_F4EFF96E2EFFE6CAEE425CC440B019DFLLAA0b4TypeD0VvpfiySvcfU_To
 # The memory-tag operations (Tarwin 14.3): drawing a tag and storing it on
-# a range. Their only targets are the heap stage's two entries.
+# a range. x64 has no memory tagging, so the heap never constructs the
+# platform at runtime; the sites are bounded to the composition's two
+# faulting entries, the only targets they could have (HeapStage.swift).
 calls $e8TarwinMM9HeapArenaV13presentedSlot33_C7B0BDF3738C05339F3E193BECEF2A20LL_4slotSuSgSi_SitF $e12TarwinKernel11heapTagDraw33_F4EFF96E2EFFE6CAEE425CC440B019DFLLys5UInt8VSVSgXCvpfiAeFcfU_To $e12TarwinKernel12heapTagStore33_F4EFF96E2EFFE6CAEE425CC440B019DFLLyySVSg_S2us5UInt8VtXCvpfiyAD_S2uAFtcfU_To
 calls $e8TarwinMM9HeapArenaV4freeySbSvF $e12TarwinKernel11heapTagDraw33_F4EFF96E2EFFE6CAEE425CC440B019DFLLys5UInt8VSVSgXCvpfiAeFcfU_To $e12TarwinKernel12heapTagStore33_F4EFF96E2EFFE6CAEE425CC440B019DFLLyySVSg_S2us5UInt8VtXCvpfiyAD_S2uAFtcfU_To
 # The large range (Tarwin 14.4): an allocation above 64 KiB exposes its

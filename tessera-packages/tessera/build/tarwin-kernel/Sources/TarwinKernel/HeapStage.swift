@@ -108,8 +108,15 @@ private let heapDestroy: KernelAllocatorEnvironment.Destructor = { _, object, _,
 
 // Memory tagging (§14.3). On aarch64 the composition turns MTE on before
 // the heap exists (`KernelMemory.heapTagging`); the heap then tags through
-// the architecture port's IRG/STG platform. Elsewhere the policy is the
-// quarantine and `tags` is nil.
+// the architecture port's IRG/STG platform. Elsewhere tagging never turns
+// on, the heap runs the quarantine policy and neither platform operation
+// may be reached: one that is, is a kernel that tags memory the processor
+// does not check, and stops.
+#if !arch(arm64)
+  private let heapTagDraw: MemoryTagPlatform.Draw = { _ in schedulerFault(43) }
+
+  private let heapTagStore: MemoryTagPlatform.Store = { _, _, _, _ in schedulerFault(44) }
+#endif
 
 /// How the port writes a leaf of the large range: table frames are plain
 /// writable memory in the kernel's direct map.
@@ -207,7 +214,13 @@ func establishKernelHeap(_ record: UnsafeMutablePointer<BootRecord>) -> Bool {
   #if arch(arm64)
     let tags: MemoryTagPlatform? = tagging ? armHeapTagPlatform() : nil
   #else
-    let tags: MemoryTagPlatform? = nil
+    // No architecture without memory tagging turns `tagging` on, so this
+    // is always nil at runtime. It is not a literal nil: the faulting
+    // entries it would construct keep the small arena's indirect tag
+    // calls bounded to exactly them, and a heap that somehow tags memory
+    // the processor does not check stops instead of running on.
+    let tags: MemoryTagPlatform? = tagging
+      ? MemoryTagPlatform(draw: heapTagDraw, store: heapTagStore) : nil
   #endif
   guard
     let mapping = archEstablishLargeRange(

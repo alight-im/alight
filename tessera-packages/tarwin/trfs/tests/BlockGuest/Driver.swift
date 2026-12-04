@@ -28,9 +28,15 @@ import _Volatile
   store32(address + 4, UInt32(truncatingIfNeeded: value >> 32))
 }
 
+#if arch(x86_64)
+  @_extern(c, "block_guest_out8") private func out8(_ port: UInt32, _ byte: UInt8)
+#endif
+
 func console(_ byte: UInt8) {
   #if arch(arm64)
     VolatileMappedRegister<UInt8>(unsafeBitPattern: 0x0900_0000).store(byte)
+  #elseif arch(x86_64)
+    out8(0x3f8, byte)
   #else
     VolatileMappedRegister<UInt8>(unsafeBitPattern: 0x1000_0000).store(byte)
   #endif
@@ -48,6 +54,11 @@ struct VirtioBlock {
   private static var slots: (first: UInt, stride: UInt, count: UInt) {
     #if arch(arm64)
       (0x0a00_0000, 0x200, 32)
+    #elseif arch(x86_64)
+      // QEMU microvm's virtio-mmio slots, 512 bytes each. The devices are
+      // assigned upward from the first slot; attached functions often sit
+      // near the end, so scan them all.
+      (0xfeb0_0000, 0x200, 24)
     #else
       (0x1000_1000, 0x1000, 8)
     #endif
