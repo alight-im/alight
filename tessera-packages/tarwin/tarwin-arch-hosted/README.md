@@ -469,9 +469,11 @@ the code it would run on hardware in its host tests:
   through stage two until a `HostedGuestExit`: a stage-two fault with
   the access decoded (which the kernel repairs and retries, or completes
   as MMIO with `setRegister` and `skipInstruction`), a hypercall, a
-  system-register access, a wait with nothing pending, a pending
-  physical interrupt (which is also how another CPU kicks it out), and
-  the rest of section 23.3's list. The kernel's interrupt controller
+  system-register access, port I/O with its direction, width and data
+  where the unit is made with x64's port space (`portIO: true`), a wait
+  with nothing pending, a pending physical interrupt (which is also how
+  another CPU kicks it out), and the rest of section 23.3's list. The
+  kernel's interrupt controller
   hands interrupts over in list registers (`setListRegister`), and the
   guest's counter is the machine counter through the CPU's fixed-point
   scaling (`setCounterScaling`, for the TSC scaling of x64) less the

@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
-"""External XTS-AES-256 references and a spec-reading image checker for TRFS v1.
+"""External XTS-AES-256 references and TRFS v1 image interoperability tools.
 
 crypt/nist use implementations that share no code with TRFS: pyca/cryptography
 (its bundled OpenSSL) and the dependency-free Python AES-256/XTS implementation
 below. `check` is a second reading of TRFS.md, not an external reference; it
 only confirms the decrypted image layout and SHA-256 rules with Python's
-hashlib. The Python implementation is generated arithmetically from FIPS 197
-and is intentionally separate from both TRFS's Swift cipher and OpenSSL.
+hashlib. `write-corpus` runs the separate dependency-free TRFS writer in
+trfs_write.py and validates its fixed corpus with that reader. The Python
+implementation is generated arithmetically from FIPS 197 and is intentionally
+separate from both TRFS's Swift cipher and OpenSSL.
 """
 import argparse, hashlib, json, sys
 
@@ -270,6 +272,27 @@ def u64(b, o):
     return int.from_bytes(b[o:o + 8], "little")
 
 
+def cmd_write_corpus(a):
+    try:
+        import trfs_ref
+        import trfs_write
+    except ImportError as error:
+        raise SystemExit(str(error))
+    rows = trfs_write.write_corpus(a.output)
+    for row in rows:
+        try:
+            data = open(row["path"], "rb").read()
+            generation, tail, records, image = trfs_ref.check_image(data, row["root"])
+            del image
+        except trfs_ref.Damage as damage:
+            raise SystemExit(f"{row['name']}: {damage}")
+        row["generation"] = generation
+        row["tail"] = tail
+        row["records"] = len(records)
+        del row["path"]
+    print(json.dumps({"images": rows}))
+
+
 def cmd_check(a):
     try:
         import trfs_ref
@@ -328,4 +351,6 @@ s.add_argument("--output", required=True)
 s = sub.add_parser("nist"); s.set_defaults(f=cmd_nist); s.add_argument("rsp")
 s = sub.add_parser("check"); s.set_defaults(f=cmd_check)
 s.add_argument("image"); s.add_argument("--root", required=True); s.add_argument("--expect", required=True)
+s = sub.add_parser("write-corpus"); s.set_defaults(f=cmd_write_corpus)
+s.add_argument("--output", required=True)
 a = p.parse_args(); a.f(a)
