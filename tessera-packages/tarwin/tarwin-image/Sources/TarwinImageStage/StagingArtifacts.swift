@@ -138,9 +138,27 @@ public struct StagedBootSet: Sendable {
     let configuration =
       configurationMember.offset..<(configurationMember.offset + configurationMember.size)
     guard kernelMember.size == UInt64(kernelImage.count) else { throw .kernelMismatch }
-    for index in 0..<kernelImage.count
-    where archive.byteAt(kernelMember.offset + UInt64(index)) != kernelImage[index] {
-      throw .kernelMismatch
+    if let bulk = archive as? any BulkByteSource {
+      // A file-backed archive answers one host read per byte through `byteAt`;
+      // the member is already resident-sized evidence on the image side, so
+      // the comparison reads it in bounded chunks instead. The digest proof
+      // above has already streamed these exact bytes, so a bulk read failing
+      // here is mutation evidence: the member can no longer be shown to be
+      // the image being installed, which is the mismatch refusal.
+      var compared = 0
+      while compared < kernelImage.count {
+        let wanted = min(1 << 20, kernelImage.count - compared)
+        guard let chunk = bulk.bytesAt(kernelMember.offset + UInt64(compared), count: wanted),
+          chunk.count == wanted,
+          chunk.elementsEqual(kernelImage[compared..<(compared + wanted)])
+        else { throw .kernelMismatch }
+        compared += wanted
+      }
+    } else {
+      for index in 0..<kernelImage.count
+      where archive.byteAt(kernelMember.offset + UInt64(index)) != kernelImage[index] {
+        throw .kernelMismatch
+      }
     }
     archiveBytes = archive.byteCount()
     self.kernel = kernel

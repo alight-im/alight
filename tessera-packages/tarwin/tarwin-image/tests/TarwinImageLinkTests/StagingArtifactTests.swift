@@ -185,6 +185,24 @@ private func stagedHandoffFixture(
     kernelBase: kernelBase, ramEnd: ramEnd)
 }
 
+private final class StagingBulkCountingBytes: BulkByteSource {
+  let bytes: [UInt8]
+  private(set) var extentCopies = 0
+
+  init(bytes: [UInt8]) { self.bytes = bytes }
+
+  func byteCount() -> UInt64 { UInt64(bytes.count) }
+
+  func byteAt(_ offset: UInt64) -> UInt8 { bytes[Int(offset)] }
+
+  func bytesAt(_ offset: UInt64, count: Int) -> [UInt8]? {
+    guard offset <= UInt64(bytes.count), count >= 0, UInt64(count) <= UInt64(bytes.count) - offset
+    else { return nil }
+    extentCopies += 1
+    return Array(bytes[Int(offset)..<(Int(offset) + count)])
+  }
+}
+
 @Suite struct StagingArtifactTests {
   /// A staged boot set is evidence only when its kernel member is the image
   /// the staging tool installs; tarboot never measures one kernel and enters
@@ -200,6 +218,32 @@ private func stagedHandoffFixture(
     otherKernel[otherKernel.count / 2] ^= 1
     #expect(throws: StagedBootSetRejection.kernelMismatch) {
       try StagedBootSet(archive: archive, kernelImage: otherKernel)
+    }
+  }
+
+  /// A bulk-capable archive source answers the kernel-member comparison in
+  /// bounded extent copies rather than one byte-source call per byte, while
+  /// the refusal evidence for a substituted image stays exactly the mismatch.
+  /// The kernel-sized member here crosses three comparison chunks; the timing
+  /// print is scale evidence and correctness is the byte-exact admission.
+  @Test func bulkSourcesCompareTheKernelMemberInBoundedExtents() throws {
+    var kernel = [UInt8](repeating: 0, count: 2 * 1_048_576 + 997)
+    for index in kernel.indices {
+      kernel[index] = UInt8((index * 31 + 7) & 0xff)
+    }
+    let archive = try stagingBootSet(kernel: kernel)
+    let source = StagingBulkCountingBytes(bytes: archive)
+    var staged: StagedBootSet?
+    let elapsed = ContinuousClock().measure {
+      staged = try? StagedBootSet(archive: source, kernelImage: kernel)
+    }
+    #expect(staged != nil && source.extentCopies == 3)
+    print("StagedBootSet bulk kernel comparison: \(kernel.count) bytes in \(elapsed)")
+
+    var otherKernel = kernel
+    otherKernel[otherKernel.count - 17] ^= 1
+    #expect(throws: StagedBootSetRejection.kernelMismatch) {
+      try StagedBootSet(archive: source, kernelImage: otherKernel)
     }
   }
 
