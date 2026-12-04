@@ -169,7 +169,18 @@ for arch in "$@"; do
             asmflags="-march=armv8.2-a"
             # The doorbell case runs a kernel and a client under the image and
             # uses the architecture port's own leaf encodings for them.
-            archmodules="tarwin-arch-aarch64/Sources/TarwinArchAarch64" ;;
+            # The restart case (check-device-restart-guest.sh) runs the block
+            # layer, the restart composition and the virtio block driver
+            # against the machine's virtio function.
+            archmodules="tarwin-arch-aarch64/Sources/TarwinArchAarch64
+tarwin-device/kernel/Sources/TarwinDeviceKernel
+tarwin-block/Sources/TarwinBlockWire
+tarwin-block/Sources/TarwinBlock
+tarwin-net/Sources/TarwinNetWire
+tarwin-net/Sources/TarwinNet
+tarwin-device/restart-paths/Sources/TarwinDeviceRestartPaths
+drivers/virtio/Sources/VirtioGuest
+drivers/virtio/Sources/VirtioBlockService" ;;
         x64)
             target=x86_64-unknown-none-elf
             archflags="-Xcc -mno-red-zone"
@@ -206,16 +217,35 @@ for arch in "$@"; do
         fi
         stale=yes
         rm -f "$dir/$module.allocates"
+        packageflags=
+        set -- "$root/$path"/*.swift
+        case $module in
+            TarwinNet)
+                # The kernel-profile part of the module (decision NET-036):
+                # the files its own gate names, not the whole directory.
+                set --
+                for file in $(sed -n 's/^files="\(.*\)"$/\1/p' \
+                    "$root/tarwin-net/check-kernel-profile.sh"); do
+                    set -- "$@" "$root/$path/$file.swift"
+                done
+                [ $# -gt 0 ] || {
+                    echo "build.sh: tarwin-net names no kernel-profile files" >&2; exit 1; } ;;
+            VirtioGuest|VirtioBlockService)
+                # Two modules of one package: `package` declarations cross.
+                packageflags="-package-name virtio" ;;
+        esac
         # A kernel module must compile without implicit allocation; the
         # freestanding compile gate (check-embedded.sh) fails a module that
         # does not. Here such a module is named and compiled over the guest's
         # heap, so one package's defect does not stop every other package's
         # cases from running on target.
-        if ! compile -O -no-allocations -module-name "$module" -emit-module \
-            -emit-module-path "$built" "$root/$path"/*.swift 2> "$dir/$module.strict.log"; then
+        # shellcheck disable=SC2086
+        if ! compile -O -no-allocations $packageflags -module-name "$module" -emit-module \
+            -emit-module-path "$built" "$@" 2> "$dir/$module.strict.log"; then
             cat "$dir/$module.strict.log" >&2
-            compile -O -module-name "$module" -emit-module \
-                -emit-module-path "$built" "$root/$path"/*.swift
+            # shellcheck disable=SC2086
+            compile -O $packageflags -module-name "$module" -emit-module \
+                -emit-module-path "$built" "$@"
             : > "$dir/$module.allocates"
             allocating="$allocating $arch:$module"
         fi
