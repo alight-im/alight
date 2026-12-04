@@ -59,15 +59,49 @@ private func untagged(_ pointer: UnsafeMutableRawPointer) -> UnsafeMutableRawPoi
   UnsafeMutableRawPointer(bitPattern: HeapTags.untag(UInt(bitPattern: pointer)))
 }
 
+/// Runs one allocator case between two readings of the heap and prefixes its
+/// raw observations with the strict allocator health capture. The behavior row
+/// separately records completion: an early exit after an observed failure is
+/// failed-incomplete rather than evidence that the rest of the mechanism ran.
+private func measuredAllocatorBehavior(
+  _ context: inout CaseContext, behavior: StaticString,
+  _ body: (inout Observations) -> Bool
+) {
+  let heap = HeapMark()
+  var checks = Observations()
+  let completed = body(&checks)
+  let restored = heap.restored
+  context.capture.text("tarwin-allocator-health\tv1\t26.11.1\n")
+  context.capture.row("collection", context.collection)
+  context.capture.row("key", context.key)
+  context.capture.row("arch", context.architecture)
+  context.capture.row("build", context.build)
+  let outcome: StaticString
+  if completed {
+    outcome = checks.failureCount == 0 ? "completed-passed" : "completed-failed"
+  } else {
+    outcome = checks.failureCount == 0 ? "incomplete" : "failed-incomplete"
+  }
+  context.capture.text("allocator-behavior")
+  context.capture.byte(9)
+  context.capture.text(behavior)
+  context.capture.byte(9)
+  context.capture.text(outcome)
+  context.capture.byte(10)
+  context.capture.text("end\ttarwin-allocator-health\n")
+  checks.report(&context)
+  context.expect(restored, "the heap returned to its starting state")
+}
+
 // MARK: allocator.type-isolation
 
-private func typeIsolation(_ checks: inout Observations) {
+private func typeIsolation(_ checks: inout Observations) -> Bool {
   let memory = ArenaMemory(bytes: 16384, slabs: 8)
   defer { memory.release() }
   guard var arena = HeapArena(storage: memory.storage, metadata: memory.slabs, policy: .noHardwareTags)
   else {
     checks.fail("an arena is created")
-    return
+    return false
   }
   checks.expect(
     arena.provision(typeID: 111, sizeClass: 32, slots: 4)
@@ -99,7 +133,7 @@ private func typeIsolation(_ checks: inout Observations) {
     wide[index] = UInt(bitPattern: c)
     index &+= 1
   }
-  guard checks.expect(filled, "every provisioned slot is allocated") else { return }
+  guard checks.expect(filled, "every provisioned slot is allocated") else { return false }
   // No object of one zone overlaps an object of another.
   var disjoint = true
   var i = 0
@@ -161,6 +195,7 @@ private func typeIsolation(_ checks: inout Observations) {
   if let object = UnsafeMutableRawPointer(bitPattern: second[0]) {
     checks.expect(arena.free(object) && !arena.free(object), "an object is freed exactly once")
   }
+  return true
 }
 
 // MARK: allocator.zero-tag-quarantine
@@ -195,7 +230,7 @@ private let storeTag: MemoryTagPlatform.Store = { context, address, length, tag 
   state.pointee.tag = tag
 }
 
-private func zeroTagQuarantine(_ checks: inout Observations) {
+private func zeroTagQuarantine(_ checks: inout Observations) -> Bool {
   // Without memory tags: zero fill and quarantine.
   do {
     let memory = ArenaMemory(bytes: 8192, slabs: 4)
@@ -205,13 +240,13 @@ private func zeroTagQuarantine(_ checks: inout Observations) {
       arena.provision(typeID: 7, sizeClass: 64, slots: 2)
     else {
       checks.fail("an untagged arena is created")
-      return
+      return false
     }
     guard let a = arena.allocate(size: 64, alignment: 16, typeID: 7),
       let b = arena.allocate(size: 40, alignment: 8, typeID: 7)
     else {
       checks.fail("two objects are allocated")
-      return
+      return false
     }
     checks.expect(
       memory.contains(a, bytes: 64) && memory.contains(b, bytes: 64),
@@ -228,7 +263,7 @@ private func zeroTagQuarantine(_ checks: inout Observations) {
       "freed memory is not reused before its quarantine ends")
     guard let batch = arena.beginQuarantine() else {
       checks.fail("the freed object enters a quarantine batch")
-      return
+      return false
     }
     checks.expect(
       arena.allocate(size: 64, alignment: 16, typeID: 7) == nil,
@@ -264,13 +299,13 @@ private func zeroTagQuarantine(_ checks: inout Observations) {
       arena.provision(typeID: 9, sizeClass: 64, slots: 1)
     else {
       checks.fail("a tagged arena is created")
-      return
+      return false
     }
     guard let tagged = arena.allocate(size: 64, alignment: 16, typeID: 9),
       let plain = untagged(tagged)
     else {
       checks.fail("a tagged object is allocated")
-      return
+      return false
     }
     let drawsAfterAllocation = state.pointee.counter
     checks.expect(drawsAfterAllocation != 3, "the allocation drew its tag from the entropy source")
@@ -303,7 +338,7 @@ private func zeroTagQuarantine(_ checks: inout Observations) {
     checks.expect(arena.beginQuarantine() == nil, "a tagged arena holds nothing in quarantine")
     guard let again = arena.allocate(size: 64, alignment: 16, typeID: 9) else {
       checks.fail("tagged memory is reusable at once")
-      return
+      return false
     }
     checks.expect(
       untagged(again) == plain, "the same memory is reused without a quarantine interval")
@@ -326,17 +361,18 @@ private func zeroTagQuarantine(_ checks: inout Observations) {
     }
     checks.expect(neverSame, "a retag never reproduces the tag it retires")
   }
+  return true
 }
 
 // MARK: allocator.failure
 
-private func failure(_ checks: inout Observations) {
+private func failure(_ checks: inout Observations) -> Bool {
   let memory = ArenaMemory(bytes: 4096, slabs: 2)
   defer { memory.release() }
   guard var arena = HeapArena(storage: memory.storage, metadata: memory.slabs, policy: .noHardwareTags)
   else {
     checks.fail("an arena is created")
-    return
+    return false
   }
   checks.expect(
     arena.provision(typeID: 1, sizeClass: 16, slots: 4)
@@ -406,12 +442,19 @@ private func failure(_ checks: inout Observations) {
     page <<= 2
   }
   checks.expect(guarded, "an allocation above 64 KiB is mapped alone with a guard page on each side")
+  return true
 }
 
 func allocatorCases() -> [GuestCase] {
   [
-    GuestCase("allocator.type-isolation") { context in measured(&context, typeIsolation) },
-    GuestCase("allocator.zero-tag-quarantine") { context in measured(&context, zeroTagQuarantine) },
-    GuestCase("allocator.failure") { context in measured(&context, failure) },
+    GuestCase("allocator.type-isolation") { context in
+      measuredAllocatorBehavior(&context, behavior: "type-isolation", typeIsolation)
+    },
+    GuestCase("allocator.zero-tag-quarantine") { context in
+      measuredAllocatorBehavior(&context, behavior: "zero-tag-quarantine", zeroTagQuarantine)
+    },
+    GuestCase("allocator.failure") { context in
+      measuredAllocatorBehavior(&context, behavior: "failure", failure)
+    },
   ]
 }

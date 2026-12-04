@@ -1679,6 +1679,65 @@ their sections. No test was run; this round is a record audit by script.
 No status word changed and no text of the specification was changed. Main
 stood at 12853 in this workspace when the round was written.
 
+Audited at main sequence 12928 (round 82). The round folds the Tarwin
+implementation changes of 12751 to 12928, which round 81 had left
+unfolded, each checked at citation level against its sources. Folded:
+12751 (frozen processes bridged into first-in-line reclamation —
+the rule is section 11's `Job.freeze` passage, the mechanism is
+section 13's reclamation — `KernelMemorySpace.swift` carries the
+frozen path; sections 11 and 13), 12752
+(linked watchdog and lockup entries in `tarwin-panic`, a new
+`TarwinWatchdogEntry` module; sections 28 and 30), 12756 (the debug early
+framebuffer console of the linked kernel, `EarlyConsole.swift`;
+section 4), 12775 (download-record journal fuzzing, torn writes and
+restarts, UP-054; sections 29 and 34), 12778 (the kernel's image trust
+state and its judgement, LD-146, `KernelImageTrust.swift`; sections 7
+and 25), 12802 (hardware inventory projected into DeviceKit
+properties, `HardwareProjection.swift`; section 19), 12803 (a
+benchmark filling the debug console display; section 4), 12804 (boot
+fallback behaviour health evidence in the acceptance collector,
+`BootHealth.swift`; section 34), 12806 (TRFS system-root measurement
+through a software TPM; TRFS.md), 12818 (the LibTessera target probe
+reads the system information page; section 31), 12823 (kernel shadow
+stacks mapped with architecture leaves in the linked kernel —
+section 8.3's kernel shadow-stack rule, on the hardware of section
+5's table), 12825 and 12855 (virtio-pmem composed on KVM and its
+host-memory decision; section 24), 12829 (watchdog and SMP debug
+conformance entries wired into the host registry; section 34), 12834
+(the kernel-profile endpoint filter context, `EndpointFilterWorker.swift`;
+sections 21 and 27.3), 12844 (TRFS formatter anchor and discard conformance;
+TRFS.md), 12845 (the user-memory service area layout,
+`KernelServiceAreaLayout` in `KernelServiceContext.swift`; section
+16), 12850 (GPU user-mode queue transport fuzzing; sections 22 and
+34), 12852 (the boot handoff scenario harness of the end-to-end
+runner; section 34), 12854 (object-handle slot fuzzing; sections 26
+and 34), 12860 (the aarch64 GIC discovers its extended PPI
+implementation, `extendedPPI` in `GICv3.swift`; section 18), 12870
+(scheduler work-interval boosts connected, `WorkIntervals.swift`;
+section 12.4), 12874 (probe text carries its forward-edge hardening,
+proven from the machine code, PR-053; section 27.4 rule 1, the clause
+it cites), 12887, 12906 and 12913 (central decision-record
+administration; section 38), 12893 (the end-to-end runner snapshots
+long-running scenario trees; section 34), 12899 (sleeping locks
+classed for lock-order validation in `tarwin-sync`; section 15's
+lock-order validation passage), 12912
+(device-tree interrupt maps translated in the platform driver,
+`interruptMap` in `DeviceTree.swift`; sections 18 and 19), 12917
+(`Power.shutdown` power-off and restart through the pinned
+`SystemShutdown` controller, PW-116 — the entry its own change wrote
+in section 26 was read and stands) and 12923 (rv64 image shadow-stack
+pages encoded in `KernelBootTables.swift`; section 8.3 with section
+5). The
+specification is unchanged by hash against 12853. The central
+decision record was compared by row identifier against 12853: no row
+was dropped, 71 rows were added, so the class of defect round 81
+checked did not recur this round. No test was run; this round is a
+record audit at citation level. Not yet folded: nothing between 12751
+and 12928 that touches `tessera-packages/tarwin/`; the changes of
+12929 and later belong to the next round. No status word changed and
+no text of the specification was changed. Main stood at 12928 in this
+workspace when the round was written.
+
 Line numbers
 are those of the sequence at which an entry was written. Method: every section of the specification
 was read, then each clause was searched for, ignoring letter case, in the

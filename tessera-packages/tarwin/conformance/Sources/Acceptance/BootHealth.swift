@@ -13,33 +13,10 @@ let bootABFallbackBehaviors = [
 ]
 
 func bootABFallbackCoverageHealth(root: String, ref: Reference, collection: UUID) -> CoverageHealth? {
-  let key = "boot.ab-fallback"
-  guard let lines = coveragePrefixLines(
-    root: root, ref: ref, key: key, marker: "end\ttarwin-boot-ab-fallback-health"),
-    lines.last == "end\ttarwin-boot-ab-fallback-health"
-      || lines.dropLast().last == "end\ttarwin-boot-ab-fallback-health",
-    let rows = commonCoverageFields(
-      lines, header: "tarwin-boot-ab-fallback-health\tv1\t26.11.1",
-      terminator: "end\ttarwin-boot-ab-fallback-health", key: key, ref: ref,
-      collection: collection)
-  else { return nil }
-
-  var outcomes: [String: String] = [:]
-  for (_, fields) in rows {
-    guard fields.count == 3, fields[0] == "boot-ab-fallback",
-      bootABFallbackBehaviors.contains(fields[1]), outcomes[fields[1]] == nil
-    else { return nil }
-    outcomes[fields[1]] = fields[2]
-  }
-  guard outcomes.count == bootABFallbackBehaviors.count else { return nil }
-  var healthy = true
-  for behavior in bootABFallbackBehaviors {
-    guard let outcome = outcomes[behavior], outcome != "incomplete" else { return nil }
-    switch outcome {
-    case "completed-passed": break
-    case "completed-failed", "failed-incomplete": healthy = false
-    default: return nil
-    }
-  }
-  return CoverageHealth(healthy: healthy)
+  behaviorCoverageHealth(
+    root: root, ref: ref, key: "boot.ab-fallback", collection: collection,
+    rowKind: "boot-ab-fallback",
+    header: "tarwin-boot-ab-fallback-health\tv1\t26.11.1",
+    terminator: "end\ttarwin-boot-ab-fallback-health",
+    behaviors: bootABFallbackBehaviors)
 }

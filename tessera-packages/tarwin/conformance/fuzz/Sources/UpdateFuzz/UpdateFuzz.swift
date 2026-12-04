@@ -15,9 +15,10 @@ import TarwinUpdate
 ///   4  a download from a transport that stalls, lies and corrupts
 ///   5  slot volumes and boot-set partitions on tampered and interrupted media
 ///   6  the download record journal and its staging on tearing, faulting storage
+///   7  the HTTP server a train is downloaded from
 public enum UpdateFuzz: FuzzTarget {
   public static let name = "update"
-  public static let surface = "train-manifest-delta-install-download-volumes-journal"
+  public static let surface = "train-manifest-delta-install-download-volumes-journal-http"
   public static let maximumInputBytes = 160
   public static let failureVocabulary = [
     "manifest-accepted-malformed", "sound-manifest-refused", "manifest-fields-differ",
@@ -49,18 +50,22 @@ public enum UpdateFuzz: FuzzTarget {
     "sound-install-refused", "interrupted-install-not-retryable",
     "journal-staged-not-durable", "journal-generation-went-back", "journal-write-differs",
     "journal-load-differs", "journal-record-invented", "journal-backing-misused",
+    "http-read-unbounded", "http-read-outside-buffer", "http-body-count-differs",
+    "http-body-bytes-differ", "sound-read-differs", "http-failure-unreported",
+    "http-write-outside-buffer", "http-source-refused-sound-arguments",
   ]
 
   public static func evaluate(_ input: [UInt8]) -> FuzzEvaluation {
     var bytes = FuzzBytes(input)
-    switch bytes.u8() % 7 {
+    switch bytes.u8() % 8 {
     case 0: return manifestCase(&bytes)
     case 1: return deltaCase(&bytes)
     case 2: return writerCase(&bytes)
     case 3: return installCase(&bytes)
     case 4: return downloadCase(&bytes)
     case 5: return volumeCase(&bytes)
-    default: return journalCase(&bytes)
+    case 6: return journalCase(&bytes)
+    default: return httpCase(&bytes)
     }
   }
 
@@ -471,6 +476,24 @@ public enum UpdateFuzz: FuzzTarget {
     out.append([6, 20, 2, 10, 0, 0, 7, 0, 9])
     // Power cut between the operations of a download's life.
     out.append([6, 31, 0, 2, 12, 0x31, 8, 0, 2, 8, 2, 200, 9, 7, 0, 6, 7, 0, 9])
+    // The HTTP server: object size, slot, asked offset, read length, then
+    // the response templates, fragments, faults and reads of the case.
+    // The sound answer fragmented three ways and read whole.
+    out.append([7, 40, 0, 0, 20, 3, 3, 3, 1, 1, 1, 0, 0, 20])
+    // A wrong range, then a sound answer.
+    out.append([7, 40, 0, 0, 20, 0, 0, 1, 1, 1, 0, 0, 20])
+    // A mutated head.
+    out.append([7, 40, 0, 0, 20, 4, 1, 5, 1, 1, 1, 0, 0, 20])
+    // A coded answer, a missing object, a wrong status.
+    out.append([7, 40, 0, 0, 20, 7, 1, 3, 5, 1, 1, 1, 0, 0, 20])
+    // A body that ends early, then reads past the object's end.
+    out.append([7, 40, 0, 0, 20, 6, 3, 2, 2, 1, 1, 1, 0, 0, 20])
+    // Faults in open, send and receive.
+    out.append([7, 40, 0, 0, 20, 3, 3, 3, 1, 1, 1, 3, 0, 20])
+    out.append([7, 40, 0, 0, 20, 3, 3, 3, 1, 1, 1, 2, 0, 20])
+    out.append([7, 40, 0, 0, 20, 3, 3, 3, 1, 1, 1, 1, 1, 20])
+    // A sound read and then one the server says there is no object for.
+    out.append([7, 40, 0, 0, 10, 3, 1, 3, 0, 1, 1, 1, 0, 0, 1, 0, 0, 5, 0])
     out += installSeeds() + downloadSeeds() + volumeSeeds()
     return out
   }
