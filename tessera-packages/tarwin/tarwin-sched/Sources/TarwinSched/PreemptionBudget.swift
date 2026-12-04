@@ -219,3 +219,160 @@ public struct PreemptionAccountedMask<Base: PreemptionMaskSource, Accounting: Pr
 }
 
 extension PreemptionAccountedMask: PreemptionMaskSource {}
+
+/// Why one completion record is not usable section 12.9 trace evidence.
+/// Ordering is per CPU: windows on different CPUs may overlap, while two
+/// windows completed by one CPU may not.
+public enum PreemptionTraceRejection: Equatable, Sendable {
+  /// The processor is outside the checker a composition declared.
+  case unknownCPU
+  /// The completion reaches the checker before an earlier completion on the
+  /// same CPU did. The per-CPU trace source is corrupt or not ordered.
+  case outOfOrder
+  /// The window's execution interval intersects the previous window's on
+  /// the same CPU. One processor cannot execute two preemption-off windows
+  /// at once, so the records cannot both describe real execution.
+  case overlapping
+}
+
+/// The verdict of a traced run. `windows` is evidence coverage, not a pass
+/// requirement: an empty trace violates no bound by itself. The verdict is
+/// false when any completion exceeded 20 microseconds, its clock ran
+/// backwards, it names a CPU outside the trace, or the same-CPU completion
+/// order itself is impossible.
+public struct PreemptionTraceVerdict: Equatable, Sendable {
+  public let windows: UInt64
+  public let overBudget: UInt64
+  public let nonMonotonicClock: UInt64
+  public let outOfOrder: UInt64
+  public let overlapping: UInt64
+  public let unknownCPUs: UInt64
+  public let longestWindow: UInt64
+
+  @_semantics("tarwin.context.any")
+  public var passes: Bool {
+    overBudget == 0 && nonMonotonicClock == 0 && outOfOrder == 0 && overlapping == 0
+      && unknownCPUs == 0
+  }
+
+  @_semantics("tarwin.context.any")
+  public init(
+    windows: UInt64, overBudget: UInt64, nonMonotonicClock: UInt64,
+    outOfOrder: UInt64, overlapping: UInt64, unknownCPUs: UInt64, longestWindow: UInt64
+  ) {
+    self.windows = windows
+    self.overBudget = overBudget
+    self.nonMonotonicClock = nonMonotonicClock
+    self.outOfOrder = outOfOrder
+    self.overlapping = overlapping
+    self.unknownCPUs = unknownCPUs
+    self.longestWindow = longestWindow
+  }
+}
+
+/// Per-CPU ordering state of `PreemptionTraceChecker`. The checker owns the
+/// storage for its whole lifetime and reinitializes it at construction.
+public struct PreemptionTraceCPUState {
+  fileprivate var lastEnteredAt: UInt64 = 0
+  fileprivate var lastExitedAt: UInt64 = 0
+  fileprivate var hasWindow = false
+
+  @_semantics("tarwin.context.any")
+  public init() {}
+}
+
+/// The fixed-storage checker of the continuous-integration preemption trace
+/// (section 12.9). Every traced completion is recorded in constant time; the
+/// verdict is maintained incrementally rather than by scanning the run. The
+/// source must preserve completion order within each per-CPU ring or stream,
+/// but may interleave CPUs arbitrarily: ordering is checked independently
+/// for every processor.
+///
+/// This type is the sink a composition gives `PreemptionAccounting.closed`.
+/// It deliberately does not panic or stop the traced kernel: the run first
+/// collects all evidence, and the host-side gate fails on `verdict.passes`.
+@safe
+public struct PreemptionTraceChecker: ~Copyable {
+  /// Most CPUs a checker may cover: the machine-wide limit of section 32.
+  @_semantics("tarwin.context.any")
+  public static var maximumCPUs: Int { 4_096 }
+
+  private let cpus: UnsafeMutableBufferPointer<PreemptionTraceCPUState>
+  private var windows: UInt64 = 0
+  private var overBudget: UInt64 = 0
+  private var nonMonotonicClock: UInt64 = 0
+  private var outOfOrder: UInt64 = 0
+  private var overlapping: UInt64 = 0
+  private var unknownCPUs: UInt64 = 0
+  private var longestWindow: UInt64 = 0
+
+  /// Construct over pinned state for exactly the processors the composition
+  /// can name. The buffer's length is the CPU count: the checker never
+  /// allocates or grows during a tracing run.
+  // Invariant: stores the caller's buffer only after checking it is
+  // non-empty and within the architectural machine limit, then initializes
+  // every element through the buffer's own indices. The caller of this
+  // `@unsafe` initializer vouches that the storage is pinned and exclusively
+  // the checker's for its lifetime.
+  @_semantics("tarwin.context.any")
+  @unsafe public init?(storage: UnsafeMutableBufferPointer<PreemptionTraceCPUState>) {
+    guard !storage.isEmpty, storage.count <= Self.maximumCPUs else { return nil }
+    unsafe cpus = unsafe storage
+    for index in storage.indices { unsafe cpus[index] = PreemptionTraceCPUState() }
+  }
+
+  /// The current verdict, maintained incrementally by `record`.
+  @_semantics("tarwin.context.any")
+  public var verdict: PreemptionTraceVerdict {
+    PreemptionTraceVerdict(
+      windows: windows, overBudget: overBudget, nonMonotonicClock: nonMonotonicClock,
+      outOfOrder: outOfOrder, overlapping: overlapping, unknownCPUs: unknownCPUs,
+      longestWindow: longestWindow)
+  }
+
+  /// Record one completed preemption-off window. Returns the rejection for
+  /// a window whose processor the checker does not cover or whose completion
+  /// ordering is impossible, nil for accepted ordering. Even a rejected
+  /// record is counted in the verdict: dropping it would make corrupt
+  /// evidence indistinguishable from a clean run.
+  // Invariant: `cpus` is the pinned, exclusively held storage the `@unsafe`
+  // initializer took. `cpu` is checked against `cpus.indices` before any
+  // element access.
+  @_semantics("tarwin.context.any")
+  @discardableResult
+  public mutating func record(_ window: PreemptionWindow, on cpu: Int) -> PreemptionTraceRejection? {
+    guard unsafe cpus.indices.contains(cpu) else {
+      unknownCPUs &+= 1
+      return .unknownCPU
+    }
+    windows &+= 1
+    longestWindow = max(longestWindow, window.length)
+    switch window.status {
+    case .withinBudget: break
+    case .exceeded: overBudget &+= 1
+    case .nonMonotonicClock: nonMonotonicClock &+= 1
+    }
+    var rejection: PreemptionTraceRejection? = nil
+    if unsafe cpus[cpu].hasWindow {
+      let lastEntered = unsafe cpus[cpu].lastEnteredAt
+      let lastExited = unsafe cpus[cpu].lastExitedAt
+      if window.exitedAt < lastExited {
+        outOfOrder &+= 1
+        rejection = .outOfOrder
+      }
+      if window.enteredAt < lastExited && window.exitedAt > lastEntered {
+        overlapping &+= 1
+        rejection = .overlapping
+      }
+      if window.exitedAt >= lastExited {
+        unsafe cpus[cpu].lastEnteredAt = window.enteredAt
+        unsafe cpus[cpu].lastExitedAt = window.exitedAt
+      }
+    } else {
+      unsafe cpus[cpu].hasWindow = true
+      unsafe cpus[cpu].lastEnteredAt = window.enteredAt
+      unsafe cpus[cpu].lastExitedAt = window.exitedAt
+    }
+    return rejection
+  }
+}

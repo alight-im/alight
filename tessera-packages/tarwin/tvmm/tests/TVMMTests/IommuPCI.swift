@@ -965,3 +965,88 @@ private final class IommuQueuePort: QueueTestRAM, IommuHost {
       bypassConfigNegotiated: true, endpointExists: exists, install: install) == 4)
   #expect(machine.domains.count == 1 && machine.domains[0].endpoints == [8])
 }
+
+@Test func virtioIommuStoppedStateCarriesTranslationsAndPendingFaults() throws {
+  let host = IommuQueuePort()
+  let aperture = try #require(VirtioIommuMemoryAperture(start: 0x2_0000, end: 0x2_0fff))
+  host.apertures = [aperture]
+  let device = try #require(
+    VirtioIOMMU(
+      queueSize: 4, vectors: 4, host: host,
+      inputStart: 0, inputEnd: 0xffff_ffff,
+      domainStart: 1, domainEnd: 64,
+      pageSize: 4096, maxMappingsPerDomain: 8))
+  let base: UInt64 = 0xc000_0000
+  let bridge = try #require(VirtioPCIBridge(aperture: .init(base: base, length: 1 << 20)))
+  try #require(bridge.install(device.function, slot: 0))
+  func put(_ at: UInt64, _ width: Int, _ value: UInt64) -> Bool {
+    bridge.write(address: base + at, width: width, value: value)
+  }
+  try #require(bridge.configWrite(offset: 16, width: 4, value: base))
+  try #require(bridge.configWrite(offset: 4, width: 2, value: 6))
+  try #require(put(20, 1, 1) && put(20, 1, 3))
+  try #require(put(8, 4, 0) && put(12, 4, 1 | 2 | 4 | 32))
+  try #require(put(8, 4, 1) && put(12, 4, 1))
+  try #require(put(20, 1, 11))
+  try #require(put(22, 2, 0) && put(32, 8, 0) && put(40, 8, 64) && put(48, 8, 128))
+  try #require(put(28, 2, 1) && put(20, 1, 15))
+
+  func descriptor(_ index: UInt64, _ address: UInt64, _ length: UInt64, _ flags: UInt64, _ next: UInt64) {
+    let at = index * 16
+    host.put(at, address, 8)
+    host.put(at + 8, length, 4)
+    host.put(at + 12, flags, 2)
+    host.put(at + 14, next, 2)
+  }
+  func publishAvail(_ index: UInt64, _ head: UInt64) {
+    host.put(64 + 2, index + 1, 2)
+    host.put(68 + index * 2, head, 2)
+  }
+  func loadRequest(_ request: [UInt8]) {
+    for (index, byte) in request.enumerated() { host.bytes[512 + index] = byte }
+  }
+
+  loadRequest(attachRequest(domain: 1, endpoint: 8))
+  descriptor(0, 512, 20, 1, 1)
+  descriptor(1, 600, 4, 2, 0)
+  publishAvail(0, 0)
+  #expect(put(4096, 2, 0))
+  loadRequest(
+    mapRequest(domain: 1, start: 0x1000, end: 0x1fff, physical: aperture.start, flags: 7))
+  descriptor(2, 512, 36, 1, 3)
+  descriptor(3, 604, 4, 2, 0)
+  publishAvail(1, 2)
+  #expect(put(4096, 2, 0))
+  let fault = try #require(
+    VirtioIommuFault(reason: 1, flags: 0x101, endpoint: 8, address: 0x1000))
+  #expect(device.reportFault(fault))
+
+  let record = try #require(device.function.stoppedState())
+  let unauthorizedHost = IommuQueuePort()
+  let unauthorized = try #require(
+    VirtioIOMMU(
+      queueSize: 4, vectors: 4, host: unauthorizedHost,
+      inputStart: 0, inputEnd: 0xffff_ffff,
+      domainStart: 1, domainEnd: 64,
+      pageSize: 4096, maxMappingsPerDomain: 8))
+  #expect(!unauthorized.function.restoreStoppedState(record))
+  #expect(unauthorizedHost.installed.isEmpty)
+
+  let restoredHost = IommuQueuePort()
+  restoredHost.apertures = [aperture]
+  let restored = try #require(
+    VirtioIOMMU(
+      queueSize: 4, vectors: 4, host: restoredHost,
+      inputStart: 0, inputEnd: 0xffff_ffff,
+      domainStart: 1, domainEnd: 64,
+      pageSize: 4096, maxMappingsPerDomain: 8))
+  #expect(restored.function.restoreStoppedState(record))
+  #expect(restoredHost.installed.count == 1)
+  let domain = try #require(restoredHost.installed.last?.first)
+  #expect(domain.endpoints == [8])
+  #expect(domain.translations.maps.count == 1)
+  #expect(domain.translations.maps[0].physical == aperture.start)
+  #expect(domain.translations.maps[0].flags == 7)
+  #expect(restored.function.stoppedState() == record)
+}
+

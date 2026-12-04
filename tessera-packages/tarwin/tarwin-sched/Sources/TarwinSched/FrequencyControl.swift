@@ -155,7 +155,7 @@ public struct ClusterFrequencyControl: Equatable, Sendable {
   }
 }
 
-extension SchedulerSMPCoordinator {
+extension SchedulerSMPCoordinator where Machine: ~Copyable {
   /// One frequency pass for one cluster (section 12.7 rule 1): measure the
   /// cluster's utilization from its CPUs' run queues, add the QoS boost of
   /// what runs now and the work-interval demand, select the operating

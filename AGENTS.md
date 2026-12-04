@@ -74,6 +74,30 @@ so the same source binds to K frameworks under the KiOS toolchain and to
 Apple's frameworks under plain SwiftPM — builds go through `kcode`
 (`apps/kcode`), never around it.
 
+## Building and testing through the queue
+
+On a shared build machine every compile and test run goes through the
+swiftq queue (`tools/swiftq`, the `swiftq-using-the-queue` skill), never
+directly. `swiftq run swift build …` is a drop-in for `swift build …`:
+same output, same exit code. The daemon caps how many compilations run at
+once machine-wide, so fifty agents do not thrash one box. The swiftly shim
+on a queue machine already routes `swift`/`swiftc` through it, but an
+agent's own top-level build or test invocation must be submitted
+explicitly with `swiftq run` (or `swiftq submit` when the agent polls the
+log instead of blocking).
+
+The working discipline this creates: **write code until you truly cannot
+do anything else; compiling or testing is never a reason to pause
+writing.** Testing is long, building is long, and fixing the small build
+and test issues they surface is fast — while waiting on a queue slot is
+not. So an agent writes everything it can write — the feature, the fix,
+the tests, the docs — and only submits a build or test run when it is
+genuinely blocked with nothing else to write. Never stop writing to watch
+a build; submit it through the queue, keep writing whatever remains
+unblocked, and read the result when there is truly nothing else to do.
+Never write-then-build-then-write in a loop: batch the writing, build
+once when blocked, fix fast, repeat.
+
 ## Testing
 
 Running a package's whole test suite locally is forbidden: never run a bare
