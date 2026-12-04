@@ -221,7 +221,7 @@ start = text.index('tarwin_x64_context_switch_xsave:')
 end = text.index('/* Standalone ordinary floating-point/vector copies', start)
 body = [line.split('/*')[0].strip() for line in text[start:end].splitlines()]
 body = [line for line in body if line]
-for required in ('cmp $TARWIN_X64_XSAVE_EAGER_AVX512_MASK, %r8', 'xsave64 (%r9)', 'xrstor64 (%r10)', 'rstorssp (%rcx)', 'saveprevssp', 'ret'):
+for required in ('cmp $TARWIN_X64_XSAVE_EAGER_AVX512_MASK, %r8', 'cmp $TARWIN_X64_XSAVE_EAGER_APX_MASK, %r8', 'cmp $TARWIN_X64_XSAVE_EAGER_AVX512_APX_MASK, %r8', 'xsave64 (%r9)', 'xrstor64 (%r10)', 'rstorssp (%rcx)', 'saveprevssp', 'ret'):
     if required not in body:
         raise SystemExit('extended context switch is missing ' + required)
 if not (body.index('xsave64 (%r9)') < body.index('mov TARWIN_X64_CONTEXT_RSP(%rsi), %rsp') < body.index('xrstor64 (%r10)') < body.index('rstorssp (%rcx)')):
