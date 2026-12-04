@@ -163,6 +163,7 @@ final class HostedCPU: @unchecked Sendable {
   var tlb = HostedTLB()
   let frames = HostedCPUFrameState()
   var exceptions = HostedCPUExceptionState()
+  var exceptionStack = HostedCPUExceptionStackState()
   var speculation = HostedCPUSpeculationState()
   /// The data the CPU's buffers hold (section 25.8); zero when empty. An
   /// atomic because the other hardware threads of the core can sample it.
@@ -516,6 +517,8 @@ public final class HostedMachine: @unchecked Sendable {
     cpu.tlb.flushAll()
     cpu.frames.reset(units: units)
     cpu.exceptions = HostedCPUExceptionState()
+    cpu.exceptionStack.depth = 0
+    cpu.exceptionStack.threadWork = false
     cpu.tagging = HostedCPUTagState()
     cpu.execution = HostedCPUExecutionState()
     cpu.debug = HostedDebugRegisters()
@@ -706,7 +709,8 @@ public final class HostedMachine: @unchecked Sendable {
     deliver(on: cpu)
   }
 
-  func deliver(on cpu: HostedCPU) {
+  func deliver(on first: HostedCPU) {
+    var cpu = first
     while true {
       if cpu.deadline != .max, counter() >= cpu.deadline {
         cpu.deadline = .max
@@ -746,8 +750,20 @@ public final class HostedMachine: @unchecked Sendable {
       let priorMask = cpu.mask
       cpu.mask = 1
       if isNonMaskable { cpu.inNonMaskable = true }
-      dispatch(vector, calls: calls, nonMaskable: isNonMaskable, on: cpu)
+      // Section 8.3: on the CPU's exception stack, where the machine has them.
+      let entered = cpu
+      let outermost = onExceptionStack(of: entered) {
+        dispatch(vector, calls: calls, nonMaskable: isNonMaskable, on: entered)
+      }
       if isNonMaskable { cpu.inNonMaskable = false }
+      if outermost, priorMask == 0 {
+        // What was interrupted can be preempted: the thread work a handler
+        // asked for runs here, off the exception stack, and the thread may
+        // come back from it on another CPU.
+        runThreadWork(on: cpu, frame: nil)
+        guard let resumed = hostedThreadRecord().cpu else { return }
+        cpu = resumed
+      }
       cpu.mask = priorMask
     }
   }

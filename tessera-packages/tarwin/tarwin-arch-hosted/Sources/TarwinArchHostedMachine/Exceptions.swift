@@ -137,12 +137,14 @@ final class HostedExceptionTable: @unchecked Sendable {
   let monitor = HostMonitor()
   let generation = KernelAtomicUInt64(0)
   var handler: HostedExceptionHandler?
+  var threadWork: HostedThreadWorkHandler?
 }
 
 /// A CPU's exception state, touched only by the thread executing for it.
 struct HostedCPUExceptionState {
   var generation = UInt64.max
   var handler: HostedExceptionHandler?
+  var threadWork: HostedThreadWorkHandler?
   var taken: UInt64 = 0
   var overflows: UInt64 = 0
 }
@@ -163,7 +165,9 @@ extension HostedMachine {
 
   /// Takes a synchronous exception on the calling CPU (section 18.4): the
   /// interrupted mask is saved in the frame, ordinary interrupts are
-  /// masked, and the handler runs with the frame and the disposition. On
+  /// masked, and the handler runs with the frame and the disposition, on
+  /// the CPU's exception stack where the machine has them
+  /// (`installExceptionStacks`), followed by any thread work it asked for. On
   /// return the mask is restored from the frame, which is a delivery point
   /// when that unmasks. Returns the disposition, or nil when the caller
   /// executes for no CPU.
@@ -180,13 +184,7 @@ extension HostedMachine {
       cpu.exceptions.overflows &+= 1
       return .kernelPanic
     }
-    let generation = exceptionTable.generation.loadAcquire()
-    if cpu.exceptions.generation != generation {
-      exceptionTable.monitor.lock()
-      cpu.exceptions.handler = exceptionTable.handler
-      cpu.exceptions.generation = exceptionTable.generation.loadAcquire()
-      exceptionTable.monitor.unlock()
-    }
+    refreshExceptionHandlers(of: cpu)
     let disposition = hostedExceptionDisposition(origin: frame.origin, cause: cause)
     frame.interruptsMasked = cpu.mask != 0
     let interrupted = cpu.frames.loaded
@@ -197,7 +195,15 @@ extension HostedMachine {
     cpu.exceptions.taken &+= 1
     // Section 25.8: before the kernel's first indirect branch.
     if frame.origin == .user { applyEntrySpeculationControl(cpu) }
-    cpu.exceptions.handler?(&frame, cause, disposition)
+    if let handler = cpu.exceptions.handler {
+      // Section 8.3: on the CPU's exception stack, where the machine has them.
+      let outermost = onExceptionStack(of: cpu) { handler(&frame, cause, disposition) }
+      // Left for work that sleeps or switches threads, unless what was
+      // interrupted is kernel code that had interrupts masked.
+      if outermost, frame.origin == .user || !frame.interruptsMasked {
+        runThreadWork(on: cpu, frame: &frame)
+      }
+    }
     record.exceptionDepth -= 1
     // The handler may have blocked and resumed on another CPU; the return
     // restores the mask of the CPU the thread runs on now.
