@@ -30,7 +30,7 @@ the A.3 argument block), enters once, and decodes the result.
 | `Time.swift` | Clocks, the time page, timers |
 | `ClockService.swift` | The time service's train-private `Clock.step`, `Clock.slew` and `Clock.leap` (sections 9.4 and 17.1, LT-041): UTC set, corrected and smeared through the `Clock` resource |
 | `Counter.swift`, `Sources/LibTesseraCounter` | The machine's counter under the time page (section 17.1, LT-032): one ordered instruction in assembly, per instruction set |
-| `WireFormat.swift`, `Channels.swift` | Channel wire format v1, channel calls in both forms (completion on a port, or blocking with the direct switch of section 16.4), the request-reply transport, serving synchronous calls |
+| `WireFormat.swift`, `Channels.swift` | Channel wire format v1, channel calls in both forms (completion on a port, or blocking with the direct switch of section 16.4), the request-reply transport, serving synchronous calls (`serviceReceive`, `serviceReply`, and `serviceReplyAndReceive`, the reply that waits for the next call in the same kernel entry, LT-043) |
 | `Processes.swift`, `Startup.swift` | Processes, jobs, the startup message, entitlements |
 | `Launcher.swift` | The Launcher's train-private `Process.create` and `Process.start` (section 11.2, LT-029) |
 | `SystemChannel.swift` | The `tessera.system` protocol: requests and events |
@@ -196,8 +196,20 @@ one publication with no observer (`../docs/spec-audit.md` section 31).
 `SubmissionRingTests` writes operations with `SubmissionRing` and has the
 kernel's reader (`TarwinIPC.PortSubmissions`) and interpreter
 (`TarwinIPCObservers.CorePortRingWork`) take them from the same memory.
-`BlockingCallTests` makes blocking calls through the entry dispatcher and the
-kernel's provider for them (`BlockingChannelCalls`).
+`ServiceKernelTests` runs the synchronous calls of section 16.4 between a
+client process and a server process on the kernel's own service context
+(`TarwinIPCKernel.KernelServiceContext` over its channel pool, service space
+and message areas; `ServiceKernel.swift`, LT-043): the blocking
+`Channel.call`, `Service.receive`, `Service.reply` and the reply that waits,
+through the entry dispatcher on the three ISAs into `BlockingChannelCalls`,
+`ServiceReceiveCalls`, `ServiceReplyCalls` and `HandleCalls`. Kernel threads
+are host threads that execute only while the production scheduler state
+(`TarwinSched.BootstrapCPU`) of their CPU runs them, so a call's direct switch
+to a parked server, the reply's switch back, the class a server inherits from
+a waiting caller, deadlines and a closed peer are the kernel's.
+`BlockingCallTests` keeps a scripted channel only for what a test cannot bring
+about on the kernel at will: a reply left queued for a second call with more
+room, and a reply that is not the response to its request.
 `SharedPageTests` reads the host's own counter through `ArchitecturalCounter`
 under a time page the kernel's writer calibrated, and draws from per-thread
 generators against a generation page a second thread replaces.
@@ -284,7 +296,7 @@ prints the user-side cost per operation (marshalling, wire format, path
 check, entitlement lookup, uncontended lock, shared-page reads, the
 machine's counter and a clock read through the time page, a generation
 check and a random draw, serving a
-call, TLS layout, a whole thread spawn with its reclaim, a virtual CPU's
+call and a server loop round (reply and next receive in one call), TLS layout, a whole thread spawn with its reclaim, a virtual CPU's
 exit decode, a dirty log per page from 16 MiB to 64 GiB of guest memory,
 the device calls, with an interrupt inventory and a vector allocation
 from one handle to 2048, a ring submission of a file read, a timer and
@@ -295,5 +307,5 @@ and with 64, a probe ring record read from a ring of 64 slots and of
 65,536, and a trace event of a disabled category and one written to a ring
 of 64 slots and of 65,536).
 
-Choices made where the specification is silent are LT-001 to LT-041 in
+Choices made where the specification is silent are LT-001 to LT-043 in
 `../docs/decisions.md`.

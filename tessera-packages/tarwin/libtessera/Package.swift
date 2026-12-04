@@ -15,6 +15,9 @@ let package = Package(
     .package(name: "TarwinIPCKernel", path: "../tarwin-ipc/kernel"),
     .package(path: "../tarwin-object"),
     .package(path: "../tarwin-sync"),
+    // Tests only: the scheduler state the kernel's synchronous calls switch
+    // threads on.
+    .package(path: "../tarwin-sched"),
     .package(path: "../tarwin-mm"),
     .package(name: "TarwinMMCalls", path: "../tarwin-mm/calls"),
     .package(path: "../tarwin-net"),
@@ -103,6 +106,7 @@ let package = Package(
         .product(name: "TarwinCallKernel", package: "TarwinProviders"),
         .product(name: "TarwinTimeKernel", package: "TarwinProviders"),
         .product(name: "TarwinSync", package: "tarwin-sync"),
+        .product(name: "TarwinSched", package: "tarwin-sched"),
         .product(name: "TarwinTime", package: "tarwin-time"),
         .product(name: "LibTesseraPortRings", package: "LibTesseraPortRings"),
         .product(name: "TarwinSyscall", package: "tarwin-syscall"),
