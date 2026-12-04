@@ -111,3 +111,86 @@ import TarwinArchX64
     avx10Subleaf0EBX: 0)
   #expect(!first.intersected(with: malformed).avx10.usableInstructions)
 }
+
+
+@Test func avx102PublicationClosureRequiresEverySubsetAndWideVectorState() {
+  let v4EBX = (UInt64(1) << 16) | (UInt64(1) << 17) | (UInt64(1) << 28)
+    | (UInt64(1) << 30) | (UInt64(1) << 31)
+  let publicationEBX = v4EBX | (UInt64(1) << 21)
+  let publicationECX = (UInt64(1) << 1) | (UInt64(1) << 6) | (UInt64(1) << 11)
+    | (UInt64(1) << 12) | (UInt64(1) << 14)
+  let widths = (UInt64(1) << 16) | (UInt64(1) << 17) | (UInt64(1) << 18)
+
+  func evidence(
+    ebx: UInt64 = publicationEBX,
+    ecx: UInt64 = publicationECX,
+    edx: UInt64 = UInt64(1) << 23,
+    subleaf1EAX: UInt64 = UInt64(1) << 5,
+    subleaf1EDX: UInt64 = UInt64(1) << 19,
+    xsave: UInt64 = x64XSaveEagerAVX512Mask,
+    version: UInt64 = 2,
+    widthMask: UInt64 = widths
+  ) -> X64OptionalMachineFeatureEvidence {
+    X64OptionalMachineFeatureEvidence(
+      cpuid7EBX: ebx,
+      cpuid7EDX: edx,
+      cpuid7Subleaf1EAX: subleaf1EAX,
+      cpuid7Subleaf1EDX: subleaf1EDX,
+      xsaveSubleaf0EAX: xsave,
+      xsaveSubleaf1EAX: 0,
+      avx10Subleaf0EBX: widthMask | version,
+      cpuid7ECX: ecx)
+  }
+
+  let complete = evidence()
+  #expect(complete.avx512.tesseraV4Instructions)
+  #expect(complete.avx512.ifma && complete.avx512.vbmi && complete.avx512.vbmi2)
+  #expect(complete.avx512.vnni && complete.avx512.bitalg && complete.avx512.vpopcntdq)
+  #expect(complete.avx512.fp16 && complete.avx512.bf16)
+  #expect(complete.avx512.tesseraAVX512PublicationClosure)
+  #expect(complete.tesseraAVX102PublicationClosure)
+
+  // Every independently enumerated subset is part of the publication
+  // contract: losing any one downgrades the evidence rather than widening a
+  // partial CPU into x64.avx10_2.
+  #expect(!evidence(ebx: publicationEBX & ~(UInt64(1) << 16)).tesseraAVX102PublicationClosure)
+  #expect(!evidence(ebx: publicationEBX & ~(UInt64(1) << 21)).tesseraAVX102PublicationClosure)
+  #expect(!evidence(ecx: publicationECX & ~(UInt64(1) << 1)).tesseraAVX102PublicationClosure)
+  #expect(!evidence(ecx: publicationECX & ~(UInt64(1) << 6)).tesseraAVX102PublicationClosure)
+  #expect(!evidence(ecx: publicationECX & ~(UInt64(1) << 11)).tesseraAVX102PublicationClosure)
+  #expect(!evidence(ecx: publicationECX & ~(UInt64(1) << 12)).tesseraAVX102PublicationClosure)
+  #expect(!evidence(ecx: publicationECX & ~(UInt64(1) << 14)).tesseraAVX102PublicationClosure)
+  #expect(!evidence(edx: 0).tesseraAVX102PublicationClosure)
+  #expect(!evidence(subleaf1EAX: 0).tesseraAVX102PublicationClosure)
+  #expect(!evidence(xsave: x64XSaveEagerAVX512Mask & ~(UInt64(1) << 7)).tesseraAVX102PublicationClosure)
+
+  // AVX10 version 2 is a versioned publication boundary: version 1 and a
+  // leaf without the architecture bit are both incomplete evidence.
+  #expect(!evidence(version: 1).tesseraAVX102PublicationClosure)
+  #expect(!evidence(subleaf1EDX: 0).tesseraAVX102PublicationClosure)
+  #expect(!evidence(widthMask: 0).tesseraAVX102PublicationClosure)
+}
+
+@Test func avx102PublicationClosureIntersectsMachineWideExactly() {
+  let publicationEBX = (UInt64(1) << 16) | (UInt64(1) << 17) | (UInt64(1) << 21)
+    | (UInt64(1) << 28) | (UInt64(1) << 30) | (UInt64(1) << 31)
+  let publicationECX = (UInt64(1) << 1) | (UInt64(1) << 6) | (UInt64(1) << 11)
+    | (UInt64(1) << 12) | (UInt64(1) << 14)
+  let widths = (UInt64(1) << 16) | (UInt64(1) << 17) | (UInt64(1) << 18)
+  func evidence(ecx: UInt64 = publicationECX, version: UInt64 = 3) -> X64OptionalMachineFeatureEvidence {
+    X64OptionalMachineFeatureEvidence(
+      cpuid7EBX: publicationEBX,
+      cpuid7EDX: UInt64(1) << 23,
+      cpuid7Subleaf1EAX: UInt64(1) << 5,
+      cpuid7Subleaf1EDX: UInt64(1) << 19,
+      xsaveSubleaf0EAX: x64XSaveEagerAVX512Mask,
+      xsaveSubleaf1EAX: 0,
+      avx10Subleaf0EBX: widths | version,
+      cpuid7ECX: ecx)
+  }
+
+  let complete = evidence()
+  #expect(complete.intersected(with: evidence(version: 2)).tesseraAVX102PublicationClosure)
+  #expect(!complete.intersected(with: evidence(ecx: publicationECX & ~(UInt64(1) << 6))).tesseraAVX102PublicationClosure)
+  #expect(!complete.intersected(with: evidence(version: 1)).tesseraAVX102PublicationClosure)
+}

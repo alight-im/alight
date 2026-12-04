@@ -87,6 +87,14 @@ public struct X64OptionalMachineFeatureEvidence: Equatable, Sendable {
   /// Whether the complete XSAVE component controls exist for that exposure.
   @_semantics("tarwin.context.any")
   public var usableEagerZMMState: Bool { avx512.usableEagerState }
+  /// The complete hardware closure TVISA names `x64.avx10_2`: AVX10 version
+  /// at least two beside every extended AVX-512 instruction subset and the
+  /// wide-vector XSAVE state. Malformed or partial evidence remains false;
+  /// exposing any narrower subset is a separate target decision.
+  @_semantics("tarwin.context.any")
+  public var tesseraAVX102PublicationClosure: Bool {
+    avx10.usableInstructions && avx10.version >= 2 && avx512.tesseraAVX512PublicationClosure
+  }
 
   /// Intersect two CPUs' evidence for a machine-wide decision. Arithmetic
   /// subsets, XSAVE controls, security controls and vector lengths survive
@@ -102,16 +110,24 @@ public struct X64OptionalMachineFeatureEvidence: Equatable, Sendable {
     if avx512.conflictDetection, other.avx512.conflictDetection { leaf7EBX |= UInt64(1) << 28 }
     if avx512.byteWord, other.avx512.byteWord { leaf7EBX |= UInt64(1) << 30 }
     if avx512.vectorLength, other.avx512.vectorLength { leaf7EBX |= UInt64(1) << 31 }
+    if avx512.ifma, other.avx512.ifma { leaf7EBX |= UInt64(1) << 21 }
 
     var leaf7ECX: UInt64 = 0
     if userProtectionKeys, other.userProtectionKeys { leaf7ECX |= UInt64(1) << 3 }
+    if avx512.vbmi, other.avx512.vbmi { leaf7ECX |= UInt64(1) << 1 }
+    if avx512.vbmi2, other.avx512.vbmi2 { leaf7ECX |= UInt64(1) << 6 }
+    if avx512.vnni, other.avx512.vnni { leaf7ECX |= UInt64(1) << 11 }
+    if avx512.bitalg, other.avx512.bitalg { leaf7ECX |= UInt64(1) << 12 }
+    if avx512.vpopcntdq, other.avx512.vpopcntdq { leaf7ECX |= UInt64(1) << 14 }
 
     var leaf7EDX: UInt64 = 0
+    if avx512.fp16, other.avx512.fp16 { leaf7EDX |= UInt64(1) << 23 }
     if amx.tile, other.amx.tile { leaf7EDX |= UInt64(1) << 24 }
     if amx.bf16, other.amx.bf16 { leaf7EDX |= UInt64(1) << 22 }
     if amx.int8, other.amx.int8 { leaf7EDX |= UInt64(1) << 25 }
 
     var subleaf1EAX: UInt64 = 0
+    if avx512.bf16, other.avx512.bf16 { subleaf1EAX |= UInt64(1) << 5 }
     if lass, other.lass { subleaf1EAX |= UInt64(1) << 6 }
     if fred, other.fred { subleaf1EAX |= UInt64(1) << 17 }
 
@@ -162,7 +178,11 @@ public struct X64OptionalMachineFeatureEvidence: Equatable, Sendable {
     avx10 = X64AVX10MachineEvidence(
       cpuid7Subleaf1EDX: cpuid7Subleaf1EDX, cpuid24Subleaf0EBX: avx10Subleaf0EBX)
     avx512 = X64AVX512MachineEvidence(
-      cpuid7EBX: cpuid7EBX, xcr0ValidLow32: xsaveSubleaf0EAX,
+      cpuid7EBX: cpuid7EBX,
+      cpuid7ECX: cpuid7ECX,
+      cpuid7EDX: cpuid7EDX,
+      cpuid7Subleaf1EAX: cpuid7Subleaf1EAX,
+      xcr0ValidLow32: xsaveSubleaf0EAX,
       avx10Foundation: avx10.requiresEagerState)
     amx = X64AMXFeatureEvidence(
       cpuid7EDX: cpuid7EDX, xsaveSubleaf1EAX: xsaveSubleaf1EAX,
