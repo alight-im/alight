@@ -139,6 +139,55 @@ final class BaselineFeatureSetTests: XCTestCase {
     }
   }
 
+  func testAdmittedX64FeatureSetCoversV4OnlyWithCompleteClosureEvidence() {
+    let baselineCapacity = admittedCPUFeatureSetByteCount(
+      machine: ElfMachine.x64, commonOptionalFeatures: 0)
+    XCTAssertEqual(baselineCapacity, baselineCPUFeatureSetByteCount(ElfMachine.x64))
+    var baselineBytes = [UInt8](repeating: 0, count: baselineCapacity)
+    XCTAssertEqual(baselineBytes.withUnsafeMutableBytes {
+      writeAdmittedCPUFeatureSet(
+        machine: ElfMachine.x64, commonOptionalFeatures: 0, into: $0)
+    }, baselineCapacity)
+    XCTAssertEqual(baselineBytes, featureSetBytes(x64Features))
+
+    let bits = X64BootOptionalFeatureBit.avx512Closure
+    let capacity = admittedCPUFeatureSetByteCount(
+      machine: ElfMachine.x64, commonOptionalFeatures: bits)
+    XCTAssertGreaterThan(capacity, baselineCapacity)
+    var bytes = [UInt8](repeating: 0xA5, count: capacity)
+    let written = bytes.withUnsafeMutableBytes {
+      writeAdmittedCPUFeatureSet(
+        machine: ElfMachine.x64, commonOptionalFeatures: bits, into: $0)
+    }
+    XCTAssertEqual(written, capacity)
+    let v4 = (x64Features
+      + "avx512bw avx512cd avx512dq avx512f avx512vl".split(separator: " ").map(String.init))
+      .sorted()
+    XCTAssertEqual(bytes, featureSetBytes(v4))
+
+    targetNote("x64.v4", v4, 4).withUnsafeBytes { note in
+      bytes.withUnsafeBytes { trusted in
+        XCTAssertTrue(targetFeatureSetIsSupported(note, machine: ElfMachine.x64, trustedFeatures: trusted))
+      }
+      baselineBytes.withUnsafeBytes { trusted in
+        XCTAssertFalse(targetFeatureSetIsSupported(note, machine: ElfMachine.x64, trustedFeatures: trusted))
+      }
+    }
+    // A baseline target stays admitted under either evidence.
+    targetNote("x64.v3", x64Features, 2).withUnsafeBytes { note in
+      bytes.withUnsafeBytes { trusted in
+        XCTAssertTrue(targetFeatureSetIsSupported(note, machine: ElfMachine.x64, trustedFeatures: trusted))
+      }
+    }
+
+    var short = [UInt8](repeating: 0xA5, count: capacity - 1)
+    XCTAssertNil(short.withUnsafeMutableBytes {
+      writeAdmittedCPUFeatureSet(
+        machine: ElfMachine.x64, commonOptionalFeatures: bits, into: $0)
+    })
+    XCTAssertEqual(short, [UInt8](repeating: 0xA5, count: capacity - 1))
+  }
+
   func testWriterPreflightsOutputAndRejectsUnknownMachines() {
     XCTAssertEqual(baselineCPUFeatureSetByteCount(0), 0)
     var byte = [UInt8(0xA5)]

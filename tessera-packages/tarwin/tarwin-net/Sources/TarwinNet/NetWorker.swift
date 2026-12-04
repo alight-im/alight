@@ -3139,7 +3139,7 @@ public final class NetWorker {
   public func nextDeadline() -> UInt64? {
     // A stream finished with a pinned source after this pass polled its
     // send: the next pass is due now so the send completes.
-    if !streamReferenceSink.released.isEmpty { return clock }
+    if !streamReferenceSink.isEmpty { return clock }
     let transport = pump.nextDeadline()
     guard let departure = bridge?.nextDeparture() else { return transport }
     guard let transport else { return departure }

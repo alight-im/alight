@@ -1,8 +1,9 @@
 #!/bin/sh
-# Execute the MTE context-switch probe on QEMU.  The probe is assembly-only
-# because the synchronized state is inside the architecture-private context
-# switch; semihosting is only the harness exit path.  A CPU without MTE is
-# reported as NOT RUN unless TARWIN_REQUIRE_MTE=1.
+# Execute the MTE primitive and context-switch probe on QEMU.  The probe is
+# assembly-only because tagged-memory translation setup and the synchronized
+# state are inside architecture-private assembly; semihosting is only the
+# harness exit path.  A CPU without MTE is reported as NOT RUN unless
+# TARWIN_REQUIRE_MTE=1.
 set -eu
 
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
@@ -42,10 +43,10 @@ if [ "$status" -ne 0 ]; then
   exit 1
 fi
 if grep -Fx 'AARCH64-MTE-ABSENT' "$out/qemu.log" >/dev/null; then
-  echo "aarch64 MTE context switch: NOT RUN, this QEMU's CPU has no FEAT_MTE2" >&2
+  echo "aarch64 MTE primitives/context switch: NOT RUN, this QEMU's CPU has no FEAT_MTE2" >&2
   [ "${TARWIN_REQUIRE_MTE:-0}" = 1 ] && exit 1
   exit 0
 fi
-grep -Fx 'AARCH64-MTE-CONTEXT-SWITCH' "$out/qemu.log" >/dev/null
+grep -Fx 'AARCH64-MTE-PRIMITIVES-CONTEXT-SWITCH' "$out/qemu.log" >/dev/null
 
-echo "aarch64 MTE: fault-status primitives and context-switch synchronization passed"
+echo "aarch64 MTE: allocation-tag primitives, fault-status primitives and context-switch synchronization passed"

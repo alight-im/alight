@@ -82,7 +82,7 @@ extension NetWorker {
   /// Tell each source the stream has finished with that its range is free.
   /// The cost is the number of sources released since the last call.
   public func drainStreamReleases() {
-    guard !streamReferenceSink.released.isEmpty else { return }
+    guard !streamReferenceSink.isEmpty else { return }
     for entry in streamReferenceSink.drain() {
       streamSourceConnections[entry.source] = nil
       streamSources.removeValue(forKey: entry.source)?.released(entry.delivered)
@@ -103,7 +103,7 @@ extension NetWorker {
       markSignalDirty(koid)
     }
     // The connection's own report of this token names a source already gone.
-    streamReferenceSink.released.removeAll { $0.source == token }
+    streamReferenceSink.discardReport(source: token)
   }
 
   /// Publish one stream segment whose payload is a source range. nil means

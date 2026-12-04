@@ -686,7 +686,7 @@ public final class NetPump {
     guard connectionSession[id] == nil, let ctx = egressContext(id) else { return false }
     defer { rearm(id) }
     return table.withConnection(id) { conn in
-      conn.writeReferenced(range, release: { sink.released.append(($0, $1)) }, at: now) { (segment: TcpEmission) in
+      conn.writeReferenced(range, release: { sink.report(source: $0, delivered: $1) }, at: now) { (segment: TcpEmission) in
         self.emitPacket(id, now, ctx.flow, ctx.background, segment, publish)
       }
     } ?? false
