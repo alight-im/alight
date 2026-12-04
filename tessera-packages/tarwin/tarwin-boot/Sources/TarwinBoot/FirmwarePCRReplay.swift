@@ -170,16 +170,17 @@ public func developerModeMeasurementDigest() -> InlineArray<32, UInt8>? {
 
 /// Whether a handed-off event log says the boot was in developer mode: true
 /// when it holds the developer-mode statement once, on PCR 9, extended, with
-/// the statement's digest, behind the boot configuration's event; false when
-/// it holds none. Nil for a log that does not walk to its end or holds the
-/// statement any other way. Like `eventLogRecordsBootSet` this reads the log,
-/// not the TPM.
+/// the statement's digest, directly behind the boot configuration's event;
+/// false when it holds none. Nil for a log that does not walk to its end or
+/// holds the statement any other way. Like `eventLogRecordsBootSet` this reads
+/// the log, not the TPM.
 @available(macOS 26, *)
 public func eventLogDeveloperMode(_ log: UnsafeRawBufferPointer) -> Bool? {
   guard let format = EventLogFormat(log), let statement = developerModeMeasurementDigest()
   else { return nil }
   var pos = format.firstEvent
   var configurationSeen = false
+  var configurationImmediatelyPreceded = false
   var found = false
   while pos < log.count {
     guard let event = format.event(log, at: pos) else { return nil }
@@ -191,12 +192,16 @@ public func eventLogDeveloperMode(_ log: UnsafeRawBufferPointer) -> Bool? {
       }
       return true
     }
-    if matches("Tarwin boot configuration") { configurationSeen = true }
+    let isConfiguration = matches("Tarwin boot configuration")
+    if isConfiguration { configurationSeen = true }
     if matches(developerModeMeasurementLabel) {
-      guard event.type == 13, event.pcr == 9, configurationSeen, !found else { return nil }
+      guard event.type == 13, event.pcr == 9, configurationSeen,
+        configurationImmediatelyPreceded, !found
+      else { return nil }
       for i in 0..<32 where log[event.sha256 + i] != statement[i] { return nil }
       found = true
     }
+    configurationImmediatelyPreceded = isConfiguration
     pos = event.payload.upperBound
   }
   return pos == log.count ? found : nil
@@ -205,7 +210,7 @@ public func eventLogDeveloperMode(_ log: UnsafeRawBufferPointer) -> Bool? {
 /// Replay the complete copied firmware log for the fixed cold PC Client profile.
 /// Static PCRs 8 and 9 start at zero. The exact archive and configuration
 /// measurements must occur once, in order, before the successful exit event;
-/// the developer-mode statement may follow the configuration once.
+/// the developer-mode statement may directly follow the configuration once.
 @available(macOS 26, *)
 public func replayColdFirmwarePCRs(
   _ bytes: UnsafeRawBufferPointer, archive: borrowing InlineArray<32, UInt8>,
@@ -218,6 +223,7 @@ public func replayColdFirmwarePCRs(
   var pos = format.firstEvent
   var nextPCR: UInt32 = 8
   var exitConfirmed = false
+  var configurationImmediatelyPreceded = false
   var developerMode = false
   while pos < bytes.count {
     guard let event = format.event(bytes, at: pos), event.pcr != 10 else { return nil }
@@ -235,7 +241,8 @@ public func replayColdFirmwarePCRs(
     if isDeveloperMode {
       // Decision BO-077: at most once, directly behind the configuration,
       // carrying the digest of the fixed statement.
-      guard event.type == 13, event.pcr == 9, nextPCR == 10, !developerMode, !exitConfirmed,
+      guard event.type == 13, event.pcr == 9, nextPCR == 10,
+        configurationImmediatelyPreceded, !developerMode, !exitConfirmed,
         let statement = developerModeMeasurementDigest()
       else { return nil }
       for i in 0..<32 where bytes[event.sha256 + i] != statement[i] { return nil }
@@ -265,6 +272,7 @@ public func replayColdFirmwarePCRs(
         pcr9 = extendSHA256PCR(previous: pcr9, event: digest)
       }
     }
+    configurationImmediatelyPreceded = isConfiguration
     pos = event.payload.upperBound
   }
   guard pos == bytes.count, nextPCR == 10, !dedicatedBanks || exitConfirmed else { return nil }
