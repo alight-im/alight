@@ -1,0 +1,213 @@
+public struct RVStageOneConfiguration: Equatable, Sendable {
+  public var levels: UInt8
+  public var physicalBits: UInt8
+  public var supervisorUserMemoryAccess: Bool
+  public var accessAndDirtyBits: Bool
+
+  public init(
+    levels: UInt8 = 4, physicalBits: UInt8 = 50,
+    supervisorUserMemoryAccess: Bool = false, accessAndDirtyBits: Bool = true
+  ) {
+    self.levels = levels
+    self.physicalBits = physicalBits
+    self.supervisorUserMemoryAccess = supervisorUserMemoryAccess
+    self.accessAndDirtyBits = accessAndDirtyBits
+  }
+
+  public var valid: Bool {
+    levels >= 3 && levels <= 5 && physicalBits >= 32 && physicalBits <= 56
+  }
+}
+
+/// An Sv39/Sv48/Sv57 stage-one walker. It implements the RISC-V leaf rules
+/// (including W-without-R as reserved), user/supervisor access with SUM,
+/// naturally aligned superpages, and hardware A/D updates. PBMT, global and
+/// software bits do not change address translation here; N is accepted only
+/// when it carries no translation meaning for the configured machine.
+public struct RVStageOneWalker: Sendable {
+  public let configuration: RVStageOneConfiguration
+
+  public init(configuration: RVStageOneConfiguration) {
+    self.configuration = configuration
+  }
+
+  private static let valid: UInt64 = 1
+  private static let read: UInt64 = 1 << 1
+  private static let write: UInt64 = 1 << 2
+  private static let execute: UInt64 = 1 << 3
+  private static let user: UInt64 = 1 << 4
+  private static let accessed: UInt64 = 1 << 6
+  private static let dirty: UInt64 = 1 << 7
+  private static let napot: UInt64 = 1 << 63
+  private static let pbmtMask: UInt64 = 3 << 61
+
+  private var virtualBits: UInt64 { UInt64(configuration.levels) * 9 + 12 }
+
+  private func canonical(_ va: UInt64) -> Bool {
+    let used = virtualBits
+    let sign = (va >> (used - 1)) & 1
+    let high = va >> used
+    return sign == 0 ? high == 0 : high == UInt64.max >> used
+  }
+
+  private func physicalAddress(in entry: UInt64) -> UInt64 {
+    (entry >> 10) << 12
+  }
+
+  private func reservedPhysicalBits(in entry: UInt64) -> UInt64 {
+    let pa = physicalAddress(in: entry)
+    guard configuration.physicalBits < 64 else { return 0 }
+    return pa >> UInt64(configuration.physicalBits)
+  }
+
+  public func translate<M: NestedPhysicalMemory, S: NestedStageTwoSpace>(
+    virtualAddress: UInt64,
+    rootIntermediateAddress: UInt64,
+    operation: NestedMemoryOperation,
+    privilege: NestedPrivilege,
+    stage2: S,
+    memory: M
+  ) -> NestedTranslation {
+    guard configuration.valid else { return .fault(.unsupported) }
+    guard nestedAligned(rootIntermediateAddress, to: 4096) else {
+      return .fault(.unalignedAddress(rootIntermediateAddress))
+    }
+    guard canonical(virtualAddress) else { return .fault(.nonCanonical(virtualAddress)) }
+
+    var entries = InlineArray<5, UInt64>(repeating: 0)
+    var entryHosts = InlineArray<5, UInt64>(repeating: 0)
+    var entryAddresses = InlineArray<5, UInt64>(repeating: 0)
+    var leafLevel = -1
+    var leafEntry: UInt64 = 0
+    var table = rootIntermediateAddress
+    var level = Int(configuration.levels) - 1
+
+    while level >= 0 {
+      let shift = UInt64(12 + 9 * level)
+      let index = (virtualAddress >> shift) & 511
+      let entryIPA = table + index * 8
+      switch nestedLoadTableWord(intermediateAddress: entryIPA, stage2: stage2, memory: memory) {
+      case .failure(let fault): return .fault(fault)
+      case .success(let loaded):
+        entries[level] = loaded.value
+        entryHosts[level] = loaded.host
+        entryAddresses[level] = entryIPA
+      }
+      let entry = entries[level]
+      guard entry & Self.valid != 0 else { return .fault(.stage1Missing(virtualAddress)) }
+      guard reservedPhysicalBits(in: entry) == 0 else {
+        return .fault(.stage1Reserved(virtualAddress))
+      }
+      let rwx = entry & 0xe
+      if rwx == 0 {
+        // A non-leaf is a pointer only. RVA23 reserves the access state and
+        // user bits there, and N/PBMT have no meaning on a table reference.
+        guard entry & (Self.user | Self.accessed | Self.dirty | Self.napot | Self.pbmtMask) == 0,
+          entry & (0x7f << 54) == 0
+        else { return .fault(.stage1Reserved(virtualAddress)) }
+        table = physicalAddress(in: entry)
+        level -= 1
+        continue
+      }
+      // Bits 58...54 are reserved. Bits 60 and 59 are the architecture's
+      // software-reserved extension and do not alter translation. PBMT 3 is
+      // reserved; the other memory types do not alter permissions or address.
+      guard entry & (0x1f << 54) == 0, entry & Self.pbmtMask != 3 << 61 else {
+        return .fault(.stage1Reserved(virtualAddress))
+      }
+      guard entry & Self.write == 0 || entry & Self.read != 0 else {
+        return .fault(.stage1Reserved(virtualAddress))
+      }
+      if entry & Self.napot != 0 {
+        // Svnapot's one currently architectural NAPOT shape is 64 KiB at the
+        // 4 KiB leaf level. The order marker is PPN bit three (1000 in the low
+        // nibble); the walker clears that marker to form the naturally aligned
+        // base. Any other encoding is reserved.
+        guard level == 0, (physicalAddress(in: entry) >> 12) & 0xf == 8 else {
+          return .fault(.stage1Reserved(virtualAddress))
+        }
+      } else {
+        let lowMask = (UInt64(1) << shift) - 1
+        guard physicalAddress(in: entry) & lowMask == 0 else {
+          return .fault(.stage1Reserved(virtualAddress))
+        }
+      }
+      leafLevel = level
+      leafEntry = entry
+      break
+    }
+
+    guard leafLevel >= 0 else { return .fault(.stage1Malformed(virtualAddress)) }
+    let userPage = leafEntry & Self.user != 0
+    switch privilege {
+    case .user:
+      guard userPage else { return .fault(.stage1Permission(virtualAddress, operation)) }
+    case .supervisor:
+      if userPage {
+        if operation == .execute
+          || (operation != .execute && !configuration.supervisorUserMemoryAccess)
+        {
+          return .fault(.stage1Permission(virtualAddress, operation))
+        }
+      }
+    }
+    switch operation {
+    case .read:
+      guard leafEntry & Self.read != 0 else {
+        return .fault(.stage1Permission(virtualAddress, operation))
+      }
+    case .write:
+      guard leafEntry & Self.write != 0 else {
+        return .fault(.stage1Permission(virtualAddress, operation))
+      }
+    case .execute:
+      guard leafEntry & Self.execute != 0 else {
+        return .fault(.stage1Permission(virtualAddress, operation))
+      }
+    }
+
+    if configuration.accessAndDirtyBits {
+      // In RISC-V the A and D bits are leaf state; non-leaf PTEs do not carry
+      // architectural accessed state to update.
+      let entry = entries[leafLevel]
+      var bits = entry & Self.accessed == 0 ? Self.accessed : 0
+      if operation == .write, entry & Self.dirty == 0 { bits |= Self.dirty }
+      if bits != 0 {
+        switch nestedHostWord(
+          intermediateAddress: entryAddresses[leafLevel], operation: .write,
+          stage2: stage2, memory: memory)
+        {
+        case .failure(let fault): return .fault(fault)
+        case .success(let translated):
+          guard translated.host == entryHosts[leafLevel] else {
+            return .fault(.stage2Missing(entryAddresses[leafLevel]))
+          }
+          guard memory.atomicOr64(entryHosts[leafLevel], bits) else {
+            return .fault(.memoryMissing(entryHosts[leafLevel]))
+          }
+        }
+      }
+    }
+
+    let shift = UInt64(12 + 9 * leafLevel)
+    var leafBase = physicalAddress(in: leafEntry)
+    var translationSize = UInt64(1) << shift
+    if leafEntry & Self.napot != 0 {
+      leafBase &= ~(UInt64(64 * 1024) - 1)
+      translationSize = 64 * 1024
+    }
+    let ipa = leafBase + (virtualAddress & (translationSize - 1))
+    switch stage2.translate(intermediateAddress: ipa, operation: operation) {
+    case .missing: return .fault(.stage2Missing(ipa))
+    case .permission: return .fault(.stage2Permission(ipa, operation))
+    case .translated(let host, let stage2Permissions):
+      var stage1: NestedPermissions = []
+      if leafEntry & Self.read != 0 { stage1.insert(.read) }
+      if leafEntry & Self.write != 0 { stage1.insert(.write) }
+      if leafEntry & Self.execute != 0 { stage1.insert(.execute) }
+      return .translated(
+        hostAddress: host, intermediateAddress: ipa,
+        permissions: stage1.intersection(stage2Permissions))
+    }
+  }
+}
