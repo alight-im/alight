@@ -215,6 +215,17 @@ private let healthy = [
     "tarboot: raw payload", "tarboot: platform admitted", "tarboot: kernel measured and installed",
   ]
 
+  @Test func thePlatformStandInReportIsSeparateFromTarbootsSteps() {
+    let report = "platform stand-in: the chain's firmware evidence"
+    let alone = console([report])
+    #expect(alone.platformStandIn)
+    #expect(!alone.started)
+    let chain = console([report] + installed)
+    #expect(chain.platformStandIn)
+    #expect(chain.started)
+    #expect(chain.kernelInstalled)
+  }
+
   @Test func aSilentConsoleStopsBeforeFirmwareStart() {
     let result = console(["BdsDxe: loading Boot0001"]).chainResult(build: .complete, stage: nil)
     #expect(result.reached == nil)

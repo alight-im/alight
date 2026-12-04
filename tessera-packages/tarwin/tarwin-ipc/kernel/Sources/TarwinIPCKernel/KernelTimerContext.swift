@@ -22,6 +22,17 @@ public protocol TimerCallMachine: PortCallMachine {
   /// no lock of the call layer.
   @_semantics("tarwin.context.any")
   func timerDeadlineChanged(shard: Int, deadline: UInt64)
+  /// The calling thread's scheduling class (the numbering of `SchedClass`
+  /// in tarwin-sched), for the timer slack cap of §17.2 rule 1 (TS-148).
+  /// The machine reads it from the thread the call is running on, so a
+  /// reclassification between two armings takes effect at the second.
+  /// Nil where the machine does not know the class, which applies no cap.
+  var callerSchedulingClass: UInt8? { @_semantics("tarwin.context.any") get }
+}
+
+extension TimerCallMachine {
+  @_semantics("tarwin.context.any")
+  public var callerSchedulingClass: UInt8? { nil }
 }
 
 /// The kernel's context for the timer calls of one thread (Tarwin §17.2):
@@ -112,6 +123,8 @@ extension KernelTimerContext: TimerCaller {
   public typealias Ports = KernelObserverPorts<M>
 
   public var wakeEntitled: Bool { calls.machine.wakeEntitled }
+
+  public var callerSchedulingClass: UInt8? { calls.machine.callerSchedulingClass }
 
   /// Timer.create: a pooled timer charged to the caller's job. The table
   /// lock and the lock of the timer's shard are held across `body`, which

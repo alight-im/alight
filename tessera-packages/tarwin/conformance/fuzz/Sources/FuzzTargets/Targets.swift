@@ -31,6 +31,6 @@ public func fuzzDrivers() -> [FuzzDriver] {
     FuzzDriver(NvmeControllerFuzz.self), FuzzDriver(TvmmBlockFuzz.self), FuzzDriver(TvmmNatFuzz.self), FuzzDriver(TvmmMigrationFuzz.self),
     FuzzDriver(TvmmFsFuzz.self), FuzzDriver(TvmmVsockFuzz.self), FuzzDriver(TvmmIommuFuzz.self),
     FuzzDriver(TvmmTpmFuzz.self),
-    FuzzDriver(GpuMemoryFuzz.self),
+    FuzzDriver(GpuMemoryFuzz.self), FuzzDriver(GpuFenceFuzz.self),
   ]
 }

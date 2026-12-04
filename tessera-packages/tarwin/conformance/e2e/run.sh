@@ -509,10 +509,11 @@ secure_boot_store() {  # <directory> <variable store template>
 # Boot under a fresh disposable identity, with the images signed for it. On
 # aarch64 (the image in SECURE_FIRMWARE_AARCH64) firmware starts tarboot's
 # platform stand-in, which reports the firmware versions section 5.2 asks for
-# and has firmware load the application. On x64 (QEMU's Secure Boot build)
-# firmware starts the application itself: tarboot offers no stand-in there,
-# since no CPU QEMU emulates passes its section 5.1 admission. On rv64 there
-# is no stand-in either, and QEMU ships no EDK II with Secure Boot for its
+# and has firmware load the application. On x64 the harness compiles the same
+# stand-in, unmodified, and admits it in its executable copy of tarboot's
+# runner; tarboot itself offers it for aarch64 only because no CPU QEMU
+# emulates passes section 5.1, while this chain can use the host processor.
+# On rv64 there is no stand-in, and QEMU ships no EDK II with Secure Boot for its
 # RISC-V `virt`: SECURE_FIRMWARE_RV64 names one (its variable store template
 # in SECURE_FIRMWARE_RV64_VARS), and without it the chain is not started.
 tarboot_uefi() {  # <architecture> <configuration>
@@ -577,6 +578,55 @@ tarboot_uefi() {  # <architecture> <configuration>
     cp -R "$here/../../tarboot/Sources" "$here/../../tarboot/uefi" "$here/../../tarboot/soc" \
         "$directory/tree/tarboot/"
     find "$directory/tree/tarboot" -name '*.sh' -exec chmod +x {} +
+    if [[ $arch == x64 && $configuration == secure-uefi ]]; then
+        # tarboot offers its QEMU platform stand-in for aarch64 only, since
+        # its emulated x64 processors never pass section 5.1. The end-to-end
+        # chain can run on the host processor through KVM, where one may. Add
+        # the x64 target to the copy of its own build script and admit that
+        # target in the copy of the runner. Both replacements are exact, so a
+        # changed owner script stops the harness rather than being patched in
+        # the wrong place; the stand-in source and compile line remain its own.
+        python3 - "$directory/tree/tarboot/uefi/qemu/run.sh" \
+            "$directory/tree/tarboot/uefi/qemu/platform/build.sh" <<'PY'
+from pathlib import Path
+import sys
+
+def replace_once(path, old, new, description):
+    text = path.read_text()
+    if old not in text:
+        sys.exit("tarboot's " + description + " no longer has the gate this harness extends")
+    path.write_text(text.replace(old, new, 1))
+
+replace_once(
+    Path(sys.argv[1]),
+    '''if [ "${TARBOOT_PLATFORM_STANDIN:-}" = 1 ] && [ "$arch" != aarch64 ]; then
+  echo "run.sh: the platform stand-in exists for aarch64 only" >&2
+  exit 2
+fi
+''',
+    '''if [ "${TARBOOT_PLATFORM_STANDIN:-}" = 1 ] && [ "$arch" != aarch64 ] && [ "$arch" != x64 ]; then
+  echo "run.sh: the platform stand-in exists for aarch64 only" >&2
+  exit 2
+fi
+''',
+    "UEFI runner")
+replace_once(
+    Path(sys.argv[2]),
+    '''case $arch in
+  aarch64) triple=aarch64-none-none-elf; pe=aarch64-unknown-windows-msvc ;;
+  *) echo "build.sh: no platform stand-in for $arch" >&2; exit 2 ;;
+esac
+''',
+    '''case $arch in
+  aarch64) triple=aarch64-none-none-elf; pe=aarch64-unknown-windows-msvc ;;
+  x64) triple=x86_64-unknown-none-elf; pe=x86_64-unknown-windows-msvc ;;
+  *) echo "build.sh: no platform stand-in for $arch" >&2; exit 2 ;;
+esac
+''',
+    "platform stand-in build script")
+PY
+        secure+=(TARBOOT_PLATFORM_STANDIN=1)
+    fi
     echo "$arch $configuration: building and booting tarboot's UEFI application"
     run env PATH="$bin:$PATH" TARBOOT_ARCH="$arch" EMBEDDED_SWIFTC="$swiftc" \
         QEMU="$here/observed-qemu.sh" TARWIN_E2E_QEMU="$qemu" \

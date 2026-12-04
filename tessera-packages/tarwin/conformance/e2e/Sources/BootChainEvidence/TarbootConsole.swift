@@ -15,6 +15,9 @@
 /// the steps between were taken, since only the entered kernel writes it.
 public struct TarbootConsole: Equatable, Sendable {
   public var started = false
+  /// tarboot's QEMU platform stand-in wrote on the console. It is harness
+  /// evidence, not a tarboot step.
+  public var platformStandIn = false
   public var platformAdmitted = false
   public var kernelInstalled = false
   /// Section 35 boot codes, in the order raised.
@@ -41,6 +44,7 @@ public struct TarbootConsole: Equatable, Sendable {
   private static let name = Array("tarboot".utf8)
   private static let codePrefix = Array("TARWIN-B".utf8)
   private static let payload = Array(": raw payload".utf8)
+  private static let standInReport = Array("platform stand-in:".utf8)
   private static let admitted = Array(": platform admitted".utf8)
   private static let installed = Array(": kernel measured and installed".utf8)
 
@@ -63,6 +67,10 @@ public struct TarbootConsole: Equatable, Sendable {
 
   private mutating func accept(_ line: [UInt8]) {
     if line.isEmpty { return }
+    if Self.position(of: Self.standInReport, in: line, last: false) != nil {
+      platformStandIn = true
+      return
+    }
     // A line that ends with a section 35 boot code.
     if let start = Self.position(of: Self.codePrefix, in: line, last: true) {
       let digits = line[(start + Self.codePrefix.count)...]

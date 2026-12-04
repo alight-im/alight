@@ -7,6 +7,7 @@ import TarwinIPCKernel
 import TarwinIPCObservers
 import TarwinKernelCalls
 import TarwinObject
+import TarwinSched
 import TarwinSyscall
 import XCTest
 
@@ -106,6 +107,37 @@ final class TimerSpaceTests: XCTestCase {
     host.manualClock.store(9000, ordering: .relaxed)
     kernel.fire()
     XCTAssertEqual(kernel.take(port), [])
+  }
+
+  /// §17.2 rule 1 with TS-148: over the native call path the calling
+  /// thread's class caps the slack a timer may carry, exactly as over the
+  /// hosted one — a UserInteractive thread's stated 50 ms coalesces within
+  /// at most 1 ms, and a machine that knows no class applies no cap.
+  func testTheCallingThreadClassCapsTimerSlack() {
+    let host = Host(channels: 1)
+    host.manualClock.store(1_000, ordering: .relaxed)
+    var kernel = TimerKernel(host, host.process(handles: 16))
+    let port = kernel.kernel.create()
+    let timer = kernel.timer()
+    let deadline: UInt64 = 1_000_000_000
+    // No class known: the stated slack stands.
+    XCTAssertEqual(
+      kernel.calls.call(TarwinCall.timerSet, [timer, deadline, 50_000_000, 0, port, 7]).status, 0)
+    func earliest() -> UInt64? {
+      var result: UInt64?
+      for shard in 0..<host.timers.pointee.shardCount {
+        if let end = host.timers.pointee.nextDeadline(shard: shard) {
+          result = min(result ?? .max, end)
+        }
+      }
+      return result
+    }
+    XCTAssertEqual(earliest(), deadline + 50_000_000)
+    // UserInteractive: the window closes at most 1 ms past the deadline.
+    host.schedulingClass.store(Int(SchedClass.interactive), ordering: .relaxed)
+    XCTAssertEqual(
+      kernel.calls.call(TarwinCall.timerSet, [timer, deadline, 50_000_000, 0, port, 7]).status, 0)
+    XCTAssertEqual(earliest(), deadline + 1_000_000)
   }
 
   /// A thread asleep in `Port.wait` is woken by the timer's completion.

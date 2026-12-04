@@ -74,7 +74,7 @@ func cases() -> [String] {
 // One case for every row of Appendix B (section 38), superseded rows
 // included: a train proves each decision of the log it was built from.
 // `decisionCasesTrackTheNormativeAppendixBLog` holds this to the table.
-let decisionCases = (1...39).map { String(format: "decision.TW-%03d", $0) }
+let decisionCases = (1...51).map { String(format: "decision.TW-%03d", $0) }
 
 struct LimitRequirement {
   let key, rule, first, second, unit: String
