@@ -410,6 +410,56 @@ private func prepareOutput(_ host: SoundPort, _ streams: inout [PcmStream]) {
   #expect(host.line)
 }
 
+@Test func virtioSoundStoppedStateRestoresOnlyAHostResourceFreeDevice() throws {
+  func enable(_ device: VirtioSound) throws -> VirtioPCIBridge {
+    let base: UInt64 = 0xc000_0000
+    let bridge = try #require(VirtioPCIBridge(aperture: .init(base: base, length: 1 << 20)))
+    try #require(bridge.install(device.function, slot: 0))
+    func put(_ at: UInt64, _ width: Int, _ value: UInt64) -> Bool {
+      bridge.write(address: base + at, width: width, value: value)
+    }
+    try #require(bridge.configWrite(offset: 16, width: 4, value: base))
+    try #require(bridge.configWrite(offset: 4, width: 2, value: 6))
+    try #require(put(20, 1, 1) && put(20, 1, 3))
+    try #require(put(8, 4, 0) && put(12, 4, 0))
+    try #require(put(8, 4, 1) && put(12, 4, 1))
+    try #require(put(20, 1, 11))
+    try #require(put(22, 2, 0) && put(32, 8, 1024) && put(40, 8, 1088) && put(48, 8, 1152))
+    try #require(put(28, 2, 1) && put(20, 1, 15))
+    return bridge
+  }
+
+  let host = SoundPort()
+  let device = try #require(VirtioSound(queueSize: 4, vectors: 6, streams: soundStreams(), host: host))
+  _ = try enable(device)
+  let state = try #require(device.function.stoppedState())
+
+  let restoredHost = SoundPort()
+  let restored = try #require(
+    VirtioSound(queueSize: 4, vectors: 6, streams: soundStreams(), host: restoredHost))
+  #expect(restored.function.restoreStoppedState(state))
+  #expect(restored.function.stoppedState() == state)
+
+  // Once a stream transition has committed in the host audio service, queue
+  // positions alone are not the machine's complete sound state.
+  let activeHost = SoundPort()
+  let activeDevice = try #require(
+    VirtioSound(queueSize: 4, vectors: 6, streams: soundStreams(), host: activeHost))
+  let activeBridge = try enable(activeDevice)
+  activeHost.put(1024, 2000, 8)
+  activeHost.put(1032, 24, 4)
+  activeHost.put(1036, 1, 2)
+  activeHost.put(1038, 1, 2)
+  activeHost.put(1040, 2100, 8)
+  activeHost.put(1048, 4, 4)
+  activeHost.put(1052, 2, 2)
+  putBytes(activeHost, 2000, setParamsRequest())
+  activeHost.put(1090, 1, 2)
+  #expect(activeBridge.write(address: 0xc000_0000 + 4096, width: 2, value: 0))
+  #expect(!activeHost.transitions.isEmpty)
+  #expect(activeDevice.function.stoppedState() == nil)
+}
+
 private func soundTimerNanoseconds() -> UInt64 {
   var time = timespec()
   clock_gettime(CLOCK_MONOTONIC, &time)

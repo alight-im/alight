@@ -10,13 +10,22 @@
 # written by the same tools the plugins run.
 update=$tarwin/tarwin-update
 scratch=${TARWIN_UPDATE_SCRATCH:-$out/update-build}
+generated_dir=${TARWIN_UPDATE_GENERATED:-$out}
+mkdir -p "$generated_dir"
 generate() { # tool, input, output
-    nice -n 10 swift run -j 2 --package-path "$update" --scratch-path "$scratch" "$1" "$2" "$3" \
+    # Write beside the result and move it only when the text changed, so a
+    # cached compile that reads it is not invalidated by an identical file.
+    nice -n 10 swift run -j 2 --package-path "$update" --scratch-path "$scratch" "$1" "$2" "$3.new" \
         >"$out/$1.log" 2>&1 || { cat "$out/$1.log" >&2; exit 1; }
+    if [ -f "$3" ] && cmp -s "$3.new" "$3"; then
+        rm "$3.new"
+    else
+        mv "$3.new" "$3"
+    fi
 }
 generate tarwin-call-table-digest \
-    "$tarwin/tarwin-syscall/Sources/TarwinSyscall/CallNumbers.swift" "$out/RunningCallTable.swift"
-generate tarwin-train-window "$tarwin/TARWIN-CHANGES.md" "$out/RunningTrainWindow.swift"
+    "$tarwin/tarwin-syscall/Sources/TarwinSyscall/CallNumbers.swift" "$generated_dir/RunningCallTable.swift"
+generate tarwin-train-window "$tarwin/TARWIN-CHANGES.md" "$generated_dir/RunningTrainWindow.swift"
 
 compile_module() { # module, source directory under the kernel packages, further arguments...
     module=$1
@@ -37,28 +46,46 @@ compile_module() { # module, source directory under the kernel packages, further
     objects="$objects $dir/$module.o"
 }
 
+# The modules in dependency order, as `module path` lines. The path is under
+# the kernel packages directory. `check-kernel-profile.sh` lowers the same
+# list, so the embedded compile and the profile check can never drift apart.
+recovery_modules() {
+    cat <<'EOF'
+TarwinABI tarwin-syscall/Sources/TarwinABI
+TarwinSyscall tarwin-syscall/Sources/TarwinSyscall
+KCore kcore/Sources/KCore
+TarwinTime tarwin-time/Sources/TarwinTime
+TarwinObject tarwin-object/Sources/TarwinObject
+TarwinSync tarwin-sync/Sources/TarwinSync
+TarwinSched tarwin-sched/Sources/TarwinSched
+TarwinIPC tarwin-ipc/Sources/TarwinIPC
+TarwinIoCompletion tarwin-device/Sources/TarwinIoCompletion
+TarwinMM tarwin-mm/Sources/TarwinMM
+TarwinFsWire trfs/Sources/TarwinFsWire
+TRFS trfs/Sources/TRFS
+TarwinBoot tarwin-boot/Sources/TarwinBoot
+TarwinTrace tarwin-trace/Sources/TarwinTrace
+TarwinUpdateDigest tarwin-update/Sources/TarwinUpdateDigest
+TarwinUpdateVersion tarwin-update/Sources/TarwinUpdateVersion
+TarwinUpdate tarwin-update/Sources/TarwinUpdate
+TarwinPanic tarwin-panic/Sources/TarwinPanic
+TarwinPanicRecovery tarwin-panic/recovery/Sources/TarwinPanicRecovery
+EOF
+}
+
 compile_recovery_modules() {
     objects=
-    compile_module TarwinABI tarwin-syscall/Sources/TarwinABI
-    compile_module TarwinSyscall tarwin-syscall/Sources/TarwinSyscall
-    compile_module KCore kcore/Sources/KCore
-    compile_module TarwinTime tarwin-time/Sources/TarwinTime
-    compile_module TarwinObject tarwin-object/Sources/TarwinObject
-    compile_module TarwinSync tarwin-sync/Sources/TarwinSync
-    compile_module TarwinSched tarwin-sched/Sources/TarwinSched
-    compile_module TarwinIPC tarwin-ipc/Sources/TarwinIPC
-    compile_module TarwinIoCompletion tarwin-device/Sources/TarwinIoCompletion
-    compile_module TarwinMM tarwin-mm/Sources/TarwinMM
-    compile_module TarwinFsWire trfs/Sources/TarwinFsWire
-    compile_module TRFS trfs/Sources/TRFS
-    compile_module TarwinBoot tarwin-boot/Sources/TarwinBoot
-    compile_module TarwinTrace tarwin-trace/Sources/TarwinTrace
-    compile_module TarwinUpdateDigest tarwin-update/Sources/TarwinUpdateDigest \
-        -package-name tarwin_update
-    compile_module TarwinUpdateVersion tarwin-update/Sources/TarwinUpdateVersion \
-        -package-name tarwin_update
-    compile_module TarwinUpdate tarwin-update/Sources/TarwinUpdate \
-        -package-name tarwin_update "$out/RunningCallTable.swift" "$out/RunningTrainWindow.swift"
-    compile_module TarwinPanic tarwin-panic/Sources/TarwinPanic
-    compile_module TarwinPanicRecovery tarwin-panic/recovery/Sources/TarwinPanicRecovery
+    # No pipeline around the loop: `objects` has to be set in this shell.
+    while read -r module path; do
+        package=
+        generated=
+        case $module in
+            TarwinUpdateDigest|TarwinUpdateVersion|TarwinUpdate) package=tarwin_update ;;
+        esac
+        [ "$module" != TarwinUpdate ] || generated="$generated_dir/RunningCallTable.swift $generated_dir/RunningTrainWindow.swift"
+        # shellcheck disable=SC2086
+        compile_module "$module" "$path" ${package:+-package-name $package} $generated
+    done <<EOF_MODULES
+$(recovery_modules)
+EOF_MODULES
 }

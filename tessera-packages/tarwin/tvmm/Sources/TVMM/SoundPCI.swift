@@ -402,4 +402,37 @@ private final class SoundBackend: VirtioPCIBackend {
   }
 
   func writeConfig(offset: Int, width: Int, value: UInt64) -> Bool { false }
+
+  // Host-audio stream state is not part of a queue record. While every stream
+  // is still idle the host owns no stream resource, so the transport queues
+  // are the whole device model state; once a control transition committed,
+  // snapshotting only tvmm's half would detach it from the host service's half.
+  private var streamsAreIdle: Bool {
+    streams.allSatisfy {
+      $0.state == .idle && $0.period == 0 && $0.buffer == 0 && $0.frame == 0 && $0.pending == 0
+    }
+  }
+
+  func stoppedState() -> [UInt8]? {
+    guard streamsAreIdle else { return nil }
+    return encodeQueues(pumps, master: master)
+  }
+
+  func restoreStoppedState(_ bytes: [UInt8], queues: [SplitQueueLayout]) -> Bool {
+    guard streamsAreIdle, pumps.allSatisfy({ $0 == nil }),
+      let decoded = decodeQueues(bytes, count: 4, layouts: queues)
+    else { return false }
+    transportStateDidChange()
+    for (queue, position) in decoded.queues.enumerated() {
+      guard let position else { continue }
+      guard pin(queue: queue, layout: queues[queue]) else {
+        _ = reset()
+        return false
+      }
+      pumps[queue]?.nextAvail = position.nextAvail
+      pumps[queue]?.nextUsed = position.nextUsed
+      pumps[queue]?.broken = position.broken
+    }
+    return setBusMaster(decoded.master)
+  }
 }

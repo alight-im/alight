@@ -327,6 +327,27 @@ def replay(records):
                     raise Damage(f"directory {child}: two live parent entries")
                 directory_links[child] = (parent, key)
 
+    # A directory has at most one live parent entry, so the parent edges are
+    # a forest in a valid chain.  Remove leaf parents once each: anything left
+    # has a child in what remains and therefore lies on a cycle.  Walking every
+    # parent chain separately would cost the square of a deep tree.
+    child_counts = {obj: 0 for obj in directory_links}
+    for parent, _ in directory_links.values():
+        if parent in child_counts:
+            child_counts[parent] += 1
+    leaves = [obj for obj, count in child_counts.items() if count == 0]
+    removed = 0
+    while leaves:
+        obj = leaves.pop()
+        removed += 1
+        parent = directory_links[obj][0]
+        if parent in child_counts:
+            child_counts[parent] -= 1
+            if child_counts[parent] == 0:
+                leaves.append(parent)
+    if removed != len(directory_links):
+        raise Damage("directory parent chain cycles")
+
     for obj, inode in inodes.items():
         subtype = inode["subtype"]
         if subtype == 1:
