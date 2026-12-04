@@ -548,8 +548,15 @@ public struct VirtFaultDirector: ~Copyable {
   /// step, so success links the already-reserved relation and admits exactly
   /// one backing consumer in one serialized finish. A failed publication
   /// cancels only the reservation; it never removes another live relation.
+  /// `pageBase` and `publishedConsumer` are the translation owner's proof of
+  /// exactly which translation went live: the reverse index is the revocation
+  /// authority for copy-on-write and backing handoff, so a publication that
+  /// does not name the faulting page and consumer can never be indexed —
+  /// indexing it would let revocation invalidate one translation while
+  /// counting another.
   public borrowing func finishPublication(
-    _ handle: VirtFaultTransactionHandle, published: Bool
+    _ handle: VirtFaultTransactionHandle, published: Bool,
+    pageBase: UInt64, consumer publishedConsumer: VirtConsumer
   ) -> VirtFaultStep {
     guard valid(handle), transactions[handle.slot].state == .awaitingPublication else {
       return .terminal(.tablesRefused)
@@ -563,6 +570,11 @@ public struct VirtFaultDirector: ~Copyable {
       if let reservation { _ = shares.cancelPublicationReservation(reservation) }
       releaseTransaction(slot)
       return .terminal(.retry)
+    }
+    guard publishedConsumer == request.consumer, pageBase == request.pageBase else {
+      if let reservation { _ = shares.cancelPublicationReservation(reservation) }
+      releaseTransaction(slot)
+      return .terminal(.tablesRefused)
     }
 
     let write = publication.permission == .writable
@@ -756,6 +768,27 @@ public struct VirtFaultDirector: ~Copyable {
       }
     }
     return count
+  }
+
+  /// Drop the indexed translations of one consumer inside one virtual
+  /// page-base interval after the caller has invalidated exactly that span.
+  /// This is the unmap and protect-range teardown composition: each removed
+  /// relation unpublishes exactly its backing consumer count in the same
+  /// serialized operation, so a backing transfer waiting on a revocation of
+  /// this range observes the drain exactly. `scope` is `.allConsumers` for an
+  /// unmap; a protect downgrade that invalidates rather than editing in place
+  /// passes the mutation's revocation scope so read authority it does not
+  /// withdraw is never dropped.
+  public borrowing func dropRange(
+    consumer: VirtConsumer, virtualBase: UInt64, virtualSize: UInt64,
+    scope: VirtRevocationScope = .allConsumers
+  ) -> Int {
+    shares.removeAll(
+      consumer: consumer, virtualBase: virtualBase, virtualSize: virtualSize, scope: scope
+    ) { removed in
+      _ = handoffs.unpublishOne(
+        removed.identity, write: removed.writePublished, execute: removed.executePublished)
+    }
   }
 
   /// Start a backing mutation outside the fault path: compression, swap-out,

@@ -180,6 +180,96 @@ final class SuiteExecutionTests: XCTestCase {
       result.outcome.status, .pass, "preemption budget wrong: \(result.outcome.summary)")
   }
 
+  func testAllocatorTypeIsolationHolds() {
+    let result = run("allocator.type-isolation")
+    XCTAssertEqual(
+      result.outcome.status, .pass, "type isolation wrong: \(result.outcome.summary)")
+    XCTAssertTrue(
+      result.outcome.rows.contains {
+        $0 == "allocator-behavior\ttype-isolation\tcompleted-passed"
+      })
+  }
+
+  func testAllocatorZeroTagQuarantineHolds() {
+    let result = run("allocator.zero-tag-quarantine")
+    XCTAssertEqual(
+      result.outcome.status, .pass, "zero/tag/quarantine wrong: \(result.outcome.summary)")
+    XCTAssertTrue(
+      result.outcome.rows.contains {
+        $0 == "allocator-behavior\tzero-tag-quarantine\tcompleted-passed"
+      })
+  }
+
+  func testAllocatorFailureHolds() {
+    let result = run("allocator.failure")
+    XCTAssertEqual(
+      result.outcome.status, .pass, "allocator failure behavior wrong: \(result.outcome.summary)")
+    XCTAssertTrue(
+      result.outcome.rows.contains {
+        $0 == "allocator-behavior\tfailure\tcompleted-passed"
+      })
+  }
+
+  func testMemoryCopyOnWriteHolds() {
+    let result = run("memory.cow")
+    XCTAssertEqual(
+      result.outcome.status, .pass, "memory copy-on-write wrong: \(result.outcome.summary)")
+    XCTAssertTrue(
+      result.outcome.rows.contains { $0 == "memory-behavior\tcopy-on-write\tcompleted-passed" })
+  }
+
+  func testMemoryFileMappingsHold() {
+    let result = run("memory.file")
+    XCTAssertEqual(
+      result.outcome.status, .pass, "file mappings wrong: \(result.outcome.summary)")
+    XCTAssertTrue(
+      result.outcome.rows.contains { $0 == "memory-behavior\tfile-mappings\tcompleted-passed" })
+  }
+
+  func testMemoryCompressionSwapHolds() {
+    let result = run("memory.compression-swap")
+    XCTAssertEqual(
+      result.outcome.status, .pass, "memory compression/swap wrong: \(result.outcome.summary)")
+    XCTAssertTrue(
+      result.outcome.rows.contains { $0 == "memory-behavior\tcompression-swap\tcompleted-passed" })
+  }
+
+  func testMemoryPurgeableJetsamHolds() {
+    let result = run("memory.purge-jetsam")
+    XCTAssertEqual(
+      result.outcome.status, .pass, "purgeable/jetsam wrong: \(result.outcome.summary)")
+    XCTAssertTrue(
+      result.outcome.rows.contains { $0 == "memory-behavior\tpurge-jetsam\tcompleted-passed" })
+  }
+
+  func testMemoryLargePagesHold() {
+    let result = run("memory.large-pages")
+    XCTAssertEqual(
+      result.outcome.status, .pass, "large pages wrong: \(result.outcome.summary)")
+    XCTAssertTrue(
+      result.outcome.rows.contains { $0 == "memory-behavior\tlarge-pages\tcompleted-passed" })
+  }
+
+  func testMemoryTaggingPreservationHolds() {
+    let result = run("memory.tags")
+    XCTAssertEqual(
+      result.outcome.status, .pass, "memory tags wrong: \(result.outcome.summary)")
+    XCTAssertTrue(
+      result.outcome.rows.contains {
+        $0 == "memory-behavior\ttags\tcompleted-passed"
+      })
+  }
+
+  func testMemorySharedVirtualAddressingHolds() {
+    let result = run("memory.sva")
+    XCTAssertEqual(
+      result.outcome.status, .pass, "shared virtual addressing wrong: \(result.outcome.summary)")
+    XCTAssertTrue(
+      result.outcome.rows.contains {
+        $0 == "memory-behavior\tshared-virtual-addressing\tcompleted-passed"
+      })
+  }
+
   func testClockPageHolds() {
     let result = run("time.clock-page")
     XCTAssertEqual(result.outcome.status, .pass, "clock page wrong: \(result.outcome.summary)")
@@ -188,5 +278,15 @@ final class SuiteExecutionTests: XCTestCase {
   func testTimerDeadlinesHold() {
     let result = run("time.timer-deadlines")
     XCTAssertEqual(result.outcome.status, .pass, "timers wrong: \(result.outcome.summary)")
+  }
+
+  func testConnectedStandbyCyclesHold() {
+    let result = run("power.connected-standby")
+    XCTAssertEqual(
+      result.outcome.status, .pass, "connected standby wrong: \(result.outcome.summary)")
+    XCTAssertTrue(
+      result.outcome.rows.contains {
+        $0 == "power-behavior\tconnected-standby\tcompleted-passed"
+      })
   }
 }

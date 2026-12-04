@@ -84,6 +84,31 @@ final class ThreadParkerTests: XCTestCase {
     XCTAssertEqual(rig.parker.pointee.finish(ticket, as: .timeout), .stale)
   }
 
+  /// The edge queue makes wake completion consumption idempotent, but that
+  /// idempotence must not reach beyond the wake it belongs to: a repeated
+  /// consume has no authority over a token published for the next park.
+  func testDuplicateWakeConsumptionCannotStealSuccessorUnparkToken() throws {
+    let rig = ParkerRig()
+    let ticket = try XCTUnwrap(queuedTicket(rig.parker.pointee.park(thread: 7, context: 8)))
+    var wakes: [EdgeWake] = []
+    XCTAssertEqual(rig.parker.pointee.unpark { wakes.append($0) }.woken, 1)
+    let first = rig.parker.pointee.consumeWake(ticket)
+    XCTAssertEqual(first.edge, .consumed(wakes[0].snapshot))
+    XCTAssertTrue(first.tokenConsumed)
+
+    // Before the owner arms its successor park, an independent unpark is a
+    // token for that successor. Repeating the completed wake's consumption
+    // must report the old edge without consuming this new notification.
+    _ = rig.parker.pointee.unpark { _ in }
+    XCTAssertTrue(rig.parker.pointee.hasToken())
+    let duplicate = rig.parker.pointee.consumeWake(ticket)
+    XCTAssertEqual(duplicate.edge, .alreadyConsumed)
+    XCTAssertFalse(duplicate.tokenConsumed)
+    XCTAssertTrue(rig.parker.pointee.hasToken())
+    XCTAssertEqual(rig.parker.pointee.park(thread: 7, context: 8), .notified)
+    XCTAssertFalse(rig.parker.pointee.hasToken())
+  }
+
   func testTimeoutWinningBeforeUnparkLeavesNoToken() throws {
     let rig = ParkerRig()
     let ticket = try XCTUnwrap(queuedTicket(rig.parker.pointee.park(thread: 7, context: 8)))

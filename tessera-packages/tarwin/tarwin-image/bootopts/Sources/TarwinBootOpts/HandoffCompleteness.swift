@@ -107,14 +107,6 @@ private func handoffExtentValid(_ base: UInt64, _ length: UInt64) -> Bool {
   length != 0 && length <= UInt64.max - base
 }
 
-private func handoffCovers(
-  regionBase: UInt64, regionLength: UInt64, base: UInt64, length: UInt64
-) -> Bool {
-  guard base >= regionBase else { return false }
-  let offset = base - regionBase
-  return offset <= regionLength && length <= regionLength - offset
-}
-
 private func handoffOverlaps(
   _ aBase: UInt64, _ aLength: UInt64, _ bBase: UInt64, _ bLength: UInt64
 ) -> Bool {
@@ -134,6 +126,22 @@ private func handoffOverlapBytes(
   let start = max(aBase, bBase)
   let end = min(aBase + aLength, bBase + bLength)
   return end - start
+}
+
+private func handoffPairDisjoint(
+  _ aBase: UInt64, _ aLength: UInt64, _ bBase: UInt64, _ bLength: UInt64
+) -> Bool {
+  // A zero byte count is how this fixed-arity proof represents an absent
+  // optional extent; validated extents themselves are never empty.
+  aLength == 0 || bLength == 0 || !handoffOverlaps(aBase, aLength, bBase, bLength)
+}
+
+private func handoffAccumulatedBytes(current: UInt64, overlap: UInt64, needed: UInt64) -> UInt64 {
+  // Coverage is a proof of a fixed extent, so saturated addition cannot
+  // overflow even for a malformed indexed map view with implausibly many
+  // entries; disjoint valid entries never count one byte twice.
+  guard current < needed else { return needed }
+  return current + min(overlap, needed - current)
 }
 
 // The structural prefix of a firmware table must be readable memory whose
@@ -179,38 +187,52 @@ private func handoffFramebufferBytes(_ info: BootInfo) -> UInt64? {
 
 private func handoffDisjoint(
   info: BootInfo, imageBytes: UInt64, mapBytes: UInt64, framebufferBytes: UInt64,
-  blockAddress: UInt64
+  rsdpBytes: UInt64, deviceTreeBytes: UInt64, uefiBytes: UInt64, blockAddress: UInt64
 ) -> Bool {
   let blockLength: UInt64 = 4096
-  func mandatoryDisjoint() -> Bool {
-    !handoffOverlaps(blockAddress, blockLength, info.mapAddress, mapBytes)
-      && !handoffOverlaps(blockAddress, blockLength, info.bootSet, info.bootSetSize)
-      && !handoffOverlaps(blockAddress, blockLength, info.kernelPhysical, imageBytes)
-      && !handoffOverlaps(info.mapAddress, mapBytes, info.bootSet, info.bootSetSize)
-      && !handoffOverlaps(info.mapAddress, mapBytes, info.kernelPhysical, imageBytes)
-      && !handoffOverlaps(info.bootSet, info.bootSetSize, info.kernelPhysical, imageBytes)
+  func disjoint(_ aBase: UInt64, _ aLength: UInt64, _ bBase: UInt64, _ bLength: UInt64) -> Bool {
+    handoffPairDisjoint(aBase, aLength, bBase, bLength)
   }
-  guard mandatoryDisjoint() else { return false }
-  if framebufferBytes != 0 {
-    guard !handoffOverlaps(info.framebuffer, framebufferBytes, blockAddress, blockLength),
-      !handoffOverlaps(info.framebuffer, framebufferBytes, info.mapAddress, mapBytes),
-      !handoffOverlaps(info.framebuffer, framebufferBytes, info.bootSet, info.bootSetSize),
-      !handoffOverlaps(info.framebuffer, framebufferBytes, info.kernelPhysical, imageBytes)
-    else { return false }
-  }
-  if info.logSize != 0 {
-    guard !handoffOverlaps(info.logAddress, info.logSize, blockAddress, blockLength),
-      !handoffOverlaps(info.logAddress, info.logSize, info.mapAddress, mapBytes),
-      !handoffOverlaps(info.logAddress, info.logSize, info.bootSet, info.bootSetSize),
-      !handoffOverlaps(info.logAddress, info.logSize, info.kernelPhysical, imageBytes)
-    else { return false }
-    if framebufferBytes != 0
-      && handoffOverlaps(info.logAddress, info.logSize, info.framebuffer, framebufferBytes)
-    {
-      return false
-    }
-  }
-  return true
+  // Every independently owned extent named by the block is pairwise
+  // disjoint. The table extents are the structural prefixes whose backing
+  // this validator proves; their complete format extents are validated by
+  // the firmware parsers that later own them.
+  return disjoint(blockAddress, blockLength, info.mapAddress, mapBytes)
+    && disjoint(blockAddress, blockLength, info.bootSet, info.bootSetSize)
+    && disjoint(blockAddress, blockLength, info.kernelPhysical, imageBytes)
+    && disjoint(blockAddress, blockLength, info.framebuffer, framebufferBytes)
+    && disjoint(blockAddress, blockLength, info.logAddress, info.logSize)
+    && disjoint(blockAddress, blockLength, info.rsdp, rsdpBytes)
+    && disjoint(blockAddress, blockLength, info.deviceTree, deviceTreeBytes)
+    && disjoint(blockAddress, blockLength, info.uefiTable, uefiBytes)
+    && disjoint(info.mapAddress, mapBytes, info.bootSet, info.bootSetSize)
+    && disjoint(info.mapAddress, mapBytes, info.kernelPhysical, imageBytes)
+    && disjoint(info.mapAddress, mapBytes, info.framebuffer, framebufferBytes)
+    && disjoint(info.mapAddress, mapBytes, info.logAddress, info.logSize)
+    && disjoint(info.mapAddress, mapBytes, info.rsdp, rsdpBytes)
+    && disjoint(info.mapAddress, mapBytes, info.deviceTree, deviceTreeBytes)
+    && disjoint(info.mapAddress, mapBytes, info.uefiTable, uefiBytes)
+    && disjoint(info.bootSet, info.bootSetSize, info.kernelPhysical, imageBytes)
+    && disjoint(info.bootSet, info.bootSetSize, info.framebuffer, framebufferBytes)
+    && disjoint(info.bootSet, info.bootSetSize, info.logAddress, info.logSize)
+    && disjoint(info.bootSet, info.bootSetSize, info.rsdp, rsdpBytes)
+    && disjoint(info.bootSet, info.bootSetSize, info.deviceTree, deviceTreeBytes)
+    && disjoint(info.bootSet, info.bootSetSize, info.uefiTable, uefiBytes)
+    && disjoint(info.kernelPhysical, imageBytes, info.framebuffer, framebufferBytes)
+    && disjoint(info.kernelPhysical, imageBytes, info.logAddress, info.logSize)
+    && disjoint(info.kernelPhysical, imageBytes, info.rsdp, rsdpBytes)
+    && disjoint(info.kernelPhysical, imageBytes, info.deviceTree, deviceTreeBytes)
+    && disjoint(info.kernelPhysical, imageBytes, info.uefiTable, uefiBytes)
+    && disjoint(info.framebuffer, framebufferBytes, info.logAddress, info.logSize)
+    && disjoint(info.framebuffer, framebufferBytes, info.rsdp, rsdpBytes)
+    && disjoint(info.framebuffer, framebufferBytes, info.deviceTree, deviceTreeBytes)
+    && disjoint(info.framebuffer, framebufferBytes, info.uefiTable, uefiBytes)
+    && disjoint(info.logAddress, info.logSize, info.rsdp, rsdpBytes)
+    && disjoint(info.logAddress, info.logSize, info.deviceTree, deviceTreeBytes)
+    && disjoint(info.logAddress, info.logSize, info.uefiTable, uefiBytes)
+    && disjoint(info.rsdp, rsdpBytes, info.deviceTree, deviceTreeBytes)
+    && disjoint(info.rsdp, rsdpBytes, info.uefiTable, uefiBytes)
+    && disjoint(info.deviceTree, deviceTreeBytes, info.uefiTable, uefiBytes)
 }
 
 /// Validate the depth of one already decoded boot information block against
@@ -288,17 +310,19 @@ public func validateKernelHandoffStructure(
   let mapBytes = info.mapCount * 32
   guard handoffDisjoint(
     info: info, imageBytes: geometry.bytes, mapBytes: mapBytes,
-    framebufferBytes: framebufferBytes, blockAddress: blockAddress)
+    framebufferBytes: framebufferBytes, rsdpBytes: rsdpBytes,
+    deviceTreeBytes: deviceTreeBytes, uefiBytes: uefiBytes, blockAddress: blockAddress)
   else { return .failure(.overlappingHandoffExtents) }
 
   var sortedEnd: UInt64 = 0
   var firstRegion = true
-  var bootSetCovered = false
-  var blockCovered = false
-  var mapCovered = false
+  var bootSetCoveredBytes: UInt64 = 0
+  var blockCoveredBytes: UInt64 = 0
+  var mapCoveredBytes: UInt64 = 0
   var kernelReservedBytes: UInt64 = 0
-  var logCovered = info.logSize == 0
+  var logCoveredBytes: UInt64 = 0
   var panicCovered = info.panicRecord == 0
+  var panicRecordLength: UInt64 = 0
   var rsdpBacked: UInt64 = 0
   var deviceTreeBacked: UInt64 = 0
   var uefiBacked: UInt64 = 0
@@ -321,20 +345,20 @@ public func validateKernelHandoffStructure(
     sortedEnd = region.base + region.length
 
     if region.kind == KernelHandoffMemoryKind.bootSet.rawValue {
-      bootSetCovered = bootSetCovered
-        || handoffCovers(
-          regionBase: region.base, regionLength: region.length,
-          base: info.bootSet, length: info.bootSetSize)
+      bootSetCoveredBytes = handoffAccumulatedBytes(
+        current: bootSetCoveredBytes,
+        overlap: handoffOverlapBytes(info.bootSet, info.bootSetSize, region.base, region.length),
+        needed: info.bootSetSize)
     }
     if region.kind == KernelHandoffMemoryKind.bootInformation.rawValue {
-      blockCovered = blockCovered
-        || handoffCovers(
-          regionBase: region.base, regionLength: region.length,
-          base: blockAddress, length: 4096)
-      mapCovered = mapCovered
-        || handoffCovers(
-          regionBase: region.base, regionLength: region.length,
-          base: info.mapAddress, length: mapBytes)
+      blockCoveredBytes = handoffAccumulatedBytes(
+        current: blockCoveredBytes,
+        overlap: handoffOverlapBytes(blockAddress, 4096, region.base, region.length),
+        needed: 4096)
+      mapCoveredBytes = handoffAccumulatedBytes(
+        current: mapCoveredBytes,
+        overlap: handoffOverlapBytes(info.mapAddress, mapBytes, region.base, region.length),
+        needed: mapBytes)
     }
     if region.kind == KernelHandoffMemoryKind.reserved.rawValue
       && kernelReservedBytes < geometry.bytes
@@ -356,15 +380,20 @@ public func validateKernelHandoffStructure(
         || region.kind == KernelHandoffMemoryKind.acpiReclaimable.rawValue
         || region.kind == KernelHandoffMemoryKind.acpiNVS.rawValue)
     {
-      logCovered = logCovered
-        || handoffCovers(
-          regionBase: region.base, regionLength: region.length,
-          base: info.logAddress, length: info.logSize)
+      logCoveredBytes = handoffAccumulatedBytes(
+        current: logCoveredBytes,
+        overlap: handoffOverlapBytes(info.logAddress, info.logSize, region.base, region.length),
+        needed: info.logSize)
     }
     if info.panicRecord != 0 && region.kind == KernelHandoffMemoryKind.panicRecord.rawValue {
       // BO-081: a nonzero offset-208 value is the panic-record region's own
-      // base address, not merely some byte inside that region.
-      panicCovered = panicCovered || region.base == info.panicRecord
+      // base address, not merely some byte inside that region. Its length is
+      // the map extent's, so the scan can also prove the framebuffer does
+      // not overwrite the record the kernel is being handed.
+      if region.base == info.panicRecord {
+        panicCovered = true
+        panicRecordLength = region.length
+      }
     }
     if rsdpBytes != 0 {
       let overlap = handoffOverlapBytes(info.rsdp, rsdpBytes, region.base, region.length)
@@ -398,12 +427,15 @@ public func validateKernelHandoffStructure(
   }
 
   guard !firstRegion else { return .failure(.malformedMemoryMap) }
-  guard bootSetCovered else { return .failure(.uncoveredBootSet) }
-  guard blockCovered else { return .failure(.uncoveredBootInformationBlock) }
-  guard mapCovered else { return .failure(.uncoveredMemoryMap) }
+  guard bootSetCoveredBytes == info.bootSetSize else { return .failure(.uncoveredBootSet) }
+  guard blockCoveredBytes == 4096 else { return .failure(.uncoveredBootInformationBlock) }
+  guard mapCoveredBytes == mapBytes else { return .failure(.uncoveredMemoryMap) }
   guard kernelReservedBytes == geometry.bytes else { return .failure(.kernelMemoryNotReserved) }
-  guard logCovered else { return .failure(.uncoveredEventLog) }
+  guard logCoveredBytes == info.logSize else { return .failure(.uncoveredEventLog) }
   guard panicCovered else { return .failure(.uncoveredPanicRecord) }
+  guard info.panicRecord == 0
+    || handoffPairDisjoint(info.panicRecord, panicRecordLength, info.framebuffer, framebufferBytes)
+  else { return .failure(.overlappingHandoffExtents) }
   guard !rsdpInUsable && !deviceTreeInUsable && !uefiInUsable else {
     return .failure(.firmwareTableInUsableMemory)
   }

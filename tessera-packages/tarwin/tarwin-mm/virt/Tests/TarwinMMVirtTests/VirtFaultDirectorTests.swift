@@ -126,7 +126,7 @@ final class VirtFaultDirectorTests: XCTestCase {
         return XCTFail("successful copy must publish the replacement backing")
       }
       XCTAssertEqual(publication.permission, .writable)
-      XCTAssertEqual(director.finishPublication(transaction, published: true), .completed)
+      XCTAssertEqual(director.finishPublication(transaction, published: true, pageBase: 0x1000, consumer: consumer), .completed)
       XCTAssertEqual(director.activeTransactions(), 0)
 
       let published = director.shares.lookup(
@@ -167,7 +167,7 @@ final class VirtFaultDirectorTests: XCTestCase {
       let advanced = director.finishBacking(
         transaction, completion: .resolvedWithLease(backingID, writableLease, tags: false), mappingEpoch: 1)
       XCTAssertNil(advanced.handoff?.lease)
-      XCTAssertEqual(director.finishPublication(transaction, published: true), .completed)
+      XCTAssertEqual(director.finishPublication(transaction, published: true, pageBase: 0x1000, consumer: consumer), .completed)
 
       let snapshot = director.handoffs.snapshot(of: backingID)
       XCTAssertEqual(snapshot?.consumers, 2)
@@ -336,7 +336,7 @@ final class VirtFaultDirectorTests: XCTestCase {
       guard case .publish(backingID, _) = advanced.step else {
         return XCTFail("backing success must reach publication")
       }
-      XCTAssertEqual(director.finishPublication(transaction, published: false), .terminal(.retry))
+      XCTAssertEqual(director.finishPublication(transaction, published: false, pageBase: 0x1000, consumer: consumer), .terminal(.retry))
       XCTAssertNil(director.shares.lookup(backingID, consumer: consumer, virtualAddress: 0x1000))
       // The fault was the epoch's only admission and it never became a
       // consumer: withdrawing it closes the empty record rather than leaking
@@ -486,7 +486,7 @@ final class VirtFaultDirectorTests: XCTestCase {
       guard case .publish(backingID, _) = advanced.step else {
         return XCTFail("backing success must still reach the publication offer")
       }
-      XCTAssertEqual(director.finishPublication(transaction, published: true), .terminal(.retry))
+      XCTAssertEqual(director.finishPublication(transaction, published: true, pageBase: 0x1000, consumer: consumer), .terminal(.retry))
       XCTAssertNil(director.shares.lookup(backingID, consumer: consumer, virtualAddress: 0x1000))
       XCTAssertEqual(director.activeTransactions(), 0)
 
@@ -516,7 +516,7 @@ final class VirtFaultDirectorTests: XCTestCase {
       guard case .publish(backingID, _) = advanced.step else {
         return XCTFail("backing success must reach the publication offer")
       }
-      XCTAssertEqual(director.finishPublication(transaction, published: true), .terminal(.retry))
+      XCTAssertEqual(director.finishPublication(transaction, published: true, pageBase: 0x1000, consumer: consumer), .terminal(.retry))
       XCTAssertNil(director.shares.lookup(backingID, consumer: consumer, virtualAddress: 0x1000))
 
       // The admission withdrawn with the straggler must not have disturbed
@@ -544,7 +544,7 @@ final class VirtFaultDirectorTests: XCTestCase {
 
       XCTAssertTrue(director.backingOperationStarted(second))
       _ = director.finishBacking(second, completion: .resolvedUnchanged, mappingEpoch: 1)
-      XCTAssertEqual(director.finishPublication(second, published: false), .terminal(.retry))
+      XCTAssertEqual(director.finishPublication(second, published: false, pageBase: 0x1000, consumer: consumer), .terminal(.retry))
       // The first fault still holds the epoch open: the empty-check must not
       // close a record another in-flight fault is about to publish through.
       XCTAssertEqual(director.handoffs.snapshot(of: backingID)?.admissions, 1)
@@ -554,7 +554,7 @@ final class VirtFaultDirectorTests: XCTestCase {
       guard case .publish(backingID, _) = advanced.step else {
         return XCTFail("backing success must reach publication")
       }
-      XCTAssertEqual(director.finishPublication(first, published: true), .completed)
+      XCTAssertEqual(director.finishPublication(first, published: true, pageBase: 0x1000, consumer: consumer), .completed)
       XCTAssertEqual(director.handoffs.snapshot(of: backingID)?.consumers, 1)
       XCTAssertEqual(director.handoffs.snapshot(of: backingID)?.admissions, 0)
     }
@@ -580,7 +580,7 @@ final class VirtFaultDirectorTests: XCTestCase {
       else { return XCTFail("code read must reach backing") }
       XCTAssertTrue(director.backingOperationStarted(readFault))
       _ = director.finishBacking(readFault, completion: .resolvedUnchanged, mappingEpoch: 1)
-      XCTAssertEqual(director.finishPublication(readFault, published: true), .completed)
+      XCTAssertEqual(director.finishPublication(readFault, published: true, pageBase: 0x1000, consumer: consumer), .completed)
       XCTAssertEqual(director.handoffs.snapshot(of: backingID)?.executeConsumers, 0)
 
       // Executing the same page re-faults because the published translation
@@ -592,7 +592,7 @@ final class VirtFaultDirectorTests: XCTestCase {
       else { return XCTFail("code execute must reach backing") }
       XCTAssertTrue(director.backingOperationStarted(executeFault))
       _ = director.finishBacking(executeFault, completion: .resolvedUnchanged, mappingEpoch: 1)
-      XCTAssertEqual(director.finishPublication(executeFault, published: true), .completed)
+      XCTAssertEqual(director.finishPublication(executeFault, published: true, pageBase: 0x1000, consumer: consumer), .completed)
 
       let snapshot = director.handoffs.snapshot(of: backingID)
       XCTAssertEqual(snapshot?.consumers, 1)
@@ -617,7 +617,7 @@ final class VirtFaultDirectorTests: XCTestCase {
       XCTAssertTrue(director.backingOperationStarted(readFault))
       _ = director.finishBacking(readFault, completion: .resolvedUnchanged, mappingEpoch: 1)
       XCTAssertEqual(
-        director.finishPublication(readFault, published: true), .terminal(.tablesRefused))
+        director.finishPublication(readFault, published: true, pageBase: 0x1000, consumer: consumer), .terminal(.tablesRefused))
       let snapshot = director.handoffs.snapshot(of: backingID)
       XCTAssertEqual(snapshot?.consumers, 1)
       XCTAssertEqual(snapshot?.executeConsumers, 1)
@@ -710,6 +710,87 @@ final class VirtFaultDirectorTests: XCTestCase {
       XCTAssertNil(
         director.shares.insert(
           backingID, consumer: consumer, virtualAddress: 0x1000, write: true, execute: true))
+    }
+  }
+
+  func testPublicationProofNamingTheWrongPageIsNeverIndexed() {
+    withDirector { director in
+      guard case .transaction(let transaction, .restoreBacking(.none, backingID)) = director.begin(
+        request(access: .read), lookup: mapping(kind: .resident, exclusive: true))
+      else { return XCTFail("resident read must reach backing") }
+      XCTAssertTrue(director.backingOperationStarted(transaction))
+      _ = director.finishBacking(transaction, completion: .resolvedUnchanged, mappingEpoch: 1)
+
+      // The translation owner answering for a page or consumer other than
+      // the faulting one can never be indexed: revocation would invalidate
+      // one translation while counting another.
+      XCTAssertEqual(
+        director.finishPublication(
+          transaction, published: true, pageBase: 0x2000, consumer: consumer),
+        .terminal(.tablesRefused))
+      XCTAssertNil(director.shares.lookup(backingID, consumer: consumer, virtualAddress: 0x1000))
+      XCTAssertNil(director.shares.lookup(backingID, consumer: consumer, virtualAddress: 0x2000))
+      XCTAssertEqual(director.handoffs.snapshot(of: backingID)?.consumers ?? 0, 0)
+      XCTAssertEqual(director.activeTransactions(), 0)
+    }
+  }
+
+  func testPublicationProofNamingTheWrongConsumerIsNeverIndexed() {
+    withDirector { director in
+      guard case .transaction(let transaction, .restoreBacking(.none, backingID)) = director.begin(
+        request(access: .read), lookup: mapping(kind: .resident, exclusive: true))
+      else { return XCTFail("resident read must reach backing") }
+      XCTAssertTrue(director.backingOperationStarted(transaction))
+      _ = director.finishBacking(transaction, completion: .resolvedUnchanged, mappingEpoch: 1)
+      XCTAssertEqual(
+        director.finishPublication(
+          transaction, published: true, pageBase: 0x1000, consumer: .cpu(addressSpace: 11)),
+        .terminal(.tablesRefused))
+      XCTAssertNil(director.shares.lookup(backingID, consumer: consumer, virtualAddress: 0x1000))
+      XCTAssertEqual(director.activeTransactions(), 0)
+    }
+  }
+
+  func testDropRangeUnpublishesExactlyTheBackingConsumersInsideTheRange() {
+    withDirector { director in
+      _ = admit(director, kind: .resident, virtualAddress: 0x1000, write: true)
+      _ = admit(director, kind: .resident, virtualAddress: 0x2000, write: false)
+      _ = admit(director, kind: .resident, virtualAddress: 0x5000, write: true)
+      XCTAssertEqual(director.handoffs.snapshot(of: backingID)?.consumers, 3)
+      XCTAssertEqual(director.handoffs.snapshot(of: backingID)?.writeConsumers, 2)
+
+      // An unmap of the first two pages drops their consumer counts; the
+      // writable relation outside the range and its count survive exactly.
+      XCTAssertEqual(
+        director.dropRange(consumer: consumer, virtualBase: 0x1000, virtualSize: 0x2000), 2)
+      let snapshot = director.handoffs.snapshot(of: backingID)
+      XCTAssertEqual(snapshot?.consumers, 1)
+      XCTAssertEqual(snapshot?.writeConsumers, 1)
+      XCTAssertNil(director.shares.lookup(backingID, consumer: consumer, virtualAddress: 0x1000))
+      XCTAssertNil(director.shares.lookup(backingID, consumer: consumer, virtualAddress: 0x2000))
+      XCTAssertNotNil(director.shares.lookup(backingID, consumer: consumer, virtualAddress: 0x5000))
+    }
+  }
+
+  func testDropRangeWithExecuteScopeKeepsWritersAndReaders() {
+    withDirector { director in
+      _ = admit(director, kind: .resident, virtualAddress: 0x1000, write: true)
+      _ = admitExecute(director, kind: .resident, virtualAddress: 0x2000)
+      _ = admit(director, kind: .resident, virtualAddress: 0x3000, write: false)
+
+      // A protect-to-read-write that invalidates rather than editing in
+      // place drops exactly execute authority; write and read relations of
+      // the same range are not its revocation targets.
+      XCTAssertEqual(
+        director.dropRange(
+          consumer: consumer, virtualBase: 0x1000, virtualSize: 0x3000, scope: .executeConsumers),
+        1)
+      let snapshot = director.handoffs.snapshot(of: backingID)
+      XCTAssertEqual(snapshot?.consumers, 2)
+      XCTAssertEqual(snapshot?.executeConsumers, 0)
+      XCTAssertEqual(snapshot?.writeConsumers, 1)
+      XCTAssertNotNil(director.shares.lookup(backingID, consumer: consumer, virtualAddress: 0x1000))
+      XCTAssertNotNil(director.shares.lookup(backingID, consumer: consumer, virtualAddress: 0x3000))
     }
   }
 }
