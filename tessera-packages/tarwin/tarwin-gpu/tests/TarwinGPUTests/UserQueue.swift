@@ -347,6 +347,135 @@ final class UserQueueTests: XCTestCase {
     }
   }
 
+  func testSharedVirtualQueueUsesOnlyAnAdmittedReadWriteProcessRange() {
+    accounting(
+      entitlements: TarwinEntitlement.kmetal(0)!,
+      executableEntitlements: TarwinEntitlement.kmetal(0)!) { client, driver, tree, _, _, _ in
+      guard case .installed(let name) = driver.install(client.header, rights: 0x200) else {
+        return XCTFail()
+      }
+      let retire: (UnsafePointer<ObjectHeader>) -> Void = { _ in XCTFail() }
+      var footprint = GpuFootprint(member: client.member, limit: .max, objectLimit: 1)
+      var allocation = GpuAllocation(id: 43, bytes: 12_288, backing: .system)!
+      XCTAssertTrue(
+        footprint.charge(
+          &allocation, client: client, name: name, driver: driver.reader, nonGpu: 0,
+          tree: tree, retire: retire))
+      let headers = objects()
+      defer { release(headers) }
+      guard let geometry = GpuUserQueueGeometry(capacity: 64, slotBytes: 64),
+        let spaceGeometry = GpuAddressSpaceGeometry(
+          base: 0x1_0000_0000, bytes: 0x1_0000, pageBytes: 4096),
+        let mapping = GpuProcessMappingFacts(
+          process: client.member, memory: headers.memory.pointee.koid,
+          address: spaceGeometry.base, offset: 0, bytes: 12_288, read: true, write: true),
+        let readWrite = GpuTranslationAccess(read: true, write: true, execute: false),
+        let readOnly = GpuTranslationAccess(read: true, write: false, execute: false),
+        let contextProof = queueContextProof(client: client, tree: tree, device: 55, epoch: 9)
+      else { return XCTFail() }
+      var translationStorage = [GpuTranslationRecord](repeating: GpuTranslationRecord(), count: 4)
+      translationStorage.withUnsafeMutableBufferPointer { records in
+        guard var space = GpuAddressSpace(
+          process: client.member, context: contextProof.context, device: 55, slotEpoch: 9,
+          kind: .sharedVirtual(pasid: 17), geometry: spaceGeometry, storage: records)
+        else { return XCTFail("valid shared-virtual address space rejected") }
+        guard space.mapShared(
+          allocation: allocation, memory: headers.memory, memoryBytes: 12_288,
+          mapping: mapping, allocationOffset: 0, bytes: 12_288, access: readWrite) != nil
+        else { return XCTFail("valid shared allocation admission rejected") }
+        let offsets = [UInt64(4096)]
+        offsets.withUnsafeBufferPointer { pages in
+          guard let designated = DoorbellPageSet(
+            storage: pages, apertureBytes: 8192, pageBytes: 4096)
+          else { return XCTFail() }
+          let doorbell = DoorbellGrant(process: client.member.id, page: 4096, slotEpoch: 9)
+          guard let submission = GpuUserQueue.validateSharedVirtualSubmission(
+            geometry: geometry, allocation: allocation, memory: headers.memory,
+            memoryBytes: 12_288, mapping: mapping, queueOffset: 0, space: space,
+            process: client.member, context: contextProof.context, device: 55,
+            doorbell: doorbell, designated: designated, liveEpoch: 9),
+            let completion = GpuUserQueue.validateSharedVirtualCompletion(
+              geometry: geometry, allocation: allocation, memory: headers.memory,
+              memoryBytes: 12_288, mapping: mapping, queueOffset: 4224, space: space,
+              process: client.member, context: contextProof.context, device: 55,
+              liveEpoch: 9)
+          else { return XCTFail("valid shared-virtual queue composition rejected") }
+          XCTAssertNotNil(
+            GpuUserQueue.validatePair(
+              submission: submission, completion: completion,
+              context: contextProof, operations: GpuOperationClass.render,
+              client: client, tree: tree),
+            "disjoint shared-virtual rings did not compose as a pair")
+          guard case .processMapping(let memory, let address, let bytes) = submission.memory else {
+            return XCTFail("process-memory backing proof missing")
+          }
+          XCTAssertEqual(memory, headers.memory.pointee.koid)
+          XCTAssertEqual(address, spaceGeometry.base)
+          XCTAssertEqual(bytes, 12_288)
+          XCTAssertEqual(submission.doorbellPage, 4096)
+          XCTAssertNil(completion.doorbellPage)
+
+          guard let overlapping = GpuUserQueue.validateSharedVirtualCompletion(
+            geometry: geometry, allocation: allocation, memory: headers.memory,
+            memoryBytes: 12_288, mapping: mapping, queueOffset: 4096, space: space,
+            process: client.member, context: contextProof.context, device: 55,
+            liveEpoch: 9)
+          else { return XCTFail("valid overlapping input ring rejected") }
+          XCTAssertNil(
+            GpuUserQueue.validatePair(
+              submission: submission, completion: overlapping,
+              context: contextProof, operations: GpuOperationClass.render,
+              client: client, tree: tree),
+            "aliasing shared-virtual rings composed as a pair")
+          XCTAssertNil(
+            GpuUserQueue.validateSharedVirtualCompletion(
+              geometry: geometry, allocation: allocation, memory: headers.memory,
+              memoryBytes: 12_288, mapping: mapping, queueOffset: 4224, space: space,
+              process: client.member, context: contextProof.context, device: 56,
+              liveEpoch: 9),
+            "another device's shared-virtual space composed into the queue")
+          XCTAssertNil(
+            GpuUserQueue.validateSharedVirtualCompletion(
+              geometry: geometry, allocation: allocation, memory: headers.memory,
+              memoryBytes: 12_288, mapping: mapping, queueOffset: 4224, space: space,
+              process: client.member, context: contextProof.context, device: 55,
+              liveEpoch: 10),
+            "a stale shared-virtual epoch composed into the queue")
+          XCTAssertNil(
+            GpuUserQueue.validateSharedVirtualSubmission(
+              geometry: geometry, allocation: allocation, memory: headers.memory,
+              memoryBytes: 12_288, mapping: mapping, queueOffset: 8192, space: space,
+              process: client.member, context: contextProof.context, device: 55,
+              doorbell: doorbell, designated: designated, liveEpoch: 9),
+            "a queue range outside the admitted allocation composed")
+        }
+
+        // After the admitted range becomes read-only, neither ring direction
+        // can validate: both endpoints update the fixed control positions.
+        XCTAssertTrue(space.unmap(gpuAddress: spaceGeometry.base, bytes: 12_288) { _ in true })
+        XCTAssertNotNil(
+          space.mapShared(
+            allocation: allocation, memory: headers.memory, memoryBytes: 12_288,
+            mapping: mapping, allocationOffset: 0, bytes: 12_288, access: readOnly))
+        XCTAssertNil(
+          GpuUserQueue.validateSharedVirtualCompletion(
+            geometry: geometry, allocation: allocation, memory: headers.memory,
+            memoryBytes: 12_288, mapping: mapping, queueOffset: 4224, space: space,
+            process: client.member, context: contextProof.context, device: 55,
+            liveEpoch: 9),
+          "a read-only process translation composed into a completion ring")
+        space.disconnect()
+        XCTAssertNil(
+          GpuUserQueue.validateSharedVirtualCompletion(
+            geometry: geometry, allocation: allocation, memory: headers.memory,
+            memoryBytes: 12_288, mapping: mapping, queueOffset: 4224, space: space,
+            process: client.member, context: contextProof.context, device: 55,
+            liveEpoch: 9),
+          "a retiring shared-virtual space composed into a completion ring")
+      }
+    }
+  }
+
   func testInitialMemoryImageIsCanonicalAndExactlySized() {
     guard let geometry = GpuUserQueueGeometry(capacity: 64, slotBytes: 64) else {
       return XCTFail()

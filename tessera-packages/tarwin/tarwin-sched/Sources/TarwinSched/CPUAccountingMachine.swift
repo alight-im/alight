@@ -13,7 +13,7 @@ public protocol SchedulerCounterSource {
 /// `ProcessCPUTime` objects, opens a lane run at an execution boundary and
 /// later closes exactly that run. Returning nil or false is an accounting
 /// failure, never a reason for the scheduler to fabricate or drop time.
-public protocol SchedulerCPUAccountingBinding {
+public protocol SchedulerCPUAccountingBinding: ~Copyable {
   @_semantics("tarwin.context.any")
   mutating func begin(thread: UInt64, cpu: Int, counter: UInt64) -> CPUTimeRun?
   @_semantics("tarwin.context.any")
@@ -36,7 +36,7 @@ public struct CPUAccountingMachine<
   Machine: SchedulerMachine,
   Binding: SchedulerCPUAccountingBinding,
   Counter: SchedulerCounterSource
->: SchedulerMachine {
+>: SchedulerMachine, ~Copyable {
   public var machine: Machine
   public var binding: Binding
   public var counter: Counter

@@ -27,6 +27,62 @@ func uefiWholePageCount(bytes: UInt64) -> UInt? {
 
 #if arch(arm64) || arch(riscv64) || (arch(x86_64) && (os(Windows) || TARBOOT_EFI_PE_COFF))
 
+  /// A loader-page copy of firmware's flattened device tree with the admitted
+  /// boot set's overlays merged. The pages are never released: after
+  /// ExitBootServices their LoaderData extent is reserved memory in the handoff
+  /// map, and TBIB names the copy rather than firmware's original tree.
+  private struct UEFIDeviceTreeCopy: ~Copyable {
+    let pages: FirmwareBootServices.LoaderPages
+    let bytes: Int
+
+    init(pages: consuming FirmwareBootServices.LoaderPages, bytes: Int) {
+      self.pages = pages
+      self.bytes = bytes
+    }
+  }
+
+  /// Copy `source` into fresh loader pages with decision BO-070's fixed room
+  /// behind it and merge every authenticated overlay of `measured` in boot-set
+  /// order. The copy happens only after the archive was authenticated, floor-
+  /// checked and measured; the caller uses it before the first kernel image
+  /// byte is installed. Nil refuses this boot attempt. Scratch pages are
+  /// released when the merge succeeds; the tree pages deliberately are not.
+  @unsafe private func copyUEFIDeviceTreeWithOverlays(
+    firmware: borrowing FirmwareBootServices,
+    source: UnsafeRawBufferPointer,
+    measured: MeasuredBootSet,
+    archive: UnsafeRawBufferPointer
+  ) -> UEFIDeviceTreeCopy? {
+    let overlays = measured.bootSet.inventory.deviceTreeOverlayCount
+    guard overlays > 0, source.count > 0,
+      source.count <= Int.max - bootDeviceTreeOverlayRoom - 4095
+    else { return nil }
+    let storageBytes = source.count + bootDeviceTreeOverlayRoom
+    let scratchBytes = bootDeviceTreeOverlayRoom + deviceTreeOverlayPathBytes
+    guard let treePageCount = uefiWholePageCount(bytes: UInt64(storageBytes)),
+      let scratchPageCount = uefiWholePageCount(bytes: UInt64(scratchBytes)),
+      let treePages = firmware.reserveLoaderPages(treePageCount),
+      let scratchPages = firmware.reserveLoaderPages(scratchPageCount),
+      treePages.length <= UInt64(Int.max), scratchPages.length <= UInt64(Int.max),
+      let treeBase = UnsafeMutableRawPointer(bitPattern: UInt(treePages.base)),
+      let scratchBase = UnsafeMutableRawPointer(bitPattern: UInt(scratchPages.base))
+    else { return nil }
+    let storage = UnsafeMutableRawBufferPointer(start: treeBase, count: Int(treePages.length))
+    let scratch = UnsafeMutableRawBufferPointer(start: scratchBase, count: Int(scratchPages.length))
+    guard openDeviceTree(source, into: storage) != nil else { return nil }
+
+    guard mergeMeasuredBootSetDeviceTreeOverlays(
+      measured, archive: archive, into: storage, scratch: scratch)
+    else { return nil }
+    // The scratch is loader work memory only. Whether firmware accepts the
+    // release or not, nothing names it after boot services exit; the tree copy
+    // remains pinned by design.
+    _ = firmware.releaseLoaderPages(scratchPages)
+    guard let bytes = deviceTreeByteCount(UnsafeRawBufferPointer(storage)), bytes <= storage.count
+    else { return nil }
+    return UEFIDeviceTreeCopy(pages: consume treePages, bytes: bytes)
+  }
+
   /// Page-owned selected archive and detached signature bytes. The signature
   /// remains pinned for authentication but is not part of the measured boot
   /// set handoff; the archive pages are the same pages later published in the
@@ -282,6 +338,12 @@ func uefiWholePageCount(bytes: UInt64) -> UInt? {
       admitsFirmwareACPIVersion(acpiVersion)
     else { return .firmwareUnsupported }
 
+    // Firmware's optional flattened tree is validated against the pre-boot
+    // map once. If a set carries overlays, the tree copy merged below is what
+    // TBIB names; without overlays the existing pass-through is unchanged.
+    let preflightRegions = UnsafeBufferPointer(rebasing: regions[..<preflightCount])
+    let firmwareTablesBeforeBoot = inspectFirmwareTables(tables, in: preflightRegions)
+
     var info = initialBootInfo
     let panicRecord = firmware.reservePanicRecord(map: map, into: &regions)
     info.panicRecord = panicRecord?.previousRecord ?? 0
@@ -359,6 +421,8 @@ func uefiWholePageCount(bytes: UInt64) -> UInt? {
       index: securityFloorIndex, name: securityFloorName, writer: securityFloorWriter)
 
     var ownedKernel: UEFIKernelReservation?
+    var ownedDeviceTree: UEFIDeviceTreeCopy?
+    var deviceTreeOverlayRefused = false
     let preparation = prepareMeasuredKernelBoot(
       platform: platform,
       selection: selection,
@@ -405,6 +469,31 @@ func uefiWholePageCount(bytes: UInt64) -> UInt? {
           || firmware.lockSecurityVersionFloor(
             index: securityFloorIndex, name: securityFloorName)
       },
+      beforeKernelInstallation: { measured, _, _ in
+        // Section 6.3 on a UEFI machine that also publishes a flattened tree:
+        // the tree the kernel receives is a loader-owned copy with this just-
+        // measured set's overlays merged. UEFI platforms whose description is
+        // ACPI alone have no tree for those overlays to alter, so they remain
+        // inert signed payload there. The merge is terminal before the first
+        // image byte is written, exactly as on the raw payload.
+        let overlays = measured.bootSet.inventory.deviceTreeOverlayCount
+        guard overlays > 0 else { return true }
+        guard let firmwareTables = firmwareTablesBeforeBoot, firmwareTables.deviceTree != 0
+        else { return true }
+        deviceTreeOverlayRefused = true
+        guard firmwareTables.treeBytes > 0, firmwareTables.treeBytes <= UInt64(Int.max),
+          let sourceBase = UnsafeRawPointer(bitPattern: UInt(firmwareTables.deviceTree)),
+          let copy = copyUEFIDeviceTreeWithOverlays(
+            firmware: firmware,
+            source: UnsafeRawBufferPointer(
+              start: sourceBase, count: Int(firmwareTables.treeBytes)),
+            measured: measured,
+            archive: archive)
+        else { return false }
+        ownedDeviceTree = consume copy
+        deviceTreeOverlayRefused = false
+        return true
+      },
       reserveKernel: { geometry in
         guard
           let reservation = reserveUEFIKernel(
@@ -426,11 +515,15 @@ func uefiWholePageCount(bytes: UInt64) -> UInt? {
       // Decision BO-062: a set refused for what it holds is charged to its
       // slot, and the caller restarts the machine when that leaves another
       // selection to make. Boot services are still running here.
-      switch preparation {
-      case .authenticationRefused, .rollback, .slotMismatch, .nativeImageRefused,
-        .kernelGeometryRefused:
+      if deviceTreeOverlayRefused {
         refusedBootSet(chargeRefusedBootSet(&protectedStore, selection: selection))
-      default: break
+      } else {
+        switch preparation {
+        case .authenticationRefused, .rollback, .slotMismatch, .nativeImageRefused,
+          .kernelGeometryRefused:
+          refusedBootSet(chargeRefusedBootSet(&protectedStore, selection: selection))
+        default: break
+        }
       }
       return uefiPreparationFailure(preparation)
     }
@@ -457,6 +550,24 @@ func uefiWholePageCount(bytes: UInt64) -> UInt? {
     else { return .handoffPublicationRefused }
     info.rsdp = inspected.rsdp
     info.deviceTree = inspected.deviceTree
+    if let treeCopy = ownedDeviceTree {
+      // The copy is not one of the handoff writer's specially retyped
+      // extents: its LoaderData pages remain reserved in the published map.
+      // Require that backing and revalidate the exact merged flattened tree
+      // after exit before TBIB may name it.
+      var copyBacked = false
+      for region in finalRegions
+      where region.holdsLoaderData(base: treeCopy.pages.base, length: treeCopy.pages.length) {
+        copyBacked = true
+      }
+      guard copyBacked, UInt64(treeCopy.bytes) <= treeCopy.pages.length,
+        let copyBase = UnsafeRawPointer(bitPattern: UInt(treeCopy.pages.base))
+      else { return .handoffPublicationRefused }
+      let copyBytes = UnsafeRawBufferPointer(start: copyBase, count: treeCopy.bytes)
+      guard deviceTreeByteCount(copyBytes) == treeCopy.bytes
+      else { return .handoffPublicationRefused }
+      info.deviceTree = treeCopy.pages.base
+    }
 
     guard let logSize = pendingLog.finish(in: logPages, regions: finalRegions), logSize > 0
     else { return .handoffPublicationRefused }

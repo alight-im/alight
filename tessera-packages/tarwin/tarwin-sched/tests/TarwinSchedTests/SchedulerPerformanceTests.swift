@@ -1,3 +1,4 @@
+import TarwinTime
 import XCTest
 
 @testable import TarwinSched
@@ -823,6 +824,59 @@ final class SchedulerPerformanceTests: XCTestCase {
       XCTAssertTrue(allMoved)
       XCTAssertEqual(ledger.usedPpb(of: 17), 1_000_000)
       XCTAssertEqual(ledger.usedPpb(of: 4_094), 0)
+    }
+  }
+
+  /// CPU-clock binding mutation is on thread creation and teardown. At the
+  /// default-thread scale of a large process table it must use the exact-match
+  /// hash chain rather than scanning unrelated accounting subjects.
+  func testCPUAccountingBindingMutationBenchmarkAtThreadScale() {
+    let count = 1_024
+    let lanes = UnsafeMutableBufferPointer<CPUTimeLane>.allocate(capacity: 2)
+    lanes.initialize(repeating: CPUTimeLane())
+    let process = UnsafeMutablePointer<ProcessCPUTime>.allocate(capacity: 1)
+    process.initialize(to: ProcessCPUTime(id: 77, frequency: 1_000_000_000, lanes: lanes)!)
+    let threads = UnsafeMutablePointer<ThreadCPUTime>.allocate(capacity: count)
+    for index in 0..<count {
+      let id = UInt64(index) * 65_537 + 1
+      threads.advanced(by: index).initialize(to: ThreadCPUTime(id: id, process: 77)!)
+    }
+    defer {
+      process.deinitialize(count: 1)
+      for index in 0..<count { threads.advanced(by: index).deinitialize(count: 1) }
+      threads.deallocate()
+      process.deallocate()
+      lanes.deallocate()
+    }
+
+    var slots = [CPUAccountingBindingSlot](repeating: CPUAccountingBindingSlot(), count: count)
+    var indexStorage = [Int](repeating: -1, count: count)
+    slots.withUnsafeMutableBufferPointer { storage in
+      indexStorage.withUnsafeMutableBufferPointer { buckets in
+        var binding = FixedCPUAccountingBinding(storage: storage, index: buckets)
+        for index in 0..<count {
+          let id = UInt64(index) * 65_537 + 1
+          XCTAssertTrue(binding.bind(
+            thread: id, process: 77, threadClock: threads.advanced(by: index),
+            processClock: process))
+        }
+        let targetIndex = count / 2
+        let target = UInt64(targetIndex) * 65_537 + 1
+        var allMutated = true
+        measure {
+          for _ in 0..<256 {
+            if !binding.unbind(thread: target)
+              || !binding.bind(
+                thread: target, process: 77, threadClock: threads.advanced(by: targetIndex),
+                processClock: process)
+            {
+              allMutated = false
+            }
+          }
+        }
+        XCTAssertTrue(allMutated)
+        XCTAssertEqual(binding.liveCount, count)
+      }
     }
   }
 }

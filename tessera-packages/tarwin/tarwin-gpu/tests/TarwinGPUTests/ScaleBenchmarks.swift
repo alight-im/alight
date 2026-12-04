@@ -400,46 +400,77 @@ final class GpuScaleBenchmarkTests: XCTestCase {
         let facts = GpuSystemMemoryMappingFacts(
           mapping: 91, buffer: buffer.pointee.koid, memory: memory.pointee.koid,
           domain: domain.pointee.koid, device: 55, offset: 0, bytes: 12_288,
-          ioAddress: 0x40_0000, access: .both)
+          ioAddress: 0x40_0000, access: .both),
+        let spaceGeometry = GpuAddressSpaceGeometry(
+          base: 0x1_0000_0000, bytes: 0x1_0000, pageBytes: 4096),
+        let processMapping = GpuProcessMappingFacts(
+          process: client.member, memory: memory.pointee.koid,
+          address: spaceGeometry.base, offset: 0, bytes: 12_288, read: true, write: true),
+        let translationAccess = GpuTranslationAccess(read: true, write: true, execute: false)
       else { return XCTFail() }
       guard let proof = queueContextProof(client: client, tree: tree, device: 55, epoch: 4)
       else { return XCTFail("valid render context rejected") }
-      let offsets = [UInt64(4096)]
-      offsets.withUnsafeBufferPointer { pages in
-        guard let designated = DoorbellPageSet(
-          storage: pages, apertureBytes: 8192, pageBytes: 4096)
-        else { return XCTFail() }
-        let doorbell = DoorbellGrant(process: client.member.id, page: 4096, slotEpoch: 4)
-        let iterations = 4000
-        let batch = 500
-        var batchTimes: [UInt64] = []
-        var accepted = 0
-        var start = Self.nanoseconds()
-        for iteration in 0..<iterations {
-          if let submission = GpuUserQueue.validateSystemSubmission(
-            geometry: geometry, allocation: allocation, memory: memory,
-            memoryBytes: 12_288, buffer: buffer, domain: domain, facts: facts,
-            queueOffset: 0, process: client.member, context: proof.context, device: 55,
-            doorbell: doorbell, designated: designated, liveEpoch: 4),
-            let completion = GpuUserQueue.validateSystemCompletion(
+      var translationStorage = [GpuTranslationRecord](repeating: GpuTranslationRecord(), count: 2)
+      translationStorage.withUnsafeMutableBufferPointer { records in
+        guard var space = GpuAddressSpace(
+          process: client.member, context: proof.context, device: 55, slotEpoch: 4,
+          kind: .sharedVirtual(pasid: 17), geometry: spaceGeometry, storage: records),
+          space.mapShared(
+            allocation: allocation, memory: memory, memoryBytes: 12_288,
+            mapping: processMapping, allocationOffset: 0, bytes: 12_288,
+            access: translationAccess) != nil
+        else { return XCTFail("valid shared-virtual space rejected") }
+        let offsets = [UInt64(4096)]
+        offsets.withUnsafeBufferPointer { pages in
+          guard let designated = DoorbellPageSet(
+            storage: pages, apertureBytes: 8192, pageBytes: 4096)
+          else { return XCTFail() }
+          let doorbell = DoorbellGrant(process: client.member.id, page: 4096, slotEpoch: 4)
+          let iterations = 4000
+          let batch = 500
+          var batchTimes: [UInt64] = []
+          var accepted = 0
+          var start = Self.nanoseconds()
+          for iteration in 0..<iterations {
+            if let submission = GpuUserQueue.validateSystemSubmission(
               geometry: geometry, allocation: allocation, memory: memory,
               memoryBytes: 12_288, buffer: buffer, domain: domain, facts: facts,
-              queueOffset: 4224, process: client.member, context: proof.context, device: 55,
-              liveEpoch: 4),
-            GpuUserQueue.validatePair(
-              submission: submission, completion: completion,
-              context: proof, operations: GpuOperationClass.render,
-              client: client, tree: tree) != nil
-          { accepted &+= 1 }
-          if (iteration + 1) % batch == 0 {
-            let end = Self.nanoseconds()
-            batchTimes.append(end - start)
-            start = end
+              queueOffset: 0, process: client.member, context: proof.context, device: 55,
+              doorbell: doorbell, designated: designated, liveEpoch: 4),
+              let completion = GpuUserQueue.validateSystemCompletion(
+                geometry: geometry, allocation: allocation, memory: memory,
+                memoryBytes: 12_288, buffer: buffer, domain: domain, facts: facts,
+                queueOffset: 4224, process: client.member, context: proof.context, device: 55,
+                liveEpoch: 4),
+              GpuUserQueue.validatePair(
+                submission: submission, completion: completion,
+                context: proof, operations: GpuOperationClass.render,
+                client: client, tree: tree) != nil,
+              let sharedSubmission = GpuUserQueue.validateSharedVirtualSubmission(
+                geometry: geometry, allocation: allocation, memory: memory,
+                memoryBytes: 12_288, mapping: processMapping, queueOffset: 0,
+                space: space, process: client.member, context: proof.context, device: 55,
+                doorbell: doorbell, designated: designated, liveEpoch: 4),
+              let sharedCompletion = GpuUserQueue.validateSharedVirtualCompletion(
+                geometry: geometry, allocation: allocation, memory: memory,
+                memoryBytes: 12_288, mapping: processMapping, queueOffset: 4224,
+                space: space, process: client.member, context: proof.context, device: 55,
+                liveEpoch: 4),
+              GpuUserQueue.validatePair(
+                submission: sharedSubmission, completion: sharedCompletion,
+                context: proof, operations: GpuOperationClass.render,
+                client: client, tree: tree) != nil
+            { accepted &+= 1 }
+            if (iteration + 1) % batch == 0 {
+              let end = Self.nanoseconds()
+              batchTimes.append(end - start)
+              start = end
+            }
           }
+          XCTAssertEqual(accepted, iterations)
+          Self.checkScale(
+            batchTimes, batch: batch, iterations: iterations, "user-queue validation")
         }
-        XCTAssertEqual(accepted, iterations)
-        Self.checkScale(
-          batchTimes, batch: batch, iterations: iterations, "user-queue validation")
       }
     }
   }

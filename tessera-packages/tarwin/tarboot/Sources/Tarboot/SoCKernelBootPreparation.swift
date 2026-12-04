@@ -316,12 +316,9 @@ private func validSoCBootLayout(
           let tree = memoryForPhysical(layout.deviceTree.base, layout.deviceTree.length),
           tree.count == Int(layout.deviceTree.length)
         else { return false }
-        for index in 0..<overlays {
-          guard let member = measured.bootSet.inventory.deviceTreeOverlay(index),
-            let overlay = authenticatedBootMemberBytes(member, in: archive),
-            applyDeviceTreeOverlay(overlay, to: tree, scratch: overlayScratch) == nil
-          else { return false }
-        }
+        guard mergeMeasuredBootSetDeviceTreeOverlays(
+          measured, archive: archive, into: tree, scratch: overlayScratch)
+        else { return false }
         overlayRefused = false
       }
 

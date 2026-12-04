@@ -26,14 +26,20 @@ enum KiosLinkedExecutableInvalidation {
     report: (String) -> Void = { _ in }
   ) throws -> Bool {
     guard !linkerArchives.isEmpty else { return false }
-    let executable = products.appending(path: executableName)
-    guard fileManager.fileExists(atPath: executable.path) else { return false }
+    let requestedExecutable = products.appending(path: executableName)
+    guard fileManager.fileExists(atPath: requestedExecutable.path) else { return false }
 
-    let executableAttributes = try fileManager.attributesOfItem(atPath: executable.path)
-    if executableAttributes[.type] as? FileAttributeType == .typeSymbolicLink {
+    let requestedAttributes = try fileManager.attributesOfItem(atPath: requestedExecutable.path)
+    if requestedAttributes[.type] as? FileAttributeType == .typeSymbolicLink {
       throw KCodeError.invalidArgument(
-        "refusing to replace executable symbolic link `\(executable.path)`")
+        "refusing to replace executable symbolic link `\(requestedExecutable.path)`")
     }
+    // The artifact itself has already been proven not to be a link. Resolve
+    // links in the directories above it before removal so the delete operation
+    // acts on the real products path rather than passing through link-shaped
+    // parent directories.
+    let executable = requestedExecutable.resolvingSymlinksInPath()
+    let executableAttributes = try fileManager.attributesOfItem(atPath: executable.path)
     let executableModified = executableAttributes[.modificationDate] as? Date ?? .distantPast
 
     for archive in linkerArchives {
@@ -42,7 +48,7 @@ enum KiosLinkedExecutableInvalidation {
       guard archiveModified > executableModified else { continue }
       try fileManager.removeItem(at: executable)
       report(
-        "removing stale executable \(executable.path): KiOS archive \(archive.path) is newer")
+        "removing stale executable \(requestedExecutable.path): KiOS archive \(archive.path) is newer")
       return true
     }
     return false

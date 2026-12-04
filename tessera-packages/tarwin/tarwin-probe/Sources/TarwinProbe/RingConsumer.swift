@@ -19,6 +19,16 @@ public struct ProbeRingConsumer: ~Copyable {
     recordBytes = Int(shape.elementSize)
   }
 
+  /// A consumer whose next record is `consumed`. The shared-memory view uses
+  /// this for a replacement service: it resumes at the ring's published tail
+  /// rather than replaying records its predecessor already released.
+  public init?(shape: ProbeMapShape, consumed: UInt64) {
+    guard shape.kind == .ring, validProbeMapShape(shape) else { return nil }
+    capacity = shape.capacity
+    recordBytes = Int(shape.elementSize)
+    self.consumed = consumed
+  }
+
   /// Consume one record. `head` must be acquired before `copyByte` reads the
   /// shared slot. `copyByte` is indexed by ring slot and byte offset inside the
   /// fixed record. `sink` receives the exact record byte count and a reader

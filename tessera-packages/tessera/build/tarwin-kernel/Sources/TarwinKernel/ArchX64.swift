@@ -617,11 +617,32 @@
     range.pointee.tables.isReachable(address)
   }
 
-  /// Memory tagging is aarch64's FEAT_MTE composition; these architectures
-  /// have no such optional processor feature to publish for it.
-  func archPublishProcessorEvidence(_ index: Int) -> Bool { index >= 0 }
+  /// Publish this processor's admission evidence. x64 has no memory tagging,
+  /// but the evidence point is still the machine-wide processor gate: the
+  /// exact x64.v3/CET/x2APIC/counter/hypervisor closure is validated on the
+  /// processor itself, and a processor below it never publishes or comes
+  /// online. SMP feature uniformity is the exact 36-word CPUID comparison of
+  /// `kernelSecondaryStart`, so no optional intersection is needed here.
+  func archPublishProcessorEvidence(_ index: Int) -> Bool {
+    guard index >= 0, index < composedProcessorLimit,
+      let target = targetFeatures(), target.mandatoryComplete(hypervisor: hypervisorEvidence(target)),
+      let machine = kernelScheduler(), index < machine.pointee.count
+    else { return false }
+    (machine.pointee.processors + index).pointee.featureEvidence.storeRelease(1)
+    return true
+  }
 
-  func archPrepareMemoryTagging() -> Bool { true }
+  /// x64 has no memory tagging. The machine-wide point still proves every
+  /// online processor published its own admission evidence before the heap
+  /// exists; nothing may run on a processor whose evidence is absent.
+  func archPrepareMemoryTagging() -> Bool {
+    guard let machine = kernelScheduler() else { return false }
+    for index in 0..<machine.pointee.count {
+      guard (machine.pointee.processors + index).pointee.featureEvidence.loadAcquire() != 0
+      else { return false }
+    }
+    return true
+  }
 
   // MARK: The processors stage (Processors.swift, Tarwin §6.7)
 
@@ -1032,6 +1053,7 @@
         threadStackTop: memory.pointee.processors.x64ThreadStackTops[index],
         shadowStack: 0, shadowStackTop: 0),
       archStartTimer(info: record.pointee.info, layout: layout),
+      archPublishProcessorEvidence(index),
       reportProcessorOnline(index)
     else { archHalt() }
     // This code becomes the idle thread of the processor's own run
