@@ -8,7 +8,6 @@ set -eu
 
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 root=$(CDPATH= cd -- "$here/../.." && pwd)
-kcore=$(CDPATH= cd -- "$root/../kcore" && pwd)
 qemu=${X64_QEMU:-qemu-system-x86_64}
 
 if ! command -v "$qemu" >/dev/null 2>&1; then
@@ -27,30 +26,71 @@ clang --target=x86_64-unknown-elf -ffreestanding -c \
 
 object() { # module, extra swiftc arguments..., sources
   module=$1; shift
-  nice -n 10 swiftc -wmo -parse-as-library -target x86_64-unknown-none-elf \
+  # First try the kernel's general-purpose-register target exactly. x64's
+  # Embedded Swift runtime support is still emitted for the baseline SSE ABI
+  # on some toolchains, so a backend failure there is retried with SSE merely
+  # enabled for dead runtime support; the linked executable is scanned below
+  # and may not retain any vector or x87 register use. The boot harness
+  # enables SSE, as the other x64 probes do, for compiler-emitted
+  # copies in probe code.
+  if ! nice -n 10 swiftc -wmo -parse-as-library -target x86_64-unknown-none-elf \
     -enable-experimental-feature Embedded -enable-experimental-feature Extern \
     -enable-experimental-feature RawLayout -enable-builtin-module \
     -Osize -no-allocations -Xcc -mno-sse -Xcc -mno-sse2 -Xcc -mno-mmx -Xcc -mno-red-zone \
     -Xcc -fcf-protection=full \
     -Xllvm -min-jump-table-entries=2147483647 -Xllvm -trap-unreachable \
     -Xfrontend -disable-stack-protector -Xfrontend -function-sections \
-    -module-name "$module" "$@" -c -o "$out/$module.o"
+    -module-name "$module" "$@" -c -o "$out/$module.o" \
+    >"$out/$module.exact.log" 2>&1; then
+    nice -n 10 swiftc -wmo -parse-as-library -target x86_64-unknown-none-elf \
+      -enable-experimental-feature Embedded -enable-experimental-feature Extern \
+      -enable-experimental-feature RawLayout -enable-builtin-module \
+      -Osize -no-allocations -Xcc -mno-red-zone \
+      -Xcc -fcf-protection=full \
+      -Xllvm -min-jump-table-entries=2147483647 -Xllvm -trap-unreachable \
+      -Xfrontend -disable-stack-protector -Xfrontend -function-sections \
+      -module-name "$module" "$@" -c -o "$out/$module.o" \
+      >"$out/$module.sse.log" 2>&1 || {
+        cat "$out/$module.exact.log" >&2
+        cat "$out/$module.sse.log" >&2
+        return 1
+      }
+  fi
 }
-object KCore -emit-module -emit-module-path "$out/KCore.swiftmodule" \
-  "$kcore"/Sources/KCore/*.swift
-object TarwinArchX64 -I "$out" -emit-module \
+# Compile the measured production dependency closure, not unrelated kernel
+# packages: the probe exercises the ACPI reset model, its system-I/O port
+# primitive and the MMIO/canonical-address predicates the production file
+# type-checks against. The module keeps its production name so Probe.swift
+# imports exactly the API spelling the package exports.
+object TarwinArchX64 -emit-module \
   -emit-module-path "$out/TarwinArchX64.swiftmodule" \
-  "$root"/Sources/TarwinArchX64/*.swift
+  "$root"/Sources/TarwinArchX64/ACPIReset.swift \
+  "$root"/Sources/TarwinArchX64/CanonicalAddress.swift \
+  "$root"/Sources/TarwinArchX64/MMIO.swift \
+  "$root"/Sources/TarwinArchX64/PortIO.swift
 object SystemResetProbe -I "$out" "$here/Probe.swift"
 
 ld.lld --gc-sections -T "$here/probe.ld" \
-  "$out/Boot.o" "$out/SystemResetProbe.o" "$out/TarwinArchX64.o" "$out/KCore.o" \
+  "$out/Boot.o" "$out/SystemResetProbe.o" "$out/TarwinArchX64.o" \
   "$out/Entry.o" "$out/Memory.o" \
   --defsym=tarwin_kernel_bootstrap=probe_fail \
   --defsym=tarwin_kernel_thread_exit=probe_fail \
   --defsym=tarwin_x64_exception_dispatch=probe_fail \
   --defsym=tarwin_x64_thread_work=probe_fail \
   -o "$out/system-reset-probe.elf"
+
+# The measured machine is scalar integer and port/MMIO code. Garbage
+# collection has already dropped unreferenced runtime support, so scanning
+# the exact executable makes the SSE compile fallback incapable of weakening
+# the evidence: any retained vector or x87 register use anywhere in the booted
+# image fails the probe before the machine runs.
+llvm-objdump -d --no-show-raw-insn "$out/system-reset-probe.elf" \
+  >"$out/system-reset-probe.disassembly"
+if awk -F'\t' 'NF >= 2 { print $2 " " $3 }' "$out/system-reset-probe.disassembly" \
+  | grep -E '%[xyz]mm|%mm[0-7]|%st' >&2; then
+  echo "the x64 system-reset probe image uses a vector or x87 register" >&2
+  exit 1
+fi
 
 set +e
 timeout 10s "$qemu" \
