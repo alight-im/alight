@@ -173,6 +173,42 @@ final class TvGpuDeviceServiceTests: XCTestCase {
     XCTAssertEqual(report.serial, 7)
   }
 
+  func testPowerDownStopsDoorbellAndFailsRingedCommandExactly() {
+    guard let fixture = ServiceFixture.make() else { return XCTFail("fixture rejected") }
+    defer { fixture.deallocate() }
+    guard var harness = ServiceHarness(fixture) else { return XCTFail("lane rejected") }
+    let wire = clearWire(grant: harness.grant, serial: 11, color: 0xff00_00ff)
+    wire.withUnsafeBytes { bytes in
+      XCTAssertEqual(harness.guest.submitCommand(bytes), .written)
+    }
+
+    XCTAssertEqual(harness.service.powerDown(recoveryPossible: true), .published)
+    XCTAssertEqual(harness.service.powerDown(recoveryPossible: true), .empty)
+    XCTAssertFalse(harness.service.doorbellOpen)
+    XCTAssertTrue(harness.service.isQuarantined)
+    XCTAssertEqual(harness.service.accessDoorbell(.store, offset: 0, bytes: 4), .fault)
+    XCTAssertEqual(harness.service.withInterrupt { $0.raises }, 1)
+
+    let receipt = UnsafeMutableRawBufferPointer(start: fixture.guestScratch, count: 64)
+    XCTAssertEqual(harness.guest.pollReceipt(into: receipt), .copied)
+    let copied = (0..<64).map { receipt.baseAddress!.load(fromByteOffset: $0, as: UInt8.self) }
+    XCTAssertEqual(MosaicReceipt(slotBytes: copied)?.phase, .failed)
+    XCTAssertEqual(MosaicReceipt(slotBytes: copied)?.serial, 11)
+    XCTAssertEqual(harness.service.service(now: 20) { _ in nil }.command, .empty)
+    XCTAssertEqual(harness.guest.pollReceipt(into: receipt), .empty)
+
+    guard let report = harness.service.withLane({ $0.takeFaultReport() }) else {
+      return XCTFail("power loss produced no fault report")
+    }
+    XCTAssertEqual(report.kind, .powerLoss)
+    XCTAssertEqual(report.scope, .command)
+    XCTAssertEqual(report.serial, 11)
+    XCTAssertTrue(report.recoveryPossible)
+    XCTAssertEqual(
+      harness.service.withLane({ $0.performanceCounters(performanceEntitled: true)?.powerTransitions }),
+      1)
+  }
+
   private static func nanoseconds() -> UInt64 {
     var ts = timespec()
     clock_gettime(CLOCK_MONOTONIC, &ts)

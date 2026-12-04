@@ -221,6 +221,7 @@ let syscallCallDefinitions: [SyscallCallDefinition] = [
   SyscallCallDefinition(symbol: "powerSetWakeSourceEnabled", number: 67907),
   SyscallCallDefinition(symbol: "powerUnregisterWakeSource", number: 67908),
   SyscallCallDefinition(symbol: "powerWakeSources", number: 67909),
+  SyscallCallDefinition(symbol: "powerEnergyAccounts", number: 67920),
   SyscallCallDefinition(symbol: "deviceRootChange", number: 68096),
   SyscallCallDefinition(symbol: "deviceRootChangeEvent", number: 68097),
   SyscallCallDefinition(symbol: "deviceRootCreateSlot", number: 68098),

@@ -564,6 +564,9 @@ let hostSuiteEntries: [HostSuiteEntry] = [
     "fuzz.update", suite: "boot-update", package: "conformance/fuzz", filter: "UpdateFuzzTests",
     relatedCases: bootCases + ["loader.train-target"], additionalSuites: ["loader-signing"]),
   HostSuiteEntry(
+    "fuzz.power-wakelocks", suite: "power", package: "conformance/fuzz",
+    filter: "PowerFuzzTests", relatedCases: powerCases),
+  HostSuiteEntry(
     "ipc.kernel", suite: "objects-ipc", package: "tarwin-ipc/kernel",
     filter: "TarwinIPCKernelTests", relatedCases: ipcCases),
   HostSuiteEntry(

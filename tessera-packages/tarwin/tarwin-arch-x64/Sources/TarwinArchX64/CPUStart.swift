@@ -115,6 +115,11 @@ public enum X64APTrampoline {
   public static let entryOffset = 0x48
   public static let cpuIDOffset = 0x50
   public static let statusOffset = 0x58
+  /// Kernel-half entry the copied trampoline jumps to before the
+  /// composition's entry: the architecture's secondary high-half entry,
+  /// which arms LASS where enumerated. It is a data word because the
+  /// template is position-independent; zero selects the legacy direct jump.
+  public static let highHalfEntryOffset = 0xa0
 
   /// Validate one complete startup publication. `la57` is the machine mode
   /// selected by boot composition and must exactly match CR4.LA57. Kernel
@@ -126,7 +131,8 @@ public enum X64APTrampoline {
   public static func valid(
     cr0: UInt64, cr3: UInt64, cr4: UInt64, efer: UInt64,
     supervisorCET: UInt64, shadowToken: UInt64, stackTop: UInt64,
-    perCPUBase: UInt64, entry: UInt64, cpuID: UInt64, la57: Bool
+    perCPUBase: UInt64, entry: UInt64, cpuID: UInt64, la57: Bool,
+    secondaryEntry: UInt64
   ) -> Bool {
     guard cr0 & X64CR0.tarwinRequired == X64CR0.tarwinRequired,
       cr0 & X64CR0.tarwinForbidden == 0,
@@ -149,6 +155,8 @@ public enum X64APTrampoline {
       && x64CanonicalKernelAddress(perCPUBase, la57: la57)
       && entry != 0
       && x64CanonicalKernelAddress(entry, la57: la57)
+      && secondaryEntry != 0
+      && x64CanonicalKernelAddress(secondaryEntry, la57: la57)
   }
 
   /// Publish the boot fields in one copied trampoline page. The caller copies
@@ -165,14 +173,15 @@ public enum X64APTrampoline {
     into trampoline: UnsafeMutableRawBufferPointer,
     cr0: UInt64, cr3: UInt64, cr4: UInt64, efer: UInt64,
     supervisorCET: UInt64, shadowToken: UInt64, stackTop: UInt64,
-    perCPUBase: UInt64, entry: UInt64, cpuID: UInt64, la57: Bool
+    perCPUBase: UInt64, entry: UInt64, cpuID: UInt64, la57: Bool,
+    secondaryEntry: UInt64
   ) -> Bool {
     guard trampoline.count >= bytes, let base = trampoline.baseAddress,
       valid(
         cr0: cr0, cr3: cr3, cr4: cr4, efer: efer,
         supervisorCET: supervisorCET, shadowToken: shadowToken,
         stackTop: stackTop, perCPUBase: perCPUBase, entry: entry,
-        cpuID: cpuID, la57: la57)
+        cpuID: cpuID, la57: la57, secondaryEntry: secondaryEntry)
     else { return false }
     @_semantics("tarwin.context.any")
     func write64(_ value: UInt64, at offset: Int) {
@@ -190,6 +199,7 @@ public enum X64APTrampoline {
     write64(entry, at: entryOffset)
     write64(cpuID, at: cpuIDOffset)
     write64(0, at: statusOffset)
+    write64(secondaryEntry, at: highHalfEntryOffset)
     return true
   }
 
@@ -206,7 +216,8 @@ public enum X64APTrampoline {
   ) -> (
     cr0: UInt64, cr3: UInt64, cr4: UInt64, efer: UInt64,
     supervisorCET: UInt64, shadowToken: UInt64, stackTop: UInt64,
-    perCPUBase: UInt64, entry: UInt64, cpuID: UInt64, status: UInt64
+    perCPUBase: UInt64, entry: UInt64, cpuID: UInt64, status: UInt64,
+    secondaryEntry: UInt64
   )? {
     guard trampoline.count >= bytes, let base = trampoline.baseAddress,
       unsafe UInt32(littleEndian: base.loadUnaligned(fromByteOffset: 4, as: UInt32.self)) == magic
@@ -218,7 +229,8 @@ public enum X64APTrampoline {
     return (
       read64(cr0Offset), read64(cr3Offset), read64(cr4Offset), read64(eferOffset),
       read64(supervisorCETOffset), read64(shadowTokenOffset), read64(stackTopOffset),
-      read64(perCPUBaseOffset), read64(entryOffset), read64(cpuIDOffset), read64(statusOffset)
+      read64(perCPUBaseOffset), read64(entryOffset), read64(cpuIDOffset), read64(statusOffset),
+      read64(highHalfEntryOffset)
     )
   }
 }
@@ -236,4 +248,16 @@ public enum X64APTrampoline {
   public func x64APTrampolineTemplate() -> (imageVirtualAddress: UInt64, bytes: Int, acpiEntryOffset: UInt64) {
     (apTrampolineAddress(), X64APTrampoline.bytes, X64APTrampoline.acpiEntryOffset)
   }
+
+  @_extern(c, "tarwin_x64_secondary_high_half_entry_address")
+  @_semantics("tarwin.context.any")
+  private func secondaryHighHalfEntryAddress() -> UInt64
+
+  /// Kernel-image virtual address of the architecture's first upper-half
+  /// entry for a secondary CPU, the word `X64APTrampoline.encode` publishes
+  /// as `secondaryEntry`. The copied trampoline jumps there before the
+  /// composition's entry; it arms LASS where the machine enumerates it,
+  /// which no lower-half code can do for itself.
+  @_semantics("tarwin.context.any")
+  public func x64SecondaryHighHalfEntry() -> UInt64 { secondaryHighHalfEntryAddress() }
 #endif

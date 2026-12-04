@@ -214,11 +214,12 @@ public enum TarwinCall {
     public static let powerSetWakeSourceEnabled: UInt64 = 67907
     public static let powerUnregisterWakeSource: UInt64 = 67908
     public static let powerWakeSources: UInt64 = 67909
+    public static let powerEnergyAccounts: UInt64 = 67920
     public static let deviceRootChange: UInt64 = 68096
     public static let deviceRootChangeEvent: UInt64 = 68097
     public static let deviceRootCreateSlot: UInt64 = 68098
     public static let deviceRootSnapshotNode: UInt64 = 68099
     public static func isAssigned(_ number: UInt64) -> Bool {
-        (number >= 1 && number <= 135) || (number >= 65536 && number <= 65559) || (number >= 65792 && number <= 65806) || (number >= 66048 && number <= 66049) || (number >= 66304 && number <= 66308) || (number >= 66560 && number <= 66562) || (number >= 66816 && number <= 66821) || (number >= 67072 && number <= 67073) || (number >= 67328 && number <= 67329) || (number >= 67584 && number <= 67588) || (number >= 67840 && number <= 67841) || (number >= 67856 && number <= 67859) || (number >= 67872 && number <= 67873) || (number >= 67888 && number <= 67888) || (number >= 67904 && number <= 67909) || (number >= 68096 && number <= 68099)
+        (number >= 1 && number <= 135) || (number >= 65536 && number <= 65559) || (number >= 65792 && number <= 65806) || (number >= 66048 && number <= 66049) || (number >= 66304 && number <= 66308) || (number >= 66560 && number <= 66562) || (number >= 66816 && number <= 66821) || (number >= 67072 && number <= 67073) || (number >= 67328 && number <= 67329) || (number >= 67584 && number <= 67588) || (number >= 67840 && number <= 67841) || (number >= 67856 && number <= 67859) || (number >= 67872 && number <= 67873) || (number >= 67888 && number <= 67888) || (number >= 67904 && number <= 67909) || (number >= 67920 && number <= 67920) || (number >= 68096 && number <= 68099)
     }
 }
