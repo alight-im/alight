@@ -13,10 +13,17 @@ public struct ExitRecord {
   /// The architectural trigger of a hypercall exit. It is absent for every
   /// other exit kind; hypercall register operands stay in the vCPU register bank.
   public let hypercall: HypercallInfo?
+  /// True for an x64 vector-memory move: `registerIndex` names an
+  /// XMM/YMM register of the vector-state image rather than a GPR, and the
+  /// access bytes never travel in `data` — a store's bytes are the register's
+  /// lanes of the stopped vCPU's vector-state register set, a load is merged
+  /// there by the VMM and the kernel only steps past the instruction.
+  public let vector: Bool
 
   public init(
     reason: GuestExit, address: UInt64, width: UInt64, write: Bool, data: UInt64,
-    registerIndex: UInt64, portIO: X64PortIOInfo? = nil, hypercall: HypercallInfo? = nil
+    registerIndex: UInt64, portIO: X64PortIOInfo? = nil, hypercall: HypercallInfo? = nil,
+    vector: Bool = false
   ) {
     self.reason = reason
     self.address = address
@@ -26,6 +33,7 @@ public struct ExitRecord {
     self.registerIndex = registerIndex
     self.portIO = portIO
     self.hypercall = hypercall
+    self.vector = vector
   }
 }
 public func canceledExit() -> ExitRecord {

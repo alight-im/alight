@@ -163,3 +163,183 @@ private func x64MMIO(
     #expect(refused.fetched.count <= 15)
   }
 }
+
+private func vectorLanes(
+  _ access: X64MMIOAccess, _ input: [UInt64]
+) -> [(UInt64, UInt64)] {
+  var writes: [(UInt64, UInt64)] = []
+  access.completeVectorLoad(
+    lane: { index in index < UInt64(input.count) ? input[Int(index)] : 0 },
+    writeLane: { writes.append(($0, $1)) })
+  return writes
+}
+
+@Test func x64MMIOVectorWholeImageMovesDecodeWidthAndTarget() throws {
+  // MOVUPS xmm0, [rbx] and the store back: sixteen bytes, vector target zero.
+  let load = try #require(x64MMIO([0x0f, 0x10, 0x03], qualification: 0x41))
+  #expect(load.vector && !load.write && load.width == 16 && load.register == 16)
+  let exit = load.exit { _ in 0xff }
+  #expect(exit.vector && exit.data == 0 && exit.registerIndex == 16 && exit.width == 16)
+
+  let store = try #require(x64MMIO([0x0f, 0x11, 0x03], qualification: 0x42))
+  #expect(store.vector && store.write && store.width == 16)
+  // Even a store never carries vector bytes in the scalar data word.
+  #expect(store.exit { _ in 0xffff_ffff }.data == 0)
+
+  // MOVUPD with its mandatory 0x66, MOVDQA/MOVDQU both directions.
+  #expect(try #require(x64MMIO([0x66, 0x0f, 0x10, 0x03], qualification: 0x41)).width == 16)
+  #expect(try #require(x64MMIO([0x66, 0x0f, 0x6f, 0x03], qualification: 0x41)).vector)
+  #expect(try #require(x64MMIO([0xf3, 0x0f, 0x6f, 0x03], qualification: 0x41)).width == 16)
+  let dquStore = try #require(x64MMIO([0xf3, 0x0f, 0x7f, 0x0b], qualification: 0x42))
+  #expect(dquStore.write && dquStore.register == 16 + 1)
+
+  // REX.R extends the vector register number: MOVUPS xmm8, [rbx].
+  let high = try #require(x64MMIO([0x44, 0x0f, 0x10, 0x03], qualification: 0x41))
+  #expect(high.register == 16 + 8)
+}
+
+@Test func x64MMIOVectorScalarFormsZeroTheRestOfTheXMMImage() throws {
+  // MOVSS xmm2, [rbx]: a four-byte access whose load still rewrites both XMM
+  // lanes, zero past the loaded bytes.
+  let movss = try #require(x64MMIO([0xf3, 0x0f, 0x10, 0x13], qualification: 0x41))
+  #expect(movss.vector && movss.width == 4 && movss.register == 16 + 2)
+  var lanes = vectorLanes(movss, [0x0000_0000_1234_5678])
+  #expect(lanes.count == 2)
+  #expect(lanes[0] == (0, 0x1234_5678))
+  #expect(lanes[1] == (1, 0))
+
+  // MOVSD xmm1, [rbx]: eight bytes in lane zero, lane one zeroed.
+  let movsd = try #require(x64MMIO([0xf2, 0x0f, 0x10, 0x0b], qualification: 0x41))
+  #expect(movsd.width == 8)
+  lanes = vectorLanes(movsd, [0xaabb_ccdd_eeff_0011])
+  #expect(lanes.count == 2 && lanes[0] == (0, 0xaabb_ccdd_eeff_0011) && lanes[1] == (1, 0))
+
+  // MOVD and MOVQ loads: the width follows REX.W, the image is zeroed the same.
+  let movd = try #require(x64MMIO([0x66, 0x0f, 0x6e, 0x03], qualification: 0x41))
+  #expect(movd.width == 4)
+  let movq = try #require(x64MMIO([0x66, 0x48, 0x0f, 0x6e, 0x03], qualification: 0x41))
+  #expect(movq.width == 8)
+  let movqLoad = try #require(x64MMIO([0xf3, 0x0f, 0x7e, 0x03], qualification: 0x41))
+  #expect(movqLoad.vector && !movqLoad.write && movqLoad.width == 8)
+}
+
+@Test func x64MMIOVectorStoreFormsDecodeDirectionFromOpcodeAndClass() throws {
+  // 66 0f 7e is the store m32/m64, xmm; f3 0f 7e the load. The qualification
+  // must agree or there is no access to service.
+  let store = try #require(x64MMIO([0x66, 0x0f, 0x7e, 0x03], qualification: 0x42))
+  #expect(store.write && store.width == 4 && store.vector)
+  #expect(x64MMIO([0x66, 0x0f, 0x7e, 0x03], qualification: 0x41) == nil)
+  #expect(x64MMIO([0xf3, 0x0f, 0x7e, 0x03], qualification: 0x42) == nil)
+
+  let wideStore = try #require(x64MMIO([0x66, 0x48, 0x0f, 0x7e, 0x03], qualification: 0x42))
+  #expect(wideStore.width == 8)
+
+  let movqStore = try #require(x64MMIO([0x66, 0x0f, 0xd6, 0x03], qualification: 0x42))
+  #expect(movqStore.write && movqStore.width == 8 && movqStore.vector)
+}
+
+@Test func x64MMIOVectorHalfMovesWriteOnlyTheirOneLane() throws {
+  // MOVLPS loads the low lane, MOVHPS the high; every other lane keeps the
+  // register's bytes, so exactly one lane write is published.
+  let low = try #require(x64MMIO([0x0f, 0x12, 0x03], qualification: 0x41))
+  #expect(low.vector && low.width == 8)
+  var lanes = vectorLanes(low, [0x1111_2222_3333_4444])
+  #expect(lanes.count == 1 && lanes[0] == (0, 0x1111_2222_3333_4444))
+
+  let high = try #require(x64MMIO([0x66, 0x0f, 0x16, 0x03], qualification: 0x41))
+  lanes = vectorLanes(high, [0x5555_6666_7777_8888])
+  #expect(lanes.count == 1 && lanes[0] == (1, 0x5555_6666_7777_8888))
+
+  let lowStore = try #require(x64MMIO([0x0f, 0x13, 0x03], qualification: 0x42))
+  #expect(lowStore.write && lowStore.width == 8)
+  let highStore = try #require(x64MMIO([0x0f, 0x17, 0x03], qualification: 0x42))
+  #expect(highStore.write && highStore.vector)
+
+  // The duplicating loads sharing these opcode bytes are no lane image of
+  // the memory and stay refused.
+  #expect(x64MMIO([0xf3, 0x0f, 0x12, 0x03], qualification: 0x41) == nil)
+  #expect(x64MMIO([0xf2, 0x0f, 0x12, 0x03], qualification: 0x41) == nil)
+}
+
+@Test func x64MMIOVexEncodingsCarryWidthAndZeroToTheVectorLength() throws {
+  // Two-byte VEX, payload R~=1 vvvv=1111 L=0 pp=0: VMOVUPS xmm0, [rbx].
+  let vex128 = try #require(x64MMIO([0xc5, 0xf8, 0x10, 0x03], qualification: 0x41))
+  #expect(vex128.vector && vex128.width == 16 && vex128.register == 16)
+
+  // L=1 widens the image to thirty-two bytes; completion writes every lane
+  // to the vector length, zero past the access bytes.
+  let vex256 = try #require(x64MMIO([0xc5, 0xfc, 0x10, 0x03], qualification: 0x41))
+  #expect(vex256.width == 32)
+  let lanes = vectorLanes(vex256, [1, 2, 3, 4])
+  #expect(lanes.count == 8)
+  #expect(lanes[0] == (0, 1) && lanes[3] == (3, 4))
+  #expect(lanes[4] == (4, 0) && lanes[7] == (7, 0))
+
+  // A VEX.128 load covers two lanes and zeroes the remaining six.
+  let lanes128 = vectorLanes(vex128, [0xaa, 0xbb])
+  #expect(lanes128.count == 8 && lanes128[0] == (0, 0xaa) && lanes128[1] == (1, 0xbb))
+  #expect(lanes128[2].1 == 0 && lanes128[7].1 == 0)
+
+  // VEX.R clear extends the register number; three-byte VEX in the 0x0f map
+  // decodes the same move.
+  let high = try #require(x64MMIO([0xc5, 0x78, 0x10, 0x03], qualification: 0x41))
+  #expect(high.register == 16 + 8)
+  let threeByte = try #require(
+    x64MMIO([0xc4, 0xe1, 0x78, 0x10, 0x03], qualification: 0x41))
+  #expect(threeByte.vector && threeByte.width == 16)
+
+  // A VEX half store is a plain memory effect and is accepted.
+  let halfStore = try #require(x64MMIO([0xc5, 0xf8, 0x13, 0x03], qualification: 0x42))
+  #expect(halfStore.write && halfStore.width == 8)
+}
+
+@Test func x64MMIOVectorRefusesNonMoveOrIncoherentEncodings() {
+  // MMX forms, a merging VEX source operand, other VEX maps, EVEX, the
+  // scalar opcodes under a VEX prefix, a reserved vvvv field and VEX.L on a
+  // scalar width are never one lane image of one memory effect.
+  #expect(x64MMIO([0x0f, 0x6f, 0x03], qualification: 0x41) == nil)
+  #expect(x64MMIO([0xc5, 0xe8, 0x10, 0x03], qualification: 0x41) == nil)
+  #expect(x64MMIO([0xc4, 0xe2, 0x78, 0x10, 0x03], qualification: 0x41) == nil)
+  #expect(x64MMIO([0x62, 0xf1, 0x7c, 0x48, 0x10, 0x03], qualification: 0x41) == nil)
+  #expect(x64MMIO([0xc5, 0xf8, 0x8b, 0x03], qualification: 0x41) == nil)
+  // VMOVSS decodes at its scalar width; VEX.L on a scalar form is reserved,
+  // and a vector access may not be register-direct.
+  #expect(x64MMIO([0xc5, 0xfa, 0x10, 0x03], qualification: 0x41)?.width == 4)
+  #expect(x64MMIO([0xc5, 0xfe, 0x10, 0x03], qualification: 0x41) == nil)
+  #expect(x64MMIO([0x0f, 0x10, 0xc3], qualification: 0x41) == nil)
+  // The scalar MOVSS width is four whatever the decode; a mismatched length
+  // or a refused aperture is no exit.
+  #expect(x64MMIO([0xf3, 0x0f, 0x10, 0x03], qualification: 0x41, length: 3) == nil)
+  #expect(x64MMIO([0x0f, 0x10, 0x03], qualification: 0x41, admitted: false) == nil)
+}
+
+@Test func x64MMIOVectorCompletionRefusesStoresAndScalarAccesses() throws {
+  let store = try #require(x64MMIO([0x0f, 0x11, 0x03], qualification: 0x42))
+  #expect(vectorLanes(store, [1]).isEmpty)
+  let scalar = try #require(x64MMIO([0x8b, 0x03], qualification: 0x41))
+  #expect(vectorLanes(scalar, [1]).isEmpty)
+  // A scalar load never touches the vector completion path either way.
+  var wrote = false
+  scalar.completeVectorLoad(lane: { _ in 0 }, writeLane: { _, _ in wrote = true })
+  #expect(!wrote)
+}
+
+@Test func x64MMIOVectorExitCompletionIsOnlyTheStepPastTheInstruction() throws {
+  // The kernel owes no register write for a vector-memory move: the VMM
+  // merges the lanes into the vector-state image itself, so the pending
+  // completion is the bare step rather than a load awaiting a value.
+  let load = try #require(x64MMIO([0x0f, 0x10, 0x03], qualification: 0x41))
+  var completion = ExitCompletion()
+  completion.exited(load.exit { _ in 0 }, instructionLength: UInt8(load.instructionLength))
+  guard case .advance(let length) = completion.resume() else {
+    Issue.record("a vector load must pend only the step past the instruction")
+    return
+  }
+  #expect(length == 3)
+
+  // The scalar form is unchanged: it still waits for the device value.
+  let scalar = try #require(x64MMIO([0x8b, 0x03], qualification: 0x41))
+  var scalarCompletion = ExitCompletion()
+  scalarCompletion.exited(scalar.exit { _ in 0 }, instructionLength: UInt8(scalar.instructionLength))
+  #expect(scalarCompletion.resume() == .incomplete)
+}
