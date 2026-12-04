@@ -8,28 +8,67 @@
 # the missing-qemu convention: a host without the toolchain proves nothing
 # about the port. The capability probe matters because the Xcode clang
 # accepts rv64 target arguments yet its backend cannot assemble them.
+rv64_compile_queue_dir=${TMPDIR:-/tmp}/tarwin-rv64-compile-queue-$(id -u)
+case $PATH in
+  "$rv64_compile_queue_dir":*)
+    # A probe driver may spawn a build child after installing these shims.
+    # Remove the shim directory once for toolchain selection in that child;
+    # the bottom of this file installs it again after the real tools are known.
+    PATH=${PATH#"$rv64_compile_queue_dir":}
+    export PATH
+    ;;
+esac
+
+rv64_compile_probe() {
+  if [ "${TARWIN_SCRIPT_QUEUE:-}" = yes ] || [ -n "${SWIFTQ_HELD:-}" ]; then
+    "$@"
+    return "$?"
+  fi
+  rv64_probe_queue=${TARWIN_SWIFTQ:-}
+  if [ -z "$rv64_probe_queue" ]; then
+    rv64_probe_queue=$(command -v swiftq 2>/dev/null || true)
+  fi
+  if [ -z "$rv64_probe_queue" ]; then
+    echo "swiftq is required for rv64 compiler capability probes" >&2
+    exit 1
+  fi
+  "$rv64_probe_queue" run "$@"
+}
+
+if [ "${TARWIN_SCRIPT_QUEUE:-}" != yes ] && [ -z "${SWIFTQ_HELD:-}" ] \
+  && [ -z "${TARWIN_SWIFTQ:-}" ] && ! command -v swiftq >/dev/null 2>&1; then
+  echo "swiftq is required for rv64 compiler capability probes and compile-pipeline invocations" >&2
+  exit 1
+fi
+
 if [ "${RV64_CLANG:-}" ]; then
   clang=$RV64_CLANG
-elif clang --target=riscv64-unknown-elf -march=rv64i -mabi=lp64 \
-  -x assembler -c /dev/null -o /dev/null >/dev/null 2>&1; then
+elif [ -n "${RV64_COMPILE_REAL_CLANG:-}" ] \
+  && [ -x "$RV64_COMPILE_REAL_CLANG" ]; then
+  # A probe driver may have installed the compile-queue shims below before
+  # spawning its build child. Start that child from the real compiler the
+  # driver selected rather than resolving `clang` back to the shim itself.
+  clang=$RV64_COMPILE_REAL_CLANG
+elif rv64_compile_probe clang --target=riscv64-unknown-elf -march=rv64i \
+  -mabi=lp64 -x assembler -c /dev/null -o /dev/null >/dev/null 2>&1; then
   clang=clang
 else
   clang=
   if command -v brew >/dev/null 2>&1; then
     rv64_llvm_prefix=$(brew --prefix llvm 2>/dev/null) || rv64_llvm_prefix=
     if [ -n "$rv64_llvm_prefix" ] \
-      && "$rv64_llvm_prefix/bin/clang" --target=riscv64-unknown-elf \
-        -march=rv64i -mabi=lp64 -x assembler -c /dev/null -o /dev/null \
-        >/dev/null 2>&1; then
+      && rv64_compile_probe "$rv64_llvm_prefix/bin/clang" \
+        --target=riscv64-unknown-elf -march=rv64i -mabi=lp64 \
+        -x assembler -c /dev/null -o /dev/null >/dev/null 2>&1; then
       clang=$rv64_llvm_prefix/bin/clang
     fi
   fi
   if [ -z "$clang" ]; then
     for rv64_clang_version in 21 20 19 18 17 16; do
       if command -v "clang-$rv64_clang_version" >/dev/null 2>&1 \
-        && "clang-$rv64_clang_version" --target=riscv64-unknown-elf \
-          -march=rv64i -mabi=lp64 -x assembler -c /dev/null -o /dev/null \
-          >/dev/null 2>&1; then
+        && rv64_compile_probe "clang-$rv64_clang_version" \
+          --target=riscv64-unknown-elf -march=rv64i -mabi=lp64 \
+          -x assembler -c /dev/null -o /dev/null >/dev/null 2>&1; then
         clang=clang-$rv64_clang_version
         break
       fi
@@ -57,3 +96,81 @@ if ! command -v llvm-nm >/dev/null 2>&1; then
       ;;
   esac
 fi
+
+# Every compile, assemble, link and object-inspection invocation of a probe
+# or gate sourcing this file is machine-wide queue work. Materialize small
+# command shims in the user's temporary directory. They resolve back to the
+# tools selected above through environment variables, so no probe script has
+# to know where the toolchain lives and a literal `swiftc`, `swift`, `ld.lld`
+# or LLVM object-tool lookup is admitted exactly like `$clang`. When the
+# platform harness already queued the whole script (`TARWIN_SCRIPT_QUEUE`) or
+# the caller manually submitted it (`SWIFTQ_HELD`), the shims call the real
+# tools directly: nesting one queue wait inside that admission can deadlock a
+# saturated shared machine. Otherwise a missing
+# queue is harness evidence missing, never a silent unqueued compile.
+rv64_compile_real_clang=$(command -v "$clang" 2>/dev/null) || rv64_compile_real_clang=
+if [ -z "$rv64_compile_real_clang" ]; then
+  rv64_compile_real_clang=$clang
+fi
+RV64_COMPILE_REAL_CLANG=$rv64_compile_real_clang
+RV64_COMPILE_REAL_SWIFT=${RV64_COMPILE_REAL_SWIFT:-$(command -v swift 2>/dev/null || true)}
+RV64_COMPILE_REAL_SWIFTC=${RV64_COMPILE_REAL_SWIFTC:-$(command -v swiftc 2>/dev/null || true)}
+RV64_COMPILE_REAL_LD_LLD=${RV64_COMPILE_REAL_LD_LLD:-$(command -v ld.lld 2>/dev/null || true)}
+RV64_COMPILE_REAL_LLVM_NM=${RV64_COMPILE_REAL_LLVM_NM:-$(command -v llvm-nm 2>/dev/null || true)}
+RV64_COMPILE_REAL_LLVM_OBJDUMP=${RV64_COMPILE_REAL_LLVM_OBJDUMP:-$(command -v llvm-objdump 2>/dev/null || true)}
+RV64_COMPILE_REAL_LLVM_OBJCOPY=${RV64_COMPILE_REAL_LLVM_OBJCOPY:-$(command -v llvm-objcopy 2>/dev/null || true)}
+export RV64_COMPILE_REAL_CLANG RV64_COMPILE_REAL_SWIFT RV64_COMPILE_REAL_SWIFTC
+export RV64_COMPILE_REAL_LD_LLD RV64_COMPILE_REAL_LLVM_NM
+export RV64_COMPILE_REAL_LLVM_OBJDUMP RV64_COMPILE_REAL_LLVM_OBJCOPY
+
+if [ "${TARWIN_SCRIPT_QUEUE:-}" = yes ] || [ -n "${SWIFTQ_HELD:-}" ]; then
+  RV64_COMPILE_QUEUE_ACTIVE=0
+else
+  RV64_COMPILE_QUEUE_ACTIVE=1
+fi
+export RV64_COMPILE_QUEUE_ACTIVE
+
+if [ -L "$rv64_compile_queue_dir" ]; then
+  echo "rv64 compile-queue shim directory must not be a symbolic link" >&2
+  exit 1
+fi
+mkdir -p "$rv64_compile_queue_dir"
+chmod 700 "$rv64_compile_queue_dir" 2>/dev/null || true
+
+rv64_write_compile_shim() { # tool name
+  rv64_shim_name=$1
+  rv64_shim_tmp=$rv64_compile_queue_dir/.$rv64_shim_name.$$
+  cat >"$rv64_shim_tmp" <<'SHIM'
+#!/bin/sh
+case ${0##*/} in
+  clang) tool=${RV64_COMPILE_REAL_CLANG:-} ;;
+  swift) tool=${RV64_COMPILE_REAL_SWIFT:-} ;;
+  swiftc) tool=${RV64_COMPILE_REAL_SWIFTC:-} ;;
+  ld.lld) tool=${RV64_COMPILE_REAL_LD_LLD:-} ;;
+  llvm-nm) tool=${RV64_COMPILE_REAL_LLVM_NM:-} ;;
+  llvm-objdump) tool=${RV64_COMPILE_REAL_LLVM_OBJDUMP:-} ;;
+  llvm-objcopy) tool=${RV64_COMPILE_REAL_LLVM_OBJCOPY:-} ;;
+  *) tool= ;;
+esac
+if [ -z "$tool" ]; then
+  echo "rv64 compile queue: no real tool is known for ${0##*/}" >&2
+  exit 1
+fi
+if [ "${RV64_COMPILE_QUEUE_ACTIVE:-0}" = 1 ]; then
+  if [ -n "${TARWIN_SWIFTQ:-}" ]; then
+    exec "$TARWIN_SWIFTQ" run "$tool" "$@"
+  fi
+  exec swiftq run "$tool" "$@"
+fi
+exec "$tool" "$@"
+SHIM
+  chmod +x "$rv64_shim_tmp"
+  mv -f "$rv64_shim_tmp" "$rv64_compile_queue_dir/$rv64_shim_name"
+}
+
+for rv64_compile_tool in clang swift swiftc ld.lld llvm-nm llvm-objdump llvm-objcopy; do
+  rv64_write_compile_shim "$rv64_compile_tool"
+done
+clang=$rv64_compile_queue_dir/clang
+PATH="$rv64_compile_queue_dir:$PATH"
+export PATH
