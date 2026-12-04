@@ -43,11 +43,15 @@ jobs:
 
           let package = Package(
             name: "KwiftDBDependencySmoke",
+            platforms: [.macOS(.v26)],
             dependencies: [.package(path: "$root")],
             targets: [
               .executableTarget(
                 name: "Consumer",
-                dependencies: [.product(name: "KwiftDB", package: "$identity")]
+                dependencies: [
+                  .product(name: "KwiftDB", package: "$identity"),
+                  .product(name: "KwiftDBQUIC", package: "$identity"),
+                ]
               ),
             ],
             swiftLanguageModes: [.v6]
@@ -55,9 +59,12 @@ jobs:
           EOF
           cat >"$smoke/Sources/Consumer/main.swift" <<'EOF'
           import KwiftDB
+          import KwiftDBQUIC
 
           let value: Value = .null
           precondition(value == .null)
+          _ = SyncTransportError.unexpectedStream
+          _ = ReplicationSecret("smoke")
           print("KwiftDB dependency smoke passed")
           EOF
           swift build --package-path "$smoke"
@@ -141,11 +148,15 @@ jobs:
 
           let package = Package(
             name: "KwiftDBDependencySmoke",
+            platforms: [.macOS(.v26)],
             dependencies: [.package(path: "$root")],
             targets: [
               .executableTarget(
                 name: "Consumer",
-                dependencies: [.product(name: "KwiftDB", package: "$identity")]
+                dependencies: [
+                  .product(name: "KwiftDB", package: "$identity"),
+                  .product(name: "KwiftDBQUIC", package: "$identity"),
+                ]
               ),
             ],
             swiftLanguageModes: [.v6]
@@ -153,9 +164,12 @@ jobs:
           EOF
           cat >"$smoke/Sources/Consumer/main.swift" <<'EOF'
           import KwiftDB
+          import KwiftDBQUIC
 
           let value: Value = .null
           precondition(value == .null)
+          _ = SyncTransportError.unexpectedStream
+          _ = ReplicationSecret("smoke")
           print("KwiftDB dependency smoke passed")
           EOF
           swift build --package-path "$smoke"
