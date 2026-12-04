@@ -71,7 +71,7 @@ private func nextWord(_ stream: inout ChaChaStream) -> UInt64 {
 /// The physical stage. Never returns: it ends by switching to the virtual
 /// stage, and halts the processor on any refusal.
 @inline(never)
-func bootstrapAtPhysicalPlacement(handoff: UInt64) -> Never {
+func bootstrapAtPhysicalPlacement(handoff: UInt64, bootProcessor: UInt64 = 0) -> Never {
   guard let info = decodeHandoff(handoff),
     let image = admitOwnPlacement(
       virtualBase: info.kernelVirtual, physicalBase: info.kernelPhysical)
@@ -121,6 +121,7 @@ func bootstrapAtPhysicalPlacement(handoff: UInt64) -> Never {
       info: info, image: image, root: root, lowRoot: lowRoot,
       usedTablePages: tables.usedPages, layout: nil, stage: .physical, handoff: handoff, memory: 0,
       panic: PanicComposition()))
+  record.pointee.bootProcessor = bootProcessor
   publishBootStage(record, .physical)
 
   guard archEnableTranslation(root: root, lowRoot: lowRoot),

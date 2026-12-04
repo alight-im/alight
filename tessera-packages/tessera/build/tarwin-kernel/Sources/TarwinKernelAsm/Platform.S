@@ -71,6 +71,49 @@ tarwin_kernel_firmware_call:
     ret
     .size tarwin_kernel_firmware_call, . - tarwin_kernel_firmware_call
 
+/* tarwin_kernel_secondary_bootstrap(context, mpidr, handoff)
+ * What the architecture package's secondary entry calls on a processor
+ * PSCI CPU_ON started (Tarwin §6.7): translation is off, the security
+ * features and the machine's pointer-authentication keys are installed, and
+ * the stack is the tail of the start page. The image's global offset table
+ * holds virtual addresses by now, so nothing here is Swift: the routine
+ * loads the boot processor's translation regime from the words that follow
+ * the handoff in the start page (Processors.swift, ArchAarch64.swift) and
+ * continues through the architecture package's enable routine, which
+ * checks every operand before it writes one.
+ *
+ *   +32 HCR_EL2            +40 CPTR_EL2
+ *   +48 nonzero when TCR2_EL2 is written   +56 TCR2_EL2
+ *   +64 transition root    +72 kernel root
+ *   +80 TCR_EL2            +88 MAIR_EL2
+ *   +96 SCTLR_EL2          +104 continuation (virtual)
+ *   +112 stack top (virtual)   +120 the continuation's argument
+ *
+ * A refusal leaves the processor waiting with translation off; the boot
+ * processor never sees it come online.
+ */
+    .globl tarwin_kernel_secondary_bootstrap
+    .type tarwin_kernel_secondary_bootstrap, %function
+tarwin_kernel_secondary_bootstrap:
+    hint #34 /* bti c */
+    add x9, x2, #32
+    ldp x10, x11, [x9]
+    msr hcr_el2, x10
+    isb
+    msr cptr_el2, x11
+    ldp x10, x11, [x9, #16]
+    cbz x10, 1f
+    msr s3_4_c2_c0_3, x11 /* TCR2_EL2 */
+1:  isb
+    ldp x0, x1, [x9, #32]
+    ldp x2, x3, [x9, #48]
+    ldp x4, x5, [x9, #64]
+    ldp x6, x7, [x9, #80]
+    bl tarwin_aarch64_enable_translation
+2:  wfi
+    b 2b
+    .size tarwin_kernel_secondary_bootstrap, . - tarwin_kernel_secondary_bootstrap
+
 /* __stack_chk_fail: a kernel frame found its guard changed (Tarwin §25.2).
  * The stack that frame is on is no longer trusted and may be nearly used
  * up, so the panic path does not run on it: this moves to the image's boot

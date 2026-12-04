@@ -10,7 +10,8 @@
 #         <output-directory>/tarwin-kernel-<arch>.img  (unsigned kernel image)
 # With TARWIN_KERNEL_FAULT_PROBE=1 the names end in -probe, with
 # TARWIN_KERNEL_PREEMPT_PROBE=1 in -preempt, with
-# TARWIN_KERNEL_OBSERVE_PROBE=1 in -observe.
+# TARWIN_KERNEL_OBSERVE_PROBE=1 in -observe, with
+# TARWIN_KERNEL_GUARD_PROBE=1 in -guard.
 #
 # Tools are found on PATH (SWIFTC, CLANG and LLD override them;
 # TARWIN_KERNEL_CHECK_TOOL, TARWIN_STACK_DEPTH and TARWIN_IMAGE_LINK name
@@ -109,6 +110,13 @@ if [ "${TARWIN_KERNEL_OBSERVE_PROBE:-0}" = 1 ]; then
     variant=-observe
     defines="-D TARWIN_KERNEL_PREEMPT_PROBE -D TARWIN_KERNEL_OBSERVE_PROBE"
 fi
+# TARWIN_KERNEL_GUARD_PROBE=1 builds the conformance variant that writes
+# one byte past an allocation above 64 KiB (see boot-check.sh guard). Its
+# names end in -guard.
+if [ "${TARWIN_KERNEL_GUARD_PROBE:-0}" = 1 ]; then
+    variant=-guard
+    defines="-D TARWIN_KERNEL_GUARD_PROBE"
+fi
 mkdir -p "$obj"
 
 # The kernel profile's language: the same feature gates the packages build
@@ -139,6 +147,7 @@ tarwin-sync/Sources/TarwinSyncObjects
 tarwin-syscall/providers/Sources/TarwinSyncCalls
 tarwin-syscall/providers/Sources/TarwinKernelCalls
 tarwin-mm/Sources/TarwinMM
+tarwin-mm/ports/Sources/TarwinMMPorts
 tarwin-boot/Sources/TarwinBoot
 ../tessera/build/tarwin/Sources/TarwinBootstrap
 tarwin-security/Sources/TarwinSecurity
@@ -241,9 +250,10 @@ fi
 # architecture package's annotation file and held to @AnyContext as roots.
 #
 # kernel-profile.pending names the source files whose diagnostics were on
-# main when the check joined the build; they are counted and reported, not
-# yet refused. A diagnostic in any other file, or one that names no file,
-# fails the build. An entry leaves the list when its file is clean.
+# main when the check, or their module, joined the build (IM-038); they are
+# counted and reported, not yet refused. A diagnostic in any other file, or
+# one that names no file, fails the build. An entry leaves the list when its
+# file is clean.
 echo "PROFILE $arch"
 check=${TARWIN_KERNEL_CHECK_TOOL:-}
 if [ -z "$check" ]; then
