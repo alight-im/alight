@@ -27,6 +27,7 @@ final class Host: @unchecked Sendable {
   let koids: UnsafeMutablePointer<KoidSource>
   let tasks: UnsafeMutablePointer<KernelTaskSpace>
   let power: UnsafeMutablePointer<KernelPowerSpace>
+  let thermal: UnsafeMutablePointer<KernelThermalSpace>
   let page: UnsafeMutableRawBufferPointer
   var writer: PowerPageWriter
 
@@ -89,7 +90,8 @@ final class Host: @unchecked Sendable {
   init(
     locks lockLimit: Int = 8, alarms alarmLimit: Int = 8, objects objectPool: Int? = nil,
     threads: Int = 8, cpus: Int = 8, userWords: Int = 64, processes: Int = 8,
-    policy: WakeLockPolicy = Host.policy()
+    policy: WakeLockPolicy = Host.policy(), zones zoneLimit: Int = 8,
+    form: MachineForm = .desktop
   ) {
     ends = Array(repeating: nil, count: threads)
     blockedTickets = Array(repeating: nil, count: threads)
@@ -102,6 +104,7 @@ final class Host: @unchecked Sendable {
     space = .allocate(capacity: 1)
     tasks = .allocate(capacity: 1)
     power = .allocate(capacity: 1)
+    thermal = .allocate(capacity: 1)
     page = .allocate(byteCount: 4096, alignment: 4096)
     writer = PowerPageWriter(initializing: page)!
     precondition(writer.publish(Host.sample(), notify: {}))
@@ -162,6 +165,18 @@ final class Host: @unchecked Sendable {
         lockRecords: slab(WakeLockRecord.self, pool), lockHeaders: slab(ObjectHeader.self, pool),
         lockIndex: slab(Int.self, indexCount), objectOfLock: slab(Int.self, lockLimit),
         alarmPorts: slab(WakeAlarmPort.self, alarmLimit))!)
+
+    let zoneSlots = slab(ThermalZoneSlot.self, zoneLimit)
+    zoneSlots.initialize(repeating: ThermalZoneSlot())
+    var ownerCount = 1
+    while ownerCount < zoneLimit { ownerCount *= 2 }
+    let owners = slab(Int.self, ownerCount)
+    owners.initialize(repeating: -1)
+    let zones = UnsafeMutablePointer<KernelThermalState>.allocate(capacity: 1)
+    storage.append(UnsafeMutableRawPointer(zones))
+    zones.initialize(
+      to: KernelThermalState(zones: ThermalZones(slots: zoneSlots, ownerBuckets: owners)!))
+    thermal.initialize(to: KernelThermalSpace(state: zones, form: form))
   }
 
   deinit {

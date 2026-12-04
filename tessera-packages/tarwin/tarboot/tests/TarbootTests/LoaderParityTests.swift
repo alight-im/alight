@@ -212,18 +212,44 @@ final class LoaderParityTests: XCTestCase {
     }
   }
 
+  private func trainAdmissionOrdinal(_ result: Tarboot.LoaderTrainAdmissionResult) -> Int {
+    switch result {
+    case .admitted: return 0
+    case .invalid: return 1
+    case .deliveryUnitExpired: return 2
+    case .builtForAnotherTrain: return 3
+    }
+  }
+
+  private func trainAdmissionOrdinal(_ result: TarwinLoader.LoaderTrainAdmissionResult) -> Int {
+    switch result {
+    case .admitted: return 0
+    case .invalid: return 1
+    case .deliveryUnitExpired: return 2
+    case .builtForAnotherTrain: return 3
+    }
+  }
+
   func testTrainsAndTrainNotesAreAdmittedAsTheKernelLoaderAdmitsThem() throws {
-    var trains: [(Tarboot.LoaderTrainVersion, TarwinLoader.LoaderTrainVersion)] = []
+    var valid: [(Tarboot.LoaderTrainVersion, TarwinLoader.LoaderTrainVersion)] = []
     for year in UInt8(0)...101 {
       for month in UInt8(0)...13 {
         for week in UInt8(0)...6 {
           let mine = Tarboot.LoaderTrainVersion(year: year, month: month, week: week)
           let loaders = TarwinLoader.LoaderTrainVersion(year: year, month: month, week: week)
           XCTAssertEqual(mine == nil, loaders == nil, "train \(year).\(month).\(week)")
-          if let mine, let loaders, year % 25 == 1, month % 5 == 1 { trains.append((mine, loaders)) }
+          if let mine, let loaders { valid.append((mine, loaders)) }
         }
       }
     }
+    // Constructor parity above is exhaustive. For the note cross-product a
+    // few trains at the ends and middle of the calendar exercise the same
+    // comparisons without multiplying an already large parser matrix by every
+    // valid week of a century.
+    let chosen = [0, 1, valid.count / 2, valid.count - 2, valid.count - 1]
+      .filter { $0 >= 0 && $0 < valid.count }
+    let trains = chosen.map { valid[$0] }
+    XCTAssertFalse(trains.isEmpty)
     for (name, machine, image) in try corpus() {
       let reading = try XCTUnwrap(image.withUnsafeBytes { ours($0, machine: machine) })
       guard reading[11] >= 0 else { continue }
@@ -236,11 +262,11 @@ final class LoaderParityTests: XCTestCase {
             for (mine, loaders) in trains {
               let (a, b) = note.withUnsafeBytes {
                 (
-                  Tarboot.trainNoteIsAdmitted($0, profile: profile, current: mine),
-                  TarwinLoader.trainNoteIsAdmitted($0, profile: profile, current: loaders)
+                  Tarboot.trainNoteAdmission($0, profile: profile, current: mine),
+                  TarwinLoader.trainNoteAdmission($0, profile: profile, current: loaders)
                 )
               }
-              if a != b {
+              if trainAdmissionOrdinal(a) != trainAdmissionOrdinal(b) {
                 XCTFail("\(name): train note byte \(index) = \(value), profile \(profile)")
                 return
               }

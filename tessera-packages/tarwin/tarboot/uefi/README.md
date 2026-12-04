@@ -83,9 +83,10 @@ logic is the `Tarboot` library; this folder holds what makes it a program.
   stand-in with Secure Boot enforcing, and reads the stage it reached from
   its boot record with `../soc/qemu/kernel_stage.py` through the QEMU
   monitor (`TARBOOT_INSPECT` of `run.sh`; decision BO-084). Passes when two
-  boots reach the established stage or a later one at different virtual
-  bases. aarch64 only, for the reasons above. Needs what `boot.sh` needs
-  and QEMU 10.1 or later, which that kernel requires.
+  boots report the measured and installed kernel before ExitBootServices and
+  reach the established stage or a later one at different virtual bases.
+  aarch64 only, for the reasons above. Needs what `boot.sh` needs and QEMU
+  10.1 or later, which that kernel requires.
 
 The TPM's anti-rollback counter on a UEFI machine is written by its own
 index and write-locked by tarboot on every boot, because firmware closes the

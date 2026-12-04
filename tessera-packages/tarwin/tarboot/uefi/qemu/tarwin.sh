@@ -11,11 +11,13 @@
 # and signed as the kernel image of a section 6.3 boot set, whose other
 # members are the stand-ins of boot.sh; the application, behind the platform
 # stand-in (platform/), verifies, measures, places and enters it exactly as
-# on a machine. Neither the application after ExitBootServices nor the
-# kernel has a console: the kernel publishes the stage it reached in its
-# boot record, which ../../soc/qemu/kernel_stage.py reads from the running
-# machine. Passes when two boots both reach `established` or a later stage
-# at two different image bases (section 7.6).
+# on a machine. Before ExitBootServices the application reports the measured
+# and installed kernel on the firmware console; after it neither the
+# application nor the kernel has a console, so the kernel publishes the stage
+# it reached in its boot record, which ../../soc/qemu/kernel_stage.py reads
+# from the running machine. Passes when two boots both report the prepared
+# kernel and reach `established` or a later stage at two different image
+# bases (section 7.6).
 #
 # aarch64 only: no emulated x64 processor is admitted (decision BO-069), and
 # the rv64 firmware QEMU ships is refused at Secure Boot (decision BO-071).
@@ -55,6 +57,10 @@ for round in 1 2; do
     > "$work/console.$round" 2> "$work/stage.$round" || true
   prebuilt=1
   cat "$work/console.$round" "$work/stage.$round"
+  grep -q "tarboot: kernel measured and installed" "$work/console.$round" || {
+    echo "tarwin.sh: round $round: tarboot did not report the measured kernel before exit" >&2
+    exit 1
+  }
   reached=$(sed -n 's/^stage \([0-9]*\)$/\1/p' "$work/stage.$round")
   # 3 is `established` in the kernel's boot record; later stages count on.
   [ "${reached:-0}" -ge 3 ] || {

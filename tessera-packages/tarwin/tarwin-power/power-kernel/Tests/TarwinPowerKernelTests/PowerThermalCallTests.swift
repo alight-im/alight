@@ -1,0 +1,352 @@
+import Foundation
+import TarwinABI
+import TarwinCallKernel
+import TarwinObject
+import TarwinPower
+import TarwinPowerKernel
+import TarwinSyscall
+import XCTest
+
+/// The thermal calls of the power service (Tarwin §26.4, decision PW-111)
+/// through the real handle tables and resource directory.
+final class PowerThermalCallTests: XCTestCase {
+  private func signed(_ value: Int) -> UInt64 { UInt64(bitPattern: Int64(value)) }
+
+  private func register(
+    _ service: inout Service, role: UInt64 = 0, fair: Int = 60_000, serious: Int = 80_000,
+    critical: Int = 95_000, staleAfter: UInt64 = 1_000, handle: UInt64? = nil
+  ) -> CallResult {
+    service.calls.call(
+      TarwinCall.powerRegisterThermalZone,
+      [handle ?? service.power, role, signed(fair), signed(serious), signed(critical), staleAfter])
+  }
+  private func sample(
+    _ service: inout Service, _ zone: UInt64, _ millidegrees: Int, handle: UInt64? = nil
+  ) -> UInt64 {
+    service.calls.call(
+      TarwinCall.powerRecordThermalSample, [handle ?? service.power, zone, signed(millidegrees)]
+    ).status
+  }
+  private func remove(_ service: inout Service, _ zone: UInt64, handle: UInt64? = nil) -> UInt64 {
+    service.calls.call(TarwinCall.powerRemoveThermalZone, [handle ?? service.power, zone]).status
+  }
+  /// `Power.thermalState`, unpacked.
+  private func state(_ service: inout Service, handle: UInt64? = nil)
+    -> (status: UInt64, band: UInt64, complete: Bool, stale: UInt64, zones: UInt64, at: UInt64)
+  {
+    let result = service.calls.call(TarwinCall.powerThermalState, [handle ?? service.power])
+    let word = result.first
+    return (
+      result.status, word & 0xff, word & 0x100 != 0, word >> 16 & 0xffff, word >> 32,
+      result.second
+    )
+  }
+  /// The kernel's thermal poll at the host's Boot time.
+  private func poll(_ host: Host) -> ThermalZoneEvaluation {
+    host.thermal.pointee.evaluate(now: host.read { $0.boot })
+  }
+
+  /// §26.4 rule 1: zones "from sensor drivers" reach the kernel's policy,
+  /// and rule 2: the service learns the state the kernel has in force.
+  func testASensorDriversSamplesDecideTheStateInForce() {
+    let host = Host(userWords: 512)
+    let resources = Resources(host)
+    var service = Service(host, resources)
+
+    // Before the kernel evaluated anything it does not know: Critical.
+    let unknown = state(&service)
+    XCTAssertEqual(unknown.status, 0)
+    XCTAssertEqual(unknown.band, 3)
+    XCTAssertFalse(unknown.complete)
+    XCTAssertEqual(unknown.at, 0)
+
+    let made = register(&service)
+    XCTAssertEqual(made.status, 0)
+    let zone = made.first
+    XCTAssertNotEqual(zone, 0)
+    // A zone with no sample yet is input the kernel lacks.
+    XCTAssertEqual(poll(host).band, .critical)
+    let waiting = state(&service)
+    XCTAssertFalse(waiting.complete)
+    XCTAssertEqual([waiting.band, waiting.stale, waiting.zones], [3, 1, 1])
+
+    // The same thresholds the service registered decide each band.
+    for (temperature, band) in [(40_000, 0), (60_000, 1), (85_000, 2), (95_000, 3), (-5_000, 0)] {
+      XCTAssertEqual(sample(&service, zone, temperature), 0)
+      let evaluation = poll(host)
+      let seen = state(&service)
+      XCTAssertEqual(seen.band, UInt64(band), "\(temperature)")
+      XCTAssertTrue(seen.complete)
+      XCTAssertEqual([seen.stale, seen.zones], [0, 1])
+      XCTAssertEqual(seen.at, host.read { $0.boot })
+      XCTAssertEqual(ThermalStateWord.pack(evaluation) & 0xff, seen.band, "what the governors got")
+    }
+
+    // The state is the one in force: a hot sample changes nothing until
+    // the kernel's poll has applied it.
+    XCTAssertEqual(sample(&service, zone, 99_000), 0)
+    XCTAssertEqual(state(&service).band, 0)
+    _ = poll(host)
+    XCTAssertEqual(state(&service).band, 3)
+    XCTAssertTrue(state(&service).complete, "critical because a zone is hot")
+  }
+
+  /// A sample is as old as the Boot clock says: one that outlives its
+  /// zone's window is no input.
+  func testASampleOlderThanItsWindowIsNotUsed() {
+    let host = Host(userWords: 512)
+    let resources = Resources(host)
+    var service = Service(host, resources)
+    let zone = register(&service, staleAfter: 500).first
+    XCTAssertEqual(sample(&service, zone, 30_000), 0)
+    host.read { $0.boot += 500 }
+    XCTAssertEqual(poll(host).band, .nominal)
+    host.read { $0.boot += 1 }
+    XCTAssertEqual(poll(host).band, .critical)
+    let stale = state(&service)
+    XCTAssertFalse(stale.complete)
+    XCTAssertEqual(stale.stale, 1)
+    // A new sample is stamped with the time it arrives.
+    XCTAssertEqual(sample(&service, zone, 30_000), 0)
+    host.read { $0.boot += 400 }
+    XCTAssertEqual(poll(host).band, .nominal)
+  }
+
+  /// §26.4 rule 3: skin zones apply on a handheld and only there.
+  func testASkinZoneCountsOnAHandheld() {
+    for (form, handheld) in [(MachineForm.handset, true), (.desktop, false)] {
+      let host = Host(userWords: 512, form: form)
+      let resources = Resources(host)
+      var service = Service(host, resources)
+      let board = register(&service).first
+      XCTAssertEqual(sample(&service, board, 30_000), 0)
+      // A handheld with no skin zone is not known to be safe to hold.
+      XCTAssertEqual(poll(host).band, handheld ? .critical : .nominal)
+      let skin = register(&service, role: 1, fair: 38_000, serious: 42_000, critical: 45_000).first
+      XCTAssertEqual(sample(&service, skin, 43_000), 0)
+      XCTAssertEqual(poll(host).band, handheld ? .serious : .nominal)
+      XCTAssertEqual(state(&service).zones, handheld ? 2 : 1)
+    }
+  }
+
+  func testARemovedZoneIsNoLongerInputAndItsNameIsDead() {
+    let host = Host(userWords: 512)
+    let resources = Resources(host)
+    var service = Service(host, resources)
+    let cool = register(&service).first
+    let hot = register(&service).first
+    XCTAssertEqual(sample(&service, cool, 30_000), 0)
+    XCTAssertEqual(sample(&service, hot, 90_000), 0)
+    XCTAssertEqual(poll(host).band, .serious)
+    XCTAssertEqual(remove(&service, hot), 0)
+    XCTAssertEqual(poll(host).band, .nominal)
+    XCTAssertEqual(state(&service).zones, 1)
+    XCTAssertEqual(sample(&service, hot, 20_000), status(20))
+    XCTAssertEqual(remove(&service, hot), status(20))
+    // The slot is used again under a new name; the old one stays dead.
+    let again = register(&service).first
+    XCTAssertNotEqual(again, hot)
+    XCTAssertEqual(sample(&service, hot, 20_000), status(20))
+    XCTAssertEqual(sample(&service, again, 20_000), 0)
+  }
+
+  /// A zone belongs to the process that registered it and goes with it.
+  func testZonesAreTheirServicesAndGoWhenItExits() {
+    let host = Host(userWords: 512)
+    let resources = Resources(host)
+    var service = Service(host, resources)
+    var successor = Service(host, resources)
+    let zone = register(&service).first
+    XCTAssertEqual(sample(&service, zone, 30_000), 0)
+    // Another holder of the resource cannot speak for that zone.
+    XCTAssertEqual(sample(&successor, zone, 99_000), status(20))
+    XCTAssertEqual(remove(&successor, zone), status(20))
+    XCTAssertEqual(poll(host).band, .nominal)
+
+    let other = register(&successor).first
+    XCTAssertEqual(sample(&successor, other, 30_000), 0)
+    host.thermal.pointee.processExited(service.client.koid)
+    XCTAssertEqual(sample(&service, zone, 30_000), status(20))
+    XCTAssertEqual(poll(host).zoneCount, 1, "the successor's zone stays")
+    XCTAssertEqual(sample(&successor, other, 31_000), 0)
+    // With the last zone gone the kernel has no input: Critical.
+    host.thermal.pointee.processExited(successor.client.koid)
+    XCTAssertEqual(poll(host).band, .critical)
+    XCTAssertFalse(state(&service).complete)
+  }
+
+  /// Firmware's zones and a sensor driver's are one policy input.
+  func testFirmwareZonesAndSensorZonesAreEvaluatedTogether() {
+    let host = Host(userWords: 512)
+    let resources = Resources(host)
+    var service = Service(host, resources)
+    let kernel: UInt64 = 1
+    let firmware = host.thermal.pointee.withZones {
+      $0.register(
+        owner: kernel, origin: .firmwareTable, role: .platform, fair: 70_000, serious: 85_000,
+        critical: 100_000, staleAfter: 1_000)
+    }
+    XCTAssertNotEqual(firmware, 0)
+    let now = host.read { $0.boot }
+    XCTAssertTrue(
+      host.thermal.pointee.withZones {
+        $0.record(owner: kernel, id: firmware, millidegrees: 72_000, now: now)
+      })
+    let sensor = register(&service).first
+    XCTAssertEqual(sample(&service, sensor, 30_000), 0)
+    XCTAssertEqual(poll(host).band, .fair, "the hotter of the two")
+    XCTAssertEqual(state(&service).zones, 2)
+    // The service does not speak for the kernel's zone.
+    XCTAssertEqual(sample(&service, firmware, 20_000), status(20))
+    XCTAssertEqual(remove(&service, firmware), status(20))
+    XCTAssertEqual(sample(&service, sensor, 81_000), 0)
+    XCTAssertEqual(poll(host).band, .serious)
+  }
+
+  func testAFullTableRefusesAZoneAndKeepsTheOthers() {
+    let host = Host(userWords: 512, zones: 3)
+    let resources = Resources(host)
+    var service = Service(host, resources)
+    var zones: [UInt64] = []
+    for _ in 0..<3 {
+      let made = register(&service)
+      XCTAssertEqual(made.status, 0)
+      zones.append(made.first)
+    }
+    XCTAssertEqual(Set(zones).count, 3)
+    XCTAssertEqual(register(&service).status, status(30))
+    for zone in zones { XCTAssertEqual(sample(&service, zone, 30_000), 0) }
+    XCTAssertEqual(poll(host).zoneCount, 3)
+    XCTAssertEqual(remove(&service, zones[1]), 0)
+    XCTAssertEqual(register(&service).status, 0)
+  }
+
+  func testMalformedReportsAreRefusedWithNothingChanged() {
+    let host = Host(userWords: 512)
+    let resources = Resources(host)
+    var service = Service(host, resources)
+    let zone = register(&service).first
+    XCTAssertEqual(sample(&service, zone, 30_000), 0)
+
+    // Thresholds that do not rise, a role there is none of, no window, the
+    // window of an event channel, a temperature no sensor states.
+    XCTAssertEqual(register(&service, fair: 80_000, serious: 80_000).status, status(1))
+    XCTAssertEqual(register(&service, serious: 96_000).status, status(1))
+    XCTAssertEqual(register(&service, role: 2).status, status(1))
+    XCTAssertEqual(register(&service, role: 1 << 32).status, status(1))
+    XCTAssertEqual(register(&service, staleAfter: 0).status, status(1))
+    XCTAssertEqual(register(&service, staleAfter: .max).status, status(1))
+    XCTAssertEqual(register(&service, critical: Int(Int32.max) + 1).status, status(1))
+    XCTAssertEqual(sample(&service, zone, Int(Int32.min) - 1), status(1))
+    XCTAssertEqual(sample(&service, 0, 30_000), status(1))
+    XCTAssertEqual(remove(&service, 0), status(1))
+    // The wrong number of words.
+    XCTAssertEqual(
+      service.calls.call(TarwinCall.powerRecordThermalSample, [service.power, zone]).status,
+      status(1))
+    XCTAssertEqual(
+      service.calls.call(TarwinCall.powerThermalState, [service.power, 0]).status, status(1))
+
+    let evaluation = poll(host)
+    XCTAssertEqual(evaluation.zoneCount, 1, "no refused registration made a zone")
+    XCTAssertEqual(evaluation.band, .nominal, "no refused sample was recorded")
+  }
+
+  /// §9.4: only the holder of the `Power` resource reports and reads.
+  func testOnlyTheRegisteredPowerResourceIsAuthority() {
+    let host = Host(userWords: 512)
+    let resources = Resources(host)
+    var service = Service(host, resources)
+    let zone = register(&service).first
+    XCTAssertEqual(sample(&service, zone, 30_000), 0)
+    _ = poll(host)
+
+    let clock = service.client.install(resources.clock, rights: ResourceDirectory.maximumRights)
+    let blind = service.client.install(resources.power, rights: TarwinRights.transfer)
+    let memory = service.client.install(host.other(), rights: TarwinRights.inspect)
+    for (handle, code) in [(clock, 4), (blind, 4), (memory, 3), (0x7fff_0000, 2)] as [(UInt64, UInt64)] {
+      XCTAssertEqual(register(&service, handle: handle).status, status(code))
+      XCTAssertEqual(sample(&service, zone, 99_000, handle: handle), status(code))
+      XCTAssertEqual(remove(&service, zone, handle: handle), status(code))
+      let refused = state(&service, handle: handle)
+      XCTAssertEqual(refused.status, status(code))
+    }
+    let evaluation = poll(host)
+    XCTAssertEqual(evaluation.zoneCount, 1)
+    XCTAssertEqual(evaluation.band, .nominal, "a refused report changes nothing")
+  }
+
+  private static func nanoseconds() -> UInt64 {
+    var ts = timespec()
+    clock_gettime(CLOCK_MONOTONIC, &ts)
+    return UInt64(ts.tv_sec) &* 1_000_000_000 &+ UInt64(ts.tv_nsec)
+  }
+
+  /// Nanoseconds for one sample, one read of the state in force and one
+  /// registration with its removal, with `population` zones registered: the
+  /// fastest of equal batches.
+  private func measure(population: Int) -> (sample: Double, state: Double, zone: Double) {
+    let failed = (Double.infinity, Double.infinity, Double.infinity)
+    let host = Host(userWords: 512, zones: population + 8)
+    host.recording = false
+    let resources = Resources(host)
+    var service = Service(host, resources)
+    var zones: [UInt64] = []
+    for _ in 0..<population {
+      let made = register(&service)
+      guard made.status == 0 else {
+        XCTFail("the standing zones could not be registered")
+        return failed
+      }
+      zones.append(made.first)
+      _ = sample(&service, made.first, 30_000)
+    }
+    _ = poll(host)
+    let rounds = 2_000
+    var best: (UInt64, UInt64, UInt64) = (.max, .max, .max)
+    for _ in 0..<12 {
+      var start = Self.nanoseconds()
+      for round in 0..<rounds {
+        let zone = zones[(round &* 7919) % population]
+        guard sample(&service, zone, 30_000 + round) == 0 else {
+          XCTFail("a sample was refused")
+          return failed
+        }
+      }
+      best.0 = min(best.0, Self.nanoseconds() - start)
+      start = Self.nanoseconds()
+      for _ in 0..<rounds {
+        guard service.calls.call(TarwinCall.powerThermalState, [service.power]).status == 0 else {
+          XCTFail("the state was refused")
+          return failed
+        }
+      }
+      best.1 = min(best.1, Self.nanoseconds() - start)
+      start = Self.nanoseconds()
+      for _ in 0..<rounds {
+        let made = register(&service)
+        guard made.status == 0, remove(&service, made.first) == 0 else {
+          XCTFail("a zone could not come and go")
+          return failed
+        }
+      }
+      best.2 = min(best.2, Self.nanoseconds() - start)
+    }
+    return (
+      Double(best.0) / Double(rounds), Double(best.1) / Double(rounds),
+      Double(best.2) / Double(rounds)
+    )
+  }
+
+  func testThermalCallsDoNotSlowDownWithTheNumberOfZones() {
+    let small = measure(population: 16)
+    let large = measure(population: 4096)
+    print(
+      "thermal service ns/op with 16 and 4096 zones: sample \(small.sample) \(large.sample), "
+        + "state \(small.state) \(large.state), register+remove \(small.zone) \(large.zone)")
+    // 256 times the zones; a walk of the table would cost far more.
+    XCTAssertLessThan(large.sample, small.sample * 6 + 2_000)
+    XCTAssertLessThan(large.state, small.state * 6 + 2_000)
+    XCTAssertLessThan(large.zone, small.zone * 6 + 2_000)
+  }
+}
