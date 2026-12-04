@@ -1,0 +1,54 @@
+# tarwin-block/qos — TarwinBlockQos
+
+Block-layer I/O QoS enforcement (Tarwin section 20.2): the part of the
+section the scheduler cannot do, because the scheduler takes a command's
+class as given. Who may put which class on a command is decided here, where
+the thread and its job are known.
+
+Run filtered package tests on the host. `sh tests/check-embedded.sh` is an
+Embedded Swift object-only check of the module without heap allocation for
+the three kernel targets. Neither demonstrates a booted Tarwin kernel.
+
+## What enforcement is
+
+Section 20.2 queues requests by the issuing thread's QoS. The wire carries
+a class byte and the scheduler dispatches by it, so the whole of the
+section's bypass, throttle and latency target stands on one question: the
+class on the command is the truth about the thread and its job, not a
+number the work's owner chose. Enforcement is answering that question at
+the one place the class is chosen:
+
+- `BlockQosThreading` is what a device owner needs from the kernel
+  composition: the running thread's effective class (boosts of inheritance
+  and donation included — the work is then the waiter's, ST-058) and the
+  I/O ceiling of its job (section 11.1). Both are read at submission,
+  never cached, because donation changes the effective class while the
+  thread runs.
+- `BlockQosIssuer.issuerClass` is the resolution `TrfsBlockLink.issuer()`
+  reports for the kernel's own block client: the thread's effective class
+  lowered to the job ceiling, nil where no thread exists (the boot path),
+  so the command then carries the volume link's class. The ceiling is
+  applied here, not audited afterwards: no path from a thread of a capped
+  job to a command above the ceiling exists.
+- `BlockQosEnforcement.stampedClass` is the rule for kernel-mediated
+  client work (the completion-port path). The stamped class is the
+  authenticated thread class under the job ceiling, further lowered to any
+  class the client asked for. Asking higher changes nothing — a byte the
+  client wrote is never evidence of a class its job does not allow. Asking
+  lower is real: a file-system server or virtual machine monitor is one
+  thread doing the I/O of many tenants, and per-request lowering is what
+  keeps a background tenant's I/O inside the Background throttle without
+  spending a thread per class (ST-087).
+
+Out-of-scale thread reports clamp to the top of the scale rather than
+wrapping into a low class or faulting submission; the ceiling then applies
+as always. The module allocates nothing and holds no state: every answer
+is a function of the machine's state at the moment of submission.
+
+## Boundary
+
+The package depends on `tarwin-block` for the class mapping and wire
+enums, and on nothing else. The kernel composition implements
+`BlockQosThreading` over its scheduler and job tree; the scheduler, the
+job objects and the port boundary are none of them dependencies of this
+package, exactly as the scheduler's events carry no probe dependency.
