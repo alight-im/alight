@@ -14,8 +14,8 @@ import TarwinSyscall
 /// answer about the two power entitlements, the window server's and the
 /// audio service's view of a process, the completion ports, the power
 /// service's audit log, and the resume of a process a scheduled wake names.
-/// Every requirement except `withPowerPorts` is called with the power lock
-/// held: none may sleep or reenter the power space.
+/// A requirement is called with the lock its own contract names: none may
+/// sleep or reenter the power space.
 public protocol PowerCallMachine: CallMachine {
   associatedtype Ports: IoPorts & ~Copyable
   /// The kernel's owner of completion ports, which finds a port by koid.
@@ -43,6 +43,24 @@ public protocol PowerCallMachine: CallMachine {
   /// `UInt64.max` when there is none. The kernel programs its wake-capable
   /// timer for it.
   func powerDeadlineChanged(_ deadline: UInt64)
+  /// Whether the process with this koid is a live system service, the only
+  /// kind of process Tarwin §10.5 rule 2 allows a dedicated polling CPU.
+  /// Called before the power-policy lock is taken; a process that exits
+  /// concurrently with a grant loses it through `processExited`.
+  func powerSystemService(process: UInt64) -> Bool
+  /// The policy newly allows `process` to keep `cpu` out of its idle states
+  /// for polling: dedicate it in the polling directory (`grantRingPolling`,
+  /// which finds the same answer in the policy). Called with the
+  /// power-policy lock held; the implementation takes the polling
+  /// directory's lock inside it, never the power-policy lock again. A grant
+  /// while a transition suspends polling is refused by the policy and taken
+  /// up again when the transition ends.
+  func powerPollingGranted(process: UInt64, cpu: UInt32)
+  /// An allowance ended — withdrawn, its process exited or its CPU went
+  /// offline: revoke the dedication. Same locking as
+  /// `powerPollingGranted`; a revocation whose CPU is still retiring is
+  /// finished by the polling path's own passes.
+  func powerPollingRevoked(process: UInt64, cpu: UInt32)
 }
 
 /// The wake-lock table and the wake alarms, in storage the composition pins

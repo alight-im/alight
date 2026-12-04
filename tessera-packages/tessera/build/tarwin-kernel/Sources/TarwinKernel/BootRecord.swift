@@ -58,6 +58,9 @@ enum BootStage: UInt8 {
   /// Preemption-probe build only: two threads that never yield have each
   /// been preempted by the timer repeatedly.
   case preempted = 8
+  /// Shootdown-probe build only: memory of the heap's large range was read
+  /// on every processor, each sent to it by a remote call.
+  case crossProcessor = 9
 }
 
 /// Offset in the record page of the word that publishes the stage reached

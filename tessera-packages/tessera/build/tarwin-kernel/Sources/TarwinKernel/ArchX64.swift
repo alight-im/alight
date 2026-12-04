@@ -198,6 +198,7 @@
   }
 
   // A stopped processor: interrupts masked, halted.
+  @_semantics("tarwin.context.any")
   @inline(never)
   func archHalt() -> Never {
     _ = x64MaskInterrupts()
@@ -402,6 +403,7 @@
     }
   }
 
+  @_semantics("tarwin.context.any")
   func archCounter() -> UInt64 { timeStampCounter() }
 
   /// The reset control register (a full reset with the processor), then

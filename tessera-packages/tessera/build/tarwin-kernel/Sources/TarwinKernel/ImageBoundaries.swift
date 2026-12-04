@@ -108,6 +108,7 @@ func scrubImageBoundarySlots() {
   slots.relocatedEnd = slots.codeStart
 }
 
+@_semantics("tarwin.context.any")
 @inline(__always)
 private func value(_ address: Address) -> UInt64 {
   UInt64(UInt(bitPattern: unsafeBitCast(address, to: UnsafeRawPointer.self)))
@@ -130,6 +131,7 @@ struct BootStorage {
   let exceptionStackTop: UInt64
 }
 
+@_semantics("tarwin.context.any")
 @inline(never)
 func bootStorage() -> BootStorage {
   BootStorage(

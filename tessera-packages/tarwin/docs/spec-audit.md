@@ -8462,6 +8462,64 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   no production server loop outside the package tests and benchmark is
   yet shown calling LibTessera's waiting reply form.
 
+- Folded at 11782 (IP-086, the change of 11465; read;
+  `BlockingChannelCallTests.testQueuedLargeAlignedCallAndReplyUseCopyOnWriteSnapshots`
+  and `.testLargeAlignedReplyToADirectCallUsesCopyOnWriteSnapshot` run here,
+  one passed each), §16.1's copy-on-write transfer with §16.4 rule 3's
+  "Larger messages use the channel path".
+  - The portable service path is transfer-aware. `ServiceMessage` now
+    carries `copyOnWriteAddress` beside its immutable bytes
+    (`tarwin-ipc/Sources/TarwinIPCChannels/DirectServiceCall.swift:7` to
+    `:20`); `ChannelPair.sendServiceMessage` chooses
+    `sendCopyOnWrite` when that address is page-aligned and the payload is
+    at least 16 KiB (`ChannelPair.swift:304` to `:328`,
+    `ChannelTransfers.swift:50` to `:57`); queued requests and queued
+    replies take it through `BlockingChannelCall.start` and `replyQueued`
+    (`BlockingChannelCall.swift:182` to `:209`, `:327` to `:343`), and a
+    large reply to a direct call takes it through the transfer-aware
+    `ActiveServiceCalls.reply` (`ActiveServiceCalls.swift:496` to `:525`).
+    `KernelServiceContext` is generic over a `ChannelPageTransfers` owner
+    and threads it through `Channel.call`, `Service.receive`,
+    `Service.reply` and the fused reply-and-receive path
+    (`tarwin-ipc/kernel/Sources/TarwinIPCKernel/KernelServiceContext.swift:239`
+    to `:248`, `:409` to `:455`, `:565` to `:586`, `:678` to `:732`,
+    `:956` to `:987`).
+  - The two tests prove the queue-token behaviour in both directions
+    against the harness's `ServiceSnapshotTransfers`: capture of the
+    request and reply addresses, exact snapshot contents, release once
+    after the read, and ordinary completion of the calls
+    (`tests/TarwinIPCTests/BlockingChannelCallTests.swift:421` to `:471`,
+    `:510` to `:539`). That owner copies host memory into a dictionary
+    (`:22` to `:50`); it is evidence for the IPC state machine, not for
+    `tarwin-mm`'s snapshot owner and not on a target.
+  - **Narrowed, not closed (composition):** nothing outside
+    `tarwin-mm/calls` and its tests names `MemoryChannelTransfers` or
+    `MemoryMessageCaptures`; nothing outside tests constructs a
+    `KernelServiceContext`; `TarwinIPCKernel` is still absent from the
+    linked kernel's module list. The compatibility forms still use a
+    zero-page owner that makes every payload ineligible
+    (`tarwin-ipc/kernel/Sources/TarwinIPCKernel/KernelServiceSpace.swift:8`
+    to `:21`). No booted kernel therefore transfers a synchronous service
+    message copy-on-write.
+  - **Gap against §16.1's alternative ("or ... transfers the pages
+    copy-on-write"):** the kernel context still captures the whole
+    payload before it decides that the payload is eligible. `ChannelUserInput`
+    defines `withCaptured` as capture "in immutable kernel storage"
+    (`tarwin-syscall/channel-calls/Sources/TarwinChannelCalls/Write.swift:7`
+    to `:16`), yet `startCall` passes the complete request byte span
+    (`KernelServiceContext.swift:413` to `:425`), `Service.reply` the
+    complete response span (`:959` to `:969`) and reply-and-receive the
+    same (`:689` to `:699`) before constructing the `ServiceMessage`.
+    The ordinary channel-write provider does the opposite: for an eligible
+    large payload it passes no byte span to `withCaptured`, because "an
+    eligible large payload must not be copied into immutable capture
+    storage first" (`Write.swift:60` to `:67`). The new tests cannot see
+    this copy: their harness already has the bytes in host memory. So the
+    state machine now knows how to queue a service message as a snapshot,
+    but no conforming memory input can yet reach that path without first
+    copying the whole payload for capture; §16.1's copy-on-write
+    alternative is still not implemented for synchronous service messages.
+
 ### §17 Time and timers — Partial
 
 - §17.1: clocks `tarwin-time/Sources/TarwinTime/OneShotTimers.swift:2`; slew
@@ -20197,9 +20255,11 @@ is the later reading.
    in force (`Power.thermalState`), over `KernelThermalSpace`
    (`PowerThermalCallTests`). No kernel composition makes that space or
    calls its poll yet, and no driver of the `Thermal` family exists.
-   Still without a number: sleep, restart and shutdown, the frequency
-   ceiling, polling CPUs, wake sources and network wake patterns, the
-   energy accounts.
+   PW-112 adds bank `0x10920`: the dedicated-polling grants of §10.5 rule
+   2 (`Power.allowPolling`, `Power.withdrawPolling`) over
+   `KernelPowerPolicySpace` (`PowerPollingCallTests`). Still without a
+   number: sleep, restart and shutdown, the frequency ceiling, wake
+   sources and network wake patterns, the energy accounts.
 10. Job policy that no call can set. §11.1 lists eight policies of a job.
    The `JobPolicy` of 16-libtessera.md (64 bytes: `maxProcesses`,
    `maxThreads`, `maxHandlesPerProcess`, `memoryLimit`, `cpuShare`,

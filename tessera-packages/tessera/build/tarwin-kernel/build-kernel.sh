@@ -11,7 +11,8 @@
 # With TARWIN_KERNEL_FAULT_PROBE=1 the names end in -probe, with
 # TARWIN_KERNEL_PREEMPT_PROBE=1 in -preempt, with
 # TARWIN_KERNEL_OBSERVE_PROBE=1 in -observe, with
-# TARWIN_KERNEL_GUARD_PROBE=1 in -guard.
+# TARWIN_KERNEL_GUARD_PROBE=1 in -guard, with
+# TARWIN_KERNEL_SHOOTDOWN_PROBE=1 in -shootdown.
 #
 # Tools are found on PATH (SWIFTC, CLANG and LLD override them;
 # TARWIN_KERNEL_CHECK_TOOL, TARWIN_STACK_DEPTH and TARWIN_IMAGE_LINK name
@@ -116,6 +117,14 @@ fi
 if [ "${TARWIN_KERNEL_GUARD_PROBE:-0}" = 1 ]; then
     variant=-guard
     defines="-D TARWIN_KERNEL_GUARD_PROBE"
+fi
+# TARWIN_KERNEL_SHOOTDOWN_PROBE=1 builds the conformance variant that reads
+# an allocation above 64 KiB on every processor, frees it and has the other
+# processors read it again (see boot-check.sh shootdown; aarch64 and rv64).
+# Its names end in -shootdown.
+if [ "${TARWIN_KERNEL_SHOOTDOWN_PROBE:-0}" = 1 ]; then
+    variant=-shootdown
+    defines="-D TARWIN_KERNEL_SHOOTDOWN_PROBE"
 fi
 mkdir -p "$obj"
 

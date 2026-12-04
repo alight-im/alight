@@ -9,6 +9,7 @@ import TarwinObject
 import TarwinObjectCalls
 import TarwinPower
 import TarwinPowerKernel
+import TarwinPowerPolicy
 import TarwinSync
 import TarwinSyncCalls
 import TarwinSyscall
@@ -28,6 +29,7 @@ final class Host: @unchecked Sendable {
   let tasks: UnsafeMutablePointer<KernelTaskSpace>
   let power: UnsafeMutablePointer<KernelPowerSpace>
   let thermal: UnsafeMutablePointer<KernelThermalSpace>
+  let powerPolicy: UnsafeMutablePointer<KernelPowerPolicySpace>
   let page: UnsafeMutableRawBufferPointer
   var writer: PowerPageWriter
 
@@ -54,6 +56,9 @@ final class Host: @unchecked Sendable {
   var entitlements: [UInt64: UInt64] = [:]
   var frontMost: Set<UInt64> = []
   var audio: Set<UInt64> = []
+  var systemServices: Set<UInt64> = []
+  private(set) var pollingGranted: [(process: UInt64, cpu: UInt32)] = []
+  private(set) var pollingRevoked: [(process: UInt64, cpu: UInt32)] = []
   private(set) var audits: [WakeHolder] = []
   private(set) var resumed: [(process: UInt64, deadline: UInt64)] = []
   private(set) var announced: [UInt64] = []
@@ -105,6 +110,7 @@ final class Host: @unchecked Sendable {
     tasks = .allocate(capacity: 1)
     power = .allocate(capacity: 1)
     thermal = .allocate(capacity: 1)
+    powerPolicy = .allocate(capacity: 1)
     page = .allocate(byteCount: 4096, alignment: 4096)
     writer = PowerPageWriter(initializing: page)!
     precondition(writer.publish(Host.sample(), notify: {}))
@@ -177,6 +183,18 @@ final class Host: @unchecked Sendable {
     zones.initialize(
       to: KernelThermalState(zones: ThermalZones(slots: zoneSlots, ownerBuckets: owners)!))
     thermal.initialize(to: KernelThermalSpace(state: zones, form: form))
+
+    let allowanceSlots = slab(PollingAllowanceSlot.self, cpus)
+    allowanceSlots.initialize(repeating: PollingAllowanceSlot())
+    var cpuBuckets = 1
+    while cpuBuckets < cpus { cpuBuckets *= 2 }
+    let allowanceBuckets = slab(Int32.self, cpuBuckets)
+    let policyState = UnsafeMutablePointer<KernelPowerPolicyState>.allocate(capacity: 1)
+    storage.append(UnsafeMutableRawPointer(policyState))
+    policyState.initialize(
+      to: KernelPowerPolicyState(
+        policy: PowerResourcePolicy(slots: allowanceSlots, buckets: allowanceBuckets)!))
+    powerPolicy.initialize(to: KernelPowerPolicySpace(state: policyState))
   }
 
   deinit {
@@ -458,6 +476,15 @@ final class Host: @unchecked Sendable {
     }
     func powerDeadlineChanged(_ deadline: UInt64) {
       host.record { if $0.recording { $0.announced.append(deadline) } }
+    }
+    func powerSystemService(process: UInt64) -> Bool {
+      host.read { $0.systemServices.contains(process) }
+    }
+    func powerPollingGranted(process: UInt64, cpu: UInt32) {
+      host.record { if $0.recording { $0.pollingGranted.append((process, cpu)) } }
+    }
+    func powerPollingRevoked(process: UInt64, cpu: UInt32) {
+      host.record { if $0.recording { $0.pollingRevoked.append((process, cpu)) } }
     }
     // The task half: these tests run no thread calls.
     func kick(process: UnsafeMutablePointer<ProcessCallState>) {}

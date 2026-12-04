@@ -36,6 +36,7 @@ struct KernelObservation: ~Copyable {
   let trace: KernelTraceRings
 }
 
+@_semantics("tarwin.context.any")
 private func kernelObservation() -> UnsafeMutablePointer<KernelObservation>? {
   guard let record = UnsafeMutablePointer<BootRecord>(bitPattern: UInt(bootStorage().record))
   else { return nil }
@@ -109,6 +110,7 @@ func startObservation(
 /// The processor running this code, for an entry or a record. A kernel
 /// thread stays on its processor (Scheduler.swift), so the answer holds
 /// while the entry is written.
+@_semantics("tarwin.context.any")
 private func observingProcessor() -> UInt64 { UInt64(currentProcessorIndex()) }
 
 /// Log a message held in the image from the processor running this code.

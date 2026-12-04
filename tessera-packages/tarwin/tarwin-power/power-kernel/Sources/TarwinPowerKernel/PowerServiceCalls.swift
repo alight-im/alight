@@ -4,15 +4,18 @@ import TarwinKernelCalls
 import TarwinObject
 import TarwinObjectCalls
 import TarwinPower
+import TarwinPowerPolicy
 import TarwinSyscall
 
 // What the power service asks of the kernel through its `Power` resource
 // (Tarwin §9.4, §26.2; decision PW-110): the train-private calls of the
-// banks at 0x10900 and 0x10910. `Power.wakeLocks` is how "the power service sees who holds
+// banks at 0x10900, 0x10910 and 0x10920. `Power.wakeLocks` is how "the power service sees who holds
 // what", and `Power.revokeWakeLock` is its revocation under thermal or
 // battery policy. The thermal calls (§26.4; decision PW-111) carry a sensor
 // driver's zones and samples to the kernel's zones and give the service the
-// thermal state in force, which it publishes in the power page.
+// thermal state in force, which it publishes in the power page. The polling
+// calls (§10.5 rule 2; decision PW-112) grant and withdraw the dedicated
+// polling CPUs of system services.
 
 /// How one call of the power service ended.
 public enum PowerServiceOutcome: Equatable, Sendable {
@@ -31,6 +34,12 @@ public enum PowerServiceOutcome: Equatable, Sendable {
   case badState
   /// The kernel's zone table is full.
   case outOfMemory
+  /// The CPU a polling grant names is allowed to another process; the value
+  /// is that process's koid.
+  case cpuTaken(UInt64)
+  /// The process a polling grant names already holds another CPU; the value
+  /// is that CPU. One process polls on one CPU.
+  case processHolds(UInt64)
 }
 
 /// Kernel boundary of the power service's calls. The context proves that the
@@ -56,6 +65,12 @@ public protocol PowerServiceContext {
   /// The thermal state in force, as `ThermalStateWord` packs it, and the
   /// Boot-clock time of the evaluation that set it.
   mutating func thermalState(resource: UInt64) -> PowerServiceOutcome
+  /// Allow the system service `process` a dedicated polling CPU (§10.5
+  /// rule 2). `cpu` already fits 32 bits; the decoder checked.
+  mutating func allowPolling(resource: UInt64, process: UInt64, cpu: UInt32)
+    -> PowerServiceOutcome
+  /// Withdraw a process's polling allowance.
+  mutating func withdrawPolling(resource: UInt64, process: UInt64) -> PowerServiceOutcome
 }
 
 /// The first result word of `Power.thermalState`: bits 0 to 7 the state (0
@@ -126,6 +141,8 @@ public struct PowerServiceCalls<C: PowerServiceContext>: CallProvider {
     case TarwinCall.powerRecordThermalSample: 3
     case TarwinCall.powerRemoveThermalZone: 2
     case TarwinCall.powerThermalState: 1
+    case TarwinCall.powerAllowPolling: 3
+    case TarwinCall.powerWithdrawPolling: 2
     default: nil
     }
   }
@@ -146,6 +163,8 @@ public struct PowerServiceCalls<C: PowerServiceContext>: CallProvider {
     case .notFound: error(20)
     case .badState: error(23)
     case .outOfMemory: error(30)
+    case .cpuTaken(let process): error(22, detail: process)
+    case .processHolds(let cpu): error(23, detail: cpu)
     }
   }
 
@@ -182,6 +201,14 @@ public struct PowerServiceCalls<C: PowerServiceContext>: CallProvider {
       return unsafe Self.map(context.removeThermalZone(resource: words[0], zone: words[1]))
     case TarwinCall.powerThermalState:
       return unsafe Self.map(context.thermalState(resource: words[0]))
+    case TarwinCall.powerAllowPolling:
+      guard unsafe words[1] != 0, unsafe words[2] <= UInt64(UInt32.max)
+      else { return Self.error(1) }
+      return unsafe Self.map(
+        context.allowPolling(resource: words[0], process: words[1], cpu: UInt32(words[2])))
+    case TarwinCall.powerWithdrawPolling:
+      guard unsafe words[1] != 0 else { return Self.error(1) }
+      return unsafe Self.map(context.withdrawPolling(resource: words[0], process: words[1]))
     default: break
     }
     guard unsafe words[1] == WakeLockListing.version,
@@ -199,26 +226,31 @@ public struct PowerServiceCalls<C: PowerServiceContext>: CallProvider {
 ///
 ///     PowerServiceCalls(
 ///       context: KernelPowerServiceContext(
-///         calls: calls, space: power, thermal: thermal, resources: resources))
+///         calls: calls, space: power, thermal: thermal, policy: policy,
+///         resources: resources))
 ///
-/// for the call numbers of the banks at 0x10900 and 0x10910.
+/// for the call numbers of the banks at 0x10900, 0x10910 and 0x10920.
 @safe
 public struct KernelPowerServiceContext<M: PowerCallMachine>: PowerServiceContext {
   public var calls: KernelCallContext<M>
   public let space: UnsafePointer<KernelPowerSpace>
   public let thermal: UnsafePointer<KernelThermalSpace>
+  public let policy: UnsafePointer<KernelPowerPolicySpace>
   public let resources: UnsafePointer<ResourceDirectory>
 
-  /// `space`, `thermal` and `resources` are pinned kernel storage that
-  /// outlives the call; `space` is built over the object space `calls` uses.
+  /// `space`, `thermal`, `policy` and `resources` are pinned kernel storage
+  /// that outlives the call; `space` is built over the object space `calls`
+  /// uses.
   // Invariant: The caller's promise above, taken once.
   public init(
     calls: KernelCallContext<M>, space: UnsafePointer<KernelPowerSpace>,
-    thermal: UnsafePointer<KernelThermalSpace>, resources: UnsafePointer<ResourceDirectory>
+    thermal: UnsafePointer<KernelThermalSpace>, policy: UnsafePointer<KernelPowerPolicySpace>,
+    resources: UnsafePointer<ResourceDirectory>
   ) {
     self.calls = calls
     unsafe self.space = space
     unsafe self.thermal = thermal
+    unsafe self.policy = policy
     unsafe self.resources = resources
   }
 
@@ -360,5 +392,74 @@ public struct KernelPowerServiceContext<M: PowerCallMachine>: PowerServiceContex
     if let refused = refusal(resource) { return refused }
     let state = unsafe thermal.pointee.inForce
     return .done(first: ThermalStateWord.pack(state.evaluation), second: state.evaluatedAt)
+  }
+
+  /// What `refusal` decided, with the authority the proof makes when it
+  /// admits the call: the operations of the `Power` resource's policy take
+  /// one (PW-112). The authority is an empty proof value; the validation
+  /// that makes it is exactly `refusal`'s.
+  // Invariant: As for `refusal`.
+  private mutating func provenAuthority(_ name: UInt64) -> (
+    authority: PowerAuthority?, refusal: PowerServiceOutcome?
+  ) {
+    let resources = unsafe self.resources
+    let typed = unsafe calls.withObject(named: name, need: 0) { header in
+      unsafe header.pointee.kind == TarwinKind.resource
+    }
+    switch typed {
+    case .invalidHandle: return (nil, .invalidHandle)
+    case .wrongType, .value(false): return (nil, .wrongType)
+    case .accessDenied: return (nil, .accessDenied)
+    case .value(true): break
+    }
+    var authority: PowerAuthority? = nil
+    let proven = unsafe calls.withObject(named: name, need: TarwinRights.inspect) { header in
+      if unsafe header.pointee.kind == TarwinKind.resource {
+        authority = unsafe PowerAuthority(resource: header.pointee, directory: resources.pointee)
+      }
+      return authority != nil
+    }
+    switch proven {
+    case .value(true): return (authority, nil)
+    case .invalidHandle: return (nil, .invalidHandle)
+    case .wrongType: return (nil, .wrongType)
+    case .accessDenied, .value(false): return (nil, .accessDenied)
+    }
+  }
+
+  /// §10.5 rule 2: a dedicated polling CPU is a system service's. The
+  /// machine answers what the process is; an application is refused
+  /// whatever the power service asks. A grant the policy newly makes is
+  /// effectuated in the polling directory under the same hold of the
+  /// power-policy lock, and a repeated grant of the same pair is the
+  /// success it already was.
+  // Invariant: `policy` is the pinned policy space.
+  public mutating func allowPolling(resource: UInt64, process: UInt64, cpu: UInt32)
+    -> PowerServiceOutcome
+  {
+    let (authority, refused) = provenAuthority(resource)
+    if let refused { return refused }
+    guard let authority else { return .accessDenied }
+    let machine = calls.machine
+    let allowance = unsafe policy.pointee.allowPolling(
+      authority, machine: machine, process: process,
+      isSystemService: machine.powerSystemService(process: process), cpu: cpu)
+    switch allowance {
+    case .allowed, .unchanged: return .done(first: 0, second: 0)
+    case .invalid: return .invalidArgument
+    case .notSystemService: return .accessDenied
+    case .cpuTaken(let holder): return .cpuTaken(holder)
+    case .processHolds(let held): return .processHolds(UInt64(held))
+    }
+  }
+
+  // Invariant: `policy` is the pinned policy space.
+  public mutating func withdrawPolling(resource: UInt64, process: UInt64) -> PowerServiceOutcome {
+    let (authority, refused) = provenAuthority(resource)
+    if let refused { return refused }
+    guard let authority else { return .accessDenied }
+    let withdrawn = unsafe policy.pointee.withdrawPolling(
+      authority, machine: calls.machine, process: process)
+    return withdrawn == nil ? .notFound : .done(first: 0, second: 0)
   }
 }

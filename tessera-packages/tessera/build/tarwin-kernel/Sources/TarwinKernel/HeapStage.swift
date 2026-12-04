@@ -295,6 +295,15 @@ func kernelRelease(_ object: UnsafeMutableRawPointer) { endLifetime(.release, ob
 @inline(__always)
 func kernelWeakRelease(_ token: UnsafeMutableRawPointer) { endLifetime(.weakRelease, token) }
 
+/// Quarantine advances made since boot. Each one settled, on every
+/// processor, the withdrawals made before it.
+func kernelHeapQuarantineAdvances() -> UInt64 {
+  let token = archMaskInterrupts()
+  let advances = kernelHeapHome()?.pointee.advances ?? 0
+  archRestoreInterrupts(token)
+  return advances
+}
+
 /// The quarantine's owner thread. Never returns.
 func heapQuarantineThread() -> Never {
   while true {

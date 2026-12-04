@@ -26,8 +26,10 @@ let package = Package(
       name: "TarwinPowerKernel",
       dependencies: [
         .product(name: "TarwinPower", package: "tarwin-power"),
+        .product(name: "TarwinPowerPolicy", package: "tarwin-power"),
         .product(name: "TarwinIoCompletion", package: "tarwin-device"),
         .product(name: "TarwinIPC", package: "TarwinIPC"),
+        .product(name: "TarwinIPCObservers", package: "TarwinIPC"),
         .product(name: "TarwinABI", package: "TarwinSyscall"),
         .product(name: "TarwinSyscall", package: "TarwinSyscall"),
         .product(name: "TarwinCallKernel", package: "TarwinProviders"),
@@ -41,6 +43,7 @@ let package = Package(
       dependencies: [
         "TarwinPowerKernel",
         .product(name: "TarwinPower", package: "tarwin-power"),
+        .product(name: "TarwinPowerPolicy", package: "tarwin-power"),
         .product(name: "TarwinIoCompletion", package: "tarwin-device"),
         .product(name: "TarwinIPC", package: "TarwinIPC"),
         .product(name: "TarwinABI", package: "TarwinSyscall"),

@@ -1201,6 +1201,8 @@
 
 #else
 
+  import GuestSuite
+
   func deviceRestartCases() -> [GuestCase] { [] }
 
 #endif

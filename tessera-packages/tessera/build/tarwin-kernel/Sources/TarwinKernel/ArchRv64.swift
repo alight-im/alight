@@ -114,6 +114,7 @@
   }
 
   // A stopped processor: interrupts masked, waiting. Nothing wakes it.
+  @_semantics("tarwin.context.any")
   @inline(never)
   func archHalt() -> Never {
     _ = rv64MaskInterrupts()
@@ -328,6 +329,17 @@
       .reschedule, mappedFileAddress: memory.pointee.processors.interruptFiles[index])
   }
 
+  /// Make processor `index` run what its remote-call queue holds: the
+  /// remote-call interrupt (§18.3), one write to its interrupt file.
+  func archRequestRemoteCall(_ index: Int) -> Bool {
+    guard let record = bootRecord(),
+      let memory = UnsafeMutablePointer<KernelMemory>(bitPattern: UInt(record.pointee.memory)),
+      index >= 0, index < memory.pointee.processors.count
+    else { return false }
+    return rvSendKernelIPI(
+      .remoteCall, mappedFileAddress: memory.pointee.processors.interruptFiles[index])
+  }
+
   /// Program the comparator in units of `time`; nil disarms it. A
   /// comparator above the counter also withdraws a pending timer interrupt.
   func archSetTimer(_ counter: UInt64?) -> Bool {
@@ -341,6 +353,7 @@
   func archRestoreInterrupts(_ token: UInt64) { rv64RestoreInterrupts(token) }
   func archUnmaskInterrupts() { rv64UnmaskInterrupts() }
   func archWaitForInterrupt() { rv64WaitForInterrupt() }
+  @_semantics("tarwin.context.any")
   func archRequestThreadWork() { rv64RequestThreadWork() }
   func archTakeThreadWork() -> Bool { rv64TakeThreadWork() }
 
@@ -575,7 +588,7 @@
   }
 
   /// The interrupt sources this composition enables are, on every hart,
-  /// the supervisor timer and the interrupt file's reschedule and stop
+  /// the supervisor timer and the interrupt file's reschedule, remote-call and stop
   /// requests; no user thread exists, so every other trap is a kernel fault.
   /// Classify it the way the architecture package defines and resume only
   /// an expected copy fault.
@@ -618,7 +631,9 @@
           tarwinPanicStop(2, UnsafeRawPointer(bitPattern: UInt(frameBase)))
         case .reschedule:
           rescheduleInterrupt(number: UInt64(identity))
-        case .remoteCall, nil:
+        case .remoteCall:
+          remoteCallInterrupt(number: UInt64(identity))
+        case nil:
           guard let words = UnsafeRawPointer(bitPattern: UInt(frameBase)) else { archHalt() }
           panicOnKernelFault(
             frame: words, pc: frame.loadWord(Rv64TrapLayout.sepc), address: UInt64(identity),
@@ -683,6 +698,7 @@
     return 0
   }
 
+  @_semantics("tarwin.context.any")
   func archCounter() -> UInt64 { rv64TimeCounter() }
 
   /// The SBI system-reset extension: a warm reboot.
@@ -696,14 +712,17 @@
   /// changed in place by the memory package's rv64 port (Tarwin §14.4).
   typealias ArchLargeRange = RvKernelLargeRange
 
-  /// Removes cached translations of kernel addresses on every hart the
-  /// composition runs: the one that calls. Secondary harts join here.
+  /// Removes cached translations of kernel addresses on every hart that
+  /// runs kernel threads: a fence acts on the hart that executes it, so
+  /// each runs the request, the others through a remote call (§18.3). The
+  /// heap calls this from its quarantine thread, outside its lock.
   private let largeRangeCarrier: KernelRangeCarrier.Run = { _, start, end in
-    guard let fence = rvKernelRangeShootdown(start: start, end: end, sv57: false, svinval: false)
+    guard var fence = rvKernelRangeShootdown(start: start, end: end, sv57: false, svinval: false)
     else { return false }
-    let token = archMaskInterrupts()
-    _ = rv64InvalidateLocally(fence)
-    archRestoreInterrupts(token)
+    withUnsafePointer(to: &fence) { request in
+      runOnEveryProcessor(
+        .invalidateTranslations, argument: UInt64(UInt(bitPattern: request)))
+    }
     return true
   }
 
