@@ -68,6 +68,13 @@ private func probeHitIs(_ actual: ProbeHitResult, _ expected: ProbeHitResult) ->
     #expect(!effectAllowed(.tracepoint, effect))
     #expect(!effectAllowed(.scheduler, effect))
   }
+  // Filters read their declared lookup maps but do not mutate maps or rings.
+  #expect(effectAllowed(.packet, .mapRead))
+  #expect(effectAllowed(.endpoint, .mapRead))
+  #expect(!effectAllowed(.packet, .mapAccess))
+  #expect(!effectAllowed(.endpoint, .mapAccess))
+  #expect(!effectAllowed(.packet, .ringWrite))
+  #expect(!effectAllowed(.endpoint, .ringWrite))
   // Endpoint filters pass or drop but never redirect or rewrite.
   #expect(effectAllowed(.endpoint, .pass))
   #expect(effectAllowed(.endpoint, .drop))

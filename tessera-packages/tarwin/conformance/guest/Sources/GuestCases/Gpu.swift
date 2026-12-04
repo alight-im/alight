@@ -1850,7 +1850,7 @@ private func presentationDeadline(_ context: inout CaseContext) {
   }
 }
 
-// MARK: - device.ember-paravirtual-gpu
+// MARK: - device.kmetal-paravirtual-gpu
 
 private func pixel(_ memory: UnsafeMutableRawBufferPointer, _ index: Int) -> UInt32 {
   UInt32(memory[index &* 4]) | UInt32(memory[index &* 4 &+ 1]) << 8
@@ -2307,6 +2307,6 @@ public func gpuCases() -> [GuestCase] {
     GuestCase("gpu.address-spaces") { context in addressSpaces(&context) },
     GuestCase("gpu.user-mode-queues") { context in userModeQueues(&context) },
     GuestCase("gpu.presentation-deadline") { context in presentationDeadline(&context) },
-    GuestCase("device.ember-paravirtual-gpu") { context in kmetalOnParavirtualGpu(&context) },
+    GuestCase("device.kmetal-paravirtual-gpu") { context in kmetalOnParavirtualGpu(&context) },
   ]
 }

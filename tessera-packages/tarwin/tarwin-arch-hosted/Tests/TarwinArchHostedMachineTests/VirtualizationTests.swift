@@ -316,6 +316,39 @@ final class VirtualizationTests: XCTestCase {
     XCTAssertGreaterThan(try XCTUnwrap(guest.cpu.register(1)), 0)
   }
 
+  func testARequestedExitIsLatchedForTheNextRunAndConsumedOnce() throws {
+    let guest = try makeGuest([.hypercall(3)])
+    guest.cpu.requestExit()
+    guest.cpu.requestExit()
+    guest.machine.run(cpu: 0) {
+      XCTAssertEqual(guest.unit.enter(guest.cpu, space: guest.space, identifier: 1), .canceled)
+      XCTAssertEqual(guest.cpu.instructionCount, 0, "nothing ran")
+      XCTAssertEqual(guest.unit.enter(guest.cpu, space: guest.space, identifier: 1), .hypercall(3))
+    }
+  }
+
+  func testRequestExitEndsARunWithoutAHostInterrupt() throws {
+    let guest = try makeGuest([.add(register: 1, value: 1), .branch(to: codeAddress)], cpus: 2)
+    let interrupted = Flag()
+    let canceled = Flag()
+    guest.machine.setInterruptHandler { _ in interrupted.set() }
+    let thread = try XCTUnwrap(
+      guest.machine.start(cpu: 1) {
+        if guest.unit.enter(guest.cpu, space: guest.space, identifier: 1) == .canceled {
+          canceled.set()
+        }
+        guest.machine.restoreInterrupts(0)
+      })
+    guest.machine.run(cpu: 0) {
+      while !guest.cpu.isInGuest, !canceled.isSet { hostedSpinPause() }
+      guest.cpu.requestExit()
+    }
+    thread.join()
+    XCTAssertTrue(canceled.isSet)
+    XCTAssertFalse(interrupted.isSet, "the request itself is no physical interrupt")
+    XCTAssertFalse(guest.cpu.isInGuest)
+  }
+
   func testTheGuestTakesListRegisterInterruptsOnlyWhileUnmasked() throws {
     let handler = codeAddress + 8 * size
     let guest = try makeGuest([

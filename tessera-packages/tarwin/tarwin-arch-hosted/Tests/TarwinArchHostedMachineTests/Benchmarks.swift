@@ -1255,6 +1255,31 @@ final class HostedMachineBenchmarks: XCTestCase {
       large: try measure(cpus: HostedMachine.maximumCPUCount))
   }
 
+  /// Section 23.3: a latched exit request and the canceled entry it
+  /// produces, on one CPU and on the largest machine.
+  func testGuestExitRequestDoesNotGrowWithMachineSize() throws {
+    func measure(cpus: Int) throws -> Double {
+      let machine = try XCTUnwrap(HostedMachine(cpuCount: cpus))
+      let unit = try XCTUnwrap(HostedVirtualizationUnit(machine: machine))
+      let space = unit.makeSpace()
+      let guest = HostedGuestCPU()
+      return machine.run(cpu: cpus - 1) {
+        var canceled = 0
+        var operations = 0
+        let roundTrip = nanosPerOperation(50_000) {
+          operations += 1
+          guest.requestExit()
+          if unit.enter(guest, space: space, identifier: 1) == .canceled { canceled += 1 }
+        }
+        XCTAssertEqual(canceled, operations)
+        return roundTrip
+      }!
+    }
+    assertFlat(
+      "guest exit request+canceled entry", small: try measure(cpus: 1),
+      large: try measure(cpus: HostedMachine.maximumCPUCount))
+  }
+
   /// Section 23.6: a confidential guest's instructions, page repair and
   /// attestation, and a guest hypervisor's register accesses, at one
   /// private page on one CPU and at thousands on the largest machine.

@@ -7,8 +7,9 @@ import Foundation
 //   tarwin-boot-e2e kernel-entry <architecture> <configuration> <outcome> [<ledger>] [--record]
 //   tarwin-boot-e2e tarboot <architecture> <configuration> <build outcome> <console capture|-> <kernel stage> [<ledger>] [--record]
 //   tarwin-boot-e2e tarboot-state <console capture>
+//   tarwin-boot-e2e ledger-check <ledger> <architecture>:<configuration>...
 //   tarwin-boot-e2e staged-kernel <architecture> <configuration> <build outcome> <kernel stage> <exceptions> [<ledger>] [--record]
-//   tarwin-boot-e2e kernel-probe <architecture> <configuration> <build outcome> <preempt|panic|observe|guard> <kernel stage> <previous panic word> <panic tails word> <exceptions> [<ledger>] [--record]
+//   tarwin-boot-e2e kernel-probe <architecture> <configuration> <build outcome> <preempt|panic|observe|guard|shootdown> <kernel stage> <previous panic word> <panic tails word> <exceptions> [<ledger>] [--record]
 //   tarwin-boot-e2e kernel-stage <monitor socket> <scratch file> <ram base> <ram bytes> [--quit]
 //   tarwin-boot-e2e counter <monitor socket>
 //   tarwin-boot-e2e end-machine <monitor socket>
@@ -87,6 +88,35 @@ func settle(_ result: ChainResult, for key: BoundaryLedger.Key, ledger path: Str
 
 func split(_ arguments: [String]) -> (positional: [String], record: Bool) {
   (arguments.filter { $0 != "--record" }, arguments.contains("--record"))
+}
+
+/// Fail fast when the ledger does not record every boot a run is about to
+/// make. `run.sh` passes its selected architecture/configuration pairs; a
+/// missing entry is a harness inconsistency, not a boot verdict.
+func ledgerCheck(_ arguments: [String]) -> Never {
+  guard arguments.count >= 2, let bytes = FileManager.default.contents(atPath: arguments[0])
+  else { fail("usage: ledger-check <ledger> <architecture>:<configuration>...") }
+  let ledger: BoundaryLedger
+  do { ledger = try BoundaryLedger(text: String(decoding: bytes, as: UTF8.self)) } catch {
+    fail("malformed ledger " + arguments[0] + ": \(error)")
+  }
+  var keys: [BoundaryLedger.Key] = []
+  for argument in arguments.dropFirst() {
+    let parts = argument.split(separator: ":", omittingEmptySubsequences: false)
+    guard parts.count == 2, let architecture = Architecture(rawValue: String(parts[0])),
+      !parts[1].isEmpty
+    else { fail("usage: ledger-check <ledger> <architecture>:<configuration>...") }
+    keys.append(.init(architecture: architecture, configuration: String(parts[1])))
+  }
+  let missing = ledger.missing(keys)
+  guard missing.isEmpty else {
+    for key in missing {
+      print("unrecorded boot: " + key.architecture.rawValue + " " + key.configuration)
+    }
+    exit(1)
+  }
+  print("every selected boot is recorded")
+  exit(0)
 }
 
 func evaluate(_ arguments: [String]) -> Never {
@@ -324,11 +354,12 @@ case "evaluate": evaluate(Array(arguments.dropFirst()))
 case "kernel-entry": kernelEntry(Array(arguments.dropFirst()))
 case "tarboot": tarboot(Array(arguments.dropFirst()))
 case "tarboot-state": tarbootState(Array(arguments.dropFirst()))
+case "ledger-check": ledgerCheck(Array(arguments.dropFirst()))
 case "staged-kernel": stagedKernel(Array(arguments.dropFirst()))
 case "kernel-probe": kernelProbe(Array(arguments.dropFirst()))
 case "kernel-stage": kernelStage(Array(arguments.dropFirst()))
 case "counter": programCounter(Array(arguments.dropFirst()))
 case "end-machine": endMachine(Array(arguments.dropFirst()))
 case "benchmark": benchmark(Array(arguments.dropFirst()))
-default: fail("usage: tarwin-boot-e2e evaluate|kernel-entry|tarboot|tarboot-state|staged-kernel|kernel-probe|kernel-stage|counter|end-machine|benchmark …")
+default: fail("usage: tarwin-boot-e2e evaluate|kernel-entry|tarboot|tarboot-state|ledger-check|staged-kernel|kernel-probe|kernel-stage|counter|end-machine|benchmark …")
 }
