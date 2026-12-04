@@ -129,7 +129,13 @@ struct CodeImageFixture: @unchecked Sendable {
     note(2, signature)
     note(3, Array("[]".utf8))
     note(4, [26, 11, 1, 26, 11, 1, 26, 11, 1])
-    note(5, [0])
+    // The target the image was compiled for: the base AArch64 profile, its
+    // features sorted, vectors fixed at scale one.
+    func field(_ name: String) -> [UInt8] { [UInt8(name.utf8.count), 0] + Array(name.utf8) }
+    let features =
+      "crc lse lse2 rdm rcpc rcpc2 jscvt fcma dotprod frintts flagm flagm2 sb ssbs bti pauth fp16"
+      .split(separator: " ").map(String.init).sorted()
+    note(5, field("aarch64.base") + [UInt8(features.count), 0] + features.flatMap(field) + [1, 1])
     note(7, framework ? [1, 1] : [0, 0])
     let noteBytes = notePosition - noteStart
     program(noteProgram, 4, 4, UInt64(noteStart), 0, UInt64(noteBytes))

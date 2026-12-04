@@ -104,6 +104,13 @@ final class Runner: NSObject, VZVirtualMachineDelegate {
     // virtio-vsock — the channel a guest agent (Run Command, drain, IMDS
     // hand-off) eventually speaks.
     config.socketDevices = [VZVirtioSocketDeviceConfiguration()]
+    // The folders the guest was granted: one virtio-fs device each.
+    config.directorySharingDevices = spec.shares.map { share in
+      let device = VZVirtioFileSystemDeviceConfiguration(tag: share.tag)
+      device.share = VZSingleDirectoryShare(
+        directory: VZSharedDirectory(url: share.directory, readOnly: !share.writable))
+      return device
+    }
 
     try config.validate()
     return config

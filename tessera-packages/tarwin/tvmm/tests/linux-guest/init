@@ -174,6 +174,44 @@ if /bin/busybox grep -q tvmm.sockets /proc/cmdline; then
   read -t 120 line
   $b poweroff -f
 fi
+if /bin/busybox grep -q tvmm.folders /proc/cmdline; then
+  # The folder test (tests/TVMMTests/LinuxFolders.swift): the guest mounts
+  # a folder it may change and one it may only read, and reads, writes,
+  # renames, links and removes beneath them; the host looks at what the
+  # folders hold afterwards.
+  b=/bin/busybox
+  [ -f /modules/virtiofs.ko ] && $b insmod /modules/virtiofs.ko
+  $b mkdir -p /rw /ro
+  $b mount -t virtiofs shared /rw && echo "tvmm-guest-mounted:"
+  $b mount -t virtiofs kept /ro
+  echo "tvmm-guest-read:$($b cat /rw/from-host):"
+  echo "tvmm-guest-sum:$($b md5sum < /rw/big | $b cut -d' ' -f1):"
+  echo "tvmm-guest-owner:$($b stat -c %u:%g /rw/from-host):"
+  $b mkdir /rw/made
+  echo guest-wrote > /rw/made/file
+  $b dd if=/rw/big of=/rw/made/copy bs=1M 2>/dev/null
+  $b mv /rw/made/file /rw/made/renamed
+  $b rm /rw/gone
+  $b rmdir /rw/empty
+  $b ln -s renamed /rw/made/link
+  $b ln /rw/made/renamed /rw/made/hard
+  $b chmod 600 /rw/made/renamed
+  : > /rw/emptied
+  echo more >> /rw/from-host
+  echo "tvmm-guest-through:$($b cat /rw/made/link):"
+  echo "tvmm-guest-list:$($b ls /rw/many | $b wc -l):"
+  # Links the host put in the folder lead the guest nowhere on the host.
+  echo "tvmm-guest-outside:$($b cat /rw/absolute /rw/relative/secret /rw/relative 2>/dev/null):"
+  echo "tvmm-guest-target:$($b readlink /rw/absolute):"
+  echo "tvmm-guest-kept:$($b cat /ro/from-host):"
+  echo new > /ro/new 2>/dev/null || echo "tvmm-guest-refused-new:"
+  echo more >> /ro/from-host 2>/dev/null || echo "tvmm-guest-refused-write:"
+  $b rm /ro/from-host 2>/dev/null || echo "tvmm-guest-refused-remove:"
+  $b df /rw >/dev/null && echo "tvmm-guest-space:"
+  $b sync
+  $b umount /rw && $b umount /ro && echo "tvmm-guest-unmounted:"
+  $b poweroff -f
+fi
 queues=$(/bin/busybox sed -n 's/.*tvmm.netqueues=\([0-9]*\).*/\1/p' /proc/cmdline)
 if [ -n "$queues" ]; then
   # The multi-queue test (tests/TVMMTests/LinuxNetwork.swift): the guest

@@ -2697,12 +2697,25 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     page index and export index built once (`ImageCatalogBuild.swift`),
     and judged again only after the revocation list, trust store,
     developer mode or day changed (tests and scale `ImageCatalogTests`).
+    The installer's `ProcessImageProvider` over the catalog is
+    `CatalogImageProvider`
+    (`loader-memory/Sources/TarwinLoaderMemory/CatalogImageProvider.swift`,
+    LD-145): it opens the module in the catalog, judges and builds a
+    not yet judged image outside the catalog's lock, waits for another
+    load's judgement, pins what the process needs in one block, and
+    draws the image's base among the free positions of the image window
+    with the kernel's random words (section 13.9); a refusal or a
+    shortage leaves nothing pinned, and a shortage records nothing
+    against the image (tests `CatalogImageProviderTests`, scale
+    `CatalogImageProviderBenchmarks`).
     **Gap:**
-    nothing implements its `ProcessImageProvider` outside tests: no
-    kernel composition asks the catalog, runs the judgement and draws
-    the image's placement, so the hosted loader still loads the group its caller
+    no kernel image conforms to `ImageLoadKernel`, through which the
+    provider gets the catalog's lock, pinned memory, random words, the
+    judgement against the trust state and the binder, so the hosted
+    loader still loads the group its caller
     hands it (`Loader.swift:159`, `loadGroup`) and resolves through a
-    closure.
+    closure; the provider is generic and the loader-memory embedded
+    check compiles it without specializing it.
     `planEagerImageLoadOrder` (`ImageDependencyPlan.swift:80`), which
     orders a group known in advance, has no caller.
     The binding itself is `ImageModuleTable` (`ImageModuleTable.swift`,
@@ -11347,6 +11360,46 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     both names from what they fail on
     (`conformance/fuzz/tests/TvmmFuzzTests/TvmmFsFuzzTests.swift:7`).
     The section stays Partial.
+
+- At 9111 (VM-058), §24.3 "virtio-fs | Host folders the user granted
+  through the picker, with DAX windows", narrowed: the KVM-hosted
+  machine has a virtio-fs device for each folder of its configuration
+  (`tvmm/Sources/TVMMLinux/HostMachine.swift`, `folders`; `tvmm run
+  --share <tag>=<dir>` and `--share-ro`, `TVMMHost/RunSpec.swift`),
+  served by tvmm's own folder service
+  (`tvmm/Sources/TVMM/FolderService.swift`) over the host directory
+  (`TVMMLinux/FolderGrant.swift`). A Linux guest mounts a folder it may
+  change and one it may only read, reads three megabytes and 1500
+  directory entries, writes, renames, links, truncates and removes, is
+  refused every change of the read-only one, and is led nowhere on the
+  host by links out of the folder (`linuxGuestMountsHostFolders`,
+  `tests/TVMMTests/LinuxFolders.swift`; run here on KVM with the
+  6.8 kernel's `virtiofs.ko`). The service's rules are in
+  `tests/TVMMTests/FolderService.swift` (with its scale benchmark) and
+  the host volume's in `LinuxFolders.swift`.
+  - The two gaps of the entry of 7724 just above are closed in the
+    device: INIT advertises 120 pages and as many bytes, and the largest
+    WRITE and READ so advertised are taken
+    (`virtioFsTakesTheLargestRequestsItAdvertises`,
+    `tests/TVMMTests/FileSystem.swift`). The fuzz harness still lists
+    both as known findings (`conformance/fuzz/README.md:82`, `:83`).
+  - Found by the guest test: the transport refused an INIT whose
+    payload is not 16 bytes, and every Linux driver since FUSE 7.36
+    sends 64, so no current Linux guest could have mounted the device.
+    It now reads the first sixteen. The fuzz reference still holds the
+    old rule (`conformance/fuzz/Sources/TvmmFuzz/FsReference.swift:169`,
+    `init-shape`) and will report the device's acceptance as a
+    difference until it follows.
+  - **Gap, DAX windows:** the device model has the window
+    (`VirtioFS(daxWindowSize:)`), the machine constructs the device
+    without one: nothing maps a file's pages into the guest.
+  - **Gap, snapshots:** a machine with a folder is not snapshotted (the
+    device has no stopped state; `tvmm run` refuses the two together).
+  - **Gap, "the picker":** the folder comes from `tvmm run`'s argument;
+    no picker grant (§31) reaches tvmm. The hosted macOS backend passes
+    the same folders to Virtualization.framework
+    (`tvmm/Sources/tvmm-cli/VZRunner.swift`; not built here).
+  The section stays Partial.
 
 - At 7912. The entry VM-055 wrote in "§24.2 Memory" above (the change
   of 7857) was read against its sources and stands:

@@ -371,6 +371,18 @@ public struct ImageCatalog: ~Copyable {
     }
   }
 
+  /// The judge could not finish the work `open` handed out with `hold`
+  /// (it had no memory to build the image's shared state in): the image is
+  /// unjudged again, so the next load judges it, and the hold is given
+  /// back. Nothing is recorded against the image.
+  public mutating func abandon(_ hold: ImageCatalogHold) -> ImageCatalogClose {
+    guard held(hold), records[hold.slot].state == .judging else { return .invalid }
+    records[hold.slot].state = .unjudged
+    records[hold.slot].image = nil
+    records[hold.slot].entitlements = 0
+    return close(hold)
+  }
+
   /// Give an open back.
   public mutating func close(_ hold: ImageCatalogHold) -> ImageCatalogClose {
     guard held(hold) else { return .invalid }

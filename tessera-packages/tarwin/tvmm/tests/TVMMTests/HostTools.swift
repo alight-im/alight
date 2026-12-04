@@ -51,6 +51,32 @@ func runTakesATesseraGuestByItsBootSet() throws {
 }
 
 @Test
+func runTakesFoldersByTagAndRefusesWhatIsNotOne() throws {
+  let base = ["run", "--instance", "i", "--vcpus", "2", "--memory-mib", "512", "--dir", "/d",
+    "--kernel", "/k"]
+  guard case .run(let plain) = try parseCommandLine(base),
+    case .run(let shared) = try parseCommandLine(
+      base + ["--share", "work=/shared/w", "--share-ro", "media=/srv/a=b"])
+  else { Issue.record("expected run"); return }
+  #expect(plain.shares.isEmpty)
+  #expect(
+    shared.shares == [
+      RunSpec.Share(tag: "work", directory: URL(fileURLWithPath: "/shared/w"), writable: true),
+      RunSpec.Share(tag: "media", directory: URL(fileURLWithPath: "/srv/a=b"), writable: false),
+    ])
+  // No tag, no folder, a tag longer than the device holds, one tag for
+  // two folders, and a folder on a machine that takes snapshots.
+  for extra in [
+    ["--share"], ["--share", "/shared/w"], ["--share", "=/shared/w"], ["--share", "work="],
+    ["--share", String(repeating: "t", count: 37) + "=/w"],
+    ["--share", "work=/a", "--share-ro", "work=/b"],
+    ["--share", "work=/a", "--snapshots", "/s"],
+  ] {
+    #expect(throws: UsageError.self) { try parseCommandLine(base + extra) }
+  }
+}
+
+@Test
 func runTakesASnapshotDirectoryAndASnapshotToStartFrom() throws {
   let base = ["run", "--instance", "i", "--vcpus", "2", "--memory-mib", "512", "--dir", "/d",
     "--kernel", "/k"]

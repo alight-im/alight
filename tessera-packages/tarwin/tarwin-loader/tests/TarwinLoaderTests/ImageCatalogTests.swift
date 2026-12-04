@@ -183,6 +183,43 @@ final class ImageCatalogTests: XCTestCase {
     XCTAssertTrue(catalog.validate())
   }
 
+  func testAnAbandonedJudgementRecordsNothingAndTheNextLoadJudges() throws {
+    let fixture = try CatalogFixture(capacity: 2, buckets: 2)
+    var catalog = try fixture.catalog()
+    _ = catalog.insert(name: fixture.name("Kit"), file: UnsafeRawBufferPointer(fixture.file))
+    guard case .judge(let hold, _) = open(&catalog, "Kit") else { return XCTFail() }
+    guard case .closed = catalog.abandon(hold) else { return XCTFail("nothing was built yet") }
+    // The hold is spent, and nothing is held against the image.
+    guard case .invalid = catalog.abandon(hold) else { return XCTFail("abandoned twice") }
+    guard case .invalid = catalog.close(hold) else { return XCTFail("closed after abandoning") }
+    guard case .judge(let again, let work) = open(&catalog, "Kit") else {
+      return XCTFail("the next load must judge")
+    }
+    XCTAssertNil(work.built)
+    guard case .ready(let ready, _) = catalog.settle(again, fixture.admitted(4)) else {
+      return XCTFail()
+    }
+    // A settled image is not abandoned: its hold stays an open of it.
+    guard case .invalid = catalog.abandon(ready) else { return XCTFail("abandoned an answer") }
+
+    // A judgement abandoned in a later epoch leaves what the processes
+    // still running the image share, for the load after it.
+    catalog.advanceEpoch()
+    guard case .judge(let rejudge, let kept) = open(&catalog, "Kit"), kept.built?.token == 4 else {
+      return XCTFail("an image of an earlier epoch is judged again with its built state")
+    }
+    guard case .closed = catalog.abandon(rejudge) else { return XCTFail("still open elsewhere") }
+    guard case .judge(let third, let last) = open(&catalog, "Kit") else { return XCTFail() }
+    XCTAssertEqual(last.built?.token, 4)
+    guard case .ready(let final, _) = catalog.settle(third, fixture.admitted(4)) else {
+      return XCTFail()
+    }
+    _ = catalog.close(final)
+    _ = catalog.close(ready)
+    XCTAssertEqual(catalog.idleCount, 1)
+    XCTAssertTrue(catalog.validate())
+  }
+
   func testReclaimTakesTheLongestUnusedImageAndNeverAnOpenOne() throws {
     let fixture = try CatalogFixture(capacity: 4, buckets: 2)
     var catalog = try fixture.catalog()

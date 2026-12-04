@@ -227,7 +227,14 @@ public struct VirtioFS {
 
   public static let queueLimit = 64
   public static let fuseMinorMaximum: UInt32 = 34
-  public static let maximumWrite = DeviceIoLimit.bytes
+  /// The most pages one request carries, and so the most bytes one WRITE
+  /// or READ holds. A driver gives each page a descriptor of its own beside
+  /// the request's headers, and the device takes chains of at most 128
+  /// descriptors and frames of at most `DeviceIoLimit.bytes`: what INIT
+  /// advertises is a size whose largest request, headers included, the
+  /// device takes.
+  public static let maximumPages: UInt64 = 120
+  public static let maximumWrite = maximumPages * 4096
 
   public init?(
     queueSize: UInt16, requestQueues: Int, vectors: UInt16, tag: [UInt8],
@@ -396,7 +403,7 @@ public struct VirtioFS {
     byteOrder.append16(48, to: &payload)
     byteOrder.append32(UInt32(maximumWrite), to: &payload)
     byteOrder.append32(1, to: &payload)
-    byteOrder.append16(UInt16(maximumWrite / 4096), to: &payload)
+    byteOrder.append16(UInt16(maximumPages), to: &payload)
     byteOrder.append16(daxNegotiated ? daxAlignment! : 0, to: &payload)
     for _ in 0..<8 { byteOrder.append32(0, to: &payload) }
     return (payload, daxNegotiated ? daxAlignment : nil)
@@ -504,7 +511,9 @@ public struct VirtioFS {
 
       guard writableTotal >= 16 else { return .invalid }
       if opcode == 26 {
-        guard payload.count == 16 else { return .invalid }
+        // A driver of a later minor sends a longer INIT (7.36 made it 64
+        // bytes): what 7.34 reads of it is its first sixteen.
+        guard payload.count >= 16 else { return .invalid }
         let major = order.load32(payload, 0)
         let minor = order.load32(payload, 4)
         // This compositional profile implements protocol 7.34 exactly. It
