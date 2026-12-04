@@ -154,7 +154,8 @@ private func tarwinRoot() -> URL {
     let text = try String(contentsOf: root.appendingPathComponent(path), encoding: .utf8)
     let invokesLLDB = text.contains("TARWIN_LLDB") || text.contains("lldb")
     let invokesTimeout = text.split(separator: "\n").contains { line in
-      !line.hasPrefix("#") && (line.hasPrefix("timeout ") || line.contains(" timeout "))
+      !line.hasPrefix("#")
+        && (line.contains("run-plan.sh") || line.hasPrefix("timeout ") || line.contains(" timeout "))
     }
     #expect(invokesLLDB == entry.requirements.contains(.lldb), Comment(rawValue: entry.id))
     #expect(invokesTimeout == entry.requirements.contains(.timeout), Comment(rawValue: entry.id))

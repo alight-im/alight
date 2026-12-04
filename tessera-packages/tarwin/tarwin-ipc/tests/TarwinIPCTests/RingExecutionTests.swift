@@ -491,12 +491,15 @@ extension RingExecutionTests {
     let observerSlots = UnsafeMutableBufferPointer<ObserverSlot>.allocate(
       capacity: SignalRegistry.observerSlotsPerObject)
     let entries = UnsafeMutableBufferPointer<SignalRegistry.Entry>.allocate(capacity: 1)
-    let observerStorage = UnsafeMutableBufferPointer<SignalObservers>.allocate(capacity: 1)
+    let observerStorage = UnsafeMutableBufferPointer<SignalObserverStorage>.allocate(capacity: 1)
     let timerSlots = UnsafeMutableBufferPointer<TimerSlot>.allocate(capacity: 1)
     let portSlots = UnsafeMutableBufferPointer<PortSlot>.allocate(capacity: 4)
     objectStorage.initialize(
       to: ObjectHeader(source: ids, ownerJob: 1, kind: TarwinKind.event, maximumRights: 129)!)
     entries.initialize(repeating: SignalRegistry.Entry())
+    for index in observerStorage.indices {
+      (observerStorage.baseAddress! + index).initialize(to: SignalObserverStorage())
+    }
     observerSlots.initialize(repeating: ObserverSlot())
     timerSlots.initialize(repeating: TimerSlot())
     portSlots.initialize(repeating: PortSlot())
@@ -543,6 +546,7 @@ extension RingExecutionTests {
     observerSlots.deallocate()
     entries.deinitialize()
     entries.deallocate()
+    observerStorage.deinitialize()
     observerStorage.deallocate()
     timerSlots.deinitialize()
     timerSlots.deallocate()

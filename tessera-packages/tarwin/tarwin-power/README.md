@@ -553,9 +553,11 @@ The thermal calls (§26.4, bank `0x10910`, PW-111) are over
 `KernelThermalSpace`, the kernel's owner of the `ThermalZones` table and of
 the thermal state in force. The kernel makes one at boot from pinned
 storage and the machine's `MachineForm`, registers firmware's zones through
-`withZones`, and calls `evaluate(now:)` from its thermal poll: the answer
-goes to the cluster governors and stays in the space as the state in force.
-`processExited(_:)` removes the zones of a process that exited.
+`withZones`, and calls `evaluateAndApply(now:machine:)` from its thermal
+poll: the answer stays in the space as the state in force and the machine's
+`powerApplyThermalState` refreshes every serialized cluster governor with
+that same value before the poll returns. `processExited(_:)` removes the
+zones of a process that exited.
 
 - `Power.registerThermalZone(power, role, fair, serious, critical,
   staleAfter)`: a sensor driver's zone, owned by the calling process. Role
