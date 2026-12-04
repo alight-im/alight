@@ -215,10 +215,18 @@ final class FirmwareTests: XCTestCase {
     XCTAssertEqual(resources.uid, 7)
     XCTAssertEqual(resources.event, 0x17)
     XCTAssertEqual(resources.path, "\\_SB.EC0")
+    XCTAssertEqual(resources.namespacePath, "\\_SB_.EC0_")
     let mapped = try XCTUnwrap(
       ECBootResources(table: bootTable(command: (0, 0xfed0_0004), data: (0, 0xfed0_0000))))
     XCTAssertEqual(mapped.command, .memory(0xfed0_0004))
     XCTAssertEqual(mapped.data, .memory(0xfed0_0000))
+    // Access size zero is the legacy undefined spelling of the same byte
+    // access an eight-bit register already requires.
+    var undefinedAccess = bootTable()
+    undefinedAccess[39] = 0
+    undefinedAccess[9] = 0
+    undefinedAccess[9] = 0 &- undefinedAccess.reduce(0, &+)
+    XCTAssertNotNil(ECBootResources(table: undefinedAccess))
   }
 
   func testABrokenBootResourcesTableIsRefused() {
@@ -230,6 +238,19 @@ final class FirmwareTests: XCTestCase {
     XCTAssertNil(ECBootResources(table: checksum))
     XCTAssertNil(ECBootResources(table: bootTable(command: (1, 0x1_0000))))
     XCTAssertNil(ECBootResources(table: bootTable(data: (2, 0x62))))
+    XCTAssertNil(ECBootResources(table: bootTable(command: (1, 0x66), data: (1, 0x66))))
+    func resealed(_ table: inout [UInt8]) {
+      table[9] = 0
+      table[9] = 0 &- table.reduce(0, &+)
+    }
+    var wide = good
+    wide[37] = 16
+    resealed(&wide)
+    XCTAssertNil(ECBootResources(table: wide))
+    var grouped = good
+    grouped[39] = 2
+    resealed(&grouped)
+    XCTAssertNil(ECBootResources(table: grouped))
     XCTAssertNil(ECBootResources(table: bootTable(name: Array("\\_SB.EC0".utf8))))
     XCTAssertNil(ECBootResources(table: bootTable(name: [0])))
     XCTAssertNil(ECBootResources(table: bootTable(name: [0x01, 0x80, 0])))
@@ -250,6 +271,62 @@ final class FirmwareTests: XCTestCase {
       noisy[9] = 0 &- noisy.reduce(0, &+)
       _ = ECBootResources(table: noisy)
     }
+  }
+
+  /// Firmware can use the ECDT owner before the driver exists, while the
+  /// table's unpadded namespace string is canonicalized to the interpreter's
+  /// four-character names. Finishing the boot owner closes even a stale
+  /// attachment before the real driver takes the same controller.
+  func testBootControllerServesFirmwareBeforeTheDriverAndHandsOff() async throws {
+    let model = SimulatedEmbeddedController()
+    let resources = try XCTUnwrap(ECBootResources(table: bootTable()))
+    let boot = try ECBootController(resources: resources, ports: model, delay: model)
+    let host = ECRegionHost()
+    host.attachBootController(boot)
+    let platform = try ACPIPlatform.make(
+      definitionBlocks: [Laptop.definitionBlock], host: host
+    ).get()
+    model[0] = 1
+    // No `_REG` has run and no driver has started, yet the lid method can
+    // use the region through the bounded boot owner.
+    XCTAssertEqual(try platform.namespace.evaluate(Laptop.lid + "._LID").get(), .integer(1))
+    model.raise(0x10)
+    XCTAssertEqual(try boot.takeQueries().get(), [0x10])
+    _ = try boot.finish().get()
+    switch boot.read(offset: 0, count: 1) {
+    case .failure(.deviceRemoved): break
+    case let other: XCTFail("boot endpoint stayed usable after handoff: \(other)")
+    }
+    XCTAssertNil(host.read(space: 3, region: Laptop.controller + ".ERAM", address: 0, bytes: 1))
+
+    // The real driver starts only after early ownership ended, then serves
+    // the same controller without a byte of the two owners interleaving.
+    let bench = Bench(model: model)
+    try await bench.start()
+    host.attach(Laptop.controller, try bench.endpoint)
+    XCTAssertNil(platform.connectEmbeddedController(Laptop.controller).error)
+    model[0] = 0
+    XCTAssertEqual(try platform.namespace.evaluate(Laptop.lid + "._LID").get(), .integer(0))
+    XCTAssertEqual(model.findings, [])
+  }
+
+  /// The same byte protocol runs over memory-mapped ECDT registers through
+  /// one-byte ordered MMIO accesses.
+  func testBootControllerUsesMemoryMappedRegisters() throws {
+    let model = SimulatedEmbeddedController()
+    let resources = try XCTUnwrap(
+      ECBootResources(table: bootTable(command: (0, 0xfed0_0004), data: (0, 0xfed0_0000))))
+    let memory = ECModelMemoryRegisters(model: model)
+    let data = try XCTUnwrap(ECMemoryRegisterBackend(registers: memory, offset: 0))
+    let command = try XCTUnwrap(ECMemoryRegisterBackend(registers: memory, offset: 4))
+    XCTAssertNil(ECMemoryRegisterBackend(registers: memory, offset: 8))
+    let boot = try ECBootController(
+      resources: resources, data: data, command: command, delay: model)
+    model[9] = 0xa5
+    XCTAssertEqual(try boot.read(offset: 9, count: 1).get(), [0xa5])
+    _ = try boot.write(offset: 9, bytes: [0x5a]).get()
+    XCTAssertEqual(model[9], 0x5a)
+    XCTAssertEqual(model.findings, [])
   }
 
   /// Benchmark: serving an event costs the same after any number of them.

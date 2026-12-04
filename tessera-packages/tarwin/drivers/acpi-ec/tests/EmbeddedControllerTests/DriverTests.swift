@@ -21,6 +21,21 @@ final class DriverTests: XCTestCase {
     XCTAssertEqual(bench.model.findings, [])
   }
 
+  func testStartingOnMemoryMappedRegistersRegistersTheSameFamily() async throws {
+    let bench = Bench()
+    let memory = ECModelMemoryRegisters(model: bench.model)
+    let data = try XCTUnwrap(ECMemoryRegisterBackend(registers: memory, offset: 0))
+    let command = try XCTUnwrap(ECMemoryRegisterBackend(registers: memory, offset: 4))
+    bench.environment.registerBlock = ECRegisterBlock(data: data, command: command)
+    bench.model[0x12] = 0x43
+    try await bench.start()
+    let endpoint = try bench.endpoint
+    XCTAssertEqual(try endpoint.read(offset: 0x12, count: 1).get(), [0x43])
+    try endpoint.write(offset: 0x13, bytes: [7]).get()
+    XCTAssertEqual(bench.model[0x13], 7)
+    XCTAssertEqual(bench.model.findings, [])
+  }
+
   func testOnlyAnEmbeddedControllerIsDriven() async throws {
     let driver = EmbeddedControllerDriver(
       environment: Environment(model: SimulatedEmbeddedController()), port: 5, key: 1)

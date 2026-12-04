@@ -12,10 +12,11 @@ public let embeddedControlSpace: UInt8 = 3
 
 /// An `AMLHost` that serves `EmbeddedControl` regions from embedded
 /// controllers and passes everything else on. A region belongs to the
-/// controller in whose scope firmware declares it. The namespace is loaded
-/// and enumerated before any driver runs, so controllers are attached
-/// afterwards, each when its driver has started; until then, and again once
-/// detached, its regions refuse every access.
+/// controller in whose scope firmware declares it. A controller firmware
+/// needs before enumeration can be attached as its bounded ECDT owner; the
+/// driver endpoint replaces that owner only after the early endpoint has
+/// been finished. With no attached owner, and again once detached, a region
+/// refuses every access.
 public final class ECRegionHost: AMLHost {
   private let inner: any AMLHost
   /// Controllers by namespace path, longest path first.
@@ -31,6 +32,14 @@ public final class ECRegionHost: AMLHost {
   }
 
   public func detach(_ path: String) { controllers.removeAll { $0.path == path } }
+
+  /// Serves the regions of the controller an ECDT names from its early
+  /// endpoint. The table's string is canonicalized (`\_SB.EC0` names the
+  /// namespace object `\_SB_.EC0_`). The caller finishes `boot` before the
+  /// real driver starts; after that this stale attachment fails closed.
+  public func attachBootController(_ boot: ECBootController) {
+    attach(boot.resources.namespacePath, boot)
+  }
 
   private func controller(of region: String) -> (any EmbeddedControllerEndpoint)? {
     controllers.first { region.hasPrefix($0.path + ".") }?.endpoint
@@ -78,53 +87,6 @@ public final class ECRegionHost: AMLHost {
   }
   public func transact(_ transaction: AMLTransaction, buffer: inout [UInt8]) -> Bool {
     inner.transact(transaction, buffer: &buffer)
-  }
-}
-
-/// The Embedded Controller Boot Resources Table (`ECDT`): where the
-/// controller is, for firmware that uses it before the namespace has been
-/// enumerated.
-public struct ECBootResources: Equatable, Sendable {
-  public enum Register: Equatable, Sendable {
-    case port(UInt16)
-    case memory(UInt64)
-  }
-  public let command: Register
-  public let data: Register
-  public let uid: UInt32
-  /// The general-purpose event the controller raises.
-  public let event: UInt8
-  /// The controller's device in the namespace.
-  public let path: String
-
-  /// Nil when the table is not a well-formed ECDT.
-  public init?(table: [UInt8]) {
-    guard table.count >= 66, Array(table[0..<4]) == Array("ECDT".utf8) else { return nil }
-    let length = Int(table[4]) | Int(table[5]) << 8 | Int(table[6]) << 16 | Int(table[7]) << 24
-    guard length >= 66, length <= table.count,
-      table[0..<length].reduce(UInt8(0), &+) == 0
-    else { return nil }
-    func register(at offset: Int) -> Register? {
-      var address: UInt64 = 0
-      for index in 0..<8 { address |= UInt64(table[offset + 4 + index]) << UInt64(index * 8) }
-      switch table[offset] {
-      case 0: return .memory(address)
-      case 1: return address <= 0xffff ? .port(UInt16(address)) : nil
-      default: return nil
-      }
-    }
-    guard let command = register(at: 36), let data = register(at: 48) else { return nil }
-    self.command = command
-    self.data = data
-    uid = UInt32(table[60]) | UInt32(table[61]) << 8 | UInt32(table[62]) << 16
-      | UInt32(table[63]) << 24
-    event = table[64]
-    // The name is a null-terminated string; one that is not ends the table.
-    let name = table[65..<length]
-    guard let end = name.firstIndex(of: 0), end > name.startIndex,
-      name[..<end].allSatisfy({ $0 >= 0x20 && $0 < 0x7f })
-    else { return nil }
-    path = String(decoding: name[..<end], as: UTF8.self)
   }
 }
 
