@@ -143,6 +143,10 @@ public enum BoundaryReason: String, CaseIterable, Sendable, Comparable {
   /// tails did not hold its log entries ending in the cause and records of
   /// both trace classes (sections 28.1, 28.2 and 28.4).
   case panicTailsUnrecovered = "panic-tails-unrecovered"
+  /// The shootdown probe finished the composition's stages, and memory of
+  /// the heap's large range was not read on every processor through the
+  /// remote-call mechanism before it was freed (section 18.3).
+  case crossProcessorUnobserved = "cross-processor-unobserved"
   /// The kernel published a stage this harness does not know.
   case kernelStageUnknown = "kernel-stage-unknown"
   /// Everything the booted image implements passed; nothing in the tree

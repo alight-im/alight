@@ -14,8 +14,9 @@
 #   each step. x64 also boots QEMU's Secure Boot capable firmware build with
 #   no keys enrolled (configuration `secure-capable`).
 # - Configurations `staged-kernel`, `preempt-probe`, `panic-probe`,
-#   `observe-probe` and `guard-probe`: the kernel the tree composes
-#   (`compose-kernel.sh`) and its four conformance variants, entered directly as tarboot hands a kernel over. `soc-chain`,
+#   `observe-probe`, `guard-probe` and `shootdown-probe`: the kernel the
+#   tree composes (`compose-kernel.sh`) and its five conformance variants,
+#   entered directly as tarboot hands a kernel over. `soc-chain`,
 #   `tarboot-uefi` and `secure-uefi` boot the composed kernel through tarboot.
 # - Configuration `signed-w0`: the same boot set goes through tarboot's
 #   kernel-entering diagnostic image (`tarboot/tests/FirmwareProbe`), which
@@ -274,10 +275,14 @@ staged_kernel() {
 # the panic record read by the boot after it, sections 28.1, 28.2 and 28.4)
 # or the guard probe (`guard-probe`: one write to the byte after a large
 # allocation, which only a fault in its guard page turns into the panic
-# record the boot after the reset finds, section 14.4).
+# record the boot after the reset finds, section 14.4) or the shootdown
+# probe (`shootdown-probe`: memory of the heap's large range read on every
+# processor through a remote call, freed, then read again, which only the
+# withdrawal of its cached translations turns into the fault whose record
+# the boot after the reset finds, section 18.3).
 # The variant is the same kernel packages around another composition,
 # composed here; the verdict on what the kernel published is the evaluator's.
-kernel_probe() {  # <architecture> <preempt|panic|observe|guard>
+kernel_probe() {  # <architecture> <preempt|panic|observe|guard|shootdown>
     local arch=$1 probe=$2 configuration=$2-probe variant=$2 mode=$2 built line stage=none previous=unreadable tails=unreadable exceptions=0
     [[ $probe == panic ]] && variant=probe
     echo "$arch $configuration: composing the kernel's $probe probe"
@@ -539,6 +544,7 @@ for arch in "${architectures[@]}"; do
             kernel_probe aarch64 panic
             kernel_probe aarch64 observe
             kernel_probe aarch64 guard
+            kernel_probe aarch64 shootdown
             if kernel_boot_set aarch64 soc-chain tarboot-uefi secure-uefi; then
                 soc_chain aarch64
                 tarboot_uefi aarch64 tarboot-uefi
@@ -566,6 +572,7 @@ for arch in "${architectures[@]}"; do
             kernel_probe x64 panic
             kernel_probe x64 observe
             kernel_probe x64 guard
+            kernel_probe x64 shootdown
             # tarboot has no raw payload for x64 (section 6.2's SoC chain is
             # aarch64 and rv64); its UEFI application is the x64 chain.
             if kernel_boot_set x64 tarboot-uefi secure-uefi; then
@@ -582,6 +589,7 @@ for arch in "${architectures[@]}"; do
             kernel_probe rv64 panic
             kernel_probe rv64 observe
             kernel_probe rv64 guard
+            kernel_probe rv64 shootdown
             if kernel_boot_set rv64 soc-chain tarboot-uefi secure-uefi; then
                 soc_chain rv64
                 tarboot_uefi rv64 tarboot-uefi

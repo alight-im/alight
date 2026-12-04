@@ -32,6 +32,9 @@ final class ModelTrainServer: TrainConnection {
   var excess = 0
   /// Send the body in chunked transfer coding.
   var chunked = false
+  /// When set, the complete length announced in `Content-Range`; text that
+  /// does not parse as one makes the response malformed.
+  var contentRangeTotal: String?
   /// Refuse connections.
   var down = false
   /// Field names in lower case, with padding around values.
@@ -146,7 +149,8 @@ final class ModelTrainServer: TrainConnection {
         let from = first + rangeShift
         let to = min(last + rangeShift + excess, object.count - 1)
         body = Array(object[from...to])
-        head = "HTTP/1.1 206 Partial Content\r\n" + field("Content-Range", "bytes \(from)-\(to)/\(object.count)")
+        let total = contentRangeTotal ?? "\(object.count)"
+        head = "HTTP/1.1 206 Partial Content\r\n" + field("Content-Range", "bytes \(from)-\(to)/\(total)")
       }
       if chunked {
         head += field("Transfer-Encoding", "chunked")
@@ -448,6 +452,22 @@ final class HttpSource {
     for source in [first, second, third] {
       #expect(source.read(.bootSet, at: 16, count: 64) == Array(fixture.bootSet[16..<80]))
     }
+  }
+
+  @Test func aContentRangeWhoseLengthDoesNotEndTheFieldIsMalformed() {
+    let fixture = makeFixture()
+    for total in ["1", "79x", "", "*x"] {
+      let server = ModelTrainServer(fixture)
+      server.contentRangeTotal = total
+      let http = HttpSource(server, slot: fixture.decoded.slot)
+      #expect(http.read(.bootSet, at: 16, count: 64) == nil)
+      #expect(http.source!.lastFailure == .malformedResponse)
+    }
+    // An unknown complete length is valid HTTP; the exact range still is.
+    let unknown = ModelTrainServer(fixture)
+    unknown.contentRangeTotal = "*"
+    let http = HttpSource(unknown, slot: fixture.decoded.slot)
+    #expect(http.read(.bootSet, at: 16, count: 64) == Array(fixture.bootSet[16..<80]))
   }
 
   @Test func aResponseHeadThatDoesNotFitTheScratchMemoryIsRefusedNotOverrun() {

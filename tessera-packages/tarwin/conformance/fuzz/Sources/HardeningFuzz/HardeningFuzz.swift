@@ -15,6 +15,8 @@ import TarwinSecurity
 ///   3  a user copy with arbitrary ranges, failing primitives and a copy
 ///      attempted from inside the copy
 ///   4  a machine's per-CPU hardening evidence offered as complete
+///   5  executable-memory provenance, speculative-index and mitigation
+///      policy, or stack-guard installation from untrusted parameters
 ///
 /// The oracle reads each page-table word the way the processor does
 /// (`PageTableOracle.swift`) and judges what it grants against what the
@@ -34,6 +36,9 @@ public enum HardeningFuzz: FuzzTarget {
     "rights-widened", "code-state-written-unvalidated", "described-mapping-breaks-invariant",
     "copied-outside-range", "copy-outside-window", "access-left-open", "nested-copy-ran",
     "gate-stuck-busy", "valid-copy-refused", "boot-complete-without-protection",
+    "executable-admission-differs", "protection-change-differs", "speculative-index-differs",
+    "mitigation-decision-differs", "predictor-barrier-differs", "sibling-decision-differs",
+    "stack-guard-differs", "stack-guard-store-wrong",
   ]
 
   public static func seeds() -> [[UInt8]] {
@@ -177,17 +182,55 @@ public enum HardeningFuzz: FuzzTarget {
     }
     out.append(boot(0, [(every & ~(1 << 30), every & ~(1 << 5)), (every, every)]))
     out.append(boot(1, [(every, every), (every & ~(1 << 11), every)]))
+
+    // Producer authority, speculative policy and stack-guard installation.
+    // Four parameter bytes followed by three 64-bit words; each subcase
+    // interprets them as `policy` documents below.
+    func policy(_ kind: UInt8, _ one: UInt8, _ two: UInt8, _ three: UInt8, _ four: UInt8,
+      _ x: UInt64, _ y: UInt64, _ z: UInt64
+    ) -> [UInt8] {
+      var writer = FuzzWriter()
+      writer.u8(5)
+      writer.u8(kind)
+      writer.u8(one)
+      writer.u8(two)
+      writer.u8(three)
+      writer.u8(four)
+      writer.u64(x)
+      writer.u64(y)
+      writer.u64(z)
+      return writer.bytes
+    }
+    // Executable initial mappings: signed image through the loader is valid;
+    // the same rights on ordinary memory are not.
+    out.append(policy(0, 1, 0, 0, 6, 0, 0, 0))
+    out.append(policy(0, 0, 3, 0, 6, 0, 0, 0))
+    // Protection changes: dropping execute is valid; adding it is not.
+    out.append(policy(0, 1, 0, 6, 4, 0, 0, 0))
+    out.append(policy(0, 1, 0, 4, 6, 0, 0, 0))
+    // Speculative policy: full active mitigations, missing core scheduling,
+    // an in-range index and an out-of-range one.
+    out.append(policy(1, 1, 1, 0, 0, 0xff, 1, 0xff))
+    out.append(policy(1, 1, 1, 0, 0, 0xff, 1, 0x7f))
+    out.append(policy(1, 0, 0, 0, 0, 0, 8, 0))
+    out.append(policy(1, 0, 0, 0, 0, 8, 8, 0))
+    // Guard installation: nil entropy, all-zero non-string bits, a valid draw,
+    // and a second installation attempt.
+    out.append(policy(2, 1, 0, 0, 0, UInt64(1) << 63, 0, 0))
+    out.append(policy(2, 2, 0, 0, 0, 0xff, 0x100, 0))
+    out.append(policy(2, 1, 1, 0, 0, 0x100, 0, 0))
     return out
   }
 
   public static func evaluate(_ input: [UInt8]) -> FuzzEvaluation {
     var bytes = FuzzBytes(input)
-    switch bytes.u8() % 5 {
+    switch bytes.u8() % 6 {
     case 0: return pageTableEntry(&bytes)
     case 1: return gateSequence(&bytes)
     case 2: return protectedUpdate(&bytes)
     case 3: return userCopy(&bytes)
-    default: return bootHardening(&bytes)
+    case 4: return bootHardening(&bytes)
+    default: return policy(&bytes)
     }
   }
 
@@ -621,6 +664,173 @@ public enum HardeningFuzz: FuzzTarget {
     }
     // User code never runs on a machine where one CPU lacks one protection.
     evaluation.require(!(complete && missing), "boot-complete-without-protection")
+    return evaluation
+  }
+
+  // MARK: Producer, speculative and guard policy
+
+  private static func rights(_ bits: UInt8) -> MappingRights {
+    MappingRights(writable: bits & 1 != 0, executable: bits & 2 != 0, user: bits & 4 != 0)
+  }
+
+  private static func producer(_ index: UInt8) -> UserExecutableMappingSource {
+    switch index % 4 {
+    case 0: return .kernelLoaderAuthenticatedImage
+    case 1: return .compileServiceSealedObject
+    case 2: return .hypervisorGuestMemory
+    default: return .ordinaryMemory
+    }
+  }
+
+  /// Section 7.4 and the mapping-invariant table of section 25.2, restated
+  /// independently of the kernel policy functions under test.
+  private static func profileMappingAllowed(_ role: PageRole, _ wanted: MappingRights) -> Bool {
+    if wanted.writable && wanted.executable { return false }
+    switch roleIndex(role) {
+    case 0: return !wanted.executable
+    case 1, 2: return !wanted.writable && (!wanted.executable || wanted.user)
+    case 3: return !wanted.user && !wanted.writable
+    case 4: return !wanted.user && !wanted.executable
+    case 5, 6: return !wanted.user && !wanted.executable && !wanted.writable
+    case 7, 8: return !wanted.executable
+    default: return false
+    }
+  }
+
+  private static func profileProducerPermitted(
+    _ source: UserExecutableMappingSource, role: PageRole
+  ) -> Bool {
+    switch source {
+    case .kernelLoaderAuthenticatedImage: return roleIndex(role) == 1
+    case .compileServiceSealedObject: return roleIndex(role) == 2
+    case .hypervisorGuestMemory, .ordinaryMemory: return false
+    }
+  }
+
+  private static func policy(_ bytes: inout FuzzBytes) -> FuzzEvaluation {
+    let kind = bytes.u8() % 3
+    let one = bytes.u8()
+    let two = bytes.u8()
+    let three = bytes.u8()
+    let four = bytes.u8()
+    let x = bytes.u64()
+    let y = bytes.u64()
+    let z = bytes.u64()
+    switch kind {
+    case 0: return executablePolicy(one, two, three, four)
+    case 1: return speculativePolicy(one, two, x, y, z)
+    default: return stackGuardPolicy(one, two, x, y, z)
+    }
+  }
+
+  private static func executablePolicy(
+    _ roleByte: UInt8, _ sourceByte: UInt8, _ currentBits: UInt8, _ requestedBits: UInt8
+  ) -> FuzzEvaluation {
+    let role = roles[Int(roleByte) % roles.count]
+    let source = producer(sourceByte)
+    let current = rights(currentBits)
+    let requested = rights(requestedBits)
+    let actualInitial = userExecutableMappingAllowed(role: role, wanted: requested, source: source)
+    let expectedInitial =
+      requested.user && requested.executable && !requested.writable
+      && profileMappingAllowed(role, requested) && profileProducerPermitted(source, role: role)
+    let actualChange = userMappingProtectionChangeAllowed(
+      role: role, current: current, requested: requested, source: source)
+    let expectedChange =
+      current.user && requested.user && profileMappingAllowed(role, current)
+      && profileMappingAllowed(role, requested)
+      && (!requested.executable || current.executable)
+      && !(current.executable && requested.writable)
+      && (!requested.executable || profileProducerPermitted(source, role: role))
+
+    var evaluation = FuzzEvaluation(outcome: "policy:executable")
+    evaluation.edge("policy:exec:role:\(roleIndex(role)):source:\(sourceByte % 4)")
+    evaluation.edge("policy:exec:rights:\(currentBits & 7):\(requestedBits & 7)")
+    evaluation.edge("policy:exec:initial:\(actualInitial):change:\(actualChange)")
+    evaluation.require(actualInitial == expectedInitial, "executable-admission-differs")
+    evaluation.require(actualChange == expectedChange, "protection-change-differs")
+    return evaluation
+  }
+
+  private static func speculativePolicy(
+    _ architectureByte: UInt8, _ flags: UInt8, _ x: UInt64, _ y: UInt64, _ z: UInt64
+  ) -> FuzzEvaluation {
+    let architecture = architectures[Int(architectureByte) % architectures.count]
+    let required = SpeculativeMitigations(rawValue: x)
+    let active = SpeculativeMitigations(rawValue: z)
+    let vulnerable = flags & 1 != 0
+    let model = CpuSecurityModel(
+      architecture: architecture, required: required, vulnerableToSiblingLeak: vulnerable)
+    let actualComplete = mitigationsComplete(model, active: active)
+    var needed = x | SpeculativeMitigations.userIndexMasking.rawValue
+    if vulnerable { needed |= SpeculativeMitigations.coreScheduling.rawValue }
+    let expectedComplete = z & needed == needed
+    let sameJob = flags & 2 != 0
+    let actualBarrier = processSwitchNeedsPredictorBarrier(sameJob: sameJob, model: model)
+    let expectedBarrier = !sameJob && x & SpeculativeMitigations.processPredictorBarrier.rawValue != 0
+    let firstJob: UInt64? = flags & 4 != 0 ? UInt64(truncatingIfNeeded: y >> 8) : nil
+    let secondJob: UInt64? = flags & 8 != 0 ? UInt64(truncatingIfNeeded: z >> 8) : nil
+    let actualSibling = siblingPairAllowed(model: model, firstJob: firstJob, secondJob: secondJob)
+    let expectedSibling =
+      !vulnerable || firstJob == nil || secondJob == nil || firstJob == secondJob
+    let index = UInt(truncatingIfNeeded: x)
+    let bound = UInt(truncatingIfNeeded: y)
+    let actualIndex = speculationSafeIndex(index, bound: bound)
+    let expectedIndex = index < bound ? index : 0
+
+    var evaluation = FuzzEvaluation(outcome: "policy:speculative")
+    evaluation.edge("policy:spec:arch:\(Int(architectureByte) % architectures.count):vulnerable:\(vulnerable)")
+    evaluation.edge("policy:spec:complete:\(actualComplete):barrier:\(actualBarrier):sibling:\(actualSibling)")
+    evaluation.edge("policy:spec:index:\(index < bound)")
+    evaluation.require(actualComplete == expectedComplete, "mitigation-decision-differs")
+    evaluation.require(actualBarrier == expectedBarrier, "predictor-barrier-differs")
+    evaluation.require(actualSibling == expectedSibling, "sibling-decision-differs")
+    evaluation.require(actualIndex == expectedIndex, "speculative-index-differs")
+    return evaluation
+  }
+
+  private static func stackGuardPolicy(
+    _ attemptByte: UInt8, _ preinstalledByte: UInt8, _ x: UInt64, _ y: UInt64, _ z: UInt64
+  ) -> FuzzEvaluation {
+    let attempts = Int(attemptByte % 4)
+    let preinstalled = preinstalledByte & 1 != 0
+    let entropyWords = [x, y, z]
+    var installation = StackGuardInstallation()
+    if preinstalled {
+      _ = installation.install(attempts: 1, drawEntropy: { 0x100 }, store: { _ in })
+    }
+    var drawIndex = 0
+    var stores: [UInt64] = []
+    let actual = installation.install(
+      attempts: attempts,
+      drawEntropy: {
+        let bits = entropyWords[min(drawIndex, entropyWords.count - 1)]
+        drawIndex += 1
+        return bits & (UInt64(1) << 63) != 0 ? nil : bits
+      },
+      store: { stores.append($0) })
+
+    var expectedSuccess = false
+    var expectedStores: [UInt64] = []
+    if !preinstalled && attempts > 0 {
+      for index in 0..<attempts {
+        let bits = entropyWords[min(index, entropyWords.count - 1)]
+        if bits & (UInt64(1) << 63) != 0 { break }
+        let value = bits & ~UInt64(0xff)
+        if value != 0 {
+          expectedSuccess = true
+          expectedStores = [value]
+          break
+        }
+      }
+    }
+    var evaluation = FuzzEvaluation(outcome: "policy:guard")
+    evaluation.edge("policy:guard:attempts:\(attempts):preinstalled:\(preinstalled):success:\(actual)")
+    evaluation.edge("policy:guard:draws:\(min(drawIndex, 4)):stores:\(stores.count)")
+    evaluation.require(
+      actual == expectedSuccess && installation.installed == (preinstalled || expectedSuccess),
+      "stack-guard-differs")
+    evaluation.require(stores == expectedStores, "stack-guard-store-wrong")
     return evaluation
   }
 }

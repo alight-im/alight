@@ -214,4 +214,6 @@ let syscallCallDefinitions: [SyscallCallDefinition] = [
   SyscallCallDefinition(symbol: "powerThermalState", number: 67859),
   SyscallCallDefinition(symbol: "powerAllowPolling", number: 67872),
   SyscallCallDefinition(symbol: "powerWithdrawPolling", number: 67873),
+  SyscallCallDefinition(symbol: "powerSetFrequencyCeiling", number: 67888),
+  SyscallCallDefinition(symbol: "deviceRootCreateSlot", number: 68096),
 ]

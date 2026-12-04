@@ -63,8 +63,8 @@ For each architecture `run.sh`:
    harness knows the stages by name, so a kernel that gains a stage and
    renumbers the later ones is still read correctly, and a stage the harness
    has no name for is reported as `kernel-stage-unknown`, never taken for
-   another. The composition's four conformance variants are composed and
-   entered the same way (`compose-kernel.sh <arch> … preempt|probe|observe|guard`,
+   another. The composition's five conformance variants are composed and
+   entered the same way (`compose-kernel.sh <arch> … preempt|probe|observe|guard|shootdown`,
    the same kernel packages around another composition):
    - `preempt-probe`: two kernel threads that never yield, each waiting to
      see the other make progress. The kernel publishes the `preempted` stage
@@ -83,6 +83,12 @@ For each architecture `run.sh`:
      last byte written and then the byte after it, which lies in the
      allocation's guard page. Only a fault at that write leaves the panic
      record the boot after the reset finds (section 14.4).
+   - `shootdown-probe`: memory of the heap's large range written on the boot
+     processor and read on every other processor, each reached by a remote
+     call. The kernel publishes the `crossProcessor` stage, frees the memory,
+     then has the other processors read it again. Only withdrawing the page
+     from every processor's cached translations makes that read the fault
+     whose record the boot after the reset finds (section 18.3).
 7. **Boots the composed kernel through tarboot**, through each image tarboot
    has: the raw payload on aarch64 and rv64, the UEFI application on all
    three. `assemble-kernel-boot-set.sh` signs the composed kernel
@@ -259,8 +265,8 @@ not complete). One that stops earlier names the stage it stopped at
 `kernel-stopped-at-scheduled-stage`, `kernel-stopped-at-heap-stage`).
 
 **The kernel's conformance compositions (`preempt-probe`, `panic-probe`,
-`observe-probe`, `guard-probe`):**
-each is the composed kernel built in one of its four probe variants and
+`observe-probe`, `guard-probe`, `shootdown-probe`):**
+each is the composed kernel built in one of its five probe variants and
 entered directly, as `staged-kernel` is, so it is placed where the
 composition stops (`kernel-bootstrap`, before `kernel-core`) and never
 further. What it adds is the reason. `preempt-probe` reports `chain-ends`
@@ -278,19 +284,24 @@ of both trace classes; `panic-tails-unrecovered` when only the tails are
 missing, and the other probes' reasons for the steps before. `guard-probe`
 reports `chain-ends` as `panic-probe` does, by the same two observations: a
 write past the allocation that did not fault is `probe-fault-not-taken`.
-A probe that stops before the composition's last stage names the stage it
-stopped at, as `staged-kernel` does. On aarch64 all four probes pass
-(`chain-ends`, `kernel-composition-partial`): the timer preempts both
-threads, and the kernel faults, is reset, finds its panic record, reads
-its log and both traces in the record's tails and faults in the guard page
-of a large allocation. `boundaries.tsv` holds what each other boot reached.
+`shootdown-probe` reports `chain-ends` only when the kernel published
+`crossProcessor`, took the fault of a processor reading the freed memory
+and recovered its panic record; `cross-processor-unobserved` when the
+remote reads never completed, and the panic probe's reasons for the steps
+after them. A probe that stops before the composition's last stage names
+the stage it stopped at, as `staged-kernel` does. `boundaries.tsv` holds
+what each boot reached.
 
 On x64 the composition builds too, partial as on aarch64 (TarwinNet left
 out), and the kernel entered directly publishes `virtual` and
 never `established`, with no exception taken: reached `kernel-entry`, stopped
 before `kernel-bootstrap` (`kernel-stopped-at-virtual-stage`,
-`kernel-composition-partial`). The four probe variants stop at the same
-stage, so no probe's own reason applies to them.
+`kernel-composition-partial`). The probe variants stop at the same
+stage, so no probe's own reason applies to them, except `shootdown-probe`,
+whose variant does not compile on x64: remote calls are composed for
+aarch64 and rv64 only, so the x64 shootdown boundary is
+`kernel-composition-unbuildable` until that architecture's processor start
+and remote-call mechanism exist.
 
 On rv64 the composition does not build, so every rv64 boot of the composed
 kernel is `kernel-composition-unbuildable`: with TarwinNet left out as on the

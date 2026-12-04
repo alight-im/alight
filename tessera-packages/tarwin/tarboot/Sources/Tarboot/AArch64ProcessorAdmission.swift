@@ -18,7 +18,12 @@ public struct AArch64ProcessorAdmission: Equatable, Sendable {
   public let mandatory: Bool
   /// Optional feature bits use the same first twelve positions as the
   /// kernel architecture package: MTE2, MTE3, GCS, FPAC, EPAN, GICv4.1,
-  /// stage-1 LPA2, stage-2 LPA2, NV2, RME, SVE2 and SME2.
+  /// stage-1 LPA2, stage-2 LPA2, NV2, RME, SVE2 and SME2. Bits 16...25 are
+  /// tarboot's TVISA user-feature evidence: RNG, AES, PMULL, SHA1, SHA2,
+  /// SHA3, SHA512, FHM, BF16 and I8MM. The kernel architecture package does
+  /// not use those bits; they exist so the boot loader can admit the CPU
+  /// targets publication builds (TVISA section 30.2) when every core has
+  /// them.
   public let optionalFeatures: UInt64
 
   public init(mandatory: Bool, optionalFeatures: UInt64) {
@@ -86,6 +91,23 @@ public func admitAArch64ProcessorEvidence(
   let sveVersion = raw.count > 13 ? field(raw, 13, 0) : 0
   if field(raw, 1, 32) == 1 && sveVersion >= 1 { optional |= 1 << 10 }
   if field(raw, 2, 24) == 2 { optional |= 1 << 11 }
+
+  // TVISA user features of the publication targets. These are exact CPU-local
+  // facts; `CpuIntersection` decides whether the machine may use them. The
+  // feature-register encodings are architecturally additive, so only the
+  // encodings Arm assigns to the feature are evidence.
+  if field(raw, 3, 60) == 1 { optional |= 1 << 16 }  // FEAT_RNG
+  let aes = field(raw, 3, 4)
+  if aes == 1 || aes == 2 { optional |= 1 << 17 }  // FEAT_AES
+  if aes == 2 { optional |= 1 << 18 }  // FEAT_PMULL
+  if field(raw, 3, 8) == 1 { optional |= 1 << 19 }  // FEAT_SHA1
+  let sha2 = field(raw, 3, 12)
+  if sha2 == 1 || sha2 == 2 { optional |= 1 << 20 }  // FEAT_SHA256
+  if field(raw, 3, 32) == 1 { optional |= 1 << 21 }  // FEAT_SHA3
+  if sha2 == 2 { optional |= 1 << 22 }  // FEAT_SHA512
+  if field(raw, 3, 48) == 1 { optional |= 1 << 23 }  // FEAT_FHM
+  if field(raw, 4, 44) == 1 { optional |= 1 << 24 }  // FEAT_BF16
+  if field(raw, 4, 52) == 1 { optional |= 1 << 25 }  // FEAT_I8MM
 
   return AArch64ProcessorAdmission(
     mandatory:

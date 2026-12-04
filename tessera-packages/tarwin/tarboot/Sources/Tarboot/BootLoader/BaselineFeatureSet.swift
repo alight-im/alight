@@ -75,3 +75,302 @@ public func writeBaselineCPUFeatureSet(
   }
   return pos
 }
+
+/// tarboot's optional-feature bit positions for TVISA user features decoded
+/// from AArch64 feature registers. Bits 0...15 remain the kernel architecture
+/// package's machine-control feature positions documented by
+/// `AArch64ProcessorAdmission`.
+public enum AArch64BootOptionalFeatureBit {
+  public static let rng: UInt64 = 1 << 16
+  public static let aes: UInt64 = 1 << 17
+  public static let pmull: UInt64 = 1 << 18
+  public static let sha1: UInt64 = 1 << 19
+  public static let sha2: UInt64 = 1 << 20
+  public static let sha3: UInt64 = 1 << 21
+  public static let sha512: UInt64 = 1 << 22
+  public static let fhm: UInt64 = 1 << 23
+  public static let bf16: UInt64 = 1 << 24
+  public static let i8mm: UInt64 = 1 << 25
+}
+
+/// rv64 optional-feature positions whose evidence the boot loader can encode
+/// as TVISA feature names. The other positions of
+/// `RV64ProcessorAdmission.optionalFeatures` are machine-control facts with no
+/// TVISA target feature name.
+public enum RV64BootOptionalFeatureBit {
+  public static let zkr: UInt64 = 1 << 2
+  /// Evidence for the complete feature set `rv64.zvk` adds to `rv64.base`.
+  public static let zvkClosure: UInt64 = 1 << 3
+}
+
+@inline(__always) private func featureBit(_ bits: UInt64, _ bit: UInt64) -> Bool {
+  bits & bit != 0
+}
+
+private func baselineFeatureCount(_ machine: UInt16) -> Int {
+  guard let definition = baselineCPUDefinition(machine) else { return 0 }
+  return Int(definition.count)
+}
+
+private func addFeatureToEncodingShape(
+  _ feature: StaticString, bytes: inout Int, count: inout Int
+) {
+  bytes += 2 + feature.utf8CodeUnitCount
+  count += 1
+}
+
+private func aarch64FeatureEncodingShape(_ bits: UInt64) -> (bytes: Int, count: Int) {
+  var bytes = baselineCPUFeatureSetByteCount(ElfMachine.aarch64)
+  var count = baselineFeatureCount(ElfMachine.aarch64)
+  if featureBit(bits, AArch64BootOptionalFeatureBit.aes) { addFeatureToEncodingShape("aes", bytes: &bytes, count: &count) }
+  if featureBit(bits, AArch64BootOptionalFeatureBit.bf16) { addFeatureToEncodingShape("bf16", bytes: &bytes, count: &count) }
+  if featureBit(bits, AArch64BootOptionalFeatureBit.fhm) { addFeatureToEncodingShape("fhm", bytes: &bytes, count: &count) }
+  if featureBit(bits, 1 << 3) { addFeatureToEncodingShape("fpac", bytes: &bytes, count: &count) }
+  if featureBit(bits, 1 << 2) { addFeatureToEncodingShape("gcs", bytes: &bytes, count: &count) }
+  if featureBit(bits, AArch64BootOptionalFeatureBit.i8mm) { addFeatureToEncodingShape("i8mm", bytes: &bytes, count: &count) }
+  if featureBit(bits, 1 << 0) { addFeatureToEncodingShape("mte", bytes: &bytes, count: &count) }
+  if featureBit(bits, 1 << 1) { addFeatureToEncodingShape("mte3", bytes: &bytes, count: &count) }
+  if featureBit(bits, AArch64BootOptionalFeatureBit.pmull) { addFeatureToEncodingShape("pmull", bytes: &bytes, count: &count) }
+  if featureBit(bits, AArch64BootOptionalFeatureBit.rng) { addFeatureToEncodingShape("rng", bytes: &bytes, count: &count) }
+  if featureBit(bits, AArch64BootOptionalFeatureBit.sha1) { addFeatureToEncodingShape("sha1", bytes: &bytes, count: &count) }
+  if featureBit(bits, AArch64BootOptionalFeatureBit.sha2) { addFeatureToEncodingShape("sha2", bytes: &bytes, count: &count) }
+  if featureBit(bits, AArch64BootOptionalFeatureBit.sha3) { addFeatureToEncodingShape("sha3", bytes: &bytes, count: &count) }
+  if featureBit(bits, AArch64BootOptionalFeatureBit.sha512) { addFeatureToEncodingShape("sha512", bytes: &bytes, count: &count) }
+  if featureBit(bits, 1 << 11) {
+    addFeatureToEncodingShape("sme", bytes: &bytes, count: &count)
+    addFeatureToEncodingShape("sme2", bytes: &bytes, count: &count)
+  }
+  if featureBit(bits, 1 << 10) { addFeatureToEncodingShape("sve2", bytes: &bytes, count: &count) }
+  return (bytes, count)
+}
+
+private func rv64FeatureEncodingShape(_ bits: UInt64) -> (bytes: Int, count: Int) {
+  var bytes = baselineCPUFeatureSetByteCount(ElfMachine.rv64)
+  var count = baselineFeatureCount(ElfMachine.rv64)
+  if featureBit(bits, RV64BootOptionalFeatureBit.zvkClosure) {
+    addFeatureToEncodingShape("zacas", bytes: &bytes, count: &count)
+    addFeatureToEncodingShape("zbc", bytes: &bytes, count: &count)
+    addFeatureToEncodingShape("zfh", bytes: &bytes, count: &count)
+    addFeatureToEncodingShape("zvbc", bytes: &bytes, count: &count)
+    addFeatureToEncodingShape("zvfh", bytes: &bytes, count: &count)
+    addFeatureToEncodingShape("zvkg", bytes: &bytes, count: &count)
+    addFeatureToEncodingShape("zvkned", bytes: &bytes, count: &count)
+    addFeatureToEncodingShape("zvknhb", bytes: &bytes, count: &count)
+  }
+  if featureBit(bits, RV64BootOptionalFeatureBit.zkr) { addFeatureToEncodingShape("zkr", bytes: &bytes, count: &count) }
+  return (bytes, count)
+}
+
+/// Byte count of the canonical trusted CPU-feature encoding for a machine
+/// whose admitted common optional-feature bits are `commonOptionalFeatures`.
+/// Unknown machines have no encoding. Bits this tarboot does not know as
+/// TVISA feature names are simply not encoded: omitting a feature is
+/// conservative evidence and can only refuse, never admit, a target.
+public func admittedCPUFeatureSetByteCount(
+  machine: UInt16, commonOptionalFeatures: UInt64
+) -> Int {
+  switch machine {
+  case ElfMachine.aarch64:
+    return aarch64FeatureEncodingShape(commonOptionalFeatures).bytes
+  case ElfMachine.rv64:
+    return rv64FeatureEncodingShape(commonOptionalFeatures).bytes
+  case ElfMachine.x64:
+    // BO-039: the x64 mandatory snapshot carries no optional-acceleration
+    // evidence, so the architecture baseline is all that can be trusted.
+    return baselineCPUFeatureSetByteCount(machine)
+  default:
+    return 0
+  }
+}
+
+private func writeFeatureName(
+  _ feature: StaticString, into output: UnsafeMutableRawBufferPointer, position: inout Int
+) -> Bool {
+  let length = feature.utf8CodeUnitCount
+  guard length <= 0xffff, position + 2 + length <= output.count else { return false }
+  output[position] = UInt8(truncatingIfNeeded: length)
+  output[position + 1] = UInt8(truncatingIfNeeded: length >> 8)
+  for i in 0..<length {
+    output[position + 2 + i] = feature.utf8Start[i]
+  }
+  position += 2 + length
+  return true
+}
+
+private func writeAArch64FeatureSequence(
+  bits: UInt64, shape: (bytes: Int, count: Int),
+  into output: UnsafeMutableRawBufferPointer
+) -> Int? {
+  output[0] = UInt8(truncatingIfNeeded: shape.count)
+  output[1] = UInt8(truncatingIfNeeded: shape.count >> 8)
+  var position = 2
+  // Canonical TVISA order. The baseline names are those of aarch64.base;
+  // each conditional name is inserted exactly where the sorted wire format
+  // puts it. SME2 is one evidence bit for the architectural pair sme/sme2.
+  if featureBit(bits, AArch64BootOptionalFeatureBit.aes) {
+    guard writeFeatureName("aes", into: output, position: &position) else { return nil }
+  }
+  if featureBit(bits, AArch64BootOptionalFeatureBit.bf16) {
+    guard writeFeatureName("bf16", into: output, position: &position) else { return nil }
+  }
+  guard writeFeatureName("bti", into: output, position: &position) else { return nil }
+  guard writeFeatureName("crc", into: output, position: &position) else { return nil }
+  guard writeFeatureName("dotprod", into: output, position: &position) else { return nil }
+  guard writeFeatureName("fcma", into: output, position: &position) else { return nil }
+  if featureBit(bits, AArch64BootOptionalFeatureBit.fhm) {
+    guard writeFeatureName("fhm", into: output, position: &position) else { return nil }
+  }
+  guard writeFeatureName("flagm", into: output, position: &position) else { return nil }
+  guard writeFeatureName("flagm2", into: output, position: &position) else { return nil }
+  guard writeFeatureName("fp16", into: output, position: &position) else { return nil }
+  if featureBit(bits, 1 << 3) {
+    guard writeFeatureName("fpac", into: output, position: &position) else { return nil }
+  }
+  guard writeFeatureName("frintts", into: output, position: &position) else { return nil }
+  if featureBit(bits, 1 << 2) {
+    guard writeFeatureName("gcs", into: output, position: &position) else { return nil }
+  }
+  if featureBit(bits, AArch64BootOptionalFeatureBit.i8mm) {
+    guard writeFeatureName("i8mm", into: output, position: &position) else { return nil }
+  }
+  guard writeFeatureName("jscvt", into: output, position: &position) else { return nil }
+  guard writeFeatureName("lse", into: output, position: &position) else { return nil }
+  guard writeFeatureName("lse2", into: output, position: &position) else { return nil }
+  if featureBit(bits, 1 << 0) {
+    guard writeFeatureName("mte", into: output, position: &position) else { return nil }
+  }
+  if featureBit(bits, 1 << 1) {
+    guard writeFeatureName("mte3", into: output, position: &position) else { return nil }
+  }
+  guard writeFeatureName("pauth", into: output, position: &position) else { return nil }
+  if featureBit(bits, AArch64BootOptionalFeatureBit.pmull) {
+    guard writeFeatureName("pmull", into: output, position: &position) else { return nil }
+  }
+  guard writeFeatureName("rcpc", into: output, position: &position) else { return nil }
+  guard writeFeatureName("rcpc2", into: output, position: &position) else { return nil }
+  guard writeFeatureName("rdm", into: output, position: &position) else { return nil }
+  if featureBit(bits, AArch64BootOptionalFeatureBit.rng) {
+    guard writeFeatureName("rng", into: output, position: &position) else { return nil }
+  }
+  guard writeFeatureName("sb", into: output, position: &position) else { return nil }
+  if featureBit(bits, AArch64BootOptionalFeatureBit.sha1) {
+    guard writeFeatureName("sha1", into: output, position: &position) else { return nil }
+  }
+  if featureBit(bits, AArch64BootOptionalFeatureBit.sha2) {
+    guard writeFeatureName("sha2", into: output, position: &position) else { return nil }
+  }
+  if featureBit(bits, AArch64BootOptionalFeatureBit.sha3) {
+    guard writeFeatureName("sha3", into: output, position: &position) else { return nil }
+  }
+  if featureBit(bits, AArch64BootOptionalFeatureBit.sha512) {
+    guard writeFeatureName("sha512", into: output, position: &position) else { return nil }
+  }
+  if featureBit(bits, 1 << 11) {
+    guard writeFeatureName("sme", into: output, position: &position) else { return nil }
+  }
+  if featureBit(bits, 1 << 11) {
+    guard writeFeatureName("sme2", into: output, position: &position) else { return nil }
+  }
+  guard writeFeatureName("ssbs", into: output, position: &position) else { return nil }
+  if featureBit(bits, 1 << 10) {
+    guard writeFeatureName("sve2", into: output, position: &position) else { return nil }
+  }
+  guard position == shape.bytes else { return nil }
+  return position
+}
+
+private func writeRV64FeatureSequence(
+  bits: UInt64, shape: (bytes: Int, count: Int),
+  into output: UnsafeMutableRawBufferPointer
+) -> Int? {
+  output[0] = UInt8(truncatingIfNeeded: shape.count)
+  output[1] = UInt8(truncatingIfNeeded: shape.count >> 8)
+  var position = 2
+  guard writeFeatureName("supm", into: output, position: &position) else { return nil }
+  guard writeFeatureName("v", into: output, position: &position) else { return nil }
+  if featureBit(bits, RV64BootOptionalFeatureBit.zvkClosure) {
+    guard writeFeatureName("zacas", into: output, position: &position) else { return nil }
+  }
+  guard writeFeatureName("zawrs", into: output, position: &position) else { return nil }
+  guard writeFeatureName("zba", into: output, position: &position) else { return nil }
+  guard writeFeatureName("zbb", into: output, position: &position) else { return nil }
+  if featureBit(bits, RV64BootOptionalFeatureBit.zvkClosure) {
+    guard writeFeatureName("zbc", into: output, position: &position) else { return nil }
+  }
+  guard writeFeatureName("zbs", into: output, position: &position) else { return nil }
+  guard writeFeatureName("zcb", into: output, position: &position) else { return nil }
+  guard writeFeatureName("zcmop", into: output, position: &position) else { return nil }
+  guard writeFeatureName("zfa", into: output, position: &position) else { return nil }
+  if featureBit(bits, RV64BootOptionalFeatureBit.zvkClosure) {
+    guard writeFeatureName("zfh", into: output, position: &position) else { return nil }
+  }
+  guard writeFeatureName("zfhmin", into: output, position: &position) else { return nil }
+  guard writeFeatureName("zicbom", into: output, position: &position) else { return nil }
+  guard writeFeatureName("zicbop", into: output, position: &position) else { return nil }
+  guard writeFeatureName("zicboz", into: output, position: &position) else { return nil }
+  guard writeFeatureName("zicfilp", into: output, position: &position) else { return nil }
+  guard writeFeatureName("zicfiss", into: output, position: &position) else { return nil }
+  guard writeFeatureName("zicond", into: output, position: &position) else { return nil }
+  guard writeFeatureName("zihintntl", into: output, position: &position) else { return nil }
+  guard writeFeatureName("zihintpause", into: output, position: &position) else { return nil }
+  guard writeFeatureName("zimop", into: output, position: &position) else { return nil }
+  if featureBit(bits, RV64BootOptionalFeatureBit.zkr) {
+    guard writeFeatureName("zkr", into: output, position: &position) else { return nil }
+  }
+  guard writeFeatureName("zvbb", into: output, position: &position) else { return nil }
+  if featureBit(bits, RV64BootOptionalFeatureBit.zvkClosure) {
+    guard writeFeatureName("zvbc", into: output, position: &position) else { return nil }
+  }
+  if featureBit(bits, RV64BootOptionalFeatureBit.zvkClosure) {
+    guard writeFeatureName("zvfh", into: output, position: &position) else { return nil }
+  }
+  guard writeFeatureName("zvfhmin", into: output, position: &position) else { return nil }
+  if featureBit(bits, RV64BootOptionalFeatureBit.zvkClosure) {
+    guard writeFeatureName("zvkg", into: output, position: &position) else { return nil }
+  }
+  if featureBit(bits, RV64BootOptionalFeatureBit.zvkClosure) {
+    guard writeFeatureName("zvkned", into: output, position: &position) else { return nil }
+  }
+  if featureBit(bits, RV64BootOptionalFeatureBit.zvkClosure) {
+    guard writeFeatureName("zvknhb", into: output, position: &position) else { return nil }
+  }
+  guard writeFeatureName("zvkt", into: output, position: &position) else { return nil }
+  guard position == shape.bytes else { return nil }
+  return position
+}
+
+/// Write the canonical trusted CPU-feature set established by boot-time
+/// processor admission. The input bits must be the intersection in
+/// `PlatformAdmission.commonOptionalFeatures`, so a heterogeneous machine
+/// reports only what every core has. This is an encoding primitive only; it
+/// establishes no CPU support itself. The output is strictly sorted wire
+/// format and includes baseline features because the admission token exists
+/// only after every core passed its architecture's mandatory evidence.
+/// Nothing is written when the output is too small or its extent wraps.
+public func writeAdmittedCPUFeatureSet(
+  machine: UInt16, commonOptionalFeatures bits: UInt64,
+  into output: UnsafeMutableRawBufferPointer
+) -> Int? {
+  let shape: (bytes: Int, count: Int)
+  switch machine {
+  case ElfMachine.aarch64:
+    shape = aarch64FeatureEncodingShape(bits)
+  case ElfMachine.rv64:
+    shape = rv64FeatureEncodingShape(bits)
+  case ElfMachine.x64:
+    return writeBaselineCPUFeatureSet(machine, into: output)
+  default:
+    return nil
+  }
+  guard output.count >= shape.bytes,
+    relocationExtent(UnsafeRawPointer(output.baseAddress), shape.bytes) != nil
+  else { return nil }
+  switch machine {
+  case ElfMachine.aarch64:
+    return writeAArch64FeatureSequence(bits: bits, shape: shape, into: output)
+  case ElfMachine.rv64:
+    return writeRV64FeatureSequence(bits: bits, shape: shape, into: output)
+  default:
+    return nil
+  }
+}

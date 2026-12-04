@@ -218,6 +218,72 @@ final class KernelDonationTests: XCTestCase {
     XCTAssertEqual(result.end, .resumed)
   }
 
+  /// Section 12.9: a direct operation keeps preemption off while its body
+  /// uses run queues without the scheduler lock. That time is inside the
+  /// measured window, not an unmeasured gap between two lock holds.
+  func testDirectBodyIsInsideTheMeasuredPreemptionWindow() {
+    let world = HostWorld(cpus: 1)
+    let lost: UInt64 = 5_000_000
+    let result = Mutex<(count: UInt64, reported: [PreemptionWindow])>((0, []))
+    world.boot { world in
+      let scheduler = world.scheduler!
+      let before = world.countedOverBudget
+      let seen = world.windowsOverBudget.count
+      _ = scheduler.direct { _ in world.loseTime(lost) }
+      result.withLock {
+        $0 = (
+          world.countedOverBudget - before,
+          Array(world.windowsOverBudget.dropFirst(seen))
+        )
+      }
+      world.done.signal()
+    }
+    XCTAssertTrue(world.finish())
+    let (count, reported) = result.withLock { $0 }
+    XCTAssertGreaterThan(count, 0)
+    XCTAssertTrue(
+      reported.contains { $0.exitedAt - $0.enteredAt >= lost },
+      "reported lengths: \(reported.map { $0.exitedAt - $0.enteredAt })")
+  }
+
+  /// The owner of an expired direct wait runs with preemption off while the
+  /// scheduler lock is released. Its time is inside the timer window's
+  /// section 12.9 measurement.
+  func testDirectDeadlineExpiryIsInsideTheMeasuredPreemptionWindow() {
+    let world = HostWorld(cpus: 1)
+    let parked = Handoff<BootstrapCPU.Receiver>()
+    let lost: UInt64 = 5_000_000
+    let result = Mutex<(end: KernelDirectEnd?, count: UInt64, reported: [PreemptionWindow])>(
+      (nil, 0, []))
+    world.directExpired = { [weak world] thread, queue in
+      guard thread == 1, let wait = parked.value else { return }
+      parked.value = nil
+      world?.loseTime(lost)
+      _ = queue.withdraw(wait, now: 0, end: .deadline)
+    }
+    world.boot { [millisecond] world in
+      let scheduler = world.scheduler!
+      let before = world.countedOverBudget
+      let seen = world.windowsOverBudget.count
+      let deadline = scheduler.monotonic() + millisecond
+      let end = scheduler.direct(deadline: deadline, tolerance: .strict) { queue in
+        parked.value = queue.waitForService(7, now: 0)
+      }?.1
+      result.withLock {
+        $0 = (
+          end, world.countedOverBudget - before,
+          Array(world.windowsOverBudget.dropFirst(seen))
+        )
+      }
+      world.done.signal()
+    }
+    XCTAssertTrue(world.finish())
+    let (end, count, reported) = result.withLock { $0 }
+    XCTAssertEqual(end, .deadline)
+    XCTAssertGreaterThan(count, 0)
+    XCTAssertTrue(reported.contains { $0.exitedAt - $0.enteredAt >= lost })
+  }
+
   /// Section 12.2 rule 3: the owner of work runs at the highest class of
   /// the threads waiting on it, follows a waiter's reclassification, and
   /// returns to its own class when the wait ends.

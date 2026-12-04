@@ -169,6 +169,11 @@ final class HostWorld: @unchecked Sendable {
     let lost = cpuLookupStall.exchange(0, ordering: .relaxed)
     if lost != 0 { lateness.add(lost, ordering: .relaxed) }
   }
+  /// Make the machine lose time where the caller is, as a hypervisor or
+  /// firmware stop would, without taking any scheduler lock first.
+  func loseTime(_ lost: UInt64) {
+    if lost != 0 { lateness.add(lost, ordering: .relaxed) }
+  }
 
   /// The windows the scheduler reported as over the bound of section 12.9.
   private var overBudget: [PreemptionWindow] = []

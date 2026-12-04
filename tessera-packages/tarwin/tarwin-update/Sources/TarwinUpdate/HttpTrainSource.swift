@@ -400,6 +400,11 @@ struct HttpResponseHead {
           // has no such range.
           guard to - from > 6, Self.matches(head, from, "bytes ") else { return nil }
           if head[from + 6] == 0x2a {
+            // "bytes */size": the form a 416 answer takes. The size is still
+            // a decimal number that ends with the field.
+            guard from + 8 < to, head[from + 7] == 0x2f,
+              let size = Self.number(head, from + 8, to), size.end == to
+            else { return nil }
             line = end + 1
             continue
           }
@@ -408,6 +413,18 @@ struct HttpResponseHead {
             head[first.end] == 0x2d, let last = Self.number(head, first.end + 1, to),
             last.end < to, head[last.end] == 0x2f, last.value >= first.value, range == nil
           else { return nil }
+          // The complete length is either unknown ("*") or a decimal number
+          // the range's last byte is inside. Either way it ends the field;
+          // trailing bytes make the head malformed rather than a range answer.
+          let totalStart = last.end + 1
+          guard totalStart < to else { return nil }
+          if head[totalStart] == 0x2a {
+            guard totalStart + 1 == to else { return nil }
+          } else {
+            guard let total = Self.number(head, totalStart, to), total.end == to,
+              last.value < total.value
+            else { return nil }
+          }
           range = (first.value, last.value)
         } else if name == 10, Self.matches(head, line, "connection") {
           if to - from == 5, Self.matches(head, from, "close") { close = true }

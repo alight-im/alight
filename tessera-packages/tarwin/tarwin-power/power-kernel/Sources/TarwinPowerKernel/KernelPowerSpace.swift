@@ -9,6 +9,18 @@ import TarwinPower
 import TarwinSync
 import TarwinSyscall
 
+/// How the machine answered a frequency-ceiling change. `applied` means
+/// the cluster governor accepted the ceiling and its actuator accepted the
+/// programmed maximum; `actuatorRefused` is fail-closed, so the governor
+/// admits no new dispatch slices until a later programming succeeds.
+public enum PowerFrequencyCeilingApplication: Equatable, Sendable {
+  case applied
+  case noSuchCluster
+  /// No certified control point is low enough to satisfy the ceiling.
+  case unsatisfiable
+  case actuatorRefused
+}
+
 /// What the power calls need from the kernel besides the call machine
 /// (Tarwin §26.2, LibTessera §18.2): the Boot clock, the security layer's
 /// answer about the two power entitlements, the window server's and the
@@ -61,6 +73,20 @@ public protocol PowerCallMachine: CallMachine {
   /// `powerPollingGranted`; a revocation whose CPU is still retiring is
   /// finished by the polling path's own passes.
   func powerPollingRevoked(process: UInt64, cpu: UInt32)
+  /// Set or clear (zero) one frequency cluster's policy ceiling. `apply`
+  /// is the power policy's operation: the implementation finds the cluster,
+  /// serializes with its dispatches exactly as a thermal decision does,
+  /// supplies the closure that programs that cluster's actuator, and calls
+  /// `apply` once. Called with the power-policy lock held; the cluster's
+  /// dispatch serialization is inside that lock, never the other way round.
+  /// `hertz` is a ceiling, not necessarily a control point: except when it
+  /// is zero (clear), the implementation passes `apply` the greatest
+  /// certified control point not above it. A nonzero ceiling no control
+  /// point satisfies is unsatisfiable and programs nothing.
+  func powerFrequencyCeiling(
+    cluster: UInt32, hertz: UInt64,
+    apply: (inout ClusterGovernor, UInt64, (UInt64) -> Bool) -> Bool
+  ) -> PowerFrequencyCeilingApplication
 }
 
 /// The wake-lock table and the wake alarms, in storage the composition pins

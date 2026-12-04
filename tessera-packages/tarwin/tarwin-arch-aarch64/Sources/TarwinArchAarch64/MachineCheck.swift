@@ -184,3 +184,123 @@ public func armMemoryErrorException(
         instructionFetch: fetch)),
     fromUser: fromUser)
 }
+
+/// How an aarch64 memory-error exception handler leaves the interrupted
+/// context. Process termination itself is not done here: the composition
+/// performs every `terminateUserMappings` action while it scans RAS records.
+/// This outcome says only whether the interrupted program may be re-entered.
+public enum ArmMachineCheckOutcome: Equatable, Sendable {
+  /// Return to the interrupted program.
+  case resume
+  /// The interrupted user thread cannot continue: its process is terminated
+  /// (reason `Crashed`, cause `MemoryError`) before any return to user mode.
+  case terminateInterruptedThread
+  /// The kernel was copying from or to the damaged user page: resume at the
+  /// copy routine's fixup, so the copy fails (section 10.3).
+  case copyFixup(UInt64)
+  case panic
+}
+
+/// One memory-error exception on one CPU. The handler decodes the exception,
+/// scans the RAS records that are valid at that time, notes each record's
+/// `ArmMemoryErrorAction` after applying it, and finishes the scan before
+/// asking for the outcome. The event is deliberately small and non-allocating:
+/// ownership lookup, per-page corrected-error accounting, retirement and
+/// process termination remain composition operations.
+///
+/// An uncorrected exception is survivable only after a valid record has shown
+/// that the damaged memory is confined to user-only pages. Finishing the scan
+/// without such evidence is fatal, even when the asynchronous error type says
+/// execution could otherwise be restarted or recovered: nothing has proved
+/// what was damaged. Reserved and implementation-defined syndromes are fatal
+/// for the same reason; Tarwin does not guess containment from syndrome space
+/// it does not architecturally understand.
+public struct ArmMachineCheckEvent: Equatable, Sendable {
+  public let exception: ArmMemoryErrorException
+  public private(set) var fatal = false
+  public private(set) var consumed = false
+  private var containedUncorrectedMemoryError = false
+  private var recordScanFinished = false
+
+  @_semantics("tarwin.context.any")
+  public init(exception: ArmMemoryErrorException) {
+    self.exception = exception
+    switch exception.kind {
+    case .synchronousExternalAbort:
+      // A precise external abort means the excepting access cannot complete.
+      consumed = true
+    case .sError(let kind):
+      switch kind {
+      case .architected(let type):
+        if type == .uncontainable {
+          fatal = true
+        } else if type == .unrecoverable {
+          consumed = true
+        }
+      case .implementationDefined, .reserved:
+        fatal = true
+      }
+    }
+  }
+
+  /// Whether the exception is architected evidence of an uncorrected error.
+  /// Synchronous external-abort and parity/ECC encodings are uncorrected by
+  /// construction. Corrected SError is not; malformed asynchronous syndrome
+  /// is already fatal rather than being counted here.
+  @_semantics("tarwin.context.any")
+  private var needsUncorrectedMemoryEvidence: Bool {
+    switch exception.kind {
+    case .synchronousExternalAbort:
+      return true
+    case .sError(.architected(let type)):
+      return type.isUncorrected
+    case .sError(.implementationDefined), .sError(.reserved):
+      return false
+    }
+  }
+
+  /// Note one RAS record's action after the composition has applied its
+  /// counting, retirement and termination side effects. `panic` always wins.
+  /// Only the action shape produced for an uncorrected error confined to
+  /// user-only memory proves the uncorrected exception survivable.
+  @_semantics("tarwin.context.any")
+  public mutating func note(_ action: ArmMemoryErrorAction) {
+    if action.panic { fatal = true }
+    if action.retirePage && action.terminateUserMappings {
+      containedUncorrectedMemoryError = true
+    }
+  }
+
+  /// Finish the record scan. This is an explicit step so that forgetting to
+  /// scan cannot be mistaken for a scan that found no records.
+  @_semantics("tarwin.context.any")
+  public mutating func finishRecordScan() {
+    recordScanFinished = true
+    if needsUncorrectedMemoryEvidence && !containedUncorrectedMemoryError {
+      fatal = true
+    }
+  }
+
+  /// `instructionPointer` is the saved ELR of the interrupted program. An
+  /// interrupted user program whose access cannot complete is terminated;
+  /// kernel code in the same position may continue only at the exact fixup
+  /// of the fault-recoverable user-copy access it was executing.
+  @_semantics("tarwin.context.any")
+  public func outcome(
+    instructionPointer: UInt64, copyFaults: ArmExpectedUserCopyFaults
+  ) -> ArmMachineCheckOutcome {
+    if !recordScanFinished || fatal { return .panic }
+    guard consumed else { return .resume }
+    if exception.fromUser { return .terminateInterruptedThread }
+    // Only a synchronous data abort proves that the interrupted ELR is the
+    // architectural access whose copy table entry can recover the operation.
+    // An asynchronous UER/UEO may resume outright; a UEU or an instruction
+    // fetch does not prove that exact data access even when its ELR happens
+    // to equal a copy-table symbol.
+    guard case .synchronousExternalAbort(let abort) = exception.kind,
+      !abort.instructionFetch,
+      let fixup = copyFaults.fixup(for: instructionPointer)
+    else { return .panic }
+    return .copyFixup(fixup)
+  }
+}

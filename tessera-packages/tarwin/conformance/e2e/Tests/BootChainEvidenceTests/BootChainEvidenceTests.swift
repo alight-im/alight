@@ -448,6 +448,8 @@ private let healthy = [
     case .preempt: return probe(.preempt, .preempted, build: build)
     case .panic, .guard:
       return probe(kind, .processors, panic: panicCodePrefix, exceptions: 3, build: build)
+    case .shootdown:
+      return probe(.shootdown, .crossProcessor, panic: panicCodePrefix, exceptions: 3, build: build)
     case .observe:
       return probe(
         .observe, .preempted, panic: panicCodePrefix, tails: tails(1, 5, 7, 9), exceptions: 2,
@@ -505,6 +507,24 @@ private let healthy = [
     #expect(wrote.reasons != noRecord.reasons)
     // It runs no threads to preempt: it is not asked for the preempted stage.
     #expect(probe(.guard, .preempted, panic: panicCodePrefix, exceptions: 1) == passed)
+  }
+
+  @Test func aShootdownIsCreditedOnlyAfterEveryProcessorAndTheFaultRecord() {
+    let passed = passing(.shootdown)
+    // Memory only on the boot processor, or a second read that did not
+    // fault, or a fault whose record did not survive, is not the shootdown.
+    let localOnly = probe(.shootdown, .processors, panic: panicCodePrefix, exceptions: 3)
+    let stillMapped = probe(.shootdown, .crossProcessor, panic: 0, exceptions: 0)
+    let noRecord = probe(.shootdown, .crossProcessor, panic: 0, exceptions: 1)
+    for failed in [localOnly, stillMapped, noRecord] {
+      #expect(failed.boundary == passed.boundary)
+      #expect(failed.reasons != passed.reasons)
+    }
+    #expect(localOnly.reasons != stillMapped.reasons)
+    #expect(stillMapped.reasons != noRecord.reasons)
+    // It runs no threads to preempt: the preempted stage does not stand in
+    // for remote reads on every processor.
+    #expect(probe(.shootdown, .preempted, panic: panicCodePrefix, exceptions: 1) == localOnly)
   }
 
   @Test func anObservationIsCreditedOnlyWithItsLogAndBothTraces() {

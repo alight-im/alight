@@ -375,7 +375,10 @@ public struct KernelScheduler<Platform: KernelSchedulerPlatform>: @unchecked Sen
     guard unsafe processor(cpu).pointee.budget.enter(.spinlock, at: now) else {
       Platform.fault(.preemptionWindow)
     }
-    unsafe processor(cpu).pointee.disabledSince = now
+    // A nested lock does not open a new preemption-off interval: report the
+    // outermost window the monitor kept, not only the last nested hold.
+    unsafe processor(cpu).pointee.disabledSince =
+      unsafe processor(cpu).pointee.budget.openedAt ?? now
     unsafe lockStorage.pointee.lock(pause: Platform.spinHint)
     return mask
   }
@@ -389,19 +392,30 @@ public struct KernelScheduler<Platform: KernelSchedulerPlatform>: @unchecked Sen
   func unlock() {
     let cpu = Platform.currentCPU()
     let now = monotonic()
-    guard case .closed(let status) = unsafe processor(cpu).pointee.budget.exit(.spinlock, at: now),
-      status != .nonMonotonicClock
-    else { Platform.fault(.preemptionWindow) }
-    let since = unsafe processor(cpu).pointee.disabledSince
-    let held = now &- since
-    if unsafe held > processor(cpu).pointee.longestDisabled {
-      unsafe processor(cpu).pointee.longestDisabled = held
+    let exit = unsafe processor(cpu).pointee.budget.exit(.spinlock, at: now)
+    switch exit {
+    case .stillDisabled:
+      // A direct operation keeps interrupts masked while it uses run queues
+      // without the scheduler lock. Its per-CPU bracket keeps the window
+      // open across that release; only the outermost exit is measured.
+      break
+    case .closed(let status):
+      guard status != .nonMonotonicClock else { Platform.fault(.preemptionWindow) }
+      let since = unsafe processor(cpu).pointee.disabledSince
+      let held = now &- since
+      if unsafe held > processor(cpu).pointee.longestDisabled {
+        unsafe processor(cpu).pointee.longestDisabled = held
+      }
+      unsafe processor(cpu).pointee.disabledWindows &+= 1
+      if status == .exceeded { unsafe processor(cpu).pointee.disabledWindowsOverBudget &+= 1 }
+      unsafe lockStorage.pointee.unlock()
+      Platform.preemptionWindowClosed(
+        PreemptionWindow(kind: .spinlock, enteredAt: since, exitedAt: now, status: status), on: cpu)
+      return
+    case .invalid:
+      Platform.fault(.preemptionWindow)
     }
-    unsafe processor(cpu).pointee.disabledWindows &+= 1
-    if status == .exceeded { unsafe processor(cpu).pointee.disabledWindowsOverBudget &+= 1 }
     unsafe lockStorage.pointee.unlock()
-    Platform.preemptionWindowClosed(
-      PreemptionWindow(kind: .spinlock, enteredAt: since, exitedAt: now, status: status), on: cpu)
   }
 
   /// Take the scheduler lock as a thread about to ask something of the
@@ -588,12 +602,20 @@ public struct KernelScheduler<Platform: KernelSchedulerPlatform>: @unchecked Sen
       // The deadline of a direct operation: the owner of the wait ends it,
       // under its own locks, so without the scheduler's (section 16.4).
       unsafe record.pointee.directWait = false
+      // Interrupts stay masked across that temporary release, so it is one
+      // continuous per-CPU window with the timer work around it.
+      guard unsafe processor(cpu).pointee.budget.enter(.perCPU, at: now.monotonic) else {
+        Platform.fault(.preemptionWindow)
+      }
       unlock()
       // What it makes runnable is selected below, as at the end of `direct`.
       unsafe processor(cpu).pointee.inDirect = true
       var queue = KernelDirectCPU(scheduler: self, cpu: cpu)
       Platform.directWaitExpired(due.cookie, on: &queue)
       _ = lock()
+      guard case .stillDisabled = unsafe processor(cpu).pointee.budget.exit(
+        .perCPU, at: time(at: Platform.counterTicks()).monotonic)
+      else { Platform.fault(.preemptionWindow) }
       unsafe processor(cpu).pointee.inDirect = false
       // The run queues were used at later instants meanwhile.
       now = time(at: Platform.counterTicks())

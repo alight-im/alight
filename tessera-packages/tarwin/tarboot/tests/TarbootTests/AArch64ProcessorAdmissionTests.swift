@@ -65,3 +65,37 @@ private func admission(_ raw: [UInt64]) -> AArch64ProcessorAdmission? {
   nv2p1Only[16] |= 2 << 20
   #expect((admission(nv2p1Only)?.optionalFeatures ?? 0) & 0x100 == 0)
 }
+
+@Test func aarch64BootAdmissionDecodesTVISAPublicationFeatures() {
+  var words = [UInt64](repeating: 0, count: 17)
+  words[3] |= 1 << 60  // RNDR
+  words[3] |= 2 << 4  // AES and PMULL
+  words[3] |= 1 << 8  // SHA1
+  words[3] |= 2 << 12  // SHA256 and SHA512
+  words[3] |= 1 << 32  // SHA3
+  words[3] |= 1 << 48  // FHM
+  words[4] |= 1 << 44  // BF16
+  words[4] |= 1 << 52  // I8MM
+
+  let expected =
+    AArch64BootOptionalFeatureBit.rng | AArch64BootOptionalFeatureBit.aes
+    | AArch64BootOptionalFeatureBit.pmull | AArch64BootOptionalFeatureBit.sha1
+    | AArch64BootOptionalFeatureBit.sha2 | AArch64BootOptionalFeatureBit.sha3
+    | AArch64BootOptionalFeatureBit.sha512 | AArch64BootOptionalFeatureBit.fhm
+    | AArch64BootOptionalFeatureBit.bf16 | AArch64BootOptionalFeatureBit.i8mm
+  #expect((admission(words)?.optionalFeatures ?? 0) & 0x3ff_0000 == expected)
+
+  var aesOnly = words
+  aesOnly[3] &= ~(15 << 4)
+  aesOnly[3] |= 1 << 4
+  let aesDecoded = admission(aesOnly)?.optionalFeatures ?? 0
+  #expect(aesDecoded & AArch64BootOptionalFeatureBit.aes != 0)
+  #expect(aesDecoded & AArch64BootOptionalFeatureBit.pmull == 0)
+
+  var sha256Only = words
+  sha256Only[3] &= ~(15 << 12)
+  sha256Only[3] |= 1 << 12
+  let shaDecoded = admission(sha256Only)?.optionalFeatures ?? 0
+  #expect(shaDecoded & AArch64BootOptionalFeatureBit.sha2 != 0)
+  #expect(shaDecoded & AArch64BootOptionalFeatureBit.sha512 == 0)
+}
