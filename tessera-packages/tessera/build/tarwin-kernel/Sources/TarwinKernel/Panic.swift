@@ -152,9 +152,9 @@ func relaxProcessor()
 @_extern(c, "tarwin_kernel_stop")
 func stopProcessor()
 
-/// One processor is composed (`composedProcessorCount`); it is processor 0.
+/// The index of the processor the panic path runs on (Processors.swift).
 @_cdecl("tarwin_panic_platform_cpu")
-public func panicPlatformCPU() -> UInt32 { 0 }
+public func panicPlatformCPU() -> UInt32 { UInt32(currentProcessorIndex()) }
 
 @_cdecl("tarwin_panic_platform_mask_interrupts")
 public func panicPlatformMaskInterrupts() { maskInterrupts() }
@@ -172,7 +172,7 @@ public func panicPlatformMonotonicNow() -> UInt64 {
 public func panicPlatformRelax() { relaxProcessor() }
 
 @_cdecl("tarwin_panic_platform_is_online")
-public func panicPlatformIsOnline(_ cpu: UInt32) -> Bool { cpu < UInt32(composedProcessorCount) }
+public func panicPlatformIsOnline(_ cpu: UInt32) -> Bool { processorIsOnline(Int(cpu)) }
 
 /// The stack `address` lies in, among the stacks kernel code runs on.
 private func stackHolding(_ address: UInt64) -> TarwinPanic.StackBounds? {
@@ -253,9 +253,20 @@ public func panicPlatformPublish(_ cause: UnsafePointer<UInt8>, _ count: Int) {
   state.pointee.causeBytes = kept
 }
 
-/// No other processor is started by this composition, so none is asked to stop.
+/// Ask processor `cpu` to stop: the architecture's stop interrupt, where the
+/// composition starts other processors (Processors.swift). Elsewhere there
+/// is none to ask.
 @_cdecl("tarwin_panic_platform_request_stop")
-public func panicPlatformRequestStop(_ cpu: UInt32) {}
+public func panicPlatformRequestStop(_ cpu: UInt32) {
+  #if arch(arm64)
+    // One broadcast reaches every other processor.
+    if processorIsOnline(Int(cpu)), Int(cpu) != currentProcessorIndex() { archRequestStop() }
+  #elseif arch(riscv64)
+    if processorIsOnline(Int(cpu)), Int(cpu) != currentProcessorIndex() {
+      archRequestStop(Int(cpu))
+    }
+  #endif
+}
 
 @_cdecl("tarwin_panic_platform_force_stop")
 public func panicPlatformForceStop(_ cpu: UInt32) {}
@@ -338,5 +349,5 @@ public func panicPlatformHalt() { stopProcessor() }
 func panicOnKernelFault(
   frame: UnsafeRawPointer, pc: UInt64, address: UInt64, syndrome: UInt64
 ) -> Never {
-  tarwinPanic(.kernelFault(cpu: 0, pc: pc, address: address, syndrome: syndrome), context: frame)
+  tarwinPanic(.kernelFault(cpu: UInt32(currentProcessorIndex()), pc: pc, address: address, syndrome: syndrome), context: frame)
 }

@@ -1,3 +1,4 @@
+import KCore
 import TarwinBoot
 import TarwinBootstrap
 import TarwinImage
@@ -29,17 +30,34 @@ import TarwinTrace
 //              which the trap exit runs on the interrupted thread's own
 //              stack, and the switch happens there (§12.9).
 //
-// The run queue and everything here belong to the boot processor and are
-// touched only with its interrupts masked.
+//
+// Every processor has its own run queue, timer, idle thread and threads
+// (`ProcessorScheduler`), touched only by that processor with its
+// interrupts masked. A thread stays on the processor whose queue holds it.
+// Two things cross processors: the boot processor creates every thread
+// (stacks, contexts and mappings come from the memory authorities, which
+// its threads alone use) before the owning processor is told of it, and any
+// processor may wake another's thread, by a bit in that processor's
+// `pendingWake` and a reschedule interrupt (§18.3). The clock is the
+// machine's, read by all and written by none after the stage starts.
 
-/// Kernel threads this stage has storage for, the idle thread included.
+/// Kernel threads each processor has storage for, its idle thread included.
 let kernelThreadLimit = 8
 
-/// The boot processor's scheduling state, in memory the memory stage carved.
+/// The machine's scheduling state, in memory the memory stage carved.
 struct KernelScheduler {
+  var clock: SystemClocks
+  /// The counter's rate, for the run queues started after the first.
+  let frequency: UInt64
+  /// One per enumerated processor, by processor index.
+  let processors: UnsafeMutablePointer<ProcessorScheduler>
+  let count: Int
+}
+
+/// One processor's scheduling state.
+struct ProcessorScheduler: ~Copyable {
   /// The run queue. Thread 0 is the idle thread.
   let queue: UnsafeMutablePointer<BootCPU>
-  var clock: SystemClocks
   /// Machine context and kernel stack top of each thread, by run-queue
   /// identifier; zero where no thread exists.
   var contexts = InlineArray<8, UInt64>(repeating: 0)
@@ -57,18 +75,44 @@ struct KernelScheduler {
   /// Loop counts of the two threads of the preemption probe.
   var progress: (UInt64, UInt64) = (0, 0)
   var observed: (UInt64, UInt64) = (0, 0)
+  /// Threads of this processor another processor wants made ready, one bit
+  /// per run-queue identifier. Set by any processor, taken by this one.
+  let pendingWake = KernelAtomicUInt64(0)
+  /// Nonzero once a thread the run queue chose has run on this processor;
+  /// with the preemption probe, 2 once its probe has finished. Written by
+  /// this processor, read by the boot processor.
+  let reported = KernelAtomicUInt64(0)
+
+  init(queue: UnsafeMutablePointer<BootCPU>) { self.queue = queue }
 }
 
-/// The boot processor's run queue. The queue is some 20 KiB and a kernel
-/// stack is 24 or 32 (§8.3), so it must be built where it lives (TS-107).
-/// A global's initializer is given the global's own address to fill;
-/// `pointer.initialize(to: BootCPU())` builds the value in the caller's
-/// frame and copies it out.
-nonisolated(unsafe) private var bootQueue = BootCPU()
+/// A run queue as its initializer leaves it. The queue is some 20 KiB and a
+/// kernel stack is 24 or 32 (§8.3), so it must be built where it lives
+/// (TS-107): a global's initializer is given the global's own address to
+/// fill, while `pointer.initialize(to: BootCPU())` builds the value in the
+/// caller's frame and copies it out. Each processor's queue is this one's
+/// bytes: the kernel profile has no allocation, so a queue that was never
+/// started refers to nothing outside itself and its bytes are a new queue.
+/// This one is never started.
+nonisolated(unsafe) private var pristineQueue = BootCPU()
 
-/// Storage the scheduler stage needs, for the metadata carve.
-func schedulerStorageBytes() -> UInt64 {
-  UInt64(MemoryLayout<KernelScheduler>.stride + MemoryLayout<KernelScheduler>.alignment)
+private func aligned(_ value: UInt64, to alignment: Int) -> UInt64 {
+  (value + UInt64(alignment) - 1) & ~(UInt64(alignment) - 1)
+}
+
+/// Storage the scheduler stage needs for `processors`, for the metadata
+/// carve: the machine's state, then each processor's, then the run queues.
+func schedulerStorageBytes(processors: Int) -> UInt64 {
+  let count = UInt64(max(processors, 1))
+  var bytes = UInt64(MemoryLayout<KernelScheduler>.stride)
+  bytes = aligned(bytes, to: MemoryLayout<ProcessorScheduler>.alignment)
+    + count * UInt64(MemoryLayout<ProcessorScheduler>.stride)
+  bytes = aligned(bytes, to: MemoryLayout<BootCPU>.alignment)
+    + count * UInt64(MemoryLayout<BootCPU>.stride)
+  return bytes
+    + UInt64(
+      MemoryLayout<KernelScheduler>.alignment + MemoryLayout<ProcessorScheduler>.alignment
+        + MemoryLayout<BootCPU>.alignment)
 }
 
 func bootRecord() -> UnsafeMutablePointer<BootRecord>? {
@@ -87,16 +131,33 @@ func schedulerMonotonicNow() -> UInt64 {
   return scheduler.pointee.clock.read(counter: archCounter())?.monotonic ?? 0
 }
 
+/// The scheduling state of the processor running this code. Called with
+/// interrupts masked, so the thread is still on that processor when the
+/// state is used.
+private func processorScheduler() -> UnsafeMutablePointer<ProcessorScheduler>? {
+  guard let scheduler = kernelScheduler() else { return nil }
+  let index = currentProcessorIndex()
+  guard index < scheduler.pointee.count else { return nil }
+  return scheduler.pointee.processors + index
+}
+
 /// A scheduling decision that cannot be carried out is a kernel fault.
 @inline(never)
 func schedulerFault(_ site: UInt64) -> Never {
-  tarwinPanic(.assertion(cpu: 0, pc: 0, site: site))
+  tarwinPanic(.assertion(cpu: UInt32(currentProcessorIndex()), pc: 0, site: site))
   archHalt()
 }
 
-/// Stack-table owner of run-queue thread `id`. The first thread was placed
-/// as owner 1 before it became the idle thread, so owners run one ahead.
-private func stackOwner(_ id: Int) -> KernelStackOwner { .thread(UInt64(id) + 1) }
+/// Stack-table owner of run-queue thread `id` of `processor`. The first
+/// thread was placed as owner 1 before it became the boot processor's idle
+/// thread, so that processor's owners run one ahead; the idle stacks of the
+/// others follow (Processors.swift), and their threads come after those.
+private func stackOwner(processor: Int, _ id: Int) -> KernelStackOwner {
+  if processor == 0 { return .thread(UInt64(id) + 1) }
+  return .thread(
+    UInt64(kernelThreadLimit) + 1 + UInt64(composedProcessorLimit)
+      + UInt64(processor) * UInt64(kernelThreadLimit) + UInt64(id))
+}
 
 /// The kernel's translation tables after the bootstrap: the image's pool as
 /// the bootstrap left it, continuing in frames from the page allocator.
@@ -141,21 +202,27 @@ private func contextStorage(
   return alias
 }
 
-/// Create kernel thread `id`: a guarded stack with its shadow-stack storage
-/// in the kernel-stacks range and a machine context that starts at `entry`
-/// with interrupts masked. The thread exists but is not runnable until the
-/// run queue is told of it. Interrupts are masked by the caller.
-func createKernelThread(id: Int, entry: UInt64, argument: UInt64) -> Bool {
+/// Create kernel thread `id` of `processor`: a guarded stack with its
+/// shadow-stack storage in the kernel-stacks range and a machine context
+/// that starts at `entry` with interrupts masked. The thread exists but is
+/// not runnable until that processor's run queue is told of it. Called on
+/// the boot processor with interrupts masked; when `processor` is another,
+/// it has not been started or does not know the identifier yet.
+func createKernelThread(processor: Int = 0, id: Int, entry: UInt64, argument: UInt64) -> Bool {
   guard let record = bootRecord(), let layout = record.pointee.layout,
-    let scheduler = kernelScheduler(),
+    let machine = kernelScheduler(), currentProcessorIndex() == 0,
+    processor >= 0, processor < machine.pointee.count,
     let memory = UnsafeMutablePointer<KernelMemory>(bitPattern: UInt(record.pointee.memory)),
-    id > 0, id < kernelThreadLimit, scheduler.pointee.contexts[id] == 0, entry != 0
+    id > 0, id < kernelThreadLimit, entry != 0
   else { return false }
+  let scheduler = machine.pointee.processors + processor
+  guard scheduler.pointee.contexts[id] == 0 else { return false }
   let page = layout.architecture.pageBytes
   let base = memory.pointee.nextStackBase
   let limit = layout.base(.kernelStacks) + layout.bytes(.kernelStacks)
   guard
-    let extent = memory.pointee.stacks.install(owner: stackOwner(id), base: base, shadowBytes: page),
+    let extent = memory.pointee.stacks.install(
+      owner: stackOwner(processor: processor, id), base: base, shadowBytes: page),
     extent.totalBytes <= limit - base
   else { return false }
   memory.pointee.nextStackBase = base + extent.totalBytes
@@ -177,22 +244,44 @@ func createKernelThread(id: Int, entry: UInt64, argument: UInt64) -> Bool {
   return true
 }
 
-/// Give the run queue `event`, make every thread whose timed sleep has
-/// ended ready, program the timer with the decision and the earliest sleep
-/// still pending, and switch to the thread selected. Interrupts are masked
-/// by the caller and stay masked across the switch; the call returns when
-/// this thread next runs. False when the run queue refuses the event:
-/// nothing was switched.
+/// Give this processor's run queue `event`, make ready every thread whose
+/// timed sleep has ended or that another processor woke, program the timer
+/// with the decision and the earliest sleep still pending, and switch to
+/// the thread selected. Interrupts are masked by the caller and stay masked
+/// across the switch; the call returns when this thread next runs. False
+/// when the run queue refuses the event: nothing was switched.
 func reschedule(_ event: BootCPU.Event) -> Bool {
-  guard let scheduler = kernelScheduler() else { return false }
+  guard let machine = kernelScheduler(), let scheduler = processorScheduler() else { return false }
   let counter = archCounter()
   // The event first: `sleepRunning` is about the thread that is running
   // now, which a wake below may replace in the run queue's own view.
   guard var decision = scheduler.pointee.queue.pointee.service(event, counter: counter)
   else { return false }
+  // Threads another processor woke. One that is not asleep is refused by
+  // the run queue and needs nothing: whoever wakes a thread first makes
+  // true what the thread waits for, and the thread looks at it with
+  // interrupts masked before it sleeps, so it saw it. A woken thread's
+  // timed sleep is over.
+  var woken = scheduler.pointee.pendingWake.exchangeSeqCst(0)
+  var wokenID = 1
+  woken >>= 1
+  while woken != 0 {
+    if woken & 1 != 0, wokenID < kernelThreadLimit,
+      let ready = scheduler.pointee.queue.pointee.service(
+        .wake(context: UInt64(wokenID)), counter: counter)
+    {
+      decision = ready
+      if scheduler.pointee.wakeAt[wokenID] != 0 {
+        scheduler.pointee.wakeAt[wokenID] = 0
+        scheduler.pointee.sleepers -= 1
+      }
+    }
+    woken >>= 1
+    wokenID += 1
+  }
   var timers = TimerWakePlan.none
   if scheduler.pointee.sleepers != 0 {
-    guard let now = scheduler.pointee.clock.read(counter: counter) else { schedulerFault(10) }
+    guard let now = machine.pointee.clock.read(counter: counter) else { schedulerFault(10) }
     for id in 1..<kernelThreadLimit {
       let due = scheduler.pointee.wakeAt[id]
       guard due != 0 else { continue }
@@ -211,7 +300,7 @@ func reschedule(_ event: BootCPU.Event) -> Bool {
   }
   guard
     decision.programDeadline(
-      timers: timers, clock: scheduler.pointee.clock, counter: decision.counter,
+      timers: timers, clock: machine.pointee.clock, counter: decision.counter,
       set: { archSetTimer($0) })
   else { schedulerFault(1) }
   // The thread to leave is the one the processor runs, whatever the run
@@ -235,10 +324,12 @@ func reschedule(_ event: BootCPU.Event) -> Bool {
 /// Called with interrupts masked; returns, still masked, once the thread
 /// runs again.
 func sleepRunningThread(nanoseconds: UInt64) {
-  guard let scheduler = kernelScheduler() else { schedulerFault(12) }
+  guard let machine = kernelScheduler(), let scheduler = processorScheduler() else {
+    schedulerFault(12)
+  }
   let id = scheduler.pointee.current
   guard id > 0, scheduler.pointee.wakeAt[id] == 0,
-    let now = scheduler.pointee.clock.read(counter: archCounter()),
+    let now = machine.pointee.clock.read(counter: archCounter()),
     now.boot < UInt64.max - nanoseconds
   else { schedulerFault(13) }
   // Never zero: zero means the thread has no timed sleep.
@@ -253,10 +344,37 @@ func sleepRunningThread() {
   guard reschedule(.sleepRunning) else { schedulerFault(15) }
 }
 
-/// Make thread `id`, asleep without a deadline, ready. Called with
-/// interrupts masked; the woken thread may run before the call returns.
+/// Make thread `id` of this processor, asleep without a deadline, ready.
+/// Called with interrupts masked; the woken thread may run before the call
+/// returns.
 func wakeKernelThread(_ id: Int) {
   guard reschedule(.wake(context: UInt64(id))) else { schedulerFault(16) }
+}
+
+/// Make thread `id` of `processor` ready if it sleeps, whatever it sleeps
+/// for; a thread that does not sleep is left as it is. The caller has
+/// already made true what the thread waits for. Called with interrupts
+/// masked, on any processor: for another one the request is left in its
+/// `pendingWake` and a reschedule interrupt (§18.3) makes it look.
+func wakeKernelThread(processor: Int, _ id: Int) {
+  guard let machine = kernelScheduler(), processor >= 0, processor < machine.pointee.count,
+    id > 0, id < kernelThreadLimit
+  else { schedulerFault(23) }
+  _ = (machine.pointee.processors + processor).pointee.pendingWake.bitwiseOrAcqRel(
+    UInt64(1) << UInt64(id))
+  if processor == currentProcessorIndex() {
+    guard reschedule(.poll) else { schedulerFault(24) }
+  } else {
+    guard archRequestReschedule(processor) else { schedulerFault(25) }
+  }
+}
+
+/// Another processor asked this one to look at its run queue (on the
+/// exception stack, interrupts masked): thread work does, at the trap exit.
+func rescheduleInterrupt(number: UInt64) {
+  traceInterrupt(number: number, .entry)
+  archRequestThreadWork()
+  traceInterrupt(number: number, .exit)
 }
 
 /// The local timer fired (on the exception stack, interrupts masked). The
@@ -265,7 +383,7 @@ func wakeKernelThread(_ id: Int) {
 /// `number` is the interrupt as the architecture numbers it.
 func timerInterrupt(number: UInt64) {
   traceInterrupt(number: number, .entry)
-  guard let scheduler = kernelScheduler(), archSetTimer(nil) else { schedulerFault(4) }
+  guard let scheduler = processorScheduler(), archSetTimer(nil) else { schedulerFault(4) }
   scheduler.pointee.timerInterrupts &+= 1
   archRequestThreadWork()
   traceInterrupt(number: number, .exit)
@@ -275,7 +393,7 @@ func timerInterrupt(number: UInt64) {
 /// with interrupts masked: the reschedule an interrupt made due.
 func runThreadWork() {
   guard archTakeThreadWork() else { return }
-  guard kernelScheduler() != nil else { return }
+  guard processorScheduler() != nil else { return }
   guard reschedule(.poll) else { schedulerFault(5) }
 }
 
@@ -285,8 +403,11 @@ private func address(_ entry: ThreadEntry) -> UInt64 {
   UInt64(UInt(bitPattern: unsafeBitCast(entry, to: UnsafeRawPointer.self)))
 }
 
-/// Run-queue identifiers of the threads this stage creates.
+/// Run-queue identifiers of the threads this stage creates. Thread 1 is
+/// the startup thread on the boot processor and the processor thread on
+/// every other; the quarantine's thread is the boot processor's.
 private let startupThreadID = 1
+private let processorThreadID = 1
 let heapQuarantineThreadID = 2
 private let probeThreadID = 3
 
@@ -302,6 +423,8 @@ private let threadEntry: ThreadEntry = { thread in
       sleepForever()
     }
   #endif
+  // Which processor a thread is on never changes, so it may ask unmasked.
+  if currentProcessorIndex() != 0 { processorThread() }
   if thread == UInt64(heapQuarantineThreadID) { heapQuarantineThread() }
   kernelStartupThread()
 }
@@ -321,7 +444,7 @@ private func sleepForever() -> Never {
 func startScheduler(_ record: UnsafeMutablePointer<BootRecord>) {
   guard let layout = record.pointee.layout,
     let memory = UnsafeMutablePointer<KernelMemory>(bitPattern: UInt(record.pointee.memory)),
-    let scheduler = UnsafeMutablePointer<KernelScheduler>(
+    let machine = UnsafeMutablePointer<KernelScheduler>(
       bitPattern: UInt(memory.pointee.schedulerState))
   else { return }
   let frequency = archCounterFrequency(info: record.pointee.info, layout: layout)
@@ -329,11 +452,31 @@ func startScheduler(_ record: UnsafeMutablePointer<BootRecord>) {
   guard frequency != 0, let clock = SystemClocks(frequency: frequency, counter: started) else {
     return
   }
-  // The one place that names the global: its initializer runs here, and
-  // every later use goes through this address, which a global keeps.
-  let queue = withUnsafeMutablePointer(to: &bootQueue) { $0 }
-  scheduler.initialize(to: KernelScheduler(queue: queue, clock: clock))
-  record.pointee.scheduler = UInt64(UInt(bitPattern: scheduler))
+  // The carve (`schedulerStorageBytes`): the machine's state, each
+  // processor's, then the run queues, each a copy of the pristine one. This
+  // is the one place that names that global, so its initializer runs here.
+  let count = max(memory.pointee.processorCount, 1)
+  let statesAt = aligned(
+    UInt64(UInt(bitPattern: machine)) + UInt64(MemoryLayout<KernelScheduler>.stride),
+    to: MemoryLayout<ProcessorScheduler>.alignment)
+  let queuesAt = aligned(
+    statesAt + UInt64(count) * UInt64(MemoryLayout<ProcessorScheduler>.stride),
+    to: MemoryLayout<BootCPU>.alignment)
+  guard let states = UnsafeMutablePointer<ProcessorScheduler>(bitPattern: UInt(statesAt)),
+    let queues = UnsafeMutablePointer<BootCPU>(bitPattern: UInt(queuesAt))
+  else { return }
+  withUnsafeMutablePointer(to: &pristineQueue) { pristine in
+    for index in 0..<count {
+      UnsafeMutableRawPointer(queues + index).copyMemory(
+        from: UnsafeRawPointer(pristine), byteCount: MemoryLayout<BootCPU>.size)
+      (states + index).initialize(to: ProcessorScheduler(queue: queues + index))
+    }
+  }
+  machine.initialize(
+    to: KernelScheduler(clock: clock, frequency: frequency, processors: states, count: count))
+  record.pointee.scheduler = UInt64(UInt(bitPattern: machine))
+  let queue = queues
+  let scheduler = states
   // The log and trace rings (Observation.swift): their timestamps are this
   // clock's, so they start here.
   guard startObservation(record, memory: memory, layout: layout) else { return }
@@ -365,6 +508,107 @@ func startScheduler(_ record: UnsafeMutablePointer<BootRecord>) {
   while true { archWaitForInterrupt() }
 }
 
+/// Give processor `index`, not yet started, its idle thread's context (on
+/// the idle stack the processors stage placed) and its processor thread.
+/// Called on the boot processor with interrupts masked.
+func prepareProcessorScheduler(
+  index: Int, idleStackTop: UInt64, idleShadowBase: UInt64, idleShadowEnd: UInt64
+) -> Bool {
+  guard let record = bootRecord(), let layout = record.pointee.layout,
+    let machine = kernelScheduler(), index > 0, index < machine.pointee.count,
+    let memory = UnsafeMutablePointer<KernelMemory>(bitPattern: UInt(record.pointee.memory)),
+    let idle = contextStorage(memory, layout: layout),
+    archInitializeContext(
+      idle, stackTop: idleStackTop, entry: address(threadEntry), argument: 0,
+      shadowBase: idleShadowBase, shadowEnd: idleShadowEnd)
+  else { return false }
+  let scheduler = machine.pointee.processors + index
+  scheduler.pointee.contexts[0] = idle
+  scheduler.pointee.stackTops[0] = idleStackTop
+  guard
+    createKernelThread(
+      processor: index, id: processorThreadID, entry: address(threadEntry),
+      argument: UInt64(processorThreadID))
+  else { return false }
+  #if TARWIN_KERNEL_PREEMPT_PROBE
+    guard
+      createKernelThread(
+        processor: index, id: probeThreadID, entry: address(threadEntry),
+        argument: UInt64(probeThreadID))
+    else { return false }
+  #endif
+  return true
+}
+
+/// A started processor, on its idle stack with interrupts masked, its
+/// traps, interrupt interface and timer ready: start its run queue with the
+/// processor thread and become its idle thread. Returns only when the
+/// queue cannot be started; the processor then never reports.
+func runProcessorScheduler() {
+  guard let machine = kernelScheduler(), let scheduler = processorScheduler(),
+    currentProcessorIndex() != 0, scheduler.pointee.contexts[0] != 0,
+    scheduler.pointee.contexts[processorThreadID] != 0,
+    scheduler.pointee.queue.pointee.start(
+      counter: archCounter(), frequency: machine.pointee.frequency,
+      initialContext: UInt64(processorThreadID)),
+    reschedule(.poll)
+  else { return }
+  archUnmaskInterrupts()
+  while true { archWaitForInterrupt() }
+}
+
+/// Whether processor `index` has run a thread its run queue chose.
+func processorIsScheduling(_ index: Int) -> Bool {
+  guard let machine = kernelScheduler(), index >= 0, index < machine.pointee.count else {
+    return false
+  }
+  return (machine.pointee.processors + index).pointee.reported.loadAcquire() != 0
+}
+
+/// Sleep the startup thread until `done` holds or `nanoseconds` have gone
+/// by; whoever makes `done` true wakes it. False when the time ran out.
+func startupThreadWaits(nanoseconds: UInt64, until done: () -> Bool) -> Bool {
+  let started = schedulerMonotonicNow()
+  while true {
+    let token = archMaskInterrupts()
+    if done() {
+      archRestoreInterrupts(token)
+      return true
+    }
+    let elapsed = schedulerMonotonicNow() &- started
+    guard elapsed < nanoseconds else {
+      archRestoreInterrupts(token)
+      return false
+    }
+    sleepRunningThread(nanoseconds: nanoseconds - elapsed)
+    archRestoreInterrupts(token)
+  }
+}
+
+/// The first thread of every processor but the boot processor: the run
+/// queue chose it, so the processor schedules. It says so to the startup
+/// thread, which waits for it on the boot processor, and has nothing else
+/// to do until work is placed on this processor.
+private func processorThread() -> Never {
+  guard let scheduler = processorScheduler() else { schedulerFault(26) }
+  scheduler.pointee.reported.storeRelease(1)
+  wakeKernelThread(processor: 0, startupThreadID)
+  #if TARWIN_KERNEL_PREEMPT_PROBE
+    // Conformance build only (boot-check.sh preempt): this processor's own
+    // pair of threads that never yield.
+    guard reschedule(.add(context: UInt64(probeThreadID), qos: SchedClass.normal)) else {
+      schedulerFault(27)
+    }
+    archUnmaskInterrupts()
+    preemptionProbe(slot: 0)
+    let token = archMaskInterrupts()
+    scheduler.pointee.reported.storeRelease(2)
+    wakeKernelThread(processor: 0, startupThreadID)
+    archRestoreInterrupts(token)
+  #endif
+  sleepForever()
+}
+
 /// What the kernel starts once it can schedule: the kernel heap and the
 /// thread that owns its quarantine (HeapStage.swift). Nothing beyond the
 /// heap is composed yet, so the thread then publishes the stage and sleeps.
@@ -384,7 +628,18 @@ private func kernelStartupThread() -> Never {
   else { schedulerFault(17) }
   archRestoreInterrupts(token)
   guard kernelHeapBehaves() else { schedulerFault(18) }
+  #if TARWIN_KERNEL_GUARD_PROBE
+    // Conformance build only (boot-check.sh guard): unless the previous
+    // kernel left a panic record, write the last byte of an allocation
+    // above 64 KiB and then the byte after it. The first is the kernel's
+    // own memory; the second is in the allocation's guard page, a kernel
+    // fault no fixup covers. A kernel that survives it reaches the heap
+    // stage without a record, which the check refuses.
+    if !previousPanicRecorded() { writePastLargeAllocation() }
+  #endif
   publishBootStage(record, .heap)
+  guard startSecondaryProcessors(record) else { schedulerFault(22) }
+  publishBootStage(record, .processors)
   #if TARWIN_KERNEL_PREEMPT_PROBE
     // Conformance build only (boot-check.sh preempt): two threads that
     // never yield. Each can observe the other's progress only if the timer
@@ -396,6 +651,19 @@ private func kernelStartupThread() -> Never {
     else { schedulerFault(8) }
     archRestoreInterrupts(probeToken)
     preemptionProbe(slot: 0)
+    // Every other processor ran the same probe on its own run queue.
+    guard
+      startupThreadWaits(
+        nanoseconds: 30_000_000_000,
+        until: {
+          guard let machine = kernelScheduler() else { return false }
+          for index in 1..<machine.pointee.count
+          where processorIsOnline(index)
+            && (machine.pointee.processors + index).pointee.reported.loadAcquire() != 2
+          { return false }
+          return true
+        })
+    else { schedulerFault(28) }
     publishBootStage(record, .preempted)
     kernelLog(.sched, .info, "preemption probe finished")
     #if TARWIN_KERNEL_OBSERVE_PROBE
@@ -421,7 +689,11 @@ private let probeRounds: UInt64 = 8
 /// seen to move `probeRounds` times, and it has seen the same of this one.
 @inline(never)
 private func preemptionProbe(slot: Int) {
-  guard let scheduler = kernelScheduler() else { schedulerFault(9) }
+  // Asked once: the thread stays on its processor.
+  let token = archMaskInterrupts()
+  let found = processorScheduler()
+  archRestoreInterrupts(token)
+  guard let scheduler = found else { schedulerFault(9) }
   var last: UInt64 = 0
   while true {
     // The counter read is a call the optimizer cannot see through, so the

@@ -1,4 +1,6 @@
 #if arch(x86_64)
+  import TarwinMM
+  import TarwinMMPorts
   import TarwinArchX64
   import TarwinBoot
   import TarwinImage
@@ -294,10 +296,14 @@
     return true
   }
 
+  @_semantics("tarwin.context.any")
   func archMaskInterrupts() -> UInt64 { x64MaskInterrupts() }
+  @_semantics("tarwin.context.any")
   func archRestoreInterrupts(_ token: UInt64) { x64RestoreInterrupts(token) }
   func archUnmaskInterrupts() { x64UnmaskInterrupts() }
   func archWaitForInterrupt() { x64WaitForInterrupt() }
+  /// No other processor is started on this architecture yet (Processors.swift).
+  func archRequestReschedule(_ index: Int) -> Bool { false }
   func archRequestThreadWork() { unsafe x64RequestThreadWork() }
   func archTakeThreadWork() -> Bool { unsafe x64TakeThreadWork() }
 
@@ -404,5 +410,63 @@
     portWrite8(0xcf9, 0x02)
     portWrite8(0xcf9, 0x06)
     portWrite8(0x64, 0xfe)
+  }
+
+  // MARK: The heap's large range (HeapStage.swift)
+
+  /// The page leaves of the range allocations above 64 KiB are placed in,
+  /// changed in place by the memory package's x64 port (Tarwin §14.4).
+  typealias ArchLargeRange = X64KernelLargeRange
+
+  /// Removes cached translations of kernel addresses on every processor
+  /// the composition runs: the one that calls. Secondary processors join
+  /// here. The context word is not nil when the processor has INVPCID.
+  private let largeRangeCarrier: KernelRangeCarrier.Run = { context, start, end in
+    guard let shootdown = x64KernelRangeShootdown(start: start, end: end, la57: false)
+    else { return false }
+    let token = archMaskInterrupts()
+    _ = x64InvalidateLocally(shootdown, invpcid: context != nil)
+    archRestoreInterrupts(token)
+    return true
+  }
+
+  /// Find the leaves of `[base, base + bytes)` under the kernel's root and
+  /// keep the port's view of them at `storage`. Nil unless every page of the
+  /// range has a page leaf in tables inside the direct map.
+  func archEstablishLargeRange(
+    _ storage: UnsafeMutablePointer<ArchLargeRange>, root: UInt64, layout: KernelStartupLayout,
+    base: UInt64, bytes: UInt64
+  ) -> LargeMappingPlatform? {
+    guard let structured = cpuid(7, 0),
+      let tables = KernelLargeRangeTables(
+        format: X64KernelLeafFormat(la57: false), store: KernelEntryStore(context: nil, store: heapLeafStore), root: root,
+        directMapBase: UInt(layout.directMapBase), physicalBase: 0,
+        physicalEnd: layout.directMapBytes, base: base, length: bytes)
+    else { return nil }
+    let invpcid = structured[1] & (1 << 10) != 0
+    storage.initialize(
+      to: X64KernelLargeRange(
+        tables: tables,
+        carrier: KernelRangeCarrier(
+          context: UnsafeRawPointer(bitPattern: invpcid ? 1 : 0), run: largeRangeCarrier),
+        invpcid: invpcid))
+    return x64LargeMappingPlatform(storage)
+  }
+
+  /// Whether every change the heap asked for was taken by the tables and
+  /// the processors.
+  func archLargeRangeIntact(_ range: UnsafeMutablePointer<ArchLargeRange>) -> Bool {
+    range.pointee.intact && range.pointee.tables.refusedChanges == 0
+  }
+
+  func archLargeRangePageBytes(_ range: UnsafeMutablePointer<ArchLargeRange>) -> UInt64 {
+    range.pointee.tables.pageBytes
+  }
+
+  /// Whether the kernel's tables translate the page at `address`.
+  func archLargePageReachable(_ range: UnsafeMutablePointer<ArchLargeRange>, _ address: UInt64)
+    -> Bool?
+  {
+    range.pointee.tables.isReachable(address)
   }
 #endif

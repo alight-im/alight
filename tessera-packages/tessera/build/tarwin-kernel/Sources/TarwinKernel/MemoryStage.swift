@@ -39,12 +39,19 @@ struct KernelMemory: ~Copyable {
   let inventory: PhysicalMemoryInventory
   /// Processors the per-CPU structures are sized for.
   let processorCount: Int
+  /// The processors firmware describes (Processors.swift).
+  var processors = KernelProcessorTable()
   /// Storage carved for the panic entries (Panic.swift).
   let panicStorage: UInt64
   let panicStorageBytes: Int
   /// Storage carved for the scheduler stage (Scheduler.swift): the run
   /// queue and the scheduling state, uninitialized until that stage.
   let schedulerState: UInt64
+  /// Page-aligned storage carved for the processors' trace rings
+  /// (Observation.swift): it grows with the processors, past what the page
+  /// allocator hands out in one piece where pages are small.
+  let traceStorage: UInt64
+  let traceStorageBytes: Int
   /// Where the next kernel stack extent goes in the kernel-stacks range.
   var nextStackBase: UInt64 = 0
   /// Where the next device-register mapping ends (DeviceMemory.swift);
@@ -54,8 +61,8 @@ struct KernelMemory: ~Copyable {
   var firstStackTop: UInt64 = 0
   var firstShadowBase: UInt64 = 0
   var firstShadowEnd: UInt64 = 0
-  /// Address of the kernel heap (`KernelHeap`, HeapStage.swift), zero until
-  /// the heap stage, and where its part of the allocator range ends.
+  /// Address of the kernel heap's home (`KernelHeapHome`, HeapStage.swift),
+  /// zero until the heap stage, and where its part of the allocator range ends.
   var heap: UInt64 = 0
   var heapEnd: UInt64 = 0
   /// The processor checks memory tags on kernel accesses (§14.3). Set by an
@@ -63,16 +70,12 @@ struct KernelMemory: ~Copyable {
   var heapTagging = false
 }
 
-/// Processors the memory structures are sized for. Processor enumeration is
-/// not composed yet, so the structures cover the one processor that runs.
-let composedProcessorCount = 1
-
 /// Address space each processor owns in the per-CPU range and bytes of it
 /// that are mapped: the control block the architecture package lays out
 /// (with its descriptor tables on x64), in the pages kernel.ld also reserves
 /// for the bootstrap's own copy.
-private let perCPUSlotBytes: UInt64 = startupPerCPUBytes / 4096
-private let perCPUBlockPages: UInt64 = 3
+let perCPUSlotBytes: UInt64 = startupPerCPUBytes / 4096
+let perCPUBlockPages: UInt64 = 3
 
 /// Kernel stack slots provisioned per processor before the scheduler owns
 /// stack creation: a thread stack, an exception stack and an interrupt
@@ -134,7 +137,13 @@ func establishKernelMemory(
   let architecture = memoryArchitecture(layout.architecture)
   let page = layout.architecture.pageBytes
   let leafBytes = page * 64
-  let processors = composedProcessorCount
+  // Processors are enumerated first: everything below that is per processor
+  // is sized for the count.
+  var table = KernelProcessorTable()
+  #if arch(arm64) || arch(riscv64)
+    archEnumerateProcessors(info: info, layout: layout, into: &table)
+  #endif
+  let processors = table.count
   guard let mapVirtual = layout.directMapAddress(physical: info.mapAddress),
     let map = UnsafeRawPointer(bitPattern: UInt(mapVirtual)), info.mapCount <= UInt64(Int32.max),
     let availabilityWords = PerCPUBuddySet.availabilityWordCount(cpuCount: processors)
@@ -181,8 +190,10 @@ func establishKernelMemory(
   needed += MetadataCarver.bytes(KernelStackSlot.self, count: processors * stackSlotsPerProcessor)
   guard let panicBytes = panicEntryStorageBytes(processors: processors) else { return nil }
   needed += MetadataCarver.bytes(UInt8.self, count: panicBytes)
-  let schedulerBytes = Int(schedulerStorageBytes())
+  let schedulerBytes = Int(schedulerStorageBytes(processors: processors))
   needed += MetadataCarver.bytes(UInt8.self, count: schedulerBytes) + 64
+  guard let traceBytes = traceStorageBytes(processors: processors) else { return nil }
+  needed += MetadataCarver.bytes(UInt8.self, count: traceBytes) + page
   needed = (needed + page - 1) & ~(page - 1)
   // The donor keeps at least one leaf for the allocator.
   guard needed <= donorBytes, donorBytes - needed >= leafBytes else { return nil }
@@ -205,8 +216,13 @@ func establishKernelMemory(
     let regionIndex = carver.take(KernelAddressLayoutIndex.self, count: 1)?.baseAddress,
     let stackSlots = carver.take(KernelStackSlot.self, count: processors * stackSlotsPerProcessor),
     let panicStorage = carver.take(UInt8.self, count: panicBytes)?.baseAddress,
-    let schedulerState = carver.take(KernelScheduler.self, count: 1)?.baseAddress
+    let schedulerCarve = carver.take(UInt8.self, count: schedulerBytes + 64)?.baseAddress,
+    let traceCarve = carver.take(UInt8.self, count: traceBytes + Int(page))?.baseAddress
   else { return nil }
+  let traceStorage = (UInt64(UInt(bitPattern: traceCarve)) + page - 1) & ~(page - 1)
+  let schedulerAlignment = UInt64(MemoryLayout<KernelScheduler>.alignment)
+  let schedulerState = (UInt64(UInt(bitPattern: schedulerCarve)) + schedulerAlignment - 1)
+    & ~(schedulerAlignment - 1)
 
   // The memory manager's view of the map: the same entries, with the
   // metadata extent and the zero frame withheld from the usable ones.
@@ -281,7 +297,9 @@ func establishKernelMemory(
       frames: frames, regions: regions, stacks: stacks, inventory: inventory,
       processorCount: processors, panicStorage: UInt64(UInt(bitPattern: panicStorage)),
       panicStorageBytes: panicBytes,
-      schedulerState: UInt64(UInt(bitPattern: schedulerState))))
+      schedulerState: schedulerState,
+      traceStorage: traceStorage, traceStorageBytes: traceBytes))
+  home.pointee.processors = table
   return home
 }
 
