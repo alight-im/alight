@@ -102,10 +102,11 @@ public let trainDownloadCheckpointBytes = 224
 /// lives in this value: after an interruption `advance` continues from the
 /// byte it stopped at and never asks for a byte it already holds.
 ///
-/// A download outlives the process that began it when its staging memory
-/// does (a file of the data volume, mapped): `checkpoint(into:)` writes the
-/// progress beside it, and `init(staging:resuming:authority:)` continues
-/// from there after the update service restarted or the device rebooted.
+/// A download outlives the process that began it when the staging memory's
+/// bytes are durable beside it (a file of the data volume, whether memory is
+/// mapped from that file or restored from it): `checkpoint(into:)` writes the
+/// progress beside it, and `init(staging:resuming:authority:)` continues from
+/// there after the update service restarted or the device rebooted.
 public struct TrainDownload {
   let staging: UnsafeMutableRawBufferPointer
   var artifact: TrainArtifact = .manifest
@@ -125,6 +126,10 @@ public struct TrainDownload {
   var unstoredTo = 0
   /// The edition being downloaded; nil until a step chooses it.
   public private(set) var edition: TrainEdition? = nil
+  /// Bytes from the start of the staging memory that a resumed checkpoint
+  /// covers: everything before the artifact under way and the bytes of it the
+  /// checkpoint counts. Zero for a download that did not come from one.
+  public private(set) var persistedPrefixBytes = 0
   /// The authenticated manifest, once the signature has been checked.
   public private(set) var manifest: TrainManifest? = nil
 
@@ -190,6 +195,7 @@ public struct TrainDownload {
     done = false
     edition = nil
     unconfirmed = false
+    persistedPrefixBytes = 0
   }
 
   private static let checkpointMagic: UInt64 = 0x5043_4454  // "TDCP"
@@ -293,6 +299,7 @@ public struct TrainDownload {
     hash = state
     done = finished
     unconfirmed = true
+    persistedPrefixBytes = region(stage).lowerBound + Int(taken)
   }
 
   /// Take up what the installation of this completed download refused

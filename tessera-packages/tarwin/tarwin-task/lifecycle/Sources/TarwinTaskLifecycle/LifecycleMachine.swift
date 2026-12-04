@@ -193,6 +193,10 @@ public struct LifecycleMachine<Base: MemoryCallMachine, Lock: KernelSleepLockBac
 
   @_semantics("tarwin.context.any")
   public func addressSpaceReleased(_ storage: AddressSpaceStorage, slot: Int) {
+    // Lifecycle matches the completion to the exact retired generation before
+    // the architecture/memory machine receives the storage back. The callback
+    // runs under the memory lock, so this is spin-protected index work only.
+    _ = unsafe registry.pointee.addressSpaceReleased(slot: slot)
     base.addressSpaceReleased(storage, slot: slot)
   }
 
@@ -212,6 +216,56 @@ public struct LifecycleMachine<Base: MemoryCallMachine, Lock: KernelSleepLockBac
   ) -> Bool {
     self.base.invalidateDeviceTranslations(
       device: device, pasid: pasid, base: base, size: size)
+  }
+}
+
+/// Memory-pressure host composition (Tarwin §§11.5, 13.10, 14.5). The
+/// wrapped machine keeps the kernel-specific halves — pressure-event
+/// delivery, waiting-thread interruption, access collection and the
+/// misconfiguration panic — while lifecycle owns the one half section 11
+/// defines: exact jetsam termination and teardown of the process generation.
+///
+/// `terminateForMemory` accepts the termination through the task space,
+/// sleeps until that generation's pressure membership is retired, then runs
+/// the memory space's settle edge until the address-space completion has
+/// returned through `addressSpaceReleased`. It therefore returns only when
+/// the memory is gone, as `MemoryPressureHost` requires. A teardown refusal
+/// is requeued by tarwin-mm and retried here; a machine that can never
+/// revoke the translation is required by the memory contract to treat that
+/// as an integrity failure rather than make this loop permanent.
+extension LifecycleMachine: MemoryPressureHost where Base: MemoryPressureHost, Base.MemoryLock == Lock {
+  @_semantics("tarwin.context.sleepable")
+  public func deliverMemoryPressure(_ state: MemoryPressureState, toProcess koid: UInt64) -> Bool {
+    base.deliverMemoryPressure(state, toProcess: koid)
+  }
+
+  @_semantics("tarwin.context.sleepable")
+  public func terminateForMemory(_ koid: UInt64, reason: JetsamReason) -> Bool {
+    guard let target = unsafe registry.pointee.terminationTarget(forKoid: koid) else { return false }
+    guard
+      unsafe tasks.pointee.terminate(
+        target.process, cause: TaskExit(.outOfMemory, code: Int64(reason.rawValue)), machine: self)
+    else { return false }
+    unsafe registry.pointee.waitForRetirement(of: target.token)
+    while !(unsafe registry.pointee.memoryTeardownComplete(of: target.token)) {
+      unsafe KernelMemorySpace<Lock>.settle(UnsafePointer(registry.pointee.memory), machine: self)
+    }
+    return true
+  }
+
+  @_semantics("tarwin.context.any")
+  public func reclamationWaitInterrupted() -> Bool {
+    base.reclamationWaitInterrupted()
+  }
+
+  @_semantics("tarwin.context.sleepable")
+  public func collectMemoryAccesses() -> Bool {
+    base.collectMemoryAccesses()
+  }
+
+  @_semantics("tarwin.context.any")
+  public func panicOnlySystemCriticalProcessesRemain() -> Never {
+    base.panicOnlySystemCriticalProcessesRemain()
   }
 }
 

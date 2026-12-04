@@ -1,0 +1,173 @@
+import TarwinArchHostedMachine
+import TarwinSecurity
+import TarwinSecurityKernel
+
+// Tarwin.md section 25.2.1 gives two hardware forms of the protected-data
+// gate: a per-CPU alias everywhere, and a protection key or permission
+// overlay where the machine has one. `HostedProtectionKey` already carries
+// exactly the operations of `ProtectionKeyHardware`; the conformance is
+// deliberately empty so the protocol contract, not a second implementation,
+// is the boundary.
+extension HostedProtectionKey: @retroactive ProtectionKeyHardware {}
+
+/// The hosted machine's keyed memory as the kernel's protected data
+/// addresses it. `KeyedProtectedMemoryPort` writes directly through a
+/// mutable mapping, which the hosted model never exposes: stores must go
+/// through `HostedKeyedMemory.storeWord` so the host models a permission
+/// fault on every CPU whose register keeps the key closed. This port keeps
+/// the same per-CPU open-page discipline while forwarding those stores.
+public struct HostedKeyedProtectedPort: ProtectedMemoryPort, @unchecked Sendable {
+  public let key: HostedProtectionKey
+  public let memory: HostedKeyedMemory
+  /// One more than the open page on each CPU; zero when closed. Pinned by
+  /// the owning `HostedKeyedProtectedData`.
+  private let open: UnsafeMutableBufferPointer<Int>
+
+  private var wordBytes: Int { MemoryLayout<UInt64>.size }
+
+  public var cpuCount: Int { key.cpuCount }
+  public var pageWordCount: Int { memory.pageBytes / wordBytes }
+  public var wordCount: Int { memory.byteCount / wordBytes }
+
+  public init?(key: HostedProtectionKey, memory: HostedKeyedMemory, open: UnsafeMutableBufferPointer<Int>) {
+    guard key.machine === memory.machine, key.key == memory.key, open.count == key.cpuCount
+    else { return nil }
+    self.key = key
+    self.memory = memory
+    self.open = open
+    open.initialize(repeating: 0)
+  }
+
+  public func currentCPU() -> Int? { key.currentCPU() }
+  public func maskInterrupts() -> UInt64 { key.maskInterrupts() }
+  public func restoreInterrupts(_ state: UInt64) { key.restoreInterrupts(state) }
+  public func spinPause() { key.spinPause() }
+
+  public func load(_ word: Int) -> UInt64 {
+    guard word >= 0, word < wordCount else { return 0 }
+    return memory.loadWord(at: word * wordBytes) ?? 0
+  }
+
+  private func cpu() -> Int? {
+    guard let cpu = key.currentCPU(), cpu >= 0, cpu < open.count else { return nil }
+    return cpu
+  }
+
+  public func openAlias(forWord word: Int) -> Bool {
+    guard word >= 0, word < wordCount, let cpu = cpu(), open[cpu] == 0 else { return false }
+    guard key.openWrites() else {
+      if !key.closeWrites() { open[cpu] = word / pageWordCount + 1 }
+      return false
+    }
+    open[cpu] = word / pageWordCount + 1
+    return true
+  }
+
+  public func store(_ word: Int, _ value: UInt64) -> Bool {
+    guard word >= 0, word < wordCount, let cpu = cpu(), open[cpu] == word / pageWordCount + 1
+    else { return false }
+    return memory.storeWord(value, at: word * wordBytes)
+  }
+
+  public func closeAlias() -> Bool {
+    guard let cpu = cpu(), open[cpu] != 0, key.closeWrites() else { return false }
+    open[cpu] = 0
+    return true
+  }
+}
+
+public typealias HostedKeyedProtectedRecordPages = KernelProtectedRecordPages<HostedKeyedProtectedPort>
+
+/// Protected data on a hosted machine with protection keys. This is the
+/// same `KernelProtectedData` as `HostedProtectedData`; only the section
+/// 25.2.1 opening mechanism changes, from one-page translation aliases to
+/// the machine's key. The object owns every pinned allocation the kernel
+/// value borrows.
+public final class HostedKeyedProtectedData: @unchecked Sendable {
+  public let machine: HostedMachine
+  public let protectionKey: HostedProtectionKey
+  public let memory: HostedKeyedMemory
+  public let kernel: KernelProtectedData<HostedKeyedProtectedPort>
+
+  private let state: UnsafeMutablePointer<ProtectedDataState>
+  private let imageLinks: UnsafeMutableBufferPointer<UInt32>
+  private let processLinks: UnsafeMutableBufferPointer<UInt32>
+  private let writers: UnsafeMutableBufferPointer<GatedWriter>
+  private let open: UnsafeMutableBufferPointer<Int>
+
+  /// Protected data under `key` for the capacities and resource directory
+  /// given, with `pageTablePageCount` translation-table pages after the
+  /// fixed records. Nil when the machine does not have the key, a capacity
+  /// is zero, the directory does not fit one page, or the host cannot
+  /// provide the pages.
+  public init?(
+    machine: HostedMachine, key keyIndex: Int = 1, imageCapacity: Int, processCapacity: Int,
+    resources layout: ResourceRightsDirectoryLayout, pageTablePageCount: Int = 0
+  ) {
+    let word = MemoryLayout<UInt64>.size
+    guard let key = HostedProtectionKey(machine: machine, key: keyIndex),
+      let probe = HostedKeyedMemory(machine: machine, pageCount: 1, key: keyIndex),
+      let layoutWords = ProtectedDataLayout(
+        imageCapacity: imageCapacity, processCapacity: processCapacity,
+        pageWordCount: probe.pageBytes / word, pageTablePageCount: pageTablePageCount),
+      let memory = HostedKeyedMemory(
+        machine: machine, pageCount: layoutWords.wordCount / layoutWords.pageWordCount,
+        key: keyIndex)
+    else { return nil }
+    let state = UnsafeMutablePointer<ProtectedDataState>.allocate(capacity: 1)
+    let imageLinks = UnsafeMutableBufferPointer<UInt32>.allocate(capacity: imageCapacity)
+    let processLinks = UnsafeMutableBufferPointer<UInt32>.allocate(capacity: processCapacity)
+    let writers = UnsafeMutableBufferPointer<GatedWriter>.allocate(capacity: machine.cpuCount)
+    let open = UnsafeMutableBufferPointer<Int>.allocate(capacity: machine.cpuCount)
+    guard let port = HostedKeyedProtectedPort(key: key, memory: memory, open: open),
+      let kernel = KernelProtectedData(
+        port: port, resources: layout, state: state, imageLinks: imageLinks,
+        processLinks: processLinks, writers: writers, pageTablePageCount: pageTablePageCount)
+    else {
+      open.deallocate()
+      state.deallocate()
+      imageLinks.deallocate()
+      processLinks.deallocate()
+      writers.deallocate()
+      return nil
+    }
+    self.machine = machine
+    protectionKey = key
+    self.memory = memory
+    self.kernel = kernel
+    self.state = state
+    self.imageLinks = imageLinks
+    self.processLinks = processLinks
+    self.writers = writers
+    self.open = open
+  }
+
+  deinit {
+    state.deinitialize(count: 1)
+    state.deallocate()
+    writers.deinitialize()
+    writers.deallocate()
+    open.deallocate()
+    imageLinks.deallocate()
+    processLinks.deallocate()
+  }
+
+  /// Put this data's key in its protecting state on the calling CPU.
+  /// Hosted CPUs come online with every key writable, as hardware does;
+  /// the kernel performs this once in each CPU's start path before it
+  /// first uses protected data, and again after an idle state that lost
+  /// the register. False when the caller executes for no CPU.
+  @discardableResult
+  public func closeKeyOnCurrentCPU() -> Bool {
+    guard let value = machine.protectionKeyRegister else { return false }
+    return machine.loadProtectionKeyRegister(protectionKey.closedKeys(value))
+  }
+
+  public var imageCapacity: Int { kernel.imageCapacity }
+  public var processCapacity: Int { kernel.processCapacity }
+  public var aliasLeftOpen: Bool { kernel.aliasLeftOpen }
+  public var codeSigningPages: HostedKeyedProtectedRecordPages { kernel.codeSigningPages }
+  public var entitlementPages: HostedKeyedProtectedRecordPages { kernel.entitlementPages }
+  public var resourcePages: HostedKeyedProtectedRecordPages { kernel.resourcePages }
+  public var pageTablePages: HostedKeyedProtectedRecordPages { kernel.pageTablePages }
+}

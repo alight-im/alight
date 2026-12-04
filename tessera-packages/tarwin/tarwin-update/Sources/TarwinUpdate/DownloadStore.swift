@@ -80,6 +80,17 @@ public struct JournaledTrainDownloadStore<B: TrainDownloadBacking & ~Copyable>:
     return backing.flush()
   }
 
+  /// Read `range` of the durable staging bytes back into staging memory. The
+  /// update service asks only for the prefix a checkpoint covers, so a run's
+  /// restart cost is the bytes it can resume, not the whole staging file.
+  public mutating func loadStaged(_ range: Range<Int>) -> Bool {
+    guard range.lowerBound >= 0, range.upperBound <= staging.count else { return false }
+    if range.isEmpty { return true }
+    return backing.read(
+      at: trainDownloadStagingOffset + range.lowerBound,
+      into: UnsafeMutableRawBufferPointer(rebasing: staging[range]))
+  }
+
   /// Write the record as the next generation in the slot the generation
   /// chooses, then flush it. The other slot keeps the previous generation.
   public mutating func storeRecord(_ record: UnsafeRawBufferPointer) -> Bool {

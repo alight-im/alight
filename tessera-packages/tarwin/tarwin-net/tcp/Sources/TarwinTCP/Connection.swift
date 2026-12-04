@@ -51,11 +51,15 @@ public struct TcpTransmit: Equatable, Sendable {
   public var cause: TcpTransmitCause
   /// Earliest departure time from congestion-control pacing, nanoseconds.
   public var notBefore: UInt64
+  /// ECN codepoint the IP composition must put on this packet, or nil for
+  /// Not-ECT. TCP owns the transport negotiation; the network layer owns
+  /// the actual header field.
+  public var ipMark: TcpIpEcn?
 
   public init(
     sequence: TcpSequenceNumber, acknowledgment: TcpSequenceNumber, flags: TcpFlags,
     window: UInt16, payloadBytes: Int, options: TcpHeaderOptions,
-    cause: TcpTransmitCause, notBefore: UInt64
+    cause: TcpTransmitCause, notBefore: UInt64, ipMark: TcpIpEcn? = nil
   ) {
     self.sequence = sequence
     self.acknowledgment = acknowledgment
@@ -65,6 +69,7 @@ public struct TcpTransmit: Equatable, Sendable {
     self.options = options
     self.cause = cause
     self.notBefore = notBefore
+    self.ipMark = ipMark
   }
 
   public var payloadRange: TcpSequenceRange? {
@@ -91,7 +96,22 @@ public struct TcpConnectionEvents: Equatable, Sendable {
   public var conflictingOverlap = false
   public var congestionLoss = false
   public var malformed = false
+  /// RFC 5482 user timeout or the retransmission retry budget ended the
+  /// connection. `becameClosed` carries the state transition itself.
+  public var timedOut = false
   public init() {}
+}
+
+public struct TcpKeepaliveConfiguration: Equatable, Sendable {
+  public var idle: UInt64
+  public var interval: UInt64
+  public var count: Int
+
+  public init(idle: UInt64 = 7_200_000_000_000, interval: UInt64 = 75_000_000_000, count: Int = 9) {
+    self.idle = idle
+    self.interval = interval
+    self.count = count
+  }
 }
 
 public struct TcpConnectionConfiguration: Equatable, Sendable {
@@ -105,6 +125,13 @@ public struct TcpConnectionConfiguration: Equatable, Sendable {
   public var maximumSegmentLifetime: UInt64 = 30_000_000_000
   public var zeroWindowProbeInterval: UInt64 = 1_000_000_000
   public var userTimeout: UInt64 = 0
+  /// RFC 1122 keep-alive policy. Nil is disabled, as required unless the
+  /// application explicitly asks for keep-alives.
+  public var keepalive: TcpKeepaliveConfiguration?
+  /// Consecutive RTO expirations without acknowledgment progress before
+  /// the connection is abandoned. Zero means the retransmission timer is
+  /// unbounded; nonzero is the kernel's retry budget.
+  public var maximumRetransmissionAttempts = 12
   public init() {}
 }
 
@@ -195,6 +222,15 @@ public struct TcpConnectionCore {
   private var accurateSender = AccurateEcnSender()
   private var accurateByteReceiver = AccurateEcnByteReceiver()
   private var accurateByteSender = AccurateEcnByteSender()
+  private var synAckAccurateAce: UInt8?
+  private var recentTimestamp: UInt32?
+  private var recentTimestampTime: UInt64 = 0
+  private var latestTimestampEcho: UInt32?
+  private var lastAcknowledgmentSent = TcpSequenceNumber(0)
+  private var retransmissionAttempts = 0
+  private var lastInputAt: UInt64 = 0
+  private var keepaliveUnanswered = 0
+  private var keepaliveDeadline: UInt64?
 
   public init?(
     sendBytes: UnsafeMutableRawBufferPointer,
@@ -277,13 +313,17 @@ public struct TcpConnectionCore {
     var options = TcpHeaderOptions()
     if syn {
       options.maximumSegmentSize = UInt16(min(maximumSegmentSize, 65_535))
-      if configuration.localWindowScale > 0 {
-        options.windowScale = configuration.localWindowScale
+      let scale = min(configuration.localWindowScale, 14)
+      if scale > 0 {
+        options.windowScale = scale
       }
       options.sackPermitted = configuration.selectiveAcknowledgments
     }
     if timestamps {
-      options.timestamp = (value: timestampValue(now: now), echo: echo ?? 0)
+      // Once synchronized, TSval's echo is the most recent timestamp that
+      // advanced the receive edge, not zero merely because this ACK was
+      // emitted later by a timer or by output pumping.
+      options.timestamp = (value: timestampValue(now: now), echo: echo ?? recentTimestamp ?? 0)
     }
     if selectiveAcknowledgments, receiveWindow.hasOutOfOrderBytes {
       options.sacks = receiveWindow.sackBlocks()
@@ -330,11 +370,21 @@ public struct TcpConnectionCore {
     }
     actualFlags = feedbackFlags(base: actualFlags, accurateAce: accurateAce)
     let options = transmitOptions(syn: flags.contains(.syn), now: now, echo: timestampEcho)
+    let mark: TcpIpEcn?
+    if case .accurate = accurateEcnMode, payloadBytes > 0 {
+      mark = congestion.isL4SScalable ? .ect1 : .ect0
+    } else {
+      mark = nil
+    }
     let request = TcpTransmit(
       sequence: sequence, acknowledgment: receiveWindow.receiveNext,
       flags: actualFlags, window: scaledReceiveWindow(), payloadBytes: payloadBytes,
       options: options, cause: cause,
-      notBefore: payloadBytes > 0 ? pacingNotBefore(bytes: payloadBytes, now: now) : now)
+      notBefore: payloadBytes > 0 ? pacingNotBefore(bytes: payloadBytes, now: now) : now,
+      ipMark: mark)
+    if actualFlags.contains(.ack) {
+      lastAcknowledgmentSent = receiveWindow.receiveNext
+    }
     var first = UnsafeBufferPointer<UInt8>(start: nil, count: 0)
     var second = first
     if payloadBytes > 0, let start = payloadStart ?? request.payloadRange?.start,
@@ -359,6 +409,11 @@ public struct TcpConnectionCore {
       applicationLimited: deliveredBytesTotal == applicationLimitedWatermark,
       probe: probe)
     flight.probe = probe
+    // RFC 5482's U1 clock starts when previously acknowledged sequence
+    // space becomes newly outstanding. It is not enough to initialize it at
+    // connection creation: after a fully acknowledged idle period, the next
+    // byte or FIN must start a fresh unacknowledged interval.
+    if flights.count == 0 { lastUnacknowledgedChange = now }
     _ = flights.append(flight)
   }
 
@@ -368,7 +423,7 @@ public struct TcpConnectionCore {
   public mutating func openActive(now: UInt64, emit handler: TcpEmitHandler) -> Bool {
     guard state == .closed else { return false }
     state = .synSent
-    localWindowScale = configuration.localWindowScale
+    localWindowScale = min(configuration.localWindowScale, 14)
     timestamps = configuration.timestamps
     selectiveAcknowledgments = configuration.selectiveAcknowledgments
     if configuration.accurateEcn { accurateEcnMode = .accurate(synMark: .notEct) }
@@ -381,6 +436,7 @@ public struct TcpConnectionCore {
     sendNext = sendNext + 1
     retransmissionDeadline = now + roundTrip.timeout
     lastUnacknowledgedChange = now
+    lastInputAt = now
     return true
   }
 
@@ -402,7 +458,7 @@ public struct TcpConnectionCore {
       receiveNext: segment.sequence + 1)
     else { return false }
     receiveWindow = replacement
-    localWindowScale = configuration.localWindowScale
+    localWindowScale = min(configuration.localWindowScale, 14)
     if let scale = options.windowScale {
       peerWindowScale = min(scale, 14)
     }
@@ -412,6 +468,10 @@ public struct TcpConnectionCore {
     }
     selectiveAcknowledgments = configuration.selectiveAcknowledgments && options.sackPermitted
     timestamps = configuration.timestamps && options.timestamp != nil
+    if let stamp = options.timestamp {
+      recentTimestamp = stamp.value
+      recentTimestampTime = now
+    }
     accurateEcnMode = .notEcn
     let synAce = aceValue(of: segment)
     let synIpMark = ipMark ?? .notEct
@@ -420,6 +480,7 @@ public struct TcpConnectionCore {
     if answer != 0, synAce == TcpAccurateEcn.clientSynAce {
       accurateEcnMode = .accurate(synMark: synIpMark)
     }
+    synAckAccurateAce = answer == 0 ? nil : answer
     state = .synReceived
     let sequence = sendNext
     emit(
@@ -430,6 +491,7 @@ public struct TcpConnectionCore {
     sendNext = sendNext + 1
     retransmissionDeadline = now + roundTrip.timeout
     lastUnacknowledgedChange = now
+    lastInputAt = now
     return true
   }
 
@@ -586,6 +648,10 @@ public struct TcpConnectionCore {
     }
     selectiveAcknowledgments = selectiveAcknowledgments && options.sackPermitted
     timestamps = timestamps && options.timestamp != nil
+    if let stamp = options.timestamp {
+      recentTimestamp = stamp.value
+      recentTimestampTime = now
+    }
     let mode = TcpAccurateEcn.clientMode(synAckAce: aceValue(of: segment))
     accurateEcnMode = configuration.accurateEcn ? mode : .notEcn
     if case .accurate(let mark) = accurateEcnMode, mark == .ce {
@@ -600,7 +666,8 @@ public struct TcpConnectionCore {
         handshakeAce = nil
       }
       completeHandshake(
-        acknowledgment: segment.acknowledgment, window: segment.window, now: now,
+        acknowledgment: segment.acknowledgment, window: segment.window,
+        segmentSequence: segment.sequence, now: now,
         timestampEcho: options.timestamp?.value, accurateAce: handshakeAce,
         events: &events, handler: handler)
     } else {
@@ -613,6 +680,7 @@ public struct TcpConnectionCore {
       if answer != 0, aceValue(of: segment) == TcpAccurateEcn.clientSynAce {
         accurateEcnMode = .accurate(synMark: ipMark ?? .notEct)
       }
+      synAckAccurateAce = answer == 0 ? nil : answer
       emit(
         sequence: initialSendSequence, flags: [.syn, .ack], payloadBytes: 0,
         cause: .synAck, now: now, timestampEcho: options.timestamp?.value,
@@ -638,7 +706,9 @@ public struct TcpConnectionCore {
       emit(
         sequence: initialSendSequence, flags: [.syn, .ack], payloadBytes: 0,
         cause: .synAck, now: now, timestampEcho: options.timestamp?.value,
-        handler: handler)
+        accurateAce: synAckAccurateAce, handler: handler)
+      _ = flights.noteRetransmission(
+        index: 0, now: now, timestamp: timestamps ? timestampValue(now: now) : nil)
       return
     }
     guard segment.flags.contains(.ack) else { return }
@@ -652,12 +722,14 @@ public struct TcpConnectionCore {
       _ = accurateSender.serverHandshake(ace: aceValue(of: segment))
     }
     completeHandshake(
-      acknowledgment: segment.acknowledgment, window: segment.window, now: now,
+      acknowledgment: segment.acknowledgment, window: segment.window,
+      segmentSequence: segment.sequence, now: now,
       timestampEcho: options.timestamp?.value, events: &events, handler: handler)
   }
 
   private mutating func completeHandshake(
-    acknowledgment: TcpSequenceNumber, window: UInt16, now: UInt64,
+    acknowledgment: TcpSequenceNumber, window: UInt16,
+    segmentSequence: TcpSequenceNumber, now: UInt64,
     timestampEcho: UInt32?, accurateAce: UInt8? = nil,
     events: inout TcpConnectionEvents, handler: TcpEmitHandler
   ) {
@@ -679,8 +751,8 @@ public struct TcpConnectionCore {
     // first RFC 9293 send-window update. Without taking it here the sender
     // would remain behind the zero initial window even though the peer has
     // advertised space.
-    sendWindow = Int(window) << Int(peerWindowScale)
-    sendWindowUpdateSequence = receiveWindow.receiveNext
+    sendWindow = scaledPeerWindow(window)
+    sendWindowUpdateSequence = segmentSequence
     sendWindowUpdateAcknowledgment = acknowledgment
     state = .established
     events.becameEstablished = true
@@ -689,6 +761,11 @@ public struct TcpConnectionCore {
       now: now, timestampEcho: timestampEcho, accurateAce: accurateAce,
       handler: handler)
     pump(now: now, maximumSegments: 8, emit: handler)
+  }
+
+  private func scaledPeerWindow(_ window: UInt16) -> Int {
+    let shifted = UInt64(window) << UInt64(min(peerWindowScale, 14))
+    return Int(min(UInt64(Int.max), shifted))
   }
 
   private func sequenceAcceptable(_ segment: TcpSegmentView) -> Bool {
@@ -703,10 +780,47 @@ public struct TcpConnectionCore {
     return endOffset > 0 && offset < window
   }
 
+  private func timestampIsBefore(_ left: UInt32, _ right: UInt32) -> Bool {
+    Int32(bitPattern: left &- right) < 0
+  }
+
   private mutating func inputSynchronized(
     _ segment: TcpSegmentView, options: TcpInputOptionSummary, ipMark: TcpIpEcn?,
     now: UInt64, events: inout TcpConnectionEvents, handler: TcpEmitHandler
   ) {
+    // A retransmission of the peer's FIN in TIME-WAIT restarts the full
+    // two-MSL wait. Such a segment is behind RCV.NXT by construction, so it
+    // must be recognized before the ordinary synchronized-state window test.
+    if state == .timeWait, segment.flags.contains(.fin) {
+      let finAt = segment.sequence + segment.payload.count
+      if finAt + 1 == receiveWindow.receiveNext {
+        enterTimeWait(now: now)
+        emit(
+          sequence: sendNext, flags: [.ack], payloadBytes: 0,
+          cause: .acknowledgment, now: now, timestampEcho: options.timestamp?.value,
+          handler: handler)
+        return
+      }
+    }
+
+    if timestamps, !segment.flags.contains(.rst) {
+      // RFC 7323: once timestamps are negotiated they are mandatory on
+      // non-RST segments. PAWS drops old timestamp evidence but answers it
+      // with a current ACK so the peer learns the receive edge.
+      guard let stamp = options.timestamp else { return }
+      let pawsWindow: UInt64 = 24 * 24 * 3_600 * 1_000_000_000
+      if let recent = recentTimestamp,
+        timestampIsBefore(stamp.value, recent),
+        now >= recentTimestampTime, now - recentTimestampTime < pawsWindow
+      {
+        emit(
+          sequence: sendNext, flags: [.ack], payloadBytes: 0,
+          cause: .acknowledgment, now: now, timestampEcho: recent,
+          handler: handler)
+        return
+      }
+    }
+
     guard sequenceAcceptable(segment) else {
       emit(
         sequence: sendNext, flags: [.ack], payloadBytes: 0, cause: .acknowledgment,
@@ -732,6 +846,16 @@ public struct TcpConnectionCore {
     }
     guard segment.flags.contains(.ack) else { return }
 
+    if let stamp = options.timestamp,
+      segment.sequence.isAtOrBefore(lastAcknowledgmentSent)
+    {
+      recentTimestamp = stamp.value
+      recentTimestampTime = now
+    }
+    lastInputAt = now
+    keepaliveUnanswered = 0
+    keepaliveDeadline = nil
+
     // Accurate ECN packet feedback counts packets before transport content
     // is interpreted; byte feedback counts only accepted payload below.
     if ipMark == .ce, case .accurate = accurateEcnMode {
@@ -740,9 +864,22 @@ public struct TcpConnectionCore {
 
     var deliveredPayload = 0
     var deliveredUnits = 0
+    var newlyCumulativePayload = 0
     var measuredRtt: UInt64 = 0
     var newestDelivery: TcpFlightRecord?
     var ackAdvanced = false
+    // AccECN freshness: a superseded ACK consumes no feedback. When the
+    // cumulative number does not advance, a strictly newer echoed timestamp
+    // is the proof RFC 9768 Appendix A uses that this is fresh feedback.
+    var timestampIsNewer = false
+    if let echo = options.timestamp?.echo {
+      if let latest = latestTimestampEcho {
+        timestampIsNewer = Int32(bitPattern: echo &- latest) > 0
+      } else {
+        timestampIsNewer = true
+      }
+      if timestampIsNewer { latestTimestampEcho = echo }
+    }
     if segment.acknowledgment.isAfter(sendUnacknowledged) {
       if segment.acknowledgment.isAfter(sendNext) {
         // ACK of something not yet sent: answer with the current ACK and
@@ -768,11 +905,14 @@ public struct TcpConnectionCore {
         duplicateAcknowledgments = 0
         deliveredUnits += cumulative.sequenceUnits
         deliveredPayload += cumulative.payloadBytes
+        newlyCumulativePayload = cumulative.payloadBytes
         deliveredBytesTotal += UInt64(cumulative.payloadBytes)
         sendUnacknowledged = segment.acknowledgment
         sendBuffer.discardThrough(segment.acknowledgment)
         roundTrip.resetBackoff()
+        retransmissionAttempts = 0
         lastUnacknowledgedChange = now
+        armTailLossProbe(now: now)
         if let point = recoveryPoint, sendUnacknowledged.isAtOrAfter(point) {
           recoveryPoint = nil
           congestion.resume(now: now)
@@ -792,7 +932,7 @@ public struct TcpConnectionCore {
       || (sendWindowUpdateSequence == segment.sequence
         && sendWindowUpdateAcknowledgment.isAtOrBefore(segment.acknowledgment))
     {
-      sendWindow = Int(segment.window) << Int(peerWindowScale)
+      sendWindow = scaledPeerWindow(segment.window)
       sendWindowUpdateSequence = segment.sequence
       sendWindowUpdateAcknowledgment = segment.acknowledgment
     }
@@ -849,40 +989,63 @@ public struct TcpConnectionCore {
       hasDuplicateSack: hasDsack, sendUnacknowledged: sendUnacknowledged,
       sendNext: sendNext, segmentsSacked: countSackedFlights(),
       inRecovery: recoveryPoint != nil, exitingRecovery: false)
+    var newlyLostUnits = 0
     if let newest = newestDelivery {
-      if let remaining = flights.detectRackLosses(
+      let detection = flights.detectRackLosses(
         deliveredSent: rack.deliveredSent == 0 ? newest.lastSent : rack.deliveredSent,
         deliveredEnd: rack.deliveredEnd.rawValue == 0 ? newest.end : rack.deliveredEnd,
         roundTripTime: max(rack.rackRoundTripTime, measuredRtt),
         reorderingWindow: reoWindow, now: now)
-      {
+      newlyLostUnits += detection.newlyLostUnits
+      if let remaining = detection.timer {
         reorderingDeadline = now + remaining
       } else {
         reorderingDeadline = nil
       }
     }
 
-    if flights.lostUnits > 0, recoveryPoint == nil {
+    if newlyLostUnits > 0, recoveryPoint == nil {
       recoveryPoint = sendNext
       lossInRecovery = true
       events.congestionLoss = true
       congestion.congestion(now: now)
     }
 
+    // Decode AccECN feedback exactly once for a non-superseded ACK. The
+    // byte-counter option is exact when present; the ACE packet count is
+    // the specified fallback and is converted conservatively in MSS units.
+    var ceMarkedBytes: UInt64 = 0
+    if case .accurate = accurateEcnMode {
+      let aceDelta = accurateSender.decode(
+        ace: aceValue(of: segment), newlyAcknowledgedBytes: newlyCumulativePayload,
+        timestampIsNewer: timestampIsNewer, maximumSegmentSize: maximumSegmentSize)
+      var exactCeBytes: UInt64?
+      if let option = options.accurateEcn,
+        let decoded = accurateByteSender.decode(
+          option, newlyAcknowledgedBytes: newlyCumulativePayload,
+          timestampIsNewer: timestampIsNewer)
+      {
+        exactCeBytes = decoded.ce
+      }
+      if let exact = exactCeBytes {
+        ceMarkedBytes = exact
+      } else if let packets = aceDelta {
+        ceMarkedBytes = UInt64(packets) * UInt64(max(1, maximumSegmentSize))
+      }
+    }
+
     // Feed the selected congestion-control law one exact aggregate sample
     // for this ACK. BBR consumes the delivery rate; CUBIC and Prague use
     // the byte/CE/round fields of the same measurement.
-    if deliveredUnits > 0 || sackedBytes > 0 {
+    if deliveredUnits > 0 || sackedBytes > 0 || ceMarkedBytes > 0 || newlyLostUnits > 0 {
       var sample = TcpCongestionAck(
         deliveredBytes: UInt64(deliveredPayload),
-        lostBytes: UInt64(max(0, flights.lostUnits)),
+        lostBytes: UInt64(newlyLostUnits),
         inflightBytes: UInt64(max(0, flights.outstandingUnits)),
         roundTripTime: measuredRtt,
         applicationLimited: newestDelivery?.applicationLimited ?? false,
-        ceMarkedBytes: 0,
-        roundEnded: newestDelivery.map { delivery in
-          delivery.end.isAfter(sendUnacknowledged) || ackAdvanced
-        } ?? false,
+        ceMarkedBytes: ceMarkedBytes,
+        roundEnded: ackAdvanced,
         now: now)
       if measuredRtt > 0, newestDelivery != nil {
         // The transport's delivery-rate sample is bytes newly delivered
@@ -908,8 +1071,19 @@ public struct TcpConnectionCore {
     // Fast retransmit fallback for non-SACK paths and very small flights.
     // RACK is primary; the duplicate threshold remains as the compatibility
     // trigger RFC 8985 explicitly replaces but must interoperate with.
-    if duplicateAcknowledgments >= 3, let lost = flights.firstLost() {
-      retransmit(lost.index, now: now, probe: false, emit: handler)
+    if duplicateAcknowledgments >= 3, recoveryPoint == nil {
+      // RFC 5681 compatibility fallback. RACK normally proves loss through
+      // time and SACK evidence; when neither is available the third strict
+      // duplicate ACK itself declares the oldest outstanding flight lost,
+      // once per recovery episode rather than on every later duplicate.
+      if flights.firstLost() == nil { _ = flights.markFirstOutstandingLost() }
+      if let lost = flights.firstLost() {
+        recoveryPoint = sendNext
+        lossInRecovery = true
+        events.congestionLoss = true
+        congestion.congestion(now: now)
+        retransmit(lost.index, now: now, probe: false, emit: handler)
+      }
     }
 
     if acknowledgmentPending {
@@ -953,9 +1127,12 @@ public struct TcpConnectionCore {
       if insert.newlyReceivedBytes > 0 {
         acknowledgmentPending = true
         unacknowledgedContiguousBytes += insert.newlyReceivedBytes
-        if let mark = ipMark {
-          accurateByteReceiver.data(mark: mark, bytes: insert.newlyReceivedBytes)
-        }
+      }
+      if let mark = ipMark {
+        // Byte-counter feedback is wire reception accounting, not stream
+        // admission accounting: retransmitted duplicates were packets on
+        // the wire and their CE marks still require accurate feedback.
+        accurateByteReceiver.data(mark: mark, bytes: segment.payload.count)
       }
       if receiveBytesAvailable > 0 { events.dataAvailable = true }
     }
@@ -1025,6 +1202,29 @@ public struct TcpConnectionCore {
     }
   }
 
+  /// Start or restart the TLP PTO after forward progress as RFC 8985
+  /// specifies. It is deliberately not armed inside fast/RTO recovery or
+  /// while SACK scoreboard evidence exists; those cases are already covered
+  /// by the reordering timer, limited transmit or F-RTO style recovery.
+  private mutating func armTailLossProbe(now: UInt64) {
+    guard flights.outstandingUnits > 0, recoveryPoint == nil,
+      flights.selectivelyAcknowledgedUnits == 0
+    else {
+      probeDeadline = nil
+      return
+    }
+    let rto = retransmissionDeadline == 0 ? now + roundTrip.timeout : retransmissionDeadline
+    let flightSegments = max(1, flights.outstandingUnits / max(maximumSegmentSize, 1))
+    let interval = tailLossProbe.probeTimeout(
+      smoothedRoundTripTime: roundTrip.smoothed,
+      flightSizeSegments: flightSegments,
+      maximumAcknowledgmentDelay: configuration.maximumAcknowledgmentDelay,
+      now: now, retransmissionDeadline: rto)
+    // probeTimeout returns zero when the RTO has already won; zero is not
+    // a license to fire a TLP immediately in its place.
+    probeDeadline = interval == 0 ? nil : now + interval
+  }
+
   /// Drive output: lost retransmissions first, then new payload within the
   /// receive and congestion windows, then FIN. Emission is synchronous and
   /// bounded by `maximumSegments` so a caller's packet queue cannot be
@@ -1032,14 +1232,18 @@ public struct TcpConnectionCore {
   public mutating func pump(
     now: UInt64, maximumSegments: Int, emit handler: TcpEmitHandler
   ) {
-    guard maximumSegments > 0, state.dataMayFlow || finPending else { return }
+    guard maximumSegments > 0 else { return }
     var emitted = 0
 
+    // Loss repair is legal in every state that has an unacknowledged flight.
+    // In particular SYN and SYN/ACK retransmission must not be suppressed
+    // merely because synchronized-state data may not flow yet.
     while emitted < maximumSegments, let lost = flights.firstLost() {
       retransmit(lost.index, now: now, probe: false, emit: handler)
       emitted += 1
     }
 
+    guard state.dataMayFlow || finPending else { return }
     while emitted < maximumSegments {
       let unsent = sendNext.bytesForward(to: sendBuffer.endSequence)
       let usableWindow = usablePeerWindow()
@@ -1073,6 +1277,7 @@ public struct TcpConnectionCore {
           sequence: sequence, payloadBytes: allowance, syn: false, fin: false, now: now)
         sendNext = sendNext + allowance
         retransmissionDeadline = now + roundTrip.timeout
+        armTailLossProbe(now: now)
         emitted += 1
         continue
       }
@@ -1096,8 +1301,16 @@ public struct TcpConnectionCore {
       break
     }
 
-    if usablePeerWindow() == 0, flights.outstandingUnits > 0 {
-      zeroWindowDeadline = now + configuration.zeroWindowProbeInterval
+    let unsentRemainder = sendNext.bytesForward(to: sendBuffer.endSequence)
+    if usablePeerWindow() == 0,
+      flights.outstandingUnits > 0 || unsentRemainder > 0
+    {
+      // The persist timer is a stable deadline, not a delay re-promised on
+      // every pump; resetting it whenever output is examined would starve
+      // the probe forever on a busy connection.
+      if zeroWindowDeadline == nil {
+        zeroWindowDeadline = now + configuration.zeroWindowProbeInterval
+      }
     } else {
       zeroWindowDeadline = nil
     }
@@ -1133,18 +1346,12 @@ public struct TcpConnectionCore {
   /// the caller comparing `delayedAcknowledgmentTimer`/`timeWaitTimer`.
   public func lossTimer(now: UInt64) -> TcpLossTimer {
     if let deadline = reorderingDeadline { return .reordering(deadline: deadline) }
+    if let zero = zeroWindowDeadline { return .zeroWindowProbe(deadline: zero) }
     if flights.outstandingUnits == 0 { return .none }
     let rto = retransmissionDeadline == 0 ? now + roundTrip.timeout : retransmissionDeadline
-    if tailLossProbe.probeEnd != nil || tailLossProbe.mayProbe {
-      let flightSegments = max(1, flights.outstandingUnits / max(maximumSegmentSize, 1))
-      let pto = tailLossProbe.probeTimeout(
-        smoothedRoundTripTime: roundTrip.smoothed,
-        flightSizeSegments: flightSegments,
-        maximumAcknowledgmentDelay: configuration.maximumAcknowledgmentDelay,
-        now: now, retransmissionDeadline: rto)
-      if pto > 0 { return .tailLossProbe(deadline: now + pto) }
+    if let probe = probeDeadline, probe < rto {
+      return .tailLossProbe(deadline: probe)
     }
-    if let zero = zeroWindowDeadline { return .zeroWindowProbe(deadline: zero) }
     return .retransmissionTimeout(deadline: rto)
   }
 
@@ -1175,6 +1382,7 @@ public struct TcpConnectionCore {
       reorderingDeadline = nil
       pump(now: now, maximumSegments: 8, emit: handler)
     case .tailLossProbe:
+      probeDeadline = nil
       if tailLossProbe.mayProbe {
         // Prefer unsent data. If none exists, probe with the highest-sequence
         // outstanding flight, exactly the ambiguity-resolving choice RFC 8985
@@ -1205,6 +1413,14 @@ public struct TcpConnectionCore {
       }
       retransmissionDeadline = now + roundTrip.timeout
     case .retransmissionTimeout:
+      retransmissionAttempts += 1
+      if configuration.maximumRetransmissionAttempts > 0,
+        retransmissionAttempts > configuration.maximumRetransmissionAttempts
+      {
+        events.timedOut = true
+        transitionClosed(events: &events)
+        return events
+      }
       roundTrip.backoff()
       congestion.timeout(inflightBytes: UInt64(max(0, flights.outstandingUnits)), now: now)
       _ = flights.markLossesOnTimeout(
@@ -1214,11 +1430,30 @@ public struct TcpConnectionCore {
       pump(now: now, maximumSegments: 1, emit: handler)
       retransmissionDeadline = now + roundTrip.timeout
     case .zeroWindowProbe:
-      // A zero-window probe carries one byte of the oldest unacknowledged
-      // data when available. It is not a new sequence commitment: the byte
-      // already belongs to the first flight, and its retransmission state
-      // is updated rather than duplicated.
-      if usablePeerWindow() == 0, let first = flights.flight(0), first.payloadBytes > 0 {
+      guard usablePeerWindow() == 0 else {
+        zeroWindowDeadline = nil
+        break
+      }
+      let unsent = sendNext.bytesForward(to: sendBuffer.endSequence)
+      if unsent > 0 {
+        // Prefer one byte of new data. This both probes the window and
+        // commits sequence space exactly once; when the window opens the
+        // byte is ordinary forward progress rather than a duplicate probe.
+        let sequence = sendNext
+        emit(
+          sequence: sequence, flags: [.ack], payloadBytes: 1,
+          cause: .zeroWindowProbe, now: now, payloadStart: sequence,
+          handler: handler)
+        recordNewFlight(
+          sequence: sequence, payloadBytes: 1, syn: false, fin: false,
+          now: now, probe: true)
+        sendNext = sendNext + 1
+        retransmissionDeadline = now + roundTrip.timeout
+        zeroWindowDeadline = now + configuration.zeroWindowProbeInterval
+      } else if let first = flights.flight(0), first.payloadBytes > 0 {
+        // With nothing unsent, probe with one byte of the oldest
+        // unacknowledged payload. The byte already belongs to that flight,
+        // so the scoreboard records timing rather than duplicate ownership.
         let payloadStart = first.sequence + (first.includesSyn ? 1 : 0)
         emit(
           sequence: payloadStart, flags: [.ack], payloadBytes: 1,
@@ -1232,6 +1467,66 @@ public struct TcpConnectionCore {
         zeroWindowDeadline = nil
       }
     }
+    return events
+  }
+
+  private func saturatingDeadline(_ base: UInt64, _ delay: UInt64) -> UInt64 {
+    base > UInt64.max - delay ? UInt64.max : base + delay
+  }
+
+  /// Deadline of the RFC 5482 user-timeout check, or nil when the policy is
+  /// disabled or no sequence space is unacknowledged. The clock starts at the
+  /// oldest unacknowledged byte/SYN/FIN becoming outstanding and restarts
+  /// only on cumulative forward acknowledgment, not on duplicate evidence.
+  public func userTimeoutTimer() -> UInt64? {
+    guard configuration.userTimeout > 0, flights.count > 0 else { return nil }
+    return saturatingDeadline(lastUnacknowledgedChange, configuration.userTimeout)
+  }
+
+  /// Expire the RFC 5482 user timeout previously observed through
+  /// `userTimeoutTimer`. Closing is silent: the peer has already failed to
+  /// acknowledge within the application's explicit bound.
+  @discardableResult
+  public mutating func userTimeoutExpired(now: UInt64) -> TcpConnectionEvents {
+    var events = TcpConnectionEvents()
+    guard let deadline = userTimeoutTimer(), now >= deadline else { return events }
+    events.timedOut = true
+    transitionClosed(events: &events)
+    return events
+  }
+
+  /// The next keep-alive probe deadline, or nil when keep-alives are disabled
+  /// or the state machine is still responsible for handshake/close progress.
+  public func keepaliveTimer() -> UInt64? {
+    guard let keepalive = configuration.keepalive,
+      keepalive.count > 0, keepalive.interval > 0,
+      state == .established || state == .closeWait
+    else { return nil }
+    if let deadline = keepaliveDeadline { return deadline }
+    return saturatingDeadline(lastInputAt, keepalive.idle)
+  }
+
+  /// Send or conclude one keep-alive probe generation. Probes are zero-length
+  /// ACKs one sequence number behind SND.UNA, consume no sequence space and
+  /// never enter the retransmission scoreboard. Any acceptable input resets
+  /// the unanswered count; only sustained silence can close the connection.
+  @discardableResult
+  public mutating func keepaliveExpired(now: UInt64, emit handler: TcpEmitHandler) -> TcpConnectionEvents {
+    var events = TcpConnectionEvents()
+    guard let keepalive = configuration.keepalive,
+      state == .established || state == .closeWait,
+      let due = keepaliveTimer(), now >= due
+    else { return events }
+    if keepaliveUnanswered >= keepalive.count {
+      events.timedOut = true
+      transitionClosed(events: &events)
+      return events
+    }
+    emit(
+      sequence: sendUnacknowledged - UInt32(1), flags: [.ack], payloadBytes: 0,
+      cause: .keepalive, now: now, handler: handler)
+    keepaliveUnanswered += 1
+    keepaliveDeadline = saturatingDeadline(now, keepalive.interval)
     return events
   }
 

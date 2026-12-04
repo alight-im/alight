@@ -159,12 +159,34 @@ public struct VirtFaultDirector: ~Copyable {
   }
 
   private func releaseTransaction(_ slot: Int) {
+    // Every path that releases a transaction without a successful publish
+    // still owes the ledger its begin-time admission. The success path clears
+    // the field when publication converts the admission into a consumer, so
+    // withdrawal here is exactly the unfinished faults, never double-counted.
+    if let admission = transactions[slot].admissionHandoff {
+      _ = handoffs.withdrawAdmission(admission)
+    }
     let generation = transactions[slot].generation
     transactions[slot] = VirtFaultTransactionRecord()
     transactions[slot].generation = generation
     transactions[slot].freeNext = transactionState.pointee.freeHead
     transactionState.pointee.freeHead = slot
     transactionState.pointee.activeCount -= 1
+  }
+
+  /// Whether the operation publishes the same backing frame it classified.
+  /// Only these operations need the backing epoch admitted when the fault
+  /// begins: their publication target exists before the backing operation
+  /// runs, so a storage handoff of that backing can complete while their I/O
+  /// is in flight. Replacement-producing operations publish storage that did
+  /// not exist in the object before their own completion, which no transfer
+  /// can have targeted, and take their admission when the replacement is
+  /// known.
+  private func operationPublishesClassifiedBacking(_ operation: VirtBackingOperation) -> Bool {
+    switch operation {
+    case .none, .pagerRead, .pagerWriteUpgrade: return true
+    case .zeroFill, .copyOnWrite, .copyPrivateFile, .decompress, .swapIn: return false
+    }
   }
 
   private func mutation(for operation: VirtBackingOperation) -> VirtBackingMutation? {
@@ -190,7 +212,12 @@ public struct VirtFaultDirector: ~Copyable {
   /// produced by the serialized address-space owner. If the plan mutates or
   /// upgrades backing, handoff admission is closed before the first step is
   /// returned, so no new consumer can be published while revocation is in
-  /// progress.
+  /// progress. A fault that will publish the backing it classified takes its
+  /// ledger admission now, before any backing I/O may leave the memory owner's
+  /// serialization: the admission handle's generation is the epoch proof that
+  /// lets publication refuse storage whose handoff completed while the fault
+  /// was in flight, retrying the access as a fresh fault instead of mapping
+  /// storage the object no longer owns.
   public borrowing func begin(
     _ request: VirtFaultRequest, lookup: VirtMappingLookup
   ) -> VirtFaultStart {
@@ -199,6 +226,20 @@ public struct VirtFaultDirector: ~Copyable {
       return .terminal(terminal)
     case .resolve(let plan):
       let mutation = mutation(for: plan.operation)
+      // The admission precedes the transfer request: an admission can open
+      // only while the epoch is open, and a shared-file write upgrade closes
+      // admission for its own backing. Admissions never block transfers, so
+      // taking it first costs the mutation nothing.
+      var admission: VirtHandoffHandle? = nil
+      if operationPublishesClassifiedBacking(plan.operation) {
+        guard let opened = handoffs.openForPublication(
+          plan.backing.identity, kind: plan.backing.kind, lease: plan.backing.lease)
+        else {
+          return .terminal(handoffAdmissionFailure(plan.backing.identity))
+        }
+        admission = opened
+      }
+
       if let mutation {
         let status = handoffs.requestTransfer(
           plan.backing.identity, kind: plan.backing.kind, lease: plan.backing.lease,
@@ -207,8 +248,10 @@ public struct VirtFaultDirector: ~Copyable {
         case .ready, .revokeRequired:
           break
         case .conflict:
+          if let admission { _ = handoffs.withdrawAdmission(admission) }
           return .terminal(.retry)
         case .invalid:
+          if let admission { _ = handoffs.withdrawAdmission(admission) }
           return .terminal(transferFailure(plan.backing.identity))
         }
       }
@@ -218,6 +261,9 @@ public struct VirtFaultDirector: ~Copyable {
         transactionState.pointee.activeCount < transactions.count,
         transactions[slot].generation != .max
       else {
+        if let admission {
+          _ = handoffs.withdrawAdmission(admission)
+        }
         if let mutation {
           _ = handoffs.cancelTransfer(plan.backing.identity, mutation: mutation)
         }
@@ -234,6 +280,7 @@ public struct VirtFaultDirector: ~Copyable {
       transactions[slot].publication = plan.publication
       transactions[slot].mappingEpoch = plan.mappingEpoch
       transactions[slot].mutation = mutation
+      transactions[slot].admissionHandoff = admission
       transactions[slot].state = plan.revocation == .none ? .awaitingBacking : .awaitingRevocation
       transactionState.pointee.activeCount += 1
       let first: VirtFaultStep = plan.revocation == .none
@@ -440,12 +487,30 @@ public struct VirtFaultDirector: ~Copyable {
     // backing transfer revocation cannot enumerate. The backing operation is
     // complete at this point; refusing publication is a kernel configuration
     // failure, not a silent fallback or an unindexed mapping.
-    guard let admission = handoffs.openForPublication(
-      finalBacking.identity, kind: finalBacking.kind, lease: finalBacking.lease)
-    else {
-      let failure = handoffAdmissionFailure(finalBacking.identity)
-      releaseTransaction(slot)
-      return VirtBackingAdvance(step: .terminal(failure), handoff: handoff)
+    // The begin-time admission names the backing the fault classified. A
+    // completion that honestly replaced backing — a private copy, zero fill,
+    // decompression or swap-in — publishes storage that admission does not
+    // cover, so it is withdrawn and the replacement is admitted now. A
+    // completion that kept the classified backing reuses the begin-time
+    // admission: if that backing's epoch closed during the I/O the handle is
+    // already stale and publication will refuse it, which is the proof this
+    // admission exists to provide.
+    var admission = transactions[slot].admissionHandoff
+    if let existing = admission, finalIdentity != old.identity {
+      _ = handoffs.withdrawAdmission(existing)
+      transactions[slot].admissionHandoff = nil
+      admission = nil
+    }
+    if admission == nil {
+      guard let opened = handoffs.openForPublication(
+        finalBacking.identity, kind: finalBacking.kind, lease: finalBacking.lease)
+      else {
+        let failure = handoffAdmissionFailure(finalBacking.identity)
+        releaseTransaction(slot)
+        return VirtBackingAdvance(step: .terminal(failure), handoff: handoff)
+      }
+      admission = opened
+      transactions[slot].admissionHandoff = admission
     }
     let publication = transactions[slot].publication
     let write = publication.permission == .writable
@@ -547,15 +612,24 @@ public struct VirtFaultDirector: ~Copyable {
         return .terminal(.tablesRefused)
       }
       guard handoffs.publish(handoffHandle, write: write) else {
+        // Publication is refused when the admission's backing epoch closed
+        // or entered a transfer while the fault was in flight. That is a lost
+        // race, never a configuration failure: the access retries as a fresh
+        // fault and classifies whatever backing the object carries now. The
+        // stale admission itself is withdrawn with the transaction release.
         _ = shares.cancelPublicationReservation(reservation)
-        let failure = handoffAdmissionFailure(backing.identity)
         releaseTransaction(slot)
-        return .terminal(failure)
+        return .terminal(.retry)
       }
+      // The admission is consumed by the conversion into a consumer; the
+      // transaction must not withdraw it when it releases.
+      transactions[slot].admissionHandoff = nil
       guard shares.commitPublication(reservation) else {
         // This is unreachable when the serialized caller uses the handle pair
         // returned by one reservation. If a malformed integration reaches it,
-        // reverse both sides of admission rather than leaving them split.
+        // reverse both sides of admission rather than leaving them split. The
+        // publish conversion already consumed the admission, so unpublishing
+        // the consumer leaves nothing further to withdraw.
         _ = handoffs.unpublish(handoffHandle, write: write)
         _ = shares.cancelPublicationReservation(reservation)
         releaseTransaction(slot)

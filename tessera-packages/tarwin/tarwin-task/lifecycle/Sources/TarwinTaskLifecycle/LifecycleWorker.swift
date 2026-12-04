@@ -1,0 +1,93 @@
+import KCore
+import TarwinCallKernel
+import TarwinMemoryKernel
+
+/// One bounded lifecycle maintenance round. Both counters are costs of work
+/// actually performed, not of queue entries merely examined; callers use them
+/// to decide whether the worker must run again before idling.
+public struct LifecycleWorkerReport: Sendable, Equatable {
+  public var standing = LifecycleStandingDrain()
+  public var footprintViolations = LifecycleFootprintViolationDrain()
+  public var memorySettlePasses = 0
+
+  public init() {}
+
+  public var hasRemainingWork: Bool {
+    standing.remaining || footprintViolations.remaining
+  }
+}
+
+/// The sleepable worker edge of task lifecycle composition. Interrupts and
+/// call paths only enqueue level state; this worker is the one place that
+/// drains standing projections, resolves deferred job-footprint violations
+/// and settles queued address-space teardown. Every drain is explicitly
+/// bounded so the worker can run beneath a memory or scheduling deadline and
+/// cannot be captured by a continually refilled queue. It is unsafe to use
+/// because it stores the composition's pinned task, registry and memory-space
+/// addresses; the caller owns their lifetimes for the worker's whole use.
+@unsafe public struct LifecycleWorker<Lock: KernelSleepLockBackend, Machine: MemoryCallMachine>
+where Machine.MemoryLock == Lock {
+  public var registry: UnsafeMutablePointer<TaskLifecycleRegistry<Lock>>
+  public var tasks: UnsafeMutablePointer<KernelTaskSpace>
+  public var memory: UnsafePointer<KernelMemorySpace<Lock>>
+  public var machine: Machine
+
+  @_semantics("tarwin.context.any")
+  public init(
+    registry: UnsafeMutablePointer<TaskLifecycleRegistry<Lock>>,
+    tasks: UnsafeMutablePointer<KernelTaskSpace>,
+    memory: UnsafePointer<KernelMemorySpace<Lock>>,
+    machine: Machine
+  ) {
+    unsafe self.registry = registry
+    unsafe self.tasks = tasks
+    unsafe self.memory = memory
+    unsafe self.machine = machine
+  }
+
+  /// Run one round. `maximum` bounds each intrusive queue independently;
+  /// memory settle itself is the memory manager's pending-work edge. Memory
+  /// teardown completions reach the registry through
+  /// `MemoryCallMachine.addressSpaceReleased` rather than a return count.
+  @_semantics("tarwin.context.sleepable")
+  @discardableResult
+  public mutating func run(maximum: Int) -> LifecycleWorkerReport {
+    var report = LifecycleWorkerReport()
+    report.standing = unsafe registry.pointee.drainStandingKicks(tasks: tasks, maximum: maximum)
+    report.footprintViolations = unsafe registry.pointee.drainFootprintViolations(
+      tasks: tasks, maximum: maximum, machine: machine)
+    unsafe KernelMemorySpace<Lock>.settle(memory, machine: machine)
+    report.memorySettlePasses = 1
+    return report
+  }
+
+  /// Run rounds until no lifecycle-owned work remains or `maximumRounds` is
+  /// exhausted. The round cap is part of the worker contract: there is no
+  /// hidden unbounded loop in the kernel composition.
+  @_semantics("tarwin.context.sleepable")
+  @discardableResult
+  public mutating func runUntilIdle(maximum: Int, maximumRounds: Int) -> LifecycleWorkerReport {
+    var total = LifecycleWorkerReport()
+    var rounds = 0
+    while rounds < maximumRounds {
+      let round = unsafe run(maximum: maximum)
+      rounds += 1
+      total.memorySettlePasses += 1
+      total.standing.popped += round.standing.popped
+      total.standing.applied += round.standing.applied
+      total.standing.missing += round.standing.missing
+      total.footprintViolations.popped += round.footprintViolations.popped
+      total.footprintViolations.resolved += round.footprintViolations.resolved
+      total.footprintViolations.terminationRequested += round.footprintViolations.terminationRequested
+      total.footprintViolations.missing += round.footprintViolations.missing
+      if !(round.standing.remaining || round.footprintViolations.remaining) {
+        total.standing.remaining = false
+        total.footprintViolations.remaining = false
+        return total
+      }
+    }
+    total.standing.remaining = unsafe registry.pointee.hasStandingKicks()
+    total.footprintViolations.remaining = unsafe registry.pointee.hasFootprintViolations()
+    return total
+  }
+}

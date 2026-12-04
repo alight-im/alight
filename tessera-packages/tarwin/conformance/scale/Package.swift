@@ -16,6 +16,7 @@ let package = Package(
     .package(path: "../../tarwin-task"),
     .package(path: "../../tarwin-sync"),
     .package(path: "../../tarwin-arch-hosted"),
+    .package(path: "../../tarwin-hv"),
   ],
   targets: [
     .testTarget(
@@ -30,6 +31,7 @@ let package = Package(
         .product(name: "TarwinTaskCore", package: "tarwin-task"),
         .product(name: "TarwinSync", package: "tarwin-sync"),
         .product(name: "TarwinArchHostedMachine", package: "tarwin-arch-hosted"),
+        .product(name: "TarwinHV", package: "tarwin-hv"),
       ],
       path: "tests/ScaleConformanceTests")
   ])

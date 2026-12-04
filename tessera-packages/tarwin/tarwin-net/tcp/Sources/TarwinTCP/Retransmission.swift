@@ -119,7 +119,8 @@ public struct TcpFlightRecord: Equatable, Sendable {
   public var retransmissionAmbiguous: Bool { retransmitted }
 
   mutating func addSelectiveCoverage(_ units: Int) {
-    selectivelyAcknowledgedUnits = min(sequenceUnits, selectivelyAcknowledgedUnits + units)
+    selectivelyAcknowledgedUnits = max(
+      0, min(sequenceUnits, selectivelyAcknowledgedUnits + units))
   }
   mutating func markLost() { lost = true }
   mutating func noteRetransmitted(now: UInt64, timestamp: UInt32?) {
@@ -138,6 +139,21 @@ public struct TcpCumulativeAcknowledgment: Equatable, Sendable {
   public var partialFlightAdvanced = false
   public var newestDelivered: TcpFlightRecord?
   public init() {}
+}
+
+/// The outcome of one RACK loss-detection pass. `timer` is the maximum
+/// positive remaining wait among still-pending candidates; the loss counts
+/// are only newly declared loss in this pass, never cumulative state echoed
+/// back as a fresh congestion signal.
+public struct TcpRackLossDetection: Equatable, Sendable {
+  public var newlyLostUnits = 0
+  public var newlyLostFlights = 0
+  public var timer: UInt64?
+  public init(newlyLostUnits: Int = 0, newlyLostFlights: Int = 0, timer: UInt64? = nil) {
+    self.newlyLostUnits = newlyLostUnits
+    self.newlyLostFlights = newlyLostFlights
+    self.timer = timer
+  }
 }
 
 /// A fixed-capacity sequence-ordered flight scoreboard in owner-supplied
@@ -282,7 +298,7 @@ public struct TcpFlightTable {
     var result = TcpCumulativeAcknowledgment()
     while count > 0 {
       let slot = self.slot(0)
-      var flight = records[slot]
+      let flight = records[slot]
       guard flight.end.isAtOrBefore(ack) else { break }
       result.sequenceUnits += flight.sequenceUnits
       result.payloadBytes += flight.payloadBytes
@@ -303,6 +319,12 @@ public struct TcpFlightTable {
     var flight = first
     var advance = first.sequence.bytesForward(to: ack)
     guard advance > 0 else { return result }
+    // A cumulative ACK is byte-granular and may retire a strict prefix of
+    // one wire flight. That prefix is still delivery evidence: report the
+    // pre-trim record so RTT/RACK use the original transmission, then keep
+    // the remainder as the sole owner of its sequence space.
+    delivered(flight)
+    result.newestDelivered = flight
     var payloadAdvanced = 0
     var unitsAdvanced = 0
     if flight.includesSyn {
@@ -403,16 +425,15 @@ public struct TcpFlightTable {
 
   /// RFC 8985 step 5. `deliveredSent`/`deliveredEnd` are the most recently
   /// transmitted delivered segment evidence, `roundTripTime` the RACK RTT
-  /// and `reorderingWindow` the current adaptive window. Returns the
-  /// reordering timer delay the pseudocode computes: the maximum positive
-  /// remaining wait among still-pending candidates, or nil when every
-  /// candidate was resolved or no candidate is before the delivered edge.
+  /// and `reorderingWindow` the current adaptive window. The result carries
+  /// newly declared loss separately from the reordering timer so congestion
+  /// control never mistakes old loss state for a fresh signal.
   @discardableResult
   public mutating func detectRackLosses(
     deliveredSent: UInt64, deliveredEnd: TcpSequenceNumber,
     roundTripTime: UInt64, reorderingWindow: UInt64, now: UInt64
-  ) -> UInt64? {
-    var timer: UInt64?
+  ) -> TcpRackLossDetection {
+    var result = TcpRackLossDetection()
     var link = sendFirst
     while link != 0 {
       let slot = link - 1
@@ -431,15 +452,17 @@ public struct TcpFlightTable {
       if deadline <= now {
         outstandingUnits -= flight.sequenceUnits
         lostUnits += flight.sequenceUnits
+        result.newlyLostUnits += flight.sequenceUnits
+        result.newlyLostFlights += 1
         records[slot].markLost()
         unlinkSendOrder(slot: slot)
         if firstLostHint < 0 { firstLostHint = logical(slot: slot) }
       } else {
-        timer = max(timer ?? 0, deadline - now)
+        result.timer = max(result.timer ?? 0, deadline - now)
       }
       link = next
     }
-    return timer
+    return result
   }
 
   /// RFC 8985 RTO rule: the first outstanding segment is always lost;
@@ -471,6 +494,28 @@ public struct TcpFlightTable {
       index += 1
     }
     return marked
+  }
+
+  /// Declare the oldest outstanding flight lost. This is the RFC 5681
+  /// fast-retransmit compatibility trigger when duplicate acknowledgment
+  /// evidence arrives on a path without enough SACK evidence for RACK to
+  /// declare loss by itself.
+  @discardableResult
+  public mutating func markFirstOutstandingLost() -> (index: Int, flight: TcpFlightRecord)? {
+    var index = 0
+    while index < count {
+      if let flight = flight(index), flight.outstanding {
+        let slot = self.slot(index)
+        records[slot].markLost()
+        unlinkSendOrder(slot: slot)
+        outstandingUnits -= flight.sequenceUnits
+        lostUnits += flight.sequenceUnits
+        firstLostHint = min(firstLostHint < 0 ? index : firstLostHint, index)
+        return (index, records[slot])
+      }
+      index += 1
+    }
+    return nil
   }
 
   /// The first flight currently declared lost at or after `index`. A hint

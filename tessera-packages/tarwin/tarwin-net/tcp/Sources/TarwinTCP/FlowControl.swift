@@ -42,7 +42,7 @@ public struct TcpSendBuffer {
   @discardableResult
   public mutating func append(_ source: UnsafeBufferPointer<UInt8>) -> Int {
     let amount = min(remaining, source.count)
-    guard amount > 0, let src = source.baseAddress, let dst = bytes.baseAddress else { return 0 }
+    guard amount > 0, let src = source.baseAddress, bytes.baseAddress != nil else { return 0 }
     var at = position(endSequence)
     for i in 0..<amount {
       bytes[at] = src[i]
@@ -57,7 +57,7 @@ public struct TcpSendBuffer {
   /// never accepted.
   public func copy(range: TcpSequenceRange, into output: UnsafeMutableBufferPointer<UInt8>) -> Bool {
     guard output.count >= range.length, range.start.isAtOrAfter(firstSequence),
-      range.end.isAtOrBefore(endSequence), let dst = output.baseAddress, let src = bytes.baseAddress
+      range.end.isAtOrBefore(endSequence), let dst = output.baseAddress, bytes.baseAddress != nil
     else { return false }
     var at = position(range.start)
     for i in 0..<range.length {
@@ -82,7 +82,7 @@ public struct TcpSendBuffer {
     let contiguous = min(range.length, capacity - start)
     func piece(_ at: Int, _ count: Int) -> UnsafeBufferPointer<UInt8> {
       UnsafeBufferPointer<UInt8>(
-        start: UnsafePointer(bitPattern: UInt(bitPattern: base.advanced(by: at))), count: count)
+        start: base.assumingMemoryBound(to: UInt8.self).advanced(by: at), count: count)
     }
     return (piece(start, contiguous), piece(0, range.length - contiguous))
   }
@@ -160,7 +160,7 @@ public struct TcpReassemblyWindow {
     sequence: TcpSequenceNumber, payload: UnsafeBufferPointer<UInt8>
   ) -> TcpReassemblyInsert {
     var result = TcpReassemblyInsert()
-    guard payload.count > 0, let src = payload.baseAddress, let dst = bytes.baseAddress
+    guard payload.count > 0, let src = payload.baseAddress, bytes.baseAddress != nil
     else { return result }
 
     var offset = Int(Int32(bitPattern: sequence.rawValue &- receiveNext.rawValue))
@@ -216,15 +216,12 @@ public struct TcpReassemblyWindow {
   }
 
   /// Contiguous acknowledged bytes available to the application at its
-  /// read edge, capped by `limit`.
+  /// read edge, capped by `limit`. `receiveNext` is, by construction, the
+  /// end of contiguous arrival; bytes before it remain present until read,
+  /// so the answer is arithmetic rather than a bit scan.
   public func contiguousAvailable(limit: Int) -> Int {
-    var amount = 0
-    let acknowledged = readNext.bytesForward(to: receiveNext)
-    while amount < min(min(limit, occupancy), acknowledged) {
-      if !bit(position(readNext + amount)) { break }
-      amount += 1
-    }
-    return amount
+    let acknowledged = max(0, readNext.bytesForward(to: receiveNext))
+    return min(limit, min(occupancy, acknowledged))
   }
 
   /// Move contiguous payload to the caller and advance the application's
@@ -233,7 +230,7 @@ public struct TcpReassemblyWindow {
   @discardableResult
   public mutating func takeContiguous(into output: UnsafeMutableBufferPointer<UInt8>) -> Int {
     let amount = contiguousAvailable(limit: output.count)
-    guard amount > 0, let dst = output.baseAddress, let src = bytes.baseAddress else { return 0 }
+    guard amount > 0, let dst = output.baseAddress, bytes.baseAddress != nil else { return 0 }
     for i in 0..<amount {
       let at = position(readNext + i)
       dst[i] = bytes[at]

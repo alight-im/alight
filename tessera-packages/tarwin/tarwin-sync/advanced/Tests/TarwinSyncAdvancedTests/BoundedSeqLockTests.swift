@@ -74,6 +74,53 @@ final class BoundedSeqLockTests: XCTestCase {
     XCTAssertEqual(shared.failures.load(ordering: .relaxed), 0)
   }
 
+  func testRetryBackoffGrowsToCallerCapAndResets() {
+    var backoff = SeqLockRetryBackoff(maximumInvocations: 4)
+    var pauses: [UInt32] = []
+    for _ in 0..<5 { backoff.pause { pauses.append($0) } }
+    XCTAssertEqual(pauses, [1, 2, 4, 4, 4])
+    backoff.reset()
+    backoff.pause { pauses.append($0) }
+    XCTAssertEqual(pauses.last, 1)
+  }
+
+  func testRetryBackoffSaturatesWithoutIntegerOverflow() {
+    var backoff = SeqLockRetryBackoff(maximumInvocations: UInt32.max)
+    backoff.pause { _ in }
+    for _ in 0..<31 { backoff.pause { _ in } }
+    XCTAssertEqual(backoff.invocations, UInt32.max)
+    backoff.pause { _ in }
+    XCTAssertEqual(backoff.invocations, UInt32.max)
+  }
+
+  func testBackoffProbePausesOnlyBetweenLosses() {
+    let lock = KernelBoundedSeqLock()
+    lock.writeBegin()
+    defer { lock.writeEnd() }
+    var pauses: [UInt32] = []
+    switch lock.probe(
+      retryLimit: 4, backoff: 4,
+      pause: { pauses.append($0) }, copy: { 1 })
+    {
+    case .read: XCTFail("read completed inside a writer publication")
+    case .unstable(let retries): XCTAssertEqual(retries, 4)
+    }
+    // There is no pause after the final loss: the operation leaves the retry
+    // loop immediately rather than delaying its fallback/reporting edge.
+    XCTAssertEqual(pauses, [1, 2, 4])
+  }
+
+  func testUncontendedBackoffReadNeverPauses() {
+    let lock = KernelBoundedSeqLock()
+    var pauses = 0
+    let read = lock.read(
+      retryLimit: 3, backoff: 2,
+      pause: { _ in pauses += 1 }, copy: { 9 })
+    XCTAssertEqual(read.path, .sequence)
+    XCTAssertEqual(read.value, 9)
+    XCTAssertEqual(pauses, 0)
+  }
+
   /// Interrupt writer entry composes the caller's mask token with the same
   /// sequence publication protocol.
   func testInterruptMaskingWriterEntryUsesCallerToken() {
@@ -98,6 +145,21 @@ final class BoundedSeqLockTests: XCTestCase {
     measure {
       for _ in 0..<20_000 {
         let read = lock.read(retryLimit: 1) { payload }
+        payload = read.value
+      }
+    }
+  }
+
+  /// Supplying a backoff port must not cost the uncontended reader anything:
+  /// no pause closure runs unless a sequence attempt has already been lost.
+  func testUncontendedBackoffReadBenchmark() {
+    let lock = KernelBoundedSeqLock()
+    var payload = 1
+    measure {
+      for _ in 0..<20_000 {
+        let read = lock.read(
+          retryLimit: 1, backoff: 1,
+          pause: { _ in XCTFail("uncontended read paused") }, copy: { payload })
         payload = read.value
       }
     }

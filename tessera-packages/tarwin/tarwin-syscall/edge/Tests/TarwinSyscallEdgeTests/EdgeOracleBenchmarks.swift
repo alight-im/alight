@@ -1,0 +1,85 @@
+import TarwinABI
+import TarwinSyscall
+import TarwinSyscallEdge
+import XCTest
+
+#if canImport(Glibc)
+  import Glibc
+#elseif canImport(Darwin)
+  import Darwin
+#endif
+
+private func oracleCPUNanoseconds() -> UInt64 {
+  var time = timespec()
+  clock_gettime(CLOCK_THREAD_CPUTIME_ID, &time)
+  return UInt64(time.tv_sec) &* 1_000_000_000 &+ UInt64(time.tv_nsec)
+}
+
+private func reportOracleBest(_ name: String, iterations: Int, _ body: () -> Void) {
+  var best = UInt64.max
+  for _ in 0..<5 {
+    let start = oracleCPUNanoseconds()
+    body()
+    best = min(best, oracleCPUNanoseconds() - start)
+  }
+  print("TarwinSyscallEdgeBenchmarks.\(name): \(Double(best) / Double(iterations)) ns per operation")
+}
+
+/// Scale evidence for the added conformance oracles: each is fixed-size word
+/// comparison or one state transition. None scans processes, threads, waiters
+/// or call history.
+final class EdgeOracleBenchmarks: XCTestCase {
+  func testRegisterConformanceBenchmark() {
+    let iterations = 200_000
+    let before = [UInt64](repeating: 0x70, count: 31)
+    var after = before
+    after[0] = 1
+    after[1] = 2
+    after[2] = 3
+    after[3] = 4
+    let result = CallResult(status: 1, detail: 2, first: 3, second: 4)
+    var clean = 0
+    reportOracleBest("arm64RegisterConformance", iterations: iterations) {
+      for _ in 0..<iterations {
+        if arm64RegisterConformanceIssue(before: before, after: after, result: result) == nil {
+          clean += 1
+        }
+      }
+    }
+    XCTAssertEqual(clean, iterations * 5)
+  }
+
+  func testRestartDecisionBenchmark() {
+    let iterations = 500_000
+    var parked = 0
+    reportOracleBest("restartableEventDecision", iterations: iterations) {
+      for index in 0..<iterations {
+        let effect = restartableBlockingEventEffect(
+          primitive: index & 1 == 0 ? .objectWait : .threadSleep,
+          event: index & 2 == 0 ? .spuriousSchedulerWake : .deadline,
+          parkEnd: .pending, conditionSatisfied: index & 4 == 0,
+          deadline: 1_000, now: UInt64(index % 512))
+        if effect == .remainParked { parked += 1 }
+      }
+    }
+    XCTAssertGreaterThan(parked, 0)
+  }
+
+  func testProcessThreadEdgeBenchmark() {
+    let iterations = 500_000
+    var live = 0
+    var oracle = ProcessTerminationOracle()
+    reportOracleBest("processThreadEdges", iterations: iterations) {
+      for index in 0..<iterations {
+        if case .threadCount(let count) = applyProcessThreadCount(
+          index & 1, event: index & 2 == 0 ? .created : .exited)
+        {
+          live += count
+        }
+        _ = oracle.claim(index & 1 == 0 ? .jetsam : .manageKill)
+        if index % 1024 == 1023 { oracle = ProcessTerminationOracle() }
+      }
+    }
+    XCTAssertGreaterThan(live, 0)
+  }
+}

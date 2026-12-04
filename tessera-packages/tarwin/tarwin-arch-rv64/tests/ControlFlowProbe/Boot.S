@@ -118,9 +118,13 @@ tarwin_kernel_bootstrap:
     bne t0, t1, fail
 
     STEP 2
+    li s4, 0x51525354
+    csrw stval, s4
     call tarwin_rv64_supervisor_cfi_state
     li t0, 3
     bne a0, t0, fail
+    csrr t1, stval
+    bne t1, s4, fail
     csrr t0, stvec
     la t1, probe_trap
     bne t0, t1, fail

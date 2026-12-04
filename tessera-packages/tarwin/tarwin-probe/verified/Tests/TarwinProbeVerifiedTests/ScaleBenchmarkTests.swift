@@ -1,5 +1,6 @@
 import TarwinProbe
 import TarwinProbeVerified
+import TarwinSecurity
 import Testing
 
 #if canImport(Glibc)
@@ -55,4 +56,52 @@ private func revocationTrustLookupCost(entries: Int, keys: VerifiedDeviceKeyFixt
   let large = revocationTrustLookupCost(entries: 4096, keys: keys)
   print("probe revocation lookup: \(Int(small)) ns at 64 entries, \(Int(large)) ns at 4,096")
   #expect(large < small * 8)
+}
+
+private func benchmarkTrainWire(identifiers: Int) -> [UInt8] {
+  var bytes: [UInt8] = [0x54, 0x52, 0x56, 0x31, 26, 11, 1, 0]
+  func appendCount(_ value: Int) {
+    var shift = 0
+    while shift < 32 {
+      bytes.append(UInt8(truncatingIfNeeded: UInt32(value) >> UInt32(shift)))
+      shift += 8
+    }
+  }
+  appendCount(identifiers)
+  appendCount(0)
+  appendCount(0)
+  for value in 1...identifiers {
+    var bytesOfValue = [UInt8](repeating: 0, count: 32)
+    for index in 0..<8 {
+      bytesOfValue[index] = UInt8(truncatingIfNeeded: UInt64(value) >> UInt64(index * 8))
+    }
+    bytes.append(contentsOf: bytesOfValue)
+  }
+  return bytes
+}
+
+/// Installing the same already-installed monotone member must cost the same
+/// after many publications as it did at boot: two fixed slots are rewritten,
+/// never a journal of prior trains. A linear-history implementation becomes
+/// far more than four times slower after sixty-four extra publications even
+/// on a noisy shared host.
+@Test func liveTrainPublicationCostDoesNotGrowWithPublicationHistory() throws {
+  let wire = benchmarkTrainWire(identifiers: 256)
+  let fixture = try #require(LiveTrainDirectoryFixture(capacity: wire.count))
+  #expect(fixture.install(wire) == .installed(TarwinTrainVersion(year: 26, month: 11, week: 1)!))
+
+  func batch() -> Double {
+    let rounds = 8
+    let start = verifiedBenchmarkNanoseconds()
+    for _ in 0..<rounds { #expect(fixture.install(wire) != .busy) }
+    return Double(verifiedBenchmarkNanoseconds() - start) / Double(rounds)
+  }
+
+  var early = Double.infinity
+  for _ in 0..<5 { early = min(early, batch()) }
+  for _ in 0..<64 { #expect(fixture.install(wire) != .busy) }
+  var late = Double.infinity
+  for _ in 0..<5 { late = min(late, batch()) }
+  print("probe live train publication: \(Int(early)) ns at boot, \(Int(late)) ns after history")
+  #expect(late < early * 4)
 }

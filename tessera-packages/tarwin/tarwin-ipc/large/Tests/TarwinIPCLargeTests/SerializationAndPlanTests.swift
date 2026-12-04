@@ -145,6 +145,26 @@ private struct ProbeTransfers: ChannelPageTransfers {
   mutating func releaseCopyOnWrite(_ token: UInt64) {}
 }
 
+private struct PrecaptureTransfers: ChannelPageTransfers {
+  var captures = 0
+  var releases = 0
+  var pageSize: UInt64 { 4096 }
+
+  mutating func captureCopyOnWrite(address: UInt64, byteCount: Int) -> ChannelCaptureResult {
+    captures += 1
+    return .captured(UInt64(76 + captures))
+  }
+
+  mutating func readCopyOnWrite(
+    _ token: UInt64, byteCount: Int, into output: UnsafeMutableRawBufferPointer
+  ) -> Bool { false }
+
+  mutating func releaseCopyOnWrite(_ token: UInt64) {
+    XCTAssertEqual(token, 77)
+    releases += 1
+  }
+}
+
 final class SerializationAndPlanTests: XCTestCase {
   func testProviderRunsInsideMemorySerialization() {
     let witness = SerializationWitness()
@@ -186,6 +206,10 @@ final class SerializationAndPlanTests: XCTestCase {
     XCTAssertEqual(
       largeMessagePayloadPath(address: 4096, byteCount: 65_537, pageSize: 4096),
       .memoryObject)
+    XCTAssertEqual(
+      largeMessagePayloadPath(
+        address: 4096, byteCount: largeMessageMemoryObjectByteLimit + 1, pageSize: 4096),
+      .unrepresentable)
   }
 
   func testMemoryObjectPageCountRoundsOnlyTheFinalPageUp() {
@@ -254,6 +278,75 @@ final class SerializationAndPlanTests: XCTestCase {
     XCTAssertEqual(provider.blocking.parks, 0)
     XCTAssertEqual(witness.entries, 1)
     XCTAssertEqual(witness.depth, 0)
+  }
+
+  func testPrecapturedTransferConsumesItsPreparedCaptureExactlyOnce() {
+    let witness = SerializationWitness()
+    var transfers = PrecaptureTransfers()
+    var captured: ChannelCaptureResult? = nil
+    var entriesInside = 0
+    let answer = largeMessageWithPrecapture(
+      address: 8192, byteCount: 16 * 1024, transfers: &transfers, serialization: witness
+    ) { prepared in
+      entriesInside = witness.entries
+      captured = prepared.captureCopyOnWrite(address: 8192, byteCount: 16 * 1024)
+      return 42
+    }
+
+    XCTAssertEqual(answer, 42)
+    XCTAssertEqual(captured, .captured(77))
+    XCTAssertEqual(entriesInside, 1)
+    XCTAssertEqual(transfers.captures, 1)
+    XCTAssertEqual(transfers.releases, 0)
+    XCTAssertEqual(witness.entries, 1)
+  }
+
+  func testPrecapturedTransferCopiesShareOneConsumption() {
+    let witness = SerializationWitness()
+    var transfers = PrecaptureTransfers()
+    var first: ChannelCaptureResult? = nil
+    var second: ChannelCaptureResult? = nil
+    largeMessageWithPrecapture(
+      address: 8192, byteCount: 16 * 1024, transfers: &transfers, serialization: witness
+    ) { prepared in
+      var copy = prepared
+      first = copy.captureCopyOnWrite(address: 8192, byteCount: 16 * 1024)
+      second = prepared.captureCopyOnWrite(address: 8192, byteCount: 16 * 1024)
+    }
+
+    XCTAssertEqual(first, .captured(77))
+    XCTAssertEqual(second, .captured(78))
+    XCTAssertEqual(transfers.captures, 2)
+    XCTAssertEqual(transfers.releases, 0)
+  }
+
+  func testPrecapturedTransferReleasesAnUnusedCaptureAfterTheOperation() {
+    let witness = SerializationWitness()
+    var transfers = PrecaptureTransfers()
+    var entriesInside = 0
+    largeMessageWithPrecapture(
+      address: 8192, byteCount: 16 * 1024, transfers: &transfers, serialization: witness
+    ) { _ in
+      entriesInside = witness.entries
+    }
+
+    XCTAssertEqual(entriesInside, 1)
+    XCTAssertEqual(transfers.captures, 1)
+    XCTAssertEqual(transfers.releases, 1)
+    XCTAssertEqual(witness.entries, 2)
+    XCTAssertEqual(witness.depth, 0)
+  }
+
+  func testSmallOrUnalignedTransfersDoNotPrepareACapture() {
+    let witness = SerializationWitness()
+    var transfers = PrecaptureTransfers()
+    largeMessageWithPrecapture(
+      address: 8193, byteCount: 16 * 1024, transfers: &transfers, serialization: witness
+    ) { _ in }
+
+    XCTAssertEqual(transfers.captures, 0)
+    XCTAssertEqual(transfers.releases, 0)
+    XCTAssertEqual(witness.entries, 0)
   }
 
   func testCaptureTableGeometryCoversEveryQueueSlotWithoutAllocation() {
