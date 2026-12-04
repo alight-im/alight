@@ -162,7 +162,11 @@ later). `sh conformance/check-device-restart-guest.sh` runs `device.restart-unde
 aarch64 machine with a virtio block function below a PCI Express root port
 and behind the SMMUv3: the driver instance is failed ten times under load
 and the kernel's teardown, function-level reset and replay keep the client
-from seeing any of it. `sh conformance/check-gpu-guest.sh` does the same for the
+from seeing any of it. `sh conformance/check-device-hotplug-guest.sh` runs
+`device.hotplug-removal` on the aarch64 machine with an empty PCI Express
+hot-plug slot behind the SMMUv3: the script puts a virtio block card in the
+slot and presses its attention button on QEMU's monitor when the image asks,
+and the card arrives, is asked out, is torn out under load and is ejected. `sh conformance/check-gpu-guest.sh` does the same for the
 §22 GPU cases and the KMetal driver contract on the paravirtual GPU, and `sh
 conformance/check-power-guest.sh` for the Power suite: `power.10000-cycles`,
 10,000 suspend-to-idle cycles through `TarwinPower`'s suspend path on each

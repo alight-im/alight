@@ -39,19 +39,19 @@
 
   /// Bus addresses of the device's domain. Below the machine's memory, so a
   /// transfer the unit failed to translate would not land in the image.
-  private let restartIova: UInt64 = 0x1000_0000
-  private let restartSlots = 16
-  private let restartRingEntries = 32
-  private let restartChunks = 64
-  private let restartChunkSectors: UInt64 = 8
+  let restartIova: UInt64 = 0x1000_0000
+  let restartSlots = 16
+  let restartRingEntries = 32
+  let restartChunks = 64
+  let restartChunkSectors: UInt64 = 8
   private let restartGroup: UInt64 = 1
   private let restartPathName: UInt64 = 40
-  private let restartPortKoid: UInt64 = 7
+  let restartPortKoid: UInt64 = 7
 
   /// The memory the device may reach: the virtqueue, the driver's request
   /// headers, the vector lists and the client's data pages, one run of
   /// frames mapped at `restartIova`.
-  private struct RestartArena {
+  struct RestartArena {
     static let descriptors = 0, available = 1, used = 2, headers = 3, lists = 4, data = 5
     static let pageCount = 5 + restartSlots
     let physical: UInt64
@@ -77,7 +77,7 @@
     }
   }
 
-  private func restartFill(_ address: UInt64, seed: UInt64) {
+  func restartFill(_ address: UInt64, seed: UInt64) {
     let target = UnsafeMutablePointer<UInt8>(bitPattern: UInt(address))!
     guard seed != 0 else {
       for index in 0..<4096 { target[index] = 0 }
@@ -93,7 +93,7 @@
   }
   /// Whether the page holds what `restartFill` writes for `seed` (zeros for
   /// a chunk never written).
-  private func restartHolds(_ address: UInt64, seed: UInt64) -> Bool {
+  func restartHolds(_ address: UInt64, seed: UInt64) -> Bool {
     let source = UnsafeMutablePointer<UInt8>(bitPattern: UInt(address))!
     var state = seed
     for index in 0..<4096 {
@@ -108,7 +108,7 @@
     }
     return true
   }
-  private func restartSlab<T: ~Copyable>(_ count: Int, _ make: () -> T)
+  func restartSlab<T: ~Copyable>(_ count: Int, _ make: () -> T)
     -> UnsafeMutableBufferPointer<T>
   {
     let buffer = UnsafeMutableBufferPointer<T>.allocate(capacity: count)
@@ -119,7 +119,7 @@
   // MARK: - The function and what is above it
 
   /// Configuration access for the reset sequences.
-  private struct RestartResetBus: PciResetBus {
+  struct RestartResetBus: PciResetBus {
     let function: UInt64, bridge: UInt64
     func now() -> UInt64 { guestBootNanoseconds() }
     private func address(_ target: PciResetTarget) -> UInt64 {
@@ -141,7 +141,7 @@
 
   /// The disk function as the kernel holds it: its place on the bus, its
   /// isolation in the translation unit and its reset.
-  private final class RestartDisk {
+  final class RestartDisk {
     let function: UInt64, bridge: UInt64
     let requester: UInt32
     let translation: Translation
@@ -254,7 +254,7 @@
     mutating func retireDma(group: UInt64) -> Bool { disk.retire() }
     mutating func reset(group: UInt64) -> Bool { disk.resetStep() }
   }
-  private struct RestartNoTeardown: GroupTeardown {
+  struct RestartNoTeardown: GroupTeardown {
     mutating func maskInterrupts(group: UInt64) -> Bool { true }
     mutating func revokeMaps(group: UInt64) -> Bool { true }
     mutating func retireDma(group: UInt64) -> Bool { true }
@@ -268,6 +268,58 @@
     _ context: inout CaseContext, machine: GuestDeviceMachine, translation: Translation,
     arena: RestartArena
   ) -> RestartDisk? {
+    guard let port = restartOpenPort(&context, machine: machine) else { return nil }
+    let function = machine.configuration &+ 1 << 20
+    guard guestRegisterRead32(function) == 0x1042_1af4 else {
+      context.fail("no modern virtio block function is below the root port")
+      return nil
+    }
+    guestRegisterWrite16(function &+ 4, 0x400)
+    var sizes = [UInt64](repeating: 0, count: 6)
+    var bases = [UInt64](repeating: 0, count: 6)
+    var cursor = port.window
+    var index = 0
+    while index < 6 {
+      let register = function &+ 0x10 &+ UInt64(index) &* 4
+      guestRegisterWrite32(register, .max)
+      let low = guestRegisterRead32(register)
+      let wide = low & 0x7 == 0x4
+      var mask = UInt64(low & ~0xf)
+      if wide {
+        guestRegisterWrite32(register &+ 4, .max)
+        mask |= UInt64(guestRegisterRead32(register &+ 4)) << 32
+      } else {
+        mask |= 0xffff_ffff_0000_0000
+      }
+      if low & 1 == 0, low & ~0xf != 0 {
+        let size = ~mask &+ 1
+        let place = (cursor &+ size &- 1) & ~(size &- 1)
+        guard size <= port.windowBytes, place &+ size <= port.window &+ port.windowBytes else {
+          context.fail("a BAR does not fit the port's window")
+          return nil
+        }
+        guestRegisterWrite32(register, UInt32(truncatingIfNeeded: place))
+        if wide { guestRegisterWrite32(register &+ 4, 0) }
+        sizes[index] = size
+        bases[index] = place
+        cursor = place &+ size
+      } else {
+        guestRegisterWrite32(register, 0)
+        if wide { guestRegisterWrite32(register &+ 4, 0) }
+      }
+      index &+= wide ? 2 : 1
+    }
+    return restartDisk(
+      &context, function: function, bridge: port.address, requester: 0x100, sizes: sizes,
+      bases: bases, translation: translation, arena: arena)
+  }
+
+  /// Does firmware's part for the root port: finds it, numbers the bus below
+  /// it and opens its memory window. Returns the port's configuration
+  /// address and the window it was given.
+  func restartOpenPort(_ context: inout CaseContext, machine: GuestDeviceMachine)
+    -> (address: UInt64, window: UInt64, windowBytes: UInt64)?
+  {
     guard machine.firstBus == 0, machine.lastBus >= 1 else {
       context.fail("the host bridge has no second bus number")
       return nil
@@ -300,47 +352,15 @@
     guestRegisterWrite32(port &+ 0x20, limit << 16 | base)
     guestRegisterWrite32(port &+ 0x24, 0x0000_fff0)  // no prefetchable window
     guestRegisterWrite16(port &+ 4, 0x6)
+    return (port, window, windowBytes)
+  }
 
-    let function = machine.configuration &+ 1 << 20
-    guard guestRegisterRead32(function) == 0x1042_1af4 else {
-      context.fail("no modern virtio block function is below the root port")
-      return nil
-    }
-    guestRegisterWrite16(function &+ 4, 0x400)
-    var sizes = [UInt64](repeating: 0, count: 6)
-    var bases = [UInt64](repeating: 0, count: 6)
-    var cursor = window
-    var index = 0
-    while index < 6 {
-      let register = function &+ 0x10 &+ UInt64(index) &* 4
-      guestRegisterWrite32(register, .max)
-      let low = guestRegisterRead32(register)
-      let wide = low & 0x7 == 0x4
-      var mask = UInt64(low & ~0xf)
-      if wide {
-        guestRegisterWrite32(register &+ 4, .max)
-        mask |= UInt64(guestRegisterRead32(register &+ 4)) << 32
-      } else {
-        mask |= 0xffff_ffff_0000_0000
-      }
-      if low & 1 == 0, low & ~0xf != 0 {
-        let size = ~mask &+ 1
-        let place = (cursor &+ size &- 1) & ~(size &- 1)
-        guard size <= windowBytes, place &+ size <= window &+ windowBytes else {
-          context.fail("a BAR does not fit the port's window")
-          return nil
-        }
-        guestRegisterWrite32(register, UInt32(truncatingIfNeeded: place))
-        if wide { guestRegisterWrite32(register &+ 4, 0) }
-        sizes[index] = size
-        bases[index] = place
-        cursor = place &+ size
-      } else {
-        guestRegisterWrite32(register, 0)
-        if wide { guestRegisterWrite32(register &+ 4, 0) }
-      }
-      index &+= wide ? 2 : 1
-    }
+  /// The disk function once its BARs hold addresses: memory decode on, its
+  /// virtio windows and its reset routes read.
+  func restartDisk(
+    _ context: inout CaseContext, function: UInt64, bridge: UInt64, requester: UInt32,
+    sizes: [UInt64], bases: [UInt64], translation: Translation, arena: RestartArena
+  ) -> RestartDisk? {
     guestRegisterWrite16(function &+ 4, 0x402)
 
     var bytes = [UInt8](repeating: 0, count: 256)
@@ -362,8 +382,8 @@
       return nil
     }
     return RestartDisk(
-      function: function, bridge: port, requester: 0x100, translation: translation, arena: arena,
-      windows: windows, bases: bases, routes: routes)
+      function: function, bridge: bridge, requester: requester, translation: translation,
+      arena: arena, windows: windows, bases: bases, routes: routes)
   }
 
   // MARK: - A driver instance
@@ -371,7 +391,7 @@
   /// One process of the virtio block driver: what it negotiated, its
   /// virtqueue and its ends of the rings the kernel gave it. Dropping the
   /// object is the process dying.
-  private final class RestartDriver {
+  final class RestartDriver {
     let disk: RestartDisk
     let arena: RestartArena
     let notify: UInt64
@@ -560,7 +580,7 @@
   // MARK: - The kernel side
 
   /// The kernel's ends of one instance's ring pair.
-  private final class RestartKernelRings {
+  final class RestartKernelRings {
     var requests: RingEndpoint
     var completions: RingEndpoint
     init?(_ rings: IoRingMapping) {
@@ -572,7 +592,7 @@
     }
   }
 
-  private struct RestartPorts: IoPorts, ~Copyable {
+  struct RestartPorts: IoPorts, ~Copyable {
     var port: CompletionPort
     var references = 0
     mutating func retainPort(_ name: UInt64) -> Bool {
@@ -588,23 +608,27 @@
   }
 
   /// The block layer of the machine as the restart composition reaches it.
-  private final class RestartMachine: DeviceDataPathMachine {
+  final class RestartMachine: DeviceDataPathMachine {
     let queue: UnsafeMutablePointer<PortBlockQueue>
+    let path: UInt64
     var attached = false
     var resumes = 0, ends = 0, gaps = 0, diagnostics = 0, foreign = 0
     var reports: [DeviceRestartReport] = []
     var lastEpoch: UInt64 = 0
 
-    init(queue: UnsafeMutablePointer<PortBlockQueue>) { self.queue = queue }
+    init(queue: UnsafeMutablePointer<PortBlockQueue>, path: UInt64) {
+      self.queue = queue
+      self.path = path
+    }
     func now() -> UInt64 { guestBootNanoseconds() / 1_000_000 }
     func withBlockQueue(_ name: UInt64, _ body: (inout PortBlockQueue) -> Bool) -> Bool {
-      guard name == restartPathName else {
+      guard name == path else {
         foreign &+= 1
         return false
       }
       return body(&queue.pointee)
     }
-    func blockAttached(_ name: UInt64) -> Bool { name == restartPathName && attached }
+    func blockAttached(_ name: UInt64) -> Bool { name == path && attached }
     func blockResumed(_ name: UInt64) { resumes &+= 1 }
     func blockEnded(_ name: UInt64) { ends &+= 1 }
     func withInterface(_ name: UInt64, _ body: (inout InterfaceRegistration) -> Bool) -> Bool {
@@ -805,7 +829,7 @@
     else { return context.fail("the block queue could not be built") }
     queue.initialize(to: blockQueue)
     var ports = RestartPorts(port: port)
-    let blockMachine = RestartMachine(queue: queue)
+    let blockMachine = RestartMachine(queue: queue, path: restartPathName)
     var hardware = DeviceDataPathHardware(paths: paths, machine: blockMachine)
     guard let path = paths.pointee.attachBlock(group: restartGroup, name: restartPathName) else {
       return context.fail("the block path could not be attached")

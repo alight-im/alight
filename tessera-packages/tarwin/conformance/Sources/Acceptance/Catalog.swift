@@ -27,7 +27,7 @@ func cases() -> [String] {
     "memory.large-pages", "memory.tags", "memory.sva", "allocator.type-isolation",
     "allocator.zero-tag-quarantine", "allocator.failure", "loader.relocations",
     "loader.image-integrity", "loader.page-integrity", "loader.expiry-revocation",
-    "loader.train-target", "security.control-flow", "security.shadow-stack",
+    "loader.train-target", "loader.trust-state", "security.control-flow", "security.shadow-stack",
     "security.user-memory", "security.gated-writer", "security.speculation-cpu-model",
     "device.dma-isolation", "device.interrupts", "device.restart-under-load",
     "device.hotplug-removal", "gpu.memory-charging", "gpu.device-local-aperture",

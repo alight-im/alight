@@ -69,6 +69,17 @@ public struct KMetalTarwinAddressSpace<G: NativeGate>: ~Copyable {
     released ? nil : allocator.allocate(bytes: bytes)
   }
 
+  /// Run `body` over the driver's allocator of the space. It is how a table
+  /// of the contract's core places its objects here: a `KMetalBufferTable`
+  /// takes each buffer's GPU address from it and gives it back when the
+  /// buffer's translation is gone. nil, without running `body`, once the
+  /// space is released.
+  public mutating func withAllocator<R>(
+    _ body: (inout KMetalAddressAllocator) -> R
+  ) -> R? {
+    released ? nil : body(&allocator)
+  }
+
   /// The size of the allocation that begins at `address`.
   public func bytes(at address: UInt64) -> UInt64? { allocator.bytes(at: address) }
 

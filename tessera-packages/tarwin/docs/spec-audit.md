@@ -3137,10 +3137,32 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     shortage leaves nothing pinned, and a shortage records nothing
     against the image (tests `CatalogImageProviderTests`, scale
     `CatalogImageProviderBenchmarks`).
+    The judgement itself is `KernelImageTrust`
+    (`Sources/TarwinLoader/KernelImageTrust.swift`, LD-146): the trust
+    store of section 25.3 (roots matched byte for byte through a hash
+    index), the revocation member, the running train, developer mode
+    and the clock, with `judgeShared` and `judgeExecutable` taking
+    their workspace in one block and answering nil, not a refusal,
+    when there is none; every change of that state advances the
+    catalog's epoch in the same call, and a judgement overtaken by a
+    change is stale (tests and scale `KernelImageTrustTests`, against
+    the really signed W1 `tessera.init`; specialized in the loader
+    core's embedded check by `embedded-probes/KernelImageTrustProbe.swift`).
+    On target the guest case `loader.trust-state`
+    (`conformance/guest/Sources/GuestCases/Loader.swift`,
+    `conformance/check-loader-guest.sh`, LD-147) runs that state and an
+    `ImageCatalog` on the aarch64, x64 and rv64 QEMU machines over the
+    signed interop image: the class a root is enrolled as, developer
+    mode, the revocation member and the day each decide, and a load
+    through the catalog judges once per epoch. The case is a guest
+    object, not a kernel that owns the state.
     **Gap:**
-    no kernel image conforms to `ImageLoadKernel`, through which the
+    no kernel image conforms to `ImageLoadKernel` or owns a
+    `KernelImageTrust`, nothing enrolls the release root from the boot
+    handoff and no call installs a revocation member through it; the
     provider gets the catalog's lock, pinned memory, random words, the
-    judgement against the trust state and the binder, so the hosted
+    judgement against the trust state and the binder through that
+    protocol, so the hosted
     loader still loads the group its caller
     hands it (`Loader.swift:159`, `loadGroup`) and resolves through a
     closure; the provider is generic and the loader-memory embedded
@@ -13688,6 +13710,11 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     itself, in `tarboot/Sources/Tarboot/Signing/CertificateChain.swift:316`,
     and the user-enrolled key limited to boot sets and system images on
     a standard installation at `:43`.
+    The store those rules are asked of at a load is `ImageTrustStore`
+    inside `KernelImageTrust`
+    (`tarwin-loader/Sources/TarwinLoader/KernelImageTrust.swift`,
+    LD-146), which also refuses a revocation member that forgets a
+    revocation (rule 4); no kernel image owns one yet.
   - §25.8 "without masking": `speculationSafeIndex` has a third user,
     the protected record tables
     (`tarwin-security/Sources/TarwinSecurity/ProtectedRecordTables.swift:140`,
@@ -18233,7 +18260,9 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   and code signing cases (`loader.relocations`, `loader.image-integrity`,
   `loader.page-integrity`, `loader.expiry-revocation`,
   `loader.train-target`; `conformance/guest/Sources/GuestCases/Loader.swift:788`,
-  `check-loader-guest.sh`, AC-032) and six Trace cases (see §28;
+  `check-loader-guest.sh`, AC-032) and, since LD-147, a sixth, `loader.trust-state`
+  (the kernel's trust state and image catalog; all six passed on the
+  three machines when LD-147 was written) and six Trace cases (see §28;
   `check-trace-guest.sh`, AC-033) on the three machines. Neither script
   was run to a result here at 2679 (see section 28).
   What the Loader cases do not show, by AC-032's

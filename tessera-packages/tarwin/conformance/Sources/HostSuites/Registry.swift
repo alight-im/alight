@@ -109,7 +109,7 @@ private let allocatorCases = [
 ]
 private let loaderCases = [
   "loader.relocations", "loader.image-integrity", "loader.page-integrity",
-  "loader.expiry-revocation", "loader.train-target",
+  "loader.expiry-revocation", "loader.train-target", "loader.trust-state",
 ]
 private let securityCases = [
   "security.control-flow", "security.shadow-stack", "security.user-memory",
