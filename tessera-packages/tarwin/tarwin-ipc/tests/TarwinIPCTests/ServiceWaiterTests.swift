@@ -925,6 +925,63 @@ final class ServiceWaiterTests: XCTestCase {
     XCTAssertEqual(waiters.count, 0)
   }
 
+  /// A reply at its caller's deadline is late even in the fused
+  /// reply-and-wait form: the scheduler transition is not entered, no
+  /// receiver is parked or adopted, the caller's output stays empty, and the
+  /// deadline owner still revokes the donation exactly once.
+  func testLateReplyThatWaitsDoesNotParkTheServerOrConsumeTheDonation() {
+    let fixture = WaiterFixture()
+    var cpu = DirectSwitchHarness(now: 0, identity: 1)
+    XCTAssertTrue(cpu.create(id: 1, qos: 1))
+    XCTAssertTrue(cpu.create(id: 2, qos: 5))
+    XCTAssertTrue(cpu.wake(1, now: 0))
+    XCTAssertEqual(cpu.select(now: 0), 1)
+    let waiterStorage = waiterSlots(1)
+    defer { destroyWaiterSlots(waiterStorage) }
+    var waiters = ServiceWaiters<DirectSwitchHarness>(slots: waiterStorage)!
+    let activeStorage = activeServiceSlots(1)
+    defer { destroyActiveServiceSlots(activeStorage) }
+    var active = ActiveServiceCalls<DirectSwitchHarness>(slots: activeStorage)!
+    XCTAssertTrue(
+      waiters.receive(
+        service: fixture.service, pair: fixture.pair, into: fixture.serverArea,
+        cpu: &cpu, now: 0))
+    XCTAssertTrue(cpu.wake(2, now: 0))
+    XCTAssertEqual(cpu.select(now: 0), 2)
+    XCTAssertEqual(
+      active.submitTracked(
+        service: fixture.service, pair: &fixture.pair, from: .a,
+        transaction: 41, deadline: 5, now: 1, cpu: &cpu,
+        waiters: &waiters, message: wireRequestMessage(41),
+        replyTo: fixture.clientArea, sender: &fixture.sender, receiver: &fixture.receiver,
+        invalidate: { _ in XCTFail() }, retire: { _ in XCTFail() }, notify: { _ in }),
+      .direct)
+    XCTAssertEqual(cpu.running, 1)
+    XCTAssertEqual(cpu.charging, 2)
+
+    var parked: DirectSwitchHarness.Receiver? = nil
+    XCTAssertEqual(
+      withUnsafeMutablePointer(to: &fixture.sender) { peer in
+        active.reply(
+          service: fixture.service, transaction: 41, channel: &fixture.pair,
+          now: 5, cpu: &cpu, message: wireReplyMessage(41),
+          sender: &fixture.receiver, peer: peer, wait: true, parked: &parked,
+          invalidate: { _ in XCTFail() })
+      }, .rejected)
+    XCTAssertNil(parked)
+    XCTAssertEqual(active.count, 1)
+    XCTAssertEqual(waiters.count, 0)
+    XCTAssertEqual(fixture.areaSizes[0].bytes, 0)
+    XCTAssertEqual(cpu.running, 1)
+    XCTAssertEqual(cpu.charging, 2)
+
+    XCTAssertEqual(active.expireNext(now: 5, cpu: &cpu), .cancelled(transaction: 41))
+    XCTAssertEqual(active.count, 0)
+    XCTAssertEqual(cpu.running, 2)
+    XCTAssertEqual(cpu.charging, 2)
+    XCTAssertEqual(fixture.areaSizes[0].bytes, 0)
+  }
+
   /// A call answered by a reply that waits, with the server adopted as a
   /// receiver again, costs the same in a table of 16 slots and of 16,384:
   /// adopting takes the free head and links two hash chains, never a scan.

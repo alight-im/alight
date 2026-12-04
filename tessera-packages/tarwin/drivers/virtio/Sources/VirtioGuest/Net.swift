@@ -59,15 +59,30 @@ public struct NetPacket: Equatable {
   }
 }
 
+/// The exact transport layout of one Ethernet/IPv4/IPv6 frame that virtio
+/// checksum or segmentation metadata may name. `checksumStart` is the first
+/// transport byte (virtio's `csum_start`), `transportBytes` the upper-layer
+/// byte count after it, and `transportHeaderBytes` the exact TCP or UDP
+/// header length. `networkStart` is the first IP byte in the frame.
+public struct NetTransportLayout: Equatable {
+  public let checksumStart: UInt16
+  public let checksumOffset: UInt16
+  public let networkStart: UInt16
+  public let transportBytes: UInt32
+  public let ipVersion: UInt8
+  public let transportProtocol: UInt8
+  public let transportHeaderBytes: UInt16
+}
+
 /// Locate the transport checksum in an Ethernet/IPv4/IPv6 frame, including
 /// 802.1Q provider tags and the length-determined IPv6 extension-header
 /// chain. Fragmented, encrypted or otherwise indeterminate shapes return nil
 /// rather than guessing a virtio csum_start. `byteAt` is the frame's logical
 /// byte stream, so a caller with scatter/gather storage does not first copy
 /// the packet into one contiguous array.
-public func netTransportChecksumOffsets(
+public func netTransportLayout(
   byteCount: Int, byteAt: (Int) -> UInt8?
-) -> (start: UInt16, offset: UInt16)? {
+) -> NetTransportLayout? {
   func byte(_ at: Int) -> UInt8? {
     guard at >= 0, at < byteCount else { return nil }
     return byteAt(at)
@@ -91,6 +106,7 @@ public func netTransportChecksumOffsets(
 
   let start: Int
   let proto: UInt8
+  let version: UInt8
   if type == 0x0800 {
     guard network + 20 <= byteCount, let first = byte(network), first >> 4 == 4,
       let fragment = word(network + 6), let ipv4Proto = byte(network + 9)
@@ -99,6 +115,7 @@ public func netTransportChecksumOffsets(
     guard ihl >= 20, network + ihl <= byteCount, fragment & 0x3fff == 0 else { return nil }
     start = network + ihl
     proto = ipv4Proto
+    version = 4
   } else if type == 0x86dd {
     guard network + 40 <= byteCount, let first = byte(network), first >> 4 == 6,
       let firstNext = byte(network + 6)
@@ -128,14 +145,125 @@ public func netTransportChecksumOffsets(
     }
     start = cursor
     proto = next
+    version = 6
   } else {
     return nil
   }
 
   let offset: Int
-  if proto == 6 { offset = 16 } else if proto == 17 { offset = 6 } else { return nil }
-  guard start + offset + 1 < byteCount, start <= 65535, offset <= 65535 else { return nil }
-  return (UInt16(start), UInt16(offset))
+  let transportHeader: Int
+  if proto == 6 {
+    guard start + 20 <= byteCount, let dataOffset = byte(start + 12) else { return nil }
+    transportHeader = Int(dataOffset >> 4) * 4
+    guard transportHeader >= 20, start + transportHeader <= byteCount else { return nil }
+    offset = 16
+  } else if proto == 17 {
+    guard start + 8 <= byteCount else { return nil }
+    transportHeader = 8
+    offset = 6
+  } else {
+    return nil
+  }
+
+  let transportBytes = byteCount - start
+  guard start + offset + 1 < byteCount, network <= 65535, start <= 65535,
+    transportBytes <= Int(UInt32.max), transportHeader <= 65535
+  else { return nil }
+  return NetTransportLayout(
+    checksumStart: UInt16(start), checksumOffset: UInt16(offset),
+    networkStart: UInt16(network), transportBytes: UInt32(transportBytes), ipVersion: version,
+    transportProtocol: proto, transportHeaderBytes: UInt16(transportHeader))
+}
+
+/// Validate the partial-checksum contract a driver must prove before setting
+/// virtio's NEEDS_CSUM: the frame has no bytes outside the IP packet, the
+/// IPv4 header checksum (when present) verifies, a UDP length is exact, and
+/// the transport checksum field is the folded but uncomplemented pseudo-header
+/// seed the device finishes. The check reads only fixed header bytes through
+/// the same logical-byte callback; it never scans payload.
+public func netTransportChecksumSeedValid(
+  _ layout: NetTransportLayout, byteCount: Int, byteAt: (Int) -> UInt8?
+) -> Bool {
+  func byte(_ at: Int) -> UInt8? {
+    guard at >= 0, at < byteCount else { return nil }
+    return byteAt(at)
+  }
+  func word(_ at: Int) -> UInt16? {
+    guard let high = byte(at), let low = byte(at + 1) else { return nil }
+    return UInt16(high) << 8 | UInt16(low)
+  }
+  func fold(_ value: UInt64) -> UInt32 {
+    var folded = value
+    while folded >> 16 != 0 { folded = (folded & 0xffff) + (folded >> 16) }
+    return UInt32(folded)
+  }
+
+  let network = Int(layout.networkStart)
+  let start = Int(layout.checksumStart)
+  let transportBytes = byteCount - start
+  guard network < start, transportBytes > 0,
+    UInt64(transportBytes) == UInt64(layout.transportBytes),
+    start + Int(layout.transportHeaderBytes) <= byteCount
+  else { return false }
+
+  var pseudo: UInt64 = 0
+  if layout.ipVersion == 4 {
+    let ipHeader = start - network
+    guard ipHeader >= 20, ipHeader <= 60, ipHeader & 3 == 0,
+      let total = word(network + 2), network + Int(total) == byteCount,
+      Int(total) - ipHeader == transportBytes
+    else { return false }
+
+    // IPv4's header checksum is one of the preceding checksums the virtio
+    // driver must validate before asking the device to finish the transport
+    // checksum. Its length is a multiple of four, so there is no odd byte.
+    var headerSum: UInt64 = 0
+    var at = network
+    while at < start {
+      guard let part = word(at) else { return false }
+      headerSum += UInt64(part)
+      at += 2
+    }
+    guard fold(headerSum) == 0xffff else { return false }
+
+    // Source and destination addresses.
+    for position in stride(from: network + 12, to: network + 20, by: 2) {
+      guard let part = word(position) else { return false }
+      pseudo += UInt64(part)
+    }
+  } else if layout.ipVersion == 6 {
+    guard network + 40 <= start, let payload = word(network + 4),
+      network + 40 + Int(payload) == byteCount
+    else { return false }
+    for position in stride(from: network + 8, to: network + 40, by: 2) {
+      guard let part = word(position) else { return false }
+      pseudo += UInt64(part)
+    }
+  } else {
+    return false
+  }
+
+  if layout.transportProtocol == 17 {
+    guard let udpLength = word(start + 4), Int(udpLength) == transportBytes else { return false }
+  }
+  pseudo += UInt64(transportBytes) + UInt64(layout.transportProtocol)
+  guard let seed = word(start + Int(layout.checksumOffset)) else { return false }
+  let expected = fold(pseudo)
+  // Zero and all-ones are the two one's-complement representations of the
+  // same additive seed. Unlike a complete UDP checksum, zero has no special
+  // meaning here because virtio defines the field as the partial sum.
+  return UInt32(seed) == expected || (seed == 0xffff && expected == 0)
+    || (seed == 0 && expected == 0xffff)
+}
+
+/// Locate only the checksum placement of a frame. This is the placement half
+/// of `netTransportLayout`; publishing that placement to virtio still requires
+/// `netTransportChecksumSeedValid` to prove the partial-checksum contract.
+public func netTransportChecksumOffsets(
+  byteCount: Int, byteAt: (Int) -> UInt8?
+) -> (start: UInt16, offset: UInt16)? {
+  guard let layout = netTransportLayout(byteCount: byteCount, byteAt: byteAt) else { return nil }
+  return (layout.checksumStart, layout.checksumOffset)
 }
 
 /// The contiguous-array form of `netTransportChecksumOffsets(byteCount:byteAt:)`.

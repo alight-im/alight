@@ -101,12 +101,19 @@ final class KernelProtectedDataTests: XCTestCase {
     let fixture = try XCTUnwrap(Fixture())
     let data = fixture.data
     fixture.port.run(cpu: 0) {
-      XCTAssertEqual(data.createResource(kind: 2, object: 50, rights: 0x3), .written)
+      XCTAssertEqual(data.createResourceDetailed(kind: 2, object: 50, rights: 0x3), .created)
+      XCTAssertEqual(data.resourceObject(kind: 2), 50)
+      XCTAssertEqual(data.resourceObject(kind: 1), 0)
+      XCTAssertEqual(data.createResourceDetailed(kind: 2, object: 51, rights: 0x1), .duplicate)
+      XCTAssertEqual(data.createResourceDetailed(kind: 1, object: 50, rights: 0x1), .duplicate)
+      XCTAssertEqual(data.createResourceDetailed(kind: 9, object: 51, rights: 0x1), .invalidInput)
       XCTAssertTrue(data.resourcePermits(kind: 2, object: 50, handleRights: 0x3, required: 0x1))
       XCTAssertFalse(data.resourcePermits(kind: 1, object: 50, handleRights: 0x3, required: 0x1))
       XCTAssertEqual(data.sealResources(), .written)
       XCTAssertTrue(data.resourcesSealed)
+      XCTAssertEqual(data.createResourceDetailed(kind: 3, object: 51, rights: 0x1), .sealed)
       XCTAssertNotEqual(data.createResource(kind: 3, object: 51, rights: 0x1), .written)
+      XCTAssertEqual(data.resourceObject(kind: 3), 0)
       XCTAssertEqual(data.resourceRights(kind: 3, object: 51), 0)
       XCTAssertEqual(data.narrowResource(kind: 2, object: 50, to: 0x1), .written)
       XCTAssertFalse(data.resourcePermits(kind: 2, object: 50, handleRights: 0x3, required: 0x1))
@@ -135,6 +142,10 @@ final class KernelProtectedDataTests: XCTestCase {
     XCTAssertEqual(
       data.installEntitlements(owner: 1, signed: KernelEntitlements(mask: 1), jobCeiling: ~0),
       .refused(.aliasOpenFailed))
+    XCTAssertEqual(
+      data.createResourceDetailed(kind: 1, object: 9, rights: 1),
+      .storeFailed(.aliasOpenFailed))
+    XCTAssertEqual(data.resourceObject(kind: 1), 0)
     XCTAssertEqual(data.liveImageCount, 1)
     XCTAssertTrue(data.permitsExecution(image, identity: identity(5)))
   }

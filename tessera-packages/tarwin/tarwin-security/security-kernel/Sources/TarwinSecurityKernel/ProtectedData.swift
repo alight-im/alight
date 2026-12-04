@@ -35,6 +35,9 @@ extension CodeSigningNaming: GateRefusable {
 extension EntitlementInstallation: GateRefusable {
   static func gateRefused(_ outcome: GatedWriteOutcome) -> Self { .refused(outcome) }
 }
+extension ProtectedResourceCreation: GateRefusable {
+  static func gateRefused(_ outcome: GatedWriteOutcome) -> Self { .storeFailed(outcome) }
+}
 
 /// Where the protected data lies in a port's run: code-signing records from
 /// word 0, entitlement records from the next page boundary, the resource
@@ -386,6 +389,24 @@ public struct KernelProtectedData<Port: ProtectedMemoryPort>: @unchecked Sendabl
       resources.create(
         kind: kind, object: object, rights: rights, writer: &writer, pages: resourcePages)
     }
+  }
+
+  /// `createResource`, distinguishing boot-policy refusals from a gate that
+  /// could not store. The detailed decision is made under the same store
+  /// lock whose ordering the validating write relies on.
+  public func createResourceDetailed(
+    kind: UInt32, object: UInt64, rights: UInt64
+  ) -> ProtectedResourceCreation {
+    store { writer, _ in
+      resources.createDetailed(
+        kind: kind, object: object, rights: rights, writer: &writer, pages: resourcePages)
+    }
+  }
+
+  /// The object recorded as the resource of `kind`, or zero when there is
+  /// none. A corrupt record also reads as zero, so it grants no authority.
+  public func resourceObject(kind: UInt32) -> UInt64 {
+    resources.object(kind: kind, pages: resourcePages)
   }
 
   /// End of kernel boot: no resource is made after this.

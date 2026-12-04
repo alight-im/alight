@@ -5,6 +5,60 @@ import VirtioNetService
 import XCTest
 
 final class NetServiceTests: XCTestCase {
+  private func finishIPv4TransportSeed(_ frame: inout [UInt8], network: Int = 14) {
+    let header = Int(frame[network] & 15) * 4
+    let total = frame.count - network
+    frame[network + 2] = UInt8(total >> 8)
+    frame[network + 3] = UInt8(truncatingIfNeeded: total)
+    frame[network + 10] = 0
+    frame[network + 11] = 0
+    var sum: UInt64 = 0
+    for position in stride(from: network, to: network + header, by: 2) {
+      sum += UInt64(UInt16(frame[position]) << 8 | UInt16(frame[position + 1]))
+    }
+    while sum >> 16 != 0 { sum = (sum & 0xffff) + (sum >> 16) }
+    let checksum = 0xffff - UInt16(truncatingIfNeeded: sum)
+    frame[network + 10] = UInt8(checksum >> 8)
+    frame[network + 11] = UInt8(truncatingIfNeeded: checksum)
+    writeTransportSeed(&frame, network: network, transport: network + header)
+  }
+
+  private func finishIPv6TransportSeed(
+    _ frame: inout [UInt8], network: Int = 14, transport: Int, transportProtocol: UInt8
+  ) {
+    let payload = frame.count - network - 40
+    frame[network + 4] = UInt8(payload >> 8)
+    frame[network + 5] = UInt8(truncatingIfNeeded: payload)
+    writeTransportSeed(
+      &frame, network: network, transport: transport, transportProtocol: transportProtocol)
+  }
+
+  private func writeTransportSeed(
+    _ frame: inout [UInt8], network: Int, transport: Int, transportProtocol: UInt8? = nil
+  ) {
+    let proto = transportProtocol ?? frame[network + 9]
+    let upperBytes = frame.count - transport
+    if proto == 17 {
+      frame[transport + 4] = UInt8(upperBytes >> 8)
+      frame[transport + 5] = UInt8(truncatingIfNeeded: upperBytes)
+    }
+    var sum = UInt64(upperBytes) + UInt64(proto)
+    if frame[network] >> 4 == 4 {
+      for position in stride(from: network + 12, to: network + 20, by: 2) {
+        sum += UInt64(UInt16(frame[position]) << 8 | UInt16(frame[position + 1]))
+      }
+    } else {
+      for position in stride(from: network + 8, to: network + 40, by: 2) {
+        sum += UInt64(UInt16(frame[position]) << 8 | UInt16(frame[position + 1]))
+      }
+    }
+    while sum >> 16 != 0 { sum = (sum & 0xffff) + (sum >> 16) }
+    let seed = UInt16(truncatingIfNeeded: sum)
+    let checksumOffset = proto == 6 ? 16 : 6
+    frame[transport + checksumOffset] = UInt8(seed >> 8)
+    frame[transport + checksumOffset + 1] = UInt8(truncatingIfNeeded: seed)
+  }
+
   func testDirectionBoundGrantAndUsedLength() {
     let r = NetFrame(direction: .receive, queue: 2, id: 5, epoch: 3, iova: 0x2000, bytes: 1514)!
       .record()
@@ -48,6 +102,8 @@ final class NetServiceTests: XCTestCase {
     frame[12] = 8
     frame[14] = 0x45
     frame[23] = 6
+    frame[46] = 0x50
+    finishIPv4TransportSeed(&frame)
     let f = NetFrame(
       direction: .transmit, queue: 1, id: 7, epoch: 2, iova: 0x2000, bytes: 54,
       offloads: 1)!.record()
@@ -78,6 +134,54 @@ final class NetServiceTests: XCTestCase {
         read: { _, _ in frame }, grant: { _, _, _ in true }))
   }
 
+  func testTransmitChecksumOffloadRejectsInvalidSeedsAndIpEvidence() {
+    var frame = [UInt8](repeating: 0, count: 54)
+    frame[12] = 8
+    frame[14] = 0x45
+    frame[23] = 6
+    frame[46] = 0x50
+    finishIPv4TransportSeed(&frame)
+
+    func prepare(_ bytes: [UInt8]) -> PendingNetFrame? {
+      let record = NetFrame(
+        direction: .transmit, queue: 1, id: 8, epoch: 2, iova: 0x2000,
+        bytes: UInt32(bytes.count), offloads: 1)!.record()
+      return prepareNetFrame(
+        record, epoch: 2, queue: 1, direction: .transmit, maximum: 1514, header: 0x1000,
+        transmitChecksum: true,
+        read: { address, count in
+          guard address >= 0x2000 else { return nil }
+          let offset = Int(address - 0x2000)
+          guard offset <= bytes.count, Int(count) <= bytes.count - offset else { return nil }
+          return Array(bytes[offset..<(offset + Int(count))])
+        },
+        grant: { $0 == 0x2000 && $1 == UInt32(bytes.count) && !$2 })
+    }
+
+    XCTAssertNotNil(prepare(frame))
+
+    var badSeed = frame
+    badSeed[50] ^= 1
+    XCTAssertNil(prepare(badSeed))
+
+    var badIPv4Checksum = frame
+    badIPv4Checksum[24] ^= 1
+    XCTAssertNil(prepare(badIPv4Checksum))
+
+    var padded = frame
+    padded.append(0)
+    XCTAssertNil(prepare(padded))
+
+    var udp = [UInt8](repeating: 0, count: 42)
+    udp[12] = 8
+    udp[14] = 0x45
+    udp[23] = 17
+    finishIPv4TransportSeed(&udp)
+    XCTAssertNotNil(prepare(udp))
+    udp[38] ^= 1
+    XCTAssertNil(prepare(udp))
+  }
+
   func testWireRejectsMalformedReservedOrWrappedRecord() {
     XCTAssertNil(
       NetFrame(direction: .transmit, queue: 1, id: 2, epoch: 1, iova: .max - 11, bytes: 14))
@@ -105,6 +209,8 @@ final class NetServiceTests: XCTestCase {
     frame[12] = 8
     frame[14] = 0x45
     frame[23] = 6
+    frame[46] = 0x50
+    finishIPv4TransportSeed(&frame)
     let spans: [(base: UInt64, bytes: [UInt8])] = [
       (0x3000, Array(frame[0..<20])),
       (0x4000, Array(frame[20..<39])),
@@ -222,6 +328,7 @@ final class NetServiceTests: XCTestCase {
     frame[55] = 0  // hop-by-hop: eight bytes
     frame[62] = 17  // UDP after destination options
     frame[63] = 14  // destination options: 120 bytes
+    finishIPv6TransportSeed(&frame, transport: 182, transportProtocol: 17)
     return frame
   }
 
@@ -296,6 +403,8 @@ final class NetServiceTests: XCTestCase {
     frame[12] = 8
     frame[14] = 0x45
     frame[23] = 6
+    frame[46] = 0x50
+    finishIPv4TransportSeed(&frame)
     let record = NetFrame(
       direction: .transmit, queue: 1, id: 9, epoch: 2, iova: 0, bytes: 54,
       offloads: 1, scatterList: 0x6000, scatterVectors: 3)!.record()
@@ -330,6 +439,8 @@ final class NetServiceTests: XCTestCase {
     frame[13] = 0xdd
     frame[14] = 0x60
     frame[20] = 6
+    frame[66] = 0x50
+    finishIPv6TransportSeed(&frame, transport: 54, transportProtocol: 6)
     let record = NetFrame(
       direction: .transmit, queue: 1, id: 13, epoch: 2, iova: 0x2000,
       bytes: UInt32(byteCount), offloads: 1)!.record()
