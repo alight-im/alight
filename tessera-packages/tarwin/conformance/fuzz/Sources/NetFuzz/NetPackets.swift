@@ -105,6 +105,23 @@ func ipv6(next: UInt8, _ body: [UInt8]) -> [UInt8] {
   b[39] = 1
   return b + body
 }
+
+/// One direct-chain IPv6 fragment (RFC 8200 section 4.5): fixed header,
+/// fragment header, then this fragment's bytes. `offset` is a byte offset in
+/// the fragmented datagram's payload and must be a multiple of eight except
+/// for the last fragment's end, which the caller controls by `more`.
+func ipv6Fragment(next: UInt8, id: UInt32, offset: Int, more: Bool, _ body: [UInt8]) -> [UInt8] {
+  var header = [UInt8](repeating: 0, count: 8)
+  header[0] = next
+  let field = UInt16((offset / 8) << 3) | (more ? 1 : 0)
+  header[2] = UInt8(truncatingIfNeeded: field >> 8)
+  header[3] = UInt8(truncatingIfNeeded: field)
+  header[4] = UInt8(truncatingIfNeeded: id >> 24)
+  header[5] = UInt8(truncatingIfNeeded: id >> 16)
+  header[6] = UInt8(truncatingIfNeeded: id >> 8)
+  header[7] = UInt8(truncatingIfNeeded: id)
+  return ipv6(next: 44, header + body)
+}
 func tcpHeader(flags: UInt8, options: [UInt8] = [], payload: [UInt8] = []) -> [UInt8] {
   var b = [UInt8](repeating: 0, count: 20)
   put16(&b, 0, 40_000)

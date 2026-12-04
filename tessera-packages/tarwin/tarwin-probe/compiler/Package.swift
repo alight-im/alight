@@ -50,5 +50,12 @@ let package = Package(
       path: "tests/ProbeFrontendTests", exclude: ["Fixtures"]),
     .testTarget(
       name: "ProbeAnalysisTests", dependencies: ["ProbeAnalysis"], path: "tests/ProbeAnalysisTests"),
+    .testTarget(
+      name: "ProbeBuildTests",
+      dependencies: [
+        "ProbeAnalysis", "ProbeBuild",
+        .product(name: "TarwinProbe", package: "tarwin-probe"),
+      ],
+      path: "tests/ProbeBuildTests"),
   ]
 )

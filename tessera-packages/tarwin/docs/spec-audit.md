@@ -5261,6 +5261,34 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   and marks the case failed (`Syscalls.swift:2912`-`:2920`, `:2978`). Thus
   the suite is designed to fail until §10 is composed; it is not passing
   evidence yet.
+- Narrowed at 11853 (the change of 11804; read; the package's host
+  `SystemInfoTests` and `ThreadSpawnTests` run here with
+  `nice -n 10 swift test -j 2 --filter 'SystemInfoTests|ThreadSpawnTests'`,
+  11 passed; `check-syscalls-guest.sh` not run here). The historical
+  composition paragraph above is no longer current for these two calls.
+  `CallGuestMachine` now conforms to `ThreadSpawnMachine` and
+  `SystemInfoMachine` (`conformance/guest/Sources/GuestCases/Syscalls.swift:494`
+  to `:510`), the image publishes the five machine-wide topics once in a
+  `PublishedSystemInfo` (`:323` to `:347`; the publisher itself is
+  `tarwin-syscall/providers/Sources/TarwinCallKernel/SystemInfo.swift:87`
+  to `:183`), and `SystemInfoCalls` and `ThreadSpawnCalls` are in the
+  guest's provider router (`Syscalls.swift:902` to `:915`, `:1028` to
+  `:1038`). The valid scenarios compare every machine-wide topic
+  byte-for-byte without writing past it and cross-check architecture,
+  page size, default stack and the caller's own Session identity
+  (`:1784` to `:1828`); the spawn scenario checks guard minimum and page
+  rounding, a zero-filled stack/control region, launch state, running
+  class, names, detached handles and region release (`:1830` to `:1878`),
+  with the invalid forms immediately below (`:2105` onward).
+  `conformance/syscall-boundary.tsv` records valid and invalid rows for
+  `systemInfo` (109) and `threadSpawn` (118), which its header defines
+  as executed on aarch64, x64 and rv64. **Gaps that stand:** this is
+  still the conformance guest's machine model, not a linked kernel; the
+  information page is kernel-model storage copied out by the call, not
+  evidence that a process is started with LibTessera's read-only shared
+  System.info page already mapped; and the spawn memory machine is a
+  first-fit arena in the guest's flat user block, not `tarwin-mm`. The
+  linked-kernel composition gap below is unchanged.
 - **Linked-kernel composition gap that stands.** The linked kernel's module
   list still compiles `TarwinKernelCalls` and `TarwinRandomCalls`
   (`tessera/build/tarwin-kernel/build-kernel.sh:134`-`:164`) but does not
@@ -5614,6 +5642,19 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   **Gap.** `ThreadSpawnMachine` (the address space's reservation of guard,
   stack and control page) has a conformer only in that test host; no
   kernel composition routes `TarwinCall.threadSpawn`.
+- Narrowed at 11853 (the change of 11804; read; host evidence in the
+  §10 entry above). The conformance guest's `CallGuestMachine` now
+  conforms to `ThreadSpawnMachine` and routes `ThreadSpawnCalls`, and its
+  target boundary records valid and invalid `threadSpawn` executions on
+  all three instruction-set guests. That supersedes "a conformer only in
+  that test host". The §11.3 composition gap is narrower, not closed:
+  the machine is the guest's first-fit arena over one flat user block,
+  not the memory manager of a kernel, and no linked kernel composes the
+  call. The normative user-visible thread primitive of §11.3 rule 1
+  remains `Thread.create` plus `Thread.start`; the fused spawn is
+  LibTessera's composed fast path, whose kernel-side layout choices are
+  EX-167/EX-168 in `tarwin-syscall/decisions.md` rather than the
+  `docs/decisions.md` that §1.4 rule 1 names.
 - Folded at 9247 (EX-169 and EX-170, the change of 9168; read), §11.4
   rule 3 ("When nothing handles an exception, the process terminates
   and the crash handler records a crash report (section 28.4)") and

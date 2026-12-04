@@ -87,6 +87,8 @@ enum LZFSEEncoder {
 struct LZFSEMatchEncoder {
     private static let maxDistance = 262_139
     private static let unsetPosition = Int32(-4 * 262_139)
+    /// A hash entry packs its four-byte value above the position that produced it.
+    private static let unsetEntry = UInt64(UInt32(bitPattern: unsetPosition))
 
     let source: UnsafeBufferPointer<UInt8>
     let capacity: Int
@@ -102,13 +104,18 @@ struct LZFSEMatchEncoder {
         self.source = source
         self.capacity = capacity
         self.parameters = parameters
+        output.reserveCapacity(min(capacity, source.count + source.count / 8 + 4_096))
+        literals.reserveCapacity(parameters.literalsPerBlock)
+        literalLengths.reserveCapacity(parameters.matchesPerBlock)
+        matchLengths.reserveCapacity(parameters.matchesPerBlock)
+        distances.reserveCapacity(parameters.matchesPerBlock)
     }
 
-    private func load32(_ position: Int) -> UInt32 {
+    @inline(__always) private func load32(_ position: Int) -> UInt32 {
         UInt32(littleEndian: UnsafeRawBufferPointer(source).loadUnaligned(fromByteOffset: position, as: UInt32.self))
     }
 
-    private func load64(_ position: Int) -> UInt64 {
+    @inline(__always) private func load64(_ position: Int) -> UInt64 {
         UInt64(littleEndian: UnsafeRawBufferPointer(source).loadUnaligned(fromByteOffset: position, as: UInt64.self))
     }
 
@@ -116,17 +123,23 @@ struct LZFSEMatchEncoder {
     mutating func encode() -> Bool {
         let count = source.count
         let bucketCount = 1 << parameters.hashBits
-        var positions = [Int32](repeating: Self.unsetPosition, count: 4 * bucketCount)
-        var values = [UInt32](repeating: 0, count: 4 * bucketCount)
+        // Four entries per bucket form a newest-first ring. Insertion replaces the oldest
+        // entry, which is exactly the entry a shifting four-deep history would drop.
+        var entries = [UInt64](repeating: Self.unsetEntry, count: 4 * bucketCount)
+        var newest = [UInt8](repeating: 0, count: bucketCount)
         var pending: (start: Int, reference: Int, length: Int)?
         for position in 0..<(count - 8) {
             let value = load32(position)
-            let bucket = 4 * Int((value &* 0x9e37_79b1) >> UInt32(32 - parameters.hashBits))
+            let hash = Int((value &* 0x9e37_79b1) >> UInt32(32 - parameters.hashBits))
+            let bucket = 4 * hash
+            let first = Int(newest[hash])
             if position >= literalStart {
                 var bestLength = 0
                 var bestReference = 0
-                for slot in 0..<4 where values[bucket + slot] == value {
-                    let reference = Int(positions[bucket + slot])
+                for step in 0..<4 {
+                    let entry = entries[bucket + ((first + step) & 3)]
+                    guard UInt32(truncatingIfNeeded: entry >> 32) == value else { continue }
+                    let reference = Int(Int32(bitPattern: UInt32(truncatingIfNeeded: entry)))
                     guard reference + Self.maxDistance >= position else { continue }
                     var length = 4
                     let limit = count - position - 8
@@ -180,12 +193,9 @@ struct LZFSEMatchEncoder {
                     }
                 }
             }
-            for slot in stride(from: 3, to: 0, by: -1) {
-                positions[bucket + slot] = positions[bucket + slot - 1]
-                values[bucket + slot] = values[bucket + slot - 1]
-            }
-            positions[bucket] = Int32(truncatingIfNeeded: position)
-            values[bucket] = value
+            let insertion = (first + 3) & 3
+            entries[bucket + insertion] = UInt64(value) << 32 | UInt64(UInt32(truncatingIfNeeded: position))
+            newest[hash] = UInt8(insertion)
         }
         if let held = pending {
             guard emit(held) else { return false }

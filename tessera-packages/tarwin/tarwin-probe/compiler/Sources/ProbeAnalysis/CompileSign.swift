@@ -1,6 +1,6 @@
 import TarwinProbe
 
-public enum ProbeCompileSignResult {
+public enum ProbeCompileSignResult: Sendable {
   case signed(cost: UInt64, imageBytes: UInt64, signatureBytes: UInt64)
   case analysisFailed(AnalysisFailure)
   case artifactInvalid
