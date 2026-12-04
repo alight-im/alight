@@ -94,6 +94,7 @@ any_chain_selected() {
 }
 
 work=${TARWIN_E2E_WORK:-$(mktemp -d "${TMPDIR:-/tmp}/tarwin-e2e.XXXXXX")}
+mkdir -p "$work"
 cleanup() { if [[ $keep == 1 ]]; then echo "work directory: $work"; else rm -rf "$work"; fi; }
 trap cleanup EXIT
 

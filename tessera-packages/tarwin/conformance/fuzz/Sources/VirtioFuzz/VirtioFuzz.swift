@@ -132,7 +132,7 @@ public enum VirtioGuestFuzz: FuzzTarget {
     func mmio(_ device: [UInt8], wanted: UInt32 = 2, index: UInt8 = 0, _ memory: [UInt8] = queue) -> [UInt8] {
       [1] + device + bytes { w in
         w.u32(wanted)
-        w.u32(0x264)
+        w.u64(0x264)
         w.u8(index)
       } + memory
     }
@@ -153,7 +153,7 @@ public enum VirtioGuestFuzz: FuzzTarget {
     func pci(_ device: [UInt8], index: UInt8 = 0, bars: [UInt8] = [0, 1, 1, 1, 1, 1], _ config: [UInt8]) -> [UInt8] {
       [2] + device + bytes { w in
         w.u16(2)
-        w.u32(0x264)
+        w.u64(0x264)
         w.u8(index)
       } + queue + bars + config
     }

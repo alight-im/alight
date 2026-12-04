@@ -61,6 +61,8 @@ public struct TvGpuInterfaceLaneSlot {
   internal var nextBytes: UInt64 = 0
   internal var nextWidth: UInt32 = 0
   internal var nextHeight: UInt32 = 0
+  /// The lane's one presentation surface registration, 0 while none lives.
+  internal var surfaceId: UInt64 = 0
   public init() {}
 }
 
@@ -246,6 +248,7 @@ public struct TvGpuDeviceInterface: ~Copyable {
   public mutating func completeTeardown(_ lane: Int) {
     guard lane >= 0, lane < lanes.count, lanes[lane].resetting else { return }
     retireImages(ofLane: lane)
+    lanes[lane].surfaceId = 0
     lanes[lane].status = .idle
     lanes[lane].resetting = false
     lanes[lane].laneEpoch = 0
@@ -346,9 +349,10 @@ public struct TvGpuDeviceInterface: ~Copyable {
       return resetLane(lane)
     }
     if offset == Self.regSubmitOffset, bytes == 4 {
-      guard value == 1 || value == 2 else { return .fault }
+      guard value == 1 || value == 2 || value == 3 else { return .fault }
       return submitImage(
-        lane: lane, retire: value == 2, machine: &machine, imageInUse: imageInUse)
+        lane: lane, retire: value == 2, surface: value == 3,
+        machine: &machine, imageInUse: imageInUse)
     }
     switch (offset, bytes) {
     case (Self.regIdOffset, 8), (Self.regBaseOffset, 8), (Self.regBytesOffset, 8),
@@ -449,8 +453,14 @@ public struct TvGpuDeviceInterface: ~Copyable {
   /// The atomic image registration or retirement evaluation. Registration
   /// is exact: linear BGRA8 of the stated dimensions, inside memory the
   /// machine gives the device, with no duplicate live identity on the lane.
+  /// The lane's presentation surface registration, exactly while one lives.
+  public func surfaceImage(lane: Int) -> TvGpuInterfaceImage? {
+    guard lane >= 0, lane < lanes.count, lanes[lane].surfaceId != 0 else { return nil }
+    return resolveImage(lane: lane, id: lanes[lane].surfaceId)
+  }
+
   private mutating func submitImage<Machine: TvGpuInterfaceMachine>(
-    lane: Int, retire: Bool,
+    lane: Int, retire: Bool, surface: Bool,
     machine: inout Machine,
     imageInUse: (Int, UInt64) -> Bool
   ) -> TvGpuInterfaceOutcome {
@@ -469,6 +479,7 @@ public struct TvGpuDeviceInterface: ~Copyable {
           images[index].lane = -1
         }
       }
+      if lanes[lane].surfaceId == id { lanes[lane].surfaceId = 0 }
       lanes[lane].registerResult = 1
       return .stored
     }
@@ -483,11 +494,14 @@ public struct TvGpuDeviceInterface: ~Copyable {
       resolveImage(lane: lane, id: id) == nil,
       machine.validateInterfaceGuestMemory(base: imageBase, bytes: byteCount)
     else { return .stored }
+    // One lane presents exactly one surface (decision GP-076).
+    guard !surface || lanes[lane].surfaceId == 0 else { return .stored }
     for index in base..<(base + imagesPerLane) {
       if images[index].image == nil {
         images[index].lane = lane
         images[index].image = TvGpuInterfaceImage(
           id: id, base: imageBase, bytes: byteCount, width: width, height: height)
+        if surface { lanes[lane].surfaceId = id }
         lanes[lane].registerResult = 1
         return .stored
       }

@@ -8,6 +8,8 @@ enum HostSuiteRequirement: String, Equatable, Sendable {
   case apple
   case metal
   case qemu
+  case lldb
+  case timeout
 }
 
 enum HostSuiteExecution: Equatable, Sendable {
@@ -637,6 +639,9 @@ let hostSuiteEntries: [HostSuiteEntry] = [
     "drivers.usb", suite: "devices", package: "drivers/usb", filter: "UsbHostTests",
     relatedCases: ["device.hotplug-removal", "device.restart-under-load"]),
   HostSuiteEntry(
+    "drivers.usb4", suite: "devices", package: "drivers/usb4", filter: "Usb4Tests",
+    relatedCases: ["device.hotplug-removal", "device.interrupts"]),
+  HostSuiteEntry(
     "drivers.platform", suite: "devices", package: "drivers/platform",
     filter: "PlatformDevicesTests", relatedCases: ["device.interrupts", "device.restart-under-load"]),
   HostSuiteEntry(
@@ -732,6 +737,10 @@ let hostSuiteEntries: [HostSuiteEntry] = [
     path: "conformance/check-device-restart-guest.sh",
     relatedCases: ["device.restart-under-load"], requirements: [.qemu]),
   HostSuiteEntry(
+    script: "integration.qemu-device-hotplug-guest", suite: "devices",
+    path: "conformance/check-device-hotplug-guest.sh",
+    relatedCases: ["device.hotplug-removal"], requirements: [.qemu]),
+  HostSuiteEntry(
     script: "integration.qemu-memory-guest", suite: "memory",
     path: "conformance/check-memory-guest.sh",
     relatedCases: [
@@ -764,6 +773,19 @@ let hostSuiteEntries: [HostSuiteEntry] = [
     script: "integration.qemu-storage", suite: "storage",
     path: "conformance/check-storage-guest.sh", relatedCases: ["storage.trfs-format-reference"] + qemuStageTwoCases,
     additionalSuites: ["hypervisor"], requirements: [.qemu]),
+  HostSuiteEntry(
+    script: "integration.qemu-storage-suite-guest", suite: "storage",
+    path: "conformance/check-storage-suite-guest.sh",
+    relatedCases: ["storage.power-cut", "storage.encryption", "storage.qos"],
+    requirements: [.qemu, .timeout]),
+  HostSuiteEntry(
+    script: "integration.qemu-dump-guest", suite: "probes",
+    path: "conformance/check-dump-guest.sh",
+    relatedCases: ["trace.debug-dump"], requirements: [.qemu]),
+  HostSuiteEntry(
+    script: "integration.qemu-stop-guest", suite: "probes",
+    path: "conformance/check-stop-guest.sh",
+    relatedCases: ["trace.stop-all"], requirements: [.qemu, .lldb, .timeout]),
   HostSuiteEntry(
     script: "integration.qemu-metal-guest", suite: "gpu",
     path: "conformance/check-metal-guest.sh",
