@@ -26,6 +26,7 @@ for symbol in \
   tarwin_x64_context_switch_process_xsave \
   tarwin_x64_fp_save \
   tarwin_x64_fp_restore \
+  tarwin_x64_fp_kernel_defaults \
   tarwin_x64_xsave_mask \
   tarwin_x64_xrstor_mask \
   tarwin_x64_syscall_entry \

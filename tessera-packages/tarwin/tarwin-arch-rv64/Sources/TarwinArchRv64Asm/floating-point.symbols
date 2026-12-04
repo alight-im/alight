@@ -7,3 +7,4 @@ tarwin_rv64_sret_frame
 tarwin_rv64_context_switch
 tarwin_rv64_fp_save
 tarwin_rv64_fp_restore
+tarwin_rv64_fp_kernel_defaults

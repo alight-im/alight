@@ -907,6 +907,24 @@ tarwin_rv64_fp_restore:
     ret
 9:  unimp
 
+/* void tarwin_rv64_fp_kernel_defaults(void): the control state kernel
+ * floating-point code starts from inside a @KernelFloatingPoint bracket,
+ * after the bracket has saved the interrupted state: fcsr zero (round to
+ * nearest, no accrued exception), vcsr zero (round to nearest up, no
+ * saturation) and vstart zero.  vl and vtype stay as they were: vector code
+ * sets both before its first operation, and the bracket's end puts back the
+ * ones it found.  No floating-point or vector register changes.
+ */
+.balign 16
+.globl tarwin_rv64_fp_kernel_defaults
+.type tarwin_rv64_fp_kernel_defaults,@function
+tarwin_rv64_fp_kernel_defaults:
+    lpad 0
+    fscsr zero
+    csrw vcsr, zero
+    csrw vstart, zero
+    ret
+
 /* User-copy primitives. sstatus.SUM is set only around the single user access;
    fixup symbols are exact fault redirection targets supplied by composition. */
 .globl tarwin_rv64_user_load8

@@ -19,6 +19,7 @@ for symbol in \
   tarwin_rv64_context_switch_process \
   tarwin_rv64_fp_save \
   tarwin_rv64_fp_restore \
+  tarwin_rv64_fp_kernel_defaults \
   tarwin_rv64_trap_entry \
   tarwin_rv64_sret_frame \
   tarwin_rv64_user_load8 \
