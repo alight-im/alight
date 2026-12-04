@@ -5,7 +5,7 @@ import UsbSimulation
 import XCTest
 
 /// Logical-unit scanning through the real xHCI core: a multi-LUN Bulk-Only
-/// device, and the generic scan over per-unit UAS transports.
+/// device, and REPORT LUNS discovery over shared UAS logical-unit channels.
 final class UnitsTests: XCTestCase {
   /// A transport that answers only REPORT LUNS, for the list parser's
   /// hostile-input cases.
@@ -131,9 +131,9 @@ final class UnitsTests: XCTestCase {
     XCTAssertEqual(device.protocolErrors, [])
   }
 
-  func testScanOverUASTransports() throws {
+  func testScanOverUASReportedLogicalUnits() throws {
     let model = SimulatedXHCI()
-    let device = SimulatedUASStorage(speed: .superSpeed, maximumLUN: 2)
+    let device = SimulatedUASStorage(speed: .superSpeed, maximumLUN: 2, servedLUNs: [0, 2])
     model.attach(device, port: 3)
     let controller = try XHCIController(registers: model, memory: model, delay: model)
     var found: UsbDeviceInfo?
@@ -144,12 +144,11 @@ final class UnitsTests: XCTestCase {
       model.advance(microseconds: 1000)
     }
     let info = try XCTUnwrap(found)
-    let scan = try USBMassStorageUnits.scan(maximumLUN: 2) { lun in
-      try XHCIUASTransport(
-        controller: controller, device: info, interfaceNumber: 0, lun: lun, delay: model)
-    }
-    XCTAssertEqual(scan.units, [.directAccess, .absent, .absent])
-    XCTAssertEqual(scan.directAccessLUNs, [0])
+    let transport = try XHCIUASTransport(
+      controller: controller, device: info, interfaceNumber: 0, delay: model)
+    let scan = try USBMassStorageUnits(xhciUAS: transport)
+    XCTAssertEqual(scan.units, [.directAccess, .absent, .directAccess])
+    XCTAssertEqual(scan.directAccessLUNs, [0, 2])
     XCTAssertEqual(model.findings, [])
     XCTAssertEqual(device.protocolErrors, [])
   }

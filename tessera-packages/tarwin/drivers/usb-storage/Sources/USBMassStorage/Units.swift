@@ -67,28 +67,25 @@ public struct USBMassStorageUnits: Equatable, Sendable {
     units = scanned
   }
 
-  /// Scan over transports made per logical unit, the form a UAS
-  /// composition uses: each unit's transport carries the unit in every
-  /// information unit it sends, so the scan is the same commands over a
-  /// transport constructed for the unit. `makeTransport` must return a
-  /// fresh serialized transport for the unit it is given.
-  static func scan(
-    maximumLUN: UInt8, makeTransport: (UInt8) throws -> any SCSICommandTransport
-  ) throws -> USBMassStorageUnits {
-    var scanned: [USBStorageUnitKind] = []
-    scanned.reserveCapacity(Int(maximumLUN) + 1)
-    for lun in 0...maximumLUN {
-      var transport = try makeTransport(lun)
-      scanned.append(try probe(&transport))
+  /// Scan the target behind an in-process xHCI UAS boot transport. Every
+  /// reported unit is probed through a logical channel of the same transport,
+  /// keeping endpoint state, streams, tags and recovery shared as the wire
+  /// requires. The scan does not open another wire session; disks the caller
+  /// then makes for reported units share the same transport.
+  public init(xhciUAS transport: XHCIUASTransport) throws {
+    var probe: any SCSICommandTransport = transport
+    let scanned = try Self.scanUAS(probe: &probe) { lun in
+      transport.logicalUnit(lun)
     }
-    return USBMassStorageUnits(maximumLUN: maximumLUN, units: scanned)
+    maximumLUN = scanned.maximumLUN
+    units = scanned.units
   }
 
   /// Scan a UAS interface. REPORT LUNS is target discovery rather than a
   /// guess at every possible unit number: only complete, unique peripheral
   /// unit addresses in the interoperable `[0, unit, 0, 0, 0, 0, 0, 0]`
-  /// form are accepted. The reported units are then probed through
-  /// per-unit transports supplied by the caller; absent entries below the
+  /// form are accepted. The reported units are then probed through the
+  /// per-unit channels supplied by the caller; absent entries below the
   /// highest reported unit keep the same shape as a Bulk-Only scan.
   static func scanUAS(
     probe probeTransport: inout any SCSICommandTransport,
