@@ -722,6 +722,44 @@ func randomChecks(_ kernel: inout Kernel) -> UInt64 {
   return 0
 }
 
+func probeSystemInfoPage() -> SystemInfoPage? {
+  SystemInfoPage(
+    page: UnsafeRawBufferPointer(
+      start: UnsafeRawPointer(bitPattern: UInt(imageAddress() + Published.systemInfoPageOffset)),
+      count: Published.systemInfoPageBytes))
+}
+
+/// Section 20.3's shared page: every topic is copied locally, and Session
+/// names the very process and job the kernel's handle table names.
+func systemInformationChecks(_ kernel: inout Kernel, job: Handle) -> UInt64 {
+  guard let page = probeSystemInfoPage() else { return 15 }
+  let own = kernel.processCurrent()
+  guard own.isValid, let ownInfo = try? kernel.handleInfo(own),
+    let jobInfo = try? kernel.handleInfo(job)
+  else { return 15 }
+  let entries = kernel.gate.entries
+
+  guard let version = try? kernel.versionInfo(page: page),
+    version.osCalVer == Published.osCalVer, version.libTesseraAbi == Published.libTesseraAbi,
+    version.buildId == Published.buildId, version.isDebugImage, !version.isCertified
+  else { return 15 }
+  guard let machine = try? kernel.machineInfo(page: page),
+    machine.arch == Published.machineArch, machine.pageSize == 4096, machine.cpuCount == 1,
+    machine.performanceCpuCount == 1, machine.memoryTotal == Published.machineMemoryTotal,
+    machine.cacheLineSize == Published.machineCacheLineSize
+  else { return 16 }
+  guard let backend = try? kernel.backendInfo(page: page),
+    backend.kind == BackendInfo.Kind.native.rawValue,
+    backend.major == Published.kernelVersionMajor, backend.minor == Published.kernelVersionMinor,
+    backend.patch == Published.kernelVersionPatch, backend.kernelRights
+  else { return 17 }
+  guard let session = try? kernel.sessionInfo(page: page), session.appId == 0,
+    session.processId == ownInfo.objectId, session.jobId == jobInfo.objectId, !session.isMain,
+    kernel.gate.entries == entries
+  else { return 18 }
+  return 0
+}
+
 @_cdecl("user_main")
 public func userMain(_ first: UInt64, _ kernelAddress: UInt64, _ unmappedAddress: UInt64) -> Never {
   var kernel = LibTessera(gate: CountedGate())
@@ -791,6 +829,8 @@ public func userMain(_ first: UInt64, _ kernelAddress: UInt64, _ unmappedAddress
   guard failedGeneration == 0 else { stop(failedGeneration) }
   let failedRandom = randomChecks(&kernel)
   guard failedRandom == 0 else { stop(failedRandom) }
+  let failedInformation = systemInformationChecks(&kernel, job: job)
+  guard failedInformation == 0 else { stop(failedInformation) }
 
   // 6. Log.write has seven words: more than six, so LibTessera passes them
   // in the argument block the kernel copies from this process.

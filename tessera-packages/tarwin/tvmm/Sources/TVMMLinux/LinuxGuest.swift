@@ -18,6 +18,8 @@ public struct LinuxGuestConfiguration {
   public var cpuFeatures: TvmmX64Features?
   /// Disk image paths, in attach order.
   public var disks: [String] = []
+  /// The machine's persistent-memory backing (nil: no virtio-pmem device).
+  public var persistentMemory: HostMachinePersistentMemory?
   /// The host folders the guest was granted, each mounted by its tag.
   public var folders: [HostMachineFolder] = []
   /// The guest's input devices and their router's socket (nil: none).
@@ -57,6 +59,9 @@ public enum LinuxGuestError: Error, Equatable, Sendable {
   case sockets
   /// The input socket's path is not one tvmm can listen at.
   case input
+  /// The persistent-memory backing is not a file of the configured size
+  /// that the host can map for the guest.
+  case persistentMemory
   /// The kernel, initrd and command line do not fit the guest's memory.
   case layout
   case host
@@ -87,6 +92,7 @@ public enum LinuxGuest {
     machine.maximumCpus = configuration.maximumCpus
     machine.cpuFeatures = configuration.cpuFeatures
     machine.disks = configuration.disks
+    machine.persistentMemory = configuration.persistentMemory
     machine.folders = configuration.folders
     machine.input = configuration.input
     machine.network = configuration.network

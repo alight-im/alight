@@ -167,6 +167,11 @@ func suiteVerdict(root: String, ref: Reference, key: String, collection: UUID) -
       root: root, ref: ref, key: key, collection: collection,
       health: loaderRelocationCoverageHealth(root: root, ref: ref, collection: collection))
   }
+  if key == "boot.ab-fallback" {
+    return coverageVerdict(
+      root: root, ref: ref, key: key, collection: collection,
+      health: bootABFallbackCoverageHealth(root: root, ref: ref, collection: collection))
+  }
   if diagnosticDefinition(forKey: key) != nil {
     return coverageVerdict(
       root: root, ref: ref, key: key, collection: collection,

@@ -282,7 +282,10 @@ generation a thousand times from the generation page that follows the time
 page, with no kernel entry. It then draws twice from one `ThreadRandom` and
 once from another: each generator is seeded through the kernel exactly once,
 the second draw of a seeded generator enters nothing, and the kernel's final
-account names exactly the two generators. It
+account names exactly the two generators. It then reads Version, Machine,
+Backend and Session from the system-information page with no kernel entry;
+the Session identifiers are the object identifiers of the process and job
+handles the kernel itself supplied. It
 then creates an event and an event pair, signals and waits on them, waits
 through a wait-only duplicate that may not signal, names the event and
 reads the name back with `Object.info`, sees a peer close, and runs
@@ -349,5 +352,5 @@ and with 64, a probe ring record read from a ring of 64 slots and of
 65,536, and a trace event of a disabled category and one written to a ring
 of 64 slots and of 65,536).
 
-Choices made where the specification is silent are LT-001 to LT-053 in
+Choices made where the specification is silent are LT-001 to LT-054 in
 `../docs/decisions.md`.

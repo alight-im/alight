@@ -42,6 +42,9 @@ public func runLinuxGuest(_ spec: RunSpec) throws -> Int32 {
       tag: $0.tag, path: $0.directory.path, writable: $0.writable,
       windowBytes: spec.shareWindowMiB.map { $0 << 20 } ?? HostMachineFolder.defaultWindowBytes)
   }
+  let persistentMemory = spec.persistentMemory.map {
+    HostMachinePersistentMemory(path: $0.file.path, bytes: $0.sizeMiB << 20)
+  }
   var input: HostMachineInput?
   if let socket = spec.input {
     var devices = HostMachineInput(path: socket.path)
@@ -79,6 +82,7 @@ public func runLinuxGuest(_ spec: RunSpec) throws -> Int32 {
     configuration.maximumCpus = spec.maximumVcpus
     configuration.cpuFeatures = features
     configuration.disks = spec.volumes.map(\.path)
+    configuration.persistentMemory = persistentMemory
     configuration.folders = folders
     configuration.input = input
     configuration.network = network
@@ -218,6 +222,9 @@ private func runLinux(
   configuration.maximumCpus = spec.maximumVcpus
   configuration.cpuFeatures = features
   configuration.disks = spec.volumes.map(\.path)
+  configuration.persistentMemory = spec.persistentMemory.map {
+    HostMachinePersistentMemory(path: $0.file.path, bytes: $0.sizeMiB << 20)
+  }
   configuration.folders = folders
   configuration.input = input
   configuration.network = network

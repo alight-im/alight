@@ -331,12 +331,27 @@ struct BootProcessorStorage {
   let controlBlock: UInt64
 }
 
+/// The kernel's table format with leaves that map supervisor shadow-stack
+/// memory. Ordinary stores to these pages fault on the architectures whose
+/// shadow memory has a leaf encoding; the architecture hook owns that
+/// encoding. Table and child entries remain the ordinary kernel format, so
+/// one walk may hold these leaves beside every other kernel mapping.
+struct KernelShadowTables: KernelTableEncoding {
+  let memory = ArchTables()
+  var format: KernelTableFormat { memory.format }
+  func table(_ physical: UInt64) -> UInt64 { memory.table(physical) }
+  func leaf(_ physical: UInt64, level: Int, protection: KernelImageProtection) -> UInt64 {
+    level == 0 ? archShadowLeaf(physical) : 0
+  }
+  func child(_ entry: UInt64, level: Int) -> UInt64? { memory.child(entry, level: level) }
+}
+
 /// Back `bytes` at `virtual` with fresh zeroed frames, mapped writable and
 /// never executable. A failure leaves what was mapped in place: the caller
 /// refuses the boot.
-func mapFreshFrames(
+func mapFreshFrames<Encoding: KernelTableEncoding>(
   _ memory: UnsafeMutablePointer<KernelMemory>,
-  tables: inout KernelBootTables<ArchTables>, root: UInt64, layout: KernelStartupLayout,
+  tables: inout KernelBootTables<Encoding>, root: UInt64, layout: KernelStartupLayout,
   virtual: UInt64, bytes: UInt64
 ) -> Bool {
   let page = layout.architecture.pageBytes
@@ -362,6 +377,21 @@ func mapFreshFrames(
   return true
 }
 
+/// Back `bytes` at `virtual` with fresh zeroed frames and map them as
+/// supervisor shadow-stack memory. The frames are zeroed through the direct
+/// map before their leaf exists; once the leaf exists ordinary stores are
+/// not part of the shadow-stack contract (Tarwin §8.3, §25.2).
+func mapFreshShadowFrames(
+  _ record: UnsafeMutablePointer<BootRecord>, memory: UnsafeMutablePointer<KernelMemory>,
+  layout: KernelStartupLayout, virtual: UInt64, bytes: UInt64
+) -> Bool {
+  withKernelTableEncoding(record, layout: layout, encoding: KernelShadowTables()) { tables in
+    mapFreshFrames(
+      memory, tables: &tables, root: record.pointee.root, layout: layout,
+      virtual: virtual, bytes: bytes)
+  } == true
+}
+
 /// The first thread's stack, the boot processor's exception stack and its
 /// control block, in the randomized kernel-stacks and per-CPU ranges
 /// (Tarwin §7.6, §8.3). Each stack is one `KernelStackExtent`: its guard
@@ -369,7 +399,7 @@ func mapFreshFrames(
 /// for the scheduler stage, which makes that thread a context it can
 /// switch away from.
 func placeBootProcessor(
-  _ memory: UnsafeMutablePointer<KernelMemory>,
+  _ record: UnsafeMutablePointer<BootRecord>, memory: UnsafeMutablePointer<KernelMemory>,
   tables: inout KernelBootTables<ArchTables>, root: UInt64, layout: KernelStartupLayout
 ) -> BootProcessorStorage? {
   let page = layout.architecture.pageBytes
@@ -385,10 +415,7 @@ func placeBootProcessor(
       bytes: thread.dataBytes),
     mapFreshFrames(
       memory, tables: &tables, root: root, layout: layout, virtual: exception.dataBase,
-      bytes: exception.dataBytes),
-    mapFreshFrames(
-      memory, tables: &tables, root: root, layout: layout, virtual: thread.shadowBase,
-      bytes: thread.shadowBytes)
+      bytes: exception.dataBytes)
   else { return nil }
   memory.pointee.nextStackBase = exception.end
   memory.pointee.firstStackTop = thread.shadowBase
@@ -398,7 +425,10 @@ func placeBootProcessor(
   guard perCPUBlockPages * page <= perCPUSlotBytes,
     mapFreshFrames(
       memory, tables: &tables, root: root, layout: layout, virtual: block,
-      bytes: perCPUBlockPages * page)
+      bytes: perCPUBlockPages * page),
+    mapFreshShadowFrames(
+      record, memory: memory, layout: layout, virtual: thread.shadowBase,
+      bytes: thread.shadowBytes)
   else { return nil }
   return BootProcessorStorage(
     threadStackBase: thread.dataBase, threadStackTop: thread.shadowBase,
