@@ -45,4 +45,6 @@
 
 - Targeted `swift test --filter ReplicationLogScanTests` passed all 3 tests.
 
+- Targeted `swift test --filter ReplicationPositionTests` passed all 6 tests.
+
 - The new CI had not run yet when these notes were written.
