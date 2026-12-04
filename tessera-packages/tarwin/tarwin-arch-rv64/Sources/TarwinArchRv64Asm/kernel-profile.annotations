@@ -1,0 +1,12 @@
+# Context facts of Entry.S that no Swift attribute states, for
+# tarwin-kernel-check (Tarwin section 8.1, TARWIN-K0001).
+#
+# tarwin_rv64_trap_entry calls the dispatch on the per-hart exception stack
+# with supervisor interrupts masked and no thread of its own to block:
+# whatever was interrupted may hold a spinlock. The Swift function a
+# composition exports under this name is the root of every interrupt and
+# exception path and declares @AnyContext.
+entry tarwin_rv64_exception_dispatch
+# tarwin_rv64_thread_work is not named here: the exit path calls it on the
+# interrupted thread's own kernel stack after leaving the exception stack,
+# where the thread may sleep.

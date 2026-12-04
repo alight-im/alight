@@ -641,6 +641,7 @@
   /// Classify it the way the architecture package defines and resume only
   /// an expected copy fault.
   @_cdecl("tarwin_rv64_exception_dispatch")
+  @_semantics("tarwin.context.any")
   public func exceptionDispatch(_ frameBase: UInt64) {
     guard var frame = Rv64TrapFrame(base: frameBase) else { archHalt() }
     var words = InlineArray<32, UInt64>(repeating: 0)
