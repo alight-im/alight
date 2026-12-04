@@ -278,7 +278,40 @@ final class LazyVectorAreaTests: XCTestCase {
       _ = heart.dispatch(now: now, yield: true)
     }
     XCTAssertEqual(cpu.userScalable(), first)
+    XCTAssertEqual(storage.ownedUnitMask(thread: 1), ExtendedVectorUnit.sve.bit)
+
+    // Permanent scheduler removal reaches the architecture port through the
+    // machine adapter and returns the thread's pinned slot; migration does
+    // not, as the scheduler-level tests prove separately.
+    XCTAssertNotNil(heart.remove(1, now: now + tick))
+    XCTAssertEqual(storage.ownedUnitMask(thread: 1), 0)
     XCTAssertFalse(heart.machine.port.stateLost)
+  }
+
+  /// Recycling a full resident bank is the teardown path the scheduler now
+  /// takes for every lazy-unit user. Measure deletion and first-use
+  /// reassignment together so the pinned pool does not grow a scan as the
+  /// resident set grows.
+  func testReleaseAndReassignmentBenchmarkAtFullResidentCapacity() {
+    let count = 256
+    let backing = BankBacking(bytes: 128, alignment: 16, slots: count)
+    var bank = backing.bank()
+    for thread in UInt64(1)...UInt64(count) {
+      XCTAssertNotNil(bank.prepareArea(thread: thread))
+    }
+    var released = true
+    var reassigned = true
+    measure {
+      for _ in 0..<32 {
+        for thread in UInt64(1)...UInt64(count) {
+          released = released && bank.release(thread: thread)
+          reassigned = reassigned && bank.prepareArea(thread: thread) != nil
+        }
+      }
+    }
+    XCTAssertTrue(released)
+    XCTAssertTrue(reassigned)
+    XCTAssertEqual(bank.liveCount, count)
   }
 
   /// At full resident capacity every switch lookup follows the koid index;

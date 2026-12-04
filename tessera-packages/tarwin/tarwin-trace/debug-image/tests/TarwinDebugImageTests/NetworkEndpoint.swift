@@ -656,3 +656,40 @@ func networkEndpointReportsPeerCloseOnlyOnceWhenResetFollowsFin() {
   #expect(harness.endpoint.phase == .listen)
   #expect(harness.disconnects == 1)
 }
+
+@Test
+func networkEndpointPolledOutputOverflowResetsBeforeAnyTruncatedByteIsSent() {
+  let harness = EndpointHarness()
+  harness.handshake()
+  harness.emitted.removeAll()
+  for _ in 0...DebugNetworkStreamBuffer.capacity { harness.stream.write(83) }
+  harness.poll(now: 0)
+  #expect(harness.endpoint.phase == .listen)
+  #expect(harness.disconnects == 1)
+  #expect(harness.stream.count == 0)
+  #expect(harness.emitted.count == 1)
+  guard let reset = parseEndpointFrame(harness.emitted[0]) else {
+    Issue.record("polled-overflow reset did not parse")
+    return
+  }
+  #expect(reset.tcp.flags & DebugTCPFlag.rst != 0)
+  #expect(reset.tcp.payloadBytes == 0)
+}
+
+@Test
+func networkEndpointCloseWithOverflowedOutputResetsInsteadOfFinishingTruncatedBytes() {
+  let harness = EndpointHarness()
+  harness.handshake()
+  harness.emitted.removeAll()
+  for _ in 0...DebugNetworkStreamBuffer.capacity { harness.stream.write(68) }
+  harness.close()
+  #expect(harness.endpoint.phase == .listen)
+  #expect(harness.disconnects == 0)
+  #expect(harness.emitted.count == 1)
+  guard let reset = parseEndpointFrame(harness.emitted[0]) else {
+    Issue.record("close-overflow reset did not parse")
+    return
+  }
+  #expect(reset.tcp.flags & DebugTCPFlag.rst != 0)
+  #expect(reset.tcp.flags & DebugTCPFlag.fin == 0)
+}

@@ -295,6 +295,14 @@ public struct ArmLazyVectors<Hardware: ArmLazyVectorHardware, Storage: LazyVecto
     }
   }
 
+  /// Return the thread's pinned slots to the composition-wide banks. The
+  /// scheduler calls this only after the thread can never be saved into
+  /// them again; migration deliberately does not take this path.
+  @_semantics("tarwin.context.any")
+  public mutating func release(thread: UInt64) {
+    _ = storage.release(thread: thread)
+  }
+
   @_semantics("tarwin.context.any")
   public mutating func enable(_ unit: ExtendedVectorUnit, thread: UInt64, mask: UInt8) -> Bool {
     let before = mask & ~unit.bit

@@ -10,7 +10,7 @@ private func timeFixture() throws -> (URL, Reference, UUID) {
   return (root, ref, UUID())
 }
 
-private func writeTimeCapture(
+func writeTimeCapture(
   root: URL, ref: Reference, key: String, collection: UUID,
   outcome: String = "completed-passed", result: String = "pass", extraRow: String? = nil
 ) throws {

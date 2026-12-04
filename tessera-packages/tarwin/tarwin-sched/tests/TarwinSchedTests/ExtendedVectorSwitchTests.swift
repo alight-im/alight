@@ -11,6 +11,7 @@ private final class UnitMachine: SchedulerMachine {
     case saveUnits(UInt64, UInt8)
     case restoreUnits(UInt64, UInt8)
     case enable(ExtendedVectorUnit, UInt64, UInt8)
+    case release(UInt64)
     case saveKernel(UInt64, Int)
     case restoreKernel(UInt64, Int)
     case idle
@@ -35,6 +36,7 @@ private final class UnitMachine: SchedulerMachine {
     steps.append(.enable(unit, thread, mask))
     return admits
   }
+  func releaseExtendedVectors(thread: UInt64) { steps.append(.release(thread)) }
 
   func taken() -> [Step] {
     defer { steps = [] }
@@ -147,6 +149,38 @@ final class ExtendedVectorSwitchTests: XCTestCase {
     XCTAssertEqual(machine.taken(), [.save(7), .saveUnits(7, sve), .idle])
   }
 
+  func testRemovingARunningThreadReleasesItsUnitsAfterTheFinalSwitch() {
+    let machine = UnitMachine()
+    var heart = SchedulerHeart(now: 0, identity: 1, machine: machine)
+    XCTAssertTrue(heart.create(id: 7, qos: SchedClass.normal))
+    XCTAssertEqual(heart.wake(7, now: 0), .leftIdle(to: 7))
+    XCTAssertEqual(heart.extendedVectorFirstUse(.sve, thread: 7, now: 1), .enabled)
+    _ = machine.taken()
+
+    XCTAssertEqual(heart.remove(7, now: 2), .enteredIdle(from: 7))
+    // The slot is already gone during the final transition, so no lazy save
+    // is made; teardown follows that transition exactly once.
+    XCTAssertEqual(machine.taken(), [.save(7), .idle, .release(7)])
+    XCTAssertNil(heart.remove(7, now: 3))
+    XCTAssertEqual(machine.taken(), [])
+  }
+
+  func testRemovingASleepingThreadReleasesItsUnitsWithoutASwitch() {
+    let machine = UnitMachine()
+    var heart = SchedulerHeart(now: 0, identity: 1, machine: machine)
+    XCTAssertTrue(heart.create(id: 7, qos: SchedClass.normal))
+    XCTAssertTrue(heart.create(id: 8, qos: SchedClass.normal))
+    XCTAssertEqual(heart.wake(7, now: 0), .leftIdle(to: 7))
+    XCTAssertEqual(heart.extendedVectorFirstUse(.sve, thread: 7, now: 1), .enabled)
+    XCTAssertEqual(heart.wake(8, now: 2), .unchanged(thread: 7))
+    XCTAssertEqual(heart.blockRunning(now: 3), .switched(from: 7, to: 8))
+    _ = machine.taken()
+
+    XCTAssertEqual(heart.remove(7, now: 4), .unchanged(thread: 8))
+    XCTAssertEqual(machine.taken(), [.release(7)])
+    XCTAssertNil(heart.extendedVectorSaveMask(of: 7))
+  }
+
   func testAMigratedThreadIsRestoredWithItsUnitsOnTheOtherCPU() throws {
     let first = UnitMachine()
     let second = UnitMachine()
@@ -162,7 +196,9 @@ final class ExtendedVectorSwitchTests: XCTestCase {
     let migration = try XCTUnwrap(source.migrationSnapshot(7, now: 2))
     XCTAssertTrue(destination.canImportMigration(
       migration, now: 2, jobUsedPpb: 0, jobLimitPpb: 1_000_000_000, entitled: true))
+    _ = first.taken()
     XCTAssertTrue(source.exportMigration(migration, now: 2))
+    XCTAssertEqual(first.taken(), [])
     XCTAssertNotNil(destination.importMigration(
       migration, now: 2, jobUsedPpb: 0, jobLimitPpb: 1_000_000_000, entitled: true))
     XCTAssertEqual(destination.wake(7, now: 3), .leftIdle(to: 7))
@@ -217,9 +253,11 @@ final class ExtendedVectorSwitchTests: XCTestCase {
     let meter = SchedulerTargetMeter(storage: words)!
     let accounted = CPUAccountingMachine(
       machine: machine, binding: NoBinding(), counter: StillCounter(), cpu: 0)
+    let intervals = WorkIntervalAccountingMachine(
+      machine: accounted, counter: StillCounter(), sink: NoSink(), cpu: 0, capacity: 1)
     var heart = SchedulerHeart(
       now: 0, identity: 1,
-      machine: SchedulerTargetMachine(machine: accounted, clock: StillCounter(), meter: meter))
+      machine: SchedulerTargetMachine(machine: intervals, clock: StillCounter(), meter: meter))
     XCTAssertTrue(heart.create(id: 7, qos: SchedClass.normal))
     XCTAssertEqual(heart.wake(7, now: 0), .leftIdle(to: 7))
     XCTAssertEqual(heart.extendedVectorFirstUse(.sve, thread: 7, now: 1), .enabled)
@@ -227,12 +265,20 @@ final class ExtendedVectorSwitchTests: XCTestCase {
     XCTAssertEqual(
       machine.taken(),
       [.restore(7), .restoreUnits(7, 0), .enable(.sve, 7, sve), .save(7), .saveUnits(7, sve), .idle])
+    XCTAssertEqual(heart.remove(7, now: 3), .remainedIdle)
+    XCTAssertEqual(machine.taken(), [.release(7)])
   }
 }
 
 private struct NoBinding: SchedulerCPUAccountingBinding {
   mutating func begin(thread: UInt64, cpu: Int, counter: UInt64) -> CPUTimeRun? { nil }
   mutating func end(_ run: CPUTimeRun, counter: UInt64) -> Bool { false }
+}
+
+private struct NoSink: SchedulerWorkIntervalSink {
+  mutating func workIntervalSlice(
+    thread: UInt64, fromCounter: UInt64, toCounter: UInt64, cpu: Int, capacity: UInt32
+  ) {}
 }
 
 private struct StillCounter: SchedulerCounterSource, SchedulerTargetClock {

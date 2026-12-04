@@ -10,7 +10,7 @@ private func bootUpdateFixture() throws -> (URL, Reference, UUID) {
   return (root, ref, UUID())
 }
 
-private func writeBootUpdateCapture(
+func writeBootUpdateCapture(
   root: URL, ref: Reference, key: String, collection: UUID,
   outcome: String = "completed-passed", result: String = "pass", extraRow: String? = nil
 ) throws {

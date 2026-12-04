@@ -26,6 +26,18 @@ final class Areas: LazyVectorStorage {
     areas.removeValue(forKey: Key(thread: thread, unit: unit.rawValue))?.deallocate()
   }
 
+  func release(thread: UInt64) -> UInt8 {
+    var released: UInt8 = 0
+    for unit in [ExtendedVectorUnit.sve, .sme, .amx] {
+      let key = Key(thread: thread, unit: unit.rawValue)
+      if let memory = areas.removeValue(forKey: key) {
+        memory.deallocate()
+        released |= unit.bit
+      }
+    }
+    return released
+  }
+
   func area(of unit: ExtendedVectorUnit, thread: UInt64) -> LazyVectorArea? {
     lookups += 1
     guard let memory = areas[Key(thread: thread, unit: unit.rawValue)] else { return nil }

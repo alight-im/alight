@@ -36,6 +36,60 @@ struct KiosModuleSupportTests {
     #expect(KiosTree.compilerToolModuleName("-tool") == nil)
   }
 
+  @Test func appleSwiftUIIntegrationShimsFillOnlyMissingModules() {
+    let missing = KiosTree.missingAppleSwiftUIIntegrationModules(productsByPackage: [
+      "KAuthenticationServices": ["KAuthenticationServices"],
+      "KPhotosUI": ["KPhotosUI"],
+    ])
+    #expect(missing.map(\.module) == ["_AuthenticationServices_SwiftUI", "_PhotosUI_SwiftUI"])
+
+    let withAuthenticationShim = KiosTree.missingAppleSwiftUIIntegrationModules(productsByPackage: [
+      "KAuthenticationServices": ["KAuthenticationServices", "_AuthenticationServices_SwiftUI"],
+      "KPhotosUI": ["KPhotosUI"],
+    ])
+    #expect(withAuthenticationShim.map(\.module) == ["_PhotosUI_SwiftUI"])
+
+    #expect(KiosTree.missingAppleSwiftUIIntegrationModules(productsByPackage: [:]).isEmpty)
+  }
+
+  @Test func umbrellaPackageGeneratesOnlyMissingIntegrationShims() async throws {
+    let root = FileManager.default.temporaryDirectory
+      .appending(path: "kcode-kios-umbrella-\(UUID().uuidString)", directoryHint: .isDirectory)
+    let cache = root.appending(path: ".kcode/manifests", directoryHint: .isDirectory)
+    try FileManager.default.createDirectory(at: cache, withIntermediateDirectories: true)
+
+    func seedPackage(_ name: String, products: [String]) throws {
+      let package = root.appending(path: name, directoryHint: .isDirectory)
+      try FileManager.default.createDirectory(at: package, withIntermediateDirectories: true)
+      let manifest = package.appending(path: "Package.swift")
+      try Data("// swift-tools-version: 6.4\nimport PackageDescription\n".utf8).write(to: manifest)
+      let attributes = try FileManager.default.attributesOfItem(atPath: manifest.path)
+      let modified = (attributes[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+      let stamp = "\(attributes[.size] as? Int ?? 0) \(modified)"
+      try Data(([stamp] + products).joined(separator: "\n").utf8)
+        .write(to: cache.appending(path: "\(name).products"))
+    }
+    try seedPackage("KAuthenticationServices", products: [
+      "KAuthenticationServices", "_AuthenticationServices_SwiftUI",
+    ])
+    try seedPackage("KPhotosUI", products: ["KPhotosUI"])
+
+    let tree = try #require(KiosTree(at: root))
+    let umbrella = try await tree.umbrellaPackage(using: SwiftPMDriver(console: .quiet))
+    let manifest = try String(contentsOf: umbrella.directory.appending(path: "Package.swift"), encoding: .utf8)
+    let lines = manifest.split(separator: "\n").map {
+      $0.trimmingCharacters(in: .whitespaces)
+    }
+    #expect(lines.contains("name: \"_PhotosUI_SwiftUI\","))
+    #expect(!lines.contains("name: \"_AuthenticationServices_SwiftUI\","))
+    #expect(lines.contains("\"_PhotosUI_SwiftUI\","))
+    let photosSource = umbrella.directory.appending(
+      path: "Sources/_PhotosUI_SwiftUI/Exports.swift")
+    #expect(try String(contentsOf: photosSource, encoding: .utf8).contains("@_exported import KPhotosUI"))
+    #expect(!FileManager.default.fileExists(
+      atPath: umbrella.directory.appending(path: "Sources/_AuthenticationServices_SwiftUI").path))
+  }
+
   @Test func clangModulePackagesIncludeVendoredFoundation() throws {
     let root = FileManager.default.temporaryDirectory
       .appending(path: "kcode-kios-tree-\(UUID().uuidString)", directoryHint: .isDirectory)

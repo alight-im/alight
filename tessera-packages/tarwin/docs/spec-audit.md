@@ -16017,6 +16017,21 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
 
 ### §24 The reference virtual machine monitor — Partial
 
+- VM-076 (`tvmm` authenticated-envelope host tests run, 6 passed), §24.4
+  live migration. TVMA byte-stream framing is now shared by the selective
+  assembler and a demultiplexer
+  (`tvmm/Sources/TVMM/MigrationTransport.swift`): one confidential byte
+  stream can carry interleaved memory and stopped-state envelopes, with each
+  complete envelope returned unchanged and tagged by stream while HMAC
+  authentication, canonical decoding and per-stream sequence ownership still
+  happen only in the memory/state acceptance operations. The behavioral test
+  interleaves complete memory and state migrations across arbitrary chunk
+  boundaries and installs both through the real receivers; wrong-direction
+  and unknown-stream failures are sticky, and the benchmark shows framing
+  cost does not grow with migration history. **Gaps:** this is framing, not
+  the confidential channel or control protocol itself: no connection,
+  key-provisioning handshake, destination machine reconstruction or fencing
+  message exists. No status change.
 - VM-075 (`tvmm` migration-source host tests run, 5 passed), §24.4 live
   migration. `MigrationSourceTransfer`
   (`tvmm/Sources/TVMM/MigrationTransfer.swift`) now composes the memory and

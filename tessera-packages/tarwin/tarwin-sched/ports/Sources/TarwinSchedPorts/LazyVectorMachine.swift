@@ -16,8 +16,9 @@ public struct LazyVectorArea: Equatable, Sendable {
 /// Where a kernel keeps its threads' lazy unit state. The composition owns
 /// the memory: it gives a thread an area before it reports the thread's
 /// first-use trap to the scheduler (the trap comes from user code, so it
-/// can allocate), keeps the area where it is until the thread is gone, and
-/// answers by the thread's identity without scanning, since a switch asks.
+/// can allocate), keeps the area where it is until the thread leaves the
+/// scheduler for good, and answers by the thread's identity without scanning,
+/// since a switch asks.
 public protocol LazyVectorStorage {
   /// The area of `unit` already assigned to `thread`, or nil when the thread
   /// has none. Looking one up is the context-switch path: it may not
@@ -31,6 +32,12 @@ public protocol LazyVectorStorage {
   /// bounded work; nil refuses the unit.
   @_semantics("tarwin.context.any")
   mutating func prepareArea(of unit: ExtendedVectorUnit, thread: UInt64) -> LazyVectorArea?
+
+  /// Release every area assigned to a thread that has left the scheduler for
+  /// good, answering the units whose storage was released. Called exactly
+  /// once for a thread koid. Migration is not teardown and releases nothing.
+  @_semantics("tarwin.context.any")
+  mutating func release(thread: UInt64) -> UInt8
 }
 
 extension LazyVectorStorage {
@@ -45,8 +52,8 @@ extension LazyVectorStorage {
   }
 }
 
-/// One architecture's lazy units, as the three calls the scheduler makes
-/// (`SchedulerMachine.saveExtendedVectors` and the two beside it). The
+/// One architecture's lazy units, as the four calls the scheduler makes
+/// (`SchedulerMachine.saveExtendedVectors` and the three beside it). The
 /// mask is the scheduler's; a port keeps none per thread.
 public protocol LazyVectorPort {
   @_semantics("tarwin.context.any")
@@ -55,6 +62,11 @@ public protocol LazyVectorPort {
   mutating func restore(thread: UInt64, mask: UInt8)
   @_semantics("tarwin.context.any")
   mutating func enable(_ unit: ExtendedVectorUnit, thread: UInt64, mask: UInt8) -> Bool
+  /// Release the thread's lazy-unit storage after permanent scheduler
+  /// removal. Register access for the thread is already gone or superseded;
+  /// this hook is memory teardown only and cannot fail.
+  @_semantics("tarwin.context.any")
+  mutating func release(thread: UInt64)
 }
 
 /// A scheduler machine with lazy units: every call goes to the machine
@@ -125,5 +137,10 @@ public struct LazyVectorMachine<Machine: SchedulerMachine, Port: LazyVectorPort>
     _ unit: ExtendedVectorUnit, thread: UInt64, mask: UInt8
   ) -> Bool {
     port.enable(unit, thread: thread, mask: mask)
+  }
+
+  @_semantics("tarwin.context.any")
+  public mutating func releaseExtendedVectors(thread: UInt64) {
+    port.release(thread: thread)
   }
 }

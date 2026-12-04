@@ -104,6 +104,11 @@ public struct CPUAccountingMachine<
   }
 
   @_semantics("tarwin.context.any")
+  public mutating func releaseExtendedVectors(thread: UInt64) {
+    machine.releaseExtendedVectors(thread: thread)
+  }
+
+  @_semantics("tarwin.context.any")
   public mutating func schedulerEvent(_ event: SchedulerEvent) {
     machine.schedulerEvent(event)
   }
