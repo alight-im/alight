@@ -11,6 +11,17 @@ import Foundation
 import TarwinReadOnlyFS
 import TarwinUpdate
 
+/// Flush one hosted file or directory as far toward persistent media as the
+/// platform orders it. macOS's power-cut barrier is `F_FULLFSYNC`; where a
+/// volume cannot perform it, `fsync` is still the strongest operation the
+/// platform exposes, as it is on the other hosted platforms.
+private func synchronizeHostedFileDescriptor(_ descriptor: Int32) -> Bool {
+  #if canImport(Darwin)
+    if fcntl(descriptor, F_FULLFSYNC) == 0 { return true }
+  #endif
+  return fsync(descriptor) == 0
+}
+
 // The files a release publishes from and into: a system volume image as
 // sector media, a directory as the sink of a publication, and a raw FAT
 // volume image or device as writable volume media.
@@ -113,10 +124,7 @@ public final class MutableVolumeImageFile: MutableVolumeMedia {
   public func flush() -> Bool {
     lock.lock()
     defer { lock.unlock() }
-    do {
-      try file.synchronize()
-      return true
-    } catch { return false }
+    return synchronizeHostedFileDescriptor(file.fileDescriptor)
   }
 }
 
@@ -125,14 +133,26 @@ public final class MutableVolumeImageFile: MutableVolumeMedia {
 /// directory never serves part of an object, and publishing a train again
 /// replaces each object in one step. The replacement is durable in the same
 /// order: object bytes first, then the rename and every directory entry that
-/// leads to it. A partial object left by an interrupted publication is
-/// unlinked before streaming starts, never overwritten in place where a short
-/// new object could inherit trailing bytes of the interrupted one.
+/// leads to it. Withdrawal of the previous train is durable before it answers,
+/// so a power cut cannot resurrect a signed stale edition beside replacement
+/// boot sets. A partial object left by an interrupted publication is unlinked
+/// before streaming starts, never overwritten in place where a short new object
+/// could inherit trailing bytes of the interrupted one.
 public struct TrainDirectory: TrainPublishSink {
   let directory: URL
+  private let objectSynchronizer: (URL) -> Bool
   private var currentObject: (file: FileHandle, partial: URL, final: URL)? = nil
 
-  public init(path: String) { directory = URL(fileURLWithPath: path, isDirectory: true) }
+  public init(path: String) {
+    self.init(path: path, objectSynchronizer: Self.synchronizeFileSystemObject)
+  }
+
+  /// The synchronizer is the durability barrier of production; tests use this
+  /// seam to prove operation ordering without power-cycling the host.
+  init(path: String, objectSynchronizer: @escaping (URL) -> Bool) {
+    directory = URL(fileURLWithPath: path, isDirectory: true)
+    self.objectSynchronizer = objectSynchronizer
+  }
 
   /// Remove a file or symbolic link without following it. Publication
   /// temporary names are never directories; unlike `removeItem`, `unlink`
@@ -146,16 +166,20 @@ public struct TrainDirectory: TrainPublishSink {
   }
 
   /// Synchronize one file-system object already present at `url`. Directories
-  /// use the same call as files: after a rename this is what makes the
-  /// directory entry itself durable, not only the bytes it names.
-  private func synchronizeObject(at url: URL) -> Bool {
+  /// use the same call as files: after a rename or unlink this is what makes
+  /// the directory entry itself durable, not only the bytes it names.
+  private static func synchronizeFileSystemObject(_ url: URL) -> Bool {
     url.withUnsafeFileSystemRepresentation { name in
       guard let name else { return false }
       let descriptor = open(name, O_RDONLY)
       guard descriptor >= 0 else { return false }
       defer { _ = close(descriptor) }
-      return fsync(descriptor) == 0
+      return synchronizeHostedFileDescriptor(descriptor)
     }
+  }
+
+  private func synchronizeObject(at url: URL) -> Bool {
+    objectSynchronizer(url)
   }
 
   /// Synchronize the directory holding `file` and then every ancestor. A
@@ -164,14 +188,18 @@ public struct TrainDirectory: TrainPublishSink {
   /// itself be one of the directories `begin` made. Ancestors that already
   /// existed are clean after the first synchronization, so this is a constant
   /// path-depth cost rather than one that grows with the publication.
-  private func synchronizePublicationDirectories(for file: URL) -> Bool {
-    var current = file.deletingLastPathComponent().standardizedFileURL
+  private func synchronizePublicationDirectories(at directory: URL) -> Bool {
+    var current = directory.standardizedFileURL
     while true {
       guard synchronizeObject(at: current) else { return false }
       let parent = current.deletingLastPathComponent().standardizedFileURL
       guard parent.path != current.path else { return true }
       current = parent
     }
+  }
+
+  private func synchronizePublicationDirectories(for file: URL) -> Bool {
+    synchronizePublicationDirectories(at: file.deletingLastPathComponent())
   }
 
   private func location(_ path: String) -> URL? {
@@ -196,10 +224,15 @@ public struct TrainDirectory: TrainPublishSink {
   public mutating func withdrawTrain() -> Bool {
     abandon()
     let manager = FileManager.default
+    var withdrew = false
     for name in ["TRAIN-A.MAN", "TRAIN-B.MAN"] {
       guard let file = location(name) else { return false }
       if manager.fileExists(atPath: file.path) {
-        do { try manager.removeItem(at: file) } catch { return false }
+        // A manifest is a file or a symbolic link. A directory at its name is
+        // foreign damage and may hold unrelated objects, so it refuses the
+        // publication rather than being recursively removed.
+        guard unlinkObject(at: file) else { return false }
+        withdrew = true
       }
     }
     var isDirectory = ObjCBool(false)
@@ -213,8 +246,15 @@ public struct TrainDirectory: TrainPublishSink {
       guard manager.fileExists(atPath: edition.path, isDirectory: &directoryEntry),
         directoryEntry.boolValue
       else { continue }
-      do { try manager.removeItem(at: edition) } catch { return false }
+      do {
+        try manager.removeItem(at: edition)
+        withdrew = true
+      } catch { return false }
     }
+    // The removal of a stale signed edition must be ordered before the first
+    // replacement boot-set rename. Without this barrier a power cut can keep
+    // the old manifest durable while the new boot set is, mixing two trains.
+    if withdrew, !synchronizePublicationDirectories(at: directory) { return false }
     return true
   }
 
@@ -255,7 +295,10 @@ public struct TrainDirectory: TrainPublishSink {
   public mutating func end() -> Bool {
     guard let current = currentObject else { return false }
     do {
-      try current.file.synchronize()
+      guard synchronizeHostedFileDescriptor(current.file.fileDescriptor) else {
+        abandon()
+        return false
+      }
       try current.file.close()
       currentObject = nil
       guard rename(current.partial.path, current.final.path) == 0 else {
