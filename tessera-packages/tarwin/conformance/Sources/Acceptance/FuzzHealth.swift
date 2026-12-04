@@ -207,6 +207,46 @@ func suiteVerdict(root: String, ref: Reference, key: String, collection: UUID) -
       root: root, ref: ref, key: key, collection: collection,
       health: bootUpdateCoverageHealth(root: root, ref: ref, key: key, collection: collection))
   }
+  if objectIPCBehaviorNames[key] != nil {
+    return coverageVerdict(
+      root: root, ref: ref, key: key, collection: collection,
+      health: objectIPCCoverageHealth(root: root, ref: ref, key: key, collection: collection))
+  }
+  if schedulingBehaviorNames[key] != nil {
+    return coverageVerdict(
+      root: root, ref: ref, key: key, collection: collection,
+      health: schedulingCoverageHealth(root: root, ref: ref, key: key, collection: collection))
+  }
+  if deviceBehaviorNames[key] != nil {
+    return coverageVerdict(
+      root: root, ref: ref, key: key, collection: collection,
+      health: deviceCoverageHealth(root: root, ref: ref, key: key, collection: collection))
+  }
+  if gpuBehaviorNames[key] != nil {
+    return coverageVerdict(
+      root: root, ref: ref, key: key, collection: collection,
+      health: gpuCoverageHealth(root: root, ref: ref, key: key, collection: collection))
+  }
+  if networkBehaviorNames[key] != nil {
+    return coverageVerdict(
+      root: root, ref: ref, key: key, collection: collection,
+      health: networkCoverageHealth(root: root, ref: ref, key: key, collection: collection))
+  }
+  if hypervisorBehaviorNames[key] != nil {
+    return coverageVerdict(
+      root: root, ref: ref, key: key, collection: collection,
+      health: hypervisorCoverageHealth(root: root, ref: ref, key: key, collection: collection))
+  }
+  if powerBehaviorNames[key] != nil {
+    return coverageVerdict(
+      root: root, ref: ref, key: key, collection: collection,
+      health: powerCoverageHealth(root: root, ref: ref, key: key, collection: collection))
+  }
+  if probeBehaviorNames[key] != nil {
+    return coverageVerdict(
+      root: root, ref: ref, key: key, collection: collection,
+      health: probeCoverageHealth(root: root, ref: ref, key: key, collection: collection))
+  }
   if diagnosticDefinition(forKey: key) != nil {
     return coverageVerdict(
       root: root, ref: ref, key: key, collection: collection,
