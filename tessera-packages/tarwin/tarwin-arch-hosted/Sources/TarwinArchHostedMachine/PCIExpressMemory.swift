@@ -35,12 +35,12 @@ extension HostedPCIHostBridge {
     }
   }
 
-  /// One access of the memory aperture at a bus address. `store` is the
-  /// value of a store, nil for a load.
-  func memoryAccess(address: UInt64, width: Int, store: UInt64?) -> UInt64 {
-    let ones: UInt64 = width >= 8 ? .max : (1 << (8 * UInt64(width))) - 1
-    let now = now()
-    lock.lock()
+  /// The base address register that decodes `address` and how many do:
+  /// one for each size a register has anywhere, never a search. Under
+  /// the lock.
+  func claimant(
+    of address: UInt64
+  ) -> (hit: (function: HostedPCIFunction, bar: Int, base: UInt64)?, hits: Int) {
     var hits = 0
     var hit: (function: HostedPCIFunction, bar: Int, base: UInt64)?
     var orders = decodeOrderSet
@@ -53,6 +53,16 @@ extension HostedPCIHostBridge {
         hit = (entries[0].function, entries[0].bar, base)
       }
     }
+    return (hit, hits)
+  }
+
+  /// One access of the memory aperture at a bus address. `store` is the
+  /// value of a store, nil for a load.
+  func memoryAccess(address: UInt64, width: Int, store: UInt64?) -> UInt64 {
+    let ones: UInt64 = width >= 8 ? .max : (1 << (8 * UInt64(width))) - 1
+    let now = now()
+    lock.lock()
+    let (hit, hits) = claimant(of: address)
     guard let hit, hits == 1 else {
       if hits > 1 { conflicting &+= 1 } else { unclaimed &+= 1 }
       lock.unlock()
@@ -91,7 +101,7 @@ extension HostedPCIHostBridge {
 
   /// An access of a function's MSI-X table or pending bits, which take
   /// accesses of four or eight bytes. Nil for any other. Under the lock.
-  private func tableAccess(
+  func tableAccess(
     _ function: HostedPCIFunction, offset: UInt64, width: Int, store: UInt64?, now: UInt64
   ) -> UInt64? {
     guard width == 4 || width == 8 else {

@@ -4,8 +4,9 @@ import KCore
 // host bridge the kernel enumerates through ECAM configuration space, with
 // root ports, switches and endpoints behind it. Configuration space is
 // what the hardware has: sizing base address registers, bus numbers and
-// memory windows in ports, and the power management, MSI, MSI-X and PCI
-// Express capabilities. What the kernel writes there decides what the
+// memory windows in ports, the power management, MSI, MSI-X and PCI
+// Express capabilities and, in extended configuration space, the ones
+// isolation rests on (`PCIExpressIsolation.swift`). What the kernel writes there decides what the
 // hierarchy does: which bus a function answers on, where its memory
 // decodes, whether it may interrupt or master the bus. The test is the
 // hardware around it: it plugs functions in and pulls them out.
@@ -107,6 +108,19 @@ public struct HostedPCIFunctionDescription: Sendable {
   public var keepsStateInLowPower = false
   /// Whether the function has function-level reset.
   public var functionLevelReset = true
+  /// The access controls the function implements. Only the redirects
+  /// mean anything in an endpoint, where they send what would go to a
+  /// sibling function up the link instead; empty for no capability.
+  public var accessControl: HostedPCIAccessControl = []
+  /// The depth of the function's translation invalidation queue: 0 for
+  /// no address translation service, otherwise 1 to 32.
+  public var translationQueueDepth = 0
+  /// How many page requests the function can have outstanding: 0 for no
+  /// page request interface.
+  public var pageRequestCapacity: UInt32 = 0
+  /// The width of the function's process address space identifiers: 0
+  /// for none, otherwise 1 to 20 bits.
+  public var processAddressSpaceBits = 0
   /// Told when the function has lost its state, on the thread whose
   /// access or whose hand caused it, with no lock of the hierarchy held.
   public var onReset: (@Sendable (HostedPCIResetKind) -> Void)?
@@ -165,8 +179,9 @@ enum PCIOffset {
   static let linkStatus = 0x92
   static let slotControl = 0x98
   static let slotStatus = 0x9A
-  /// Bytes of configuration space that hold registers; the rest of a
-  /// function's 4096 reads as zero.
+  /// Bytes of configuration space every function holds registers in. A
+  /// function's extended capabilities follow; the rest of its 4096 reads
+  /// as zero.
   static let registerBytes = 256
 }
 
@@ -229,6 +244,12 @@ public final class HostedPCIFunction: @unchecked Sendable {
   let hotPlug: Bool
   let powerController: Bool
   let onReset: (@Sendable (HostedPCIResetKind) -> Void)?
+  let extended: PCIExtendedCapabilities
+  /// Where each extended capability is; 0 for one the function lacks.
+  var accessControlOffset = 0
+  var translationOffset = 0
+  var pageRequestOffset = 0
+  var processSpaceOffset = 0
 
   var present = true
   var readyAt: UInt64 = 0
@@ -244,7 +265,7 @@ public final class HostedPCIFunction: @unchecked Sendable {
   init(
     bridge: HostedPCIHostBridge, kind: PCIFunctionKind, device: UInt8, function: UInt8,
     description: HostedPCIFunctionDescription?, hotPlug: Bool, powerController: Bool,
-    interruptLine: Int?
+    interruptLine: Int?, accessControl: HostedPCIAccessControl = []
   ) {
     self.bridge = bridge
     self.kind = kind
@@ -265,6 +286,11 @@ public final class HostedPCIFunction: @unchecked Sendable {
       keepsStateInLowPower = description.keepsStateInLowPower
       functionLevelReset = description.functionLevelReset
       onReset = description.onReset
+      extended = PCIExtendedCapabilities(
+        accessControl: description.accessControl.rawValue,
+        translationQueueDepth: description.translationQueueDepth,
+        pageRequestCapacity: description.pageRequestCapacity,
+        processAddressSpaceBits: description.processAddressSpaceBits)
     } else {
       // A port: one MSI vector for its hot-plug events.
       messageVectors = 1
@@ -274,6 +300,9 @@ public final class HostedPCIFunction: @unchecked Sendable {
       keepsStateInLowPower = true
       functionLevelReset = false
       onReset = nil
+      extended = PCIExtendedCapabilities(
+        accessControl: accessControl.rawValue, translationQueueDepth: 0, pageRequestCapacity: 0,
+        processAddressSpaceBits: 0)
     }
     let tableBytes = UInt64(messageTableVectors) * 16
     pendingOffset = (tableBytes + 4095) & ~4095
@@ -285,11 +314,12 @@ public final class HostedPCIFunction: @unchecked Sendable {
     self.bars = bars
     table = [UInt32](repeating: 0, count: messageTableVectors * 4)
     tablePending = [UInt64](repeating: 0, count: (messageTableVectors + 63) / 64)
-    config = [UInt8](repeating: 0, count: PCIOffset.registerBytes)
+    config = [UInt8](repeating: 0, count: PCIOffset.registerBytes + extended.byteCount)
     writable = config
     clearing = config
     pristine = config
     layOut(description)
+    layOutExtended()
     pristine = config
     resetTable()
   }
@@ -299,14 +329,14 @@ public final class HostedPCIFunction: @unchecked Sendable {
   func word(_ offset: Int) -> UInt16 { UInt16(config[offset]) | UInt16(config[offset + 1]) << 8 }
   func dword(_ offset: Int) -> UInt32 { UInt32(word(offset)) | UInt32(word(offset + 2)) << 16 }
 
-  private func put(_ offset: Int, _ bytes: [UInt8], writable mask: [UInt8]? = nil) {
+  func put(_ offset: Int, _ bytes: [UInt8], writable mask: [UInt8]? = nil) {
     for (index, byte) in bytes.enumerated() {
       config[offset + index] = byte
       if let mask { writable[offset + index] = mask[index] }
     }
   }
 
-  private func put32(_ offset: Int, _ value: UInt32, writable mask: UInt32 = 0) {
+  func put32(_ offset: Int, _ value: UInt32, writable mask: UInt32 = 0) {
     for index in 0..<4 {
       config[offset + index] = UInt8(truncatingIfNeeded: value >> (8 * UInt32(index)))
       writable[offset + index] = UInt8(truncatingIfNeeded: mask >> (8 * UInt32(index)))
@@ -534,6 +564,8 @@ public final class HostedPCIHostBridge: @unchecked Sendable {
   var unclaimed: UInt64 = 0
   var conflicting: UInt64 = 0
   var stray: UInt64 = 0
+  var directPeer: UInt64 = 0
+  var violations: UInt64 = 0
   /// Resets to tell device models about once the lock is released.
   var notices: [(@Sendable (HostedPCIResetKind) -> Void, HostedPCIResetKind)] = []
 
@@ -620,6 +652,10 @@ public final class HostedPCIHostBridge: @unchecked Sendable {
     if description.messageTableVectors > 0, !take(description.messageTableBar, wide: false) {
       return false
     }
+    guard description.accessControl.isSubset(of: .function),
+      description.translationQueueDepth >= 0, description.translationQueueDepth <= 32,
+      description.processAddressSpaceBits >= 0, description.processAddressSpaceBits <= 20
+    else { return false }
     if let line = description.interruptLine {
       guard let machine, line >= 0, line < machine.lineCount else { return false }
     }
@@ -671,10 +707,12 @@ public final class HostedPCIHostBridge: @unchecked Sendable {
   /// presence and link changes and can interrupt for them, through the
   /// port's MSI vector or, when that is not enabled, `interruptLine`;
   /// with `powerController` the kernel can take the slot's power away.
+  /// `accessControl` is what the port can be told to enforce on requests
+  /// from below it; empty for a port without the capability.
   /// Nil when the place is taken or the line is not the machine's.
   public func addRootPort(
     device: UInt8, function: UInt8 = 0, hotPlug: Bool = true, powerController: Bool = false,
-    interruptLine: Int? = nil
+    interruptLine: Int? = nil, accessControl: HostedPCIAccessControl = .port
   ) -> HostedPCIFunction? {
     if let interruptLine {
       guard let machine, interruptLine >= 0, interruptLine < machine.lineCount else { return nil }
@@ -684,7 +722,8 @@ public final class HostedPCIHostBridge: @unchecked Sendable {
       guard freeSlot(below: nil, device: device, function: function) else { return nil }
       let port = HostedPCIFunction(
         bridge: self, kind: .rootPort, device: device, function: function, description: nil,
-        hotPlug: hotPlug, powerController: powerController, interruptLine: interruptLine)
+        hotPlug: hotPlug, powerController: powerController, interruptLine: interruptLine,
+        accessControl: accessControl)
       place(port, below: nil, now: now)
       return port
     }
@@ -733,11 +772,12 @@ public final class HostedPCIHostBridge: @unchecked Sendable {
 
   /// Plugs a switch into the slot below a port: an upstream port and
   /// `downstreamPorts` downstream ports, devices 0 onward on the bus
-  /// between them. Returns the downstream ports. Nil when the slot is
-  /// taken or the count is not 1 to 32.
+  /// between them. Returns the downstream ports, each of which can be
+  /// told to enforce `accessControl`. Nil when the slot is taken or the
+  /// count is not 1 to 32.
   public func insertSwitch(
     below port: HostedPCIFunction, downstreamPorts: Int, hotPlug: Bool = true,
-    powerController: Bool = false
+    powerController: Bool = false, accessControl: HostedPCIAccessControl = .port
   ) -> [HostedPCIFunction]? {
     guard port.kind.hasSlot, downstreamPorts >= 1, downstreamPorts <= 32 else { return nil }
     let now = now()
@@ -752,7 +792,7 @@ public final class HostedPCIHostBridge: @unchecked Sendable {
         let down = HostedPCIFunction(
           bridge: self, kind: .downstreamPort, device: UInt8(device), function: 0,
           description: nil, hotPlug: hotPlug, powerController: powerController,
-          interruptLine: nil)
+          interruptLine: nil, accessControl: accessControl)
         place(down, below: upstream, now: now)
         ports.append(down)
       }
@@ -878,7 +918,7 @@ public final class HostedPCIHostBridge: @unchecked Sendable {
       premature &+= 1
       return ones
     }
-    guard register + width <= PCIOffset.registerBytes else { return 0 }
+    guard register + width <= target.config.count else { return 0 }
     var value: UInt64 = 0
     for index in 0..<width { value |= UInt64(target.config[register + index]) << (8 * UInt64(index)) }
     return value
@@ -899,7 +939,7 @@ public final class HostedPCIHostBridge: @unchecked Sendable {
         premature &+= 1
         return
       }
-      guard register + width <= PCIOffset.registerBytes else { return }
+      guard register + width <= target.config.count else { return }
       let before = (
         command: target.config[PCIOffset.command], power: target.powerState,
         inReset: target.secondaryInReset, powered: target.slotPowered
@@ -974,6 +1014,9 @@ public final class HostedPCIHostBridge: @unchecked Sendable {
         }
         updateHotPlugInterrupt(target)
       }
+    }
+    if target.pageRequestOffset != 0, touches(target.pageRequestOffset + 4, 1) {
+      target.pageRequestsChanged()
     }
     refreshDecoding(target)
     deliverPending(target, now: now)
