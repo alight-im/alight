@@ -90,7 +90,7 @@ final class SuiteExecutionTests: XCTestCase {
       result.outcome.status, .pass, "channel messages wrong: \(result.outcome.summary)")
     XCTAssertTrue(
       result.outcome.rows.contains {
-        $0.hasPrefix("object-ipc-behavior\tchannel-semantics\tcompleted-passed")
+        $0 == "object-ipc-behavior\tchannel-semantics\tcompleted-passed"
       })
   }
 

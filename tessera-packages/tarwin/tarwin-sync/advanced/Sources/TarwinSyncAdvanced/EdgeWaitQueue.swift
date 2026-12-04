@@ -6,6 +6,10 @@ private enum EdgeWaitState: UInt8 {
   case queued = 1
   case woken = 2
   case ended = 3
+  /// The wake completed and its owner consumed the completion. Only then may
+  /// the fixed slot become another wait; before that point reusing it could
+  /// erase evidence the owner or a losing timer has not yet observed.
+  case consumed = 4
 }
 
 /// One scheduler-owned waiter slot of an edge-exact wait queue. The serial
@@ -86,11 +90,30 @@ public enum EdgeWaitFinishResult: Equatable {
   /// The ticket was still queued; timeout or cancellation won the exactly-once
   /// race and removed it.
   case ended
-  /// A wake publication had already won. The value is that publication's
-  /// frozen snapshot; the late timeout or cancellation changes nothing.
+  /// A wake publication had already won and its completion has not been
+  /// consumed. The value is that publication's frozen snapshot; the late
+  /// timeout or cancellation changes nothing.
   case alreadyWoken(UInt64)
-  /// The ticket names no wait of this queue any more (it is stale, was never
-  /// valid here, or its completion was already consumed by a re-arm).
+  /// The ticket names no live wait of this queue any more: it is stale, was
+  /// never valid here, or its wake completion was already consumed. A consumed
+  /// wake is complete history, not evidence a late timer may act on.
+  case stale
+  case invalid
+}
+
+public enum EdgeWakeConsumeResult: Equatable, Sendable {
+  /// This call consumed the unconsumed wake completion. The value is the
+  /// publication evidence frozen at the winning wake. The slot becomes
+  /// reusable only at this transition.
+  case consumed(UInt64)
+  /// The ticket is still queued, or it ended by timeout, cancellation or
+  /// private retraction without a wake. Nothing was consumed.
+  case notWoken
+  /// The wake completion was already consumed. Repeating the consumption is
+  /// harmless but carries no second notification or snapshot.
+  case alreadyConsumed
+  /// The ticket names no wait of this queue any more because its slot was
+  /// re-armed after completion, or it was never valid here.
   case stale
   case invalid
 }
@@ -124,6 +147,14 @@ public enum EdgeWaitFinishResult: Equatable {
 /// whose selector intersects the published bits complete, others remain queued
 /// in their relative FIFO positions. The full publication word, not a later
 /// resample, is frozen as every woken ticket's snapshot.
+///
+/// Wake removal is not the whole wake lifecycle. The scheduler readies the
+/// owner during `wake`/`wakeMatching`, and the owner later calls
+/// `consumeWake` when it has observed that completion. A woken slot remains
+/// out of free storage between those two edges, so fixed capacity can become
+/// full even with nothing queued; that is the price of never erasing an
+/// unconsumed notification. Timeout, cancellation and private retraction need
+/// no owner-side consumption and release their slots immediately.
 public struct KernelEdgeWaitQueue: ~Copyable {
   private let gate = KernelSpinLock(class: .waitQueueState)
   private let sleepers: AdvancedPinnedSlab<EdgeWaitSleeper>
@@ -191,13 +222,17 @@ public struct KernelEdgeWaitQueue: ~Copyable {
     queuedTotal.store(queuedTotal.load(ordering: .relaxed) + 1, ordering: .relaxed)
   }
 
-  /// Detach one queued slot and return it to free storage in `state`. The
-  /// returned triple is the exact queued identity the caller publishes or
-  /// completes; the ticket's serial remains in the slot until re-arming so a
-  /// wake snapshot can still be proven against the ticket.
+  /// Detach one queued slot and put it in `state`. The returned triple is the
+  /// exact queued identity the caller publishes or completes; the ticket's
+  /// serial remains in the slot until re-arming so a wake snapshot can still be
+  /// proven against the ticket. Only completions that need no owner-side
+  /// consumption return immediately to free storage. A woken slot deliberately
+  /// stays outside the free chain until `consumeWake` publishes the owner-side
+  /// completion edge; otherwise a capacity-constrained queue could re-arm the
+  /// storage and erase the unconsumed wake.
   @_semantics("tarwin.context.any")
   private func detach(
-    _ slot: Int, state: EdgeWaitState
+    _ slot: Int, state: EdgeWaitState, releaseToFree: Bool
   ) -> (thread: UInt64, context: UInt64, serial: UInt64)? {
     guard sleepers.indices.contains(slot), sleepers[slot].state == EdgeWaitState.queued.rawValue
     else { return nil }
@@ -211,10 +246,24 @@ public struct KernelEdgeWaitQueue: ~Copyable {
     sleepers[slot].selector = 0
     sleepers[slot].state = state.rawValue
     sleepers[slot].previous = -1
-    sleepers[slot].next = freeHead.load(ordering: .relaxed)
-    freeHead.store(slot, ordering: .relaxed)
+    if releaseToFree {
+      sleepers[slot].next = freeHead.load(ordering: .relaxed)
+      freeHead.store(slot, ordering: .relaxed)
+    } else {
+      sleepers[slot].next = -1
+    }
     queuedTotal.store(queuedTotal.load(ordering: .relaxed) - 1, ordering: .relaxed)
     return found
+  }
+
+  /// Return a completed slot to the free chain. The queue gate is already
+  /// held; the atomics are publication for non-blocking diagnostic readers,
+  /// not a second ownership protocol.
+  @_semantics("tarwin.context.any")
+  private func releaseCompletedSlot(_ slot: Int) {
+    sleepers[slot].previous = -1
+    sleepers[slot].next = freeHead.load(ordering: .relaxed)
+    freeHead.store(slot, ordering: .relaxed)
   }
 
   /// Admit a waiter unless the edge sample is already satisfied. `selector` is
@@ -243,7 +292,7 @@ public struct KernelEdgeWaitQueue: ~Copyable {
     if let second = sample() {
       // This insertion never became a committed scheduler block. Retraction
       // is private and intentionally produces no wake/ready event.
-      _ = detach(slot, state: .ended)
+      _ = detach(slot, state: .ended, releaseToFree: true)
       sleepers[slot].snapshot = second
       return .satisfied(second)
     }
@@ -294,12 +343,12 @@ public struct KernelEdgeWaitQueue: ~Copyable {
     append(slot)
 
     if let second = sample() {
-      _ = detach(slot, state: .ended)
+      _ = detach(slot, state: .ended, releaseToFree: true)
       sleepers[slot].snapshot = second
       return .satisfied(second)
     }
     if deadline != .max, now() >= deadline {
-      _ = detach(slot, state: .ended)
+      _ = detach(slot, state: .ended, releaseToFree: true)
       return .timeout
     }
     return .queued(EdgeWaitTicket(slot: slot, serial: sleepers[slot].serial))
@@ -318,7 +367,7 @@ public struct KernelEdgeWaitQueue: ~Copyable {
     var woken: UInt32 = 0
     while woken < count, head.pointee != -1 {
       let slot = head.pointee
-      guard let item = detach(slot, state: .woken) else { break }
+      guard let item = detach(slot, state: .woken, releaseToFree: false) else { break }
       sleepers[slot].snapshot = snapshot
       woken &+= 1
       ready(
@@ -346,7 +395,7 @@ public struct KernelEdgeWaitQueue: ~Copyable {
     while slot != -1, woken < count {
       let next = sleepers[slot].next
       if sleepers[slot].selector & bits != 0 {
-        if let item = detach(slot, state: .woken) {
+        if let item = detach(slot, state: .woken, releaseToFree: false) {
           sleepers[slot].snapshot = snapshot
           woken &+= 1
           ready(
@@ -360,6 +409,34 @@ public struct KernelEdgeWaitQueue: ~Copyable {
     return woken
   }
 
+  /// Consume the owner-side completion of a wake. Wake removal and this
+  /// consumption are separate edges because the scheduler first readies the
+  /// owner and the owner later establishes that it has observed the wake. The
+  /// fixed slot is not reusable between those edges; that is what keeps a
+  /// capacity-constrained queue from erasing completion evidence underneath a
+  /// woken owner or a losing timer. The gate makes the consumption idempotent:
+  /// a repeated call reports `.alreadyConsumed`, never a second notification.
+  @_semantics("tarwin.context.any")
+  public borrowing func consumeWake(_ ticket: EdgeWaitTicket) -> EdgeWakeConsumeResult {
+    guard sleepers.indices.contains(ticket.slot) else { return .invalid }
+    gate.lock()
+    defer { gate.unlock() }
+    guard sleepers[ticket.slot].serial == ticket.serial else { return .stale }
+    switch sleepers[ticket.slot].state {
+    case EdgeWaitState.woken.rawValue:
+      let snapshot = sleepers[ticket.slot].snapshot
+      sleepers[ticket.slot].state = EdgeWaitState.consumed.rawValue
+      releaseCompletedSlot(ticket.slot)
+      return .consumed(snapshot)
+    case EdgeWaitState.consumed.rawValue:
+      return .alreadyConsumed
+    case EdgeWaitState.queued.rawValue, EdgeWaitState.ended.rawValue:
+      return .notWoken
+    default:
+      return .stale
+    }
+  }
+
   /// Resolve a timeout or cancellation against the exact ticket. The queue
   /// gate is the linearization point with wake: whichever side removes the
   /// queued slot owns the outcome.
@@ -371,7 +448,7 @@ public struct KernelEdgeWaitQueue: ~Copyable {
     guard sleepers[ticket.slot].serial == ticket.serial else { return .stale }
     switch sleepers[ticket.slot].state {
     case EdgeWaitState.queued.rawValue:
-      guard detach(ticket.slot, state: .ended) != nil else { return .stale }
+      guard detach(ticket.slot, state: .ended, releaseToFree: true) != nil else { return .stale }
       return .ended
     case EdgeWaitState.woken.rawValue:
       return .alreadyWoken(sleepers[ticket.slot].snapshot)
@@ -380,9 +457,10 @@ public struct KernelEdgeWaitQueue: ~Copyable {
     }
   }
 
-  /// The frozen publication evidence of a ticket a wake has completed. Nil
-  /// means the ticket is stale, still queued, ended without a wake, or its
-  /// slot has since been re-armed; callers must not substitute a later sample.
+  /// The frozen publication evidence of a ticket whose wake completion has
+  /// not been consumed. Nil means the ticket is stale, still queued, ended
+  /// without a wake, already consumed, or its slot has since been re-armed;
+  /// callers must not substitute a later sample.
   @_semantics("tarwin.context.any")
   public borrowing func wakeSnapshot(_ ticket: EdgeWaitTicket) -> UInt64? {
     guard sleepers.indices.contains(ticket.slot) else { return nil }

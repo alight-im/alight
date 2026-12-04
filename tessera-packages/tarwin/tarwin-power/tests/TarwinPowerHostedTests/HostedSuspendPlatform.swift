@@ -6,6 +6,12 @@ import TarwinPowerHosted
 import TarwinTime
 import XCTest
 
+#if canImport(Glibc)
+  import Glibc
+#elseif canImport(Darwin)
+  import Darwin
+#endif
+
 // The kernel's suspend path (admission, the dependency-ordered power plane,
 // the wake gate, the power state machine, the §34.1 cycle runner) over the
 // hosted machine: the other virtual CPUs really park, memory really enters
@@ -361,4 +367,73 @@ final class HostedSuspendPlatformTests: XCTestCase {
     // One parked CPU against seven, with room for a busy host.
     XCTAssertLessThan(large, max(small, 100_000) * 7 * 8)
   }
+
+  /// The machine's interrupt handler offers every interrupt to the wake
+  /// sources, and the machine is running for all but a sliver of its life:
+  /// the cost of one interrupt while nothing is armed may not grow with the
+  /// number of wake lines the board named. Matching a line against them is
+  /// work only an armed suspend makes necessary.
+  func testInterruptCostWhileRunningDoesNotGrowWithWakeLineCount() throws {
+    func nanoseconds() -> UInt64 {
+      var ts = timespec()
+      clock_gettime(CLOCK_MONOTONIC, &ts)
+      return UInt64(ts.tv_sec) &* 1_000_000_000 &+ UInt64(ts.tv_nsec)
+    }
+    func perInterrupt(wakeLineCount: Int) throws -> Double {
+      let machine = try XCTUnwrap(HostedMachine(cpuCount: 1, lineCount: 512))
+      let gate = UnsafeMutablePointer<WakeGate>.allocate(capacity: 1)
+      gate.initialize(to: WakeGate())
+      defer {
+        gate.deinitialize(count: 1)
+        gate.deallocate()
+      }
+      let wake = try XCTUnwrap(
+        HostedWakeSources(
+          machine: machine, gate: UnsafePointer(gate), lines: Array(0..<wakeLineCount)))
+      let box = InterruptBox()
+      machine.setInterruptHandler { interrupt in
+        box.last = interrupt
+        if case .line(let line) = interrupt.source {
+          _ = machine.completeLine(line, sequence: interrupt.sequence)
+        }
+      }
+      XCTAssertTrue(machine.enableLine(wakeLineCount - 1, target: 0))
+      return try XCTUnwrap(
+        try machine.run(cpu: 0) {
+          machine.restoreInterrupts(0)
+          // The last wake line of the list: the worst position for a scan.
+          XCTAssertTrue(machine.raiseLine(wakeLineCount - 1))
+          machine.pollInterrupts()
+          let interrupt = try XCTUnwrap(box.last)
+          box.last = nil
+          // Nothing is armed, as the machine is for almost all of its life.
+          var batches: [UInt64] = []
+          var start = nanoseconds()
+          for iteration in 0..<200_000 {
+            if wake.interrupt(interrupt) { XCTFail("a running machine has no wake") }
+            if (iteration + 1) % 1_000 == 0 {
+              let end = nanoseconds()
+              batches.append(end - start)
+              start = end
+            }
+          }
+          guard let quietest = batches.min() else { throw HostedBenchmarkError.noBatches }
+          return Double(quietest) / 1_000
+        })
+    }
+    let small = try perInterrupt(wakeLineCount: 8)
+    let large = try perInterrupt(wakeLineCount: 512)
+    print("interrupt of the running machine: \(small) ns with 8 wake lines, \(large) ns with 512")
+    XCTAssertLessThan(
+      large, small * 3 + 20,
+      "offering one interrupt of the running machine to \(512) wake lines cost \(large) ns against \(small) ns with 8")
+  }
+}
+
+private enum HostedBenchmarkError: Error { case noBatches }
+
+/// The one interrupt the machine last delivered, captured out of its
+/// handler. Delivery and reading are the same CPU in this benchmark.
+private final class InterruptBox: @unchecked Sendable {
+  var last: HostedInterrupt?
 }

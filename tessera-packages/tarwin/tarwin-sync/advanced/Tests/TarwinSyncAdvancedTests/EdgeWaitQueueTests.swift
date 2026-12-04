@@ -60,6 +60,9 @@ final class EdgeWaitQueueTests: XCTestCase {
     XCTAssertEqual(rig.queue.pointee.wakeSnapshot(first), 0xA5)
     XCTAssertEqual(rig.queue.pointee.finish(first, as: .timeout), .alreadyWoken(0xA5))
     XCTAssertEqual(rig.queue.pointee.queuedCount(), 0)
+    XCTAssertEqual(rig.queue.pointee.consumeWake(first), .consumed(0xA5))
+    XCTAssertEqual(rig.queue.pointee.consumeWake(first), .alreadyConsumed)
+    XCTAssertNil(rig.queue.pointee.wakeSnapshot(first))
   }
 
   func testFirstSatisfiedSampleNeverQueues() {
@@ -141,6 +144,38 @@ final class EdgeWaitQueueTests: XCTestCase {
     var rest: [EdgeWaitTicket] = []
     XCTAssertEqual(rig.queue.pointee.wake(count: .max, snapshot: 9) { rest.append($0.ticket) }, 2)
     XCTAssertEqual(rest, [b, d])
+  }
+
+  func testWakeCompletionMustBeConsumedBeforeFixedSlotCanRearm() throws {
+    let rig = EdgeQueueRig(capacity: 1)
+    let first = try XCTUnwrap(ticket(rig.queue.pointee.prepare(thread: 1, context: 2) { nil }))
+    var wakes: [EdgeWake] = []
+    XCTAssertEqual(rig.queue.pointee.wake(count: 1, snapshot: 55) { wakes.append($0) }, 1)
+    XCTAssertEqual(wakes.count, 1)
+
+    // The wait is no longer queued, but its fixed storage still carries the
+    // unconsumed completion. Capacity is therefore honestly full rather than
+    // reusable underneath the woken owner.
+    XCTAssertEqual(rig.queue.pointee.prepare(thread: 2, context: 3) { nil }, .full)
+    XCTAssertEqual(rig.queue.pointee.consumeWake(first), .consumed(55))
+    XCTAssertEqual(rig.queue.pointee.consumeWake(first), .alreadyConsumed)
+    XCTAssertEqual(rig.queue.pointee.finish(first, as: .timeout), .stale)
+
+    let second = try XCTUnwrap(ticket(rig.queue.pointee.prepare(thread: 2, context: 3) { nil }))
+    XCTAssertNotEqual(second, first)
+    XCTAssertEqual(rig.queue.pointee.consumeWake(first), .stale)
+    XCTAssertEqual(rig.queue.pointee.finish(second, as: .cancelled), .ended)
+  }
+
+  func testConsumeWakeReportsQueuedAndEndedTicketsWithoutConsumingThem() throws {
+    let rig = EdgeQueueRig(capacity: 1)
+    let first = try XCTUnwrap(ticket(rig.queue.pointee.prepare(thread: 1, context: 2) { nil }))
+    XCTAssertEqual(rig.queue.pointee.consumeWake(first), .notWoken)
+    XCTAssertEqual(rig.queue.pointee.finish(first, as: .cancelled), .ended)
+    XCTAssertEqual(rig.queue.pointee.consumeWake(first), .notWoken)
+
+    let second = try XCTUnwrap(ticket(rig.queue.pointee.prepare(thread: 1, context: 2) { nil }))
+    XCTAssertEqual(rig.queue.pointee.finish(second, as: .timeout), .ended)
   }
 
   func testCapacityAndInvalidArgumentsAreExact() throws {
@@ -237,7 +272,14 @@ final class EdgeWaitQueueTests: XCTestCase {
           { last = ticket }
         }
         XCTAssertNotNil(last)
-        XCTAssertEqual(rig.queue.pointee.wake(count: .max) { _ in }, 256)
+        var woken: [EdgeWake] = []
+        XCTAssertEqual(rig.queue.pointee.wake(count: .max) { woken.append($0) }, 256)
+        for wake in woken {
+          guard case .consumed = rig.queue.pointee.consumeWake(wake.ticket) else {
+            XCTFail("wake completion was not consumable")
+            break
+          }
+        }
       }
     }
   }
@@ -256,7 +298,14 @@ final class EdgeWaitQueueTests: XCTestCase {
           { queued += 1 }
         }
         XCTAssertEqual(queued, 256)
-        XCTAssertEqual(rig.queue.pointee.wake(count: .max) { _ in }, 256)
+        var woken: [EdgeWake] = []
+        XCTAssertEqual(rig.queue.pointee.wake(count: .max) { woken.append($0) }, 256)
+        for wake in woken {
+          guard case .consumed = rig.queue.pointee.consumeWake(wake.ticket) else {
+            XCTFail("timed wake completion was not consumable")
+            break
+          }
+        }
       }
     }
   }
