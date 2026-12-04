@@ -352,3 +352,56 @@ func resetMachine(
   corrupted.put(corrupted.byteAt(0x300) ^ 1, at: 0x300)
   #expect(acpiResetRegister(rsdp: 0x10, in: corrupted) == nil)
 }
+
+/// Write one Appendix A.1 memory-map entry at byte offset `at`.
+func writeMapEntry(
+  _ memory: inout PhysicalMemory, at: Int, base: UInt64, length: UInt64, kind: UInt32
+) {
+  memory.put64(base, at: at)
+  memory.put64(length, at: at + 8)
+  memory.put32(kind, at: at + 16)
+  memory.put32(0, at: at + 20)
+  memory.put64(0, at: at + 24)
+}
+
+@Test func memoryMapCoverageIsOneEntryOfTheRequestedKind() {
+  var memory = PhysicalMemory(bytes: [UInt8](repeating: 0, count: 8192))
+  writeMapEntry(&memory, at: 0x600, base: 0x1000, length: 0x2000, kind: 5)
+  writeMapEntry(&memory, at: 0x620, base: 0x4000, length: 0x1000, kind: 1)
+
+  #expect(
+    physicalMemoryMapCovers(
+      memory, mapAddress: 0x600, mapCount: 2, kind: 5, physical: 0x1000, width: 4096))
+  #expect(
+    physicalMemoryMapCovers(
+      memory, mapAddress: 0x600, mapCount: 2, kind: 5, physical: 0x2000, width: 0x1000))
+  #expect(
+    !physicalMemoryMapCovers(
+      memory, mapAddress: 0x600, mapCount: 2, kind: 5, physical: 0xfff, width: 4096))
+  #expect(
+    !physicalMemoryMapCovers(
+      memory, mapAddress: 0x600, mapCount: 2, kind: 5, physical: 0x2001, width: 0x1000))
+  #expect(
+    !physicalMemoryMapCovers(
+      memory, mapAddress: 0x600, mapCount: 2, kind: 1, physical: 0x1000, width: 4096))
+  #expect(
+    !physicalMemoryMapCovers(
+      memory, mapAddress: 0x600, mapCount: 0, kind: 5, physical: 0x1000, width: 4096))
+}
+
+@Test func memoryMapCoverageRefusesTruncatedAndEmptyEvidence() {
+  var memory = PhysicalMemory(bytes: [UInt8](repeating: 0, count: 0x620))
+  writeMapEntry(&memory, at: 0x600, base: 0x1000, length: 0x1000, kind: 5)
+  #expect(
+    physicalMemoryMapCovers(
+      memory, mapAddress: 0x600, mapCount: 1, kind: 5, physical: 0x1000, width: 4096))
+  #expect(
+    !physicalMemoryMapCovers(
+      memory, mapAddress: 0x600, mapCount: 2, kind: 5, physical: 0x1000, width: 4096))
+  #expect(
+    !physicalMemoryMapCovers(
+      memory, mapAddress: 0x600, mapCount: 1, kind: 5, physical: 0x1000, width: 0))
+  #expect(
+    !physicalMemoryMapCovers(
+      memory, mapAddress: 0x600, mapCount: 1, kind: 5, physical: UInt64.max - 7, width: 4096))
+}

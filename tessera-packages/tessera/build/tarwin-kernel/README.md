@@ -9,7 +9,7 @@ image per architecture (Tarwin §7.5), and the kernel's bootstrap from the
 | `build-kernel.sh` | Compiles every kernel package as Embedded Swift (`-no-allocations`) for `aarch64`, `x64` or `rv64`, assembles the architecture package's entry and memory routines (`Entry.S`, `Memory.S`), links position independent with `kernel.ld`, checks the link's stack depth and converts the link with `tarwin-image-link` into the unsigned kernel image. Refuses an image whose physical-stage code reaches data through the global offset table. |
 | `stack-depth-{aarch64,x64,rv64}.annotations` | The composition's stack facts for the §8.3 check `build-kernel.sh` runs on the linked image with the architecture package's `tarwin-stack-depth-<arch>` (`TARWIN-K0002`): what the first thread's entry routine calls and, on x64 and rv64, the stated bound of the memory package's recursive tree inserts. The build fails when a call path needs more than 80% of a kernel stack (32 KiB on aarch64, 24 KiB on x64 and rv64), or cannot be bounded. |
 | `kernel-profile.pending` | The source files whose §8.1 kernel profile diagnostics (`TARWIN-K0001`, `TARWIN-K0003`, recursion bounds) `build-kernel.sh` reports without refusing. The build runs kcore's `tarwin-kernel-check` over every module of the image, with the architecture package's `kernel-profile.annotations` naming the functions the entry assembly enters where nothing may block; a diagnostic in a file not listed here fails the build. Lines are removed as files become clean; one is added only when a module joins the image with diagnostics it already had on main (IM-038). |
-| `firmware/` | The `TarwinKernelFirmware` nested package: the static ACPI table walk (RSDP, the root directory, the MADT and the FADT reset register) of x64's §6.7 processor enumeration and §30.1 reset, kernel-linkable and non-allocating, host-tested in `firmware/Tests` (decisions IM-050 and IM-054). |
+| `firmware/` | The `TarwinKernelFirmware` nested package: the static ACPI table walk (RSDP, the root directory, the MADT with its multiprocessor-wakeup mailbox, and the FADT reset register) of x64's §6.7 processor enumeration and §30.1 reset, and the memory-map ownership proof of the mailbox's ACPI NVS page; kernel-linkable and non-allocating, host-tested in `firmware/Tests` (decisions IM-050, IM-055 and IM-056). |
 | `kernel.ld` | The kernel link: the Tessera section inventory in page-separated protection classes, the image boundary symbols, and the storage the bootstrap uses before any allocator exists (table pool, boot record, boot processor block, first contexts and stacks). |
 | `Sources/TarwinKernel/Bootstrap.swift` | The bootstrap stages. Physical: decode the TBIB, check the train, admit the placement, seed the stack guard, build the image's tables and the transition window, enable translation, switch to the first thread. Virtual: draw the four startup ranges, map the direct map, drop the transition window, install traps, then run the memory stage and continue on the placed stack. |
 | `Sources/TarwinKernel/MemoryStage.swift` | The memory stage: the TBIB memory map validated and carved into the page allocator (`PerCPUBuddySet`), the kernel half's regions recorded (`KernelAddressLayout`), and the first thread's stack, the boot processor's exception stack (`KernelStackTable`, guard pages unmapped) and its control block placed in the randomized kernel-stacks and per-CPU ranges on frames from the allocator. |
@@ -147,9 +147,10 @@ What is not composed yet:
   shootdown are composed on x64 too — INVLPGB/TLBSYNC where the machine has
   them, fixed x2APIC vectors otherwise. Secondary processors start on all
   three architectures: on x64 the inventory is the firmware's ACPI tables
-  (IM-050) and the start is INIT-SIPI-SIPI through a copied real-mode
-  trampoline and a per-start secondary page-table root (IM-051, IM-052);
-  the ACPI wakeup mailbox is not composed.
+  (IM-050) and the start is the ACPI multiprocessor wakeup mailbox where
+  the MADT publishes a valid one in ACPI NVS memory, INIT-SIPI-SIPI
+  otherwise, both through a copied trampoline and a per-start secondary
+  page-table root (IM-051, IM-052, IM-056).
 - On aarch64 the heap is tagged when MTE is machine-wide: processors
   publish their own feature evidence before the heap exists, every CPU
   programs the tagged translation controls and synchronous checking, and
@@ -171,4 +172,4 @@ What is not composed yet:
   in RAM only. On x64 the record's time is zero where CPUID does not state
   the TSC frequency.
 
-Decisions: IM-011 to IM-054 in `../../../tarwin/docs/decisions.md`.
+Decisions: IM-011 to IM-056 in `../../../tarwin/docs/decisions.md`.

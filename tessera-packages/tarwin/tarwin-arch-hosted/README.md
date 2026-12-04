@@ -883,7 +883,10 @@ runs against the hosted model (decision AH-074):
   copies the system-call provider adapter uses.
 - `TarwinArchHostedBoot`: `HostedTPMWindow` as tarwin-boot's
   `TPMFIFORegisters`, so `TPMFIFO<HostedTPMWindow>` runs measured-boot and
-  update transports against the hosted TPM (section 5.2).
+  update transports against the hosted TPM, and `HostedSecureElementMailbox`
+  as its `SecureElementRegisters`, so `SecureElementMailbox<HostedSecureElementMailbox>`
+  runs DICE derivation, monotonic counters and sealed storage against the
+  hosted secure element (section 5.2).
 - `TarwinArchHostedSched`: `HostedSchedulerMachine` as tarwin-sched's
   `SchedulerMachine` and `HostedCounterSource` as its `SchedulerCounterSource`
   (sections 11.3, 12.10 and 17.1), so the scheduler's own heart runs over the
