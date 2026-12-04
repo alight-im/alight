@@ -56,6 +56,52 @@ final class SuiteExecutionTests: XCTestCase {
       })
   }
 
+  func testCPULimitHolds() {
+    let result = run("limits.cpus")
+    XCTAssertEqual(
+      result.outcome.status, .pass, "CPU limit wrong: \(result.outcome.summary)")
+    XCTAssertTrue(
+      result.outcome.rows.contains { $0 == "limit-behavior\tcpus\tcompleted-passed" })
+  }
+
+  func testPhysicalMemoryLimitHolds() {
+    let result = run("limits.physical-memory")
+    XCTAssertEqual(
+      result.outcome.status, .pass, "physical memory limit wrong: \(result.outcome.summary)")
+    XCTAssertTrue(
+      result.outcome.rows.contains {
+        $0 == "limit-behavior\tphysical-memory\tcompleted-passed"
+      })
+  }
+
+  func testProcessLimitHolds() {
+    let result = run("limits.processes")
+    XCTAssertEqual(
+      result.outcome.status, .pass, "process limit wrong: \(result.outcome.summary)")
+    XCTAssertTrue(
+      result.outcome.rows.contains { $0 == "limit-behavior\tprocesses\tcompleted-passed" })
+  }
+
+  func testThreadDefaultLimitHolds() {
+    let result = run("limits.threads-default")
+    XCTAssertEqual(
+      result.outcome.status, .pass, "default thread limit wrong: \(result.outcome.summary)")
+    XCTAssertTrue(
+      result.outcome.rows.contains {
+        $0 == "limit-behavior\tthreads-default\tcompleted-passed"
+      })
+  }
+
+  func testThreadPolicyLimitHolds() {
+    let result = run("limits.threads-policy")
+    XCTAssertEqual(
+      result.outcome.status, .pass, "policy thread limit wrong: \(result.outcome.summary)")
+    XCTAssertTrue(
+      result.outcome.rows.contains {
+        $0 == "limit-behavior\tthreads-policy\tcompleted-passed"
+      })
+  }
+
   func testRingEntryLimitHolds() {
     let result = run("limits.ring-range-and-power-of-two")
     XCTAssertEqual(
