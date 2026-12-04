@@ -667,10 +667,12 @@ let hostSuiteEntries: [HostSuiteEntry] = [
     script: "integration.qemu-limits-guest", suite: "limits",
     path: "conformance/check-limits-guest.sh",
     relatedCases: [
-      "limits.cpus", "limits.physical-memory", "limits.processes", "limits.threads-policy",
+      "limits.cpus", "limits.physical-memory", "limits.processes", "limits.threads-default",
+      "limits.threads-policy",
       "limits.handles-default", "limits.handles-policy", "limits.channel-bytes",
       "limits.channel-handles", "limits.queue-default", "limits.queue-option",
-      "limits.port-packets", "limits.ring-range-and-power-of-two", "limits.memory-object-bytes",
+      "limits.port-packets", "limits.ring-range-and-power-of-two", "limits.mappings",
+      "limits.memory-object-bytes",
       "limits.timers", "limits.virtual-machines", "limits.vcpus", "limits.probe-instructions",
       "limits.probe-map-entries",
     ],
@@ -690,6 +692,7 @@ let hostSuiteEntries: [HostSuiteEntry] = [
       "sched.fairness", "sched.precedence-starvation", "sched.deadline-admission-budget",
       "sched.inheritance-donation", "sched.work-interval", "sched.heterogeneous-placement",
       "sched.kernel-floating-point", "sched.lazy-extended-vector",
+      "time.clock-page", "time.timer-deadlines",
     ],
     requirements: [.qemu]),
   HostSuiteEntry(
@@ -730,7 +733,8 @@ let hostSuiteEntries: [HostSuiteEntry] = [
     requirements: [.qemu]),
   HostSuiteEntry(
     script: "integration.qemu-devices-guest", suite: "devices",
-    path: "conformance/check-devices-guest.sh", relatedCases: ["device.dma-isolation"],
+    path: "conformance/check-devices-guest.sh",
+    relatedCases: ["device.dma-isolation", "device.interrupts"],
     requirements: [.qemu]),
   HostSuiteEntry(
     script: "integration.qemu-device-restart-guest", suite: "devices",
@@ -752,8 +756,9 @@ let hostSuiteEntries: [HostSuiteEntry] = [
     script: "integration.qemu-gpu-guest", suite: "gpu",
     path: "conformance/check-gpu-guest.sh",
     relatedCases: [
-      "gpu.memory-charging", "gpu.device-local-aperture", "gpu.fences", "gpu.address-spaces",
-      "gpu.user-mode-queues", "gpu.presentation-deadline", "device.kmetal-paravirtual-gpu",
+      "gpu.memory-charging", "gpu.device-local-aperture", "gpu.fences",
+      "gpu.doorbell-revocation", "gpu.address-spaces", "gpu.user-mode-queues",
+      "gpu.presentation-deadline", "device.kmetal-paravirtual-gpu",
     ],
     requirements: [.qemu]),
   HostSuiteEntry(

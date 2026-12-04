@@ -161,6 +161,52 @@ private func tarwinRoot() -> URL {
   }
 }
 
+// A guest script's traceability must name every catalogued case in the plan
+// it invokes. Otherwise a passing script can be mistaken for evidence of only
+// part of what it actually ran, and the omitted case disappears from manual
+// suite selection even though the harness exercises it.
+@Test func qemuGuestScriptPlanKeysAreTraceable() throws {
+  let root = tarwinRoot()
+  let catalog = Set(cases())
+  let keyExpression = try NSRegularExpression(pattern: #"\b[a-z][a-z0-9-]*(?:\.[a-z0-9-]+)+\b"#)
+  for entry in hostSuiteEntries {
+    guard case .script(let path) = entry.execution,
+      path.hasPrefix("conformance/check-"), path.hasSuffix("-guest.sh")
+    else { continue }
+    let text = try String(contentsOf: root.appendingPathComponent(path), encoding: .utf8)
+    // Some wrappers compose a lower-level storage or Metal runner instead of
+    // invoking the plan executor themselves; those runners have their own
+    // entries and are checked there.
+    guard text.contains("run-plan.sh") else { continue }
+    let lines = text.components(separatedBy: "\n")
+    var planned = Set<String>()
+    for (index, line) in lines.enumerated() {
+      let trimmed = line.trimmingCharacters(in: .whitespaces)
+      guard !trimmed.hasPrefix("#"), line.contains("run-plan.sh") else { continue }
+      var invocation = line
+      var next = index + 1
+      while invocation.trimmingCharacters(in: .whitespaces).hasSuffix("\\"), next < lines.count {
+        invocation += " " + lines[next]
+        next += 1
+      }
+      let range = NSRange(invocation.startIndex..<invocation.endIndex, in: invocation)
+      for match in keyExpression.matches(in: invocation, range: range) {
+        guard let tokenRange = Range(match.range, in: invocation) else { continue }
+        let token = String(invocation[tokenRange])
+        if catalog.contains(token) { planned.insert(token) }
+      }
+    }
+    let traced = Set(entry.relatedCases)
+    #expect(!planned.isEmpty, Comment(rawValue: entry.id))
+    #expect(
+      planned == traced,
+      Comment(
+        rawValue: entry.id + ": untraced "
+          + planned.subtracting(traced).sorted().joined(separator: ",") + "; unrun "
+          + traced.subtracting(planned).sorted().joined(separator: ",")))
+  }
+}
+
 @Test func portableHostedPagerIntegrationIsNotAppleOnly() throws {
   let entry = try #require(hostSuiteEntry(id: "memory.hosted-integration"))
   #expect(!entry.requirements.contains(.apple))
