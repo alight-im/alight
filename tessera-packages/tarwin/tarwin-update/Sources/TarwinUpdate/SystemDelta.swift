@@ -59,6 +59,28 @@ public struct SystemDeltaExtent: Equatable, Sendable {
   }
 }
 
+extension SystemDeltaExtent {
+  /// Write the header of the delta stream for this extent into exactly
+  /// `systemDeltaHeaderBytes` bytes: what a packer that streams the sectors
+  /// after it starts with. False, and nothing written, for an invalid extent
+  /// or any other size.
+  public func writeHeader(into output: UnsafeMutableRawBufferPointer) -> Bool {
+    guard byteCount != nil, output.count == systemDeltaHeaderBytes else { return false }
+    for i in 0..<systemDeltaHeaderBytes { output[i] = 0 }
+    output[0] = 0x54
+    output[1] = 0x44
+    output[2] = 0x4c
+    output[3] = 0x54
+    output[4] = 2
+    putLittle(output, at: 8, count: 8, value: baseTail)
+    baseRoot.write(into: output, at: 16)
+    putLittle(output, at: 48, count: 8, value: targetHead)
+    targetRoot.write(into: output, at: 56)
+    putLittle(output, at: 88, count: 8, value: targetTail)
+    return true
+  }
+}
+
 /// A validated view of a delta's bytes. Construction checks the whole stream,
 /// including that the head record it carries hashes to the target root, so a
 /// delta that could not produce its root never starts changing a volume.
@@ -116,17 +138,10 @@ public struct SystemDeltaWriter {
     guard let size = extent.byteCount, output.count == size else { return nil }
     self.output = output
     self.extent = extent
-    for i in 0..<systemDeltaHeaderBytes { output[i] = 0 }
-    output[0] = 0x54
-    output[1] = 0x44
-    output[2] = 0x4c
-    output[3] = 0x54
-    output[4] = 2
-    putLittle(output, at: 8, count: 8, value: extent.baseTail)
-    extent.baseRoot.write(into: output, at: 16)
-    putLittle(output, at: 48, count: 8, value: extent.targetHead)
-    extent.targetRoot.write(into: output, at: 56)
-    putLittle(output, at: 88, count: 8, value: extent.targetTail)
+    guard
+      extent.writeHeader(
+        into: UnsafeMutableRawBufferPointer(rebasing: output[0..<systemDeltaHeaderBytes]))
+    else { return nil }
     next = extent.baseTail
   }
 

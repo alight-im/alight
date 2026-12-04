@@ -1088,6 +1088,30 @@ is folded at 10157 (sections 16 and 31; `ServiceKernelTests` of
 `libtessera` run here, 14 passed). `decisions.md` has 2,070
 identifiers at 10157. Every change under `tessera-packages/tarwin/`
 up to 10157 is read.
+No change landed under `tessera-packages/tarwin/` or the roadmap
+folder between 10158 and 10198 but this audit's own at 10188 (each
+entry of the log read with `cairn entry`), and two between 10199 and
+10241, folded at 10241: the PCI Express hot-plug slot controller and
+the placing of a hot-plugged card's BARs (DV-117 and DV-118, the
+change of 10211; section 19; `PciHotPlugTests` and
+`PciHotPlugResourceTests` of `tarwin-device` run here, 24 passed),
+and the native Memory call context with its translations (MM-221 and
+MM-222, the change of 10233, which wrote its own lines of sections 13
+and 20 and of the boundary table; they were read against its sources
+and stand, sections 13 and 34). **One finding of that change is a
+failing test:** `MemorySpaceTests.testCallsOfManyThreadsAreSerialized`
+of `tarwin-mm/memory-kernel` ended the test process in 4 of 8 runs
+here with "KernelMutex locked recursively" (section 13). No change
+touched the roadmap folder. `decisions.md` has 2,074 identifiers at
+10241 (section 38). At 10198 section 33, last
+re-read at 3564, was re-read clause by clause, caller by caller, with
+its tools and tests run: the gaps of rules 1 and 4 stand for the
+linked kernel, the recovery kernel has the gap of rule 4 too, rules 2
+and 3 have callers in the update service that the entry did not name,
+and the Driver API window exists twice. No status word changed and no
+text of the specification was changed.
+Main stood at 10293 when this was written; the changes of 10242 to
+10293 are not read yet.
 Line numbers
 are those of the sequence at which an entry was written. Method: every section of the specification
 was read, then each clause was searched for, ignoring letter case, in the
@@ -5969,6 +5993,69 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     compression, swap and reclamation choose cold pages without
     reading these marks. It changes no status.
 
+- Read at 10241 (MM-221 and MM-222, the change of 10233, whose author
+  wrote the two entries "Since MM-221" and "Since MM-222" above and
+  the changed lines of this section, of section 20 and of the boundary
+  table). Read against the sources, they stand:
+  `tarwin-mm/memory-kernel/Sources/TarwinMemoryKernel/` holds
+  `KernelMemoryContext` (`KernelMemoryContext.swift:15`),
+  `KernelMemoryCalls` (`:275`), `KernelMemorySpace`
+  (`KernelMemorySpace.swift:100`; `pageFault` `:524`, `reclaimStep`
+  `:581`, `mappedPage` `:600`, `pinObject` `:621`),
+  `KernelAddressTranslations` and `KernelTranslationSpace`
+  (`KernelTranslations.swift:10`, `:82`) and `MemoryCallMachine`
+  (`MemoryCallMachine.swift:8`). The gaps its author states were
+  searched for and are so: no source outside the package and its tests
+  names `TarwinMemoryKernel`, `KernelMemorySpace` or
+  `MemoryCallMachine` (`tessera/build/tarwin-kernel` included), so
+  §13.3's calls and §13.5's fault handler ("The fault handler
+  resolves demand-zero pages, copy-on-write, file pages") still reach
+  no process of a linked kernel through it; the three callers of `pinObject` outside
+  `tarwin-mm` (`tarwin-device/device-memory/.../DmaPagePins.swift:198`,
+  `tarwin-gpu/gpu-memory/.../FenceWordPins.swift:122`,
+  `tarwin-ipc/ring-memory/.../PortRingPins.swift:393`) call
+  `MemoryComposition`'s. The status word stands.
+  - **Finding, citations (the rows are their writer's to correct).**
+    The rows MM-221 and MM-222 of `decisions.md` cite "section 13.8"
+    for the page fault ("Section 13.8 has a fault taken inside a
+    Memory call's user copy reach the same mappings", "section 13.8
+    names the fault's outcomes", "Section 13.8 requires a fault to
+    resume only once the translation exists"). Section 13.8 of the
+    specification is "Purgeable memory"; page faults are section
+    13.5, and its text has neither a fault inside a user copy nor
+    "resume only once the translation exists". What the rows decide
+    is therefore a choice where section 13.5 is silent, which is what
+    a row is for, but not a requirement the section states.
+  - **Finding: a test of the change fails here, about every second
+    run.** Run on the workspace at 10241 with `nice -n 10 swift test
+    -j 2 --filter 'MemorySpaceTests|TranslationTests'` in
+    `tarwin-mm/memory-kernel`, eight times: four runs passed (31
+    tests: 15 and 16) and four ended the process in
+    `MemorySpaceTests.testCallsOfManyThreadsAreSerialized`
+    (`Tests/TarwinMemoryKernelTests/MemorySpaceTests.swift:233`, four
+    threads, 2,000 rounds each) with "Precondition failed: KernelMutex
+    locked recursively", once at `kcore/Sources/KCore/SleepLocks.swift:105`
+    and twice at `:119` (the fourth was not read), each time under
+    `KernelMemorySpace.serialized` (`KernelMemorySpace.swift:233`, the
+    `mutex.lock()` of `:244`) called from `KernelMemoryCalls.invoke`
+    for a `Memory.create` or a `Memory.unmap` of the test's client.
+    The precondition says the mutex's word named the calling thread
+    as its owner while `serialized`'s own record of the holder
+    (`owner`, `:239`) did not. This is the lock decision MM-221(b)
+    rests on ("its holder enters again"), and the test is the one
+    its entry above cites as "four threads against the lock". **The
+    cause is not established here.** Ruled out: the host's thread
+    tokens (`Host.swift:24`, a counter kept in the thread's
+    dictionary) are distinct and stable, shown by the same function
+    in a program of four threads and 200,000 asks each. Not ruled
+    out: `serialized` itself, `KernelMutex`, or the host's sleep
+    boundary (`Sleepers.wait`, `Host.swift:31`, reads the lock word
+    with a plain load). The machine was shared with other builds
+    during the runs. It is for the owner of `tarwin-mm`; until it is
+    explained, the statement that one lock serializes every Memory
+    call is shown by a test that does not pass reliably.
+    `MemorySpaceBenchmarkTests` and `check-embedded.sh` were not run.
+
 ### §14 Kernel memory allocation — Partial
 
 - §14.1: `tarwin-mm/Sources/TarwinMM/AllocatorEntries.swift:305`.
@@ -9651,6 +9738,43 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   hosted package owner's to state).
   ACPI tables are refused for a board where two devices share a
   domain; the device tree has no such limit. It changes no status.
+
+- Folded at 10241 (DV-117 and DV-118, the change of 10211; read;
+  `PciHotPlugTests` and `PciHotPlugResourceTests` of `tarwin-device`
+  run here, 14 and 10 passed), §19.1 ("its changes (hot-plug, removal,
+  surprise removal)") and §19.6 rule 5 ("If the device has gone,
+  pending operations complete with `DeviceRemoved`"). The gap above that "No source of `tarwin-device` reads a
+  PCIe slot's presence or link state" is closed as a mechanism.
+  `PciHotPlugSlot`
+  (`tarwin-device/Sources/TarwinDevice/PciHotPlug.swift:124`) is the
+  controller of one native hot-plug slot over the reset sequence's
+  configuration bus: `service()` (`:352`) answers `arrived`,
+  `removalRequested`, `removed` with an orderly or a surprise reason,
+  or `failed` (`PciHotPlugEvent`, `:98`), and `start`, `quiesce`,
+  `release` and `eject` (`:293` to `:334`) are its owner's entries;
+  it is polled and neither sleeps nor allocates.
+  `assignHotPluggedBars`
+  (`Sources/TarwinFirmware/PciHotPlugResources.swift:153`) gives an
+  arrived card's memory BARs addresses from the two windows firmware
+  programmed into the port, in whole granules, and reports what it
+  could not place. **Gaps that remain**, the first two by search here:
+  - no source outside the two files and their tests names
+    `PciHotPlugSlot` or `assignHotPluggedBars`, so nothing takes a
+    port's hot-plug interrupt, calls `service()` on a timer, or
+    stages the registry's inventory (`HardwareRegistry.stage`,
+    `KernelDeviceSpace.reconcile`) from an event; no registry change
+    is yet caused by a card;
+  - `removed` with the surprise reason reaches no driver's pending
+    operations, so §19.6 rule 5 is still decided by nothing outside
+    the tests;
+  - by DV-117 and DV-118 themselves: latch sensors and interlocks,
+    ACPI and SHPC hot-plug and Thunderbolt are not handled; a bridge
+    on the card is reported and nothing below it is configured; I/O
+    BARs get nothing; only device 0 below the port is looked at and
+    ARI function numbers are not used.
+  Both run against a model of a port in the tests; neither was run
+  over the hosted machine's PCI hierarchy or on a target. It changes
+  no status.
 
 ### §20 Storage — Partial
 
@@ -16527,6 +16651,89 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   (`tessera/build/tarwin-kernel/Sources/TarwinKernel/Bootstrap.swift:39`
   to `:41`).
 
+- Re-read clause by clause at 10198, caller by caller, last re-read at
+  3564. Run here on the workspace at 10198: `tarwin-changes-check
+  26.11.1` ("1 train entries, 26.11.1 is complete"),
+  `tarwin-train-window --print` (26.11.1), and `ChangeLogTests`,
+  `TrainSigningChangeLogTests`, `TrainChangeLogConformance`,
+  `RunningTrainTests`, `ChangeLogWindowTests` and `VersioningTests` of
+  `tarwin-update` (29 tests, all passing). Not built: the kernel image
+  and the recovery boot set. The status word stands. The paths above
+  are out of date: `Versioning.swift` and `ChangeLog.swift` are now in
+  `tarwin-update/Sources/TarwinUpdateVersion/` (`admitBootBlock`
+  `Versioning.swift:201`, `DriverAPIWindow` `:239`, `driverBlocking`
+  `:278`, `SystemCallInterface` `:291`, `admitLibTessera` `:312`,
+  `hypervisorDeclarationAvailable` `:339`; `checkChangeLog`
+  `ChangeLog.swift:65`, `changeLogTrainWindow` `:175`).
+  - **Rule 1, gap stands.** `build-kernel.sh` still gives its train
+    argument to the image linker only
+    (`tessera/build/tarwin-kernel/build-kernel.sh:28`, `:427`) and the
+    bootstrap still compares a handoff with the source constant
+    (`Sources/TarwinKernel/Bootstrap.swift:37`,
+    `tarwin-boot/Sources/TarwinBoot/TrainWindow.swift:24`). The SwiftPM
+    side is joined: `RunningTrainTests`
+    (`theBootPackageAndTheBuildAreTheSameTrain`) holds the constant to
+    the newest train of `TARWIN-CHANGES.md`.
+  - **Rule 2, closed in part.** The statement "`admitLibTessera` is
+    named by no source but `Versioning.swift` itself" still holds, but
+    the interface it judges now has a use: a train manifest carries the
+    digest of the train's system-call table
+    (`tarwin-update/Sources/TarwinUpdate/TrainManifest.swift:52`,
+    `:62`), the digest of the running table is generated from
+    `tarwin-syscall`'s call numbers (`tarwin-call-table-digest`), and
+    `updatePath` activates a system image live only when the manifest's
+    table is the running one (`UpdatePath.swift:74`; section 29). **Gap
+    that remains:** no loader and no system-call entry compares a
+    LibTessera image's train or table with the kernel's, so a process
+    linked with another train's LibTessera would be served.
+  - **Rule 3, closed in part.** `driverBlocking` is now called where a
+    train is verified for installing
+    (`tarwin-update/Sources/TarwinUpdate/TrainInstall.swift:202`,
+    `.driverBlocks`), over the DeviceKit manager's required drivers
+    (`TarwinUpdateDrivers/RequiredDrivers.swift:29`; section 29), and
+    the launch plan's check is at
+    `tarwin-device/Sources/TarwinDeviceKit/Launch.swift:131`. **Finding:**
+    the window exists twice, as the 52-train window does.
+    `DriverAPIVersion` is a type of `tarwin-device`
+    (`Values.swift:91`, `withinWindow(endingAt:)` `:117`,
+    `admitDriverAPI` `Versioning.swift:15`) and another of
+    `tarwin-update` (`DriverAPIWindow.supports`); `RequiredDrivers.swift:55`
+    converts one to the other. Both state the twelve versions ending
+    with a train's own month, and neither is tested against the other.
+    One Driver API version still exists (26.11), so "A kernel supports
+    every Driver API version within" the window has nothing to bridge.
+  - **Rule 4, gap stands for every kernel that is linked.** The
+    statement above that the train manifest "carries none" is out of
+    date: the manifest carries the window (`TrainManifest.swift:11`,
+    `:43`, 1 to 52 trains), a train is signed only when that window is
+    the one its change log gives (`TarwinTrainSigning/TrainSigning.swift:251`),
+    `updatePath` chooses a soft reboot only when the window holds the
+    running kernel's train (`UpdatePath.swift:78`), and the arrival
+    checks take `runningTrainWindow` by default
+    (`TarwinUpdateAuthority/SoftRebootArrival.swift:134`,
+    `TarwinUpdateHosted/HostedSoftReboot.swift:358`). Outside the tests
+    the second is called by the benchmark only
+    (`tarwin-update-bench/main.swift:1098`). The linked kernel still
+    passes a history of one train (`Bootstrap.swift:39` to `:41`), and
+    so does the recovery kernel
+    (`tarwin-panic/recovery/RecoveryBootSet/Kernel.swift:22`, not
+    recorded before), although the recovery build generates the window
+    source and compiles it in
+    (`tarwin-panic/recovery/embedded-modules.sh:19`, `:61`). At the
+    first train the one-train history and the window are equal.
+  - Rule 5: as recorded. `hypervisorDeclarationAvailable` and
+    `hypervisorClientSupported` (`Versioning.swift:348`) are named by
+    no source but their own file.
+  - Rule 6: `TARWIN-CHANGES.md` has 465 lines at 10241 and one entry, 26.11.1,
+    with the nine headings at lines 7, 9, 11, 37, 88, 95, 97, 99 and
+    103 and no zero byte; the joined paragraphs of line 51 are still
+    there. The gap stands: outside the tests `sign(manifest:changes:)`
+    is still reached with an invented log only, and no build of a
+    kernel image or of a boot set runs `tarwin-changes-check`
+    (searched for by name in every `.sh`, `.swift` and `.md` file
+    under `tessera-packages`: the package's own sources, README and
+    decisions only).
+
 ### §34 Conformance and performance — Gap
 
 - The collection and checking harness exists (`conformance/`, see its
@@ -17125,6 +17332,18 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     package's entry (`platform.x64`, `:250`).
   - No row of §34.1 or §34.2 changes status.
 
+  - At 10241 (the changes of 10211 and 10233):
+    `tarwin-mm/memory-kernel` has a test target
+    (`TarwinMemoryKernelTests`, three suites) and a
+    `check-embedded.sh`, and neither is in an entry of the host-suite
+    registry (`conformance/Sources/HostSuites/Registry.swift` has
+    `memory.core`, `memory.hosted`, `memory.hosted-integration`,
+    `memory.calls` and `memory.ports` and no entry whose package is
+    `tarwin-mm/memory-kernel`; searched by name). One of its tests
+    does not pass reliably (section 13). The hot-plug suites of 10211
+    are in `tarwin-device`'s own test target. No row of §34.1 or
+    §34.2 changes status.
+
 ### §35 Diagnostics — Partial
 
 - Every code is catalogued with its response
@@ -17500,7 +17719,10 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
   against the file as main had it at 9598 (`cairn cat --at 9598`,
   which the server does answer; see the header): 2,060 there, these
   seven added since, none lost. At 10157 it has 2,070: LT-043 (10086),
-  BO-082 and BO-083 (10111) were added and none lost.
+  BO-082 and BO-083 (10111) were added and none lost. At 10241 it has
+  2,074: DV-117 and DV-118 (10211) and MM-221 and MM-222 (10233) were
+  added and none of the 2,070 lost (compared by script with the file
+  at 10157, `cairn cat --at 10157`).
 
 ## Boundary protocols and what conforms to them
 

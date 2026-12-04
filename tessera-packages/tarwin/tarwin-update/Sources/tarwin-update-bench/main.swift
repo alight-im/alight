@@ -7,6 +7,7 @@ import TarwinKernelImageFixture
 import TarwinPower
 import TarwinPowerDevices
 import struct TarwinSecurity.RevocationWireList
+import TarwinTrainPublish
 import TarwinTrainSigning
 import TarwinUpdate
 import TarwinUpdateAuthority
@@ -1538,6 +1539,112 @@ do {
           }
         }
       }
+    }
+  }
+}
+
+// Publishing a train (UP-052): both boot sets signed and held to what a
+// device verifies, the whole image and the delta from the previous train's
+// volume streamed out, four manifests signed. The signatures are a fixed
+// cost, measured by the publication of a small image; the rest is one pass
+// over the base and over each edition's sectors, so the cost per sector
+// published must not rise with the image.
+struct BenchPublication: TrainPublishSink {
+  var bytes: UInt64 = 0
+  mutating func begin(_ path: String) -> Bool { true }
+  mutating func append(_ bytes: UnsafeRawBufferPointer) -> Bool {
+    self.bytes &+= UInt64(bytes.count)
+    return true
+  }
+  mutating func end() -> Bool { true }
+  mutating func abandon() {}
+  mutating func alias(_ path: String, of existing: String) -> Bool { true }
+}
+do {
+  let signer = TrainSigningIdentity(
+    rootSeed: [UInt8](repeating: 1, count: 32), ed25519Seed: [UInt8](repeating: 2, count: 32),
+    mldsa65Seed: [UInt8](repeating: 3, count: 32), rootName: "Bench root",
+    signerName: "Bench signer", serial: [9], notBefore: 1_799_000_000, notAfter: 1_801_000_000)!
+  let released = trains(52)
+  var log = "# Changes\n\n"
+  for train in released {
+    log += "## \(train.year).\(train.month).\(train.week)\n\n"
+    for raw in 0..<UInt8(ChangeLogHeading.count) {
+      log += "**\(ChangeLogHeading(rawValue: raw)!.name):** a change of this train.\n\n"
+    }
+  }
+  let kernel = signedKernelImage(.x64, train: released.last!, signer: signer)
+  let some = SHA256.hash(UnsafeRawBufferPointer(start: nil, count: 0))
+  for files in [1, 64, 512] {
+    // The previous train's volume holds half the files; the release's
+    // volume is that one with the other half appended.
+    let base = BenchDisk(blocks: files * 128 + 64)
+    let target = BenchDisk(blocks: files * 128 + 64)
+    var root = Digest256.zero
+    var previousRoot = Digest256.zero
+    do {
+      var volume = TrfsVolume(media: target, scratch: page)!
+      precondition(volume.mount())
+      let content = [UInt8](repeating: 0x5a, count: 4096)
+      for index in 0..<(files * 2) {
+        if index == files {
+          base.bytes = target.bytes
+          var raw = [UInt8](repeating: 0, count: 32)
+          precondition(raw.withUnsafeMutableBytes { volume.snapshot!.digest.encode(into: $0) })
+          previousRoot = raw.withUnsafeBytes { Digest256($0, at: 0) }
+        }
+        let file = volume.create(1, name: Array("file-\(index)".utf8), kind: .file)!
+        precondition(content.withUnsafeBytes { volume.writePage(file, index: 0, bytes: $0) })
+      }
+      var raw = [UInt8](repeating: 0, count: 32)
+      precondition(raw.withUnsafeMutableBytes { volume.snapshot!.digest.encode(into: $0) })
+      root = raw.withUnsafeBytes { Digest256($0, at: 0) }
+    }
+    var rootBytes = [UInt8](repeating: 0, count: 32)
+    rootBytes.withUnsafeMutableBytes { root.write(into: $0, at: 0) }
+    func bootSet(_ slot: String) -> [UInt8] {
+      try! packBootSetArchive([
+        BootSetMember(path: "kernel", bytes: kernel),
+        BootSetMember(
+          path: "boot.json",
+          bytes: Array(
+            "{\"flags\":[],\"kernelOptions\":[],\"securityVersion\":3,\"slot\":\"\(slot)\"}".utf8)),
+        BootSetMember(path: "tessera.init", bytes: [1]),
+        BootSetMember(path: "devicekit.manager", bytes: [2]),
+        BootSetMember(path: "LibTessera", bytes: [3]),
+        BootSetMember(path: "system.trfs.root", bytes: rootBytes),
+        BootSetMember(path: "drivers/nvme", bytes: [4]),
+      ])
+    }
+    let before = TrainManifest(
+      window: released.dropLast().withUnsafeBufferPointer { TrainWindow(history: $0)! }, slot: .a,
+      kernelChanged: true, firmwareChanged: false, tarbootChanged: false, securityVersion: 3,
+      bootSetSize: 1, bootSetDigest: some, bootSetSignatureSize: 1, bootSetSignatureDigest: some,
+      kernelDigest: some, systemCallTable: some, baseRoot: .zero, targetRoot: previousRoot,
+      deltaSize: UInt64(systemDeltaHeaderBytes), deltaDigest: some)!
+    var previous = [UInt8](repeating: 0, count: trainManifestBytes)
+    precondition(previous.withUnsafeMutableBytes { before.encode(into: $0) })
+    let release = TrainRelease(
+      train: released.last!, changes: Array(log.utf8), bootSetA: bootSet("A"),
+      bootSetB: bootSet("B"), systemCallTable: some, previousManifest: previous,
+      signerClass: .tesseraRelease, bootDrivers: ["drivers/nvme"], instant: 1_800_000_000)
+    var sectors = 0
+    var publication = BenchPublication()
+    guard
+      case .published(let train) = publishTrain(
+        release, system: target, bases: [base], signer: signer, into: &publication)
+    else { preconditionFailure() }
+    sectors = Int((train.wholeImageBytes + train.deltaBytes) / UInt64(systemSectorBytes))
+    measure(
+      "train publication, whole image and one delta, image of \(files * 2) files",
+      units: sectors, unit: "sector published"
+    ) {
+      var publication = BenchPublication()
+      guard
+        case .published = publishTrain(
+          release, system: target, bases: [base], signer: signer, into: &publication)
+      else { preconditionFailure() }
+      return publication.bytes
     }
   }
 }

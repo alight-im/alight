@@ -307,7 +307,9 @@ public struct TrainDownload {
   ) -> TrainDownloadStep? {
     while received < limit {
       guard allowance > 0 else { return .interrupted(artifact, offset: received) }
-      let want = Int(min(UInt64(chunk), limit - received, allowance))
+      // Two-argument `min`: the variadic one builds an array, which kernel
+      // code cannot allocate.
+      let want = Int(min(min(UInt64(chunk), limit - received), allowance))
       let start = base + Int(received)
       let room = UnsafeMutableRawBufferPointer(rebasing: staging[start..<(start + want)])
       guard let count = transport.read(artifact, at: received, into: room) else {
