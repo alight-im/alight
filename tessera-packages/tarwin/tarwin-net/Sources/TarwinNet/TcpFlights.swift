@@ -306,6 +306,11 @@ public struct TcpFlightRing {
   /// owns. False, changing nothing, when no record is free, the bytes have
   /// no room for the payload, or the flight has both bytes and a range.
   public func append(_ flight: TcpFlight, payload: PacketBytes) -> Bool {
+    append(flight, payload: TcpPayload(payload))
+  }
+
+  /// The same with the payload in its one or two pieces.
+  func append(_ flight: TcpFlight, payload: TcpPayload) -> Bool {
     var range = flight.reference
     if let named = range, named.count <= 0 { range = nil }
     guard count < capacity, payload.isEmpty || range == nil,
@@ -331,11 +336,14 @@ public struct TcpFlightRing {
       let room = pieces(ownedBytes, payload.count)
       var first = PacketWriter(room.first)
       var second = PacketWriter(room.second)
-      // Both appends fit: the pieces are exactly `payload.count` bytes.
-      if let a = payload.slice(0, room.first.count), let b = payload.suffix(from: room.first.count)
+      // Every append fits: the pieces are exactly `payload.count` bytes.
+      if let a = payload.slice(0, room.first.count),
+        let b = payload.slice(room.first.count, payload.count - room.first.count)
       {
-        _ = first.append(a)
-        _ = second.append(b)
+        _ = first.append(a.first)
+        _ = first.append(a.second)
+        _ = second.append(b.first)
+        _ = second.append(b.second)
       }
       words[5] += UInt64(payload.count)
     }

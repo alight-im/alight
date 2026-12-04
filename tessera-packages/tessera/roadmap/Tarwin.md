@@ -64,7 +64,7 @@ This document is the single normative specification of Tarwin, Tessera's kernel.
 | `TVISA.md` | The native image contents, thread control block, trap-site tables and hardening sequences Tarwin relies on and enforces |
 | `DeviceKit.md` | The driver model. Tarwin provides the kernel mechanisms drivers use (section 19); DeviceKit defines the driver API, matching and lifecycle |
 | `TRFS.md` | The file system, which runs in the kernel (section 20) |
-| `Ember.md` | The GPU API, whose driver contract relies on section 22 |
+| KMetal (`kios/KMetal/ARCHITECTURE.md`) | The GPU API (Metal), whose driver contract, the `MTL4Driver` protocols a hardware driver implements, relies on section 22. KMetal supersedes Ember (TW-050) |
 | `MosaicDisplay.md` | The compositor, which owns display configuration |
 
 ### 1.3 Scope
@@ -163,7 +163,7 @@ Hardware and firmware
 | Image loader, code signing, entitlement checks | The compile service and its JIT and finalizer |
 | TRFS, the block layer, encryption | DeviceKit's manager (matching, power policy, restart) |
 | Network stack (IPv6, IPv4, TCP, UDP, ICMP), packet filtering | DNS resolution, TLS, QUIC, VPN protocols, Wi-Fi management |
-| GPU memory objects and fences | GPU command encoding (Ember's family layers) and GPU scheduling firmware interfaces (the GPU driver) |
+| GPU memory objects and fences | GPU command encoding (KMetal's hardware drivers) and GPU scheduling firmware interfaces (the GPU driver) |
 | Hypervisor | VMMs (section 24) |
 | Boot-critical drivers: interrupt controllers (GICv3/v4, x2APIC and IOAPIC, AIA), architectural timers, IOMMUs (SMMUv3, VT-d, AMD-Vi, RISC-V IOMMU), the TPM 2.0 interfaces (CRB, TIS, firmware TPMs) and the SoC secure element's mailbox, the platform watchdog, early console (UART or firmware framebuffer, debug images only), firmware interfaces (PSCI, SBI, ACPI tables, UEFI runtime services, device tree) | Everything else |
 
@@ -402,7 +402,7 @@ Privileged operations require a `Resource` handle of the right kind. Resources a
 
 ### 9.5 Entitlements
 
-The kernel enforces entitlements carried in each image's signed entitlement note (section 7.1) at the system calls that create or use the governed objects: dynamic code (`tessera.tir.dynamic`), network endpoints (`tessera.network.client`, `tessera.network.server`), virtualization (`tessera.hypervisor`), real-time scheduling (`tessera.scheduling.realtime`), and the Ember entitlements (Ember.md section 32), among the complete list in section 25.4. A process's entitlements are the intersection of its executable's and its job's ceiling.
+The kernel enforces entitlements carried in each image's signed entitlement note (section 7.1) at the system calls that create or use the governed objects: dynamic code (`tessera.tir.dynamic`), network endpoints (`tessera.network.client`, `tessera.network.server`), virtualization (`tessera.hypervisor`), real-time scheduling (`tessera.scheduling.realtime`), and the GPU entitlements (`tessera.ember.*`), among the complete list in section 25.4. A process's entitlements are the intersection of its executable's and its job's ceiling.
 
 ### 9.6 Signals and waiting
 
@@ -440,7 +440,7 @@ The kernel reads and writes user memory only through copy routines that use unpr
 | Time | A read-only kernel time page mapped into every process: clock parameters, update sequence counter, UTC offset |
 | Asynchronous operations | Submission and completion rings of ports (section 10.5) |
 | Uncontended synchronization | `Sync.wait32`/`wake` only enter the kernel when a thread must sleep or be woken |
-| GPU submission | User-mode queues (Ember.md section 29.4) |
+| GPU submission | User-mode queues (the KMetal driver's hardware queues, section 22.3) |
 | Driver I/O | Rings (section 19.5) and doorbells (section 22.3) |
 | Random | The virtual-machine generation, published on a read-only kernel page mapped into every process; LibTessera reads it before each draw from a per-thread generator and enters the kernel only to seed one (section 31) |
 
@@ -528,7 +528,7 @@ A process terminates when its last thread exits, when it calls `Process.exit`, w
 
 ### 12.4 Work intervals
 
-A `WorkInterval` groups the threads that produce something periodic, typically a frame. The owner declares each interval's start and deadline and marks its completion. The scheduler uses the history of intervals to choose cores and frequencies that meet the deadline with the least energy, and boosts the group when an interval is about to miss. KiraUI, KCoreAnimation, Ember presentation in low-latency mode and the audio service use work intervals.
+A `WorkInterval` groups the threads that produce something periodic, typically a frame. The owner declares each interval's start and deadline and marks its completion. The scheduler uses the history of intervals to choose cores and frequencies that meet the deadline with the least energy, and boosts the group when an interval is about to miss. KiraUI, KCoreAnimation, KMetal presentation in low-latency mode and the audio service use work intervals.
 
 ### 12.5 Scheduling contexts and donation
 
@@ -634,7 +634,7 @@ Purgeable objects marked volatile may have their pages discarded under pressure 
 | Executable and framework images | 28 / 28 / 28 |
 | Stacks | 30 / 30 / 30 |
 | Heap regions (allocator spans) | 30 / 30 / 30 |
-| GPU address space (Ember) | 24 / 24 / 24 |
+| GPU address space (KMetal driver) | 24 / 24 / 24 |
 | Kernel image | 18 / 18 / 18 |
 
 The kernel draws these positions. A `Memory.map` without `Fixed`, or a `Memory.reserve`, whose `hint` is 0 is placed at the first free range at or above a position the kernel draws in the region of Appendix A.2 with the entropy this table gives stacks and heap regions; when nothing is free from there to the end of the region, it takes the first free range of the region. A nonzero `hint` without `Fixed` is the lowest address the caller accepts and takes no draw.
@@ -653,7 +653,7 @@ On CPUs with MTE, each process runs with tag checking enabled for its heap: sync
 
 ### 13.12 Shared virtual addressing with devices
 
-When a GPU or other device needs shared virtual addressing (Ember.md section 8.1), the kernel binds the process's page tables to the device's PASID (substream on SMMUv3) and services device page requests (PRI and ATS) like CPU faults, with the same permissions.
+When a GPU or other device needs shared virtual addressing (a driver whose GPU addresses are the process's own), the kernel binds the process's page tables to the device's PASID (substream on SMMUv3) and services device page requests (PRI and ATS) like CPU faults, with the same permissions.
 
 ### 13.13 Footprint
 
@@ -918,21 +918,21 @@ Each interface's transmit path uses fair queuing per flow with pacing from depar
 
 ### 22.1 Memory
 
-1. GPU drivers allocate system memory for GPUs as Memory objects and map them into devices through `DmaBuffer`s. Device-local memory (VRAM) is described to the kernel by the driver as physical memory objects over the device's memory aperture, which the driver maps into client processes (for CPU access through resizable BARs) on Ember's request.
+1. GPU drivers allocate system memory for GPUs as Memory objects and map them into devices through `DmaBuffer`s. Device-local memory (VRAM) is described to the kernel by the driver as physical memory objects over the device's memory aperture, which the driver maps into client processes (for CPU access through resizable BARs) on KMetal's request.
 2. GPU memory allocated on behalf of a process is charged to that process's footprint (section 13.13): the driver attributes each allocation to the client's `Process` handle. That handle, and the one `MmioRange.grantDoorbell` takes (section 22.3), names the client and gives the driver no authority over it: DeviceKit passes it without `Manage` or `Inspect` (DeviceKit.md section 18.2), and the kernel requires neither.
-3. Process GPU address spaces are the driver's (Ember.md section 29.3); for shared virtual addressing they use the process's page tables (section 13.12).
+3. Process GPU address spaces are the driver's (a KMetal allocation's GPU address comes from the driver's allocator); for shared virtual addressing they use the process's page tables (section 13.12).
 
 ### 22.2 Fences
 
-`Fence` objects are Tarwin-private kernel objects backing DeviceKit timeline tokens; LibTessera has no fence type. A fence is a timeline: a 64-bit value in memory visible to CPUs and devices, and a kernel wait queue keyed by value. Holders with `Signal` (drivers) advance the value from interrupt or firmware-message handling; holders with `Wait` sleep until a value is reached. Fences can be exported to other processes. Ember's shared events are fences.
+`Fence` objects are Tarwin-private kernel objects backing DeviceKit timeline tokens; LibTessera has no fence type. A fence is a timeline: a 64-bit value in memory visible to CPUs and devices, and a kernel wait queue keyed by value. Holders with `Signal` (drivers) advance the value from interrupt or firmware-message handling; holders with `Wait` sleep until a value is reached. Fences can be exported to other processes. KMetal's shared events (`MTLSharedEvent`) are fences.
 
 ### 22.3 Doorbells
 
-A GPU (or NPU, or other accelerator) driver may grant a client process a write-only, uncached mapping of a doorbell page from its `MmioRange` with `MmioRange.grantDoorbell(process, offset)`. Only pages the driver designates as doorbells can be granted; the kernel checks that the range is one page and records the grant so it is revoked with the driver's slot. The mapping is also never executable. Where the kernel cannot make the client's mapping refuse loads and instruction fetches, by the client's own translation or by a device model beneath the kernel that receives every access to the page, it refuses the grant (Ember.md section 29.4), and the driver serves that client through mediated queues.
+A GPU (or NPU, or other accelerator) driver may grant a client process a write-only, uncached mapping of a doorbell page from its `MmioRange` with `MmioRange.grantDoorbell(process, offset)`. Only pages the driver designates as doorbells can be granted; the kernel checks that the range is one page and records the grant so it is revoked with the driver's slot. The mapping is also never executable. Where the kernel cannot make the client's mapping refuse loads and instruction fetches, by the client's own translation or by a device model beneath the kernel that receives every access to the page, it refuses the grant, and the driver serves that client through mediated queues.
 
 ### 22.4 Scheduling hints
 
-Fence waits propagate the waiter's QoS to the driver's completion handling threads, and presentation deadlines (Ember.md section 21) are passed to the driver as work-interval deadlines.
+Fence waits propagate the waiter's QoS to the driver's completion handling threads, and presentation deadlines (the time a KMetal drawable is to be presented) are passed to the driver as work-interval deadlines.
 
 ---
 
@@ -1023,7 +1023,7 @@ Tarwin detects hypervisors and uses paravirtual devices (virtio and the paravirt
 | virtio-fs | Host folders the user granted through the picker, with DAX windows |
 | virtio-iommu | For nested device assignment |
 | virtio-balloon | Free-page reporting |
-| GPU | `tessera.tvgpu` for Tessera guests (TVISA.md section 23); virtio-gpu with the Vulkan (Venus) context served by Vulkan on Ember for Linux and Android guests |
+| GPU | `tessera.tvgpu` for Tessera guests (TVISA.md section 23); virtio-gpu with the Vulkan (Venus) context served by the host's GPU driver for Linux and Android guests |
 | Display | Each guest scanout, or each guest window through the guest agent, is a MosaicDisplay surface |
 | virtio-pmem, PTP clock | Persistent memory and precise time |
 
@@ -1091,7 +1091,7 @@ Protected data lives in pages the kernel maps read-only. One small component, th
 | `tessera.memory.extended-limit` | A higher footprint limit for the application (section 13.10) |
 | `tessera.driver` | Creating a `Contiguous` memory object and setting a memory object's cache policy (section 13.3); granted only to images of profile `system` or `driver` (section 7.1) |
 | `tessera.power.wake`, `tessera.power.wakelock` | `.wake`: arming a timer as a wake source (section 17.2 rule 2) and `Power.scheduleWake`; `.wakelock`: acquiring a `Cpu` or `Network` `WakeLock` (section 26.2) |
-| `tessera.ember.*` | Ember's entitlements (Ember.md section 32), enforced by GPU drivers through the kernel's entitlement query |
+| `tessera.ember.*` | The GPU entitlements (render, compute, video decode and encode, protected, low-latency presentation, performance), enforced by GPU drivers through the kernel's entitlement query. The prefix is the one signed notes already carry; it names no API (TW-050) |
 
 Entitlements for user-facing resources (camera, microphone, location, contacts) are enforced by the services that broker them, not by the kernel.
 
@@ -1199,7 +1199,7 @@ No probe can change kernel state other than its maps, its rings and its verdict.
 
 ### 28.1 Logging
 
-The kernel logs through the system logging framework under subsystem `tessera.kernel`, with categories `boot`, `sched`, `vm`, `alloc`, `ipc`, `loader`, `security`, `device`, `block`, `trfs`, `net`, `gpu`, `hypervisor`, `power`, `thermal`, `probe`, `panic`, and the levels of LibTessera's `LogLevel`. Log lists set what is recorded per category, as for Ember (Ember.md section 6.4); a disabled entry costs one compare. Kernel log entries reach the logger service through a ring.
+The kernel logs through the system logging framework under subsystem `tessera.kernel`, with categories `boot`, `sched`, `vm`, `alloc`, `ipc`, `loader`, `security`, `device`, `block`, `trfs`, `net`, `gpu`, `hypervisor`, `power`, `thermal`, `probe`, `panic`, and the levels of LibTessera's `LogLevel`. Log lists set what is recorded per category; a disabled entry costs one compare. Kernel log entries reach the logger service through a ring.
 
 ### 28.2 Tracing
 
@@ -1341,7 +1341,7 @@ Tarwin is LibTessera's native backend. Every LibTessera guarantee is enforced by
 | Devices | DMA isolation (devices cannot reach unmapped memory), interrupt delivery, driver restart under load with fault injection, hot-plug and surprise removal |
 | Storage | Crash consistency of TRFS through power-cut simulation; encryption paths; I/O QoS |
 | Network | packetdrill TCP suites, IPv6 conformance, offloads, filters, VPN tunnels |
-| GPU | Memory charging and aliasing, device-local aperture validation, fence export/wait/signal/cancellation/removal and QoS donation, doorbell attributes and revocation, GPU address-space validation, user-mode queue transport under fault injection, and Ember presentation on the paravirtual GPU |
+| GPU | Memory charging and aliasing, device-local aperture validation, fence export/wait/signal/cancellation/removal and QoS donation, doorbell attributes and revocation, GPU address-space validation, user-mode queue transport under fault injection, and KMetal presentation on the paravirtual GPU |
 | Hypervisor | Guest boots of Tessera, Linux, Android and Windows; architectural test suites for virtualization; device assignment; nested and confidential virtualization where hardware allows |
 | Power | 10,000 suspend-resume cycles per reference device; wake sources; thermal policy |
 | Boot and update | A/B fallback, rollback protection, recovery, soft reboot, updates without reboot |
@@ -1429,7 +1429,7 @@ A package this table does not name (for example the panic, update, kernel-image 
 | W1 | SMP; objects, handles, system calls; LibTessera native backend core; `tessera.init` | Object and IPC suites on QEMU |
 | W2 | Virtual memory complete, loader, code signing, processes and jobs | Memory and loader suites |
 | W3 | Synchronous IPC, port rings, work intervals, deadline class | IPC and scheduling suites |
-| W4 | Device access, DeviceKit manager, virtio drivers, the paravirtual GPU | Device suite; Ember on the paravirtual GPU |
+| W4 | Device access, DeviceKit manager, virtio drivers, the paravirtual GPU | Device suite; KMetal on the paravirtual GPU |
 | W5 | Block layer, TRFS, network stack | Storage and network suites |
 | W6 | Complete hardening, attestation, keys | Security suite |
 | W7 | Power and thermal | Power suite |
@@ -1473,7 +1473,7 @@ All fields little-endian, block aligned to 4,096 bytes.
 | Null guard | `0` to `2^32` | `0` to `2^32` | `0` to `2^32` |
 | Images (randomized) | `2^32` to `2^43` | same | same |
 | Heap spans, stacks, mappings (randomized) | `2^43` to `2^46` | same | same |
-| GPU address space reservation (Ember, randomized) | `2^46` to `2^47 − 2^36` | same | same |
+| GPU address space reservation (KMetal driver, randomized) | `2^46` to `2^47 − 2^36` | same | same |
 | Kernel time page and LibTessera shared pages | Top 2^36 bytes of the user range | same | same |
 
 ### A.3 System-call registers
@@ -1553,4 +1553,5 @@ User-space file-system servers (section 20.5) receive requests and return comple
 | TW-047 | An image's sections are those of TVISA.md section 18.2 and `.tirload`, the section that holds the loader records of section 7.3 (section 7.1 rule 4) | Rule 4 limited an image to the sections of TVISA.md section 18.2, which does not list `.tirload`, while section 7.3 puts the loader's only inputs (rule 3) in a section of that name. Read literally, an image that follows rule 4 has no loader records and one that follows section 7.3 breaks rule 4; `tarwin-loader` and `tarboot` check an image's sections by name and both accept `.tirload` |
 | TW-048 | A doorbell mapping is write-only, uncached and never executable, and the kernel refuses the grant where it cannot enforce that: by the client's own translation, or by a device model beneath the kernel that receives every access to the page (section 22.3) | Section 22.3 required a write-only mapping and did not say what a kernel does on a processor whose user translation has no store-only page, which is every native process on aarch64, x64 and rv64; Ember.md section 29.4 already had platforms unable to enforce the attributes refuse the grant and named never-executable, which section 22.3 did not. `tarwin-gpu` decides it this way (`DoorbellEnforcement`) |
 | TW-049 | At a soft reboot the running kernel does for the next kernel what `tarboot` does at a boot: it verifies the boot set and its kernel image as `tarboot` does, applies the image's relative relocations, and chooses its virtual base and physical placement from fresh entropy (sections 7.5, 7.6 and 29.3) | Sections 7.5 and 7.6 gave relocation and address randomization to `tarboot` alone, and a soft reboot has no `tarboot`: section 29.3 had the kernel verify "it" and jump into "the new kernel" without saying who admits, relocates or places the image. Read literally, a soft-rebooted kernel either ran at the address of the one before it, so one disclosure outlived every update of a year of trains, or was entered as unrelocated file bytes; and an image `tarboot` would refuse for its train, CPU target or signer could be entered. `tarwin-update` implements the rule (`admitSoftRebootKernel`, `placeSoftRebootKernel`) |
+| TW-050 | The GPU API and its driver contract are KMetal's (Metal; the `MTL4Driver` protocols of `kios/KMetal/ARCHITECTURE.md`), not Ember's. Every reference of this document to Ember or to a section of `Ember.md` is replaced by KMetal or by the rule stated here; the entitlement prefix `tessera.ember.*` (section 25.4) stays as the name signed notes carry | Direction of the project's owner ("Tarwin uses Metal drivers, not Ember", already HS-013 of `TarwinHosted.md`). `Ember.md` is superseded and no longer normative for this document. Earlier rows of this log that cite `Ember.md` (TW-036, TW-048) record what was read when they were written and are left as written |
 

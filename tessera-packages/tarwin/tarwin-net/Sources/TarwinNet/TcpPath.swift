@@ -103,6 +103,19 @@ public struct TcpPath: Equatable {
     data: PacketBytes, ae: Bool = false, mark: IpEcn? = nil, segmentedChecksumSeed: Bool = false,
     referencedBytes: Int = 0, to writer: inout PacketWriter
   ) -> Bool {
+    writeSegment(
+      sequence: sequence, acknowledgment: acknowledgment, flags: flags, window: window,
+      options: options, payload: TcpPayload(data), ae: ae, mark: mark,
+      segmentedChecksumSeed: segmentedChecksumSeed, referencedBytes: referencedBytes, to: &writer)
+  }
+
+  /// The same with the payload where it lies, in its one or two pieces.
+  func writeSegment(
+    sequence: UInt32, acknowledgment: UInt32, flags: UInt8, window: UInt32, options: PacketBytes,
+    payload: TcpPayload, ae: Bool = false, mark: IpEcn? = nil,
+    segmentedChecksumSeed: Bool = false, referencedBytes: Int = 0, to writer: inout PacketWriter
+  ) -> Bool {
+    let data = payload
     guard options.count <= 40, referencedBytes >= 0 else { return false }
     let padding = ((options.count + 3) & ~3) - options.count
     let header = 20 + options.count + padding
@@ -125,7 +138,8 @@ public struct TcpPath: Equatable {
     _ = writer.append(zeros: 4)
     _ = writer.append(options)
     _ = writer.append(zeros: padding)
-    _ = writer.append(data)
+    _ = writer.append(data.first)
+    _ = writer.append(data.second)
     let pseudo = pseudoHeaderSum(
       source: localAddress, destination: remoteAddress, transportProtocol: 6, length: tcp)
     let field: UInt32
@@ -137,6 +151,40 @@ public struct TcpPath: Equatable {
     }
     writer.set(word: base + 16, UInt16(truncatingIfNeeded: field))
     return true
+  }
+}
+
+/// The payload of one segment where it already lies: the bytes of a write,
+/// or a run of a ring, which is in two pieces when the ring's end falls
+/// inside it. A view like `PacketBytes`: whoever made it keeps the bytes
+/// alive and unchanged while it is in use.
+struct TcpPayload {
+  let first: PacketBytes
+  let second: PacketBytes
+
+  init(_ first: PacketBytes, _ second: PacketBytes) {
+    self.first = first
+    self.second = second
+  }
+  init(_ bytes: PacketBytes) {
+    self.init(bytes, PacketBytes(UnsafeRawBufferPointer(start: nil, count: 0)))
+  }
+  /// No payload.
+  init() { self.init(PacketBytes(UnsafeRawBufferPointer(start: nil, count: 0))) }
+
+  var count: Int { first.count + second.count }
+  var isEmpty: Bool { first.isEmpty && second.isEmpty }
+
+  /// The `length` bytes starting at `start`; nil when they do not lie
+  /// inside the payload.
+  func slice(_ start: Int, _ length: Int) -> TcpPayload? {
+    guard start >= 0, length >= 0, start <= count, length <= count - start else { return nil }
+    let inFirst = max(0, min(length, first.count - start))
+    let from = max(0, start - first.count)
+    guard let a = first.slice(min(start, first.count), inFirst),
+      let b = second.slice(from, length - inFirst)
+    else { return nil }
+    return TcpPayload(a, b)
   }
 }
 
