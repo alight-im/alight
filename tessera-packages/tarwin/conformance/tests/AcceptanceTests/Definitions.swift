@@ -85,7 +85,7 @@ import Testing
     "fio.read1m.seq", "fio.write1m.seq",
     "metadata.create", "metadata.lookup", "metadata.rename", "metadata.delete",
     "iperf3.tcp", "netperf.tcp_rr", "udp.pps",
-    "spec2017.rate", "spec2017.speed", "tirc.corpus", "guest.kernel-build.rate",
+    "spec2017.rate", "spec2017.speed", "swiftpm.tarwin-corpus", "guest.kernel-build.rate",
     "power.idle", "power.video",
     "ipc.service-call-64b-us", "device.interrupt-wake-us", "net.loopback-tcp-rr-us",
     "net.udp-small-packet-per-core", "boot.soft-reboot-services-us",
@@ -125,7 +125,7 @@ import Testing
   for key in ["spec2017.rate", "spec2017.speed"] {
     #expect(require(key, baseline: "linux", limit: 0.99, lower: false, unit: "spec-score"))
   }
-  #expect(require("tirc.corpus", baseline: "linux", limit: 0.95, lower: false, unit: "builds-per-second"))
+  #expect(require("swiftpm.tarwin-corpus", baseline: "linux", limit: 0.95, lower: false, unit: "builds-per-second"))
   #expect(require("guest.kernel-build.rate", baseline: "kvm", limit: 0.95, lower: false, unit: "builds-per-second"))
   #expect(require("power.idle", baseline: "linux", limit: 1, lower: true, unit: "watts"))
   #expect(require("power.video", baseline: "linux", limit: 1, lower: true, unit: "watts"))

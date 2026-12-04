@@ -139,6 +139,64 @@ struct ModelLivePlatform: LiveActivationPlatform {
     #expect(result == .rebootRequired)
   }
 
+  @Test func activatingASnapshotStillInUseReusesItsEntry() {
+    let fixture = makeFixture(kernelChanged: false)
+    var (snapshots, platform) = booted(services: 1)
+    let oldApp = snapshots.bindNewProcess()
+    #expect(
+      activateSystemSnapshot(
+        manifest: fixture.decoded, path: .liveActivation, snapshots: &snapshots,
+        platform: &platform) == .activated)
+    let newApp = snapshots.bindNewProcess()
+
+    // A roll-forward train can carry the same system image a pinned
+    // application still runs from. Activating that image makes the existing
+    // use current again; it does not spend another table entry on the same
+    // snapshot.
+    var back = fixture
+    back.remanifest {
+      $0.baseRoot = fixture.targetRoot
+      $0.targetRoot = old
+    }
+    #expect(
+      activateSystemSnapshot(
+        manifest: back.decoded, path: .liveActivation, snapshots: &snapshots,
+        platform: &platform) == .activated)
+    #expect(snapshots.currentRoot == old)
+    #expect(snapshots.liveCount == 2)
+    #expect(snapshots.root(of: oldApp) == old)
+    #expect(snapshots.isCurrent(oldApp))
+    #expect(snapshots.root(of: newApp) == fixture.targetRoot)
+    #expect(!snapshots.isCurrent(newApp))
+    #expect(snapshots.root(of: snapshots.bindNewProcess()) == old)
+  }
+
+  @Test func aFullTableStillReactivatesASnapshotItHolds() {
+    var snapshots = LiveSnapshots(bootRoot: old)
+    var bindings = [snapshots.bindNewProcess()]
+    // Fill every other entry with a pinned snapshot.
+    for generation in 1..<LiveSnapshots.capacity {
+      let root = digest("pinned \(generation)")
+      #expect(snapshots.activate(root) == .activated(retired: nil))
+      bindings.append(snapshots.bindNewProcess())
+    }
+    #expect(snapshots.liveCount == LiveSnapshots.capacity)
+
+    // The current snapshot is full too, yet returning to one already in the
+    // table needs no new entry.
+    let returning = digest("pinned 3")
+    var fixture = makeFixture(kernelChanged: false)
+    fixture.remanifest { $0.targetRoot = returning }
+    var platform = ModelLivePlatform()
+    #expect(
+      activateSystemSnapshot(
+        manifest: fixture.decoded, path: .liveActivation, snapshots: &snapshots,
+        platform: &platform) == .activated)
+    #expect(snapshots.currentRoot == returning)
+    #expect(snapshots.liveCount == LiveSnapshots.capacity)
+    #expect(snapshots.isCurrent(bindings[3]))
+  }
+
   @Test func activatingTheCurrentSnapshotAgainChangesNothing() {
     let fixture = makeFixture(kernelChanged: false)
     var (snapshots, platform) = booted(services: 1)

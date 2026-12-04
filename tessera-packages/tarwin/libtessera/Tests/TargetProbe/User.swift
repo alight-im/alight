@@ -683,7 +683,7 @@ func randomDraw(
   var answer = ErrorCode.ok
   withUnsafeMutableBytes(of: &out) { bytes in
     do throws(TesseraError) {
-      try generator.fill(bytes, kernel: &kernel, epoch: page)
+      try generator.randomFill(bytes, kernel: &kernel, epoch: page)
     } catch {
       answer = error.code
     }

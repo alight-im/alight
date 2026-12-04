@@ -150,7 +150,7 @@ private func limitValue(_ key: String, _ field: KeyPath<LimitRequirement, String
     "SPEC CPU 2017 rate and speed (same compiler and options)": [
       "spec2017.rate", "spec2017.speed",
     ],
-    "Building the corpus of TIR packages with `tirc`": ["tirc.corpus"],
+    "Building the corpus of Tarwin's Swift packages with SwiftPM": ["swiftpm.tarwin-corpus"],
     "Guest kernel build in a virtual machine": ["guest.kernel-build.rate"],
     "Idle and video-playback power on battery devices": ["power.idle", "power.video"],
     "Interactive targets": [
@@ -319,7 +319,7 @@ private func performanceBaseline(_ requirement: String) -> String? {
     "SPEC CPU 2017 rate and speed (same compiler and options)": [
       "spec2017.rate", "spec2017.speed",
     ],
-    "Building the corpus of TIR packages with `tirc`": ["tirc.corpus"],
+    "Building the corpus of Tarwin's Swift packages with SwiftPM": ["swiftpm.tarwin-corpus"],
     "Guest kernel build in a virtual machine": ["guest.kernel-build.rate"],
     "Idle and video-playback power on battery devices": ["power.idle", "power.video"],
   ]

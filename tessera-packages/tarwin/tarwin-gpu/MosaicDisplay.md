@@ -252,7 +252,10 @@ Per-lane image registration, under the same selector:
 
 Registration is how wire commands that name a surface or a blit source
 resolve: the command's 64-bit identity is valid only against a live
-registration of the lane's own context. A registration is exact: linear
+registration of the lane's own context. The registration registers are
+writable only while the lane is live, since the registration binds the
+lane's context; a store to one of them on an idle, quarantined or
+tearing-down lane faults and changes nothing. A registration is exact: linear
 BGRA8, width and height in 1…16384, `width * height * 4` within the byte
 count, and the whole backing inside memory the machine gives the device.
 Duplicate live identities, another lane's memory, unaligned bases and

@@ -48,10 +48,11 @@ struct KiosModuleSupportTests {
     }
 
     let tree = try #require(KiosTree(at: root))
-    let clangPackages = tree.clangModulePackages(built: ["KExample"])
+    let clangPackages = try tree.clangModulePackages(built: ["KExample"])
     #expect(clangPackages.contains(framework))
     #expect(clangPackages.contains(foundation))
-    #expect(!tree.clangModulePackages(built: []).contains(framework))
+    let unbuiltPackages = try tree.clangModulePackages(built: [])
+    #expect(!unbuiltPackages.contains(framework))
   }
 
   @Test func macroToolsJoinTheCompileCommand() throws {
