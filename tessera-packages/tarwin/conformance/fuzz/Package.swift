@@ -7,6 +7,7 @@ let package = Package(
     .library(name: "FuzzCore", targets: ["FuzzCore"]),
     .library(name: "ImageFuzz", targets: ["ImageFuzz"]),
     .library(name: "SyscallEntryFuzz", targets: ["SyscallEntryFuzz"]),
+    .library(name: "MemoryFuzz", targets: ["MemoryFuzz"]),
     .library(name: "NetFuzz", targets: ["NetFuzz"]),
     .library(name: "FileSystemFuzz", targets: ["FileSystemFuzz"]),
     .library(name: "HypervisorFuzz", targets: ["HypervisorFuzz"]),
@@ -28,6 +29,8 @@ let package = Package(
   ],
   dependencies: [
     .package(path: "../../tarwin-loader"),
+    .package(path: "../../tarwin-mm"),
+    .package(name: "TarwinMMCalls", path: "../../tarwin-mm/calls"),
     .package(path: "../../tarwin-syscall"),
     .package(path: "../../tarwin-ipc"),
     .package(path: "../../tarwin-net"),
@@ -61,6 +64,15 @@ let package = Package(
       name: "SyscallEntryFuzz",
       dependencies: [
         "FuzzCore", .product(name: "TarwinABI", package: "tarwin-syscall"),
+        .product(name: "TarwinSyscall", package: "tarwin-syscall"),
+      ]),
+    .target(
+      name: "MemoryFuzz",
+      dependencies: [
+        "FuzzCore", .product(name: "TarwinMM", package: "tarwin-mm"),
+        .product(name: "TarwinMMCalls", package: "TarwinMMCalls"),
+        .product(name: "TarwinObject", package: "tarwin-object"),
+        .product(name: "TarwinABI", package: "tarwin-syscall"),
         .product(name: "TarwinSyscall", package: "tarwin-syscall"),
       ]),
     .target(name: "NetFuzz",
@@ -119,7 +131,7 @@ let package = Package(
       dependencies: ["FuzzCore", .product(name: "TarwinGPU", package: "tarwin-gpu"),
         .product(name: "TarwinObject", package: "tarwin-object")]),
     .target(name: "FuzzTargets",
-      dependencies: ["FuzzCore", "ImageFuzz", "SyscallEntryFuzz", "NetFuzz", "FileSystemFuzz",
+      dependencies: ["FuzzCore", "ImageFuzz", "SyscallEntryFuzz", "MemoryFuzz", "NetFuzz", "FileSystemFuzz",
         "HypervisorFuzz", "RingPeerFuzz", "HardeningFuzz", "PanicFuzz", "ProbeFuzz", "BootFuzz", "UpdateFuzz", "FirmwareFuzz", "InputFuzz", "VirtioFuzz", "UsbFuzz", "NvmeFuzz", "TvmmFuzz", "GpuFuzz"]),
     .executableTarget(name: "tarwin-fuzz", dependencies: ["FuzzCore", "FuzzTargets"]),
     .testTarget(name: "FuzzCoreTests", dependencies: ["FuzzCore"], path: "tests/FuzzCoreTests"),
@@ -129,6 +141,9 @@ let package = Package(
     .testTarget(
       name: "SyscallEntryFuzzTests", dependencies: ["FuzzCore", "SyscallEntryFuzz"],
       path: "tests/SyscallEntryFuzzTests"),
+    .testTarget(
+      name: "MemoryFuzzTests", dependencies: ["FuzzCore", "MemoryFuzz"],
+      path: "tests/MemoryFuzzTests"),
     .testTarget(name: "NetFuzzTests", dependencies: ["FuzzCore", "NetFuzz"], path: "tests/NetFuzzTests"),
     .testTarget(name: "FileSystemFuzzTests", dependencies: ["FuzzCore", "FileSystemFuzz"],
       path: "tests/FileSystemFuzzTests"),

@@ -1445,13 +1445,11 @@ Appendix B defect is recorded: GP-067 was reused for a different
 decision after the central decision-table cut, and IM-037 to IM-042
 are absent centrally. Run here with `nice -n 10 swift test -j 2`:
 `KernelDirectSchedulerBridgeTests` (1 passed), `userTraceEnable`
-(3 passed) and `TcpReferenceReleaseTableTests` (7 passed). The filtered
-LibTessera clock run was still in progress when the round's text was
-written and is marked pending in its entries rather than counted as
-evidence. Not run:
-the kernel image, conformance guest, fuzz targets, recovery profile
-checker and every QEMU probe. Main stood at 12129 in this workspace
-when the round was written.
+(3 passed), `TcpReferenceReleaseTableTests` (7 passed) and the filtered
+LibTessera clock test `thePageAndTheKernelAgreeWhileTheTimeServiceMovesTheClock`
+(1 passed). Not run: the kernel image, conformance guest, fuzz targets,
+recovery profile checker and every QEMU probe. Main stood at 12129 in
+this workspace when the round was written.
 
 Line numbers
 are those of the sequence at which an entry was written. Method: every section of the specification
@@ -9283,8 +9281,8 @@ system-call table is LibTessera's (`tarwin-syscall`, see §10).
     administrative action" are therefore checked at the provider and
     by no caller. The guest image was not built or run here.
 
-- Folded at 12129 (LT-049, the change of 12055; read here, the filtered
-  LibTessera clock test still running at the end of the round), §17.1's
+- Folded at 12129 (LT-049, the change of 12055; read and filtered test run here,
+  `thePageAndTheKernelAgreeWhileTheTimeServiceMovesTheClock` passed), §17.1's
   last sentence. `Time.read(clock:page:)` now never falls back to the
   kernel for `Monotonic`, `Boottime` or `Realtime`: it reads the time
   page and throws `BadState` locally when the page cannot answer, while
