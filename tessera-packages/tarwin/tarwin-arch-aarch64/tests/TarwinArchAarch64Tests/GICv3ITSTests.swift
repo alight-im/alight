@@ -102,6 +102,167 @@ private func itsTyper(
   #expect(evidence(its: virtualITS | vmovp | vmapp, redistributor: virtualRD | rvpeid, distributor: 1 << 7 | 16) == nil)
 }
 
+private func directInjectionCapabilities(vpeBits: UInt8 = 16) -> ArmGICv41DirectInjectionCapabilities {
+  let virtualITS = UInt64(1) << 1
+  let vmapp = UInt64(1) << 40
+  let virtualRD = UInt64(1) << 1
+  let rvpeid = UInt64(1) << 7
+  let distributor = vpeBits == 16 ? UInt32(0) : UInt32(1 << 7 | UInt32(vpeBits - 1))
+  return ArmGICv41DirectInjectionCapabilities(
+    itsTyper: ArmGICITSTyper(rawValue: virtualITS | vmapp),
+    distributorTyper2: ArmGICDistributorTyper2(rawValue: distributor),
+    redistributorTyperIntersection: ArmGICRedistributorTyper(rawValue: virtualRD | rvpeid))!
+}
+
+@Test func gicv41VMAPPCommandsEncodeExactBytes() {
+  let map = armGICv41MapVPECommand(
+    vpe: 0x123, target: .physical(0x0802_0000), pendingTable: 0x0210_0000,
+    configurationTable: 0x0220_0000, tableBits: 16, doorbell: 8192,
+    allocate: true, pendingTableZeroed: true)
+  #expect(map != nil)
+  #expect(map?.word0 == 0x0000_0000_0220_0329)
+  #expect(map?.word1 == 0x0000_0123_0000_2000)
+  #expect(map?.word2 == 0x8000_0000_0802_0000)
+  #expect(map?.word3 == 0x0000_0000_0210_000f)
+
+  let shared = armGICv41MapVPECommand(
+    vpe: 0x123, target: .physical(0x0802_0000), pendingTable: 0x0210_0000,
+    configurationTable: 0x0220_0000, tableBits: 16, doorbell: 8192,
+    allocate: false, pendingTableZeroed: false)
+  #expect(shared?.word0 == 0x0000_0000_0220_0029)
+
+  // The final unmap sets the architectural deallocation transition bit;
+  // unmapping one ITS of several does not.
+  let finalUnmap = armGICv41UnmapVPECommand(vpe: 0x123, deallocate: true)
+  #expect(finalUnmap.word0 == 0x129)
+  #expect(finalUnmap.word1 == UInt64(0x123) << 32)
+  #expect(finalUnmap.word2 == 0)
+  let sharedUnmap = armGICv41UnmapVPECommand(vpe: 0x123, deallocate: false)
+  #expect(sharedUnmap.word0 == 0x29)
+
+  // Misaligned tables or targets, an impossible table width and a non-LPI
+  // doorbell never produce command bytes.
+  #expect(armGICv41MapVPECommand(
+    vpe: 1, target: .physical(0x0802_8000), pendingTable: 0x0210_0000,
+    configurationTable: 0x0220_0000, tableBits: 16, doorbell: 8192,
+    allocate: true, pendingTableZeroed: true) == nil)
+  #expect(armGICv41MapVPECommand(
+    vpe: 1, target: .physical(0x0802_0000), pendingTable: 0x0210_0000,
+    configurationTable: 0x0220_0000, tableBits: 13, doorbell: 8192,
+    allocate: true, pendingTableZeroed: true) == nil)
+  #expect(armGICv41MapVPECommand(
+    vpe: 1, target: .physical(0x0802_0000), pendingTable: 0x0210_0000,
+    configurationTable: 0x0220_0000, tableBits: 16, doorbell: 1023,
+    allocate: true, pendingTableZeroed: true) == nil)
+}
+
+@Test func gicv41VirtualRouteAndMovementCommandsEncodeExactBytes() {
+  let map = armGICv41MapVirtualInterruptCommand(
+    device: 0x42, event: 7, vpe: 0x123, virtualInterrupt: 8193)
+  #expect(map != nil)
+  #expect(map?.word0 == 0x2a | UInt64(0x42) << 32)
+  #expect(map?.word1 == UInt64(0x123) << 32 | 7)
+  #expect(map?.word2 == 0x0000_03ff_0000_2001)
+  #expect(map?.word3 == 0)
+  #expect(armGICv41MapVirtualInterruptCommand(
+    device: 0x42, event: 7, vpe: 0x123, virtualInterrupt: 1023) == nil)
+
+  let move = armGICv41MoveVirtualInterruptCommand(device: 0x42, event: 7, vpe: 0x124)
+  #expect(move.word0 == 0x21 | UInt64(0x42) << 32)
+  #expect(move.word1 == UInt64(0x124) << 32 | 7)
+  #expect(move.word2 == 0x0000_03ff_0000_0001)
+
+  let moveVPE = armGICv41MoveVPECommand(
+    vpe: 0x123, target: .physical(0x0804_0000), sequence: 9, itsList: 3,
+    doorbell: 8192)
+  #expect(moveVPE != nil)
+  #expect(moveVPE?.word0 == 0x22 | UInt64(9) << 32)
+  #expect(moveVPE?.word1 == UInt64(0x123) << 32 | 3)
+  #expect(moveVPE?.word2 == 0x8000_0000_0804_0000)
+  #expect(moveVPE?.word3 == 8192)
+  #expect(armGICv41MoveVPECommand(
+    vpe: 0x123, target: .physical(0x0804_8000), sequence: 9, itsList: 3,
+    doorbell: 8192) == nil)
+  #expect(armGICv41MoveVPECommand(
+    vpe: 0x123, target: .physical(0x0804_0000), sequence: 9, itsList: 3,
+    doorbell: 1023) == nil)
+
+  let sync = armGICv41SynchronizeCommand(vpe: 0x123)
+  #expect(sync.word0 == 0x25)
+  #expect(sync.word1 == UInt64(0x123) << 32)
+  let invall = armGICv41InvalidateAllCommand(vpe: 0x123)
+  #expect(invall.word0 == 0x2d)
+  #expect(invall.word1 == UInt64(0x123) << 32)
+}
+
+@Test func gicv41RegisterValuesAndWidthValidationAreExact() {
+  #expect(armGICv41InvalidateLPIRegisterValue(vpe: 0x123, virtualInterrupt: 8193)
+    == 0x8000_0123_0000_2001)
+  #expect(armGICv41InvalidateLPIRegisterValue(vpe: 0x123, virtualInterrupt: 8191) == nil)
+  #expect(armGICv41InvalidateAllRegisterValue(vpe: 0x123) == 0x8000_0123_0000_0000)
+
+  #expect(armGICv41VPEPendingBaseResidentValue(vpe: 0x123, group0: true, group1: true)
+    == 0x8c00_0000_0000_0123)
+  #expect(armGICv41VPEPendingBaseResidentValue(vpe: 0x123, group0: false, group1: true)
+    == 0x8400_0000_0000_0123)
+  #expect(armGICv41VPEPendingBaseNonResidentValue(requestDoorbell: true)
+    == UInt64(1) << 62)
+  #expect(armGICv41VPEPendingBaseNonResidentValue(requestDoorbell: false) == 0)
+  let state = armGICv41VPEPendingBaseReadbackState(UInt64(3) << 60)
+  #expect(state.dirty)
+  #expect(state.pendingLast)
+
+  let itsCaps = ArmGICITSCapabilities(typer: itsTyper())!
+  let narrowDirect = directInjectionCapabilities(vpeBits: 8)
+  #expect(ArmITSCommand.validatedMapVirtualPE(
+    vpe: 255, target: .physical(0x0802_0000), pendingTable: 0x0210_0000,
+    configurationTable: 0x0220_0000, tableBits: 16, doorbell: 8192,
+    allocate: true, pendingTableZeroed: true,
+    itsCapabilities: itsCaps, capabilities: narrowDirect) != nil)
+  #expect(ArmITSCommand.validatedMapVirtualPE(
+    vpe: 256, target: .physical(0x0802_0000), pendingTable: 0x0210_0000,
+    configurationTable: 0x0220_0000, tableBits: 16, doorbell: 8192,
+    allocate: true, pendingTableZeroed: true,
+    itsCapabilities: itsCaps, capabilities: narrowDirect) == nil)
+  // The target form is machine evidence, not a caller preference.
+  let processorCaps = ArmGICITSCapabilities(typer: itsTyper(pta: false))!
+  let processorMap = ArmITSCommand.validatedMapVirtualPE(
+    vpe: 255, target: .processorNumber(3), pendingTable: 0x0210_0000,
+    configurationTable: 0x0220_0000, tableBits: 16, doorbell: 8192,
+    allocate: true, pendingTableZeroed: true,
+    itsCapabilities: processorCaps, capabilities: narrowDirect)
+  #expect(processorMap != nil)
+  #expect(processorMap?.word2 == UInt64(1) << 63 | UInt64(3) << 16)
+  #expect(ArmITSCommand.validatedMapVirtualPE(
+    vpe: 255, target: .physical(0x0802_0000), pendingTable: 0x0210_0000,
+    configurationTable: 0x0220_0000, tableBits: 16, doorbell: 8192,
+    allocate: true, pendingTableZeroed: true,
+    itsCapabilities: processorCaps, capabilities: narrowDirect) == nil)
+  #expect(ArmITSCommand.validatedMapVirtualPE(
+    vpe: 255, target: .processorNumber(3), pendingTable: 0x0210_0000,
+    configurationTable: 0x0220_0000, tableBits: 16, doorbell: 8192,
+    allocate: true, pendingTableZeroed: true,
+    itsCapabilities: itsCaps, capabilities: narrowDirect) == nil)
+  #expect(ArmITSCommand.validatedMoveVirtualPE(
+    vpe: 255, target: .physical(0x0802_0000), sequence: 1, itsList: 0,
+    doorbell: 8192, itsCapabilities: processorCaps, capabilities: narrowDirect) == nil)
+
+  #expect(ArmITSCommand.validatedMapVirtualInterrupt(
+    device: 0x42, event: 7, vpe: 255, virtualInterrupt: 8193, tableBits: 16,
+    itsCapabilities: itsCaps, directCapabilities: narrowDirect) != nil)
+  #expect(ArmITSCommand.validatedMapVirtualInterrupt(
+    device: 0x42, event: 7, vpe: 256, virtualInterrupt: 8193, tableBits: 16,
+    itsCapabilities: itsCaps, directCapabilities: narrowDirect) == nil)
+  #expect(ArmITSCommand.validatedMapVirtualInterrupt(
+    device: 0x42, event: 7, vpe: 255, virtualInterrupt: 16_384, tableBits: 14,
+    itsCapabilities: itsCaps, directCapabilities: narrowDirect) == nil)
+  #expect(ArmITSCommand.validatedMoveVirtualInterrupt(
+    device: 0x42, event: 7, vpe: 256,
+    itsCapabilities: itsCaps, directCapabilities: narrowDirect) == nil)
+  #expect(ArmITSCommand.validatedVirtualSynchronize(vpe: 256, capabilities: narrowDirect) == nil)
+  #expect(ArmITSCommand.validatedInvalidateVirtualAll(vpe: 256, capabilities: narrowDirect) == nil)
+}
+
 @Test func itsMapCollectionEncodesExactPhysicalTarget() {
   let caps = ArmGICITSCapabilities(typer: itsTyper())!
   let command = ArmITSCommand.validatedMapCollection(

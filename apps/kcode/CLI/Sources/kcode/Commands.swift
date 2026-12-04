@@ -71,9 +71,13 @@ struct Clean: AsyncParsableCommand {
   @Option(help: "Directory holding Package.swift (default: the current directory).")
   var package: String = "."
 
+  @Option(help: "Build-products directory to clean (default: the package's per-package derived-data directory).")
+  var derivedData: String?
+
   func run() async throws {
     let driver = SwiftPMDriver()
     var request = BuildRequest(package: URL(fileURLWithPath: package))
+    request.derivedData = derivedData.map(URL.init(fileURLWithPath:))
     request.kiosAliasing = false
     try await driver.clean(request)
   }

@@ -23,7 +23,7 @@ extension ServerVolume {
     }
   }
 
-  private func error(_ error: ServerVolumeError, recursive: Bool = false) -> TrfsNamespaceError {
+  private func error(_ error: ServerVolumeError) -> TrfsNamespaceError {
     switch error {
     case .unmounted: return .staleMount
     case .damaged: return .damaged
@@ -40,8 +40,7 @@ extension ServerVolume {
       case .busy: return .busy
       case .exists: return .alreadyExists
       case .notDirectory: return .notDirectory
-      // The wire removes one name; it has no removal of a subtree.
-      case .notEmpty: return recursive ? .unsupported : .notEmpty
+      case .notEmpty: return .notEmpty
       }
     }
   }
@@ -166,9 +165,37 @@ extension ServerVolume {
     }
   }
 
+  /// Remove every entry of one directory, bottom up. The wire removes one
+  /// name at a time and names no stable directory snapshot, so the position
+  /// is not advanced after a successful removal: the next entry takes the
+  /// removed entry's place in the compact positional enumeration every
+  /// conforming server here uses. A server that instead leaves holes makes
+  /// the parent's removal answer `.notEmpty`; it never makes the kernel
+  /// claim success while entries remain. Depth is bounded because a broken
+  /// server could otherwise invent a directory cycle.
+  private mutating func removeTree(_ directory: UInt64, depth: Int) -> TrfsNamespaceError? {
+    guard depth < 64 else { return .damaged }
+    while true {
+      switch entry(of: directory, at: 0) {
+      case .failure(let failure): return error(failure)
+      case .success(nil): return nil
+      case .success(let found?):
+        if found.type == .directory {
+          guard depth + 1 < 64 else { return .damaged }
+          if let failure = removeTree(found.id, depth: depth + 1) { return failure }
+        }
+        let failure = found.withNameBytes {
+          remove(from: directory, name: UnsafeRawBufferPointer($0))
+        }
+        if let failure { return error(failure) }
+      }
+    }
+  }
+
   /// Remove a name (`TrfsNamespace.delete`); answers the node it led to.
-  /// The wire removes one name, so a directory that holds names is not
-  /// removed: `.notEmpty`, or `.unsupported` when a subtree was asked for.
+  /// A recursive removal empties a directory bottom up through the same
+  /// capability that authorized the operation, then removes its name. The
+  /// walk costs the subtree it removes, never unrelated volume history.
   public mutating func delete(
     directory: TrfsNodeCapability, name: UnsafeRawBufferPointer, recursive: Bool = false
   ) -> Result<UInt64, TrfsNamespaceError> {
@@ -185,8 +212,11 @@ extension ServerVolume {
     if gone.type == .directory, recursive, directory.rights & TrfsRights.traverse == 0 {
       return .failure(.accessDenied)
     }
+    if gone.type == .directory, recursive, let failure = removeTree(gone.node, depth: 1) {
+      return .failure(failure)
+    }
     if let failure = remove(from: directory.object, name: name) {
-      return .failure(error(failure, recursive: recursive))
+      return .failure(error(failure))
     }
     return .success(gone.node)
   }

@@ -514,12 +514,7 @@ private var taskISAs: [CallISA] { [.aarch64, .x64, .rv64] }
 }
 
 /// A killed job with no process in it can have none again, so it is
-/// terminated at once (Tarwin §11.5). `JobControlCalls` kills through
-/// `JobTree.kill(_:)`, which marks the empty job's one `TERMINATED`
-/// publication as made without telling anyone, so the kill that
-/// `KernelTaskContext.withJob` then makes with its observer finds nothing
-/// left to publish. Until that is fixed in the kernel the signal is a known
-/// issue; the expectation holds as written once it is.
+/// terminated at once (Tarwin §11.5).
 @Test func killingAnEmptyJobTerminatesIt() throws {
   let kernel = TaskKernel(rootLimits: TaskKernel.wide)
   let launcher = try #require(kernel.launch())
@@ -531,9 +526,7 @@ private var taskISAs: [CallISA] { [.aarch64, .x64, .rv64] }
   try tessera.jobKill(child)
 
   #expect(kernel.launch(in: child, of: launcher) == nil)
-  withKnownIssue("Job.kill of an empty job publishes no TERMINATED") {
-    #expect(tessera.hasTerminated(child))
-  }
+  #expect(tessera.hasTerminated(child))
 }
 
 @Test func killingAJobEndsEveryProcessBeneathIt() throws {

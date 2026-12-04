@@ -21,9 +21,22 @@ struct KiosClangModulesTests {
     /// Adds a conventional C target include tree to the package.
     @discardableResult
     func addIncludeTree(_ target: String, header: String? = nil) throws -> URL {
+      try addInterfaceTree(target, child: "include", header: header)
+    }
+
+    /// Adds a Swift target's non-conventional underlying interface tree.
+    @discardableResult
+    func addUnderlyingTree(_ target: String, header: String? = nil) throws -> URL {
+      try addInterfaceTree(target, child: "Underlying", header: header)
+    }
+
+    /// Adds the interface tree `child` of `target`, with its module map and
+    /// umbrella header.
+    @discardableResult
+    private func addInterfaceTree(_ target: String, child: String, header: String?) throws -> URL {
       let header = header ?? "\(target).h"
       let include = package.appending(
-        path: "Sources/\(target)/include", directoryHint: .isDirectory)
+        path: "Sources/\(target)/\(child)", directoryHint: .isDirectory)
       try FileManager.default.createDirectory(at: include, withIntermediateDirectories: true)
       try Data("""
         module \(target) {
@@ -70,6 +83,27 @@ struct KiosClangModulesTests {
       for: BuildRequest(package: fixture.package),
       kiosModules: KiosModuleSet(directories: [modules], modules: []))
     #expect(runCommand.arguments.contains("-fmodule-map-file=\(copiedMap.path)"))
+  }
+
+  @Test func installCopiesASwiftTargetsUnderlyingInterfaceTree() throws {
+    let fixture = try Fixture()
+    try fixture.addUnderlyingTree("KSecurity")
+
+    let modules = fixture.root.appending(path: "sdk/usr/lib/kios", directoryHint: .isDirectory)
+    try KiosClangModules.install(packages: [fixture.package], into: modules)
+
+    let copiedInclude = modules.appending(
+      path: "ClangModules/KSecurity/include", directoryHint: .isDirectory)
+    let copiedMap = copiedInclude.appending(path: "module.modulemap")
+    #expect(FileManager.default.fileExists(atPath: copiedMap.path))
+    #expect(FileManager.default.fileExists(
+      atPath: copiedInclude.appending(path: "KSecurity.h").path))
+
+    let command = try SwiftPMDriver(console: .quiet).buildCommand(
+      for: BuildRequest(package: fixture.package),
+      kiosModules: KiosModuleSet(directories: [modules], modules: []))
+    #expect(command.arguments.contains("-fmodule-map-file=\(copiedMap.path)"))
+    #expect(command.arguments.contains("-I\(copiedInclude.path)"))
   }
 
   @Test func reinstallRemovesClangModulesNoLongerInTheTree() throws {

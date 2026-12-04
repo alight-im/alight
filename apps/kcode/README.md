@@ -34,6 +34,13 @@ kcode deps|resolve|update            # swift package dependency passthroughs
 kcode doctor                         # report toolchain/SDK/kios/PATH resolution
 ```
 
+Build products do not go into the package's `.build`. Every package path
+gets a stable `<package-folder>-<path fingerprint>` directory under
+`$KCODE_DERIVED_DATA`, `$KCODE_HOME/DerivedData` or
+`~/.kcode/DerivedData`; build, test, run, dependency resolution and clean
+all use that same scratch directory. `--derived-data` (or xcodebuild's
+`-derivedDataPath`) chooses the scratch directory explicitly.
+
 ## Project config — kcode.klist
 
 A `kcode.klist` beside `Package.swift` sets project defaults a command
