@@ -261,4 +261,32 @@ final class LargeChannelReceiveTests: XCTestCase {
     XCTAssertEqual(harness.object(of: received[0]), 2)
     XCTAssertEqual(outputByte, 7)
   }
+
+  func testClosingTheReceiverReleasesAnUnreadCopyOnWriteCaptureExactlyOnce() {
+    let harness = LargeChannelHarness()
+    let transfers = SnapshotTransfers(state: harness.snapshotState)
+    var writer = ChannelWriteCalls(
+      space: harness, memory: LargeChannelHarness.Memory(),
+      lifecycle: LargeChannelHarness.Lifecycle(), transfers: transfers)
+    let channel = harness.handle(0)
+    let source = UnsafeMutableRawBufferPointer.allocate(byteCount: 16 * 1024, alignment: 4096)
+    defer { source.deallocate() }
+    for index in source.indices { source[index] = UInt8(index % 253) }
+    let noHandles = [UInt64]()
+    let writeResult = noHandles.withUnsafeBufferPointer { handles in
+      [
+        channel, address(of: source.baseAddress), UInt64(source.count),
+        address(of: handles.baseAddress), 0,
+      ].withUnsafeBufferPointer { writer.invoke(number: TarwinCall.channelWrite, words: $0) }
+    }
+    XCTAssertEqual(writeResult.status, 0)
+    XCTAssertEqual(harness.snapshotState.captures.count, 1)
+
+    var closing = SnapshotTransfers(state: harness.snapshotState)
+    harness.pair.close(
+      .b, transfers: &closing, retire: { _ in }, notify: { _ in })
+
+    XCTAssertEqual(harness.snapshotState.released.count, 1)
+    XCTAssertTrue(harness.snapshotState.snapshots.isEmpty)
+  }
 }

@@ -68,13 +68,13 @@ logic is the `Tarboot` library; this folder holds what makes it a program.
   may also publish a flattened device tree. When it does and the measured
   boot set carries overlays, the application merges them into a loader-owned
   copy before kernel installation and hands that copy over; when firmware
-  publishes no tree, overlays remain inert signed payload (decision BO-095).
+  publishes no tree, overlays remain inert signed payload (decision BO-098).
 - `qemu/boot.sh <work directory>`: packs and signs a complete section 6.3
   boot set and boots it through the unchanged application, behind the
   stand-in with Secure Boot enforcing, to the test kernel of
   `../soc/qemu/kernel` (which builds for x64 as well; decision BO-093).
   The stand-in also publishes a minimal supplemental device tree, so the
-  kernel's overlay check is the UEFI merge of BO-095 rather than a raw-path
+  kernel's overlay check is the UEFI merge of BO-098 rather than a raw-path
   artifact. Passes when two boots reach `BOOT-TEST PASS` at different
   placements and a third, with developer mode set in the protected
   slot object, reports and measures it and leaves it set (decision BO-077).

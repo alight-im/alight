@@ -405,13 +405,10 @@ private func failure<T>(
     var handles = [Handle](repeating: .invalid, count: size0.handles)
     try bytes.withUnsafeMutableBytes { raw in
       try handles.withUnsafeMutableBufferPointer { handles in
-        let got = try tessera.channelRead(bootstrap, bytes: raw, handles: handles)
-        #expect(got.bytes == size && got.handles == 2)
-        let startup = try StartupMessage(
-          bytes: UnsafeRawBufferPointer(raw), handles: UnsafeBufferPointer(handles))
+        let startup = try tessera.startupMessage(bootstrap, bytes: raw, handles: handles)
+        #expect(startup.entryCount == 2)
         #expect(startup.flags == .isMainProcess)
         #expect(startup.appId == 0xA11C_E000 && startup.processId == 42 && startup.jobId == 7)
-        #expect(startup.entryCount == 2)
         let job = try #require(startup.handle(.job))
         let system = try #require(startup.handle(.system))
         #expect(kernel.resolve(job)?.object == 2)

@@ -113,6 +113,13 @@ final class MemoryKernel: MemoryCallContext {
     return written ? bytes.withUnsafeBytes { MemoryInfo(wire: $0) } : nil
   }
 
+  /// The same record as the object owner writes it for the generic
+  /// `Object.info` call of the process-facing helpers.
+  func writeInfo(_ handle: Handle, into output: UnsafeMutableBufferPointer<UInt8>) -> Bool {
+    guard koid(handle) != 0 else { return false }
+    return memory.writeMemoryInfo(koid(handle), into: output)
+  }
+
   func pinCaller(_ visit: (HandleReadView) -> PinResult) -> PinResult {
     visit(table.pointee.reader)
   }
@@ -172,6 +179,25 @@ struct MemoryGate: NativeGate {
 
   mutating func enter(number: UInt64, registers: CallRegisters) -> CallResult {
     kernel.entries += 1
+    // The process-facing startup helpers read a Memory object's size through
+    // the generic Object.info call. In the kernel composition that call is
+    // answered by the object owner; here the memory composition is that owner.
+    if number == TarwinCall.objectInfo {
+      guard registers.a1 == UInt64(MemoryInfo.topic), registers.a2 == 1 else {
+        return CallResult(status: 10 | 1 << 32)
+      }
+      var record = [UInt8](repeating: 0, count: MemoryInfo.byteCount)
+      let written = record.withUnsafeMutableBufferPointer {
+        kernel.writeInfo(Handle(raw: registers.a0), into: $0)
+      }
+      guard written else { return CallResult(status: 2 | 1 << 32) }
+      guard registers.a4 >= UInt64(MemoryInfo.byteCount) else {
+        return CallResult(status: 7 | 1 << 32, detail: UInt64(MemoryInfo.byteCount))
+      }
+      let copied = record.withUnsafeBytes { kernel.copyOut(address: registers.a3, from: $0) }
+      guard copied else { return CallResult(status: 1 | 1 << 32) }
+      return CallResult(first: UInt64(MemoryInfo.byteCount))
+    }
     var provider = MemorySyncCalls(kernel)
     var scratch = [UInt64](repeating: 0, count: 16)
     let outcome = scratch.withUnsafeMutableBufferPointer { scratch in
@@ -198,6 +224,48 @@ private func failure<T>(
     Issue.record("not a Tessera error: \(error)", sourceLocation: sourceLocation)
   }
   return nil
+}
+
+/// A startup message in stable storage, so the borrowing view is valid for
+/// the whole test that uses it.
+private final class StartupFixture {
+  let bytes: UnsafeMutableRawBufferPointer
+  let handles: UnsafeMutableBufferPointer<Handle>
+  let startup: StartupMessage
+
+  init(entries: [(StartupTag, Handle)]) throws {
+    let byteStorage = UnsafeMutableRawBufferPointer.allocate(
+      byteCount: StartupMessage.headerByteCount + entries.count * 8, alignment: 8)
+    let handleStorage = UnsafeMutableBufferPointer<Handle>.allocate(capacity: entries.count)
+    do {
+      for index in 0..<byteStorage.count { byteStorage[index] = 0 }
+      Wire.put(StartupMessage.magic, byteStorage, 0)
+      Wire.put(StartupMessage.version, byteStorage, 4)
+      Wire.put(UInt32(entries.count), byteStorage, 8)
+      handleStorage.initialize(repeating: .invalid)
+      for index in entries.indices {
+        let at = StartupMessage.headerByteCount + index * 8
+        Wire.put(entries[index].0.rawValue, byteStorage, at)
+        Wire.put(UInt32(index), byteStorage, at + 4)
+        handleStorage[index] = entries[index].1
+      }
+      let parsed = try StartupMessage(
+        bytes: UnsafeRawBufferPointer(byteStorage),
+        handles: UnsafeBufferPointer(handleStorage))
+      bytes = byteStorage
+      handles = handleStorage
+      startup = parsed
+    } catch {
+      byteStorage.deallocate()
+      handleStorage.deallocate()
+      throw error
+    }
+  }
+
+  deinit {
+    bytes.deallocate()
+    handles.deallocate()
+  }
 }
 
 @Test func memoryObjectsKeepWhatIsWrittenThroughTheKernel() throws {
@@ -385,6 +453,100 @@ private func failure<T>(
     #expect(arguments == ["tool", "--verbose", "input.txt"])
     #expect(info.url == nil && info.intent == nil && info.workingDirectoryHint == nil)
     #expect(info.locale.isEmpty)
+  }
+}
+
+@Test func processArgumentsReadsTheStartupLaunchMemoryThroughTheKernel() throws {
+  for isa in everyISA {
+    let kernel = MemoryKernel()
+    var tessera = kernel.tessera(isa: isa)
+    var memory = Handle.invalid
+    let tool = bytes("tool")
+    let verbose = bytes("--verbose")
+    tool.withUnsafeBytes { toolRaw in
+      verbose.withUnsafeBytes { verboseRaw in
+        let list = [UnsafeRawBufferPointer(toolRaw), UnsafeRawBufferPointer(verboseRaw)]
+        list.withUnsafeBufferPointer { arguments in
+          memory = try! tessera.launchInfoCreate(reason: .helper, arguments: arguments)
+        }
+      }
+    }
+    let fixture = try StartupFixture(entries: [(.launch, memory)])
+    var scratch = [UInt8](repeating: 0, count: Int(LaunchInfo.maximumEncodedBytes))
+    try scratch.withUnsafeMutableBytes { raw in
+      let arguments = try tessera.processArguments(startup: fixture.startup, bytes: raw)
+      #expect(arguments.count == 2)
+      #expect(arguments.launch.reason == LaunchInfo.Reason.helper.rawValue)
+      var seen: [String] = []
+      arguments.forEachArgument { seen.append(string($0)) }
+      #expect(seen == ["tool", "--verbose"])
+    }
+    var short = [UInt8](repeating: 0, count: 128)
+    try short.withUnsafeMutableBytes { raw in
+      let refused = failure { try tessera.processArguments(startup: fixture.startup, bytes: raw) }
+      #expect(refused?.code == .bufferTooSmall)
+      #expect(refused?.detail == LaunchInfo.maximumEncodedBytes)
+    }
+
+    // LaunchInfo is optional in a launch. Without the startup entry the
+    // answer is the empty vector, locally, with no memory call.
+    let emptyFixture = try StartupFixture(entries: [])
+    let entries = kernel.entries
+    var emptyScratch = [UInt8](repeating: 1, count: 48)
+    try emptyScratch.withUnsafeMutableBytes { raw in
+      let arguments = try tessera.processArguments(startup: emptyFixture.startup, bytes: raw)
+      #expect(arguments.count == 0)
+      #expect(arguments.launch.reason == LaunchInfo.Reason.cold.rawValue)
+    }
+    #expect(kernel.entries == entries)
+  }
+}
+
+@Test func entitlementSetReadsTheStartupMemoryThroughTheKernel() throws {
+  for isa in everyISA {
+    let kernel = MemoryKernel()
+    var tessera = kernel.tessera(isa: isa)
+    let memory = try tessera.memoryCreate(size: pageSize)
+
+    // Encode the bare section 11.6 body through the wire encoder, dropping
+    // only the message header it does not have.
+    var message = [UInt8](repeating: 0, count: 1024)
+    let bodyLength = try message.withUnsafeMutableBytes { raw -> Int in
+      var encoder = MessageEncoder(bytes: raw, header: MessageHeader(ordinal: 0, version: 0))
+      encoder.beginVector(count: 2)
+      bytes("tessera.network.client").withUnsafeBytes { encoder.put(bytes: $0) }
+      encoder.putPresence(true)
+      bytes("outbound").withUnsafeBytes { encoder.put(bytes: $0) }
+      bytes("tessera.power.wakelock").withUnsafeBytes { encoder.put(bytes: $0) }
+      encoder.putPresence(false)
+      return try encoder.finish() - MessageHeader.byteCount
+    }
+    let body = Array(message[MessageHeader.byteCount..<MessageHeader.byteCount + bodyLength])
+    try body.withUnsafeBytes { try tessera.memoryWrite(memory, offset: 0, in: $0) }
+
+    let fixture = try StartupFixture(entries: [(.entitlements, memory)])
+    var scratch = [UInt8](repeating: 0, count: Int(pageSize))
+    var offsets = [UInt32](repeating: 0, count: 4)
+    try scratch.withUnsafeMutableBytes { raw in
+      try offsets.withUnsafeMutableBufferPointer { offsets in
+        let set = try tessera.entitlementSet(
+          startup: fixture.startup, bytes: raw, offsets: offsets)
+        #expect(bytes("tessera.network.client").withUnsafeBytes { set.contains($0) })
+        #expect(bytes("tessera.power.wakelock").withUnsafeBytes { set.contains($0) })
+        #expect(!bytes("tessera.power.wake").withUnsafeBytes { set.contains($0) })
+        #expect(
+          bytes("tessera.network.client").withUnsafeBytes { set.value($0) }.map(string) == "outbound")
+      }
+    }
+    var short = [UInt8](repeating: 0, count: 16)
+    try short.withUnsafeMutableBytes { raw in
+      try offsets.withUnsafeMutableBufferPointer { offsets in
+        let refused = failure {
+          try tessera.entitlementSet(startup: fixture.startup, bytes: raw, offsets: offsets)
+        }
+        #expect(refused?.code == .bufferTooSmall && refused?.detail == pageSize)
+      }
+    }
   }
 }
 

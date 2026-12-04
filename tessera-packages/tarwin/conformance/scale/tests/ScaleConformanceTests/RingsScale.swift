@@ -130,7 +130,7 @@ private func sequenceOf(_ record: RingRecord) -> UInt64 {
 @Test func ringPopulationBoundariesAreExactAcrossTheSpecRange() {
   // Every power-of-two ring size in the §32 range fills to exactly its own
   // population: small rings are not overcounted and large ones not cut short.
-  for count: UInt32 in [64, 128, 4096] {
+  for count: UInt32 in [64, 128, 256, 512, 1_024, 2_048, 4_096, 8_192, 16_384, 32_768, 65_536] {
     let memory = RingMemory(count: count)
     guard var producer = RingEndpoint(fresh: memory.view, completion: false, producer: true),
       var consumer = RingEndpoint(fresh: memory.view, completion: false, producer: false)

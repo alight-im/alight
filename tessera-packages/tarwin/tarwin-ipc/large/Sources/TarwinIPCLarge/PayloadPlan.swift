@@ -31,18 +31,96 @@ public func largeMessagePayloadPath(
   return .channelCopyOnWrite
 }
 
-/// Number of memory-object pages needed to hold an oversized payload, or
-/// nil when the page geometry or byte count cannot be represented. The last
-/// page is partially used when the count is not page-aligned; Memory object
-/// sizes are page-granular, so no byte is split across objects.
+/// The largest Memory object Tarwin admits (section 32). An oversized
+/// payload is carried by one Memory handle; a payload whose bytes cannot fit
+/// in one object therefore has no raw large-message representation.
+public var largeMessageMemoryObjectByteLimit: UInt64 { 1 << 46 }
+
+/// Number of memory-object pages needed to hold a payload, or nil when the
+/// page geometry or byte count cannot be represented in one Memory object.
+/// The last page is partially used when the count is not page-aligned;
+/// Memory object sizes are page-granular, so no byte is split across objects.
 public func largeMessageMemoryObjectPages(byteCount: UInt64, pageSize: UInt64) -> Int? {
   guard byteCount != 0, pageSize != 0, pageSize & (pageSize - 1) == 0,
     pageSize <= UInt64(Int.max)
   else { return nil }
   let whole = byteCount / pageSize
   let pages = whole + (byteCount % pageSize == 0 ? 0 : 1)
-  guard pages <= UInt64(Int.max) else { return nil }
+  guard pages <= UInt64(Int.max), pages <= UInt64.max / pageSize else { return nil }
+  let objectBytes = pages * pageSize
+  guard objectBytes <= largeMessageMemoryObjectByteLimit else { return nil }
   return Int(pages)
+}
+
+/// The exact geometry of the one Memory object that carries an oversized
+/// payload. The payload occupies bytes `[0, byteCount)` of the object; the
+/// rest of the final page is object slack, never part of the payload.
+public struct LargeMessageMemoryObjectPlan: Equatable, Sendable {
+  public let byteCount: UInt64
+  public let pageSize: UInt64
+  public let pageCount: Int
+  public let objectBytes: UInt64
+  /// Payload bytes used in the final page. This is `pageSize` when the
+  /// payload ends exactly on a page boundary.
+  public let finalPageBytes: UInt64
+  /// Bytes of the object after the payload. They exist because object sizes
+  /// are page-granular; they are not evidence of more payload bytes.
+  public var slackBytes: UInt64 { objectBytes - byteCount }
+}
+
+/// Plan the Memory-object representation of a payload larger than one
+/// channel message. Nil means this is not an oversized payload, the geometry
+/// is invalid, or no single Memory object of Tarwin's size limit can carry it.
+/// The function performs fixed arithmetic only: its cost does not grow with
+/// the payload.
+public func largeMessageMemoryObjectPlan(
+  byteCount: UInt64, pageSize: UInt64
+) -> LargeMessageMemoryObjectPlan? {
+  guard byteCount > 65_536,
+    let pages = largeMessageMemoryObjectPages(byteCount: byteCount, pageSize: pageSize)
+  else { return nil }
+  let objectBytes = UInt64(pages) * pageSize
+  let remainder = byteCount % pageSize
+  return LargeMessageMemoryObjectPlan(
+    byteCount: byteCount, pageSize: pageSize, pageCount: pages,
+    objectBytes: objectBytes, finalPageBytes: remainder == 0 ? pageSize : remainder)
+}
+
+/// The complete transport decision for one byte string. Unlike
+/// `LargeMessagePayloadPath`, this carries the exact capture or object
+/// geometry and distinguishes an oversized payload that no single Memory
+/// object can represent.
+public enum LargeMessageWritePlan: Equatable, Sendable {
+  /// Copy the bytes once into the bounded channel queue.
+  case channelCopy(byteCount: Int)
+  /// Transfer the bytes copy-on-write. `capturePages` is the page-granular
+  /// snapshot extent; the final page may be partial in the message.
+  case channelCopyOnWrite(byteCount: Int, capturePages: Int)
+  /// Carry the bytes in one Memory object passed as a message handle.
+  case memoryObject(LargeMessageMemoryObjectPlan)
+  /// The payload is oversized but exceeds what the one Memory-object
+  /// representation admitted by Tarwin can hold.
+  case unrepresentable
+}
+
+/// Choose and size the transport of `byteCount` bytes at user `address`.
+/// At exactly the channel limit the channel byte path is still legal. Above
+/// it, no byte prefix enters the channel as the payload: the representation
+/// is the Memory-object handle, or the payload is unrepresentable.
+public func largeMessageWritePlan(
+  address: UInt64, byteCount: UInt64, pageSize: UInt64
+) -> LargeMessageWritePlan {
+  guard byteCount <= 65_536 else {
+    guard let plan = largeMessageMemoryObjectPlan(byteCount: byteCount, pageSize: pageSize)
+    else { return .unrepresentable }
+    return .memoryObject(plan)
+  }
+  let bytes = Int(byteCount)
+  guard byteCount >= 16 * 1024, pageSize != 0, pageSize & (pageSize - 1) == 0,
+    address != 0, address & (pageSize - 1) == 0,
+    let pages = largeMessageMemoryObjectPages(byteCount: byteCount, pageSize: pageSize)
+  else { return .channelCopy(byteCount: bytes) }
+  return .channelCopyOnWrite(byteCount: bytes, capturePages: pages)
 }
 
 /// Whether one Memory-object payload handle can be carried in a channel

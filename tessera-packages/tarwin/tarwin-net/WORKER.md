@@ -267,12 +267,22 @@ dirty endpoints after the pass settles. The endpoint-table benchmark now
 runs with a signal sink installed, so quiet-pass cost is proven
 independent of unrelated endpoint count.
 
-REMAINING:
-- tarwind/kernel registration of the provider against real process
-  execution, handle tables and port rings — integration outside
-  tarwin-net. Everything the registration needs is now composed:
-  the provider seam, the signal sink, the cancellation surface and
-  the pass loop are the complete integration surface.
+REMAINING (updated at sequence 15502 — the two items below were the last
+open pieces of their kind and both landed since this note was first
+written):
+
+- ~~tarwind/kernel registration~~ LANDED: `CallContext` in tarwin-hosted's
+  TarwindKernel is an `EndpointCallContext` (EndpointRegistration.swift),
+  `KernelCalls` composes `EndpointSyncCalls`, the kernel run loop drives
+  `networkWorker.runPass` with loopback reinjection, the signal sink
+  notifies object headers, and endpoint destruction reaches
+  `networkWorker.destroyEndpoint`.
+- ~~stream zero-copy~~ LANDED: `sendStreamReferenced` /
+  `withdrawStreamSource` / `publishReferencedStream` keep retransmission-aware
+  pinned payload (flights can hold `TcpReference` ranges; withdrawal copies
+  what the stream still needs and resets when the memory cannot be read).
+
+The lane's remaining program is the kernel-profile conversion below.
 
 ## Kernel registration survey (sequence 706)
 
@@ -303,3 +313,79 @@ Linux cairnd (empty root even after daemon restart). Reading via `cairn cat`
 works; writing kernel-side files requires a workspace that can fetch
 `tessera-packages/tessera/build` — needs host/orchestrator attention or a
 working mount.
+
+## Kernel-profile conversion program (sequence 15502)
+
+The lane's remaining implementation work: `conformance/check-embedded.sh`
+compiles the whole module, so until every file converts, tarwin-net is not
+in the kernel image. Everything else — wire protocols, endpoint surface,
+zero-copy, policy, tunnels, filters, driver bridges — is implemented. The
+conversion is this program, in this order; each step is one changeset with
+`check-kernel-profile.sh` naming the converted file.
+
+### Step 1: TcpConnection (the keystone, already shape-clean)
+
+`TcpConnection.swift` passes the shape grep today; it is blocked only by
+its storage reaching the growing wrappers in LegacyArrayForms. Facts that
+make fixed-capacity conversion exact rather than a regression:
+
+- **Output/flight byte storage is already bounded by the send budget.**
+  Write admission enforces `output.count + deferred + committedPayload ≤
+  sendBufferLimit`, and flights partition committed sequence space exactly,
+  so the output ring's owned bytes plus the flight ring's owned bytes never
+  exceed `sendBufferLimit`. Sizing each ring's byte storage at the
+  connection's send budget is exact in the worst case and wasteful by at
+  most one budget in sum; a single shared byte arena of `sendBufferLimit`
+  words for both rings is the tight form, but separate fixed rings are the
+  smaller diff and the arena is a later refinement.
+- **Reference records need a cap, with copy fallback.** Today the hosted
+  rings grow reference records without bound. Worst-case references are
+  one per payload byte (one-byte pins), which is not a usable bound. The
+  conversion fixes a per-connection reference capacity (32 records) and
+  any zero-copy write or retransmission that cannot record its reference
+  takes the already-implemented copy path — pinned sends already fall back
+  when pinning fails, so this is the same honest shape, never new behavior.
+- **Receive storage is already fixed**: `TcpReceiveWindow` allocates the
+  ring once at creation (`capacity` = receiveBytes) with `maxGaps` = 16 run
+  words. The conversion is only a move of ownership, no semantic change.
+- **`TcpSegmentScratch` grows but needs only the maximum emission size**:
+  one full-size segment (link MTU + headers + maximum TCP option space).
+  A fixed scratch of that size is exact; emission never exceeds it because
+  `writeSegment` clips to MSS and the option space is bounded.
+- **SYN/FIN control units and `deferred` are already inline.**
+
+Design: connection storage becomes one owner-supplied slab whose layout
+derives from (sendBudget, receiveBytes) at creation: receive ring bytes +
+16 run words, output ring bytes + record words, flight ring bytes + record
+words, scratch bytes, reference-hold words. `TcpConnection` becomes a view
+over that slab beside its existing inline state; `ConnectionTable` slots
+carry slabs sized by a uniform per-connection budget the table is created
+with (composition decision: the kernel sizes the connection table once,
+per-slot memory is uniform — a connection whose creation parameters exceed
+the slot budget is refused at connect/listen-promote time, which the worker
+already knows how to refuse).
+
+Conversion order inside the file, each step compile-verified against the
+kernel-profile list plus its forms:
+1. `rx`: TcpReceiveWindow → TcpReassembly over slab bytes/runs.
+2. `output`: TcpOutputQueue → TcpOutputRing over slab.
+3. `flights`: TcpFlightQueue → TcpFlightRing over slab.
+4. `referenceHolds`: → TcpReferenceHolds over slab words.
+5. `segmentRoom`: fixed inline scratch.
+6. Array-form emission/input adapters in LegacyArrayForms stay hosted —
+   the kernel profile speaks `TcpEmission`/`TcpArrival` directly, which
+   the file already does internally.
+
+### Step 2: the pump and worker object graph
+
+NetPump (2846 lines), NetWorker (3440), TcpListener/UdpMailbox/
+TcpService/MpPipe hosted forms: same treatment, table forms first
+(most already exist: AcceptQueue, MessageRing, DatagramEgress,
+MpMappingRing…). Endpoint syscall providers (EndpointCalls 1778 lines)
+convert last: their copyIn/copyOut surface is inherently span-based in
+the kernel (NET-096 direction), the hosted array adapters remain hosted.
+
+### Step 3: retire LegacyArrayForms
+
+When no converted consumer reaches it, the file shrinks to the hosted
+test bridge only. `conformance/check-embedded.sh` passing is the end.

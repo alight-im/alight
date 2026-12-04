@@ -91,8 +91,8 @@ public func inspectCanonicalProbeAttachWire(
   _ wire: UnsafeRawBufferPointer,
   architecture: ProbeArchitecture, hardening: UInt64, train: ProbeTrainVersion
 ) -> CanonicalProbeImageInspection {
-  guard let parts = unsafe splitProbeAttachWire(wire) else { return .malformedImage }
-  return inspectCanonicalProbeImage(
+  guard let parts = splitProbeAttachWire(wire) else { return .malformedImage }
+  return unsafe inspectCanonicalProbeImage(
     length: UInt64(parts.image.count), architecture: architecture,
     hardening: hardening, train: train,
     read: { unsafe parts.image[Int($0)] })

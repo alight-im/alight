@@ -27,6 +27,11 @@ public struct VirtFaultTransactionRecord {
   /// translation. A backing operation already admitted still finishes its
   /// object/backing handoff exactly, but the result never reaches publication.
   fileprivate var cancelRequested = false
+  /// True only after the caller owns the backing operation asynchronously.
+  /// Until then cancellation can still withdraw the offered operation without
+  /// needing a completion. This separates "restore step returned" from
+  /// "storage operation is in flight".
+  fileprivate var backingStarted = false
   fileprivate var mutation: VirtBackingMutation? = nil
   /// Reverse-index capacity owned by this transaction while the translation
   /// owner is publishing. It is not a live relation until backing admission
@@ -286,6 +291,20 @@ public struct VirtFaultDirector: ~Copyable {
     return VirtBackingAdvance(step: .terminal(terminal), handoff: nil)
   }
 
+  /// Mark that the caller has started the offered backing operation. The
+  /// caller makes this transition in the same serialization as `cancelFaults`:
+  /// either cancellation wins and the operation must never start, or start wins
+  /// and the operation owes a completion whose backing handoff is exact.
+  public borrowing func backingOperationStarted(
+    _ handle: VirtFaultTransactionHandle
+  ) -> Bool {
+    guard valid(handle), transactions[handle.slot].state == .awaitingBacking,
+      !transactions[handle.slot].cancelRequested
+    else { return false }
+    transactions[handle.slot].backingStarted = true
+    return true
+  }
+
   /// Record the result of the backing operation. The result's lease shape is
   /// checked against the operation: a private copy cannot silently retain a
   /// file lease, and a shared-file write cannot publish while still holding a
@@ -295,7 +314,9 @@ public struct VirtFaultDirector: ~Copyable {
     _ handle: VirtFaultTransactionHandle, completion: VirtBackingCompletion,
     mappingEpoch: UInt64
   ) -> VirtBackingAdvance {
-    guard valid(handle), transactions[handle.slot].state == .awaitingBacking else {
+    guard valid(handle), transactions[handle.slot].state == .awaitingBacking,
+      transactions[handle.slot].backingStarted
+    else {
       return VirtBackingAdvance(step: .terminal(.tablesRefused), handoff: nil)
     }
     let slot = handle.slot
@@ -548,17 +569,24 @@ public struct VirtFaultDirector: ~Copyable {
 
 
   /// Cancel every in-flight fault of one consumer that has not already entered
-  /// its publication critical section. Cancellation never rolls back a backing
-  /// operation halfway: if that operation later completes, its mutation handoff
-  /// is still completed and returned, but no translation is published. The
+  /// its publication critical section. An operation not yet marked started is
+  /// withdrawn entirely (its handoff transfer is cancelled); one already
+  /// started finishes its backing handoff but never publishes. The
   /// caller uses this during address-space or device-binding teardown before
   /// dropping the consumer's live translations with `dropConsumer`.
   public borrowing func cancelFaults(consumer: VirtConsumer) -> Int {
     var count = 0
     for slot in transactions.indices {
-      if transactions[slot].active, transactions[slot].request.consumer == consumer,
+      guard transactions[slot].active, transactions[slot].request.consumer == consumer,
         transactions[slot].state != .awaitingPublication
-      {
+      else { continue }
+      if transactions[slot].state == .awaitingBacking && !transactions[slot].backingStarted {
+        if let mutation = transactions[slot].mutation {
+          _ = handoffs.cancelTransfer(transactions[slot].backing.identity, mutation: mutation)
+        }
+        count += 1
+        releaseTransaction(slot)
+      } else {
         if !transactions[slot].cancelRequested { count += 1 }
         transactions[slot].cancelRequested = true
       }

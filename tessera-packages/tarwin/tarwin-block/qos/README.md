@@ -51,9 +51,12 @@ the one place the class is chosen:
 - `BlockQosSubmission.issued` and `.stamped` finish that chain at the
   scheduler: resolving the class and enqueueing the resolved command are
   one operation, so an integration cannot stamp one command and submit
-  another. The threadless cases are explicit at the same boundary: kernel
-  work keeps the volume link's class, while an unauthenticated threadless
-  client boundary enqueues no command at all.
+  another. The port-boundary overload of `.stamped` submits through
+  `PortBlockQueue`, so exactly the stamped command receives both the
+  scheduler slot and its completion-port reservation. The threadless cases
+  are explicit at the same boundary: kernel work keeps the volume link's
+  class, while an unauthenticated threadless client boundary enqueues no
+  command and reserves no port credit.
 - `blockClassIsForeground`, `blockClassIsLow` and
   `blockClassIsBandwidthShared` are the section's class partitions in code:
   UserInitiated and above bypass, Utility and Background are the bypassed
@@ -68,10 +71,11 @@ is a function of the machine's state at the moment of submission.
 
 ## Boundary
 
-The package depends on `tarwin-block` for the class mapping and wire
-enums, and on nothing else. The kernel composition implements
-`BlockQosThreading` over its scheduler and job tree; the protocol accepts
-move-only adapters because that implementation usually lives inside the
-machine's lock hierarchy. The scheduler, the job objects and the port
-boundary are none of them dependencies of this package, exactly as the
-scheduler's events carry no probe dependency.
+The package depends on `tarwin-block` for the queue types, class mapping
+and wire enums, and on `TarwinIoCompletion` for the completion-port
+protocol the port boundary already defines. It does not depend on the
+kernel's thread scheduler, job objects or a concrete port implementation:
+the composition implements `BlockQosThreading` over its scheduler and job
+tree and supplies the `IoPorts` implementation it already serializes. Both
+protocols accept move-only adapters because those implementations usually
+live inside the machine's lock hierarchy.

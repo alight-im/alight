@@ -93,6 +93,7 @@ final class VirtFaultDirectorTests: XCTestCase {
       else { return XCTFail("drained revocation must admit the private copy") }
 
       let copiedID = VirtBackingIdentity(object: 71, page: 2, backing: 81002)
+      XCTAssertTrue(director.backingOperationStarted(transaction))
       let advanced = director.finishBacking(
         transaction, completion: .resolvedWithoutLease(copiedID, tags: false), mappingEpoch: 1)
       XCTAssertEqual(advanced.handoff?.identity, backingID)
@@ -137,6 +138,7 @@ final class VirtFaultDirectorTests: XCTestCase {
         transaction, complete: true)
       else { return XCTFail("writable revocation must admit the lease upgrade") }
       let writableLease = VirtPagerLease(token: 44, physical: 0x6000, write: true)
+      XCTAssertTrue(director.backingOperationStarted(transaction))
       let advanced = director.finishBacking(
         transaction, completion: .resolvedWithLease(backingID, writableLease, tags: false), mappingEpoch: 1)
       XCTAssertNil(advanced.handoff?.lease)
@@ -181,6 +183,7 @@ final class VirtFaultDirectorTests: XCTestCase {
       guard case .transaction(let transaction, .restoreBacking(.none, backingID)) = director.begin(
         request(access: .read), lookup: mapping(kind: .resident, exclusive: true))
       else { return XCTFail("resident read must go directly to backing") }
+      XCTAssertTrue(director.backingOperationStarted(transaction))
       let advanced = director.finishBacking(transaction, completion: .resolvedUnchanged, mappingEpoch: 1)
       guard case .terminal(.configurationExhausted) = advanced.step else {
         return XCTFail("an unrepresentable translation must not reach publication")
@@ -201,6 +204,7 @@ final class VirtFaultDirectorTests: XCTestCase {
       XCTAssertEqual(director.completeRevokedTranslation(share), .ready)
       _ = director.finishRevocation(transaction, complete: true)
 
+      XCTAssertTrue(director.backingOperationStarted(transaction))
       let advanced = director.finishBacking(
         transaction, completion: .resolvedWithoutLease(backingID, tags: false), mappingEpoch: 1)
       guard case .terminal(.exception(let exception)) = advanced.step else {
@@ -222,6 +226,7 @@ final class VirtFaultDirectorTests: XCTestCase {
       XCTAssertEqual(director.completeRevokedTranslation(share), .ready)
       _ = director.finishRevocation(transaction, complete: true)
       let copiedID = VirtBackingIdentity(object: 71, page: 2, backing: 83002)
+      XCTAssertTrue(director.backingOperationStarted(transaction))
       let advanced = director.finishBacking(
         transaction, completion: .resolvedWithoutLease(copiedID, tags: false), mappingEpoch: 2)
       XCTAssertEqual(advanced.step, .terminal(.retry))
@@ -240,6 +245,7 @@ final class VirtFaultDirectorTests: XCTestCase {
       else { return XCTFail("expected transaction") }
       XCTAssertEqual(director.completeRevokedTranslation(share), .ready)
       _ = director.finishRevocation(transaction, complete: true)
+      XCTAssertTrue(director.backingOperationStarted(transaction))
       XCTAssertEqual(director.cancelFaults(consumer: consumer), 1)
       let copiedID = VirtBackingIdentity(object: 71, page: 2, backing: 84002)
       let advanced = director.finishBacking(
@@ -252,12 +258,30 @@ final class VirtFaultDirectorTests: XCTestCase {
     }
   }
 
+  func testCancelBeforeBackingStartWithdrawsTheOperationCleanly() {
+    withDirector { director in
+      guard case .transaction(let transaction, _) = director.begin(
+        request(access: .read), lookup: mapping(kind: .resident, exclusive: true))
+      else { return XCTFail("expected transaction") }
+      XCTAssertEqual(director.cancelFaults(consumer: consumer), 1)
+      XCTAssertEqual(director.activeTransactions(), 0)
+      XCTAssertFalse(director.backingOperationStarted(transaction))
+      let advanced = director.finishBacking(
+        transaction, completion: .resolvedUnchanged, mappingEpoch: 1)
+      guard case .terminal = advanced.step else {
+        return XCTFail("a withdrawn operation must never publish")
+      }
+      XCTAssertNil(advanced.handoff)
+    }
+  }
+
   func testCompressedTaggedMemoryMustReturnWithItsTagsPreserved() {
     withDirector { director in
       guard case .transaction(let transaction, .restoreBacking(.decompress, backingID)) = director.begin(
         request(access: .read), lookup: mapping(kind: .compressed, tagged: true))
       else { return XCTFail("compressed tagged memory must decompress") }
       let restoredID = VirtBackingIdentity(object: 71, page: 2, backing: 82002)
+      XCTAssertTrue(director.backingOperationStarted(transaction))
       let dropped = director.finishBacking(
         transaction, completion: .resolvedWithoutLease(restoredID, tags: false), mappingEpoch: 1)
       guard case .terminal(.exception(let exception)) = dropped.step else {
@@ -268,6 +292,7 @@ final class VirtFaultDirectorTests: XCTestCase {
       guard case .transaction(let second, _) = director.begin(
         request(access: .read), lookup: mapping(kind: .compressed, tagged: true))
       else { return XCTFail("second compressed fault expected") }
+      XCTAssertTrue(director.backingOperationStarted(second))
       let preserved = director.finishBacking(
         second, completion: .resolvedWithoutLease(restoredID, tags: true), mappingEpoch: 1)
       guard case .publish(restoredID, _) = preserved.step else {
@@ -281,6 +306,7 @@ final class VirtFaultDirectorTests: XCTestCase {
       guard case .transaction(let transaction, .restoreBacking(.none, backingID)) = director.begin(
         request(access: .read), lookup: mapping(kind: .resident, exclusive: true))
       else { return XCTFail("resident read must reach backing") }
+      XCTAssertTrue(director.backingOperationStarted(transaction))
       let advanced = director.finishBacking(transaction, completion: .resolvedUnchanged, mappingEpoch: 1)
       guard case .publish(backingID, _) = advanced.step else {
         return XCTFail("backing success must reach publication")

@@ -247,8 +247,49 @@ public struct IpReassembly {
         local: destination, remote: source, localPort: UInt16(packet[9]),
         remotePort: UInt16(truncatingIfNeeded: word(packet, 4))),
       packet: packet, proto: packet[9], nextField: 0, headerLength: headerLength,
+      headerSplit: headerLength, chain: nil,
       payloadLimit: offset == 0 ? 65_535 - headerLength : 65_535 - 20,
       offset: offset, fragment: fragment, more: field & 0x2000 != 0, now: now, into: &out)
+  }
+
+  private enum IPv6FirstChain {
+    case chain(bytes: Int)
+    case invalid
+    case unsupported
+  }
+
+  /// Measure the post-fragment-header extension and upper-layer header
+  /// chain that RFC 7112 requires in a first fragment. TCP's data offset
+  /// and UDP's fixed header are the upper-layer evidence supported by this
+  /// host profile. Only Destination Options headers may remain after the
+  /// per-fragment prefix; another Hop-by-Hop, Routing or Fragment header is
+  /// malformed chain evidence rather than a header to skip.
+  private func firstChain6(_ packet: PacketBytes, start: Int, end: Int) -> IPv6FirstChain {
+    var proto = packet[start]
+    var cursor = start + 8
+    while proto == 60 {
+      guard end - cursor >= 2 else { return .invalid }
+      let after = cursor + (Int(packet[cursor + 1]) + 1) * 8
+      guard after <= end else { return .invalid }
+      proto = packet[cursor]
+      cursor = after
+    }
+    guard proto != 0, proto != 43, proto != 44, proto != 59 else { return .invalid }
+    let upperBytes: Int
+    switch proto {
+    case 6:
+      guard end - cursor >= 20 else { return .invalid }
+      upperBytes = Int(packet[cursor + 12] >> 4) * 4
+      guard upperBytes >= 20, upperBytes <= 60, upperBytes <= end - cursor else {
+        return .invalid
+      }
+    case 17:
+      guard end - cursor >= 8 else { return .invalid }
+      upperBytes = 8
+    default:
+      return .unsupported
+    }
+    return .chain(bytes: cursor + upperBytes - (start + 8))
   }
 
   private func input6(_ packet: PacketBytes, at now: UInt64, into out: inout PacketWriter)
@@ -273,19 +314,59 @@ public struct IpReassembly {
     let field = word(packet, start + 2)
     guard field & 6 == 0 else { return .invalid }
     let id = long(packet, start + 4)
+    let first = field & 0xfff8 == 0
+    let more = field & 1 != 0
+
+    // RFC 6946: an atomic fragment is a whole datagram with a Fragment
+    // header inserted, processed independently of every other fragment
+    // rather than mixed into the reassembly cache. Reassembly is exactly
+    // removal of those eight bytes and restoration of the preceding Next
+    // Header field and payload length.
+    if first, !more {
+      let length = end - 8
+      guard out.remaining >= length, let prefix = packet.slice(0, start),
+        let rest = packet.slice(start + 8, end - start - 8)
+      else { return out.remaining >= end - 8 ? .invalid : .full }
+      let origin = out.count
+      _ = out.append(prefix)
+      _ = out.append(rest)
+      out.set(origin + nextField, packet[start])
+      out.set(word: origin + 4, UInt16(length - 40))
+      return .complete
+    }
+
+    var chain: PacketBytes?
+    var chainBytes = 0
+    if first {
+      switch firstChain6(packet, start: start, end: end) {
+      case .chain(let bytes): chainBytes = bytes
+      case .invalid: return .invalid
+      case .unsupported: return .unsupported
+      }
+      guard chainBytes < end - start - 8,
+        let chainView = packet.slice(start + 8, chainBytes)
+      else { return .invalid }
+      chain = chainView
+    }
     guard let source = NetAddress(packet, at: 8, family: .v6),
       let destination = NetAddress(packet, at: 24, family: .v6),
-      let fragment = packet.slice(start + 8, end - start - 8)
+      let fragment = packet.slice(start + 8 + chainBytes, end - start - 8 - chainBytes)
     else { return .invalid }
+    let headerLength = start + chainBytes
     // RFC 8200 §4.5: the identification, not the next header, names the
     // datagram; the next header of the first fragment is the one used.
+    // Until that fragment arrives the post-fragment header-chain length is
+    // unknown, so a non-first fragment receives the loose bound and the
+    // first fragment tightens it for every byte already held.
     return insert(
       key: TcpFlow(
         local: destination, remote: source, localPort: UInt16(truncatingIfNeeded: id >> 16),
         remotePort: UInt16(truncatingIfNeeded: id)),
-      packet: packet, proto: packet[start], nextField: nextField, headerLength: start,
-      payloadLimit: 65_535 - (start - 40), offset: Int(field >> 3) * 8, fragment: fragment,
-      more: field & 1 != 0, now: now, into: &out)
+      packet: packet, proto: packet[start], nextField: nextField,
+      headerLength: headerLength, headerSplit: start, chain: chain,
+      payloadLimit: first
+        ? 65_535 - (headerLength - 40) : 65_535 - (start - 40),
+      offset: Int(field >> 3) * 8, fragment: fragment, more: more, now: now, into: &out)
   }
 
   /// True when the bytes held at `offset` of `slot` equal `fragment`.
@@ -295,15 +376,42 @@ public struct IpReassembly {
     let held = PacketBytes(UnsafeRawBufferPointer(start: area(slot) + offset, count: fragment.count))
     return held.equals(fragment)
   }
+  /// True when the first fragment's two header pieces equal the header
+  /// already stored for `slot`. The pieces are contiguous in reassembled
+  /// form but separated by the Fragment header on the wire.
+  private func headerMatches(
+    _ slot: Int, packet: PacketBytes, split: Int, chain: PacketBytes?
+  ) -> Bool {
+    let chainBytes = chain?.count ?? 0
+    let length = headerLength(slot)
+    guard length == split + chainBytes else { return false }
+    // Invariant: the first fragment stored exactly `length` bytes at the
+    // end of the payload area, and `split + chainBytes` is that length.
+    let stored = area(slot).advanced(by: Self.largestDatagram - length)
+    var index = 0
+    while index < split {
+      if stored.load(fromByteOffset: index, as: UInt8.self) != packet[index] { return false }
+      index += 1
+    }
+    if let chain {
+      var at = 0
+      while at < chain.count {
+        if stored.load(fromByteOffset: split + at, as: UInt8.self) != chain[at] { return false }
+        at += 1
+      }
+    }
+    return true
+  }
 
   private func insert(
     key: TcpFlow, packet: PacketBytes, proto: UInt8, nextField: Int, headerLength: Int,
-    payloadLimit: Int, offset start: Int, fragment: PacketBytes, more: Bool, now: UInt64,
-    into out: inout PacketWriter
+    headerSplit: Int, chain: PacketBytes?, payloadLimit: Int, offset start: Int,
+    fragment: PacketBytes, more: Bool, now: UInt64, into out: inout PacketWriter
   ) -> IpFragmentVerdict {
     let v6 = key.local.isV6
     let first = start == 0
-    guard fragment.count > 0, start <= payloadLimit, fragment.count <= payloadLimit - start
+    guard headerLength == headerSplit + (chain?.count ?? 0),
+      fragment.count > 0, start <= payloadLimit, fragment.count <= payloadLimit - start
     else { return .invalid }
     if more, fragment.count % 8 != 0 { return .invalid }
     let end = start + fragment.count
@@ -330,7 +438,16 @@ public struct IpReassembly {
           && (lastUnit || unitEnd == Self.mapWords * 64
             || !anySet(received(slot), unitEnd, unitEnd + 1)
             || anySet(begun(slot), unitEnd, unitEnd + 1))
-        if exact, more != lastUnit, holds(slot, start, fragment) { return .fragment }
+        if exact, more != lastUnit, holds(slot, start, fragment) {
+          // A repeated first fragment is exact only when the header-chain
+          // bytes outside the fragmentable payload match too; those bytes
+          // are not part of the overlap bitmap.
+          if first, haveHeader, !headerMatches(slot, packet: packet, split: headerSplit, chain: chain) {
+            discard(slot)
+            return .invalid
+          }
+          return .fragment
+        }
         discard(slot)
         return .invalid
       }
@@ -369,7 +486,13 @@ public struct IpReassembly {
       let length = (first ? headerLength : self.headerLength(slot!)) + final
       guard out.remaining >= length else { return .full }
       let origin = out.count
-      if first { _ = out.append(packet.slice(0, headerLength)!) } else {
+      if first {
+        // The reassembled header is the bytes before the Fragment header
+        // followed immediately by the post-fragment extension and
+        // upper-layer header chain; the Fragment header itself vanishes.
+        _ = out.append(packet.slice(0, headerSplit)!)
+        if let chain { _ = out.append(chain) }
+      } else {
         // Invariant: the header was stored at the end of the payload area
         // when the first fragment arrived.
         let stored = self.headerLength(slot!)
@@ -434,8 +557,12 @@ public struct IpReassembly {
     if first {
       // Invariant: `headerLength + top <= largestDatagram`: the limit
       // checks above bound every held byte by the first fragment's limit.
-      area(target).advanced(by: Self.largestDatagram - headerLength).copyMemory(
-        from: packet.base.baseAddress!, byteCount: headerLength)
+      let storedHeader = area(target).advanced(by: Self.largestDatagram - headerLength)
+      storedHeader.copyMemory(from: packet.base.baseAddress!, byteCount: headerSplit)
+      if let chain {
+        storedHeader.advanced(by: headerSplit).copyMemory(
+          from: chain.base.baseAddress!, byteCount: chain.count)
+      }
       state =
         (state & Self.hasEnd) | Self.hasHeader | UInt64(proto) << 8 | UInt64(nextField) << 16
         | UInt64(headerLength) << 32

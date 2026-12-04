@@ -156,7 +156,98 @@ public struct LaunchInfo {
   }
 }
 
+/// The arguments a process was started with (LibTessera.md section 11.4),
+/// as a strict borrowing view of the launch Memory copied into caller-owned
+/// storage. The view carries the rest of the launch record with it because
+/// the record is one encoding; the arguments are what `forEachArgument`
+/// walks, the process's own name first.
+public struct ProcessArguments {
+  public let launch: LaunchInfo
+  public var count: Int { launch.argumentCount }
+
+  public init(launch: LaunchInfo) { self.launch = launch }
+
+  /// Calls `body` with each argument in order.
+  public func forEachArgument(_ body: (UnsafeRawBufferPointer) -> Void) {
+    launch.forEachArgument(body)
+  }
+}
+
 extension LibTessera {
+  /// Reads and validates the one Startup message of a new process from its
+  /// bootstrap channel. The buffers are the caller's: when either is short
+  /// the message stays queued for a retry with more room, exactly as
+  /// `channelRead` provides.
+  public mutating func startupMessage(
+    _ bootstrap: Handle, bytes: UnsafeMutableRawBufferPointer,
+    handles: UnsafeMutableBufferPointer<Handle>
+  ) throws(TesseraError) -> StartupMessage {
+    let got = try channelRead(bootstrap, bytes: bytes, handles: handles)
+    return try StartupMessage(
+      bytes: UnsafeRawBufferPointer(rebasing: bytes[..<got.bytes]),
+      handles: UnsafeBufferPointer(rebasing: handles[..<got.handles]))
+  }
+
+  /// The object size a Memory handle names, through the kernel's generic
+  /// `Object.info` record rather than a second size call.
+  private mutating func memoryByteCount(_ memory: Handle) throws(TesseraError) -> UInt64 {
+    try withRecord(MemoryInfo.byteCount) { (bytes) throws(TesseraError) in
+      guard try objectInfo(memory, topic: MemoryInfo.topic, version: 1, out: bytes)
+        >= UInt64(MemoryInfo.byteCount)
+      else { throw TesseraError(.unsupported) }
+      return Wire.u64(UnsafeRawBufferPointer(bytes), 0)
+    }
+  }
+
+  /// `processArguments()`: copies this process's launch Memory into
+  /// caller-owned storage and answers the strict argument view of it. A
+  /// launch without the optional Launch entry has the empty argument vector
+  /// the helper encoding defines. `bytes` must have room for the whole
+  /// object; `bufferTooSmall` carries its size in the detail word.
+  public mutating func processArguments(
+    startup: StartupMessage, bytes: UnsafeMutableRawBufferPointer
+  ) throws(TesseraError) -> ProcessArguments {
+    guard let launch = startup.handle(.launch) else {
+      // Reason Cold, no arguments, no URL or intent, an empty locale and no
+      // working-directory hint are one zeroed fixed prefix of the encoding.
+      guard bytes.count >= 48 else {
+        throw TesseraError(.bufferTooSmall, detail: 48)
+      }
+      Wire.zero(bytes, 0..<48)
+      return try ProcessArguments(
+        launch: LaunchInfo(bytes: UnsafeRawBufferPointer(rebasing: bytes[..<48])))
+    }
+    let size = try memoryByteCount(launch)
+    guard size <= LaunchInfo.maximumEncodedBytes, size <= UInt64(Int.max) else {
+      throw TesseraError(.invalidArgument)
+    }
+    guard bytes.count >= Int(size) else {
+      throw TesseraError(.bufferTooSmall, detail: size)
+    }
+    let exact = UnsafeMutableRawBufferPointer(rebasing: bytes[..<Int(size)])
+    try memoryRead(launch, offset: 0, out: exact)
+    return try ProcessArguments(launch: LaunchInfo(bytes: UnsafeRawBufferPointer(exact)))
+  }
+
+  /// Reads the process's Entitlements startup Memory and decodes the set
+  /// section 11.6 gives it. `bytes` receives the whole object and `offsets`
+  /// is the lookup storage `EntitlementSet` requires; a short byte buffer is
+  /// `bufferTooSmall` with the object's size in detail.
+  public mutating func entitlementSet(
+    startup: StartupMessage, bytes: UnsafeMutableRawBufferPointer,
+    offsets: UnsafeMutableBufferPointer<UInt32>
+  ) throws(TesseraError) -> EntitlementSet {
+    guard let memory = startup.handle(.entitlements) else { throw TesseraError(.notFound) }
+    let size = try memoryByteCount(memory)
+    guard size <= UInt64(Int.max) else { throw TesseraError(.invalidArgument) }
+    guard bytes.count >= Int(size) else {
+      throw TesseraError(.bufferTooSmall, detail: size)
+    }
+    let exact = UnsafeMutableRawBufferPointer(rebasing: bytes[..<Int(size)])
+    try memoryRead(memory, offset: 0, out: exact)
+    return try EntitlementSet(bytes: UnsafeRawBufferPointer(exact), offsets: offsets)
+  }
+
   /// Makes the Memory object a launch takes as its `LaunchInfo` (LibTessera.md
   /// section 11.4). The block has no URL, intent or working-directory hint and
   /// an empty locale, as the cross-backend helper writes it. Encoding is done

@@ -125,8 +125,8 @@ public struct ProbeVerifiedBackingStore<Ports: ProbeVerifiedBackingPorts>:
     rangeStorage: UnsafeMutableBufferPointer<ProbeVerifiedRangeSlot>,
     pinStorage: UnsafeMutableBufferPointer<ProbeVerifiedPinSlot>
   ) {
-    guard let rangeBase = unsafe rangeStorage.baseAddress,
-      let pinBase = unsafe pinStorage.baseAddress,
+    guard let rangeBase = rangeStorage.baseAddress,
+      let pinBase = pinStorage.baseAddress,
       !rangeStorage.isEmpty, !pinStorage.isEmpty
     else { return nil }
     unsafe self.ranges = rangeBase
@@ -162,8 +162,8 @@ public struct ProbeVerifiedBackingStore<Ports: ProbeVerifiedBackingPorts>:
   private func reserveRange(
     _ buffer: UnsafeMutableRawBufferPointer, sealingState: UInt8
   ) -> Int? {
-    guard let baseAddress = unsafe buffer.baseAddress else { return nil }
-    let base = unsafe UInt64(UInt(bitPattern: baseAddress))
+    guard let baseAddress = buffer.baseAddress else { return nil }
+    let base = UInt64(UInt(bitPattern: baseAddress))
     let bytes = UInt64(buffer.count)
     guard let spanEnd = probeVerifiedPageSpanEnd(base: base, bytes: bytes) else { return nil }
     gate.lock()
@@ -215,8 +215,8 @@ public struct ProbeVerifiedBackingStore<Ports: ProbeVerifiedBackingPorts>:
   private func takeSealedRange(
     _ buffer: UnsafeMutableRawBufferPointer, sealedState: UInt8, unsealingState: UInt8
   ) -> Int? {
-    guard let baseAddress = unsafe buffer.baseAddress else { return nil }
-    let base = unsafe UInt64(UInt(bitPattern: baseAddress))
+    guard let baseAddress = buffer.baseAddress else { return nil }
+    let base = UInt64(UInt(bitPattern: baseAddress))
     let bytes = UInt64(buffer.count)
     gate.lock()
     var index = 0
@@ -246,7 +246,7 @@ public struct ProbeVerifiedBackingStore<Ports: ProbeVerifiedBackingPorts>:
     guard let slot = unsafe reserveRange(
       unsafe text, sealingState: ProbeVerifiedRangeState.textSealing)
     else { return false }
-    guard ports.makeVerifiedProbeTextExecutable(unsafe text) else {
+    guard unsafe ports.makeVerifiedProbeTextExecutable(text) else {
       releaseRangeReservation(slot)
       return false
     }
@@ -260,7 +260,7 @@ public struct ProbeVerifiedBackingStore<Ports: ProbeVerifiedBackingPorts>:
       sealedState: ProbeVerifiedRangeState.textSealed,
       unsealingState: ProbeVerifiedRangeState.textUnsealing)
     else { return }
-    ports.makeVerifiedProbeTextWritable(unsafe text)
+    unsafe ports.makeVerifiedProbeTextWritable(text)
     finishRangeUnseal(slot)
   }
 
@@ -269,7 +269,7 @@ public struct ProbeVerifiedBackingStore<Ports: ProbeVerifiedBackingPorts>:
       let slot = unsafe reserveRange(
         unsafe page, sealingState: ProbeVerifiedRangeState.vectorSealing)
     else { return false }
-    guard ports.makeVerifiedProbeVectorReadOnly(unsafe page) else {
+    guard unsafe ports.makeVerifiedProbeVectorReadOnly(page) else {
       releaseRangeReservation(slot)
       return false
     }
@@ -283,7 +283,7 @@ public struct ProbeVerifiedBackingStore<Ports: ProbeVerifiedBackingPorts>:
       sealedState: ProbeVerifiedRangeState.vectorSealed,
       unsealingState: ProbeVerifiedRangeState.vectorUnsealing)
     else { return }
-    ports.makeVerifiedProbeVectorWritable(unsafe page)
+    unsafe ports.makeVerifiedProbeVectorWritable(page)
     finishRangeUnseal(slot)
   }
 
@@ -298,7 +298,7 @@ public struct ProbeVerifiedBackingStore<Ports: ProbeVerifiedBackingPorts>:
     _ memory: UnsafePointer<ObjectHeader>, bytes: UInt64
   ) -> ProbeMapMemory? {
     guard bytes != 0, bytes <= UInt64(Int.max) else { return nil }
-    let object = unsafe UInt64(UInt(bitPattern: memory))
+    let object = UInt64(UInt(bitPattern: memory))
     guard object != 0 else { return nil }
 
     gate.lock()
@@ -325,16 +325,16 @@ public struct ProbeVerifiedBackingStore<Ports: ProbeVerifiedBackingPorts>:
     unsafe slot.pointee.memoryBytes = 0
     gate.unlock()
 
-    guard let pinned = ports.pinVerifiedProbeMemory(object: unsafe memory, bytes: bytes),
-      let pinnedBase = unsafe pinned.baseAddress,
+    guard let pinned = unsafe ports.pinVerifiedProbeMemory(object: memory, bytes: bytes),
+      let pinnedBase = pinned.baseAddress,
       UInt64(pinned.count) >= bytes,
-      unsafe UInt(bitPattern: pinnedBase) % 8 == 0,
+      UInt(bitPattern: pinnedBase) % 8 == 0,
       UInt64(pinned.count) <= UInt64(Int.max)
     else {
       releasePinReservation(free)
       return nil
     }
-    let memoryBase = unsafe UInt64(UInt(bitPattern: pinnedBase))
+    let memoryBase = UInt64(UInt(bitPattern: pinnedBase))
     gate.lock()
     unsafe slot.pointee.memoryBase = memoryBase
     unsafe slot.pointee.memoryBytes = UInt64(pinned.count)
@@ -395,9 +395,9 @@ public struct ProbeVerifiedBackingStore<Ports: ProbeVerifiedBackingPorts>:
       failures.wrappingAdd(1, ordering: .relaxed)
       return
     }
-    ports.unpinVerifiedProbeMemory(
+    unsafe ports.unpinVerifiedProbeMemory(
       object: object, bytes: bytes,
-      memory: unsafe UnsafeMutableRawBufferPointer(start: memoryStart, count: count))
+      memory: UnsafeMutableRawBufferPointer(start: memoryStart, count: count))
     releasePinReservation(found)
     activePins.wrappingSubtract(1, ordering: .relaxed)
   }

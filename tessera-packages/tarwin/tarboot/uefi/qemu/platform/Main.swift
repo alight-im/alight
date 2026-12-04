@@ -7,7 +7,7 @@
 // supplemental flattened device tree as conforming firmware may. It then
 // loads and starts `\EFI\TARWIN\TARBOOT.EFI` from the volume it came from,
 // through firmware's own LoadImage, so Secure Boot still decides whether
-// tarboot runs. The tree makes the QEMU runner prove decision BO-095's UEFI
+// tarboot runs. The tree makes the QEMU runner prove decision BO-098's UEFI
 // overlay merge instead of leaving it compile-only evidence.
 //
 // Nothing here is part of tarboot: on a machine whose firmware meets section
