@@ -957,10 +957,10 @@ public struct SwiftPMDriver: Sendable {
 
       var command = plan.runCommand
       try await addKiosRuntimeEnvironment(to: &command, for: runRequest, products: products)
-      console(command.display)
+      console(command.invocation)
       let status = try await ProcessRunner.run(command)
       guard status == 0 else {
-        throw KCodeError.commandFailed(command: command.display, status: status)
+        throw KCodeError.commandFailed(command: command.invocation, status: status)
       }
       return
     }

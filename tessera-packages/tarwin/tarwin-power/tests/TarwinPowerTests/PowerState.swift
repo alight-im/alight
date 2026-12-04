@@ -47,6 +47,19 @@ final class PowerStateTests: XCTestCase {
     XCTAssertEqual(machine.state, .off)
   }
 
+  func testShutdownCanLeaveConnectedStandbyDuringMaintenance() {
+    var machine = SystemPowerStateMachine(bootNow: 0, standby: policy())
+    XCTAssertNotNil(machine.beginSleep(.connectedStandby, at: 10))
+    XCTAssertNotNil(machine.finishSleep(.wake(.timer), at: 20))
+    XCTAssertEqual(machine.phase, .maintenance)
+
+    let off = machine.powerOff(at: 30)
+    XCTAssertEqual(off?.from, .connectedStandby)
+    XCTAssertEqual(off?.to, .off)
+    XCTAssertEqual(machine.state, .off)
+    XCTAssertEqual(machine.phase, .none)
+  }
+
   func testConnectedStandbyIsRefusedWithoutPlatformPolicy() {
     var machine = SystemPowerStateMachine(bootNow: 0)
     XCTAssertNil(machine.beginSleep(.connectedStandby, at: 1))
